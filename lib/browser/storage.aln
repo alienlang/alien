@@ -8,25 +8,7 @@
 ;;;   4. Canonical AlienOS VFS persistence adapter (os_vfs) confined strictly under /browser.
 
 (module browser.storage
-  (export OriginStore origin-store-p
-          originstore-kv originstore-used-bytes originstore-quota-bytes originstore-max-keys
-          Bookmark make-bookmark bookmark-p
-          bookmark-url bookmark-title bookmark-folder bookmark-created-ms
-          HistoryItem make-historyitem historyitem-p
-          historyitem-url historyitem-title historyitem-visits historyitem-last-ms
-          BrowserStorage browser-storage-p
-          browserstorage-partitions browserstorage-total-bytes
-          browserstorage-bookmarks browserstorage-history
-          StorageSnapshot make-storagesnapshot storagesnapshot-p
-          storagesnapshot-storage storagesnapshot-cache storagesnapshot-cookies
-          storage-partition-key storage-new
-          storage-kv-set storage-kv-get storage-kv-del storage-kv-clear storage-kv-keys
-          storage-partition-used-bytes storage-partition-count
-          storage-bookmark-add storage-bookmark-remove storage-bookmark-list
-          storage-history-record storage-history-search
-          storage-encode-snapshot storage-decode-snapshot
-          storage-export-wal storage-import-wal
-          storage-vfs-path-valid?)
+  (export OriginStore Bookmark HistoryItem BrowserStorage browserstorage-total-bytes browserstorage-bookmarks browserstorage-history StorageSnapshot make-storagesnapshot storagesnapshot-storage storagesnapshot-cache storagesnapshot-cookies storage-partition-key storage-new storage-kv-set storage-kv-get storage-kv-del storage-kv-clear storage-partition-count storage-bookmark-add storage-bookmark-list storage-history-record storage-history-search storage-encode-snapshot storage-decode-snapshot storage-export-wal storage-import-wal storage-vfs-path-valid?)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -34,7 +16,7 @@
   (import browser.sec_url :as u)
   (import browser.aml_bin_enc :as enc)
   (import browser.net_cache :as nc)
-  (import browser.storage_wal :as wal)
+  (import browser.storage_wal :as wal) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Hard architectural ceilings (fail-closed):
   ;; Worst-case sum across all collections:
@@ -93,8 +75,8 @@
     (cache nc/HttpCache)
     (cookies nc/CookieJar))
 
-  (def origin-store-p ((x OriginStore)) -> bool (originstore-p x))
-  (def browser-storage-p ((x BrowserStorage)) -> bool (browserstorage-p x))
+  (def- origin-store-p ((x OriginStore)) -> bool (originstore-p x))
+  (def- browser-storage-p ((x BrowserStorage)) -> bool (browserstorage-p x))
 
   ;; Create an empty browser storage profile.
   (def storage-new () -> BrowserStorage
@@ -133,14 +115,14 @@
                  (has-pipe? ts 0 (len ts)) (has-pipe? fo 0 (len fo))
                  (has-ctl? ts 0 (len ts)) (has-ctl? fo 0 (len fo)))
            (res/Err "ERR_STORAGE_ORIGIN: malformed origin tuple")
-           (res/Ok (cat ts "|" fo)))))))
+           (res/Ok (cat (cat ts "|") fo)))))))
 
   ;; Verify CAP_STORAGE bit in caller capability bitmask.
   (def- has-storage-cap? ((cap-mask i64)) -> bool
     (fx> (fxand cap-mask (lim/CAP-STORAGE)) 0))
 
   ;; Look up partition used bytes (0 if partition absent).
-  (def storage-partition-used-bytes ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)) -> i64
+  (def- storage-partition-used-bytes ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)) -> i64
     (match (storage-partition-key top-site frame-origin)
       ((res/Err _e) 0)
       ((res/Ok pk)
@@ -225,7 +207,7 @@
         o
         (let* ((scheme (sub o 0 sc-end))
                (host (strip-host-port (sub o (fx+ sc-end 3) on))))
-          (cat scheme "://" (registrable-host host))))))
+          (cat (cat scheme "://") (registrable-host host))))))
 
   ;; Compute (cons site-part-count site-used-bytes) across all existing partitions belonging to `site-key`.
   (def- site-usage ((parts (map str OriginStore)) (site-key str)) -> (pair i64 i64)
@@ -359,7 +341,7 @@
                           (browserstorage-bookmarks st) (browserstorage-history st)))))))))))
 
   ;; List sorted keys in (top-site, frame-origin) partition.
-  (def storage-kv-keys ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
+  (def- storage-kv-keys ((st BrowserStorage) (top-site u/Origin) (frame-origin u/Origin)
                         (cap-mask i64)) -> (res/Result (list str) str)
     (cond
       ((not (has-storage-cap? cap-mask))
@@ -431,7 +413,7 @@
                        (cons bm cleaned) (browserstorage-history st)))))))))
 
   ;; Remove bookmark by canonicalized URL (normalizes input URL via validate-nav-url when possible).
-  (def storage-bookmark-remove ((st BrowserStorage) (url str)) -> BrowserStorage
+  (def- storage-bookmark-remove ((st BrowserStorage) (url str)) -> BrowserStorage
     (let ((target (match (validate-nav-url url) ((res/Ok c) c) ((res/Err _) url))))
       (make-browserstorage (browserstorage-partitions st) (browserstorage-total-bytes st)
         (drop-bookmark-url (browserstorage-bookmarks st) target) (browserstorage-history st))))
@@ -627,7 +609,7 @@
           (filter-cache-keys cm (cdr ks) rem bytes acc)))))
 
   (def- same-site-valid? ((ss str)) -> bool
-    (or (equal ss "Strict") (equal ss "Lax") (equal ss "None") (equal ss "")))
+    (or (se? ss "Strict") (se? ss "Lax") (se? ss "None") (fx= (len ss) 0)))
 
   ;; Shared predicate validating CookieEntry fits exact ALST1 snapshot caps & contains no control/pipe chars.
   (def- cookie-entry-snap-ok? ((c nc/CookieEntry)) -> bool
@@ -868,7 +850,7 @@
                    (match (dec-i64 raw (cdr p2) end)
                      ((res/Err e) (res/Err e))
                      ((res/Ok ep)
-                      (let* ((k (cat (at s1 0) "|" (at s1 1) "|" (at s1 2)))
+                      (let* ((k (cat (cat (cat (cat (at s1 0) "|") (at s1 1)) "|") (at s1 2)))
                              (bd (at s2 2))
                              (b1 (fx+ bytes (len bd)))
                              (ce (nc/make-cacheentry k (at s1 0) (at s1 1) (at s1 2)
@@ -898,7 +880,7 @@
                     (match (dec-i64 raw (decstr-pos ssd) end)
                       ((res/Err e) (res/Err e))
                       ((res/Ok ep)
-                       (let* ((ck (cat (at s1 0) "|" (at s1 1) "|" (at s1 2) "|" (at s1 3)))
+                       (let* ((ck (cat (cat (cat (cat (cat (cat (at s1 0) "|") (at s1 1)) "|") (at s1 2)) "|") (at s1 3)))
                               (ce (nc/make-cookieentry (at s1 0) (at s1 1) (at s1 2) (at s1 3) (at s1 4)
                                     (fx> (fxand flags 1) 0) (fx> (fxand flags 2) 0)
                                     (decstr-s ssd) (car ep))))
@@ -913,7 +895,7 @@
       (cond
         ((or (fx< n 28) (fx> n (MAX-SNAPSHOT-BYTES)))
          (res/Err "ERR_STORAGE_SNAP: snapshot size out of bounds"))
-        ((not (equal (sub raw 0 4) "ALST"))
+        ((not (se? (sub raw 0 4) "ALST"))
          (res/Err "ERR_STORAGE_SNAP: invalid ALST magic"))
         ((not (fx= (enc/aml-u32-le-str raw 4) 1))
          (res/Err "ERR_STORAGE_SNAP: unsupported snapshot version"))
@@ -1121,6 +1103,6 @@
   (def storage-vfs-path-valid? ((path str)) -> bool
     (let ((n (len path)))
       (and (fx> n 23) (fx<= n 128)
-           (equal (sub path 0 18) "/browser/profiles/")
-           (equal (sub path (fx- n 5) n) ".alst")
+           (se? (sub path 0 18) "/browser/profiles/")
+           (se? (sub path (fx- n 5) n) ".alst")
            (vfs-alst-name-ok? path 18 (fx- n 5))))))

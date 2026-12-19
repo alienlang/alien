@@ -23,7 +23,7 @@
   (import result :as r)
   (import pdf_obj :as po)
   (import pdf_filter :as pf)
-  (import pdf_enc :as pe)
+  (import pdf_enc :as pe) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
@@ -166,7 +166,7 @@
               (match o
                 ((po/PDict kv) (let ((k (po/skip-ws s q n)))
                                  (if (kw-at? s k n "stream") (make-stream d kv (stream-start s k n)) o)))
-                ((po/POp w) (if (equal w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")))
+                ((po/POp w) (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")))
                 (_ o))))))))
 
   ;; Loads an indirect object by number through the cross-reference data (PNull for free or unknown objects, PErr
@@ -216,7 +216,7 @@
               (let ((k (po/skip-ws s q n)))
                 (match o
                   ((po/PDict _) (values o (kw-at? s k n "stream") k))
-                  ((po/POp w) (values (if (equal w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")) nil k))
+                  ((po/POp w) (values (if (se? w "endobj") (po/PNull) (perr "pdf: unexpected keyword in object")) nil k))
                   (_ (values o nil k))))))))))
 
   ;; Resolves a dictionary value by key (PNull when absent).
@@ -417,7 +417,7 @@
            (idx (match (resolve d (po/dict-get-or-null st "Index")) ((po/PArr xs) xs) (_ (vec (po/PInt 0) (po/PInt size)))))
            (total (index-total idx 0 0)))
       (cond
-        ((not (equal (po/dict-name st "Type" "") "XRef")) (values (r/Err "pdf: cross-reference stream lacks /Type /XRef") 0))
+        ((not (se? (po/dict-name st "Type" "") "XRef")) (values (r/Err "pdf: cross-reference stream lacks /Type /XRef") 0))
         ((not (fx= (len w) 3)) (values (r/Err "pdf: malformed /W in cross-reference stream") 0))
         ((or (fx< (at w 0) 0) (fx< (at w 1) 0) (fx< (at w 2) 0) (fx> (at w 0) 8) (fx> (at w 1) 8) (fx> (at w 2) 8)
              (fx= (fx+ (fx+ (at w 0) (at w 1)) (at w 2)) 0))
@@ -552,7 +552,7 @@
   ;; indirect /Length parse covered.
   (def- synth-pick ((d Doc) (num i64) (o po/Obj) (stm bool) (k i64) (best po/Obj)) -> (values po/Obj i64)
     (let ((root (and stm (po/dict-has? o "Root")))
-          (catalog? (and (match best ((po/PNull) t) (_ nil)) (equal (po/dict-name o "Type" "") "Catalog")))
+          (catalog? (and (match best ((po/PNull) t) (_ nil)) (se? (po/dict-name o "Type" "") "Catalog")))
           (as-root (po/PDict (list (cons "Root" (po/PRef num 0))))))
       (cond
         ((not (or root catalog?)) (values best 0))
@@ -615,7 +615,7 @@
   (def- los-loop ((d Doc) (stms (list i64)) (m (map i64 po/Obj)) (used i64)) -> (map i64 po/Obj)
     (if (or (null stms) (fx> used (po/limits-max-total (doc-limits d)))) m
       (let ((o (match (get (doc-xref d) (car stms)) ((XAt off _) (parse-at d (car stms) off)) (_ (po/PNull)))))
-        (if (not (equal (po/dict-name o "Type" "") "ObjStm")) (los-loop d (cdr stms) m used)
+        (if (not (se? (po/dict-name o "Type" "") "ObjStm")) (los-loop d (cdr stms) m used)
           (bind ((res (r/Result str str)) (w i64))
                 (stream-data-cost-cap d o (fx- (po/limits-max-total (doc-limits d)) used))
             (match res
@@ -660,13 +660,13 @@
   ;; rebuild scan and a cyclic or broken /Prev chain keeps the sections read so far.
   (def- open-with ((s str) (lim po/Limits) (repair? bool)) -> (r/Result Doc str)
     (let ((ver (header-version s)))
-      (if (equal ver "") (r/Err "pdf: missing %PDF header")
+      (if (fx= (len ver) 0) (r/Err "pdf: missing %PDF header")
         (let* ((d0 (make-doc s (map) (po/PNull) (map) lim ver nil (end-index s))) (sx (find-startxref s))
                (off (if (fx< sx 0) -1 (bind ((v i64) (_e i64)) (uint-tok s (fx+ sx 9) (len s)) v)))
                (first (if (fx< off 0) (r/Err "pdf: startxref not found") (chain d0 off (map) (map) nil nil 0 (not repair?) (map) 0)))
                (opened (match first
                          ((r/Ok d) (cond ((po/dict-has? (doc-trailer d) "Root") (r/Ok d)) (repair? (repair d0)) (t (r/Err "pdf: trailer has no /Root"))))
-                         ((r/Err e) (if (or (not repair?) (equal e "pdf: too many cross-reference entries")) (r/Err e) (repair d0))))))
+                         ((r/Err e) (if (or (not repair?) (se? e "pdf: too many cross-reference entries")) (r/Err e) (repair d0))))))
           (match opened
             ((r/Err e) (r/Err e))
             ((r/Ok d) (match (finish-open d)
@@ -764,8 +764,8 @@
                    ((po/PErr m) (r/Err m))
                    ((po/PDict _)
                      (let* ((ty (po/dict-name node "Type" ""))
-                            (is-pages (equal ty "Pages"))
-                            (is-page (equal ty "Page"))
+                            (is-pages (se? ty "Pages"))
+                            (is-page (se? ty "Page"))
                             (kraw (if is-page (po/PNull) (po/dict-get-or-null node "Kids")))
                             (kref (match kraw ((po/PRef n _) n) (_ -1))))
                        (if (and (fx>= kref 0) (or (and is-pages (has seen2 kref)) (and (not is-page) (fx= (get-or seen2 kref 0) 2))))
@@ -858,7 +858,7 @@
          (bind ((res (r/Result str str)) (w i64)) (stream-data-cost-cap d (po/PStream kv raw) eff)
            (match res
              ((r/Err e)
-              (if (and (equal e "pdf: decoded stream exceeds limit") (fx< eff (po/limits-max-stream (doc-limits d))))
+              (if (and (se? e "pdf: decoded stream exceeds limit") (fx< eff (po/limits-max-stream (doc-limits d))))
                 (values (r/Err "pdf: decoded content exceeds limit") w)
                 (values (r/Err e) w)))
              (_ (values res w)))))
@@ -886,8 +886,8 @@
                    (contents-join d xs (fx+ i 1) (if (fx= nl 0) (strbuf-push-str! sb b) (strbuf-push-byte! (strbuf-push-str! sb b) 10)) t2 room s2))))
               ((r/Err e)
                (cond
-                 ((equal e "pdf: not a stream") (contents-join d xs (fx+ i 1) sb total room (fx+ spent w)))
-                 ((and (equal e "pdf: decoded stream exceeds limit") (fx< step-cap (po/limits-max-stream (doc-limits d))))
+                 ((se? e "pdf: not a stream") (contents-join d xs (fx+ i 1) sb total room (fx+ spent w)))
+                 ((and (se? e "pdf: decoded stream exceeds limit") (fx< step-cap (po/limits-max-stream (doc-limits d))))
                   (values (r/Err "pdf: decoded content exceeds limit") (fx+ spent w)))
                  (t (values (r/Err e) (fx+ spent w)))))))))))
 
@@ -947,17 +947,17 @@
       (let* ((nm (car (car kv))) (ref (cdr (car kv))) (num (match ref ((po/PRef n _) n) (_ -1)))
              (hdr (resolve-dict d ref)) (sub-type (po/dict-name hdr "Subtype" "")) (rem1 (fx- rem 1)))
         (cond
-          ((equal sub-type "Image")
+          ((se? sub-type "Image")
            (let ((o (resolve d ref)))
              (images-kv d (cdr kv) prefix seen depth
-                        (if (equal (po/dict-name o "Subtype" "") "Image")
+                        (if (se? (po/dict-name o "Subtype" "") "Image")
                           (cons (make-image (cat prefix nm) (po/obj-int (dict-res d o "Width") 0) (po/obj-int (dict-res d o "Height") 0)
                                             (cs-label d (po/dict-get-or-null o "ColorSpace")) (po/obj-int (dict-res d o "BitsPerComponent") 8)
                                             (image-codec d o) (po/dict-has? o "SMask") o)
                                 acc)
                           acc)
                         rem1)))
-          ((and (equal sub-type "Form") (or (fx< num 0) (null (member num seen))))
+          ((and (se? sub-type "Form") (or (fx< num 0) (null (member num seen))))
            (bind ((acc1 (list Image)) (rem2 i64))
                  (images-in d (dict-res d hdr "Resources") (cat prefix nm "/") (cons num seen) (fx+ depth 1) acc rem1)
              (images-kv d (cdr kv) prefix seen depth acc1 rem2)))
@@ -1068,7 +1068,7 @@
   (def- annot-dest ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (a po/Obj) (act po/Obj))
       -> (values i64 PageIdx (map i64 po/Obj))
     (cond ((po/dict-has? a "Dest") (dest-m d ps pi m (po/dict-get-or-null a "Dest") 0))
-          ((equal (po/dict-name act "S" "") "GoTo") (dest-m d ps pi m (po/dict-get-or-null act "D") 0))
+          ((se? (po/dict-name act "S" "") "GoTo") (dest-m d ps pi m (po/dict-get-or-null act "D") 0))
           (t (values -1 pi m))))
 
   ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is
@@ -1164,7 +1164,7 @@
              (bind ((dp i64) (pi2 PageIdx))
                    (cond
                      ((po/dict-has? a "Dest") (dest-page-k d ps pi (po/dict-get-or-null a "Dest") 0))
-                     ((equal (po/dict-name act "S" "") "GoTo") (dest-page-k d ps pi (po/dict-get-or-null act "D") 0))
+                     ((se? (po/dict-name act "S" "") "GoTo") (dest-page-k d ps pi (po/dict-get-or-null act "D") 0))
                      (t (values -1 pi)))
                (annots-loop d ps pi2 xs (fx+ i 1) cap
                             (cons (make-annot (po/dict-name a "Subtype" "")
@@ -1202,7 +1202,7 @@
                      (if (po/dict-has? o "Dest")
                        (dest-page-k d ps pi (po/dict-get-or-null o "Dest") 0)
                        (let ((act (dict-res d o "A")))
-                         (if (equal (po/dict-name act "S" "") "GoTo")
+                         (if (se? (po/dict-name act "S" "") "GoTo")
                            (dest-page-k d ps pi (po/dict-get-or-null act "D") 0)
                            (values -1 pi))))
                  (outline-walk d ps pi2 rest2 seen2 (cons (make-outline (title-of d o) (owork-level w) pg) acc) (fx+ cnt 1))))

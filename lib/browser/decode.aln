@@ -5,14 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §4.4.
 
 (module browser.decode
-  (export decode-sniff-image-format
-          decode-image-bytes
-          decode-font-bytes
-          decode-content-encoding
-          decode-brotli-bytes
-          decode-zstd-body
-          decode-http-body-limits
-          decode-http-body)
+  (export decode-sniff-image-format decode-image-bytes decode-font-bytes decode-content-encoding decode-brotli-bytes decode-zstd-body)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -32,7 +25,7 @@
   (import ttf :as ttf)
   (import browser.limits :as lim)
   (import browser.sec_validate :as sv)
-  (import browser.paint :as pt)
+  (import browser.paint :as pt) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Sniff supported image format strictly from magic bytes (fail-closed: returns "" on unknown).
   (def decode-sniff-image-format ((raw str)) -> str
@@ -52,8 +45,8 @@
         (t
          (let ((i (_cu/sri-skip-ws raw 0 n)))
            (cond
-             ((and (fx<= (fx+ i 4) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
-             ((and (fx<= (fx+ i 5) n) (equal (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
+             ((and (fx<= (fx+ i 4) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
+             ((and (fx<= (fx+ i 5) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
              (t "")))))))
 
   ;; Convert any decoded image/Image into 8-bit RGBA and register as an owned compositor BitmapAsset.
@@ -89,27 +82,27 @@
                 (ilim (img/image-limits 8192 8192 max-px max-bytes))
                 (clim (ic/codec-limits 8192 8192 max-px max-bytes max-in 1 1048576)))
            (cond
-             ((equal fmt "png")
+             ((se? fmt "png")
               (match (png/png-decode-image-opts raw ilim)
                 ((res/Err e) (res/Err (cat "ERR_DECODE_PNG: " e)))
                 ((res/Ok im) (register-decoded-image im asset-id owner-dom owner-gen owner-used-bytes l))))
-             ((equal fmt "jpeg")
+             ((se? fmt "jpeg")
               (match (jpeg/jpeg-decode-image-opts raw (jpeg/jpeg-opts ilim t))
                 ((res/Err e) (res/Err (cat "ERR_DECODE_JPEG: " e)))
                 ((res/Ok im) (register-decoded-image im asset-id owner-dom owner-gen owner-used-bytes l))))
-             ((equal fmt "gif")
+             ((se? fmt "gif")
               (match (gif/gif-decode-opts raw clim)
                 ((res/Err e) (res/Err (cat "ERR_DECODE_GIF: " e)))
                 ((res/Ok im) (register-decoded-image im asset-id owner-dom owner-gen owner-used-bytes l))))
-             ((equal fmt "webp")
+             ((se? fmt "webp")
               (match (webp/webp-lossless-decode-opts raw clim)
                 ((res/Err e) (res/Err (cat "ERR_DECODE_WEBP: " e)))
                 ((res/Ok im) (register-decoded-image im asset-id owner-dom owner-gen owner-used-bytes l))))
-             ((equal fmt "bmp")
+             ((se? fmt "bmp")
               (match (bmp/bmp-decode-opts raw clim)
                 ((res/Err e) (res/Err (cat "ERR_DECODE_BMP: " e)))
                 ((res/Ok im) (register-decoded-image im asset-id owner-dom owner-gen owner-used-bytes l))))
-             ((equal fmt "svg")
+             ((se? fmt "svg")
               ;; Enforce strict inline SVG security gate BEFORE XML parsing or rasterization!
               (if (sv/svg-has-external-ref? raw)
                 (res/Err "ERR_SVG_SEC: SVG contains script, active event handler, or external URL reference")
@@ -229,13 +222,13 @@
                (with-floor (if (fx< scaled 65536) 65536 scaled))
                (eff-max (if (fx< with-floor max-resp) with-floor max-resp)))
           (cond
-            ((or (fx= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
-            ((equal enc "gzip")
+            ((or (fx= (len enc) 0) (se? enc "identity")) (res/Ok raw-body))
+            ((se? enc "gzip")
              (match (z/gzip-decompress-limit raw-body eff-max)
                ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_GZIP: " e)))
                ((res/Ok out)
                 (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: gzip exceeded budget") (res/Ok out)))))
-            ((equal enc "deflate")
+            ((se? enc "deflate")
              (let ((r1 (match (z/zlib-decompress-limit raw-body eff-max)
                          ((res/Ok out) (res/Ok out))
                          ((res/Err _) (z/deflate-decompress-limit raw-body eff-max)))))
@@ -243,14 +236,14 @@
                  ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_DEFLATE: " e)))
                  ((res/Ok out)
                   (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: deflate exceeded budget") (res/Ok out))))))
-            ((equal enc "zstd") (decode-zstd-body raw-body eff-max))
-            ((equal enc "br") (decode-brotli-bytes raw-body eff-max))
+            ((se? enc "zstd") (decode-zstd-body raw-body eff-max))
+            ((se? enc "br") (decode-brotli-bytes raw-body eff-max))
             (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc))))))))
 
   ;; Decode an HTTP body under explicit BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
-  (def decode-http-body-limits ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
+  (def- decode-http-body-limits ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
     (decode-content-encoding encoding raw-body limits))
 
   ;; Decode an HTTP body under default BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
-  (def decode-http-body ((encoding str) (raw-body str)) -> (res/Result str str)
+  (def- decode-http-body ((encoding str) (raw-body str)) -> (res/Result str str)
     (decode-content-encoding encoding raw-body (lim/browser-default-limits))))

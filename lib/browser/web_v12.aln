@@ -5,21 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_v12
-  (export css-media-query-matches? css-eval-media-sheets
-          details-state-key details-open? details-toggle-val details-summary-text details-body-children
-          select-state-key select-resolve-value select-resolve-full select-cycle-value
-          ui-toggle-key-v12? merge-ui-keys-v12 FIND-MAX-MATCHES FIND-MAX-QUERY
-          FindBox make-findbox findbox-p findbox-x findbox-y findbox-w findbox-h findbox-text
-          find-in-boxes-v12-json find-in-boxes-v12-ext-json web-find-in-page-v12-json find-text-legacy-json
-          parse-overflow-code
-          PaintClip make-paintclip make-paintclip-d make-paintclip-do paintclip-p
-          paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h
-          paintclip-overflow paintclip-content-h paintclip-clip-depth paintclip-own-depth paintclip-owner-lid
-          shift-clips clip-with-ybh clip-with-xy clip-clear-head push-paint-clip push-paint-clip-d push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips v12-clip-desc-or-eq? clip-for-chain
-          clip-scroll-ok? clip-rect-for-box clip-for-box-sorted
-          clip-applies-abs? clip-applies-fixed?
-          clip-point-visible? clip-point-visible-abs? clip-point-visible-fixed? clip-rect-visible?
-          clip-needs-scrollbar? clip-scrollbar-rect clip-covers-layer? v12-clip-step v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c)
+  (export css-media-query-matches? css-eval-media-sheets details-state-key details-toggle-val details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FIND-MAX-MATCHES FIND-MAX-QUERY FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips v12-clip-desc-or-eq? clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-point-visible? clip-point-visible-abs? clip-point-visible-fixed? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c)
 
   (import raster_scan :as r)
   (import common_util :as _cu)
@@ -52,13 +38,9 @@
   ;; Public alias for overflow clipping region records.
   (type PaintClip PaintClipData)
 
-  ;; Construct a full 11-field `PaintClip` with clip depth, own depth, and owner layer id.
-  (def make-paintclip-do ((b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64) (cd i64) (od i64) (olid i64)) -> PaintClip
-    (make-paintclipdata b0 b1 x y w h ovf h0 cd od olid))
-
-  ;; Construct a `PaintClip` with explicit clip/own depths and default `owner-lid = -1`.
-  (def make-paintclip-d ((b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64) (cd i64) (od i64)) -> PaintClip
-    (make-paintclipdata b0 b1 x y w h ovf h0 cd od -1))
+  ;; Return `PaintClip` `c` with updated `(b0, b1, x, y, w, h, ovf-pk, content-h)` preserving `(clip-depth, own-depth, owner-lid)`.
+  (def- clip-upd ((c PaintClip) (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (opk i64) (ch i64)) -> PaintClip
+    (make-paintclipdata b0 b1 x y w h opk ch (paintclipdata-clip-depth c) (paintclipdata-own-depth c) (paintclipdata-owner-lid c)))
 
   ;; Construct a `PaintClip` with default unescaped depths (`cd = -1`, `od = 1000000`).
   (def make-paintclip ((b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64)) -> PaintClip
@@ -83,7 +65,7 @@
   ;; Return scrollable content height of `PaintClip`.
   (def paintclip-content-h ((c PaintClip)) -> i64 (paintclipdata-content-h c))
   ;; Return static containing-block depth of `PaintClip` (`-1` if positioned).
-  (def paintclip-clip-depth ((c PaintClip)) -> i64 (paintclipdata-clip-depth c))
+  (def- paintclip-clip-depth ((c PaintClip)) -> i64 (paintclipdata-clip-depth c))
   ;; Return positioned depth of `PaintClip` itself.
   (def paintclip-own-depth ((c PaintClip)) -> i64 (paintclipdata-own-depth c))
   ;; Return owning stacking-context layer id of `PaintClip` (`-1` for normal flow).
@@ -106,93 +88,67 @@
 
   ;; True when `s[i, n)` starts with ASCII keyword `kw` (case-insensitive) followed by whitespace, `0x1F`, `(`, `{`, or `/*`.
   (def- at-kw-here? ((s str) (i i64) (n i64) (kw str)) -> bool
-    (let ((kn (len kw)) (e (fx+ i (len kw))))
-      (and (fx<= e n) (equal (bytes-ascii-downcase (sub s i e)) kw)
-           (or (fx= e n) (let ((c (byte s e)))
-                           (or (css/css-sep? c) (fx= c 40) (fx= c 123) (and (fx= c 47) (fx< (fx+ e 1) n) (fx= (byte s (fx+ e 1)) 42))))))))
+    (let* ((kn (len kw)) (e (fx+ i kn)))
+      (and (fx<= e n) (_cu/ci-match? s i kw 0 kn)
+           (or (fx= e n) (let ((c (lim/lim-b-at s e)))
+                           (or (css/css-sep? c) (fx= c 40) (fx= c 123) (and (fx= c 47) (fx< (fx+ e 1) n) (fx= (lim/lim-b-at s (fx+ e 1)) 42))))))))
 
-  ;; Scan from `i` to the opening `{` of a `@media` rule (strictly capped at 512 B; stops on `{`, `}`, or `;` regardless of paren/bracket depth).
-  (def- scan-media-hdr ((s str) (i i64) (lim i64) (pdepth i64) (bdepth i64)) -> i64
-    (if (fx>= i lim)
-      -1
-      (let* ((b (byte s i)) (sk (w14/v14-skip-css-atom s i lim b nil)))
+  ;; Unified `@media`/`@supports` header scanner (`bad?=nil`: returns `{` idx or `-1`; `bad?=t`: returns end idx of malformed statement).
+  (def- scan-at-hdr ((s str) (i i64) (lim i64) (pd i64) (bd i64) (seen-semi bool) (bad? bool)) -> i64
+    (if (fx>= i lim) (if bad? lim -1)
+      (let* ((b (lim/lim-b-at s i)) (sk (w14/v14-skip-css-atom s i lim b bad?)) (top? (and (fx= pd 0) (fx= bd 0))))
         (cond
-          ((fx>= sk 0) (scan-media-hdr s sk lim pdepth bdepth))
-          ((fx= b 40) (scan-media-hdr s (fx+ i 1) lim (fx+ pdepth 1) bdepth))
-          ((fx= b 41) (scan-media-hdr s (fx+ i 1) lim (if (fx> pdepth 0) (fx- pdepth 1) 0) bdepth))
-          ((fx= b 91) (scan-media-hdr s (fx+ i 1) lim pdepth (fx+ bdepth 1)))
-          ((fx= b 93) (scan-media-hdr s (fx+ i 1) lim pdepth (if (fx> bdepth 0) (fx- bdepth 1) 0)))
-          ((fx= b 123) (if (and (fx= pdepth 0) (fx= bdepth 0)) i -1))
-          ((or (fx= b 125) (fx= b 59)) -1)
-          (t (scan-media-hdr s (fx+ i 1) lim pdepth bdepth))))))
+          ((fx>= sk 0) (scan-at-hdr s sk lim pd bd seen-semi bad?))
+          ((fx= b 40) (scan-at-hdr s (fx+ i 1) lim (fx+ pd 1) bd seen-semi bad?))
+          ((fx= b 41) (scan-at-hdr s (fx+ i 1) lim (ws/pos0 (fx- pd 1)) bd seen-semi bad?))
+          ((fx= b 91) (scan-at-hdr s (fx+ i 1) lim pd (fx+ bd 1) seen-semi bad?))
+          ((fx= b 93) (scan-at-hdr s (fx+ i 1) lim pd (ws/pos0 (fx- bd 1)) seen-semi bad?))
+          ((fx= b 123)
+           (if (not bad?) (if top? i -1)
+             (let ((rb (w14/v14-find-block-close s (fx+ i 1) lim 1)))
+               (cond ((fx< rb 0) lim)
+                     ((or top? (and (fx= bd 0) seen-semi (not (has-paren-before-brace? s (fx+ rb 1) lim)))) (fx+ rb 1))
+                     (t (scan-at-hdr s (fx+ rb 1) lim pd bd seen-semi t))))))
+          ((fx= b 59) (if (not bad?) -1 (if top? (fx+ i 1) (scan-at-hdr s (fx+ i 1) lim pd bd t t))))
+          ((fx= b 125) (if (not bad?) -1 (if top? (fx+ i 1) (scan-at-hdr s (fx+ i 1) lim pd bd seen-semi t))))
+          (t (scan-at-hdr s (fx+ i 1) lim pd bd seen-semi bad?))))))
 
   ;; True when a closing `)` appears in s[i, n) before any `{` or EOF (ignoring comments and strings).
   (def- has-paren-before-brace? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let* ((b (byte s i)) (sk (w14/v14-skip-css-atom s i n b nil)))
-        (cond
-          ((fx>= sk 0) (has-paren-before-brace? s sk n))
-          ((fx= b 41) t)
-          ((fx= b 123) nil)
-          (t (has-paren-before-brace? s (fx+ i 1) n))))))
+    (if (fx>= i n) nil
+      (let* ((b (lim/lim-b-at s i)) (sk (w14/v14-skip-css-atom s i n b nil)))
+        (cond ((fx>= sk 0) (has-paren-before-brace? s sk n))
+              ((fx= b 41) t) ((fx= b 123) nil) (t (has-paren-before-brace? s (fx+ i 1) n))))))
 
-  ;; Find end of malformed `@media` statement (tracking paren and bracket depth, skipping balanced `{ ... }` blocks)
-  ;; so rules inside malformed/unclosed `@media` preludes or blocks never leak out while valid surrounding rules survive.
-  (def- skip-bad-at ((s str) (i i64) (n i64) (pdepth i64) (bdepth i64) (seen-semi bool)) -> i64
-    (if (fx>= i n)
-      n
-      (let* ((b (byte s i)) (sk (w14/v14-skip-css-atom s i n b t)))
-        (cond
-          ((fx>= sk 0) (skip-bad-at s sk n pdepth bdepth seen-semi))
-          ((fx= b 40) (skip-bad-at s (fx+ i 1) n (fx+ pdepth 1) bdepth seen-semi))
-          ((fx= b 41) (skip-bad-at s (fx+ i 1) n (if (fx> pdepth 0) (fx- pdepth 1) 0) bdepth seen-semi))
-          ((fx= b 91) (skip-bad-at s (fx+ i 1) n pdepth (fx+ bdepth 1) seen-semi))
-          ((fx= b 93) (skip-bad-at s (fx+ i 1) n pdepth (if (fx> bdepth 0) (fx- bdepth 1) 0) seen-semi))
-          ((fx= b 123)
-           (let ((rb (w14/v14-find-block-close s (fx+ i 1) n 1)))
-             (cond
-               ((fx< rb 0) n)
-               ((and (fx= pdepth 0) (fx= bdepth 0)) (fx+ rb 1))
-               ((or (fx> bdepth 0) (not seen-semi) (has-paren-before-brace? s (fx+ rb 1) n))
-                (skip-bad-at s (fx+ rb 1) n pdepth bdepth seen-semi))
-               (t (fx+ rb 1)))))
-          ((fx= b 59)
-           (if (and (fx= pdepth 0) (fx= bdepth 0)) (fx+ i 1) (skip-bad-at s (fx+ i 1) n pdepth bdepth t)))
-          ((and (fx= pdepth 0) (fx= bdepth 0) (fx= b 125)) (fx+ i 1))
-          (t (skip-bad-at s (fx+ i 1) n pdepth bdepth seen-semi))))))
+  ;; Validate & clamp `(vw, vh)` via Lean-verified `vs/sec-media-scroll-ok` -> packed `vw1 | (vh1 << 32)`.
+  (def- clamp-vp ((vw i64) (vh i64)) -> i64
+    (let* ((vg (ws/clampi vw -1000000 1000000)) (hg (ws/clampi vh -1000000 1000000))
+           (ok (fx= (vs/sec-media-scroll-ok vg hg 0 0 0 0) 1))
+           (v1 (if ok vg (ws/clampi vg 1 8192))) (h1 (if ok hg (ws/clampi hg 1 8192))))
+      (fxor (fxand v1 4294967295) (fxshl h1 32))))
 
   ;; Evaluate `@media` condition directly via canonical `css/css-eval-mq4`.
   (def- eval-media-query-checked? ((query str) (vw1 i64) (vh1 i64) (dark bool)) -> bool
-    (let ((qc (if (fx>= (string-find query "/*" 0) 0) (css/css-strip-comments-ws query) query)))
-      (css/css-eval-mq4 qc vw1 vh1 (if dark 1 0))))
+    (css/css-eval-mq4 (if (fx>= (string-find query "/*" 0) 0) (css/css-strip-comments-ws query) query) vw1 vh1 (if dark 1 0)))
 
   ;; Evaluate a CSS `@media` query list string against viewport `(vw, vh)` and `dark` color-scheme flag.
-  ;; Strips CSS comments and guards viewport dimensions via Lean-verified `vs/sec-media-scroll-ok` before evaluation.
   (def css-media-query-matches? ((query str) (vw i64) (vh i64) (dark bool)) -> bool
-    (let* ((vw-g (ws/clampi vw -1000000 1000000)) (vh-g (ws/clampi vh -1000000 1000000))
-           (ok-vp (fx= (vs/sec-media-scroll-ok vw-g vh-g 0 0 0 0) 1)))
-      (eval-media-query-checked? query (if ok-vp vw-g (ws/clampi vw-g 1 8192)) (if ok-vp vh-g (ws/clampi vh-g 1 8192)) dark)))
-
-  ;; True when s[i, n) begins with `@supports` followed by whitespace or `(`.
+    (let ((p (clamp-vp vw vh))) (eval-media-query-checked? query (fxand p 4294967295) (fxshr p 32) dark)))
 
   ;; Linear `@media` + `@supports` pre-pass loop: bulk-copies literal CSS slices and unwraps/strips blocks cleanly.
   (def- eval-media-go ((s str) (i i64) (n i64) (st i64) (vw i64) (vh i64) (dark bool) (depth i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (if (fx> n st) (strbuf-push-slice! sb s st n) sb)
-      (let* ((b (byte s i))
-             (sup? (and (fx= b 64) (at-kw-here? s i n "@supports")))
-             (at? (or sup? (and (fx= b 64) (at-kw-here? s i n "@media")))))
-        (if at?
+    (if (fx>= i n) (if (fx> n st) (strbuf-push-slice! sb s st n) sb)
+      (let* ((b (lim/lim-b-at s i)) (sup? (and (fx= b 64) (at-kw-here? s i n "@supports"))))
+        (if (or sup? (and (fx= b 64) (at-kw-here? s i n "@media")))
           (let* (((s0 !strbuf) (if (fx> i st) (strbuf-push-slice! sb s st i) sb))
                  (hstart (fx+ i (if sup? 9 6)))
-                 (lb (scan-media-hdr s hstart (ws/imin n (fx+ hstart 512)) 0 0)))
+                 (lb (scan-at-hdr s hstart (ws/imin n (fx+ hstart 512)) 0 0 nil nil)))
             (if (fx< lb 0)
-              (let ((nxt (skip-bad-at s hstart n 0 0 nil))) (eval-media-go s nxt n nxt vw vh dark depth s0))
+              (let ((nxt (scan-at-hdr s hstart n 0 0 nil t))) (eval-media-go s nxt n nxt vw vh dark depth s0))
               (let ((rb (w14/v14-find-block-close s (fx+ lb 1) n 1)))
                 (if (fx< rb 0) s0
                   (let* ((hdr (sub s hstart lb))
-                         (ok (and (fx< depth (MEDIA-MAX-DEPTH)) (if sup? (w16/v16-supports-matches? hdr) (eval-media-query-checked? hdr vw vh dark))))
+                         (ok (and (fx< depth 8) (if sup? (w16/v16-supports-matches? hdr) (eval-media-query-checked? hdr vw vh dark))))
                          ((s1 !strbuf) (if ok (eval-media-go s (fx+ lb 1) rb (fx+ lb 1) vw vh dark (fx+ depth 1) s0) s0)))
                     (eval-media-go s (fx+ rb 1) n (fx+ rb 1) vw vh dark depth s1))))))
           (let ((sk (w14/v14-skip-css-atom s i n b t)))
@@ -201,16 +157,10 @@
   ;; Evaluate all `@media (...) { ... }` blocks in `css` for `(vw, vh, dark)`: unwraps matching blocks,
   ;; strips non-matching blocks, and fails closed on malformed blocks without losing surrounding rules.
   (def css-eval-media-sheets ((css str) (vw i64) (vh i64) (dark bool)) -> str
-    (let* ((n (len css)) (vw-g (ws/clampi vw -1000000 1000000)) (vh-g (ws/clampi vh -1000000 1000000))
-           (ok-vp (fx= (vs/sec-media-scroll-ok vw-g vh-g 0 0 0 0) 1))
-           (vw1 (if ok-vp vw-g (ws/clampi vw-g 1 8192))) (vh1 (if ok-vp vh-g (ws/clampi vh-g 1 8192))))
-      (cond
-        ((fx= n 0) "")
-        ((fx< (bytes-find-byte css 0 64) 0) css)
-        ((fx> n (MEDIA-MAX-BYTES))
-         (let ((t0 (sub css 0 (MEDIA-MAX-BYTES))))
-           (strbuf-to-str (eval-media-go t0 0 (len t0) 0 vw1 vh1 dark 0 (strbuf-new 1024)))))
-        (t (strbuf-to-str (eval-media-go css 0 n 0 vw1 vh1 dark 0 (strbuf-new (ws/imin n 16384))))))))
+    (let ((n (len css)))
+      (if (or (fx= n 0) (fx< (bytes-find-byte css 0 64) 0)) css
+        (let* ((p (clamp-vp vw vh)) (m (ws/imin n 1048576)))
+          (strbuf-to-str (eval-media-go css 0 m 0 (fxand p 4294967295) (fxshr p 32) dark 0 (strbuf-new (ws/imin m 16384))))))))
 
   ;; --- Interactive `<details>` / `<summary>` & `<select>` Helpers ---
 
@@ -219,20 +169,6 @@
 
   ;; Control-value map key for a `<select>` element's selected option value.
   (def select-state-key ((id str)) -> str (cat "__select:" id))
-
-  ;; Resolve whether a `<details>` element is currently open (supports V12 `"__details:<id>"` and V10 `"det:<id>"`).
-  (def details-open? ((nd lh/LegacyNode) (ctrl-vals (map str str)) (over (map str str))) -> bool
-    (let* ((attrs (lh/legacynode-attrs nd))
-           (id0 (ws/trim (ws/gs attrs "id")))
-           (base (if (fx> (len id0) 0) id0 (cat "_" (lim/lim-i64->str (lh/legacynode-dom-id nd)))))
-           (k12 (details-state-key base))
-           (k10 (cat "det:" base)))
-      (cond
-        ((ws/hs ctrl-vals k12) (equal (ws/gs ctrl-vals k12) "open"))
-        ((ws/hs over k12) (equal (ws/gs over k12) "open"))
-        ((ws/hs ctrl-vals k10) (equal (ws/gs ctrl-vals k10) "1"))
-        ((ws/hs over k10) (equal (ws/gs over k10) "1"))
-        (t (ws/hs attrs "open")))))
 
   ;; Next persisted `<details>` state string when toggled (`"open"` <-> `"closed"`).
   (def details-toggle-val ((open? bool)) -> str (if open? "closed" "open"))
@@ -247,7 +183,7 @@
   (def- non-sum-go ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
     (if (null cs)
       (reverse acc)
-      (non-sum-go (cdr cs) (if (equal (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
+      (non-sum-go (cdr cs) (if (lim/lim-se? (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
 
   ;; Visible body children of `<details>`: empty when closed, all non-`<summary>` children when open.
   (def details-body-children ((nd lh/LegacyNode) (open? bool)) -> (list lh/LegacyNode)
@@ -256,7 +192,7 @@
   ;; Scan `opts` for exact 0-based index `want-idx >= 0` (when non-negative) or first option matching value `want-val`, returning `((val . lbl) . idx)` or `nil`.
   (def- opt-pick ((opts (list (pair str str))) (want-idx i64) (want-val str) (i i64)) -> (? (pair (pair str str) i64))
     (cond ((null opts) nil)
-          ((if (fx>= want-idx 0) (fx= i want-idx) (equal (car (car opts)) want-val)) (cons (car opts) i))
+          ((if (fx>= want-idx 0) (fx= i want-idx) (lim/lim-se? (car (car opts)) want-val)) (cons (car opts) i))
           (t (opt-pick (cdr opts) want-idx want-val (fx+ i 1)))))
 
   ;; Look up `k` in `m`, returning value or `nil`.
@@ -276,8 +212,8 @@
                             (ctrl-vals (map str str)) (over (map str str))) -> (pair str (pair str str))
     (let* ((sc (ws/select-scan nd)) (opts (car sc)) (si (cdr sc)) (nopt (len opts))
            (k12 (select-state-key ctl-id)) (cv12 (mget ctrl-vals k12)) (iv (if (null cv12) (mget over k12) nil))
-           (pidx (if (and (not (null iv)) (fx= (len iv) 2) (fx= (byte iv 0) 2) (fx>= (byte iv 1) 48) (fx<= (byte iv 1) 112))
-                   (fx- (byte iv 1) 48) -1))
+           (pidx (if (and (not (null iv)) (fx= (len iv) 2) (fx= (lim/lim-b-at iv 0) 2) (fx>= (lim/lim-b-at iv 1) 48) (fx<= (lim/lim-b-at iv 1) 112))
+                   (fx- (lim/lim-b-at iv 1) 48) -1))
            (ev (cond ((not (null cv12)) cv12) ((not (null iv)) iv) (t (sel-ov-get ctl-id name ctrl-vals over))))
            (widx (cond ((null ev) (if (fx>= si 0) si 0)) ((fx>= pidx 0) pidx) (t -1)))
            (hit0 (if (and (not (null iv)) (fx>= pidx nopt)) nil (opt-pick opts widx (if (null ev) "" ev) 0)))
@@ -285,17 +221,8 @@
            (val (if (not (null hit)) (car (car hit)) ""))
            (lbl (if (not (null hit)) (cdr (car hit)) ""))
            (idx (if (not (null hit)) (cdr hit) 0))
-           (nxt (if (fx<= nopt 0) "" (cat (bytes-byte 2) (bytes-byte (fx+ 48 (fxmod (fx+ idx 1) nopt)))))))
+           (nxt (if (fx<= nopt 0) "" (cat (bytes-byte 2) (bytes-byte (fx+ 48 (lim/lim-fxmod (fx+ idx 1) nopt)))))))
       (cons val (cons lbl nxt))))
-
-  ;; Resolve `<select>` selected option value and option list from control-value map / overrides / defaults.
-  (def select-resolve-value ((nd lh/LegacyNode) (ctl-id str) (name str)
-                             (ctrl-vals (map str str)) (over (map str str))) -> (tuple str (list (pair str str)))
-    (vec (car (select-resolve-full nd ctl-id name ctrl-vals over)) (ws/select-options nd)))
-
-  ;; Cycle `<select>` to the next option value (wraps cleanly to the first option).
-  (def select-cycle-value ((opts (list (pair str str))) (cur str)) -> str
-    (ws/select-next-val opts cur))
 
   ;; True when `k` is a persisted UI toggle key (`__details:`, `__select:`, or V10 `det:`, `sel:`, `chk:`, `rad:`).
   (def- ui-key-prefix? ((k str)) -> bool
@@ -311,82 +238,37 @@
 
   ;; Copy persisted UI toggle keys (`__details:*`, `__select:*`, `det:*`, `sel:*`, `chk:*`, `rad:*`) from src into dst.
   (def merge-ui-keys-v12 ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
-    (if (null ks)
-      dst
-      (let ((k (car ks)))
-        (merge-ui-keys-v12 (if (ui-key-prefix? k) (ws/ps dst k (ws/gs src k)) dst) src (cdr ks)))))
+    (if (null ks) dst
+      (let ((k (car ks))) (merge-ui-keys-v12 (if (ui-key-prefix? k) (ws/ps dst k (ws/gs src k)) dst) src (cdr ks)))))
 
-  ;; --- Bounded Live Find-in-Page (`find-in-boxes-v12-json`) ---
+  ;; --- Bounded Live Find-in-Page (`web-find-in-page-v12-json`) ---
 
-  (def- find-boxes-go ((bs (vec a)) (i i64) (n i64) (qlo str) (max-m i64) (with-idx? bool)
-                       (gx (fn (a) i64)) (gy-at (fn (i64 a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))
-                       (gt (fn (a) str)) (gfixed (fn (i64) bool)) (gvis (fn (i64 a) bool))
-                       (cnt i64) (sb !strbuf)) -> (pair (pair i64 bool) str)
+  (def- jki ((sb !strbuf) (k str) (v i64)) -> !strbuf (strbuf-push-str! (strbuf-push-str! sb k) (lim/lim-i64->str v)))
+
+  (def- find-boxes-go ((bs (vec FindBox)) (i i64) (n i64) (qlo str) (cnt i64) (sb !strbuf)) -> (pair (pair i64 bool) str)
     (cond
       ((fx>= i n) (cons (cons cnt nil) (strbuf-to-str sb)))
-      ((or (fx>= i 8192)
-           (not (fx= (vs/sec-find-budget-ok (ws/clampi (len qlo) -1000000 1000000)
-                                            (ws/clampi cnt -1000000 1000000)
-                                            (ws/clampi i -1000000 1000000)) 1)))
+      ((or (fx>= i 8192) (not (fx= (vs/sec-find-budget-ok (ws/clampi (len qlo) -1000000 1000000) cnt i) 1)))
        (cons (cons cnt t) (strbuf-to-str sb)))
-      (t
-       (let* ((b (at bs i))
-              (txt (funcall gt b)))
-         (cond
-           ((or (fx= (len txt) 0)
-                (not (funcall gvis i b))
-                (fx< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
-            (find-boxes-go bs (fx+ i 1) n qlo max-m with-idx? gx gy-at gw gh gt gfixed gvis cnt sb))
-           ((fx>= cnt max-m) (cons (cons cnt t) (strbuf-to-str sb)))
-           (t
-            (let* ((snip (if (fx> (len txt) 120) (sub txt 0 (_cu/g-clip-at txt 120)) txt))
-                   ((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
-                   ((s1 !strbuf) (if with-idx? (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 "{\"idx\":") (lim/lim-i64->str cnt)) ",\"x\":") (strbuf-push-str! s1 "{\"x\":")))
-                   ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 (lim/lim-i64->str (funcall gx b))) ",\"y\":") (lim/lim-i64->str (funcall gy-at i b))) ",\"w\":"))
-                   ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 (lim/lim-i64->str (funcall gw b))) ",\"h\":") (lim/lim-i64->str (funcall gh b))))
-                   ((s1 !strbuf) (if with-idx? (strbuf-push-str! s1 (if (funcall gfixed i) ",\"fixed\":true" ",\"fixed\":false")) s1))
-                   ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ",\"snippet\":\"") (wm/web-json-escape snip)) "\"}")))
-              (find-boxes-go bs (fx+ i 1) n qlo max-m with-idx? gx gy-at gw gh gt gfixed gvis (fx+ cnt 1) s2))))))))
-
-  ;; Polymorphic bounded Live Find-in-Page with lazy per-match fixed Y projection, `fixed` flag, and clip visibility.
-  ;; Rejects empty or oversized (> 256 B) queries immediately before scanning any boxes.
-  (def (find-in-boxes-v12-ext-json a) ((bs (vec a)) (query str)
-                                       (gx (fn (a) i64)) (gy-at (fn (i64 a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))
-                                       (gt (fn (a) str)) (gfixed (fn (i64) bool)) (gvis (fn (i64 a) bool))) -> str
-    (let* ((q0 (ws/trim query))
-           (ql (len q0)))
-      (if (or (fx= ql 0) (fx> ql (FIND-MAX-QUERY))
-              (not (fx= (vs/sec-find-budget-ok (ws/clampi ql -1000000 1000000) 0 0) 1)))
-        "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[]}"
-        (let* ((qlo (bytes-ascii-downcase q0))
-               (r (find-boxes-go bs 0 (len bs) qlo (FIND-MAX-MATCHES) t gx gy-at gw gh gt gfixed gvis 0 (strbuf-new 256)))
-               ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 256) "{\"ok\":true,\"query\":\"") (wm/web-json-escape q0)))
-               ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb "\",\"count\":") (lim/lim-i64->str (car (car r)))))
-               ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb ",\"truncated\":") (if (cdr (car r)) "true" "false")))
-               ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb ",\"matches\":[") (cdr r)) "]}")))
-          (strbuf-to-str sb)))))
-
-  ;; Polymorphic bounded Live Find-in-Page returning V12 JSON with `query`, `count`, `truncated`, and `matches`.
-  (def (find-in-boxes-v12-json a) ((bs (vec a)) (query str)
-                                   (gx (fn (a) i64)) (gy (fn (a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))
-                                   (gt (fn (a) str))) -> str
-    (find-in-boxes-v12-ext-json bs query gx (lambda ((_i i64) (b a)) -> i64 (funcall gy b)) gw gh gt
-                                (lambda ((_i i64)) -> bool nil) (lambda ((_i i64) (_b a)) -> bool t)))
+      (t (let* ((b (at bs i)) (txt (findbox-text b)))
+           (cond
+             ((or (fx= (len txt) 0) (fx< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
+              (find-boxes-go bs (fx+ i 1) n qlo cnt sb))
+             ((fx>= cnt 256) (cons (cons cnt t) (strbuf-to-str sb)))
+             (t (let* ((snip (if (fx> (len txt) 120) (sub txt 0 (_cu/g-clip-at txt 120)) txt))
+                       ((s1 !strbuf) (jki (jki (jki (jki (jki (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)) "{\"idx\":" cnt) ",\"x\":" (findbox-x b)) ",\"y\":" (findbox-y b)) ",\"w\":" (findbox-w b)) ",\"h\":" (findbox-h b)))
+                       ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ",\"fixed\":false,\"snippet\":\"") (wm/web-json-escape snip)) "\"}")))
+                  (find-boxes-go bs (fx+ i 1) n qlo (fx+ cnt 1) s2))))))))
 
   ;; Standalone V12 Find-in-Page over `(vec FindBox)`.
   (def web-find-in-page-v12-json ((bs (vec FindBox)) (query str)) -> str
-    (find-in-boxes-v12-json bs query findbox-x findbox-y findbox-w findbox-h findbox-text))
-
-  ;; Legacy V9 Find-in-Page JSON helper (up to 64 matches) for `web_engine.aln` delegation.
-  (def (find-text-legacy-json a) ((bs (vec a)) (query str)
-                                  (gx (fn (a) i64)) (gy (fn (a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))
-                                  (gt (fn (a) str))) -> str
-    (let ((qlo (bytes-ascii-downcase (ws/trim query))))
-      (if (or (fx= (len qlo) 0) (fx> (len qlo) (FIND-MAX-QUERY)))
-        "{\"ok\":true,\"count\":0,\"matches\":[]}"
-        (let ((r (find-boxes-go bs 0 (len bs) qlo 64 nil gx (lambda ((_i i64) (b a)) -> i64 (funcall gy b)) gw gh gt
-                                (lambda ((_i i64)) -> bool nil) (lambda ((_i i64) (_b a)) -> bool t) 0 (strbuf-new 256))))
-          (cat "{\"ok\":true,\"count\":" (lim/lim-i64->str (car (car r))) ",\"matches\":[" (cdr r) "]}")))))
+    (let* ((q0 (ws/trim query)) (ql (len q0)))
+      (if (or (fx= ql 0) (fx> ql 256) (not (fx= (vs/sec-find-budget-ok ql 0 0) 1)))
+        "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[]}"
+        (let* ((r (find-boxes-go bs 0 (len bs) (bytes-ascii-downcase q0) 0 (strbuf-new 256)))
+               ((s1 !strbuf) (jki (strbuf-push-str! (strbuf-push-str! (strbuf-new 256) "{\"ok\":true,\"query\":\"") (wm/web-json-escape q0)) "\",\"count\":" (car (car r))))
+               ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ",\"truncated\":") (if (cdr (car r)) "true" "false")) ",\"matches\":[") (cdr r))))
+          (strbuf-to-str (strbuf-push-str! s2 "]}"))))))
 
   ;; --- `overflow: hidden / scroll / auto` Scroll-Region Clipping Helpers ---
 
@@ -395,28 +277,15 @@
 
   ;; Return `c` with updated `(y, h, b0, b1)`, preserving packed O(1) `(ntot, nh, ovf)` counters.
   (def clip-with-ybh ((c PaintClip) (y i64) (h i64) (b0 i64) (b1 i64)) -> PaintClip
-    (make-paintclipdata b0 b1 (paintclipdata-x c) y (paintclipdata-w c) h (paintclipdata-ovf-pk c) (paintclipdata-content-h c) (paintclipdata-clip-depth c) (paintclipdata-own-depth c) (paintclipdata-owner-lid c)))
+    (clip-upd c b0 b1 (paintclipdata-x c) y (paintclipdata-w c) h (paintclipdata-ovf-pk c) (paintclipdata-content-h c)))
   ;; Return `c` with updated `(x, y)` document coordinates, preserving packed O(1) counters.
   (def clip-with-xy ((c PaintClip) (x i64) (y i64)) -> PaintClip
-    (make-paintclipdata (paintclipdata-b0 c) (paintclipdata-b1 c) x y (paintclipdata-w c) (paintclipdata-h c) (paintclipdata-ovf-pk c) (paintclipdata-content-h c) (paintclipdata-clip-depth c) (paintclipdata-own-depth c) (paintclipdata-owner-lid c)))
+    (clip-upd c (paintclipdata-b0 c) (paintclipdata-b1 c) x y (paintclipdata-w c) (paintclipdata-h c) (paintclipdata-ovf-pk c) (paintclipdata-content-h c)))
   ;; Clear packed O(1) head counters after a length-changing clip splice (`shift-clips` / `sw-clips`) in O(1).
   (def clip-clear-head ((cs (list PaintClip))) -> (list PaintClip)
     (if (null cs) nil
       (let ((c (car cs)))
-        (cons (make-paintclipdata (paintclipdata-b0 c) (paintclipdata-b1 c) (paintclipdata-x c) (paintclipdata-y c) (paintclipdata-w c) (paintclipdata-h c) (paintclip-overflow c) (paintclipdata-content-h c) (paintclipdata-clip-depth c) (paintclipdata-own-depth c) (paintclipdata-owner-lid c)) (cdr cs)))))
-
-  ;; Inner splice worker for `shift-clips`.
-  (def- shift-clips-go ((cs (list PaintClip)) (n0 i64) (n1 i64) (dk i64) (nw (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
-    (if (or (null cs) (fx< (paintclipdata-b0 (car cs)) n0))
-      (append (reverse acc) (if (null nw) cs (append (shift-clips-go nw 0 0 n0 nil nil) cs)))
-      (let ((c (car cs)))
-        (shift-clips-go (cdr cs) n0 n1 dk nw
-          (if (fx>= (paintclipdata-b0 c) n1) (cons (clip-with-ybh c (paintclipdata-y c) (paintclipdata-h c) (fx+ (paintclipdata-b0 c) dk) (fx+ (paintclipdata-b1 c) dk)) acc) acc)))))
-
-  ;; Splice/shift `PaintClip` box ranges: shift `[n1..)` by `dk`, drop `[n0..n1)`, and insert `nw` shifted by `+n0`.
-  (def shift-clips ((cs (list PaintClip)) (n0 i64) (n1 i64) (dk i64) (nw (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
-    (let ((r (shift-clips-go cs n0 n1 dk nw acc)))
-      (if (or (fx< n0 n1) (not (null nw))) (clip-clear-head r) r)))
+        (cons (clip-upd c (paintclipdata-b0 c) (paintclipdata-b1 c) (paintclipdata-x c) (paintclipdata-y c) (paintclipdata-w c) (paintclipdata-h c) (paintclip-overflow c) (paintclipdata-content-h c)) (cdr cs)))))
 
   ;; Number of `overflow: hidden` (code 1) clips in cs (fallback when head carries no packed O(1) counters).
   (def- count-hidden-clips ((cs (list PaintClip)) (acc i64)) -> i64
@@ -428,27 +297,16 @@
 
   ;; Append a PaintClip with static depth `cd`, own depth `od`, and owning layer id `olid` in strict O(1) time (preserving 256-entry scroll & hidden fail-closed budgets).
   (def push-paint-clip-do ((cs (list PaintClip)) (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64) (cd i64) (od i64) (olid i64)) -> (list PaintClip)
-    (let* ((raw0 (if (null cs) 0 (paintclipdata-ovf-pk (car cs))))
-           (nt0 (fxshr raw0 16))
+    (let* ((raw0 (if (null cs) 0 (paintclipdata-ovf-pk (car cs)))) (nt0 (fxshr raw0 16))
            (ntot (if (or (null cs) (fx> nt0 0)) nt0 (len cs)))
            (nh (if (or (null cs) (fx> nt0 0)) (fxand (fxshr raw0 4) 4095) (count-hidden-clips cs 0))))
-      (if (fx> ovf 1)
-        (if (fx< ntot 256) (cons (make-paintclipdata b0 b1 x y w h (pack-clip-ovf (fx+ ntot 1) nh ovf) h0 cd od olid) cs) cs)
-        (cond
-          ((fx< nh 256) (cons (make-paintclipdata b0 b1 x y w h (pack-clip-ovf (fx+ ntot 1) (fx+ nh 1) ovf) h0 cd od olid) cs))
-          ((fx= nh 256) (cons (make-paintclipdata b0 b1 0 0 0 0 (pack-clip-ovf (fx+ ntot 1) 257 1) 0 -1 1000000 -1) cs))
-          (t (let ((hd (car cs)))
-               (if (and (fx= (paintclip-overflow hd) 1) (fx= (paintclipdata-w hd) 0) (fx= (paintclipdata-h hd) 0))
-                 (cons (clip-with-ybh hd 0 0 (ws/imin (paintclipdata-b0 hd) b0) (ws/imax (paintclipdata-b1 hd) b1)) (cdr cs))
-                 cs)))))))
-
-  ;; Append a PaintClip with static depth `cd` and own depth `od` (`owner-lid = -1`).
-  (def push-paint-clip-d ((cs (list PaintClip)) (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64) (cd i64) (od i64)) -> (list PaintClip)
-    (push-paint-clip-do cs b0 b1 x y w h ovf h0 cd od -1))
-
-  ;; Append a PaintClip with default unescaped depths (`cd = -1`, `od = 1000000`).
-  (def push-paint-clip ((cs (list PaintClip)) (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64)) -> (list PaintClip)
-    (push-paint-clip-do cs b0 b1 x y w h ovf h0 -1 1000000 -1))
+      (cond
+        ((fx> ovf 1) (if (fx< ntot 256) (cons (make-paintclipdata b0 b1 x y w h (pack-clip-ovf (fx+ ntot 1) nh ovf) h0 cd od olid) cs) cs))
+        ((fx< nh 256) (cons (make-paintclipdata b0 b1 x y w h (pack-clip-ovf (fx+ ntot 1) (fx+ nh 1) ovf) h0 cd od olid) cs))
+        ((fx= nh 256) (cons (make-paintclipdata b0 b1 0 0 0 0 (pack-clip-ovf (fx+ ntot 1) 257 1) 0 -1 1000000 -1) cs))
+        (t (let ((hd (car cs)))
+             (if (and (fx= (paintclip-overflow hd) 1) (fx= (paintclipdata-w hd) 0) (fx= (paintclipdata-h hd) 0))
+               (cons (clip-with-ybh hd 0 0 (ws/imin (paintclipdata-b0 hd) b0) (ws/imax (paintclipdata-b1 hd) b1)) (cdr cs)) cs))))))
 
   ;; Intersect two physical-pixel `ClipRect` values.
   (def- intersect-clip ((a r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> r/ClipRect
@@ -460,8 +318,8 @@
 
   ;; Intersect `cur` with `PaintClip` `c` projected to physical pixels at Q4 DPR `q` and scroll `scroll`.
   (def- clip-inter-q ((cur r/ClipRect) (c PaintClip) (q i64) (scroll i64)) -> r/ClipRect
-    (intersect-clip cur (fx/ (fx* (paintclipdata-x c) q) 16) (fx/ (fx* (fx- (paintclipdata-y c) scroll) q) 16)
-      (fx/ (fx* (fx+ (paintclipdata-x c) (paintclipdata-w c)) q) 16) (fx/ (fx* (fx- (fx+ (paintclipdata-y c) (paintclipdata-h c)) scroll) q) 16)))
+    (intersect-clip cur (lim/lim-fxd (fx* (paintclipdata-x c) q) 16) (lim/lim-fxd (fx* (fx- (paintclipdata-y c) scroll) q) 16)
+      (lim/lim-fxd (fx* (fx+ (paintclipdata-x c) (paintclipdata-w c)) q) 16) (lim/lim-fxd (fx* (fx- (fx+ (paintclipdata-y c) (paintclipdata-h c)) scroll) q) 16)))
 
   ;; True when document point `(x, y)` lies inside `PaintClip` `c`.
   (def- clip-pt-in? ((c PaintClip) (x i64) (y i64)) -> bool
@@ -663,7 +521,7 @@
     (let* ((h (ws/clampi (paintclipdata-h c) 0 10000000))
            (ch (ws/imax 1 (ws/imax h (ws/clampi (paintclipdata-content-h c) 0 10000000))))
            (track-h (ws/imax 8 (fx- h 4)))
-           (thumb-h (if (fx<= h 0) 8 (ws/clampi (fx/ (fx* track-h h) ch) 12 track-h))))
+           (thumb-h (if (fx<= h 0) 8 (ws/clampi (lim/lim-fxd (fx* track-h h) ch) 12 track-h))))
       (vec (fx- (fx+ (paintclipdata-x c) (paintclipdata-w c)) 5) (fx+ (paintclipdata-y c) 2) 3 thumb-h)))
 
   ;; True when any overflow clip in `cs[k, nc)` renders a scrollbar overlapping CSS rows `[s0, s1)`.
@@ -686,6 +544,11 @@
         (view-remap-clips cs (fx+ k 1) nc n pf
           (if (fx< nb0 nb1) (cons (clip-with-ybh c (paintclipdata-y c) (paintclipdata-h c) nb0 nb1) acc) acc)))))
 
+  ;; Intersect optional `ClipRect` `pr` with `PaintClip` `c`'s document rectangle.
+  (def- clip-inter-opt ((pr (? r/ClipRect)) (c PaintClip)) -> r/ClipRect
+    (let ((x0 (paintclipdata-x c)) (y0 (paintclipdata-y c)) (x1 (fx+ (paintclipdata-x c) (paintclipdata-w c))) (y1 (fx+ (paintclipdata-y c) (paintclipdata-h c))))
+      (if (null pr) (r/make-cliprect x0 y0 x1 y1) (intersect-clip pr x0 y0 x1 y1))))
+
   ;; Advance depth-tracked laminar active-PaintClip cursor `(rem . (dep . stk))` to descending `bi` in `[b0, b1)`, stopping at `tl` (strictly O(B + C)).
   (def v12-clip-step-d ((cur (pair (list PaintClip) (pair i64 (list (pair PaintClip r/ClipRect))))) (tl (list PaintClip)) (b0 i64) (b1 i64) (bi i64)) -> (pair (list PaintClip) (pair i64 (list (pair PaintClip r/ClipRect))))
     (let* ((xs (car cur)) (ds (cdr cur)) (dep (car ds)) (stk (cdr ds)))
@@ -693,24 +556,15 @@
             ((or (null xs) (eq xs tl)) cur)
             (t (let ((c (car xs)))
                  (if (fx<= (paintclipdata-b1 c) bi) cur
-                   (let* ((ok (and (fx> (paintclip-overflow c) 0) (fx>= (paintclipdata-b0 c) b0) (fx<= (paintclipdata-b1 c) b1) (fx<= (paintclipdata-b0 c) bi)))
-                          (x0 (paintclipdata-x c)) (y0 (paintclipdata-y c)) (x1 (fx+ x0 (paintclipdata-w c))) (y1 (fx+ y0 (paintclipdata-h c)))
-                          (r (if (null stk) (r/make-cliprect x0 y0 x1 y1) (intersect-clip (cdr (car stk)) x0 y0 x1 y1))))
-                     (v12-clip-step-d (cons (cdr xs) (if ok (cons (fx+ dep 1) (cons (cons c r) stk)) ds)) tl b0 b1 bi))))))))
-
-  ;; Advance laminar active-PaintClip cursor `(rem . stk)` to descending `bi` in `[b0, b1)` (backwards-compatible wrapper over `v12-clip-step-d`).
-  (def v12-clip-step ((cur (pair (list PaintClip) (list (pair PaintClip r/ClipRect)))) (tl (list PaintClip)) (b0 i64) (b1 i64) (bi i64)) -> (pair (list PaintClip) (list (pair PaintClip r/ClipRect)))
-    (let ((r (v12-clip-step-d (cons (car cur) (cons 0 (cdr cur))) tl b0 b1 bi))) (cons (car r) (cdr (cdr r)))))
+                   (let ((ok (and (fx> (paintclip-overflow c) 0) (fx>= (paintclipdata-b0 c) b0) (fx<= (paintclipdata-b1 c) b1) (fx<= (paintclipdata-b0 c) bi))))
+                     (v12-clip-step-d (cons (cdr xs) (if ok (cons (fx+ dep 1) (cons (cons c (clip-inter-opt (if (null stk) nil (cdr (car stk))) c)) stk)) ds)) tl b0 b1 bi))))))))
 
   ;; Push reversed pending `stk` frames `ps` onto effective-rect cache stack `ec` (tail-recursive, inlined `clip-applies-abs?`).
   (def- eff-push-all ((ps (list (list (pair PaintClip r/ClipRect)))) (ec (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect))))
                       (ab0 i64) (ab1 i64) (es (list i64))) -> (list (pair (list (pair PaintClip r/ClipRect)) (? r/ClipRect)))
     (if (null ps) ec
       (let* ((sn (car ps)) (c (car (car sn))) (pr (if (null ec) nil (cdr (car ec))))
-             (nr (if (not (clip-applies-abs? c ab0 ab1 es)) pr
-                   (let ((x0 (paintclipdata-x c)) (y0 (paintclipdata-y c)))
-                     (if (null pr) (r/make-cliprect x0 y0 (fx+ x0 (paintclipdata-w c)) (fx+ y0 (paintclipdata-h c)))
-                       (intersect-clip pr x0 y0 (fx+ x0 (paintclipdata-w c)) (fx+ y0 (paintclipdata-h c))))))))
+             (nr (if (clip-applies-abs? c ab0 ab1 es) (clip-inter-opt pr c) pr)))
         (eff-push-all (cdr ps) (cons (cons sn nr) ec) ab0 ab1 es))))
 
   ;; Align cached effective-rect stack `(ec, d0)` with new clip stack `(stk, d1)` at their exact LCA in strict O(k + m) time (zero ancestor rescan!).
@@ -738,17 +592,11 @@
       (cons (ws/imax t0 (if vert? (r/cliprect-y0 r) (r/cliprect-x0 r)))
             (ws/imin t1 (if vert? (r/cliprect-y1 r) (r/cliprect-x1 r))))))
 
-  ;; True when an overflow clip in `cs` belongs to the `[b0, b1)` abs layer itself (constraining its own descendants' scroll extent).
-  (def clip-covers-layer? ((cs (list PaintClip)) (b0 i64) (b1 i64)) -> bool
-    (cond ((null cs) nil)
-          ((let ((c (car cs))) (and (fx> (paintclip-overflow c) 0) (fx>= (paintclipdata-b0 c) b0) (fx<= (paintclipdata-b0 c) (fx+ b0 1)) (fx= (paintclipdata-b1 c) b1))) t)
-          (t (clip-covers-layer? (cdr cs) b0 b1))))
-
   ;; Transform one `PaintClip` about `tr`, preserving horizontal-only vertical sentinels and packed O(1) counters.
   (def v12-tr-one-clip ((c PaintClip) (tr w14/TrRect)) -> PaintClip
     (let* ((y (paintclipdata-y c)) (h (paintclipdata-h c)) (sent? (and (fx= y -1000000) (fx= h 11000000))))
-      (make-paintclipdata (paintclipdata-b0 c) (paintclipdata-b1 c) (w14/v14-tr-x (paintclipdata-x c) tr) (if sent? y (w14/v14-tr-y y tr))
-        (w14/v14-tr-w (paintclipdata-w c) tr) (if sent? h (w14/v14-tr-h h tr)) (paintclipdata-ovf-pk c) (if sent? (paintclipdata-content-h c) (w14/v14-tr-h (paintclipdata-content-h c) tr)) (paintclipdata-clip-depth c) (paintclipdata-own-depth c) (paintclipdata-owner-lid c))))
+      (clip-upd c (paintclipdata-b0 c) (paintclipdata-b1 c) (w14/v14-tr-x (paintclipdata-x c) tr) (if sent? y (w14/v14-tr-y y tr))
+        (w14/v14-tr-w (paintclipdata-w c) tr) (if sent? h (w14/v14-tr-h h tr)) (paintclipdata-ovf-pk c) (if sent? (paintclipdata-content-h c) (w14/v14-tr-h (paintclipdata-content-h c) tr)))))
 
   ;; Transform newly added `PaintClip` rectangles in `[xs..tl)` (`b0 >= n0`) about `tr`.
   (def v12-tr-clips ((xs (list PaintClip)) (tl (list PaintClip)) (n0 i64) (tr w14/TrRect) (acc (list PaintClip))) -> (list PaintClip)

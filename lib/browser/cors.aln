@@ -8,20 +8,11 @@
 ;;;   4. Cross-Origin-Resource-Policy (`same-origin`, `same-site`, `cross-origin`, fail-closed on unknown).
 
 (module browser.cors
-  (export CORS-SAME-ORIGIN CORS-NO-CORS CORS-CORS
-          CRED-OMIT CRED-SAME-ORIGIN CRED-INCLUDE
-          CorsReq make-corsreq corsreq-p
-          corsreq-origin corsreq-target corsreq-method corsreq-headers corsreq-mode corsreq-creds
-          CorsDecision CorsAllow CorsNeedPreflight CorsDeny
-           cors-is-safelisted-header?
-          cors-send-credentials? cors-non-safelisted-headers cors-needs-preflight?
-          cors-check-request cors-check-response cors-check-preflight-response
-           corp-check-response
-          sri-sha256-b64 sri-token-valid? sri-verify-bytes)
+  (export CORS-SAME-ORIGIN CORS-NO-CORS CORS-CORS CRED-OMIT CRED-SAME-ORIGIN CRED-INCLUDE CorsReq make-corsreq CorsDecision CorsAllow CorsNeedPreflight CorsDeny cors-is-safelisted-header? cors-send-credentials? cors-non-safelisted-headers cors-check-request cors-check-response cors-check-preflight-response corp-check-response sri-sha256-b64 sri-token-valid? sri-verify-bytes)
 
   (import result :as res)
   (import common_util :as _cu)
-  (import browser.sec_url :as u)
+  (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Fetch CORS mode constants.
   (def CORS-SAME-ORIGIN () -> i64 0)
@@ -102,7 +93,7 @@
 
   ;; True when `method` is a WHATWG CORS-safelisted method (exact uppercase GET, HEAD, or POST).
   (def- cors-is-safelisted-method? ((method str)) -> bool
-    (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+    (or (se? method "GET") (se? method "HEAD") (se? method "POST")))
 
   ;; True when a CORS-safelisted header value omits unsafe punctuation bytes (`"():<>?@[\]{}`).
   (def- safe-hdr-bytes-loop ((s str) (i i64) (n i64)) -> bool
@@ -141,15 +132,15 @@
       (cond
         ((or (not (token-clean? ln)) (not (val-clean? tv)) (fx> (len tv) 128))
          nil)
-        ((equal ln "accept") (safe-hdr-bytes-loop tv 0 (len tv)))
-        ((or (equal ln "accept-language") (equal ln "content-language"))
+        ((se? ln "accept") (safe-hdr-bytes-loop tv 0 (len tv)))
+        ((or (se? ln "accept-language") (se? ln "content-language"))
          (lang-hdr-bytes-loop tv 0 (len tv)))
-        ((equal ln "content-type")
+        ((se? ln "content-type")
          (and (safe-hdr-bytes-loop tv 0 (len tv))
               (let ((ess (mime-essence tv)))
-                (or (equal ess "application/x-www-form-urlencoded")
-                    (equal ess "multipart/form-data")
-                    (equal ess "text/plain")))))
+                (or (se? ess "application/x-www-form-urlencoded")
+                    (se? ess "multipart/form-data")
+                    (se? ess "text/plain")))))
         (t nil))))
 
   ;; True if string `x` is already in list `xs`.
@@ -192,7 +183,7 @@
       (t nil)))
 
   ;; True when a cross-origin CORS request requires a preflight OPTIONS exchange.
-  (def cors-needs-preflight? ((req CorsReq)) -> bool
+  (def- cors-needs-preflight? ((req CorsReq)) -> bool
     (and (fx= (corsreq-mode req) (CORS-CORS))
          (not (u/origin-same? (corsreq-origin req) (corsreq-target req)))
          (or (not (cors-is-safelisted-method? (corsreq-method req)))
@@ -279,15 +270,15 @@
              ((not (val-clean? acao)) (res/Err "ERR_CORS_ACAO: invalid header value"))
              (cred-incl?
               (cond
-                ((equal acao "*")
+                ((se? acao "*")
                  (res/Err "ERR_CORS_WILDCARD_CREDS: ACAO '*' forbidden with credentials"))
                 ((u/origin-opaque orig)
                  (res/Err "ERR_CORS_OPAQUE_CREDS: opaque origin forbidden with credentials"))
-                ((not (equal acac "true"))
+                ((not (se? acac "true"))
                  (res/Err "ERR_CORS_ACAC: Access-Control-Allow-Credentials must be exact 'true'"))
                 ((equal acao (u/origin-to-str orig)) (res/Ok t))
                 (t (res/Err "ERR_CORS_ORIGIN_MISMATCH: ACAO does not match request origin"))))
-             ((equal acao "*") (res/Ok t))
+             ((se? acao "*") (res/Ok t))
              ((u/origin-opaque orig)
               (res/Err "ERR_CORS_OPAQUE_NULL: non-wildcard ACAO cannot match opaque origin"))
              ((equal acao (u/origin-to-str orig)) (res/Ok t))
@@ -299,7 +290,7 @@
     (if (null need)
       t
       (let ((h (car need)))
-        (if (or (str-in-list? h allowed) (and allow-star? (not (equal h "authorization")) (str-in-list? "*" allowed)))
+        (if (or (str-in-list? h allowed) (and allow-star? (not (se? h "authorization")) (str-in-list? "*" allowed)))
           (allow-hdrs-cover? (cdr need) allowed allow-star?)
           nil))))
 
@@ -356,12 +347,12 @@
       -> (res/Result bool str)
     (let ((val (bytes-ascii-downcase (hdr-get-ci resp-hdrs "cross-origin-resource-policy"))))
       (cond
-        ((or (fx= (len val) 0) (equal val "cross-origin")) (res/Ok t))
-        ((equal val "same-origin")
+        ((or (fx= (len val) 0) (se? val "cross-origin")) (res/Ok t))
+        ((se? val "same-origin")
          (if (u/origin-same? req-origin res-origin)
            (res/Ok t)
            (res/Err "ERR_CORP_SAME_ORIGIN: response blocked by Cross-Origin-Resource-Policy: same-origin")))
-        ((equal val "same-site")
+        ((se? val "same-site")
          (if (corp-same-site? req-origin res-origin)
            (res/Ok t)
            (res/Err "ERR_CORP_SAME_SITE: response blocked by Cross-Origin-Resource-Policy: same-site")))
@@ -441,7 +432,7 @@
   ;; Validate a single SRI metadata token (`sha256-<44-char-canonical-base64>` or `sha256-<64-char-hex>`).
   (def sri-token-valid? ((tok str)) -> bool
     (let ((n (len tok)))
-      (if (and (fx>= n 8) (equal (sub tok 0 7) "sha256-"))
+      (if (and (fx>= n 8) (se? (sub tok 0 7) "sha256-"))
         (let ((d (sub tok 7 n)))
           (or (and (fx= (len d) 44) (fx= (byte d 43) 61)
                    (b64-chars-ok? d 0 43)
@@ -486,7 +477,7 @@
     (let ((n (len tok)))
       (if (fx> n 7)
         (let ((pfx (bytes-ascii-downcase (sub tok 0 7))))
-          (or (equal pfx "sha384-") (equal pfx "sha512-")))
+          (or (se? pfx "sha384-") (se? pfx "sha512-")))
         nil)))
 
   (def- sri-scan-loop ((s str) (i i64) (n i64) (want-b64 str) (want-hex str)

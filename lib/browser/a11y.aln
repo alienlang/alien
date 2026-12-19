@@ -5,20 +5,7 @@
 ;;; emits compositor focus-ring overlay DisplayCmds, and checks WCAG 2.1 AA/AAA luminance contrast ratios.
 
 (module browser.a11y
-  (export    ROLE-BUTTON
-              ROLE-GENERIC
-          A11yNode make-a11ynode a11ynode-p
-          a11ynode-id a11ynode-role a11ynode-role-name a11ynode-name a11ynode-focusable
-          a11ynode-action-id a11ynode-heading-level a11ynode-checked a11ynode-disabled
-          a11ynode-rect a11ynode-children
-          A11yTree make-a11ytree a11ytree-p
-          a11ytree-root a11ytree-node-count a11ytree-focus-order a11ytree-by-id
-          FocusState make-focusstate focusstate-p
-          focusstate-active-id focusstate-focus-idx focusstate-ring-visible
-          FocusAction FocusMoved FocusActivated FocusNone
-          a11y-build-tree a11y-focus-init a11y-focus-step a11y-focus-ring-cmds
-          a11y-contrast-ratio-x100 a11y-wcag-aa? a11y-wcag-aaa?
-          a11y-tree-to-text a11y-tree-to-json)
+  (export    ROLE-BUTTON ROLE-GENERIC A11yNode make-a11ynode a11ynode-name a11ynode-rect A11yTree make-a11ytree a11ytree-root a11ytree-node-count a11ytree-focus-order a11ytree-by-id FocusState make-focusstate focusstate-active-id focusstate-focus-idx focusstate-ring-visible FocusAction FocusMoved FocusActivated FocusNone a11y-build-tree a11y-focus-init a11y-focus-step a11y-focus-ring-cmds a11y-contrast-ratio-x100 a11y-wcag-aa? a11y-wcag-aaa? a11y-tree-to-text a11y-tree-to-json)
 
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
@@ -482,12 +469,7 @@
       (let* ((it (car work)) (nd (car it)) (depth (cdr it))
              (ind (indent-str depth (strbuf-new (fxshl depth 1))))
              (nm-esc (json-esc-loop (a11ynode-name nd) 0 (len (a11ynode-name nd)) (strbuf-new (fx+ (len (a11ynode-name nd)) 8))))
-             (line (cat ind "[" (a11ynode-role-name nd) " #" (str (a11ynode-id nd))
-                        (if (fx> (a11ynode-heading-level nd) 0) (cat " level=" (str (a11ynode-heading-level nd))) "")
-                        (if (a11ynode-focusable nd) " focusable" "")
-                        (if (a11ynode-disabled nd) " disabled" "")
-                        (if (fx> (len nm-esc) 0) (cat " \"" nm-esc "\"") "")
-                        "]\n"))
+             (line (cat (cat (cat (cat (cat (cat (cat (cat (cat ind "[") (a11ynode-role-name nd)) " #") (str (a11ynode-id nd))) (if (fx> (a11ynode-heading-level nd) 0) (cat " level=" (str (a11ynode-heading-level nd))) "")) (if (a11ynode-focusable nd) " focusable" "")) (if (a11ynode-disabled nd) " disabled" "")) (if (fx> (len nm-esc) 0) (cat (cat " \"" nm-esc) "\"") "")) "]\n"))
              ((s1 !strbuf) (strbuf-push-str! sb line))
              (w1 (push-txt-kids (reverse (a11ynode-children nd)) (fx+ depth 1) (cdr work))))
         (dump-txt-loop! s1 w1))))
@@ -509,7 +491,7 @@
           ((fx< c 32) (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
           (t (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
 
-  (def- json-str ((s str)) -> str (cat "\"" (json-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8))) "\""))
+  (def- json-str ((s str)) -> str (cat (cat "\"" (json-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8)))) "\""))
 
   (def- dump-focus-ids! ((sb !strbuf) (fo (vec i64)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
@@ -537,21 +519,14 @@
         ((AJClose) (dump-json-loop! (strbuf-push-str! sb "]}") (cdr work)))
         ((AJNode nd rem first?)
          (let* (((s0 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
-                ((s1 !strbuf) (strbuf-push-str! s0 (cat "{\"id\":" (str (a11ynode-id nd))
-                                                        ",\"role\":" (json-str (a11ynode-role-name nd))
-                                                        ",\"name\":" (json-str (a11ynode-name nd))
-                                                        ",\"focusable\":" (if (a11ynode-focusable nd) "true" "false")
-                                                        ",\"level\":" (str (a11ynode-heading-level nd))
-                                                        ",\"children\":[")))
+                ((s1 !strbuf) (strbuf-push-str! s0 (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"id\":" (str (a11ynode-id nd))) ",\"role\":") (json-str (a11ynode-role-name nd))) ",\"name\":") (json-str (a11ynode-name nd))) ",\"focusable\":") (if (a11ynode-focusable nd) "true" "false")) ",\"level\":") (str (a11ynode-heading-level nd))) ",\"children\":[")))
                 (w-close (cons (AJClose) (cdr work)))
                 (w-next (if (fx<= rem 0) w-close (push-json-kids (reverse (a11ynode-children nd)) (fx- rem 1) w-close))))
            (dump-json-loop! s1 w-next))))))
 
   (def a11y-tree-to-json ((tree A11yTree)) -> str
     (let* (((sb0 !strbuf) (strbuf-new 512))
-           ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "{\"node_count\":" (str (a11ytree-node-count tree))
-                                                     ",\"focus_count\":" (str (len (a11ytree-focus-order tree)))
-                                                     ",\"focus_order\":[")))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (cat (cat (cat (cat "{\"node_count\":" (str (a11ytree-node-count tree))) ",\"focus_count\":") (str (len (a11ytree-focus-order tree)))) ",\"focus_order\":[")))
            ((sb2 !strbuf) (dump-focus-ids! sb1 (a11ytree-focus-order tree) 0 (len (a11ytree-focus-order tree))))
            ((sb3 !strbuf) (strbuf-push-str! sb2 "],\"root\":"))
            ((sb4 !strbuf) (dump-json-loop! sb3 (list (AJNode (a11ytree-root tree) 32 t))))

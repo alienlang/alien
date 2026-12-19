@@ -264,7 +264,12 @@ yuml=FF zacute:17A zcaron:17E zcy:437 zdot:17C zeetrf:2128 zeta:3B6 zfr:1D537 zh
 zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Expands the packed text table (name, `=` for a legacy name that may omit `;`, else `:`, then one or two hex
-  ;; code points joined by `.`) into 40-byte records: 31 NUL-padded name bytes, a legacy flag, two u32 LE code points.
+  ;; code points joined by `.`) into a single column-split zero-gap blob for maximal LZ77 compression & fast scan:
+  ;;   [0..236)        59-entry bucket index ('A'..'z' + sentinel): u16le name-offset + u16le entity ordinal
+  ;;   [236..HI_BASE)  pure ASCII tail names `nm[1..]` terminated by `' '` (32, normal) or `'!'` (33, legacy)
+  ;;   [HI..LO)        2,125 high bytes (`0..251` BMP cp1>>8, `254` astral 0x1D49C+lo, `255` 2-cp pair idx=lo)
+  ;;   [LO..PR)        2,125 low bytes
+  ;;   [PR..end)       93-entry 2-cp pair arrays: pairs_hi (93B), pairs_lo (93B), pairs_c2_idx (93B).
   (defmacro ent-records ()
     (let* ((src (cat (ent-src-1) "\n" (ent-src-2)))
            (n (len src))
@@ -273,41 +278,107 @@ zscr:1D4CF zwj:200D zwnj:200C")
                    (if (or (>= i b) (= (byte src i) 46)) acc (self self (+ i 1) b (+ (* acc 16) (hexd (byte src i)))))))
            (dot (lambda (self i b) (cond ((>= i b) -1) ((= (byte src i) 46) i) (t (self self (+ i 1) b)))))
            (sepi (lambda (self i) (let ((c (byte src i))) (if (or (= c 58) (= c 61)) i (self self (+ i 1))))))
-           (zeros (lambda (self k acc) (if (<= k 0) acc (self self (- k 1) (cons (bytes-byte 0) acc)))))
-           (rec (lambda (a b)
-                  (let* ((sp (sepi sepi a))
-                         (d (dot dot (+ sp 1) b))
-                         (cp1 (hexn hexn (+ sp 1) b 0))
-                         (cp2 (if (< d 0) 0 (hexn hexn (+ d 1) b 0))))
-                    (bytes-concat
-                      (cons (sub src a sp)
-                        (append (zeros zeros (- 31 (- sp a)) nil)
-                          (list (bytes-byte (if (= (byte src sp) 61) 1 0)) (bytes-u32 cp1) (bytes-u32 cp2))))))))
+           (u16b (lambda (v) (bytes-concat (list (bytes-byte (mod v 256)) (bytes-byte (/ v 256))))))
+           (c2-code (lambda (c2)
+                      (cond ((= c2 106) 0) ((= c2 817) 1) ((= c2 819) 2) ((= c2 824) 3)
+                            ((= c2 8202) 4) ((= c2 8402) 5) ((= c2 8421) 6) (t 7))))
            (tokend (lambda (self i) (if (or (>= i n) (= (byte src i) 32) (= (byte src i) 10)) i (self self (+ i 1)))))
-           (go (lambda (self i acc)
-                 (cond ((>= i n) (bytes-concat (reverse acc)))
-                       ((or (= (byte src i) 32) (= (byte src i) 10)) (self self (+ i 1) acc))
-                       (t (let ((e (tokend tokend i))) (self self e (cons (rec i e) acc))))))))
-      (go go 0 nil)))
+           (fill-bkt (lambda (self cur target off idx acc)
+                       (if (> cur target) acc
+                         (self self (+ cur 1) target off idx (cons (bytes-concat (list (u16b off) (u16b idx))) acc)))))
+           ;; Sort one first-byte bucket by `(hb, lb)` so `hi`/`lo` form monotonic runs (higher DEFLATE ratio, zero runtime cost).
+           (ins-ent (lambda (self e xs)
+                      (cond ((null xs) (list e))
+                            ((<= (car e) (car (car xs))) (cons e xs))
+                            (t (cons (car xs) (self self e (cdr xs)))))))
+           (sort-bkt (lambda (self xs acc)
+                       (if (null xs) acc (self self (cdr xs) (ins-ent ins-ent (car xs) acc)))))
+           (flush-bkt (lambda (self xs off idx nms chis clos phis plos pc2s pn)
+                        (if (null xs)
+                          (list off idx nms chis clos phis plos pc2s pn)
+                          (let* ((e (car xs)) (tail (car (cdr e))) (cp1 (car (cdr (cdr e)))) (cp2 (cdr (cdr (cdr e))))
+                                 (hb (cond ((> cp2 0) 255) ((>= cp1 65536) 254) (t (/ cp1 256))))
+                                 (lb (cond ((> cp2 0) pn) ((>= cp1 65536) (- cp1 119964)) (t (mod cp1 256)))))
+                            (self self (cdr xs) (+ off (len tail)) (+ idx 1)
+                                  (cons tail nms) (cons (bytes-byte hb) chis) (cons (bytes-byte lb) clos)
+                                  (if (> cp2 0) (cons (bytes-byte (/ cp1 256)) phis) phis)
+                                  (if (> cp2 0) (cons (bytes-byte (mod cp1 256)) plos) plos)
+                                  (if (> cp2 0) (cons (bytes-byte (c2-code cp2)) pc2s) pc2s)
+                                  (if (> cp2 0) (+ pn 1) pn))))))
+           (go (lambda (self i off idx cur bkts bcur nms chis clos phis plos pc2s pn)
+                 (cond
+                   ((>= i n)
+                    (let* ((fl (flush-bkt flush-bkt (sort-bkt sort-bkt bcur nil) off idx nms chis clos phis plos pc2s pn))
+                           (off1 (car fl)) (idx1 (car (cdr fl))) (nms1 (car (cdr (cdr fl))))
+                           (chis1 (car (cdr (cdr (cdr fl))))) (clos1 (car (cdr (cdr (cdr (cdr fl))))))
+                           (phis1 (car (cdr (cdr (cdr (cdr (cdr fl))))))) (plos1 (car (cdr (cdr (cdr (cdr (cdr (cdr fl))))))))
+                           (pc2s1 (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr fl)))))))))
+                           (bkts1 (fill-bkt fill-bkt cur 123 off1 idx1 bkts)))
+                      (bytes-concat
+                        (append (reverse bkts1)
+                          (append (reverse nms1)
+                            (append (reverse chis1)
+                              (append (reverse clos1)
+                                (append (reverse phis1) (append (reverse plos1) (reverse pc2s1))))))))))
+                   ((or (= (byte src i) 32) (= (byte src i) 10))
+                    (self self (+ i 1) off idx cur bkts bcur nms chis clos phis plos pc2s pn))
+                   (t (let* ((e (tokend tokend i)) (c0 (byte src i)) (sp (sepi sepi i))
+                             (delim (if (= (byte src sp) 61) 33 32))
+                             (tail (bytes-concat (list (sub src (+ i 1) sp) (bytes-byte delim))))
+                             (d (dot dot (+ sp 1) e))
+                             (cp1 (hexn hexn (+ sp 1) e 0))
+                             (cp2 (if (< d 0) 0 (hexn hexn (+ d 1) e 0)))
+                             (skey (+ (* (cond ((> cp2 0) 2) ((>= cp1 65536) 1) (t 0)) 2097152) cp1))
+                             (rec (cons skey (cons tail (cons cp1 cp2)))))
+                        (if (or (null bcur) (= (+ c0 1) cur))
+                          (let ((bkts1 (fill-bkt fill-bkt cur c0 off idx bkts)))
+                            (self self e off idx (if (> (+ c0 1) cur) (+ c0 1) cur) bkts1 (cons rec bcur) nms chis clos phis plos pc2s pn))
+                          (let* ((fl (flush-bkt flush-bkt (sort-bkt sort-bkt bcur nil) off idx nms chis clos phis plos pc2s pn))
+                                 (off1 (car fl)) (idx1 (car (cdr fl))) (nms1 (car (cdr (cdr fl))))
+                                 (chis1 (car (cdr (cdr (cdr fl))))) (clos1 (car (cdr (cdr (cdr (cdr fl))))))
+                                 (phis1 (car (cdr (cdr (cdr (cdr (cdr fl))))))) (plos1 (car (cdr (cdr (cdr (cdr (cdr (cdr fl))))))))
+                                 (pc2s1 (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr fl)))))))))
+                                 (pn1 (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr fl))))))))))
+                                 (bkts1 (fill-bkt fill-bkt cur c0 off1 idx1 bkts)))
+                            (self self e off1 idx1 (+ c0 1) bkts1 (list rec) nms1 chis1 clos1 phis1 plos1 pc2s1 pn1)))))))))
+      (go go 0 236 0 65 nil nil nil nil nil nil nil nil 0)))
 
-  ;; Returns the static packed entity table (2,125 names sorted by bytes, 40 bytes per record).
+  ;; Returns the static column-split entity table (236B bucket index + pure-ASCII names + split cp arrays).
   (def- ent-table () -> str
     (ent-records))
 
-  ;; Compares record name bytes at off with s[i..i+len) padded with NUL bytes, returning -1, 0 or 1.
-  (def- ent-cmp ((tb str) (off i64) (s str) (i i64) (ln i64) (k i64)) -> i64
-    (if (fx>= k 31) 0
-      (let ((a (byte tb (fx+ off k)))
-            (b (if (fx< k ln) (byte s (fx+ i k)) 0)))
-        (cond ((fx< a b) -1) ((fx> a b) 1) ((fx= a 0) 0) (t (ent-cmp tb off s i ln (fx+ k 1)))))))
+  (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
+  ;; Decode packed `(cp1 | cp2<<21)` for entity ordinal `idx` (`0..2124`) from the column-split arrays at end of `tb`.
+  (def- ent-read-cps ((tb str) (idx i64)) -> i64
+    (let* ((hi-base (bytes-u16-at tb 232)) (cnt (bytes-u16-at tb 234))
+           (hb (b-at tb (fx+ hi-base idx))) (lb (b-at tb (fx+ (fx+ hi-base cnt) idx))))
+      (cond
+        ((fx= hb 254) (fx+ 119964 lb))
+        ((fx= hb 255)
+         (let* ((pr-base (fx+ hi-base (fxshl cnt 1))) (pn (fx/ (fx- (len tb) pr-base) 3))
+                (cp1 (fxor (fxshl (b-at tb (fx+ pr-base lb)) 8) (b-at tb (fx+ (fx+ pr-base pn) lb))))
+                (c2i (b-at tb (fx+ (fx+ pr-base (fxshl pn 1)) lb)))
+                (cp2 (case c2i ((0) 106) ((1) 817) ((2) 819) ((3) 824) ((4) 8202) ((5) 8402) ((6) 8421) (else 65024))))
+           (fxor cp1 (fxshl cp2 21))))
+        (t (fxor (fxshl hb 8) lb)))))
 
-  ;; Binary-searches the records in [lo, hi) for the exact name s[i..i+len), returning its byte offset or -1.
-  (def- ent-find ((tb str) (s str) (i i64) (ln i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi) -1
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (off (fx* mid 40))
-             (c (ent-cmp tb off s i ln 0)))
-        (cond ((fx= c 0) off) ((fx< c 0) (ent-find tb s i ln (fx+ mid 1) hi)) (t (ent-find tb s i ln lo mid))))))
+  ;; Find delimiter byte (`' '` 32 or `'!'` 33, i.e., `< 34`) starting at `off`.
+  (def- ent-delim ((tb str) (off i64)) -> i64
+    (if (fx< (b-at tb off) 34) off (ent-delim tb (fx+ off 1))))
+
+  ;; True when record tail at `tb[off..off+tlen)` equals `s[i..i+tlen)`.
+  (def- ent-eq? ((tb str) (off i64) (s str) (i i64) (tlen i64) (k i64)) -> bool
+    (cond ((fx>= k tlen) t)
+          ((fx= (b-at tb (fx+ off k)) (b-at s (fx+ i k))) (ent-eq? tb off s i tlen (fx+ k 1)))
+          (t nil)))
+
+  ;; Linear scan inside first-byte bucket `[off, hi)` for exact tail `s[i+1..i+ln)`, returning entity ordinal or `-1`.
+  (def- ent-find-in ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (tlen i64)) -> i64
+    (if (fx>= off hi) -1
+      (let ((e (ent-delim tb off)))
+        (if (and (fx= (fx- e off) tlen) (ent-eq? tb off s i tlen 0))
+          idx
+          (ent-find-in tb (fx+ e 1) hi (fx+ idx 1) s i tlen)))))
 
   ;; True for ASCII letters and digits, the only bytes a reference name contains (2 range checks via | 32).
   (def- alnum? ((b i64)) -> bool
@@ -316,21 +387,24 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Measures the alphanumeric run at s[i..n), stopping after 32 bytes since no name is longer.
   (def- alnum-run ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx>= k 32) (fx>= (fx+ i k) n) (not (alnum? (byte s (fx+ i k))))) k (alnum-run s i n (fx+ k 1))))
+    (if (or (fx>= k 32) (fx>= (fx+ i k) n) (not (alnum? (b-at s (fx+ i k))))) k (alnum-run s i n (fx+ k 1))))
 
-  ;; Tries legacy (semicolon-optional) names of decreasing length, the only matches that can omit the semicolon.
-  (def- legacy-match ((tb str) (cnt i64) (s str) (i i64) (ln i64)) -> (values i64 i64 i64)
-    (if (fx< ln 2) (values 0 0 0)
-      (let ((off (ent-find tb s i ln 0 cnt)))
-        (if (and (fx>= off 0) (fx= (byte tb (fx+ off 31)) 1))
-          (values (bytes-u32-at tb (fx+ off 32)) (bytes-u32-at tb (fx+ off 36)) ln)
-          (legacy-match tb cnt s i (fx- ln 1))))))
+  ;; Single-pass scan over first-byte bucket `[off, hi)` finding longest legacy (semicolon-optional) prefix `<= maxln`.
+  ;; Returns packed `cp1 | (cp2 << 21) | (bln << 42)` (`0` when unmatched).
+  (def- legacy-scan ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (maxln i64) (bidx i64) (bln i64)) -> i64
+    (if (fx>= off hi)
+      (if (fx< bidx 0) 0 (fxor (ent-read-cps tb bidx) (fxshl bln 42)))
+      (let* ((e (ent-delim tb off)) (tlen (fx- e off)) (rl (fx+ tlen 1)))
+        (if (and (fx= (b-at tb e) 33) (fx> rl bln) (fx<= rl maxln) (ent-eq? tb off s (fx+ i 1) tlen 0))
+          (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln idx rl)
+          (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln bidx bln)))))
 
   ;; Matches the longest named reference at s[i..n) (i just after `&`), returning (values cp1 cp2 consumed) where
   ;; cp2 is 0 for single-scalar names and consumed (including any `;`) is 0 when nothing matches; indexes are
   ;; clamped to s.
   (def html-entity-match ((s str) (i int) (n int)) -> (values i64 i64 i64)
-    (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s)))) (entity-match s i1 n1)))
+    (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s))) (r (entity-match s i1 n1)))
+      (values (fxand r 2097151) (fxand (fxshr r 21) 2097151) (fxshr r 42))))
 
   ;; Clamps an integer argument of any width to [lo, hi] (wide values go to the bound of their sign).
   (def- clamp-int ((x int) (lo i64) (hi i64)) -> i64
@@ -341,18 +415,21 @@ zscr:1D4CF zwj:200D zwnj:200C")
               (t hi))))
       (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v))))
 
-  ;; html-entity-match on an in-range s[i..n).
-  (def- entity-match ((s str) (i i64) (n i64)) -> (values i64 i64 i64)
+  ;; html-entity-match on an in-range s[i..n), packed as `cp1 | (cp2 << 21) | (consumed << 42)`.
+  (def- entity-match ((s str) (i i64) (n i64)) -> i64
     (let* ((r (alnum-run s i n 0))
-           (semi (and (fx> r 0) (fx<= r 31) (fx< (fx+ i r) n) (fx= (byte s (fx+ i r)) 59)))
+           (semi (and (fx> r 0) (fx<= r 31) (fx< (fx+ i r) n) (fx= (b-at s (fx+ i r)) 59)))
            (fast (if semi (common-ref s i r) -1)))
-      (if (fx>= fast 0) (values fast 0 (fx+ r 1))
-        (let* ((tb (ent-table))
-               (cnt (fx/ (len tb) 40))
-               (full (if semi (ent-find tb s i r 0 cnt) -1)))
-          (if (fx>= full 0)
-            (values (bytes-u32-at tb (fx+ full 32)) (bytes-u32-at tb (fx+ full 36)) (fx+ r 1))
-            (legacy-match tb cnt s i (if (fx< r 6) r 6)))))))
+      (if (fx>= fast 0) (fxor fast (fxshl (fx+ r 1) 42))
+        (if (fx< r 2) 0
+          (let ((c0 (b-at s i)))
+            (if (or (fx< c0 65) (fx> c0 122)) 0
+              (let* ((tb (ent-table)) (bi (fxshl (fx- c0 65) 2))
+                     (lo (bytes-u16-at tb bi)) (idx0 (bytes-u16-at tb (fx+ bi 2))) (hi (bytes-u16-at tb (fx+ bi 4)))
+                     (full (if semi (ent-find-in tb lo hi idx0 s (fx+ i 1) (fx- r 1)) -1)))
+                (if (fx>= full 0)
+                  (fxor (ent-read-cps tb full) (fxshl (fx+ r 1) 42))
+                  (legacy-scan tb lo hi idx0 s i (if (fx< r 6) r 6) -1 0)))))))))
 
   ;; Expands to a single-word integer switch for the most common HTML5 named entities (zero string-eq-at calls).
   (defmacro make-common-ref (s i r)
@@ -404,30 +481,31 @@ zscr:1D4CF zwj:200D zwnj:200C")
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       (t -1)))
 
-  ;; Accumulates digits saturating just above U+10FFFF so arbitrarily long references never grow a BigInt.
-  (def- digits ((s str) (i i64) (n i64) (radix i64) (acc i64)) -> (values i64 i64)
-    (let ((d (if (fx< i n) (digit (byte s i) radix) -1)))
-      (if (fx< d 0) (values acc i)
+  ;; Accumulates digits saturating just above U+10FFFF; returns packed `(val << 32) | end`.
+  (def- digits ((s str) (i i64) (n i64) (radix i64) (acc i64)) -> i64
+    (let ((d (if (fx< i n) (digit (b-at s i) radix) -1)))
+      (if (fx< d 0) (fxor (fxshl (if (fx> acc 1114111) 1114112 acc) 32) i)
         (digits s (fx+ i 1) n radix (if (fx> acc 1114111) acc (fx+ (fx* acc radix) d))))))
 
   ;; Decodes a numeric reference with i just after `&#`, returning (values scalar consumed) where consumed counts
   ;; from i through an optional `;` and is 0 without digits. NUL, surrogates and values past U+10FFFF become U+FFFD;
   ;; indexes are clamped to s.
   (def html-numeric-ref ((s str) (i int) (n int)) -> (values i64 i64)
-    (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s)))) (numeric-ref s i1 n1)))
+    (let* ((i1 (clamp-int i 0 (len s))) (n1 (clamp-int n i1 (len s))) (r (numeric-ref s i1 n1)) (used (fxand r 4294967295)))
+      (if (fx= used 0) (values -1 0) (values (fxshr r 32) used))))
 
-  ;; html-numeric-ref on an in-range s[i..n).
-  (def- numeric-ref ((s str) (i i64) (n i64)) -> (values i64 i64)
-    (let* ((hex (and (fx< i n) (or (fx= (byte s i) 120) (fx= (byte s i) 88))))
-           (start (if hex (fx+ i 1) i)))
-      (bind (v end) (digits s start n (if hex 16 10) 0)
-        (if (fx= end start) (values -1 0)
-          (let ((stop (if (and (fx< end n) (fx= (byte s end) 59)) (fx+ end 1) end))
-                (cp (cond ((or (fx= v 0) (fx> v 1114111)) 65533)
-                          ((and (fx>= v 55296) (fx<= v 57343)) 65533)
-                          ((and (fx>= v 128) (fx<= v 159)) (win1252 v))
-                          (t v))))
-            (values cp (fx- stop i)))))))
+  ;; html-numeric-ref on an in-range s[i..n), packed as `(cp << 32) | used` (`0` when `used = 0`).
+  (def- numeric-ref ((s str) (i i64) (n i64)) -> i64
+    (let* ((hex (and (fx< i n) (or (fx= (b-at s i) 120) (fx= (b-at s i) 88))))
+           (start (if hex (fx+ i 1) i))
+           (dr (digits s start n (if hex 16 10) 0)) (v (fxshr dr 32)) (end (fxand dr 4294967295)))
+      (if (fx= end start) 0
+        (let ((stop (if (and (fx< end n) (fx= (b-at s end) 59)) (fx+ end 1) end))
+              (cp (cond ((or (fx= v 0) (fx> v 1114111)) 65533)
+                        ((and (fx>= v 55296) (fx<= v 57343)) 65533)
+                        ((and (fx>= v 128) (fx<= v 159)) (win1252 v))
+                        (t v))))
+          (fxor (fxshl cp 32) (fx- stop i))))))
 
   ;; Appends the UTF-8 encoding of scalar cp to an affine builder; anything that is not a scalar value (negative,
   ;; past U+10FFFF, a surrogate or a wide integer) is written as U+FFFD.
@@ -451,7 +529,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Scalar tail scan for `&` (38) or NUL (0) in s[i..b), returning offset or b.
   (def- special-tail ((s str) (i i64) (b i64)) -> i64
-    (cond ((fx>= i b) b) ((or (fx= (byte s i) 38) (fx= (byte s i) 0)) i) (t (special-tail s (fx+ i 1) b))))
+    (cond ((fx>= i b) b) ((or (fx= (b-at s i) 38) (fx= (b-at s i) 0)) i) (t (special-tail s (fx+ i 1) b))))
 
   ;; 7-byte SWAR scan for `&` (38) or NUL (0) via single bytes-u56-at load and hardware i64-ctz hit offset.
   (def- special-swar ((s str) (i i64) (b i64)) -> i64
@@ -491,24 +569,23 @@ zscr:1D4CF zwj:200D zwnj:200C")
     (let (((sb1 !strbuf) (push-utf8 sb c1)))
       (if (fx= c2 0) sb1 (push-utf8 sb1 c2))))
 
-  ;; Classifies the reference at the `&` at k, returning (values cp1 cp2 next) where cp1 is -1 for a literal `&`
-  ;; (no match, no digits, or the legacy attribute rule) and next is the offset to resume copying from.
-  (def- ref-end ((s str) (k i64) (b i64) (attr bool)) -> (values i64 i64 i64)
-    (let ((c (if (fx< (fx+ k 1) b) (byte s (fx+ k 1)) -1)))
+  ;; Classifies the reference at the `&` at k, returning `(cps . next)` where `cps = -1` for a literal `&`
+  ;; else `cp1 | (cp2 << 21)`.
+  (def- ref-end ((s str) (k i64) (b i64) (attr bool)) -> (pair i64 i64)
+    (let ((c (if (fx< (fx+ k 1) b) (b-at s (fx+ k 1)) -1)))
       (cond
         ((fx= c 35)
-         (bind (cp used) (numeric-ref s (fx+ k 2) b)
-           (if (fx= used 0) (values -1 0 (fx+ k 1)) (values cp 0 (fx+ (fx+ k 2) used)))))
+         (let* ((nr (numeric-ref s (fx+ k 2) b)) (used (fxand nr 4294967295)))
+           (if (fx= used 0) (cons -1 (fx+ k 1)) (cons (fxshr nr 32) (fx+ (fx+ k 2) used)))))
         ((alnum? c)
-         (bind (c1 c2 used) (entity-match s (fx+ k 1) b)
-           (let ((nx (fx+ (fx+ k 1) used)))
-             (cond
-               ((fx= used 0) (values -1 0 (fx+ k 1)))
-               ((and attr (not (fx= (byte s (fx- nx 1)) 59)) (fx< nx b)
-                     (let ((d (byte s nx))) (or (fx= d 61) (alnum? d))))
-                (values -1 0 (fx+ k 1)))
-               (t (values c1 c2 nx))))))
-        (t (values -1 0 (fx+ k 1))))))
+         (let* ((er (entity-match s (fx+ k 1) b)) (used (fxshr er 42)) (nx (fx+ (fx+ k 1) used)))
+           (cond
+             ((fx= used 0) (cons -1 (fx+ k 1)))
+             ((and attr (not (fx= (b-at s (fx- nx 1)) 59)) (fx< nx b)
+                   (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d))))
+              (cons -1 (fx+ k 1)))
+             (t (cons (fxand er 4398046511103) nx)))))
+        (t (cons -1 (fx+ k 1))))))
 
   ;; Copies s[i..b) into sb decoding references and replacing NUL with U+FFFD.
   (def- decode-loop ((s str) (i i64) (b i64) (attr bool) (sb !strbuf)) -> !strbuf
@@ -517,11 +594,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
              ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (cond
           ((fx>= j b) sb1)
-          ((fx= (byte s j) 0) (decode-loop s (fx+ j 1) b attr (push-utf8 sb1 65533)))
-          (t (bind (c1 c2 nx) (ref-end s j b attr)
-               (if (fx< c1 0)
+          ((fx= (b-at s j) 0) (decode-loop s (fx+ j 1) b attr (push-utf8 sb1 65533)))
+          (t (let* ((rp (ref-end s j b attr)) (cps (car rp)) (nx (cdr rp)))
+               (if (fx< cps 0)
                  (decode-loop s nx b attr (strbuf-push-byte! sb1 38))
-                 (decode-loop s nx b attr (push-pair sb1 c1 c2)))))))))
+                 (decode-loop s nx b attr (push-pair sb1 (fxand cps 2097151) (fxshr cps 21))))))))))
 
   ;; Decodes character references in s[a..b) for i64 bounds clamped to s (avoids polymorphic BigInt compare).
   (def html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
@@ -569,21 +646,21 @@ zscr:1D4CF zwj:200D zwnj:200C")
              ((fx= w6 (lit-le "rsquo;")) (fxor (fxshl 7 24) 8217))
              ((fx= w (lit-le "hellip;")) (fxor (fxshl 8 24) 8230))
              (t 0))))
-        ((and (fx>= rem 3) (fx= (byte s (fx+ p 2)) 59))
+        ((and (fx>= rem 3) (fx= (b-at s (fx+ p 2)) 59))
          (let ((w2 (bytes-u16-at s p)))
            (cond ((fx= w2 (lit-le "lt")) (fxor (fxshl 4 24) 60))
                  ((fx= w2 (lit-le "gt")) (fxor (fxshl 4 24) 62))
                  (t 0))))
         ((and (fx>= rem 4) (fx= (bytes-u32-at s p) (lit-le "amp;"))) (fxor (fxshl 5 24) 38))
-        ((and (fx>= rem 5) (fx= (byte s (fx+ p 4)) 59))
+        ((and (fx>= rem 5) (fx= (b-at s (fx+ p 4)) 59))
          (let ((w4 (bytes-u32-at s p)))
            (cond ((fx= w4 (lit-le "quot")) (fxor (fxshl 6 24) 34))
                  ((fx= w4 (lit-le "nbsp")) (fxor (fxshl 6 24) 160))
                  ((fx= w4 (lit-le "copy")) (fxor (fxshl 6 24) 169))
                  ((fx= w4 (lit-le "apos")) (fxor (fxshl 6 24) 39))
                  (t 0))))
-        ((and (fx>= rem 6) (fx= (byte s (fx+ p 5)) 59))
-         (let ((w4 (bytes-u32-at s p)) (c4 (byte s (fx+ p 4))))
+        ((and (fx>= rem 6) (fx= (b-at s (fx+ p 5)) 59))
+         (let ((w4 (bytes-u32-at s p)) (c4 (b-at s (fx+ p 4))))
            (cond ((and (fx= w4 (lit-le "mdas")) (fx= c4 104)) (fxor (fxshl 7 24) 8212))
                  ((and (fx= w4 (lit-le "ndas")) (fx= c4 104)) (fxor (fxshl 7 24) 8211))
                  ((and (fx= w4 (lit-le "ldqu")) (fx= c4 111)) (fxor (fxshl 7 24) 8220))
@@ -612,7 +689,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- find-amp-short ((s str) (i i64) (b i64)) -> i64
     (cond
       ((fx>= i b) b)
-      ((fx= (byte s i) 38) i)
+      ((fx= (b-at s i) 38) i)
       (t (find-amp-short s (fx+ i 1) b))))
 
   ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
@@ -685,11 +762,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; returns `(advance << 32) | utf8_le_bytes` (1..4B in low 32 bits), or 0 for cold fallback.
   (def- fast-ent-utf8 ((s str) (j i64) (b i64)) -> i64
     (let ((p (fx+ j 1)) (rem (fx- b (fx+ j 1))))
-      (case (byte s p)
+      (case (b-at s p)
         ((35)
          (let* ((p2 (fx+ j 2))
                 (pk (if (fx< p2 b)
-                      (let ((c2 (byte s p2)))
+                      (let ((c2 (b-at s p2)))
                         (cond ((fx= (fxor c2 32) 120) (fast-hex-ref s (fx+ p2 1) b 0))
                               ((and (fx>= c2 48) (fx<= c2 57)) (fast-dec-ref s p2 b 0))
                               (t -1)))
@@ -697,11 +774,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
            (if (fx< pk 0) 0 (fxor (fxshl (fx- (fxshr pk 24) j) 32) (cp->utf8-le (fxand pk 16777215))))))
         ((108)
          (cond
-           ((and (fx>= rem 3) (fx= (byte s (fx+ p 1)) 116) (fx= (byte s (fx+ p 2)) 59)) (ent-pk 4 60 0 0))
-           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dquo")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 156))
-           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "squo")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 152))
+           ((and (fx>= rem 3) (fx= (b-at s (fx+ p 1)) 116) (fx= (b-at s (fx+ p 2)) 59)) (ent-pk 4 60 0 0))
+           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dquo")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 156))
+           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "squo")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 152))
            (t 0)))
-        ((103) (if (and (fx>= rem 3) (fx= (byte s (fx+ p 1)) 116) (fx= (byte s (fx+ p 2)) 59)) (ent-pk 4 62 0 0) 0))
+        ((103) (if (and (fx>= rem 3) (fx= (b-at s (fx+ p 1)) 116) (fx= (b-at s (fx+ p 2)) 59)) (ent-pk 4 62 0 0) 0))
         ((97)
          (cond
            ((and (fx>= rem 4) (fx= (bytes-u32-at s p) (lit-le "amp;"))) (ent-pk 5 38 0 0))
@@ -711,22 +788,22 @@ zscr:1D4CF zwj:200D zwnj:200C")
         ((110)
          (cond
            ((and (fx>= rem 5) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "bsp;"))) (ent-pk 6 194 160 0))
-           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dash")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 147))
+           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dash")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 147))
            (t 0)))
-        ((109) (if (and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dash")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 148) 0))
+        ((109) (if (and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dash")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 148) 0))
         ((104) (if (and (fx>= rem 7) (fx= (bytes-u56-at s p) (lit-le "hellip;"))) (ent-pk 8 226 128 166) 0))
         ((99) (if (and (fx>= rem 5) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "opy;"))) (ent-pk 6 194 169 0) 0))
         ((114)
          (cond
-           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dquo")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 157))
-           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "squo")) (fx= (byte s (fx+ p 5)) 59)) (ent-pk 7 226 128 153))
+           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "dquo")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 157))
+           ((and (fx>= rem 6) (fx= (bytes-u32-at s (fx+ p 1)) (lit-le "squo")) (fx= (b-at s (fx+ p 5)) 59)) (ent-pk 7 226 128 153))
            (t 0)))
         (else 0))))
 
   ;; Fast decimal digits loop returning packed (next-pos << 24) | val for `;`-terminated valid scalar (else -1).
   (def- fast-dec-ref ((s str) (i i64) (b i64) (acc i64)) -> i64
     (if (fx>= i b) -1
-      (let ((c (byte s i)))
+      (let ((c (b-at s i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
            (let ((v (fx+ (fx* acc 10) (fx- c 48))))
@@ -738,7 +815,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Fast hex digits loop returning packed (next-pos << 24) | val for `;`-terminated valid scalar (else -1).
   (def- fast-hex-ref ((s str) (i i64) (b i64) (acc i64)) -> i64
     (if (fx>= i b) -1
-      (let ((c (byte s i)))
+      (let ((c (b-at s i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
            (let ((v (fxor (fxshl acc 4) (fx- c 48))))
@@ -756,19 +833,19 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; returns `(nx << 22) | (cp1 + 1)` when cp2 == 0, or -1 for the 92 two-codepoint HTML5 entities.
   (def- ent-cold-pack ((s str) (j i64) (b i64) (attr bool)) -> i64
     (let ((p (fx+ j 1)))
-      (if (fx= (byte s p) 35)
-        (bind (cp used) (numeric-ref s (fx+ j 2) b)
-          (if (fx= used 0) (fxshl p 22) (fxor (fxshl (fx+ (fx+ j 2) used) 22) (fx+ cp 1))))
-        (bind (cp1 cp2 nx) (ref-end s j b attr)
-          (if (not (fx= cp2 0)) -1 (fxor (fxshl nx 22) (if (fx< cp1 0) 0 (fx+ cp1 1))))))))
+      (if (fx= (b-at s p) 35)
+        (let* ((nr (numeric-ref s (fx+ j 2) b)) (used (fxand nr 4294967295)))
+          (if (fx= used 0) (fxshl p 22) (fxor (fxshl (fx+ (fx+ j 2) used) 22) (fx+ (fxshr nr 32) 1))))
+        (let* ((rp (ref-end s j b attr)) (cps (car rp)) (nx (cdr rp)))
+          (if (and (fx>= cps 0) (not (fx= (fxshr cps 21) 0))) -1 (fxor (fxshl nx 22) (if (fx< cps 0) 0 (fx+ (fxand cps 2097151) 1))))))))
 
   ;; Handles the 92 two-codepoint named references without bringing `bind` into hot decode-buf-loop.
   (def- ent-cold-pair-push ((sb !strbuf) (s str) (j i64) (b i64) (attr bool)) -> !strbuf
-    (bind (cp1 cp2 _nx) (ref-end s j b attr) (push-pair sb cp1 cp2)))
+    (let ((cps (car (ref-end s j b attr)))) (push-pair sb (fxand cps 2097151) (fxshr cps 21))))
 
   ;; Returns next offset after a two-codepoint named reference.
   (def- ent-cold-pair-nx ((s str) (j i64) (b i64) (attr bool)) -> i64
-    (bind (_c1 _c2 nx) (ref-end s j b attr) nx))
+    (cdr (ref-end s j b attr)))
 
   ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
   (defmacro ent-u64-splat (b)
@@ -779,7 +856,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- fast-num-utf8 ((s str) (j i64) (b i64)) -> i64
     (let ((p2 (fx+ j 2)))
       (if (fx>= p2 b) 0
-        (let* ((c2 (byte s p2))
+        (let* ((c2 (b-at s p2))
                (pk (cond ((fx= (fxor c2 32) 120) (fast-hex-ref s (fx+ p2 1) b 0))
                          ((and (fx>= c2 48) (fx<= c2 57)) (fast-dec-ref s p2 b 0))
                          (t -1))))
@@ -844,7 +921,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- find-amp-tail ((s str) (i i64) (b i64)) -> i64
     (cond
       ((fx>= i b) b)
-      ((fx= (byte s i) 38) i)
+      ((fx= (b-at s i) 38) i)
       (t (find-amp-tail s (fx+ i 1) b))))
 
   ;; Cold helper used only within the final 7 bytes of the entire source string s.
@@ -962,7 +1039,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- fast-num-u8 ((s str) (j i64) (b i64)) -> i64
     (let ((p2 (fx+ j 2)))
       (if (fx>= p2 b) 0
-        (let* ((c2 (byte s p2))
+        (let* ((c2 (b-at s p2))
                (pk (cond ((fx= (fxor c2 32) 120)
                           (if (fx<= (fx+ j 10) (len s))
                             (let ((hw (fast-hex-w7 (bytes-u56-at s (fx+ j 3)) (fx- b (fx+ j 3)))))
@@ -1001,11 +1078,11 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Non-recursive cold fallback writing 1 or 2 decoded UTF-8 scalars into dst at p and storing new p in dst[0..4).
   (def- u8-cold-apply ((dst !u8-vec) (p i64) (s str) (j i64) (b i64) (attr bool) (ck i64)) -> !u8-vec
     (if (fx< ck 0)
-      (bind (c1 c2 _nx) (ref-end s j b attr)
-        (let* ((u1 (cp->utf8-le-len c1)) (l1 (fxshr u1 32))
-               ((d1 !u8-vec) (u8-vec-set-u32 dst p (fxand u1 4294967295)))
-               (u2 (cp->utf8-le-len c2)) (l2 (fxshr u2 32)))
-          (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ p l1) (fxand u2 4294967295)) 0 (fx+ (fx+ p l1) l2))))
+      (let* ((cps (car (ref-end s j b attr)))
+             (u1 (cp->utf8-le-len (fxand cps 2097151))) (l1 (fxshr u1 32))
+             ((d1 !u8-vec) (u8-vec-set-u32 dst p (fxand u1 4294967295)))
+             (u2 (cp->utf8-le-len (fxshr cps 21))) (l2 (fxshr u2 32)))
+        (u8-vec-set-u32 (u8-vec-set-u32 d1 (fx+ p l1) (fxand u2 4294967295)) 0 (fx+ (fx+ p l1) l2)))
       (let ((cp (fx- (fxand ck 4194303) 1)))
         (if (fx< cp 0)
           (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1))
@@ -1016,7 +1093,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   (def- decode-u8-tail ((dst !u8-vec) (p i64) (s str) (i i64) (b i64) (attr bool)) -> !u8-vec
     (cond
       ((fx>= i b) (u8-vec-set-u32 dst 0 p))
-      ((not (fx= (byte s i) 38)) (decode-u8-tail (u8-vec-set dst p (byte s i)) (fx+ p 1) s (fx+ i 1) b attr))
+      ((not (fx= (b-at s i) 38)) (decode-u8-tail (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) b attr))
       ((fx>= (fx+ i 1) b) (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)))
       (t (let* ((ck (ent-cold-pack s i b attr))
                 ((d1 !u8-vec) (u8-cold-apply dst p s i b attr ck))
@@ -1095,7 +1172,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
         ((fx<= (fx+ i 7) (len s))
          (if (fx<= d 7) (u8-vec-set-u56 dst p (bytes-u56-at s i))
            (u8-copy-raw (u8-vec-set-u56 dst p (bytes-u56-at s i)) (fx+ p 7) s (fx+ i 7) end)))
-        (t (u8-copy-raw (u8-vec-set dst p (byte s i)) (fx+ p 1) s (fx+ i 1) end)))))
+        (t (u8-copy-raw (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) end)))))
 
   ;; Cold byte-at-a-time tail for decode-u8-lt-loop within final 7 bytes of source s; stores p in dst[0..4), lt in dst[4..8).
   (def- decode-u8-lt-tail ((dst !u8-vec) (p i64) (s str) (i i64) (n i64)) -> !u8-vec
@@ -1103,8 +1180,8 @@ zscr:1D4CF zwj:200D zwnj:200C")
       ((fx> (fx+ p 16) (u8-vec-len dst))
        (decode-u8-lt-tail (u8-grow-pool dst p 64) p s i n))
       ((fx>= i n) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 n))
-      ((fx= (byte s i) 60) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 i))
-      ((not (fx= (byte s i) 38)) (decode-u8-lt-tail (u8-vec-set dst p (byte s i)) (fx+ p 1) s (fx+ i 1) n))
+      ((fx= (b-at s i) 60) (u8-vec-set-u32 (u8-vec-set-u32 dst 0 p) 4 i))
+      ((not (fx= (b-at s i) 38)) (decode-u8-lt-tail (u8-vec-set dst p (b-at s i)) (fx+ p 1) s (fx+ i 1) n))
       ((fx>= (fx+ i 1) n) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set dst p 38) 0 (fx+ p 1)) 4 n))
       (t (let* ((ck (ent-cold-pack s i n nil))
                 ((d1 !u8-vec) (u8-cold-apply dst p s i n nil ck))
@@ -1206,7 +1283,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
            (strbuf-push-slice! sb s i (fx+ i (fx+ room 1)))
            (let (((sb1 !strbuf) (if (fx> run 0) (strbuf-push-slice! sb s i j) sb)))
              (if (fx>= j e) sb1
-               (let ((c (byte s j)))
+               (let ((c (b-at s j)))
                  (push-plain-esc
                    (cond ((fx= c 62) (strbuf-push-str! sb1 "&gt;"))
                          ((fx= c 60) (strbuf-push-str! sb1 "&lt;"))
@@ -1227,17 +1304,17 @@ zscr:1D4CF zwj:200D zwnj:200C")
                    (if (fx> run room) (strbuf-push-slice! sb s i (fx+ i (fx+ room 1))) (strbuf-push-slice! sb s i j))))
                 (t (push-plain-esc sb s i j esc-mode cap)))))
         (if (or (fx>= j b) (fx> (strbuf-len sb1) cap)) sb1
-          (let ((c1 (if (fx< (fx+ j 1) b) (byte s (fx+ j 1)) -1)))
+          (let ((c1 (if (fx< (fx+ j 1) b) (b-at s (fx+ j 1)) -1)))
             (if (fx= c1 35)
-              (bind (cp used) (numeric-ref s (fx+ j 2) b)
+              (let* ((nr (numeric-ref s (fx+ j 2) b)) (used (fxand nr 4294967295)))
                 (if (fx= used 0)
                   (html-decode-esc-into-buf (strbuf-push-str! sb1 "&amp;") s (fx+ j 1) b -1 attr? esc-mode cap)
-                  (html-decode-esc-into-buf (push-esc-cp! sb1 cp attr?) s (fx+ (fx+ j 2) used) b -1 attr? esc-mode cap)))
+                  (html-decode-esc-into-buf (push-esc-cp! sb1 (fxshr nr 32) attr?) s (fx+ (fx+ j 2) used) b -1 attr? esc-mode cap)))
               (let ((pk (fast-ent-pack! s j b)))
                 (if (fx> pk 0)
                   (html-decode-esc-into-buf (push-esc-cp! sb1 (fxand pk 16777215) attr?) s (fx+ j (fxshr pk 24)) b -1 attr? esc-mode cap)
-                  (bind (cp1 cp2 nx) (ref-end s j b attr?)
-                    (if (fx< cp1 0)
+                  (let* ((rp (ref-end s j b attr?)) (cps (car rp)) (nx (cdr rp)))
+                    (if (fx< cps 0)
                       (html-decode-esc-into-buf (strbuf-push-str! sb1 "&amp;") s nx b -1 attr? esc-mode cap)
-                      (let (((sb2 !strbuf) (push-esc-cp! sb1 cp1 attr?)))
+                      (let* ((cp2 (fxshr cps 21)) ((sb2 !strbuf) (push-esc-cp! sb1 (fxand cps 2097151) attr?)))
                         (html-decode-esc-into-buf (if (fx= cp2 0) sb2 (push-esc-cp! sb2 cp2 attr?)) s nx b -1 attr? esc-mode cap)))))))))))))

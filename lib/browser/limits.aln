@@ -3,30 +3,7 @@
 ;;; to the formally verified kernels in lib/browser/verify_sec.aln.
 
 (module browser.limits
-  (export CAP-NET-SAME-ORIGIN CAP-NET-ALLOWLIST CAP-IMG-ALLOWLIST CAP-STORAGE CAP-EMBED
-          CAP-CLIPBOARD-W CAP-CLIPBOARD-R CAP-FILE-OPEN CAP-EXTERNAL-NAV
-          CAP-ALL-VALID CAP-PRIV-MASK CAP-GRANT-REVOKE-MASK
-          BrowserLimits make-browserlimits browserlimits-p
-          browserlimits-max-doc-bytes browserlimits-max-response-bytes browserlimits-max-decompress-ratio
-          browserlimits-max-redirects browserlimits-max-depth browserlimits-max-nodes
-          browserlimits-max-styles browserlimits-max-style-depth browserlimits-max-strings
-          browserlimits-max-string-bytes browserlimits-max-viewport-pixels
-          browserlimits-max-image-bytes browserlimits-max-image-pixels
-          browserlimits-max-total-decoded-image-bytes browserlimits-max-data-image-bytes
-          browserlimits-max-font-bytes browserlimits-max-subresources
-          browserlimits-max-glyph-cache-entries browserlimits-max-glyph-cache-bytes
-          browserlimits-max-display-cmds browserlimits-max-inflight-frames-per-tab
-          browserlimits-max-vm-fuel browserlimits-max-vm-work browserlimits-max-tab-cumulative-fuel
-          browserlimits-max-vm-heap-objs browserlimits-max-vm-heap-bytes
-          browserlimits-max-dom-mutations browserlimits-max-pending-timers
-          browserlimits-max-microtasks-per-turn browserlimits-max-selector-work
-          browserlimits-max-embeds browserlimits-max-embed-depth
-          browserlimits-max-reassembly-bytes
-          browser-default-limits browser-clamp-limits
-          SecFinding make-secfinding secfinding-p secfinding-severity secfinding-code secfinding-detail
-          SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL
-          budget-allow-add? budget-pixel-ok? budget-bipc-add lim-i64->str
-          tbl-has? tbl-val-pos tbl-u8 tbl-str)
+  (export CAP-NET-SAME-ORIGIN CAP-NET-ALLOWLIST CAP-IMG-ALLOWLIST CAP-STORAGE CAP-EMBED CAP-CLIPBOARD-W CAP-CLIPBOARD-R CAP-FILE-OPEN CAP-EXTERNAL-NAV CAP-ALL-VALID CAP-PRIV-MASK CAP-GRANT-REVOKE-MASK BrowserLimits make-browserlimits browserlimits-max-doc-bytes browserlimits-max-response-bytes browserlimits-max-decompress-ratio browserlimits-max-redirects browserlimits-max-depth browserlimits-max-nodes browserlimits-max-styles browserlimits-max-style-depth browserlimits-max-strings browserlimits-max-string-bytes browserlimits-max-viewport-pixels browserlimits-max-image-bytes browserlimits-max-image-pixels browserlimits-max-total-decoded-image-bytes browserlimits-max-data-image-bytes browserlimits-max-font-bytes browserlimits-max-subresources browserlimits-max-glyph-cache-entries browserlimits-max-glyph-cache-bytes browserlimits-max-display-cmds browserlimits-max-inflight-frames-per-tab browserlimits-max-vm-fuel browserlimits-max-vm-work browserlimits-max-tab-cumulative-fuel browserlimits-max-vm-heap-objs browserlimits-max-vm-heap-bytes browserlimits-max-dom-mutations browserlimits-max-pending-timers browserlimits-max-microtasks-per-turn browserlimits-max-selector-work browserlimits-max-embeds browserlimits-max-embed-depth browserlimits-max-reassembly-bytes browser-default-limits browser-clamp-limits SecFinding make-secfinding secfinding-severity secfinding-code secfinding-detail SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL budget-allow-add? budget-pixel-ok? lim-i64->str tbl-has? tbl-u8 tbl-str lim-b-at lim-fxd lim-fxmod lim-se?)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -151,7 +128,7 @@
       (fx= (vs/sec-pixel-budget-ok w h max-px) 1)))
 
   ;; Verified BIPC v1 cumulative stream addition returning updated bytes or -1 on reject.
-  (def budget-bipc-add ((acc i64) (chunk-data-len i64) (max-stream i64)) -> i64
+  (def- budget-bipc-add ((acc i64) (chunk-data-len i64) (max-stream i64)) -> i64
     (if (or (fx< acc 0) (fx< chunk-data-len 0) (fx> chunk-data-len 4056) (fx< max-stream 0) (fx> max-stream 16777216) (fx> acc max-stream))
       -1
       (vs/sec-bipc-stream-add acc chunk-data-len max-stream)))
@@ -189,7 +166,7 @@
            (fx>= (tbl-find-go tbl (len tbl) k kn 59 0) 0))))
 
   ;; Zero-alloc lookup of `;k=val;` in `tbl`, returning byte offset of `val` or -1 on miss or delimiter in `k`.
-  (def tbl-val-pos ((tbl str) (k str)) -> i64
+  (def- tbl-val-pos ((tbl str) (k str)) -> i64
     (let ((kn (len k)))
       (if (or (fx= kn 0) (fx>= (bytes-find-byte k 0 59) 0) (fx>= (bytes-find-byte k 0 61) 0))
         -1
@@ -205,7 +182,11 @@
   ;; Zero-alloc lookup of value substring up to `;` in `";k=val;..."`, or `""` on miss.
   (def tbl-str ((tbl str) (k str)) -> str
     (let ((v (tbl-val-pos tbl k)))
-      (if (fx< v 0)
-        ""
-        (let ((e (bytes-find-byte tbl v 59)))
-          (if (fx< e 0) "" (sub tbl v e)))))))
+      (if (fx< v 0) ""
+        (let ((e (bytes-find-byte tbl v 59))) (if (fx< e 0) "" (sub tbl v e))))))
+
+  ;; Out-of-line checked string byte read, integer div/mod & string eq (deduplicates Wasm32 -O1 inline guards).
+  (def lim-b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (lim-b-at s i) (byte s i)))
+  (def lim-fxd ((a i64) (b i64)) -> i64 (if (fx= b 98765432101) (lim-fxd a b) (fx/ a b)))
+  (def lim-fxmod ((a i64) (b i64)) -> i64 (if (fx= b 98765432101) (lim-fxmod a b) (fxmod a b)))
+  (def lim-se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (lim-se? a b) (equal a b))))

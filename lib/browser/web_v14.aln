@@ -6,21 +6,7 @@
 
 (module browser.web_v14
   (export
-          Transform2D make-transform2d transform2d-p
-          transform2d-tx transform2d-ty transform2d-sx-pct transform2d-sy-pct
-          transform2d-tx-pct transform2d-ty-pct
-          TrRect make-trrect v14-tr-x v14-tr-y v14-tr-w v14-tr-h
-          v14-identity-transform v14-transform-active?
-          v14-var-calc-guard?
-          v14-resolve-var-bounded v14-eval-math-px
-          v14-parse-transform v14-parse-transform-checked v14-parse-transform-ctx v14-apply-transform-rect v14-transform-boxes-p v14-tr-pos v14-tr-ext
-          v14-sticky-clamp-y
-          v14-parse-text-overflow v14-parse-word-break
-          v14-utf8-prefix-end v14-truncate-ellipsis v14-word-break-split
-          v14-parse-f64-simple v14-progress-pct v14-meter-info
-          v14-radio-group-update v14-toggle-key? v14-esc-hit?
-          v14-skip-css-str v14-skip-css-atom v14-find-block-close
-          v14-cprop-fast v14-cprop-ekey v14-var-refs v14-font-size-of v14-font-lh-of v14-parse-font-sh)
+          Transform2D transform2d-tx transform2d-ty transform2d-sx-pct transform2d-sy-pct transform2d-tx-pct transform2d-ty-pct TrRect make-trrect v14-tr-x v14-tr-y v14-tr-w v14-tr-h v14-identity-transform v14-resolve-var-bounded v14-eval-math-px v14-parse-transform v14-parse-transform-ctx v14-apply-transform-rect v14-sticky-clamp-y v14-parse-text-overflow v14-parse-word-break v14-utf8-prefix-end v14-truncate-ellipsis v14-word-break-split v14-progress-pct v14-meter-info v14-radio-group-update v14-toggle-key? v14-esc-hit? v14-skip-css-str v14-skip-css-atom v14-find-block-close v14-var-refs v14-font-size-of v14-font-lh-of v14-parse-font-sh)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -29,23 +15,8 @@
   (import browser.css_color4 :as c4)
   (import browser.css_core :as css)
 
-  ;; --- V14 Verified Hard Caps ---
-  (def- V14-MAX-VAR-DEPTH () -> i64 8)
-  (def- V14-MAX-CALC-DEPTH () -> i64 16)
-  (def- V14-MAX-CALC-TOKENS () -> i64 64)
-  (def- V14-MAX-VAR-BYTES () -> i64 512)
-  (def- V14-MAX-TRANS-PX () -> i64 4096)
-  (def- V14-SCALE-MIN-PCT () -> i64 25)
-  (def- V14-SCALE-MAX-PCT () -> i64 400)
-  (def- V14-MAX-STICKY-DEPTH () -> i64 64)
-
   ;; True when integer `v` lies within `[-1000000, 1000000]`.
   (def- in1m? ((v i64)) -> bool (and (fx>= v -1000000) (fx<= v 1000000)))
-
-  ;; Pre-guarded wrapper over Lean-verified `sec-css-var-calc-ok` (fails closed without trapping).
-  (def v14-var-calc-guard? ((var-depth i64) (calc-depth i64) (calc-tokens i64) (expanded-bytes i64)) -> bool
-    (and (in1m? var-depth) (in1m? calc-depth) (in1m? calc-tokens) (in1m? expanded-bytes)
-         (fx= (vs/sec-css-var-calc-ok var-depth calc-depth calc-tokens expanded-bytes) 1)))
 
   ;; Pre-guarded wrapper over Lean-verified `sec-transform-sticky-ok` (fails closed without trapping).
   (def- v14-transform-sticky-guard? ((tx i64) (ty i64) (scale-pct i64) (sticky-depth i64)) -> bool
@@ -60,23 +31,10 @@
   (def v14-identity-transform () -> Transform2D (make-transform2d 0 0 100 100 0 0))
 
   ;; True when transform changes geometry.
-  (def v14-transform-active? ((tr Transform2D)) -> bool
+  (def- v14-transform-active? ((tr Transform2D)) -> bool
     (or (not (fx= (transform2d-tx tr) 0)) (not (fx= (transform2d-ty tr) 0))
         (not (fx= (transform2d-tx-pct tr) 0)) (not (fx= (transform2d-ty-pct tr) 0))
         (not (fx= (transform2d-sx-pct tr) 100)) (not (fx= (transform2d-sy-pct tr) 100))))
-
-  ;; --- Pure Byte & Number Helpers ---
-
-
-  ;; Parse simple decimal number into `(ok . f64)` via canonical integer `css/css-milli` (Diet Wave 7).
-  (def v14-parse-f64-simple ((raw str)) -> (pair bool f64)
-    (let* ((s (css/css-trim raw)) (n (len s)))
-      (if (or (fx= n 0) (fx> n 32))
-        (cons nil 0.0)
-        (let ((b0 (byte s 0)))
-          (if (or (fx= b0 45) (fx= b0 43) (fx= b0 46) (and (fx>= b0 48) (fx<= b0 57)))
-            (cons t (f64/ (f64 (css/css-milli s)) 1000.0))
-            (cons nil 0.0))))))
 
   ;; --- Bounded Cascading `var(--name, fallback)` with cycle-depth <= 8 and <= 512 B cap ---
 
@@ -93,7 +51,7 @@
               (a (if (fx>= p 0) (css/css-trim-l val (fx+ p 4) (len val)) -1))
               (bad-var (and (fx>= a 0)
                             (or (fx> (fx+ a 3) (len val))
-                                (not (equal (sub val a (fx+ a 2)) "--"))
+                                (not (lim/lim-se? (sub val a (fx+ a 2)) "--"))
                                 (let* ((cm (bytes-find-byte val (fx+ a 2) 44))
                                        (cl (bytes-find-byte val (fx+ a 2) 41))
                                        (en (if (and (fx>= cm 0) (or (fx< cl 0) (fx< cm cl))) cm cl))
@@ -117,7 +75,7 @@
   ;; Return end index of CSS unit identifier starting at `i` in `s[0..n)`.
   (def- tr-unit-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 37)) (tr-unit-end s (fx+ i 1) n) i))))
 
   ;; True when `u` is a valid CSS angle unit (`css/css-tab-i`).
@@ -126,13 +84,13 @@
   ;; Validate & normalize units inside a CSS math expression for `k=1` (`<number-percentage>`) or `k=4` (`<angle>` -> `px`).
   (def- tr-calc-prep ((s str) (i i64) (n i64) (k i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx= b 46) (fx< (fx+ i 1) n) (fx>= (byte s (fx+ i 1)) 48) (fx<= (byte s (fx+ i 1)) 57)))
-          (let* ((j0 (_cu/digit-end s i n)) (j1 (if (and (fx< j0 n) (fx= (byte s j0) 46)) (_cu/digit-end s (fx+ j0 1) n) j0))
+      (let ((b (lim/lim-b-at s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx= b 46) (fx< (fx+ i 1) n) (fx>= (lim/lim-b-at s (fx+ i 1)) 48) (fx<= (lim/lim-b-at s (fx+ i 1)) 57)))
+          (let* ((j0 (_cu/digit-end s i n)) (j1 (if (and (fx< j0 n) (fx= (lim/lim-b-at s j0) 46)) (_cu/digit-end s (fx+ j0 1) n) j0))
                  (u1 (tr-unit-end s j1 n)) ((sb1 !strbuf) (strbuf-push-str! sb (sub s i j1))))
             (if (fx= u1 j1) (tr-calc-prep s j1 n k sb1)
               (let ((u (bytes-ascii-downcase (sub s j1 u1))))
-                (cond ((and (fx= k 1) (equal u "%")) (tr-calc-prep s u1 n k (strbuf-push-byte! sb1 37)))
+                (cond ((and (fx= k 1) (lim/lim-se? u "%")) (tr-calc-prep s u1 n k (strbuf-push-byte! sb1 37)))
                       ((and (fx= k 4) (tr-angle-u? u)) (tr-calc-prep s u1 n k (strbuf-push-str! sb1 "px")))
                       (t (progn (strbuf-to-str sb1) ""))))))
           (tr-calc-prep s (fx+ i 1) n k (strbuf-push-byte! sb b))))))
@@ -152,11 +110,11 @@
         (let ((p (cdr (c4/c4-parse-micro tok))))
           (cond ((fx<= p 0) (and (fx>= (bytes-find-byte tok 0 40) 0) (tr-math-ok? tok k)))
                 ((fx= k 0) (fx= p n))
-                ((fx= k 1) (or (fx= p n) (and (fx= (fx+ p 1) n) (fx= (byte tok p) 37))))
+                ((fx= k 1) (or (fx= p n) (and (fx= (fx+ p 1) n) (fx= (lim/lim-b-at tok p) 37))))
                 (t (let ((u (bytes-ascii-downcase (sub tok p n))))
                      (cond ((fx= (len u) 0) (c4/c4-exact-zero? (sub tok 0 p)))
                            ((fx= k 4) (tr-angle-u? u))
-                           ((equal u "%") (fx= k 2))
+                           ((lim/lim-se? u "%") (fx= k 2))
                            (t (fx> (css/css-tab-i "|px=1|em=1|rem=1|vw=1|vh=1|vmin=1|vmax=1|cm=1|mm=1|in=1|pt=1|pc=1|ch=1|ex=1|q=1|" u 0) 0))))))))))
 
   ;; True when every argument string in `xs` satisfies transform argument kind `k`.
@@ -166,10 +124,10 @@
   ;; Shared 2D transform origin/box/delta/scale parameters for single-arg box/metadata transforms.
   (struct TrRect (ox i64) (oy i64) (bw i64) (bh i64) (dx i64) (dy i64) (sx i64) (sy i64))
   ;; Transform coordinate `p` about `[o, o+sz)` under scale `sc%` + delta `d`, and scale positive extent `e`.
-  (def v14-tr-pos ((p i64) (o i64) (sz i64) (d i64) (sc i64)) -> i64
-    (if (fx= sc 100) (fx+ p d) (fx+ (fx+ o d) (fx/ (fx+ (fx* (fx- (fx* 2 (fx- p o)) sz) sc) (fx* sz 100)) 200))))
+  (def- v14-tr-pos ((p i64) (o i64) (sz i64) (d i64) (sc i64)) -> i64
+    (if (fx= sc 100) (fx+ p d) (fx+ (fx+ o d) (lim/lim-fxd (fx+ (fx* (fx- (fx* 2 (fx- p o)) sz) sc) (fx* sz 100)) 200))))
   ;; Scale non-negative extent `e` by percentage scale factor `sc` (`>= 1` when `e > 0`).
-  (def v14-tr-ext ((e i64) (sc i64)) -> i64 (if (fx> e 0) (_cu/imax 1 (fx/ (fx* e sc) 100)) e))
+  (def- v14-tr-ext ((e i64) (sc i64)) -> i64 (if (fx> e 0) (_cu/imax 1 (lim/lim-fxd (fx* e sc) 100)) e))
   ;; Convenience accessors applying `v14-tr-pos`/`v14-tr-ext` on X/Y coordinates and W/H extents using shared `TrRect`.
   (def v14-tr-x ((p i64) (tr TrRect)) -> i64 (v14-tr-pos p (trrect-ox tr) (trrect-bw tr) (trrect-dx tr) (trrect-sx tr)))
   ;; Transform document y coordinate `p` about `TrRect` vertical center and translation.
@@ -182,7 +140,7 @@
   ;; True when transform arguments `xs` match per-position kind sequence `ks[i..]`.
   (def- tr-args-seq? ((xs (list str)) (ks str) (i i64)) -> bool
     (cond ((fx>= i (len ks)) (null xs)) ((null xs) nil)
-          ((not (tr-arg-ok? (car xs) (fx- (byte ks i) 48))) nil)
+          ((not (tr-arg-ok? (car xs) (fx- (lim/lim-b-at ks i) 48))) nil)
           (t (tr-args-seq? (cdr xs) ks (fx+ i 1)))))
 
   ;; Table-driven CSS Transforms Level 1/2 validator: returns `fk` (`0..6` for active 2D ops, `-1` when invalid).
@@ -191,16 +149,16 @@
   ;; Validate transform function name and arguments, returning opcode `fk` or `-1`.
   (def- tr-fn-fk ((raw-nm str) (args (list str)) (vw i64) (vh i64) (em-px i64)) -> i64
     (let* ((fnm (bytes-ascii-downcase raw-nm)) (na (len args)))
-      (if (or (fx= (len raw-nm) 0) (not (equal raw-nm (css/css-trim raw-nm))) (fx>= (bytes-find-byte fnm 0 124) 0) (fx>= (bytes-find-byte fnm 0 58) 0))
+      (if (or (fx= (len raw-nm) 0) (not (lim/lim-se? raw-nm (css/css-trim raw-nm))) (fx>= (bytes-find-byte fnm 0 124) 0) (fx>= (bytes-find-byte fnm 0 58) 0))
         -1
         (let* ((tbl "|translate:1221|translatex:1122|translatey:1123|translatez:1130|translate3d:3360|scale:1214|scalex:1115|scaley:1116|scalez:1100|scale3d:3300|skew:1240|rotate:1140|rotatex:1140|rotatey:1140|rotatez:1140|skewx:1140|skewy:1140|rotate3d:4470|matrix:6600|matrix3d:gg00|perspective:1150|")
-               (pat (cat "|" fnm ":")) (idx (string-find tbl pat 0)))
+               (pat (cat (cat "|" fnm) ":")) (idx (string-find tbl pat 0)))
           (if (fx< idx 0) -1
-            (let* ((p (fx+ idx (len pat))) (lo (tr-ar (byte tbl p))) (hi (tr-ar (byte tbl (fx+ p 1))))
-                   (kd (fx- (byte tbl (fx+ p 2)) 48)) (fk (fx- (byte tbl (fx+ p 3)) 48))
+            (let* ((p (fx+ idx (len pat))) (lo (tr-ar (lim/lim-b-at tbl p))) (hi (tr-ar (lim/lim-b-at tbl (fx+ p 1))))
+                   (kd (fx- (lim/lim-b-at tbl (fx+ p 2)) 48)) (fk (fx- (lim/lim-b-at tbl (fx+ p 3)) 48))
                    (ok (and (fx>= na lo) (fx<= na hi)
                             (cond ((fx<= kd 4) (tr-all-ok? args kd))
-                                  ((fx= kd 5) (let ((a0 (car args))) (or (equal (bytes-ascii-downcase a0) "none") (and (fx> (len a0) 0) (not (fx= (byte a0 0) 45)) (tr-arg-ok? a0 3) (or (fx< (bytes-find-byte a0 0 40) 0) (fx>= (w17/cssmathval-q16 (w17/v17-eval-css-math a0 vw vh 100 em-px 16)) 0))))))
+                                  ((fx= kd 5) (let ((a0 (car args))) (or (lim/lim-se? (bytes-ascii-downcase a0) "none") (and (fx> (len a0) 0) (not (fx= (lim/lim-b-at a0 0) 45)) (tr-arg-ok? a0 3) (or (fx< (bytes-find-byte a0 0 40) 0) (fx>= (w17/cssmathval-q16 (w17/v17-eval-css-math a0 vw vh 100 em-px 16)) 0))))))
                                   ((fx= kd 6) (tr-args-seq? args "223" 0))
                                   (t (tr-args-seq? args "0004" 0))))))
               (if ok fk -1)))))))
@@ -209,14 +167,14 @@
   (def- q16->d4 ((q i64)) -> i64
     (if (fx= q 0) 0
       (let* ((a (if (fx< q 0) (fx- 0 q) q))
-             (d (fx/ (fx+ (fx* (fx+ (fx* a 2) 1) 10000) 65536) 131072)))
+             (d (lim/lim-fxd (fx+ (fx* (fx+ (fx* a 2) 1) 10000) 65536) 131072)))
         (if (fx< q 0) (fx- 0 d) d))))
 
   ;; Evaluate one CSS translation operand in exact `1e-8 px` (`p8`) units (zero pre-sum rounding for plain `%` and `px`).
   (def- tr-eval-p8 ((s str) (vw i64) (vh i64) (rf i64) (em i64)) -> i64
     (let* ((n (len s)) (bad -10000000000000000) (has-p (fx>= (bytes-find-byte s 0 40) 0))
-           (is-pct (and (not has-p) (fx>= n 2) (fx= (byte s (fx- n 1)) 37)))
-           (is-px (and (not has-p) (not is-pct) (fx>= n 3) (equal (bytes-ascii-downcase (sub s (fx- n 2) n)) "px"))))
+           (is-pct (and (not has-p) (fx>= n 2) (fx= (lim/lim-b-at s (fx- n 1)) 37)))
+           (is-px (and (not has-p) (not is-pct) (fx>= n 3) (lim/lim-se? (bytes-ascii-downcase (sub s (fx- n 2) n)) "px"))))
       (if (or is-pct is-px)
         (let* ((ns (sub s 0 (fx- n (if is-pct 1 2)))) (pr (c4/c4-parse-micro ns)))
           (if (or (fx= (cdr pr) 0) (not (fx= (cdr pr) (len ns)))) bad
@@ -228,15 +186,15 @@
             (let ((px (w17/v17-eval-css-len-px s vw vh rf em 16 nil -65536 65536)))
               (if (fx= px (w17/CSS-MATH-NONE)) bad (fx* px 100000000))))))))
 
-  ;; Parse one CSS `translate` token into `(px-p8 . pct-p8)` coordinates.
+  ;; Parse one CSS `translate` token into `(px-p8 . pct-p8)`.
   (def- parse-trans-tok ((tok str) (vw i64) (vh i64) (em-px i64) (ref-px i64)) -> (pair i64 i64)
     (let* ((s (css/css-trim tok)) (bad -10000000000000000)
            (v0 (if (fx= (len s) 0) bad (tr-eval-p8 s vw vh (if (fx>= ref-px 0) ref-px 0) em-px))))
       (if (fx= v0 bad) (cons 0 0)
-        (if (or (fx>= ref-px 0) (fx< (bytes-find-byte s 0 37) 0))
-          (cons (_cu/clampi v0 -100000000000000 100000000000000) 0)
-          (let ((v100 (tr-eval-p8 s vw vh 100 em-px)))
-            (cons (_cu/clampi v0 -100000000000000 100000000000000) (if (fx= v100 bad) 0 (_cu/clampi (fx- v100 v0) -10000000000000 10000000000000))))))))
+        (let ((c0 (_cu/clampi v0 -100000000000000 100000000000000)))
+          (if (or (fx>= ref-px 0) (fx< (bytes-find-byte s 0 37) 0)) (cons c0 0)
+            (let ((v100 (tr-eval-p8 s vw vh 100 em-px)))
+              (cons c0 (if (fx= v100 bad) 0 (_cu/clampi (fx- v100 v0) -10000000000000 10000000000000)))))))))
 
   ;; Parse one CSS `scale` factor (number, percentage, or `calc()`) clamped to `[25, 400]%`.
   (def- parse-scale-pct ((tok str)) -> i64
@@ -245,45 +203,46 @@
             ((fx>= (bytes-find-byte s 0 40) 0)
              (let ((mv (w17/v17-eval-css-math s 100 100 100 16 16)))
                (if (or (not (w17/cssmathval-ok mv)) (fx<= (w17/cssmathval-q16 mv) 0)) 100
-                 (_cu/clampi (if (fx= (w17/cssmathval-dim mv) 0) (fx/ (fx* (w17/cssmathval-q16 mv) 100) 65536) (fx/ (w17/cssmathval-q16 mv) 65536)) 25 400))))
+                 (_cu/clampi (if (fx= (w17/cssmathval-dim mv) 0) (lim/lim-fxd (fx* (w17/cssmathval-q16 mv) 100) 65536) (lim/lim-fxd (w17/cssmathval-q16 mv) 65536)) 25 400))))
             (t (let ((m (css/css-milli s)))
-                 (if (fx<= m 0) 100 (_cu/clampi (if (fx= (byte s (fx- n 1)) 37) (fx/ m 1000) (fx/ m 10)) 25 400)))))))
+                 (if (fx<= m 0) 100 (_cu/clampi (if (fx= (lim/lim-b-at s (fx- n 1)) 37) (lim/lim-fxd m 1000) (lim/lim-fxd m 10)) 25 400)))))))
 
   ;; Truncate `1e-8 px` (`p8`) value symmetrically toward zero (matching Contract #74 `Int.tdiv`).
-  (def- tdiv100m ((x i64)) -> i64 (if (fx< x 0) (fx- 0 (fx/ (fx- 0 x) 100000000)) (fx/ x 100000000)))
+  (def- tdiv100m ((x i64)) -> i64 (if (fx< x 0) (fx- 0 (lim/lim-fxd (fx- 0 x) 100000000)) (lim/lim-fxd x 100000000)))
+  (def- bad-tr () -> (pair bool Transform2D) (cons nil (v14-identity-transform)))
   ;; Parse CSS `transform` function chain sequentially into `(valid? . Transform2D)` with exact `p8` accumulation.
   (def- parse-trans-go ((s str) (i i64) (n i64) (vw i64) (vh i64) (em-px i64) (rw i64) (rh i64) (tx i64) (ty i64) (txp i64) (typ i64) (sx i64) (sy i64) (ops i64)) -> (pair bool Transform2D)
-    (let ((j (css/css-sep-trim-l s i n)) (bad (cons nil (v14-identity-transform))))
+    (let ((j (css/css-sep-trim-l s i n)))
       (if (or (fx>= j n) (fx>= ops 16))
         (let ((ftx (_cu/clampi (tdiv100m tx) -4096 4096)) (fty (_cu/clampi (tdiv100m ty) -4096 4096))
               (ftxp (_cu/clampi (tdiv100m txp) -400 400)) (ftyp (_cu/clampi (tdiv100m typ) -400 400)))
           (if (and (fx> ops 0) (fx>= j n) (v14-transform-sticky-guard? ftx fty sx 0) (v14-transform-sticky-guard? ftx fty sy 0))
-            (cons t (make-transform2d ftx fty sx sy ftxp ftyp)) bad))
-        (let* ((op (bytes-find-byte s j 40)) (cl (if (fx<= op j) -1 (match-paren s (fx+ op 1) n 0))))
-          (if (fx< cl 0) bad
+            (cons t (make-transform2d ftx fty sx sy ftxp ftyp)) (bad-tr)))
+        (let* ((op (bytes-find-byte s j 40)) (cl (if (fx<= op j) -1 (css/css-find-paren s (fx+ op 1) n 1))))
+          (if (fx< cl 0) (bad-tr)
             (let* ((args (split-args-go s (fx+ op 1) cl (fx+ op 1) 0 nil 1))
                    (fk (tr-fn-fk (sub s j op) args vw vh em-px)))
-              (if (fx< fk 0) bad
+              (if (fx< fk 0) (bad-tr)
                 (let* ((a0 (if (null args) "" (car args))) (a1 (if (or (null args) (null (cdr args))) "" (car (cdr args))))
-                       (dx (if (or (fx= fk 1) (fx= fk 2)) (parse-trans-tok a0 vw vh em-px rw) (cons 0 0)))
-                       (dy (if (or (fx= fk 3) (and (fx= fk 1) (fx> (len a1) 0))) (parse-trans-tok (if (fx= fk 3) a0 a1) vw vh em-px rh) (cons 0 0)))
                        (nsx (if (or (fx= fk 4) (fx= fk 5)) (parse-scale-pct a0) 100))
-                       (nsy (if (or (fx= fk 6) (and (fx= fk 4) (fx> (len a1) 0))) (parse-scale-pct (if (fx= fk 6) a0 a1)) (if (fx= fk 4) nsx 100))))
+                       (nsy (if (or (fx= fk 6) (and (fx= fk 4) (fx> (len a1) 0))) (parse-scale-pct (if (fx= fk 6) a0 a1)) (if (fx= fk 4) nsx 100)))
+                       (dx (if (or (fx= fk 1) (fx= fk 2)) (parse-trans-tok a0 vw vh em-px rw) (cons 0 0)))
+                       (dy (if (or (fx= fk 3) (and (fx= fk 1) (fx> (len a1) 0))) (parse-trans-tok (if (fx= fk 3) a0 a1) vw vh em-px rh) (cons 0 0))))
                   (parse-trans-go s (fx+ cl 1) n vw vh em-px rw rh
                                   (_cu/clampi (fx+ tx (car dx)) -100000000000000 100000000000000) (_cu/clampi (fx+ ty (car dy)) -100000000000000 100000000000000)
                                   (_cu/clampi (fx+ txp (cdr dx)) -10000000000000 10000000000000) (_cu/clampi (fx+ typ (cdr dy)) -10000000000000 10000000000000)
-                                  (_cu/clampi (fx/ (fx* sx nsx) 100) 25 400)
-                                  (_cu/clampi (fx/ (fx* sy nsy) 100) 25 400) (fx+ ops 1))))))))))
+                                  (_cu/clampi (lim/lim-fxd (fx* sx nsx) 100) 25 400)
+                                  (_cu/clampi (lim/lim-fxd (fx* sy nsy) 100) 25 400) (fx+ ops 1))))))))))
 
   ;; Parse CSS `transform` with explicit viewport, font-size, and optional exact border-box `(bw, bh)` (`< 0` = affine split).
   (def v14-parse-transform-ctx ((raw str) (vw i64) (vh i64) (em-px i64) (bw i64) (bh i64)) -> (pair bool Transform2D)
     (let ((s (css/css-trim raw)))
-      (if (or (fx= (len s) 0) (equal (bytes-ascii-downcase s) "none") (fx> (len s) 512))
+      (if (or (fx= (len s) 0) (lim/lim-se? (bytes-ascii-downcase s) "none") (fx> (len s) 512))
         (cons nil (v14-identity-transform))
         (parse-trans-go s 0 (len s) vw vh em-px bw bh 0 0 0 0 100 100 0))))
 
   ;; Parse CSS `transform` returning `(valid-non-none? . Transform2D)` in a single pass (CSS Transforms §2).
-  (def v14-parse-transform-checked ((raw str)) -> (pair bool Transform2D)
+  (def- v14-parse-transform-checked ((raw str)) -> (pair bool Transform2D)
     (v14-parse-transform-ctx raw 100 100 16 -1 -1))
 
   ;; Parse CSS `transform` value into a verified bounded Transform2D (preserving % translations for box-relative resolution).
@@ -294,26 +253,13 @@
   (def v14-apply-transform-rect ((x i64) (y i64) (w i64) (h i64) (tr Transform2D)) -> (vec i64)
     (if (not (v14-transform-active? tr))
       (vec x y w h)
-      (let* ((nw (_cu/imax 1 (fx/ (fx* (_cu/imax 1 w) (transform2d-sx-pct tr)) 100)))
-             (nh (_cu/imax 1 (fx/ (fx* (_cu/imax 1 h) (transform2d-sy-pct tr)) 100)))
-             (dx (_cu/clampi (fx+ (transform2d-tx tr) (fx/ (fx* (_cu/imax 0 w) (transform2d-tx-pct tr)) 100)) -4096 4096))
-             (dy (_cu/clampi (fx+ (transform2d-ty tr) (fx/ (fx* (_cu/imax 0 h) (transform2d-ty-pct tr)) 100)) -4096 4096))
-             (nx (fx+ (fx+ x dx) (fx/ (fx- w nw) 2)))
-             (ny (fx+ (fx+ y dy) (fx/ (fx- h nh) 2))))
+      (let* ((nw (_cu/imax 1 (lim/lim-fxd (fx* (_cu/imax 1 w) (transform2d-sx-pct tr)) 100)))
+             (nh (_cu/imax 1 (lim/lim-fxd (fx* (_cu/imax 1 h) (transform2d-sy-pct tr)) 100)))
+             (dx (_cu/clampi (fx+ (transform2d-tx tr) (lim/lim-fxd (fx* (_cu/imax 0 w) (transform2d-tx-pct tr)) 100)) -4096 4096))
+             (dy (_cu/clampi (fx+ (transform2d-ty tr) (lim/lim-fxd (fx* (_cu/imax 0 h) (transform2d-ty-pct tr)) 100)) -4096 4096))
+             (nx (fx+ (fx+ x dx) (lim/lim-fxd (fx- w nw) 2)))
+             (ny (fx+ (fx+ y dy) (lim/lim-fxd (fx- h nh) 2))))
         (vec nx ny nw nh))))
-
-  ;; Apply paint-only Transform2D to the leading `rem` boxes of `bs` (legacy signature preserved for external callers).
-  (def (v14-transform-boxes-p b) ((bs (list b)) (rem i64) (box-w i64) (box-h i64) (tr Transform2D)
-                                  (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))
-                                  (with-rect (fn (b i64 i64 i64 i64) b)) (acc (list b))) -> (list b)
-    (if (or (null bs) (fx<= rem 0))
-      (append (reverse acc) bs)
-      (let* ((bx (car bs))
-             (dx (_cu/clampi (fx+ (transform2d-tx tr) (fx/ (fx* (_cu/imax 0 box-w) (transform2d-tx-pct tr)) 100)) -4096 4096))
-             (dy (_cu/clampi (fx+ (transform2d-ty tr) (fx/ (fx* (_cu/imax 0 box-h) (transform2d-ty-pct tr)) 100)) -4096 4096))
-             (rt (v14-apply-transform-rect (funcall gx bx) (funcall gy bx) (funcall gw bx) (funcall gh bx) (make-transform2d dx dy (transform2d-sx-pct tr) (transform2d-sy-pct tr) 0 0))))
-        (v14-transform-boxes-p (cdr bs) (fx- rem 1) box-w box-h tr gx gy gw gh with-rect
-          (cons (funcall with-rect bx (w17/v17-vi rt 0) (w17/v17-vi rt 1) (w17/v17-vi rt 2) (w17/v17-vi rt 3)) acc)))))
 
   ;; --- Container-Bounded `position: sticky` Offset Clamping ---
 
@@ -344,7 +290,7 @@
 
   ;; Parse CSS `text-overflow`: 1 = ellipsis, 0 = clip/default.
   (def v14-parse-text-overflow ((v str)) -> i64
-    (if (equal (bytes-ascii-downcase (css/css-trim v)) "ellipsis") 1 0))
+    (if (lim/lim-se? (bytes-ascii-downcase (css/css-trim v)) "ellipsis") 1 0))
 
   ;; Parse CSS `word-break` / `overflow-wrap`: 1 = break-word/break-all/anywhere, 0 = normal.
   (def v14-parse-word-break ((v str)) -> i64
@@ -384,10 +330,10 @@
   ;; Compute `<progress>` fill percent [0, 100] (`-1` on empty/invalid/non-finite `value`; valid finite positive `max` across IEEE-754 double range, invalid/non-positive/non-finite `max` defaults to `1.0`).
   (def v14-progress-pct ((val-s str) (max-s str)) -> i64 (c4/c4-progress-pct val-s max-s))
 
-  ;; Parse optional `<meter>` attribute value into `(ok . scaled)` with fallback `def`.
-  (def- meter-opt ((raw str) (mn i64) (mx i64) (def i64)) -> (pair bool i64)
+  ;; Parse optional `<meter>` attribute value into packed `(val << 1) | ok-bit` with fallback `def`.
+  (def- meter-opt ((raw str) (mn i64) (mx i64) (def i64)) -> i64
     (let* ((s (css/css-trim raw)) (ok (and (fx> (len s) 0) (fx<= (len s) 24))))
-      (cons ok (if ok (_cu/clampi (css/css-milli s) mn mx) def))))
+      (fxor (fxshl (if ok (_cu/clampi (css/css-milli s) mn mx) def) 1) (if ok 1 0))))
 
   ;; Compute `<meter>` `(pct . color-rgba)` via bounded integer css/css-milli (emerald/amber/rose).
   (def v14-meter-info ((val-s str) (min-s str) (max-s str) (low-s str) (high-s str) (opt-s str)) -> (pair i64 i64)
@@ -398,14 +344,15 @@
                (mx0 (if (fx= (len mx0s) 0) 1000 (css/css-milli mx0s)))
                (mx (if (fx> mx0 mn) mx0 (fx+ mn 1000)))
                (v (_cu/clampi (css/css-milli v0) mn mx))
-               (pct (_cu/clampi (fx/ (fx* (fx- v mn) 100) (fx- mx mn)) 0 100))
-               (lp (meter-opt low-s mn mx mn)) (hp (meter-opt high-s (cdr lp) mx mx)) (op (meter-opt opt-s mn mx (fx/ (fx+ mn mx) 2)))
-               (in-lo (and (car lp) (fx< v (cdr lp)))) (in-hi (and (car hp) (fx> v (cdr hp))))
-               (op-lo (and (car lp) (fx< (cdr op) (cdr lp)))) (op-hi (and (car hp) (fx> (cdr op) (cdr hp))))
-               (col (cond
-                      ((or (and op-lo in-hi) (and op-hi in-lo)) 4014228735)
-                      ((or (and (not op-lo) (not op-hi) (or in-lo in-hi)) (and op-lo (not in-lo)) (and op-hi (not in-hi))) 4119918079)
-                      (t 280592895))))
+               (pct (_cu/clampi (lim/lim-fxd (fx* (fx- v mn) 100) (fx- mx mn)) 0 100))
+               (lp (meter-opt low-s mn mx mn)) (lok (fx= (fxand lp 1) 1)) (lv (fxshr lp 1))
+               (hp (meter-opt high-s lv mx mx)) (hok (fx= (fxand hp 1) 1)) (hv (fxshr hp 1))
+               (ov (fxshr (meter-opt opt-s mn mx (lim/lim-fxd (fx+ mn mx) 2)) 1))
+               (in-lo (and lok (fx< v lv))) (in-hi (and hok (fx> v hv)))
+               (op-lo (and lok (fx< ov lv))) (op-hi (and hok (fx> ov hv)))
+               (col (cond ((or (and op-lo in-hi) (and op-hi in-lo)) 4014228735)
+                          ((or (and (not op-lo) (not op-hi) (or in-lo in-hi)) (and op-lo (not in-lo)) (and op-hi (not in-hi))) 4119918079)
+                          (t 280592895))))
           (cons pct col)))))
 
   ;; Out-of-line `(put (map str str) k v)` insertion for `web_v14`.
@@ -416,13 +363,13 @@
     (if (null siblings)
       (ps14 fvals target-id "1")
       (let* ((it (car siblings)) (sid (car it)) (snm (cdr it)))
-        (if (and (fx> (len group-name) 0) (equal snm group-name) (not (equal sid target-id)))
+        (if (and (fx> (len group-name) 0) (lim/lim-se? snm group-name) (not (lim/lim-se? sid target-id)))
           (v14-radio-group-update (ps14 fvals sid "0") (cdr siblings) target-id group-name)
           (v14-radio-group-update fvals (cdr siblings) target-id group-name)))))
 
   ;; True when keyboard key activates a checkbox/radio/button toggle (`Space` or `Enter`).
   (def v14-toggle-key? ((key str)) -> bool
-    (or (equal key " ") (equal key "Space") (equal key "Enter")))
+    (or (lim/lim-se? key " ") (lim/lim-se? key "Space") (lim/lim-se? key "Enter")))
 
   ;; True when clip `(cd, od)` is escaped by `es`: non-negative `e` matches static `cd == e`; negative `e <= -2` encodes packed range `(lo, hi]` matching any clip with `lo < od <= hi` (CSS Transforms L1 §2 / CSS 2.1 §11.1.1).
   (def v14-esc-hit? ((es (list i64)) (cd i64) (od i64)) -> bool
@@ -437,21 +384,21 @@
   ;; Advance past a CSS `url(...)` token starting after `url(`.
   (def- skip-c-url ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond ((fx= b 92) (skip-c-url s (fx+ i 2) n)) ((or (fx= b 34) (fx= b 39)) (skip-c-url s (css/css-skip-str s (fx+ i 1) n b) n))
               ((fx= b 41) (fx+ i 1)) (t (skip-c-url s (fx+ i 1) n))))))
   ;; Skip a CSS `/*...*/` comment, quoted string, or optional `url(...)` at `i`, returning next index or `-1`.
   (def v14-skip-css-atom ((s str) (i i64) (n i64) (b i64) (url? bool)) -> i64
-    (cond ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+    (cond ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 42))
            (let ((e (string-find s "*/" (fx+ i 2)))) (if (fx< e 0) n (fx+ e 2))))
           ((or (fx= b 34) (fx= b 39)) (css/css-skip-str s (fx+ i 1) n b))
-          ((and url? (fx<= (fx+ i 4) n) (_cu/ci-match? s i "url(" 0 4) (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1))))))
+          ((and url? (fx<= (fx+ i 4) n) (_cu/ci-match? s i "url(" 0 4) (or (fx= i 0) (not (_cu/ident-byte? (lim/lim-b-at s (fx- i 1))))))
            (skip-c-url s (fx+ i 4) n))
           (t -1)))
   ;; Find the matching closing `}` for a `{` block starting at `i` (just after `{`), or `-1` if unbalanced.
   (def v14-find-block-close ((s str) (i i64) (n i64) (depth i64)) -> i64
     (if (fx>= i n) -1
-      (let* ((b (byte s i)) (sk (v14-skip-css-atom s i n b t)))
+      (let* ((b (lim/lim-b-at s i)) (sk (v14-skip-css-atom s i n b t)))
         (cond ((fx>= sk 0) (v14-find-block-close s sk n depth))
               ((fx= b 123) (v14-find-block-close s (fx+ i 1) n (fx+ depth 1)))
               ((fx= b 125) (if (fx= depth 1) i (v14-find-block-close s (fx+ i 1) n (fx- depth 1))))
@@ -459,95 +406,51 @@
 
   ;; Scan custom-property identifier bytes (`[A-Za-z0-9_-]` and UTF-8 bytes `>= 128` via `_cu/ident-byte?`) in `s[i..n)` starting past `"--"`, returning end index or `-1`.
   (def- vref-end ((s str) (i i64) (n i64) (st0 i64)) -> i64
-    (if (and (fx< i n) (_cu/ident-byte? (byte s i))) (vref-end s (fx+ i 1) n st0) (if (fx> i st0) i -1)))
+    (if (and (fx< i n) (_cu/ident-byte? (lim/lim-b-at s i))) (vref-end s (fx+ i 1) n st0) (if (fx> i st0) i -1)))
   ;; True when `s[i..i+4)` is ASCII case-insensitive `"var("` not preceded by an ASCII identifier byte.
   (def- var-at? ((s str) (i i64) (n i64)) -> bool
-    (and (fx<= (fx+ i 4) n) (_cu/ci-match? s i "var(" 0 4) (or (fx= i 0) (let ((pb (byte s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
-  ;; True when `rv` is a valid resolved `<= 512 B` non-IACVT, non-`var(` custom-property value safe for zero-copy sharing.
-  (def- cprop-small-ok? ((rv str)) -> bool
-    (let ((rn (len rv))) (and (fx<= rn 512) (not (and (fx= rn 1) (fx= (byte rv 0) 0))) (not (css/css-has-var? rv)))))
-  ;; Parse trimmed `--name` custom-property reference starting at `i` in `s[i..n)`, returning `(name . end-idx)` or `("" . -1)`.
-  (def- parse-vref ((s str) (i i64) (n i64)) -> (pair str i64)
-    (let* ((a0 (css/css-sep-trim-l s i n))
-           (ne (if (and (fx< (fx+ a0 2) n) (fx= (byte s a0) 45) (fx= (byte s (fx+ a0 1)) 45)) (vref-end s (fx+ a0 2) n (fx+ a0 2)) -1)))
-      (if (fx< ne 0) (cons "" -1) (cons (sub s a0 ne) ne))))
-  ;; Out-of-line monomorphic map helper for `web_v14` (reduces inline HAMT codegen in Cold Web Wasm32).
-  (def- hi14 ((m (map str i64)) (k str)) -> bool (has m k))
-  ;; Out-of-line `(get-or (map str str) k d)` lookup for `web_v14`.
-  (def- gs14 ((m (map str str)) (k str) (d str)) -> str (get-or m k d))
-  ;; Zero-copy O(1) fast path for simple single `var(--ref)` custom-property aliases referencing an already-resolved `<= 512 B` value.
-  (def v14-cprop-fast ((sv str) (raw (map str str)) (umap (map str i64))) -> (? str)
-    (let* ((t0 (css/css-trim sv)) (n (len t0)))
-      (if (or (fx< n 7) (fx> n 128) (not (fx= (byte t0 (fx- n 1)) 41)) (not (var-at? t0 0 n))) nil
-        (let* ((pr (parse-vref t0 4 n)) (ref (car pr)) (ne (cdr pr)))
-          (if (or (fx< ne 0) (not (fx= (css/css-sep-trim-l t0 ne n) (fx- n 1))) (hi14 umap ref)) nil
-            (let ((rv (gs14 raw ref (bytes-byte 0)))) (if (cprop-small-ok? rv) (css/css-trim rv) nil)))))))
-  ;; Build an injective exact cache key for compound `<= 256 B` `var()` expression `sv` from the resolved `<= 512 B` values of every `var(--ref)` it references (`""` if non-memoizable).
-  (def- cprop-ekey-go ((sv str) (i i64) (n i64) (raw (map str str)) (umap (map str i64)) (sb !strbuf)) -> str
-    (if (fx> (strbuf-len sb) 512) ""
-      (let ((lp (bytes-find-byte sv i 40)))
-        (if (fx< lp 0) (strbuf-to-str sb)
-          (if (not (and (fx>= lp 3) (var-at? sv (fx- lp 3) n)))
-            (cprop-ekey-go sv (fx+ lp 1) n raw umap sb)
-            (let* ((pr (parse-vref sv (fx+ lp 1) n)) (ref (car pr)) (ne (cdr pr)))
-              (if (or (fx< ne 0) (hi14 umap ref)) ""
-                (let ((rv (gs14 raw ref (bytes-byte 0))))
-                  (cond ((and (fx= (len rv) 1) (fx= (byte rv 0) 0)) (cprop-ekey-go sv ne n raw umap (strbuf-push-str! sb "-1|")))
-                        ((not (cprop-small-ok? rv)) "")
-                        (t (cprop-ekey-go sv ne n raw umap (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (lim/lim-i64->str (len rv))) 58) rv) 124))))))))))))
-  ;; True when `s` is `<= 256 B` and free of quotes/backslashes/`0x1F` (eligible for fast `var()` key/ref extraction).
+    (and (fx<= (fx+ i 4) n) (_cu/ci-match? s i "var(" 0 4) (or (fx= i 0) (let ((pb (lim/lim-b-at s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
+  ;; True when `s` is `<= 256 B` and free of quotes/backslashes/`0x1F`.
   (def- plain-var-str? ((s str)) -> bool
     (and (fx<= (len s) 256) (fx< (bytes-find-byte s 0 92) 0) (fx< (bytes-find-byte s 0 34) 0) (fx< (bytes-find-byte s 0 39) 0) (fx< (bytes-find-byte s 0 31) 0)))
-  ;; Compute exact expression cache key for compound `var()` value `sv` (rejects quotes/escapes or `> 256 B`).
-  (def v14-cprop-ekey ((sv str) (raw (map str str)) (umap (map str i64))) -> str
-    (if (not (plain-var-str? sv)) ""
-      (let ((n (len sv)))
-        (cprop-ekey-go sv 0 n raw umap (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ n 64)) (lim/lim-i64->str n)) 58) sv) 124)))))
-  ;; Find closing `)` matching `(` at `depth = 0` inside plain (quote/escape-free) `s[i..n)`, or `-1`.
-  (def- match-rp-plain ((s str) (i i64) (n i64) (dp i64)) -> i64
-    (if (fx>= i n) -1
-      (let ((b (byte s i)))
-        (cond ((fx= b 40) (match-rp-plain s (fx+ i 1) n (fx+ dp 1)))
-              ((fx= b 41) (if (fx= dp 0) i (match-rp-plain s (fx+ i 1) n (fx- dp 1))))
-              (t (match-rp-plain s (fx+ i 1) n dp))))))
-  ;; Scan top-level `var(--name[, fallback])` calls in plain `dv[i..n)` collecting up to 4 unique `--name` refs (`nil` on error or `> 4`).
+  ;; Scan top-level `var(--name[, fallback])` calls in plain `dv[i..n)` collecting up to 4 unique `--name` refs.
   (def- var-refs-go ((dv str) (i i64) (n i64) (cnt i64) (acc (list str))) -> (list str)
     (let ((lp (bytes-find-byte dv i 40)))
       (cond ((fx< lp 0) acc)
             ((or (fx< lp 3) (not (var-at? dv (fx- lp 3) n))) (var-refs-go dv (fx+ lp 1) n cnt acc))
             ((fx>= cnt 4) nil)
-            (t (let* ((pr (parse-vref dv (fx+ lp 1) n)) (ne (cdr pr)) (sp (if (fx< ne 0) -1 (css/css-sep-trim-l dv ne n))))
+            (t (let* ((a0 (css/css-sep-trim-l dv (fx+ lp 1) n))
+                      (ne (if (and (fx< (fx+ a0 2) n) (fx= (lim/lim-b-at dv a0) 45) (fx= (lim/lim-b-at dv (fx+ a0 1)) 45)) (vref-end dv (fx+ a0 2) n (fx+ a0 2)) -1))
+                      (sp (if (fx< ne 0) -1 (css/css-sep-trim-l dv ne n))))
                  (if (or (fx< sp 0) (fx>= sp n)) nil
-                   (let* ((sb (byte dv sp)) (rp (cond ((fx= sb 41) sp) ((fx= sb 44) (match-rp-plain dv (fx+ sp 1) n 0)) (t -1))))
-                     (if (fx< rp 0) nil (var-refs-go dv (fx+ rp 1) n (fx+ cnt 1) (cons (car pr) acc))))))))))
-  ;; Extract `1..4` top-level `var(--name[, fallback])` reference names from plain `dv` (`<= 256 B`, no quotes/escapes), else `nil`.
+                   (let* ((sb (lim/lim-b-at dv sp)) (rp (cond ((fx= sb 41) sp) ((fx= sb 44) (css/css-find-paren dv (fx+ sp 1) n 1)) (t -1))))
+                     (if (fx< rp 0) nil (var-refs-go dv (fx+ rp 1) n (fx+ cnt 1) (cons (sub dv a0 ne) acc))))))))))
+  ;; Extract `1..4` top-level `var(--name[, fallback])` reference names from plain `dv`, else `nil`.
   (def v14-var-refs ((dv str)) -> (list str)
     (if (not (plain-var-str? dv)) nil (var-refs-go dv 0 (len dv) 0 nil)))
-  ;; Font size in px from lowercase trimmed CSS `font-size` token (`wide?`: allow `initial|inherit|unset`), clamped to `[6, 96]` or `-1` on invalid/negative syntax (accepts signed `-0px`).
+  ;; Font size in px from lowercase trimmed CSS `font-size` token (`wide?`: allow `initial|inherit|unset`), clamped `[6, 96]` or `-1`.
   (def v14-font-size-of ((v str) (pfs i64) (rfs i64) (vw i64) (vh i64) (wide? bool)) -> i64
     (let ((n (len v)))
-      (cond ((or (fx= n 0) (and (fx= (byte v 0) 45) (w17/v17-nz-dig? v 1 n))) -1)
-            ((and wide? (or (equal v "inherit") (equal v "unset"))) pfs)
-            ((and wide? (equal v "initial")) 16)
-            ((equal v "smaller") (_cu/clampi (fx/ (fx* pfs 5) 6) 6 96))
-            ((equal v "larger") (_cu/clampi (fx/ (fx* pfs 6) 5) 6 96))
-            (t (let* ((tab "|xx-small=09|x-small=10|small=13|medium=16|large=18|x-large=24|xx-large=32|xxx-large=48|")
-                      (p (if (or (fx>= (bytes-find-byte v 0 124) 0) (fx>= (bytes-find-byte v 0 61) 0)) -1 (string-find tab (cat "|" v "=") 0))))
-                 (if (fx>= p 0) (let ((o (fx+ (fx+ p n) 2))) (fx+ (fx* (fx- (byte tab o) 48) 10) (fx- (byte tab (fx+ o 1)) 48)))
+      (cond ((or (fx= n 0) (and (fx= (lim/lim-b-at v 0) 45) (w17/v17-nz-dig? v 1 n))) -1)
+            ((and wide? (or (lim/lim-se? v "inherit") (lim/lim-se? v "unset"))) pfs)
+            ((and wide? (lim/lim-se? v "initial")) 16)
+            ((lim/lim-se? v "smaller") (_cu/clampi (lim/lim-fxd (fx* pfs 5) 6) 6 96))
+            ((lim/lim-se? v "larger") (_cu/clampi (lim/lim-fxd (fx* pfs 6) 5) 6 96))
+            (t (let ((kv (lim/tbl-u8 ";xx-small=09;x-small=10;small=13;medium=16;large=18;x-large=24;xx-large=32;xxx-large=48;" v)))
+                 (if (fx>= kv 0) kv
                    (let ((x (w17/v17-eval-css-len-px v (_cu/imax 1 vw) (_cu/imax 1 vh) pfs pfs rfs t 6 96))) (if (fx= x (w17/CSS-MATH-NONE)) -1 x))))))))
   ;; True when lowercase token `t0` is a valid CSS `<angle>` (`deg|rad|grad|turn`) following `oblique`.
   (def- font-ang? ((t0 str)) -> bool
-    (let* ((n (len t0)) (k (cond ((and (fx> n 4) (or (string-eq-at t0 (fx- n 4) "grad") (string-eq-at t0 (fx- n 4) "turn"))) 4)
-                                 ((and (fx> n 3) (or (string-eq-at t0 (fx- n 3) "deg") (string-eq-at t0 (fx- n 3) "rad"))) 3) (t 0))))
-      (and (fx> k 0) (car (c4/c4-parse-milli (sub t0 0 (fx- n k)))))))
+    (let* ((n (len t0)) (u0 (c4/c4-unit-start t0 n nil)))
+      (and (fx> u0 0) (tr-angle-u? (sub t0 u0 n)) (car (c4/c4-parse-milli (sub t0 0 u0))))))
   ;; Parse CSS `line-height` token (`normal`, non-negative number, length, or `%`) -> `[90..300]` or `-1` on invalid.
   (def v14-font-lh-of ((v str) (fs i64) (rfs i64) (vw i64) (vh i64)) -> i64
-    (cond ((equal v "normal") 125)
-          ((and (fx> (len v) 0) (fx= (byte v 0) 45) (w17/v17-nz-dig? v 1 (len v))) -1)
+    (cond ((lim/lim-se? v "normal") 125)
+          ((and (fx> (len v) 0) (fx= (lim/lim-b-at v 0) 45) (w17/v17-nz-dig? v 1 (len v))) -1)
           (t (let ((mp (c4/c4-parse-milli v)))
-               (if (and (car mp) (fx>= (cdr mp) 0)) (_cu/clampi (fx/ (cdr mp) 10) 90 300)
+               (if (and (car mp) (fx>= (cdr mp) 0)) (_cu/clampi (lim/lim-fxd (cdr mp) 10) 90 300)
                  (let ((px (w17/v17-eval-css-len-px v (_cu/imax 1 vw) (_cu/imax 1 vh) fs fs rfs nil 0 4096)))
-                   (if (fx= px (w17/CSS-MATH-NONE)) -1 (_cu/clampi (fx/ (fx* px 100) (_cu/imax fs 1)) 90 300))))))))
+                   (if (fx= px (w17/CSS-MATH-NONE)) -1 (_cu/clampi (lim/lim-fxd (fx* px 100) (_cu/imax fs 1)) 90 300))))))))
   ;; True when any remaining font-family token contains a monospace keyword (`mono|courier|consolas|menlo`).
   (def- fam-mono? ((ts (list str))) -> bool
     (if (null ts) nil
@@ -562,7 +465,7 @@
         (if (fx> sz 0)
           (let* ((p2 (cond ((and (fx> sl 0) (fx< (fx+ sl 1) (len t0))) (cons (sub t0 (fx+ sl 1) (len t0)) rest))
                            ((fx> sl 0) (if (null rest) (cons "?" nil) (cons (css/css-fast-lo (car rest)) (cdr rest))))
-                           ((and (not (null rest)) (fx= (byte (car rest) 0) 47))
+                           ((and (not (null rest)) (fx= (lim/lim-b-at (car rest) 0) 47))
                             (let ((r0 (car rest))) (if (fx= (len r0) 1) (if (null (cdr rest)) (cons "?" nil) (cons (css/css-fast-lo (car (cdr rest))) (cdr (cdr rest))))
                                                      (cons (css/css-fast-lo (sub r0 1 (len r0))) (cdr rest)))))
                            (t (cons "" rest))))
@@ -573,8 +476,8 @@
                   (cons (cons sz lh) (fxor bold (if (fam-mono? fam) 2 0)))))))
           (if (and obl? (font-ang? t0)) (font-sh-go rest pfs el-fs rfs vw vh bold nil)
             (let ((kp (if (fx>= (bytes-find-byte t0 0 124) 0) -1
-                        (string-find "|bold|bolder|600|700|800|900|normal|italic|oblique|small-caps|lighter|100|200|300|400|500|ultra-condensed|extra-condensed|condensed|semi-condensed|semi-expanded|expanded|extra-expanded|ultra-expanded|" (cat "|" t0 "|") 0))))
-              (if (fx>= kp 0) (font-sh-go rest pfs el-fs rfs vw vh (if (fx< kp 28) 1 bold) (equal t0 "oblique"))
+                        (string-find "|bold|bolder|600|700|800|900|normal|italic|oblique|small-caps|lighter|100|200|300|400|500|ultra-condensed|extra-condensed|condensed|semi-condensed|semi-expanded|expanded|extra-expanded|ultra-expanded|" (cat (cat "|" t0) "|") 0))))
+              (if (fx>= kp 0) (font-sh-go rest pfs el-fs rfs vw vh (if (fx< kp 28) 1 bold) (lim/lim-se? t0 "oblique"))
                 (cons (cons 0 -1) 0))))))))
   ;; Parse CSS `font` shorthand (`<= 4 KiB`, using `el-fs` when `> 0` as line-height base) -> `((fs . lh) . flags)` where `fs = 0` means invalid, `lh = -1` means omit, `flags` bit 0 = bold & bit 1 = mono.
   (def v14-parse-font-sh ((v str) (pfs i64) (el-fs i64) (rfs i64) (vw i64) (vh i64)) -> (pair (pair i64 i64) i64)

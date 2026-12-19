@@ -7,11 +7,7 @@
 
 (module browser.js_regex
   (export
-    RX-MAX-GLOBAL-STEPS
-    RxInst make-rxinst rxinst-op rxinst-a rxinst-b rxinst-cs rxinst-neg
-    RxProg make-rxprog rxprog-insts rxprog-ngroups rxprog-icase rxprog-global rxprog-multiline
-    RxMatch make-rxmatch rxmatch-ok rxmatch-start rxmatch-end rxmatch-groups rxmatch-steps
-      rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
+    RX-MAX-GLOBAL-STEPS RxInst make-rxinst RxProg make-rxprog rxprog-insts RxMatch rxmatch-ok rxmatch-start rxmatch-end rxmatch-groups rxmatch-steps rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
 
   (import result :as res)
   (import common_util :as _cu)

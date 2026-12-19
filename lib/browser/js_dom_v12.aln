@@ -7,15 +7,7 @@
 
 (module browser.js_dom_v12
   (export
-          webstorage-origin-key webstorage-opaque?
-           webstorage-set   webstorage-length
-          core-webstorage-v12
-          JsUrl make-jsurl jsurl-p jsurl-href jsurl-protocol jsurl-hostname jsurl-port
-          jsurl-pathname jsurl-search jsurl-hash jsurl-origin
-          js-url-parse js-url-to-smap url-rebuild-href
-          urlsp-parse   urlsp-set  urlsp-to-string urlsp-exec-method
-          dom-event-type-v12? handler-call-source-v12 ev12-handler? ev12-handler-src
-          map-values-p fetch-needs-plan? penalize-fuel)
+          webstorage-origin-key webstorage-opaque? webstorage-set webstorage-length core-webstorage-v12 JsUrl jsurl-href jsurl-hostname jsurl-port jsurl-pathname jsurl-search jsurl-hash js-url-parse js-url-to-smap url-rebuild-href urlsp-parse urlsp-set urlsp-to-string urlsp-exec-method dom-event-type-v12? handler-call-source-v12 ev12-handler? ev12-handler-src map-values-p penalize-fuel)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -23,7 +15,7 @@
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.web_media_core :as wm)
-  (import browser.js_dom_v11 :as d11)
+  (import browser.js_dom_v11 :as d11) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; --- Origin-Partitioned WebStorage V12 (`localStorage` & `sessionStorage`) ---
 
@@ -46,7 +38,7 @@
 
   ;; True when an origin key represents a private/opaque origin (ephemeral session-only, never persisted).
   (def webstorage-opaque? ((origin-key str)) -> bool
-    (or (fx= (len origin-key) 0) (equal origin-key "null")))
+    (or (fx= (len origin-key) 0) (se? origin-key "null")))
 
   ;; Total key + value bytes stored in WebStorage map `m` (zero-alloc unordered fold).
   (def- webstorage-total-bytes ((m (map str str))) -> i64
@@ -113,8 +105,8 @@
   (def core-webstorage-v12 ((c d11/RealmCore) (m0 (map str str)) (is-session? bool) (opaque? bool)
                             (meth str) (argc i64) (ks str) (vs str) (idx i64) (lims lim/BrowserLimits))
       -> (res/Result (tuple d11/RealmCore (map str str) (? str)) str)
-    (let* ((set? (equal meth "setItem")) (clr? (equal meth "clear"))
-           (get? (equal meth "getItem")) (key? (equal meth "key")) (rem? (equal meth "removeItem"))
+    (let* ((set? (se? meth "setItem")) (clr? (se? meth "clear"))
+           (get? (se? meth "getItem")) (key? (se? meth "key")) (rem? (se? meth "removeItem"))
            (need (cond (set? 2) (clr? 0) (t 1)))
            (persist? (and (not is-session?) (not opaque?)
                           (fx= (vs/sec-webstorage-quota-ok 0 0 0 0 (if (or is-session? opaque?) 1 0)) 1))))
@@ -155,7 +147,7 @@
   (def- safeurl-to-jsurl ((su u/SafeUrl)) -> JsUrl
     (let* ((sc (u/safeurl-scheme su))
            (pt (u/safeurl-port su))
-           (def-p (cond ((equal sc "https") 443) ((equal sc "http") 80) (t 0)))
+           (def-p (cond ((se? sc "https") 443) ((se? sc "http") 80) (t 0)))
            (port-s (if (or (fx= pt 0) (fx= pt def-p)) "" (str pt)))
            (q (u/safeurl-query su))
            (f (u/safeurl-fragment su)))
@@ -312,12 +304,12 @@
       ((res/Err e) (res/Err e))
       ((res/Ok ps)
        (cond
-         ((equal meth "get")
+         ((se? meth "get")
           (let ((v (urlsp-get ps a0)))
             (res/Ok (vec 0 (if (null v) "" v) (not (null v)) raw-qs))))
-         ((equal meth "has") (res/Ok (vec 1 "" (urlsp-has ps a0) raw-qs)))
-         ((equal meth "toString") (res/Ok (vec 2 (urlsp-to-string ps) t raw-qs)))
-         ((equal meth "set")
+         ((se? meth "has") (res/Ok (vec 1 "" (urlsp-has ps a0) raw-qs)))
+         ((se? meth "toString") (res/Ok (vec 2 (urlsp-to-string ps) t raw-qs)))
+         ((se? meth "set")
           (if (fx< argc 2)
             (res/Err "SyntaxError: URLSearchParams.set expects 2 arguments")
             (match (urlsp-set ps a0 a1)
@@ -327,25 +319,25 @@
                  (if (fx> (len ns) (URLSP-MAX-BYTES))
                    (res/Err "ERR_LIMIT: URLSearchParams exceeds 8192 bytes")
                    (res/Ok (vec 3 "" t ns))))))))
-         ((equal meth "delete") (res/Ok (vec 3 "" t (urlsp-to-string (urlsp-delete ps a0)))))
+         ((se? meth "delete") (res/Ok (vec 3 "" t (urlsp-to-string (urlsp-delete ps a0)))))
          (t (res/Err (cat "TypeError: unsupported URLSearchParams method " meth)))))))
 
   ;; --- DOM Events V12 & Extracted Pure VM Helpers ---
 
   ;; Supported DOM V12 event types (`click`, `input`, `change`, `keydown`, `submit`, `DOMContentLoaded`, `load`).
   (def dom-event-type-v12? ((ev str)) -> bool
-    (or (equal ev "click") (equal ev "input") (equal ev "change") (equal ev "keydown")
-        (equal ev "submit") (equal ev "DOMContentLoaded") (equal ev "load")))
+    (or (se? ev "click") (se? ev "input") (se? ev "change") (se? ev "keydown")
+        (se? ev "submit") (se? ev "DOMContentLoaded") (se? ev "load")))
 
   ;; Serialize a function event listener with an unspellable NUL sentinel (`\x00ev12:`) so dispatch invokes it
   ;; with the hidden active turn's V12 event object without colliding with HTML markup (HTML5 maps NUL/&#0; to U+FFFD)
   ;; or user inline string handlers.
   (def handler-call-source-v12 ((params (list str)) (body str) (name str)) -> str
-    (cat (bytes-byte 0) "ev12:(function(" (string-join params ",") "){" body "\n})"))
+    (cat (cat (cat (cat (cat (bytes-byte 0) "ev12:(function(") (string-join params ",")) "){") body) "\n})"))
 
   ;; True when `src` carries the engine-internal `\x00ev12:` V12 function-handler tag.
   (def ev12-handler? ((src str)) -> bool
-    (and (fx>= (len src) 6) (fx= (byte src 0) 0) (equal (sub src 1 6) "ev12:")))
+    (and (fx>= (len src) 6) (fx= (byte src 0) 0) (se? (sub src 1 6) "ev12:")))
 
   ;; Strip the internal `\x00ev12:` prefix from a tagged V12 function handler source.
   (def ev12-handler-src ((src str)) -> str
@@ -356,11 +348,11 @@
     (if (null ks) acc (map-values-p m (cdr ks) f (put acc (car ks) (funcall f (get m (car ks)))))))
 
   ;; True when `fetch(url, method)` requires request-side `dom-plan-fetch-json` validation.
-  (def fetch-needs-plan? ((is-web? bool) (page-url str) (url-s str) (method-s str)) -> bool
+  (def- fetch-needs-plan? ((is-web? bool) (page-url str) (url-s str) (method-s str)) -> bool
     (or is-web?
         (fx> (len page-url) 0)
         (fx= (len url-s) 0)
-        (not (equal (bytes-ascii-upcase method-s) "GET"))
+        (not (se? (bytes-ascii-upcase method-s) "GET"))
         (fx>= (string-find url-s ":" 0) 0)
         (and (fx>= (len url-s) 2) (fx= (byte url-s 0) 47) (fx= (byte url-s 1) 47))))
 
@@ -376,4 +368,4 @@
                       ((fx>= q 0) q)
                       ((fx>= h 0) h)
                       (t (len href)))))
-      (cat (sub href 0 cut) new-search hash))))
+      (cat (cat (sub href 0 cut) new-search) hash))))

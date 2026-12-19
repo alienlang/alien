@@ -20,7 +20,7 @@
   (import pdf_obj :as po)
   (import pdf_read :as rd)
   (import pdf_enc :as pe)
-  (import pdf_afm :as pa)
+  (import pdf_afm :as pa) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; ---------------------------------------------------------------------------
   ;; Content-stream tokenizer
@@ -39,7 +39,7 @@
   (def- skip-bi ((s str) (p i64) (n i64) (lim po/Limits) (k i64)) -> i64
     (bind ((o po/Obj) (q i64)) (po/parse-value s p n 0 lim)
       (match o
-        ((po/POp w) (if (equal w "ID") q -1))
+        ((po/POp w) (if (se? w "ID") q -1))
         ((po/PErr _) -1)
         (_ (if (fx> k 4096) -1 (skip-bi s q n lim (fx+ k 1)))))))
 
@@ -50,7 +50,7 @@
       (if (fx>= q n) (values (reverse acc) "" n)
         (bind ((o po/Obj) (q2 i64)) (po/parse-content-value s q n 0 lim)
           (match o
-            ((po/POp w) (if (equal w "BI")
+            ((po/POp w) (if (se? w "BI")
                           (let ((id (skip-bi s q2 n lim 0)))
                             (if (fx< id 0) (values nil "!" n) (values nil "INLINE IMAGE" (skip-inline s id n))))
                           (values (reverse acc) w q2)))
@@ -189,9 +189,9 @@
       (bind ((t0 CTok) (q i64)) (ctok s p n rem)
         (match t0
           ((CEnd) m)
-          ((CKw w) (cond ((equal w "beginbfchar") (cmap-loop s q n 1 nil m (fx+ k 1) rem))
-                         ((equal w "beginbfrange") (cmap-loop s q n 2 nil m (fx+ k 1) rem))
-                         ((or (equal w "endbfchar") (equal w "endbfrange")) (cmap-loop s q n 0 nil m (fx+ k 1) rem))
+          ((CKw w) (cond ((se? w "beginbfchar") (cmap-loop s q n 1 nil m (fx+ k 1) rem))
+                         ((se? w "beginbfrange") (cmap-loop s q n 2 nil m (fx+ k 1) rem))
+                         ((or (se? w "endbfchar") (se? w "endbfrange")) (cmap-loop s q n 0 nil m (fx+ k 1) rem))
                          (t (cmap-loop s q n mode pend m (fx+ k 1) rem))))
           (_ (if (fx= mode 0) (cmap-loop s q n mode nil m (fx+ k 1) rem)
                (let ((pend2 (cons t0 pend)))
@@ -324,7 +324,7 @@
         ((po/PName nm) (values (if (fx= (len (pe/enc-table nm)) 1024) nm "StandardEncoding") (map)))
         ((po/PDict _) (let ((b (po/dict-name e "BaseEncoding" "StandardEncoding")))
                         (values (if (fx= (len (pe/enc-table b)) 1024) b "StandardEncoding") (differences d (po/dict-get-or-null e "Differences")))))
-        (_ (values (if (or (equal base "Symbol") (equal base "ZapfDingbats")) base "StandardEncoding") (map))))))
+        (_ (values (if (or (se? base "Symbol") (se? base "ZapfDingbats")) base "StandardEncoding") (map))))))
 
   ;; The ToUnicode map of a font (empty when absent or undecodable) and the work its stream's decode cost (charged
   ;; even when the decode failed).
@@ -406,11 +406,11 @@
 
   ;; First CMap key (ascending) mapped to " ".
   (def- cm-space ((ks (list i64)) (cm (map i64 str))) -> i64
-    (cond ((null ks) -1) ((equal (get-or cm (car ks) "") " ") (car ks)) (t (cm-space (cdr ks) cm))))
+    (cond ((null ks) -1) ((se? (get-or cm (car ks) "") " ") (car ks)) (t (cm-space (cdr ks) cm))))
 
   ;; First code whose encoding string is " ".
   (def- es-space ((es (vec str)) (c i64)) -> i64
-    (cond ((fx>= c (len es)) 32) ((equal (at es c) " ") c) (t (es-space es (fx+ c 1)))))
+    (cond ((fx>= c (len es)) 32) ((se? (at es c) " ") c) (t (es-space es (fx+ c 1)))))
 
   ;; Font descriptor flags (32 when absent) and /MissingWidth (present? value).
   (def- descriptor ((d rd/Doc) (f po/Obj) (core i64)) -> (values i64 bool f64)
@@ -500,8 +500,8 @@
     (bind ((cm (map i64 str)) (cost i64)) (tounicode d f)
       (let ((st (po/dict-name f "Subtype" "")))
         (values (cond
-                  ((or (equal st "Type1") (equal st "MMType1") (equal st "TrueType") (equal st "Type3")) (load-simple d f cm))
-                  ((equal st "Type0") (load-composite d f cm))
+                  ((or (se? st "Type1") (se? st "MMType1") (se? st "TrueType") (se? st "Type3")) (load-simple d f cm))
+                  ((se? st "Type0") (load-composite d f cm))
                   (t (load-simple d f cm)))
                 cost))))
 
@@ -1012,7 +1012,7 @@
       (if (or (fx> (env-depth env) 8) (fx>= (ts-forms st2) 1000) (and (fx>= num 0) (not (null (member num (env-seen env))))))
         st2
         (bind ((hd po/Obj) (st3 TS)) (xobj-head st2 (env-doc env) ref num)
-          (if (equal (po/dict-name hd "Subtype" "") "Form") (run-form st3 env hd ref num) st3)))))
+          (if (se? (po/dict-name hd "Subtype" "") "Form") (run-form st3 env hd ref num) st3)))))
 
   ;; The dictionary of an XObject resource value; an indirect one is read once per content stream.
   (def- xobj-head ((st TS) (d rd/Doc) (ref po/Obj) (num i64)) -> (values po/Obj TS)

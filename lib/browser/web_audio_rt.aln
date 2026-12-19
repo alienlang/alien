@@ -7,12 +7,7 @@
 
 (module browser.web_audio_rt
   (export
-    AUDIO-RT-MAX-ENCODED-BYTES AUDIO-RT-MAX-FRAMES AUDIO-RT-MAX-PCM-BYTES
-    AUDIO-RT-CHUNK-FRAMES AUDIO-RT-MIN-RATE AUDIO-RT-MAX-RATE
-    AudioRtSpec make-audiortspec audiortspec-rate audiortspec-channels audiortspec-frames
-    audiortspec-block-pow2 audiortspec-ring-cap audiortspec-pcm-bytes
-    audio-rt-validate-header audio-rt-validate-buffer audio-rt-stream-frame-ok?
-    audio-rt-ring-aligned-ok? audio-rt-ring-split-write audio-rt-clamp-i16 audio-rt-validate-json)
+    AUDIO-RT-MAX-ENCODED-BYTES AUDIO-RT-MAX-FRAMES AUDIO-RT-MAX-PCM-BYTES AUDIO-RT-CHUNK-FRAMES AUDIO-RT-MIN-RATE AUDIO-RT-MAX-RATE AudioRtSpec make-audiortspec audiortspec-pcm-bytes audio-rt-validate-header audio-rt-validate-buffer audio-rt-stream-frame-ok? audio-rt-ring-aligned-ok? audio-rt-ring-split-write audio-rt-clamp-i16 audio-rt-validate-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -115,12 +110,6 @@
   (def audio-rt-validate-json ((encoded-bytes i64) (rate i64) (channels i64) (frames i64)
                                (block-pow2 i64) (ring-cap i64)) -> str
     (match (audio-rt-validate-header encoded-bytes rate channels frames block-pow2 ring-cap t)
-      ((res/Err e) (cat "{\"ok\":false,\"error\":\"" e "\"}"))
+      ((res/Err e) (cat (cat "{\"ok\":false,\"error\":\"" e) "\"}"))
       ((res/Ok sp)
-       (cat "{\"ok\":true,\"rate\":" (str (audiortspec-rate sp))
-            ",\"channels\":" (str (audiortspec-channels sp))
-            ",\"frames\":" (str (audiortspec-frames sp))
-            ",\"block_pow2\":" (str (audiortspec-block-pow2 sp))
-            ",\"ring_cap\":" (str (audiortspec-ring-cap sp))
-            ",\"pcm_bytes\":" (str (audiortspec-pcm-bytes sp))
-            ",\"aligned_zero\":" (if (audio-rt-ring-aligned-ok? sp 0) "true" "false") "}")))))
+       (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"rate\":" (str (audiortspec-rate sp))) ",\"channels\":") (str (audiortspec-channels sp))) ",\"frames\":") (str (audiortspec-frames sp))) ",\"block_pow2\":") (str (audiortspec-block-pow2 sp))) ",\"ring_cap\":") (str (audiortspec-ring-cap sp))) ",\"pcm_bytes\":") (str (audiortspec-pcm-bytes sp))) ",\"aligned_zero\":") (if (audio-rt-ring-aligned-ok? sp 0) "true" "false")) "}")))))

@@ -6,35 +6,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v11
-  (export JsEffect make-jseffect jseffect-p jseffect-kind jseffect-url jseffect-body
-          JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text
-          jsdomnode-attrs jsdomnode-children
-          JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS
-          TimerEntry make-timerentry timerentry-p timerentry-id timerentry-delay-ms timerentry-order timerentry-fn-idx
-          timer-clamp-delay timer-sort-queue timer-enqueue-ok?
-          query-dom
-          dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map
-          dom-create-tag-allowed?
-          dom-add-listener
-          dom-plan-fetch-json
-          apply-storage-effects-go
-          first-index? full-scan-method? limit-error?
-          num-arith-op num-cmp-op str-cmp-op
-          RealmCore make-realmcore realmcore-p
-          realmcore-dom realmcore-logs realmcore-effects realmcore-fuel realmcore-heap realmcore-muts realmcore-listeners
-          core-charge core-dom-write core-dom-classlist core-dom-create core-dom-child
-          core-set-onclick core-listen core-console-push core-fetch
-          core-localstorage core-history-pushstate core-dom-query
-          vec-to-list-p concat-vecs-p indexed-str-keys
-          TryClauses make-tryclauses tryclauses-has-catch tryclauses-catch-var tryclauses-catch-body
-          tryclauses-has-fin tryclauses-fin-body tryclauses-after-all
-          parse-try-clauses parse-for-bounds
-          join-array-p array-search-p array-concat-p
-          PrimRes PText PBool PNum PTexts PThrow PFatal
-          prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop
-          arr-to-num-p to-num-work-p str-eq-cost str-rel-cost rx-source-str
-          count-fetch-effects fetch-opts-err c2d-append-op
-          dom-parent-map str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
+  (export JsEffect make-jseffect jseffect-p jseffect-kind jseffect-url jseffect-body JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text jsdomnode-attrs jsdomnode-children JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS TimerEntry make-timerentry timerentry-fn-idx timer-sort-queue timer-enqueue-ok? query-dom dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map dom-create-tag-allowed? dom-add-listener dom-plan-fetch-json apply-storage-effects-go first-index? full-scan-method? limit-error? num-arith-op num-cmp-op str-cmp-op RealmCore make-realmcore realmcore-dom realmcore-logs realmcore-effects realmcore-fuel realmcore-heap realmcore-muts realmcore-listeners core-charge core-dom-write core-dom-classlist core-dom-create core-dom-child core-set-onclick core-listen core-console-push core-fetch core-history-pushstate core-dom-query indexed-str-keys TryClauses tryclauses-has-catch tryclauses-catch-var tryclauses-catch-body tryclauses-has-fin tryclauses-fin-body tryclauses-after-all parse-try-clauses parse-for-bounds join-array-p array-concat-p PrimRes PText PBool PNum PTexts PThrow PFatal prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop arr-to-num-p to-num-work-p str-eq-cost str-rel-cost rx-source-str count-fetch-effects fetch-opts-err c2d-append-op str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -48,7 +20,7 @@
   (import browser.verify_sec :as vs)
   (import browser.storage :as bstor)
   (import browser.web_media_core :as wm)
-  (import browser.css_core :as css)
+  (import browser.css_core :as css) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Async network/timer/storage effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
@@ -77,7 +49,7 @@
     (fn-idx i64))
 
   ;; Clamp JS `setTimeout` delay to [0, 60000] ms (NaN/negative -> 0).
-  (def timer-clamp-delay ((ms f64)) -> i64
+  (def- timer-clamp-delay ((ms f64)) -> i64
     (cond
       ((or (not (f64= ms ms)) (f64< ms 0.0)) 0)
       ((f64> ms 60000.0) 60000)
@@ -138,18 +110,18 @@
   ;; Returns `(Ok (new-class-str . bool-result))` or `(Err msg)`.
   (def- dom-classlist-op ((cur str) (op str) (tok str)) -> (res/Result (pair str bool) str)
     (cond
-      ((equal op "contains")
+      ((se? op "contains")
        (if (not (bi/class-tok-valid? tok))
          (res/Ok (cons cur nil))
          (res/Ok (cons cur (bi/dom-class-has? cur tok)))))
-      ((not (or (equal op "add") (equal op "remove") (equal op "toggle")))
+      ((not (or (se? op "add") (se? op "remove") (se? op "toggle")))
        (res/Err (cat "SecurityError: disallowed classList op " op)))
       ((not (bi/class-tok-valid? tok))
        (res/Err "SyntaxError: InvalidCharacterError in classList token"))
       (t
        (let* ((had (bi/dom-class-has? cur tok))
               (nxt (bi/class-update cur op tok))
-              (now (if (equal op "toggle") (not had) (equal op "add"))))
+              (now (if (se? op "toggle") (not had) (se? op "add"))))
          (res/Ok (cons nxt now))))))
 
   ;; --- `el.dataset` V11 (`data-*` <-> camelCase) ---
@@ -186,7 +158,7 @@
   ;; Map a `data-*` attribute name to its camelCase `dataset` key, or "" if not a `data-*` attribute.
   (def dataset-attr-to-prop ((attr str)) -> str
     (let ((lo (bytes-ascii-downcase attr)))
-      (if (or (fx<= (len lo) 5) (not (equal (sub lo 0 5) "data-")))
+      (if (or (fx<= (len lo) 5) (not (se? (sub lo 0 5) "data-")))
         ""
         (data-to-camel-go lo 5 (len lo) nil (strbuf-new (len lo))))))
 
@@ -220,7 +192,7 @@
         ((or (fx= n 0) (fx> n 32) (not (and (fx>= (byte tg 0) 97) (fx<= (byte tg 0) 122))) (not (tag-chars-ok? tg 0 n)))
          (res/Err (cat "InvalidCharacterError: invalid tag name " raw-tag)))
         ((lim/tbl-has? ";script;iframe;object;embed;applet;frame;frameset;base;meta;link;style;svg;math;" tg)
-         (res/Err (cat "SecurityError: createElement blocked active tag <" tg ">")))
+         (res/Err (cat (cat "SecurityError: createElement blocked active tag <" tg) ">")))
         (t (res/Ok tg)))))
 
   ;; Find first unused synthetic element ID `__c<n>` in `dom` (bounded retries to prevent unbounded scans).
@@ -346,7 +318,7 @@
 
   ;; Format a denied fetch plan JSON response.
   (def- fetch-deny-json ((reason str)) -> str
-    (cat "{\"ok\":false,\"allowed\":false,\"error\":\"" (wm/web-json-escape reason) "\"}"))
+    (cat (cat "{\"ok\":false,\"allowed\":false,\"error\":\"" (wm/web-json-escape reason)) "\"}"))
 
   ;; Classify target host into `sec-fetch-cap-ok` zone: 1 for public IPv4/IPv6 (zone 3, non-denied) or
   ;; canonical non-special-use DNS name; 0 for loopback, private/LAN, metadata, special-use, or invalid hosts.
@@ -375,12 +347,12 @@
   ;; via `vs/sec-fetch-cap-ok`. Never performs host I/O; host still enforces IP-pinned DNS & response CORS headers.
   (def dom-plan-fetch-json ((page-url str) (target-url str) (method str)) -> str
     (let* ((m0 (bytes-ascii-upcase (if (fx= (len method) 0) "GET" method)))
-           (method-is-get (if (equal m0 "GET") 1 0))
+           (method-is-get (if (se? m0 "GET") 1 0))
            (strict-pol (u/make-urlpolicy nil nil nil 65536))
            (page-pol (u/make-urlpolicy t nil t 65536)))
       (cond
         ((fx= method-is-get 0)
-         (fetch-deny-json (cat "SecurityError: fetch planner only allows read-only GET (got " m0 ")")))
+         (fetch-deny-json (cat (cat "SecurityError: fetch planner only allows read-only GET (got " m0) ")")))
         ((fx= (len target-url) 0)
          (fetch-deny-json "TypeError: fetch URL cannot be empty"))
         (t
@@ -409,11 +381,7 @@
                        (not (fx= (vs/sec-fetch-cap-ok sch zone method-is-get cors-ok) 1)))
                    (fetch-deny-json "SecurityError: fetch denied by Lean sec-fetch-cap-ok"))
                   (t
-                   (cat "{\"ok\":true,\"allowed\":true,\"method\":\"GET\",\"url\":\""
-                        (wm/web-json-escape (u/safeurl-canonical tsu))
-                        "\",\"origin\":\"" (wm/web-json-escape (u/origin-to-str torig))
-                        "\",\"same_origin\":" (if same? "true" "false")
-                        ",\"cors_mode\":\"cors\",\"credentials\":\"omit\",\"preflight\":false}")))))))))))
+                   (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"allowed\":true,\"method\":\"GET\",\"url\":\"" (wm/web-json-escape (u/safeurl-canonical tsu))) "\",\"origin\":\"") (wm/web-json-escape (u/origin-to-str torig))) "\",\"same_origin\":") (if same? "true" "false")) ",\"cors_mode\":\"cors\",\"credentials\":\"omit\",\"preflight\":false}")))))))))))
 
   ;; --- Staged Storage Effects Application ---
 
@@ -425,15 +393,15 @@
       (res/Ok st)
       (let* ((e (car es)) (k (jseffect-kind e)))
         (cond
-          ((equal k "storage-set")
+          ((se? k "storage-set")
            (match (bstor/storage-kv-set st top-site frame-origin cap-mask quota (jseffect-url e) (jseffect-body e))
              ((res/Err err) (res/Err err))
              ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
-          ((equal k "storage-del")
+          ((se? k "storage-del")
            (match (bstor/storage-kv-del st top-site frame-origin cap-mask (jseffect-url e))
              ((res/Err err) (res/Err err))
              ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
-          ((equal k "storage-clear")
+          ((se? k "storage-clear")
            (match (bstor/storage-kv-clear st top-site frame-origin cap-mask)
              ((res/Err err) (res/Err err))
              ((res/Ok st1) (apply-storage-effects-go (cdr es) st1 top-site frame-origin cap-mask quota))))
@@ -443,13 +411,13 @@
 
   ;; Convert only the numeric offsets a string method actually consumes.
   (def first-index? ((m str)) -> bool
-    (or (equal m "repeat") (equal m "padStart") (equal m "padEnd") (equal m "charAt") (equal m "charCodeAt")
-        (equal m "slice") (equal m "substring")))
+    (or (se? m "repeat") (se? m "padStart") (se? m "padEnd") (se? m "charAt") (se? m "charCodeAt")
+        (se? m "slice") (se? m "substring")))
 
   ;; True for string methods that always scan the full receiver before returning.
   (def full-scan-method? ((m str)) -> bool
-    (or (equal m "trim") (equal m "trimStart") (equal m "trimEnd") (equal m "toLowerCase") (equal m "toUpperCase")
-        (equal m "split") (equal m "replace") (equal m "replaceAll")))
+    (or (se? m "trim") (se? m "trimStart") (se? m "trimEnd") (se? m "toLowerCase") (se? m "toUpperCase")
+        (se? m "split") (se? m "replace") (se? m "replaceAll")))
 
   ;; Exact `(fuel . heap)` cost of a string primitive method.
   (def- prim-str-cost ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (deep-b i64)) -> (pair i64 i64)
@@ -467,25 +435,25 @@
 
   ;; True for uncatchable resource/security limit error messages.
   (def limit-error? ((e str)) -> bool
-    (or (and (fx>= (len e) 10) (equal (sub e 0 10) "ERR_LIMIT:"))
-        (and (fx>= (len e) 7) (equal (sub e 0 7) "ERR_VM_"))))
+    (or (and (fx>= (len e) 10) (se? (sub e 0 10) "ERR_LIMIT:"))
+        (and (fx>= (len e) 7) (se? (sub e 0 7) "ERR_VM_"))))
 
   ;; Evaluate binary numeric arithmetic (`-`, `*`, `/`, `%`).
   (def num-arith-op ((op str) (a f64) (b f64)) -> f64
     (cond
-      ((equal op "-") (f64- a b))
-      ((equal op "*") (f64* a b))
-      ((equal op "/") (f64/ a b))
-      ((equal op "%") (bi/js-rem a b))
+      ((se? op "-") (f64- a b))
+      ((se? op "*") (f64* a b))
+      ((se? op "/") (f64/ a b))
+      ((se? op "%") (bi/js-rem a b))
       (t (f64+ a b))))
 
   ;; Evaluate numeric relational comparison (`<`, `<=`, `>`, `>=`): returns 1 (true), 0 (false), or -1 (not relational).
   (def num-cmp-op ((op str) (a f64) (b f64)) -> i64
     (cond
-      ((equal op "<") (if (f64< a b) 1 0))
-      ((equal op "<=") (if (or (f64< a b) (f64= a b)) 1 0))
-      ((equal op ">") (if (f64> a b) 1 0))
-      ((equal op ">=") (if (or (f64> a b) (f64= a b)) 1 0))
+      ((se? op "<") (if (f64< a b) 1 0))
+      ((se? op "<=") (if (or (f64< a b) (f64= a b)) 1 0))
+      ((se? op ">") (if (f64> a b) 1 0))
+      ((se? op ">=") (if (or (f64> a b) (f64= a b)) 1 0))
       (t -1)))
 
   ;; Lexicographic byte comparison of two strings (<0, 0, >0).
@@ -501,10 +469,10 @@
   (def str-cmp-op ((op str) (a str) (b str)) -> (? bool)
     (let ((c (str-cmp-go a b 0 (len a) (len b))))
       (cond
-        ((equal op "<") (fx< c 0))
-        ((equal op "<=") (fx<= c 0))
-        ((equal op ">") (fx> c 0))
-        ((equal op ">=") (fx>= c 0))
+        ((se? op "<") (fx< c 0))
+        ((se? op "<=") (fx<= c 0))
+        ((se? op ">") (fx> c 0))
+        ((se? op ">=") (fx>= c 0))
         (t nil))))
 
   ;; --- RealmCore: Value-independent DOM / Effects / Logs / Budget / Listeners State Machine ---
@@ -540,7 +508,7 @@
     (let ((m1 (fx+ (realmcore-muts c) 1)))
       (if (fx> m1 (lim/browserlimits-max-dom-mutations lims))
         (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
-        (let ((zf (if (and (not txt?) (equal ak "style.zIndex"))
+        (let ((zf (if (and (not txt?) (se? ak "style.zIndex"))
                     (fx+ 1 (if (fx>= (bytes-find-byte av 0 40) 0) (fx+ 64 (fxshl (len av) 2)) (fxshr (len av) 3)))
                     1)))
           (match (core-charge c zf (fx+ (len txt) (len av)) lims)
@@ -548,9 +516,9 @@
             ((res/Ok c1)
              (let* ((old (get (realmcore-dom c1) id-s))
                     (oas (jsdomnode-attrs old))
-                    (nas (cond ((equal ak "") oas)
-                               ((and (not txt?) (equal ak "style.zIndex"))
-                                (cond ((equal av "") (del oas ak))
+                    (nas (cond ((fx= (len ak) 0) oas)
+                               ((and (not txt?) (se? ak "style.zIndex"))
+                                (cond ((fx= (len av) 0) (del oas ak))
                                       ((css/css-z-index-valid? av) (put oas ak av))
                                       (t oas)))
                                (t (put oas ak av))))
@@ -565,7 +533,7 @@
       (match (dom-classlist-op cur op tok)
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
-         (if (equal op "contains")
+         (if (se? op "contains")
            (res/Ok (cons c pr))
            (match (core-dom-write c id-s nil "" "class" (car pr) lims)
              ((res/Err e) (res/Err e))
@@ -647,12 +615,12 @@
 
   ;; Execute `localStorage.setItem|getItem|removeItem|clear` against origin store `m0`.
   ;; Returns `(Ok (new-core new-store hit-opt))` or `(Err msg)`.
-  (def core-localstorage ((c RealmCore) (m0 (map str str)) (meth str) (argc i64) (ks str) (vs str)
+  (def- core-localstorage ((c RealmCore) (m0 (map str str)) (meth str) (argc i64) (ks str) (vs str)
                           (lims lim/BrowserLimits)) -> (res/Result (tuple RealmCore (map str str) (? str)) str)
-    (let* ((set? (equal meth "setItem")) (clr? (equal meth "clear")) (get? (equal meth "getItem"))
+    (let* ((set? (se? meth "setItem")) (clr? (se? meth "clear")) (get? (se? meth "getItem"))
            (need (cond (set? 2) (clr? 0) (t 1))))
       (cond
-        ((not (or set? clr? get? (equal meth "removeItem")))
+        ((not (or set? clr? get? (se? meth "removeItem")))
          (res/Err (cat "TypeError: unsupported localStorage method " meth)))
         ((not (fx= argc need)) (res/Err (cat "SyntaxError: wrong argument count for localStorage." meth)))
         ((fx>= (len (realmcore-effects c)) 64) (res/Err "ERR_LIMIT: pending async effects cap (64) exceeded"))
@@ -736,11 +704,11 @@
 
   ;; True when token at `i` is punctuation `s`.
   (def- tpunc? ((toks (vec bi/JTok)) (i i64) (s str)) -> bool
-    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (equal (bi/jtok-kind tk) "punc"))))
+    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (se? (bi/jtok-kind tk) "punc"))))
 
   ;; True when token at `i` is identifier `s`.
   (def- tid? ((toks (vec bi/JTok)) (i i64) (s str)) -> bool
-    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (equal (bi/jtok-kind tk) "id"))))
+    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (se? (bi/jtok-kind tk) "id"))))
 
   ;; Parse `try { ... } [catch (e) { ... }] [finally { ... }]` token bounds (pure, zero execution).
   (def parse-try-clauses ((toks (vec bi/JTok)) (pos i64)) -> (res/Result TryClauses str)
@@ -755,7 +723,7 @@
              (after-all (if (and has-fin (tpunc? toks (fx+ after-catch 1) "{")) (bi/skip-block toks fin-body 1) after-catch))
              (se (if (fx< after-try 0) "SyntaxError: unterminated '{'" (bi/try-shape-err toks after-try has-catch after-catch has-fin))))
         (cond
-          ((not (equal se "")) (res/Err se))
+          ((not (fx= (len se) 0)) (res/Err se))
           ((or (fx< after-catch 0) (fx< after-all 0)) (res/Err "SyntaxError: unterminated '{'"))
           (t (res/Ok (make-tryclauses has-catch (if has-catch (bi/jtok-val (bi/tok-at toks (fx+ after-try 2))) "")
                                       catch-body has-fin fin-body after-all)))))))
@@ -848,8 +816,8 @@
   (def prim-str-eval ((s str) (m str) (a0 str) (b0 str) (x (? f64)) (x1 (? f64))
                       (a-undef? bool) (b-undef? bool) (b-empty? bool)) -> PrimRes
     (cond
-      ((and (equal m "repeat") (not (bi/repeat-count-valid? x))) (PThrow "RangeError: invalid repeat count"))
-      ((and (or (equal m "padStart") (equal m "padEnd")) (not (null x)) (f64> x 1.7976931348623157e308) (not b-empty?))
+      ((and (se? m "repeat") (not (bi/repeat-count-valid? x))) (PThrow "RangeError: invalid repeat count"))
+      ((and (or (se? m "padStart") (se? m "padEnd")) (not (null x)) (f64> x 1.7976931348623157e308) (not b-empty?))
        (PThrow "RangeError: infinite padding length"))
       (t
        (match (bi/string-method s m a0 b0 x x1 a-undef? b-undef?)
@@ -857,16 +825,16 @@
          ((bi/Flag b1) (PBool b1 (len a0)))
          ((bi/ScanFlag b1 sc) (PBool b1 sc))
          ((bi/Count n)
-          (if (equal m "indexOf")
+          (if (se? m "indexOf")
             (let* ((st (bi/bounded-index x1 0 0 (len s)))
                    (sc (if (fx>= n 0) (fx+ (fx- n st) (len a0)) (fx- (len s) st))))
               (PNum (f64 n) sc))
-            (PNum (if (and (fx= n -1) (equal m "charCodeAt")) (f64/ 0.0 0.0) (f64 n)) 0)))
+            (PNum (if (and (fx= n -1) (se? m "charCodeAt")) (f64/ 0.0 0.0) (f64 n)) 0)))
          ((bi/Texts xs) (PTexts xs))
          ((bi/Oversize)
-          (PFatal (if (or (equal m "replace") (equal m "replaceAll"))
+          (PFatal (if (or (se? m "replace") (se? m "replaceAll"))
                     "ERR_LIMIT: String.replace growth exceeds 64 KiB"
-                    (cat "ERR_LIMIT: JS string method " m " exceeds 64 KiB cap"))))
+                    (cat (cat "ERR_LIMIT: JS string method " m) " exceeds 64 KiB cap"))))
          (_ (PThrow (cat "TypeError: unsupported method " m)))))))
 
   ;; O(out) single-pass metered iterative loop backing `join-array-core` (depth <= 64, cap <= 64 KiB, fuel/heap per element).
@@ -931,13 +899,13 @@
   ;; Pure DOM read-only property lookup for `eval-dom-member`: returns `(kind . val)` where kind 1 = string, 0 = not handled.
   (def dom-read-prop ((nd JsDomNode) (id-s str) (prop str) (web? bool)) -> (pair i64 str)
     (cond
-      ((or (equal prop "textContent") (and web? (or (equal prop "innerText") (equal prop "innerHTML"))))
+      ((or (se? prop "textContent") (and web? (or (se? prop "innerText") (se? prop "innerHTML"))))
        (cons 1 (jsdomnode-text nd)))
       ((not web?) (cons 0 ""))
-      ((equal prop "id") (cons 1 id-s))
-      ((equal prop "tagName") (cons 1 (bytes-ascii-upcase (jsdomnode-tag nd))))
+      ((se? prop "id") (cons 1 id-s))
+      ((se? prop "tagName") (cons 1 (bytes-ascii-upcase (jsdomnode-tag nd))))
       (t (let ((ak (bi/elem-attr-key prop)))
-           (if (not (equal ak "")) (cons 1 (get-or (jsdomnode-attrs nd) ak "")) (cons 0 ""))))))
+           (if (not (fx= (len ak) 0)) (cons 1 (get-or (jsdomnode-attrs nd) ak "")) (cons 0 ""))))))
 
   ;; O(1) ECMA-262 ToNumber for arrays: `[]` -> 0, len >= 2 -> NaN (joined string contains `,`), `[x]` -> ToString->ToNumber.
   (def- (arr-to-num-go a) ((xs (vec a)) (d i64) (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str))) -> f64
@@ -961,19 +929,19 @@
 
   ;; Count pending `"fetch"` effects in a realm effect queue.
   (def count-fetch-effects ((es (list JsEffect)) (acc i64)) -> i64
-    (if (null es) acc (count-fetch-effects (cdr es) (if (equal (jseffect-kind (car es)) "fetch") (fx+ acc 1) acc))))
+    (if (null es) acc (count-fetch-effects (cdr es) (if (se? (jseffect-kind (car es)) "fetch") (fx+ acc 1) acc))))
 
   ;; Validate `fetch()` credentials, mode, method, and same-origin policy; returns an error string or nil when allowed.
   (def fetch-opts-err ((cred-s str) (mode-s str) (meth-s str) (chk (pair bool str))
                        (enforce-same? bool) (realm-orig str)) -> (? str)
     (let ((ml (bytes-ascii-downcase meth-s)))
       (cond
-        ((not (equal cred-s "omit")) "TypeError: fetch credentials must be 'omit'")
-        ((not (or (equal mode-s "same-origin") (equal mode-s "cors"))) "TypeError: unsupported fetch mode")
+        ((not (se? cred-s "omit")) "TypeError: fetch credentials must be 'omit'")
+        ((not (or (se? mode-s "same-origin") (se? mode-s "cors"))) "TypeError: unsupported fetch mode")
         ((not (car chk)) (cat "SecurityError: fetch blocked: " (cdr chk)))
-        ((not (or (equal ml "get") (equal ml "head") (equal ml "post"))) "TypeError: disallowed fetch method")
-        ((and (equal mode-s "same-origin") enforce-same?
-              (or (equal realm-orig "null")
+        ((not (or (se? ml "get") (se? ml "head") (se? ml "post"))) "TypeError: disallowed fetch method")
+        ((and (se? mode-s "same-origin") enforce-same?
+              (or (se? realm-orig "null")
                   (not (match (u/sec-url-parse (cdr chk) (u/url-default-policy))
                          ((res/Ok du) (and (not (u/origin-opaque (u/safeurl-origin du))) (equal (u/origin-to-str (u/safeurl-origin du)) realm-orig)))
                          (_ nil)))))
@@ -984,8 +952,8 @@
   (def c2d-append-op ((prev str) (cid str) (prop str) (fs str) (cx str) (cy str) (cw str) (ch str)) -> (? str)
     (if (and (fx> (len cx) 0) (fx> (len cy) 0) (fx> (len cw) 0) (fx> (len ch) 0) (fx<= (len cid) 64) (fx<= (len fs) 16)
              (fx< (string-find cid "|" 0) 0) (fx< (string-find cid "\n" 0) 0) (fx< (string-find fs "|" 0) 0) (fx< (string-find fs "\n" 0) 0))
-      (let ((rec (cat cid "|" prop "|" fs "|" cx "|" cy "|" cw "|" ch)))
-        (if (fx< (fx+ (len prev) (len rec)) 16384) (if (fx= (len prev) 0) rec (cat prev "\n" rec)) nil))
+      (let ((rec (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat cid "|") prop) "|") fs) "|") cx) "|") cy) "|") cw) "|") ch)))
+        (if (fx< (fx+ (len prev) (len rec)) 16384) (if (fx= (len prev) 0) rec (cat (cat prev "\n") rec)) nil))
       nil))
 
   ;; Fuel cost for comparing two equal-length strings for equality or two strings relationally.
@@ -1024,7 +992,7 @@
   (def- dom-parent-kids ((pid str) (kids (list str)) (acc (map str str))) -> (map str str)
     (if (null kids) acc (dom-parent-kids pid (cdr kids) (put acc (car kids) pid))))
 
-  (def dom-parent-map ((dom (map str JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (def- dom-parent-map ((dom (map str JsDomNode)) (ks (list str)) (acc (map str str))) -> (map str str)
     (if (null ks) acc
       (let* ((k (car ks)) (nd (get dom k)) (acc1 (dom-parent-kids k (jsdomnode-children nd) acc)))
         (dom-parent-map dom (cdr ks) acc1))))
@@ -1104,8 +1072,7 @@
                    (let* ((den (int-pow 2 (fx- 0 e2) 1)) (ip (/ sig den)) (rem (mod sig den)))
                      (if (= rem 0)
                        (int-to-radix ip r)
-                       (cat (int-to-radix ip r) "."
-                            (frac-radix-go (* rem 4) (* den 4) 2 (if (and (fx> exp 1) (= mant 0)) 1 2)
+                       (cat (cat (int-to-radix ip r) ".") (frac-radix-go (* rem 4) (* den 4) 2 (if (and (fx> exp 1) (= mant 0)) 1 2)
                                            r (= (mod sig 2) 0) 1100 (strbuf-new 64))))))))
       (if neg? (cat "-" body) body)))
 
@@ -1128,13 +1095,13 @@
                           (str (/ (+ (* num 2) den) (* den 2)))))))))
            (ds2 (if (fx<= (len ds) d) (cat (zeros-go (fx- (fx+ d 1) (len ds)) (strbuf-new 16)) ds) ds))
            (end (fx- (len ds2) d))
-           (body (if (fx= d 0) ds2 (cat (sub ds2 0 end) "." (sub ds2 end (len ds2))))))
+           (body (if (fx= d 0) ds2 (cat (cat (sub ds2 0 end) ".") (sub ds2 end (len ds2))))))
       (if neg? (cat "-" body) body)))
 
   ;; Format a Number receiver (`toString(radix)` and `toFixed(digits)`), returning RangeError / TypeError on invalid calls.
   (def number-method-ex ((x f64) (m str) (arg (? f64))) -> (res/Result str str)
     (cond
-      ((equal m "toString")
+      ((se? m "toString")
        (cond
          ((null arg) (res/Ok (bi/js-num-to-str x)))
          ((or (not (f64= arg arg)) (f64< arg 2.0) (not (f64< arg 37.0)))
@@ -1144,7 +1111,7 @@
                       (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308))
                 (res/Ok (bi/js-num-to-str x))
                 (res/Ok (js-num-to-radix x r)))))))
-      ((equal m "toFixed")
+      ((se? m "toFixed")
        (cond
          ((and (not (null arg)) (f64= arg arg) (or (not (f64> arg -1.0)) (not (f64< arg 101.0))))
           (res/Err "RangeError: toFixed() digits argument must be between 0 and 100"))
@@ -1157,6 +1124,6 @@
   ;; Full `(fuel . heap)` cost of a string primitive method including RegExp scan surcharge.
   (def prim-str-cost-full ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (db i64)) -> (pair i64 i64)
     (let ((base (prim-str-cost meth n ol same? scan-sc db)))
-      (if (or (equal meth "match") (equal meth "replace"))
+      (if (or (se? meth "match") (se? meth "replace"))
         (cons (fx+ (car base) (fx+ 1 (fx+ scan-sc (fx/ n 16)))) (fx+ (cdr base) db))
         base))))

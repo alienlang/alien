@@ -4,37 +4,14 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §11.2 / §12.
 
 (module browser.web_v16
-  (export h5-matches-selector? v16-selector-valid?
-          SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs
-          selnode-parent selnode-children selnode-inert
-          SelDoc make-seldoc seldoc-p seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks
-          seldoc-from-legacy seldoc-uid-of sel-matches-selector?
-          GridV16Spec make-gridv16spec gridv16spec-p
-          gridv16spec-cols gridv16spec-rows gridv16spec-col-widths gridv16spec-row-heights
-          gridv16spec-col-gap gridv16spec-row-gap gridv16spec-auto-fit
-          GridV16Cell make-gridv16cell gridv16cell-p
-          gridv16cell-col gridv16cell-row gridv16cell-cspan gridv16cell-rspan
-          gridv16cell-x gridv16cell-y gridv16cell-w gridv16cell-h gridv16cell-admitted
-          GridItemReq make-griditemreq griditemreq-p
-          griditemreq-c0 griditemreq-cspan griditemreq-r0 griditemreq-rspan
-          v16-parse-grid-tracks v16-parse-grid-span v16-solve-grid-2d
-          ScrollBoxV16 make-scrollboxv16 scrollboxv16-p
-          scrollboxv16-uid scrollboxv16-sx scrollboxv16-sy
-          scrollboxv16-client-w scrollboxv16-client-h scrollboxv16-content-w scrollboxv16-content-h
-          ScrollDims make-scrolldims scrolldims-cw scrolldims-ch scrolldims-ctw scrolldims-cth
-          ScrollStepRes make-scrollstepres scrollstepres-p scrollstepres-ok scrollstepres-sx scrollstepres-sy
-          scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y
-          v16-clamp-scroll-box v16-clamp-scroll-map v16-sticky-scrollport-dy
-          v16-norm2-128-le? v16-scroll-step-admit
-          v16-media-query-matches? v16-supports-matches?
-          v16-resolve-var-nested)
+  (export h5-matches-selector? v16-selector-valid? SelNode make-selnode selnode-p selnode-dom-id selnode-uid selnode-tag selnode-attrs selnode-parent selnode-children selnode-inert SelDoc make-seldoc seldoc-p seldoc-nodes seldoc-dom-to-uid seldoc-root-id seldoc-quirks seldoc-from-legacy seldoc-uid-of sel-matches-selector? GridV16Spec gridv16spec-rows gridv16spec-col-widths GridV16Cell gridv16cell-row gridv16cell-h gridv16cell-admitted GridItemReq make-griditemreq v16-parse-grid-tracks v16-parse-grid-span v16-solve-grid-2d ScrollBoxV16 make-scrollboxv16 scrollboxv16-sx scrollboxv16-sy ScrollDims make-scrolldims ScrollStepRes make-scrollstepres scrollstepres-p scrollstepres-ok scrollstepres-sx scrollstepres-sy scrollstepres-rem-x scrollstepres-rem-y scrollstepres-agg-x scrollstepres-agg-y v16-clamp-scroll-box v16-clamp-scroll-map v16-sticky-scrollport-dy v16-norm2-128-le? v16-scroll-step-admit v16-media-query-matches? v16-supports-matches? v16-resolve-var-nested)
 
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
   (import browser.verify_sec :as vs)
   (import browser.legacy_parse :as lp)
-  (import browser.web_v16_sel :as wsel)
+  (import browser.web_v16_sel :as wsel) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (type SelNode wsel/SelNode)
   (type SelDoc wsel/SelDoc)
@@ -171,7 +148,7 @@
   (def- parse-px-or-pct ((tok str) (avail i64)) -> i64
     (let* ((s (bytes-ascii-downcase (trim tok))) (n (len s)))
       (cond
-        ((and (fx> n 2) (equal (sub s (fx- n 2) n) "px")) (_cu/imax 0 (parse-sint (sub s 0 (fx- n 2)) 0)))
+        ((and (fx> n 2) (se? (sub s (fx- n 2) n) "px")) (_cu/imax 0 (parse-sint (sub s 0 (fx- n 2)) 0)))
         ((and (fx> n 1) (fx= (byte s (fx- n 1)) 37))
          (let ((pct (parse-sint (sub s 0 (fx- n 1)) 0)))
            (if (or (fx<= avail 0) (fx<= pct 0)) 0 (mul-div-nonneg avail pct 100))))
@@ -185,7 +162,7 @@
 
   (def- parse-fr-milli ((tok str)) -> i64
     (let* ((s (bytes-ascii-downcase (trim tok))) (n (len s)))
-      (if (and (fx> n 2) (equal (sub s (fx- n 2) n) "fr"))
+      (if (and (fx> n 2) (se? (sub s (fx- n 2) n) "fr"))
         (let* ((num (sub s 0 (fx- n 2))) (nn (len num)) (dot (find-b num 0 nn 46)))
           (cond
             ((or (fx= nn 0) (fx= (byte num 0) 45)) -1)
@@ -198,7 +175,7 @@
 
   (def- extract-minmax-min-px ((s str)) -> i64
     (let ((lo (bytes-ascii-downcase (trim s))))
-      (if (and (fx>= (len lo) 8) (equal (sub lo 0 7) "minmax("))
+      (if (and (fx>= (len lo) 8) (se? (sub lo 0 7) "minmax("))
         (let ((cm (find-top-comma lo 7 (fx- (len lo) 1) 0)))
           (if (fx< cm 0) -1 (parse-px-or-pct (sub lo 7 cm) -1)))
         (parse-px-or-pct lo -1))))
@@ -209,7 +186,7 @@
     (if (or (null ts) (fx>= (len acc) 64))
       (cons (reverse acc) af)
       (let* ((t0 (bytes-ascii-downcase (trim (car ts)))) (n (len t0)))
-        (if (and (fx> n 8) (equal (sub t0 0 7) "repeat(") (fx= (byte t0 (fx- n 1)) 41))
+        (if (and (fx> n 8) (se? (sub t0 0 7) "repeat(") (fx= (byte t0 (fx- n 1)) 41))
           (if in-rep
             (cons nil nil) ;; nested repeat() rejected fail-closed!
             (let* ((inner (sub t0 7 (fx- n 1))) (cm (find-top-comma inner 0 (len inner) 0)))
@@ -217,8 +194,8 @@
                 (expand-track-toks (cdr ts) avail gap (cons (cons 1 1000) acc) af nil)
                 (let* ((cnt-s (trim (sub inner 0 cm)))
                        (body (trim (sub inner (fx+ cm 1) (len inner))))
-                       (is-af (equal cnt-s "auto-fit"))
-                       (is-auto (or is-af (equal cnt-s "auto-fill"))))
+                       (is-af (se? cnt-s "auto-fit"))
+                       (is-auto (or is-af (se? cnt-s "auto-fill"))))
                   (if is-auto
                     (let ((minpx (extract-minmax-min-px body)))
                       (if (fx<= minpx 0)
@@ -237,7 +214,7 @@
                  (fr (if (fx>= px 0) -1 (parse-fr-milli t0)))
                  (item (cond ((fx>= px 0) (cons 0 px))
                              ((fx>= fr 0) (cons 1 fr))
-                             ((and (fx>= n 8) (equal (sub t0 0 7) "minmax(")) (cons 1 1000))
+                             ((and (fx>= n 8) (se? (sub t0 0 7) "minmax(")) (cons 1 1000))
                              (t (cons 2 0)))))
             (expand-track-toks (cdr ts) avail gap (cons item acc) af in-rep))))))
 
@@ -313,17 +290,17 @@
         (cons 0 1)
         (let ((sl (find-b s 0 n 47)))
           (if (fx< sl 0)
-            (if (and (fx>= n 5) (equal (sub s 0 5) "span "))
+            (if (and (fx>= n 5) (se? (sub s 0 5) "span "))
               (cons 0 (iclamp (parse-sint (sub s 5 n) 1) 1 64))
               (let ((st (parse-sint s 0))) (if (fx<= st 0) (cons 0 1) (cons (iclamp st 1 256) 1))))
             (let* ((lhs (trim (sub s 0 sl)))
                    (rhs (trim (sub s (fx+ sl 1) n))))
-              (if (and (fx>= (len lhs) 5) (equal (sub lhs 0 5) "span "))
+              (if (and (fx>= (len lhs) 5) (se? (sub lhs 0 5) "span "))
                 (cons 0 (iclamp (parse-sint (sub lhs 5 (len lhs)) 1) 1 64))
                 (let ((st (parse-sint lhs 0)))
                   (cond
                     ((fx<= st 0) (cons 0 1))
-                    ((and (fx>= (len rhs) 5) (equal (sub rhs 0 5) "span "))
+                    ((and (fx>= (len rhs) 5) (se? (sub rhs 0 5) "span "))
                      (cons st (iclamp (parse-sint (sub rhs 5 (len rhs)) 1) 1 64)))
                     (t
                      (let ((en (parse-sint rhs 0)))

@@ -7,36 +7,14 @@
 
 (module browser.js_dom_v15
   (export
-    V15-MAX-TURN-ID V15-MAX-TAB-FETCHES V15-MAX-TURN-FETCHES V15-MAX-INFLIGHT
-    V15-MAX-REQ-BODY V15-MAX-RESP-BODY V15-MAX-REQ-HEADERS V15-MAX-HDR-BYTES
-    V15-MAX-TAB-FUEL V15-MAX-USP-PARAMS V15-MAX-USP-BYTES V15-MAX-STR-OUT
-    V15-MAX-QSA-SEGS V15-MAX-QSA-PROBES V15-MAX-QSA-RESULTS V15-MAX-BUBBLE-DEPTH
-    NavQuotaReg make-navquotareg navquotareg-seq navquotareg-token navquotareg-fetches navquotareg-fuel
-    v15-nav-empty v15-nav-init-check v15-nav-charge-fuel v15-nav-admit-fetch
-    v15-headroom-rem-ids v15-headroom-enter-ok? v15-headroom-admit-fetch-ok?
-    FetchPolicyV15 make-fetchpolicyv15 fetchpolicyv15-transport fetchpolicyv15-allowed-origins
-    fetchpolicyv15-allow-xo-post fetchpolicyv15-csp-connect-src fetchpolicyv15-opaque-origin
-    FetchReqV15 make-fetchreqv15 fetchreqv15-method fetchreqv15-url fetchreqv15-mode
-    fetchreqv15-headers fetchreqv15-body fetchreqv15-req-sig
-    v15-fetch-hdr-allowed? v15-fetch-req-sig v15-preflight-post-grant-ok?
-    v15-fetch-validate v15-fetch-response-ok?
-    LedgerEntryV15 make-ledgerentryv15 ledgerentryv15-inc ledgerentryv15-nav-token
-    ledgerentryv15-realm-gen ledgerentryv15-orig-turn ledgerentryv15-req-id ledgerentryv15-req-sig
-    v15-ledger-match?
-    ParsedUrl make-parsedurl parsedurl-protocol parsedurl-hostname parsedurl-port
-    parsedurl-pathname parsedurl-search parsedurl-hash parsedurl-origin parsedurl-href
-    v15-url-parse v15-url-rebuild-with-search
-    v15-usp-parse v15-usp-serialize v15-usp-get v15-usp-has v15-usp-set v15-usp-append v15-usp-delete
-    v15-dataset-to-attr v15-build-bubble-path
-    v15-qsa-match-node-chain? v15-qsa-live-sib-pos
-    v15-str-repeat v15-str-pad)
+    V15-MAX-TURN-ID V15-MAX-TAB-FETCHES V15-MAX-TURN-FETCHES V15-MAX-INFLIGHT V15-MAX-REQ-BODY V15-MAX-RESP-BODY V15-MAX-REQ-HEADERS V15-MAX-HDR-BYTES V15-MAX-TAB-FUEL V15-MAX-USP-PARAMS V15-MAX-USP-BYTES V15-MAX-STR-OUT V15-MAX-QSA-SEGS V15-MAX-QSA-PROBES V15-MAX-QSA-RESULTS V15-MAX-BUBBLE-DEPTH NavQuotaReg make-navquotareg navquotareg-seq navquotareg-token navquotareg-fetches navquotareg-fuel v15-nav-empty v15-nav-init-check v15-nav-charge-fuel v15-nav-admit-fetch v15-headroom-rem-ids v15-headroom-enter-ok? v15-headroom-admit-fetch-ok? FetchPolicyV15 make-fetchpolicyv15 FetchReqV15 fetchreqv15-url v15-fetch-hdr-allowed? v15-fetch-req-sig v15-preflight-post-grant-ok? v15-fetch-validate v15-fetch-response-ok? LedgerEntryV15 make-ledgerentryv15 ledgerentryv15-req-sig v15-ledger-match? ParsedUrl make-parsedurl parsedurl-hostname parsedurl-port parsedurl-pathname parsedurl-search parsedurl-origin parsedurl-href v15-url-parse v15-url-rebuild-with-search v15-usp-parse v15-usp-serialize v15-usp-get v15-usp-has v15-usp-set v15-dataset-to-attr v15-build-bubble-path v15-qsa-match-node-chain? v15-str-repeat v15-str-pad)
 
   (import result :as res)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import browser.sec_url :as u)
   (import browser.web_v15 :as w15)
-  (import browser.js_builtins :as bi)
+  (import browser.js_builtins :as bi) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V15-MAX-TURN-ID () -> i64 1073741823)
   (def V15-MAX-TAB-FETCHES () -> i64 32)
@@ -194,18 +172,18 @@
            (v (trim-s raw-val))
            (vn (len v))
            (xo? (not same-origin?))
-           (lang? (or (equal k "accept-language") (equal k "content-language"))))
+           (lang? (or (se? k "accept-language") (se? k "content-language"))))
       (cond
         ((or (fx= (len k) 0) (fx> (len k) 64) (fx> vn (V15-MAX-HDR-BYTES))) nil)
         ((and xo? (fx> vn 128)) nil)
         ((not (hdr-val-safe? v 0 vn xo? lang?)) nil)
-        ((or (equal k "accept") lang?) t)
-        ((equal k "content-type")
+        ((or (se? k "accept") lang?) t)
+        ((se? k "content-type")
          (let ((m (mime-essence v)))
-           (or (equal m "text/plain")
-               (equal m "application/x-www-form-urlencoded")
-               (equal m "multipart/form-data")
-               (and same-origin? (equal m "application/json")))))
+           (or (se? m "text/plain")
+               (se? m "application/x-www-form-urlencoded")
+               (se? m "multipart/form-data")
+               (and same-origin? (se? m "application/json")))))
         (t nil))))
 
   ;; Validate header list (<= 8 headers, no duplicates after lowercase normalization, all allowlisted).
@@ -219,14 +197,14 @@
          (cond
            ((has seen k) (res/Err "TypeError: duplicate fetch header"))
            ((not (v15-fetch-hdr-allowed? k v same-origin?))
-            (res/Err (cat "TypeError: forbidden fetch header '" k "'")))
+            (res/Err (cat (cat "TypeError: forbidden fetch header '" k) "'")))
            (t (check-hdrs-go (cdr hs) same-origin? (put seen k t) (fx+ cnt 1) (cons (cons k v) acc))))))))
 
   ;; Format normalized headers as canonical length-delimited string for req_sig.
   (def- enc-hdrs-go ((hs (list (pair str str))) (sb !strbuf)) -> str
     (if (null hs) (strbuf-to-str sb)
       (let* ((h (car hs)) (k (car h)) (v (cdr h))
-             (seg (cat (str (len k)) ":" k "=" (str (len v)) ":" v ";")))
+             (seg (cat (cat (cat (cat (cat (cat (cat (str (len k)) ":") k) "=") (str (len v))) ":") v) ";")))
         (enc-hdrs-go (cdr hs) (strbuf-push-str! sb seg)))))
 
   ;; Deterministic canonical length-delimited dual 32-bit FNV-1a request signature (primes < 2^28 -> product < 2^60, zero 61-bit overflow!).
@@ -236,11 +214,10 @@
 
   (def v15-fetch-req-sig ((meth str) (url str) (hdrs (list (pair str str))) (body str) (mode str)) -> str
     (let* ((hs (enc-hdrs-go hdrs (strbuf-new 64)))
-           (canon (cat (str (len meth)) ":" meth "|" (str (len url)) ":" url "|"
-                       (str (len hs)) ":" hs "|" (str (len body)) ":" body "|" mode))
+           (canon (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (str (len meth)) ":") meth) "|") (str (len url))) ":") url) "|") (str (len hs))) ":") hs) "|") (str (len body))) ":") body) "|") mode))
            (h1 (fnv-step canon 0 (len canon) 2166136261 16777619))
            (h2 (fnv-step canon 0 (len canon) 2654435761 268435399)))
-      (cat (str h1) "-" (str h2))))
+      (cat (cat (str h1) "-") (str h2))))
 
   (def- list-has-str? ((xs (list str)) (want str)) -> bool
     (cond ((null xs) nil) ((equal (car xs) want) t) (t (list-has-str? (cdr xs) want))))
@@ -251,12 +228,12 @@
     (if (fx>= i n) nil
       (let* ((cm (bytes-find-byte acam i 44)) (j (if (fx< cm 0) n cm))
              (tok (upper-s (trim-s (sub acam i j)))))
-        (if (equal tok "POST") t (acam-has-post? acam (fx+ j 1) n)))))
+        (if (se? tok "POST") t (acam-has-post? acam (fx+ j 1) n)))))
 
   (def v15-preflight-post-grant-ok? ((guest-origin str) (acao str) (acam str)) -> bool
     (let ((ao (trim-s acao)))
-      (and (fx> (len guest-origin) 0) (not (equal guest-origin "null"))
-           (or (equal ao guest-origin) (equal ao "*"))
+      (and (fx> (len guest-origin) 0) (not (se? guest-origin "null"))
+           (or (equal ao guest-origin) (se? ao "*"))
            (acam-has-post? acam 0 (len acam)))))
 
   ;; RFC 3986 absolute-scheme prefix check: `ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"` before any `/`, `?`, `#`.
@@ -312,33 +289,33 @@
               (let* ((qpos (bytes-find-byte base-nh auth-end 63))
                      (pend (if (fx< qpos 0) (len base-nh) qpos))
                      (path (if (fx< auth-end pend) (sub base-nh auth-end pend) "/")))
-                (cat origin path ru)))
+                (cat (cat origin path) ru)))
              ((fx= b0 47) (cat origin ru))
              (t
               (let* ((qpos (bytes-find-byte base-nh auth-end 63))
                      (pend (if (fx< qpos 0) (len base-nh) qpos))
                      (path (if (fx< auth-end pend) (sub base-nh auth-end pend) "/"))
                      (lsl (_cu/last-slash path (fx- (len path) 1))))
-                (cat origin (if (fx>= lsl 0) (sub path 0 (fx+ lsl 1)) "/") ru)))))))))
+                (cat (cat origin (if (fx>= lsl 0) (sub path 0 (fx+ lsl 1)) "/")) ru)))))))))
 
   ;; Full synchronous V15 pre-send fetch() validation (backed by vs/sec-js-fetch-v15-ok + sec_url).
   (def v15-fetch-validate ((base-url str) (raw-url str) (raw-meth str) (raw-mode str) (raw-cred str)
                            (hdrs (list (pair str str))) (body str) (pol FetchPolicyV15)
                            (turn-fetches i64) (tab-fetches i64) (preflight-post-ok? bool)) -> (res/Result FetchReqV15 str)
     (let* ((meth (upper-s (if (fx= (len (trim-s raw-meth)) 0) "GET" (trim-s raw-meth))))
-           (mcode (cond ((equal meth "GET") 1) ((equal meth "HEAD") 2) ((equal meth "POST") 3) (t 0)))
+           (mcode (cond ((se? meth "GET") 1) ((se? meth "HEAD") 2) ((se? meth "POST") 3) (t 0)))
            (mode (lower-s (if (fx= (len (trim-s raw-mode)) 0) "same-origin" (trim-s raw-mode))))
            (cred (lower-s (if (fx= (len (trim-s raw-cred)) 0) "omit" (trim-s raw-cred)))))
       (cond
         ((fetchpolicyv15-opaque-origin pol)
          (res/Err "TypeError: fetch() denied for opaque origin"))
         ((fx= mcode 0)
-         (res/Err (cat "TypeError: disallowed fetch method '" meth "'")))
+         (res/Err (cat (cat "TypeError: disallowed fetch method '" meth) "'")))
         ((and (not (fx= mcode 3)) (fx> (len body) 0))
          (res/Err "TypeError: GET/HEAD fetch cannot carry a request body"))
-        ((not (or (equal mode "same-origin") (equal mode "cors")))
-         (res/Err (cat "TypeError: unsupported fetch mode '" mode "'")))
-        ((not (equal cred "omit"))
+        ((not (or (se? mode "same-origin") (se? mode "cors")))
+         (res/Err (cat (cat "TypeError: unsupported fetch mode '" mode) "'")))
+        ((not (se? cred "omit"))
          (res/Err "TypeError: fetch credentials must be 'omit'"))
         ((fx>= turn-fetches (V15-MAX-TURN-FETCHES))
          (res/Err "TypeError: per-turn fetch cap (4) exceeded"))
@@ -349,7 +326,7 @@
         (t
          (let ((resolved (resolve-rel-url base-url raw-url)))
            (match (u/sec-url-parse resolved (u/url-default-policy))
-             ((res/Err e) (res/Err (cat "TypeError: fetch URL blocked (" e ")")))
+             ((res/Err e) (res/Err (cat (cat "TypeError: fetch URL blocked (" e) ")")))
              ((res/Ok dst-su)
               (match (u/sec-url-parse base-url (u/url-default-policy))
                 ((res/Err _) (res/Err "TypeError: invalid realm base URL"))
@@ -366,7 +343,7 @@
                         (tr (fetchpolicyv15-transport pol))
                         (send-ok? (cond
                                     (same-orig? t)
-                                    ((equal mode "same-origin") nil)
+                                    ((se? mode "same-origin") nil)
                                     ((not (list-has-str? (fetchpolicyv15-allowed-origins pol) dst-orig)) nil)
                                     ((fx= mcode 3)
                                      (and (not (fx= tr 1))
@@ -405,9 +382,9 @@
 
   ;; Default port for WHATWG special schemes, or -1 if none.
   (def- default-port-for ((scheme str)) -> i64
-    (cond ((or (equal scheme "https") (equal scheme "wss")) 443)
-          ((or (equal scheme "http") (equal scheme "ws")) 80)
-          ((equal scheme "ftp") 21)
+    (cond ((or (se? scheme "https") (se? scheme "wss")) 443)
+          ((or (se? scheme "http") (se? scheme "ws")) 80)
+          ((se? scheme "ftp") 21)
           (t -1)))
 
   ;; Parse decimal port string in [0, 65535], or -1 when malformed or out of range.
@@ -523,8 +500,8 @@
         ((fx= n 2) (if (and (fx= (byte seg 0) 46) (fx= (byte seg 1) 46)) 2 0))
         ((or (fx= n 3) (fx= n 4) (fx= n 6))
          (let ((lo (lower-s seg)))
-           (cond ((equal lo "%2e") 1)
-                 ((or (equal lo ".%2e") (equal lo "%2e.") (equal lo "%2e%2e")) 2)
+           (cond ((se? lo "%2e") 1)
+                 ((or (se? lo ".%2e") (se? lo "%2e.") (se? lo "%2e%2e")) 2)
                  (t 0))))
         (t 0))))
 
@@ -560,8 +537,8 @@
              (join-url-path (car pr) (cdr pr) (strbuf-new (fx+ n 2))))))))
 
   (def- tuple-origin-scheme? ((scheme str)) -> bool
-    (or (equal scheme "http") (equal scheme "https") (equal scheme "ws")
-        (equal scheme "wss") (equal scheme "ftp")))
+    (or (se? scheme "http") (se? scheme "https") (se? scheme "ws")
+        (se? scheme "wss") (se? scheme "ftp")))
 
   (def v15-url-parse ((input str) (base str)) -> (res/Result ParsedUrl str)
     (let* ((s0 (trim-s input))
@@ -612,9 +589,9 @@
                            ((fx= pnum (default-port-for scheme)) "")
                            (t (str pnum))))
                (host-ok (if is-v6 (not v6-bad) (and (fx> (len host) 0) (host-clean-go? host 0 (len host)))))
-               (auth-canon (cat proto "//" host (if (fx> (len port) 0) (cat ":" port) "")))
+               (auth-canon (cat (cat (cat proto "//") host) (if (fx> (len port) 0) (cat ":" port) "")))
                (orig (if special? auth-canon "null"))
-               (href (cat auth-canon path search hash)))
+               (href (cat (cat (cat auth-canon path) search) hash)))
           (cond
             ((not host-ok) (res/Err "TypeError: Invalid URL host"))
             ((fx= pnum -1) (res/Err "TypeError: Invalid URL port"))
@@ -623,9 +600,8 @@
   (def v15-url-rebuild-with-search ((pu ParsedUrl) (qs str)) -> ParsedUrl
     (let* ((s1 (cond ((fx= (len qs) 0) "") ((fx= (byte qs 0) 63) qs) (t (cat "?" qs))))
            (port (parsedurl-port pu))
-           (base-auth (cat (parsedurl-protocol pu) "//" (parsedurl-hostname pu)
-                           (if (fx> (len port) 0) (cat ":" port) "")))
-           (hr (cat base-auth (parsedurl-pathname pu) s1 (parsedurl-hash pu))))
+           (base-auth (cat (cat (cat (parsedurl-protocol pu) "//") (parsedurl-hostname pu)) (if (fx> (len port) 0) (cat ":" port) "")))
+           (hr (cat (cat (cat base-auth (parsedurl-pathname pu)) s1) (parsedurl-hash pu))))
       (make-parsedurl (parsedurl-protocol pu) (parsedurl-hostname pu) port
                       (parsedurl-pathname pu) s1 (parsedurl-hash pu) (parsedurl-origin pu) hr)))
 
@@ -679,7 +655,7 @@
       (let* ((p (car ps))
              (ek (usp-enc-go (car p) 0 (len (car p)) (strbuf-new (len (car p)))))
              (ev (usp-enc-go (cdr p) 0 (len (cdr p)) (strbuf-new (len (cdr p)))))
-             (seg (cat (if first "" "&") ek "=" ev))
+             (seg (cat (cat (cat (if first "" "&") ek) "=") ev))
              (nl (fx+ cur-len (len seg))))
         (if (fx> nl (V15-MAX-USP-BYTES)) (strbuf-to-str sb)
           (usp-ser-go (cdr ps) nil nl (strbuf-push-str! sb seg))))))
@@ -696,10 +672,10 @@
     (if (null ps) (reverse acc)
       (usp-del-go (cdr ps) k (if (equal (car (car ps)) k) acc (cons (car ps) acc)))))
 
-  (def v15-usp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
+  (def- v15-usp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
     (usp-del-go ps k nil))
 
-  (def v15-usp-append ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
+  (def- v15-usp-append ((ps (list (pair str str))) (k str) (v str)) -> (list (pair str str))
     (if (or (fx>= (len ps) (V15-MAX-USP-PARAMS)) (fx> (fx+ (len k) (len v)) 512))
       ps
       (reverse (cons (cons k v) (reverse ps)))))
@@ -769,7 +745,7 @@
       (let* ((k (car kids)) (p1 (fx+ pos 1)) (f1 (if (and (fx= found 0) (equal k cid)) p1 found)))
         (live-sib-go (cdr kids) cid p1 f1 (fx+ probes 1) cap))))
 
-  (def v15-qsa-live-sib-pos ((kids (list str)) (cid str) (rem-probes i64)) -> (vec i64)
+  (def- v15-qsa-live-sib-pos ((kids (list str)) (cid str) (rem-probes i64)) -> (vec i64)
     (live-sib-go kids cid 0 0 0 (if (fx< rem-probes 0) 0 rem-probes)))
 
   ;; Split selector string into reverse list of (combinator . simple-sel) pairs (combinator: 0=none, 1=desc ' ', 2=child '>').

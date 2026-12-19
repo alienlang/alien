@@ -17,14 +17,7 @@
 ;;;      without NUL bytes + IEEE CRC-32 + exact trailing-byte rejection.
 
 (module browser.aml_patch
-  (export    POP-SET-STATE
-          AmlPatchOp PSetText PSetStyle PSetFlag PSetState PInsertChild PRemoveChild PReplaceSubtree
-          AmlPatch make-amlpatch amlpatch-p
-          amlpatch-base-gen amlpatch-new-gen amlpatch-ops
-          AmlPatchApplied make-amlpatchapplied amlpatchapplied-p
-          amlpatchapplied-doc amlpatchapplied-vm-state amlpatchapplied-gen amlpatchapplied-dirty-roots
-          aml-patch-encode aml-patch-decode
-          aml-patch-apply aml-patch-apply-bin aml-patch-apply-scoped aml-patch-apply-bin-scoped)
+  (export    POP-SET-STATE AmlPatchOp PSetText PSetStyle PSetFlag PSetState PInsertChild PRemoveChild PReplaceSubtree AmlPatch make-amlpatch AmlPatchApplied amlpatchapplied-doc amlpatchapplied-vm-state amlpatchapplied-gen amlpatchapplied-dirty-roots aml-patch-encode aml-patch-decode aml-patch-apply aml-patch-apply-bin aml-patch-apply-scoped aml-patch-apply-bin-scoped)
 
   (import result :as res)
   (import unicode_utf8 :as uc)

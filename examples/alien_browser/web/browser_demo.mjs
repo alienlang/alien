@@ -333,7 +333,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 </form>
 </div>
 <div class="stats">
-<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>360.0 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>308.3 KiB</b><span>Cold Wasm32</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>850 Proofs</b><span>Lean 4 Verified</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>21x Faster</b><span>Cold Launch</span></div>
@@ -368,7 +368,7 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 <div class="lab-badge">Verified</div>
 <p><b>Pure CSS Controls</b> (no scripts loaded)</p>
 <p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (360.0 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (308.3 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
 </div>
 </details>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
@@ -4530,7 +4530,7 @@ async function boot() {
       os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
       os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
       (os.wasm_tier === "4-tier-lazy" || os.wasm_tier === "3-tier-lazy")
-        ? `360.0 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
+        ? `308.3 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
         : "Full Wasm32",
     ];
     dtShield.textContent = "";

@@ -7,16 +7,7 @@
 ;;;      high-contrast `.aml` preserving title, headings, paragraphs, code blocks, and image alt-text.
 
 (module browser.reader
-  (export FindMatch make-findmatch findmatch-p
-          findmatch-idx findmatch-node-id findmatch-byte-off findmatch-byte-len findmatch-rect findmatch-snippet
-          FindResult make-findresult findresult-p
-          findresult-query findresult-case-sensitive findresult-whole-word
-          findresult-matches findresult-active-idx findresult-truncated
-          ReaderSummary make-readersummary readersummary-p
-          readersummary-title readersummary-word-count readersummary-est-read-sec
-          readersummary-heading-count readersummary-para-count readersummary-aml-src
-          find-in-page find-next find-prev find-highlight-cmds reader-extract-aml
-          reader-summarize-extractive)
+  (export FindMatch findmatch-byte-off findmatch-rect findmatch-snippet FindResult make-findresult findresult-matches findresult-active-idx findresult-truncated ReaderSummary make-readersummary readersummary-title readersummary-word-count readersummary-est-read-sec readersummary-heading-count readersummary-para-count readersummary-aml-src find-in-page find-next find-prev find-highlight-cmds reader-extract-aml reader-summarize-extractive)
 
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
@@ -215,7 +206,7 @@
           ((or (fx< c 32) (fx= c 127)) (aml-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
           (t (aml-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
 
-  (def- aml-quote ((s str)) -> str (cat "\"" (aml-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8))) "\""))
+  (def- aml-quote ((s str)) -> str (cat (cat "\"" (aml-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8)))) "\""))
 
   ;; Count whitespace-delimited words in text (for reading-time estimation).
   (def- count-words-loop ((s str) (i i64) (n i64) (in-w bool) (acc i64)) -> i64
@@ -287,7 +278,7 @@
                    (extract-work rest max-d max-n acc0)
                    (let ((tag (cond ((fx= k (ast/NK-H1)) "h1") ((fx= k (ast/NK-H2)) "h2") (t "h3"))))
                      (extract-work rest max-d max-n
-                       (make-readeracc (cons (cat "(" tag " " (aml-quote txt) ")") (readeracc-blocks acc0))
+                       (make-readeracc (cons (cat (cat (cat (cat "(" tag) " ") (aml-quote txt)) ")") (readeracc-blocks acc0))
                          (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
                          (fx+ (readeracc-headings acc0) 1) (readeracc-paras acc0) (readeracc-visited acc0)))))))
               ((or (fx= k (ast/NK-P)) (fx= k (ast/NK-BLOCKQUOTE)) (fx= k (ast/NK-LI)))
@@ -295,7 +286,7 @@
                  (if (fx= (len txt) 0)
                    (extract-work rest max-d max-n acc0)
                    (extract-work rest max-d max-n
-                     (make-readeracc (cons (cat "(p " (aml-quote txt) ")") (readeracc-blocks acc0))
+                     (make-readeracc (cons (cat (cat "(p " (aml-quote txt)) ")") (readeracc-blocks acc0))
                        (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
                        (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0))))))
               ((or (fx= k (ast/NK-CODE)) (fx= k (ast/NK-PRE)))
@@ -303,14 +294,14 @@
                  (if (fx= (len txt) 0)
                    (extract-work rest max-d max-n acc0)
                    (extract-work rest max-d max-n
-                     (make-readeracc (cons (cat "(box :style codebox (p " (aml-quote txt) "))") (readeracc-blocks acc0))
+                     (make-readeracc (cons (cat (cat "(box :style codebox (p " (aml-quote txt)) "))") (readeracc-blocks acc0))
                        (fx+ (readeracc-words acc0) (count-words-loop txt 0 (len txt) nil 0))
                        (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0))))))
               ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)))
                (let ((alt (find-alt-prop (ast/amlnode-props nd))))
                  (if (fx> (len alt) 0)
                    (extract-work rest max-d max-n
-                     (make-readeracc (cons (cat "(p " (aml-quote (cat "[Figure: " alt "]")) ")") (readeracc-blocks acc0))
+                     (make-readeracc (cons (cat (cat "(p " (aml-quote (cat (cat "[Figure: " alt) "]"))) ")") (readeracc-blocks acc0))
                        (fx+ (readeracc-words acc0) (count-words-loop alt 0 (len alt) nil 0))
                        (readeracc-headings acc0) (fx+ (readeracc-paras acc0) 1) (readeracc-visited acc0)))
                    (extract-work rest max-d max-n acc0))))
@@ -344,10 +335,7 @@
            (body (if (null (readeracc-blocks acc))
                    "(p \"No readable article content found.\")"
                    (join-blocks-bounded (reverse (readeracc-blocks acc)) body-cap (strbuf-new 256))))
-           (aml (cat "(aml 1 (head (title " (aml-quote (cat title " - Reader")) ") (caps none) (theme "
-                     "(style reader (bg " bg ") (fg " fg ") (pad 24px) (gap 12px)) "
-                     "(style codebox (bg " cbg ") (fg " fg ") (pad 10px) (radius 4px)))) "
-                     "(view (page :style reader " body ")))"))
+           (aml (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "(aml 1 (head (title " (aml-quote (cat title " - Reader"))) ") (caps none) (theme ") "(style reader (bg ") bg) ") (fg ") fg) ") (pad 24px) (gap 12px)) ") "(style codebox (bg ") cbg) ") (fg ") fg) ") (pad 10px) (radius 4px)))) ") "(view (page :style reader ") body) ")))"))
            (wc (readeracc-words acc))
            (sec (let ((s (fx/ (fx* wc 60) 200))) (if (and (fx> wc 0) (fx< s 1)) 1 s))))
       (make-readersummary title wc sec (readeracc-headings acc) (readeracc-paras acc) aml)))

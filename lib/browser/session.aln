@@ -5,19 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Usable natively and on wasm32-web.
 
 (module browser.session
-  (export BrowserSession make-browsersession browsersession-p
-          browsersession-url browsersession-origin browsersession-doc browsersession-report
-          browsersession-vm-state browsersession-bitmaps browsersession-bitmap-bytes
-          browsersession-font browsersession-scroll-y-q4 browsersession-w-px browsersession-h-px
-          browsersession-bg-rgba browsersession-safe-reader browsersession-hist-back
-          browsersession-hist-fwd browsersession-frame browsersession-tile-hashes
-          browsersession-prev-tile-hashes browsersession-last-effects browsersession-last-nav-url
-          browsersession-policy browsersession-gen browsersession-root-box
-          session-new session-set-font session-set-safe-reader session-register-bitmap
-          session-load-aml session-load-amlb session-load-html
-          session-click session-scroll session-set-input-str session-set-input-i64
-          session-go-back session-go-forward
-          session-render-rgba session-render-png session-dirty-tile-count session-paint-dirty!)
+  (export BrowserSession make-browsersession browsersession-url browsersession-origin browsersession-doc browsersession-report browsersession-vm-state browsersession-bitmaps browsersession-bitmap-bytes browsersession-font browsersession-scroll-y-q4 browsersession-w-px browsersession-h-px browsersession-bg-rgba browsersession-safe-reader browsersession-hist-back browsersession-hist-fwd browsersession-frame browsersession-tile-hashes browsersession-prev-tile-hashes browsersession-last-effects browsersession-last-nav-url browsersession-policy browsersession-gen browsersession-root-box session-new session-set-font session-set-safe-reader session-register-bitmap session-load-aml session-load-amlb session-load-html session-click session-scroll session-set-input-str session-set-input-i64 session-go-back session-go-forward session-render-rgba session-render-png session-dirty-tile-count)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -188,7 +176,7 @@
            ((res/Ok doc)
             (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
               (if (not (sv/secreport-ok rep))
-                (res/Err (cat "ERR_SEC_AUDIT: blocked document (tier=" (str (sv/secreport-risk-tier rep)) ")"))
+                (res/Err (cat (cat "ERR_SEC_AUDIT: blocked document (tier=" (str (sv/secreport-risk-tier rep))) ")"))
                 (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t)))))))))
 
   ;; Load, decode, audit, layout, and commit a canonical .amlb v1 binary slab.
@@ -203,7 +191,7 @@
            ((res/Ok doc)
             (let ((rep (sv/aml-sec-audit doc (u/safeurl-origin su) apol)))
               (if (not (sv/secreport-ok rep))
-                (res/Err (cat "ERR_SEC_AUDIT: blocked .amlb (tier=" (str (sv/secreport-risk-tier rep)) ")"))
+                (res/Err (cat (cat "ERR_SEC_AUDIT: blocked .amlb (tier=" (str (sv/secreport-risk-tier rep))) ")"))
                 (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t)))))))))
 
   ;; Load a legacy HTML page (uses Safe Reader Mode -> Tier 0 when enabled, else full Tier-2 HTML5+CSS4).
@@ -437,7 +425,7 @@
     (pt/compositor-count-dirty-tiles (browsersession-prev-tile-hashes sess) (browsersession-tile-hashes sess)))
 
   ;; Incremental dirty-tile repaint directly into an existing affine !u8-vec backbuffer.
-  (def session-paint-dirty! ((buf !u8-vec) (sess BrowserSession)) -> !u8-vec
+  (def- session-paint-dirty! ((buf !u8-vec) (sess BrowserSession)) -> !u8-vec
     (let ((fr (browsersession-frame sess)))
       (if (null fr)
         buf
