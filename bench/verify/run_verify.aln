@@ -3632,6 +3632,8 @@
          "@manifest:bench/verify/codec/codec_roots.txt")
     (vec "F32MathExtracted" 'extracted "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
+    (vec "SwissMapExtracted" 'extracted "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
+         "@manifest:bench/verify/swiss_map/swiss_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10420,6 +10422,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict f32_math Init-only allowlist")))
          ((null (member "F32MathExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import F32MathExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "SwissMapProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "SwissMapExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict swiss_map Init-only allowlist")))
+         ((null (member "SwissMapExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import SwissMapExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
