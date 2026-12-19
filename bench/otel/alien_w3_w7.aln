@@ -72,29 +72,37 @@
       (let ((b0 (if (fx> k 0) (len (at v 0)) 0)))
         (drain-burst cap (fx+ acc-n k) (fx+ acc-b (fx* k b0)))))))
 
+;; Short CPU backoff loop to avoid cross-core SPSC cache-line ping-pong on empty 1T polls.
+(def- drain-backoff ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (drain-backoff (fx- n 1) (fx+ acc 1))))
+
 ;; Free-running consumer actor draining spans continuously until all producers signal prod-done and rings empty.
-(def- w3-consumer-loop ((cap any) (rem-prods i64) (drained i64) (bytes i64)) -> (pair i64 i64) (!trace !io !actors)
+(def- w3-consumer-loop ((cap any) (pause-n i64) (rem-prods i64) (drained i64) (bytes i64)) -> (pair i64 i64) (!trace !io !actors)
   (let* ((r (otel-ring-drain cap 256))
          (v (cdr r))
          (k (len v)))
     (cond
       ((fx> k 0)
        (let ((b0 (len (at v 0))))
-         (w3-consumer-loop cap rem-prods (fx+ drained k) (fx+ bytes (fx* k b0)))))
+         (w3-consumer-loop cap pause-n rem-prods (fx+ drained k) (fx+ bytes (fx* k b0)))))
       ((fx<= rem-prods 0) (cons drained bytes))
       (t
        (let ((m (recv-timeout 0)))
          (if (and (pairp m) (eq (cdr m) 'prod-done))
-           (w3-consumer-loop cap (fx- rem-prods 1) drained bytes)
-           (w3-consumer-loop cap rem-prods drained bytes)))))))
+           (w3-consumer-loop cap pause-n (fx- rem-prods 1) drained bytes)
+           (progn
+             (if (fx> pause-n 0) (drain-backoff pause-n 0) 0)
+             (w3-consumer-loop cap pause-n rem-prods drained bytes))))))))
 
 ;; Consumer actor entrypoint owning OtelDrainCap and driving provider lifecycle + final drain.
 (def- w3-consumer-actor ((parent any) (n-prods i64) (max-slots i64) (max-bytes i64)) -> i64 (!trace !io !actors)
   (let* ((cap (cdr (otel-claim-drain-cap)))
          (inc (cdr (otel-provider-activate cap max-slots max-bytes)))
-         (_s (otel-set-sampler-cfg cap 1 0)))
+         (_s (otel-set-sampler-cfg cap 1 0))
+         (pause-n (if (fx= n-prods 1) 50000 0)))
     (send parent (cons 'cons-ready (self)))
-    (let* ((res-d (w3-consumer-loop cap n-prods 0 0))
+    (let* ((_go (recv))
+           (res-d (w3-consumer-loop cap pause-n n-prods 0 0))
            (_bs (otel-provider-begin-shutdown cap))
            (res-f (drain-burst cap (car res-d) (cdr res-d)))
            (st (cdr (otel-stats-snapshot cap)))
@@ -136,6 +144,7 @@
          (prods (spawn-w3-prods 0 n-prods per-prod cons-pid me nil))
          (_wr (wait-ready n-prods))
          (t0 (sys-time-ns))
+         (_gc (send cons-pid 'go))
          (_go (broadcast prods 'go))
          (done (recv))
          (t1 (sys-time-ns))
