@@ -495,12 +495,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **230** Lean 4 proof files prove **10,681 public / 13,723 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **233** Lean 4 proof files prove **10,744 public / 13,786 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games, mobile ML & OpenTelemetry:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML, OpenTelemetry & AlienTrain-GPU:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -739,11 +739,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 22
   - **Total Theorems:** 96
   - **Make Target / Notes:** `make verify-touch-kit` (invoked by `make verify-touch` and `make verify-domains`; Init-only Lean 4 proofs directly over 18 mechanically `alien-lean`-extracted production roots from `lib/touch_kit/kernel.aln` and `lib/touch/proto_ids.aln` covering `TK-SCROLL-1..8` single-consumer collapsing header conservation/bounds/exclusivity including `AM_I_MOB_MIN` and `2^40`, `TK-NAV-1..6` unified `PresentStack` z-order/depth/deep-link overflow safety, `TK-CAP-1..3` cooperative `KitCapSet` monotonicity, and `TK-CTRL-1..5` nearest-tick slider optimality, `tk_ctrl_3_wcag_contrast_exact_formula` certifying all 256 sRGB LUT entries in Init-only Lean 4 via exact integer arithmetic [`c <= 10` linear `6425*c/323`, `c >= 11` 5th/12th-power integer inequality `((40*c+561)/10761)^(12/5)`] using pure kernel `decide` with zero reals and zero `Lean.ofReduceBool`, proving non-vacuousness via discrete IVT, and discharging the `±1.5 Q16` luminance premise inside the public contract to prove `< 4 Q8` contrast error directly from the exact WCAG 2.1 transfer function, virtual grid counts, and one-shot pagination terminal consumption; frozen statement contract `TouchKitExtractedContract.txt`, `0 sorry`, `0 axiom`, 22/22 `#print axioms` audited; see [AlienTouch Kit Guide](TOUCH-KIT.md))
+- **AlienTrain-GPU Static Arena, LoRA/GRPO & Planner Parity (`bench/verify/train/`):**
+  - **Directory / Files:** [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`)
+  - **Files:** 3
+  - **Public Theorems:** 63
+  - **Total Theorems:** 63
+  - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, and byte-exact `rfl` parity of all 13 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](ALIEN-TRAIN-GPU-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **230**
-  - **Public Theorems:** **10,681**
-  - **Total Theorems:** **13,723**
+  - **Files:** **233**
+  - **Public Theorems:** **10,744**
+  - **Total Theorems:** **13,786**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

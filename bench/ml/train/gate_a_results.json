@@ -1,0 +1,48 @@
+{
+  "status": "PASS",
+  "checks": {
+    "three_way_13_region_parity": [
+      "W1_1B_none",
+      "W4_8B_grpo"
+    ],
+    "negative_abi": [
+      "aligned_overlap_rejected(rc=-3)",
+      "grpo_g1_rejected(rc=-1)",
+      "oob_and_probe_fsm_passed"
+    ],
+    "pretrain_d64_untied": {
+      "cos": 0.999981,
+      "rel_l2": 0.00617,
+      "loss_rel": 3.9e-05
+    },
+    "pretrain_d128_tied_qknorm_llama3": {
+      "cos": 0.999951,
+      "rel_l2": 0.00988,
+      "loss_rel": 4e-06
+    },
+    "pretrain_d64_gradaccum2_unequal": {
+      "cos": 0.999979,
+      "rel_l2": 0.00642,
+      "loss_rel": 2.8e-05
+    },
+    "trajectory_100step": {
+      "max_loss_diff": 0.001778,
+      "det_replay_exact": true
+    },
+    "lora_ckpt_and_empty_skip": {
+      "full_vs_none_max_diff": 0.0,
+      "empty_window_bit_exact": true
+    },
+    "graph_vs_eager_step1": {
+      "bit_exact": true
+    },
+    "grpo_full": {
+      "loss": 0.02604,
+      "kl_mean": 0.0,
+      "clip_frac": 0.2676,
+      "a0_huge_delta_ok": true,
+      "pos_delta100_clip_commit": true,
+      "neg_delta100_atomic_skip": true
+    }
+  }
+}
