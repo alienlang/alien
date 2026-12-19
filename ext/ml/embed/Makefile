@@ -11,7 +11,7 @@ ALIEN_LIB_DIR ?= ../../../lib
 
 NVCC_FLAGS := -std=c++17 -O3 -arch=$(CUDA_ARCH) -I$(CUDA_INC) -I. -Xcompiler -fPIC,-Wall,-Wextra
 
-.PHONY: all cuda ptx-check memcheck aln clean
+.PHONY: all cuda ptx-check memcheck aln test-host clean
 
 all: cuda ptx-check
 
@@ -39,5 +39,28 @@ aln: libalien_embed_cuda.so
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe alien-embed-vision --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file bench_text_stock.aln --link-exe alien-embed-text --link-lib alien_embed_cuda --link-dir .
 
+HOST_CXX ?= $(if $(wildcard /usr/local/bin/clang++.par),/usr/local/bin/clang++.par,c++)
+HOST_CC ?= cc
+HOST_BUILD := build
+HOST_ASAN_FLAGS := -std=c++17 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -Itests/cuda_stubs -I.
+
+test-host:
+	mkdir -p $(HOST_BUILD)
+	$(HOST_CXX) $(HOST_ASAN_FLAGS) -g -O1 tests/test_safetensors.cpp -o $(HOST_BUILD)/test_safetensors_dbg
+	./$(HOST_BUILD)/test_safetensors_dbg
+	$(HOST_CXX) $(HOST_ASAN_FLAGS) -O2 -DNDEBUG tests/test_safetensors.cpp -o $(HOST_BUILD)/test_safetensors_rel
+	./$(HOST_BUILD)/test_safetensors_rel
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -fPIC -shared tests/cuda_stubs/ae_cuda_host_stub.c -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
+	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln
+	$(ALIEN) --acr --lib-dir $(ALIEN_LIB_DIR) --file embed_serve.aln --link-exe $(HOST_BUILD)/alien-embed-serve-host --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe $(HOST_BUILD)/alien-embed-vision-host --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file bench_text_stock.aln --link-exe $(HOST_BUILD)/alien-embed-text-host --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	$(ALIEN) --acr --lib-dir $(ALIEN_LIB_DIR) --file test_host_e2e.aln --link-exe $(HOST_BUILD)/test_host_e2e --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
+	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_host_e2e
+
 clean:
-	rm -f *.o *.so *.ptx *.cubin test_memcheck alien-embed-serve alien-embed-vision alien-embed-text
+	rm -rf $(HOST_BUILD)
+	rm -f *.o *.so *.ptx *.cubin test_memcheck test_safetensors_dbg test_safetensors_rel test_embed_aln \
+		alien-embed-serve alien-embed-vision alien-embed-text \
+		alien-embed-serve-host alien-embed-vision-host alien-embed-text-host

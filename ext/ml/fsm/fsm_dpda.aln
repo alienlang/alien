@@ -6,10 +6,10 @@
   (import fsm_layout :as L)
   (import fsm_vocab :as V)
   (export
-    dpda-new dpda-free dpda-add-rule dpda-add-state dpda-set-start dpda-set-accept
+    dpda-new dpda-free dpda-add-rule dpda-add-state dpda-set-start dpda-set-accept dpda-is-accept
     dpda-set-trans dpda-get-trans dpda-set-trans-range dpda-add-utf8-str-body
     dpda-rule-start dpda-rule-base dpda-rule-count dpda-num-rules dpda-num-states
-    dpda-finalize-and-emit validate-grammar)
+    dpda-check-all-productive dpda-finalize-and-emit validate-grammar)
 
   ;; Builder arena layout (fixed 64-byte header + dynamic flat tables):
   ;; Header (64B):
@@ -26,6 +26,7 @@
   ;; +80: total_bytes (i64)
   (def- BH_HDR () -> i64 128)
 
+  ;; Allocate and zero-initialize a flat DPDA builder arena; returns NULL on OOM.
   (def dpda-new ((max-rules i64) (max-states i64)) -> int !ffi
     (let* ((o1 (BH_HDR))
            (o2 (L/align8 (fx+ o1 (fxshl max-rules 2))))
@@ -35,19 +36,22 @@
            (o6 (L/align8 (fx+ o5 max-states)))
            (tot (L/align64 (fx+ o6 (fxshl (fx* max-states 256) 2))))
            (b (ffi-alloc-buf tot)))
-      (ffi-zeroize! b tot)
-      (ffi-write-i64 b 0 max-rules)
-      (ffi-write-i64 b 8 max-states)
-      (ffi-write-i64 b 16 0)
-      (ffi-write-i64 b 24 0)
-      (ffi-write-i64 b 32 o1)
-      (ffi-write-i64 b 40 o2)
-      (ffi-write-i64 b 48 o3)
-      (ffi-write-i64 b 56 o4)
-      (ffi-write-i64 b 64 o5)
-      (ffi-write-i64 b 72 o6)
-      (ffi-write-i64 b 80 tot)
-      b))
+      (if (ffi-ptr-null? b)
+        b
+        (progn
+          (ffi-zeroize! b tot)
+          (ffi-write-i64 b 0 max-rules)
+          (ffi-write-i64 b 8 max-states)
+          (ffi-write-i64 b 16 0)
+          (ffi-write-i64 b 24 0)
+          (ffi-write-i64 b 32 o1)
+          (ffi-write-i64 b 40 o2)
+          (ffi-write-i64 b 48 o3)
+          (ffi-write-i64 b 56 o4)
+          (ffi-write-i64 b 64 o5)
+          (ffi-write-i64 b 72 o6)
+          (ffi-write-i64 b 80 tot)
+          b))))
 
   (def dpda-free ((b int)) -> i64 !ffi
     (if (ffi-ptr-null? b)
@@ -60,13 +64,19 @@
   (def dpda-num-states ((b int)) -> i64 !ffi (ffi-read-i64-fx b 24))
 
   (def dpda-rule-start ((b int) (r i64)) -> i64 !ffi
-    (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 32) (fxshl r 2))))
+    (if (or (fx< r 0) (fx>= r (ffi-read-i64-fx b 16)))
+      (L/ERR_INVALID)
+      (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 32) (fxshl r 2)))))
 
   (def dpda-rule-base ((b int) (r i64)) -> i64 !ffi
-    (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 40) (fxshl r 2))))
+    (if (or (fx< r 0) (fx>= r (ffi-read-i64-fx b 16)))
+      (L/ERR_INVALID)
+      (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 40) (fxshl r 2)))))
 
   (def dpda-rule-count ((b int) (r i64)) -> i64 !ffi
-    (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 48) (fxshl r 2))))
+    (if (or (fx< r 0) (fx>= r (ffi-read-i64-fx b 16)))
+      (L/ERR_INVALID)
+      (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 48) (fxshl r 2)))))
 
   ;; Reserve a new rule with `nstates` initial states (contiguous starting at g0 = ns);
   ;; rule_start[r] is stored as global state ID g0 until finalize compacts by rule!
@@ -100,7 +110,8 @@
 
   ;; Append 1 state to ANY rule r (works even when rules interleave; rejected if builder already compacted!); returns global state id g
   (def dpda-add-state ((b int) (r i64)) -> i64 !ffi
-    (if (not (fx= (ffi-read-i64-fx b 88) 0))
+    (if (or (not (fx= (ffi-read-i64-fx b 88) 0))
+            (fx< r 0) (fx>= r (ffi-read-i64-fx b 16)))
       (L/ERR_INVALID)
       (let* ((ns (ffi-read-i64-fx b 24))
              (ms (ffi-read-i64-fx b 8)))
@@ -115,21 +126,36 @@
             ns)))))
 
   (def dpda-set-start ((b int) (r i64) (g i64)) -> i64 !ffi
-    (ffi-write-i32 b (fx+ (ffi-read-i64-fx b 32) (fxshl r 2)) g)
-    0)
+    (if (or (fx< r 0) (fx>= r (ffi-read-i64-fx b 16))
+            (fx< g 0) (fx>= g (ffi-read-i64-fx b 24)))
+      (L/ERR_INVALID)
+      (progn (ffi-write-i32 b (fx+ (ffi-read-i64-fx b 32) (fxshl r 2)) g) 0)))
 
   (def dpda-set-accept ((b int) (_r i64) (g i64) (acc i64)) -> i64 !ffi
-    (ffi-write-u8 b (fx+ (ffi-read-i64-fx b 64) g) acc)
-    0)
+    (if (or (fx< g 0) (fx>= g (ffi-read-i64-fx b 24)))
+      (L/ERR_INVALID)
+      (progn (ffi-write-u8 b (fx+ (ffi-read-i64-fx b 64) g) acc) 0)))
+
+  ;; Return 1 if global state `g` is marked accepting, else 0.
+  (def dpda-is-accept ((b int) (g i64)) -> i64 !ffi
+    (if (or (fx< g 0) (fx>= g (ffi-read-i64-fx b 24)))
+      0
+      (ffi-read-u8 b (fx+ (ffi-read-i64-fx b 64) g))))
 
   (def dpda-set-trans ((b int) (_r i64) (g i64) (byte-v i64) (act i64)) -> i64 !ffi
-    (let ((off (fx+ (ffi-read-i64-fx b 72) (fxshl (fx+ (fxshl g 8) byte-v) 2))))
-      (ffi-write-i32 b off act)
-      0))
+    (if (or (fx< g 0) (fx>= g (ffi-read-i64-fx b 24))
+            (fx< byte-v 0) (fx>= byte-v 256))
+      (L/ERR_INVALID)
+      (let ((off (fx+ (ffi-read-i64-fx b 72) (fxshl (fx+ (fxshl g 8) byte-v) 2))))
+        (ffi-write-i32 b off act)
+        0)))
 
   (def dpda-get-trans ((b int) (_r i64) (g i64) (byte-v i64)) -> i64 !ffi
-    (let ((off (fx+ (ffi-read-i64-fx b 72) (fxshl (fx+ (fxshl g 8) byte-v) 2))))
-      (ffi-read-u32 b off)))
+    (if (or (fx< g 0) (fx>= g (ffi-read-i64-fx b 24))
+            (fx< byte-v 0) (fx>= byte-v 256))
+      0
+      (let ((off (fx+ (ffi-read-i64-fx b 72) (fxshl (fx+ (fxshl g 8) byte-v) 2))))
+        (ffi-read-u32 b off))))
 
   (def dpda-set-trans-range ((b int) (r i64) (g i64) (lo i64) (hi i64) (act i64)) -> i64 !ffi
     (if (fx> lo hi)
@@ -176,6 +202,243 @@
       (dpda-set-trans-range b r c3 128 191 (L/pack-act-shift c2))
       (dpda-set-trans-range b r f4 128 143 (L/pack-act-shift c2))
       0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Linear-Time O(ns * 256 + nc) Rule Productivity / Co-Reachability Check
+  ;; Rejects uninhabited/non-productive rules that cannot derive any finite string.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count unique (g -> g2) SHIFT predecessors per target g2 for state g across bv=0..255.
+  (def- prod-count-row ((trans int) (g i64) (bv i64) (seen int) (rev-deg int) (acc i64)) -> i64 !ffi
+    (if (fx>= bv 256) acc
+      (let ((act (ffi-read-u32 trans (fxshl (fx+ (fxshl g 8) bv) 2))))
+        (if (fx= (L/act-op act) (L/ACT_SHIFT))
+          (let* ((g2 (L/act-state act))
+                 (stamp (fx+ g 1)))
+            (if (not (fx= (ffi-read-i32 seen (fxshl g2 2)) stamp))
+              (progn
+                (ffi-write-i32 seen (fxshl g2 2) stamp)
+                (let ((p (fxshl (fx+ g2 1) 2)))
+                  (ffi-write-i32 rev-deg p (fx+ (ffi-read-i32 rev-deg p) 1)))
+                (prod-count-row trans g (fx+ bv 1) seen rev-deg (fx+ acc 1)))
+              (prod-count-row trans g (fx+ bv 1) seen rev-deg acc)))
+          (prod-count-row trans g (fx+ bv 1) seen rev-deg acc)))))
+
+  ;; Count total unique SHIFT edges across all states 0..ns-1.
+  (def- prod-count-all ((trans int) (g i64) (ns i64) (seen int) (rev-deg int) (acc i64)) -> i64 !ffi
+    (if (fx>= g ns) acc
+      (prod-count-all trans (fx+ g 1) ns seen rev-deg
+                      (prod-count-row trans g 0 seen rev-deg acc))))
+
+  ;; Fill reverse-SHIFT CSR rows for state g across bv=0..255, returning total filled edges.
+  (def- prod-fill-row ((trans int) (g i64) (bv i64) (seen int) (rev-cur int) (rev-src int) (acc i64)) -> i64 !ffi
+    (if (fx>= bv 256) acc
+      (let ((act (ffi-read-u32 trans (fxshl (fx+ (fxshl g 8) bv) 2))))
+        (if (fx= (L/act-op act) (L/ACT_SHIFT))
+          (let* ((g2 (L/act-state act))
+                 (stamp (fx+ g 1)))
+            (if (not (fx= (ffi-read-i32 seen (fxshl g2 2)) stamp))
+              (let* ((p (fxshl g2 2))
+                     (pos (ffi-read-i32 rev-cur p)))
+                (ffi-write-i32 seen p stamp)
+                (ffi-write-i32 rev-src (fxshl pos 2) g)
+                (ffi-write-i32 rev-cur p (fx+ pos 1))
+                (prod-fill-row trans g (fx+ bv 1) seen rev-cur rev-src (fx+ acc 1)))
+              (prod-fill-row trans g (fx+ bv 1) seen rev-cur rev-src acc)))
+          (prod-fill-row trans g (fx+ bv 1) seen rev-cur rev-src acc)))))
+
+  ;; Fill reverse-SHIFT CSR across all states 0..ns-1, returning total filled edges.
+  (def- prod-fill-all ((trans int) (g i64) (ns i64) (seen int) (rev-cur int) (rev-src int) (acc i64)) -> i64 !ffi
+    (if (fx>= g ns) acc
+      (prod-fill-all trans (fx+ g 1) ns seen rev-cur rev-src
+                     (prod-fill-row trans g 0 seen rev-cur rev-src acc))))
+
+  ;; Compute in-place CSR prefix sums on `deg[0..n]` and copy offsets into `cur[0..n-1]`.
+  (def- prod-prefix-sum ((deg int) (cur int) (i i64) (n i64) (run i64)) -> i64 !ffi
+    (if (fx> i n) run
+      (let ((next (fx+ run (ffi-read-i32 deg (fxshl i 2)))))
+        (ffi-write-i32 deg (fxshl i 2) next)
+        (if (fx< i n) (ffi-write-i32 cur (fxshl i 2) next) 0)
+        (prod-prefix-sum deg cur (fx+ i 1) n next))))
+
+  ;; Count call-edge degrees keyed by both `rls` and `tr`.
+  (def- prod-count-calls ((calls int) (i i64) (nc i64) (rls-deg int) (tr-deg int)) -> i64 !ffi
+    (if (fx>= i nc) 0
+      (let* ((off (fxshl i 4))
+             (tr (ffi-read-i32 calls (fx+ off 8)))
+             (rls (ffi-read-i32 calls (fx+ off 12)))
+             (pr (fxshl (fx+ rls 1) 2))
+             (pt (fxshl (fx+ tr 1) 2)))
+        (ffi-write-i32 rls-deg pr (fx+ (ffi-read-i32 rls-deg pr) 1))
+        (ffi-write-i32 tr-deg pt (fx+ (ffi-read-i32 tr-deg pt) 1))
+        (prod-count-calls calls (fx+ i 1) nc rls-deg tr-deg))))
+
+  ;; Populate CSR edge lists keyed by `rls` and `tr`.
+  (def- prod-fill-calls ((calls int) (i i64) (nc i64) (rls-cur int) (rls-edges int)
+                         (tr-cur int) (tr-edges int)) -> i64 !ffi
+    (if (fx>= i nc) 0
+      (let* ((off (fxshl i 4))
+             (tr (ffi-read-i32 calls (fx+ off 8)))
+             (rls (ffi-read-i32 calls (fx+ off 12)))
+             (pr (fxshl rls 2))
+             (pt (fxshl tr 2))
+             (ri (ffi-read-i32 rls-cur pr))
+             (ti (ffi-read-i32 tr-cur pt)))
+        (ffi-write-i32 rls-edges (fxshl ri 2) i)
+        (ffi-write-i32 rls-cur pr (fx+ ri 1))
+        (ffi-write-i32 tr-edges (fxshl ti 2) i)
+        (ffi-write-i32 tr-cur pt (fx+ ti 1))
+        (prod-fill-calls calls (fx+ i 1) nc rls-cur rls-edges tr-cur tr-edges))))
+
+  ;; Seed BFS queue with all accepting states g in 0..ns-1.
+  (def- prod-seed-accept ((b int) (g i64) (ns i64) (co-reach int) (q int) (qt i64)) -> i64 !ffi
+    (cond
+      ((fx>= g ns) qt)
+      ((fx= (dpda-is-accept b g) 1)
+       (progn
+         (ffi-write-u8 co-reach g 1)
+         (ffi-write-i32 q (fxshl qt 2) g)
+         (prod-seed-accept b (fx+ g 1) ns co-reach q (fx+ qt 1))))
+      (t (prod-seed-accept b (fx+ g 1) ns co-reach q qt))))
+
+  ;; Relax reverse SHIFT predecessors of state `u`.
+  (def- prod-relax-shift ((rev-src int) (i i64) (end i64) (co-reach int) (q int) (qt i64)) -> i64 !ffi
+    (if (fx>= i end) qt
+      (let ((v (ffi-read-i32 rev-src (fxshl i 2))))
+        (if (fx= (ffi-read-u8 co-reach v) 0)
+          (progn
+            (ffi-write-u8 co-reach v 1)
+            (ffi-write-i32 q (fxshl qt 2) v)
+            (prod-relax-shift rev-src (fx+ i 1) end co-reach q (fx+ qt 1)))
+          (prod-relax-shift rev-src (fx+ i 1) end co-reach q qt)))))
+
+  ;; Relax call edges whose return state `rls` just became co-reachable.
+  (def- prod-relax-rls ((calls int) (rls-edges int) (i i64) (end i64)
+                        (prod-rule int) (co-reach int) (q int) (qt i64)) -> i64 !ffi
+    (if (fx>= i end) qt
+      (let* ((ci (ffi-read-i32 rls-edges (fxshl i 2)))
+             (off (fxshl ci 4))
+             (fls (ffi-read-i32 calls (fx+ off 4)))
+             (tr (ffi-read-i32 calls (fx+ off 8))))
+        (if (and (fx= (ffi-read-u8 prod-rule tr) 1)
+                 (fx= (ffi-read-u8 co-reach fls) 0))
+          (progn
+            (ffi-write-u8 co-reach fls 1)
+            (ffi-write-i32 q (fxshl qt 2) fls)
+            (prod-relax-rls calls rls-edges (fx+ i 1) end prod-rule co-reach q (fx+ qt 1)))
+          (prod-relax-rls calls rls-edges (fx+ i 1) end prod-rule co-reach q qt)))))
+
+  ;; Relax call edges whose callee rule `tr` just became productive.
+  (def- prod-relax-tr ((calls int) (tr-edges int) (i i64) (end i64)
+                       (co-reach int) (q int) (qt i64)) -> i64 !ffi
+    (if (fx>= i end) qt
+      (let* ((ci (ffi-read-i32 tr-edges (fxshl i 2)))
+             (off (fxshl ci 4))
+             (fls (ffi-read-i32 calls (fx+ off 4)))
+             (rls (ffi-read-i32 calls (fx+ off 12))))
+        (if (and (fx= (ffi-read-u8 co-reach rls) 1)
+                 (fx= (ffi-read-u8 co-reach fls) 0))
+          (progn
+            (ffi-write-u8 co-reach fls 1)
+            (ffi-write-i32 q (fxshl qt 2) fls)
+            (prod-relax-tr calls tr-edges (fx+ i 1) end co-reach q (fx+ qt 1)))
+          (prod-relax-tr calls tr-edges (fx+ i 1) end co-reach q qt)))))
+
+  ;; Linear-time Horn-clause BFS marking all co-reachable states and productive rules.
+  (def- prod-bfs-loop ((b int) (calls int) (rev-deg int) (rev-src int)
+                       (rls-deg int) (rls-edges int) (tr-deg int) (tr-edges int)
+                       (co-reach int) (prod-rule int) (q int) (qh i64) (qt i64)) -> i64 !ffi
+    (if (fx>= qh qt) 0
+      (let* ((u (ffi-read-i32 q (fxshl qh 2)))
+             (s0 (ffi-read-i32 rev-deg (fxshl u 2)))
+             (s1 (ffi-read-i32 rev-deg (fxshl (fx+ u 1) 2)))
+             (qt1 (prod-relax-shift rev-src s0 s1 co-reach q qt))
+             (c0 (ffi-read-i32 rls-deg (fxshl u 2)))
+             (c1 (ffi-read-i32 rls-deg (fxshl (fx+ u 1) 2)))
+             (qt2 (prod-relax-rls calls rls-edges c0 c1 prod-rule co-reach q qt1))
+             (r (ffi-read-i32 b (fx+ (ffi-read-i64-fx b 56) (fxshl u 2))))
+             (qt3 (if (and (fx= u (dpda-rule-start b r))
+                           (fx= (ffi-read-u8 prod-rule r) 0))
+                    (let ((t0 (ffi-read-i32 tr-deg (fxshl r 2)))
+                          (t1 (ffi-read-i32 tr-deg (fxshl (fx+ r 1) 2))))
+                      (ffi-write-u8 prod-rule r 1)
+                      (prod-relax-tr calls tr-edges t0 t1 co-reach q qt2))
+                    qt2)))
+        (prod-bfs-loop b calls rev-deg rev-src rls-deg rls-edges tr-deg tr-edges
+                       co-reach prod-rule q (fx+ qh 1) qt3))))
+
+  ;; Verify that every rule r in [0..nr) is productive; returns 0 or ERR_SYNTAX.
+  (def- prod-verify-all ((prod-rule int) (r i64) (nr i64)) -> i64 !ffi
+    (cond
+      ((fx>= r nr) 0)
+      ((fx= (ffi-read-u8 prod-rule r) 1) (prod-verify-all prod-rule (fx+ r 1) nr))
+      (t (L/ERR_SYNTAX))))
+
+  ;; Check that every DPDA rule in `b` (with `nc` call edges in `calls`) can derive a finite string.
+  ;; Returns 0 if all rules are productive, ERR_SYNTAX (-4) if any rule is uninhabited, ERR_LIMIT (-6) on OOM.
+  (def dpda-check-all-productive ((b int) (calls int) (nc i64)) -> i64 !ffi
+    (let ((nr (dpda-num-rules b))
+          (ns (dpda-num-states b)))
+      (if (or (fx<= nr 0) (fx<= ns 0))
+        (L/ERR_SYNTAX)
+        (let* ((o-co 0)
+               (o-pr (L/align8 (fx+ o-co ns)))
+               (o-q (L/align8 (fx+ o-pr nr)))
+               (o-seen (L/align8 (fx+ o-q (fxshl ns 2))))
+               (o-rdeg (L/align8 (fx+ o-seen (fxshl ns 2))))
+               (o-rcur (L/align8 (fx+ o-rdeg (fxshl (fx+ ns 1) 2))))
+               (o-cdeg (L/align8 (fx+ o-rcur (fxshl ns 2))))
+               (o-ccur (L/align8 (fx+ o-cdeg (fxshl (fx+ ns 1) 2))))
+               (o-tdeg (L/align8 (fx+ o-ccur (fxshl ns 2))))
+               (o-tcur (L/align8 (fx+ o-tdeg (fxshl (fx+ nr 1) 2))))
+               (nc1 (if (fx> nc 0) nc 1))
+               (o-cedg (L/align8 (fx+ o-tcur (fxshl nr 2))))
+               (o-tedg (L/align8 (fx+ o-cedg (fxshl nc1 2))))
+               (scr-sz (L/align64 (fx+ o-tedg (fxshl nc1 2))))
+               (scr (if (fx< scr-sz (fx+ o-tedg (fxshl nc1 2))) 0 (ffi-alloc-buf scr-sz))))
+          (if (ffi-ptr-null? scr)
+            (L/ERR_LIMIT)
+            (let* ((_zs (ffi-zeroize! scr scr-sz))
+                   (co-reach (ffi-ptr-add scr o-co))
+                   (prod-rule (ffi-ptr-add scr o-pr))
+                   (q (ffi-ptr-add scr o-q))
+                   (seen (ffi-ptr-add scr o-seen))
+                   (rev-deg (ffi-ptr-add scr o-rdeg))
+                   (rev-cur (ffi-ptr-add scr o-rcur))
+                   (rls-deg (ffi-ptr-add scr o-cdeg))
+                   (rls-cur (ffi-ptr-add scr o-ccur))
+                   (tr-deg (ffi-ptr-add scr o-tdeg))
+                   (tr-cur (ffi-ptr-add scr o-tcur))
+                   (rls-edges (ffi-ptr-add scr o-cedg))
+                   (tr-edges (ffi-ptr-add scr o-tedg))
+                   (trans (ffi-ptr-add b (ffi-read-i64-fx b 72)))
+                   (tot-e (prod-count-all trans 0 ns seen rev-deg 0))
+                   (e-sz (L/align64 (fxshl (if (fx> tot-e 0) tot-e 1) 2)))
+                   (rev-src (ffi-alloc-buf e-sz)))
+              (if (ffi-ptr-null? rev-src)
+                (progn (ffi-free-buf scr scr-sz) (L/ERR_LIMIT))
+                (let* ((tot-rev (prod-prefix-sum rev-deg rev-cur 0 ns 0))
+                       (_cc (prod-count-calls calls 0 nc rls-deg tr-deg))
+                       (tot-rls (prod-prefix-sum rls-deg rls-cur 0 ns 0))
+                       (tot-tr (prod-prefix-sum tr-deg tr-cur 0 nr 0))
+                       (res (if (or (not (fx= tot-rev tot-e))
+                                    (not (fx= tot-rls nc))
+                                    (not (fx= tot-tr nc)))
+                              (L/ERR_LIMIT)
+                              (progn
+                                (ffi-zeroize! seen (fxshl ns 2))
+                                (let ((filled-e (prod-fill-all trans 0 ns seen rev-cur rev-src 0)))
+                                  (if (not (fx= filled-e tot-e))
+                                    (L/ERR_LIMIT)
+                                    (progn
+                                      (prod-fill-calls calls 0 nc rls-cur rls-edges tr-cur tr-edges)
+                                      (let* ((qt0 (prod-seed-accept b 0 ns co-reach q 0))
+                                             (_bfs (prod-bfs-loop b calls rev-deg rev-src rls-deg rls-edges
+                                                                  tr-deg tr-edges co-reach prod-rule q 0 qt0)))
+                                        (prod-verify-all prod-rule 0 nr)))))))))
+                  (ffi-free-buf rev-src e-sz)
+                  (ffi-free-buf scr scr-sz)
+                  res))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte equivalence class compression (256 -> K <= 256)
@@ -1303,6 +1566,13 @@
       acc
       (popcnt-dense-row row (fx+ wi 1) w32 (fx+ acc (i64-popcnt (ffi-read-u32 row (fxshl wi 2)))))))
 
+  ;; Verify every FOLLOW table byte is strictly boolean (0 or 1).
+  (def- check-follow-bool ((follow int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx> (ffi-read-u8 follow i) 1) nil)
+      (t (check-follow-bool follow (fx+ i 1) n))))
+
   (def- check-sdesc-loop ((g i64) (ns i64) (v i64) (w64 i64) (is-acc int) (sdesc int)
                           (sp-pool int) (sp-len i64) (dn-pool int) (dn-len i64)
                           (un-pool int) (un-len i64) (p-toff int) (is-eos int) (spec int)) -> i64 !ffi
@@ -1318,6 +1588,7 @@
              (acc-flag (if (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0)) 1 0))
              (row-bytes (L/align64 (fxshl w64 3))))
         (cond
+          ((not (fx= (fxand flags -4) 0)) (L/ERR_SYNTAX))
           ((not (fx= acc-flag (ffi-read-u8 is-acc g))) (L/ERR_SYNTAX))
           ((or (fx< mpk 0) (fx> mpk (L/BASE_PUSH_CAP))) (L/ERR_SYNTAX))
           ((or (fx< uoff 0) (fx< ulen 0) (fx> (fx+ uoff ulen) un-len)) (L/ERR_SYNTAX))
@@ -1408,6 +1679,7 @@
                        (spec (ffi-ptr-add vmem (ffi-read-i64-fx vmem (L/VH_OFF_SPECIAL)))))
                   (cond
                     ((not (check-b2c-bounds b2c k 0)) (L/ERR_SYNTAX))
+                    ((not (check-follow-bool follow 0 (fx* nr k))) (L/ERR_SYNTAX))
                     ((not (fx= (check-rule-partition r-base r-cnt 0 nr 0) ns)) (L/ERR_SYNTAX))
                     ((not (check-state-rule-map s-rule r-base r-cnt 0 ns nr)) (L/ERR_SYNTAX))
                     ((fx< (check-dpda-rules 0 nr r-base r-start r-cnt is-acc) 0) (L/ERR_SYNTAX))
