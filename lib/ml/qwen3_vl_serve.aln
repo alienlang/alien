@@ -24,6 +24,7 @@
   (import ml.cuda_sampling :as cs)
   (import ml.cuda_quant_w4_turbo :as w4t)
   (import ml.llama3_serve :as l3)
+  (import ml.ml_run_util :as mru)
   (export VlmConfig make-vlmconfig
           vlmconfig-v-depth vlmconfig-v-dim vlmconfig-v-ffn vlmconfig-v-heads vlmconfig-v-hd
           vlmconfig-v-in-ch vlmconfig-v-patch vlmconfig-v-tpatch vlmconfig-v-merge
@@ -43,9 +44,7 @@
           vlm-engine-new! vlm-engine-free! vlm-prefill-mm! vlm-decode-step! vlm-decode-eager!
           vlm-generate! vlm-teacher-force-logits! vlm-bench-decode! vlm-compute-rope-index)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Configuration
-  ;; ---------------------------------------------------------------------------
+  ;; --- Configuration ---
 
   ;; Full Qwen3-VL vision + language + MRoPE architecture configuration.
   (struct VlmConfig
@@ -53,63 +52,45 @@
     (v-in-ch i64) (v-patch i64) (v-tpatch i64) (v-merge i64)
     (v-npos i64) (v-grid-side i64) (v-out-dim i64) (v-ds-layers (list i64))
     (t-layers i64) (t-dim i64) (t-heads i64) (t-kv i64) (t-hd i64)
-    (t-ffn i64) (t-vocab i64) (t-theta f64) (t-eps f64) (t-tie bool)
-    (mrope-t i64) (mrope-h i64) (mrope-w i64)
+    (t-ffn i64) (t-vocab i64) (t-theta f64) (t-eps f64) (t-tie bool) (mrope-t i64) (mrope-h i64) (mrope-w i64)
     (img-tok i64) (vis-start i64) (vis-end i64))
 
   ;; Canonical Qwen3-VL-8B-Instruct configuration.
-  (def vlm-config-qwen3-8b () -> VlmConfig
-    (make-vlmconfig 27 1152 4304 16 72 3 16 2 2 2304 48 4096 (list 8 16 24)
+  (def vlm-config-qwen3-8b () -> VlmConfig (make-vlmconfig 27 1152 4304 16 72 3 16 2 2 2304 48 4096 (list 8 16 24)
                     36 4096 32 8 128 12288 151936 5000000.0 0.000001 nil
                     24 20 20 151655 151652 151653))
 
   ;; Compact synthetic Qwen3-VL configuration for fast GPU unit & parity tests.
   (def vlm-config-tiny ((v-depth i64) (t-layers i64)) -> VlmConfig
     (let ((ds (if (fx>= v-depth 4) (list 1 2 3) (list 0))))
-      (make-vlmconfig v-depth 128 256 4 32 3 4 2 2 16 4 256 ds
-                      t-layers 256 4 2 64 512 256 5000000.0 0.000001 nil
+      (make-vlmconfig v-depth 128 256 4 32 3 4 2 2 16 4 256 ds t-layers 256 4 2 64 512 256 5000000.0 0.000001 nil
                       12 10 10 250 248 249)))
 
   ;; Integer square root (ceiling) for positive fixnums without overflow (O(log n) binary search).
   (def- isqrt-bin ((n i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
+    (if (fx>= lo hi) lo
       (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (if (fx< (fx/ (fx- n 1) mid) mid)
-          (isqrt-bin n lo mid)
-          (isqrt-bin n (fx+ mid 1) hi)))))
+        (if (fx< (fx/ (fx- n 1) mid) mid) (isqrt-bin n lo mid) (isqrt-bin n (fx+ mid 1) hi)))))
 
   ;; Integer square root (ceiling) for positive fixnums, or 0 for non-positive input.
-  (def- isqrt ((n i64)) -> i64
-    (if (fx<= n 0) 0 (isqrt-bin n 1 1073741824)))
-
-  ;; Reads key as a fixnum i64, returning bad on BigInt overflow or default when absent/non-int.
-  (def- cfg-int ((m any) (key str) (default i64) (bad i64)) -> i64
-    (let ((v (sj/jget-int m key default)))
-      (if (fixnump v) v bad)))
+  (def- isqrt ((n i64)) -> i64 (if (fx<= n 0) 0 (isqrt-bin n 1 1073741824)))
 
   ;; Converts a JSON vec or list of integers into (list i64), clamping non-fixnums to 0.
   (def- jint-list ((xs any) (acc (list i64))) -> (list i64)
     (cond ((vecp xs) (jint-vec xs 0 (len xs) nil))
-          ((null xs) (reverse acc))
-          ((not (pairp xs)) (reverse acc))
+          ((null xs) (reverse acc)) ((not (pairp xs)) (reverse acc))
           (t (jint-list (cdr xs) (cons (if (fixnump (car xs)) (car xs) 0) acc)))))
 
   ;; Extracts fixnum integers from a flat JSON vector into (list i64).
   (def- jint-vec ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((e (at v i)))
-        (jint-vec v (fx+ i 1) n (cons (if (fixnump e) e 0) acc)))))
+    (if (fx>= i n) (reverse acc) (let ((e (at v i))) (jint-vec v (fx+ i 1) n (cons (if (fixnump e) e 0) acc)))))
 
   ;; Parses a HuggingFace Qwen3-VL config.json string into (ok . VlmConfig) or (err . msg).
   (def vlm-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
-      (if (not (eq (car dec) 'ok))
-        dec
+      (if (not (eq (car dec) 'ok)) dec
         (let ((m (cdr dec)))
-          (if (not (mapp m))
-            (cons 'err "vlm-parse-config-json: root must be a JSON object")
+          (if (not (mapp m)) (cons 'err "vlm-parse-config-json: root must be a JSON object")
             (let ((vc (map-get-or m "vision_config" nil))
                   (tc (map-get-or m "text_config" nil)))
               (if (or (not (mapp vc)) (not (mapp tc)))
@@ -118,37 +99,27 @@
 
   ;; Extracts validated VlmConfig fields from parsed root, vision_config, and text_config maps.
   (def- parse-vlm-maps ((m any) (vc any) (tc any)) -> (pair sym any)
-    (let* ((vd (cfg-int vc "depth" 0 -1))
-           (vdim (cfg-int vc "hidden_size" 0 -1))
-           (vffn (cfg-int vc "intermediate_size" 0 -1))
-           (vh (cfg-int vc "num_heads" 0 -1))
+    (let* ((vd (mru/cfg-int vc "depth" 0 -1))
+           (vdim (mru/cfg-int vc "hidden_size" 0 -1)) (vffn (mru/cfg-int vc "intermediate_size" 0 -1))
+           (vh (mru/cfg-int vc "num_heads" 0 -1))
            (vhd (if (and (fx> vh 0) (fx> vdim 0) (fx= (fxmod vdim vh) 0)) (fx/ vdim vh) 0))
-           (vch (cfg-int vc "in_channels" 3 -1))
-           (vp (cfg-int vc "patch_size" 16 -1))
-           (vtp (cfg-int vc "temporal_patch_size" 2 -1))
-           (vm (cfg-int vc "spatial_merge_size" 2 -1))
-           (vnpos (cfg-int vc "num_position_embeddings" 2304 -1))
+           (vch (mru/cfg-int vc "in_channels" 3 -1)) (vp (mru/cfg-int vc "patch_size" 16 -1))
+           (vtp (mru/cfg-int vc "temporal_patch_size" 2 -1)) (vm (mru/cfg-int vc "spatial_merge_size" 2 -1))
+           (vnpos (mru/cfg-int vc "num_position_embeddings" 2304 -1))
            (vgs (if (and (fx>= vnpos 1) (fx<= vnpos 1048576)) (isqrt vnpos) 0))
-           (vout (cfg-int vc "out_hidden_size" 0 -1))
+           (vout (mru/cfg-int vc "out_hidden_size" 0 -1))
            (vds (jint-list (map-get-or vc "deepstack_visual_indexes" nil) nil))
-           (tl (cfg-int tc "num_hidden_layers" 0 -1))
-           (tdim (cfg-int tc "hidden_size" 0 -1))
-           (th (cfg-int tc "num_attention_heads" 0 -1))
-           (tkv (cfg-int tc "num_key_value_heads" th -1))
-           (thd (cfg-int tc "head_dim" (if (and (fx> th 0) (fx> tdim 0)) (fx/ tdim th) 128) -1))
-           (tffn (cfg-int tc "intermediate_size" 0 -1))
-           (tvoc (cfg-int tc "vocab_size" 0 -1))
-           (tth (sj/jget-f64 tc "rope_theta" 5000000.0))
-           (teps (sj/jget-f64 tc "rms_norm_eps" 0.000001))
-           (ttie (sj/jget-bool m "tie_word_embeddings" nil))
-           (rs (map-get-or tc "rope_scaling" nil))
+           (tl (mru/cfg-int tc "num_hidden_layers" 0 -1)) (tdim (mru/cfg-int tc "hidden_size" 0 -1))
+           (th (mru/cfg-int tc "num_attention_heads" 0 -1)) (tkv (mru/cfg-int tc "num_key_value_heads" th -1))
+           (thd (mru/cfg-int tc "head_dim" (if (and (fx> th 0) (fx> tdim 0)) (fx/ tdim th) 128) -1))
+           (tffn (mru/cfg-int tc "intermediate_size" 0 -1)) (tvoc (mru/cfg-int tc "vocab_size" 0 -1))
+           (tth (sj/jget-f64 tc "rope_theta" 5000000.0)) (teps (sj/jget-f64 tc "rms_norm_eps" 0.000001))
+           (ttie (sj/jget-bool m "tie_word_embeddings" nil)) (rs (map-get-or tc "rope_scaling" nil))
            (msec (if (mapp rs) (jint-list (map-get-or rs "mrope_section" nil) nil) nil))
-           (mt (if (fx>= (length msec) 3) (nth 0 msec) 24))
-           (mh (if (fx>= (length msec) 3) (nth 1 msec) 20))
-           (mw (if (fx>= (length msec) 3) (nth 2 msec) 20))
-           (itok (cfg-int m "image_token_id" 151655 -1))
-           (vst (cfg-int m "vision_start_token_id" 151652 -1))
-           (vend (cfg-int m "vision_end_token_id" 151653 -1)))
+           (mt (if (fx>= (length msec) 3) (nth 0 msec) 24)) (mh (if (fx>= (length msec) 3) (nth 1 msec) 20))
+           (mw (if (fx>= (length msec) 3) (nth 2 msec) 20)) (itok (mru/cfg-int m "image_token_id" 151655 -1))
+           (vst (mru/cfg-int m "vision_start_token_id" 151652 -1))
+           (vend (mru/cfg-int m "vision_end_token_id" 151653 -1)))
       (if (or (fx< vd 1) (fx> vd 1024) (fx< vdim 1) (fx> vdim 65536) (fx< vffn 1) (fx> vffn 1048576)
               (fx< vh 1) (fx> vh 1024) (fx< vhd 4) (fx< vch 1) (fx> vch 64)
               (fx< vp 1) (fx> vp 256) (fx< vtp 1) (fx> vtp 64) (fx< vm 1) (fx> vm 64)
@@ -161,72 +132,10 @@
         (cons 'ok (make-vlmconfig vd vdim vffn vh vhd vch vp vtp vm vnpos vgs vout vds
                                   tl tdim th tkv thd tffn tvoc tth teps ttie mt mh mw itok vst vend)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Small Helpers
-  ;; ---------------------------------------------------------------------------
+  ;; --- Small Helpers ---
 
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts each element to a string.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
-  ;; Unwraps an (ok . v) result or raises with context.
-  (def- ok! ((what str) (r (pair sym any))) -> any
-    (if (eq (car r) 'ok) (cdr r) (error (cat "qwen3_vl_serve: " what ": " (str (cdr r))))))
-
-  ;; Repeats integer v n times.
-  (def- rep ((v i64) (n i64)) -> (list i64)
-    (_cu/rep-go v n nil))
-
-  ;; Builds a list of n nils.
-  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
-
-  ;; Allocates and zero-fills a device slot.
-  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (l3/l3-alloc! sess dt n)))
-      (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
-      h))
-
-  ;; Fills a mutable i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Uploads an i32 list into a fresh device slot.
-  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
-    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
-
-  ;; Overwrites an existing i32 slot in place (keeps device address stable for CUDA Graphs).
-  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
-    (let ((src (upload-i32! sess xs)))
-      (l3/l3-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
-      (l3/l3-call! sess (cat "FREE " (str src)))
-      t))
-
-  ;; Decodes one byte from two hex chars at offset o.
-  (def- hexbyte ((h str) (o i64)) -> i64
-    (fx+ (fx* 16 (_cu/hexdig (byte h o))) (_cu/hexdig (byte h (fx+ o 1)))))
-
-  ;; Decodes n little-endian i32s from lowercase hex.
-  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((o (fx* i 8))
-             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
-                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
-        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
-
-  ;; Reads n i32 values via DOWNLOAD_INLINE fast path.
-  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
-    (let* ((p (l3/l3-call! sess (cat "DOWNLOAD_INLINE " (str h))))
-           (parts (s/split-ws p)))
-      (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
-        (hex-i32s (nth 2 parts) 0 n nil)
-        (_cu/i32-list (ok! "download i32" (rt/rt-download-i32 sess h)) 0 n nil))))
+  ;; Unwraps an (ok . v) result or raises with qwen3_vl_serve context.
+  (def- ok! ((what str) (r (pair sym any))) -> any (mru/must "qwen3_vl_serve: " what r))
 
   ;; Text projection width helpers.
   (def- q-width ((c VlmConfig)) -> i64 (fx* (vlmconfig-t-heads c) (vlmconfig-t-hd c)))
@@ -246,25 +155,19 @@
     (fx* (vlmconfig-v-dim c) (fx* (vlmconfig-v-merge c) (vlmconfig-v-merge c))))
 
   ;; Smallest supported flash attention head dim in {32, 64, 80, 128} that fits d.
-  (def- fa-pad-dim ((d i64)) -> i64
-    (cond ((fx<= d 32) 32) ((fx<= d 64) 64) ((fx<= d 80) 80) (t 128)))
+  (def- fa-pad-dim ((d i64)) -> i64 (cond ((fx<= d 32) 32) ((fx<= d 64) 64) ((fx<= d 80) 80) (t 128)))
 
   ;; Language model layer tensor name helper.
-  (def- lm-name ((l i64) (suffix str)) -> str
-    (cat "model.language_model.layers." (str l) "." suffix))
+  (def- lm-name ((l i64) (suffix str)) -> str (cat "model.language_model.layers." (str l) "." suffix))
 
   ;; Vision block tensor name helper.
-  (def- vit-name ((l i64) (suffix str)) -> str
-    (cat "model.visual.blocks." (str l) "." suffix))
+  (def- vit-name ((l i64) (suffix str)) -> str (cat "model.visual.blocks." (str l) "." suffix))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Synthetic Checkpoints (for unit & parity tests)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Synthetic Checkpoints (for unit & parity tests) ---
 
   ;; Appends ViT block parameter specs for blocks l..depth-1 (reversed).
   (def- vit-block-specs ((c VlmConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (vlmconfig-v-depth c))
-      acc
+    (if (fx>= l (vlmconfig-v-depth c)) acc
       (let* ((d (vlmconfig-v-dim c)) (f (vlmconfig-v-ffn c)) (d3 (fx* 3 d))
              (ps (list (list (vit-name l "mlp.linear_fc2.bias") (list d) 0.0 0.01)
                        (list (vit-name l "mlp.linear_fc2.weight") (list d f) 0.0 0.02)
@@ -291,16 +194,14 @@
 
   ;; Appends deepstack merger specs for indices k..n-1.
   (def- ds-merger-specs ((c VlmConfig) (k i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= k n)
-      acc
+    (if (fx>= k n) acc
       (let ((pfx (cat "model.visual.deepstack_merger_list." (str k))))
         (ds-merger-specs c (fx+ k 1) n
                          (append (merger-specs pfx (merged-dim c) (merged-dim c) (vlmconfig-v-out-dim c)) acc)))))
 
   ;; Appends LLM layer parameter specs for layers l..t-layers-1 (reversed).
   (def- lm-layer-specs ((c VlmConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (vlmconfig-t-layers c))
-      acc
+    (if (fx>= l (vlmconfig-t-layers c)) acc
       (let* ((d (vlmconfig-t-dim c)) (hd (vlmconfig-t-hd c)) (qw (q-width c)) (kvw (kv-width c)) (f (vlmconfig-t-ffn c))
              (ps (list (list (lm-name l "mlp.down_proj.weight") (list d f) 0.0 0.02)
                        (list (lm-name l "mlp.up_proj.weight") (list f d) 0.0 0.02)
@@ -315,47 +216,27 @@
                        (list (lm-name l "input_layernorm.weight") (list d) 1.0 0.05))))
         (lm-layer-specs c (fx+ l 1) (append ps acc)))))
 
-  ;; Generates deterministic Philox bf16 tensors and writes them into safetensors writer wid.
-  (def- gen-specs ((sess rt/RtSession) (wid i64) (ps (list any)) (seed i64) (idx i64)) -> bool (!io !net !try)
-    (if (null ps)
-      t
-      (let* ((p (car ps)) (h (l3/l3-alloc! sess "bf16" (_cu/prod (nth 1 p)))))
-        (l3/l3-call! sess (j (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
-        (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
-        (gen-specs sess wid (cdr ps) seed (fx+ idx 1)))))
-
   ;; Writes a synthetic HF-layout Qwen3-VL checkpoint to path: (ok . bytes).
   (def vlm-make-random-checkpoint! ((sess rt/RtSession) (c VlmConfig) (path str) (seed i64))
     -> (pair sym any) (!io !net !try)
-    (let ((b (st/st-save-begin! sess path)))
-      (if (eq (car b) 'err)
-        b
-        (let* ((wid (cdr b))
-               (vd (vlmconfig-v-dim c)) (md (merged-dim c)) (od (vlmconfig-v-out-dim c))
-               (p-shape (list vd (vlmconfig-v-in-ch c) (vlmconfig-v-tpatch c) (vlmconfig-v-patch c) (vlmconfig-v-patch c)))
-               (vhead (list (list "model.visual.patch_embed.proj.weight" p-shape 0.0 0.02)
-                            (list "model.visual.patch_embed.proj.bias" (list vd) 0.0 0.01)
-                            (list "model.visual.pos_embed.weight" (list (vlmconfig-v-npos c) vd) 0.0 0.02)))
-               (vblks (reverse (vit-block-specs c 0 nil)))
-               (vmrg (reverse (merger-specs "model.visual.merger" vd md od)))
-               (vds (reverse (ds-merger-specs c 0 (length (vlmconfig-v-ds-layers c)) nil)))
-               (lhead (list (list "model.language_model.embed_tokens.weight" (list (vlmconfig-t-vocab c) (vlmconfig-t-dim c)) 0.0 0.02)))
-               (llays (reverse (lm-layer-specs c 0 nil)))
-               (ltail (list (list "model.language_model.norm.weight" (list (vlmconfig-t-dim c)) 1.0 0.05)
-                            (list "lm_head.weight" (list (vlmconfig-t-vocab c) (vlmconfig-t-dim c)) 0.0 0.02)))
-               (all (append vhead (append vblks (append vmrg (append vds (append lhead (append llays ltail)))))))
-               (_e (rt/rt-epoch-push sess))
-               (r (xa-try (lambda ()
-                            (gen-specs sess wid all seed 0)
-                            (ok! "save commit" (st/st-save-commit! sess wid)))))
-               (_p (rt/rt-epoch-pop sess nil)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
+    (let* ((vd (vlmconfig-v-dim c)) (md (merged-dim c)) (od (vlmconfig-v-out-dim c))
+           (p-shape (list vd (vlmconfig-v-in-ch c) (vlmconfig-v-tpatch c) (vlmconfig-v-patch c) (vlmconfig-v-patch c)))
+           (vhead (list (list "model.visual.patch_embed.proj.weight" p-shape 0.0 0.02)
+                        (list "model.visual.patch_embed.proj.bias" (list vd) 0.0 0.01)
+                        (list "model.visual.pos_embed.weight" (list (vlmconfig-v-npos c) vd) 0.0 0.02)))
+           (vblks (reverse (vit-block-specs c 0 nil)))
+           (vmrg (reverse (merger-specs "model.visual.merger" vd md od)))
+           (vds (reverse (ds-merger-specs c 0 (length (vlmconfig-v-ds-layers c)) nil)))
+           (lhead (list (list "model.language_model.embed_tokens.weight" (list (vlmconfig-t-vocab c) (vlmconfig-t-dim c)) 0.0 0.02)))
+           (llays (reverse (lm-layer-specs c 0 nil)))
+           (ltail (list (list "model.language_model.norm.weight" (list (vlmconfig-t-dim c)) 1.0 0.05)
+                        (list "lm_head.weight" (list (vlmconfig-t-vocab c) (vlmconfig-t-dim c)) 0.0 0.02)))
+           (all (append vhead (append vblks (append vmrg (append vds (append lhead (append llays ltail))))))))
+      (mru/with-save-epoch! sess path
+        (lambda (wid) (mru/gen-params! sess "qwen3_vl_serve: " wid all seed 0)
+          (ok! "save commit" (st/st-save-commit! sess wid))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Model Structures & Loading
-  ;; ---------------------------------------------------------------------------
+  ;; --- Model Structures & Loading ---
 
   ;; Device handles for one BF16 ViT transformer block.
   (struct VlmVitBlock
@@ -368,47 +249,21 @@
 
   ;; Device handles for one W4A16 Qwen3-VL text decoder layer.
   (struct VlmLmLayer
-    (attn-norm i64) (ffn-norm i64) (q-norm i64) (k-norm i64)
-    (qkv-p i64) (qkv-s i64) (o-p i64) (o-s i64)
+    (attn-norm i64) (ffn-norm i64) (q-norm i64) (k-norm i64) (qkv-p i64) (qkv-s i64) (o-p i64) (o-s i64)
     (gu-p i64) (gu-s i64) (down-p i64) (down-s i64))
 
   ;; Loaded Qwen3-VL model: BF16 ViT + DeepStack mergers + W4A16 36-layer Qwen3 LLM.
   (struct VlmModel
-    (cfg VlmConfig)
-    (patch-w i64) (patch-b i64) (pos-embed i64)
-    (vit-blocks (list VlmVitBlock))
-    (merger VlmMerger)
-    (ds-mergers (list VlmMerger))
-    (embed i64) (final-norm i64)
-    (lm-mode sym) (lm-head i64) (lm-p i64) (lm-s i64)
-    (lm-layers (list VlmLmLayer))
-    (handles (list i64))
-    (load-ms f64)
-    (weight-bytes i64)
-    (vit-bytes i64))
-
-  ;; Allocates W4T storage for an [n, k] projection: (packed . scales).
-  (def- alloc-w4! ((sess rt/RtSession) (n i64) (k i64)) -> (pair i64 i64) (!io !net !try)
-    (cons (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel n k))
-          (l3/l3-alloc! sess "f32" (fx* n (fx/ k 128)))))
-
-  ;; Loads and W4-quantizes one fused dense projection.
-  (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (names (list str))) -> (pair i64 i64) (!io !net !try)
-    (let ((ps (alloc-w4! sess n k)))
-      (ok! (cat "quantize " (car names)) (st/st-load-quant-w4! sess fid (car ps) (cdr ps) 0 128 names))
-      ps))
-
-  ;; Bytes of one W4T packed [n, k] matrix plus f32 group-128 scales.
-  (def- w4-bytes ((n i64) (k i64)) -> i64
-    (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
+    (cfg VlmConfig) (patch-w i64) (patch-b i64) (pos-embed i64) (vit-blocks (list VlmVitBlock)) (merger VlmMerger)
+    (ds-mergers (list VlmMerger)) (embed i64) (final-norm i64) (lm-mode sym) (lm-head i64) (lm-p i64) (lm-s i64)
+    (lm-layers (list VlmLmLayer)) (handles (list i64)) (load-ms f64) (weight-bytes i64) (vit-bytes i64))
 
   ;; Loads one BF16 tensor by name.
   (def- load-bf16! ((sess rt/RtSession) (fid i64) (name str)) -> i64 (!io !net !try)
     (ok! name (st/st-load! sess fid name "bf16")))
 
   ;; Loads one ViT transformer block in BF16.
-  (def- load-vit-block! ((sess rt/RtSession) (fid i64) (l i64)) -> VlmVitBlock (!io !net !try)
-    (make-vlmvitblock
+  (def- load-vit-block! ((sess rt/RtSession) (fid i64) (l i64)) -> VlmVitBlock (!io !net !try) (make-vlmvitblock
       (load-bf16! sess fid (vit-name l "norm1.weight")) (load-bf16! sess fid (vit-name l "norm1.bias"))
       (load-bf16! sess fid (vit-name l "attn.qkv.weight")) (load-bf16! sess fid (vit-name l "attn.qkv.bias"))
       (load-bf16! sess fid (vit-name l "attn.proj.weight")) (load-bf16! sess fid (vit-name l "attn.proj.bias"))
@@ -423,8 +278,7 @@
 
   ;; Loads one patch merger (main or deepstack) in BF16.
   (def- load-merger! ((sess rt/RtSession) (fid i64) (pfx str) (post bool)) -> VlmMerger (!io !net !try)
-    (make-vlmmerger
-      (load-bf16! sess fid (cat pfx ".norm.weight")) (load-bf16! sess fid (cat pfx ".norm.bias"))
+    (make-vlmmerger (load-bf16! sess fid (cat pfx ".norm.weight")) (load-bf16! sess fid (cat pfx ".norm.bias"))
       (load-bf16! sess fid (cat pfx ".linear_fc1.weight")) (load-bf16! sess fid (cat pfx ".linear_fc1.bias"))
       (load-bf16! sess fid (cat pfx ".linear_fc2.weight")) (load-bf16! sess fid (cat pfx ".linear_fc2.bias"))
       post))
@@ -432,8 +286,7 @@
   ;; Loads deepstack mergers k..n-1.
   (def- load-ds-mergers ((sess rt/RtSession) (fid i64) (k i64) (n i64) (acc (list VlmMerger)))
     -> (list VlmMerger) (!io !net !try)
-    (if (fx>= k n)
-      (reverse acc)
+    (if (fx>= k n) (reverse acc)
       (load-ds-mergers sess fid (fx+ k 1) n
                        (cons (load-merger! sess fid (cat "model.visual.deepstack_merger_list." (str k)) t) acc))))
 
@@ -444,25 +297,23 @@
            (fn (load-bf16! sess fid (lm-name l "post_attention_layernorm.weight")))
            (qn (load-bf16! sess fid (lm-name l "self_attn.q_norm.weight")))
            (kn (load-bf16! sess fid (lm-name l "self_attn.k_norm.weight")))
-           (qkv (load-w4! sess fid (qkv-width c) d
+           (qkv (mru/load-w4! sess "qwen3_vl_serve: " fid (qkv-width c) d
                           (list (lm-name l "self_attn.q_proj.weight") (lm-name l "self_attn.k_proj.weight")
                                 (lm-name l "self_attn.v_proj.weight"))))
-           (o (load-w4! sess fid d (q-width c) (list (lm-name l "self_attn.o_proj.weight"))))
-           (gu (load-w4! sess fid (fx* 2 f) d (list (lm-name l "mlp.gate_proj.weight") (lm-name l "mlp.up_proj.weight"))))
-           (dn (load-w4! sess fid d f (list (lm-name l "mlp.down_proj.weight")))))
+           (o (mru/load-w4! sess "qwen3_vl_serve: " fid d (q-width c) (list (lm-name l "self_attn.o_proj.weight"))))
+           (gu (mru/load-w4! sess "qwen3_vl_serve: " fid (fx* 2 f) d (list (lm-name l "mlp.gate_proj.weight") (lm-name l "mlp.up_proj.weight"))))
+           (dn (mru/load-w4! sess "qwen3_vl_serve: " fid d f (list (lm-name l "mlp.down_proj.weight")))))
       (make-vlmlmlayer an fn qn kn (car qkv) (cdr qkv) (car o) (cdr o) (car gu) (cdr gu) (car dn) (cdr dn))))
 
   ;; Loads LLM decoder layers l..nl-1.
   (def- load-lm-layers ((sess rt/RtSession) (fid i64) (c VlmConfig) (l i64) (acc (list VlmLmLayer)))
     -> (list VlmLmLayer) (!io !net !try)
-    (if (fx>= l (vlmconfig-t-layers c))
-      (reverse acc)
+    (if (fx>= l (vlmconfig-t-layers c)) (reverse acc)
       (load-lm-layers sess fid c (fx+ l 1) (cons (load-lm-layer! sess fid c l) acc))))
 
   ;; Collects device handles from ViT blocks.
   (def- vit-handles ((bs (list VlmVitBlock)) (acc (list i64))) -> (list i64)
-    (if (null bs)
-      acc
+    (if (null bs) acc
       (let ((x (car bs)))
         (vit-handles (cdr bs)
                      (append (list (vlmvitblock-n1w x) (vlmvitblock-n1b x) (vlmvitblock-qkvw x) (vlmvitblock-qkvb x)
@@ -480,8 +331,7 @@
 
   ;; Collects device handles from LLM layers.
   (def- lm-handles ((ls (list VlmLmLayer)) (acc (list i64))) -> (list i64)
-    (if (null ls)
-      acc
+    (if (null ls) acc
       (let ((x (car ls)))
         (lm-handles (cdr ls)
                     (append (list (vlmlmlayer-attn-norm x) (vlmlmlayer-ffn-norm x) (vlmlmlayer-q-norm x)
@@ -500,16 +350,11 @@
            (vit-b (fx+ v-emb (fx+ (fx* (vlmconfig-v-depth c) v-blk)
                                   (fx+ v-mrg (fx* (length (vlmconfig-v-ds-layers c)) v-ds)))))
            (td (vlmconfig-t-dim c)) (thd (vlmconfig-t-hd c)) (tf (vlmconfig-t-ffn c)) (tv (vlmconfig-t-vocab c))
-           (l-attn (fx+ (fx* 4 (fx+ td thd)) (fx+ (w4-bytes (qkv-width c) td) (w4-bytes td (q-width c)))))
-           (l-ffn (fx+ (w4-bytes (fx* 2 tf) td) (w4-bytes td tf)))
-           (emb-b (fx* 2 (fx* tv td)))
-           (lm-b (cond ((eq lm-mode 'w4) (w4-bytes tv td)) ((vlmconfig-t-tie c) 0) (t emb-b)))
+           (l-attn (fx+ (fx* 4 (fx+ td thd)) (fx+ (mru/w4-bytes (qkv-width c) td) (mru/w4-bytes td (q-width c)))))
+           (l-ffn (fx+ (mru/w4-bytes (fx* 2 tf) td) (mru/w4-bytes td tf))) (emb-b (fx* 2 (fx* tv td)))
+           (lm-b (cond ((eq lm-mode 'w4) (mru/w4-bytes tv td)) ((vlmconfig-t-tie c) 0) (t emb-b)))
            (tot (fx+ vit-b (fx+ (fx* (vlmconfig-t-layers c) (fx+ l-attn l-ffn)) (fx+ emb-b (fx+ (fx* 2 td) lm-b))))))
       (cons tot vit-b)))
-
-  ;; Opens a single .safetensors file or a multi-shard .index.json.
-  (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
-    (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path)))
 
   ;; Loads all vision + language model weights inside an open epoch.
   (def- load-body ((sess rt/RtSession) (c VlmConfig) (fid i64) (lm-mode sym)) -> (pair sym any) (!io !net !try)
@@ -527,15 +372,14 @@
                               (fnorm (load-bf16! sess fid "model.language_model.norm.weight"))
                               (lm-nm (if (vlmconfig-t-tie c) "model.language_model.embed_tokens.weight" "lm_head.weight"))
                               (lmh (cond ((eq lm-mode 'w4) 0)
-                                         ((vlmconfig-t-tie c) emb)
-                                         (t (load-bf16! sess fid lm-nm))))
+                                         ((vlmconfig-t-tie c) emb) (t (load-bf16! sess fid lm-nm))))
                               (lmq (if (eq lm-mode 'w4)
-                                     (load-w4! sess fid (vlmconfig-t-vocab c) (vlmconfig-t-dim c) (list lm-nm))
+                                     (mru/load-w4! sess "qwen3_vl_serve: " fid (vlmconfig-t-vocab c) (vlmconfig-t-dim c)
+                                                   (list lm-nm))
                                      (cons 0 0)))
                               (_s (l3/l3-call! sess "SYNC"))
                               (lm-hs (cond ((eq lm-mode 'w4) (list (car lmq) (cdr lmq)))
-                                           ((vlmconfig-t-tie c) nil)
-                                           (t (list lmh))))
+                                           ((vlmconfig-t-tie c) nil) (t (list lmh))))
                               (hs (append (list pw pb pe emb fnorm)
                                           (append lm-hs (append (vit-handles vblks nil)
                                                                 (append (merger-handles mrg)
@@ -548,46 +392,25 @@
 
   ;; Loads a HF Qwen3-VL checkpoint (single file or .index.json): (ok . VlmModel).
   (def vlm-load! ((sess rt/RtSession) (c VlmConfig) (path str) (lm-mode sym)) -> (pair sym any) (!io !net !try)
-    (let ((o (open-ckpt! sess path)))
-      (if (eq (car o) 'err)
-        o
-        (let* ((fid (car (cdr o)))
-               (_e (rt/rt-epoch-push sess))
-               (r (load-body sess c fid lm-mode))
-               (_c (st/st-close! sess fid)))
-          (if (eq (car r) 'ok)
-            (let ((p (rt/rt-epoch-pop sess (vlmmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
-            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+    (mru/load-ckpt-common! sess path (lambda (fid) (load-body sess c fid lm-mode))
+                           (lambda (m) (vlmmodel-handles m))))
 
   ;; Loads a HF Qwen3-VL checkpoint directory (config.json + safetensors): (ok . VlmModel).
   (def vlm-load-dir! ((sess rt/RtSession) (dir str) (lm-mode sym)) -> (pair sym any) (!io !fs-ro !net !try)
-    (let* ((cfg-p (sh/path-join dir "config.json"))
-           (idx-p (sh/path-join dir "model.safetensors.index.json"))
-           (one-p (sh/path-join dir "model.safetensors"))
-           (ckpt (cond ((sh/file-p idx-p) idx-p) ((sh/file-p one-p) one-p) (t ""))))
-      (cond
-        ((not (sh/file-p cfg-p)) (cons 'err (cat "vlm-load-dir!: missing " cfg-p)))
-        ((fx= (len ckpt) 0) (cons 'err (cat "vlm-load-dir!: missing safetensors in " dir)))
-        (t
-         (let ((raw (xa-try (lambda () (read-file cfg-p)))))
-           (if (not (eq (at raw 0) 'ok))
-             (cons 'err (cat "vlm-load-dir!: failed to read " cfg-p))
-             (let ((parsed (vlm-parse-config-json (at raw 1))))
-               (if (eq (car parsed) 'err) parsed (vlm-load! sess (cdr parsed) ckpt lm-mode)))))))))
+    (mru/load-dir-common! "vlm-load-dir!" dir (lambda (raw) (vlm-parse-config-json raw))
+                          (lambda (cfg ckpt) (vlm-load! sess cfg ckpt lm-mode))))
 
   ;; Wave 6: loads only the BF16 vision tower (patch embed, pos embed, blocks, final and DeepStack mergers) from an
   ;; open safetensors fid into a VlmModel whose LLM fields are empty (for engines that bring their own decoder, e.g.
   ;; the Qwen3-VL-MoE TP x EP engine). Runs inside the caller's epoch and raises on failure; weight-bytes = vit-bytes.
   (def vlm-load-vit-fid! ((sess rt/RtSession) (c VlmConfig) (fid i64)) -> VlmModel (!io !net !try)
     (let* ((t0 (sys-time-ns))
-           (_p (l3/l3-call! sess "VLM_PREPARE"))
-           (pw (load-bf16! sess fid "model.visual.patch_embed.proj.weight"))
+           (_p (l3/l3-call! sess "VLM_PREPARE")) (pw (load-bf16! sess fid "model.visual.patch_embed.proj.weight"))
            (pb (load-bf16! sess fid "model.visual.patch_embed.proj.bias"))
            (pe (load-bf16! sess fid "model.visual.pos_embed.weight"))
            (vblks (load-vit-blocks sess fid 0 (vlmconfig-v-depth c) nil))
            (mrg (load-merger! sess fid "model.visual.merger" nil))
-           (dsm (load-ds-mergers sess fid 0 (length (vlmconfig-v-ds-layers c)) nil))
-           (_s (l3/l3-call! sess "SYNC"))
+           (dsm (load-ds-mergers sess fid 0 (length (vlmconfig-v-ds-layers c)) nil)) (_s (l3/l3-call! sess "SYNC"))
            (hs (append (list pw pb pe) (append (vit-handles vblks nil) (append (merger-handles mrg) (mergers-handles dsm nil)))))
            (vb (cdr (vlm-byte-stats c 'w4))))
       (make-vlmmodel c pw pb pe vblks mrg dsm 0 0 'none 0 0 0 nil hs (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) vb vb)))
@@ -596,21 +419,15 @@
   (def vlm-model-free! ((sess rt/RtSession) (m VlmModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (vlmmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Vision Encoder Plan (27-Layer ViT + DeepStack + Optional CUDA Graph)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Vision Encoder Plan (27-Layer ViT + DeepStack + Optional CUDA Graph) ---
 
   ;; Preallocated per-resolution Vision Encoder workspace and optional captured CUDA Graph.
   (struct VlmVitPlan
-    (model VlmModel)
-    (height i64) (width i64) (grid-h i64) (grid-w i64) (n-patches i64) (n-vis i64) (d-pad i64)
+    (model VlmModel) (height i64) (width i64) (grid-h i64) (grid-w i64) (n-patches i64) (n-vis i64) (d-pad i64)
     (rgb-in i64) (patches i64) (v-cos i64) (v-sin i64)
     (x i64) (xn i64) (qkv i64) (q-pad i64) (k-pad i64) (v-pad i64) (o-pad i64) (lse i64)
-    (attn i64) (proj i64) (mlp-h i64) (m-norm i64) (m-h i64)
-    (vis-out i64) (ds-outs (list i64))
-    (vit-ws i64)
-    (gid i64) (rgb-gid i64)
-    (handles (list i64)))
+    (attn i64) (proj i64) (mlp-h i64) (m-norm i64) (m-h i64) (vis-out i64) (ds-outs (list i64)) (vit-ws i64)
+    (gid i64) (rgb-gid i64) (handles (list i64)))
 
   ;; Runs one patch merger (final pre-shuffle or deepstack post-shuffle) into dst [n_vis, out_dim].
   (def- run-merger! ((sess rt/RtSession) (c VlmConfig) (mg VlmMerger) (src i64) (mn i64) (mh i64) (dst i64)
@@ -620,21 +437,20 @@
                    src
                    (progn
                      (if (vlmmerger-postshuffle mg)
-                       (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" src 0 0 (vlmmerger-nw mg) (vlmmerger-nb mg)
+                       (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" src 0 0 (vlmmerger-nw mg) (vlmmerger-nb mg)
                                                   0 mn n-vis md 0.000001)))
-                       (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" src 0 0 (vlmmerger-nw mg) (vlmmerger-nb mg)
+                       (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" src 0 0 (vlmmerger-nw mg) (vlmmerger-nb mg)
                                                   0 mn (fx* n-vis (fx* (vlmconfig-v-merge c) (vlmconfig-v-merge c)))
                                                   (vlmconfig-v-dim c) 0.000001))))
                      mn))))
-      (l3/l3-call! sess (j (list "LT_GEMM" "bias" in-h (vlmmerger-fc1w mg) mh n-vis md md 0 1 (vlmmerger-fc1b mg) 0)))
-      (l3/l3-call! sess (j (list "XFORM_BIAS_ACT" mh 0 0 mh n-vis md 1)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "bias" mh (vlmmerger-fc2w mg) dst n-vis od md 0 1 (vlmmerger-fc2b mg) 0)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "bias" in-h (vlmmerger-fc1w mg) mh n-vis md md 0 1 (vlmmerger-fc1b mg) 0)))
+      (l3/l3-call! sess (mru/j (list "XFORM_BIAS_ACT" mh 0 0 mh n-vis md 1)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "bias" mh (vlmmerger-fc2w mg) dst n-vis od md 0 1 (vlmmerger-fc2b mg) 0)))
       t))
 
   ;; Emits all ViT transformer blocks l..depth-1 plus DeepStack and final patch mergers.
   (def- vit-blocks-ops! ((sess rt/RtSession) (p VlmVitPlan) (bs (list VlmVitBlock)) (l i64)) -> bool (!io !net !try)
-    (if (null bs)
-      t
+    (if (null bs) t
       (let* ((md (vlmvitplan-model p)) (c (vlmmodel-cfg md)) (b (car bs))
              (np (vlmvitplan-n-patches p)) (nv (vlmvitplan-n-vis p))
              (vd (vlmconfig-v-dim c)) (vf (vlmconfig-v-ffn c))
@@ -642,47 +458,46 @@
              (sc (f64/ 1.0 (f64sqrt (f64 vhd))))
              (x (vlmvitplan-x p)) (xn (vlmvitplan-xn p)) (qkv (vlmvitplan-qkv p))
              (proj (vlmvitplan-proj p)) (mlph (vlmvitplan-mlp-h p))
-             (ds-i (_cu/list-index (vlmconfig-v-ds-layers c) l 0))
-             (is-last (null (cdr bs))))
+             (ds-i (_cu/list-index (vlmconfig-v-ds-layers c) l 0)) (is-last (null (cdr bs))))
         (if (fx= l 0)
-          (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x 0 0 (vlmvitblock-n1w b) (vlmvitblock-n1b b)
+          (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" x 0 0 (vlmvitblock-n1w b) (vlmvitblock-n1b b)
                                      0 xn np vd 0.000001)))
           nil)
-        (l3/l3-call! sess (j (list "VIT_GEMM" xn (vlmvitblock-qkvw b) qkv (vlmvitblock-qkvb b) 0 (vlmvitplan-vit-ws p)
+        (l3/l3-call! sess (mru/j (list "VIT_GEMM" xn (vlmvitblock-qkvw b) qkv (vlmvitblock-qkvb b) 0 (vlmvitplan-vit-ws p)
                                    np (fx* 3 vd) vd 0 1 "bias")))
-        (l3/l3-call! sess (j (list "VLM_VIT_QKV_ROPE_PAD_BF16" qkv (vlmvitplan-v-cos p) (vlmvitplan-v-sin p)
+        (l3/l3-call! sess (mru/j (list "VLM_VIT_QKV_ROPE_PAD_BF16" qkv (vlmvitplan-v-cos p) (vlmvitplan-v-sin p)
                                    (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p) np vh vhd dp)))
         (cond
           ((and (fx= dp 80) (fx= vhd 72))
-           (l3/l3-call! sess (j (list "VLM_FLASH_FWD_D80" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
+           (l3/l3-call! sess (mru/j (list "VLM_FLASH_FWD_D80" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
                                       (vlmvitplan-attn p) (vlmvitplan-lse p) 0 1 vh vh np np sc 0 "tok72"))))
           ((fx= dp 80)
            (progn
-             (l3/l3-call! sess (j (list "VLM_FLASH_FWD_D80" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
+             (l3/l3-call! sess (mru/j (list "VLM_FLASH_FWD_D80" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
                                         (vlmvitplan-o-pad p) (vlmvitplan-lse p) 0 1 vh vh np np sc 0)))
-             (l3/l3-call! sess (j (list "VLM_VIT_ATTN_UNPAD_BF16" (vlmvitplan-o-pad p) (vlmvitplan-attn p) np vh vhd dp)))))
+             (l3/l3-call! sess (mru/j (list "VLM_VIT_ATTN_UNPAD_BF16" (vlmvitplan-o-pad p) (vlmvitplan-attn p) np vh vhd dp)))))
           (t
            (progn
-             (l3/l3-call! sess (j (list "FLASH_ATTN_FWD" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
+             (l3/l3-call! sess (mru/j (list "FLASH_ATTN_FWD" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
                                         (vlmvitplan-o-pad p) (vlmvitplan-lse p) 0 1 vh vh np np dp sc 0)))
-             (l3/l3-call! sess (j (list "VLM_VIT_ATTN_UNPAD_BF16" (vlmvitplan-o-pad p) (vlmvitplan-attn p) np vh vhd dp))))))
-        (l3/l3-call! sess (j (list "VIT_GEMM" (vlmvitplan-attn p) (vlmvitblock-projw b) proj (vlmvitblock-projb b) 0 (vlmvitplan-vit-ws p)
+             (l3/l3-call! sess (mru/j (list "VLM_VIT_ATTN_UNPAD_BF16" (vlmvitplan-o-pad p) (vlmvitplan-attn p) np vh vhd dp))))))
+        (l3/l3-call! sess (mru/j (list "VIT_GEMM" (vlmvitplan-attn p) (vlmvitblock-projw b) proj (vlmvitblock-projb b) 0 (vlmvitplan-vit-ws p)
                                    np vd vd 0 1 "bias")))
-        (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmvitblock-n2w b) (vlmvitblock-n2b b) x xn np vd 0.000001)))
-        (l3/l3-call! sess (j (list "VIT_GEMM" xn (vlmvitblock-fc1w b) mlph (vlmvitblock-fc1b b) 0 (vlmvitplan-vit-ws p)
+        (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmvitblock-n2w b) (vlmvitblock-n2b b) x xn np vd 0.000001)))
+        (l3/l3-call! sess (mru/j (list "VIT_GEMM" xn (vlmvitblock-fc1w b) mlph (vlmvitblock-fc1b b) 0 (vlmvitplan-vit-ws p)
                                    np vf vd 0 1 "gelu_bias")))
-        (l3/l3-call! sess (j (list "VIT_GEMM" mlph (vlmvitblock-fc2w b) proj (vlmvitblock-fc2b b) 0 (vlmvitplan-vit-ws p)
+        (l3/l3-call! sess (mru/j (list "VIT_GEMM" mlph (vlmvitblock-fc2w b) proj (vlmvitblock-fc2b b) 0 (vlmvitplan-vit-ws p)
                                    np vd vf 0 1 "bias")))
         (if is-last
           (let ((mg (vlmmodel-merger md)))
-            (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmmerger-nw mg) (vlmmerger-nb mg) x xn np vd 0.000001)))
+            (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmmerger-nw mg) (vlmmerger-nb mg) x xn np vd 0.000001)))
             (if (fx>= ds-i 0)
               (run-merger! sess c (nth ds-i (vlmmodel-ds-mergers md)) x (vlmvitplan-m-norm p)
                            (vlmvitplan-m-h p) (nth ds-i (vlmvitplan-ds-outs p)) nv nil)
               nil)
             (run-merger! sess c mg xn (vlmvitplan-m-norm p) (vlmvitplan-m-h p) (vlmvitplan-vis-out p) nv t))
           (let ((nb (car (cdr bs))))
-            (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmvitblock-n1w nb) (vlmvitblock-n1b nb)
+            (l3/l3-call! sess (mru/j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmvitblock-n1w nb) (vlmvitblock-n1b nb)
                                        x xn np vd 0.000001)))
             (if (fx>= ds-i 0)
               (run-merger! sess c (nth ds-i (vlmmodel-ds-mergers md)) x (vlmvitplan-m-norm p)
@@ -694,20 +509,20 @@
   (def- vit-forward-ops! ((sess rt/RtSession) (p VlmVitPlan) (from-rgb bool)) -> bool (!io !net !try)
     (let* ((md (vlmvitplan-model p)) (c (vlmmodel-cfg md)) (np (vlmvitplan-n-patches p)))
       (if from-rgb
-        (l3/l3-call! sess (j (list "VLM_PATCHIFY_RGB_BF16" (vlmvitplan-rgb-in p) (vlmvitplan-patches p)
+        (l3/l3-call! sess (mru/j (list "VLM_PATCHIFY_RGB_BF16" (vlmvitplan-rgb-in p) (vlmvitplan-patches p)
                                    (vlmvitplan-height p) (vlmvitplan-width p) (vlmconfig-v-patch c)
                                    (vlmconfig-v-tpatch c) (vlmconfig-v-merge c))))
         nil)
-      (l3/l3-call! sess (j (list "LT_GEMM" "bias" (vlmvitplan-patches p) (vlmmodel-patch-w md)
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "bias" (vlmvitplan-patches p) (vlmmodel-patch-w md)
                                  (vlmvitplan-x p) np (vlmconfig-v-dim c) (patch-dim c) 0 1 (vlmmodel-patch-b md) 0)))
-      (l3/l3-call! sess (j (list "VLM_ADD_POS_EMBED_BF16" (vlmvitplan-x p) (vlmmodel-pos-embed md)
+      (l3/l3-call! sess (mru/j (list "VLM_ADD_POS_EMBED_BF16" (vlmvitplan-x p) (vlmmodel-pos-embed md)
                                  1 (vlmvitplan-grid-h p) (vlmvitplan-grid-w p) (vlmconfig-v-merge c)
                                  (vlmconfig-v-grid-side c) (vlmconfig-v-dim c))))
       (vit-blocks-ops! sess p (vlmmodel-vit-blocks md) 0)))
 
   ;; Allocates n bf16 output buffers of numel elements.
   (def- alloc-bf16s ((sess rt/RtSession) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
-    (if (fx<= n 0) acc (alloc-bf16s sess (fx- n 1) numel (cons (zalloc! sess "bf16" numel) acc))))
+    (if (fx<= n 0) acc (alloc-bf16s sess (fx- n 1) numel (cons (mru/zalloc-l3! sess "bf16" numel) acc))))
 
   ;; Returns a copy of VlmVitPlan with updated CUDA Graph IDs.
   (def- vit-set-gids ((p VlmVitPlan) (gid i64) (rgid i64)) -> VlmVitPlan
@@ -744,39 +559,34 @@
            (vd (vlmconfig-v-dim c)) (vf (vlmconfig-v-ffn c)) (vh (vlmconfig-v-heads c))
            (vhd (vlmconfig-v-hd c)) (dp (fa-pad-dim vhd)) (mdim (merged-dim c)) (od (vlmconfig-v-out-dim c))
            (rgb-n (fx* h (fx* w 3)))
-           (rgb-in (s/parse-int-strict (s/trim (l3/l3-call! sess (j (list "FILL" "u8" rgb-n 0))))))
-           (patches (zalloc! sess "bf16" (fx* np (patch-dim c))))
-           (vcos (zalloc! sess "f32" (fx* np (fx/ vhd 2))))
-           (vsin (zalloc! sess "f32" (fx* np (fx/ vhd 2))))
-           (_rt (l3/l3-call! sess (j (list "VLM_VIT_ROPE_TABLE" vcos vsin 1 gh gw ms vhd 10000.0))))
-           (x (zalloc! sess "bf16" (fx* np vd))) (xn (zalloc! sess "bf16" (fx* np vd)))
-           (qkv (zalloc! sess "bf16" (fx* np (fx* 3 vd))))
-           (qp (zalloc! sess "bf16" (fx* vh (fx* np dp)))) (kp (zalloc! sess "bf16" (fx* vh (fx* np dp))))
-           (vp (zalloc! sess "bf16" (fx* vh (fx* np dp))))
-           (op (if (and (fx= dp 80) (fx= vhd 72)) 0 (zalloc! sess "bf16" (fx* vh (fx* np dp)))))
-           (lse (zalloc! sess "f32" (fx* vh np)))
-           (attn (zalloc! sess "bf16" (fx* np vd))) (proj (zalloc! sess "bf16" (fx* np vd)))
-           (mlph (zalloc! sess "bf16" (fx* np vf)))
-           (mn (zalloc! sess "bf16" (fx* nv mdim))) (mh (zalloc! sess "bf16" (fx* nv mdim)))
-           (vout (zalloc! sess "bf16" (fx* nv od)))
+           (rgb-in (s/parse-int-strict (s/trim (l3/l3-call! sess (mru/j (list "FILL" "u8" rgb-n 0))))))
+           (patches (mru/zalloc-l3! sess "bf16" (fx* np (patch-dim c))))
+           (vcos (mru/zalloc-l3! sess "f32" (fx* np (fx/ vhd 2))))
+           (vsin (mru/zalloc-l3! sess "f32" (fx* np (fx/ vhd 2))))
+           (_rt (l3/l3-call! sess (mru/j (list "VLM_VIT_ROPE_TABLE" vcos vsin 1 gh gw ms vhd 10000.0))))
+           (x (mru/zalloc-l3! sess "bf16" (fx* np vd))) (xn (mru/zalloc-l3! sess "bf16" (fx* np vd)))
+           (qkv (mru/zalloc-l3! sess "bf16" (fx* np (fx* 3 vd))))
+           (qp (mru/zalloc-l3! sess "bf16" (fx* vh (fx* np dp)))) (kp (mru/zalloc-l3! sess "bf16" (fx* vh (fx* np dp))))
+           (vp (mru/zalloc-l3! sess "bf16" (fx* vh (fx* np dp))))
+           (op (if (and (fx= dp 80) (fx= vhd 72)) 0 (mru/zalloc-l3! sess "bf16" (fx* vh (fx* np dp)))))
+           (lse (mru/zalloc-l3! sess "f32" (fx* vh np)))
+           (attn (mru/zalloc-l3! sess "bf16" (fx* np vd))) (proj (mru/zalloc-l3! sess "bf16" (fx* np vd)))
+           (mlph (mru/zalloc-l3! sess "bf16" (fx* np vf)))
+           (mn (mru/zalloc-l3! sess "bf16" (fx* nv mdim))) (mh (mru/zalloc-l3! sess "bf16" (fx* nv mdim)))
+           (vout (mru/zalloc-l3! sess "bf16" (fx* nv od)))
            (dso (alloc-bf16s sess (length (vlmconfig-v-ds-layers c)) (fx* nv od) nil))
-           (vws (zalloc! sess "bf16" 33554432))
+           (vws (mru/zalloc-l3! sess "bf16" 33554432))
            (hs0 (append dso (list rgb-in patches vcos vsin x xn qkv qp kp vp lse attn proj mlph mn mh vout vws)))
            (hs (if (fx> op 0) (cons op hs0) hs0))
            (p0 (make-vlmvitplan md h w gh gw np nv dp rgb-in patches vcos vsin x xn qkv qp kp vp op lse
                                 attn proj mlph mn mh vout dso vws 0 0 hs)))
       (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
-      (ok! "vit prepare" (rt/rt-raw-rpc sess "V1 1 VIT_PREPARE"))
-      (vit-forward-ops! sess p0 t)
-      (l3/l3-call! sess "SYNC")
-      (l3/l3-call! sess "L3_TRIM_POOL")
-      (if (not use-graph)
-        p0
+      (ok! "vit prepare" (rt/rt-raw-rpc sess "V1 1 VIT_PREPARE")) (vit-forward-ops! sess p0 t)
+      (l3/l3-call! sess "SYNC") (l3/l3-call! sess "L3_TRIM_POOL")
+      (if (not use-graph) p0
         (let* ((_b1 (ok! "vit graph begin" (cg/cg-begin! sess)))
-               (_r1 (vit-forward-ops! sess p0 nil))
-               (gid (ok! "vit graph end" (cg/cg-end! sess)))
-               (_b2 (ok! "vit rgb graph begin" (cg/cg-begin! sess)))
-               (_r2 (vit-forward-ops! sess p0 t))
+               (_r1 (vit-forward-ops! sess p0 nil)) (gid (ok! "vit graph end" (cg/cg-end! sess)))
+               (_b2 (ok! "vit rgb graph begin" (cg/cg-begin! sess))) (_r2 (vit-forward-ops! sess p0 t))
                (rgid (ok! "vit rgb graph end" (cg/cg-end! sess))))
           (vit-set-gids p0 gid rgid)))))
 
@@ -794,8 +604,7 @@
     (if (and (fx> patch-handle 0) (not (fx= patch-handle (vlmvitplan-patches p))))
       (l3/l3-call! sess (cat "COPY_INTO " (str patch-handle) " " (str (vlmvitplan-patches p))))
       nil)
-    (if (fx> (vlmvitplan-gid p) 0)
-      (progn (ok! "vit graph run" (cg/cg-run! sess (vlmvitplan-gid p) nil 1)) t)
+    (if (fx> (vlmvitplan-gid p) 0) (progn (ok! "vit graph run" (cg/cg-run! sess (vlmvitplan-gid p) nil 1)) t)
       (vit-forward-ops! sess p nil)))
 
   ;; Frees a VlmVitPlan's CUDA Graphs and workspace buffers.
@@ -804,9 +613,7 @@
     (if (fx> (vlmvitplan-rgb-gid p) 0) (ok! "vit rgb graph free" (cg/cg-free! sess (vlmvitplan-rgb-gid p))) nil)
     (l3/l3-free-all! sess (vlmvitplan-handles p)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Multimodal 3D MRoPE Index Computation (exact match to HF get_rope_index)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Multimodal 3D MRoPE Index Computation (exact match to HF get_rope_index) ---
 
   ;; Collects all positions i where xs[i] == target.
   (def- find-all-tok ((xs (list i64)) (target i64) (i i64) (acc (list i64))) -> (list i64)
@@ -820,7 +627,7 @@
 
   ;; Builds H coordinate list for (lh, lw) grid shifted by base.
   (def- grid-h-coords ((r i64) (lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
-    (if (fx>= r lh) (reverse acc) (grid-h-coords (fx+ r 1) lh lw base (append (rep (fx+ base r) lw) acc))))
+    (if (fx>= r lh) (reverse acc) (grid-h-coords (fx+ r 1) lh lw base (append (_cu/rep-go (fx+ base r) lw nil) acc))))
 
   ;; Builds W coordinate list for (lh, lw) grid shifted by base in O(lh*lw).
   (def- grid-w-coords ((r i64) (lh i64) (lw i64) (base i64) (acc (list i64))) -> (list i64)
@@ -835,50 +642,25 @@
     (let* ((sl (length ids))
            (ed (_cu/list-index ids (vlmconfig-img-tok c) 0))
            (img-idx (find-all-tok ids (vlmconfig-img-tok c) 0 nil)))
-      (if (fx< ed 0)
-        (let ((ar (arange 0 sl nil))) (list (append ar (append ar ar)) nil 0))
+      (if (fx< ed 0) (let ((ar (arange 0 sl nil))) (list (append ar (append ar ar)) nil 0))
         (let* ((ms (vlmconfig-v-merge c)) (lh (fx/ gh ms)) (lw (fx/ gw ms)) (nimg (fx* lh lw))
-               (pre (arange 0 ed nil))
-               (t-img (rep ed nimg))
-               (h-img (grid-h-coords 0 lh lw ed nil))
-               (w-img (grid-w-coords 0 lh lw ed nil))
-               (st (fx+ ed nimg))
-               (max-hw (if (fx> lh lw) lh lw))
-               (st-idx (fx+ ed max-hw))
-               (rem (fx- sl st))
-               (suf (arange st-idx rem nil))
-               (pt (append pre (append t-img suf)))
-               (ph (append pre (append h-img suf)))
-               (pw (append pre (append w-img suf)))
-               (max-p (if (fx> rem 0) (fx- (fx+ st-idx rem) 1) (fx- st-idx 1)))
+               (pre (arange 0 ed nil)) (t-img (_cu/rep-go ed nimg nil)) (h-img (grid-h-coords 0 lh lw ed nil))
+               (w-img (grid-w-coords 0 lh lw ed nil)) (st (fx+ ed nimg)) (max-hw (if (fx> lh lw) lh lw))
+               (st-idx (fx+ ed max-hw)) (rem (fx- sl st)) (suf (arange st-idx rem nil))
+               (pt (append pre (append t-img suf))) (ph (append pre (append h-img suf)))
+               (pw (append pre (append w-img suf))) (max-p (if (fx> rem 0) (fx- (fx+ st-idx rem) 1) (fx- st-idx 1)))
                (delta (fx- (fx+ max-p 1) sl)))
           (list (append pt (append ph pw)) img-idx delta)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Multimodal LLM Engine (W4A16 CUDA-Graph Decode + MRoPE/DeepStack Prefill)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Multimodal LLM Engine (W4A16 CUDA-Graph Decode + MRoPE/DeepStack Prefill) ---
 
   ;; Multimodal LLM engine state (static decode buffers + MRoPE delta buffer + CUDA Graph).
   (struct VlmEngine
-    (model VlmModel)
-    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64)
-    (kc (list i64)) (vc (list i64))
+    (model VlmModel) (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64) (kc (list i64)) (vc (list i64))
     (tok i64) (ctx i64) (bt i64) (pos i64) (deltas i64) (slots i64) (attn-len i64) (err i64)
     (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64)
     (h i64) (h2 i64) (xn i64) (qkv i64) (q i64) (attn i64) (gu i64) (act i64)
-    (logits i64) (ws i64) (sem i64) (wbuf i64)
-    (gid i64)
-    (handles (list i64))
-    (kv-bytes i64))
-
-  ;; Maximum split-K workspace floats needed by L3_W4_GEMM across all dense LLM shapes.
-  (def- ws-need ((sess rt/RtSession) (m i64) (shapes (list any)) (acc i64)) -> i64 (!io !net !try)
-    (if (null shapes)
-      acc
-      (let* ((sh (car shapes))
-             (p (s/split-ws (l3/l3-call! sess (j (list "L3_PLAN" m (car sh) (nth 1 sh))))))
-             (w (s/parse-int-strict (nth 1 p))))
-        (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
+    (logits i64) (ws i64) (sem i64) (wbuf i64) (gid i64) (handles (list i64)) (kv-bytes i64))
 
   ;; Largest dequantized bf16 weight matrix needed during LLM prefill.
   (def- max-wbuf ((c VlmConfig)) -> i64
@@ -888,12 +670,12 @@
 
   ;; Allocates and zero-fills n per-layer bf16 KV pool handles.
   (def- alloc-pools ((sess rt/RtSession) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
-    (if (fx<= n 0) acc (alloc-pools sess (fx- n 1) numel (cons (zalloc! sess "bf16" numel) acc))))
+    (if (fx<= n 0) acc (alloc-pools sess (fx- n 1) numel (cons (mru/zalloc-l3! sess "bf16" numel) acc))))
 
   ;; Executes L3_W4_GEMM for x[m, k] @ W4^T -> out[m, n].
   (def- w4-gemm! ((sess rt/RtSession) (e VlmEngine) (x i64) (wp i64) (ws i64) (out i64)
                   (m i64) (n i64) (k i64)) -> bool (!io !net !try)
-    (l3/l3-call! sess (j (list "L3_W4_GEMM" x wp ws 0 out (vlmengine-ws e) (vlmengine-sem e) m n k 0)))
+    (l3/l3-call! sess (mru/j (list "L3_W4_GEMM" x wp ws 0 out (vlmengine-ws e) (vlmengine-sem e) m n k 0)))
     t)
 
   ;; Emits one W4A16 decoder layer during decode (QK-Norm + RoPE + PagedAttention + SwiGLU).
@@ -904,26 +686,25 @@
            (hd (vlmconfig-t-hd c)) (f (vlmconfig-t-ffn c)) (eps (vlmconfig-t-eps c))
            (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
       (w4-gemm! sess e (vlmengine-xn e) (vlmlmlayer-qkv-p ly) (vlmlmlayer-qkv-s ly) (vlmengine-qkv e) b (qkv-width c) d)
-      (l3/l3-call! sess (j (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" (vlmengine-qkv e) (vlmlmlayer-q-norm ly)
+      (l3/l3-call! sess (mru/j (list "Q3_QKNORM_ROPE_KV_WRITE_BF16" (vlmengine-qkv e) (vlmlmlayer-q-norm ly)
                                  (vlmlmlayer-k-norm ly) (vlmengine-cos-rows e) (vlmengine-sin-rows e)
                                  (vlmengine-slots e) (vlmengine-q e) kc vc b hq hkv hd 16 eps)))
       (ok! "paged attn" (pa/pa-decode! sess (vlmengine-attn e) (vlmengine-q e) kc vc (vlmengine-bt e)
                                        (vlmengine-attn-len e) b hq hkv hd 16 (vlmengine-mbps e) sc))
       (w4-gemm! sess e (vlmengine-attn e) (vlmlmlayer-o-p ly) (vlmlmlayer-o-s ly) (vlmengine-h2 e) b d (q-width c))
-      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) (vlmengine-h2 e) (vlmlmlayer-ffn-norm ly)
+      (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) (vlmengine-h2 e) (vlmlmlayer-ffn-norm ly)
                                  (vlmengine-h e) (vlmengine-xn e) b d eps)))
       (w4-gemm! sess e (vlmengine-xn e) (vlmlmlayer-gu-p ly) (vlmlmlayer-gu-s ly) (vlmengine-gu e) b (fx* 2 f) d)
-      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (vlmengine-gu e) (vlmengine-act e) b f)))
+      (l3/l3-call! sess (mru/j (list "L3_SWIGLU_FUSED_BF16" (vlmengine-gu e) (vlmengine-act e) b f)))
       (w4-gemm! sess e (vlmengine-act e) (vlmlmlayer-down-p ly) (vlmlmlayer-down-s ly) (vlmengine-h2 e) b d f)
-      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) (vlmengine-h2 e) next-norm
+      (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) (vlmengine-h2 e) next-norm
                                  (vlmengine-h e) (vlmengine-xn e) b d eps)))
       t))
 
   ;; Emits all decoder layers for one decode step.
   (def- decode-layers! ((sess rt/RtSession) (e VlmEngine) (ls (list VlmLmLayer)) (kcs (list i64)) (vcs (list i64)))
     -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((next (if (null (cdr ls)) (vlmmodel-final-norm (vlmengine-model e)) (vlmlmlayer-attn-norm (car (cdr ls))))))
         (decode-layer! sess e (car ls) next (car kcs) (car vcs))
         (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs)))))
@@ -932,7 +713,7 @@
   (def- lm-head! ((sess rt/RtSession) (e VlmEngine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
     (let* ((md (vlmengine-model e)) (c (vlmmodel-cfg md)))
       (if (eq (vlmmodel-lm-mode md) 'w4)
-        (l3/l3-call! sess (j (list "L3_W4_GEMM" x (vlmmodel-lm-p md) (vlmmodel-lm-s md) 0 logits
+        (l3/l3-call! sess (mru/j (list "L3_W4_GEMM" x (vlmmodel-lm-p md) (vlmmodel-lm-s md) 0 logits
                                    (vlmengine-ws e) (vlmengine-sem e) m (vlmconfig-t-vocab c) (vlmconfig-t-dim c) 0)))
         (ok! "lm head gemm" (xf/xf-gemm! sess x (vlmmodel-lm-head md) logits 1 m (vlmconfig-t-vocab c)
                                          (vlmconfig-t-dim c) nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
@@ -941,18 +722,17 @@
   ;; Emits one full decode step (including MRoPE delta gather), eager or inside CUDA Graph capture.
   (def- decode-step-ops! ((sess rt/RtSession) (e VlmEngine)) -> bool (!io !net !try)
     (let* ((md (vlmengine-model e)) (c (vlmmodel-cfg md)) (b (vlmengine-max-batch e))
-           (half (fx/ (vlmconfig-t-hd c) 2))
-           (first-norm (vlmlmlayer-attn-norm (car (vlmmodel-lm-layers md)))))
-      (l3/l3-call! sess (j (list "L3_STEP_PREP" (vlmengine-ctx e) (vlmengine-bt e) (vlmengine-tok e) 0
+           (half (fx/ (vlmconfig-t-hd c) 2)) (first-norm (vlmlmlayer-attn-norm (car (vlmmodel-lm-layers md)))))
+      (l3/l3-call! sess (mru/j (list "L3_STEP_PREP" (vlmengine-ctx e) (vlmengine-bt e) (vlmengine-tok e) 0
                                  (vlmengine-pos e) (vlmengine-slots e) (vlmengine-attn-len e) (vlmengine-cos-tab e)
                                  (vlmengine-sin-tab e) (vlmengine-cos-rows e) (vlmengine-sin-rows e) b (vlmengine-mbps e)
                                  (vlmengine-max-ctx e) (vlmengine-err e))))
-      (l3/l3-call! sess (j (list "VLM_ROPE_GATHER_DELTA" (vlmengine-pos e) (vlmengine-deltas e)
+      (l3/l3-call! sess (mru/j (list "VLM_ROPE_GATHER_DELTA" (vlmengine-pos e) (vlmengine-deltas e)
                                  (vlmengine-cos-tab e) (vlmengine-sin-tab e) (vlmengine-cos-rows e)
                                  (vlmengine-sin-rows e) b half (vlmengine-max-ctx e))))
       (ok! "embed" (xf/xf-embed-fwd-v! sess (vlmmodel-embed md) (vlmengine-tok e) nil (vlmengine-h e) b
                                        (vlmconfig-t-dim c) 1 1 nil (vlmconfig-t-vocab c) 0))
-      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) 0 first-norm 0 (vlmengine-xn e)
+      (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" (vlmengine-h e) 0 first-norm 0 (vlmengine-xn e)
                                  b (vlmconfig-t-dim c) (vlmconfig-t-eps c))))
       (decode-layers! sess e (vlmmodel-lm-layers md) (vlmengine-kc e) (vlmengine-vc e))
       (lm-head! sess e (vlmengine-xn e) (vlmengine-logits e) b)
@@ -973,12 +753,8 @@
   ;; Builds a multimodal LLM engine and optionally captures its decode CUDA Graph.
   (def vlm-engine-new! ((sess rt/RtSession) (md VlmModel) (max-batch i64) (max-ctx i64) (use-graph bool))
     -> (pair sym any) (!io !fs !net !try)
-    (let* ((_e (rt/rt-epoch-push sess))
-           (r (xa-try (lambda () (engine-build sess md max-batch max-ctx use-graph)))))
-      (if (eq (at r 0) 'ok)
-        (let ((p (rt/rt-epoch-pop sess (vlmengine-handles (at r 1)))))
-          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+    (mru/engine-new-epoch! sess (lambda () (engine-build sess md max-batch max-ctx use-graph))
+                           (lambda (e) (vlmengine-handles e))))
 
   ;; Allocates engine buffers, builds MRoPE base table, warms up, and captures decode CUDA Graph.
   (def- engine-build ((sess rt/RtSession) (md VlmModel) (b i64) (max-ctx i64) (use-graph bool))
@@ -989,37 +765,32 @@
     (let* ((_t (l3/l3-call! sess "L3_TRIM_POOL"))
            (c (vlmmodel-cfg md)) (d (vlmconfig-t-dim c)) (hd (vlmconfig-t-hd c)) (half (fx/ hd 2))
            (v (vlmconfig-t-vocab c)) (hkv (vlmconfig-t-kv c)) (nl (vlmconfig-t-layers c))
-           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps))
-           (pool (fx* nblocks (fx* hkv (fx* 16 hd))))
-           (kc (alloc-pools sess nl pool nil)) (vc (alloc-pools sess nl pool nil))
-           (kv-bytes (fx* 4 (fx* nl pool)))
-           (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (rep -1 b))) (bt (zalloc! sess "i32" (fx* b mbps)))
-           (pos (zalloc! sess "i32" b)) (deltas (zalloc! sess "i32" b))
-           (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b)) (err (zalloc! sess "i32" 1))
-           (ct (zalloc! sess "f32" (fx* max-ctx half))) (stb (zalloc! sess "f32" (fx* max-ctx half)))
-           (_rt (l3/l3-call! sess (j (list "L3_ROPE_TABLE" ct stb max-ctx half (vlmconfig-t-theta c)))))
-           (cr (zalloc! sess "f32" (fx* b half))) (sr (zalloc! sess "f32" (fx* b half)))
-           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
-           (qkv (zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (zalloc! sess "bf16" (fx* b (q-width c))))
-           (attn (zalloc! sess "bf16" (fx* b (q-width c))))
-           (gu (zalloc! sess "bf16" (fx* b (fx* 2 (vlmconfig-t-ffn c)))))
-           (act (zalloc! sess "bf16" (fx* b (vlmconfig-t-ffn c))))
-           (logits (zalloc! sess "f32" (fx* b v)))
+           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps)) (pool (fx* nblocks (fx* hkv (fx* 16 hd))))
+           (kc (alloc-pools sess nl pool nil)) (vc (alloc-pools sess nl pool nil)) (kv-bytes (fx* 4 (fx* nl pool)))
+           (tok (mru/zalloc-l3! sess "i32" b)) (ctx (mru/upload-i32! sess "qwen3_vl_serve: " (_cu/rep-go -1 b nil))) (bt (mru/zalloc-l3! sess "i32" (fx* b mbps)))
+           (pos (mru/zalloc-l3! sess "i32" b)) (deltas (mru/zalloc-l3! sess "i32" b))
+           (slots (mru/zalloc-l3! sess "i32" b)) (attn-len (mru/zalloc-l3! sess "i32" b)) (err (mru/zalloc-l3! sess "i32" 1))
+           (ct (mru/zalloc-l3! sess "f32" (fx* max-ctx half))) (stb (mru/zalloc-l3! sess "f32" (fx* max-ctx half)))
+           (_rt (l3/l3-call! sess (mru/j (list "L3_ROPE_TABLE" ct stb max-ctx half (vlmconfig-t-theta c)))))
+           (cr (mru/zalloc-l3! sess "f32" (fx* b half))) (sr (mru/zalloc-l3! sess "f32" (fx* b half)))
+           (h (mru/zalloc-l3! sess "bf16" (fx* b d))) (h2 (mru/zalloc-l3! sess "bf16" (fx* b d))) (xn (mru/zalloc-l3! sess "bf16" (fx* b d)))
+           (qkv (mru/zalloc-l3! sess "bf16" (fx* b (qkv-width c)))) (q (mru/zalloc-l3! sess "bf16" (fx* b (q-width c))))
+           (attn (mru/zalloc-l3! sess "bf16" (fx* b (q-width c))))
+           (gu (mru/zalloc-l3! sess "bf16" (fx* b (fx* 2 (vlmconfig-t-ffn c)))))
+           (act (mru/zalloc-l3! sess "bf16" (fx* b (vlmconfig-t-ffn c))))
+           (logits (mru/zalloc-l3! sess "f32" (fx* b v)))
            (shapes (list (list (qkv-width c) d) (list d (q-width c)) (list (fx* 2 (vlmconfig-t-ffn c)) d)
                          (list d (vlmconfig-t-ffn c)) (list v d)))
-           (wsn (ws-need sess b shapes 1))
-           (ws (zalloc! sess "f32" wsn)) (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
-           (wbuf (zalloc! sess "bf16" (max-wbuf c)))
+           (wsn (mru/ws-need-w4 sess b shapes 1))
+           (ws (mru/zalloc-l3! sess "f32" wsn)) (sem (mru/zalloc-l3! sess "i32" (fx+ 1 (fx/ v 64))))
+           (wbuf (mru/zalloc-l3! sess "bf16" (max-wbuf c)))
            (hs (append kc (append vc (list tok ctx bt pos deltas slots attn-len err ct stb cr sr
                                            h h2 xn qkv q attn gu act logits ws sem wbuf))))
            (e0 (make-vlmengine md b max-ctx mbps nblocks kc vc tok ctx bt pos deltas slots attn-len err
                                ct stb cr sr h h2 xn qkv q attn gu act logits ws sem wbuf 0 hs kv-bytes)))
-      (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
-      (decode-step-ops! sess e0)
-      (l3/l3-call! sess "SYNC")
-      (l3/l3-call! sess "L3_TRIM_POOL")
-      (if (not use-graph)
-        e0
+      (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE")) (decode-step-ops! sess e0)
+      (l3/l3-call! sess "SYNC") (l3/l3-call! sess "L3_TRIM_POOL")
+      (if (not use-graph) e0
         (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
                (cap (xa-try (lambda () (decode-step-ops! sess e0))))
                (gid (if (eq (at cap 0) 'ok)
@@ -1034,27 +805,20 @@
 
   ;; Runs one decode step (CUDA Graph replay when captured, else eager) and returns B token ids.
   (def vlm-decode-step! ((sess rt/RtSession) (e VlmEngine)) -> (list i64) (!io !fs-ro !net !try)
-    (if (fx> (vlmengine-gid e) 0)
-      (ok! "graph run" (cg/cg-run! sess (vlmengine-gid e) nil 1))
+    (if (fx> (vlmengine-gid e) 0) (ok! "graph run" (cg/cg-run! sess (vlmengine-gid e) nil 1))
       (decode-step-ops! sess e))
-    (download-i32! sess (vlmengine-tok e) (vlmengine-max-batch e)))
+    (mru/download-i32-inline! sess "qwen3_vl_serve: " (vlmengine-tok e) (vlmengine-max-batch e)))
 
   ;; Runs one uncaptured decode step (for CUDA Graph == eager parity checks).
   (def vlm-decode-eager! ((sess rt/RtSession) (e VlmEngine)) -> (list i64) (!io !fs-ro !net !try)
     (decode-step-ops! sess e)
-    (download-i32! sess (vlmengine-tok e) (vlmengine-max-batch e)))
+    (mru/download-i32-inline! sess "qwen3_vl_serve: " (vlmengine-tok e) (vlmengine-max-batch e)))
 
   ;; Checks and clears the decode step-prep error word.
   (def- check-err! ((sess rt/RtSession) (e VlmEngine)) -> bool (!io !fs-ro !net !try)
-    (let ((v (car (download-i32! sess (vlmengine-err e) 1))))
-      (if (fx= v 0)
-        t
-        (progn (l3/l3-call! sess (j (list "XFORM_ZERO" (vlmengine-err e) 1)))
-               (error (cat "qwen3_vl_serve: decode step fault (err=" (str v) ")"))))))
+    (mru/check-err-slot! sess "qwen3_vl_serve: " (vlmengine-err e)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Multimodal Prefill (Visual Scatter + 3D MRoPE + DeepStack Injection)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Multimodal Prefill (Visual Scatter + 3D MRoPE + DeepStack Injection) ---
 
   ;; Emits one multimodal prefill layer with fused QK-Norm+MRoPE+KV-write and optional DeepStack injection.
   (def- prefill-layer! ((sess rt/RtSession) (e VlmEngine) (ly VlmLmLayer) (next-norm i64) (kc i64) (vc i64)
@@ -1062,43 +826,39 @@
     -> bool (!io !net !try)
     (let* ((c (vlmmodel-cfg (vlmengine-model e))) (d (vlmconfig-t-dim c)) (f (vlmconfig-t-ffn c))
            (hq (vlmconfig-t-heads c)) (hkv (vlmconfig-t-kv c)) (hd (vlmconfig-t-hd c))
-           (qw (qkv-width c)) (qd (q-width c)) (eps (vlmconfig-t-eps c))
-           (wb (vlmengine-wbuf e))
+           (qw (qkv-width c)) (qd (q-width c)) (eps (vlmconfig-t-eps c)) (wb (vlmengine-wbuf e))
            (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs)) (q4 (nth 4 bufs))
            (kb (nth 5 bufs)) (vb (nth 6 bufs)) (o4 (nth 7 bufs))
            (lse (nth 8 bufs)) (attn (nth 9 bufs)) (proj (nth 10 bufs)) (slots (nth 11 bufs))
            (gu (nth 12 bufs)) (act (nth 13 bufs)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (vlmlmlayer-qkv-p ly) (vlmlmlayer-qkv-s ly) wb qw d)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb qkv sl qw d 0 1 0 0)))
-      (l3/l3-call! sess (j (list "VLM_PREFILL_QKNORM_MROPE_KV_BF16" qkv (vlmlmlayer-q-norm ly) (vlmlmlayer-k-norm ly)
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (vlmlmlayer-qkv-p ly) (vlmlmlayer-qkv-s ly) wb qw d)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn wb qkv sl qw d 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "VLM_PREFILL_QKNORM_MROPE_KV_BF16" qkv (vlmlmlayer-q-norm ly) (vlmlmlayer-k-norm ly)
                                  ct stb slots q4 kb vb kc vc sl hq hkv hd 16 eps)))
-      (l3/l3-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 1 hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
-      (l3/l3-call! sess (j (list "VLM_VIT_ATTN_UNPAD_BF16" o4 attn sl hq hd hd)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (vlmlmlayer-o-p ly) (vlmlmlayer-o-s ly) wb d qd)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" attn wb proj sl d qd 0 1 0 0)))
-      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (vlmlmlayer-ffn-norm ly) h2 xn sl d eps)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (vlmlmlayer-gu-p ly) (vlmlmlayer-gu-s ly) wb (fx* 2 f) d)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb gu sl (fx* 2 f) d 0 1 0 0)))
-      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act sl f)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (vlmlmlayer-down-p ly) (vlmlmlayer-down-s ly) wb d f)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" act wb proj sl d f 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 1 hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (l3/l3-call! sess (mru/j (list "VLM_VIT_ATTN_UNPAD_BF16" o4 attn sl hq hd hd)))
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (vlmlmlayer-o-p ly) (vlmlmlayer-o-s ly) wb d qd)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" attn wb proj sl d qd 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" h proj (vlmlmlayer-ffn-norm ly) h2 xn sl d eps)))
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (vlmlmlayer-gu-p ly) (vlmlmlayer-gu-s ly) wb (fx* 2 f) d)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn wb gu sl (fx* 2 f) d 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "L3_SWIGLU_FUSED_BF16" gu act sl f)))
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (vlmlmlayer-down-p ly) (vlmlmlayer-down-s ly) wb d f)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" act wb proj sl d f 0 1 0 0)))
       (if (and (fx> ds-h 0) (fx> n-img 0))
-        (progn
-          (l3/l3-call! sess (j (list "VLM_ADD_BF16" h2 proj h (fx* sl d))))
-          (l3/l3-call! sess (j (list "VLM_SCATTER_BF16" h ds-h img-idx n-img sl d 1)))
-          (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h 0 next-norm 0 xn sl d eps))))
-        (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn sl d eps))))
+        (progn (l3/l3-call! sess (mru/j (list "VLM_ADD_BF16" h2 proj h (fx* sl d))))
+          (l3/l3-call! sess (mru/j (list "VLM_SCATTER_BF16" h ds-h img-idx n-img sl d 1)))
+          (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" h 0 next-norm 0 xn sl d eps))))
+        (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn sl d eps))))
       t))
 
   ;; Emits all multimodal prefill layers with DeepStack injection on early layers 0..len(ds)-1.
   (def- prefill-layers! ((sess rt/RtSession) (e VlmEngine) (ls (list VlmLmLayer)) (kcs (list i64)) (vcs (list i64))
                          (bufs (list i64)) (ct i64) (stb i64) (ds (list i64)) (img-idx i64) (n-img i64) (sl i64))
     -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((next (if (null (cdr ls)) (vlmmodel-final-norm (vlmengine-model e)) (vlmlmlayer-attn-norm (car (cdr ls)))))
-            (dsh (if (null ds) 0 (car ds)))
-            (ds-rest (if (null ds) nil (cdr ds))))
+            (dsh (if (null ds) 0 (car ds))) (ds-rest (if (null ds) nil (cdr ds))))
         (prefill-layer! sess e (car ls) next (car kcs) (car vcs) bufs ct stb dsh img-idx n-img sl)
         (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) bufs ct stb ds-rest img-idx n-img sl))))
 
@@ -1113,9 +873,7 @@
     -> (list i64) (!io !fs !fs-ro !net !try)
     (let* ((_e (ok! "epoch push" (rt/rt-epoch-push sess)))
            (r (xa-try (lambda () (prefill-mm-body sess e prompt vis-out ds-outs gh gw blocks keep-logits)))))
-      (if (eq (at r 0) 'ok)
-        (at r 1)
-        (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
+      (if (eq (at r 0) 'ok) (at r 1) (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
 
   ;; Multimodal prefill body inside an open epoch.
   (def- prefill-mm-body ((sess rt/RtSession) (e VlmEngine) (prompt (list i64)) (vis-out i64) (ds-outs (list i64))
@@ -1128,16 +886,14 @@
                    (error "qwen3_vl_serve: prefill prompt exceeds engine max-ctx")
                    nil))
            (ri (vlm-compute-rope-index c prompt gh gw))
-           (pos3d-list (nth 0 ri)) (img-idx-list (nth 1 ri)) (delta (nth 2 ri))
-           (n-img (length img-idx-list))
-           (ids (upload-i32! sess prompt))
-           (pos3d (upload-i32! sess pos3d-list))
-           (img-idx (if (fx> n-img 0) (upload-i32! sess img-idx-list) 0))
-           (slots (upload-i32! sess (seq-slots blocks 0 sl nil)))
-           (lidx (upload-i32! sess (list (fx- sl 1))))
-           (ct-mm (l3/l3-alloc! sess "f32" (fx* sl half)))
-           (st-mm (l3/l3-alloc! sess "f32" (fx* sl half)))
-           (_mr (l3/l3-call! sess (j (list "VLM_MROPE_GATHER" pos3d (vlmengine-cos-tab e) (vlmengine-sin-tab e)
+           (pos3d-list (nth 0 ri)) (img-idx-list (nth 1 ri)) (delta (nth 2 ri)) (n-img (length img-idx-list))
+           (ids (mru/upload-i32! sess "qwen3_vl_serve: " prompt))
+           (pos3d (mru/upload-i32! sess "qwen3_vl_serve: " pos3d-list))
+           (img-idx (if (fx> n-img 0) (mru/upload-i32! sess "qwen3_vl_serve: " img-idx-list) 0))
+           (slots (mru/upload-i32! sess "qwen3_vl_serve: " (seq-slots blocks 0 sl nil)))
+           (lidx (mru/upload-i32! sess "qwen3_vl_serve: " (list (fx- sl 1))))
+           (ct-mm (l3/l3-alloc! sess "f32" (fx* sl half))) (st-mm (l3/l3-alloc! sess "f32" (fx* sl half)))
+           (_mr (l3/l3-call! sess (mru/j (list "VLM_MROPE_GATHER" pos3d (vlmengine-cos-tab e) (vlmengine-sin-tab e)
                                            ct-mm st-mm sl half (vlmengine-max-ctx e)
                                            (vlmconfig-mrope-h c) (vlmconfig-mrope-w c)))))
            (bufs (list (l3/l3-alloc! sess "bf16" (fx* sl d)) (l3/l3-alloc! sess "bf16" (fx* sl d))
@@ -1148,31 +904,22 @@
                        (l3/l3-alloc! sess "bf16" (fx* sl d)) slots
                        (l3/l3-alloc! sess "bf16" (fx* sl (fx* 2 (vlmconfig-t-ffn c))))
                        (l3/l3-alloc! sess "bf16" (fx* sl (vlmconfig-t-ffn c)))))
-           (xlast (l3/l3-alloc! sess "bf16" d))
-           (logits (l3/l3-alloc! sess "f32" v))
-           (tok (l3/l3-alloc! sess "i32" 1))
-           (first-norm (vlmlmlayer-attn-norm (car (vlmmodel-lm-layers md)))))
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (vlmmodel-embed md) ids 0 (nth 0 bufs) sl d 1 1 0 v 0)))
+           (xlast (l3/l3-alloc! sess "bf16" d)) (logits (l3/l3-alloc! sess "f32" v))
+           (tok (l3/l3-alloc! sess "i32" 1)) (first-norm (vlmlmlayer-attn-norm (car (vlmmodel-lm-layers md)))))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (vlmmodel-embed md) ids 0 (nth 0 bufs) sl d 1 1 0 v 0)))
       (if (and (fx> vis-out 0) (fx> n-img 0))
-        (l3/l3-call! sess (j (list "VLM_SCATTER_BF16" (nth 0 bufs) vis-out img-idx n-img sl d 0)))
+        (l3/l3-call! sess (mru/j (list "VLM_SCATTER_BF16" (nth 0 bufs) vis-out img-idx n-img sl d 0)))
         nil)
-      (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) sl d (vlmconfig-t-eps c))))
+      (l3/l3-call! sess (mru/j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) sl d (vlmconfig-t-eps c))))
       (prefill-layers! sess e (vlmmodel-lm-layers md) (vlmengine-kc e) (vlmengine-vc e) bufs ct-mm st-mm
                        (if (fx> vis-out 0) ds-outs nil) img-idx n-img sl)
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast 1 d 1 1 0 sl 0)))
-      (lm-head! sess e xlast logits 1)
-      (ok! "prefill argmax" (cs/cs-argmax! sess logits tok 1 v))
-      (let* ((ftok (car (download-i32! sess tok 1)))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast 1 d 1 1 0 sl 0)))
+      (lm-head! sess e xlast logits 1) (ok! "prefill argmax" (cs/cs-argmax! sess logits tok 1 v))
+      (let* ((ftok (car (mru/download-i32-inline! sess "qwen3_vl_serve: " tok 1)))
              (_p (ok! "epoch pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
         (list ftok delta (if keep-logits logits 0)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Generation, Teacher-Forcing Parity, & Batched Decode Benchmark
-  ;; ---------------------------------------------------------------------------
-
-  ;; Flattens per-sequence block lists into a row-major [B, mbps] table.
-  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
-    (if (null seqs) nil (append (_cu/bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
+  ;; --- Generation, Teacher-Forcing Parity, & Batched Decode Benchmark ---
 
   ;; Autoregressive multimodal generation: returns (ok . (gen-tokens ttft-ns decode-ns)).
   (def vlm-generate! ((sess rt/RtSession) (e VlmEngine) (prompt (list i64)) (vis-out i64) (ds-outs (list i64))
@@ -1184,120 +931,60 @@
   ;; Multimodal generation implementation.
   (def- gen-body ((sess rt/RtSession) (e VlmEngine) (prompt (list i64)) (vis-out i64) (ds-outs (list i64))
                   (gh i64) (gw i64) (max-new i64) (stop-tok i64)) -> (list any) (!io !fs !fs-ro !net !try)
-    (let* ((sl (length prompt)) (b (vlmengine-max-batch e))
+    (let* ((pfx "qwen3_vl_serve: ") (sl (length prompt)) (b (vlmengine-max-batch e))
            (need (pa/pa-blocks-needed (fx+ sl max-new) 16))
            (al (pa/pa-bm-alloc (pa/pa-bm-new (vlmengine-nblocks e)) need))
-           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_vl_serve: " (str (cdr al))))))
-           (t0 (sys-time-ns))
-           (pre (vlm-prefill-mm! sess e prompt vis-out ds-outs gh gw blocks nil))
-           (t1 (sys-time-ns))
+           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat pfx (str (cdr al)))))) (t0 (sys-time-ns))
+           (pre (vlm-prefill-mm! sess e prompt vis-out ds-outs gh gw blocks nil)) (t1 (sys-time-ns))
            (first (nth 0 pre)) (delta (nth 1 pre)))
-      (if (or (fx<= max-new 1) (fx= first stop-tok) (fx= first 151643))
-        (list (list first) (fx- t1 t0) 0)
-        (let ((ctxs (cons sl (rep -1 (fx- b 1))))
-              (toks (cons first (rep 0 (fx- b 1))))
-              (dels (cons delta (rep 0 (fx- b 1))))
-              (tables (cons blocks (rep-nil (fx- b 1) nil))))
-          (update-i32! sess (vlmengine-bt e) (block-table tables (vlmengine-mbps e)))
-          (update-i32! sess (vlmengine-ctx e) ctxs)
-          (update-i32! sess (vlmengine-deltas e) dels)
-          (update-i32! sess (vlmengine-tok e) toks)
+      (if (or (fx<= max-new 1) (fx= first stop-tok) (fx= first 151643)) (list (list first) (fx- t1 t0) 0)
+        (let ((ctxs (cons sl (_cu/rep-go -1 (fx- b 1) nil)))
+              (toks (cons first (_cu/rep-go 0 (fx- b 1) nil))) (dels (cons delta (_cu/rep-go 0 (fx- b 1) nil)))
+              (tables (cons blocks (mru/rep-nil (fx- b 1) nil))))
+          (mru/update-i32-l3! sess pfx (vlmengine-bt e) (mru/block-table tables (vlmengine-mbps e)))
+          (mru/update-i32-l3! sess pfx (vlmengine-ctx e) ctxs)
+          (mru/update-i32-l3! sess pfx (vlmengine-deltas e) dels)
+          (mru/update-i32-l3! sess pfx (vlmengine-tok e) toks)
           (let* ((t2 (sys-time-ns))
-                 (gen (gen-steps sess e (fx- max-new 1) stop-tok (list first)))
+                 (gen (mru/gen-steps-common! (fx- max-new 1)
+                                             (lambda (tk) (or (fx= tk stop-tok) (fx= tk 151643)))
+                                             (lambda ()
+                                               (let ((ts (vlm-decode-step! sess e))) (check-err! sess e) ts))
+                                             (list first)))
                  (t3 (sys-time-ns)))
             (list gen (fx- t1 t0) (fx- t3 t2)))))))
-
-  ;; Steps slot 0 until rem == 0 or stop/eot token is emitted.
-  (def- gen-steps ((sess rt/RtSession) (e VlmEngine) (rem i64) (stop i64) (acc (list i64)))
-    -> (list i64) (!io !fs-ro !net !try)
-    (if (fx<= rem 0)
-      (reverse acc)
-      (let ((tk (car (vlm-decode-step! sess e))))
-        (check-err! sess e)
-        (if (or (fx= tk stop) (fx= tk 151643))
-          (reverse (cons tk acc))
-          (gen-steps sess e (fx- rem 1) stop (cons tk acc))))))
 
   ;; Teacher-forced multimodal logits capture: saves "p0".."p<n-1>" [V] f32 tensors to out-path.
   (def vlm-teacher-force-logits! ((sess rt/RtSession) (e VlmEngine) (prompt (list i64)) (vis-out i64)
                                   (ds-outs (list i64)) (gh i64) (gw i64) (targets (list i64)) (out-path str))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((b (st/st-save-begin! sess out-path)))
-      (if (eq (car b) 'err)
-        b
-        (let* ((wid (cdr b))
-               (_e (rt/rt-epoch-push sess))
-               (r (xa-try (lambda () (tf-body sess e wid prompt vis-out ds-outs gh gw targets))))
-               (_p (rt/rt-epoch-pop sess nil)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
-
-  ;; Teacher-forced logits capture body inside an open epoch.
-  (def- tf-body ((sess rt/RtSession) (e VlmEngine) (wid i64) (prompt (list i64)) (vis-out i64) (ds-outs (list i64))
-                 (gh i64) (gw i64) (targets (list i64))) -> i64 (!io !fs !fs-ro !net !try)
-    (let* ((c (vlmmodel-cfg (vlmengine-model e))) (v (vlmconfig-t-vocab c)) (b (vlmengine-max-batch e))
-           (sl (length prompt)) (ntf (length targets))
-           (need (pa/pa-blocks-needed (fx+ sl (fx+ ntf 2)) 16))
-           (al (pa/pa-bm-alloc (pa/pa-bm-new (vlmengine-nblocks e)) need))
-           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_vl_serve: " (str (cdr al))))))
-           (pre (vlm-prefill-mm! sess e prompt vis-out ds-outs gh gw blocks t))
-           (delta (nth 1 pre)) (lg0 (nth 2 pre))
-           (_a0 (ok! "save p0" (st/st-save-add! sess wid "p0" (list v) lg0)))
-           (ctxs (cons sl (rep -1 (fx- b 1))))
-           (dels (cons delta (rep 0 (fx- b 1))))
-           (tables (cons blocks (rep-nil (fx- b 1) nil))))
-      (update-i32! sess (vlmengine-bt e) (block-table tables (vlmengine-mbps e)))
-      (update-i32! sess (vlmengine-ctx e) ctxs)
-      (update-i32! sess (vlmengine-deltas e) dels)
-      (tf-steps sess e wid targets 1 ntf v b)
-      (ok! "save commit" (st/st-save-commit! sess wid))))
-
-  ;; Steps teacher-forced tokens targets[0..ntf-2], saving each [V] logit vector as "p<i>".
-  (def- tf-steps ((sess rt/RtSession) (e VlmEngine) (wid i64) (targets (list i64)) (i i64) (ntf i64) (v i64) (b i64))
-    -> bool (!io !fs !fs-ro !net !try)
-    (if (fx>= i ntf)
-      t
-      (let* ((_st (update-i32! sess (vlmengine-tok e) (cons (car targets) (rep 0 (fx- b 1)))))
-             (_dp (vlm-decode-step! sess e))
-             (_ce (check-err! sess e))
-             (dst (l3/l3-alloc! sess "f32" v)))
-        (l3/l3-call! sess (cat "COPY_INTO " (str (vlmengine-logits e)) " " (str dst)))
-        (ok! "save pi" (st/st-save-add! sess wid (cat "p" (str i)) (list v) dst))
-        (tf-steps sess e wid (cdr targets) (fx+ i 1) ntf v b))))
-
-  ;; Allocates block lists for n sequences of need blocks each.
-  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
-    (if (fx<= n 0)
-      (cons (reverse acc) free)
-      (let ((al (pa/pa-bm-alloc free need)))
-        (if (eq (car al) 'err) (error (cat "qwen3_vl_serve: " (str (cdr al)))) nil)
-        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
-
-  ;; Runs n decode steps in a loop.
-  (def- run-n-steps ((sess rt/RtSession) (e VlmEngine) (n i64)) -> bool (!io !fs-ro !net !try)
-    (if (fx<= n 0) t (progn (vlm-decode-step! sess e) (run-n-steps sess e (fx- n 1)))))
+    (let ((pfx "qwen3_vl_serve: ") (b (vlmengine-max-batch e)))
+      (mru/tf-logits-common! sess pfx out-path (vlmconfig-t-vocab (vlmmodel-cfg (vlmengine-model e)))
+                             b (vlmengine-nblocks e) (vlmengine-mbps e)
+                             (vlmengine-bt e) (vlmengine-ctx e) (vlmengine-tok e) (vlmengine-logits e) (vlmengine-err e)
+                             prompt targets
+                             (lambda (ps bs)
+                               (let ((pre (vlm-prefill-mm! sess e (car ps) vis-out ds-outs gh gw (car bs) t)))
+                                 (mru/update-i32-l3! sess pfx (vlmengine-deltas e)
+                                                     (cons (nth 1 pre) (_cu/rep-go 0 (fx- b 1) nil)))
+                                 (nth 2 pre)))
+                             (lambda () (vlm-decode-step! sess e)))))
 
   ;; Benchmarks static-batch CUDA-Graph decode throughput at batch B and context length S: returns decode-ns.
   (def vlm-bench-decode! ((sess rt/RtSession) (e VlmEngine) (b i64) (s-ctx i64) (warmup i64) (steps i64))
     -> i64 (!io !fs !fs-ro !net !try)
-    (let* ((need (pa/pa-blocks-needed (fx+ s-ctx (fx+ warmup (fx+ steps 2))) 16))
-           (blocks (car (alloc-seqs (pa/pa-bm-new (vlmengine-nblocks e)) b need nil)))
+    (let* ((pfx "qwen3_vl_serve: ")
+           (need (pa/pa-blocks-needed (fx+ s-ctx (fx+ warmup (fx+ steps 2))) 16))
+           (blocks (car (mru/alloc-seqs pfx (pa/pa-bm-new (vlmengine-nblocks e)) b need nil)))
            (pad-b (fx- (vlmengine-max-batch e) b))
-           (ctxs (append (rep s-ctx b) (rep -1 pad-b)))
-           (toks (append (rep 100 b) (rep 0 pad-b)))
-           (dels (rep 0 (vlmengine-max-batch e)))
-           (tables (append blocks (rep-nil pad-b nil))))
-      (update-i32! sess (vlmengine-bt e) (block-table tables (vlmengine-mbps e)))
-      (update-i32! sess (vlmengine-ctx e) ctxs)
-      (update-i32! sess (vlmengine-deltas e) dels)
-      (update-i32! sess (vlmengine-tok e) toks)
-      (l3/l3-call! sess "SYNC")
-      (run-n-steps sess e warmup)
-      (l3/l3-call! sess "SYNC")
+           (ctxs (append (_cu/rep-go s-ctx b nil) (_cu/rep-go -1 pad-b nil)))
+           (toks (append (_cu/rep-go 100 b nil) (_cu/rep-go 0 pad-b nil)))
+           (dels (_cu/rep-go 0 (vlmengine-max-batch e) nil)) (tables (append blocks (mru/rep-nil pad-b nil))))
+      (mru/update-i32-l3! sess pfx (vlmengine-bt e) (mru/block-table tables (vlmengine-mbps e)))
+      (mru/update-i32-l3! sess pfx (vlmengine-ctx e) ctxs) (mru/update-i32-l3! sess pfx (vlmengine-deltas e) dels)
+      (mru/update-i32-l3! sess pfx (vlmengine-tok e) toks) (l3/l3-call! sess "SYNC")
+      (mru/decode-steps-eager-common! warmup (lambda () (vlm-decode-step! sess e))) (l3/l3-call! sess "SYNC")
       (let* ((t0 (sys-time-ns))
-             (_r (run-n-steps sess e steps))
-             (_s (l3/l3-call! sess "SYNC"))
-             (t1 (sys-time-ns))
-             (_ce (check-err! sess e)))
+             (_r (mru/decode-steps-eager-common! steps (lambda () (vlm-decode-step! sess e))))
+             (_s (l3/l3-call! sess "SYNC")) (t1 (sys-time-ns)) (_ce (check-err! sess e)))
         (fx- t1 t0)))))
