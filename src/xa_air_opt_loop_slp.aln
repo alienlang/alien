@@ -1582,10 +1582,11 @@
            (j (xa-air-opt-loop-param-idx hps (car ns) 0)))
       (xa-air-opt-lv-u-rsel (cdr ns) rm c hps (cdr e) fx (if (fx>= j 0) env (put env (car ns) (car e)))
         (if (fx>= j 0) (xa-air-opt-l-fmm-put args j (car e) 0 nil) args)))))
-;; Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1, at least `m` vector iterations) and
+;; Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1 or xa-air-opt-lv-u-d1-ovl) and
 ;; the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
-(def- xa-air-opt-lv-u-pfx (fx iv dk cx wa plan (m i64))
-  (let* ((d1 (xa-air-opt-lv-u-d1 iv dk cx fx m)) (ms1 (if (null d1) nil (nth 3 d1)))
+(def- xa-air-opt-lv-u-pfx (fx iv dk cx wa plan (m i64) ovl-p)
+  (let* ((d1 (if ovl-p (xa-air-opt-lv-u-d1-ovl iv dk cx fx) (xa-air-opt-lv-u-d1 iv dk cx fx m)))
+         (ms1 (if (null d1) nil (nth 3 d1)))
          (xs (cond ((null d1) nil)
                ((fx= (vec-ref iv 13) 0) (cons (nth 1 d1) (vec nil (vec-ref ms1 1) (vec-ref ms1 2))))
                (t (xa-air-opt-loop-emit (vec nil (vec-ref ms1 1) (vec-ref ms1 2)) "lv_xs" "i64" "l.add"
@@ -1600,9 +1601,9 @@
          (rm (xa-air-opt-lv-u-routes (map-keys (vec-ref wa 3)) (vec-ref wa 3) (vec-ref wa 4) cx hps dps (map))))
     (list a2 (xa-air-opt-lv-u-rsel (map-keys rm) rm (if (null a2) c1 (car a2)) hps ms2a fx (map) dps) dps)))
 ;; Builds and assembles a trace or SLP rewrite.
-(def- xa-air-opt-lv-u-build (fn (fx vec) (lp vec) (iv vec) (dk vec) (cx vec) plan (wa vec) cm)
+(def- xa-air-opt-lv-u-build (fn (fx vec) (lp vec) (iv vec) (dk vec) (cx vec) plan (wa vec) cm ovl-p)
   (let* ((w128 (if (null plan) 2 (xa-air-opt-lv-vf (vec-ref plan 0))))
-         (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan (cond ((null plan) 3) ((fx>= w128 16) 1) (t 2))))
+         (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan (cond ((null plan) 3) ((fx>= w128 16) 1) (t 2)) ovl-p))
          (d1 (car pf)) (hb (nth 1 pf)) (vty (if (null plan) nil (list 'vec (vec-ref plan 0) w128)))
          (bm0 (cond (cm (put (map) "cm" t))
                     ((and (not (null plan)) (equal (vec-ref plan 0) "f64") (fx> (xa-list-len (vec-ref plan 4)) 6)) (put (map) "ibc" t))
@@ -1627,7 +1628,10 @@
                          (xa-air-opt-lv-press-ok-p (if (null vbst) vb0 vbst) vh (nth 2 sp) fx cm
                            (pairp (cdr (vec-ref plan 2))) (if (null vbst) nil vb0)))
                    vb0
-                   nil)))
+                   nil))
+             (ovl (if (and ovl-p (not (null vb)) (null vbst) (not (null plan)))
+                    (xa-air-opt-lv-ovl-slp-tail lp iv fx cx plan w128 (nth 1 d1) vh vb nil (nth 2 sp) rsel (nth 1 vbr))
+                    nil)))
         (if (null vb) nil
           (let* ((href (xa-air-bref (vec-ref lp 5) dps)) (vref (xa-air-bref (nth 1 vh) (nth 1 rsel)))
                  (wf (and (not (null a2)) (xa-air-opt-lv-u-has-w-p (vec-ref wa 5))))
@@ -1636,8 +1640,12 @@
                  (b2 (xa-air-mk-blk -1 d2-nm nil (xa-air-list-to-vec (reverse (vec-ref ms2 0)))
                        (if (null a2) (xa-air-opt-loop-jump vref) (xa-air-mk-term "br" (list (car a2) vref href) nil nil))
                        (if wf (list "lv-wdisp") nil)))
-                 (vhb (if wf (xa-air-opt-lv-mark-wfh (nth 0 vh)) (nth 0 vh)))
-                 (bs (if (null vbst) (list b1 b2 vhb vb) (list b1 b2 vhb vb vbst))))
+                 (vh0 (if (null ovl) (nth 0 vh) (nth 0 ovl)))
+                 (vhb (if wf (xa-air-opt-lv-mark-wfh vh0) vh0))
+                 (bs (cond
+                       ((not (null ovl)) (list b1 b2 vhb vb (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+                       ((null vbst) (list b1 b2 vhb vb))
+                       (t (list b1 b2 vhb vb vbst)))))
             (cons (xa-air-opt-loop-assemble fn fx lp (map) bs (vec-ref dk 0)) (nth 1 vh))))))))
 ;; NaN tests of a dual-width SLP dispatch: an ordered self-comparison per plain scalar of `nn` that is an invariant
 ;; leaf of `invs`, marked "nn:" in `bm` for xa-air-opt-lv-sv-comm-p (skipping keys already marked).
@@ -1653,7 +1661,8 @@
         (xa-air-opt-lv-slp-nn (cdr nn) invs cx ms conds bm)
         (xa-air-opt-lv-slp-nn (cdr nn) invs cx (cdr ce) (cons (car ce) conds) (put bm (cat "nn:" key) t))))))
 ;; One arm of a dual-width SLP rewrite at `w` lanes per vector.
-(def xa-air-opt-lv-u-arm (fx lp iv cx plan (w i64) lim pre-nm vb-nm vz-nm bm0 scmap rsel memo taken)
+;; Returns `(list vhdr pre vbody vh-name taken hvars vbst ovl-tail)` or nil.
+(def xa-air-opt-lv-u-arm (fx lp iv cx plan (w i64) lim pre-nm vb-nm vz-nm bm0 scmap rsel memo taken ovl-p)
   (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (vh (xa-air-opt-lv-mk-vhdr lp iv fx lim nil vb-nm nil taken))
          (bc (xa-air-opt-lv-slp-bcast (vec-ref plan 4) scmap (list 'vec (vec-ref plan 0) w) (vec nil (nth 5 vh) memo) bm0 fx))
@@ -1665,16 +1674,26 @@
          (wide-p (fx> w (xa-air-opt-lv-vf (vec-ref plan 0))))
          (hb (if (null vbr) nil
                (xa-air-opt-lv-hoist-fit (vec-ref (car bc) 0) (nth 0 vbr) (nth 2 vbr) vh bm fx wide-p multi
-                 '(13 12 11 10 9 8 7 6 5 4 3 2 1 0)))))
-    (if (null hb)
-      nil
-      (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
-            (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (nth 0 hb)))
-              (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (nth 1 rsel))) nil)
-            (nth 1 hb) (nth 1 vh) (nth 1 vbr) (nth 2 vh) (nth 2 hb)))))
+                 '(13 12 11 10 9 8 7 6 5 4 3 2 1 0))))
+         (pre-same (and (not (null hb)) (fx= (xa-list-len (nth 0 hb)) (xa-list-len (vec-ref (car bc) 0)))))
+         (ovl (if (and ovl-p pre-same (null (nth 2 hb)))
+                (xa-air-opt-lv-ovl-slp-tail lp iv fx cx plan w lim vh (nth 1 hb) vz-nm bm rsel (nth 1 vbr))
+                nil)))
+    (cond
+      ((null hb) nil)
+      ((not (null ovl))
+       (list (nth 0 ovl)
+             (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (nth 0 hb)))
+               (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (nth 1 rsel))) nil)
+             (nth 1 hb) (nth 1 vh) (nth 4 ovl) (nth 2 vh) nil (list (nth 1 ovl) (nth 2 ovl) (nth 3 ovl))))
+      (t
+       (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
+             (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (nth 0 hb)))
+               (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (nth 1 rsel))) nil)
+             (nth 1 hb) (nth 1 vh) (nth 1 vbr) (nth 2 vh) (nth 2 hb) nil)))))
 ;; Dual/triple-width SLP rewrite of `plan` (128-bit), `plan4` (256-bit), and optional `plan8` (512-bit AVX-512 f64/f32).
-(def- xa-air-opt-lv-u-dual (fn (fx vec) (lp vec) (iv vec) (dk vec) (cx vec) (plan vec) plan4 plan8 (wa vec) cm)
-  (let* ((w128 (xa-air-opt-lv-vf (vec-ref plan 0))) (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan 2))
+(def- xa-air-opt-lv-u-dual (fn (fx vec) (lp vec) (iv vec) (dk vec) (cx vec) (plan vec) plan4 plan8 (wa vec) cm ovl-p)
+  (let* ((w128 (xa-air-opt-lv-vf (vec-ref plan 0))) (pf (xa-air-opt-lv-u-pfx fx iv dk cx wa plan 2 ovl-p))
          (d1 (car pf)) (hb (nth 1 pf))
          (bm0 (cond (cm (put (map) "cm" t)) ((and (equal (vec-ref plan 0) "f64") (fx> (xa-list-len (vec-ref plan 4)) 6)) (put (map) "ibc" t)) (t (map))))
          (bm1 (if (not (null (vec-ref plan 7))) (put bm0 "i32b" (nth 0 (vec-ref plan 7))) bm0))
@@ -1682,24 +1701,39 @@
     (if (null sp) nil
       (let* ((d2 (xa-air-opt-lv-u-d2 fx lp dk cx wa (nth 0 sp) (nth 1 sp) (nth 2 d1))) (rsel (nth 1 d2)) (ms2 (nth 2 rsel))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref ms2 1)))
-             (arm2 (xa-air-opt-lv-u-arm fx lp iv cx plan w128 (nth 1 d1) (vec-ref nm 3) (vec-ref nm 5) nil (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (vec-ref nm 7)))
-             (lim4 (if (or (eq (vec-ref plan 5) 's) (eq (vec-ref plan4 5) 's2)) (nth 4 d1) (nth 1 d1)))
-             (arm4 (if (null arm2) nil (xa-air-opt-lv-u-arm fx lp iv cx plan4 (fx* 2 w128) lim4 (vec-ref nm 2) (vec-ref nm 4) (vec-ref nm 6) (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 4 arm2))))
+             (chk256-nm (if ovl-p (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_lv2" 0 (vec-ref fx 1) (vec-ref nm 7)) nil))
+             (chk256 (if (null chk256-nm) nil
+                       (xa-air-opt-lv-ovl-chk-blk chk256-nm (nth 4 d1) (nth 0 d1) (fx* (fx* 2 w128) (vec-ref iv 5))
+                         (vec-ref nm 2) (vec-ref nm 3) (put (vec-ref nm 7) chk256-nm t) fx)))
+             (tk0 (if (null chk256) (vec-ref nm 7) (nth 2 chk256)))
+             (arm2 (xa-air-opt-lv-u-arm fx lp iv cx plan w128 (nth 1 d1) (vec-ref nm 3) (vec-ref nm 5) nil (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) tk0 ovl-p))
+             (lim4 (cond ((not (null chk256)) (nth 0 chk256))
+                         ((or (eq (vec-ref plan 5) 's) (eq (vec-ref plan4 5) 's2)) (nth 4 d1))
+                         (t (nth 1 d1))))
+             (arm4 (if (null arm2) nil (xa-air-opt-lv-u-arm fx lp iv cx plan4 (fx* 2 w128) lim4 (vec-ref nm 2) (vec-ref nm 4) (vec-ref nm 6) (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 4 arm2) ovl-p)))
              (wf (and (not (null (nth 0 d2))) (xa-air-opt-lv-u-has-w-p (vec-ref wa 5))))
-             (r512 (if (or (null arm4) (null plan8)) nil (xa-air-opt-lv-u-avx512 fx lp iv cx plan8 d1 rsel sp ms2 wf (vec-ref nm 1) (nth 4 arm4)))))
-        (if (null arm4) nil (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512))))))
+             (r512 (if (or (null arm4) (null plan8)) nil (xa-air-opt-lv-u-avx512 fx lp iv cx plan8 d1 rsel sp ms2 wf (vec-ref nm 1) (nth 4 arm4) ovl-p))))
+        (if (null arm4) nil (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512 chk256-nm chk256))))))
 ;; Blocks of a dual/triple-width rewrite.
-(def- xa-air-opt-lv-u-dual-asm (fn (fx vec) (lp vec) (dk vec) (wa vec) d1 d2 (nm vec) arm2 arm4 r512)
+(def- xa-air-opt-lv-u-dual-asm (fn (fx vec) (lp vec) (dk vec) (wa vec) d1 d2 (nm vec) arm2 arm4 r512 chk256-nm chk256)
   (let* ((a2 (nth 0 d2)) (ms2 (nth 2 (nth 1 d2))) (href (xa-air-bref (vec-ref lp 5) (nth 2 d2)))
          (sref (xa-air-bref0 (if (null r512) (vec-ref nm 1) (nth 0 r512)))) (wf (and (not (null a2)) (xa-air-opt-lv-u-has-w-p (vec-ref wa 5))))
-         (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (if (null r512) (nth 4 arm4) (nth 3 r512)) fx))
+         (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (if (null chk256-nm) (vec-ref nm 2) chk256-nm)
+                (vec-ref nm 3) (if (null r512) (nth 4 arm4) (nth 3 r512)) fx))
          (b1 (xa-air-opt-loop-disp-blk dk (nth 3 d1) (xa-air-mk-term "br" (list (nth 2 d1) (xa-air-bref0 (vec-ref nm 0)) href) nil nil)))
          (b2 (xa-air-mk-blk -1 (vec-ref nm 0) nil (xa-air-list-to-vec (reverse (vec-ref ms2 0)))
                (if (null a2) (xa-air-opt-loop-jump sref) (xa-air-mk-term "br" (list (car a2) sref href) nil nil)) (if wf (list "lv-wdisp") nil)))
-         (vz (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4)))
          (h4 (if wf (xa-air-opt-lv-mark-wfh (nth 0 arm4)) (nth 0 arm4))) (h2 (if wf (xa-air-opt-lv-mark-wfh (nth 0 arm2)) (nth 0 arm2)))
-         (bl4 (if (null (nth 6 arm4)) (list (nth 1 arm4) h4 (nth 2 arm4) vz) (list (nth 1 arm4) h4 (nth 2 arm4) (nth 6 arm4) vz)))
-         (bl2 (if (null (nth 6 arm2)) (list (nth 1 arm2) h2 (nth 2 arm2)) (list (nth 1 arm2) h2 (nth 2 arm2) (nth 6 arm2))))
+         (ov4 (nth 7 arm4)) (ov2 (nth 7 arm2))
+         (bl4a (cond
+                 ((not (null ov4)) (append (list (nth 1 arm4) h4 (nth 2 arm4)) ov4))
+                 ((null (nth 6 arm4)) (list (nth 1 arm4) h4 (nth 2 arm4) (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4))))
+                 (t (list (nth 1 arm4) h4 (nth 2 arm4) (nth 6 arm4) (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4))))))
+         (bl4 (if (null chk256) bl4a (cons (nth 1 chk256) bl4a)))
+         (bl2 (cond
+                ((not (null ov2)) (append (list (nth 1 arm2) h2 (nth 2 arm2)) ov2))
+                ((null (nth 6 arm2)) (list (nth 1 arm2) h2 (nth 2 arm2)))
+                (t (list (nth 1 arm2) h2 (nth 2 arm2) (nth 6 arm2)))))
          (vhs (list (nth 3 arm2) (nth 3 arm4))))
     (cons (xa-air-opt-lv-avx2-eff (xa-air-opt-loop-assemble fn fx lp (map)
             (append (list b1 b2) (append (if (null r512) nil (nth 1 r512)) (cons (car sel) (append bl4 bl2)))) (vec-ref dk 0)))
@@ -1716,12 +1750,12 @@
     ((eq (car (car chks)) 'w) t)
     (t (xa-air-opt-lv-u-has-w-p (cdr chks)))))
 ;; SLP rewrite of `plan`.
-(def- xa-air-opt-lv-u-slp (fn fx lp iv dk cx plan wa plan4 plan8)
-  (let* ((d0 (if (null plan4) nil (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa t)))
-         (d (if (or (not (null d0)) (null plan4)) d0 (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa nil))))
+(def- xa-air-opt-lv-u-slp (fn fx lp iv dk cx plan wa plan4 plan8 ovl-p)
+  (let* ((d0 (if (null plan4) nil (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa t ovl-p)))
+         (d (if (or (not (null d0)) (null plan4)) d0 (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa nil ovl-p))))
     (if (not (null d)) d
-      (let ((r (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa t)))
-        (if (null r) (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa nil) r)))))
+      (let ((r (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa t ovl-p)))
+        (if (null r) (xa-air-opt-lv-u-build fn fx lp iv dk cx plan wa nil ovl-p) r)))))
 ;; The plan of a two-latch trace when it also runs 256-bit vectors (every lane group a multiple of 2*vf lanes and
 ;; every value-tree op supported at 256-bit width by xa-air-opt-lv-w4-ety-p), else nil.
 (def- xa-air-opt-lv-w4-plan (plan)
@@ -1970,8 +2004,9 @@
                           (or (null (vec-ref plan 7)) (not (and (< (nth 0 (vec-ref plan 7)) 2147483648) (pairp (nth 2 (vec-ref plan 7))))))
                           (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref plan 2) nil) (vec-ref plan 0) (map)))
                    (if s2-p (xa-air-opt-lv-s2-plan wa cx c 4) (xa-air-opt-lv-s-plan wa cx c (fx* 4 vf))) nil))
-             (plan8 (if (and (not (null p8)) (xa-air-opt-lv-non-noov-sub-p (vec-ref p8 3) (vec-ref plan 3))) p8 nil)))
-        (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp2 iv2 dk cx plan wa plan4 plan8))))))
+             (plan8 (if (and (not (null p8)) (xa-air-opt-lv-non-noov-sub-p (vec-ref p8 3) (vec-ref plan 3))) p8 nil))
+             (ovl-p (if (or s2-p (null plan)) nil (xa-air-opt-lv-slp-ovl-ok-p fn iv plan fx))))
+        (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp2 iv2 dk cx plan wa plan4 plan8 ovl-p))))))
 ;; True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`).
 (def- xa-air-opt-lv-u-facc-p (hps hinv (pidx i64) (k i64))
   (cond
@@ -2002,11 +2037,11 @@
                            (or (null (vec-ref p4 7)) (not (and (< (nth 0 (vec-ref p4 7)) 2147483648) (pairp (nth 2 (vec-ref p4 7))))))
                            (xa-air-opt-lv-w8-ops-p (xa-air-opt-lv-ms-trees (vec-ref p4 2) nil) (vec-ref p4 0) (map))
                            (xa-air-opt-lv-w4-gs-p (vec-ref p4 2) (cond ((equal (vec-ref p4 0) "i8") 64) ((or (equal (vec-ref p4 0) "f32") (equal (vec-ref p4 0) "i32")) 16) (t 8)))) p4 nil))
-              (r (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp iv dk cx plan wa p4 p8))))
+              (r (if (null plan) nil (xa-air-opt-lv-u-slp fn fx lp iv dk cx plan wa p4 p8 nil))))
          (cond
            ((not (null r)) r) ((and (not (null plan)) (null (cdr (vec-ref plan 2)))) nil)
            ((or (null (vec-ref wa 5)) (xa-air-opt-lv-u-facc-p hps hinv (vec-ref iv 0) 0)) nil)
-           (t (xa-air-opt-lv-u-build fn fx lp iv dk cx nil wa nil))))))))
+           (t (xa-air-opt-lv-u-build fn fx lp iv dk cx nil wa nil nil))))))))
 
 ;;; ============================================================================
 ;;; 5. Counted-Loop FFI Guard Versioning (W16A)
