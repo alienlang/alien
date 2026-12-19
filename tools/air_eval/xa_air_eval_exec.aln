@@ -689,6 +689,8 @@
          (values t (xaire-mk-i64 (i32-vec-len dv))))
         ((and (u8-vecp dv) (= off 3))
          (values t (xaire-mk-i64 (u8-vec-len dv))))
+        ((and (strbufp dv) (= off 3))
+         (values t (xaire-mk-i64 (strbuf-len dv))))
         ((and (stringp dv) (= off 6))
          (values t (xaire-mk-i64 (len dv))))
         ((and (stringp dv) (equal mty "i8") (>= off 14))
