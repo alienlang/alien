@@ -1508,7 +1508,9 @@ static bool rt_os_mm_add_and_alloc(RtState *st, RtOsChan *c, const RtOsRec *all,
             int ls = c->mc_sock_fd1 - 1, exp_fd = c->mc_exp_fd1 - 1;
             bool ok = (ls >= 0 && exp_fd >= 0);
             int served = 0;
+#if defined(__linux__)
             uint32_t served_mask = 0u;
+#endif
             uid_t my_uid = getuid();
             int64_t dl = rt_fx_now_ns() + 3000000000LL;
             while (ok && served < c->W - 1) {
@@ -1544,7 +1546,9 @@ static bool rt_os_mm_add_and_alloc(RtState *st, RtOsChan *c, const RtOsRec *all,
                 bool sent = rt_os_mm_send_fd(cs, exp_fd);
                 close(cs);
                 if (!sent) { ok = false; break; }
+#if defined(__linux__)
                 served_mask |= (1u << matched_rank);
+#endif
                 served++;
             }
             if (c->mc_sock_fd1 > 0) { close(c->mc_sock_fd1 - 1); c->mc_sock_fd1 = 0; }

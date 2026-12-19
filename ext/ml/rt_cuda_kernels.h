@@ -196,6 +196,7 @@ static bool rt_cuda_parse_glibc_legacy_hwcaps(const char *ver) {
 }
 #endif
 
+#if defined(__x86_64__)
 /* Resolves glibc < 2.37 GLRO(dl_platform) on x86-64 (sysdeps/x86/cpu-features.c:752-757):
  * GenuineIntel overrides AT_PLATFORM to "xeon_phi" (usable AVX512CD + AVX512ER + AVX512PF + ZMM,
  * without requiring active AVX512F) or "haswell" (AVX2 + FMA + BMI1 + BMI2 + LZCNT + MOVBE +
@@ -209,7 +210,9 @@ static const char *rt_cuda_resolve_legacy_platform_x86(
     }
     return at_platform;
 }
+#endif
 
+#if defined(__linux__)
 static void rt_cuda_apply_hwcap_mask_tok(const char *tok, size_t len, unsigned *mask_bits) {
     if (len == 9 && memcmp(tok, "x86-64-v2", 9) == 0) *mask_bits |= 1u;
     else if (len == 9 && memcmp(tok, "x86-64-v3", 9) == 0) *mask_bits |= 2u;
@@ -351,6 +354,7 @@ static bool rt_cuda_parse_cmdline_hwcaps(RtCudaHwcapsCtx *ctx, char *err_path, s
     }
     return true;
 }
+#endif
 
 /* Computes active glibc-hwcaps bitmask, legacy subdirs, and ld.so cmdline options once per scan.
  * On glibc >= 2.33 x86-64, reads glibc's own post-tunables active CPU feature bitmap directly via
@@ -727,7 +731,7 @@ static bool rt_cuda_nvidia_driver_present(char *found_path, size_t found_cap) {
     return false;
 }
 
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
+#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
 /* Detect unreadable (mode 000 file/dir) libcuda.so.1 entries or dangling symlinks on the exact
  * glibc loader search path for this runtime object (self_lmap).
  * Queries ONLY self_lmap via dladdr1(..., RTLD_DL_LINKMAP) + dlinfo(self_lmap, RTLD_DI_SERINFO):
