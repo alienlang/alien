@@ -2828,7 +2828,7 @@
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
            (ni (cond
                  ((and (equal op "l.ne") (pairp ds) (null (cdr ds)) (has flips (xa-air-v-dst-name (car ds))))
-                  (xa-air-mk-inst ds "l.eq" as (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                  (xa-air-mk-inst ds "l.eq" as nil (xa-air-inst-src ins) nil))
                  ((and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (car as)) 'var)
                        (has flips (xa-air-v-op-arg1 (car as))))
                   (xa-air-mk-inst ds "l.select" (list (nth 0 as) (nth 2 as) (nth 1 as))

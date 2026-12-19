@@ -1617,3 +1617,203 @@
     (if (and ok-gas ok-ge ok-elf ok-dd ok-jit ok-a64)
       "OK"
       (error (cat "compact-data4 selftest failed: " (str (list ok-gas ok-ge ok-elf ok-dd ok-jit ok-a64)))))))
+
+;; Count total instructions across all blocks of AIR function `fn`.
+(def- xa-be-wasm-st-fn-ninsts-loop (blks b nb acc)
+  (if (fx>= b nb) acc
+    (xa-be-wasm-st-fn-ninsts-loop blks (fx+ b 1) nb (fx+ acc (vec-len (xa-air-blk-insts (vec-ref blks b)))))))
+
+(def- xa-be-wasm-st-fn-ninsts (fn)
+  (let ((blks (xa-air-fn-blocks fn))) (xa-be-wasm-st-fn-ninsts-loop blks 0 (vec-len blks) 0)))
+
+;; Build `n` chained prelude `l.add` instructions in O(n) via reverse chunk list `acc`.
+(def- xa-be-wasm-st-mk-pre-rev (i n prev acc)
+  (if (fx>= i n) acc
+    (let ((nm (cat "p" (str i))))
+      (xa-be-wasm-st-mk-pre-rev (fx+ i 1) n nm
+        (cons (cat " (= (" nm " i64) (l.add " prev " (i " (str (fx+ i 1)) ")))") acc)))))
+
+;; Build `priv` arm-private `l.add` instructions for key `ks` starting from `prev`; returns `(cons final-var acc)`.
+(def- xa-be-wasm-st-mk-priv-rev (ks j priv prev acc)
+  (if (fx>= j priv) (cons prev acc)
+    (let ((nm (cat "v" ks "_" (str j))))
+      (xa-be-wasm-st-mk-priv-rev ks (fx+ j 1) priv nm
+        (cons (cat " (= (" nm " i64) (l.add " prev " (i " (if (fx= j 0) ks "1") ")))") acc)))))
+
+;; Build `hi..lo` descending-key tail `l.select` chain (innermost `hi`, outermost `lo`) in O(na * priv).
+(def- xa-be-wasm-st-mk-tail-desc (k lo lastp priv prev acc)
+  (if (fx< k lo) acc
+    (let* ((ks (str k))
+           (c-op (cat " (= (c" ks " b1) (l.eq x (i " ks ")))"))
+           (pr (xa-be-wasm-st-mk-priv-rev ks 0 priv lastp (cons c-op acc)))
+           (s-op (cat " (= (r" ks " i64) (l.select c" ks " " (car pr) " " prev "))")))
+      (xa-be-wasm-st-mk-tail-desc (fx- k 1) lo lastp priv (cat "r" ks) (cons s-op (cdr pr))))))
+
+;; Build a synthetic `switch` AIR-L function with `np` prelude ops, `na` tail arms, `priv` private ops/arm,
+;; and default operand set to `lastp` (`dflt-shared = t`) or `"y"` (`dflt-shared = nil`).
+(def- xa-be-wasm-st-mk-sw-case (np na priv dflt-shared)
+  (let* ((pre (xa-be-wasm-st-mk-pre-rev 0 np "y" nil))
+         (lastp (if (fx= np 0) "y" (cat "p" (str (fx- np 1)))))
+         (dflt (if dflt-shared lastp "y"))
+         (arms (xa-be-wasm-st-mk-tail-desc (fx+ 3 na) 4 lastp priv dflt pre))
+         (head (cat "(air-module m (func sw_cap ((x i64) (y i64)) -> (i64) "
+                    "(block b0 ((x i64) (y i64)) (switch x ((i 0) a0) ((i 1) a1) ((i 2) a2) ((i 3) a3) (default bd))) "
+                    "(block a0 () (ret (i 10))) (block a1 () (ret (i 11))) "
+                    "(block a2 () (ret (i 12))) (block a3 () (ret (i 13))) (block bd () "))
+         (src (cat head (xa-join-rev arms) " (ret r4))))")))
+    (car (xa-air-mod-funcs (cdr (xa-air-parse-str src))))))
+
+;; Build a synthetic `switch` AIR-L function with `npre` unused prelude ops + 2 tail ops (`ndb = npre + 2`).
+(def- xa-be-wasm-st-mk-sw-ndb (npre)
+  (let* ((pre (xa-be-wasm-st-mk-pre-rev 0 npre "y" nil))
+         (src (cat "(air-module m (func sw_ndb ((x i64) (y i64)) -> (i64) "
+                   "(block b0 ((x i64) (y i64)) (switch x ((i 0) a0) ((i 1) a1) ((i 2) a2) ((i 3) a3) (default bd))) "
+                   "(block a0 () (ret (i 10))) (block a1 () (ret (i 11))) "
+                   "(block a2 () (ret (i 12))) (block a3 () (ret (i 13))) (block bd () "
+                   (xa-join-rev pre) " (= (c4 b1) (l.eq x (i 4))) (= (r4 i64) (l.select c4 (i 40) y)) (ret r4))))")))
+    (car (xa-air-mod-funcs (cdr (xa-air-parse-str src))))))
+
+;; Verify `xa-be-wasm-dedup-loop` alignment (8B/16B) & consecutive-label soundness plus `xa-be-wasm-sw-verify-ssa-fn` hardening.
+(def- xa-be-wasm-st-sw-hardening-dedup-v () -> bool
+  (let* (;; 1. `xa-be-wasm-dedup-loop`: `xstr_*` aligns to 8B when `pend-al = 0`; pending align16 stays 16B on canonical copies.
+         (xs1 '((50) (0 "xen_0") (48 "abc") (0 "xstr_1") (46 6160) (46 1) (48 "a") (49 7)
+                (50) (0 "xstr_2") (46 6160) (46 1) (48 "a") (49 7)))
+         (dd1 (xa-be-wasm-dedup-loop xs1 0 (map) (map) nil))
+         (am1 (xa-be-wasm-apply-aliases (cdr dd1) (cdr (xa-be-wasm-data-pass1 (car dd1) 16 (map)))))
+         (xs1b '((50) (0 "pad16") (46 1) (51) (0 "xstr_16") (46 6160) (46 2) (51) (0 "xstr_16b") (46 6160) (46 2)))
+         (dd1b (xa-be-wasm-dedup-loop xs1b 0 (map) (map) nil))
+         (am1b (xa-be-wasm-apply-aliases (cdr dd1b) (cdr (xa-be-wasm-data-pass1 (car dd1b) 16 (map)))))
+         (ok-da (and (fx= (mod (get am1 "xstr_1") 8) 0) (equal (get am1 "xstr_2") (get am1 "xstr_1"))
+                     (fx= (mod (get am1b "xstr_16") 16) 0) (equal (get am1b "xstr_16b") (get am1b "xstr_16"))))
+         ;; 2. `xa-be-wasm-dedup-loop`: consecutive label before a duplicate (with or without intervening align) never aliases/dangles.
+         (xs2 '((0 "xen_1") (48 "foo") (0 "outer_lbl") (0 "xen_2") (48 "foo") (0 "next_lbl") (48 "bar") (0 "xen_3") (48 "foo")))
+         (dd2 (xa-be-wasm-dedup-loop xs2 0 (map) (map) nil))
+         (am2 (xa-be-wasm-apply-aliases (cdr dd2) (cdr (xa-be-wasm-data-pass1 (car dd2) 16 (map)))))
+         (xs2b '((50) (0 "xen_1") (48 "foo") (0 "outer_lbl") (50) (0 "xen_2") (48 "foo") (0 "next_lbl") (48 "bar")))
+         (dd2b (xa-be-wasm-dedup-loop xs2b 0 (map) (map) nil))
+         (am2b (xa-be-wasm-apply-aliases (cdr dd2b) (cdr (xa-be-wasm-data-pass1 (car dd2b) 16 (map)))))
+         (ok-dl (and (not (equal (get am2 "outer_lbl") (get am2 "next_lbl")))
+                     (equal (get am2 "outer_lbl") (get am2 "xen_2"))
+                     (equal (get (cdr dd2) "xen_3") "xen_1")
+                     (not (equal (get am2b "outer_lbl") (get am2b "next_lbl")))
+                     (null (get (cdr dd2b) "xen_2"))
+                     (not (equal (get am2b "xen_2") (get am2b "xen_1")))))
+         ;; 3. `xa-be-wasm-sw-verify-ssa-fn`: stale valtbl metadata, edge arity/type/null-opnd mismatch, entry param type,
+         ;;    non-CFG `blk-ref`/`sw-arm` inside ordinary instructions, bad `blk-id`, and stray `blkidx` entry must fail closed.
+         (s3 (cat "(air-module m (func g ((x i64)) -> (i64) (block b0 ((x i64)) (jump b1)) "
+                  "(block b1 () (= (z i64) (l.add x (i 2))) (= (y i64) (l.add x (i 1))) (ret (i 0)))))"))
+         (f3 (car (xa-air-mod-funcs (cdr (xa-air-parse-str s3)))))
+         (vt3 (xa-air-fn-valtbl f3)) (ye (get vt3 "y")) (xe (get vt3 "x"))
+         (mkf3 (lambda (blks vt bi)
+                 (xa-air-mk-fn (xa-air-fn-name f3) (xa-air-fn-params f3) (xa-air-fn-rets f3)
+                   (xa-air-fn-effects f3) (xa-air-fn-caps f3) blks vt (xa-air-fn-valord f3) bi (xa-air-fn-attrs f3))))
+         (bad-ybid (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "y" (list "y" (nth 1 ye) (nth 2 ye) 0 (nth 4 ye) (nth 5 ye))) (xa-air-fn-blkidx f3)))
+         (bad-yiix (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "y" (list "y" (nth 1 ye) (nth 2 ye) (nth 3 ye) 0 (nth 5 ye))) (xa-air-fn-blkidx f3)))
+         (bad-yty (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "y" (list "y" "f64" (nth 2 ye) (nth 3 ye) (nth 4 ye) (nth 5 ye))) (xa-air-fn-blkidx f3)))
+         (bad-xbid (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "x" (list "x" (nth 1 xe) (nth 2 xe) 1 (nth 4 xe) (nth 5 xe))) (xa-air-fn-blkidx f3)))
+         (bad-xiix (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "x" (list "x" (nth 1 xe) (nth 2 xe) (nth 3 xe) 0 "l.add")) (xa-air-fn-blkidx f3)))
+         (bad-xty (funcall mkf3 (xa-air-fn-blocks f3) (put vt3 "x" (list "x" "f64" (nth 2 xe) (nth 3 xe) (nth 4 xe) (nth 5 xe))) (xa-air-fn-blkidx f3)))
+         (bad-bi (funcall mkf3 (xa-air-fn-blocks f3) vt3 (put (xa-air-fn-blkidx f3) "ghost" 0)))
+         (b30 (vec-ref (xa-air-fn-blocks f3) 0)) (b31 (vec-ref (xa-air-fn-blocks f3) 1))
+         (bad-bid (funcall mkf3 (xa-air-list-to-vec (list b30
+                                  (xa-air-mk-blk 99 (xa-air-blk-name b31) (xa-air-blk-params b31)
+                                    (xa-air-blk-insts b31) (xa-air-blk-term b31) (xa-air-blk-attrs b31))))
+                    vt3 (xa-air-fn-blkidx f3)))
+         (f3e (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+                "(air-module m (func ge ((x f64)) -> (i64) (block b0 ((x f64)) (jump (b1 x))) (block b1 ((p i64)) (ret p))))")))))
+         (f3m (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+                "(air-module m (func gm ((x i64)) -> (i64) (block b0 ((x i64)) (jump (b1 x))) (block b1 ((p i64)) (ret p))))")))))
+         (f3b (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+                "(air-module m (func gb ((x i64)) -> (i64) (block b0 ((x i64)) (jump (b1 x))) (block b1 ((p i64)) (ret p)) (block b2 () (ret (i 0)))))")))))
+         (with-t0 (lambda (fn tm)
+                    (let* ((bs (xa-air-fn-blocks fn)) (b0 (vec-ref bs 0))
+                           (nb0 (xa-air-mk-blk 0 (xa-air-blk-name b0) (xa-air-blk-params b0) (xa-air-blk-insts b0) tm nil)))
+                      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                        (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                        (xa-air-opt-h-merge-blks bs 0 (vec-len bs) (put (map) 0 nb0) nil)
+                        (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
+         (bad-e-extra (funcall with-t0 f3m (xa-air-mk-term "jump" '((blk-ref "b1" ((var "x") (var "x")))) nil nil)))
+         (bad-e-miss (funcall with-t0 f3m (xa-air-mk-term "jump" '((blk-ref "b1" nil)) nil nil)))
+         (bad-e-bref (funcall with-t0 f3b (xa-air-mk-term "jump" '((blk-ref "b1" ((blk-ref "b2" nil)))) nil nil)))
+         (bad-ep (funcall mkf3 (xa-air-list-to-vec (list (xa-air-mk-blk 0 "b0" '(("x" "f64" nil))
+                                   (xa-air-blk-insts b30) (xa-air-blk-term b30) nil) b31)) vt3 (xa-air-fn-blkidx f3)))
+         (i3z (xa-air-mk-inst '(("z" "i64")) "l.add" '((var "x") (imm-i 2)) nil nil nil))
+         (bad-iuse (funcall mkf3 (xa-air-list-to-vec (list b30
+                                   (xa-air-mk-blk 1 "b1" nil
+                                     (xa-air-list-to-vec (list i3z (xa-air-mk-inst '(("y" "i64")) "l.add" '((blk-ref "b1" nil) (imm-i 1)) nil nil nil)))
+                                     (xa-air-blk-term b31) nil))) vt3 (xa-air-fn-blkidx f3)))
+         (bad-iuse-sw (funcall mkf3 (xa-air-list-to-vec (list b30
+                                      (xa-air-mk-blk 1 "b1" nil
+                                        (xa-air-list-to-vec (list i3z (xa-air-mk-inst '(("y" "i64")) "l.add" '((sw-arm 0 (blk-ref "b1" nil)) (imm-i 1)) nil nil nil)))
+                                        (xa-air-blk-term b31) nil))) vt3 (xa-air-fn-blkidx f3)))
+         (f-hce (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+                  "(air-module m (func fhce ((x i64)) -> (i64) (block b0 ((x i64)) (h.catch.enter (blk hnd)) (h.catch.exit) (ret x)) (block hnd () (ret x))))")))))
+         (f-hcs (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+                  "(air-module m (func fhcs ((x val)) -> (val) (block b0 ((x val)) (= (r val) (h.case x (foo (b1)) (default (b2)))) (ret r)) (block b1 () (ret x)) (block b2 () (ret x))))")))))
+         (ok-v (and (xa-be-wasm-sw-verify-ssa-fn f3) (xa-be-wasm-sw-verify-ssa-fn f3m)
+                    (xa-be-wasm-sw-verify-ssa-fn f-hce) (xa-be-wasm-sw-verify-ssa-fn f-hcs)
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-ybid)) (not (xa-be-wasm-sw-verify-ssa-fn bad-yiix))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-yty)) (not (xa-be-wasm-sw-verify-ssa-fn bad-xbid))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-xiix)) (not (xa-be-wasm-sw-verify-ssa-fn bad-xty))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-bi)) (not (xa-be-wasm-sw-verify-ssa-fn bad-bid))
+                    (not (xa-be-wasm-sw-verify-ssa-fn f3e)) (not (xa-be-wasm-sw-verify-ssa-fn bad-e-extra))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-e-miss)) (not (xa-be-wasm-sw-verify-ssa-fn bad-e-bref))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-ep)) (not (xa-be-wasm-sw-verify-ssa-fn bad-iuse))
+                    (not (xa-be-wasm-sw-verify-ssa-fn bad-iuse-sw)))))
+    (and ok-da ok-dl ok-v)))
+
+;; Verify `xa-be-wasm-sw-unfold` duplicated-growth cost model, exact cap boundaries, cheap jump-table shrinks, and `l.ne` flip stripping.
+(def- xa-be-wasm-st-sw-hardening-unfold-fl () -> bool
+  (let* (;; 4. Cheap arm-private jump-table unfolds must shrink rather than being blocked.
+         (r-c43 (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 0 43 1 nil) t))
+         (r-c120 (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 0 120 1 nil) t))
+         (r-c33 (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 0 33 2 nil) t))
+         (r-p13 (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 0 4 13 nil) t))
+         (r-p1a40 (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 1 40 1 t) t))
+         (ok-shrink (and (fx= (vec-len (xa-air-fn-blocks r-c43)) 49) (fx= (xa-be-wasm-st-fn-ninsts r-c43) 43)
+                         (fx= (vec-len (xa-air-fn-blocks r-c120)) 126) (fx= (xa-be-wasm-st-fn-ninsts r-c120) 120)
+                         (fx= (vec-len (xa-air-fn-blocks r-c33)) 39) (fx= (xa-be-wasm-st-fn-ninsts r-c33) 66)
+                         (fx= (vec-len (xa-air-fn-blocks r-p13)) 10) (fx= (xa-be-wasm-st-fn-ninsts r-p13) 52)
+                         (fx= (vec-len (xa-air-fn-blocks r-p1a40)) 46) (fx= (xa-be-wasm-st-fn-ninsts r-p1a40) 81)))
+         ;; Exact `ndb` (768 vs 769), per-arm dup (12 vs 13, both `dflt`-shared and arm-to-arm shared), total dup (64 vs 65), and scan-past-cap.
+         (r-ndb-ok (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-ndb 766) t))
+         (r-ndb-hi (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-ndb 767) t))
+         (r-arm-ok (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 12 1 1 t) t))
+         (r-arm-hi (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 13 1 1 t) t))
+         (r-sh-ok (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 12 2 1 nil) t))
+         (r-sh-hi (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 13 2 1 nil) t))
+         (r-tot-ok (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 8 8 1 t) t))
+         (r-tot-hi (xa-be-wasm-opt-switch-leaf-fn (xa-be-wasm-st-mk-sw-case 5 13 1 t) t))
+         (s2sw (cat "(air-module m (func sw_two ((c b1) (x i64) (y i64)) -> (i64) "
+                    "(block b0 ((c b1) (x i64) (y i64)) (br c s1 s2)) "
+                    "(block s1 () (switch x ((i 0) a0) ((i 1) a1) ((i 2) a2) ((i 3) a3) (default d1))) "
+                    "(block a0 () (ret (i 1))) (block a1 () (ret (i 2))) (block a2 () (ret (i 3))) (block a3 () (ret (i 4))) "
+                    "(block d1 () " (xa-join-rev (xa-be-wasm-st-mk-tail-desc 5 4 "p12" 1 "p12" (xa-be-wasm-st-mk-pre-rev 0 13 "y" nil)))
+                    " (ret r4)) "
+                    "(block s2 () (switch x ((i 0) b1) ((i 1) b2) ((i 2) b3) ((i 3) b4) (default d2))) "
+                    "(block b1 () (ret (i 5))) (block b2 () (ret (i 6))) (block b3 () (ret (i 7))) (block b4 () (ret (i 8))) "
+                    "(block d2 () (= (k4 b1) (l.eq x (i 4))) (= (u4 i64) (l.add y (i 4))) "
+                    "(= (q4 i64) (l.select k4 u4 y)) (ret q4))))"))
+         (r-2sw (xa-be-wasm-opt-switch-leaf-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str s2sw)))) t))
+         (ok-cap (and (fx= (vec-len (xa-air-fn-blocks r-ndb-ok)) 7) (fx= (vec-len (xa-air-fn-blocks r-ndb-hi)) 6)
+                      (fx= (vec-len (xa-air-fn-blocks r-arm-ok)) 7) (fx= (vec-len (xa-air-fn-blocks r-arm-hi)) 6)
+                      (fx= (vec-len (xa-air-fn-blocks r-sh-ok)) 8) (fx= (vec-len (xa-air-fn-blocks r-sh-hi)) 6)
+                      (fx= (vec-len (xa-air-fn-blocks r-tot-ok)) 14) (fx= (vec-len (xa-air-fn-blocks r-tot-hi)) 6)
+                      (fx= (vec-len (xa-air-fn-blocks r-2sw)) 14)))
+         ;; 5. `xa-be-wasm-flip-select-blks`: flipping `l.ne` -> `l.eq` strips stale `facts`/`attrs` and swaps `l.select` arms.
+         (i-ne (xa-air-mk-inst '(("c" "b1")) "l.ne" '((var "x") (imm-i 0)) '(("nonnil")) nil '(("k0" "fix"))))
+         (i-sel (xa-air-mk-inst '(("r" "i64")) "l.select" '((var "c") (imm-i 10) (imm-i 20)) nil nil nil))
+         (blk-fl (xa-air-mk-blk 0 "b0" '(("x" "i64" nil)) (xa-air-list-to-vec (list i-ne i-sel))
+                   (xa-air-mk-term "ret" '((var "r")) nil nil) nil))
+         (blks-fl (xa-air-list-to-vec (list blk-fl)))
+         (r-fl (xa-be-wasm-flip-select-blks blks-fl 0 1 (xa-be-wasm-ucnt-blks blks-fl 0 1 (map)) nil nil))
+         (fl-is (xa-air-blk-insts (vec-ref (car r-fl) 0)))
+         (eq-ins (vec-ref fl-is 0)) (sel-ins (vec-ref fl-is 1))
+         (ok-fl (and (cdr r-fl) (equal (str (xa-air-inst-op eq-ins)) "l.eq")
+                     (null (xa-air-inst-facts eq-ins)) (null (xa-air-inst-attrs eq-ins))
+                     (equal (xa-air-inst-args sel-ins) '((var "c") (imm-i 20) (imm-i 10))))))
+    (and ok-shrink ok-cap ok-fl)))
+
+;; Entry point verifying dedup alignment/labels, standalone SSA verifier, switch unfold budget, and select flip hardening.
+(def xa-be-wasm-st-sw-hardening-checks () -> bool
+  (and (xa-be-wasm-st-sw-hardening-dedup-v) (xa-be-wasm-st-sw-hardening-unfold-fl)))
