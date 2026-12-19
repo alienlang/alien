@@ -23,6 +23,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
   - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
   - [Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)](#zero-copy-ffi-simd-linear-algebra-ffi-2)
+  - [Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)](#foreign-memory-64-bit--pointer-loadsstores-ffi-6)
   - [Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)](#per-thread-gc-rooted-ffi-library-handles-ffi-8)
   - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
@@ -596,7 +597,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/xa_air_lower_plan.aln#L1206) *(form)*:**
+- **[`map`](../src/xa_air_lower_plan.aln#L1212) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -948,6 +949,35 @@ Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed eithe
 - **`ext-bytes-f32-certify-slab`:** `(ext-bytes-f32-certify-slab v byte-off n-nodes dim check-cosine) -> bool` (pure). Zero-allocation AVX2+FMA / NEON / scalar validator verifying all `n-nodes * dim` IEEE-754 `f32` lanes at `v[byte-off..)` are finite, non-`-0.0`, and `|x| <= 2^30`, plus exact cosine unit-norm `[0.999999, 1.000001]` (`== 1.0` for `dim == 1`) with dimension-scaled boundary fallback to exact left-to-right `f64` accumulation when `check-cosine != 0`.
 - **`ext-bytes-f32-beam-search`:** `(ext-bytes-f32-beam-search q v meta s) -> f64-vec` (pure, FBIP on `!f64-vec` `s`). Native zero-allocation layer-0 HNSW CSR beam search directly over `ext-bytes` (`meta`: 9-lane `i64-vec` `[vec-off, dim, n, l0-off, l0-nbr, e0, pk-off, start-u, ef]`, `s`: scratch/result `f64-vec` with `s[2] = ccap`), using 4-row AVX2+FMA / NEON gather-dot with deterministic `(dist ASC, pk ASC)` tie admission, upfront overflow-safe `udiv` section checks, and per-hop sandbox fuel accounting.
 - **`ffi-ext-bytes-wrap`:** `(ffi-ext-bytes-wrap slot-tok) -> ext-bytes` (`!ffi`, native only). Construct a host-mapped `ext-bytes` descriptor for a canonical live slot token registered on the calling host thread via `<pfx>alien_ext_bytes_register`.
+
+### Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)
+
+Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian foreign memory scalar builtins (see [Multi-Target & FFI](MULTI-TARGET.md#foreign-memory-builtins-ffi-) for the full `ffi-*` family). Every `ptr` argument unboxes via `rt_ffi_val_to_u64` on the slow path so unsigned 64-bit addresses including ARM64/Android TBI bit-63-set heap pointers (`0xb4...`) are accepted without sign-extension or truncation. Reads that return values `>= 2^60` allocate an exact non-negative `BigInt` on the GC heap and are GC-safepointed.
+
+- **[`ffi-read-i64`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-read-i64 ptr off)` (`int int -> int`)
+  - **Cap:** `!ffi`
+  - **Description:** Read 8 bytes at `ptr + off` as a signed 64-bit integer (`[-2^63, 2^63 - 1]`), returning a fixnum when in `[-2^60, 2^60 - 1]` or an exact `BigInt` otherwise.
+- **[`ffi-write-i64`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-write-i64 ptr off val)` (`int int int -> nil`)
+  - **Cap:** `!ffi`
+  - **Description:** Convert `val` as a signed 64-bit integer (`[-2^63, 2^63 - 1]`, trapping on out-of-range or non-integer values) and write 8 bytes at `ptr + off`. Returns `nil`.
+- **[`ffi-read-u64`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-read-u64 ptr off)` (`int int -> int`)
+  - **Cap:** `!ffi`
+  - **Description:** Read 8 bytes at `ptr + off` as an exact unsigned 64-bit integer (`0..2^64 - 1`) via `rt_ffi_u64_to_val`: returns a fixnum for `< 2^60` or an exact non-negative `BigInt` for `2^60..2^64 - 1` (zero negative sign-extension for bit-63-set values such as ARM64/Android TBI `0xb4...` pointers or `0xffffffffffffffff`).
+- **[`ffi-write-u64`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-write-u64 ptr off val)` (`int int int -> nil`)
+  - **Cap:** `!ffi`
+  - **Description:** Convert `val` via `rt_ffi_val_to_u64` (exact unsigned `0..2^64 - 1`, preserving bit-63-set `BigInt` values such as `0xb4...` and `0xffffffffffffffff`, and trapping on negative, `>= 2^64`, or non-integer values) and write 8 bytes little-endian at `ptr + off`. Returns `nil`.
+- **[`ffi-read-ptr`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-read-ptr ptr off)` (`int int -> int`)
+  - **Cap:** `!ffi`
+  - **Description:** Read a pointer-sized unsigned address at `ptr + off`: 8 bytes via `rt_ffi_u64_to_val` on 64-bit targets (`x86-64`, `aarch64`, preserving ARM64/Android TBI `0xb4...` pointers as exact non-negative `BigInt`s without sign-extension), or 4 bytes zero-extended (`0..2^32 - 1`) on 32-bit `wasm32`.
+- **[`ffi-write-ptr`](../src/xa_air_rt_pal_ffi.aln):**
+  - **Signature:** `(ffi-write-ptr ptr off val)` (`int int int -> nil`)
+  - **Cap:** `!ffi`
+  - **Description:** Write a pointer-sized unsigned address at `ptr + off`: converts `val` via `rt_ffi_val_to_u64` (`0..2^64 - 1`, preserving ARM64/Android TBI `0xb4...` pointers and trapping on negative or `>= 2^64` values) and stores 8 bytes on 64-bit targets, or converts via `rt_ffi_val_to_u32` (`0..2^32 - 1`) and stores 4 bytes on 32-bit `wasm32`. Returns `nil`.
 
 ### Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)
 

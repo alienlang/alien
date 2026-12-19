@@ -1,0 +1,390 @@
+#!/usr/bin/env alien-run
+;;; Regression test: unsigned 64-bit & pointer-sized FFI memory builtins
+;;; (`ffi-read-u64`, `ffi-write-u64`, `ffi-read-ptr`, `ffi-write-ptr`) for
+;;; ARM64/Android TBI bit-63-set pointers (`0xb4...`), GC-safety across BigInt
+;;; allocation, capability/type/error gates, x86-64/AArch64 (-O0/-O2), --jit,
+;;; alien-ir-verify, and Wasm32 4-byte ptr / 8-byte u64 parity.
+
+(import sh :as sh)
+
+(def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (vec-ref r 0))
+         (out (vec-ref r 1))
+         (err (vec-ref r 2)))
+    (if (not (= rc 0))
+      (error (cat label (cat " failed (rc=" (cat (str rc) (cat "): " (cat out err))))))
+      out)))
+
+(def- must-fail ((argv (list str)) (want-sub str) (label str)) -> nil (!io !exec !fs)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (vec-ref r 0))
+         (msg (cat (vec-ref r 1) (vec-ref r 2))))
+    (cond
+      ((= rc 0) (error (cat label " unexpectedly succeeded")))
+      ((and (> (string-length want-sub) 0) (< (string-find msg want-sub 0) 0))
+       (error (cat label (cat " missing expected diagnostic '" (cat want-sub (cat "' in: " msg))))))
+      (t nil))))
+
+(def- assert-true ((cond-val bool) (msg str)) -> nil
+  (if (not cond-val) (error (cat "ASSERT FAILED: " msg)) nil))
+
+(def- resolve-cmd ((name str)) -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " (cat name " 2>/dev/null"))) ""))
+         (out (vec-ref r 1)))
+    (if (and (= (vec-ref r 0) 0) (> (string-length out) 1))
+      (substring out 0 (- (string-length out) 1))
+      "")))
+
+;; Build part 1 of the standalone test source: helpers, u64 roundtrip, and ptr roundtrip.
+(def- build-native-test-src-a () -> str
+  (cat
+    "(def hide (x) x)\n"
+    "(def check ((ok bool) (msg str)) -> nil (if (not ok) (error msg) nil))\n"
+    "(def err-p ((r any)) -> bool (eq (vec-ref r 0) 'err))\n"
+    "(def test-u64-roundtrip ((buf int)) -> nil (!ffi !try)\n"
+    "  (let* ((v0 0)\n"
+    "         (v1 1)\n"
+    "         (vfxmax 1152921504606846975)\n"
+    "         (vbigmin 1152921504606846976)\n"
+    "         (vi64max 9223372036854775807)\n"
+    "         (vbit63 9223372036854775808)\n"
+    "         (vtbi 12970367472593294968)\n"
+    "         (vu64max 18446744073709551615)\n"
+    "         (_ (ffi-write-u64 buf 0 v0))\n"
+    "         (_ (ffi-write-u64 buf 8 v1))\n"
+    "         (_ (ffi-write-u64 buf 16 vfxmax))\n"
+    "         (_ (ffi-write-u64 buf 24 vbigmin))\n"
+    "         (_ (ffi-write-u64 buf 32 vi64max))\n"
+    "         (_ (ffi-write-u64 buf 40 vbit63))\n"
+    "         (_ (ffi-write-u64 buf 48 vtbi))\n"
+    "         (_ (ffi-write-u64 buf 56 vu64max))\n"
+    "         (r0 (ffi-read-u64 buf 0))\n"
+    "         (r1 (ffi-read-u64 buf 8))\n"
+    "         (rfx (ffi-read-u64 buf 16))\n"
+    "         (rbm (ffi-read-u64 buf 24))\n"
+    "         (ri64 (ffi-read-u64 buf 32))\n"
+    "         (rb63 (ffi-read-u64 buf 40))\n"
+    "         (rtbi (ffi-read-u64 buf 48))\n"
+    "         (rmax (ffi-read-u64 buf 56)))\n"
+    "    (check (= r0 v0) \"u64 0\")\n"
+    "    (check (= r1 v1) \"u64 1\")\n"
+    "    (check (= rfx vfxmax) \"u64 fixnum max\")\n"
+    "    (check (= rbm vbigmin) \"u64 first bigint\")\n"
+    "    (check (= ri64 vi64max) \"u64 INT64_MAX\")\n"
+    "    (check (= rb63 vbit63) \"u64 2^63\")\n"
+    "    (check (= rtbi vtbi) \"u64 TBI 0xb400007f12345678\")\n"
+    "    (check (> rtbi 0) \"u64 TBI non-negative\")\n"
+    "    (check (= rmax vu64max) \"u64 UINT64_MAX\")\n"
+    "    (check (= (ffi-read-u8 buf 48) 120) \"u64 TBI LE byte 0\")\n"
+    "    (check (= (ffi-read-u8 buf 55) 180) \"u64 TBI LE byte 7 (0xb4)\")\n"
+    "    nil))\n"
+    "(def test-ptr-roundtrip ((buf int) (target int)) -> nil (!ffi !try)\n"
+    "  (let* ((vtbi 12970367472593294968)\n"
+    "         (vu64max 18446744073709551615)\n"
+    "         (_ (ffi-write-u64 target 0 3735928559))\n"
+    "         (_ (ffi-write-u64 target 8 vtbi))\n"
+    "         (_ (ffi-write-ptr buf 0 0))\n"
+    "         (_ (ffi-write-ptr buf 8 target))\n"
+    "         (_ (ffi-write-ptr buf 16 vtbi))\n"
+    "         (_ (ffi-write-ptr buf 24 vu64max))\n"
+    "         (p0 (ffi-read-ptr buf 0))\n"
+    "         (p1 (ffi-read-ptr buf 8))\n"
+    "         (p2 (ffi-read-ptr buf 16))\n"
+    "         (p3 (ffi-read-ptr buf 24))\n"
+    "         (d0 (ffi-read-u64 p1 0))\n"
+    "         (d1 (ffi-read-u64 p1 8))\n"
+    "         (tbi-add (ffi-ptr-add vtbi 8)))\n"
+    "    (check (= p0 0) \"ptr 0\")\n"
+    "    (check (ffi-ptr-null? p0) \"ptr 0 null?\")\n"
+    "    (check (= p1 target) \"ptr heap roundtrip\")\n"
+    "    (check (= d0 3735928559) \"deref read-back ptr off 0\")\n"
+    "    (check (= d1 vtbi) \"deref read-back ptr off 8\")\n"
+    "    (check (= p2 vtbi) \"ptr TBI roundtrip\")\n"
+    "    (check (> p2 0) \"ptr TBI positive\")\n"
+    "    (check (not (ffi-ptr-null? p2)) \"ptr TBI non-null\")\n"
+    "    (check (= p3 vu64max) \"ptr UINT64_MAX roundtrip\")\n"
+    "    (check (= tbi-add 12970367472593294976) \"ffi-ptr-add preserves TBI\")\n"
+    "    nil))\n"))
+
+;; Build part 2 of the standalone test source: GC stress, first-class closures, traps, and main.
+(def- build-native-test-src-b () -> str
+  (cat
+    "(def gc-stress-loop ((buf int) (i i64) (n i64) (live-s str) (live-v (vec any)) (live-b int)) -> int (!ffi)\n"
+    "  (if (fx>= i n)\n"
+    "    (if (and (equal live-s \"gc-root-sentinel\")\n"
+    "             (= (vec-ref live-v 0) 12970367472593294968)\n"
+    "             (equal (vec-ref live-v 1) \"keep-alive\")\n"
+    "             (= live-b 18446744073709551615))\n"
+    "      1\n"
+    "      (error \"GC root corrupted across ffi-read-u64/ffi-read-ptr\"))\n"
+    "    (let* ((a (ffi-read-u64 buf 0))\n"
+    "           (b (ffi-read-ptr buf 8))\n"
+    "           (junk (vec (cat \"alloc-\" (str i)) (list a b live-s) live-b))\n"
+    "           (_ (if (or (not (= a 12970367472593294968))\n"
+    "                      (not (= b 12970367472593294968))\n"
+    "                      (not (= (vec-len junk) 3)))\n"
+    "                (error \"GC stress mismatch\")\n"
+    "                nil)))\n"
+    "      (gc-stress-loop buf (fx+ i 1) n live-s live-v live-b))))\n"
+    "(def test-gc-stress ((buf int)) -> nil (!ffi)\n"
+    "  (let* ((vtbi 12970367472593294968)\n"
+    "         (_ (ffi-write-u64 buf 0 vtbi))\n"
+    "         (_ (ffi-write-ptr buf 8 vtbi))\n"
+    "         (s (cat \"gc-root-\" \"sentinel\"))\n"
+    "         (v (vec vtbi (cat \"keep-\" \"alive\")))\n"
+    "         (b 18446744073709551615)\n"
+    "         (ok (gc-stress-loop buf 0 12000 s v b)))\n"
+    "    (check (= ok 1) \"gc stress ok\")\n"
+    "    nil))\n"
+    "(def test-first-class-and-traps ((buf int)) -> nil (!ffi !dyn !try)\n"
+    "  (let* ((vtbi 12970367472593294968)\n"
+    "         (fw64 (hide ffi-write-u64))\n"
+    "         (fr64 (hide ffi-read-u64))\n"
+    "         (fwp (hide ffi-write-ptr))\n"
+    "         (frp (hide ffi-read-ptr))\n"
+    "         (_ (funcall fw64 buf 0 vtbi))\n"
+    "         (_ (apply fwp (list buf 8 vtbi)))\n"
+    "         (c0 (funcall fr64 buf 0))\n"
+    "         (c1 (apply frp (list buf 8))))\n"
+    "    (check (= c0 vtbi) \"first-class u64 roundtrip\")\n"
+    "    (check (= c1 vtbi) \"first-class ptr roundtrip\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 buf 0 -1)))) \"write-u64 -1 traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 buf 0 -1152921504606846977)))) \"write-u64 neg big traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 buf 0 18446744073709551616)))) \"write-u64 2^64 traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 buf 0 \"bad\")))) \"write-u64 str traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr buf 0 -1)))) \"write-ptr -1 traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr buf 0 -1152921504606846977)))) \"write-ptr neg big traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr buf 0 18446744073709551616)))) \"write-ptr 2^64 traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr buf 0 nil)))) \"write-ptr nil traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-u64 0 0)))) \"read-u64 null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 0 0 1)))) \"write-u64 null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-ptr 0 0)))) \"read-ptr null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr 0 0 1)))) \"write-ptr null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-u64 8 -8)))) \"read-u64 eff-null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 8 -8 1)))) \"write-u64 eff-null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-ptr 8 -8)))) \"read-ptr eff-null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr 8 -8 1)))) \"write-ptr eff-null traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-u64 18446744073709551614 0)))) \"read-u64 wrap traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-u64 18446744073709551614 0 1)))) \"write-u64 wrap traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-read-ptr 18446744073709551614 0)))) \"read-ptr wrap traps\")\n"
+    "    (check (err-p (xa-try (lambda () (ffi-write-ptr 18446744073709551614 0 1)))) \"write-ptr wrap traps\")\n"
+    "    nil))\n"
+    "(def main () -> i64 (!ffi !dyn !try)\n"
+    "  (let* ((buf (ffi-alloc-buf 64))\n"
+    "         (target (ffi-alloc-buf 32))\n"
+    "         (_ (test-u64-roundtrip buf))\n"
+    "         (_ (test-ptr-roundtrip buf target))\n"
+    "         (_ (test-gc-stress buf))\n"
+    "         (_ (test-first-class-and-traps buf))\n"
+    "         (_ (ffi-free-buf target 32))\n"
+    "         (_ (ffi-free-buf buf 64)))\n"
+    "    77))\n"))
+
+;; Combine both parts into the full native test source.
+(def- build-native-test-src () -> str
+  (cat (build-native-test-src-a) (build-native-test-src-b)))
+
+;; Compile and run the native test suite at -O0 and -O2 on x86-64, AArch64 (qemu-aarch64),
+;; standalone alien-ir-verify (-O0 & -O2), and --jit / alien-run.
+(def- test-native-targets ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((src (cat tmp "/u64_ptr_tbi.aln"))
+         (x64-o0 (cat tmp "/u64_ptr_x64_o0"))
+         (x64-o2 (cat tmp "/u64_ptr_x64_o2"))
+         (a64-o0 (cat tmp "/u64_ptr_a64_o0"))
+         (a64-o2 (cat tmp "/u64_ptr_a64_o2"))
+         (_w (write-file src (build-native-test-src)))
+         (_bx0 (must-run (list "./build/alien" "-O0" "--file" src "--out-elf" x64-o0) "x64 -O0 build"))
+         (_bx2 (must-run (list "./build/alien" "-O2" "--caps" "all" "--verify-ir" "--file" src "--out-elf" x64-o2) "x64 -O2 build"))
+         (_irx (must-run (list "./build/alien-ir-verify" "--file" src) "alien-ir-verify x86-64 -O1/-O2"))
+         (_ira (must-run (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" src) "alien-ir-verify aarch64 -O1/-O2"))
+         (rx0 (must-run (list x64-o0 "--call" "main") "x64 -O0 run"))
+         (rx2 (must-run (list x64-o2 "--call" "main") "x64 -O2 run"))
+         (_ax0 (assert-true (equal rx0 "77\n") (cat "x64 -O0 expected 77, got: " rx0)))
+         (_ax2 (assert-true (equal rx2 "77\n") (cat "x64 -O2 expected 77, got: " rx2)))
+         (_ba0 (must-run (list "./build/alien" "-O0" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o0) "a64 -O0 build"))
+         (_ba2 (must-run (list "./build/alien" "-O2" "--caps" "all" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o2) "a64 -O2 build"))
+         (qemu (sh/find-qemu-aarch64))
+         (_ra (if (and (stringp qemu) (> (string-length qemu) 0))
+                (let* ((ra0 (must-run (list qemu a64-o0 "--call" "main") "a64 -O0 qemu run"))
+                       (ra2 (must-run (list qemu a64-o2 "--call" "main") "a64 -O2 qemu run")))
+                  (assert-true (equal ra0 "77\n") (cat "a64 -O0 expected 77, got: " ra0))
+                  (assert-true (equal ra2 "77\n") (cat "a64 -O2 expected 77, got: " ra2)))
+                (progn (print "[SKIP] qemu-aarch64 unavailable; skipping live a64 run") nil)))
+         (rsrc (cat tmp "/u64_ptr_run.aln"))
+         (_wr (write-file rsrc
+                (cat (build-native-test-src)
+                     "(def xa-cli-main () (!io !ffi !dyn !try) (print (str (main))) 0)\n")))
+         (rrun1 (must-run (list "./build/alien-run" "--no-cache" "--caps" "all" rsrc) "alien-run -O1"))
+         (rrun2 (must-run (list "./build/alien-run" "--no-cache" "-O2" "--caps" "all" rsrc) "alien-run -O2"))
+         (_ar1 (assert-true (equal rrun1 "77\n") (cat "alien-run -O1 expected 77, got: " rrun1)))
+         (_ar2 (assert-true (equal rrun2 "77\n") (cat "alien-run -O2 expected 77, got: " rrun2)))
+         (_jit-rej (must-fail (list "./build/alien" "--jit-aln" src "--run" "main") "" "jit-aln rejects !ffi")))
+    nil))
+
+;; Verify each `(tag pure-src decl-src label)` case is rejected without `!ffi` or without `--caps ffi`.
+(def- check-cap-cases ((tmp str) (cs (list (list str)))) -> nil (!io !exec !fs)
+  (if (null cs)
+    nil
+    (let* ((c (car cs))
+           (p-pure (cat tmp (cat "/cap_pure_" (cat (nth 0 c) ".aln"))))
+           (p-decl (cat tmp (cat "/cap_decl_" (cat (nth 0 c) ".aln"))))
+           (o (cat tmp (cat "/cap_" (cat (nth 0 c) ".elf"))))
+           (_w1 (write-file p-pure (nth 1 c)))
+           (_w2 (write-file p-decl (nth 2 c))))
+      (must-fail (list "./build/alien" "--caps" "ffi" "--file" p-pure "--out-elf" o)
+        "requires !ffi" (cat "missing-decl " (nth 3 c)))
+      (must-fail (list "./build/alien" "--caps" "none" "--file" p-pure "--out-elf" o)
+        "requires !ffi" (cat "caps-none-pure " (nth 3 c)))
+      (must-fail (list "./build/alien" "--caps" "none" "--file" p-decl "--out-elf" o)
+        "not allowed by module --caps" (cat "caps-none-decl " (nth 3 c)))
+      (must-fail (list "./build/alien" "--caps" "io" "--file" p-decl "--out-elf" o)
+        "not allowed by module --caps" (cat "caps-io-decl " (nth 3 c)))
+      (check-cap-cases tmp (cdr cs)))))
+
+;; Verify compile-time capability gating (--caps none / --caps io / missing !ffi) and
+;; --strict-types enforcement (int accepted, narrow i64 rejected on reads).
+(def- test-caps-and-strict-types ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((cases (list
+                  (list "ru64" "(def main () -> int (ffi-read-u64 8 0))\n"
+                        "(def main () -> int !ffi (ffi-read-u64 8 0))\n" "ffi-read-u64")
+                  (list "wu64" "(def main () -> any (ffi-write-u64 8 0 1))\n"
+                        "(def main () -> any !ffi (ffi-write-u64 8 0 1))\n" "ffi-write-u64")
+                  (list "rptr" "(def main () -> int (ffi-read-ptr 8 0))\n"
+                        "(def main () -> int !ffi (ffi-read-ptr 8 0))\n" "ffi-read-ptr")
+                  (list "wptr" "(def main () -> any (ffi-write-ptr 8 0 1))\n"
+                        "(def main () -> any !ffi (ffi-write-ptr 8 0 1))\n" "ffi-write-ptr")))
+         (_caps-check (check-cap-cases tmp cases))
+         (st-ok (cat tmp "/strict_ok.aln"))
+         (st-ok-o (cat tmp "/strict_ok.elf"))
+         (_wok (write-file st-ok
+                 (cat "(def rw-u64 ((p int) (off i64) (v int)) -> int !ffi (ffi-write-u64 p off v) (ffi-read-u64 p off))\n"
+                      "(def rw-ptr ((p int) (off i64) (v int)) -> int !ffi (ffi-write-ptr p off v) (ffi-read-ptr p off))\n"
+                      "(def main () -> i64 !ffi (let ((b (ffi-alloc-buf 16))) (rw-u64 b 0 12970367472593294968) (rw-ptr b 8 12970367472593294968) (ffi-free-buf b 16) 0))\n")))
+         (_bok (must-run (list "./build/alien" "-O2" "--strict-types" "--caps" "ffi" "--verify-ir" "--file" st-ok "--out-elf" st-ok-o) "strict-types ok"))
+         (st-bad1 (cat tmp "/strict_bad_u64.aln"))
+         (st-bad2 (cat tmp "/strict_bad_ptr.aln"))
+         (_wb1 (write-file st-bad1 "(def bad ((p int)) -> i64 !ffi (ffi-read-u64 p 0))\n"))
+         (_wb2 (write-file st-bad2 "(def bad ((p int)) -> i64 !ffi (ffi-read-ptr p 0))\n")))
+    (must-fail (list "./build/alien" "--strict-types" "--caps" "ffi" "--file" st-bad1 "--out-elf" (cat tmp "/b1.elf"))
+      "i64" "strict-types reject i64 return for ffi-read-u64")
+    (must-fail (list "./build/alien" "--strict-types" "--caps" "ffi" "--file" st-bad2 "--out-elf" (cat tmp "/b2.elf"))
+      "i64" "strict-types reject i64 return for ffi-read-ptr")
+    nil))
+
+;; Verify Wasm32 --verify-ir and live Node execution: 8-byte u64 (including TBI
+;; 0xb400007f12345678 and UINT64_MAX) and 4-byte zero-extended ptr (including
+;; high-bit 0x80000004, 0xffffffff, and u32 overflow trap on 0x100000000).
+(def- test-wasm32 ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((wsrc (cat tmp "/u64_ptr_w32.aln"))
+         (wout (cat tmp "/u64_ptr_w32.wasm"))
+         (_w (write-file wsrc
+               (cat "(def w-u64-rt ((p int)) -> i64 !ffi\n"
+                    "  (let* ((vtbi 12970367472593294968)\n"
+                    "         (vmax 18446744073709551615)\n"
+                    "         (_ (ffi-write-u64 p 0 vtbi))\n"
+                    "         (_ (ffi-write-u64 p 8 vmax))\n"
+                    "         (a (ffi-read-u64 p 0))\n"
+                    "         (b (ffi-read-u64 p 8)))\n"
+                    "    (if (and (= a vtbi) (= b vmax)) 1 0)))\n"
+                    "(def w-ptr-rt ((p int)) -> i64 !ffi\n"
+                    "  (let* ((hi 2147483652)\n"
+                    "         (u32m 4294967295)\n"
+                    "         (_ (ffi-write-ptr p 0 p))\n"
+                    "         (_ (ffi-write-ptr p 4 hi))\n"
+                    "         (_ (ffi-write-ptr p 8 u32m))\n"
+                    "         (r0 (ffi-read-ptr p 0))\n"
+                    "         (r1 (ffi-read-ptr p 4))\n"
+                    "         (r2 (ffi-read-ptr p 8)))\n"
+                    "    (if (and (= r0 p) (= r1 hi) (= r2 u32m)) 1 0)))\n"
+                    "(def w-ptr-ovf ((p int)) -> i64 !ffi (ffi-write-ptr p 0 4294967296) 1)\n"
+                    "(def w-u64-neg ((p int)) -> i64 !ffi (ffi-write-u64 p 0 -1) 1)\n"
+                    "(export-c \"w_u64_rt\" w-u64-rt ((p c-ptr)) -> i32)\n"
+                    "(export-c \"w_ptr_rt\" w-ptr-rt ((p c-ptr)) -> i32)\n"
+                    "(export-c \"w_ptr_ovf\" w-ptr-ovf ((p c-ptr)) -> i32 :on-error -1)\n"
+                    "(export-c \"w_u64_neg\" w-u64-neg ((p c-ptr)) -> i32 :on-error -1)\n")))
+         (_b (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--target" "wasm32" "--file" wsrc "--out-obj" wout) "wasm32 build"))
+         (node (resolve-cmd "node"))
+         (_r (if (> (string-length node) 0)
+               (let* ((js (cat tmp "/run_w32.mjs"))
+                      (_wj (write-file js
+                             (cat "import fs from 'fs';\n"
+                                  "const bytes = fs.readFileSync(" (format-sexp wout) ");\n"
+                                  "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                                  "const ptr = instance.exports.alien_wasm_alloc(32);\n"
+                                  "if (instance.exports.w_u64_rt(ptr) !== 1) process.exit(1);\n"
+                                  "if (instance.exports.w_ptr_rt(ptr) !== 1) process.exit(2);\n"
+                                  "const dv = new DataView(instance.exports.memory.buffer);\n"
+                                  "if (dv.getUint32(ptr + 4, true) !== 0x80000004) process.exit(3);\n"
+                                  "if (dv.getUint32(ptr + 8, true) !== 0xffffffff) process.exit(4);\n"
+                                  "if (instance.exports.w_ptr_ovf(ptr) !== -1) process.exit(5);\n"
+                                  "if (instance.exports.w_u64_neg(ptr) !== -1) process.exit(6);\n"))))
+                 (must-run (list node js) "wasm32 node run"))
+               (progn (print "[SKIP] node unavailable; skipping live wasm32 run") ""))))
+    nil))
+
+;; Live ARM64 TBI dereference test (aarch64-linux under qemu-aarch64): tags a real
+;; ffi-alloc-buf pointer with top byte 0xb4 (bit 63 set) and dereferences it across
+;; ffi-read/write-{u64,ptr,i64,u32,i32,u16,u8,f64,f32} plus GC stress at -O0 and -O2.
+(def- test-a64-live-tbi ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((qemu (sh/find-qemu-aarch64)))
+    (if (not (and (stringp qemu) (> (string-length qemu) 0)))
+      (progn (print "[SKIP] qemu-aarch64 unavailable; skipping live ARM64 TBI deref test") nil)
+      (let* ((src (cat tmp "/a64_live_tbi.aln"))
+             (o0 (cat tmp "/a64_live_tbi_o0"))
+             (o2 (cat tmp "/a64_live_tbi_o2"))
+             (_w (write-file src
+                   (cat "(def gc-tbi-loop ((tp int) (i i64) (n i64) (root str)) -> i64 !ffi\n"
+                        "  (if (fx>= i n)\n"
+                        "    (if (equal root \"tbi-root-ok\") 1 0)\n"
+                        "    (let* ((p (ffi-read-ptr tp 8))\n"
+                        "           (v (ffi-read-u64 p 0))\n"
+                        "           (junk (vec (cat \"tbi-\" (str i)) p v root)))\n"
+                        "      (if (and (= p tp) (= v 12970367472593294968) (= (vec-len junk) 4))\n"
+                        "        (gc-tbi-loop tp (fx+ i 1) n root)\n"
+                        "        0))))\n"
+                        "(def main () -> i64 !ffi\n"
+                        "  (let* ((buf (ffi-alloc-buf 128))\n"
+                        "         (tp (+ buf 12970366926827028480))\n"
+                        "         (_ (ffi-write-u64 tp 0 12970367472593294968))\n"
+                        "         (_ (ffi-write-ptr tp 8 tp))\n"
+                        "         (_ (ffi-write-i64 tp 16 -999999))\n"
+                        "         (_ (ffi-write-i32 tp 24 -12345))\n"
+                        "         (_ (ffi-write-u16 tp 28 54321))\n"
+                        "         (_ (ffi-write-u8 tp 30 180))\n"
+                        "         (_ (ffi-write-f64 tp 32 3.25))\n"
+                        "         (_ (ffi-write-f32 tp 40 1.5))\n"
+                        "         (rp (ffi-read-ptr tp 8))\n"
+                        "         (ok (and (= rp tp)\n"
+                        "                  (= (ffi-read-u64 rp 0) 12970367472593294968)\n"
+                        "                  (= (ffi-read-i64 rp 16) -999999)\n"
+                        "                  (= (ffi-read-i32 rp 24) -12345)\n"
+                        "                  (= (ffi-read-u32 rp 24) 4294954951)\n"
+                        "                  (= (ffi-read-u16 rp 28) 54321)\n"
+                        "                  (= (ffi-read-u8 rp 30) 180)\n"
+                        "                  (f64= (ffi-read-f64 rp 32) 3.25)\n"
+                        "                  (f64= (ffi-read-f32 rp 40) 1.5)\n"
+                        "                  (= (gc-tbi-loop rp 0 4000 (cat \"tbi-\" \"root-ok\")) 1)))\n"
+                        "         (_ (ffi-free-buf buf 128)))\n"
+                        "    (if ok 99 1)))\n")))
+             (_b0 (must-run (list "./build/alien" "-O0" "--target" "aarch64-linux" "--file" src "--out-elf" o0) "a64 live tbi -O0 build"))
+             (_b2 (must-run (list "./build/alien" "-O2" "--caps" "ffi" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" o2) "a64 live tbi -O2 build"))
+             (r0 (must-run (list qemu o0 "--call" "main") "a64 live tbi -O0 run"))
+             (r2 (must-run (list qemu o2 "--call" "main") "a64 live tbi -O2 run")))
+        (assert-true (equal r0 "99\n") (cat "a64 live tbi -O0 expected 99, got: " r0))
+        (assert-true (equal r2 "99\n") (cat "a64 live tbi -O2 expected 99, got: " r2))
+        nil))))
+
+(def xa-cli-main () (!io !exec !fs !ffi !try)
+  (let* ((base (let ((t0 (sh/getenv "TMPDIR"))) (if (and (stringp t0) (> (string-length t0) 0)) t0 "/tmp")))
+         (tmp-raw (must-run (list "mktemp" "-d" (cat base "/alien_ffi_u64_ptr_XXXXXX")) "mktemp"))
+         (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
+         (res (xa-try (lambda ()
+                        (test-native-targets tmp)
+                        (test-a64-live-tbi tmp)
+                        (test-caps-and-strict-types tmp)
+                        (test-wasm32 tmp))))
+         (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
+    (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
+    (print "PASS: ffi_u64_ptr_tbi_test")
+    0))
