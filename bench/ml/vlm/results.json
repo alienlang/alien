@@ -14,7 +14,7 @@
         "bench/verify/vlm/VlmGeometryProofs.lean (15 theorems, Init-only, 0 sorry, 0 axiom)",
         "bench/verify/vlm/diff_planner_check.lean (25 theorems, Init-only)"
       ],
-      "three_way_conformance_checks": "40/40 Pure-Alien + 41/41 live C11 PASS + vlm_ffi.aln ELF .o all 10 C-ABI imports verified (Lean 4 == Pure Alien == C11)"
+      "three_way_conformance_checks": "41/41 Pure-Alien + 42/42 live C11 PASS + vlm_ffi.aln ELF .o all 10 C-ABI imports verified (Lean 4 == Pure Alien == C11)"
     },
     "gate_s_ptxas_zero_spill": {
       "status": "PASS",
@@ -49,15 +49,15 @@
     "gate_c_safety_contracts": {
       "status": "PASS",
       "verified": [
-        "native CUDA pool (cudaMallocAsync)",
-        "2-mapping VMM read-only input + denied interior VMM subspan",
+        "native CUDA pool (cudaMallocAsync) + cudaMalloc H2D/D2H encode",
+        "2-mapping VMM read-only input + denied 4B and full-image interior VMM subspan at seg_base+16",
         "writable VMM fail-closed VLM_ERR_UNSUPPORTED",
-        "foreign CUDA context push/pop restoration",
+        "second-thread foreign CUDA context push/pop restoration",
         "missing generation_config.json fail-closed rejection",
         "eager KV page OOM + foreign-engine handle rejection",
         "host and device token -1/V rejection",
-        "reordered {s1, s0} 8B span decode + Q18.110 uint128 radix top-p",
-        "zero-replay early return + SigLIP perturbation invariance (max_diff=0.0)"
+        "reordered {s1, s0} 8B span decode + Q18.110 uint128 radix top-p valid vocab IDs and deterministic seed repeatability",
+        "zero-replay early return on BOTH host and device metadata spans (out_len==0 and row_status==VLM_ROW_OK) + SigLIP perturbation invariance (max_diff=0.0)"
       ]
     },
     "gate_n_hf_parity": {
@@ -78,59 +78,42 @@
   },
   "a100_sxm4_80gb_abba": {
     "gpu": "NVIDIA A100-SXM4-80GB (sm_80)",
-    "protocol": "Distinct serving-configuration measurements (not identical host boundaries): AlienVLM via bench_alien_vlm.cu in interleaved A1/B1/B2/A2 cuts (host steady_clock wall time from host RGB incl. vlm_seq_alloc, synthetic RGB/prompt IDs, ignore_eos=1); PyTorch 2.11 SDPA & torch.compile in run_a100_abba.py on preprocessed GPU tensors (W1-W4: CUDA events, separate max_new_tokens=1 TTFT without min_new_tokens and max_new_tokens=64 min_new_tokens=64 E2E with decode = E2E_med - TTFT_med; W5: CUDA events; W6 SigLIP encoder-only: synchronized time.perf_counter wall clock, no generation); vLLM 0.35.0 separately in run_a100_vllm.py (PIL input, enable_prefix_caching=False, mm_processor_cache_gb=0, ignore_eos=True, wall-clock max_tokens=1 TTFT & max_tokens=64 E2E medians, decode = E2E_med - TTFT_med)",
+    "protocol": "Unranked serving-configuration measurements (distinct host boundaries, generation policies, and timing APIs; not matched-work rankings): AlienVLM via bench_alien_vlm.cu in interleaved A1/B1/B2/A2 cuts (host steady_clock wall time from host RGB incl. vlm_seq_alloc, synthetic RGB/prompt IDs, ignore_eos=1 raw argmax); PyTorch 2.11 SDPA & torch.compile in run_a100_abba.py on preprocessed GPU tensors (W1-W4: CUDA events, separate max_new_tokens=1 TTFT and max_new_tokens=64 min_new_tokens=64 E2E with stock repetition_penalty=1.05 on recorded run, decode = E2E_med - TTFT_med; W5: CUDA events; W6 SigLIP encoder-only: synchronized time.perf_counter wall clock, no generation); vLLM 0.35.0 separately in run_a100_vllm.py (PIL input, enable_prefix_caching=False, mm_processor_cache_gb=0, ignore_eos=True, wall-clock max_tokens=1 TTFT & max_tokens=64 E2E medians, decode = E2E_med - TTFT_med)",
     "rivals": ["vLLM 0.35.0 (BF16, FA2, CUDA Graphs, enable_prefix_caching=False)", "PyTorch 2.11.0+cu128 + transformers 5.27.1 (BF16 SDPA & torch.compile)"],
     "workloads": {
       "W1_448x448": {
         "alien_vlm": {"vit_ms": 9.96, "ttft_ms": 42.75, "dec63_ms": 611.17, "dec_tok_s": 103.1, "e2e_ms": 653.91},
         "vllm":      {"ttft_ms": 94.18, "dec63_ms": 663.24, "dec_tok_s": 95.0, "e2e_ms": 757.42},
-        "pt_sdpa":   {"ttft_ms": 125.83, "dec63_ms": 2850.13, "dec_tok_s": 22.1, "e2e_ms": 2975.97},
-        "speedup_ttft_vs_vllm": 2.20,
-        "speedup_e2e_vs_vllm": 1.16,
-        "speedup_e2e_vs_pt": 4.55
+        "pt_sdpa":   {"ttft_ms": 125.83, "dec63_ms": 2850.13, "dec_tok_s": 22.1, "e2e_ms": 2975.97}
       },
       "W2_1024x1024": {
         "alien_vlm": {"vit_ms": 53.77, "ttft_ms": 179.77, "dec63_ms": 623.66, "dec_tok_s": 101.0, "e2e_ms": 803.47},
         "vllm":      {"ttft_ms": 199.17, "dec63_ms": 666.07, "dec_tok_s": 94.6, "e2e_ms": 865.24},
-        "pt_sdpa":   {"ttft_ms": 380.78, "dec63_ms": 2719.57, "dec_tok_s": 23.2, "e2e_ms": 3100.35},
-        "speedup_ttft_vs_vllm": 1.11,
-        "speedup_e2e_vs_vllm": 1.08,
-        "speedup_e2e_vs_pt": 3.86
+        "pt_sdpa":   {"ttft_ms": 380.78, "dec63_ms": 2719.57, "dec_tok_s": 23.2, "e2e_ms": 3100.35}
       },
       "W3_1024x1536": {
         "alien_vlm": {"vit_ms": 77.68, "ttft_ms": 239.68, "dec63_ms": 629.21, "dec_tok_s": 100.1, "e2e_ms": 868.93},
         "vllm":      {"ttft_ms": 296.95, "dec63_ms": 672.91, "dec_tok_s": 93.6, "e2e_ms": 969.87},
-        "pt_sdpa":   {"ttft_ms": 521.41, "dec63_ms": 2690.98, "dec_tok_s": 23.4, "e2e_ms": 3212.39},
-        "speedup_ttft_vs_vllm": 1.24,
-        "speedup_e2e_vs_vllm": 1.12,
-        "speedup_e2e_vs_pt": 3.70
+        "pt_sdpa":   {"ttft_ms": 521.41, "dec63_ms": 2690.98, "dec_tok_s": 23.4, "e2e_ms": 3212.39}
       },
       "W4_4x448": {
         "alien_vlm": {"vit_ms": 31.16, "ttft_ms": 150.77, "dec63_ms": 621.36, "dec_tok_s": 101.4, "e2e_ms": 772.09},
         "vllm":      {"ttft_ms": 159.61, "dec63_ms": 666.18, "dec_tok_s": 94.6, "e2e_ms": 825.80},
-        "pt_sdpa":   {"ttft_ms": 323.83, "dec63_ms": 3263.49, "dec_tok_s": 19.3, "e2e_ms": 3587.32},
-        "speedup_ttft_vs_vllm": 1.06,
-        "speedup_e2e_vs_vllm": 1.07,
-        "speedup_e2e_vs_pt": 4.65
+        "pt_sdpa":   {"ttft_ms": 323.83, "dec63_ms": 3263.49, "dec_tok_s": 19.3, "e2e_ms": 3587.32}
       },
       "W5_Qwen_B8_ViT": {
         "alien_vlm": {"lat_ms": 64.49, "img_s": 124.1},
-        "pt_sdpa":   {"lat_ms": 334.43, "img_s": 23.9},
-        "speedup_vs_pt": 5.19
+        "pt_sdpa":   {"lat_ms": 334.43, "img_s": 23.9}
       },
       "W6_SigLIP_B1": {
         "alien_vlm":  {"lat_ms": 6.27, "img_s": 159.5},
         "pt_compile": {"lat_ms": 9.42, "img_s": 106.2},
-        "pt_sdpa":    {"lat_ms": 18.50, "img_s": 54.1},
-        "speedup_vs_pt_compile": 1.50,
-        "speedup_vs_pt_sdpa": 2.95
+        "pt_sdpa":    {"lat_ms": 18.50, "img_s": 54.1}
       },
       "W6_SigLIP_B16": {
         "alien_vlm":  {"lat_ms": 68.47, "img_s": 233.7},
         "pt_compile": {"lat_ms": 69.82, "img_s": 229.2},
-        "pt_sdpa":    {"lat_ms": 82.96, "img_s": 192.9},
-        "speedup_vs_pt_compile": 1.02,
-        "speedup_vs_pt_sdpa": 1.21
+        "pt_sdpa":    {"lat_ms": 82.96, "img_s": 192.9}
       }
     }
   },

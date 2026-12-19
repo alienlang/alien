@@ -337,13 +337,13 @@ static inline int vlm_dispatch_varlen_attn(const VlmDeviceCaps &caps, uint32_t o
                                            const __nv_bfloat16 *V, __nv_bfloat16 *O,
                                            const int32_t *cu_seqlens, int num_seqs, int max_seqlen,
                                            int n_h, int n_kv, int Dh, float scale, int causal,
-                                           cudaStream_t stream, int N_total_live = 0) {
+                                           cudaStream_t stream, int N_total_live = 0, const uint32_t *tile_map = nullptr, int num_tiles = 0) {
     if (caps.fa3_supported && !(opt_flags & VLM_OPT_FORCE_FA2)) {
         int fr = vlm_launch_sm90_fa3_bf16_strict(Q, K, V, O, cu_seqlens, num_seqs, max_seqlen, N_total_live, n_h, n_kv, Dh, scale, causal, stream);
         if (fr == 1) return VLM_OK;
         if (fr < 0) return VLM_ERR_CUDA;
     }
-    vlm_launch_flash_varlen(Q, K, V, O, cu_seqlens, num_seqs, max_seqlen, n_h, n_kv, Dh, scale, causal, stream);
+    vlm_launch_flash_varlen(Q, K, V, O, cu_seqlens, num_seqs, max_seqlen, n_h, n_kv, Dh, scale, causal, stream, tile_map, num_tiles);
     return (cudaGetLastError() == cudaSuccess) ? VLM_OK : VLM_ERR_CUDA;
 }
 

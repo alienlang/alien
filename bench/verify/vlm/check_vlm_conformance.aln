@@ -56,9 +56,10 @@
          (errs (fx+ errs (assert-eq "man_end_rej"    (check-manifest-span 4 64 4 1 1024 29360128 7168) 0)))
          (errs (fx+ errs (assert-eq "dec_32767_1_ok" (check-decode-bounds 1 8 1 4096 100 2048 32767 32768) 1)))
          (errs (fx+ errs (assert-eq "dec_32767_2_no" (check-decode-bounds 1 8 2 4096 100 2048 32767 32768) 0)))
-         (errs (fx+ errs (assert-eq "dec_4097_no"    (check-decode-bounds 1 8 4097 4096 100 8192 100 32768) 0))))
+         (errs (fx+ errs (assert-eq "dec_4097_no"    (check-decode-bounds 1 8 4097 4096 100 8192 100 32768) 0)))
+         (errs (fx+ errs (assert-eq "bij_wrap_no"    (verify-window-bijection 1 1073741824 2147483648) -1))))
     (if (fx= errs 0)
       (progn
-        (print "[OK] AlienVLM 3-way conformance bridge: 40/40 Alien checks PASSED (Lean 4 == Pure Alien == C11)")
+        (print "[OK] AlienVLM 3-way conformance bridge: 41/41 Alien checks PASSED (Lean 4 == Pure Alien == C11)")
         0)
       1)))

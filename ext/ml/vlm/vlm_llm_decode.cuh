@@ -123,9 +123,15 @@ static inline int vlm_run_decode(VlmEngine *eng, const VlmDecodeRequest *req, Vl
     h_ctrl.pad_id = eng->pad_id; h_ctrl.max_gen = eng->cfg.max_gen;
     h_ctrl.max_pages = eng->cfg.max_pages; h_ctrl.vocab_size = eng->cfg.vocab_size;
     h_ctrl.temperature = req->temperature; h_ctrl.top_p = req->top_p;
-    uint32_t prior_fin[VLM_QWEN_MAX_BATCH_CAP] = {0}, active_pages = 0u;
-    for (uint32_t b = 0; b < B; ++b)
-        if (slots[b]->num_pages > active_pages) active_pages = slots[b]->num_pages;
+    uint32_t prior_fin[VLM_QWEN_MAX_BATCH_CAP] = {0}, row_need[VLM_QWEN_MAX_BATCH_CAP] = {0}, active_pages = 0u;
+    for (uint32_t b = 0; b < B; ++b) {
+        if (!slots[b]->finished) {
+            uint32_t np = (slots[b]->seq_len + R + 15u) / 16u;
+            if (np > slots[b]->num_pages) np = slots[b]->num_pages;
+            row_need[b] = np;
+            if (np > active_pages) active_pages = np;
+        }
+    }
     for (int b = 0; b < B_bucket; ++b) {
         if (b < (int)B) {
             h_ctrl.cur_tok[b] = slots[b]->cur_tok; h_ctrl.seq_len[b] = slots[b]->seq_len;
@@ -137,6 +143,7 @@ static inline int vlm_run_decode(VlmEngine *eng, const VlmDecodeRequest *req, Vl
         }
     }
     auto fail_decode = [&](const char *why) -> int {
+        eng->poisoned = 1u;
         int drc = vlm_drain_stream(eng, err, why);
         if (drc != VLM_OK) return drc;
         vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "%s failed", why);
@@ -148,8 +155,8 @@ static inline int vlm_run_decode(VlmEngine *eng, const VlmDecodeRequest *req, Vl
     if (b_pt) {
         memset(st_p + o_pt, 0, b_pt);
         for (uint32_t b = 0; b < B; ++b)
-            if (slots[b]->num_pages)
-                memcpy(st_p + o_pt + (size_t)b * active_pages * 4u, slots[b]->page_ids, slots[b]->num_pages * 4u);
+            if (row_need[b])
+                memcpy(st_p + o_pt + (size_t)b * active_pages * 4u, slots[b]->page_ids, row_need[b] * 4u);
     }
     if (cudaMemcpyAsync(eng->d_ctrl, st_p, sizeof(h_ctrl), cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
         (active_pages && cudaMemcpy2DAsync(eng->d_page_table, (size_t)eng->cfg.max_pages * 4u,

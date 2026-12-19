@@ -64,6 +64,7 @@ static inline int vlm_run_encode_siglip(VlmEngine *eng, const VlmEncodeRequest *
         rgb_dev = (const uint8_t *)req->rgb_in->ptr;
     }
     auto fail_drain = [&](int frc) -> int {
+        if (frc == VLM_ERR_CUDA) eng->poisoned = 1u;
         int drc = vlm_drain_stream(eng, err, "siglip_abort");
         if (drc != VLM_OK) return drc;
         vlm_set_err(err, frc, VLM_DMA_DRAINED, "SigLIP encode aborted");
