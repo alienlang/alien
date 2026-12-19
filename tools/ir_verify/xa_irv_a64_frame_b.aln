@@ -2002,8 +2002,9 @@
          (bad-cs (if is-gc (xav-a64-gc-bad-csroot 19 cd csl gc-lo) -1))
          (tname (if (stringp tgt) tgt "<indirect>")))
     (cond
-      ((xav-a64-gc-err-val-bad-p tgt st)
-       (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw/forged value in x0 at call " tname)))
+      ((fx>= (xav-a64-gc-val-arg-bad-reg tgt st) 0)
+       (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw/forged value in x"
+                           (str (xav-a64-gc-val-arg-bad-reg tgt st)) " at call " tname)))
       ((and is-gc need-hdr (or (not fr) (fx< hn 0)))
        (values nil st (cat fn-name "@" (str idx) ": R4 violation: GC-capable call " tname " without counted frame header [x29-8]")))
       ((and is-gc (fx> meta-ngc 0) (fx< hn meta-ngc))
@@ -2745,10 +2746,13 @@
            (next-brk (and (fx< (fx+ i 1) lim) (eq (car (at imap (fx+ i 1))) 'brk))))
       (cond
         ((eq op 'brk) (values t st "" t))
+        ((and (eq op 'stp-pre) (xav-a64-otel-catch-uw-bracket-p imap i lim))
+         (xav-a64-gc-step-blk imap (fx+ i 11) lim (xav-a64-gc-step-otel-catch-uw st) meta-ngc sn ln lf fn-name))
         ((and (eq op 'bl) (stringp (xav-i1 ins)) (xav-a64-trap-lbl-p (xav-i1 ins)) next-brk)
-         (if (xav-a64-gc-err-val-bad-p (xav-i1 ins) st)
-           (values nil st (cat fn-name "@" (str i) ": R1 violation: raw/forged value in x0 at call " (xav-i1 ins)) t)
-           (values t st "" t)))
+         (let ((br (xav-a64-gc-val-arg-bad-reg (xav-i1 ins) st)))
+           (if (fx>= br 0)
+             (values nil st (cat fn-name "@" (str i) ": R1 violation: raw/forged value in x" (str br) " at call " (xav-i1 ins)) t)
+             (values t st "" t))))
         (t
          (bind (ok nst msg) (xav-a64-gc-step-inst ins st meta-ngc sn ln lf fn-name i)
            (cond
@@ -2900,8 +2904,9 @@
                 ((fx>= ti 0)
                  (bind (w1 m1) (xav-a64-gc-push ti st1 rest in-m)
                    (xav-a64-gc-wl w1 m1 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))
-                ((xav-a64-gc-err-val-bad-p btgt st1)
-                 (values nil (cat fn-name "@" (str last-i) ": R1 violation: raw/forged value in x0 at tail call " btgt) (map)))
+                ((fx>= (xav-a64-gc-val-arg-bad-reg btgt st1) 0)
+                 (values nil (cat fn-name "@" (str last-i) ": R1 violation: raw/forged value in x"
+                                  (str (xav-a64-gc-val-arg-bad-reg btgt st1)) " at tail call " btgt) (map)))
                 (t (xav-a64-gc-wl rest in-m bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))))
            (t
             (let* ((tgt (if (or (eq top 'tbz) (eq top 'tbnz)) (xav-i3 last-ins) (xav-i2 last-ins)))
@@ -2944,8 +2949,9 @@
                             top ne-p (xav-i1 last-ins) nil))
                    (st-f (if (and (eq top 'bcond) ne-p (fx= (get-or (at st1 15) 138 0) 1))
                            (put st-f0 9 (put (at st-f0 9) 0 7)) st-f0)))
-              (if (and (fx< ti 0) (xav-a64-gc-err-val-bad-p tgt st-t))
-                (values nil (cat fn-name "@" (str last-i) ": R1 violation: raw/forged value in x0 at branch " tgt) (map))
+              (if (and (fx< ti 0) (fx>= (xav-a64-gc-val-arg-bad-reg tgt st-t) 0))
+                (values nil (cat fn-name "@" (str last-i) ": R1 violation: raw/forged value in x"
+                                 (str (xav-a64-gc-val-arg-bad-reg tgt st-t)) " at branch " tgt) (map))
                 (bind (w1 m1) (if (fx>= ti 0) (xav-a64-gc-push ti st-t rest in-m) (values rest in-m))
                   (bind (w2 m2) (if (fx< (fx+ bi 1) (vec-len bmap)) (xav-a64-gc-push (fx+ bi 1) st-f w1 m1) (values w1 m1))
                     (xav-a64-gc-wl w2 m2 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim))))))))))))

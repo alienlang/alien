@@ -928,8 +928,9 @@
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
                                  cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
   (let* ((acr-p (not (equal (xal-acr-mode-of tc-mode) "")))
+         (otel-p (fx>= (string-find tc-mode "+otel" 0) 0))
          (rt-x2 (if acr-p
-                  (xal-path-join cache-dir (cat "_runtime_acr_" (xal-rt-acr-key target comp-key comp-bytes) ".xao2"))
+                  (xal-path-join cache-dir (cat "_runtime_acr_" (if otel-p "otel_" "") (xal-rt-acr-key target comp-key comp-bytes) ".xao2"))
                   (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2"))))
          (rt-raw (xal-read-authentic secret rt-x2))
          (rt-hit (not (null rt-raw)))
@@ -937,17 +938,19 @@
                      ((equal target "aarch64-linux") "xa-compile-rt-xao-a64")
                      (acr-p "xa-compile-rt-acr-xao-air-x64")
                      (t "xa-compile-rt-xao-air-x64")))
-         (rt-bmode (if is-a64
-                     (let* ((m0 (cond
-                                  ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
-                                  ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
-                                  (t "")))
-                            (m1 (cond
-                                  ((fx>= (string-find tc-mode "+no-a64-dotprod" 0) 0) (cat m0 "+no-a64-dotprod"))
-                                  ((fx>= (string-find tc-mode "+a64-dotprod" 0) 0) (cat m0 "+a64-dotprod"))
-                                  (t m0))))
-                       (if (equal m1 "") nil m1))
-                     nil))
+         (rt-bmode0 (if is-a64
+                      (let* ((m0 (cond
+                                   ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
+                                   ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
+                                   (t "")))
+                             (m1 (cond
+                                   ((fx>= (string-find tc-mode "+no-a64-dotprod" 0) 0) (cat m0 "+no-a64-dotprod"))
+                                   ((fx>= (string-find tc-mode "+a64-dotprod" 0) 0) (cat m0 "+a64-dotprod"))
+                                   (t m0))))
+                        m1)
+                      ""))
+         (rt-bmode1 (if otel-p (cat rt-bmode0 "+otel") rt-bmode0))
+         (rt-bmode (if (equal rt-bmode1 "") nil rt-bmode1))
          (rt-job (if (not rt-hit)
                    (if rt-bmode
                      (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret rt-bmode)

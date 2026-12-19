@@ -2369,6 +2369,140 @@
         (and (car r-lcal) (fx< (cdr r-lcal) 500))
         (cat "ok=" (str (car r-lcal)) " min_ms=" (str (cdr r-lcal)))))))
 
+;; Build an 80-live-def `--no-otel` source with a quoted list containing `"rt_clo_otel_after_fork"` to hit parallel M4b waves (>= 64 live defs).
+(def- mk-par-no-otel-quote-src ((i i64) (acc str)) -> str
+  (cond
+    ((fx= i 0) (mk-par-no-otel-quote-src 1 "(def h0 ((x i64)) -> i64 (fx+ x 1))\n"))
+    ((fx>= i 80)
+     (cat acc "(def main () -> str (if (fx> (h79 0) 0) (nth 2 (car (cdr '((0 \"a\") (15 0 \"rt_clo_otel_after_fork\") (21))))) \"\"))\n"))
+    (t (mk-par-no-otel-quote-src (fx+ i 1) (cat acc "(def h" (str i) " ((x i64)) -> i64 (fx+ (h" (str (fx- i 1)) " x) " (str i) "))\n")))))
+
+;; Verify end-to-end `alien-link --otel` (x86-64 stock, x86-64 `--acr`, and AArch64) with `xa-try` unwind, first-class
+;; `otel-ctx-get` closure (`!dyn`), ACR dead-actor reaping, and mixed `--acr --no-otel` + `--acr --otel` cache reuse.
+(def- test-xao-otel-link-e2e ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src-p (cat dir "/xao_otel_e2e.aln"))
+         (man-p (cat dir "/xao_otel_e2e.man"))
+         (src-no (cat dir "/xao_no_otel_acr.aln"))
+         (man-no (cat dir "/xao_no_otel_acr.man"))
+         (cdir (cat dir "/xao_otel_cache"))
+         (exe-x64 (cat dir "/xao_otel_x64"))
+         (exe-acr-no (cat dir "/xao_no_otel_acr"))
+         (exe-acr (cat dir "/xao_otel_acr"))
+         (exe-a64 (cat dir "/xao_otel_a64"))
+         (src (cat "(def dead-act () -> i64 (!trace !actors) (with-span \"xao.acr.dead\" nil (error \"act-boom\")))\n"
+                   "(def get-ctx-fc () -> str (!trace !dyn) (let ((f otel-ctx-get)) (funcall f)))\n"
+                   "(def main-core ((acr-p bool)) -> i64 (!trace !io !try !dyn !actors)\n"
+                   "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+                   "         (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
+                   "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+                   "         (fc (with-span \"xao.fc\" nil (get-ctx-fc)))\n"
+                   "         (tr (xa-try (lambda () (with-span \"xao.thrown\" nil (error \"boom\")))))\n"
+                   "         (_ac (if acr-p (let* ((p (spawn dead-act nil)) (_m (monitor p))) (recv)) nil))\n"
+                   "         (dr (otel-ring-drain cap 16))\n"
+                   "         (want (if acr-p 3 2))\n"
+                   "         (bs (otel-provider-begin-shutdown cap))\n"
+                   "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+                   "         (_rl (otel-release-drain-cap cap)))\n"
+                   "    (if (and (fx= (len fc) 26) (eq (at tr 0) 'err) (fx= (len (cdr dr)) want) (fx= (cdr bs) 0) (car fs)) 0 1)))\n"
+                   "(def main () -> i64 (!trace !io !try !dyn !actors) (main-core nil))\n"
+                   "(def main-acr () -> i64 (!trace !io !try !dyn !actors) (main-core t))\n"))
+         (_w1 (write-file src-p src))
+         (_w2 (write-file man-p (cat src-p "\n")))
+         (_w3 (write-file src-no "(def main () -> i64 0)\n"))
+         (_w4 (write-file man-no (cat src-no "\n")))
+         (lx (run-cmd (list "build/alien-link" "--otel" "--manifest" man-p "--out-elf" exe-x64
+                            "--compiler" "build/alien-compiler" "--cache-dir" cdir "--workers" "2")))
+         (rx (if (fx= (nth 0 lx) 0) (run-cmd (list exe-x64 "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f1 (check "xao-link-otel-x64-e2e-with-try-and-fc-clo"
+               (and (fx= (nth 0 lx) 0) (fx= (nth 0 rx) 0) (has-sub-p (nth 1 rx) "0"))
+               (cat "l=" (nth 3 lx) " r=" (nth 3 rx)) fails))
+         ;; Populate `_runtime_acr_` under `--no-otel` in `cdir` first, then build `--acr --otel` in the same cache dir.
+         (lno (run-cmd (list "build/alien-link" "--no-otel" "--acr" "--manifest" man-no "--out-elf" exe-acr-no
+                             "--compiler" "build/alien-compiler" "--cache-dir" cdir "--workers" "2")))
+         (rno (if (fx= (nth 0 lno) 0) (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" exe-acr-no "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (la (run-cmd (list "build/alien-link" "--otel" "--acr" "--manifest" man-p "--out-elf" exe-acr
+                            "--compiler" "build/alien-compiler" "--cache-dir" cdir "--workers" "2")))
+         (ra (if (fx= (nth 0 la) 0) (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" exe-acr "--call" "main-acr" "--args" "()")) '(-1 "" "" "")))
+         (f2 (check "xao-link-otel-acr-mixed-cache-fc-clo-and-dead-actor-reap"
+               (and (fx= (nth 0 lno) 0) (fx= (nth 0 rno) 0) (has-sub-p (nth 1 rno) "0")
+                    (fx= (nth 0 la) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "0"))
+               (cat "no=" (nth 3 lno) " l=" (nth 3 la) " r=" (nth 3 ra)) f1))
+         (l64 (run-cmd (list "build/alien-link" "--otel" "--target" "aarch64-linux" "--manifest" man-p "--out-elf" exe-a64
+                             "--compiler" "build/alien-compiler" "--cache-dir" cdir "--workers" "2")))
+         (f3 (check "xao-link-otel-a64-compile"
+               (fx= (nth 0 l64) 0) (nth 3 l64) f2))
+         (pq-src (cat dir "/par_no_otel_quote.aln"))
+         (pq-b1 (cat dir "/par_no_otel_quote_o1"))
+         (pq-b2 (cat dir "/par_no_otel_quote_o2"))
+         (_wpq (write-file pq-src (mk-par-no-otel-quote-src 0 "")))
+         (cpq1 (run-cmd (list "build/alien" "--file" pq-src "--no-otel" "-O1" "--bin" pq-b1)))
+         (rpq1 (if (fx= (nth 0 cpq1) 0) (run-cmd (list pq-b1 "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (cpq2 (run-cmd (list "build/alien" "--file" pq-src "--no-otel" "-O2" "--bin" pq-b2)))
+         (rpq2 (if (fx= (nth 0 cpq2) 0) (run-cmd (list pq-b2 "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f3b (check "par-m4b-no-otel-quoted-rt-clo-otel-str-O1-O2"
+                (and (fx= (nth 0 cpq1) 0) (fx= (nth 0 rpq1) 0) (has-sub-p (nth 1 rpq1) "rt_clo_otel_after_fork")
+                     (fx= (nth 0 cpq2) 0) (fx= (nth 0 rpq2) 0) (has-sub-p (nth 1 rpq2) "rt_clo_otel_after_fork"))
+                (cat "o1=" (nth 3 cpq1) " o2=" (nth 3 cpq2)) f3))
+         (qw (run-cmd (list "sh" "-c" "command -v qemu-aarch64 || true")))
+         (qp (if (fx= (nth 0 qw) 0) (let ((s (nth 1 qw))) (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s)) "")))
+    (if (not (equal qp ""))
+      (let ((r64 (if (fx= (nth 0 l64) 0) (run-cmd (list qp exe-a64 "--call" "main" "--args" "()")) '(-1 "" "" ""))))
+        (check "xao-link-otel-a64-qemu-e2e-with-try-unwind"
+          (and (fx= (nth 0 r64) 0) (has-sub-p (nth 1 r64) "0")) (nth 3 r64) f3b))
+      (progn (print "[SKIP] xao-link-otel-a64-qemu-e2e-with-try-unwind: qemu-aarch64 not found") f3b))))
+
+;; Verify 2-unit cross-unit struct manifest (`xa-xao-iface-with`) under `--otel` and real compiled `--otel` catch-return /
+;; `xa-try` MIR dumps passing `alien-ir-verify` (Tier A) and failing `--strict-unpriv` on both x86-64 and AArch64.
+(def- test-xao-struct-and-irv-catch-parity ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((u1 (cat dir "/u_rec.aln"))
+         (u2 (cat dir "/u_outer.aln"))
+         (man2 (cat dir "/u_struct.man"))
+         (cdir (cat dir "/xao_otel_cache"))
+         (exe2 (cat dir "/xao_struct_otel"))
+         (_w1 (write-file u1 "(struct Rec (v i64))\n(def mk-rec ((n i64)) -> Rec (make-Rec n))\n"))
+         (_w2 (write-file u2
+                (cat "(struct Outer (r Rec))\n"
+                     "(def main () -> i64 (!trace)\n"
+                     "  (with-span \"xao.struct\" nil (Rec-v (Outer-r (make-Outer (mk-rec 42))))))\n")))
+         (_w3 (write-file man2 (cat u1 "\n" u2 "\n")))
+         (l2 (run-cmd (list "build/alien-link" "--otel" "--manifest" man2 "--out-elf" exe2
+                            "--compiler" "build/alien-compiler" "--cache-dir" cdir "--workers" "2")))
+         (r2 (if (fx= (nth 0 l2) 0) (run-cmd (list exe2 "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f1 (check "xao-link-otel-2unit-cross-struct-iface-with"
+               (and (fx= (nth 0 l2) 0) (fx= (nth 0 r2) 0) (has-sub-p (nth 1 r2) "42"))
+               (cat "l=" (nth 3 l2) " r=" (nth 3 r2)) fails))
+         (cs (cat dir "/otel_catch_irv.aln"))
+         (mx1 (cat dir "/otel_catch_x64_o1.mir"))
+         (mx2 (cat dir "/otel_catch_x64_o2.mir"))
+         (ma1 (cat dir "/otel_catch_a64_o1.mir"))
+         (ma2 (cat dir "/otel_catch_a64_o2.mir"))
+         (_wc (write-file cs
+                (cat "(def helper ((x i64)) -> i64 (!trace)\n"
+                     "  (with-span \"h.s\" nil (if (fx> x 0) (return-val (fx+ x 1)) 0)))\n"
+                     "(def helper-mv ((x i64)) -> (values i64 i64) (!trace)\n"
+                     "  (with-span \"hm.s\" nil (if (fx> x 0) (return-val (values (fx+ x 1) (fx+ x 2))) (values 0 0))))\n"
+                     "(def main () -> i64 (!trace !try)\n"
+                     "  (let* ((a (catch-return (with-span \"o.s\" nil (helper 5))))\n"
+                     "         (b (bind (x y) (catch-return (with-span \"om.s\" nil (helper-mv 3))) (fx+ x y)))\n"
+                     "         (tr (xa-try (lambda () (with-span \"t.s\" nil (error \"e\"))))))\n"
+                     "    (if (eq (at tr 0) 'err) (fx+ a b) 0)))\n")))
+         (dx1 (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-mir-to" "--aln-file-arg" cs "--arg" mx1 "--" "--otel")))
+         (dx2 (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cs "--arg" mx2 "--" "--otel")))
+         (da1 (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" cs "--arg" ma1 "--" "--otel")))
+         (da2 (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cs "--arg" ma2 "--" "--otel")))
+         (vx1 (if (fx= (nth 0 dx1) 0) (run-cmd (list "build/alien-ir-verify" "--air-file" mx1)) '(-1 "" "" "")))
+         (vx2 (if (fx= (nth 0 dx2) 0) (run-cmd (list "build/alien-ir-verify" "--air-file" mx2)) '(-1 "" "" "")))
+         (va1 (if (fx= (nth 0 da1) 0) (run-cmd (list "build/alien-ir-verify" "--air-file" ma1)) '(-1 "" "" "")))
+         (va2 (if (fx= (nth 0 da2) 0) (run-cmd (list "build/alien-ir-verify" "--air-file" ma2)) '(-1 "" "" "")))
+         (vsx (if (fx= (nth 0 dx1) 0) (run-cmd (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" mx1)) '(0 "" "" "")))
+         (vsa (if (fx= (nth 0 da1) 0) (run-cmd (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" ma1)) '(0 "" "" ""))))
+    (check "irv-real-compiled-otel-catch-and-try-x64-a64-O1-O2-and-strict-reject"
+      (and (fx= (nth 0 vx1) 0) (fx= (nth 0 vx2) 0) (fx= (nth 0 va1) 0) (fx= (nth 0 va2) 0)
+           (not (fx= (nth 0 vsx) 0)) (not (fx= (nth 0 vsa) 0)))
+      (cat "x1=" (nth 3 vx1) " x2=" (nth 3 vx2) " a1=" (nth 3 va1) " a2=" (nth 3 va2)
+           " sx=" (str (nth 0 vsx)) " sa=" (str (nth 0 vsa)))
+      f1)))
+
 ;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
@@ -2397,7 +2531,9 @@
          (f21 (test-linker-and-run-regressions dir f20))
          (f22 (test-air-budget-and-nesting-regressions dir f21))
          (f23 (test-air-dedup-order-and-long-ssa-regressions dir f22))
+         (f24 (test-xao-otel-link-e2e dir f23))
+         (f25 (test-xao-struct-and-irv-catch-parity dir f24))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f23 0)
+    (if (fx= f25 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f23) " failure(s) ===")) 1))))
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f25) " failure(s) ===")) 1))))

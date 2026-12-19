@@ -409,8 +409,18 @@
 ;; minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 ;; SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
+;; Check label/call/rip opcodes, admitting Tier A verified `rt_otel_catch_unwind` brackets before label policy checks.
+(def- (xav-amir-check-inst-lbl-wrap v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
+                                        (code-lbls xai-str-set) (strict-p bool) op (alen i64) (all-insts xai-inst-vec))
+  (if (and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
+           (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts)))
+    nil
+    (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen)))
+
+;; Validate operands, register indices, and label bounds of one lowered x86-64 MIR instruction (0..389; rejects Win64
+;; probe 182); label ops route to `xav-amir-check-inst-lbl-wrap`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                     (code-lbls xai-str-set) (strict-p bool) bopts)
+                                     (code-lbls xai-str-set) (strict-p bool) bopts (all-insts xai-inst-vec))
   (if (not (pairp ins))
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
@@ -419,7 +429,7 @@
         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..391: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
-           (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
+           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen all-insts))
           ((177 178)
            (cond
              ((not (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins))))
@@ -665,13 +675,13 @@
 
 ;; Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
 (def (xav-amir-check-bounds-loop v) ((insts list) (idx i64) (fn-name str) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                     (code-lbls xai-str-set) (strict-p bool) bopts)
+                                     (code-lbls xai-str-set) (strict-p bool) bopts (all-insts xai-inst-vec))
   (if (null insts)
     nil
-    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls strict-p bopts)))
+    (let ((e (xav-amir-check-inst-bounds (car insts) fn-name idx local-lbls fn-entries code-lbls strict-p bopts all-insts)))
       (if (not (null e))
         e
-        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p bopts)))))
+        (xav-amir-check-bounds-loop (cdr insts) (fx+ idx 1) fn-name local-lbls fn-entries code-lbls strict-p bopts all-insts)))))
 
 ;; Required CPU feature-guard mask for x86-64 MIR instruction `ins`: `1` AVX2/FMA3, `2` F16C, `4` SSE4.1, `8` AVX-512VL+DQ+BW, `16` BMI2, `0` none.
 (def- xav-amir-fpx-need ((ins list)) -> i64
@@ -2180,7 +2190,7 @@
     (cond
       ((fx= op 18) (fx= (xav-i1 ins) 5))
       ((fx= op 3)
-       (and (eq (xav-fpm-tc-kind fpm (xav-i1 ins)) 'cslot)
+       (and (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i1 ins)))
             (or (and (equal (xav-i2 ins) 8) (fx= (xav-i3 ins) 5))
                 (and (equal (xav-i2 ins) 16) (fx= (xav-i3 ins) 4)))))
       ((fx= op 71) (and (equal (xav-i1 ins) 224) (equal (xav-fp-base-ea (xav-i2 ins) rsp framed fpm) 8)))
@@ -2210,7 +2220,7 @@
       (cond
         ((fx< src 0) "")
         ((null (xav-fpm-tc-prov fpm src)) "")
-        ((and (fx= op 3) (eq (xav-fpm-tc-kind fpm (xav-i1 ins)) 'cslot) (equal (xav-i2 ins) 0)
+        ((and (fx= op 3) (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i1 ins))) (equal (xav-i2 ins) 0)
               (eq (xav-fpm-tc-kind fpm src) 'ctop))
          "")
         ((and (fx= op 71) (equal (xav-i1 ins) 208)) "")
@@ -2270,16 +2280,13 @@
               ((xav-tc-writable-p ins e w) "")
               ((xav-tc-argc-overlap-p e w) "extra-argc gs:[200] set to anything but an immediate count in 0..1024")
               (t (cat "forbidden write to private thread-context slot gs:[" (str e) "] through gs:[0]"))))
-           ((eq (car p) 'cslot) (xav-amir-cslot-write-err ins e w fpm hlbl-p))
+           ((xav-cslot-kind-p (car p)) (xav-amir-cslot-write-err ins e w fpm hlbl-p (eq (car p) 'ocslot)))
            (t "forbidden write into an active catch record")))))))
 
-;; Free catch-record write check at record offset `e` (`w` bytes) through 'cslot: only a qword `mov` filling one of the
-;; four h.catch.enter fields with its value, the prev link (an exact 'ctop), rbp, rsp or the handler (`hlbl-p`: a local
-;; code label materialized by lea-rip earlier in the block, which xav-amir-exec-blk gives a catch edge), so an unwind
-;; can neither restore a forged rbp/rsp nor resume at an unverified address on this frame's stack; and only once the
-;; free slot is proven inside the catch-record stack (fpm key 34 'cbound: the chain is empty, or the h.catch.enter
-;; depth check passed, xav-amir-cbound-blk), so a record never lands on the TC words past the stack's end.
-(def xav-amir-cslot-write-err ((ins list) (e i64) (w i64) (fpm xai-fp-map) (hlbl-p bool)) -> str
+;; Free catch-record write check at record offset `e` (`w` bytes) through 'cslot or 'ocslot: only a qword `mov` filling
+;; one of the four h.catch.enter fields (or `-32`/`-24` OTel depth saves on an `'ocslot` 64-byte record) once proven
+;; inside the catch-record stack (`'cbound`).
+(def xav-amir-cslot-write-err ((ins list) (e i64) (w i64) (fpm xai-fp-map) (hlbl-p bool) (otel-slot-p bool)) -> str
   (let ((src (if (fx= (car ins) 3) (nth 3 ins) -1)))
     (cond
       ((or (fx< src 0) (not (fx= w 8))) "malformed write into the free catch record")
@@ -2287,33 +2294,31 @@
       ((and (fx= e 8) (not (fx= src 5))) "catch record saved rbp is not rbp")
       ((and (fx= e 16) (not (fx= src 4))) "catch record saved rsp is not rsp")
       ((and (fx= e 24) (not hlbl-p)) "catch record handler is not a local code label")
-      ((not (or (fx= e 0) (fx= e 8) (fx= e 16) (fx= e 24))) "malformed write into the free catch record")
+      ((not (or (fx= e 0) (fx= e 8) (fx= e 16) (fx= e 24) (and otel-slot-p (or (fx= e -32) (fx= e -24)))))
+       "malformed write into the free catch record")
       ((not (eq (get-or fpm 34 nil) 'cbound))
        "catch record slot not proven inside the catch-record stack (missing catch depth check)")
       (t ""))))
 
-;; Install check for gs:[208] := the free 'cslot: "" when all four h.catch.enter fields of this record were written
-;; since gs:[208] last changed (fpm key 33, xav-amir-cslot-fill-step) and its saved rsp is the rsp at the lea-rip of
-;; its handler; else why not, since an unwind would restore a stale rbp/rsp/handler or an rsp the handler was not
-;; materialized for.
-(def xav-amir-cslot-install-err ((fpm xai-fp-map)) -> str
-  (let ((fs (get-or fpm 33 nil)))
+;; Install check for gs:[208] := the free 'cslot/'ocslot: requires all four h.catch.enter fields (plus `-32`/`-24`
+;; OTel depths for `'ocslot`) written since gs:[208] last changed and saved rsp matching the handler lea-rip rsp.
+(def xav-amir-cslot-install-err ((fpm xai-fp-map) (otel-slot-p bool)) -> str
+  (let ((fs (get-or fpm 33 nil))
+        (want (if otel-slot-p 63 15)))
     (cond
-      ((not (and (pairp fs) (equal (nth 0 fs) 15)))
+      ((not (and (pairp fs) (equal (nth 0 fs) want)))
        "catch record installed before its four h.catch.enter fields were written")
       ((not (equal (nth 1 fs) (nth 2 fs)))
        "catch record saved rsp differs from the rsp of its handler's catch edge")
       (t ""))))
 
 ;; Fill state of the free catch record after `ins` (fpm key 33, `(mask saved-rsp handler-rsp handler-label)`), from the
-;; state `fpm` before it into `fpm1`: a `mov` through a 'cslot base (already checked by xav-amir-cslot-write-err)
-;; records the h.catch.enter field it filled (bit 1 prev link, 2 rbp, 4 rsp, 8 handler), the rsp it saved, and for the
-;; handler the rsp at its lea-rip and its local label (the 4th and 3rd elements of the synthetic lea-rip `prev-ins`,
-;; xav-amir-lrip-prev), which xav-amir-cstack-step pushes on the catch stack at the install.
+;; state `fpm` before it into `fpm1`: records filled fields (bit 1 prev, 2 rbp, 4 rsp, 8 handler, 16 OTel span depth,
+;; 32 OTel sync_op depth).
 (def xav-amir-cslot-fill-step ((ins list) prev-ins (rsp i64) (fpm xai-fp-map) (fpm1 xai-fp-map)) -> xai-fp-map
   (let ((p (if (fx= (car ins) 3) (xav-fpm-tc-prov fpm (nth 1 ins)) nil))
         (disp (nth 2 ins)))
-    (if (not (and (pairp p) (eq (car p) 'cslot) (numberp (cdr p)) (numberp disp)
+    (if (not (and (pairp p) (xav-cslot-kind-p (car p)) (numberp (cdr p)) (numberp disp)
                   (>= disp -1000000000) (<= disp 1000000000)))
       fpm1
       (let* ((e (fx+ (cdr p) disp))
@@ -2321,6 +2326,8 @@
              (fs (if (pairp old) old (list 0 nil nil nil)))
              (mask (nth 0 fs)))
         (cond
+          ((fx= e -32) (put fpm1 33 (list (fxor mask 16) (nth 1 fs) (nth 2 fs) (nth 3 fs))))
+          ((fx= e -24) (put fpm1 33 (list (fxor mask 32) (nth 1 fs) (nth 2 fs) (nth 3 fs))))
           ((fx= e 0) (put fpm1 33 (list (fxor mask 1) (nth 1 fs) (nth 2 fs) (nth 3 fs))))
           ((fx= e 8) (put fpm1 33 (list (fxor mask 2) (nth 1 fs) (nth 2 fs) (nth 3 fs))))
           ((fx= e 16) (put fpm1 33 (list (fxor mask 4) rsp (nth 2 fs) (nth 3 fs))))
@@ -2342,7 +2349,7 @@
     (let ((kind (xav-fpm-tc-kind fpm (nth 2 ins)))
           (cs (get-or fpm 35 nil)))
       (cond
-        ((eq kind 'cslot)
+        ((xav-cslot-kind-p kind)
          (let ((fs (get-or fpm 33 nil)))
            (put fpm1 35 (cons (cons (nth 3 fs) (nth 1 fs)) cs))))
         ((and (eq kind 'cprev) (pairp cs))
@@ -2422,13 +2429,13 @@
             "forbidden write to thread-context base gs:[0]")
            ((and (fx= op 71) (numberp off) (> off 200) (< off 216)
                  (or (not (equal off 208))
-                     (and (not (eq (xav-fpm-tc-kind fpm (xav-i2 ins)) 'cslot))
+                     (and (not (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i2 ins))))
                           (not (eq (xav-fpm-tc-kind fpm (xav-i2 ins)) 'cprev)))))
             "catch chain gs:[208] set to a value that is not a catch record")
            ((and (fx= op 150) (numberp off) (> off 200) (< off 216))
             "catch chain gs:[208] cleared or set to a value that is not a catch record")
-           ((and (fx= op 71) (equal off 208) (eq (xav-fpm-tc-kind fpm (xav-i2 ins)) 'cslot))
-            (xav-amir-cslot-install-err fpm))
+           ((and (fx= op 71) (equal off 208) (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i2 ins))))
+            (xav-amir-cslot-install-err fpm (eq (xav-fpm-tc-kind fpm (xav-i2 ins)) 'ocslot)))
            ((and (fx= op 71) (equal off 208) (null (get-or fpm 35 nil)))
             "catch chain gs:[208] popped below the catch records this function installed")
            ((equal off 208) "")
@@ -2851,7 +2858,7 @@
           (m0 (get-or fpm 36 0)))
       (cond
         ((or (fx< src 0) (fx= (fxand m0 (xav-bitm src)) 0)) "")
-        ((and (fx= (car ins) 3) (eq (xav-fpm-tc-kind fpm (xav-i1 ins)) 'cslot)
+        ((and (fx= (car ins) 3) (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i1 ins)))
               (equal (xav-i2 ins) 24) (xav-amir-hlbl-p ins prev-ins l2b))
          "")
         (t "local code label escapes register file outside h.catch.enter handler slot")))))
@@ -2894,7 +2901,7 @@
          (f0 (put fc 36 (fxor (get-or fc 36 0) 2048)))
          (f1 (xav-fpm-tc-taint-mask (xav-fpm-del-mask f0 3585) 1536 0))
          (f2 (xav-fpm-tc-taint-mask (xav-fpm-taint-mask f1 49160 0) 49160 0))
-         (f3 (cond ((pairp rest) (put f2 35 rest)) ((has f2 35) (del f2 35)) (t f2)))
+         (f3 (put (cond ((pairp rest) (put f2 35 rest)) ((has f2 35) (del f2 35)) (t f2)) 44 'hdl-r9))
          (scd (at s 13))
          (hcd0 (xav-cd-pack (fxor 326 (fxand (xav-cd-dead scd) (fxand (fxxor 3585 65535) 65535))) 0 scd))
          (hcd (xav-cd-clr-ptr60 (xav-cd-clr-adr hcd0 1) 61439)))

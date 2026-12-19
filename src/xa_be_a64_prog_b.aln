@@ -7,8 +7,11 @@
 ;;; ============================================================================
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
+(def xa-be-a64-trampoline-ir-otel (otel-p)
+  (xa-be-a64-trampoline-ir-shaken-otel nil t t t nil t t t t t t t otel-p))
+
 (def xa-be-a64-trampoline-ir ()
-  (xa-be-a64-trampoline-ir-shaken-otel nil t t t nil t t t t t t t nil))
+  (xa-be-a64-trampoline-ir-otel nil))
 
 ;; Slice `xa-be-a64-tramp-core-ir` down to only the live trampoline sections (`rt_call_clo` always kept for `.La_cclo_regs`).
 (def- xa-be-a64-slice-core-loop (ir gc-p tguard-p cvec-p clone-p strip-clone-p keep acc)
@@ -740,8 +743,10 @@
                      (xa-sb-has-p "rt_b_cli_args" rt-names-m)
                      (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_b_cli_args"))))
                    (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs-f)))
-         (otel-p (if raw-p (xa-sb-has-p "rt_otel_unwind_to_depth" rt-names-m)
-                   (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_otel_unwind_to_depth")))))
+         (otel-p (cond
+                   (uses-jit-p (xa-cmod-otel-p modf))
+                   (raw-p (xa-sb-has-p "rt_otel_unwind_to_depth" rt-names-m))
+                   (t (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_otel_unwind_to_depth"))))))
          (tramp-only (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p otel-p))
          (stub-refs (if uses-jit-p
                       nil
