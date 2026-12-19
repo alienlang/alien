@@ -17,14 +17,6 @@
   (export McResult mcresult-price mcresult-stderr mcresult-paths AverageKind qmc-max-paths qmc-slices qmc-european qmc-asian
     qmc-basket Bridge bridge-n bridge-ints bridge-reals bridge-plan)
 
-  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
-  (defmacro pack-words (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
-                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
-      (go go ws nil)))
-
   ;; Discounted mean payoff, its sample standard error (a conservative QMC indicator) and the Sobol points used.
   (struct McResult (price f64) (stderr f64) (paths i64))
 
@@ -51,289 +43,11 @@
                   (self self (cdr xs) (cons `(hp# (f64+ (f64* hp# ,x) ,(car xs))) rev))))))
       `(let* ,(go go cs (list `(hp# ,seed))) hp#)))
 
-  ;; Read-only constant table for fdlibm exp/log/erf/erfc and Acklam quantile rational polynomials (indices 0..85).
-  (defmacro mc-tab ()
-    `(pack-words
-       1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
-       -1.65339022054652515390e-06 4.13813679705723846039e-08
-       6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
-       3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01
-       1.28379167095512558561e-01 -3.25042107247001499370e-01 -2.84817495755985104766e-02
-       -5.77027029648944159157e-03 -2.37630166566501626084e-05
-       3.97917223959155352819e-01 6.50222499887672944485e-02 5.08130628187576562776e-03
-       1.32494738004321644526e-04 -3.96022827877536812320e-06
-       -2.36211856075265944077e-03 4.14856118683748331666e-01 -3.72207876035701323847e-01
-       3.18346619901161753674e-01 -1.10894694282396677476e-01 3.54783043256182359371e-02 -2.16637559486879084300e-03
-       1.06420880400844228286e-01 5.40397917702171048937e-01 7.18286544141962662868e-02
-       1.26171219808761642112e-01 1.36370839120290507362e-02 1.19844998467991074170e-02
-       -9.86494403484714822705e-03 -6.93858572707181764372e-01 -1.05586262253232909814e+01
-       -6.23753324503260060396e+01 -1.62396669462573470355e+02 -1.84605092906711035994e+02
-       -8.12874355063065934246e+01 -9.81432934416914548592e+00
-       1.96512716674392571292e+01 1.37657754143519042600e+02 4.34565877475229228821e+02
-       6.45387271733267880336e+02 4.29008140027567833386e+02 1.08635005541779435134e+02
-       6.57024977031928170135e+00 -6.04244152148580987438e-02
-       -9.86494292470009928597e-03 -7.99283237680523006574e-01 -1.77579549177547519889e+01
-       -1.60636384855821916062e+02 -6.37566443368389627722e+02 -1.02509513161107724954e+03
-       -4.83519191608651397019e+02
-       3.03380607434824582924e+01 3.25792512996573918826e+02 1.53672958608443695994e+03
-       3.19985821950859553908e+03 2.55305040643316442583e+03 4.74528541206955367215e+02
-       -2.24409524465858183362e+01
-       2.506628277459239e+00 -3.066479806614716e+01 1.383577518672690e+02
-       -2.759285104469687e+02 2.209460984245205e+02 -3.969683028665376e+01
-       -1.328068155288572e+01 6.680131188771972e+01 -1.556989798598866e+02
-       1.615858368580409e+02 -5.447609879822406e+01
-       2.938163982698783e+00 4.374664141464968e+00 -2.549732539343734e+00
-       -2.400758277161838e+00 -3.223964580411365e-01 -7.784894002430293e-03
-       3.754408661907416e+00 2.445134137142996e+00 3.224671290700398e-01 7.784695709041462e-03))
+  ;; Delegate scalar cold-path exp directly to quant_math/exp (bit-identical, eliminates duplicate Wasm32 tables).
+  (def- mc-exp ((x f64)) -> f64 (qm/exp x))
 
-  ;; Inline fdlibm degree-5 Remez exponential kernel for lo = 0.0 reusing already-computed r and t2 = r*r.
-  (defmacro exp-kern-0-t (tab r t2)
-    `(let* ((ek-p (horner-ip ,t2 (bytes-f64-at ,tab 32)
-                    (bytes-f64-at ,tab 24) (bytes-f64-at ,tab 16) (bytes-f64-at ,tab 8) (bytes-f64-at ,tab 0)))
-            (ek-c (f64- ,r (f64* ,t2 ek-p))))
-       (f64- 1.0 (f64- (f64- 0.0 (f64/ (f64* ,r ek-c) (f64- 2.0 ek-c))) ,r))))
-
-  ;; Inline fdlibm degree-5 Remez exponential kernel reading constants from an already-loaded mc-tab.
-  (defmacro exp-kern-t (tab hi lo)
-    `(let* ((ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
-            (ek-p (horner-ip ek-t2 (bytes-f64-at ,tab 32)
-                    (bytes-f64-at ,tab 24) (bytes-f64-at ,tab 16) (bytes-f64-at ,tab 8) (bytes-f64-at ,tab 0)))
-            (ek-c (f64- ek-r (f64* ek-t2 ek-p))))
-       (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* ek-r ek-c) (f64- 2.0 ek-c))) ,hi))))
-
-  ;; Inline fdlibm degree-5 Remez exponential kernel using in-place Horner and 1-insn table constants.
-  (defmacro exp-kern-v (hi lo)
-    `(let ((ek-t (mc-tab))) (exp-kern-t ek-t ,hi ,lo)))
-
-  ;; Exact 2^k for |k| <= 127 via the fixnum window of bits->f64 (zero division, zero loops, bit-exact).
-  (defmacro pow2-win-m (k)
-    `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
-
-  ;; Call-free inline fdlibm exp reduction for finite x with |x| <= 80.0 (k in [-116, 116], zero calls, bit-exact).
-  (defmacro exp-red-win-m (x)
-    `(let* ((er-x ,x) (er-u (f64* er-x 1.4426950408889634))
-            (er-k0 (f64->int (f64+ er-u (if (f64< er-x 0.0) -0.5 0.5))))
-            (er-k (if (fixnump er-k0) (fx+ er-k0 0) 0))
-            (er-dk (f64 er-k))
-            (er-hi (f64- er-x (f64* er-dk 6.93147180369123816490e-01)))
-            (er-lo (f64* er-dk 1.90821492927058770002e-10)))
-       (f64* (exp-kern-v er-hi er-lo) (pow2-win-m er-k))))
-
-  ;; Unboxed local exact power-of-two factor (bit-identical to quant_math/qk-pow2).
-  (def- mc-pow2 ((n i64) (acc f64)) -> f64
-    (cond
-      ((and (fx>= n -127) (fx<= n 127)) (f64* acc (pow2-win-m n)))
-      ((fx> n 127) (mc-pow2 (fx- n 127) (f64* acc 1.7014118346046923e+38)))
-      (t (mc-pow2 (fx+ n 127) (f64* acc 5.8774717541114375e-39)))))
-
-  ;; Unboxed local C ldexp steps (bit-identical to quant_math/qk-scale2-steps).
-  (def- mc-scale2-steps ((y f64) (k i64) (left i64)) -> f64
-    (cond
-      ((and (fx> k 1023) (fx> left 0)) (mc-scale2-steps (f64* y 8.98846567431158e+307) (fx- k 1023) (fx- left 1)))
-      ((and (fx< k -1022) (fx> left 0)) (mc-scale2-steps (f64* y 2.004168360008973e-292) (fx+ k 969) (fx- left 1)))
-      ((fx> k 1023) (f64* y (mc-pow2 1023 1.0)))
-      ((fx< k -1022) (f64* y (mc-pow2 -1022 1.0)))
-      (t (f64* y (mc-pow2 k 1.0)))))
-
-  ;; Unboxed local fdlibm exp reduction (bit-identical to quant_math/qk-exp-reduced, zero divsd via bits->f64).
-  (def- mc-exp-reduced ((x f64)) -> f64
-    (cond
-      ((not (f64= x x)) x)
-      ((f64> x 7.09782712893383973096e+02) (f64/ 1.0 0.0))
-      ((f64< x -7.45133219101941108420e+02) 0.0)
-      (t
-       (let* ((u (f64* x 1.4426950408889634))
-              (k0 (f64->int (f64+ u (if (f64< x 0.0) -0.5 0.5))))
-              (k (if (fixnump k0) (fx+ k0 0) 0))
-              (dk (f64 k))
-              (hi (f64- x (f64* dk 6.93147180369123816490e-01)))
-              (lo (f64* dk 1.90821492927058770002e-10))
-              (y (exp-kern-v hi lo)))
-         (cond
-           ((or (f64= y 0.0) (not (fin-v y))) y)
-           ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
-           (t (mc-scale2-steps y k 2)))))))
-
-  ;; Unboxed local fdlibm exp keeping raw xmm0 calling convention (bit-identical to quant_math/exp).
-  (def- mc-exp ((x f64)) -> f64
-    (let ((a (fabs-v x)))
-      (cond
-        ((not (f64< a 0.3465)) (mc-exp-reduced x))
-        ((f64< a 3.725290298461914e-09) (f64+ 1.0 x))
-        (t (exp-kern-v x 0.0)))))
-
-  ;; Unboxed local fdlibm log(1+f) kernel using in-place Horner and table constants.
-  (def- mc-log-poly ((m f64) (dk f64)) -> f64
-    (let* ((tab (mc-tab)) (f (f64- m 1.0)) (s (f64/ f (f64+ 2.0 f))) (s2 (f64* s s)) (s4 (f64* s2 s2))
-           (t1 (f64* s2 (horner-ip s4 (bytes-f64-at tab 64)
-                          (bytes-f64-at tab 56) (bytes-f64-at tab 48) (bytes-f64-at tab 40))))
-           (t2 (f64* s4 (horner-ip s4 (bytes-f64-at tab 88)
-                          (bytes-f64-at tab 80) (bytes-f64-at tab 72))))
-           (hfsq (f64* (f64* 0.5 f) f)))
-      (f64- (f64* dk 6.93147180369123816490e-01)
-            (f64- (f64- hfsq (f64+ (f64* s (f64+ hfsq (f64+ t1 t2))) (f64* dk 1.90821492927058770002e-10))) f))))
-
-  ;; Unboxed local fdlibm log scaling fallback for extreme magnitudes outside [2^-127, 2^127].
-  (def- mc-log-scale ((m f64) (dk f64)) -> f64
-    (cond
-      ((not (f64< m 4294967296.0)) (mc-log-scale (f64* m 2.3283064365386963e-10) (f64+ dk 32.0)))
-      ((f64< m 2.3283064365386963e-10) (mc-log-scale (f64* m 4294967296.0) (f64- dk 32.0)))
-      ((not (f64< m 256.0)) (mc-log-scale (f64* m 0.00390625) (f64+ dk 8.0)))
-      ((f64< m 0.00390625) (mc-log-scale (f64* m 256.0) (f64- dk 8.0)))
-      ((not (f64< m 2.0)) (mc-log-scale (f64* m 0.5) (f64+ dk 1.0)))
-      ((f64< m 1.0) (mc-log-scale (f64* m 2.0) (f64- dk 1.0)))
-      ((not (f64< m 1.4142135623730951)) (mc-log-poly (f64* m 0.5) (f64+ dk 1.0)))
-      (t (mc-log-poly m dk))))
-
-  ;; O(1) bit-exact log reduction via f64->bits for normal x in [2^-127, 2^127], falling back outside.
-  (def- mc-log ((x f64)) -> f64
-    (cond
-      ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
-      ((f64> x 1.7976931348623157e+308) x)
-      ((f64= x 1.0) 0.0)
-      ((and (f64> x 5.8774717541114375e-39) (f64< x 1.7014118346046923e+38))
-       (let* ((b0 (f64->bits (f64* x 3.785766995733679e-270)))
-              (b (if (fixnump b0) (fx+ b0 0) 0))
-              (e (fx- (fxshr b 52) 128))
-              (m (f64* (bits->f64 (fxor (fxand b 4503599627370495) 576460752303423488)) 2.6414726556783262e+269)))
-         (if (not (f64< m 1.4142135623730951))
-           (mc-log-poly (f64* m 0.5) (f64 (fx+ e 1)))
-           (mc-log-poly m (f64 e)))))
-      (t (mc-log-scale x 0.0))))
-
-  ;; Body-only inline fdlibm erf small ratio reading constants from an already-loaded mc-tab.
-  (defmacro erf-small-ratio-t (tab z)
-    `(let ((es-z ,z))
-       (f64/ (horner-ip es-z (bytes-f64-at ,tab 128)
-               (bytes-f64-at ,tab 120) (bytes-f64-at ,tab 112) (bytes-f64-at ,tab 104) (bytes-f64-at ,tab 96))
-             (horner-ip es-z (bytes-f64-at ,tab 168)
-               (bytes-f64-at ,tab 160) (bytes-f64-at ,tab 152) (bytes-f64-at ,tab 144) (bytes-f64-at ,tab 136) 1.0))))
-
-  ;; Body-only inline fdlibm erf mid ratio reading constants from an already-loaded mc-tab.
-  (defmacro erf-mid-ratio-t (tab s)
-    `(let ((em-s ,s))
-       (f64/ (horner-ip em-s (bytes-f64-at ,tab 224)
-               (bytes-f64-at ,tab 216) (bytes-f64-at ,tab 208) (bytes-f64-at ,tab 200)
-               (bytes-f64-at ,tab 192) (bytes-f64-at ,tab 184) (bytes-f64-at ,tab 176))
-             (horner-ip em-s (bytes-f64-at ,tab 272)
-               (bytes-f64-at ,tab 264) (bytes-f64-at ,tab 256) (bytes-f64-at ,tab 248)
-               (bytes-f64-at ,tab 240) (bytes-f64-at ,tab 232) 1.0))))
-
-  ;; Body-only inline fdlibm erf small ratio using in-place Horner and table constants.
-  (defmacro erf-small-ratio-m (z)
-    `(let ((es-t (mc-tab))) (erf-small-ratio-t es-t ,z)))
-
-  ;; Inline fdlibm erf mid-range rational ratio for [0.84375, 1.25] using in-place Horner and table constants.
-  (defmacro erf-mid-ratio-m (s)
-    `(let ((em-t (mc-tab))) (erf-mid-ratio-t em-t ,s)))
-
-  ;; Body-only inline fast-path exp for small |x| < 0.3465 (99.99%+ of Brownian path increments) with cold reduction call.
-  (defmacro mc-exp-inline (x)
-    `(let* ((ex-x ,x) (ex-x2 (f64* ex-x ex-x)))
-       (cond
-         ((not (f64< ex-x2 0.12006225)) (mc-exp-reduced ex-x))
-         ((f64< ex-x2 1.3877787807814457e-17) (f64+ 1.0 ex-x))
-         (t (let ((ex-t (mc-tab))) (exp-kern-0-t ex-t ex-x ex-x2))))))
-
-  ;; Unboxed local fdlibm erfc near tail ratio using in-place Horner and table constants.
-  (def- mc-erfc-near-ratio ((s f64)) -> f64
-    (let ((tab (mc-tab)))
-      (f64/ (horner-ip s (bytes-f64-at tab 336)
-              (bytes-f64-at tab 328) (bytes-f64-at tab 320) (bytes-f64-at tab 312)
-              (bytes-f64-at tab 304) (bytes-f64-at tab 296) (bytes-f64-at tab 288) (bytes-f64-at tab 280))
-            (horner-ip s (bytes-f64-at tab 400)
-              (bytes-f64-at tab 392) (bytes-f64-at tab 384) (bytes-f64-at tab 376)
-              (bytes-f64-at tab 368) (bytes-f64-at tab 360) (bytes-f64-at tab 352) (bytes-f64-at tab 344) 1.0))))
-
-  ;; Unboxed local fdlibm erfc far tail ratio using in-place Horner and table constants.
-  (def- mc-erfc-far-ratio ((s f64)) -> f64
-    (let ((tab (mc-tab)))
-      (f64/ (horner-ip s (bytes-f64-at tab 456)
-              (bytes-f64-at tab 448) (bytes-f64-at tab 440) (bytes-f64-at tab 432)
-              (bytes-f64-at tab 424) (bytes-f64-at tab 416) (bytes-f64-at tab 408))
-            (horner-ip s (bytes-f64-at tab 512)
-              (bytes-f64-at tab 504) (bytes-f64-at tab 496) (bytes-f64-at tab 488)
-              (bytes-f64-at tab 480) (bytes-f64-at tab 472) (bytes-f64-at tab 464) 1.0))))
-
-  ;; Unboxed local lower-tail Acklam + log-space Halley refinement using in-place Horner and table constants.
-  (def- mc-quantile-tail ((q f64)) -> f64
-    (let* ((tab (mc-tab)) (lq (mc-log q)) (r (f64sqrt (f64* -2.0 lq)))
-           (x (f64/ (horner-ip r (bytes-f64-at tab 648)
-                      (bytes-f64-at tab 640) (bytes-f64-at tab 632)
-                      (bytes-f64-at tab 624) (bytes-f64-at tab 616) (bytes-f64-at tab 608))
-                    (horner-ip r (bytes-f64-at tab 680)
-                      (bytes-f64-at tab 672) (bytes-f64-at tab 664) (bytes-f64-at tab 656) 1.0)))
-           (a (f64- 0.0 x)) (ah (vhi-v a)) (al (f64- a ah))
-           (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
-           (pre (f64/ 0.7071067811865476 a))
-           (s (f64/ 2.0 (f64* a a)))
-           (rs (if (f64< a 4.040610178208843) (mc-erfc-near-ratio s) (mc-erfc-far-ratio s)))
-           (lphi (f64+ (f64* (f64* -0.5 ah) ah) (f64+ (f64- (mc-log pre) 0.5625) (f64+ rs b))))
-           (g (f64- lphi lq))
-           (m (f64* (f64/ pre 0.3989422804014327) (mc-exp (f64- rs 0.5625)))))
-      (f64- x (f64/ (f64* g m) (f64+ 1.0 (f64* (f64* g (f64+ (f64* x m) 1.0)) 0.5))))))
-
-  ;; Tail-called cold edge of mc-quantile-center for 1.7678 <= a <= 1.973 (~3% of central draws) so hot path is a leaf.
-  (def- mc-quantile-center-far ((q f64) (x f64) (a f64)) -> f64
-    (let* ((ah (vhi-v a)) (al (f64- a ah))
-           (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
-           (s (f64/ 2.0 (f64* a a)))
-           (rs (mc-erfc-near-ratio s))
-           (e1 (exp-red-win-m (f64- (f64* (f64* -0.5 ah) ah) 0.5625)))
-           (e2 (let* ((rb (f64+ rs b)) (rba (fabs-v rb)))
-                 (cond ((not (f64< rba 0.3465)) (exp-red-win-m rb))
-                       ((f64< rba 3.725290298461914e-09) (f64+ 1.0 rb))
-                       (t (exp-kern-v rb 0.0)))))
-           (e (f64- (f64* (f64* (f64/ 0.7071067811865476 a) e1) e2) q))
-           (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
-           (pdf (f64* (f64* 0.3989422804014327 (exp-red-win-m (f64* (f64* -0.5 ah) ah))) eb))
-           (u (f64/ e pdf)))
-      (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
-
-  ;; Frameless leaf Halley refinement for central q in [0.02425, 0.25) with 1 branch per exponent step.
-  (def- mc-quantile-center-lo ((q f64) (x f64) (a f64)) -> f64
-    (if (not (f64< a 1.7677669529663689))
-      (mc-quantile-center-far q x a)
-      (let ((tab (mc-tab)) (t0 (f64* a 0.7071067811865476)))
-        (if (f64< a 1.0)
-          (let* ((e (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))) (f64- t0 0.5)))) q))
-                 (ax (f64* (f64* -0.5 a) a))
-                 (ex (if (f64> (f64* ax 1.4426950408889634) -0.5)
-                       (exp-kern-0-t tab ax (f64* ax ax))
-                       (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)))
-                 (u (f64/ e (f64* 0.3989422804014327 ex))))
-            (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5)))))
-          (let* ((e (if (f64< t0 0.84375)
-                      (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))) (f64- t0 0.5)))) q)
-                      (f64- (f64* 0.5 (f64- 0.15493708848953247 (erf-mid-ratio-t tab (f64- t0 1.0)))) q)))
-                 (ah (vhi-v a)) (al (f64- a ah))
-                 (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
-                 (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
-                 (ax (f64* (f64* -0.5 ah) ah))
-                 (ex (if (f64> (f64* ax 1.4426950408889634) -1.5)
-                       (f64* (exp-kern-t tab (f64+ ax 6.93147180369123816490e-01) -1.90821492927058770002e-10) 0.5)
-                       (f64* (exp-kern-t tab (f64- ax -1.38629436073824763298e+00) -3.81642985854117540004e-10) 0.25)))
-                 (u (f64/ e (f64* (f64* 0.3989422804014327 ex) eb))))
-            (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5)))))))))
-
-  ;; Zero-spill frameless leaf Acklam + Halley: q >= 0.25 (52.5% of calls) runs branch-free straight-line erf || exp.
-  (def- mc-quantile-center ((q f64)) -> f64
-    (let* ((tab (mc-tab)) (u0 (f64- q 0.5)) (r (f64* u0 u0))
-           (x (f64/ (f64* (horner-ip r (bytes-f64-at tab 560)
-                            (bytes-f64-at tab 552) (bytes-f64-at tab 544)
-                            (bytes-f64-at tab 536) (bytes-f64-at tab 528) (bytes-f64-at tab 520)) u0)
-                    (horner-ip r (bytes-f64-at tab 600)
-                      (bytes-f64-at tab 592) (bytes-f64-at tab 584)
-                      (bytes-f64-at tab 576) (bytes-f64-at tab 568) 1.0)))
-           (a (f64- 0.0 x)))
-      (if (f64< q 0.25)
-        (mc-quantile-center-lo q x a)
-        (let* ((t0 (f64* a 0.7071067811865476))
-               (e (f64- (f64* -0.5 (f64+ t0 (f64* t0 (erf-small-ratio-t tab (f64* t0 t0))))) u0))
-               (ax (f64* (f64* -0.5 a) a))
-               (ex (if (f64< (f64- 0.0 ax) 3.725290298461914e-09) (f64+ 1.0 ax) (exp-kern-0-t tab ax (f64* ax ax))))
-               (u (f64/ e (f64* 0.3989422804014327 ex))))
-          (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))))
+  ;; Delegate scalar cold-path normal quantile directly to sobol/norm-inv-cdf (bit-identical, compact Wasm32).
+  (def- mc-norm-inv ((q f64)) -> f64 (sb/norm-inv-cdf q))
 
   ;; Counts trailing one bits of n >= 0 in registers without cross-module call.
   (def- mc-gray-bit ((n i64) (acc i64)) -> i64
@@ -438,7 +152,7 @@
       (let* ((d (fx- (fx+ x half) 2147483648))
              (mk (fxshr (fx- 0 d) 60))
              (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10))
-             (z0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))
+             (z0 (mc-norm-inv q))
              (z (f64* z0 (f64 (fx+ 1 (fxshl mk 1)))))
              (p1 (pay-m call (f64* s (mc-exp (f64+ m (f64* v z)))) k))
              (val (if anti (f64* 0.5 (f64+ p1 (pay-m call (f64* s (mc-exp (f64- m (f64* v z)))) k))) p1))
@@ -524,7 +238,7 @@
       (let* ((d (fx+ (i32-vec-ref st j) half))
              (mk (fxshr (fx- 0 d) 60))
              (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10))
-             (z0 (if (f64< q 0.02425) (mc-quantile-tail q) (mc-quantile-center q)))
+             (z0 (mc-norm-inv q))
              (z (f64* z0 (f64 (fx+ 1 (fxshl mk 1))))))
         (sobol-normals-fill st (f64-vec-set ws j z) half (fx+ j 1) n))))
 
@@ -548,7 +262,7 @@
            ((ws2 !f64-vec) (asian-bridge-leaf ws1 boff breals 1 n))
            ((ws3 !f64-vec)
             (if (or (asianctx-geo cx) (asianctx-anti cx)) ws2
-              (asian-plain-leaf ws2 (mc-tab) (fx+ n 1) (fx+ (fx+ n n) 1)
+              (asian-plain-leaf ws2 (fx+ n 1) (fx+ (fx+ n n) 1)
                 (asianctx-mdt cx) (asianctx-vdt cx) (asianctx-s cx) 0.0 0.0)))
            (val (cond
                   ((asianctx-geo cx) (asian-geo ws3 cx 0 0.0 0.0 0.0 0.0 0.0))
@@ -570,20 +284,15 @@
                             (f64* (f64-vec-ref reals (fx+ i3 1)) (f64-vec-ref ws rk))) zi)))
         (asian-bridge-leaf (f64-vec-set ws dl w) boff reals (fx+ i 1) n))))
 
-  ;; Zero-spill strictly self-tail leaf (O(1) stack on Wasm32 --wasm-no-tail-call) with hoisted tab and inline fast exp.
-  (def- asian-plain-leaf ((ws !f64-vec) (tab str) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
+  ;; Scalar tail-path Asian arithmetic loop (< 64 remaining paths).
+  (def- asian-plain-leaf ((ws !f64-vec) (p i64) (end i64) (mdt f64) (vdt f64) (x f64) (ax f64) (wprev f64)) -> !f64-vec
     (if (fx>= p end) (f64-vec-set ws 0 ax)
       (let* ((w (f64-vec-ref ws p))
              (dx (f64+ (f64* (f64- w wprev) vdt) mdt))
-             (dx2 (f64* dx dx))
-             (ex (cond
-                   ((not (f64< dx2 0.12006225)) (mc-exp dx))
-                   ((f64< dx2 1.3877787807814457e-17) (f64+ 1.0 dx))
-                   (t (exp-kern-0-t tab dx dx2))))
-             (nx (f64* x ex)))
-        (asian-plain-leaf ws tab (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))
+             (nx (f64* x (mc-exp dx))))
+        (asian-plain-leaf ws (fx+ p 1) end mdt vdt nx (f64+ ax nx) w))))
 
-  ;; Phase C (antithetic arithmetic): walks the n dates with inline fast-path exp and returns the path payoff.
+  ;; Phase C (antithetic arithmetic): walks the n dates and returns the path payoff.
   (def- asian-path-anti ((ws &f64-vec) (cx AsianCtx) (j i64)
                          (x f64) (y f64) (ax f64) (ay f64) (wprev f64)) -> f64
     (let ((n (asianctx-n cx)))
@@ -594,8 +303,8 @@
         (let* ((w (f64-vec-ref ws (fx+ (fx+ n 1) j)))
                (dw (f64* (f64- w wprev) (asianctx-vdt cx)))
                (mdt (asianctx-mdt cx))
-               (nx (f64* x (mc-exp-inline (f64+ mdt dw))))
-               (ny (f64* y (mc-exp-inline (f64- mdt dw)))))
+               (nx (f64* x (mc-exp (f64+ mdt dw))))
+               (ny (f64* y (mc-exp (f64- mdt dw)))))
           (asian-path-anti ws cx (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
   ;; Phase C for geometric averaging: x and y are cumulative log returns and ax, ay their sums; returns path payoff.
@@ -613,13 +322,349 @@
                (ny (f64+ y (f64- mdt dw))))
           (asian-geo ws cx (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
-  ;; Prices paths [a, b) of the Asian: jumps to Sobol index a, converts to biased i32 state, and runs fused leaf phases.
-  (def- asian-slice ((cx AsianCtx) (a i64) (b i64)) -> (pair f64 f64)
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; 8-wide AVX-512 (%zmm) batched arithmetic Asian engine (64 paths/batch, bit-exact to scalar Sobol + Acklam + Halley)
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; Inline literal-constant fdlibm exp kernel for unit-stride %zmm SLP (ibc inline constant broadcasts, bit-exact).
+  (defmacro zmm-exp-kern (hi lo)
+    `(let* ((zk-r (f64- ,hi ,lo)) (zk-t2 (f64* zk-r zk-r))
+            (zk-p (horner-ip zk-t2 4.13813679705723846039e-08 -1.65339022054652515390e-06
+                    6.61375632143793436117e-05 -2.77777777770155933842e-03 1.66666666666666019037e-01))
+            (zk-c (f64- zk-r (f64* zk-t2 zk-p))))
+       (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* zk-r zk-c) (f64- 2.0 zk-c))) ,hi))))
+
+  ;; Inline literal-constant fdlibm erf small ratio for unit-stride %zmm SLP (bit-exact to erf-small-ratio-t).
+  (defmacro zmm-erf-small (z)
+    `(let ((zs-z ,z))
+       (f64/ (horner-ip zs-z -2.37630166566501626084e-05 -5.77027029648944159157e-03
+               -2.84817495755985104766e-02 -3.25042107247001499370e-01 1.28379167095512558561e-01)
+             (horner-ip zs-z -3.96022827877536812320e-06 1.32494738004321644526e-04
+               5.08130628187576562776e-03 6.50222499887672944485e-02 3.97917223959155352819e-01 1.0))))
+
+  ;; Inline literal-constant fdlibm erf mid ratio for unit-stride %zmm SLP (bit-exact to erf-mid-ratio-t).
+  (defmacro zmm-erf-mid (s)
+    `(let ((zm-s ,s))
+       (f64/ (horner-ip zm-s -2.16637559486879084300e-03 3.54783043256182359371e-02
+               -1.10894694282396677476e-01 3.18346619901161753674e-01 -3.72207876035701323847e-01
+               4.14856118683748331666e-01 -2.36211856075265944077e-03)
+             (horner-ip zm-s 1.19844998467991074170e-02 1.36370839120290507362e-02
+               1.26171219808761642112e-01 7.18286544141962662868e-02 5.40397917702171048937e-01
+               1.06420880400844228286e-01 1.0))))
+
+  ;; 8-wide %zmm Acklam central rational guess for all q in [0.02425, 0.5] (95.15% of draws, bit-exact).
+  (def- zmm-acklam! ((dst !f64-vec) (qs &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((q (f64-vec-ref qs i)) (u0 (f64- q 0.5)) (r (f64* u0 u0))
+             (num (horner-ip r -3.969683028665376e+01 2.209460984245205e+02 -2.759285104469687e+02
+                    1.383577518672690e+02 -3.066479806614716e+01 2.506628277459239e+00))
+             (den (horner-ip r -5.447609879822406e+01 1.615858368580409e+02 -1.556989798598866e+02
+                    6.680131188771972e+01 -1.328068155288572e+01 1.0)))
+        (zmm-acklam! (f64-vec-set dst i (f64/ (f64* num u0) den)) qs (fx+ i 1) n))))
+
+  ;; 8-wide %zmm fdlibm erf small ratio over t0^2 where t0 = (-x) * inv_sqrt2 (single copy shared by hi/a1/s).
+  (def- zmm-erf-small! ((dst !f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((t0 (f64* (f64- 0.0 (f64-vec-ref xs i)) 0.7071067811865476))
+             (r (zmm-erf-small (f64* t0 t0))))
+        (zmm-erf-small! (f64-vec-set dst i r) xs (fx+ i 1) n))))
+
+  ;; 8-wide %zmm fdlibm erf mid ratio over t0 - 1.0 where t0 = (-x) * inv_sqrt2 (single copy for mid bucket).
+  (def- zmm-erf-mid! ((dst !f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((t0 (f64* (f64- 0.0 (f64-vec-ref xs i)) 0.7071067811865476))
+             (r (zmm-erf-mid (f64- t0 1.0))))
+        (zmm-erf-mid! (f64-vec-set dst i r) xs (fx+ i 1) n))))
+
+  ;; 8-wide %zmm fdlibm Remez exp kernel: dst[i] = exp_kern(hi[i], lo) (only 1 non-constant param -> full 8-wide %zmm).
+  (def- zmm-exp-lo! ((dst !f64-vec) (hi &f64-vec) (lo f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (zmm-exp-lo! (f64-vec-set dst i (zmm-exp-kern (f64-vec-ref hi i) lo)) hi lo (fx+ i 1) n)))
+
+  ;; 8-wide %zmm plain quadratic argument hi[i] = ((-0.5 * (-x)) * (-x)) + chi for a < 1.0.
+  (def- zmm-ax-plain! ((dst !f64-vec) (xs &f64-vec) (chi f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let ((a (f64- 0.0 (f64-vec-ref xs i))))
+        (zmm-ax-plain! (f64-vec-set dst i (f64+ (f64* (f64* -0.5 a) a) chi)) xs chi (fx+ i 1) n))))
+
+  ;; 8-wide %zmm Veltkamp-split quadratic argument hi[i] = ((-0.5 * ah) * ah) + chi for a >= 1.0.
+  (def- zmm-ax-vhi! ((dst !f64-vec) (xs &f64-vec) (chi f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((a (f64- 0.0 (f64-vec-ref xs i))) (ah (vhi-v a)))
+        (zmm-ax-vhi! (f64-vec-set dst i (f64+ (f64* (f64* -0.5 ah) ah) chi)) xs chi (fx+ i 1) n))))
+
+  ;; 8-wide %zmm plain normal PDF scaling: pdf[i] = sc * ex[i] (sc = inv_sqrt2pi * 2^k, exact power-of-2 bit-parity).
+  (def- zmm-pdf-plain! ((dst !f64-vec) (ex &f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (zmm-pdf-plain! (f64-vec-set dst i (f64* sc (f64-vec-ref ex i))) ex sc (fx+ i 1) n)))
+
+  ;; 8-wide %zmm Veltkamp-corrected normal PDF: pdf[i] = (sc * ex[i]) * eb(a).
+  (def- zmm-pdf-vhi! ((dst !f64-vec) (ex &f64-vec) (xs &f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((a (f64- 0.0 (f64-vec-ref xs i))) (ah (vhi-v a)) (al (f64- a ah))
+             (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
+             (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
+             (pdf (f64* (f64* sc (f64-vec-ref ex i)) eb)))
+        (zmm-pdf-vhi! (f64-vec-set dst i pdf) ex xs sc (fx+ i 1) n))))
+
+  ;; 8-wide %zmm Halley finish for q >= 0.25 from precomputed erf-small ratio er and pdf (bit-exact).
+  (def- zmm-fin-hi! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((u0 (f64- (f64-vec-ref qs i) 0.5)) (x (f64-vec-ref xs i))
+             (t0 (f64* (f64- 0.0 x) 0.7071067811865476))
+             (e (f64- (f64* -0.5 (f64+ t0 (f64* t0 (f64-vec-ref er i)))) u0))
+             (u (f64/ e (f64-vec-ref pdf i)))
+             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
+        (zmm-fin-hi! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
+
+  ;; 8-wide %zmm Halley finish for q < 0.25, t0 < 0.84375 from precomputed erf-small er and pdf (bit-exact).
+  (def- zmm-fin-s! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((q (f64-vec-ref qs i)) (x (f64-vec-ref xs i))
+             (t0 (f64* (f64- 0.0 x) 0.7071067811865476))
+             (e (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (f64-vec-ref er i)) (f64- t0 0.5)))) q))
+             (u (f64/ e (f64-vec-ref pdf i)))
+             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
+        (zmm-fin-s! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
+
+  ;; 8-wide %zmm Halley finish for 1.19324 <= a < 1.76777 from precomputed erf-mid er and pdf (bit-exact).
+  (def- zmm-fin-m! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((q (f64-vec-ref qs i)) (x (f64-vec-ref xs i))
+             (e (f64- (f64* 0.5 (f64- 0.15493708848953247 (f64-vec-ref er i))) q))
+             (u (f64/ e (f64-vec-ref pdf i)))
+             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
+        (zmm-fin-m! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
+
+  ;; 8-wide %zmm bridge step into scratch row tmp (disjoint from wflat & zall; step 0 passes lw=rw=0 with wflat[0..64)=0).
+  (def- zmm-bridge! ((tmp !f64-vec) (wflat &f64-vec) (zall &f64-vec)
+                     (loff i64) (roff i64) (zoff i64) (lw f64) (rw f64) (sd f64) (p i64)) -> !f64-vec
+    (if (fx>= p 64) tmp
+      (let ((w (f64+ (f64+ (f64* lw (f64-vec-ref wflat (fx+ loff p)))
+                           (f64* rw (f64-vec-ref wflat (fx+ roff p))))
+                     (f64* sd (f64-vec-ref zall (fx+ zoff p))))))
+        (zmm-bridge! (f64-vec-set tmp p w) wflat zall loff roff zoff lw rw sd (fx+ p 1)))))
+
+  ;; 8-wide %zmm row copy tmp[0..64) -> wflat[doff..doff+64) (disjoint vectors, zero allocation).
+  (def- zmm-copy-row! ((wflat !f64-vec) (tmp &f64-vec) (doff i64) (p i64)) -> !f64-vec
+    (if (fx>= p 64) wflat
+      (zmm-copy-row! (f64-vec-set wflat (fx+ doff p) (f64-vec-ref tmp p)) tmp doff (fx+ p 1))))
+
+  ;; 8-wide %zmm path log-increment: dx[p] = (wflat[coff + p] - wflat[poff + p]) * vdt + mdt.
+  (def- zmm-path-dx! ((dx !f64-vec) (wflat &f64-vec) (coff i64) (poff i64) (vdt f64) (mdt f64) (p i64)) -> !f64-vec
+    (if (fx>= p 64) dx
+      (let ((v (f64+ (f64* (f64- (f64-vec-ref wflat (fx+ coff p)) (f64-vec-ref wflat (fx+ poff p))) vdt) mdt)))
+        (zmm-path-dx! (f64-vec-set dx p v) wflat coff poff vdt mdt (fx+ p 1)))))
+
+  ;; Cold patch for rare path increments with dx^2 >= 0.12006225 or dx^2 < 1.3877787807814457e-17 (<0.1% of steps).
+  (def- patch-exp0! ((ex !f64-vec) (dx &f64-vec) (p i64)) -> !f64-vec
+    (if (fx>= p 64) ex
+      (let* ((d (f64-vec-ref dx p)) (d2 (f64* d d)))
+        (if (or (not (f64< d2 0.12006225)) (f64< d2 1.3877787807814457e-17))
+          (patch-exp0! (f64-vec-set ex p (if (not (f64< d2 0.12006225)) (mc-exp d) (f64+ 1.0 d))) dx (fx+ p 1))
+          (patch-exp0! ex dx (fx+ p 1))))))
+
+  ;; 8-wide %zmm path scale: x[p] *= ex[p] over 64 contiguous paths.
+  (def- zmm-path-mul! ((x !f64-vec) (ex &f64-vec) (p i64)) -> !f64-vec
+    (if (fx>= p 64) x
+      (zmm-path-mul! (f64-vec-set x p (f64* (f64-vec-ref x p) (f64-vec-ref ex p))) ex (fx+ p 1))))
+
+  ;; 8-wide %zmm path sum: ax[p] += x[p] over 64 contiguous paths.
+  (def- zmm-path-add! ((ax !f64-vec) (x &f64-vec) (p i64)) -> !f64-vec
+    (if (fx>= p 64) ax
+      (zmm-path-add! (f64-vec-set ax p (f64+ (f64-vec-ref ax p) (f64-vec-ref x p))) x (fx+ p 1))))
+
+  ;; 8-wide %zmm fill dst[0..64) = val.
+  (def- zmm-fill64! ((dst !f64-vec) (val f64) (p i64)) -> !f64-vec
+    (if (fx>= p 64) dst (zmm-fill64! (f64-vec-set dst p val) val (fx+ p 1))))
+
+  ;; Copies initial Sobol i32 state st[0..n) into the tail of raw[m..m+n) (single !i32-vec for 64-path Sobol generation).
+  (def- init-raw-st! ((raw !i32-vec) (st &i32-vec) (m i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) raw
+      (init-raw-st! (i32-vec-set raw (fx+ m j) (i32-vec-ref st j)) st m (fx+ j 1) n)))
+
+  ;; Copies Sobol state out of raw[m..m+n) back into st[0..n) for the <64 scalar tail at end of slice.
+  (def- extract-raw-st! ((st !i32-vec) (raw &i32-vec) (m i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) st
+      (extract-raw-st! (i32-vec-set st j (i32-vec-ref raw (fx+ m j))) raw m (fx+ j 1) n)))
+
+  ;; Records one path p's n Sobol coordinates in SoA layout raw[j*64+p] and advances running state in raw[m..m+n).
+  (def- sobol-step-raw! ((raw !i32-vec) (dirst i32-vec) (dbase i64) (m i64) (p i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) raw
+      (let* ((stj (i32-vec-ref raw (fx+ m j)))
+             ((r1 !i32-vec) (i32-vec-set raw (fx+ (fxshl j 6) p) stj))
+             (nv (fxxor stj (i32-vec-ref dirst (fx+ dbase j)))))
+        (sobol-step-raw! (i32-vec-set r1 (fx+ m j) nv) dirst dbase m p (fx+ j 1) n))))
+
+  ;; Generates 64 consecutive Sobol paths [idx, idx+64) into SoA raw[0..64*n) using single linear !i32-vec raw.
+  (def- sobol-batch-raw! ((raw !i32-vec) (dirst i32-vec) (m i64) (n i64) (idx i64) (p i64)) -> !i32-vec
+    (if (fx>= p 64) raw
+      (let* ((pid (fx+ idx p))
+             (gb (if (fx= (fxand pid 1) 0) 0 (mc-gray-bit (fxshr pid 1) 1)))
+             ((r1 !i32-vec) (sobol-step-raw! raw dirst (fx* gb n) m p 0 n)))
+        (sobol-batch-raw! r1 dirst m n idx (fx+ p 1)))))
+
+  ;; Converts all m biased signed i32 Sobol draws in raw[0..m) into folded q in (0, 0.5] in qall[0..m).
+  (def- fill-qall! ((qall !f64-vec) (raw &i32-vec) (half i64) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) qall
+      (let* ((d (fx+ (i32-vec-ref raw k) half))
+             (mk (fxshr (fx- 0 d) 60))
+             (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10)))
+        (fill-qall! (f64-vec-set qall k q) raw half (fx+ k 1) m))))
+
+  ;; Converts all m biased signed i32 Sobol draws in raw[0..m) into symmetry signs (+1/-1) in sall[0..m).
+  (def- fill-sall! ((sall !f64-vec) (raw &i32-vec) (half i64) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) sall
+      (let* ((d (fx+ (i32-vec-ref raw k) half))
+             (mk (fxshr (fx- 0 d) 60))
+             (sgn (f64 (fx+ 1 (fxshl mk 1)))))
+        (fill-sall! (f64-vec-set sall k sgn) raw half (fx+ k 1) m))))
+
+  ;; Maps folded q in (0, 0.5] directly to its exact monotonic %zmm bucket 0..5 (or 6 = cold far/tail < 0.03855).
+  (def- q-bucket-id ((q f64)) -> i64
+    (cond
+      ((not (f64< q 0.25)) 0)
+      ((not (f64< q 0.20254798296808013)) 1)
+      ((not (f64< q 0.15865525415586587)) 2)
+      ((not (f64< q 0.1163871692558524)) 3)
+      ((not (f64< q 0.07464739301754746)) 4)
+      ((not (f64< q 0.0385499360348652)) 5)
+      (t 6)))
+
+  ;; Counts bucket sizes cnt[0..5] across qall[0..m) in one pass.
+  (def- q-count! ((cnt !i64-vec) (qall &f64-vec) (k i64) (m i64)) -> !i64-vec
+    (if (fx>= k m) cnt
+      (let ((b (q-bucket-id (f64-vec-ref qall k))))
+        (q-count! (if (fx< b 6) (i64-vec-set cnt b (fx+ (i64-vec-ref cnt b) 1)) cnt) qall (fx+ k 1) m))))
+
+  ;; Builds single contiguous permutation perm[0..o6) for all 6 vector buckets (cursors in perm[m..m+6)).
+  (def- q-build-perm! ((perm !i64-vec) (qall &f64-vec) (m i64) (k i64) (end i64)) -> !i64-vec
+    (if (fx>= k end) perm
+      (let ((b (q-bucket-id (f64-vec-ref qall k))))
+        (if (fx>= b 6) (q-build-perm! perm qall m (fx+ k 1) end)
+          (let* ((pos (i64-vec-ref perm (fx+ m b)))
+                 ((p1 !i64-vec) (i64-vec-set perm pos k)))
+            (q-build-perm! (i64-vec-set p1 (fx+ m b) (fx+ pos 1)) qall m (fx+ k 1) end))))))
+
+  ;; Gathers dst[i] = src[idx[i]] for i in [0, cnt).
+  (def- gather-f64! ((dst !f64-vec) (src &f64-vec) (idx &i64-vec) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (gather-f64! (f64-vec-set dst i (f64-vec-ref src (i64-vec-ref idx i))) src idx (fx+ i 1) cnt)))
+
+  ;; Scatters all 6 vector buckets zh[0..o6) * sign into zall, patching rare q > 0.49996 bit-exactly.
+  (def- scatter-all! ((zall !f64-vec) (sall &f64-vec) (zh &f64-vec) (pq &f64-vec) (perm &i64-vec) (k i64) (o6 i64)) -> !f64-vec
+    (if (fx>= k o6) zall
+      (let* ((slot (i64-vec-ref perm k)) (q (f64-vec-ref pq k))
+             (z0 (if (f64> q 0.49996) (mc-norm-inv q) (f64-vec-ref zh k))))
+        (scatter-all! (f64-vec-set zall slot (f64* z0 (f64-vec-ref sall slot))) sall zh pq perm (fx+ k 1) o6))))
+
+  ;; Handles cold draws (q < 0.0385499360348652, ~7.6% of draws) directly into zall via sobol/norm-inv-cdf.
+  (def- fill-cold! ((zall !f64-vec) (qall &f64-vec) (sall &f64-vec) (k i64) (m i64)) -> !f64-vec
+    (if (fx>= k m) zall
+      (let ((q (f64-vec-ref qall k)))
+        (if (f64< q 0.0385499360348652)
+          (fill-cold! (f64-vec-set zall k (f64* (mc-norm-inv q) (f64-vec-ref sall k))) qall sall (fx+ k 1) m)
+          (fill-cold! zall qall sall (fx+ k 1) m)))))
+
+  ;; Builds all n Brownian-bridge 64-path SoA rows inside wflat[64..(n+1)*64) (wflat[0..64) = 0.0) via 8-wide %zmm.
+  (def- batch-bridge-flat! ((wflat !f64-vec) (tmp !f64-vec) (zall &f64-vec)
+                            (bints i64-vec) (reals f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) wflat
+      (let* ((i3 (fx* i 3))
+             (doff (fxshl (fx+ (i64-vec-ref bints i3) 1) 6))
+             (loff (fxshl (i64-vec-ref bints (fx+ i3 1)) 6))
+             (roff (fxshl (fx+ (i64-vec-ref bints (fx+ i3 2)) 1) 6))
+             (zoff (fxshl i 6))
+             (lw (f64-vec-ref reals i3)) (rw (f64-vec-ref reals (fx+ i3 1))) (sd (f64-vec-ref reals (fx+ i3 2)))
+             ((t1 !f64-vec) (if (fx= i 0)
+                              (zmm-bridge! tmp wflat zall 0 0 zoff 0.0 0.0 sd 0)
+                              (zmm-bridge! tmp wflat zall loff roff zoff lw rw sd 0)))
+             ((w1 !f64-vec) (zmm-copy-row! wflat t1 doff 0)))
+        (batch-bridge-flat! w1 t1 zall bints reals (fx+ i 1) n))))
+
+  ;; Steps all n monitoring dates for 64 paths in parallel using 8-wide %zmm dx, shared zmm-exp-lo!, mul, and add.
+  (def- batch-path-dates! ((ax !f64-vec) (x !f64-vec) (dx !f64-vec) (ex !f64-vec)
+                           (wflat &f64-vec) (j i64) (n i64) (vdt f64) (mdt f64)) -> !f64-vec
+    (if (fx>= j n) ax
+      (let* (((dx1 !f64-vec) (zmm-path-dx! dx wflat (fxshl (fx+ j 1) 6) (fxshl j 6) vdt mdt 0))
+             ((ex1 !f64-vec) (zmm-exp-lo! ex dx1 0.0 0 64))
+             ((ex2 !f64-vec) (patch-exp0! ex1 dx1 0))
+             ((x1 !f64-vec) (zmm-path-mul! x ex2 0))
+             ((ax1 !f64-vec) (zmm-path-add! ax x1 0)))
+        (batch-path-dates! ax1 x1 dx1 ex2 wflat (fx+ j 1) n vdt mdt))))
+
+  ;; Folds the 64 path payoffs in exact path order p = 0..63 so (sum, sq) is bit-identical to the scalar loop.
+  (def- batch-fold64 ((ax &f64-vec) (call bool) (nf f64) (k f64) (p i64) (sum f64) (sq f64)) -> (values f64 f64)
+    (if (fx>= p 64) (values (f64+ sum 0.0) (f64+ sq 0.0))
+      (let ((val (pay-m call (f64/ (f64-vec-ref ax p) nf) k)))
+        (batch-fold64 ax call nf k (fx+ p 1) (f64+ sum val) (f64+ sq (f64* val val))))))
+
+  ;; Runs batches of 64 arithmetic Asian paths using single-pass q-bucketing + 8-wide %zmm Acklam/Erf/Exp/Halley/Bridge/Path.
+  (def- asian-batch-loop ((raw !i32-vec) (cx AsianCtx) (bints i64-vec) (idx i64) (end i64) (sum f64) (sq f64)
+                          (qall !f64-vec) (sall !f64-vec) (zall !f64-vec)
+                          (pq !f64-vec) (px !f64-vec) (zh !f64-vec) (er !f64-vec) (axv !f64-vec) (exv !f64-vec)
+                          (perm !i64-vec) (wflat !f64-vec) (tmp !f64-vec)
+                          (xb !f64-vec) (axb !f64-vec) (dxb !f64-vec) (exb !f64-vec))
+    -> (pair f64 f64)
+    (let* ((n (asianctx-n cx)) (m (fxshl n 6)))
+      (if (fx< (fx- end idx) 64)
+        (if (fx>= idx end) (cons sum sq)
+          (let (((st !i32-vec) (extract-raw-st! (i32-vec-make n 0) raw m 0 n)))
+            (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx idx end sum sq)))
+        (let* (((raw1 !i32-vec) (sobol-batch-raw! raw (asianctx-dirst cx) m n idx 0))
+               ((qall1 !f64-vec) (fill-qall! qall raw1 (asianctx-half cx) 0 m))
+               ((sall1 !f64-vec) (fill-sall! sall raw1 (asianctx-half cx) 0 m))
+               ((cnt !i64-vec) (q-count! (i64-vec-make 6 0) qall1 0 m))
+               (o0 0) (o1 (i64-vec-ref cnt 0)) (o2 (fx+ o1 (i64-vec-ref cnt 1)))
+               (o3 (fx+ o2 (i64-vec-ref cnt 2))) (o4 (fx+ o3 (i64-vec-ref cnt 3)))
+               (o5 (fx+ o4 (i64-vec-ref cnt 4))) (o6 (fx+ o5 (i64-vec-ref cnt 5)))
+               ((perm0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set perm m o0) (fx+ m 1) o1) (fx+ m 2) o2) (fx+ m 3) o3) (fx+ m 4) o4) (fx+ m 5) o5))
+               ((perm1 !i64-vec) (q-build-perm! perm0 qall1 m 0 m))
+               ((pq1 !f64-vec) (gather-f64! pq qall1 perm1 0 o6))
+               ((px1 !f64-vec) (zmm-acklam! px pq1 0 o6))
+               ((er1 !f64-vec) (zmm-erf-small! er px1 o0 o4))
+               ((er2 !f64-vec) (zmm-erf-mid! er1 px1 o4 o6))
+               ((axv1 !f64-vec) (zmm-ax-plain! axv px1 0.0 o0 o2))
+               ((axv2 !f64-vec) (zmm-ax-plain! axv1 px1 6.93147180369123816490e-01 o2 o3))
+               ((axv3 !f64-vec) (zmm-ax-vhi! axv2 px1 6.93147180369123816490e-01 o3 o5))
+               ((axv4 !f64-vec) (zmm-ax-vhi! axv3 px1 1.38629436073824763298e+00 o5 o6))
+               ((exv1 !f64-vec) (zmm-exp-lo! exv axv4 0.0 o0 o2))
+               ((exv2 !f64-vec) (zmm-exp-lo! exv1 axv4 -1.90821492927058770002e-10 o2 o5))
+               ((exv3 !f64-vec) (zmm-exp-lo! exv2 axv4 -3.81642985854117540004e-10 o5 o6))
+               ((pdf1 !f64-vec) (zmm-pdf-plain! axv4 exv3 0.3989422804014327 o0 o2))
+               ((pdf2 !f64-vec) (zmm-pdf-plain! pdf1 exv3 0.19947114020071635 o2 o3))
+               ((pdf3 !f64-vec) (zmm-pdf-vhi! pdf2 exv3 px1 0.19947114020071635 o3 o5))
+               ((pdf4 !f64-vec) (zmm-pdf-vhi! pdf3 exv3 px1 0.09973557010035818 o5 o6))
+               ((zh1 !f64-vec) (zmm-fin-hi! zh pq1 px1 er2 pdf4 o0 o1))
+               ((zh2 !f64-vec) (zmm-fin-s! zh1 pq1 px1 er2 pdf4 o1 o4))
+               ((zh3 !f64-vec) (zmm-fin-m! zh2 pq1 px1 er2 pdf4 o4 o6))
+               ((zall1 !f64-vec) (scatter-all! zall sall1 zh3 pq1 perm1 0 o6))
+               ((zall2 !f64-vec) (fill-cold! zall1 qall1 sall1 0 m))
+               ((wflat1 !f64-vec) (batch-bridge-flat! wflat tmp zall2 bints (asianctx-breals cx) 0 n))
+               ((xb1 !f64-vec) (zmm-fill64! xb (asianctx-s cx) 0))
+               ((axb1 !f64-vec) (zmm-fill64! axb 0.0 0))
+               ((axb2 !f64-vec) (batch-path-dates! axb1 xb1 dxb exb wflat1 0 n (asianctx-vdt cx) (asianctx-mdt cx))))
+          (bind (nsum nsq) (batch-fold64 axb2 (asianctx-call cx) (f64 n) (asianctx-k cx) 0 sum sq)
+            (asian-batch-loop raw1 cx bints (fx+ idx 64) end nsum nsq
+              qall1 sall1 zall2 pq1 px1 zh3 er2 pdf4 exv3 perm1
+              wflat1 (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) axb2 (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)))))))
+
+  ;; Prices paths [a, b) of the Asian: uses 8-wide %zmm 64-path batching for plain arithmetic >= 64 paths, else scalar leaf.
+  (def- asian-slice ((cx AsianCtx) (bints i64-vec) (a i64) (b i64)) -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
       (if (fx>= a b) (cons 0.0 0.0)
-        (let* ((raw (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)))
-               ((st !i32-vec) (init-st-i32 raw (i32-vec-make n 0) 0 n)))
-          (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx a b 0.0 0.0)))))
+        (let* ((raw0 (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)))
+               ((st !i32-vec) (init-st-i32 raw0 (i32-vec-make n 0) 0 n)))
+          (if (and (not (asianctx-geo cx)) (not (asianctx-anti cx)) (fx>= (fx- b a) 64))
+            (let* ((m (fxshl n 6))
+                   ((raw !i32-vec) (init-raw-st! (i32-vec-make (fx+ m n) 0) st m 0 n)))
+              (asian-batch-loop raw cx bints a b 0.0 0.0
+                (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
+                (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
+                (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
+                (i64-vec-make (fx+ m 6) 0) (f64-vec-make (fxshl (fx+ n 1) 6) 0.0) (f64-vec-make 64 0.0)
+                (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)))
+            (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx a b 0.0 0.0))))))
 
   ;; Fixed-strike Asian price (arithmetic or geometric average) by Sobol QMC: `steps` equally spaced monitoring dates
   ;; up to T (the average excludes S0), Brownian-bridge construction, optional antithetic mirror; steps in [1, 21].
@@ -641,10 +686,11 @@
                   (match (bridge-plan steps)
                     ((res/Ok plan)
                      (let* ((dirst (transpose-dirs-i32 dirs (i32-vec-make (fx* 32 steps) 0) 0 0 steps))
-                            (boff (build-bridge-off (bridge-ints plan) (i64-vec-make (fx* 3 steps) 0) 0 steps))
+                            (bints (bridge-ints plan))
+                            (boff (build-bridge-off bints (i64-vec-make (fx* 3 steps) 0) 0 steps))
                             (cx (make-asianctx (eq kind 'call) antithetic (eq avg 'geometric) steps s k
                                   mdt vdt (half-cell paths 0 1) dirs dirst boff (bridge-reals plan))))
-                       (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (asian-slice cx a b)))
+                       (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (asian-slice cx bints a b)))
                          paths disc)))
                     ((res/Err m) (res/Err m))))
                  ((res/Err m) (res/Err m)))))))))
