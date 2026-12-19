@@ -290,22 +290,23 @@
 
 ;; Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
 (def xa-air-young-max () -> i64 32768)
-;; Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown).
+;; Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown) via O(1) first-byte dispatch.
 (def xa-air-scalar-type-bytes ((ty str)) -> i64
-  (cond
-    ((equal ty "val") 8)
-    ((equal ty "i64") 8)
-    ((equal ty "f64") 8)
-    ((equal ty "ptr") 8)
-    ((equal ty "i32") 4)
-    ((equal ty "f32") 4)
-    ((equal ty "i16") 2)
-    ((equal ty "i8") 1)
-    ((equal ty "b1") 0)
-    (t -1)))
+  (if (fx= (len ty) 0) -1
+    (case (at ty 0)
+      (118 (if (equal ty "val") 8 -1))
+      (105 (cond ((equal ty "i64") 8) ((equal ty "i32") 4) ((equal ty "i16") 2) ((equal ty "i8") 1) (t -1)))
+      (102 (cond ((equal ty "f64") 8) ((equal ty "f32") 4) (t -1)))
+      (112 (if (equal ty "ptr") 8 -1))
+      (98 (if (equal ty "b1") 0 -1))
+      (else -1))))
 ;; Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
 (def- xa-air-vec-elem-type-p ((ty str)) -> bool
-  (or (equal ty "i64") (equal ty "i32") (equal ty "i16") (equal ty "i8") (equal ty "f64") (equal ty "f32")))
+  (and (fx> (len ty) 0)
+       (case (at ty 0)
+         (105 (or (equal ty "i64") (equal ty "i32") (equal ty "i16") (equal ty "i8")))
+         (102 (or (equal ty "f64") (equal ty "f32")))
+         (else nil))))
 ;; Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
 (def xa-air-type-valid-p (ty) -> bool
   (cond
@@ -331,19 +332,20 @@
            (lanes (nth 2 ty)))
        (if (and (fx> eb 0) (numberp lanes) (>= lanes 1) (<= lanes 65536)) (* eb lanes) 0)))
     (t 0)))
-;; Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
+;; Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value via O(1) first-byte dispatch.
 (def xa-air-eff-bit ((name str)) -> i64
-  (cond
-    ((equal name "read") 1)
-    ((equal name "write") 2)
-    ((equal name "alloc") 4)
-    ((equal name "move") 8)
-    ((equal name "hp") 16)
-    ((equal name "trap") 32)
-    ((equal name "div") 64)
-    ((equal name "sync") 128)
-    ((equal name "noreturn") 256)
-    (t 0)))
+  (if (fx= (len name) 0) 0
+    (case (at name 0)
+      (114 (if (equal name "read") 1 0))
+      (119 (if (equal name "write") 2 0))
+      (97 (if (equal name "alloc") 4 0))
+      (109 (if (equal name "move") 8 0))
+      (104 (if (equal name "hp") 16 0))
+      (116 (if (equal name "trap") 32 0))
+      (100 (if (equal name "div") 64 0))
+      (115 (if (equal name "sync") 128 0))
+      (110 (if (equal name "noreturn") 256 0))
+      (else 0))))
 ;; Decodes a 9-bit effect bitmask into its canonical ordered list of effect names.
 (def xa-air-eff-names (mask) -> xa-air-str-list
   (if (or (not (numberp mask)) (< mask 0) (> mask 511))

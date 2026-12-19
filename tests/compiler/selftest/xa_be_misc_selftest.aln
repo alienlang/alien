@@ -1431,6 +1431,43 @@
 (def xa-word-abi-arity-ok-p (rtn n)
   (and (fx= (xa-be-x64-rt-fixed-arity-1 rtn) n) (fx= (xa-be-a64-rt-fixed-arity-1 rtn) n)))
 
+;; Tail-recursively build `k` consecutive local labels `.Lr0`..`.Lr<k-1>` for join-reload-fwd O(N) regression tests.
+(def- xa-word-abi-mk-lbls (k acc)
+  (if (fx<= k 0) acc (xa-word-abi-mk-lbls (fx- k 1) (cons (list 0 (cat ".Lr" (str (fx- k 1)))) acc))))
+
+;; Tail-recursively build `k` store-and-jump predecessors targeting `.Lr0` for join-reload-fwd O(N) regression tests.
+(def- xa-word-abi-mk-jmps (k acc)
+  (if (fx<= k 0) acc (xa-word-abi-mk-jmps (fx- k 1) (cons '(3 5 -24 6) (cons '(7 ".Lr0") acc)))))
+
+;; Regression check for Wave 2B fast-paths: `rt_simd_batch_hw` nogc classification, short `r5` kind prefixes,
+;; O(N) consecutive-label + offset-0 join-reload-fwd, and `xa-asm` >=8 constant-run coalescing.
+(def- xa-word-abi-w2b-ok-p ()
+  (let* ((pro (list '(0 "xfn_jrf_run") '(18 5) '(1 5 4) '(20 0) '(12 4 32)))
+         (jrf-run (xa-be-x64-join-reload-fwd
+                    (xa-append-fast pro
+                      (xa-append-fast (xa-word-abi-mk-jmps 64 nil)
+                        (xa-append-fast (xa-word-abi-mk-lbls 64 nil)
+                          (list '(2 0 5 -24) '(1 4 5) '(19 5) '(21)))))))
+         (jrf-z0 (xa-be-x64-join-reload-fwd
+                   (xa-append-fast pro
+                     (list '(3 5 0 6) '(7 ".Lz0") '(3 5 0 7) '(7 ".Lz0")
+                           '(0 ".Lz0") '(2 11 5 0) '(1 0 11) '(1 4 5) '(19 5) '(21))))))
+    (and (xa-word-rt-nogc-p "rt_simd_batch_hw")
+         (xa-be-x64-rt-nogc-p "rt_simd_batch_hw")
+         (xa-be-a64-rt-nogc-p "rt_simd_batch_hw")
+         (not (xa-word-rt-nogc-p "rt_simd_batch_hw2"))
+         (equal (xa-word-rt-kind "rt_b_r5_") "u8-vec")
+         (equal (xa-word-rt-kind "rt_fbip_r5_") "u8-vec")
+         (xa-be-x64-ir-has-exact-op-p jrf-run '(1 0 6))
+         (not (xa-be-x64-ir-has-exact-op-p jrf-run '(2 0 5 -24)))
+         (xa-be-x64-ir-has-exact-op-p jrf-z0 '(1 11 6))
+         (xa-be-x64-ir-has-exact-op-p jrf-z0 '(1 11 7))
+         (not (xa-be-x64-ir-has-exact-op-p jrf-z0 '(2 11 5 0)))
+         (equal (reverse (xa-asm nil (mov-rr 0 1) (mov-rr 1 2) (mov-rr 2 3) (mov-rr 3 4)
+                           (mov-rr 6 7) (mov-rr 7 8) (mov-rr 8 9) (mov-rr 9 10) (mov-rr 10 11)))
+                (list '(1 0 1) '(1 1 2) '(1 2 3) '(1 3 4)
+                      '(1 6 7) '(1 7 8) '(1 8 9) '(1 9 10) '(1 10 11))))))
+
 ;; Backend ABI regression check run by xa-be-x64-selftest: both kits give the range hashes arity 4, the float
 ;; appends arity 2 and the IEEE-754 bit casts arity 1; raises on any mismatch.
 (def xa-word-abi-selftest ()
@@ -1472,6 +1509,7 @@
            (xa-word-abi-arity-ok-p "rt_b_u8_vec_eq_range" 5)
            (xa-word-abi-arity-ok-p "rt_ffi_zc_sha256" 4)
            (xa-word-abi-arity-ok-p "rt_ffi_zc_hmac_sha256" 6)
-           (xa-word-abi-arity-ok-p "rt_ffi_zc_aes128_gcm_seal" 12))
+           (xa-word-abi-arity-ok-p "rt_ffi_zc_aes128_gcm_seal" 12)
+           (xa-word-abi-w2b-ok-p))
     t
-    (error "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")))
+    (error "x64 selftest: word builtin runtime arity/nogc/jrf regression")))
