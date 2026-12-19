@@ -452,9 +452,10 @@
   (def id-ok ((x i64)) -> bool
     (or (fx= x 0) (and (fx> x 0) (fx>= (pid-s x) 1) (cr/crdt-valid-replica-p (pid-r x)))))
 
-  ;; 2-param single-i64 UTF-8 validator/packer for 1..6 byte strings (pre-decodes 4B-UTF8+ASCII to (2<<52)|(cp1<<21)|cp0!).
+  ;; 2-param single-i64 UTF-8 validator/packer for 1..6 byte strings (non-inlined cold fallback for scatter-2rep L1I!).
   (def utf8-pack6-i64 ((s str) (n i64)) -> i64
     (cond
+      ((fx< n -1) (utf8-pack6-i64 s 0))
       ((or (fx<= n 0) (fx> n 6)) -1)
       ((and (fx= n 5) (fx>= (byte s 0) 240) (fx<= (byte s 0) 244) (fx< (byte s 4) 128))
        (let ((b0 (byte s 0)) (b1 (byte s 1)) (b2 (byte s 2)) (b3 (byte s 3)))

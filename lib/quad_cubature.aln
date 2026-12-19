@@ -14,6 +14,8 @@
           quad-hcubature-par quad-hcubature-vec-par quad-hcubature-grid
           quad-gm7-finish-3d quad-gm7-finish-4d
           quad-hcubature-3d-box quad-hcubature-4d-box
+          quad-gm-tbl quad-gm-fill! quad-gm7-eval!
+          quad-hcub-init! quad-hcub-boot! quad-hcub-hp0 quad-hcub-prep! quad-hcub-grow! quad-hcub-step! quad-hcub-upd! quad-hcub-finish
           define-hcubature-3d define-hcubature-4d)
 
   (import result :as r)
@@ -208,14 +210,14 @@
            (be (if sub (fxand (to-fx (u64-shr b 52)) 2047) be0))
            (m (bits->f64 (u64-or (u64-shl (fxor (fxand (to-fx (u64-shr b 52)) 2048) 1023) 52) (u64-and b 4503599627370495)))))
       (values m (fx- be (if sub 1087 1023)))))
-  ;; Accumulates exact signed mantissa and binary exponent of m * 2^e * prod_{i=0}^{d-1} (2 * h[i]).
-  (def- vol-me-loop ((h f64-vec) (i i64) (d i64) (m f64) (e i64)) -> (values f64 i64)
+  ;; Accumulates exact signed mantissa and binary exponent of m * 2^e * prod_{j=i}^{d-1} (2 * h[j]).
+  (def- vol-me-loop ((h &f64-vec) (i i64) (d i64) (m f64) (e i64)) -> (values f64 i64)
     (if (fx>= i d) (values m e)
       (let ((hi (f64-vec-ref h i)))
         (if (or (f64= hi 0.0) (not (fin hi))) (values (f64* m hi) 0)
           (bind ((mi f64) (ei i64)) (split-me hi) (vol-me-loop h (fx+ i 1) d (f64* m mi) (fx+ e (fx+ ei 1))))))))
   ;; Overflow/underflow-safe box volume; returns fast-path v0 unchanged whenever finite and normal.
-  (def- box-vol-safe ((h f64-vec) (d i64) (v0 f64)) -> f64
+  (def- box-vol-safe ((h &f64-vec) (d i64) (v0 f64)) -> f64
     (if (and (fin v0) (fge (ab v0) 2.2250738585072014e-308)) v0 (bind ((m f64) (e i64)) (vol-me-loop h 0 d 1.0 0) (ldexp2 m e))))
   ;; Fast-path + exact fallback 3D/4D box volumes.
   (def- vol3-safe ((h0 f64) (h1 f64) (h2 f64) (v0 f64)) -> f64
@@ -227,10 +229,10 @@
     (if (fx>= i d) (values c h (if zax 0.0 (box-vol-safe h d vol)) zax)
       (let* ((ai (f64-vec-ref a i)) (bi (f64-vec-ref b i)) (ci (f64+ (f64* 0.5 ai) (f64* 0.5 bi))) (hi (f64- (f64* 0.5 bi) (f64* 0.5 ai))))
         (box-geom-loop a b (fx+ i 1) d (f64-vec-set c i ci) (f64-vec-set h i hi) (f64* vol (f64- bi ai)) (or zax (f64= ai bi))))))
-  ;; Scales val by prod_{i=0}^{d-1} (2 * h[i]) via normalized exponent accumulation (zero intermediate overflow/underflow).
-  (def- scale-by-axes ((h f64-vec) (_i i64) (d i64) (val f64)) -> f64
+  ;; Scales val by prod_{j=i}^{d-1} (2 * h[j]) via normalized exponent accumulation (zero intermediate overflow/underflow).
+  (def- scale-by-axes ((h &f64-vec) (i i64) (d i64) (val f64)) -> f64
     (if (or (f64= val 0.0) (not (fin val))) val
-      (bind ((mv f64) (ev i64)) (split-me val) (bind ((m f64) (e i64)) (vol-me-loop h 0 d mv ev) (ldexp2 m e)))))
+      (bind ((mv f64) (ev i64)) (split-me val) (bind ((m f64) (e i64)) (vol-me-loop h i d mv ev) (ldexp2 m e)))))
 
   ;; Returns t iff axis i of (c, h) still has floating-point headroom to bisect cleanly.
   (def- axis-splittable? ((c f64-vec) (h f64-vec) (i i64)) -> bool
@@ -656,7 +658,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Copies n lanes from src[soff..] into dst[doff..] in place.
-  (def- copy-lanes ((dst !f64-vec) (doff i64) (src f64-vec) (soff i64) (i i64) (n i64)) -> !f64-vec
+  (def- copy-lanes ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst
       (copy-lanes (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
@@ -673,36 +675,16 @@
 
   ;; Hole-sifts (err, slot-f) downward from pos within stride-2 indexed max-heap hp[0..sz-1] (single child test).
   (def- iheap-down ((hp !f64-vec) (pos i64) (sz i64) (err f64) (slot-f f64)) -> !f64-vec
-    (let* ((l (fx+ (fxshl pos 1) 1))
-           (r (fx+ l 1)))
-      (if (fx>= l sz)
-        (let ((kd (fxshl pos 1)))
-          (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f))
-        (let* ((kl (fxshl l 1))
-               (el (f64-vec-ref hp kl)))
-          (cond
-            ((fx< r sz)
-             (let* ((kr (fxshl r 1))
-                    (er (f64-vec-ref hp kr)))
-               (cond
-                 ((f64> er el)
-                  (if (f64> er err)
-                    (let ((kd (fxshl pos 1)) (sr (f64-vec-ref hp (fx+ kr 1))))
-                      (iheap-down (f64-vec-set (f64-vec-set hp kd er) (fx+ kd 1) sr) r sz err slot-f))
-                    (let ((kd (fxshl pos 1)))
-                      (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f))))
-                 ((f64> el err)
-                  (let ((kd (fxshl pos 1)) (sl (f64-vec-ref hp (fx+ kl 1))))
-                    (iheap-down (f64-vec-set (f64-vec-set hp kd el) (fx+ kd 1) sl) l sz err slot-f)))
-                 (t
-                  (let ((kd (fxshl pos 1)))
-                    (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f))))))
-            ((f64> el err)
-             (let ((kd (fxshl pos 1)) (sl (f64-vec-ref hp (fx+ kl 1))))
-               (iheap-down (f64-vec-set (f64-vec-set hp kd el) (fx+ kd 1) sl) l sz err slot-f)))
-            (t
-             (let ((kd (fxshl pos 1)))
-               (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f))))))))
+    (let* ((l (fx+ (fxshl pos 1) 1)) (r (fx+ l 1)) (kd (fxshl pos 1)))
+      (if (fx>= l sz) (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f)
+        (let* ((kl (fxshl l 1)) (el (f64-vec-ref hp kl))
+               (use-r (and (fx< r sz) (f64> (f64-vec-ref hp (fxshl r 1)) el)))
+               (bc (if use-r r l)) (kb (if use-r (fxshl r 1) kl))
+               (be (if use-r (f64-vec-ref hp kb) el)))
+          (if (f64> be err)
+            (let ((bs (f64-vec-ref hp (fx+ kb 1))))
+              (iheap-down (f64-vec-set (f64-vec-set hp kd be) (fx+ kd 1) bs) bc sz err slot-f))
+            (f64-vec-set (f64-vec-set hp kd err) (fx+ kd 1) slot-f))))))
 
   ;; Drops root of non-empty stride-2 indexed max-heap hp[0..sz-1] in place.
   (def- iheap-drop ((hp !f64-vec) (sz i64)) -> !f64-vec
@@ -794,59 +776,13 @@
                             ((hp2 !f64-vec) (iheap-push hp1 (fx- n 1) el (f64 top)))
                             ((hp3 !f64-vec) (iheap-push hp2 n er (f64 n))))
                        (hcub-finish-m f d stride npts atol rtol cap max-ev buf2 hp3 ncap n1 nev1 area1 esum1 ebnd))))))))))))
-  ;; Reads d <= 12 contiguous lanes from !f64-vec buf[off..] via direct f64-vec-set (zero cons allocs, borrows buf).
+  ;; Copies d lanes from buf[off..] into a fresh d-lane f64-vec (zero cons allocs, borrows buf).
+  (def- read-d-loop ((buf &f64-vec) (off i64) (dst !f64-vec) (i i64) (d i64)) -> f64-vec
+    (if (fx>= i d) dst (read-d-loop buf off (f64-vec-set dst i (f64-vec-ref buf (fx+ off i))) (fx+ i 1) d)))
+
+  ;; Reads d contiguous lanes from !f64-vec buf[off..] into a fresh f64-vec.
   (defmacro read-d (buf off d)
-    `(let ((rb-o# ,off) (rb-d# ,d))
-       (case rb-d#
-         (1 (f64-vec-make 1 (f64-vec-ref ,buf rb-o#)))
-         (2 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64-vec-ref ,buf rb-o#))
-              1 (f64-vec-ref ,buf (fx+ rb-o# 1))))
-         (3 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64-vec-ref ,buf rb-o#))
-                           1 (f64-vec-ref ,buf (fx+ rb-o# 1)))
-              2 (f64-vec-ref ,buf (fx+ rb-o# 2))))
-         (4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 (f64-vec-ref ,buf rb-o#))
-                                        1 (f64-vec-ref ,buf (fx+ rb-o# 1)))
-                           2 (f64-vec-ref ,buf (fx+ rb-o# 2)))
-              3 (f64-vec-ref ,buf (fx+ rb-o# 3))))
-         (5 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0)
-                                                                  0 (f64-vec-ref ,buf rb-o#))
-                                                     1 (f64-vec-ref ,buf (fx+ rb-o# 1)))
-                                        2 (f64-vec-ref ,buf (fx+ rb-o# 2)))
-                           3 (f64-vec-ref ,buf (fx+ rb-o# 3)))
-              4 (f64-vec-ref ,buf (fx+ rb-o# 4))))
-         (6 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5)))))
-         (7 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 6)))))
-         (8 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 6)) (f64-vec-ref ,buf (fx+ rb-o# 7)))))
-         (9 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 6)) (f64-vec-ref ,buf (fx+ rb-o# 7))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 8)))))
-         (10 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 6)) (f64-vec-ref ,buf (fx+ rb-o# 7))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 8)) (f64-vec-ref ,buf (fx+ rb-o# 9)))))
-         (11 (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 6)) (f64-vec-ref ,buf (fx+ rb-o# 7))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 8)) (f64-vec-ref ,buf (fx+ rb-o# 9))
-                                      (f64-vec-ref ,buf (fx+ rb-o# 10)))))
-         (t (f64-vec-from-list (list (f64-vec-ref ,buf rb-o#) (f64-vec-ref ,buf (fx+ rb-o# 1))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 2)) (f64-vec-ref ,buf (fx+ rb-o# 3))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 4)) (f64-vec-ref ,buf (fx+ rb-o# 5))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 6)) (f64-vec-ref ,buf (fx+ rb-o# 7))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 8)) (f64-vec-ref ,buf (fx+ rb-o# 9))
-                                     (f64-vec-ref ,buf (fx+ rb-o# 10)) (f64-vec-ref ,buf (fx+ rb-o# 11))))))))
+    `(let ((rb-d# ,d)) (read-d-loop ,buf ,off (f64-vec-make rb-d# 0.0) 0 rb-d#)))
 
   ;; Copies stride-lane record from os to od inside buf in place.
   (def- move-stride ((buf !f64-vec) (od i64) (os i64) (k i64) (stride i64)) -> !f64-vec
@@ -1786,211 +1722,276 @@
              (t (r/Ok (cons cap max-ev))))))))
 
   ;; Checked 3D HCubature driver accepting a compile-time specialized QuadBox3Fn.
-  (def (quad-hcubature-3d-box a) ((bfn QuadBox3Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64)
-                                  (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
+  (def (quad-hcubature-3d-box a) ((bfn QuadBox3Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64) (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
     (match (check-box-pre 3 9 33 a b atol rtol max-subdiv raw-lim)
       ((r/Err e) (r/Err e))
       ((r/Ok pr)
-        (let* ((cap (car pr)) (max-ev (cdr pr))
-               (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
-               (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2))
-               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
-               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
-               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
-               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2)))
-               (vol (if zax 0.0 (vol3-safe h0 h1 h2 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))))
-          (cond
-            ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
-            (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
-            (t
-             (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 h0 h1 h2)
-               (cond
-                 ((not ok0) (r/Err "quad-hcubature: non-finite integrand"))
-                 ((fle e0 (fmax2 atol (f64* rtol (ab v0)))) (qk/quad-make-result v0 e0 33 1 t 'ok))
-                 ((or (fx<= cap 1) (fx> 99 max-ev)) (qk/quad-make-result v0 e0 33 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
-                 (t (let* ((bcap (if (fx< cap 64) cap 64))
-                           ((buf !f64-vec) (box3-put (f64-vec-make (fx* bcap 9) 0.0) 0 c0 c1 c2 h0 h1 h2 v0 e0 ax0))
-                           ((hp !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) 1 0.0)))
-                      (hcub-3d-loop bfn atol rtol cap max-ev buf hp bcap 1 33 v0 e0)))))))))))
+        (let* ((cap (car pr)) (max-ev (cdr pr)) (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+               (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2)) (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
+               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1))) (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
+               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2))) (vol (if zax 0.0 (vol3-safe h0 h1 h2 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))))
+          (cond ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow")) (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+            (t (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 h0 h1 h2)
+                 (cond ((not ok0) (r/Err "quad-hcubature: non-finite integrand"))
+                   ((fle e0 (fmax2 atol (f64* rtol (ab v0)))) (qk/quad-make-result v0 e0 33 1 t 'ok))
+                   ((or (fx<= cap 1) (fx> 99 max-ev)) (qk/quad-make-result v0 e0 33 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
+                   (t (let* ((bcap (if (fx< cap 64) cap 64)) ((buf !f64-vec) (box3-put (f64-vec-make (fx* bcap 9) 0.0) 0 c0 c1 c2 h0 h1 h2 v0 e0 ax0)))
+                        (hcub-3d-loop bfn atol rtol cap max-ev buf (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) bcap 1 33 v0 e0)))))))))))
 
   ;; Checked 4D HCubature driver accepting a compile-time specialized QuadBox4Fn.
-  (def (quad-hcubature-4d-box a) ((bfn QuadBox4Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64)
-                                  (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
+  (def (quad-hcubature-4d-box a) ((bfn QuadBox4Fn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64) (max-subdiv int) (raw-lim a)) -> (r/Result qk/QuadResult str)
     (match (check-box-pre 4 11 57 a b atol rtol max-subdiv raw-lim)
       ((r/Err e) (r/Err e))
       ((r/Ok pr)
-        (let* ((cap (car pr)) (max-ev (cdr pr))
-               (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+        (let* ((cap (car pr)) (max-ev (cdr pr)) (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
                (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2)) (a3 (f64-vec-ref a 3)) (b3 (f64-vec-ref b 3))
-               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
-               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
-               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
-               (c3 (f64+ (f64* 0.5 a3) (f64* 0.5 b3))) (h3 (f64- (f64* 0.5 b3) (f64* 0.5 a3)))
-               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= a3 b3)))
-               (vol (if zax 0.0 (vol4-safe h0 h1 h2 h3 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- b3 a3)))))))
-          (cond
-            ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
-            (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
-            (t
-             (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool))
-               (bfn c0 c1 c2 c3 h0 h1 h2 h3)
-               (cond
-                 ((not ok0) (r/Err "quad-hcubature: non-finite integrand"))
-                 ((fle e0 (fmax2 atol (f64* rtol (ab v0)))) (qk/quad-make-result v0 e0 57 1 t 'ok))
-                 ((or (fx<= cap 1) (fx> 171 max-ev)) (qk/quad-make-result v0 e0 57 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
-                 (t (let* ((bcap (if (fx< cap 64) cap 64))
-                           ((buf !f64-vec) (box4-put (f64-vec-make (fx* bcap 11) 0.0) 0 c0 c1 c2 c3 h0 h1 h2 h3 v0 e0 ax0))
-                           ((hp !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) 1 0.0)))
-                      (hcub-4d-loop bfn atol rtol cap max-ev buf hp bcap 1 57 v0 e0)))))))))))
+               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0))) (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
+               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2))) (c3 (f64+ (f64* 0.5 a3) (f64* 0.5 b3))) (h3 (f64- (f64* 0.5 b3) (f64* 0.5 a3)))
+               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= a3 b3))) (vol (if zax 0.0 (vol4-safe h0 h1 h2 h3 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- b3 a3)))))))
+          (cond ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow")) (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+            (t (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 c3 h0 h1 h2 h3)
+                 (cond ((not ok0) (r/Err "quad-hcubature: non-finite integrand"))
+                   ((fle e0 (fmax2 atol (f64* rtol (ab v0)))) (qk/quad-make-result v0 e0 57 1 t 'ok))
+                   ((or (fx<= cap 1) (fx> 171 max-ev)) (qk/quad-make-result v0 e0 57 1 nil (if (fx<= cap 1) 'max-subdiv 'max-evals)))
+                   (t (let* ((bcap (if (fx< cap 64) cap 64)) ((buf !f64-vec) (box4-put (f64-vec-make (fx* bcap 11) 0.0) 0 c0 c1 c2 c3 h0 h1 h2 h3 v0 e0 ax0)))
+                        (hcub-4d-loop bfn atol rtol cap max-ev buf (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0) bcap 1 57 v0 e0)))))))))))
 
-  ;; Generates a zero-alloc compile-time specialized 3D Genz-Malik HCubature solver over raw unboxed (x0, x1, x2).
-  ;; Every macro-internal binding and parameter uses __hcub_* prefixes to prevent variable capture.
-  (defmacro define-hcubature-3d (name vars body)
-    (let* ((x0 (nth 0 vars)) (x1 (nth 1 vars)) (x2 (nth 2 vars))
-           (fev (sym (cat (str name) "-ev"))) (fs4 (sym (cat (str name) "-s4")))
-           (fs5 (sym (cat (str name) "-s5"))) (fbox (sym (cat (str name) "-box")))
-           (finx (lambda (e) `(let ((__hcub_fn# ,e)) (f64= (f64- __hcub_fn# __hcub_fn#) 0.0))))
-           (absx (lambda (e) `(let ((__hcub_ab# ,e)) (if (f64< __hcub_ab# 0.0) (f64- 0.0 __hcub_ab#) __hcub_ab#))))
-           (pick (lambda (idx ci hi s1 v2 v3 bax bd4 bhw nax nd4 nhw inner)
-                   `(let* ((__hcub_ahi# ,(absx hi)) (__hcub_ts1# (f64* 2.0 ,s1))
-                           (__hcub_d4# ,(absx `(f64- (f64- ,v3 __hcub_ts1#) (f64* 7.0 (f64- ,v2 __hcub_ts1#)))))
-                           (__hcub_hh# (f64* 0.5 __hcub_ahi#))
-                           (__hcub_can# (and (f64> __hcub_ahi# (f64+ (f64* 2.220446049250313e-14 (f64+ ,(absx ci) __hcub_ahi#)) 2.2250738585072014e-305))
-                                             (not (f64= (f64- ,ci __hcub_hh#) ,ci)) (not (f64= (f64+ ,ci __hcub_hh#) ,ci))))
-                           (__hcub_take# (and __hcub_can# (or (fx< ,bax 0) (f64> __hcub_d4# (f64* 1.1 ,bd4))
-                                                              (and (not (f64< __hcub_d4# (f64* 0.9 ,bd4))) (f64> __hcub_ahi# ,bhw)))))
-                           (,nax (if __hcub_take# ,idx ,bax)) (,nd4 (if __hcub_take# __hcub_d4# ,bd4)) (,nhw (if __hcub_take# __hcub_ahi# ,bhw)))
-                      ,inner))))
-      `(progn
-         (def- ,fev ((,x0 f64) (,x1 f64) (,x2 f64)) -> f64 ,body)
-         (def- ,fs4 ((__hcub_c0 f64) (__hcub_c1 f64) (__hcub_c2 f64) (__hcub_e0 f64) (__hcub_e1 f64) (__hcub_e2 f64)) -> f64
-           (let* ((__hcub_p0 (f64+ __hcub_c0 __hcub_e0)) (__hcub_m0 (f64- __hcub_c0 __hcub_e0))
-                  (__hcub_p1 (f64+ __hcub_c1 __hcub_e1)) (__hcub_m1 (f64- __hcub_c1 __hcub_e1))
-                  (__hcub_p2 (f64+ __hcub_c2 __hcub_e2)) (__hcub_m2 (f64- __hcub_c2 __hcub_e2))
-                  (__hcub_a0 (,fev __hcub_p0 __hcub_p1 __hcub_c2)) (__hcub_a1 (,fev __hcub_p0 __hcub_m1 __hcub_c2))
-                  (__hcub_a2 (,fev __hcub_m0 __hcub_p1 __hcub_c2)) (__hcub_a3 (,fev __hcub_m0 __hcub_m1 __hcub_c2))
-                  (__hcub_b0 (,fev __hcub_p0 __hcub_c1 __hcub_p2)) (__hcub_b1 (,fev __hcub_p0 __hcub_c1 __hcub_m2))
-                  (__hcub_b2 (,fev __hcub_m0 __hcub_c1 __hcub_p2)) (__hcub_b3 (,fev __hcub_m0 __hcub_c1 __hcub_m2))
-                  (__hcub_d0 (,fev __hcub_c0 __hcub_p1 __hcub_p2)) (__hcub_d1 (,fev __hcub_c0 __hcub_p1 __hcub_m2))
-                  (__hcub_d2 (,fev __hcub_c0 __hcub_m1 __hcub_p2)) (__hcub_d3 (,fev __hcub_c0 __hcub_m1 __hcub_m2)))
-             (f64+ (f64+ (f64+ (f64+ __hcub_a0 __hcub_a1) (f64+ __hcub_a2 __hcub_a3)) (f64+ (f64+ __hcub_b0 __hcub_b1) (f64+ __hcub_b2 __hcub_b3)))
-                   (f64+ (f64+ __hcub_d0 __hcub_d1) (f64+ __hcub_d2 __hcub_d3)))))
-         (def- ,fs5 ((__hcub_m0 f64) (__hcub_p0 f64) (__hcub_m1 f64) (__hcub_p1 f64) (__hcub_m2 f64) (__hcub_p2 f64)) -> f64
-           (f64+ (f64+ (f64+ (f64+ (,fev __hcub_m0 __hcub_m1 __hcub_m2) (,fev __hcub_p0 __hcub_m1 __hcub_m2))
-                             (f64+ (,fev __hcub_p0 __hcub_p1 __hcub_m2) (,fev __hcub_m0 __hcub_p1 __hcub_m2)))
-                       (f64+ (,fev __hcub_m0 __hcub_p1 __hcub_p2) (,fev __hcub_p0 __hcub_p1 __hcub_p2)))
-                 (f64+ (,fev __hcub_p0 __hcub_m1 __hcub_p2) (,fev __hcub_m0 __hcub_m1 __hcub_p2))))
-         (def- ,fbox ((__hcub_c0 f64) (__hcub_c1 f64) (__hcub_c2 f64) (__hcub_h0 f64) (__hcub_h1 f64) (__hcub_h2 f64)) -> (values f64 f64 i64 bool)
-           (let* ((__hcub_s1 (,fev __hcub_c0 __hcub_c1 __hcub_c2))
-                  (__hcub_q0 (f64* 0.35856858280031806 __hcub_h0)) (__hcub_e0 (f64* 0.9486832980505138 __hcub_h0))
-                  (__hcub_va2 (f64+ (,fev (f64+ __hcub_c0 __hcub_q0) __hcub_c1 __hcub_c2) (,fev (f64- __hcub_c0 __hcub_q0) __hcub_c1 __hcub_c2)))
-                  (__hcub_va3 (f64+ (,fev (f64+ __hcub_c0 __hcub_e0) __hcub_c1 __hcub_c2) (,fev (f64- __hcub_c0 __hcub_e0) __hcub_c1 __hcub_c2)))
-                  (__hcub_q1 (f64* 0.35856858280031806 __hcub_h1)) (__hcub_e1 (f64* 0.9486832980505138 __hcub_h1))
-                  (__hcub_vb2 (f64+ (,fev __hcub_c0 (f64+ __hcub_c1 __hcub_q1) __hcub_c2) (,fev __hcub_c0 (f64- __hcub_c1 __hcub_q1) __hcub_c2)))
-                  (__hcub_vb3 (f64+ (,fev __hcub_c0 (f64+ __hcub_c1 __hcub_e1) __hcub_c2) (,fev __hcub_c0 (f64- __hcub_c1 __hcub_e1) __hcub_c2)))
-                  (__hcub_q2 (f64* 0.35856858280031806 __hcub_h2)) (__hcub_e2 (f64* 0.9486832980505138 __hcub_h2))
-                  (__hcub_vg2 (f64+ (,fev __hcub_c0 __hcub_c1 (f64+ __hcub_c2 __hcub_q2)) (,fev __hcub_c0 __hcub_c1 (f64- __hcub_c2 __hcub_q2))))
-                  (__hcub_vg3 (f64+ (,fev __hcub_c0 __hcub_c1 (f64+ __hcub_c2 __hcub_e2)) (,fev __hcub_c0 __hcub_c1 (f64- __hcub_c2 __hcub_e2))))
-                  (__hcub_s2 (f64+ (f64+ __hcub_va2 __hcub_vb2) __hcub_vg2)) (__hcub_s3 (f64+ (f64+ __hcub_va3 __hcub_vb3) __hcub_vg3))
-                  (__hcub_s4 (,fs4 __hcub_c0 __hcub_c1 __hcub_c2 __hcub_e0 __hcub_e1 __hcub_e2))
-                  (__hcub_u0 (f64* 0.6882472016116853 __hcub_h0)) (__hcub_u1 (f64* 0.6882472016116853 __hcub_h1)) (__hcub_u2 (f64* 0.6882472016116853 __hcub_h2))
-                  (__hcub_s5 (,fs5 (f64- __hcub_c0 __hcub_u0) (f64+ __hcub_c0 __hcub_u0) (f64- __hcub_c1 __hcub_u1) (f64+ __hcub_c1 __hcub_u1)
-                                   (f64- __hcub_c2 __hcub_u2) (f64+ __hcub_c2 __hcub_u2))))
-             (if (not (and ,(finx '__hcub_s1) ,(finx '__hcub_s2) ,(finx '__hcub_s3) ,(finx '__hcub_s4) ,(finx '__hcub_s5)))
-               (values 0.0 0.0 -1 nil)
-               ,(pick 0 '__hcub_c0 '__hcub_h0 '__hcub_s1 '__hcub_va2 '__hcub_va3 -1 -1.0 -1.0 '__hcub_ax0 '__hcub_d40 '__hcub_hw0
-                  (pick 1 '__hcub_c1 '__hcub_h1 '__hcub_s1 '__hcub_vb2 '__hcub_vb3 '__hcub_ax0 '__hcub_d40 '__hcub_hw0 '__hcub_ax1 '__hcub_d41 '__hcub_hw1
-                    (pick 2 '__hcub_c2 '__hcub_h2 '__hcub_s1 '__hcub_vg2 '__hcub_vg3 '__hcub_ax1 '__hcub_d41 '__hcub_hw1 '__hcub_ax '__hcub_d42 '__hcub_hw2
-                      `(quad_cubature/quad-gm7-finish-3d __hcub_s1 __hcub_s2 __hcub_s3 __hcub_s4 __hcub_s5 __hcub_h0 __hcub_h1 __hcub_h2 __hcub_ax)))))))
-         (def- ,name ((__hcub_a f64-vec) (__hcub_b f64-vec) (__hcub_atol f64) (__hcub_rtol f64)
-                      (__hcub_msub int) (__hcub_lim quad_gk/QuadLimits))
-           -> (result/Result quad_gk/QuadResult str)
-           (quad_cubature/quad-hcubature-3d-box ,fbox __hcub_a __hcub_b __hcub_atol __hcub_rtol __hcub_msub __hcub_lim)))))
+  ;; Fills constant val into v[i..end) in place (tiny loop avoids Wasm32 f64-vec-set bloat).
+  (def- fill-const! ((v !f64-vec) (i i64) (end i64) (val f64)) -> !f64-vec
+    (if (fx>= i end) v (fill-const! (f64-vec-set v i val) (fx+ i 1) end val)))
 
-  ;; Generates a zero-alloc compile-time specialized 4D Genz-Malik HCubature solver over raw unboxed (x0, x1, x2, x3).
-  ;; Every macro-internal binding and parameter uses __hcub_* prefixes to prevent variable capture.
-  (defmacro define-hcubature-4d (name vars body)
-    (let* ((x0 (nth 0 vars)) (x1 (nth 1 vars)) (x2 (nth 2 vars)) (x3 (nth 3 vars))
-           (fev (sym (cat (str name) "-ev"))) (fs4a (sym (cat (str name) "-s4a")))
-           (fs4b (sym (cat (str name) "-s4b"))) (fs5h (sym (cat (str name) "-s5h")))
-           (fbox (sym (cat (str name) "-box")))
-           (finx (lambda (e) `(let ((__hcub_fn# ,e)) (f64= (f64- __hcub_fn# __hcub_fn#) 0.0))))
-           (absx (lambda (e) `(let ((__hcub_ab# ,e)) (if (f64< __hcub_ab# 0.0) (f64- 0.0 __hcub_ab#) __hcub_ab#))))
-           (pick (lambda (idx ci hi s1 v2 v3 bax bd4 bhw nax nd4 nhw inner)
-                   `(let* ((__hcub_ahi# ,(absx hi)) (__hcub_ts1# (f64* 2.0 ,s1))
-                           (__hcub_d4# ,(absx `(f64- (f64- ,v3 __hcub_ts1#) (f64* 7.0 (f64- ,v2 __hcub_ts1#)))))
-                           (__hcub_hh# (f64* 0.5 __hcub_ahi#))
-                           (__hcub_can# (and (f64> __hcub_ahi# (f64+ (f64* 2.220446049250313e-14 (f64+ ,(absx ci) __hcub_ahi#)) 2.2250738585072014e-305))
-                                             (not (f64= (f64- ,ci __hcub_hh#) ,ci)) (not (f64= (f64+ ,ci __hcub_hh#) ,ci))))
-                           (__hcub_take# (and __hcub_can# (or (fx< ,bax 0) (f64> __hcub_d4# (f64* 1.1 ,bd4))
-                                                              (and (not (f64< __hcub_d4# (f64* 0.9 ,bd4))) (f64> __hcub_ahi# ,bhw)))))
-                           (,nax (if __hcub_take# ,idx ,bax)) (,nd4 (if __hcub_take# __hcub_d4# ,bd4)) (,nhw (if __hcub_take# __hcub_ahi# ,bhw)))
-                      ,inner))))
+  ;; Fills (+/-val) on axis j at k0+2j, k0+2j+1 for j=0..d-1 into stride-st coord table v.
+  (def- fill-axes! ((v !f64-vec) (st i64) (d i64) (k0 i64) (j i64) (val f64)) -> !f64-vec
+    (if (fx>= j d) v
+      (let ((o (fx+ (fx* j st) (fx+ k0 (fxshl j 1)))))
+        (fill-axes! (f64-vec-set (f64-vec-set v o val) (fx+ o 1) (f64- 0.0 val)) st d k0 (fx+ j 1) val))))
+
+  ;; Fills 4 signed slots v[o+0..o+3] = (s0,s1,s2,s3) via a 2-step helper (compact Wasm32!).
+  (def- fill-p4! ((v !f64-vec) (o i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3))
+
+  ;; Fills all C(d,2) pairs (+/-e, +/-e) starting at index k into stride-st coord table v.
+  (def- fill-pairs! ((v !f64-vec) (st i64) (d i64) (a i64) (b i64) (k i64) (e f64)) -> !f64-vec
+    (cond ((fx>= a (fx- d 1)) v)
+          ((fx>= b d) (fill-pairs! v st d (fx+ a 1) (fx+ a 2) k e))
+          (t (let ((ne (f64- 0.0 e)))
+               (fill-pairs! (fill-p4! (fill-p4! v (fx+ (fx* a st) k) e e ne ne) (fx+ (fx* b st) k) e ne e ne)
+                 st d a (fx+ b 1) (fx+ k 4) e)))))
+
+  ;; Fills all 2^d corners (+/-u)^d starting at k0 into stride-st coord table v.
+  (def- fill-corners! ((v !f64-vec) (st i64) (d i64) (k0 i64) (m i64) (j i64) (cnt i64) (u f64)) -> f64-vec
+    (cond
+      ((fx>= m cnt) v)
+      ((fx>= j d) (fill-corners! v st d k0 (fx+ m 1) 0 cnt u))
+      (t (fill-corners! (f64-vec-set v (fx+ (fx* j st) (fx+ k0 m)) (if (fx= (fxand (fxshr m j) 1) 0) (f64- 0.0 u) u)) st d k0 m (fx+ j 1) cnt u))))
+
+  ;; Builds (coords, w7, w5) tables for 8-wide ZMM d-D (d in {3,4}) GM7 evaluation + f64-vec-dot reduction.
+  (def quad-gm-tbl ((d i64)) -> (tuple f64-vec f64-vec f64-vec)
+    (let* ((is4 (fx= d 4)) (st (if is4 64 40)) (k3 (if is4 9 7)) (k4 (if is4 17 13)) (k5 (if is4 41 25)) (np (if is4 57 33))
+           ((t0 !f64-vec) (fill-axes! (f64-vec-make (fx* d st) 0.0) st d 1 0 0.35856858280031806))
+           ((t1 !f64-vec) (fill-axes! t0 st d k3 0 0.9486832980505138))
+           ((t2 !f64-vec) (fill-pairs! t1 st d 0 1 k4 0.9486832980505138))
+           (coords (fill-corners! t2 st d k5 0 0 (if is4 16 8) 0.6882472016116853))
+           ((w7a !f64-vec) (f64-vec-set (f64-vec-make st 0.0) 0 (if is4 -0.876695625666819 -0.5556063608189808)))
+           ((w7b !f64-vec) (fill-const! (fill-const! w7a 1 k3 0.14936747447035513) k3 k4 (if is4 0.011177157953563989 0.03149926332368033)))
+           (w7 (fill-const! (fill-const! w7b k4 k5 0.010161052685058172) k5 np (if is4 0.021779581364629374 0.04355916272925875)))
+           ((w5a !f64-vec) (f64-vec-set (f64-vec-make st 0.0) 0 (if is4 -3.1152263374485595 -2.2921810699588477)))
+           (w5 (fill-const! (fill-const! (fill-const! w5a 1 k3 0.5041152263374485) k3 k4 (if is4 -0.09259259259259259 -0.02400548696844993)) k4 k5 0.03429355281207133)))
+      (vec coords w7 w5)))
+
+  ;; Selects best split axis j=0..d-1 via 4th differences over out[0..2d+2] and ch[co..co+d-1], ch[4..4+d-1].
+  (def- pick-ax-loop ((out &f64-vec) (ch &f64-vec) (co i64) (d i64) (k3 i64) (ts1 f64) (j i64) (bax i64) (bd4 f64) (bhw f64)) -> i64
+    (if (fx>= j d) bax
+      (let* ((ci (f64-vec-ref ch (fx+ co j))) (hi (f64-vec-ref ch (fx+ 4 j))) (ahi (ab hi))
+             (i2 (fx+ 1 (fxshl j 1))) (i3 (fx+ k3 (fxshl j 1)))
+             (v2 (f64+ (f64-vec-ref out i2) (f64-vec-ref out (fx+ i2 1)))) (v3 (f64+ (f64-vec-ref out i3) (f64-vec-ref out (fx+ i3 1))))
+             (d4 (ab (f64- (f64- v3 ts1) (f64* 7.0 (f64- v2 ts1))))) (hh (f64* 0.5 ahi))
+             (can (and (f64> ahi (f64+ (f64* 2.220446049250313e-14 (f64+ (ab ci) ahi)) 2.2250738585072014e-305))
+                       (not (f64= (f64- ci hh) ci)) (not (f64= (f64+ ci hh) ci))))
+             (tk (and can (or (fx< bax 0) (f64> d4 (f64* 1.1 bd4)) (and (not (f64< d4 (f64* 0.9 bd4))) (f64> ahi bhw))))))
+        (pick-ax-loop out ch co d k3 ts1 (fx+ j 1) (if tk j bax) (if tk d4 bd4) (if tk ahi bhw)))))
+
+  ;; Reduces d-D GM7 samples out via 512-bit ZMM f64-vec-dot against (w7, w5) and writes box record into buf[off..].
+  (def quad-gm7-eval! ((out &f64-vec) (w7 &f64-vec) (w5 &f64-vec) (buf !f64-vec) (off i64) (ch &f64-vec) (co i64) (d i64)) -> !f64-vec
+    (let* ((is4 (fx= d 4)) (eo (if is4 9 7)) (r7 (f64-vec-dot out w7)) (r5 (f64-vec-dot out w5)))
+      (if (not (and (fin r7) (fin r5))) (f64-vec-set buf (fx+ off eo) -1.0)
+        (let* ((h0 (f64-vec-ref ch 4)) (h1 (f64-vec-ref ch 5)) (h2 (f64-vec-ref ch 6))
+               (v0 (if is4 (f64* (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 (f64-vec-ref ch 7)))
+                     (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2))))
+               (vol (if (and (fin v0) (fge (ab v0) 2.2250738585072014e-308)) v0 (scale-by-axes ch 4 (fx+ 4 d) 1.0)))
+               (sub (f64< (ab vol) 2.2250738585072014e-308))
+               (i7 (if sub (scale-by-axes ch 4 (fx+ 4 d) r7) (f64* vol r7))) (i5 (if sub (scale-by-axes ch 4 (fx+ 4 d) r5) (f64* vol r5)))
+               (err (ab (f64- i7 i5))))
+          (if (not (and (fin i7) (fin err))) (f64-vec-set buf (fx+ off eo) -1.0)
+            (let ((ax (pick-ax-loop out ch co d (if is4 9 7) (f64* 2.0 (f64-vec-ref out 0)) 0 -1 -1.0 -1.0))
+                  (c0 (f64-vec-ref ch co)) (c1 (f64-vec-ref ch (fx+ co 1))) (c2 (f64-vec-ref ch (fx+ co 2))))
+              (if is4 (box4-put buf off c0 c1 c2 (f64-vec-ref ch (fx+ co 3)) h0 h1 h2 (f64-vec-ref ch 7) i7 err ax)
+                (box3-put buf off c0 c1 c2 h0 h1 h2 i7 err ax))))))))
+
+  ;; Grows !f64-vec src[0..n) into a fresh len-lane !f64-vec (shared across all macro expansions).
+  (def quad-hcub-grow! ((src &f64-vec) (n i64) (new-len i64)) -> !f64-vec
+    (copy-lanes (f64-vec-make new-len 0.0) 0 src 0 0 n))
+
+  ;; Offset-free 8-wide ZMM affine axis fill: xs[k] = c + h * tbl[k] for k in [k..end) (multiple-of-8 length => 0 tail!).
+  (def- gm-ax-fill! ((xs !f64-vec) (tbl &f64-vec) (k i64) (end i64) (c f64) (h f64)) -> !f64-vec
+    (if (fx>= k end) xs (gm-ax-fill! (f64-vec-set xs k (f64+ c (f64* h (f64-vec-ref tbl k)))) tbl (fx+ k 1) end c h)))
+
+  ;; Fills GM7 coordinate planes xs for left (co=0: all d axes) or right (co=8: only split axis ax!) in 512-bit ZMM.
+  (def quad-gm-fill! ((xs !f64-vec) (tbl &f64-vec) (ch &f64-vec) (d i64) (co i64)) -> !f64-vec
+    (let ((ts (if (fx= d 4) 64 40)))
+      (if (fx= co 8)
+        (let* ((ax (to-fx (f64->int (f64-vec-ref ch 15)))) (o (fx* ax ts)))
+          (gm-ax-fill! xs tbl o (fx+ o ts) (f64-vec-ref ch (fx+ 8 ax)) (f64-vec-ref ch (fx+ 4 ax))))
+        (let* (((x0 !f64-vec) (gm-ax-fill! xs tbl 0 ts (f64-vec-ref ch 0) (f64-vec-ref ch 4)))
+               ((x1 !f64-vec) (gm-ax-fill! x0 tbl ts (fxshl ts 1) (f64-vec-ref ch 1) (f64-vec-ref ch 5)))
+               ((x2 !f64-vec) (gm-ax-fill! x1 tbl (fxshl ts 1) (fx* 3 ts) (f64-vec-ref ch 2) (f64-vec-ref ch 6))))
+          (if (fx= d 3) x2 (gm-ax-fill! x2 tbl (fx* 3 ts) (fxshl ts 2) (f64-vec-ref ch 3) (f64-vec-ref ch 7)))))))
+
+  ;; Loop helper writing left/right/half-width lanes j=0..d-1 into ch[0..11] (compact Wasm32!).
+  (def- prep-axes! ((ch !f64-vec) (buf &f64-vec) (off i64) (d i64) (ax i64) (j i64)) -> !f64-vec
+    (if (fx>= j d) ch
+      (let* ((cj (f64-vec-ref buf (fx+ off j))) (hj (f64-vec-ref buf (fx+ off (fx+ d j))))
+             (nh (if (fx= ax j) (f64* 0.5 hj) hj))
+             (lj (if (fx= ax j) (f64- cj nh) cj)) (rj (if (fx= ax j) (f64+ cj nh) cj)))
+        (prep-axes! (f64-vec-set (f64-vec-set (f64-vec-set ch j lj) (fx+ 4 j) nh) (fx+ 8 j) rj) buf off d ax (fx+ j 1)))))
+
+  ;; Splits top box from (buf, hp) into 26-lane ch and computes next capacity ch[16] + grow flag ch[25] (1=grow, 0=no).
+  (def quad-hcub-prep! ((ch !f64-vec) (buf &f64-vec) (hp &f64-vec) (d i64)) -> !f64-vec
+    (let* ((st (if (fx= d 4) 11 9)) (vo (if (fx= d 4) 8 6)) (ao (if (fx= d 4) 10 8))
+           (e0 (f64-vec-ref hp 0)) (top (to-fx (f64->int (f64-vec-ref hp 1))))
+           (off (fx* top st)) (v0 (f64-vec-ref buf (fx+ off vo))) (ax (to-fx (f64->int (f64-vec-ref buf (fx+ off ao))))))
+      (if (fx< ax 0) (f64-vec-set ch 14 -1.0)
+        (let* ((n (to-fx (f64->int (f64-vec-ref ch 17)))) (bcap (to-fx (f64->int (f64-vec-ref ch 16))))
+               (cap (to-fx (f64->int (f64-vec-ref ch 19)))) (grow (fx> (fx+ n 1) bcap))
+               (ncap (if grow (let ((d2 (fxshl bcap 1))) (if (fx< d2 cap) d2 cap)) bcap))
+               ((ch1 !f64-vec) (prep-axes! ch buf off d ax 0)))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ch1 12 v0) 13 e0) 14 (f64 top)) 15 (f64 ax))
+            16 (f64 ncap)) 25 (if grow 1.0 0.0))))))
+
+  ;; Allocates initial max-heap hp[0]=e0, hp[1]=0.0 of length 2*bcap (shared to avoid 6x Wasm32 f64-vec-set inlining).
+  (def quad-hcub-hp0 ((bcap i64) (e0 f64)) -> !f64-vec (f64-vec-set (f64-vec-make (fxshl bcap 1) 0.0) 0 e0))
+
+  ;; Writes (ar, es, code) into ch[23..25] once (shared to keep Wasm32 compact).
+  (def- ch-put3! ((ch !f64-vec) (ar f64) (es f64) (code f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set ch 23 ar) 24 es) 25 code))
+
+  ;; Finalizes initial box 0 in ch[23..25] (ch[25]: 0=enter loop, 1=ok, 2=max-subdiv, 3=max-evals, 4=nan).
+  (def quad-hcub-boot! ((ch !f64-vec) (buf &f64-vec) (d i64)) -> !f64-vec
+    (let* ((vo (if (fx= d 4) 8 6)) (eo (if (fx= d 4) 9 7)) (np (if (fx= d 4) 57 33)) (dp (if (fx= d 4) 114 66))
+           (v0 (f64-vec-ref buf vo)) (e0 (f64-vec-ref buf eo))
+           (cap (to-fx (f64->int (f64-vec-ref ch 19)))) (mev (to-fx (f64->int (f64-vec-ref ch 20))))
+           (eb (fmax2 (f64-vec-ref ch 21) (f64* (f64-vec-ref ch 22) (ab v0))))
+           (code (cond ((f64< e0 0.0) 4.0) ((fle e0 eb) 1.0) ((or (fx<= cap 1) (fx> (fx+ np dp) mev)) (if (fx<= cap 1) 2.0 3.0)) (t 0.0))))
+      (ch-put3! ch v0 e0 code)))
+
+  ;; Updates 1-sift max-heap after replacing root (top, e0) with (el, top) and pushing (er, n) (skips on non-finite).
+  (def quad-hcub-step! ((hp !f64-vec) (buf &f64-vec) (ch &f64-vec) (d i64)) -> !f64-vec
+    (let* ((strd (if (fx= d 4) 11 9)) (eo (if (fx= d 4) 9 7))
+           (n (to-fx (f64->int (f64-vec-ref ch 17)))) (top (to-fx (f64->int (f64-vec-ref ch 14))))
+           (el (f64-vec-ref buf (fx+ (fx* top strd) eo))) (er (f64-vec-ref buf (fx+ (fx* n strd) eo))))
+      (cond ((or (f64< el 0.0) (f64< er 0.0)) hp)
+            ((not (f64< el er)) (iheap-push (iheap-down hp 0 n el (f64 top)) n er (f64 n)))
+            (t (iheap-push (iheap-down hp 0 n er (f64 n)) n el (f64 top))))))
+
+  ;; Updates state lanes ch[16..25] (bcap, n, nev, cap, mev, at, rt, ar, es, done-code: 0=cont,1=ok,2=sub,3=ev,4=nan).
+  (def quad-hcub-upd! ((ch !f64-vec) (buf &f64-vec) (hp &f64-vec) (d i64)) -> !f64-vec
+    (let* ((strd (if (fx= d 4) 11 9)) (vo (if (fx= d 4) 8 6)) (eo (if (fx= d 4) 9 7)) (dp (if (fx= d 4) 114 66))
+           (n (to-fx (f64->int (f64-vec-ref ch 17)))) (top (to-fx (f64->int (f64-vec-ref ch 14))))
+           (off (fx* top strd)) (noff (fx* n strd)) (el (f64-vec-ref buf (fx+ off eo))) (er (f64-vec-ref buf (fx+ noff eo))))
+      (if (or (f64< el 0.0) (f64< er 0.0)) (f64-vec-set ch 25 4.0)
+        (let* ((vl (f64-vec-ref buf (fx+ off vo))) (vr (f64-vec-ref buf (fx+ noff vo)))
+               (n1 (fx+ n 1)) (nev1 (fx+ (to-fx (f64->int (f64-vec-ref ch 18))) dp))
+               (cap (to-fx (f64->int (f64-vec-ref ch 19)))) (mev (to-fx (f64->int (f64-vec-ref ch 20))))
+               (at (f64-vec-ref ch 21)) (rt (f64-vec-ref ch 22))
+               (ar1 (f64+ (f64-vec-ref ch 23) (f64- (f64+ vl vr) (f64-vec-ref ch 12))))
+               (es1 (fmax2 0.0 (f64+ (f64-vec-ref ch 24) (f64- (f64+ el er) (f64-vec-ref ch 13)))))
+               (eb (fmax2 at (f64* rt (ab ar1))))
+               (lim-hit (or (fx>= n1 cap) (fx> (fx+ nev1 dp) mev)))
+               ((c1 !f64-vec) (f64-vec-set (f64-vec-set ch 17 (f64 n1)) 18 (f64 nev1))))
+          (if (or (fle es1 eb) lim-hit)
+            (bind ((sv f64) (se f64)) (iheap-resum buf hp 0 n1 strd vo 0.0 0.0)
+              (let ((code (cond ((and (fle es1 eb) (fle se (fmax2 at (f64* rt (ab sv))))) 1.0)
+                                (lim-hit (if (fx>= n1 cap) 2.0 3.0)) (t 0.0))))
+                (ch-put3! c1 sv se code)))
+            (ch-put3! c1 ar1 es1 0.0))))))
+
+  ;; Materializes final QuadResult or validation error from ch[16..25] (code: -1=roundoff, 1..3=done, 4=nan, 5=zax, 10..17=init err).
+  (def quad-hcub-finish ((buf &f64-vec) (hp &f64-vec) (ch &f64-vec) (d i64) (code i64)) -> (r/Result qk/QuadResult str)
+    (let ((n (to-fx (f64->int (f64-vec-ref ch 17)))) (nev (to-fx (f64->int (f64-vec-ref ch 18)))))
+      (cond ((fx= code 4) (r/Err "quad-hcubature: non-finite integrand")) ((fx= code 5) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+            ((fx>= code 10) (r/Err (case code (10 "quad-hcubature: invalid limits") (11 "quad-hcubature: dimension mismatch")
+                                     (12 "quad-hcubature: non-finite bounds") (13 "quad-hcubature: invalid tolerances")
+                                     (14 "quad-hcubature: max-subdiv out of range") (15 "quad-hcubature: workspace exceeds max-lanes limit")
+                                     (16 "quad-hcubature: max-evals below single box") (t "quad-hcubature: box volume overflow"))))
+            ((fx< code 0) (bind ((sv f64) (se f64)) (iheap-resum buf hp 0 n (if (fx= d 4) 11 9) (if (fx= d 4) 8 6) 0.0 0.0) (qk/quad-make-result sv se nev n nil 'roundoff)))
+            ((fx= code 1) (qk/quad-make-result (f64-vec-ref ch 23) (f64-vec-ref ch 24) nev n t 'ok))
+            (t (qk/quad-make-result (f64-vec-ref ch 23) (f64-vec-ref ch 24) nev n nil (if (fx= code 2) 'max-subdiv 'max-evals))))))
+
+  ;; Loop helper populating initial centers/half-widths j=0..d-1 into ch[0..7].
+  (def- init-ch-axes! ((ch !f64-vec) (lo f64-vec) (hi f64-vec) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d) ch
+      (let ((aj (f64-vec-ref lo j)) (bj (f64-vec-ref hi j)))
+        (init-ch-axes! (f64-vec-set (f64-vec-set ch j (f64+ (f64* 0.5 aj) (f64* 0.5 bj))) (fx+ 4 j) (f64- (f64* 0.5 bj) (f64* 0.5 aj))) lo hi (fx+ j 1) d))))
+
+  ;; Validates inputs and initializes ch[0..25] in place (ch[25]: 0=ok, 5=zero-box, 10..17=validation error code).
+  (def (quad-hcub-init! a) ((ch !f64-vec) (d i64) (lo f64-vec) (hi f64-vec) (atol f64) (rtol f64) (msub int) (lim a)) -> !f64-vec
+    (let* ((st (if (fx= d 4) 11 9)) (np (if (fx= d 4) 57 33)) (err (cond ((not (qk/quad-limits-valid? lim)) 10.0)
+             ((or (not (fx= (len lo) d)) (not (fx= (len hi) d))) 11.0) ((not (and (qk/quad-f64-vec-finite? lo) (qk/quad-f64-vec-finite? hi))) 12.0)
+             ((not (qk/quad-tol-valid? atol rtol)) 13.0) ((not (int-in? msub 1 (to-fx (qk/quad-limits-max-subdiv lim)))) 14.0) (t 0.0))))
+      (if (f64> err 0.0) (f64-vec-set ch 25 err)
+        (let* ((cap (to-fx msub)) (max-ev (to-fx (qk/quad-limits-max-evals lim))) (max-ln (to-fx (qk/quad-limits-max-lanes lim)))
+               (e2 (cond ((or (fx> (fx* cap st) max-ln) (fx> (fx* cap st) (vec-cap))) 15.0) ((fx< max-ev np) 16.0) (t 0.0))))
+          (if (f64> e2 0.0) (f64-vec-set ch 25 e2)
+            (let* ((bcap (if (fx< cap 64) cap 64)) ((c1 !f64-vec) (init-ch-axes! ch lo hi 0 d))
+                   (a0 (f64-vec-ref lo 0)) (b0 (f64-vec-ref hi 0)) (a1 (f64-vec-ref lo 1)) (b1 (f64-vec-ref hi 1)) (a2 (f64-vec-ref lo 2)) (b2 (f64-vec-ref hi 2))
+                   (h0 (f64-vec-ref c1 4)) (h1 (f64-vec-ref c1 5)) (h2 (f64-vec-ref c1 6))
+                   (zax (if (fx= d 3) (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2)) (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= (f64-vec-ref lo 3) (f64-vec-ref hi 3)))))
+                   (vol (cond (zax 0.0) ((fx= d 3) (vol3-safe h0 h1 h2 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))
+                              (t (vol4-safe h0 h1 h2 (f64-vec-ref c1 7) (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- (f64-vec-ref hi 3) (f64-vec-ref lo 3)))))))))
+              (if (not (fin vol)) (f64-vec-set c1 25 17.0)
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c1
+                  16 (f64 bcap)) 17 1.0) 18 (f64 np)) 19 (f64 cap)) 20 (f64 max-ev)) 21 atol) 22 rtol) 25 (if zax 5.0 0.0)))))))))
+
+  ;; Generates a 512-bit ZMM zero-alloc compile-time specialized d-D (d in {3, 4}) Genz-Malik HCubature solver.
+  (defmacro define-hcubature-zmm (d name vars body)
+    (let* ((is4 (= d 4)) (st (if is4 11 9)) (np (if is4 57 33)) (osz (if is4 64 40)) (ts (if is4 64 40)) (xsz (if is4 256 120))
+           (fsw (sym (cat (str name) "-sw"))) (flp (sym (cat (str name) "-lp")))
+           (sw-bs (if is4 `((,(nth 0 vars) (f64-vec-ref __hcub_xs __hcub_k)) (,(nth 1 vars) (f64-vec-ref __hcub_xs (fx+ __hcub_k ,ts)))
+                            (,(nth 2 vars) (f64-vec-ref __hcub_xs (fx+ __hcub_k ,(* 2 ts)))) (,(nth 3 vars) (f64-vec-ref __hcub_xs (fx+ __hcub_k ,(* 3 ts)))))
+                    `((,(nth 0 vars) (f64-vec-ref __hcub_xs __hcub_k)) (,(nth 1 vars) (f64-vec-ref __hcub_xs (fx+ __hcub_k ,ts))) (,(nth 2 vars) (f64-vec-ref __hcub_xs (fx+ __hcub_k ,(* 2 ts))))))))
       `(progn
-         (def- ,fev ((,x0 f64) (,x1 f64) (,x2 f64) (,x3 f64)) -> f64 ,body)
-         (def- ,fs4a ((__hcub_c0 f64) (__hcub_c1 f64) (__hcub_c2 f64) (__hcub_c3 f64)
-                      (__hcub_e0 f64) (__hcub_e1 f64) (__hcub_e2 f64) (__hcub_e3 f64)) -> f64
-           (let* ((__hcub_p0 (f64+ __hcub_c0 __hcub_e0)) (__hcub_m0 (f64- __hcub_c0 __hcub_e0))
-                  (__hcub_p1 (f64+ __hcub_c1 __hcub_e1)) (__hcub_m1 (f64- __hcub_c1 __hcub_e1))
-                  (__hcub_p2 (f64+ __hcub_c2 __hcub_e2)) (__hcub_m2 (f64- __hcub_c2 __hcub_e2))
-                  (__hcub_p3 (f64+ __hcub_c3 __hcub_e3)) (__hcub_m3 (f64- __hcub_c3 __hcub_e3)))
-             (f64+ (f64+ (f64+ (f64+ (,fev __hcub_p0 __hcub_p1 __hcub_c2 __hcub_c3) (,fev __hcub_p0 __hcub_m1 __hcub_c2 __hcub_c3))
-                               (f64+ (,fev __hcub_m0 __hcub_p1 __hcub_c2 __hcub_c3) (,fev __hcub_m0 __hcub_m1 __hcub_c2 __hcub_c3)))
-                         (f64+ (f64+ (,fev __hcub_p0 __hcub_c1 __hcub_p2 __hcub_c3) (,fev __hcub_p0 __hcub_c1 __hcub_m2 __hcub_c3))
-                               (f64+ (,fev __hcub_m0 __hcub_c1 __hcub_p2 __hcub_c3) (,fev __hcub_m0 __hcub_c1 __hcub_m2 __hcub_c3))))
-                   (f64+ (f64+ (,fev __hcub_p0 __hcub_c1 __hcub_c2 __hcub_p3) (,fev __hcub_p0 __hcub_c1 __hcub_c2 __hcub_m3))
-                         (f64+ (,fev __hcub_m0 __hcub_c1 __hcub_c2 __hcub_p3) (,fev __hcub_m0 __hcub_c1 __hcub_c2 __hcub_m3))))))
-         (def- ,fs4b ((__hcub_c0 f64) (__hcub_c1 f64) (__hcub_c2 f64) (__hcub_c3 f64)
-                      (__hcub_e1 f64) (__hcub_e2 f64) (__hcub_e3 f64)) -> f64
-           (let* ((__hcub_p1 (f64+ __hcub_c1 __hcub_e1)) (__hcub_m1 (f64- __hcub_c1 __hcub_e1))
-                  (__hcub_p2 (f64+ __hcub_c2 __hcub_e2)) (__hcub_m2 (f64- __hcub_c2 __hcub_e2))
-                  (__hcub_p3 (f64+ __hcub_c3 __hcub_e3)) (__hcub_m3 (f64- __hcub_c3 __hcub_e3)))
-             (f64+ (f64+ (f64+ (f64+ (,fev __hcub_c0 __hcub_p1 __hcub_p2 __hcub_c3) (,fev __hcub_c0 __hcub_p1 __hcub_m2 __hcub_c3))
-                               (f64+ (,fev __hcub_c0 __hcub_m1 __hcub_p2 __hcub_c3) (,fev __hcub_c0 __hcub_m1 __hcub_m2 __hcub_c3)))
-                         (f64+ (f64+ (,fev __hcub_c0 __hcub_p1 __hcub_c2 __hcub_p3) (,fev __hcub_c0 __hcub_p1 __hcub_c2 __hcub_m3))
-                               (f64+ (,fev __hcub_c0 __hcub_m1 __hcub_c2 __hcub_p3) (,fev __hcub_c0 __hcub_m1 __hcub_c2 __hcub_m3))))
-                   (f64+ (f64+ (,fev __hcub_c0 __hcub_c1 __hcub_p2 __hcub_p3) (,fev __hcub_c0 __hcub_c1 __hcub_p2 __hcub_m3))
-                         (f64+ (,fev __hcub_c0 __hcub_c1 __hcub_m2 __hcub_p3) (,fev __hcub_c0 __hcub_c1 __hcub_m2 __hcub_m3))))))
-         (def- ,fs5h ((__hcub_m0 f64) (__hcub_p0 f64) (__hcub_m1 f64) (__hcub_p1 f64)
-                      (__hcub_z2a f64) (__hcub_z2b f64) (__hcub_z4 f64)) -> f64
-           (f64+ (f64+ (f64+ (,fev __hcub_m0 __hcub_m1 __hcub_z2a __hcub_z4) (,fev __hcub_p0 __hcub_m1 __hcub_z2a __hcub_z4))
-                       (f64+ (,fev __hcub_p0 __hcub_p1 __hcub_z2a __hcub_z4) (,fev __hcub_m0 __hcub_p1 __hcub_z2a __hcub_z4)))
-                 (f64+ (f64+ (,fev __hcub_m0 __hcub_p1 __hcub_z2b __hcub_z4) (,fev __hcub_p0 __hcub_p1 __hcub_z2b __hcub_z4))
-                       (f64+ (,fev __hcub_p0 __hcub_m1 __hcub_z2b __hcub_z4) (,fev __hcub_m0 __hcub_m1 __hcub_z2b __hcub_z4)))))
-         (def- ,fbox ((__hcub_c0 f64) (__hcub_c1 f64) (__hcub_c2 f64) (__hcub_c3 f64)
-                      (__hcub_h0 f64) (__hcub_h1 f64) (__hcub_h2 f64) (__hcub_h3 f64)) -> (values f64 f64 i64 bool)
-           (let* ((__hcub_s1 (,fev __hcub_c0 __hcub_c1 __hcub_c2 __hcub_c3))
-                  (__hcub_q0 (f64* 0.35856858280031806 __hcub_h0)) (__hcub_e0 (f64* 0.9486832980505138 __hcub_h0))
-                  (__hcub_va2 (f64+ (,fev (f64+ __hcub_c0 __hcub_q0) __hcub_c1 __hcub_c2 __hcub_c3) (,fev (f64- __hcub_c0 __hcub_q0) __hcub_c1 __hcub_c2 __hcub_c3)))
-                  (__hcub_va3 (f64+ (,fev (f64+ __hcub_c0 __hcub_e0) __hcub_c1 __hcub_c2 __hcub_c3) (,fev (f64- __hcub_c0 __hcub_e0) __hcub_c1 __hcub_c2 __hcub_c3)))
-                  (__hcub_q1 (f64* 0.35856858280031806 __hcub_h1)) (__hcub_e1 (f64* 0.9486832980505138 __hcub_h1))
-                  (__hcub_vb2 (f64+ (,fev __hcub_c0 (f64+ __hcub_c1 __hcub_q1) __hcub_c2 __hcub_c3) (,fev __hcub_c0 (f64- __hcub_c1 __hcub_q1) __hcub_c2 __hcub_c3)))
-                  (__hcub_vb3 (f64+ (,fev __hcub_c0 (f64+ __hcub_c1 __hcub_e1) __hcub_c2 __hcub_c3) (,fev __hcub_c0 (f64- __hcub_c1 __hcub_e1) __hcub_c2 __hcub_c3)))
-                  (__hcub_q2 (f64* 0.35856858280031806 __hcub_h2)) (__hcub_e2 (f64* 0.9486832980505138 __hcub_h2))
-                  (__hcub_vg2 (f64+ (,fev __hcub_c0 __hcub_c1 (f64+ __hcub_c2 __hcub_q2) __hcub_c3) (,fev __hcub_c0 __hcub_c1 (f64- __hcub_c2 __hcub_q2) __hcub_c3)))
-                  (__hcub_vg3 (f64+ (,fev __hcub_c0 __hcub_c1 (f64+ __hcub_c2 __hcub_e2) __hcub_c3) (,fev __hcub_c0 __hcub_c1 (f64- __hcub_c2 __hcub_e2) __hcub_c3)))
-                  (__hcub_q3 (f64* 0.35856858280031806 __hcub_h3)) (__hcub_e3 (f64* 0.9486832980505138 __hcub_h3))
-                  (__hcub_vk2 (f64+ (,fev __hcub_c0 __hcub_c1 __hcub_c2 (f64+ __hcub_c3 __hcub_q3)) (,fev __hcub_c0 __hcub_c1 __hcub_c2 (f64- __hcub_c3 __hcub_q3))))
-                  (__hcub_vk3 (f64+ (,fev __hcub_c0 __hcub_c1 __hcub_c2 (f64+ __hcub_c3 __hcub_e3)) (,fev __hcub_c0 __hcub_c1 __hcub_c2 (f64- __hcub_c3 __hcub_e3))))
-                  (__hcub_s2 (f64+ (f64+ __hcub_va2 __hcub_vb2) (f64+ __hcub_vg2 __hcub_vk2)))
-                  (__hcub_s3 (f64+ (f64+ __hcub_va3 __hcub_vb3) (f64+ __hcub_vg3 __hcub_vk3)))
-                  (__hcub_s4 (f64+ (,fs4a __hcub_c0 __hcub_c1 __hcub_c2 __hcub_c3 __hcub_e0 __hcub_e1 __hcub_e2 __hcub_e3)
-                                   (,fs4b __hcub_c0 __hcub_c1 __hcub_c2 __hcub_c3 __hcub_e1 __hcub_e2 __hcub_e3)))
-                  (__hcub_u0 (f64* 0.6882472016116853 __hcub_h0)) (__hcub_u1 (f64* 0.6882472016116853 __hcub_h1))
-                  (__hcub_u2 (f64* 0.6882472016116853 __hcub_h2)) (__hcub_u3 (f64* 0.6882472016116853 __hcub_h3))
-                  (__hcub_m0 (f64- __hcub_c0 __hcub_u0)) (__hcub_p0 (f64+ __hcub_c0 __hcub_u0))
-                  (__hcub_m1 (f64- __hcub_c1 __hcub_u1)) (__hcub_p1 (f64+ __hcub_c1 __hcub_u1))
-                  (__hcub_m2 (f64- __hcub_c2 __hcub_u2)) (__hcub_p2 (f64+ __hcub_c2 __hcub_u2))
-                  (__hcub_s5 (f64+ (,fs5h __hcub_m0 __hcub_p0 __hcub_m1 __hcub_p1 __hcub_m2 __hcub_p2 (f64- __hcub_c3 __hcub_u3))
-                                   (,fs5h __hcub_m0 __hcub_p0 __hcub_m1 __hcub_p1 __hcub_p2 __hcub_m2 (f64+ __hcub_c3 __hcub_u3)))))
-             (if (not (and ,(finx '__hcub_s1) ,(finx '__hcub_s2) ,(finx '__hcub_s3) ,(finx '__hcub_s4) ,(finx '__hcub_s5)))
-               (values 0.0 0.0 -1 nil)
-               ,(pick 0 '__hcub_c0 '__hcub_h0 '__hcub_s1 '__hcub_va2 '__hcub_va3 -1 -1.0 -1.0 '__hcub_ax0 '__hcub_d40 '__hcub_hw0
-                  (pick 1 '__hcub_c1 '__hcub_h1 '__hcub_s1 '__hcub_vb2 '__hcub_vb3 '__hcub_ax0 '__hcub_d40 '__hcub_hw0 '__hcub_ax1 '__hcub_d41 '__hcub_hw1
-                    (pick 2 '__hcub_c2 '__hcub_h2 '__hcub_s1 '__hcub_vg2 '__hcub_vg3 '__hcub_ax1 '__hcub_d41 '__hcub_hw1 '__hcub_ax2 '__hcub_d42 '__hcub_hw2
-                      (pick 3 '__hcub_c3 '__hcub_h3 '__hcub_s1 '__hcub_vk2 '__hcub_vk3 '__hcub_ax2 '__hcub_d42 '__hcub_hw2 '__hcub_ax '__hcub_d43 '__hcub_hw3
-                        `(quad_cubature/quad-gm7-finish-4d __hcub_s1 __hcub_s2 __hcub_s3 __hcub_s4 __hcub_s5 __hcub_h0 __hcub_h1 __hcub_h2 __hcub_h3 __hcub_ax))))))))
-         (def- ,name ((__hcub_a f64-vec) (__hcub_b f64-vec) (__hcub_atol f64) (__hcub_rtol f64)
-                      (__hcub_msub int) (__hcub_lim quad_gk/QuadLimits))
-           -> (result/Result quad_gk/QuadResult str)
-           (quad_cubature/quad-hcubature-4d-box ,fbox __hcub_a __hcub_b __hcub_atol __hcub_rtol __hcub_msub __hcub_lim))))))
+         (def- ,fsw ((__hcub_o !f64-vec) (__hcub_xs &f64-vec) (__hcub_k i64)) -> !f64-vec
+           (if (fx>= __hcub_k ,np) __hcub_o
+             (let (((__hcub_v f64) (let ,sw-bs ,body)))
+               (,fsw (f64-vec-set __hcub_o __hcub_k __hcub_v) __hcub_xs (fx+ __hcub_k 1)))))
+         (def- ,flp ((__hcub_t &f64-vec) (__hcub_w7 &f64-vec) (__hcub_w5 &f64-vec) (__hcub_xs !f64-vec) (__hcub_o !f64-vec) (__hcub_ch !f64-vec) (__hcub_buf !f64-vec) (__hcub_hp !f64-vec)) -> (result/Result quad_gk/QuadResult str)
+           (let* (((__hcub_ch1 !f64-vec) (quad_cubature/quad-hcub-prep! __hcub_ch __hcub_buf __hcub_hp ,d)) (__hcub_top (f64->int (f64-vec-ref __hcub_ch1 14))))
+             (if (fx< __hcub_top 0) (quad_cubature/quad-hcub-finish __hcub_buf __hcub_hp __hcub_ch1 ,d -1)
+               (let* ((__hcub_n (f64->int (f64-vec-ref __hcub_ch1 17))) (__hcub_ncap (f64->int (f64-vec-ref __hcub_ch1 16))) (__hcub_gr (f64> (f64-vec-ref __hcub_ch1 25) 0.5))
+                      ((__hcub_b0 !f64-vec) (if __hcub_gr (quad_cubature/quad-hcub-grow! __hcub_buf (fx* __hcub_n ,st) (fx* __hcub_ncap ,st)) __hcub_buf))
+                      ((__hcub_h0 !f64-vec) (if __hcub_gr (quad_cubature/quad-hcub-grow! __hcub_hp (fxshl __hcub_n 1) (fxshl __hcub_ncap 1)) __hcub_hp))
+                      ((__hcub_xs1 !f64-vec) (quad_cubature/quad-gm-fill! __hcub_xs __hcub_t __hcub_ch1 ,d 0)) ((__hcub_o1 !f64-vec) (,fsw __hcub_o __hcub_xs1 0))
+                      ((__hcub_b1 !f64-vec) (quad_cubature/quad-gm7-eval! __hcub_o1 __hcub_w7 __hcub_w5 __hcub_b0 (fx* __hcub_top ,st) __hcub_ch1 0 ,d))
+                      ((__hcub_xs2 !f64-vec) (quad_cubature/quad-gm-fill! __hcub_xs1 __hcub_t __hcub_ch1 ,d 8)) ((__hcub_o2 !f64-vec) (,fsw __hcub_o1 __hcub_xs2 0))
+                      ((__hcub_b2 !f64-vec) (quad_cubature/quad-gm7-eval! __hcub_o2 __hcub_w7 __hcub_w5 __hcub_b1 (fx* __hcub_n ,st) __hcub_ch1 8 ,d))
+                      ((__hcub_h1 !f64-vec) (quad_cubature/quad-hcub-step! __hcub_h0 __hcub_b2 __hcub_ch1 ,d))
+                      ((__hcub_ch2 !f64-vec) (quad_cubature/quad-hcub-upd! __hcub_ch1 __hcub_b2 __hcub_h1 ,d)) (__hcub_dc (f64->int (f64-vec-ref __hcub_ch2 25))))
+                 (if (fx> __hcub_dc 0) (quad_cubature/quad-hcub-finish __hcub_b2 __hcub_h1 __hcub_ch2 ,d __hcub_dc) (,flp __hcub_t __hcub_w7 __hcub_w5 __hcub_xs2 __hcub_o2 __hcub_ch2 __hcub_b2 __hcub_h1))))))
+         (def- ,name ((__hcub_a f64-vec) (__hcub_b f64-vec) (__hcub_atol f64) (__hcub_rtol f64) (__hcub_msub int) (__hcub_lim quad_gk/QuadLimits)) -> (result/Result quad_gk/QuadResult str)
+           (let* (((__hcub_ch !f64-vec) (quad_cubature/quad-hcub-init! (f64-vec-make 26 0.0) ,d __hcub_a __hcub_b __hcub_atol __hcub_rtol __hcub_msub __hcub_lim))
+                  (__hcub_ic (f64->int (f64-vec-ref __hcub_ch 25))))
+             (if (fx> __hcub_ic 0) (quad_cubature/quad-hcub-finish __hcub_a __hcub_a __hcub_ch ,d __hcub_ic)
+               (let* ((__hcub_tb (quad_cubature/quad-gm-tbl ,d)) (__hcub_t (at __hcub_tb 0)) (__hcub_w7 (at __hcub_tb 1)) (__hcub_w5 (at __hcub_tb 2))
+                      (__hcub_bcap (f64->int (f64-vec-ref __hcub_ch 16))) ((__hcub_xs !f64-vec) (quad_cubature/quad-gm-fill! (f64-vec-make ,xsz 0.0) __hcub_t __hcub_ch ,d 0))
+                      ((__hcub_o0 !f64-vec) (,fsw (f64-vec-make ,osz 0.0) __hcub_xs 0))
+                      ((__hcub_b1 !f64-vec) (quad_cubature/quad-gm7-eval! __hcub_o0 __hcub_w7 __hcub_w5 (f64-vec-make (fx* __hcub_bcap ,st) 0.0) 0 __hcub_ch 0 ,d))
+                      ((__hcub_ch2 !f64-vec) (quad_cubature/quad-hcub-boot! __hcub_ch __hcub_b1 ,d))
+                      (__hcub_bc (f64->int (f64-vec-ref __hcub_ch2 25))) (__hcub_e0 (f64-vec-ref __hcub_ch2 24)))
+                 (if (fx> __hcub_bc 0) (quad_cubature/quad-hcub-finish __hcub_b1 __hcub_ch2 __hcub_ch2 ,d __hcub_bc)
+                   (,flp __hcub_t __hcub_w7 __hcub_w5 __hcub_xs __hcub_o0 __hcub_ch2 __hcub_b1 (quad_cubature/quad-hcub-hp0 __hcub_bcap __hcub_e0))))))))))
+
+  ;; Generates a 512-bit ZMM zero-alloc compile-time specialized 3D Genz-Malik HCubature solver over unboxed (x0, x1, x2).
+  (defmacro define-hcubature-3d (name vars body) `(define-hcubature-zmm 3 ,name ,vars ,body))
+
+  ;; Generates a 512-bit ZMM zero-alloc compile-time specialized 4D Genz-Malik HCubature solver over unboxed (x0..x3).
+  (defmacro define-hcubature-4d (name vars body) `(define-hcubature-zmm 4 ,name ,vars ,body)))
