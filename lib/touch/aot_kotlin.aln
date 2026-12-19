@@ -673,7 +673,7 @@
           (split-units (cdr xs) fidx app-name rt has-loop nid hlps (cons (list l) acc))))))
   ;; Emit one internal outlined chunk helper method for a bounded group of frame-mode lines.
   (def- emit-chunk-helper ((fidx i64) (cid i64) (rt str) (glines (list str))) -> str
-    (let ((hdr (cat "  @Suppress(\"UNREACHABLE_CODE\")\n"
+    (let ((hdr (cat "  @kotlin.Suppress(\"UNREACHABLE_CODE\")\n"
                     "  internal fun fn_" (str fidx) "_c" (str cid) "(ctx: " rt ".ExecCtx, "
                     "f: Array<" rt ".AlienVal>, av: Array<Array<" rt ".AlienVal>?>, "
                     "lv: LongArray, iv: IntArray, cont: BooleanArray): " rt ".AlienVal? {")))
@@ -735,7 +735,7 @@
                 (raw-pns (raw-param-names 0 pcnt nil))
                 (pdecl (fn-sig-params raw-pns rt nil (list (cat "ctx: " rt ".ExecCtx"))))
                 (fsize (fx+ pcnt (ktst-next-slot st2))) (lsize (if (fx> (ktst-next-lbl st2) 0) (ktst-next-lbl st2) 1))
-                (hdr (list "  @Suppress(\"UNREACHABLE_CODE\")"
+                (hdr (list "  @kotlin.Suppress(\"UNREACHABLE_CODE\")"
                            (cat "  internal fun fn_" (str fidx) "(" pdecl "): " rt ".AlienVal {") "    ctx.enterFn()"
                            "    try {"
                            (cat "      val f = Array<" rt ".AlienVal>(" (str fsize) ") { " rt ".AlienVal.NilVal }")))
@@ -1003,7 +1003,7 @@
                            (getters (list str)) (setters (list str))) -> (pair str str)
     (if (null fs) (cons (bytes-concat (reverse getters)) (bytes-concat (reverse setters)))
       (let* ((fnm (car (car fs))) (ty (kt-type-name (cdr (car fs)) app-name tnames))
-             (g (cat "    @Suppress(\"UNCHECKED_CAST\") public val " fnm ": " ty " get() = _alienRawFields[" (str i) "] as " ty "\n"))
+             (g (cat "    @kotlin.Suppress(\"UNCHECKED_CAST\") public val " fnm ": " ty " get() = _alienRawFields[" (str i) "] as " ty "\n"))
              (s (cat "      public fun set_" fnm "(v: " ty "): Builder { _alienBuf[" (str i) "] = v; _alienSetFlags[" (str i) "] = true; return this }\n")))
         (emit-wide-members (cdr fs) (fx+ i 1) app-name tnames (cons g getters) (cons s setters)))))
   ;; Emit one struct or ADT variant class (data object, data class, or wide backing-array class).
@@ -1088,9 +1088,9 @@
                            (cons d decls) (cons f-arm froms) (cons t-arm tos)))))
   ;; Emit one ADT MirTypeDef as a Kotlin sealed interface plus codecs.
   (def- emit-kt-adt-def ((td fe/MirTypeDef) (tname str) (app-name str) (tnames (map i64 str))
-                         (kt-kw nc/NamePool)) -> str
+                         (kt-kw nc/NamePool) (ctor-kw nc/NamePool)) -> str
     (let* ((rt (cat app-name "Runtime")) (tidx (fe/mirtypedef-type-idx td))
-           (used0 (nc/namepool-add (list tname "Companion" "Builder") kt-kw))
+           (used0 (nc/namepool-add (list tname "Companion" "Builder") ctor-kw))
            (parts (emit-kt-adt-ctors (fe/mirtypedef-ctors td) tidx tname app-name tnames kt-kw used0 nil nil nil)))
       (cat "  public sealed interface " tname " {\n" (car parts) "  }\n"
            "  public fun fromAlienVal_" tname "(v: " rt ".AlienVal): " tname " {\n"
@@ -1102,12 +1102,12 @@
            (cdr (cdr parts)) "  }\n\n")))
   ;; Emit all MirTypeDefs inside <AppName>Models in O(T + F + C).
   (def- emit-all-typedefs ((ts (list fe/MirTypeDef)) (app-name str) (tnames (map i64 str))
-                           (kt-kw nc/NamePool) (acc (list str))) -> str
+                           (kt-kw nc/NamePool) (ctor-kw nc/NamePool) (acc (list str))) -> str
     (if (null ts) (bytes-concat (reverse acc))
       (let* ((td (car ts)) (tn (lookup-tname tnames (fe/mirtypedef-type-idx td)))
-             (code (if (fe/mirtypedef-is-adt td) (emit-kt-adt-def td tn app-name tnames kt-kw)
+             (code (if (fe/mirtypedef-is-adt td) (emit-kt-adt-def td tn app-name tnames kt-kw ctor-kw)
                      (emit-kt-struct-def td tn app-name tnames kt-kw))))
-        (emit-all-typedefs (cdr ts) app-name tnames kt-kw (cons code acc)))))
+        (emit-all-typedefs (cdr ts) app-name tnames kt-kw ctor-kw (cons code acc)))))
   ;; Emit <AppName>Models.kt with <AppName>Utf8String, <AppName>List, domain types, and root state codecs.
   (def- emit-kt-models ((m fe/MirMod) (app-name str) (pkg str)) -> KotlinFile
     (let* ((rt (cat app-name "Runtime"))
@@ -1115,13 +1115,14 @@
                            (cat app-name "Kernel") (cat app-name "StateHolder")
                            (cat app-name "ViewModel") (cat app-name "Utf8String")
                            (cat app-name "List") (cat app-name "ParityMain")
-                           "Unit" "Boolean" "Long" "Pair" "List" "Any" "Builder" "Companion"
+                           "Unit" "Boolean" "Long" "Pair" "List" "Any" "Builder" "Companion" "Suppress"
                            "BooleanArray" "IntArray" "LongArray" "IllegalStateException"
                            "ArrayList" "AbstractList" "Charsets"
                            "AlienVal" "AlienTrap" "ExecCtx" "AmLayoutStyle" "AlienVNode"))
            (kt-kw (nc/reserved-name-pool nil nil))
-           (tnames (alloc-type-names (fe/mirmod-types m) (nc/namepool-add reserved kt-kw) (map)))
-           (defs (emit-all-typedefs (fe/mirmod-types m) app-name tnames kt-kw nil)) (st-ty (fe/mirmod-state-type m))
+           (model-kw (nc/namepool-add reserved kt-kw))
+           (tnames (alloc-type-names (fe/mirmod-types m) model-kw (map)))
+           (defs (emit-all-typedefs (fe/mirmod-types m) app-name tnames kt-kw model-kw nil)) (st-ty (fe/mirmod-state-type m))
            (st-kt (kt-type-name st-ty app-name tnames)) (st-from (kt-from-val-expr st-ty "v" app-name tnames))
            (st-to (kt-to-val-expr st-ty "v" app-name tnames))
            (src
