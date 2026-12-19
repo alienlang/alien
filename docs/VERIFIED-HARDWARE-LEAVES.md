@@ -83,89 +83,89 @@ It provides reusable conditional refinement and dispatch laws that future and re
 ### Cryptography (`pillar = crypto`, 6 families)
 
 - **`crypto-aead-gcm-siv`** (bit-exact):
-  - **Ref:** `lib/crypto_aes_ct.aln`, `lib/crypto_safe.aln`, `src/xa_air_rt_w1_data_aead.aln`, `src/xa_air_rt_w1_data_siv.aln`
-  - **Fast:** `src/xa_comp_aead_x64.aln`, `src/xa_comp_aead_simd_x64.aln`, `src/xa_comp_aead_a64.aln`
+  - **Ref:** [`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln), [`lib/crypto_safe.aln`](../lib/crypto_safe.aln), [`src/xa_air_rt_w1_data_aead.aln`](../src/xa_air_rt_w1_data_aead.aln), [`src/xa_air_rt_w1_data_siv.aln`](../src/xa_air_rt_w1_data_siv.aln)
+  - **Fast:** [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`src/xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln), [`src/xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln)
   - **Probe / Switch:** `rt_aead_hw_probe` (`ALIEN_NO_HW_AEAD={unset,3,2,1}`)
   - **Domain Lean Proofs:** `AesCtExtractedProof.lean`, `ChaChaGhashExtractedProof.lean`, `Poly1305ExtractedProof.lean` (kernel-checked by `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/hw_aead_v2_test.aln` (`--call main` 222 checks covering NIST GCM, RFC 8452 AES-GCM-SIV, RFC 8439 ChaCha20-Poly1305, AES modes, AAD tamper rejection, OpenSSL 3.5.9 pinned sweep, and CPU-flag-pinned live `MBPS` HW-vs-portable throughput separation on `hw-auto` vs `=1`, failing closed if the host advertises AES/CLMUL without HW separation or reporting `[SKIP]` if absent; plus `--call digests-quick` 328 lengths and `--call aes-modes` bit-exact across all 4 tiers)
+  - **Live Harness Check:** [`tests/crypto/hw_aead_v2_test.aln`](../tests/crypto/hw_aead_v2_test.aln) (`--call main` 222 checks covering NIST GCM, RFC 8452 AES-GCM-SIV, RFC 8439 ChaCha20-Poly1305, AES modes, AAD tamper rejection, OpenSSL 3.5.9 pinned sweep, and CPU-flag-pinned live `MBPS` HW-vs-portable throughput separation on `hw-auto` vs `=1`, failing closed if the host advertises AES/CLMUL without HW separation or reporting `[SKIP]` if absent; plus `--call digests-quick` 328 lengths and `--call aes-modes` bit-exact across all 4 tiers)
 - **`crypto-cbc-stream`** (bit-exact):
-  - **Ref:** `lib/crypto_stream.aln`, `lib/crypto_aes_ct.aln`, `src/xa_air_rt_w1_data_sha1.aln`
-  - **Fast:** `src/xa_be_x64.aln`, `src/xa_comp_aead_a64.aln`
+  - **Ref:** [`lib/crypto_stream.aln`](../lib/crypto_stream.aln), `lib/crypto_aes_ct.aln`, [`src/xa_air_rt_w1_data_sha1.aln`](../src/xa_air_rt_w1_data_sha1.aln)
+  - **Fast:** [`src/xa_be_x64.aln`](../src/xa_be_x64.aln), `src/xa_comp_aead_a64.aln`
   - **Probe / Switch:** `rt_aead_hw_probe` (`ALIEN_NO_HW_AEAD={unset,1}`)
   - **Domain Lean Proofs:** `AesCtExtractedProof.lean` (via `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/crypto_stream_test.aln` (`hw-auto` == `ALIEN_NO_HW_AEAD=1`, `ALL_TESTS_PASSED`)
+  - **Live Harness Check:** [`tests/crypto/crypto_stream_test.aln`](../tests/crypto/crypto_stream_test.aln) (`hw-auto` == `ALIEN_NO_HW_AEAD=1`, `ALL_TESTS_PASSED`)
 - **`crypto-sha256`** (bit-exact):
-  - **Ref:** `lib/crypto.aln`, `src/xa_air_rt_w1_data_hmac.aln`
-  - **Fast:** `src/xa_air_rt_pal.aln`, `src/xa_be_a64_prog_a.aln`
+  - **Ref:** [`lib/crypto.aln`](../lib/crypto.aln), [`src/xa_air_rt_w1_data_hmac.aln`](../src/xa_air_rt_w1_data_hmac.aln)
+  - **Fast:** [`src/xa_air_rt_pal.aln`](../src/xa_air_rt_pal.aln), [`src/xa_be_a64_prog_a.aln`](../src/xa_be_a64_prog_a.aln)
   - **Probe / Switch:** `rt_d_pal_no_sha_ni` (`ALIEN_NO_SHA_NI={unset,1}`)
   - **Domain Lean Proofs:** None yet (covered by live HW-vs-portable parity, OpenSSL differential testing, and MIR `--ct-leaf`/`--ct-rt` under `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/sha256_hw_parity_test.aln` (`hw-auto` == `ALIEN_NO_SHA_NI=1`, 518 lengths + FIPS 180-4 KATs)
+  - **Live Harness Check:** [`tests/crypto/sha256_hw_parity_test.aln`](../tests/crypto/sha256_hw_parity_test.aln) (`hw-auto` == `ALIEN_NO_SHA_NI=1`, 518 lengths + FIPS 180-4 KATs)
 - **`crypto-sha512`** (bit-exact):
   - **Ref:** `lib/crypto.aln`, `src/xa_air_rt_w1_data_aead.aln`
   - **Fast:** `src/xa_comp_aead_x64.aln`, `src/xa_comp_aead_a64.aln`
   - **Probe / Switch:** `rt_sha512_hw_probe` (`ALIEN_NO_HW_SHA={unset,2,1}`)
   - **Domain Lean Proofs:** None yet (covered by live 3-tier parity, OpenSSL differential testing, and MIR `--ct-leaf`/`--ct-check` under `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/sha512_hw_parity_test.aln` (`hw-auto` == `=2` BMI2 == `=1` portable, 4,101 lengths)
+  - **Live Harness Check:** [`tests/crypto/sha512_hw_parity_test.aln`](../tests/crypto/sha512_hw_parity_test.aln) (`hw-auto` == `=2` BMI2 == `=1` portable, 4,101 lengths)
 - **`crypto-ecc-25519-p256`** (bit-exact):
-  - **Ref:** `lib/crypto_field25519.aln`, `lib/crypto_scalar25519.aln`, `lib/crypto_p256.aln`, `lib/crypto_xeddsa.aln`
+  - **Ref:** [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln)
   - **Fast:** `src/xa_comp_aead_x64.aln`, `src/xa_air_rt_w1_data_aead.aln`
   - **Probe / Switch:** `rt_ecc_hw_probe` (`ALIEN_NO_HW_ECC={unset,1}`)
   - **Domain Lean Proofs:** `Field25519ExtractedProof.lean`, `Scalar25519ExtractedProof.lean`, `P256ExtractedProof.lean` (via `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/p256_fast_test.aln` (`hw-auto` == `ALIEN_NO_HW_ECC=1`, `ALL_TESTS_PASSED`)
+  - **Live Harness Check:** [`tests/crypto/p256_fast_test.aln`](../tests/crypto/p256_fast_test.aln) (`hw-auto` == `ALIEN_NO_HW_ECC=1`, `ALL_TESTS_PASSED`)
 - **`crypto-pqc-ntt-keccak`** (bit-exact):
-  - **Ref:** `lib/crypto_sha3.aln`, `lib/crypto_mlkem_ntt.aln`, `lib/crypto_mldsa_ntt.aln`
+  - **Ref:** [`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln), [`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln), [`lib/crypto_mldsa_ntt.aln`](../lib/crypto_mldsa_ntt.aln)
   - **Fast:** `src/xa_comp_aead_x64.aln`, `src/xa_comp_aead_a64.aln`
   - **Probe / Switch:** `rt_pqc_hw_probe` (`ALIEN_NO_HW_PQC={unset,2,1}`)
   - **Domain Lean Proofs:** `MlKemNttExtractedProof.lean`, `MlDsaNttExtractedProof.lean` (via `make verify-crypto`)
-  - **Live Harness Check:** `tests/crypto/pqc_simd_parity_test.aln` (`hw-auto` == `=2` AVX2 == `=1` portable)
+  - **Live Harness Check:** [`tests/crypto/pqc_simd_parity_test.aln`](../tests/crypto/pqc_simd_parity_test.aln) (`hw-auto` == `=2` AVX2 == `=1` portable)
 
 ### Real-Time Audio DSP (`pillar = audio_rt`, 1 family)
 
 - **`audio-rt-dsp`** (bit-exact 0-ULP):
-  - **Ref:** `lib/audio_rt/eval.aln`, `lib/audio_rt/sched.aln`, `lib/audio_rt/f32_exact.aln`
-  - **Fast:** `lib/audio_rt/emit_x64.aln`, `lib/audio_rt/emit_a64.aln`, `lib/audio_rt/emit_wasm.aln`, `lib/audio_rt/emit_c11.aln`, `ext/audio_rt/adsp_oracle_x64.h`, `ext/audio_rt/adsp_fp_a64.h`
+  - **Ref:** [`lib/audio_rt/eval.aln`](../lib/audio_rt/eval.aln), [`lib/audio_rt/sched.aln`](../lib/audio_rt/sched.aln), [`lib/audio_rt/f32_exact.aln`](../lib/audio_rt/f32_exact.aln)
+  - **Fast:** [`lib/audio_rt/emit_x64.aln`](../lib/audio_rt/emit_x64.aln), [`lib/audio_rt/emit_a64.aln`](../lib/audio_rt/emit_a64.aln), [`lib/audio_rt/emit_wasm.aln`](../lib/audio_rt/emit_wasm.aln), [`lib/audio_rt/emit_c11.aln`](../lib/audio_rt/emit_c11.aln), [`ext/audio_rt/adsp_oracle_x64.h`](../ext/audio_rt/adsp_oracle_x64.h), [`ext/audio_rt/adsp_fp_a64.h`](../ext/audio_rt/adsp_fp_a64.h)
   - **Probe / Switch:** `adsp_x64_has_usable_avx2_fma` (live AVX2/FMA dispatch + SSE2 fallback wrapper)
   - **Domain Lean Proofs:** `AdspCertificates.lean`, `AdspPhase2.lean`, `AdspPhase3.lean` (via `make verify-audio-rt`)
-  - **Live Harness Check:** `tests/audio_rt/x64_oracle_test.aln` with failure-first, CPU-flag-gated classification across stdout and stderr (checking exit code `0`, trailing `"0"` return code, zero `FAIL`, failing closed if an `AVX`+`AVX2`+`FMA`+`XSAVE` host reports `lacks AVX2/FMA`, and requiring a single line starting with exact `TIMING_W1_BIQUAD8_128FR:` carrying exact single-occurrence whitespace-delimited `direct_x64=<pos>ns` and `c11_avx2=<pos>ns` values)
+  - **Live Harness Check:** [`tests/audio_rt/x64_oracle_test.aln`](../tests/audio_rt/x64_oracle_test.aln) with failure-first, CPU-flag-gated classification across stdout and stderr (checking exit code `0`, trailing `"0"` return code, zero `FAIL`, failing closed if an `AVX`+`AVX2`+`FMA`+`XSAVE` host reports `lacks AVX2/FMA`, and requiring a single line starting with exact `TIMING_W1_BIQUAD8_128FR:` carrying exact single-occurrence whitespace-delimited `direct_x64=<pos>ns` and `c11_avx2=<pos>ns` values)
 
 ### Mobile Media & Codecs (`pillar = media_mobile`, 2 families)
 
 - **`media-simd-r4`** (bit-exact):
-  - **Ref:** `lib/media_row.aln`, `lib/media_yuv.aln`, `src/xa_air_rt_w1_fd.aln`
-  - **Fast:** `src/xa_be_x64_leaf.aln`, `src/xa_be_a64_prog_b.aln`, `ext/media_mobile/core/amm_core.c`
+  - **Ref:** [`lib/media_row.aln`](../lib/media_row.aln), [`lib/media_yuv.aln`](../lib/media_yuv.aln), [`src/xa_air_rt_w1_fd.aln`](../src/xa_air_rt_w1_fd.aln)
+  - **Fast:** [`src/xa_be_x64_leaf.aln`](../src/xa_be_x64_leaf.aln), [`src/xa_be_a64_prog_b.aln`](../src/xa_be_a64_prog_b.aln), [`ext/media_mobile/core/amm_core.c`](../ext/media_mobile/core/amm_core.c)
   - **Probe / Switch:** `rt_media_hw_probe` (`ALIEN_NO_HW_MEDIA={unset,3,2,1}`)
-  - **Domain Lean Proofs:** `bench/verify/media/MediaProofs.lean` (via `make verify-media`)
-  - **Live Harness Check:** `tests/media/r4_simd_test.aln` bit-exact across all 4 tiers (`hw-auto`, `=3`, `=2`, `=1`)
+  - **Domain Lean Proofs:** [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) (via `make verify-media`)
+  - **Live Harness Check:** [`tests/media/r4_simd_test.aln`](../tests/media/r4_simd_test.aln) bit-exact across all 4 tiers (`hw-auto`, `=3`, `=2`, `=1`)
 - **`media-simd-r5`** (bit-exact):
-  - **Ref:** `lib/media_decode_core.aln`, `lib/media_filter.aln`, `src/xa_air_rt_w1_fd.aln`
+  - **Ref:** [`lib/media_decode_core.aln`](../lib/media_decode_core.aln), [`lib/media_filter.aln`](../lib/media_filter.aln), `src/xa_air_rt_w1_fd.aln`
   - **Fast:** `src/xa_be_x64_leaf.aln`, `src/xa_be_a64_prog_b.aln`, `ext/media_mobile/core/amm_core.c`
   - **Probe / Switch:** `rt_media_hw_probe` (`ALIEN_NO_HW_MEDIA={unset,3,2,1}`)
   - **Domain Lean Proofs:** `bench/verify/media/MediaProofs.lean` (via `make verify-media`)
-  - **Live Harness Check:** `tests/media/r5_simd_test.aln` verifying per-leaf CPU-flag-pinned live dispatch across ALL 4 tiers (`hw-auto`, `ALIEN_NO_HW_MEDIA=3`, `=2`, and `=1`) matching `rt_media_hw_probe` (on x86-64 AVX2: `hw-auto` and `=3` report 4/4 `hw=1`, `=2` reports SSSE3 2/4 `hw=1` + 2/4 `hw=0`, and `=1` reports 4/4 `hw=0`; on x86-64 SSSE3-only: `hw-auto`/`=3`/`=2` report SSSE3 and `=1` reports portable; on AArch64 ASIMD/NEON: `hw-auto`/`=3`/`=2` report 4/4 `hw=1` and `=1` reports portable; on SSE2-only/non-SIMD hosts: all 4 legs must report portable `hw=0` and identical digests before emitting `[SKIP]`) with byte-identical `MEDIA_R5_SIMD_OK <sha256>` across all 4 tiers
+  - **Live Harness Check:** [`tests/media/r5_simd_test.aln`](../tests/media/r5_simd_test.aln) verifying per-leaf CPU-flag-pinned live dispatch across ALL 4 tiers (`hw-auto`, `ALIEN_NO_HW_MEDIA=3`, `=2`, and `=1`) matching `rt_media_hw_probe` (on x86-64 AVX2: `hw-auto` and `=3` report 4/4 `hw=1`, `=2` reports SSSE3 2/4 `hw=1` + 2/4 `hw=0`, and `=1` reports 4/4 `hw=0`; on x86-64 SSSE3-only: `hw-auto`/`=3`/`=2` report SSSE3 and `=1` reports portable; on AArch64 ASIMD/NEON: `hw-auto`/`=3`/`=2` report 4/4 `hw=1` and `=1` reports portable; on SSE2-only/non-SIMD hosts: all 4 legs must report portable `hw=0` and identical digests before emitting `[SKIP]`) with byte-identical `MEDIA_R5_SIMD_OK <sha256>` across all 4 tiers
 
 ### Machine Learning (`pillar = ml`, 2 families)
 
 - **`ml-mobile-cpu-tiers`** (bit-exact 0-ULP):
-  - **Ref:** `lib/ml_mobile/ref_numerics.aln`, `lib/ml_mobile/ref_layout.aln`, `lib/ml_mobile/ref_speech.aln`
-  - **Fast:** `ext/ml_mobile/ampk_tiers.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm}.c`
+  - **Ref:** [`lib/ml_mobile/ref_numerics.aln`](../lib/ml_mobile/ref_numerics.aln), [`lib/ml_mobile/ref_layout.aln`](../lib/ml_mobile/ref_layout.aln), [`lib/ml_mobile/ref_speech.aln`](../lib/ml_mobile/ref_speech.aln)
+  - **Fast:** [`ext/ml_mobile/ampk_tiers.c`](../ext/ml_mobile/ampk_tiers.c), `ampk_tier_{scalar,neon,dotprod,i8mm,wasm}.c`
   - **Probe / Switch:** `ampk_find_tier`
   - **Domain Lean Proofs:** `MlMobileQuantProofs.lean`, `MlMobileLayoutProofs.lean`, `MlMobilePlanProofs.lean` (via `make verify-ml-mobile`)
   - **Live Harness Check:** `tests/ml_mobile/test_w7_kernels.aln --fast <private-tmp>` (0-ULP scalar == x86-64 clang/gcc, AArch64 NEON/DotProd under `qemu-aarch64`, and Wasm SIMD128 under Node/Bun inside an isolated auto-cleaned scratch directory; preserves and prints `[SKIP]` lines if optional emulators are absent)
 - **`ml-cpu-fused-quant`** (bit-exact tensors across CPU tiers + bounded quantized logit tolerance vs FP32):
-  - **Ref:** `lib/ml/ops.aln`, `lib/ml/autograd.aln`, `lib/ml/optim.aln`, `lib/ml/quant.aln`
-  - **Fast:** `ext/ml/rt_cpu_fused_ops.h`, `ext/ml/rt_qdecode.h`, `ext/ml/rt_qdecode_loop.h`, `ext/ml/rt_metal_ops.m`
+  - **Ref:** [`lib/ml/ops.aln`](../lib/ml/ops.aln), [`lib/ml/autograd.aln`](../lib/ml/autograd.aln), [`lib/ml/optim.aln`](../lib/ml/optim.aln), [`lib/ml/quant.aln`](../lib/ml/quant.aln)
+  - **Fast:** [`ext/ml/rt_cpu_fused_ops.h`](../ext/ml/rt_cpu_fused_ops.h), [`ext/ml/rt_qdecode.h`](../ext/ml/rt_qdecode.h), [`ext/ml/rt_qdecode_loop.h`](../ext/ml/rt_qdecode_loop.h), `ext/ml/rt_metal_ops.m`
   - **Probe / Switch:** `rt_qd_tier` (`ALIEN_ML_QGEMM_IMPL={avx512,avx2,scalar}`)
-  - **Domain Lean Proofs:** `bench/verify/ml/QuantBoundProofs.lean` (via `make verify-ml`)
-  - **Live Harness Check:** Always validates daemon source-and-ISA SHA-256 freshness via `rt/rt-build-daemon` (rebuilding automatically whenever any `ext/ml/*.c|*.h|*.m` changes, or emitting `[SKIP]` if no C11 compiler is installed), then runs `tests/ml/m14_qdecode_ggml_test.aln` with an explicit `--rt-bin <path>` (with `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, and `ALIEN_ML_RT_LIBRARY` all stripped) verifying bit-identical QGEMM and decode `PAGED_ATTN` tensors across `best`, `ALIEN_ML_QGEMM_IMPL=avx2`, `ALIEN_ML_QGEMM_IMPL=scalar`, and `1/3/4/8` threads, bounded Q8/Q4 GGUF logit deltas vs FP32, and malformed-request rejection; paired with both `nm` compiled-kernel inspection on that exact `alien-ml-rt` binary (`rt_qd_panel_avx2`, `rt_qd_gemv2_vnni_ex`, `rt_qd_panel_scalar`, reporting `[SKIP]` if `nm` is absent) and a live Q8_0 QGEMM probe verifying live daemon `INFO` (`cpu_fused=1`, `cpu_avx512=1`), bit-identical QGEMM SHA-256 digests, and real VNNI / AVX2 / scalar timing separation fail-closed on SIMD hosts
+  - **Domain Lean Proofs:** [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (via `make verify-ml`)
+  - **Live Harness Check:** Always validates daemon source-and-ISA SHA-256 freshness via `rt/rt-build-daemon` (rebuilding automatically whenever any `ext/ml/*.c|*.h|*.m` changes, or emitting `[SKIP]` if no C11 compiler is installed), then runs [`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln) with an explicit `--rt-bin <path>` (with `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, and `ALIEN_ML_RT_LIBRARY` all stripped) verifying bit-identical QGEMM and decode `PAGED_ATTN` tensors across `best`, `ALIEN_ML_QGEMM_IMPL=avx2`, `ALIEN_ML_QGEMM_IMPL=scalar`, and `1/3/4/8` threads, bounded Q8/Q4 GGUF logit deltas vs FP32, and malformed-request rejection; paired with both `nm` compiled-kernel inspection on that exact `alien-ml-rt` binary (`rt_qd_panel_avx2`, `rt_qd_gemv2_vnni_ex`, `rt_qd_panel_scalar`, reporting `[SKIP]` if `nm` is absent) and a live Q8_0 QGEMM probe verifying live daemon `INFO` (`cpu_fused=1`, `cpu_avx512=1`), bit-identical QGEMM SHA-256 digests, and real VNNI / AVX2 / scalar timing separation fail-closed on SIMD hosts
 
 ### Typed Alien-S Runtime Leaves (`pillar = alien_s`, 1 family)
 
 - **`alien-s-rt-bytes`** (bit-exact):
-  - **Ref:** `src/xa_air_rt_w1_data_hamt_a.aln`, `src/xa_air_rt_w1_data_pvec.aln`, `src/xa_air_rt_w1_num.aln`
+  - **Ref:** [`src/xa_air_rt_w1_data_hamt_a.aln`](../src/xa_air_rt_w1_data_hamt_a.aln), [`src/xa_air_rt_w1_data_pvec.aln`](../src/xa_air_rt_w1_data_pvec.aln), [`src/xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)
   - **Fast:** `src/xa_air_rt_w1_data_hamt_a.aln`, `src/xa_air_rt_pal.aln`
   - **Probe / Switch:** `rt_d_pal_no_avx2` (`ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`)
   - **Domain Lean Proofs:** `ExtractedRuntimeLeaves.lean`, `RuntimeLeavesProofs.lean`, `DualBodyLeafContract.lean` (kernel-checked with byte-exact `--check` freshness by `make verify-alien-s-extract`)
-  - **Live Harness Check:** `tests/alien_s_data_diff.aln` plus an inline cross-target probe directly exercising `rt_w1d_eq_bytes_raw` across ALL 131 lengths `0..130` (via distinct-backing `(equal (list sa) (list sb))` entering `rt_w1d_eq_rec`), public `map-get-or` + `slice-eq`, `rt_w1d_cmp_bytes` across all `0..130` lengths + high-byte `0x80 < 0xff` (via `map-keys`), `rt_w1n_scan_dec_exp` across 7 individually verified `f64` strings (4 exact IEEE-754 rational ties at `+15`, `-308`, `+0`, `+308` plus 3 near-midpoint cases), `u8-vec-find` (`rt_w1d_find_byte_words`), and multi-byte `string-find`, verifying byte-identical output across x86-64 AVX2, x86-64 SSE2 (isolated `ALIEN_NO_AVX2=1`, full `ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`, and isolated `ALIEN_FORCE_NO_FMA3=1`), AArch64 under `qemu-aarch64` (NEON `rt_w1d_cmp_bytes` + portable `rt_w1d_eq_bytes_raw`/`rt_w1n_scan_dec_exp`), and Wasm32 `--wasm-no-simd` under `node` (portable `rt_w1d_eq_bytes_raw`, `rt_w1d_cmp_bytes`, `rt_w1n_scan_dec_exp`, and `rt_w1d_find_byte_words` with zero SIMD ops); additionally verifies live x86-64 AVX+AVX2+FMA+XSAVE capability (`avx`, `avx2`, `fma`, `xsave` matching `m4b_detect_cpu_features`) and live `gdb` dispatch divergence proving `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and `rt_w1x_eq_bytes_avx_val` (`> 0` hits) while isolated `ALIEN_NO_AVX2=1` (never bundled with `ALIEN_NO_AVX512=1` or `ALIEN_NO_SSE42=1`) and isolated `ALIEN_FORCE_NO_FMA3=1` each record `0` hits (failing closed if `auto` matches forced-off on an AVX+AVX2+FMA+XSAVE host or if either isolated switch enters AVX2, and skipping cleanly if AVX+AVX2+FMA+XSAVE or `gdb` is absent), plus native sandboxed `--jit-aln --run test-u8-vec-find-sandbox-fuel` directly entering Lean-extracted `rt_w1d_find_byte_raw` (sandbox mode 2). AArch64 and Wasm32 legs run independently when available and record `[SKIP]` if `qemu-aarch64` or `node` is absent
+  - **Live Harness Check:** [`tests/alien_s_data_diff.aln`](../tests/alien_s_data_diff.aln) plus an inline cross-target probe directly exercising `rt_w1d_eq_bytes_raw` across ALL 131 lengths `0..130` (via distinct-backing `(equal (list sa) (list sb))` entering `rt_w1d_eq_rec`), public `map-get-or` + `slice-eq`, `rt_w1d_cmp_bytes` across all `0..130` lengths + high-byte `0x80 < 0xff` (via `map-keys`), `rt_w1n_scan_dec_exp` across 7 individually verified `f64` strings (4 exact IEEE-754 rational ties at `+15`, `-308`, `+0`, `+308` plus 3 near-midpoint cases), `u8-vec-find` (`rt_w1d_find_byte_words`), and multi-byte `string-find`, verifying byte-identical output across x86-64 AVX2, x86-64 SSE2 (isolated `ALIEN_NO_AVX2=1`, full `ALIEN_NO_AVX2=1 ALIEN_NO_SSE42=1 ALIEN_NO_AVX512=1`, and isolated `ALIEN_FORCE_NO_FMA3=1`), AArch64 under `qemu-aarch64` (NEON `rt_w1d_cmp_bytes` + portable `rt_w1d_eq_bytes_raw`/`rt_w1n_scan_dec_exp`), and Wasm32 `--wasm-no-simd` under `node` (portable `rt_w1d_eq_bytes_raw`, `rt_w1d_cmp_bytes`, `rt_w1n_scan_dec_exp`, and `rt_w1d_find_byte_words` with zero SIMD ops); additionally verifies live x86-64 AVX+AVX2+FMA+XSAVE capability (`avx`, `avx2`, `fma`, `xsave` matching `m4b_detect_cpu_features`) and live `gdb` dispatch divergence proving `auto` enters BOTH `rt_w1x_cmp_bytes_avx` and `rt_w1x_eq_bytes_avx_val` (`> 0` hits) while isolated `ALIEN_NO_AVX2=1` (never bundled with `ALIEN_NO_AVX512=1` or `ALIEN_NO_SSE42=1`) and isolated `ALIEN_FORCE_NO_FMA3=1` each record `0` hits (failing closed if `auto` matches forced-off on an AVX+AVX2+FMA+XSAVE host or if either isolated switch enters AVX2, and skipping cleanly if AVX+AVX2+FMA+XSAVE or `gdb` is absent), plus native sandboxed `--jit-aln --run test-u8-vec-find-sandbox-fuel` directly entering Lean-extracted `rt_w1d_find_byte_raw` (sandbox mode 2). AArch64 and Wasm32 legs run independently when available and record `[SKIP]` if `qemu-aarch64` or `node` is absent
 
 ---
 
