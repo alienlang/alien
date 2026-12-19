@@ -11,7 +11,7 @@
           JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name
           ast-deep? JmPlan make-jmplan jmplan-tag jmplan-flags jmplan-op1 jmplan-op2 jmplan-i0 jmplan-i1 jmplan-f0
           jmplan-f1 jmplan-s0 jmplan-s1 jmplan-s2 jmplan-v0 jmplan-ks jmplan-kids jmplan-ast fb-plan compile-plan
-          cmp-f64-op cmp-val-num fast-num-ord vsize ref-of push-vec)
+          cmp-f64-op cmp-val-num cmp-val-cold fast-num-ord vsize ref-of push-vec)
   (import result :as res)
   (import common_util :as _cu)
   (import jsonpath :as jp)
@@ -766,6 +766,15 @@
               ((3) (or (f64< x lim) (f64= x lim))) ((4) (f64> x lim))
               (else (or (f64> x lim) (f64= x lim))))
       1 0))
+
+  ;; Cold non-numeric comparison fallback for compiled filter predicates (op in 0..5).
+  (def cmp-val-cold ((v jp/JVal) (op i64)) -> i64
+    (match v
+      ((jp/JBig _) -1)
+      ((jp/JArr _) (if (fx< op 2) -1 -2))
+      ((jp/JObj _) (if (fx< op 2) -1 -2))
+      ((jp/JStr s) (cond ((fx= op 1) 1) ((fx= op 0) 0) ((fx>= (string-length s) 64) -1) (t -2)))
+      (_ (cond ((fx= op 1) 1) ((fx= op 0) 0) (t -2)))))
 
   ;; Compares numeric JVal v against exact-int ilim (when op-p bit 4 set) or f64 bound from p (slot 0=f0, 1=f1).
   ;; Keeps f64 values unboxed (zero heap allocation on JInt and JFloat comparisons).
