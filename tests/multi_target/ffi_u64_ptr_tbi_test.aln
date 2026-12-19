@@ -200,16 +200,20 @@
          (_ira (must-run (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" src) "alien-ir-verify aarch64 -O1/-O2"))
          (rx0 (must-run (list x64-o0 "--call" "main") "x64 -O0 run"))
          (rx2 (must-run (list x64-o2 "--call" "main") "x64 -O2 run"))
+         (rx2g (must-run (list x64-o2 "--gc-size" "65536" "--call" "main") "x64 -O2 GC64K run"))
          (_ax0 (assert-true (equal rx0 "77\n") (cat "x64 -O0 expected 77, got: " rx0)))
          (_ax2 (assert-true (equal rx2 "77\n") (cat "x64 -O2 expected 77, got: " rx2)))
+         (_ax2g (assert-true (equal rx2g "77\n") (cat "x64 -O2 GC64K expected 77, got: " rx2g)))
          (_ba0 (must-run (list "./build/alien" "-O0" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o0) "a64 -O0 build"))
          (_ba2 (must-run (list "./build/alien" "-O2" "--caps" "all" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" a64-o2) "a64 -O2 build"))
          (qemu (sh/find-qemu-aarch64))
          (_ra (if (and (stringp qemu) (> (string-length qemu) 0))
                 (let* ((ra0 (must-run (list qemu a64-o0 "--call" "main") "a64 -O0 qemu run"))
-                       (ra2 (must-run (list qemu a64-o2 "--call" "main") "a64 -O2 qemu run")))
+                       (ra2 (must-run (list qemu a64-o2 "--call" "main") "a64 -O2 qemu run"))
+                       (ra2g (must-run (list qemu a64-o2 "--gc-size" "65536" "--call" "main") "a64 -O2 GC64K qemu run")))
                   (assert-true (equal ra0 "77\n") (cat "a64 -O0 expected 77, got: " ra0))
-                  (assert-true (equal ra2 "77\n") (cat "a64 -O2 expected 77, got: " ra2)))
+                  (assert-true (equal ra2 "77\n") (cat "a64 -O2 expected 77, got: " ra2))
+                  (assert-true (equal ra2g "77\n") (cat "a64 -O2 GC64K expected 77, got: " ra2g)))
                 (progn (print "[SKIP] qemu-aarch64 unavailable; skipping live a64 run") nil)))
          (rsrc (cat tmp "/u64_ptr_run.aln"))
          (_wr (write-file rsrc
@@ -299,10 +303,14 @@
                     "    (if (and (= r0 p) (= r1 hi) (= r2 u32m)) 1 0)))\n"
                     "(def w-ptr-ovf ((p int)) -> i64 !ffi (ffi-write-ptr p 0 4294967296) 1)\n"
                     "(def w-u64-neg ((p int)) -> i64 !ffi (ffi-write-u64 p 0 -1) 1)\n"
+                    "(def w-u64-alias32 ((p int)) -> i64 !ffi (ffi-write-u64 (+ p 4294967296) 0 999) 1)\n"
+                    "(def w-ptr-guard () -> i64 !ffi (ffi-read-ptr 8 0) 1)\n"
                     "(export-c \"w_u64_rt\" w-u64-rt ((p c-ptr)) -> i32)\n"
                     "(export-c \"w_ptr_rt\" w-ptr-rt ((p c-ptr)) -> i32)\n"
                     "(export-c \"w_ptr_ovf\" w-ptr-ovf ((p c-ptr)) -> i32 :on-error -1)\n"
-                    "(export-c \"w_u64_neg\" w-u64-neg ((p c-ptr)) -> i32 :on-error -1)\n")))
+                    "(export-c \"w_u64_neg\" w-u64-neg ((p c-ptr)) -> i32 :on-error -1)\n"
+                    "(export-c \"w_u64_alias32\" w-u64-alias32 ((p c-ptr)) -> i32 :on-error -1)\n"
+                    "(export-c \"w_ptr_guard\" w-ptr-guard () -> i32 :on-error -1)\n")))
          (_b (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi" "--verify-ir" "--target" "wasm32" "--file" wsrc "--out-obj" wout) "wasm32 build"))
          (node (resolve-cmd "node"))
          (_r (if (> (string-length node) 0)
@@ -318,7 +326,9 @@
                                   "if (dv.getUint32(ptr + 4, true) !== 0x80000004) process.exit(3);\n"
                                   "if (dv.getUint32(ptr + 8, true) !== 0xffffffff) process.exit(4);\n"
                                   "if (instance.exports.w_ptr_ovf(ptr) !== -1) process.exit(5);\n"
-                                  "if (instance.exports.w_u64_neg(ptr) !== -1) process.exit(6);\n"))))
+                                  "if (instance.exports.w_u64_neg(ptr) !== -1) process.exit(6);\n"
+                                  "if (instance.exports.w_u64_alias32(ptr) !== -1) process.exit(7);\n"
+                                  "if (instance.exports.w_ptr_guard() !== -1) process.exit(8);\n"))))
                  (must-run (list node js) "wasm32 node run"))
                (progn (print "[SKIP] node unavailable; skipping live wasm32 run") ""))))
     nil))
@@ -375,6 +385,73 @@
         (assert-true (equal r2 "99\n") (cat "a64 live tbi -O2 expected 99, got: " r2))
         nil))))
 
+;; Build an x86-64 legacy-dump fixture calling `sym`, multiplying `rax` by 3, and keeping it in `rbx` across `rt_b_cons`.
+(def- mk-x64-ffi-fx-dump ((sym str)) -> str
+  (cat "(xa-air-mir-dump \"fx\" nil nil ((\"xfn_t\" 1 80 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 1) (18 3) (12 4 8)"
+       " (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0) (4 9 0) (9 \"" sym "\") (4 1 3) (37 0 1) (1 3 0)"
+       " (4 7 7) (4 6 7) (9 \"rt_b_cons\") (2 3 5 -16) (1 4 5) (19 5) (21)))))\n"))
+
+;; Verify every non-fixnum `rt_ffi_*` helper is rejected with an R1 violation on x86-64 legacy-dump verification.
+(def- check-x64-non-fx-cases ((tmp str) (xs (list str))) -> nil (!io !exec !fs)
+  (if (null xs)
+    nil
+    (let* ((sym (car xs))
+           (p (cat tmp (cat "/irv_fx_neg_" (cat sym ".sexp"))))
+           (_w (write-file p (mk-x64-ffi-fx-dump sym))))
+      (must-fail (list "./build/alien-ir-verify" "--legacy-dump" "--air-file" p)
+        "R1 violation" (cat "x64 non-fx " sym))
+      (check-x64-non-fx-cases tmp (cdr xs)))))
+
+;; Verify compiler<->IR-verifier parity for 12-byte nogc FFI helpers (`rt_ffi_memeq`, `rt_ffi_crc32`),
+;; `rt_ffi_write_bytes` in NHR/nogc frames, and all 27 strictly fixnum-returning `rt_ffi_*` builtins
+;; across both x86-64 and AArch64 (`alien-ir-verify`).
+(def- test-irv-ffi-nogc-and-fx-parity ((tmp str)) -> nil (!io !exec !fs)
+  (let* ((src (cat tmp "/irv_ffi_parity.aln"))
+         (_w (write-file src
+               (cat "(def p-memeq-crc ((p int)) -> i64 (!ffi)\n"
+                    "  (if (ffi-memeq p 0 p 0 8) (+ (ffi-crc32 p 8 0) (ffi-crc32c p 8)) 0))\n"
+                    "(def p-wb-nhr ((p int) (s str) (a i64) (b i64) (c i64) (d i64)) -> i64 (!ffi)\n"
+                    "  (let* ((k (fx+ a b)) (n1 (ffi-write-bytes p 16 s)) (n2 (ffi-write-bytes p 16 s)))\n"
+                    "    (fx+ (fx+ k c) (fx+ d (fx+ n1 n2)))))\n"
+                    "(def p-fx-a ((p int) (s str) (iv i32-vec)) -> i64 (!ffi)\n"
+                    "  (let* ((a (+ (ffi-read-u8 p 0) (ffi-read-u16 p 2)))\n"
+                    "         (b (+ (ffi-read-i32 p 4) (ffi-read-u32 p 8)))\n"
+                    "         (c (+ (ffi-read-u32-be p 12) (ffi-read-i64-fx p 16)))\n"
+                    "         (d (+ (ffi-memcpy p p 8) (ffi-memset p 0 8)))\n"
+                    "         (e (+ (ffi-copy-at p 0 p 0 8) (ffi-find-byte p 0 8 65)))\n"
+                    "         (f (+ (ffi-find-json-special p 0 8) (ffi-skip-json-ws p 0 8)))\n"
+                    "         (g (+ (ffi-scan-copy-json-str p 0 8 p 0 8) (ffi-write-bytes p 8 s)))\n"
+                    "         (h (+ (ffi-write-i32-vec p 1 iv) (ffi-write-i64-dec p 0 8 1))))\n"
+                    "    (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ g h)))))\n"
+                    "(def p-fx-b ((p int)) -> i64 (!ffi)\n"
+                    "  (let* ((a (+ (ffi-parse-i64-to p 0 8 p 0) (ffi-parse-f64-to p 0 8 p 0)))\n"
+                    "         (b (+ (ffi-read-leb128-to p 0 8 p 0) (ffi-read-zigzag-to p 0 8 p 0)))\n"
+                    "         (c (+ (ffi-read-zigzag-array p 0 8 p 1) (ffi-write-leb128 p 0 8 1)))\n"
+                    "         (d (+ (ffi-write-zigzag p 0 8 1) (ffi-write-zigzag-from p 0 p 0 8)))\n"
+                    "         (e (+ (ffi-write-zigzag-array p 1 p 0 8) (ffi-crc32 p 8 0))))\n"
+                    "    (+ (+ a b) (+ (+ c d) e))))\n")))
+         (_ix (must-run (list "./build/alien-ir-verify" "--file" src) "alien-ir-verify x64 ffi parity"))
+         (_ia (must-run (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" src) "alien-ir-verify a64 ffi parity"))
+         (mk-nhr-dump
+           (lambda (sym)
+             (cat "(xa-air-mir-dump \"nhr\" nil nil ((\"xfn_n\" 0 48 t ((0 \"xfn_n\") (18 5) (1 5 4) (20 1515870752) (12 4 24)"
+                  " (3 5 -16 12) (4 12 16) (4 7 0) (4 6 0) (4 2 0) (9 \"" sym "\") (2 12 5 -16) (4 0 7) (1 4 5) (19 5) (21)))))\n")))
+         (dfx-ok (cat tmp "/irv_fx_crc32.sexp"))
+         (_w1 (write-file dfx-ok (mk-x64-ffi-fx-dump "rt_ffi_crc32")))
+         (_f1 (must-run (list "./build/alien-ir-verify" "--legacy-dump" "--air-file" dfx-ok) "x64 aux.fx rt_ffi_crc32"))
+         (dnhr-ok (cat tmp "/irv_nhr_wb.sexp"))
+         (dnhr-bad (cat tmp "/irv_nhr_rb.sexp"))
+         (_w2 (write-file dnhr-ok (mk-nhr-dump "rt_ffi_write_bytes")))
+         (_w3 (write-file dnhr-bad (mk-nhr-dump "rt_ffi_read_bytes")))
+         (_n1 (must-run (list "./build/alien-ir-verify" "--legacy-dump" "--air-file" dnhr-ok) "x64 NHR rt_ffi_write_bytes"))
+         (_n2 (must-fail (list "./build/alien-ir-verify" "--legacy-dump" "--air-file" dnhr-bad) "R4 violation" "x64 NHR non-noalloc rt_ffi_read_bytes"))
+         (_chk-non-fx
+           (check-x64-non-fx-cases tmp
+             (list "rt_ffi_read_u64" "rt_ffi_read_ptr" "rt_ffi_read_i64" "rt_ffi_read_u64_be" "rt_ffi_xxh64"
+                   "rt_ffi_ptr_add" "rt_ffi_memeq" "rt_ffi_span_eq" "rt_ffi_write_i64" "rt_ffi_read_bytes"
+                   "rt_ffi_u64_to_val" "rt_ffi_handle_get" "rt_ffi_cstr_to_val" "rt_ffi_f64_dot_ptr_u"))))
+    nil))
+
 (def xa-cli-main () (!io !exec !fs !ffi !try)
   (let* ((base (let ((t0 (sh/getenv "TMPDIR"))) (if (and (stringp t0) (> (string-length t0) 0)) t0 "/tmp")))
          (tmp-raw (must-run (list "mktemp" "-d" (cat base "/alien_ffi_u64_ptr_XXXXXX")) "mktemp"))
@@ -382,6 +459,7 @@
          (res (xa-try (lambda ()
                         (test-native-targets tmp)
                         (test-a64-live-tbi tmp)
+                        (test-irv-ffi-nogc-and-fx-parity tmp)
                         (test-caps-and-strict-types tmp)
                         (test-wasm32 tmp))))
          (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
