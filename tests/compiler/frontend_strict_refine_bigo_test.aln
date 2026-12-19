@@ -1,0 +1,2269 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/frontend_strict_refine_bigo_test.aln -- Frontend soundness, contract refinement & Big-O regressions:
+;;;   1. Strict-types function-join soundness (xa_comp_types_join.aln, xa_comp_types_bipoly.aln, xa_comp_effclaim.aln,
+;;;      xa_comp_rec_ty.aln): incompatible joins involving function types across if, cond, or, vec, list, record,
+;;;      map-merge, and 2/3/4-arm values + mv-let preserve closed unions under --strict-types instead of erasing to any.
+;;;   2. Compound refinement contract checking (xa_comp_refine.aln, xa_comp_refine_ctr.aln, xa_comp_rec.aln,
+;;;      xa_comp_mac_expand.aln, xa_comp_mac_hygiene.aln, tools/eval/xa_eval_t12.aln, tools/eval/xa_eval_t12e.aln):
+;;;      refined aliases and inline refinements inside (pair ...), (tuple ...), and (or ...) enforce deep,
+;;;      shadow-proof runtime checks across overlapping unions, structs, ADTs, records, newtypes, and modules in
+;;;      compiled builds (x86-64 -O1/-O2 --verify-ir, AArch64 QEMU, Wasm32-WASI node) and alien-eval --check-contracts.
+;;;   3. Record typecheck & record pattern-match Big-O scaling (xa_comp_rec.aln, xa_comp_rec_ty.aln, xa_comp_mpat.aln,
+;;;      xa_comp_mty.aln): wide record types and N-binder record pattern matches scale near-linearly without quadratic
+;;;      cliffs, while preserving duplicate-key, row-clash, and record-match diagnostics.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Join directory `a` and filename `b` with `/`.
+(def- jpath ((a str) (b str)) -> str
+  (cat a "/" b))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Create a private 0700 temporary directory under $TMPDIR (falling back to /tmp only when $TMPDIR is unset).
+(def- make-work-dir () -> str (!fs !exec)
+  (let ((res (sh/resolve-scratch-dir nil "alien_fe_srb")))
+    (if (null res) (error "resolve-scratch-dir failed") (car res))))
+
+;; Minimal WASI preview1 runner for wasm32-wasi modules under node.
+(def- wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "let instance;\n"
+    "const view = () => new Uint8Array(instance.exports.memory.buffer);\n"
+    "const dview = () => new DataView(instance.exports.memory.buffer);\n"
+    "const imports = {wasi_snapshot_preview1: {\n"
+    "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+    "    const s = dview().getUint32(iov, true), l = dview().getUint32(iov + 4, true);\n"
+    "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
+    "    dview().setUint32(nw, t, true); return 0; },\n"
+    "  fd_read(fd, iov, n, nr) { dview().setUint32(nr, 0, true); return 0; },\n"
+    "  clock_time_get(id, prec, out) { dview().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
+    "  proc_exit(c) { throw Object.assign(new Error('proc_exit'), {wasiCode: c}); }}};\n"
+    "instance = new WebAssembly.Instance(mod, imports);\n"
+    "let rc = 0;\n"
+    "try { instance.exports._start(); } catch (err) { if (err.wasiCode === undefined) throw err; rc = err.wasiCode; }\n"
+    "process.exit(rc);\n"))
+
+;; Verify one negative `--strict-types` case fails at compile time with `needle` in diagnostics.
+(def- check-strict-reject ((alien str) (work str) (name str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (_ (write-file p src))
+         (r (exec-tmo "15" (list alien "--strict-types" "--check-only" "--file" p)))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (has-sub out needle))))
+    (report ok (cat "strict-reject " name) (cat "rc=" (str (at r 0)) " out=" (s/trunc out 240 "...")))))
+
+;; Negative `--strict-types` function-join cases (left/right, containers, records, and 2/3/4-arm values + mv-let).
+(def- check-fn-join-rejects ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((a1 "(def add1 ((x i64)) -> i64 (fx+ x 1))\n")
+         (h1 "(def head1 ((v (vec i64))) -> i64 (fx+ (at v 0) 1))\n")
+         (mn "(def main () -> i64 0)\n")
+         (f1 (check-strict-reject alien work "fn_if_i64"
+               (cat "(def f ((c bool)) -> i64 (let ((g (if c (lambda ((x i64)) -> i64 (fx+ x 1)) 42))) (g \"bad\")))\n" mn)
+               "cannot call non-function"))
+         (f2 (check-strict-reject alien work "fn_if_right"
+               (cat a1 "(def f ((c bool)) -> i64 (let ((g (if c 42 add1))) (g \"bad\")))\n" mn)
+               "cannot call non-function"))
+         (f3 (check-strict-reject alien work "fn_cond_i64"
+               (cat h1 "(def f ((c bool)) -> i64 (let ((g (cond (c head1) (t 42)))) (g (vec \"bad\"))))\n" mn)
+               "cannot call non-function"))
+         (f4 (check-strict-reject alien work "fn_or_i64"
+               (cat h1 "(def f ((x (? (fn ((vec i64)) i64)))) -> i64 (let ((g (or x 42))) (g (vec \"bad\"))))\n" mn)
+               "cannot call non-function"))
+         (f5 (check-strict-reject alien work "fn_map_merge_opt"
+               (cat h1 "(def f ((r1 (record (:a (fn ((vec i64)) i64)))) (r2 (record (:a :opt i64)))) -> i64 (let ((m (map-merge r1 r2))) ((get m ':a) (vec \"bad\"))))\n" mn)
+               "cannot call non-function"))
+         (f6 (check-strict-reject alien work "fn_vec_join"
+               (cat a1 "(def f ((c bool)) -> i64 (let ((v (if c (vec add1) (vec 42)))) ((at v 0) \"bad\")))\n" mn)
+               "cannot call non-function"))
+         (f7 (check-strict-reject alien work "fn_list_join"
+               (cat a1 "(def f ((c bool)) -> i64 (let ((xs (if c (list add1) (list 42)))) ((car xs) \"bad\")))\n" mn)
+               "cannot call non-function"))
+         (f8 (check-strict-reject alien work "fn_rec_field_join"
+               (cat a1 "(def f ((c bool)) -> i64 (let ((r (if c (map ':a add1) (map ':a 42)))) ((get r ':a) \"bad\")))\n" mn)
+               "cannot call non-function"))
+         (f9 (check-strict-reject alien work "fn_rec_vs_i64"
+               (cat a1 "(def f ((c bool)) -> i64 (let ((r (if c (map ':a add1) 42))) ((get r ':a) \"bad\")))\n" mn)
+               "expected (map ? ?)"))
+         (f10 (check-strict-reject alien work "fn_values_slot"
+                (cat a1 "(def f ((c bool)) -> i64 (mv-let (g n) (if c (values add1 1) (values 42 2)) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f11 (check-strict-reject alien work "fn_values_right"
+                (cat a1 "(def f ((c bool)) -> i64 (mv-let (g n) (if c (values 42 1) (values add1 2)) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f12 (check-strict-reject alien work "fn_values_vs_i64"
+                (cat a1 "(def f ((c bool)) -> i64 (let ((g (if c (values add1 1) 42))) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f13 (check-strict-reject alien work "fn_values_3arm_s0"
+                (cat a1 "(def f ((c bool) (d bool)) -> i64 (mv-let (g n) (if c (values add1 2) (if d (values 5 1) (values \"s\" 1))) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f14 (check-strict-reject alien work "fn_values_3arm_s0_right"
+                (cat a1 "(def f ((c bool) (d bool)) -> i64 (mv-let (g n) (if c (if d (values 5 1) (values \"s\" 1)) (values add1 2)) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f15 (check-strict-reject alien work "fn_values_3arm_s1"
+                (cat a1 "(def f ((c bool) (d bool)) -> i64 (mv-let (n g) (if c (values 2 add1) (if d (values 1 5) (values 1 \"s\"))) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f16 (check-strict-reject alien work "fn_values_4arm"
+                (cat a1 "(def f ((a bool) (b bool) (c bool)) -> i64 (mv-let (g n) (if a (values add1 1) (if b (values 5 1) (if c (values \"s\" 1) (values 1.5 1)))) (g \"bad\")))\n" mn)
+                "cannot call non-function"))
+         (f17 (check-strict-reject alien work "nt_values_vs_i64"
+                (cat "(newtype UserId i64)\n(newtype OrderId i64)\n(def take-o ((o OrderId)) -> i64 (orderid-val o))\n"
+                     "(def f ((c bool)) -> i64 (take-o (if c (values (make-userid 1) 1) 42)))\n" mn)
+                "expected"))
+         (f18 (check-strict-reject alien work "nt_rec_vs_map"
+                (cat "(newtype UserId i64)\n"
+                     "(def f ((c bool) (m (map str i64))) -> i64 (let ((u (get (if c (map ':u (make-userid 1)) m) ':u))) (fx+ u 1)))\n" mn)
+                "expected"))
+         (f19 (check-strict-reject alien work "fn_rec_vs_map"
+                (cat a1 "(def f ((c bool) (m (map str i64))) -> i64 (let ((g (get (if c (map ':u add1) m) ':u))) (g \"bad\")))\n" mn)
+                "expected (map ? ?)")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19)))
+
+;; Run `args` under `/usr/bin/timeout <sec>` when available so exponential regressions fail fast instead of hanging CI.
+(def- exec-tmo ((sec str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((cmd (if (sh/exec-p "/usr/bin/timeout") (append (list "/usr/bin/timeout" sec) args) args)))
+    (sh/exec-cmd cmd "")))
+
+;; Verify one `--check-contracts` case across compiled `-O1`, `-O2 --verify-ir`, and `alien-eval --check-contracts`.
+(def- check-contract-case ((alien str) (eval-bin str) (work str) (name str) (src str) (expect-fail bool) (want-out str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (b1 (jpath work (cat name "_o1")))
+         (b2 (jpath work (cat name "_o2")))
+         (_ (write-file p src))
+         (c1 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O1" "--file" p "--bin" b1)))
+         (c2 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" p "--bin" b2)))
+         (ev (exec-tmo "15" (list eval-bin "--check-contracts" "--eval-file" p "--call" "main"))))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+      (report nil (cat "contract " name) (cat "compile failed: " (s/trunc (cat (at c1 2) (at c2 2)) 240 "...")))
+      (let* ((r1 (exec-tmo "15" (list b1 "--call" "main")))
+             (r2 (exec-tmo "15" (list b2 "--call" "main")))
+             (e1 (cat (at r1 1) (at r1 2)))
+             (e2 (cat (at r2 1) (at r2 2)))
+             (ee (cat (at ev 1) (at ev 2)))
+             (ok (if expect-fail
+                   (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at ev 0) 0))
+                        (has-sub e1 "Contract violation") (has-sub e2 "Contract violation") (has-sub ee "Contract violation"))
+                   (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ev 0) 0)
+                        (has-sub (at r1 1) want-out) (has-sub (at r2 1) want-out) (has-sub (at ev 1) want-out)))))
+        (report ok (cat "contract " name)
+          (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " ev=" (str (at ev 0))
+               " out=" (s/trunc (cat e1 " | " ee) 240 "...")))))))
+
+;; Basic positive and negative compound refinement tests for `(pair ...)`, `(tuple ...)`, and `(or ...)`.
+(def- check-compound-basic ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (f1 (check-contract-case alien eval-bin work "ref_tuple_req_bad"
+               (cat pfx "(def f ((t (tuple Pos i64))) -> i64 (at t 0))\n(def main () -> i64 !io (print (f (vec -5 1))) 0)\n")
+               t ""))
+         (f2 (check-contract-case alien eval-bin work "ref_tuple_req_ok"
+               (cat pfx "(def f ((t (tuple Pos i64))) -> i64 (at t 0))\n(def main () -> i64 !io (print (f (vec 5 1))) 0)\n")
+               nil "5"))
+         (f3 (check-contract-case alien eval-bin work "ref_pair_req_bad"
+               (cat pfx "(def f ((p (pair Pos i64))) -> i64 (car p))\n(def main () -> i64 !io (print (f (cons -5 1))) 0)\n")
+               t ""))
+         (f4 (check-contract-case alien eval-bin work "ref_pair_req_ok"
+               (cat pfx "(def f ((p (pair Pos i64))) -> i64 (car p))\n(def main () -> i64 !io (print (f (cons 5 1))) 0)\n")
+               nil "5"))
+         (f5 (check-contract-case alien eval-bin work "ref_or_req_bad"
+               (cat pfx "(def f ((u (or Pos str))) -> i64 (if (numberp u) u (len u)))\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f6 (check-contract-case alien eval-bin work "ref_or_req_ok"
+               (cat pfx "(def f ((u (or Pos str))) -> i64 (if (numberp u) u (len u)))\n(def main () -> i64 !io (print (list (f 5) (f \"hi\"))) 0)\n")
+               nil "(5 2)"))
+         (f7 (check-contract-case alien eval-bin work "ref_tuple_ens_bad"
+               (cat pfx "(def mk () -> (tuple Pos i64) (vec -5 1))\n(def main () -> i64 !io (print (at (mk) 0)) 0)\n")
+               t ""))
+         (f8 (check-contract-case alien eval-bin work "ref_pair_ens_bad"
+               (cat pfx "(def mk () -> (pair Pos i64) (cons -5 1))\n(def main () -> i64 !io (print (car (mk))) 0)\n")
+               t ""))
+         (f9 (check-contract-case alien eval-bin work "ref_or_ens_bad"
+               (cat pfx "(def mk () -> (or Pos str) -5)\n(def main () -> i64 !io (print (mk)) 0)\n")
+               t ""))
+         (f10 (check-contract-case alien eval-bin work "ref_tuple_let_bad"
+                (cat pfx "(def main () -> i64 !io (let (((t (tuple Pos i64)) (vec -5 1))) (print (at t 0))) 0)\n")
+                t ""))
+         (f11 (check-contract-case alien eval-bin work "ref_nested_tuple_vec_bad"
+                (cat pfx "(def f ((t (tuple (vec Pos) i64))) -> i64 (at (at t 0) 0))\n(def main () -> i64 !io (print (f (vec (vec -5) 1))) 0)\n")
+                t ""))
+         (f12 (check-contract-case alien eval-bin work "ref_alias_pair_bad"
+                (cat pfx "(type PosPair (pair Pos Pos))\n(def f ((p PosPair)) -> i64 (+ (car p) (cdr p)))\n(def main () -> i64 !io (print (f (cons 1 -2))) 0)\n")
+                t ""))
+         (f13 (check-contract-case alien eval-bin work "ref_or_struct_bad"
+                (cat pfx "(struct S (v i64))\n(def f ((u (or Pos S))) -> i64 (if (s-p u) (s-v u) u))\n(def main () -> i64 !io (print (f -7)) 0)\n")
+                t ""))
+         (f14 (check-contract-case alien eval-bin work "ref_or_struct_ok"
+                (cat pfx "(struct S (v i64))\n(def f ((u (or Pos S))) -> i64 (if (s-p u) (s-v u) u))\n(def main () -> i64 !io (print (list (f 7) (f (make-s -3)))) 0)\n")
+                nil "(7 -3)"))
+         (f15 (check-contract-case alien eval-bin work "ref_or_newtype_bad"
+                (cat pfx "(newtype Name str)\n(def f ((u (or Pos Name))) -> i64 (if (stringp u) (len (name-val u)) u))\n(def main () -> i64 !io (print (f -7)) 0)\n")
+                t ""))
+         (f16 (check-contract-case alien eval-bin work "ref_or_newtype_ok"
+                (cat pfx "(newtype Name str)\n(def f ((u (or Pos Name))) -> i64 (if (stringp u) (len (name-val u)) u))\n(def main () -> i64 !io (print (list (f 7) (f (make-name \"hi\")))) 0)\n")
+                nil "(7 2)")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16)))
+
+;; Overlapping union shapes, shadow-proof struct/ADT guards, and inline compound specs across compiler and eval.
+(def- check-compound-deep-and-inline ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (f1 (check-contract-case alien eval-bin work "ov_list_str_ok"
+               (cat pfx "(def f ((u (or (list Pos) (list str)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (list \"a\" \"b\")) (f (list 1 2)))) 0)\n")
+               nil "(1 1)"))
+         (f2 (check-contract-case alien eval-bin work "ov_list_bad"
+               (cat pfx "(def f ((u (or (list Pos) (list str)))) -> i64 1)\n(def main () -> i64 !io (print (f (list -1 2))) 0)\n")
+               t ""))
+         (f3 (check-contract-case alien eval-bin work "ov_pair_list_ok"
+               (cat pfx "(def f ((u (or (pair Pos i64) (list str)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (list \"a\" \"b\")) (f (cons 1 2)))) 0)\n")
+               nil "(1 1)"))
+         (f4 (check-contract-case alien eval-bin work "ov_vec_str_ok"
+               (cat pfx "(def f ((u (or (vec Pos) (vec str)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec \"a\")) (f (vec 1)))) 0)\n")
+               nil "(1 1)"))
+         (f5 (check-contract-case alien eval-bin work "ov_vec_pt_ok"
+               (cat pfx "(struct Pt (x i64) (y i64))\n(struct BPt (x i64) (y str))\n(def f ((u (or (vec Pos) Pt))) -> i64 1)\n(def g ((u (or (vec Pos) BPt))) -> i64 1)\n(def main () -> i64 !io (print (list (f (make-pt 1 2)) (g (make-bpt 1 \"a\")))) 0)\n")
+               nil "(1 1)"))
+         (f6 (check-contract-case alien eval-bin work "ov_opt_vec_ok"
+               (cat pfx "(def f ((u (or (? (vec Pos)) (vec str)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec \"a\")) (f nil) (f (vec 1)))) 0)\n")
+               nil "(1 1 1)"))
+         (f7 (check-contract-case alien eval-bin work "ov_tup_vec_ok"
+               (cat pfx "(def f ((u (or (tuple Pos str) (vec str)))) -> i64 1)\n(def g ((u (or (tuple Pos i64) (tuple str i64)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec \"a\" \"b\")) (g (vec \"a\" 1)))) 0)\n")
+               nil "(1 1)"))
+         (f8 (check-contract-case alien eval-bin work "ov_rec_map_ok"
+               (cat pfx "(type R (record (:a Pos)))\n(def f ((u (or R (map str i64)))) -> i64 1)\n(def main () -> i64 !io (print (list (f (map \"x\" 1)) (f (map ':a 5)))) 0)\n")
+               nil "(1 1)"))
+         (f9 (check-contract-case alien eval-bin work "ov_rec_map_bad"
+               (cat pfx "(type R (record (:a Pos)))\n(def f ((u (or R (map str i64)))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a -5))) 0)\n")
+               t ""))
+         (f10 (check-contract-case alien eval-bin work "ov_nt_union_ok"
+                "(newtype UserId i64)\n(newtype OrderId i64)\n(type UPos (UserId x (> (userid-val x) 0)))\n(def f ((u (or UPos OrderId))) -> i64 1)\n(def main () -> i64 !io (print (f (make-userid 5))) 0)\n"
+                nil "1"))
+         (f11 (check-contract-case alien eval-bin work "ov_nt_both_bad"
+                "(newtype UserId i64)\n(newtype OrderId i64)\n(type UPos (UserId x (> (userid-val x) 0)))\n(type OPos (OrderId x (> (orderid-val x) 0)))\n(def f ((u (or UPos OPos))) -> i64 1)\n(def main () -> i64 !io (print (f (make-userid -5))) 0)\n"
+                t ""))
+         (f12 (check-contract-case alien eval-bin work "shad_lex_struct_bad"
+                (cat pfx "(struct Pt (x i64) (y i64))\n(def main () -> i64 !io (print (let ((pt-p (lambda ((z i64)) -> bool t))) (let (((u (or Pos Pt)) -5)) 1))) 0)\n")
+                t ""))
+         (f13 (check-contract-case alien eval-bin work "shad_lex_adt_bad"
+                (cat pfx "(data Shape (Dot) (Box i64))\n(def main () -> i64 !io (print (let ((shape-p (lambda ((z i64)) -> bool t))) (let (((u (or Pos Shape)) -5)) 1))) 0)\n")
+                t ""))
+         (f14 (check-contract-case alien eval-bin work "shad_top_struct_bad"
+                (cat pfx "(struct Pt (x i64) (y i64))\n(def pt-p ((z i64)) -> bool t)\n(def main () -> i64 !io (print (let (((u (or Pos Pt)) -5)) 1)) 0)\n")
+                t ""))
+         (f15 (check-contract-case alien eval-bin work "shad_param_struct_ok"
+                (cat pfx "(struct Pt (x i64) (y i64))\n(def f ((pt-p i64) (u (or Pos Pt))) -> i64 pt-p)\n(def main () -> i64 !io (print (f 7 (make-pt 1 2))) 0)\n")
+                nil "7"))
+         (f16 (check-contract-case alien eval-bin work "inline_pair_tuple_or_ok"
+                "(def fp ((p (pair (i64 x (> x 0)) i64))) -> i64 (car p))\n(def ft ((t (tuple (i64 x (> x 0)) str))) -> i64 (at t 0))\n(def fo ((u (or (i64 x (> x 0)) str))) -> i64 (if (numberp u) u (len u)))\n(def main () -> i64 !io (print (list (fp (cons 3 1)) (ft (vec 4 \"a\")) (fo \"hi\"))) 0)\n"
+                nil "(3 4 2)"))
+         (f17 (check-contract-case alien eval-bin work "inline_rec_field_bad"
+                "(def f ((r (record (:p (pair (i64 x (> x 0)) i64))))) -> i64 (car (get r ':p)))\n(def main () -> i64 !io (print (f (map ':p (cons -2 1)))) 0)\n"
+                t ""))
+         (f18 (check-contract-case alien eval-bin work "inline_struct_field_bad"
+                "(struct W (p (pair (i64 x (> x 0)) i64)))\n(def main () -> i64 !io (print (car (w-p (make-w (cons -2 1))))) 0)\n"
+                t ""))
+         (f19 (check-contract-case alien eval-bin work "inline_mod_or_bad"
+                "(module M (export f) (def f ((u (or (i64 x (> x 0)) str))) -> i64 (if (numberp u) u (len u))))\n(import M :as m)\n(def main () -> i64 !io (print (m/f -4)) 0)\n"
+                t "")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19)))
+
+;; Verify one `--check-contracts` negative compile-time type-error case fails in both default and strict modes.
+(def- check-contract-type-reject ((alien str) (work str) (name str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (_ (write-file p src))
+         (r1 (exec-tmo "15" (list alien "--check-contracts" "--check-only" "--file" p)))
+         (r2 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "--check-only" "--file" p)))
+         (o1 (cat (at r1 1) (at r1 2)))
+         (o2 (cat (at r2 1) (at r2 2)))
+         (ok (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                  (has-sub o1 needle) (has-sub o2 needle))))
+    (report ok (cat "contract-type-reject " name)
+      (cat "rc1=" (str (at r1 0)) " rc2=" (str (at r2 0)) " out=" (s/trunc (cat o1 " | " o2) 220 "...")))))
+
+;; Verify one default-mode runtime case across `-O1`, `-O2 --verify-ir`, and `alien-eval`.
+(def- check-default-run ((alien str) (eval-bin str) (work str) (name str) (src str) (want-out str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (b1 (jpath work (cat name "_o1")))
+         (b2 (jpath work (cat name "_o2")))
+         (_ (write-file p src))
+         (c1 (exec-tmo "15" (list alien "-O1" "--file" p "--bin" b1)))
+         (c2 (exec-tmo "15" (list alien "-O2" "--verify-ir" "--file" p "--bin" b2)))
+         (ev (exec-tmo "15" (list eval-bin "--eval-file" p "--call" "main"))))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+      (report nil (cat "default-run " name) (cat "compile failed: " (s/trunc (cat (at c1 2) (at c2 2)) 240 "...")))
+      (let* ((r1 (exec-tmo "15" (list b1 "--call" "main")))
+             (r2 (exec-tmo "15" (list b2 "--call" "main")))
+             (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ev 0) 0)
+                      (has-sub (at r1 1) want-out) (has-sub (at r2 1) want-out) (has-sub (at ev 1) want-out))))
+        (report ok (cat "default-run " name)
+          (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " ev=" (str (at ev 0))
+               " out=" (s/trunc (cat (at r1 1) " | " (at ev 1)) 200 "...")))))))
+
+;; Union predicate type-checking, nominal-vs-vec/tuple dispatch, generic-alias parity, and edge-case pins.
+(def- check-union-nominal-and-edge-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         (f1 (check-default-run alien eval-bin work "dyn_rec_match_opt"
+               "(def f (x) (match x ((record (:v :opt v 10) &open) v) (_ 0)))\n(def main () -> i64 !io (progn (print (list (f (map ':v 1)) (f (map)) (f 5))) 0))\n"
+               "(1 10 0)"))
+         (f2 (check-default-run alien eval-bin work "dyn_rec_match_req"
+               "(def f (x) (match x ((record (:v v) &open) v) (_ 0)))\n(def main () -> i64 !io (progn (print (list (f (map ':v 7)) (f 5))) 0))\n"
+               "(7 0)"))
+         (f3 (check-contract-type-reject alien work "or_pred_alias_err"
+               (cat "(type Bad (i64 x (> x \"zero\")))\n(def f ((u (or Bad str))) -> i64 1)\n" mn)
+               "expected numeric"))
+         (f4 (check-contract-type-reject alien work "or_pred_inline_err"
+               (cat "(def f ((u (or (i64 x (> x \"zero\")) str))) -> i64 1)\n" mn)
+               "expected numeric"))
+         (f5 (check-contract-type-reject alien work "or_pred_car_err"
+               (cat "(def f ((u (or (i64 x (car x)) str))) -> i64 1)\n" mn)
+               "expected pair/list"))
+         (f6 (check-contract-type-reject alien work "or_pred_str_err"
+               (cat "(def f ((u (or (str s (> (len s) \"a\")) i64))) -> i64 1)\n" mn)
+               "expected numeric"))
+         (f7 (check-contract-case alien eval-bin work "nom_adt_vec_bypass_bad"
+               "(data Shape (Dot) (Box i64))\n(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n(def f ((u (or (vec i64) BigShape))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+               t ""))
+         (f8 (check-contract-case alien eval-bin work "nom_adt_vec_ok"
+               "(data Shape (Dot) (Box i64))\n(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n(def f ((u (or (vec i64) BigShape))) -> i64 1)\n(def main () -> i64 !io (print (list (f (Box 15)) (f (vec 1 2 3)))) 0)\n"
+               nil "(1 1)"))
+         (f9 (check-contract-case alien eval-bin work "nom_boxed_struct_tup_bad"
+               "(struct Lbl (s str) (n i64))\n(type GoodLbl (Lbl l (> (lbl-n l) 0)))\n(def f ((u (or (tuple sym str i64) GoodLbl))) -> i64 1)\n(def main () -> i64 !io (print (f (make-lbl \"x\" -1))) 0)\n"
+               t ""))
+         (f10 (check-contract-case alien eval-bin work "nom_raw_struct_tup_bad"
+                "(struct Pt (x i64) (y i64))\n(type PPt (Pt p (> (pt-x p) 0)))\n(def f ((u (or (tuple sym i64 i64) PPt))) -> i64 1)\n(def main () -> i64 !io (print (f (make-pt -1 2))) 0)\n"
+                t ""))
+         (f11 (check-contract-case alien eval-bin work "nom_sym_struct_vec_bad"
+                "(struct SP (s sym))\n(type PSP (SP p (eq (sp-s p) 'ok)))\n(def f ((u (or (vec sym) PSP))) -> i64 1)\n(def main () -> i64 !io (print (f (make-sp 'bad))) 0)\n"
+                t ""))
+         (f12 (check-contract-case alien eval-bin work "nom_sym_struct_tup_bad"
+                "(struct SP (s sym))\n(type PSP (SP p (eq (sp-s p) 'ok)))\n(def f ((u (or (tuple sym sym) PSP))) -> i64 1)\n(def main () -> i64 !io (print (f (make-sp 'bad))) 0)\n"
+                t ""))
+         (f13 (check-contract-case alien eval-bin work "nom_opt_struct_ok"
+                "(struct Lbl (s str) (n i64))\n(type GoodLbl (Lbl l (> (lbl-n l) 0)))\n(def f ((u (or (tuple sym str i64) (? GoodLbl)))) -> i64 1)\n(def main () -> i64 !io (print (list (f nil) (f (make-lbl \"x\" 5)) (f (vec 'other \"x\" -1)))) 0)\n"
+                nil "(1 1 1)"))
+         (f14 (check-contract-case alien eval-bin work "closed_rec_extra_key_bad"
+                (cat pfx "(type R (record (:a Pos)))\n(def f ((u (or R (map sym Pos)))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a 5 ':b -1))) 0)\n")
+                t ""))
+         (f15 (check-contract-case alien eval-bin work "req_opt_val_missing_key_bad"
+                (cat pfx "(def f ((u (or (record (:a (? Pos))) (map sym Pos)))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':b -1))) 0)\n")
+                t ""))
+         (f16 (check-contract-case alien eval-bin work "tuple_len_mismatch_bad"
+                (cat pfx "(def f ((u (or (tuple Pos i64) (vec Pos)))) -> i64 1)\n(def main () -> i64 !io (print (f (vec 5 -1 7))) 0)\n")
+                t ""))
+         (f17 (check-contract-case alien eval-bin work "open_tparam_member_ok"
+                (cat pfx "(def (h q) ((u (or Pos q))) -> i64 1)\n(def main () -> i64 !io (print (h -5)) 0)\n")
+                nil "1"))
+         (f18 (check-contract-case alien eval-bin work "mod_generic_alias_open_ok"
+                (cat "(module MM (export Box) (type (Box a) (vec a)))\n(import MM :as mm)\n" pfx
+                     "(def f ((u (or Pos (mm/Box i64)))) -> i64 1)\n(def main () -> i64 !io (print (f (vec 1 2))) 0)\n")
+                nil "1"))
+         (f19 (check-contract-case alien eval-bin work "opt_rec_key_absent_ok"
+                (cat pfx "(type RO (record (:a Pos) (:b :opt Pos)))\n(def f ((u (or RO str))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (f (map ':a 5)) (f (map ':a 5 ':b 2)))) 0)\n")
+                nil "(1 1)"))
+         (f20 (check-contract-case alien eval-bin work "opt_rec_key_bad"
+                (cat pfx "(type RO (record (:a Pos) (:b :opt Pos)))\n(def f ((u (or RO str))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (map ':a 5 ':b -2))) 0)\n")
+                t ""))
+         (f21 (check-contract-case alien eval-bin work "local_generic_alias_or_bad"
+                (cat pfx "(type (Box a) (vec a))\n(def f ((u (or Pos (Box i64)))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f22 (check-contract-case alien eval-bin work "local_generic_alias_or_ok"
+                (cat pfx "(type (Box a) (vec a))\n(def f ((u (or Pos (Box i64)))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (f 5) (f (vec 1 2)))) 0)\n")
+                nil "(1 1)"))
+         (f23 (check-contract-case alien eval-bin work "inline_nom_struct_bad"
+                "(struct Lbl (s str) (n i64))\n(def f ((u (or (Lbl l (> (lbl-n l) 0)) str))) -> i64 1)\n(def main () -> i64 !io (print (f (make-lbl \"x\" -1))) 0)\n"
+                t ""))
+         (f24 (check-contract-case alien eval-bin work "inline_nom_struct_ok"
+                "(struct Lbl (s str) (n i64))\n(def f ((u (or (Lbl l (> (lbl-n l) 0)) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f (make-lbl \"x\" 5)) (f \"hi\"))) 0)\n"
+                nil "(1 1)"))
+         (f25 (check-contract-case alien eval-bin work "inline_nom_adt_bad"
+                "(data Shape (Dot) (Box i64))\n(def f ((u (or (Shape s (match s ((Box w) (> w 10)) (_ t))) str))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+                t ""))
+         (f26 (check-contract-case alien eval-bin work "inline_nom_raw_struct_bad"
+                "(struct Pt (x i64) (y i64))\n(def f ((u (or (Pt p (> (pt-x p) 0)) str))) -> i64 1)\n(def main () -> i64 !io (print (f (make-pt -1 2))) 0)\n"
+                t ""))
+         (f27 (check-contract-case alien eval-bin work "inline_nom_nested_pair_bad"
+                "(struct Lbl (s str) (n i64))\n(def f ((u (or (pair (Lbl l (> (lbl-n l) 0)) i64) str))) -> i64 1)\n(def main () -> i64 !io (print (f (cons (make-lbl \"x\" -1) 1))) 0)\n"
+                t ""))
+         (f28 (check-contract-case alien eval-bin work "inline_nom_nested_rec_bad"
+                "(struct Lbl (s str) (n i64))\n(def f ((u (or (record (:a (Lbl l (> (lbl-n l) 0)))) str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a (make-lbl \"x\" -1)))) 0)\n"
+                t "")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28)))
+
+;; Soundness & crash pins for tuple slots, pair cdr, inline alias-base, quote/bool/list/pair/map union members,
+;; nested-union nominal dispatch, inline record field refinements, and ill-typed alias predicates.
+(def- check-refinement-soundness-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         (f1 (check-contract-case alien eval-bin work "pin_tuple_slot1_bad"
+               (cat pfx "(def f ((t (tuple i64 Pos))) -> i64 (at t 1))\n(def main () -> i64 !io (print (f (vec 5 -1))) 0)\n")
+               t ""))
+         (f2 (check-contract-case alien eval-bin work "pin_tuple_slot1_ok"
+               (cat pfx "(def f ((t (tuple i64 Pos))) -> i64 (at t 1))\n(def main () -> i64 !io (print (f (vec 5 2))) 0)\n")
+               nil "2"))
+         (f3 (check-contract-case alien eval-bin work "pin_pair_cdr_bad"
+               (cat pfx "(def f ((p (pair i64 Pos))) -> i64 (cdr p))\n(def main () -> i64 !io (print (f (cons 5 -1))) 0)\n")
+               t ""))
+         (f4 (check-contract-case alien eval-bin work "pin_or_pair_cdr_bad"
+               (cat pfx "(def f ((u (or (pair i64 Pos) str))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 5 -1))) 0)\n")
+               t ""))
+         (f5 (check-contract-case alien eval-bin work "pin_or_inline_alias_base_bad"
+               (cat pfx "(def f ((u (or (Pos x (< x 10)) str))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f6 (check-contract-case alien eval-bin work "pin_or_inline_alias_base_ok"
+               (cat pfx "(def f ((u (or (Pos x (< x 10)) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f 5) (f \"a\"))) 0)\n")
+               nil "(1 1)"))
+         (f7 (check-contract-case alien eval-bin work "pin_or_quote_singleton_bad"
+               (cat pfx "(def f ((u (or 'ok Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f8 (check-contract-case alien eval-bin work "pin_or_quote_singleton_ok"
+               (cat pfx "(def f ((u (or 'ok Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f 'ok) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f9 (check-contract-case alien eval-bin work "pin_or_bool_pos_bad"
+               (cat pfx "(def f ((u (or bool Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f10 (check-contract-case alien eval-bin work "pin_or_bool_pos_ok"
+                (cat pfx "(def f ((u (or bool Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f t) (f nil) (f 5))) 0)\n")
+                nil "(1 1 1)"))
+         (f11 (check-contract-case alien eval-bin work "pin_or_pair_str_nocrash"
+                (cat pfx "(def f ((u (or (pair Pos i64) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f \"hi\") (f (cons 3 4)))) 0)\n")
+                nil "(1 1)"))
+         (f12 (check-contract-case alien eval-bin work "pin_or_map_str_nocrash"
+                (cat pfx "(def f ((u (or (map str Pos) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f \"hi\") (f (map \"a\" 3)))) 0)\n")
+                nil "(1 1)"))
+         (f13 (check-contract-case alien eval-bin work "pin_or_list_nil_ok"
+                (cat pfx "(def f ((u (or (list i64) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f nil) (f (list 1)) (f 5))) 0)\n")
+                nil "(1 1 1)"))
+         (f14 (check-contract-case alien eval-bin work "pin_nested_or_nom_bad"
+                "(data Shape (Dot) (Box i64))\n(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n(def f ((u (or (vec i64) (or BigShape str)))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+                t ""))
+         (f15 (check-contract-case alien eval-bin work "pin_nested_or_alias_nom_bad"
+                "(data Shape (Dot) (Box i64))\n(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n(type UShape (or BigShape str))\n(def f ((u (or (vec i64) UShape))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+                t ""))
+         (f16 (check-contract-case alien eval-bin work "pin_nested_or_opt_nom_bad"
+                "(data Shape (Dot) (Box i64))\n(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n(def f ((u (or (vec i64) (or (? BigShape) str)))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+                t ""))
+         (f17 (check-contract-case alien eval-bin work "pin_nested_or_outer_nom_bad"
+                "(struct Lbl (s str) (n i64))\n(type GoodLbl (Lbl l (> (lbl-n l) 0)))\n(def f ((u (or (or (tuple sym str i64) GoodLbl) str))) -> i64 1)\n(def main () -> i64 !io (print (f (make-lbl \"x\" -1))) 0)\n"
+                t ""))
+         (f18 (check-contract-case alien eval-bin work "pin_rec_inline_field_or_bad"
+                "(def f ((u (or (record (:a (i64 x (> x 0)))) str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a -1))) 0)\n"
+                t ""))
+         (f19 (check-contract-case alien eval-bin work "pin_rec_inline_field_or_ok"
+                "(def f ((u (or (record (:a (i64 x (> x 0)))) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f (map ':a 5)) (f \"s\"))) 0)\n"
+                nil "(1 1)"))
+         (f20 (check-contract-type-reject alien work "pin_bad_or_alias_pred"
+                (cat "(type BadOr (or (i64 x (> x \"z\")) str))\n(def f ((u BadOr)) -> i64 1)\n" mn)
+                "expected numeric"))
+         (f21 (check-contract-type-reject alien work "pin_bad_pair_alias_in_or"
+                (cat "(type BadPair (pair (i64 x (car x)) str))\n(def f ((u (or BadPair str))) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (p22 (jpath work "pin_or_list_any_nil.aln"))
+         (_ (write-file p22
+              (cat pfx "(def f ((u (or (list any) Pos))) -> i64 1)\n"
+                   "(def g ((u (or list Pos))) -> i64 1)\n"
+                   "(def main () -> i64 !io (print (list (f nil) (f (list 1)) (g nil) (g (list 1)))) 0)\n")))
+         (b22 (jpath work "pin_or_list_any_nil"))
+         (c22 (exec-tmo "15" (list alien "--check-contracts" "-O1" "--file" p22 "--bin" b22)))
+         (r22 (if (fx= (at c22 0) 0) (exec-tmo "15" (list b22 "--call" "main")) (vec 1 "" (at c22 2))))
+         (f22 (report (and (fx= (at r22 0) 0) (has-sub (at r22 1) "(1 1 1 1)"))
+                "contract pin_or_list_any_nil_ok" (s/trunc (cat (at r22 1) (at r22 2)) 200 "..."))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22)))
+
+;; Verify one default-mode `--check-contracts` case across compiled `-O1`, `-O2 --verify-ir`, and `alien-eval --check-contracts`.
+(def- check-contract-default-case ((alien str) (eval-bin str) (work str) (name str) (src str) (expect-fail bool) (want-out str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (b1 (jpath work (cat name "_o1")))
+         (b2 (jpath work (cat name "_o2")))
+         (_ (write-file p src))
+         (c1 (exec-tmo "15" (list alien "--check-contracts" "-O1" "--file" p "--bin" b1)))
+         (c2 (exec-tmo "15" (list alien "--check-contracts" "-O2" "--verify-ir" "--file" p "--bin" b2)))
+         (ev (exec-tmo "15" (list eval-bin "--check-contracts" "--eval-file" p "--call" "main"))))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+      (report nil (cat "contract-def " name) (cat "compile failed: " (s/trunc (cat (at c1 2) (at c2 2)) 240 "...")))
+      (let* ((r1 (exec-tmo "15" (list b1 "--call" "main")))
+             (r2 (exec-tmo "15" (list b2 "--call" "main")))
+             (e1 (cat (at r1 1) (at r1 2)))
+             (e2 (cat (at r2 1) (at r2 2)))
+             (ee (cat (at ev 1) (at ev 2)))
+             (ok (if expect-fail
+                   (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at ev 0) 0))
+                        (has-sub e1 "Contract violation") (has-sub e2 "Contract violation") (has-sub ee "Contract violation"))
+                   (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ev 0) 0)
+                        (has-sub (at r1 1) want-out) (has-sub (at r2 1) want-out) (has-sub (at ev 1) want-out)))))
+        (report ok (cat "contract-def " name)
+          (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " ev=" (str (at ev 0))
+               " out=" (s/trunc (cat e1 " | " ee) 240 "...")))))))
+
+;; Verify both compiled builds and `alien-eval` reject an ill-formed type annotation with `needle`.
+(def- check-comp-eval-type-reject ((alien str) (eval-bin str) (work str) (name str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (_ (write-file p src))
+         (c1 (exec-tmo "15" (list alien "--strict-types" "--check-only" "--file" p)))
+         (ev (exec-tmo "15" (list eval-bin "--check-contracts" "--eval-file" p "--call" "main")))
+         (oc (cat (at c1 1) (at c1 2)))
+         (oe (cat (at ev 1) (at ev 2)))
+         (ok (and (not (fx= (at c1 0) 0)) (not (fx= (at ev 0) 0))
+                  (has-sub oc needle) (has-sub oe needle))))
+    (report ok (cat "comp-eval-reject " name)
+      (cat "rc=" (str (at c1 0)) " ev=" (str (at ev 0)) " out=" (s/trunc (cat oc " | " oe) 220 "...")))))
+
+;; Reject misplaced inline record-field refinements across compiler and eval, and type-check chained/generic leaf predicates.
+(def- check-rec-pos-and-leaf-tc-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         (bad-car "(type L1 (i64 x (car x)))\n(type L2 L1)\n")
+         (bad-str "(type L1 (str s (> s 0)))\n(type L2 L1)\n")
+         ;; Misplaced inline refinements inside records nested in containers, pair, and tuple must be rejected by eval too.
+         (f1 (check-comp-eval-type-reject alien eval-bin work "eval_rej_list_rec_ref"
+               (cat "(def f ((rs (list (record (:port (i64 p (> p 0))))))) -> i64 (len rs))\n" mn)
+               "expects 0 type arguments"))
+         (f2 (check-comp-eval-type-reject alien eval-bin work "eval_rej_vec_rec_ref"
+               (cat "(def f ((rs (vec (record (:port (i64 p (> p 0))))))) -> i64 (len rs))\n" mn)
+               "expects 0 type arguments"))
+         (f3 (check-comp-eval-type-reject alien eval-bin work "eval_rej_pair_rec_ref"
+               (cat "(def f ((x (pair (record (:a (i64 p (> p 0)))) i64))) -> i64 1)\n" mn)
+               "expects 0 type arguments"))
+         (f4 (check-comp-eval-type-reject alien eval-bin work "eval_rej_tuple_rec_ref"
+               (cat "(def f ((x (tuple (record (:a (i64 p (> p 0)))) i64))) -> i64 1)\n" mn)
+               "expects 0 type arguments"))
+         (f5 (check-comp-eval-type-reject alien eval-bin work "eval_rej_or_pair_rec_ref"
+               (cat "(def f ((x (or (pair (record (:a (i64 p (> p 0)))) i64) str))) -> i64 1)\n" mn)
+               "expects 0 type arguments"))
+         ;; Chained refined aliases, memoized plain helpers, generic alias applications, and inline-record union members.
+         (f6 (check-contract-type-reject alien work "leaf_tc_or_l2"
+               (cat pfx bad-car "(def f ((u (or L2 Pos))) -> i64 1)\n" mn)
+               "expected pair/list"))
+         (f7 (check-contract-type-reject alien work "leaf_tc_or_l3"
+               (cat pfx bad-car "(type L3 L2)\n(def f ((u (or L3 Pos))) -> i64 1)\n" mn)
+               "expected pair/list"))
+         (f8 (check-contract-type-reject alien work "leaf_tc_or_pair_l2"
+               (cat pfx bad-car "(def f ((u (or (pair L2 i64) Pos))) -> i64 1)\n" mn)
+               "expected pair/list"))
+         (f9 (check-contract-type-reject alien work "leaf_tc_or_rec_l2"
+               (cat pfx bad-str "(def f ((u (or (record (:a L2)) Pos))) -> i64 1)\n" mn)
+               "expected numeric"))
+         (f10 (check-contract-type-reject alien work "leaf_tc_plain_pair_ca"
+                (cat bad-car "(type P1 (pair L2 L2))\n(def f ((p P1)) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (f11 (check-contract-type-reject alien work "leaf_tc_plain_tuple_ca"
+                (cat bad-car "(type T2 (tuple L2 str))\n(def f ((t T2)) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (f12 (check-contract-type-reject alien work "leaf_tc_or_alias_l2"
+                (cat pfx bad-car "(type Q1 (or L2 Pos))\n(def f ((u Q1)) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (f13 (check-contract-type-reject alien work "leaf_tc_or_generic_alias"
+                (cat pfx "(type (Box a) (vec a))\n(type Bad (i64 x (car x)))\n(def f ((u (or (Box Bad) Pos))) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (f14 (check-contract-type-reject alien work "leaf_tc_or_refbase_generic"
+                (cat pfx "(type (Box a) (vec a))\n(type Bad (i64 x (car x)))\n(type B (Box Bad))\n(type C B)\n(def f ((u (or C Pos))) -> i64 1)\n" mn)
+                "expected pair/list"))
+         (f15 (check-contract-type-reject alien work "leaf_tc_or_inline_rec"
+                (cat "(def f ((u (or (record (:a (i64 x (car x)))) str))) -> i64 1)\n" mn)
+                "expected pair/list")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15)))
+
+;; Soundness & parity pins for deep map/pvec/tuple/fixnum/f64/nominal guards, compound write checks, and union members.
+(def- check-soundness-guard-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         ;; Inline-refined nominal header vs vec/tuple members (nominal-first dispatch must not let bad structs slip through).
+         (f1 (check-contract-default-case alien eval-bin work "guard_inline_nom_vec_any_bad"
+               "(struct Lbl (s str) (n i64))\n(type MyLbl Lbl)\n(def f ((u (or (vec any) (MyLbl l (> (lbl-n l) 0))))) -> i64 1)\n(def main () -> i64 !io (print (f (make-lbl \"x\" -1))) 0)\n"
+               t ""))
+         (f2 (check-contract-case alien eval-bin work "guard_inline_nom_tup_bad"
+               "(struct Lbl (s str) (n i64))\n(type MyLbl Lbl)\n(def f ((u (or (tuple sym str i64) (MyLbl l (> (lbl-n l) 0))))) -> i64 1)\n(def main () -> i64 !io (print (f (make-lbl \"x\" -1))) 0)\n"
+               t ""))
+         (f3 (check-contract-case alien eval-bin work "guard_inline_adt_vec_bad"
+               "(data Shape (Dot) (Box i64))\n(def f ((u (or (vec i64) (Shape s (match s ((Box w) (> w 10)) (_ t)))))) -> i64 1)\n(def main () -> i64 !io (print (f (Box 3))) 0)\n"
+               t ""))
+         ;; Deep map rejects non-map, pvec checks elements, tuple checks length, fixnum rejects 2^60, f64 rejects integers.
+         (f4 (check-contract-case alien eval-bin work "guard_deep_map_nonmap_bad"
+               (cat pfx "(def f ((u (or (map str Pos) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f5 (check-contract-case alien eval-bin work "guard_deep_map_plain_nonmap_bad"
+               (cat pfx "(def f ((u (or (map str str) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f6 (check-contract-case alien eval-bin work "guard_deep_pvec_bad"
+               (cat pfx "(def f ((u (or (pvec Pos) str))) -> i64 1)\n(def main () -> i64 !io (print (f (pvec-push (pvec-empty) -5))) 0)\n")
+               t ""))
+         (f7 (check-contract-case alien eval-bin work "guard_deep_pvec_ok"
+               (cat pfx "(def f ((u (or (pvec Pos) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f (pvec-push (pvec-empty) 5)) (f \"s\"))) 0)\n")
+               nil "(1 1)"))
+         (f8 (check-contract-default-case alien eval-bin work "guard_plain_tuple_len_bad"
+               (cat pfx "(def id (x) x)\n(def f ((v (vec (tuple Pos i64)))) -> i64 1)\n(def main () -> i64 !io (print (f (id (vec (vec 5 1 9))))) 0)\n")
+               t ""))
+         (f9 (check-contract-default-case alien eval-bin work "guard_deep_tuple_len_bad"
+               (cat pfx "(def id (x) x)\n(def f ((u (or (tuple Pos i64) (vec str)))) -> i64 1)\n(def main () -> i64 !io (print (f (id (vec 5 1 9)))) 0)\n")
+               t ""))
+         (f10 (check-contract-case alien eval-bin work "guard_bignum_not_i64_hi_bad"
+                "(def f ((u (or i64 (int x (< x 0))))) -> i64 1)\n(def main () -> i64 !io (print (f (+ 1152921504606846975 1))) 0)\n"
+                t ""))
+         (f11 (check-contract-case alien eval-bin work "guard_bignum_not_i64_lo_bad"
+                "(def f ((u (or i64 (int x (> x 0))))) -> i64 1)\n(def main () -> i64 !io (print (f (- -1152921504606846976 1))) 0)\n"
+                t ""))
+         (f12 (check-contract-case alien eval-bin work "guard_f64_not_int_bad"
+                (cat pfx "(def f ((u (or f64 Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f13 (check-contract-case alien eval-bin work "guard_f64_ok"
+                (cat pfx "(def f ((u (or f64 Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f 1.5) (f 5))) 0)\n")
+                nil "(1 1)"))
+         ;; Eval deep tuple slots and dvec rejecting raw struct values.
+         (f14 (check-contract-case alien eval-bin work "guard_deep_tuple_slot0_bad"
+                (cat pfx "(def f ((u (or (tuple Pos str) str))) -> i64 1)\n(def main () -> i64 !io (print (f (vec -5 \"a\"))) 0)\n")
+                t ""))
+         (f15 (check-contract-case alien eval-bin work "guard_deep_tuple_slot1_bad"
+                (cat pfx "(def f ((u (or (tuple str Pos) str))) -> i64 1)\n(def main () -> i64 !io (print (f (vec \"a\" -5))) 0)\n")
+                t ""))
+         (f16 (check-contract-default-case alien eval-bin work "guard_dvec_raw_struct_bad"
+                (cat pfx "(struct Pt (x i64) (y i64))\n(def id (x) x)\n(def f ((u (or (vec (or sym Pos)) str))) -> i64 1)\n(def main () -> i64 !io (print (f (id (make-pt 1 2)))) 0)\n")
+                t ""))
+         ;; Compound element write checks (inline and aliased pair/or element types) in compiled code and eval.
+         (f17 (check-contract-case alien eval-bin work "guard_wr_vec_push_pair_bad"
+                (cat pfx "(def f ((v (vec (pair Pos i64)))) -> i64 (progn (vec-push v (cons -5 1)) 1))\n(def main () -> i64 !io (print (f (vec (cons 1 2)))) 0)\n")
+                t ""))
+         (f18 (check-contract-case alien eval-bin work "guard_wr_map_put_pair_bad"
+                (cat pfx "(def f ((m (map str (pair Pos i64)))) -> i64 (progn (put m \"k\" (cons -5 1)) 1))\n(def main () -> i64 !io (print (f (map \"a\" (cons 1 2)))) 0)\n")
+                t ""))
+         (f19 (check-contract-case alien eval-bin work "guard_wr_vec_push_or_bad"
+                (cat pfx "(def f ((v (vec (or Pos str)))) -> i64 (progn (vec-push v -5) 1))\n(def main () -> i64 !io (print (f (vec \"a\"))) 0)\n")
+                t ""))
+         (f20 (check-contract-case alien eval-bin work "guard_wr_vec_push_pair_alias_bad"
+                (cat pfx "(type PP (pair Pos i64))\n(def f ((v (vec PP))) -> i64 (progn (vec-push v (cons -5 1)) 1))\n(def main () -> i64 !io (print (f (vec (cons 1 2)))) 0)\n")
+                t ""))
+         (f21 (check-contract-case alien eval-bin work "guard_wr_map_put_pair_alias_bad"
+                (cat pfx "(type PP (pair Pos i64))\n(def f ((m (map str PP))) -> i64 (progn (put m \"k\" (cons -5 1)) 1))\n(def main () -> i64 !io (print (f (map \"a\" (cons 1 2)))) 0)\n")
+                t "")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21)))
+
+;; Parity pins for nil/generic-alias/open-record/nested-nominal/map/vec/fn/generic-ADT union members and open-record match errors.
+(def- check-union-member-parity-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         (f1 (check-contract-case alien eval-bin work "parity_or_nil_pos_bad"
+               (cat pfx "(def f ((u (or nil Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+               t ""))
+         (f2 (check-contract-case alien eval-bin work "parity_or_nil_pos_ok"
+               (cat pfx "(def f ((u (or nil Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f nil) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f3 (check-contract-case alien eval-bin work "parity_or_box_pos_bad"
+               (cat pfx "(type (Box a) (vec a))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f (vec -1))) 0)\n")
+               t ""))
+         (f4 (check-contract-case alien eval-bin work "parity_or_box_pos_ok"
+               (cat pfx "(type (Box a) (vec a))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec 1)) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f5 (check-contract-case alien eval-bin work "parity_nested_or_nom_ok"
+               "(struct Lbl (s str) (n i64))\n(type GoodLbl (Lbl l (> (lbl-n l) 0)))\n(def f ((u (or (or GoodLbl i64) str))) -> i64 1)\n(def main () -> i64 !io (print (list (f (make-lbl \"x\" 5)) (f 7) (f \"a\"))) 0)\n"
+               nil "(1 1 1)"))
+         (f6 (check-contract-case alien eval-bin work "parity_open_rec_extra_key_ok"
+               (cat pfx "(def f ((u (or (record (:a Pos) &open) str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a 5 ':extra 99))) 0)\n")
+               nil "1"))
+         (f7 (check-contract-default-case alien eval-bin work "parity_or_map_pos_ok"
+               (cat pfx "(def f ((u (or map Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (map \"a\" 1)) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f7b (check-contract-default-case alien eval-bin work "parity_or_map_pos_bad"
+                (cat pfx "(def f ((u (or map Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f8 (check-contract-default-case alien eval-bin work "parity_or_vec_pos_ok"
+               (cat pfx "(def f ((u (or vec Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec 1)) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f8b (check-contract-default-case alien eval-bin work "parity_or_vec_pos_bad"
+                (cat pfx "(def f ((u (or vec Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f9 (check-contract-case alien eval-bin work "parity_or_fn_pos_ok"
+               (cat pfx "(def f ((u (or (fn (i64) i64) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (lambda ((x i64)) -> i64 x)) (f 5))) 0)\n")
+               nil "(1 1)"))
+         (f10 (check-contract-case alien eval-bin work "parity_or_fn_pos_bad"
+                (cat pfx "(def f ((u (or (fn (i64) i64) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f11 (check-contract-case alien eval-bin work "parity_or_gen_adt_pos_ok"
+                (cat pfx "(data (Opt a) (None) (Some a))\n(def f ((u (or (Opt i64) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (Some 1)) (f 5))) 0)\n")
+                nil "(1 1)"))
+         (f12 (check-contract-case alien eval-bin work "parity_or_gen_adt_pos_bad"
+                (cat pfx "(data (Opt a) (None) (Some a))\n(def f ((u (or (Opt i64) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f -5)) 0)\n")
+                t ""))
+         (f13 (check-strict-reject alien work "mty_open_rec_unknown_key"
+                (cat "(def f ((r (record (:a i64) &open))) -> i64 (match r ((record (:a x) (:b y) &open) x) (_ 0)))\n" mn)
+                "leaves its other keys untyped")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f7b f8 f8b f9 f10 f11 f12 f13)))
+
+;; Build chain of nested pair aliases `P0..Pk` to verify memoized DAG contract lowering avoids exponential blowup.
+(def- mk-pair-dag-src ((k i64)) -> str
+  (let* ((lines (mk-pair-dag-loop 1 k (list "(type P0 (i64 x (> x 0)))"))))
+    (cat (string-join (reverse lines) "\n")
+         "\n(def f ((p P" (str k) ")) -> i64 1)\n(def main () -> i64 0)\n")))
+
+;; Helper accumulating `(type Pi (pair P(i-1) P(i-1)))` declarations.
+(def- mk-pair-dag-loop ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx> i k)
+    acc
+    (let ((prev (cat "P" (str (fx- i 1)))))
+      (mk-pair-dag-loop (fx+ i 1) k (cons (cat "(type P" (str i) " (pair " prev " " prev "))") acc)))))
+
+;; Build k-level union-alias chain `(type Pi (or (pair P(i-1) P(i-1)) str))`.
+(def- mk-or-dag-loop ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx> i k)
+    acc
+    (let ((prev (cat "P" (str (fx- i 1)))))
+      (mk-or-dag-loop (fx+ i 1) k (cons (cat "(type P" (str i) " (or (pair " prev " " prev ") str))") acc)))))
+
+;; Build k-level layered schema `(type Ji (or J(i-1) (vec J(i-1)) (map str J(i-1))))`.
+(def- mk-json-dag-loop ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx> i k)
+    acc
+    (let ((prev (cat "J" (str (fx- i 1)))))
+      (mk-json-dag-loop (fx+ i 1) k (cons (cat "(type J" (str i) " (or " prev " (vec " prev ") (map str " prev ")))") acc)))))
+
+;; Build k-level nominal union-alias chain `(type Ni (or (pair N(i-1) N(i-1)) str))`.
+(def- mk-nom-or-dag-loop ((i i64) (k i64) (rhs str) (acc (list str))) -> (list str)
+  (if (fx> i k)
+    acc
+    (let* ((prev (cat "N" (str (fx- i 1))))
+           (alt (if (equal rhs "self") prev rhs)))
+      (mk-nom-or-dag-loop (fx+ i 1) k rhs
+        (cons (cat "(type N" (str i) " (or (pair " prev " " prev ") " alt "))") acc)))))
+
+;; Compile `src` with `extra` flags into `bin`, returning `(rc insns bin-bytes)` (`insns=-1` if perf unavailable).
+;; Enforces a 15 s per-compile timeout so exponential regressions fail fast instead of hanging CI.
+(def- measure-dag-compile ((perf str) (alien str) (p str) (bin str) (pout str) (extra (list str))) -> (vec i64) (!fs !exec)
+  (let* ((tmo (if (sh/exec-p "/usr/bin/timeout") (list "/usr/bin/timeout" "15") nil))
+         (args (append (list alien "-O1" "--strict-types") (append extra (list "--file" p "--bin" bin))))
+         (cmd (if (equal perf "")
+                (append tmo args)
+                (append tmo (append (list perf "stat" "-x," "-e" "instructions:u" "-o" pout) args))))
+         (r (sh/exec-cmd cmd ""))
+         (rc (at r 0))
+         (insns (if (or (equal perf "") (not (fx= rc 0)))
+                  -1
+                  (let* ((ln (line-with (s/split-lines (read-file pout)) "instructions"))
+                         (f (if (equal ln "") "" (car (s/split-char ln ",")))))
+                    (if (s/digits-p f) (int f) -1))))
+         (bsz (if (fx= rc 0) (len (read-file bin)) 0)))
+    (vec rc insns bsz)))
+
+;; Verify pair-DAG, union-alias DAG (k=8), layered schema (k=5), and default-mode P13/P14 compile linearly with small binaries.
+(def- check-pair-dag ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (p12 (jpath work "pair_dag_p12.aln"))
+         (_ (write-file p12 (mk-pair-dag-src 12)))
+         (m12 (measure-dag-compile perf alien p12 (jpath work "pair_dag_p12") (jpath work "p12.perf") (list "--check-contracts")))
+         (ok12 (and (fx= (at m12 0) 0) (fx< (at m12 2) 180000) (or (fx< (at m12 1) 0) (fx< (at m12 1) 600000000))))
+         (f1 (report ok12
+               (cat "pair-dag P12 --check-contracts (" (str (at m12 1)) "i, " (str (at m12 2)) "B <600M & <180KB)")
+               (cat "rc=" (str (at m12 0)) " insns=" (str (at m12 1)) " bytes=" (str (at m12 2)))))
+         (p13 (jpath work "pair_dag_p13.aln"))
+         (_ (write-file p13 (mk-pair-dag-src 13)))
+         (c13 (exec-tmo "15" (list alien "-O1" "--file" p13 "--bin" (jpath work "pair_dag_p13"))))
+         (f1b (report (fx= (at c13 0) 0) "pair-dag P13 default-mode compiles cleanly"
+                (cat "rc=" (str (at c13 0)) " err=" (s/trunc (at c13 2) 200 "..."))))
+         (po8 (jpath work "or_dag_k8.aln"))
+         (_ (write-file po8 (cat (string-join (reverse (mk-or-dag-loop 1 8 (list "(type P0 (i64 x (> x 0)))"))) "\n")
+                                 "\n(def f ((x P8)) -> i64 0)\n(def main () -> i64 (f \"ok\"))\n")))
+         (mo8 (measure-dag-compile perf alien po8 (jpath work "or_dag_k8") (jpath work "po8.perf") (list "--check-contracts")))
+         (oko8 (and (fx= (at mo8 0) 0) (fx< (at mo8 2) 180000) (or (fx< (at mo8 1) 0) (fx< (at mo8 1) 500000000))))
+         (f1c (report oko8
+                (cat "or-alias-dag k=8 --check-contracts (" (str (at mo8 1)) "i, " (str (at mo8 2)) "B <500M & <180KB)")
+                (cat "rc=" (str (at mo8 0)) " insns=" (str (at mo8 1)) " bytes=" (str (at mo8 2)))))
+         (pj5 (jpath work "json_dag_k5.aln"))
+         (_ (write-file pj5 (cat (string-join (reverse (mk-json-dag-loop 1 5 (list "(type J0 (or Pos str))" "(type Pos (i64 x (> x 0)))"))) "\n")
+                                 "\n(def f ((x J5)) -> i64 0)\n(def main () -> i64 (f \"ok\"))\n")))
+         (mj5 (measure-dag-compile perf alien pj5 (jpath work "json_dag_k5") (jpath work "pj5.perf") (list "--check-contracts")))
+         (okj5 (and (fx= (at mj5 0) 0) (fx< (at mj5 2) 220000) (or (fx< (at mj5 1) 0) (fx< (at mj5 1) 500000000))))
+         (f1d (report okj5
+                (cat "layered-schema k=5 --check-contracts (" (str (at mj5 1)) "i, " (str (at mj5 2)) "B <500M & <220KB)")
+                (cat "rc=" (str (at mj5 0)) " insns=" (str (at mj5 1)) " bytes=" (str (at mj5 2)))))
+         (f2 (check-contract-case alien eval-bin work "pair_dag_p2_bad"
+               (cat "(type P0 (i64 x (> x 0)))\n(type P1 (pair P0 P0))\n(type P2 (pair P1 P1))\n"
+                    "(def f ((p P2)) -> i64 (car (car p)))\n"
+                    "(def main () -> i64 !io (print (f (cons (cons 1 2) (cons 3 -4)))) 0)\n")
+               t ""))
+         (f3 (check-contract-case alien eval-bin work "pair_dag_p2_ok"
+               (cat "(type P0 (i64 x (> x 0)))\n(type P1 (pair P0 P0))\n(type P2 (pair P1 P1))\n"
+                    "(def f ((p P2)) -> i64 (car (car p)))\n"
+                    "(def main () -> i64 !io (print (f (cons (cons 1 2) (cons 3 4)))) 0)\n")
+               nil "1"))
+         (f4 (check-contract-case alien eval-bin work "or_dag_k3_bad"
+               (cat "(type P0 (i64 x (> x 0)))\n(type P1 (or (pair P0 P0) str))\n(type P2 (or (pair P1 P1) str))\n"
+                    "(def f ((x P2)) -> i64 1)\n"
+                    "(def mk ((c bool)) -> P1 (if c (cons 1 -2) \"a\"))\n"
+                    "(def main () -> i64 !io (print (f (cons (mk t) (mk nil)))) 0)\n")
+               t ""))
+         (f5 (check-contract-case alien eval-bin work "or_dag_k3_ok"
+               (cat "(type P0 (i64 x (> x 0)))\n(type P1 (or (pair P0 P0) str))\n(type P2 (or (pair P1 P1) str))\n"
+                    "(def f ((x P2)) -> i64 1)\n"
+                    "(def mk ((c bool)) -> P1 (if c (cons 1 2) \"a\"))\n"
+                    "(def main () -> i64 !io (print (list (f (cons (mk t) (mk nil))) (f \"ok\"))) 0)\n")
+               nil "(1 1)"))
+         ;; 10-level nominal or-DAG pinning bottom-up helper reuse against exponential compile blowup / OOM.
+         (pn10 (jpath work "nom_or_dag_k10.aln"))
+         (_ (write-file pn10
+              (cat (string-join (reverse (mk-nom-or-dag-loop 1 10 "str"
+                                           (list "(type N0 (Nd x (> (nd-v x) 0)))" "(struct Nd (v i64))"))) "\n")
+                   "\n(def f ((x N10)) -> i64 1)\n(def main () -> i64 (f \"ok\"))\n")))
+         (mn10 (measure-dag-compile perf alien pn10 (jpath work "nom_or_dag_k10") (jpath work "pn10.perf") (list "--check-contracts")))
+         (okn10 (and (fx= (at mn10 0) 0) (fx< (at mn10 2) 180000) (or (fx< (at mn10 1) 0) (fx< (at mn10 1) 400000000))))
+         (f6 (report okn10
+               (cat "nom-or-dag k=10 --check-contracts (" (str (at mn10 1)) "i, " (str (at mn10 2)) "B <400M & <180KB)")
+               (cat "rc=" (str (at mn10 0)) " insns=" (str (at mn10 1)) " bytes=" (str (at mn10 2)))))
+         (pn10s (jpath work "nom_or_dag_self_k10.aln"))
+         (_ (write-file pn10s
+              (cat (string-join (reverse (mk-nom-or-dag-loop 1 10 "self"
+                                           (list "(type N0 (Nd x (> (nd-v x) 0)))" "(struct Nd (v i64))"))) "\n")
+                   "\n(def f ((x N10)) -> i64 1)\n(def main () -> i64 0)\n")))
+         (mn10s (measure-dag-compile perf alien pn10s (jpath work "nom_or_dag_self_k10") (jpath work "pn10s.perf") (list "--check-contracts")))
+         (okn10s (and (not (fx= (at mn10s 0) 0)) (or (fx< (at mn10s 1) 0) (fx< (at mn10s 1) 400000000))))
+         (f7 (report okn10s
+               (cat "nom-or-dag-self k=10 clean budget reject (" (str (at mn10s 1)) "i <400M)")
+               (cat "rc=" (str (at mn10s 0)) " insns=" (str (at mn10s 1))))))
+    (+ f1 f1b f1c f1d f2 f3 f4 f5 f6 f7)))
+
+;; Repeat string `s` `n` times separated by spaces.
+(def- repeat-sp ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc " ") (repeat-sp s (fx- n 1) (cons s acc))))
+
+;; Wrap `leaf` in `n` nested unary applications `(op ...)`.
+(def- nest-app ((op str) (n i64) (leaf str)) -> str
+  (if (fx<= n 0) leaf (nest-app op (fx- n 1) (cat "(" op " " leaf ")"))))
+
+;; Wrap `leaf` in `n` nested `(pair ... i64)` types or `(cons ... 0)` values.
+(def- nest-pair ((head str) (rhs str) (n i64) (leaf str)) -> str
+  (if (fx<= n 0) leaf (nest-pair head rhs (fx- n 1) (cat "(" head " " leaf " " rhs ")"))))
+
+;; Eval parity across nested-or record positions, optional records in containers, strict values joins, and deep unions.
+(def- check-nested-or-eval-and-deep-parity ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((mn "(def main () -> i64 0)\n")
+         (r "(record (:b (i64 p (> p 0))))")
+         (e0 "expects 0 type arguments")
+         (f1 (check-comp-eval-type-reject alien eval-bin work "eval_rej_vec_or_r" (cat "(def f ((x (vec (or " r " str)))) -> i64 0)\n" mn) e0))
+         (f2 (check-comp-eval-type-reject alien eval-bin work "eval_rej_list_or_r" (cat "(def f ((x (list (or " r " str)))) -> i64 0)\n" mn) e0))
+         (f3 (check-comp-eval-type-reject alien eval-bin work "eval_rej_map_or_r" (cat "(def f ((x (map str (or " r " str)))) -> i64 0)\n" mn) e0))
+         (f4 (check-comp-eval-type-reject alien eval-bin work "eval_rej_pair_or_r" (cat "(def f ((x (pair (or " r " str) i64))) -> i64 0)\n" mn) e0))
+         (f5 (check-comp-eval-type-reject alien eval-bin work "eval_rej_tuple_or_r" (cat "(def f ((x (tuple (or " r " str) i64))) -> i64 0)\n" mn) e0))
+         (f6 (check-comp-eval-type-reject alien eval-bin work "eval_rej_vec_opt_or_r" (cat "(def f ((x (vec (? (or " r " str))))) -> i64 0)\n" mn) e0))
+         (f7 (check-comp-eval-type-reject alien eval-bin work "eval_rej_opt_vec_or_r" (cat "(def f ((x (? (vec (or " r " str))))) -> i64 0)\n" mn) e0))
+         (f8 (check-comp-eval-type-reject alien eval-bin work "eval_rej_or_vec_or_r" (cat "(def f ((x (or (vec (or " r " str)) i64))) -> i64 0)\n" mn) e0))
+         (f9 (check-comp-eval-type-reject alien eval-bin work "eval_rej_rec_or_r" (cat "(def f ((x (record (:a (or " r " str))))) -> i64 0)\n" mn) e0))
+         (f9b (check-comp-eval-type-reject alien eval-bin work "eval_rej_rec_opt_field_or_r" (cat "(def f ((x (record (:a :opt (or " r " str))))) -> i64 0)\n" mn) e0))
+         (f10 (check-comp-eval-type-reject alien eval-bin work "eval_rej_or_rec_or_r" (cat "(def f ((x (or (record (:a (or " r " str))) i64))) -> i64 0)\n" mn) e0))
+         (f11 (check-comp-eval-type-reject alien eval-bin work "eval_rej_vec_opt_r" (cat "(def f ((x (vec (? " r ")))) -> i64 0)\n" mn) e0))
+         (f12 (check-comp-eval-type-reject alien eval-bin work "eval_rej_pair_opt_r" (cat "(def f ((x (pair (? " r ") i64))) -> i64 0)\n" mn) e0))
+         ;; Valid top-level record positions enforced across compiler and eval.
+         (f13 (check-contract-case alien eval-bin work "rec_pos_or_or_r_bad"
+                (cat "(def f ((x (or (or " r " str) i64))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':b -1))) 0)\n") t ""))
+         (f14 (check-contract-case alien eval-bin work "rec_pos_rec_nested_bad"
+                (cat "(def f ((x (record (:a (? " r "))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a (map ':b -1)))) 0)\n") t ""))
+         (f15 (check-contract-case alien eval-bin work "rec_pos_rec_field_or_bad"
+                "(def f ((x (record (:a (or (i64 p (> p 0)) str))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':a -1))) 0)\n" t ""))
+         ;; Self-nested generic alias in union and deep (>32) pair chain in union.
+         (f16 (check-contract-case alien eval-bin work "parity_box_box_pos_bad"
+                "(type (Box a) (vec a))\n(type Pos (i64 x (> x 0)))\n(def f ((u (or (Box (Box Pos)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f (vec (vec -1)))) 0)\n" t ""))
+         (f17 (check-contract-case alien eval-bin work "parity_box_box_pos_ok"
+                "(type (Box a) (vec a))\n(type Pos (i64 x (> x 0)))\n(def f ((u (or (Box (Box Pos)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (vec (vec 5))) (f 5))) 0)\n" nil "(1 1)"))
+         (p33t (nest-pair "pair" "i64" 33 "Pos"))
+         (p33b (nest-pair "cons" "0" 33 "-1"))
+         (p33g (nest-pair "cons" "0" 33 "5"))
+         (f18 (check-contract-case alien eval-bin work "parity_deep_pair33_bad"
+                (cat "(type Pos (i64 x (> x 0)))\n(def f ((u (or " p33t " str))) -> i64 1)\n(def main () -> i64 !io (print (f " p33b ")) 0)\n") t ""))
+         (f19 (check-contract-case alien eval-bin work "parity_deep_pair33_ok"
+                (cat "(type Pos (i64 x (> x 0)))\n(def f ((u (or " p33t " str))) -> i64 1)\n(def main () -> i64 !io (print (list (f " p33g ") (f \"s\"))) 0)\n") nil "(1 1)"))
+         ;; Strict join-any promotion must map primary-type over (values ...) members.
+         (f20 (check-strict-ok alien work "strict_ja_values_fn_primary"
+                (cat "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+                     "(def h ((x (or (fn (i64) i64) str))) -> i64 0)\n"
+                     "(def g ((c bool)) -> i64 (h (if c (values add1 1) \"s\")))\n"
+                     "(def main () -> i64 (g t))\n"))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f9b f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20)))
+
+;; Generic alias DAG memoization scaling, runtime enforcement, and edge cases.
+(def- check-palias-dag-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pt3 (jpath work "palias_t3_k9.aln"))
+         (_ (write-file pt3
+              (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n(type L1 (i64 x (> x 1)))\n(type L2 L1)\n"
+                   "(def f ((x (or (pair " (nest-app "T3" 9 "i64") " L2) Pos))) -> i64 0)\n(def main () -> i64 (f 5))\n")))
+         (mt3 (measure-dag-compile perf alien pt3 (jpath work "palias_t3_k9") (jpath work "pt3.perf") (list "--check-contracts")))
+         (f1 (report (and (fx= (at mt3 0) 0) (fx< (at mt3 2) 180000) (or (fx< (at mt3 1) 0) (fx< (at mt3 1) 600000000)))
+               (cat "palias-dag T3^9 --check-contracts (" (str (at mt3 1)) "i, " (str (at mt3 2)) "B <600M & <180KB)")
+               (cat "rc=" (str (at mt3 0)) " insns=" (str (at mt3 1)) " bytes=" (str (at mt3 2)))))
+         (mt3d (measure-dag-compile perf alien pt3 (jpath work "palias_t3_k9_def") (jpath work "pt3d.perf") nil))
+         (f2 (report (and (fx= (at mt3d 0) 0) (fx< (at mt3d 2) 140000) (or (fx< (at mt3d 1) 0) (fx< (at mt3d 1) 600000000)))
+               (cat "palias-dag T3^9 default (" (str (at mt3d 1)) "i, " (str (at mt3d 2)) "B <600M & <140KB)")
+               (cat "rc=" (str (at mt3d 0)) " insns=" (str (at mt3d 1)) " bytes=" (str (at mt3d 2)))))
+         (pd14 (jpath work "palias_d_k14.aln"))
+         (_ (write-file pd14
+              (cat "(type (D a) (pair a a))\n(type Pos (i64 x (> x 0)))\n(type L1 (i64 x (> x 1)))\n(type L2 L1)\n"
+                   "(def f ((x (or (pair " (nest-app "D" 14 "i64") " L2) Pos))) -> i64 0)\n(def main () -> i64 (f 5))\n")))
+         (md14 (measure-dag-compile perf alien pd14 (jpath work "palias_d_k14") (jpath work "pd14.perf") (list "--check-contracts")))
+         (f3 (report (and (fx= (at md14 0) 0) (fx< (at md14 2) 180000) (or (fx< (at md14 1) 0) (fx< (at md14 1) 600000000)))
+               (cat "palias-dag D^14 --check-contracts (" (str (at md14 1)) "i, " (str (at md14 2)) "B <600M & <180KB)")
+               (cat "rc=" (str (at md14 0)) " insns=" (str (at md14 1)) " bytes=" (str (at md14 2)))))
+         (pg9 (jpath work "palias_genfn_t3_k9.aln"))
+         (_ (write-file pg9
+              (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n"
+                   "(def (g a) ((x (or (pair " (nest-app "T3" 9 "a") " Pos) Pos))) -> i64 0)\n(def main () -> i64 (g 5))\n")))
+         (mg9 (measure-dag-compile perf alien pg9 (jpath work "palias_genfn_t3_k9") (jpath work "pg9.perf") (list "--check-contracts")))
+         (f4 (report (and (fx= (at mg9 0) 0) (fx< (at mg9 2) 180000) (or (fx< (at mg9 1) 0) (fx< (at mg9 1) 600000000)))
+               (cat "palias-dag genfn T3^9 --check-contracts (" (str (at mg9 1)) "i, " (str (at mg9 2)) "B <600M & <180KB)")
+               (cat "rc=" (str (at mg9 0)) " insns=" (str (at mg9 1)) " bytes=" (str (at mg9 2)))))
+         ;; Runtime enforcement of nested palias, mutual ctab+palias, shadowed tpset, and let/lambda/fn-collision.
+         (f5 (check-contract-case alien eval-bin work "palias_t3_4_pos_bad"
+               (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n"
+                    "(def f ((x (or (T3 (T3 (T3 (T3 Pos)))) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (let* ((a (vec 1 1 1)) (b (vec a a a)) (c (vec b b b)) (bad (vec 1 1 -1)) (b2 (vec a a bad)) (c2 (vec b b b2))) (print (f (vec c c c2)))) 0)\n")
+               t ""))
+         (f6 (check-contract-case alien eval-bin work "palias_t3_4_pos_ok"
+               (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n"
+                    "(def f ((x (or (T3 (T3 (T3 (T3 Pos)))) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (let* ((a (vec 1 1 1)) (b (vec a a a)) (c (vec b b b))) (print (f (vec c c c)))) 0)\n")
+               nil "1"))
+         (f7 (check-contract-case alien eval-bin work "palias_mutual_ctab_bad"
+               (cat "(type Pos (i64 x (> x 0)))\n(type P1 (pair Pos i64))\n(type (Box a) (vec a))\n"
+                    "(type P2 (pair (Box P1) (Box P1)))\n(type (Wrap a) (pair a a))\n"
+                    "(def f ((x (or (Wrap P2) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (let* ((g (vec (cons 1 0))) (b (vec (cons -1 0))) (p (cons g b))) (print (f (cons p p)))) 0)\n")
+               t ""))
+         (f8 (check-contract-case alien eval-bin work "palias_shadow_tpset_ok"
+               (cat "(type (D a) (pair a a))\n(type Pos (i64 x (> x 0)))\n(type P2 (i64 x (> x 1)))\n"
+                    "(def f0 ((x (or (D Pos) P2))) -> i64 1)\n(def (g Pos) ((x (or (D Pos) P2))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (g (cons \"a\" \"b\"))) 0)\n")
+               nil "1"))
+         (f9 (check-contract-default-case alien eval-bin work "palias_or_nom_dedup_k8_bad"
+               (cat "(struct Nd (s str) (v i64))\n(type PosNd (Nd n (> (nd-v n) 0)))\n(type (G a) (or a a))\n(type Pos (i64 x (> x 0)))\n"
+                    "(def f ((x (or (vec any) " (nest-app "G" 8 "PosNd") " Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (make-nd \"x\" -1))) 0)\n")
+               t ""))
+         (pn12 (jpath work "palias_or_nom_k12.aln"))
+         (_ (write-file pn12
+              (cat "(struct Nd (s str) (v i64))\n(type PosNd (Nd n (> (nd-v n) 0)))\n(type (H a) (or a a))\n(type Pos (i64 x (> x 0)))\n"
+                   "(def f ((x (or (vec any) (or " (nest-app "H" 12 "i64") " PosNd) Pos))) -> i64 1)\n"
+                   "(def main () -> i64 !io (print (f (make-nd \"x\" -1))) 0)\n")))
+         (bn12 (jpath work "palias_or_nom_k12"))
+         (cn12 (exec-tmo "15" (list alien "-O1" "--check-contracts" "--file" pn12 "--bin" bn12)))
+         (rn12 (if (fx= (at cn12 0) 0) (exec-tmo "15" (list bn12 "--call" "main")) (vec 0 "" (at cn12 2))))
+         (f9b (report (and (fx= (at cn12 0) 0) (not (fx= (at rn12 0) 0)) (has-sub (cat (at rn12 1) (at rn12 2)) "Contract violation"))
+                "palias or-nom dedup H^12 before PosNd catches bad Nd"
+                (cat "c=" (str (at cn12 0)) " r=" (str (at rn12 0)) " out=" (s/trunc (cat (at rn12 1) (at rn12 2)) 200 "..."))))
+         (f10 (check-strict-reject alien work "palias_branch_cyc"
+                "(type (R a) (pair (R a) (R a)))\n(type Pos (i64 x (> x 0)))\n(def f ((x (or (R i64) Pos))) -> i64 0)\n(def main () -> i64 0)\n"
+                "cyclic"))
+         (f11 (check-strict-reject alien work "palias_mut_branch_cyc"
+                "(type (A a) (pair (B a) (B a)))\n(type (B a) (pair (A a) (A a)))\n(type Pos (i64 x (> x 0)))\n(def f ((x (or (A i64) Pos))) -> i64 0)\n(def main () -> i64 0)\n"
+                "cyclic"))
+         ;; Palias inside let (T3^7 i64), lambda (T3^7 str), and with a same-named function compiles cleanly and scales linearly.
+         (pl7 (jpath work "palias_let_lam_t3_k7.aln"))
+         (_ (write-file pl7
+              (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n(def T3 ((x i64)) -> i64 (fx+ x 1))\n"
+                   "(def f1 () -> i64 (let (((x (or (pair " (nest-app "T3" 7 "i64") " Pos) Pos)) 5)) (T3 1)))\n"
+                   "(def f2 () -> i64 (let ((g (lambda ((y (or (pair " (nest-app "T3" 7 "str") " Pos) Pos))) -> i64 (T3 2)))) (g 5)))\n"
+                   "(def main () -> i64 (fx+ (f1) (f2)))\n")))
+         (ml7 (measure-dag-compile perf alien pl7 (jpath work "palias_let_lam_t3_k7") (jpath work "pl7.perf") (list "--check-contracts")))
+         (f12 (report (and (fx= (at ml7 0) 0) (fx< (at ml7 2) 180000) (or (fx< (at ml7 1) 0) (fx< (at ml7 1) 600000000)))
+                (cat "palias-dag let+lam+fn-collision T3^7 (" (str (at ml7 1)) "i, " (str (at ml7 2)) "B <600M & <180KB)")
+                (cat "rc=" (str (at ml7 0)) " insns=" (str (at ml7 1)) " bytes=" (str (at ml7 2))))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f9b f10 f11 f12)))
+
+;; Leaf type-check deduplication and fail-closed step-cap pins.
+(def- check-leaf-tc-cap-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n(type L1 (i64 x (car x)))\n(type L2 L1)\n")
+         (mn "(def main () -> i64 0)\n")
+         (f1 (check-contract-type-reject alien work "leaf_tc_d11_l2"
+               (cat "(type (D a) (pair a a))\n" pfx "(def f ((x (or (pair " (nest-app "D" 11 "i64") " L2) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f2 (check-contract-type-reject alien work "leaf_tc_d13_l2"
+               (cat "(type (D a) (pair a a))\n" pfx "(def f ((x (or (pair " (nest-app "D" 13 "i64") " L2) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f3 (check-contract-type-reject alien work "leaf_tc_t3_9_l2"
+               (cat "(type (T3 a) (tuple a a a))\n" pfx "(def f ((x (or (pair " (nest-app "T3" 9 "L2") " i64) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f4 (check-contract-type-reject alien work "leaf_tc_tup9_l2"
+               (cat pfx "(def f ((x (or (tuple " (repeat-sp "i64" 9 nil) " L2) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f5 (check-contract-case alien eval-bin work "leaf_tc_tup10_pos_bad"
+               (cat "(type Pos (i64 x (> x 0)))\n(def f ((x (or (tuple " (repeat-sp "i64" 9 nil) " Pos) str))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (vec 1 2 3 4 5 6 7 8 9 -1))) 0)\n") t ""))
+         (f6 (check-contract-type-reject alien work "leaf_tc_tup4100_l2"
+               (cat pfx "(def f ((x (or (tuple " (repeat-sp "i64" 4100 nil) " L2) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f7 (check-contract-type-reject alien work "leaf_tc_rec9_l2"
+               (cat pfx "(def f ((x (or (record (:a i64) (:b i64) (:c i64) (:d i64) (:e i64) (:f i64) (:g i64) (:h i64) (:i i64) (:z L2)) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f8 (check-contract-type-reject alien work "leaf_tc_pair4_l2"
+               (cat pfx "(def f ((x (or (pair (pair (pair (pair i64 i64) i64) i64) L2) Pos))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f9 (check-contract-type-reject alien work "leaf_tc_ca_helper_palias_l2"
+               (cat "(type (D a) (pair a a))\n" pfx "(type Q (pair (or " (nest-app "D" 4 "L2") " Pos) i64))\n(def f ((x Q)) -> i64 0)\n" mn)
+               "expected pair/list")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9)))
+
+;; Cross-target parity on AArch64 QEMU and Wasm32-WASI node for overlapping unions and shadowed predicates.
+(def- check-cross-target ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat
+                "(type Pos (i64 x (> x 0)))\n"
+                "(type Neg (i64 x (< x 0)))\n"
+                "(struct Pt (x i64) (y i64))\n"
+                "(type R (record (:a Pos)))\n"
+                "(newtype UserId i64)\n(newtype OrderId i64)\n"
+                "(type UPos (UserId x (> (userid-val x) 0)))\n"
+                "(type (Entry k v) (tuple i64 k (vec v)))\n"
+                "(def f-ok ((p (pair Pos i64)) (t (tuple Pos str)) (u (or (list Pos) (list str))) (v (or (vec Pos) Pt)) (w (or R (map str i64))) (n (or UPos OrderId)) (e (or (Entry str (pair Pos i64)) Neg))) -> i64\n"
+                "  (+ (car p) (+ (at t 0) 5)))\n"
+                "(print (f-ok (cons 3 1) (vec 4 \"a\") (list \"a\" \"b\") (make-pt 1 2) (map \"x\" 1) (make-userid 5) (vec 7 \"id\" (vec (cons 5 1)))))\n"))
+         (bad (cat
+                "(type Pos (i64 x (> x 0)))\n"
+                "(struct Pt (x i64) (y i64))\n"
+                "(print (let ((pt-p (lambda ((z i64)) -> bool t))) (let (((u (or Pos Pt)) -1)) 1)))\n"))
+         (bad2 (cat
+                 "(type Pos (i64 x (> x 0)))\n"
+                 "(data Shape (Dot) (Box i64))\n"
+                 "(type BigShape (Shape s (match s ((Box w) (> w 10)) (_ t))))\n"
+                 "(def f ((u (or (vec i64) BigShape))) -> i64 1)\n"
+                 "(print (f (Box 3)))\n"))
+         (bad3 (cat
+                 "(type Pos (i64 x (> x 0)))\n"
+                 "(type (Box a) (vec a))\n"
+                 "(def f ((u (or Pos (Box i64)))) -> i64 1)\n"
+                 "(print (f -5))\n"))
+         (bad4 (cat
+                 "(struct Lbl (s str) (n i64))\n"
+                 "(def f ((u (or (Lbl l (> (lbl-n l) 0)) str))) -> i64 1)\n"
+                 "(print (f (make-lbl \"x\" -1)))\n"))
+         (bad5 (cat
+                 "(data Shape (Dot) (Box i64))\n"
+                 "(def f ((u (or (Shape s (match s ((Box w) (> w 10)) (_ t))) str))) -> i64 1)\n"
+                 "(print (f (Box 3)))\n"))
+         (bad6 (cat
+                 "(type Pos (i64 x (> x 0)))\n"
+                 "(type Neg (i64 x (< x 0)))\n"
+                 "(type (Entry k v) (tuple i64 k (vec v)))\n"
+                 "(def f ((u (or (Entry str (pair Pos i64)) Neg))) -> i64 1)\n"
+                 "(print (f (vec 7 \"id\" (vec (cons -5 1)))))\n"))
+         (pok (jpath work "xt_ok.aln"))
+         (pbad (jpath work "xt_bad.aln"))
+         (pbad2 (jpath work "xt_bad2.aln"))
+         (pbad3 (jpath work "xt_bad3.aln"))
+         (pbad4 (jpath work "xt_bad4.aln"))
+         (pbad5 (jpath work "xt_bad5.aln"))
+         (pbad6 (jpath work "xt_bad6.aln"))
+         (js (jpath work "run_wasi.mjs"))
+         (_ (write-file pok src))
+         (_ (write-file pbad bad))
+         (_ (write-file pbad2 bad2))
+         (_ (write-file pbad3 bad3))
+         (_ (write-file pbad4 bad4))
+         (_ (write-file pbad5 bad5))
+         (_ (write-file pbad6 bad6))
+         (_ (write-file js (wasi-js)))
+         (qemu (sh/which "qemu-aarch64"))
+         (node (sh/which "node"))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] cross-target aarch64: qemu-aarch64 not found") 0)
+               (let* ((bo (jpath work "xt_a64_ok"))
+                      (bb (jpath work "xt_a64_bad"))
+                      (bb2 (jpath work "xt_a64_bad2"))
+                      (bb3 (jpath work "xt_a64_bad3"))
+                      (bb4 (jpath work "xt_a64_bad4"))
+                      (bb5 (jpath work "xt_a64_bad5"))
+                      (bb6 (jpath work "xt_a64_bad6"))
+                      (c1 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pok "--bin" bo)))
+                      (c2 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad "--bin" bb)))
+                      (c3 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad2 "--bin" bb2)))
+                      (c4 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad3 "--bin" bb3)))
+                      (c5 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad4 "--bin" bb4)))
+                      (c6 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad5 "--bin" bb5)))
+                      (c7 (exec-tmo "15" (list alien "--target" "aarch64-linux" "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pbad6 "--bin" bb6))))
+                 (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)) (not (fx= (at c3 0) 0))
+                         (not (fx= (at c4 0) 0)) (not (fx= (at c5 0) 0)) (not (fx= (at c6 0) 0)) (not (fx= (at c7 0) 0)))
+                   (report nil "cross-target aarch64 build" (s/trunc (cat (at c1 2) (at c2 2) (at c3 2) (at c4 2) (at c5 2) (at c6 2) (at c7 2)) 200 "..."))
+                   (let* ((r1 (exec-tmo "15" (list qemu bo)))
+                          (r2 (exec-tmo "15" (list qemu bb)))
+                          (r3 (exec-tmo "15" (list qemu bb2)))
+                          (r4 (exec-tmo "15" (list qemu bb3)))
+                          (r5 (exec-tmo "15" (list qemu bb4)))
+                          (r6 (exec-tmo "15" (list qemu bb5)))
+                          (r7 (exec-tmo "15" (list qemu bb6))))
+                     (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "12")
+                                  (not (fx= (at r2 0) 0)) (has-sub (cat (at r2 1) (at r2 2)) "Contract violation")
+                                  (not (fx= (at r3 0) 0)) (has-sub (cat (at r3 1) (at r3 2)) "Contract violation")
+                                  (not (fx= (at r4 0) 0)) (has-sub (cat (at r4 1) (at r4 2)) "Contract violation")
+                                  (not (fx= (at r5 0) 0)) (has-sub (cat (at r5 1) (at r5 2)) "Contract violation")
+                                  (not (fx= (at r6 0) 0)) (has-sub (cat (at r6 1) (at r6 2)) "Contract violation")
+                                  (not (fx= (at r7 0) 0)) (has-sub (cat (at r7 1) (at r7 2)) "Contract violation"))
+                       "cross-target aarch64 compound refinements"
+                       (cat "ok=" (str (at r1 0)) " bad=" (str (at r2 0)) " nom=" (str (at r3 0))
+                            " galias=" (str (at r4 0)) " inl_s=" (str (at r5 0)) " inl_a=" (str (at r6 0)) " tail=" (str (at r7 0)))))))))
+         (fw (if (null node)
+               (progn (print "[SKIP] cross-target wasm32: node not found") 0)
+               (let* ((wo (jpath work "xt_w_ok.wasm"))
+                      (wb (jpath work "xt_w_bad.wasm"))
+                      (wb2 (jpath work "xt_w_bad2.wasm"))
+                      (wb3 (jpath work "xt_w_bad3.wasm"))
+                      (wb4 (jpath work "xt_w_bad4.wasm"))
+                      (wb5 (jpath work "xt_w_bad5.wasm"))
+                      (wb6 (jpath work "xt_w_bad6.wasm"))
+                      (c1 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pok "--out-obj" wo)))
+                      (c2 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad "--out-obj" wb)))
+                      (c3 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad2 "--out-obj" wb2)))
+                      (c4 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad3 "--out-obj" wb3)))
+                      (c5 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad4 "--out-obj" wb4)))
+                      (c6 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad5 "--out-obj" wb5)))
+                      (c7 (exec-tmo "15" (list alien "--target" "wasm32-wasi" "--strict-types" "--check-contracts" "-O2" "--file" pbad6 "--out-obj" wb6))))
+                 (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)) (not (fx= (at c3 0) 0))
+                         (not (fx= (at c4 0) 0)) (not (fx= (at c5 0) 0)) (not (fx= (at c6 0) 0)) (not (fx= (at c7 0) 0)))
+                   (report nil "cross-target wasm32 build" (s/trunc (cat (at c1 2) (at c2 2) (at c3 2) (at c4 2) (at c5 2) (at c6 2) (at c7 2)) 200 "..."))
+                   (let* ((r1 (exec-tmo "15" (list node js wo)))
+                          (r2 (exec-tmo "15" (list node js wb)))
+                          (r3 (exec-tmo "15" (list node js wb2)))
+                          (r4 (exec-tmo "15" (list node js wb3)))
+                          (r5 (exec-tmo "15" (list node js wb4)))
+                          (r6 (exec-tmo "15" (list node js wb5)))
+                          (r7 (exec-tmo "15" (list node js wb6))))
+                     (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "12")
+                                  (not (fx= (at r2 0) 0)) (has-sub (cat (at r2 1) (at r2 2)) "Contract violation")
+                                  (not (fx= (at r3 0) 0)) (has-sub (cat (at r3 1) (at r3 2)) "Contract violation")
+                                  (not (fx= (at r4 0) 0)) (has-sub (cat (at r4 1) (at r4 2)) "Contract violation")
+                                  (not (fx= (at r5 0) 0)) (has-sub (cat (at r5 1) (at r5 2)) "Contract violation")
+                                  (not (fx= (at r6 0) 0)) (has-sub (cat (at r6 1) (at r6 2)) "Contract violation")
+                                  (not (fx= (at r7 0) 0)) (has-sub (cat (at r7 1) (at r7 2)) "Contract violation"))
+                       "cross-target wasm32 compound refinements"
+                       (cat "ok=" (str (at r1 0)) " bad=" (str (at r2 0)) " nom=" (str (at r3 0))
+                            " galias=" (str (at r4 0)) " inl_s=" (str (at r5 0)) " inl_a=" (str (at r6 0)) " tail=" (str (at r7 0))))))))))
+    (fx+ fa fw)))
+
+;; Record sort, duplicate-key, row-clash, and closed/open match diagnostic checks.
+(def- check-rec-semantics ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((mn "(def main () -> i64 0)\n")
+         (p1 (jpath work "rec_unsorted_ok.aln"))
+         (_ (write-file p1
+              (cat "(def f ((r (record (:z i64) (:a i64) (:m i64) (:b i64)))) -> i64\n"
+                   "  (match r ((record (:m vm) (:a va) (:z vz) (:b vb)) (+ va (+ vb (+ vm vz))))))\n"
+                   "(def g ((u (or (record (:tag 'a) (:x i64)) (record (:tag 'b) (:y i64))))) -> i64\n"
+                   "  (match u ((record (:tag 'a) (:x x)) x) ((record (:tag 'b) (:y y)) y)))\n"
+                   "(def main () -> i64 !io (print (list (f (map ':z 1 ':a 2 ':m 3 ':b 4)) (g (map ':tag 'b ':y 9)))) 0)\n")))
+         (b1 (jpath work "rec_unsorted_ok"))
+         (c1 (exec-tmo "15" (list alien "--strict-types" "-O1" "--file" p1 "--bin" b1)))
+         (r1 (if (fx= (at c1 0) 0) (exec-tmo "15" (list b1 "--call" "main")) (vec 1 "" (at c1 2))))
+         (f1 (report (and (fx= (at r1 0) 0) (has-sub (at r1 1) "(10 9)")) "rec-semantics unsorted-and-disjoint"
+               (s/trunc (cat (at r1 1) (at r1 2)) 200 "...")))
+         (f2 (check-strict-reject alien work "rec_dup_key"
+               (cat "(def f ((r (record (:a i64) (:a str)))) -> i64 0)\n" mn)
+               "duplicate record key"))
+         (f3 (check-strict-reject alien work "rec_row_clash"
+               (cat "(def (f r) ((a (record (:x i64) &open r)) (b (record (:y i64) &open r))) -> i64 (+ (get a ':x) (get b ':y)))\n"
+                    "(def main () -> i64 (f (map ':x 1 ':y 2) (map ':y 3 ':x 4)))\n")
+               "already lacks key"))
+         (f4 (check-strict-reject alien work "rec_unknown_key"
+               (cat "(def f ((r (record (:a i64)))) -> i64 (match r ((record (:a x) (:b y)) x)))\n" mn)
+               "is not a key of"))
+         (f5 (check-strict-reject alien work "rec_opt_on_req"
+               (cat "(def f ((r (record (:a i64)))) -> i64 (match r ((record (:a :opt x)) 1)))\n" mn)
+               "drop :opt"))
+         (p6 (jpath work "rec_lacks_req_opt.aln"))
+         (_ (write-file p6
+              (cat "(def f ((r (record (:a i64)))) -> i64\n"
+                   "  (match r ((: x (record (:a i64) (:b :opt i64))) (get x ':a))))\n" mn)))
+         (c6 (exec-tmo "15" (list alien "--strict-types" "--check-only" "--file" p6)))
+         (f6 (report (fx= (at c6 0) 0) "rec-semantics type-pat-opt-key-ok" (s/trunc (at c6 2) 200 "...")))
+         (f7 (check-strict-reject alien work "rec_closed_nonexhaustive"
+               (cat "(def f ((r (record (:a i64) (:b :opt i64)))) -> i64 (match r ((record (:a x)) x)))\n" mn)
+               "non-exhaustive"))
+         (f8 (check-strict-reject alien work "rec_opt_binder_nullable"
+               (cat "(def f ((r (record (:a i64) (:b :opt i64)))) -> i64 (match r ((record (:a a) (:b :opt b)) (fx+ a b))))\n" mn)
+               "expected"))
+         (f9 (check-strict-reject alien work "rec_union_opt_on_req"
+               (cat "(def f ((u (or (record (:a i64)) str))) -> i64 (match u ((record (:a :opt x)) 1) (_ 0)))\n" mn)
+               "drop :opt"))
+         (p10 (jpath work "rec_omits_opt_ok.aln"))
+         (_ (write-file p10
+              (cat "(def f ((r (record (:a i64) (:b :opt i64)))) -> i64\n"
+                   "  (match r ((record (:a x)) x) ((record (:a x) (:b y)) (fx+ x y)) (_ 0)))\n"
+                   "(def main () -> i64 !io (print (list (f (map ':a 5)) (f (map ':a 5 ':b 3)))) 0)\n")))
+         (b10 (jpath work "rec_omits_opt_ok"))
+         (c10 (exec-tmo "15" (list alien "--strict-types" "-O1" "--file" p10 "--bin" b10)))
+         (r10 (if (fx= (at c10 0) 0) (exec-tmo "15" (list b10 "--call" "main")) (vec 1 "" (at c10 2))))
+         (f10 (report (and (fx= (at r10 0) 0) (has-sub (at r10 1) "(5 8)")) "rec-semantics closed-pat-omits-opt-key"
+                (s/trunc (cat (at r10 1) (at r10 2)) 200 "..."))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)))
+
+;; Verify one `--strict-types --check-only` program compiles cleanly (rc=0).
+(def- check-strict-ok ((alien str) (work str) (name str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (_ (write-file p src))
+         (r (exec-tmo "15" (list alien "--strict-types" "--check-only" "--file" p))))
+    (report (fx= (at r 0) 0) (cat "strict-ok " name) (s/trunc (cat (at r 1) (at r 2)) 220 "..."))))
+
+;; Record-match analysis soundness, disjointness, coverage, admissibility, and residual typing pins.
+(def- check-rec-match-analysis-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((mn "(def main () -> i64 0)\n")
+         ;; (:b :opt y) over union with a closed member lacking :b must type y as (? i64).
+         (f1 (check-strict-reject alien work "mty_opt_union_nullable"
+               (cat "(def f ((u (or (record (:a i64)) (record (:a i64) (:b i64))))) -> i64\n"
+                    "  (match u ((record (:a x) (:b :opt y) &open) (fx+ x y))))\n" mn)
+               "expected"))
+         (f2 (check-strict-ok alien work "mty_opt_union_nullable_ok"
+               (cat "(def f ((u (or (record (:a i64)) (record (:a i64) (:b i64))))) -> i64\n"
+                    "  (match u ((record (:a x) (:b :opt y) &open) (if (null y) x (fx+ x y)))))\n" mn)))
+         ;; Closed pattern on an open record must not be accepted as exhaustive.
+         (f3 (check-strict-reject alien work "mty_closed_pat_on_open_nonexh"
+               (cat "(def f ((r (record (:a i64) &open))) -> i64 (match r ((record (:a x)) x)))\n" mn)
+               "non-exhaustive"))
+         ;; Open record with (:b i64) type-pat must not raise false "can never match".
+         (f4 (check-strict-ok alien work "mty_open_tpat_may_match"
+               (cat "(def f ((r (record (:a i64) &open))) -> i64\n"
+                    "  (match r ((: x (record (:a i64) (:b i64) &open)) (get x ':b)) (_ 0)))\n" mn)))
+         (f5 (check-strict-ok alien work "mty_closed_rec_open_tpat_ok"
+               (cat "(def f ((r (record (:a i64) (:b i64)))) -> i64\n"
+                    "  (match r ((: x (record (:a i64) &open)) (get x ':a))))\n" mn)))
+         ;; "can never match" diagnostics for disjoint type-pats and record-pats.
+         (f6 (check-strict-reject alien work "mty_tpat_lacks_req_b"
+               (cat "(def f ((r (record (:a i64)))) -> i64\n"
+                    "  (match r ((: x (record (:a i64) (:b i64))) (get x ':b)) (_ 0)))\n" mn)
+               "can never match"))
+         (f7 (check-strict-reject alien work "mty_tpat_lacks_req_a"
+               (cat "(def f ((r (record (:a i64) (:b i64)))) -> i64\n"
+                    "  (match r ((: x (record (:a i64))) (get x ':a)) (_ 0)))\n" mn)
+               "can never match"))
+         (f8 (check-strict-reject alien work "mty_tpat_sing_clash"
+               (cat "(def f ((r (record (:tag 'a) (:x i64)))) -> i64\n"
+                    "  (match r ((: x (record (:tag 'b) (:x i64))) (get x ':x)) (_ 0)))\n" mn)
+               "can never match"))
+         (f9 (check-strict-reject alien work "mty_rpat_closed_omits_req"
+               (cat "(def f ((r (record (:a i64) (:b i64)))) -> i64\n"
+                    "  (match r ((record (:a x)) x) (_ 0)))\n" mn)
+               "can never match"))
+         (f10 (check-strict-reject alien work "mty_rpat_req_missing_union"
+                (cat "(def f ((u (or (record (:a i64)) (record (:b i64))))) -> i64\n"
+                     "  (match u ((record (:c x) &open) x) (_ 0)))\n" mn)
+                "can never match"))
+         (f11 (check-strict-reject alien work "mty_rpat_sing_clash"
+                (cat "(def f ((r (record (:tag 'a) (:x i64)))) -> i64\n"
+                     "  (match r ((record (:tag 'b) (:x x)) x) (_ 0)))\n" mn)
+                "can never match"))
+         (f12 (check-strict-ok alien work "mty_rpat_req_on_open_ok"
+                (cat "(def f ((u (or (record (:a i64) &open) (record (:b i64) &open)))) -> i64\n"
+                     "  (match u ((record (:c _) &open) 1) (_ 0)))\n" mn)))
+         ;; Residual typing across arms and field cache isolation.
+         (f13 (check-strict-reject alien work "mty_residual_arm2_str"
+                (cat "(def f ((u (or (record (:tag 'a) (:v i64)) (record (:tag 'b) (:v str))))) -> i64\n"
+                     "  (match u ((record (:tag 'a) (:v n)) n) ((record (:tag 'b) (:v s)) (fx+ s 1))))\n" mn)
+                "expected"))
+         (f14 (check-strict-reject alien work "mty_residual_key_filter"
+                (cat "(def f ((u (or (record (:a i64) (:v i64)) (record (:b i64) (:v str))))) -> i64\n"
+                     "  (match u ((record (:a _) (:v n)) (fx+ n 1)) ((record (:b _) (:v s)) (fx+ s 1))))\n" mn)
+                "expected"))
+         (f15 (check-strict-reject alien work "mty_opt_nil_on_open_nonexh"
+                (cat "(def f ((r (record (:a i64) &open))) -> i64\n"
+                     "  (match r ((record (:a x) (:b :opt nil) &open) x)))\n" mn)
+                "non-exhaustive"))
+         (f16 (check-strict-ok alien work "mty_opt_dflt_exhaustive"
+                (cat "(def f ((r (record (:a i64) (:b :opt i64)))) -> i64\n"
+                     "  (match r ((record (:a x) (:b :opt y 0)) (fx+ x y))))\n" mn)))
+         (f17 (check-strict-reject alien work "mty_tpat_rec_field_nt_forge"
+                (cat "(newtype UserId i64)\n"
+                     "(def f ((r (record (:d i64)))) -> i64\n"
+                     "  (match r ((: x (record (:d UserId))) 1) (_ 0)))\n" mn)
+                "cannot be decided"))
+         (f18 (check-strict-reject alien work "mty_tpat_open_field_nt_forge"
+                (cat "(newtype UserId i64)\n"
+                     "(def f ((r (record (:a i64) &open))) -> i64\n"
+                     "  (match r ((: x (record (:a i64) (:d UserId) &open)) 1) (_ 0)))\n" mn)
+                "cannot be decided"))
+         (f19 (check-strict-reject alien work "mty_nested_rsum_cache_iso"
+                (cat "(def f ((u (or (record (:tag 'a) (:v i64)) (record (:tag 'b) (:v str))))) -> i64\n"
+                     "  (match u ((or (record (:tag 'a) (:v x)) (record (:tag 'b) (:v x))) (fx+ x 1))))\n" mn)
+                "expected"))
+         (f20 (check-strict-reject alien work "mty_req_on_opt_nonexh"
+                (cat "(def f ((r (record (:a i64) (:b :opt i64)))) -> i64 (match r ((record (:a x) (:b y)) (fx+ x y))))\n" mn)
+                "non-exhaustive"))
+         (f21 (check-strict-ok alien work "mty_opt_nil_on_closed_exh"
+                (cat "(def f ((u (or (record (:a i64)) (record (:a i64) (:b i64))))) -> i64\n"
+                     "  (match u ((record (:a x) (:b :opt nil) &open) x) ((record (:a x) (:b y) &open) (fx+ x y))))\n" mn)))
+         (f22 (check-strict-reject alien work "mty_sub_lit_nonexh"
+                (cat "(def f ((r (record (:a i64)))) -> i64 (match r ((record (:a 1)) 1)))\n" mn)
+                "non-exhaustive")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22)))
+
+;; Build an N-field record type + record pattern match fixture for Big-O guard testing.
+(def- mk-rec-match-fields ((i i64) (n i64) (facc (list str)) (pacc (list str))) -> (pair (list str) (list str))
+  (if (fx>= i n)
+    (cons (reverse facc) (reverse pacc))
+    (let ((is (str i)))
+      (mk-rec-match-fields (fx+ i 1) n
+        (cons (cat "(:k" is " i64)") facc)
+        (cons (cat "(:k" is " v" is ")") pacc)))))
+
+;; Write an N-field record pattern match fixture file and return its path.
+(def- write-rec-match-fixture ((work str) (n i64)) -> str (!fs)
+  (let* ((ps (mk-rec-match-fields 0 n nil nil))
+         (src (cat "(def f ((r (record " (string-join (car ps) " ") "))) -> i64\n"
+                   "  (match r ((record " (string-join (cdr ps) " ") ") v0)))\n"
+                   "(def main () -> i64 0)\n"))
+         (p (jpath work (cat "bigo_rec_" (str n) ".aln")))
+         (_ (write-file p src)))
+    p))
+
+;; First line of `ls` containing `key`, or "".
+(def- line-with ((ls (list str)) (key str)) -> str
+  (cond
+    ((null ls) "")
+    ((has-sub (car ls) key) (car ls))
+    (t (line-with (cdr ls) key))))
+
+;; Retired user instructions of `--emit-air --strict-types` on `p` via `perf stat`, or -1 when unavailable.
+(def- perf-rec-insns ((perf str) (alien str) (p str) (out str)) -> i64 (!fs !exec)
+  (let ((r (exec-tmo "15" (list perf "stat" "-x," "-e" "instructions:u" "-o" out
+                            alien "--emit-air" "--strict-types" "--file" p "--out" "/dev/null"))))
+    (if (not (fx= (at r 0) 0))
+      -1
+      (let* ((ln (line-with (s/split-lines (read-file out)) "instructions"))
+             (f (if (equal ln "") "" (car (s/split-char ln ",")))))
+        (if (s/digits-p f) (int f) -1)))))
+
+;; Minimum wall-clock ms over `k` runs of `--emit-air --strict-types` on `p`, returning `(rc . min-ms)`.
+(def- min-time-rec-match ((alien str) (p str) (k i64) (best i64)) -> (pair i64 i64) (!io !fs !exec)
+  (if (fx<= k 0)
+    (cons 0 best)
+    (let* ((t0 (sys-time-ns))
+           (r (exec-tmo "15" (list alien "--emit-air" "--strict-types" "--file" p "--out" "/dev/null")))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (fx= (at r 0) 0))
+        (cons (at r 0) ms)
+        (min-time-rec-match alien p (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best))))))
+
+;; Guard against O(N^2)/O(N^3) blowup via deterministic `perf stat` instruction ratio (wall-clock fallback) + N=3200 compile.
+(def- check-rec-bigo ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p400 (write-rec-match-fixture work 400))
+         (p1600 (write-rec-match-fixture work 1600))
+         (p3200 (write-rec-match-fixture work 3200))
+         (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (i400 (if (equal perf "") -1 (perf-rec-insns perf alien p400 (jpath work "perf400.txt"))))
+         (i1600 (if (fx<= i400 0) -1 (perf-rec-insns perf alien p1600 (jpath work "perf1600.txt"))))
+         (f1 (if (and (fx> i400 0) (fx> i1600 0))
+               (let* ((ratio-ok (fx<= i1600 (fx* i400 9)))
+                      (bound-ok (fx< i1600 2500000000)))
+                 (report (and ratio-ok bound-ok)
+                   (cat "bigo wide-record-match N=400->" (str i400) "i, N=1600->" (str i1600) "i (<2.5G & <=9x)")
+                   (cat "i400=" (str i400) " i1600=" (str i1600))))
+               (let* ((r400 (min-time-rec-match alien p400 3 -1))
+                      (r1600 (min-time-rec-match alien p1600 3 -1))
+                      (m400 (cdr r400))
+                      (m1600 (cdr r1600))
+                      (base (if (fx> m400 25) m400 25))
+                      (ok (and (fx= (car r400) 0) (fx= (car r1600) 0)
+                               (fx<= m1600 (fx* base 12)) (fx< m1600 2000))))
+                 (report ok
+                   (cat "bigo wide-record-match N=400->" (str m400) "ms, N=1600->" (str m1600) "ms (<2000ms & <=12x)")
+                   (cat "rc400=" (str (car r400)) " rc1600=" (str (car r1600)) " m400=" (str m400) " m1600=" (str m1600))))))
+         (r3200 (exec-tmo "15" (list alien "--emit-air" "--strict-types" "--file" p3200 "--out" "/dev/null")))
+         (f2 (report (fx= (at r3200 0) 0) "bigo wide-record-match N=3200 compiles strict"
+               (cat "rc=" (str (at r3200 0)) " err=" (s/trunc (at r3200 2) 200 "...")))))
+    (fx+ f1 f2)))
+
+;; Build 3-field record schema DAG `S0..Sk` (each `Si` has `:primary`, `:backup`, `:extra` of `Si-1`).
+(def- mk-rec3-dag ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (let ((p (cat "S" (str (fx- i 1)))))
+      (mk-rec3-dag (fx+ i 1) k
+        (cons (cat "(type S" (str i) " (record (:primary " p ") (:backup " p ") (:extra " p ")))") acc)))))
+
+;; Build binary record DAG `R0..Rk` (`Ri = (record (:a Ri-1) (:b Ri-1))`).
+(def- mk-rec2-dag ((pfx str) (i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (let ((p (cat pfx (str (fx- i 1)))))
+      (mk-rec2-dag pfx (fx+ i 1) k
+        (cons (cat "(type " pfx (str i) " (record (:a " p ") (:b " p ")))") acc)))))
+
+;; Build `n` distinct `(type A<i> i64)` aliases and their space-joined names `(defs . names)`.
+(def- mk-i64-aliases ((i i64) (n i64) (dacc (list str)) (nacc (list str))) -> (pair str str)
+  (if (fx>= i n)
+    (cons (string-join (reverse dacc) "\n") (string-join (reverse nacc) " "))
+    (let ((nm (cat "A" (str i))))
+      (mk-i64-aliases (fx+ i 1) n (cons (cat "(type " nm " i64)") dacc) (cons nm nacc)))))
+
+;; Soundness, parity, key-collision, depth-boundary, and guard regression pins for compound/generic unions.
+(def- check-memo-soundness-and-parity-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n(type Big (i64 x (> x 100)))\n")
+         (mn "(def main () -> i64 0)\n")
+         (t520 (repeat-sp "i64" 520 nil))
+         (t1000 (repeat-sp "a" 1000 nil))
+         ;; Large unrelated generic applications must not fail open unit-wide or drop leaf type checks.
+         (f1 (check-contract-case alien eval-bin work "memo_unrelated_key520_bad"
+               (cat pfx "(type (Box a) (vec a))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n"
+                    "(def g ((y (Box (tuple " t520 ")))) -> i64 0)\n(def main () -> i64 !io (print (f -3)) 0)\n") t ""))
+         (f2 (check-contract-case alien eval-bin work "memo_five_w1000_bad"
+               (cat pfx "(type (Box a) (vec a))\n(type (W a) (tuple " t1000 "))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n"
+                    "(def g ((a (W i64)) (b (W str)) (c (W bool)) (d (W f64)) (e (W sym))) -> i64 0)\n(def main () -> i64 !io (print (f (vec -1))) 0)\n") t ""))
+         (f3 (check-contract-type-reject alien work "memo_five_w1000_leaf_tc"
+               (cat pfx "(type L1 (i64 x (car x)))\n(type L2 L1)\n(type (Box a) (vec a))\n(type (W a) (tuple " t1000 "))\n"
+                    "(def f ((u (or (Box L2) Pos))) -> i64 1)\n"
+                    "(def g ((a (W i64)) (b (W str)) (c (W bool)) (d (W f64)) (e (W sym))) -> i64 0)\n" mn)
+               "expected pair/list"))
+         (f4 (check-contract-type-reject alien work "memo_poly_rec_reject"
+               (cat pfx "(type (G a) (pair a (G (pair a a))))\n(def f ((u (or (G i64) Pos))) -> i64 1)\n" mn)
+               "Type error"))
+         ;; Two-pass refinement desugaring must not redefine memoized generic helpers without predicates.
+         (p2def (cat pfx "(type (P2 a b) (pair a b))\n"))
+         (f5 (check-contract-case alien eval-bin work "twopass_p2_last_or_bad"
+               (cat p2def "(def f ((u (or (P2 i64 (or Neg Big)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 50))) 0)\n") t ""))
+         (f6 (check-contract-case alien eval-bin work "twopass_p2_last_or_ok"
+               (cat p2def "(def f ((u (or (P2 i64 (or Neg Big)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (list (f (cons 1 200)) (f (cons 1 -5)) (f 3))) 0)\n") nil "(1 1 1)"))
+         (f7 (check-contract-case alien eval-bin work "twopass_p2_both_or_bad"
+               (cat p2def "(def f ((u (or (P2 (or Pos str) (or Neg Big)) Pos))) -> i64 1)\n(def main () -> i64 !io (let (((a (or i64 str)) -5)) (print (f (cons a 200)))) 0)\n") t ""))
+         (f8 (check-contract-case alien eval-bin work "twopass_p2_last_pair_bad"
+               (cat p2def "(def f ((u (or (P2 i64 (pair Neg Big)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 (cons 5 200)))) 0)\n") t ""))
+         (f9 (check-contract-case alien eval-bin work "twopass_p2_last_vec_bad"
+               (cat p2def "(def f ((u (or (P2 i64 (vec Neg)) Pos))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 (vec 5)))) 0)\n") t ""))
+         ;; Injective memo keys: spaces in |...| symbols, adjacent symbol boundaries, and paren grouping.
+         (spdef (cat p2def "(type |pos str| Pos)\n(type |str i64| str)\n(def f1 ((u (or (P2 |pos str| i64) Pos))) -> i64 1)\n(def f2 ((u (or (P2 Pos |str i64|) Pos))) -> i64 1)\n"))
+         (f10 (check-contract-case alien eval-bin work "key_space_sym_ok" (cat spdef "(def main () -> i64 !io (print (f2 (cons 5 \"hi\"))) 0)\n") nil "1"))
+         (f11 (check-contract-case alien eval-bin work "key_space_sym_bad" (cat spdef "(def main () -> i64 !io (print (f2 (cons -5 \"hi\"))) 0)\n") t ""))
+         (f12 (check-contract-case alien eval-bin work "key_sep_ab_c_ok"
+               (cat p2def "(type ab Pos)\n(type c str)\n(type a str)\n(type bc Pos)\n"
+                    "(def f1 ((u (or (P2 ab c) Pos))) -> i64 1)\n(def f2 ((u (or (P2 a bc) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (f1 (cons 5 \"s\")) (f2 (cons \"s\" 5)))) 0)\n") nil "(1 1)"))
+         (f13 (check-contract-case alien eval-bin work "key_paren_p3_ok"
+               (cat pfx "(type (P3 a b c) (tuple a b c))\n"
+                    "(def f1 ((u (or (P3 (or Pos str (or Neg bool)) Big i64) Pos))) -> i64 1)\n"
+                    "(def f2 ((u (or (P3 (or Pos str) (or Neg bool Big) i64) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (f1 (vec t 200 1)) (f2 (vec \"s\" t 1)))) 0)\n") nil "(1 1)"))
+         ;; Struct-field container/record parity with alien-eval.
+         (rr "(record (:x (i64 n (> n 0))))")
+         (e0 "expects 0 type arguments")
+         (f14 (check-comp-eval-type-reject alien eval-bin work "struct_fld_vec_or_r" (cat "(struct W (a (vec (or " rr " str))))\n" mn) e0))
+         (f15 (check-comp-eval-type-reject alien eval-bin work "struct_fld_list_or_r" (cat "(struct W (a (list (or " rr " str))))\n" mn) e0))
+         (f16 (check-comp-eval-type-reject alien eval-bin work "struct_fld_tuple_or_r" (cat "(struct W (a (tuple (or " rr " str) i64)))\n" mn) e0))
+         (f17 (check-comp-eval-type-reject alien eval-bin work "struct_fld_vec_r" (cat "(struct W (a (vec " rr ")))\n" mn) e0))
+         ;; Depth >= 128 enforced up to 255 and fail-closed at 256 in both compiler and eval.
+         (f18 (check-contract-case alien eval-bin work "depth_128_bad"
+               (cat pfx "(def f ((u (or " (nest-pair "pair" "i64" 128 "Pos") " str))) -> i64 1)\n(def main () -> i64 !io (print (f " (nest-pair "cons" "0" 128 "-1") ")) 0)\n") t ""))
+         (f19 (check-contract-case alien eval-bin work "depth_130_bad"
+               (cat pfx "(def f ((u (or " (nest-pair "pair" "i64" 130 "Pos") " str))) -> i64 1)\n(def main () -> i64 !io (print (f " (nest-pair "cons" "0" 130 "-1") ")) 0)\n") t ""))
+         (f20 (check-contract-case alien eval-bin work "depth_255_bad"
+               (cat pfx "(def f ((u (or " (nest-pair "pair" "i64" 255 "Pos") " str))) -> i64 1)\n(def main () -> i64 !io (print (f " (nest-pair "cons" "0" 255 "-1") ")) 0)\n") t ""))
+         (f21 (check-contract-case alien eval-bin work "depth_255_ok"
+               (cat pfx "(def f ((u (or " (nest-pair "pair" "i64" 255 "Pos") " str))) -> i64 1)\n(def main () -> i64 !io (print (list (f " (nest-pair "cons" "0" 255 "5") ") (f \"s\"))) 0)\n") nil "(1 1)"))
+         (f22 (check-comp-eval-type-reject alien eval-bin work "depth_256_fail_closed"
+               (cat pfx "(def f ((u (or " (nest-pair "pair" "i64" 256 "Pos") " str))) -> i64 1)\n" mn) "too deeply nested"))
+         ;; Type parameter shadowing a struct name must not reuse the global (Box Pt) helper, and tpset-unsafe inline generic leaves are type-checked.
+         (f23 (check-contract-case alien eval-bin work "tpset_nom_shadow_box_ok"
+               (cat pfx "(struct Pt (x i64))\n(type (Box a) (vec a))\n"
+                    "(def h ((u (or (Box Pt) Pos))) -> i64 1)\n"
+                    "(def (g Pt) ((u (or (Box Pt) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (h (vec (make-pt 1))) (g (vec \"s\")))) 0)\n") nil "(1 1)"))
+         (f24 (check-contract-type-reject alien work "tpset_unsafe_palias_leaf_tc"
+               (cat pfx "(struct Pt (x i64))\n(type L1 (i64 x (car x)))\n(type L2 L1)\n(type (P2 a b) (pair a b))\n"
+                    "(def (g Pt) ((u (or (P2 Pt L2) (i64 x (> x 0)))) (p Pt)) -> i64 1)\n" mn)
+               "expected pair/list")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24)))
+
+;; Linear scaling pins for 0-arity record alias DAGs, struct/data/mv-let generic seeds, wide nominal unions, and large hygiene walks.
+(def- check-record-dag-and-wide-union-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Port (i64 x (and (> x 0) (< x 65536))))\n(type S0 (record (:host str) (:port Port)))\n")
+         ;; 3-field record schema nested 6 and 7 deep compiles linearly with small binary size.
+         (ps6 (jpath work "rec_dag_s6.aln"))
+         (_ (write-file ps6 (cat pfx (mk-rec3-dag 1 6 nil) "\n(def f ((u (or S6 str))) -> i64 1)\n(def main () -> i64 (f \"ok\"))\n")))
+         (ms6 (measure-dag-compile perf alien ps6 (jpath work "rec_dag_s6") (jpath work "s6.perf") (list "--check-contracts")))
+         (f1 (report (and (fx= (at ms6 0) 0) (fx< (at ms6 2) 220000) (or (fx< (at ms6 1) 0) (fx< (at ms6 1) 1200000000)))
+               (cat "rec-dag 3-field S6 --check-contracts (" (str (at ms6 1)) "i, " (str (at ms6 2)) "B <1.2G & <220KB)")
+               (cat "rc=" (str (at ms6 0)) " insns=" (str (at ms6 1)) " bytes=" (str (at ms6 2)))))
+         (ps7 (jpath work "rec_dag_s7.aln"))
+         (_ (write-file ps7 (cat pfx (mk-rec3-dag 1 7 nil) "\n(def f ((u (or S7 str))) -> i64 1)\n(def main () -> i64 (f \"ok\"))\n")))
+         (ms7 (measure-dag-compile perf alien ps7 (jpath work "rec_dag_s7") (jpath work "s7.perf") (list "--check-contracts")))
+         (f2 (report (and (fx= (at ms7 0) 0) (fx< (at ms7 2) 220000) (or (fx< (at ms7 1) 0) (fx< (at ms7 1) 1500000000)))
+               (cat "rec-dag 3-field S7 --check-contracts (" (str (at ms7 1)) "i, " (str (at ms7 2)) "B <1.5G & <220KB)")
+               (cat "rc=" (str (at ms7 0)) " insns=" (str (at ms7 1)) " bytes=" (str (at ms7 2)))))
+         ;; Binary record DAGs: refined (or R10 str), (pair R9 i64), and unrefined (or U10 Pos).
+         (pr10 (jpath work "rec_dag_r10.aln"))
+         (_ (write-file pr10 (cat "(type Pos (i64 x (> x 0)))\n(type R0 (record (:v Pos)))\n" (mk-rec2-dag "R" 1 10 nil)
+                                  "\n(type U0 (record (:v i64)))\n" (mk-rec2-dag "U" 1 10 nil)
+                                  "\n(def f1 ((u (or R10 str))) -> i64 1)\n(def f2 ((p (pair R9 i64))) -> i64 1)\n(def f3 ((u (or U10 Pos))) -> i64 1)\n(def main () -> i64 (fx+ (f1 \"s\") (f3 5)))\n")))
+         (mr10 (measure-dag-compile perf alien pr10 (jpath work "rec_dag_r10") (jpath work "r10.perf") (list "--check-contracts")))
+         (f3 (report (and (fx= (at mr10 0) 0) (fx< (at mr10 2) 220000) (or (fx< (at mr10 1) 0) (fx< (at mr10 1) 1200000000)))
+               (cat "rec-dag binary R10+pairR9+U10 (" (str (at mr10 1)) "i, " (str (at mr10 2)) "B <1.2G & <220KB)")
+               (cat "rc=" (str (at mr10 0)) " insns=" (str (at mr10 1)) " bytes=" (str (at mr10 2)))))
+         ;; Runtime enforcement on memoized 3-field record schema S1 in compiler and eval.
+         (f4 (check-contract-case alien eval-bin work "rec_dag_s1_bad_port"
+               (cat pfx (mk-rec3-dag 1 1 nil)
+                    "\n(def f ((u (or S1 str))) -> i64 1)\n(def main () -> i64 !io (let ((ok (map ':host \"a\" ':port 80)) (bad (map ':host \"a\" ':port -1))) (print (f (map ':primary ok ':backup bad ':extra ok)))) 0)\n") t ""))
+         (f5 (check-contract-case alien eval-bin work "rec_dag_s1_ok"
+               (cat pfx (mk-rec3-dag 1 1 nil)
+                    "\n(def f ((u (or S1 str))) -> i64 1)\n(def main () -> i64 !io (let ((ok (map ':host \"a\" ':port 80))) (print (list (f (map ':primary ok ':backup ok ':extra ok)) (f \"s\")))) 0)\n") nil "(1 1)"))
+         ;; Generic DAG seeds in struct fields, data variants, and mv-let binders (C24, C28, C29 pins).
+         (t3def "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n")
+         (pt3p (jpath work "palias_seeds_sdm.aln"))
+         (_ (write-file pt3p (cat t3def
+                                  "(struct Hdr (u (or (pair " (nest-app "T3" 6 "i64") " Pos) Pos)))\n"
+                                  "(data Msg (Pay (v (or (pair " (nest-app "T3" 6 "str") " Pos) Pos))))\n"
+                                  "(def f () -> i64 (mv-let ((x (or (pair " (nest-app "T3" 6 "bool") " Pos) Pos)) (y i64)) (values 5 1) y))\n"
+                                  "(def main () -> i64 (f))\n")))
+         (msdm (measure-dag-compile perf alien pt3p (jpath work "palias_seeds_sdm") (jpath work "sdm.perf") (list "--check-contracts")))
+         (f6 (report (and (fx= (at msdm 0) 0) (fx< (at msdm 2) 190000) (or (fx< (at msdm 1) 0) (fx< (at msdm 1) 600000000)))
+               (cat "palias-dag struct+data+mv-let T3^6 (" (str (at msdm 1)) "i, " (str (at msdm 2)) "B <600M & <190KB)")
+               (cat "rc=" (str (at msdm 0)) " insns=" (str (at msdm 1)) " bytes=" (str (at msdm 2)))))
+         ;; Adversarial-order DAG with 5 unrelated 1000-slot W params compiles linearly.
+         (padv (jpath work "memo_adv_order.aln"))
+         (_ (write-file padv (cat t3def "(type (W a) (tuple " (repeat-sp "a" 1000 nil) "))\n"
+                                  "(def f ((u (or (pair " (nest-app "T3" 7 "i64") " Pos) Pos))) -> i64 1)\n"
+                                  "(def g ((a (W i64)) (b (W str)) (c (W bool)) (d (W f64)) (e (W sym))) -> i64 0)\n(def main () -> i64 (f 5))\n")))
+         (madv (measure-dag-compile perf alien padv (jpath work "memo_adv_order") (jpath work "adv.perf") (list "--check-contracts")))
+         (f7 (report (and (fx= (at madv 0) 0) (fx< (at madv 2) 190000) (or (fx< (at madv 1) 0) (fx< (at madv 1) 600000000)))
+               (cat "memo adversarial-order T3^7+5xW1000 (" (str (at madv 1)) "i, " (str (at madv 2)) "B <600M & <190KB)")
+               (cat "rc=" (str (at madv 0)) " insns=" (str (at madv 1)) " bytes=" (str (at madv 2)))))
+         ;; Wide unions with a refined struct member (400 repeats, 200 distinct i64 aliases, nested 500) compile linearly.
+         (al200 (mk-i64-aliases 0 200 nil nil))
+         (pwu (jpath work "wide_nom_union.aln"))
+         (_ (write-file pwu (cat "(struct Nd (n i64))\n(type PosNd (Nd x (> (nd-n x) 0)))\n" (car al200) "\n"
+                                 "(def f1 ((u (or " (repeat-sp "i64" 400 nil) " PosNd))) -> i64 1)\n"
+                                 "(def f2 ((u (or " (cdr al200) " PosNd))) -> i64 1)\n"
+                                 "(def f3 ((u (or (vec i64) (or " (repeat-sp "i64" 500 nil) " PosNd)))) -> i64 1)\n"
+                                 "(def main () -> i64 (fx+ (f1 1) (fx+ (f2 2) (f3 3))))\n")))
+         (mwu (measure-dag-compile perf alien pwu (jpath work "wide_nom_union") (jpath work "wu.perf") (list "--check-contracts")))
+         (f8 (report (and (fx= (at mwu 0) 0) (or (fx< (at mwu 1) 0) (fx< (at mwu 1) 600000000)))
+               (cat "wide nominal unions (400 rep + 200 alias + 500 nest) (" (str (at mwu 1)) "i <600M)")
+               (cat "rc=" (str (at mwu 0)) " insns=" (str (at mwu 1)))))
+         ;; Hygiene check past old 4,096-step cap still rejects use-site shadowing.
+         (f9 (check-contract-type-reject alien work "hygiene_tup4100_shadow_rej"
+               (cat "(def ok-p ((x i64)) -> bool (> x 0))\n(type Ok (i64 x (ok-p x)))\n"
+                    "(type BigT (tuple " (repeat-sp "i64" 4100 nil) " Ok))\n"
+                    "(def f ((ok-p i64) (t BigT)) -> i64 ok-p)\n(def main () -> i64 0)\n")
+               "shadows there")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9)))
+
+;; Build alternating unary generic application `(a (b ... leaf))` of `n` pairs.
+(def- nest-alt ((a str) (b str) (n i64) (leaf str)) -> str
+  (if (fx<= n 0) leaf (nest-alt a b (fx- n 1) (cat "(" a " (" b " " leaf "))"))))
+
+;; Build `n` nested 2-arg generic applications `(op ... arg2)` wrapping `leaf`.
+(def- nest-app2 ((op str) (n i64) (leaf str) (arg2 str)) -> str
+  (if (fx<= n 0) leaf (nest-app2 op (fx- n 1) (cat "(" op " " leaf " " arg2 ")") arg2)))
+
+;; Build k-level linear pair-alias chain `(type Pi (pair P(i-1) i64))`.
+(def- mk-pair-chain-loop ((i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx> i k)
+    acc
+    (mk-pair-chain-loop (fx+ i 1) k
+      (cons (cat "(type P" (str i) " (pair P" (str (fx- i 1)) " i64))") acc))))
+
+;; Linear scaling pins for nested generic aliases (depth 500/1000/2000), alternating chains, and plain Box^4000.
+(def- check-nested-generic-linear-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Pos (i64 x (> x 0)))\n(type (Box a) (vec a))\n")
+         (p500 (jpath work "box_or_500.aln"))
+         (p1000 (jpath work "box_or_1000.aln"))
+         (p2000 (jpath work "box_or_2000.aln"))
+         (_ (write-file p500 (cat pfx "(def h ((y (or " (nest-app "Box" 500 "Pos") " Pos))) -> i64 0)\n(def main () -> i64 (h 5))\n")))
+         (_ (write-file p1000 (cat pfx "(def h ((y (or " (nest-app "Box" 1000 "Pos") " Pos))) -> i64 0)\n(def main () -> i64 (h 5))\n")))
+         (_ (write-file p2000 (cat pfx "(def h ((y (or " (nest-app "Box" 2000 "Pos") " Pos))) -> i64 0)\n(def main () -> i64 (h 5))\n")))
+         (m500 (measure-dag-compile perf alien p500 (jpath work "box_or_500") (jpath work "b500.perf") (list "--check-contracts")))
+         (m1000 (measure-dag-compile perf alien p1000 (jpath work "box_or_1000") (jpath work "b1000.perf") (list "--check-contracts")))
+         (m2000 (measure-dag-compile perf alien p2000 (jpath work "box_or_2000") (jpath work "b2000.perf") (list "--check-contracts")))
+         (f1 (report (and (fx= (at m500 0) 0) (fx< (at m500 2) 180000) (or (fx< (at m500 1) 0) (fx< (at m500 1) 500000000)))
+               (cat "nested-generic (or (Box^500 Pos) Pos) (" (str (at m500 1)) "i, " (str (at m500 2)) "B <500M)")
+               (cat "rc=" (str (at m500 0)) " insns=" (str (at m500 1)) " bytes=" (str (at m500 2)))))
+         (f2 (report (and (fx= (at m1000 0) 0) (fx< (at m1000 2) 180000) (or (fx< (at m1000 1) 0) (fx< (at m1000 1) 1000000000)))
+               (cat "nested-generic (or (Box^1000 Pos) Pos) (" (str (at m1000 1)) "i, " (str (at m1000 2)) "B <1G)")
+               (cat "rc=" (str (at m1000 0)) " insns=" (str (at m1000 1)) " bytes=" (str (at m1000 2)))))
+         (f3 (report (and (fx= (at m2000 0) 0) (fx< (at m2000 2) 180000)
+                          (or (fx< (at m2000 1) 0) (and (fx< (at m2000 1) 1000000000) (fx<= (at m2000 1) (fx* (at m500 1) 3)))))
+               (cat "nested-generic (or (Box^2000 Pos) Pos) (" (str (at m2000 1)) "i, " (str (at m2000 2)) "B <1G & <=3x d500)")
+               (cat "rc=" (str (at m2000 0)) " i500=" (str (at m500 1)) " i2000=" (str (at m2000 1)) " bytes=" (str (at m2000 2)))))
+         ;; Alternating A(B(...)) depth 1000 and plain (Box^4000 i64).
+         (palt (jpath work "alt_ab_1000.aln"))
+         (_ (write-file palt (cat "(type Pos (i64 x (> x 0)))\n(type (A a) (vec a))\n(type (B a) (pair a i64))\n"
+                                  "(def h ((y (or " (nest-alt "A" "B" 500 "Pos") " Pos))) -> i64 0)\n(def main () -> i64 (h 5))\n")))
+         (malt (measure-dag-compile perf alien palt (jpath work "alt_ab_1000") (jpath work "alt.perf") (list "--check-contracts")))
+         (f4 (report (and (fx= (at malt 0) 0) (fx< (at malt 2) 200000) (or (fx< (at malt 1) 0) (fx< (at malt 1) 500000000)))
+               (cat "nested-generic alternating (A (B ...))^500 (" (str (at malt 1)) "i, " (str (at malt 2)) "B <500M)")
+               (cat "rc=" (str (at malt 0)) " insns=" (str (at malt 1)) " bytes=" (str (at malt 2)))))
+         (p4k (jpath work "box_plain_4000.aln"))
+         (_ (write-file p4k (cat pfx "(def g ((y " (nest-app "Box" 4000 "i64") ")) -> i64 0)\n(def main () -> i64 0)\n")))
+         (m4k (measure-dag-compile perf alien p4k (jpath work "box_plain_4000") (jpath work "b4k.perf") (list "--check-contracts")))
+         (f5 (report (and (fx= (at m4k 0) 0) (or (fx< (at m4k 1) 0) (fx< (at m4k 1) 500000000)))
+               (cat "nested-generic plain (Box^4000 i64) (" (str (at m4k 1)) "i <500M)")
+               (cat "rc=" (str (at m4k 0)) " insns=" (str (at m4k 1)))))
+         ;; Runtime enforcement for nested unary chains (Box^5 and alternating A(B(A(B Pos)))) and leaf TC at depth 500.
+         (f6 (check-contract-case alien eval-bin work "nested_box5_bad"
+               (cat pfx "(def h ((y (or " (nest-app "Box" 5 "Pos") " Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (h (vec (vec (vec (vec (vec -3))))))) 0)\n") t ""))
+         (f7 (check-contract-case alien eval-bin work "nested_box5_ok"
+               (cat pfx "(def h ((y (or " (nest-app "Box" 5 "Pos") " Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (h (vec (vec (vec (vec (vec 3)))))) (h 7))) 0)\n") nil "(1 1)"))
+         (f8 (check-contract-case alien eval-bin work "nested_alt_ab2_bad"
+               (cat "(type Pos (i64 x (> x 0)))\n(type (A a) (vec a))\n(type (B a) (pair a i64))\n"
+                    "(def h ((y (or (A (B (A (B Pos)))) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (h (vec (cons (vec (cons -3 1)) 2)))) 0)\n") t ""))
+         (f9 (check-contract-case alien eval-bin work "nested_alt_ab2_ok"
+               (cat "(type Pos (i64 x (> x 0)))\n(type (A a) (vec a))\n(type (B a) (pair a i64))\n"
+                    "(def h ((y (or (A (B (A (B Pos)))) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (h (vec (cons (vec (cons 3 1)) 2))) (h 7))) 0)\n") nil "(1 1)"))
+         (f10 (check-contract-type-reject alien work "nested_box500_leaf_tc"
+                (cat pfx "(type L1 (i64 x (car x)))\n(type L2 L1)\n"
+                     "(def h ((y (or " (nest-app "Box" 500 "L2") " Pos))) -> i64 0)\n(def main () -> i64 0)\n")
+                "expected pair/list")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)))
+
+;; Pins for refined-newtype-only units, eval alias-chain depth parity, record-field generic aliases,
+;; expression-position name collisions, and deep union guard/seeding/dedup invariants.
+(def- check-generic-union-guard-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Pos (i64 x (> x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Refined-newtype-only unit (no other refinement syntax) across default, strict, and --check-contracts.
+         (nt-ok "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n(def use ((p Port)) -> i64 (fx+ (port-val p) 1))\n(def main () -> i64 !io (print (use (make-port 8080))) 0)\n")
+         (nt-bad "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n(def use ((p Port)) -> i64 (fx+ (port-val p) 1))\n(def main () -> i64 !io (print (use (make-port 0))) 0)\n")
+         (f1 (check-default-run alien eval-bin work "nt_only_default_ok" nt-ok "8081"))
+         (f2 (check-contract-case alien eval-bin work "nt_only_cc_ok" nt-ok nil "8081"))
+         (f3 (check-contract-case alien eval-bin work "nt_only_cc_bad" nt-bad t ""))
+         ;; 130-level pair alias chain succeeds in compiled builds AND alien-eval.
+         (p130 (cat (string-join (reverse (mk-pair-chain-loop 1 130 (list "(type P0 Pos)" "(type Pos (i64 x (> x 0)))"))) "\n")
+                    "\n(def f ((u (or P130 str))) -> i64 1)\n(def main () -> i64 !io (print (f \"ok\")) 0)\n"))
+         (f4 (check-contract-case alien eval-bin work "alias_chain_130_parity_ok" p130 nil "1"))
+         ;; Record fields of generic container aliases enforced in compiled builds and eval.
+         (f5 (check-contract-case alien eval-bin work "rec_field_gen_rv2_bad"
+               "(type Neg (i64 x (< x 0)))\n(type (Box a) (vec a))\n(type RV2 (record (:v (Box Neg))))\n(def f ((u (or RV2 str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec 5)))) 0)\n" t ""))
+         (f6 (check-contract-case alien eval-bin work "rec_field_gen_rv2_ok"
+               "(type Neg (i64 x (< x 0)))\n(type (Box a) (vec a))\n(type RV2 (record (:v (Box Neg))))\n(def f ((u (or RV2 str))) -> i64 1)\n(def main () -> i64 !io (print (list (f (map ':v (vec -5))) (f \"s\"))) 0)\n" nil "(1 1)"))
+         (f7 (check-contract-case alien eval-bin work "rec_field_gen_rb_bad"
+               "(type Neg (i64 x (< x 0)))\n(type (Box a) (vec a))\n(type (RB a) (record (:v a)))\n(def f ((u (or (RB (Box Neg)) str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec 5)))) 0)\n" t ""))
+         ;; Function sharing generic alias name with 12k-elem arg + unrelated 17k-slot Box param.
+         (f8 (check-contract-case alien eval-bin work "expr_fn_box_12k_ok"
+               (cat pfx "(type (Box a) (vec a))\n(def box ((xs (list i64))) -> i64 (len xs))\n"
+                    "(def f ((u (or (Box Pos) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (box (list " (repeat-sp "1" 12000 nil) ")) (f 5))) 0)\n") nil "(12000 1)"))
+         (pb17 (jpath work "box_tup17k_enforced_bad.aln"))
+         (_ (write-file pb17
+              (cat pfx "(type (Box a) (vec a))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n"
+                   "(def g ((y (Box (tuple " (repeat-sp "i64" 17000 nil) ")))) -> i64 0)\n"
+                   "(def main () -> i64 !io (print (f -3)) 0)\n")))
+         (bb17a (jpath work "box_tup17k_o1"))
+         (bb17b (jpath work "box_tup17k_o2"))
+         (cb17a (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O1" "--file" pb17 "--bin" bb17a)))
+         (cb17b (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O2" "--verify-ir" "--file" pb17 "--bin" bb17b)))
+         (rb17a (if (fx= (at cb17a 0) 0) (exec-tmo "15" (list bb17a "--call" "main")) (vec 0 "" (at cb17a 2))))
+         (rb17b (if (fx= (at cb17b 0) 0) (exec-tmo "15" (list bb17b "--call" "main")) (vec 0 "" (at cb17b 2))))
+         (f9 (report (and (fx= (at cb17a 0) 0) (fx= (at cb17b 0) 0)
+                          (not (fx= (at rb17a 0) 0)) (has-sub (cat (at rb17a 1) (at rb17a 2)) "Contract violation")
+                          (not (fx= (at rb17b 0) 0)) (has-sub (cat (at rb17b 1) (at rb17b 2)) "Contract violation"))
+               "contract box_tup17k_enforced_bad (-O1/-O2)"
+               (cat "c1=" (str (at cb17a 0)) " r1=" (str (at rb17a 0)) " c2=" (str (at cb17b 0)) " r2=" (str (at rb17b 0)))))
+         ;; Nominal header scanning matches only top-level scrutinee variable checks, not nested pair slots.
+         (f10 (check-contract-default-case alien eval-bin work "scan_noms_nested_var_ok"
+                (cat pfx "(struct Lbl (s str) (n i64))\n(def anyv (x) x)\n"
+                     "(def f ((u (or (pair Lbl i64) (vec any) Pos))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (anyv (make-lbl \"x\" 1)))) 0)\n") nil "1"))
+         ;; Unrefined unions do not synthesize spurious deep contract checks in compiler or eval.
+         (f11 (check-contract-default-case alien eval-bin work "unrefined_or_gate_ok"
+                (cat pfx "(def anyv (x) x)\n(def f ((u (or (pair i64 i64) str))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (anyv (cons 1 \"s\")))) 0)\n") nil "1"))
+         ;; Nested fixed-length refined vector enforces exact length inside compound unions.
+         (f12 (check-contract-default-case alien eval-bin work "nested_vec_len3_bad"
+                (cat pfx "(def anyv (x) x)\n(def f ((u (or (pair (vec Pos 3) i64) str))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (anyv (cons (vec 1 2) 0)))) 0)\n") t ""))
+         ;; Parameterized record-alias hygiene rejects local shadowing of refined field predicates.
+         (f13 (check-contract-type-reject alien work "param_rec_alias_hygiene"
+                (cat "(def ok-p ((x i64)) -> bool (> x 0))\n(type Ok (i64 x (ok-p x)))\n"
+                     "(type (RB a) (record (:a a)))\n(def f ((ok-p i64) (r (RB Ok))) -> i64 ok-p)\n" mn)
+                "shadows there"))
+         ;; Nominal header deduplication keeps repeated nominal union DAGs linear (< 500M insns).
+         (pr13 (jpath work "nom_hdr_dedup_k8.aln"))
+         (_ (write-file pr13
+              (cat "(struct Nd (s str) (v i64))\n(type PosNd (Nd n (> (nd-v n) 0)))\n(type (G a) (or a a))\n" pfx
+                   "(def f ((x (or (vec i64) " (nest-app "G" 8 "PosNd") " Pos))) -> i64 1)\n(def main () -> i64 (f 5))\n")))
+         (mr13 (measure-dag-compile perf alien pr13 (jpath work "nom_hdr_dedup_k8") (jpath work "nom_dedup.perf") (list "--check-contracts")))
+         (f14 (report (and (fx= (at mr13 0) 0) (or (fx< (at mr13 1) 0) (fx< (at mr13 1) 500000000)))
+                (cat "nom-hdr dedup G^8 (" (str (at mr13 1)) "i <500M)")
+                (cat "rc=" (str (at mr13 0)) " insns=" (str (at mr13 1)))))
+         ;; Isolated 2-arg generic DAG D2^10 memoization seeding across mv-let, struct, and data forms.
+         (d2d "(type (D2 a b) (tuple a a b))\n(type Pos (i64 x (> x 0)))\n")
+         (pmv (jpath work "seed_mvlet_d2_10.aln"))
+         (pst (jpath work "seed_struct_d2_10.aln"))
+         (pdt (jpath work "seed_data_d2_10.aln"))
+         (_ (write-file pmv (cat d2d "(def f () -> i64 (mv-let ((x (or (pair " (nest-app2 "D2" 10 "i64" "str") " Pos) Pos)) (y i64)) (values 5 1) y))\n(def main () -> i64 (f))\n")))
+         (_ (write-file pst (cat d2d "(struct Hdr (u (or (pair " (nest-app2 "D2" 10 "i64" "str") " Pos) Pos)))\n(def main () -> i64 0)\n")))
+         (_ (write-file pdt (cat d2d "(data Msg (Pay (v (or (pair " (nest-app2 "D2" 10 "i64" "str") " Pos) Pos))))\n(def main () -> i64 0)\n")))
+         (mmv (measure-dag-compile perf alien pmv (jpath work "seed_mvlet_d2_10") (jpath work "mv.perf") (list "--check-contracts")))
+         (mst (measure-dag-compile perf alien pst (jpath work "seed_struct_d2_10") (jpath work "st.perf") (list "--check-contracts")))
+         (mdt (measure-dag-compile perf alien pdt (jpath work "seed_data_d2_10") (jpath work "dt.perf") (list "--check-contracts")))
+         (f15 (report (and (fx= (at mmv 0) 0) (fx< (at mmv 2) 180000) (or (fx< (at mmv 1) 0) (fx< (at mmv 1) 400000000)))
+                (cat "mv-let D2^10 seed (" (str (at mmv 1)) "i, " (str (at mmv 2)) "B <400M)") (cat "rc=" (str (at mmv 0)) " insns=" (str (at mmv 1)))))
+         (f16 (report (and (fx= (at mst 0) 0) (fx< (at mst 2) 180000) (or (fx< (at mst 1) 0) (fx< (at mst 1) 400000000)))
+                (cat "struct D2^10 seed (" (str (at mst 1)) "i, " (str (at mst 2)) "B <400M)") (cat "rc=" (str (at mst 0)) " insns=" (str (at mst 1)))))
+         (f17 (report (and (fx= (at mdt 0) 0) (fx< (at mdt 2) 180000) (or (fx< (at mdt 1) 0) (fx< (at mdt 1) 400000000)))
+                (cat "data D2^10 seed (" (str (at mdt 1)) "i, " (str (at mdt 2)) "B <400M)") (cat "rc=" (str (at mdt 0)) " insns=" (str (at mdt 1)))))
+         ;; Isolated let/lambda DAG seeds, 2-arg type-param shadowing, interned-handle walk skip, and wide-union dedup.
+         (plt (jpath work "seed_let_d2_10.aln"))
+         (plm (jpath work "seed_lam_d2_10.aln"))
+         (_ (write-file plt (cat d2d "(def f () -> i64 (let (((x (or (pair " (nest-app2 "D2" 10 "i64" "str") " Pos) Pos)) 5)) 1))\n(def main () -> i64 (f))\n")))
+         (_ (write-file plm (cat d2d "(def f () -> i64 (let ((g (lambda ((x (or (pair " (nest-app2 "D2" 10 "i64" "str") " Pos) Pos))) -> i64 1))) (g 5)))\n(def main () -> i64 (f))\n")))
+         (mlt (measure-dag-compile perf alien plt (jpath work "seed_let_d2_10") (jpath work "lt.perf") (list "--check-contracts")))
+         (mlm (measure-dag-compile perf alien plm (jpath work "seed_lam_d2_10") (jpath work "lm.perf") (list "--check-contracts")))
+         (f18 (report (and (fx= (at mlt 0) 0) (fx< (at mlt 2) 180000) (or (fx< (at mlt 1) 0) (fx< (at mlt 1) 400000000)))
+                (cat "let D2^10 seed (" (str (at mlt 1)) "i, " (str (at mlt 2)) "B <400M)") (cat "rc=" (str (at mlt 0)) " insns=" (str (at mlt 1)))))
+         (f19 (report (and (fx= (at mlm 0) 0) (fx< (at mlm 2) 180000) (or (fx< (at mlm 1) 0) (fx< (at mlm 1) 400000000)))
+                (cat "lambda D2^10 seed (" (str (at mlm 1)) "i, " (str (at mlm 2)) "B <400M)") (cat "rc=" (str (at mlm 0)) " insns=" (str (at mlm 1)))))
+         (f20 (check-contract-case alien eval-bin work "p2_tpset_shadow_ok"
+                (cat pfx "(struct Pt (x i64))\n(type (P2 a b) (pair a b))\n"
+                     "(def h ((u (or (P2 Pt i64) Pos))) -> i64 1)\n"
+                     "(def (g Pt) ((u (or (P2 Pt i64) Pos))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (h (cons (make-pt 1) 2)) (g (cons \"s\" 2)))) 0)\n") nil "(1 1)"))
+         (pm5 (jpath work "p2_deep80_leaf_skip.aln"))
+         (_ (write-file pm5 (cat pfx "(type (P2 a b) (pair a b))\n(def f ((u (or " (nest-app2 "P2" 80 "Pos" "i64") " Pos))) -> i64 1)\n(def main () -> i64 (f 5))\n")))
+         (mm5 (measure-dag-compile perf alien pm5 (jpath work "p2_deep80_leaf_skip") (jpath work "p2_80.perf") (list "--check-contracts")))
+         (f21 (report (and (fx= (at mm5 0) 0) (or (fx< (at mm5 1) 0) (fx< (at mm5 1) 500000000)))
+                (cat "P2^80 leaf-tc handle skip (" (str (at mm5 1)) "i <500M)") (cat "rc=" (str (at mm5 0)) " insns=" (str (at mm5 1)))))
+         (pr28 (jpath work "mseen_wide_tup.aln"))
+         (t40 (cat "(tuple " (repeat-sp "i64" 40 nil) ")"))
+         (_ (write-file pr28 (cat "(struct Nd (n i64))\n(type PosNd (Nd x (> (nd-n x) 0)))\n"
+                                  "(def f ((u (or " (repeat-sp t40 160 nil) " PosNd))) -> i64 1)\n(def main () -> i64 (f (make-nd 1)))\n")))
+         (mr28 (measure-dag-compile perf alien pr28 (jpath work "mseen_wide_tup") (jpath work "mseen.perf") (list "--check-contracts")))
+         (f22 (report (and (fx= (at mr28 0) 0) (or (fx< (at mr28 1) 0) (fx< (at mr28 1) 400000000)))
+                (cat "mseen wide tuple union (" (str (at mr28 1)) "i <400M)") (cat "rc=" (str (at mr28 0)) " insns=" (str (at mr28 1)))))
+         ;; Single-file module two-pass helper index stays fresh so pass 2 does not collide with pass 1's cd_0.
+         (pr27 (jpath work "twopass_mod_fresh_idx.aln"))
+         (_ (write-file pr27
+              (cat "(module twopass_pos (export Pos P) (type Pos (i64 x (> x 0))) (type P (pair Pos i64)))\n"
+                   "(import twopass_pos :as rp)\n"
+                   "(type Q0 rp/P)\n"
+                   "(type Q1 (pair (i64 x (< x 0)) i64))\n"
+                   "(def f1 ((q (or Q1 str))) -> i64 1)\n"
+                   "(def f2 ((u (or Q0 str))) -> i64 1)\n"
+                   "(def main () -> i64 !io (print (list (f1 (cons -5 1)) (f2 (cons 5 1)))) 0)\n")))
+         (br27 (jpath work "twopass_mod_fresh_idx"))
+         (cr27 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O1" "--file" pr27 "--bin" br27)))
+         (rr27 (if (fx= (at cr27 0) 0) (exec-tmo "15" (list br27 "--call" "main")) (vec 1 "" (at cr27 2))))
+         (f23 (report (and (fx= (at cr27 0) 0) (fx= (at rr27 0) 0) (has-sub (at rr27 1) "(1 1)"))
+                "two-pass single-file module fresh helper index"
+                (cat "c=" (str (at cr27 0)) " r=" (str (at rr27 0)) " out=" (s/trunc (cat (at rr27 1) (at rr27 2)) 200 "...")))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23)))
+
+;; Build k-level two-argument pair DAG `(type (Gi a b) (pair (G(i-1) a b) (G(i-1) a b)))`.
+(def- mk-g2-dag-loop ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (let ((prev (cat "G" (str (fx- i 1)))))
+      (mk-g2-dag-loop (fx+ i 1) k
+        (cons (cat "(type (G" (str i) " a b) (pair (" prev " a b) (" prev " a b)))") acc)))))
+
+;; Build k-level argument-doubling two-arg alias chain `(type (Hi a b) (H(i-1) (pair a a) b))`.
+(def- mk-h2-dbl-loop ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (let ((prev (cat "H" (str (fx- i 1)))))
+      (mk-h2-dbl-loop (fx+ i 1) k
+        (cons (cat "(type (H" (str i) " a b) (" prev " (pair a a) b))") acc)))))
+
+;; Build k-level plain alias chain `(type A1 A0) ... (type Ak A(k-1))` over `base`.
+(def- mk-plain-alias-chain ((i i64) (k i64) (pfx str) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (mk-plain-alias-chain (fx+ i 1) k pfx
+      (cons (cat "(type " pfx (str i) " " pfx (str (fx- i 1)) ")") acc))))
+
+;; Build k-level generic alias chain `(type (W1 a) (W0 a)) ... (type (Wk a) (W(k-1) a))`.
+(def- mk-gen-alias-chain ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (mk-gen-alias-chain (fx+ i 1) k
+      (cons (cat "(type (W" (str i) " a) (W" (str (fx- i 1)) " a))") acc))))
+
+;; Verify one default-mode program (no --check-contracts) traps at runtime with `needle` in compiled `-O1` and `-O2`.
+(def- check-default-trap ((alien str) (work str) (name str) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (b1 (jpath work (cat name "_o1")))
+         (b2 (jpath work (cat name "_o2")))
+         (_ (write-file p src))
+         (c1 (exec-tmo "15" (list alien "-O1" "--file" p "--bin" b1)))
+         (c2 (exec-tmo "15" (list alien "-O2" "--verify-ir" "--file" p "--bin" b2))))
+    (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+      (report nil (cat "default-trap " name) (cat "compile failed: " (s/trunc (cat (at c1 2) (at c2 2)) 200 "...")))
+      (let* ((r1 (exec-tmo "15" (list b1 "--call" "main")))
+             (r2 (exec-tmo "15" (list b2 "--call" "main")))
+             (o1 (cat (at r1 1) (at r1 2)))
+             (o2 (cat (at r2 1) (at r2 2)))
+             (ok (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (has-sub o1 needle) (has-sub o2 needle))))
+        (report ok (cat "default-trap " name)
+          (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " out=" (s/trunc o1 200 "...")))))))
+
+;; Pins for lowered lambdas inside container/record aliases, dispatcher-body DAGs, polymorphic recursion rejection,
+;; enclosing-scope hygiene on generic alias predicates, and argument-doubling two-argument generic aliases.
+(def- check-alias-lambda-dag-hygiene-seals ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (ev "(def even-p ((x i64)) -> bool (= (mod x 2) 0))\n(type Even (i64 p (even-p p)))\n")
+         (bp "(def bigp ((x i64)) -> bool (> x 10))\n(type Big (i64 x (bigp x)))\n(type Neg (i64 x (< x 0)))\n(type (Box a) (vec a))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Refined lambdas nested in container, record, record-of-container, and parameterized aliases keep always-on guards.
+         (f1 (check-default-trap alien work "ctr_alias_lam_trap"
+               (cat ev "(type Vs (vec (i64 p (funcall (lambda ((z Even)) -> bool t) p))))\n"
+                    "(def main () -> i64 (let ((f (lambda ((v Vs)) -> i64 1))) (f (vec 3))))\n")
+               "lambda parameter z failed refinement check"))
+         (f2 (check-default-trap alien work "rec_alias_lam_trap"
+               (cat ev "(type Rv (record (:v (i64 p (funcall (lambda ((z Even)) -> bool t) p)))))\n"
+                    "(def main () -> i64 (let ((f (lambda ((r Rv)) -> i64 1))) (f (map ':v 3))))\n")
+               "lambda parameter z failed refinement check"))
+         (f3 (check-default-trap alien work "rec_ctr_alias_lam_trap"
+               (cat ev "(type Vs (vec (i64 p (funcall (lambda ((z Even)) -> bool t) p))))\n(type Rc (record (:v Vs)))\n"
+                    "(def main () -> i64 (let ((f (lambda ((r Rc)) -> i64 1))) (f (map ':v (vec 3)))))\n")
+               "lambda parameter z failed refinement check"))
+         (f4 (check-default-run alien eval-bin work "rec_alias_lam_ret_ok"
+               (cat "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+                    "(type Rr (record (:v (i64 p (> (funcall (lambda ((x i64)) -> (Port (> result 0)) x) p) 0)))))\n"
+                    "(def main () -> i64 !io (let ((f (lambda ((r Rr)) -> i64 5))) (print (f (map ':v 80)))) 0)\n") "5"))
+         ;; Dispatcher alias body containing parameter-free non-unary generic DAG compiles linearly.
+         (pm1 (jpath work "disp_body_g10.aln"))
+         (_ (write-file pm1
+              (cat "(type Pos (i64 x (> x 0)))\n"
+                   (mk-g2-dag-loop 1 10 (list "(type (G0 a b) (pair a b))"))
+                   "\n(type (Box a) (pair a (G10 Pos i64)))\n"
+                   "(def h ((y (or (Box Pos) Pos))) -> i64 1)\n(def main () -> i64 (h 5))\n")))
+         (mm1 (measure-dag-compile perf alien pm1 (jpath work "disp_body_g10") (jpath work "m1.perf") (list "--check-contracts")))
+         (f5 (report (and (fx= (at mm1 0) 0) (fx< (at mm1 2) 180000) (or (fx< (at mm1 1) 0) (fx< (at mm1 1) 500000000)))
+               (cat "disp-body non-unary DAG G10 (" (str (at mm1 1)) "i, " (str (at mm1 2)) "B <500M & <180KB)")
+               (cat "rc=" (str (at mm1 0)) " insns=" (str (at mm1 1)) " bytes=" (str (at mm1 2)))))
+         (f6 (check-contract-case alien eval-bin work "disp_body_g2_bad"
+               (cat "(type Pos (i64 x (> x 0)))\n"
+                    (mk-g2-dag-loop 1 2 (list "(type (G0 a b) (pair a b))"))
+                    "\n(type (Box a) (pair a (G2 Pos i64)))\n"
+                    "(def h ((y (or (Box Pos) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (let ((g (cons 1 2)) (b (cons -1 2))) (print (h (cons 1 (cons (cons g g) (cons g b)))))) 0)\n")
+               t ""))
+         ;; Polymorphic recursion and cyclic parameterized aliases reject cleanly without hanging.
+         (f7 (check-contract-type-reject alien work "poly_rec_vec_cyc"
+               (cat "(type Pos (i64 x (> x 0)))\n(type (G a) (vec (G (vec a))))\n(def h ((y (or (G Pos) Pos))) -> i64 1)\n" mn)
+               "cyclic type alias"))
+         (f8 (check-contract-type-reject alien work "poly_rec_pair_cyc"
+               (cat "(type Pos (i64 x (> x 0)))\n(type (D a) (pair a a))\n(type (E a) (D (E (D a))))\n(def h ((y (or (E Pos) Pos))) -> i64 1)\n" mn)
+               "cyclic type alias"))
+         (f9 (check-contract-type-reject alien work "poly_rec_2arg_mut_cyc"
+               (cat "(type Pos (i64 x (> x 0)))\n(type (G a b) (vec (G (vec a) b)))\n(def h ((y (or (G Pos i64) Pos))) -> i64 1)\n" mn)
+               "cyclic type alias"))
+         (f10 (check-contract-type-reject alien work "poly_rec_mixed_0arg_cyc"
+                (cat "(type Pos (i64 x (> x 0)))\n(type A (G i64))\n(type (G x) (pair x A))\n(def h ((y (or (G Pos) Pos))) -> i64 1)\n" mn)
+                "cyclic type alias"))
+         ;; Enclosing local bindings cannot capture a generic alias leaf predicate (hygiene diagnostic).
+         (f11 (check-contract-type-reject alien work "hyg_box_let_shadow"
+                (cat bp "(def f () -> i64 (let ((bigp (lambda ((z i64)) -> bool t))) (let (((w (or (Box (Box Big)) Neg)) (vec (vec 5)))) 7)))\n" mn)
+                "shadows there"))
+         (f12 (check-contract-type-reject alien work "hyg_box_letstar_shadow"
+                (cat bp "(def f () -> i64 (let* ((bigp (lambda ((z i64)) -> bool t)) ((w (or (Box Big) Neg)) (vec 5))) 7))\n" mn)
+                "shadows there"))
+         (f13 (check-contract-type-reject alien work "hyg_box_param_lam_shadow"
+                (cat bp "(def f ((bigp (fn (i64) bool))) -> i64 (let ((g (lambda ((y (or (Box Big) Neg))) -> i64 1))) (g (vec 50))))\n" mn)
+                "shadows there"))
+         (f14 (check-contract-case alien eval-bin work "hyg_box_noshadow_bad"
+                (cat bp "(def f () -> i64 (let (((w (or (Box (Box Big)) Neg)) (vec (vec 5)))) 7))\n(def main () -> i64 !io (print (f)) 0)\n")
+                t ""))
+         ;; Argument-doubling two-arg generic aliases compile linearly at depth 12 and enforce at runtime.
+         (pm4 (jpath work "arg_dbl_h12.aln"))
+         (_ (write-file pm4
+              (cat "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n"
+                   (mk-h2-dbl-loop 1 12 (list "(type (H0 a b) (pair a b))"))
+                   "\n(def f ((y (or (H12 Pos i64) Neg))) -> i64 1)\n(def main () -> i64 (f -1))\n")))
+         (mm4 (measure-dag-compile perf alien pm4 (jpath work "arg_dbl_h12") (jpath work "m4.perf") (list "--check-contracts")))
+         (f15 (report (and (fx= (at mm4 0) 0) (fx< (at mm4 2) 220000) (or (fx< (at mm4 1) 0) (fx< (at mm4 1) 600000000)))
+                (cat "arg-doubling H12 --check-contracts (" (str (at mm4 1)) "i, " (str (at mm4 2)) "B <600M & <220KB)")
+                (cat "rc=" (str (at mm4 0)) " insns=" (str (at mm4 1)) " bytes=" (str (at mm4 2)))))
+         (f16 (check-contract-case alien eval-bin work "arg_dbl_h3_bad"
+                (cat "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n"
+                     (mk-h2-dbl-loop 1 3 (list "(type (H0 a b) (pair a b))"))
+                     "\n(def f ((y (or (H3 Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (let* ((g (cons 1 1)) (b (cons 1 -2)) (p2 (cons g g)) (p2b (cons g b))) (print (f (cons (cons p2 p2b) 9)))) 0)\n")
+                t ""))
+         (f17 (check-contract-case alien eval-bin work "arg_dbl_h3_ok"
+                (cat "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n"
+                     (mk-h2-dbl-loop 1 3 (list "(type (H0 a b) (pair a b))"))
+                     "\n(def f ((y (or (H3 Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (let* ((g (cons 1 1)) (p2 (cons g g))) (print (list (f (cons (cons p2 p2) 9)) (f -3)))) 0)\n")
+                nil "(1 1)"))
+         (f18 (check-contract-type-reject alien work "arg_dbl_h15_hyg_fast"
+                (cat bp (mk-h2-dbl-loop 1 15 (list "(type (H0 a b) (pair a b))"))
+                     "\n(def f () -> i64 (let ((bigp (lambda ((z i64)) -> bool t))) (let (((w (or (H15 Big i64) Neg)) -1)) 1)))\n" mn)
+                "shadows there")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18)))
+
+;; Pins for dispatcher eligibility/RLE invariants, nested record-field generics, 16+ chained record
+;; aliases, cyclic aliases through dispatchers, large field type-size parity, and type-param lexical shadowing parity.
+(def- check-record-generic-cycle-parity-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n(type (Box a) (vec a))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Dispatcher-leaf walk visits nested non-unary generic aliases inside a unary dispatcher leaf.
+         (f1 (check-contract-case alien eval-bin work "disp_leaf_nonunary_bad"
+               (cat pfx "(type (D2 a b) (pair a b))\n(type (G a b) (pair a (Box (D2 (D2 b str) str))))\n"
+                    "(def f ((x (or (G Pos Neg) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (cons 1 (vec (cons (cons 5 \"a\") \"b\"))))) 0)\n") t ""))
+         (f2 (check-contract-case alien eval-bin work "disp_leaf_nonunary_ok"
+               (cat pfx "(type (D2 a b) (pair a b))\n(type (G a b) (pair a (Box (D2 (D2 b str) str))))\n"
+                    "(def f ((x (or (G Pos Neg) Pos))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (cons 1 (vec (cons (cons -5 \"a\") \"b\"))))) 0)\n") nil "1"))
+         ;; Root-nominal rule excludes unary aliases with top-level nominals from RLE dispatcher eligibility.
+         (f3 (check-contract-case alien eval-bin work "disp_root_nom_elig_ok"
+               (cat pfx "(struct Lbl (v i64))\n(type RLbl (Lbl l (> (lbl-v l) 0)))\n(type (W a) (or Lbl (vec a)))\n"
+                    "(def f ((x (or (W Pos) RLbl))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (make-lbl -5))) 0)\n") nil "1"))
+         ;; Type-parameter shadowing stops mid-chain RLE peeling in xa-ref-pf-peel.
+         (f4 (check-contract-default-case alien eval-bin work "pf_peel_tpset_shadow_ok"
+               (cat pfx "(def anyv (x) x)\n(type (B a) (list a))\n(def (h B) ((y (or (Box (B Pos)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (h (anyv (vec 99)))) 0)\n") nil "1"))
+         ;; Dispatcher applications nested inside non-unary generics stay run-length encoded rather than interned per level.
+         (pm17 (jpath work "p2_box1000_rle.aln"))
+         (_ (write-file pm17
+              (cat pfx "(type (P2 a b) (pair a b))\n(def f ((x (or (P2 " (nest-app "Box" 1000 "Pos") " i64) Pos))) -> i64 1)\n(def main () -> i64 (f 5))\n")))
+         (mm17 (measure-dag-compile perf alien pm17 (jpath work "p2_box1000_rle") (jpath work "p2_box1000.perf") (list "--check-contracts")))
+         (f5 (report (and (fx= (at mm17 0) 0) (fx< (at mm17 2) 180000) (or (fx< (at mm17 1) 0) (fx< (at mm17 1) 400000000)))
+               (cat "P2(Box^1000) RLE (" (str (at mm17 1)) "i, " (str (at mm17 2)) "B <400M & <180KB)")
+               (cat "rc=" (str (at mm17 0)) " insns=" (str (at mm17 1)) " bytes=" (str (at mm17 2)))))
+         ;; Unary generic alias wrapping another eligible dispatcher alias stays dispatcher-eligible.
+         (pm19 (jpath work "nested_disp_out1000.aln"))
+         (_ (write-file pm19
+              (cat pfx "(type (In a) (vec a))\n(type (Out a) (pair (In a) i64))\n"
+                   "(def f ((x (or " (nest-app "Out" 1000 "Pos") " Pos))) -> i64 1)\n(def main () -> i64 (f 5))\n")))
+         (mm19 (measure-dag-compile perf alien pm19 (jpath work "nested_disp_out1000") (jpath work "out1000.perf") (list "--check-contracts")))
+         (f6 (report (and (fx= (at mm19 0) 0) (fx< (at mm19 2) 180000) (or (fx< (at mm19 1) 0) (fx< (at mm19 1) 400000000)))
+               (cat "nested dispatcher Out^1000 (" (str (at mm19 1)) "i, " (str (at mm19 2)) "B <400M & <180KB)")
+               (cat "rc=" (str (at mm19 0)) " insns=" (str (at mm19 1)) " bytes=" (str (at mm19 2)))))
+         ;; Eval 1024 alias-hop cap rejects an 1100-hop alias chain cleanly.
+         (p1100 (jpath work "eval_1100_hop_cap.aln"))
+         (_ (write-file p1100
+              (cat (mk-plain-alias-chain 1 1100 "A" (list "(type A0 (pair Pos i64))" "(type Pos (i64 x (> x 0)))"))
+                   "\n(def f ((u (or A1100 str))) -> i64 1)\n(def main () -> i64 (f \"ok\"))\n")))
+         (e1100 (exec-tmo "15" (list eval-bin "--check-contracts" "--eval-file" p1100 "--call" "main")))
+         (f7 (report (and (not (fx= (at e1100 0) 0)) (has-sub (cat (at e1100 1) (at e1100 2)) "too deeply nested"))
+               "eval 1100-alias hop cap" (cat "rc=" (str (at e1100 0)) " out=" (s/trunc (cat (at e1100 1) (at e1100 2)) 200 "..."))))
+         ;; Nested generic aliases inside record fields (plain and union, all shapes) enforce in compiled and eval.
+         (f8 (check-contract-case alien eval-bin work "rec_nested_box2_bad"
+               (cat pfx "(def f ((r (record (:v (Box (Box Neg)))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec (vec 5))))) 0)\n") t ""))
+         (f9 (check-contract-case alien eval-bin work "rec_nested_pair_box_bad"
+               (cat pfx "(def f ((r (record (:v (pair Pos (Box Neg)))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (cons 5 (vec 5))))) 0)\n") t ""))
+         (f10 (check-contract-case alien eval-bin work "rec_nested_vec_box_bad"
+                (cat pfx "(def f ((r (record (:v (vec (Box Neg)))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec (vec 5))))) 0)\n") t ""))
+         (f11 (check-contract-case alien eval-bin work "rec_nested_or_box_bad"
+                (cat pfx "(def f ((r (record (:v (or (Box Neg) str))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec 5)))) 0)\n") t ""))
+         (f12 (check-contract-case alien eval-bin work "rec_nested_rb_box2_bad"
+                (cat pfx "(type (RB a) (record (:v a)))\n(def f ((u (or (RB (Box (Box Neg))) str))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec (vec 5))))) 0)\n") t ""))
+         (f13 (check-contract-case alien eval-bin work "rec_nested_box17_ok"
+                (cat pfx "(def f ((u (or (record (:v " (nest-app "Box" 17 "Neg") ")) str))) -> i64 1)\n(def main () -> i64 !io (print (f \"s\")) 0)\n") nil "1"))
+         ;; 18 chained generic aliases in record fields compile without false depth-16 rejection.
+         (w18 (mk-gen-alias-chain 1 18 (list "(type (W0 a) (vec a))")))
+         (f14 (check-contract-case alien eval-bin work "rec_chain18_unrefined_ok"
+                (cat pfx w18 "\n(def f ((r (record (:v (W18 i64))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec 5)))) 0)\n") nil "1"))
+         (f15 (check-contract-case alien eval-bin work "rec_chain18_refined_bad"
+                (cat pfx w18 "\n(def f ((r (record (:v (W18 Pos))))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':v (vec -5)))) 0)\n") t ""))
+         ;; Cyclic aliases through dispatcher chains reject cleanly with "cyclic type alias" (no stack overflow).
+         (f16 (check-contract-type-reject alien work "cyc_rec_thru_box"
+                (cat pfx "(type R (record (:a Pos) (:v (Box R))))\n(def f ((x (or R Pos))) -> i64 1)\n" mn) "cyclic type alias"))
+         (f17 (check-contract-type-reject alien work "cyc_ctr_thru_box"
+                (cat pfx "(type TT (pair (Box TT) i64))\n(def f ((x (or TT Pos))) -> i64 1)\n" mn) "cyclic type alias"))
+         ;; Large refined union fields (> 4096 nodes) in data, struct, and newtype accessors compile under --check-contracts.
+         (s6 (cat "(type Pos (i64 x (> x 0)))\n(type S0 (tuple Pos Pos Pos Pos))\n(type S1 (tuple S0 S0 S0 S0))\n(type S2 (tuple S1 S1 S1 S1))\n"
+                  "(type S3 (tuple S2 S2 S2 S2))\n(type S4 (tuple S3 S3 S3 S3))\n(type S5 (tuple S4 S4 S4 S4))\n"))
+         (pt38 (cat "(type (T3 a) (tuple a a a))\n(type Pos (i64 x (> x 0)))\n(type L1 (i64 x (> x 1)))\n(type L2 L1)\n"
+                    "(type BigU (or (pair " (nest-app "T3" 8 "i64") " L2) Pos))\n"))
+         (pdt6 (jpath work "data_s6_cc.aln"))
+         (pst8 (jpath work "struct_data_nt_t38_cc.aln"))
+         (_ (write-file pdt6 (cat s6 "(data Msg (Pay (v (or S5 str))))\n(def main () -> i64 !io (print (pay-v (Pay \"ok\"))) 0)\n")))
+         (_ (write-file pst8 (cat pt38 "(struct Sb (v BigU))\n(data Dm (Dp (v BigU)))\n(newtype Nt BigU)\n"
+                                  "(def main () -> i64 !io (print (sb-v (make-sb 5))) (print (dp-v (Dp 6))) (print (nt-val (make-nt 7))) 0)\n")))
+         (c6 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O1" "--file" pdt6 "--bin" (jpath work "data_s6_cc"))))
+         (r6 (if (fx= (at c6 0) 0) (exec-tmo "15" (list (jpath work "data_s6_cc") "--call" "main")) (vec 1 "" (at c6 2))))
+         (f18 (report (and (fx= (at c6 0) 0) (fx= (at r6 0) 0) (has-sub (at r6 1) "ok"))
+                "data field (or S5 str) accessor --check-contracts" (cat "c=" (str (at c6 0)) " r=" (str (at r6 0)) " err=" (s/trunc (at c6 2) 200 "..."))))
+         (c8 (exec-tmo "15" (list alien "--strict-types" "--check-contracts" "-O1" "--file" pst8 "--bin" (jpath work "struct_data_nt_t38_cc"))))
+         (r8 (if (fx= (at c8 0) 0) (exec-tmo "15" (list (jpath work "struct_data_nt_t38_cc") "--call" "main")) (vec 1 "" (at c8 2))))
+         (f19 (report (and (fx= (at c8 0) 0) (fx= (at r8 0) 0) (has-sub (at r8 1) "5\n6\n7"))
+                "struct/data/newtype (or (pair T3^8 L2) Pos) --check-contracts" (cat "c=" (str (at c8 0)) " r=" (str (at r8 0)) " err=" (s/trunc (at c8 2) 200 "..."))))
+         ;; Type-parameter lexical shadowing parity across compiled builds and alien-eval.
+         (f20 (check-contract-case alien eval-bin work "tparam_shadow_bp_bad"
+                (cat pfx "(type (BP a) (pair a Pos))\n(def (h Pos) ((y (or (BP (BP i64)) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (h (cons (cons 1 1) -5))) 0)\n") t ""))
+         (f20b (check-contract-default-case alien eval-bin work "tparam_shadow_bp_str_bad"
+                 (cat pfx "(def anyv (x) x)\n(type (BP a) (pair a Pos))\n(def (h Pos) ((y (or (BP (BP i64)) Neg))) -> i64 1)\n"
+                      "(def main () -> i64 !io (print (h (anyv (cons (cons 1 1) \"s\")))) 0)\n") t ""))
+         (f21 (check-contract-case alien eval-bin work "tparam_shadow_bp_arg_ok"
+                (cat pfx "(type (BP a) (pair a Pos))\n(def (h Pos) ((y (or (BP Pos) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (h (cons \"any\" 5))) 0)\n") nil "1"))
+         (f22 (check-contract-case alien eval-bin work "tparam_shadow_bp_arg_bad"
+                (cat pfx "(type (BP2 a b) (pair a (pair b Pos)))\n(def (h Pos) ((y (or (BP2 Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (h (cons \"any\" (cons 1 -5)))) 0)\n") t "")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f20b f21 f22)))
+
+;; Pins for cycle-detector predicate/quote/tparam skipping, interner preservation of inline refinement predicates
+;; and quoted forms inside non-unary generic alias bodies, and eval lexical tpset reset on 0-arity alias bodies.
+(def- check-cycle-interner-scope-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((pfx "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Refinement predicate binders colliding case-insensitively with 0-arity aliases leading back to the enclosing
+         ;; generic alias must not trigger false cyclic-alias errors and must enforce contracts in compiled + eval engines.
+         (srv "(type (Srv a) (record (:host a) (:ports (vec (i64 p (> p 0))))))\n(type P (Srv str))\n")
+         (f1 (check-contract-case alien eval-bin work "pf_deps_srv_binder_p_bad"
+               (cat pfx srv "(def f ((u (or (Srv str) Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (map ':host \"h\" ':ports (vec 0)))) 0)\n") t ""))
+         (f2 (check-contract-case alien eval-bin work "pf_deps_srv_binder_p_ok"
+               (cat pfx srv "(def f ((u (or (Srv str) Neg))) -> i64 1)\n(def main () -> i64 !io (print (list (f (map ':host \"h\" ':ports (vec 80))) (f -1))) 0)\n") nil "(1 1)"))
+         (ctrd "(type C (vec (i64 d (> d 0))))\n(type (G a) (pair a C))\n(type D (pair i64 (G i64)))\n")
+         (f3 (check-contract-case alien eval-bin work "pf_deps_ctr_binder_d_bad"
+               (cat pfx ctrd "(def f ((u (or (G Pos) Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 (vec 0)))) 0)\n") t ""))
+         (f4 (check-contract-case alien eval-bin work "pf_deps_ctr_binder_d_ok"
+               (cat pfx ctrd "(def f ((u (or (G Pos) Neg))) -> i64 1)\n(def main () -> i64 !io (print (list (f (cons 1 (vec 1))) (f -1))) 0)\n") nil "(1 1)"))
+         ;; Predicate helper calls and quoted forms sharing name+arity with the enclosing generic alias compile and enforce.
+         (f5 (check-contract-case alien eval-bin work "pf_deps_pred_call_box_bad"
+               (cat pfx "(def box ((x i64)) -> bool (> x 0))\n(type (Box a) (pair a (vec (i64 q (box q)))))\n"
+                    "(def f ((u (or (Box Pos) Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 (vec 0)))) 0)\n") t ""))
+         (f6 (check-contract-case alien eval-bin work "pf_deps_pred_call_box_ok"
+               (cat pfx "(def box ((x i64)) -> bool (> x 0))\n(type (Box a) (pair a (vec (i64 q (box q)))))\n"
+                    "(def f ((u (or (Box Pos) Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (cons 1 (vec 5)))) 0)\n") nil "1"))
+         ;; Bound generic type parameter sharing a name with a 0-arity alias using the generic alias is not a cycle,
+         ;; while a 0-arity alias cycle reached outside the parameter's scope is still rejected.
+         (f7 (check-contract-case alien eval-bin work "pf_deps_tparam_0arg_alias_bad"
+               (cat pfx "(type (Box a) (vec a))\n(type A (Box Pos))\n"
+                    "(def f ((u (or A Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (vec 0))) 0)\n") t ""))
+         (f8 (check-contract-case alien eval-bin work "pf_deps_tparam_0arg_alias_ok"
+               (cat pfx "(type (Box a) (vec a))\n(type A (Box Pos))\n"
+                    "(def f ((u (or A Neg))) -> i64 1)\n(def main () -> i64 !io (print (f (vec 3))) 0)\n") nil "1"))
+         (f9 (check-contract-type-reject alien work "pf_deps_0arg_lexical_cycle_rej"
+               (cat pfx "(type (Box a) (pair a B))\n(type B A)\n(type A (Box i64))\n(def f ((u (or (Box Pos) Pos))) -> i64 1)\n" mn)
+               "cyclic type alias"))
+         ;; Interner preserves inline refinement predicates and quoted forms inside non-unary generic alias bodies
+         ;; even when predicate calls or quoted lists match another non-unary generic alias name and arity.
+         (f10 (check-contract-case alien eval-bin work "intern_nonunary_pred_call_bad"
+                (cat pfx "(type (P2 a b) (pair a b))\n(def p2 ((x i64) (y i64)) -> bool (> x y))\n"
+                     "(type (H a b) (pair a (vec (i64 q (p2 q 0)))))\n(def f ((u (or (H Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (cons 1 (vec 0)))) 0)\n") t ""))
+         (f11 (check-contract-case alien eval-bin work "intern_nonunary_pred_call_ok"
+                (cat pfx "(type (P2 a b) (pair a b))\n(def p2 ((x i64) (y i64)) -> bool (> x y))\n"
+                     "(type (H a b) (pair a (vec (i64 q (p2 q 0)))))\n(def f ((u (or (H Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (f (cons 1 (vec 5))) (f -1))) 0)\n") nil "(1 1)"))
+         (f12 (check-contract-case alien eval-bin work "intern_nonunary_pred_quote_bad"
+                (cat pfx "(type (P2 a b) (pair a b))\n"
+                     "(type (H a b) (pair a (vec (i64 q (and (> q 0) (eq (car (quote (P2 1 2))) (quote P2)))))))\n"
+                     "(def f ((u (or (H Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (cons 1 (vec 0)))) 0)\n") t ""))
+         (f13 (check-contract-case alien eval-bin work "intern_nonunary_pred_quote_ok"
+                (cat pfx "(type (P2 a b) (pair a b))\n"
+                     "(type (H a b) (pair a (vec (i64 q (and (> q 0) (eq (car (quote (P2 1 2))) (quote P2)))))))\n"
+                     "(def f ((u (or (H Pos i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (f (cons 1 (vec 5))) (f -1))) 0)\n") nil "(1 1)"))
+         ;; Eval resets caller type-parameter shadowing when expanding a 0-arity top-level alias body.
+         (f14 (check-contract-case alien eval-bin work "eval_0arg_alias_tpset_reset_bad"
+                (cat pfx "(type Q (pair i64 Pos))\n(def (h Pos) ((y (or Q Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (h (cons 1 -5))) 0)\n") t ""))
+         (f15 (check-contract-case alien eval-bin work "eval_0arg_alias_tpset_reset_ok"
+                (cat pfx "(type Q (pair i64 Pos))\n(def (h Pos) ((y (or Q Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (list (h (cons 1 5)) (h -1))) 0)\n") nil "(1 1)")))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15)))
+
+;; Build `(type (Gi a b) (tuple str Neg (G{i-1} a b) (G{i-1} b a)))` lines from `i` to `k`.
+(def- mk-tail-dag-loop ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (mk-tail-dag-loop (fx+ i 1) k
+      (cons (cat "(type (G" (str i) " a b) (tuple str Neg (G" (str (fx- i 1)) " a b) (G" (str (fx- i 1)) " b a)))") acc))))
+
+;; Build `(type (Gi a b) (pair (G{i-1} a b) (G{i-1} b a)))` lines from `i` to `k`.
+(def- mk-pair2-dag-loop ((i i64) (k i64) (acc (list str))) -> str
+  (if (fx> i k)
+    (string-join (reverse acc) "\n")
+    (mk-pair2-dag-loop (fx+ i 1) k
+      (cons (cat "(type (G" (str i) " a b) (pair (G" (str (fx- i 1)) " a b) (G" (str (fx- i 1)) " b a)))") acc))))
+
+;; Build `n` space-separated `"i64"` tokens for wide-tuple linearity checks.
+(def- mk-i64-slots ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc " ") (mk-i64-slots (fx- n 1) (cons "i64" acc))))
+
+;; Verify a cyclic generic alias fails quickly with `"cyclic type alias"` in BOTH default and `--check-contracts` modes.
+(def- check-cycle-both-modes ((alien str) (work str) (name str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat name ".aln")))
+         (_ (write-file p src))
+         (r1 (exec-tmo "5" (list alien "--check-only" "--file" p)))
+         (r2 (exec-tmo "5" (list alien "--check-contracts" "--check-only" "--file" p)))
+         (o1 (cat (at r1 1) (at r1 2)))
+         (o2 (cat (at r2 1) (at r2 2)))
+         (ok (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                  (has-sub o1 "cyclic type alias") (has-sub o2 "cyclic type alias"))))
+    (report ok (cat "cycle-both-modes " name)
+      (cat "rc1=" (str (at r1 0)) " rc2=" (str (at r2 0)) " out=" (s/trunc (cat o1 " | " o2) 200 "...")))))
+
+;; Pins for element-wise list-tail walking across `xa-ref-cah-order`, `xa-ref-pf-deps`, `xa-ref-has-palias-in-p`,
+;; `xa-ref-mask-tpset-go`, `xa-ref-intern-go`, `xa-ref-pa-collect-ty`, keyword base rejection, and `xa-ref-cah-order`
+;; refinement-spec skipping.
+(def- check-tail-walk-and-cah-pins ((alien str) (eval-bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n")
+         (ent "(type (Entry k v) (tuple i64 k (vec v)))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Structural generic arguments in list tails enforce contracts across compiled builds and alien-eval.
+         (f1 (check-contract-case alien eval-bin work "tail_entry_pair_bad"
+               (cat pfx ent "(def f ((x (or (Entry str (pair Pos i64)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (vec 7 \"id\" (vec (cons -5 1))))) 0)\n") t ""))
+         (f2 (check-contract-case alien eval-bin work "tail_entry_pair_ok"
+               (cat pfx ent "(def f ((x (or (Entry str (pair Pos i64)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (list (f (vec 7 \"id\" (vec (cons 5 1)))) (f -1))) 0)\n") nil "(1 1)"))
+         (f3 (check-contract-case alien eval-bin work "tail_entry_tuple_bad"
+               (cat pfx ent "(def f ((x (or (Entry str (tuple Pos str)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (vec 7 \"id\" (vec (vec -5 \"s\"))))) 0)\n") t ""))
+         (f4 (check-contract-case alien eval-bin work "tail_entry_alias_vec_bad"
+               (cat pfx "(type PP (pair Pos i64))\n" ent "(def f ((x (or (Entry str (vec PP)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (vec 7 \"id\" (vec (vec (cons -5 1)))))) 0)\n") t ""))
+         (f5 (check-contract-case alien eval-bin work "tail_or_member_bad"
+               (cat pfx "(type (H a b) (pair i64 (or a Neg (vec b))))\n(def f ((x (or (H str (pair Pos i64)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (let (((v (or str i64 (vec (pair i64 i64)))) (vec (cons -5 1)))) (print (f (cons 7 v)))) 0)\n") t ""))
+         (f6 (check-contract-case alien eval-bin work "tail_map_member_bad"
+               (cat pfx "(type (H a b) (tuple i64 a (map str b)))\n(def f ((x (or (H str (pair Pos i64)) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (vec 7 \"k\" (map \"x\" (cons -5 1))))) 0)\n") t ""))
+         (f7 (check-contract-case alien eval-bin work "tail_rec_field_bad"
+               (cat pfx ent "(type R (record (:v (Entry str (pair Pos i64)))))\n(def f ((r R)) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (map ':v (vec 7 \"id\" (vec (cons -5 1)))))) 0)\n") t ""))
+         (f8 (check-contract-case alien eval-bin work "tail_rec_or_field_bad"
+               (cat pfx ent "(type R (record (:v (or (Entry str (pair Pos i64)) Neg))))\n(def f ((r R)) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (map ':v (vec 7 \"id\" (vec (cons -5 1)))))) 0)\n") t ""))
+         (f9 (check-contract-case alien eval-bin work "tail_nested_pair_bad"
+               (cat pfx ent "(def f ((x (or (pair i64 (Entry str (pair Pos i64))) Neg))) -> i64 1)\n"
+                    "(def main () -> i64 !io (print (f (cons 1 (vec 7 \"id\" (vec (cons -5 1)))))) 0)\n") t ""))
+         ;; Optional record field `(:k :opt (vec v))`, record-field tail generics, and type-param tail masking.
+         (f10 (check-contract-case alien eval-bin work "tail_opt_rec_field_bad"
+                (cat pfx "(type (OptE k v) (record (:k :opt (vec v)) (:id k)))\n(def f ((x (or (OptE str (pair Pos i64)) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (map ':id \"a\" ':k (vec (cons -5 1))))) 0)\n") t ""))
+         (f11 (check-contract-case alien eval-bin work "tail_rec_has_palias_bad"
+                (cat pfx "(type (Box a) (pair a i64))\n(type R (record (:v (tuple i64 str (Box Neg)))))\n(def f ((r R)) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (f (map ':v (vec 7 \"id\" (cons 5 1))))) 0)\n") t ""))
+         (f12 (check-contract-default-case alien eval-bin work "tail_tparam_mask_ok"
+                (cat pfx "(def anyv (x) x)\n(type (P2 a b) (pair a b))\n"
+                     "(def (h Pos) ((x (or (P2 (tuple i64 str (vec Pos)) i64) Neg))) -> i64 1)\n"
+                     "(def main () -> i64 !io (print (h (anyv (cons (vec 7 \"id\" (vec -5)) 1)))) 0)\n") nil "1"))
+         ;; Valid k=10 tail DAG compiles in O(N) (<800M insns & <200KB binary).
+         (ptd (jpath work "tail_dag_k10.aln"))
+         (_ (write-file ptd (cat pfx (mk-tail-dag-loop 1 10 (list "(type (G0 a b) (pair a b))"))
+                                 "\n(def f ((x (or (G10 Pos i64) Neg))) -> i64 1)\n(def main () -> i64 (f -1))\n")))
+         (mtd (measure-dag-compile perf alien ptd (jpath work "tail_dag_k10") (jpath work "td10.perf") (list "--check-contracts")))
+         (f13 (report (and (fx= (at mtd 0) 0) (fx< (at mtd 2) 200000) (or (fx< (at mtd 1) 0) (fx< (at mtd 1) 800000000)))
+                (cat "tail DAG k=10 --check-contracts (" (str (at mtd 1)) "i, " (str (at mtd 2)) "B <800M & <200KB)")
+                (cat "rc=" (str (at mtd 0)) " insns=" (str (at mtd 1)) " bytes=" (str (at mtd 2)))))
+         ;; `xa-ref-cah-order` spec-kind 2 arm keeps predicate binder `c` from inverting topological build order of `C`.
+         (pc1 (jpath work "cah_spec_binder_dag_k8.aln"))
+         (_ (write-file pc1 (cat pfx (mk-pair2-dag-loop 1 8 (list "(type (G0 a b) (pair (i64 c (> c 0)) (pair a b)))"))
+                                 "\n(type C (pair (G8 Pos i64) i64))\n(def f ((x (or C Neg))) -> i64 1)\n(def main () -> i64 (f -1))\n")))
+         (mc1 (measure-dag-compile perf alien pc1 (jpath work "cah_spec_binder_dag_k8") (jpath work "c1k8.perf") (list "--check-contracts")))
+         (f14 (report (and (fx= (at mc1 0) 0) (fx< (at mc1 2) 200000) (or (fx< (at mc1 1) 0) (fx< (at mc1 1) 500000000)))
+                (cat "cah-order spec-binder DAG k=8 (" (str (at mc1 1)) "i, " (str (at mc1 2)) "B <500M & <200KB)")
+                (cat "rc=" (str (at mc1 0)) " insns=" (str (at mc1 1)) " bytes=" (str (at mc1 2)))))
+         ;; List-tail, optional-record-field, and fn-param-list cycles reject quickly in default and --check-contracts modes.
+         (f15 (check-cycle-both-modes alien work "cyc_tail_or_bool_pos"
+                (cat pfx "(type (G a) (or bool Pos (G (vec a))))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f16 (check-cycle-both-modes alien work "cyc_tail_or_pair_dbl"
+                (cat pfx "(type (G a) (or str Neg (G (pair a a))))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f17 (check-cycle-both-modes alien work "cyc_tail_2arg_or"
+                (cat pfx "(type (G a b) (or str Neg (G (vec a) b)))\n(def f ((x (or (G i64 str) Neg))) -> i64 1)\n" mn)))
+         (f18 (check-cycle-both-modes alien work "cyc_tail_p3"
+                (cat pfx "(type (P3 a b c) (tuple a b c))\n(type (G a) (P3 str Neg (G (vec a))))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f19 (check-cycle-both-modes alien work "cyc_tail_direct_tuple"
+                (cat pfx "(type (G a) (tuple str Neg (G a)))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f20 (check-cycle-both-modes alien work "cyc_tail_0arg_link"
+                (cat pfx "(type (G a) (or str Neg (vec K)))\n(type K (G i64))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f21 (check-cycle-both-modes alien work "cyc_tail_rec_opt"
+                (cat pfx "(type (G a) (record (:k :opt (G (vec a)))))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         (f22 (check-cycle-both-modes alien work "cyc_tail_fn_params"
+                (cat pfx "(type (G a) (fn (i64 str (G (vec a))) i64))\n(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         ;; Wide 12k-slot tuples stay O(L) across interning and type-position seed collection (no O(L^2) tail scans).
+         (sl12 (mk-i64-slots 12000 nil))
+         (pw12 (jpath work "wide_tuple_linear_12k.aln"))
+         (_ (write-file pw12 (cat pfx "(type (W2 a b) (tuple a b " sl12 "))\n(def f ((x (W2 Pos i64))) -> i64 1)\n"
+                                  "(def g ((y (tuple i64 " sl12 "))) -> i64 1)\n" mn)))
+         (pwo (jpath work "wide12k.perf"))
+         (wcmd (if (equal perf "")
+                 (list "/usr/bin/timeout" "15" alien "--check-only" "--file" pw12)
+                 (list "/usr/bin/timeout" "15" perf "stat" "-x," "-e" "instructions:u" "-o" pwo alien "--check-only" "--file" pw12)))
+         (wr (sh/exec-cmd wcmd ""))
+         (wins (if (or (equal perf "") (not (fx= (at wr 0) 0)))
+                 -1
+                 (let* ((ln (line-with (s/split-lines (read-file pwo)) "instructions"))
+                        (fld (if (equal ln "") "" (car (s/split-char ln ",")))))
+                   (if (s/digits-p fld) (int fld) -1))))
+         (f23 (report (and (fx= (at wr 0) 0) (or (fx< wins 0) (fx< wins 700000000)))
+                (cat "wide 12k-slot tuple linear walk (" (str wins) "i <700M)")
+                (cat "rc=" (str (at wr 0)) " insns=" (str wins)))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23)))
+
+;; Pins for quoted singleton symbols in `xa-ref-pf-deps`, mutual polymorphic alias cycles,
+;; refinement-spec base cycle reporting, and last-slot generic DAG seed collection.
+(def- check-walker-guard-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (pfx "(type Pos (i64 x (> x 0)))\n(type Neg (i64 x (< x 0)))\n")
+         (mn "(def main () -> i64 0)\n")
+         ;; Quoted singleton symbol `'p` in a generic alias must not trigger a false cycle with same-named alias `P`.
+         (pq1 (jpath work "pf_deps_quote_singleton_ok.aln"))
+         (_ (write-file pq1 (cat pfx "(type (G a) (or 'p (vec a)))\n(type P (G i64))\n"
+                                 "(def f ((x (or (G Pos) Neg))) -> i64 1)\n" mn)))
+         (rq1 (exec-tmo "5" (list alien "--check-only" "--file" pq1)))
+         (rq2 (exec-tmo "5" (list alien "--check-contracts" "--check-only" "--file" pq1)))
+         (f1 (report (and (fx= (at rq1 0) 0) (fx= (at rq2 0) 0))
+               "pf-deps quote singleton accepted in both modes"
+               (cat "rc1=" (str (at rq1 0)) " rc2=" (str (at rq2 0)) " out=" (s/trunc (cat (at rq1 2) (at rq2 2)) 200 "..."))))
+         ;; Mutual polymorphic recursion G/H is rejected immediately as a cyclic type alias in both modes.
+         (f2 (check-cycle-both-modes alien work "cyc_mutual_gh"
+               (cat pfx "(type (G a) (or str Neg (H (vec a))))\n(type (H a) (or str Neg (G (vec a))))\n"
+                    "(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         ;; Cycle through a refinement spec's base type reports cyclic type alias in both modes.
+         (f3 (check-cycle-both-modes alien work "cyc_spec_base"
+               (cat pfx "(type K (vec (G i64)))\n(type (G a) (or Neg (K q (> (len q) 0))))\n"
+                    "(def f ((x (or (G i64) Neg))) -> i64 1)\n" mn)))
+         ;; Generic DAG application in the last union slot is seeded and compiles linearly (<=500M insns).
+         (pdl (jpath work "tail_dag_last_k10.aln"))
+         (_ (write-file pdl (cat pfx (mk-tail-dag-loop 1 10 (list "(type (G0 a b) (pair a b))"))
+                                 "\n(def f ((x (or Neg (G10 Pos i64)))) -> i64 1)\n(def main () -> i64 (f -1))\n")))
+         (mdl (measure-dag-compile perf alien pdl (jpath work "tail_dag_last_k10") (jpath work "tdl10.perf") (list "--check-contracts")))
+         (f4 (report (and (fx= (at mdl 0) 0) (fx< (at mdl 2) 200000) (or (fx< (at mdl 1) 0) (fx<= (at mdl 1) 500000000)))
+               (cat "tail DAG last-slot k=10 --check-contracts (" (str (at mdl 1)) "i, " (str (at mdl 2)) "B <=500M & <200KB)")
+               (cat "rc=" (str (at mdl 0)) " insns=" (str (at mdl 1)) " bytes=" (str (at mdl 2))))))
+    (+ f1 f2 f3 f4)))
+
+;; Entrypoint running all frontend soundness, compound refinement, cross-target, record semantics, and Big-O checks.
+(def main () -> i64 (!io !fs !exec)
+  (let* ((alien "./build/alien")
+         (eval-bin "./build/alien-eval")
+         (work (make-work-dir))
+         (f1 (check-fn-join-rejects alien work))
+         (f2 (check-compound-basic alien eval-bin work))
+         (f3 (check-compound-deep-and-inline alien eval-bin work))
+         (f4 (check-union-nominal-and-edge-pins alien eval-bin work))
+         (f4b (check-refinement-soundness-pins alien eval-bin work))
+         (f4c (check-rec-pos-and-leaf-tc-pins alien eval-bin work))
+         (f4d (check-soundness-guard-pins alien eval-bin work))
+         (f4e (check-union-member-parity-pins alien eval-bin work))
+         (f5 (check-pair-dag alien eval-bin work))
+         (f5b (check-nested-or-eval-and-deep-parity alien eval-bin work))
+         (f5c (check-palias-dag-pins alien eval-bin work))
+         (f5d (check-leaf-tc-cap-pins alien eval-bin work))
+         (f5e (check-memo-soundness-and-parity-pins alien eval-bin work))
+         (f5f (check-record-dag-and-wide-union-pins alien eval-bin work))
+         (f5g (check-nested-generic-linear-pins alien eval-bin work))
+         (f5h (check-generic-union-guard-pins alien eval-bin work))
+         (f5i (check-alias-lambda-dag-hygiene-seals alien eval-bin work))
+         (f5j (check-record-generic-cycle-parity-pins alien eval-bin work))
+         (f5k (check-cycle-interner-scope-pins alien eval-bin work))
+         (f5l (check-tail-walk-and-cah-pins alien eval-bin work))
+         (f5m (check-walker-guard-pins alien work))
+         (f6 (check-cross-target alien work))
+         (f7 (check-rec-semantics alien work))
+         (f7b (check-rec-match-analysis-pins alien work))
+         (f8 (check-rec-bigo alien work))
+         (tot (+ f1 f2 f3 f4 f4b f4c f4d f4e f5 f5b f5c f5d f5e f5f f5g f5h f5i f5j f5k f5l f5m f6 f7 f7b f8))
+         (_ (sh/rm-rf work)))
+    (if (fx= tot 0)
+      (progn (print "ALL FRONTEND STRICT/REFINE/BIGO CHECKS PASSED") 0)
+      (progn (print (cat "FRONTEND CHECKS FAILED: " (str tot))) 1))))
+
+;; Standalone alien-run CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (main))
