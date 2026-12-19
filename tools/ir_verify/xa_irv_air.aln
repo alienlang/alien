@@ -2564,3 +2564,317 @@
                   (equal tgt "rt_ffi_write_leb128") (equal tgt "rt_ffi_write_zigzag")
                   (equal tgt "rt_ffi_write_zigzag_array") (equal tgt "rt_ffi_write_zigzag_from")))
          (else nil))))
+
+;;; ---- AArch64 Static-Address Shared Thread-Context Ownership Check ----
+
+;; True when TC `[lo, hi)` overlaps shared (`200`, `216`, `232..263`, `512..8703`) or pointer (`0..7`, `208`, `224`, `8704..61439`) slots.
+(def xav-a64-sa-tc-shared-ov-p ((lo i64) (hi i64)) -> bool
+  (and (fx< lo hi)
+       (or (and (fx< lo 61440) (fx> hi 512)) (and (fx< lo 264) (fx> hi 232))
+           (and (fx< lo 232) (fx> hi 200)) (and (fx< lo 8) (fx> hi 0)))))
+
+;; Count incoming TC extra-argument qwords (`[x28 + 512..]`) for AArch64 AIR-L parameter reps `reps` matching `xav-t2-recompute-layout`.
+(def- xav-a64-sa-extra-qwords ((v2-p bool) reps (gi i64) (fi i64) (ei i64)) -> i64
+  (if (not (pairp reps))
+    ei
+    (let* ((r (car reps)) (simd-p (xav-t2-rep-simd-p r)) (fp-p (xav-t2-rep-fp-p r)))
+      (cond
+        ((and v2-p fp-p) (xav-a64-sa-extra-qwords v2-p (cdr reps) gi (fx+ fi 1) ei))
+        ((and (not v2-p) (or fp-p simd-p))
+         (xav-a64-sa-extra-qwords v2-p (cdr reps) gi (fx+ fi 1) (if (fx< fi 8) ei (fx+ ei (if simd-p 2 1)))))
+        ((fx< gi 8) (xav-a64-sa-extra-qwords v2-p (cdr reps) (fx+ gi 1) fi ei))
+        (t (xav-a64-sa-extra-qwords v2-p (cdr reps) (fx+ gi 1) fi (fx+ ei 1)))))))
+
+;; Build `fn-name -> ea-end` (`512 + 8 * n_extra`) map for bound AIR-L functions with incoming TC extra arguments.
+(def- xav-a64-sa-ea-map-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map
+  (if (not (pairp fents))
+    acc
+    (let* ((fe (car fents))
+           (pafn (if (pairp pos-afns) (car pos-afns) nil))
+           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
+      (if (not (stringp fn-name))
+        (xav-a64-sa-ea-map-loop (cdr fents) next-p fmap acc)
+        (bind (ok _m afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
+          (if (or (not ok) (null afn))
+            (xav-a64-sa-ea-map-loop (cdr fents) next-p fmap acc)
+            (let* ((parts (xav-t2-air-fn-parts afn))
+                   (preps (if (null parts) nil (nth 0 parts)))
+                   (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
+                   (v2-p (and (xav-t2-conv-has-p conv "raw-f64-v2") (not (xav-t2-any-simd-p preps))))
+                   (ei0 (xav-a64-sa-extra-qwords v2-p preps 0 0 0))
+                   (ei (if (fx> ei0 1024) 1024 ei0)))
+              (xav-a64-sa-ea-map-loop (cdr fents) next-p fmap
+                (if (fx> ei 0) (put acc fn-name (fx+ 512 (fx* 8 ei))) acc)))))))))
+
+;; Map bound AArch64 MIR functions with incoming TC extra arguments to their exclusive byte bound `ea-end > 512`.
+(def xav-a64-sa-ea-map (fents lmod) -> xai-str-int-map
+  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
+    (if (or (null afns) (not (pairp fents)))
+      (map)
+      (xav-a64-sa-ea-map-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
+        (xav-t2-air-fn-map afns (map)) (map)))))
+
+;; True when 8-byte aligned TC offset `w` is owned under `(eh, wr)`.
+(def- xav-a64-sa-tco-slot-owned-p ((eh i64) (wr xai-int-int-map) (w i64)) -> bool
+  (or (and (fx>= w 512) (fx< w eh)) (has wr w)))
+
+;; True when every 8-byte TC word overlapping `[lo, hi)` is owned under `(eh, wr)`.
+(def- xav-a64-sa-tco-span-owned-p ((eh i64) (wr xai-int-int-map) (lo i64) (hi i64)) -> bool
+  (if (fx>= lo hi)
+    t
+    (let ((w (fxand lo -8)))
+      (if (xav-a64-sa-tco-slot-owned-p eh wr w)
+        (xav-a64-sa-tco-span-owned-p eh wr (fx+ w 8) hi)
+        nil))))
+
+;; Mark every whole 8-byte shared TC word in `[lo, hi)` as owned in `wr`.
+(def- xav-a64-sa-tco-mark-wr ((wr xai-int-int-map) (lo i64) (hi i64)) -> xai-int-int-map
+  (if (fx>= lo hi)
+    wr
+    (xav-a64-sa-tco-mark-wr
+      (if (or (fx= lo 200) (fx= lo 216) (and (fx>= lo 232) (fx< lo 264)) (and (fx>= lo 512) (fx< lo 8704)))
+        (put wr lo 1) wr)
+      (fx+ lo 8) hi)))
+
+;; True when GPR `r` is `x28`, in exact `tc-ptrs`, or in `unk-tc`.
+(def- xav-a64-sa-tco-reg-any-p (r (tc xai-int-int-map) (unk i64)) -> bool
+  (and (fixnump r)
+       (or (fx= r 28) (has tc r) (and (fx>= r 0) (fx< r 30) (not (fx= (fxand unk (xav-bit r)) 0))))))
+
+;; True when `ins` exposes any unowned `mv-count` register in `mvc-m` outside `cmp-i`/`ccmp-i`/`cmp-r`.
+(def- xav-a64-sa-tco-mvc-bad-p ((ins list) (op sym) (mvc i64) (l2b xai-str-int-map)) -> bool
+  (cond
+    ((fx= mvc 0) nil)
+    ((or (eq op 'cmp-i) (eq op 'ccmp-i) (eq op 'cmp-r)) nil)
+    ((not (fx= (fxand (xav-a64-gpr-val-read-mask ins) mvc) 0)) t)
+    ((eq op 'ret) (not (fx= (fxand mvc 255) 0)))
+    ((or (eq op 'blr) (eq op 'br)) (not (fx= (fxand mvc 767) 0)))
+    ((or (eq op 'bl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz))
+     (let ((tgt (xav-a64-pub-xfer-tgt ins)))
+       (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not (xav-a64-trap-lbl-p tgt))
+            (not (fx= (fxand mvc 255) 0)))))
+    (t
+     (let ((w (xav-a64-load-width op))
+           (di (xav-a64-dyn-index ins))
+           (db (xav-a64-dyn-store-base ins)))
+       (cond
+         ((and (fx>= di 0) (fx< di 30) (not (fx= (fxand mvc (xav-bit di)) 0))) t)
+         ((and (fx>= db 0) (fx< db 30) (not (fx= (fxand mvc (xav-bit db)) 0))) t)
+         ((fx> w 0)
+          (let ((b (if (and (fx< di 0) (case op ((ldp-off ldp-post ldp-d-off ldp-q-off) t) (else nil)))
+                     (xav-i3 ins) (xav-i2 ins))))
+            (and (fixnump b) (fx>= b 0) (fx< b 30) (not (fx= (fxand mvc (xav-bit b)) 0)))))
+         (t
+          (bind (is-st b _lo _hi) (xav-a64-store-span ins)
+            (and is-st (fx>= b 0) (fx< b 30) (not (fx= (fxand mvc (xav-bit b)) 0))))))))))
+
+;; Update `(tc-ptrs, unk-tc)` across instruction `ins` with GPR write mask `wm`.
+(def- xav-a64-sa-tco-upd-ptrs ((ins list) (op sym) (wm i64) (tc xai-int-int-map) (unk i64)) -> (values xai-int-int-map i64)
+  (if (fx= wm 0)
+    (values tc unk)
+    (let* ((w30 (fxand wm 1073741823))
+           (tc0 (if (fx= (map-len tc) 0) tc
+                  (map-fold (lambda ((m xai-int-int-map) (r i64) (v i64)) -> xai-int-int-map
+                              (if (fx= (fxand w30 (xav-bit r)) 0) (put m r v) m))
+                    (map) tc)))
+           (unk0 (fxand unk (fxxor w30 1073741823))))
+      (cond
+        ((or (eq op 'bl) (eq op 'blr)) (values tc0 unk0))
+        ((case op ((mov-rr add-i sub-i add-i12 sub-i12) t) (else nil))
+         (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+           (cond
+             ((not (and (fixnump d) (fx>= d 0) (fx< d 30))) (values tc0 unk0))
+             ((or (equal s 28) (and (fixnump s) (has tc s)))
+              (let ((base (if (equal s 28) 0 (get tc s)))
+                    (delta (case op (mov-rr 0) (add-i (xav-i3 ins)) (sub-i (fx- 0 (xav-i3 ins)))
+                                 (add-i12 (fx* 4096 (xav-i3 ins))) (else (fx- 0 (fx* 4096 (xav-i3 ins)))))))
+                (values (put tc0 d (fx+ base delta)) unk0)))
+             ((and (fixnump s) (fx>= s 0) (fx< s 30) (not (fx= (fxand unk (xav-bit s)) 0)))
+              (values tc0 (fxor unk0 (xav-bit d))))
+             (t (values tc0 unk0)))))
+        (t
+         (let ((tcm (fxor 268435456 (fxor unk (xav-a64-map-bitmask tc)))))
+           (values tc0 (if (fx= (fxand (xav-a64-gpr-val-read-mask ins) tcm) 0) unk0 (fxor unk0 w30)))))))))
+
+;; Step TC ownership state `sv = #(tc-ptrs unk-tc eh wr mvc-m)` across one instruction; returns `(values bad-p nsv dead-p)`.
+(def- xav-a64-sa-tco-step-inst ((ins list) (sv vec) (l2b xai-str-int-map) (ea-map xai-str-int-map) (cpop-p bool)) -> (values bool vec bool)
+  (let* ((op (car ins)) (tc (at sv 0)) (unk (at sv 1)) (eh (at sv 2)) (wr (at sv 3)) (mvc (at sv 4)))
+    (if (xav-a64-sa-tco-mvc-bad-p ins op mvc l2b)
+      (values t sv nil)
+      (let* ((w (xav-a64-load-width op))
+             (di (xav-a64-dyn-index ins))
+             (wm (xav-a64-gpr-write-mask ins))
+             (is-pair (case op ((ldp-off ldp-post ldp-d-off ldp-q-off) t) (else nil))))
+        (bind (ld-bad mvc-add unk-add)
+          (cond
+            ((fx= w 0) (values nil 0 0))
+            ((fx>= di 0)
+             (values (or (xav-a64-sa-tco-reg-any-p (xav-i2 ins) tc unk)
+                         (and (fx< di 31) (xav-a64-sa-tco-reg-any-p di tc unk))) 0 0))
+            (t
+             (let ((b (if is-pair (xav-i3 ins) (xav-i2 ins))))
+               (cond
+                 ((and (fixnump b) (fx>= b 0) (fx< b 30) (not (fx= (fxand unk (xav-bit b)) 0)))
+                  (if cpop-p
+                    (let ((r1 (xav-i1 ins))) (values nil 0 (if (and (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)))
+                    (values t 0 0)))
+                 ((or (equal b 28) (and (fixnump b) (has tc b)))
+                  (let* ((lo (fx+ (if (equal b 28) 0 (get tc b)) (xav-a64-load-off ins)))
+                         (hi (fx+ lo w))
+                         (bad-ea (and (fx< lo 8704) (fx> hi 512)
+                                      (not (xav-a64-sa-tco-span-owned-p eh wr (if (fx> lo 512) lo 512) (if (fx< hi 8704) hi 8704)))))
+                         (bad-mv (and (fx< lo 264) (fx> hi 232)
+                                      (not (xav-a64-sa-tco-span-owned-p 512 wr (if (fx> lo 232) lo 232) (if (fx< hi 264) hi 264)))))
+                         (bad-ec (or (and (fx< lo 8) (fx> hi 0)) (and (fx< lo 61440) (fx> hi 8704))
+                                     (and (fx< lo 208) (fx> hi 200) (not (has wr 200)))))
+                         (hit-mc (and (fx< lo 224) (fx> hi 216) (not (has wr 216))))
+                         (hit-pv (or (and (fx< lo 216) (fx> hi 208)) (and (fx< lo 232) (fx> hi 224))))
+                         (u-add (if hit-pv (xav-a64-sa-tco-priv-mask ins op lo hi) 0)))
+                    (cond
+                      ((or bad-ea bad-mv bad-ec (and (or hit-mc hit-pv) (xav-a64-fp-load-op-p op))) (values t 0 0))
+                      ((not hit-mc) (values nil 0 u-add))
+                      ((or (eq op 'ldp-off) (eq op 'ldp-post))
+                       (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)))
+                         (values nil
+                           (fxor (if (and (fx< lo 224) (fx> (fx+ lo 8) 216) (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)
+                             (if (and (fx< (fx+ lo 8) 224) (fx> hi 216) (fixnump r2) (fx>= r2 0) (fx< r2 30)) (xav-bit r2) 0)) u-add)))
+                      (t (let ((r1 (xav-i1 ins)))
+                           (values nil (if (and (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0) u-add))))))
+                 (t (values nil 0 0))))))
+          (if ld-bad
+            (values t sv nil)
+            (let* ((tgt (xav-a64-pub-xfer-tgt ins))
+                   (is-trap (and (stringp tgt) (xav-a64-trap-lbl-p tgt)))
+                   (is-ext-x (and (stringp tgt) (not (has l2b (xav-lbl-key tgt))) (not is-trap)))
+                   (bad-call (and is-ext-x (has ea-map tgt) (not (xav-a64-sa-tco-span-owned-p eh wr 512 (get ea-map tgt))))))
+              (cond
+                (bad-call (values t sv nil))
+                ((and (or (eq op 'bl) (eq op 'b)) is-trap) (values nil sv t))
+                ((and (or (eq op 'bl) (eq op 'blr) (eq op 'br) is-ext-x)
+                      (not (fx= (fxand (fxor unk (xav-a64-map-bitmask tc)) 267911168) 0)))
+                 (values t sv nil))
+                ((or (eq op 'bl) (eq op 'blr))
+                 (bind (ntc nunk) (xav-a64-sa-tco-upd-ptrs ins op wm tc unk)
+                   (values nil (vec ntc nunk 512 (map) (fxand mvc (fxxor (fxand wm 1073741823) 1073741823))) nil)))
+                (t
+                 (let ((wr1 (if (fx>= (xav-a64-dyn-store-base ins) 0)
+                              wr
+                              (bind (is-st sb slo shi) (xav-a64-store-span ins)
+                                (if (and is-st (or (equal sb 28) (and (fixnump sb) (has tc sb))))
+                                  (let* ((toff (if (equal sb 28) 0 (get tc sb)))
+                                         (lo (fx+ toff slo)) (hi (fx+ toff shi)))
+                                    (if (and (fx= (fxand lo 7) 0) (fx= (fxand (fx- hi lo) 7) 0) (fx>= (fx- hi lo) 8))
+                                      (xav-a64-sa-tco-mark-wr wr lo hi) wr))
+                                  wr)))))
+                   (bind (ntc nunk) (xav-a64-sa-tco-upd-ptrs ins op wm tc unk)
+                     (let ((nmvc (fxor (fxand mvc (fxxor (fxand wm 1073741823) 1073741823)) mvc-add)))
+                       (values nil (vec ntc (fxor nunk unk-add) eh wr1 nmvc) nil)))))))))))))
+
+;; Step TC ownership state across block instructions `imap[i..e)`.
+(def- xav-a64-sa-tco-blk-step ((imap vec) (i i64) (e i64) (sv vec) (l2b xai-str-int-map) (ea-map xai-str-int-map))
+  -> (values bool vec bool)
+  (if (fx>= i e)
+    (values nil sv nil)
+    (bind (bad nsv dead) (xav-a64-sa-tco-step-inst (at imap i) sv l2b ea-map (xav-a64-sa-tco-cpop-p imap i e))
+      (if (or bad dead)
+        (values bad nsv dead)
+        (xav-a64-sa-tco-blk-step imap (fx+ i 1) e nsv l2b ea-map)))))
+
+;; Monotone join of two TC ownership states `a` and `b` (intersecting owned slots, unioning `unk-tc` and `mvc-m`).
+(def- xav-a64-sa-tco-join ((a vec) (b vec)) -> vec
+  (bind (ntc nunk) (xav-a64-ptr-merge (at a 0) (at b 0) 0 (fxor (at a 1) (at b 1)))
+    (let* ((eha (at a 2)) (ehb (at b 2)) (wra (at a 3)) (wrb (at b 3))
+           (eh (if (fx< eha ehb) eha ehb))
+           (w1 (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
+                           (if (and (not (and (fx>= k 512) (fx< k eh))) (xav-a64-sa-tco-slot-owned-p ehb wrb k))
+                             (put m k 1) m))
+                 (map) wra))
+           (w2 (map-fold (lambda ((m xai-int-int-map) (k i64) _v) -> xai-int-int-map
+                           (if (and (not (has m k)) (not (and (fx>= k 512) (fx< k eh)))
+                                    (xav-a64-sa-tco-slot-owned-p eha wra k))
+                             (put m k 1) m))
+                 w1 wrb)))
+      (vec ntc nunk eh w2 (fxor (at a 4) (at b 4))))))
+
+;; Exact equality of two TC ownership states `a` and `b`.
+(def- xav-a64-sa-tco-eq-p ((a vec) (b vec)) -> bool
+  (and (fx= (at a 1) (at b 1)) (fx= (at a 2) (at b 2)) (fx= (at a 4) (at b 4))
+       (xav-a64-imap-eq-p (at a 0) (at b 0)) (xav-a64-imap-eq-p (at a 3) (at b 3))))
+
+;; Push outgoing edges `succs` with state `st-out` into TC ownership worklist `(in-m, wl)`.
+(def- xav-a64-sa-tco-push ((succs list) (st-out vec) (in-m map) (wl list)) -> (values map list)
+  (if (null succs)
+    (values in-m wl)
+    (let ((dst (car succs)))
+      (if (not (has in-m dst))
+        (xav-a64-sa-tco-push (cdr succs) st-out (put in-m dst st-out) (cons dst wl))
+        (let* ((old (get in-m dst)) (j (xav-a64-sa-tco-join old st-out)))
+          (if (xav-a64-sa-tco-eq-p old j)
+            (xav-a64-sa-tco-push (cdr succs) st-out in-m wl)
+            (xav-a64-sa-tco-push (cdr succs) st-out (put in-m dst j) (cons dst wl))))))))
+
+;; Worklist driver checking whether `cfg` has any unowned shared TC read or under-supplied extra-arg transfer.
+(def- xav-a64-sa-tco-wl ((wl list) (in-m map) (cfg list) (ea-map xai-str-int-map) (fuel i64)) -> bool
+  (cond
+    ((null wl) nil)
+    ((fx<= fuel 0) t)
+    (t
+     (let* ((b (car wl)) (imap (nth 0 cfg)) (bmap (nth 1 cfg)) (br (at bmap b)))
+       (bind (bad st-out dead) (xav-a64-sa-tco-blk-step imap (car br) (cdr br) (get in-m b) (nth 3 cfg) ea-map)
+         (cond
+           (bad t)
+           (dead (xav-a64-sa-tco-wl (cdr wl) in-m cfg ea-map (fx- fuel 1)))
+           (t
+            (bind (m1 wl1)
+              (xav-a64-sa-tco-push (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg)) st-out in-m (cdr wl))
+              (xav-a64-sa-tco-wl wl1 m1 cfg ea-map (fx- fuel 1))))))))))
+
+;; True when function `nm` (`cfg`) performs any unowned shared TC read (`200`, `216` non-cmp, `232..263`, `512..8703`)
+;; or calls a `>8`-arg callee without owning its `[512, ea-end)` extra-argument words (fails closed on fuel exhaustion).
+(def xav-a64-sa-tc-unowned-p ((cfg list) (nm str) (ea-map xai-str-int-map)) -> bool
+  (if (or (not (pairp cfg)) (fx<= (nth 2 cfg) 0))
+    nil
+    (let* ((eh0 (get-or ea-map nm 512))
+           (s0 (vec (map) 0 eh0 (map) 0))
+           (sc (vec (map) 0 512 (map) 0))
+           (m0 (put (map) 0 s0)))
+      (bind (m1 wl1) (xav-a64-sa-tco-push (nth 4 cfg) sc m0 (list 0))
+        (xav-a64-sa-tco-wl wl1 m1 cfg ea-map (fx+ 256 (fx* (nth 2 cfg) 32)))))))
+
+;; True when any candidate function in `cands` fails TC ownership under `ea-map`.
+(def- xav-a64-sa-tco-cands-p ((cands list) (cfgm map) (ea-map xai-str-int-map) (seen xai-str-set)) -> bool
+  (cond
+    ((null cands) nil)
+    ((has seen (car cands)) (xav-a64-sa-tco-cands-p (cdr cands) cfgm ea-map seen))
+    (t
+     (let* ((nm (car cands)) (cfg (get-or cfgm nm nil)))
+       (if (and (pairp cfg) (xav-a64-sa-tc-unowned-p cfg nm ea-map))
+         t
+         (xav-a64-sa-tco-cands-p (cdr cands) cfgm ea-map (put seen nm t)))))))
+
+;; Collect all `ea-map` keys address-referenced via `adr-lbl`/`adr-lbl-add` across `adr-fns`.
+(def- xav-a64-sa-tco-adr-ea-fns ((adr-fns list) (cfgm map) (ea-map xai-str-int-map) (drop xai-str-set)) -> xai-str-set
+  (if (null adr-fns)
+    drop
+    (let ((cfg (get-or cfgm (car adr-fns) nil)))
+      (xav-a64-sa-tco-adr-ea-fns (cdr adr-fns) cfgm ea-map
+        (if (pairp cfg)
+          (let ((imap (nth 0 cfg))) (xav-a64-sa-tco-adr-ea-imap imap 0 (vec-len imap) ea-map drop))
+          drop)))))
+
+;; True when any function in the module performs an unowned shared TC read or under-supplied extra-arg transfer;
+;; address-referenced functions (`adr-lbl`/`adr-lbl-add`, `xclo_*`) drop entry ownership because indirect callers
+;; (`rt_tail_guard`, closure `blr`/`br`) bypass direct-transfer extra-arg supply checks.
+(def xav-a64-sa-tc-mod-unowned-p ((tc-fns list) (adr-fns list) (cfgm map) (callers map) (mir-fns list) lmod) -> bool
+  (let* ((ea0 (xav-a64-sa-ea-map mir-fns lmod))
+         (drop (if (or (fx= (map-len ea0) 0) (null adr-fns)) (map)
+                 (xav-a64-sa-tco-adr-ea-fns adr-fns cfgm ea0 (map))))
+         (ea-map (if (fx= (map-len drop) 0) ea0
+                   (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
+                               (if (has drop k) m (put m k v)))
+                     (map) ea0)))
+         (cands (map-fold (lambda ((acc list) (tgt str) _v) -> list
+                            (cons tgt (append (get-or callers tgt nil) acc)))
+                  tc-fns ea-map)))
+    (if (null cands) nil (xav-a64-sa-tco-cands-p cands cfgm ea-map (map)))))
