@@ -1085,26 +1085,31 @@
                                 (charge (if (fx> redirect-limit 0) (fx+ (fx* 2 blen) (fx* 2 hlen)) (fx+ blen hlen))))
                            (cond
                              ((fx> hlen (NET-MAX-TX-FRAMING-BYTES)) (net-call-res st (net-outcome-clean "ERR_SIZE" nil)))
-                             ((or receipt-full (fx> charge (fx+ (fx* 2 max-req) 65536))) (net-call-res st (net-outcome-clean "ERR_LIMIT" nil)))
+                             (receipt-full (net-call-res st (net-outcome-clean "ERR_LIMIT" nil)))
                              (t
                               (let* ((dk (net-dom-gen-key dom-id cgen)) (dmap (netbrokerstatebox-dom-counters st))
                                      (dc0 (get dmap dk)) (dc (if (null dc0) (net-dom-counters-zero) dc0))
-                                     (hcred (NET-HEAD-CREDIT-SIZE)) (new-stg (fx+ (netdomcounters-staging-bytes dc) charge))
-                                     (new-hd (fx+ (netdomcounters-head-credit-bytes dc) hcred))
+                                     (hcred (NET-HEAD-CREDIT-SIZE))
+                                     (cur-stg (netdomcounters-staging-bytes dc)) (cur-hd (netdomcounters-head-credit-bytes dc))
+                                     (lops (netdomcounters-live-ops dc)) (lhds (netdomcounters-live-handles dc))
                                      (oid (netbrokerstatebox-next-rec-id st)) (hid (netbrokerstatebox-next-handle-id st))
                                      (cur-gen (netbrokerstatebox-next-gen st)) (tops (netbrokerstatebox-total-ops st)))
-                                (if (or (fx> oid (NET-MAX-ID)) (fx> hid (NET-MAX-ID)) (fx>= cur-gen (NET-MAX-ID))
-                                        (fx> new-stg (NET-MAX-STAGING-PER-DOM)) (fx> new-hd (NET-MAX-HEAD-POOL-PER-DOM))
-                                        (fx>= (netdomcounters-live-handles dc) (NET-MAX-HANDLES-PER-DOM))
-                                        (fx>= (netdomcounters-live-ops dc) (NET-MAX-OPS-PER-DOM)) (fx>= tops (NET-MAX-OPS-TOTAL)))
+                                (if (or (fx< oid 1) (fx> oid (NET-MAX-ID)) (fx< hid 1) (fx> hid (NET-MAX-ID))
+                                        (fx< (fxor cur-gen (fxor tops (fxor cur-stg (fxor cur-hd (fxor lops lhds))))) 0)
+                                        (fx>= cur-gen (NET-MAX-ID))
+                                        (fx> charge (fx- (NET-MAX-STAGING-PER-DOM) cur-stg))
+                                        (fx> hcred (fx- (NET-MAX-HEAD-POOL-PER-DOM) cur-hd))
+                                        (fx>= lhds (NET-MAX-HANDLES-PER-DOM))
+                                        (fx>= lops (NET-MAX-OPS-PER-DOM)) (fx>= tops (NET-MAX-OPS-TOTAL)))
                                   (net-call-res st (net-outcome-clean "ERR_LIMIT" nil))
                                   (let* ((gen (fx+ cur-gen 1))
+                                         (new-stg (fx+ cur-stg charge)) (new-hd (fx+ cur-hd hcred))
                                          (staged (make-netstagedreq cbid dom-id cgen slot-id s-ep (OP-KIND-REQUEST) pu method headers body head-str
                                                    redirect-limit max-req (netcappol-max-resp-bytes sp) max-redir (netcappol-scheme-mask sp) (netcappol-op-mask sp) charge hcred))
                                          (op (make-oprecord-s0 oid gen bid dom-id cgen (OP-KIND-REQUEST) slot-id s-ep hcred charge))
                                          (he (make-nethandleentry-s0 hid gen oid gen bid dom-id cgen (OP-KIND-REQUEST) nil))
-                                         (dc2 (make-netdomcounters (netdomcounters-occupied-slots dc) (fx+ (netdomcounters-live-ops dc) 1)
-                                                (fx+ (netdomcounters-live-handles dc) 1) (netdomcounters-live-resolves dc) new-stg new-hd (netdomcounters-buf-credit-bytes dc)))
+                                         (dc2 (make-netdomcounters (netdomcounters-occupied-slots dc) (fx+ lops 1)
+                                                (fx+ lhds 1) (netdomcounters-live-resolves dc) new-stg new-hd (netdomcounters-buf-credit-bytes dc)))
                                          (st2 (make-netbrokerstatebox (fx+ oid 1) (fx+ hid 1) gen (map-put (netbrokerstatebox-ops st) oid op)
                                                 (map-put (netbrokerstatebox-handles st) hid he) (map-put (netbrokerstatebox-staged st) oid staged)
                                                 (map-put dmap dk dc2) (fx+ tops 1) (netbrokerstatebox-res st) cfg)))
@@ -1119,13 +1124,15 @@
            (dc0 (get dmap dk)) (dc (if (null dc0) (net-dom-counters-zero) dc0))
            (stgb (stagedreq-staging-bytes sr)) (hcred (stagedreq-head-credit sr))
            (cur-stg (netdomcounters-staging-bytes dc)) (cur-hd (netdomcounters-head-credit-bytes dc))
+           (lops (netdomcounters-live-ops dc)) (lhds (netdomcounters-live-handles dc))
            (oid (netbrokerstatebox-next-rec-id st)) (hid (netbrokerstatebox-next-handle-id st))
            (cur-gen (netbrokerstatebox-next-gen st)) (tops (netbrokerstatebox-total-ops st)))
-      (if (or (fx< stgb 0) (fx< hcred 0) (fx> oid (NET-MAX-ID)) (fx> hid (NET-MAX-ID)) (fx>= cur-gen (NET-MAX-ID))
+      (if (or (fx< oid 1) (fx> oid (NET-MAX-ID)) (fx< hid 1) (fx> hid (NET-MAX-ID))
+              (fx< (fxor stgb (fxor hcred (fxor cur-stg (fxor cur-hd (fxor cur-gen (fxor tops (fxor lops lhds))))))) 0)
+              (fx>= cur-gen (NET-MAX-ID))
               (fx> stgb (fx- (NET-MAX-STAGING-PER-DOM) cur-stg))
               (fx> hcred (fx- (NET-MAX-HEAD-POOL-PER-DOM) cur-hd))
-              (fx>= (netdomcounters-live-handles dc) (NET-MAX-HANDLES-PER-DOM))
-              (fx>= (netdomcounters-live-ops dc) (NET-MAX-OPS-PER-DOM)) (fx>= tops (NET-MAX-OPS-TOTAL)))
+              (fx>= lhds (NET-MAX-HANDLES-PER-DOM)) (fx>= lops (NET-MAX-OPS-PER-DOM)) (fx>= tops (NET-MAX-OPS-TOTAL)))
         (net-call-res st (net-outcome-clean "ERR_LIMIT" nil))
         (let* ((gen (fx+ cur-gen 1)) (kind (stagedbox-kind staged))
                (new-stg (fx+ cur-stg stgb)) (new-hd (fx+ cur-hd hcred))
@@ -1134,7 +1141,7 @@
                (op (make-oprecord-s0 oid gen bid dom-id cgen kind (stagedbox-slot-id staged) (stagedbox-slot-epoch staged) hcred stgb))
                (he (make-nethandleentry-s0 hid gen oid gen bid dom-id cgen kind is-udp))
                (dc2 (make-netdomcounters (netdomcounters-occupied-slots dc)
-                      (fx+ (netdomcounters-live-ops dc) 1) (fx+ (netdomcounters-live-handles dc) 1)
+                      (fx+ lops 1) (fx+ lhds 1)
                       (netdomcounters-live-resolves dc) new-stg new-hd (netdomcounters-buf-credit-bytes dc)))
                (st2 (make-netbrokerstatebox (fx+ oid 1) (fx+ hid 1) gen
                       (map-put (netbrokerstatebox-ops st) oid op) (map-put (netbrokerstatebox-handles st) hid he)
@@ -1143,24 +1150,26 @@
           (make-netcallresult st2 (net-outcome-pending "" hid gen nil) nil "" 0)))))
 
   ;; Fast single-unpack S1 ResolveRecord attach operating directly on NetBrokerStateBox/NetBrokerRes/NetCapBox.
-  ;; Guards slot-id, owner-dom, owner-gen, and domain-key binding against ResolveRecord and enforces resolve ceilings.
+  ;; Guards live slot membership, slot-id, owner-dom, owner-gen, and domain-key binding and enforces resolve ceilings.
   (def net-broker-attach-res-s1 ((st NetBrokerState) (r ResolveRecord) (s NetCapRecord) (dk str)
                                  (next-rid i64) (next-g i64)) -> (? NetBrokerState)
     (let* ((rs (netbrokerstatebox-res st)) (ri (resbox-id r))
            (rid (resid-res-id ri)) (sid (resid-slot-id ri)) (sp (netcapbox-pol s))
            (odom (resid-owner-dom ri)) (ogen (resid-owner-gen ri))
-           (dmap (netbrokerstatebox-dom-counters st)) (rmap (netbrokerres-resolves rs))
+           (dmap (netbrokerstatebox-dom-counters st)) (smap (netbrokerres-slots rs)) (rmap (netbrokerres-resolves rs))
            (dc0 (get dmap dk)) (dc (if (null dc0) (net-dom-counters-zero) dc0))
+           (lres (netdomcounters-live-resolves dc)) (srefs (netcapbox-refs s))
            (tres (netbrokerres-total-resolves rs)))
-      (if (or (fx< rid 1) (fx> rid (NET-MAX-ID)) (fx>= tres (NET-MAX-RESOLVES-TOTAL))
+      (if (or (fx< rid 1) (fx> rid (NET-MAX-ID)) (fx< (fxor tres (fxor lres srefs)) 0)
+              (fx>= tres (NET-MAX-RESOLVES-TOTAL)) (fx>= srefs (NET-MAX-ID))
+              (not (eq (get smap sid) s))
               (not (fx= (netcappol-slot-id sp) sid)) (not (fx= (netcappol-owner-dom sp) odom))
               (not (fx= (netcappol-owner-gen sp) ogen)) (not (equal dk (net-dom-gen-key odom ogen)))
-              (fx>= (netdomcounters-live-resolves dc) (NET-MAX-RESOLVES-PER-DOM))
-              (and (fx> (len rmap) 0) (has rmap rid)))
+              (fx>= lres (NET-MAX-RESOLVES-PER-DOM)) (and (fx> (len rmap) 0) (has rmap rid)))
         nil
-        (let* ((s2 (netcapbox-with-refs s (fx+ (netcapbox-refs s) 1)))
-               (dc2 (netdomcounters-with-live-resolves dc (fx+ (netdomcounters-live-resolves dc) 1)))
-               (rs2 (make-netbrokerres (netbrokerres-next-slot-id rs) (map-put (netbrokerres-slots rs) sid s2)
+        (let* ((s2 (netcapbox-with-refs s (fx+ srefs 1)))
+               (dc2 (netdomcounters-with-live-resolves dc (fx+ lres 1)))
+               (rs2 (make-netbrokerres (netbrokerres-next-slot-id rs) (map-put smap sid s2)
                                        (netbrokerres-conns rs) (map-put rmap rid r)
                                        (netbrokerres-total-slots rs) (netbrokerres-total-conns rs) (fx+ tres 1))))
           (make-netbrokerstatebox next-rid (netbrokerstatebox-next-handle-id st) next-g
@@ -1170,24 +1179,24 @@
   ;; Single-unpack os-net-resolve-allowed-core evaluator eliminating repeated sub-struct guards across callers.
   (def net-slot-eval-resolve-allowed ((st NetBrokerState) (op OpRecord) (slot NetCapRecord) (pu url/ParsedUrl)
                                       (anc i64) (croom i64) (needs-q i64) (pu-from-s0 bool)) -> bool
-    (let* ((cfg (netbrokerstatebox-cfg st)) (sp (netcapbox-pol slot))
-           (odom (opbox-owner-dom op)) (ogen (opbox-owner-gen op))
-           (p (get (netbrokercfg-principals cfg) odom))
-           (req-op (if (fx= (opbox-kind op) (OP-KIND-FLOW)) (NET-OP-FLOW) (NET-OP-REQUEST)))
-           (hpat (netcappol-host-pattern sp)) (hip (url/parsedurl-host-ip pu))
-           (hmatch
-             (cond ((and pu-from-s0 (fx= (len hpat) 1) (fx= (byte hpat 0) 42) (not hip)) 1)
-                   ((url/os-net-host-match-p hpat (url/parsedurl-host pu)) 1) (t 0))))
-      (acc/os-net-resolve-allowed-core
-        (if (netcapbox-active slot) 1 0) anc
-        (netcappol-boot-id sp) (netbrokercfg-boot-id cfg) (netcappol-owner-dom sp) odom
-        (netcappol-owner-gen sp) ogen (netcappol-net-epoch sp) (netbrokercfg-net-epoch cfg)
-        (opbox-slot-epoch op) (netcapbox-slot-epoch slot) (netbrokercfg-now-ms cfg) (netcappol-lease-exp sp)
-        (if (not (fx= (netbrokercfg-quar-state cfg) (NET-QUAR-NORMAL))) 1 0)
-        (if (netprincipal-untrusted p) 1 0) (netprincipal-hwm-cls p) (netprincipal-foreign-hwm p) (netprincipal-sinks-ceil p)
-        (netcappol-cap-kind sp) (netcappol-op-mask sp) (netcappol-flags sp) (netcappol-sink-mask sp)
-        (netcappol-scheme-mask sp) (netcappol-tls-mode sp) (netcappol-port-min sp) (netcappol-port-max sp)
-        req-op (url/parsedurl-scheme-bit pu) (url/parsedurl-port pu) hmatch (if hip 1 0) needs-q croom)))
+    (let* ((cfg (netbrokerstatebox-cfg st)) (odom (opbox-owner-dom op)) (p (get (netbrokercfg-principals cfg) odom)))
+      (if (null p) nil
+        (let* ((sp (netcapbox-pol slot)) (ogen (opbox-owner-gen op))
+               (req-op (if (fx= (opbox-kind op) (OP-KIND-FLOW)) (NET-OP-FLOW) (NET-OP-REQUEST)))
+               (hpat (netcappol-host-pattern sp)) (hip (url/parsedurl-host-ip pu))
+               (hmatch
+                 (cond ((and pu-from-s0 (fx= (len hpat) 1) (fx= (byte hpat 0) 42) (not hip)) 1)
+                       ((url/os-net-host-match-p hpat (url/parsedurl-host pu)) 1) (t 0))))
+          (acc/os-net-resolve-allowed-core
+            (if (netcapbox-active slot) 1 0) anc
+            (netcappol-boot-id sp) (netbrokercfg-boot-id cfg) (netcappol-owner-dom sp) odom
+            (netcappol-owner-gen sp) ogen (netcappol-net-epoch sp) (netbrokercfg-net-epoch cfg)
+            (opbox-slot-epoch op) (netcapbox-slot-epoch slot) (netbrokercfg-now-ms cfg) (netcappol-lease-exp sp)
+            (if (not (fx= (netbrokercfg-quar-state cfg) (NET-QUAR-NORMAL))) 1 0)
+            (if (netprincipal-untrusted p) 1 0) (netprincipal-hwm-cls p) (netprincipal-foreign-hwm p) (netprincipal-sinks-ceil p)
+            (netcappol-cap-kind sp) (netcappol-op-mask sp) (netcappol-flags sp) (netcappol-sink-mask sp)
+            (netcappol-scheme-mask sp) (netcappol-tls-mode sp) (netcappol-port-min sp) (netcappol-port-max sp)
+            req-op (url/parsedurl-scheme-bit pu) (url/parsedurl-port pu) hmatch (if hip 1 0) needs-q croom)))))
 
   ;; Return broker state with updated NetBrokerV2Ext companion state.
   (def net-broker-with-v2-ext ((st NetBrokerState) (ext NetBrokerV2Ext)) -> NetBrokerState

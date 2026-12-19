@@ -199,10 +199,12 @@
       nil
       (let* ((h (get (cs/netbrokerstate-handles st) handle))
              (dc (cs/net-get-dom-counters st (cs/nethandleentry-owner-dom h)
-                                          (cs/nethandleentry-owner-gen h))))
-        (and (fx< (cs/nethandleentry-rx-buf-credits h) (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
-             (fx<= (fx+ (cs/netdomcounters-buf-credit-bytes dc) (cs/NET-BUF-UNIT-SIZE))
-                   (cs/NET-MAX-BUF-POOL-PER-DOM))))))
+                                          (cs/nethandleentry-owner-gen h)))
+             (cur-buf (cs/netdomcounters-buf-credit-bytes dc))
+             (rx-cr (cs/nethandleentry-rx-buf-credits h)))
+        (and (fx>= (fxor cur-buf rx-cr) 0)
+             (fx< rx-cr (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
+             (fx<= (cs/NET-BUF-UNIT-SIZE) (fx- (cs/NET-MAX-BUF-POOL-PER-DOM) cur-buf))))))
 
   ;; Update transport handles and remaining wire byte budget on a HostRxStream.
   (def- rs-with-io ((rs hs/HostRxStream) (ht (? th/TlsConnHandle)) (hp (? th/TcpConnHandle))

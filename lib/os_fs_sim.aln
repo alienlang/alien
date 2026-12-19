@@ -43,8 +43,8 @@
       ((not (fx= (byte s i) 255)) nil)
       (t (all-ff-range-p s (fx+ i 1) end))))
 
-  ;; Public 28-byte u56 SWAR check returning true iff s[lo..hi) is all 0xFF.
-  (def os-fs-sim-all-ff-p ((s str) (lo i64) (hi i64)) -> bool (all-ff-range-p s lo hi))
+  ;; Public 28-byte u56 SWAR check returning true iff s[lo..hi) is all 0xFF (fails closed on OOB bounds).
+  (def os-fs-sim-all-ff-p ((s str) (lo i64) (hi i64)) -> bool (cond ((or (fx< lo 0) (fx> hi (len s))) nil) ((fx>= lo hi) t) (t (all-ff-range-p s lo hi))))
 
   ;; Splice `data` at offset `lo` into one 4 KiB page (`pg0` or `b4k`), returning `nil` if the result is all-0xFF (safe on empty/OOB).
   (def os-fs-sim-splice-one-4k ((pg0 (? str)) (lo i64) (data str) (b4k str)) -> (? str)
@@ -88,9 +88,9 @@
   ;; Read range [off..off+nbytes) clamped to usable bytes, zero-copy on aligned 4 KiB single-page reads.
   (def os-fs-sim-read-range ((ps (map i64 str)) (usable i64) (off i64) (nbytes i64) (b4k str)) -> str
     (cond
-      ((and (fx= nbytes 4096) (fx= (fxand off 4095) 0) (fx>= off 0) (fx<= (fx+ off 4096) usable))
-       (let ((pg (get ps (fxshr off 12)))) (if (null pg) b4k pg)))
       ((or (fx<= nbytes 0) (fx< off 0) (fx>= off usable)) "")
+      ((and (fx= nbytes 4096) (fx= (fxand off 4095) 0) (fx<= 4096 (fx- usable off)))
+       (let ((pg (get ps (fxshr off 12)))) (if (null pg) b4k pg)))
       (t (let* ((max-n (fx- usable off)) (n (if (fx> nbytes max-n) max-n nbytes))
                 (p0 (fxshr off 12)) (p1 (fxshr (fx- (fx+ off n) 1) 12)))
            (if (fx= p0 p1)
@@ -124,7 +124,7 @@
     (let ((dlen (len data)))
       (if (or (fx<= dlen 0) (fx< off 0) (fx>= off usable)) ps
         (let* ((lo (fxand off 4095)) (hi (fx+ lo dlen)) (pbase (fxand off -4096)))
-          (if (and (fx<= hi 4096) (fx<= (fx+ pbase 4096) usable))
+          (if (and (fx<= hi 4096) (fx<= 4096 (fx- usable pbase)))
             (let* ((pi (fxshr off 12))
                    (new-pg (if (and (fx= lo 0) (fx= dlen 4096)) data
                              (let* ((pg0 (get ps pi)) (cur (if (null pg0) b4k pg0))
@@ -270,7 +270,7 @@
         (let* ((rem (fx- u off))
                (nb (if (fx> nbytes rem) rem nbytes))
                (u0 (fx/ off prog-unit))
-               (u1 (fx/ (fx+ (fx+ off nb) (fx- prog-unit 1)) prog-unit)))
+               (u1 (fx+ (fx/ (fx- (fx+ off nb) 1) prog-unit) 1)))
           (os-fs-sim-with sm (simmedia-pages sm) (mark-prog-units-sim (simmedia-programmed sm) u0 u1)
                           (simmedia-maybe-torn sm) (simmedia-torn-faults sm) (simmedia-pending-erase sm)
                           (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
