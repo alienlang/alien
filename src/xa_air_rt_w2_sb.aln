@@ -807,7 +807,7 @@
   (sym-addr\"rt_nur_rsv_end\"))0)start(+ rb 524288)e0($x40 rb(call\"rt_w1s_nursery_soft0\"(tc-load
   nursery-size))1048576)e1(if(u< e0 re)e0 re)end(if(u<(+ start 67108864)e1)(+ start 67108864)e1))(if(and(!=
   rb 0)(u< start end)(==(call\"rt_w1s_init_code_span\")0))(call-void\"rt_w1s_helper_spawn\"1 start end)))(
-  $x48 pf 0 1)(if(!=(call\"rt_w1s_compile_run_p\")0)(call-void\"rt_w2s_qs_pf_kick\"pf lo hi)))")
+  $x48 pf 0 1))")
     (parse-s "rt_w2s_qs_pf_kick" (($x7 pf lo hi)) nil (attrs noguard)
       "(routine\"rt_w2s_qs_pf_kick\"(($x7 pf lo hi))-> nil(attrs noguard)(if(and(==(load-acq i64(i64->ptr pf
   )0)1)(!=(tc-load sandbox)2))(let-mv((old i64)(ok b1))(cas i64(i64->ptr pf)0 1 2)(if(== old 1)(call-void

@@ -441,7 +441,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 
 - Symbol interning ([`rt_intern_buf`](../src/xa_air_rt_core_str.aln#L260)) uses a **lock-free read-only hash table** (`65,536` native / `16,384` Wasm32 buckets) with **8-byte SWAR ASCII-lowercase** comparison and keyed `wymix` hashing ([`rt_hash_seed`](../src/xa_be_a64_prog_a.aln#L205)).
   - Inserts run under `rt_sym_lock` and publish with release stores, so lock-free lookups on AArch64 see fully initialized symbols ([AIR §8](AIR.md#8-memory-model-and-atomics)).
-- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1124)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L1138)); major GC walks the whole table.
+- Symbols interned into the young heap mark their bucket in a **young-symbol bitmap** after the table ([`rt_w2p_sym_young`](../src/xa_air_rt_w2_par.aln#L1117)), so minor GC sweeps only marked buckets ([`rt_w2p_sym_sweep_table`](../src/xa_air_rt_w2_par.aln#L1131)); major GC walks the whole table.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
 
 ### Nestable `xa-try` Runtime Internals

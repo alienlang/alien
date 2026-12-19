@@ -978,10 +978,13 @@
     (t (xa-be-a64-sv-nomv-drop (cdr xs) (cons (car xs) acc)))))
 
 ;; Fail-closed elision of `(str-x 31 28 224)` on AArch64 functions tagged `"sv-nomv"` or `"sv-nomv-a64"`.
+;; `sv-nomv` means the function preserves the multi-value marker `[x28+224]` (no non-tail MV calls; omits
+;; clearing `[x28+224] = 0` on return) -- never elide on `xa-be-a64-peep-rt-sv-p` helpers, which callers rely on to clear it.
 (def xa-be-a64-strip-sv-nomv (ir air-fn)
   (let ((attrs (xa-air-fn-attrs air-fn)))
     (if (and (pairp ir)
              (or (xa-air-v-has-attr-p attrs "sv-nomv") (xa-air-v-has-attr-p attrs "sv-nomv-a64"))
+             (not (xa-be-a64-peep-rt-sv-p (str (xa-air-fn-name air-fn))))
              (xa-be-a64-sv-nomv-safe-p ir))
       (xa-be-a64-sv-nomv-drop ir nil)
       ir)))
@@ -1007,10 +1010,13 @@
         (t (xa-be-x64-sv-nomv-safe-p (cdr xs)))))))
 
 ;; Fail-closed elision of `(150 224 0)` on x86-64 functions tagged `"sv-nomv"` or `"sv-clean-x64"`.
+;; `sv-nomv` means the function preserves `%gs:0xe0` multi-value marker (no non-tail MV calls; omits clearing
+;; `%gs:0xe0 = 0` on return) -- never elide on `xa-be-x64-peep-rt-sv-p` helpers, which callers rely on to clear `%gs:0xe0`.
 (def xa-be-x64-strip-sv-nomv (ir air-fn)
   (let ((attrs (xa-air-fn-attrs air-fn)))
     (if (and (pairp ir)
              (or (xa-air-v-has-attr-p attrs "sv-nomv") (xa-air-v-has-attr-p attrs "sv-clean-x64"))
+             (not (xa-be-x64-peep-rt-sv-p (str (xa-air-fn-name air-fn))))
              (xa-be-x64-sv-nomv-safe-p ir))
       (xa-be-x64-sw-drop-mvclr ir nil)
       ir)))

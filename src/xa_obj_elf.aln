@@ -620,7 +620,7 @@
          (xa-obj-x64-data-defs (cdr insts) data-m nil (xa-obj-x64-flush-dgrp (reverse grp) (xa-obj-x64-data-payload-sz insts 0) acc)))))))
 ;; Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 (def xa-air-raw-data-ro-p (nm)
-  (xa-set-has nm " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pal_no_env rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "))
+  (xa-set-has nm " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pal_no_env rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "))
 
 ;; True when a symbol/reloc section tag denotes `.rodata`.
 (def xa-obj-rodata-sec-p (sec) (or (eq sec 'rodata) (equal sec "rodata")))
@@ -1784,13 +1784,20 @@
 
 ;; Unified `.text` relocation encoder (`gc == nil` buckets into `0`; non-nil `gc` buckets per `.text.<sym>`).
 (def- xa-obj-elf-gc-bucket-trels (trelocs text-sz is-x64 gc local-m ext-idx-m rel-m)
-  (if (null trelocs) rel-m
-    (let* ((r (car trelocs)) (off (xa-obj-tr-off r)) (kind (xa-obj-tr-kind r)) (nextoff (xa-obj-tr-nextoff r))
+  (if (null trelocs)
+    rel-m
+    (let* ((r (car trelocs))
+           (off (xa-obj-tr-off r))
+           (kind (xa-obj-tr-kind r))
+           (nextoff (xa-obj-tr-nextoff r))
            (_b (if (or (< off 0) (> (+ off 4) text-sz) (and (not is-x64) (not (fx= (fxand off 3) 0))))
                  (error (cat "xa-obj-elf-emit: text reloc offset invalid: " (str off))) t))
            (k (if (null gc) 0 (xa-obj-elf-gc-idx (at gc 3) off)))
-           (sec-end (if (null gc) text-sz
-                      (if (fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)) text-sz)))
+           (sec-end
+             (cond
+               ((null gc) text-sz)
+               ((fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)))
+               (t text-sz)))
            (end-i (if (and is-x64 (numberp nextoff) (fx> nextoff (fx+ off 4))) nextoff (fx+ off 4)))
            (_sb (if (or (fx> end-i sec-end)
                         (and is-x64 (not (null gc)) (fx<= off (i64-vec-ref (at gc 3) k))))
@@ -1801,14 +1808,17 @@
                        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32")) (cons 2 t))
                        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))
                  (xa-obj-elf-a64-kind-info kind)))
-           (rtype (car ki)) (sname (xa-obj-tr-sname r))
+           (rtype (car ki))
+           (sname (xa-obj-tr-sname r))
            (tg (xa-obj-elf-gc-target (xa-obj-tr-skind r) sname (xa-obj-tr-addend r) gc local-m ext-idx-m (cdr ki)))
            (ra (- (cdr tg) (if is-x64 (if (fx> nextoff off) (fx- nextoff off) 4) 0)))
-           (_a (if is-x64 nil
-                 (cond ((and (fx= rtype 286) (not (fx= (fxand ra 7) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst64-lo12: " sname)))
-                       ((and (fx= rtype 285) (not (fx= (fxand ra 3) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst32-lo12: " sname)))
-                       ((and (fx= rtype 284) (not (fx= (fxand ra 1) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst16-lo12: " sname)))
-                       (t nil))))
+           (_a
+             (cond
+               (is-x64 nil)
+               ((and (fx= rtype 286) (not (fx= (fxand ra 7) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst64-lo12: " sname)))
+               ((and (fx= rtype 285) (not (fx= (fxand ra 3) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst32-lo12: " sname)))
+               ((and (fx= rtype 284) (not (fx= (fxand ra 1) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst16-lo12: " sname)))
+               (t nil)))
            (_c (xa-obj-elf-chk-pic-addend ra sname)))
       (xa-obj-elf-gc-bucket-trels (cdr trelocs) text-sz is-x64 gc local-m ext-idx-m
         (put rel-m k (cons (xa-obj-elf-rela24 lo rtype (car tg) ra) (get rel-m k)))))))

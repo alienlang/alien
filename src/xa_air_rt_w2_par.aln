@@ -128,27 +128,14 @@
     acc
     (xa-air-rt-w2p-lc256-rev (- i 1) (cons (if (or (< i 65) (> i 90)) i (+ i 32)) acc))))
 
-;; Appends 8 little-endian mask bytes for one entry of rt_d_w2p_mask8 (low k bytes 255, high 8-k bytes 0).
-(def- xa-air-rt-w2p-mask8-entry-rev (k b acc)
-  (if (< b 0)
-    acc
-    (xa-air-rt-w2p-mask8-entry-rev k (- b 1) (cons (if (< b k) 255 0) acc))))
-
-;; Builds the 64-byte little-endian u64 mask table rt_d_w2p_mask8[0..7] = (1 << (8*k)) - 1 for branchless 1..7B loads.
-(def- xa-air-rt-w2p-mask8-rev (k acc)
-  (if (< k 0)
-    acc
-    (xa-air-rt-w2p-mask8-rev (- k 1) (xa-air-rt-w2p-mask8-entry-rev k 7 acc))))
-
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 2 Static Data Forms
 ;;; ----------------------------------------------------------------------------
 
 ;; Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
-;; monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase/mask maps.
+;; monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase map.
 (def xa-air-rt-w2p-data ()
-  (let* ((a0 (list (list 'data "rt_d_w2p_mask8" "raw" (xa-air-rt-w2p-mask8-rev 7 nil))
-                   (list 'data "rt_d_w2p_lc256" "raw" (xa-air-rt-w2p-lc256-rev 255 nil))))
+  (let* ((a0 (list (list 'data "rt_d_w2p_lc256" "raw" (xa-air-rt-w2p-lc256-rev 255 nil))))
          (s1 "rt_d_w2p_msg_not_pid\tExpected pid\n|rt_d_w2p_msg_pid_rng\tmake-pid expects node and local ids in 0..4294967295\n|rt_d_w2p_msg_not_fut\tExpected future\n|rt_d_w2p_msg_msg_err\tMessage encoding/decoding error|rt_d_w2p_msg_unser\tUnserializable message value\n|rt_d_w2p_msg_clone_err\tThread spawn/pool error|rt_d_w2p_msg_jit_spawn\tspawn is not allowed inside xa-jit-call|rt_d_w2p_spawn_list\tspawn: expected proper list, got |rt_d_w2p_msg_net_err\tActor network error|rt_d_w2p_msg_sb_fut\tCannot force pending future inside sandbox|rt_d_w2p_msg_cookie\tnode-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n|rt_d_w2p_msg_bind\tALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n|rt_d_w2p_msg_nc_cap\tnode-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n|rt_d_w2p_msg_nc_to\tnode-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n|rt_d_w2p_msg_nc_sh\tnode-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n|rt_d_w2p_msg_nc_rst\tnode-connect: network error while reading the listener's handshake greeting (connection reset)\n|rt_d_w2p_msg_auth\tnode-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n|rt_d_w2p_msg_id0\tnode-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n|rt_d_w2p_msg_xfer_big\tTask value too large to transfer between threads (over 512 MiB)\n|rt_d_w2p_msg_xfer_cell\tTask value holds a mutable cell and cannot be transferred between threads\n|rt_d_w2p_msg_xfer_bad\tTask value has a corrupt object header\n|rt_d_w2p_eb_escape\text-bytes: cannot escape thread-local host-mapped view\n|rt_d_w2p_msg_intern_heap\trt_intern_buf: on-heap buffer > 512 bytes|rt_d_w2p_sym_ok\tok|rt_d_w2p_sym_err\terr|rt_d_w2p_sym_down\tdown|rt_d_w2p_sym_normal\tnormal|rt_d_w2p_sym_error\terror|rt_d_w2p_sym_noproc\tnoproc|"))
     (->> a0
       (xa-air-rt-parse-str-data-rev s1 0 (len s1))
@@ -394,8 +381,8 @@
              (tailcall "rt_w2p_srsym_slow" (i64->val (- p 14)) (i64->val wi) (i64->val wj)))))
        (let* ((buf i64 (+ p si))
               (raw i64 (load i64 (i64->ptr buf) 0))
-              (mask i64 (loadx i64 (i64->ptr (val->i64 (data "rt_d_w2p_mask8"))) n 8 0))
-              (key i64 (or (and raw mask) (shl n 56)))
+              (sh i64 (shl (- 8 n) 3))
+              (key i64 (or (shr (shl raw sh) sh) (shl n 56)))
               (off i64 (and (shr (* key -7046029254386353131) 50) 16368))
               (tc i64 (tc-load base))
               (ent ptr (i64->ptr (+ (+ tc 81920) off))))
@@ -589,43 +576,49 @@
 ;; the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
 
 ;; Compact Wave 2 symbol interning tail routines (part 1).
+;; TC layout invariant: C1=TC+81920..98304 (16 KiB), C2=TC+98304..106496 (256x32B=8 KiB),
+;; C3=TC+106496..114688 (128x64B=8 KiB, mask/max off 8128; 16384 B clear from TC+98304 covers C2+C3);
+;; strictly disjoint from ACR TC+114688..122880.
+;; Routines tail-reachable from `rt_str_range_to_sym*` (`xa-be-x64-peep-rt-sv-p`) must clear `%gs:0xe0` (no `sv-nomv`).
 (def- xa-air-rt-w2p-stail-g-1 ()
-  '(
-    (parse-s "rt_w2p_sym_c1_miss" (($x7 buf n key off)) (val) nil
-      "(routine\"rt_w2p_sym_c1_miss\"(($x7 buf n key off))->(val)(let((res val(call
+  (let ((_chk (if (and (fx= (fx+ 106496 (fx+ 8128 64)) 114688) (fx= (fx+ 98304 16384) 114688))
+                nil (error "TC symbol cache layout overlaps ACR TC+114688"))))
+    '(
+      (parse-s "rt_w2p_sym_c1_miss" (($x7 buf n key off)) (val) nil
+        "(routine\"rt_w2p_sym_c1_miss\"(($x7 buf n key off))->(val)(let((res val(call
   \"rt_w2p_intern_str_short\"buf n)))(if(and(==(and(val->i64 res)7)3)(!=(tc-load sandbox)2)(!=(tc-load
   non-main)1)(!=($x6(sym-addr\"rt_const_frozen\")0)0))(let*((tc i64(tc-load base))(ent ptr(i64->ptr(+(+ tc
   81920)off))))($x45(+ tc 73712)0 1)(store i64 ent 0 key)(store val ent 8 res)))(ret res)))")
-    (parse-s "rt_w2p_sym_c1_ptr_miss" (($x7 buf n key off)) (val) nil
-      "(routine\"rt_w2p_sym_c1_ptr_miss\"(($x7 buf n key off))->(val)(let((res val(call
+      (parse-s "rt_w2p_sym_c1_ptr_miss" (($x7 buf n key off)) (val) nil
+        "(routine\"rt_w2p_sym_c1_ptr_miss\"(($x7 buf n key off))->(val)(let((res val(call
   \"rt_w2p_intern_ptr_core\"buf n)))(if(and(==(and(val->i64 res)7)3)(!=(tc-load sandbox)2)(!=(tc-load
   non-main)1)(!=($x6(sym-addr\"rt_const_frozen\")0)0))(let*((tc i64(tc-load base))(ent ptr(i64->ptr(+(+ tc
   81920)off))))($x45(+ tc 73712)0 1)(store i64 ent 0 key)(store val ent 8 res)))(ret res)))")
-    (parse-s "rt_w2p_sym_c2_miss" (($x7 buf n q0 q1 off)) (val) nil
-      "(routine\"rt_w2p_sym_c2_miss\"(($x7 buf n q0 q1 off))->(val)(let((res val(call
+      (parse-s "rt_w2p_sym_c2_miss" (($x7 buf n q0 q1 off)) (val) nil
+        "(routine\"rt_w2p_sym_c2_miss\"(($x7 buf n q0 q1 off))->(val)(let((res val(call
   \"rt_w2p_intern_long_core\"buf n)))(if(and(==(and(val->i64 res)7)3)(!=(tc-load sandbox)2)(!=(tc-load
   non-main)1)(!=($x6(sym-addr\"rt_const_frozen\")0)0))(let*((tc i64(tc-load base))(ent ptr(i64->ptr($x40 tc
   98304 off))))($x45(+ tc 73720)0 1)($x3 ent 0 q0 8 q1 16 n)(store val ent 24 res)))(ret res)))")
-    (parse-s "rt_w2p_sym_c3_miss" (($x7 buf n q0 q1 q2 q3)) (val) nil
-      "(routine\"rt_w2p_sym_c3_miss\"(($x7 buf n q0 q1 q2 q3))->(val)(let((res val(call
+      (parse-s "rt_w2p_sym_c3_miss" (($x7 buf n q0 q1 q2 q3)) (val) nil
+        "(routine\"rt_w2p_sym_c3_miss\"(($x7 buf n q0 q1 q2 q3))->(val)(let((res val(call
   \"rt_w2p_intern_xlong_core\"buf n)))(if(and(==(and(val->i64 res)7)3)(!=(tc-load sandbox)2)(!=(tc-load
   non-main)1)(!=($x6(sym-addr\"rt_const_frozen\")0)0))(let*((tc i64(tc-load base))($x2 h(*(xor(xor(xor q0(
   shl q1 5))(shl q2 11))(xor(shl q3 17)n))-7046029254386353131)off($x21 h 51 8128))(ent ptr(i64->ptr($x40 tc
   106496 off))))($x45(+ tc 73720)0 1)($x3 ent 0 q0 8 q1 16 q2 24 q3 32 n)(store val ent 40 res)))(ret res))
   )")
-    (parse-s "rt_w2p_intern_c3" (($x7 buf n)) (val) (attrs noguard)
-      "(routine\"rt_w2p_intern_c3\"(($x7 buf n))->(val)(attrs noguard)($x16(u> n 32)\"rt_w2p_intern_xlong\"
+      (parse-s "rt_w2p_intern_c3" (($x7 buf n)) (val) (attrs noguard)
+        "(routine\"rt_w2p_intern_c3\"(($x7 buf n))->(val)(attrs noguard)($x16(u> n 32)\"rt_w2p_intern_xlong\"
   buf n)(let*((bp ptr(i64->ptr buf))($x2 q0(load i64 bp 0)q1(load i64 bp 8)q2(load i64(ptr+ bp n)-16)q3(load
   i64(ptr+ bp n)-8))(h i64(xor q0(shl q1 5))))(set! h(xor h(shl q2 11)))(set! h(xor h(shl q3 17)))(set! h(
   xor h n))(let*((off i64($x21(* h -7046029254386353131)51 8128))(ent ptr(i64->ptr($x40(tc-load base)106496
   off))))($x14(and(==(load i64 ent 32)n)(==(load i64 ent 0)q0)(==(load i64 ent 8)q1)(==(load i64 ent 16)q2)(
   ==(load i64 ent 24)q3))(load val ent 40))(tailcall\"rt_w2p_sym_c3_miss\"buf n q0 q1 q2 q3))))")
-    (parse-s "rt_intern_buf_long" (($x7 buf n)) (val) (attrs noguard)
-      "(routine\"rt_intern_buf_long\"(($x7 buf n))->(val)(attrs noguard)($x16(u> n 16)\"rt_w2p_intern_c3\"
+      (parse-s "rt_intern_buf_long" (($x7 buf n)) (val) (attrs noguard)
+        "(routine\"rt_intern_buf_long\"(($x7 buf n))->(val)(attrs noguard)($x16(u> n 16)\"rt_w2p_intern_c3\"
   buf n)(let*((bp ptr(i64->ptr buf))($x2 q0(load i64 bp 0)q1(load i64(ptr+ bp n)-8)off($x21(*(xor(xor q0(shl
   q1 5))n)-7046029254386353131)51 8160))(ent ptr(i64->ptr($x40(tc-load base)98304 off))))($x14(and(==(load
   i64 ent 16)n)(==(load i64 ent 0)q0)(==(load i64 ent 8)q1))(load val ent 24))(tailcall
-  \"rt_w2p_sym_c2_miss\"buf n q0 q1 off)))")))
+  \"rt_w2p_sym_c2_miss\"buf n q0 q1 off)))"))))
 
 ;; Compact Wave 2 symbol interning tail routines (part 2).
 (def- xa-air-rt-w2p-stail-g-2 ()
