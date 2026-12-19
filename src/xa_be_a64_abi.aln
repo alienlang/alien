@@ -671,9 +671,9 @@
       ((null tag) st)
       (t (error (cat "a64: GPR store to unsupported location " (format-sexp xloc)))))))
 
-;; Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
-;; (nil) location is a no-op and any unknown location fails closed.
-(def- xa-be-a64-load-fpr (xloc freg fr st)
+;; Load a resolved operand into FPR `freg` using `tmp-gpr` for deep frame offsets; FPR->FPR copies keep all 128 bits
+;; (`v-mov`) when SIMD is active. A dead (nil) location is a no-op and any unknown location fails closed.
+(def- xa-be-a64-load-fpr-with-tmp (xloc freg tmp-gpr fr st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
     (cond
@@ -683,11 +683,15 @@
          ((xa-be-a64-fr-has-simd fr) (xa-be-a64-emit (list 'v-mov freg val) st))
          (t (xa-be-a64-emit (list 'fmov-dd freg val) st))))
       ((eq tag 'mem-sp) (xa-be-a64-emit (list 'ldr-d freg 31 (cdr val)) st))
-      ((eq tag 'mem) (xa-be-a64-emit-load-off 'd freg 29 val 17 st))
-      ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp)) (xa-be-a64-emit-load-off 'q freg 29 val 17 st))
+      ((eq tag 'mem) (xa-be-a64-emit-load-off 'd freg 29 val tmp-gpr st))
+      ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp)) (xa-be-a64-emit-load-off 'q freg 29 val tmp-gpr st))
       ((eq tag 'gpr) (xa-be-a64-emit (list 'fmov-dx freg val) st))
       ((null tag) st)
       (t (error (cat "a64: FPR load from unsupported location " (format-sexp xloc)))))))
+
+;; Load a resolved operand into FPR `freg` using default scratch `x17` for deep frame offsets.
+(def- xa-be-a64-load-fpr (xloc freg fr st)
+  (xa-be-a64-load-fpr-with-tmp xloc freg 17 fr st))
 
 ;; Save an FPR to `[base + off]` using 16B `str-q`/`stur-q` when SIMD is active, else 8B `str-d`/`stur-d`.
 (def xa-be-a64-fpr-save-st (fr base off freg st)
@@ -1018,7 +1022,7 @@
 (def xa-be-a64-load-op-fpr-with-tmp (op freg tmp-gpr loc-map vmap fr data-map st)
   (let ((tag (xa-air-v-op-tag op)))
     (if (eq tag 'var)
-      (xa-be-a64-load-fpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) freg fr st)
+      (xa-be-a64-load-fpr-with-tmp (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) freg tmp-gpr fr st)
       (xa-be-a64-load-const-fpr op freg tmp-gpr data-map st))))
 
 ;; Load a vreg or constant AIR operand into FPR `freg` using default scratch `x16`.
