@@ -25,8 +25,8 @@
       "fx<" "fx>" "fx<=" "fx>=" "fx="
       "fxand" "fxor" "fxxor" "fxshl" "fxshr"
       "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom" "bytes-find-html-special"
-      "i32-vec-ref" "u8-vec-ref"))))
-;; Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
+      "i32-vec-ref" "u8-vec-ref" "u8-vec-msb16-mask"))))
+;; Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find/mask).
 (def- xa-o2-noalloc-builtin-p (hn args hasraw)
   (let ((argc (xa-list-len args)))
     (cond
@@ -35,7 +35,7 @@
       ((and (equal argc 5) (equal hn "u8-vec-eq-range")) t)
       (t
        (and (equal argc 3)
-         (xa-str-in hn "bytes-find-byte" "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))))))
+         (xa-str-in hn "bytes-find-byte" "u8-vec-find" "u8-vec-eq16-mask" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))))))
 ;; Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack.
 (def- xa-o2-noalloc-push-cond (cls shad stk)
   (if (null cls)

@@ -798,7 +798,7 @@
     "u64-rotl" "u64-rotr" "u64-sar" "u64-shl" "u64-shr" "u64-sub-borrow" "u64-xor" "u8-vec-adc-rows"
     "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-eq-range" "u8-vec-fill" "u8-vec-find" "u8-vec-from-list"
     "u8-vec-hamming-rows" "u8-vec-len" "u8-vec-make" "u8-vec-ref" "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32"
-    "u8-vec-set-u56" "u8-vec-sum" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
+    "u8-vec-set-u56" "u8-vec-sum" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "u8-vec-msb16-mask" "u8-vec-eq16-mask" "u8-vecp" "unix-accept" "unix-close" "unix-connect" "unix-listen" "unix-read-line"
     "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"
     "uring-close" "uring-open" "uring-probe" "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec" "vec-append"
     "vec-drop" "vec-len" "vec-make" "vec-push" "vec-ref" "vec-set" "vec-sub" "vec-tail" "vec-take"

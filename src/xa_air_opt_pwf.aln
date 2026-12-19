@@ -66,10 +66,10 @@
       (let ((rtn (xa-air-v-callee-name (xa-air-inst-args ins))) (na (xa-list-len (xa-air-inst-args ins))))
         (or (and (fx= na 1) (equal rtn "rt_w1d_hash_seed"))
             (and (fx= na 2)
-                 (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
+                 (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_f64_to_f32_bits rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
             (and (fx= na 3)
-                 (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "))
-            (and (fx= na 4) (or (equal rtn "rt_w1f_u8_copy_fast") (equal rtn "rt_w1d_u8_move")))))
+                 (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "))
+            (and (fx= na 4) (or (equal rtn "rt_w1f_u8_copy_fast") (equal rtn "rt_w1d_u8_move") (equal rtn "rt_b_u8_vec_eq16_mask")))))
       (xa-air-pwf-safe-op-p op))))
 
 ;; Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
@@ -1202,6 +1202,7 @@
                   (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_fbip_strbuf_to_str")
                   (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_u8_vecp") (equal rtn "rt_b_u8_vec_ref")
                   (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
+                  (equal rtn "rt_b_u8_vec_msb16_mask") (equal rtn "rt_b_u8_vec_eq16_mask")
                   (equal rtn "rt_b_bytes_from_tvec") (equal rtn "rt_fbip_bytes_from_tvec")
                   (xa-air-sbf-borrow-call-p m ins))))))))
 

@@ -2078,7 +2078,7 @@
 ;; inspects pointer identity, and never returns its input box pointer unchanged.
 (def- xa-air-pcall-val-rt-p (rtn)
   (xa-set-has rtn
-    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_le rt_b_f64_ge rt_b_f64_eq rt_b_f64_to_bits rt_b_bits_to_f64 rt_b_u64_and rt_b_u64_or rt_b_u64_xor rt_b_u64_shl rt_b_u64_shr rt_b_u64_to_fx rt_b_fx_to_u64 "))
+    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_le rt_b_f64_ge rt_b_f64_eq rt_b_f64_to_bits rt_b_bits_to_f64 rt_b_f64_to_f32_bits rt_b_f32_bits_to_f64 rt_b_u64_and rt_b_u64_or rt_b_u64_xor rt_b_u64_shl rt_b_u64_shr rt_b_u64_to_fx rt_b_fx_to_u64 "))
 
 ;; Check `iv[i..n)` for pure ops (`l.val.bits` excluded so fresh box addresses never leak), pure non-trapping `call.rt`
 ;; (excluding `rt_b_f64_to_int`/`rt_b_int`/`rt_b_f64`), and `call` (any when `pmap` nil, else in `pmap`). Returns `'bad` or heavy flag.

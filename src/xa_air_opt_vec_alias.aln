@@ -2221,4 +2221,686 @@
                      (b2 (xa-air-opt-l-append-blks b1 0 nb (list cblk cblk2) nil)))
                 (xa-air-opt-l-cfg-simp-dce (xa-air-opt-rebuild-fn fn b2))))))))))
 
-;; ============================================================================
+;;; ============================================================================
+;;; `v.movemask` Lane-Width Bounds Helpers (used by `xa_air_opt_kb` & `xa_air_opt_airl_a`)
+;;; ============================================================================
+
+;; Return positive lane count from a `v.movemask` `(imm-type (vec ety lanes))` arg, or `0` fail-closed.
+(def xa-air-v-movemask-lanes (args) -> i64
+  (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type))
+    (let ((mty (xa-air-v-op-arg1 (car args))))
+      (if (xa-air-v-vec-type-p mty)
+        (let ((n (nth 2 mty)))
+          (if (and (numberp n) (not (f64p n)) (xa-air-s3-fixnum-p n) (fx> n 0)) n 0))
+        0))
+    0))
+
+;; Known-bits abstract transfer for `v.movemask`: exact `[0, 2^lanes - 1]` mask for `1 <= lanes <= 32`, else nil.
+(def xa-air-opt-kb-vmovemask (args)
+  (let ((ln (xa-air-v-movemask-lanes args)))
+    (if (and (fx>= ln 1) (fx<= ln 32))
+      (let ((m (fx- (fxshl 1 ln) 1)))
+        (xa-air-opt-kb-mk nil 0 m 0 m))
+      nil)))
+
+;; True when `opstr` is `"v.movemask"` with a proven `1 <= lanes <= 60` `(imm-type (vec ety lanes))` arg.
+(def xa-air-v-mm-fit61-p (opstr args) -> bool
+  (if (equal opstr "v.movemask")
+    (let ((ln (xa-air-v-movemask-lanes args)))
+      (and (fx>= ln 1) (fx<= ln 60)))
+    nil))
+
+;;; ============================================================================
+;;; General-Purpose Branching TRMC (Tail Recursion Modulo Associative-Commutative fx+/fx*)
+;;; and Self-Recursive Fixnum Worker Split
+;;; ============================================================================
+
+;; Accumulate `(var v)` use counts from operand list `ops` (recursing into `blk-ref` and `sw-arm`) into `m`.
+(def- xa-air-trmc-use-ops (ops m)
+  (if (null ops) m
+    (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tg 'var) (let ((k (nth 1 op))) (xa-air-trmc-use-ops (cdr ops) (put m k (fx+ (xa-air-ipa-get-cnt m k) 1)))))
+        ((eq tg 'blk-ref) (xa-air-trmc-use-ops (xa-append-fast (nth 2 op) (cdr ops)) m))
+        ((eq tg 'sw-arm) (xa-air-trmc-use-ops (cons (nth 2 op) (cdr ops)) m))
+        (t (xa-air-trmc-use-ops (cdr ops) m))))))
+
+;; Count all variable uses across instruction vector `insts[i..n)` into `m`.
+(def- xa-air-trmc-use-insts (insts (i i64) (n i64) m)
+  (if (fx>= i n) m
+    (xa-air-trmc-use-insts insts (fx+ i 1) n (xa-air-trmc-use-ops (xa-air-inst-args (vec-ref insts i)) m))))
+
+;; Count all variable uses across blocks `blks[b..nb)` (instructions and terminators) into `m`.
+(def- xa-air-trmc-use-blks (blks (b i64) (nb i64) m)
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (m1 (xa-air-trmc-use-insts is 0 (vec-len is) m)))
+      (xa-air-trmc-use-blks blks (fx+ b 1) nb (if (null tm) m1 (xa-air-trmc-use-ops (xa-air-term-args tm) m1))))))
+
+;; True when AIR-H op `op` forbids block-cloning TRMC (catch handlers, arena scopes, stack allocas, closure self).
+(def- xa-air-trmc-op-bad-p (op)
+  (or (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.arena.enter")
+      (equal op "h.arena.exit") (equal op "l.alloca") (equal op "h.clo.self") (equal op "l.clo.self")))
+
+;; True when instruction vector `insts[i..n)` contains no TRMC-forbidden op.
+(def- xa-air-trmc-insts-ok-p (insts (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((xa-air-trmc-op-bad-p (str (xa-air-inst-op (vec-ref insts i)))) nil)
+    (t (xa-air-trmc-insts-ok-p insts (fx+ i 1) n))))
+
+;; Verify CFG safety and bounded size (<= 128 insts, no handlers, no tailcall terminators, single-val returns).
+(def- xa-air-trmc-cfg-ok-p (blks (b i64) (nb i64) (cnt i64))
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (ni (vec-len is)) (nc (fx+ cnt ni))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
+      (if (or (fx> nc 128) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+              (not (xa-air-trmc-insts-ok-p is 0 ni))
+              (xa-air-v-tailcall-op-p top)
+              (and (equal top "ret") (not (fx= (xa-list-len (xa-air-term-args tm)) 1))))
+        nil
+        (xa-air-trmc-cfg-ok-p blks (fx+ b 1) nb nc)))))
+
+;; Walk `i` downward over pure non-trapping `h.const` instructions in `insts` to locate the preceding instruction.
+(def- xa-air-trmc-const-back (insts (i i64)) -> i64
+  (if (or (fx< i 0) (not (equal (str (xa-air-inst-op (vec-ref insts i))) "h.const")))
+    i
+    (xa-air-trmc-const-back insts (fx- i 1))))
+
+;; True when `insts[i..hi)` contains at least one earlier direct self-call to `fn-name` (single-call linear
+;; recursion preserves stack depth across -O1/-O2; trailing self-call of branching fx+/fx* recursion runs in constant stack at -O2).
+(def- xa-air-trmc-has-self-call-p (insts (i i64) (hi i64) fn-name (arity i64)) -> bool
+  (if (fx>= i hi) nil
+    (let* ((ins (vec-ref insts i)) (cas (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp cas)
+               (eq (xa-air-v-op-tag (car cas)) 'imm-sym)
+               (equal (str (xa-air-v-op-arg1 (car cas))) fn-name)
+               (fx= (xa-list-len (cdr cas)) arity))
+        t
+        (xa-air-trmc-has-self-call-p insts (fx+ i 1) hi fn-name arity)))))
+
+;; Structural branching TRMC return-block match: `(ret (var r))` where `r = (h.fx.add|h.fx.mul nt rc)`,
+;; `rc = (call f cargs)` separated by at most pure `h.const` instructions, and at least one earlier direct
+;; self-call to `f` exists in `blk` (`>= 2` self-calls total). Returns `(list op ci nt-op cargs)` or nil.
+(def- xa-air-trmc-match-raw (blk fn-name (arity i64) uses)
+  (let* ((tm (xa-air-blk-term blk)) (is (xa-air-blk-insts blk)) (ni (vec-len is)))
+    (if (or (null tm) (not (equal (str (xa-air-term-op tm)) "ret")) (fx< ni 2)
+            (not (fx= (xa-list-len (xa-air-term-args tm)) 1))
+            (not (eq (xa-air-v-op-tag (car (xa-air-term-args tm))) 'var)))
+      nil
+      (let* ((rn (xa-air-v-op-arg1 (car (xa-air-term-args tm))))
+             (iop (vec-ref is (fx- ni 1))) (op (str (xa-air-inst-op iop)))
+             (ds (xa-air-inst-dsts iop)) (as (xa-air-inst-args iop)))
+        (if (or (not (or (equal op "h.fx.add") (equal op "h.fx.mul")))
+                (not (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) rn)))
+                (not (equal (get uses rn) 1)) (not (fx= (xa-list-len as) 2)))
+          nil
+          (let ((ci (xa-air-trmc-const-back is (fx- ni 2))))
+            (if (or (fx< ci 1) (not (xa-air-trmc-has-self-call-p is 0 ci fn-name arity))) nil
+              (let* ((ic (vec-ref is ci)) (cas (xa-air-inst-args ic)) (cds (xa-air-inst-dsts ic))
+                     (cat (xa-air-inst-attrs ic)))
+                (if (or (not (equal (str (xa-air-inst-op ic)) "call"))
+                        (not (and (pairp cds) (null (cdr cds))))
+                        (not (and (pairp cas) (eq (xa-air-v-op-tag (car cas)) 'imm-sym)
+                                  (equal (str (xa-air-v-op-arg1 (car cas))) fn-name)))
+                        (not (fx= (xa-list-len (cdr cas)) arity))
+                        (xa-air-v-has-attr-p cat "ret-guard") (xa-air-v-has-attr-p cat "unique"))
+                  nil
+                  (let* ((rc (xa-air-v-dst-name (car cds)))
+                         (a0 (nth 0 as)) (a1 (nth 1 as))
+                         (m0 (and (eq (xa-air-v-op-tag a0) 'var) (equal (xa-air-v-op-arg1 a0) rc)))
+                         (m1 (and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-v-op-arg1 a1) rc))))
+                    (if (and (equal (get uses rc) 1) (not (equal m0 m1)))
+                      (list op ci (if m0 a1 a0) (cdr cas))
+                      nil)))))))))))
+
+;; Scan `blks[b..nb)` for raw TRMC return blocks sharing one associative-commutative op, returning `(hits op nret)` or nil.
+(def- xa-air-trmc-scan-raw (blks (b i64) (nb i64) fn-name (arity i64) uses op-seen hits (nret i64))
+  (if (fx>= b nb)
+    (if (and (fx> (map-len hits) 0) (fx> nret 0)) (list hits op-seen nret) nil)
+    (let* ((blk (vec-ref blks b)) (h (xa-air-trmc-match-raw blk fn-name arity uses)))
+      (cond
+        ((not (null h))
+         (let ((hop (nth 0 h)))
+           (if (and (not (null op-seen)) (not (equal op-seen hop)))
+             nil
+             (xa-air-trmc-scan-raw blks (fx+ b 1) nb fn-name arity uses hop (put hits b h) nret))))
+        (t
+         (let* ((tm (xa-air-blk-term blk))
+                (is-ret (and (not (null tm)) (equal (str (xa-air-term-op tm)) "ret"))))
+           (xa-air-trmc-scan-raw blks (fx+ b 1) nb fn-name arity uses op-seen hits (if is-ret (fx+ nret 1) nret))))))))
+
+;; True when every non-TRMC `ret` block in `blks[b..nb)` returns a provably `"fix"` operand (proving self-calls return `"fix"`).
+(def- xa-air-trmc-ret-fix-p (blks (b i64) (nb i64) raw-hits vt inc-m)
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)))
+      (if (and (not (has raw-hits b)) (not (null tm)) (equal (str (xa-air-term-op tm)) "ret"))
+        (if (xa-air-ipa-fix-op-p (car (xa-air-term-args tm)) blks vt inc-m 2)
+          (xa-air-trmc-ret-fix-p blks (fx+ b 1) nb raw-hits vt inc-m)
+          nil)
+        (xa-air-trmc-ret-fix-p blks (fx+ b 1) nb raw-hits vt inc-m)))))
+
+;; True when operand `opnd` is provably `"fix"`, including inductive self-call returns when `ret-fix` holds.
+(def- xa-air-trmc-fix-p (opnd fn-name ret-fix blks vt inc-m)
+  (cond
+    ((xa-air-ipa-fix-op-p opnd blks vt inc-m 2) t)
+    ((and ret-fix (eq (xa-air-v-op-tag opnd) 'var))
+     (let ((ve (get vt (xa-air-v-op-arg1 opnd))))
+       (if (and (not (null ve)) (fx>= (nth 3 ve) 0) (fx>= (nth 4 ve) 0))
+         (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref blks (nth 3 ve))) (nth 4 ve)))
+                (cas (xa-air-inst-args ins)))
+           (and (equal (str (xa-air-inst-op ins)) "call")
+                (pairp cas) (eq (xa-air-v-op-tag (car cas)) 'imm-sym)
+                (equal (str (xa-air-v-op-arg1 (car cas))) fn-name)))
+         nil)))
+    (t nil)))
+
+;; Filter `raw-hits` keeping only blocks whose non-tail operand is provably `"fix"` (guaranteeing identical trap order).
+(def- xa-air-trmc-filter-hits (ks raw-hits fn-name ret-fix blks vt inc-m acc)
+  (if (null ks) acc
+    (let* ((b (car ks)) (h (get raw-hits b)))
+      (xa-air-trmc-filter-hits (cdr ks) raw-hits fn-name ret-fix blks vt inc-m
+        (if (xa-air-trmc-fix-p (nth 2 h) fn-name ret-fix blks vt inc-m) (put acc b h) acc)))))
+
+;; True when any key in `ks` starts with `pfx`.
+(def- xa-air-trmc-any-pfx-p (ks pfx)
+  (cond ((null ks) nil) ((string-eq-at (str (car ks)) 0 pfx) t) (t (xa-air-trmc-any-pfx-p (cdr ks) pfx))))
+
+;; Pick a collision-free clone prefix `"__trmc_"` (or `"__trmcN_"`) against `vt` and `blkidx`.
+(def- xa-air-trmc-fresh-pfx (vt blkidx (idx i64))
+  (let ((cand (if (fx= idx 0) "__trmc_" (cat "__trmc" (cat (str idx) "_")))))
+    (if (or (xa-air-trmc-any-pfx-p (map-keys vt) cand) (xa-air-trmc-any-pfx-p (map-keys blkidx) cand))
+      (xa-air-trmc-fresh-pfx vt blkidx (fx+ idx 1))
+      cand)))
+
+;; Build value rename map `v -> (cat pfx "v_" v)` for all defined names in `vt` (disjoint from synthetic `acc`/`a_*`/`r_*`).
+(def- xa-air-trmc-build-rmap (ks pfx acc)
+  (if (null ks) acc (xa-air-trmc-build-rmap (cdr ks) pfx (put acc (car ks) (cat pfx "v_" (car ks))))))
+
+;; Rename one AIR operand using value map `rmap` and block prefix `pfx` (`sw-arm` wraps one `blk-ref`).
+(def- xa-air-trmc-ren-op (opnd rmap pfx)
+  (if (not (pairp opnd)) opnd
+    (let ((tg (car opnd)))
+      (cond
+        ((eq tg 'var) (let ((nv (get rmap (nth 1 opnd)))) (if (null nv) opnd (list 'var nv))))
+        ((eq tg 'blk-ref) (list 'blk-ref (cat pfx (nth 1 opnd)) (xa-air-trmc-ren-ops (nth 2 opnd) rmap pfx nil)))
+        ((eq tg 'sw-arm)
+         (let ((br (nth 2 opnd)))
+           (list 'sw-arm (nth 1 opnd)
+             (if (and (pairp br) (eq (car br) 'blk-ref))
+               (list 'blk-ref (cat pfx (nth 1 br)) (xa-air-trmc-ren-ops (nth 2 br) rmap pfx nil))
+               br))))
+        (t opnd)))))
+
+;; Rename operand list `ops` with `rmap` and `pfx`.
+(def- xa-air-trmc-ren-ops (ops rmap pfx acc)
+  (if (null ops) (reverse acc)
+    (xa-air-trmc-ren-ops (cdr ops) rmap pfx (cons (xa-air-trmc-ren-op (car ops) rmap pfx) acc))))
+
+;; Rename block-parameter or instruction-dst list `ps` by prefixing each name with `(cat pfx "v_")`.
+(def- xa-air-trmc-ren-ps (ps pfx acc)
+  (if (null ps) (reverse acc)
+    (let ((p (car ps)))
+      (xa-air-trmc-ren-ps (cdr ps) pfx
+        (cons (list (cat pfx "v_" (xa-air-v-param-name p)) (xa-air-v-param-type p) (xa-air-v-param-facts p)) acc)))))
+
+;; Rename one AIR instruction `ins` with `rmap` and `pfx`.
+(def- xa-air-trmc-ren-inst (ins rmap pfx)
+  (xa-air-mk-inst (xa-air-trmc-ren-ps (xa-air-inst-dsts ins) pfx nil) (xa-air-inst-op ins)
+    (xa-air-trmc-ren-ops (xa-air-inst-args ins) rmap pfx nil)
+    (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+
+;; Copy `insts[i..n)` omitting indices `s1` and `s2`, optionally renaming via `rmap`/`pfx`, appending `tail` at end.
+(def- xa-air-trmc-copy-insts (insts (i i64) (n i64) (s1 i64) (s2 i64) rmap pfx tail acc)
+  (cond
+    ((fx>= i n) (xa-air-list-to-vec (reverse (if (null tail) acc (cons tail acc)))))
+    ((or (fx= i s1) (fx= i s2)) (xa-air-trmc-copy-insts insts (fx+ i 1) n s1 s2 rmap pfx tail acc))
+    (t (let ((ins (vec-ref insts i)))
+         (xa-air-trmc-copy-insts insts (fx+ i 1) n s1 s2 rmap pfx tail
+           (cons (if (null rmap) ins (xa-air-trmc-ren-inst ins rmap pfx)) acc))))))
+
+;; Build the peeled iteration-0 blocks `0..nb-1` (base returns stay untouched; TRMC returns jump to `hdr-nm`).
+(def- xa-air-trmc-orig-blks (blks (b i64) (nb i64) hits hdr-nm acc)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blks b)) (h (get hits b)))
+      (if (null h)
+        (xa-air-trmc-orig-blks blks (fx+ b 1) nb hits hdr-nm (cons blk acc))
+        (let* ((is (xa-air-blk-insts blk)) (ni (vec-len is))
+               (nis (xa-air-trmc-copy-insts is 0 ni (nth 1 h) (fx- ni 1) nil nil nil nil))
+               (ntm (xa-air-mk-term "jump" (list (list 'blk-ref hdr-nm (xa-append-fast (nth 3 h) (list (nth 2 h)))))
+                      (xa-air-term-src (xa-air-blk-term blk)) nil))
+               (nbk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) nis ntm (xa-air-blk-attrs blk))))
+          (xa-air-trmc-orig-blks blks (fx+ b 1) nb hits hdr-nm (cons nbk acc)))))))
+
+;; Build the cloned TRMC loop blocks `nb..2*nb-1` threading fixnum accumulator `acc-nm` via `op`.
+(def- xa-air-trmc-clone-blks (blks (b i64) (nb i64) hits hdr-nm op acc-nm rmap pfx acc)
+  (if (fx>= b nb) (reverse acc)
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (ni (vec-len is))
+           (tm (xa-air-blk-term blk)) (tsrc (if (null tm) nil (xa-air-term-src tm)))
+           (rps0 (xa-air-trmc-ren-ps (xa-air-blk-params blk) pfx nil))
+           (rps (if (fx= b 0) (xa-append-fast rps0 (list (list acc-nm "val" (list "fix")))) rps0))
+           (at0 (xa-air-blk-attrs blk))
+           (ats (if (and (fx= b 0) (not (xa-air-v-has-attr-p at0 "loop-header"))) (cons "loop-header" at0) at0))
+           (h (get hits b))
+           (nbk
+             (cond
+               ((not (null h))
+                (let* ((anm (cat pfx (cat "a_" (str b))))
+                       (ains (xa-air-mk-inst (list (list anm "val" nil)) op
+                               (list (list 'var acc-nm) (xa-air-trmc-ren-op (nth 2 h) rmap pfx)) nil tsrc nil))
+                       (nis (xa-air-trmc-copy-insts is 0 ni (nth 1 h) (fx- ni 1) rmap pfx ains nil))
+                       (rargs (xa-append-fast (xa-air-trmc-ren-ops (nth 3 h) rmap pfx nil) (list (list 'var anm))))
+                       (ntm (xa-air-mk-term "jump" (list (list 'blk-ref hdr-nm rargs)) tsrc nil)))
+                  (xa-air-mk-blk (fx+ nb b) (cat pfx (xa-air-blk-name blk)) rps nis ntm ats)))
+               ((and (not (null tm)) (equal (str (xa-air-term-op tm)) "ret"))
+                (let* ((rnm (cat pfx (cat "r_" (str b))))
+                       (rins (xa-air-mk-inst (list (list rnm "val" nil)) op
+                               (list (list 'var acc-nm) (xa-air-trmc-ren-op (car (xa-air-term-args tm)) rmap pfx)) nil tsrc nil))
+                       (nis (xa-air-trmc-copy-insts is 0 ni -1 -1 rmap pfx rins nil))
+                       (ntm (xa-air-mk-term "ret" (list (list 'var rnm)) tsrc nil)))
+                  (xa-air-mk-blk (fx+ nb b) (cat pfx (xa-air-blk-name blk)) rps nis ntm ats)))
+               (t
+                (let* ((nis (xa-air-trmc-copy-insts is 0 ni -1 -1 rmap pfx nil nil))
+                       (ntm (if (null tm) nil
+                              (xa-air-mk-term (xa-air-term-op tm)
+                                (xa-air-trmc-ren-ops (xa-air-term-args tm) rmap pfx nil) tsrc (xa-air-term-attrs tm)))))
+                  (xa-air-mk-blk (fx+ nb b) (cat pfx (xa-air-blk-name blk)) rps nis ntm ats))))))
+      (xa-air-trmc-clone-blks blks (fx+ b 1) nb hits hdr-nm op acc-nm rmap pfx (cons nbk acc)))))
+
+;; Apply general-purpose peeled branching TRMC (modulo associative-commutative 61-bit wrapping `h.fx.add`/`h.fx.mul`) to `fn`:
+;; single-call linear recursion preserves stack depth; trailing self-call of branching `fx+`/`fx*` recursion runs in constant stack at `-O2`.
+(def xa-air-opt-trmc-fn (fn)
+  (let* ((fattrs (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (blkidx (xa-air-fn-blkidx fn)) (rets (xa-air-fn-rets fn)) (ps (xa-air-fn-params fn)))
+    (if (not (and (xa-air-opt-licm-tag-p fattrs "loop-opt")
+                  (not (xa-air-v-has-attr-p fattrs "opt-size"))
+                  (not (xa-air-v-has-attr-p fattrs "wasm-compact"))
+                  (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+                  (fx= (xa-list-len rets) 1) (equal (str (car rets)) "val")
+                  (fx>= nb 2) (fx<= nb 32) (not (null blkidx))
+                  (not (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb blkidx))
+                  (xa-air-trmc-cfg-ok-p blks 0 nb 0)
+                  (fx= (xa-list-len (xa-air-opt-rpo-dense blks blkidx nil nil)) nb)))
+      fn
+      (let* ((vt (xa-air-fn-valtbl fn)) (fnm (xa-air-fn-name fn)) (ar (xa-list-len ps))
+             (uses (xa-air-trmc-use-blks blks 0 nb (map)))
+             (raw (xa-air-trmc-scan-raw blks 0 nb fnm ar uses nil (map) 0)))
+        (if (null raw) fn
+          (let* ((inc-m (xa-air-ipa-collect-inc blks 0 nb (map)))
+                 (ret-fix (xa-air-trmc-ret-fix-p blks 0 nb (nth 0 raw) vt inc-m))
+                 (hits (xa-air-trmc-filter-hits (map-keys (nth 0 raw)) (nth 0 raw) fnm ret-fix blks vt inc-m (map))))
+            (if (fx= (map-len hits) 0) fn
+              (let* ((pfx (xa-air-trmc-fresh-pfx vt blkidx 0))
+                     (rmap (xa-air-trmc-build-rmap (map-keys vt) pfx (map)))
+                     (hdr-nm (cat pfx (xa-air-blk-name (vec-ref blks 0))))
+                     (acc-nm (cat pfx "acc"))
+                     (orig-b (xa-air-trmc-orig-blks blks 0 nb hits hdr-nm nil))
+                     (cln-b (xa-air-trmc-clone-blks blks 0 nb hits hdr-nm (nth 1 raw) acc-nm rmap pfx nil)))
+                (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-append-fast orig-b cln-b)))))))))))
+
+;; Apply general-purpose TRMC across all functions in `fns`, preserving pointer equality when unchanged.
+(def xa-air-opt-trmc-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-opt-trmc-fns (cdr fns) (cons (xa-air-opt-trmc-fn (car fns)) acc))))
+
+;; True when `insts[i..n)` contains at least one provably-fix direct self-call to `fn-name`.
+(def- xa-air-ipa-self-fix-insts-p (insts (i i64) (n i64) fn-name (ar i64) fix-m blks vt inc-m)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)) (ats (xa-air-inst-attrs ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+               (eq (xa-air-v-op-tag (car args)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car args))) fn-name)
+               (fx= (xa-list-len (cdr args)) ar)
+               (not (xa-air-v-has-attr-p ats "noinline"))
+               (not (xa-air-v-has-attr-p ats "ret-guard")) (not (xa-air-v-has-attr-p ats "unique"))
+               (xa-air-ipa-fix-args-ok-p (cdr args) 0 fix-m blks vt inc-m))
+        t
+        (xa-air-ipa-self-fix-insts-p insts (fx+ i 1) n fn-name ar fix-m blks vt inc-m)))))
+
+;; True when `blks[b..nb)` contains at least one provably-fix direct self-call to `fn-name`.
+(def- xa-air-ipa-self-fix-blks-p (blks (b i64) (nb i64) fn-name (ar i64) fix-m vt inc-m)
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blks b))))
+       (xa-air-ipa-self-fix-insts-p is 0 (vec-len is) fn-name ar fix-m blks vt inc-m)) t)
+    (t (xa-air-ipa-self-fix-blks-p blks (fx+ b 1) nb fn-name ar fix-m vt inc-m))))
+
+;; Rewrite provably-fix direct `call` instructions in `insts[i..n)` matching `smap` (`orig -> (new-nm fix-m ar)`).
+(def- xa-air-ipa-self-rw-insts (insts (i i64) (n i64) caller-nm blks vt inc-m smap on-p ev acc chg)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) ev chg)
+    (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)) (ats (xa-air-inst-attrs ins))
+           (cn (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+                        (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                        (not (xa-air-v-has-attr-p ats "noinline"))
+                        (not (xa-air-v-has-attr-p ats "ret-guard")) (not (xa-air-v-has-attr-p ats "unique")))
+                 (str (xa-air-v-op-arg1 (car args))) nil))
+           (ent (if (null cn) nil (get smap cn))))
+      (if (and (not (null ent)) (fx= (xa-list-len (cdr args)) (nth 2 ent))
+               (xa-air-ipa-fix-args-ok-p (cdr args) 0 (nth 1 ent) blks vt inc-m))
+        (let ((nins (xa-air-mk-inst (xa-air-inst-dsts ins) "call" (cons (list 'imm-sym (nth 0 ent)) (cdr args))
+                      (xa-air-inst-facts ins) (xa-air-inst-src ins) ats))
+              (nev (if on-p (cons (xa-on-ev-u caller-nm (nth 0 ent)) ev) ev)))
+          (xa-air-ipa-self-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m smap on-p nev (cons nins acc) t))
+        (xa-air-ipa-self-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m smap on-p ev (cons ins acc) chg)))))
+
+;; Zero-alloc scan: true when `insts[i..n)` contains any direct `"call"` whose callee is in `smap`.
+(def- xa-air-ipa-self-has-cand-insts-p (insts (i i64) (n i64) smap) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args)
+               (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+               (has smap (str (xa-air-v-op-arg1 (car args)))))
+        t
+        (xa-air-ipa-self-has-cand-insts-p insts (fx+ i 1) n smap)))))
+
+;; Zero-alloc scan: true when `blks[b..nb)` contains any direct `"call"` whose callee is in `smap`.
+(def- xa-air-ipa-self-has-cand-blks-p (blks (b i64) (nb i64) smap) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blks b))))
+       (xa-air-ipa-self-has-cand-insts-p is 0 (vec-len is) smap)) t)
+    (t (xa-air-ipa-self-has-cand-blks-p blks (fx+ b 1) nb smap))))
+
+;; Rewrite all blocks of `fn` redirecting provably-fix direct calls in `smap`. Returns `(fn' . ev)`.
+(def- xa-air-ipa-self-rw-fn (fn smap on-p ev)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+    (if (not (xa-air-ipa-self-has-cand-blks-p blks 0 nb smap))
+      (cons fn ev)
+      (let ((vt (xa-air-fn-valtbl fn)) (inc-m (xa-air-ipa-collect-inc blks 0 nb (map))))
+        (xa-air-ipa-self-rw-blks fn blks 0 nb (xa-air-fn-name fn) vt inc-m smap on-p ev nil nil)))))
+
+;; Block loop for `xa-air-ipa-self-rw-fn`.
+(def- xa-air-ipa-self-rw-blks (fn blks (b i64) (nb i64) caller-nm vt inc-m smap on-p ev acc chg)
+  (if (fx>= b nb)
+    (cons (if chg (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (reverse acc))) fn) ev)
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (r (xa-air-ipa-self-rw-insts is 0 (vec-len is) caller-nm blks vt inc-m smap on-p ev nil nil))
+           (nbk (if (nth 2 r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                                (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
+      (xa-air-ipa-self-rw-blks fn blks (fx+ b 1) nb caller-nm vt inc-m smap on-p (nth 1 r) (cons nbk acc) (or chg (nth 2 r))))))
+
+;; Collect self-recursive functions with >= 1 entry `h.check fix` guard and >= 1 provably-fix self-call (cap 32).
+(def- xa-air-ipa-self-collect (fns fm smap clones (cnt i64) on-p ev)
+  (if (or (null fns) (fx>= cnt 32))
+    (list smap clones ev)
+    (let* ((fn (car fns)) (fattrs (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn))
+           (nb (vec-len blks)) (blkidx (xa-air-fn-blkidx fn)) (fnm (xa-air-fn-name fn)))
+      (if (and (xa-air-opt-licm-tag-p fattrs "loop-opt")
+               (not (xa-air-v-has-attr-p fattrs "opt-size"))
+               (not (xa-air-v-has-attr-p fattrs "wasm-compact"))
+               (fx= (xa-list-len (xa-air-fn-rets fn)) 1) (fx>= nb 1) (not (null blkidx))
+               (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+               (not (xa-air-ipa-has-handler-p blks 0 nb))
+               (not (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb blkidx)))
+        (let* ((blk0 (vec-ref blks 0)) (ps (xa-air-blk-params blk0)) (ar (xa-list-len ps))
+               (pidx-m (xa-air-ipa-fix-pidx-map ps 0 (map)))
+               (is0 (xa-air-blk-insts blk0))
+               (fix-m (if (fx= (map-len pidx-m) 0) (map) (xa-air-ipa-fix-scan-entry is0 0 (vec-len is0) pidx-m (map))))
+               (inc-m (if (fx= (map-len fix-m) 0) nil (xa-air-ipa-collect-inc blks 0 nb (map)))))
+          (if (and (fx> (map-len fix-m) 0)
+                   (xa-air-ipa-self-fix-blks-p blks 0 nb fnm ar fix-m (xa-air-fn-valtbl fn) inc-m))
+            (let* ((new-nm (xa-air-ipa-fix-fresh-name fnm 0 fm))
+                   (cfn (xa-air-ipa-fix-make-clone fn fix-m new-nm))
+                   (nev (if on-p (cons (xa-on-ev-ofrom new-nm fnm) ev) ev)))
+              (xa-air-ipa-self-collect (cdr fns) (put fm new-nm cfn) (put smap fnm (list new-nm fix-m ar))
+                (cons cfn clones) (fx+ cnt 1) on-p nev))
+            (xa-air-ipa-self-collect (cdr fns) fm smap clones cnt on-p ev)))
+        (xa-air-ipa-self-collect (cdr fns) fm smap clones cnt on-p ev)))))
+
+;; Rewrite all functions in `fns` using `smap` (redirecting every provably-fix direct call site, recursive and non-recursive), threading opt-notes `ev`.
+(def- xa-air-ipa-self-rw-list (fns smap on-p ev acc)
+  (if (null fns) (cons (reverse acc) ev)
+    (let ((r (xa-air-ipa-self-rw-fn (car fns) smap on-p ev)))
+      (xa-air-ipa-self-rw-list (cdr fns) smap on-p (cdr r) (cons (car r) acc)))))
+
+;; Split self-recursive functions with entry `h.check fix` guards into unchecked `<fn>__fx` workers,
+;; redirecting all provably-fix direct call sites in the module, and apply leaf bypass.
+(def xa-air-ipa-fix-self-split-on (funcs on-p)
+  (let* ((fm (xa-air-sroa-fn-map funcs (map)))
+         (cr (xa-air-ipa-self-collect funcs fm (map) nil 0 on-p nil))
+         (smap (nth 0 cr)))
+    (if (fx= (map-len smap) 0)
+      (xa-on-ret (xa-air-opt-lbyp-fns funcs nil) nil on-p)
+      (let* ((all (xa-append-fast funcs (reverse (nth 1 cr))))
+             (rr (xa-air-ipa-self-rw-list all smap on-p (nth 2 cr) nil)))
+        (xa-on-ret (xa-air-opt-lbyp-fns (car rr) nil) (cdr rr) on-p)))))
+
+;; True when AIR-H op `op` is pure and non-trapping for base-case leaf bypass (given proven-fix args for `h.fx.*`).
+(def- xa-air-lbyp-pure-op-p (op)
+  (or (equal op "h.const") (equal op "h.fx.lt") (equal op "h.fx.le") (equal op "h.fx.gt")
+      (equal op "h.fx.ge") (equal op "h.fx.eq") (equal op "h.fx.add") (equal op "h.fx.sub")
+      (equal op "h.fx.mul") (equal op "h.fx.and") (equal op "h.fx.or") (equal op "h.fx.xor")
+      (equal op "h.eq") (equal op "h.null?") (equal op "h.is")))
+
+;; True when `insts[i..n)` consists solely of pure, non-call leaf-bypass ops.
+(def- xa-air-lbyp-insts-pure-p (insts (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((xa-air-lbyp-pure-op-p (str (xa-air-inst-op (vec-ref insts i))))
+     (xa-air-lbyp-insts-pure-p insts (fx+ i 1) n))
+    (t nil)))
+
+;; Return target header block when `blk0` is a pure `h.check fix` passthrough jumping with entry params in order, else nil.
+(def- xa-air-lbyp-check-wrap-hdr (blk0 blks blkidx)
+  (let* ((tm (xa-air-blk-term blk0)) (is (xa-air-blk-insts blk0)) (ni (vec-len is))
+         (ps0 (xa-air-blk-params blk0)))
+    (if (or (null tm) (not (equal (str (xa-air-term-op tm)) "jump")) (not (fx= (xa-list-len (xa-air-term-args tm)) 1)))
+      nil
+      (let* ((br (car (xa-air-term-args tm))) (tbid (get blkidx (nth 1 br))) (targs (nth 2 br)))
+        (if (or (null tbid) (fx= tbid 0) (not (fx= (xa-list-len targs) (xa-list-len ps0))))
+          nil
+          (let ((cm (xa-air-lbyp-chk-map is 0 ni (xa-air-lbyp-fix-pset ps0 (map)) (map))))
+            (if (and (not (null cm)) (xa-air-lbyp-args-match-p targs ps0 cm))
+              (vec-ref blks tbid)
+              nil)))))))
+
+;; Build set of entry param names carrying the `"fix"` fact.
+(def- xa-air-lbyp-fix-pset (ps m)
+  (if (null ps) m
+    (let ((p (car ps)))
+      (xa-air-lbyp-fix-pset (cdr ps)
+        (if (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix") (put m (xa-air-v-param-name p) t) m)))))
+
+;; Build set of all parameter names in block parameter list `ps`.
+(def- xa-air-lbyp-pset-all (ps m)
+  (if (null ps) m (xa-air-lbyp-pset-all (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
+
+;; True when every operand in `ops` is either a non-CFG immediate or a `(var v)` bound in `bset`.
+(def- xa-air-lbyp-ops-bound-p (ops bset) -> bool
+  (if (null ops) t
+    (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tg 'var) (if (has bset (nth 1 op)) (xa-air-lbyp-ops-bound-p (cdr ops) bset) nil))
+        ((or (eq tg 'blk-ref) (eq tg 'sw-arm)) nil)
+        (t (xa-air-lbyp-ops-bound-p (cdr ops) bset))))))
+
+;; Sequentially verify every `(var v)` in `is[i..n)` is bound in `bset` (rejecting multi-dst insts), returning final `bset` or nil.
+(def- xa-air-lbyp-insts-bound-set (is (i i64) (n i64) bset)
+  (if (fx>= i n) bset
+    (let* ((ins (vec-ref is i)) (ds (xa-air-inst-dsts ins)))
+      (if (or (not (xa-air-lbyp-ops-bound-p (xa-air-inst-args ins) bset))
+              (and (pairp ds) (pairp (cdr ds))))
+        nil
+        (xa-air-lbyp-insts-bound-set is (fx+ i 1) n
+          (if (pairp ds) (put bset (xa-air-v-dst-name (car ds)) t) bset))))))
+
+;; True when `blk` is a 0-param pure leaf return (`<= 2` pure insts ending in 1-arg `ret`) closed over `bset`.
+(def- xa-air-lbyp-leaf-ok-p (blk bset) -> bool
+  (let* ((is (xa-air-blk-insts blk)) (ni (vec-len is)) (tm (xa-air-blk-term blk)))
+    (if (and (null (xa-air-blk-params blk)) (fx<= ni 2) (xa-air-lbyp-insts-pure-p is 0 ni)
+             (not (null tm)) (equal (str (xa-air-term-op tm)) "ret") (fx= (xa-list-len (xa-air-term-args tm)) 1))
+      (let ((s2 (xa-air-lbyp-insts-bound-set is 0 ni bset)))
+        (and (not (null s2)) (xa-air-lbyp-ops-bound-p (xa-air-term-args tm) s2)))
+      nil)))
+
+;; Verify all instructions in `is[i..n)` are `(h.check (kind fix) p)` on proven-fix params in `fset`, mapping `dst -> p`.
+(def- xa-air-lbyp-chk-map (is (i i64) (n i64) fset cm)
+  (if (fx>= i n) cm
+    (let* ((ins (vec-ref is i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "h.check") (fx= (xa-list-len as) 2)
+               (eq (xa-air-v-op-tag (car as)) 'imm-kind) (equal (xa-air-v-op-arg1 (car as)) "fix")
+               (eq (xa-air-v-op-tag (cadr as)) 'var) (has fset (xa-air-v-op-arg1 (cadr as)))
+               (pairp ds) (null (cdr ds)))
+        (xa-air-lbyp-chk-map is (fx+ i 1) n fset (put cm (xa-air-v-dst-name (car ds)) (xa-air-v-op-arg1 (cadr as))))
+        nil))))
+
+;; True when `targs` passes each `ps0[j]` (or its `cm` alias) in exact order.
+(def- xa-air-lbyp-args-match-p (targs ps0 cm)
+  (cond
+    ((null targs) (null ps0))
+    ((null ps0) nil)
+    ((eq (xa-air-v-op-tag (car targs)) 'var)
+     (let* ((vn (xa-air-v-op-arg1 (car targs))) (pn (xa-air-v-param-name (car ps0)))
+            (orig (get cm vn)))
+       (if (or (equal vn pn) (equal orig pn)) (xa-air-lbyp-args-match-p (cdr targs) (cdr ps0) cm) nil)))
+    (t nil)))
+
+;; Match a closed pure base-case branch at `fn`'s entry (or `h.check`-unwrapped header). Returns `(hdr leaf-blk leaf-on-true)` or nil.
+(def- xa-air-lbyp-match-base (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn)) (blk0 (vec-ref blks 0))
+         (wrap (xa-air-lbyp-check-wrap-hdr blk0 blks blkidx))
+         (hdr (if (null wrap) blk0 wrap))
+         (hps (xa-air-blk-params hdr))
+         (his (xa-air-blk-insts hdr)) (hni (vec-len his)) (htm (xa-air-blk-term hdr)))
+    (if (or (fx> hni 4) (null htm) (not (equal (str (xa-air-term-op htm)) "br"))
+            (not (fx= (xa-list-len hps) (xa-list-len (xa-air-blk-params blk0))))
+            (not (xa-air-lbyp-insts-pure-p his 0 hni)))
+      nil
+      (let* ((tas (xa-air-term-args htm)) (tref (nth 1 tas)) (fref (nth 2 tas))
+             (s1 (xa-air-lbyp-insts-bound-set his 0 hni (xa-air-lbyp-pset-all hps (map))))
+             (tid (get blkidx (nth 1 tref))) (fid (get blkidx (nth 1 fref))))
+        (if (or (null s1) (null tid) (null fid)
+                (not (eq (xa-air-v-op-tag (nth 0 tas)) 'var))
+                (not (has s1 (xa-air-v-op-arg1 (nth 0 tas))))
+                (pairp (nth 2 tref)) (pairp (nth 2 fref)))
+          nil
+          (let* ((tb (vec-ref blks tid)) (fb (vec-ref blks fid))
+                 (tok (xa-air-lbyp-leaf-ok-p tb s1)) (fok (xa-air-lbyp-leaf-ok-p fb s1)))
+            (cond ((and tok (not fok)) (list hdr tb t))
+                  ((and fok (not tok)) (list hdr fb nil))
+                  (t nil))))))))
+
+;; Map each header parameter name in `hps` to its corresponding call operand in `cargs`.
+(def- xa-air-lbyp-bind-ps (hps cargs m)
+  (if (or (null hps) (null cargs)) m
+    (xa-air-lbyp-bind-ps (cdr hps) (cdr cargs) (put m (xa-air-v-param-name (car hps)) (car cargs)))))
+
+;; Extend operand substitution map `om` with fresh names `(cat spfx "v_" dst)` for every dst in `is[i..n)`.
+(def- xa-air-lbyp-bind-is (is (i i64) (n i64) spfx om)
+  (if (fx>= i n) om
+    (let ((ds (xa-air-inst-dsts (vec-ref is i))))
+      (xa-air-lbyp-bind-is is (fx+ i 1) n spfx
+        (if (pairp ds) (let ((dn (xa-air-v-dst-name (car ds)))) (put om dn (list 'var (cat spfx "v_" dn)))) om)))))
+
+;; Substitute `(var v)` operands via `om` (mapping `v -> operand`).
+(def- xa-air-lbyp-sub-ops (ops om acc)
+  (if (null ops) (reverse acc)
+    (let* ((op (car ops))
+           (nop (if (and (pairp op) (eq (car op) 'var))
+                  (let ((mv (get om (nth 1 op)))) (if (null mv) op mv))
+                  op)))
+      (xa-air-lbyp-sub-ops (cdr ops) om (cons nop acc)))))
+
+;; Clone instruction list `is[i..n)` substituting args via `om` and renaming dsts to `(cat spfx "v_" dst)`.
+(def- xa-air-lbyp-clone-is (is (i i64) (n i64) spfx om acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((ins (vec-ref is i))
+           (ni (xa-air-mk-inst (xa-air-trmc-ren-ps (xa-air-inst-dsts ins) spfx nil) (xa-air-inst-op ins)
+                 (xa-air-lbyp-sub-ops (xa-air-inst-args ins) om nil)
+                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+      (xa-air-lbyp-clone-is is (fx+ i 1) n spfx om (cons ni acc)))))
+
+;; Zero-alloc scan: true when `blks[b..nb)` contains any direct `"call"` to `fnm` with arity `ar`.
+(def- xa-air-lbyp-has-self-call-p (blks (b i64) (nb i64) fnm (ar i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blks b))))
+       (xa-air-trmc-has-self-call-p is 0 (vec-len is) fnm ar)) t)
+    (t (xa-air-lbyp-has-self-call-p blks (fx+ b 1) nb fnm ar))))
+
+;; Find first direct self-call `(call (sym fnm) cargs...)` in `is[i..n)` with all params `"fix"`-proven, else `-1`.
+(def- xa-air-lbyp-find-call (is (i i64) (n i64) fnm (ar i64) fix-all blks vt inc-m)
+  (if (fx>= i n) -1
+    (let* ((ins (vec-ref is i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)) (ats (xa-air-inst-attrs ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp ds) (null (cdr ds))
+               (equal (str (xa-air-v-param-type (car ds))) "val") (pairp as)
+               (eq (xa-air-v-op-tag (car as)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car as))) fnm)
+               (fx= (xa-list-len (cdr as)) ar)
+               (not (xa-air-v-has-attr-p ats "noinline")) (not (xa-air-v-has-attr-p ats "ret-guard"))
+               (not (xa-air-v-has-attr-p ats "unique"))
+               (xa-air-ipa-fix-args-ok-p (cdr as) 0 fix-all blks vt inc-m))
+        i
+        (xa-air-lbyp-find-call is (fx+ i 1) n fnm ar fix-all blks vt inc-m)))))
+
+;; Build a map `{0..k-1 -> t}` for checking all `k` arguments are provably `"fix"`.
+(def- xa-air-lbyp-all-idx ((i i64) (k i64) m)
+  (if (fx>= i k) m (xa-air-lbyp-all-idx (fx+ i 1) k (put m i t))))
+
+;; Slice instruction vector `is[lo..hi)` into a list (reversed onto `acc`).
+(def- xa-air-lbyp-slice (is (lo i64) (hi i64) acc)
+  (if (fx>= lo hi) (reverse acc) (xa-air-lbyp-slice is (fx+ lo 1) hi (cons (vec-ref is lo) acc))))
+
+;; Split block `blk` at self-call index `ci`, bypassing the call whenever the inlined entry base-case holds.
+(def- xa-air-lbyp-split-blk (blk (ci i64) spec spfx)
+  (let* ((is (xa-air-blk-insts blk)) (ni (vec-len is)) (call-i (vec-ref is ci))
+         (cargs (cdr (xa-air-inst-args call-i))) (cdst (car (xa-air-inst-dsts call-i)))
+         (rnm (xa-air-v-dst-name cdst)) (rsrc (xa-air-inst-src call-i))
+         (hdr (nth 0 spec)) (leaf (nth 1 spec)) (on-t (nth 2 spec))
+         (his (xa-air-blk-insts hdr)) (lis (xa-air-blk-insts leaf))
+         (om0 (xa-air-lbyp-bind-ps (xa-air-blk-params hdr) cargs (map)))
+         (om1 (xa-air-lbyp-bind-is his 0 (vec-len his) spfx om0))
+         (om2 (xa-air-lbyp-bind-is lis 0 (vec-len lis) spfx om1))
+         (pre-is (xa-append-fast (xa-air-lbyp-slice is 0 ci nil) (xa-air-lbyp-clone-is his 0 (vec-len his) spfx om1 nil)))
+         (cnd-op (car (xa-air-lbyp-sub-ops (list (nth 0 (xa-air-term-args (xa-air-blk-term hdr)))) om1 nil)))
+         (l-bn (cat spfx "lf")) (c-bn (cat spfx "cl")) (j-bn (cat spfx "jn"))
+         (pre-tm (xa-air-mk-term "br" (list cnd-op (list 'blk-ref (if on-t l-bn c-bn) nil) (list 'blk-ref (if on-t c-bn l-bn) nil)) rsrc nil))
+         (pre-b (xa-air-mk-blk 0 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec pre-is) pre-tm (xa-air-blk-attrs blk)))
+         (lv-op (car (xa-air-lbyp-sub-ops (list (car (xa-air-term-args (xa-air-blk-term leaf)))) om2 nil)))
+         (lf-b (xa-air-mk-blk 0 l-bn nil (xa-air-list-to-vec (xa-air-lbyp-clone-is lis 0 (vec-len lis) spfx om2 nil))
+                 (xa-air-mk-term "jump" (list (list 'blk-ref j-bn (list lv-op))) rsrc nil) nil))
+         (rc-nm (cat spfx "rc"))
+         (cl-i (xa-air-mk-inst (list (list rc-nm "val" (xa-air-v-param-facts cdst))) "call" (xa-air-inst-args call-i)
+                 (xa-air-inst-facts call-i) rsrc (xa-air-inst-attrs call-i)))
+         (cl-b (xa-air-mk-blk 0 c-bn nil (xa-air-list-to-vec (list cl-i))
+                 (xa-air-mk-term "jump" (list (list 'blk-ref j-bn (list (list 'var rc-nm)))) rsrc nil) nil))
+         (jn-b (xa-air-mk-blk 0 j-bn (list (list rnm "val" (xa-air-v-param-facts cdst)))
+                 (xa-air-list-to-vec (xa-air-lbyp-slice is (fx+ ci 1) ni nil)) (xa-air-blk-term blk) nil)))
+    (list pre-b lf-b cl-b jn-b)))
+
+;; Rewrite up to 2 direct self-call sites across `blks[b..nb)` with base-case leaf bypass.
+(def- xa-air-lbyp-rw-blks (blks (b i64) (nb i64) fnm (ar i64) fix-all spec vt inc-m bpfx (done i64) acc)
+  (if (fx>= b nb) (cons (reverse acc) (fx> done 0))
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (ci (if (fx>= done 2) -1 (xa-air-lbyp-find-call is 0 (vec-len is) fnm ar fix-all blks vt inc-m))))
+      (if (fx< ci 0)
+        (xa-air-lbyp-rw-blks blks (fx+ b 1) nb fnm ar fix-all spec vt inc-m bpfx done (cons blk acc))
+        (let ((sb (xa-air-lbyp-split-blk blk ci spec (cat bpfx (cat (str done) "_")))))
+          (xa-air-lbyp-rw-blks blks (fx+ b 1) nb fnm ar fix-all spec vt inc-m bpfx (fx+ done 1)
+            (cons (nth 3 sb) (cons (nth 2 sb) (cons (nth 1 sb) (cons (nth 0 sb) acc))))))))))
+
+;; Inline a pure entry base-case guard before self-recursive calls in tiny proven-fixnum workers (leaf-call bypass).
+(def xa-air-opt-lbyp-fn (fn)
+  (let* ((fattrs (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (blkidx (xa-air-fn-blkidx fn)) (rets (xa-air-fn-rets fn))
+         (ps (xa-air-fn-params fn)) (ar (xa-list-len ps)) (fnm (xa-air-fn-name fn)))
+    (if (or (not (xa-air-opt-licm-tag-p fattrs "loop-opt"))
+            (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")
+            (xa-air-opt-h-inline-fn-forbidden-attr-p fn)
+            (not (fx= (xa-list-len rets) 1)) (not (equal (str (car rets)) "val"))
+            (fx< ar 1) (fx> ar 4)
+            (fx< nb 3) (fx> nb 24) (null blkidx)
+            (xa-air-ipa-has-handler-p blks 0 nb)
+            (xa-air-opt-h-inline-entry-has-pred-p blks 0 nb blkidx)
+            (not (fx= (map-len (xa-air-lbyp-fix-pset ps (map))) ar))
+            (not (xa-air-lbyp-has-self-call-p blks 0 nb fnm ar)))
+      fn
+      (let ((spec (xa-air-lbyp-match-base fn)))
+        (if (null spec) fn
+          (let* ((vt (xa-air-fn-valtbl fn)) (inc-m (xa-air-ipa-collect-inc blks 0 nb (map)))
+                 (bpfx (xa-air-trmc-fresh-pfx vt blkidx 10))
+                 (fix-all (xa-air-lbyp-all-idx 0 ar (map)))
+                 (r (xa-air-lbyp-rw-blks blks 0 nb fnm ar fix-all spec vt inc-m bpfx 0 nil)))
+            (if (not (cdr r)) fn (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (car r))))))))))
+
+;; Apply general-purpose base-case leaf bypass across all functions in `fns`.
+(def xa-air-opt-lbyp-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-air-opt-lbyp-fns (cdr fns) (cons (xa-air-opt-lbyp-fn (car fns)) acc))))

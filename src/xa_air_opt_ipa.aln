@@ -806,7 +806,7 @@
 (def- xa-air-sroa-bx-rt-p (rtn)
   (and (stringp rtn) (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_b_f64_")
        (xa-set-has rtn
-         " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str ")))
+         " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_f32_bits rt_b_f64_to_int rt_b_f64_to_str ")))
 ;; Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,
 ;; 'alias for `h.check` / `h.refine` (whose result is the operand itself), 'load for an `f64` payload read at tagged
 ;; offset 3, 'lane for a packed f64/f32 setter (its lane value stored raw), or nil when an operand may escape.
@@ -2408,7 +2408,7 @@
 ;;; ---- Whole-Program IPA Known-Fixnum Specialization (`xa-air-ipa-spec-fixnum`) ----
 
 ;; Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
-(def- xa-air-ipa-fix-pidx-map (params (idx i64) acc)
+(def xa-air-ipa-fix-pidx-map (params (idx i64) acc)
   (if (null params)
     acc
     (let* ((p (car params))
@@ -2418,7 +2418,7 @@
       (xa-air-ipa-fix-pidx-map (cdr params) (fx+ idx 1)
         (if (and (equal ty "val") (not (xa-air-v-has-fact-p pf "fix"))) (put acc nm idx) acc)))))
 ;; Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`.
-(def- xa-air-ipa-fix-scan-entry (insts (i i64) (n i64) pidx-m acc)
+(def xa-air-ipa-fix-scan-entry (insts (i i64) (n i64) pidx-m acc)
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
@@ -2469,7 +2469,7 @@
      (xa-air-ipa-fix-edges-ok-p (cdr edges) pos blks vt inc-m fuel))
     (t nil)))
 ;; True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi).
-(def- xa-air-ipa-fix-op-p (opnd blks vt inc-m (fuel i64))
+(def xa-air-ipa-fix-op-p (opnd blks vt inc-m (fuel i64))
   (let ((tag (xa-air-v-op-tag opnd)))
     (cond
       ((eq tag 'imm-i)
@@ -2630,9 +2630,13 @@
                    (t nil))))
       (xa-air-opt-h-inline-const-args (cdr cargs) vt (if is-c (fx+ acc 1) acc)))))
 ;; Whole-program `-O2` fixnum IPA specialization with optional opt-notes (`on-p`).
-(def xa-air-ipa-spec-fixnum-on (funcs on-p)
-  (let* ((cands (xa-air-ipa-fix-cands funcs (map)))
-         (ev-in (if on-p (xa-on-fixnum-inelig-notes funcs cands nil) nil)))
+(def xa-air-ipa-spec-fixnum-on (funcs0 on-p)
+  (let* ((f-trmc (xa-air-opt-trmc-fns funcs0 nil))
+         (rs (xa-air-ipa-fix-self-split-on f-trmc on-p))
+         (funcs (xa-on-v rs on-p))
+         (ev-s (xa-on-e rs on-p))
+         (cands (xa-air-ipa-fix-cands funcs (map)))
+         (ev-in (if on-p (xa-on-cat ev-s (xa-on-fixnum-inelig-notes funcs cands nil)) nil)))
     (if (fx= (map-len cands) 0)
       (xa-on-ret (xa-air-ipa-mark-sv-nomv funcs) ev-in on-p)
       (let* ((fm (xa-air-sroa-fn-map funcs (map)))

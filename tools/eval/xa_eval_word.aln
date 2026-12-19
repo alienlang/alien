@@ -55,6 +55,10 @@
 (xae-def-b xae-b-f64-to-bits "f64->bits" f64->bits f64)
 ;; Inverse bit cast: the f64 whose pattern is an exact integer in [0, 2^64 - 1].
 (xae-def-b xae-b-bits-to-f64 "bits->f64" bits->f64 any)
+;; IEEE-754 binary32 rounding bit cast: f64 rounded to binary32 as an unsigned 32-bit fixnum.
+(xae-def-b xae-b-f64-to-f32-bits "f64->f32-bits" f64->f32-bits f64)
+;; Inverse binary32 bit cast: low 32 bits of an exact integer promoted to f64.
+(xae-def-b xae-b-f32-bits-to-f64 "f32-bits->f64" f32-bits->f64 any)
 ;; 64-bit population count over fixnums and 64-bit BigInts in [-2^63, 2^64 - 1].
 (xae-def-b xae-b-i64-popcnt "i64-popcnt" i64-popcnt any)
 ;; 64-bit trailing zero bit count (64 for 0).
@@ -93,7 +97,7 @@
   (xae-arity3 args "adler32-combine")
   (adler32-combine (car args) (cadr args) (nth 2 args)))
 
-;; Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+;; Little-endian unsigned word or mask read on a u8-vec (width 2, 4, 7, or 16) with compiled check order.
 (def- xae-u8-word-at (args name (width i64) op)
   (xae-arity2 args name)
   (let* ((v (xae-expect-u8vec (car args) name))
@@ -103,7 +107,7 @@
       (xae-raise "Index out of bounds")
       (funcall op v off))))
 
-;; Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+;; Little-endian word write or byte-compare mask on a u8-vec (width 2, 4, 7, or 16), validating bounds and fixnum val before calling native.
 (def- xae-u8-set-word (args name (width i64) op)
   (xae-arity3 args name)
   (let* ((v (xae-expect-u8vec (car args) name))
@@ -212,9 +216,9 @@
 ;; Unsigned 64-bit greater-than-or-equal.
 (xae-def-b xae-b-u64-ge "u64>=" u64>= any any)
 
-;; Registers the word builtins in the global binding map built by xae-make-env-ex.
-(def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
-  (xae-reg-builtins m
+;; Registers the word builtins in-place via FBIP in the global binding map built by xae-make-env-ex.
+(def xae-word-reg-builtins ((m (!map sym any))) -> (!map sym any)
+  (xae-reg-builtins! m
     '(bytes-u16-at bytes-u56-at bytes-u16be-at bytes-u32be-at fxmulhi
       strbuf-push-u16! strbuf-push-u32! strbuf-push-u56! strbuf-push-u64!
       bytes-f64-at bytes-f32-at bytes-f64be-at f64-vec-make vec-make bytes-ascii-upcase bytes-ascii-downcase
@@ -251,6 +255,8 @@
     (strbuf-push-f32! (xae-b-strbuf-push-f32 arg-vals genv))
     (f64->bits (xae-b-f64-to-bits arg-vals genv))
     (bits->f64 (xae-b-bits-to-f64 arg-vals genv))
+    (f64->f32-bits (xae-b-f64-to-f32-bits arg-vals genv))
+    (f32-bits->f64 (xae-b-f32-bits-to-f64 arg-vals genv))
     (i64-popcnt (xae-b-i64-popcnt arg-vals genv))
     (i64-ctz (xae-b-i64-ctz arg-vals genv))
     (i64-clz (xae-b-i64-clz arg-vals genv))
@@ -261,6 +267,8 @@
     (u8-vec-u16-at (xae-u8-word-at arg-vals "u8-vec-u16-at" 2 u8-vec-u16-at))
     (u8-vec-u32-at (xae-u8-word-at arg-vals "u8-vec-u32-at" 4 u8-vec-u32-at))
     (u8-vec-u56-at (xae-u8-word-at arg-vals "u8-vec-u56-at" 7 u8-vec-u56-at))
+    (u8-vec-msb16-mask (xae-u8-word-at arg-vals "u8-vec-msb16-mask" 16 u8-vec-msb16-mask))
+    (u8-vec-eq16-mask (xae-u8-set-word arg-vals "u8-vec-eq16-mask" 16 u8-vec-eq16-mask))
     (u8-vec-set-u16 (xae-u8-set-word arg-vals "u8-vec-set-u16" 2 u8-vec-set-u16))
     (u8-vec-set-u32 (xae-u8-set-word arg-vals "u8-vec-set-u32" 4 u8-vec-set-u32))
     (u8-vec-set-u56 (xae-u8-set-word arg-vals "u8-vec-set-u56" 7 u8-vec-set-u56))
