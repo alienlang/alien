@@ -70,25 +70,31 @@
   (def- iv-list ((v i64-vec) (a i64) (b i64) (acc (list int))) -> (list int)
     (if (fx>= a b) (reverse acc) (iv-list v (fx+ a 1) b (cons (i64-vec-ref v a) acc))))
 
-  ;; The sub-vector v[a..b) (empty on invalid or OOB bounds).
+  ;; Copies v[a..b) into out (bit-exact lane copies) for slices past the 64 MiB bytes-from-tvec ceiling.
+  (def- fv-copy ((v f64-vec) (a i64) (b i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= (fx+ a i) b) out (fv-copy v a b (fx+ i 1) (f64-vec-set out i (f64-vec-ref v (fx+ a i))))))
+
+  ;; The sub-vector v[a..b) via bulk AVX2 bytes-from-tvec + bytes-to-i64-vec memcpy up to the 64 MiB ceiling,
+  ;; falling back cleanly to element copy for slices > 8,388,608 lanes (empty on invalid/OOB bounds).
   (def iv-slice ((v i64-vec) (a i64) (b i64)) -> i64-vec
     (let ((n (i64-vec-len v)))
       (cond
         ((or (fx< a 0) (fx< b a) (fx> b n)) (i64-vec-make 0 0))
         ((and (fx= a 0) (fx= b n)) v)
-        (t (iv-copy v a b 0 (i64-vec-make (fx- b a) 0))))))
+        ((fx= a b) (i64-vec-make 0 0))
+        ((fx> (fx- b a) 8388608) (iv-copy v a b 0 (i64-vec-make (fx- b a) 0)))
+        (t (let ((m (fx- b a))) (bytes-to-i64-vec (bytes-from-tvec v a m) 0 m))))))
 
-  ;; Copies v[a..b) into out (bit-exact lane copies).
-  (def- fv-copy ((v f64-vec) (a i64) (b i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= (fx+ a i) b) out (fv-copy v a b (fx+ i 1) (f64-vec-set out i (f64-vec-ref v (fx+ a i))))))
-
-  ;; The sub-vector v[a..b) (empty on invalid or OOB bounds).
+  ;; The sub-vector v[a..b) via bulk AVX2 bytes-from-tvec + bytes-to-f64-vec memcpy up to the 64 MiB ceiling,
+  ;; falling back cleanly to element copy for slices > 8,388,608 lanes (empty on invalid/OOB bounds).
   (def fv-slice ((v f64-vec) (a i64) (b i64)) -> f64-vec
     (let ((n (f64-vec-len v)))
       (cond
         ((or (fx< a 0) (fx< b a) (fx> b n)) (f64-vec-make 0 0.0))
         ((and (fx= a 0) (fx= b n)) v)
-        (t (fv-copy v a b 0 (f64-vec-make (fx- b a) 0.0))))))
+        ((fx= a b) (f64-vec-make 0 0.0))
+        ((fx> (fx- b a) 8388608) (fv-copy v a b 0 (f64-vec-make (fx- b a) 0.0)))
+        (t (let ((m (fx- b a))) (bytes-to-f64-vec (bytes-from-tvec v a m) 0 m))))))
 
   ;; The samples of sm with lo <= ts <= hi (empty on forged or mismatched Samples).
   (def slice-range ((sm g/Samples) (lo int) (hi int)) -> g/Samples
@@ -261,47 +267,77 @@
       (let ((j (fx-at rs k)))
         (if (fx>= j b) acc (reset-add-fx vs rs (fx+ k 1) nr b (f64+ acc (f64-vec-ref vs (fx- j 1))))))))
 
-  ;; Packed step config for steps-vec-fx (keeps loop at 8 params -> zero %gs spills!).
-  (struct StepCfg (end i64) (step i64) (win i64) (win-sec f64) (is-rate bool) (rs i64-vec) (nr i64))
+  ;; Packed config for steps-vec-fx (keeps ts, vs directly in GPRs while bundling cold fields into cfg).
+  (struct StepCfg (end i64) (step i64) (win i64) (is-rate bool) (rs i64-vec) (nr i64))
 
-  ;; Compact 100% fixnum Prometheus extrapolatedRate/increase over [a, b) with O(1) monotone reset cursor rk.
-  (def- extrapolated-fx ((ts i64-vec) (vs f64-vec) (a i64) (b i64) (rk i64) (end i64) (cfg StepCfg)) -> f64
-    (let* ((va (f64-vec-ref vs a))
-           (r0 (f64- (f64-vec-ref vs (fx- b 1)) va))
-           (r1 (if (f64< va 0.0) (f64+ r0 0.0) r0))
-           (nr (stepcfg-nr cfg))
-           (result (if (fx< rk nr) (reset-add-fx vs (stepcfg-rs cfg) rk nr b r1) r1))
-           (first-t (fx-at ts a)) (last-t (fx-at ts (fx- b 1)))
-           (dstart0 (f64/ (f64 (fx- first-t (fx- end (stepcfg-win cfg)))) 1000.0))
-           (dend (f64/ (f64 (fx- end last-t)) 1000.0))
-           (sampled (f64/ (f64 (fx- last-t first-t)) 1000.0))
-           (avg (f64/ sampled (f64 (fx- (fx- b a) 1))))
-           (dstart (if (and (f64> result 0.0) (not (f64< va 0.0)))
-                     (let ((dz (f64* sampled (f64/ va result)))) (if (f64< dz dstart0) dz dstart0))
-                     dstart0))
-           (thr (f64* avg 1.1))
-           (g1 (if (f64< dstart thr) dstart (f64/ avg 2.0)))
-           (g2 (if (f64< dend thr) dend (f64/ avg 2.0)))
-           (ext (f64+ (f64+ sampled g1) g2))
-           (scaled (f64* result (f64/ ext sampled))))
-      (if (stepcfg-is-rate cfg) (f64/ scaled (stepcfg-win-sec cfg)) scaled)))
+  ;; Inline 0/1/2-step monotone cursor advance (avoids calling advance-fx on regular scrapes; falls back on >=3 steps).
+  (defmacro adv-inline (ts j n x)
+    `(let ((ts# ,ts) (j0# ,j) (n# ,n) (x# ,x))
+       (if (and (fx< j0# n#) (fx<= (fx-at ts# j0#) x#))
+         (let ((j1# (fx+ j0# 1)))
+           (if (and (fx< j1# n#) (fx<= (fx-at ts# j1#) x#))
+             (let ((j2# (fx+ j1# 1)))
+               (if (and (fx< j2# n#) (fx<= (fx-at ts# j2#) x#))
+                 (advance-fx ts# (fx+ j2# 1) n# x#)
+                 j2#))
+             j1#))
+         j0#)))
 
-  ;; 8-param zero-spill fixnum eval-steps loop with packed (a | b<<20 | rk<<40) window+reset cursor!
-  (def- steps-vec-fx ((ts i64-vec) (vs f64-vec) (cfg StepCfg) (te i64) (abk i64) (k i64)
-                      (tso !i64-vec) (vso !f64-vec)) -> g/Samples
+  ;; Bit-exact injective 60-bit key for regular scrape spacing (dts<2^20, cnt1<2^10, dd0<2^15, dde<2^15), else -1.
+  (defmacro step-geo-key (dts cnt1 dd0 dde)
+    `(if (and (fx>= ,dts 0) (fx< ,dts 1048576) (fx>= ,cnt1 0) (fx< ,cnt1 1024)
+              (fx>= ,dd0 0) (fx< ,dd0 32768) (fx>= ,dde 0) (fx< ,dde 32768))
+       (fxor ,dts (fxor (fxshl ,cnt1 20) (fxor (fxshl ,dd0 30) (fxshl ,dde 45))))
+       -1))
+
+  ;; Zero-spill fixnum eval-steps loop: ts/vs stay directly in GPRs, inline 0/1/2-step advance avoids advance-fx calls
+  ;; on regular scrapes, and bit-exact regular-spacing memoization caches (sampled, thr, dstart0, g2, half-avg) in XMMs!
+  (def- steps-vec-fx ((ts i64-vec) (vs f64-vec) (cfg StepCfg) (te i64) (abk i64) (k i64) (pkey i64)
+                      (tso !i64-vec) (vso !f64-vec)
+                      (win-sec f64) (c-samp f64) (c-thr f64) (c-ds0 f64) (c-g2 f64) (c-havg f64)) -> g/Samples
     (if (fx> te (stepcfg-end cfg)) (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k))
       (let* ((n (i64-vec-len ts))
              (a0 (fxand abk 1048575)) (b0 (fxand (fxshr abk 20) 1048575)) (rk0 (fxshr abk 40))
              (win (stepcfg-win cfg)) (nr (stepcfg-nr cfg))
-             (b2 (advance-fx ts b0 n te))
-             (a2 (advance-fx ts (if (fx< a0 b2) a0 b2) b2 (fx- te win)))
+             (b2 (adv-inline ts b0 n te))
+             (a2 (adv-inline ts (if (fx< a0 b2) a0 b2) b2 (fx- te win)))
              (rk2 (if (fx< rk0 nr) (adv-reset (stepcfg-rs cfg) rk0 nr a2) rk0))
              (abk2 (fxor a2 (fxor (fxshl b2 20) (fxshl rk2 40))))
              (te2 (fx+ te (stepcfg-step cfg))))
         (if (or (fx< (fx- b2 a2) 2) (fx= (fx-at ts a2) (fx-at ts (fx- b2 1))))
-          (steps-vec-fx ts vs cfg te2 abk2 k tso vso)
-          (let ((v (extrapolated-fx ts vs a2 b2 rk2 te cfg)))
-            (steps-vec-fx ts vs cfg te2 abk2 (fx+ k 1) (i64-vec-set tso k te) (f64-vec-set vso k v)))))))
+          (steps-vec-fx ts vs cfg te2 abk2 k pkey tso vso win-sec c-samp c-thr c-ds0 c-g2 c-havg)
+          (let* ((va (f64-vec-ref vs a2))
+                 (r0 (f64- (f64-vec-ref vs (fx- b2 1)) va))
+                 (r1 (if (f64< va 0.0) (f64+ r0 0.0) r0))
+                 (result (if (fx< rk2 nr) (reset-add-fx vs (stepcfg-rs cfg) rk2 nr b2 r1) r1))
+                 (first-t (fx-at ts a2)) (last-t (fx-at ts (fx- b2 1)))
+                 (dts (fx- last-t first-t)) (cnt1 (fx- (fx- b2 a2) 1))
+                 (dd0 (fx- first-t (fx- te win))) (dde (fx- te last-t))
+                 (key (step-geo-key dts cnt1 dd0 dde)))
+            (if (and (fx>= key 0) (fx= key pkey))
+              (let* ((dstart (if (and (f64> result 0.0) (not (f64< va 0.0)))
+                               (let ((dz (f64* c-samp (f64/ va result)))) (if (f64< dz c-ds0) dz c-ds0))
+                               c-ds0))
+                     (g1 (if (f64< dstart c-thr) dstart c-havg))
+                     (scaled (f64* result (f64/ (f64+ (f64+ c-samp g1) c-g2) c-samp)))
+                     (v (if (stepcfg-is-rate cfg) (f64/ scaled win-sec) scaled)))
+                (steps-vec-fx ts vs cfg te2 abk2 (fx+ k 1) pkey (i64-vec-set tso k te) (f64-vec-set vso k v)
+                              win-sec c-samp c-thr c-ds0 c-g2 c-havg))
+              (let* ((dstart0 (f64/ (f64 dd0) 1000.0))
+                     (dend (f64/ (f64 dde) 1000.0))
+                     (sampled (f64/ (f64 dts) 1000.0))
+                     (avg (f64/ sampled (f64 cnt1)))
+                     (thr (f64* avg 1.1))
+                     (havg (f64/ avg 2.0))
+                     (g2 (if (f64< dend thr) dend havg))
+                     (dstart (if (and (f64> result 0.0) (not (f64< va 0.0)))
+                               (let ((dz (f64* sampled (f64/ va result)))) (if (f64< dz dstart0) dz dstart0))
+                               dstart0))
+                     (g1 (if (f64< dstart thr) dstart havg))
+                     (scaled (f64* result (f64/ (f64+ (f64+ sampled g1) g2) sampled)))
+                     (v (if (stepcfg-is-rate cfg) (f64/ scaled win-sec) scaled)))
+                (steps-vec-fx ts vs cfg te2 abk2 (fx+ k 1) key (i64-vec-set tso k te) (f64-vec-set vso k v)
+                              win-sec sampled thr dstart0 g2 havg))))))))
 
   ;; The checked evaluation of eval-steps with q + 1 steps (q < max-steps): uses 100% fixnum fast path when
   ;; timestamps and range endpoints are fixnums, else the general exact int path.
@@ -313,8 +349,10 @@
                    (fx> n 0) (fx<= n 1048575) (fixnump (i64-vec-ref ts 0)) (fixnump (i64-vec-ref ts (fx- n 1)))
                    (fixnump (- (i64-vec-ref ts (fx- n 1)) (- start win)))
                    (fixnump (- end (i64-vec-ref ts 0))))
-            (let ((cfg (make-stepcfg end step win (f64/ (f64 (fx+ win 0)) 1000.0) (fx= kind 0) rs (i64-vec-len rs))))
-              (steps-vec-fx ts vs cfg start 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0)))
+            (let* ((nr (i64-vec-len rs)) (wsec (f64/ (f64 (fx+ win 0)) 1000.0))
+                   (cfg (make-stepcfg end step win (fx= kind 0) rs nr)))
+              (steps-vec-fx ts vs cfg start 0 0 -1 (i64-vec-make m 0) (f64-vec-make m 0.0)
+                            wsec 0.0 0.0 0.0 0.0 0.0))
             (steps-vec ts vs rs n start end step win kind 0 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0))))
         (let ((ps (reverse (steps-loop ts vs rs n start end step win kind 0 0 nil))))
           (pairs-samples ps (length ps))))))
@@ -622,62 +660,85 @@
   (def- floor-to-fx ((x i64) (size i64)) -> i64
     (let ((r (fxmod x size))) (fx- x (if (fx< r 0) (fx+ r size) r))))
 
-  ;; 4-param fixnum bucket-end scan (zero %gs spills, #505 BCE!).
-  (def- bkt-end-fx ((ts i64-vec) (i i64) (n i64) (lim i64)) -> i64
-    (if (and (fx< i n) (fx< (fx-at ts i) lim)) (bkt-end-fx ts (fx+ i 1) n lim) i))
+  ;; Zero-boxing single-pass bucket sum + NaN-ignoring max over vs[i..j) writing (sum, max) into reused 2-slot tmp!
+  (def- bkt-sm-into! ((vs f64-vec) (i i64) (j i64) (sum f64) (mx f64) (has-mx bool) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= i j)
+      (f64-vec-set (f64-vec-set tmp 0 sum) 1 (if has-mx mx (qnan)))
+      (let* ((x (f64-vec-ref vs i)) (ok (f64= x x))
+             (mx2 (if ok (if (or (not has-mx) (f64> x mx)) x mx) mx)))
+        (bkt-sm-into! vs (fx+ i 1) j (f64+ sum x) mx2 (or has-mx ok) tmp))))
 
-  ;; Single-pass fixnum check + (min, max) scan over ts[i..n); returns (values all-fx? mn mx).
-  (def- ts-fx-bounds ((ts i64-vec) (i i64) (n i64) (mn i64) (mx i64)) -> (values bool i64 i64)
-    (if (fx>= i n) (values t mn mx)
+  ;; Fast NaN-free bucket sum + max over vs[i..j) when first element x0 is non-NaN (falls back to bkt-sm-into! on NaN).
+  (def- bkt-sm-fast! ((vs f64-vec) (i i64) (j i64) (sum f64) (mx f64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= i j)
+      (f64-vec-set (f64-vec-set tmp 0 sum) 1 mx)
+      (let ((x (f64-vec-ref vs i)))
+        (bkt-sm-fast! vs (fx+ i 1) j (f64+ sum x) (if (f64> x mx) x mx) tmp))))
+
+  ;; 4-param fixnum bucket-end scan checking fixnump inline (returns -1 on BigInt ts, zero ts-fx-bounds pre-scan!).
+  (def- bkt-end-chk ((ts i64-vec) (i i64) (n i64) (lim i64)) -> i64
+    (if (fx>= i n)
+      i
       (let ((x (i64-vec-ref ts i)))
-        (if (not (fixnump x)) (values nil 0 0)
-          (ts-fx-bounds ts (fx+ i 1) n (if (fx< x mn) x mn) (if (fx> x mx) x mx))))))
+        (cond
+          ((not (fixnump x)) -1)
+          ((fx< (fx+ x 0) lim) (bkt-end-chk ts (fx+ i 1) n lim))
+          (t i)))))
 
-  ;; Compact fixnum tumbling-bucket rollup: sequential lim += size (0 idiv on contiguous buckets!),
-  ;; writes directly into ba/bm via 4-param bkt-end-fx + zero-boxing bkt-sum/fmax!
-  ;; Adds +0.0 to x0 so all-(-0.0) buckets yield +0.0, matching reference (fsum vs i j 0.0).
-  (def- bkt-loop-fx ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (size i64) (prev-lim i64) (k i64)
-                     (bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec))
+  ;; Cold fallback return helper so bkt-loop-fx has zero inline allocation calls on error paths.
+  (def- bkt-bail () -> (values i64 i64-vec i64-vec f64-vec f64-vec)
+    (values -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+
+  ;; Single-pass zero-boxing fixnum tumbling-bucket rollup (no ts-fx-bounds pre-scan, reused 2-slot tmp, 1 pass over vs!).
+  (def- bkt-loop-fx ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (size i64) (prev-lim i64) (k i64) (cap i64)
+                     (bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec) (tmp !f64-vec))
       -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (if (fx>= i n)
-      (if (fx= k (i64-vec-len bs))
+      (if (fx= k cap)
         (values k bs bc ba bm)
         (values k (iv-slice bs 0 k) (iv-slice bc 0 k) (fv-slice ba 0 k) (fv-slice bm 0 k)))
-      (let* ((tcur (fx-at ts i))
-             (bt (if (and (fx>= tcur prev-lim) (fx< tcur (fx+ prev-lim size))) prev-lim (floor-to-fx tcur size)))
-             (lim (fx+ bt size))
-             (j (bkt-end-fx ts (fx+ i 1) n lim))
-             (cnt (fx- j i))
-             (x0 (f64-vec-ref vs i))
-             (avg (f64/ (fsum vs (fx+ i 1) j (f64+ 0.0 x0)) (f64 cnt)))
-             (mx (if (f64= x0 x0) (fmax-loop vs (fx+ i 1) j x0) (fextreme vs i j t))))
-        (bkt-loop-fx ts vs j n size lim (fx+ k 1)
-                     (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
-                     (f64-vec-set ba k avg) (f64-vec-set bm k mx)))))
+      (let ((raw-t (i64-vec-ref ts i)))
+        (if (or (not (fixnump raw-t)) (fx>= k cap)) (bkt-bail)
+          (let ((tcur (fx+ raw-t 0)))
+            (if (not (fx= (fxshr (fx+ tcur 144115188075855872) 58) 0)) (bkt-bail)
+              (let* ((bt (if (and (fx>= tcur prev-lim) (fx< tcur (fx+ prev-lim size))) prev-lim (floor-to-fx tcur size)))
+                     (lim (fx+ bt size))
+                     (j (bkt-end-chk ts (fx+ i 1) n lim)))
+                (if (fx< j 0) (bkt-bail)
+                  (let* ((cnt (fx- j i))
+                         (x0 (f64-vec-ref vs i))
+                         ((tmp1 !f64-vec)
+                          (if (f64= x0 x0)
+                            (bkt-sm-fast! vs (fx+ i 1) j (f64+ 0.0 x0) x0 tmp)
+                            (bkt-sm-into! vs (fx+ i 1) j (f64+ 0.0 x0) 0.0 nil tmp)))
+                         (avg (f64/ (f64-vec-ref tmp1 0) (f64 cnt)))
+                         (mx (f64-vec-ref tmp1 1)))
+                    (bkt-loop-fx ts vs j n size lim (fx+ k 1) cap
+                                 (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
+                                 (f64-vec-set ba k avg) (f64-vec-set bm k mx) tmp1))))))))))
 
   ;; Single-pass tumbling-bucket rollup computing (values count starts counts avg max) in packed vectors
-  ;; with zero intermediate lists; works for any timestamp order and falls back cleanly on BigInt timestamps.
+  ;; with zero intermediate lists; skips ts-fx-bounds pre-scan and falls back cleanly on BigInt/extreme timestamps.
   (def bucket-avg-max ((sm g/Samples) (size int)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (if (or (<= size 0) (not (samples-ok? sm)))
       (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
       (let* ((ts (g/samples-ts sm)) (vs (g/samples-vals sm)) (n (i64-vec-len ts)))
         (if (fx= n 0)
           (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
-          (let ((tfirst (i64-vec-ref ts 0)))
-            (if (and (fixnump size) (> size 0) (fixnump tfirst))
-              (bind ((ok-fx bool) (mn i64) (mx i64)) (ts-fx-bounds ts 1 n tfirst tfirst)
-                (if (and ok-fx (fixnump (+ mx (* 2 size))) (fixnump (- mn size)))
-                  (let* ((sz (fx+ size 0))
-                         (t0 (floor-to-fx tfirst sz))
-                         (bmin (floor-to-fx mn sz))
-                         (bmax (floor-to-fx mx sz))
-                         (cap (if (fixnump (- bmax bmin))
-                                (let ((est (fx+ (fx/ (fx- bmax bmin) sz) 1)))
-                                  (if (and (fx> est 0) (fx< est n)) est n))
-                                n)))
-                    (bkt-loop-fx ts vs 0 n sz t0 0 (i64-vec-make cap 0) (i64-vec-make cap 0)
-                                 (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)))
-                  (bucket-avg-max-slow sm size)))
+          (let ((tfirst (i64-vec-ref ts 0)) (tlast (i64-vec-ref ts (fx- n 1))))
+            (if (and (fixnump size) (> size 0) (<= size 144115188075855872)
+                     (fixnump tfirst) (fixnump tlast)
+                     (fx= (fxshr (fx+ (fx+ tfirst 0) 144115188075855872) 58) 0)
+                     (fx= (fxshr (fx+ (fx+ tlast 0) 144115188075855872) 58) 0))
+              (let* ((sz (fx+ size 0)) (tf (fx+ tfirst 0)) (tl (fx+ tlast 0))
+                     (t0 (floor-to-fx tf sz)) (t1 (floor-to-fx tl sz))
+                     (est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
+                     (cap (if (and (fx> est 0) (fx< est n)) est n)))
+                (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
+                  (bkt-loop-fx ts vs 0 n sz t0 0 cap
+                               (i64-vec-make cap 0) (i64-vec-make cap 0)
+                               (f64-vec-make cap 0.0) (f64-vec-make cap 0.0) (f64-vec-make 2 0.0))
+                  (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size))))
               (bucket-avg-max-slow sm size)))))))
 
   ;; Exact BigInt/general fallback for bucket-avg-max via bucket-bounds and bucket-values.
@@ -691,9 +752,17 @@
   (def- bkt-starts-list ((bs (list (pair int (pair i64 i64)))) (acc (list int))) -> (list int)
     (if (null bs) (reverse acc) (bkt-starts-list (cdr bs) (cons (car (car bs)) acc))))
 
-  ;; 4x-unrolled sequential sum and NaN-ignoring min/max over vs[i..j4) preserving exact left-to-right f64+ order.
-  (def- summary-loop4 ((vs f64-vec) (i i64) (j4 i64) (j i64) (sum f64) (mn f64) (mx f64)) -> (values f64 f64 f64)
-    (if (fx>= i j4) (summary-loop vs i j sum mn mx)
+  ;; Zero-boxing 4x-unrolled sequential sum and NaN-ignoring min/max over vs[i..j4) writing (sum, mn, mx) into out!
+  ;; Returning !f64-vec instead of (values f64 f64 f64) eliminates ALL per-element heap boxing (16 MB -> 0 B!).
+  (def- summary-tail! ((vs f64-vec) (i i64) (j i64) (sum f64) (mn f64) (mx f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i j)
+      (f64-vec-set (f64-vec-set (f64-vec-set out 0 sum) 1 mn) 2 mx)
+      (let ((x (f64-vec-ref vs i)))
+        (summary-tail! vs (fx+ i 1) j (f64+ sum x) (if (f64< x mn) x mn) (if (f64> x mx) x mx) out))))
+
+  ;; Zero-boxing 4x-unrolled single-pass summary loop over vs[i..j4) preserving exact left-to-right f64+ order.
+  (def- summary-loop4! ((vs f64-vec) (i i64) (j4 i64) (j i64) (sum f64) (mn f64) (mx f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i j4) (summary-tail! vs i j sum mn mx out)
       (let* ((x0 (f64-vec-ref vs i)) (x1 (f64-vec-ref vs (fx+ i 1)))
              (x2 (f64-vec-ref vs (fx+ i 2))) (x3 (f64-vec-ref vs (fx+ i 3)))
              (s1 (f64+ (f64+ (f64+ (f64+ sum x0) x1) x2) x3))
@@ -701,15 +770,9 @@
              (mn2 (if (f64< x2 mn1) x2 mn1)) (mn3 (if (f64< x3 mn2) x3 mn2))
              (mx0 (if (f64> x0 mx) x0 mx)) (mx1 (if (f64> x1 mx0) x1 mx0))
              (mx2 (if (f64> x2 mx1) x2 mx1)) (mx3 (if (f64> x3 mx2) x3 mx2)))
-        (summary-loop4 vs (fx+ i 4) j4 j s1 mn3 mx3))))
+        (summary-loop4! vs (fx+ i 4) j4 j s1 mn3 mx3 out))))
 
-  ;; Single-pass sequential sum and NaN-ignoring min/max over vs[i..j) once the first non-NaN has been found.
-  (def- summary-loop ((vs f64-vec) (i i64) (j i64) (sum f64) (mn f64) (mx f64)) -> (values f64 f64 f64)
-    (if (fx>= i j) (values sum mn mx)
-      (let ((x (f64-vec-ref vs i)))
-        (summary-loop vs (fx+ i 1) j (f64+ sum x) (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
-
-  ;; Count, sequential sum and NaN-ignoring min and max of the samples with lo <= ts <= hi in a single pass:
+  ;; Count, sequential sum and NaN-ignoring min and max of the samples with lo <= ts <= hi in a single zero-box pass:
   ;; (values count sum min max); min and max are the canonical NaN when no value qualifies.
   (def range-summary ((sm g/Samples) (lo int) (hi int)) -> (values i64 f64 f64 f64)
     (if (not (samples-ok? sm)) (values 0 0.0 (qnan) (qnan))
@@ -717,9 +780,9 @@
              (vs (g/samples-vals sm)) (k (first-number vs a b)))
         (if (fx>= k b)
           (values (fx- b a) (fsum vs a b 0.0) (qnan) (qnan))
-          (let ((v0 (f64-vec-ref vs k)) (s0 (if (fx= k a) 0.0 (fsum vs a k 0.0))))
-            (bind ((s f64) (mn f64) (mx f64)) (summary-loop4 vs (fx+ k 1) (fx- b 3) b (f64+ s0 v0) v0 v0)
-              (values (fx- b a) s mn mx)))))))
+          (let* ((v0 (f64-vec-ref vs k)) (s0 (if (fx= k a) 0.0 (fsum vs a k 0.0)))
+                 (res (summary-loop4! vs (fx+ k 1) (fx- b 3) b (f64+ s0 v0) v0 v0 (f64-vec-make 3 0.0))))
+            (values (fx- b a) (f64-vec-ref res 0) (f64-vec-ref res 1) (f64-vec-ref res 2)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Rolling statistics and anomalies
