@@ -25,11 +25,11 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)](#zero-copy-ffi-simd-linear-algebra-ffi-2)
   - [Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)](#foreign-memory-64-bit--pointer-loadsstores-ffi-6)
   - [Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)](#per-thread-gc-rooted-ffi-library-handles-ffi-8)
-  - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
+  - [IEEE-754 Bit Casts (`4`)](#ieee-754-bit-casts-4)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [`f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)](#f32-gather-dot-best-first-beam--compact-code-primitives-12)
   - [Packed 8-Wide AVX2 `i32-vec` (`9`)](#packed-8-wide-avx2-i32-vec-9)
-  - [Packed 32-Wide AVX2 `u8-vec` (`19`)](#packed-32-wide-avx2-u8-vec-19)
+  - [Packed 32-Wide AVX2 `u8-vec` (`21`)](#packed-32-wide-avx2-u8-vec-21)
   - [Vectorized Analytics, Filter, Scatter & Radix Kernels (`15`)](#vectorized-analytics-filter-scatter--radix-kernels-15)
 - [5. Byte Scanners & Immutable Binary Operations](#5-byte-scanners--immutable-binary-operations)
   - [Checksums, JSON/Span Scanners & Packed-Vector Byte Casts (`16`)](#checksums-jsonspan-scanners--packed-vector-byte-casts-16)
@@ -1022,12 +1022,12 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 > - `f64-vec-dot` and `f64-vec-sum` can differ in the last bits between CPUs with AVX2+FMA3 vs. the SSE2 fallback due to lane summation order and FMA fusing (on CPUs with FMA, x86-64 and AArch64 results match bit-for-bit).
 > - `--lean` / `--verify` accepts `f64-vecp` (mapping to `aF64VecP` over `AVal.f64vec`), while all `f64-vec-*` operations fail closed (`forbidden impure form` / unmodeled op).
 
-### IEEE-754 Bit Casts (`2`)
+### IEEE-754 Bit Casts (`4`)
 
-`f64->bits` and `bits->f64` are pure (`--caps none`) inverse bijections between an `f64` and its unsigned 64-bit IEEE-754 bit pattern in `[0, 2^64 - 1]`:
-- **Exact representation:** Values below `2^60` are fixnums and values from `2^60` up are BigInts (static type `int`; `(f64->bits 1.0)` is `4607182418800017408`, `(f64->bits -0.0)` is `9223372036854775808`). Signed zeros, subnormals, infinities, and all NaN payloads round-trip bit for bit.
-- **Errors:** `f64->bits` raises `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`.
-- **Inline codegen & proof status:** `-O1`/`-O2` lower both inline (x86-64 `movq`, AArch64 `fmov`), calling runtime only to box BigInts `>= 2^60` and feeding `bits->f64` unboxed to float ops ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject both.
+`f64->bits`, `bits->f64`, `f64->f32-bits`, and `f32-bits->f64` are pure (`--caps none`) IEEE-754 bit-cast primitives for binary64 and binary32 values:
+- **Exact representation:** For 64-bit casts, values below `2^60` are fixnums and values from `2^60` up are BigInts (static type `int`; `(f64->bits 1.0)` is `4607182418800017408`, `(f64->bits -0.0)` is `9223372036854775808`). For 32-bit casts, `(f64->f32-bits x)` rounds `x` to IEEE-754 single precision and returns its unsigned 32-bit pattern in `[0, 2^32 - 1]` as a fixnum (`i64`), and `(f32-bits->f64 bits)` reinterprets the low 32 bits of an exact integer as an IEEE-754 `f32` and promotes it to `f64`. Signed zeros, subnormals, infinities, and NaNs preserve IEEE-754 semantics across all targets.
+- **Errors:** `f64->bits` and `f64->f32-bits` raise `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`; `f32-bits->f64` raises `Expected integer` on non-integers.
+- **Inline codegen & proof status:** `-O1`/`-O2` lower all four inline on their unboxed/fixnum fast paths (x86-64 `movq`/`cvtsd2ss`/`cvtss2sd`, AArch64 `fmov`/`fcvt`, Wasm32 `f32.demote_f64`/`f64.promote_f32`/`i32.reinterpret_f32`/`f32.reinterpret_i32`), calling runtime for first-class closure uses, BigInt boxing on `f64->bits`, BigInt inputs on direct `f32-bits->f64` (`rt_w1d_val_to_low_u64`), and runtime type-error slow paths on direct `f64->f32-bits`, `f64->bits`, and `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject all four.
 
 - **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1411):**
   - **Signature:** `(f64->bits x)`
@@ -1037,6 +1037,14 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
+- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1424):**
+  - **Signature:** `(f64->f32-bits x)`
+  - **Cap:** `pure`
+  - **Description:** Round `f64` `x` to IEEE-754 `f32` (round-to-nearest-even) and return its unsigned 32-bit pattern in `[0, 4294967295]` as an `i64` fixnum.
+- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1431):**
+  - **Signature:** `(f32-bits->f64 bits)`
+  - **Cap:** `pure`
+  - **Description:** Reinterpret the low 32 bits of exact integer `bits` as an IEEE-754 `f32` and widen to `f64`.
 
 ### Packed 8-Wide AVX2 `f32-vec` (`10`)
 
@@ -1182,7 +1190,7 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Cap:** `pure`
   - **Description:** Sum of all lanes returning an **exact arbitrary-precision integer**.
 
-### Packed 32-Wide AVX2 `u8-vec` (`19`)
+### Packed 32-Wide AVX2 `u8-vec` (`21`)
 
 - **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1138):**
   - **Signature:** `(u8-vec-make n fill)`
@@ -1220,6 +1228,14 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L459):**
+  - **Signature:** `(u8-vec-msb16-mask v off)`
+  - **Cap:** `pure`
+  - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L467):**
+  - **Signature:** `(u8-vec-eq16-mask v off byte)`
+  - **Cap:** `pure`
+  - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
 - **`u8-vec-set-u16`:**
   - **Signature:** `(u8-vec-set-u16 v off val)`
   - **Cap:** `pure`

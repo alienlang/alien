@@ -1140,10 +1140,9 @@
     (cond
       ((equal ety "i8")
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
-         (if (fx< sg 0)
+         (if (and (fx< sg 0) (not (eq tag 'var)))
            nil
-           (->> st
-             (xa-be-x64-emit (list 1 11 sg))
+           (->> (if (fx>= sg 0) (xa-be-x64-emit (list 1 11 sg) st) (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil nil st))
              (xa-be-x64-emit '(31 11 255))
              (xa-be-x64-emit '(77 11 11 16843009))
              (xa-be-x64-emit (list 79 dx 11))

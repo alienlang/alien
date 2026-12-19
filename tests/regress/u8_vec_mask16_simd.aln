@@ -1,0 +1,58 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Inline 16-byte SIMD control-mask builtins (`u8-vec-msb16-mask` and `u8-vec-eq16-mask`) across
+;; aligned and unaligned offsets, low-8-bit byte wrapping, first-class closures, and overflow-safe traps.
+
+;; Fill a 32-byte u8-vec with a deterministic sparse MSB and target-byte pattern.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let ((b (cond
+               ((fx= i 0) 128)
+               ((fx= i 3) 42)
+               ((fx= i 5) 255)
+               ((fx= i 7) 42)
+               ((fx= i 15) 128)
+               ((fx= i 16) 42)
+               ((fx= i 20) 200)
+               ((fx= i 31) 42)
+               (t (fxand i 15)))))
+      (fill-pat (u8-vec-set v i b) (fx+ i 1) n))))
+
+;; Exercise `u8-vec-msb16-mask` and `u8-vec-eq16-mask` in direct, wrapped-byte, and first-class positions.
+(def- run-masks () -> str
+  (let* ((v (fill-pat (u8-vec-make 32 0) 0 32))
+         (v-all (u8-vec-make 16 128))
+         (v-zero (u8-vec-make 16 0))
+         (m0 (u8-vec-msb16-mask v 0))
+         (e0 (u8-vec-eq16-mask v 0 42))
+         (e0w (u8-vec-eq16-mask v 0 298))
+         (e0n (u8-vec-eq16-mask v 0 -1))
+         (m1 (u8-vec-msb16-mask v 1))
+         (e16 (u8-vec-eq16-mask v 16 42))
+         (m16 (u8-vec-msb16-mask v 16))
+         (mall (u8-vec-msb16-mask v-all 0))
+         (mzero (u8-vec-msb16-mask v-zero 0))
+         (ezero (u8-vec-eq16-mask v-zero 0 0))
+         (f-msb u8-vec-msb16-mask)
+         (f-eq u8-vec-eq16-mask)
+         (fc-m0 (funcall f-msb v 0))
+         (fc-e0 (funcall f-eq v 0 42))
+         (fc-e0n (funcall f-eq v 0 -1)))
+    (cat (str m0) "," (str e0) "," (str e0w) "," (str e0n) ","
+         (str m1) "," (str e16) "," (str m16) ","
+         (str mall) "," (str mzero) "," (str ezero) ","
+         (str fc-m0) "," (str fc-e0) "," (str fc-e0n))))
+
+;; Verify negative, past-end, short-vector, and near-max-fixnum offsets trap safely.
+(def- run-traps () -> str (!try)
+  (let* ((v32 (u8-vec-make 32 0))
+         (v15 (u8-vec-make 15 0))
+         (t1 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 -1))) 0) 'err))
+         (t2 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 17))) 0) 'err))
+         (t3 (eq (vec-ref (xa-try (lambda () (u8-vec-msb16-mask v32 1152921504606846970))) 0) 'err))
+         (t4 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v15 0 0))) 0) 'err))
+         (t5 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v32 17 0))) 0) 'err))
+         (t6 (eq (vec-ref (xa-try (lambda () (u8-vec-eq16-mask v32 -5 0))) 0) 'err)))
+    (if (and t1 t2 t3 t4 t5 t6) "traps=ok" "traps=fail")))
+
+;; Regression entry point returning mask outputs and trap checks.
+(def main () (!try) (list (run-masks) (run-traps)))

@@ -523,6 +523,7 @@
                (xa-air-opt-kb-and (xa-air-opt-kb-or (xa-air-opt-kb-shr u r) (xa-air-opt-kb-shl u (fx- 32 r))) 4294967295))))
          (xa-air-opt-kb-mk nil 0 4294967295 0 4294967295))))
     ((equal opstr "l.zext") (xa-air-opt-kb-ext t args valtbl))
+    ((equal opstr "v.movemask") (xa-air-opt-kb-vmovemask args))
     ((equal opstr "l.sext") (xa-air-opt-kb-ext nil args valtbl))
     ((equal opstr "l.load") (xa-air-opt-kb-load args slen-m valtbl))
     ((and (equal opstr "call.rt") (pairp args)) (let ((rtn (xa-air-v-callee-name args))) (cond
@@ -685,7 +686,7 @@
            (r (cond
                 ((fx= c0 108) (xa-air-opt-kb-step-l ins opstr blocks valtbl av-m fold-m slen-m spec-m cand))
                 ((fx= c0 104) (xa-air-opt-kb-step-h ins opstr blkidx valtbl av-m fold-m slen-m spec-m cand))
-                ((and (fx= c0 99) (equal opstr "call.rt"))
+                ((and (or (fx= c0 99) (fx= c0 118)) (or (equal opstr "call.rt") (equal opstr "v.movemask")))
                  (xa-air-opt-kb-step-l ins opstr blocks valtbl av-m fold-m slen-m spec-m cand))
                 (t nil))))
       (if (null r)

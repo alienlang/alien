@@ -529,10 +529,14 @@
     t
     (let* ((mlow (at (car ms) 0))
            (mbase (xae-base-name mlow))
-           (v (get-or (xae-genv-bindings genv) (sym mlow) xae-unbound-sentinel))
-           (bv (get-or (xae-genv-bindings genv) (sym mbase) xae-unbound-sentinel)))
+           (msym (sym mlow))
+           (bsym (sym mbase))
+           (v (get-or (xae-genv-bindings genv) msym xae-unbound-sentinel))
+           (bv (get-or (xae-genv-bindings genv) bsym xae-unbound-sentinel)))
       (cond
         ((or (xae-mac-reserved-p mbase)
+             (xae-lazy-bi-p bsym)
+             (xae-lazy-bi-p msym)
              (and (functionp bv) (not (eq bv xae-unbound-sentinel)) (eq (at (funcall bv) 0) 'xae-builtin))
              (and (functionp v) (not (eq v xae-unbound-sentinel)) (eq (at (funcall v) 0) 'xae-builtin)))
          (xae-raise (cat "Trait error: method " mlow " of trait " tname
