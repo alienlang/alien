@@ -11,13 +11,20 @@
 (def- has-sub-p ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
 
-;; Run a command via `sys-exec` and return `(list rc stdout stderr combined)`.
-(def- run-cmd ((cmd (list str))) -> (list any) (!exec)
-  (let* ((ex (sys-exec cmd ""))
+;; Run a command via `timeout` and return `(list rc stdout stderr combined)` with explicit timeout tag on rc 124/137.
+(def- run-cmd-timeout ((secs i64) (cmd (list str))) -> (list any) (!exec)
+  (let* ((ex (sys-exec (append (list "timeout" "--kill-after=5" (str secs)) cmd) ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
-         (err (nth 2 ex)))
+         (err0 (nth 2 ex))
+         (err (if (or (fx= rc 124) (fx= rc 137))
+                (cat err0 " [timeout after " (str secs) "s]")
+                err0)))
     (list rc out err (cat out err))))
+
+;; Run a command with a 60s timeout guard and return `(list rc stdout stderr combined)`.
+(def- run-cmd ((cmd (list str))) -> (list any) (!exec)
+  (run-cmd-timeout 60 cmd))
 
 ;; Compile `src` to `out-bin` with `build/alien` + extra CLI flags, returning `(list rc out err combined)`.
 (def- compile-src ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!fs !exec)
@@ -25,7 +32,7 @@
          (bin-p (cat dir "/" tag ".bin"))
          (_w (write-file src-p src))
          (cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra)))
-    (run-cmd cmd)))
+    (run-cmd-timeout 60 cmd)))
 
 ;; Record a pass/fail assertion, printing `[PASS]` or `[FAIL]` and returning updated failure count.
 (def- check ((name str) (ok bool) (detail str) (fails i64)) -> i64 !io
@@ -33,10 +40,10 @@
     (progn (print (cat "[PASS] " name)) fails)
     (progn (print (cat "[FAIL] " name ": " detail)) (fx+ fails 1))))
 
-;; Run `build/alien-compiler --call <fn> --args <args-s>` and return `(list rc out err comb)`.
+;; Run `build/alien-compiler --call <fn> --args <args-s>` under a 30s timeout and return `(list rc out err comb)`.
 (def- comp-call ((fn str) (args-s str) (dd (list str))) -> (list any) (!exec)
   (let ((base (list "build/alien-compiler" "--call" fn "--args" args-s)))
-    (run-cmd (if (null dd) base (append base (cons "--" dd))))))
+    (run-cmd-timeout 30 (if (null dd) base (append base (cons "--" dd))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Zero-Cost --no-otel -O1 and -O2 Exact 0-Byte / 0-Insn / 0-Symbol Parity
@@ -695,13 +702,13 @@
 ;; 10. Audit Regressions: AIR Verifier (`tailcall.rt` op-rt, `h.catch-ret`)
 ;; ---------------------------------------------------------------------------
 
-;; Compile and run an Alien program under `dir/tag.bin`, returning `run-cmd` output (or compile error).
+;; Compile and run an Alien program under `dir/tag.bin` with per-call timeouts, returning output (or compile error).
 (def- compile-and-run ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!fs !exec)
   (let* ((src-p (cat dir "/" tag ".aln"))
          (bin-p (cat dir "/" tag ".bin"))
          (_w (write-file src-p src))
-         (rc (run-cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra))))
-    (if (fx= (nth 0 rc) 0) (run-cmd (list bin-p "--call" "main")) rc)))
+         (rc (run-cmd-timeout 60 (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra))))
+    (if (fx= (nth 0 rc) 0) (run-cmd-timeout 30 (list bin-p "--call" "main")) rc)))
 
 ;; Verify AIR verifier rejects `tailcall.rt` on `rt_otel_*_op` and `h.catch-ret` with unclosed OTel scope above checkpoint,
 ;; and verify AIR-L `eq-imm` jump threading normalizes 64-bit immediates modulo 2^64 (`-1 == 18446744073709551615`) and honors `'no-eq`.
@@ -902,6 +909,1466 @@
         (fx= (nth 0 r-vf) 0)
         (nth 3 r-vf)))))
 
+;; ---------------------------------------------------------------------------
+;; 13a. Frontend Regressions: HOF Purity, otel-enabled-p, Uniqueness & extern-c Shadowing
+;; ---------------------------------------------------------------------------
+
+;; Verify HOF metadata purity (funcall/apply/pfold 2nd cb/lexical shadow/defvar cb/nested HOF),
+;; bare otel-enabled-p first-class rejection, erased attr skip, and let/def/extern-c otel-with-sync-op shadowing.
+(def- test-hof-and-shadow-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((hl-bad "(def main () (otel-kv-i64-hl \"k\"))\n")
+         (hof-fc
+           (cat "(def main () -> i64 (!trace !io !dyn)\n"
+                "  (let ((bad (lambda (x y) (print \"BOOM\") \"bad\")))\n"
+                "    (with-span (str (map-fold funcall bad (map \"a\" 1))) nil 42)))\n"))
+         (hof-ap
+           (cat "(def main () -> i64 (!trace !io !dyn)\n"
+                "  (let ((bad (lambda (x y) (print \"BOOM\") \"bad\")))\n"
+                "    (with-span (str (map-fold apply bad (map \"a\" 1))) nil 42)))\n"))
+         (hof-pm "(def main () -> i64 !trace (with-span (str (at (pmap-vec funcall (vec (lambda () 1))) 0)) nil 42))\n")
+         (hof-bnd
+           (cat "(def run-cb ((cb (fn (str str i64) str !io))) -> i64 (!trace !io)\n"
+                "  (with-span (map-fold cb \"s\" (map \"a\" 1)) nil 42))\n"
+                "(def main () -> i64 (!trace !io) (run-cb (lambda ((a str) (k str) (v i64)) -> str (print k) a)))\n"))
+         (hof-lcat
+           (cat "(def main () -> i64 (!trace !io !dyn)\n"
+                "  (let ((cat (lambda ((a str) (k str) (v i64)) -> str (print k) a)))\n"
+                "    (with-span (map-fold cat \"s\" (map \"a\" 1)) nil 42)))\n"))
+         (hof-pf2
+           (cat "(def main () -> i64 (!trace !dyn)\n"
+                "  (let ((comb (lambda ((a i64) (b i64)) -> i64 (fx+ a b))))\n"
+                "    (with-span (str (pfold (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) comb 0 (vec 1 2))) nil 42)))\n"))
+         (hof-kw
+           "(def main () -> i64 !trace (with-span (str (map-fold :bad \"s\" (map \"a\" 1))) nil 42))\n")
+         (hof-nested "(def main () -> i64 !trace (with-span (str (at (pmap-vec map-fold (vec 1)) 0)) nil 42))\n")
+         (sym-fc "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-array \"a\" (list funcall))) 42))\n")
+         (sym-ap "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-array \"a\" (list apply))) 42))\n")
+         (hof-ok
+           (cat "(def step-ok ((acc str) (k str) (v i64)) -> str (cat acc k))\n"
+                "(def main () -> i64 !trace\n"
+                "  (with-span (map-fold step-ok \"s\" (map \"a\" 1))\n"
+                "    (list (otel-kv-str \"v\" (at (pmap-vec str (vec 1)) 0))\n"
+                "          (otel-kv-str \"l\" (map-fold (lambda ((a str) (k str) (v i64)) -> str (cat a k)) \"s\" (map \"a\" 1)))) 42))\n"))
+         (en-meta "(def main () -> i64 !trace (with-span (if (otel-enabled-p) \"on\" \"off\") nil 42))\n")
+         (en-val "(def main () -> i64 !trace (with-span (str (map-fold otel-enabled-p \"s\" (map \"a\" 1))) nil 42))\n")
+         (era-skip "(def main () -> i64 !trace (with-span (str (/ 1 0)) (list (otel-kv-i64 \"d\" (/ 1 0))) 42))\n")
+         (def-sync
+           (cat "(def id1 ((x i64)) -> i64 x)\n"
+                "(def otel-with-sync-op ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                "(def main () -> i64 (otel-with-sync-op (id1 10) 32))\n"))
+         (uq-let
+           (cat "(def main () -> i64 (!dyn)\n"
+                "  (let ((otel-with-sync-op (lambda ((a i64) (b i64)) -> i64 (fx+ a b)))\n"
+                "        ((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (vec-len v) (fx+ (vec-len v) (vec-len v)))))\n"))
+         (uq-def
+           (cat "(def otel-with-sync-op ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+                "(def main () -> i64\n"
+                "  (let (((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (vec-len v) (fx+ (vec-len v) (vec-len v)))))\n"))
+         (uq-let-bad
+           (cat "(def consume2 ((x (!vec i64)) (y (!vec i64))) -> i64 (fx+ (vec-len x) (vec-len y)))\n"
+                "(def main () -> i64 (!dyn)\n"
+                "  (let ((otel-with-sync-op (lambda ((a i64) (b i64)) -> i64 (fx+ a b)))\n"
+                "        ((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (consume2 v v) 0)))\n"))
+         (ext-cap-p (cat dir "/rt_ext_cap.aln"))
+         (ext-uq-p (cat dir "/rt_ext_uq.aln"))
+         (_we1 (write-file ext-cap-p
+                 (cat "(extern-c otel-with-sync-op \"c_sync_op\" ((a i64) (b i64)) -> i64)\n"
+                      "(def id1 ((x i64)) -> i64 x)\n"
+                      "(def main () -> i64 (!trace !io) (otel-with-sync-op (id1 1) 2))\n")))
+         (_we2 (write-file ext-uq-p
+                 (cat "(extern-c otel-with-sync-op \"c_sync_op\" ((a i64) (b i64)) -> i64)\n"
+                      "(def main () -> i64 !ffi\n"
+                      "  (let (((v (!vec i64)) (vec 1 2 3)))\n"
+                      "    (otel-with-sync-op (vec-len v) (fx+ (vec-len v) (vec-len v)))))\n")))
+         (r-hl-bad (compile-src dir "rt_hl_bad" hl-bad '("--no-typecheck")))
+         (r-hof-fc (compile-src dir "rt_hof_fc" hof-fc '("--no-typecheck")))
+         (r-hof-ap (compile-src dir "rt_hof_ap" hof-ap '("--no-typecheck")))
+         (r-hof-pm (compile-src dir "rt_hof_pm" hof-pm '("--no-typecheck")))
+         (r-hof-bd (compile-src dir "rt_hof_bd" hof-bnd '("--no-typecheck")))
+         (r-hof-lc (compile-src dir "rt_hof_lc" hof-lcat '("--no-typecheck")))
+         (r-hof-p2 (compile-src dir "rt_hof_p2" hof-pf2 '("--no-typecheck")))
+         (r-hof-kw (compile-src dir "rt_hof_kw" hof-kw '("--no-typecheck")))
+         (r-hof-ns (compile-src dir "rt_hof_ns" hof-nested '("--no-typecheck")))
+         (r-sym-fc (compile-src dir "rt_sym_fc" sym-fc '("--no-typecheck")))
+         (r-sym-ap (compile-src dir "rt_sym_ap" sym-ap '("--no-typecheck")))
+         (r-hof-ok (compile-and-run dir "rt_hof_ok" hof-ok '()))
+         (r-enm (compile-and-run dir "rt_enm" en-meta '()))
+         (r-env (compile-src dir "rt_env" en-val '()))
+         (r-esk (compile-and-run dir "rt_esk" era-skip '()))
+         (r-dsync (compile-and-run dir "rt_dsync" def-sync '("--caps" "none")))
+         (r-uqlet (compile-and-run dir "rt_uqlet" uq-let '()))
+         (r-uqdef (compile-and-run dir "rt_uqdef" uq-def '()))
+         (r-uqbad (compile-src dir "rt_uqbad" uq-let-bad '()))
+         (r-ecap (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" ext-cap-p "--out-obj" (cat dir "/rt_ext_cap.o"))))
+         (r-euq (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" ext-uq-p "--out-obj" (cat dir "/rt_ext_uq.o")))))
+    (->> fails
+      (check "rt-standalone-otel-kv-i64-hl-arity-rejected"
+        (and (not (fx= (nth 0 r-hl-bad) 0)) (has-sub-p (nth 3 r-hl-bad) "wrong arity")) (nth 3 r-hl-bad))
+      (check "rt-hof-map-fold-funcall-rejected"
+        (and (not (fx= (nth 0 r-hof-fc) 0)) (has-sub-p (nth 3 r-hof-fc) "metadata purity")) (nth 3 r-hof-fc))
+      (check "rt-hof-map-fold-apply-rejected"
+        (and (not (fx= (nth 0 r-hof-ap) 0)) (has-sub-p (nth 3 r-hof-ap) "metadata purity")) (nth 3 r-hof-ap))
+      (check "rt-hof-pmap-vec-funcall-rejected"
+        (and (not (fx= (nth 0 r-hof-pm) 0)) (has-sub-p (nth 3 r-hof-pm) "metadata purity")) (nth 3 r-hof-pm))
+      (check "rt-hof-lexical-cb-var-rejected"
+        (and (not (fx= (nth 0 r-hof-bd) 0)) (has-sub-p (nth 3 r-hof-bd) "metadata purity")) (nth 3 r-hof-bd))
+      (check "rt-hof-lexical-shadow-cat-cb-rejected"
+        (and (not (fx= (nth 0 r-hof-lc) 0)) (has-sub-p (nth 3 r-hof-lc) "metadata purity")) (nth 3 r-hof-lc))
+      (check "rt-hof-pfold-second-cb-rejected"
+        (and (not (fx= (nth 0 r-hof-p2) 0)) (has-sub-p (nth 3 r-hof-p2) "metadata purity")) (nth 3 r-hof-p2))
+      (check "rt-hof-non-fn-sym-cb-rejected"
+        (and (not (fx= (nth 0 r-hof-kw) 0)) (has-sub-p (nth 3 r-hof-kw) "metadata purity")) (nth 3 r-hof-kw))
+      (check "rt-hof-nested-hof-symbol-rejected"
+        (and (not (fx= (nth 0 r-hof-ns) 0)) (has-sub-p (nth 3 r-hof-ns) "metadata purity")) (nth 3 r-hof-ns))
+      (check "rt-non-call-funcall-symbol-in-meta-rejected"
+        (and (not (fx= (nth 0 r-sym-fc) 0)) (has-sub-p (nth 3 r-sym-fc) "metadata purity")) (nth 3 r-sym-fc))
+      (check "rt-non-call-apply-symbol-in-meta-rejected"
+        (and (not (fx= (nth 0 r-sym-ap) 0)) (has-sub-p (nth 3 r-sym-ap) "metadata purity")) (nth 3 r-sym-ap))
+      (check "rt-hof-pure-fn-and-pure-builtin-ok"
+        (and (fx= (nth 0 r-hof-ok) 0) (has-sub-p (nth 1 r-hof-ok) "42")) (nth 3 r-hof-ok))
+      (check "rt-pure-otel-enabled-p-in-metadata-ok"
+        (and (fx= (nth 0 r-enm) 0) (has-sub-p (nth 1 r-enm) "42")) (nth 3 r-enm))
+      (check "rt-bare-otel-enabled-p-first-class-rejected"
+        (not (fx= (nth 0 r-env) 0)) (nth 3 r-env))
+      (check "rt-erased-with-span-skips-attrs-at-runtime"
+        (and (fx= (nth 0 r-esk) 0) (has-sub-p (nth 1 r-esk) "42")) (nth 3 r-esk))
+      (check "rt-def-shadowed-otel-with-sync-op-caps-none"
+        (and (fx= (nth 0 r-dsync) 0) (has-sub-p (nth 1 r-dsync) "42")) (nth 3 r-dsync))
+      (check "rt-let-shadowed-sync-op-borrow-preserved"
+        (and (fx= (nth 0 r-uqlet) 0) (has-sub-p (nth 1 r-uqlet) "9")) (nth 3 r-uqlet))
+      (check "rt-def-shadowed-sync-op-borrow-preserved"
+        (and (fx= (nth 0 r-uqdef) 0) (has-sub-p (nth 1 r-uqdef) "9")) (nth 3 r-uqdef))
+      (check "rt-let-shadowed-sync-op-uniqueness-enforced"
+        (and (not (fx= (nth 0 r-uqbad) 0)) (has-sub-p (nth 3 r-uqbad) "Uniqueness error")) (nth 3 r-uqbad))
+      (check "rt-extern-c-sync-op-requires-ffi-not-trace-io"
+        (and (not (fx= (nth 0 r-ecap) 0)) (has-sub-p (nth 3 r-ecap) "Capability error")) (nth 3 r-ecap))
+      (check "rt-extern-c-sync-op-borrow-preserved"
+        (fx= (nth 0 r-euq) 0) (nth 3 r-euq)))))
+
+;; ---------------------------------------------------------------------------
+;; 13b. Frontend Regressions: Top-Level Capability Charging & Lexical/Module Shadowing
+;; ---------------------------------------------------------------------------
+
+;; Pin every branch of `xa-otel-top-cap-mask-loop`: quote, let/let* RHS vs body, bind RHS vs body,
+;; lambda body, cond, case datum vs scrutinee, shadowed/unshadowed sync-op, call args, non-sym heads, and module def.
+(def- test-toplevel-cap-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((dtr "(def- dead-tr () -> i64 !trace (trace-event \"d\" nil) 1)\n")
+         (top-let (cat dtr "(def main () -> i64 42)\n(let ((with-span (lambda (a b c) c))) (with-span \"s\" nil 42))\n"))
+         (top-lrhs "(def main () -> i64 42)\n(let ((with-span (with-span \"s\" nil 1))) with-span)\n")
+         (top-ls (cat dtr "(def main () -> i64 42)\n(let* ((with-span (lambda (a b c) c))) (with-span \"s\" nil 42))\n"))
+         (top-bind (cat dtr "(def main () -> i64 42)\n(bind (with-span) (values (lambda (a b c) c)) (with-span \"s\" nil 42))\n"))
+         (top-brhs "(def main () -> i64 42)\n(bind (with-span) (values (with-span \"s\" nil 1)) with-span)\n")
+         (top-lam (cat dtr "(def main () -> i64 42)\n((lambda (with-span) (with-span \"s\" nil 42)) (lambda (a b c) c))\n"))
+         (top-cond "(def main () -> i64 42)\n(cond ((with-span \"s\" nil t) 1) (t 2))\n")
+         (top-case
+           (cat dtr "(def main () -> i64 42)\n"
+                "(case 1 ((otel-after-fork) 1) (else 42))\n"))
+         (top-cscr "(def main () -> i64 42)\n(case (with-span \"s\" nil 1) ((1) 1) (else 42))\n")
+         (top-quot
+           (cat dtr "(def main () -> i64 42)\n"
+                "'(with-span \"s\" nil 1)\n"))
+         (top-def
+           (cat dtr "(def with-span ((a str) (b i64) (c i64)) -> i64 c)\n"
+                "(def main () -> i64 42)\n"
+                "(with-span \"s\" 0 42)\n"))
+         (top-ssyn
+           (cat dtr "(def id1 ((x i64)) -> i64 x)\n"
+                "(def main () -> i64 42)\n"
+                "(let ((otel-with-sync-op (lambda (a b) b))) (otel-with-sync-op (id1 1) 42))\n"))
+         (top-carg
+           (cat dtr "(def id1 ((x i64)) -> i64 x)\n"
+                "(def main () -> i64 42)\n"
+                "(let ((with-span (lambda (a b c) c))) (id1 (with-span \"s\" nil 42)))\n"))
+         (top-nsym
+           (cat dtr "(def main () -> i64 42)\n"
+                "(let ((with-span (lambda (a b c) c))) ((lambda (x) x) (with-span \"s\" nil 42)))\n"))
+         (top-unsh "(def main () -> i64 42)\n(with-span \"s\" nil 42)\n")
+         (top-sync "(def main () -> i64 42)\n(otel-with-sync-op (tok nil) 42)\n")
+         (top-sini "(def main () -> i64 42)\n(otel-with-sync-op (tok (progn (otel-after-fork) nil)) 42)\n")
+         (top-spch (cat dtr "(def f () -> i64 1)\n(def main () -> i64 42)\n(otel-spawn-child f nil)\n"))
+         (r-tlet (compile-and-run dir "rt_tlet" top-let '("--shake" "--caps" "none")))
+         (r-lrhs (compile-src dir "rt_tlrhs" top-lrhs '("--caps" "none")))
+         (r-tls (compile-and-run dir "rt_tls" top-ls '("--shake" "--caps" "none")))
+         (r-tbind (compile-and-run dir "rt_tbind" top-bind '("--shake" "--caps" "none")))
+         (r-tbrhs (compile-src dir "rt_tbrhs" top-brhs '("--caps" "none")))
+         (r-tlam (compile-and-run dir "rt_tlam" top-lam '("--shake" "--caps" "none")))
+         (r-tcond (compile-src dir "rt_tcond" top-cond '("--caps" "none")))
+         (r-tcase (compile-and-run dir "rt_tcase" top-case '("--shake" "--caps" "none")))
+         (r-tcscr (compile-src dir "rt_tcscr" top-cscr '("--caps" "none")))
+         (r-tquot (compile-and-run dir "rt_tquot" top-quot '("--shake" "--caps" "none")))
+         (r-tdef (compile-and-run dir "rt_tdef" top-def '("--shake" "--caps" "none")))
+         (r-tssyn (compile-and-run dir "rt_tssyn" top-ssyn '("--shake" "--caps" "none")))
+         (r-tcarg (compile-and-run dir "rt_tcarg" top-carg '("--shake" "--caps" "none")))
+         (r-tnsym (compile-and-run dir "rt_tnsym" top-nsym '("--shake" "--caps" "none")))
+         (r-tunsh (compile-src dir "rt_tunsh" top-unsh '("--caps" "none")))
+         (r-tsync (compile-src dir "rt_tsync" top-sync '("--caps" "trace")))
+         (r-tsini (compile-src dir "rt_tsini" top-sini '("--caps" "trace,io")))
+         (r-tspch (compile-src dir "rt_tspch" top-spch '("--shake" "--caps" "actors"))))
+    (->> fails
+      (check "rt-top-level-let-shadowed-with-span-caps-none"
+        (and (fx= (nth 0 r-tlet) 0) (has-sub-p (nth 1 r-tlet) "42")) (nth 3 r-tlet))
+      (check "rt-top-level-let-rhs-unshadowed-rejected"
+        (and (not (fx= (nth 0 r-lrhs) 0)) (has-sub-p (nth 3 r-lrhs) "Capability error")) (nth 3 r-lrhs))
+      (check "rt-top-level-letstar-shadowed-with-span-caps-none"
+        (and (fx= (nth 0 r-tls) 0) (has-sub-p (nth 1 r-tls) "42")) (nth 3 r-tls))
+      (check "rt-top-level-bind-body-shadowed-caps-none"
+        (and (fx= (nth 0 r-tbind) 0) (has-sub-p (nth 1 r-tbind) "42")) (nth 3 r-tbind))
+      (check "rt-top-level-bind-rhs-unshadowed-rejected"
+        (and (not (fx= (nth 0 r-tbrhs) 0)) (has-sub-p (nth 3 r-tbrhs) "Capability error")) (nth 3 r-tbrhs))
+      (check "rt-top-level-lambda-body-shadowed-caps-none"
+        (and (fx= (nth 0 r-tlam) 0) (has-sub-p (nth 1 r-tlam) "42")) (nth 3 r-tlam))
+      (check "rt-top-level-cond-unshadowed-rejected"
+        (and (not (fx= (nth 0 r-tcond) 0)) (has-sub-p (nth 3 r-tcond) "Capability error")) (nth 3 r-tcond))
+      (check "rt-top-level-case-datum-otel-name-caps-none"
+        (and (fx= (nth 0 r-tcase) 0) (has-sub-p (nth 1 r-tcase) "42")) (nth 3 r-tcase))
+      (check "rt-top-level-case-scrutinee-unshadowed-rejected"
+        (and (not (fx= (nth 0 r-tcscr) 0)) (has-sub-p (nth 3 r-tcscr) "Capability error")) (nth 3 r-tcscr))
+      (check "rt-top-level-quote-otel-form-caps-none"
+        (and (fx= (nth 0 r-tquot) 0) (has-sub-p (nth 1 r-tquot) "42")) (nth 3 r-tquot))
+      (check "rt-top-level-def-shadowed-with-span-caps-none"
+        (and (fx= (nth 0 r-tdef) 0) (has-sub-p (nth 1 r-tdef) "42")) (nth 3 r-tdef))
+      (check "rt-top-level-let-shadowed-sync-op-caps-none"
+        (and (fx= (nth 0 r-tssyn) 0) (has-sub-p (nth 1 r-tssyn) "42")) (nth 3 r-tssyn))
+      (check "rt-top-level-call-arg-shadow-preserved"
+        (and (fx= (nth 0 r-tcarg) 0) (has-sub-p (nth 1 r-tcarg) "42")) (nth 3 r-tcarg))
+      (check "rt-top-level-non-sym-head-shadow-preserved"
+        (and (fx= (nth 0 r-tnsym) 0) (has-sub-p (nth 1 r-tnsym) "42")) (nth 3 r-tnsym))
+      (check "rt-top-level-unshadowed-with-span-rejected-caps-none"
+        (and (not (fx= (nth 0 r-tunsh) 0)) (has-sub-p (nth 3 r-tunsh) "Capability error")) (nth 3 r-tunsh))
+      (check "rt-top-level-unshadowed-sync-op-rejected-caps-trace"
+        (and (not (fx= (nth 0 r-tsync) 0)) (has-sub-p (nth 3 r-tsync) "Capability error")) (nth 3 r-tsync))
+      (check "rt-top-level-sync-op-init-exec-rejected-caps-trace-io"
+        (and (not (fx= (nth 0 r-tsini) 0)) (has-sub-p (nth 3 r-tsini) "Capability error")) (nth 3 r-tsini))
+      (check "rt-top-level-otel-spawn-child-rejected-caps-actors"
+        (and (not (fx= (nth 0 r-tspch) 0)) (has-sub-p (nth 3 r-tspch) "Capability error")) (nth 3 r-tspch)))))
+
+;; ---------------------------------------------------------------------------
+;; 13c. AIR Verifier Regressions: LIFO, Visit-Order-Independent Alias Maps, Unreachable & Parallel Swap
+;; ---------------------------------------------------------------------------
+
+;; Verify AIR verifier LIFO catch.exit, alias-set intersection, edge-arg advancing, commit re-queue in both orders,
+;; non-first alias commit/sync-op, duplicate receiver params, kind/depth mismatches, unreachable scopes, and parallel swap.
+(def- test-air-alias-and-lifo-regressions ((fails i64)) -> i64 (!io !exec)
+  (let* ((hdr "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io try))")
+         (neg-cexit
+           (cat hdr " (block b0 ((c b1) (x i64)) (h.catch.enter (blk h)) (= (tok i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (h.catch.exit) (call.rt (sym rt_otel_span_end) tok) (ret x))"
+                    " (block h ((e val)) (attrs handler) (ret x))))"))
+         (pos-dom-ab
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b1) (b2)))"
+                    " (block b1 () (jump (merge t0))) (block b2 () (jump (merge x)))"
+                    " (block merge ((p i64)) (call.rt (sym rt_otel_span_end) t0) (ret p))))"))
+         (pos-dom-ba
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b2) (b1)))"
+                    " (block b1 () (jump (merge t0))) (block b2 () (jump (merge x)))"
+                    " (block merge ((p i64)) (call.rt (sym rt_otel_span_end) t0) (ret p))))"))
+         (neg-dom-p
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b2) (b1)))"
+                    " (block b1 () (jump (merge t0))) (block b2 () (jump (merge x)))"
+                    " (block merge ((p i64)) (call.rt (sym rt_otel_span_end) p) (ret p))))"))
+         (pos-single-t0
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0)))"
+                    " (block b1 ((p i64)) (call.rt (sym rt_otel_span_end) t0) (ret p))))"))
+         (pos-single-p
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0)))"
+                    " (block b1 ((p i64)) (call.rt (sym rt_otel_span_end) p) (ret p))))"))
+         (pos-dup-recv-p
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0 t0)))"
+                    " (block b1 ((p i64) (q i64)) (call.rt (sym rt_otel_span_end) p) (ret q))))"))
+         (pos-dup-recv-q
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0 t0)))"
+                    " (block b1 ((p i64) (q i64)) (call.rt (sym rt_otel_span_end) q) (ret p))))"))
+         (neg-arg-adv
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0 x)))"
+                    " (block b1 ((p i64) (q i64)) (call.rt (sym rt_otel_span_end) q) (ret p))))"))
+         (neg-cm-ab
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b1) (b2)))"
+                    " (block b1 () (call.rt (sym rt_otel_span_commit) t0) (jump (m)))"
+                    " (block b2 () (jump (m)))"
+                    " (block m () (call.rt (sym rt_otel_span_commit) t0) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (neg-cm-ba
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b2) (b1)))"
+                    " (block b1 () (call.rt (sym rt_otel_span_commit) t0) (jump (m)))"
+                    " (block b2 () (jump (m)))"
+                    " (block m () (call.rt (sym rt_otel_span_commit) t0) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (neg-kind-m
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (m t1)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_ctx_enter))) (jump (m t2)))"
+                    " (block m ((p i64)) (unreachable))))"))
+         (pos-cm-alias
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0)))"
+                    " (block b1 ((p i64)) (call.rt (sym rt_otel_span_commit) p) (call.rt (sym rt_otel_span_end) p) (ret p))))"))
+         (pos-sync-alias
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (s0 i64) (call.rt (sym rt_otel_sync_op_enter))) (jump (b1 s0)))"
+                    " (block b1 ((p i64)) (call.rt (sym rt_otel_ring_drain_op) p) (call.rt (sym rt_otel_sync_op_exit) p) (ret p))))"))
+         (neg-dep-ab
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (m)))"
+                    " (block b2 () (jump (m))) (block m () (ret x))))"))
+         (neg-dep-ba
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b2) (b1)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (m)))"
+                    " (block b2 () (jump (m))) (block m () (ret x))))"))
+         (neg-unreach
+           (cat hdr " (block b0 ((c b1) (x i64)) (ret x))"
+                    " (block dead () (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (ret x))))"))
+         (neg-loop-redef
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (lp t0)))"
+                    " (block lp ((p i64)) (br c (lp x) (done)))"
+                    " (block done () (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         (neg-merge-non-dom
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (merge t1)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (merge t2)))"
+                    " (block merge ((p i64)) (call.rt (sym rt_otel_span_end) t1) (ret p))))"))
+         (neg-merge-empty-inter
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (merge)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (merge)))"
+                    " (block merge () (unreachable))))"))
+         (neg-merge-backedge-drop
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (br c (lp t1) (b2)))"
+                    " (block b2 () (call.rt (sym rt_otel_span_end) t1) (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (lp t2)))"
+                    " (block lp ((p i64)) (br c (lp x) (done))) (block done () (unreachable))))"))
+         (pos-par-swap
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0 x)))"
+                    " (block b1 ((p i64) (q i64)) (jump (b2 q p)))"
+                    " (block b2 ((a i64) (b i64)) (call.rt (sym rt_otel_span_end) b) (ret a))))"))
+         (neg-stale-rmap
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (lp t0)))"
+                    " (block lp ((p i64)) (br c (lp x) (b2 p)))"
+                    " (block b2 ((q i64)) (call.rt (sym rt_otel_span_end) q) (ret q))))"))
+         (neg-edge-empty
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (lp t1)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (lp t2)))"
+                    " (block lp ((p i64)) (br c (lp x) (done)))"
+                    " (block done () (unreachable))))"))
+         (neg-par-seq-bug
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd x t0)))"
+                    " (block hd ((p i64) (q i64)) (br c (hd t0 p) (ex)))"
+                    " (block ex () (call.rt (sym rt_otel_span_end) q) (ret x))))"))
+         (neg-cm-wrong-tok
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (call.rt (sym rt_otel_span_commit) x) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (neg-sop-wrong-tok
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (s0 i64) (call.rt (sym rt_otel_sync_op_enter)))"
+                    " (call.rt (sym rt_otel_ring_drain_op) x) (call.rt (sym rt_otel_sync_op_exit) s0) (ret x))))"))
+         (neg-tailcall-open
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (tailcall (sym f) c x))))")))
+    (->> fails
+      (check-air-case "rt-air-non-lifo-h-catch-exit-rejected" neg-cexit nil "h.catch.exit with unclosed")
+      (check-air-case "rt-air-dom-token-bparam-order-ab-ok" pos-dom-ab t "")
+      (check-air-case "rt-air-dom-token-bparam-order-ba-ok" pos-dom-ba t "")
+      (check-air-case "rt-air-dom-token-wrong-bparam-rejected" neg-dom-p nil "does not match")
+      (check-air-case "rt-air-single-pred-dom-t0-ok" pos-single-t0 t "")
+      (check-air-case "rt-air-single-pred-bparam-p-ok" pos-single-p t "")
+      (check-air-case "rt-air-dup-receiver-params-first-ok" pos-dup-recv-p t "")
+      (check-air-case "rt-air-dup-receiver-params-second-ok" pos-dup-recv-q t "")
+      (check-air-case "rt-air-edge-arg-list-advanced-second-param-rejected" neg-arg-adv nil "does not match")
+      (check-air-case "rt-air-commit-flip-requeue-order-ab-rejected" neg-cm-ab nil "double-commit")
+      (check-air-case "rt-air-commit-flip-requeue-order-ba-rejected" neg-cm-ba nil "double-commit")
+      (check-air-case "rt-air-kind-mismatch-at-merge-rejected" neg-kind-m nil "kind mismatch")
+      (check-air-case "rt-air-commit-through-non-first-alias-ok" pos-cm-alias t "")
+      (check-air-case "rt-air-sync-op-through-non-first-alias-ok" pos-sync-alias t "")
+      (check-air-case "rt-air-depth-mismatch-order-ab-rejected" neg-dep-ab nil "depth mismatch")
+      (check-air-case "rt-air-depth-mismatch-order-ba-rejected" neg-dep-ba nil "depth mismatch")
+      (check-air-case "rt-air-unreach-block-unclosed-scope-rejected" neg-unreach nil "non-empty OTel scope")
+      (check-air-case "rt-air-loop-rebound-bparam-rejected" neg-loop-redef nil "does not match")
+      (check-air-case "rt-air-merge-non-dom-t1-rejected" neg-merge-non-dom nil "does not match")
+      (check-air-case "rt-air-merge-empty-inter-rejected" neg-merge-empty-inter nil "identity mismatch")
+      (check-air-case "rt-air-merge-backedge-drop-rejected" neg-merge-backedge-drop nil "identity mismatch")
+      (check-air-case "rt-air-parallel-param-swap-ok" pos-par-swap t "")
+      (check-air-case "rt-air-stale-rmap-alias-rejected" neg-stale-rmap nil "does not match")
+      (check-air-case "rt-air-edge-empty-alias-set-rejected" neg-edge-empty nil "identity mismatch")
+      (check-air-case "rt-air-parallel-loop-shift-rejected" neg-par-seq-bug nil "does not match")
+      (check-air-case "rt-air-commit-wrong-token-rejected" neg-cm-wrong-tok nil "does not match")
+      (check-air-case "rt-air-sync-op-wrong-token-rejected" neg-sop-wrong-tok nil "SYNC_OP")
+      (check-air-case "rt-air-tailcall-open-scope-rejected" neg-tailcall-open nil "non-empty OTel scope"))))
+
+;; ---------------------------------------------------------------------------
+;; 13d. AIR Verifier Scaling Regressions (Chain, Rotation, Diamond & Same-Target)
+;; ---------------------------------------------------------------------------
+
+;; Build `n` chain blocks `(block b<i> ((p<i> i64)) (jump (b<i+1> p<i>)))` in reversed chunk list `acc` in O(N).
+(def- gen-air-chain-loop ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((si (str i))
+           (s1 (str (fx+ i 1))))
+      (gen-air-chain-loop (fx+ i 1) n
+        (cons (cat " (block b" si " ((p" si " i64)) (jump (b" s1 " p" si ")))") acc)))))
+
+;; Build `k` header param declarations/args in reversed chunk list `acc` (`mode`: 0=t0-args, 1=params, 2=rot-args).
+(def- gen-air-rot-params ((j i64) (k i64) (mode i64) (acc (list str))) -> (list str)
+  (if (fx>= j k)
+    acc
+    (let ((chunk
+            (cond
+              ((fx= mode 0) " t0")
+              ((fx= mode 1) (cat " (p" (str j) " i64)"))
+              (t (if (fx= j 0) " x" (cat " p" (str (fx- j 1))))))))
+      (gen-air-rot-params (fx+ j 1) k mode (cons chunk acc)))))
+
+;; Build `m - 1` body blocks `(block body<i> () (jump (body<i+1>)))` in reversed chunk list `acc`.
+(def- gen-air-rot-bodies ((i i64) (m i64) (acc (list str))) -> (list str)
+  (if (fx>= i (fx- m 1))
+    acc
+    (gen-air-rot-bodies (fx+ i 1) m
+      (cons (cat " (block body" (str i) " () (jump (body" (str (fx+ i 1)) ")))") acc))))
+
+;; Build `n` diamond stages passing a token through join params (shared or distinct arm params when `distinct-p` is t).
+(def- gen-air-diamond-loop ((i i64) (n i64) (distinct-p bool) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((si (str i))
+           (s1 (str (fx+ i 1)))
+           (last-p (fx= (fx+ i 1) n))
+           (arms (if distinct-p
+                   (cat " (block l" si " ((lp" si " i64)) (jump (j" si " lp" si ")))"
+                        " (block r" si " ((rp" si " i64)) (jump (j" si " rp" si ")))")
+                   (cat " (block l" si " () (jump (j" si " t" si ")))"
+                        " (block r" si " () (jump (j" si " t" si ")))")))
+           (jn
+             (cond
+               (last-p
+                (cat " (block j" si " ((t" s1 " i64)) (call.rt (sym rt_otel_span_end) t" s1 ") (ret x))))"))
+               (distinct-p
+                (cat " (block j" si " ((t" s1 " i64)) (br c (l" s1 " t" s1 ") (r" s1 " t" s1 ")))"))
+               (t
+                (cat " (block j" si " ((t" s1 " i64)) (br c (l" s1 ") (r" s1 ")))")))))
+      (gen-air-diamond-loop (fx+ i 1) n distinct-p (cons jn (cons arms acc))))))
+
+;; Build an `n`-diamond token-param chain AIR module.
+(def- gen-air-diamond-mod ((n i64) (distinct-p bool)) -> str
+  (let* ((b0 (if distinct-p
+               "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (l0 t0) (r0 t0)))"
+               "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (l0) (r0)))")))
+    (bytes-concat (reverse (gen-air-diamond-loop 0 n distinct-p (list b0))))))
+
+;; Build `toks` enters (`mode=0`), params (`mode=1`), args (`mode=2`), or exits (`mode=3`) for block `i`.
+(def- gen-air-st-toks ((i i64) (j i64) (toks i64) (mode i64) (acc (list str))) -> (list str)
+  (if (fx>= j toks)
+    acc
+    (let* ((si (str i))
+           (sj (str (if (fx= mode 3) (fx- (fx- toks 1) j) j)))
+           (chunk
+             (cond
+               ((fx= mode 0) (cat " (= (t0_" sj " i64) (call.rt (sym rt_otel_span_enter)))"))
+               ((fx= mode 1) (cat " (t" si "_" sj " i64)"))
+               ((fx= mode 2) (cat " t" si "_" sj))
+               (t (cat " (call.rt (sym rt_otel_span_end) t" si "_" sj ")")))))
+      (gen-air-st-toks i (fx+ j 1) toks mode (cons chunk acc)))))
+
+;; Build `blks` blocks of a same-target `br` chain carrying `toks` token params per block.
+(def- gen-air-same-target-loop ((i i64) (blks i64) (toks i64) (acc (list str))) -> (list str)
+  (if (fx>= i blks)
+    (let* ((a1 (gen-air-st-toks blks 0 toks 1 (cons (cat " (block b" (str blks) " (") acc)))
+           (a2 (gen-air-st-toks blks 0 toks 3 (cons ")" a1))))
+      (cons " (ret x))))" a2))
+    (let* ((s1 (str (fx+ i 1)))
+           (a1 (gen-air-st-toks i 0 toks 1 (cons (cat " (block b" (str i) " (") acc)))
+           (a2 (gen-air-st-toks i 0 toks 2 (cons (cat ") (br c (b" s1) a1)))
+           (a3 (gen-air-st-toks i 0 toks 2 (cons (cat ") (b" s1) a2))))
+      (gen-air-same-target-loop (fx+ i 1) blks toks (cons ")))" a3)))))
+
+;; Build a `blks`-block x `toks`-token same-target `br` chain AIR module.
+(def- gen-air-same-target-mod ((blks i64) (toks i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64))"))
+         (a1 (gen-air-st-toks 0 0 toks 0 a0))
+         (a2 (gen-air-st-toks 0 0 toks 2 (cons " (br c (b1" a1)))
+         (a3 (gen-air-st-toks 0 0 toks 2 (cons ") (b1" a2))))
+    (bytes-concat (reverse (gen-air-same-target-loop 1 blks toks (cons ")))" a3))))))
+
+;; Time `xa-air-verify-str` over `path` under a 30s timeout taking minimum wall time (ns) of `reps` runs; returns `(cons ok-p min-ms)`.
+(def- bench-air-file-min-ms ((path str) (reps i64) (want-ok bool) (want-sub str) (best-ns i64) (ok-p bool)) -> (pair bool i64) (!io !exec)
+  (if (fx<= reps 0)
+    (cons ok-p (fx/ best-ns 1000000))
+    (let* ((t0 (sys-time-ns))
+           (r (run-cmd-timeout 30 (list "build/alien-compiler" "--call" "xa-air-verify-str" "--file-arg" path)))
+           (dt (fx- (sys-time-ns) t0))
+           (nb (if (or (fx< best-ns 0) (fx< dt best-ns)) dt best-ns))
+           (vout (nth 1 r))
+           (is-ok (and (fx= (nth 0 r) 0)
+                       (if want-ok
+                         (has-sub-p vout "(t nil)")
+                         (and (has-sub-p vout "(nil ")
+                              (or (fx= (len want-sub) 0) (has-sub-p vout want-sub)))))))
+      (bench-air-file-min-ms path (fx- reps 1) want-ok want-sub nb (and ok-p is-ok)))))
+
+;; Build a rotating-loop AIR module with `p` rotating header params and `b` single-predecessor body blocks.
+(def- gen-air-rot-mod ((p i64) (b i64)) -> str
+  (let* ((rt0
+           (list
+             "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (rt1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 rt0)))
+         (rt2 (cons ") (br c (body0) (exit)))" (gen-air-rot-params 0 p 1 rt1)))
+         (rt3 (cons (cat " (block body" (str (fx- b 1)) " () (jump (hd") (gen-air-rot-bodies 0 b rt2))))
+    (bytes-concat (reverse (cons "))) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x))))" (gen-air-rot-params 0 p 2 rt3))))))
+
+;; Build `p` body-carried param declarations (`mode=0`), forwarding args (`mode=1`), or rotated args (`mode=2`) for block `pfx`.
+(def- gen-air-bcarry-vec ((pfx str) (j i64) (p i64) (mode i64) (acc (list str))) -> (list str)
+  (if (fx>= j p)
+    acc
+    (let ((chunk
+            (cond
+              ((fx= mode 0) (cat " (" pfx (str j) " i64)"))
+              ((fx= mode 1) (cat " " pfx (str j)))
+              (t (if (fx= j 0) " x" (cat " " pfx (str (fx- j 1))))))))
+      (gen-air-bcarry-vec pfx (fx+ j 1) p mode (cons chunk acc)))))
+
+;; Build `b` body blocks each forwarding all `p` params, with the final block rotating back into `hd`.
+(def- gen-air-bcarry-bodies ((i i64) (b i64) (p i64) (acc (list str))) -> (list str)
+  (if (fx>= i b)
+    acc
+    (let* ((pfx (cat "b" (str i) "_"))
+           (a1 (gen-air-bcarry-vec pfx 0 p 0 (cons (cat " (block body" (str i) " (") acc)))
+           (last-p (fx= (fx+ i 1) b))
+           (a2 (if last-p
+                 (gen-air-bcarry-vec pfx 0 p 2 (cons ") (jump (hd" a1))
+                 (gen-air-bcarry-vec pfx 0 p 1 (cons (cat ") (jump (body" (str (fx+ i 1))) a1)))))
+      (gen-air-bcarry-bodies (fx+ i 1) b p (cons ")))" a2)))))
+
+;; Build a body-carried rotating-loop AIR module with `p` params carried across `b` body blocks.
+(def- gen-air-body-rot-mod ((p i64) (b i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons ") (br c (body0" (gen-air-bcarry-vec "h" 0 p 0 a1)))
+         (a3 (cons ") (exit)))" (gen-air-bcarry-vec "h" 0 p 1 a2)))
+         (a4 (gen-air-bcarry-bodies 0 b p a3)))
+    (bytes-concat (reverse (cons " (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x))))" a4)))))
+
+;; Build `n` join-param diamonds inside a `p`-param rotating loop jumping back to `hd`.
+(def- gen-air-diam-rot-loop ((i i64) (n i64) (p i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((si (str i))
+           (prev (if (fx= i 0) "t0" (cat "j" (str (fx- i 1)))))
+           (arms (cat " (block l" si " () (jump (m" si " " prev "))) (block r" si " () (jump (m" si " " prev ")))")))
+      (if (fx< (fx+ i 1) n)
+        (let ((s1 (str (fx+ i 1))))
+          (gen-air-diam-rot-loop (fx+ i 1) n p
+            (cons (cat " (block m" si " ((j" si " i64)) (br c (l" s1 ") (r" s1 ")))") (cons arms acc))))
+        (let ((a1 (gen-air-rot-params 0 p 2 (cons (cat " (block m" si " ((j" si " i64)) (jump (hd") (cons arms acc)))))
+          (cons ")))" a1))))))
+
+;; Build an AIR module with `n` join-param diamonds inside a `p`-param rotating loop.
+(def- gen-air-diam-rot-mod ((p i64) (n i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons ") (br c (d0) (exit))) (block d0 () (br c (l0) (r0)))" (gen-air-rot-params 0 p 1 a1)))
+         (a3 (gen-air-diam-rot-loop 0 n p a2)))
+    (bytes-concat (reverse (cons " (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x))))" a3)))))
+
+;; Verify linear scaling on param chains, diamonds, distinct-arm diamonds (eq-skip), and same-target branches,
+;; plus linear fail-closed work-budget rejection on rotating loops, body-carried loops, and diamonds-in-loop.
+(def- test-air-scaling-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((bmsg "OTel scope verification budget exceeded")
+         (ch0
+           (list
+             "(air-module m (func f () -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 () (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1 t0)))"))
+         (ch-txt (bytes-concat (reverse (cons " (block b1600 ((p1600 i64)) (call.rt (sym rt_otel_span_end) p1600) (ret p1600))))" (gen-air-chain-loop 1 1600 ch0)))))
+         (ch-p (cat dir "/air_chain_1600.air"))
+         (r24-p (cat dir "/air_rot_24x24.air"))
+         (r48-p (cat dir "/air_rot_48x48.air"))
+         (r5120-p (cat dir "/air_rot_5120x5120.air"))
+         (bc160-p (cat dir "/air_bcarry_160x160.air"))
+         (dr640-p (cat dir "/air_drot_640x640.air"))
+         (dr1280-p (cat dir "/air_drot_1280x320.air"))
+         (dr4-p (cat dir "/air_drot_4x640.air"))
+         (dm-p (cat dir "/air_diamond_8000.air"))
+         (dd-p (cat dir "/air_distinct_diamond_4000.air"))
+         (st-p (cat dir "/air_same_target_960x60.air"))
+         (_w1 (write-file ch-p ch-txt))
+         (_w2 (write-file r24-p (gen-air-rot-mod 24 24)))
+         (_w3 (write-file r48-p (gen-air-rot-mod 48 48)))
+         (_w4 (write-file r5120-p (gen-air-rot-mod 5120 5120)))
+         (_w5 (write-file bc160-p (gen-air-body-rot-mod 160 160)))
+         (_w6 (write-file dr640-p (gen-air-diam-rot-mod 640 640)))
+         (_w7 (write-file dr1280-p (gen-air-diam-rot-mod 1280 320)))
+         (_w8 (write-file dr4-p (gen-air-diam-rot-mod 4 640)))
+         (_w9 (write-file dm-p (gen-air-diamond-mod 8000 nil)))
+         (_w10 (write-file dd-p (gen-air-diamond-mod 4000 t)))
+         (_w11 (write-file st-p (gen-air-same-target-mod 960 60)))
+         (ch-res (bench-air-file-min-ms ch-p 2 t "" -1 t))
+         (r24-res (bench-air-file-min-ms r24-p 2 t "" -1 t))
+         (r48-res (bench-air-file-min-ms r48-p 2 nil bmsg -1 t))
+         (r5120-res (bench-air-file-min-ms r5120-p 2 nil bmsg -1 t))
+         (bc160-res (bench-air-file-min-ms bc160-p 2 nil bmsg -1 t))
+         (dr640-res (bench-air-file-min-ms dr640-p 2 nil bmsg -1 t))
+         (dr1280-res (bench-air-file-min-ms dr1280-p 2 nil bmsg -1 t))
+         (dr4-res (bench-air-file-min-ms dr4-p 2 nil bmsg -1 t))
+         (dm-res (bench-air-file-min-ms dm-p 2 t "" -1 t))
+         (dd-res (bench-air-file-min-ms dd-p 2 t "" -1 t))
+         (st-res (bench-air-file-min-ms st-p 2 t "" -1 t)))
+    (->> fails
+      (check "air-scaling-chain-1600-linear-time"
+        (and (car ch-res) (fx< (cdr ch-res) 500))
+        (cat "ok=" (str (car ch-res)) " min_ms=" (str (cdr ch-res))))
+      (check "air-scaling-rotation-24x24-within-budget-ok"
+        (and (car r24-res) (fx< (cdr r24-res) 500))
+        (cat "ok=" (str (car r24-res)) " min_ms=" (str (cdr r24-res))))
+      (check "air-scaling-rotation-48x48-exceeds-budget-rejected"
+        (and (car r48-res) (fx< (cdr r48-res) 500))
+        (cat "ok=" (str (car r48-res)) " min_ms=" (str (cdr r48-res))))
+      (check "air-scaling-rotation-5120x5120-budget-linear-rejected"
+        (and (car r5120-res) (fx< (cdr r5120-res) 800))
+        (cat "ok=" (str (car r5120-res)) " min_ms=" (str (cdr r5120-res))))
+      (check "air-scaling-body-carried-160x160-budget-rejected"
+        (and (car bc160-res) (fx< (cdr bc160-res) 1000))
+        (cat "ok=" (str (car bc160-res)) " min_ms=" (str (cdr bc160-res))))
+      (check "air-scaling-diam-in-rot-640x640-budget-rejected"
+        (and (car dr640-res) (fx< (cdr dr640-res) 500))
+        (cat "ok=" (str (car dr640-res)) " min_ms=" (str (cdr dr640-res))))
+      (check "air-scaling-diam-in-rot-1280x320-budget-rejected"
+        (and (car dr1280-res) (fx< (cdr dr1280-res) 500))
+        (cat "ok=" (str (car dr1280-res)) " min_ms=" (str (cdr dr1280-res))))
+      (check "air-scaling-diam-in-rot-4x640-pt-inter-budget-rejected"
+        (and (car dr4-res) (fx< (cdr dr4-res) 500))
+        (cat "ok=" (str (car dr4-res)) " min_ms=" (str (cdr dr4-res))))
+      (check "air-scaling-diamond-8000-linear-time"
+        (and (car dm-res) (fx< (cdr dm-res) 1200))
+        (cat "ok=" (str (car dm-res)) " min_ms=" (str (cdr dm-res))))
+      (check "air-scaling-distinct-diamond-4000-eq-skip-linear-time"
+        (and (car dd-res) (fx< (cdr dd-res) 1000))
+        (cat "ok=" (str (car dd-res)) " min_ms=" (str (cdr dd-res))))
+      (check "air-scaling-same-target-960x60-linear-time"
+        (and (car st-res) (fx< (cdr st-res) 1200))
+        (cat "ok=" (str (car st-res)) " min_ms=" (str (cdr st-res)))))))
+
+;; ---------------------------------------------------------------------------
+;; 13e. AIR Verifier Merge, Edge Counting & Token-Kind Soundness Regressions
+;; ---------------------------------------------------------------------------
+
+;; Verify unequal-size empty alias intersection, token kind checks, non-var edge args, catch-ret checkpoint depth,
+;; unreachable clean returns, and incoming-edge counting (handler+jump, same-target br, block-0 self-loop).
+(def- test-air-merge-and-edge-regressions ((fails i64)) -> i64 (!io !exec)
+  (let* ((hdr "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) (caps trace io try))")
+         (vhdr "(air-module m (func f ((c b1) (x val)) -> (val) (attrs (effects read write alloc move hp trap div noreturn) (caps trace io try))")
+         (unq-ab
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b1) (b2)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1r t1)))"
+                    " (block b1r ((q i64)) (jump (m)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (m)))"
+                    " (block m () (unreachable))))"))
+         (unq-ba
+           (cat hdr " (block b0 ((c b1) (x i64)) (br c (b2) (b1)))"
+                    " (block b1 () (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (b1r t1)))"
+                    " (block b1r ((q i64)) (jump (m)))"
+                    " (block b2 () (= (t2 i64) (call.rt (sym rt_otel_span_enter))) (jump (m)))"
+                    " (block m () (unreachable))))"))
+         (pop-kind
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (call.rt (sym rt_otel_ctx_exit) t0) (ret x))))"))
+         (sync-span
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (call.rt (sym rt_otel_ring_drain_op) t0) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (sym-arg
+           (cat vhdr " (block b0 ((c b1) (x val)) (= (t0 val) (call.rt (sym rt_otel_span_enter))) (jump (b1 (sym t0))))"
+                     " (block b1 ((p val)) (call.rt (sym rt_otel_span_end) p) (ret p))))"))
+         (cret-ok
+           (cat vhdr " (block b0 ((c b1) (x val)) (= (tk val) (call.rt (sym rt_otel_span_enter)))"
+                     " (h.catch.enter (blk h)) (h.catch-ret x))"
+                     " (block h ((e val)) (attrs handler) (call.rt (sym rt_otel_span_end) tk) (ret e))))"))
+         (unr-ok
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (call.rt (sym rt_otel_span_end) t0) (ret x))"
+                    " (block dead () (ret x))))"))
+         (hj-ab
+           (cat vhdr " (block b0 ((c b1) (x val)) (br c (b1) (b2)))"
+                     " (block b1 () (= (t1 val) (call.rt (sym rt_otel_span_enter))) (h.catch.enter (blk h))"
+                     " (h.catch.exit) (call.rt (sym rt_otel_span_end) t1) (ret x))"
+                     " (block b2 () (= (t2 val) (call.rt (sym rt_otel_span_enter))) (jump (h x)))"
+                     " (block h ((e val)) (attrs handler) (unreachable))))"))
+         (hj-ba
+           (cat vhdr " (block b0 ((c b1) (x val)) (br c (b2) (b1)))"
+                     " (block b1 () (= (t1 val) (call.rt (sym rt_otel_span_enter))) (h.catch.enter (blk h))"
+                     " (h.catch.exit) (call.rt (sym rt_otel_span_end) t1) (ret x))"
+                     " (block b2 () (= (t2 val) (call.rt (sym rt_otel_span_enter))) (jump (h x)))"
+                     " (block h ((e val)) (attrs handler) (unreachable))))"))
+         (st-ab
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (m t0) (m x)))"
+                    " (block m ((p i64)) (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         (st-ba
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (m x) (m t0)))"
+                    " (block m ((p i64)) (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         (b0-loop
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                    " (call.rt (sym rt_otel_span_end) t0) (br c (b0 c x) (ex)))"
+                    " (block ex () (ret x))))"))
+         (ctx-cm
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_ctx_enter)))"
+                    " (call.rt (sym rt_otel_span_commit) t0) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (cdep-bad
+           (cat vhdr " (block b0 ((c b1) (x val)) (= (t0 val) (call.rt (sym rt_otel_span_enter))) (br c (b1) (b2)))"
+                     " (block b1 () (h.catch.enter (blk h)) (jump (m)))"
+                     " (block b2 () (jump (m)))"
+                     " (block m () (call.rt (sym rt_otel_span_end) t0) (ret x))"
+                     " (block h ((e val)) (attrs handler) (call.rt (sym rt_otel_span_end) t0) (ret e))))")))
+    (->> fails
+      (check-air-case "rt-air-unequal-empty-inter-ab-rejected" unq-ab nil "identity mismatch")
+      (check-air-case "rt-air-unequal-empty-inter-ba-rejected" unq-ba nil "identity mismatch")
+      (check-air-case "rt-air-pop-kind-mismatch-rejected" pop-kind nil "does not match")
+      (check-air-case "rt-air-sync-op-on-span-token-rejected" sync-span nil "SYNC_OP")
+      (check-air-case "rt-air-sym-edge-arg-not-var-rejected" sym-arg nil "does not match")
+      (check-air-case "rt-air-catch-ret-at-checkpoint-depth-ok" cret-ok t "")
+      (check-air-case "rt-air-unreach-clean-ret-ok" unr-ok t "")
+      (check-air-case "rt-air-handler-plus-jump-merge-ab-rejected" hj-ab nil "identity mismatch")
+      (check-air-case "rt-air-handler-plus-jump-merge-ba-rejected" hj-ba nil "identity mismatch")
+      (check-air-case "rt-air-same-target-br-ab-rejected" st-ab nil "does not match")
+      (check-air-case "rt-air-same-target-br-ba-rejected" st-ba nil "does not match")
+      (check-air-case "rt-air-b0-self-loop-ok" b0-loop t "")
+      (check-air-case "rt-air-commit-on-ctx-token-rejected" ctx-cm nil "live top SPAN slot")
+      (check-air-case "rt-air-catch-checkpoint-depth-mismatch-diag" cdep-bad nil "OTel catch-checkpoint depth mismatch"))))
+
+;; Verify single-predecessor transfer re-queue, Patricia-trie intersection identity reuse, and one-sided non-empty joins.
+(def- test-air-transfer-and-trie-invariants ((fails i64)) -> i64 (!io !exec)
+  (let* ((hdr "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io try))")
+         ;; Single-predecessor block E must be re-enqueued when header H drops alias p on backedge from B.
+         (sp-be
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (H t0)))"
+                    " (block H ((p i64)) (br c (B) (E)))"
+                    " (block B () (jump (H x)))"
+                    " (block E () (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         (sp-eb
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (H t0)))"
+                    " (block H ((p i64)) (br c (E) (B)))"
+                    " (block B () (jump (H x)))"
+                    " (block E () (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         ;; Intersection join must reuse existing node pointer when unchanged so loop fixpoint terminates.
+         (id-reuse-loop
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (T t0)))"
+                    " (block T ((p i64)) (br c (D) (E)))"
+                    " (block D () (br c (A1) (A2)))"
+                    " (block A1 () (jump (J t0)))"
+                    " (block A2 () (jump (J p)))"
+                    " (block J ((q i64)) (jump (T q)))"
+                    " (block E () (call.rt (sym rt_otel_span_end) p) (ret x))))"))
+         ;; Right-subtree intersection must preserve target-side node identity rather than swapping operands.
+         (right-id-loop
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (H t0 t0 t0 t0)))"
+                    " (block H ((p1 i64) (p2 i64) (p3 i64) (p4 i64)) (br c (B p1) (E)))"
+                    " (block B ((q i64)) (jump (H p1 p2 p3 p4)))"
+                    " (block E () (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         ;; Permuted 5-param commit loop must reject with double-commit without hitting verification budget.
+         (perm-cm-loop
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (H t0 t0 t0 t0 t0)))"
+                    " (block H ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64)) (br c (B) (E)))"
+                    " (block B () (call.rt (sym rt_otel_span_commit) p0) (jump (H p1 p2 p3 p4 p0)))"
+                    " (block E () (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         ;; Intersection join must keep non-empty right child when left intersection is empty (odd token id + distinct even aliases).
+         (keep-right
+           "(air-module m (func f ((c b1) (x i64) (d0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64) (d0 i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b1 t0) (b2 x t0))) (block b1 ((a i64)) (jump (M))) (block b2 ((d1 i64) (b i64)) (jump (M))) (block M () (call.rt (sym rt_otel_span_end) t0) (ret x))))")
+         ;; Intersection join must keep non-empty left child when right intersection is empty (even token id + distinct odd aliases).
+         (keep-left
+           (cat hdr " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (br c (b1 t0) (b2 x t0)))"
+                    " (block b1 ((a i64)) (jump (M)))"
+                    " (block b2 ((d1 i64) (b i64)) (jump (M)))"
+                    " (block M () (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (r-pcm (comp-call "xa-air-verify-str" (cat "(" (format-sexp perm-cm-loop) ")") nil)))
+    (->> fails
+      (check-air-case "air-single-pred-requeue-be-rejected" sp-be nil "does not match")
+      (check-air-case "air-single-pred-requeue-eb-rejected" sp-eb nil "does not match")
+      (check-air-case "air-trie-inter-reuse-node-identity-loop-ok" id-reuse-loop t "")
+      (check-air-case "air-trie-inter-right-subtree-identity-loop-ok" right-id-loop t "")
+      (check "air-trie-inter-perm-commit-loop-double-commit-no-budget"
+        (and (fx= (nth 0 r-pcm) 0)
+             (has-sub-p (nth 1 r-pcm) "double-commit")
+             (not (has-sub-p (nth 1 r-pcm) "budget exceeded")))
+        (cat "rc=" (str (nth 0 r-pcm)) " out=" (nth 1 r-pcm) " err=" (nth 2 r-pcm)))
+      (check-air-case "air-trie-inter-keep-nonempty-right-when-left-empty-ok" keep-right t "")
+      (check-air-case "air-trie-inter-keep-nonempty-left-when-right-empty-ok" keep-left t ""))))
+
+;; Verify kv typechecks, signed 64-bit runtime bounds, top-level vector literals & non-symbol heads,
+;; pgraph helper HOF purity, and sync-op token shadowing of builtins and unique variables.
+(def- test-frontend-kv-shadow-and-erasure-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((kv-hl-src "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-i64-hl \"k\" 1 \"x\")) 0))\n")
+         (kv-hi "(def main () -> i64 (let ((p (otel-kv-int \"k\" 99999999999999999999))) (if (null p) 1 0)))\n")
+         (kv-lo "(def main () -> i64 (let ((p (otel-kv-int \"k\" -99999999999999999999))) (if (null p) 1 0)))\n")
+         (kv-ok
+           (cat "(def main () -> i64\n"
+                "  (let ((a (otel-kv-int \"hi\" 9223372036854775807))\n"
+                "        (b (otel-kv-int \"lo\" -9223372036854775808)))\n"
+                "    (if (and (pairp a) (pairp b)) 42 0)))\n"))
+         (vec-lit-src
+           (cat "(def- dead-tr () -> i64 !trace (trace-event \"d\" nil) 1)\n"
+                "(def main () -> i64 42)\n"
+                "#((with-span \"s\" nil 1))\n"))
+         (non-sym-src "(def main () -> i64 42)\n((lambda (x) x) (with-span \"s\" nil 42))\n")
+         (hof-bad-src
+           (cat "(def h-bad () -> str (str (map-fold :bad \"s\" (map \"a\" 1))))\n"
+                "(def main () -> i64 !trace (with-span (h-bad) nil 42))\n"))
+         (undef-h-src
+           (cat "(def h-undef () -> str (str (no-such-fn)))\n"
+                "(def main () -> i64 !trace (with-span (h-undef) nil 42))\n"))
+         (tok-bi-src "(def main () -> i64 (!trace !io) (otel-with-sync-op (print nil) (otel-ring-drain-op print 4) 42))\n")
+         (tok-uq-src
+           (cat "(def main () -> i64 (!trace !io)\n"
+                "  (let (((v (!vec i64)) (vec 1 2 3)))\n"
+                "    (otel-with-sync-op (v nil) (otel-ring-drain-op v 4) (otel-ring-drain-op v 4) 0)\n"
+                "    (vec-len v)))\n"))
+         (r-hl (compile-src dir "rt_fe_kv_hl" kv-hl-src '()))
+         (r-hi (compile-and-run dir "rt_fe_kv_hi" kv-hi '("--caps" "none")))
+         (r-lo (compile-and-run dir "rt_fe_kv_lo" kv-lo '("--caps" "none")))
+         (r-ok (compile-and-run dir "rt_fe_kv_ok" kv-ok '("--caps" "none")))
+         (r-vl (compile-and-run dir "rt_fe_vec_lit" vec-lit-src '("--shake" "--caps" "none")))
+         (r-ns (compile-src dir "rt_fe_non_sym" non-sym-src '("--caps" "none")))
+         (r-hb (compile-src dir "rt_fe_hof_bad" hof-bad-src '("--no-typecheck")))
+         (r-uh (compile-src dir "rt_fe_undef_h" undef-h-src '("--no-typecheck")))
+         (r-tb (compile-and-run dir "rt_fe_tok_bi" tok-bi-src '()))
+         (r-tu (compile-and-run dir "rt_fe_tok_uq" tok-uq-src '())))
+    (->> fails
+      (check "rt-fe-kv-i64-hl-third-arg-typecheck-rejected"
+        (and (not (fx= (nth 0 r-hl) 0)) (has-sub-p (nth 3 r-hl) "fx+")) (nth 3 r-hl))
+      (check "rt-fe-kv-int-overflow-high-rejected-at-runtime"
+        (and (not (fx= (nth 0 r-hi) 0)) (has-sub-p (nth 3 r-hi) "value out of signed 64-bit range")) (nth 3 r-hi))
+      (check "rt-fe-kv-int-overflow-low-rejected-at-runtime"
+        (and (not (fx= (nth 0 r-lo) 0)) (has-sub-p (nth 3 r-lo) "value out of signed 64-bit range")) (nth 3 r-lo))
+      (check "rt-fe-kv-int-i64-bounds-ok"
+        (and (fx= (nth 0 r-ok) 0) (has-sub-p (nth 1 r-ok) "42")) (nth 3 r-ok))
+      (check "rt-fe-top-level-vec-lit-otel-caps-none-ok"
+        (and (fx= (nth 0 r-vl) 0) (has-sub-p (nth 1 r-vl) "42")) (nth 3 r-vl))
+      (check "rt-fe-top-level-non-sym-head-unshadowed-rejected"
+        (and (not (fx= (nth 0 r-ns) 0)) (has-sub-p (nth 3 r-ns) "Capability error")) (nth 3 r-ns))
+      (check "rt-fe-pgraph-helper-non-fn-hof-cb-rejected"
+        (and (not (fx= (nth 0 r-hb) 0)) (has-sub-p (nth 3 r-hb) "metadata purity")) (nth 3 r-hb))
+      (check "rt-fe-pgraph-helper-undef-call-rejected"
+        (and (not (fx= (nth 0 r-uh) 0)) (has-sub-p (nth 3 r-uh) "metadata purity")) (nth 3 r-uh))
+      (check "rt-fe-sync-op-tok-shadows-effectful-builtin-ok"
+        (and (fx= (nth 0 r-tb) 0) (has-sub-p (nth 1 r-tb) "42")) (nth 3 r-tb))
+      (check "rt-fe-sync-op-tok-shadows-unique-var-ok"
+        (and (fx= (nth 0 r-tu) 0) (has-sub-p (nth 1 r-tu) "3")) (nth 3 r-tu)))))
+
+;; Verify sync-op metadata purity, pre-erasure kv/provider typechecks, --no-otel erased return values,
+;; --otel enabled-p and span-kind lowering, and standalone otel-spawn-child modules.
+(def- test-frontend-otel-semantics-and-typechecks ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((sync-meta "(def main () -> i64 (!trace !io) (with-span (str (otel-with-sync-op (tok nil) 1)) nil 42))\n")
+         (kv-f64 "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-f64 \"k\" \"notf\")) 0))\n")
+         (kv-str "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-str \"k\" 5)) 0))\n")
+         (kv-bytes "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-bytes \"k\" 5)) 0))\n")
+         (kv-key "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-bool 5 t)) 0))\n")
+         (kv-int "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-int \"k\" \"x\")) 0))\n")
+         (kv-i64 "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-i64 \"k\" \"x\")) 0))\n")
+         (inc-bad "(def main () -> i64 (!trace !io) (let ((_r (otel-incarnation-status \"x\"))) 0))\n")
+         (erase-vals
+           (cat "(def main () -> i64 (!trace !io !exec)\n"
+                "  (let* ((ok1 (and (null (otel-enabled-p))\n"
+                "                   (equal (otel-ctx-get) \"\")\n"
+                "                   (equal (otel-ctx-tracestate) \"\")\n"
+                "                   (equal (otel-ctx-baggage) \"\")))\n"
+                "         (ok2 (and (equal (otel-claim-drain-cap) (cons nil \"otel-disabled\"))\n"
+                "                   (equal (otel-provider-activate nil 1024 65536) (cons nil \"otel-disabled\"))))\n"
+                "         (d1 (otel-ring-drain nil 8))\n"
+                "         (d2 (otel-with-sync-op (tok nil) (otel-ring-drain-op tok 8)))\n"
+                "         (ok3 (and (eq (car d1) t) (vecp (cdr d1)) (fx= (len (cdr d1)) 0)\n"
+                "                   (eq (car d2) t) (vecp (cdr d2)) (fx= (len (cdr d2)) 0)))\n"
+                "         (st (otel-stats-snapshot nil))\n"
+                "         (ok4 (and (equal (otel-provider-begin-shutdown nil) (cons t 0))\n"
+                "                   (equal (otel-flush-fence-begin nil) (cons t 0))\n"
+                "                   (equal (otel-refresh-clock-offset nil) (cons t 0))\n"
+                "                   (equal (otel-incarnation-status 0) (cons t 0))\n"
+                "                   (equal (otel-flush-fence-check nil 0) (cons t t))\n"
+                "                   (eq (car st) t) (vecp (cdr st)) (fx= (len (cdr st)) 7)\n"
+                "                   (equal (otel-after-fork) (cons t nil))\n"
+                "                   (equal (otel-release-drain-cap nil) (cons t nil))\n"
+                "                   (equal (otel-allow-degraded-prng nil) (cons t nil))\n"
+                "                   (equal (otel-set-sampler-cfg nil 0 0) (cons t nil))\n"
+                "                   (equal (otel-provider-finish-shutdown nil nil 0) (cons t nil))\n"
+                "                   (equal (otel-seed-prng nil 0) (cons t nil))\n"
+                "                   (equal (otel-with-sync-op (tok nil) (otel-ack-export-op tok 0)) (cons t nil))\n"
+                "                   (equal (otel-with-sync-op (tok nil) (otel-finish-shutdown-op tok nil 0)) (cons t nil)))))\n"
+                "    (print (if (and ok1 ok2 ok3 ok4) \"ERASE_OK\" \"ERASE_BAD\")) 0))\n"))
+         (otel-on-kind
+           (cat "(def main () -> i64 (!trace !io)\n"
+                "  (let* ((en (otel-enabled-p))\n"
+                "         (cap (cdr (otel-claim-drain-cap)))\n"
+                "         (_act (otel-provider-activate cap 16384 1048576))\n"
+                "         (_smp (otel-set-sampler-cfg cap 1 1000000))\n"
+                "         (_s1 (with-span \"kind.internal\" nil 42))\n"
+                "         (_s2 (with-span-kind 2 \"kind.server\" nil 42))\n"
+                "         (recs (cdr (otel-ring-drain cap 16)))\n"
+                "         (_rel (otel-release-drain-cap cap))\n"
+                "         (ok (and (eq en t) (fx= (len recs) 2)\n"
+                "                  (equal (sub (at recs 0) 0 4) \"OTR1\")\n"
+                "                  (equal (sub (at recs 1) 0 4) \"OTR1\")\n"
+                "                  (fx= (fxand (at (at recs 0) 6) 7) 1)\n"
+                "                  (fx= (fxand (at (at recs 1) 6) 7) 2))))\n"
+                "    (print (if ok \"OTEL_ON_KIND_OK\" \"OTEL_ON_KIND_BAD\")) 0))\n"))
+         (spawn-only
+           (cat "(def worker ((p pid)) -> i64 !actors (send p 77) 0)\n"
+                "(def main () -> i64 (!trace !actors !io)\n"
+                "  (let ((_c (otel-spawn-child worker (list (self)))))\n"
+                "    (print (recv-match (x x) ((:after 2000) 'timeout))) 0))\n"))
+         (spawn-only-nocap
+           (cat "(def worker ((p pid)) -> i64 !actors (send p 77) 0)\n"
+                "(def main () -> i64 !actors\n"
+                "  (let ((_c (otel-spawn-child worker (list (self)))))\n"
+                "    (recv-match (x x) ((:after 2000) 0))))\n"))
+         (spawn-top-only
+           (cat "(def f () -> i64 1)\n"
+                "(def main () -> i64 42)\n"
+                "(otel-spawn-child f nil)\n"))
+         (spawn-param-ind
+           (cat "(def eff () -> i64 !io (print \"BOOM\") 0)\n"
+                "(def pure1 () -> i64 1)\n"
+                "(def run-it (h g) (!trace !actors) (otel-spawn-child h nil) (g))\n"
+                "(def main () (!trace !actors !io !dyn) (run-it eff pure1))\n"))
+         (r-sm0 (compile-src dir "rt_fe_sync_meta_0" sync-meta '()))
+         (r-sm1 (compile-src dir "rt_fe_sync_meta_1" sync-meta '("--otel")))
+         (r-kf (compile-src dir "rt_fe_kv_f64" kv-f64 '()))
+         (r-ks (compile-src dir "rt_fe_kv_str" kv-str '()))
+         (r-kb (compile-src dir "rt_fe_kv_bytes" kv-bytes '()))
+         (r-kk (compile-src dir "rt_fe_kv_key" kv-key '()))
+         (r-ki (compile-src dir "rt_fe_kv_int" kv-int '()))
+         (r-k6 (compile-src dir "rt_fe_kv_i64" kv-i64 '()))
+         (r-ic (compile-src dir "rt_fe_inc_bad" inc-bad '()))
+         (r-ev (compile-and-run dir "rt_fe_erase_vals" erase-vals '()))
+         (r-ok (compile-and-run dir "rt_fe_otel_on_kind" otel-on-kind '("--otel")))
+         (r-sp0 (compile-and-run dir "rt_fe_spawn_only_0" spawn-only '("--acr")))
+         (r-sp1 (compile-and-run dir "rt_fe_spawn_only_1" spawn-only '("--otel" "--acr")))
+         (r-spn (compile-src dir "rt_fe_spawn_only_nocap" spawn-only-nocap '("--acr")))
+         (r-spt (compile-src dir "rt_fe_spawn_top_only" spawn-top-only '("--shake" "--caps" "actors")))
+         (r-spi0 (compile-src dir "fe_spawn_param_ind_0" spawn-param-ind '("--acr")))
+         (r-spi1 (compile-src dir "fe_spawn_param_ind_1" spawn-param-ind '("--otel" "--acr"))))
+    (->> fails
+      (check "rt-fe-sync-op-in-metadata-rejected-no-otel"
+        (and (not (fx= (nth 0 r-sm0) 0)) (has-sub-p (nth 3 r-sm0) "metadata purity")) (nth 3 r-sm0))
+      (check "rt-fe-sync-op-in-metadata-rejected-otel"
+        (and (not (fx= (nth 0 r-sm1) 0)) (has-sub-p (nth 3 r-sm1) "metadata purity")) (nth 3 r-sm1))
+      (check "rt-fe-kv-f64-typecheck-rejected" (not (fx= (nth 0 r-kf) 0)) (nth 3 r-kf))
+      (check "rt-fe-kv-str-typecheck-rejected" (not (fx= (nth 0 r-ks) 0)) (nth 3 r-ks))
+      (check "rt-fe-kv-bytes-typecheck-rejected" (not (fx= (nth 0 r-kb) 0)) (nth 3 r-kb))
+      (check "rt-fe-kv-bool-key-typecheck-rejected" (not (fx= (nth 0 r-kk) 0)) (nth 3 r-kk))
+      (check "rt-fe-kv-int-typecheck-rejected" (not (fx= (nth 0 r-ki) 0)) (nth 3 r-ki))
+      (check "rt-fe-kv-i64-typecheck-rejected" (not (fx= (nth 0 r-k6) 0)) (nth 3 r-k6))
+      (check "rt-fe-incarnation-status-arg-typecheck-rejected" (not (fx= (nth 0 r-ic) 0)) (nth 3 r-ic))
+      (check "rt-fe-erased-return-values-all-exact"
+        (and (fx= (nth 0 r-ev) 0) (has-sub-p (nth 1 r-ev) "ERASE_OK")) (nth 3 r-ev))
+      (check "rt-fe-otel-enabled-p-and-span-kind-internal-exact"
+        (and (fx= (nth 0 r-ok) 0) (has-sub-p (nth 1 r-ok) "OTEL_ON_KIND_OK")) (nth 3 r-ok))
+      (check "rt-fe-standalone-otel-spawn-child-erased-spawns-ok"
+        (and (fx= (nth 0 r-sp0) 0) (has-sub-p (nth 1 r-sp0) "77")) (nth 3 r-sp0))
+      (check "rt-fe-standalone-otel-spawn-child-otel-spawns-ok"
+        (and (fx= (nth 0 r-sp1) 0) (has-sub-p (nth 1 r-sp1) "77")) (nth 3 r-sp1))
+      (check "rt-fe-standalone-otel-spawn-child-requires-trace-cap"
+        (and (not (fx= (nth 0 r-spn) 0)) (has-sub-p (nth 3 r-spn) "trace")) (nth 3 r-spn))
+      (check "rt-fe-standalone-top-level-otel-spawn-child-requires-trace-cap"
+        (and (not (fx= (nth 0 r-spt) 0)) (has-sub-p (nth 3 r-spt) "trace")) (nth 3 r-spt))
+      (check "fe-otel-spawn-child-param-ind-effectful-cb-rejected-no-otel"
+        (and (not (fx= (nth 0 r-spi0) 0)) (has-sub-p (nth 3 r-spi0) "dynamic closure call requires !dyn")) (nth 3 r-spi0))
+      (check "fe-otel-spawn-child-param-ind-effectful-cb-rejected-otel"
+        (and (not (fx= (nth 0 r-spi1) 0)) (has-sub-p (nth 3 r-spi1) "dynamic closure call requires !dyn")) (nth 3 r-spi1)))))
+
+;; ---------------------------------------------------------------------------
+;; 13f. Linker & Runner Regressions: alien-link --otel XIF, Cross-Unit HOF CB, CAP_SOURCE_DEP & alien-run --caps
+;; ---------------------------------------------------------------------------
+
+;; Verify alien-link --otel XIF propagation, direct & indirect cross-unit pure/impure HOF callbacks in metadata,
+;; CAP_SOURCE_DEP high-bit & fs-rw/fs-ro subset rules, and alien-run --caps trace/ffi.
+(def- test-linker-and-run-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((xdir (cat dir "/rt_otel_xao"))
+         (xcache (cat dir "/rt_otel_xao_cache"))
+         (_mk1 (sys-mkdir xdir))
+         (_mk2 (sys-mkdir xcache))
+         (_chm (run-cmd (list "/bin/chmod" "700" xcache)))
+         (u1 (cat xdir "/u1.aln"))
+         (u2 (cat xdir "/u2.aln"))
+         (man (cat xdir "/m.manifest"))
+         (elf (cat xdir "/out.elf"))
+         (_w1 (write-file u1 "(struct BoxA (v i64))\n(def mk-a ((n i64)) -> BoxA (make-BoxA n))\n"))
+         (_w2 (write-file u2 "(struct BoxB (a BoxA))\n(def main () -> i64 (BoxA-v (BoxB-a (make-BoxB (mk-a 42)))))\n"))
+         (_wm (write-file man (cat u1 "\n" u2 "\n")))
+         (r-lnk (run-cmd (list "build/alien-link" "--otel" "--manifest" man "--out-elf" elf
+                               "--compiler" "build/alien-compiler" "--cache-dir" xcache)))
+         (r-run (if (fx= (nth 0 r-lnk) 0) (run-cmd (list elf "--call" "main")) '(-1 "" "" "")))
+         (r-grp (run-cmd (list "/bin/sh" "-c"
+                               (cat "tot=$(ls " xcache "/*.xif | wc -l); hit=$(grep -l '(__xa_xif_feat \"otel\")' " xcache "/*.xif | wc -l); echo \"$hit/$tot\""))))
+         ;; Cross-unit pure & impure HOF callbacks inside tracing metadata (both indirect helper-x and direct paths).
+         (hdir (cat dir "/rt_xunit_hof"))
+         (hcache (cat dir "/rt_xunit_hof_cache"))
+         (_mk3 (sys-mkdir hdir))
+         (_mk4 (sys-mkdir hcache))
+         (_chm2 (run-cmd (list "/bin/chmod" "700" hcache)))
+         (hu1 (cat hdir "/u1.aln"))
+         (hu2 (cat hdir "/u2.aln"))
+         (hman (cat hdir "/m.manifest"))
+         (helf (cat hdir "/out.elf"))
+         (_wh1 (write-file hu1 "(def StepX ((acc str) (k str) (v i64)) -> str (cat acc k))\n"))
+         (_wh2 (write-file hu2
+                 (cat "(def helper-x () -> str (map-fold StepX \"s\" (map \"a\" 1)))\n"
+                      "(def main () -> i64 !trace (with-span (helper-x) nil 42))\n")))
+         (_whm (write-file hman (cat hu1 "\n" hu2 "\n")))
+         (r-hlnk (run-cmd (list "build/alien-link" "--manifest" hman "--out-elf" helf
+                                "--compiler" "build/alien-compiler" "--cache-dir" hcache)))
+         (r-hrun (if (fx= (nth 0 r-hlnk) 0) (run-cmd (list helf "--call" "main")) '(-1 "" "" "")))
+         ;; Indirect purity path: helper-x declared !io and main (!trace !io) -> rejected by metadata purity (not caps).
+         (_wh1b (write-file hu1 "(def StepX ((acc str) (k str) (v i64)) -> str !io (print k) (cat acc k))\n"))
+         (_wh2b (write-file hu2
+                  (cat "(def helper-x () -> str !io (map-fold StepX \"s\" (map \"a\" 1)))\n"
+                       "(def main () -> i64 (!trace !io) (with-span (helper-x) nil 42))\n")))
+         (r-hbad (run-cmd (list "build/alien-link" "--manifest" hman "--out-elf" helf
+                                "--compiler" "build/alien-compiler" "--cache-dir" hcache)))
+         ;; Direct pure cross-unit HOF callback (no helper-x wrapper) + direct impure metadata purity check.
+         (ddir (cat dir "/rt_xunit_direct"))
+         (dcache (cat dir "/rt_xunit_direct_cache"))
+         (_mk5 (sys-mkdir ddir))
+         (_mk6 (sys-mkdir dcache))
+         (_chm3 (run-cmd (list "/bin/chmod" "700" dcache)))
+         (du1 (cat ddir "/u1.aln"))
+         (du2 (cat ddir "/u2.aln"))
+         (dman (cat ddir "/m.manifest"))
+         (delf (cat ddir "/out.elf"))
+         (_wd1 (write-file du1 "(def StepD ((acc str) (k str) (v i64)) -> str (cat acc k))\n"))
+         (_wd2 (write-file du2 "(def main () -> i64 (!trace !io) (with-span (map-fold StepD \"s\" (map \"a\" 1)) nil 42))\n"))
+         (_wdm (write-file dman (cat du1 "\n" du2 "\n")))
+         (r-dlnk (run-cmd (list "build/alien-link" "--manifest" dman "--out-elf" delf
+                                "--compiler" "build/alien-compiler" "--cache-dir" dcache)))
+         (r-drun (if (fx= (nth 0 r-dlnk) 0) (run-cmd (list delf "--call" "main")) '(-1 "" "" "")))
+         (_wd1b (write-file du1 "(def StepD ((acc str) (k str) (v i64)) -> str !io (print k) (cat acc k))\n"))
+         (r-dbad (run-cmd (list "build/alien-link" "--manifest" dman "--out-elf" delf
+                                "--compiler" "build/alien-compiler" "--cache-dir" dcache)))
+         (ar-p (cat dir "/rt_ar_trace.aln"))
+         (_war (write-file ar-p "(def xa-cli-main () -> i64 !trace (with-span \"op\" nil 0))\n"))
+         (r-ar (run-cmd (list "build/alien-run" "--caps" "trace" ar-p)))
+         (r-ar2 (run-cmd (list "build/alien-run" "--caps" "trace,ffi" ar-p)))
+         (lsrc0 (read-file "build/xa_xao_linker_all.aln"))
+         (cut-pos (string-find lsrc0 "\n(def xa-cli-main ()" 0))
+         (lsrc (if (fx> cut-pos 0) (sub lsrc0 0 cut-pos) lsrc0))
+         (hb-src
+           (cat
+             "(def main () -> i64 !io\n"
+             "  (let* ((sd-m0 (bytes-concat (list (bytes-u32 1) \"f\" (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (sd-rw (bytes-concat (list (bytes-u32 1) \"f\" (bytes-u32 4) (bytes-u32 0))))\n"
+             "         (sd-ro (bytes-concat (list (bytes-u32 1) \"f\" (bytes-u32 2) (bytes-u32 0))))\n"
+             "         (o-c0 (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-m0 \"\"))\n"
+             "         (o-rw (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-rw \"\"))\n"
+             "         (o-ro (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-ro \"\"))\n"
+             "         (e-hi (xal-verify-cap-source-deps (list (cons 0 o-c0)) (put (map) \"f\" (cons 0 4096))))\n"
+             "         (e-rw-ok (xal-verify-cap-source-deps (list (cons 0 o-rw)) (put (map) \"f\" (cons 0 2))))\n"
+             "         (e-ro-bad (xal-verify-cap-source-deps (list (cons 0 o-ro)) (put (map) \"f\" (cons 0 4)))))\n"
+             "    (print (list (not (null e-hi)) (null e-rw-ok) (not (null e-ro-bad)))) 0))\n"))
+         (hb-p (cat dir "/rt_hb.aln"))
+         (hb-b (cat dir "/rt_hb.bin"))
+         (_whb (write-file hb-p (cat lsrc "\n" hb-src)))
+         (r-hbc (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" hb-p "--bin" hb-b)))
+         (r-hbr (if (fx= (nth 0 r-hbc) 0) (run-cmd (list hb-b "--call" "main")) '(-1 "" "" ""))))
+    (->> fails
+      (check "rt-alien-link-otel-iface-and-refine-ok"
+        (and (fx= (nth 0 r-lnk) 0) (fx= (nth 0 r-run) 0) (has-sub-p (nth 1 r-run) "42"))
+        (cat "lnk=" (nth 3 r-lnk) " run=" (nth 3 r-run)))
+      (check "rt-alien-link-otel-emits-xif-otel-feat-marker"
+        (and (fx= (nth 0 r-grp) 0) (has-sub-p (nth 1 r-grp) "3/3"))
+        (nth 3 r-grp))
+      (check "rt-alien-link-cross-unit-pure-hof-cb-ok"
+        (and (fx= (nth 0 r-hlnk) 0) (fx= (nth 0 r-hrun) 0) (has-sub-p (nth 1 r-hrun) "42"))
+        (cat "lnk=" (nth 3 r-hlnk) " run=" (nth 3 r-hrun)))
+      (check "rt-alien-link-cross-unit-indirect-impure-hof-cb-purity-rejected"
+        (and (not (fx= (nth 0 r-hbad) 0))
+             (has-sub-p (nth 3 r-hbad) "metadata purity")
+             (has-sub-p (nth 3 r-hbad) "helper-x")
+             (not (has-sub-p (nth 3 r-hbad) "Capability error")))
+        (nth 3 r-hbad))
+      (check "rt-alien-link-cross-unit-direct-pure-hof-cb-ok"
+        (and (fx= (nth 0 r-dlnk) 0) (fx= (nth 0 r-drun) 0) (has-sub-p (nth 1 r-drun) "42"))
+        (cat "lnk=" (nth 3 r-dlnk) " run=" (nth 3 r-drun)))
+      (check "rt-alien-link-cross-unit-direct-impure-hof-cb-purity-rejected"
+        (and (not (fx= (nth 0 r-dbad) 0))
+             (has-sub-p (nth 3 r-dbad) "metadata calls effectful import")
+             (not (has-sub-p (nth 3 r-dbad) "Capability error")))
+        (nth 3 r-dbad))
+      (check "rt-alien-run-accepts-caps-trace-and-ffi"
+        (and (fx= (nth 0 r-ar) 0) (fx= (nth 0 r-ar2) 0))
+        (cat "ar=" (nth 3 r-ar) " ar2=" (nth 3 r-ar2)))
+      (check "rt-csrcdep-high-bit-and-fs-rw-implies-fs-ro"
+        (and (fx= (nth 0 r-hbc) 0) (fx= (nth 0 r-hbr) 0) (has-sub-p (nth 1 r-hbr) "(t t t)"))
+        (cat "c=" (nth 3 r-hbc) " r=" (nth 3 r-hbr))))))
+
+;; Repeat string `s` `n` times in O(log n) concatenations.
+(def- gen-repeat-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (gen-repeat-str (cat s s) (fx/ n 2) (if (fx= (fxand n 1) 1) (cat acc s) acc))))
+
+;; Build `b` fat body blocks each carrying `f` filler `l.add` instructions, rotating back to `hd` on the last block.
+(def- gen-air-rot-fat-bodies ((i i64) (b i64) (p i64) (f i64) (acc (list str))) -> (list str)
+  (if (fx>= i b)
+    acc
+    (let* ((si (str i))
+           (a1 (gen-air-rot-fat-fill si 0 f (cons (cat " (block body" si " ()") acc))))
+      (if (fx< (fx+ i 1) b)
+        (gen-air-rot-fat-bodies (fx+ i 1) b p f (cons (cat " (jump (body" (str (fx+ i 1)) ")))") a1))
+        (cons ")))" (gen-air-rot-params 0 p 2 (cons " (jump (hd" a1)))))))
+
+;; Append `f` filler `(= (k<i>_<m> i64) (l.add x x))` instructions for block `si`.
+(def- gen-air-rot-fat-fill ((si str) (m i64) (f i64) (acc (list str))) -> (list str)
+  (if (fx>= m f)
+    acc
+    (gen-air-rot-fat-fill si (fx+ m 1) f (cons (cat " (= (k" si "_" (str m) " i64) (l.add x x))") acc))))
+
+;; Build a rotating-loop AIR module with `p` header params, `b` body blocks, and `f` filler insts per body block.
+(def- gen-air-rot-fat-mod ((p i64) (b i64) (f i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons ") (br c (body0) (exit)))" (gen-air-rot-params 0 p 1 a1)))
+         (a3 (gen-air-rot-fat-bodies 0 b p f a2)))
+    (bytes-concat (reverse (cons " (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x))))" a3)))))
+
+;; Append `s` switch arms `((i <k>) (<tgt>))` in reversed chunk list `acc` (`idx-tgt-p` appends `<k>` to `tgt`).
+(def- gen-air-sw-arms ((k i64) (s i64) (tgt str) (idx-tgt-p bool) (acc (list str))) -> (list str)
+  (if (fx>= k s)
+    acc
+    (let* ((sk (str k))
+           (tn (if idx-tgt-p (cat tgt sk) tgt)))
+      (gen-air-sw-arms (fx+ k 1) s tgt idx-tgt-p (cons (cat " ((i " sk ") (" tn "))") acc)))))
+
+;; Build a `p`-param rotating loop whose depth-0 exit path fans out through an `s`-arm switch to `sink`.
+(def- gen-air-rot-sw-mod ((p i64) (s i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons ") (br c (body0) (exit_fan))) (block body0 () (jump (hd" (gen-air-rot-params 0 p 1 a1)))
+         (a3 (cons "))) (block exit_fan () (call.rt (sym rt_otel_span_end) t0) (switch x" (gen-air-rot-params 0 p 2 a2)))
+         (a4 (gen-air-sw-arms 0 s "sink" nil a3)))
+    (bytes-concat (reverse (cons " (default (sink)))) (block sink () (ret x))))" a4)))))
+
+;; Build a rotating loop with `k` malformed args on `h.catch.enter` and `j` arity-padded args on entry jump.
+(def- gen-air-catchjunk-mod ((p i64) (k i64) (j i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io try)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons (gen-repeat-str " x" j "") (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons ") (br c (body0) (exit))) (block body0 () (h.catch.enter (blk hdl)" (gen-air-rot-params 0 p 1 (cons "))) (block hd (" a1))))
+         (a3 (cons ") (h.catch.exit) (jump (hd" (cons (gen-repeat-str " x" k "") a2)))
+         (a4 (gen-air-rot-params 0 p 2 a3)))
+    (bytes-concat (reverse (cons "))) (block hdl ((e val)) (attrs handler) (call.rt (sym rt_otel_span_end) t0) (ret x)) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x))))" a4)))))
+
+;; Build `d` open spans (`mode=0` enter, `1` close, `2` params `q_i`, `3` args `s_i`) in reversed chunk list `acc`.
+(def- gen-air-span-seq ((i i64) (d i64) (mode i64) (acc (list str))) -> (list str)
+  (if (fx>= i d)
+    acc
+    (let* ((si (str (if (fx= mode 1) (fx- (fx- d 1) i) i)))
+           (chunk
+             (cond
+               ((fx= mode 0) (cat " (= (s" si " i64) (call.rt (sym rt_otel_span_enter)))"))
+               ((fx= mode 1) (cat " (call.rt (sym rt_otel_span_end) s" si ")"))
+               ((fx= mode 2) (cat " (q" si " i64)"))
+               (t (cat " s" si)))))
+      (gen-air-span-seq (fx+ i 1) d mode (cons chunk acc)))))
+
+;; Build `n` inner open/close span diamonds jumping to `tail-blk` on the last stage.
+(def- gen-air-deepdiam-stages ((i i64) (n i64) (tail-blk str) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((si (str i))
+           (nxt (if (fx< (fx+ i 1) n) (cat "d" (str (fx+ i 1))) tail-blk)))
+      (gen-air-deepdiam-stages (fx+ i 1) n tail-blk
+        (cons (cat " (block d" si " () (br c (l" si ") (r" si ")))"
+                   " (block l" si " () (= (u" si " i64) (call.rt (sym rt_otel_span_enter)))"
+                   " (call.rt (sym rt_otel_span_end) u" si ") (jump (" nxt ")))"
+                   " (block r" si " () (jump (" nxt ")))") acc)))))
+
+;; Build an AIR module with `d` open spans followed by `n` span diamonds (inside a loop when `loop-p` is t).
+(def- gen-air-deepdiam-mod ((d i64) (n i64) (loop-p bool)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64))"))
+         (a1 (gen-air-span-seq 0 d 0 a0))
+         (a2 (cons (if loop-p " (jump (hd))) (block hd () (br c (d0) (exit)))" " (jump (d0)))") a1))
+         (a3 (gen-air-deepdiam-stages 0 n (if loop-p "hd" "exit") a2))
+         (a4 (gen-air-span-seq 0 d 1 (cons " (block exit ()" a3))))
+    (bytes-concat (reverse (cons " (ret x))))" a4)))))
+
+;; Append `nw` param declarations `(w<j> i64)` for unreachable budget-padding block `pad_t`.
+(def- gen-air-pad-params ((j i64) (nw i64) (acc (list str))) -> (list str)
+  (if (fx>= j nw)
+    acc
+    (gen-air-pad-params (fx+ j 1) nw (cons (cat " (w" (str j) " i64)") acc))))
+
+;; Append `sw` valid-arity switch arms `((i <k>) (pad_t x ... x))` for `pad_s`.
+(def- gen-air-vpad-arms ((k i64) (sw i64) (xargs str) (acc (list str))) -> (list str)
+  (if (fx>= k sw)
+    acc
+    (gen-air-vpad-arms (fx+ k 1) sw xargs (cons (cat " ((i " (str k) ") (pad_t" xargs "))") acc))))
+
+;; Build a valid-arity-padded rotating loop with two `h.catch.enter` insts carrying `k` junk args each.
+(def- gen-air-catchjunk-vpad-mod ((p i64) (k i64) (sw i64) (nw i64)) -> str
+  (let* ((ce (cat " (h.catch.enter (blk hdl)" (gen-repeat-str " x" k "") ") (h.catch.exit)"))
+         (xargs (gen-repeat-str " x" nw ""))
+         (a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io try)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons (cat ") (br c (body0) (exit))) (block body0 ()" ce ce " (jump (hd") (gen-air-rot-params 0 p 1 a1)))
+         (a3 (cons "))) (block hdl ((e val)) (attrs handler) (call.rt (sym rt_otel_span_end) t0) (ret x)) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x)) (block pad_s () (switch x"
+               (gen-air-rot-params 0 p 2 a2)))
+         (a4 (cons " (default (exit)))) (block pad_t (" (gen-air-vpad-arms 0 sw xargs a3)))
+         (a5 (gen-air-pad-params 0 nw a4)))
+    (bytes-concat (reverse (cons ") (ret x))))" a5)))))
+
+;; Append `m` trivial merge blocks `(block m<k> () (unreachable))`.
+(def- gen-air-wide-mblks ((k i64) (m i64) (acc (list str))) -> (list str)
+  (if (fx>= k m)
+    acc
+    (gen-air-wide-mblks (fx+ k 1) m (cons (cat " (block m" (str k) " () (unreachable))") acc))))
+
+;; Build a wide all-slots-modified merge bomb: `d` open spans aliased through `l0` fanned out to `m` merge blocks.
+(def- gen-air-wide-merge-mod ((d i64) (m i64)) -> str
+  (let* ((arms (bytes-concat (reverse (cons " (default (m0))" (gen-air-sw-arms 0 m "m" t nil)))))
+         (a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) (caps trace)) (block b0 ((c b1) (x i64))"))
+         (a1 (gen-air-span-seq 0 d 0 a0))
+         (a2 (cons (cat " (br c (right) (left))) (block right () (switch x" arms ")) (block left () (jump (l0") a1))
+         (a3 (cons "))) (block l0 (" (gen-air-span-seq 0 d 3 a2)))
+         (a4 (cons (cat ") (switch x" arms "))") (gen-air-span-seq 0 d 2 a3)))
+         (a5 (gen-air-wide-mblks 0 m a4)))
+    (bytes-concat (reverse (cons "))" a5)))))
+
+;; ---------------------------------------------------------------------------
+;; 13g. AIR Verifier Handler-Cache, Deep-Nesting & Budget-Accounting Regressions
+;; ---------------------------------------------------------------------------
+
+;; Verify cached h.catch.enter handler scanning (O(N) on catchjunk), arity-pad cap, deep span nesting
+;; (hand AIR + compiler --otel --emit-air/--verify-ir), budget-accounting charges (block, edge, size args,
+;; slot-trie merge), and 2-span slot-trie loop identity reuse.
+(def- test-air-budget-and-nesting-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((bmsg "OTel scope verification budget exceeded")
+         (cj-p (cat dir "/air_catchjunk_1m.air"))
+         (cjv-p (cat dir "/air_catchjunk_vpad.air"))
+         (ap-p (cat dir "/air_arity_pad.air"))
+         (dd-p (cat dir "/air_deepdiam_1023x2000.air"))
+         (dl-p (cat dir "/air_deeploop_256x1000.air"))
+         (rf-p (cat dir "/air_rot_fat_36x16x64.air"))
+         (rs-p (cat dir "/air_rot_sw_24x1024.air"))
+         (r28-p (cat dir "/air_rot_28x28.air"))
+         (r32-p (cat dir "/air_rot_32x32.air"))
+         (wm-p (cat dir "/air_wide_merge_28x300.air"))
+         (n640-p (cat dir "/deep_nest_640.aln"))
+         (n448-p (cat dir "/deep_nest_448_seq1000.aln"))
+         (n640-o (cat dir "/deep_nest_640.o"))
+         (_w1 (write-file cj-p (gen-air-catchjunk-mod 1500 333000 166000)))
+         (_w1b (write-file cjv-p (gen-air-catchjunk-vpad-mod 1000 300000 450 300)))
+         (_w2 (write-file ap-p (gen-air-catchjunk-mod 64 0 4000)))
+         (_w3 (write-file dd-p (gen-air-deepdiam-mod 1023 2000 nil)))
+         (_w4 (write-file dl-p (gen-air-deepdiam-mod 256 1000 t)))
+         (_w5 (write-file rf-p (gen-air-rot-fat-mod 36 16 64)))
+         (_w6 (write-file rs-p (gen-air-rot-sw-mod 24 1024)))
+         (_w7 (write-file r28-p (gen-air-rot-mod 28 28)))
+         (_w8 (write-file r32-p (gen-air-rot-mod 32 32)))
+         (_w9 (write-file wm-p (gen-air-wide-merge-mod 28 300)))
+         (_w10 (write-file n640-p
+                 (cat "(def main () -> i64 !trace\n"
+                      (gen-repeat-str "(with-span \"s\" nil " 640 "") "42"
+                      (gen-repeat-str ")" 640 "") ")\n")))
+         (_w11 (write-file n448-p
+                 (cat "(def main () -> i64 !trace\n"
+                      (gen-repeat-str "(with-span \"s\" nil " 448 "")
+                      "(progn" (gen-repeat-str " (with-span \"q\" nil 1)" 1000 "") " 42)"
+                      (gen-repeat-str ")" 448 "") ")\n")))
+         (sm-loop
+           (cat "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace))"
+                " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter)))"
+                " (= (t1 i64) (call.rt (sym rt_otel_span_enter))) (jump (H t0 t1)))"
+                " (block H ((p0 i64) (p1 i64)) (br c (B t1) (E)))"
+                " (block B ((q i64)) (jump (H p0 p1)))"
+                " (block E () (call.rt (sym rt_otel_span_end) t1) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (cj-res (bench-air-file-min-ms cj-p 2 nil bmsg -1 t))
+         (cjv-res (bench-air-file-min-ms cjv-p 2 nil bmsg -1 t))
+         (ap-res (bench-air-file-min-ms ap-p 2 nil bmsg -1 t))
+         (dd-res (bench-air-file-min-ms dd-p 2 t "" -1 t))
+         (dl-res (bench-air-file-min-ms dl-p 2 t "" -1 t))
+         (rf-res (bench-air-file-min-ms rf-p 2 nil bmsg -1 t))
+         (rs-res (bench-air-file-min-ms rs-p 2 nil bmsg -1 t))
+         (r28-res (bench-air-file-min-ms r28-p 2 t "" -1 t))
+         (r32-res (bench-air-file-min-ms r32-p 2 nil bmsg -1 t))
+         (wm-res (bench-air-file-min-ms wm-p 2 nil bmsg -1 t))
+         (r-n640-air (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" n640-p "--otel" "--emit-air")))
+         (r-n640-vir (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" n640-p "--otel" "--verify-ir" "--out-obj" n640-o)))
+         (r-n448-air (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" n448-p "--otel" "--emit-air"))))
+    (->> fails
+      (check "air-catch-enter-junk-args-1m-linear-time"
+        (and (car cj-res) (fx< (cdr cj-res) 1500))
+        (cat "ok=" (str (car cj-res)) " min_ms=" (str (cdr cj-res))))
+      (check "air-catch-enter-cached-valid-pad-linear-time"
+        (and (car cjv-res) (fx< (cdr cjv-res) 1200))
+        (cat "ok=" (str (car cjv-res)) " min_ms=" (str (cdr cjv-res))))
+      (check "air-arity-padded-entry-args-no-budget-inflation"
+        (and (car ap-res) (fx< (cdr ap-res) 500))
+        (cat "ok=" (str (car ap-res)) " min_ms=" (str (cdr ap-res))))
+      (check "air-deep-nesting-1023-spans-2000-diamonds-ok"
+        (and (car dd-res) (fx< (cdr dd-res) 1000))
+        (cat "ok=" (str (car dd-res)) " min_ms=" (str (cdr dd-res))))
+      (check "air-deep-nesting-256-spans-loop-1000-diamonds-ok"
+        (and (car dl-res) (fx< (cdr dl-res) 1000))
+        (cat "ok=" (str (car dl-res)) " min_ms=" (str (cdr dl-res))))
+      (check "compiler-deep-with-span-640-emit-air-ok"
+        (fx= (nth 0 r-n640-air) 0) (nth 3 r-n640-air))
+      (check "compiler-deep-with-span-640-verify-ir-ok"
+        (fx= (nth 0 r-n640-vir) 0) (nth 3 r-n640-vir))
+      (check "compiler-deep-with-span-448-plus-1000-seq-emit-air-ok"
+        (fx= (nth 0 r-n448-air) 0) (nth 3 r-n448-air))
+      (check "air-budget-fat-body-rotation-36x16x64-rejected"
+        (and (car rf-res) (fx< (cdr rf-res) 500))
+        (cat "ok=" (str (car rf-res)) " min_ms=" (str (cdr rf-res))))
+      (check "air-budget-switch-fanout-rotation-24x1024-rejected"
+        (and (car rs-res) (fx< (cdr rs-res) 500))
+        (cat "ok=" (str (car rs-res)) " min_ms=" (str (cdr rs-res))))
+      (check "air-budget-rotation-28x28-size-args-ok"
+        (and (car r28-res) (fx< (cdr r28-res) 500))
+        (cat "ok=" (str (car r28-res)) " min_ms=" (str (cdr r28-res))))
+      (check "air-budget-rotation-32x32-exceeds-budget-rejected"
+        (and (car r32-res) (fx< (cdr r32-res) 500))
+        (cat "ok=" (str (car r32-res)) " min_ms=" (str (cdr r32-res))))
+      (check "air-budget-wide-all-slots-merge-28x300-rejected"
+        (and (car wm-res) (fx< (cdr wm-res) 500))
+        (cat "ok=" (str (car wm-res)) " min_ms=" (str (cdr wm-res))))
+      (check-air-case "air-smap-trie-merge-2span-loop-identity-ok" sm-loop t ""))))
+
+;; ---------------------------------------------------------------------------
+;; 13h. AIR Verifier Revisit-Dedup, Handler-Order & Long-SSA-Name Regressions
+;; ---------------------------------------------------------------------------
+
+;; Build a rotating-loop AIR module with `e` invalid pops of `x` in `body0`, `sw x nw` valid-arity padding, and function name `fn-nm`.
+(def- gen-air-errdup-mod ((p i64) (e i64) (sw i64) (nw i64) (fn-nm str)) -> str
+  (let* ((pops (gen-repeat-str " (call.rt (sym rt_otel_span_end) x)" e ""))
+         (xargs (gen-repeat-str " x" nw ""))
+         (a0 (list (cat "(air-module m (func " fn-nm " ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd")))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons (cat ") (br c (body0) (exit))) (block body0 ()" pops " (jump (hd") (gen-air-rot-params 0 p 1 a1)))
+         (a3 (cons "))) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x)) (block pad_s () (switch x"
+               (gen-air-rot-params 0 p 2 a2)))
+         (a4 (cons " (default (exit)))) (block pad_t (" (gen-air-vpad-arms 0 sw xargs a3)))
+         (a5 (gen-air-pad-params 0 nw a4)))
+    (bytes-concat (reverse (cons ") (ret x))))" a5)))))
+
+;; Build a valid rotating-loop AIR module pushing and popping a span with an `l`-byte SSA name and `sw x nw` valid-arity padding.
+(def- gen-air-long-ssa-mod ((p i64) (l i64) (sw i64) (nw i64)) -> str
+  (let* ((dnm (cat "v" (gen-repeat-str "a" (fx- l 1) "")))
+         (xargs (gen-repeat-str " x" nw ""))
+         (a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+         (a1 (cons "))) (block hd (" (gen-air-rot-params 0 p 0 a0)))
+         (a2 (cons (cat ") (br c (body0) (exit))) (block body0 () (= (" dnm " i64) (call.rt (sym rt_otel_span_enter))) (call.rt (sym rt_otel_span_end) " dnm ") (jump (hd")
+               (gen-air-rot-params 0 p 1 a1)))
+         (a3 (cons "))) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x)) (block pad_s () (switch x"
+               (gen-air-rot-params 0 p 2 a2)))
+         (a4 (cons " (default (exit)))) (block pad_t (" (gen-air-vpad-arms 0 sw xargs a3)))
+         (a5 (gen-air-pad-params 0 nw a4)))
+    (bytes-concat (reverse (cons ") (ret x))))" a5)))))
+
+;; Build a `d`-deep valid AIR module (`d >= 4`) aliasing slot 2 via join param `q2` and closing all scopes LIFO.
+(def- gen-air-smear16-mod ((d i64)) -> str
+  (let* ((a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64))"))
+         (a1 (gen-air-span-seq 0 d 0 a0))
+         (a2 (cons " (jump (j s2))) (block j ((q2 i64))" a1))
+         (hi (gen-air-span-close-range (fx- d 1) 3 a2)))
+    (bytes-concat (reverse (cons " (call.rt (sym rt_otel_span_end) q2) (call.rt (sym rt_otel_span_end) s1) (call.rt (sym rt_otel_span_end) s0) (ret x))))" hi)))))
+
+;; Append `(call.rt (sym rt_otel_span_end) s<i>)` for `i` descending from `hi` down to `lo` inclusive.
+(def- gen-air-span-close-range ((i i64) (lo i64) (acc (list str))) -> (list str)
+  (if (fx< i lo)
+    acc
+    (gen-air-span-close-range (fx- i 1) lo (cons (cat " (call.rt (sym rt_otel_span_end) s" (str i) ")") acc))))
+
+;; Run `xa-air-verify-str` once on `path` with a 30s timeout and return `(list rc out-len elapsed-ms out)`.
+(def- run-air-file-timed ((path str)) -> (list any) (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (run-cmd-timeout 30 (list "build/alien-compiler" "--call" "xa-air-verify-str" "--file-arg" path)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (out (nth 1 r)))
+    (list (nth 0 r) (len out) ms out)))
+
+;; Verify per-block revisit diagnostic deduplication (bounded output + no crash on 0.35/0.67/0.82 MB errdup),
+;; cached handler-id order with two h.catch.enter sites in one block, 65,537-deep Big-Endian smear16 lookup,
+;; and pre-pass SSA/callee interning (O(1) per visit on 3 MB SSA names and 500 KB rt_otel_* callee names).
+(def- test-air-dedup-order-and-long-ssa-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((ed350-p (cat dir "/air_errdup_350k.air"))
+         (ed670-p (cat dir "/air_errdup_670k.air"))
+         (edlfn-p (cat dir "/air_errdup_longfn.air"))
+         (edfmt-p (cat dir "/air_errdup_norefmt.air"))
+         (sm16-p (cat dir "/air_smear16_65537.air"))
+         (lssa-p (cat dir "/air_long_ssa_800x3m.air"))
+         (lcal-p (cat dir "/air_long_rt_callee.air"))
+         (_w1 (write-file ed350-p (gen-air-errdup-mod 300 1000 300 500 "f")))
+         (_w2 (write-file ed670-p (gen-air-errdup-mod 300 10000 300 500 "f")))
+         (_w3 (write-file edlfn-p (gen-air-errdup-mod 300 1 300 500 (cat "f" (gen-repeat-str "a" 500000 "")))))
+         (_w3b (write-file edfmt-p (gen-air-errdup-mod 600 100 600 500 (cat "f" (gen-repeat-str "a" 200000 "")))))
+         (_w4 (write-file sm16-p (gen-air-smear16-mod 65537)))
+         (_w5 (write-file lssa-p (gen-air-long-ssa-mod 800 3000000 360 500)))
+         (_w6 (write-file lcal-p
+                (let* ((xargs (gen-repeat-str " x" 500 ""))
+                       (lcn (cat "rt_otel_" (gen-repeat-str "z" 500000 "")))
+                       (a0 (list "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (jump (hd"))
+                       (a1 (cons "))) (block hd (" (gen-air-rot-params 0 300 0 a0)))
+                       (a2 (cons (cat ") (br c (body0) (exit))) (block body0 () (call.rt (sym " lcn ") x) (jump (hd") (gen-air-rot-params 0 300 1 a1)))
+                       (a3 (cons "))) (block exit () (call.rt (sym rt_otel_span_end) t0) (ret x)) (block pad_s () (switch x" (gen-air-rot-params 0 300 2 a2)))
+                       (a4 (cons " (default (exit)))) (block pad_t (" (gen-air-vpad-arms 0 300 xargs a3)))
+                       (a5 (gen-air-pad-params 0 500 a4)))
+                  (bytes-concat (reverse (cons ") (ret x))))" a5))))))
+         (two-catch-head
+           (cat "(air-module m (func f ((c b1) (x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io try))"
+                " (block b0 ((c b1) (x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (= (t1 i64) (call.rt (sym rt_otel_span_enter)))"
+                " (h.catch.enter (blk hA)) (h.catch.exit) (call.rt (sym rt_otel_span_end) t1)"
+                " (h.catch.enter (blk hB)) (h.catch.exit) (call.rt (sym rt_otel_span_end) t0) (ret x))"))
+         (two-catch-bad
+           (cat two-catch-head
+                " (block hA ((eA val)) (attrs handler) (call.rt (sym rt_otel_span_end) t0) (ret x))"
+                " (block hB ((eB val)) (attrs handler) (call.rt (sym rt_otel_span_end) t1) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (two-catch-ok
+           (cat two-catch-head
+                " (block hA ((eA val)) (attrs handler) (call.rt (sym rt_otel_span_end) t1) (call.rt (sym rt_otel_span_end) t0) (ret x))"
+                " (block hB ((eB val)) (attrs handler) (call.rt (sym rt_otel_span_end) t0) (ret x))))"))
+         (op-ack-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io)) (block b0 ((x i64)) (call.rt (sym rt_otel_ack_export_op) x) (ret x))))")
+         (op-fin-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io)) (block b0 ((x i64)) (call.rt (sym rt_otel_finish_shutdown_op) x) (ret x))))")
+         (enter-nodst-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((x i64)) (call.rt (sym rt_otel_span_enter)) (ret x))))")
+         (nonvar-tok-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (call.rt (sym rt_otel_span_commit) (i 0)) (call.rt (sym rt_otel_span_end) (i 0)) (call.rt (sym rt_otel_span_end) t0) (ret x))))")
+         (nonvar-commit-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (call.rt (sym rt_otel_span_commit) (i 0)) (call.rt (sym rt_otel_span_end) t0) (ret x))))")
+         (nonvar-pop-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace)) (block b0 ((x i64)) (= (t0 i64) (call.rt (sym rt_otel_span_enter))) (call.rt (sym rt_otel_span_end) (i 0)) (call.rt (sym rt_otel_span_end) t0) (ret x))))")
+         (nonvar-sync-bad
+           "(air-module m (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps trace io)) (block b0 ((x i64)) (= (s0 i64) (call.rt (sym rt_otel_sync_op_enter))) (call.rt (sym rt_otel_ring_drain_op) (i 0)) (call.rt (sym rt_otel_sync_op_exit) s0) (ret x))))")
+         (r-ed350 (run-air-file-timed ed350-p))
+         (r-ed670 (run-air-file-timed ed670-p))
+         (r-edlfn (run-air-file-timed edlfn-p))
+         (r-edfmt (bench-air-file-min-ms edfmt-p 2 nil "" -1 t))
+         (r-sm16 (bench-air-file-min-ms sm16-p 1 t "" -1 t))
+         (r-lssa (bench-air-file-min-ms lssa-p 2 t "" -1 t))
+         (r-lcal (bench-air-file-min-ms lcal-p 2 nil "" -1 t)))
+    (->> fails
+      (check "air-revisit-dedup-errdup-350k-bounded-output"
+        (and (fx= (nth 0 r-ed350) 0) (has-sub-p (nth 3 r-ed350) "(nil ")
+             (fx< (nth 1 r-ed350) 250000) (fx< (nth 2 r-ed350) 1000))
+        (cat "rc=" (str (nth 0 r-ed350)) " out=" (str (nth 1 r-ed350)) "B ms=" (str (nth 2 r-ed350))))
+      (check "air-revisit-dedup-errdup-670k-no-crash"
+        (and (fx= (nth 0 r-ed670) 0) (has-sub-p (nth 3 r-ed670) "(nil ")
+             (fx< (nth 1 r-ed670) 1500000) (fx< (nth 2 r-ed670) 1500))
+        (cat "rc=" (str (nth 0 r-ed670)) " out=" (str (nth 1 r-ed670)) "B ms=" (str (nth 2 r-ed670))))
+      (check "air-revisit-dedup-long-fn-name-no-crash"
+        (and (fx= (nth 0 r-edlfn) 0) (has-sub-p (nth 3 r-edlfn) "(nil ")
+             (fx< (nth 1 r-edlfn) 600000) (fx< (nth 2 r-edlfn) 1000))
+        (cat "rc=" (str (nth 0 r-edlfn)) " out=" (str (nth 1 r-edlfn)) "B ms=" (str (nth 2 r-edlfn))))
+      (check "air-revisit-dedup-muted-revisit-no-reformat-linear-time"
+        (and (car r-edfmt) (fx< (cdr r-edfmt) 1000))
+        (cat "ok=" (str (car r-edfmt)) " min_ms=" (str (cdr r-edfmt))))
+      (check-air-case "air-cached-handler-order-two-catch-invalid-rejected" two-catch-bad nil "does not match live top")
+      (check-air-case "air-cached-handler-order-two-catch-valid-ok" two-catch-ok t "")
+      (check-air-case "air-op-rt-ack-export-requires-sync-op-rejected" op-ack-bad nil "requires live top SYNC_OP token register")
+      (check-air-case "air-op-rt-finish-shutdown-requires-sync-op-rejected" op-fin-bad nil "requires live top SYNC_OP token register")
+      (check-air-case "air-push-enter-missing-dst-rejected" enter-nodst-bad nil "requires exactly 1 SSA token destination")
+      (check-air-case "air-commit-and-pop-nonvar-token-rejected" nonvar-tok-bad nil "requires SSA var token")
+      (check-air-case "air-commit-nonvar-token-single-rejected" nonvar-commit-bad nil "rt_otel_span_commit requires SSA var token")
+      (check-air-case "air-pop-nonvar-token-single-rejected" nonvar-pop-bad nil "rt_otel_span_end requires SSA var token")
+      (check-air-case "air-sync-op-nonvar-token-single-rejected" nonvar-sync-bad nil "rt_otel_ring_drain_op requires live top SYNC_OP token register")
+      (check "air-smap-smear16-65537-deep-join-param-ok"
+        (and (car r-sm16) (fx< (cdr r-sm16) 3000))
+        (cat "ok=" (str (car r-sm16)) " min_ms=" (str (cdr r-sm16))))
+      (check "air-long-ssa-name-interned-linear-time"
+        (and (car r-lssa) (fx< (cdr r-lssa) 800))
+        (cat "ok=" (str (car r-lssa)) " min_ms=" (str (cdr r-lssa))))
+      (check "air-long-rt-otel-callee-no-rescan-linear-time"
+        (and (car r-lcal) (fx< (cdr r-lcal) 500))
+        (cat "ok=" (str (car r-lcal)) " min_ms=" (str (cdr r-lcal)))))))
+
 ;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
@@ -919,7 +2386,18 @@
          (f10 (test-audit-air-regressions f9))
          (f11 (test-audit-frontend-regressions dir f10))
          (f12 (test-audit-xao-and-tools-regressions dir f11))
+         (f13 (test-hof-and-shadow-regressions dir f12))
+         (f14 (test-toplevel-cap-regressions dir f13))
+         (f15 (test-air-alias-and-lifo-regressions f14))
+         (f16 (test-air-scaling-regressions dir f15))
+         (f17 (test-air-merge-and-edge-regressions f16))
+         (f18 (test-air-transfer-and-trie-invariants f17))
+         (f19 (test-frontend-kv-shadow-and-erasure-regressions dir f18))
+         (f20 (test-frontend-otel-semantics-and-typechecks dir f19))
+         (f21 (test-linker-and-run-regressions dir f20))
+         (f22 (test-air-budget-and-nesting-regressions dir f21))
+         (f23 (test-air-dedup-order-and-long-ssa-regressions dir f22))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f12 0)
+    (if (fx= f23 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f12) " failure(s) ===")) 1))))
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f23) " failure(s) ===")) 1))))
