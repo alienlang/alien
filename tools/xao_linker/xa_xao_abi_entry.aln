@@ -834,8 +834,8 @@
           (values (cat "Link error: CAP_SOURCE_DEP unresolved imported symbol " sym) proots)
           (let* ((emask (if (null ehit) 0 (cdr ehit)))
                  (eff-cm (if (not (fx= (fxand cm 4) 0)) (fxor cm 2) cm))
-                 (bad (fxand emask (fxxor 2047 eff-cm))))
-            (if (not (fx= bad 0))
+                 (bad (not (fx= (fxand emask eff-cm) emask))))
+            (if bad
               (values (cat "Link error: CAP_SOURCE_DEP capability violation for "
                         (cat sym (cat " (exported mask " (cat (str emask) (cat ", checked mask " (cat (str cm) ")"))))))
                       proots)
@@ -1031,11 +1031,16 @@
 (def- xal-xao1-pack-pgraph-loop ((nds xal-VecList) (acc xal-StrList)) -> str
   (if (null nds)
     (bytes-concat (reverse acc))
-    (let* ((nd (car nds)) (nm (at nd 0)) (flg (at nd 1)) (lids (at nd 2)) (eeds (at nd 3))
-           (a1 (cons (bytes-u32 (xal-list-len lids)) (cons (bytes-u32 flg) (cons nm (cons (bytes-u32 (len nm)) acc)))))
-           (a2 (xal-xao1-pack-u32s lids a1))
-           (a3 (xal-xao1-pack-strs eeds (cons (bytes-u32 (xal-list-len eeds)) a2))))
-      (xal-xao1-pack-pgraph-loop (cdr nds) a3))))
+    (let* ((nd (car nds))
+           (nm (at nd 0))
+           (flg (at nd 1))
+           (lids (at nd 2))
+           (eeds (at nd 3)))
+      (->> (cons (bytes-u32 (xal-list-len lids)) (cons (bytes-u32 flg) (cons nm (cons (bytes-u32 (len nm)) acc))))
+        (xal-xao1-pack-u32s lids)
+        (cons (bytes-u32 (xal-list-len eeds)))
+        (xal-xao1-pack-strs eeds)
+        (xal-xao1-pack-pgraph-loop (cdr nds))))))
 
 ;; Pack parsed XAO1 `PGRAPH_NODE` list into binary bytes (empty string when empty).
 (def xal-xao1-pack-pgraph ((nds xal-VecList)) -> str
