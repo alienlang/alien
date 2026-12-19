@@ -1472,7 +1472,7 @@ static HtVerb ht_parse_verb(const char *suffix) {
     return HT_UNKNOWN;
 }
 
-static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int ht_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                            char *payload, size_t size, char *code, char *msg, size_t msg_size) {
     static const char prefix[] = "HYBRID_TBE_";
     if (strncmp(verb, prefix, sizeof(prefix) - 1)) return 0;
