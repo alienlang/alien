@@ -924,25 +924,26 @@
          (_1 (need (not (xops/expr-finite-p (map) inf-raw))
                    "unchecked (u >>> 23) - 127 exp shift must NOT be proven finite (+Inf/-Inf leak)"))
          ;; 2. Chained `select(_, k - 1, k)` depth > 1 must NOT stay proven finite (can reach -128 -> -Inf), while depth 1 IS finite!
+         (mtrue (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 0) (ir/XInt i32 1)))
          (nn0 (xops/nn-update-var (map) "k0" (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)))) ; -125.0f
-         (k1-e (ir/XSelect i32 (ir/XInt i32 1) (ir/XIBin (ir/ISubW) i32 (ir/XVar "k0") (ir/XInt i32 1)) (ir/XVar "k0")))
+         (k1-e (ir/XSelect i32 mtrue (ir/XIBin (ir/ISubW) i32 (ir/XVar "k0") (ir/XInt i32 1)) (ir/XVar "k0")))
          (nn1 (xops/nn-update-var nn0 "k1" k1-e))
-         (k2-e (ir/XSelect i32 (ir/XInt i32 1) (ir/XIBin (ir/ISubW) i32 (ir/XVar "k1") (ir/XInt i32 1)) (ir/XVar "k1")))
+         (k2-e (ir/XSelect i32 mtrue (ir/XIBin (ir/ISubW) i32 (ir/XVar "k1") (ir/XInt i32 1)) (ir/XVar "k1")))
          (nn2 (xops/nn-update-var nn1 "k2" k2-e))
          (p1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k1") (ir/XInt i32 127)) (ir/XInt i32 23))))
          (p2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k2") (ir/XInt i32 127)) (ir/XInt i32 23))))
          (_2 (need (and (xops/expr-finite-p nn1 p1) (not (xops/expr-finite-p nn2 p2)))
                    "1x floor decrement on [-125,0] is finite, 2x chained decrement must NOT be proven finite"))
          ;; 2b. Round-2 CvtS -> CvtFI32 -> XSelect(-1) chain must NOT restore E125 across stages (-126 -> -127 -> -128 = -Inf)!
-         (ct1 (ir/XSelect i32 (ir/XInt i32 1)
+         (ct1 (ir/XSelect i32 mtrue
                 (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)) (ir/XInt i32 1))
                 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904))))
          (cy1 (ir/XCvt (ir/CvtS) i32 f32 ct1))
-         (ct2 (ir/XSelect i32 (ir/XInt i32 1)
+         (ct2 (ir/XSelect i32 mtrue
                 (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy1) (ir/XInt i32 1))
                 (ir/XCvt (ir/CvtFI32) f32 i32 cy1)))
          (cy2 (ir/XCvt (ir/CvtS) i32 f32 ct2))
-         (ct3 (ir/XSelect i32 (ir/XInt i32 1)
+         (ct3 (ir/XSelect i32 mtrue
                 (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy2) (ir/XInt i32 1))
                 (ir/XCvt (ir/CvtFI32) f32 i32 cy2)))
          (cb1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct1 (ir/XInt i32 127)) (ir/XInt i32 23))))
