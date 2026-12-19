@@ -678,6 +678,8 @@ extension " app-name "Runtime {
       if let rr = renderRow, lw.endIdx > lw.firstIdx {\n        rows.reserveCapacity(Swift.Int(lw.endIdx - lw.firstIdx))
         var r = lw.firstIdx; while r < lw.endIdx { rows.append(try rr(vn.listId, Swift.UInt32(r))); r += 1 }\n      }
       out[vn.listId] = PreparedList(lw: lw, rows: rows)\n    }\n    return out\n  }
+  fileprivate struct _WireKey: Swift.Hashable { let kind: Swift.UInt8; let effKey: Swift.Int64; let aux: Swift.UInt32 }
+  fileprivate static func wireKeyOf(_ vn: AlienVNode, _ effKey: Swift.Int64) -> _WireKey { _WireKey(kind: vn.kind, effKey: effKey, aux: vn.kind == 6 ? vn.fieldId : (vn.kind == 9 ? vn.listId : 0)) }
   fileprivate static func assignWireSubtree(_ lay: LayNode, _ old: WireTree?, _ effKey: Swift.Int64,
       _ nextId: inout Swift.UInt32, _ scaleQ4: Swift.Int32, _ fullReset: Swift.Bool,
       _ oldLists: [Swift.UInt32: WireTree], _ stagedEdits: [Swift.UInt32: Swift.UInt32],
@@ -694,17 +696,34 @@ extension " app-name "Runtime {
     if vn.kind == 9, let ss = stagedScrolls[vn.listId] { sy = ss.scrollY; sseq = ss.sampleSeq }\n    else if vn.kind == 8 {
       if let mo = matchedOld, let nsy = stagedSvs[mo.wireId] { sy = nsy }\n      smax = Swift.max(0, lay.contentH - Swift.Int64(lay.h))
       if vn.jumpSeq > sjump { sy = Swift.min(smax, Swift.max(0, vn.jumpTargetQ4)); sjump = vn.jumpSeq } else { sy = Swift.min(smax, Swift.max(0, sy)) }\n    }
-    var used = matchedOld.map { [Swift.Bool](repeating: false, count: $0.children.count) } ?? []\n    var kids: [WireTree] = []; kids.reserveCapacity(lay.kids.count)
-    for cl in lay.kids {\n      let cv = cl.vn; var matchKid: WireTree? = nil
-      if let mo = matchedOld { for j in 0..<mo.children.count where !used[j] && matchIdentEq(mo.children[j], cv, cv.key) { used[j] = true; matchKid = mo.children[j]; break } }
-      kids.append(try assignWireSubtree(cl, matchKid, cv.key, &nextId, scaleQ4, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, preparedLists))\n    }
+    var kids: [WireTree] = []; kids.reserveCapacity(lay.kids.count)
+    if !lay.kids.isEmpty, let mo = matchedOld, !mo.children.isEmpty {
+      let oldCh = mo.children; let oc = oldCh.count
+      if oc <= 64 {
+        var used: Swift.UInt64 = 0
+        for cl in lay.kids {
+          let cv = cl.vn; var mk: WireTree? = nil
+          for j in 0..<oc { let b = Swift.UInt64(1) &<< j; if (used & b) == 0 && matchIdentEq(oldCh[j], cv, cv.key) { used |= b; mk = oldCh[j]; break } }
+          kids.append(try assignWireSubtree(cl, mk, cv.key, &nextId, scaleQ4, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, preparedLists))
+        }
+      } else {
+        var bk: [_WireKey: WireTree] = [:]; bk.reserveCapacity(oc)
+        for c in oldCh { let k = wireKeyOf(c.vnode, c.effKey); if bk[k] == nil { bk[k] = c } }
+        for cl in lay.kids { let cv = cl.vn; let mk = bk.removeValue(forKey: wireKeyOf(cv, cv.key)); kids.append(try assignWireSubtree(cl, mk, cv.key, &nextId, scaleQ4, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, preparedLists)) }
+      }
+    } else { for cl in lay.kids { kids.append(try assignWireSubtree(cl, nil, cl.vn.key, &nextId, scaleQ4, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, preparedLists)) } }
     var rowKids: [WireTree] = []\n    if vn.kind == 9, let pl = preparedLists[vn.listId] {
       let lw = pl.lw; sy = lw.clampedScroll; smax = lw.maxScroll; sjump = lw.stagedJumpSeq
       let bumped = lw.genBumped || ((oldList != nil) && (matchedOld == nil)) || sseq >= rolloverLimit
       if fullReset { sgen = 0; sseq = 0 } else if bumped { sgen += 1; sseq = 0 }\n      if !pl.rows.isEmpty {
-        var usedRows = matchedOld.map { [Swift.Bool](repeating: false, count: $0.rowChildren.count) } ?? []\n        for (off, rvn) in pl.rows.enumerated() {
+        rowKids.reserveCapacity(pl.rows.count)
+        let oldRw = matchedOld?.rowChildren ?? []; let rc = oldRw.count
+        var usedR: Swift.UInt64 = 0; var rbk: [_WireKey: WireTree] = [:]
+        if rc > 64 { rbk.reserveCapacity(rc); for orc in oldRw { let k = wireKeyOf(orc.vnode, orc.effKey); if rbk[k] == nil { rbk[k] = orc } } }
+        for (off, rvn) in pl.rows.enumerated() {
           _ = try layCheckQ4(Swift.Int64(off) * Swift.Int64(vn.lazyItemHQ4))\n          let r = lw.firstIdx + Swift.Int64(off); var mRow: WireTree? = nil
-          if let mo = matchedOld { for j in 0..<mo.rowChildren.count where !usedRows[j] && matchIdentEq(mo.rowChildren[j], rvn, r) { usedRows[j] = true; mRow = mo.rowChildren[j]; break } }
+          if rc > 64 { mRow = rbk.removeValue(forKey: wireKeyOf(rvn, r)) }
+          else if rc > 0 { for j in 0..<rc { let b = Swift.UInt64(1) &<< j; if (usedR & b) == 0 && matchIdentEq(oldRw[j], rvn, r) { usedR |= b; mRow = oldRw[j]; break } } }
           rowKids.append(try assignWireSubtree(try layoutRoot(rvn, lay.w, vn.lazyItemHQ4, scaleQ4), mRow, r, &nextId, scaleQ4, fullReset, oldLists, stagedEdits, stagedScrolls, stagedSvs, [:]))
         }\n      }\n    }
     return WireTree(wireId: wid, vnode: vn, effKey: effKey, lastHostRev: lhr, scrollGen: sgen, lastSampleSeq: sseq, scrollY: sy, maxScroll: smax, jumpSeq: sjump, children: kids, rowChildren: rowKids)
