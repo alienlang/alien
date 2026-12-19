@@ -2712,8 +2712,9 @@
               (vec sb pos1 pv1 nz1 fx1 in1 bg1))))))))
 ;; Read predecessor list of block `b` from dense `vec` or HAMT map `pm`.
 (def xa-air-opt-dp-preds-at (pm (b i64)) (if (vecp pm) (vec-ref pm b) (get pm b)))
-;; Read incoming edge count of block `b` from dense `i64-vec` or HAMT map `pc`.
-(def xa-air-opt-dp-pc-at (pc (b i64)) (if (i64-vecp pc) (i64-vec-ref pc b) (get pc b)))
+;; Read incoming edge count of block `b` from dense `i64-vec` or HAMT map `pc` (0 when absent).
+(def xa-air-opt-dp-pc-at (pc (b i64))
+  (if (i64-vecp pc) (i64-vec-ref pc b) (let ((v (get pc b))) (if (null v) 0 v))))
 ;; Read immediate dominator of block `b` from dense `i64-vec` or HAMT map `idom` (`nil` if unreachable/OOB).
 (def xa-air-opt-dp-idom-at (idom (b i64))
   (if (i64-vecp idom)
