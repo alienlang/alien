@@ -70,12 +70,9 @@
       ((res/Err e) (res/Err e))
       ((res/Ok c) (res/Ok (schema-of c opts)))))
 
-  ;; Compiles a schema value; small schemas (<= 512 JSON nodes) run in a scoped bump arena so dead compile temporaries
-  ;; never trigger a major GC, while large schemas compile directly on the GC heap to avoid old-space arena spills.
+  ;; Compiles a schema value under explicit options.
   (def js-compile-opts ((schema jp/JVal) (opts JsOpts)) -> (res/Result JsSchema str)
-    (if (and (null (jsopts-resources opts)) (sc/small-schema? schema 512))
-      (with-arena (compile-opts-body schema opts))
-      (compile-opts-body schema opts)))
+    (compile-opts-body schema opts))
 
   ;; Parses schema JSON text and compiles it under the default options.
   (def js-compile-text ((text str)) -> (res/Result JsSchema str)
@@ -1236,23 +1233,38 @@
       ((sc/KRef id) (if (member id refs) (fabort) (fnx id inst (fx+ depth 1) (cons id refs) steps ks)))
       (_ (fabort))))
 
-  ;; uniqueItems twin.
+  ;; Zero-alloc pairwise uniqueness for small all-short-string arrays (n <= 8, < 64B strings): 0=ok, 1=dup, -1=bail.
+  (def- uniq-strs-fast ((xs (vec jp/JVal)) (i i64) (j i64) (n i64) (steps i64)) -> i64
+    (cond
+      ((fx>= i (fx- n 1)) (pk steps 0))
+      ((fx>= j n) (uniq-strs-fast xs (fx+ i 1) (fx+ i 2) n steps))
+      (t (match (at xs i)
+           ((jp/JStr a)
+            (if (fx>= (string-length a) 64) -1
+              (match (at xs j)
+                ((jp/JStr b)
+                 (cond
+                   ((fx>= (string-length b) 64) -1)
+                   ((str-same? a b) (pk (fx- steps 1) 1))
+                   (t (uniq-strs-fast xs i (fx+ j 1) n (fx- steps 1)))))
+                (_ -1))))
+           (_ -1)))))
+
+  ;; uniqueItems twin with zero-alloc pairwise fast path for small short-string arrays (n <= 8, exact step parity).
   (def- fv-unique ((inst jp/JVal) (steps i64)) -> i64
     (match inst
       ((jp/JArr xs)
-       (let ((n (len xs)))
+       (let* ((n (vec-len xs))
+              (r0 (if (and (fx> n 1) (fx<= n 8) (fx>= steps 100)) (uniq-strs-fast xs 0 1 n steps) -1)))
          (cond
            ((fx<= n 1) (pk steps 0))
+           ((fx>= r0 0) r0)
            ((fx<= n 8)
             (bind ((r i64) (s1 i64)) (pairs-unique-budget xs 0 1 n steps)
               (if (fx< r 0) 2 (pk s1 (if (fx= r 1) 0 1)))))
-           (t
-            (let (((s0 (!map str bool)) (make-map)))
-              (bind ((r i64) (s1 i64)) (sc/keys-unique-strs xs 0 n s0 steps)
-                (cond
-                  ((fx< r 0) 2)
-                  ((fx= r 1) (pk s1 0))
-                  (t (pk s1 1)))))))))
+           (t (let (((s0 (!map str bool)) (make-map)))
+                (bind ((r i64) (s1 i64)) (sc/keys-unique-strs xs 0 n s0 steps)
+                  (if (fx< r 0) 2 (pk s1 (if (fx= r 1) 0 1)))))))))
       (_ (pk steps 0))))
 
   ;; Fast homogeneous array item validator when prefixItems is empty (tail-calls the last item).
@@ -1411,19 +1423,24 @@
   ;; Specialized flat FPlan fast validator (depth <= 20, O(1) stack fallback)
   ;; ---------------------------------------------------------------------------
 
-  ;; Linear membership check of s in a small string vector xs[i..n).
-  (def- str-in-vec? ((xs (vec str)) (i i64) (n i64) (s str)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((equal (at xs i) s) t)
-      (t (str-in-vec? xs (fx+ i 1) n s))))
+  ;; Typed string-keyed map lookup so -O2 lowers directly to the inline 1-level HAMT root probe (zero ADT return guard).
+  (def- (str-map-get v) ((m (map str v)) (k str)) -> (? v)
+    (get m k))
 
-  ;; Index of s in string vector xs[i..n), or -1 when absent.
+  ;; Typed map length so -O2 loads the map count directly without calling generic rt_b_len.
+  (def- (str-map-len v) ((m (map str v))) -> i64
+    (map-len m))
+
+  ;; Typed string equality so -O2 lowers directly to inline 64-bit word compare instead of rt_b_equal.
+  (def- str-same? ((a str) (b str)) -> bool (or (eq a b) (equal a b)))
+
+  ;; Linear membership check of s in a small string vector xs[i..n) using inline word compare (compact L1 I-cache).
+  (def- str-in-vec? ((xs (vec str)) (i i64) (n i64) (s str)) -> bool
+    (cond ((fx>= i n) nil) ((str-same? (at xs i) s) t) (t (str-in-vec? xs (fx+ i 1) n s))))
+
+  ;; Index of s in string vector xs[i..n), or -1 when absent, using inline word compare (compact L1 I-cache).
   (def- str-find-vec ((xs (vec str)) (i i64) (n i64) (s str)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((equal (at xs i) s) i)
-      (t (str-find-vec xs (fx+ i 1) n s))))
+    (cond ((fx>= i n) -1) ((str-same? (at xs i) s) i) (t (str-find-vec xs (fx+ i 1) n s))))
 
   ;; Inline SWAR check macro verifying every byte in packed little-endian word w is ASCII in [lo_k, hi_k].
   (defmacro js-swar-ok? (w lo-w chi-w hm)
@@ -1445,47 +1462,42 @@
   (defmacro len-max-ok? (maxl x xn)
     `(or (fx<= ,xn ,maxl) (len-ok-n? 1 ,maxl ,x ,xn)))
 
-  ;; Validates unboxed string x against inline SWAR2 plan p (tag 15).
+  ;; Validates unboxed string x against inline SWAR2 plan p (tag 15; compiler guarantees mask allows JStr).
   (def- fd-swar2-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
-    (let ((mask (sc/fplan-mask p)))
-      (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
-        (pk s1 1)
-        (let* ((xn (len x))
-               (pa (sc/fplan-a p))
-               (flen (fxand pa 255))
-               (s2 (fx- s1 (fx+ 1 (fxshr xn 4)))))
-          (if (not (fx= xn flen))
-            (pk s2 1)
-            (let* ((w (fxand (fxshr pa 8) 255))
-                   (o1 (fxshr pa 16))
-                   (ok (cond
-                         ((fx= w 7)
-                          (and (js-swar-ok? (bytes-u56-at x 0) (sc/fplan-b p) (sc/fplan-c p) 36170086419038336)
-                               (or (fx= o1 0)
-                                   (js-swar-ok? (bytes-u56-at x o1) (sc/fplan-d p) (sc/fplan-e p) 36170086419038336))))
-                         ((fx= w 4)
-                          (and (js-swar-ok? (bytes-u32-at x 0) (sc/fplan-b p) (sc/fplan-c p) 2155905152)
-                               (or (fx= o1 0)
-                                   (js-swar-ok? (bytes-u32-at x o1) (sc/fplan-d p) (sc/fplan-e p) 2155905152))))
-                         ((fx= w 2)
-                          (and (js-swar-ok? (bytes-u16-at x 0) (sc/fplan-b p) (sc/fplan-c p) 32896)
-                               (or (fx= o1 0)
-                                   (js-swar-ok? (bytes-u16-at x o1) (sc/fplan-d p) (sc/fplan-e p) 32896))))
-                         (t (let ((b (byte x 0))) (and (fx>= b (sc/fplan-b p)) (fx<= b (sc/fplan-c p))))))))
-              (pk s2 (if ok 0 1))))))))
+    (let* ((xn (string-length x)) (pa (sc/fplan-a p)) (flen (fxand pa 255)) (s2 (fx- s1 (fx+ 1 (fxshr xn 4)))))
+      (if (not (fx= xn flen))
+        (pk s2 1)
+        (let* ((w (fxand (fxshr pa 8) 255)) (o1 (fxshr pa 16))
+               (ok (cond
+                     ((fx= w 7)
+                      (and (js-swar-ok? (bytes-u56-at x 0) (sc/fplan-b p) (sc/fplan-c p) 36170086419038336)
+                           (or (fx= o1 0) (js-swar-ok? (bytes-u56-at x o1) (sc/fplan-d p) (sc/fplan-e p) 36170086419038336))))
+                     ((fx= w 4)
+                      (and (js-swar-ok? (bytes-u32-at x 0) (sc/fplan-b p) (sc/fplan-c p) 2155905152)
+                           (or (fx= o1 0) (js-swar-ok? (bytes-u32-at x o1) (sc/fplan-d p) (sc/fplan-e p) 2155905152))))
+                     ((fx= w 2)
+                      (and (js-swar-ok? (bytes-u16-at x 0) (sc/fplan-b p) (sc/fplan-c p) 32896)
+                           (or (fx= o1 0) (js-swar-ok? (bytes-u16-at x o1) (sc/fplan-d p) (sc/fplan-e p) 32896))))
+                     (t (let ((b (byte x 0))) (and (fx>= b (sc/fplan-b p)) (fx<= b (sc/fplan-c p))))))))
+          (pk s2 (if ok 0 1))))))
 
-  ;; Executes inline SWAR2 fixed-range string plan (tag 15).
-  (def- fd-plan-swar2 ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
-    (match inst
-      ((jp/JStr x) (fd-swar2-s p x s1))
-      (_ (let ((mask (sc/fplan-mask p))) (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1))))))
+  ;; Validates unboxed string x against inline SWAR3 plan p (tag 16: 15..21 bytes; compiler guarantees mask allows JStr).
+  (def- fd-swar3-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
+    (let* ((xn (string-length x)) (pa (sc/fplan-a p)) (flen (fxand pa 255)) (s2 (fx- s1 (fx+ 1 (fxshr xn 4)))))
+      (if (not (fx= xn flen))
+        (pk s2 1)
+        (let* ((o2 (fxshr pa 8)) (iv (sc/fplan-ivec p))
+               (ok (and (js-swar-ok? (bytes-u56-at x 0) (sc/fplan-b p) (sc/fplan-c p) 36170086419038336)
+                        (js-swar-ok? (bytes-u56-at x 7) (sc/fplan-d p) (sc/fplan-e p) 36170086419038336)
+                        (js-swar-ok? (bytes-u56-at x o2) (i64-vec-ref iv 0) (i64-vec-ref iv 1) 36170086419038336))))
+          (pk s2 (if ok 0 1))))))
 
   ;; Validates unboxed string x against string-leaf plan p (tag 3: minLength/maxLength/pattern).
   (def- fd-str-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
     (let ((mask (sc/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
         (pk s1 1)
-        (let* ((xn (len x)) (minl (sc/fplan-a p)) (maxl (sc/fplan-b p)) (pat (sc/fplan-pat p))
+        (let* ((xn (string-length x)) (minl (sc/fplan-a p)) (maxl (sc/fplan-b p)) (pat (sc/fplan-pat p))
                (st1 (if (fx>= minl 0) (fx- s1 (fx+ 1 (fxshr xn 6))) s1)))
           (if (and (fx>= minl 0) (not (len-min-ok? minl x xn)))
             (pk st1 1)
@@ -1495,18 +1507,12 @@
                 ((null pat) (pk st2 0))
                 (t (pk (fx- st2 (fx+ 1 (fxshr xn 4))) (if (pd/pat-search-n pat x xn) 0 1))))))))))
 
-  ;; Executes specialized string-leaf plan (tag 3: optional type + minLength/maxLength + optional pattern).
-  (def- fd-plan-str ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
-    (match inst
-      ((jp/JStr x) (fd-str-s p x s1))
-      (_ (let ((mask (sc/fplan-mask p))) (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1))))))
-
   ;; Executes specialized const-string plan (tag 4).
   (def- fd-plan-const ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
     (match inst
       ((jp/JStr x)
-       (let* ((mask (sc/fplan-mask p)) (s0 (sc/fplan-s0 p)) (nx (len x)))
-         (if (or (and (not (fx= mask 0)) (fx= (fxand mask 16) 0)) (not (fx= nx (len s0))))
+       (let* ((mask (sc/fplan-mask p)) (s0 (sc/fplan-s0 p)) (nx (string-length x)))
+         (if (or (and (not (fx= mask 0)) (fx= (fxand mask 16) 0)) (not (fx= nx (string-length s0))))
            (pk s1 1)
            (let ((c (fxshr nx 6)))
              (cond ((fx> (fx+ c 1) s1) 2)
@@ -1514,27 +1520,16 @@
                    (t (pk (fx- s1 c) 1)))))))
       (_ (pk s1 1))))
 
-  ;; Executes specialized type-only plan (tag 2).
-  (def- fd-plan-type ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
-    (pk s1 (if (type-ok? (sc/fplan-mask p) inst) 0 1)))
-
-  ;; Validates unboxed string x against string-enum plan p (tag 5).
+  ;; Validates unboxed string x against string-enum plan p (tag 5; compiler guarantees mask allows JStr).
   (def- fd-enum-s ((p sc/FPlan) (x str) (s1 i64)) -> i64
-    (let* ((mask (sc/fplan-mask p)) (c (fxshr (len x) 6)))
-      (cond
-        ((fx> c s1) 2)
-        ((and (not (fx= mask 0)) (fx= (fxand mask 16) 0)) (pk s1 1))
-        (t (let* ((sm (sc/fplan-names p))
-                  (hit (if (fx> (len sm) 0) (str-in-vec? sm 0 (len sm) x) (has (sc/fplan-smap p) x))))
-             (if hit
-               (let ((s2 (fx- s1 (fx+ c (sc/fplan-a p))))) (if (fx< s2 0) 2 (pk s2 0)))
-               (pk (fx- s1 c) 1)))))))
-
-  ;; Executes specialized string-enum plan (tag 5).
-  (def- fd-plan-enum ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
-    (match inst
-      ((jp/JStr x) (fd-enum-s p x s1))
-      (_ (pk s1 1))))
+    (let ((c (fxshr (string-length x) 6)))
+      (if (fx> c s1)
+        2
+        (let* ((ns (sc/fplan-names p))
+               (hit (if (fx> (vec-len ns) 0) (str-in-vec? ns 0 (vec-len ns) x) (has (sc/fplan-smap p) x))))
+          (if hit
+            (let ((s2 (fx- s1 (fx+ c (sc/fplan-a p))))) (if (fx< s2 0) 2 (pk s2 0)))
+            (pk (fx- s1 c) 1))))))
 
   ;; Executes specialized numeric-leaf plan (tag 6: JInt, JFloat, JBig).
   (def- fd-plan-num ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64)) -> i64
@@ -1554,32 +1549,33 @@
       ((jp/JBig _) (fd-node cx (sc/fplan-id p) inst depth nil steps))
       (_ (let ((mask (sc/fplan-mask p))) (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1))))))
 
-  ;; Executes specialized numeric-leaf plan for an unboxed f64 (6 register args, exact dyadic fast path for 2^-k / oddm*2^-k).
+  ;; Executes specialized numeric-leaf plan for an unboxed f64 reading unboxed bounds from fvec (zero boxed f64 guards).
   (def- fd-plan-num-f64 ((cx FCx) (p sc/FPlan) (x f64) (depth i64) (steps i64) (s1 i64)) -> i64
-    (let ((mask (sc/fplan-mask p))
-          (flags (sc/fplan-a p)))
+    (let ((mask (sc/fplan-mask p)) (flags (sc/fplan-a p)) (fv (sc/fplan-fvec p)))
       (cond
         ((and (not (fx= mask 0)) (fx= (fxand mask 8) 0) (or (fx= (fxand mask 4) 0) (not (jpt/json-integral? (jp/JFloat x))))) (pk s1 1))
         ((and (not (fx= (fxand flags 1) 0))
-              (not (if (not (fx= (fxand flags 2) 0)) (f64> x (sc/fplan-f0 p)) (or (f64> x (sc/fplan-f0 p)) (f64= x (sc/fplan-f0 p))))))
+              (let ((lo (f64-vec-ref fv 0)))
+                (not (if (not (fx= (fxand flags 2) 0)) (f64> x lo) (or (f64> x lo) (f64= x lo))))))
          (pk s1 1))
         ((and (not (fx= (fxand flags 4) 0))
-              (not (if (not (fx= (fxand flags 8) 0)) (f64< x (sc/fplan-f1 p)) (or (f64< x (sc/fplan-f1 p)) (f64= x (sc/fplan-f1 p))))))
+              (let ((hi (f64-vec-ref fv 1)))
+                (not (if (not (fx= (fxand flags 8) 0)) (f64< x hi) (or (f64< x hi) (f64= x hi))))))
          (pk s1 1))
         ((fx= (sc/fplan-b p) 0) (pk s1 0))
         ((not (let ((d (f64- x x))) (f64= d d))) (pk s1 1))
         (t
-         (let ((mk (sc/fplan-b p))
-               (sc (sc/fplan-f2 p)))
+         (let ((mk (sc/fplan-b p)) (sc (f64-vec-ref fv 2)))
            (cond
              ((fx= mk 4)
-              (let ((sf (sc/fplan-f3 p)))
+              (let ((sf (f64-vec-ref fv 3)))
                 (if (not (and (f64< x sf) (f64> x (f64- 0.0 sf))))
                   (fd-node cx (sc/fplan-id p) (jp/JFloat x) depth nil steps)
-                  (let ((y (f64* x sc)))
-                    (if (f64= (f64 (f64->int y)) y) (pk (fx- s1 1) 0) (pk s1 1))))))
+                  (let* ((y (f64* x sc)) (ya (if (f64< y 0.0) (f64- 0.0 y) y)))
+                    (if (f64= (f64- (f64+ ya 4503599627370496.0) 4503599627370496.0) ya)
+                      (pk (fx- s1 1) 0) (pk s1 1))))))
              ((fx= mk 5)
-              (let ((sf (sc/fplan-f3 p)))
+              (let ((sf (f64-vec-ref fv 3)))
                 (if (not (and (f64< x sf) (f64> x (f64- 0.0 sf))))
                   (fd-node cx (sc/fplan-id p) (jp/JFloat x) depth nil steps)
                   (let* ((y (f64* x sc)) (yi (f64->int y)))
@@ -1587,40 +1583,36 @@
              ((not (and (f64< x 1.0e15) (f64> x -1.0e15))) (fd-node cx (sc/fplan-id p) (jp/JFloat x) depth nil steps))
              ((fx= mk 2)
               (if (and (f64= (f64 (f64->int x)) x) (fx= (fxmod (f64->int x) (sc/fplan-c p)) 0))
-                (pk (fx- s1 1) 0)
-                (pk s1 1)))
+                (pk (fx- s1 1) 0) (pk s1 1)))
              (t
               (let ((y (f64* x sc)))
                 (if (not (and (f64< y 2.0e15) (f64> y -2.0e15)))
                   (fd-node cx (sc/fplan-id p) (jp/JFloat x) depth nil steps)
                   (let ((yi (if (f64< y 0.0) (fx- 0 (f64->int (f64+ (f64* y -1.0) 0.5))) (f64->int (f64+ y 0.5)))))
                     (if (and (f64= (f64/ (f64 yi) sc) x) (fx= (fxmod yi (sc/fplan-c p)) 0))
-                      (pk (fx- s1 1) 0)
-                      (pk s1 1))))))))))))
+                      (pk (fx- s1 1) 0) (pk s1 1))))))))))))
 
   ;; Cold fallback for JInt multipleOf when mant does not divide 10^(-ex).
   (def- fd-plan-num-int-dec ((cx FCx) (p sc/FPlan) (inst jp/JVal) (x i64) (depth i64) (steps i64) (s1 i64)) -> i64
-    (let ((p10 (f64->int (sc/fplan-f2 p))))
+    (let ((p10 (f64->int (f64-vec-ref (sc/fplan-fvec p) 2))))
       (if (and (fx>= x -1000000000) (fx<= x 1000000000) (fx<= p10 1000000000))
         (if (fx= (fxmod (fx* x p10) (sc/fplan-c p)) 0) (pk (fx- s1 1) 0) (pk s1 1))
         (fd-node cx (sc/fplan-id p) inst depth nil steps))))
 
   ;; Six-register loop over declared object properties (required 0..rcnt-1 first, optional rcnt..nn-1 after) with
-  ;; hoisted names/kids vectors, direct scalar leaf dispatch (skipping fd-plan), required fail-fast, and pigeonhole break.
+  ;; hoisted names/kids vectors, direct scalar/container leaf dispatch, required fail-fast, and pigeonhole break.
   ;; Caller guarantees d1 <= max-depth; st packs i:8 | found:8 | nn:8 | rcnt:8 | d1:6 | mlen:18; returns code:2 | found:8 | steps:50.
   (def- fd-obj-loop ((cx FCx) (names (vec str)) (kids (vec sc/FPlan)) (m (map str jp/JVal)) (st i64) (steps i64)) -> i64
     (let ((i (fxand st 255))
           (nn (fxand (fxshr st 16) 255)))
       (if (fx>= i nn)
         (fxor (fxshl steps 10) (fxshl (fxand (fxshr st 8) 255) 2))
-        (let* ((k (at names i))
-               (x (if (stringp k) (get m k) nil)))
+        (let ((x (str-map-get m (at names i))))
           (cond
             ((null x)
-             (let ((rcnt (fxand (fxshr st 24) 255)))
-               (if (fx< i rcnt)
-                 (fxor (fxshl (fx- steps 1) 10) 1)
-                 (fd-obj-loop cx names kids m (fx+ st 1) (fx- steps 1)))))
+             (if (fx< i (fxand (fxshr st 24) 255))
+               (fxor (fxshl (fx- steps 1) 10) 1)
+               (fd-obj-loop cx names kids m (fx+ st 1) (fx- steps 1))))
             ((fx<= steps 0) 2)
             (t
              (let* ((kp (at kids i))
@@ -1630,8 +1622,9 @@
                          ((jp/JStr xs)
                           (case (sc/fplan-tag kp)
                             ((15) (fd-swar2-s kp xs s1))
-                            ((3) (fd-str-s kp xs s1))
+                            ((16) (fd-swar3-s kp xs s1))
                             ((5) (fd-enum-s kp xs s1))
+                            ((3) (fd-str-s kp xs s1))
                             (else (fd-plan cx kp x d1 steps))))
                          ((jp/JInt xi)
                           (if (fx= (sc/fplan-tag kp) 6)
@@ -1647,9 +1640,7 @@
                                 (t (fd-plan-num-int-dec cx kp x xi d1 steps s1))))
                             (fd-plan cx kp x d1 steps)))
                          ((jp/JFloat xf)
-                          (if (fx= (sc/fplan-tag kp) 6)
-                            (fd-plan-num-f64 cx kp xf d1 steps s1)
-                            (fd-plan cx kp x d1 steps)))
+                          (if (fx= (sc/fplan-tag kp) 6) (fd-plan-num-f64 cx kp xf d1 steps s1) (fd-plan cx kp x d1 steps)))
                          (_ (fd-plan cx kp x d1 steps)))))
                (if (fx> (pk-code r) 0)
                  (fxor (fxshl (pk-steps r) 10) (pk-code r))
@@ -1657,8 +1648,7 @@
                        (mlen (fxshr st 39))
                        (s2 (pk-steps r)))
                    (if (fx= found1 mlen)
-                     (let ((rcnt (fxand (fxshr st 24) 255))
-                           (i1 (fx+ i 1)))
+                     (let ((rcnt (fxand (fxshr st 24) 255)) (i1 (fx+ i 1)))
                        (if (fx< i1 rcnt)
                          (fxor (fxshl (fx- s2 (fx- nn i1)) 10) 1)
                          (fxor (fxshl (fx- s2 (fx- nn i1)) 10) (fxshl found1 2))))
@@ -1681,7 +1671,7 @@
     (let* ((pd (sc/fplan-d p))
            (rcnt (fxand pd 255))
            (nn (fxshr pd 8))
-           (mlen (len m)))
+           (mlen (map-len m)))
       (if (fx< mlen (fx+ rcnt found0))
         (pk s1 1)
         (let* ((st0 (fxor (fxshl found0 8) (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d1 32) (fxshl mlen 39))))))
@@ -1695,7 +1685,7 @@
       (let ((mask (sc/fplan-mask p)))
         (match inst
           ((jp/JObj m)
-           (let* ((mlen (len m))
+           (let* ((mlen (str-map-len m))
                   (nn (fxshr (sc/fplan-d p) 8))
                   (d1 (fx+ depth 1)))
              (cond
@@ -1715,12 +1705,11 @@
         (let ((r (fd-plan cx ip (at xs i) d1 steps)))
           (if (fx> (pk-code r) 0) r (fd-arr-loop cx ip xs (fx+ in 1) d1 (pk-steps r)))))))
 
-  ;; Specialized 6-register array-of-objects loop hoisting item names/kids once per array (skips fd-plan + fd-plan-obj).
-  ;; meta packs i:16 | n:16 | nn:6 | rcnt:6 | akind1:2 | reqlen:6 | d2:6; returns (values packed-res bail-idx), where
-  ;; bail-idx >= 0 requests resuming fd-arr-loop at that exact index and bail-idx = -1 returns final/limit results as is.
-  (def- fd-arr-obj-loop ((cx FCx) (inames (vec str)) (ikids (vec sc/FPlan)) (xs (vec jp/JVal)) (meta i64) (steps i64)) -> (values i64 i64)
-    (let ((i (fxand meta 65535))
-          (n (fxand (fxshr meta 16) 65535)))
+  ;; Six-register array-of-objects loop hoisting item names/kids once per array (zero stack-arg spills, inline finish).
+  ;; meta packs i:16 | n:16 | nn:6 | rcnt:6 | akind1:2 | reqlen:6 | d2:6; returns (values packed-res bail-idx).
+  (def- fd-arr-obj-loop ((cx FCx) (inames (vec str)) (ikids (vec sc/FPlan)) (xs (vec jp/JVal))
+                         (meta i64) (steps i64)) -> (values i64 i64)
+    (let ((i (fxand meta 65535)) (n (fxand (fxshr meta 16) 65535)))
       (cond
         ((fx>= i n) (values (pk steps 0) -1))
         ((fx<= steps 0) (values 2 -1))
@@ -1728,19 +1717,24 @@
          (let ((s1 (fx- steps 1)))
            (match (at xs i)
              ((jp/JObj m)
-              (let* ((mlen (len m))
-                     (nn (fxand (fxshr meta 32) 63))
-                     (rcnt (fxand (fxshr meta 38) 63))
-                     (d2 (fxshr meta 52)))
+              (let* ((mlen (str-map-len m)) (nn (fxand (fxshr meta 32) 63))
+                     (rcnt (fxand (fxshr meta 38) 63)) (d2 (fxshr meta 52)))
                 (cond
                   ((fx< mlen rcnt) (values (pk s1 1) -1))
-                  ((or (fx< s1 4096) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8)))
-                   (values (pk steps 0) i))
+                  ((or (fx< s1 4096) (fx>= mlen 262143) (fx> nn (fx+ (fx* 2 mlen) 8))) (values (pk steps 0) i))
                   (t
                    (let* ((st0 (fxor (fxshl nn 16) (fxor (fxshl rcnt 24) (fxor (fxshl d2 32) (fxshl mlen 39)))))
                           (res (fd-obj-loop cx inames ikids m st0 s1))
-                          (r (fd-obj-finish cx res mlen (fx- (fxand (fxshr meta 44) 3) 1) (fxand (fxshr meta 46) 63) d2)))
-                     (if (fx> (pk-code r) 0) (values r -1) (fd-arr-obj-loop cx inames ikids xs (fx+ meta 1) (pk-steps r))))))))
+                          (code (fxand res 3)) (st1 (fxshr res 10)))
+                     (if (fx> code 0) (values (pk st1 code) -1)
+                       (let ((extra (fx- mlen (fxand (fxshr res 2) 255)))
+                             (akind (fx- (fxand (fxshr meta 44) 3) 1))
+                             (reqlen (fxand (fxshr meta 46) 63)))
+                         (cond
+                           ((or (fx< akind 0) (fx<= extra 0)) (fd-arr-obj-loop cx inames ikids xs (fx+ meta 1) (fx- st1 reqlen)))
+                           ((fx= akind 0) (values (if (or (fx<= st1 0) (fx> d2 (fcx-max-depth cx))) 2 (pk (fx- st1 1) 1)) -1))
+                           ((or (fx< st1 extra) (fx> d2 (fcx-max-depth cx))) (values 2 -1))
+                           (t (fd-arr-obj-loop cx inames ikids xs (fx+ meta 1) (fx- (fx- st1 extra) reqlen)))))))))))
              (_ (values (pk s1 1) -1))))))))
 
   ;; Specialized array-of-strings loop hoisting mask/minl/maxl/pat once per array (skips fd-plan).
@@ -1750,13 +1744,12 @@
       ((fx>= i n) (pk steps 0))
       ((fx<= steps 0) 2)
       (t
-       (let ((s1 (fx- steps 1))
-             (v (at xs i)))
+       (let ((s1 (fx- steps 1)) (v (at xs i)))
          (match v
            ((jp/JStr x)
             (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
               (pk s1 1)
-              (let* ((xn (len x))
+              (let* ((xn (string-length x))
                      (st1 (if (fx>= minl 0) (fx- s1 (fx+ 1 (fxshr xn 6))) s1)))
                 (if (and (fx>= minl 0) (not (len-min-ok? minl x xn)))
                   (pk st1 1)
@@ -1778,9 +1771,7 @@
       (let ((mask (sc/fplan-mask p)))
         (match inst
           ((jp/JArr xs)
-           (let ((n (len xs))
-                 (minit (sc/fplan-a p))
-                 (maxit (sc/fplan-b p)))
+           (let ((n (vec-len xs)) (minit (sc/fplan-a p)) (maxit (sc/fplan-b p)))
              (cond
                ((and (not (fx= mask 0)) (fx= (fxand mask 32) 0)) (pk s1 1))
                ((and (fx>= minit 0) (fx< n minit)) (pk s1 1))
@@ -1789,21 +1780,16 @@
                 (let ((ru (if (fx= (sc/fplan-c p) 1) (fv-unique inst s1) (pk s1 0))))
                   (if (or (fx> (pk-code ru) 0) (fx< (sc/fplan-d p) 0))
                     ru
-                    (let* ((ip (at (sc/fplan-kids p) 0))
-                           (itg (sc/fplan-tag ip))
-                           (d1 (fx+ depth 1))
-                           (s2 (pk-steps ru)))
+                    (let* ((ip (at (sc/fplan-kids p) 0)) (itg (sc/fplan-tag ip))
+                           (d1 (fx+ depth 1)) (s2 (pk-steps ru)))
                       (cond
                         ((and (fx= itg 7) (fx= (sc/fplan-mask ip) 64) (fx= (sc/fplan-c ip) 1)
                               (fx< n 65536) (fx< (sc/fplan-a ip) 64) (fx<= d1 20)
                               (fx<= (fx+ d1 1) (fcx-max-depth cx)) (fx>= (fcx-max-depth cx) 40) (fx>= s2 4096) (fx< s2 1000000000000000))
                          (let* ((ipd (sc/fplan-d ip))
-                                (meta (fxor (fxshl n 16)
-                                            (fxor (fxshl (fxshr ipd 8) 32)
-                                                  (fxor (fxshl (fxand ipd 255) 38)
-                                                        (fxor (fxshl (fx+ (sc/fplan-b ip) 1) 44)
-                                                              (fxor (fxshl (sc/fplan-a ip) 46)
-                                                                    (fxshl (fx+ d1 1) 52))))))))
+                                (meta (fxor (fxshl n 16) (fxor (fxshl (fxshr ipd 8) 32)
+                                       (fxor (fxshl (fxand ipd 255) 38) (fxor (fxshl (fx+ (sc/fplan-b ip) 1) 44)
+                                        (fxor (fxshl (sc/fplan-a ip) 46) (fxshl (fx+ d1 1) 52))))))))
                            (bind ((ra i64) (bi i64)) (fd-arr-obj-loop cx (sc/fplan-names ip) (sc/fplan-kids ip) xs meta s2)
                              (if (fx>= bi 0) (fd-arr-loop cx ip xs (fxor bi (fxshl n 32)) d1 (pk-steps ra)) ra))))
                         ((and (fx= itg 3) (fx<= d1 (fcx-max-depth cx)))
@@ -1811,7 +1797,7 @@
                         (t (fd-arr-loop cx ip xs (fxshl n 32) d1 s2))))))))))
           (_ (pk s1 (if (or (fx= mask 0) (type-ok? mask inst)) 0 1)))))))
 
-  ;; Executes discriminated oneOf/anyOf plan (tag 14): single lookup of disc-key s0, direct dispatch to unique branch.
+  ;; Executes discriminated oneOf/anyOf plan (tag 14): single lookup of disc-key s0, packed sig dispatch to unique branch.
   (def- fd-plan-disc ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64)) -> i64
     (let ((nb (sc/fplan-b p)))
       (if (or (fx> depth 20) (fx< s1 (fx+ (fx* nb 8) 4096)) (fx>= s1 1000000000000000) (fx< (fcx-max-depth cx) 40)
@@ -1822,8 +1808,7 @@
             (pk s1 1)
             (match inst
               ((jp/JObj m)
-               (let* ((dk (sc/fplan-s0 p))
-                      (mv (if (stringp dk) (get m dk) nil)))
+               (let ((mv (str-map-get m (sc/fplan-s0 p))))
                  (if (null mv)
                    (pk (fx- s1 (fx* nb 2)) 1)
                    (match mv
@@ -1831,14 +1816,12 @@
                       (let ((idx (str-find-vec (sc/fplan-names p) 0 nb ms)))
                         (if (fx< idx 0)
                           (pk (fx- s1 (fx* nb 2)) 1)
-                          (let* ((bp (at (sc/fplan-kids p) idx))
-                                 (mlen (len m))
+                          (let* ((bp (at (sc/fplan-kids p) idx)) (mlen (str-map-len m))
                                  (nn (fxshr (sc/fplan-d bp) 8)))
                             (if (or (fx>= mlen 262143) (fx>= nn (fx+ (fx* 2 mlen) 8)))
                               (fd-node cx (sc/fplan-id p) inst depth nil steps)
                               (let ((skip (if (fx= (sc/fplan-a p) 1) idx (fx- nb 1))))
-                                (fd-plan-obj-found cx bp m (fx+ depth 2)
-                                                   (fx- s1 (fx+ (fx* skip 2) 3)) 1)))))))
+                                (fd-plan-obj-found cx bp m (fx+ depth 2) (fx- s1 (fx+ (fx* skip 2) 3)) 1)))))))
                      (_ (pk (fx- s1 (fx* nb 2)) 1))))))
               (_ (pk s1 1))))))))
 
@@ -1864,25 +1847,21 @@
             2
             (fd-plan-some-loop cx ks (fx+ st (if (fx= (pk-code r) 0) (fx+ 1 (fxshl 1 40)) 1)) inst d1 (pk-steps r)))))))
 
-  ;; Executes specialized oneOf/anyOf plan (tags 9/11).
-  (def- fd-plan-some ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64) (lim i64)) -> i64
+  ;; Executes specialized oneOf/anyOf (lim 2/1) or allOf (lim 0) plan (tags 9/10/11).
+  (def- fd-plan-comb ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64) (lim i64)) -> i64
     (if (fx> depth 20)
       (fv-run cx (sc/fplan-id p) inst depth nil steps nil)
       (let ((mask (sc/fplan-mask p)))
         (if (and (not (fx= mask 0)) (not (type-ok? mask inst)))
           (pk s1 1)
           (let ((ks (sc/fplan-kids p)))
-            (fd-plan-some-loop cx ks (fxor (fxshl (len ks) 16) (fxshl lim 32)) inst (fx+ depth 1) s1))))))
+            (if (fx= lim 0)
+              (fd-plan-all-loop cx ks (fxshl (vec-len ks) 32) inst (fx+ depth 1) s1)
+              (fd-plan-some-loop cx ks (fxor (fxshl (vec-len ks) 16) (fxshl lim 32)) inst (fx+ depth 1) s1)))))))
 
-  ;; Executes specialized allOf plan (tag 10).
-  (def- fd-plan-all ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64) (s1 i64)) -> i64
-    (if (fx> depth 20)
-      (fv-run cx (sc/fplan-id p) inst depth nil steps nil)
-      (let ((mask (sc/fplan-mask p)))
-        (if (and (not (fx= mask 0)) (not (type-ok? mask inst)))
-          (pk s1 1)
-          (let ((ks (sc/fplan-kids p)))
-            (fd-plan-all-loop cx ks (fxshl (len ks) 32) inst (fx+ depth 1) s1))))))
+  ;; Shared non-string type-mask verdict for string-specialized plans (keeps fd-plan compact in L1 I-cache).
+  (def- fd-non-str ((p sc/FPlan) (inst jp/JVal) (s1 i64)) -> i64
+    (let ((m (sc/fplan-mask p))) (pk s1 (if (or (fx= m 0) (type-ok? m inst)) 0 1))))
 
   ;; Top-level specialized plan dispatcher (5 register args, O(1) tail-call jump table, zero GC-root spills).
   (def- fd-plan ((cx FCx) (p sc/FPlan) (inst jp/JVal) (depth i64) (steps i64)) -> i64
@@ -1890,22 +1869,20 @@
       2
       (let ((s1 (fx- steps 1)))
         (case (sc/fplan-tag p)
-          ((15) (fd-plan-swar2 p inst s1))
+          ((15) (match inst ((jp/JStr x) (fd-swar2-s p x s1)) (_ (fd-non-str p inst s1))))
+          ((16) (match inst ((jp/JStr x) (fd-swar3-s p x s1)) (_ (fd-non-str p inst s1))))
           ((7) (fd-plan-obj cx p inst depth steps s1))
-          ((3) (fd-plan-str p inst s1))
+          ((3) (match inst ((jp/JStr x) (fd-str-s p x s1)) (_ (fd-non-str p inst s1))))
           ((6) (fd-plan-num cx p inst depth steps s1))
           ((8) (fd-plan-arr cx p inst depth steps s1))
-          ((5) (fd-plan-enum p inst s1))
+          ((5) (match inst ((jp/JStr x) (fd-enum-s p x s1)) (_ (pk s1 1))))
           ((14) (fd-plan-disc cx p inst depth steps s1))
           ((4) (fd-plan-const p inst s1))
-          ((2) (fd-plan-type p inst s1))
-          ((9) (fd-plan-some cx p inst depth steps s1 2))
-          ((12)
-           (if (fx> depth 20)
-             (fv-run cx (sc/fplan-id p) inst depth nil steps nil)
-             (fd-plan cx (at (sc/fplan-kids p) 0) inst (fx+ depth 1) s1)))
-          ((10) (fd-plan-all cx p inst depth steps s1))
-          ((11) (fd-plan-some cx p inst depth steps s1 1))
+          ((2) (pk s1 (if (type-ok? (sc/fplan-mask p) inst) 0 1)))
+          ((9) (fd-plan-comb cx p inst depth steps s1 2))
+          ((12) (if (fx> depth 20) (fv-run cx (sc/fplan-id p) inst depth nil steps nil) (fd-plan cx (at (sc/fplan-kids p) 0) inst (fx+ depth 1) s1)))
+          ((10) (fd-plan-comb cx p inst depth steps s1 0))
+          ((11) (fd-plan-comb cx p inst depth steps s1 1))
           ((1) (pk s1 0))
           ((0) (pk s1 1))
           (else (fd-node cx (sc/fplan-id p) inst depth nil steps))))))
