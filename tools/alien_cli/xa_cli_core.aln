@@ -1182,15 +1182,7 @@
     (print "                            default: temp file cleaned up after run)")
     (print "  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),")
     (print "                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools")
-    (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
-    (print "  --lib-prefix <ident>      ASCII C prefix for emitted library lifecycle exports (6 core + hosted POSIX ext-bytes)")
-    (print "  --lib-tc=gs|r15           x86-64-linux --lib TC base register: gs (default) or r15 (closed bundle, no %gs/arch_prctl)")
-    (print "  --lib-shared-rt           --lib --out-obj: emit user code + module desc only (zero rt_* bodies; links with --emit-lib-rt)")
-    (print "  --emit-lib-rt             --lib --out-obj: emit one shared Alien runtime object (alien_rt.o) for --lib-shared-rt modules")
-    (print "  --rt-from <a.o,b.o,...>   Repeatable/comma-separated .o paths to shake --emit-lib-rt to exact undefined rt_* closure")
-    (print "  --freestanding            native --lib --out-obj (x86-64/aarch64-linux): zero-GC, zero-libc, 0-undef leaf .o")
-    (print "  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
-    (print "  --win64-leaf-tier2        x86-64-pc-windows-msvc --lib: allow Tier-2 bailout leaf exports (live-qualified baseline)")
+    (xac-print-help-lib)
     (xac-print-help-wasm)
     (print "  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     (print "  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
@@ -1263,6 +1255,21 @@
     (xac-print-help-freestanding)
     (xac-print-help-run)
     (print "  --help, -h                Show this help message")
+    0))
+
+;; Print the --lib, --function-sections, --freestanding, and C-ABI flags of the Target & Output help section.
+(def xac-print-help-lib () -> i64 !io
+  (progn
+    (print "  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)")
+    (print "  --lib-prefix <ident>      ASCII C prefix for emitted library lifecycle exports (6 core + hosted POSIX ext-bytes)")
+    (print "  --lib-tc=gs|r15           x86-64-linux --lib TC base register: gs (default) or r15 (closed bundle, no %gs/arch_prctl)")
+    (print "  --lib-shared-rt           --lib --out-obj: emit user code + module desc only (zero rt_* bodies; links with --emit-lib-rt)")
+    (print "  --function-sections       --lib --out-obj: emit per-function ELF .text.<sym> (--gc-sections) / Mach-O atoms (-dead_strip)")
+    (print "  --emit-lib-rt             --lib --out-obj: emit one shared Alien runtime object (alien_rt.o) for --lib-shared-rt modules")
+    (print "  --rt-from <a.o,b.o,...>   Repeatable/comma-separated .o paths to shake --emit-lib-rt to exact undefined rt_* closure")
+    (print "  --freestanding            native --lib --out-obj (x86-64/aarch64-linux): zero-GC, zero-libc, 0-undef leaf .o")
+    (print "  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries")
+    (print "  --win64-leaf-tier2        x86-64-pc-windows-msvc --lib: allow Tier-2 bailout leaf exports (live-qualified baseline)")
     0))
 
 ;; Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
@@ -1780,6 +1787,7 @@
     ((equal a "--no-actor-fastpath") "no-actor-fastpath")
     ((equal a "--lib") "lib")
     ((equal a "--lib-shared-rt") "lib-shared-rt")
+    ((or (equal a "--function-sections") (equal a "--gc-sections")) "function-sections")
     ((equal a "--emit-lib-rt") "emit-lib-rt")
     ((equal a "--freestanding") "freestanding")
     ((equal a "--wasm-no-eh") "wasm-no-eh")

@@ -1133,6 +1133,164 @@
     (let ((r (xa-lrt-x64-fix-ext-jcc-split (xa-norm-insts (car irs)) def-m seen nil thunks)))
       (xa-lrt-x64-fix-ext-jcc-irs (cdr irs) def-m (nth 1 r) (nth 2 r) (cons (nth 0 r) acc)))))
 
+;; Append forward-ordered user streamed chunks `cacc` at `base`, emitting exact `x64-pc32` for RIP-relative
+;; loads/LEAs (`prev-len >= 3`), `x64-plt32` for cross-section intra-`.text` calls/jumps/branches when `roots-v`
+;; is non-nil or `prev-len == 1` with external (`'ext`) target (`prev-len == 2` undefined intra-text branches and
+;; `.data`/`.bss` call/jmp targets raise an error).
+(def xa-obj-x64-emit-stream-cacc (cacc base text-m data-m bss-m ext-m roots-v prev-len bytes-acc rels-rev)
+  (if (null cacc)
+    (cons bytes-acc (reverse rels-rev))
+    (let ((el (car cacc)))
+      (if (pairp el)
+        (let* ((lbl (car el))
+               (abs-next (fx+ base (cdr el)))
+               (patch-off (fx- abs-next 4)))
+          (cond
+            ((fx>= prev-len 3)
+             (let* ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                    (local-p (and (eq skind 'text) (not (stringp lbl))
+                                  (or (null roots-v)
+                                      (fx= (xa-macho-i64v-floor roots-v patch-off)
+                                           (xa-macho-i64v-floor roots-v (get text-m lbl)))))))
+               (if local-p
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v 0
+                   (cons (xa-pk-u32 (fx- (get text-m lbl) abs-next)) bytes-acc) rels-rev)
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v 0
+                   (cons (xa-pk-u32 0) bytes-acc)
+                   (cons (list patch-off 'x64-pc32 skind lbl 0 abs-next) rels-rev)))))
+            ((has text-m lbl)
+             (let* ((dst (get text-m lbl))
+                    (cross (and (not (null roots-v))
+                                (not (fx= (xa-macho-i64v-floor roots-v patch-off)
+                                          (xa-macho-i64v-floor roots-v dst))))))
+               (if cross
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v 0
+                   (cons (xa-pk-u32 0) bytes-acc)
+                   (cons (list patch-off (if (or (fx= prev-len 1) (fx= prev-len 2)) 'x64-plt32 'x64-pc32) 'text lbl 0 abs-next) rels-rev))
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v 0
+                   (cons (xa-pk-u32 (fx- dst abs-next)) bytes-acc) rels-rev))))
+            (t
+             (let ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
+               (cond
+                 ((fx= prev-len 2)
+                  (error (cat "xa-obj-x64-emit-stream-cacc: undefined intra-text branch target: " (str lbl))))
+                 ((or (not (fx= prev-len 1)) (not (eq skind 'ext)))
+                  (error (cat "xa-obj-x64-emit-stream-cacc: invalid call/jmp target: " (str lbl))))
+                 (t
+                  (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v 0
+                    (cons (xa-pk-u32 0) bytes-acc)
+                    (cons (list patch-off 'x64-plt32 'ext lbl 0 abs-next) rels-rev))))))))
+        (let ((pl (if (numberp el) (fxshr el 56) 0)))
+          (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m roots-v pl (cons el bytes-acc) rels-rev))))))
+
+;; Map each user AIR function in `funcs` to `'user1-obj` (single-value non-raw-mv) or `'user-obj`.
+(def- xa-obj-x64-user-modes-loop (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((m (if (eq (xa-air-fn-user-stream-mode (car fns)) 'user1) 'user1-obj 'user-obj)))
+      (xa-obj-x64-user-modes-loop (cdr fns) (cons m acc)))))
+;; Tag user AIR functions for single-value non-raw-mv status and map each to `'user1-obj` or `'user-obj`.
+(def xa-obj-x64-user-modes (funcs fn-lbl-map)
+  (xa-obj-x64-user-modes-loop (xa-air-ipa-svnm-tag-fns-x64 funcs (xa-be-x64-fpx-label-map fn-lbl-map)) nil))
+
+;; Return the alignment mask (`7`, `15`, `31`, or `63`) for an x86-64 code alignment directive `(50)`/`(51)`/`(191)`/`(267)`, or `0`.
+(def- xa-obj-x64-align-mask-of (ins)
+  (if (not (pairp ins))
+    0
+    (let ((op (car ins)))
+      (cond
+        ((or (equal op 267) (eq op 'align64)) 63)
+        ((or (equal op 191) (eq op 'align32)) 31)
+        ((or (equal op 51) (eq op 'align16)) 15)
+        ((or (equal op 50) (eq op 'align8)) 7)
+        (t 0)))))
+;; Maximum alignment mask (`7`, `15`, `31`, or `63`) required across one user IR list.
+(def- xa-obj-x64-align-mask-ir (ir m)
+  (if (or (null ir) (fx= m 63))
+    m
+    (let ((am (xa-obj-x64-align-mask-of (car ir))))
+      (xa-obj-x64-align-mask-ir (cdr ir) (if (fx> am m) am m)))))
+;; Maximum alignment mask (`15`, `31`, or `63`) required across all streamed user IR lists.
+(def xa-obj-x64-align-mask-irs (irs m)
+  (if (or (null irs) (fx= m 63))
+    m
+    (xa-obj-x64-align-mask-irs (cdr irs) (xa-obj-x64-align-mask-ir (car irs) m))))
+;; True when string `lbl` names a standalone `xa_cz_*` callable-zone user clone.
+(def- xa-obj-x64-cz-lbl-p (lbl)
+  (and (stringp lbl) (fx>= (len lbl) 6) (string-eq-at lbl 0 "xa_cz_")))
+;; Split standalone `(0 "xa_cz_*")` user clone functions out of `exp-ir`, keeping `c_sym`/`xa_lf_fast_*`/`xa_lf_slow_*`
+;; intact in `keep-rev` for leaf metadata and unwind descriptor verification. Returns `(cons keep-ir cz-irs)`.
+(def- xa-obj-x64-split-cz-loop (xs cur-cz keep-rev cz-rev)
+  (if (null xs)
+    (cons (reverse keep-rev) (reverse (if (null cur-cz) cz-rev (cons (reverse cur-cz) cz-rev))))
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((and (equal op 0) (pairp (cdr ins)) (stringp (nth 1 ins)) (not (xa-obj-dot-lbl-p (nth 1 ins))))
+         (let ((cz1 (if (null cur-cz) cz-rev (cons (reverse cur-cz) cz-rev))))
+           (if (xa-obj-x64-cz-lbl-p (nth 1 ins))
+             (xa-obj-x64-split-cz-loop rest (list ins) keep-rev cz1)
+             (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz1))))
+        ((and (not (null cur-cz)) (fx> (xa-obj-x64-align-mask-of ins) 0) (pairp rest) (pairp (car rest))
+              (equal (car (car rest)) 0) (stringp (nth 1 (car rest))) (not (xa-obj-dot-lbl-p (nth 1 (car rest)))))
+         (let ((cz1 (cons (reverse cur-cz) cz-rev)))
+           (if (xa-obj-x64-cz-lbl-p (nth 1 (car rest)))
+             (xa-obj-x64-split-cz-loop rest (list ins) keep-rev cz1)
+             (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz1))))
+        ((not (null cur-cz))
+         (xa-obj-x64-split-cz-loop rest (cons ins cur-cz) keep-rev cz-rev))
+        (t
+         (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz-rev))))))
+;; Split standalone `xa_cz_*` callable-zone clones out of `exp-ir`, returning `(cons keep-ir cz-irs)`.
+(def xa-obj-x64-split-cz-exp (exp-ir)
+  (xa-obj-x64-split-cz-loop exp-ir nil nil nil))
+
+;; Reject `quad-label` (op `47`) directives in `.text` user IR before streaming, matching `xa-obj-x64-pass2-code`.
+(def- xa-obj-x64-reject-qlabel-ir (ir)
+  (if (null ir)
+    t
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (or (equal (car ins) 47) (equal (car ins) "quad-label") (eq (car ins) 'quad-label)))
+        (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins))))
+        (xa-obj-x64-reject-qlabel-ir (cdr ir))))))
+
+;; Peel leading alignment directives of one user IR onto `(pos, acc)` so the entry label sits at index 0 for `fenv`.
+(def- xa-obj-x64-peel-align (ir pos acc)
+  (if (null ir)
+    (list ir pos acc)
+    (let ((am (xa-obj-x64-align-mask-of (car ir))))
+      (if (fx> am 0)
+        (let ((pad (fxand (fx- 0 pos) am)))
+          (xa-obj-x64-peel-align (cdr ir) (fx+ pos pad) (xa-push-nops pad acc)))
+        (list ir pos acc)))))
+
+;; Stream user function IR lists `irs` with per-function `'user-obj`/`'user1-obj` modes (isolated per-fn `gtbl` so
+;; cross-function RIP refs emit exact relocations). Returns `(list pos sdefs cacc u-roots)` where each `u-roots`
+;; entry is `(pos1 . req-align)` for per-function `--function-sections` splitting.
+(def- xa-obj-x64-stream-user-irs-loop (irs modes pos acc sdefs rrev)
+  (if (null irs)
+    (list pos sdefs acc (reverse rrev))
+    (let* ((ir0 (car irs))
+           (pa (xa-obj-x64-peel-align ir0 pos acc))
+           (ir1 (nth 0 pa))
+           (pos1 (nth 1 pa))
+           (acc1 (nth 2 pa))
+           (mode (if (pairp modes) (car modes) 'user-obj))
+           (mrest (if (pairp modes) (cdr modes) nil)))
+      (if (null ir1)
+        (xa-obj-x64-stream-user-irs-loop (cdr irs) mrest pos1 acc1 sdefs rrev)
+        (let* ((_ (xa-obj-x64-reject-qlabel-ir ir1))
+               (sr (xa-par-stream-fn-mode ir1 (list pos1 (map) acc1) sdefs mode))
+               (out (car sr))
+               (pos2 (car out))
+               (al (fx+ (xa-obj-x64-align-mask-ir ir0 0) 1))
+               (rrev1 (if (fx> pos2 pos1) (cons (cons pos1 al) rrev) rrev)))
+          (xa-obj-x64-stream-user-irs-loop (cdr irs) mrest pos2 (nth 2 out) (cdr sr) rrev1))))))
+
+(def xa-obj-x64-stream-user-irs (irs modes pos acc sdefs)
+  (xa-obj-x64-stream-user-irs-loop irs modes pos acc sdefs nil))
+
 ;; Emit an x86-64 `--lib-shared-rt` module `.o` (ZERO `rt_*` definitions; all `rt_*` references remain undefined).
 (def- xa-lrt-emit-x64-shared-mod (cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p) (!fs-ro !try)
   (if (pairp cbs)
@@ -1160,10 +1318,11 @@
                   (list nil (nth 1 fx0) (nth 2 fx0))))
            (ncode (if (null (nth 2 fxu)) (nth 0 fx0) (xa-append-fast (nth 0 fx0) (reverse (nth 2 fxu)))))
            (u-fixed (nth 0 fxu))
-           (u-res (if (null u-fixed) (list 0 nil nil) (xa-obj-x64-stream-user-irs u-fixed nil 0 nil nil)))
+           (u-res (if (null u-fixed) (list 0 nil nil nil) (xa-obj-x64-stream-user-irs u-fixed nil 0 nil nil)))
            (u-pos (nth 0 u-res))
            (u-sdefs (nth 1 u-res))
            (u-cacc (nth 2 u-res))
+           (u-roots (nth 3 u-res))
            (u-align (if (fx> u-pos 0) (xa-obj-x64-align-mask-irs u-fixed 15) 0))
            (code-refs (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-cacc-ref-lbls u-cacc (map))))
            (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)))
@@ -1189,7 +1348,8 @@
            (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
            (_xchk (xa-obj-check-exts ext-syms allowed))
            (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
-                        (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target tgt-desc)))
+                        (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil)
+                        (cons 'target tgt-desc) (cons 'u-roots u-roots)))
            (raw-b (if stream-u
                     (xa-obj-x64-emit-bundle-with-streams ncode ndata 0 gdefs ext-syms bopts
                       u-pos u-align u-sdefs u-cacc 0 nil nil)
@@ -1228,17 +1388,22 @@
        (if (stringp (nth 2 f)) (nth 2 f) nil)) ((tbz tbnz tbz-far tbnz-far adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
        (if (stringp (nth 3 f)) (nth 3 f) nil)) (u64 (if (stringp (nth 1 f)) (nth 1 f) nil)) (else nil))))
 
-;; Rewrite AArch64 conditional branches targeting undefined external labels through 4-byte local cold thunks `(b lbl)`.
-(def- xa-lrt-a64-fix-ext-br (forms def-m seen acc thunks)
-  (if (null forms) (if (null thunks) (reverse acc) (xa-append-fast (reverse acc) (reverse thunks))) (let* ((f (car forms))
-           (op (if (pairp f) (car f) nil))
+;; Rewrite AArch64 conditional branches to undefined external labels in place as `<inverted cond> .Lext_a64_<n>; b lbl;
+;; .Lext_a64_<n>:` so the relocated `B` stays inside its owning function (no shared tail thunk crossing atoms).
+(def- xa-lrt-a64-fix-ext-br (forms def-m n acc)
+  (if (null forms) (reverse acc)
+    (let* ((f (car forms)) (op (if (pairp f) (car f) nil))
            (is-cond (case op ((bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far) t) (else nil)))
-           (lbl (if is-cond (xa-lrt-a64-form-lbl f) nil))) (if (and (stringp lbl) (null (get def-m lbl)))
-        (let* ((tlbl (cat ".Lext_a64_" lbl)) (nf (case op ((tbz tbnz tbz-far tbnz-far) (list op (nth 1 f) (nth 2 f) tlbl))
-                     (else (list op (nth 1 f) tlbl)))) (add-p (null (get seen lbl))) (seen1 (if add-p (put seen lbl t) seen))
-               (th1 (if add-p (cons (list 'b lbl) (cons (list 'lbl tlbl) thunks)) thunks)))
-          (xa-lrt-a64-fix-ext-br (cdr forms) def-m seen1 (cons nf acc) th1))
-        (xa-lrt-a64-fix-ext-br (cdr forms) def-m seen (cons f acc) thunks)))))
+           (lbl (if is-cond (xa-lrt-a64-form-lbl f) nil)))
+      (if (and (stringp lbl) (null (get def-m lbl)))
+        (let* ((sk (cat ".Lext_a64_" (str n)))
+               (inv (case op
+                      ((bcond bcond-far) (if (fx>= (xa-be-a64-cc-code (nth 1 f)) 14) nil (list 'bcond (xa-be-a64-invert-cc (nth 1 f)) sk)))
+                      ((cbz cbz-far) (list 'cbnz (nth 1 f) sk)) ((cbnz cbnz-far) (list 'cbz (nth 1 f) sk))
+                      ((tbz tbz-far) (list 'tbnz (nth 1 f) (nth 2 f) sk)) (else (list 'tbz (nth 1 f) (nth 2 f) sk)))))
+          (xa-lrt-a64-fix-ext-br (cdr forms) def-m (fx+ n 1)
+            (if (null inv) (cons (list 'b lbl) acc) (cons (list 'lbl sk) (cons (list 'b lbl) (cons inv acc))))))
+        (xa-lrt-a64-fix-ext-br (cdr forms) def-m n (cons f acc))))))
 
 ;; Collect undefined external symbol names from AArch64 code and data forms against `def-m`.
 (def- xa-lrt-a64-collect-exts-loop (forms def-m seen acc)
@@ -1263,7 +1428,7 @@
          (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) t nil)) (entry-ir (xa-lrt-a64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
          (exp-mk (xa-lrt-mark-tramp-ir exp-ir t otel-sym)) (code-all0 (xa-obj-flatten-irs-rev
                       (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
-         (code-all (xa-lrt-a64-fix-ext-br code-all0 (xa-obj-a64-label-set code-all0 (map)) (map) nil nil))
+         (code-all (xa-lrt-a64-fix-ext-br code-all0 (xa-obj-a64-label-set code-all0 (map)) 0 nil))
          (code-refs (xa-obj-a64-collect-ref-lbls code-all (map))) (udata0 (xa-be-a64-x86data-to-a64-loop
                    (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls
                      (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)) nil)) (data-all (xa-append-fast udata0 (xa-lrt-a64-mod-desc-data)))
@@ -1512,7 +1677,8 @@
                      (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
          (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td opts)))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td)))) (if apple-p
-      (xa-dwarf-obj-macho-add-eh-only (xa-obj-macho-emit (xa-obj-prune-bss-bundle bundle)))
+      (let ((pb (xa-obj-prune-bss-bundle bundle)))
+        (xa-dwarf-obj-macho-add-eh-only-syms (xa-obj-macho-emit pb) (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb))))
       (xa-dwarf-obj-add-eh-only (xa-obj-elf-emit bundle)))))
 
 ;; Return target descriptor td with the `"shared-rt"` tag on slot 7 and `!jit` denied in slot 6 (preserving all trailing slots).
@@ -1521,6 +1687,25 @@
     (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td)
                           (fxor (nth 6 td) (xa-caps-to-mask '("jit"))) (cons "shared-rt" (nth 7 td)))
       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
+
+;; Return target descriptor `td` tagged with `"gc-sec"` for `--function-sections` / `--gc-sections` dead-stripping.
+(def xa-tgt-with-gc-sec (td)
+  (if (or (null td) (xa-tgt-impl-has-p (nth 7 td) "gc-sec")) td
+    (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
+                          (cons "gc-sec" (nth 7 td)))
+      (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
+
+;; True when target descriptor `td` enables per-function section / atom dead-stripping (`--function-sections`).
+(def xa-tgt-gc-sec-p (td)
+  (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "gc-sec")))
+
+;; Emit an AArch64 ELF64 `.o` directly from raw hand-assembled AArch64 code forms and globals to `path`.
+;; Uses the ordinary `"aarch64-linux"` target descriptor (no `"gc-sec"` and no `'ro-split-ok`) so raw hand-assembled
+;; forms stay unsplit and never have cross-root `cbz`/`cbnz`/`tbz`/`tbnz`/`bcond` branches widened before emission.
+(def xa-be-a64-emit-gc-elf-file (code-forms gdefs path) !fs-rw
+  (let* ((td (xa-tgt-lookup "aarch64-linux"))
+         (bundle (xa-be-a64-emit-obj-bundle code-forms nil 0 gdefs nil td (list (cons 'lib-p t)))))
+    (progn (xa-obj-write-file path (xa-obj-elf-emit bundle)) 0)))
 
 ;; True when target descriptor `td` is compiling a `--lib-shared-rt` module.
 (def xa-tgt-shared-rt-p (td)
