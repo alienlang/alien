@@ -374,20 +374,45 @@ def run_suite(vocab_size: int, n_rounds: int = 80):
 
         assert lib.alien_fsm_matcher_init(mmem.ctypes.data, msz, vmem.ctypes.data, gmem.ctypes.data, gsz, 128) == 0
 
-        # 1. Native C-to-C: AlienFSM (.o) vs C++20 (-O3 -march=native)
-        res_alien = NativeBenchResult()
-        res_cpp = NativeBenchResult()
-        lib.run_native_bench_alien(
-            mmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
-            p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
-            ctypes.byref(res_alien),
-        )
-        lib.run_native_bench_cpp(
-            vmem.ctypes.data, gmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
-            p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
-            ctypes.byref(res_cpp),
-        )
-        assert res_alien.checksum == res_cpp.checksum, f"{wname} Alien vs C++ checksum mismatch!"
+        # 1. Native C-to-C: Interleaved ABBA (Alien -> C++ -> C++ -> Alien) to cancel thermal/boost drift!
+        def _run_alien():
+            r = NativeBenchResult()
+            assert lib.run_native_bench_alien(
+                mmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
+                p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
+                ctypes.byref(r),
+            ) == 0
+            return r
+
+        def _run_cpp():
+            r = NativeBenchResult()
+            assert lib.run_native_bench_cpp(
+                vmem.ctypes.data, gmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
+                p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
+                ctypes.byref(r),
+            ) == 0
+            return r
+
+        ra1 = _run_alien()
+        rc1 = _run_cpp()
+        rc2 = _run_cpp()
+        ra2 = _run_alien()
+        for ra_i, rc_i in ((ra1, rc1), (ra2, rc2)):
+            assert ra_i.checksum == rc_i.checksum, f"{wname} Alien vs C++ checksum mismatch!"
+
+        def _med_res(r1, r2):
+            out = NativeBenchResult()
+            for fn in ("fill_p50_us", "fill_p95_us", "fill_p99_us",
+                       "step_p50_us", "step_p95_us", "step_p99_us",
+                       "tree64_leg_us", "tree64_mask_us", "tree128_leg_us"):
+                setattr(out, fn, 0.5 * (getattr(r1, fn) + getattr(r2, fn)))
+            out.cache_hits = r1.cache_hits
+            out.cache_misses = r1.cache_misses
+            out.checksum = r1.checksum
+            return out
+
+        res_alien = _med_res(ra1, ra2)
+        res_cpp = _med_res(rc1, rc2)
 
         # 2. AlienFSM via thin CPython METH_FASTCALL extension (apples-to-apples vs TVM-FFI & PyO3!)
         import _alien_fsm_py
@@ -550,6 +575,9 @@ def run_suite(vocab_size: int, n_rounds: int = 80):
 
 if __name__ == "__main__":
     assert lib.alien_lib_init() == 0
+    aff = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    la = [round(x, 2) for x in os.getloadavg()] if hasattr(os, "getloadavg") else []
+    print(f"Bench environment: cpu_affinity={aff[:8]} (n={len(aff)}), loadavg={la}, methodology=interleaved_ABBA")
     all_res = {}
     for vs in [32000, 128256, 151936]:
         all_res[str(vs)] = run_suite(vs, n_rounds=60)
