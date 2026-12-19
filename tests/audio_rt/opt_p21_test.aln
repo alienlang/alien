@@ -905,6 +905,14 @@
 (def- mk-nested-imask ((d i64) (ix ir/IExpr)) -> ir/IExpr
   (if (fx<= d 0) ix (mk-nested-imask (fx- d 1) (ir/IMask 8 ix))))
 
+;; Build depth-`d` nested `BitsIF(((CvtFI32(g) + 127) << 23))` chain to verify linear O(|e|) `facts-cvt`.
+(def- mk-nested-bits-exp ((d i64) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let* ((i32 (ir/TI32))
+           (k (ir/XCvt (ir/CvtFI32) (ir/TF32) i32 base))
+           (sh (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k (ir/XInt i32 127)) (ir/XInt i32 23))))
+      (mk-nested-bits-exp (fx- d 1) (ir/XCvt (ir/BitsIF) i32 (ir/TF32) sh)))))
+
 ;; Verify SoC x86-64 soundness & complexity regressions: exponent/decrement Inf rejection, O(|e|) clamp & IMask, xf_state exclusion.
 (def- test-x64-soc-audit-regressions () -> i64
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -925,10 +933,34 @@
          (p2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k2") (ir/XInt i32 127)) (ir/XInt i32 23))))
          (_2 (need (and (xops/expr-finite-p nn1 p1) (not (xops/expr-finite-p nn2 p2)))
                    "1x floor decrement on [-125,0] is finite, 2x chained decrement must NOT be proven finite"))
+         ;; 2b. Round-2 CvtS -> CvtFI32 -> XSelect(-1) chain must NOT restore E125 across stages (-126 -> -127 -> -128 = -Inf)!
+         (ct1 (ir/XSelect i32 (ir/XInt i32 1)
+                (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)) (ir/XInt i32 1))
+                (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904))))
+         (cy1 (ir/XCvt (ir/CvtS) i32 f32 ct1))
+         (ct2 (ir/XSelect i32 (ir/XInt i32 1)
+                (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy1) (ir/XInt i32 1))
+                (ir/XCvt (ir/CvtFI32) f32 i32 cy1)))
+         (cy2 (ir/XCvt (ir/CvtS) i32 f32 ct2))
+         (ct3 (ir/XSelect i32 (ir/XInt i32 1)
+                (ir/XIBin (ir/ISubW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 cy2) (ir/XInt i32 1))
+                (ir/XCvt (ir/CvtFI32) f32 i32 cy2)))
+         (cb1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct1 (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (cb2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct2 (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (cb3 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 ct3 (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (_2b (need (and (xops/expr-finite-p (map) cb1)
+                         (not (xops/expr-finite-p (map) cb2))
+                         (not (xops/expr-finite-p (map) cb3)))
+                    "CvtS->CvtFI32->XSelect(-1) must allow 1x floor (-126) and reject stage 2 (-127) and stage 3 (-Inf)"))
          ;; 3. Deep 32-level nested FPmin/FPmax clamp over unproven var completes in O(|e|) without exponential blowup!
          (deep-c (mk-nested-clamp 32 (ir/XVar "unproven_x")))
          (_3 (need (not (xops/expr-finite-p (map) deep-c))
                    "32-level nested clamp over unproven var must evaluate in O(|e|) and return nil"))
+         ;; 3b. Deep 32-level nested BitsIF(((CvtFI32(g) + 127) << 23)) must evaluate all 32 levels in O(|e|) without 2^32 blowup!
+         (deep-b2 (mk-nested-bits-exp 2 (ir/XF32 0)))
+         (deep-b32 (mk-nested-bits-exp 32 (ir/XF32 0)))
+         (_3b (need (and (xops/expr-finite-p (map) deep-b2) (not (xops/expr-finite-p (map) deep-b32)))
+                    "32-level nested BitsIF(CvtFI32) must evaluate in O(|e|) (depth 2 finite, depth 32 soundly nil)"))
          ;; 4. Deep 32-level nested IMask chain simplifies in O(|ix|) to bounded inner expression.
          (ib-i (map-put (map) "i" (cons 0 15)))
          (deep-m (mk-nested-imask 32 (ir/IAdd (ir/IVar "i") (ir/IConst 256))))
