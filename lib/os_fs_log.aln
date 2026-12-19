@@ -1856,7 +1856,8 @@
                     (or (and (not (null psp)) (eq fls (spacestate-policy-floors psp))) (map-fold floor-ctr-ok-f t fls))))))))
   ;; Direct 52-bit counter check for a single modified SpaceState (zero map lookups or closures on 1-space commits).
   (def os-fs-space-ctrs-ok-1 ((sb-seq i64) (next-seq i64) (new-nsid i64) (sp SpaceState) (psp SpaceState) (d-oid i64)) -> bool
-    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq 1) 4503599627370495) (fx<= new-nsid 4503599627370495)
+    (and (fx>= sb-seq 0) (fx< sb-seq 4503599627370495) (fx>= next-seq 0) (fx< next-seq 4503599627370495)
+         (fx>= new-nsid 0) (fx<= new-nsid 4503599627370495)
          (or (eq sp psp)
              (let ((es (spacestate-entries sp)) (fls (spacestate-policy-floors sp)))
                (and (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
@@ -1870,7 +1871,9 @@
   (def os-fs-pub-counters-ok-p-delta ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
                                       (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))
                                       (dsid i64) (doids (list i64))) -> bool
-    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495) (fx<= new-nsid 4503599627370495)
+    (and (fx>= sb-seq 0) (fx< sb-seq 4503599627370495) (fx>= next-seq 0) (fx>= n-recs 0)
+         (fx<= next-seq 4503599627370495) (fx<= n-recs (fx- 4503599627370495 next-seq))
+         (fx>= new-nsid 0) (fx<= new-nsid 4503599627370495)
          (if (and (fx= (len new-spaces) 1) (fx> dsid 0))
            (let ((v (get-or new-spaces dsid nil)))
              (if (not (null v))

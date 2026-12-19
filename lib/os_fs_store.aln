@@ -983,11 +983,12 @@
            (sb (fsstorehot-sb st)) (seq0 (fsstorehot-next-seq st)) (nsid0 (fsstorecold-next-space-id sc)) (tier (fsstorecold-tier sc))
            (one-sp (fx= (len new-spaces) 1)) (es (spacestate-entries sp-new)) (flrs (spacestate-policy-floors sp-new))
            (snps (spacestate-snapshots sp-new)) (n-sn (len snps))
-           (clean-1 (and one-sp (null (fsstorecold-wiped-spaces sc)) (fx= (len (spacestatecold-fences spc)) 0) (fx= (len (spacestatecold-sync-peers spc)) 0) (fx<= n-sn 1)))
+           (clean-1 (and one-sp (eq (get new-spaces sid) sp-new) (null (fsstorecold-wiped-spaces sc)) (fx= (len (spacestatecold-fences spc)) 0) (fx= (len (spacestatecold-sync-peers spc)) 0) (fx<= n-sn 1)))
            (ctrs-ok
              (cond
                (clean-1
-                (and (fx< (superblock-sb-seq sb) 4503599627370495) (fx<= (fx+ seq0 1) 4503599627370495) (fx<= nsid0 4503599627370495)
+                (and (fx>= (superblock-sb-seq sb) 0) (fx< (superblock-sb-seq sb) 4503599627370495)
+                     (fx>= seq0 0) (fx< seq0 4503599627370495) (fx>= nsid0 0) (fx<= nsid0 4503599627370495)
                      (fx<= (spacestate-space-gen sp-new) 4503599627370495) (fx<= (spacestate-snap-op-seq sp-new) 4503599627370495)
                      (fx<= (spacestate-next-obj-id sp-new) 4503599627370495) (fx<= (spacestatecold-obj-epoch spc) 4503599627370495)
                      (cond ((fx>= d-oid 0)
@@ -1005,15 +1006,18 @@
                    ((fx> (if (fx= rt 6) (fx+ 59 (len pl)) (len pl)) (sbgeom-max-rec-payload (superblock-geom sb))) "ERR_LIMIT: exceeded")
                    ((not ctrs-ok) "ERR_LIMIT: 52-bit") ((not clean-1) "@")
                    (t (let* ((sec-res (os-fs-security-reserve-min (os-fs-profile-max-spaces tier))) (mck (spacestatecold-max-ckpt-bytes spc))
-                             (enc (spacestatecold-encrypted spc)) (sc1 (at wce 3))
+                             (csz (spacestatecold-chunk-size spc)) (enc (spacestatecold-encrypted spc))
+                             (w-ok (and (fx>= (len wce) 4) (eq (at wce 0) es))) (sc1 (if w-ok (at wce 3) nil))
                              (sl (cond ((fx= n-sn 0) 0) ((and (not (null sc1)) (eq (snapcache-snps sc1) snps) (eq (snapcache-live sc1) es)) (snapcache-meta-len sc1)) (t -1))))
-                        (if (or (fx< sl 0) (not (fx= (spacestatecold-chunk-size spc) (spacestatecold-chunk-size sppc))) (not (fx= (spacestatecold-min-cls spc) (spacestatecold-min-cls sppc)))) "@"
+                        (if (or (not w-ok) (fx< sl 0) (not (fx= (spacestatecold-min-cls spc) (spacestatecold-min-cls sppc)))) "@"
                           (let ((ord (fx+ (fxshl (fx+ 179 (len (spacestatecold-name spc))) 1) (fx+ 24 (fx+ (at wce 1) (fx+ (fx* 20 (len flrs)) (fx+ sl (if enc 28 0))))))))
-                            (cond ((or (fx> (fx+ mck sec-res) (os-fs-profile-max-ckpt tier)) (fx> (spacestatecold-max-snapshots spc) (os-fs-profile-max-snapshots tier))
+                            (cond ((or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz))) "ERR_CORRUPT: invalid Space chunk_size")
+                                  ((or (fx< mck 0) (fx> mck (fx- (os-fs-profile-max-ckpt tier) sec-res))
+                                       (fx> (spacestatecold-max-snapshots spc) (os-fs-profile-max-snapshots tier))
                                        (fx> n-sn (spacestatecold-max-snapshots spc)) (fx> (len es) (spacestatecold-max-objs spc))
                                        (and (fx= tier 1) (or (fx> (spacestatecold-max-objs spc) 240) (fx> (len es) 240))) (fx> ord mck)
                                        (fx> (spacestate-used-bytes sp-new) (spacestatecold-max-bytes spc)) (fx> (spacestate-snap-bytes sp-new) (spacestatecold-max-snap-bytes spc))
-                                       (and (fx= tier 1) enc (fx> (fx+ mck (fx+ sec-res 28)) 4224))) "ERR_QUOTA: exceeded")
+                                       (and (fx= tier 1) enc (fx> mck (fx- 4196 sec-res)))) "ERR_QUOTA: exceeded")
                                   ((or (and (spacestatecold-sync-enabled spc) (or (not (spacestatecold-sync-ceiling spc)) (not (spacestatecold-ever-synced spc))))
                                        (and enc (or (spacestatecold-sync-enabled spc) (spacestatecold-sync-ceiling spc)))) "ERR_CORRUPT: invalid")
                                   ((and (fx>= d-oid 0) (fx= n-sn 0))

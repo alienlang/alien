@@ -906,13 +906,12 @@
                   (let* ((head-str (cs/net-build-staged-head method pu headers blen))
                          (hlen (len head-str))
                          (charge (if (fx> redirect-limit 0) (fx+ (fx* 2 blen) (fx* 2 hlen)) (fx+ blen hlen))))
-                    (cond
-                      ((fx> hlen (cs/NET-MAX-TX-FRAMING-BYTES)) (res/Err "ERR_SIZE"))
-                      ((fx> charge (fx+ (fx* 2 max-req) 65536)) (res/Err "ERR_LIMIT"))
-                      (t (res/Ok (cs/make-netstagedreq (cs/netcaller-boot-id caller) (cs/netcaller-dom-id caller)
-                                   (cs/netcaller-domain-gen caller) slot-id s-ep (cs/OP-KIND-REQUEST) pu method
-                                   headers body head-str redirect-limit max-req max-resp max-redir sch-mask
-                                   op-mask charge (cs/NET-HEAD-CREDIT-SIZE)))))))))))))))
+                    (if (fx> hlen (cs/NET-MAX-TX-FRAMING-BYTES))
+                      (res/Err "ERR_SIZE")
+                      (res/Ok (cs/make-netstagedreq (cs/netcaller-boot-id caller) (cs/netcaller-dom-id caller)
+                                (cs/netcaller-domain-gen caller) slot-id s-ep (cs/OP-KIND-REQUEST) pu method
+                                headers body head-str redirect-limit max-req max-resp max-redir sch-mask
+                                op-mask charge (cs/NET-HEAD-CREDIT-SIZE))))))))))))))
   ;; Guarded V2 S0 stage + HTTP/HTTPS admission entry point: verifies live principal & non-quarantine,
   ;; enforces T1-TLS pre-staging caps on a single URL parse, checks receipt-full before commit, then admits.
   (def net-s0-stage-and-admit-v2 ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)

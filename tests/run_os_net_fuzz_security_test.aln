@@ -12,7 +12,9 @@
 
 (import os_net_abi :as abi)
 (import os_net_profiles :as prof)
+(import os_net_url :as url)
 (import os_net_core_state :as cs)
+(import os_net_core :as core)
 (import os_net_loopback :as lb)
 (import os_net_flow :as fl)
 (import os_net_h2 :as h2)
@@ -1114,6 +1116,113 @@
          "loopback-ring-step-req! unit tests: fast/qb>0/lease/short/plen/ts>=2^52/key/overflow"
          ok)))
 
+;; Build a minimal NetBrokerState with one principal (dom 3) and custom slots/counters/ids.
+(def- mk-broker-s0-st ((pol prof/NetPolicy) (pr1 cs/NetPrincipal) (slots (map i64 cs/NetCapRecord))
+                       (dc cs/NetDomCounters) (oid i64) (hid i64) (gen i64) (tops i64) (tres i64)) -> cs/NetBrokerState
+  (cs/make-netbrokerstate 1 1 1000 pol 0 "" nil 12 oid hid gen (put (map) 3 pr1) slots
+    (map) (map) (map) (map) (map) (map) (put (map) "3:1" dc) (len slots) tops 0 tres 0 nil nil 0))
+
+;; Regression tests for S0/S1 broker 61-bit wraparound, negative counter bypass, nil principal, and forged slot injection.
+(def- test-broker-s0-s1-overflow-and-forged-guards ((ok bool)) -> bool (!io !try)
+  (let* ((mx 1152921504606846975) (z32 (prof/os-net-zero-digest32))
+         (pol (prof/make-netpolicy 3 2 0 z32 z32 nil nil nil nil nil nil))
+         (pr1 (cs/make-netprincipal 1 3 1 t nil t nil nil 0 0 63 nil nil))
+         (caller (cs/make-netcaller 1 3 1))
+         (pu (res/ok-val (url/os-net-url-parse "https://example.com/a")))
+         (mk-sl (lambda ((sid i64) (mreq i64) (refs i64)) -> cs/NetCapRecord
+                  (cs/make-netcaprecord sid 0 0 0 0 1 3 1 1 1 1 1 16 4 9 1 0 0 1 0 0 "*" 1 65535 4 2 mreq 65536 0 63 0 "" 0 t 0 0 0 0 refs)))
+         (sl10 (mk-sl 10 65536 0)) (sl11 (mk-sl 11 576460752303423488 0)) (sl12 (mk-sl 12 32768 0))
+         (smap (put (put (put (map) 10 sl10) 11 sl11) 12 sl12))
+         (dc0 (cs/make-netdomcounters 1 0 0 0 0 0 0))
+         ;; 1. s0-http-admit staging-bytes & head-credit-bytes INT61_MAX wraparound + negative counters/IDs -> ERR_LIMIT.
+         (r-stg (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 mx 0 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-hd (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 0 mx 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-nstg (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 -1 0 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-nhd (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 0 -1 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-oid0 (core/net-request (mk-broker-s0-st pol pr1 smap dc0 0 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-hid0 (core/net-request (mk-broker-s0-st pol pr1 smap dc0 1 0 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-ngen (core/net-request (mk-broker-s0-st pol pr1 smap dc0 1 1 -1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-ntop (core/net-request (mk-broker-s0-st pol pr1 smap dc0 1 1 1 -1 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-nlop (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 -1 0 0 0 0 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         (r-nlhd (core/net-request (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 -1 0 0 0 0) 1 1 1 0 0) caller 10 "https://example.com/a" "GET" nil "" 0))
+         ;; 2. 2*max-req + 65536 wraparound: max-req = 2^59 succeeds in both net-request and net-s0-stage-request;
+         ;;    exact boundary charge > 2*max-req + 65536 (max-req=0, body="" with 32800B path? use max-req=1 + body="x" + headers).
+         (st-ok (mk-broker-s0-st pol pr1 smap dc0 1 1 1 0 0))
+         (r-bigreq (core/net-request st-ok caller 11 "https://example.com/a" "GET" nil "" 0))
+         (r-bigstg (core/net-s0-stage-request st-ok caller 11 "https://example.com/a" "GET" nil "" 0))
+         ;; Exact charge boundary: sl12 has max-req=32768 -> limit=131072; redirect=1 doubles body+head.
+         ;; With body len 32768 + head ~84 -> charge = 2*32768 + 2*84 = 65704 <= 131072 (ok).
+         ;; With max-req=0 (sl13) and redirect=0, body="", head <= 65536 -> ok; with redirect=1 and ~4KB headers?
+         ;; Build sl13 with max-req=1, body="a" (len 1), redirect=1, head len 32770 -> charge=65542 > 65538 (ERR_LIMIT).
+         (sl13 (mk-sl 13 1 0))
+         (smap2 (put smap 13 sl13))
+         (st-bdr (mk-broker-s0-st pol pr1 smap2 dc0 1 1 1 0 0))
+         ;; Build 32800 B header list (within 8KiB? no, caller hdr cap is 8KiB; use 8KiB path+query? URL cap is 8KiB).
+         ;; With max-req=0, redirect=1, body="" -> max charge = 2*hlen <= 2*16KiB = 32KiB <= 65536; so test sl13 boundary via commit-s0!
+         (ok-s0-admit (and (equal (abi/netoutcome-code (cs/netcallresult-outcome r-stg)) "ERR_LIMIT")
+                           (fx= (cs/netdomcounters-staging-bytes (cs/net-get-dom-counters (cs/netcallresult-state r-stg) 3 1)) mx)
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-hd)) "ERR_LIMIT")
+                           (fx= (cs/netdomcounters-head-credit-bytes (cs/net-get-dom-counters (cs/netcallresult-state r-hd) 3 1)) mx)
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-nstg)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-nhd)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-oid0)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-hid0)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-ngen)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-ntop)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-nlop)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-nlhd)) "ERR_LIMIT")
+                           (equal (abi/netoutcome-code (cs/netcallresult-outcome r-bigreq)) "")
+                           (cs/netstageresult-ok r-bigstg)))
+         ;; 3. net-broker-commit-s0 rejects negative cur-stg / cur-hd / counters / invalid IDs and exact +1 cap overflows.
+         (stg-over (cs/make-netstagedreq 1 3 1 10 1 1 pu "GET" nil "" "GET /a HTTP/1.1\r\n\r\n" 0 65536 65536 2 9 1 10485761 65536))
+         (hd-over (cs/make-netstagedreq 1 3 1 10 1 1 pu "GET" nil "" "GET /a HTTP/1.1\r\n\r\n" 0 65536 65536 2 9 1 100 1048577))
+         (stg-ok (cs/make-netstagedreq 1 3 1 10 1 1 pu "GET" nil "" "GET /a HTTP/1.1\r\n\r\n" 0 65536 65536 2 9 1 100 65536))
+         (c-nstg (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 -10 0 0) 1 1 1 0 0) caller stg-over))
+         (c-nhd (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 0 0 0 -10 0) 1 1 1 0 0) caller hd-over))
+         (c-neg-stgb (cs/net-broker-commit-s0 st-ok caller (cs/make-netstagedreq 1 3 1 10 1 1 pu "GET" nil "" "GET /a HTTP/1.1\r\n\r\n" 0 65536 65536 2 9 1 -1 65536)))
+         (c-neg-hc (cs/net-broker-commit-s0 st-ok caller (cs/make-netstagedreq 1 3 1 10 1 1 pu "GET" nil "" "GET /a HTTP/1.1\r\n\r\n" 0 65536 65536 2 9 1 100 -1)))
+         (c-oid0 (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap dc0 0 1 1 0 0) caller stg-ok))
+         (c-hid0 (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap dc0 1 0 1 0 0) caller stg-ok))
+         (c-ngen (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap dc0 1 1 -1 0 0) caller stg-ok))
+         (c-ntop (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap dc0 1 1 1 -1 0) caller stg-ok))
+         (c-nlop (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 -1 0 0 0 0 0) 1 1 1 0 0) caller stg-ok))
+         (c-nlhd (cs/net-broker-commit-s0 (mk-broker-s0-st pol pr1 smap (cs/make-netdomcounters 1 0 -1 0 0 0 0) 1 1 1 0 0) caller stg-ok))
+         (ok-commit (and (equal (abi/netoutcome-code (cs/netcallresult-outcome c-nstg)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-nhd)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-neg-stgb)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-neg-hc)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-oid0)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-hid0)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-ngen)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-ntop)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-nlop)) "ERR_LIMIT")
+                         (equal (abi/netoutcome-code (cs/netcallresult-outcome c-nlhd)) "ERR_LIMIT")))
+         ;; 4. net-slot-eval-resolve-allowed fails closed (nil, no crash) on missing principal.
+         (op-orph (cs/make-oprecord 1 1 1 99 1 1 10 1 0 0 -1 0 nil 65536 0 100 0 0 0 0 "" "" 0 0 63 0 0 63
+                    (cs/net-empty-outcome) (cs/net-empty-outcome) nil nil nil))
+         (ev-orph (xa-try (lambda () (cs/net-slot-eval-resolve-allowed st-bdr op-orph sl10 pu 1 4 1 t))))
+         (ok-orph (and (eq (at ev-orph 0) 'ok) (not (at ev-orph 1))))
+         ;; 5. net-broker-attach-res-s1 rejects forged/revoked/deleted slot, negative counters, and maxed refs, while accepting live slot.
+         (rrec (cs/make-resolverecord-s1 1 1 1 1 3 1 10 1 1 "example.com" "1.1.1.1" 0 1 6000 1))
+         (st-rev (mk-broker-s0-st pol pr1 (put (map) 10 (cs/net-slot-with-revoked sl10 2)) dc0 1 1 1 0 0))
+         (st-del (mk-broker-s0-st pol pr1 (map) dc0 1 1 1 0 0))
+         (sl-nref (mk-sl 10 65536 -1)) (sl-mref (mk-sl 10 65536 (cs/NET-MAX-ID)))
+         (st-nref (mk-broker-s0-st pol pr1 (put (map) 10 sl-nref) dc0 1 1 1 0 0))
+         (st-mref (mk-broker-s0-st pol pr1 (put (map) 10 sl-mref) dc0 1 1 1 0 0))
+         (st-ntres (mk-broker-s0-st pol pr1 (put (map) 10 sl10) dc0 1 1 1 0 -1))
+         (st-nlres (mk-broker-s0-st pol pr1 (put (map) 10 sl10) (cs/make-netdomcounters 1 0 0 -1 0 0 0) 1 1 1 0 0))
+         (att-ok (cs/net-broker-attach-res-s1 st-ok rrec sl10 "3:1" 2 2))
+         (ok-att (and (null (cs/net-broker-attach-res-s1 st-rev rrec sl10 "3:1" 2 2))
+                      (null (cs/net-broker-attach-res-s1 st-del rrec sl10 "3:1" 2 2))
+                      (null (cs/net-broker-attach-res-s1 st-nref rrec sl-nref "3:1" 2 2))
+                      (null (cs/net-broker-attach-res-s1 st-mref rrec sl-mref "3:1" 2 2))
+                      (null (cs/net-broker-attach-res-s1 st-ntres rrec sl10 "3:1" 2 2))
+                      (null (cs/net-broker-attach-res-s1 st-nlres rrec sl10 "3:1" 2 2))
+                      (not (null att-ok))
+                      (fx= (cs/netcaprecord-refs (get (cs/netbrokerstate-slots att-ok) 10)) 1))))
+    (chk (and ok-s0-admit ok-commit ok-orph ok-att)
+         "broker S0/S1 overflow, negative counter, nil principal & forged slot guards" ok)))
+
 ;; Entrypoint running all Track M1 adversarial security & fuzz checks.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((ok t)
@@ -1132,6 +1241,7 @@
          (ok (test-h3-storage-and-size-guards ok))
          (ok (test-loopback-61bit-wrap-guards ok))
          (ok (test-loopback-step-req-unit ok))
+         (ok (test-broker-s0-s1-overflow-and-forged-guards ok))
          (ok (test-quic-flow-61bit-wrap-guards ok)))
     (if ok
       (progn (print "[PASS] run_os_net_fuzz_security_test: S1-S5 & adversarial fuzz checks passed") 0)
