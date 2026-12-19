@@ -52,6 +52,7 @@
            (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.LazyListState\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
            (if has-sv "import androidx.compose.foundation.ScrollState\nimport androidx.compose.foundation.rememberScrollState\n" "")
            (if (or has-bg has-dt-btn has-tog) "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
+           (if (nf/mf-has-vnode? mf 4) "import androidx.compose.foundation.text.BasicText\n" "")
            (if has-tf "import androidx.compose.foundation.text.KeyboardOptions\n" "")
            (if has-sv "import androidx.compose.foundation.verticalScroll\n" "")
            (if has-alert "import androidx.compose.material3.AlertDialog\n" "")
@@ -63,7 +64,7 @@
            (if (or has-dt-btn has-tog) "import androidx.compose.material3.ProvideTextStyle\nimport androidx.compose.material3.Surface\n" "")
            (if has-sheet "import androidx.compose.material3.rememberModalBottomSheetState\n" "")
            (if has-tog "import androidx.compose.material3.Switch\n" "")
-           (if (or (nf/mf-has-vnode? mf 4) has-btn has-tf has-alert) "import androidx.compose.material3.Text\n" "")
+           (if (or has-btn has-tf has-alert) "import androidx.compose.material3.Text\n" "")
            (if has-alert "import androidx.compose.material3.TextButton\n" "")
            (if has-ref "import androidx.compose.material3.pulltorefresh.PullToRefreshBox\n" ""))))
   ;; Emit Compose runtime, UI layout/focus/input, and JVM concurrency imports tailored to mf.
@@ -107,7 +108,7 @@ import androidx.compose.runtime.compositionLocalOf\nimport androidx.compose.runt
            (if (or has-a11y has-gest has-dt-btn has-tog has-pres)
              "import androidx.compose.ui.semantics.CustomAccessibilityAction\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.customActions\nimport androidx.compose.ui.semantics.disabled\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.onClick\nimport androidx.compose.ui.semantics.onLongClick\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\nimport androidx.compose.ui.semantics.toggleableState\nimport androidx.compose.ui.state.ToggleableState\n"
              "")
-           (if (nf/mf-has-vnode? mf 4) "import androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
+           (if (nf/mf-has-vnode? mf 4) "import androidx.compose.ui.text.TextStyle\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
            (if has-tf
              "import androidx.compose.ui.text.input.ImeAction\nimport androidx.compose.ui.text.input.KeyboardType\nimport androidx.compose.ui.text.input.PasswordVisualTransformation\nimport androidx.compose.ui.text.input.VisualTransformation\n"
              "")

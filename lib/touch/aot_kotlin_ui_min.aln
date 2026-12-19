@@ -309,7 +309,7 @@ public fun " app-name "AppEntry() {
            "import androidx.compose.foundation.layout.height\nimport androidx.compose.foundation.layout.heightIn\nimport androidx.compose.foundation.layout.systemBars\nimport androidx.compose.foundation.layout.union\nimport androidx.compose.foundation.layout.width\nimport androidx.compose.foundation.layout.widthIn\nimport androidx.compose.foundation.layout.windowInsetsPadding\n"
            (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
            (if has-bg "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
-           (if has-txt "import androidx.compose.material3.Text\n" "")
+           (if has-txt "import androidx.compose.foundation.text.BasicText\n" "")
            "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.CompositionLocalProvider\nimport androidx.compose.runtime.DisposableEffect\nimport androidx.compose.runtime.LaunchedEffect\nimport androidx.compose.runtime.MutableState\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.key\nimport androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.setValue\nimport androidx.compose.ui.Modifier\n"
            (if has-bg "import androidx.compose.ui.draw.clip\n" "")
            (if (or has-txt has-bg) "import androidx.compose.ui.graphics.Color\n" "")
@@ -322,7 +322,7 @@ public fun " app-name "AppEntry() {
            (if has-a11y
              "import androidx.compose.ui.platform.testTag\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\n"
              "")
-           (if has-txt "import androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
+           (if has-txt "import androidx.compose.ui.text.TextStyle\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
            (if has-lay "import androidx.compose.ui.unit.Constraints\n" "") "import androidx.compose.ui.unit.LayoutDirection\nimport androidx.compose.ui.unit.dp\n"
            (if has-txt "import androidx.compose.ui.unit.sp\n" "")
            "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n")))
@@ -784,7 +784,7 @@ private fun Modifier." app-name "BoundScrollHeight(fallbackMaxHQ4: Int): Modifie
     val maxRep = " app-name "MaxRepForWidth(widthVal)
     val maxPx = kotlin.math.floor((kotlin.math.max(1, fallbackMaxHQ4) / 16.0) * density.toDouble() + 0.5).toInt().coerceAtLeast(1)
     val hi = maxPx.coerceAtLeast(constraints.minHeight).coerceAtMost(maxRep)
-    constraints.copy(minHeight = constraints.minHeight.coerceAtMost(hi), maxHeight = hi)
+    androidx.compose.ui.unit.Constraints(constraints.minWidth, constraints.maxWidth, constraints.minHeight.coerceAtMost(hi), hi)
   }
   val p = measurable.measure(c)
   layout(p.width, p.height) { p.placeRelative(0, 0) }
@@ -908,8 +908,9 @@ private fun " app-name "RenderNode(
       val fw = FontWeight(" app-name "FindI32Prop(vn, 4, 400).coerceIn(100, 900))
       val ta = when (" app-name "FindI32Prop(vn, 15, 0)) { 1 -> TextAlign.Center; 2 -> TextAlign.End; else -> TextAlign.Start }
       val ml = " app-name "FindI32Prop(vn, 14, 0)
-      Text(text = " app-name "FindStrProp(vn, 100), modifier = mod, color = fg, fontSize = fs,
-        fontWeight = fw, textAlign = ta, maxLines = if (ml > 0) ml else Int.MAX_VALUE)
+      BasicText(text = " app-name "FindStrProp(vn, 100), modifier = mod,
+        style = TextStyle(color = fg, fontSize = fs, fontWeight = fw, textAlign = ta),
+        maxLines = if (ml > 0) ml else Int.MAX_VALUE)
     }\n")
              "")
            (if has-ll

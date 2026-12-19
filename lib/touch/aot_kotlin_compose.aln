@@ -60,7 +60,7 @@ private fun " app-name "FindBind(vn: " app-name "Runtime.AlienVNode, evKind: Int
 private fun Modifier." app-name "BoundScrollHeight(fallbackMaxHQ4: Int): Modifier = this.layout { measurable, constraints ->\n  val c = if (constraints.hasBoundedHeight) constraints\n  else {
     val widthVal = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth\n    val maxRep = " app-name "MaxRepForWidth(widthVal)\n    val maxPx = kotlin.math.floor((kotlin.math.max(1, fallbackMaxHQ4) / 16.0) * density.toDouble() + 0.5).toInt().coerceAtLeast(1)
     val hi = maxPx.coerceAtLeast(constraints.minHeight).coerceAtMost(maxRep)\n    val lo = constraints.minHeight.coerceAtMost(hi)
-    constraints.copy(minHeight = lo, maxHeight = hi)\n  }\n  val p = measurable.measure(c)\n  layout(p.width, p.height) { p.placeRelative(0, 0) }\n}\n")
+    androidx.compose.ui.unit.Constraints(constraints.minWidth, constraints.maxWidth, lo, hi)\n  }\n  val p = measurable.measure(c)\n  layout(p.width, p.height) { p.placeRelative(0, 0) }\n}\n")
            "")
          "
 private fun " app-name "ChildAvailHQ4(vn: " app-name "Runtime.AlienVNode, availHQ4: Int): Int {\n  val s = vn.style\n  val base = if (s.hQ4 >= 0) s.hQ4
@@ -793,7 +793,7 @@ private fun " app-name "RenderNode(
       val fw = FontWeight(" app-name "FindI32Prop(vn, 4, 400).coerceIn(100, 900))
       val ta = when (" app-name "FindI32Prop(vn, 15, 0)) { 1 -> TextAlign.Center; 2 -> TextAlign.End; else -> TextAlign.Start }
       val ml = " app-name "FindI32Prop(vn, 14, 0)
-      Text(text = " app-name "FindStrProp(vn, 100), modifier = mod, color = fg, fontSize = fs,\n        fontWeight = fw, textAlign = ta, maxLines = if (ml > 0) ml else Int.MAX_VALUE)\n    }\n")
+      BasicText(text = " app-name "FindStrProp(vn, 100), modifier = mod,\n        style = TextStyle(color = fg, fontSize = fs, fontWeight = fw, textAlign = ta),\n        maxLines = if (ml > 0) ml else Int.MAX_VALUE)\n    }\n")
              "")
            (if has-btn
              (cat "    5 -> {
