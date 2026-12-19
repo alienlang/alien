@@ -1,0 +1,249 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
+;;; for Alien vs Rattle (anthropics/rattle) head-to-head results (bench/rattle/results.json).
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;;   - rattle-awfy-{light,dark}.svg
+;;;   - rattle-toolchain-{light,dark}.svg
+;;; Usage: ./build/alien-run --lib-dir lib bench/rattle/gen_charts.aln [--root <dir>] [--check]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Read an integer or float JSON field safely as f64.
+(def- jnum ((m (map str any)) (k str) (d f64)) -> f64
+  (let ((v (get m k)))
+    (cond ((f64p v) v) ((integerp v) (f64 v)) (t d))))
+
+;; Parse optional --root <dir> and --check flags.
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> (list any)
+  (cond
+    ((null args) (list root chk))
+    ((and (equal (car args) "--root") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (car (cdr args)) chk))
+    ((equal (car args) "--check")
+     (parse-args (cdr args) root t))
+    (t (error (cat "rattle gen_charts: unknown arg: " (car args))))))
+
+;; Escape XML entities in SVG text nodes.
+(def- xml-esc ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+;; Format non-negative f64 with 1, 2, or 3 decimal places.
+(def- fmt-dec ((val f64) (digits i64)) -> str
+  (let* ((sc (cond ((fx= digits 3) 1000) ((fx= digits 2) 100) (t 10)))
+         (scale (cond ((fx= digits 3) 1000.0) ((fx= digits 2) 100.0) (t 10.0)))
+         (n (int (f64+ (f64* val scale) 0.5)))
+         (whole (fx/ n sc))
+         (frac (fxmod n sc)))
+    (cond
+      ((fx= digits 1) (cat (str whole) "." (str frac)))
+      ((fx= digits 2) (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+      (t (cat (str whole) "."
+              (cond ((fx< frac 10) (cat "00" (str frac)))
+                    ((fx< frac 100) (cat "0" (str frac)))
+                    (t (str frac))))))))
+
+;; Scale bar pixel width into [10, max-w].
+(def- bar-w ((v f64) (vmax f64) (max-w i64)) -> i64
+  (if (not (f64> vmax 0.0))
+    12
+    (let ((w (int (f64+ (f64* (f64/ v vmax) (f64 max-w)) 0.5))))
+      (cond ((fx< w 10) 10) ((fx> w max-w) max-w) (t w)))))
+
+;; Light/Dark GitHub SVG palette.
+(def- theme-pal ((dark bool)) -> (list str)
+  (if dark
+    (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#1f3d2b" "#56d364" "#2d2210" "#e3b341")
+    (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#dafbe1" "#116329" "#fff8c5" "#7d4e00")))
+
+;; Read median ms from an arm map (supports time_ms.median).
+(def- arm-ms ((row (map str any)) (arm-key str)) -> f64
+  (let ((a (get row arm-key)))
+    (cond
+      ((f64p a) a)
+      ((integerp a) (f64 a))
+      ((mapp a)
+       (let ((tm (get a "time_ms")))
+         (cond
+           ((mapp tm) (jnum tm "median" 0.0))
+           ((f64p tm) tm)
+           ((integerp tm) (f64 tm))
+           (t (jnum a "median_ms" (jnum a "median" 0.0))))))
+      (t 0.0))))
+
+;; Render one compact AWFY row (green bar/pill when Alien wins, amber WIP pill when trailing).
+(def- render-awfy-row ((y i64) (name str) (row (map str any)) (pal (list str))) -> str
+  (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
+         (g (nth 5 pal)) (bl (nth 6 pal))
+         (st (j/jget-str row "status" "wip"))
+         (win (equal st "win"))
+         (pbg (if win (nth 7 pal) (nth 9 pal)))
+         (pfg (if win (nth 8 pal) (nth 10 pal)))
+         (bar-col (if win g (nth 10 pal)))
+         (ratio (jnum row "ratio_alien_over_rattle" 1.0))
+         (al-ms (arm-ms row "alien"))
+         (rbest-k (j/jget-str row "rattle_best_arm" "rattle_plain"))
+         (rt-ms (arm-ms row rbest-k))
+         (vmax (if (f64> al-ms rt-ms) al-ms rt-ms))
+         (wa (bar-w al-ms vmax 136))
+         (wr (bar-w rt-ms vmax 136))
+         (badge (if win
+                  (cat (fmt-dec (if (f64> ratio 0.0) (f64/ 1.0 ratio) 1.0) 2) "x #1")
+                  (cat (fmt-dec ratio 2) "x WIP")))
+         (val-s (cat (fmt-dec al-ms 1) " / " (fmt-dec rt-ms 1) " ms")))
+    (cat
+      "  <text x=\"16\" y=\"" (str (fx+ y 9)) "\" class=\"l\" fill=\"" fg "\">" (xml-esc name) "</text>\n"
+      "  <rect x=\"84\" y=\"" (str y) "\" width=\"136\" height=\"6\" rx=\"2\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"84\" y=\"" (str y) "\" width=\"" (str wa) "\" height=\"6\" rx=\"2\" fill=\"" bar-col "\"/>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 8)) "\" width=\"136\" height=\"5\" rx=\"2\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 8)) "\" width=\"" (str wr) "\" height=\"5\" rx=\"2\" fill=\"" bl "\"/>\n"
+      "  <text x=\"306\" y=\"" (str (fx+ y 10)) "\" text-anchor=\"end\" class=\"v\" fill=\"" mut "\">" val-s "</text>\n"
+      "  <rect x=\"312\" y=\"" (str (fx- y 1)) "\" width=\"62\" height=\"15\" rx=\"7.5\" fill=\"" pbg "\"/>\n"
+      "  <text x=\"343\" y=\"" (str (fx+ y 10)) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" badge "</text>\n")))
+
+;; Recursively render all 14 canonical AWFY rows.
+(def- render-awfy-rows ((awfy (map str any)) (names (list str)) (y i64) (pal (list str)) (acc str)) -> str
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (row (get awfy nm)))
+      (render-awfy-rows awfy (cdr names) (fx+ y 22) pal (cat acc (render-awfy-row y nm row pal))))))
+
+;; Build complete AWFY 14/14 Alien vs Rattle SVG card.
+(def- build-awfy-card ((doc (map str any)) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (g (nth 5 pal)) (bl (nth 6 pal)) (am (nth 10 pal))
+         (awfy (get doc "awfy"))
+         (cat-aw (get (get (get doc "summary") "categories") "awfy_14"))
+         (wins (j/jget-int cat-aw "win" 0))
+         (wips (j/jget-int cat-aw "wip" 0))
+         (gm (jnum (get cat-aw "geomean_vs_alien") "rattle_best" 1.0))
+         (names (list "Storage" "Mandelbrot" "Permute" "NBody" "Towers" "Sieve" "Richards"
+                      "Queens" "DeltaBlue" "List" "Bounce" "CD" "Havlak" "Json"))
+         (rows-svg (render-awfy-rows awfy names 68 pal ""))
+         (title (cat "Alien vs Rattle: AWFY 14/14 (" (fmt-dec gm 3) "x Faster Geomean)"))
+         (sub (cat (str wins) " #1 vs Rattle best | " (str wips) " Active WIP until soc (lower ms = better)")))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 402\" width=\"390\" height=\"402\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
+      "  <style>\n"
+      "    .t{font:700 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .sub{font:400 9.8px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .l{font:600 10px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .v{font:500 9px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .p{font:700 8.5px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .n{font:400 9px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "  </style>\n"
+      "  <rect x=\"0.5\" y=\"0.5\" width=\"389\" height=\"401\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <text x=\"16\" y=\"23\" class=\"t\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
+      "  <text x=\"16\" y=\"38\" class=\"sub\" fill=\"" mut "\">" (xml-esc sub) "</text>\n"
+      "  <rect x=\"16\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" g "\"/><text x=\"28\" y=\"53\" class=\"n\" fill=\"" mut "\">Alien (#1)</text>\n"
+      "  <rect x=\"84\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" am "\"/><text x=\"96\" y=\"53\" class=\"n\" fill=\"" mut "\">Alien (WIP)</text>\n"
+      "  <rect x=\"160\" y=\"47\" width=\"8\" height=\"6\" rx=\"1.5\" fill=\"" bl "\"/><text x=\"172\" y=\"53\" class=\"n\" fill=\"" mut "\">Rattle best</text>\n"
+      "  <text x=\"306\" y=\"53\" text-anchor=\"end\" class=\"n\" fill=\"" mut "\">Alien / Rattle</text>\n"
+      "  <line x1=\"16\" y1=\"59\" x2=\"374\" y2=\"59\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
+      rows-svg
+      "  <text x=\"16\" y=\"391\" class=\"n\" fill=\"" mut "\">Source: bench/rattle/results.json | anthropics/rattle -O3 --whole-program vs Alien -O2</text>\n"
+      "</svg>\n")))
+
+;; Render one 2-bar Toolchain/Systems comparison panel (lower is better).
+(def- render-pair-panel ((y i64) (title str) (badge str) (win bool) (al f64) (rt f64) (al-s str) (rt-s str) (pal (list str))) -> str
+  (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
+         (g (nth 5 pal)) (bl (nth 6 pal))
+         (pbg (if win (nth 7 pal) (nth 9 pal)))
+         (pfg (if win (nth 8 pal) (nth 10 pal)))
+         (vmax (if (f64> al rt) al rt))
+         (wa (bar-w al vmax 180))
+         (wb (bar-w rt vmax 180)))
+    (cat
+      "  <text x=\"16\" y=\"" (str y) "\" class=\"s\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
+      "  <rect x=\"276\" y=\"" (str (fx- y 11)) "\" width=\"98\" height=\"16\" rx=\"8\" fill=\"" pbg "\"/>\n"
+      "  <text x=\"325\" y=\"" (str y) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" (xml-esc badge) "</text>\n"
+      "  <text x=\"16\" y=\"" (str (fx+ y 20)) "\" class=\"l\" fill=\"" fg "\">Alien</text>\n"
+      "  <rect x=\"64\" y=\"" (str (fx+ y 10)) "\" width=\"180\" height=\"12\" rx=\"3\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"64\" y=\"" (str (fx+ y 10)) "\" width=\"" (str wa) "\" height=\"12\" rx=\"3\" fill=\"" g "\"/>\n"
+      "  <text x=\"374\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" class=\"v\" fill=\"" g "\">" (xml-esc al-s) "</text>\n"
+      "  <text x=\"16\" y=\"" (str (fx+ y 36)) "\" class=\"l\" fill=\"" mut "\">Rattle</text>\n"
+      "  <rect x=\"64\" y=\"" (str (fx+ y 26)) "\" width=\"180\" height=\"12\" rx=\"3\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"64\" y=\"" (str (fx+ y 26)) "\" width=\"" (str wb) "\" height=\"12\" rx=\"3\" fill=\"" bl "\"/>\n"
+      "  <text x=\"374\" y=\"" (str (fx+ y 36)) "\" text-anchor=\"end\" class=\"v\" fill=\"" mut "\">" (xml-esc rt-s) "</text>\n")))
+
+;; Build complete Toolchain, Binary Size, Self-Compile & Core Systems SVG card.
+(def- build-toolchain-card ((doc (map str any)) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (cs (get doc "compiler_and_startup"))
+         (bsz (get (get cs "minimal_binary_size") "hello"))
+         (al-kb (f64/ (jnum bsz "alien_stripped_bytes" 0.0) 1000.0))
+         (rt-kb (f64/ (jnum bsz "rattle_stripped_bytes" 0.0) 1000.0))
+         (boot (get (get cs "bootstrap") "self_compile_fixed_point"))
+         (al-s3 (jnum boot "alien_stage3_s" 0.0))
+         (rt-s5 (jnum boot "rattle_stage5_s" 0.0))
+         (cfib (get (get cs "compile_time") "fib42"))
+         (al-cf (arm-ms cfib "alien_o2"))
+         (rt-cf (arm-ms cfib "rattle_o3_wp"))
+         (sha (get (get doc "micros") "sha256_2m"))
+         (al-sh (arm-ms sha "alien"))
+         (rt-sh (arm-ms sha "rattle"))
+         (mr8 (get (get (get doc "ray_tracers") "alien_mesh_raytrace") "mesh_render_640x480_8t"))
+         (al-mr (arm-ms mr8 "alien"))
+         (rt-mr (arm-ms mr8 "rattle"))
+         (ov (get (get doc "summary") "overall_canonical"))
+         (tot (j/jget-int ov "total" 63))
+         (win (j/jget-int ov "win" 0))
+         (tie (j/jget-int ov "tie" 0))
+         (wip (j/jget-int ov "wip" 0))
+         (p1 (render-pair-panel 68 "Stripped Static Binary (hello)" (cat (fmt-dec (f64/ rt-kb al-kb) 2) "x smaller") t
+               al-kb rt-kb (cat (fmt-dec al-kb 2) " KB") (cat (fmt-dec rt-kb 2) " KB") pal))
+         (p2 (render-pair-panel 126 "Self-Compile Fixed Point (1T vs 24T)" (cat (fmt-dec (f64/ rt-s5 al-s3) 2) "x faster") t
+               al-s3 rt-s5 (cat (fmt-dec al-s3 1) " s (1T)") (cat (fmt-dec rt-s5 1) " s (24T)") pal))
+         (p3 (render-pair-panel 184 "Cold Release Compile (fib42)" (cat (fmt-dec (f64/ rt-cf al-cf) 2) "x faster") t
+               al-cf rt-cf (cat (fmt-dec al-cf 1) " ms") (cat (fmt-dec rt-cf 1) " ms") pal))
+         (p4 (render-pair-panel 242 "Core Systems: SHA-256 (2 MiB)" (cat (fmt-dec (f64/ rt-sh al-sh) 2) "x faster") t
+               al-sh rt-sh (cat (fmt-dec al-sh 2) " ms") (cat (fmt-dec rt-sh 2) " ms") pal))
+         (p5 (render-pair-panel 300 "Mesh Ray Tracer (640x480, 8T)" (cat (fmt-dec (f64/ rt-mr al-mr) 2) "x faster") t
+               al-mr rt-mr (cat (fmt-dec al-mr 1) " ms") (cat (fmt-dec rt-mr 1) " ms") pal))
+         (foot (cat "Overall (" (str tot) " rows): " (str win) " #1 | " (str tie) " Tie | " (str wip) " Active WIP until soc")))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 382\" width=\"390\" height=\"382\" role=\"img\" aria-label=\"Alien vs Rattle: Compiler, Binary Size, Self-Compile and Core Systems\">\n"
+      "  <style>\n"
+      "    .t{font:700 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .sub{font:400 9.8px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .s{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .l{font:500 10.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .v{font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .p{font:700 9px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .n{font:400 9px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "  </style>\n"
+      "  <rect x=\"0.5\" y=\"0.5\" width=\"389\" height=\"381\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <text x=\"16\" y=\"23\" class=\"t\" fill=\"" fg "\">Alien vs Rattle: Toolchain, Footprint &amp; Systems</text>\n"
+      "  <text x=\"16\" y=\"38\" class=\"sub\" fill=\"" mut "\">Static ELF64 vs anthropics/rattle -O3 --whole-program (lower = better)</text>\n"
+      "  <line x1=\"16\" y1=\"48\" x2=\"374\" y2=\"48\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
+      p1 p2 p3 p4 p5
+      "  <text x=\"16\" y=\"370\" class=\"n\" fill=\"" mut "\">" (xml-esc foot) "</text>\n"
+      "</svg>\n")))
+
+;; Write or drift-check one generated SVG file.
+(def- emit-one ((path str) (content str) (chk bool)) -> i64 (!fs !fs-ro !try)
+  (cond
+    (chk
+     (if (and (sh/file-p path) (equal (read-file path) content))
+       0
+       (error (cat "stale Rattle SVG: " path " (run bench/rattle/gen_charts.aln)"))))
+    ((sh/write-atomic path content 420) 0)
+    (t (error (cat "failed to write " path)))))
+
+;; Main entrypoint: load bench/rattle/results.json and emit or verify all 4 SVGs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((pa (parse-args (cdr (sys-argv)) "." nil))
+         (root (nth 0 pa)) (chk (nth 1 pa))
+         (r (j/decode (read-file (sh/path-join root "bench/rattle/results.json"))))
+         (doc (if (car r) (cdr r) (error "failed to parse bench/rattle/results.json")))
+         (out-dir (sh/path-join root "docs/assets/bench")))
+    (emit-one (sh/path-join out-dir "rattle-awfy-light.svg") (build-awfy-card doc nil) chk)
+    (emit-one (sh/path-join out-dir "rattle-awfy-dark.svg") (build-awfy-card doc t) chk)
+    (emit-one (sh/path-join out-dir "rattle-toolchain-light.svg") (build-toolchain-card doc nil) chk)
+    (emit-one (sh/path-join out-dir "rattle-toolchain-dark.svg") (build-toolchain-card doc t) chk)
+    (print (if chk "[OK] all 4 Alien vs Rattle SVG charts are up to date" "[OK] wrote 4 Alien vs Rattle SVG charts"))
+    0))
