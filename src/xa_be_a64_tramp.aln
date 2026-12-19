@@ -790,10 +790,8 @@
              (bacc0 (nth 4 res))
              (rt-refs (nth 5 res))
              (chunk (xa-be-a64-stream-finish-chunk csst))
-             (b1 (if jit0 (cons bseen0 bacc0) (xa-air-rt-scan-sexp-bclos chunk-data bclo-tbl bseen0 bacc0)))
-             (b2 (if jit0 b1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl (car b1) (cdr b1))))
-             (b3 (if jit0 b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos mf) bclo-tbl (car b2) (cdr b2))))
-             (bclo-refs (if jit0 nil (reverse (cdr b3))))
+             (b2 (if jit0 (cons bseen0 bacc0) (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl bseen0 bacc0)))
+             (bclo-refs (if jit0 nil (reverse (cdr b2))))
              (uses-jit-p (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclo-refs)))
              (u-refs (if uses-jit-p nil rt-refs)))
         (xa-air-ok (list chunk mf u-refs bclo-refs uses-jit-p))))))
@@ -1363,13 +1361,15 @@
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
          (entry-ir (xa-obj-a64-use-err-h htake-p main-ir0))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (list entry-ir) (map) nil)))
+         (otel-p (xa-cmod-otel-p cmod0))
+         (td-o (xa-air-rt-target-with-otel td otel-p))
          (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil)
-                        (xa-obj-a64-jit-roots uses-jit-p
+                        (xa-obj-a64-jit-roots-otel uses-jit-p otel-p
                           (xa-obj-a64-darwin-main-roots apple-p nil
                             (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
          (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))
-         (raw (xa-air-rt-shaken-raw-from-refs-opts td u-refs0 extra-roots link-mode nil))
+         (raw (xa-air-rt-shaken-raw-from-refs-opts td-o u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw))
          (rt-rforms0 (nth 1 raw))
          (rt-sigs (nth 2 raw))
@@ -1378,7 +1378,7 @@
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
          (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
          (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p td)) rt-rforms0 rt-names-m))
-         (rr (xa-obj-a64-compile-rt-rforms (car pswap) td rt-sigs rt-lbl-map rt-dm cmod2p (xa-air-ra-target-a64) (not uses-jit-p)))
+         (rr (xa-obj-a64-compile-rt-rforms (car pswap) td-o rt-sigs rt-lbl-map rt-dm cmod2p (xa-air-ra-target-a64) (not uses-jit-p)))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (t-refs (if uses-jit-p nil
@@ -1409,7 +1409,6 @@
          (tramp-ir (xa-append-fast tramp-base cstubs))
          (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil) init-ir) nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
-         (td-o (xa-air-rt-target-with-otel td (xa-cmod-otel-p modf)))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
                      (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td-o minos) rt-data-pal)))
          (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms td-o minos) rt-data-pal))

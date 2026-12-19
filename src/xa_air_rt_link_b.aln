@@ -560,8 +560,10 @@
 ;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
 ;; alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
 ;; for `--lib` objects. Always preserve complete signatures and the original ABI labels.
+;; Layer A OTel forms are appended when `target` enables `"otel"` or when `u-refs`/`extra-roots` reference OTel symbols.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
-  (let* ((otel-p (or (xa-air-rt-refs-use-otel-p u-refs) (xa-air-rt-refs-use-otel-p extra-roots)))
+  (let* ((otel-p (or (xa-air-rt-target-otel-p target)
+                     (xa-air-rt-refs-use-otel-p u-refs) (xa-air-rt-refs-use-otel-p extra-roots)))
          (forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for-lazy target) otel-p))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -661,13 +663,11 @@
       (xa-air-rt-merge-fn-bclo-lists (cdr lists) (car m) (cdr m)))))
 
 ;; Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
-;; (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+;; (`fn-lists`, module order) instead of materialized; skips `data` and `xcmquos` (user literals only, never closures).
 (def xa-air-rt-bclo-refs-from-fn-lists (fn-lists data cmod tbl)
   (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
-         (r1 (xa-air-rt-scan-sexp-bclos data tbl (car r0) (cdr r0)))
-         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+         (r2 (if (null cmod) r0 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 
 ;; Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
 (def xa-air-rt-shaken-mod-and-lbl-map-mode (target user-lmod extra-roots fix-eff-p link-mode)
