@@ -12,7 +12,7 @@
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
     r2extstate-ckpt-rebased-snap
     r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
-    r2extstate-corrupt-segs r2extstate-loaded-seg-vers
+    r2extstate-corrupt-segs r2extstate-loaded-seg-vers r2extstate-log-stream r2extstate-sync-frs
     r2-init-open r2-with-loaded-mapped r2-upd-meta r2-with-chunk r2-with-loaded-seg-vers
     r2-with-vcache r2-start-ckpt r2-attach-ckpt
     r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
@@ -42,6 +42,7 @@
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.engine :as en)
@@ -69,34 +70,20 @@
   ;; One staged transaction record retained per LSN until publication for live/sync/search/vector updates.
   ;; drop-pks lists (tid . pk) pairs whose row incarnation ended (delete, upsert, sync-merge; not column update).
   (struct (StagedWriteInfo r)
-    (tids (list i64))
-    (ops (list cd/WriteOp))
-    (drop-pks (list (pair i64 i64)))
-    (sync-rep r)
-    (group-id i64)
-    (is-group bool)
-    (sync-delta-bytes i64))
+    (tids (list i64)) (ops (list cd/WriteOp)) (drop-pks (list (pair i64 i64)))
+    (sync-rep r) (group-id i64) (is-group bool) (sync-delta-bytes i64))
 
   ;; R2 extension state: host-mapped flags, in-flight chunked load parts, pre-replay SearchDefs, active ckpt,
   ;; and ADMS v2 persistent handle policy/verification state (owner-id, open-verify, seg-format, verified-blocks,
   ;; corrupt-segs, loaded-seg-vers). Always update via field-preserving r2-* helpers so verified-blocks survives.
   (struct R2ExtState
-    (loaded-mapped (map str bool))
-    (chunk-name str)
-    (chunk-parts (list str))
-    (chunk-bytes i64)
-    (open-search-defs (list pr/Mv))
-    (ckpt-active bool)
-    (ckpt-out-segs (map str str))
-    (ckpt-attached-ext (map str ext-bytes))
-    (ckpt-attached-mapped (map str bool))
-    (ckpt-rebased-snap (? en/DbSnap))
-    (owner-id i64)
-    (open-verify i64)
-    (seg-format i64)
-    (verified-blocks vv/VerifiedCache)
-    (corrupt-segs (map vv/VerifiedSegId bool))
-    (loaded-seg-vers (map str i64)))
+    (loaded-mapped (map str bool)) (chunk-name str) (chunk-parts (list str)) (chunk-bytes i64)
+    (open-search-defs (list pr/Mv)) (ckpt-active bool) (ckpt-out-segs (map str str))
+    (ckpt-attached-ext (map str ext-bytes)) (ckpt-attached-mapped (map str bool)) (ckpt-rebased-snap (? en/DbSnap))
+    (owner-id i64) (open-verify i64) (seg-format i64) (verified-blocks vv/VerifiedCache)
+    (corrupt-segs (map vv/VerifiedSegId bool)) (loaded-seg-vers (map str i64))
+    (log-stream (? (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))))
+    (sync-frs (list (pair i64 (pair i64 str)))))
 
   ;; Shared non-acyclic reset helper for R2ExtState transient open/ckpt buffers preserving ADMS v2 state.
   (def- r2-rst-t ((r2 R2ExtState) (lm (map str bool)) (act bool) (outs (map str str))
@@ -105,7 +92,7 @@
       (r2-rst-t r2 lm act outs vc svers)
       (make-r2extstate lm "" nil 0 nil act outs (map) (map) nil
                        (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                       vc (r2extstate-corrupt-segs r2) svers)))
+                       vc (r2extstate-corrupt-segs r2) svers nil nil)))
 
   ;; Empty R2 extension state (default owner-id=0, open-verify=0, seg-format=1, empty VerifiedCache).
   (def r2-ext-empty () -> R2ExtState (r2-init-open 0 0 1))
@@ -113,50 +100,53 @@
   ;; Initialize R2ExtState cleanly on handle-open-begin or handle-create with unique owner-id, open-verify, seg-format.
   (def r2-init-open ((owner-id i64) (open-verify i64) (seg-format i64)) -> R2ExtState
     (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil owner-id open-verify
-                     (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) (map)))
+                     (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) (map) nil nil))
 
-  ;; Consolidated non-acyclic R2ExtState updater for metadata/cache/chunk fields (1 ctor across all helpers).
+  ;; Consolidated non-acyclic R2ExtState updater for metadata/cache/chunk/stream fields (1 ctor across all helpers).
   (def r2-upd-meta ((r2 R2ExtState) (lm (map str bool)) (cn str) (cp (list str)) (cb i64)
                     (od (list pr/Mv)) (sf i64) (vc vv/VerifiedCache) (cs (map vv/VerifiedSegId bool))
-                    (sv (map str i64))) -> R2ExtState
+                    (sv (map str i64))
+                    (ls (? (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))))
+                    (sfrs (list (pair i64 (pair i64 str))))) -> R2ExtState
     (if (fx< (len cn) 0)
-      (r2-upd-meta r2 lm cn cp cb od sf vc cs sv)
+      (r2-upd-meta r2 lm cn cp cb od sf vc cs sv ls sfrs)
       (make-r2extstate lm cn cp cb od (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2)
                        (r2extstate-ckpt-attached-ext r2) (r2extstate-ckpt-attached-mapped r2)
                        (r2extstate-ckpt-rebased-snap r2) (r2extstate-owner-id r2) (r2extstate-open-verify r2)
-                       sf vc cs sv)))
+                       sf vc cs sv ls sfrs)))
 
   ;; Update in-flight chunk load fields on R2ExtState while preserving all other ADMS v2 state.
   (def r2-with-chunk ((r2 R2ExtState) (cn str) (cp (list str)) (cb i64)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) cn cp cb (r2extstate-open-search-defs r2)
                  (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
-                 (r2extstate-loaded-seg-vers r2)))
+                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Record host-mapped flag for loaded segment nm while preserving all ADMS v2 state.
   (def r2-with-loaded-mapped ((r2 R2ExtState) (nm str) (hm bool)) -> R2ExtState
     (r2-upd-meta r2 (put (r2extstate-loaded-mapped r2) nm hm) (r2extstate-chunk-name r2)
                  (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
                  (r2extstate-seg-format r2) (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
-                 (r2extstate-loaded-seg-vers r2)))
+                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Update loaded-seg-vers and verified-blocks during finalize-load while preserving all other ADMS v2 state.
   (def r2-with-loaded-seg-vers ((r2 R2ExtState) (svers (map str i64)) (vc vv/VerifiedCache)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
                  (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 vc (r2extstate-corrupt-segs r2) svers))
+                 vc (r2extstate-corrupt-segs r2) svers (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Update verified-blocks while preserving all other fields.
   (def r2-with-vcache ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
                  (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
-                 vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+                 vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)
+                 (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Latch a corrupt VerifiedSegId into corrupt-segs (entering degraded read-only quarantine).
   (def- r2-mark-corrupt ((r2 R2ExtState) (cid vv/VerifiedSegId)) -> R2ExtState
     (r2-upd-meta r2 (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2) (r2extstate-chunk-parts r2)
                  (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2) (r2extstate-seg-format r2)
                  (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
-                 (r2extstate-loaded-seg-vers r2)))
+                 (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2)))
 
   ;; Enter active checkpoint state preserving owner-id, open-verify, seg-format, verified-blocks, and corrupt-segs.
   (def r2-start-ckpt ((r2 R2ExtState) (outs (map str str)) (vc vv/VerifiedCache)) -> R2ExtState
@@ -171,7 +161,8 @@
                        t (r2extstate-ckpt-out-segs r2) (put (r2extstate-ckpt-attached-ext r2) nm eb)
                        (put (r2extstate-ckpt-attached-mapped r2) nm hm) snap1
                        (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
-                       (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2))))
+                       (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2)
+                       (r2extstate-loaded-seg-vers r2) (r2extstate-log-stream r2) (r2extstate-sync-frs r2))))
 
   ;; Clear open-time transient buffers upon finishing open while preserving owner-id, open-verify, seg-format,
   ;; verified-blocks, and corrupt-segs!
@@ -198,50 +189,20 @@
 
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
-    (profile i64)
-    (handle-id i64)
-    (phase i64)
-    (eng (? en/Engine))
-    (live lv/LiveRegistry)
-    (sync-rep r)
-    (staged-sync-rep r)
-    (sync-mgr m)
-    (pending-group-lsn i64)
-    (pending-flush-lsn i64)
-    (sel-slot i64)
-    (sel-manifest (? sg/Manifest))
-    (require-writable bool)
-    (read-only-req bool)
-    (dur-degraded bool)
-    (open-free-bytes i64)
-    (gc-headroom i64)
-    (max-seen-log-seq i64)
-    (max-seen-ckpt-id i64)
-    (has-more-obsolete bool)
-    (obsolete-files (list str))
-    (pending-suspects (list (pair i64 str)))
-    (loaded-segs (map str ext-bytes))
-    (loaded-logs (map str str))
-    (loaded-bytes i64)
-    (load-verified bool)
-    (cut-tbls (map i64 en/TableSnap))
-    (open-end-gen i64)
-    (active-structs (list sg/StructEntry))
-    (active-reg-seg (? sg/SegEntry))
-    (pending-reg-seg (? sg/SegEntry))
-    (staged-tids (map i64 (StagedWriteInfo r)))
-    (sub-specs (map i64 pr/Mv))
-    (decode-budget i64)
-    (last-staged-lsn i64)
-    (last-published-ops (list cd/WriteOp))
-    (last-dropped-pks (list (pair i64 i64)))
+    (profile i64) (handle-id i64) (phase i64) (eng (? en/Engine)) (live lv/LiveRegistry)
+    (sync-rep r) (staged-sync-rep r) (sync-mgr m) (pending-group-lsn i64) (pending-flush-lsn i64)
+    (sel-slot i64) (sel-manifest (? sg/Manifest)) (require-writable bool) (read-only-req bool)
+    (dur-degraded bool) (open-free-bytes i64) (gc-headroom i64) (max-seen-log-seq i64)
+    (max-seen-ckpt-id i64) (has-more-obsolete bool) (obsolete-files (list str))
+    (pending-suspects (list (pair i64 str))) (loaded-segs (map str ext-bytes)) (loaded-logs (map str str))
+    (loaded-bytes i64) (load-verified bool) (cut-tbls (map i64 en/TableSnap)) (open-end-gen i64)
+    (active-structs (list sg/StructEntry)) (active-reg-seg (? sg/SegEntry)) (pending-reg-seg (? sg/SegEntry))
+    (staged-tids (map i64 (StagedWriteInfo r))) (sub-specs (map i64 pr/Mv)) (decode-budget i64)
+    (last-staged-lsn i64) (last-published-ops (list cd/WriteOp)) (last-dropped-pks (list (pair i64 i64)))
     (r2 R2ExtState))
 
   ;; Output of executing one ADMQ step: updated state, encoded ADMR bytes, and poison flag.
-  (struct (StepOut s)
-    (state s)
-    (resp str)
-    (poisoned bool))
+  (struct (StepOut s) (state s) (resp str) (poisoned bool))
 
   ;; Construct an uninitialized CoreState for the given profile level, ADMQ decode budget, and sync placeholders.
   (def (core-state-new r m) ((profile i64) (decode-budget i64) (init-rep r) (init-mgr m)) -> (CoreState r m)
@@ -408,13 +369,10 @@
   ;; True iff table tid in published snapshot uses a quarantined RowSegView.
   (def (core-state-table-quarantined-p r m) ((st (CoreState r m)) (tid i64)) -> bool
     (let ((eng (corestate-eng st)))
-      (if (null eng)
-        nil
+      (if (null eng) nil
         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
-          (if (null ts)
-            nil
-            (let ((sv (en/tablesnap-seg-view ts)))
-              (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
+          (and (not (null ts)) (let ((sv (en/tablesnap-seg-view ts)))
+                                 (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
 
   ;; Non-acyclic slow path for core-state-commit-vcache (keeps fast path inline at 0 call cost on warm hits).
   (def- (cvc-slow r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
@@ -485,11 +443,8 @@
   ;; True iff handle is READY, writable, has no staged transactions, no active checkpoint, and durable == published.
   (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
     (let ((eng (corestate-eng st)))
-      (and (fx= (corestate-phase st) (PHASE-READY))
-           (not (null eng))
-           (not (en/engine-read-only eng))
-           (not (en/engine-poisoned eng))
-           (not (r2extstate-ckpt-active (corestate-r2 st)))
+      (and (fx= (corestate-phase st) (PHASE-READY)) (not (null eng)) (not (en/engine-read-only eng))
+           (not (en/engine-poisoned eng)) (not (r2extstate-ckpt-active (corestate-r2 st)))
            (fx= (len (corestate-staged-tids st)) 0)
            (or (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
                (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))))
@@ -498,11 +453,10 @@
   ;; Permits only checkpoint lifecycle ops and read-only queries while a streamed checkpoint attempt is active.
   (def core-op-allowed-during-ckpt-p ((op i64) (body pr/Mv)) -> bool
     (cond
-      ((or (fx= op (pr/OP-STATS)) (fx= op (pr/OP-POLL))
-           (fx= op (pr/OP-GET)) (fx= op (pr/OP-QUERY)) (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH))
-           (fx= op (pr/OP-WRITTEN)) (fx= op (pr/OP-MANIFEST-PUBLISHED)) (fx= op (pr/OP-MANIFEST-FAILED))
-           (fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)))
-       t)
+      ((or (fx= op (pr/OP-STATS)) (fx= op (pr/OP-POLL)) (fx= op (pr/OP-GET)) (fx= op (pr/OP-QUERY))
+           (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH)) (fx= op (pr/OP-WRITTEN))
+           (fx= op (pr/OP-MANIFEST-PUBLISHED)) (fx= op (pr/OP-MANIFEST-FAILED))
+           (fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (fx= op (pr/OP-CHECKPOINT-ATTACH-EXT))) t)
       ((fx= op (pr/OP-MAINTAIN))
        (let* ((xs (sc/mv-as-list body))
               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
@@ -511,10 +465,9 @@
 
   ;; True iff xs contains a StructEntry with matching id and DIFFERENT kind (prevents cross-kind ID collision!).
   (def- struct-id-other-kind-p ((xs (list sg/StructEntry)) (id i64) (kind i64)) -> bool
-    (cond
-      ((null xs) nil)
-      ((and (fx= (sg/structentry-id (car xs)) id) (not (fx= (sg/structentry-kind (car xs)) kind))) t)
-      (t (struct-id-other-kind-p (cdr xs) id kind))))
+    (and (not (null xs))
+         (or (and (fx= (sg/structentry-id (car xs)) id) (not (fx= (sg/structentry-kind (car xs)) kind)))
+             (struct-id-other-kind-p (cdr xs) id kind))))
 
   ;; Remove StructEntry matching BOTH kind and id from xs (100% tail-recursive).
   (def- remove-struct-kind-id ((xs (list sg/StructEntry)) (kind i64) (id i64) (acc (list sg/StructEntry)))
@@ -526,56 +479,41 @@
       (t (remove-struct-kind-id (cdr xs) kind id (cons (car xs) acc)))))
 
   ;; Upsert one StructEntry into CoreState.active-structs (rejects cross-kind ID collision & enforces max 64).
-  (def (core-state-register-struct r m) ((st (CoreState r m)) (se sg/StructEntry))
-      -> (res/Result (CoreState r m) i64)
-    (let ((cur (corestate-active-structs st))
-          (id (sg/structentry-id se))
-          (k (sg/structentry-kind se)))
-      (if (struct-id-other-kind-p cur id k)
-        (res/Err (sc/STATUS-BAD-REQUEST))
+  (def (core-state-register-struct r m) ((st (CoreState r m)) (se sg/StructEntry)) -> (res/Result (CoreState r m) i64)
+    (let ((cur (corestate-active-structs st)) (id (sg/structentry-id se)) (k (sg/structentry-kind se)))
+      (if (struct-id-other-kind-p cur id k) (res/Err (sc/STATUS-BAD-REQUEST))
         (let ((rest (remove-struct-kind-id cur k id nil)))
-          (if (fx>= (len rest) (sg/ADMN-MAX-STRUCTS))
-            (res/Err (sc/STATUS-BAD-REQUEST))
+          (if (fx>= (len rest) (sg/ADMN-MAX-STRUCTS)) (res/Err (sc/STATUS-BAD-REQUEST))
             (res/Ok (core-state-with-structs st (cons se rest))))))))
 
   ;; Remove a StructEntry matching exact (kind, id) from CoreState.active-structs.
   (def (core-state-drop-struct r m) ((st (CoreState r m)) (kind i64) (id i64)) -> (CoreState r m)
     (core-state-with-structs st (remove-struct-kind-id (corestate-active-structs st) kind id nil)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Profile Gating & Manifest Patching (section 15.2)
-  ;; ---------------------------------------------------------------------------
-
   ;; True iff profile supports manifest local structure kind (1=index, 2=search, 3=vector).
   (def core-profile-allows-struct-p ((profile i64) (kind i64)) -> bool
-    (cond
-      ((fx= kind (sg/STRUCT-KIND-INDEX)) t)
-      ((fx= kind (sg/STRUCT-KIND-SEARCH)) (fx>= profile (sc/PROFILE-SEARCH)))
-      ((fx= kind (sg/STRUCT-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
-      (t nil)))
+    (cond ((fx= kind (sg/STRUCT-KIND-INDEX)) t)
+          ((fx= kind (sg/STRUCT-KIND-SEARCH)) (fx>= profile (sc/PROFILE-SEARCH)))
+          ((fx= kind (sg/STRUCT-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
+          (t nil)))
 
   ;; True iff profile supports ADMS segment kind (1..6). SEG-KIND-REGISTERS requires PROFILE-CORE+.
   (def core-profile-allows-seg-p ((profile i64) (kind i64)) -> bool
-    (cond
-      ((or (fx= kind (sg/SEG-KIND-GENESIS)) (fx= kind (sg/SEG-KIND-ROWS))) t)
-      ((fx= kind (sg/SEG-KIND-REGISTERS)) (fx>= profile (sc/PROFILE-CORE)))
-      ((or (fx= kind (sg/SEG-KIND-SEARCH)) (fx= kind (sg/SEG-KIND-SEARCH-DEL))) (fx>= profile (sc/PROFILE-SEARCH)))
-      ((fx= kind (sg/SEG-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
-      (t nil)))
+    (cond ((or (fx= kind (sg/SEG-KIND-GENESIS)) (fx= kind (sg/SEG-KIND-ROWS))) t)
+          ((fx= kind (sg/SEG-KIND-REGISTERS)) (fx>= profile (sc/PROFILE-CORE)))
+          ((or (fx= kind (sg/SEG-KIND-SEARCH)) (fx= kind (sg/SEG-KIND-SEARCH-DEL))) (fx>= profile (sc/PROFILE-SEARCH)))
+          ((fx= kind (sg/SEG-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
+          (t nil)))
 
   ;; True iff every StructEntry in xs is supported by profile (100% tail-recursive).
   (def core-structs-supported-p ((profile i64) (xs (list sg/StructEntry))) -> bool
-    (cond
-      ((null xs) t)
-      ((not (core-profile-allows-struct-p profile (sg/structentry-kind (car xs)))) nil)
-      (t (core-structs-supported-p profile (cdr xs)))))
+    (or (null xs) (and (core-profile-allows-struct-p profile (sg/structentry-kind (car xs)))
+                       (core-structs-supported-p profile (cdr xs)))))
 
   ;; True iff every SegEntry in xs is supported by profile (100% tail-recursive).
   (def core-segs-supported-p ((profile i64) (xs (list sg/SegEntry))) -> bool
-    (cond
-      ((null xs) t)
-      ((not (core-profile-allows-seg-p profile (sg/segentry-kind (car xs)))) nil)
-      (t (core-segs-supported-p profile (cdr xs)))))
+    (or (null xs) (and (core-profile-allows-seg-p profile (sg/segentry-kind (car xs)))
+                       (core-segs-supported-p profile (cdr xs)))))
 
   ;; Drop any existing SEG-KIND-REGISTERS entry from segs (so patch-manifest-ckpt never duplicates register segs).
   (def- drop-reg-segs ((segs (list sg/SegEntry)) (acc (list sg/SegEntry)) (tail (list sg/SegEntry)))

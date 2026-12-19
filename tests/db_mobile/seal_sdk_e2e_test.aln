@@ -50,9 +50,27 @@
         (if (not (fx= (at lrc 0) 0))
           (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 link: " (at lrc 2))) 1)
           (let ((rr (sh/exec-cmd (list exe "--seal-only") "")))
-            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_integration_test"))
-              (progn (print (s/rstrip-nl (at rr 1))) 0)
-              (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+            (if (not (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] c_core_integration_test")))
+              (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 run: " (cat (at rr 1) (at rr 2)))) 1)
+              (progn
+                (print (s/rstrip-nl (at rr 1)))
+                (let* ((wb-exe (sh/path-join wd "c_core_seal_whitebox_test"))
+                       (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                                      (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                      (sh/path-join root "tests/db_mobile/c_core_seal_whitebox_test.c")
+                                      core-obj seal-obj))
+                       (wb-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
+                                             (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                                       (append wb-srcs (list "-pthread" "-lm" "-o" wb-exe))))
+                       (wb-lrc (sh/exec-cmd wb-cmd "")))
+                  (if (not (fx= (at wb-lrc 0) 0))
+                    (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test link: " (at wb-lrc 2))) 1)
+                    (let ((wb-rr (sh/exec-cmd (list wb-exe) "")))
+                      (if (and (fx= (at wb-rr 0) 0) (s/contains (at wb-rr 1) "[PASS] c_core_seal_whitebox_test"))
+                        (progn (print (s/rstrip-nl (at wb-rr 1))) 0)
+                        (progn (print-err (cat "[FAIL] c_core_seal_whitebox_test run: "
+                                               (cat (at wb-rr 1) (at wb-rr 2)))) 1)))))))))))))
 
 ;; Emit C source for the Native side of Native <-> Wasm32 bit-exact ADME v1 interop test (sync + segment).
 (def- interop-c-src () -> str

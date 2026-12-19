@@ -543,11 +543,6 @@
             ((res/Ok r0)
              (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil (res/Ok r0))))))))
 
-  ;; Lookup current visible row across in-batch overlay using eng's attached VerifiedCache.
-  (def- lookup-staged-row ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64))
-      -> (res/Result (? dbt/DbRow) i64)
-    (vv/vblkresult-val (lookup-staged-row-vcache eng ov tid pk (en/engine-vcache eng))))
-
   ;; Record one row change into the in-batch overlay map.
   (def put-overlay ((ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64) (val (? dbt/DbRow)))
       -> (map i64 (map i64 (? dbt/DbRow)))
@@ -1047,7 +1042,8 @@
                                              (ss/r2extstate-chunk-parts r20) (ss/r2extstate-chunk-bytes r20)
                                              (ss/r2extstate-open-search-defs r20) (if (fx= fmt 2) 2 1)
                                              (ss/r2extstate-verified-blocks r20) (ss/r2extstate-corrupt-segs r20)
-                                             (ss/r2extstate-loaded-seg-vers r20)))
+                                             (ss/r2extstate-loaded-seg-vers r20) (ss/r2extstate-log-stream r20)
+                                             (ss/r2extstate-sync-frs r20)))
                         (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st eng1) r21)))
                    (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt fmt))))))))))))
       (t (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
@@ -1309,12 +1305,6 @@
   ;; No-op create hook for PROFILE-LOCAL.
   (def- local-on-create ((_rid i64) (_tbls (list val/MobileTable))) -> i64 0)
 
-  ;; No-op open-end reconstruct hook for PROFILE-LOCAL (sync frames already rejected at OP-LOAD).
-  (def- local-on-reconstruct ((_eng en/Engine) (_m sg/Manifest) (_smap (map str ext-bytes))
-                              (_ct (map i64 en/TableSnap)) (_frs (list rc/ReplayedFrame))
-                              (_lmap (map str str)) (_fr i64) (_ro bool) (_ca bool)) -> (res/Result i64 i64)
-    (res/Ok 0))
-
   ;; Execute one decoded ADMQ Msg against LocalState (PROFILE-LOCAL; rejects sync/search/vector ops).
   (def local-step-msg ((st0 LocalState) (msg pr/Msg)) -> LocalStepOut
     (let ((st (ss/core-state-clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
@@ -1332,7 +1322,7 @@
         ((fx= op (pr/OP-LOAD)) (sopen/handle-load st body))
         ((fx= op (pr/OP-LOAD-CHUNK)) (sopen/handle-load-chunk st body))
         ((fx= op (pr/OP-OPEN-DEFS)) (sopen/handle-open-defs st body))
-        ((fx= op (pr/OP-OPEN-END)) (sopen/handle-open-end st body local-on-reconstruct))
+        ((fx= op (pr/OP-OPEN-END)) (sopen/handle-open-end st body))
         ((fx= op (pr/OP-STATS)) (handle-stats st))
         ((fx= op (pr/OP-POLL)) (handle-poll st))
         ((fx= op (pr/OP-WRITE)) (handle-local-write st body))
