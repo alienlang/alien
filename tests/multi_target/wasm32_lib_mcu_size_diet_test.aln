@@ -11,9 +11,9 @@
 ;;;   3. --lib with indirect calls/closures, substring/bytes-byte/string-ref, and rt_err_arity_clo:
 ;;;      Table & Elem sections retained, 6 KiB rt_d_byte_strs replaced by lazy BSS rt_wasm_byte_tab (0..255 eq identity),
 ;;;      and streaming singular + plural arity-mismatch error formatting (including trailing newline) + recovery.
-;;;   4. --lib with GC allocations under both -O1 --wasm-embedded (compact scan_obj_2gen is_maj=2) and
-;;;      -O2 --wasm-embedded (inlined Cheney BFS + rt_wasm_gc_wsz) + gc_stress + pruned rt_type_name error checks
-;;;      (including trailing newline in alien_last_error).
+;;;   4. --lib with GC allocations under both -O1 --wasm-embedded (compact scan_obj_2gen) and
+;;;      -O2 --wasm-embedded (inlined Cheney BFS + Jonkers mark-compact fallback) + gc_stress + pruned rt_type_name
+;;;      error checks (including trailing newline in alien_last_error).
 ;;;   5. WASI CLI executable (-O1 and -O2 --wasm-compact): 0 Table section when closure-free, live WASI stdout + exit code.
 ;;;   6. Embedded 1-page MCU reference modules (dsp_signal, interlock_fsm, crc8_frame, power_budget): tightened size
 ;;;      ceilings, 0 Table section, <= 9 globals, 1 Data segment, and live checksum parity on all 4 kernel modules.
@@ -122,7 +122,8 @@
 
 ;; Mixed heap + pure-leaf --lib fixture for failed heap-init OOM recovery check.
 (def- mixed-oom-src () -> str
-  (cat "(def alloc-one ((n i64)) -> i64 (u8-vec-len (u8-vec-make n 1)))\n"
+  (cat "(u8-vec-make 131072 1)\n"
+       "(def alloc-one ((n i64)) -> i64 (u8-vec-len (u8-vec-make n 1)))\n"
        "(def leaf ((x i64)) -> i64 (fx+ x 1))\n"
        "(export-c \"alloc_one\" alloc-one ((n i64)) -> i64)\n"
        "(export-c \"leaf\" leaf ((x i64)) -> i64)\n"))

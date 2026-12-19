@@ -2527,6 +2527,59 @@
     (mem 55 3 0) (lget 1)
     (else) (lget 1) (end)))
 
+;; Emit atomic `xa-try` error-vector construction: allocate the mandatory `#('err "")` vector before materializing
+;; an optional `lasterr` diagnostic string so tight OOM slack degrades to `""` instead of trapping after `dec-d`.
+(def- xa-be-wasm-xa-try-err-vec (sv ot-unw tg-rest dec-d mk-vec err-sym fx mc scr le)
+  (let* ((tc-b (xa-be-wasm-tc-base)) (scr24 (+ scr 24)) (scr56 (+ scr 56)) (scr72 (+ scr 72))
+         (inc-d (xa-be-wasm-asm nil (i32 scr56) (i32 scr56) (mem 40 2 0) (i32 1) (op 106) (mem 54 2 0)))
+         (ar-wb (if (null (xa-be-wasm-fn-info "rt_arena_enter" mc)) nil
+                  (xa-be-wasm-asm nil
+                    (i32 (+ tc-b 65496)) (mem 41 3 0) (op 167) (ltee 8)
+                    (if 64)
+                    (xa-obj-wasm-loop 64)
+                    (lget 8) (i32 1) (op 107) (ltee 8)
+                    (i32 5) (op 116) (i32 (+ tc-b 63440)) (op 106) (ltee 9)
+                    (lget 9) (mem 41 3 0) (i64 1) (op 132) (mem 55 3 0)
+                    (lget 8) (xa-obj-wasm-br-if 0)
+                    (end) (end)))))
+    (xa-be-wasm-asm nil
+      (xa-be-wasm-restore-state sv mc)
+      (xa-be-wasm-acc-append ot-unw)
+      (xa-be-wasm-acc-append tg-rest)
+      (i32 scr72) (mem 41 3 0) (ltee 1) (i64 0) (op 82)
+      (if 126)
+      (i32 scr72) (i64 0) (mem 55 3 0)
+      (i32 scr24) (i32 0) (mem 54 2 0)
+      (i32 le) (i32 0) (mem 58 0 0)
+      (xa-be-wasm-slot-put 1 (xa-obj-wasm-local-get 1 nil) fx)
+      (xa-be-wasm-acc-append dec-d)
+      (xa-be-wasm-slot-put 0 err-sym fx)
+      (xa-be-wasm-acc-append mk-vec)
+      (else)
+      (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (xa-be-wasm-addr32 "rt_val_empty_str" 0) (mem 41 3 0)) fx)
+      (xa-be-wasm-acc-append dec-d)
+      (xa-be-wasm-slot-put 0 err-sym fx)
+      (xa-be-wasm-acc-append mk-vec) (ltee 1)
+      (i64 7) (op 131) (i64 5) (op 81)
+      (if 64)
+      (xa-be-wasm-slot-put 0 (xa-obj-wasm-local-get 1 nil) fx)
+      (xa-be-wasm-acc-append inc-d)
+      (call-fn "rt_wasm_try_msg" mc) (ltee 2)
+      (xa-be-wasm-acc-append dec-d)
+      (xa-be-wasm-slot-get 0 fx) (lset 1)
+      (xa-be-wasm-addr32 "rt_val_empty_str" 0) (mem 41 3 0) (op 82)
+      (if 64)
+      (lget 1) (op 167) (i32 19) (op 106) (lget 2) (mem 55 3 0)
+      (lget 1) (i64 5) (op 125) (ltee 3)
+      (i32 (+ tc-b 16)) (mem 41 3 0) (op 84)
+      (lget 3) (i32 (+ tc-b 24)) (mem 41 3 0) (op 90) (op 114)
+      (if 64)
+      (i32 (+ tc-b 96)) (i64 1) (mem 55 3 0)
+      (xa-be-wasm-acc-append ar-wb)
+      (end) (end) (end)
+      (lget 1)
+      (end))))
+
 ;; Body of `rt_b_xa_try(clo: val) -> #(ok res) | #(err msg)`: catches every Alien runtime error under BOTH Wasm EH
 ;; (`try/catch`, with `catch_all` restoring `try_depth` and outer tail-guard globals on host exceptions) and no-EH
 ;; `--wasm-no-eh` (`scr+56`/`scr+60`). Preserves outer `$tg_ssp`/`$tg_state`, caches `'ok`/`'err` in GC-rooted O(1)
@@ -2565,14 +2618,8 @@
                      (xa-be-wasm-acc-append tg-rest)
                      (xa-be-wasm-slot-put 0 (xa-be-wasm-try-sym 0 "rt_wasm_ok" 2 mc) fx)
                      (xa-be-wasm-acc-append mk-vec)))
-           (err-vec (xa-be-wasm-asm nil
-                      (xa-be-wasm-restore-state sv mc)
-                      (xa-be-wasm-acc-append ot-unw)
-                      (xa-be-wasm-acc-append tg-rest)
-                      (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (call-fn "rt_wasm_try_msg" mc)) fx)
-                      (xa-be-wasm-acc-append dec-d)
-                      (xa-be-wasm-slot-put 0 (xa-be-wasm-try-sym 8 "rt_wasm_err" 3 mc) fx)
-                      (xa-be-wasm-acc-append mk-vec)))
+           (err-vec (xa-be-wasm-xa-try-err-vec sv ot-unw tg-rest dec-d mk-vec
+                      (xa-be-wasm-try-sym 8 "rt_wasm_err" 3 mc) fx mc scr le))
            (core (if noeh
                    (xa-be-wasm-asm nil
                      (i32 scr60) (i32 0) (mem 54 2 0)
