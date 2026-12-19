@@ -66,8 +66,8 @@
 ;; Scratch cells for capture length, exit code, WASI ciovec, errno scratch and the clock result.
 (def xa-be-wasm-scratch (mc) (+ (xa-be-wasm-lasterr mc) 4096))
 
-;; Base address of the static data image (runtime + user data).
-(def xa-be-wasm-data-base (mc) (+ (xa-be-wasm-scratch mc) 4096))
+;; Base address of the static data image (16 for pure-scalar zero-memory MCU modules, else after scratch).
+(def xa-be-wasm-data-base (mc) (if (xa-be-wasm-mcu-pure-p mc) 16 (+ (xa-be-wasm-scratch mc) 4096)))
 
 ;; Initial extent of the non-moving host FFI exchange arena after static data (0 lazy under MCU/--wasm-embedded, 64 KiB compact, 4 MiB default).
 (def xa-be-wasm-ffi-size (mc)
@@ -1264,7 +1264,7 @@
 ;; Hand-written wasm stub specs: (name air-param-types air-rets wasm-params wasm-results).
 (def- xa-be-wasm-stub-specs ()
   (xa-append-fast (xa-be-wasm-compact-specs)
-    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_wasm_random_u64:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_exp_init_cold:-:- rt_wasm_shadow_avail:-:6 ")))
+    (xa-be-wasm-parse-stubs-str "rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_b_xa_try:v:v rt_wasm_try_msg:-:v rt_wasm_bad_try_trap:-:- rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_wasm_random_u64:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_lib_run_trim_gc_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:6:- rt_wasm_reenter_push:-:- rt_wasm_reenter_pop:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_leaf_chk_ovf:3:- rt_wasm_exp_init_cold:-:- rt_wasm_shadow_avail:-:6 ")))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
 ;; Uses `lt`, `(+ lt 1)`, and `(+ lt 2)` as i32 scratch locals so `len-addr` is loaded once and `cap - ll` is computed once.
@@ -1450,6 +1450,7 @@
            (if 64) (lget 0) (gset (xa-be-wasm-g-memlim)) (xa-be-wasm-sync-lims (list 1 2 4 8 16))
            (xa-be-wasm-sync-pages-g mc) (end))))
       ("rt_wasm_leaf_cold" (list nil (xa-be-wasm-leaf-cold-body mc)))
+      ("rt_wasm_leaf_chk_ovf" (list nil (xa-be-wasm-leaf-chk-ovf-body)))
       ("rt_wasm_exp_init_cold" (list nil (xa-be-wasm-exp-init-cold-body mc)))
       ("rt_wasm_shadow_avail"
        (let ((soft (xa-be-wasm-shadow-soft-mc mc)))
@@ -2419,17 +2420,16 @@
 ;; Drop the first n elements of a list.
 (def xa-be-wasm-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-be-wasm-drop-n (cdr xs) (fx- n 1))))
 
-;; Wasm-specific static cells appended to the data image (lazy CRC32C BSS table, static `t` symbol, allocator heads,
-;; tail-call handoff buffer, and the messages of the frameless fatal-error stubs).
+;; Wasm-specific static cells appended to the data image, packed in canonical alignment/BSS bands:
+;; 8B non-zero structs -> compact 1B strings -> allocator/tail/fatal block -> zero-initialized BSS tables.
 (def xa-be-wasm-own-data ()
   (list (list 50)
-        (list 0 "rt_wasm_crc32c_init") (list 46 0)
-        (list 0 "rt_wasm_crc32c_tab") (list 49 4096)
-        (list 0 "rt_wasm_byte_tab_buf") (list 49 6144)
-        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
-        (list 50)
         (list 0 "rt_wasm_static_str_t") (list 46 6160) (list 46 1) (list 48 "t") (list 49 7)
         (list 0 "rt_wasm_static_sym_t") (list 46 8216) (list 46 0) (list 46 3928219553431546053) (list 46 0)
+        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
+        (list 0 "rt_wasm_msg_i64ovf") (list 48 (xa-be-wasm-msg-i64ovf)) (list 49 1)
+        (list 0 "rt_wasm_ok") (list 48 "ok")
+        (list 0 "rt_wasm_err") (list 48 "err")
         (list 50)
         (list 0 "rt_wasm_mm_free") (list 46 0)
         (list 0 "rt_wasm_mm_brk") (list 46 0)
@@ -2438,12 +2438,12 @@
         (list 0 "rt_wasm_tail_argv") (list 49 8192)
         (list 0 "rt_wasm_msg_oob") (list 48 (xa-be-wasm-msg-oob))
         (list 0 "rt_wasm_msg_stk") (list 48 (xa-be-wasm-msg-stk))
-        (list 0 "rt_wasm_msg_i64ovf") (list 48 (xa-be-wasm-msg-i64ovf)) (list 49 1)
         (list 0 "rt_wasm_msg_bad_try") (list 48 (xa-be-wasm-msg-bad-try))
-        (list 0 "rt_wasm_ok") (list 48 "ok")
-        (list 0 "rt_wasm_err") (list 48 "err")
         (list 50)
+        (list 0 "rt_wasm_crc32c_init") (list 46 0)
         (list 0 "rt_wasm_try_syms") (list 46 0) (list 46 0)
+        (list 0 "rt_wasm_crc32c_tab") (list 49 4096)
+        (list 0 "rt_wasm_byte_tab_buf") (list 49 6144)
         (list 50)
         (list 0 "rt_wasm_image_end")))
 
@@ -2658,31 +2658,27 @@
       (xa-be-wasm-data-ref-fix mod funord strord ref2)
       (cons used-strs used-clos))))
 
-;; Assemble pooled wasm32 user data: keeps all `xa-export-names-for` entries as roots and computes a fixpoint over
-;; all emitted data tables (`d0..d7`, `raw-pooled`, `exports`, `prof`, `fnclos`, `strs`) for referenced strings/closures.
+;; Assemble canonical pooled wasm32 user data: keeps all `xa-export-names-for` entries as roots, sorts bigints/symbols/strings/closures
+;; canonically for deterministic order and compact alignment packing, and computes reachability over `d0..d7`, `raw-pooled`, and tables.
 (def- xa-be-wasm-user-data-for (mod ref-lbls)
-  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
-         (rsyms (reverse (xa-cmod-xcmsymord mod)))
-         (d0 (xa-asm nil (label "xa_user_globals_start")))
-         (d1 (xa-asm d0 (label "xa_const_globals_start")))
-         (d2 (xa-emit-data-bigslots rbigs mod d1))
+  (let* ((rbigs (xa-be-wasm-sort-id-ents (reverse (xa-cmod-xcmbigord mod))))
+         (rsyms (xa-be-wasm-sort-id-ents (reverse (xa-cmod-xcmsymord mod))))
+         (d0 (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start")))
+         (d2 (xa-emit-data-bigslots rbigs mod d0))
          (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod d2))
          (d4 (xa-emit-data-symslots rsyms mod d3))
-         (d4b (xa-asm d4 (label "xa_const_globals_end")))
-         (d4c (xa-asm d4b (label "xa_mut_globals_start")))
-         (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod d4c))
-         (d4e (xa-asm d4d (label "xa_mut_globals_end")))
-         (d5 (xa-asm d4e (label "xa_user_globals_end")))
-         (d6 (xa-emit-data-symstrs rsyms mod d5))
-         (d7 (xa-emit-data-bigstrs rbigs mod d6))
+         (d4c (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start")))
+         (d5 (xa-asm (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod d4c)
+               (label "xa_mut_globals_end") (label "xa_user_globals_end")))
+         (d7 (xa-asm (xa-emit-data-bigstrs rbigs mod (xa-emit-data-symstrs rsyms mod d5)) (align8)))
          (raw-pooled (xa-air-pool-raw-data (xa-cmod-xcmdata mod)))
          (all-exps (xa-export-names-for mod))
          (tail-rev (->> (xa-asm nil (label "xa_exports_table"))
                      (xa-emit-data-exports-body all-exps mod)
                      xa-emit-exports-term-onto
                      (xa-emit-data-prof-table mod)))
-         (strord (reverse (xa-cmod-xcmstrord mod)))
-         (funord (xa-cmod-xcmfunord mod))
+         (strord (xa-be-wasm-sort-id-ents (reverse (xa-cmod-xcmstrord mod))))
+         (funord (xa-be-wasm-sort-strs (xa-cmod-xcmfunord mod)))
          (picked
            (if (null ref-lbls)
              (cons strord funord)
@@ -2848,7 +2844,7 @@
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
          (root-fidxs (if shake-p exp-fidxs
                        (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
-         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3))
+         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3i))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
          (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
          (_vstubs (xa-be-wasm-verify-live-stubs stub-specs live-seen mc4))
