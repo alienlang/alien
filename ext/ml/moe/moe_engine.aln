@@ -1,0 +1,181 @@
+;;; ./ext/ml/moe/moe_engine.aln
+;;; Pure-Alien typed configuration presets, ABI validation, C-struct marshaling,
+;;; and tile-height selection for AlienMoE.
+
+(module moe_engine
+  (import moe_ffi :as ffi)
+  (export
+    MoeConfig make-moeconfig
+    moeconfig-hidden-dim moeconfig-moe-inter-dim moeconfig-shared-inter-dim
+    moeconfig-num-experts moeconfig-top-k moeconfig-max-tokens
+    moeconfig-dtype moeconfig-fp8-scale-mode moeconfig-router-mode
+    moeconfig-renorm moeconfig-n-group moeconfig-topk-group
+    moeconfig-dispatch-only moeconfig-device-id
+    preset-qwen3-30b preset-qwen3-235b preset-deepseek-v3 preset-mixtral-8x7b
+    preset-smoke-bf16 validate-config select-tm
+    pack-config-buf pack-weights-bf16-buf)
+
+  ;; Typed AlienMoE engine configuration mirrored 1:1 to AlienMoeConfig in alien_moe_cuda.h.
+  (struct MoeConfig
+    (hidden-dim i64)
+    (moe-inter-dim i64)
+    (shared-inter-dim i64)
+    (num-experts i64)
+    (top-k i64)
+    (max-tokens i64)
+    (dtype i64)
+    (fp8-scale-mode i64)
+    (router-mode i64)
+    (renorm i64)
+    (n-group i64)
+    (topk-group i64)
+    (dispatch-only i64)
+    (device-id i64))
+
+  ;; Construct Qwen3-30B-A3B flagship preset (E=128, K=8, D=2048, I=768).
+  (def preset-qwen3-30b ((dtype i64) (max-tokens i64)) -> MoeConfig
+    (make-moeconfig 2048 768 0 128 8 max-tokens dtype (ffi/AMOE_FP8_SCALE_PER_CHANNEL)
+                    (ffi/AMOE_ROUTER_SOFTMAX) 1 0 0 0 0))
+
+  ;; Construct Qwen3-235B-A22B flagship preset (E=128, K=8, D=4096, I=1536).
+  (def preset-qwen3-235b ((dtype i64) (max-tokens i64)) -> MoeConfig
+    (make-moeconfig 4096 1536 0 128 8 max-tokens dtype (ffi/AMOE_FP8_SCALE_PER_CHANNEL)
+                    (ffi/AMOE_ROUTER_SOFTMAX) 1 0 0 0 0))
+
+  ;; Construct DeepSeek-V3/R1 flagship preset (E=256, K=8, D=7168, I=2048, Is=2048).
+  ;; Selects BLOCK_128 scaling for FP8 dtypes and 0 (PER_CHANNEL) for BF16/W4A16 per ABI.
+  (def preset-deepseek-v3 ((dtype i64) (max-tokens i64)) -> MoeConfig
+    (let ((sm (if (or (fx= dtype (ffi/AMOE_DTYPE_FP8_E4M3))
+                      (fx= dtype (ffi/AMOE_DTYPE_FP8_W8A16)))
+                (ffi/AMOE_FP8_SCALE_BLOCK_128)
+                (ffi/AMOE_FP8_SCALE_PER_CHANNEL))))
+      (make-moeconfig 7168 2048 2048 256 8 max-tokens dtype sm
+                      (ffi/AMOE_ROUTER_SIGMOID_GROUP) 1 8 4 0 0)))
+
+  ;; Construct Mixtral-8x7B flagship preset (E=8, K=2, D=4096, I=14336).
+  (def preset-mixtral-8x7b ((dtype i64) (max-tokens i64)) -> MoeConfig
+    (make-moeconfig 4096 14336 0 8 2 max-tokens dtype (ffi/AMOE_FP8_SCALE_PER_CHANNEL)
+                    (ffi/AMOE_ROUTER_SOFTMAX) 1 0 0 0 0))
+
+  ;; Construct compact BF16 smoke-test preset (E=8, K=2, D=256, I=256).
+  (def preset-smoke-bf16 ((max-tokens i64)) -> MoeConfig
+    (make-moeconfig 256 256 0 8 2 max-tokens (ffi/AMOE_DTYPE_BF16) (ffi/AMOE_FP8_SCALE_PER_CHANNEL)
+                    (ffi/AMOE_ROUTER_SOFTMAX) 1 0 0 0 0))
+
+  ;; Validate MoeConfig identically to amoe_validate_config() in ext/ml/moe/amoe_plan.cuh.
+  (def validate-config ((cfg MoeConfig)) -> i64
+    (let* ((d (moeconfig-hidden-dim cfg))
+           (i (moeconfig-moe-inter-dim cfg))
+           (is (moeconfig-shared-inter-dim cfg))
+           (e (moeconfig-num-experts cfg))
+           (k (moeconfig-top-k cfg))
+           (b (moeconfig-max-tokens cfg))
+           (dt (moeconfig-dtype cfg))
+           (sm (moeconfig-fp8-scale-mode cfg))
+           (rm (moeconfig-router-mode cfg))
+           (rn (moeconfig-renorm cfg))
+           (ng (moeconfig-n-group cfg))
+           (tkg (moeconfig-topk-group cfg))
+           (disp (moeconfig-dispatch-only cfg))
+           (dev (moeconfig-device-id cfg))
+           (is-fp8 (or (fx= dt (ffi/AMOE_DTYPE_FP8_E4M3))
+                       (fx= dt (ffi/AMOE_DTYPE_FP8_W8A16))))
+           (ungrouped (or (and (fx= ng 0) (fx= tkg 0))
+                          (and (fx= ng 1) (fx= tkg 1)))))
+      (cond
+        ((or (fx< dev 0) (fx> dev 2147483647)) (ffi/AMOE_ERR_INVALID_ARG))
+        ((or (fx< b 1) (fx> b 16384)) (ffi/AMOE_ERR_INVALID_ARG))
+        ((or (fx< e 1) (fx> e 512)) (ffi/AMOE_ERR_INVALID_ARG))
+        ((or (fx< k 1) (fx> k 16) (fx> k e)) (ffi/AMOE_ERR_INVALID_ARG))
+        ((or (fx< d 128) (fx> d 16384) (not (fx= (fxmod d 128) 0))) (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (not (fx= disp 0)) (not (fx= disp 1))) (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (fx= disp 0)
+              (or (fx< i 128) (fx> i 16384) (not (fx= (fxmod i 128) 0))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (fx= disp 1) (not (fx= i 0))
+              (or (fx< i 128) (fx> i 16384) (not (fx= (fxmod i 128) 0))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (not (fx= is 0))
+              (or (fx< is 128) (fx> is 16384) (not (fx= (fxmod is 128) 0))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((or (fx< dt (ffi/AMOE_DTYPE_BF16)) (fx> dt (ffi/AMOE_DTYPE_W4A16)))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (not (fx= rm (ffi/AMOE_ROUTER_SOFTMAX)))
+              (not (fx= rm (ffi/AMOE_ROUTER_SIGMOID_GROUP))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and is-fp8
+              (not (fx= sm (ffi/AMOE_FP8_SCALE_PER_CHANNEL)))
+              (not (fx= sm (ffi/AMOE_FP8_SCALE_BLOCK_128))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (not is-fp8) (not (fx= sm 0))) (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (not (fx= rn 0)) (not (fx= rn 1))) (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (fx= rm (ffi/AMOE_ROUTER_SOFTMAX))
+              (or (not (fx= ng 0)) (not (fx= tkg 0))))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        ((and (fx= rm (ffi/AMOE_ROUTER_SIGMOID_GROUP)) (not ungrouped)
+              (or (fx< ng 2) (fx> ng 16) (not (fx= (fxmod e ng) 0))
+                  (fx< (fx/ e ng) 2) (fx< tkg 1) (fx> tkg ng)
+                  (fx< (fx* tkg (fx/ e ng)) k)))
+         (ffi/AMOE_ERR_INVALID_ARG))
+        (t (ffi/AMOE_OK)))))
+
+  ;; Select padded tile height TM in {16, 64}, matching amoe_select_tm() in amoe_plan.cuh.
+  (def select-tm ((num-tokens i64) (top-k i64) (num-experts i64)
+                  (is-sm90 bool) (dtype i64)) -> i64
+    (if (fx<= num-tokens 32)
+      16
+      (let ((m (fx* num-tokens top-k)))
+        (if (fx< m (fx* 16 num-experts)) 16 64))))
+
+  ;; Marshal AlienMoeConfig C11 struct (72 bytes = 18 x 4B fields; exact layout in alien_moe_cuda.h).
+  ;; IEEE-754 float32 bit patterns: 1.0f = 0x3F800000 (1065353216), 1e-6f = 0x358637BD (897988541).
+  (def pack-config-buf ((cfg MoeConfig)) -> i64 !ffi
+    (let ((buf (ffi/moe-alloc-buf 72)))
+      (if (fx= buf 0) 0
+        (progn
+          (ffi/moe-write-i32-le buf 0  72)
+          (ffi/moe-write-i32-le buf 4  1)
+          (ffi/moe-write-i32-le buf 8  (moeconfig-device-id cfg))
+          (ffi/moe-write-i32-le buf 12 (moeconfig-max-tokens cfg))
+          (ffi/moe-write-i32-le buf 16 (moeconfig-num-experts cfg))
+          (ffi/moe-write-i32-le buf 20 (moeconfig-top-k cfg))
+          (ffi/moe-write-i32-le buf 24 (moeconfig-hidden-dim cfg))
+          (ffi/moe-write-i32-le buf 28 (moeconfig-moe-inter-dim cfg))
+          (ffi/moe-write-i32-le buf 32 (moeconfig-shared-inter-dim cfg))
+          (ffi/moe-write-i32-le buf 36 (moeconfig-dtype cfg))
+          (ffi/moe-write-i32-le buf 40 (moeconfig-router-mode cfg))
+          (ffi/moe-write-i32-le buf 44 (moeconfig-fp8-scale-mode cfg))
+          (ffi/moe-write-i32-le buf 48 (moeconfig-renorm cfg))
+          (ffi/moe-write-i32-le buf 52 (moeconfig-n-group cfg))
+          (ffi/moe-write-i32-le buf 56 (moeconfig-topk-group cfg))
+          (ffi/moe-write-i32-le buf 60 (moeconfig-dispatch-only cfg))
+          (ffi/moe-write-f32-bits-le buf 64 1065353216)
+          (ffi/moe-write-f32-bits-le buf 68 897988541)
+          buf))))
+
+  ;; Marshal AlienMoeWeights C11 struct (152 bytes = 8B header + 9 x (ptr, bytes) pairs).
+  (def pack-weights-bf16-buf ((w-gu i64) (w-gu-b i64) (w-dn i64) (w-dn-b i64)) -> i64 !ffi
+    (let ((buf (ffi/moe-alloc-buf 152)))
+      (if (fx= buf 0) 0
+        (progn
+          (ffi/moe-write-i32-le buf 0   152)
+          (ffi/moe-write-i32-le buf 4   1)
+          (ffi/moe-write-u64-le buf 8   w-gu)
+          (ffi/moe-write-u64-le buf 16  w-gu-b)
+          (ffi/moe-write-u64-le buf 24  0)
+          (ffi/moe-write-u64-le buf 32  0)
+          (ffi/moe-write-u64-le buf 40  w-dn)
+          (ffi/moe-write-u64-le buf 48  w-dn-b)
+          (ffi/moe-write-u64-le buf 56  0)
+          (ffi/moe-write-u64-le buf 64  0)
+          (ffi/moe-write-u64-le buf 72  0)
+          (ffi/moe-write-u64-le buf 80  0)
+          (ffi/moe-write-u64-le buf 88  0)
+          (ffi/moe-write-u64-le buf 96  0)
+          (ffi/moe-write-u64-le buf 104 0)
+          (ffi/moe-write-u64-le buf 112 0)
+          (ffi/moe-write-u64-le buf 120 0)
+          (ffi/moe-write-u64-le buf 128 0)
+          (ffi/moe-write-u64-le buf 136 0)
+          (ffi/moe-write-u64-le buf 144 0)
+          buf)))))
