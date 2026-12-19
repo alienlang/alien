@@ -560,7 +560,7 @@
   (if (null ks) bset (xa-be-leaf-sp-add-bset (cdr ks) pfx (put bset (cat pfx (car ks)) t))))
 ;; Verify that every splice-cut bail block in `bset` has `ro-touched == false` from entry of call-free function `f`.
 (def- xa-be-leaf-sp-bset-ro-ok-p (f bidx bset)
-  (xa-be-leaf-sp-bset-ro-ks (map-keys bset) bidx (xa-be-leaf-sp-fn-ro-tch f (map))))
+  (xa-be-leaf-sp-bset-ro-ks (map-keys bset) bidx (xa-be-leaf-sp-fn-ro-tch f (map) nil)))
 ;; Confirm every bail-block name in `ks` maps to a block in `bidx` absent from the touched set `rtch`.
 (def- xa-be-leaf-sp-bset-ro-ks (ks bidx rtch)
   (cond ((null ks) t)
@@ -755,32 +755,41 @@
         ((xa-be-leaf-sp-ro-pre-inst-p (xa-air-v-inst-at is i) rpm) (xa-be-leaf-sp-is-ro-pre-p is (fx+ i 1) lim rpm))
         (t nil)))
 
-;; Compute conservative O(V+E) `ro-touched` map (`blk-idx -> t`) over AIR function `fn` using callee `ro-pure` map `rpm`.
-(def- xa-be-leaf-sp-fn-ro-tch (fn rpm)
+;; Compute conservative O(V+E) `ro-touched` map (`blk-idx -> t`) over surviving blocks/prefixes `rblks` (or full CFG
+;; when `rblks` is `nil`) of AIR function `fn` using callee `ro-pure` map `rpm`.
+(def- xa-be-leaf-sp-fn-ro-tch (fn rpm rblks)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
          (bidx (xa-be-leaf-iv-cfg-names blks 0 nb (map)))
-         (sd (if (eq bidx 'fail) (cons (map) nil) (xa-be-leaf-sp-rtch-seed blks 0 nb bidx rpm (map) nil))))
-    (if (eq bidx 'fail) (map) (xa-be-leaf-sp-rtch-bfs blks bidx (cdr sd) (car sd)))))
-;; Seed the RO-touched BFS worklist with successors of blocks containing non-RO-PRE instructions.
-(def- xa-be-leaf-sp-rtch-seed (blks b nb bidx rpm tm wl)
-  (if (fx>= b nb) (cons tm wl)
-    (let* ((blk (xa-air-v-blk-at blks b)) (is (xa-air-blk-insts blk)))
-      (if (xa-be-leaf-sp-is-ro-pre-p is 0 (xa-air-v-ninsts is) rpm)
-        (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm tm wl)
-        (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term blk)) bidx tm wl)))
-          (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm (car st) (cdr st)))))))
-;; Forward BFS marking every block reachable from a state-mutating instruction in `tm`.
-(def- xa-be-leaf-sp-rtch-bfs (blks bidx wl tm)
+         (sd (if (eq bidx 'fail) (cons (map) nil) (xa-be-leaf-sp-rtch-seed blks 0 nb bidx rpm rblks (map) nil))))
+    (if (eq bidx 'fail) (map) (xa-be-leaf-sp-rtch-bfs blks bidx rblks (cdr sd) (car sd)))))
+;; Seed the RO-touched BFS worklist with surviving successors of blocks containing non-RO-PRE instructions.
+(def- xa-be-leaf-sp-rtch-seed (blks b nb bidx rpm rblks tm wl)
+  (cond
+    ((fx>= b nb) (cons tm wl))
+    ((and (mapp rblks) (not (has rblks b))) (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm rblks tm wl))
+    (t
+     (let* ((st-b (if (mapp rblks) (get rblks b) 'full))
+            (blk (xa-air-v-blk-at blks b)) (is (xa-air-blk-insts blk)))
+       (if (or (not (eq st-b 'full)) (xa-be-leaf-sp-is-ro-pre-p is 0 (xa-air-v-ninsts is) rpm))
+         (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm rblks tm wl)
+         (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term blk)) bidx rblks tm wl)))
+           (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm rblks (car st) (cdr st))))))))
+;; Forward BFS marking every surviving block reachable from a state-mutating instruction in `tm`.
+(def- xa-be-leaf-sp-rtch-bfs (blks bidx rblks wl tm)
   (if (null wl) tm
-    (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term (xa-air-v-blk-at blks (car wl)))) bidx tm (cdr wl))))
-      (xa-be-leaf-sp-rtch-bfs blks bidx (cdr st) (car st)))))
-;; Enqueue unseen successor block indices from terminator refs `rs` into `(tm . wl)`.
-(def- xa-be-leaf-sp-rtch-enq (rs bidx tm wl)
+    (let* ((b (car wl)) (rest (cdr wl)) (st-b (if (mapp rblks) (get rblks b) 'full)))
+      (if (not (eq st-b 'full))
+        (xa-be-leaf-sp-rtch-bfs blks bidx rblks rest tm)
+        (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term (xa-air-v-blk-at blks b))) bidx rblks tm rest)))
+          (xa-be-leaf-sp-rtch-bfs blks bidx rblks (cdr st) (car st)))))))
+;; Enqueue unseen surviving successor block indices from terminator refs `rs` into `(tm . wl)`.
+(def- xa-be-leaf-sp-rtch-enq (rs bidx rblks tm wl)
   (if (null rs) (cons tm wl)
     (let ((nm (nth 1 (car rs))))
-      (if (and (has bidx nm) (not (has tm (get bidx nm))))
-        (let ((idx (get bidx nm))) (xa-be-leaf-sp-rtch-enq (cdr rs) bidx (put tm idx t) (cons idx wl)))
-        (xa-be-leaf-sp-rtch-enq (cdr rs) bidx tm wl)))))
+      (if (and (has bidx nm) (not (has tm (get bidx nm)))
+               (or (not (mapp rblks)) (has rblks (get bidx nm))))
+        (let ((idx (get bidx nm))) (xa-be-leaf-sp-rtch-enq (cdr rs) bidx rblks (put tm idx t) (cons idx wl)))
+        (xa-be-leaf-sp-rtch-enq (cdr rs) bidx rblks tm wl)))))
 
 ;; Recompute reachable blocks, surviving sites, `may-ret`, `(nb . ni)`, and `has-work` (any surviving non-RO-PRE op or
 ;; non-RO-pure callee) of `fn` under bailout map `bails`.
@@ -931,7 +940,7 @@
 ;; Close finished bail-aware DFS frame `fr`: classify forced/oversize RO-PRE bails under `(max-b, max-i)`.
 (def- xa-be-leaf-sp-bclose (fr badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
   (let* ((nm (vec-ref fr 0)) (fn (vec-ref fr 1)) (bidx (vec-ref fr 3)) (rblks0 (vec-ref fr 8))
-         (rtch (xa-be-leaf-sp-fn-ro-tch fn rpm))
+         (rtch (xa-be-leaf-sp-fn-ro-tch fn rpm rblks0))
          (cs (xa-be-leaf-sp-bclose-sites fn bidx rblks0 rtch rpm badm hbm bm im)))
     (if (eq cs 'fail)
       (list (put badm nm t) bm im rm rpm hbm bails-m rblks-m topo)
