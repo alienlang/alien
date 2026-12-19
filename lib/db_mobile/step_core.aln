@@ -271,47 +271,33 @@
 
   ;; Lookup prior SyncRow heap bytes for (tid, pk) in old-rep (0 if absent; O(1) HAMT lookup, zero full walk!).
   (def- old-sync-row-bytes ((old-rep (? sy/SyncReplica)) (tid i64) (pk i64)) -> i64
-    (if (null old-rep)
-      0
+    (if (null old-rep) 0
       (let ((tbls (sy/syncreplica-tables old-rep)))
-        (if (not (has tbls tid))
-          0
-          (let* ((st (get tbls tid))
-                 (cm (sy/synctable-cell-rows st))
-                 (rm (sy/synctable-row-rows st)))
-            (cond
-              ((has cm pk) (sy/sync-row-heap-bytes (sy/SyncRowCell (get cm pk))))
-              ((has rm pk) (sy/sync-row-heap-bytes (sy/SyncRowGran (get rm pk))))
-              (t 0)))))))
+        (if (not (has tbls tid)) 0
+          (let* ((st (get tbls tid)) (cm (sy/synctable-cell-rows st)) (rm (sy/synctable-row-rows st)))
+            (cond ((has cm pk) (sy/sync-row-heap-bytes (sy/SyncRowCell (get cm pk))))
+                  ((has rm pk) (sy/sync-row-heap-bytes (sy/SyncRowGran (get rm pk))))
+                  (t 0)))))))
 
   ;; Compute incremental (live-delta . retained-copy-bytes) across changed rows in O(|crows|) time (zero full walk!).
   ;; Retained charge includes 2,048 B per changed row for copied 64-entry FpTree leaf prefix + path nodes.
   (def- crows-delta-charges ((old-rep (? sy/SyncReplica)) (cs (list (pair i64 sy/SyncRow)))
                              (live-acc i64) (ret-acc i64)) -> (pair i64 i64)
-    (if (null cs)
-      (cons live-acc ret-acc)
-      (let* ((p (car cs))
-             (tid (car p))
-             (nr (cdr p))
-             (nb (sy/sync-row-heap-bytes nr))
-             (ob (old-sync-row-bytes old-rep tid (sy/sync-row-pk nr)))
-             (new-node-ch (if (fx= ob 0) 128 0))
-             (dl (if (fx< nb 0) -1 (fx+ (fx- nb ob) new-node-ch)))
+    (if (null cs) (cons live-acc ret-acc)
+      (let* ((p (car cs)) (nr (cdr p)) (nb (sy/sync-row-heap-bytes nr))
+             (ob (old-sync-row-bytes old-rep (car p) (sy/sync-row-pk nr)))
+             (dl (if (fx< nb 0) -1 (fx+ (fx- nb ob) (if (fx= ob 0) 128 0))))
              (ret1 (if (fx< nb 0) -1 (cd/add-u60 (if (fx> nb ob) nb ob) 2048)))
              (r-nxt (if (or (fx< ret1 0) (fx< ret-acc 0)) -1 (cd/add-u60 ret-acc ret1))))
-        (if (or (fx< nb 0) (fx< r-nxt 0))
-          (cons -1 -1)
+        (if (or (fx< nb 0) (fx< r-nxt 0)) (cons -1 -1)
           (crows-delta-charges old-rep (cdr cs) (fx+ live-acc dl) r-nxt)))))
 
   ;; Sum drained sync-delta-bytes across staged entries being published (O(|drained|), zero full walk!).
   (def- drain-sync-deltas ((m (map i64 (ss/StagedWriteInfo (? sy/SyncReplica)))) (ks (list i64))
                            (up-to i64) (acc i64)) -> i64
-    (if (null ks)
-      acc
+    (if (null ks) acc
       (let ((k (car ks)))
-        (if (fx<= k up-to)
-          (drain-sync-deltas m (cdr ks) up-to (fx+ acc (ss/stagedwriteinfo-sync-delta-bytes (get m k))))
-          (drain-sync-deltas m (cdr ks) up-to acc)))))
+        (drain-sync-deltas m (cdr ks) up-to (if (fx<= k up-to) (fx+ acc (ss/stagedwriteinfo-sync-delta-bytes (get m k))) acc)))))
 
   ;; Shared sync-heap budget check for stage-local-write and stage-sync-merge; returns (sb-led . rel-on-pub) or (-1 . 0).
   (def- calc-sync-stage-budget ((eng en/Engine) (old-rep (? sy/SyncReplica))
@@ -424,19 +410,13 @@
 
   ;; Extract table IDs touched by a list of WriteOps.
   (def- ops-tids ((ops (list cd/WriteOp)) (acc (list i64))) -> (list i64)
-    (if (null ops)
-      (reverse acc)
-      (match (car ops)
-        ((cd/OpPut tid _) (ops-tids (cdr ops) (cons tid acc)))
-        ((cd/OpDel tid _) (ops-tids (cdr ops) (cons tid acc))))))
+    (if (null ops) (reverse acc)
+      (ops-tids (cdr ops) (cons (match (car ops) ((cd/OpPut tid _) tid) ((cd/OpDel tid _) tid)) acc))))
 
   ;; Extract (tid . pk) pairs touched by a list of WriteOps (all sync-merged rows drop stale local vectors).
   (def- ops-pks ((ops (list cd/WriteOp)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (null ops)
-      (reverse acc)
-      (match (car ops)
-        ((cd/OpPut tid row) (ops-pks (cdr ops) (cons (cons tid (dbt/dbrow-pk row)) acc)))
-        ((cd/OpDel tid pk) (ops-pks (cdr ops) (cons (cons tid pk) acc))))))
+    (if (null ops) (reverse acc)
+      (ops-pks (cdr ops) (cons (match (car ops) ((cd/OpPut tid row) (cons tid (dbt/dbrow-pk row))) ((cd/OpDel tid pk) (cons tid pk))) acc))))
 
   ;; Compute remaining heap headroom available for sync registers + tombstones on eng.
   (def- sync-heap-max-bytes ((eng en/Engine)) -> i64
@@ -660,11 +640,9 @@
   ;; OP-SYNC-ABORT body: [peer-id].
   (def- handle-sync-abort ((st CoreState) (body pr/Mv)) -> StepOut
     (let ((xs (sc/mv-as-list body)))
-      (if (or (null xs) (not (fx= (vec-len xs) 1)))
-        (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+      (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
         (let ((peer (sc/mv-as-str (vec-ref xs 0))))
-          (if (null peer)
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (if (null peer) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((mgr1 (sy/sync-mgr-abort (ss/corestate-sync-mgr st) peer)))
               (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st)
                                                        (ss/corestate-staged-sync-rep st) mgr1)
@@ -738,11 +716,9 @@
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
-              (if (null lsn)
-                (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+              (if (null lsn) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (match (en/eng-on-append-ok eng lsn)
                   ((res/Err ee) (ss/core-eng-fail st ee))
                   ((res/Ok eng1)
@@ -759,26 +735,22 @@
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
               (if (or (null lsn) (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (match (en/eng-on-flush-ok eng lsn)
                   ((res/Ok eng1)
-                   (let* ((pfl (ss/corestate-pending-flush-lsn st))
-                          (npfl (if (fx> pfl lsn) pfl 0)))
-                     (finish-publish st eng1 npfl)))
+                   (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                     (finish-publish st eng1 (if (fx> pfl lsn) pfl 0))))
                   ((res/Err ee)
                    (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
-                            (fx> lsn (en/engine-published-lsn eng))
-                            (fx< lsn (en/engine-next-lsn eng)))
+                            (fx> lsn (en/engine-published-lsn eng)) (fx< lsn (en/engine-next-lsn eng)))
                      (let* ((pfl (ss/corestate-pending-flush-lsn st))
-                            (npfl (if (fx> lsn pfl) lsn pfl))
-                            (st1 (ss/core-state-with-pending-flush st npfl)))
+                            (st1 (ss/core-state-with-pending-flush st (if (fx> lsn pfl) lsn pfl))))
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
-                                                         (pr/MvInt (en/engine-durable-frontier eng))
-                                                         (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))
+                                                           (pr/MvInt (en/engine-durable-frontier eng))
+                                                           (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))
                      (ss/core-eng-fail st ee)))))))))))
 
   ;; Build ADRG register checkpoint segment entry + bytes for OP-MAINTAIN action 1 (shrinks handle-maintain frame).
@@ -872,18 +844,44 @@
                    (handle-ckpt-start-core st eng cid fb fmt-ov)))))
             (t (loc/handle-maintain-common st eng act xs)))))))
 
-  ;; Clamp recovered sync-bytes to available headroom after OP-OPEN-END (keeps core-step-msg frame tiny).
-  (def- handle-core-open-end ((st CoreState) (body pr/Mv)) -> StepOut
-    (let* ((so (sopen/handle-open-end st body sp/reconstruct-sync-replica))
-           (st1 (ss/stepout-state so)) (e1 (ss/corestate-eng st1)) (sr1 (ss/corestate-sync-rep st1)))
-      (if (or (null e1) (null sr1))
+  ;; Drain streamed sync replay frames into CoreState after OP-LOAD / OP-LOAD-CHUNK (keeps RAM bounded).
+  (def- handle-core-open-load ((st CoreState) (body pr/Mv) (chunk? bool)) -> StepOut
+    (let* ((so (if chunk? (sopen/handle-load-chunk st body) (sopen/handle-load st body)))
+           (st1 (ss/stepout-state so)) (eng (ss/corestate-eng st1)) (m0 (ss/corestate-sel-manifest st1))
+           (r2 (ss/corestate-r2 st1)) (sfrs (ss/r2extstate-sync-frs r2)) (r0 (ss/corestate-staged-sync-rep st1)))
+      (if (or (null eng) (null m0) (and (null sfrs) (or (not (null r0)) (not (ss/corestate-load-verified st1)))))
         so
-        (let* ((sb (sy/sync-replica-est-bytes sr1)) (cap (sync-heap-max-bytes e1))
-               (sb-led (cond ((fx< sb 0) cap) ((fx= sb 0) 0) ((fx> sb cap) cap) (t sb))))
-          (if (fx<= sb-led 0)
-            so
-            (ss/core-make-out (ss/core-state-with-eng st1 (en/eng-with-sync-bytes e1 sb-led))
-                              (ss/stepout-resp so) (ss/stepout-poisoned so)))))))
+        (match (sp/sync-drain-open eng m0 (ss/corestate-loaded-segs st1) (ss/corestate-cut-tbls st1) r0 sfrs)
+          ((res/Err code) (ss/core-fail-code st code))
+          ((res/Ok r1)
+           (let* ((r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-name r2)
+                                       (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2)
+                                       (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
+                                       (en/engine-vcache eng) (ss/r2extstate-corrupt-segs r2)
+                                       (ss/r2extstate-loaded-seg-vers r2) (ss/r2extstate-log-stream r2) nil))
+                  (ct1 (ss/corestate-cut-tbls st1))
+                  (ct2 (if (or (null r1) (fx= (map-len ct1) 0)) ct1 (en/eng-strip-table-views ct1)))
+                  (st1b (if (eq ct2 ct1) st1
+                          (ss/core-state-with-load st1 eng (ss/corestate-loaded-segs st1)
+                                                   (ss/corestate-loaded-logs st1) (ss/corestate-loaded-bytes st1)
+                                                   (ss/corestate-load-verified st1) ct2 r2b)))
+                  (st2 (ss/core-state-with-r2 (ss/core-state-with-sync st1b r1 r1 (ss/corestate-sync-mgr st1b)) r2b)))
+             (ss/core-make-out st2 (ss/stepout-resp so) (ss/stepout-poisoned so))))))))
+
+  ;; Finalize streamed SyncReplica (RO mode or writable confirm-group) and clamp sync-bytes after OP-OPEN-END.
+  (def- handle-core-open-end ((st CoreState) (body pr/Mv)) -> StepOut
+    (let* ((so (sopen/handle-open-end st body))
+           (st1 (ss/stepout-state so)) (e1 (ss/corestate-eng st1)) (sr0 (ss/corestate-sync-rep st1)))
+      (if (or (null e1) (null sr0))
+        so
+        (let* ((sr1 (if (en/engine-read-only e1)
+                      (sy/sync-set-read-only sr0 t)
+                      (match (sy/sync-confirm-group sr0) ((res/Ok r) r) ((res/Err _) sr0))))
+               (st2 (ss/core-state-with-sync st1 sr1 sr1 (ss/corestate-sync-mgr st1)))
+               (sb (sy/sync-replica-est-bytes sr1)) (cap (sync-heap-max-bytes e1))
+               (sb-led (cond ((fx< sb 0) cap) ((fx= sb 0) 0) ((fx> sb cap) cap) (t sb)))
+               (st3 (if (fx<= sb-led 0) st2 (ss/core-state-with-eng st2 (en/eng-with-sync-bytes e1 sb-led)))))
+          (ss/core-make-out st3 (ss/stepout-resp so) (ss/stepout-poisoned so))))))
 
   ;; SyncReplica creation hook for core OP-CREATE.
   (def- core-on-create ((rid i64) (tables (list val/MobileTable))) -> (? sy/SyncReplica)
@@ -908,8 +906,8 @@
         ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
         ((fx= op (pr/OP-OPEN-BEGIN)) (sopen/handle-open-begin st body))
         ((fx= op (pr/OP-INSPECT)) (sopen/handle-inspect st body))
-        ((fx= op (pr/OP-LOAD)) (sopen/handle-load st body))
-        ((fx= op (pr/OP-LOAD-CHUNK)) (sopen/handle-load-chunk st body))
+        ((fx= op (pr/OP-LOAD)) (handle-core-open-load st body nil))
+        ((fx= op (pr/OP-LOAD-CHUNK)) (handle-core-open-load st body t))
         ((fx= op (pr/OP-OPEN-DEFS)) (sopen/handle-open-defs st body))
         ((fx= op (pr/OP-OPEN-END)) (handle-core-open-end st body))
         ((fx= op (pr/OP-STATS)) (loc/handle-stats st))
@@ -996,14 +994,11 @@
   ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
   (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
     (let ((fast (loc/fast-step-get st raw budget)))
-      (if (not (null fast))
-        fast
+      (if (not (null fast)) fast
         (let ((fw (fast-step-core-write st raw budget)))
-          (if (not (null fw))
-            fw
+          (if (not (null fw)) fw
             (let ((fo (sopen/fast-step-open-select st raw budget)))
-              (if (not (null fo))
-                fo
+              (if (not (null fo)) fo
                 (match (pr/admq-decode raw budget)
                   ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
                   ((res/Ok msg) (core-step-msg st msg))))))))))

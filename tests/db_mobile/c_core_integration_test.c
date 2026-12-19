@@ -1900,6 +1900,16 @@ static void ckpt_tamper_hook(AdmDbHandle *h, const char *seg_name, void *vctx) {
         } else if (ctx->mode == 3) {
             uint8_t z = 0x5Au;
             (void)pwrite(fd, &z, 1u, st.st_size);
+        } else if (ctx->mode == 7) {
+            /* Flip ciphertext byte AND recompute trailing 4-byte outer ADME CRC32C -> isolates AEAD AUTH_FAILED! */
+            uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
+            if (buf != NULL && pread(fd, buf, (size_t)st.st_size, 0) == st.st_size && st.st_size > 128) {
+                buf[120] ^= 0x01u;
+                uint32_t ncrc = adm_crc32c(buf, (size_t)st.st_size - 4u);
+                adm_put_le32(buf + (size_t)st.st_size - 4u, ncrc);
+                (void)pwrite(fd, buf, (size_t)st.st_size, 0);
+            }
+            free(buf);
         } else if (ctx->mode == 5) {
             /* CRC-consistent malformed ADRS directory: corrupt nrows in dir entry 0 and recompute block 0 & meta CRC! */
             uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
@@ -1973,6 +1983,346 @@ static void build_dummy_admc_c(uint8_t out[68], uint8_t kind, uint64_t gid) {
     adm_put_le64(out + 48u, 1u);
     adm_put_le64(out + 56u, 1u);
     adm_put_le32(out + 64u, adm_crc32c(out, 64u));
+}
+
+static uint32_t seal_write_row_op_c(AdmDbHandle *db, int64_t op_kind, int64_t pk, const char *title, int64_t rank,
+                                    int32_t explicit_flush, uint8_t *resp, size_t rcap) {
+    Buf body, req;
+    buf_init(&body, strlen(title) + 256u);
+    buf_init(&req, strlen(title) + 320u);
+    mv_list(&body, 3u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u);
+      mv_int(&body, op_kind); /* 1=insert, 2=upsert */
+      mv_int(&body, 1); /* tid */
+      mv_list(&body, 2u);
+        mv_int(&body, pk);
+        mv_list(&body, 3u);
+          mv_int(&body, pk);
+          mv_str(&body, title);
+          mv_int(&body, rank);
+    mv_int(&body, INT64_C(256) * 1024 * 1024);
+    mv_int(&body, 1000 + pk);
+    finish_admq(&req, 16u, &body);
+    buf_free(&body);
+    size_t rlen = 0u;
+    int32_t st = adm_db_write_raw(db, req.data, req.len, explicit_flush, resp, rcap, &rlen);
+    buf_free(&req);
+    uint32_t ast = 999u;
+    MvCur cur;
+    if (st != ADM_OK || !admr_header_ok(resp, rlen, &ast, &cur)) {
+        return 999u;
+    }
+    return ast;
+}
+
+static uint32_t seal_write_row_status_c(AdmDbHandle *db, int64_t pk, const char *title, int64_t rank,
+                                        int32_t explicit_flush, uint8_t *resp, size_t rcap) {
+    return seal_write_row_op_c(db, 1, pk, title, rank, explicit_flush, resp, rcap);
+}
+
+static uint32_t seal_delete_row_status_c(AdmDbHandle *db, int64_t pk, int32_t explicit_flush,
+                                         uint8_t *resp, size_t rcap) {
+    Buf body, req;
+    buf_init(&body, 128u);
+    buf_init(&req, 192u);
+    mv_list(&body, 3u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u);
+      mv_int(&body, 4); /* delete */
+      mv_int(&body, 1); /* tid */
+      mv_int(&body, pk);
+    mv_int(&body, INT64_C(256) * 1024 * 1024);
+    mv_int(&body, 2000 + pk);
+    finish_admq(&req, 16u, &body);
+    buf_free(&body);
+    size_t rlen = 0u;
+    int32_t st = adm_db_write_raw(db, req.data, req.len, explicit_flush, resp, rcap, &rlen);
+    buf_free(&req);
+    uint32_t ast = 999u;
+    MvCur cur;
+    if (st != ADM_OK || !admr_header_ok(resp, rlen, &ast, &cur)) {
+        return 999u;
+    }
+    return ast;
+}
+
+static bool seal_get_row_c(AdmDbHandle *db, int64_t pk, const char *expect_title, int64_t expect_rank,
+                           uint8_t *resp, size_t rcap);
+
+static void run_sealed_reopen_ceiling_case(AdmShell *sh, const AdmSealKeyConfig *scfg, const char *db_name,
+                                           uint64_t heap_budget, size_t row_payload_bytes, uint8_t *resp) {
+    uint8_t salt_c[8] = {41, 42, 43, 44, 45, 46, 47, 48};
+    Buf cbody, cmsg;
+    buf_init(&cbody, 1024u);
+    buf_init(&cmsg, 2048u);
+    mv_list(&cbody, 9u);
+    mv_list(&cbody, 1u);
+      mv_list(&cbody, 7u);
+      mv_int(&cbody, 1); mv_str(&cbody, "capitems"); mv_int(&cbody, 1); mv_str(&cbody, "id");
+      mv_int(&cbody, 0); mv_int(&cbody, 0);
+      mv_list(&cbody, 3u);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 1); mv_str(&cbody, "id"); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 2); mv_str(&cbody, "payload"); mv_int(&cbody, 3);
+        mv_bool(&cbody, false); mv_bool(&cbody, true); mv_int(&cbody, 262144);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 3); mv_str(&cbody, "rank"); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+    mv_int(&cbody, 1);
+    mv_int(&cbody, ADM_DUR_MODE_NORMAL);
+    mv_int(&cbody, ADM_DUR_CLASS_POWER);
+    mv_int(&cbody, (int64_t)heap_budget);
+    mv_int(&cbody, 0);
+    mv_int(&cbody, 1);
+    mv_bytes(&cbody, salt_c, sizeof(salt_c));
+    mv_int(&cbody, 1);
+    finish_admq(&cmsg, 1u, &cbody);
+
+    size_t rlen = 0u;
+    CHECK(adm_db_create_sealed(sh, db_name, ADM_DUR_MODE_NORMAL, heap_budget, scfg,
+                               cmsg.data, cmsg.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal-cap: create sealed DB");
+    AdmDbHandle *db = NULL;
+    int32_t sw = 0, sd = 0;
+    CHECK(adm_db_open_sealed(sh, db_name, 1, scfg, &db, &sw, &sd) == ADM_OK && db != NULL && sw == 1,
+          "seal-cap: initial writable open");
+
+    char *buf = (char *)malloc(row_payload_bytes + 1u);
+    CHECK(buf != NULL, "seal-cap: alloc row payload");
+    if (buf != NULL && db != NULL) {
+        for (size_t i = 0u; i < row_payload_bytes; i++) {
+            buf[i] = (char)('A' + (i % 26u));
+        }
+        buf[row_payload_bytes] = '\0';
+
+        /* Fill right up to the eng-stage-write / eng-ckpt-start admission ceiling (status 111). */
+        int64_t written = 0;
+        uint32_t stop_st = 0u;
+        for (int64_t pk = 1; pk <= 400; pk++) {
+            buf[0] = (char)('A' + (pk % 26));
+            buf[row_payload_bytes - 1u] = (char)('a' + (pk % 26));
+            uint32_t ast = seal_write_row_status_c(db, pk, buf, pk * 7, 0, resp, ADM_ADMR_MAX_BYTES);
+            if (ast != 0u) {
+                stop_st = ast;
+                break;
+            }
+            written = pk;
+            if ((pk % 10) == 0) {
+                uint64_t fl = 0u;
+                CHECK(adm_db_flush(db, &fl) == ADM_OK, "seal-cap: periodic flush");
+            }
+        }
+        uint64_t fl = 0u;
+        CHECK(adm_db_flush(db, &fl) == ADM_OK, "seal-cap: final flush before checkpoint");
+        CHECK(written >= 4 && stop_st == 111u,
+              "seal-cap: filled sealed DB right to EngAdmitCapacityExceeded (111) ceiling");
+        CHECK((uint64_t)written * (uint64_t)row_payload_bytes > UINT64_C(1048576),
+              "seal-cap: checkpoint segment exceeds 1 MiB OP-LOAD-CHUNK threshold");
+        CHECK(adm_db_maintain_checkpoint(db, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+              "seal-cap: checkpoint at admission ceiling succeeds");
+        CHECK(adm_db_close(db) == ADM_OK, "seal-cap: close after ceiling checkpoint");
+        db = NULL;
+
+        /* 1. True READ-ONLY reopen (override_class = NONE, require_writable = 0): MUST succeed without -11! */
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
+        int32_t ro_st = adm_db_open_sealed(sh, db_name, 0, scfg, &db, &sw, &sd);
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+        CHECK(ro_st == ADM_OK && db != NULL && sw == 0 && sd == 1,
+              "seal-cap: read-only reopen at ceiling succeeds cleanly");
+        if (db != NULL) {
+            int64_t checks[3] = {1, (written / 2 > 0) ? (written / 2) : 1, written};
+            for (int ci = 0; ci < 3; ci++) {
+                int64_t pk = checks[ci];
+                buf[0] = (char)('A' + (pk % 26));
+                buf[row_payload_bytes - 1u] = (char)('a' + (pk % 26));
+                CHECK(seal_get_row_c(db, pk, buf, pk * 7, resp, ADM_ADMR_MAX_BYTES),
+                      "seal-cap: read-only row integrity matches");
+            }
+            CHECK(adm_db_close(db) == ADM_OK, "seal-cap: close after RO reopen");
+            db = NULL;
+        }
+
+        /* 2. READ-WRITE reopen (require_writable = 1): MUST succeed, verify integrity, update + re-checkpoint! */
+        CHECK(adm_db_open_sealed(sh, db_name, 1, scfg, &db, &sw, &sd) == ADM_OK && db != NULL && sw == 1 && sd == 0,
+              "seal-cap: read-write reopen at ceiling succeeds cleanly");
+        if (db != NULL) {
+            buf[0] = (char)('A' + (written % 26));
+            buf[row_payload_bytes - 1u] = (char)('a' + (written % 26));
+            CHECK(seal_get_row_c(db, written, buf, written * 7, resp, ADM_ADMR_MAX_BYTES),
+                  "seal-cap: read-write last row integrity matches");
+            /* Delete row 1 (reclaiming res-ckpt headroom), then write updated row 1 into post-ckpt WAL! */
+            CHECK(seal_delete_row_status_c(db, 1, 1, resp, ADM_ADMR_MAX_BYTES) == 0u,
+                  "seal-cap: post-reopen delete at ceiling succeeds");
+            CHECK(seal_write_row_status_c(db, 1, "post-reopen-updated-row-1", 999, 1, resp, ADM_ADMR_MAX_BYTES) == 0u,
+                  "seal-cap: post-reopen WAL write succeeds");
+            CHECK(adm_db_close(db) == ADM_OK, "seal-cap: close with post-ckpt WAL");
+            db = NULL;
+
+            /* 3. Reopen again with BOTH ceiling sealed segment AND post-checkpoint WAL replay! */
+            CHECK(adm_db_open_sealed(sh, db_name, 1, scfg, &db, &sw, &sd) == ADM_OK && db != NULL && sw == 1,
+                  "seal-cap: reopen with ceiling segment + post-ckpt WAL succeeds");
+            if (db != NULL) {
+                CHECK(seal_get_row_c(db, 1, "post-reopen-updated-row-1", 999, resp, ADM_ADMR_MAX_BYTES),
+                      "seal-cap: WAL-replayed row 1 integrity matches");
+                buf[0] = (char)('A' + (written % 26));
+                buf[row_payload_bytes - 1u] = (char)('a' + (written % 26));
+                CHECK(seal_get_row_c(db, written, buf, written * 7, resp, ADM_ADMR_MAX_BYTES),
+                      "seal-cap: checkpointed last row intact alongside WAL");
+                CHECK(adm_db_close(db) == ADM_OK, "seal-cap: final close");
+                db = NULL;
+            }
+        }
+    }
+    free(buf);
+    CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "seal-cap: destroy");
+    buf_free(&cbody);
+    buf_free(&cmsg);
+}
+
+/* Regression: overwrite/delete-heavy WAL workloads exceeding heap_budget MUST reopen cleanly
+ * (RO & RW) across sealed and unsealed (mmap_override=2) modes in both NORMAL and FULL durability! */
+static void run_overwrite_wal_reopen_case(AdmShell *sh, const AdmSealKeyConfig *scfg, const char *db_name,
+                                          uint64_t heap_budget, size_t row_bytes, int32_t dur_mode,
+                                          int overwrite_ops, bool use_seal, uint8_t *resp) {
+    uint8_t salt_w[8] = {71, 72, 73, 74, 75, 76, 77, 78};
+    Buf cbody, cmsg;
+    buf_init(&cbody, 1024u);
+    buf_init(&cmsg, 2048u);
+    mv_list(&cbody, 9u);
+    mv_list(&cbody, 1u);
+      mv_list(&cbody, 7u);
+      mv_int(&cbody, 1); mv_str(&cbody, "ovitems"); mv_int(&cbody, 1); mv_str(&cbody, "id");
+      mv_int(&cbody, 0); mv_int(&cbody, 0);
+      mv_list(&cbody, 3u);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 1); mv_str(&cbody, "id"); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 2); mv_str(&cbody, "payload"); mv_int(&cbody, 3);
+        mv_bool(&cbody, false); mv_bool(&cbody, true); mv_int(&cbody, 262144);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+        mv_list(&cbody, 9u);
+        mv_int(&cbody, 3); mv_str(&cbody, "rank"); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_bool(&cbody, false); mv_int(&cbody, 0);
+        mv_bool(&cbody, false); mv_int(&cbody, 0); mv_int(&cbody, 0);
+    mv_int(&cbody, 1);
+    mv_int(&cbody, dur_mode);
+    mv_int(&cbody, ADM_DUR_CLASS_POWER);
+    mv_int(&cbody, (int64_t)heap_budget);
+    mv_int(&cbody, 0);
+    mv_int(&cbody, 1);
+    mv_bytes(&cbody, salt_w, sizeof(salt_w));
+    mv_int(&cbody, 1);
+    finish_admq(&cmsg, 1u, &cbody);
+
+    size_t rlen = 0u;
+    int32_t cst = use_seal
+        ? adm_db_create_sealed(sh, db_name, dur_mode, heap_budget, scfg, cmsg.data, cmsg.len,
+                               resp, ADM_ADMR_MAX_BYTES, &rlen)
+        : adm_db_create(sh, db_name, dur_mode, heap_budget, cmsg.data, cmsg.len,
+                        resp, ADM_ADMR_MAX_BYTES, &rlen);
+    CHECK(cst == ADM_OK, "ov-wal: create DB");
+
+    AdmOpenOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.require_writable = 1;
+    opts.mmap_override = use_seal ? 0 : 2;
+    AdmDbHandle *db = NULL;
+    int32_t sw = 0, sd = 0;
+    int32_t ost = use_seal
+        ? adm_db_open_sealed(sh, db_name, 1, scfg, &db, &sw, &sd)
+        : adm_db_open_with_opts(sh, db_name, &opts, &db, &sw, &sd);
+    CHECK(ost == ADM_OK && db != NULL && sw == 1, "ov-wal: initial open");
+
+    char *buf = (char *)malloc(row_bytes + 1u);
+    CHECK(buf != NULL, "ov-wal: alloc row payload");
+    int64_t nrows = (int64_t)((heap_budget * 30u / 100u) / (uint64_t)(row_bytes + 256u));
+    if (nrows < 3) nrows = 3;
+    int64_t *last_ver = (int64_t *)calloc((size_t)(nrows + 1), sizeof(int64_t));
+    CHECK(last_ver != NULL, "ov-wal: alloc version table");
+    if (buf != NULL && last_ver != NULL && db != NULL) {
+        for (size_t i = 0u; i < row_bytes; i++) buf[i] = (char)('A' + (i % 26u));
+        buf[row_bytes] = '\0';
+        for (int64_t pk = 1; pk <= nrows; pk++) {
+            buf[0] = (char)('A' + (pk % 26));
+            buf[row_bytes - 1u] = (char)('a' + (pk % 26));
+            CHECK(seal_write_row_status_c(db, pk, buf, pk, (dur_mode == ADM_DUR_MODE_FULL) ? 1 : 0,
+                                          resp, ADM_ADMR_MAX_BYTES) == 0u,
+                  "ov-wal: initial 30% fill row");
+            last_ver[pk] = pk;
+        }
+        uint64_t fl = 0u;
+        CHECK(adm_db_flush(db, &fl) == ADM_OK, "ov-wal: flush before checkpoint");
+        CHECK(adm_db_maintain_checkpoint(db, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+              "ov-wal: checkpoint at 30% fill");
+        /* Overwrite + delete churn pushing listed WAL well past 2x heap_budget (with log rotations!). */
+        for (int step = 1; step <= overwrite_ops; step++) {
+            int64_t pk = (int64_t)((step % (int)nrows) + 1);
+            int64_t ver = 1000 + step;
+            buf[0] = (char)('A' + (ver % 26));
+            buf[row_bytes - 1u] = (char)('a' + ((ver / 26) % 26));
+            uint32_t wst = seal_write_row_op_c(db, 2, pk, buf, ver, (dur_mode == ADM_DUR_MODE_FULL) ? 1 : 0,
+                                               resp, ADM_ADMR_MAX_BYTES);
+            CHECK(wst == 0u, "ov-wal: overwrite admitted cleanly");
+            last_ver[pk] = ver;
+            if (dur_mode == ADM_DUR_MODE_NORMAL && (step % 2) == 0) {
+                CHECK(adm_db_flush(db, &fl) == ADM_OK, "ov-wal: periodic flush");
+            }
+        }
+        CHECK(adm_db_flush(db, &fl) == ADM_OK, "ov-wal: final flush");
+        CHECK(adm_db_close(db) == ADM_OK, "ov-wal: clean close");
+        db = NULL;
+
+        /* 1. True READ-ONLY reopen MUST succeed (0 -11 bricks) & match every sampled row! */
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
+        opts.require_writable = 0;
+        int32_t ro_st = use_seal
+            ? adm_db_open_sealed(sh, db_name, 0, scfg, &db, &sw, &sd)
+            : adm_db_open_with_opts(sh, db_name, &opts, &db, &sw, &sd);
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+        CHECK(ro_st == ADM_OK && db != NULL && sw == 0, "ov-wal: RO reopen succeeds without -11 brick");
+        if (db != NULL) {
+            int64_t probes[3] = {1, (nrows / 2 > 0) ? (nrows / 2) : 1, nrows};
+            for (int pi = 0; pi < 3; pi++) {
+                int64_t pk = probes[pi];
+                int64_t ver = last_ver[pk];
+                buf[0] = (char)('A' + (ver % 26));
+                buf[row_bytes - 1u] = (char)('a' + ((ver / 26) % 26));
+                CHECK(seal_get_row_c(db, pk, buf, ver, resp, ADM_ADMR_MAX_BYTES),
+                      "ov-wal: RO row matches latest overwritten version");
+            }
+            CHECK(adm_db_close(db) == ADM_OK, "ov-wal: close after RO reopen");
+            db = NULL;
+        }
+
+        /* 2. READ-WRITE reopen MUST succeed (0 -11 bricks) & match latest version! */
+        opts.require_writable = 1;
+        int32_t rw_st = use_seal
+            ? adm_db_open_sealed(sh, db_name, 1, scfg, &db, &sw, &sd)
+            : adm_db_open_with_opts(sh, db_name, &opts, &db, &sw, &sd);
+        CHECK(rw_st == ADM_OK && db != NULL && sw == 1, "ov-wal: RW reopen succeeds without -11 brick");
+        if (db != NULL) {
+            int64_t ver = last_ver[nrows];
+            buf[0] = (char)('A' + (ver % 26));
+            buf[row_bytes - 1u] = (char)('a' + ((ver / 26) % 26));
+            CHECK(seal_get_row_c(db, nrows, buf, ver, resp, ADM_ADMR_MAX_BYTES),
+                  "ov-wal: RW row matches latest overwritten version");
+            CHECK(adm_db_close(db) == ADM_OK, "ov-wal: final close");
+            db = NULL;
+        }
+    }
+    free(last_ver);
+    free(buf);
+    CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "ov-wal: destroy");
+    buf_free(&cbody);
+    buf_free(&cmsg);
 }
 
 static bool seal_write_row_c(AdmDbHandle *db, int64_t pk, const char *title, int64_t rank,
@@ -2523,9 +2873,18 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
                 adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &stctx);
                 int32_t tst = adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen);
                 adm_test_set_ckpt_post_flush_hook(NULL, NULL);
-                CHECK(tst != ADM_OK, "seal-3m: tampered ADME v1 checkpoint readback fails closed");
+                CHECK(tst == ADM_ERR_CORRUPT,
+                      "seal-3m: tampered ADME v1 checkpoint readback fails closed");
                 CHECK(adm_db_manifest_generation(sdb, &sgen1) == ADM_OK && sgen1 == sgen0,
                       "seal-3m: tampered ADME v1 checkpoint publishes ZERO manifest slot");
+                stctx.mode = 7;
+                adm_test_set_ckpt_post_flush_hook(ckpt_tamper_hook, &stctx);
+                int32_t ast = adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen);
+                adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+                CHECK(ast == ADM_ERR_AUTH_FAILED,
+                      "seal-3m: CRC-consistent AEAD-tampered checkpoint readback returns AUTH_FAILED");
+                CHECK(adm_db_manifest_generation(sdb, &sgen1) == ADM_OK && sgen1 == sgen0,
+                      "seal-3m: AEAD-tampered checkpoint publishes ZERO manifest slot");
             }
             CHECK(adm_db_maintain_checkpoint(sdb, resp, ADM_ADMR_MAX_BYTES, &blen) == ADM_OK,
                   "seal-3m: >3 MiB streamed sealed checkpoint succeeds");
@@ -2543,6 +2902,22 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
         buf_free(&cbody);
         buf_free(&cmsg);
     }
+
+    /* Regression: sealed DB checkpointed right up to eng-ckpt-start ceiling MUST reopen cleanly (RO & RW)
+     * across 2.5 MiB (small fast budget > 1 MiB chunk boundary), 32 MiB, 40 MiB, and 48 MiB heap budgets! */
+    run_sealed_reopen_ceiling_case(sh, &scfg, "sealed_cap_2m5", UINT64_C(2621440), 256000u, resp);
+    run_sealed_reopen_ceiling_case(sh, &scfg, "sealed_cap_32m", UINT64_C(32) * 1024u * 1024u, 256000u, resp);
+    run_sealed_reopen_ceiling_case(sh, &scfg, "sealed_cap_40m", UINT64_C(40) * 1024u * 1024u, 256000u, resp);
+    run_sealed_reopen_ceiling_case(sh, &scfg, "sealed_cap_48m", UINT64_C(48) * 1024u * 1024u, 256000u, resp);
+
+    /* Regression: 30% fill + checkpoint + overwrite-heavy WAL (> 2x heap_budget across log rotations)
+     * reopens cleanly RO & RW in sealed (NORMAL & FULL) and unsealed mmap_override=2 (FULL) modes! */
+    run_overwrite_wal_reopen_case(sh, &scfg, "ov_wal_seal_2m5", UINT64_C(2621440), 250000u,
+                                  ADM_DUR_MODE_NORMAL, 24, true, resp);
+    run_overwrite_wal_reopen_case(sh, &scfg, "ov_wal_seal_32m", UINT64_C(32) * 1024u * 1024u, 200000u,
+                                  ADM_DUR_MODE_FULL, 300, true, resp);
+    run_overwrite_wal_reopen_case(sh, &scfg, "ov_wal_plain_32m", UINT64_C(32) * 1024u * 1024u, 200000u,
+                                  ADM_DUR_MODE_FULL, 300, false, resp);
 
     adm_seal_wipe_bytes(db_id_a, sizeof(db_id_a));
     adm_seal_wipe_bytes(db_id_b, sizeof(db_id_b));

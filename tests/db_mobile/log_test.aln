@@ -413,6 +413,90 @@
   (let ((mp (fx- 3670016 24)))
     (build-log (salt-a) 1 (list (xs mp) (xs mp) (xs mp) (xs mp) (xs (fx- (fx- 16777216 (fx+ 36 (fx* 4 3670016))) 24))))))
 
+;; Stream raw through lg/adml-scan-chunk in fixed step-byte chunks, returning (count . last-lsn) or (-1 . 0) on error.
+(def- stream-chunk-loop ((raw str) (pos i64) (step i64) (first-lsn i64) (cut i64) (req i64) (end i64) (erec bool)
+                         (exp i64) (rem i64) (tail str) (cnt i64) (last i64)) -> (pair i64 i64)
+  (let* ((n (len raw))
+         (e0 (fx+ pos step))
+         (e (if (fx> e0 n) n e0))
+         (eof? (fx>= e n))
+         (ch (sub raw pos e))
+         (clen (len ch)))
+    (cond
+      ((fx= exp -1) (if eof? (cons cnt last) (stream-chunk-loop raw e step first-lsn cut req end erec -1 0 "" cnt last)))
+      ((and (fx> exp 0) (fx> rem 0) (fx< clen rem))
+       (cond
+         ((not eof?)
+          (stream-chunk-loop raw e step first-lsn cut req end erec exp (fx- rem clen) "" cnt last))
+         ((fx<= exp (cond ((and erec (fx>= end 0)) end) ((fx> req cut) req) (t (fx- first-lsn 1))))
+          (cons -1 0))
+         (t (cons cnt (fx- exp 1)))))
+      (t
+       (let* ((buf (if (equal tail "") ch (cat tail ch)))
+              (sk (and (fx> exp 0) (fx> rem 0))))
+         (match (lg/adml-scan-chunk buf (if sk rem 0) 1 (salt-a) first-lsn (if sk (fx+ exp 1) exp) cut req end erec 1000 eof?)
+           ((res/Err _) (cons -1 0))
+           ((res/Ok pr)
+            (let* ((sc (car pr)) (tag (cdr pr)) (nc (fx+ cnt (len (lg/scan-frames sc)))) (nl (lg/scan-last-lsn sc)))
+              (cond
+                ((fx= tag -1) (if eof? (cons nc nl) (stream-chunk-loop raw e step first-lsn cut req end erec -1 0 "" nc nl)))
+                (eof? (cons -1 0))
+                ((fx> tag 0) (stream-chunk-loop raw e step first-lsn cut req end erec nl tag "" nc last))
+                (t (stream-chunk-loop raw e step first-lsn cut req end erec nl 0
+                                      (sub buf (lg/scan-end-offset sc) (len buf)) nc last)))))))))))
+
+;; Group 10: streaming adml-scan-chunk pause/resume, O(1) pre-cut skip, overlap across boundary, and header guards.
+(def- g-chunk () -> bool
+  (let* ((log (build-log (salt-a) 10 (list "alpha-payload" "beta-payload-long" "gamma" "delta")))
+         (two (build-log (salt-a) 1 (list "a" "b")))
+         (mx (dbt/DB-U60-MAX))
+         (top (cat (ok-str (lg/adml-header-encode 1 (salt-a) mx)) (ok-str (lg/adml-frame-encode (salt-a) 1 mx "z")))))
+    (and (chk "chunk header < 36 pauses when not eof"
+              (match (lg/adml-scan-chunk (sub log 0 20) 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil)
+                ((res/Ok pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 0) (fx= (lg/scan-end-offset (car pr)) 0)))
+                (_ nil)))
+         (chk "chunk header < 36 fails at eof"
+              (res/err-p (lg/adml-scan-chunk (sub log 0 20) 0 1 (salt-a) 10 0 0 10 -1 nil 100 t)))
+         (chk "chunk header mismatch rejected (seq, salt, first-lsn, end bounds)"
+              (and (res/err-p (lg/adml-scan-chunk log 0 2 (salt-a) 10 0 0 10 -1 nil 100 t))
+                   (res/err-p (lg/adml-scan-chunk log 0 1 (salt-b) 10 0 0 10 -1 nil 100 t))
+                   (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 11 0 0 11 -1 nil 100 t))
+                   (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 10 8 nil 100 t))
+                   (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 11 nil 100 t))))
+         (chk "chunk pre-cut partial header < 20 pauses (tag 0)"
+              (match (lg/adml-scan-chunk (sub log 0 50) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+                ((res/Ok pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 36)))
+                (_ nil)))
+         (chk "chunk pre-cut exact 19-byte partial header pauses and rejects corrupt header CRC"
+              (let ((bad (flip log (fx+ 36 16))))
+                (and (match (lg/adml-scan-chunk (sub bad 0 55) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+                       ((res/Ok pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 36)))
+                       (_ nil))
+                     (equal (stream-chunk-loop bad 0 55 10 11 12 -1 nil 0 0 "" 0 9) (cons -1 0)))))
+         (chk "chunk pre-cut partial body >= 20 returns exact rem > 0"
+              (match (lg/adml-scan-chunk (sub log 0 60) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+                ((res/Ok pr) (and (fx= (cdr pr) 13) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 60)))
+                (_ nil)))
+         (chk "chunk streaming matches whole-log at chunk sizes 1, 7, 19, 20, 35, 36, 40 (cut=11)"
+              (and (equal (stream-chunk-loop log 0 1 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 7 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 19 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 20 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 35 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 36 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))
+                   (equal (stream-chunk-loop log 0 40 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))))
+         (chk "chunk overlap across exact frame boundary detected when unrecorded, ignored when recorded"
+              (and (equal (stream-chunk-loop two 0 (frame-off 1 1) 1 0 1 1 nil 0 0 "" 0 0) (cons -1 0))
+                   (equal (stream-chunk-loop two 0 (fx+ (frame-off 1 1) 5) 1 0 1 1 nil 0 0 "" 0 0) (cons -1 0))
+                   (equal (stream-chunk-loop two 0 (frame-off 1 1) 1 0 1 1 t 0 0 "" 0 0) (cons 1 1))))
+         (chk "chunk DB-U60-MAX with non-eof marks open tail-ended (both post-cut and pre-cut)"
+              (and (match (lg/adml-scan-chunk top 0 1 (salt-a) mx 0 0 mx -1 nil 100 nil)
+                     ((res/Ok pr) (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr))))
+                     (_ nil))
+                   (match (lg/adml-scan-chunk top 0 1 (salt-a) mx 0 mx mx -1 nil 100 nil)
+                     ((res/Ok pr) (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr))))
+                     (_ nil)))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond
@@ -425,4 +509,5 @@
     ((not (g-cut)) 7)
     ((not (g-edges)) 8)
     ((not (g-skip)) 9)
+    ((not (g-chunk)) 10)
     (t 0)))
