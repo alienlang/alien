@@ -210,23 +210,47 @@ __global__ void k_add_rmsnorm(
     int vecs = H >> 3;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-        uint4 rv = r_ptr[i];
-        uint4 dv = d_ptr[i];
-        uint4 sv;
-        const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
-        const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(&dv);
-        __nv_bfloat162* sp = reinterpret_cast<__nv_bfloat162*>(&sv);
+    uint4 sv_reg[2];
+    if (vecs <= 512) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 rf = __bfloat1622float2(rp[j]);
-            float2 df = __bfloat1622float2(dp[j]);
-            float sx = rf.x + df.x;
-            float sy = rf.y + df.y;
-            sum_sq += sx * sx + sy * sy;
-            sp[j] = __floats2bfloat162_rn(sx, sy);
+        for (int k = 0; k < 2; ++k) {
+            int i = threadIdx.x + k * 256;
+            if (i < vecs) {
+                uint4 rv = r_ptr[i], dv = d_ptr[i], sv;
+                const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+                const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(&dv);
+                __nv_bfloat162* sp = reinterpret_cast<__nv_bfloat162*>(&sv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 rf = __bfloat1622float2(rp[j]);
+                    float2 df = __bfloat1622float2(dp[j]);
+                    float sx = rf.x + df.x, sy = rf.y + df.y;
+                    sum_sq += sx * sx + sy * sy;
+                    sp[j] = __floats2bfloat162_rn(sx, sy);
+                }
+                r_ptr[i] = sv;
+                sv_reg[k] = sv;
+            }
         }
-        r_ptr[i] = sv;
+    } else {
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+            uint4 rv = r_ptr[i];
+            uint4 dv = d_ptr[i];
+            uint4 sv;
+            const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+            const __nv_bfloat162* dp = reinterpret_cast<const __nv_bfloat162*>(&dv);
+            __nv_bfloat162* sp = reinterpret_cast<__nv_bfloat162*>(&sv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 rf = __bfloat1622float2(rp[j]);
+                float2 df = __bfloat1622float2(dp[j]);
+                float sx = rf.x + df.x;
+                float sy = rf.y + df.y;
+                sum_sq += sx * sx + sy * sy;
+                sp[j] = __floats2bfloat162_rn(sx, sy);
+            }
+            r_ptr[i] = sv;
+        }
     }
     sum_sq = warp_reduce_sum(sum_sq);
     __shared__ float smem[32];
@@ -242,31 +266,60 @@ __global__ void k_add_rmsnorm(
     __syncthreads();
     float inv_rms = smem[0];
 
-    for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
-        uint4 sv = r_ptr[i];
-        uint4 wv = w_ptr[i];
-        const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
-        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        if (h_ptr) {
-            uint4 hv;
-            __half2* hp = reinterpret_cast<__half2*>(&hv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 sf = __bfloat1622float2(sp[j]);
-                float2 wf = __bfloat1622float2(wp[j]);
-                hp[j] = __floats2half2_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+    if (vecs <= 512) {
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int i = threadIdx.x + k * 256;
+            if (i < vecs) {
+                uint4 sv = sv_reg[k], wv = w_ptr[i];
+                const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                if (h_ptr) {
+                    uint4 hv; __half2* hp = reinterpret_cast<__half2*>(&hv);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 sf = __bfloat1622float2(sp[j]), wf = __bfloat1622float2(wp[j]);
+                        hp[j] = __floats2half2_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+                    }
+                    h_ptr[i] = hv;
+                } else {
+                    uint4 yv; __nv_bfloat162* yp = reinterpret_cast<__nv_bfloat162*>(&yv);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 sf = __bfloat1622float2(sp[j]), wf = __bfloat1622float2(wp[j]);
+                        yp[j] = __floats2bfloat162_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+                    }
+                    y_ptr[i] = yv;
+                }
             }
-            h_ptr[i] = hv;
-        } else {
-            uint4 yv;
-            __nv_bfloat162* yp = reinterpret_cast<__nv_bfloat162*>(&yv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 sf = __bfloat1622float2(sp[j]);
-                float2 wf = __bfloat1622float2(wp[j]);
-                yp[j] = __floats2bfloat162_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+        }
+    } else {
+        for (int i = threadIdx.x; i < vecs; i += blockDim.x) {
+            uint4 sv = r_ptr[i];
+            uint4 wv = w_ptr[i];
+            const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            if (h_ptr) {
+                uint4 hv;
+                __half2* hp = reinterpret_cast<__half2*>(&hv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 sf = __bfloat1622float2(sp[j]);
+                    float2 wf = __bfloat1622float2(wp[j]);
+                    hp[j] = __floats2half2_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+                }
+                h_ptr[i] = hv;
+            } else {
+                uint4 yv;
+                __nv_bfloat162* yp = reinterpret_cast<__nv_bfloat162*>(&yv);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 sf = __bfloat1622float2(sp[j]);
+                    float2 wf = __bfloat1622float2(wp[j]);
+                    yp[j] = __floats2bfloat162_rn(sf.x * inv_rms * wf.x, sf.y * inv_rms * wf.y);
+                }
+                y_ptr[i] = yv;
             }
-            y_ptr[i] = yv;
         }
     }
 }
@@ -834,8 +887,8 @@ __global__ void k_awq_marlin_v4(
                     if (mr1 < M) *reinterpret_cast<__nv_bfloat162*>(Y + (size_t)mr1 * N + nc0) = __floats2bfloat162_rn(acc[mt][nt][2], acc[mt][nt][3]);
                 } else {
                     size_t sk_off = (size_t)sk * M_bucket * N;
-                    if (mr0 < M) { partial[sk_off + (size_t)mr0 * N + nc0] = acc[mt][nt][0]; partial[sk_off + (size_t)mr0 * N + nc0 + 1] = acc[mt][nt][1]; }
-                    if (mr1 < M) { partial[sk_off + (size_t)mr1 * N + nc0] = acc[mt][nt][2]; partial[sk_off + (size_t)mr1 * N + nc0 + 1] = acc[mt][nt][3]; }
+                    if (mr0 < M) *reinterpret_cast<float2*>(partial + sk_off + (size_t)mr0 * N + nc0) = make_float2(acc[mt][nt][0], acc[mt][nt][1]);
+                    if (mr1 < M) *reinterpret_cast<float2*>(partial + sk_off + (size_t)mr1 * N + nc0) = make_float2(acc[mt][nt][2], acc[mt][nt][3]);
                 }
             }
         }
@@ -1913,18 +1966,18 @@ __global__ void k_paged_flash_prefill_mma(
 
         float nm0 = fmaxf(m0, rm0);
         float nm1 = fmaxf(m1, rm1);
-        float alpha0 = (m0 == -INFINITY || nm0 == -INFINITY) ? 0.0f : expf(m0 - nm0);
-        float alpha1 = (m1 == -INFINITY || nm1 == -INFINITY) ? 0.0f : expf(m1 - nm1);
+        float alpha0 = (m0 == -INFINITY || nm0 == -INFINITY) ? 0.0f : __expf(m0 - nm0);
+        float alpha1 = (m1 == -INFINITY || nm1 == -INFINITY) ? 0.0f : __expf(m1 - nm1);
 
-        float p0_0 = (s0_0 > -INFINITY && nm0 > -INFINITY) ? expf(s0_0 - nm0) : 0.0f;
-        float p0_1 = (s0_1 > -INFINITY && nm0 > -INFINITY) ? expf(s0_1 - nm0) : 0.0f;
-        float p1_0 = (s1_0 > -INFINITY && nm0 > -INFINITY) ? expf(s1_0 - nm0) : 0.0f;
-        float p1_1 = (s1_1 > -INFINITY && nm0 > -INFINITY) ? expf(s1_1 - nm0) : 0.0f;
+        float p0_0 = (s0_0 > -INFINITY && nm0 > -INFINITY) ? __expf(s0_0 - nm0) : 0.0f;
+        float p0_1 = (s0_1 > -INFINITY && nm0 > -INFINITY) ? __expf(s0_1 - nm0) : 0.0f;
+        float p1_0 = (s1_0 > -INFINITY && nm0 > -INFINITY) ? __expf(s1_0 - nm0) : 0.0f;
+        float p1_1 = (s1_1 > -INFINITY && nm0 > -INFINITY) ? __expf(s1_1 - nm0) : 0.0f;
 
-        float p0_2 = (s0_2 > -INFINITY && nm1 > -INFINITY) ? expf(s0_2 - nm1) : 0.0f;
-        float p0_3 = (s0_3 > -INFINITY && nm1 > -INFINITY) ? expf(s0_3 - nm1) : 0.0f;
-        float p1_2 = (s1_2 > -INFINITY && nm1 > -INFINITY) ? expf(s1_2 - nm1) : 0.0f;
-        float p1_3 = (s1_3 > -INFINITY && nm1 > -INFINITY) ? expf(s1_3 - nm1) : 0.0f;
+        float p0_2 = (s0_2 > -INFINITY && nm1 > -INFINITY) ? __expf(s0_2 - nm1) : 0.0f;
+        float p0_3 = (s0_3 > -INFINITY && nm1 > -INFINITY) ? __expf(s0_3 - nm1) : 0.0f;
+        float p1_2 = (s1_2 > -INFINITY && nm1 > -INFINITY) ? __expf(s1_2 - nm1) : 0.0f;
+        float p1_3 = (s1_3 > -INFINITY && nm1 > -INFINITY) ? __expf(s1_3 - nm1) : 0.0f;
 
         float rl0 = quad_reduce_sum((p0_0 + p0_1) + (p1_0 + p1_1));
         float rl1 = quad_reduce_sum((p0_2 + p0_3) + (p1_2 + p1_3));
@@ -2127,18 +2180,18 @@ __global__ void k_paged_flash_prefill_gqa4(
 
         float nm0 = fmaxf(m0, rm0);
         float nm1 = fmaxf(m1, rm1);
-        float alpha0 = (m0 == -INFINITY || nm0 == -INFINITY) ? 0.0f : expf(m0 - nm0);
-        float alpha1 = (m1 == -INFINITY || nm1 == -INFINITY) ? 0.0f : expf(m1 - nm1);
+        float alpha0 = (m0 == -INFINITY || nm0 == -INFINITY) ? 0.0f : __expf(m0 - nm0);
+        float alpha1 = (m1 == -INFINITY || nm1 == -INFINITY) ? 0.0f : __expf(m1 - nm1);
 
-        float p0_0 = (s0_0 > -INFINITY && nm0 > -INFINITY) ? expf(s0_0 - nm0) : 0.0f;
-        float p0_1 = (s0_1 > -INFINITY && nm0 > -INFINITY) ? expf(s0_1 - nm0) : 0.0f;
-        float p1_0 = (s1_0 > -INFINITY && nm0 > -INFINITY) ? expf(s1_0 - nm0) : 0.0f;
-        float p1_1 = (s1_1 > -INFINITY && nm0 > -INFINITY) ? expf(s1_1 - nm0) : 0.0f;
+        float p0_0 = (s0_0 > -INFINITY && nm0 > -INFINITY) ? __expf(s0_0 - nm0) : 0.0f;
+        float p0_1 = (s0_1 > -INFINITY && nm0 > -INFINITY) ? __expf(s0_1 - nm0) : 0.0f;
+        float p1_0 = (s1_0 > -INFINITY && nm0 > -INFINITY) ? __expf(s1_0 - nm0) : 0.0f;
+        float p1_1 = (s1_1 > -INFINITY && nm0 > -INFINITY) ? __expf(s1_1 - nm0) : 0.0f;
 
-        float p0_2 = (s0_2 > -INFINITY && nm1 > -INFINITY) ? expf(s0_2 - nm1) : 0.0f;
-        float p0_3 = (s0_3 > -INFINITY && nm1 > -INFINITY) ? expf(s0_3 - nm1) : 0.0f;
-        float p1_2 = (s1_2 > -INFINITY && nm1 > -INFINITY) ? expf(s1_2 - nm1) : 0.0f;
-        float p1_3 = (s1_3 > -INFINITY && nm1 > -INFINITY) ? expf(s1_3 - nm1) : 0.0f;
+        float p0_2 = (s0_2 > -INFINITY && nm1 > -INFINITY) ? __expf(s0_2 - nm1) : 0.0f;
+        float p0_3 = (s0_3 > -INFINITY && nm1 > -INFINITY) ? __expf(s0_3 - nm1) : 0.0f;
+        float p1_2 = (s1_2 > -INFINITY && nm1 > -INFINITY) ? __expf(s1_2 - nm1) : 0.0f;
+        float p1_3 = (s1_3 > -INFINITY && nm1 > -INFINITY) ? __expf(s1_3 - nm1) : 0.0f;
 
         float rl0 = quad_reduce_sum((p0_0 + p0_1) + (p1_0 + p1_1));
         float rl1 = quad_reduce_sum((p0_2 + p0_3) + (p1_2 + p1_3));
@@ -2207,8 +2260,8 @@ __global__ void k_silu_mul(
         for (int j = 0; j < 4; ++j) {
             float2 g = __bfloat1622float2(gp[j]);
             float2 u = __bfloat1622float2(up[j]);
-            hp[j] = __floats2half2_rn((g.x / (1.0f + __expf(-g.x))) * u.x,
-                                      (g.y / (1.0f + __expf(-g.y))) * u.y);
+            hp[j] = __floats2half2_rn(__fdividef(g.x, 1.0f + __expf(-g.x)) * u.x,
+                                      __fdividef(g.y, 1.0f + __expf(-g.y)) * u.y);
         }
         reinterpret_cast<uint4*>(out_f16 + (size_t)t * FFN)[i] = hv;
     } else {
@@ -2218,8 +2271,8 @@ __global__ void k_silu_mul(
         for (int j = 0; j < 4; ++j) {
             float2 g = __bfloat1622float2(gp[j]);
             float2 u = __bfloat1622float2(up[j]);
-            op[j] = __floats2bfloat162_rn((g.x / (1.0f + __expf(-g.x))) * u.x,
-                                          (g.y / (1.0f + __expf(-g.y))) * u.y);
+            op[j] = __floats2bfloat162_rn(__fdividef(g.x, 1.0f + __expf(-g.x)) * u.x,
+                                          __fdividef(g.y, 1.0f + __expf(-g.y)) * u.y);
         }
         reinterpret_cast<uint4*>(out + (size_t)t * FFN)[i] = ov;
     }
@@ -2340,12 +2393,34 @@ __global__ void k_sample_rows(
 
     float best_val = -INFINITY;
     int32_t best_idx = 0;
+#if defined(__CUDA_ARCH__)
+    int32_t v8 = V >> 3;
+    const uint4* row_v = reinterpret_cast<const uint4*>(row);
+    for (int i = threadIdx.x; i < v8; i += blockDim.x) {
+        uint4 u = row_v[i];
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&u);
+        int32_t base = i << 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(bp[j]);
+            int32_t idx0 = base + (j << 1);
+            if (f.x > best_val || (f.x == best_val && idx0 < best_idx)) { best_val = f.x; best_idx = idx0; }
+            int32_t idx1 = idx0 + 1;
+            if (f.y > best_val || (f.y == best_val && idx1 < best_idx)) { best_val = f.y; best_idx = idx1; }
+        }
+    }
+    for (int i = (v8 << 3) + threadIdx.x; i < V; i += blockDim.x) {
+        float v = __bfloat162float(row[i]);
+        if (v > best_val || (v == best_val && i < best_idx)) { best_val = v; best_idx = i; }
+    }
+#else
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
         float v = __bfloat162float(row[i]);
         if (v > best_val || (v == best_val && i < best_idx)) {
             best_val = v; best_idx = i;
         }
     }
+#endif
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_xor_sync(0xffffffffu, best_val, off);

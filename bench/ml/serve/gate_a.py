@@ -116,6 +116,8 @@ def load_cuda_lib():
     lib.as_engine_copy_logits_fp32.restype  = ctypes.c_int32
     lib.as_engine_verify_awq_dequant.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_int32, ctypes.c_int32]
     lib.as_engine_verify_awq_dequant.restype  = ctypes.c_float
+    lib.as_engine_verify_fused_epilogues.argtypes = []
+    lib.as_engine_verify_fused_epilogues.restype  = ctypes.c_int32
     return lib
 
 def check_bf16_model(lib, name, mdir, check_multibatch=False):
@@ -149,8 +151,10 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
 
     as_logits = np.zeros(V, dtype=np.float32)
     assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, as_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+    assert np.all(np.isfinite(as_logits)), f"{name} non-finite BF16 prefill logits"
     diff = np.abs(as_logits - ref_logits)
     cos = float(np.dot(as_logits, ref_logits) / (np.linalg.norm(as_logits) * np.linalg.norm(ref_logits)))
+    assert math.isfinite(cos), f"{name} non-finite BF16 prefill cosine"
     med_abs = float(np.median(diff))
     max_abs = float(np.max(diff))
     top1_match = int(np.argmax(as_logits)) == int(np.argmax(ref_logits))
@@ -247,9 +251,14 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
         assert lib.as_ffi_launch(h, 0) == 0 and lib.as_ffi_wait(h, 0) == 0
         t0_b3 = [int(lib.as_ffi_get_sampled(h, 0, r)) for r in range(3)]
         b3_logits = np.zeros(V, dtype=np.float32)
-        assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, b3_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+        for r in range(3):
+            row_l = np.zeros(V, dtype=np.float32)
+            assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), r, row_l.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+            assert np.all(np.isfinite(row_l)), f"{name} non-finite B=3 prefill logits row {r}"
+            if r == 0:
+                b3_logits = row_l
         b3_cos = float(np.dot(b3_logits, as_logits) / (np.linalg.norm(b3_logits) * np.linalg.norm(as_logits)))
-        assert len(set(t0_b3)) == 1 and b3_cos >= 0.9998, f"B=3 prefill mismatch: {t0_b3} cos={b3_cos}"
+        assert len(set(t0_b3)) == 1 and math.isfinite(b3_cos) and b3_cos >= 0.9998, f"B=3 prefill mismatch: {t0_b3} cos={b3_cos}"
 
         # Decode step in padded CUDA Graph bucket 4 (B=3 active, row 3 masked!)
         lib.as_ffi_reset_step(h, 1, 1)
@@ -261,9 +270,11 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
             assert lib.as_ffi_add_logits_row(h, 1, r, 0, 1000, 0, 42, len(ids)) == 0
         assert lib.as_ffi_launch(h, 1) == 0 and lib.as_ffi_wait(h, 1) == 0
         t1_b3 = [int(lib.as_ffi_get_sampled(h, 1, r)) for r in range(3)]
-        b3_dec_logits = np.zeros(V, dtype=np.float32)
-        assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, b3_dec_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
-        assert len(set(t1_b3)) == 1 and np.all(np.isfinite(b3_dec_logits)), f"Padded bucket-4 decode mismatch: {t1_b3}"
+        for r in range(3):
+            b3_dec_logits = np.zeros(V, dtype=np.float32)
+            assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), r, b3_dec_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+            assert np.all(np.isfinite(b3_dec_logits)), f"{name} non-finite padded bucket-4 decode logits row {r}"
+        assert len(set(t1_b3)) == 1, f"Padded bucket-4 decode mismatch: {t1_b3}"
         mb_ok = True
 
     lib.as_ffi_destroy(h)
@@ -340,9 +351,16 @@ def check_awq_exact_dequant(lib, name, mdir):
             assert lib.as_ffi_add_decode_row(h, 1, r, len(ids) + 1) == 0
             assert lib.as_ffi_add_logits_row(h, 1, r, 0, 1000, 0, 42, len(ids)) == 0
         assert lib.as_ffi_launch(h, 1) == 0 and lib.as_ffi_wait(h, 1) == 0
-        arr = np.zeros(V, dtype=np.float32)
-        assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
-        return arr, int(lib.as_ffi_get_sampled(h, 1, 0))
+        arr0 = None
+        tok0 = int(lib.as_ffi_get_sampled(h, 1, 0))
+        row_buf = np.zeros(V, dtype=np.float32)
+        for r in range(B):
+            assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), r, row_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+            assert np.all(np.isfinite(row_buf)), f"{name} non-finite AWQ decode logits at B={B} row={r}"
+            assert int(lib.as_ffi_get_sampled(h, 1, r)) == tok0, f"{name} AWQ decode row {r} top1 mismatch at B={B}"
+            if r == 0:
+                arr0 = row_buf.copy()
+        return arr0, tok0
 
     def run_prefill_boundary(total_tokens):
         # Launch a prefill step with exact `total_tokens` (testing 128/256 Marlin vs 257 dequant+cuBLASLt)
@@ -372,14 +390,18 @@ def check_awq_exact_dequant(lib, name, mdir):
         assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
         return arr, int(lib.as_ffi_get_sampled(h, 0, 0))
 
-    l_m1,  t_m1  = run_decode_batch(1)        # k_awq_gemv_m1_lop3<2>
-    l_m16, t_m16 = run_decode_batch(16)       # k_awq_marlin_v4<1>
-    l_m32, t_m32 = run_decode_batch(32)       # k_awq_marlin_v7_bn64<2>
-    l_m48, t_m48 = run_decode_batch(48)       # k_awq_marlin_v7_bn64<3>
-    l_m64, t_m64 = run_decode_batch(64)       # k_awq_marlin_v7_bn64<4>
-    l_128, t_128 = run_prefill_boundary(128)  # multi-tile k_awq_marlin_v4<4>
-    l_256, t_256 = run_prefill_boundary(256)  # Marlin upper boundary (M=256)
-    l_257, t_257 = run_prefill_boundary(257)  # k_awq_dequant_to_bf16 + cuBLASLt crossover (M=257)
+    l_m1,  t_m1  = run_decode_batch(1)        # M=1 AWQ GEMV
+    l_m16, t_m16 = run_decode_batch(16)       # Outer-128 / v4 M<=16
+    l_m32, t_m32 = run_decode_batch(32)       # Outer-128 / WGMMA M<=32
+    l_m48, t_m48 = run_decode_batch(48)       # Outer-128 BN64 / v7 M<=48
+    l_m64, t_m64 = run_decode_batch(64)       # v7 / WGMMA M<=64
+    l_128, t_128 = run_prefill_boundary(128)  # multi-tile v4_4blk / WGMMA BN128
+    l_256, t_256 = run_prefill_boundary(256)  # Hopper WGMMA upper boundary (M=256)
+    l_257, t_257 = run_prefill_boundary(257)  # Hopper dequant+cuBLASLt crossover (M=257)
+    l_384, t_384 = run_prefill_boundary(384)  # Ampere Down Marlin upper boundary (M=384)
+    l_385, t_385 = run_prefill_boundary(385)  # Ampere Down dequant+cuBLASLt crossover (M=385)
+    l_512, t_512 = run_prefill_boundary(512)  # Ampere QKV/O/GateUp Marlin upper boundary (M=512)
+    l_513, t_513 = run_prefill_boundary(513)  # Ampere full dequant+cuBLASLt crossover (M=513)
     # Verify strict RAW C-ABI (`as_engine_launch_step(eng, &AsStepDesc)`) fail-closed rejection!
     class AsBlockDelta(ctypes.Structure):
         _fields_ = [("seq_slot", ctypes.c_int32), ("logical_block", ctypes.c_int32), ("physical_block", ctypes.c_int32)]
@@ -545,17 +567,26 @@ def check_awq_exact_dequant(lib, name, mdir):
     lib.as_ffi_fsm_release(h, fsid_chk)
     lib.as_ffi_destroy(h)
 
+    assert lib.as_engine_verify_fused_epilogues() == 0, f"{name} fused split-K epilogue bitwise check failed!"
+    for tag, arr in [("m1", l_m1), ("m16", l_m16), ("m32", l_m32), ("m48", l_m48), ("m64", l_m64),
+                     ("128", l_128), ("256", l_256), ("257", l_257), ("384", l_384), ("385", l_385),
+                     ("512", l_512), ("513", l_513)]:
+        assert np.all(np.isfinite(arr)), f"{name} non-finite logits in {tag}"
+
     cos16  = float(np.dot(l_m1, l_m16) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m16)))
     cos32  = float(np.dot(l_m1, l_m32) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m32)))
     cos48  = float(np.dot(l_m1, l_m48) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m48)))
     cos64  = float(np.dot(l_m1, l_m64) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m64)))
     cos128 = float(np.dot(l_128, l_257) / (np.linalg.norm(l_128) * np.linalg.norm(l_257)))
     cos_b  = float(np.dot(l_256, l_257) / (np.linalg.norm(l_256) * np.linalg.norm(l_257)))
-    assert min(cos16, cos32, cos48, cos64, cos128, cos_b) >= 0.9995 and t_m1 == t_m16 == t_m32 == t_m48 == t_m64 and t_128 == t_256 == t_257 == t0_tok, (
-        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f},{cos64:.5f},128v257={cos128:.5f},256v257={cos_b:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48},{t_m64}; {t_128},{t_256},{t_257})"
+    cos_d  = float(np.dot(l_384, l_385) / (np.linalg.norm(l_384) * np.linalg.norm(l_385)))
+    cos_f  = float(np.dot(l_512, l_513) / (np.linalg.norm(l_512) * np.linalg.norm(l_513)))
+    cos_all = [cos16, cos32, cos48, cos64, cos128, cos_b, cos_d, cos_f]
+    assert all(math.isfinite(c) and c >= 0.9995 for c in cos_all) and t_m1 == t_m16 == t_m32 == t_m48 == t_m64 and t_128 == t_256 == t_257 == t_384 == t_385 == t_512 == t_513 == t0_tok, (
+        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f},{cos64:.5f},128v257={cos128:.5f},256v257={cos_b:.5f},384v385={cos_d:.5f},512v513={cos_f:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48},{t_m64}; {t_128},{t_256},{t_257},{t_384},{t_385},{t_512},{t_513})"
     )
-    print(f"[PASS] Gate A AWQ {name}: prod_dequant_err=0.000000 | M=1 vs 16/32/48/64 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f},{cos64:.6f}) | 128/256 vs 257 cos=({cos128:.6f},{cos_b:.6f}) top1=ALL_EXACT")
-    return {"max_abs_err": max_err, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "cos_m1_m64": cos64, "cos_128_257": cos128, "cos_256_257": cos_b, "top1_all_exact": True}
+    print(f"[PASS] Gate A AWQ {name}: prod_dequant_err=0.000000 | fused_epilogues=BITWISE_EXACT | M=1 vs 16/32/48/64 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f},{cos64:.6f}) | 256v257/384v385/512v513 cos=({cos_b:.6f},{cos_d:.6f},{cos_f:.6f}) top1=ALL_EXACT")
+    return {"max_abs_err": max_err, "fused_epilogues_bitwise": True, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "cos_m1_m64": cos64, "cos_128_257": cos128, "cos_256_257": cos_b, "cos_384_385": cos_d, "cos_512_513": cos_f, "top1_all_exact": True}
 
 async def check_awq_live_marlin_consistency(name, mdir, port):
     proc, ready_ms = start_server(mdir, port)
