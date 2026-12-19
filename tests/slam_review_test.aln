@@ -627,7 +627,8 @@
     (and ok-6x2 ok-ang ok-m3 ok-ill ok-hi ok-kap ok-huge ok-rej
          (ukf-m1-chol6-regression o) (ukf-scale-and-spd2-regressions o) (ukf-6x2-consistency-regressions o)
          (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o) (ukf-cov6-seed-order-pin o)
-         (ukf-6x2-overflow-fallback-pins o) (ukf-6x2-fallback-extra-pins o))))
+         (ukf-6x2-overflow-fallback-pins o) (ukf-6x2-fallback-extra-pins o)
+         (ukf-6x2-offdiag-and-obs2-cancel-pins o))))
 
 ;; Linear 2D batch observation helper h(x) = [a00*x0 + a01*x1, a10*x0 + a11*x1] for overflow fallback pins.
 (def- lin2-obs-loop ((pts f64-vec) (rows i64) (a00 f64) (a01 f64) (a10 f64) (a11 f64) (k i64) (out !f64-vec)) -> f64-vec
@@ -872,6 +873,153 @@
                          ((r/Err msg) (equal msg "slam: invalid UKF innovation covariance"))
                          ((r/Ok _) nil))))
     (and ok-l1 ok-l2 ok-l3 ok-l4 ok-nd ok-b ok-c ok-d ok-d2 ok-e ok-oy1 ok-err6-oy ok-err5-fin ok-err5-ovf ok-ext ok-err6-sing)))
+
+;; Batch motion helper producing finite diagonal trace with overflowing off-diagonal (c0,c1) in ukf-cov6-fast under negative wc.
+(def- offdiag-ovf-mot-loop ((rows i64) (r i64) (c0 i64) (c1 i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r rows) out
+    (let ((o (fx* r 6)))
+      (cond
+        ((fx= r 0) (offdiag-ovf-mot-loop rows (fx+ r 1) c0 c1 (f64-vec-set (f64-vec-set out (fx+ o c0) 3.0e150) (fx+ o c1) -3.0e150)))
+        ((fx<= r 6) (offdiag-ovf-mot-loop rows (fx+ r 1) c0 c1 (f64-vec-set (f64-vec-set out (fx+ o c0) 3.0e153) (fx+ o c1) 3.0e153)))
+        (t (offdiag-ovf-mot-loop rows (fx+ r 1) c0 c1 (f64-vec-set (f64-vec-set out (fx+ o c0) -3.0e153) (fx+ o c1) -3.0e153)))))))
+
+;; Rank-deficient linear 6D motion (row 1 duplicates row 0) where ukf-cov6-fast hits a zero Cholesky pivot at ordinary scale.
+(def- sing6-mot-loop ((pts f64-vec) (rows i64) (r i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r rows) out
+    (let* ((o (fx* r 6))
+           (x0 (at pts o)) (x1 (at pts (fx+ o 1))) (x2 (at pts (fx+ o 2)))
+           (x3 (at pts (fx+ o 3))) (x4 (at pts (fx+ o 4))) (x5 (at pts (fx+ o 5)))
+           (r0 (f64- (f64+ x4 x5) (f64+ (f64+ x0 x2) x3)))
+           (r2 (f64- 0.0 (f64+ x4 x5)))
+           (r3 (f64- 0.0 (f64+ (f64+ x0 x1) x3)))
+           (r4 (f64- x1 (f64+ x0 x2)))
+           (r5 (f64- x3 (f64+ (f64+ x1 x2) x5))))
+      (sing6-mot-loop pts rows (fx+ r 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
+          o r0) (fx+ o 1) r0) (fx+ o 2) r2) (fx+ o 3) r3) (fx+ o 4) r4) (fx+ o 5) r5)))))
+
+;; Batch 2D observation helper with large central-sigma shift to exercise parallel-axis cancellation in obs2-moments-m.
+(def- obs2-cancel-loop ((rows i64) (r i64) (y00 f64) (y01 f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= r rows) out
+    (let ((o (fx* r 2)))
+      (if (fx= r 0)
+        (obs2-cancel-loop rows (fx+ r 1) y00 y01 (f64-vec-set (f64-vec-set out o y00) (fx+ o 1) y01))
+        (let ((yk (f64* 0.01 (f64- (f64 (fx- r 1)) 5.5))))
+          (obs2-cancel-loop rows (fx+ r 1) y00 y01 (f64-vec-set (f64-vec-set out o yk) (fx+ o 1) yk)))))))
+
+;; Verifies 6x2 fast path matches reference when obs2-moments-m faces negative-wd parallel-axis cancellation.
+(def- obs2-cancel-case? ((o s/SlamLimits) (y00 f64) (y01 f64) (r00 f64) (r11 f64)) -> bool
+  (let* ((mp (s/make-merweparams 1.0 0.0 0.0))
+         (p0 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r0 (f64-vec-from-list (list r00 0.0 0.0 r11)))
+         (z0 (f64-vec-make 2 0.0))
+         (st (s/make-ukfstate (f64-vec-make 6 0.0) p0))
+         (hb (lambda ((_pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+               (obs2-cancel-loop rows 0 y00 y01 (f64-vec-make (fx* rows 2) 0.0)))))
+    (match (s/ukf-step-batch o st mp ukf-id-batch p0 hb z0 r0 -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok fast)
+       (match (s/ukf-predict-batch o st mp ukf-id-batch p0 -1)
+         ((r/Err _) nil)
+         ((r/Ok pr)
+          (match (s/ukf-update-batch o pr mp hb z0 r0 -1 -1)
+            ((r/Err _) nil)
+            ((r/Ok ref)
+             (let ((ia (s/ukfupdate-innovation fast)) (ib (s/ukfupdate-innovation ref))
+                   (sa (s/ukfupdate-state fast)) (sb (s/ukfupdate-state ref)))
+               (and (vec-close? (s/innovation-cov ia) (s/innovation-cov ib) 0 1.0e-11)
+                    (vec-close? (s/ukfstate-cov sa) (s/ukfstate-cov sb) 0 1.0e-11)
+                    (close? (s/innovation-log-likelihood ia) (s/innovation-log-likelihood ib) 1.0e-11)
+                    (vec-close? (s/innovation-residual ia) (s/innovation-residual ib) 0 1.0e-7)
+                    (vec-close? (s/ukfstate-mean sa) (s/ukfstate-mean sb) 0 1.0e-7)))))))))))
+
+;; Bit-exact f64-vec equality helper (handles values > 0.5*DBL_MAX where |x|+|y| overflows).
+(def- vec-eq? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (cond
+    ((not (fx= (f64-vec-len a) (f64-vec-len b))) nil)
+    ((fx>= i (f64-vec-len a)) t)
+    ((f64= (at a i) (at b i)) (vec-eq? a b (fx+ i 1)))
+    (t nil)))
+
+;; Verifies ukf-step-batch matches ukf-predict-batch + ukf-update-batch bit-for-bit on all state and innovation fields.
+(def- ukf-step-bit-eq? ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams)
+                        (fb s/BatchObserveFn) (q f64-vec) (hb s/BatchObserveFn)
+                        (z f64-vec) (r f64-vec)) -> bool
+  (match (s/ukf-step-batch o st mp fb q hb z r -1 -1)
+    ((r/Err _) nil)
+    ((r/Ok fast)
+     (match (s/ukf-predict-batch o st mp fb q -1)
+       ((r/Err _) nil)
+       ((r/Ok pr)
+        (match (s/ukf-update-batch o pr mp hb z r -1 -1)
+          ((r/Err _) nil)
+          ((r/Ok ref)
+           (let ((sa (s/ukfupdate-state fast)) (sb (s/ukfupdate-state ref))
+                 (ia (s/ukfupdate-innovation fast)) (ib (s/ukfupdate-innovation ref)))
+             (and (vec-eq? (s/ukfstate-mean sa) (s/ukfstate-mean sb) 0)
+                  (vec-eq? (s/ukfstate-cov sa) (s/ukfstate-cov sb) 0)
+                  (vec-eq? (s/innovation-residual ia) (s/innovation-residual ib) 0)
+                  (vec-eq? (s/innovation-cov ia) (s/innovation-cov ib) 0)
+                  (f64= (s/innovation-mahalanobis2 ia) (s/innovation-mahalanobis2 ib))
+                  (f64= (s/innovation-log-likelihood ia) (s/innovation-log-likelihood ib)))))))))))
+
+;; Verifies small-alpha (12*off >= 2, wc < 0) stays on parallel-axis path where centered recompute loses accuracy.
+(def- obs2-small-alpha-pin? ((o s/SlamLimits) (y00 f64) (y01 f64) (idx i64)) -> bool
+  (let* ((mp (s/make-merweparams 1.0e-3 0.0 0.0))
+         (p0 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r0 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (z0 (f64-vec-make 2 0.0))
+         (st (s/make-ukfstate (f64-vec-make 6 0.0) p0))
+         (hb (lambda ((_pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+               (obs2-cancel-loop rows 0 y00 y01 (f64-vec-make (fx* rows 2) 0.0))))
+         (s-exact (f64/ 3578.0 3.0)))
+    (match (s/ukf-step-batch o st mp ukf-id-batch p0 hb z0 r0 -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok fast)
+       (let* ((sii (at (s/innovation-cov (s/ukfupdate-innovation fast)) idx))
+              (diff (f64- sii s-exact))
+              (adiff (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+         (f64< (f64/ adiff s-exact) 3.9e-4))))))
+
+;; Pins off-diagonal/near-singular prediction fallback, negative-wd obs2 cancellation, and small-alpha guard.
+(def- ukf-6x2-offdiag-and-obs2-cancel-pins ((o s/SlamLimits)) -> bool
+  (let* ((mp-neg (s/make-merweparams 1.0 -1.0e6 0.0))
+         (p0 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (q-big (make-tridiag-6 2.0e307 0.0 0 (f64-vec-make 36 0.0)))
+         (r-big (f64-vec-from-list (list 1.0e10 0.0 0.0 1.0e10)))
+         (z0 (f64-vec-make 2 0.0))
+         (st (s/make-ukfstate (f64-vec-make 6 0.0) p0))
+         (fb10 (lambda ((_pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+                 (offdiag-ovf-mot-loop rows 0 0 1 (f64-vec-make (fx* rows 6) 0.0))))
+         (fb54 (lambda ((_pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+                 (offdiag-ovf-mot-loop rows 0 4 5 (f64-vec-make (fx* rows 6) 0.0))))
+         (hb (lambda ((pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+               (lin2-obs-loop pts rows 1.0e-150 0.0 0.0 1.0e-150 0 (f64-vec-make (fx* rows 2) 0.0))))
+         (ok-offdiag10 (ukf-step-bit-eq? o st mp-neg fb10 q-big hb z0 r-big))
+         (ok-offdiag54 (ukf-step-bit-eq? o st mp-neg fb54 q-big hb z0 r-big))
+         ;; Ordinary-scale near-singular linear prediction where fast chol6 fails on finite cov6.
+         (mp-std (s/make-merweparams 1.0 2.0 0.0))
+         (p-sing (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                   (f64-vec-make 36 0.0) 0 4.0) 7 2.0) 14 4.0) 21 4.0) 28 1.0) 35 1.0))
+         (q-tiny (make-tridiag-6 1.0e-17 0.0 0 (f64-vec-make 36 0.0)))
+         (r-id (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (z-sing (f64-vec-from-list (list 1.0 -1.0)))
+         (st-sing (s/make-ukfstate (f64-vec-make 6 0.0) p-sing))
+         (fb-sing (lambda ((pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+                    (sing6-mot-loop pts rows 0 (f64-vec-make (fx* rows 6) 0.0))))
+         (hb-sing (lambda ((pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+                    (lin2-obs-loop pts rows 1.0 0.0 0.0 1.0 0 (f64-vec-make (fx* rows 2) 0.0))))
+         (ok-sing (ukf-step-bit-eq? o st-sing mp-std fb-sing q-tiny hb-sing z-sing r-id))
+         (ok-c0a (obs2-cancel-case? o 1.23456789e8 0.0 1.0 1.0))
+         (ok-c0b (obs2-cancel-case? o 1.23456789e10 0.0 1.0 1.0))
+         (ok-c0c (obs2-cancel-case? o 1.0e11 0.0 1.0 1.0))
+         (ok-c1a (obs2-cancel-case? o 0.0 1.23456789e8 1.0 1.0))
+         (ok-c1b (obs2-cancel-case? o 0.0 1.23456789e10 1.0 1.0))
+         (ok-asym0 (obs2-cancel-case? o 1.23456789e8 0.0 1.0 1.0e20))
+         (ok-asym1 (obs2-cancel-case? o 0.0 1.23456789e8 1.0e20 1.0))
+         (ok-sa0 (obs2-small-alpha-pin? o 0.2 0.0 0))
+         (ok-sa1 (obs2-small-alpha-pin? o 0.0 0.2 3)))
+    (and ok-offdiag10 ok-offdiag54 ok-sing ok-c0a ok-c0b ok-c0c ok-c1a ok-c1b ok-asym0 ok-asym1 ok-sa0 ok-sa1)))
 
 ;; Batch observation helper for extreme-scale correlated 6x2 UKF posterior regression.
 (def- corr-obs-loop ((pts f64-vec) (rows i64) (k i64) (out !f64-vec)) -> f64-vec
