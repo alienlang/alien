@@ -1063,11 +1063,12 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **96.2 KiB** gz (`244.7 KiB` raw, `1 MiB` initial RAM) zero-import Wasm32 kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/) · [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md)):**
-    - Zero-import Wasm32 desktop kernel hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays
+    - Zero-import Wasm32 desktop kernel (`311.4 KiB` gz9; native TCB strip **3.16 us** vs C11 `3.33 us`, Wasm32 `comp100` `139.4 us` near-tie `Active WIP` vs V8) hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays
     - Live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, and TPM 2.0 CRB NV anti-rollback
   - **AlienKey Credential Vault & Blind Agent Auth ([Design](docs/ALIEN-OS-VAULT-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):**
     - **1.09x-3.02x** faster than C11 `-O3` + OpenSSL `3.5.9` across all 9 vault operations (`AES-256-GCM-SIV` **3.02x**, `Argon2id` **2.84x**, all-18-root decision kernel **1.86x**, Blind SSH **1.67x**, hybrid `ML-DSA-65 + Ed25519` **1.30x**, `ML-KEM-768` wrap **1.16x**)
     - **122.0 KiB** gz9 zero-import `vaultd.wasm` (**6.2 KiB** `alien_key.wasm`) and **184** public (**225** total) Lean 4 proofs
+  - **AlienFS (`os_fs`, [Design](docs/ALIEN-FS-HW-STORAGE-DESIGN.md) · [`alienfs_results.json`](bench/alien_os/alienfs_results.json)):** **`10/10`** Native & **`10/10`** Wasm32 targets met (`op8_snapshot_100obj` **1.32 us** `-47%` = **26.7x** SQLite3 copy; `op7_inline_put_1k` **2.69 us** `-36%` = **1.72x** SQLite3 WAL; **211.9 KiB** gz9 `T3-Wasm`)
   - **AlienNet & `os_net` ([Design](docs/ALIEN-OS-NETWORKING-DESIGN.md) · [`aliennet_results.json`](bench/alien_os/aliennet_results.json) · [`bench/os_net/`](bench/os_net/README.md)):** **`9/9 #1`** sweep vs C11 `-O3` & Rust `-O3` across broker admission (`440.3 ns`, **1.41x** C11 / **2.24x** Rust) and S2 leaves (`1.74-81.4 ns`), plus **`6/7 #1`** `os_net` (`HPACK` **350.1k ops/s** = **1.18x** `nghttp2`; `loopback` `Active WIP (optimization in progress)`)
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - FullMAC Wi-Fi (WPA3-SAE-H2E, GCMP-256, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
