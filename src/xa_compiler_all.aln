@@ -14160,24 +14160,29 @@
          (ufs (xa-air-mod-funcs lmod))
          (fm (xa-air-v-attach-eff-caps ufs (car (xa-air-v-build-fn-map ufs (map) nil)) priv-p)))
     (list ma fm dm priv-p)))
-;; Check unique SSA param defs in `ps`, recording `name -> bid` in `seen` (returns `nil` on collision or missing `vt`).
+;; Check unique SSA param defs in `ps`, verifying `vt` records matching `(type, bid)` and a param entry (`iidx < 0` or op `"param"`).
 (def- xa-be-wasm-sw-v-params (ps bid vt seen)
   (if (null ps) seen
-    (let ((nm (xa-air-v-param-name (car ps))))
-      (if (or (has seen nm) (null (get vt nm))) nil
+    (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (ve (get vt nm)))
+      (if (or (has seen nm) (null ve) (not (fx= (nth 3 ve) bid))
+              (not (or (fx< (nth 4 ve) 0) (equal (str (nth 5 ve)) "param")))
+              (not (xa-air-type-eq-p (nth 1 ve) (xa-air-v-param-type p))))
+        nil
         (xa-be-wasm-sw-v-params (cdr ps) bid vt (put seen nm bid))))))
-;; Check unique SSA dst defs in `ds`, recording `name -> bid` in `seen` (returns `nil` on collision or missing `vt`).
-(def- xa-be-wasm-sw-v-dsts (ds bid vt seen)
+;; Check unique SSA dst defs in `ds` at `(bid, iidx)`, verifying `vt` records matching `(type, bid, iidx)`.
+(def- xa-be-wasm-sw-v-dsts (ds bid iidx vt seen)
   (if (null ds) seen
-    (let ((nm (xa-air-v-dst-name (car ds))))
-      (if (or (has seen nm) (null (get vt nm))) nil
-        (xa-be-wasm-sw-v-dsts (cdr ds) bid vt (put seen nm bid))))))
-;; Check all SSA defs in `insts[i..n-1]`, returning updated `seen` map or `nil` on duplicate/missing `valtbl` entry.
+    (let* ((d (car ds)) (nm (xa-air-v-dst-name d)) (ve (get vt nm)))
+      (if (or (has seen nm) (null ve) (not (fx= (nth 3 ve) bid)) (not (fx= (nth 4 ve) iidx))
+              (not (xa-air-type-eq-p (nth 1 ve) (xa-air-v-param-type d))))
+        nil
+        (xa-be-wasm-sw-v-dsts (cdr ds) bid iidx vt (put seen nm bid))))))
+;; Check all SSA defs in `insts[i..n-1]`, returning updated `seen` map or `nil` on duplicate/stale `valtbl` entry.
 (def- xa-be-wasm-sw-v-insts (insts i n bid vt seen)
   (if (fx>= i n) seen
-    (let ((s1 (xa-be-wasm-sw-v-dsts (xa-air-inst-dsts (vec-ref insts i)) bid vt seen)))
+    (let ((s1 (xa-be-wasm-sw-v-dsts (xa-air-inst-dsts (vec-ref insts i)) bid i vt seen)))
       (if (null s1) nil (xa-be-wasm-sw-v-insts insts (fx+ i 1) n bid vt s1)))))
-;; Check `blkidx`, unique SSA defs, and non-null terminators across `blks[b..nb-1]`; returns `seen` map or `nil`.
+;; Check `blkidx`, sequential `blk-id`, unique SSA defs, and non-null terminators across `blks[b..nb-1]`.
 (def- xa-be-wasm-sw-v-blks (blks b nb bi vt seen)
   (if (fx>= b nb)
     seen
@@ -14186,13 +14191,21 @@
            (is (xa-air-blk-insts blk))
            (s1
              (cond
-               ((or (not (equal (get bi bnm) b)) (null (xa-air-blk-term blk))) nil)
+               ((or (not (fx= (xa-air-blk-id blk) b)) (not (equal (get bi bnm) b)) (null (xa-air-blk-term blk))) nil)
                ((fx= b 0) seen)
                (t (xa-be-wasm-sw-v-params (xa-air-blk-params blk) b vt seen)))))
       (if (null s1) nil
         (let ((s2 (xa-be-wasm-sw-v-insts is 0 (vec-len is) b vt s1)))
           (if (null s2) nil (xa-be-wasm-sw-v-blks blks (fx+ b 1) nb bi vt s2)))))))
-;; Check all operands in `ops`: every `var` exists in `seen`/`vt`, every `blk-ref` target exists with matching arity,
+;; Check that `blk-ref` edge argument list `as` matches target block parameter list `ps` in arity and AIR types.
+(def- xa-be-wasm-sw-v-edge-tys (as ps vt)
+  (cond
+    ((and (null as) (null ps)) t)
+    ((or (null as) (null ps)) nil)
+    (t (let ((at (xa-air-v-op-type (car as) vt)))
+         (and (not (null at)) (xa-air-type-eq-p at (xa-air-v-param-type (car ps)))
+              (xa-be-wasm-sw-v-edge-tys (cdr as) (cdr ps) vt))))))
+;; Check all operands in `ops`: every `var` exists in `seen`/`vt`, every `blk-ref` target exists with matching arity/types,
 ;; and every `sw-arm` carries a valid `blk-ref` target.
 (def- xa-be-wasm-sw-v-ops (ops blks bi seen vt)
   (if (null ops) t
@@ -14204,7 +14217,7 @@
         ((eq tg 'blk-ref)
          (let ((tid (get bi (nth 1 o))))
            (if (and (not (null tid)) (fx>= tid 0) (fx< tid (vec-len blks))
-                    (fx= (xa-list-len (nth 2 o)) (xa-list-len (xa-air-blk-params (vec-ref blks tid)))))
+                    (xa-be-wasm-sw-v-edge-tys (nth 2 o) (xa-air-blk-params (vec-ref blks tid)) vt))
              (xa-be-wasm-sw-v-ops (xa-append-fast (nth 2 o) (cdr ops)) blks bi seen vt)
              nil)))
         ((eq tg 'sw-arm)
@@ -14259,11 +14272,13 @@
                 (xa-air-v-type-is-p (xa-air-v-op-type (car args) vt) "val")
                 (stringp (xa-air-v-callee-name args)))))
         (t nil)))))
-;; Check instruction operands in `insts[i..n-1]`.
+;; Check instruction operands in `insts[i..n-1]` (rejecting CFG-only `blk-ref`/`sw-arm` outside `h.case`/`h.catch.enter`).
 (def- xa-be-wasm-sw-v-iuses (insts i n blks bi seen vt)
   (if (fx>= i n) t
-    (and (xa-be-wasm-sw-v-ops (xa-air-inst-args (vec-ref insts i)) blks bi seen vt)
-         (xa-be-wasm-sw-v-iuses insts (fx+ i 1) n blks bi seen vt))))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (and (or (equal op "h.case") (equal op "h.catch.enter") (xa-be-wasm-sw-v-val-ops-p as))
+           (xa-be-wasm-sw-v-ops as blks bi seen vt)
+           (xa-be-wasm-sw-v-iuses insts (fx+ i 1) n blks bi seen vt)))))
 ;; Check all instruction operands and terminator shapes/operands across `blks[b..nb-1]`.
 (def- xa-be-wasm-sw-v-uses (blks b nb bi seen vt fn-rets var-res-p)
   (if (fx>= b nb) t
@@ -14271,19 +14286,20 @@
       (and (xa-be-wasm-sw-v-iuses is 0 (vec-len is) blks bi seen vt)
            (xa-be-wasm-sw-v-term tm fn-rets var-res-p blks bi seen vt)
            (xa-be-wasm-sw-v-uses blks (fx+ b 1) nb bi seen vt fn-rets var-res-p)))))
-;; Check entry block params match function params in length and names.
+;; Check entry block params match function params in length, names, and AIR types.
 (def- xa-be-wasm-sw-v-ep-p (fps eps)
   (cond
     ((and (null fps) (null eps)) t)
     ((or (null fps) (null eps)) nil)
-    ((equal (xa-air-v-param-name (car fps)) (xa-air-v-param-name (car eps)))
+    ((and (equal (xa-air-v-param-name (car fps)) (xa-air-v-param-name (car eps)))
+          (xa-air-type-eq-p (xa-air-v-param-type (car fps)) (xa-air-v-param-type (car eps))))
      (xa-be-wasm-sw-v-ep-p (cdr fps) (cdr eps)))
     (t nil)))
-;; Standalone structural, unique-SSA, terminator-shape, CFG-target, and full dominance verifier without module `vctx`.
+;; Standalone structural, unique-SSA, valtbl-metadata, terminator/edge-type, CFG-target, and dominance verifier without `vctx`.
 (def xa-be-wasm-sw-verify-ssa-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn))
          (vt (xa-air-fn-valtbl fn)) (fps (xa-air-fn-params fn)))
-    (if (or (fx<= nb 0) (not (mapp bi)) (not (mapp vt))
+    (if (or (fx<= nb 0) (not (mapp bi)) (not (fx= (map-len bi) nb)) (not (mapp vt))
             (not (xa-be-wasm-sw-v-ep-p fps (xa-air-blk-params (vec-ref blks 0)))))
       nil
       (let* ((s0 (xa-be-wasm-sw-v-params fps 0 vt (map)))
@@ -294214,6 +294230,21 @@ KJ U2 ^ !KJ0 xA8w
            (blk (xa-air-mk-blk nxt-id bnm nil (xa-air-list-to-vec is2) (xa-air-mk-term "ret" (list ret-op) src nil) nil)))
       (xa-be-wasm-sw-mk-arm-blks (cdr ps) db-insts ndb bdef wrap-fix fw-at src b0 nidx (fx+ nxt-id 1)
         (put bi bnm nxt-id) used2 (cons blk blks-acc) (cons (cons k (list 'blk-ref bnm nil)) arms-acc)))))
+;; True when duplicated instructions across unfolded arms in `db` fit per-arm (`<= 12`) and total (`<= 64`) budgets.
+;; `seen` starts with `dflt-op`'s slice in `db`; arm-private ops moved out of `db` incur zero duplication cost.
+(def- xa-be-wasm-sw-arms-budget-ok (ps db-insts ndb bdef seen rem)
+  (if (null ps) t
+    (let* ((need0 (xa-be-wasm-sw-mark-args (list (cdr (car ps))) bdef (map)))
+           (need (xa-be-wasm-sw-slice-need db-insts (fx- ndb 1) bdef need0))
+           (dr (map-fold (lambda (st k _v)
+                           (if (has (cdr st) k)
+                             (cons (fx+ (car st) 1) (cdr st))
+                             (cons (car st) (put (cdr st) k t))))
+                 (cons 0 seen) need))
+           (dup (car dr)))
+      (if (or (fx> dup 12) (fx> dup rem))
+        nil
+        (xa-be-wasm-sw-arms-budget-ok (cdr ps) db-insts ndb bdef (cdr dr) (fx- rem dup))))))
 ;; Scan `blks[b..nb-1]` for one `switch` whose single-pred pure default block holds a tail `l.select (l.eq scrut K)` chain.
 (def- xa-be-wasm-sw-unfold-scan (blks b nb bi ic fdef vt)
   (if (fx>= b nb) nil
@@ -294227,7 +294258,7 @@ KJ U2 ^ !KJ0 xA8w
                (db (if (and (not (null did)) (not (fx= did 0)) (not (fx= did b)) (fx= (get ic did) 1)) (vec-ref blks did) nil))
                (dtm (if (null db) nil (xa-air-blk-term db)))
                (dinsts (if (null db) nil (xa-air-blk-insts db))) (ndb (if (null dinsts) 0 (vec-len dinsts))))
-          (if (or (null db) (not (null (xa-air-blk-params db))) (null dtm) (not (equal (str (xa-air-term-op dtm)) "ret"))
+          (if (or (null db) (not (null (xa-air-blk-params db))) (fx> ndb 768) (null dtm) (not (equal (str (xa-air-term-op dtm)) "ret"))
                   (not (null (xa-be-wasm-retguard (xa-air-term-attrs dtm))))
                   (not (fx= (xa-list-len (xa-air-term-args dtm)) 1))
                   (not (eq (xa-air-v-op-tag (car (xa-air-term-args dtm))) 'var))
@@ -294245,7 +294276,10 @@ KJ U2 ^ !KJ0 xA8w
                          (xa-be-wasm-sw-chain start bdef scrut valp fdef (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) nil)))
                    (fw-at (if (and wrap-fix (xa-be-a64-attr-flag-p (xa-air-inst-attrs ri) "tag0"))
                             (list (list "tag0" t)) nil)))
-              (if (null (nth 0 ch))
+              (if (or (null (nth 0 ch))
+                      (not (xa-be-wasm-sw-arms-budget-ok (nth 0 ch) dinsts ndb bdef
+                             (xa-be-wasm-sw-slice-need dinsts (fx- ndb 1) bdef
+                               (xa-be-wasm-sw-mark-args (list (nth 1 ch)) bdef (map))) 64)))
                 (xa-be-wasm-sw-unfold-scan blks (fx+ b 1) nb bi ic fdef vt)
                 (list b did scrut arms dref (nth 0 ch) (nth 1 ch) bdef wrap-fix fw-at)))))))))
 ;; Unfold tail `l.select (l.eq scrut K)` chains out of single-pred switch default blocks into direct `switch` arms.
@@ -297196,7 +297230,7 @@ KJ U2 ^ !KJ0 xA8w
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
            (ni (cond
                  ((and (equal op "l.ne") (pairp ds) (null (cdr ds)) (has flips (xa-air-v-dst-name (car ds))))
-                  (xa-air-mk-inst ds "l.eq" as (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                  (xa-air-mk-inst ds "l.eq" as nil (xa-air-inst-src ins) nil))
                  ((and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (car as)) 'var)
                        (has flips (xa-air-v-op-arg1 (car as))))
                   (xa-air-mk-inst ds "l.select" (list (nth 0 as) (nth 2 as) (nth 1 as))
@@ -297672,7 +297706,8 @@ KJ U2 ^ !KJ0 xA8w
         ((or (fx= op 46) (fx= op 48) (fx= op 49)) (xa-be-wasm-dedup-take (cdr xs) (cons (car xs) acc)))
         (t (list nil nil xs))))))
 ;; Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
-;; Buffers pending align directives across dropped duplicates so alignment is preserved with zero redundant padding ops.
+;; Buffers pending align directives across dropped duplicates, emits required `xstr_` alignment on canonical copies,
+;; and never drops a duplicate payload directly after another label (which would leave that label dangling).
 (def xa-be-wasm-dedup-loop (xs pend-al seen aliases acc)
   (if (null xs)
     (cons (reverse acc) aliases)
@@ -297686,9 +297721,12 @@ KJ U2 ^ !KJ0 xA8w
              (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc1))
              (let* ((al (cond ((fx> pend-al 0) pend-al) ((string-eq-at lbl 0 "xstr_") 50) (t 0)))
                     (key (format-sexp (cons al (nth 1 tk))))
-                    (canon (get seen key)))
-               (if (null canon)
-                 (xa-be-wasm-dedup-loop (nth 2 tk) 0 (put seen key lbl) aliases (xa-rev-prepend (nth 1 tk) (cons x acc1)))
+                    (canon (get seen key))
+                    (prev-lbl (and (pairp acc) (fx= (car (car acc)) 0))))
+               (if (or (null canon) prev-lbl)
+                 (let ((acc2 (if (fx> al 0) (cons (list al) acc) acc)))
+                   (xa-be-wasm-dedup-loop (nth 2 tk) 0 (if (null canon) (put seen key lbl) seen) aliases
+                     (xa-rev-prepend (nth 1 tk) (cons x acc2))))
                  (xa-be-wasm-dedup-loop (nth 2 tk) pend-al seen (put aliases lbl canon) acc))))))
         (t (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc1)))))))
 ;; Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap` in O(K) via `map-fold`.

@@ -2739,6 +2739,21 @@
            (blk (xa-air-mk-blk nxt-id bnm nil (xa-air-list-to-vec is2) (xa-air-mk-term "ret" (list ret-op) src nil) nil)))
       (xa-be-wasm-sw-mk-arm-blks (cdr ps) db-insts ndb bdef wrap-fix fw-at src b0 nidx (fx+ nxt-id 1)
         (put bi bnm nxt-id) used2 (cons blk blks-acc) (cons (cons k (list 'blk-ref bnm nil)) arms-acc)))))
+;; True when duplicated instructions across unfolded arms in `db` fit per-arm (`<= 12`) and total (`<= 64`) budgets.
+;; `seen` starts with `dflt-op`'s slice in `db`; arm-private ops moved out of `db` incur zero duplication cost.
+(def- xa-be-wasm-sw-arms-budget-ok (ps db-insts ndb bdef seen rem)
+  (if (null ps) t
+    (let* ((need0 (xa-be-wasm-sw-mark-args (list (cdr (car ps))) bdef (map)))
+           (need (xa-be-wasm-sw-slice-need db-insts (fx- ndb 1) bdef need0))
+           (dr (map-fold (lambda (st k _v)
+                           (if (has (cdr st) k)
+                             (cons (fx+ (car st) 1) (cdr st))
+                             (cons (car st) (put (cdr st) k t))))
+                 (cons 0 seen) need))
+           (dup (car dr)))
+      (if (or (fx> dup 12) (fx> dup rem))
+        nil
+        (xa-be-wasm-sw-arms-budget-ok (cdr ps) db-insts ndb bdef (cdr dr) (fx- rem dup))))))
 ;; Scan `blks[b..nb-1]` for one `switch` whose single-pred pure default block holds a tail `l.select (l.eq scrut K)` chain.
 (def- xa-be-wasm-sw-unfold-scan (blks b nb bi ic fdef vt)
   (if (fx>= b nb) nil
@@ -2752,7 +2767,7 @@
                (db (if (and (not (null did)) (not (fx= did 0)) (not (fx= did b)) (fx= (get ic did) 1)) (vec-ref blks did) nil))
                (dtm (if (null db) nil (xa-air-blk-term db)))
                (dinsts (if (null db) nil (xa-air-blk-insts db))) (ndb (if (null dinsts) 0 (vec-len dinsts))))
-          (if (or (null db) (not (null (xa-air-blk-params db))) (null dtm) (not (equal (str (xa-air-term-op dtm)) "ret"))
+          (if (or (null db) (not (null (xa-air-blk-params db))) (fx> ndb 768) (null dtm) (not (equal (str (xa-air-term-op dtm)) "ret"))
                   (not (null (xa-be-wasm-retguard (xa-air-term-attrs dtm))))
                   (not (fx= (xa-list-len (xa-air-term-args dtm)) 1))
                   (not (eq (xa-air-v-op-tag (car (xa-air-term-args dtm))) 'var))
@@ -2770,7 +2785,10 @@
                          (xa-be-wasm-sw-chain start bdef scrut valp fdef (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) nil)))
                    (fw-at (if (and wrap-fix (xa-be-a64-attr-flag-p (xa-air-inst-attrs ri) "tag0"))
                             (list (list "tag0" t)) nil)))
-              (if (null (nth 0 ch))
+              (if (or (null (nth 0 ch))
+                      (not (xa-be-wasm-sw-arms-budget-ok (nth 0 ch) dinsts ndb bdef
+                             (xa-be-wasm-sw-slice-need dinsts (fx- ndb 1) bdef
+                               (xa-be-wasm-sw-mark-args (list (nth 1 ch)) bdef (map))) 64)))
                 (xa-be-wasm-sw-unfold-scan blks (fx+ b 1) nb bi ic fdef vt)
                 (list b did scrut arms dref (nth 0 ch) (nth 1 ch) bdef wrap-fix fw-at)))))))))
 ;; Unfold tail `l.select (l.eq scrut K)` chains out of single-pred switch default blocks into direct `switch` arms.

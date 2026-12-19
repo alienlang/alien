@@ -117,8 +117,32 @@
        "    (check-gc-cse p p n a)))\n"
        "(export-c \"run_repro\" run-repro ((n i64) (a i64) (b i64)) -> i64)\n"))
 
+;; Build descending-key cheap tail-select AIR-L arms `hi..lo` with `priv` arm-private ops per arm in O(na * priv).
+(def- airl-cheap-tail-loop ((k i64) (lo i64) (priv i64) (prev str) (acc (list str))) -> str
+  (if (fx< k lo)
+    (string-join (reverse acc) "\n")
+    (let* ((ks (str k))
+           (v1 (cat "v" ks "_0"))
+           (v2 (cat "v" ks "_1"))
+           (va (if (fx> priv 1) v2 v1))
+           (ops (cat "      (= (c" ks " b1) (l.eq x (i " ks ")))\n"
+                     "      (= (" v1 " i64) (l.add y (i " ks ")))\n"
+                     (if (fx> priv 1) (cat "      (= (" v2 " i64) (l.xor " v1 " (i 7)))\n") "")
+                     "      (= (r" ks " i64) (l.select c" ks " " va " " prev "))")))
+      (airl-cheap-tail-loop (fx- k 1) lo priv (cat "r" ks) (cons ops acc)))))
+
+;; Build one AIR-L switch function with 4 base arms (`0..3`) and `na` cheap tail arms (`4..3+na`) with `priv` private ops/arm.
+(def- airl-cheap-sw-fn ((nm str) (na i64) (priv i64)) -> str
+  (cat "  (func " nm " ((x i64) (y i64)) -> (i64)\n"
+       "    (block entry ((x i64) (y i64)) (switch x ((i 0) a0) ((i 1) a1) ((i 2) a2) ((i 3) a3) (default bd)))\n"
+       "    (block a0 () (ret (i 10))) (block a1 () (ret (i 11)))\n"
+       "    (block a2 () (ret (i 12))) (block a3 () (ret (i 13)))\n"
+       "    (block bd ()\n"
+       (airl-cheap-tail-loop (fx+ 3 na) 4 priv "y" nil)
+       "\n      (ret r4)))"))
+
 ;; Runnable AIR-L fixture pinning switch/select/GC soundness: `f_tag0`, `sink_eq_gc`, `sw_val_nil`,
-;; `sel10_tcload_b1`/`sel10_param`, and pre-existing `_icr_0`/`_icr_1`/`_icf_0` SSA param collision freedom.
+;; `sel10_tcload_b1`/`sel10_param`, pre-existing `_icr_0`/`_icr_1`/`_icf_0` collision freedom, and cheap 43/33-arm unfolds.
 (def- sw-soundness-airl-src () -> str
   (cat "(air-module sw_soundness_airl\n"
        "  (attrs privileged)\n"
@@ -180,7 +204,9 @@
        "    (block bt () (= (t0 i64) (l.add _icr_0 _icr_1)) (= (t1 i64) (l.shl t0 (i 3)))\n"
        "      (= (vt val) (l.fix.word t1) (attr tag0 t)) (ret vt))\n"
        "    (block bf () (= (f0 i64) (l.sub _icf_0 _icr_0)) (= (f1 i64) (l.shl f0 (i 3)))\n"
-       "      (= (vf val) (l.fix.word f1) (attr tag0 t)) (ret vf))))\n"))
+       "      (= (vf val) (l.fix.word f1) (attr tag0 t)) (ret vf)))\n"
+       (airl-cheap-sw-fn "sw_cheap43" 43 1) "\n"
+       (airl-cheap-sw-fn "sw_cheap33" 33 2) ")\n"))
 
 ;; Node.js helper preamble and canonical `.data` ordering checks (part 1 of verify.mjs).
 (def- verify-js-part1 () -> str
@@ -352,7 +378,48 @@
        "  assert.equal(e.alien_last_error(), 0);\n"
        "}\n"))
 
-;; Node.js switch/select/GC soundness checks for moving-GC `l.val.bits` CSE, `f_tag0`, sinking, `sw_val_nil`, `sel10`, and `_icr_1` (part 3 of verify.mjs).
+;; Pure-scalar MCU switch with 25-op shared prelude + 4 tail arms in default block (guards against O(P*ndb) unfold bloat).
+(def- sw-prelude-core () -> str
+  (cat "(def sw-prelude ((st i64) (act i64)) -> i64\n"
+       "  (let ((ym (fxand st 31)))\n"
+       "    (cond\n"
+       "      ((fx= act 0) 10) ((fx= act 1) 11) ((fx= act 2) 12) ((fx= act 3) 13)\n"
+       "      ((fx= act 4) 14) ((fx= act 5) 15) ((fx= act 6) 16)\n"
+       "      (t (let* ((p0 (fxor (fxand (fxshr ym 1) 15) (fxshl (fxand ym 7) 1)))\n"
+       "                (p1 (fxor (fxand (fxshr p0 1) 15) (fxshl (fxand p0 7) 1)))\n"
+       "                (p2 (fxor (fxand (fxshr p1 1) 15) (fxshl (fxand p1 7) 1)))\n"
+       "                (p3 (fxor (fxand (fxshr p2 1) 15) (fxshl (fxand p2 7) 1)))\n"
+       "                (p4 (fxor (fxand (fxshr p3 1) 15) (fxshl (fxand p3 7) 1)))\n"
+       "                (p5 (fxor (fxand (fxshr p4 1) 15) (fxshl (fxand p4 7) 1)))\n"
+       "                (p6 (fxor (fxand (fxshr p5 1) 15) (fxshl (fxand p5 7) 1)))\n"
+       "                (p7 (fxor (fxand (fxshr p6 1) 15) (fxshl (fxand p6 7) 1)))\n"
+       "                (p8 (fxor (fxand (fxshr p7 1) 15) (fxshl (fxand p7 7) 1)))\n"
+       "                (p9 (fxor (fxand (fxshr p8 1) 15) (fxshl (fxand p8 7) 1)))\n"
+       "                (p10 (fxor (fxand (fxshr p9 1) 15) (fxshl (fxand p9 7) 1)))\n"
+       "                (p11 (fxor (fxand (fxshr p10 1) 15) (fxshl (fxand p10 7) 1)))\n"
+       "                (p12 (fxor (fxand (fxshr p11 1) 15) (fxshl (fxand p11 7) 1)))\n"
+       "                (p13 (fxor (fxand (fxshr p12 1) 15) (fxshl (fxand p12 7) 1)))\n"
+       "                (p14 (fxor (fxand (fxshr p13 1) 15) (fxshl (fxand p13 7) 1)))\n"
+       "                (p15 (fxor (fxand (fxshr p14 1) 15) (fxshl (fxand p14 7) 1)))\n"
+       "                (p16 (fxor (fxand (fxshr p15 1) 15) (fxshl (fxand p15 7) 1)))\n"
+       "                (p17 (fxor (fxand (fxshr p16 1) 15) (fxshl (fxand p16 7) 1)))\n"
+       "                (p18 (fxor (fxand (fxshr p17 1) 15) (fxshl (fxand p17 7) 1)))\n"
+       "                (p19 (fxor (fxand (fxshr p18 1) 15) (fxshl (fxand p18 7) 1)))\n"
+       "                (p20 (fxor (fxand (fxshr p19 1) 15) (fxshl (fxand p19 7) 1))))\n"
+       "           (cond ((fx= act 7) (fxor p20 7)) ((fx= act 8) (fxor p20 8))\n"
+       "                 ((fx= act 9) (fxor p20 9)) ((fx= act 10) (fxor p20 10)) (t p20)))))))\n"))
+
+(def- sw-prelude-wasm-src () -> str
+  (cat (sw-prelude-core) "(export-c \"sw_prelude\" sw-prelude ((st i64) (act i64)) -> i64)\n"))
+
+(def- sw-prelude-x64-src () -> str
+  (cat (sw-prelude-core)
+       "(def- chk-loop ((st i64) (act i64) (acc i64)) -> i64\n"
+       "  (cond ((fx> st 31) acc) ((fx> act 12) (chk-loop (fx+ st 1) -1 acc))\n"
+       "        (t (chk-loop st (fx+ act 1) (fxxor (fx+ acc (sw-prelude st act)) (fxshl (fxand acc 15) 3))))))\n"
+       "(def main () -> i64 (!io) (progn (print (chk-loop 0 -1 0)) 0))\n(main)\n"))
+
+;; Node.js/Bun switch/select/GC soundness checks for moving-GC `l.val.bits` CSE, `f_tag0`, sinking, `sw_val_nil`, `sel10`, `_icr_1`, and prelude-bloat cap (part 3 of verify.mjs).
 (def- verify-js-part3 () -> str
   (cat "// 5. Pure-safe-Alien moving-GC `l.val.bits` CSE regression (`normal` + `gc_stress`)\n"
        "{\n"
@@ -413,6 +480,37 @@
        "  assert.equal(e.sel01_param(-1), 0n);\n"
        "  assert.equal(e.icr_collide(10n, 20n, 30n, 1), 240n);\n"
        "  assert.equal(e.icr_collide(10n, 20n, 30n, 0), 160n);\n"
+       "  const mAirl = parseMod(buf);\n"
+       "  const b43 = mAirl.bodies[mAirl.exps.sw_cheap43 - 3];\n"
+       "  const b33 = mAirl.bodies[mAirl.exps.sw_cheap33 - 3];\n"
+       "  assert.ok(b43.indexOf(Buffer.from([0x0e, 47, 0, 1, 2, 3, 4])) >= 0, 'sw_cheap43 must emit unfolded 47-arm br_table');\n"
+       "  assert.ok(b33.indexOf(Buffer.from([0x0e, 37, 0, 1, 2, 3, 4])) >= 0, 'sw_cheap33 must emit unfolded 37-arm br_table');\n"
+       "  for (let x = -1n; x <= 48n; x++) {\n"
+       "    const want = (x >= 0n && x <= 3n) ? (10n + x) : ((x >= 4n && x <= 46n) ? (100n + x) : 100n);\n"
+       "    assert.equal(e.sw_cheap43(x, 100n), want, `sw_cheap43(${x})`);\n"
+       "  }\n"
+       "  for (let x = -1n; x <= 38n; x++) {\n"
+       "    const want = (x >= 0n && x <= 3n) ? (10n + x) : ((x >= 4n && x <= 36n) ? ((100n + x) ^ 7n) : 100n);\n"
+       "    assert.equal(e.sw_cheap33(x, 100n), want, `sw_cheap33(${x})`);\n"
+       "  }\n"
+       "}\n"
+       "// 7. Switch-unfold shared-prelude bloat cap & cross-variant runtime parity (matches x64 -O1/-O2 oracle)\n"
+       "{\n"
+       "  const wantHash = BigInt(process.argv[3]);\n"
+       "  const embBuf = fs.readFileSync(`${dir}/sw_pre_emb.wasm`);\n"
+       "  assert.ok(embBuf.length < 1600, `sw_pre_emb.wasm must stay compact (<1600 B), got ${embBuf.length}`);\n"
+       "  for (const suf of ['o1', 'o2', 'emb', 'cmp_notc']) {\n"
+       "    const buf = fs.readFileSync(`${dir}/sw_pre_${suf}.wasm`);\n"
+       "    const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "    assert.equal(e.alien_lib_init(), 0);\n"
+       "    let acc = 0n;\n"
+       "    for (let st = 0n; st <= 31n; st++) {\n"
+       "      for (let act = -1n; act <= 12n; act++) {\n"
+       "        acc = (acc + e.sw_prelude(st, act)) ^ ((acc & 15n) << 3n);\n"
+       "      }\n"
+       "    }\n"
+       "    assert.equal(acc, wantHash, `sw_pre_${suf} parity mismatch: got=${acc} want=${wantHash}`);\n"
+       "  }\n"
        "}\n"
        "console.log('WASM_EMB_SWITCH_DATA_ORDER_OK');\n"))
 
@@ -421,7 +519,7 @@
   (let ((r (sh/exec-cmd (cons alien args) "")))
     (chk (fx= (at r 0) 0) (cat "compile " lbl) (cat (at r 1) (at r 2)) fail)))
 
-;; Entry point: compile all canonical-order, 1-page MCU switch/select, trap-arm, and switch/select/GC soundness fixtures and run Node checks.
+;; Entry point: compile all canonical-order, 1-page MCU switch/select, trap-arm, and switch/select/GC soundness fixtures and run Node/Bun checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (stbin (if (sh/file-p "build/alien-compiler-selftest") "build/alien-compiler-selftest" ""))
@@ -432,6 +530,10 @@
          (stp (sh/path-join dir "trap_arm.aln"))
          (so1 (sh/path-join dir "o1_leaf.aln"))
          (sgc (sh/path-join dir "gc_cse.aln"))
+         (spre (sh/path-join dir "sw_pre.aln"))
+         (sprex (sh/path-join dir "sw_pre_x64.aln"))
+         (x64-o1 (sh/path-join dir "sw_pre_x64_o1"))
+         (x64-o2 (sh/path-join dir "sw_pre_x64_o2"))
          (sair (sh/path-join dir "sw_soundness_airl.air"))
          (js (sh/path-join dir "verify.mjs"))
          (_w1 (write-file sa (data-order-src-a)))
@@ -441,6 +543,8 @@
          (_w4b (write-file so1 (o1-leaf-src)))
          (_w4c (write-file sgc (gc-cse-src)))
          (_w4d (write-file sair (sw-soundness-airl-src)))
+         (_w4e (write-file spre (sw-prelude-wasm-src)))
+         (_w4f (write-file sprex (sw-prelude-x64-src)))
          (_w5 (write-file js (cat (verify-js-part1) (cat (verify-js-part2) (verify-js-part3)))))
          (f0 0)
          (f1 (build-one alien "ord_a_cmp"
@@ -470,21 +574,48 @@
          (f7b (build-one alien "gc_cse"
                 (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-no-eh" "--wasm-strip"
                       "--verify-ir" "--file" sgc "--out-obj" (sh/path-join dir "gc_cse.wasm")) f7))
-         (f7c (if (fx= (len stbin) 0) f7b
+         (f7e1 (build-one alien "sw_pre_o1"
+                 (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--verify-ir"
+                       "--file" spre "--out-obj" (sh/path-join dir "sw_pre_o1.wasm")) f7b))
+         (f7e2 (build-one alien "sw_pre_o2"
+                 (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--verify-ir"
+                       "--file" spre "--out-obj" (sh/path-join dir "sw_pre_o2.wasm")) f7e1))
+         (f7e3 (build-one alien "sw_pre_emb"
+                 (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--wasm-max-pages" "1"
+                       "--verify-ir" "--file" spre "--out-obj" (sh/path-join dir "sw_pre_emb.wasm")) f7e2))
+         (f7e4 (build-one alien "sw_pre_cmp_notc"
+                 (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--wasm-no-tail-call" "--wasm-no-simd"
+                       "--verify-ir" "--file" spre "--out-obj" (sh/path-join dir "sw_pre_cmp_notc.wasm")) f7e3))
+         (f7e5 (build-one alien "sw_pre_x64_o1" (list "-O1" "--verify-ir" "--file" sprex "--out-elf" x64-o1) f7e4))
+         (f7e6 (build-one alien "sw_pre_x64_o2" (list "-O2" "--verify-ir" "--file" sprex "--out-elf" x64-o2) f7e5))
+         (rx1 (if (fx= f7e6 0) (sh/exec-cmd (list x64-o1) "") (list 1 "" "")))
+         (rx2 (if (fx= f7e6 0) (sh/exec-cmd (list x64-o2) "") (list 1 "" "")))
+         (xhash (s/trim (at rx2 1)))
+         (f7e7 (chk (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (equal (s/trim (at rx1 1)) xhash))
+                 "x64 -O1/-O2 sw_prelude oracle parity" (cat (at rx1 1) " vs " (at rx2 1)) f7e6))
+         (f7c (if (fx= (len stbin) 0) f7e7
                 (build-one stbin "sw_soundness_airl"
-                  (list "--call" "xa-be-wasm-airl-opt-fixture-cli" "--" sair (sh/path-join dir "sw_soundness_airl.wasm")) f7b)))
+                  (list "--call" "xa-be-wasm-airl-opt-fixture-cli" "--" sair (sh/path-join dir "sw_soundness_airl.wasm")) f7e7)))
          (f7d (if (fx= (len stbin) 0) f7c
                 (let ((r (sh/exec-cmd (list stbin "--call" "xa-be-wasm-linear-alloc-cf-selftest-cli") "")))
                   (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]"))
                     "wasm_sw_soundness_selftest" (cat (at r 1) (at r 2)) f7c))))
          (node (sh/which "node"))
+         (bun (sh/which "bun"))
          (f8 (cond
                ((fx> f7d 0) f7d)
                ((null node) (progn (print "  [SKIP] node not found") f7d))
-               (t (let ((r (sh/exec-cmd (list node js dir) "")))
+               (t (let ((r (sh/exec-cmd (list node js dir xhash) "")))
                     (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_EMB_SWITCH_DATA_ORDER_OK"))
                       "node live canonical .data, 9-arm br_table, 1-page off=16, trap-arm, and switch/select/GC soundness"
                       (cat (at r 1) (at r 2)) f7d)))))
+         (f9 (cond
+               ((fx> f8 0) f8)
+               ((null bun) (progn (print "  [SKIP] bun not found") f8))
+               (t (let ((r (sh/exec-cmd (list bun js dir xhash) "")))
+                    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_EMB_SWITCH_DATA_ORDER_OK"))
+                      "bun live canonical .data, 9-arm br_table, 1-page off=16, trap-arm, and switch/select/GC soundness"
+                      (cat (at r 1) (at r 2)) f8)))))
          (_rm (sh/rm-rf dir)))
-    (print (cat "=== wasm32_embedded_switch_data_order_test: FAIL=" (str f8) " ==="))
-    (if (fx= f8 0) 0 1)))
+    (print (cat "=== wasm32_embedded_switch_data_order_test: FAIL=" (str f9) " ==="))
+    (if (fx= f9 0) 0 1)))
