@@ -12,7 +12,9 @@
           Table make-table table-schema table-batches table-meta
           Stream stream-open stream-open-limited stream-schema stream-next read-stream read-stream-limited
           File open-file open-file-limited file-schema file-meta file-version file-batch-count file-dictionary-count
-          file-batch file-batch-limited file-table read-ipc read-ipc-limited file? stream-schema-only
+          file-batch file-batch-limited file-table file-table-structural
+          read-ipc read-ipc-limited read-ipc-structural read-ipc-structural-limited
+          validate-table validate-table-full file? stream-schema-only
           valid? null-count int-at uint-at float-at float-bits bool-at bytes-at bytes-span decimal-at list-span
           child dict-index dict-value float-column)
 
@@ -291,13 +293,15 @@
   (def- loc-jobs ((f File) (l Loc) (sel (vec i64))) -> (r/Result (list (pair i64 rd/Job)) str)
     (rd/plan-batch (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-lim f)))
 
-  ;; Loads a located batch with its pre-decompressed buffers.
-  (def- loc-load ((f File) (l Loc) (sel (vec i64)) (pre (map i64 m/Buf)) (used i64)) -> (r/Result (pair m/Batch i64) str)
-    (rd/load-batch (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f) used pre))
+  ;; Loads a located batch with its pre-decompressed buffers (full? t: full validation; nil: O(1) structural validation).
+  (def- loc-load-mode ((f File) (l Loc) (sel (vec i64)) (pre (map i64 m/Buf)) (used i64) (full? bool)) -> (r/Result (pair m/Batch i64) str)
+    (if full?
+      (rd/load-batch (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f) used pre)
+      (rd/load-batch-structural (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f) used pre)))
 
   ;; Reads record batch i with the selected columns, decompressing its buffers in parallel.
   (def- batch-at ((f File) (i i64) (sel (vec i64)) (used i64)) -> (r/Result (pair m/Batch i64) str)
-    (ok-let ((l (locate f i)) (js (loc-jobs f l sel)) (pre (predecompress js used (file-lim f)))) (loc-load f l sel (car pre) (cdr pre))))
+    (ok-let ((l (locate f i)) (js (loc-jobs f l sel)) (pre (predecompress js used (file-lim f)))) (loc-load-mode f l sel (car pre) (cdr pre) t)))
 
   ;; The dictionaries of an open file.
   (def- file-dicts-of ((f File)) -> rd/Dicts (file-dicts f))
@@ -321,39 +325,152 @@
   (def- plan-jobs ((ps (list (pair Loc (list (pair i64 rd/Job))))) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
     (if (null ps) (reverse acc) (plan-jobs (cdr ps) (rev-onto (cdr (car ps)) acc))))
 
-  ;; Loads planned batches in order from the shared decompression results (from index k on).
+  ;; Loads planned batches in order from the shared decompression results (from index k on); when full? is set and
+  ;; multiple batches exist, validates offsets/indices in parallel across cores after structural assembly.
   (def- load-all ((f File) (ps (list (pair Loc (list (pair i64 rd/Job))))) (sel (vec i64)) (rs (vec (r/Result m/Buf str))) (k i64)
-                  (used i64) (acc (list m/Batch))) -> (r/Result Table str)
-    (if (null ps) (r/Ok (make-table (file-schema f) (reverse acc) (file-meta f)))
-      (ok-let ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load f (car (car ps)) sel (car pre) used)))
-        (load-all f (cdr ps) sel rs (cdr pre) (cdr x) (cons (car x) acc)))))
+                  (used i64) (full? bool) (acc (list m/Batch))) -> (r/Result Table str)
+    (if (null ps)
+      (let ((bs (reverse acc)))
+        (if full?
+          (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
+          (r/Ok (make-table (file-schema f) bs (file-meta f)))))
+      (ok-let ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load-mode f (car (car ps)) sel (car pre) used nil)))
+        (load-all f (cdr ps) sel rs (cdr pre) (cdr x) full? (cons (car x) acc)))))
 
   ;; Single-pass direct loader for uncompressed files: locates and loads batches without plan-all/run-planned/buffers-of
   ;; overhead, handing off seamlessly to parallel plan-all + run-planned if any batch uses compression.
   (def- file-table-direct ((f File) (i i64) (cnt i64) (sel (vec i64)) (used i64) (empty-pre (map i64 m/Buf))
-                           (acc (list m/Batch))) -> (r/Result Table str)
-    (if (fx= i cnt) (r/Ok (make-table (file-schema f) (reverse acc) (file-meta f)))
+                           (full? bool) (inline-val? bool) (acc (list m/Batch))) -> (r/Result Table str)
+    (if (fx= i cnt)
+      (let ((bs (reverse acc)))
+        (if (and full? (not inline-val?))
+          (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
+          (r/Ok (make-table (file-schema f) bs (file-meta f)))))
       (ok-let ((l (locate f i)))
         (if (fx< (m/rbheader-codec (loc-hdr l)) 0)
-          (ok-let ((x (loc-load f l sel empty-pre used)))
-            (file-table-direct f (fx+ i 1) cnt sel (cdr x) empty-pre (cons (car x) acc)))
+          (ok-let ((x (loc-load-mode f l sel empty-pre used inline-val?)))
+            (file-table-direct f (fx+ i 1) cnt sel (cdr x) empty-pre full? inline-val? (cons (car x) acc)))
           (ok-let ((js0 (loc-jobs f l sel))
                    (ps-rest (plan-all f (fx+ i 1) sel (list (cons l js0))))
                    (x (run-planned (plan-jobs ps-rest nil) used (file-lim f))))
-            (load-all f ps-rest sel (car x) 0 (cdr x) acc))))))
+            (load-all f ps-rest sel (car x) 0 (cdr x) full? acc))))))
 
-  ;; Reads every record batch of an open file in order under one materialized byte budget: uncompressed files load
-  ;; directly in one pass; compressed batches are planned and decompressed together in parallel.
+  ;; Reads every record batch of an open file in order under one materialized byte budget with full validation
+  ;; (monotonic offsets and dictionary indices validated in parallel across multi-batch tables).
   (def file-table ((f File)) -> (r/Result Table str)
-    (let ((sel (selection-of f nil)))
-      (file-table-direct f 0 (file-batch-count f) sel (file-used f) (map) nil)))
+    (let ((sel (selection-of f nil)) (cnt (file-batch-count f)))
+      (file-table-direct f 0 cnt sel (file-used f) (map) t (fx< cnt 2) nil)))
 
-  ;; Reads a whole file or stream (told apart by the file magic) under explicit limits.
+  ;; Reads every record batch of an open file with complete structural, alignment, bounds, and O(1) buffer-size
+  ;; validation, deferring O(N) monotonic-offset and dictionary-index scans (all accessors remain bounds-checked).
+  (def file-table-structural ((f File)) -> (r/Result Table str)
+    (let ((sel (selection-of f nil)) (cnt (file-batch-count f)))
+      (file-table-direct f 0 cnt sel (file-used f) (map) nil nil nil)))
+
+  ;; True when a field's dictionary encoding matches an array's dictionary id and index type.
+  (def- tbl-dict-match? ((de m/DictEnc) (d m/Dict)) -> bool
+    (and (= (m/dictenc-id de) (m/dict-id d)) (equal (m/dictenc-index de) (m/dict-index d))))
+
+  ;; True when every column array in cs has length n.
+  (def- tbl-lengths-ok? ((cs (vec m/Array)) (i i64) (n i64)) -> bool
+    (or (fx= i (len cs)) (and (fx= (m/array-length (at cs i)) n) (tbl-lengths-ok? cs (fx+ i 1) n))))
+
+  ;; Explicit work item for O(1)-stack schema + structural validation inside validate-table / validate-table-full.
+  ;; TCKids carries inside-dict? (t inside dictionary chunk subtrees so nested dict arrays validate in full).
+  (data TblCheckWork
+    (TCKids (fs (vec m/Field)) (as (vec m/Array)) (i i64) (d i64) (inside-dict? bool))
+    (TCChunks (vf m/Field) (cs (vec m/Array)) (i i64) (d i64)))
+
+  ;; Validates one array against its schema field and pushes child/chunk work, deduplicating dictionary chunks via
+  ;; rd/DictSeen (O(1) pointer-identity best/recent hits, prefix-preserving delta sharing, exact dict-count checks).
+  (def- tbl-check-one ((f m/Field) (a m/Array) (nd i64) (inside-dict? bool) (utf8-full? bool)
+                       (rest (list TblCheckWork)) (seen (map int rd/DictSeen)))
+    -> (r/Result (pair (list TblCheckWork) (map int rd/DictSeen)) str)
+    (let ((de (m/field-dict f)) (d (m/array-dict a)))
+      (cond ((fx> nd 64) (r/Err "arrow: array nesting exceeds the depth limit"))
+            ((not (equal (m/field-type f) (m/array-type a)))
+             (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
+            ((null de)
+             (if (not (null d)) (r/Err "arrow: dictionary array for a plain field")
+               (ok-let ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full a))
+                                  (inside-dict? (rd/validate-array a))
+                                  (t (rd/validate-array-structural a)))))
+                 (r/Ok (cons (cons (TCKids (m/field-children f) (m/array-children a) 0 nd inside-dict?) rest) seen)))))
+            ((null d) (r/Err "arrow: plain array for a dictionary-encoded field"))
+            ((not (tbl-dict-match? de d)) (r/Err "arrow: dictionary id or index type does not match the field"))
+            ((fx> (len (m/array-children a)) 0) (r/Err "arrow: dictionary-encoded array with children"))
+            (t (let* ((vf (rd/value-field f)) (cs (m/dict-chunks d)) (id (m/dict-id d))
+                      (prev (get-or seen id nil))
+                      (ck (rd/dict-cache-check d vf prev))
+                      (start (at ck 0)) (tot (at ck 1)) (hit? (at ck 2)))
+                 (if (fx< tot 0)
+                   (r/Err "arrow: invalid dictionary chunk count")
+                   (ok-let ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full-nodict a))
+                                      (inside-dict? (rd/validate-array-nodict a))
+                                      (t (rd/validate-array-structural-nodict a)))))
+                     (let ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev cs tot vf)))))
+                       (if (fx= start (len cs))
+                         (r/Ok (cons rest seen1))
+                         (r/Ok (cons (cons (TCChunks vf cs start nd) rest) seen1)))))))))))
+
+  ;; Iteratively validates queued schema/array/dict-chunk work items in O(1) stack.
+  (def- tbl-check-loop ((stk (list TblCheckWork)) (utf8-full? bool) (seen (map int rd/DictSeen)))
+    -> (r/Result (map int rd/DictSeen) str)
+    (if (null stk) (r/Ok seen)
+      (let ((tail (cdr stk)))
+        (match (car stk)
+          ((TCKids fs as i depth inside-dict?)
+           (cond ((not (fx= (len fs) (len as))) (r/Err "arrow: child array count does not match the field"))
+                 ((fx= i (len fs)) (tbl-check-loop tail utf8-full? seen))
+                 (t (let ((t1 (if (fx< (fx+ i 1) (len fs)) (cons (TCKids fs as (fx+ i 1) depth inside-dict?) tail) tail)))
+                      (ok-let ((nxt (tbl-check-one (at fs i) (at as i) (fx+ depth 1) inside-dict? utf8-full? t1 seen)))
+                        (tbl-check-loop (car nxt) utf8-full? (cdr nxt)))))))
+          ((TCChunks vf cs i depth)
+           (if (fx= i (len cs))
+             (tbl-check-loop tail utf8-full? seen)
+             (let ((t1 (if (fx< (fx+ i 1) (len cs)) (cons (TCChunks vf cs (fx+ i 1) depth) tail) tail)))
+               (ok-let ((nxt (tbl-check-one vf (at cs i) (fx+ depth 1) t utf8-full? t1 seen)))
+                 (tbl-check-loop (car nxt) utf8-full? (cdr nxt))))))))))
+
+  ;; Validates every batch against schema sc (column count, field types, batch/column lengths, and deduplicated dict chunks).
+  (def- validate-batch-trees ((sc m/Schema) (bs (list m/Batch)) (utf8-full? bool)
+                              (seen (map int rd/DictSeen))) -> (r/Result bool str)
+    (if (null bs) (r/Ok t)
+      (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (m/batch-columns b)) (n (m/batch-length b)))
+        (cond ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
+              ((or (fx< n 0) (not (tbl-lengths-ok? cs 0 n))) (r/Err "arrow: column length differs from the batch length"))
+              (t (ok-let ((seen1 (tbl-check-loop (list (TCKids fs cs 0 0 nil)) utf8-full? seen)))
+                   (validate-batch-trees sc (cdr bs) utf8-full? seen1)))))))
+
+  ;; Runs full validation (schema validity, schema match, batch/column lengths, structural invariants, deduplicated
+  ;; dictionary chunks, monotonic offsets, and dictionary index bounds) over every batch of a Table.
+  (def validate-table ((tb Table)) -> (r/Result bool str)
+    (let ((sc (table-schema tb)) (bs (table-batches tb)))
+      (ok-let ((_sc (m/validate-schema sc))
+               (_s (validate-batch-trees sc bs nil (map))))
+        (rd/validate-batches-parallel bs nil))))
+
+  ;; Like validate-table, also validating strict RFC 3629 UTF-8 on every TUtf8/TLargeUtf8 column and dictionary chunk
+  ;; and verifying exact validity bitmap null counts via hardware popcnt (matching PyArrow Table.validate(full=True)).
+  (def validate-table-full ((tb Table)) -> (r/Result bool str)
+    (let ((sc (table-schema tb)) (bs (table-batches tb)))
+      (ok-let ((_sc (m/validate-schema sc))
+               (_s (validate-batch-trees sc bs t (map))))
+        (rd/validate-batches-parallel-full bs nil))))
+
+  ;; Reads a whole file or stream (told apart by the file magic) under explicit limits with full validation.
   (def read-ipc-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
     (if (file? s) (ok-let ((f (open-file-limited s lim))) (file-table f)) (read-stream-limited s lim)))
 
-  ;; Reads a whole file or stream under the default limits.
+  ;; Reads a whole file or stream under the default limits with full validation.
   (def read-ipc ((s str)) -> (r/Result Table str) (read-ipc-limited s (m/default-limits)))
+
+  ;; Reads a whole file or stream under explicit limits with O(1) structural validation (streams validate fully).
+  (def read-ipc-structural-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
+    (if (file? s) (ok-let ((f (open-file-limited s lim))) (file-table-structural f)) (read-stream-limited s lim)))
+
+  ;; Reads a whole file or stream under the default limits with O(1) structural validation.
+  (def read-ipc-structural ((s str)) -> (r/Result Table str) (read-ipc-structural-limited s (m/default-limits)))
 
   ;; ---------------------------------------------------------------------------
   ;; Accessors (entries out of range or null read as zero values)
@@ -535,23 +652,26 @@
   ;; 256^n as an exact integer in O(log n).
   (def- expt-256 ((n i64) (i i64) (acc int)) -> int (expt-bin (fx- n i) 256 acc))
 
-  ;; Child index range (start . end) of entry i of a list, large list, map or fixed-size list ((0 . 0) when null or
-  ;; dictionary-encoded).
+  ;; Reads list/map offsets [a0, a1) at index i, returning (0 . 0) if negative, decreasing, or exceeding child length clen.
+  (def- list-off-span ((o m/Buf) (i i64) (w i64) (clen i64)) -> (pair i64 i64)
+    (let ((a0 (rd/offset-at o i w)) (a1 (rd/offset-at o (fx+ i 1) w)))
+      (if (and (fx>= a0 0) (fx>= a1 a0) (fx<= a1 clen)) (cons a0 a1) (cons 0 0))))
+
+  ;; Child index range (start . end) of entry i of a list, large list, map or fixed-size list ((0 . 0) when null,
+  ;; dictionary-encoded, forged, or outside the child array's length).
   (def list-span ((a m/Array) (i i64)) -> (pair i64 i64)
-    (let* ((ty (m/array-type a)) (w (offset-width ty)))
-      (cond ((or (not (valid? a i)) (not (null (m/array-dict a)))) (cons 0 0))
+    (let* ((ty (m/array-type a)) (w (offset-width ty)) (cs (m/array-children a))
+           (clen (if (fx= (len cs) 1) (m/array-length (at cs 0)) -1)))
+      (cond ((or (not (valid? a i)) (not (null (m/array-dict a))) (fx< clen 0)) (cons 0 0))
             ((fx> w 0) (if (fx>= i 1152921504606846975) (cons 0 0)
                          (match ty
-                           ((m/TList) (let ((a0 (rd/offset-at (m/array-b1 a) i w)) (a1 (rd/offset-at (m/array-b1 a) (fx+ i 1) w)))
-                                        (if (and (fx>= a0 0) (fx>= a1 a0)) (cons a0 a1) (cons 0 0))))
-                           ((m/TLargeList) (let ((a0 (rd/offset-at (m/array-b1 a) i w)) (a1 (rd/offset-at (m/array-b1 a) (fx+ i 1) w)))
-                                             (if (and (fx>= a0 0) (fx>= a1 a0)) (cons a0 a1) (cons 0 0))))
-                           ((m/TMap _s) (let ((a0 (rd/offset-at (m/array-b1 a) i w)) (a1 (rd/offset-at (m/array-b1 a) (fx+ i 1) w)))
-                                          (if (and (fx>= a0 0) (fx>= a1 a0)) (cons a0 a1) (cons 0 0))))
+                           ((m/TList) (list-off-span (m/array-b1 a) i w clen))
+                           ((m/TLargeList) (list-off-span (m/array-b1 a) i w clen))
+                           ((m/TMap _s) (list-off-span (m/array-b1 a) i w clen))
                            (_ (cons 0 0)))))
             (t (match ty
                  ((m/TFixedList k)
-                  (if (and (fx> k 0) (fx< i 1152921504606846975) (fx<= (fx+ i 1) (fx/ 1152921504606846975 k)))
+                  (if (and (fx> k 0) (fx< i 1152921504606846975) (fx<= (fx+ i 1) (fx/ clen k)))
                     (cons (fx* i k) (fx* (fx+ i 1) k))
                     (cons 0 0)))
                  (_ (cons 0 0)))))))

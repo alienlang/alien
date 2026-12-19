@@ -1,0 +1,1610 @@
+;;; arrow_ipc_file: opt-in file-backed and zero-copy mmap Arrow IPC File (Feather v2) reader.
+;;; Keeps lib/arrow_ipc*.aln core modules strictly pure (--caps none) while providing:
+;;;   1. Zero-copy fd-mmap-ro reads for uncompressed IPC files without dictionaries (validating magic, footer,
+;;;      schema, blocks, RecordBatch headers, alignment, bounds, and O(1) buffer lengths without copying or faulting
+;;;      data pages), with automatic handoff to wave-streamed fd-pread + parallel decompression for LZ4_FRAME, ZSTD,
+;;;      and dictionary-encoded files. Callers of read-file-mmap must supply an immutable, stable backing file (no
+;;;      concurrent external truncation, which can raise SIGBUS under POSIX mmap); use read-file-os for mutable or
+;;;      untrusted files.
+;;;   2. OSFile (fd-pread) reads returning standard arrow_ipc/Table values using contiguous bounded chunks
+;;;      (up to 64 MiB for uncompressed files, 48 MiB waves for compressed files) without monolithic LOS churn.
+;;; Every entry point closes file descriptors and unmaps on any error or I/O fault, returning (Ok ...) or (Err "arrow: ...").
+(module arrow_ipc_file
+  (import result :as r)
+  (import arrow_ipc :as a)
+  (import arrow_ipc_meta :as m)
+  (import arrow_ipc_read :as rd)
+  (export MmapBuf make-mmapbuf mmapbuf-handle mmapbuf-off mmapbuf-len mmapbuf-mem
+          MmapArray make-mmaparray mmaparray-type mmaparray-length mmaparray-nulls mmaparray-validity mmaparray-b1 mmaparray-b2
+          mmaparray-children mmaparray-dict
+          MmapBatch make-mmapbatch mmapbatch-length mmapbatch-columns mmapbatch-fields
+          MmapTable make-mmaptable mmaptable-schema mmaptable-batches mmaptable-meta mmaptable-handle
+          read-file-mmap read-file-mmap-limited mmap-table-close
+          read-file-os read-file-os-limited read-file-os-structural read-file-os-structural-limited
+          mmap-valid? mmap-int-at mmap-float-at mmap-bytes-at
+          mmap-i64-column mmap-f64-column mmap-i32-column mmap-f32-column
+          mmap-materialize-batch mmap-validate-table)
+
+  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs) body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
+                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Mmap-backed buffer, array, batch, and table representations
+  ;; ---------------------------------------------------------------------------
+
+  ;; A byte range [off, off + len) backed either by a live fd-mmap-ro handle (handle > 0) or an in-memory str (handle == 0).
+  (struct MmapBuf (handle i64) (off i64) (len i64) (mem str))
+
+  ;; Empty buffer view.
+  (def- empty-mbuf () -> MmapBuf (make-mmapbuf 0 0 0 ""))
+
+  ;; One array whose buffers are zero-copy mmap views (or materialized in-memory views for compressed/dictionary files).
+  (struct MmapArray (type m/DType) (length i64) (nulls i64) (validity MmapBuf) (b1 MmapBuf) (b2 MmapBuf)
+                    (children (vec MmapArray)) (dict (? m/Dict)))
+
+  ;; One record batch of an MmapTable.
+  (struct MmapBatch (length i64) (columns (vec MmapArray)) (fields (vec i64)))
+
+  ;; A file-backed Arrow table; call mmap-table-close when finished to release handle > 0 immediately.
+  (struct MmapTable (schema m/Schema) (batches (list MmapBatch)) (meta (list (pair str str))) (handle i64))
+
+  ;; Releases the underlying read-only mapping when handle > 0 (idempotent for handle == 0).
+  (def mmap-table-close ((tb MmapTable)) -> i64 !fs-ro
+    (let ((h (mmaptable-handle tb)))
+      (if (fx> h 0) (fd-munmap h) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared bounded fd-pread, ReadLimits charging, and footer/dictionary loading
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when limits are valid.
+  (def- limits-ok? ((lim m/Limits)) -> bool
+    (and (fx> (m/limits-batches lim) 0) (fx> (m/limits-fields lim) 0) (fx> (m/limits-depth lim) 0)
+         (fx>= (m/limits-rows lim) 0) (fx>= (m/limits-bytes lim) 0) (fx>= (m/limits-metadata lim) 8)))
+
+  ;; Charges need >= 0 bytes against (limits-bytes lim) before allocation or disk read.
+  (def- charge-bytes ((used i64) (need i64) (lim m/Limits)) -> (r/Result i64 str)
+    (let ((cap (m/limits-bytes lim)))
+      (if (or (fx< need 0) (fx< used 0) (fx> used cap) (fx> need (fx- cap used)))
+        (r/Err "arrow: read exceeds the materialized byte limit")
+        (r/Ok (fx+ used need)))))
+
+  ;; True when offset, metadata length, and body length are each individually 8-byte aligned.
+  (def- block-aligned8? ((o i64) (ml i64) (bl i64)) -> bool
+    (and (fx= (fxand o 7) 0) (fx= (fxand ml 7) 0) (fx= (fxand bl 7) 0)))
+
+  ;; Dedicated freeze wrapper so the compiler's FBIP pass emits zero-copy rt_fbip_strbuf_to_str.
+  (def- freeze-sb ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Positional exact read of n bytes at off from fd bounded by sz and the 64 MiB string cap; traps EIO into Err.
+  (def- pread-exact ((fd i64) (sz i64) (off i64) (n i64)) -> (r/Result str str) (!fs-ro !try)
+    (cond
+      ((fx= n 0) (r/Ok ""))
+      ((or (fx< off 0) (fx< n 0) (fx> off sz) (fx> n (fx- sz off)) (fx> n 67108864))
+       (r/Err "arrow: file read out of bounds"))
+      (t (let ((tr (xa-try (lambda () (fd-pread fd n off)))))
+           (if (not (eq (at tr 0) 'ok))
+             (r/Err "arrow: I/O error while reading file")
+             (let (((s str) (at tr 1)))
+               (if (fx= (len s) n) (r/Ok s) (r/Err "arrow: unexpected EOF while reading file"))))))))
+
+  ;; Appends rem bytes from already-open fd starting at off in <= 64 MiB chunks into sb.
+  (def- pread-into-sb! ((fd i64) (sz i64) (off i64) (rem i64) (sb !strbuf)) -> (r/Result str str) (!fs-ro !try)
+    (if (fx<= rem 0)
+      (r/Ok (freeze-sb sb))
+      (let ((take (if (fx> rem 67108864) 67108864 rem)))
+        (ok-let ((c (pread-exact fd sz off take)))
+          (pread-into-sb! fd sz (fx+ off take) (fx- rem take) (strbuf-push-str! sb c))))))
+
+  ;; Reads exactly n bytes at off from already-open fd (up to 256 MiB via pread/strbuf without reopening path).
+  (def- pread-exact-any ((fd i64) (sz i64) (off i64) (n i64)) -> (r/Result str str) (!fs-ro !try)
+    (cond
+      ((fx<= n 67108864) (pread-exact fd sz off n))
+      ((fx> n 268435456) (r/Err "arrow: buffer exceeds 256 MiB strbuf limit"))
+      ((or (fx< off 0) (fx> off sz) (fx> n (fx- sz off))) (r/Err "arrow: file read out of bounds"))
+      (t (pread-into-sb! fd sz off n (strbuf-new n)))))
+
+  ;; Reads the entire already-open regular inode via /proc/self/fd/<fd> (zero pathname TOCTOU) for > 256 MiB buffers
+  ;; up to Alien's 512 MiB string ceiling, verifying exact byte length against the previously stat'd sz.
+  (def- pread-fd-whole ((fd i64) (sz i64)) -> (r/Result str str) (!fs-ro !try)
+    (if (fx> sz 536870888)
+      (r/Err "arrow: buffer > 256 MiB in > 512 MiB file exceeds Alien strbuf/mmap-file runtime cap (use read-file-mmap)")
+      (let ((tr (xa-try (lambda () (mmap-file (cat "/proc/self/fd/" (str fd)))))))
+        (if (not (eq (at tr 0) 'ok))
+          (r/Err "arrow: failed to read oversized IPC file from open fd")
+          (let (((s str) (at tr 1)))
+            (if (not (fx= (len s) sz))
+              (r/Err "arrow: file size changed during read")
+              (r/Ok s)))))))
+
+  ;; Returns (retained? . sum-already-charged) for Ok buffers in rs borrowing src zero-copy; uses rd/job-cost so
+  ;; raw (-1) buffers (job-cost == 0) are never subtracted from the backing-chunk charge.
+  (def- borrowed-charged-from-src ((js (list (pair i64 rd/Job))) (rs (vec (r/Result m/Buf str)))
+                                   (src str) (i i64) (hit? bool) (acc i64)) -> (pair bool i64)
+    (if (or (null js) (fx>= i (len rs)))
+      (cons hit? acc)
+      (match (at rs i)
+        ((r/Ok b)
+         (if (and (fx> (m/buf-len b) 0) (eq (m/buf-src b) src))
+           (let ((jc (rd/job-cost (cdr (car js)))))
+             (borrowed-charged-from-src (cdr js) rs src (fx+ i 1) t (if (fx> jc 0) (fx+ acc jc) acc)))
+           (borrowed-charged-from-src (cdr js) rs src (fx+ i 1) hit? acc)))
+        (_ (borrowed-charged-from-src (cdr js) rs src (fx+ i 1) hit? acc)))))
+
+  ;; Charges any uncharged retained backing-chunk remainder when compressed results borrow src zero-copy.
+  (def- charge-retained-src ((js (list (pair i64 rd/Job))) (rs (vec (r/Result m/Buf str)))
+                             (src str) (span i64) (used i64) (lim m/Limits))
+    -> (r/Result i64 str)
+    (let ((brw (borrowed-charged-from-src js rs src 0 nil 0)))
+      (if (not (car brw))
+        (r/Ok used)
+        (let ((extra (fx- span (cdr brw))))
+          (if (fx> extra 0) (charge-bytes used extra lim) (r/Ok used))))))
+
+  ;; Charges any extra retained pread input bytes when compressed-mmap job results borrow their pread string zero-copy.
+  (def- charge-cm-retained ((js (list (pair i64 rd/Job))) (rs (vec (r/Result m/Buf str)))
+                            (i i64) (used i64) (lim m/Limits)) -> (r/Result i64 str)
+    (if (or (null js) (fx>= i (len rs)))
+      (r/Ok used)
+      (let ((j (cdr (car js))))
+        (match (at rs i)
+          ((r/Ok b)
+           (if (and (fx> (m/buf-len b) 0) (eq (m/buf-src b) (rd/job-src j)))
+             (let* ((jc (rd/job-cost j))
+                    (extra (fx- (len (rd/job-src j)) (if (fx> jc 0) jc 0))))
+               (if (fx> extra 0)
+                 (ok-let ((u1 (charge-bytes used extra lim)))
+                   (charge-cm-retained (cdr js) rs (fx+ i 1) u1 lim))
+                 (charge-cm-retained (cdr js) rs (fx+ i 1) used lim)))
+             (charge-cm-retained (cdr js) rs (fx+ i 1) used lim)))
+          (_ (charge-cm-retained (cdr js) rs (fx+ i 1) used lim))))))
+
+  ;; Opens path as a regular read-only file (O_RDONLY | NONBLOCK | REGONLY | O_CLOEXEC) without blocking on FIFOs
+  ;; or raising on NUL bytes / >= 2^60 sparse sizes; returns (fd . size).
+  (def- open-reg ((path str)) -> (r/Result (pair i64 i64) str) (!fs-ro !fs !try)
+    (if (fx>= (bytes-find-byte path 0 0) 0)
+      (r/Err "arrow: invalid NUL byte in file path")
+      (let ((tr (xa-try (lambda () (fd-open path 384 0)))))
+        (if (not (eq (at tr 0) 'ok))
+          (r/Err "arrow: failed to open regular IPC file")
+          (let (((fd i64) (at tr 1)))
+            (if (fx< fd 0)
+              (r/Err "arrow: failed to open regular IPC file")
+              (let ((st (xa-try (lambda () (fd-size fd)))))
+                (if (not (eq (at st 0) 'ok))
+                  (progn (fd-close fd) (r/Err "arrow: failed to stat IPC file"))
+                  (let ((sz-raw (at st 1)))
+                    (if (or (not (fixnump sz-raw)) (< sz-raw 0))
+                      (progn (fd-close fd) (r/Err "arrow: failed to stat IPC file or file exceeds 2^60 bytes"))
+                      (let (((sz i64) sz-raw))
+                        (r/Ok (cons fd sz)))))))))))))
+
+  ;; Parses and validates the Arrow IPC file magic, footer, schema, and block monotonicity from fd.
+  (def- read-footer-fd ((fd i64) (sz i64) (lim m/Limits)) -> (r/Result (pair m/Footer i64) str) (!fs-ro !try)
+    (if (fx< sz 18)
+      (r/Err "arrow: not an Arrow IPC file")
+      (ok-let ((head (pread-exact fd sz 0 6))
+               (tn (r/Ok (if (fx< sz 16384) sz 16384)))
+               (tail (pread-exact fd sz (fx- sz tn) tn)))
+        (if (or (not (string-eq-at head 0 "ARROW1")) (not (string-eq-at tail (fx- tn 6) "ARROW1")))
+          (r/Err "arrow: not an Arrow IPC file")
+          (let* ((fl (bytes-u32-at tail (fx- tn 10)))
+                 (fs (fx- (fx- sz 10) fl)))
+            (if (or (fx>= fl 2147483648) (fx> fl (m/limits-metadata lim)) (fx< fs 8))
+              (r/Err "arrow: invalid footer length")
+              (ok-let ((ft (if (fx<= (fx+ fl 10) tn)
+                             (m/parse-footer tail (fx- (fx- tn 10) fl) (fx- tn 10) lim)
+                             (ok-let ((fbuf (pread-exact fd sz fs fl))) (m/parse-footer fbuf 0 fl lim))))
+                       (_b (m/check-blocks ft fs)))
+                (r/Ok (cons ft fs)))))))))
+
+  ;; Field indices 0 .. n - 1.
+  (def- all-indices ((n i64) (acc (list i64))) -> (vec i64)
+    (if (fx<= n 0) (apply vec acc) (all-indices (fx- n 1) (cons (fx- n 1) acc))))
+
+  ;; Sums declared decompression costs under room, refusing invalid prefixes or budget overflow.
+  (def- jobs-cost ((js (list (pair i64 rd/Job))) (acc i64) (room i64)) -> (r/Result i64 str)
+    (cond ((null js) (r/Ok acc))
+          ((fx< (rd/job-cost (cdr (car js))) 0) (r/Err "arrow: invalid compressed buffer length prefix"))
+          ((fx> (rd/job-cost (cdr (car js))) (fx- room acc)) (r/Err "arrow: read exceeds the materialized byte limit"))
+          (t (jobs-cost (cdr js) (fx+ acc (rd/job-cost (cdr (car js)))) room))))
+
+  ;; Extracts job payloads into a flat vector.
+  (def- job-vec ((js (list (pair i64 rd/Job))) (acc (list rd/Job))) -> (vec rd/Job)
+    (if (null js) (apply vec (reverse acc)) (job-vec (cdr js) (cons (cdr (car js)) acc))))
+
+  ;; Files job results k .. k + len(js) - 1 into a buffer-index map.
+  (def- buffers-of ((js (list (pair i64 rd/Job))) (rs (vec (r/Result m/Buf str))) (k i64) (out (map i64 m/Buf)))
+    -> (r/Result (pair (map i64 m/Buf) i64) str)
+    (if (null js) (r/Ok (cons out k))
+      (match (at rs k)
+        ((r/Err e) (r/Err e))
+        ((r/Ok b) (buffers-of (cdr js) rs (fx+ k 1) (put out (car (car js)) b))))))
+
+  ;; Decompresses planned jobs after charging their declared sizes to the byte limit.
+  (def- run-planned ((js (list (pair i64 rd/Job))) (used i64) (lim m/Limits))
+    -> (r/Result (pair (vec (r/Result m/Buf str)) i64) str)
+    (ok-let ((total (jobs-cost js 0 (fx- (m/limits-bytes lim) used))))
+      (r/Ok (cons (rd/run-jobs (job-vec js nil)) (fx+ used total)))))
+
+  ;; Loads all dictionary blocks from fd in footer order, charging retained bytes against limits-bytes before reading.
+  (def- load-dicts-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (lim m/Limits) (i i64)
+                       (ds rd/Dicts) (used i64) (fields (map int m/Field))) -> (r/Result (pair rd/Dicts i64) str) (!fs-ro !try)
+    (if (fx= i (m/block-count (m/footer-dicts ft)))
+      (r/Ok (cons ds used))
+      (ok-let ((b (m/block-at (m/footer-dicts ft) i)))
+        (let ((o (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)))
+          (cond
+            ((not (block-aligned8? o ml bl)) (r/Err "arrow: unaligned file block"))
+            ((or (fx< o 0) (fx< bl 0) (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit)
+                 (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)) (fx> (fx+ ml bl) 67108864))
+             (r/Err "arrow: file block out of bounds"))
+            (t (ok-let ((u-raw (charge-bytes used (fx+ ml bl) lim))
+                        (raw (pread-exact fd sz o (fx+ ml bl)))
+                        (fr (rd/block-frame raw (m/make-block 0 ml bl) (fx+ ml bl) lim)))
+                 (match fr
+                   ((rd/EndOfStream _n) (r/Err "arrow: empty dictionary block"))
+                   ((rd/Framed msg body _next)
+                    (if (not (fx= (m/message-kind msg) 2))
+                      (r/Err "arrow: dictionary block does not hold a dictionary batch")
+                      (ok-let ((d (m/parse-dictionary-batch (m/message-header msg) lim))
+                               (js (rd/plan-dictionary raw body (m/message-body msg) d fields lim))
+                               (pre (if (null js)
+                                      (r/Ok (cons (map) (if (fx< (m/rbheader-codec (m/dbheader-data d)) 0) u-raw used)))
+                                      (ok-let ((x (run-planned js used lim))
+                                               (u-ret (charge-retained-src js (car x) raw (fx+ ml bl) (cdr x) lim))
+                                               (mp (buffers-of js (car x) 0 (map))))
+                                        (r/Ok (cons (car mp) u-ret)))))
+                               (x (rd/load-dictionary raw body (m/message-body msg) d fields ds t lim (cdr pre) (car pre))))
+                        (load-dicts-fd fd sz ft limit lim (fx+ i 1) (car x) (cdr x) fields))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-copy mmap structural loader for uncompressed files
+  ;; ---------------------------------------------------------------------------
+
+  ;; Located batch metadata read directly from fd before mapping data pages.
+  (struct DiskLoc (hdr m/RbHeader) (body i64) (size i64))
+
+  ;; Reads and validates the Message + RecordBatch metadata of block i from fd without touching body bytes.
+  (def- locate-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (lim m/Limits) (i i64)) -> (r/Result DiskLoc str) (!fs-ro !try)
+    (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+      (let ((o (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)))
+        (cond
+          ((not (block-aligned8? o ml bl)) (r/Err "arrow: unaligned file block"))
+          ((or (fx< o 0) (fx< bl 0) (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit)
+               (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
+           (r/Err "arrow: file block out of bounds"))
+          (t (ok-let ((mh (pread-exact fd sz o ml)))
+               (let* ((w (bytes-u32-at mh 0)) (cont (fx= w 4294967295)) (pre (if cont 8 4))
+                      (n (if cont (bytes-u32-at mh 4) w)))
+                 (if (or (fx= n 0) (fx> n (fx- ml pre)))
+                   (r/Err "arrow: invalid block metadata length")
+                   (ok-let ((msg (m/parse-message mh pre (fx+ pre n) lim)))
+                     (cond
+                       ((not (fx= (m/message-body msg) bl)) (r/Err "arrow: block body length mismatch"))
+                       ((not (fx= (m/message-kind msg) 3)) (r/Err "arrow: record batch block does not hold a record batch"))
+                       (t (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
+                            (r/Ok (make-diskloc h (fx+ o ml) bl))))))))))))))
+
+  ;; Reads batch headers i..cnt-1 from fd, aborting early and returning (nil . t) if any batch uses compression.
+  (def- locate-plain-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (lim m/Limits) (i i64) (cnt i64)
+                         (acc (list DiskLoc))) -> (r/Result (pair (list DiskLoc) bool) str) (!fs-ro !try)
+    (if (fx>= i cnt)
+      (r/Ok (cons (reverse acc) nil))
+      (ok-let ((l (locate-fd fd sz ft limit lim i)))
+        (if (fx>= (m/rbheader-codec (diskloc-hdr l)) 0)
+          (r/Ok (cons nil t))
+          (locate-plain-fd fd sz ft limit lim (fx+ i 1) cnt (cons l acc))))))
+
+  ;; Converts an in-memory m/Buf into a memory-backed MmapBuf (handle == 0).
+  (def- buf->mbuf ((b m/Buf)) -> MmapBuf
+    (make-mmapbuf 0 (m/buf-off b) (m/buf-len b) (m/buf-src b)))
+
+  ;; Converts an in-memory m/Array tree into an MmapArray tree (depth-bounded <= 64 mutual recursion with map-marrays).
+  (def- array->marray ((a m/Array)) -> MmapArray
+    (let* ((cs (m/array-children a)) (nc (len cs))
+           (mcs (if (fx= nc 0) (vec) (map-marrays cs 0 nc (vec-make nc (dummy-marray))))))
+      (make-mmaparray (m/array-type a) (m/array-length a) (m/array-nulls a)
+                      (buf->mbuf (m/array-validity a)) (buf->mbuf (m/array-b1 a)) (buf->mbuf (m/array-b2 a))
+                      mcs (m/array-dict a))))
+
+  ;; Empty placeholder MmapArray for pre-sized vectors.
+  (def- dummy-marray () -> MmapArray
+    (make-mmaparray (m/TNull) 0 0 (empty-mbuf) (empty-mbuf) (empty-mbuf) (vec) nil))
+
+  ;; Converts a vector of m/Array into MmapArray.
+  (def- map-marrays ((cs (vec m/Array)) (i i64) (n i64) (out (!vec MmapArray))) -> (vec MmapArray)
+    (if (fx>= i n) out (map-marrays cs (fx+ i 1) n (vec-set out i (array->marray (at cs i))))))
+
+  ;; Converts an in-memory m/Batch list into MmapBatch list.
+  (def- batches->mbatches ((bs (list m/Batch)) (acc (list MmapBatch))) -> (list MmapBatch)
+    (if (null bs) (reverse acc)
+      (let* ((b (car bs)) (cs (m/batch-columns b)) (nc (len cs)))
+        (batches->mbatches (cdr bs)
+          (cons (make-mmapbatch (m/batch-length b) (map-marrays cs 0 nc (vec-make nc (dummy-marray))) (m/batch-fields b)) acc)))))
+
+  ;; Buffer layout class of a type: 0 one data buffer, 1 offsets and data, 2 offsets and a child, 3 children only.
+  (def- layout-kind ((ty m/DType)) -> i64
+    (match ty
+      ((m/TUtf8) 1) ((m/TLargeUtf8) 1) ((m/TBinary) 1) ((m/TLargeBinary) 1)
+      ((m/TList) 2) ((m/TLargeList) 2) ((m/TMap _s) 2) ((m/TFixedList _n) 3) ((m/TStruct) 3) (_ 0)))
+
+  ;; Validates one Buffer descriptor from a RecordBatch header against [body, body + size) and returns its MmapBuf.
+  (def- take-mbuf ((mh i64) (body i64) (size i64) (h m/RbHeader) (bi i64)) -> (r/Result MmapBuf str)
+    (if (fx>= bi (m/rbheader-buffer-count h))
+      (r/Err "arrow: missing buffer")
+      (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
+        (cond
+          ((or (fx< off 0) (fx< n 0) (fx> off size) (fx> n (fx- size off))) (r/Err "arrow: buffer out of bounds"))
+          ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
+          ((fx= n 0) (r/Ok (empty-mbuf)))
+          (t (r/Ok (make-mmapbuf mh (fx+ body off) n "")))))))
+
+  ;; Validates validity Buffer descriptor; only retains its view when nulls > 0.
+  (def- take-mvalid ((mh i64) (body i64) (size i64) (h m/RbHeader) (bi i64) (nulls i64)) -> (r/Result MmapBuf str)
+    (ok-let ((b (take-mbuf mh body size h bi)))
+      (r/Ok (if (fx> nulls 0) b (empty-mbuf)))))
+
+  ;; O(1) structural check that offsets buffer o covers n + 1 entries of width w (or is empty when n = 0).
+  (def- check-moffs ((o MmapBuf) (n i64) (w i64) (what str)) -> (r/Result bool str)
+    (cond ((and (fx= n 0) (fx= (mmapbuf-len o) 0)) (r/Ok t))
+          ((fx> n (fx- (fx/ (mmapbuf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
+          (t (r/Ok t))))
+
+  ;; True when every child MmapArray is at least min entries long.
+  (def- mchildren-cover? ((cs (vec MmapArray)) (i i64) (min i64)) -> bool
+    (or (fx= i (len cs)) (and (fx>= (mmaparray-length (at cs i)) min) (mchildren-cover? cs (fx+ i 1) min))))
+
+  ;; O(1) structural layout validation of an MmapArray (exact parity with arrow_ipc_read/validate-array-structural).
+  (def- validate-marray-struct ((a MmapArray)) -> (r/Result bool str)
+    (let* ((ty (mmaparray-type a)) (n (mmaparray-length a)) (nulls (mmaparray-nulls a))
+           (b1 (mmaparray-b1 a)) (cs (mmaparray-children a)) (d (mmaparray-dict a)) (w (m/fixed-width ty)))
+      (cond
+        ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
+        ((and (fx> nulls 0) (not (and (null d) (match ty ((m/TNull) t) (_ nil))))
+              (fx< (mmapbuf-len (mmaparray-validity a)) (rd/bitmap-bytes n)))
+         (r/Err "arrow: validity bitmap too short"))
+        ((not (null d))
+         (match (m/dict-index d)
+           ((m/TInt bits _s)
+            (cond
+              ((not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
+               (r/Err "arrow: invalid dictionary index type"))
+              ((fx> n (fx/ (mmapbuf-len b1) (fxshr bits 3)))
+               (r/Err "arrow: dictionary indices buffer too short"))
+              (t (r/Ok t))))
+           (_ (r/Err "arrow: invalid dictionary index type"))))
+        (t (match ty
+             ((m/TNull) (if (fx= nulls n) (r/Ok t) (r/Err "arrow: null array with non-null entries")))
+             ((m/TBool) (if (fx< (mmapbuf-len b1) (rd/bitmap-bytes n)) (r/Err "arrow: boolean data buffer too short") (r/Ok t)))
+             ((m/TUtf8) (check-moffs b1 n 4 "utf8"))
+             ((m/TBinary) (check-moffs b1 n 4 "binary"))
+             ((m/TLargeUtf8) (check-moffs b1 n 8 "large utf8"))
+             ((m/TLargeBinary) (check-moffs b1 n 8 "large binary"))
+             ((m/TList) (if (fx= (len cs) 1) (check-moffs b1 n 4 "list") (r/Err "arrow: list without one child")))
+             ((m/TMap _s) (if (fx= (len cs) 1) (check-moffs b1 n 4 "map") (r/Err "arrow: map without one child")))
+             ((m/TLargeList) (if (fx= (len cs) 1) (check-moffs b1 n 8 "large list") (r/Err "arrow: large list without one child")))
+             ((m/TFixedList k) (cond ((not (fx= (len cs) 1)) (r/Err "arrow: fixed-size list without one child"))
+                                     ((and (fx> k 0) (fx> n (fx/ (mmaparray-length (at cs 0)) k))) (r/Err "arrow: fixed-size list child too short"))
+                                     (t (r/Ok t))))
+             ((m/TStruct) (if (mchildren-cover? cs 0 n) (r/Ok t) (r/Err "arrow: struct child too short")))
+             (_ (if (and (fx> w 0) (fx> n (fx/ (mmapbuf-len b1) w))) (r/Err "arrow: data buffer too short") (r/Ok t))))))))
+
+  ;; Explicit stack frame for O(1)-stack iterative MmapArray loading.
+  (struct MLoadFrm (ty m/DType) (n i64) (nulls i64) (v MmapBuf) (o MmapBuf)
+                   (pfs (vec m/Field)) (pi i64) (pacc (list MmapArray)))
+
+  ;; Context for zero-copy mmap batch construction (pre maps buffer index -> materialized m/Buf for compressed buffers).
+  (struct MBody (mh i64) (start i64) (size i64) (hdr m/RbHeader) (lim m/Limits) (ds (map int m/Dict)) (pre (map i64 m/Buf)))
+
+  ;; Resolves buffer bi of an MBody: takes pre-decompressed m/Buf when present in pre, skips raw -1 prefix when
+  ;; codec >= 0 (returning a zero-copy MmapBuf over mh), or maps uncompressed bytes directly over mh.
+  (def- take-mbody-buf ((mb MBody) (bi i64)) -> (r/Result MmapBuf str)
+    (let ((h (mbody-hdr mb))
+          (pre (mbody-pre mb)))
+      (cond
+        ((and (fx> (len pre) 0) (has pre bi))
+         (r/Ok (buf->mbuf (get-or pre bi (m/empty-buf)))))
+        ((fx< (m/rbheader-codec h) 0)
+         (take-mbuf (mbody-mh mb) (mbody-start mb) (mbody-size mb) h bi))
+        ((fx>= bi (m/rbheader-buffer-count h))
+         (r/Err "arrow: missing buffer"))
+        (t
+         (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)) (sz (mbody-size mb)))
+           (cond
+             ((or (fx< off 0) (fx< n 0) (fx> off sz) (fx> n (fx- sz off))) (r/Err "arrow: buffer out of bounds"))
+             ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
+             ((fx= n 0) (r/Ok (empty-mbuf)))
+             ((fx< n 8) (r/Err "arrow: compressed buffer too short"))
+             ((fx= n 8) (r/Ok (empty-mbuf)))
+             (t (r/Ok (make-mmapbuf (mbody-mh mb) (fx+ (fx+ (mbody-start mb) off) 8) (fx- n 8) "")))))))))
+
+  ;; Resolves validity buffer bi of an MBody; checks descriptor bounds/alignment and retains view only when nulls > 0.
+  (def- take-mbody-valid ((mb MBody) (bi i64) (nulls i64)) -> (r/Result MmapBuf str)
+    (if (fx> nulls 0)
+      (take-mbody-buf mb bi)
+      (ok-let ((_b (take-mbuf (mbody-mh mb) (mbody-start mb) (mbody-size mb) (mbody-hdr mb) bi)))
+        (r/Ok (empty-mbuf)))))
+
+  ;; Loads a single non-container leaf MmapArray, returning (array . next-buf-idx).
+  (def- load-mleaf ((mb MBody) (ty m/DType) (n i64) (nulls i64) (bi i64)) -> (r/Result (pair MmapArray i64) str)
+    (let ((e (empty-mbuf)))
+      (match ty
+        ((m/TNull)
+         (let ((a (make-mmaparray ty n nulls e e e (vec) nil)))
+           (ok-let ((_v (validate-marray-struct a))) (r/Ok (cons a bi)))))
+        (_ (ok-let ((v (take-mbody-valid mb bi nulls)))
+             (if (fx= (layout-kind ty) 0)
+               (ok-let ((d (take-mbody-buf mb (fx+ bi 1))))
+                 (let ((a (make-mmaparray ty n nulls v d e (vec) nil)))
+                   (ok-let ((_v (validate-marray-struct a))) (r/Ok (cons a (fx+ bi 2))))))
+               (ok-let ((o (take-mbody-buf mb (fx+ bi 1)))
+                        (d (take-mbody-buf mb (fx+ bi 2))))
+                 (let ((a (make-mmaparray ty n nulls v o d (vec) nil)))
+                   (ok-let ((_v (validate-marray-struct a))) (r/Ok (cons a (fx+ bi 3))))))))))))
+
+  ;; Iteratively loads fields fs[i..] into MmapArrays in O(1) stack.
+  (def- load-mloop ((mb MBody) (fs (vec m/Field)) (i i64) (ni i64) (bi i64)
+                    (acc (list MmapArray)) (stk (list MLoadFrm))) -> (r/Result (tuple (vec MmapArray) i64 i64) str)
+    (if (fx= i (len fs))
+      (let ((done (apply vec (reverse acc))))
+        (if (null stk)
+          (r/Ok (vec done ni bi))
+          (let* ((fr (car stk))
+                 (a (make-mmaparray (mloadfrm-ty fr) (mloadfrm-n fr) (mloadfrm-nulls fr)
+                                    (mloadfrm-v fr) (mloadfrm-o fr) (empty-mbuf) done nil)))
+            (ok-let ((_v (validate-marray-struct a)))
+              (load-mloop mb (mloadfrm-pfs fr) (mloadfrm-pi fr) ni bi (cons a (mloadfrm-pacc fr)) (cdr stk))))))
+      (let ((h (mbody-hdr mb)))
+        (if (fx>= ni (m/rbheader-node-count h))
+          (r/Err "arrow: missing field node")
+          (let* ((f (at fs i)) (nd (m/node-at h ni)) (n (car nd)) (nulls (cdr nd))
+                 (ni1 (fx+ ni 1)) (de (m/field-dict f)) (i1 (fx+ i 1)))
+            (cond
+              ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid field node"))
+              ((fx> n (m/limits-rows (mbody-lim mb))) (r/Err "arrow: array exceeds the row limit"))
+              ((not (null de))
+               (let ((d (get-or (mbody-ds mb) (m/dictenc-id de) nil)))
+                 (if (null d)
+                   (r/Err "arrow: record batch refers to a dictionary not yet read")
+                   (ok-let ((v (take-mbody-valid mb bi nulls))
+                            (ix (take-mbody-buf mb (fx+ bi 1))))
+                     (let ((a (make-mmaparray (m/field-type f) n nulls v ix (empty-mbuf) (vec) d)))
+                       (ok-let ((_v (validate-marray-struct a)))
+                         (load-mloop mb fs i1 ni1 (fx+ bi 2) (cons a acc) stk)))))))
+              (t (let* ((ty (m/field-type f)) (lk (layout-kind ty)))
+                   (if (or (fx= lk 2) (fx= lk 3))
+                     (ok-let ((v (take-mbody-valid mb bi nulls)))
+                       (if (fx= lk 2)
+                         (ok-let ((o (take-mbody-buf mb (fx+ bi 1))))
+                           (load-mloop mb (m/field-children f) 0 ni1 (fx+ bi 2) nil
+                                       (cons (make-mloadfrm ty n nulls v o fs i1 acc) stk)))
+                         (load-mloop mb (m/field-children f) 0 ni1 (fx+ bi 1) nil
+                                     (cons (make-mloadfrm ty n nulls v (empty-mbuf) fs i1 acc) stk))))
+                     (ok-let ((x (load-mleaf mb ty n nulls bi)))
+                       (load-mloop mb fs i1 ni1 (cdr x) (cons (car x) acc) stk)))))))))))
+
+  ;; Verifies every top-level column length equals rows.
+  (def- mcol-lengths-ok? ((cs (vec MmapArray)) (i i64) (rows i64)) -> bool
+    (or (fx>= i (len cs)) (and (fx= (mmaparray-length (at cs i)) rows) (mcol-lengths-ok? cs (fx+ i 1) rows))))
+
+  ;; Builds one validated MmapBatch over an already-mapped file handle (with optional pre-decompressed buffers).
+  (def- build-mbatch ((mh i64) (loc DiskLoc) (sc m/Schema) (sel (vec i64)) (tot (pair i64 i64))
+                      (ds (map int m/Dict)) (lim m/Limits) (pre (map i64 m/Buf))) -> (r/Result MmapBatch str)
+    (let ((h (diskloc-hdr loc)))
+      (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
+        (r/Err "arrow: record batch node or buffer count does not match the schema")
+        (ok-let ((res (load-mloop (make-mbody mh (diskloc-body loc) (diskloc-size loc) h lim ds pre)
+                                  (m/schema-fields sc) 0 0 0 nil nil)))
+          (let ((cs (at res 0)) (rows (m/rbheader-length h)))
+            (if (not (mcol-lengths-ok? cs 0 rows))
+              (r/Err "arrow: column length differs from the batch length")
+              (r/Ok (make-mmapbatch rows cs sel))))))))
+
+  ;; Builds all MmapBatches from pre-located DiskLoc headers over handle mh.
+  (def- build-all-mbatches ((mh i64) (locs (list DiskLoc)) (sc m/Schema) (sel (vec i64)) (tot (pair i64 i64))
+                            (ds (map int m/Dict)) (lim m/Limits) (acc (list MmapBatch))) -> (r/Result (list MmapBatch) str)
+    (if (null locs) (r/Ok (reverse acc))
+      (ok-let ((b (build-mbatch mh (car locs) sc sel tot ds lim (map))))
+        (build-all-mbatches mh (cdr locs) sc sel tot ds lim (cons b acc)))))
+
+  ;; Planned compressed batch over an active fd-mmap-ro handle: raw (-1) buffers stay zero-copy on mh while only
+  ;; genuinely compressed buffers (prefix >= 0) are read via fd-pread and decompressed in parallel.
+  (struct CMPlan (loc DiskLoc) (jobs (list (pair i64 rd/Job))) (in-bytes i64) (out-bytes i64) (used-mh? bool))
+
+  ;; Inspects buffer bi of a compressed/mixed batch over mh: raw (-1) / plain buffers stay zero-copy on mh without
+  ;; pread; genuinely compressed buffers (prefix >= 0) charge BOTH retained used and cumulative live wave input inb
+  ;; against limits-bytes BEFORE calling pread-exact (preventing OOM amplification when pfx == 0).
+  (def- plan-cm-buf ((fd i64) (sz i64) (mh i64) (body i64) (bsz i64) (h m/RbHeader) (bi i64) (skip? bool)
+                     (lim m/Limits) (used i64) (inb i64) (outb i64) (umh? bool) (jobs (list (pair i64 rd/Job))))
+    -> (r/Result (tuple i64 i64 i64 bool (list (pair i64 rd/Job))) str) (!fs-ro !try)
+    (if (fx>= bi (m/rbheader-buffer-count h))
+      (r/Err "arrow: missing buffer")
+      (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)) (codec (m/rbheader-codec h)))
+        (cond
+          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
+          ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
+          ((or skip? (fx= n 0)) (r/Ok (vec used inb outb umh? jobs)))
+          ((fx< codec 0) (r/Ok (vec used inb outb t jobs)))
+          ((fx< n 8) (r/Err "arrow: compressed buffer too short"))
+          (t (let* ((pos (fx+ body off))
+                    (pfx (fd-mmap-read-i64 mh pos)))
+               (cond
+                 ((= pfx -1) (r/Ok (vec used inb outb (if (fx> n 8) t umh?) jobs)))
+                 ((or (not (fixnump pfx)) (< pfx 0)) (r/Err "arrow: invalid compressed buffer length prefix"))
+                 ((or (fx> n 67108864) (fx> pfx 67108864)) (r/Err "arrow: compressed buffer exceeds 64 MiB limit"))
+                 (t (let (((plen i64) pfx))
+                      (ok-let ((_u-in (charge-bytes (fx+ used inb) n lim))
+                               (u1 (charge-bytes used plen lim))
+                               (_u-pk (charge-bytes u1 (fx+ inb n) lim))
+                               (raw (pread-exact fd sz pos n)))
+                        (let ((job (rd/make-job raw 0 n codec)))
+                          (if (not (fx= (rd/job-cost job) plen))
+                            (r/Err "arrow: compressed buffer changed during read")
+                            (r/Ok (vec u1 (fx+ inb n) (fx+ outb plen) umh? (cons (cons bi job) jobs)))))))))))))))
+
+  ;; Walks schema + FieldNodes of one batch over mh in O(1) stack to collect only genuinely compressed buffers.
+  (def- plan-cm-loop ((fd i64) (sz i64) (mh i64) (loc DiskLoc) (lim m/Limits) (fs (vec m/Field)) (i i64) (top? bool)
+                      (ni i64) (bi i64) (used i64) (inb i64) (outb i64) (umh? bool)
+                      (stk (list (tuple (vec m/Field) i64 bool))) (jobs (list (pair i64 rd/Job)))) -> (r/Result (pair CMPlan i64) str) (!fs-ro !try)
+    (let ((h (diskloc-hdr loc))
+          (body (diskloc-body loc))
+          (bsz (diskloc-size loc)))
+      (cond
+        ((fx>= i (len fs))
+         (if (null stk)
+           (r/Ok (cons (make-cmplan loc (reverse jobs) inb outb umh?) used))
+           (let ((up (car stk)))
+             (plan-cm-loop fd sz mh loc lim (at up 0) (at up 1) (at up 2) ni bi used inb outb umh? (cdr stk) jobs))))
+        ((fx>= ni (m/rbheader-node-count h))
+         (r/Err "arrow: missing field node"))
+        (t
+         (let* ((f (at fs i)) (nd (m/node-at h ni)) (n (car nd)) (nulls (cdr nd))
+                (ni1 (fx+ ni 1)) (i1 (fx+ i 1)) (de (m/field-dict f)) (ty (m/field-type f))
+                (stk1 (if (fx< i1 (len fs)) (cons (vec fs i1 top?) stk) stk)))
+           (cond
+             ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid field node"))
+             ((fx> n (m/limits-rows lim)) (r/Err "arrow: array exceeds the row limit"))
+             ((and top? (not (fx= n (m/rbheader-length h))))
+              (r/Err "arrow: column length differs from the batch length"))
+             ((and (null de) (match ty ((m/TNull) t) (_ nil)))
+              (plan-cm-loop fd sz mh loc lim fs i1 top? ni1 bi used inb outb umh? stk jobs))
+             (t (ok-let ((pv (plan-cm-buf fd sz mh body bsz h bi (fx= nulls 0) lim used inb outb umh? jobs)))
+                  (let ((lk (if (not (null de)) 0 (layout-kind ty))))
+                    (cond
+                      ((fx= lk 0)
+                       (ok-let ((pd (plan-cm-buf fd sz mh body bsz h (fx+ bi 1) nil lim (at pv 0) (at pv 1) (at pv 2) (at pv 3) (at pv 4))))
+                         (plan-cm-loop fd sz mh loc lim fs i1 top? ni1 (fx+ bi 2) (at pd 0) (at pd 1) (at pd 2) (at pd 3) stk (at pd 4))))
+                      ((fx= lk 1)
+                       (ok-let ((po (plan-cm-buf fd sz mh body bsz h (fx+ bi 1) nil lim (at pv 0) (at pv 1) (at pv 2) (at pv 3) (at pv 4)))
+                                (pd (plan-cm-buf fd sz mh body bsz h (fx+ bi 2) nil lim (at po 0) (at po 1) (at po 2) (at po 3) (at po 4))))
+                         (plan-cm-loop fd sz mh loc lim fs i1 top? ni1 (fx+ bi 3) (at pd 0) (at pd 1) (at pd 2) (at pd 3) stk (at pd 4))))
+                      ((fx= lk 2)
+                       (ok-let ((po (plan-cm-buf fd sz mh body bsz h (fx+ bi 1) nil lim (at pv 0) (at pv 1) (at pv 2) (at pv 3) (at pv 4))))
+                         (plan-cm-loop fd sz mh loc lim (m/field-children f) 0 nil ni1 (fx+ bi 2) (at po 0) (at po 1) (at po 2) (at po 3) stk1 (at po 4))))
+                      (t (plan-cm-loop fd sz mh loc lim (m/field-children f) 0 nil ni1 (fx+ bi 1) (at pv 0) (at pv 1) (at pv 2) (at pv 3) stk1 (at pv 4)))))))))))))
+
+  ;; Collects compressed-mmap batch plans until cumulative live wave input win reaches <= 32 MiB (threading win
+  ;; into plan-cm-loop so cumulative live wave input is charged against limits-bytes before every pread).
+  (def- collect-cm-wave ((fd i64) (sz i64) (mh i64) (ft m/Footer) (limit i64) (sc m/Schema) (tot (pair i64 i64))
+                          (lim m/Limits) (i i64) (cnt i64) (used i64) (win i64) (umh? bool) (acc (list CMPlan)))
+    -> (r/Result (tuple (list CMPlan) i64 i64 bool) str) (!fs-ro !try)
+    (if (or (fx>= i cnt) (and (not (null acc)) (fx>= win 33554432)))
+      (r/Ok (vec (reverse acc) i used umh?))
+      (ok-let ((loc (locate-fd fd sz ft limit lim i)))
+        (let ((h (diskloc-hdr loc)))
+          (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
+            (r/Err "arrow: record batch node or buffer count does not match the schema")
+            (ok-let ((pl (plan-cm-loop fd sz mh loc lim (m/schema-fields sc) 0 t 0 0 used win 0 nil nil nil)))
+              (let ((cp (car pl)))
+                (collect-cm-wave fd sz mh ft limit sc tot lim (fx+ i 1) cnt (cdr pl)
+                                 (cmplan-in-bytes cp) (or umh? (cmplan-used-mh? cp)) (cons cp acc)))))))))
+
+  ;; Collects all jobs across a wave's CMPlans in linear time.
+  (def- cm-wave-jobs ((ps (list CMPlan)) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
+    (if (null ps) (reverse acc) (cm-wave-jobs (cdr ps) (rev-onto-jobs (cmplan-jobs (car ps)) acc))))
+
+  ;; Builds MmapBatches for one compressed-mmap wave from parallel decompression results rs starting at k.
+  (def- finish-cm-wave ((mh i64) (ps (list CMPlan)) (sc m/Schema) (sel (vec i64)) (tot (pair i64 i64))
+                        (lim m/Limits) (rs (vec (r/Result m/Buf str))) (k i64) (acc (list MmapBatch)))
+    -> (r/Result (list MmapBatch) str)
+    (if (null ps) (r/Ok acc)
+      (let ((cp (car ps)))
+        (ok-let ((pre (buffers-of (cmplan-jobs cp) rs k (map)))
+                 (mb (build-mbatch mh (cmplan-loc cp) sc sel tot (map) lim (car pre))))
+          (finish-cm-wave mh (cdr ps) sc sel tot lim rs (cdr pre) (cons mb acc))))))
+
+  ;; Reads all batches of a compressed non-dictionary IPC file over live mmap handle mh in <= 32 MiB compressed waves:
+  ;; raw (-1) buffers stay zero-copy on mh (zero pread/GC), only genuinely compressed buffers are pread & decompressed.
+  ;; Returns (batches . used-mh?).
+  (def- read-comp-mmap-waves ((fd i64) (sz i64) (mh i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64))
+                              (tot (pair i64 i64)) (lim m/Limits) (i i64) (cnt i64) (used i64) (umh? bool)
+                              (acc (list MmapBatch))) -> (r/Result (pair (list MmapBatch) bool) str) (!fs-ro !try)
+    (if (fx>= i cnt)
+      (r/Ok (cons (reverse acc) umh?))
+      (ok-let ((wv (collect-cm-wave fd sz mh ft limit sc tot lim i cnt used 0 umh? nil)))
+        (let* ((ps (at wv 0)) (ni (at wv 1)) (u1 (at wv 2)) (umh1 (at wv 3))
+               (js (cm-wave-jobs ps nil))
+               (rs (if (null js) (vec) (rd/run-jobs (job-vec js nil)))))
+          (ok-let ((u2 (charge-cm-retained js rs 0 u1 lim))
+                   (acc1 (finish-cm-wave mh ps sc sel tot lim rs 0 acc)))
+            (read-comp-mmap-waves fd sz mh ft limit sc sel tot lim ni cnt u2 umh1 acc1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave-streamed fd-pread OSFile and compressed-file reader
+  ;; ---------------------------------------------------------------------------
+
+  ;; Planned batch inside one fd-pread wave chunk.
+  (struct WaveLoc (src str) (body i64) (size i64) (hdr m/RbHeader) (jobs (list (pair i64 rd/Job))))
+
+  ;; Prepends job list xs onto acc in reverse order.
+  (def- rev-onto-jobs ((xs (list (pair i64 rd/Job))) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
+    (if (null xs) acc (rev-onto-jobs (cdr xs) (cons (car xs) acc))))
+
+  ;; Collects all jobs across a wave's planned batches in linear time.
+  (def- wave-all-jobs ((ps (list WaveLoc)) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
+    (if (null ps) (reverse acc) (wave-all-jobs (cdr ps) (rev-onto-jobs (waveloc-jobs (car ps)) acc))))
+
+  ;; True when any batch in ps is uncompressed (so its backing wave chunk is retained by the returned Table).
+  (def- wave-has-plain? ((ps (list WaveLoc))) -> bool
+    (cond ((null ps) nil)
+          ((fx< (m/rbheader-codec (waveloc-hdr (car ps))) 0) t)
+          (t (wave-has-plain? (cdr ps)))))
+
+  ;; Computes the exclusive end batch index hi (> i) and end byte offset fitting inside cap bytes from base.
+  (def- wave-span ((ft m/Footer) (base i64) (i i64) (cnt i64) (cap i64) (last-hi i64) (last-end i64)) -> (r/Result (pair i64 i64) str)
+    (if (fx>= i cnt)
+      (r/Ok (cons last-hi last-end))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (let ((end (fx+ (fx+ (m/block-offset b) (m/block-meta b)) (m/block-body b))))
+          (if (fx<= (fx- end base) cap)
+            (wave-span ft base (fx+ i 1) cnt cap (fx+ i 1) end)
+            (r/Ok (cons last-hi last-end)))))))
+
+  ;; Parses and plans batches i .. hi-1 located inside chunk starting at file offset base, checking absolute 8-byte
+  ;; file offset alignment on every block (including Wave 2+ first blocks where rel == 0).
+  (def- plan-wave-chunk ((chunk str) (base i64) (ft m/Footer) (sc m/Schema) (sel (vec i64)) (lim m/Limits)
+                         (i i64) (hi i64) (acc (list WaveLoc))) -> (r/Result (list WaveLoc) str)
+    (if (fx>= i hi)
+      (r/Ok (reverse acc))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (let ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)))
+          (cond
+            ((not (block-aligned8? off ml bl)) (r/Err "arrow: unaligned file block"))
+            ((or (fx< off base) (fx< ml 8) (fx< bl 0) (fx> (fx- off base) (len chunk)))
+             (r/Err "arrow: file block out of bounds"))
+            (t (let ((rel (fx- off base)))
+                 (ok-let ((fr (rd/block-frame chunk (m/make-block rel ml bl) (len chunk) lim)))
+                   (match fr
+                     ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
+                     ((rd/Framed msg bo _next)
+                      (if (not (fx= (m/message-kind msg) 3))
+                        (r/Err "arrow: record batch block does not hold a record batch")
+                        (ok-let ((h (m/parse-record-batch (m/message-header msg) lim))
+                                 (js (rd/plan-batch chunk bo (m/message-body msg) h sc sel lim)))
+                          (plan-wave-chunk chunk base ft sc sel lim (fx+ i 1) hi
+                                           (cons (make-waveloc chunk bo (m/message-body msg) h js) acc))))))))))))))
+
+  ;; Loads all batches of one wave structurally using pre-decompressed job results rs from index k on.
+  (def- load-wave-batches ((ps (list WaveLoc)) (sc m/Schema) (sel (vec i64)) (ds rd/Dicts) (lim m/Limits)
+                           (rs (vec (r/Result m/Buf str))) (k i64) (used i64) (acc (list m/Batch)))
+    -> (r/Result (pair (list m/Batch) i64) str)
+    (if (null ps)
+      (r/Ok (cons acc used))
+      (let ((it (car ps)))
+        (ok-let ((pre (buffers-of (waveloc-jobs it) rs k (map)))
+                 (x (rd/load-batch-structural (waveloc-src it) (waveloc-body it) (waveloc-size it)
+                                              (waveloc-hdr it) sc sel ds lim used (car pre))))
+          (load-wave-batches (cdr ps) sc sel ds lim rs (cdr pre) (cdr x) (cons (car x) acc))))))
+
+  ;; Minimum uncompressed data/index buffer bytes required for n rows of ty (or dict index de), or -1 on overflow/invalid type.
+  ;; FixedSizeBinary(0) legitimately requires 0 bytes regardless of n.
+  (def- large-min-data ((ty m/DType) (de (? m/DictEnc)) (n i64)) -> i64
+    (if (not (null de))
+      (let ((w (m/fixed-width (m/dictenc-index de))))
+        (if (or (fx<= w 0) (fx> n (fx/ 1152921504606846975 w))) -1 (fx* n w)))
+      (match ty
+        ((m/TBool) (rd/bitmap-bytes n))
+        ((m/TFixedBinary w)
+         (cond ((fx< w 0) -1)
+               ((fx= w 0) 0)
+               ((fx> n (fx/ 1152921504606846975 w)) -1)
+               (t (fx* n w))))
+        (_ (let ((w (m/fixed-width ty)))
+             (if (or (fx<= w 0) (fx> n (fx/ 1152921504606846975 w))) -1 (fx* n w)))))))
+
+  ;; Minimum uncompressed offsets buffer bytes required for n entries of ty (0 when n == 0), or -1 on overflow.
+  (def- large-min-offs ((ty m/DType) (n i64)) -> i64
+    (if (fx= n 0) 0
+      (let ((ow (match ty ((m/TLargeUtf8) 8) ((m/TLargeBinary) 8) ((m/TLargeList) 8) (_ 4))))
+        (if (fx> n (fx- (fx/ 1152921504606846975 ow) 1)) -1 (fx* (fx+ n 1) ow)))))
+
+  ;; Parses the 8-byte signed LE Arrow compressed-buffer length prefix: -1 for raw uncompressed, -2 if negative or >= 2^60.
+  (def- parse-comp-prefix8 ((p8 str)) -> i64
+    (let ((lo (bytes-u32-at p8 0)) (hi (bytes-u32-at p8 4)))
+      (cond
+        ((and (fx= lo 4294967295) (fx= hi 4294967295)) -1)
+        ((fx>= hi 268435456) -2)
+        (t (fxor (fxshl hi 32) lo)))))
+
+  ;; Validates one Buffer descriptor of an oversized batch BEFORE bulk I/O: bounds, alignment, minimum required byte
+  ;; length (for compressed buffers, preflighting only the 8-byte length prefix via pread-exact before reading any
+  ;; payload), and ReadLimits (both cumulative input + output peak). Returns (vec items used inb outb need-fd-full?).
+  (def- plan-one-buf ((fd i64) (sz i64) (body i64) (h m/RbHeader) (bsz i64) (bi i64) (skip? bool) (min-n i64)
+                      (what str) (codec i64) (lim m/Limits) (used i64) (inb i64) (outb i64) (big? bool)
+                      (items (list (tuple i64 i64 i64 i64))))
+    -> (r/Result (tuple (list (tuple i64 i64 i64 i64)) i64 i64 i64 bool) str) (!fs-ro !try)
+    (if (fx>= bi (m/rbheader-buffer-count h))
+      (r/Err "arrow: missing buffer")
+      (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
+        (cond
+          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (r/Err "arrow: buffer out of bounds"))
+          ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
+          ((fx< min-n 0) (r/Err (cat "arrow: " what " buffer too short")))
+          ((and (not skip?) (fx< codec 0) (fx< n min-n)) (r/Err (cat "arrow: " what " buffer too short")))
+          ((and (not skip?) (fx>= codec 0) (fx> min-n 0) (fx< n 8)) (r/Err "arrow: compressed buffer too short"))
+          ((or skip? (fx= n 0)) (r/Ok (vec items used inb outb big?)))
+          ((fx< codec 0)
+           (if (fx> n 536870888)
+             (r/Err "arrow: uncompressed buffer exceeds 512 MiB Alien string limit (use read-file-mmap)")
+             (ok-let ((u1 (charge-bytes used n lim)))
+               (r/Ok (vec (cons (vec bi off n -1) items) u1 inb outb (or big? (fx> n 268435456)))))))
+          ((fx< n 8) (r/Err "arrow: compressed buffer too short"))
+          ((fx> n 268435456) (r/Err "arrow: buffer exceeds 256 MiB limit"))
+          (t (ok-let ((p8 (pread-exact fd sz (fx+ body off) 8)))
+               (let ((pfx (parse-comp-prefix8 p8)))
+                 (cond
+                   ((fx= pfx -1)
+                    (if (fx< (fx- n 8) min-n)
+                      (r/Err (cat "arrow: " what " buffer too short"))
+                      (ok-let ((_pk (charge-bytes (fx+ used outb) (fx+ inb n) lim)))
+                        (r/Ok (vec (cons (vec bi off n 0) items) used (fx+ inb n) outb big?)))))
+                   ((fx< pfx 0) (r/Err "arrow: invalid compressed buffer length prefix"))
+                   ((or (fx> n 67108864) (fx> pfx 67108864))
+                    (r/Err "arrow: compressed buffer exceeds 64 MiB limit"))
+                   ((fx< pfx min-n) (r/Err (cat "arrow: " what " buffer too short")))
+                   (t (ok-let ((_ou (charge-bytes used (fx+ outb pfx) lim))
+                               (_pk (charge-bytes used (fx+ (fx+ inb n) (fx+ outb pfx)) lim)))
+                        (r/Ok (vec (cons (vec bi off n pfx) items) used (fx+ inb n) (fx+ outb pfx) big?))))))))))))
+
+  ;; True when a TFixedList node's immediate child node exists and has exact length n * k without overflow.
+  (def- large-flist-ok? ((h m/RbHeader) (ty m/DType) (n i64) (ni1 i64)) -> bool
+    (match ty
+      ((m/TFixedList k)
+       (and (fx>= k 0) (fx< ni1 (m/rbheader-node-count h))
+            (or (fx= k 0) (fx<= n (fx/ 1152921504606846975 k)))
+            (fx= (car (m/node-at h ni1)) (fx* n k))))
+      (_ t)))
+
+  ;; Walks ALL schema fields + FieldNodes of an oversized batch in O(1) stack to validate every node, minimum buffer
+  ;; byte length (including 8-byte compressed length prefix preflight), fixed-list child length, buffer bounds and
+  ;; alignment, and ReadLimits BEFORE issuing any bulk fd read.
+  (def- plan-large-loop ((fd i64) (sz i64) (body i64) (h m/RbHeader) (bsz i64) (codec i64) (lim m/Limits)
+                         (fs (vec m/Field)) (i i64) (top? bool) (ni i64) (bi i64) (used i64) (inb i64) (outb i64)
+                         (big? bool) (stk (list (tuple (vec m/Field) i64 bool))) (items (list (tuple i64 i64 i64 i64))))
+    -> (r/Result (tuple (list (tuple i64 i64 i64 i64)) i64 i64 i64 bool) str) (!fs-ro !try)
+    (cond
+      ((fx>= i (len fs))
+       (if (null stk)
+         (r/Ok (vec (reverse items) used inb outb big?))
+         (let ((up (car stk)))
+           (plan-large-loop fd sz body h bsz codec lim (at up 0) (at up 1) (at up 2) ni bi used inb outb big? (cdr stk) items))))
+      ((fx>= ni (m/rbheader-node-count h))
+       (r/Err "arrow: missing field node"))
+      (t
+       (let* ((f (at fs i)) (nd (m/node-at h ni)) (n (car nd)) (nulls (cdr nd))
+              (ni1 (fx+ ni 1)) (i1 (fx+ i 1)) (de (m/field-dict f)) (ty (m/field-type f))
+              (stk1 (if (fx< i1 (len fs)) (cons (vec fs i1 top?) stk) stk)))
+         (cond
+           ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid field node"))
+           ((fx> n (m/limits-rows lim)) (r/Err "arrow: array exceeds the row limit"))
+           ((and top? (not (fx= n (m/rbheader-length h))))
+            (r/Err "arrow: column length differs from the batch length"))
+           ((and (null de) (match ty ((m/TNull) t) (_ nil)))
+            (plan-large-loop fd sz body h bsz codec lim fs i1 top? ni1 bi used inb outb big? stk items))
+           ((and (null de) (not (large-flist-ok? h ty n ni1)))
+            (r/Err "arrow: fixed-size list child length does not match"))
+           (t (let ((min-v (if (fx= nulls 0) 0 (rd/bitmap-bytes n))))
+                (ok-let ((pv (plan-one-buf fd sz body h bsz bi (fx= nulls 0) min-v "validity bitmap" codec lim used inb outb big? items)))
+                  (let ((lk (if (not (null de)) 0 (layout-kind ty))))
+                    (cond
+                      ((fx= lk 0)
+                       (let ((md (large-min-data ty de n))
+                             (dw (if (not (null de)) "dictionary indices" "fixed-width data")))
+                         (ok-let ((pd (plan-one-buf fd sz body h bsz (fx+ bi 1) nil md dw codec lim (at pv 1) (at pv 2) (at pv 3) (at pv 4) (at pv 0))))
+                           (plan-large-loop fd sz body h bsz codec lim fs i1 top? ni1 (fx+ bi 2) (at pd 1) (at pd 2) (at pd 3) (at pd 4) stk (at pd 0)))))
+                      ((fx= lk 1)
+                       (let ((mo (large-min-offs ty n)))
+                         (ok-let ((po (plan-one-buf fd sz body h bsz (fx+ bi 1) nil mo "variable-width offsets" codec lim (at pv 1) (at pv 2) (at pv 3) (at pv 4) (at pv 0)))
+                                  (pd (plan-one-buf fd sz body h bsz (fx+ bi 2) nil 0 "data" codec lim (at po 1) (at po 2) (at po 3) (at po 4) (at po 0))))
+                           (plan-large-loop fd sz body h bsz codec lim fs i1 top? ni1 (fx+ bi 3) (at pd 1) (at pd 2) (at pd 3) (at pd 4) stk (at pd 0)))))
+                      ((fx= lk 2)
+                       (let ((mo (large-min-offs ty n)))
+                         (ok-let ((po (plan-one-buf fd sz body h bsz (fx+ bi 1) nil mo "list offsets" codec lim (at pv 1) (at pv 2) (at pv 3) (at pv 4) (at pv 0))))
+                           (plan-large-loop fd sz body h bsz codec lim (m/field-children f) 0 nil ni1 (fx+ bi 2) (at po 1) (at po 2) (at po 3) (at po 4) stk1 (at po 0)))))
+                      (t (plan-large-loop fd sz body h bsz codec lim (m/field-children f) 0 nil ni1 (fx+ bi 1) (at pv 1) (at pv 2) (at pv 3) (at pv 4) stk1 (at pv 0)))))))))))))
+
+  ;; Slices only the planned plain buffers out of whole-file snapshot full so other batches in full are not retained.
+  (def- slice-planned-from-str ((full str) (body i64) (items (list (tuple i64 i64 i64 i64))) (pmap (map i64 m/Buf)))
+    -> (map i64 m/Buf)
+    (if (null items)
+      pmap
+      (let* ((it (car items)) (bi (at it 0)) (off (at it 1)) (n (at it 2))
+             (s (sub full (fx+ body off) (fx+ (fx+ body off) n))))
+        (slice-planned-from-str full body (cdr items) (put pmap bi (m/make-buf s 0 n))))))
+
+  ;; Reads only the planned buffers (bi, off, n, exp-cost) from already-open fd into pmap (plain) or decompression jobs
+  ;; (compressed, verifying the preflighted length prefix did not change under concurrent file mutation).
+  (def- pread-planned-loop ((fd i64) (sz i64) (body i64) (codec i64) (items (list (tuple i64 i64 i64 i64)))
+                            (pmap (map i64 m/Buf)) (jobs (list (pair i64 rd/Job))))
+    -> (r/Result (pair (map i64 m/Buf) (list (pair i64 rd/Job))) str) (!fs-ro !try)
+    (if (null items)
+      (r/Ok (cons pmap (reverse jobs)))
+      (let* ((it (car items)) (bi (at it 0)) (off (at it 1)) (n (at it 2)) (exp (at it 3)))
+        (ok-let ((s (pread-exact-any fd sz (fx+ body off) n)))
+          (if (fx< codec 0)
+            (pread-planned-loop fd sz body codec (cdr items) (put pmap bi (m/make-buf s 0 n)) jobs)
+            (let ((job (rd/make-job s 0 n codec)))
+              (if (not (fx= (rd/job-cost job) exp))
+                (r/Err "arrow: compressed buffer changed during read")
+                (pread-planned-loop fd sz body codec (cdr items) pmap (cons (cons bi job) jobs)))))))))
+
+  ;; Reads a single oversized batch (> 64 MiB total) directly from already-open fd after full schema-totals,
+  ;; FieldNode, minimum buffer length (including compressed 8-byte length prefix preflight), buffer descriptor, and
+  ;; ReadLimits preflight. For compressed batches, charges any zero-copy retained raw (-1) / raw-block backing strings
+  ;; via charge-cm-retained so subsequent batches cannot exceed limits-bytes.
+  (def- read-single-large-batch ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64))
+                                 (ds rd/Dicts) (lim m/Limits) (i i64) (used i64))
+    -> (r/Result (pair m/Batch i64) str) (!fs-ro !try)
+    (ok-let ((loc (locate-fd fd sz ft limit lim i)))
+      (let* ((h (diskloc-hdr loc)) (tot (rd/schema-totals sc)) (body (diskloc-body loc)) (bsz (diskloc-size loc))
+             (codec (m/rbheader-codec h)))
+        (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
+          (r/Err "arrow: record batch node or buffer count does not match the schema")
+          (ok-let ((lp (plan-large-loop fd sz body h bsz codec lim (m/schema-fields sc) 0 t 0 0 used 0 0 nil nil nil)))
+            (if (and (fx< codec 0) (at lp 4))
+              (let* ((u-out (at lp 1))
+                     (keep-full? (fx<= (fx- sz (fx- u-out used)) 1048576)))
+                (ok-let ((u-pk (if keep-full? (charge-bytes used sz lim) (charge-bytes u-out sz lim)))
+                         (full (pread-fd-whole fd sz)))
+                  (if keep-full?
+                    (rd/load-batch-structural full body bsz h sc sel ds lim u-pk (map))
+                    (let ((pmap (slice-planned-from-str full body (at lp 0) (map))))
+                      (rd/load-batch-structural "" 0 bsz h sc sel ds lim u-out pmap)))))
+              (ok-let ((bufs (pread-planned-loop fd sz body codec (at lp 0) (map) nil)))
+                (if (fx< codec 0)
+                  (rd/load-batch-structural "" 0 bsz h sc sel ds lim (at lp 1) (car bufs))
+                  (ok-let ((x (run-planned (cdr bufs) used lim))
+                           (u-ret (charge-cm-retained (cdr bufs) (car x) 0 (cdr x) lim))
+                           (pre (buffers-of (cdr bufs) (car x) 0 (map))))
+                    (rd/load-batch-structural "" 0 bsz h sc sel ds lim u-ret (car pre)))))))))))
+
+  ;; Streams batches i .. cnt-1 from already-open fd in exact contiguous <= wave-cap waves (zero over-read padding,
+  ;; charging ReadLimits before every allocation and charging any compressed wave whose output borrows chunk zero-copy).
+  (def- read-waves-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64)) (ds rd/Dicts)
+                       (lim m/Limits) (i i64) (cnt i64) (used i64) (wave-cap i64) (full? bool) (acc (list m/Batch)))
+    -> (r/Result a/Table str) (!fs-ro !try)
+    (if (fx>= i cnt)
+      (let ((bs (reverse acc)))
+        (if full?
+          (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (a/make-table sc bs (m/footer-meta ft))))
+          (r/Ok (a/make-table sc bs (m/footer-meta ft)))))
+      (ok-let ((b0 (m/block-at (m/footer-batches ft) i)))
+        (let* ((base (m/block-offset b0)) (ml (m/block-meta b0)) (bl (m/block-body b0))
+               (b0-len (fx+ ml bl)))
+          (cond
+            ((not (block-aligned8? base ml bl)) (r/Err "arrow: unaligned file block"))
+            ((or (fx< base 0) (fx< ml 8) (fx< bl 0) (fx> base limit) (fx> b0-len (fx- limit base)))
+             (r/Err "arrow: file block out of bounds"))
+            ((fx> b0-len 67108864)
+             (ok-let ((x (read-single-large-batch fd sz ft limit sc sel ds lim i used)))
+               (read-waves-fd fd sz ft limit sc sel ds lim (fx+ i 1) cnt (cdr x) wave-cap full? (cons (car x) acc))))
+            (t (ok-let ((sp (wave-span ft base i cnt wave-cap i base)))
+                 (let* ((hi0 (car sp)) (end0 (cdr sp))
+                        (hi (if (fx> hi0 i) hi0 (fx+ i 1)))
+                        (span (if (fx> hi0 i) (fx- end0 base) b0-len)))
+                   (ok-let ((u-span (charge-bytes used span lim))
+                            (chunk (pread-exact fd sz base span))
+                            (ps (plan-wave-chunk chunk base ft sc sel lim i hi nil))
+                            (js (r/Ok (wave-all-jobs ps nil)))
+                            (has-plain? (r/Ok (wave-has-plain? ps)))
+                            (u-base (r/Ok (if has-plain? u-span used)))
+                            (decd (if (null js) (r/Ok (cons (vec) u-base)) (run-planned js u-base lim)))
+                            (u-ret (if has-plain? (r/Ok (cdr decd)) (charge-retained-src js (car decd) chunk span (cdr decd) lim)))
+                            (wres (load-wave-batches ps sc sel ds lim (car decd) 0 u-ret acc)))
+                     (read-waves-fd fd sz ft limit sc sel ds lim hi cnt (cdr wres) wave-cap full? (car wres)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public file entry points
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans blocks i..cnt-1 to check whether they form a strictly contiguous sequence (> 64 MiB total, each block
+  ;; <= 16 MiB, individually 8-byte aligned, within limit). Returns (end-last . exact-seam-bytes), or (-1 . 0).
+  (def- contig-plain-plan ((ft m/Footer) (i i64) (cnt i64) (base0 i64) (expect i64) (limit i64) (seam i64))
+    -> (r/Result (pair i64 i64) str)
+    (if (fx>= i cnt)
+      (r/Ok (if (fx> (fx- expect base0) 67108864) (cons expect seam) (cons -1 0)))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (let* ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)) (blen (fx+ ml bl)))
+          (cond
+            ((not (block-aligned8? off ml bl)) (r/Err "arrow: unaligned file block"))
+            ((or (fx< off 0) (fx< ml 8) (fx< bl 0) (fx> off limit) (fx> blen (fx- limit off)))
+             (r/Err "arrow: file block out of bounds"))
+            ((or (not (fx= off expect)) (fx> blen 16777216)) (r/Ok (cons -1 0)))
+            (t (let* ((end (fx+ off blen))
+                      (k0 (fxshr (fx- off base0) 26))
+                      (k1 (fxshr (fx- (fx- end 1) base0) 26))
+                      (seam1 (if (fx= k0 k1) seam (fx+ seam blen))))
+                 (contig-plain-plan ft (fx+ i 1) cnt base0 end limit seam1))))))))
+
+  ;; Reads [off .. end) from already-open fd in exact non-overlapping <= 64 MiB chunks (zero over-read / double-read).
+  ;; Chunk 0 is exactly 64 MiB (totb > 64 MiB) so the runtime nursery sizes cleanly to 128 MiB without old-gen copies.
+  (def- pread-contig-chunks ((fd i64) (sz i64) (off i64) (end i64) (acc (list str))) -> (r/Result (vec str) str) (!fs-ro !try)
+    (if (fx>= off end)
+      (r/Ok (apply vec (reverse acc)))
+      (let* ((rem (fx- end off)) (take (if (fx> rem 67108864) 67108864 rem)))
+        (ok-let ((c (pread-exact fd sz off take)))
+          (pread-contig-chunks fd sz (fx+ off take) end (cons c acc))))))
+
+  ;; Decodes batches i..cnt-1 from non-overlapping 64 MiB chunks (zero-copy for non-seam batches, stitching only the
+  ;; single <= 16 MiB batch that crosses a 64 MiB chunk boundary).
+  (def- decode-contig-batches ((chunks (vec str)) (base0 i64) (ft m/Footer) (sc m/Schema) (sel (vec i64))
+                               (ds rd/Dicts) (lim m/Limits) (i i64) (cnt i64) (used i64) (acc (list m/Batch)))
+    -> (r/Result (list m/Batch) str)
+    (if (fx>= i cnt)
+      (r/Ok (reverse acc))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (let* ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)) (blen (fx+ ml bl))
+               (rel (fx- off base0)) (k (fxshr rel 26)) (ink (fxand rel 67108863))
+               (ck (at chunks k)) (remk (fx- (len ck) ink))
+               (src (if (fx<= blen remk) ck (cat (sub ck ink (len ck)) (sub (at chunks (fx+ k 1)) 0 (fx- blen remk)))))
+               (soff (if (fx<= blen remk) ink 0)))
+          (ok-let ((fr (rd/block-frame src (m/make-block soff ml bl) (len src) lim)))
+            (match fr
+              ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
+              ((rd/Framed msg bo _next)
+               (if (not (fx= (m/message-kind msg) 3))
+                 (r/Err "arrow: record batch block does not hold a record batch")
+                 (ok-let ((h (m/parse-record-batch (m/message-header msg) lim))
+                          (js (rd/plan-batch src bo (m/message-body msg) h sc sel lim))
+                          (decd (if (null js) (r/Ok (cons (vec) used)) (run-planned js used lim)))
+                          (pre (if (null js) (r/Ok (cons (map) 0)) (buffers-of js (car decd) 0 (map))))
+                          (x (rd/load-batch-structural src bo (m/message-body msg) h sc sel ds lim (cdr decd) (car pre))))
+                   (decode-contig-batches chunks base0 ft sc sel ds lim (fx+ i 1) cnt (cdr x) (cons (car x) acc)))))))))))
+
+  ;; Fast path for contiguous > 64 MiB plain files with <= 16 MiB batches: reads exact total-span in disjoint 64 MiB
+  ;; chunks (zero over-read/double-read, upfront exact ReadLimits charge, nursery-sized to avoid old-gen copies).
+  (def- try-read-contig-plain ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64))
+                               (ds rd/Dicts) (lim m/Limits) (cnt i64) (used i64) (full? bool))
+    -> (r/Result (? a/Table) str) (!fs-ro !try)
+    (ok-let ((b0 (m/block-at (m/footer-batches ft) 0))
+             (pl (contig-plain-plan ft 0 cnt (m/block-offset b0) (m/block-offset b0) limit 0)))
+      (let ((base0 (m/block-offset b0)) (end-last (car pl)) (seam (cdr pl)))
+        (if (fx< end-last 0)
+          (r/Ok nil)
+          (let ((need (fx+ (fx- end-last base0) seam)))
+            (match (charge-bytes used need lim)
+              ((r/Err _e) (r/Ok nil))
+              ((r/Ok u-all)
+               (ok-let ((chunks (pread-contig-chunks fd sz base0 end-last nil))
+                        (bs (decode-contig-batches chunks base0 ft sc sel ds lim 0 cnt u-all nil)))
+                 (if full?
+                   (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (a/make-table sc bs (m/footer-meta ft))))
+                   (r/Ok (a/make-table sc bs (m/footer-meta ft))))))))))))
+
+  ;; Reads footer, dictionaries, and all batches from an already-open fd (caller closes fd).
+  (def- read-file-os-open ((fd i64) (sz i64) (lim m/Limits) (full? bool)) -> (r/Result a/Table str) (!fs-ro !try)
+    (ok-let ((fp (read-footer-fd fd sz lim)))
+      (let* ((ft (car fp)) (limit (cdr fp)) (sc (m/footer-schema ft))
+             (cnt (m/block-count (m/footer-batches ft)))
+             (sel (all-indices (len (m/schema-fields sc)) nil))
+             (dfields (rd/dict-fields (m/schema-fields sc) 0 (map))))
+        (ok-let ((dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 dfields)))
+          (if (fx= cnt 0)
+            (r/Ok (a/make-table sc nil (m/footer-meta ft)))
+            (ok-let ((loc0 (locate-fd fd sz ft limit lim 0)))
+              (if (fx< (m/rbheader-codec (diskloc-hdr loc0)) 0)
+                (ok-let ((fast (try-read-contig-plain fd sz ft limit sc sel (car dx) lim cnt (cdr dx) full?)))
+                  (if (not (null fast))
+                    (r/Ok fast)
+                    (read-waves-fd fd sz ft limit sc sel (car dx) lim 0 cnt (cdr dx) 67108864 full? nil)))
+                (read-waves-fd fd sz ft limit sc sel (car dx) lim 0 cnt (cdr dx) 50331648 full? nil))))))))
+
+  ;; Reads an Arrow IPC File from path via OS fd-pread with explicit limits (always closes fd on error or exception).
+  (def- read-file-os-core ((path str) (lim m/Limits) (full? bool)) -> (r/Result a/Table str) (!fs-ro !fs !try)
+    (if (not (limits-ok? lim))
+      (r/Err "arrow: invalid limits")
+      (ok-let ((fs-pair (open-reg path)))
+        (let* ((fd (car fs-pair)) (sz (cdr fs-pair))
+               (tr (xa-try (lambda () (read-file-os-open fd sz lim full?)))))
+          (fd-close fd)
+          (if (not (eq (at tr 0) 'ok))
+            (r/Err "arrow: I/O error while reading file")
+            (at tr 1))))))
+
+  ;; Reads an Arrow IPC File via OS fd-pread under explicit limits with full validation.
+  (def read-file-os-limited ((path str) (lim m/Limits)) -> (r/Result a/Table str) (!fs-ro !fs !try)
+    (read-file-os-core path lim t))
+
+  ;; Reads an Arrow IPC File via OS fd-pread under default limits with full validation.
+  (def read-file-os ((path str)) -> (r/Result a/Table str) (!fs-ro !fs !try)
+    (read-file-os-core path (m/default-limits) t))
+
+  ;; Reads an Arrow IPC File via OS fd-pread under explicit limits with O(1) structural validation.
+  (def read-file-os-structural-limited ((path str) (lim m/Limits)) -> (r/Result a/Table str) (!fs-ro !fs !try)
+    (read-file-os-core path lim nil))
+
+  ;; Reads an Arrow IPC File via OS fd-pread under default limits with O(1) structural validation.
+  (def read-file-os-structural ((path str)) -> (r/Result a/Table str) (!fs-ro !fs !try)
+    (read-file-os-core path (m/default-limits) nil))
+
+  ;; Helper for read-file-mmap-limited once fd is open (always closes fd and unmaps mh on error).
+  (def- read-file-mmap-open ((fd i64) (sz i64) (lim m/Limits)) -> (r/Result MmapTable str) (!fs-ro !fs !try)
+    (ok-let ((fp (read-footer-fd fd sz lim)))
+      (let* ((ft (car fp)) (limit (cdr fp)) (sc (m/footer-schema ft))
+             (cnt (m/block-count (m/footer-batches ft)))
+             (ndicts (m/block-count (m/footer-dicts ft)))
+             (sel (all-indices (len (m/schema-fields sc)) nil)))
+        (if (fx= cnt 0)
+          (ok-let ((_dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 (rd/dict-fields (m/schema-fields sc) 0 (map)))))
+            (r/Ok (make-mmaptable sc nil (m/footer-meta ft) 0)))
+          (ok-let ((lp (locate-plain-fd fd sz ft limit lim 0 cnt nil)))
+            (let ((locs (car lp)) (comp? (cdr lp)))
+              (if (fx> ndicts 0)
+                ;; Dictionary-encoded files load via pooled wave fd-pread into memory-backed MmapTable (handle == 0).
+                (let ((dfields (rd/dict-fields (m/schema-fields sc) 0 (map))))
+                  (ok-let ((dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 dfields))
+                           (tb (read-waves-fd fd sz ft limit sc sel (car dx) lim 0 cnt (cdr dx)
+                                              (if comp? 50331648 67108864) nil nil)))
+                    (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0))))
+                ;; Non-dictionary file (plain or compressed): map zero-copy with fd-mmap-ro!
+                (let ((mh (fd-mmap-ro fd sz 0)))
+                  (if (fx<= mh 0)
+                    (ok-let ((tb (read-waves-fd fd sz ft limit sc sel (rd/empty-dicts) lim 0 cnt 0
+                                                (if comp? 50331648 67108864) nil nil)))
+                      (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0)))
+                    (if comp?
+                      ;; Compressed non-dictionary file: raw (-1) buffers stay zero-copy on mh; only genuinely
+                      ;; compressed buffers (prefix >= 0) are pread and decompressed in <= 32 MiB parallel waves.
+                      (let ((bt (xa-try (lambda ()
+                                          (read-comp-mmap-waves fd sz mh ft limit sc sel (rd/schema-totals sc) lim 0 cnt 0 nil nil)))))
+                        (if (not (eq (at bt 0) 'ok))
+                          (progn (fd-munmap mh) (r/Err "arrow: I/O error while reading compressed file"))
+                          (match (at bt 1)
+                            ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
+                            ((r/Ok pr)
+                             (if (cdr pr)
+                               (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) mh))
+                               (progn (fd-munmap mh) (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) 0))))))))
+                      ;; Plain uncompressed file without dictionaries: pure zero-copy fd-mmap-ro.
+                      (let ((bt (xa-try (lambda ()
+                                          (build-all-mbatches mh locs sc sel (rd/schema-totals sc) (map) lim nil)))))
+                        (if (not (eq (at bt 0) 'ok))
+                          (progn (fd-munmap mh) (r/Err "arrow: I/O error while mapping file"))
+                          (match (at bt 1)
+                            ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
+                            ((r/Ok bs) (r/Ok (make-mmaptable sc bs (m/footer-meta ft) mh))))))))))))))))
+
+  ;; Reads an Arrow IPC File via zero-copy fd-mmap-ro for non-dictionary files (O(1) structural validation, zero
+  ;; data pages faulted for uncompressed and raw (-1) buffers, selective <= 32 MiB parallel wave decompression for
+  ;; genuinely compressed buffers) or wave-streamed fd-pread into memory-backed MmapTable (handle == 0) for
+  ;; dictionary-encoded files. Requires an immutable, stable backing file (use read-file-os for mutable or
+  ;; untrusted files); call mmap-table-close when done.
+  (def read-file-mmap-limited ((path str) (lim m/Limits)) -> (r/Result MmapTable str) (!fs-ro !fs !try)
+    (if (not (limits-ok? lim))
+      (r/Err "arrow: invalid limits")
+      (ok-let ((fs-pair (open-reg path)))
+        (let* ((fd (car fs-pair)) (sz (cdr fs-pair))
+               (tr (xa-try (lambda () (read-file-mmap-open fd sz lim)))))
+          (fd-close fd)
+          (if (not (eq (at tr 0) 'ok)) (r/Err "arrow: I/O error while reading file") (at tr 1))))))
+
+  ;; Reads an Arrow IPC File via zero-copy fd-mmap-ro under default limits (requires immutable backing file; call
+  ;; mmap-table-close when done).
+  (def read-file-mmap ((path str)) -> (r/Result MmapTable str) (!fs-ro !fs !try)
+    (read-file-mmap-limited path (m/default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounds-checked zero-copy accessors and materialization over MmapTable
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when [rel, rel + n) inside MmapBuf b is valid and backed by a live mapping or in-bounds str (any size).
+  (def- mbuf-live-range? ((b MmapBuf) (rel i64) (n i64)) -> bool !fs-ro
+    (let ((o (mmapbuf-off b)) (bl (mmapbuf-len b)) (h (mmapbuf-handle b)))
+      (and (fx>= o 0) (fx>= bl 0) (fx>= rel 0) (fx>= n 0) (fx<= rel bl) (fx<= n (fx- bl rel))
+           (if (fx> h 0)
+             (let ((ml (fd-mmap-len h)))
+               (and (fx> ml 0) (fx<= o ml) (fx<= bl (fx- ml o))))
+             (let ((sl (len (mmapbuf-mem b))))
+               (and (fx<= o sl) (fx<= bl (fx- sl o))))))))
+
+  ;; True when [rel, rel + n) is live and <= 64 MiB (safe for single-call fd-mmap-read-u8).
+  (def- mbuf-range-ok? ((b MmapBuf) (rel i64) (n i64)) -> bool !fs-ro
+    (and (fx<= n 67108864) (mbuf-live-range? b rel n)))
+
+  ;; Reads a single byte from MmapBuf b at relative offset idx (-1 if out of range or mapping closed).
+  (def- mbuf-u8-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
+    (if (not (mbuf-range-ok? b idx 1))
+      -1
+      (let ((h (mmapbuf-handle b)))
+        (if (fx> h 0)
+          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 1)))
+            (if (fx= (u8-vec-len u) 1) (u8-vec-ref u 0) -1))
+          (byte (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
+
+  ;; Reads a 4-byte little-endian unsigned int from MmapBuf b at relative offset idx (-1 if out of range or closed).
+  (def- mbuf-u32-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
+    (if (not (mbuf-range-ok? b idx 4))
+      -1
+      (let ((h (mmapbuf-handle b)))
+        (if (fx> h 0)
+          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 4)))
+            (if (fx= (u8-vec-len u) 4) (u8-vec-u32-at u 0) -1))
+          (bytes-u32-at (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
+
+  ;; Reads a nonnegative 60-bit little-endian offset from MmapBuf b at relative offset idx (-1 on error/overflow/closed).
+  (def- mbuf-u60-at ((b MmapBuf) (idx i64)) -> i64 !fs-ro
+    (if (not (mbuf-range-ok? b idx 8))
+      -1
+      (let ((h (mmapbuf-handle b)))
+        (if (fx> h 0)
+          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) idx) 8)))
+            (if (not (fx= (u8-vec-len u) 8)) -1
+              (let ((hi (u8-vec-u32-at u 4)))
+                (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (u8-vec-u32-at u 0))))))
+          (m/u60-at (mmapbuf-mem b) (fx+ (mmapbuf-off b) idx))))))
+
+  ;; Materializes an MmapBuf into an immutable m/Buf (returns Err if closed, forged, or > 64 MiB).
+  (def- mbuf->buf ((b MmapBuf)) -> (r/Result m/Buf str) !fs-ro
+    (let ((h (mmapbuf-handle b)) (n (mmapbuf-len b)))
+      (cond
+        ((fx= n 0) (r/Ok (m/empty-buf)))
+        ((not (mbuf-range-ok? b 0 n)) (r/Err "arrow: mmap buffer closed, forged, or exceeds 64 MiB"))
+        ((fx> h 0)
+         (let ((u (fd-mmap-read-u8 h (mmapbuf-off b) n)))
+           (r/Ok (m/make-buf (bytes-from-tvec u 0 (u8-vec-len u)) 0 (u8-vec-len u)))))
+        (t (r/Ok (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) n))))))
+
+  ;; True when entry i of an MmapArray is in range and not null.
+  (def mmap-valid? ((a MmapArray) (i i64)) -> bool !fs-ro
+    (and (fx>= i 0) (fx< i (mmaparray-length a))
+         (if (and (null (mmaparray-dict a)) (match (mmaparray-type a) ((m/TNull) t) (_ nil)))
+           nil
+           (or (fx= (mmaparray-nulls a) 0)
+               (let ((bv (mbuf-u8-at (mmaparray-validity a) (fxshr i 3))))
+                 (and (fx>= bv 0) (fx= (fxand (fxshr bv (fxand i 7)) 1) 1)))))))
+
+  ;; Exact integer value of entry i of an integer/temporal MmapArray (0 when null, closed, dictionary-encoded, or other type).
+  (def mmap-int-at ((a MmapArray) (i i64)) -> int !fs-ro
+    (let* ((ty (mmaparray-type a)) (w (m/fixed-width ty)) (b (mmaparray-b1 a))
+           (signed (match ty ((m/TInt _b s) s) (_ t))))
+      (if (or (not (mmap-valid? a i)) (not (null (mmaparray-dict a)))
+              (not (or (fx= w 1) (fx= w 2) (fx= w 4) (fx= w 8)))
+              (fx< (mmapbuf-len b) w) (fx> i (fx/ (fx- (mmapbuf-len b) w) w))
+              (not (mbuf-range-ok? b (fx* i w) w))
+              (match ty ((m/TFloat _p) t) ((m/TFixedBinary _w) t) ((m/TDecimal _p _s _b) t) (_ nil)))
+        0
+        (let ((h (mmapbuf-handle b)) (p (fx* i w)))
+          (if (fx> h 0)
+            (let ((off (fx+ (mmapbuf-off b) p)))
+              (if (fx= w 8)
+                (let ((x (fd-mmap-read-i64 h off)))
+                  (if (or signed (>= x 0)) x (+ x 18446744073709551616)))
+                (let* ((u (fd-mmap-read-u8 h off w))
+                       (x (case w ((1) (u8-vec-ref u 0)) ((2) (u8-vec-u16-at u 0)) (else (u8-vec-u32-at u 0)))))
+                  (case w
+                    ((1) (if (and signed (fx>= x 128)) (fx- x 256) x))
+                    ((2) (if (and signed (fx>= x 32768)) (fx- x 65536) x))
+                    (else (if (and signed (fx>= x 2147483648)) (fx- x 4294967296) x))))))
+            (let ((s (mmapbuf-mem b)) (off (fx+ (mmapbuf-off b) p)))
+              (case w
+                ((1) (let ((x (byte s off))) (if (and signed (fx>= x 128)) (fx- x 256) x)))
+                ((2) (let ((x (bytes-u16-at s off))) (if (and signed (fx>= x 32768)) (fx- x 65536) x)))
+                ((4) (let ((x (bytes-u32-at s off))) (if (and signed (fx>= x 2147483648)) (fx- x 4294967296) x)))
+                (else (if signed (bytes-i64-at s off) (bytes-u64-at s off))))))))))
+
+  ;; Entry i of a float MmapArray as f64 (0.0 when null, closed, dictionary-encoded, or other type).
+  (def mmap-float-at ((a MmapArray) (i i64)) -> f64 !fs-ro
+    (let* ((ty (mmaparray-type a)) (w (m/fixed-width ty)) (b (mmaparray-b1 a)))
+      (if (not (and (mmap-valid? a i) (null (mmaparray-dict a)) (match ty ((m/TFloat _p) t) (_ nil))
+                    (or (fx= w 2) (fx= w 4) (fx= w 8)) (fx>= (mmapbuf-len b) w)
+                    (fx<= i (fx/ (fx- (mmapbuf-len b) w) w)) (mbuf-range-ok? b (fx* i w) w)))
+        0.0
+        (let ((h (mmapbuf-handle b)) (off (fx+ (mmapbuf-off b) (fx* i w))))
+          (if (fx> h 0)
+            (case w
+              ((2) (f16-bits->f32 (u8-vec-u16-at (fd-mmap-read-u8 h off 2) 0)))
+              ((4) (f32-vec-ref (fd-mmap-read-f32-vec h off 1) 0))
+              (else (f64-vec-ref (fd-mmap-read-f64-vec h off 1) 0)))
+            (let ((s (mmapbuf-mem b)))
+              (case w
+                ((2) (f16-bits->f32 (bytes-u16-at s off)))
+                ((4) (bytes-f32-at s off))
+                (else (bytes-f64-at s off)))))))))
+
+  ;; Entry i of a utf8, binary, or fixed-size binary MmapArray as str ("" when null, closed, dictionary-encoded, or OOB).
+  (def mmap-bytes-at ((a MmapArray) (i i64)) -> str !fs-ro
+    (if (or (not (mmap-valid? a i)) (not (null (mmaparray-dict a)))) ""
+      (match (mmaparray-type a)
+        ((m/TFixedBinary fw)
+         (let ((b1 (mmaparray-b1 a)))
+           (if (or (fx<= fw 0) (fx< (mmapbuf-len b1) fw) (fx> i (fx/ (fx- (mmapbuf-len b1) fw) fw))) ""
+             (mbuf-slice-str b1 (fx* i fw) fw))))
+        ((m/TUtf8) (mbuf-var-str (mmaparray-b1 a) (mmaparray-b2 a) i 4))
+        ((m/TBinary) (mbuf-var-str (mmaparray-b1 a) (mmaparray-b2 a) i 4))
+        ((m/TLargeUtf8) (mbuf-var-str (mmaparray-b1 a) (mmaparray-b2 a) i 8))
+        ((m/TLargeBinary) (mbuf-var-str (mmaparray-b1 a) (mmaparray-b2 a) i 8))
+        (_ ""))))
+
+  ;; Reads [off, off + n) of MmapBuf b as a str ("" if closed or out of bounds).
+  (def- mbuf-slice-str ((b MmapBuf) (off i64) (n i64)) -> str !fs-ro
+    (if (or (fx<= n 0) (not (mbuf-range-ok? b off n))) ""
+      (let ((h (mmapbuf-handle b)))
+        (if (fx> h 0)
+          (let ((u (fd-mmap-read-u8 h (fx+ (mmapbuf-off b) off) n)))
+            (bytes-from-tvec u 0 (u8-vec-len u)))
+          (sub (mmapbuf-mem b) (fx+ (mmapbuf-off b) off) (fx+ (fx+ (mmapbuf-off b) off) n))))))
+
+  ;; Reads variable-width entry i from offsets MmapBuf o and data MmapBuf d with explicit index, overflow, and bounds guards.
+  (def- mbuf-var-str ((o MmapBuf) (d MmapBuf) (i i64) (w i64)) -> str !fs-ro
+    (if (or (fx< i 0) (fx< (mmapbuf-len o) (fxshl w 1)) (fx> i (fx- (fx/ (mmapbuf-len o) w) 2))) ""
+      (let* ((a0 (if (fx= w 4) (let ((u (mbuf-u32-at o (fxshl i 2)))) (if (fx>= u 2147483648) -1 u)) (mbuf-u60-at o (fxshl i 3))))
+             (a1 (if (fx= w 4) (let ((u (mbuf-u32-at o (fxshl (fx+ i 1) 2)))) (if (fx>= u 2147483648) -1 u)) (mbuf-u60-at o (fxshl (fx+ i 1) 3)))))
+        (if (and (fx>= a0 0) (fx>= a1 a0) (fx<= a1 (mmapbuf-len d)))
+          (mbuf-slice-str d a0 (fx- a1 a0))
+          ""))))
+
+  ;; Bulk-reads a dense int64 MmapArray directly into an i64-vec via fd-mmap-read-i64-vec (empty on mismatch/closed).
+  (def mmap-i64-column ((a MmapArray)) -> i64-vec !fs-ro
+    (let ((n (mmaparray-length a)) (b (mmaparray-b1 a)))
+      (if (and (fx> n 0) (fx<= n 8388608) (fx= (mmaparray-nulls a) 0) (null (mmaparray-dict a))
+               (match (mmaparray-type a) ((m/TInt 64 t) t) (_ nil)) (mbuf-range-ok? b 0 (fxshl n 3)))
+        (if (fx> (mmapbuf-handle b) 0)
+          (fd-mmap-read-i64-vec (mmapbuf-handle b) (mmapbuf-off b) n)
+          (bytes-to-i64-vec (mmapbuf-mem b) (mmapbuf-off b) n))
+        (i64-vec-make 0 0))))
+
+  ;; Bulk-reads a dense float64 MmapArray directly into an f64-vec via fd-mmap-read-f64-vec (empty on mismatch/closed).
+  (def mmap-f64-column ((a MmapArray)) -> f64-vec !fs-ro
+    (let ((n (mmaparray-length a)) (b (mmaparray-b1 a)))
+      (if (and (fx> n 0) (fx<= n 8388608) (fx= (mmaparray-nulls a) 0) (null (mmaparray-dict a))
+               (match (mmaparray-type a) ((m/TFloat 2) t) (_ nil)) (mbuf-range-ok? b 0 (fxshl n 3)))
+        (if (fx> (mmapbuf-handle b) 0)
+          (fd-mmap-read-f64-vec (mmapbuf-handle b) (mmapbuf-off b) n)
+          (bytes-to-f64-vec (mmapbuf-mem b) (mmapbuf-off b) n))
+        (f64-vec-make 0 0.0))))
+
+  ;; Bulk-reads a dense int32 MmapArray directly into an i32-vec via fd-mmap-read-i32-vec (empty on mismatch/closed).
+  (def mmap-i32-column ((a MmapArray)) -> i32-vec !fs-ro
+    (let ((n (mmaparray-length a)) (b (mmaparray-b1 a)))
+      (if (and (fx> n 0) (fx<= n 16777216) (fx= (mmaparray-nulls a) 0) (null (mmaparray-dict a))
+               (match (mmaparray-type a) ((m/TInt 32 t) t) (_ nil)) (mbuf-range-ok? b 0 (fxshl n 2)))
+        (if (fx> (mmapbuf-handle b) 0)
+          (fd-mmap-read-i32-vec (mmapbuf-handle b) (mmapbuf-off b) n)
+          (bytes-to-i32-vec (mmapbuf-mem b) (mmapbuf-off b) n))
+        (i32-vec-make 0 0))))
+
+  ;; Bulk-reads a dense float32 MmapArray directly into an f32-vec via fd-mmap-read-f32-vec (empty on mismatch/closed).
+  (def mmap-f32-column ((a MmapArray)) -> f32-vec !fs-ro
+    (let ((n (mmaparray-length a)) (b (mmaparray-b1 a)))
+      (if (and (fx> n 0) (fx<= n 16777216) (fx= (mmaparray-nulls a) 0) (null (mmaparray-dict a))
+               (match (mmaparray-type a) ((m/TFloat 1) t) (_ nil)) (mbuf-range-ok? b 0 (fxshl n 2)))
+        (if (fx> (mmapbuf-handle b) 0)
+          (fd-mmap-read-f32-vec (mmapbuf-handle b) (mmapbuf-off b) n)
+          (bytes-to-f32-vec (mmapbuf-mem b) (mmapbuf-off b) n))
+        (f32-vec-make 0 0.0))))
+
+  ;; Materializes an MmapArray tree into a standard m/Array (returns Err if closed, forged, or > 64 MiB).
+  (def- materialize-marray ((a MmapArray)) -> (r/Result m/Array str) !fs-ro
+    (ok-let ((v (mbuf->buf (mmaparray-validity a)))
+             (b1 (mbuf->buf (mmaparray-b1 a)))
+             (b2 (mbuf->buf (mmaparray-b2 a)))
+             (mcs (let* ((cs (mmaparray-children a)) (nc (len cs)))
+                    (if (fx= nc 0) (r/Ok (vec)) (mat-marrays cs 0 nc (vec-make nc (dummy-arr)))))))
+      (r/Ok (m/make-array (mmaparray-type a) (mmaparray-length a) (mmaparray-nulls a) v b1 b2 mcs (mmaparray-dict a)))))
+
+  ;; Empty m/Array placeholder.
+  (def- dummy-arr () -> m/Array
+    (m/make-array (m/TNull) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+
+  ;; Materializes a vector of MmapArrays into m/Arrays.
+  (def- mat-marrays ((cs (vec MmapArray)) (i i64) (n i64) (out (!vec m/Array))) -> (r/Result (vec m/Array) str) !fs-ro
+    (if (fx>= i n) (r/Ok out)
+      (ok-let ((a (materialize-marray (at cs i)))) (mat-marrays cs (fx+ i 1) n (vec-set out i a)))))
+
+  ;; True when every batch field index is >= 0 and distinct (and < nf when nf >= 0).
+  (def- mat-fields-ok? ((flds (vec i64)) (i i64) (nf i64) (seen (map i64 bool))) -> bool
+    (if (fx>= i (len flds))
+      t
+      (let ((fi (at flds i)))
+        (if (or (fx< fi 0) (and (fx>= nf 0) (fx>= fi nf)) (has seen fi))
+          nil
+          (mat-fields-ok? flds (fx+ i 1) nf (put seen fi t))))))
+
+  ;; True when every chunk in dictionary chunks cs[i..len) has array-type equal to ty.
+  (def- dict-chunks-type-ok? ((cs (vec m/Array)) (ty m/DType) (i i64)) -> bool
+    (if (fx>= i (len cs))
+      t
+      (and (equal (m/array-type (at cs i)) ty)
+           (dict-chunks-type-ok? cs ty (fx+ i 1)))))
+
+  ;; True when array a has a valid DType, valid child count/shape for its type (no unexpected children on leaf or
+  ;; dictionary arrays, valid TMap entry struct with 2 children), and dictionary chunks matching its enclosing DType.
+  (def- mat-shape-ok? ((a m/Array)) -> bool
+    (let ((ty (m/array-type a)) (cs (m/array-children a)) (d (m/array-dict a)))
+      (and (m/type-ok? ty)
+           (if (not (null d))
+             (and (fx= (len cs) 0)
+                  (fx> (len (m/dict-chunks d)) 0)
+                  (dict-chunks-type-ok? (m/dict-chunks d) ty 0))
+             (match ty
+               ((m/TList) (fx= (len cs) 1))
+               ((m/TLargeList) (fx= (len cs) 1))
+               ((m/TFixedList _k) (fx= (len cs) 1))
+               ((m/TMap _s)
+                (and (fx= (len cs) 1)
+                     (match (m/array-type (at cs 0))
+                       ((m/TStruct) (fx= (len (m/array-children (at cs 0))) 2))
+                       (_ nil))))
+               ((m/TStruct) t)
+               (_ (fx= (len cs) 0)))))))
+
+  ;; Validates every materialized array tree in O(1) stack: enforces DType/child-shape invariants and structural
+  ;; invariants everywhere (depth <= 64), and runs FULL rd/validate-array (monotonic offsets, child bounds, nested
+  ;; dictionary indices) on every dictionary chunk and its nested children.
+  (def- validate-mat-tree ((as (vec m/Array)) (i i64) (depth i64) (in-dict? bool)
+                           (stk (list (tuple (vec m/Array) i64 i64 bool)))) -> (r/Result bool str)
+    (cond
+      ((fx>= i (len as))
+       (if (null stk) (r/Ok t)
+         (let ((up (car stk))) (validate-mat-tree (at up 0) (at up 1) (at up 2) (at up 3) (cdr stk)))))
+      ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
+      (t (let* ((a (at as i)) (i1 (fx+ i 1)) (d (m/array-dict a)) (cs (m/array-children a))
+                (s1 (if (fx< i1 (len as)) (cons (vec as i1 depth in-dict?) stk) stk))
+                (s2 (if (fx> (len cs) 0) (cons (vec cs 0 (fx+ depth 1) in-dict?) s1) s1))
+                (s3 (if (and (not (null d)) (fx> (len (m/dict-chunks d)) 0))
+                      (cons (vec (m/dict-chunks d) 0 (fx+ depth 1) t) s2)
+                      s2)))
+           (if (not (mat-shape-ok? a))
+             (r/Err "arrow: invalid array type, child shape, or dictionary chunk type")
+             (ok-let ((_s (if in-dict? (rd/validate-array a) (rd/validate-array-structural a))))
+               (if (null s3) (r/Ok t)
+                 (let ((nx (car s3)))
+                   (validate-mat-tree (at nx 0) (at nx 1) (at nx 2) (at nx 3) (cdr s3))))))))))
+
+  ;; Materializes one MmapBatch into a fully validated standard m/Batch (checking field-index cardinality/uniqueness
+  ;; in [0, nc), batch/column lengths, DType/child shapes, full dictionary chunk validation + type match, monotonic
+  ;; offsets, and dictionary index bounds).
+  (def mmap-materialize-batch ((b MmapBatch)) -> (r/Result m/Batch str) !fs-ro
+    (let* ((cs (mmapbatch-columns b)) (flds (mmapbatch-fields b)) (nc (len cs)) (n (mmapbatch-length b)))
+      (cond
+        ((or (not (fx= (len flds) nc)) (not (mat-fields-ok? flds 0 nc (map))))
+         (r/Err "arrow: batch field indices do not match columns"))
+        ((or (fx< n 0) (not (mcol-lengths-ok? cs 0 n)))
+         (r/Err "arrow: column length differs from the batch length"))
+        (t (ok-let ((mcs (mat-marrays cs 0 nc (vec-make nc (dummy-arr))))
+                    (_st (validate-mat-tree mcs 0 0 nil nil)))
+             (let ((mb (m/make-batch n mcs flds)))
+               (ok-let ((_v (rd/validate-batches-parallel (list mb) t))) (r/Ok mb))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(1)-heap chunked direct validation over live MmapTable (no data copying)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans int32 offsets inside u8-vec u at byte offsets p..end (step 4): nondecreasing and <= lim; returns last or -1.
+  (def- scan-u8-offs32 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
+    (if (fx>= p end) prev
+      (let ((x (u8-vec-u32-at u p)))
+        (if (or (fx>= x 2147483648) (fx< x prev) (fx> x lim)) -1
+          (scan-u8-offs32 u (fx+ p 4) end x lim)))))
+
+  ;; Scans int64 offsets inside u8-vec u at byte offsets p..end (step 8): < 2^60, nondecreasing, <= lim; returns last or -1.
+  (def- scan-u8-offs64 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
+    (if (fx>= p end) prev
+      (let ((hi (u8-vec-u32-at u (fx+ p 4))))
+        (if (fx>= hi 268435456) -1
+          (let ((x (fxor (fxshl hi 32) (u8-vec-u32-at u p))))
+            (if (or (fx< x prev) (fx> x lim)) -1
+              (scan-u8-offs64 u (fx+ p 8) end x lim)))))))
+
+  ;; Scans int32/int64 offsets inside in-memory str s at p..end: nondecreasing and <= lim; returns last or -1.
+  (def- scan-str-offs ((s str) (p i64) (end i64) (w i64) (prev i64) (lim i64)) -> i64
+    (if (fx>= p end) prev
+      (let ((x (if (fx= w 4)
+                 (let ((u (bytes-u32-at s p))) (if (fx>= u 2147483648) -1 u))
+                 (m/u60-at s p))))
+        (if (or (fx< x prev) (fx> x lim)) -1 (scan-str-offs s (fx+ p w) end w x lim)))))
+
+  ;; Scans (n + 1) offsets of width w (4 or 8) in MmapBuf o in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
+  (def- scan-mbuf-offs-chunks ((h i64) (base i64) (rem i64) (w i64) (prev i64) (lim i64)) -> bool !fs-ro
+    (if (fx<= rem 0)
+      t
+      (let* ((take (if (fx> rem 16384) 16384 rem))
+             (nxt
+               (with-arena
+                 (let ((u (fd-mmap-read-u8 h base take)))
+                   (cond
+                     ((not (fx= (u8-vec-len u) take)) -1)
+                     ((fx= w 4) (scan-u8-offs32 u 0 take prev lim))
+                     (t (scan-u8-offs64 u 0 take prev lim)))))))
+        (if (fx< nxt 0) nil
+          (scan-mbuf-offs-chunks h (fx+ base take) (fx- rem take) w nxt lim)))))
+
+  ;; Validates offsets MmapBuf o for n entries (width w) against limit in O(1) heap.
+  (def- validate-moffs ((o MmapBuf) (n i64) (w i64) (limit i64) (what str)) -> (r/Result bool str) !fs-ro
+    (cond
+      ((and (fx= n 0) (fx= (mmapbuf-len o) 0)) (r/Ok t))
+      ((fx> n (fx- (fx/ (mmapbuf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
+      ((not (mbuf-live-range? o 0 (fx* (fx+ n 1) w))) (r/Err "arrow: mmap buffer closed or out of bounds"))
+      ((fx> (mmapbuf-handle o) 0)
+       (if (scan-mbuf-offs-chunks (mmapbuf-handle o) (mmapbuf-off o) (fx* (fx+ n 1) w) w 0 limit)
+         (r/Ok t)
+         (r/Err (cat "arrow: " what " offsets are decreasing or out of range"))))
+      (t (let* ((s (mmapbuf-mem o)) (p (mmapbuf-off o)) (end (fx+ p (fx* (fx+ n 1) w))))
+           (if (fx>= (scan-str-offs s p end w 0 limit) 0)
+             (r/Ok t)
+             (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))))))
+
+  ;; Reads one dictionary index of width w from u8-vec u at offset p (-1 on negative or >= 2^60).
+  (def- u8-idx-at ((u u8-vec) (p i64) (w i64) (signed bool)) -> i64
+    (case w
+      ((1) (let ((x (u8-vec-ref u p))) (if (and signed (fx>= x 128)) -1 x)))
+      ((2) (let ((x (u8-vec-u16-at u p))) (if (and signed (fx>= x 32768)) -1 x)))
+      ((4) (let ((x (u8-vec-u32-at u p))) (if (and signed (fx>= x 2147483648)) -1 x)))
+      (else (let ((hi (u8-vec-u32-at u (fx+ p 4))))
+              (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) (u8-vec-u32-at u p)))))))
+
+  ;; Validates dictionary indices in [i0..i0+cnt) inside chunk u against [0, dict-count), checking validity if nulls > 0.
+  (def- scan-u8-dict-idx ((u u8-vec) (v MmapBuf) (nn bool) (w i64) (signed bool) (cnt i64)
+                          (j i64) (k i64) (i0 i64)) -> bool !fs-ro
+    (if (fx>= j k) t
+      (let* ((idx (fx+ i0 j))
+             (ok (or (and (not nn) (let ((bv (mbuf-u8-at v (fxshr idx 3))))
+                                     (and (fx>= bv 0) (fx= (fxand (fxshr bv (fxand idx 7)) 1) 0))))
+                     (let ((x (u8-idx-at u (fx* j w) w signed))) (and (fx>= x 0) (fx< x cnt))))))
+        (and ok (scan-u8-dict-idx u v nn w signed cnt (fx+ j 1) k i0)))))
+
+  ;; Scans mmap-backed dictionary index buffer in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
+  (def- scan-mbuf-dict-chunks ((b MmapBuf) (v MmapBuf) (nn bool) (w i64) (signed bool) (cnt i64)
+                               (i i64) (n i64)) -> bool !fs-ro
+    (if (fx>= i n) t
+      (let* ((per (fx/ 16384 w))
+             (take (if (fx> (fx- n i) per) per (fx- n i)))
+             (ok (with-arena
+                   (let ((u (fd-mmap-read-u8 (mmapbuf-handle b) (fx+ (mmapbuf-off b) (fx* i w)) (fx* take w))))
+                     (and (fx= (u8-vec-len u) (fx* take w))
+                          (scan-u8-dict-idx u v nn w signed cnt 0 take i))))))
+        (and ok (scan-mbuf-dict-chunks b v nn w signed cnt (fx+ i take) n)))))
+
+  ;; Validates dictionary indices of an MmapArray directly in O(1) heap (memory-backed or mmap-backed);
+  ;; assumes dict-count has already been verified by validate-marray-direct so memory-backed dicts avoid O(B*C) recount.
+  (def- validate-mdict-idx ((a MmapArray) (d m/Dict) (cnt i64)) -> (r/Result bool str) !fs-ro
+    (match (m/dict-index d)
+      ((m/TInt bits signed)
+       (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
+         (r/Err "arrow: invalid dictionary index type")
+         (let* ((w (fxshr bits 3)) (n (mmaparray-length a)) (b (mmaparray-b1 a))
+                (v (mmaparray-validity a)) (nn (fx= (mmaparray-nulls a) 0)))
+           (cond
+             ((fx> n (fx/ (mmapbuf-len b) w)) (r/Err "arrow: dictionary indices buffer too short"))
+             ((not (mbuf-live-range? b 0 (fx* n w))) (r/Err "arrow: mmap buffer closed or out of bounds"))
+             ((and (not nn) (not (mbuf-live-range? v 0 (rd/bitmap-bytes n)))) (r/Err "arrow: validity bitmap closed or out of bounds"))
+             ((fx> (mmapbuf-handle b) 0)
+              (if (scan-mbuf-dict-chunks b v nn w signed cnt 0 n) (r/Ok t) (r/Err "arrow: dictionary index out of range")))
+             (t (let ((ma (m/make-array (mmaparray-type a) n (mmaparray-nulls a)
+                                        (m/make-buf (mmapbuf-mem v) (mmapbuf-off v) (mmapbuf-len v))
+                                        (m/make-buf (mmapbuf-mem b) (mmapbuf-off b) (mmapbuf-len b))
+                                        (m/empty-buf) (vec) d)))
+                  (rd/validate-array-nodict ma)))))))
+      (_ (r/Err "arrow: invalid dictionary index type"))))
+
+  ;; Validates one MmapArray against its schema field in O(1) heap (skipping fixed-width/string-data copies so
+  ;; > 64 MiB columns pass cleanly), checking exact dict-count and deduplicating dictionary chunks via rd/DictSeen.
+  (def- validate-marray-direct ((f m/Field) (a MmapArray) (seen (map int rd/DictSeen)))
+    -> (r/Result (map int rd/DictSeen) str) !fs-ro
+    (let* ((ty (mmaparray-type a)) (n (mmaparray-length a)) (de (m/field-dict f)) (d (mmaparray-dict a))
+           (v (mmaparray-validity a)) (b1 (mmaparray-b1 a)) (b2 (mmaparray-b2 a)) (cs (mmaparray-children a)))
+      (cond
+        ((not (equal (m/field-type f) ty)) (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
+        ((not (and (mbuf-live-range? v 0 (mmapbuf-len v))
+                   (mbuf-live-range? b1 0 (mmapbuf-len b1))
+                   (mbuf-live-range? b2 0 (mmapbuf-len b2))))
+         (r/Err "arrow: mmap buffer closed or out of bounds"))
+        ((and (null de) (not (null d))) (r/Err "arrow: dictionary array for a plain field"))
+        ((and (not (null de)) (null d)) (r/Err "arrow: plain array for a dictionary-encoded field"))
+        (t (ok-let ((_st (validate-marray-struct a)))
+             (if (and (not (null d)) (not (null de)))
+               (if (or (not (= (m/dictenc-id de) (m/dict-id d)))
+                       (not (equal (m/dictenc-index de) (m/dict-index d)))
+                       (fx> (len cs) 0))
+                 (r/Err "arrow: dictionary id, index type, or children mismatch")
+                 (let* ((vf (rd/value-field f)) (dcs (m/dict-chunks d)) (id (m/dict-id d))
+                        (prev (get-or seen id nil))
+                        (ck (rd/dict-cache-check d vf prev))
+                        (start (at ck 0)) (dcnt (at ck 1)) (hit? (at ck 2)))
+                   (if (fx< dcnt 0)
+                     (r/Err "arrow: invalid dictionary chunk count")
+                     (ok-let ((_dc (if (fx= start (len dcs)) (r/Ok t) (validate-mdict-chunks dcs vf start)))
+                              (_ix (validate-mdict-idx a d dcnt)))
+                       (r/Ok (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf))))))))
+               (ok-let ((_o (match ty
+                              ((m/TUtf8) (validate-moffs b1 n 4 (mmapbuf-len b2) "utf8"))
+                              ((m/TBinary) (validate-moffs b1 n 4 (mmapbuf-len b2) "binary"))
+                              ((m/TLargeUtf8) (validate-moffs b1 n 8 (mmapbuf-len b2) "large utf8"))
+                              ((m/TLargeBinary) (validate-moffs b1 n 8 (mmapbuf-len b2) "large binary"))
+                              ((m/TList) (validate-moffs b1 n 4 (mmaparray-length (at cs 0)) "list"))
+                              ((m/TMap _s) (validate-moffs b1 n 4 (mmaparray-length (at cs 0)) "map"))
+                              ((m/TLargeList) (validate-moffs b1 n 8 (mmaparray-length (at cs 0)) "large list"))
+                              (_ (r/Ok t)))))
+                 (r/Ok seen))))))))
+
+  ;; Validates dictionary chunks i..len-1 (in-memory m/Arrays) against value field vf (including nested child field types).
+  (def- validate-mdict-chunks ((cs (vec m/Array)) (vf m/Field) (i i64)) -> (r/Result bool str)
+    (if (fx>= i (len cs)) (r/Ok t)
+      (let ((c (at cs i)))
+        (ok-let ((_v (a/validate-table (a/make-table (m/make-schema (vec vf) nil)
+                                                     (list (m/make-batch (m/array-length c) (vec c) (vec 0))) nil))))
+          (validate-mdict-chunks cs vf (fx+ i 1))))))
+
+  ;; Iteratively validates a vector of MmapArrays against schema fields in O(1) stack and O(1) heap.
+  (def- validate-mwork ((fs (vec m/Field)) (as (vec MmapArray)) (i i64) (depth i64)
+                        (stk (list (tuple (vec m/Field) (vec MmapArray) i64 i64)))
+                        (seen (map int rd/DictSeen)))
+    -> (r/Result (map int rd/DictSeen) str) !fs-ro
+    (cond
+      ((not (fx= (len fs) (len as))) (r/Err "arrow: child array count does not match the field"))
+      ((fx>= i (len fs))
+       (if (null stk) (r/Ok seen)
+         (let ((top (car stk))) (validate-mwork (at top 0) (at top 1) (at top 2) (at top 3) (cdr stk) seen))))
+      ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
+      (t (let* ((f (at fs i)) (a (at as i)) (i1 (fx+ i 1)) (cs (mmaparray-children a))
+                (s1 (if (fx< i1 (len fs)) (cons (vec fs as i1 depth) stk) stk)))
+           (ok-let ((seen1 (validate-marray-direct f a seen)))
+             (if (and (null (m/field-dict f)) (fx> (len (m/field-children f)) 0))
+               (validate-mwork (m/field-children f) cs 0 (fx+ depth 1) s1 seen1)
+               (if (fx> (len cs) 0)
+                 (r/Err "arrow: child array count does not match the field")
+                 (validate-mwork fs as i1 depth stk seen1))))))))
+
+  ;; True when flds is the identity permutation [0, 1, ..., len(flds)-1].
+  (def- mfields-identity? ((flds (vec i64)) (i i64)) -> bool
+    (or (fx>= i (len flds)) (and (fx= (at flds i) i) (mfields-identity? flds (fx+ i 1)))))
+
+  ;; Reorders schema fields fs according to validated batch field indices flds so cols[i] matches fs[flds[i]].
+  (def- mfields-select ((fs (vec m/Field)) (flds (vec i64)) (i i64) (acc (list m/Field))) -> (vec m/Field)
+    (if (fx>= i (len flds))
+      (apply vec (reverse acc))
+      (mfields-select fs flds (fx+ i 1) (cons (at fs (at flds i)) acc))))
+
+  ;; Validates every MmapBatch against schema sc in O(1) heap without materializing data buffers, matching each
+  ;; column cols[i] against schema-fields[flds[i]].
+  (def- validate-mbatches ((sc m/Schema) (bs (list MmapBatch)) (seen (map int rd/DictSeen)))
+    -> (r/Result bool str) !fs-ro
+    (if (null bs) (r/Ok t)
+      (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (mmapbatch-columns b))
+             (flds (mmapbatch-fields b)) (n (mmapbatch-length b)))
+        (cond
+          ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
+          ((or (not (fx= (len flds) (len cs))) (not (mat-fields-ok? flds 0 (len fs) (map))))
+           (r/Err "arrow: batch field indices do not match the schema"))
+          ((or (fx< n 0) (not (mcol-lengths-ok? cs 0 n))) (r/Err "arrow: column length differs from the batch length"))
+          (t (let ((efs (if (mfields-identity? flds 0) fs (mfields-select fs flds 0 nil))))
+               (ok-let ((seen1 (validate-mwork efs cs 0 0 nil seen)))
+                 (validate-mbatches sc (cdr bs) seen1))))))))
+
+  ;; Validates all batches of an MmapTable in full directly against the live mapping in O(1) heap (rejects closed
+  ;; handles immediately even for 0-row/TNull tables, validates schema, skips fixed-width and string-data copies so
+  ;; > 64 MiB columns validate cleanly, and scans offset/index buffers in 16 KiB arena-reclaimed chunks).
+  (def mmap-validate-table ((tb MmapTable)) -> (r/Result bool str) !fs-ro
+    (let ((h (mmaptable-handle tb)) (sc (mmaptable-schema tb)))
+      (if (and (fx> h 0) (fx<= (fd-mmap-len h) 0))
+        (r/Err "arrow: mmap table is closed")
+        (ok-let ((_sc (m/validate-schema sc)))
+          (validate-mbatches sc (mmaptable-batches tb) (map)))))))
