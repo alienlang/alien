@@ -626,6 +626,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
      (cat mode " does not support --caps"))
     ((get opts "check-contracts")
      (cat mode " does not support --check-contracts"))
+    ((get opts "function-sections")
+     (cat mode " does not support --function-sections"))
     (t nil)))
 
 ;; Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, --minos, --sdk-version, --lib-prefix,

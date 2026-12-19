@@ -1473,21 +1473,12 @@
     (xa-rev-prepend '((raw-u32 2657550656) (raw-u32 1310203232) (raw-u32 1845495809) (raw-u32 1845497858)
       (raw-u32 1847661572) (raw-u32 1847729155) (raw-u32 1325458469) (raw-u32 1311054947) (raw-u32 1847727106)
       (raw-u32 1847821378) (raw-u32 1847661637)))
-    ;; Clamp mode > 9 to 9 (B_HU) branchlessly before adr so unvalidated meta never reads past the 128B tbl table:
+    ;; Clamp mode > 9 to 9 (B_HU) branchlessly before indexing 128B `.rodata` tbl table `a64_vp8_p4_tbl`:
     (xa-rev-prepend '((movz 4 9 0) (cmp-i 0 9) (csel 0 4 0 "hi")))
-    ;; adr x6, #72 -> points directly to 128B inline tbl table right after ret (18 instructions = 72 bytes!):
-    (xa-rev-prepend '((raw-u32 268436038) (sub-i 4 0 2) (add-r-lsl 6 6 4 4) (ldr-q 3 6 0) (raw-u32 1308827776)
+    (xa-rev-prepend '((adr-lbl 6 "a64_vp8_p4_tbl") (sub-i 4 0 2) (add-r-lsl 6 6 4 4) (ldr-q 3 6 0) (raw-u32 1308827776)
       (raw-u32 1309162502) (raw-u32 1310211079)))
     (xa-r5a-st4x4 nil)
-    (xa-rev-prepend '((lbl ".Lr5a_p4_dn") (add-i 31 31 32) (ret)))
-    ;; 128B inline ARMv8.0 NEON tbl masks for modes 2..9 (0..15=v4 avg2, 16..31=v5 avg3):
-    (xa-rev-prepend '((raw-u32 404166165) (raw-u32 404166165) (raw-u32 404166165) (raw-u32 404166165)
-      (raw-u32 320017171) (raw-u32 303174162) (raw-u32 286331153) (raw-u32 269488144) (raw-u32 387323156)
-      (raw-u32 370480147) (raw-u32 353637138) (raw-u32 336794129) (raw-u32 134678021) (raw-u32 387323156)
-      (raw-u32 117835027) (raw-u32 370480146) (raw-u32 421009174) (raw-u32 437852183) (raw-u32 454695192)
-      (raw-u32 471538201) (raw-u32 151521030) (raw-u32 421009174) (raw-u32 436799495) (raw-u32 454629399)
-      (raw-u32 370480132) (raw-u32 335811331) (raw-u32 318968322) (raw-u32 302125313) (raw-u32 285348355)
-      (raw-u32 268505346) (raw-u32 4097) (raw-u32 0)))))
+    (xa-rev-prepend '((lbl ".Lr5a_p4_dn") (add-i 31 31 32) (ret)))))
 
 ;; Emit zero-stack, zero-loop exact 32-bit NEON 4x4 WHT on [sp+160..191] -> y2_dc [sp+160..191] + nz check!
 (def- xa-r5a-vp8-wht (acc)
