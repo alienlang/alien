@@ -24,6 +24,31 @@ extern "C" {
 /* Quantization modes */
 #define AS_QUANT_BF16          0
 #define AS_QUANT_AWQ_INT4      1
+#define AS_QUANT_FP8_E4M3      2  /* Reserved in v1; rejected fail-closed */
+
+/* Tensor-Parallel (AlienServe-Scale) ABI constants */
+#define AS_TP_ABI_VERSION               1
+#define AS_TP_MAX_RANKS                 8
+#define AS_TP_MAX_FUSED_ROWS           64
+
+/* TP transport modes */
+#define AS_TP_TRANSPORT_AUTO            0
+#define AS_TP_TRANSPORT_P2P             1
+#define AS_TP_TRANSPORT_HOST            2
+#define AS_TP_TRANSPORT_DMA             3
+
+/* TP CUDA Graph capture modes */
+#define AS_TP_GRAPH_NONE                0
+#define AS_TP_GRAPH_FUSED_PER_RANK      1
+#define AS_TP_GRAPH_MB2_PER_RANK        2
+#define AS_TP_GRAPH_DMA_SINGLE_PER_RANK 3
+
+/* Per-step executed collective schedule */
+#define AS_TP_SCHED_NONE                0
+#define AS_TP_SCHED_FUSED               1
+#define AS_TP_SCHED_DMA_SINGLE          2
+#define AS_TP_SCHED_DMA_MB2             3
+#define AS_TP_SCHED_HOST_DMA            4
 
 /* Model architectures */
 #define AS_ARCH_LLAMA3         0
@@ -206,6 +231,128 @@ int64_t as_ffi_fsm_advance_host(int64_t handle, int64_t schema_id, int64_t cur_s
 int64_t as_ffi_spec_add_draft(int64_t handle, int64_t slot, int64_t draft_tok, int64_t prob_milli);
 int64_t as_ffi_spec_get_accepted_cnt(int64_t handle, int64_t slot);
 int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx);
+
+/* ============================================================================
+ * AlienServe-Scale Additive Multi-GPU Tensor-Parallel C-ABI (v1)
+ * Legacy structs and functions above remain byte-for-byte frozen.
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t struct_size;          /* Must equal sizeof(AsTpConfig) */
+    uint32_t abi_version;          /* Must equal AS_TP_ABI_VERSION (1) */
+    int32_t  tp_size;              /* v1 admits strictly {1, 2} */
+    int32_t  transport_mode;       /* AS_TP_TRANSPORT_{AUTO,P2P,HOST,DMA} */
+    int32_t  enable_mb_overlap;    /* Tri-state: -1=auto, 0=disabled, 1=enabled */
+    int32_t  num_device_ids;       /* 0 = auto [0..tp_size-1], else must equal tp_size */
+    int32_t  device_ids[AS_TP_MAX_RANKS];
+    int32_t  ar_cutoff_bytes;      /* 0 = default 102400 (Wave 2A empirically calibrated) */
+    int32_t  timeout_ms;           /* 0 = env ALIEN_SERVE_TP_TIMEOUT_MS or 5000 ms */
+} AsTpConfig;
+
+typedef struct {
+    uint32_t struct_size;            /* Caller sets sizeof(AsTpInfo) before call */
+    uint32_t abi_version;            /* Filled with AS_TP_ABI_VERSION (1) */
+    int32_t  tp_size;
+    int32_t  requested_transport;
+    int32_t  active_small_transport;
+    int32_t  tp_graph_mode;
+    int32_t  mb_overlap_enabled;
+    int32_t  ar_cutoff_bytes;
+    int32_t  p2p_all_pairs;
+    int32_t  poisoned;               /* Lock-free atomic read */
+    int32_t  last_step_transport;    /* Observed transport of most recent step */
+    int32_t  last_step_schedule;     /* AS_TP_SCHED_* of most recent step */
+    int64_t  total_gpu_mem_bytes;
+} AsTpInfo;
+
+/* Extended multi-GPU creation */
+AsEngine* as_engine_create_ex(
+    const char*       model_dir,
+    float             gpu_mem_util,
+    int32_t           max_kv_blocks,
+    int32_t           enable_graphs,
+    const AsTpConfig* tp_cfg,       /* NULL => TP=1 defaults */
+    AsModelInfo*      out_info,
+    AsTpInfo*         out_tp_info   /* Optional; if non-NULL, caller sets struct_size */
+);
+
+/* Lock-free TP status query (safe during CUDA execution & drain) */
+int32_t as_engine_get_tp_info(AsEngine* eng, AsTpInfo* out_tp_info);
+
+/* Quiescent diagnostic: verify bit-exact inter-rank parity & count non-finite values */
+int32_t as_engine_verify_tp_parity(
+    AsEngine* eng,
+    int32_t   num_hidden_rows,
+    int32_t   num_logits_rows,
+    int32_t*  out_mismatch_bits,
+    int32_t*  out_nonfinite_count
+);
+
+/* Quiescent diagnostic: verify AWQ dequant for any projection (0=qkv,1=o,2=gate_up,3=down) across all ranks */
+float as_engine_verify_awq_proj(
+    AsEngine*    eng,
+    int32_t      layer_idx,
+    int32_t      proj_id,
+    const float* ref_fp32,
+    int32_t      rows,
+    int32_t      cols
+);
+
+/* Quiescent diagnostic: production AWQ GEMM dispatch (GEMV / Marlin V4 / dequant+cuBLASLt) for M rows,
+ * x_fp32 [M, K_full] -> y_out [M, N_full] (full unsharded TP=1 layout); returns 0 on success. M in [1, 512]. */
+int32_t as_engine_verify_awq_gemm(
+    AsEngine*    eng,
+    int32_t      layer_idx,
+    int32_t      proj_id,
+    int32_t      M,
+    const float* x_fp32,
+    float*       y_out
+);
+
+/* Additive diagnostic: startup self-test outcomes (u64 atomicity, PeerDMA qualification, fused co-residency) */
+int32_t as_engine_get_tp_selftest_info(
+    AsEngine* eng,
+    int32_t*  out_u64_atomic_ok,
+    int32_t*  out_peer_dma_qualified,
+    int32_t*  out_max_fused_rows
+);
+
+/* Additive diagnostic: returns 1 if the most recent launched step executed a captured CUDA graph, 0 otherwise (-1 on error) */
+int32_t as_engine_last_step_used_graph(AsEngine* eng);
+
+/* Additive diagnostic: invoke unified finite-only k_sample_rows directly on synthetic raw BF16 bit patterns
+ * [num_rows, vocab_size] for Gate A adversarial sampler certification (returns 0 on success). */
+int32_t as_engine_test_sample_rows(
+    const uint16_t* logits_bf16_bits,
+    int32_t         num_rows,
+    int32_t         vocab_size,
+    const float*    sample_temp,
+    const float*    sample_top_p,
+    const int32_t*  sample_top_k,
+    const uint64_t* sample_seed,
+    const int32_t*  sample_abs_pos,
+    int32_t*        out_sampled_tokens
+);
+
+/* Clear a retired/preempted/aborted seq_slot from host block-table mirror & decrement phys_ref */
+int32_t as_engine_clear_seq_slot(AsEngine* eng, int32_t seq_slot);
+
+/* Flat-int64 FFI helpers for Pure-Alien (.aln) TP=2 control plane */
+int64_t as_ffi_create_tp(
+    const char* model_dir,
+    int64_t     mem_util_milli,
+    int64_t     max_kv_blocks,
+    int64_t     enable_graphs,
+    int64_t     tp_size,
+    int64_t     transport_mode,
+    int64_t     enable_mb_overlap,
+    const char* devices_csv
+);
+/* field_idx: 0=tp_size, 1=requested_transport, 2=active_small_transport, 3=tp_graph_mode,
+ * 4=mb_overlap_enabled, 5=ar_cutoff_bytes, 6=p2p_all_pairs, 7=poisoned,
+ * 8=total_gpu_mem_bytes, 9=last_step_transport, 10=last_step_schedule */
+int64_t as_ffi_get_tp_info(int64_t handle, int64_t field_idx);
+int64_t as_ffi_clear_seq_slot(int64_t handle, int64_t seq_slot);
 
 #ifdef __cplusplus
 }
