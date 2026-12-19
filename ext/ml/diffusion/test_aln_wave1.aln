@@ -1,0 +1,139 @@
+;;; ext/ml/diffusion/test_aln_wave1.aln -- Wave 1 differential tests for diff_slab.aln & diff_scheduler.aln
+
+(import diff_slab :as slab)
+(import diff_scheduler :as sch)
+(import str :as s)
+
+(def- assert-eq-i64 ((label str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want)
+      0
+      (progn (print (cat "[FAIL] " label " got=" (str got) " want=" (str want)))
+             1)))
+
+(def- assert-eq-f32-bits ((label str) (got f64) (want-bits i64)) -> i64 !io
+  (assert-eq-i64 label (sch/f32-bits-u32 got) want-bits))
+
+(def- check-dpm-mono-go ((i i64) (n i64) (ts (pvec f64)) (prev i64)) -> i64 !io
+  (if (fx>= i n)
+      0
+      (let ((cur (f64->int (pvec-ref ts i))))
+        (if (or (fx>= cur prev) (fx< cur 1) (fx>= cur 1000))
+            (progn (print (cat "[FAIL] dpm_mono N=" (str n) " i=" (str i))) 1)
+            (check-dpm-mono-go (fx+ i 1) n ts cur)))))
+
+(def- verify-dpm-1-to-256-go ((n i64)) -> i64 !io
+  (if (fx> n 256)
+      0
+      (let* ((d (sch/build-dpm2m-schedule n 1000))
+             (ts (sch/scheduleresult-timesteps d))
+             (t0 (f64->int (pvec-ref ts 0)))
+             (e0 (assert-eq-i64 (cat "dpm_t0_N" (str n)) t0 999))
+             (em (check-dpm-mono-go 1 n ts t0)))
+        (fx+ e0 (fx+ em (verify-dpm-1-to-256-go (fx+ n 1)))))))
+
+(def- dump-dpm-ts-go ((i i64) (n i64) (ts (pvec f64)) (acc str)) -> str
+  (if (fx>= i n)
+      acc
+      (let* ((v (str (f64->int (pvec-ref ts i))))
+             (nxt (if (fx= i 0) v (cat acc "," v))))
+        (dump-dpm-ts-go (fx+ i 1) n ts nxt))))
+
+(def- dump-dpm-all-go ((n i64)) -> i64 !io
+  (if (fx> n 256)
+      0
+      (let* ((d (sch/build-dpm2m-schedule n 1000))
+             (ts (sch/scheduleresult-timesteps d)))
+        (progn
+          (print (cat (str n) ":" (dump-dpm-ts-go 0 n ts "")))
+          (dump-dpm-all-go (fx+ n 1))))))
+
+(def- dump-f32-bits-go ((i i64) (n i64) (v (pvec f64)) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((u (str (sch/f32-bits-u32 (pvec-ref v i))))
+           (nxt (if (fx= i 0) u (cat acc "," u))))
+      (dump-f32-bits-go (fx+ i 1) n v nxt))))
+
+(def- dump-flux-case ((label str) (n i64) (h i64) (w i64)) -> i64 !io
+  (let* ((fl (sch/build-flux-schedule n h w t 3.0 0.5 1.15 256 4096 3.5))
+         (sigs (sch/scheduleresult-sigmas fl))
+         (ts (sch/scheduleresult-timesteps fl))
+         (g (str (sch/f32-bits-u32 (sch/scheduleresult-guidance-scalar fl)))))
+    (progn
+      (print (cat label ":SIGMAS=" (dump-f32-bits-go 0 (fx+ n 1) sigs "")
+                  ":TS=" (dump-f32-bits-go 0 n ts "") ":GUID=" g))
+      0)))
+
+(def main () -> i64 !io
+  (let* ((args (sys-argv))
+         (mode (if (and (not (null args)) (not (null (cdr args)))) (car (cdr args)) "verify")))
+    (cond
+      ((equal mode "dump-slab")
+        (progn
+          (print (slab/format-slab-case "FLUX_512_B1"       t   t   nil 1 512  512  512 3072 24 128))
+          (print (slab/format-slab-case "FLUX_1024_B1"      t   t   nil 1 1024 1024 512 3072 24 128))
+          (print (slab/format-slab-case "FLUX_1024x1536_B1" t   t   nil 1 1024 1536 512 3072 24 128))
+          (print (slab/format-slab-case "FLUX_2048_B1"      t   t   nil 1 2048 2048 512 3072 24 128))
+          (print (slab/format-slab-case "DIT_256_B1"        nil nil nil 1 256  256  0   1152 16 72))
+          (print (slab/format-slab-case "DIT_256_B4"        nil nil t   4 256  256  0   1152 16 72))
+          0))
+      ((equal mode "dump-dpm") (dump-dpm-all-go 1))
+      ((equal mode "dump-flux")
+        (progn
+          (dump-flux-case "512x512_8" 8 512 512)
+          (dump-flux-case "1024x1024_8" 8 1024 1024)
+          (dump-flux-case "1024x1024_28" 28 1024 1024)
+          0))
+      (t
+        (let* ((e0 (let* ((ab (sch/build-alpha-bar-table 1000))
+                          (ab50 (pvec-ref ab 50)))
+                     (assert-eq-f32-bits "alpha_bar[50]" ab50 1064849083)))
+               (e1 (let* ((ab8 (sch/f32-round 0.8))
+                          (sraw (sch/f32-sqrt (sch/f32-div (sch/f32-sub 1.0 ab8) ab8)))
+                          (at8 (sch/f32-div 1.0 (sch/f32-sqrt (sch/f32-add (sch/f32-mul sraw sraw) 1.0))))
+                          (st8 (sch/f32-mul sraw at8)))
+                     (assert-eq-f32-bits "dpm_sigma_t(0.8f)" st8 1055193389)))
+               (e2 (let* ((fl (sch/build-flux-schedule 8 1024 1024 t 3.0 0.5 1.15 256 4096 3.5)))
+                     (assert-eq-f32-bits "flux_guidance_3.5" (sch/scheduleresult-guidance-scalar fl) 1163591680)))
+               (e3 (let* ((fl39 (sch/build-flux-schedule 39 1024 1024 t 3.0 0.5 1.15 256 4096 3.5))
+                          (sigs (sch/scheduleresult-sigmas fl39))
+                          (dt2 (sch/bf16-round (sch/f32-sub (pvec-ref sigs 3) (pvec-ref sigs 2)))))
+                     (assert-eq-f32-bits "flux_1024_N39_step2_dt" dt2 3155230720)))
+               (e4 (let* ((fl144 (sch/build-flux-schedule 39 144 1360 t 3.0 0.5 1.15 256 4096 3.5))
+                          (sigs (sch/scheduleresult-sigmas fl144))
+                          (dt26 (sch/bf16-round (sch/f32-sub (pvec-ref sigs 27) (pvec-ref sigs 26)))))
+                     (assert-eq-f32-bits "flux_144x1360_N39_step26_dt" dt26 3169779712)))
+               (e5 (let* ((flfix (sch/build-flux-schedule 46 1024 1024 nil 2.0000001 0.5 1.15 256 4096 3.5))
+                          (sigs (sch/scheduleresult-sigmas flfix))
+                          (dt12 (sch/bf16-round (sch/f32-sub (pvec-ref sigs 13) (pvec-ref sigs 12)))))
+                     (assert-eq-f32-bits "flux_fixed_2.0000001_N46_step12_dt" dt12 3161391104)))
+               (e6 (let* ((flgrd (sch/build-flux-schedule 46 1024 1024 nil 2.00000013 0.5 1.15 256 4096 3.5))
+                          (s0 (pvec-ref (sch/scheduleresult-sigmas flgrd) 0)))
+                     (assert-eq-f32-bits "flux_fixed_2.00000013_sigma0" s0 1065353216)))
+               (e7 (let* ((d1 (sch/build-dpm2m-schedule 1 1000))
+                          (d20 (sch/build-dpm2m-schedule 20 1000))
+                          (d25 (sch/build-dpm2m-schedule 25 1000))
+                          (d26 (sch/build-dpm2m-schedule 26 1000))
+                          (d30 (sch/build-dpm2m-schedule 30 1000))
+                          (d46 (sch/build-dpm2m-schedule 46 1000))
+                          (d60 (sch/build-dpm2m-schedule 60 1000)))
+                     (fx+ (assert-eq-i64 "dpm_N1_ord0" (pvec-ref (sch/scheduleresult-step-order d1) 0) 1)
+                     (fx+ (assert-eq-i64 "dpm_N1_t0"   (f64->int (pvec-ref (sch/scheduleresult-timesteps d1) 0)) 999)
+                     (fx+ (assert-eq-f32-bits "dpm_N1_c1" (pvec-ref (sch/scheduleresult-dpm-c1 d1) 0) 1065353216)
+                     (fx+ (assert-eq-i64 "dpm_N20_ord0" (pvec-ref (sch/scheduleresult-step-order d20) 0) 1)
+                     (fx+ (assert-eq-i64 "dpm_N20_ord1" (pvec-ref (sch/scheduleresult-step-order d20) 1) 2)
+                     (fx+ (assert-eq-i64 "dpm_N20_ord19" (pvec-ref (sch/scheduleresult-step-order d20) 19) 1)
+                     (fx+ (assert-eq-i64 "dpm_N20_t0"  (f64->int (pvec-ref (sch/scheduleresult-timesteps d20) 0)) 999)
+                     (fx+ (assert-eq-i64 "dpm_N20_t1"  (f64->int (pvec-ref (sch/scheduleresult-timesteps d20) 1)) 949)
+                     (fx+ (assert-eq-i64 "dpm_N20_t19" (f64->int (pvec-ref (sch/scheduleresult-timesteps d20) 19)) 50)
+                     (fx+ (assert-eq-i64 "dpm_N25_t0"  (f64->int (pvec-ref (sch/scheduleresult-timesteps d25) 0)) 999)
+                     (fx+ (assert-eq-i64 "dpm_N25_t1"  (f64->int (pvec-ref (sch/scheduleresult-timesteps d25) 1)) 959)
+                     (fx+ (assert-eq-i64 "dpm_N25_t24" (f64->int (pvec-ref (sch/scheduleresult-timesteps d25) 24)) 40)
+                     (fx+ (assert-eq-i64 "dpm_N26_t13_np" (f64->int (pvec-ref (sch/scheduleresult-timesteps d26) 13)) 499)
+                     (fx+ (assert-eq-i64 "dpm_N30_t15_np" (f64->int (pvec-ref (sch/scheduleresult-timesteps d30) 15)) 499)
+                     (fx+ (assert-eq-i64 "dpm_N46_t23_np" (f64->int (pvec-ref (sch/scheduleresult-timesteps d46) 23)) 499)
+                     (fx+ (assert-eq-i64 "dpm_N60_t30_np" (f64->int (pvec-ref (sch/scheduleresult-timesteps d60) 30)) 499)
+                          (verify-dpm-1-to-256-go 1)))))))))))))))))))
+               (tot (fx+ e0 (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 (fx+ e6 e7)))))))))
+          (if (fx= tot 0)
+              (progn (print "[OK] All Pure-Alien diff_scheduler.aln & diff_slab.aln Wave 1 witnesses PASSED!") 0)
+              1))))))

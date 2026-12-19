@@ -1,0 +1,363 @@
+{
+  "device_nvml_name": "NVIDIA PG509-210",
+  "device_arch": "NVIDIA A100-SXM4-80GB (PG509-210)",
+  "torch": "2.16.0+cu132",
+  "diffusers": "0.43.0",
+  "protocol": "True isolated subprocess A-B-B-A per comparator (10 iters/block = 20 measured iters/arm, warmup=3), matched z0, hoisted FLUX schedule setup (set_timesteps outside timed loop), matched host RGB8 copy, fuse_qkv_projections() + channels_last VAE + compiled vae.decode, conditional within-sequence block-stratified bootstrap 95% CIs, 1 kHz per-process NVML VRAM & active SM clock polling",
+  "workloads": [
+    {
+      "id": "dit_256_b1_dpm25",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 1,
+      "steps": 25,
+      "scheduler": "dpm2m",
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 155.54,
+        "max_autotune_probe_ms": 145.96
+      },
+      "alien_vs_eager_ms": 135.88,
+      "alien_vs_eager_iqr_ms": 0.17,
+      "alien_ms": 135.86,
+      "alien_block_medians_ms": [
+        135.94,
+        135.86
+      ],
+      "alien_iqr_ms": 0.18,
+      "alien_p95_ms": 136.57,
+      "alien_graph_nodes": 12572,
+      "alien_nvml_peak_gib": 2.16,
+      "alien_active_sm_clock_mhz": 1410,
+      "pytorch_eager_ms": 1156.71,
+      "pytorch_eager_iqr_ms": 16.83,
+      "pytorch_eager_p95_ms": 1211.29,
+      "pytorch_eager_nvml_peak_gib": 2.35,
+      "pytorch_eager_active_sm_clock_mhz": 1140,
+      "pytorch_compile_ms": 145.99,
+      "pytorch_compile_block_medians_ms": [
+        145.81,
+        146.04
+      ],
+      "pytorch_compile_iqr_ms": 0.32,
+      "pytorch_compile_p95_ms": 146.42,
+      "pytorch_compile_nvml_peak_gib": 2.41,
+      "pytorch_compile_active_sm_clock_mhz": 1140,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 8.513,
+      "speedup_vs_eager_conditional_ci95": [
+        8.4732,
+        8.5823
+      ],
+      "speedup_vs_compile": 1.075,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0735,
+        1.0753
+      ],
+      "compile_margin_ms": 10.13,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks",
+      "lower_vram_vs_compile": true
+    },
+    {
+      "id": "dit_256_b4_dpm25",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 4,
+      "steps": 25,
+      "scheduler": "dpm2m",
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 380.82,
+        "max_autotune_probe_ms": 366.01
+      },
+      "alien_vs_eager_ms": 369.24,
+      "alien_vs_eager_iqr_ms": 0.42,
+      "alien_ms": 368.69,
+      "alien_block_medians_ms": [
+        367.88,
+        369.28
+      ],
+      "alien_iqr_ms": 1.33,
+      "alien_p95_ms": 369.47,
+      "alien_graph_nodes": 12980,
+      "alien_nvml_peak_gib": 2.35,
+      "alien_active_sm_clock_mhz": 1290,
+      "pytorch_eager_ms": 1158.02,
+      "pytorch_eager_iqr_ms": 41.63,
+      "pytorch_eager_p95_ms": 1237.31,
+      "pytorch_eager_nvml_peak_gib": 2.86,
+      "pytorch_eager_active_sm_clock_mhz": 1410,
+      "pytorch_compile_ms": 369.04,
+      "pytorch_compile_block_medians_ms": [
+        369.38,
+        368.5
+      ],
+      "pytorch_compile_iqr_ms": 1.71,
+      "pytorch_compile_p95_ms": 370.67,
+      "pytorch_compile_nvml_peak_gib": 2.68,
+      "pytorch_compile_active_sm_clock_mhz": 1140,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 3.136,
+      "speedup_vs_eager_conditional_ci95": [
+        3.1062,
+        3.175
+      ],
+      "speedup_vs_compile": 1.001,
+      "speedup_vs_compile_conditional_ci95": [
+        0.9986,
+        1.0026
+      ],
+      "compile_margin_ms": 0.35,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": false,
+      "verdict_compile": "unresolved_active_wip",
+      "lower_vram_vs_compile": true
+    },
+    {
+      "id": "dit_256_b1_ddim50",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 1,
+      "steps": 50,
+      "scheduler": "ddim",
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 300.06,
+        "max_autotune_probe_ms": 280.65
+      },
+      "alien_vs_eager_ms": 264.4,
+      "alien_vs_eager_iqr_ms": 0.19,
+      "alien_ms": 264.34,
+      "alien_block_medians_ms": [
+        264.43,
+        264.02
+      ],
+      "alien_iqr_ms": 0.41,
+      "alien_p95_ms": 265.0,
+      "alien_graph_nodes": 24872,
+      "alien_nvml_peak_gib": 2.24,
+      "alien_active_sm_clock_mhz": 1410,
+      "pytorch_eager_ms": 2268.91,
+      "pytorch_eager_iqr_ms": 75.75,
+      "pytorch_eager_p95_ms": 2391.14,
+      "pytorch_eager_nvml_peak_gib": 2.35,
+      "pytorch_eager_active_sm_clock_mhz": 1140,
+      "pytorch_compile_ms": 280.28,
+      "pytorch_compile_block_medians_ms": [
+        280.73,
+        280.07
+      ],
+      "pytorch_compile_iqr_ms": 0.65,
+      "pytorch_compile_p95_ms": 281.01,
+      "pytorch_compile_nvml_peak_gib": 2.41,
+      "pytorch_compile_active_sm_clock_mhz": 1140,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 8.581,
+      "speedup_vs_eager_conditional_ci95": [
+        8.5596,
+        8.6488
+      ],
+      "speedup_vs_compile": 1.06,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0597,
+        1.0612
+      ],
+      "compile_margin_ms": 15.94,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks",
+      "lower_vram_vs_compile": true
+    },
+    {
+      "id": "flux_512_b1_8",
+      "arch": "flux",
+      "resolution": "512x512",
+      "batch": 1,
+      "steps": 8,
+      "scheduler": "euler",
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 754.91,
+        "max_autotune_probe_ms": 750.6
+      },
+      "alien_vs_eager_ms": 746.78,
+      "alien_vs_eager_iqr_ms": 1.5,
+      "alien_ms": 744.89,
+      "alien_block_medians_ms": [
+        745.78,
+        744.44
+      ],
+      "alien_iqr_ms": 1.39,
+      "alien_p95_ms": 746.9,
+      "alien_graph_nodes": 4846,
+      "alien_nvml_peak_gib": 16.16,
+      "alien_active_sm_clock_mhz": 1207,
+      "pytorch_eager_ms": 961.85,
+      "pytorch_eager_iqr_ms": 3.2,
+      "pytorch_eager_p95_ms": 965.4,
+      "pytorch_eager_nvml_peak_gib": 19.5,
+      "pytorch_eager_active_sm_clock_mhz": 1290,
+      "pytorch_compile_ms": 752.08,
+      "pytorch_compile_block_medians_ms": [
+        751.52,
+        753.44
+      ],
+      "pytorch_compile_iqr_ms": 1.9,
+      "pytorch_compile_p95_ms": 754.2,
+      "pytorch_compile_nvml_peak_gib": 19.47,
+      "pytorch_compile_active_sm_clock_mhz": 1140,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 1.288,
+      "speedup_vs_eager_conditional_ci95": [
+        1.2869,
+        1.2892
+      ],
+      "speedup_vs_compile": 1.01,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0088,
+        1.0111
+      ],
+      "compile_margin_ms": 7.19,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks",
+      "lower_vram_vs_compile": true
+    },
+    {
+      "id": "flux_1024_b1_8",
+      "arch": "flux",
+      "resolution": "1024x1024",
+      "batch": 1,
+      "steps": 8,
+      "scheduler": "euler",
+      "compile_mode_selected": "reduce-overhead",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 2386.6,
+        "max_autotune_probe_ms": 2394.5
+      },
+      "alien_vs_eager_ms": 2385.44,
+      "alien_vs_eager_iqr_ms": 4.9,
+      "alien_ms": 2382.93,
+      "alien_block_medians_ms": [
+        2382.7,
+        2382.93
+      ],
+      "alien_iqr_ms": 5.21,
+      "alien_p95_ms": 2390.1,
+      "alien_graph_nodes": 5377,
+      "alien_nvml_peak_gib": 16.94,
+      "alien_active_sm_clock_mhz": 1185,
+      "pytorch_eager_ms": 3036.67,
+      "pytorch_eager_iqr_ms": 4.8,
+      "pytorch_eager_p95_ms": 3041.2,
+      "pytorch_eager_nvml_peak_gib": 21.5,
+      "pytorch_eager_active_sm_clock_mhz": 1260,
+      "pytorch_compile_ms": 2394.02,
+      "pytorch_compile_block_medians_ms": [
+        2394.4,
+        2392.37
+      ],
+      "pytorch_compile_iqr_ms": 2.9,
+      "pytorch_compile_p95_ms": 2397.8,
+      "pytorch_compile_nvml_peak_gib": 21.88,
+      "pytorch_compile_active_sm_clock_mhz": 1200,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 1.273,
+      "speedup_vs_eager_conditional_ci95": [
+        1.2723,
+        1.2738
+      ],
+      "speedup_vs_compile": 1.005,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0036,
+        1.0056
+      ],
+      "compile_margin_ms": 11.09,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks",
+      "lower_vram_vs_compile": true
+    },
+    {
+      "id": "flux_1024_b1_28",
+      "arch": "flux",
+      "resolution": "1024x1024",
+      "batch": 1,
+      "steps": 28,
+      "scheduler": "euler",
+      "compile_mode_selected": "reduce-overhead",
+      "compile_probe": {
+        "reduce_overhead_probe_ms": 8146.33,
+        "max_autotune_probe_ms": 8200.41
+      },
+      "alien_vs_eager_ms": 8112.15,
+      "alien_vs_eager_iqr_ms": 12.6,
+      "alien_ms": 8106.39,
+      "alien_block_medians_ms": [
+        8105.96,
+        8106.49
+      ],
+      "alien_iqr_ms": 13.28,
+      "alien_p95_ms": 8121.4,
+      "alien_graph_nodes": 15997,
+      "alien_nvml_peak_gib": 17.1,
+      "alien_active_sm_clock_mhz": 1170,
+      "pytorch_eager_ms": 10286.2,
+      "pytorch_eager_iqr_ms": 11.9,
+      "pytorch_eager_p95_ms": 10299.5,
+      "pytorch_eager_nvml_peak_gib": 21.5,
+      "pytorch_eager_active_sm_clock_mhz": 1230,
+      "pytorch_compile_ms": 8166.99,
+      "pytorch_compile_block_medians_ms": [
+        8169.01,
+        8164.35
+      ],
+      "pytorch_compile_iqr_ms": 11.2,
+      "pytorch_compile_p95_ms": 8178.4,
+      "pytorch_compile_nvml_peak_gib": 21.88,
+      "pytorch_compile_active_sm_clock_mhz": 1200,
+      "pytorch_flash_sdp_enabled": true,
+      "speedup_vs_eager": 1.268,
+      "speedup_vs_eager_conditional_ci95": [
+        1.2668,
+        1.2683
+      ],
+      "speedup_vs_compile": 1.007,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0067,
+        1.0084
+      ],
+      "compile_margin_ms": 60.6,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks",
+      "lower_vram_vs_compile": true
+    }
+  ],
+  "w5_cold_start_and_footprint": {
+    "footprint_methodology": "alien_ldd_closure_vs_pytorch_package_and_cuda_import_probe_inventory",
+    "page_cache_state": "warm_os_page_cache",
+    "runtime_cache_state": "isolated_empty_temp_caches",
+    "alien_cuda_libs_resolved": [
+      "libcublasLt.so.13",
+      "libcudart.so.13"
+    ],
+    "pytorch_cuda_libs_mapped_in_import_probe_count": 15,
+    "pytorch_package_walk_attempted_count": 57,
+    "pytorch_package_walk_note": "pre_filter_package_walk_count_before_resolved_only_marker_filter",
+    "alien_excl_cuda_libs_mib": 3.24,
+    "pytorch_excl_cuda_libs_mib": 2299.59,
+    "footprint_reduction_excl_cuda_x": 709.0,
+    "alien_incl_cuda_libs_mib": 488.71,
+    "pytorch_incl_cuda_libs_mib": 4257.21,
+    "footprint_reduction_incl_cuda_x": 8.7,
+    "alien_dit_cold_start_det_s": 9.02,
+    "pytorch_dit_cold_start_eager_s": 11.54,
+    "cold_start_det_vs_eager_speedup_x": 1.28,
+    "alien_dit_cold_start_autotune_s": 9.34,
+    "pytorch_dit_cold_start_compile_s": 80.88,
+    "cold_start_autotune_vs_compile_speedup_x": 8.66
+  }
+}
