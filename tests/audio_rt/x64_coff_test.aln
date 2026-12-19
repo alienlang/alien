@@ -11,6 +11,9 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.x64_enc :as xenc)
+(import audio_rt.x64_regalloc :as xra)
+(import audio_rt.emit_x64_fold :as xfold)
 (import audio_rt.x64_dec :as dec)
 (import audio_rt.x64_obj_elf :as oe)
 (import audio_rt.x64_obj_coff :as oc)
@@ -819,6 +822,20 @@
     (and ok-small ok-large ok-two ok-rel ok-hdr0 ok-hdr20 ok-hdr216
          ok-uninit-raw ok-hyb-raw ok-hyb-40-z ok-hyb-20-z ok-ch0-z)))
 
+;; Fail-closed negative & boundary test: `store-slot-raw` rejects read-only remat slab slots (`idx < 0`)
+;; while accepting stack spill (`idx = 0`) and register slots.
+(def- t-store-slot-remat-reject () -> bool !try
+  (let* ((r-neg1 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -65 (ir/TF32x4)) 0 256 32 t))))
+         (r-neg2 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -1 (ir/TF32)) 0 160 16 nil))))
+         (r-neg3 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil -1 (ir/TI32)) 0 160 16 nil))))
+         (r-ok0 (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot nil 0 (ir/TF32)) 0 160 16 nil))))
+         (r-okr (xa-try (lambda () (xfold/store-slot-raw (xenc/buf-new) (xra/make-locslot t 0 (ir/TF32)) 1 160 16 nil)))))
+    (and (eq (at r-neg1 0) 'err) (s/contains (str (at r-neg1 1)) "read-only remat slot")
+         (eq (at r-neg2 0) 'err) (s/contains (str (at r-neg2 1)) "read-only remat slot")
+         (eq (at r-neg3 0) 'err) (s/contains (str (at r-neg3 1)) "read-only remat slot")
+         (eq (at r-ok0 0) 'ok)
+         (eq (at r-okr 0) 'ok))))
+
 ;; Entry point: run positive audits, unwind walker, all negative mutants, bomb guards, and optional `lld-link` cross-link.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((r1 (if (t-positive-audits) 0 (progn (print-err "[FAIL] x64_coff_test: positive audits") 1)))
@@ -829,5 +846,6 @@
          (r3d (if (t-coff-audit-linear-guards) 0 (progn (print-err "[FAIL] x64_coff_test: COFF linear audit guards") 1)))
          (r3e (if (t-coff-nonproc-be-cap) 0 (progn (print-err "[FAIL] x64_coff_test: COFF non-process back-edge cap") 1)))
          (r3f (if (t-coff-bss-sections) 0 (progn (print-err "[FAIL] x64_coff_test: COFF .bss uninitialized section handling") 1)))
+         (r3g (if (t-store-slot-remat-reject) 0 (progn (print-err "[FAIL] x64_coff_test: store-slot-raw remat reject") 1)))
          (r4 (t-optional-lld-link)))
-    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r3b (fx+ r3c (fx+ r3d (fx+ r3e (fx+ r3f r4))))))))))
+    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r3b (fx+ r3c (fx+ r3d (fx+ r3e (fx+ r3f (fx+ r3g r4)))))))))))
