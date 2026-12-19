@@ -28,27 +28,27 @@ Quantum budget at 48 kHz / 128 frames = `2,666.7 us` (`RTF = 2666.7 / us_median`
 ### Native x86-64 (`clang` 23.1.3 & Direct `emit_x64` AVX2/FMA 256-bit YMM, `fused`, 0-ULP across 512 frames vs `audio_rt.sched` & C++)
 
 - **W1 (`biquad8`)**
-  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI + W1 history): `1.04 us` median (`2,564.1x` RT; `2.18x` C++ scalar, `1.96x` `-ffast-math`)
-  - Alien C11 (`-O2 -ffreestanding`, full ABI + W1 history): `2.14 us` (`1,248.2x` RT; beats strict C++ scalar)
-  - C++ matched scalar (`-O3`, bare DSP): `2.26 us` (`1,178.2x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `2.04 us` (`1,305.6x` RT)
+  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI + W1 history): `1.04 us` median (`2,557.9x` RT; `2.17x` C++ scalar, `1.95x` `-ffast-math`)
+  - Alien C11 (`-O2 -ffreestanding`, full ABI + W1 history): `2.12 us` (`1,255.6x` RT; beats strict C++ scalar; WIP vs `-ffast-math`)
+  - C++ matched scalar (`-O3`, bare DSP): `2.26 us` (`1,181.3x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `2.03 us` (`1,314.5x` RT)
 - **W2 (`svf16`)**
-  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `1.22 us` median (`2,177.7x` RT; `1.28x` C++ SIMD, `1.28x` C++ scalar, `1.06x` `-ffast-math`)
-  - Alien C11 (`-O2 -ffreestanding`, full ABI): `1.73 us` (`1,538.5x` RT)
-  - C++ matched scalar (`-O3`, bare DSP): `1.57 us` (`1,703.6x` RT)
-  - C++ matched SIMD (`-O3`, bare DSP): `1.57 us` (`1,703.4x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `1.29 us` (`2,061.3x` RT)
+  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `1.23 us` median (`2,175.3x` RT; `1.28x` C++ SIMD, `1.28x` C++ scalar, `1.05x` `-ffast-math`)
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `1.73 us` (`1,540.9x` RT; WIP vs bare C++)
+  - C++ matched scalar (`-O3`, bare DSP): `1.56 us` (`1,704.8x` RT)
+  - C++ matched SIMD (`-O3`, bare DSP): `1.56 us` (`1,704.8x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `1.29 us` (`2,062.8x` RT)
 - **W3 (`synth64`)**
-  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `18.69 us` median (`142.7x` RT; `2.02x` C++ SIMD, `1.72x` `-ffast-math`, `2.33x` C++ scalar)
-  - Alien C11 (`-O2 -ffreestanding`, full ABI): `33.96 us` (`78.5x` RT; beats strict C++ scalar and SIMD)
-  - C++ matched scalar (`-O3`, bare DSP): `43.52 us` (`61.3x` RT)
-  - C++ matched SIMD (`-O3`, bare DSP): `37.67 us` (`70.8x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `32.08 us` (`83.1x` RT)
+  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `19.02 us` median (`140.2x` RT; `1.98x` C++ SIMD, `1.68x` `-ffast-math`, `2.28x` C++ scalar)
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `33.88 us` (`78.7x` RT; beats strict C++ scalar and SIMD; WIP vs `-ffast-math`)
+  - C++ matched scalar (`-O3`, bare DSP): `43.45 us` (`61.4x` RT)
+  - C++ matched SIMD (`-O3`, bare DSP): `37.56 us` (`71.0x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `31.96 us` (`83.4x` RT)
 - **W6 (`comp_lim`)**
-  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `3.95 us` median (`676.0x` RT; `1.50x` C++ scalar, `1.61x` Alien C11, `1.12x` `-ffast-math` with strict 0-ULP IEEE-754)
-  - Alien C11 (`-O2 -ffreestanding`, full ABI): `6.34 us` (`420.6x` RT)
-  - C++ matched scalar (`-O3`, bare DSP): `5.91 us` (`451.1x` RT)
-  - C++ `-ffast-math` (separate cohort, bare DSP): `4.42 us` (`602.7x` RT)
+  - Alien direct x86-64 AVX2/FMA (zero Clang, full ABI): `3.96 us` median (`673.0x` RT; `1.49x` C++ scalar, `1.61x` Alien C11, `1.12x` `-ffast-math` with strict 0-ULP IEEE-754)
+  - Alien C11 (`-O2 -ffreestanding`, full ABI): `6.39 us` (`417.4x` RT; WIP vs bare C++)
+  - C++ matched scalar (`-O3`, bare DSP): `5.92 us` (`450.5x` RT)
+  - C++ `-ffast-math` (separate cohort, bare DSP): `4.42 us` (`603.3x` RT)
 
 ### Phase 3 Synth & FX Kernels (`synth_fx_p3_128fr_us_median`, 48 kHz / 128 frames, 0-ULP parity across all backends)
 
@@ -62,44 +62,44 @@ Quantum budget at 48 kHz / 128 frames = `2,666.7 us` (`RTF = 2666.7 / us_median`
 ### WebAssembly SIMD128 in V8 (`node` v24.19.0, `unfused`, 0-ULP across 512 frames vs `audio_rt.sched` & C++)
 
 - **W1 (`biquad8`)**
-  - Alien Wasm unshared (full ABI + W1 history, `12,486 B`): `2.13 us` median (`1,250.7x` RT; `2.57x` faster than C++ Wasm)
-  - Alien Wasm shared (full ABI + W1 history, `12,498 B`): `2.14 us` (`1,248.6x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `5.48 us` (`486.6x` RT)
+  - Alien Wasm unshared (full ABI + W1 history, `12,486 B`): `2.13 us` median (`1,251.6x` RT; `2.56x` faster than C++ Wasm)
+  - Alien Wasm shared (full ABI + W1 history, `12,498 B`): `2.13 us` (`1,249.4x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `5.45 us` (`489.4x` RT)
 - **W2 (`svf16`)**
-  - Alien Wasm unshared (full ABI, `4,845 B`): `1.64 us` median (`1,629.5x` RT; `1.35x` faster than C++ SIMD128, `1.32x` C++ scalar)
-  - Alien Wasm shared (full ABI, `4,857 B`): `1.64 us` (`1,624.7x` RT)
+  - Alien Wasm unshared (full ABI, `4,845 B`): `1.63 us` median (`1,631.2x` RT; `1.35x` faster than C++ SIMD128, `1.32x` C++ scalar)
+  - Alien Wasm shared (full ABI, `4,857 B`): `1.64 us` (`1,621.7x` RT)
   - C++ Wasm scalar (`-O3`, bare DSP): `2.17 us` (`1,231.4x` RT)
-  - C++ Wasm SIMD128 (`-O3`, bare DSP): `2.21 us` (`1,205.0x` RT)
+  - C++ Wasm SIMD128 (`-O3`, bare DSP): `2.21 us` (`1,206.1x` RT)
 - **W3 (`synth64`)**
-  - Alien Wasm unshared (full ABI, `10,240 B`): `54.98 us` median (`48.5x` RT; `1.02x` faster than C++ SIMD128, `1.18x` C++ scalar)
-  - Alien Wasm shared (full ABI, `10,252 B`): `55.01 us` (`48.5x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `65.14 us` (`40.9x` RT)
-  - C++ Wasm SIMD128 (`-O3`, bare DSP): `56.17 us` (`47.5x` RT)
+  - Alien Wasm unshared (full ABI, `10,240 B`): `55.35 us` median (`48.2x` RT; `1.02x` faster than C++ SIMD128, `1.18x` C++ scalar)
+  - Alien Wasm shared (full ABI, `10,252 B`): `55.17 us` (`48.3x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `65.13 us` (`40.9x` RT)
+  - C++ Wasm SIMD128 (`-O3`, bare DSP): `56.28 us` (`47.4x` RT)
 - **W6 (`comp_lim`)**
-  - Alien Wasm unshared (full ABI, `5,394 B`): `5.76 us` median (`463.2x` RT; `1.26x` faster than bare C++ Wasm)
-  - Alien Wasm shared (full ABI, `5,406 B`): `5.76 us` (`463.1x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `7.24 us` (`368.4x` RT)
+  - Alien Wasm unshared (full ABI, `5,394 B`): `5.83 us` median (`457.5x` RT; `1.27x` faster than bare C++ Wasm)
+  - Alien Wasm shared (full ABI, `5,406 B`): `5.83 us` (`457.3x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `7.38 us` (`361.3x` RT)
 
 ### WebAssembly SIMD128 in JavaScriptCore (`bun` 1.3.11, `unfused`, 0-ULP across 512 frames vs `audio_rt.sched` & C++)
 
 - **W1 (`biquad8`)**
-  - Alien Wasm unshared (full ABI + W1 history, `12,486 B`): `2.66 us` median (`1,003.1x` RT; `3.91x` faster than C++ Wasm)
-  - Alien Wasm shared (full ABI + W1 history, `12,498 B`): `2.70 us` (`986.4x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `10.40 us` (`256.4x` RT)
+  - Alien Wasm unshared (full ABI + W1 history, `12,486 B`): `2.71 us` median (`984.4x` RT; `3.84x` faster than C++ Wasm)
+  - Alien Wasm shared (full ABI + W1 history, `12,498 B`): `2.71 us` (`983.7x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `10.41 us` (`256.2x` RT)
 - **W2 (`svf16`)**
-  - Alien Wasm unshared (full ABI, `4,845 B`): `1.85 us` median (`1,437.8x` RT; `1.28x` faster than C++ SIMD128, `1.95x` C++ scalar)
-  - Alien Wasm shared (full ABI, `4,857 B`): `1.85 us` (`1,440.0x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `3.61 us` (`738.7x` RT)
-  - C++ Wasm SIMD128 (`-O3`, bare DSP): `2.38 us` (`1,119.3x` RT)
+  - Alien Wasm unshared (full ABI, `4,845 B`): `1.85 us` median (`1,439.0x` RT; `1.28x` faster than C++ SIMD128, `1.95x` C++ scalar)
+  - Alien Wasm shared (full ABI, `4,857 B`): `1.85 us` (`1,441.9x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `3.61 us` (`738.4x` RT)
+  - C++ Wasm SIMD128 (`-O3`, bare DSP): `2.38 us` (`1,121.0x` RT)
 - **W3 (`synth64`)**
-  - Alien Wasm unshared (full ABI, `10,240 B`): `46.14 us` median (`57.8x` RT; `1.23x` faster than C++ SIMD128, `1.94x` C++ scalar)
-  - Alien Wasm shared (full ABI, `10,252 B`): `46.15 us` (`57.8x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `89.39 us` (`29.8x` RT)
-  - C++ Wasm SIMD128 (`-O3`, bare DSP): `56.86 us` (`46.9x` RT)
+  - Alien Wasm unshared (full ABI, `10,240 B`): `46.22 us` median (`57.7x` RT; `1.23x` faster than C++ SIMD128, `1.94x` C++ scalar)
+  - Alien Wasm shared (full ABI, `10,252 B`): `46.25 us` (`57.7x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `89.77 us` (`29.7x` RT)
+  - C++ Wasm SIMD128 (`-O3`, bare DSP): `57.02 us` (`46.8x` RT)
 - **W6 (`comp_lim`)**
-  - Alien Wasm unshared (full ABI, `5,394 B`): `5.45 us` median (`489.6x` RT; `1.56x` faster than bare C++ Wasm)
-  - Alien Wasm shared (full ABI, `5,406 B`): `6.40 us` (`416.9x` RT)
-  - C++ Wasm scalar (`-O3`, bare DSP): `8.51 us` (`313.4x` RT)
+  - Alien Wasm unshared (full ABI, `5,394 B`): `5.48 us` median (`486.7x` RT; `1.55x` faster than bare C++ Wasm)
+  - Alien Wasm shared (full ABI, `5,406 B`): `6.47 us` (`412.0x` RT)
+  - C++ Wasm scalar (`-O3`, bare DSP): `8.52 us` (`313.1x` RT)
 
 The shared LLVM C++ wasm32 bundle (`cpp_matched.cc` containing all 6 comparator functions) is `9,696` bytes (`cpp_wasm_bundle_bytes` in `results.json`).
 

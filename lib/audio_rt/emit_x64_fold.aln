@@ -823,7 +823,7 @@
                                (b1 (enc/x-vroundss-rr b 2 rx rx 9))
                                (b2 (if (ra/LocSlot-is-reg sl-kf)
                                      (enc/x-vcvttss2si b1 (ra/LocSlot-idx sl-kf) 2)
-                                     (store-slot-raw (enc/x-vcvttss2si b1 (ops/SCR-G0) 2) sl-kf (ops/SCR-G0) loc-base stride ymm-p)))
+                                     (store-slot-raw (enc/x-vcvttss2si b1 (ops/SCR-G0) 2) sl-kf (ops/SCR-G0) loc-base stride nil)))
                                (b3 (enc/x-vfp-rr (enc/x-vfp-rr b2 0 87 3 3 3) 2 88 2 2 3))
                                (b4 (if (ra/LocSlot-is-reg sl-rf)
                                      (enc/x-vfp-rr b3 2 92 (ra/LocSlot-idx sl-rf) rx 2)
@@ -1052,9 +1052,9 @@
       ((fx> (or (map-get lu-map cur) cur) end-idx) nil)
       (t (lut-temps-dead-p lu-map (fx+ cur 1) end-idx keep))))
 
-  ;; Check all `LutTab` base vars exist in `env` and no table needs both `RDI` for `Lconst` and `RDI` for `base-var`.
+  ;; Check all `LutTab` base vars exist in `env`, all tables share uniform `mbits`, and none double-uses `RDI`.
   (def- lut-tabs-valid-p ((p sc/Program) (remap (map str str)) (kregs (map str i64))
-                          (env (map str ra/LocSlot)) (tabs (list LutTab))) -> bool
+                          (env (map str ra/LocSlot)) (tabs (list LutTab)) (want-mbits i64)) -> bool
     (if (null tabs) t
       (let* ((tb (car tabs))
              (bv (LutTab-base-var tb))
@@ -1062,9 +1062,10 @@
              (r (ir/kernel-find-region (sc/program-kernel p) rnm))
              (is-k (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))))
              (kreg (or (map-get kregs rnm) -1))
-             (bv-ok (or (equal bv "") (not (null (map-get env bv))))))
-        (if (and (not (null r)) bv-ok (not (and is-k (fx< kreg 0) (not (equal bv "")))))
-          (lut-tabs-valid-p p remap kregs env (cdr tabs)) nil))))
+             (bv-ok (or (equal bv "") (not (null (map-get env bv)))))
+             (mb-ok (fx= (LutTab-mbits tb) want-mbits)))
+        (if (and (not (null r)) bv-ok mb-ok (not (and is-k (fx< kreg 0) (not (equal bv "")))))
+          (lut-tabs-valid-p p remap kregs env (cdr tabs) want-mbits) nil))))
 
   ;; Allocate YMM `LocSlot`s for `tabs` -> `(pairs . lp-out)` where each pair is `(LutTab . LocSlot)`.
   (def- alloc-lut-slots ((tabs (list LutTab)) (lp ra/LocPool) (vcap i64) (gcap i64)
@@ -1102,7 +1103,7 @@
                  (let* ((bsl (or (map-get env bv) (error "emit_x64_fold: missing lut base var")))
                         (ba (if (ra/LocSlot-is-reg bsl)
                               (enc/x-mov-rr b0 0 (enc/RDI) (ra/LocSlot-idx bsl))
-                              (load-slot-raw b0 bsl (enc/RDI) loc-base stride t)))
+                              (load-slot-raw b0 bsl (enc/RDI) loc-base stride nil)))
                         (bb (emit-clamp-edi ba ib bv (LutTab-base-lo tb) (LutTab-base-hi tb)))
                         (bc (enc/x-shift-ri bb 4 0 (enc/RDI) (LutTab-base-sh tb))))
                    (enc/x-alu-rr (enc/x-alu-rr (enc/x-alu-rr (enc/x-alu-rr bc 0 0 0 (enc/RDI)) 0 0 1 (enc/RDI))
@@ -1144,7 +1145,10 @@
     (let* ((b1 (enc/x-vpextrd (enc/x-vpextrd (enc/x-vpextrd (enc/x-vmovd-rx b 0 src-xmm) 1 src-xmm 1) 2 src-xmm 2) 6 src-xmm 3))
            (r0 (emit-lut-group b1 p remap loc-base stride ib kregs env a0 half t)))
       (if (null a1) (car r0)
-        (let ((b2 (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (car r0) 0 0 0 1) 0 0 1 1) 0 0 2 1) 0 0 6 1)))
+        (let* ((b1a (if (and (not (null a0)) (cdr r0))
+                      (enc/x-vpextrd (enc/x-vpextrd (enc/x-vpextrd (enc/x-vmovd-rx (car r0) 0 src-xmm) 1 src-xmm 1) 2 src-xmm 2) 6 src-xmm 3)
+                      (car r0)))
+               (b2 (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri b1a 0 0 0 1) 0 0 1 1) 0 0 2 1) 0 0 6 1)))
           (car (emit-lut-group b2 p remap loc-base stride ib kregs env a1 half t))))))
 
   ;; Emit 8-wide YMM `safe32` on every `LutTab` output marked `safe-p` (runs after both halves when `ymm2/3` are dead).
@@ -1243,7 +1247,9 @@
                                                       (keep0 (map-put (map) (fx+ idx vf-pos) t))
                                                       (keep (letrec-keep-pos tabs-out idx keep0)))
                                                  (if (and (lut-temps-dead-p lu-map idx end-idx keep)
-                                                          (lut-tabs-valid-p p remap kregs env tabs-out))
+                                                          (not (null tabs-out))
+                                                          (lut-tabs-valid-p p remap kregs env tabs-out
+                                                                            (LutTab-mbits (car tabs-out))))
                                                    (let* ((sl-vs (or (map-get env vs-nm) (error "emit_x64_fold: missing vs")))
                                                           (b0 (if (ra/LocSlot-is-reg sl-vs) b
                                                                 (enc/x-vmov256-rm b 16 0 (enc/RSP)
