@@ -2685,3 +2685,275 @@
        (null lmod)
        (not (xav-rt-image-fpx-p rt-tbls))
        (xav-amir-raw-s-fns-p mir-fns llmaps fn-entries code-lbls)))
+
+;; Tier-A negative pins for effectful/parallel/ACR/JIT/cross-unit forwarding-closure arity widening branches.
+(def- xav-a64-neg-sa-ind-pub-v ((s64 str)) -> list
+  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (g2 '((lbl "xfn_g2") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (err "forbidden store through static code/data label address x0")
+         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (sp-w4 '((lbl "xfn_sp_w4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                  (movz 3 7 0) (stp-off 3 1 29 -6) (stp-off 3 3 29 -4) (movz 1 4 0) (sub-i 2 29 48)
+                  (bl "rt_call_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-bclo4 (lambda ((nm str) (clbl str)) -> list
+                     (list nm nil
+                       (xav-a64-v2-sa-multi-dump s64
+                         (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
+                           (list "xfn_d"
+                             (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                               '(adr-lbl 0 "xfn_g2") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                               '(mov-rr 1 0) (list 'adr-lbl-add 0 clbl 4) '(bl "xfn_sp_w4") '(movz 5 7 0) '(str-x 5 0 0)
+                               '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
+         (mk-rt4 (lambda ((nm str) (rlbl str)) -> list
+                   (list nm nil
+                     (xav-a64-v2-sa-multi-dump-gc s64 (put (map) "xfn_d" (cons 2 7))
+                       (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
+                         (list "xfn_d"
+                           (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                             '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                             '(adr-lbl 0 "xfn_g2") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                             '(stur-x 0 29 -24) (list 'adr-lbl 0 rlbl) '(movz 1 4 0) '(movz 2 0 0) '(movz 3 7 0)
+                             '(bl "rt_alloc_clo") '(ldur-x 1 29 -24) '(bl "xfn_sp_w4") '(movz 5 7 0) '(str-x 5 0 0)
+                             '(movz 0 7 0) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err))))
+    (list
+      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-pfold-callclo-argc" "rt_clo_pfold")
+      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-acr-pfold-callclo-argc" "rt_acr_clo_pfold")
+      (funcall mk-rt4 "a64-neg-sa-pin-rtb-pfold-alloc-clo" "rt_b_pfold")
+      (funcall mk-rt4 "a64-neg-sa-pin-rtacr-pfold-alloc-clo" "rt_acr_pfold")
+      ;; Tier-A `bl "rt_b_xa_jit_call"` returning a JIT forwarding closure called with arity-0 `xfn_g0`.
+      (list "a64-neg-sa-pin-jit-call-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (bl "rt_b_xa_jit_call")
+                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
+      ;; Tier-A AIR-free `adr-lbl 0 "xfn:ext_fwd"` wrapped in `rt_alloc_clo` forwarding to arity-0 `xfn_g0`.
+      (list "a64-neg-sa-pin-ext-adr-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -24) (adr-lbl 0 "xfn:ext_fwd") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
+      ;; Tier-A AIR-free cross-unit `bl "xfn:ext_get_fwd"` returning a foreign forwarder called with arity-0 `xfn_g0`.
+      (list "a64-neg-sa-pin-ext-call-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (bl "xfn:ext_get_fwd")
+                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;; Tier-A negative pins for conditional tail calls (`cbz`, `cbnz`, `bcond`, `tbz`, `tbnz`) to JIT/cross-unit/channel
+;; targets and for every runtime value channel (`rt_b_recv*`, `rt_acr_recv`, `rt_ffi_handle_{get,take}`,
+;; `rt_ffi_state_get`, their builtin closures and `adr-lbl` code entries, and `clo-aoc` return widening).
+(def- xav-a64-neg-sa-ind-pub-w () -> list
+  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (err "forbidden store through static code/data label address x0")
+         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-ct (lambda ((nm str) (ct list)) -> list
+                  (list nm nil
+                    (xav-a64-v2-sa-mv-dump
+                      (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+                        (list "xfn_w"
+                          (append '((lbl "xfn_w") (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0)
+                                    (movz 5 7 0) (movz 6 7 0) (movz 7 7 0))
+                            (append ct '((movz 0 7 0) (ret)))))
+                        (list "xfn_d"
+                          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                            (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                            (stur-x 0 29 -24) (movz 0 0 0) (bl "xfn_w") (ldur-x 1 29 -24)
+                            (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)))
+         (mk-bl (lambda ((nm str) (rt str)) -> list
+                  (list nm nil
+                    (xav-a64-v2-sa-mv-dump
+                      (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+                        (list "xfn_d"
+                          (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                            '(adr-lbl 0 "xfn_g0") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                            '(stur-x 0 29 -24) '(movz 0 7 0) (list 'bl rt) '(ldur-x 1 29 -24)
+                            '(bl "xfn_sp_w") '(movz 5 7 0) '(str-x 5 0 0)
+                            '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
+         (mk-bclo (lambda ((nm str) (clbl str)) -> list
+                    (list nm nil
+                      (xav-a64-v2-sa-mv-dump
+                        (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+                          (list "xfn_d"
+                            (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                              '(adr-lbl 0 "xfn_g0") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                              '(stur-x 0 29 -24) (list 'adr-lbl-add 0 clbl 4) '(movz 1 0 0) '(sub-i 2 29 32)
+                              '(bl "rt_call_clo") '(ldur-x 1 29 -24) '(bl "xfn_sp_w") '(movz 5 7 0) '(str-x 5 0 0)
+                              '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
+         (mk-adr (lambda ((nm str) (rlbl str)) -> list
+                   (list nm nil
+                     (xav-a64-v2-sa-mv-dump
+                       (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+                         (list "xfn_d"
+                           (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                             '(adr-lbl 0 "xfn_g0") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                             '(stur-x 0 29 -24) (list 'adr-lbl 0 rlbl) '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0)
+                             '(bl "rt_alloc_clo") '(movz 1 0 0) '(sub-i 2 29 32) '(bl "rt_call_clo")
+                             '(ldur-x 1 29 -24) '(bl "xfn_sp_w") '(movz 5 7 0) '(str-x 5 0 0)
+                             '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err))))
+    (list
+      (funcall mk-ct "a64-neg-sa-pin-cbz-ext-call-fwd" '((cbz 0 "xfn:ext_get_fwd")))
+      (funcall mk-ct "a64-neg-sa-pin-cbnz-ext-call-fwd" '((cbnz 0 "xfn:ext_get_fwd")))
+      (funcall mk-ct "a64-neg-sa-pin-bcond-ext-call-fwd" '((cmp-i 0 0) (bcond "eq" "xfn:ext_get_fwd")))
+      (funcall mk-ct "a64-neg-sa-pin-tbz-jit-call-fwd" '((tbz 0 0 "rt_b_xa_jit_call")))
+      (funcall mk-ct "a64-neg-sa-pin-tbnz-jit-sb-fwd" '((movz 0 0 0) (tbnz 1 0 "rt_b_xa_jit_sandbox")))
+      (funcall mk-ct "a64-neg-sa-pin-cbz-recv-fwd" '((cbz 0 "rt_b_recv")))
+      (funcall mk-ct "a64-neg-sa-pin-tbz-ffi-state-fwd" '((tbz 0 0 "rt_ffi_state_get")))
+      (funcall mk-bl "a64-neg-sa-pin-rt-recv-fwd" "rt_b_recv")
+      (funcall mk-bl "a64-neg-sa-pin-rt-recv-to-fwd" "rt_b_recv_timeout")
+      (funcall mk-bl "a64-neg-sa-pin-rt-recv-dl-fwd" "rt_b_recv_deadline")
+      (funcall mk-bl "a64-neg-sa-pin-rt-recv-raw-fwd" "rt_b_recv_mbox_raw")
+      (funcall mk-bl "a64-neg-sa-pin-rt-recv-stash-fwd" "rt_b_recv_stash_take")
+      (funcall mk-bl "a64-neg-sa-pin-rt-acr-recv-fwd" "rt_acr_recv")
+      (funcall mk-bl "a64-neg-sa-pin-rt-ffi-hget-fwd" "rt_ffi_handle_get")
+      (funcall mk-bl "a64-neg-sa-pin-rt-ffi-htake-fwd" "rt_ffi_handle_take")
+      (funcall mk-bl "a64-neg-sa-pin-rt-ffi-sget-fwd" "rt_ffi_state_get")
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-recv-fwd" "rt_clo_recv")
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-acr-recv-fwd" "rt_acr_clo_recv")
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-ffi-sget-fwd" "rt_clo_ffi_state_get")
+      (funcall mk-adr "a64-neg-sa-pin-adr-recv-fwd" "rt_b_recv")
+      (funcall mk-adr "a64-neg-sa-pin-adr-acr-recv-fwd" "rt_acr_recv")
+      (funcall mk-adr "a64-neg-sa-pin-adr-ffi-sget-fwd" "rt_ffi_state_get")
+      ;; Runtime channel return widening must also file `clo-aoc` under `-1` (arity-1 `xfn_id1` called at arity 2).
+      (list "a64-neg-sa-pin-chan-aoc-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_id1" '((lbl "xfn_id1") (ret)))
+            (list "xfn_sp_w2"
+              '((lbl "xfn_sp_w2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (stp-off 1 2 29 -4) (movz 1 2 0) (sub-i 2 29 32) (bl "rt_call_clo")
+                (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_id1") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -24) (bl "rt_ffi_state_get") (ldur-x 2 29 -24) (adr-lbl-add 1 "xstr_0" 2)
+                (bl "xfn_sp_w2") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;; Negative pins covering every forwarding suffix (`map_fold`, `pvec_fold`, `sort`, `xa_try`, `force`, `future`,
+;; `par_run`, `pmap`, `pmap_vec`, `spawn`, `xa_jit_*`), the `rt_b_xa_jit_` prefix, and 50-bit MV `clo-oc` bits 40..49.
+(def- xav-a64-neg-sa-ind-pub-x ((s64 str)) -> list
+  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (err "forbidden store through static code/data label address x0")
+         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (mk-bclo (lambda ((nm str) (strict bool) (clbl str) (k i64)) -> list
+                    (list nm strict
+                      (xav-a64-v2-sa-multi-dump s64
+                        (list (list "xfn_g0" g0)
+                          (list "xfn_sp_wk"
+                            (list '(lbl "xfn_sp_wk") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                              '(movz 3 7 0) '(stp-off 1 3 29 -6) '(stp-off 3 3 29 -4) (list 'movz 1 k 0)
+                              '(sub-i 2 29 48) '(bl "rt_call_clo") '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                          (list "xfn_d"
+                            (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                              '(adr-lbl 0 "xfn_g0") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                              '(mov-rr 1 0) (list 'adr-lbl-add 0 clbl 4) '(bl "xfn_sp_wk") '(movz 5 7 0) '(str-x 5 0 0)
+                              '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
+         (mk-jit-bclo (lambda ((nm str) (clbl str) (k i64)) -> list
+                        (list nm nil
+                          (xav-a64-v2-sa-mv-dump
+                            (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+                              (list "xfn_d"
+                                (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                                  '(adr-lbl 0 "xfn_g0") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                                  '(stur-x 0 29 -48) '(movz 3 7 0) '(stp-off 3 3 29 -4) '(stur-x 3 29 -16)
+                                  (list 'adr-lbl-add 0 clbl 4) (list 'movz 1 k 0) '(sub-i 2 29 32) '(bl "rt_call_clo")
+                                  '(ldur-x 1 29 -48) '(bl "xfn_sp_w") '(movz 5 7 0) '(str-x 5 0 0)
+                                  '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
+         (mv1 '((lbl "xfn_mv1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (mov-rr 1 0) (movz 0 7 0) (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-map-fold-argc" t "rt_clo_map_fold" 3)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-pvec-fold-argc" t "rt_clo_pvec_fold" 3)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-sort-argc" t "rt_clo_sort" 2)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-xa-try-argc" nil "rt_clo_xa_try" 1)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-future-argc" nil "rt_clo_future" 1)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-par-run-argc" nil "rt_clo_par_run" 1)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-pmap-argc" nil "rt_clo_pmap" 2)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-pmap-vec-argc" nil "rt_clo_pmap_vec" 2)
+      (funcall mk-bclo "a64-neg-sa-pin-bclo-spawn-argc" nil "rt_clo_spawn" 2)
+      ;; `rt_clo_force` at arity 1 forcing a future created by `rt_b_future` from arity-0 `xfn_g0`.
+      (list "a64-neg-sa-pin-bclo-force-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (bl "rt_b_future") (mov-rr 1 0) (adr-lbl-add 0 "rt_clo_force" 4)
+                (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
+      (funcall mk-jit-bclo "a64-neg-sa-pin-bclo-jit-call-argc" "rt_clo_xa_jit_call" 3)
+      (funcall mk-jit-bclo "a64-neg-sa-pin-bclo-jit-sb-argc" "rt_clo_xa_jit_sandbox" 1)
+      (funcall mk-jit-bclo "a64-neg-sa-pin-bclo-jit-sbs-argc" "rt_clo_xa_jit_sandbox_stats" 1)
+      (funcall mk-jit-bclo "a64-neg-sa-pin-bclo-jit-sbi-argc" "rt_clo_xa_jit_sandbox_isolated" 1)
+      ;; `bl "rt_b_xa_jit_sandbox"` pins the `"rt_b_xa_jit_"` prefix (not only `rt_b_xa_jit_call`).
+      (list "a64-neg-sa-pin-jit-sb-call-fwd-argc" nil
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -24) (movz 0 0 0) (movz 1 7 0) (bl "rt_b_xa_jit_sandbox")
+                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
+      ;; Shifted `map_fold` sink via `rt_clo_map_fold` (arity-3 sink receives `xstr_0+2` at `argv[1]`).
+      (list "a64-neg-sa-pin-bclo-map-fold-stin" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list (list "xfn_st3" '((lbl "xfn_st3") (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (ret)))
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                (adr-lbl 0 "xfn_st3") (movz 1 3 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (adr-lbl-add 3 "xstr_0" 2) (movz 4 7 0) (stp-off 0 3 29 -6) (stur-x 4 29 -32)
+                (adr-lbl-add 0 "rt_clo_map_fold" 4) (movz 1 3 0) (sub-i 2 29 48) (bl "rt_call_clo")
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address in staged arguments to rt_call_clo (stores through parameter)")
+      ;; 50-bit `clo-oc` MV channel (bits 40..49) in main pass (`blr` -> `x1` MV receive -> store `x1`).
+      (list "a64-neg-sa-pin-arity-oc-mv-x1" t
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_mv1" mv1)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl 0 "xfn_mv1") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                (adr-lbl-add 0 "xstr_0" 2) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                (str-x 31 28 224) (ldur-x 16 9 4) (blr 16)
+                (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq")
+                (csel 1 1 16 "gt") (str-x 31 28 224) (movz 5 7 0) (str-x 5 1 0)
+                (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; 50-bit `clo-oc` MV channel (bits 40..49) in summary pass (`xfn_w` forwards MV `x1` in `x0`) + `oc-widen-fwd` c4.
+      (list "a64-neg-sa-pin-arity-oc-mv-x1-fwd" t
+        (xav-a64-v2-sa-mv-dump
+          (list (list "xfn_mv1" mv1)
+            (list "xfn_w"
+              '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (stp-off 0 1 29 -4) (adr-lbl-add 0 "rt_clo_funcall" 4)
+                (movz 1 2 0) (sub-i 2 29 32) (str-x 31 28 224) (bl "rt_call_clo")
+                (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq")
+                (csel 0 1 16 "gt") (str-x 31 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl 0 "xfn_mv1") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (adr-lbl-add 1 "xstr_0" 2) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
