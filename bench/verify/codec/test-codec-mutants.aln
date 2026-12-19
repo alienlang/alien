@@ -82,7 +82,7 @@
     "         ((p3 !i32-vec) (i32-vec-set p2 2 12))\n"
     "         (p4 (i32-vec-set p3 3 13)))\n"
     "    (and (ce/lz4-plan-valid? src p4 2) (check-roundtrip src p4 2))))\n"
-    ";; Scaling check at 64 KiB, 1 MiB, and 8 MiB (run under ALIEN_GC_STATS=1 for exact zero-copy alloc assertion)\n"
+    ";; Scaling check at 64 KiB, 1 MiB, and 8 MiB for BOTH literal-only and match-plan (run under ALIEN_GC_STATS=1)\n"
     "(def check-scale ((n i64)) -> i64 !io\n"
     "  (let* ((src (fill-rle (u8-vec-make n 65) 0 n 4))\n"
     "         ((p0 !i32-vec) (i32-vec-make 3 0))\n"
@@ -90,7 +90,16 @@
     "         (t0 (sys-time-ns))\n"
     "         (r (ce/checked-emit-lz4-block src p 1))\n"
     "         (t1 (sys-time-ns))\n"
-    "         (ms (fx/ (fx- t1 t0) 1000000)))\n"
+    "         (ms-lit (fx/ (fx- t1 t0) 1000000))\n"
+    "         ((m0 !i32-vec) (i32-vec-make 6 0))\n"
+    "         ((m1 !i32-vec) (i32-vec-set m0 0 4))\n"
+    "         ((m2 !i32-vec) (i32-vec-set m1 1 4))\n"
+    "         ((m3 !i32-vec) (i32-vec-set m2 2 (fx- n 9)))\n"
+    "         (mp (i32-vec-set m3 3 5))\n"
+    "         (t2 (sys-time-ns))\n"
+    "         (rm (ce/checked-emit-lz4-block src mp 2))\n"
+    "         (t3 (sys-time-ns))\n"
+    "         (ms-m (fx/ (fx- t3 t2) 1000000)))\n"
     "    (match r\n"
     "      ((res/Err e) (error e))\n"
     "      ((res/Ok wire)\n"
@@ -98,9 +107,18 @@
     "          (match (lz4/block-decompress (bytes-from-tvec wire 0 wlen))\n"
     "            ((res/Err e) (error e))\n"
     "            ((res/Ok dec)\n"
-    "              (if (and (fx= (len dec) n) (verify-bytes dec src 0 n))\n"
-    "                (progn (print (cat \"SCALE n=\" (str n) \" wire=\" (str wlen) \" ms=\" (str ms))) ms)\n"
-    "                (error (cat \"scale failure n=\" (str n)))))))))))\n"
+    "              (if (not (and (fx= (len dec) n) (verify-bytes dec src 0 n)))\n"
+    "                (error (cat \"scale lit failure n=\" (str n)))\n"
+    "                (match rm\n"
+    "                  ((res/Err e) (error e))\n"
+    "                  ((res/Ok mwire)\n"
+    "                    (let ((mwlen (u8-vec-len mwire)))\n"
+    "                      (match (lz4/block-decompress (bytes-from-tvec mwire 0 mwlen))\n"
+    "                        ((res/Err e) (error e))\n"
+    "                        ((res/Ok mdec)\n"
+    "                          (if (and (fx= (len mdec) n) (verify-bytes mdec src 0 n))\n"
+    "                            (progn (print (cat \"SCALE n=\" (str n) \" lit_wire=\" (str wlen) \" lit_ms=\" (str ms-lit) \" match_wire=\" (str mwlen) \" match_ms=\" (str ms-m))) ms-lit)\n"
+    "                            (error (cat \"scale match failure n=\" (str n)))))))))))))))))\n"
     "(def main () -> i64 !io\n"
     "  ;; M4 runtime dual-oracle: 61-bit fixnum wraparound (pos = 10, lit-len = 2^60 - 1) MUST return nil, zero trap!\n"
     "  (if (ce/check-lit-span 100 10 1152921504606846975) (error \"M4 runtime wraparound failed\") 0)\n"
@@ -156,9 +174,10 @@
     "        | [_] => none\n"))
 
 ;; Run one semantic mutant: patch lib/codec_emit.aln -> expand -> alien-lean extract (MUST succeed rc=0) ->
-;; compile MutantExtracted.olean -> run Lean oracle theorem (MUST FAIL rc!=0 on the mutant!).
+;; compile MutantExtracted.olean -> prove BOTH (1) control oracle FAILS (rc!=0) AND (2) constructive refutation
+;; witness (proving the exact corrupted mutant output) PASSES (rc=0) on Lean 4.36.0!
 (def- run-mutant ((alien str) (alen str) (lean str) (roots str) (cache str) (dir str)
-                  (orig str) (tag str) (old-s str) (new-s str) (oracle str)) -> i64 (!io !fs !exec !try)
+                  (orig str) (tag str) (old-s str) (new-s str) (oracle str) (refute str)) -> i64 (!io !fs !exec !try)
   (let* ((mdir (cat dir "/" tag))
          (_ (sh/mkdir-p mdir))
          (msrc (cat mdir "/codec_emit.aln"))
@@ -166,6 +185,7 @@
          (mext (cat mdir "/MutantExtracted.lean"))
          (mole (cat mdir "/MutantExtracted.olean"))
          (mora (cat mdir "/Oracle.lean"))
+         (mref (cat mdir "/Refute.lean"))
          (patched (replace-once orig old-s new-s tag)))
     (sh/write-atomic msrc patched 420)
     (must-exec (list alien "--expand-macros" "--file" msrc "--lib-dir" "lib" "--out" mexp) (cat tag " expand"))
@@ -175,9 +195,35 @@
                (cat tag " compile MutantExtracted"))
     (sh/write-atomic mora (cat (lean-wire-prefix) "\n" oracle "\n") 420)
     (let ((r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" cache ":" mdir) lean mora) "")))
-      (if (not (fx= (at r 0) 0))
-        (progn (print (cat "[PASS] mutant " tag " KILLED by Lean 4.36.0 oracle")) 0)
-        (error (cat "[FAIL] mutant " tag " SURVIVED oracle (exit 0)!"))))))
+      (if (fx= (at r 0) 0)
+        (error (cat "[FAIL] mutant " tag " SURVIVED control oracle (exit 0)!"))
+        0))
+    (sh/write-atomic mref (cat (lean-wire-prefix) "\n" refute "\n") 420)
+    (must-exec (list "/usr/bin/env" (cat "LEAN_PATH=" cache ":" mdir) lean mref)
+               (cat tag " constructive refutation witness"))
+    (print (cat "[PASS] mutant " tag " KILLED (oracle rejected + constructive refutation proved on Lean 4.36.0)"))
+    0))
+
+;; True runtime dual-oracle kill for M4: compile mutated M4/codec_emit.aln at -O2 --strict-types and prove
+;; runtime 61-bit fixnum wraparound causes `(check-lit-span 100 10 2^60-1)` to return `t` (corrupted)!
+(def- run-m4-runtime-kill ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((mdir (cat dir "/M4"))
+         (probe (cat mdir "/m4_probe.aln"))
+         (pbin (cat mdir "/m4_probe"))
+         (src (cat
+                "(import codec_emit :as ce)\n"
+                "(def main () -> i64 !io\n"
+                "  (if (ce/check-lit-span 100 10 1152921504606846975)\n"
+                "    (progn (print \"M4_RUNTIME_WRAP_REPRODUCED\") 0)\n"
+                "    (error \"M4 mutant did not wrap at runtime\")))\n"
+                "(main)\n")))
+    (sh/write-atomic probe src 420)
+    (must-exec (list alien "-O2" "--strict-types" "--lib-dir" mdir "--lib-dir" "lib" "--file" probe "--bin" pbin)
+               "compile M4 runtime probe")
+    (let ((out (must-exec (list pbin) "run M4 runtime probe")))
+      (if (fx>= (s/index-of out "M4_RUNTIME_WRAP_REPRODUCED") 0)
+        (progn (print "[PASS] mutant M4 RUNTIME DUAL-ORACLE KILLED (mutated fx+ wrapped to true at -O2)") 0)
+        (error (cat "[FAIL] M4 runtime dual-oracle mismatch: " out))))))
 
 ;; Join lines with newline separator.
 (def- join-lines ((xs (list str)) (acc str)) -> str
@@ -200,46 +246,67 @@
                "control compile MutantExtracted")
     (sh/write-atomic cora (cat (lean-wire-prefix) "\n" (join-lines oracles "") "\n") 420)
     (must-exec (list "/usr/bin/env" (cat "LEAN_PATH=" cache ":" cdir) lean cora)
-               "control all 14 oracles PASS on unmutated lib/codec_emit.aln")
-    (print "[PASS] Control: all 14/14 killing oracles PASS (rc=0) on unmutated lib/codec_emit.aln")
+               "control all 15 oracles PASS on unmutated lib/codec_emit.aln")
+    (print "[PASS] Control: all 15/15 killing oracles PASS (rc=0) on unmutated lib/codec_emit.aln")
     0))
 
-;; Run all 14 semantic mutants M1..M14 after proving every oracle passes on unmutated control.
+;; Run all 15 semantic mutants M1..M15 after proving every oracle passes on unmutated control.
+;; Every mutant MUST both fail its control oracle AND prove its constructive refutation witness!
 (def- run-all-mutants ((alien str) (alen str) (lean str) (roots str) (cache str) (dir str) (orig str)) -> i64 (!io !fs !exec !try)
   (let* ((o1 "theorem kill_m1 : codec_emit_check_match_meta_typed 16 8 0 4 65535 4 16 = false := by rfl")
+         (w1 "theorem refute_m1 : codec_emit_check_match_meta_typed 16 8 0 4 65535 4 16 = true := by rfl")
          (o2 "theorem kill_m2 : codec_emit_check_match_meta_typed 16 4 5 4 65535 4 16 = false := by rfl")
+         (w2 "theorem refute_m2 : codec_emit_check_match_meta_typed 16 4 5 4 65535 4 16 = true := by rfl")
          (o3 "theorem kill_m3 : codec_emit_check_match_meta_typed 100 50 40 4 32 4 100 = false := by rfl")
-         (o4 "theorem kill_m4 [AValModel] : codec_emit_check_lit_span (AVal.int 100) (AVal.int 10) (AVal.int (2 ^ 60 - 1)) = AVal.nil := by unfold codec_emit_check_lit_span; simp [aGe, aLe, aBool, aTruth, aGuard, aRet61, aIn61, aSub, aFxSubInt, aFxWrap]")
+         (w3 "theorem refute_m3 : codec_emit_check_match_meta_typed 100 50 40 4 32 4 100 = true := by rfl")
+         (o4 "theorem kill_m4 [AValModel] : codec_emit_check_lit_span (AVal.int 100) (AVal.int 10) (AVal.int (2 ^ 60 - 1)) = AVal.nil := by unfold codec_emit_check_lit_span; simp [aGe, aLe, aBool, aTruth, aGuard, aIn61, aSub]")
+         (w4 "theorem refute_m4 [AValModel] : codec_emit_check_lit_span (AVal.int 100) (AVal.int 10) (AVal.int (2 ^ 60 - 1)) = aTrue := by unfold codec_emit_check_lit_span; simp [aGe, aLe, aBool, aTruth, aGuard, aIn61, aFxAddInt, aFxWrap, aFxHalf, aFxModVal]; decide")
          (o5 "theorem kill_m5 : codec_emit_checked_plan_valid_p_typed [65, 65, 65, 65] [4, 0, 0, 99] 1 65535 4 16 16 = false := by rfl")
+         (w5 "theorem refute_m5 : codec_emit_checked_plan_valid_p_typed [65, 65, 65, 65] [4, 0, 0, 99] 1 65535 4 16 16 = true := by unfold codec_emit_checked_plan_valid_p_typed codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_valid_bounds_p_typed, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed]; unfold codec_emit_validate_plan_loop_typed; rfl")
          (o6 "theorem kill_m6 : codec_emit_bytes_match_at_p_typed [65, 65, 65, 66] 1 1 3 = false := by unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap]; unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap]; unfold codec_emit_bytes_match_at_p_typed; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap]")
+         (w6 "theorem refute_m6 : codec_emit_bytes_match_at_p_typed [65, 65, 65, 66] 1 1 3 = true := by unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap]; unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap]; unfold codec_emit_bytes_match_at_p_typed; rfl")
          (o7 "theorem kill_m7 : codec_emit_checked_plan_valid_p_typed [65, 65, 65, 65] [0, 0, 0, 4, 0, 0] 2 65535 4 16 16 = false := by unfold codec_emit_checked_plan_valid_p_typed codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_valid_bounds_p_typed]")
+         (w7 "theorem refute_m7 : codec_emit_checked_plan_valid_p_typed [65, 65, 65, 65] [0, 0, 0, 4, 0, 0] 2 65535 4 16 16 = true := by unfold codec_emit_checked_plan_valid_p_typed codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_valid_bounds_p_typed, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed]; unfold codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed]; unfold codec_emit_validate_plan_loop_typed; rfl")
          (o8 "theorem kill_m8 : codec_emit_lz4_plan_valid_p_typed (List.replicate 16 65) [4, 4, 8, 4, 0, 0] 2 = false := by rfl")
+         (w8 "theorem refute_m8 : codec_emit_lz4_plan_valid_p_typed (List.replicate 16 65) [4, 4, 8, 4, 0, 0] 2 = true := by have hbm : codec_emit_bytes_match_at_p_typed [65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65] 4 4 8 = true := (by repeat (unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap])); simp only [List.replicate]; unfold codec_emit_lz4_plan_valid_p_typed; simp only [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap]; unfold codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed, codec_emit_check_match_meta_typed, hbm]; unfold codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed]; unfold codec_emit_validate_plan_loop_typed; rfl")
          (o9 "theorem kill_m9 : codec_emit_lz4_plan_valid_p_typed (List.replicate 15 65) [4, 4, 5, 6, 0, 0] 2 = false := by rfl")
+         (w9 "theorem refute_m9 : codec_emit_lz4_plan_valid_p_typed (List.replicate 15 65) [4, 4, 5, 6, 0, 0] 2 = true := by have hbm : codec_emit_bytes_match_at_p_typed [65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65] 4 4 5 = true := (by repeat (unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap])); simp only [List.replicate]; unfold codec_emit_lz4_plan_valid_p_typed; simp only [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap]; unfold codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed, codec_emit_check_match_meta_typed, hbm]; unfold codec_emit_validate_plan_loop_typed; simp [aU8VecLenTyped, aI32VecLenTyped, aI32VecRefTyped, aI32Wrap, codec_emit_check_seq_token_typed, codec_emit_check_lit_span_typed]; unfold codec_emit_validate_plan_loop_typed; rfl")
          (o10 "theorem kill_m10 : codec_emit_lz4_write_seq_typed [0, 0, 0] 0 [] 0 0 258 4 = [0, 2, 1] := by have h0 : ∀ out wp src pos, codec_emit_lz4_write_lits_typed out wp src pos 0 = out := (by intro o w s p; unfold codec_emit_lz4_write_lits_typed; rfl); unfold codec_emit_lz4_write_seq_typed; simp only [h0, aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; rfl")
-         (o11 "theorem kill_m11 : mReadExt (codec_emit_lz4_write_ext_typed [0, 0] 0 255) = some (255, []) := by unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap, mReadExt]; rfl")
-         (o12 "theorem kill_m12 : codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65] 0 1 4 3 1 4 8 1024 1025 1 = CodecEmitZstdseqstep.codec_emit_zstdseqstep (-1) 1 4 8 := by unfold codec_emit_zstd_check_and_step_repeat_typed; simp [aU8VecLenTyped, codec_emit_check_lit_span_typed, codec_emit_zstd_resolve_dist_typed, codec_emit_check_match_meta_typed]")
+         (w10 "theorem refute_m10 : codec_emit_lz4_write_seq_typed [0, 0, 0] 0 [] 0 0 258 4 = [0, 1, 2] := by have h0 : ∀ out wp src pos, codec_emit_lz4_write_lits_typed out wp src pos 0 = out := (by intro o w s p; unfold codec_emit_lz4_write_lits_typed; rfl); unfold codec_emit_lz4_write_seq_typed; simp only [h0, aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; rfl")
+         (o11 "theorem kill_m11 : mReadExt (codec_emit_lz4_write_ext_typed [0, 0] 0 255) = some (255, []) := by unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; rfl")
+         (w11 "theorem refute_m11 : mReadExt (codec_emit_lz4_write_ext_typed [0, 0] 0 255) = some (254, [0]) := by unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; unfold codec_emit_lz4_write_ext_typed; simp only [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]; rfl")
+         (o12 "theorem kill_m12 : codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65] 0 1 4 3 1 4 8 1024 1025 1 = CodecEmitZstdseqstep.codec_emit_zstdseqstep (-1) 1 4 8 := by unfold codec_emit_zstd_check_and_step_repeat_typed; simp only [aU8VecLenTyped, codec_emit_check_lit_span_typed, codec_emit_zstd_resolve_dist_typed, codec_emit_check_match_meta_typed]; rfl")
+         (w12 "theorem refute_m12 : codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65] 0 1 4 3 1 4 8 1024 1025 1 = CodecEmitZstdseqstep.codec_emit_zstdseqstep 4 1 1 4 := by have hbm : codec_emit_bytes_match_at_p_typed [65, 65, 65, 65] 1 1 3 = true := (by repeat (unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap])); unfold codec_emit_zstd_check_and_step_repeat_typed; simp [aU8VecLenTyped, codec_emit_check_lit_span_typed, codec_emit_zstd_resolve_dist_typed, codec_emit_check_match_meta_typed, codec_emit_zstd_next_r1_typed, codec_emit_zstd_next_r2_typed, codec_emit_zstd_next_r3_typed, hbm]")
          (o13 "theorem kill_m13 : codec_emit_zstd_resolve_dist_typed 1 0 1 4 8 = 0 := by rfl")
+         (w13 "theorem refute_m13 : codec_emit_zstd_resolve_dist_typed 1 0 1 4 8 = 8 := by rfl")
          (o14 "theorem kill_m14 : codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65, 65] 0 1 4 4 1 4 8 1024 10 7 = CodecEmitZstdseqstep.codec_emit_zstdseqstep (-1) 1 4 8 := by unfold codec_emit_zstd_check_and_step_repeat_typed; simp only [aU8VecLenTyped, codec_emit_check_lit_span_typed, codec_emit_zstd_resolve_dist_typed, codec_emit_check_match_meta_typed]; rfl")
-         (_ (verify-control-oracles alien alen lean roots cache dir (list o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14)))
-         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M1" "(>= dist 1)" "(>= dist 0)" o1))
-         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M2" "(<= dist pos)" "(<= dist (+ pos 1))" o2))
-         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M3" "(<= dist max-win)" "(<= dist (+ max-win 10))" o3))
-         (_ (run-mutant alien alen lean "codec_emit/check-lit-span" cache dir orig "M4" "(<= lit-len (- n pos))" "(<= (fx+ pos lit-len) n)" o4))
-         (_ (run-mutant alien alen lean "codec_emit/checked-plan-valid?" cache dir orig "M5" "(= (* n-toks 3) plen)" "(<= (* n-toks 3) plen)" o5))
-         (_ (run-mutant alien alen lean "codec_emit/bytes-match-at?" cache dir orig "M6" "(if (<= rem 0)\n      t" "(if (<= rem 1)\n      t" o6))
-         (_ (run-mutant alien alen lean "codec_emit/checked-plan-valid?" cache dir orig "M7" "(and (not is-last) (= ll 0) (= ml 0))" "(and nil (= ll 0) (= ml 0))" o7))
-         (_ (run-mutant alien alen lean "codec_emit/lz4-plan-valid?" cache dir orig "M8" "(>= last-ll 5)" "(>= last-ll 4)" o8))
-         (_ (run-mutant alien alen lean "codec_emit/lz4-plan-valid?" cache dir orig "M9" "(>= (+ last-ll prev-ml) 12)" "(>= (+ last-ll prev-ml) 11)" o9))
+         (w14 "theorem refute_m14 : codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65, 65] 0 1 4 4 1 4 8 1024 10 7 = CodecEmitZstdseqstep.codec_emit_zstdseqstep 5 1 1 4 := by have hbm : codec_emit_bytes_match_at_p_typed [65, 65, 65, 65, 65] 1 1 4 = true := (by repeat (unfold codec_emit_bytes_match_at_p_typed; dsimp only; simp [aU8VecLenTyped, aU8VecRefTyped, aU8Wrap])); unfold codec_emit_zstd_check_and_step_repeat_typed; simp [aU8VecLenTyped, codec_emit_check_lit_span_typed, codec_emit_zstd_resolve_dist_typed, codec_emit_check_match_meta_typed, codec_emit_zstd_next_r1_typed, codec_emit_zstd_next_r2_typed, codec_emit_zstd_next_r3_typed, hbm]")
+         (o15 "theorem kill_m15 : codec_emit_zstd_resolve_dist_typed 0 1 1 4 8 = 4 := by rfl")
+         (w15 "theorem refute_m15 : codec_emit_zstd_resolve_dist_typed 0 1 1 4 8 = 1 := by rfl")
+         (_ (verify-control-oracles alien alen lean roots cache dir (list o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14 o15)))
+         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M1" "(>= dist 1)" "(>= dist 0)" o1 w1))
+         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M2" "(<= dist pos)" "(<= dist (+ pos 1))" o2 w2))
+         (_ (run-mutant alien alen lean "codec_emit/check-match-meta" cache dir orig "M3" "(<= dist max-win)" "(<= dist (+ max-win 10))" o3 w3))
+         (_ (run-mutant alien alen lean "codec_emit/check-lit-span" cache dir orig "M4" "(<= lit-len (- n pos))" "(<= (fx+ pos lit-len) n)" o4 w4))
+         (_ (run-m4-runtime-kill alien dir))
+         (_ (run-mutant alien alen lean "codec_emit/checked-plan-valid?" cache dir orig "M5" "(= (* n-toks 3) plen)" "(<= (* n-toks 3) plen)" o5 w5))
+         (_ (run-mutant alien alen lean "codec_emit/bytes-match-at?" cache dir orig "M6" "(if (<= rem 0)\n      t" "(if (<= rem 1)\n      t" o6 w6))
+         (_ (run-mutant alien alen lean "codec_emit/checked-plan-valid?" cache dir orig "M7" "(and (not is-last) (= ll 0) (= ml 0))" "(and nil (= ll 0) (= ml 0))" o7 w7))
+         (_ (run-mutant alien alen lean "codec_emit/lz4-plan-valid?" cache dir orig "M8" "(>= last-ll 5)" "(>= last-ll 4)" o8 w8))
+         (_ (run-mutant alien alen lean "codec_emit/lz4-plan-valid?" cache dir orig "M9" "(>= (+ last-ll prev-ml) 12)" "(>= (+ last-ll prev-ml) 11)" o9 w9))
          (_ (run-mutant alien alen lean "codec_emit/lz4-write-seq" cache dir orig "M10"
               "(let* ((lo (mod dist 256))\n               (hi (/ dist 256))"
-              "(let* ((lo (/ dist 256))\n               (hi (mod dist 256))" o10))
+              "(let* ((lo (/ dist 256))\n               (hi (mod dist 256))" o10 w10))
          (_ (run-mutant alien alen lean "codec_emit/lz4-write-ext" cache dir orig "M11"
               "(lz4-write-ext (u8-vec-set out wp 255) (+ wp 1) (- rem 255))"
-              "(lz4-write-ext (u8-vec-set out wp 254) (+ wp 1) (- rem 255))" o11))
-         (_ (run-mutant alien alen lean "codec_emit/zstd-check-and-step-repeat" cache dir orig "M12" "(blk-cap (if (< win 131072) win 131072))" "(blk-cap 131072)" o12))
-         (_ (run-mutant alien alen lean "codec_emit/zstd-resolve-dist" cache dir orig "M13" "(if (<= off-val 0)\n      0" "(if (< off-val 0)\n      0" o13))
-         (_ (run-mutant alien alen lean "codec_emit/zstd-check-and-step-repeat" cache dir orig "M14" "(<= ml (- rem-blk rem-lits))" "(<= ml rem-blk)" o14)))
-    (print "[PASS] All 14/14 semantic mutants (M1..M14) extracted cleanly and KILLED")
+              "(lz4-write-ext (u8-vec-set out wp 254) (+ wp 1) (- rem 255))" o11 w11))
+         (_ (run-mutant alien alen lean "codec_emit/zstd-check-and-step-repeat" cache dir orig "M12" "(blk-cap (if (< win 131072) win 131072))" "(blk-cap 131072)" o12 w12))
+         (_ (run-mutant alien alen lean "codec_emit/zstd-resolve-dist" cache dir orig "M13" "(if (<= off-val 0)\n      0" "(if (< off-val 0)\n      0" o13 w13))
+         (_ (run-mutant alien alen lean "codec_emit/zstd-check-and-step-repeat" cache dir orig "M14" "(<= ml (- rem-blk rem-lits))" "(<= ml rem-blk)" o14 w14))
+         (_ (run-mutant alien alen lean "codec_emit/zstd-resolve-dist" cache dir orig "M15"
+              "(if (= off-val 1) r2 (if (= off-val 2) r3 (- r1 1)))"
+              "(if (= off-val 1) r1 (if (= off-val 2) r3 (- r1 1)))" o15 w15)))
+    (print "[PASS] All 15/15 semantic mutants (M1..M15) extracted cleanly, rejected by control oracles, and constructively refuted on Lean 4.36.0")
     0))
 
 ;; Parse non-negative decimal integer from `tok[i..n)`, or -1 on invalid digit.

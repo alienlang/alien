@@ -357,13 +357,15 @@
       (res/Err "codec_emit: input exceeds 66844990-byte LZ4 block cap")
       (res/Ok (checked-emit-lz4-u8 src plan n-toks))))
 
-  ;; String convenience wrapper for interop with `lz4/block-decompress`.
+  ;; String convenience wrapper for interop with `lz4/block-decompress` (fails closed before allocating > 66.8 MiB).
   (def checked-emit-lz4-str ((src str) (plan i32-vec) (n-toks i64)) -> (res/Result str str)
-    (let* ((n (len src))
-           (sv (u8-vec-copy-str (u8-vec-make n 0) 0 src)))
-      (match (checked-emit-lz4-block sv plan n-toks)
-        ((res/Err e) (res/Err e))
-        ((res/Ok wire) (res/Ok (bytes-from-tvec wire 0 (u8-vec-len wire)))))))
+    (let ((n (len src)))
+      (if (> n 66844990)
+        (res/Err "codec_emit: input exceeds 66844990-byte LZ4 block cap")
+        (let ((sv (u8-vec-copy-str (u8-vec-make n 0) 0 src)))
+          (match (checked-emit-lz4-block sv plan n-toks)
+            ((res/Err e) (res/Err e))
+            ((res/Ok wire) (res/Ok (bytes-from-tvec wire 0 (u8-vec-len wire)))))))))
 
   ;; Read little-endian 32-bit word at `src[p..p+4)` for heuristic 4-byte match hashing.
   (def- planner-u32 ((src u8-vec) (p i64)) -> i64
