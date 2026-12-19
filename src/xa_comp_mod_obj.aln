@@ -1256,14 +1256,16 @@
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
-(def xa-obj-a64-jit-roots (uses-jit-p roots)
+(def xa-obj-a64-jit-roots-otel (uses-jit-p otel-p roots)
   (if uses-jit-p
     (let ((bclo-tbl (xa-air-rt-bclo-table)))
       (cons "rt_sandbox_worker_main"
         (cons "rt_w2s_jit_cli_exec"
           (cons "rt_w2s_jit_cli_cleanup"
-            (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl nil) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
+            (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl otel-p) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
+;; Backwards-compatible non-OTel wrapper over `xa-obj-a64-jit-roots-otel` for callers emitting the non-OTel closure set.
+(def xa-obj-a64-jit-roots (uses-jit-p roots) (xa-obj-a64-jit-roots-otel uses-jit-p nil roots))
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
   (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
@@ -1426,7 +1428,7 @@
          (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
          (extra-roots (xa-append-fast htake-roots
                         (xa-append-fast eb-roots
-                          (xa-obj-a64-jit-roots uses-jit-p
+                          (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
                             (xa-obj-a64-darwin-main-roots apple-p lib-p
                               (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
