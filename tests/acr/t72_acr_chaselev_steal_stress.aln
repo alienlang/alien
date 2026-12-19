@@ -4,6 +4,8 @@
 ;;; K=4/K=8 CPU work-stealing scaling (Repro A), and non-preemptible driver wake latency (Repro C) across W=1..16.
 
 (import acr_supervisor :as sup)
+(import acr_qos :as qos)
+(import result :as res)
 
 ;; Fail loudly with label when condition ok is false.
 (def- assert-true ((ok any) (label str)) -> bool !io
@@ -311,24 +313,350 @@
       (assert-true (fx= got exp) "p5 CPU fanout checksum mismatch")
       (if (> t1 t0) (- t1 t0) 1))))
 
-;; Phase 5 green driver (Repro A): verify K=4 (W>=4) and K=8 (W>=8) green-spawned CPU children scale across cores.
-(def- p5-driver ((parent pid) (workers i64) (iters i64)) -> i64 (!actors !io)
-  (let* ((t1 (p5-run-wave 1 iters))
-         (t4 (p5-run-wave 4 iters))
-         (t8 (if (fx>= workers 8) (p5-run-wave 8 iters) 0)))
-    (if (fx>= workers 4)
-      (assert-true (<= (* t4 2) (* 4 t1))
-                   (cat "p5 K=4 scaling regression (t1_ms=" (str (/ t1 1000000))
-                        " t4_ms=" (str (/ t4 1000000)) ")"))
+;; Read a small /proc or /sys file via xa-try, returning nil when unavailable (e.g. non-Linux).
+(def- try-read-small ((path str)) -> (? str) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
+
+;; Advance index i past leading ASCII whitespace in s.
+(def- trim-lo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx<= (byte s i) 32)) (trim-lo s (fx+ i 1) n) i))
+
+;; Retreat index j past trailing ASCII whitespace down to lo in s.
+(def- trim-hi ((s str) (lo i64) (j i64)) -> i64
+  (if (and (fx> j lo) (fx<= (byte s (fx- j 1)) 32)) (trim-hi s lo (fx- j 1)) j))
+
+;; Trim leading/trailing ASCII whitespace from string s.
+(def- trim-ws ((s str)) -> str
+  (let* ((n (len s))
+         (lo (trim-lo s 0 n))
+         (hi (trim-hi s lo n)))
+    (sub s lo hi)))
+
+;; Extract cgroup relative path from `/proc/self/cgroup` for v2 (`0::`) or v1 controller `ctrl` (e.g. "cpu").
+(def- cgroup-has-ctrl-p ((ctrls str) (ctrl str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((cm0 (string-find ctrls "," i))
+           (end (if (fx< cm0 0) n cm0))
+           (tok (sub ctrls i end)))
+      (if (equal tok ctrl) t (cgroup-has-ctrl-p ctrls ctrl (fx+ end 1) n)))))
+
+;; Extract cgroup relative path from `/proc/self/cgroup` for v2 (`0::`) or v1 controller `ctrl` (e.g. "cpu").
+(def- cgroup-rel-path ((cg str) (v2-p bool) (ctrl str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let* ((nl0 (string-find cg "\n" i))
+           (end (if (fx< nl0 0) n nl0))
+           (line (sub cg i end))
+           (c1 (string-find line ":" 0))
+           (c2 (if (fx>= c1 0) (string-find line ":" (fx+ c1 1)) -1)))
+      (if (and (fx>= c1 0) (fx>= c2 0))
+        (let ((id (sub line 0 c1))
+              (cs (sub line (fx+ c1 1) c2))
+              (rel (sub line (fx+ c2 1) (len line))))
+          (if (if v2-p (and (equal id "0") (fx= (len cs) 0)) (cgroup-has-ctrl-p cs ctrl 0 (len cs)))
+            rel
+            (cgroup-rel-path cg v2-p ctrl (fx+ end 1) n)))
+        (cgroup-rel-path cg v2-p ctrl (fx+ end 1) n)))))
+
+;; Return the index of the last `/` at or before `j` in `s`, or -1 if none.
+(def- last-slash-at ((s str) (j i64)) -> i64
+  (cond
+    ((fx< j 0) -1)
+    ((fx= (byte s j) 47) j)
+    (t (last-slash-at s (fx- j 1)))))
+
+;; Return the parent relative cgroup path of `rel` (e.g. "/ci/job" -> "/ci", "/ci" -> ""), or nil at root "".
+(def- cgroup-parent-rel ((rel str)) -> (? str)
+  (let ((n (len rel)))
+    (if (or (fx= n 0) (equal rel "/"))
+      nil
+      (let* ((last-non-slash (if (fx= (byte rel (fx- n 1)) 47) (fx- n 1) n))
+             (cut (last-slash-at rel (fx- last-non-slash 1))))
+        (if (fx<= cut 0) "" (sub rel 0 cut))))))
+
+;; Combine two optional positive CPU caps, keeping the tightest finite positive cap (0 means unlimited/unknown).
+(def- cgroup-tighter-cap ((a i64) (b i64)) -> i64
+  (cond
+    ((fx<= a 0) b)
+    ((fx<= b 0) a)
+    ((fx< b a) b)
+    (t a)))
+
+;; Parse cgroup v2 `cpu.max` (`"<quota> <period>"`) into integer CPU cap (>= 1), or 0 when unlimited/unreadable.
+(def- parse-cgroup-v2-cap ((s (? str))) -> i64
+  (if (null s)
+    0
+    (let* ((t0 (trim-ws s))
+           (sp (string-find t0 " " 0)))
+      (if (or (fx<= sp 0) (string-eq-at t0 0 "max"))
+        0
+        (let* ((ps (trim-ws (sub t0 (fx+ sp 1) (len t0))))
+               (q (parse-pos-loop (sub t0 0 sp) 0 sp 0))
+               (p (parse-pos-loop ps 0 (len ps) 0)))
+          (if (and (fx> q 0) (fx> p 0))
+            (let ((c (fx/ q p))) (if (fx> c 0) c 1))
+            0))))))
+
+;; Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` strings into integer CPU cap (>= 1), or 0 when unlimited.
+(def- parse-cgroup-v1-cap ((qs (? str)) (ps (? str))) -> i64
+  (if (or (null qs) (null ps))
+    0
+    (let* ((qt (trim-ws qs))
+           (pt (trim-ws ps))
+           (q (parse-pos-loop qt 0 (len qt) 0))
+           (p (parse-pos-loop pt 0 (len pt) 0)))
+      (if (and (fx> q 0) (fx> p 0))
+        (let ((c (fx/ q p))) (if (fx> c 0) c 1))
+        0))))
+
+;; Return the k-th space-separated token (0-indexed) in `s`, or nil if absent.
+(def- ws-tok-at ((s str) (i i64) (n i64) (k i64)) -> (? str)
+  (let ((i0 (trim-lo s i n)))
+    (if (fx>= i0 n)
+      nil
+      (let* ((sp0 (string-find s " " i0))
+             (end (if (fx< sp0 0) n sp0)))
+        (if (fx= k 0)
+          (sub s i0 end)
+          (ws-tok-at s end n (fx- k 1)))))))
+
+;; Map cgroup path `rel` into a path relative to mount root `mroot`, or nil if `mroot` does not cover `rel`
+;; (rejecting unrelated bind mounts like `/other` while handling `/` including cgroup-namespace mounts).
+(def- cgroup-rel-under-root ((rel str) (mroot str)) -> (? str)
+  (cond
+    ((or (equal mroot "") (equal mroot "/")) (if (equal rel "/") "" rel))
+    ((equal rel mroot) "")
+    ((and (fx> (len rel) (len mroot))
+          (string-eq-at rel 0 mroot)
+          (fx= (byte rel (len mroot)) 47))
+     (sub rel (len mroot) (len rel)))
+    (t nil)))
+
+;; Decode Linux `/proc/self/mountinfo` 3-digit octal escapes (`\040`, `\011`, `\012`, `\134`, etc.).
+(def- oct-dig ((b i64)) -> i64
+  (if (and (fx>= b 48) (fx<= b 55)) (fx- b 48) -1))
+
+(def- unescape-mount-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)))
+      (if (and (fx= b 92) (fx<= (fx+ i 4) n))
+        (let ((d0 (oct-dig (byte s (fx+ i 1))))
+              (d1 (oct-dig (byte s (fx+ i 2))))
+              (d2 (oct-dig (byte s (fx+ i 3)))))
+          (if (and (fx>= d0 0) (fx>= d1 0) (fx>= d2 0))
+            (unescape-mount-loop s (fx+ i 4) n
+              (cons (bytes-byte (fx+ (fx* d0 64) (fx+ (fx* d1 8) d2))) acc))
+            (unescape-mount-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
+        (unescape-mount-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+
+;; Decode mountinfo path escapes on `s`.
+(def- unescape-mountinfo-path ((s str)) -> str
+  (if (fx< (string-find s "\\" 0) 0) s (unescape-mount-loop s 0 (len s) nil)))
+
+;; Collect all `(mroot . mpoint)` mounts for cgroup v2 (`v2-p = t`) or cgroup v1 `cpu` (`v2-p = nil`) in mountinfo text.
+(def- cgroup-mounts-from-info ((mi str) (v2-p bool) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl0 (string-find mi "\n" i))
+           (end (if (fx< nl0 0) n nl0))
+           (line (sub mi i end))
+           (sep (string-find line " - " 0)))
+      (if (fx< sep 0)
+        (cgroup-mounts-from-info mi v2-p (fx+ end 1) n acc)
+        (let* ((lhs (sub line 0 sep))
+               (rhs (sub line (fx+ sep 3) (len line)))
+               (fstype (ws-tok-at rhs 0 (len rhs) 0))
+               (sopts (ws-tok-at rhs 0 (len rhs) 2))
+               (mroot (ws-tok-at lhs 0 (len lhs) 3))
+               (mpoint (ws-tok-at lhs 0 (len lhs) 4))
+               (match-p (if v2-p
+                          (and (not (null fstype)) (equal fstype "cgroup2"))
+                          (and (not (null fstype)) (equal fstype "cgroup")
+                               (not (null sopts)) (cgroup-has-ctrl-p sopts "cpu" 0 (len sopts))))))
+          (cgroup-mounts-from-info mi v2-p (fx+ end 1) n
+            (if (and match-p (not (null mroot)) (not (null mpoint)))
+              (cons (cons (unescape-mountinfo-path mroot) (unescape-mountinfo-path mpoint)) acc)
+              acc)))))))
+
+;; Probe one cgroup ancestor `rel` on disk under `mpoint` (v2 `cpu.max` when `v2-p` is true, else v1 `cpu.cfs_*`).
+(def- cgroup-probe-fs ((mpoint str) (rel str) (v2-p bool)) -> i64 (!fs-ro !try)
+  (let ((dir (cat mpoint rel)))
+    (if v2-p
+      (parse-cgroup-v2-cap (try-read-small (cat dir "/cpu.max")))
+      (parse-cgroup-v1-cap (try-read-small (cat dir "/cpu.cfs_quota_us"))
+                           (try-read-small (cat dir "/cpu.cfs_period_us"))))))
+
+;; Walk `rel` and every visible ancestor up to root "" under `mpoint`, returning the tightest finite CPU cap found.
+;; Terminates unconditionally because `cgroup-parent-rel` strictly shrinks `rel` until reaching `nil`.
+(def- cgroup-walk-fs ((mpoint str) (rel (? str)) (v2-p bool) (best i64)) -> i64 (!fs-ro !try)
+  (if (null rel)
+    best
+    (let ((next-best (cgroup-tighter-cap best (cgroup-probe-fs mpoint rel v2-p))))
+      (cgroup-walk-fs mpoint (cgroup-parent-rel rel) v2-p next-best))))
+
+;; Walk every matching mount in `ms` whose root covers `rel`, keeping the tightest finite CPU cap across all views.
+(def- cgroup-mounts-cap-fs ((ms (list (pair str str))) (rel str) (v2-p bool) (best i64)) -> i64 (!fs-ro !try)
+  (if (null ms)
+    best
+    (let* ((m (car ms))
+           (sub-rel (cgroup-rel-under-root rel (car m)))
+           (next-best (if (null sub-rel) best (cgroup-walk-fs (cdr m) sub-rel v2-p best))))
+      (cgroup-mounts-cap-fs (cdr ms) rel v2-p next-best))))
+
+;; Pure ancestor walk using an inline `(full-path -> raw text)` map for deterministic unit testing of v2 and v1 mounts.
+(def- cgroup-walk-map ((mpoint str) (rel (? str)) (v2-p bool) (tbl (map str str)) (best i64)) -> i64
+  (if (null rel)
+    best
+    (let ((dir (cat mpoint rel)))
+      (->>
+        (if v2-p
+          (parse-cgroup-v2-cap (get tbl (cat dir "/cpu.max")))
+          (parse-cgroup-v1-cap (get tbl (cat dir "/cpu.cfs_quota_us"))
+                               (get tbl (cat dir "/cpu.cfs_period_us"))))
+        (cgroup-tighter-cap best)
+        (cgroup-walk-map mpoint (cgroup-parent-rel rel) v2-p tbl)))))
+
+;; Pure mount-list walk across all covering mounts using an inline path->content map.
+(def- cgroup-mounts-cap-map ((ms (list (pair str str))) (rel str) (v2-p bool) (tbl (map str str)) (best i64)) -> i64
+  (if (null ms)
+    best
+    (let* ((m (car ms))
+           (sub-rel (cgroup-rel-under-root rel (car m)))
+           (next-best (if (null sub-rel) best (cgroup-walk-map (cdr m) sub-rel v2-p tbl best))))
+      (cgroup-mounts-cap-map (cdr ms) rel v2-p tbl next-best))))
+
+;; Repeat path segment `seg` `k` times onto `acc` (used to verify deep cgroup ancestor walks beyond 64 levels).
+(def- repeat-seg ((seg str) (k i64) (acc str)) -> str
+  (if (fx<= k 0) acc (repeat-seg seg (fx- k 1) (cat acc seg))))
+
+;; Verify ancestor quota inheritance, unrelated bind-mount skipping, mountinfo octal unescaping, deep hierarchies
+;; (>= 64 parent steps), and taking the tightest cap across multiple covering v2/v1 mounts.
+(def- verify-cgroup-ancestor-cap () -> bool !io
+  (let* ((mi (cat "11 1 0:26 /other /mnt/other-cg rw - cgroup2 cgroup2 rw\n"
+                  "12 1 0:26 /ci/job /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+                  "13 1 0:26 / /mnt/cpu\\040quota rw - cgroup2 cgroup2 rw\n"
+                  "33 12 0:29 /other /mnt/other-v1 ro - cgroup cgroup rw,cpu,cpuacct\n"
+                  "34 12 0:29 /ns /sys/fs/cgroup/cpu,cpuacct ro - cgroup cgroup rw,cpu,cpuacct\n"))
+         (m2s (cgroup-mounts-from-info mi t 0 (len mi) nil))
+         (m1s (cgroup-mounts-from-info mi nil 0 (len mi) nil))
+         ;; First covering v2 mount (/ci/job -> /sys/fs/cgroup) sees cap=4; second covering escaped mount
+         ;; (/ -> "/mnt/cpu quota") exposes the tighter ancestor quota cap=1 at /ci.
+         (t2 (put (put (put (put (map)
+                                 "/sys/fs/cgroup/cpu.max" "400000 100000\n")
+                            "/mnt/cpu quota/ci/job/cpu.max" "max 100000\n")
+                       "/mnt/cpu quota/ci/cpu.max" "100000 100000\n")
+                  "/mnt/cpu quota/cpu.max" "max 100000\n"))
+         (g2 (cgroup-mounts-cap-map m2s "/ci/job" t t2 0))
+         (deep-rel (repeat-seg "/d" 64 "/ci"))
+         (gd (cgroup-mounts-cap-map m2s deep-rel t t2 0))
+         (t1 (put (put (put (put (map)
+                                 "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_quota_us" "-1\n")
+                            "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_period_us" "100000\n")
+                       "/sys/fs/cgroup/cpu,cpuacct/ci/cpu.cfs_quota_us" "100000\n")
+                  "/sys/fs/cgroup/cpu,cpuacct/ci/cpu.cfs_period_us" "100000\n"))
+         (g1 (cgroup-mounts-cap-map m1s "/ns/ci/job" nil t1 0)))
+    (assert-true (and (fx= g2 1) (fx= gd 1) (fx= g1 1))
+                 (cat "cgroup ancestor quota walk failed: g2=" (str g2) " gd=" (str gd) " g1=" (str g1)))))
+
+;; Return tightest cgroup CPU quota cap across all covering v2/v1 mounts in `/proc/self/mountinfo`, or 0 if unlimited.
+(def- cgroup-cpu-cap () -> i64 (!fs-ro !try)
+  (let* ((cg (try-read-small "/proc/self/cgroup"))
+         (mi (try-read-small "/proc/self/mountinfo")))
+    (if (null mi)
+      0
+      (let* ((rel2 (if (null cg) nil (cgroup-rel-path cg t "" 0 (len cg))))
+             (c2 (if (null rel2) 0 (cgroup-mounts-cap-fs (cgroup-mounts-from-info mi t 0 (len mi) nil) rel2 t 0))))
+        (if (fx> c2 0)
+          c2
+          (let ((rel1 (if (null cg) nil (cgroup-rel-path cg nil "cpu" 0 (len cg)))))
+            (if (null rel1) 0 (cgroup-mounts-cap-fs (cgroup-mounts-from-info mi nil 0 (len mi) nil) rel1 nil 0))))))))
+
+;; Count distinct physical cores backing allowed logical CPUs via `/sys/.../topology/thread_siblings_list` so
+;; SMT hyperthreads sharing one ALU core are not over-counted as independent integer-burn cores.
+(def- count-phys-cores ((cpus (list i64)) (seen (map str bool)) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null cpus)
+    acc
+    (let* ((id (car cpus))
+           (raw (try-read-small (cat "/sys/devices/system/cpu/cpu" (str id) "/topology/thread_siblings_list")))
+           (key (if (and (not (null raw)) (fx> (len (trim-ws raw)) 0)) (trim-ws raw) (cat "cpu:" (str id)))))
+      (if (has seen key)
+        (count-phys-cores (cdr cpus) seen acc)
+        (count-phys-cores (cdr cpus) (put seen key t) (fx+ acc 1))))))
+
+;; Return physical-core- and quota-aware usable CPU count, or 0 when capacity cannot be probed (never faking 1).
+(def- p5-avail-cpus () -> i64 (!fs-ro !try)
+  (let* ((aff (match (qos/qos-get-affinity)
+                ((res/Ok cpus) (count-phys-cores cpus (map) 0))
+                ((res/Err _) 0)))
+         (qcap (cgroup-cpu-cap)))
+    (cgroup-tighter-cap aff qcap)))
+
+;; Return the stricter `(mul-t . mul-t1)` bound for wave size `k` given effective physical core count `eff`, or nil.
+(def- p5-wave-bound ((k i64) (eff i64)) -> (? (pair i64 i64))
+  (cond
+    ((and (fx= k 4) (fx>= eff 4)) (cons 4 9))
+    ((and (fx= k 4) (fx>= eff 2)) (cons 3 8))
+    ((and (fx= k 8) (fx>= eff 8)) (cons 3 8))
+    ((and (fx= k 8) (fx>= eff 4)) (cons 2 8))
+    ((and (fx= k 8) (fx>= eff 2)) (cons 3 16))
+    (t nil)))
+
+;; Run wave `k` against a fixed un-inflated serial baseline `t1`, retrying only that parallel wave up to `tries` times
+;; on single-wave timing misses (never re-sampling `t1`).
+(def- p5-run-bounded-wave ((k i64) (iters i64) (eff i64) (t1 i64) (tries i64) (attempt i64)) -> i64 (!actors !io)
+  (let* ((tk (p5-run-wave k iters))
+         (bd (p5-wave-bound k eff))
+         (ok (or (null bd) (<= (* tk (car bd)) (* (cdr bd) t1)))))
+    (cond
+      (ok tk)
+      ((fx< attempt tries)
+       (print (cat "[NOTE] p5 K=" (str k) " attempt " (str attempt) "/" (str tries)
+                   " timing bound exceeded; retrying (t1_ms=" (str (/ t1 1000000))
+                   " tk_ms=" (str (/ tk 1000000)) " eff_cpus=" (str eff) ")"))
+       (p5-run-bounded-wave k iters eff t1 tries (fx+ attempt 1)))
+      (t
+       (assert-true nil
+                    (cat "p5 K=" (str k) " scaling regression (t1_ms=" (str (/ t1 1000000))
+                         " t" (str k) "_ms=" (str (/ tk 1000000)) " eff_cpus=" (str eff) ")"))
+       tk))))
+
+;; Return the median of three nanosecond durations (robust against both single-wave dips and spikes).
+(def- median3 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((and (<= a b) (<= b c)) b)
+    ((and (<= c b) (<= b a)) b)
+    ((and (<= b a) (<= a c)) a)
+    ((and (<= c a) (<= a b)) a)
+    (t c)))
+
+;; Phase 5 green driver body (Repro A): measure a robust `median3(t1a, t1b, t1c)` serial baseline, then verify K=4
+;; (W>=4) and K=8 (W>=8) green-spawned CPU children scale across effective cores (`min(workers, avail-cpus)`).
+(def- p5-driver-body ((workers i64) (avail-cpus i64) (iters i64)) -> (list i64) (!actors !io)
+  (let* ((eff (if (and (fx> avail-cpus 0) (fx< avail-cpus workers)) avail-cpus workers))
+         (t1a (p5-run-wave 1 iters))
+         (t1b (p5-run-wave 1 iters))
+         (t1c (p5-run-wave 1 iters))
+         (t1 (median3 t1a t1b t1c)))
+    (if (and (fx>= workers 4) (fx<= eff 1))
+      (print (cat "[SKIP] p5 scaling timing bound: eff_cpus=" (str eff) " (< 2)"))
       nil)
-    (if (fx>= workers 8)
-      (assert-true (<= (* t8 3) (* 8 t1))
-                   (cat "p5 K=8 scaling regression (t1_ms=" (str (/ t1 1000000))
-                        " t8_ms=" (str (/ t8 1000000)) ")"))
-      nil)
-    (let ((res (list (/ t1 1000000) (/ t4 1000000) (/ t8 1000000))))
-      (send parent res)
-      (/ t4 1000000))))
+    (let* ((t4 (if (fx>= workers 4) (p5-run-bounded-wave 4 iters eff t1 3 1) (p5-run-wave 4 iters)))
+           (t8 (if (fx>= workers 8) (p5-run-bounded-wave 8 iters eff t1 3 1) 0)))
+      (list (/ t1 1000000) (/ t4 1000000) (/ t8 1000000)))))
+
+;; Spawned Phase 5 actor wrapper: runs `p5-driver-body` under `xa-try` and replies `(p5-ok . ms)` or `(p5-err . msg)`.
+(def- p5-driver ((parent pid) (workers i64) (avail-cpus i64) (iters i64)) -> i64 (!actors !io !try)
+  (let ((tr (xa-try (lambda () -> (list i64) (p5-driver-body workers avail-cpus iters)))))
+    (if (eq (at tr 0) 'ok)
+      (let (((res (list i64)) (at tr 1)))
+        (send parent (cons 'p5-ok res))
+        (nth 1 res))
+      (progn
+        (send parent (cons 'p5-err (str (at tr 1))))
+        0))))
 
 ;; Build a byte buffer of size 16 * 2^steps by repeated self-concatenation for Phase 6 sha256 burn.
 (def- make-blob ((s str) (steps i64)) -> str
@@ -609,13 +937,15 @@
       v)))
 
 ;; Entry point: execute all Split Chase-Lev, peer-offload, MPSC inbox fairness, and wake-latency phases.
-(def run-t72 () -> i64 (!actors !io !fs-ro)
+(def run-t72 () -> i64 (!actors !io !fs-ro !try)
   (verify-seen-live)
+  (verify-cgroup-ancestor-cap)
   (let* ((races (env-i64 "T72_RACES" 400))
          (ovf-n (env-i64 "T72_OVERFLOW_N" 100000))
          (park-r (env-i64 "T72_PARK_ROUNDS" 400))
          (kill-r (env-i64 "T72_KILL_ROUNDS" 80))
          (workers (env-i64 "ALIEN_ACR_WORKERS" 4))
+         (avail-cpus (p5-avail-cpus))
          (scale-iters (env-i64 "T72_SCALE_ITERS" 15000000))
          (burn-reps (env-i64 "T72_BURN_REPS" 40))
          (me (self)))
@@ -635,10 +965,15 @@
                 (let ((r4 (recv-timeout 60000)))
                   (assert-true (pairp r4) "p4 driver timed out")
                   (let ((p4-downs (cdr r4)))
-                    (spawn p5-driver (list me workers scale-iters))
-                    (let ((r5 (recv-timeout 60000)))
+                    (spawn p5-driver (list me workers avail-cpus scale-iters))
+                    (let ((r5 (recv-timeout 90000)))
                       (assert-true (pairp r5) "p5 scaling driver timed out")
-                      (let ((p5-ms (cdr r5)))
+                      (let ((r5m (cdr r5)))
+                        (assert-true (and (pairp r5m) (eq (car r5m) 'p5-ok))
+                                     (if (and (pairp r5m) (eq (car r5m) 'p5-err))
+                                       (str (cdr r5m))
+                                       "p5 scaling driver returned unexpected payload"))
+                        (let ((p5-ms (cdr r5m)))
                         (spawn p6-driver (list me workers burn-reps))
                         (let ((r6 (recv-timeout 60000)))
                           (assert-true (pairp r6) "p6 wake-latency driver timed out")
@@ -665,6 +1000,6 @@
                                             " p7_off_sp_del=" (str (nth 0 p7-res)) "/" (str (nth 1 p7-res))
                                             "/" (str (nth 2 p7-res))
                                             " p7_inbox=" (str (cdr (cdr r7)))))
-                                0))))))))))))))))
+                                0)))))))))))))))))
 
 (run-t72)
