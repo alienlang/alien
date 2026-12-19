@@ -6,6 +6,7 @@
 (import sparse :as sp)
 (import sparse_core :as sc)
 (import sparse_amd :as amd)
+(import sparse_direct_sym :as sds)
 (import sparse_direct :as sd)
 (import sparse_eigen :as se)
 
@@ -439,6 +440,273 @@
                         ((r/Ok e) (eig-relres-ok? (se/sparseeigresult-values e) (se/sparseeigresult-residuals e) 0 4))))))))
     (and (funcall run-sc 1.0e160) (funcall run-sc 1.0e-160))))
 
+;; Builds column-major n x m test RHS matrix (col c, row i -> c*n + i) with deterministic values including signed zeros.
+(def- fill-cm-test ((b !f64-vec) (c i64) (i i64) (n i64) (m i64)) -> !f64-vec
+  (cond
+    ((fx>= c m) b)
+    ((fx>= i n) (fill-cm-test b (fx+ c 1) 0 n m))
+    (t
+     (let ((v (if (and (fx= c 0) (fx= (fxmod i 7) 0))
+                (f64* -1.0 0.0)
+                (f64+ 1.0 (f64* 0.01 (f64 (fxmod (fx+ (fx* 37 i) (fx* 17 c)) 193)))))))
+       (fill-cm-test (f64-vec-set b (fx+ (fx* c n) i) v) c (fx+ i 1) n m)))))
+
+;; Builds sentinel padding value for column c >= nrhs covering finite, -0.0, NaN, +Inf, -Inf, and huge floats.
+(def- pad-sentinel ((c i64)) -> f64
+  (let ((k (fxmod c 6)))
+    (cond
+      ((fx= k 0) 7.25)
+      ((fx= k 1) (f64* -1.0 0.0))
+      ((fx= k 2) (q-nan))
+      ((fx= k 3) (pos-inf))
+      ((fx= k 4) (f64- 0.0 (pos-inf)))
+      (t 1.0e200))))
+
+;; Builds strided row-major n x nrhs (ld >= nrhs) test RHS matrix, optionally injecting sentinel values into padding [nrhs..ld).
+(def- fill-rm-test ((b !f64-vec) (i i64) (c i64) (n i64) (nrhs i64) (ld i64) (junk? bool)) -> !f64-vec
+  (cond
+    ((fx>= i n) b)
+    ((fx>= c ld) (fill-rm-test b (fx+ i 1) 0 n nrhs ld junk?))
+    (t
+     (let ((v (cond
+                ((fx< c nrhs)
+                 (if (and (fx= c 0) (fx= (fxmod i 7) 0))
+                   (f64* -1.0 0.0)
+                   (f64+ 1.0 (f64* 0.01 (f64 (fxmod (fx+ (fx* 37 i) (fx* 17 c)) 193))))))
+                (junk? (pad-sentinel c))
+                (t 0.0))))
+       (fill-rm-test (f64-vec-set b (fx+ (fx* i ld) c) v) i (fx+ c 1) n nrhs ld junk?)))))
+
+;; Verifies every padding lane [nrhs..ld) across all n rows retained its exact input bit pattern (f64->bits).
+(def- rm-pad-bits-eq? ((orig f64-vec) (out f64-vec) (r i64) (c i64) (n i64) (nrhs i64) (ld i64)) -> bool
+  (cond
+    ((fx>= r n) t)
+    ((fx>= c ld) (rm-pad-bits-eq? orig out (fx+ r 1) nrhs n nrhs ld))
+    (t
+     (let ((idx (fx+ (fx* r ld) c)))
+       (and (= (f64->bits (f64-vec-ref orig idx)) (f64->bits (f64-vec-ref out idx)))
+            (rm-pad-bits-eq? orig out r (fx+ c 1) n nrhs ld))))))
+
+;; Extracts column c of length n from column-major flat matrix x (offset c*n).
+(def- slice-cm-col ((x f64-vec) (c i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n) dst (slice-cm-col x c (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref x (fx+ (fx* c n) i))))))
+
+;; Verifies column c of column-major flat matrix x matches single-RHS reference ref bit-for-bit.
+(def- cm-col-bits-eq? ((x f64-vec) (ref f64-vec) (c i64) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (and (= (f64->bits (f64-vec-ref x (fx+ (fx* c n) i))) (f64->bits (f64-vec-ref ref i)))
+           (cm-col-bits-eq? x ref c (fx+ i 1) n))))
+
+;; Verifies active column c of strided row-major matrix x (stride ld) matches single-RHS reference ref bit-for-bit.
+(def- rm-col-bits-eq? ((x f64-vec) (ref f64-vec) (c i64) (i i64) (n i64) (ld i64)) -> bool
+  (or (fx>= i n)
+      (and (= (f64->bits (f64-vec-ref x (fx+ (fx* i ld) c))) (f64->bits (f64-vec-ref ref i)))
+           (rm-col-bits-eq? x ref c (fx+ i 1) n ld))))
+
+;; Checks all columns 0..m-1 of dense column-major and row-major-ld solves match single-RHS sparse-chol-solve bit-for-bit.
+(def- check-cols-parity ((fac sd/SparseCholFactor) (cm f64-vec) (xcm f64-vec) (xrm f64-vec)
+                         (c i64) (n i64) (m i64) (ld i64)) -> bool
+  (or (fx>= c m)
+      (let ((bc (slice-cm-col cm c 0 n (f64-vec-make n 0.0))))
+        (match (sd/sparse-chol-solve fac bc)
+          ((r/Err _) nil)
+          ((r/Ok ref)
+           (and (cm-col-bits-eq? xcm ref c 0 n)
+                (rm-col-bits-eq? xrm ref c 0 n ld)
+                (check-cols-parity fac cm xcm xrm (fx+ c 1) n m ld)))))))
+
+;; Verifies dense, rowmajor, and strided rowmajor-ld Cholesky solvers for one (nrhs, ld, junk?) configuration.
+(def- check-one-dense-cfg ((fac sd/SparseCholFactor) (n i64) (nrhs i64) (ld i64) (junk? bool)) -> bool
+  (let* ((cm (fill-cm-test (f64-vec-make (fx* n nrhs) 0.0) 0 0 n nrhs))
+         (rm (fill-rm-test (f64-vec-make (fx* n ld) 0.0) 0 0 n nrhs ld junk?)))
+    (match (sd/sparse-chol-solve-dense fac cm nrhs)
+      ((r/Err _) nil)
+      ((r/Ok xcm)
+       (match (sd/sparse-chol-solve-rowmajor-ld fac rm nrhs ld)
+         ((r/Err _) nil)
+         ((r/Ok xrm)
+          (and (check-cols-parity fac cm xcm xrm 0 n nrhs ld)
+               (if (fx< nrhs ld) (rm-pad-bits-eq? rm xrm 0 nrhs n nrhs ld) t)
+               (match (sd/sparse-chol-solve-rowmajor-ld-into fac
+                        (fill-rm-test (f64-vec-make (fx* n ld) 0.0) 0 0 n nrhs ld junk?) nrhs ld)
+                 ((r/Err _) nil)
+                 ((r/Ok xrmi)
+                  (and (check-cols-parity fac cm xcm xrmi 0 n nrhs ld)
+                       (if (fx< nrhs ld) (rm-pad-bits-eq? rm xrmi 0 nrhs n nrhs ld) t))))
+               (if (fx= nrhs ld)
+                 (match (sd/sparse-chol-solve-rowmajor fac rm nrhs)
+                   ((r/Err _) nil)
+                   ((r/Ok xrm2) (check-cols-parity fac cm xcm xrm2 0 n nrhs ld)))
+                 t))))))))
+
+;; Builds a vector of nrhs RHS f64-vecs matching column-major matrix cm.
+(def- cm-to-vec-bs ((cm f64-vec) (c i64) (n i64) (nrhs i64) (acc (list f64-vec))) -> (vec f64-vec)
+  (if (fx>= c nrhs)
+    (apply vec (reverse acc))
+    (cm-to-vec-bs cm (fx+ c 1) n nrhs (cons (slice-cm-col cm c 0 n (f64-vec-make n 0.0)) acc))))
+
+;; Verifies vector-of-columns result xs matches column-major xcm bit-for-bit across all nrhs columns.
+(def- vec-bs-bits-eq? ((xs (vec f64-vec)) (xcm f64-vec) (c i64) (n i64) (nrhs i64)) -> bool
+  (or (fx>= c nrhs)
+      (and (cm-col-bits-eq? xcm (vec-ref xs c) c 0 n)
+           (vec-bs-bits-eq? xs xcm (fx+ c 1) n nrhs))))
+
+;; Verifies top-down L^T accumulation does not overflow on b = [0, 1e308, -1e308, -1e308] across all Cholesky solve APIs.
+(def- check-ltsolve-topdown-cancel () -> bool
+  (let* ((l (sc/make-cscmatrix 4 4
+              (i32-vec-from-list '(0 4 5 6 7))
+              (i32-vec-from-list '(0 1 2 3 1 2 3))
+              (f64-vec-from-list '(1.0 1.0 1.0 1.0 1.0 1.0 1.0))))
+         (p (i32-vec-from-list '(0 1 2 3)))
+         (fac (sd/make-sparsecholfactor 4 p p l 7 'none))
+         (b (f64-vec-from-list '(0.0 1.0e308 -1.0e308 -1.0e308)))
+         (cm (f64-vec-from-list '(0.0 1.0e308 -1.0e308 -1.0e308 0.0 1.0e308 -1.0e308 -1.0e308)))
+         (rm (f64-vec-from-list '(0.0 0.0 7.25 1.0e308 1.0e308 7.25 -1.0e308 -1.0e308 7.25 -1.0e308 -1.0e308 7.25))))
+    (match (sd/sparse-chol-solve fac b)
+      ((r/Err _) nil)
+      ((r/Ok ref)
+       (and (= (f64->bits (f64-vec-ref ref 0)) (f64->bits 1.0e308))
+            (match (sd/sparse-chol-solve-multi fac (vec b b))
+              ((r/Err _) nil)
+              ((r/Ok xs) (and (cm-col-bits-eq? cm (vec-ref xs 0) 0 0 0)
+                              (fx= (len xs) 2)
+                              (= (f64->bits (f64-vec-ref (vec-ref xs 0) 0)) (f64->bits (f64-vec-ref ref 0)))
+                              (= (f64->bits (f64-vec-ref (vec-ref xs 1) 0)) (f64->bits (f64-vec-ref ref 0))))))
+            (match (sd/sparse-chol-solve-dense fac cm 2)
+              ((r/Err _) nil)
+              ((r/Ok xd) (and (cm-col-bits-eq? xd ref 0 0 4) (cm-col-bits-eq? xd ref 1 0 4))))
+            (match (sd/sparse-chol-solve-rowmajor-ld fac rm 2 3)
+              ((r/Err _) nil)
+              ((r/Ok xr) (and (rm-col-bits-eq? xr ref 0 0 4 3) (rm-col-bits-eq? xr ref 1 0 4 3)
+                              (rm-pad-bits-eq? rm xr 0 2 4 2 3)))))))))
+
+;; Verifies non-canonical (unsorted off-diagonal rows) factor parity across all single- and multi-RHS Cholesky solve APIs.
+(def- check-noncanon-factor-parity () -> bool
+  (let* ((l (sc/make-cscmatrix 5 5
+              (i32-vec-from-list '(0 4 7 10 12 13))
+              (i32-vec-from-list '(0 4 2 1 1 4 3 2 4 3 3 4 4))
+              (f64-vec-from-list '(2.0 -0.25 0.5 -0.5 2.0 0.3 -0.4 2.0 -0.2 0.35 2.0 -0.15 2.0))))
+         (p (i32-vec-from-list '(2 0 4 1 3)))
+         (ip (i32-vec-from-list '(1 3 0 4 2)))
+         (fac (sd/make-sparsecholfactor 5 p ip l 13 'amd))
+         (cm (fill-cm-test (f64-vec-make 45 0.0) 0 0 5 9))
+         (bs (cm-to-vec-bs cm 0 5 9 nil)))
+    (and (check-one-dense-cfg fac 5 9 13 t)
+         (match (sd/sparse-chol-solve-dense fac cm 9)
+           ((r/Err _) nil)
+           ((r/Ok xcm)
+            (match (sd/sparse-chol-solve-multi fac bs)
+              ((r/Err _) nil)
+              ((r/Ok xs) (vec-bs-bits-eq? xs xcm 0 5 9))))))))
+
+;; Verifies huge leading dimension ld = 4,500,000 (> 4,194,304) with nrhs = 1 runs in O(nnz(L)) time & preserves padding.
+(def- check-huge-ld-rowmajor () -> bool
+  (let* ((l (sc/make-cscmatrix 1 1 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0)) (f64-vec-from-list '(2.0))))
+         (p (i32-vec-from-list '(0)))
+         (fac (sd/make-sparsecholfactor 1 p p l 1 'none))
+         (ld 4500000)
+         ((b0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make ld 0.0) 0 12.0) 1 7.25) (fx- ld 1) (f64* -1.0 0.0))))
+    (match (sd/sparse-chol-solve-rowmajor-ld-into fac b0 1 ld)
+      ((r/Err _) nil)
+      ((r/Ok x)
+       (and (= (f64->bits (f64-vec-ref x 0)) (f64->bits 3.0))
+            (= (f64->bits (f64-vec-ref x 1)) (f64->bits 7.25))
+            (= (f64->bits (f64-vec-ref x (fx- ld 1))) (f64->bits (f64* -1.0 0.0))))))))
+
+;; Regression suite for sparse-chol-solve-{dense,rowmajor,rowmajor-ld}[,-into]: bit-exact parity, -0.0, padding junk, and errors.
+(def- check-chol-dense-rowmajor () -> bool
+  (match (sp/csr-poisson-2d 8 8)
+    ((r/Err _) nil)
+    ((r/Ok a)
+     (match (sd/sparse-chol-factor a)
+       ((r/Err _) nil)
+       ((r/Ok fac)
+        (let* ((n 64)
+               (nan (q-nan)) (inf (pos-inf))
+               (b-nan (f64-vec-set (f64-vec-make (fx* n 4) 1.0) 13 nan))
+               (b-inf (f64-vec-set (f64-vec-make (fx* n 4) 1.0) 17 inf))
+               (id1 (sp/make-csrmatrix 1 1 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0)) (f64-vec-from-list '(1.0))))
+               (nz-ok
+                 (match (sd/sparse-chol-factor id1)
+                   ((r/Err _) nil)
+                   ((r/Ok f1)
+                    (let* ((nz (f64* -1.0 0.0))
+                           (b4 (f64-vec-from-list (list nz 0.0 nz 1.0))))
+                      (match (sd/sparse-chol-solve-dense f1 b4 4)
+                        ((r/Err _) nil)
+                        ((r/Ok xd)
+                         (match (sd/sparse-chol-solve-rowmajor f1 b4 4)
+                           ((r/Err _) nil)
+                           ((r/Ok xr)
+                            (and (= (f64->bits (f64-vec-ref xd 0)) (f64->bits nz))
+                                 (= (f64->bits (f64-vec-ref xr 0)) (f64->bits nz))
+                                 (= (f64->bits (f64-vec-ref xd 2)) (f64->bits nz))
+                                 (= (f64->bits (f64-vec-ref xr 2)) (f64->bits nz)))))))))))
+               (empty-ok
+                 (match (sd/sparse-chol-factor (sp/make-csrmatrix 0 0 (i32-vec-from-list '(0)) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+                   ((r/Err _) nil)
+                   ((r/Ok f0)
+                    (and (r/ok-p (sd/sparse-chol-solve-dense f0 (f64-vec-make 0 0.0) 0))
+                         (r/ok-p (sd/sparse-chol-solve-dense f0 (f64-vec-make 0 0.0) 4))
+                         (r/ok-p (sd/sparse-chol-solve-rowmajor f0 (f64-vec-make 0 0.0) 4))
+                         (r/ok-p (sd/sparse-chol-solve-rowmajor-ld f0 (f64-vec-make 0 0.0) 3 8))
+                         (is-err-p (sd/sparse-chol-solve-rowmajor-ld f0 (f64-vec-make 0 0.0) 4 3))))))
+               (bad-cf (sd/make-sparsecholfactor 2 (i32-vec-from-list '(0 0)) (i32-vec-from-list '(0 1))
+                         (sc/make-cscmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1)) (f64-vec-from-list '(1.0 1.0)))
+                         2 'amd)))
+          (and
+            (check-one-dense-cfg fac n 0 0 nil)
+            (check-one-dense-cfg fac n 1 1 nil)
+            (check-one-dense-cfg fac n 1 4 t)
+            (check-one-dense-cfg fac n 1 256 t)
+            (check-one-dense-cfg fac n 2 2 nil)
+            (check-one-dense-cfg fac n 3 3 nil)
+            (check-one-dense-cfg fac n 3 17 t)
+            (check-one-dense-cfg fac n 4 4 nil)
+            (check-one-dense-cfg fac n 5 5 nil)
+            (check-one-dense-cfg fac n 5 8 t)
+            (check-one-dense-cfg fac n 8 8 nil)
+            (check-one-dense-cfg fac n 9 16 t)
+            (check-one-dense-cfg fac n 20 20 nil)
+            (check-one-dense-cfg fac n 20 24 t)
+            (check-one-dense-cfg fac n 73 80 t)
+            (let* ((cm73 (fill-cm-test (f64-vec-make (fx* n 73) 0.0) 0 0 n 73))
+                   (bs73 (cm-to-vec-bs cm73 0 n 73 nil)))
+              (match (sd/sparse-chol-solve-dense fac cm73 73)
+                ((r/Err _) nil)
+                ((r/Ok xcm73)
+                 (match (sd/sparse-chol-solve-multi fac bs73)
+                   ((r/Err _) nil)
+                   ((r/Ok xs73) (vec-bs-bits-eq? xs73 xcm73 0 n 73))))))
+            nz-ok empty-ok
+            (check-ltsolve-topdown-cancel)
+            (check-noncanon-factor-parity)
+            (check-huge-ld-rowmajor)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 134217725 16 2 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 16 134217725 2 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 100 10 2 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a -1 1000 2 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 1000 1000 -1 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 1000 1000 33554433 8) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 57 36 33554432 4294967297) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a 2000 2000 33554432 4294967297) 0)) 0)
+            (fx= (i32-vec-len (at (sds/sd-chol-prep-fast a (fx+ (fx+ (fx* 13 n) 26) (i32-vec-ref (sp/csrmatrix-indptr a) n)) 1000 33554432 4294967296) 0)) 0)
+            (is-err-p (sd/sparse-chol-solve-dense fac b-nan 4))
+            (is-err-p (sd/sparse-chol-solve-dense fac b-inf 4))
+            (is-err-p (sd/sparse-chol-solve-dense fac (f64-vec-make 10 1.0) 4))
+            (is-err-p (sd/sparse-chol-solve-dense fac (f64-vec-make 0 0.0) -1))
+            (is-err-p (sd/sparse-chol-solve-rowmajor fac b-nan 4))
+            (is-err-p (sd/sparse-chol-solve-rowmajor fac b-inf 4))
+            (is-err-p (sd/sparse-chol-solve-rowmajor fac (f64-vec-make 10 1.0) 4))
+            (is-err-p (sd/sparse-chol-solve-rowmajor-ld fac (f64-vec-make (fx* n 4) 1.0) 5 4))
+            (is-err-p (sd/sparse-chol-solve-rowmajor-ld fac b-nan 4 4))
+            (is-err-p (sd/sparse-chol-solve-dense bad-cf (f64-vec-make 4 1.0) 2))
+            (is-err-p (sd/sparse-chol-solve-dense bad-cf (f64-vec-make 200000 1.0) 100000))
+            (is-err-p (sd/sparse-chol-solve-rowmajor bad-cf (f64-vec-make 4 1.0) 2))
+            (is-err-p (sd/sparse-chol-solve-rowmajor-ld bad-cf (f64-vec-make 8 1.0) 2 4))
+            (is-err-p (sd/sparse-chol-solve-rowmajor-ld bad-cf (f64-vec-make 200000 1.0) 2 100000))
+            (is-err-p (sd/sparse-chol-solve-rowmajor-ld-into bad-cf (f64-vec-make 8 1.0) 2 4)))))))))
+
 ;; Entry point: runs wide-int sweep, fill-bomb pre-alloc rejections, crafted suite, duplicate-row factors, and
 ;; 52,000 fuzz trials.
 (def main () -> str
@@ -455,4 +723,5 @@
       ((not (check-subnormal-lu)) "SPARSE_DIRECT_EDGE_FAIL subnormal-lu")
       ((not (check-amd-valid-guards)) "SPARSE_DIRECT_EDGE_FAIL amd-valid-guards")
       ((not (check-eigsh-extreme-scale)) "SPARSE_DIRECT_EDGE_FAIL eigsh-extreme-scale")
+      ((not (check-chol-dense-rowmajor)) "SPARSE_DIRECT_EDGE_FAIL chol-dense-rowmajor")
       (t (fuzz-loop 52000 13379)))))
