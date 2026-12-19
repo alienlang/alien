@@ -328,7 +328,7 @@
               "loop-step0-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_nested" "l.ult") 1) "loop-nested-len-prop-bce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_rev" "l.ult") 1) "loop-affine-rev-bce")
-            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 3) (xa-air-opt-lv-st-triple-ok m "lp_fsub" 3 2 1))
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 6) (xa-air-opt-lv-st-triple-ok m "lp_fsub" 6 4 2))
               "loop-vec-fsub")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")

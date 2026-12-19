@@ -980,7 +980,7 @@
 (def xa-air-opt-lv-st-checks (m)
   (xa-air-opt-licm-st-fails
     (list
-      (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fcarry" "v.mul") 3) (xa-air-opt-lv-st-triple-ok m "lp_fcarry" 3 2 1))
+      (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fcarry" "v.mul") 6) (xa-air-opt-lv-st-triple-ok m "lp_fcarry" 6 4 2))
         "loop-vec-carried-map")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcond" "v.mul") 0) "loop-vec-cond-store-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fswap" "v.mul") 0) "loop-vec-swapped-dst-kept")
@@ -1010,9 +1010,9 @@
          (pr (xa-air-parse-str s)) (m0 (if (xa-air-err-p pr) nil (cdr pr)))
          (m (if (null m0) nil (xa-air-opt-loop-mod m0))))
     (and (not (null m)) (car (xa-air-verify-mod-opts m0 t)) (car (xa-air-verify-mod-opts m t))
-         (xa-air-opt-lv-st-triple-ok m "lv_i64cl" 3 2 1)
-         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.min") 3)
-         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.max") 3))))
+         (xa-air-opt-lv-st-triple-ok m "lv_i64cl" 6 4 2)
+         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.min") 6)
+         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.max") 6))))
 
 ;; Verify 8-wide 512-bit FFI raw-pointer `i64` reduction (`lv-avx512` + `lv-avx2` + clean strip).
 (def- xa-air-opt-lv-st-ffi-zmm-ok ()
