@@ -824,26 +824,26 @@
 
     (routine "rt_b_f32_vec_from_list" from-list-z 134217724 (and (+ (+ 16 (* n 4)) 7) -8) 88 fb i32 (call "rt_w1d_val_to_f32_bits" el) 4)
 
-    ;; Slow path of f64-vec-make: sandbox fuel, exact conversion of any number (BigInts included) and a
-    ;; checked allocation; a +0.0 fill is one memset.
+    ;; Slow path of f64-vec-make: sandbox fuel, exact conversion, and 64B payload alignment (0 mod 64) for >= 4 KiB
+    ;; nursery/old-gen bump allocations outside sandbox mode 2 and ALIEN_MAX_HEAP.
     (routine "rt_w1d_f64_vec_make_slow" ((n i64) (init val)) -> (val)
       (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ (shr n 6) 1)))
-      (let* ((bits i64 (f64->bits (call "rt_w1d_val_to_f64" init)))
-             (totb i64 (+ 16 (shl n 3)))
-             (p i64 (call "rt_alloc" totb))
-             (pp ptr (i64->ptr p))
-             (dp ptr (i64->ptr (+ p 16))))
-        (store i64 pp 0 (or (shl totb 8) 56)) (store i64 pp 8 n)
-        (if (== bits 0)
-          (progn (memset dp (trunc i8 0) (shl n 3)) (ret (i64->val (or p 5)))))
-        (tailcall "rt_w1x_fill64" dp n bits (i64->val (or p 5)))))
+      (let* ((bits i64 (f64->bits (call "rt_w1d_val_to_f64" init))) (totb i64 (+ 16 (shl n 3)))
+             (a64 b1 (and (>= n 512) (!= (tc-load sandbox) 2) (== (call "rt_w1s_max_heap_cap") 0)))
+             (xtra i64 (if a64 72 0)) (p0 i64 (call "rt_alloc" (+ totb xtra)))
+             (rem i64 (if (and a64 (== (and p0 7) 0)) (and (+ p0 16) 63) 0))
+             (pad i64 (if (== rem 0) 0 (if (== rem 56) 72 (- 64 rem)))) (tail i64 (if a64 (- xtra pad) 0))
+             (p i64 (+ p0 pad)) (pp ptr (i64->ptr p)) (dp ptr (i64->ptr (+ p 16))))
+        (if (!= pad 0) (let ((fp ptr (i64->ptr p0))) (store i64 fp 0 (or (shl pad 8) 248)) (store i64 fp 8 0)))
+        (store i64 pp 0 (or (shl totb 8) 56)) (store i64 pp 8 n) (if (!= tail 0) (let ((tp ptr (i64->ptr (+ p totb)))) (store i64 tp 0 (or (shl tail 8) 248)) (store i64 tp 8 0)))
+        (if (== bits 0) (progn (memset dp (trunc i8 0) (shl n 3)) (ret (i64->val (or p 5))))) (tailcall "rt_w1x_fill64" dp n bits (i64->val (or p 5)))))
   ))
 
 ;; Part 6 of Group D packed vector routines: `rt_b_f64_vec_make` .. `rt_w1d_f32_dot4_lanes` (8 routines).
 (def- xa-air-rt-w1d-pvec-p06 ()
   '(
-    ;; f64-vec of n lanes all holding fill (an f64, or an integer converted exactly like f64): fills < 24 lanes inline
-    ;; (unrolled 8/4) and tail-calls rt_w1x_fill64 (AVX2/SSE2/NEON) for >= 24 lanes.
+    ;; f64-vec of n lanes (< 24 inline, >= 24 rt_w1x_fill64): nursery/old-gen bump >= 4 KiB aligns payload 64B outside
+    ;; sandbox/ALIEN_MAX_HEAP; pmap worker (non-main == 2) pooled >= 1 MiB slabs keep m + 16 LOS ABI (payload m + 32).
     (routine "rt_b_f64_vec_make" ((n_v val) (init val)) -> (val)
       (attrs noguard)
       (let ((wn i64 (val->i64 n_v)))
@@ -858,17 +858,17 @@
               (set! bits (load i64 (i64->ptr wi) 3))
               (if (== tg 0)
                 (set! bits (f64->bits (i64->f64 (sar wi 3))))
-                (tailcall "rt_w1d_f64_vec_make_slow" n (i64->val wi))))
+                (tailcall "rt_w1d_f64_vec_make_slow" n init)))
             (let* ((totb i64 (+ 16 (shl n 3))))
               (if (and (u>= totb 1048576) (== (tc-load non-main) 2))
                 (let ((sp i64 (call "rt_w1s_worker_slab_alloc" totb 56 n)))
                   (if (!= sp 0)
                     (tailcall "rt_w1x_fill64" (i64->ptr (+ sp 16)) n bits (i64->val (or sp 5))))))
-              (let* ((cur i64 (hp-get))
-                     (nxt i64 (+ cur totb)))
-                (if (or (u< nxt cur) (u> nxt (hl-get)))
-                  (tailcall "rt_w1d_f64_vec_make_slow" n (i64->val wi)))
-                (hp-set nxt)
+              (let* ((a64 b1 (and (>= n 512) (== (call "rt_w1s_max_heap_cap") 0))) (cur0 i64 (hp-get)) (rem i64 (if (and a64 (== (and cur0 7) 0)) (and (+ cur0 16) 63) 0))
+                     (pad i64 (if (== rem 0) 0 (if (== rem 56) 72 (- 64 rem)))) (cur i64 (+ cur0 pad)) (nxt i64 (+ cur totb)))
+                (if (or (u< cur cur0) (u< nxt cur) (u> nxt (hl-get)))
+                  (tailcall "rt_w1d_f64_vec_make_slow" n init))
+                (hp-set nxt) (if (!= pad 0) (let ((fp ptr (i64->ptr cur0))) (store i64 fp 0 (or (shl pad 8) 248)) (store i64 fp 8 0)))
                 (let ((pp ptr (i64->ptr cur))
                       (dp ptr (i64->ptr (+ cur 16))))
                   (store i64 pp 0 (or (shl totb 8) 56)) (store i64 pp 8 n)

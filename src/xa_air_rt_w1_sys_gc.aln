@@ -711,14 +711,15 @@
 ;; Part 6 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-06 ()
   '(
-    (parse-s "rt_arena_exit_mv" () () (attrs noguard)
-      "(routine \"rt_arena_exit_mv\" () -> () (attrs noguard) (let ((d i64 (tc-load arena-depth))) (if (== d 0) (ret))
-      (let* ((tc i64 (tc-load base)) (nd i64 (- d 1)) (a i64 (+ tc 63424))
-      (nb i64 (if (== nd 0) 0 (load i64 (i64->ptr (+ a (shl (- nd 1) 5))) 0))))
-      (call-void \"rt_w1s_sync_arenas\" (+ a (shl nd 5)) 0) (tc-store arena-depth nd) (tc-store arena-base nb)
-      (if (> nd 0) (let ((o i64 (+ a (shl (- nd 1) 5))))
-      (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0))
-      (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret)) (tailcall \"rt_w1s_nursery_shrink\")))))")
+    ;; Multi-value with-arena exit fast path (frameless, nogc): dirty no-rewind on <= 4 KiB (<= 8 KiB wasm32) or active
+    ;; MV cooldown (TC+73920/73928); depth-0 rt_w1s_nursery_shrink tail-call only if TC+73768 != 0 (see part-07c).
+    (routine "rt_arena_exit_mv" () -> ()
+      (attrs noguard) (let ((d i64 (tc-load arena-depth))) (if (== d 0) (ret))
+      (let* ((tc i64 (tc-load base)) (nd i64 (- d 1)) (a i64 (+ tc 63424)) (e i64 (+ a (shl nd 5))))
+      (let ((s i64 (load i64 (i64->ptr a) 0)) (h i64 (hp-get))) (if (and (u>= s (tc-load nursery-start)) (u<= h (tc-load nursery-end)) (u> h s)) (let ((x i64 (- h s)) (p ptr (i64->ptr (+ tc 69984)))) (if (u> x (load i64 p 0)) (store i64 p 0 x)))))
+      (tc-store arena-depth nd) (if (== nd 0) (tc-store arena-base 0) (progn (tc-store arena-base (load i64 (i64->ptr (- e 32)) 0)) (tc-store arena-epoch (loadx i64 (i64->ptr (+ tc 72192)) nd 8 0))))
+      (let ((f i64 (load i64 (i64->ptr e) 16))) (if (== (and f 1) 0) (let ((sh i64 (load i64 (i64->ptr e) 0)) (ch i64 (hp-get)) (th i64 4096)) (impl (wasm32 (set! th 8192)) (portable (progn))) (if (and (u> ch sh) (u> (- ch sh) th)) (let* ((ca i64 (+ tc (if (!= (and f 4) 0) 73928 73920))) (rw i64 (if (== (tc-load sandbox) 2) 0 (load i64 (i64->ptr ca) 0)))) (if (== (and rw 127) 0) (tailcall "rt_w1s_arena_exit_mv_slow" e nd)) (let ((ac i64 (load i64 (i64->ptr (+ tc 122888)) 0))) (if (or (== ac 0) (== (shr rw 16) (and ac 281474976710655))) (store i64 (i64->ptr ca) 0 (- rw 1)) (progn (store i64 (i64->ptr ca) 0 0) (tailcall "rt_w1s_arena_exit_mv_slow" e nd)))))))))
+      (if (> nd 0) (let ((o i64 (- e 32))) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret)) (if (!= (load i64 (i64->ptr (+ tc 73768)) 0) 0) (tailcall "rt_w1s_nursery_shrink") (ret))))))
     ;; Undo one forwarding of an aborted arena evacuation for tagged word w: an object in [a_s, a_s + asz) whose
     ;; header forwards to (+ (- h 1) delta) (delta = 0 for old-gen evac_val, delta = asz for nursery evac_nur) gets
     ;; its original header back, and the copy's first word then holds the object.
@@ -929,9 +930,8 @@
              (ent i64 (+ (+ tc 63424) (shl (- depth 1) 5)))
              (saved_ep i64 (load i64 (i64->ptr ent) 8)))
         (if (!= (call "rt_w1s_remset_ptr_obj_p" (shr saved_ep 32)) 0)
-          (progn
-            (call-void "rt_arena_exit_mv")
-            (ret v)))
+          ;; Pointer-bearing old-gen alloc inside scope: dirty no-rewind exit.
+          (tailcall "rt_w1s_arena_exit_dirty" v))
         (store i64 (i64->ptr ent) 16 (and (load i64 (i64->ptr ent) 16) -3))
         (tailcall "rt_arena_exit" v)))
     ;; ACR-only borrowed-nursery unspill check (aliased to no-op in non-par builds).
@@ -1142,7 +1142,7 @@
         (if (!= tab 0) (call-void "rt_w1s_sbin_mark_in" tab m))))
    ))
 
-;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker direct alloc.
+;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
 ;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head ([m+0]=next, [m+8]=bytes
 ;; inside exclusively owned dead slabs). cnt is strictly bounded (<=32 single-thread/--lib, <=64 static multicore), so
 ;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
@@ -1671,7 +1671,7 @@
            (xa-air-rt-w1s-slab-pool)
            (xa-air-rt-w1s-los-routines)
            (xa-air-rt-w1s-old-sizing-routines)
-           (append (xa-air-rt-w1s-gc-future-release) (xa-air-rt-w1s-max-heap-routines))
+           (append (xa-air-rt-w1s-gc-future-release) (xa-air-rt-w1s-max-heap-routines) (xa-air-rt-w1s-gc-arena-routines-part-07c))
           (xa-air-rt-w1s-gc-arena-routines-part-09)
           (xa-air-rt-w1s-gc-arena-routines-part-10)
           (xa-air-rt-w1s-gc-arena-routines-part-11)
@@ -1710,12 +1710,12 @@
     ;; Young-space end after a minor collection of [ns, ne) that promoted surv bytes. A soft main nursery (the base of
     ;; the with-arena reservation, outside a sandbox, below nursery-size) grows from what the collection cost: work =
     ;; surv + stack bytes / 8 (a deep stack is rescanned by every collection). work >= 1/6 of the young space jumps to
-    ;; nursery-size once this collection itself promoted half the soft base s0 (surv >= 512 KiB, no temporary lift sne,
-    ;; and either old live bytes < 4 MiB or cur >= 4 MiB), and otherwise doubles cur; work >= 1/16 doubles cur once
-    ;; gc-bytes-live >= cur, or once cumulative gc-bytes-alloc >= 8*cur and gc-bytes-live >= cur/2. When a zero-survivor
-    ;; minor GC with shallow stack (work < 2048) runs with old live bytes >= 4 MiB and cur >= 4 MiB (below nsz), it
-    ;; halves cur so large transient buffers stay L3-resident. A first segment cut short at the huge-page boundary grows
-    ;; only to the soft size, with 4 KiB pages past that boundary. Other young spaces keep rt_w1s_nursery_soft_end.
+    ;; nursery-size when surv >= 4 MiB or once this collection itself promoted half the soft base s0 (surv >= 512 KiB,
+    ;; no temporary lift sne, and either old live bytes < 4 MiB or cur >= 4 MiB), and otherwise doubles cur; work >= 1/16
+    ;; doubles cur once gc-bytes-live >= cur, or once cumulative gc-bytes-alloc >= 8*cur and gc-bytes-live >= cur/2. When
+    ;; a zero-survivor minor GC with shallow stack (work < 2048) runs with old live bytes >= 4 MiB and cur >= 4 MiB (below
+    ;; nsz), it halves cur so large transient buffers stay L3-resident. A first segment cut short at the huge-page boundary
+    ;; grows only to the soft size, with 4 KiB pages past that boundary. Other young spaces keep rt_w1s_nursery_soft_end.
     (parse-s "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_nursery_next_end\" ((ns i64) (ne i64) (surv i64)) -> (i64) (attrs noguard) (let*
       ((tc i64 (tc-load base)) (rb i64 (load-acq i64 (i64->ptr (sym-addr \"rt_nur_rsv_base\")) 0))) (if
@@ -1728,7 +1728,7 @@
       ((top i64 (load i64 (i64->ptr (sym-addr \"rt_cli_argv\")) 0)) (fp i64 (fp-get))
       (s0 i64 (if (u< nsz 1048576) nsz 1048576)) (gl i64 (tc-load gc-bytes-live))
       (work i64 (+ surv (if (u> top fp) (shr (- top fp) 3) 0))) (nxt i64 (if (u>= (* work 6) cur)
-      (if (and (== sne 0) (u>= surv (shr s0 1)) (or (u< gl 4194304) (u>= cur 4194304))) nsz (shl cur 1)) (if
+      (if (or (u>= surv 4194304) (and (== sne 0) (u>= surv (shr s0 1)) (or (u< gl 4194304) (u>= cur 4194304)))) nsz (shl cur 1)) (if
       (and (u>= (shl work 4) cur)
       (or (u>= gl cur) (and (u>= gl (shr cur 1)) (u>= (tc-load gc-bytes-alloc) (shl cur 3))))) (shl cur 1)
       (if (and (== surv 0) (u>= cur 4194304) (u>= gl 4194304) (u< work 2048)) (shr cur 1) cur)))))
@@ -1831,3 +1831,110 @@
           (store i64 (i64->ptr (+ tc 70128)) 0 (if (> cap 0) cap -1))
           (ret cap))))
     (routine "rt_w1s_max_heap_cap" () i64 (tailcall "rt_w1s_max_heap_cap_tc" (tc-load base)))))
+
+;; Multi-value with-arena cold evacuation helpers (part 7c: nogc, Rule-P1 clean: zero ptr live across calls).
+;; Contract across x86-64, AArch64, and Wasm32: backend stages returned values in caller counted GC slots
+;; [cfp-(nslots+1)*8, cfp-8) (nslots at [cfp-8]), scrubs dead arena-born slots, and calls frameless rt_arena_exit_mv.
+;; For > 4 KiB (> 8 KiB wasm32) scopes when MV cooldown (TC+73920 non-map / TC+73928 map, disjoint from SV
+;; TC+73816/73824, ACR actor-tagged in bits 16..63 when TC+122888 != 0) has 7-bit skips == 0, rt_arena_exit_mv
+;; tail-calls rt_w1s_arena_exit_mv_slow keeping caller FP intact as [fp+0]. Verifies ent+24 == [fp+0], rewinds on
+;; immediate/pre-arena results, or runs nursery-only evac capped at min(avail, 1 MiB, asz/4) via rt_w1s_arena_evac_nur_mv
+;; (no old-gen promotion, no GC), falling back to dirty no-rewind exit (depth-0 rt_w1s_nursery_shrink only if TC+73768!=0).
+(def- xa-air-rt-w1s-gc-arena-routines-part-07c ()
+  '(
+    ;; Multi-root header-restore helper for aborted MV nursery evacuation: restores [s0..e0) roots then BFS copies.
+    (routine "rt_w1s_evac_unfwd_mv" ((s0 i64) (e0 i64) (b i64) (t i64) (a i64) (z i64)) -> () (attrs noguard)
+      (let ((c i64 s0)) (while (u< c e0) (call-void "rt_w1s_evac_unfwd" (load i64 (i64->ptr c) 0) a z z) (set! c (+ c 8))))
+      (tailcall "rt_w1s_evac_unfwd_bfs" 7 b t a z z))
+    ;; Compact multi-root nursery-only Cheney evacuation for MV with-arena (inline 24B cons fast path, zero ptr across calls).
+    (routine "rt_w1s_arena_evac_nur_mv" ((s0 i64) (e0 i64) (a i64) (ae i64) (lm i64)) -> (i64) (attrs noguard)
+      (let* ((z i64 (- ae a)) (tp i64 ae) (sc i64 ae) (c i64 s0))
+        (while (u< c e0)
+          (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
+            (if (u< (- g 1) 6)
+              (let ((o i64 (- w g)))
+                (if (u< (- o a) z)
+                  (let ((h i64 (load i64 (i64->ptr o) 0)))
+                    (if (== (and h 1) 0)
+                      (let ((n i64 (shr h 8)))
+                        (if (or (== h 6312) (u> n (- lm tp)))
+                          (progn (if (u> tp ae) (call-void "rt_w1s_evac_unfwd_mv" s0 e0 ae tp a z)) (ret (if (== h 6312) (if (u>= (- tp ae) 4096) 3 2) 0))))
+                        (if (== h 6152)
+                          (progn (store i64 (i64->ptr tp) 0 6152) (store i64 (i64->ptr tp) 8 (load i64 (i64->ptr o) 8)) (store i64 (i64->ptr tp) 16 (load i64 (i64->ptr o) 16)))
+                          (call-void "rt_w1s_evac_copy_mem" (i64->ptr tp) (i64->ptr o) n))
+                        (store i64 (i64->ptr o) 0 (or (- tp z) 1)) (set! tp (+ tp n)))))))))
+          (set! c (+ c 8)))
+        (while (u< sc tp)
+          (let* ((hd i64 (load i64 (i64->ptr sc) 0)) (sb i64 sc) (se i64 sc))
+            (if (== hd 6152) (progn (set! sb (+ sc 8)) (set! se (+ sc 24))) (let-mv ((s1 i64) (e1 i64)) (call "rt_w1s_evac_slots" sc hd) (set! sb s1) (set! se e1)))
+            (while (u< sb se)
+              (let* ((w i64 (load i64 (i64->ptr sb) 0)) (g i64 (and w 7)))
+                (if (u< (- g 1) 6)
+                  (let ((o i64 (- w g)))
+                    (if (u< (- o a) z)
+                      (let ((h i64 (load i64 (i64->ptr o) 0)))
+                        (if (!= (and h 1) 0) (store i64 (i64->ptr sb) 0 (or (- h 1) g))
+                          (let ((n i64 (shr h 8)))
+                            (if (or (== h 6312) (u> n (- lm tp)))
+                              (progn (call-void "rt_w1s_evac_unfwd_mv" s0 e0 ae tp a z) (ret (if (== h 6312) (if (u>= (- tp ae) 4096) 3 2) 0))))
+                            (if (== h 6152)
+                              (progn (store i64 (i64->ptr tp) 0 6152) (store i64 (i64->ptr tp) 8 (load i64 (i64->ptr o) 8)) (store i64 (i64->ptr tp) 16 (load i64 (i64->ptr o) 16)))
+                              (call-void "rt_w1s_evac_copy_mem" (i64->ptr tp) (i64->ptr o) n))
+                            (let ((fn i64 (- tp z))) (store i64 (i64->ptr o) 0 (or fn 1)) (store i64 (i64->ptr sb) 0 (or fn g)))
+                            (set! tp (+ tp n)))))))))
+              (set! sb (+ sb 8)))
+            (set! sc (+ sc (shr hd 8)))))
+        (set! c s0)
+        (while (u< c e0)
+          (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
+            (if (and (u< (- g 1) 6) (u< (- (- w g) a) z)) (store i64 (i64->ptr c) 0 (or (- (load i64 (i64->ptr (- w g)) 0) 1) g))))
+          (set! c (+ c 8)))
+        (let ((eb i64 (- tp ae))) (call-void "rt_w1s_evac_copy_mem" (i64->ptr a) (i64->ptr ae) eb) (call-void "rt_w1s_arena_do_reset" (tc-load base) (+ a eb)) (ret 1))))
+    ;; Cold MV exit handler tail-called from frameless rt_arena_exit_mv (7-bit skips 16 -> 64 -> 96..111).
+    (routine "rt_w1s_arena_exit_mv_slow" ((e i64) (nd i64)) -> () (attrs noguard)
+      (let* ((tc i64 (tc-load base)) (sb i64 (tc-load sandbox)) (t7 i64 (+ tc 73760))
+             (sh i64 (load i64 (i64->ptr e) 0)) (se i64 (load i64 (i64->ptr e) 8)) (fl i64 (load i64 (i64->ptr e) 16))
+             (cf i64 (load i64 (i64->ptr e) 24)) (ch i64 (hp-get)) (mn i64 (- ch sh)) (hg i64 (load i64 (i64->ptr t7) 8))
+             (mc i64 (load i64 (i64->ptr (fp-get)) 0))
+             (ns i64 (if (and (!= cf 0) (== cf mc) (== (and cf 7) 0)) (load i64 (i64->ptr (- cf 8)) 0) 0)))
+        (if (and (> ns 0) (< ns 65536) (== (and se 4294967295) (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295))
+                 (or (== (and fl 2) 0) (== (call "rt_w1s_remset_ptr_obj_p" (shr se 32)) 0)))
+          (let* ((s0 i64 (- cf (shl (+ ns 1) 3))) (e0 i64 (- cf 8)) (c i64 s0) (hp i64 0)
+                 (ca i64 (+ t7 (if (!= (and fl 4) 0) 168 160))) (ac i64 (load i64 (i64->ptr (+ tc 122888)) 0))
+                 (r0 i64 (if (== sb 2) 0 (load i64 (i64->ptr ca) 0)))
+                 (rw i64 (if (and (!= ac 0) (!= (shr r0 16) (and ac 281474976710655))) 0 r0)))
+            (while (u< c e0)
+              (let* ((w i64 (load i64 (i64->ptr c) 0)) (g i64 (and w 7)))
+                (if (and (u< (- g 1) 6) (u< (- (- w g) sh) mn)) (progn (set! hp 1) (break))))
+              (set! c (+ c 8)))
+            (tc-store mv-roots 0 (nil)) (tc-store mv-roots 1 (nil)) (tc-store mv-roots 2 (nil)) (tc-store mv-roots 3 (nil))
+            (if (== hp 0)
+              (progn
+                (if (and (!= sb 2) (!= (and rw 511) 0)) (store i64 (i64->ptr ca) 0 (if (!= ac 0) (shl ac 16) (and rw -512))))
+                (tailcall "rt_w1s_arena_do_reset" tc sh)))
+            (let* ((n0 i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (hl i64 (hl-get)) (sl i64 (if (u< hl ne) hl ne)))
+              (if (and (== (load i64 (i64->ptr (+ tc 69720)) 0) 0) (u>= sh n0))
+                (let* ((av i64 (if (u> sl ch) (- sl ch) 0)) (qa i64 (shr mn 2))
+                       (cm i64 (if (u< qa 1048576) qa 1048576)) (lc i64 (if (u< cm av) cm av)))
+                  (if (and (!= hg 0) (== nd 0) (> cm av) (u> (+ ch cm) ch))
+                    (let ((gk i64 0))
+                      (impl (apple (if (== (load i64 (i64->ptr t7) 16) 0) (set! gk (call "rt_w1s_arena_grow_at" (+ ch cm)))))
+                        (portable (set! gk (call "rt_w1s_arena_grow_at" (+ ch cm)))))
+                      (if (!= gk 0) (progn (set! sl (tc-load nursery-end)) (set! av (- sl ch)) (set! lc (if (u< cm av) cm av))))))
+                  (if (> lc 0)
+                    (let* ((ok i64 (call "rt_w1s_arena_evac_nur_mv" s0 e0 sh ch (+ ch lc)))
+                           (am b1 (and (!= ok 1) (or (>= ok 2) (u>= (+ lc 8) cm)))))
+                      (if (and (!= sb 2) (or am (!= (and rw 511) 0)))
+                        (let ((lv i64 (and (shr rw 7) 3)) (nr i64 (if (!= ac 0) (shl ac 16) (and rw -512))))
+                          (if am
+                            (if (== lv 0) (set! nr (or nr 144))
+                              (if (== lv 1) (set! nr (or nr 320))
+                                (if (!= ac 0) (set! nr (or nr 480))
+                                  (let ((s1 i64 (+ (* (shr rw 9) 25214903917) 19194025463083391)))
+                                    (set! nr (or (+ 480 (and (shr s1 51) 15)) (shl s1 9))))))))
+                          (store i64 (i64->ptr ca) 0 nr)))
+                      (if (== ok 1) (ret)))))))))
+        (if (> nd 0)
+          (let ((o i64 (- e 32))) (store i64 (i64->ptr o) 16 (or (load i64 (i64->ptr o) 16) 1)) (ret))
+          (if (!= hg 0) (tailcall "rt_w1s_nursery_shrink") (ret)))))
+   ))
