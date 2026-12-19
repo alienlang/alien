@@ -1,7 +1,7 @@
 ;;; src/xa_be_x64_isel_c.aln -- x86-64 AIR-L Backend Kit: Instruction Selection Part C (wide ABI, cas64, lower-inst/lower-inst-op; companion shard of src/xa_be_x64_isel_b.aln)
 
 ;; Whether an AIR type is a vector wider than 16 bytes (a 256-bit AVX value).
-(def xa-be-x64-wide-ty-p (ty) (fx> (xa-be-x64-v-bytes ty) 16))
+(def xa-be-x64-wide-ty-p (ty) (and (pairp ty) (fx> (xa-be-x64-v-bytes ty) 16)))
 
 ;; Whether any operand is a 256-bit vector: an `imm-type` payload, or a variable whose declared type is one.
 (def xa-be-x64-wide-ops-p (ops valtbl)
@@ -49,15 +49,23 @@
 (def- xa-be-x64-wide-abi-blks (blks b nb valtbl)
   (if (fx>= b nb)
     nil
-    (let* ((blk (xa-air-v-blk-at blks b))
-           (insts (xa-air-blk-insts blk))
-           (hit (xa-be-x64-wide-abi-insts insts 0 (xa-air-v-ninsts insts) valtbl))
-           (tm (xa-air-blk-term blk))
-           (top (if (not (null tm)) (str (xa-air-term-op tm)) "")))
+    (let* ((blk (if (vecp blks) (vec-ref blks b) (xa-air-v-blk-at blks b)))
+           (bvp (vecp blk))
+           (insts (if bvp (vec-ref blk 4) (xa-air-blk-insts blk)))
+           (hit (xa-be-x64-wide-abi-insts insts 0 (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts)) valtbl))
+           (tm (if bvp (vec-ref blk 5) (xa-air-blk-term blk)))
+           (top0
+             (cond
+               ((null tm) nil)
+               ((vecp tm) (vec-ref tm 1))
+               (t (xa-air-term-op tm))))
+           (top (cond ((null top0) "") ((stringp top0) top0) (t (str top0))))
+           (c0 (if (fx>= (len top) 3) (char-code-at top 0) 0)))
       (cond
         ((not (null hit)) hit)
-        ((and (or (equal top "ret") (xa-air-v-tailcall-op-p top))
-              (xa-be-x64-wide-ops-p (xa-air-term-args tm) valtbl))
+        ((and (or (fx= c0 114) (fx= c0 116))
+              (or (equal top "ret") (xa-air-v-tailcall-op-p top))
+              (xa-be-x64-wide-ops-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) valtbl))
          (cat "a " (cat top " operand")))
         (t (xa-be-x64-wide-abi-blks blks (fx+ b 1) nb valtbl))))))
 
@@ -65,10 +73,15 @@
 (def- xa-be-x64-wide-abi-insts (insts i n valtbl)
   (if (fx>= i n)
     nil
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (opstr (str (xa-air-inst-op ins))))
-      (if (and (xa-be-x64-call-op-p opstr)
-               (or (xa-be-x64-wide-params-p (xa-air-inst-dsts ins)) (xa-be-x64-wide-ops-p (xa-air-inst-args ins) valtbl)))
+    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
+           (ivp (vecp ins))
+           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (opstr (if (stringp op0) op0 (str op0)))
+           (c0 (if (fx>= (len opstr) 4) (char-code-at opstr 0) 0)))
+      (if (and (or (fx= c0 99) (and (fx= c0 104) (equal opstr "h.mv.call")))
+               (xa-be-x64-call-op-p opstr)
+               (or (xa-be-x64-wide-params-p (if ivp (vec-ref ins 1) (xa-air-inst-dsts ins)))
+                   (xa-be-x64-wide-ops-p (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) valtbl)))
         (cat "a " (cat opstr " argument or result"))
         (xa-be-x64-wide-abi-insts insts (fx+ i 1) n valtbl)))))
 

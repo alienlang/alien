@@ -152,10 +152,12 @@
         ((eq tg 'sw-arm) (xa-air-opt-licm-ops-retreat-p (cons (nth 2 o) (cdr ops)) b blkidx))
         (t (xa-air-opt-licm-ops-retreat-p (cdr ops) b blkidx))))))
 ;; Cheap necessary condition for a natural loop: some terminator edge retreats in block order (zero allocations).
-(def xa-air-opt-licm-has-retreat-p (blocks (b i64) (nb i64) blkidx)
+(def xa-air-opt-licm-has-retreat-p ((blocks vec) (b i64) (nb i64) blkidx)
   (if (or (fx>= b nb) (null blkidx)) nil
-    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
-      (if (and (not (null tm)) (xa-air-opt-licm-ops-retreat-p (xa-air-term-args tm) b blkidx))
+    (let* ((blk (vec-ref blocks b))
+           (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk))))
+      (if (and (not (null tm))
+               (xa-air-opt-licm-ops-retreat-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) b blkidx))
         t (xa-air-opt-licm-has-retreat-p blocks (fx+ b 1) nb blkidx)))))
 
 ;;; ============================================================================
