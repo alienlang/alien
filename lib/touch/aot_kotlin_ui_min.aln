@@ -310,7 +310,7 @@ public fun " app-name "AppEntry() {
            (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
            (if has-bg "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
            (if has-txt "import androidx.compose.material3.Text\n" "")
-           "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.DisposableEffect\nimport androidx.compose.runtime.LaunchedEffect\nimport androidx.compose.runtime.MutableState\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.key\nimport androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.setValue\nimport androidx.compose.ui.Modifier\n"
+           "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.CompositionLocalProvider\nimport androidx.compose.runtime.DisposableEffect\nimport androidx.compose.runtime.LaunchedEffect\nimport androidx.compose.runtime.MutableState\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.key\nimport androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.setValue\nimport androidx.compose.ui.Modifier\n"
            (if has-bg "import androidx.compose.ui.draw.clip\n" "")
            (if (or has-txt has-bg) "import androidx.compose.ui.graphics.Color\n" "")
            (if has-tx "import androidx.compose.ui.graphics.graphicsLayer\n" "")
@@ -323,7 +323,7 @@ public fun " app-name "AppEntry() {
              "import androidx.compose.ui.platform.testTag\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\n"
              "")
            (if has-txt "import androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
-           (if has-lay "import androidx.compose.ui.unit.Constraints\n" "") "import androidx.compose.ui.unit.dp\n"
+           (if has-lay "import androidx.compose.ui.unit.Constraints\n" "") "import androidx.compose.ui.unit.LayoutDirection\nimport androidx.compose.ui.unit.dp\n"
            (if has-txt "import androidx.compose.ui.unit.sp\n" "")
            "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n")))
   ;; Emit viewport, dispatchUI, and issuer-bound receipt parity methods for noop StateHolder.
