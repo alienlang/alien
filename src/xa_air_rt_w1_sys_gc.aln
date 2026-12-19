@@ -1204,6 +1204,8 @@
         (tailcall "rt_w1s_los_map_bytes" need)))
     ;; Allocate a non-moving LOS slab directly for large pointer-free leaves (1..16 MiB on pool workers from rt_slab_pool,
     ;; or >16 MiB+16 KiB..512 MiB on regular threads with 2 MiB-aligned interior THP hints and bounded LOS GC pressure).
+    ;; Opts out ACR green actors (TC+122888), ACR workers (TC+122904), and ACR native main (TC+123000) so linear-send
+    ;; mremap(MREMAP_DONTUNMAP) stays zero-copy on nursery/old-gen buffers even before the first self/spawn.
     ;; Returns (m+16)|fresh, where bit 0 is 1 iff the backing pages came from a fresh OS-zeroed mmap, or 0 to fall back.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
       ->
@@ -1219,6 +1221,7 @@
                 (u< (- sb 1) 2) (> (call "rt_w1s_max_heap_cap") 0)
                 (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
                 (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0)
+                (!= (load i64 (i64->ptr (+ tc 123000)) 0) 0)
                 (u< (- (tc-load nursery-size) 1) 1048575))
               (ret 0))
             (if (!= w2 0)
