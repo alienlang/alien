@@ -169,7 +169,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - **1080p camera stages (`5/5 #1` vs `libyuv`):** **1.24x** geomean (`nv21-rgba` `0.38 ms` reused / `0.37 ms` fresh, `bilinear-720p` `0.41 ms`, `box-480x270` `0.20 ms`, `rgba-gray` `0.17 ms`)
   - **Real-Time Audio DSP ([Guide](docs/AUDIO-DSP.md) · [Live DSP Studio](https://alienlang.github.io/alien/audio/)):**
     - Zero-allocation AVX2/NEON/Wasm32 SIMD128 DSP compiler covering synths, FX, RNNoise, voice AEC3, and RFC 6716 Opus (**248** Lean 4 proofs)
-    - **1.73x** geomean faster than **`JUCE 8.0.6`**, **8.58x** **`WebRTC 1.3`** AEC3, **1.05x-3.75x** **`xiph/rnnoise`**, and **2.18x-5.00x** **`libopus 1.5.2`** AVX2 with 0-ULP parity
+    - **1.73x** geomean faster than **`JUCE 8.0.6`**, **8.58x** **`WebRTC 1.3`** AEC3, **1.05x-3.75x** **`xiph/rnnoise`**, and **2.18x-5.00x** **`libopus 1.5.2`** AVX2 with 0-ULP parity; direct x86-64 AVX2 (`4/4` core vs both strict C++ `-O3` and `-ffast-math` + `6/6` synth/FX) and Wasm32 SIMD128 (`8/8`) sweep **100% `#1`**
   - **Codecs, Unicode, Search & Analytics ([`bench/xlang/`](bench/xlang/README.md) · [`bench/search/`](bench/search/README.md) · [`bench/parquet/`](bench/parquet/README.md)):**
     - Beats C `-O3` and Go on JSON, Regex, CSV, DEFLATE, YAML/TOML/XML, Protobuf/CBOR, and Bzip2/XZ, plus **2.35x** geomean faster than C **`libicu`** on Unicode 16.0
     - Beats **`PyArrow`** (`1.50x-2.23x` 8-core Parquet), **`SQLite3 FTS5`** (`151x` BM25 query), **`libarchive`** (`1.89x` TAR, `3.62x` ZIP), **Node V8 JIT** on pure-Alien WebAssembly execution (`7/7 #1` wall-time sweep, **1.27x-60.1x**, [`bench/wasm/`](bench/wasm/README.md)), and C/Rust on HNSW vector search (**1.55x-2.35x**)
@@ -835,6 +835,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - **Mobile & browser core (27-module lite profile, crash-safe Wasm WAL):**
     - **32.6 KiB** gzipped `wasm32` (`33,387 B`, `10.08x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue; **82.3 KiB** full multimodal)
     - **177.5 KiB** gzipped arm64 Darwin / **181.5 KiB** AArch64 Linux C-ABI
+    - **[AlienDB Mobile](docs/ALIEN-DB-MOBILE-GUIDE.md) (`soc`):** **`5/5 #1`** durable OLTP sweep vs SQLite3 WAL (PK read **0.37 us** `7.54x`, single-row commit **1.14 ms** `#1`), **0.485 ms** warm lazy block-CRC reopen (**1.15x** SQLite3 `mmap=512M`), and **0.102 / 0.203 ms** `dim=128/384` HNSW (**1.59x-2.91x** C11+SQLite3)
   - **Opt-in extensions:** **36** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool)
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
