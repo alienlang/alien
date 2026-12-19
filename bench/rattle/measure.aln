@@ -1,0 +1,300 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/measure.aln
+;;; Unified pinned-CPU benchmark & hardware-counter telemetry harness for Alien vs Rattle.
+;;; Usage:
+;;;   measure.aln --pin CPU --warmup W --reps N [--parse-us KEY] [--bin PATH] -- CMD [ARGS...]
+;;; Prints a single JSON line with median_ms, iqr_ms, min_ms, q1_ms, q3_ms, max_ms,
+;;; perf counters (instructions, cycles, ipc, branches, branch_misses, l1d_misses, cache_misses),
+;;; peak_rss_kib, raw_bytes, stripped_bytes, text_bytes, and stdout_first_line.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Insertion sort for small list of f64 values.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sort a list of f64 samples ascending.
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (null xs)
+    nil
+    (insert-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Return the element at index i of a non-empty list.
+(def- list-at-f64 ((xs (list f64)) (i i64)) -> f64
+  (if (fx<= i 0) (car xs) (list-at-f64 (cdr xs) (fx- i 1))))
+
+;; Compute linear-interpolated percentile p in [0, 1] from sorted list of length n.
+(def- quantile-f64 ((sorted (list f64)) (n i64) (p f64)) -> f64
+  (if (fx<= n 1)
+    (car sorted)
+    (let* ((pos (f64* p (f64 (fx- n 1))))
+           (lo (int pos))
+           (hi (if (fx< (fx+ lo 1) n) (fx+ lo 1) lo))
+           (frac (f64- pos (f64 lo)))
+           (vlo (list-at-f64 sorted lo))
+           (vhi (list-at-f64 sorted hi)))
+      (f64+ vlo (f64* frac (f64- vhi vlo))))))
+
+;; Format f64 to 3 decimal places.
+(def- fmt3 ((v f64)) -> str
+  (let* ((neg (f64< v 0.0))
+         (av (if neg (f64- 0.0 v) v))
+         (n (int (f64+ (f64* av 1000.0) 0.5)))
+         (w (fx/ n 1000))
+         (f (fxmod n 1000))
+         (p (cond ((fx< f 10) (cat "00" (str f)))
+                  ((fx< f 100) (cat "0" (str f)))
+                  (t (str f)))))
+    (cat (if neg "-" "") (str w) "." p)))
+
+;; Escape a string for JSON emission.
+(def- json-esc-loop ((s0 str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((c (at s0 i)))
+      (json-esc-loop s0 (fx+ i 1) n
+        (cond
+          ((fx= c 34) (cat acc "\\\""))
+          ((fx= c 92) (cat acc "\\\\"))
+          ((fx= c 10) (cat acc "\\n"))
+          ((fx= c 13) (cat acc "\\r"))
+          ((fx= c 9)  (cat acc "\\t"))
+          ((fx< c 32) acc)
+          (t (cat acc (sub s0 i (fx+ i 1)))))))))
+
+;; Wrap string in JSON quotes with escaping.
+(def- json-str ((s0 str)) -> str
+  (cat "\"" (json-esc-loop s0 0 (len s0) "") "\""))
+
+;; First non-empty line of output.
+(def- first-line ((x str)) -> str
+  (let* ((t0 (s/trim x))
+         (i (string-find t0 "\n" 0)))
+    (if (fx< i 0) t0 (s/trim (sub t0 0 i)))))
+
+;; Parse KEY=<number> from stdout, returning microseconds as f64 or -1.0 if missing.
+(def- parse-key-us ((out str) (key str)) -> f64
+  (let* ((pat (cat key "="))
+         (p (string-find out pat 0)))
+    (if (fx< p 0)
+      -1.0
+      (let* ((st (fx+ p (len pat)))
+             (sp (string-find out " " st))
+             (nl (string-find out "\n" st))
+             (en (cond
+                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                   ((fx>= sp 0) sp)
+                   ((fx>= nl 0) nl)
+                   (t (len out))))
+             (tok (s/trim (sub out st en))))
+        (f64 (int tok))))))
+
+;; Parse one CSV counter line from perf stat -x, output.
+(def- perf-find-event ((txt str) (ev str)) -> i64
+  (let* ((lines (s/split-lines txt)))
+    (perf-scan-lines lines ev)))
+
+;; Scan split perf CSV lines for a matching event name and parse its counter value.
+(def- perf-scan-lines ((lines (list str)) (ev str)) -> i64
+  (if (null lines)
+    -1
+    (let* ((ln (s/trim (car lines)))
+           (parts (s/split-str ln ",")))
+      (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts)))
+               (equal (s/trim (nth 2 parts)) ev))
+        (let ((val-s (s/trim (nth 0 parts))))
+          (if (or (equal val-s "") (equal val-s "<not supported>") (equal val-s "<not counted>"))
+            -1
+            (int val-s)))
+        (perf-scan-lines (cdr lines) ev)))))
+
+;; Parse Maximum resident set size (kbytes) from /usr/bin/time -v stderr.
+(def- parse-rss-kib ((err str)) -> i64
+  (let* ((pat "Maximum resident set size (kbytes):")
+         (p (string-find err pat 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((st (fx+ p (len pat)))
+             (nl (string-find err "\n" st))
+             (en (if (fx< nl 0) (len err) nl))
+             (tok (s/trim (sub err st en))))
+        (int tok)))))
+
+;; Parse .text section size (hex field #3) from objdump -h output.
+(def- parse-hex-loop ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (at h i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                (t -1))))
+      (if (fx< d 0) acc (parse-hex-loop h (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Measure executable .text or PT_LOAD R E segment size in bytes via objdump/readelf.
+(def- parse-text-bytes ((bin str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "objdump" "-h" bin) ""))
+         (from-obj (if (fx= (at r 0) 0) (scan-objdump-text (s/split-lines (at r 1))) -1)))
+    (if (fx>= from-obj 0)
+      from-obj
+      (let ((r2 (sh/exec-cmd (list "readelf" "-l" "-W" bin) "")))
+        (if (fx= (at r2 0) 0)
+          (scan-readelf-exec (s/split-lines (at r2 1)))
+          -1)))))
+
+;; Scan readelf -l -W output for the executable LOAD segment file size.
+(def- scan-readelf-exec ((lines (list str))) -> i64
+  (if (null lines)
+    -1
+    (let* ((ln (s/trim (car lines))))
+      (if (and (fx>= (string-find ln "LOAD " 0) 0) (fx>= (string-find ln " R E " 0) 0))
+        (let* ((toks (s/split-ws ln)))
+          (if (fx>= (len toks) 5)
+            (let ((fs (nth 4 toks)))
+              (parse-hex-loop (if (and (fx>= (len fs) 2) (equal (sub fs 0 2) "0x")) (sub fs 2 (len fs)) fs)
+                              0
+                              (if (and (fx>= (len fs) 2) (equal (sub fs 0 2) "0x")) (fx- (len fs) 2) (len fs))
+                              0))
+            -1))
+        (scan-readelf-exec (cdr lines))))))
+
+;; Scan objdump -h output for the .text section size field.
+(def- scan-objdump-text ((lines (list str))) -> i64
+  (if (null lines)
+    -1
+    (let* ((ln (s/trim (car lines))))
+      (if (fx>= (string-find ln " .text " 0) 0)
+        (let* ((toks (s/split-ws ln)))
+          (if (fx>= (len toks) 3)
+            (parse-hex-loop (nth 2 toks) 0 (len (nth 2 toks)) 0)
+            -1))
+        (scan-objdump-text (cdr lines))))))
+
+;; Drop empty strings from a list.
+(def- filter-nonempty ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((fx> (len (car xs)) 0) (cons (car xs) (filter-nonempty (cdr xs))))
+    (t (filter-nonempty (cdr xs)))))
+
+;; Measure stripped binary size via strip --strip-all into a temp file (falls back to raw if already stripped).
+(def- measure-stripped ((bin str) (raw-sz i64)) -> i64 (!io !fs !exec)
+  (let* ((tmp (cat "/tmp/.alien_strip_tmp_" (sh/rand-hex 6)))
+         (r (sh/exec-cmd (list "strip" "--strip-all" "-o" tmp bin) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (sh/rm-rf tmp) raw-sz)
+      (let ((sz (sh/file-size tmp)))
+        (sh/rm-rf tmp)
+        (if (null sz) raw-sz sz)))))
+
+;; Run N warmups without recording.
+(def- run-warmups ((cmd (list str)) (w i64)) -> i64 (!io !exec)
+  (if (fx<= w 0)
+    0
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "warmup failed rc=" (str (at r 0)) ": " (at r 2)))
+        (run-warmups cmd (fx- w 1))))))
+
+;; Run N timed iterations, returning (list samples-ms-list last-stdout).
+(def- run-timed-loop ((cmd (list str)) (n i64) (parse-us str) (acc (list f64)) (last-out str)) -> (list any) (!io !exec)
+  (if (fx<= n 0)
+    (list acc last-out)
+    (let* ((t0 (sys-time-ns))
+           (r (sh/exec-cmd cmd ""))
+           (t1 (sys-time-ns)))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "timed run failed rc=" (str (at r 0)) ": " (at r 2)))
+        (let* ((out (at r 1))
+               (ms (if (fx> (len parse-us) 0)
+                     (let ((u (parse-key-us out parse-us)))
+                       (if (not (f64< u 0.0)) (f64/ u 1000.0) (f64/ (f64 (fx- t1 t0)) 1000000.0)))
+                     (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+          (run-timed-loop cmd (fx- n 1) parse-us (cons ms acc) out))))))
+
+;; Parse CLI arguments.
+(def- parse-cli ((args (list str)) (pin str) (w i64) (reps i64) (parse-us str) (bin str)) -> (list any)
+  (cond
+    ((null args) (error "missing -- CMD"))
+    ((equal (car args) "--") (list pin w reps parse-us bin (cdr args)))
+    ((and (equal (car args) "--pin") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) (car (cdr args)) w reps parse-us bin))
+    ((and (equal (car args) "--warmup") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) pin (int (car (cdr args))) reps parse-us bin))
+    ((and (equal (car args) "--reps") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) pin w (int (car (cdr args))) parse-us bin))
+    ((and (equal (car args) "--parse-us") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) pin w reps (car (cdr args)) bin))
+    ((and (equal (car args) "--bin") (pairp (cdr args)))
+     (parse-cli (cdr (cdr args)) pin w reps parse-us (car (cdr args))))
+    (t (error (cat "unknown arg: " (car args))))))
+
+;; Entry point for pinned measurement + perf stat + RSS + binary size telemetry.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((p (parse-cli (cdr (sys-argv)) "" 2 7 "" ""))
+         (pin (nth 0 p))
+         (warmup (nth 1 p))
+         (reps (nth 2 p))
+         (parse-us (nth 3 p))
+         (bin-opt (nth 4 p))
+         (cmd (nth 5 p))
+         (bin (if (fx> (len bin-opt) 0) bin-opt (car cmd)))
+         (pinned (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin cmd))) cmd)))
+    (run-warmups pinned warmup)
+    (let* ((res (run-timed-loop pinned reps parse-us nil ""))
+           (samples (sort-f64 (nth 0 res)))
+           (last-out (nth 1 res))
+           (n (len samples))
+           (min-ms (list-at-f64 samples 0))
+           (q1-ms (quantile-f64 samples n 0.25))
+           (med-ms (quantile-f64 samples n 0.50))
+           (q3-ms (quantile-f64 samples n 0.75))
+           (iqr-ms (f64- q3-ms q1-ms))
+           (max-ms (list-at-f64 samples (fx- n 1)))
+           (perf-base (append (list "perf" "stat" "-x," "-e"
+                                    "instructions,cycles,branches,branch-misses,L1-dcache-load-misses,cache-misses"
+                                    "--")
+                              cmd))
+           (perf-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin perf-base))) perf-base))
+           (pr (sh/exec-cmd perf-cmd ""))
+           (perr (at pr 2))
+           (insns (perf-find-event perr "instructions"))
+           (cycs (perf-find-event perr "cycles"))
+           (brs (perf-find-event perr "branches"))
+           (brm (perf-find-event perr "branch-misses"))
+           (l1m (perf-find-event perr "L1-dcache-load-misses"))
+           (ccm (perf-find-event perr "cache-misses"))
+           (ipc (if (and (fx> insns 0) (fx> cycs 0)) (f64/ (f64 insns) (f64 cycs)) 0.0))
+           (time-base (append (list "/usr/bin/time" "-v") cmd))
+           (time-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin time-base))) time-base))
+           (tr (sh/exec-cmd time-cmd ""))
+           (rss (parse-rss-kib (at tr 2)))
+           (raw-sz (let ((s0 (sh/file-size bin))) (if (null s0) -1 s0)))
+           (str-sz (measure-stripped bin raw-sz))
+           (txt-sz (parse-text-bytes bin)))
+      (print (cat "{\"median_ms\":" (fmt3 med-ms)
+                  ",\"iqr_ms\":" (fmt3 iqr-ms)
+                  ",\"min_ms\":" (fmt3 min-ms)
+                  ",\"q1_ms\":" (fmt3 q1-ms)
+                  ",\"q3_ms\":" (fmt3 q3-ms)
+                  ",\"max_ms\":" (fmt3 max-ms)
+                  ",\"reps\":" (str reps)
+                  ",\"instructions\":" (str insns)
+                  ",\"cycles\":" (str cycs)
+                  ",\"ipc\":" (fmt3 ipc)
+                  ",\"branches\":" (str brs)
+                  ",\"branch_misses\":" (str brm)
+                  ",\"l1d_misses\":" (str l1m)
+                  ",\"cache_misses\":" (str ccm)
+                  ",\"peak_rss_kib\":" (str rss)
+                  ",\"raw_bytes\":" (str raw-sz)
+                  ",\"stripped_bytes\":" (str str-sz)
+                  ",\"text_bytes\":" (str txt-sz)
+                  ",\"stdout\":" (json-str (first-line last-out))
+                  "}\n"))
+      0)))
