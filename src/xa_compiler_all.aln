@@ -25403,6 +25403,7 @@
                ((equal k "ld") (list '(imm-type "i64") a0 '(imm-i 3)))
                ((equal k "lx64") (list '(imm-type "i64") a0 a1 '(imm-i 1) (xa-ac-op (nth 5 s) pfx env)))
                ((equal k "ex32") (list '(imm-type "i32") a0 a1))
+               ((equal k "u") (list a0))
                ((equal k "st32")
                  (list '(imm-type "i32") a0 a1 '(imm-i 1) (xa-ac-op (nth 5 s) pfx env) (xa-ac-op (nth 6 s) pfx env)))
                (t (list a0 a1)))))
@@ -25418,6 +25419,7 @@
          (bstep (fx* w 4))
          (w4-inter (and inter (fx= w 4)))
          (w8-inter (and inter (fx= w 8)))
+         (lo-tok (if lo-zero-p "$v0" "$vlo"))
          (env
            (put
              (put
@@ -25448,9 +25450,11 @@
                (cat "vt " (if pos-first "p0" "u0") " v.pack $b01 $b23;vt " (if pos-first "u0" "p0")
                  " v.packh $b01 $b23;"))))
          (clamp
-           (cat "v p v.add p0 u0;v mg v.cmpgt p $vhi;v ml v.cmpgt " (if lo-zero-p "$v0" "$vlo")
-             " p;v ma v.or mg ml;v pa v.and p ma;v pb v.xor p pa;v pc v.and $vhi mg;"
-             (if lo-zero-p "v p2 v.or pb pc;" "v pd v.and $vlo ml;v pe v.or pc pd;v p2 v.or pb pe;")))
+           (cat "v p v.add p0 u0;v mg v.cmpgt p $vhi;v ml v.cmpgt " lo-tok " p;"
+             (if (fx= w 8)
+               (cat "v p1 v.max p " lo-tok ";v p2 v.min p1 $vhi;v ma v.or mg ml;")
+               (cat "v ma v.or mg ml;v pa v.and p ma;v pb v.xor p pa;v pc v.and $vhi mg;"
+                 (if lo-zero-p "v p2 v.or pb pc;" "v pd v.and $vlo ml;v pe v.or pc pd;v p2 v.or pb pe;")))))
          (refl-op
            (if neg-only
              "v vx v.xor u0 ma;v u v.sub vx ma"
@@ -25493,7 +25497,7 @@
         (xa-ac-run (if has-cnt (cat st-s ";mm km v.movemask ma") st-s) pfx vty it env))
       (cat pfx "km"))))
 ;; Build one vector stage (`hdr`, `ld` overflow guard, `bd` compute+store) for width `w` and unroll factor `unroll`.
-(def- xa-air-opt-ac-stage ((pfx str) (w i64) (unroll i64) (base str) (lb str) (v0 str) (vlo str) (vhi str) (vov str) (vms str) lo-zero-p pos-first has-cnt inter neg-only (next-fail str) (next-ok str) loop-p)
+(def- xa-air-opt-ac-stage ((pfx str) (w i64) (unroll i64) (base str) lb (v0 str) (vlo str) (vhi str) (vov str) (vms str) lo-zero-p pos-first has-cnt inter neg-only (next-fail str) (next-ok str) loop-p)
   (let* ((vty (list 'vec "i32" w))
          (it (xa-air-top vty))
          (vby (fx* w 4))
@@ -25537,12 +25541,9 @@
                  (if (fx= sw-w 8)
                    "i ks8 l.shl $k1 #8;i km l.or $k0 ks8;i ks1 l.shr km #1;i ko l.or km ks1;i kb l.and ko #21845"
                    (cat "i ks1 l.shr $k0 #1;i ko l.or $k0 ks1;i kb l.and ko #" (if (fx= sw-w 4) "85" "5")))
-                 (cond
-                   ((fx= sw-w 8)
-                     ";i s2 l.shr kb #2;i a1 l.add kb s2;i p1 l.and a1 #13107;i mp l.mul p1 #4369;i s12 l.shr mp #12;i dc l.and s12 #15")
-                   ((fx= sw-w 4)
-                     ";i s2 l.shr kb #2;i a1 l.add kb s2;i p1 l.and a1 #51;i s4 l.shr p1 #4;i a2 l.add p1 s4;i dc l.and a2 #15")
-                   (t ";i s2 l.and kb #1;i a1 l.shr kb #2;i dc l.add s2 a1"))
+                 (if (fx= sw-w 2)
+                   ";i s2 l.and kb #1;i a1 l.shr kb #2;i dc l.add s2 a1"
+                   ";u dc l.popcnt kb")
                  ";i $cout l.add $cin dc")
                pfx nil nil
                (put (put (put (put (map) "k0" (cdr ck0)) "k1" (if (null ck1) "" (cdr ck1))) "cin" c) "cout" cn))))
@@ -25587,13 +25588,20 @@
          (e-nm (cat pfx "e"))
          (s2 (cat pfx "2_"))
          (s1 (cat pfx "1_"))
+         (lim-k (xa-r23-i lim-op))
+         (lim-c (and (numberp lim-k) (fx>= lim-k 0) (fx<= lim-k 536870911)))
+         (n8 (if is8 32 8))
+         (lb-v (if lim-c (fx+ (fx* (fx- lim-k n8) 4) 11) (cat pfx "lb")))
+         (lb4-v (if lim-c (fx+ (fx* (fx- lim-k 16) 4) 11) (cat pfx "lb4")))
          (env
            (put
              (put (put (put (put (put (put (map) "div" d-iv) "lim" lim-op) "lox" lox) "hix" hix) "loy" loy) "hiy" hiy)
-             "n8" (if is8 32 8)))
+             "n8" n8))
          (pre-s
-           (cat "i b0s l.shl $div #2;i bo0 l.add b0s #11;i la l.sub $lim $n8;i ls l.shl la #2;i lb l.add ls #11"
-             (if is8 ";i l4a l.sub $lim #16;i l4s l.shl l4a #2;i lb4 l.add l4s #11" "") ";bc v0 v.broadcast #0"
+           (cat "i b0s l.shl $div #2;i bo0 l.add b0s #11"
+             (if lim-c "" ";i la l.sub $lim $n8;i ls l.shl la #2;i lb l.add ls #11")
+             (if (and is8 (not lim-c)) ";i l4a l.sub $lim #16;i l4s l.shl l4a #2;i lb4 l.add l4s #11" "")
+             ";bc v0 v.broadcast #0"
              (xa-ac-pack-bnd "vhi" "hix" "hiy" (equal hix hiy))
              (if lo-zero-p "" (xa-ac-pack-bnd "vlo" "lox" "loy" (equal lox loy)))
              (if (and is8 inter) ";vt vms v.pack #795458214199165184 #1084818905551471876" "")
@@ -25611,12 +25619,12 @@
          (st-blks
            (if is8
              (xa-append-fast
-               (xa-air-opt-ac-stage s2 8 2 base (cat pfx "lb") (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov")
-                 vms-nm lo-zero-p pos-first has-cnt inter neg-only (cat s1 "h") e-nm t)
-               (xa-air-opt-ac-stage s1 8 1 base (cat pfx "lb4") (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov")
-                 vms-nm lo-zero-p pos-first has-cnt inter neg-only e-nm e-nm nil))
-             (xa-air-opt-ac-stage s1 4 1 base (cat pfx "lb") (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov") ""
-               lo-zero-p pos-first has-cnt inter neg-only e-nm e-nm t)))
+               (xa-air-opt-ac-stage s2 8 2 base lb-v (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov") vms-nm
+                 lo-zero-p pos-first has-cnt inter neg-only (cat s1 "h") e-nm t)
+               (xa-air-opt-ac-stage s1 8 1 base lb4-v (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov") vms-nm
+                 lo-zero-p pos-first has-cnt inter neg-only e-nm e-nm nil))
+             (xa-air-opt-ac-stage s1 4 1 base lb-v (cat pfx "v0") vlo-nm (cat pfx "vhi") (cat pfx "vov") "" lo-zero-p
+               pos-first has-cnt inter neg-only e-nm e-nm t)))
          (e-is
            (xa-append-fast (if is8 (list (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil)) nil)
              (xa-ac-run (cat "i es l.sub be #11;i ivo l.shr es #2" (if has-cnt ";t32 c32 l.trunc ce" "")) pfx vty it
@@ -25932,7 +25940,28 @@
                      (vn (car fv))
                      (ins (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (xa-air-iop k) '(imm-i 0)) nil nil nil)))
                 (list (xa-air-vop vn) (put hm hk vn) (put pmap pre (cons ins cur)) (cdr fv))))))))))
-;; Compose consecutive modular affine LCG steps `((x*a + c) & mask)` in `iv` into tree-height-reduced steps.
+;; Match `(want x 3)` on an `i64` destination instruction with no facts/attrs, returning var name `x` or nil.
+(def- xa-air-opt-afr-sh3 (ins (want str) cm)
+  (if (and (not (null ins)) (equal (xa-r23-op ins) want) (xa-air-opt-afr-i64-dst-p ins)
+           (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins)))
+    (let ((as (xa-air-inst-args ins)))
+      (if (and (xa-r23-2p as) (stringp (xa-r23-v (car as))) (equal (xa-air-opt-afr-op-imm (cadr as) cm) 3))
+        (xa-r23-v (car as))
+        nil))
+    nil))
+;; Match `(l.shl (l.and (l.sar add_v 3) (2^w - 1)) 3)` with `1 <= w <= 56`, returning `(add_v . ((2^w - 1) << 3))` or nil.
+(def- xa-air-opt-afr-fold-shl (ins dm cm)
+  (let* ((d-src (xa-air-opt-afr-sh3 ins "l.shl" cm))
+         (dins (if (stringp d-src) (get dm d-src) nil))
+         (dvc
+           (if (and (not (null dins)) (equal (xa-r23-op dins) "l.and") (xa-air-opt-afr-i64-dst-p dins))
+             (xa-air-opt-afr-match-vc (xa-air-inst-args dins) cm)
+             nil))
+         (m (if (null dvc) nil (cdr dvc)))
+         (w (if (and (numberp m) (not (f64p m)) (> m 0)) (xa-air-opt-afr-ones m 0) -1))
+         (add-v (if (and (fx>= w 1) (fx<= w 56)) (xa-air-opt-afr-sh3 (get dm (car dvc)) "l.sar" cm) nil)))
+    (if (stringp add-v) (cons add-v (* m 8)) nil)))
+;; Compose consecutive modular affine LCG steps `((x*a + c) & mask)` and shift-folded `sar 3` chains into tree-height-reduced steps.
 (def- xa-air-opt-afr-scan-iv ((iv vec) (i i64) (n i64) (bid i64) (cx vec) chm rw hm pmap fid)
   (if (fx>= i n)
     (list chm rw hm pmap fid)
@@ -25942,74 +25971,109 @@
            (valtbl (vec-ref cx 3))
            (ins (vec-ref iv i))
            (d (xa-air-sroa-dst1 ins))
-           (and-vc
-             (if (and (not (null d)) (equal (xa-r23-op ins) "l.and") (xa-air-opt-afr-i64-dst-p ins))
-               (xa-air-opt-afr-match-vc (xa-air-inst-args ins) cm)
-               nil))
-           (m0 (if (null and-vc) nil (cdr and-vc)))
-           (mi
-             (if (or (not (numberp m0)) (f64p m0) (<= m0 0))
-               nil
-               (let* ((s (xa-air-opt-afr-tz m0 0))
-                      (w (xa-air-opt-afr-ones (/ m0 (xa-air-opt-kb-pow2 s)) 0)))
-                 (if (and (fx>= w 1) (fx<= (fx+ w s) 59)) (cons w s) nil))))
-           (add-vc (if (null mi) nil (xa-air-opt-afr-step1 (car and-vc) "l.add" dm cm uc)))
-           (mul-vc
-             (if (and (not (null add-vc)) (= (mod (cdr add-vc) (xa-air-opt-kb-pow2 (cdr mi))) 0))
-               (xa-air-opt-afr-step1 (car add-vc) "l.mul" dm cm uc)
-               nil)))
-      (if (null mul-vc)
-        (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm rw hm pmap fid)
-        (let* ((add-v (car and-vc))
-               (mul-v (car add-vc))
-               (prev-v (car mul-vc))
-               (a (cdr mul-vc))
-               (c (cdr add-vc))
-               (m (cdr and-vc))
-               (w (car mi))
-               (s (cdr mi))
-               (p2w (xa-air-opt-kb-pow2 w))
-               (p2ws (xa-air-opt-kb-pow2 (fx+ w s)))
-               (ent (get chm prev-v)))
-          (if (and (not (null ent)) (= (nth 3 ent) m) (fx< (nth 6 ent) 8))
-            (let* ((root-v (nth 0 ent))
-                   (na (xa-air-opt-afr-modp (* (nth 1 ent) a) p2w))
-                   (nc (xa-air-opt-afr-modp (+ (* (nth 2 ent) a) c) p2ws))
-                   (pre
-                     (if (and (xa-be-x64-i32-fits na) (xa-be-x64-i32-fits nc))
-                       -1
-                       (xa-air-opt-afr-find-pre bid (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6) 16)))
-                   (ra (xa-air-opt-afr-const-op na pre hm pmap fid valtbl))
-                   (rc (if (null ra) nil (xa-air-opt-afr-const-op nc pre (nth 1 ra) (nth 2 ra) (nth 3 ra) valtbl))))
-              (if (null rc)
-                (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm rw hm pmap fid)
-                (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx
-                  (put chm d (list root-v na nc m w s (fx+ (nth 6 ent) 1)))
-                  (put (put rw mul-v (list 'mul root-v (nth 0 ra))) add-v (list 'add mul-v (nth 0 rc))) (nth 1 rc)
-                  (nth 2 rc) (nth 3 rc))))
-            (let* ((low0
-                     (cond
-                       ((fx= s 0) t)
-                       ((not (fx= s 3)) nil)
-                       (t
-                         (let* ((pi (get dm prev-v))
-                                (pop (if (null pi) "" (xa-r23-op pi)))
-                                (pas (if (null pi) nil (xa-air-inst-args pi))))
-                           (cond
-                             ((and (equal pop "l.val.bits") (pairp pas) (null (cdr pas))
-                                   (stringp (xa-r23-v (car pas))))
-                               (xa-air-opt-licm-tag-p (xa-air-v-val-facts (xa-r23-v (car pas)) valtbl) "fix"))
-                             ((and (or (equal pop "l.shl") (equal pop "l.and")) (xa-r23-2p pas)
-                                   (xa-air-opt-afr-i64-dst-p pi))
-                               (let ((k (xa-air-opt-afr-op-imm (cadr pas) cm)))
-                                 (and (numberp k) (not (f64p k))
-                                      (if (equal pop "l.shl") (and (fx>= k 3) (fx<= k 63)) (= (mod k 8) 0)))))
-                             (t nil)))))))
-              (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx
-                (if low0
-                  (put chm d (list prev-v (xa-air-opt-afr-modp a p2w) (xa-air-opt-afr-modp c p2ws) m w s 1))
-                  chm)
-                rw hm pmap fid))))))))
+           (op (if (null d) "" (xa-r23-op ins)))
+           (fsh (if (equal op "l.shl") (xa-air-opt-afr-fold-shl ins dm cm) nil)))
+      (if (not (null fsh))
+        (let* ((pre
+                 (if (xa-be-x64-i32-fits (cdr fsh))
+                   -1
+                   (xa-air-opt-afr-find-pre bid (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6) 16)))
+               (rm (xa-air-opt-afr-const-op (cdr fsh) pre hm pmap fid valtbl)))
+          (if (null rm)
+            (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm rw hm pmap fid)
+            (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm (put rw d (list 'and (car fsh) (nth 0 rm))) (nth 1 rm)
+              (nth 2 rm) (nth 3 rm))))
+        (let* ((and-vc
+                 (if (and (equal op "l.and") (xa-air-opt-afr-i64-dst-p ins))
+                   (xa-air-opt-afr-match-vc (xa-air-inst-args ins) cm)
+                   nil))
+               (m0 (if (null and-vc) nil (cdr and-vc)))
+               (mi
+                 (if (or (not (numberp m0)) (f64p m0) (<= m0 0))
+                   nil
+                   (let* ((s0 (xa-air-opt-afr-tz m0 0))
+                          (w (xa-air-opt-afr-ones (/ m0 (xa-air-opt-kb-pow2 s0)) 0)))
+                     (if (and (fx>= w 1) (fx<= (fx+ w s0) 59)) (cons w s0) nil))))
+               (add0 (if (null mi) nil (xa-air-opt-afr-step1 (car and-vc) "l.add" dm cm uc)))
+               (sar-v
+                 (if (and (not (null mi)) (null add0) (fx= (cdr mi) 0) (fx<= (car mi) 56)
+                          (equal (get uc (car and-vc)) 1))
+                   (xa-air-opt-afr-sh3 (get dm (car and-vc)) "l.sar" cm)
+                   nil))
+               (sar-p (stringp sar-v))
+               (add-v
+                 (cond
+                   (sar-p sar-v)
+                   ((null and-vc) "")
+                   (t (car and-vc))))
+               (s
+                 (cond
+                   (sar-p 3)
+                   ((null mi) 0)
+                   (t (cdr mi))))
+               (add-vc (if sar-p (xa-air-opt-afr-step1 sar-v "l.add" dm cm uc) add0))
+               (mul-vc
+                 (if (and (not (null add-vc)) (= (mod (cdr add-vc) (xa-air-opt-kb-pow2 s)) 0))
+                   (xa-air-opt-afr-step1 (car add-vc) "l.mul" dm cm uc)
+                   nil)))
+          (if (null mul-vc)
+            (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm rw hm pmap fid)
+            (let* ((mul-v (car add-vc))
+                   (prev-v (car mul-vc))
+                   (a (cdr mul-vc))
+                   (c (cdr add-vc))
+                   (w (car mi))
+                   (m-eff (if sar-p (* m0 8) m0))
+                   (p2w (xa-air-opt-kb-pow2 w))
+                   (p2ws (xa-air-opt-kb-pow2 (fx+ w s)))
+                   (psh (if (fx= s 3) (xa-air-opt-afr-sh3 (get dm prev-v) "l.shl" cm) nil))
+                   (ent0 (if (stringp psh) (get chm psh) (get chm prev-v)))
+                   (ent
+                     (if (and (not (null ent0)) (= (nth 3 ent0) m-eff) (fx< (nth 6 ent0) 8)
+                              (if (stringp psh) (nth 7 ent0) (not (nth 7 ent0))))
+                       ent0
+                       nil)))
+              (if (not (null ent))
+                (let* ((root-v (nth 0 ent))
+                       (na (xa-air-opt-afr-modp (* (nth 1 ent) a) p2w))
+                       (nc (xa-air-opt-afr-modp (+ (* (nth 2 ent) a) c) p2ws))
+                       (pre
+                         (if (and (xa-be-x64-i32-fits na) (xa-be-x64-i32-fits nc))
+                           -1
+                           (xa-air-opt-afr-find-pre bid (vec-ref cx 4) (vec-ref cx 5) (vec-ref cx 6) 16)))
+                       (ra (xa-air-opt-afr-const-op na pre hm pmap fid valtbl))
+                       (rc
+                         (if (null ra) nil (xa-air-opt-afr-const-op nc pre (nth 1 ra) (nth 2 ra) (nth 3 ra) valtbl))))
+                  (if (null rc)
+                    (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx chm rw hm pmap fid)
+                    (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx
+                      (put chm d (list root-v na nc m-eff w s (fx+ (nth 6 ent) 1) sar-p))
+                      (put (put rw mul-v (list 'mul root-v (nth 0 ra))) add-v (list 'add mul-v (nth 0 rc))) (nth 1 rc)
+                      (nth 2 rc) (nth 3 rc))))
+                (let* ((low0
+                         (cond
+                           ((fx= s 0) t)
+                           ((not (fx= s 3)) nil)
+                           (t
+                             (let* ((pi (get dm prev-v))
+                                    (pop (if (null pi) "" (xa-r23-op pi)))
+                                    (pas (if (null pi) nil (xa-air-inst-args pi))))
+                               (cond
+                                 ((and (equal pop "l.val.bits") (pairp pas) (null (cdr pas))
+                                       (stringp (xa-r23-v (car pas))))
+                                   (xa-air-opt-licm-tag-p (xa-air-v-val-facts (xa-r23-v (car pas)) valtbl) "fix"))
+                                 ((and (or (equal pop "l.shl") (equal pop "l.and")) (xa-r23-2p pas)
+                                       (xa-air-opt-afr-i64-dst-p pi))
+                                   (let ((k (xa-air-opt-afr-op-imm (cadr pas) cm)))
+                                     (and (numberp k) (not (f64p k))
+                                          (if (equal pop "l.shl") (and (fx>= k 3) (fx<= k 63)) (= (mod k 8) 0)))))
+                                 (t nil)))))))
+                  (xa-air-opt-afr-scan-iv iv (fx+ i 1) n bid cx
+                    (if low0
+                      (put chm d
+                        (list prev-v (xa-air-opt-afr-modp a p2w) (xa-air-opt-afr-modp c p2ws) m-eff w s 1 sar-p))
+                      chm)
+                    rw hm pmap fid))))))))))
 ;; Run modular affine chain reduction across RPO blocks of a function.
 (def- xa-air-opt-afr-walk-rpo (rpo (cx vec) out-m rw hm pmap fid)
   (if (null rpo)
@@ -26033,7 +26097,8 @@
            (nins
              (if (null e)
                ins
-               (xa-air-mk-inst (xa-air-inst-dsts ins) (if (eq (nth 0 e) 'mul) "l.mul" "l.add")
+               (xa-air-mk-inst (xa-air-inst-dsts ins)
+                 (cond ((eq (nth 0 e) 'mul) "l.mul") ((eq (nth 0 e) 'add) "l.add") (t "l.and"))
                  (list (xa-air-vop (nth 1 e)) (nth 2 e)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
                  (xa-air-inst-attrs ins)))))
       (xa-air-opt-afr-rw-iv iv (fx+ i 1) n rw extra (cons nins acc)))))
@@ -26146,7 +26211,9 @@
                               (map) (map) (map) (map) 0)))
                      (if (fx= (map-len (nth 0 res)) 0)
                        fn
-                       (xa-air-opt-rebuild-fn fn (xa-air-opt-afr-rw-blks blocks 0 nb (nth 0 res) (nth 1 res) nil))))))))
+                       (xa-air-opt-l-cfg-dce
+                         (xa-air-opt-rebuild-fn fn
+                           (xa-air-opt-afr-rw-blks blocks 0 nb (nth 0 res) (nth 1 res) nil)))))))))
            (f2
              (if (not (cdr sc))
                f1
