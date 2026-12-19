@@ -1,0 +1,359 @@
+#!/usr/bin/env alien-run
+;;; examples/touch_kit_showcase/build_dev_web.aln -- Build AlienTouch Kit Showcase
+;;; Dev AMBC VM + AMDP v1 live hot-reload Web bundle.
+;;; Output defaults to build/touch_kit_showcase/dev (override via --out DIR or --out-dir DIR).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import image :as img)
+(import png :as png)
+(import touch_kit.bundle :as tkb)
+(import touch.inc_compile :as inc)
+
+;; Abort build with diagnostic message if an invariant fails.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_dev_web: " msg))))
+
+;; Execute a subprocess and return stdout, aborting on nonzero exit.
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "build_dev_web: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Measure gzip-9 byte size of a file on disk.
+(def- gz-bytes ((path str)) -> i64 !exec
+  (len (run-cmd (list "gzip" "-9nc" path))))
+
+;; Load all 8 MIR-Mob TouchKit fragments in canonical order from lib/touch_kit/mob/.
+(def- load-mob-frags ((root str) (names (list str)) (acc (list (pair str str))))
+    -> (list (pair str str)) (!fs-ro !try)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names))
+           (src (read-file (cat root "/lib/touch_kit/mob/" nm))))
+      (load-mob-frags root (cdr names) (cons (cons nm src) acc)))))
+
+;; Copy a list of files atomically from src-dir into dst-dir.
+(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
+  (if (null names) t
+    (let* ((nm (car names))
+           (raw (read-file (cat src-dir "/" nm)))
+           (dst (cat dst-dir "/" nm)))
+      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
+      (copy-files src-dir dst-dir (cdr names)))))
+
+;; Fill one pixel row y of a crisp RGB gradient card thumbnail (w x h).
+(def- fill-card-row ((buf !u8-vec) (w i64) (h i64) (y i64) (x i64)
+                     (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> !u8-vec
+  (if (fx>= x w) buf
+    (let* ((o (fx* (fx+ (fx* y w) x) 3))
+           (t0 (fx/ (fx+ (fx/ (fx* x 255) (fx- w 1)) (fx/ (fx* y 255) (fx- h 1))) 2))
+           ((b1v !u8-vec) (u8-vec-set buf o (fx+ r0 (fx/ (fx* (fx- r1 r0) t0) 255))))
+           ((b2v !u8-vec) (u8-vec-set b1v (fx+ o 1) (fx+ g0 (fx/ (fx* (fx- g1 g0) t0) 255))))
+           ((b3v !u8-vec) (u8-vec-set b2v (fx+ o 2) (fx+ b0 (fx/ (fx* (fx- b1 b0) t0) 255)))))
+      (fill-card-row b3v w h y (fx+ x 1) r0 g0 b0 r1 g1 b1))))
+
+;; Fill all rows 0..h-1 of one gradient card PNG buffer.
+(def- fill-card-rows ((buf !u8-vec) (w i64) (h i64) (y i64)
+                      (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> u8-vec
+  (if (fx>= y h) buf
+    (let (((buf1 !u8-vec) (fill-card-row buf w h y 0 r0 g0 b0 r1 g1 b1)))
+      (fill-card-rows buf1 w h (fx+ y 1) r0 g0 b0 r1 g1 b1))))
+
+;; Generate one bundled RGB PNG card asset via pure-Alien lib/png.
+(def- write-card-png ((dst str) (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> bool (!fs !try)
+  (let* ((w 160) (h 104)
+         (pix (fill-card-rows (u8-vec-make (fx* (fx* w h) 3) 0) w h 0 r0 g0 b0 r1 g1 b1))
+         (im (match (img/image-make w h 3 8 pix)
+               ((res/Err e) (error (cat "card image-make failed: " e)))
+               ((res/Ok v) v)))
+         (bytes (match (png/png-encode im)
+                  ((res/Err e) (error (cat "card png-encode failed: " e)))
+                  ((res/Ok b) b))))
+    (need (sh/write-atomic dst bytes 420) (cat "write card png failed: " dst))))
+
+;; Generate all 6 bundled card_0.png .. card_5.png thumbnails.
+(def- write-all-cards ((assets-dir str)) -> bool (!fs !try)
+  (and (write-card-png (cat assets-dir "/card_0.png") 15 118 110 56 189 248)
+       (write-card-png (cat assets-dir "/card_1.png") 30 64 175 129 140 248)
+       (write-card-png (cat assets-dir "/card_2.png") 124 45 18 251 146 60)
+       (write-card-png (cat assets-dir "/card_3.png") 6 95 70 52 211 153)
+       (write-card-png (cat assets-dir "/card_4.png") 131 24 67 244 114 182)
+       (write-card-png (cat assets-dir "/card_5.png") 146 64 14 250 204 21)))
+
+;; Build Dev Web index.html with strict CSP permitting loopback WS hot-reload connections.
+(def- render-dev-html () -> str
+  (cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+       "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss:; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'\">\n"
+       "<meta charset=\"utf-8\">\n"
+       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+       "<meta name=\"theme-color\" content=\"#0f172a\">\n"
+       "<title>AlienTouch Kit Showcase (Dev AMBC + AMDP v1)</title>\n"
+       "<link rel=\"stylesheet\" href=\"./styles.css\">\n"
+       "<link rel=\"stylesheet\" href=\"./touch_kit/web/touch_kit.css\">\n"
+       "<script type=\"module\" src=\"./dev_boot.mjs\"></script>\n"
+       "</head>\n<body>\n"
+       "<div id=\"dev-bar\"><span id=\"dev-status\">AMBC Dev VM</span>"
+       "<button id=\"btn-amdp\" type=\"button\">Apply AMDP v1 Live Edit</button></div>\n"
+       "<div id=\"app\"></div>\n"
+       "<noscript>AlienTouch Kit Dev Showcase requires JavaScript and WebAssembly.</noscript>\n"
+       "</body>\n</html>\n"))
+
+;; Build responsive Dev Web shell CSS (top AMDP v1 hot-reload bar + 100dvh mobile viewport).
+(def- render-dev-css () -> str
+  (cat "html,body{margin:0;padding:0;width:100%;height:100dvh;overflow:hidden;background:#0b1120;"
+       "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',Roboto,sans-serif}\n"
+       "#dev-bar{display:flex;align-items:center;justify-content:space-between;max-width:430px;margin:0 auto;"
+       "height:36px;padding:0 10px;box-sizing:border-box;background:#0f172a;color:#e2e8f0;font-size:12px;"
+       "border-bottom:1px solid #334155}\n"
+       "#btn-amdp{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}\n"
+       "#app{position:relative;width:100%;max-width:430px;height:calc(100dvh - 36px);margin:0 auto;overflow:hidden}\n"))
+
+;; Build Dev ES module bootstrapper wiring alien_touch_vm_dev.wasm, touch_kit_web.mjs, opt-in touch_kit_scroll.mjs, and real AMDP v1 delta hot reload with clean cold-restart fallback.
+(def- render-dev-boot-mjs () -> str
+  (cat "import { AlienWebHost } from \"./touch/web/am_web_host.mjs\";\n"
+       "import { AlienWebNativeRegistry, installStandardServices } from \"./touch/web/am_web_native.mjs\";\n"
+       "import { connectDevClient, applyDeltaAmdp, hotReload, hotReloadLive } from \"./touch/web/am_web_dev_client.mjs\";\n"
+       "import { installTouchKitWebAdapter } from \"./touch_kit/web/touch_kit_web.mjs\";\n"
+       "import { createMode2ScrollController } from \"./touch_kit/web/touch_kit_scroll.mjs\";\n\n"
+       "const fetchBytes = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }).then((b) => new Uint8Array(b));\n"
+       "const clearMount = (m) => { if (typeof m.replaceChildren === \"function\") m.replaceChildren(); else { if (\"innerHTML\" in m) m.innerHTML = \"\"; if (Array.isArray(m.children)) m.children.length = 0; if (Array.isArray(m.childNodes)) m.childNodes.length = 0; } };\n\n"
+       "export async function bootShowcaseDev() {\n"
+       "  const [vmBuf, ambc, liveAmdp, baseAmdp, reapplyAmdp] = await Promise.all([\n"
+       "    fetch(\"./alien_touch_vm_dev.wasm\").then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }),\n"
+       "    fetchBytes(\"./showcase.ambc\"),\n"
+       "    fetchBytes(\"./showcase_live.amdp\"),\n"
+       "    fetchBytes(\"./showcase_base.amdp\"),\n"
+       "    fetchBytes(\"./showcase_live_reapply.amdp\"),\n"
+       "  ]);\n"
+       "  const mount = document.getElementById(\"app\");\n"
+       "  const btn = document.getElementById(\"btn-amdp\");\n"
+       "  const st = document.getElementById(\"dev-status\");\n"
+       "  const adapterOpts = {\n"
+       "    bundleBaseUrl: \"./assets/\",\n"
+       "    allowedServices: [\"native.share\", \"native.clipboard\", \"native.open_url\", \"touch_kit.secure_store\", \"touch_kit.notify\"],\n"
+       "    scrollFactory: createMode2ScrollController,\n"
+       "  };\n"
+       "  let wasm = null, host = null, adapter = null, devClient = null;\n"
+       "  let currentBc = ambc, isLive = false, appliedOnce = false, restarting = false;\n"
+       "  const readHostEpoch = (h) => {\n"
+       "    if (!h) return 0;\n"
+       "    if (typeof h.codeEpoch === \"number\") return h.codeEpoch;\n"
+       "    if (typeof h.call === \"function\" && h.ready?.()) { try { return h.call(\"committed_code_epoch\") >>> 0; } catch { return 0; } }\n"
+       "    return 0;\n"
+       "  };\n"
+       "  const readCodeEpoch = () => readHostEpoch(host);\n"
+       "  const syncUi = (statusText) => {\n"
+       "    if (btn) btn.textContent = !host ? \"Retry Base Boot\" : (isLive ? \"Revert AMDP v1 Base\" : \"Apply AMDP v1 Live Edit\");\n"
+       "    if (st && statusText !== undefined) st.textContent = statusText;\n"
+       "  };\n"
+       "  const isHostHealthy = (h, rc) => {\n"
+       "    if (rc !== 0 || !h) return false;\n"
+       "    if (h.state === \"FAULTED\" || h.state === \"CLOSED\" || h.state === \"DESTROYED\" || h.state !== \"READY\") return false;\n"
+       "    if (!h.hasTree) return false;\n"
+       "    const committedNodes = h.rec?.committed?.nodes?.size ?? 0;\n"
+       "    const mountKids = mount?.childNodes?.length ?? mount?.children?.length ?? 0;\n"
+       "    const ep = readHostEpoch(h);\n"
+       "    return committedNodes > 0 && mountKids > 0 && ep >= 1;\n"
+       "  };\n"
+       "  const disposePair = (h, a) => {\n"
+       "    try { a?.dispose?.(); } catch {}\n"
+       "    try { h?.destroy?.(); } catch {}\n"
+       "    try { h?.dispose?.(); } catch {}\n"
+       "  };\n"
+       "  const mountFreshHost = async (targetAmbc, _nextIsLive = false) => {\n"
+       "    try { devClient?.close?.(); } catch {} devClient = null;\n"
+       "    disposePair(host, adapter);\n"
+       "    wasm = null; host = null; adapter = null;\n"
+       "    if (window.__touchKitDev) { window.__touchKitDev.host = null; window.__touchKitDev.adapter = null; window.__touchKitDev.wasm = null; }\n"
+       "    clearMount(mount);\n"
+       "    let nextWasm = null, nextHost = null, nextAdapter = null, bootRc = -1;\n"
+       "    try {\n"
+       "      nextWasm = (await WebAssembly.instantiate(vmBuf, {})).instance;\n"
+       "      const nextReg = installStandardServices(new AlienWebNativeRegistry(), { navigator, document });\n"
+       "      nextHost = new AlienWebHost({ wasm: nextWasm, mount, win: window, doc: document, navigator, history: window.history, profile: 2, policy: 37, tier: 2, registry: nextReg });\n"
+       "      nextAdapter = installTouchKitWebAdapter(nextHost, adapterOpts);\n"
+       "      bootRc = nextHost.start(targetAmbc);\n"
+       "      if (bootRc === 0) nextHost.drain();\n"
+       "    } catch {\n"
+       "      bootRc = -1;\n"
+       "    }\n"
+       "    if (!isHostHealthy(nextHost, bootRc)) {\n"
+       "      disposePair(nextHost, nextAdapter);\n"
+       "      clearMount(mount);\n"
+       "      return bootRc < 0 ? bootRc : -1;\n"
+       "    }\n"
+       "    wasm = nextWasm; host = nextHost; adapter = nextAdapter;\n"
+       "    if (new URLSearchParams(location.search).get(\"dev\") === \"1\") {\n"
+       "      devClient = connectDevClient({ host, win: window, bc: targetAmbc });\n"
+       "    }\n"
+       "    if (window.__touchKitDev) { window.__touchKitDev.host = host; window.__touchKitDev.adapter = adapter; window.__touchKitDev.wasm = wasm; }\n"
+       "    return 0;\n"
+       "  };\n"
+       "  async function coldRestartHost(targetAmbc, nextIsLive, reason = \"reload fallback\", nextAppliedOnce = Boolean(nextIsLive)) {\n"
+       "    let bootRc = await mountFreshHost(targetAmbc, Boolean(nextIsLive));\n"
+       "    if (bootRc === 0) {\n"
+       "      currentBc = targetAmbc; isLive = Boolean(nextIsLive); appliedOnce = Boolean(nextAppliedOnce);\n"
+       "      syncUi(`Cold restart (${reason}, ${isLive ? \"live\" : \"base\"}, ep=${readCodeEpoch()})`);\n"
+       "      return 0;\n"
+       "    }\n"
+       "    if (Boolean(nextIsLive) || targetAmbc !== ambc) {\n"
+       "      bootRc = await mountFreshHost(ambc, false);\n"
+       "      currentBc = ambc; isLive = false; appliedOnce = false;\n"
+       "      if (bootRc === 0) {\n"
+       "        syncUi(`Cold restart to base AMBC (${reason}, ep=${readCodeEpoch()})`);\n"
+       "        return 0;\n"
+       "      }\n"
+       "      syncUi(`Reload error: replacement and base restart failed (${reason}, rc=${bootRc})`);\n"
+       "      return bootRc;\n"
+       "    }\n"
+       "    currentBc = ambc; isLive = false; appliedOnce = false;\n"
+       "    syncUi(`Reload error: base restart failed (${reason}, rc=${bootRc})`);\n"
+       "    return bootRc;\n"
+       "  }\n"
+       "  const vp = () => host?.viewport?.();\n"
+       "  window.addEventListener(\"resize\", vp);\n"
+       "  window.visualViewport?.addEventListener(\"resize\", vp);\n"
+       "  window.addEventListener(\"popstate\", (e) => host?.modal?.pop?.(e));\n"
+       "  const initRc = await mountFreshHost(ambc, false);\n"
+       "  syncUi(initRc === 0 ? undefined : `Boot error: initial host failed (rc=${initRc})`);\n"
+       "  const applyToggleAmdp = async () => {\n"
+       "    if (restarting) return -21;\n"
+       "    if (!host) {\n"
+       "      restarting = true;\n"
+       "      try { return await coldRestartHost(ambc, false, \"retry base boot\", false); } finally { restarting = false; }\n"
+       "    }\n"
+       "    const targetIsLive = !isLive;\n"
+       "    const delta = isLive ? baseAmdp : (appliedOnce ? reapplyAmdp : liveAmdp);\n"
+       "    const t0 = performance.now();\n"
+       "    const prevEpoch = readCodeEpoch();\n"
+       "    const nextBc = applyDeltaAmdp(host, currentBc, delta);\n"
+       "    if (!nextBc) {\n"
+       "      restarting = true;\n"
+       "      try { return await coldRestartHost(ambc, false, \"delta apply failed\", false); } finally { restarting = false; }\n"
+       "    }\n"
+       "    const rc = hotReloadLive(host, nextBc);\n"
+       "    const nextEpoch = readCodeEpoch();\n"
+       "    const dt = (performance.now() - t0).toFixed(2);\n"
+       "    if (rc >= 0 && nextEpoch > prevEpoch) {\n"
+       "      currentBc = nextBc; isLive = targetIsLive; appliedOnce = true;\n"
+       "      syncUi(`AMDP v1 (${delta.length} B) ok (${dt} ms, ep=${nextEpoch})`);\n"
+       "      return rc;\n"
+       "    }\n"
+       "    if (rc < 0) {\n"
+       "      restarting = true;\n"
+       "      try { return await coldRestartHost(nextBc, targetIsLive, `rc=${rc}`, true); } finally { restarting = false; }\n"
+       "    }\n"
+       "    if (st) st.textContent = `AMDP v1 aborted before commit (rc=${rc}, ep=${nextEpoch})`;\n"
+       "    return -21;\n"
+       "  };\n"
+       "  if (btn) btn.addEventListener(\"click\", () => { applyToggleAmdp().catch(console.error); });\n"
+       "  window.__touchKitDev = { host, adapter, wasm, isLive: () => isLive, applyDeltaAmdp, hotReload, hotReloadLive, coldRestartHost, applyToggleAmdp };\n"
+       "  return host;\n"
+       "}\n\n"
+       "if (globalThis.document && document.getElementById(\"app\")) {\n"
+       "  bootShowcaseDev().catch(console.error);\n"
+       "}\n"))
+
+;; Assemble the Dev AMBC + AMDP v1 Web showcase bundle and verify forward + reverse INC-MODE-FAST deltas.
+(def- build-dev ((root str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((web-core (cat root "/ext/touch/web"))
+         (tk-web (cat root "/ext/touch_kit/web"))
+         (app-src (read-file (cat root "/examples/touch_kit_showcase/app.aln")))
+         (fnames (list "tk_theme.aln" "tk_icons.aln" "tk_nav.aln" "tk_sheet.aln"
+                       "tk_forms.aln" "tk_list.aln" "tk_media.aln" "tk_device.aln"))
+         (frags (load-mob-frags root fnames nil))
+         (out-touch-web (cat out-dir "/touch/web"))
+         (out-tk-web (cat out-dir "/touch_kit/web"))
+         (out-assets (cat out-dir "/assets"))
+         (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run"))))
+    (need (sh/file-p (cat tk-web "/touch_kit_scroll.mjs")) "missing ext/touch_kit/web/touch_kit_scroll.mjs")
+    (need (and (sh/mkdir-p out-dir) (sh/mkdir-p out-touch-web) (sh/mkdir-p out-tk-web) (sh/mkdir-p out-assets))
+          "mkdir output directories failed")
+    ;; 1. Compose app.aln + all 8 MIR-Mob fragments and compile initial AMBC + forward & reverse AMDP v1 deltas.
+    (let* ((mods (match (tkb/kit-compose-mob-modules app-src frags)
+                   ((res/Err e) (error (cat "kit-compose-mob-modules failed (" (str (tkb/bundleerr-code e)) "): " (tkb/bundleerr-msg e))))
+                   ((res/Ok m) m)))
+           (pos (s/index-of app-src "\"TouchKit\""))
+           (_ (need (>= pos 0) "pinned literal \"TouchKit\" not found in app.aln"))
+           (app-live (cat (sub app-src 0 pos) "\"TouchKit Live\"" (sub app-src (+ pos 10) (len app-src))))
+           (mods-live (cons (cons "app.aln" app-live) (cdr mods))))
+      (match (inc/inc-compile-modules mods)
+        ((inc/IncErr c m) (error (cat "inc-compile-modules failed (" (str c) "): " m)))
+        ((inc/IncOk sess ambc _ _)
+         (match (inc/inc-update-modules sess mods-live)
+           ((inc/IncErr c m) (error (cat "inc-update-modules (live) failed (" (str c) "): " m)))
+           ((inc/IncOk sess-live _ delta-live st-live)
+            (need (= (inc/incstats-mode st-live) (inc/INC-MODE-FAST))
+                  (cat "expected live INC-MODE-FAST (1), got mode=" (str (inc/incstats-mode st-live))))
+            (need (= (inc/incstats-recompiled-fns st-live) 1)
+                  (cat "expected 1 recompiled fn (live), got " (str (inc/incstats-recompiled-fns st-live))))
+            (match (inc/inc-update-modules sess-live mods)
+              ((inc/IncErr c m) (error (cat "inc-update-modules (base) failed (" (str c) "): " m)))
+              ((inc/IncOk sess-back _ delta-base st-base)
+               (need (= (inc/incstats-mode st-base) (inc/INC-MODE-FAST))
+                     (cat "expected reverse INC-MODE-FAST (1), got mode=" (str (inc/incstats-mode st-base))))
+               (need (= (inc/incstats-recompiled-fns st-base) 1)
+                     (cat "expected 1 recompiled fn (base), got " (str (inc/incstats-recompiled-fns st-base))))
+               (match (inc/inc-update-modules sess-back mods-live)
+                 ((inc/IncErr c m) (error (cat "inc-update-modules (reapply) failed (" (str c) "): " m)))
+                 ((inc/IncOk _ _ delta-reapply st-reapply)
+                  (need (= (inc/incstats-mode st-reapply) (inc/INC-MODE-FAST))
+                        (cat "expected reapply INC-MODE-FAST (1), got mode=" (str (inc/incstats-mode st-reapply))))
+                  (need (= (inc/incstats-recompiled-fns st-reapply) 1)
+                        (cat "expected 1 recompiled fn (reapply), got " (str (inc/incstats-recompiled-fns st-reapply))))
+                  (need (sh/write-atomic (cat out-dir "/showcase.ambc") ambc 420) "write showcase.ambc failed")
+                  (need (sh/write-atomic (cat out-dir "/showcase_live.amdp") delta-live 420) "write showcase_live.amdp failed")
+                  (need (sh/write-atomic (cat out-dir "/showcase_base.amdp") delta-base 420) "write showcase_base.amdp failed")
+                  (need (sh/write-atomic (cat out-dir "/showcase_live_reapply.amdp") delta-reapply 420)
+                        "write showcase_live_reapply.amdp failed")
+                  ;; 2. Build Dev alien_touch_vm_dev.wasm.
+                  (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
+                                 (cat web-core "/build_wasm.aln") "--dev" "--out-dir" out-dir))
+                  ;; 3. Stage ONLY actually loaded split JS modules, companion adapter + opt-in scroll, PNGs, and Dev shell.
+                  (copy-files web-core out-touch-web
+                              (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                                    "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs"
+                                    "am_web_host.mjs" "am_web_dev_client.mjs"))
+                  (copy-files tk-web out-tk-web (list "touch_kit_web.mjs" "touch_kit_scroll.mjs" "touch_kit.css"))
+                  (write-all-cards out-assets)
+                  (need (sh/write-atomic (cat out-dir "/dev_boot.mjs") (render-dev-boot-mjs) 420) "write dev_boot.mjs failed")
+                  (need (sh/write-atomic (cat out-dir "/styles.css") (render-dev-css) 420) "write styles.css failed")
+                  (need (sh/write-atomic (cat out-dir "/index.html") (render-dev-html) 420) "write index.html failed")
+                  (let* ((vm-raw (len (read-file (cat out-dir "/alien_touch_vm_dev.wasm"))))
+                         (vm-gz (gz-bytes (cat out-dir "/alien_touch_vm_dev.wasm")))
+                         (ambc-gz (gz-bytes (cat out-dir "/showcase.ambc")))
+                         (tk-js-p (cat out-tk-web "/touch_kit_web.mjs"))
+                         (tk-css-p (cat out-tk-web "/touch_kit.css"))
+                         (sc-p (cat out-tk-web "/touch_kit_scroll.mjs"))
+                         (tk-raw (+ (len (read-file tk-js-p)) (len (read-file tk-css-p))))
+                         (tk-gz (+ (gz-bytes tk-js-p) (gz-bytes tk-css-p)))
+                         (sc-raw (len (read-file sc-p)))
+                         (sc-gz (gz-bytes sc-p)))
+                    (print (cat "AlienTouch Kit Showcase Dev AMBC + AMDP v1 bundle built: out=" out-dir))
+                    (print (cat "  showcase.ambc:                      raw=" (str (len ambc)) " B  gz9=" (str ambc-gz) " B"))
+                    (print (cat "  showcase_live.amdp (INC-MODE-FAST): raw=" (str (len delta-live)) " B (recompiled_fns=1 PASS)"))
+                    (print (cat "  showcase_base.amdp (INC-MODE-FAST): raw=" (str (len delta-base)) " B (recompiled_fns=1 PASS)"))
+                    (print (cat "  showcase_live_reapply.amdp:         raw=" (str (len delta-reapply)) " B (recompiled_fns=1 PASS)"))
+                    (print (cat "  alien_touch_vm_dev.wasm:            raw=" (str vm-raw) " B  gz9=" (str vm-gz) " B"))
+                    (print (cat "  touch_kit_web.mjs + touch_kit.css:  raw=" (str tk-raw) " B  gz9=" (str tk-gz) " B"))
+                    (print (cat "  touch_kit_scroll.mjs (opt-in):      raw=" (str sc-raw) " B  gz9=" (str sc-gz) " B"))
+                    0))))))))))))
+
+;; Parse optional [--out DIR] or [--out-dir DIR] CLI argument.
+(def- parse-out ((args (list str)) (def-out str)) -> str
+  (cond
+    ((null args) def-out)
+    ((and (= (len args) 2) (or (equal (car args) "--out") (equal (car args) "--out-dir"))) (car (cdr args)))
+    (t "")))
+
+;; CLI entrypoint for building the Dev AMBC VM + AMDP v1 Web showcase bundle.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (out-dir (parse-out args "build/touch_kit_showcase/dev")))
+    (cond
+      ((equal script "") (progn (print-err "build_dev_web: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
+      ((equal out-dir "") (progn (print-err "usage: build_dev_web.aln [--out DIR | --out-dir DIR]") 2))
+      (t (let ((root (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+           (build-dev root out-dir))))))

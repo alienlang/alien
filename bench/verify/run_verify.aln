@@ -3594,6 +3594,7 @@
     (rv-db-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
+    (rv-touch-kit-extraction)
     (rv-game-extraction)
     (vec "ZstdFseExtracted" 'extracted "bench/verify/zstd/ZstdFseExtracted.lean" "lib/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
@@ -4339,6 +4340,24 @@
   (vec "TouchExtracted" 'extracted "bench/verify/touch/TouchExtracted.lean"
        "lib/touch/proto_ids.aln,lib/touch/aot_arm64_enc.aln,lib/touch/layout_v2.aln"
        (rv-touch-roots)))
+
+;; alien-lean roots of TouchKitExtracted: all 18 pure verified kernel roots in lib/touch_kit/kernel.aln.
+(def rv-touch-kit-roots ()
+  (cat "touch_kit.kernel/blend-rgba-over,touch_kit.kernel/srgb-chan-lin-q16,"
+       "touch_kit.kernel/wcag-lum-q16,touch_kit.kernel/wcag-contrast-q8,"
+       "touch_kit.kernel/present-id-valid?,touch_kit.kernel/present-can-push?,"
+       "touch_kit.kernel/present-pop-depth,touch_kit.kernel/present-pop-to-root-depth,"
+       "touch_kit.kernel/collapse-step,touch_kit.kernel/collapse-rebound,"
+       "touch_kit.kernel/collapse-sync-jump,touch_kit.kernel/collapse-expand-explicit,"
+       "touch_kit.kernel/deep-link-parse-pos-id,touch_kit.kernel/kit-cap-allowed?,"
+       "touch_kit.kernel/slider-snap-q4,touch_kit.kernel/grid-row-count,"
+       "touch_kit.kernel/page-can-consume?,touch_kit.kernel/page-consume-terminal"))
+
+;; Extract pure AlienTouch Kit verified leaf kernel directly from lib/touch/proto_ids.aln and lib/touch_kit/kernel.aln.
+(def rv-touch-kit-extraction ()
+  (vec "TouchKitExtracted" 'extracted "bench/verify/touch_kit/TouchKitExtracted.lean"
+       "lib/touch/proto_ids.aln,lib/touch_kit/kernel.aln"
+       (rv-touch-kit-roots)))
 
 ;; AlienGames extracted module covering all 21 leaf guard modules under lib/game/*.aln (G-P1..G-P20).
 (def rv-game-extraction ()
@@ -9118,6 +9137,7 @@
                        ((or (not (null (rv-contract-relpath label)))
                             (equal label "MediaProofs.lean")
                             (equal label "TouchExtractedProof.lean")
+                            (equal label "TouchKitExtractedProof.lean")
                             (equal label "GameProofs.lean")
                             (equal label "AlienDbExtractedProof.lean")
                             (equal label "AlienDbSafety.lean"))
@@ -10228,6 +10248,15 @@
          ((null (member "TouchExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import TouchExtracted'")))
          (t (cons 'ok nil)))))
+    ((equal label "TouchKitExtractedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "TouchKitExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienTouch Kit Init-only allowlist")))
+         ((null (member "TouchKitExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import TouchKitExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "GameProofs.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "GameExtracted"))))
@@ -10699,6 +10728,7 @@
   (cond
     ((equal label "MediaProofs.lean") "bench/verify/media/MediaContract.txt")
     ((equal label "TouchExtractedProof.lean") "bench/verify/touch/TouchExtractedContract.txt")
+    ((equal label "TouchKitExtractedProof.lean") "bench/verify/touch_kit/TouchKitExtractedContract.txt")
     ((equal label "GameProofs.lean") "bench/verify/game/GameContract.txt")
     ((equal label "AlienDbExtractedProof.lean") "bench/verify/db/AlienDbExtractedContract.txt")
     ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
@@ -10927,6 +10957,10 @@
      (cat "import AlienPrelude\nimport TouchExtracted\nimport TouchExtractedProof\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
           "namespace _ContractCheck\nopen AlienPrelude\nopen TouchExtracted\n\n"))
+    ((equal label "TouchKitExtractedProof.lean")
+     (cat "import AlienPrelude\nimport TouchKitExtracted\nimport TouchKitExtractedProof\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen TouchKitExtracted\nvariable [AValModel]\n\n"))
     ((equal label "GameProofs.lean")
      (cat "import AlienPrelude\nimport GameExtracted\nimport GameProofs\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
@@ -11153,6 +11187,21 @@
           "t30_layout_mirror_rtl_x_involutive" "t31_legacy_prop_helpers_and_i_mob_range"
           "t32_ins_mov_u32_injective_and_distinct" "t33_aval_proto_ids_bridge"
           "t34_aval_arm64_enc_bridge" "t35_aval_layout_v2_bridge")))
+
+;; Required public theorems of bench/verify/touch_kit/TouchKitExtractedProof.lean (22 extracted-code theorems over 18 kernel roots).
+(def rv-touch-kit-extracted-required-theorems ()
+  (rv-prefix-names "TouchKitExtractedProof."
+    (list "tk_scroll_1_single_consumer_exclusive" "tk_scroll_2_exact_conservation"
+          "tk_scroll_3_bounds_preserved" "tk_scroll_4_downward_header_first"
+          "tk_scroll_5_downward_feed_after_collapsed" "tk_scroll_6_upward_never_resurfaces_mid_feed"
+          "tk_scroll_7_upward_top_resurfaces_header" "tk_scroll_8_sign_monotone_and_expand"
+          "tk_nav_1_depth_bounded" "tk_nav_2_screen_id_u32_valid"
+          "tk_nav_3_no_dup_and_z_order_safe" "tk_nav_4_pop_event_converges"
+          "tk_nav_5_pop_to_root_depth_zero" "tk_nav_6_deep_link_pos_id_no_overflow"
+          "tk_cap_1_zero_denies_required" "tk_cap_2_exact_subset" "tk_cap_3_attenuation_monotone"
+          "tk_ctrl_1_slider_bounds_and_endpoints" "tk_ctrl_2_slider_nearest_tick_optimal"
+          "tk_ctrl_3_wcag_contrast_exact_formula" "tk_ctrl_4_grid_row_count_exact"
+          "tk_ctrl_5_pagination_one_shot_consumption")))
 
 ;; Required public theorems of bench/verify/game/GameProofs.lean (130 extracted-code theorems across 19 lib/game modules, G-P1..G-P18).
 (def rv-game-required-theorems ()
@@ -11411,6 +11460,7 @@
     ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
     ((equal label "MediaProofs.lean") (rv-media-required-theorems))
     ((equal label "TouchExtractedProof.lean") (rv-touch-extracted-required-theorems))
+    ((equal label "TouchKitExtractedProof.lean") (rv-touch-kit-extracted-required-theorems))
     ((equal label "GameProofs.lean") (rv-game-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
@@ -11991,6 +12041,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
                     ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
                     ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/touch_kit/") "./bench/verify/run_verify.aln --touch-kit-extract")
                     ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
                     ((s/starts-with (at entry 2) "bench/verify/zstd/") "./bench/verify/run_verify.aln --zstd-extract")
@@ -12029,6 +12080,7 @@
                (s/starts-with (at (car entries) 2) "bench/verify/media/")
                (s/starts-with (at (car entries) 2) "bench/verify/db/")
                (s/starts-with (at (car entries) 2) "bench/verify/zstd/")
+               (s/starts-with (at (car entries) 2) "bench/verify/touch_kit/")
                (s/starts-with (at (car entries) 2) "bench/verify/alien_s/"))
            (not (s/starts-with (at (car entries) 2) pfx))))
      (rv-run-extract-prefix root (cdr entries) pfx))
@@ -12459,6 +12511,7 @@
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       ((get opts "media-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/media/"))
       ((get opts "touch-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/touch/"))
+      ((get opts "touch-kit-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/touch_kit/"))
       ((get opts "game-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/game/"))
       ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
       ((get opts "zstd-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/zstd/"))
@@ -12484,6 +12537,7 @@
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
                   (list "touch-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch module bench/verify/touch/TouchExtracted.lean from lib/touch/{proto_ids,aot_arm64_enc,layout_v2}.aln")
+                  (list "touch-kit-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch Kit module bench/verify/touch_kit/TouchKitExtracted.lean from lib/touch/proto_ids.aln and lib/touch_kit/kernel.aln")
                   (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
                   (list "zstd-extract" 'flag nil nil "Regenerate the checked-in extracted Zstd modules under bench/verify/zstd/ from lib/zstd*.aln")
@@ -12539,61 +12593,68 @@
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienhal-extract") (get opts "media-extract") (get opts "db-extract")
-                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract")
+                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
            ((and (get opts "alienhal-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract")
-                     (get opts "touch-extract") (get opts "game-extract")
+                     (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
            ((and (get opts "media-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract")
+                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
            ((and (get opts "db-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract")
+                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --db-extract cannot be combined with other mode flags") 2))
            ((and (get opts "zstd-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "touch-extract") (get opts "game-extract") (get opts "alien-s-extract")
+                     (get opts "db-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract") (get opts "alien-s-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --zstd-extract cannot be combined with other mode flags") 2))
            ((and (get opts "touch-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "game-extract")
+                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --touch-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "touch-kit-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
+                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract") (get opts "alien-s-extract")
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --touch-kit-extract cannot be combined with other mode flags") 2))
            ((and (get opts "game-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "alien-s-extract")
+                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "alien-s-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --game-extract cannot be combined with other mode flags") 2))
            ((and (get opts "alien-s-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
                      (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract")
+                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alien-s-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction"))) (get opts "alien-s-extract")
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract")
+                (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                 (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")

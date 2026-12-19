@@ -1,0 +1,251 @@
+#!/usr/bin/env alien-run
+;;; examples/touch_kit_showcase/build_web.aln -- Build verified AlienTouch Kit Showcase
+;;; static Web AOT release bundle (touch.aot_wasm32 + alien_touch_core.wasm +
+;;; ext/touch_kit/web/{touch_kit_web.mjs,touch_kit.css}, strict CSP).
+;;; Output defaults to build/touch_kit_showcase/aot (override via --out DIR or --out-dir DIR).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import image :as img)
+(import png :as png)
+(import touch_kit.bundle :as tkb)
+(import touch.inc_compile :as inc)
+(import touch.aot_wasm32 :as aw)
+
+;; Abort build with diagnostic message if an invariant or size budget fails.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_web: " msg))))
+
+;; Execute a subprocess and return stdout, aborting on nonzero exit.
+(def- run-cmd ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat "build_web: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Measure gzip-9 byte size of a file on disk.
+(def- gz-bytes ((path str)) -> i64 !exec
+  (len (run-cmd (list "gzip" "-9nc" path))))
+
+;; Load all 8 MIR-Mob TouchKit fragments in canonical order from lib/touch_kit/mob/.
+(def- load-mob-frags ((root str) (names (list str)) (acc (list (pair str str))))
+    -> (list (pair str str)) (!fs-ro !try)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names))
+           (src (read-file (cat root "/lib/touch_kit/mob/" nm))))
+      (load-mob-frags root (cdr names) (cons (cons nm src) acc)))))
+
+;; Sum raw byte lengths across a list of files inside dir.
+(def- sum-raw-bytes ((dir str) (names (list str)) (acc i64)) -> i64 (!fs-ro !try)
+  (if (null names) acc
+    (sum-raw-bytes dir (cdr names) (+ acc (len (read-file (cat dir "/" (car names))))))))
+
+;; Sum gzip-9 byte lengths across a list of files inside dir.
+(def- sum-gz-bytes ((dir str) (names (list str)) (acc i64)) -> i64 (!exec)
+  (if (null names) acc
+    (sum-gz-bytes dir (cdr names) (+ acc (gz-bytes (cat dir "/" (car names)))))))
+;; Copy a list of files atomically from src-dir into dst-dir.
+(def- copy-files ((src-dir str) (dst-dir str) (names (list str))) -> bool (!fs-ro !fs !try)
+  (if (null names) t
+    (let* ((nm (car names))
+           (raw (read-file (cat src-dir "/" nm)))
+           (dst (cat dst-dir "/" nm)))
+      (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
+      (copy-files src-dir dst-dir (cdr names)))))
+
+;; Fill one pixel row y of a crisp RGB gradient card thumbnail (w x h).
+(def- fill-card-row ((buf !u8-vec) (w i64) (h i64) (y i64) (x i64)
+                     (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> !u8-vec
+  (if (fx>= x w) buf
+    (let* ((o (fx* (fx+ (fx* y w) x) 3))
+           (tx (fx/ (fx* x 255) (fx- w 1)))
+           (ty (fx/ (fx* y 255) (fx- h 1)))
+           (t0 (fx/ (fx+ tx ty) 2))
+           (rr (fx+ r0 (fx/ (fx* (fx- r1 r0) t0) 255)))
+           (gg (fx+ g0 (fx/ (fx* (fx- g1 g0) t0) 255)))
+           (bb (fx+ b0 (fx/ (fx* (fx- b1 b0) t0) 255)))
+           ((b1v !u8-vec) (u8-vec-set buf o rr))
+           ((b2v !u8-vec) (u8-vec-set b1v (fx+ o 1) gg))
+           ((b3v !u8-vec) (u8-vec-set b2v (fx+ o 2) bb)))
+      (fill-card-row b3v w h y (fx+ x 1) r0 g0 b0 r1 g1 b1))))
+
+;; Fill all rows 0..h-1 of one gradient card PNG buffer.
+(def- fill-card-rows ((buf !u8-vec) (w i64) (h i64) (y i64)
+                      (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> u8-vec
+  (if (fx>= y h) buf
+    (let (((buf1 !u8-vec) (fill-card-row buf w h y 0 r0 g0 b0 r1 g1 b1)))
+      (fill-card-rows buf1 w h (fx+ y 1) r0 g0 b0 r1 g1 b1))))
+
+;; Generate one bundled RGB PNG card asset via pure-Alien lib/png (zero external tools).
+(def- write-card-png ((dst str) (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> bool (!fs !try)
+  (let* ((w 160) (h 104)
+         (pix (fill-card-rows (u8-vec-make (fx* (fx* w h) 3) 0) w h 0 r0 g0 b0 r1 g1 b1))
+         (im (match (img/image-make w h 3 8 pix)
+               ((res/Err e) (error (cat "card image-make failed: " e)))
+               ((res/Ok v) v)))
+         (bytes (match (png/png-encode im)
+                  ((res/Err e) (error (cat "card png-encode failed: " e)))
+                  ((res/Ok b) b))))
+    (need (sh/write-atomic dst bytes 420) (cat "write card png failed: " dst))))
+
+;; Generate all 6 bundled card_0.png .. card_5.png thumbnails for bundle://card_0..card_5.
+(def- write-all-cards ((assets-dir str)) -> bool (!fs !try)
+  (and (write-card-png (cat assets-dir "/card_0.png") 15 118 110 56 189 248)
+       (write-card-png (cat assets-dir "/card_1.png") 30 64 175 129 140 248)
+       (write-card-png (cat assets-dir "/card_2.png") 124 45 18 251 146 60)
+       (write-card-png (cat assets-dir "/card_3.png") 6 95 70 52 211 153)
+       (write-card-png (cat assets-dir "/card_4.png") 131 24 67 244 114 182)
+       (write-card-png (cat assets-dir "/card_5.png") 146 64 14 250 204 21)))
+
+;; Build strict CSP static AOT index.html (connect-src 'self'; img-src 'self').
+(def- render-index-html () -> str
+  (cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+       "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'\">\n"
+       "<meta charset=\"utf-8\">\n"
+       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+       "<meta name=\"theme-color\" content=\"#0f172a\">\n"
+       "<title>AlienTouch Kit Showcase (AOT Wasm32)</title>\n"
+       "<link rel=\"stylesheet\" href=\"./styles.css\">\n"
+       "<link rel=\"stylesheet\" href=\"./touch_kit/web/touch_kit.css\">\n"
+       "<script type=\"module\" src=\"./boot.mjs\"></script>\n"
+       "</head>\n<body>\n<div id=\"app\"></div>\n"
+       "<noscript>AlienTouch Kit Showcase requires JavaScript and WebAssembly.</noscript>\n"
+       "</body>\n</html>\n"))
+
+;; Build responsive mobile-safe viewport shell CSS (zero horizontal overflow on 390px viewports).
+(def- render-styles-css () -> str
+  (cat "html,body{margin:0;padding:0;width:100%;height:100dvh;overflow:hidden;background:#0b1120;"
+       "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Segoe UI',Roboto,sans-serif;"
+       "-webkit-font-smoothing:antialiased}\n"
+       "#app{position:relative;width:100%;max-width:430px;height:100dvh;margin:0 auto;overflow:hidden;"
+       "box-sizing:border-box;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}\n"))
+
+;; Build clean static AOT ES module bootstrapper pairing alien_touch_core.wasm + showcase.aot.wasm + touch_kit_web.mjs + opt-in touch_kit_scroll.mjs.
+(def- render-boot-mjs () -> str
+  (cat "import { AlienWebHost } from \"./touch/web/am_web_host.mjs\";\n"
+       "import { AlienWebNativeRegistry, installStandardServices } from \"./touch/web/am_web_native.mjs\";\n"
+       "import { installTouchKitWebAdapter } from \"./touch_kit/web/touch_kit_web.mjs\";\n"
+       "import { createMode2ScrollController } from \"./touch_kit/web/touch_kit_scroll.mjs\";\n\n"
+       "async function instantiateAot(coreBuf, appBuf) {\n"
+       "  let appExports;\n"
+       "  const app = {};\n"
+       "  for (const k of [\"init\", \"update\", \"view\", \"render_row\", \"meta\"]) {\n"
+       "    app[k] = (...args) => appExports[k](...args);\n"
+       "  }\n"
+       "  const { exports: core } = (await WebAssembly.instantiate(coreBuf, { app })).instance;\n"
+       "  const mkG = (mut, val) => new WebAssembly.Global({ value: \"i32\", mutable: mut }, val);\n"
+       "  const env = { ...core, rodata_base: mkG(false, core.am_wasm_rodata_base()), aot_sp: mkG(true, core.am_wasm_argstack_base()) };\n"
+       "  appExports = (await WebAssembly.instantiate(appBuf, { env })).instance.exports;\n"
+       "  return { ...core, am_wasm_buf_cap: (k) => (k ? core.am_wasm_buf_cap(k) : 1), am_wasm_load_bytecode: () => core.am_wasm_register_aot() };\n"
+       "}\n\n"
+       "export async function bootShowcaseAot() {\n"
+       "  const [coreBuf, appBuf] = await Promise.all([\n"
+       "    fetch(\"./alien_touch_core.wasm\").then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }),\n"
+       "    fetch(\"./showcase.aot.wasm\").then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); }),\n"
+       "  ]);\n"
+       "  const wasm = await instantiateAot(coreBuf, appBuf);\n"
+       "  const mount = document.getElementById(\"app\");\n"
+       "  const reg = installStandardServices(new AlienWebNativeRegistry(), { navigator, document });\n"
+       "  const host = new AlienWebHost({ wasm, mount, win: window, doc: document, navigator, history: window.history, profile: 2, policy: 37, tier: 2, registry: reg });\n"
+       "  const adapter = installTouchKitWebAdapter(host, {\n"
+       "    bundleBaseUrl: \"./assets/\",\n"
+       "    allowedServices: [\"native.share\", \"native.clipboard\", \"native.open_url\", \"touch_kit.secure_store\", \"touch_kit.notify\"],\n"
+       "    scrollFactory: createMode2ScrollController,\n"
+       "  });\n"
+       "  const vp = () => host.viewport();\n"
+       "  window.addEventListener(\"resize\", vp);\n"
+       "  window.visualViewport?.addEventListener(\"resize\", vp);\n"
+       "  window.addEventListener(\"popstate\", (e) => host.modal?.pop(e));\n"
+       "  window.addEventListener(\"pageshow\", (e) => e.persisted && host.modal?.resume());\n"
+       "  host.start(new Uint8Array());\n"
+       "  window.__touchKitShowcase = { host, adapter };\n"
+       "  return host;\n"
+       "}\n\n"
+       "if (globalThis.document && document.getElementById(\"app\")) {\n"
+       "  bootShowcaseAot().catch(console.error);\n"
+       "}\n"))
+
+;; Assemble the static AOT Web bundle, enforce budgets, and report exact loaded cold sizes.
+(def- build-aot ((root str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((web-core (cat root "/ext/touch/web"))
+         (tk-web (cat root "/ext/touch_kit/web"))
+         (app-src (read-file (cat root "/examples/touch_kit_showcase/app.aln")))
+         (fnames (list "tk_theme.aln" "tk_icons.aln" "tk_nav.aln" "tk_sheet.aln"
+                       "tk_forms.aln" "tk_list.aln" "tk_media.aln" "tk_device.aln"))
+         (frags (load-mob-frags root fnames nil))
+         (core-js-files (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs"
+                              "am_web_native.mjs" "am_web_gestures.mjs" "am_web_reconciler.mjs" "am_web_host.mjs"))
+         (out-touch-web (cat out-dir "/touch/web"))
+         (out-tk-web (cat out-dir "/touch_kit/web"))
+         (out-assets (cat out-dir "/assets"))
+         (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run"))))
+    (need (sh/file-p (cat tk-web "/touch_kit_scroll.mjs")) "missing ext/touch_kit/web/touch_kit_scroll.mjs")
+    (need (and (sh/mkdir-p out-dir) (sh/mkdir-p out-touch-web) (sh/mkdir-p out-tk-web) (sh/mkdir-p out-assets))
+          "mkdir output directories failed")
+    ;; 1. Compose app.aln + all 8 MIR-Mob fragments via touch_kit.bundle and compile with touch.aot_wasm32.
+    (let* ((mods (match (tkb/kit-compose-mob-modules app-src frags)
+                   ((res/Err e) (error (cat "kit-compose-mob-modules failed (" (str (tkb/bundleerr-code e)) "): " (tkb/bundleerr-msg e))))
+                   ((res/Ok m) m)))
+           (joined (inc/inc-join-modules mods))
+           (aot-bytes (match (aw/aot-wasm32-compile-src joined)
+                        ((aw/WasmAotErr c msg) (error (cat "aot_wasm32 failed (" (str c) "): " msg)))
+                        ((aw/WasmAotOk bs) bs)))
+           (aot-path (cat out-dir "/showcase.aot.wasm")))
+      (need (sh/write-atomic aot-path aot-bytes 420) "write showcase.aot.wasm failed")
+      ;; 2. Build dead-stripped AOT-only alien_touch_core.wasm.
+      (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
+                     (cat web-core "/build_wasm.aln") "--aot-core" "--out-dir" out-dir))
+      ;; 3. Stage ONLY the actually loaded split core Web JS modules, companion adapter + opt-in scroll, assets, and shell.
+      (copy-files web-core out-touch-web core-js-files)
+      (copy-files tk-web out-tk-web (list "touch_kit_web.mjs" "touch_kit_scroll.mjs" "touch_kit.css"))
+      (write-all-cards out-assets)
+      (need (sh/write-atomic (cat out-dir "/boot.mjs") (render-boot-mjs) 420) "write boot.mjs failed")
+      (need (sh/write-atomic (cat out-dir "/styles.css") (render-styles-css) 420) "write styles.css failed")
+      (need (sh/write-atomic (cat out-dir "/index.html") (render-index-html) 420) "write index.html failed")
+      ;; 4. Enforce showcase.aot.wasm + split companion adapter budgets and report actual cold graph layers separately.
+      (let* ((app-raw (len aot-bytes))
+             (app-gz (gz-bytes aot-path))
+             (core-raw (len (read-file (cat out-dir "/alien_touch_core.wasm"))))
+             (core-gz (gz-bytes (cat out-dir "/alien_touch_core.wasm")))
+             (web-raw (sum-raw-bytes out-touch-web core-js-files 0))
+             (web-gz (sum-gz-bytes out-touch-web core-js-files 0))
+             (boot-raw (len (read-file (cat out-dir "/boot.mjs"))))
+             (boot-gz (gz-bytes (cat out-dir "/boot.mjs")))
+             (tk-js-p (cat out-tk-web "/touch_kit_web.mjs"))
+             (tk-css-p (cat out-tk-web "/touch_kit.css"))
+             (sc-p (cat out-tk-web "/touch_kit_scroll.mjs"))
+             (tk-raw (+ (len (read-file tk-js-p)) (len (read-file tk-css-p))))
+             (tk-gz (+ (gz-bytes tk-js-p) (gz-bytes tk-css-p)))
+             (sc-raw (len (read-file sc-p)))
+             (sc-gz (gz-bytes sc-p)))
+        (need (<= app-raw 49152) (cat "showcase.aot.wasm raw > 48 KiB (49152 B): " (str app-raw)))
+        (need (<= app-gz 18432) (cat "showcase.aot.wasm gz9 > 18 KiB (18432 B): " (str app-gz)))
+        (need (<= tk-raw 30720) (cat "touch_kit_web.mjs + touch_kit.css raw > 30 KiB (30720 B): " (str tk-raw)))
+        (need (<= tk-gz 10240) (cat "touch_kit_web.mjs + touch_kit.css gz9 > 10 KiB (10240 B): " (str tk-gz)))
+        (need (<= sc-raw 12288) (cat "touch_kit_scroll.mjs raw > 12 KiB (12288 B): " (str sc-raw)))
+        (need (<= sc-gz 3584) (cat "touch_kit_scroll.mjs gz9 > 3.5 KiB (3584 B): " (str sc-gz)))
+        (print (cat "AlienTouch Kit Showcase AOT Web bundle built: out=" out-dir))
+        (print (cat "  showcase.aot.wasm:                   raw=" (str app-raw) " B (<= 49152 B PASS)  gz9=" (str app-gz) " B (<= 18432 B PASS)"))
+        (print (cat "  alien_touch_core.wasm:               raw=" (str core-raw) " B  gz9=" (str core-gz) " B"))
+        (print (cat "  touch/web/*.mjs (7) + boot.mjs:      raw=" (str (+ web-raw boot-raw)) " B  gz9=" (str (+ web-gz boot-gz)) " B"))
+        (print (cat "  touch_kit_web.mjs + touch_kit.css:   raw=" (str tk-raw) " B (<= 30720 B PASS)  gz9=" (str tk-gz) " B (<= 10240 B PASS)"))
+        (print (cat "  touch_kit_scroll.mjs (opt-in Mode2): raw=" (str sc-raw) " B (<= 12288 B PASS)  gz9=" (str sc-gz) " B (<= 3584 B PASS)"))
+        0))))
+
+;; Parse optional [--out DIR] or [--out-dir DIR] CLI argument.
+(def- parse-out ((args (list str)) (def-out str)) -> str
+  (cond
+    ((null args) def-out)
+    ((and (= (len args) 2) (or (equal (car args) "--out") (equal (car args) "--out-dir"))) (car (cdr args)))
+    (t "")))
+
+;; CLI entrypoint for building the static AOT Web showcase bundle.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (out-dir (parse-out args "build/touch_kit_showcase/aot")))
+    (cond
+      ((equal script "") (progn (print-err "build_web: ALIEN_SCRIPT_PATH not set (run via alien-run)") 2))
+      ((equal out-dir "") (progn (print-err "usage: build_web.aln [--out DIR | --out-dir DIR]") 2))
+      (t (let ((root (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+           (build-aot root out-dir))))))

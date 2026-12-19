@@ -49,7 +49,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#3-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="3. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/media/">Media Studio</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
+      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/TOUCH-KIT.md">Touch Kit</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/media/">Media Studio</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/touch-kit-showcase.gif">Touch Kit GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
       • <strong>0.024 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (343x/30x under 120 Hz), <strong>266x-4,613x</strong> faster live edits, <strong>475</strong> public Lean proofs.
     </td>
@@ -482,11 +482,17 @@ def loss_and_grads(params, x, target):
     - **AlienPic iOS:** **6.26 ms** to emit a relocatable ARM64 object. Emitting and linking against a prebuilt UIKit engine takes **109.8 ms** p50, producing a **409.6 KiB** stripped executable.
     - **PulseFeed iOS:** **108.7 ms** linked build vs **747.7 ms** handwritten SwiftUI `-Osize`, with stripped executable **3.19x** raw (**9.95x `.text`**, **6.13x gzip-9**; iOS size reduction is `Active WIP (optimization in progress)`)
     - **PulseFeed Android (SDK 35 Compose R8):** **786.2 KiB** APK (**1.04x** handwritten `754.2 KiB`) and **1.28 MiB** `classes.dex` (**1.06x** handwritten `1.20 MiB`, `Active WIP (optimization in progress)`) via whole-program `MirFeatures` dead-UI, zero-`snapshotFlow`, and pure-display tree-shaking
-  - **510** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **35** compiler-extracted from `.aln` + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/TOUCH-QUICKSTART.md) · [Widget Gallery & API Guide](docs/TOUCH.md#dual-platform-widget-gallery-real-ios-262--android-15-captures) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **AlienTouch Kit (`lib/touch_kit/`, `ext/touch_kit/`):** Strictly opt-in, pay-for-what-you-import UI and App Services layer (`0 B` core bloat; **3,233 B** raw / **1,771 B** gz9 theme-only, **8,654 B** raw / **4,015 B** gz9 nav+forms+list, and **49,092 B** raw / **17,957 B** gz9 full 8-fragment showcase `.aot.wasm`; **0.130 ms** `AMDP v1` compiler delta [`337 B` patch] + **1.280 ms** host apply & commit; **22** compiler-extracted Lean 4 proofs certifying all 256 sRGB WCAG LUT entries via exact integer arithmetic and discharging `< 4 Q8` contrast error; [Bench JSON](bench/touch/results_touch_kit.json) · [Touch Kit Guide](docs/TOUCH-KIT.md) · [Design](docs/ALIEN-TOUCH-KIT-DESIGN.md))
+  - **532** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **57** compiler-extracted from `.aln` [**35** Touch + **22** Touch Kit] + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/TOUCH-QUICKSTART.md) · [Widget Gallery & API Guide](docs/TOUCH.md#dual-platform-widget-gallery-real-ios-262--android-15-captures) · [Touch Kit](docs/TOUCH-KIT.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
 *50 FPS side-by-side live captures (`AlienPic` vs matched `SwiftPic` on iOS 26.2 and `NativePic` on Android 15); the matched iOS recording shows M1 timings (`9.1 ms` vs `3.02 s` SwiftUI), while newer M4 Pro iOS 26.2 runs measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
+
+<p align="center">
+  <img src="docs/assets/touch-kit-showcase.gif" alt="AlienTouch Kit Showcase: Live-Executed Light/Dark/High-Contrast themes, 1000-item virtual grid, Widget Gallery, sheets/toasts, 27 icons, and AMDP v1 live reload" width="640"><br>
+  <em><strong>AlienTouch Kit (<code>touch_kit</code>):</strong> live-executed 640x480 showcase (<code>0 B</code> core bloat, <code>0.130 ms</code> <code>AMDP v1</code> compiler delta + <code>1.280 ms</code> host apply, 22 Lean 4 proofs; <a href="docs/TOUCH-KIT.md">Guide</a> · <a href="docs/ALIEN-TOUCH-KIT-DESIGN.md">Design</a>).</em>
+</p>
 
 <p align="center">
   <img src="docs/assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live EXIF-6 decode, D4 auto-orient, 3D LUT grading, and multi-format re-encode" width="640"><br>

@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **228** Lean 4 proof files prove **10,659 public / 13,627 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **230** Lean 4 proof files prove **10,681 public / 13,723 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
@@ -733,11 +733,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 214
   - **Total Theorems:** 249
   - **Make Target / Notes:** `make verify-otel` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering W3C Trace Context Level 1 `traceparent` 8-bit `trace_flags` preservation, Section 3.3 malformed `tracestate` drop while preserving valid `traceparent`, byte-level W3C Baggage & `tracestate` parser bounds/injection rejection, exact 50-bit split-limb `TraceIdRatioBased` threshold bounds & monotonicity, 64-bit `rt_otel_sampler_word` round-trip and all-5-kind dispatch, subtraction-guarded `TailBuffer` new/existing-trace admission and keyed eviction invariants, 80-byte `OTEL_RAW_V1` header/flag/zero-`parent_span_id` rules, TLV count parity & combined 128-attr cap, bare event/link attr caps, recursive `val_tag` depth/node/size bounds, 10-byte 64-bit varint rejection, OTLP Protobuf framing, plus `OtelRingModel` operational proofs for 64-bit wraparound slot + two-segment byte rings, concurrent slot-first 4-step admission & `UNMAP_RETRY` quota conservation, wait-free Dekker ready-byte wakeup with `p <= 1` stale-slot guard & 128-record / 2 MiB caps, non-transferable non-wrapping `rt_otel_drain_state` & scoped `(otel-with-sync-op)` recovery, crash-to-restart 3-step `rt_otel_purge_all_shards()` & immutable `rt_otel_proc_outcomes[64]`, `(cap.gen, provider_epoch)`-bound flush fences (`S14-3`), per-field consumer seqlock & acquire-`RETIRED`-then-reload-`tail`, and 3-path `active_spans` discharge with hole-free `real_depth = min(old, target)` LIFO unwind across `0..8..64..1024`; `0 sorry`, 214/214 `#print axioms` audited; see [OpenTelemetry Design](ALIEN-OTEL-DESIGN.md))
+- **AlienTouch Kit Extracted Safety Proofs (`touch_kit.kernel`):**
+  - **Directory / Files:** [`bench/verify/touch_kit/`](../bench/verify/touch_kit/) (`TouchKitExtracted`, `TouchKitExtractedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 22
+  - **Total Theorems:** 96
+  - **Make Target / Notes:** `make verify-touch-kit` (invoked by `make verify-touch` and `make verify-domains`; Init-only Lean 4 proofs directly over 18 mechanically `alien-lean`-extracted production roots from `lib/touch_kit/kernel.aln` and `lib/touch/proto_ids.aln` covering `TK-SCROLL-1..8` single-consumer collapsing header conservation/bounds/exclusivity including `AM_I_MOB_MIN` and `2^40`, `TK-NAV-1..6` unified `PresentStack` z-order/depth/deep-link overflow safety, `TK-CAP-1..3` cooperative `KitCapSet` monotonicity, and `TK-CTRL-1..5` nearest-tick slider optimality, `tk_ctrl_3_wcag_contrast_exact_formula` certifying all 256 sRGB LUT entries in Init-only Lean 4 via exact integer arithmetic [`c <= 10` linear `6425*c/323`, `c >= 11` 5th/12th-power integer inequality `((40*c+561)/10761)^(12/5)`] using pure kernel `decide` with zero reals and zero `Lean.ofReduceBool`, proving non-vacuousness via discrete IVT, and discharging the `±1.5 Q16` luminance premise inside the public contract to prove `< 4 Q8` contrast error directly from the exact WCAG 2.1 transfer function, virtual grid counts, and one-shot pagination terminal consumption; frozen statement contract `TouchKitExtractedContract.txt`, `0 sorry`, `0 axiom`, 22/22 `#print axioms` audited; see [AlienTouch Kit Guide](TOUCH-KIT.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **228**
-  - **Public Theorems:** **10,659**
-  - **Total Theorems:** **13,627**
+  - **Files:** **230**
+  - **Public Theorems:** **10,681**
+  - **Total Theorems:** **13,723**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

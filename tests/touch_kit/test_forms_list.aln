@@ -1,0 +1,527 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_forms_list.aln -- VNode admission (kit-text-field zero AM_PROP_TEXT_REV),
+;;; I_MOB_MIN validate-int-range, picker NUL/0x7F fallback + live Web adapter validation on real
+;;; forms.aln & tk_forms.aln JSON, 1,000-item 2-col kit-virtual-grid + oversized row bounds,
+;;; one-shot FeedState/tk_list pagination (PageOrderViolation & negative count consume req_active),
+;;; O(N) pvec many-page scaling, and Mode A / Mode B ToastQueue + tk-ticker.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.inc_compile :as inc)
+(import touch_kit.kernel :as k)
+(import touch_kit.theme :as th)
+(import touch_kit.icons :as ic)
+(import touch_kit.forms :as fm)
+(import touch_kit.list :as lst)
+(import touch_kit.sheet :as sheet)
+(import touch_kit.bundle :as bun)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_forms_list: " msg)) 1)))
+
+;; Create a 1-byte string containing raw byte b.
+(def- byte-str ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Check whether PropI32 list ps contains property ID pid.
+(def- has-prop-i32? ((ps (list ui/PropI32)) (pid i64)) -> bool
+  (cond
+    ((null ps) nil)
+    ((fx= (ui/propi32-prop-id (car ps)) pid) t)
+    (t (has-prop-i32? (cdr ps) pid))))
+
+;; Extract string property value for pid from PropStr list ps, or "" if absent.
+(def- get-prop-str ((ps (list ui/PropStr)) (pid i64)) -> str
+  (cond
+    ((null ps) "")
+    ((fx= (ui/propstr-prop-id (car ps)) pid) (ui/propstr-val (car ps)))
+    (t (get-prop-str (cdr ps) pid))))
+
+;; Recursively verify every VNode in a subtree passes layout/vnode-profile-err under AM_PROFILE_UI_V1.
+(def- subtree-admitted? ((n ui/VNode)) -> bool
+  (and (fx= (lay/vnode-profile-err (p/AM-PROFILE-UI-V1) n) (p/AM-OK))
+       (children-admitted? (ui/vnode-children n))))
+
+;; Verify all children in cs pass subtree-admitted?.
+(def- children-admitted? ((cs (list ui/VNode))) -> bool
+  (if (null cs) t (and (subtree-admitted? (car cs)) (children-admitted? (cdr cs)))))
+
+;; Test kit-text-field VNode admission, I_MOB_MIN int-range, and NUL/0x7F picker fallback.
+(def- test-forms-and-controls () -> i64 !io
+  (let* ((tkn (th/theme-light))
+         (imin (p/AM-I-MOB-MIN))
+         (imax (p/AM-I-MOB-MAX))
+         (ff0 (fm/form-field-init 7 "Email" "a@b.com" "you@example.com" (p/AM-INPUT-EMAIL) (p/AM-RETURN-DONE)))
+         (ff1 (fm/form-field-on-change ff0 "alice@alien.dev" 42))
+         (ff2 (fm/form-field-set-error ff1 "Required"))
+         (tf-node (fm/kit-text-field 100 tkn ff1 5))
+         (tf-bad (ui/vnode-set-i32 tf-node (p/AM-PROP-TEXT-REV) 1))
+         (fg-node (fm/kit-field-group 110 tkn ff2 5))
+         (btn-n (fm/kit-button 120 tkn "Save" 6 t t))
+         (ibtn-n (fm/kit-icon-button 130 tkn (ic/IconHeart) "Like" 7))
+         (tog-n (fm/kit-toggle 140 tkn t "Dark mode" 8))
+         (chip-n (fm/kit-chip 150 tkn "Photos" t 9))
+         (probe-n (fm/kit-caps-probe 160 10))
+         (sl-nat (fm/kit-slider 170 tkn (fm/NATIVE-VIEW-SLIDER) 14 0 17 10 3 11 12 13))
+         (sl-fb (fm/kit-slider 180 tkn 0 14 0 17 10 3 11 12 13))
+         (pk-nat (fm/kit-picker 190 tkn (fm/NATIVE-VIEW-PICKER) 1 (list "One" "Two" "Three") 4 14 15))
+         (pk-fb (fm/kit-picker 200 tkn 0 1 (list "One" "Two" "Three") 4 14 15))
+         (pk-nul (fm/kit-picker 201 tkn (fm/NATIVE-VIEW-PICKER) 0 (list "Ok" (cat "Bad" (byte-str 0) "Nul")) 4 14 15))
+         (pk-del (fm/kit-picker 202 tkn (fm/NATIVE-VIEW-PICKER) 0 (list "Ok" (cat "Bad" (byte-str 127) "Del")) 4 14 15))
+         (pk-ctl (fm/kit-picker 203 tkn (fm/NATIVE-VIEW-PICKER) 0 (list "Ok" (cat "Bad" (byte-str 10) "LF")) 4 14 15))
+         (f1 (chk (not (has-prop-i32? (ui/vnode-props-i32 tf-node) (p/AM-PROP-TEXT-REV)))
+                  "kit-text-field emits ZERO AM_PROP_TEXT_REV"))
+         (f2 (chk (fx= (lay/vnode-profile-err (p/AM-PROFILE-UI-V1) tf-node) (p/AM-OK))
+                  "layout/vnode-profile-err accepts kit-text-field"))
+         (f3 (chk (fx= (lay/vnode-profile-err (p/AM-PROFILE-UI-V1) tf-bad) (p/AM-ERR-INVALID))
+                  "layout/vnode-profile-err rejects AM_PROP_TEXT_REV on text field"))
+         (f4 (chk (and (subtree-admitted? fg-node) (subtree-admitted? btn-n) (subtree-admitted? ibtn-n)
+                       (subtree-admitted? tog-n) (subtree-admitted? chip-n) (subtree-admitted? probe-n)
+                       (subtree-admitted? sl-nat) (subtree-admitted? sl-fb)
+                       (subtree-admitted? pk-nat) (subtree-admitted? pk-fb)
+                       (subtree-admitted? pk-nul) (subtree-admitted? pk-del) (subtree-admitted? pk-ctl))
+                  "all form & control VNodes pass layout/vnode-profile-err"))
+         (f5 (chk (and (fx= (ui/vnode-kind sl-nat) (p/AM-VIEW-NATIVE))
+                       (fx= (ui/vnode-kind sl-fb) (p/AM-VIEW-HSTACK))
+                       (fx= (ui/vnode-kind pk-nat) (p/AM-VIEW-NATIVE))
+                       (fx= (ui/vnode-kind pk-fb) (p/AM-VIEW-BUTTON))
+                       (fx= (ui/vnode-kind pk-nul) (p/AM-VIEW-BUTTON))
+                       (fx= (ui/vnode-kind pk-del) (p/AM-VIEW-BUTTON))
+                       (fx= (ui/vnode-kind pk-ctl) (p/AM-VIEW-BUTTON)))
+                  "native-view mask + NUL/0x7F/ctrl picker options fall back cleanly"))
+         (f6 (chk (and (res/some-p (fm/validate-required "   " "req"))
+                       (res/none-p (fm/validate-required "ok" "req"))
+                       (res/some-p (fm/validate-min-len "ab" 3 "min"))
+                       (res/some-p (fm/validate-max-len "abcd" 3 "max"))
+                       (res/none-p (fm/validate-int-range "-42" -100 100 "rng"))
+                       (res/some-p (fm/validate-int-range "101" -100 100 "rng"))
+                       ;; I_MOB_MIN (-288230376151711744) & exact neighbor boundaries
+                       (res/none-p (fm/validate-int-range "-288230376151711744" imin imax "imin"))
+                       (res/none-p (fm/validate-int-range "-288230376151711743" imin imax "imin+1"))
+                       (res/some-p (fm/validate-int-range "-288230376151711745" imin imax "imin-1"))
+                       (res/some-p (fm/validate-int-range "-288230376151711744" (fx+ imin 1) imax "lo-bound"))
+                       (res/none-p (fm/validate-int-range "288230376151711743" imin imax "imax"))
+                       (res/some-p (fm/validate-int-range "288230376151711744" imin imax "imax+1"))
+                       (res/none-p (fm/validate-email-basic "a.b@alien.dev" "em"))
+                       (res/some-p (fm/validate-email-basic "bad@host" "em"))
+                       (match (fm/validate-first (list (res/None) (res/Some "second") (res/Some "third")))
+                         ((res/Some m) (equal m "second"))
+                         ((res/None) nil)))
+                  "pure form validators including I_MOB_MIN and neighbor boundaries")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
+
+;; Helper checking FeedPageErr variant (1=PageStaleIgnored, 2=PageOrderViolation).
+(def- is-page-err? ((r (res/Result lst/FeedState lst/FeedPageErr)) (want i64)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e)
+     (match e
+       ((lst/PageStaleIgnored) (fx= want 1))
+       ((lst/PageOrderViolation _) (fx= want 2))))))
+
+;; Build a synthetic page of k FeedItems with strictly ascending IDs starting at base-id.
+(def- make-page-items ((base-id i64) (i i64) (k i64) (acc (list lst/FeedItem))) -> (list lst/FeedItem)
+  (if (fx>= i k) (reverse acc)
+    (let ((id (fx+ base-id i)))
+      (make-page-items base-id (fx+ i 1) k (cons (lst/make-feeditem id (cat "Item " (str id)) "") acc)))))
+
+;; Load num-pages pages of page-sz items into FeedState st using O(N) pvec append.
+(def- load-many-pages ((st lst/FeedState) (page i64) (num-pages i64) (page-sz i64)) -> lst/FeedState
+  (if (fx>= page num-pages) st
+    (let* ((st1 (if (fx= page 0)
+                  (lst/list-begin-refresh st)
+                  (match (lst/list-begin-load-more st) ((res/Some x) x) ((res/None) st))))
+           (items (make-page-items (fx+ (fx* page page-sz) 1) 0 page-sz nil))
+           (has-more (fx< (fx+ page 1) num-pages))
+           (st2 (match (lst/list-apply-page st1 (lst/feedstate-gen st1) (lst/feedstate-req-tok st1)
+                                            items (cat "c-" (str (fx+ page 1))) has-more)
+                  ((res/Ok x) x)
+                  ((res/Err _) st1))))
+      (load-many-pages st2 (fx+ page 1) num-pages page-sz))))
+
+;; Verify 1,000-item 2-col grid, oversized row=2^58-1 bounds, one-shot consumption on PageOrderViolation, and O(N) pvec scaling.
+(def- test-virtual-grid-and-pagination () -> i64 !io
+  (let* ((tkn (th/theme-light))
+         (grid (lst/kit-virtual-grid 300 (ui/style-with-flex (ui/default-style) 1 1 0) 1 1000 2 1024 32 0 0 21))
+         (rows (k/grid-row-count 1000 2))
+         (win (k/list-window-clamp rows (p/AM-MAX-LAZY-ROWS)))
+         (b0 (lst/kit-grid-row-bounds 0 2 1000))
+         (b-last (lst/kit-grid-row-bounds 499 2 1000))
+         (b-oob (lst/kit-grid-row-bounds 500 2 1000))
+         (b-odd (lst/kit-grid-row-bounds 500 2 1001))
+         (b-huge (lst/kit-grid-row-bounds (p/AM-I-MOB-MAX) 6 1))
+         (b-neg (lst/kit-grid-row-bounds -1 2 1000))
+         (f1 (chk (and (fx= rows 500) (fx> rows (p/AM-MAX-LAZY-ROWS)) (fx= win 256)
+                       (fx= (lay/vnode-profile-err (p/AM-PROFILE-UI-V1) grid) (p/AM-OK))
+                       (match (ui/vnode-lazy-spec grid)
+                         ((res/Some ls) (fx= (ui/lazyspec-total-items ls) 500))
+                         ((res/None) nil))
+                       (fx= (car b0) 0) (fx= (cdr b0) 2)
+                       (fx= (car b-last) 998) (fx= (cdr b-last) 2)
+                       (fx= (cdr b-oob) 0)
+                       (fx= (car b-odd) 1000) (fx= (cdr b-odd) 1)
+                       (fx= (car b-huge) 0) (fx= (cdr b-huge) 0)
+                       (fx= (car b-neg) 0) (fx= (cdr b-neg) 0))
+                  "1,000-item 2-col kit-virtual-grid + oversized row=2^58-1 bounds"))
+         ;; One-shot pagination: refresh -> page 1 -> duplicate rejected -> load more -> PageOrderViolation consumes req_active!
+         (fs0 (lst/feed-init (lst/SORT-ASC)))
+         (fs1 (lst/list-begin-refresh fs0)) ;; gen=1, tok=1
+         (p1 (list (lst/make-feeditem 10 "A" "") (lst/make-feeditem 20 "B" "")))
+         (fs2 (match (lst/list-apply-page fs1 1 1 p1 "cur-2" t) ((res/Ok x) x) ((res/Err _) fs1)))
+         (f2 (chk (and (not (lst/feedstate-req-active fs2))
+                       (fx= (lst/feed-item-count fs2) 2)
+                       (equal (lst/feedstate-next-cursor fs2) "cur-2")
+                       (is-page-err? (lst/list-apply-page fs2 1 1 p1 "cur-2" t) 1)
+                       (is-page-err? (lst/list-apply-error fs2 1 1 "late err") 1))
+                  "one-shot pagination rejects duplicate success and duplicate error"))
+         ;; PageOrderViolation MUST return inactive state (req_active = false) so a second reply with same token is rejected!
+         (fs3 (match (lst/list-begin-load-more fs2) ((res/Some x) x) ((res/None) fs2)))
+         (bad-order (list (lst/make-feeditem 20 "dup-id" "")))
+         (bad-back (list (lst/make-feeditem 15 "back" "")))
+         (good-p2 (list (lst/make-feeditem 30 "C" "") (lst/make-feeditem 40 "D" "")))
+         (pov-res (lst/list-apply-page fs3 1 2 bad-order "x" t))
+         (pov-consumed-ok
+           (match pov-res
+             ((res/Err (lst/PageOrderViolation st-cons))
+              (and (not (lst/feedstate-req-active st-cons))
+                   (fx= (lst/feedstate-phase st-cons) (lst/FEED-ERROR))
+                   (fx= (lst/feed-item-count st-cons) 2)
+                   ;; Second reply carrying the SAME (gen=1, tok=2) MUST be rejected as PageStaleIgnored!
+                   (is-page-err? (lst/list-apply-page st-cons 1 2 good-p2 "cur-3" nil) 1)))
+             (_ nil)))
+         (fs4 (match (lst/list-apply-page fs3 1 2 good-p2 "cur-3" nil) ((res/Ok x) x) ((res/Err _) fs3)))
+         (f3 (chk (and (res/none-p (lst/list-begin-load-more fs3))
+                       (is-page-err? (lst/list-apply-page fs3 1 1 good-p2 "x" t) 1)
+                       (is-page-err? (lst/list-apply-page fs3 2 2 good-p2 "x" t) 1)
+                       pov-consumed-ok
+                       (is-page-err? (lst/list-apply-page fs3 1 2 bad-back "x" t) 2)
+                       (fx= (lst/feed-item-count fs4) 4)
+                       (res/none-p (lst/list-begin-load-more fs4)))
+                  "PageOrderViolation consumes req_active=false + rejects second reply with same token"))
+         ;; Descending order PageOrderViolation + terminal error + reload recovery
+         (ds0 (lst/list-begin-refresh (lst/feed-init (lst/SORT-DESC))))
+         (ds1 (match (lst/list-apply-page ds0 1 1 (list (lst/make-feeditem 100 "H" "") (lst/make-feeditem 80 "L" "")) "c1" t)
+                ((res/Ok x) x) ((res/Err _) ds0)))
+         (ds2 (match (lst/list-begin-load-more ds1) ((res/Some x) x) ((res/None) ds1)))
+         (ds-err (match (lst/list-apply-error ds2 1 2 "offline") ((res/Ok x) x) ((res/Err _) ds2)))
+         (ds-boot (lst/list-recover-after-reload ds2 1))
+         (ds-rel (lst/list-recover-after-reload ds-boot 2))
+         (f4 (chk (and (is-page-err? (lst/list-apply-page ds2 1 2 (list (lst/make-feeditem 85 "bad" "")) "c2" nil) 2)
+                       (fx= (lst/feedstate-phase ds-err) (lst/FEED-ERROR))
+                       (not (lst/feedstate-req-active ds-err))
+                       (is-page-err? (lst/list-apply-error ds-err 1 2 "dup-err") 1)
+                       (lst/feedstate-req-active ds-boot)
+                       (not (lst/feedstate-req-active ds-rel))
+                       (fx= (lst/feedstate-phase ds-rel) (lst/FEED-IDLE))
+                       (is-page-err? (lst/list-apply-page ds-rel 1 2 (list (lst/make-feeditem 70 "stale" "")) "c2" nil) 1))
+                  "DESC order violation, terminal error, and epoch reload recovery"))
+         ;; Many-page O(N) pvec scaling (25 pages = 1,000 items vs 125 pages = 5,000 items)
+         (t0 (sys-time-ns))
+         (sc1 (load-many-pages (lst/feed-init (lst/SORT-ASC)) 0 25 40))
+         (t1 (sys-time-ns))
+         (sc5 (load-many-pages (lst/feed-init (lst/SORT-ASC)) 0 125 40))
+         (t2 (sys-time-ns))
+         (dt1 (fx- t1 t0))
+         (dt5 (fx- t2 t1))
+         (_ (print (cat "FeedState pvec O(N) scaling: 1000 items (" (str (fx/ dt1 1000)) "us), 5000 items ("
+                        (str (fx/ dt5 1000)) "us)")))
+         (f5 (chk (and (fx= (lst/feed-item-count sc1) 1000)
+                       (fx= (lst/feed-item-count sc5) 5000)
+                       (match (lst/feed-item-at sc5 0) ((res/Some it) (fx= (lst/feeditem-id it) 1)) (_ nil))
+                       (match (lst/feed-item-at sc5 4999) ((res/Some it) (fx= (lst/feeditem-id it) 5000)) (_ nil))
+                       (res/none-p (lst/feed-item-at sc5 5000))
+                       (fx< dt5 (fx* (if (fx> dt1 100000) dt1 100000) 25)))
+                  "FeedState pvec O(N) many-page scaling + O(1) feed-item-at"))
+         ;; List chrome VNode admission
+         (f6 (chk (and (subtree-admitted? (lst/kit-empty-state 310 tkn "Empty" "Pull to refresh" "Reload" 22))
+                       (subtree-admitted? (lst/kit-error-banner 320 tkn "Failed" 23))
+                       (subtree-admitted? (lst/kit-skeleton-row 330 tkn 960))
+                       (subtree-admitted? (lst/kit-section-header 340 tkn "Recent" "1000")))
+                  "list state VNodes pass admission")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
+
+;; MIR-Mob app emitting real tk-picker VNodes (including 32-option quote-heavy picker) AND testing tk-feed-apply-page-ids.
+(def- mob-picker-and-list-app () -> str
+  (cat "(struct State (list-ok bool))\n"
+       "(def- check-ids-rej ((sort-dir i64) (ids (vec i64))) -> bool\n"
+       "  (let* ((f0 (tk-feed-begin-refresh (tk-feed-init sort-dir)))\n"
+       "         (a (tk-feed-apply-page-ids f0 1 1 ids \"c\" t))\n"
+       "         (st (TkFeedApply-state a))\n"
+       "         (a2 (tk-feed-apply-page-ids st 1 1 (vec 1 2) \"c\" t)))\n"
+       "    (and (TkFeedApply-accepted a) (not (TkFeedApply-order-ok a))\n"
+       "         (= (TkFeedState-phase st) 3) (not (TkFeedState-req-active st))\n"
+       "         (not (TkFeedApply-accepted a2)))))\n"
+       "(def- check-tk-list () -> bool\n"
+       "  (let* ((f0 (tk-feed-begin-refresh (tk-feed-init 0)))\n"
+       "         ;; Negative page-count MUST consume req-active=false and reject second reply with same token\n"
+       "         (a-neg (tk-feed-apply-page f0 1 1 -1 1 1 \"c\" t))\n"
+       "         (st-neg (TkFeedApply-state a-neg))\n"
+       "         (a-neg2 (tk-feed-apply-page st-neg 1 1 2 10 20 \"c\" t))\n"
+       "         ;; Intra-page order violation (ASC with first=50 > last=40) MUST consume req-active=false\n"
+       "         (f1 (tk-feed-begin-refresh (tk-feed-init 0)))\n"
+       "         (a-ord (tk-feed-apply-page f1 1 1 2 50 40 \"c\" t))\n"
+       "         (st-ord (TkFeedApply-state a-ord))\n"
+       "         (a-ord2 (tk-feed-apply-page st-ord 1 1 2 10 20 \"c\" t))\n"
+       "         ;; tk-feed-apply-page-ids: ascending [1,2,3,4] succeeds\n"
+       "         (f2 (tk-feed-begin-refresh (tk-feed-init 0)))\n"
+       "         (a-asc (tk-feed-apply-page-ids f2 1 1 (vec 1 2 3 4) \"c1\" t))\n"
+       "         (st-asc (TkFeedApply-state a-asc))\n"
+       "         ;; tk-feed-apply-page-ids: descending [40,30,20,10] succeeds\n"
+       "         (f3 (tk-feed-begin-refresh (tk-feed-init 1)))\n"
+       "         (a-desc (tk-feed-apply-page-ids f3 1 1 (vec 40 30 20 10) \"d1\" t))\n"
+       "         (st-desc (TkFeedApply-state a-desc)))\n"
+       "    (and (TkFeedApply-accepted a-neg) (not (TkFeedApply-order-ok a-neg))\n"
+       "         (not (TkFeedState-req-active st-neg)) (not (TkFeedApply-accepted a-neg2))\n"
+       "         (TkFeedApply-accepted a-ord) (not (TkFeedApply-order-ok a-ord))\n"
+       "         (not (TkFeedState-req-active st-ord)) (not (TkFeedApply-accepted a-ord2))\n"
+       "         (TkFeedApply-accepted a-asc) (TkFeedApply-order-ok a-asc)\n"
+       "         (= (TkFeedState-phase st-asc) 0) (not (TkFeedState-req-active st-asc))\n"
+       "         (= (TkFeedState-item-count st-asc) 4) (= (TkFeedState-last-item-id st-asc) 4)\n"
+       "         (TkFeedApply-accepted a-desc) (TkFeedApply-order-ok a-desc)\n"
+       "         (= (TkFeedState-phase st-desc) 0) (= (TkFeedState-last-item-id st-desc) 10)\n"
+       "         ;; Disordered interior [1,3,2,4], duplicate [1,2,2,4], and disordered desc [40,20,30,10]\n"
+       "         (check-ids-rej 0 (vec 1 3 2 4))\n"
+       "         (check-ids-rej 0 (vec 1 2 2 4))\n"
+       "         (check-ids-rej 1 (vec 40 20 30 10)))))\n"
+       "(def init () -> State (make-State (check-tk-list)))\n"
+       "(def update ((st State) (ev Event)) -> (pair State (list Effect)) (cons st nil))\n"
+       "(def view ((st State)) -> VNode\n"
+       "  (let* ((th (tk-theme-light))\n"
+       "         (pk (tk-picker 190 2 1 (vec \"Alpha\" \"Beta \\\"Q\\\"\" \"Gamma\\\\S\") 4 (TkTheme-chip th) (TkTheme-fg th) 14 15))\n"
+       "         (q \"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\")\n"
+       "         (pk32 (tk-picker 192 2 31 (vec q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q) 5 (TkTheme-chip th) (TkTheme-fg th) 16 17))\n"
+       "         (ok-txt (tk-text-body 191 th (if (State-list-ok st) \"TKLIST=OK\" \"TKLIST=FAIL\"))))\n"
+       "    (tk-root-box 1 th (vec pk pk32 ok-txt))))\n"))
+
+;; Minimal C11 runner extracting AM_PROP_NATIVE_CONFIG (109) of key 190, checking 32-opt quote picker (key 192) & key 191 == "TKLIST=OK".
+(def- c11-picker-extract-src () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include \"am_runtime.h\"\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"PICKER C11 FAIL: %s\\n\", m); exit(1); } }\n"
+       "int main(int argc, char **argv) {\n"
+       "  need(argc == 2, \"usage\");\n"
+       "  FILE *f = fopen(argv[1], \"rb\"); need(f != NULL, \"open\");\n"
+       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
+       "  uint8_t *bc = (uint8_t *)malloc((size_t)sz); need(bc && fread(bc, 1, (size_t)sz, f) == (size_t)sz, \"read\"); fclose(f);\n"
+       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &AM_SLAB_FEED);\n"
+       "  need(app && am_app_load_bytecode(app, bc, (size_t)sz) == AM_OK, \"load\");\n"
+       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 32; vp.arg1 = 6240; vp.arg2 = 13504; vp.arg1_u = 6240U; vp.aux_seq = 1;\n"
+       "  uint8_t amev[256]; int h = am_amev_write_header(amev, sizeof(amev), 0, 0, 0, 1U);\n"
+       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, &vp);\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
+       "  while (rc == AM_STATUS_MEASURE_PENDING) {\n"
+       "    uint32_t cnt = 0; memcpy(&cnt, me.ammq_bytes + 20, 4);\n"
+       "    uint8_t ammr[2048]; int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round, me.pending_token, me.measure_env_gen, cnt);\n"
+       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
+       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
+       "      uint32_t rid = 0; uint16_t tl = 0; memcpy(&rid, me.ammq_bytes + pos, 4); memcpy(&tl, me.ammq_bytes + pos + 18, 2); pos += 20U + tl;\n"
+       "      int32_t w = 1600, ht = 320; memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
+       "    }\n"
+       "    uint64_t tok = me.pending_token; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "    rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);\n"
+       "  }\n"
+       "  need(rc == AM_STATUS_PATCH_PENDING && am_app_commit(app, pe.pending_token) >= 0, \"commit\");\n"
+       "  need(app->frame.used < 262144U, \"32-opt quote picker within AM_SLAB_FEED\");\n"
+       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
+       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
+       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
+       "  int saw_ok = 0, saw_cfg = 0, saw_pk32 = 0;\n"
+       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "    const AmTProp *ps = (const AmTProp *)(tb + ns[i].extra_off);\n"
+       "    for (uint16_t j = 0; j < ns[i].prop_count; ++j) {\n"
+       "      if (ns[i].key == 191 && ps[j].prop_id == AM_PROP_TEXT && ps[j].is_str && ps[j].str_len == 9 && memcmp(tb + ps[j].str_off, \"TKLIST=OK\", 9) == 0) saw_ok = 1;\n"
+       "      if (ns[i].key == 190 && ps[j].prop_id == AM_PROP_NATIVE_CONFIG && ps[j].is_str) {\n"
+       "        printf(\"%.*s\", (int)ps[j].str_len, (const char *)(tb + ps[j].str_off)); saw_cfg = 1;\n"
+       "      }\n"
+       "      if (ns[i].key == 192 && ns[i].kind == AM_VIEW_NATIVE && ps[j].prop_id == AM_PROP_NATIVE_CONFIG && ps[j].is_str) {\n"
+       "        need(ps[j].str_len > 600 && ps[j].str_len <= 1024, \"32-opt quote picker JSON length\");\n"
+       "        saw_pk32 = 1;\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  need(saw_ok && saw_cfg && saw_pk32, \"TKLIST=OK, tk_forms picker config, and 32-opt quote picker\");\n"
+       "  am_app_destroy(app); free(bc); return 0;\n"
+       "}\n"))
+
+;; Node ESM harness validating real forms.aln and tk_forms.aln picker JSON against touch_kit_web.mjs.
+(def- node-picker-check-src ((repo-root str)) -> str
+  (cat "import assert from 'node:assert/strict';\n"
+       "import { installTouchKitWebAdapter } from '" repo-root "/ext/touch_kit/web/touch_kit_web.mjs';\n"
+       "import { AlienWebNativeRegistry } from '" repo-root "/ext/touch/web/am_web_native.mjs';\n"
+       "const [stdCfg, mobCfg] = process.argv.slice(2);\n"
+       "assert.equal(stdCfg, mobCfg, 'forms.aln and tk_forms.aln picker JSON must match byte-for-byte');\n"
+       "class El {\n"
+       "  constructor(tag) { this.tagName = tag.toUpperCase(); this.dataset = {}; this.attrs = new Map(); this.children = []; this.selectedIndex = 0; this.value = ''; this.disabled = false; this._l = []; }\n"
+       "  setAttribute(k, v) { this.attrs.set(k, String(v)); }\n"
+       "  appendChild(c) { this.children.push(c); return c; }\n"
+       "  replaceChildren(...ks) { this.children = [...ks]; }\n"
+       "  addEventListener(t, f) { this._l.push({ t, f }); }\n"
+       "}\n"
+       "const doc = { createElement: (t) => new El(t), createElementNS: (_ns, t) => new El(t) };\n"
+       "const win = { document: doc, addEventListener() {} };\n"
+       "const reg = new AlienWebNativeRegistry();\n"
+       "const mount = new El('div');\n"
+       "const host = { doc, win, mount, registry: reg, hasTree: true, busy: false, queue: [], cancelQ: [], fifo: [], effects: {}, ready: () => true, epoch: () => 1, call: () => 1 };\n"
+       "installTouchKitWebAdapter(host, {});\n"
+       "const factory = reg.view('touch_kit.picker');\n"
+       "assert.ok(factory, 'touch_kit.picker view registered');\n"
+       "for (const [label, cfg] of [['forms.aln', stdCfg], ['tk_forms.aln', mobCfg]]) {\n"
+       "  const ac = new AbortController();\n"
+       "  const inst = factory.create('touch_kit.picker', { signal: ac.signal, emitEvent() {} });\n"
+       "  inst.updateConfig(cfg);\n"
+       "  assert.equal(inst.el.tagName, 'SELECT', label + ': mounted SELECT');\n"
+       "  assert.equal(inst.el.dataset.tkFallback, undefined, label + ': no fallback');\n"
+       "  assert.equal(inst.el.children.length, 3, label + ': 3 options');\n"
+       "  assert.equal(inst.el.children[0].textContent, 'Alpha', label + ': opt0');\n"
+       "  assert.equal(inst.el.children[1].value, '1', label + ': opt1 value=1');\n"
+       "  assert.equal(inst.el.children[1].textContent, 'Beta \"Q\"', label + ': opt1');\n"
+       "  assert.equal(inst.el.children[2].textContent, 'Gamma\\\\S', label + ': opt2');\n"
+       "  assert.equal(inst.el.selectedIndex, 1, label + ': selectedIndex=1');\n"
+       "  ac.abort();\n"
+       "  inst.destroy();\n"
+       "}\n"))
+
+;; Validate real forms.aln + tk_forms.aln generated touch_kit.picker JSON against ext/touch_kit/web/touch_kit_web.mjs.
+(def- test-picker-web-interop-and-mob-list () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((clang (sh/sys-which "clang"))
+        (node (sh/sys-which "node")))
+    (cond
+      ((null clang) (progn (print "[SKIP] tk_list negative-count + forms/tk_forms picker Web interop: clang not found") 0))
+      ((null node) (progn (print "[SKIP] forms/tk_forms picker Web interop: node not found") 0))
+      (t
+       (sh/with-temp-dir "tk-picker-web"
+         (lambda ((dir str)) -> i64
+           (let* ((tkn (th/theme-light))
+                  (std-node (fm/kit-picker 190 tkn (fm/NATIVE-VIEW-PICKER) 1 (list "Alpha" "Beta \"Q\"" "Gamma\\S") 4 14 15))
+                  (std-cfg (get-prop-str (ui/vnode-props-str std-node) (p/AM-PROP-NATIVE-CONFIG)))
+                  (frags (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+                               (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+                               (cons "tk_list.aln" (read-file "lib/touch_kit/mob/tk_list.aln"))))
+                  (comp (bun/kit-compile-mob-bundle (mob-picker-and-list-app) frags)))
+             (match comp
+               ((inc/IncErr c m) (chk nil (cat "mob picker/list app compile err " (str c) ": " m)))
+               ((inc/IncOk _ bc _ _)
+                (let* ((bc-p (cat dir "/mob.ambc"))
+                       (c-p (cat dir "/extract.c"))
+                       (bin (cat dir "/extract"))
+                       (mjs-p (cat dir "/check_picker.mjs"))
+                       (root (or (sh/realpath ".") "."))
+                       (_1 (write-file bc-p bc))
+                       (_2 (write-file c-p (c11-picker-extract-src)))
+                       (_3 (write-file mjs-p (node-picker-check-src root)))
+                       (cc (sh/exec-cmd
+                             (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" c-p
+                                   "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+                                   "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+                                   "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                                   "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+                                   "ext/touch/core/am_vm.c" "-o" bin) ""))
+                       (ex (if (fx= (at cc 0) 0)
+                             (sh/exec-cmd (list bin bc-p) "")
+                             (vec 1 "" (at cc 2))))
+                       (mob-cfg (at ex 1))
+                       (nr (if (fx= (at ex 0) 0)
+                             (sh/exec-cmd (list node mjs-p std-cfg mob-cfg) "")
+                             (vec 1 "" (at ex 2)))))
+                  (fx+ (chk (fx= (at ex 0) 0) (cat "C11 tk_list negative-count + tk_forms picker extract: " (at ex 2)))
+                       (chk (fx= (at nr 0) 0) (cat "Node touch_kit_web.mjs picker JSON validation: " (at nr 2))))))))))))))
+
+;; Step Mode B ToastQueue through ticks start..end, returning the first tick where queue empties (-1 if still live).
+(def- mode-b-expire-tick ((q sheet/ToastQueue) (tick i64) (limit i64)) -> i64
+  (if (fx> tick limit) -1
+    (let ((q1 (sheet/toast-handle-tick q tick)))
+      (if (null (sheet/toastqueue-items q1)) tick (mode-b-expire-tick q1 (fx+ tick 1) limit)))))
+
+;; Verify Mode B visible duration bounds [ceil(D/500)*500, ceil(D/500)*500 + 500] for duration d-ms.
+(def- check-mode-b-bounds ((label str) (d-ms i64) (start-tick i64)) -> i64 !io
+  (let* ((q0 (sheet/toast-queue-init (sheet/TOAST-MODE-TICKER) 3000))
+         (u1 (sheet/toast-enqueue q0 label d-ms 0 start-tick))
+         (q1 (sheet/toastupdate-queue u1))
+         (ceil-ticks (fx/ (fx+ d-ms 499) 500))
+         (want-ticks (fx+ ceil-ticks 1))
+         (exp-tick (mode-b-expire-tick q1 (fx+ start-tick 1) (fx+ start-tick 40)))
+         (ticks-elapsed (fx- exp-tick start-tick))
+         (q-before (sheet/toast-handle-tick q1 (fx- exp-tick 1)))
+         (min-vis-ms (fx* (fx- ticks-elapsed 1) 500))
+         (max-vis-ms (fx* ticks-elapsed 500))
+         (want-lo (fx* ceil-ticks 500))
+         (want-hi (fx+ want-lo 500)))
+    (chk (and (null (sheet/toastupdate-effects u1))
+              (fx= (sheet/toast-ticks-needed d-ms) want-ticks)
+              (fx= ticks-elapsed want-ticks)
+              (not (null (sheet/toastqueue-items q-before)))
+              (fx= min-vis-ms want-lo) (fx= max-vis-ms want-hi) (fx>= min-vis-ms d-ms))
+         (cat "Mode B tick bounds failed for " label " (" (str d-ms) "ms)"))))
+
+;; Test Mode A fixed-duration ToastQueue, Mode B tk-ticker aligned/non-aligned bounds, reload, and queued tap.
+(def- test-toasts-and-ticker () -> i64 !io
+  (let* ((qa0 (sheet/toast-queue-init (sheet/TOAST-MODE-SOLE) 2000))
+         (ua1 (sheet/toast-enqueue qa0 "First" 9000 0 0))
+         (ua2 (sheet/toast-enqueue (sheet/toastupdate-queue ua1) "Second" 5000 1 0))
+         (ud1 (sheet/toast-dismiss-head (sheet/toastupdate-queue ua2) 0))
+         (ut1 (sheet/toast-handle-timer (sheet/toastupdate-queue ud1)))
+         (ut2 (sheet/toast-handle-timer (sheet/toastupdate-queue ut1)))
+         (f1 (chk (and (fx= (len (sheet/toastupdate-effects ua1)) 1)
+                       (equal (ui/effect-payload (car (sheet/toastupdate-effects ua1))) "2000")
+                       (fx= (len (sheet/toastupdate-effects ua2)) 0)
+                       (fx= (sheet/toastqueue-stale-timers-pending (sheet/toastupdate-queue ud1)) 1)
+                       (fx= (len (sheet/toastupdate-effects ud1)) 1)
+                       (fx= (len (sheet/toastqueue-items (sheet/toastupdate-queue ut1))) 1)
+                       (equal (sheet/toastitem-message (car (sheet/toastqueue-items (sheet/toastupdate-queue ut1)))) "Second")
+                       (fx= (sheet/toastqueue-stale-timers-pending (sheet/toastupdate-queue ut1)) 0)
+                       (null (sheet/toastqueue-items (sheet/toastupdate-queue ut2))))
+                  "Mode A fixed-duration + stale-timer drain + expiry"))
+         (uboot (sheet/toast-recover-after-reload (sheet/toastupdate-queue ua1) 1 0))
+         (ureload (sheet/toast-recover-after-reload (sheet/toastupdate-queue uboot) 2 0))
+         (utap (sheet/toast-enqueue (sheet/toastupdate-queue ureload) "QueuedTap" 2000 0 0))
+         (f2 (chk (and (fx= (len (sheet/toastupdate-effects uboot)) 0)
+                       (fx= (len (sheet/toastupdate-effects ureload)) 1)
+                       (fx= (len (sheet/toastupdate-effects utap)) 0)
+                       (fx= (len (sheet/toastqueue-items (sheet/toastupdate-queue utap))) 2))
+                  "Mode A probe-first reload + queued tap arms exactly 1 timer"))
+         (f3 (fx+ (check-mode-b-bounds "aligned-1500" 1500 10)
+                  (fx+ (check-mode-b-bounds "non-aligned-1750" 1750 10)
+                       (check-mode-b-bounds "clamp-below-1500" 1500 0))))
+         (tk0 (sheet/tk-ticker-init))
+         (tk-s1 (sheet/tk-ticker-sync tk0 1))
+         (tk-s2 (sheet/tk-ticker-sync (sheet/tickerupdate-ticker tk-s1) 2))
+         (tk-t1 (sheet/tk-ticker-on-timer (sheet/tickerupdate-ticker tk-s2)))
+         (tk-rel (sheet/tk-ticker-recover-after-reload (sheet/tickerupdate-ticker tk-t1)))
+         (tk-idle (sheet/tk-ticker-sync (sheet/tickerupdate-ticker tk-rel) 0))
+         (tk-end (sheet/tk-ticker-on-timer (sheet/tickerupdate-ticker tk-idle)))
+         (f4 (chk (and (fx= (len (sheet/tickerupdate-effects tk-s1)) 1)
+                       (equal (ui/effect-payload (car (sheet/tickerupdate-effects tk-s1))) "500")
+                       (fx= (len (sheet/tickerupdate-effects tk-s2)) 0)
+                       (fx= (sheet/tkticker-tick-count (sheet/tickerupdate-ticker tk-t1)) 1)
+                       (fx= (len (sheet/tickerupdate-effects tk-t1)) 1)
+                       (fx= (len (sheet/tickerupdate-effects tk-rel)) 1)
+                       (fx= (len (sheet/tickerupdate-effects tk-end)) 0)
+                       (not (sheet/tkticker-armed (sheet/tickerupdate-ticker tk-end))))
+                  "tk-ticker single-in-flight 500ms + reload recovery + idle stop"))
+         (tkn (th/theme-light))
+         (se (sheet/kit-sheet-entry 1 tkn "Options" (p/AM-SHEET-DETENT-MEDIUM) 30 (list (th/kit-text-body 400 tkn "Body"))))
+         (de (sheet/kit-dialog-entry 2 tkn "Confirm" "Delete item?"
+               (list (sheet/make-dialogaction 410 "Cancel" 31 nil nil) (sheet/make-dialogaction 411 "Delete" 32 nil t))))
+         (tb (sheet/kit-toast-banner 420 tkn (sheet/toastupdate-queue ua1) 33))
+         (f5 (chk (and (subtree-admitted? (ui/presententry-root se))
+                       (subtree-admitted? (ui/presententry-root de))
+                       (match tb ((res/Some n) (subtree-admitted? n)) ((res/None) nil)))
+                  "sheet, dialog, and toast banner VNodes pass admission")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+
+;; Entrypoint executing forms, virtual grid, pagination, Web picker interop, and toast/ticker checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (fx+ (test-forms-and-controls)
+                    (fx+ (test-virtual-grid-and-pagination)
+                         (fx+ (test-picker-web-interop-and-mob-list) (test-toasts-and-ticker))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_forms_list (I_MOB_MIN + picker Web interop + pvec O(N) + PageOrderViolation + toasts)") 0)
+      (progn (print-err (cat "[FAIL] test_forms_list: " (str fails) " failures")) 1))))
