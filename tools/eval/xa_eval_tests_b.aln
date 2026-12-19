@@ -2337,10 +2337,92 @@
             250 250 99
             (list 'ok t nil nil t)))))
 
+;; Verifies canonical lazy-builtin identity (eq/equal/map keys/shadowing/pure-env), spawn restoration,
+;; effect-polymorphic capability narrowing, and trait method builtin-name collision rejection.
+(def- xae-parity-lazy-builtins () -> bool (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-run "lazy-bi-eq-equal-and-map-keys"
+      (cat "(let* ((m1 (put (map) f64->f32-bits 42))\n"
+           "       (m2 (put (map) f64->f32-bits 42))\n"
+           "       (m3 (put (put (map) f64->f32-bits 1) f64->f32-bits 2))\n"
+           "       (m4 (put (map) u8-vec-msb16-mask 9))\n"
+           "       (m5 (del (put (map) f32-bits->f64 7) f32-bits->f64))\n"
+           "       (mc (put (map) (list u8-vec-eq16-mask) 13)))\n"
+           "  (list (eq f64->f32-bits f64->f32-bits)\n"
+           "        (equal f64->f32-bits f64->f32-bits)\n"
+           "        (eq f64->f32-bits f32-bits->f64)\n"
+           "        (equal u8-vec-msb16-mask u8-vec-eq16-mask)\n"
+           "        (not (null (member f64->f32-bits (list f32-bits->f64 f64->f32-bits))))\n"
+           "        (get m1 f64->f32-bits)\n"
+           "        (equal m1 m2)\n"
+           "        (len m3)\n"
+           "        (get m3 f64->f32-bits)\n"
+           "        (has m4 u8-vec-msb16-mask)\n"
+           "        (get m5 f32-bits->f64)\n"
+           "        (get mc (list u8-vec-eq16-mask))\n"
+           "        (let ((f64->f32-bits 99)) f64->f32-bits)))")
+      (list t t nil nil t 42 t 1 2 t nil 13 99)
+      (xae-make-env))
+    (xae-assert-run "lazy-bi-def-shadowing"
+      "(def f64->f32-bits ((x i64)) -> i64 (fx+ x 1)) (f64->f32-bits 41)"
+      42 (xae-make-env))
+    (xae-assert-run "lazy-bi-pure-env-allowed"
+      "(list (eq f64->f32-bits f64->f32-bits) (get (put (map) f64->f32-bits 7) f64->f32-bits) (f64->f32-bits 1.0))"
+      (list t 7 1065353216) (xae-make-pure-env))
+    (xae-assert-run "lazy-bi-spawn-restore-and-map-key"
+      (cat "(def go () !actors\n"
+           "  (let* ((me (self))\n"
+           "         (f f64->f32-bits)\n"
+           "         (g u8-vec-msb16-mask)\n"
+           "         (_p (spawn (lambda ()\n"
+           "                      (send me (list (eq f f64->f32-bits)\n"
+           "                                     (equal f f64->f32-bits)\n"
+           "                                     (get (put (map) f 42) f64->f32-bits)\n"
+           "                                     (funcall f 1.0)\n"
+           "                                     (funcall g (u8-vec-make 16 128) 0))))\n"
+           "                    nil)))\n"
+           "    (recv-timeout 2000)))\n"
+           "(go)")
+      (list 'ok t t 42 1065353216 65535)
+      (xae-make-env))
+    (xae-assert-run "lazy-bi-effect-poly-pure-ok"
+      (cat "(def (apply1 !e) ((f (fn (f64) i64 !e)) (x f64)) -> i64 !e (funcall f x))\n"
+           "(def run () -> i64\n"
+           "  (fx+ (apply1 f64->f32-bits 1.0)\n"
+           "       (fx- (apply1 (lambda ((x f64)) -> i64 (f64->f32-bits x)) 1.0)\n"
+           "            (apply1 (lambda ((x f64)) -> i64 (funcall f64->f32-bits x)) 1.0))))\n"
+           "(run)")
+      1065353216 (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-effect-poly-narrow-direct-lambda"
+      (cat "(def leak () (print \"x\") 0)\n"
+           "(def (run-ep !e) ((f (fn (f64) i64 !e)) (x f64)) -> i64 !e (progn (funcall f x) (leak)))\n"
+           "(run-ep (lambda (x) (f64->f32-bits x)) 1.0)")
+      "Capability error: print requires !io" (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-effect-poly-narrow-funcall-lambda"
+      (cat "(def leak () (print \"x\") 0)\n"
+           "(def (run-ep !e) ((f (fn (f64) i64 !e)) (x f64)) -> i64 !e (progn (funcall f x) (leak)))\n"
+           "(run-ep (lambda (x) (funcall f64->f32-bits x)) 1.0)")
+      "Capability error: print requires !io" (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-effect-poly-narrow-impure-fs-ro"
+      (cat "(def leak () (print \"x\") 0)\n"
+           "(def (run-ep !e) ((f (fn (i64) i64 !e)) (n i64)) -> i64 !e (progn (funcall f n) (leak)))\n"
+           "(run-ep (lambda (n) (len (sys-random-bytes n))) 4)")
+      "Capability error: print requires !io" (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-trait-collision-pure-f32"
+      "(trait (T1 a) (f64->f32-bits ((x a)) -> i64))"
+      "Trait error: method f64->f32-bits of trait t1" (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-trait-collision-pure-simd"
+      "(trait (T2 a) (u8-vec-msb16-mask ((x a)) -> i64))"
+      "Trait error: method u8-vec-msb16-mask of trait t2" (xae-make-env))
+    (xae-assert-err-msg "lazy-bi-trait-collision-impure"
+      "(trait (T3 a) (sys-random-bytes ((x a)) -> str))"
+      "Trait error: method sys-random-bytes of trait t3" (xae-make-env))))
+
 ;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 ;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 (def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
   (and
+    (xae-parity-lazy-builtins)
     (xae-parity-ext-map-index-and-nan)
     (xae-parity-cli-mode-conflicts)
     (xae-parity-cli-eval-file-hardening)

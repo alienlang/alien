@@ -467,7 +467,7 @@
 (def- xa-uq-ro-2arg-p (hn)
   (xa-str-in hn
     "vec-ref" "__xa_par_ref" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref"
-    "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
+    "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "u8-vec-msb16-mask"
     "at" "get" "has" "map-get" "map-has"
     "eq" "equal" "f64-vec-dot" "f32-vec-dot" "i32-vec-dot"
     "__xa_raw_f64_ref" "__xa_raw_i64_ref"))
@@ -1012,7 +1012,7 @@
                       (xa-uq-eval-fn-args args 0 nil bhn env dead uid (xa-cl2 'ret-fresh "vec" kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
-                        (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "ffi-write-bytes" "ffi-write-f64-vec" "ffi-write-i64-vec" "ffi-write-i32-vec"))
+                        (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "u8-vec-eq16-mask" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "ffi-write-bytes" "ffi-write-f64-vec" "ffi-write-i64-vec" "ffi-write-i32-vec"))
                         (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update" "ext-bytes-f32-dot-at" "ext-bytes-f32-l2-at" "i32-vec-cms3-sum"))
                         (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at" "u8-vec-eq-range")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))

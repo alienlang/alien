@@ -1298,7 +1298,7 @@
            "fx+" "fx-" "fx*" "fx/" "fxmod"
            "fxand" "fxor" "fxxor" "fxshl" "fxshr"
            "fx<" "fx>" "fx<=" "fx>=" "fx="
-           "eq" "u8-vec-ref" "i32-vec-ref" "char-code-at" "byte")
+           "eq" "u8-vec-ref" "u8-vec-msb16-mask" "i32-vec-ref" "char-code-at" "byte")
          (and (equal hn "vec-ref")
               (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
                 (xa-o2-f64abi-nonraw-vec-p at stypes hasraw)))
@@ -1306,7 +1306,7 @@
               (let ((at (xa-o2-f64abi-expr-typ (car args) tenv ftypes stypes funs fn)))
                 (or (xa-str-in at "u8-vec" "i32-vec" "str" "slice" "list" "pair")
                     (xa-o2-f64abi-nonraw-vec-p at stypes hasraw))))))
-    (t (and (equal argc 3) (equal hn "u8-vec-find")))))
+    (t (and (equal argc 3) (xa-str-in hn "u8-vec-find" "u8-vec-eq16-mask")))))
 
 ;; Pushes expressions with uniform demand (`f64`/`gpr`/`cond`/`stmt`) onto the `$f64` ABI body checker stack.
 (def- xa-o2-f64abi-push-all (xs dem tail kenv tenv stk)
