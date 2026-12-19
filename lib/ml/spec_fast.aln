@@ -472,7 +472,7 @@
       (let ((ri (rt/rt-info sess)))
         (and (pairp ri) (eq (car ri) 'ok) (equal (map-get-or (cdr ri) "cpu_avx512" "0") "1")))))
 
-  ;; Pure geometry & mode pre-check (O(n-layers + d-plen + n-eos)).
+  ;; Pure geometry & mode pre-check (linear in total lengths of d-pref, t-pref, eos-ids, and KV lists).
   (def spec-pre-reserve-geom-p ((sess rt/RtSession)
                                 (d-mw mdl/ModelWeights) (d-kp (list i64)) (d-vp (list i64)) (d-pref (list i64))
                                 (t-mw mdl/ModelWeights) (t-kp (list i64)) (t-vp (list i64))

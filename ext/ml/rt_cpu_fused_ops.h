@@ -3498,17 +3498,18 @@ static inline bool rt_ls_q4g32_quant_a_vnni(const float *a, int64_t k,
     const int64_t ng = k / 32;
     const __m512i pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
     const __m512i po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-    const __m512 vabs = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512i vabs_i = _mm512_set1_epi32(0x7FFFFFFF);
     const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
+    const __m512i vneg127 = _mm512_set1_epi32(-127), vpos127 = _mm512_set1_epi32(127);
     for (int64_t g = 0; g < ng; ++g) {
         __m512 a0 = _mm512_loadu_ps(a + g * 32), a1 = _mm512_loadu_ps(a + g * 32 + 16);
-        __m512 m0 = _mm512_and_ps(a0, vabs), m1 = _mm512_and_ps(a1, vabs);
+        __m512i mi0 = _mm512_and_si512(_mm512_castps_si512(a0), vabs_i);
+        __m512i mi1 = _mm512_and_si512(_mm512_castps_si512(a1), vabs_i);
         /* Check both halves before max_ps: x86 vmaxps(NaN, finite) drops NaN from the 1st operand. */
-        __mmask16 bad = _mm512_cmpge_epi32_mask(_mm512_castps_si512(m0), inf_bits) |
-                        _mm512_cmpge_epi32_mask(_mm512_castps_si512(m1), inf_bits);
+        __mmask16 bad = _mm512_cmpge_epi32_mask(mi0, inf_bits) | _mm512_cmpge_epi32_mask(mi1, inf_bits);
         if (__builtin_expect(bad != 0, 0))
             return false;
-        float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
+        float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_castsi512_ps(mi0), _mm512_castsi512_ps(mi1)));
         if (amax == 0.0f) {
             da[g] = 0.0f;
             gsum8[g] = 0;
@@ -3516,15 +3517,18 @@ static inline bool rt_ls_q4g32_quant_a_vnni(const float *a, int64_t k,
             _mm_storeu_si128((__m128i *)(void *)(qa_o + g * 16), _mm_setzero_si128());
             continue;
         }
-        float inv = 127.0f / amax;
-        if (__builtin_expect(!isfinite(inv), 0))
+        /* Reject subnormal/tiny amax before dividing so 127.0f / amax cannot raise FE_OVERFLOW. */
+        if (__builtin_expect(amax < 1e-36f, 0))
             return false;
+        float inv = 127.0f / amax;
         da[g] = amax * (1.0f / 127.0f);
         __m512 vinv = _mm512_set1_ps(inv);
         __m512 ae = _mm512_permutex2var_ps(a0, pe, a1);
         __m512 ao = _mm512_permutex2var_ps(a0, po, a1);
-        __m512i qe = _mm512_cvtps_epi32(_mm512_mul_ps(ae, vinv));
-        __m512i qo = _mm512_cvtps_epi32(_mm512_mul_ps(ao, vinv));
+        __m512i qe = _mm512_cvt_roundps_epi32(_mm512_mul_ps(ae, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512i qo = _mm512_cvt_roundps_epi32(_mm512_mul_ps(ao, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        qe = _mm512_min_epi32(_mm512_max_epi32(qe, vneg127), vpos127);
+        qo = _mm512_min_epi32(_mm512_max_epi32(qo, vneg127), vpos127);
         gsum8[g] = 8 * _mm512_reduce_add_epi32(_mm512_add_epi32(qe, qo));
         _mm_storeu_si128((__m128i *)(void *)(qa_e + g * 16), _mm512_cvtsepi32_epi8(qe));
         _mm_storeu_si128((__m128i *)(void *)(qa_o + g * 16), _mm512_cvtsepi32_epi8(qo));
@@ -4431,8 +4435,10 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
             memcpy(L->v_pool + kv_soff0 + (size_t)kv_h * kv_stride, c->v + kv_h * hd, (size_t)hd * sizeof(float));
             memcpy(L->k_pool + kv_soff1 + (size_t)kv_h * kv_stride, kh1, (size_t)hd * sizeof(float));
             memcpy(L->v_pool + kv_soff1 + (size_t)kv_h * kv_stride, c->v + ds->kw + kv_h * hd, (size_t)hd * sizeof(float));
+            /* On the last layer, row 0 only needs KV written (skip_lm semantics); run attn/MLP only for row 1. */
+            const int r_start = (li + 1 == ds->n_layers) ? 1 : 0;
             int64_t qh0 = kv_h * gqa_ratio;
-            for (int r = 0; r < 2; ++r) {
+            for (int r = r_start; r < 2; ++r) {
                 const double *cr = r == 0 ? cr0 : cr1, *sr = r == 0 ? sr0 : sr1;
                 int64_t klim = pos0 + 1 + r;
                 for (int64_t g = 0; g < gqa_ratio; ++g) rt_lv_rope_head(c->q + r * d + (qh0 + g) * hd, cr, sr, hd);
@@ -4461,6 +4467,8 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 }
             }
         }
+        const int r_start = (li + 1 == ds->n_layers) ? 1 : 0;
+        const int64_t m_tail = 2 - r_start;
         rt_lv_bar_wait(bar, nt, gen);
         if (inline_aq) {
             if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
@@ -4469,7 +4477,7 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 return;
             }
         } else {
-            for (int r = tid; r < 2; r += nt)
+            for (int r = r_start + tid; r < 2; r += nt)
                 if (!rt_qd_quant_row(c->att + r * d, nb_d, bias, c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
                     atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
             rt_lv_bar_wait(bar, nt, gen);
@@ -4487,10 +4495,10 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
                 for (int64_t u = u0; u < u1; ++u) {
                     int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, 2, tmp);
-                    for (int64_t j = 0; j < nc; ++j) {
-                        c->r[c0 + j] = c->x[c0 + j] + tmp[j];
-                        c->r[d + c0 + j] = c->x[d + c0 + j] + tmp[32 + j];
+                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, m_tail, tmp);
+                    for (int64_t ri = 0; ri < m_tail; ++ri) {
+                        int64_t ro = (r_start + ri) * d;
+                        for (int64_t j = 0; j < nc; ++j) c->r[ro + c0 + j] = c->x[ro + c0 + j] + tmp[ri * 32 + j];
                     }
                 }
             }
@@ -4499,17 +4507,17 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
             int64_t o0 = pq * tid / nt, o1 = pq * (tid + 1) / nt;
             for (int64_t u = o0; u < o1; ++u) {
                 int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, 2, tmp);
-                for (int64_t j = 0; j < nc; ++j) {
-                    c->r[c0 + j] = c->x[c0 + j] + tmp[j];
-                    c->r[d + c0 + j] = c->x[d + c0 + j] + tmp[32 + j];
+                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_o, (const uint16_t *)L->sc_o, nb_d, 2 * u, m_tail, tmp);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int64_t ro = (r_start + ri) * d;
+                    for (int64_t j = 0; j < nc; ++j) c->r[ro + c0 + j] = c->x[ro + c0 + j] + tmp[ri * 32 + j];
                 }
             }
         }
         if (tid == 0) atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
         rt_lv_bar_wait(bar, nt, gen);
 
-        for (int r = tid; r < 2; r += nt)
+        for (int r = r_start + tid; r < 2; r += nt)
             if (!rt_ls_rmsnorm_prep(ds->mode, c->r + r * d, L->norm2_w, c->h + r * d, d, ds->invd, ds->eps,
                                     c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
                 atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
@@ -4527,15 +4535,16 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 int64_t u1 = u0 + ch_mlp < pff ? u0 + ch_mlp : pff;
                 for (int64_t u = u0; u < u1; ++u) {
                     int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, 2, gbuf);
-                    rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, 2, ubuf);
-                    for (int r = 0; r < 2; ++r) {
+                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, m_tail, gbuf);
+                    rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, m_tail, ubuf);
+                    for (int64_t ri = 0; ri < m_tail; ++ri) {
+                        int r = r_start + (int)ri;
                         int64_t j = 0;
 #if defined(__AVX512F__)
                         for (; j + 16 <= nc; j += 16)
-                            _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + r * 32 + j)), _mm512_loadu_ps(ubuf + r * 32 + j)));
+                            _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + ri * 32 + j)), _mm512_loadu_ps(ubuf + ri * 32 + j)));
 #endif
-                        for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[r * 32 + j]) * ubuf[r * 32 + j];
+                        for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
                         if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
                             atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
                     }
@@ -4546,15 +4555,16 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
             int64_t u0 = pff * tid / nt, u1 = pff * (tid + 1) / nt;
             for (int64_t u = u0; u < u1; ++u) {
                 int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, 2, gbuf);
-                rt_qd_tile(c->tier, f, c->qa_d, d, c->da_d, c->corr_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, 2, ubuf);
-                for (int r = 0; r < 2; ++r) {
+                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_g, (const uint16_t *)L->sc_g, nb_d, 2 * u, m_tail, gbuf);
+                rt_qd_tile(c->tier, f, c->qa_d + r_start * d, d, c->da_d + r_start * nb_d, c->corr_d + r_start * nb_d, L->qw_u, (const uint16_t *)L->sc_u, nb_d, 2 * u, m_tail, ubuf);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int r = r_start + (int)ri;
                     int64_t j = 0;
 #if defined(__AVX512F__)
                     for (; j + 16 <= nc; j += 16)
-                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + r * 32 + j)), _mm512_loadu_ps(ubuf + r * 32 + j)));
+                        _mm512_storeu_ps(tmp + j, _mm512_mul_ps(rt_avx512_silu_ps(_mm512_loadu_ps(gbuf + ri * 32 + j)), _mm512_loadu_ps(ubuf + ri * 32 + j)));
 #endif
-                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[r * 32 + j]) * ubuf[r * 32 + j];
+                    for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
                     if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
                         atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
                 }
@@ -4574,10 +4584,10 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 int64_t u1 = u0 + ch_o < pq ? u0 + ch_o : pq;
                 for (int64_t u = u0; u < u1; ++u) {
                     int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                    rt_qd_tile(c->tier, f, c->qa_ff, ff, c->da_ff, c->corr_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, 2, tmp);
-                    for (int64_t j = 0; j < nc; ++j) {
-                        c->x[c0 + j] = c->r[c0 + j] + tmp[j];
-                        c->x[d + c0 + j] = c->r[d + c0 + j] + tmp[32 + j];
+                    rt_qd_tile(c->tier, f, c->qa_ff + r_start * ff, ff, c->da_ff + r_start * nb_ff, c->corr_ff + r_start * nb_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, m_tail, tmp);
+                    for (int64_t ri = 0; ri < m_tail; ++ri) {
+                        int64_t ro = (r_start + ri) * d;
+                        for (int64_t j = 0; j < nc; ++j) c->x[ro + c0 + j] = c->r[ro + c0 + j] + tmp[ri * 32 + j];
                     }
                 }
             }
@@ -4589,10 +4599,10 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
             int64_t d0 = pq * tid / nt, d1 = pq * (tid + 1) / nt;
             for (int64_t u = d0; u < d1; ++u) {
                 int64_t c0 = u * 32, nc = d - c0 < 32 ? d - c0 : 32;
-                rt_qd_tile(c->tier, f, c->qa_ff, ff, c->da_ff, c->corr_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, 2, tmp);
-                for (int64_t j = 0; j < nc; ++j) {
-                    c->x[c0 + j] = c->r[c0 + j] + tmp[j];
-                    c->x[d + c0 + j] = c->r[d + c0 + j] + tmp[32 + j];
+                rt_qd_tile(c->tier, f, c->qa_ff + r_start * ff, ff, c->da_ff + r_start * nb_ff, c->corr_ff + r_start * nb_ff, L->qw_d, (const uint16_t *)L->sc_d, nb_ff, 2 * u, m_tail, tmp);
+                for (int64_t ri = 0; ri < m_tail; ++ri) {
+                    int64_t ro = (r_start + ri) * d;
+                    for (int64_t j = 0; j < nc; ++j) c->x[ro + c0 + j] = c->r[ro + c0 + j] + tmp[ri * 32 + j];
                 }
             }
         }
