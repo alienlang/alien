@@ -12,6 +12,32 @@
 (type StrList (list str))
 (type Tally (vec i64))
 
+;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
+(def- parse-shard-spec (spec)
+  (cond
+    ((or (null spec) (not (stringp spec)) (equal spec "")) (cons 0 1))
+    (t
+     (let ((sl (string-find spec "/" 0)))
+       (if (or (fx<= sl 0) (fx>= (fx+ sl 1) (len spec)) (fx>= (string-find spec "/" (fx+ sl 1)) 0))
+         nil
+         (let ((si (s/parse-int-strict (sub spec 0 sl)))
+               (sn (s/parse-int-strict (sub spec (fx+ sl 1) (len spec)))))
+           (if (and (not (null si)) (not (null sn)) (fx> sn 0) (fx>= si 0) (fx< si sn))
+             (cons si sn)
+             nil)))))))
+
+;; Tail-recursive modulo partition returning elements whose 0-based index satisfies `idx mod sn == si`.
+(def- shard-filter-loop ((xs StrList) (idx i64) (si i64) (sn i64) (acc StrList)) -> StrList
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (fxmod idx sn) si)
+     (shard-filter-loop (cdr xs) (fx+ idx 1) si sn (cons (car xs) acc)))
+    (t (shard-filter-loop (cdr xs) (fx+ idx 1) si sn acc))))
+
+;; Return the disjoint shard slice `si/sn` of fixture list `xs` (full list when `sn == 1`).
+(def- shard-filter ((xs StrList) (si i64) (sn i64)) -> StrList
+  (if (fx<= sn 1) xs (shard-filter-loop xs 0 si sn nil)))
+
 ;; Return an initial #(pass fail stage-skip sub-skip) counter vector.
 (def- mk-tally () -> Tally
   (vec 0 0 0 0))
@@ -1132,29 +1158,48 @@
                                     "t_w65_peer_signal"
                                     "t74_acr_ets_packed"))
              (strict-p (get opts "strict"))
+             (sh-pair (parse-shard-spec (get opts "shard")))
+             (si (car sh-pair))
+             (sn (cdr sh-pair))
+             (run-core-p (fx= si (fxmod 0 sn)))
+             (run-meta-p (fx= si (fxmod 1 sn)))
+             (run-qos-p (fx= si (fxmod 2 sn)))
+             (lib-slice (shard-filter lib-fixtures si sn))
+             (strict-slice (shard-filter strict-fixtures si sn))
+             (_sh-msg (if (fx> sn 1)
+                        (print (cat "=== ACR x86-64 shard " (str si) "/" (str sn)
+                                    " (core=" (if run-core-p "yes" "no")
+                                    " meta=" (if run-meta-p "yes" "no")
+                                    " qos=" (if run-qos-p "yes" "no")
+                                    " lib=" (str (len lib-slice)) "/" (str (len lib-fixtures))
+                                    " strict=" (str (len strict-slice)) "/" (str (len strict-fixtures)) ") ==="))
+                        nil))
              (t0 (mk-tally))
-             (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))
-             (t2 (run-stage-model t1 alien-run stock-comp stock-cli (get opts "skip-model")))
-             (st3 (run-stage-core-loop t2 acr-comp work-dir core-fixtures verbose (make-map)))
+             (t1 (if run-meta-p (run-stage-selftests t0 acr-comp stock-cli work-dir verbose) t0))
+             (t2 (if run-meta-p (run-stage-model t1 alien-run stock-comp stock-cli (get opts "skip-model")) t1))
+             (st3 (if run-core-p
+                    (run-stage-core-loop t2 acr-comp work-dir core-fixtures verbose (make-map))
+                    (cons t2 (make-map))))
              (t3a (car st3))
              (outputs (cdr st3))
-             (t3b (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-fixtures verbose nil))
-             (t3c (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-fixtures verbose t))
-             (t3 (run-stage-rt-qos t3c acr-comp stock-cli work-dir verbose))
-             (t4 (run-stage-fairness-ablation t3 acr-comp work-dir))
+             (t3b (run-stage-lib-loop t3a acr-comp stock-cli work-dir lib-slice verbose nil))
+             (t3c (run-stage-lib-loop t3b acr-comp stock-cli work-dir strict-slice verbose t))
+             (t3 (if run-qos-p (run-stage-rt-qos t3c acr-comp stock-cli work-dir verbose) t3c))
+             (t4 (if run-core-p (run-stage-fairness-ablation t3 acr-comp work-dir) t3))
              (t5 (cond
+                   ((not run-core-p) t4)
                    ((get opts "skip-parity")
                     (record-skip t4 "stock air-m4b parity: skipped via --skip-parity"))
                    ((null stock-comp)
                     (record-skip t4 "stock air-m4b parity: build/alien-compiler not found"))
                    (t (run-stage-parity-loop t4 stock-comp work-dir parity-fixtures outputs))))
-             (t6a (run-stage-negatives t5 acr-comp work-dir neg-fixtures))
-             (t6h (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)))
-             (t6b (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir))
-             (t6d (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli))
-             (t6s (run-stage-tree-shake t6d alien-run acr-comp stock-cli))
-             (t6 (test-bench-cleanup t6s alien-run stock-comp stock-cli))
-             (t7 (run-stage-scale t6 work-dir scale-n (get opts "skip-scale"))))
+             (t6a (if run-meta-p (run-stage-negatives t5 acr-comp work-dir neg-fixtures) t5))
+             (t6h (if run-meta-p (run-stage-hook-negatives t6a acr-comp work-dir (hook-negative-cases)) t6a))
+             (t6b (if run-meta-p (run-stage-cli-fail-closed t6h acr-comp stock-cli work-dir) t6h))
+             (t6d (if run-meta-p (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli) t6b))
+             (t6s (if run-meta-p (run-stage-tree-shake t6d alien-run acr-comp stock-cli) t6d))
+             (t6 (if run-meta-p (test-bench-cleanup t6s alien-run stock-comp stock-cli) t6s))
+             (t7 (if run-core-p (run-stage-scale t6 work-dir scale-n (get opts "skip-scale")) t6)))
         (finish-suite t7 strict-p (get opts "strict-stages"))))))
 
 ;; Build declarative CLI option specs for run-acr-tests.aln.
@@ -1172,14 +1217,20 @@
     (list "skip-model" 'flag nil nil "Skip scheduler-model-test.aln (O1 & O2)")
     (list "skip-parity" 'flag nil nil "Skip stock air-m4b stdout/exit parity checks")
     (list "skip-scale" 'flag nil nil "Skip t07 scale & resource benchmark")
+    (list "shard" 'str nil nil "Run disjoint shard I/N (0 <= I < N; union of 0/N..(N-1)/N covers 100% of suite)")
     (list "strict" 'flag nil nil "Exit non-zero if any stage or optional sub-check is [SKIP] in addition to [FAIL]")
     (list "strict-stages" 'flag nil nil "Exit non-zero if any stage/fixture is [SKIP] (allows optional host-tool sub-skips inside passing fixtures)")
     (list "verbose" 'flag "-v" nil "Print fixture stdout on pass")))
 
+;; Script argv after program name, stripping an optional leading `--` separator passed via `alien-run`.
+(def- script-args () -> (list str) !io
+  (let ((a (cdr (sys-argv))))
+    (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
+
 ;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the ACR suite.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((specs (cli-specs))
-         (pr (cli/parse-args (cdr (sys-argv)) specs)))
+         (pr (cli/parse-args (script-args) specs)))
     (if (not (cli/ok-p pr))
       (progn
         (print-err (cat "run-acr-tests.aln: " (cdr pr)))
@@ -1188,28 +1239,37 @@
                      specs))
         2)
       (let ((opts (cdr pr)))
-        (if (get opts "help")
-          (progn
-            (print (cli/format-usage "run-acr-tests.aln"
-                     "End-to-end ACR runtime test, fairness ablation, parity & scale benchmark runner."
-                     specs))
-            0)
-          (let* ((user-wd (get opts "work-dir"))
-                 (auto-wd (not (and (stringp user-wd) (fx> (len user-wd) 0))))
-                 (keep-tmp (get opts "keep-tmp"))
-                 (work-dir (if auto-wd (sh/mktemp-dir "acr-tests") user-wd)))
-            (cond
-              ((null work-dir)
-               (progn
-                 (print-err "ERROR: could not create temporary scratch directory")
-                 1))
-              ((not (sh/mkdir-p work-dir))
-               (progn
-                 (print-err (cat "ERROR: could not create work directory: " work-dir))
-                 1))
-              (t
-               (let ((rc (run-suite opts work-dir)))
-                 (if (and auto-wd (not keep-tmp))
-                   (sh/rm-rf work-dir)
-                   nil)
-                 rc)))))))))
+        (cond
+          ((not (null (get-or opts "_pos" nil)))
+           (print-err (cat "run-acr-tests.aln: unexpected argument(s): "
+                           (string-join (get opts "_pos") " ") " (see --help)"))
+           2)
+          ((get opts "help")
+           (print (cli/format-usage "run-acr-tests.aln"
+                    "End-to-end ACR runtime test, fairness ablation, parity & scale benchmark runner."
+                    specs))
+           0)
+          ((null (parse-shard-spec (get opts "shard")))
+           (print-err (cat "run-acr-tests.aln: invalid --shard (expected I/N with 0 <= I < N): "
+                           (str (get opts "shard"))))
+           2)
+          (t
+           (let* ((user-wd (get opts "work-dir"))
+                  (auto-wd (not (and (stringp user-wd) (fx> (len user-wd) 0))))
+                  (keep-tmp (get opts "keep-tmp"))
+                  (work-dir (if auto-wd (sh/mktemp-dir "acr-tests") user-wd)))
+             (cond
+               ((null work-dir)
+                (progn
+                  (print-err "ERROR: could not create temporary scratch directory")
+                  1))
+               ((not (sh/mkdir-p work-dir))
+                (progn
+                  (print-err (cat "ERROR: could not create work directory: " work-dir))
+                  1))
+               (t
+                (let ((rc (run-suite opts work-dir)))
+                  (if (and auto-wd (not keep-tmp))
+                    (sh/rm-rf work-dir)
+                    nil)
+                  rc))))))))))
