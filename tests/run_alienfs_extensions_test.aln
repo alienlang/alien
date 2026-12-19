@@ -3785,8 +3785,100 @@
   (let ((idx (string-find txt key 0)))
     (if (fx< idx 0) -1 (parse-i64-after-loop txt (fx+ idx (len key)) (len txt) nil 0))))
 
-;; Core R8-7 single-frame streaming mount verification, executed inside an isolated --gc-size 65536 process.
-(def- run-crypto-r8-stream-mount-core () -> bool (!io !fs-ro)
+;; Parse the trimmed decimal part of a Linux kB field. Fifteen digits cover physical RAM without fixnum overflow.
+(def- r8-decimal ((txt str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx= i (len txt)) (if (fx= i 0) -1 acc))
+    ((fx>= i 15) -1)
+    (t (let ((b (byte txt i)))
+         (if (and (fx>= b 48) (fx<= b 57))
+           (r8-decimal txt (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)))
+           -1)))))
+
+;; Require a single unsigned decimal reading with a separated kB suffix. Missing or duplicate fields fail closed.
+(def- r8-rollup-kb ((lines (list str)) (key str) (found i64)) -> i64
+  (cond
+    ((null lines) found)
+    ((not (s/starts-with (car lines) key)) (r8-rollup-kb (cdr lines) key found))
+    ((fx>= found 0) -1)
+    (t
+     (let* ((line (s/trim (car lines))) (n (len line)) (end (fx- n 2)))
+       (if (and (fx> end (len key)) (equal (sub line end n) "kB")
+                (or (fx= (byte line (fx- end 1)) 32) (fx= (byte line (fx- end 1)) 9)))
+         (let ((v (r8-decimal (s/trim (sub line (len key) end)) 0 0)))
+           (if (fx< v 0) -1 (r8-rollup-kb (cdr lines) key v)))
+         -1)))))
+
+;; A present rollup needs positive RSS and nonnegative huge pages. Reserve zero RSS for a missing file.
+(def- r8-rollup ((h i64) (sm str)) -> (pair i64 (pair i64 i64))
+  (let* ((ls (s/split-lines sm))
+         (r (r8-rollup-kb ls "Rss:" -1))
+         (th (r8-rollup-kb ls "AnonHugePages:" -1)))
+    (cons h (cons (if (fx> r 0) r -1) th))))
+
+;; Sample (VmHWM, Rss, AnonHugePages) in KiB. Invalid fields fail (-1 or nonpositive VmHWM).
+;; Without smaps_rollup use (VmHWM, 0, 0) for HWM-only measurement with THP retries disabled.
+(def- r8-memory-sample () -> (pair i64 (pair i64 i64)) !fs-ro
+  (let ((h (read-vm-hwm-kb)))
+    (if (null (sys-stat "/proc/self/smaps_rollup"))
+      (cons h (cons 0 0))
+      (r8-rollup h (read-file "/proc/self/smaps_rollup")))))
+
+;; Compare each counter to itself. Return 0..256 for a pass, >256 for a THP retry, -1 for a hard failure.
+;; A drop in RSS cannot hide a new VmHWM peak. Never subtract huge pages to manufacture a pass.
+(def- r8-mount-delta ((before (pair i64 (pair i64 i64))) (after (pair i64 (pair i64 i64)))) -> i64
+  (let* ((h (fx- (car after) (car before)))
+         (b (cdr before)) (a (cdr after))
+         (r (fx- (car a) (car b))) (huge (fx- (cdr a) (cdr b)))
+         (d (if (fx> h r) h r)))
+    (cond
+      ((or (fx<= (car before) 0) (fx<= (car after) 0)
+           (fx< (cdr b) 0) (fx< huge 0)
+           (not (or (and (fx> (car b) 0) (fx> (car a) 0))
+                    (and (fx= (car b) 0) (fx= (car a) 0) (fx= (cdr b) 0) (fx= (cdr a) 0))))) -1)
+      ((fx<= d 256) (if (fx< d 0) 0 d))
+      ((and (fx> huge 256) (fx>= d huge) (fx<= d (fx+ huge 256))) d)
+      (t -1))))
+
+;; Synthetic sample for the boundary checks, independent of the host's page layout.
+(def- r8-sample ((h i64) (r i64) (th i64)) -> (pair i64 (pair i64 i64))
+  (cons h (cons r th)))
+
+;; Malformed samples are hard failures even when the measured increase is within budget.
+(def- r8-check-rollup () -> bool
+  (let ((base (r8-sample 1024 1024 0)))
+    (and (fx= (r8-mount-delta base (r8-rollup 1024 "Rss:\t1280 kB\nAnonHugePages: 0 kB\n")) 256)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: 1024 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "AnonHugePages: 0 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: -12 kB\nAnonHugePages: 0 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: 1024 kB\nAnonHugePages: bad300 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: +12 kB\nAnonHugePages: 0 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: 0 kB\nAnonHugePages: 0 kB")) -1)
+         (fx= (r8-mount-delta base (r8-rollup 1024 "Rss: 10 kB\nRss: 11 kB\nAnonHugePages: 0 kB")) -1))))
+
+;; An ordinary overrun must fail even if another sample needs a new process.
+(def- r8-check-boundaries () -> bool
+  (let ((base (r8-sample 1024 1024 0)) (fallback (r8-sample 1024 0 0)))
+    (and (r8-check-rollup)
+         (fx= (r8-mount-delta fallback (r8-sample 1280 0 0)) 256)
+         (fx= (r8-mount-delta fallback (r8-sample 1281 0 0)) -1)
+         (fx= (r8-mount-delta fallback base) -1)
+         (fx= (r8-mount-delta base (r8-sample 1000 1000 0)) 0)
+         (fx= (r8-mount-delta base (r8-sample 1280 1024 0)) 256)
+         (fx= (r8-mount-delta base (r8-sample 1024 1281 0)) -1)
+         (fx= (r8-mount-delta (r8-sample 10000 10500 0) (r8-sample 10300 10200 0)) -1)
+         (fx= (r8-mount-delta (r8-sample -1 1024 0) base) -1)
+         (fx= (r8-mount-delta base (r8-sample 0 1024 0)) -1)
+         (fx= (r8-mount-delta (r8-sample 1024 1024 -1) base) -1)
+         (fx= (r8-mount-delta (r8-sample 1024 1024 2048) base) -1)
+         (fx= (r8-mount-delta (r8-sample 1024 1024 2048) (r8-sample 3072 1024 0)) -1)
+         (fx= (r8-mount-delta base (r8-sample 1324 1024 2048)) -1)
+         (fx= (r8-mount-delta base (r8-sample 3072 1024 2048)) 2048)
+         (fx= (r8-mount-delta base (r8-sample 1024 3328 2048)) 2304)
+         (fx= (r8-mount-delta base (r8-sample 3329 1024 2048)) -1))))
+
+;; One isolated GC64K sample exits 0 on success, 1 on hard failure, or 75 for confirmed THP interference.
+(def- run-crypto-r8-stream-mount-core () -> i64 (!io !fs-ro)
   (let* ((eb 4096) (usable (fx* 64 eb))
          (be (os-fs-make-ram-backend eb 16 usable))
          (kek-root (res/ok-val (cs/gcm-siv256-key (seq-bytes 0 32))))
@@ -3804,10 +3896,10 @@
          ;; Warm streaming-mount code pages (and emulator JIT blocks) once so VmHWM measures heap growth, not cold .text faults.
          (sc-1-warm (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
                       "r8-m1-warm" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-0 (read-vm-hwm-kb))
+         (hwm-0 (r8-memory-sample))
          (sc-1 (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-1) (FS-TIER-T1) (fsstore-boot-id st-1)
                  "r8-m1" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-1 (read-vm-hwm-kb))
+         (hwm-1 (r8-memory-sample))
          (p12 (put-enc-n-checked st-1 cc-1 cap1 sid1 1 12 1400 4206))
          (p24 (put-enc-n-checked (at p12 1) (at p12 2) cap1b sid1b 12 24 1400 4206))
          (ok-24 (and (at p12 0) (at p24 0))) (st-p24 (at p24 1)) (cc-p24 (at p24 2))
@@ -3829,10 +3921,10 @@
          (fend (superblock-ring-tail (fsstore-sb st-24)))
          (suf-bytes (fx- fend (superblock-ring-head (fsstore-sb st-24))))
          ;; Measure VmHWM on read-path 24-commit streaming mount (pre-wipe, avoiding mock SimMedia full-disk compaction copies)
-         (hwm-pre-24 (read-vm-hwm-kb))
+         (hwm-pre-24 (r8-memory-sample))
          (sc-24-no-cmp (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-r2) (FS-TIER-T1) (fsstore-boot-id st-r2)
                          "r8-m24nc" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-24 (read-vm-hwm-kb))
+         (hwm-24 (r8-memory-sample))
          (sc-24 (os-fs-crypto-stream-mount-scratch-check be (fsstore-media st-24) (FS-TIER-T1) (fsstore-boot-id st-24)
                   "r8-m24" kek-root (mk-dom-map) nil nil nil 4096))
          (raw-fr (sub (simmedia-bytes (fsstore-media st-24)) foff fend))
@@ -3840,10 +3932,10 @@
          (rep-fr (cat bad-body (u32-le-bytes (os-fs-crc32c bad-body))))
          (dec-rep (os-fs-decode-record rep-fr 0 (len rep-fr) 4224))
          (m-bad-aead (os-fs-sim-corrupt-slice (fsstore-media st-24) foff rep-fr))
-         (hwm-pre-bad (read-vm-hwm-kb))
+         (hwm-pre-bad (r8-memory-sample))
          (ms-bad (os-fs-crypto-mount-with-stats be m-bad-aead (FS-TIER-T1) (fsstore-boot-id st-24)
                    "r8-mbad" kek-root (mk-dom-map) nil nil nil 4096))
-         (hwm-bad (read-vm-hwm-kb))
+         (hwm-bad (r8-memory-sample))
          (pk-1 (if (res/ok-p sc-1) (car (res/ok-val sc-1)) -1))
          (lpk-1 (if (res/ok-p sc-1) (cdr (res/ok-val sc-1)) -1))
          (pk-24 (if (res/ok-p sc-24) (car (res/ok-val sc-24)) -1))
@@ -3860,25 +3952,42 @@
          (ok (chk (and (res/ok-p dec-rep) (not (os-fs-outcome-ok-p (at ms-bad 0)))
                        (s/starts-with bad-err "ERR_CORRUPT") (not (s/contains bad-err "CRC")))
                   "crypto R8-7c: CRC-repaired bad-tag AEAD frame passes CRC-32C & fails strictly at AEAD ERR_CORRUPT" ok))
-         (ok (chk (and (fx> hwm-0 0) (fx> hwm-24 0) (fx> hwm-bad 0)
-                       (fx<= (fx- hwm-1 hwm-0) 256)
-                       (fx<= (fx- hwm-24 hwm-pre-24) 256)
-                       (fx<= (fx- hwm-bad hwm-pre-bad) 256))
-                  "crypto R8-7d: /proc/self/status VmHWM delta <= 256 KiB across 1c, 24c, and bad-tag mounts" ok)))
-    (print (cat "[INFO] R8 streaming mount (GC64K): 1c=" (str pk-1) "B 24c=" (str pk-24) "B locked_recs=" (str lpk-24)
-                " suffix=" (str suf-bytes) "B | VmHWM(kB): 1c-delta=" (str (fx- hwm-1 hwm-0))
-                " 24c-delta=" (str (fx- hwm-24 hwm-pre-24)) " bad-delta=" (str (fx- hwm-bad hwm-pre-bad))))
-    ok))
+         (d1 (r8-mount-delta hwm-0 hwm-1))
+         (d24 (r8-mount-delta hwm-pre-24 hwm-24))
+         (db (r8-mount-delta hwm-pre-bad hwm-bad))
+         (ok (chk (and (fx>= d1 0) (fx>= d24 0) (fx>= db 0))
+                  "crypto R8-7d: valid samples within budget or eligible for THP retry" ok)))
+    (cond
+      ((not ok) 1)
+      ((or (fx> d1 256) (fx> d24 256) (fx> db 256))
+       (progn (print (cat "[INFO] R8 huge-page allocation, invalid sample (KiB) " (str d1) " " (str d24) " " (str db)))
+              75))
+      (t (progn
+           (print (cat "[INFO] R8 streaming mount (GC64K): 1c=" (str pk-1) "B 24c=" (str pk-24) "B locked_recs=" (str lpk-24)
+                       " suffix=" (str suf-bytes) "B | peak(kB): 1c-delta=" (str d1)
+                       " 24c-delta=" (str d24) " bad-delta=" (str db)))
+           0)))))
 
-;; Verify R8-7 deterministically under both default 4MiB GC and --gc-size 65536 via an isolated GC64K child.
-(def- test-crypto-r8-stream-mount () -> bool (!io !fs-ro !exec)
+;; A fresh GC64K process gives a new page layout. Repeated huge-page
+;; interference fails closed, as does any other error on the first attempt.
+(def- r8-run-isolated ((remaining i64)) -> bool (!io !fs-ro !exec)
   (let* ((self (car (sys-argv)))
-         (xr (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" self "--gc-size" "65536" "--" "--r8-stream-hwm") ""))
+         (xr (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" self "--gc-size" "65536" "--" "--r8-stream-sample") ""))
          (rc (car xr)) (out (s/trim (car (cdr xr)))) (err (s/trim (car (cdr (cdr xr))))))
     (if (fx> (len out) 0) (print out) nil)
-    (if (and (not (fx= rc 0)) (fx> (len err) 0)) (print-err err) nil)
-    (chk (and (fx= rc 0) (s/contains out "R8 streaming mount (GC64K)"))
-         "crypto R8-7: isolated --gc-size 65536 streaming mount (1c, 24c, bad-tag, VmHWM <= 256 KiB) passed" t)))
+    (if (and (fx= rc 75) (s/contains out "R8 huge-page allocation") (fx> remaining 0))
+      (r8-run-isolated (fx- remaining 1))
+      (progn
+        (if (and (fx= rc 75) (s/contains out "R8 huge-page allocation"))
+          (print-err "[FAIL] R8 huge-page interference exhausted all 8 attempts") nil)
+        (if (and (not (fx= rc 0)) (fx> (len err) 0)) (print-err err) nil)
+        (and (fx= rc 0) (s/contains out "R8 streaming mount (GC64K)"))))))
+
+;; Require one child to measure all three mounts within budget. Allow at most eight
+;; fresh layouts because consecutive children can fault in huge pages.
+(def- test-crypto-r8-stream-mount () -> bool (!io !fs-ro !exec)
+  (chk (and (r8-check-boundaries) (r8-run-isolated 7))
+       "crypto R8-7: isolated --gc-size 65536 streaming mount (1c, 24c, bad-tag, peak <= 256 KiB)" t))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 22 (Round-8): Hot-Tail Slot Caps, Pre-Flush elen Check, Durable Compact, Zero Oracle & ERR_NOT_ISSUED
@@ -6175,8 +6284,8 @@
     ((equal mode "--audit-ckpt-m1-hex") (audit-ckpt-parts-m1-hex arg))
     (t (audit-ckpt-parts-base-hex arg))))
 
-;; Entrypoint running all 6 opt-in AlienFS extension suites plus Round-2 through Round-12 regressions.
-;; Supports --audit-hex, --audit-ckpt-hex, --r8-stream-hwm, and --audit-isolated-frame isolated subprocess CLI modes.
+;; Run the extension suites, R2..R14 regressions, or isolated --audit-hex/--audit-ckpt-hex/--audit-isolated-frame modes.
+;; --r8-stream-hwm retries isolated --gc-size 65536 children. --r8-stream-sample runs one measurement.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((argv (sys-argv))
          (ap (find-audit-pair argv)))
@@ -6184,7 +6293,8 @@
       ((fx> (len (car ap)) 0)
        (run-audit-cli (car ap) (cdr ap)))
       ((equal (last-arg argv) "--r8-stream-hwm")
-       (if (run-crypto-r8-stream-mount-core) 0 1))
+       (if (test-crypto-r8-stream-mount) 0 1))
+      ((equal (last-arg argv) "--r8-stream-sample") (run-crypto-r8-stream-mount-core))
       ((equal (last-arg argv) "--audit-isolated-frame")
        (if (test-crypto-r10-audit-one-frame) 0 1))
       (t
