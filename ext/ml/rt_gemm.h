@@ -1080,6 +1080,9 @@ static bool rt_gemm2_op(RtState *st, const RtSlot *a, const RtSlot *b,
     if (rt_wpack_gemm_try(st, a, b, M, N, K, trans_a, trans_b, out_h, &wp_ok, errcode, errbuf, errsz))
         return wp_ok;
 #if defined(__AVX512F__)
+    if (!st->is_cuda && a && b && !a->is_cuda && !b->is_cuda &&
+        a->dtype == DT_F32 && !trans_a && trans_b && M >= 2 && M <= 8)
+        return rt_op_gemm(st, a, b, M, N, K, false, true, out_h, errcode, errbuf, errsz);
     int64_t mk = 0, kn = 0, mn = 0;
     if (!st->is_cuda && a && b && !a->is_cuda && !b->is_cuda &&
         a->dtype == DT_F32 && b->dtype == DT_F32 &&

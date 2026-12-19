@@ -248,8 +248,8 @@ static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, siz
 }
 
 #if !defined(RT_HAS_ASAN)
-/* O(1) size classes: 64, 128, then pairs (1.5 * 2^k, 2 * 2^k) for k = 7..21 (32 buckets).
- * Every class is 64-byte aligned and covers requests up to 4 MiB (RT_HOST_POOL_MAX_ALLOC). */
+/* O(1) size classes: 64, 128, then pairs (1.5 * 2^k, 2 * 2^k) for k = 7..23 (36 buckets).
+ * Every class is 64-byte aligned and covers requests up to 16 MiB (RT_HOST_POOL_MAX_ALLOC). */
 static inline int rt_host_bucket_for(size_t req, size_t *out_class_sz) {
     if (req <= 64u) {
         *out_class_sz = 64u;
@@ -2017,10 +2017,6 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
             int vk = rt_vk_try_gemm(st, sa, sb, M, N, K, ta != 0, tb != 0, out_h, errcode, errbuf, errsz);
             if (vk != 0) return vk > 0;
         }
-#endif
-#if defined(__AVX512F__)
-        if (sa && sa->dtype == DT_F32 && !ta && tb && M >= 2 && M <= 8)
-            return rt_op_gemm(st, sa, sb, M, N, K, false, true, out_h, errcode, errbuf, errsz);
 #endif
         return rt_gemm2_op(st, sa, sb, M, N, K, ta != 0, tb != 0,
                            out_h, errcode, errbuf, errsz);
