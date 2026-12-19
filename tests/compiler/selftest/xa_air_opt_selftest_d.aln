@@ -2500,6 +2500,37 @@
          (car v2) (car vm2) (fx= (xa-list-len fs2) 5)
          (not (null gk1)) (not (fx= (fxand (xa-air-fn-effects gk1) 32) 0)))))
 
+;; Build `n` chained AIR-L functions `bad_i -> bad_{i+1}` (last calling `alloc_bad` via `call.u`/`tailcall.u`).
+(def- xa-air-r3a-pwf-chain ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((nxt (if (fx= (fx+ i 1) n) "alloc_bad" (cat "bad_" (str (fx+ i 1)))))
+           (body (if (fx= (fxand i 1) 0)
+                   (cat "(= (r val) (call.u (sym " nxt ") x)) (ret r)")
+                   (cat "(tailcall.u (sym " nxt ") x)")))
+           (fstr (cat "(func bad_" (str i) " ((x val)) -> (val) (attrs (effects read alloc move hp trap)) (block e ((x val)) " body ")) ")))
+      (xa-air-r3a-pwf-chain (fx+ i 1) n (cat acc fstr)))))
+
+;; Verify `xa-air-pwf-ro-fns-gfp` handles `call.u`/`tailcall.u` and linear >16-hop invalid chains without dropping
+;; independent read-only leaves, and `xa-air-pwf-safe-inst-ro-p` accepts read-only `call.u` while rejecting allocating `call.u`.
+(def- xa-air-r3a-pwf-ro-callu-ok-p () -> bool
+  (let* ((src (cat "(air-module r3a_pwfro "
+                   "(func ro_leaf ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) (= (r i64) (l.add x (i 1))) (ret r))) "
+                   "(func ro_cu ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) (= (r i64) (call.u (sym ro_leaf) x)) (ret r))) "
+                   "(func ro_tcu ((x i64)) -> (i64) (attrs (effects 0)) (block e ((x i64)) (tailcall.u (sym ro_cu) x))) "
+                   "(func alloc_bad ((x val)) -> (val) (attrs (effects read alloc move hp trap)) (block e ((x val)) (= (p ptr) (l.alloc (i 16) (i 0))) (l.store (type val) p (i 0) x) (= (v val) (l.tag p (i 1))) (ret v))) "
+                   (xa-air-r3a-pwf-chain 0 20 "")
+                   ")"))
+         (pr (xa-air-parse-str src))
+         (m (if (car pr) (cdr pr) nil))
+         (ro (if (null m) (map) (xa-air-pwf-ro-fns-gfp (xa-air-mod-funcs m))))
+         (ins-ok (xa-air-mk-inst (list (list "r" "i64")) "call.u" (list (list 'imm-sym "ro_tcu") (list 'imm-i 1)) nil nil nil))
+         (ins-bad (xa-air-mk-inst (list (list "r" "val")) "call.u" (list (list 'imm-sym "bad_0") (list 'imm-i 7)) nil nil nil)))
+    (and (not (null m))
+         (has ro "ro_leaf") (has ro "ro_cu") (has ro "ro_tcu")
+         (not (has ro "alloc_bad")) (not (has ro "bad_0")) (not (has ro "bad_19"))
+         (xa-air-pwf-safe-inst-ro-p ins-ok ro)
+         (not (xa-air-pwf-safe-inst-ro-p ins-bad ro)))))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -2508,8 +2539,10 @@
                   (cons "spb" (xa-air-r3a-spb-ok-p))
                   (cons "ilc" (xa-air-r3a-ilc-ok-p))
                   (cons "gels" (xa-air-r3a-gels-ok-p))
-                  (cons "crf" (xa-be-x64-vpack-r24-r18rf-selftest)))))
-    (if (and (cdr (nth 0 rs)) (cdr (nth 1 rs)) (cdr (nth 2 rs)) (cdr (nth 3 rs)) (cdr (nth 4 rs)) (cdr (nth 5 rs)) (cdr (nth 6 rs)))
+                  (cons "crf" (xa-be-x64-vpack-r24-r18rf-selftest))
+                  (cons "pwf-ro-callu" (xa-air-r3a-pwf-ro-callu-ok-p)))))
+    (if (and (cdr (nth 0 rs)) (cdr (nth 1 rs)) (cdr (nth 2 rs)) (cdr (nth 3 rs))
+             (cdr (nth 4 rs)) (cdr (nth 5 rs)) (cdr (nth 6 rs)) (cdr (nth 7 rs)))
       t rs)))
 
 

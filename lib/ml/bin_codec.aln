@@ -124,7 +124,7 @@
           ((fx= exp-field exp-mask)
            (if (fx= mant 0)
              (bits->f64 (u64-or sign64 9218868437227405312))
-             (num/f64-nan)))
+             (f64/ 0.0 0.0)))
           ((fx= exp-field 0)
            (if (fx= mant 0)
              (bits->f64 sign64)
