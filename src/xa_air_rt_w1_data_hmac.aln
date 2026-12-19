@@ -40,10 +40,9 @@
   \"rt_w1d_hmac_sha256_init_raw\"(+ ok 16)klen oo)))")
     (parse-s "rt_b_bytes_hmac_sha256_init" ((key val)) (val) (attrs noguard)
       "(routine\"rt_b_bytes_hmac_sha256_init\"((key val))val($x9(wk(val->i64 key))($x16(!=(and wk 7)2)
-  \"rt_w1d_err_not_str_val\")($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 88))($x16(or(==(tc-load sandbox)2)(!=(
-  tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))\"rt_w1d_hmac_sha256_init_slow\"key)(hp-set nxt)(let*((op
-  ptr(i64->ptr hp0))($x2 ok(- wk 2)klen($x6 ok 8)))($x3 op 0 22544 8 64 80 0)(tailcall
-  \"rt_w1d_hmac_sha256_init_raw\"(+ ok 16)klen hp0)))))")))
+  \"rt_w1d_err_not_str_val\")($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 88))($x16(or(==(tc-load sandbox)2)(u< nxt
+  hp0)(u> nxt lim))\"rt_w1d_hmac_sha256_init_slow\"key)(hp-set nxt)(let*((op ptr(i64->ptr hp0))($x2 ok(- wk 2
+  )klen($x6 ok 8)))($x3 op 0 22544 8 64 80 0)(tailcall\"rt_w1d_hmac_sha256_init_raw\"(+ ok 16)klen hp0)))))")))
 
 ;; Compute 32-byte HMAC-SHA256 tag from precomputed 64-byte midstate `stp` into `out_obj + 16`, wiping scratch.
 (def- xa-air-rt-w1d-hmac-mac-raw-routine ()
@@ -75,7 +74,7 @@
   scratch 4)))(store i32 op 8(bswap32(load i32 scratch 8)))(store i32 op 12(bswap32(load i32 scratch 12)))(
   store i32 op 16(bswap32(load i32 scratch 16)))(store i32 op 20(bswap32(load i32 scratch 20)))(store i32 op
   24(bswap32(load i32 scratch 24)))(store i32 op 28(bswap32(load i32 scratch 28))))($x9(base(ptr->i64
-  scratch)wi 0)(while(< wi 160)($x48(+ base wi)0 0)($x23 wi 8)))(fence)(ret(i64->val(or out_obj 2)))))")))
+  scratch)wi 0)(while(< wi 160)($x48(+ base wi)0 0)($x23 wi 8)))(fence rel)(ret(i64->val(or out_obj 2)))))")))
 
 ;; Frameless tailcall entrypoint `bytes-hmac-sha256-mac(state64, msg) -> str(32)` plus error and GC-safe slow helpers.
 (def- xa-air-rt-w1d-hmac-mac-builtin ()
@@ -93,7 +92,7 @@
       "(routine\"rt_b_bytes_hmac_sha256_mac\"((state64 val)(msg val))val($x9(ws(val->i64 state64)wm(val->i64
   msg))($x16(or(!=(and ws 7)2)(!=(and wm 7)2))\"rt_w1d_err_not_str_val\")($x9(os0(- ws 2)om0(- wm 2))($x16(
   !=($x6 os0 8)64)\"rt_w1d_hmac_sha256_bad_st\")($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))($x16(or(==(tc-load
-  sandbox)2)(!=(tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))\"rt_w1d_hmac_sha256_mac_slow\"state64 msg)(
+  sandbox)2)(u< nxt hp0)(u> nxt lim))\"rt_w1d_hmac_sha256_mac_slow\"state64 msg)(
   hp-set nxt)(let((op ptr(i64->ptr hp0))(mlen0 i64($x6 om0 8)))($x3 op 0 14352 8 32 48 0)(tailcall
   \"rt_w1d_hmac_sha256_mac_raw\"(+ os0 16)(+ om0 16)mlen0 hp0))))))")))
 
@@ -117,20 +116,19 @@
     (parse-s "rt_b_bytes_sha256_midstate" ((blk val)) (val) (attrs noguard)
       "(routine\"rt_b_bytes_sha256_midstate\"((blk val))val($x9(wb(val->i64 blk))($x16(!=(and wb 7)2)
   \"rt_w1d_err_not_str_val\")($x8(ob(- wb 2)blen($x6 ob 8))($x16(or(<= blen 0)(!=(and blen 63)0))
-  \"rt_w1d_sha256_mid_bad_blk\")($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))($x16(or(==(tc-load sandbox)2)(!=(
-  tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))\"rt_w1d_sha256_midstate_slow\"blk)(hp-set nxt)(let((op ptr
-  (i64->ptr hp0)))($x3 op 0 14352 8 32 48 0)(tailcall\"rt_w1d_sha256_compress_raw\"(val->i64(data
-  \"rt_d_sha_h0\"))(+ ob 16)(shr blen 6)hp0))))))")
+  \"rt_w1d_sha256_mid_bad_blk\")($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))($x16(or(==(tc-load sandbox)2)(u<
+  nxt hp0)(u> nxt lim))\"rt_w1d_sha256_midstate_slow\"blk)(hp-set nxt)(let((op ptr(i64->ptr hp0)))($x3 op 0
+  14352 8 32 48 0)(tailcall\"rt_w1d_sha256_compress_raw\"(val->i64(data\"rt_d_sha_h0\"))(+ ob 16)(shr blen 6
+  )hp0))))))")
     (parse-s "rt_b_bytes_sha256_compress" ((st32 val) (blk val)) (val) (attrs noguard)
       "(routine\"rt_b_bytes_sha256_compress\"((st32 val)(blk val))val($x9(ws(val->i64 st32)wb(val->i64 blk))
   ($x16(or(!=(and ws 7)2)(!=(and wb 7)2))\"rt_w1d_err_not_str_val\")($x8(blen($x6(- wb 2)8))($x11(or(!=($x6(
   - ws 2)8)32)(!=(and blen 63)0)(> blen 268435456))(call-void\"rt_fatal_str\"(data\"rt_d_sha256_cmp_bad\"))(
-  ret(nil)))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(let((out val(nil)))(if(or(==(tc-load sandbox)2)(!=(
-  tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))(progn(if(==(tc-load sandbox)2)(call-void
-  \"rt_w1d_sb_charge\"(+ 1(shr blen 6))))(set! out(call\"rt_str_alloc\"32)))(progn(hp-set nxt)(let((op ptr(
-  i64->ptr hp0)))($x3 op 0 14352 8 32 48 0))(set! out(i64->val(or hp0 2)))))($x8(os(-(val->i64 st32)2)ob(-(
-  val->i64 blk)2)oo(-(val->i64 out)2))(tailcall\"rt_w1d_sha256_compress_raw\"(+ os 16)(+ ob 16)(shr blen 6)
-  oo)))))))")))
+  ret(nil)))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(let((out val(nil)))(if(or(==(tc-load sandbox)2)(u< nxt
+  hp0)(u> nxt lim))(progn(if(==(tc-load sandbox)2)(call-void\"rt_w1d_sb_charge\"(+ 1(shr blen 6))))(set! out
+  (call\"rt_str_alloc\"32)))(progn(hp-set nxt)(let((op ptr(i64->ptr hp0)))($x3 op 0 14352 8 32 48 0))(set!
+  out(i64->val(or hp0 2)))))($x8(os(-(val->i64 st32)2)ob(-(val->i64 blk)2)oo(-(val->i64 out)2))(tailcall
+  \"rt_w1d_sha256_compress_raw\"(+ os 16)(+ ob 16)(shr blen 6)oo)))))))")))
 
 ;; Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
 ;; `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
@@ -167,7 +165,7 @@
   (+(ptr->i64 scratch)32)1)))))))(let((op ptr(i64->ptr(+ out_obj 16)))(wi i64 0))(while(<=(+ wi 4)olen)(
   store i32 op wi(bswap32(load i32 scratch wi)))($x23 wi 4))($x11(< wi olen)(store i32 mblk 0(bswap32(load
   i32 scratch wi)))($x9(bi 0 rem(- olen wi))(while(< bi rem)(store i8 op(+ wi bi)(load i8 mblk bi))($x23 bi
-  1)))))($x9(base(ptr->i64 scratch)zi 0)(while(< zi wipe_n)($x48(+ base zi)0 0)($x23 zi 8)))(fence)(ret(
+  1)))))($x9(base(ptr->i64 scratch)zi 0)(while(< zi wipe_n)($x48(+ base zi)0 0)($x23 zi 8)))(fence rel)(ret(
   i64->val(or out_obj 2)))))")))
 
 ;; Frameless tailcall entrypoint `bytes-sha256-from-midstate(st32, hdr, msg, prefix_bytes, out_len)` plus slow/error helpers.
@@ -190,7 +188,7 @@
   \"rt_w1d_err_not_num_val\")($x8(os0(- ws 2)oh0(- wh 2)om0(- wm 2)pfx(sar wp 3)olen(sar wo 3)hlen($x6 oh0 8
   )mlen($x6 om0 8))($x16(or(!=($x6 os0 8)32)(< pfx 0)(!=(and pfx 63)0)(> pfx 72057594037927936)(< olen 1)(>
   olen 32)(>(+ hlen mlen)536870912))\"rt_w1d_sha256_mid_bad_arg\")($x8(totb(and(+ olen 24)-8)hp0(hp-get)lim(
-  hl-get)nxt(+ hp0 totb))($x16(or(==(tc-load sandbox)2)(!=(tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))
+  hl-get)nxt(+ hp0 totb))($x16(or(==(tc-load sandbox)2)(u< nxt hp0)(u> nxt lim))
   \"rt_w1d_sha256_from_mid_slow\"st32 hdr msg pfx_v olen_v)(hp-set nxt)(let((op ptr(i64->ptr hp0)))($x3 op 0
   (or(shl totb 8)16)8 olen)($x45 nxt -8 0)(tailcall\"rt_w1d_sha256_from_mid_raw\"(+ os0 16)oh0(+ om0 16)mlen
   pfx hp0))))))")))
@@ -214,7 +212,7 @@
   \"rt_w1d_err_not_str_val\")($x16(or(!=(and wo 7)0)(!=(and wl 7)0))\"rt_w1d_err_not_num_val\")($x8(oh0(- wh
   2)od0(- wd 2)off(sar wo 3)slen(sar wl 3)hlen($x6 oh0 8)dlen($x6 od0 8))($x16(or(< off 0)(< slen 0)(> off
   dlen)(> slen(- dlen off))(>(+ hlen slen)536870912))\"rt_w1d_sha256_slice_bad_arg\")($x8(hp0(hp-get)lim(
-  hl-get)nxt(+ hp0 56))($x16(or(==(tc-load sandbox)2)(!=(tc-load arena-depth)0)(u< nxt hp0)(u> nxt lim))
+  hl-get)nxt(+ hp0 56))($x16(or(==(tc-load sandbox)2)(u< nxt hp0)(u> nxt lim))
   \"rt_w1d_sha256_slice_slow\"hdr data off_v slen_v)(hp-set nxt)(let((op ptr(i64->ptr hp0)))($x3 op 0 14352
   8 32 48 0)(tailcall\"rt_w1d_sha256_from_mid_raw\"(val->i64(data\"rt_d_sha_h0\"))oh0(+(+ od0 16)off)slen 0
   hp0))))))")))
@@ -466,10 +464,10 @@
       "(routine\"rt_w1d_sslot_ecb_str\"((alg i64)(hv val)(blk val))val($x9(wh(val->i64 hv)wb(val->i64 blk))(
   $x11(!=(and wh 7)0)(call-void\"rt_err_not_num\")(ret(nil)))($x11(!=(and wb 7)2)(call-void
   \"rt_err_not_str\")(ret(nil)))($x11(!=($x6(- wb 2)8)16)(call-void\"rt_fatal_str\"(data\"rt_d_sslot_bad\"))
-  (ret(nil)))($x8(h(sar wh 3)hp0(hp-get)lim(hl-get)nxt(+ hp0 40))($x16(or(==(tc-load sandbox)2)(!=(tc-load
-  arena-depth)0)(u< nxt hp0)(u> nxt lim))\"rt_w1d_sslot_ecb_str_slow\"alg h blk)(hp-set nxt)(let((op ptr(
-  i64->ptr hp0)))($x3 op 0 10256 8 16 32 0)($x11(<(call\"rt_w1d_sslot_ecb_exec\"alg h(+(- wb 2)16)(+ hp0 16)
-  16)0)(call-void\"rt_fatal_str\"(data\"rt_d_sslot_bad\"))(ret(nil)))(ret(i64->val(or hp0 2)))))))")
+  (ret(nil)))($x8(h(sar wh 3)hp0(hp-get)lim(hl-get)nxt(+ hp0 40))($x16(or(==(tc-load sandbox)2)(u< nxt hp0)(
+  u> nxt lim))\"rt_w1d_sslot_ecb_str_slow\"alg h blk)(hp-set nxt)(let((op ptr(i64->ptr hp0)))($x3 op 0 10256
+  8 16 32 0)($x11(<(call\"rt_w1d_sslot_ecb_exec\"alg h(+(- wb 2)16)(+ hp0 16)16)0)(call-void\"rt_fatal_str\"
+  (data\"rt_d_sslot_bad\"))(ret(nil)))(ret(i64->val(or hp0 2)))))))")
     (routine "rt_b_secret_slot_aes256_ecb" ((hv val) (blk val)) val (tailcall "rt_w1d_sslot_ecb_str" 6 hv blk))))
 
 ;; Zero-allocation FBIP `!u8-vec` SecretSlot ECB/HP & word builtins (`secret-slot-aes{128,256}-ecb-into`, `-ecb-u64`, `-hp-mask5`).
@@ -504,11 +502,22 @@
   and ws 7)slen 0 sbase 0)(if(== tag 2)(progn($x10 slen($x6(- ws 2)8)sbase(+(- ws 2)16)))(if(and(== tag 5)(
   ==(and($x6 ws -5)248)248))(progn($x10 slen($x6 ws 3)sbase(+ ws 11)))(progn(call-void\"rt_fatal_str\"(data
   \"rt_d_sslot_bad\"))(ret(nil)))))($x9(h(sar wh 3)off(sar wo 3))($x16(or(< off 0)(< slen 16)(> off(- slen
-  16)))\"rt_prim_oob_val\")(if(==(tc-load sandbox)2)(call-void\"rt_w1d_sb_charge\"4))(let((out16 ptr(alloca
-  16)))($x3 out16 0 0 8 0)($x9(rc(call\"rt_w1d_sslot_ecb_exec\"5 h(+ sbase off)(ptr->i64 out16)($x12 mask5 5
-  16))w(load i64 out16 0))(store-rel i64 out16 0 0)(store-rel i64 out16 8 0)(fence)($x11(< rc 0)(call-void
-  \"rt_fatal_str\"(data\"rt_d_sslot_bad\"))(ret(nil)))($x12 mask5(ret(fix-word(shl(and w 1099511627775)3)))(
-  tailcall\"rt_w1d_u64_to_val\"w))))))))")
+  16)))\"rt_prim_oob_val\")(if(==(tc-load sandbox)2)(call-void\"rt_w1d_sb_charge\"4))(if(> h 0)($x8(f0(
+  load-acq i64(i64->ptr(val->i64(data\"rt_d_aead_hw_flags\")))0)fl($x12 f0 f0(call\"rt_w1d_aead_hw_flags\"))
+  fast_arch 0 mc 1)(impl(x86-64(set! fast_arch 1))(aarch64(set! fast_arch 1))(portable(set! fast_arch 0)))(
+  impl(wasm32(progn))(portable(set! mc($x6(sym-addr\"rt_multicore_active\")0))))(if(and(!= fast_arch 0)(== mc
+  0)(!=(and fl 2)0))(let*((hdr ptr(i64->ptr(call\"rt_w1d_sslot_hdr\")))($x2 ctbl(load-acq i64 hdr 32)tbl(
+  load-acq i64 hdr 8)))(if(and(!= ctbl 0)(!= tbl 0))($x9(sh 0)(impl(wasm32(progn))(portable($x9(b(tc-load
+  base))(set! sh(and(+(shr b 14)(shr b 18))15)))))(let*((ep i64(+(+ ctbl(shl sh 15))(shl(and(+ h 5)15)11)))
+  (e ptr(i64->ptr ep)))(if(and(==(load i64 e 0)h)(==(load i64 e 8)5)(==(load i64 e 24)fl)(==(load i64 e 16)2
+  ))(let((sp ptr(i64->ptr(+ tbl(shl(and h 4095)7)))))(if(==(load i64 sp 0)(shr h 12))(let((ctx ptr(alloca 40
+  )))($x3 ctx 0 0 8(+ sbase off)16 0 24 ep 32 7)($x9(w(call\"rt_aead_aes128_ecb_hw\"(ptr->i64 ctx)))($x12
+  mask5(ret(fix-word(shl(and w 1099511627775)3)))(tailcall\"rt_w1d_u64_to_val\"w))))(progn(call-void
+  \"rt_fatal_str\"(data\"rt_d_sslot_bad\"))(ret(nil)))))))))))))(let((out16 ptr(alloca 16)))($x3 out16 0 0 8
+  0)($x9(rc(call\"rt_w1d_sslot_ecb_exec\"5 h(+ sbase off)(ptr->i64 out16)($x12 mask5 5 16))w(load i64 out16
+  0))(store-rel i64 out16 0 0)(store-rel i64 out16 8 0)(fence rel)($x11(< rc 0)(call-void\"rt_fatal_str\"(
+  data\"rt_d_sslot_bad\"))(ret(nil)))($x12 mask5(ret(fix-word(shl(and w 1099511627775)3)))(tailcall
+  \"rt_w1d_u64_to_val\"w))))))))")
     (routine "rt_b_secret_slot_aes128_ecb_u64" ((hv val) (src val) (offv val)) val (tailcall "rt_w1d_sslot_ecb_word" 0 hv src offv))
     (routine "rt_b_secret_slot_aes128_hp_mask5" ((hv val) (src val) (offv val)) val
       (tailcall "rt_w1d_sslot_ecb_word" 1 hv src offv))))
@@ -528,8 +537,8 @@
   val->i64 info)wo(val->i64 olenv))($x16(or(!=(and wp 7)2)(!=(and wi 7)2))\"rt_w1d_err_not_str_val\")($x11(
   !=(and wo 7)0)(call-void\"rt_err_not_num\")(ret(nil)))($x9(olen(sar wo 3))($x11(or(< olen 0)(> olen 8160))
   (call-void\"rt_fatal_str\"(data\"rt_d_hkdf_bad_arg\"))(ret(nil)))($x8(total(and(+ olen 24)-8)hp0(hp-get)
-  nxt(+ hp0 total))($x16(or(> olen 256)(==(tc-load sandbox)2)(!=(tc-load arena-depth)0)(u< nxt hp0)(u> nxt(
-  hl-get)))\"rt_w1d_hkdf_expand_slow\"prk info olen)(hp-set nxt)(let((op ptr(i64->ptr hp0))($x2 pk(- wp 2)ik
+  nxt(+ hp0 total))($x16(or(> olen 256)(==(tc-load sandbox)2)(u< nxt hp0)(u> nxt(hl-get)))
+  \"rt_w1d_hkdf_expand_slow\"prk info olen)(hp-set nxt)(let((op ptr(i64->ptr hp0))($x2 pk(- wp 2)ik
   (- wi 2)))($x3 op 0(or(shl total 8)16)8 olen(- total 8)0)($x11(<(call\"rt_zc_hkdf_sha256_expand_raw\"(+ pk
   16)($x6 pk 8)(+ ik 16)($x6 ik 8)(+ hp0 16)olen)0)(call-void\"rt_fatal_str\"(data\"rt_d_hkdf_bad_arg\"))(
   ret(nil)))(ret(i64->val(or hp0 2))))))))")
@@ -547,8 +556,8 @@
   !=(and wc 7)2)))\"rt_w1d_err_not_str_val\")($x11(!=(and wo 7)0)(call-void\"rt_err_not_num\")(ret(nil)))(
   $x8(olen(sar wo 3)sk(- ws 2)lk(- wl 2)ck(- wc 2)llen($x6 lk 8)clen($x6 ck 8))($x11(or(< olen 0)(> olen
   8160)(< llen 1)(> llen 249)(> clen 255))(call-void\"rt_fatal_str\"(data\"rt_d_hkdf_bad_arg\"))(ret(nil)))(
-  $x8(total(and(+ olen 24)-8)hp0(hp-get)nxt(+ hp0 total))($x16(or(> olen 256)(==(tc-load sandbox)2)(!=(
-  tc-load arena-depth)0)(u< nxt hp0)(u> nxt(hl-get)))\"rt_w1d_hkdf_expand_label_slow\"sec lbl ctx olen)(
+  $x8(total(and(+ olen 24)-8)hp0(hp-get)nxt(+ hp0 total))($x16(or(> olen 256)(==(tc-load sandbox)2)(u< nxt
+  hp0)(u> nxt(hl-get)))\"rt_w1d_hkdf_expand_label_slow\"sec lbl ctx olen)(
   hp-set nxt)(let((op ptr(i64->ptr hp0))(args ptr(alloca 64)))($x3 op 0(or(shl total 8)16)8 olen(- total 8)0
   )($x3 args 0(+ sk 16)8($x6 sk 8)16(+ lk 16)24 llen 32(+ ck 16)40 clen 48(+ hp0 16)56 olen)($x11(<(call
   \"rt_zc_hkdf_sha256_expand_label_raw\"args)0)(call-void\"rt_fatal_str\"(data\"rt_d_hkdf_bad_arg\"))(ret(

@@ -286,7 +286,7 @@
          (set! nrem (- nrem 1)))
        (let ((wbase i64 (ptr->i64 wbuf)) (wi i64 0))
          (while (< wi 256) (store-rel i64 (i64->ptr (+ wbase wi)) 0 0) (set! wi (+ wi 8))))
-       (fence))))
+       (fence rel))))
 
 ;; Builds a 256-byte 0/1 classification LUT (whitespace or S-exp delimiters) in reverse countdown order.
 (def xa-air-rt-w1d-lut256-rev (i vals acc)
