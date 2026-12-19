@@ -8,7 +8,7 @@
 
 # AlienTouch: Cross-Platform Native Mobile UI (`touch`)
 
-> **Start here:** **[Quickstart](TOUCH-QUICKSTART.md)** | **[Mobile FAQ](TOUCH-FAQ.md)** | **[SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md)** | **[AlienTouch Kit Design (`touch_kit`)](ALIEN-TOUCH-KIT-DESIGN.md)** | **[Technical Internals & Binary Protocols](TOUCH-INTERNALS.md)**
+> **Start here:** **[Quickstart](TOUCH-QUICKSTART.md)** | **[Mobile FAQ](TOUCH-FAQ.md)** | **[SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md)** | **[AlienTouch Kit (`touch_kit`)](TOUCH-KIT.md)** | **[Technical Internals & Binary Protocols](TOUCH-INTERNALS.md)**
 
 AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic native widgets across **iOS (`UIKit` + `SwiftUI`)**, **Android (`Views` + `Material 3` + `Compose`)**, and **Web/PWA (`wasm32`)** with **0 B** core Alien compiler overhead ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). Develop with sub-2 ms authenticated live hot reload (`AMDP v1`), then ship as zero-VM native ARM64 AOT objects or standalone ejected Swift 6 / Kotlin Compose source.
 
@@ -102,7 +102,7 @@ The same engine scales from small widget galleries to multi-screen media apps. B
 
 ## AlienTouch Developer API Reference
 
-AlienTouch separates app development into two layers: the lean core engine under `lib/touch/` documented below (zero overhead for minimal apps), and the upcoming strictly opt-in batteries-included UI kit (`lib/touch_kit/`, see [`docs/ALIEN-TOUCH-KIT-DESIGN.md`](ALIEN-TOUCH-KIT-DESIGN.md)). For a step-by-step first-app tutorial, see [`docs/TOUCH-QUICKSTART.md`](TOUCH-QUICKSTART.md).
+AlienTouch separates app development into two layers: the lean core engine under `lib/touch/` documented below (zero overhead for minimal apps), and the opt-in batteries-included UI & app-services kit ([`lib/touch_kit/`](../lib/touch_kit/), see **[AlienTouch Kit (`touch_kit`)](TOUCH-KIT.md)** with live iOS 26.2 & Android 15 screenshots and [`docs/ALIEN-TOUCH-KIT-DESIGN.md`](ALIEN-TOUCH-KIT-DESIGN.md)). For a step-by-step first-app tutorial, see [`docs/TOUCH-QUICKSTART.md`](TOUCH-QUICKSTART.md).
 
 ### App Structure & Pure Event Loop
 
@@ -243,7 +243,7 @@ build/alien-run --lib-dir lib examples/touch/emit_wasm.aln \
   examples/touch/widget_gallery.aln /tmp/widget_gallery.wasm
 ```
 
-- **Related Guides:** [AlienTouch Quickstart](TOUCH-QUICKSTART.md) | [Mobile FAQ](TOUCH-FAQ.md) | [SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md) | [Direct ARM64 AOT](TOUCH-WAVE3.md) | [AlienTouch Kit Design (`lib/touch_kit/`)](ALIEN-TOUCH-KIT-DESIGN.md)
+- **Related Guides:** [AlienTouch Quickstart](TOUCH-QUICKSTART.md) | [Mobile FAQ](TOUCH-FAQ.md) | [SwiftUI & Compose Native Codegen](TOUCH-NATIVE-CODEGEN.md) | [Direct ARM64 AOT](TOUCH-WAVE3.md) | [AlienTouch Kit (`touch_kit`)](TOUCH-KIT.md) | [Kit Design Spec](ALIEN-TOUCH-KIT-DESIGN.md)
 
 ---
 
