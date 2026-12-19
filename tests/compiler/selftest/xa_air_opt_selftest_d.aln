@@ -2177,11 +2177,57 @@
                       (not (xa-air-r2bs-dom-o1-p 0 4 tt)))))
     (and ok-ci ok-eb0 ok-fm ok-dom)))
 
-;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, and `r2bs` entry-block/pinned-op/fold-m/O(1)-dom guards.
+;; Verify cell-promotion entry-header canonicalization (`h = 0`, `lp[4] == 'entry`, Mode RMW & Mode RO),
+;; constant-bound overlapping-lap negative-offset pruning, and folded-jump `lv-avx2`/`lv-avx512` attr stripping.
+(def- xa-air-opt-cg-vec-alias-ok-p () -> bool
+  (let* ((s-cp (cat "(air-module cg_cp_entry\n"
+                    "  (func entry_rmw ((acc val ((kind f64-vec))) (out val ((kind f64-vec))) (x val ((kind f64-vec))) (i i64) (n i64)) -> (val)\n"
+                    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                    "    (block entry ((acc val ((kind f64-vec))) (out val ((kind f64-vec))) (x val ((kind f64-vec))) (i i64) (n i64))\n"
+                    "      (attrs lv-bce-fh loop-header) (= (c b1) (l.lt i n)) (br c body done))\n"
+                    "    (block body () (= (v f64) (l.loadx (type f64) x i (i 8) (i 11))) (= (a0 f64) (l.load (type f64) acc (i 11)))\n"
+                    "      (= (a1 f64) (l.fadd a0 v)) (l.store (type f64) acc (i 11) a1) (= (o1 f64) (l.fadd v v))\n"
+                    "      (l.storex (type f64) out i (i 8) (i 11) o1) (= (i2 i64) (l.add i (i 1))) (jump entry acc out x i2 n))\n"
+                    "    (block done () (ret acc)))\n"
+                    "  (func entry_ro ((out val ((kind f64-vec))) (x val ((kind f64-vec))) (cf val ((kind f64-vec))) (i i64) (n i64)) -> (val)\n"
+                    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                    "    (block entry ((out val ((kind f64-vec))) (x val ((kind f64-vec))) (cf val ((kind f64-vec))) (i i64) (n i64))\n"
+                    "      (attrs lv-bce-fh loop-header) (= (c b1) (l.lt i n)) (br c body done))\n"
+                    "    (block body () (= (v f64) (l.loadx (type f64) x i (i 8) (i 11))) (= (k f64) (l.load (type f64) cf (i 11)))\n"
+                    "      (= (o1 f64) (l.fadd v k)) (l.storex (type f64) out i (i 8) (i 11) o1) (= (i2 i64) (l.add i (i 1))) (jump entry out x cf i2 n))\n"
+                    "    (block done () (ret out))))\n"))
+         (p-cp (xa-air-parse-str s-cp))
+         (m-cp0 (if (xa-air-err-p p-cp) nil (cdr p-cp)))
+         (m-cp1 (if (null m-cp0) nil (xa-air-opt-loop-mod m-cp0)))
+         (f-rmw (if (null m-cp1) nil (xa-air-opt-st-find-fn m-cp1 "entry_rmw")))
+         (f-ro (if (null m-cp1) nil (xa-air-opt-st-find-fn m-cp1 "entry_ro")))
+         (ok-cp (and (not (null m-cp1)) (not (null (car (xa-air-verify-mod m-cp1))))
+                     (not (null f-rmw)) (not (null f-ro))
+                     (xa-air-opt-loop-attr-any-p (xa-air-fn-blocks f-rmw) 0 (vec-len (xa-air-fn-blocks f-rmw)) "lv-cp-fh")
+                     (xa-air-opt-loop-attr-any-p (xa-air-fn-blocks f-rmw) 0 (vec-len (xa-air-fn-blocks f-rmw)) "lv-wfh")
+                     (xa-air-opt-loop-attr-any-p (xa-air-fn-blocks f-ro) 0 (vec-len (xa-air-fn-blocks f-ro)) "lv-cp-fh")))
+         (s-js (cat "(air-module cg_jump_sel\n"
+                    "  (func f ((x i64) (c b1)) -> (i64) (attrs loop-opt)\n"
+                    "    (block entry ((x i64) (c b1)) (br c a1 a2))\n"
+                    "    (block a1 () (= (y1 i64) (l.add x (i 1))) (jump (s5 y1)))\n"
+                    "    (block a2 () (= (y2 i64) (l.add x (i 2))) (jump (s5 y2)))\n"
+                    "    (block s5 ((y i64)) (attrs lv-avx512) (= (z i64) (l.add y (i 3))) (jump (s2 z)))\n"
+                    "    (block s2 ((w i64)) (attrs lv-avx2) (jump (done w)))\n"
+                    "    (block done ((r i64)) (ret r))))\n"))
+         (p-js (xa-air-parse-str s-js))
+         (f-js0 (if (xa-air-err-p p-js) nil (car (xa-air-mod-funcs (cdr p-js)))))
+         (f-js1 (if (null f-js0) nil (xa-air-opt-lv-avx2-strip-fn f-js0)))
+         (vr-js (if (null f-js1) nil (xa-air-verify-mod (xa-air-mk-mod "cg_jump_sel" nil (list f-js1) nil))))
+         (ok-js (and (not (null f-js1)) (not (null vr-js)) (not (null (car vr-js)))
+                     (not (xa-air-opt-lv-avx512-p f-js1)) (not (xa-air-opt-lv-avx2-p f-js1)))))
+    (and ok-cp ok-js)))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, and `vec-alias` entry-header / folded-select guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
     (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
-          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards"))
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-vec-alias-ok-p) "vec-alias-entry0-cp-and-jump-sel-strip"))
     nil))
 
 ;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.
