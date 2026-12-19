@@ -58,7 +58,7 @@ choose_ports(Now) ->
 run_server(ServerPort, ClientPort) ->
     node_listen(1, ServerPort),
     receive
-        {tcpreq, N, Vals} when (is_number(N) andalso (not is_float(N)) andalso (is_tuple(Vals) andalso element(1, Vals) =:= al_vec)) -> node_connect(2, "127.0.0.1", ClientPort),
+        {tcpreq, N, Vals} when (is_number(N) andalso (not (is_float(N) orelse (is_tuple(N) andalso tuple_size(N) =:= 2 andalso element(1, N) =:= '$al_nf' andalso (element(2, N) =:= pos_inf orelse element(2, N) =:= neg_inf orelse element(2, N) =:= nan)))) andalso (is_tuple(Vals) andalso element(1, Vals) =:= al_vec)) -> node_connect(2, "127.0.0.1", ClientPort),
         Peer = make_pid(2, 1),
         (Peer ! build_tcp_reply(N, Vals)),
         true;
@@ -179,6 +179,9 @@ al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
 
+al_str({'$al_nf', pos_inf}) -> "inf";
+al_str({'$al_nf', neg_inf}) -> "-inf";
+al_str({'$al_nf', nan}) -> "nan";
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);

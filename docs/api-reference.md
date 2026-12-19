@@ -21,7 +21,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
-  - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
+  - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`32`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-32)
   - [Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)](#zero-copy-ffi-simd-linear-algebra-ffi-2)
   - [Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)](#foreign-memory-64-bit--pointer-loadsstores-ffi-6)
   - [Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)](#per-thread-gc-rooted-ffi-library-handles-ffi-8)
@@ -792,19 +792,19 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Cap:** `pure`
   - **Description:** Sum of all elements in `v`.
 
-### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)
+### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`32`)
 
-**Scalar `f64` (`12`)**:
+**Scalar `f64` (`20`)**:
 
-- **[`f64`](../src/xa_air_rt_w1_num.aln#L997):**
+- **[`f64`](../src/xa_air_rt_w1_num.aln#L998):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1216)).
-- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L985):**
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1217)).
+- **[`f64->int`](../src/xa_air_rt_w1_num.aln#L986):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1114):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1115):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
   - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L883)).
@@ -844,6 +844,10 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Signature:** `(f64-trunc x)`
   - **Cap:** `pure`
   - **Description:** IEEE-754 round toward zero (CPUID-gated SSE4.1 `roundsd` imm `0x0B` with bit-exact SSE2 fallback on x86-64, overridable via `ALIEN_NO_SSE41=1`; `frintz` on AArch64; `f64.trunc` on Wasm32). Preserves `-0.0`, infinities, and integer values; quiets signaling NaNs per IEEE-754.
+- **[`f32-round`](../src/xa_air_rt_w1_num.aln#L985):**
+  - **Signature:** `(f32-round x)`
+  - **Cap:** `pure`
+  - **Description:** Exact IEEE-754 binary32 scalar rounding (`l.cvt.f32.f64` followed by `l.cvt.f64.f32`: x86-64 `cvtsd2ss` + `cvtss2sd`, AArch64 `fcvt s, d` + `fcvt d, s`, Wasm32 `f32.demote_f64` + `f64.promote_f32`), staying unboxed with zero heap allocation when feeding unboxed `f64` arithmetic or `f64-vec`/`f32-vec` lanes and returning a boxed `f64` otherwise. Preserves `-0.0`, `+0.0`, subnormals, round-to-nearest-even ties, overflow to `+/-inf`, and NaNs; accepts `f64` and integers dynamically like `f64-trunc`.
 
 Explicit fused arithmetic and half-precision conversions are pure (`--caps none`) and can be used as first-class functions:
 
@@ -1029,19 +1033,19 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 - **Errors:** `f64->bits` and `f64->f32-bits` raise `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`; `f32-bits->f64` raises `Expected integer` on non-integers.
 - **Inline codegen & proof status:** `-O1`/`-O2` lower all four inline on their unboxed/fixnum fast paths (x86-64 `movq`/`cvtsd2ss`/`cvtss2sd`, AArch64 `fmov`/`fcvt`, Wasm32 `f32.demote_f64`/`f64.promote_f32`/`i32.reinterpret_f32`/`f32.reinterpret_i32`), calling runtime for first-class closure uses, BigInt boxing on `f64->bits`, BigInt inputs on direct `f32-bits->f64` (`rt_w1d_val_to_low_u64`), and runtime type-error slow paths on direct `f64->f32-bits`, `f64->bits`, and `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject all four.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1411):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1412):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1418):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1419):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
-- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1424):**
+- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1425):**
   - **Signature:** `(f64->f32-bits x)`
   - **Cap:** `pure`
   - **Description:** Round `f64` `x` to IEEE-754 `f32` (round-to-nearest-even) and return its unsigned 32-bit pattern in `[0, 4294967295]` as an `i64` fixnum.
-- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1431):**
+- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1432):**
   - **Signature:** `(f32-bits->f64 bits)`
   - **Cap:** `pure`
   - **Description:** Reinterpret the low 32 bits of exact integer `bits` as an IEEE-754 `f32` and widen to `f64`.

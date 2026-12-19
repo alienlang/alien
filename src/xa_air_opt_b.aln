@@ -93,7 +93,9 @@
             ((eq tag 'sw-arm) (let ((bref (car (cdr (cdr op))))) (if (and (pairp bref) (eq (car bref) 'blk-ref))
                  (let ((args (car (cdr (cdr bref)))))
                    (xa-air-opt-dce-live-ops (if (null rem) args (xa-rev-prepend args rem)) live))
-                 (xa-air-opt-dce-live-ops rem live)))) (t (xa-air-opt-dce-live-ops rem live))))))))
+                 (xa-air-opt-dce-live-ops rem live))))
+            ((eq tag 'imm-fact) (xa-air-opt-dce-live-ops (xa-air-opt-fact-peers-wl (cadr op) rem) live))
+            (t (xa-air-opt-dce-live-ops rem live))))))))
 ;; Sweep one block backwards, retaining a unique mark set across both instructions and block boundaries.
 ;; In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 (def- xa-air-opt-dce-live-sweep ((blocks vec) todo (live !map) edits (b i64) insts (i i64) acc changed dst-tail)
