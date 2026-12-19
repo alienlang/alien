@@ -3446,7 +3446,7 @@ typedef struct {
     bool skip_lm;
     RtLvBar bar;
     _Alignas(64) _Atomic int64_t dyn_qkv, dyn_o, dyn_mlp, dyn_down, dyn_lm;
-    _Alignas(64) _Atomic bool q_bad;
+    _Alignas(64) _Atomic bool q_bad, q_bad_attn, q_bad_norm2, q_bad_mlp;
 } RtLsDraftCtx;
 
 /* Quantized M=1 projection slice helper for CPU_LLAMA_SPEC_RUN draft worker (q4_g32 / ggml_q8_0 / ggml_q4_0). */
@@ -3520,13 +3520,17 @@ static inline bool rt_ls_q4g32_quant_a_vnni(const float *a, int64_t k,
         /* Reject subnormal/tiny amax before dividing so 127.0f / amax cannot raise FE_OVERFLOW. */
         if (__builtin_expect(amax < 1e-36f, 0))
             return false;
-        float inv = 127.0f / amax;
-        da[g] = amax * (1.0f / 127.0f);
+        const __m128 v127 = _mm_set_ss(127.0f), vamax = _mm_set_ss(amax);
+        float inv = _mm_cvtss_f32(_mm_div_round_ss(v127, vamax, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        da[g] = _mm_cvtss_f32(_mm_mul_round_ss(vamax, _mm_set_ss(0x1.020408p-7f),
+                                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         __m512 vinv = _mm512_set1_ps(inv);
         __m512 ae = _mm512_permutex2var_ps(a0, pe, a1);
         __m512 ao = _mm512_permutex2var_ps(a0, po, a1);
-        __m512i qe = _mm512_cvt_roundps_epi32(_mm512_mul_ps(ae, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m512i qo = _mm512_cvt_roundps_epi32(_mm512_mul_ps(ao, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 se = _mm512_mul_round_ps(ae, vinv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 so = _mm512_mul_round_ps(ao, vinv, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512i qe = _mm512_cvt_roundps_epi32(se, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512i qo = _mm512_cvt_roundps_epi32(so, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
         qe = _mm512_min_epi32(_mm512_max_epi32(qe, vneg127), vpos127);
         qo = _mm512_min_epi32(_mm512_max_epi32(qo, vneg127), vpos127);
         gsum8[g] = 8 * _mm512_reduce_add_epi32(_mm512_add_epi32(qe, qo));
@@ -4357,6 +4361,9 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
     if (tid == 0) {
         c->bad = false;
         atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_attn, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_norm2, false, memory_order_relaxed);
+        atomic_store_explicit(&c->q_bad_mlp, false, memory_order_relaxed);
         atomic_store_explicit(&c->dyn_qkv, 0, memory_order_relaxed);
     }
     rt_lv_bar_wait(bar, nt, gen);
@@ -4423,7 +4430,6 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 memcpy(c->v + ds->kw + c0, tmp + 32, (size_t)nc * sizeof(float));
             }
         }
-        if (tid == 0) atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
         rt_lv_bar_wait(bar, nt, gen);
 
         bool inline_aq = ((gqa_ratio * hd) % RT_QD_QK) == 0;
@@ -4463,7 +4469,7 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                         if (!rt_qd_quant_block(c->att + r * d + (b0 + bi) * RT_QD_QK, bias,
                                                c->qa_d + r * d + (b0 + bi) * RT_QD_QK,
                                                &c->da_d[r * nb_d + b0 + bi], &c->corr_d[r * nb_d + b0 + bi], c->tier))
-                            atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                            atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
                 }
             }
         }
@@ -4471,7 +4477,7 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
         const int64_t m_tail = 2 - r_start;
         rt_lv_bar_wait(bar, nt, gen);
         if (inline_aq) {
-            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+            if (atomic_load_explicit(&c->q_bad_attn, memory_order_relaxed)) {
                 if (tid == 0) c->bad = true;
                 rt_lv_bar_wait(bar, nt, gen);
                 return;
@@ -4479,9 +4485,9 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
         } else {
             for (int r = r_start + tid; r < 2; r += nt)
                 if (!rt_qd_quant_row(c->att + r * d, nb_d, bias, c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-                    atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                    atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
             rt_lv_bar_wait(bar, nt, gen);
-            if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+            if (atomic_load_explicit(&c->q_bad_attn, memory_order_relaxed)) {
                 if (tid == 0) c->bad = true;
                 rt_lv_bar_wait(bar, nt, gen);
                 return;
@@ -4514,15 +4520,14 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
                 }
             }
         }
-        if (tid == 0) atomic_store_explicit(&c->q_bad, false, memory_order_relaxed);
         rt_lv_bar_wait(bar, nt, gen);
 
         for (int r = r_start + tid; r < 2; r += nt)
             if (!rt_ls_rmsnorm_prep(ds->mode, c->r + r * d, L->norm2_w, c->h + r * d, d, ds->invd, ds->eps,
                                     c->qa_d + r * d, c->da_d + r * nb_d, c->corr_d + r * nb_d, c->tier))
-                atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                atomic_store_explicit(&c->q_bad_norm2, true, memory_order_relaxed);
         rt_lv_bar_wait(bar, nt, gen);
-        if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+        if (atomic_load_explicit(&c->q_bad_norm2, memory_order_relaxed)) {
             if (tid == 0) c->bad = true;
             rt_lv_bar_wait(bar, nt, gen);
             return;
@@ -4546,7 +4551,7 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
 #endif
                         for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
                         if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
-                            atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                            atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
                     }
                 }
             }
@@ -4566,12 +4571,12 @@ static void rt_ls_draft_body_m2(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen,
 #endif
                     for (; j < nc; ++j) tmp[j] = rt_silu_f32(gbuf[ri * 32 + j]) * ubuf[ri * 32 + j];
                     if (!rt_qd_quant_block(tmp, bias, c->qa_ff + r * ff + c0, &c->da_ff[r * nb_ff + u], &c->corr_ff[r * nb_ff + u], c->tier))
-                        atomic_store_explicit(&c->q_bad, true, memory_order_relaxed);
+                        atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
                 }
             }
         }
         rt_lv_bar_wait(bar, nt, gen);
-        if (atomic_load_explicit(&c->q_bad, memory_order_relaxed)) {
+        if (atomic_load_explicit(&c->q_bad_mlp, memory_order_relaxed)) {
             if (tid == 0) c->bad = true;
             rt_lv_bar_wait(bar, nt, gen);
             return;
