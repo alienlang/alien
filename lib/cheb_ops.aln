@@ -2,10 +2,18 @@
 (module cheb_ops
   (import result :as res)
   (import cheb :as ch)
-  (import fft :as fft)
-  (import fft_plan :as fp)
   (import ml.math_pure :as mp)
   (export cheb-roots cheb-min cheb-max Boundary Dirichlet Neumann Robin cheb-diff-matrices cheb-bvp-solve)
+
+  ;; Local prefix copy and finiteness helpers avoiding transitive fft_plan/fft_core imports.
+  (def- copy-f64-pfx ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst (copy-f64-pfx src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+  ;; Checks whether all lanes of v[i..n) are finite IEEE-754 doubles.
+  (def- vec-fin-loop? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fin-m (f64-vec-ref v i)) (vec-fin-loop? v (fx+ i 1) n))))
+  ;; Fast full-vector finiteness test via SIMD sum fallback.
+  (def- all-finite-v? ((v f64-vec)) -> bool
+    (let ((n (len v))) (if (fx<= n 8) (vec-fin-loop? v 0 n) (or (fin-m (f64-vec-sum v)) (vec-fin-loop? v 0 n)))))
 
   ;; Body-only inline scalar macros to eliminate cross-module boxing and call overhead in hot loops.
   (defmacro fabs-m (x) `(let ((oa-x ,x)) (if (f64< oa-x 0.0) (f64- 0.0 oa-x) oa-x)))
@@ -345,7 +353,7 @@
     (let* ((nc (noise c)) (tol (fmax-m nc floor))
            (trim (fmax-m (f64* 2.0 nc) (f64* 0.25 floor)))
            (n (degree c (fx- (len c) 1) trim))
-           (v (if (fx= (fx+ n 1) (len c)) c (fp/copy-f64-range c 0 (fx+ n 1)))))
+           (v (if (fx= (fx+ n 1) (len c)) c (copy-f64-pfx c (f64-vec-make (fx+ n 1) 0.0) 0 (fx+ n 1)))))
       (leaf-isolate v n tol (colleague-seeds v n))))
 
   ;; Samples the original in a small physical bracket instead of building a full-degree interpolant there.
@@ -630,8 +638,8 @@
                (depth (depth-for-width (f64- thi tlo) 0)))
           (certify s (make-bracket tlo thi xhi xlo ev0 ev1) (scancfg-limits cfg) depth out)))))
 
-  ;; Collects finalized roots from res[0..bcnt), falling back to resolve-missed-fast for any NaN slot.
-  (def- batch-collect ((cfg ScanCfg) (xs f64-vec) (meta f64-vec) (resv f64-vec) (m i64) (bcnt i64)
+  ;; Collects finalized roots from res[0..bcnt), falling back to resolve-missed-fast for any NaN slot (borrows xs/meta).
+  (def- batch-collect ((cfg ScanCfg) (xs &f64-vec) (meta &f64-vec) (resv f64-vec) (m i64) (bcnt i64)
                        (out (list Hit))) -> (res/Result (list Hit) str)
     (if (fx>= m bcnt) (res/Ok out)
       (let ((rv (f64-vec-ref resv m)))
@@ -645,7 +653,7 @@
               ((res/Ok o1) (batch-collect cfg xs meta resv (fx+ m 1) bcnt o1))))))))
 
   ;; Finalizes Pass-2 roots via verified fixed-slope Newton or certified secant remainder; leaves NaN for fallback.
-  (def- batch-step2 ((cfg ScanCfg) (xs f64-vec) (v0s f64-vec) (meta f64-vec) (p2x f64-vec) (v1s f64-vec)
+  (def- batch-step2 ((cfg ScanCfg) (xs &f64-vec) (v0s f64-vec) (meta &f64-vec) (p2x f64-vec) (v1s f64-vec)
                      (p2idx i64-vec) (resv !f64-vec) (q i64) (n2 i64) (bcnt i64) (m2 f64) (out (list Hit)))
       -> (res/Result (list Hit) str)
     (if (fx>= q n2) (batch-collect cfg xs meta resv 0 bcnt out)
@@ -676,8 +684,8 @@
                          x2 (f64/ 0.0 0.0)))))))
         (batch-step2 cfg xs v0s meta p2x v1s p2idx (f64-vec-set resv m r) (fx+ q 1) n2 bcnt m2 out))))
 
-  ;; Evaluates queued Pass-2 coordinates in one 4-way pipelined batch and hands immutable p2x to batch-step2.
-  (def- batch-run-p2 ((cfg ScanCfg) (xs f64-vec) (v0s f64-vec) (meta f64-vec) (p2x f64-vec)
+  ;; Evaluates queued Pass-2 coordinates in one 8-wide %zmm batch and hands immutable p2x to batch-step2.
+  (def- batch-run-p2 ((cfg ScanCfg) (xs &f64-vec) (v0s f64-vec) (meta &f64-vec) (p2x f64-vec)
                       (p2idx i64-vec) (resv !f64-vec) (n2 i64) (bcnt i64) (out (list Hit)))
       -> (res/Result (list Hit) str)
     (let ((s (scancfg-s cfg)))
@@ -686,7 +694,7 @@
         ((res/Ok v1s) (batch-step2 cfg xs v0s meta p2x v1s p2idx resv 0 n2 bcnt (rootdata-curvature s) out)))))
 
   ;; Processes Pass-1 evaluations, recording 1-pass converged roots and queuing remaining x1 points for batched Pass 2.
-  (def- batch-step1 ((cfg ScanCfg) (xs f64-vec) (v0s f64-vec) (meta f64-vec) (resv !f64-vec)
+  (def- batch-step1 ((cfg ScanCfg) (xs &f64-vec) (v0s f64-vec) (meta &f64-vec) (resv !f64-vec)
                      (p2x !f64-vec) (p2idx !i64-vec) (m i64) (n2 i64) (bcnt i64) (out (list Hit)))
       -> (res/Result (list Hit) str)
     (if (fx>= m bcnt)
@@ -717,8 +725,8 @@
           (t
            (batch-step1 cfg xs v0s meta (f64-vec-set resv m (f64/ 0.0 0.0)) p2x p2idx (fx+ m 1) n2 bcnt out))))))
 
-  ;; Polishes bcnt certified monotonic roots in two 4-way pipelined Clenshaw/Reinsch passes.
-  (def- flush-batch ((cfg ScanCfg) (xs f64-vec) (meta f64-vec) (bcnt i64) (out (list Hit)))
+  ;; Polishes bcnt certified monotonic roots in two 8-wide %zmm Clenshaw/Reinsch passes (borrows xs/meta -> 0 re-alloc!).
+  (def- flush-batch ((cfg ScanCfg) (xs &f64-vec) (meta &f64-vec) (bcnt i64) (out (list Hit)))
       -> (res/Result (list Hit) str)
     (if (fx<= bcnt 0) (res/Ok out)
       (let ((s (scancfg-s cfg)))
@@ -868,33 +876,24 @@
                                  (eq (f64< f0 0.0) (f64< b2 0.0))
                                  (f64> (fmin-m (fmin-m af0 af1) (fmin-m (fabs-m b1) (fabs-m b2))) (scancfg-excl-h3 cfg))))))))
           (if excl-ok
-            (match (flush-batch cfg xs meta bcnt out)
+            (match (flush-pending-run cfg pend j out)
               ((res/Err e) (res/Err e))
-              ((res/Ok o1)
-               (match (flush-pending-run cfg pend j o1)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 0) (f64-vec-make 64 0.0) (f64-vec-make 578 0.0) o2 f1 d1)))))
+              ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 bcnt) xs meta o2 f1 d1)))
             (let ((mono-ok (and (eq (f64< d0 0.0) (f64< d1 0.0))
                                 (f64> (fmin-m (fabs-m d0) (fabs-m d1)) (scancfg-mono-lin cfg))
                                 (f64> af0 (scancfg-ferr cfg)) (f64> af1 (scancfg-ferr cfg)))))
               (cond
                 ((and mono-ok same-f)
                  (if (fx>= pend 0)
-                   (match (flush-batch cfg xs meta bcnt out)
+                   (match (flush-pending-run cfg pend j out)
                      ((res/Err e) (res/Err e))
-                     ((res/Ok o1)
-                      (match (flush-pending-run cfg pend j o1)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 0) (f64-vec-make 64 0.0) (f64-vec-make 578 0.0) o2 f1 d1)))))
+                     ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 bcnt) xs meta o2 f1 d1)))
                    (scan-fft-grid cfg j1 pb xs meta out f1 d1)))
                 (mono-ok
                  (if (fx>= pend 0)
-                   (match (flush-batch cfg xs meta bcnt out)
+                   (match (flush-pending-run cfg pend j out)
                      ((res/Err e) (res/Err e))
-                     ((res/Ok o1)
-                      (match (flush-pending-run cfg pend j o1)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok o2) (scan-fft-grid cfg j (pack-pb -1 0) (f64-vec-make 64 0.0) (f64-vec-make 578 0.0) o2 f0 d0)))))
+                     ((res/Ok o2) (scan-fft-grid cfg j (pack-pb -1 bcnt) xs meta o2 f0 d0)))
                    (let* ((w (scancfg-w cfg))
                           ((m1 !f64-vec) (prep-mono-root meta ri w j bcnt (scancfg-h cfg) (f64* 4.0 (scancfg-ferr cfg)) f0 d0 f1 d1))
                           (x0 (f64-vec-ref m1 576)))
@@ -904,13 +903,10 @@
                            (scan-fft-grid cfg j1 (pack-pb -1 nb) xs1 m1 out f1 d1)
                            (match (flush-batch cfg xs1 m1 nb out)
                              ((res/Err e) (res/Err e))
-                             ((res/Ok o1) (scan-fft-grid cfg j1 (pack-pb -1 0) (f64-vec-make 64 0.0) (f64-vec-make 578 0.0) o1 f1 d1)))))
-                       (match (flush-batch cfg xs m1 bcnt out)
+                             ((res/Ok o1) (scan-fft-grid cfg j1 (pack-pb -1 0) xs1 m1 o1 f1 d1)))))
+                       (match (resolve-missed-fast cfg j x0 (f64-vec-ref w (fxshl j1 1)) (f64-vec-ref w (fxshl j 1)) out)
                          ((res/Err e) (res/Err e))
-                         ((res/Ok o1)
-                          (match (resolve-missed-fast cfg j x0 (f64-vec-ref w (fxshl j1 1)) (f64-vec-ref w (fxshl j 1)) o1)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 0) (f64-vec-make 64 0.0) (f64-vec-make 578 0.0) o2 f1 d1)))))))))
+                         ((res/Ok o2) (scan-fft-grid cfg j1 (pack-pb -1 bcnt) xs m1 o2 f1 d1)))))))
                 (t
                  (scan-fft-grid cfg j1 (pack-pb (if (fx>= pend 0) pend j) bcnt) xs meta out f1 d1)))))))))
 
@@ -932,7 +928,7 @@
         ((fx<= nc 49) (res/Ok (finish-canonical (solve-leaf c 0.0) s l r)))
         ((fx> deg 2048) (fallback-roots s empty empty 0 0.0 limits l r))
         (t
-         (let* ((k0 (fp/next-pow2 (fx+ deg (fxshl deg 1))))
+         (let* ((k0 (ch/cheb-next-pow2 (fx+ deg (fxshl deg 1))))
                 (k (cond ((fx< k0 256) 256) ((fx> k0 4096) 4096) (t k0))))
            (match (ch/cheb-rfft-angular c deg k)
              ((res/Err _) (fallback-roots s empty empty 0 0.0 limits l r))
@@ -1000,14 +996,14 @@
         ((res/Err e) (res/Err e))
         ((res/Ok rs) (res/Ok (physical rs (ch/chebfun-a p) (ch/chebfun-b p) nil))))))
 
-  ;; Finds discrete real roots inside an arena by angular FFT certification, colleague QR and Newton polishing.
+  ;; Finds discrete real roots by angular FFT certification, colleague QR and Newton polishing.
   (def cheb-roots ((p ch/ChebFun) (limits ch/ChebLimits)) -> (res/Result (list f64) str)
     (let* ((c (ch/chebfun-coeffs p)) (nc (len c)) (budget (ch/cheblimits-max-degree limits)))
       (if (not (and (fixnump budget) (ch/cheb-limits-valid-p limits) (ch/cheb-valid-p p) (fx<= nc 4097) (fx<= (fx- nc 1) budget)))
         (res/Err "cheb: invalid series or root degree budget")
         (let ((s (coeff-max c 0 nc 0.0)))
           (if (f64= s 0.0) (res/Err "cheb: zero series has no discrete root set")
-            (with-arena (roots-scaled c s p limits)))))))
+            (roots-scaled c s p limits))))))
 
   ;; Chooses the best of both endpoints and all stationary points in ascending coordinate order.
   (def- extreme-at ((p ch/ChebFun) (xs (list f64)) (x f64) (y f64) (want-max bool)) -> (res/Result (pair f64 f64) str)
@@ -1092,7 +1088,7 @@
                 (ba-idx (fx+ (fx* ba-r ,stride) ba-off)))
            (f64-vec-set ba-b ba-idx (f64+ (f64-vec-ref ba-b ba-idx) ba-v))))))
 
-  ;; Samples interior Lobatto nodes (1..n-1) once in symmetric pairs (strictly self-tail, O(1) stack).
+  ;; Samples interior Lobatto nodes (1..n-1) once in symmetric pairs with exact mp/cos (zero recurrence drift).
   (def- sample-bvp-raw ((p Bvp) (n i64) (i i64) (vy !f64-vec) (ra !f64-vec) (rb !f64-vec)
                         (rc !f64-vec) (rf !f64-vec)) -> (res/Result BvpSamples str)
     (let ((j (fx- n i)))
@@ -1394,8 +1390,8 @@
           (and (fle-m (fabs-m (f64- (f64-vec-ref raw i) pred)) tol)
                (ot-deg2-ok? raw vy c0 c1 c2 tol (fx+ i 1) n)))))
 
-  ;; Packs the even extension of (v0, raw[1..n-1], vn) scaled by 1/s for DCT-I.
-  (def- ot-even-pack-raw ((raw f64-vec) (v0 f64) (vn f64) (buf !f64-vec) (n i64) (i i64) (end i64) (s f64)) -> f64-vec
+  ;; Packs the even extension of (v0, raw[1..n-1], vn) scaled by 1/s for in-place DCT-I.
+  (def- ot-even-pack-raw ((raw f64-vec) (v0 f64) (vn f64) (buf !f64-vec) (n i64) (i i64) (end i64) (s f64)) -> !f64-vec
     (if (fx>= i end) buf
       (let* ((val (cond ((fx= i 0) v0) ((fx= i n) vn) (t (f64-vec-ref raw i))))
              (x (f64/ val s))
@@ -1404,37 +1400,38 @@
           (ot-even-pack-raw raw v0 vn b1 n (fx+ i 1) end s)
           (ot-even-pack-raw raw v0 vn (f64-vec-set b1 (fx- (fx+ n n) i) x) n (fx+ i 1) end s)))))
 
-  ;; Packs stride-3 sub-sequence x_{3r} of the even length-2n signal scaled by 1/s for exact radix-3 DCT-I.
-  (def- ot-r3-pack0 ((raw f64-vec) (v0 f64) (vn f64) (out !f64-vec) (n i64) (r i64) (mm i64) (s f64)) -> f64-vec
+  ;; Packs stride-3 sub-sequence x_{3r} of the even length-2n signal scaled by 1/s for exact in-place radix-3 DCT-I.
+  (def- ot-r3-pack0 ((raw f64-vec) (v0 f64) (vn f64) (out !f64-vec) (n i64) (r i64) (mm i64) (s f64)) -> !f64-vec
     (if (fx>= r mm) out
       (let* ((j (fx* 3 r)) (u (if (fx<= j n) j (fx- (fx+ n n) j)))
              (val (cond ((fx= u 0) v0) ((fx= u n) vn) (t (f64-vec-ref raw u)))))
         (ot-r3-pack0 raw v0 vn (f64-vec-set out r (f64/ val s)) n (fx+ r 1) mm s))))
 
-  ;; Packs stride-3 sub-sequence x_{3r+1} of the even length-2n signal scaled by 1/s for exact radix-3 DCT-I.
-  (def- ot-r3-pack1 ((raw f64-vec) (vn f64) (out !f64-vec) (n i64) (r i64) (mm i64) (s f64)) -> f64-vec
+  ;; Packs stride-3 sub-sequence x_{3r+1} of the even length-2n signal scaled by 1/s for exact in-place radix-3 DCT-I.
+  (def- ot-r3-pack1 ((raw f64-vec) (vn f64) (out !f64-vec) (n i64) (r i64) (mm i64) (s f64)) -> !f64-vec
     (if (fx>= r mm) out
       (let* ((j (fx+ (fx* 3 r) 1)) (u (if (fx<= j n) j (fx- (fx+ n n) j)))
              (val (if (fx= u n) vn (f64-vec-ref raw u))))
         (ot-r3-pack1 raw vn (f64-vec-set out r (f64/ val s)) n (fx+ r 1) mm s))))
 
-  ;; Combines two power-of-2 length-2m real FFTs into exact length-(n+1) DCT-I coefficients for n = 3m.
-  (def- ot-r3-combine ((re0 f64-vec) (re1 f64-vec) (im1 f64-vec) (out !f64-vec) (n i64) (m i64) (mm i64)
+  ;; Combines two in-place interleaved real FFT outputs s0[2r], s1[2r..2r+1] into exact length-(n+1) DCT-I for n = 3m.
+  (def- ot-r3-combine ((s0 f64-vec) (s1 f64-vec) (out !f64-vec) (n i64) (m i64) (mm i64)
                        (k i64) (end i64) (nf f64) (s f64) (theta f64) (ck f64) (sk f64) (cd f64) (sd f64)) -> f64-vec
     (if (fx>= k end) out
       (let* ((ref (and (fx> k 0) (fx= (fxand k 15) 0)))
              (c0 (if ref (mp/cos (f64* theta (f64 k))) ck))
-             (s0 (if ref (mp/sin (f64* theta (f64 k))) sk))
+             (s0t (if ref (mp/sin (f64* theta (f64 k))) sk))
              (r (fxand k (fx- mm 1)))
              (rc (fx- mm r))
-             (s0r (f64-vec-ref re0 (if (fx<= r m) r rc)))
-             (s1r (f64-vec-ref re1 (if (fx<= r m) r rc)))
-             (s1i (if (fx<= r m) (f64-vec-ref im1 r) (f64- 0.0 (f64-vec-ref im1 rc))))
-             (xk (f64+ s0r (f64* 2.0 (f64+ (f64* c0 s1r) (f64* s0 s1i)))))
+             (idx (fxshl (if (fx<= r m) r rc) 1))
+             (s0r (f64-vec-ref s0 idx))
+             (s1r (f64-vec-ref s1 idx))
+             (s1i (if (fx<= r m) (f64-vec-ref s1 (fx+ idx 1)) (f64- 0.0 (f64-vec-ref s1 (fx+ idx 1)))))
+             (xk (f64+ s0r (f64* 2.0 (f64+ (f64* c0 s1r) (f64* s0t s1i)))))
              (w (if (or (fx= k 0) (fx= k n)) 0.5 1.0))
-             (ck2 (f64- (f64* c0 cd) (f64* s0 sd)))
-             (sk2 (f64+ (f64* s0 cd) (f64* c0 sd))))
-        (ot-r3-combine re0 re1 im1 (f64-vec-set out k (f64* (f64/ (f64* w xk) nf) s))
+             (ck2 (f64- (f64* c0 cd) (f64* s0t sd)))
+             (sk2 (f64+ (f64* s0t cd) (f64* c0 sd))))
+        (ot-r3-combine s0 s1 (f64-vec-set out k (f64* (f64/ (f64* w xk) nf) s))
                        n m mm (fx+ k 1) end nf s theta ck2 sk2 cd sd))))
 
   ;; Extracts DCT-I Chebyshev coefficients with endpoint 0.5 weights and counted-loop BCE.
@@ -1485,22 +1482,20 @@
                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 c0) 1 c1) 2 c2)
                 nil)))))))
 
-  ;; Runs DCT-I via exact radix-3 power-of-2 split when is-r3, else full rfft-with-plan.
-  (def- ot-dct-exec ((raw f64-vec) (v0 f64) (vn f64) (n i64) (s f64) (plan fp/FftPlan) (is-r3 bool)) -> (? f64-vec)
-    (if is-r3
-      (let* ((m (fx/ n 3)) (mm (fx+ m m)) (theta (f64/ 3.141592653589793 (f64 n))))
-        (match (fft/rfft-with-plan (ot-r3-pack0 raw v0 vn (f64-vec-make mm 0.0) n 0 mm s) plan)
+  ;; Runs DCT-I via plan-free IN-PLACE Radix-4 radix-3 split when is-r3 and m>=8, else self-contained cheb-dct-general.
+  (def- ot-dct-exec ((raw f64-vec) (v0 f64) (vn f64) (n i64) (s f64) (is-r3 bool)) -> (? f64-vec)
+    (if (and is-r3 (fx>= (fx/ n 3) 8))
+      (let* ((m (fx/ n 3)) (mm (fx+ m m)) (theta (f64/ 3.141592653589793 (f64 n)))
+             ((x0 !f64-vec) (ot-r3-pack0 raw v0 vn (f64-vec-make (fx+ mm 2) 0.0) n 0 mm s))
+             ((x1 !f64-vec) (ot-r3-pack1 raw vn (f64-vec-make (fx+ mm 2) 0.0) n 0 mm s)))
+        (match (ch/cheb-r3-dct-pow2 x0 x1 n)
           ((res/Err _) nil)
-          ((res/Ok b0)
-           (match (fft/rfft-with-plan (ot-r3-pack1 raw vn (f64-vec-make mm 0.0) n 0 mm s) plan)
-             ((res/Err _) nil)
-             ((res/Ok b1)
-              (ot-r3-combine (fft/complexvec-re b0) (fft/complexvec-re b1) (fft/complexvec-im b1)
-                             (f64-vec-make (fx+ n 1) 0.0) n m mm 0 (fx+ n 1) (f64 n) s theta
-                             1.0 0.0 (mp/cos theta) (mp/sin theta)))))))
-      (match (fft/rfft-with-plan (ot-even-pack-raw raw v0 vn (f64-vec-make (fx+ n n) 0.0) n 0 (fx+ n 1) s) plan)
+          ((res/Ok pr)
+           (ot-r3-combine (car pr) (cdr pr) (f64-vec-make (fx+ n 1) 0.0) n m mm 0 (fx+ n 1) (f64 n) s theta
+                          1.0 0.0 (mp/cos theta) (mp/sin theta)))))
+      (match (ch/cheb-dct-general (ot-even-pack-raw raw v0 vn (f64-vec-make (fx+ n n) 0.0) n 0 (fx+ n 1) s) n s)
         ((res/Err _) nil)
-        ((res/Ok bins) (ot-dct-out (fft/complexvec-re bins) (f64-vec-make (fx+ n 1) 0.0) n 0 (fx+ n 1) (f64 n) s)))))
+        ((res/Ok cf) cf))))
 
   ;; Holds ultraspherical coefficient series, band geometry, and precomputed X_2 weights for zero-alloc assembly.
   (struct OtOps (ca f64-vec) (cb f64-vec) (cc f64-vec) (x2lo f64-vec) (x2hi f64-vec)
@@ -1758,7 +1753,7 @@
         (let* ((u0 (f64/ (f64- (f64* m11 r0) (f64* m01 r1)) det))
                (u1 (f64/ (f64- (f64* m00 r1) (f64* m10 r0)) det))
                (u (ot-reconstruct band (f64-vec-set (f64-vec-set (f64-vec-make (fx+ n 1) 0.0) 0 u0) 1 u1) 0 m rhs0 stride u0 u1)))
-          (if (fp/f64-vec-all-finite-p u) u nil)))))
+          (if (all-finite-v? u) u nil)))))
 
   ;; Evaluates a single Chebyshev mode magnitude |c_k| via 2-FLOP angle stepping (zero allocations, zero FFT).
   (def- ot-mode-loop ((raw f64-vec) (j i64) (n i64) (cd2 f64) (t0 f64) (t1 f64) (acc f64)) -> f64
@@ -1772,31 +1767,25 @@
            (end (if (fx= (fxand k 1) 1) (f64* -0.5 vn) (f64* 0.5 vn))))
       (fabs-m (f64/ (f64* 2.0 (f64+ inner end)) (f64 n)))))
 
-  ;; Resolves one ODE coefficient: verified O(n) deg-0/1/2 first, else wide-mode bailout, else DCT-I via lazy shared plan.
+  ;; Resolves one ODE coefficient: verified O(n) deg-0/1/2 first, else wide-mode bailout, else plan-free DCT-I.
   (def- ot-resolve-coeff ((raw f64-vec) (vy f64-vec) (cb (fn (f64) f64)) (p Bvp) (n i64) (kind i64)
-                          (max-bw i64) (plan (? fp/FftPlan)) (is-r3 bool)) -> (? (pair f64-vec (? fp/FftPlan)))
+                          (max-bw i64) (is-r3 bool)) -> (? f64-vec)
     (let* ((h (bvp-h p))
            (v0 (ot-scale-end (funcall cb (bvp-b p)) h kind))
            (vn (ot-scale-end (funcall cb (bvp-a p)) h kind)))
       (if (not (and (fin-m v0) (fin-m vn))) nil
         (let* ((mx (ot-max-abs-raw raw 1 n (fmax-m (fabs-m v0) (fabs-m vn))))
                (poly (ot-try-poly012 raw vy v0 vn n mx)))
-          (if (not (null poly))
-            (cons poly plan)
+          (if (not (null poly)) poly
             (let ((cut (f64* 1.0e-14 mx)))
               (if (and (f64> mx 0.0)
                        (or (f64> (ot-mode-mag raw v0 vn n (fx+ max-bw 1)) cut)
                            (f64> (ot-mode-mag raw v0 vn n (fx+ max-bw 2)) cut)))
                 nil
-                (let ((pl (if (not (null plan)) plan
-                            (match (fft/fft-plan-create (if is-r3 (fx/ n 3) n))
-                              ((res/Err _) nil) ((res/Ok p0) p0)))))
-                  (if (null pl) nil
-                    (let ((cf (ot-dct-exec raw v0 vn n (if (f64= mx 0.0) 1.0 mx) pl is-r3)))
-                      (if (null cf) nil (cons cf pl))))))))))))
+                (ot-dct-exec raw v0 vn n (if (f64= mx 0.0) 1.0 mx) is-r3))))))))
 
-  ;; Resolves RHS f(x) to Chebyshev coefficients via verified deg-0/1/2 or DCT-I (reusing or lazily creating plan).
-  (def- ot-resolve-rhs ((raw f64-vec) (vy f64-vec) (p Bvp) (n i64) (plan (? fp/FftPlan)) (is-r3 bool)) -> (? f64-vec)
+  ;; Resolves RHS f(x) to Chebyshev coefficients via verified deg-0/1/2 or plan-free Radix-4 r3/Bluestein DCT-I.
+  (def- ot-resolve-rhs ((raw f64-vec) (vy f64-vec) (p Bvp) (n i64) (is-r3 bool)) -> (? f64-vec)
     (let* ((h (bvp-h p))
            (v0 (ot-scale-end (funcall (bvp-ff p) (bvp-b p)) h 2))
            (vn (ot-scale-end (funcall (bvp-ff p) (bvp-a p)) h 2)))
@@ -1804,10 +1793,7 @@
         (let* ((mx (ot-max-abs-raw raw 1 n (fmax-m (fabs-m v0) (fabs-m vn))))
                (poly (ot-try-poly012 raw vy v0 vn n mx)))
           (if (not (null poly)) poly
-            (let ((pl (if (not (null plan)) plan
-                        (match (fft/fft-plan-create (if is-r3 (fx/ n 3) n))
-                          ((res/Err _) nil) ((res/Ok p0) p0)))))
-              (if (null pl) nil (ot-dct-exec raw v0 vn n (if (f64= mx 0.0) 1.0 mx) pl is-r3))))))))
+            (ot-dct-exec raw v0 vn n (if (f64= mx 0.0) 1.0 mx) is-r3))))))
 
   ;; Assembles and solves the banded Olver-Townsend ultraspherical system with zero per-step recurrence allocations.
   (def- ot-solve-banded ((p Bvp) (n i64) (ca f64-vec) (cb f64-vec) (cc f64-vec) (cf f64-vec)
@@ -1815,7 +1801,10 @@
     (let* ((sf (coeff-max cf 0 (len cf) 0.0))
            (ftail (if (fx> (len cf) n) (fmax-m (fabs-m (f64-vec-ref cf (fx- n 1))) (fabs-m (f64-vec-ref cf n))) 0.0)))
       (if (and (f64> sf 0.0) (f64> ftail (f64* 1.0e-11 sf))) nil
-        (let* ((m (fx- n 1)) (kl (fx+ bw 2)) (stride (fx+ (fx* 3 kl) 4))
+        (let* ((m (fx- n 1))
+               (k1 (if (fx> da (fx+ db 1)) da (fx+ db 1)))
+               (kl (if (fx> k1 (fx+ dc 2)) k1 (fx+ dc 2)))
+               (stride (fx+ (fx* 3 kl) 4))
                (wbase (fx* m stride)) (lenw (if (fx>= bw 3) (fx+ (fx+ bw bw) 1) 0))
                (xlen (if (fx>= bw 3) (fx+ (fx+ n bw) 4) 0))
                (x2lo (if (fx>= bw 3) (ot-fill-x2lo (f64-vec-make xlen 0.0) 0 xlen) (f64-vec-make 0 0.0)))
@@ -1835,26 +1824,26 @@
     (let* ((max-bw (let ((lim (fx/ n 10))) (if (fx> lim 16) 16 lim)))
            (is-r3 (and (fx= (fxmod n 3) 0) (let ((m (fx/ n 3))) (and (fx>= m 4) (fx= (fxand m (fx- m 1)) 0)))))
            (vy (bvpsamples-vy s))
-           (ra (ot-resolve-coeff (bvpsamples-ra s) vy (bvp-aa p) p n 0 max-bw nil is-r3)))
-      (if (null ra) nil
-        (let* ((ca (car ra)) (sa (coeff-max ca 0 (len ca) 0.0))
+           (ca (ot-resolve-coeff (bvpsamples-ra s) vy (bvp-aa p) p n 0 max-bw is-r3)))
+      (if (null ca) nil
+        (let* ((sa (coeff-max ca 0 (len ca) 0.0))
                (da0 (degree ca (fx- (len ca) 1) (f64* 1.0e-14 sa))))
           (if (or (f64= sa 0.0) (fx> da0 max-bw)) nil
-            (let ((rb (ot-resolve-coeff (bvpsamples-rb s) vy (bvp-bb p) p n 1 max-bw (cdr ra) is-r3)))
-              (if (null rb) nil
-                (let* ((cb (car rb)) (sab (fmax-m sa (coeff-max cb 0 (len cb) 0.0)))
+            (let ((cb (ot-resolve-coeff (bvpsamples-rb s) vy (bvp-bb p) p n 1 max-bw is-r3)))
+              (if (null cb) nil
+                (let* ((sab (fmax-m sa (coeff-max cb 0 (len cb) 0.0)))
                        (db0 (degree cb (fx- (len cb) 1) (f64* 1.0e-14 sab))))
                   (if (fx> db0 max-bw) nil
-                    (let ((rc (ot-resolve-coeff (bvpsamples-rc s) vy (bvp-cc p) p n 2 max-bw (cdr rb) is-r3)))
-                      (if (null rc) nil
-                        (let* ((cc (car rc)) (scale (fmax-m sab (coeff-max cc 0 (len cc) 0.0)))
+                    (let ((cc (ot-resolve-coeff (bvpsamples-rc s) vy (bvp-cc p) p n 2 max-bw is-r3)))
+                      (if (null cc) nil
+                        (let* ((scale (fmax-m sab (coeff-max cc 0 (len cc) 0.0)))
                                (tol (f64* 1.0e-14 scale))
                                (da (degree ca (fx- (len ca) 1) tol))
                                (db (degree cb (fx- (len cb) 1) tol))
                                (dc (degree cc (fx- (len cc) 1) tol))
                                (bw (cond ((fx> da db) (if (fx> da dc) da dc)) ((fx> db dc) db) (t dc))))
                           (if (or (f64= scale 0.0) (fx> bw max-bw)) nil
-                            (let ((cf (ot-resolve-rhs (bvpsamples-rf s) vy p n (cdr rc) is-r3)))
+                            (let ((cf (ot-resolve-rhs (bvpsamples-rf s) vy p n is-r3)))
                               (if (null cf) nil (ot-solve-banded p n ca cb cc cf da db dc bw scale))))))))))))))))
 
   ;; Solves small-n directly via SIMD LU; for n>=32 samples once, tries zero-alloc-gated OT, and falls back reusing samples.
@@ -1930,7 +1919,7 @@
              ((dd !f64-vec) (diff2 d (f64-vec-make k 0.0) sins ni 0 0 0.0))
              (u (if (f64= h 1.0) d (scale-matrix d (f64-vec-make k 0.0) 0 k h)))
              (v (if (f64= h 1.0) dd (scale-matrix2-ip dd 0 k h))))
-        (if (and (fp/f64-vec-all-finite-p u) (fp/f64-vec-all-finite-p v)) (res/Ok (cons u v))
+        (if (and (all-finite-v? u) (all-finite-v? v)) (res/Ok (cons u v))
           (res/Err "cheb: differentiation matrix overflow")))))
 
   ;; Solves a(x)u''+b(x)u'+c(x)u=f(x) at degree n (n+1 Lobatto nodes) with separated boundary conditions.
