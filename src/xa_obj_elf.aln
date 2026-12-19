@@ -595,7 +595,11 @@
     ((not (pairp (car insts))) 0)
     (t
      (let ((ins (car insts)))
-       (case (car ins) ((0 50 51) acc) ((46 47) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8)))
+       (case (car ins) ((0 50 51) acc)
+         ((46 47)
+          (if (pairp (cdr (cdr ins)))
+            (if (null (cdr (cdr (cdr ins)))) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 4)) 0)
+            (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8))))
          (48 (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc (len (nth 1 ins)))))
          (49 (let ((n (nth 1 ins))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
 ;; Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
@@ -1784,13 +1788,20 @@
 
 ;; Unified `.text` relocation encoder (`gc == nil` buckets into `0`; non-nil `gc` buckets per `.text.<sym>`).
 (def- xa-obj-elf-gc-bucket-trels (trelocs text-sz is-x64 gc local-m ext-idx-m rel-m)
-  (if (null trelocs) rel-m
-    (let* ((r (car trelocs)) (off (xa-obj-tr-off r)) (kind (xa-obj-tr-kind r)) (nextoff (xa-obj-tr-nextoff r))
+  (if (null trelocs)
+    rel-m
+    (let* ((r (car trelocs))
+           (off (xa-obj-tr-off r))
+           (kind (xa-obj-tr-kind r))
+           (nextoff (xa-obj-tr-nextoff r))
            (_b (if (or (< off 0) (> (+ off 4) text-sz) (and (not is-x64) (not (fx= (fxand off 3) 0))))
                  (error (cat "xa-obj-elf-emit: text reloc offset invalid: " (str off))) t))
            (k (if (null gc) 0 (xa-obj-elf-gc-idx (at gc 3) off)))
-           (sec-end (if (null gc) text-sz
-                      (if (fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)) text-sz)))
+           (sec-end
+             (cond
+               ((null gc) text-sz)
+               ((fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)))
+               (t text-sz)))
            (end-i (if (and is-x64 (numberp nextoff) (fx> nextoff (fx+ off 4))) nextoff (fx+ off 4)))
            (_sb (if (or (fx> end-i sec-end)
                         (and is-x64 (not (null gc)) (fx<= off (i64-vec-ref (at gc 3) k))))
@@ -1801,14 +1812,17 @@
                        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32")) (cons 2 t))
                        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))
                  (xa-obj-elf-a64-kind-info kind)))
-           (rtype (car ki)) (sname (xa-obj-tr-sname r))
+           (rtype (car ki))
+           (sname (xa-obj-tr-sname r))
            (tg (xa-obj-elf-gc-target (xa-obj-tr-skind r) sname (xa-obj-tr-addend r) gc local-m ext-idx-m (cdr ki)))
            (ra (- (cdr tg) (if is-x64 (if (fx> nextoff off) (fx- nextoff off) 4) 0)))
-           (_a (if is-x64 nil
-                 (cond ((and (fx= rtype 286) (not (fx= (fxand ra 7) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst64-lo12: " sname)))
-                       ((and (fx= rtype 285) (not (fx= (fxand ra 3) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst32-lo12: " sname)))
-                       ((and (fx= rtype 284) (not (fx= (fxand ra 1) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst16-lo12: " sname)))
-                       (t nil))))
+           (_a
+             (cond
+               (is-x64 nil)
+               ((and (fx= rtype 286) (not (fx= (fxand ra 7) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst64-lo12: " sname)))
+               ((and (fx= rtype 285) (not (fx= (fxand ra 3) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst32-lo12: " sname)))
+               ((and (fx= rtype 284) (not (fx= (fxand ra 1) 0))) (error (cat "xa-obj-elf-emit: misaligned ldst16-lo12: " sname)))
+               (t nil)))
            (_c (xa-obj-elf-chk-pic-addend ra sname)))
       (xa-obj-elf-gc-bucket-trels (cdr trelocs) text-sz is-x64 gc local-m ext-idx-m
         (put rel-m k (cons (xa-obj-elf-rela24 lo rtype (car tg) ra) (get rel-m k)))))))
