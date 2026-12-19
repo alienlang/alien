@@ -4229,8 +4229,117 @@
     (let ((part (cat "\"" (str i) ":\"")))
       (mk-cat40-expr (fx+ i 1) n (if (equal acc "") part (cat "(str-cat " acc " " part ")"))))))
 
+;; Helper: build N-level binary-tree nested (if ...) inside str-cat for Swift O(N) type-check stress test.
+(def- mk-nested-if-cat ((d i64)) -> str
+  (if (fx<= d 0) "\"leaf\""
+    (let ((sub (mk-nested-if-cat (fx- d 1))))
+      (cat "(str-cat \"L" (str d) ":\" (if (State-flag s) " sub " " sub "))"))))
+
+;; Helper: build N-level nested same-operator (and ...) chain for O(N) flattening test.
+(def- mk-nested-and ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-nested-and (fx- n 1) (cat "(and (State-flag s) " acc ")"))))
+
+;; Helper: build N-part str-cat of a string state field (e.g. 64 copies of a 500-B string for work-limit test).
+(def- mk-rep-cat ((n i64) (atom str) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-rep-cat (fx- n 1) atom (if (equal acc "") atom (cat "(str-cat " acc " " atom ")")))))
+
+;; Verify Wave-3 Round-2 audit seals: flat-init whole-State helper, fillMaxWidth/Height imports,
+;; exact two-overload SwiftUI frame(), ZStack stretch, explicit-width LazyColumn, runtime viewport guard,
+;; RTL asymmetric padding, 120-deep nested (and ...), and 6-level binary-tree if-inside-str-cat on Swift 6.
+(def- check-w3-r2-audit-seals ((dd str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* (;; 1. Flat-init whole-State helper + direct field read (Neon H1 / Opus H2 / Sol H1)
+         (fb-src (cat "(struct State (cnt i64) (label str))\n"
+                      "(def- fmt ((st State)) -> str (str-cat (State-label st) (int->str (State-cnt st))))\n"
+                      "(def init () -> State (make-State 10 \"Count=\"))\n"
+                      "(def update ((s State) (ev Event)) (cons s nil))\n"
+                      "(def view ((s State))\n"
+                      "  (v-vstack 1 (default-style) (vec\n"
+                      "    (v-text 2 (default-style) (str-cat (fmt s) \":\" (int->str (State-cnt s))))\n"
+                      "    (v-spacer 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0))\n"
+                      "    (v-node 3 4 nil nil (vec (v-node 4 5 (vec (make-prop 100 \"fill\") (make-prop 1 4278190335)) nil nil (default-style) nil))\n"
+                      "      (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) nil))))\n"))
+         (fb-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src fb-src (nc/make-kotlinemitopts "FlatBug" "com.w3.fb" t nil 2 63))))
+         (fb-ui (find-kt-content fb-kt "FlatBugUi.kt"))
+         (fb-sw0 (dn/aot-compile-swift-direct-eject fb-src (nc/make-swiftemitopts "FlatBug" t nil 2 63)))
+         (fb-sw (if (null fb-sw0) "" fb-sw0))
+         (_ (need (and (str-contains? fb-ui "import androidx.compose.foundation.layout.fillMaxWidth")
+                       (str-contains? fb-ui "import androidx.compose.foundation.layout.fillMaxHeight")
+                       (str-contains? fb-ui "private data class FlatBugDirectState")
+                       (str-contains? fb-ui "val _st = remember { FlatBugDirectState(")
+                       (str-contains? fb-ui "val _st_f0 = _st.f0")
+                       (str-contains? fb-ui "Modifier.fillMaxSize().background("))
+                  "wave3 r2 seal: flat-init whole-State materializes DirectState + imports fillMaxWidth/Height + ZStack stretch"))
+         (_ (need (and (not (null fb-sw0))
+                       (str-contains? fb-sw "Spacer().frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20, alignment: .topLeading)")
+                       (not (str-contains? fb-sw "maxWidth: .infinity, height:"))
+                       (str-contains? fb-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("))
+                  "wave3 r2 seal: SwiftUI exact flexible frame overload + ZStack stretch"))
+         ;; Compile & run FlatBug on JVM 21 and Swift 6 (exact two-overload SwiftUI frame mock!)
+         (fbi (str-find-idx fb-ui "private data class FlatBugDirectState" 0))
+         (_ (run-ok (list "mkdir" "-p" (cat dd "/fb_kt")) "mkdir fb_kt"))
+         (fb-non-ui (write-kt-except (cat dd "/fb_kt") fb-kt "FlatBugUi.kt"))
+         (_ (write-file (cat dd "/fb_kt/FbHarness.kt")
+                        (cat "package com.w3.fb\nannotation class Composable\nfun <T> remember(c: () -> T): T = c()\n"
+                             "val Int.dp: Float get() = this.toFloat()\nval Int.sp: Float get() = this.toFloat()\n"
+                             "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this; fun fillMaxHeight() = this; fun width(v: Float) = this; fun height(v: Float) = this; fun background(c: Any) = this }\n"
+                             "val out = mutableListOf<String>()\n"
+                             "fun Box(modifier: Modifier = Modifier, content: () -> Unit) { content() }\n"
+                             "fun Text(text: String, modifier: Modifier = Modifier, color: Any = Unit, fontSize: Float = 14f) { out.add(text) }\n"
+                             (sub fb-ui fbi (len fb-ui)) "\n"
+                             "fun main() { FlatBugDirectView(); check(out == listOf(\"Count=10:10\", \"fill\")) { \"got=$out\" } }\n")))
+         (fbjar (cat dd "/fb.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" fbjar (cat dd "/fb_kt/FbHarness.kt")
+                                  (cat dd "/src/ComposeStubs.kt") (cat dd "/src/ColorStubs.kt"))
+                            fb-non-ui) "kotlinc wave3 r2 FlatBug"))
+         (_ (run-ok (list java-bin "-jar" fbjar) "run wave3 r2 FlatBug on JVM 21"))
+         ;; 2. Explicit-width LazyColumn (Neon M1 / Sol M3)
+         (lw-src (cat "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n"
+                      "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style 3200 6400 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 9 (State-n s) 640 2 2 0 0 0))))\n"
+                      "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
+         (lw-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src lw-src (nc/make-kotlinemitopts "LazyW" "com.w3.lw" t nil 2 63))))
+         (lw-ui (find-kt-content lw-kt "LazyWUi.kt"))
+         (_ (need (and (str-contains? lw-ui "LazyColumn(modifier = Modifier.width(200.dp).height(400.dp))")
+                       (not (str-contains? lw-ui "fillMaxWidth().width(")))
+                  "wave3 r2 seal: explicit-width LazyColumn omits fillMaxWidth()"))
+         ;; 3. Swift 6 exact two-overload frame() + 6-deep binary-tree if-inside-str-cat (Opus H3/M2) + 120-deep nested (and) (Sol M5)
+         (nt-src (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n"
+                      "(def view ((s State))\n"
+                      "  (v-vstack 1 (default-style) (vec\n"
+                      "    (v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) " (mk-nested-if-cat 5) ")\n"
+                      "    (v-text 3 (default-style) (if " (mk-nested-and 120 "(State-flag s)") " \"AND_OK\" \"BAD\")))))\n"))
+         (nt-sw0 (dn/aot-compile-swift-direct-eject nt-src (nc/make-swiftemitopts "NestT" t nil 2 63)))
+         (nt-sw (if (null nt-sw0) "" nt-sw0))
+         (_ (need (and (not (null nt-sw0)) (str-contains? nt-sw "as Swift.String"))
+                  "wave3 r2 seal: 5-deep binary if-inside-str-cat + 120-deep nested and eligible"))
+         (ns0 (str-find-idx nt-sw "public struct NestTDirectState" 0))
+         (ns1 (str-find-idx nt-sw "#endif" ns0))
+         (_ (write-file (cat dd "/nest_sw.swift")
+                        (cat "nonisolated(unsafe) var swOut: [String] = []\n"
+                             "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }\n"
+                             "public enum Align { case leading, top, topLeading, topTrailing }\n"
+                             "public struct NeverView: View { public var body: NeverView { self } }\n"
+                             "extension View {\n"
+                             "  // EXACT two SwiftUI frame overloads (rejects mixing maxWidth: with height:)\n"
+                             "  public func frame(width: Double? = nil, height: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
+                             "  public func frame(minWidth: Double? = nil, idealWidth: Double? = nil, maxWidth: Double? = nil, minHeight: Double? = nil, idealHeight: Double? = nil, maxHeight: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
+                             "}\n"
+                             "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() } }\n"
+                             "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }\n"
+                             "public enum FontStyle { case system(size: Double, weight: FontWeight = .regular) }\n"
+                             "public enum ColorSpace { case sRGB }\n"
+                             "public struct Color { public init(_ cs: ColorSpace, red: Double, green: Double, blue: Double, opacity: Double) {} }\n"
+                             "public struct Text: View { public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> Text { self }; public var body: NeverView { NeverView() } }\n"
+                             "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             (sub nt-sw ns0 ns1) "\n"
+                             "@main struct NestSwMain { @MainActor static func main() { _ = NestTDirectView().body; precondition(swOut == [\"L5:L4:L3:L2:L1:leaf\", \"AND_OK\"], \"got: \\(swOut)\") } }\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" "-Osize"
+                          (cat dd "/nest_sw.swift") "-o" (cat dd "/nest_sw_bin")) "swiftc wave3 r2 NestT (exact frame + if-cat + and120)"))
+         (_ (run-ok (list (cat dd "/nest_sw_bin")) "run wave3 r2 NestT on Linux")))
+    0))
+
 ;; Verify Wave-3 Round-1 audit seals: canonical style slots, modifier order, 9-weight SwiftUI,
-;; verbatim Text, UTF-8 byte equality, str-byte-len, 40-part str-cat, and unspoofable project wrappers.
+;; verbatim Text, UTF-8 byte equality, str-byte-len, 40-part str-cat, RTL padding, and unspoofable project wrappers.
 (def- check-w3-r1-audit-seals ((dd str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
   (let* (;; A. Unspoofable Swift & Kotlin project wrapper selection (string literals cannot spoof entry).
          (sp-src (cat "(struct State (s str))\n"
@@ -4253,8 +4362,8 @@
          (bad-act (find-proj-suffix bad-proj "/MainActivity.kt"))
          (_ (need (and (str-contains? bad-act "BadAppEntry()") (not (str-contains? bad-act "BadDirectView()")))
                   "wave3 seal: Bad string literal must not spoof Kotlin MainActivity"))
-         ;; B. Canonical style slot order (pT/pR/pB/pL/gap), border-box modifier order, 9-bucket font weights,
-         ;; container alignments, default black color, and bounded small-row lazy list (total=50, ihq4=160).
+         ;; B. Canonical style slot order (pT/pR/pB/pL/gap), RTL asymmetric padding, border-box modifier order,
+         ;; 9-bucket font weights, container alignments, default black color, and bounded small-row lazy list (total=50).
          (sty-src (cat "(struct State (n i64))\n"
                        "(def init () -> State (make-State 50))\n"
                        "(def update ((s State) (ev Event)) (cons s nil))\n"
@@ -4272,15 +4381,16 @@
          (sty-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sty-src (nc/make-kotlinemitopts "Sty" "com.w3.sty" t nil 2 63))))
          (sty-ui (find-kt-content sty-kt "StyUi.kt"))
          (_ (need (and (not (null sty-sw0))
+                       (str-contains? sty-sw "@Environment(\\.layoutDirection) private var _sysDir")
                        (str-contains? sty-sw "VStack(alignment: .leading, spacing: 5)")
                        (str-contains? sty-sw "HStack(alignment: .top, spacing: 2)")
                        (str-contains? sty-sw "ZStack(alignment: .topLeading)")
-                       (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: 4, bottom: 3, trailing: 2))")
+                       (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: _sysDir == .rightToLeft ? 2 : 4, bottom: 3, trailing: _sysDir == .rightToLeft ? 4 : 2))")
                        (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: 1, bottom: 1, trailing: 1)).frame(width: 50, height: 50, alignment: .topLeading).background(Color(.sRGB, red: 0.0 / 255.0, green: 255.0 / 255.0, blue: 0.0 / 255.0, opacity: 255.0 / 255.0)).clipShape(RoundedRectangle(cornerRadius: 4))")
                        (str-contains? sty-sw "Text(verbatim: \"*bold*\").font(.system(size: 14, weight: .black))")
                        (str-contains? sty-sw "Text(verbatim: \"light\").font(.system(size: 14, weight: .light))")
                        (str-contains? sty-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"))
-                  "wave3 seal: Swift canonical style/padding/border-box/alignment/9-weight/verbatim parity"))
+                  "wave3 seal: Swift canonical style/RTL-padding/border-box/alignment/9-weight/verbatim parity"))
          (_ (need (and (str-contains? sty-ui ".width(50.dp).height(50.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).background(androidx.compose.ui.graphics.Color(0, 255, 0, 255), androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).absolutePadding(left = 1.dp, top = 1.dp, right = 1.dp, bottom = 1.dp)")
                        (str-contains? sty-ui "spacedBy(5.dp)")
                        (str-contains? sty-ui ".absolutePadding(left = 4.dp, top = 1.dp, right = 2.dp, bottom = 3.dp)")
@@ -4370,10 +4480,12 @@
                        (str-contains? pf-sw-dir "public struct PulseFeedDirectView: View")
                        (str-contains? pf-sw-dir "public typealias PulseFeedRootView = PulseFeedDirectView")
                        (str-contains? pf-sw-dir "Text(verbatim: ")
+                       (str-contains? pf-sw-dir "GeometryReader { _g in")
+                       (str-contains? pf-sw-dir "<= Swift.Double(163200)")
                        (str-contains? pf-sw-dir "alignment: .topLeading")
                        (not (str-contains? pf-sw-dir "public final class PulseFeedStore:"))
                        (not (str-contains? pf-sw-dir "PulseFeedRuntime")))
-                  "wave3: PulseFeed Swift standalone direct-native eject"))
+                  "wave3: PulseFeed Swift standalone direct-native eject + runtime viewport guard"))
          (pf-sw-proj (np/proj-ok-files (np/emit-swift-project "PulseFeed" pf-sw-dir t nil t)))
          (pf-app-sw (find-proj-exact pf-sw-proj "Sources/PulseFeed/PulseFeedApp.swift"))
          (_ (need (and (str-contains? pf-app-sw "PulseFeedDirectView()")
@@ -4385,11 +4497,12 @@
          (_ (need (and (str-contains? pf-ui "// alien-touch-direct-native: kotlin-ui")
                        (str-contains? pf-ui "public fun PulseFeedDirectView()")
                        (str-contains? pf-ui "PulseFeedKernel.directStr(0)")
+                       (str-contains? pf-ui "> 163200L) layout(0, 0)")
                        (str-contains? pf-ui "propagateMinConstraints = true")
                        (not (str-contains? pf-ui "PulseFeedDirectState"))
                        (str-contains? pf-kern "internal fun directStr(i: Int): String = when (i)")
                        (str-contains? pf-kern "@Volatile private var _strPool:"))
-                  "wave3: PulseFeed Kotlin DirectView & lazy Kernel"))
+                  "wave3: PulseFeed Kotlin DirectView, runtime viewport guard & lazy Kernel"))
          (pf-pfiles (kt-to-pfiles pf-kt nil))
          (pf-kt-proj (np/proj-ok-files (np/emit-kotlin-project "PulseFeed" "com.w3.pf" pf-pfiles t nil t)))
          (pf-act-kt (find-proj-suffix pf-kt-proj "/MainActivity.kt"))
@@ -4479,17 +4592,20 @@
                              "@main struct DashSwMain { @MainActor static func main() { _ = DashDirectView().body; precondition(swOut == [\"Dash\", \"Item 1\", \"Item 2\", \"Item 3\"], \"got: \\(swOut)\") } }\n")))
          (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat dd "/dash_sw.swift") "-o" (cat dd "/dash_sw_bin")) "swiftc wave3 Dash DirectView"))
          (_ (run-ok (list (cat dd "/dash_sw_bin")) "run wave3 Dash DirectView on Linux"))
-         ;; 3. Wave-3 Round-1 audit seals (Spoof, canonical style/modifier order, UTF-8 byte eq, byte-len, 40-part cat)
+         ;; 3. Wave-3 Round-1 & Round-2 audit seals
          (_ (check-w3-r1-audit-seals dd swiftc kotlinc java-bin))
-         ;; 4. Fail-closed negative direct-native eligibility tests (12 cases must ALL fall back cleanly!)
+         (_ (check-w3-r2-audit-seals dd swiftc kotlinc java-bin))
+         ;; 4. Fail-closed negative direct-native eligibility tests (15 cases must ALL fall back cleanly!)
          (_ (need (null (dn/aot-compile-swift-direct-eject ap-src (nc/make-swiftemitopts "AlienPic" t nil 2 63)))
                   "wave3 neg: AlienPic interactive must fail closed"))
+         (s500 (mk-rep-cat 20 "\"0123456789012345678901234\"" ""))
+         (cat64 (mk-rep-cat 64 "(State-s s)" ""))
          (neg-cases
            (list
              ;; 0: listId == 0
              "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 0 (State-n s) 640 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
-             ;; 1: unbounded 10-pt (160 Q4) 1000-row list (> 256 viewport rows at 8192 pt -> ERR_VIEWPORT_ROWS)
-             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 160 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; 1: explicit fixed height 3000 pt (48000 Q4) with 10-pt (160 Q4) rows -> 301 > 256 -> ERR_VIEWPORT_ROWS
+             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (make-style -1 48000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 160 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
              ;; 2: overscan 40 + 40 = 80 > 64
              "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 640 40 40 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
              ;; 3: negative total
@@ -4507,7 +4623,13 @@
              ;; 9: runtime-trapping style (slot 14 alignItems=-1, slot 15 justify=160)
              "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 16 32 48 64 0 0 0 1 -1 160 255 0) (vec (v-text 2 (default-style) \"a\"))))\n"
              ;; 10: empty (or) evaluates to NilVal in runtime -> must fail closed
-             "(struct State (b bool))\n(def init () -> State (make-State (or)))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if (= (or) nil) \"ok\" \"bad\")))\n"))
+             "(struct State (b bool))\n(def init () -> State (make-State (or)))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if (= (or) nil) \"ok\" \"bad\")))\n"
+             ;; 11: unbounded auto-width VStack(al=3) inside HStack (prevents sibling starvation)
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-hstack 1 (default-style) (vec (v-vstack 2 (default-style) (vec (v-text 3 (default-style) \"a\") (v-text 4 (default-style) \"bbbb\"))) (v-text 5 (default-style) \"R\"))))\n"
+             ;; 12: auto-sized ZStack(al=3) with children inside VStack (cross-stretch requires 2-pass layout)
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-zstack 2 (default-style) (vec (v-text 3 (default-style) \"a\"))))))\n"
+             ;; 13: canonical per-turn work budget exhaustion (> 400k cumulative str-cat bytes -> AlienTrap(-5))
+             (cat "(struct State (s str))\n(def init () -> State (make-State " s500 "))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 2 (default-style) " cat64 ") (v-text 3 (default-style) " cat64 ") (v-text 4 (default-style) " cat64 ") (v-text 5 (default-style) " cat64 "))))\n")))
          (_ (check-w3-neg-cases neg-cases 0)))
     0))
 
