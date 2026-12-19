@@ -223,9 +223,9 @@
 ;; Fixture B: 1-page zero-GC MCU scalar `--lib` module (tests MCU gate strip-independence + canonical ICF survivor).
 (def- fixture-mcu-src () -> str
   (cat
-    "(def- step-a ((x i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (fx+ (fx* x 5) 3) (step-a x (fx- n 1)))))\n"
-    "(def- step-b ((x i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx+ (fx+ (fx* x 5) 3) (step-b x (fx- n 1)))))\n"
-    "(def mcu-eval ((x i64)) -> i64 (fx+ (step-a x 1) (step-b x 1)))\n"
+    "(def- step-a ((x i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx- (fx+ (fx* x 5) 3) (step-a x (fx- n 1)))))\n"
+    "(def- step-b ((x i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fx- (fx+ (fx* x 5) 3) (step-b x (fx- n 1)))))\n"
+    "(def mcu-eval ((x i64)) -> i64 (let ((k (fxand x 3))) (fx+ (step-a x k) (step-b x k))))\n"
     "(export-c \"mcu_eval\" mcu-eval ((x i64)) -> i64)\n"))
 
 ;; Fixture C: non-tail recursion with 24 live heap roots per frame (~192 B/frame on shadow stack) so depth=150
@@ -317,7 +317,7 @@
                      "else if (mode === 'lib') { if (e.alien_lib_init() !== 0 || e.run_check(10n) !== 42n) process.exit(3); }\n"
                      "else if (mode === 'mcu') {\n"
                      "  if (e.memory.buffer.byteLength !== 65536) { console.error('PAGES', e.memory.buffer.byteLength); process.exit(4); }\n"
-                     "  if (e.alien_lib_init() !== 0 || e.mcu_eval(7n) !== 76n) process.exit(5);\n"
+                     "  if (e.alien_lib_init() !== 0 || e.mcu_eval(7n) !== 76n || e.mcu_eval(6n) !== 0n) process.exit(5);\n"
                      "}\n"
                      "else if (mode === 'deep_preset') {\n"
                      "  if (e.alien_lib_init() !== 0) process.exit(6);\n"
