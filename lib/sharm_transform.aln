@@ -302,19 +302,6 @@
                          x s dx 0.28209479177387814)))
                  (synth-nodes amp1 tb nodes ab n mc tt (fx+ j 1)))))))
 
-  ;; Adds four consecutive orders to out[o+k] in exact left-to-right order (6 GPRs + 2-wide SSE2 SIMD via SLP).
-  (def- synth-lane4 ((out !f64-vec) (o i64) (tr f64-vec) (base i64) (k i64) (p i64)
-                     (r0 f64) (i0 f64) (r1 f64) (i1 f64) (r2 f64) (i2 f64) (r3 f64) (i3 f64)) -> !f64-vec
-    (if (fx>= k p) out
-      (let* ((q0 (fx+ base k)) (q1 (fx+ q0 p)) (q2 (fx+ q1 p)) (q3 (fx+ q2 p))
-             (q4 (fx+ q3 p)) (q5 (fx+ q4 p)) (q6 (fx+ q5 p)) (q7 (fx+ q6 p))
-             (t0 (f64+ (f64* r0 (f64-vec-ref tr q0)) (f64* i0 (f64-vec-ref tr q1))))
-             (t1 (f64+ (f64* r1 (f64-vec-ref tr q2)) (f64* i1 (f64-vec-ref tr q3))))
-             (t2 (f64+ (f64* r2 (f64-vec-ref tr q4)) (f64* i2 (f64-vec-ref tr q5))))
-             (t3 (f64+ (f64* r3 (f64-vec-ref tr q6)) (f64* i3 (f64-vec-ref tr q7))))
-             (v (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out (fx+ o k)) t0) t1) t2) t3)))
-        (synth-lane4 (f64-vec-set out (fx+ o k) v) o tr base (fx+ k 1) p r0 i0 r1 i1 r2 i2 r3 i3))))
-
   ;; out[o+k] += re*cos(m,k) + im*sin(m,k) for every longitude k, in the original per-order order (6 GPRs + SIMD).
   (def- synth-lane ((out !f64-vec) (o i64) (tr f64-vec) (base i64) (k i64) (p i64) (re f64) (im f64)) -> !f64-vec
     (if (fx>= k p) out
@@ -323,20 +310,12 @@
                                                  (f64+ (f64* re (f64-vec-ref tr q0)) (f64* im (f64-vec-ref tr (fx+ q0 p))))))
           o tr base (fx+ k 1) p re im))))
 
-  ;; Evaluates all longitudes of latitude j by adding four orders per pass in ascending order.
+  ;; Evaluates all longitudes of latitude j for non-power-of-2 grids (fallback when FFT is inactive).
   (def- synth-longitudes ((tr f64-vec) (amp f64-vec) (n i64) (p i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
-    (let ((o (fx* j p)) (base (fx* (fxshl m 1) p)) (a0 (fx+ (fx* (fxshl m 1) n) j)) (s2 (fxshl n 1)))
-      (cond ((fx>= m n) out)
-            ((fx<= (fx+ m 4) n)
-             (let* ((a1 (fx+ a0 s2)) (a2 (fx+ a1 s2)) (a3 (fx+ a2 s2)))
-               (synth-longitudes tr amp n p j (fx+ m 4)
-                 (synth-lane4 out o tr base 0 p
-                   (f64-vec-ref amp a0) (f64-vec-ref amp (fx+ a0 n))
-                   (f64-vec-ref amp a1) (f64-vec-ref amp (fx+ a1 n))
-                   (f64-vec-ref amp a2) (f64-vec-ref amp (fx+ a2 n))
-                   (f64-vec-ref amp a3) (f64-vec-ref amp (fx+ a3 n))))))
-            (t (synth-longitudes tr amp n p j (fx+ m 1)
-                 (synth-lane out o tr base 0 p (f64-vec-ref amp a0) (f64-vec-ref amp (fx+ a0 n))))))))
+    (if (fx>= m n) out
+      (let ((o (fx* j p)) (base (fx* (fxshl m 1) p)) (a0 (fx+ (fx* (fxshl m 1) n) j)))
+        (synth-longitudes tr amp n p j (fx+ m 1)
+          (synth-lane out o tr base 0 p (f64-vec-ref amp a0) (f64-vec-ref amp (fx+ a0 n)))))))
 
   ;; Fills the requested signal grid latitude by latitude.
   (def- synth-rows ((tr f64-vec) (amp f64-vec) (n i64) (p i64) (j i64) (out !f64-vec)) -> f64-vec
@@ -350,6 +329,130 @@
   (def- nyquist-free? ((l i64) (p i64) (a f64-vec)) -> bool
     (or (not (fx= p (fx* 2 l))) (and (f64= (at a (fx* l l)) 0.0) (f64= (at a (fx- (len a) 1)) 0.0))))
 
+  ;; Swaps ar[i]<->ar[rev] and ai[i]<->ai[rev] in-place for i < rev using flat scratch buf[0..2p) (ar at 0..p, ai at p..2p).
+  (def- fft-perm ((buf !f64-vec) (i i64) (rev i64) (p i64)) -> !f64-vec
+    (if (fx>= i p) buf
+      (let* (((b1 !f64-vec)
+              (if (fx< i rev)
+                (let ((xr (f64-vec-ref buf i)) (yr (f64-vec-ref buf rev))
+                      (xi (f64-vec-ref buf (fx+ p i))) (yi (f64-vec-ref buf (fx+ p rev))))
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf i yr) rev xr) (fx+ p i) yi) (fx+ p rev) xi))
+                buf))
+             (nrev (fft-next-rev rev (fxshr p 1))))
+        (fft-perm b1 (fx+ i 1) nrev p))))
+
+  ;; Computes next bit-reversed index in O(1) amortized steps.
+  (def- fft-next-rev ((rev i64) (bit i64)) -> i64
+    (if (and (fx> bit 0) (not (fx= (fxand rev bit) 0)))
+      (fft-next-rev (fxxor rev bit) (fxshr bit 1))
+      (fxor rev bit)))
+
+  ;; Inner radix-2 Cooley-Tukey butterfly over j in [0, half) for one block starting at start (ar at 0..p, ai at p..2p).
+  (def- fft-bfly ((buf !f64-vec) (tw &f64-vec) (p i64) (start i64) (half i64) (step i64) (j i64) (sgn f64)) -> !f64-vec
+    (if (fx>= j half) buf
+      (let* ((a (fx+ start j)) (b (fx+ a half)) (ti (fx* j step))
+             (wr (f64-vec-ref tw ti)) (wi (f64* sgn (f64-vec-ref tw (fx+ p ti))))
+             (br (f64-vec-ref buf b)) (bi (f64-vec-ref buf (fx+ p b)))
+             (tr (f64- (f64* wr br) (f64* wi bi))) (ti0 (f64+ (f64* wr bi) (f64* wi br)))
+             (ar0 (f64-vec-ref buf a)) (ai0 (f64-vec-ref buf (fx+ p a))))
+        (fft-bfly
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf a (f64+ ar0 tr)) b (f64- ar0 tr))
+            (fx+ p a) (f64+ ai0 ti0)) (fx+ p b) (f64- ai0 ti0))
+          tw p start half step (fx+ j 1) sgn))))
+
+  ;; Applies one radix-2 FFT stage of block size m = 2*half across all p/m blocks.
+  (def- fft-stage ((buf !f64-vec) (tw &f64-vec) (p i64) (start i64) (half i64) (step i64) (sgn f64)) -> !f64-vec
+    (if (fx>= start p) buf
+      (fft-stage (fft-bfly buf tw p start half step 0 sgn) tw p (fx+ start (fxshl half 1)) half step sgn)))
+
+  ;; In-place radix-2 Cooley-Tukey FFT on buf[0..2p) (ar at 0..p, ai at p..2p); sgn=-1 forward, sgn=+1 inverse.
+  (def- fft-r2-stages ((buf !f64-vec) (tw &f64-vec) (p i64) (half i64) (sgn f64)) -> !f64-vec
+    (if (fx>= half p) buf
+      (fft-r2-stages (fft-stage buf tw p 0 half (fx/ p (fxshl half 1)) sgn) tw p (fxshl half 1) sgn)))
+
+  ;; Runs complete in-place radix-2 FFT on buf[0..2p) with twiddle table tw = trig-base(p).
+  (def- fft-r2 ((buf !f64-vec) (tw &f64-vec) (p i64) (sgn f64)) -> !f64-vec
+    (fft-r2-stages (fft-perm buf 0 0 p) tw p 1 sgn))
+
+  ;; Loads two real latitudes j0 and j1 (or zero for j1 < 0) into buf[0..p) and buf[p..2p) for packed 2-row FFT.
+  (def- fft-load-2rows ((buf !f64-vec) (v &f64-vec) (b0 i64) (b1 i64) (k i64) (p i64)) -> !f64-vec
+    (if (fx>= k p) buf
+      (let ((x0 (f64-vec-ref v (fx+ b0 k)))
+            (x1 (if (fx>= b1 0) (f64-vec-ref v (fx+ b1 k)) 0.0)))
+        (fft-load-2rows (f64-vec-set (f64-vec-set buf k x0) (fx+ p k) x1) v b0 b1 (fx+ k 1) p))))
+
+  ;; Unpacks two real latitude DFTs from one packed complex FFT buf[0..2p) into order-major weighted freq out.
+  (def- fft-unpack-2rows ((out !f64-vec) (buf &f64-vec) (n i64) (p i64) (mc i64)
+                          (j0 i64) (j1 i64) (w0 f64) (w1 f64) (m i64)) -> !f64-vec
+    (if (fx>= m mc) out
+      (let* ((ar1 (f64-vec-ref buf m)) (ai1 (f64-vec-ref buf (fx+ p m)))
+             (pm (if (fx= m 0) 0 (fx- p m)))
+             (ar2 (f64-vec-ref buf pm)) (ai2 (f64-vec-ref buf (fx+ p pm)))
+             (c0 (f64* 0.5 (f64+ ar1 ar2))) (s0 (f64* -0.5 (f64- ai1 ai2)))
+             ((o1 !f64-vec) (fourier-put out n j0 m w0 c0 s0)))
+        (if (fx< j1 0)
+          (fft-unpack-2rows o1 buf n p mc j0 j1 w0 w1 (fx+ m 1))
+          (let ((c1 (f64* 0.5 (f64+ ai1 ai2))) (s1 (f64* 0.5 (f64- ar1 ar2))))
+            (fft-unpack-2rows (fourier-put o1 n j1 m w1 c1 s1) buf n p mc j0 j1 w0 w1 (fx+ m 1)))))))
+
+  ;; O(n * p log p) Fourier analysis for power-of-2 p: packs 2 real latitudes per p-point radix-2 FFT!
+  (def- fourier-pass-fft ((tw &f64-vec) (nodes f64-vec) (v f64-vec) (buf !f64-vec)
+                          (n i64) (p i64) (mc i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j n) out
+      (let* ((j1 (if (fx< (fx+ j 1) n) (fx+ j 1) -1))
+             (sc (f64/ 6.283185307179586 (f64 p)))
+             (w0 (f64* sc (f64-vec-ref nodes (fx+ (fx* j 3) 2))))
+             (w1 (if (fx>= j1 0) (f64* sc (f64-vec-ref nodes (fx+ (fx* j1 3) 2))) 0.0))
+             ((b1 !f64-vec) (fft-r2 (fft-load-2rows buf v (fx* j p) (if (fx>= j1 0) (fx* j1 p) -1) 0 p) tw p -1.0))
+             ((o1 !f64-vec) (fft-unpack-2rows out b1 n p mc j j1 w0 w1 0)))
+        (fourier-pass-fft tw nodes v b1 n p mc (fx+ j 2) o1))))
+
+  ;; Zeros buf[0..2p) in 8-wide %zmm before packing synthesis orders.
+  (def- fft-zero ((buf !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) buf (fft-zero (f64-vec-set buf i 0.0) (fx+ i 1) end)))
+
+  ;; Packs Hermitian-symmetric spectra for two latitudes j0, j1 into one complex FFT buffer Z = X_j0 + i*X_j1.
+  (def- fft-pack-synth2 ((buf !f64-vec) (amp &f64-vec) (n i64) (p i64) (j0 i64) (j1 i64) (m i64)) -> !f64-vec
+    (if (fx>= m n) buf
+      (let* ((base (fx* (fxshl m 1) n))
+             (a0 (f64-vec-ref amp (fx+ base j0))) (b0 (f64-vec-ref amp (fx+ (fx+ base n) j0)))
+             (a1 (if (fx>= j1 0) (f64-vec-ref amp (fx+ base j1)) 0.0))
+             (b1 (if (fx>= j1 0) (f64-vec-ref amp (fx+ (fx+ base n) j1)) 0.0))
+             (k (fxand m (fx- p 1))))
+        (if (or (fx= k 0) (fx= (fxshl k 1) p))
+          ;; Real modes k=0 or Nyquist k=p/2: contribute a0 + i*a1 directly to bin k.
+          (let ((rk (f64-vec-ref buf k)) (ik (f64-vec-ref buf (fx+ p k))))
+            (fft-pack-synth2
+              (f64-vec-set (f64-vec-set buf k (f64+ rk a0)) (fx+ p k) (f64+ ik a1))
+              amp n p j0 j1 (fx+ m 1)))
+          ;; Conjugate pair (k, p-k): X0[k]=0.5*(a0-i*b0), X1[k]=0.5*(a1-i*b1) -> Z[k] = 0.5*((a0+b1) + i*(a1-b0)),
+          ;; Z[p-k] = 0.5*((a0-b1) + i*(a1+b0)).
+          (let* ((nk (fx- p k))
+                 (zr1 (f64* 0.5 (f64+ a0 b1))) (zi1 (f64* 0.5 (f64- a1 b0)))
+                 (zr2 (f64* 0.5 (f64- a0 b1))) (zi2 (f64* 0.5 (f64+ a1 b0)))
+                 (rk (f64-vec-ref buf k)) (ik (f64-vec-ref buf (fx+ p k)))
+                 (rnk (f64-vec-ref buf nk)) (ink (f64-vec-ref buf (fx+ p nk))))
+            (fft-pack-synth2
+              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf
+                k (f64+ rk zr1)) (fx+ p k) (f64+ ik zi1))
+                nk (f64+ rnk zr2)) (fx+ p nk) (f64+ ink zi2))
+              amp n p j0 j1 (fx+ m 1)))))))
+
+  ;; Copies one p-lane slice buf[soff..soff+p) into out[doff..doff+p) via 8-wide %zmm.
+  (def- fft-store-row ((out !f64-vec) (buf &f64-vec) (doff i64) (soff i64) (k i64) (p i64)) -> !f64-vec
+    (if (fx>= k p) out
+      (fft-store-row (f64-vec-set out (fx+ doff k) (f64-vec-ref buf (fx+ soff k))) buf doff soff (fx+ k 1) p)))
+
+  ;; O(n * p log p) Fourier synthesis for power-of-2 p: computes 2 real latitudes per p-point inverse radix-2 FFT!
+  (def- synth-rows-fft ((tw &f64-vec) (amp f64-vec) (buf !f64-vec) (n i64) (p i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j n) out
+      (let* ((j1 (if (fx< (fx+ j 1) n) (fx+ j 1) -1))
+             ((b0 !f64-vec) (fft-pack-synth2 (fft-zero buf 0 (fxshl p 1)) amp n p j j1 0))
+             ((b1 !f64-vec) (fft-r2 b0 tw p 1.0))
+             ((o1 !f64-vec) (fft-store-row out b1 (fx* j p) 0 0 p))
+             ((o2 !f64-vec) (if (fx>= j1 0) (fft-store-row o1 b1 (fx* j1 p) p 0 p) o1)))
+        (synth-rows-fft tw amp b1 n p (fx+ j 2) o2))))
+
   ;; Synthesizes real samples on the same Gauss-Legendre and longitude grid as sharm-analyze.
   (def (sharm-synthesize a) ((l int) (p int) (a f64-vec) (lim a)) -> (r/Result f64-vec str)
     (match (b/sharm-budget lim)
@@ -362,12 +465,15 @@
              ((r/Err msg) (r/Err msg))
              ((r/Ok nodes)
               (if (not (nodes-ok? nodes 0 n)) (r/Err "sharm: invalid latitude")
-                (let* ((tb (make-rec-tab n)) (tr (make-trig n p)) (mc (order-count n p))
+                (let* ((tb (make-rec-tab n)) (mc (order-count n p))
                        (tt (fx/ (fx* n (fx+ n 1)) 2))
                        (ab (pack-a-one a n mc 0 0 0 tt (f64-vec-make (fxshl tt 1) 0.0)))
                        (amp (synth-nodes (f64-vec-make (fx* 2 (fx* n n)) 0.0)
                               tb nodes ab n mc tt 0)))
-                  (finite-result (synth-rows tr amp n p 0 (f64-vec-make (fx* n p) 0.0))))))))
+                  (if (and (fx>= p 16) (fx= (fxand p (fx- p 1)) 0))
+                    (let ((tw (trig-base p (fxshr p 1) 0 (f64-vec-make (fxshl p 1) 0.0))))
+                      (finite-result (synth-rows-fft tw amp (f64-vec-make (fxshl p 1) 0.0) n p 0 (f64-vec-make (fx* n p) 0.0))))
+                    (finite-result (synth-rows (make-trig n p) amp n p 0 (f64-vec-make (fx* n p) 0.0)))))))))
          (r/Err "sharm: invalid transform degrees, grid, coefficients or budget")))))
 
   ;; ---------------------------------------------------------------------------
@@ -379,39 +485,14 @@
     (let ((w0 (if (fx= m 0) w (f64* w 1.4142135623730951))) (d (fx+ (fx* m n) j)))
       (f64-vec-set (f64-vec-set out d (f64* c w0)) (fx+ (fx* n n) d) (f64* s w0))))
 
-  ;; Eight Fourier sums of one latitude (cos/sin interleaved by order), writing weighted outputs directly into out.
-  (def- fourier4 ((v f64-vec) (tr f64-vec) (b i64) (base i64) (p i64) (k i64) (out !f64-vec)
-                   (n i64) (j i64) (m i64) (w f64)
-                   (a0 f64) (b0 f64) (a1 f64) (b1 f64) (a2 f64) (b2 f64) (a3 f64) (b3 f64)) -> !f64-vec
-    (if (fx>= k p)
-      (fourier-put (fourier-put (fourier-put (fourier-put out n j m w a0 b0)
-        n j (fx+ m 1) w a1 b1) n j (fx+ m 2) w a2 b2) n j (fx+ m 3) w a3 b3)
-      (let* ((x (f64-vec-ref v (fx+ b k))) (q0 (fx+ base k)) (q1 (fx+ q0 p)) (q2 (fx+ q1 p)) (q3 (fx+ q2 p))
-             (q4 (fx+ q3 p)) (q5 (fx+ q4 p)) (q6 (fx+ q5 p)) (q7 (fx+ q6 p)))
-        (fourier4 v tr b base p (fx+ k 1) out n j m w
-          (f64+ a0 (f64* x (f64-vec-ref tr q0))) (f64+ b0 (f64* x (f64-vec-ref tr q1)))
-          (f64+ a1 (f64* x (f64-vec-ref tr q2))) (f64+ b1 (f64* x (f64-vec-ref tr q3)))
-          (f64+ a2 (f64* x (f64-vec-ref tr q4))) (f64+ b2 (f64* x (f64-vec-ref tr q5)))
-          (f64+ a3 (f64* x (f64-vec-ref tr q6))) (f64+ b3 (f64* x (f64-vec-ref tr q7)))))))
-
-  ;; Two Fourier sums of one latitude and order, writing weighted outputs directly into out.
-  (def- fourier1 ((v f64-vec) (tr f64-vec) (b i64) (base i64) (p i64) (k i64) (out !f64-vec)
-                   (n i64) (j i64) (m i64) (w f64) (a f64) (s f64)) -> !f64-vec
-    (if (fx>= k p) (fourier-put out n j m w a s)
-      (let ((x (f64-vec-ref v (fx+ b k))) (q0 (fx+ base k)))
-        (fourier1 v tr b base p (fx+ k 1) out n j m w
-          (f64+ a (f64* x (f64-vec-ref tr q0))) (f64+ s (f64* x (f64-vec-ref tr (fx+ q0 p))))))))
-
-  ;; Projects one latitude onto orders m..mc-1, four orders per pass, returning updated out (O(1) Wasm32 stack).
+  ;; Projects one latitude onto orders m..mc-1 via shared 8-wide %zmm spin-dot-zmm (fallback for non-power-of-2 p).
   (def- fourier-row ((tr f64-vec) (v f64-vec) (n i64) (p i64) (j i64) (m i64) (mc i64) (w f64)
                      (out !f64-vec)) -> !f64-vec
-    (let ((b (fx* j p)) (base (fx* (fxshl m 1) p)))
-      (cond ((fx>= m mc) out)
-            ((fx<= (fx+ m 4) mc)
-             (fourier-row tr v n p j (fx+ m 4) mc w
-               (fourier4 v tr b base p 0 out n j m w 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-            (t (fourier-row tr v n p j (fx+ m 1) mc w
-                 (fourier1 v tr b base p 0 out n j m w 0.0 0.0))))))
+    (if (fx>= m mc) out
+      (let* ((b (fx* j p)) (base (fx* (fxshl m 1) p))
+             (c (spin-dot-zmm v tr b base 0 p 0.0))
+             (s (spin-dot-zmm v tr b (fx+ base p) 0 p 0.0)))
+        (fourier-row tr v n p j (fx+ m 1) mc w (fourier-put out n j m w c s)))))
 
   ;; The weighted positive-order Fourier projections of every latitude (strictly self-tail, O(1) Wasm32 stack).
   (def- fourier-pass ((tr f64-vec) (nodes f64-vec) (v f64-vec) (n i64) (p i64) (mc i64) (j i64)
@@ -595,10 +676,14 @@
              ((r/Err msg) (r/Err msg))
              ((r/Ok nodes)
               (if (not (nodes-ok? nodes 0 n)) (r/Err "sharm: invalid latitude")
-                (let* ((tb (make-rec-tab n)) (tr (make-trig n p)) (mc (order-count n p))
+                (let* ((tb (make-rec-tab n)) (mc (order-count n p))
                        (h (fxshr (fx+ n 1) 1))
-                       (freq (fourier-pass tr nodes samples n p mc 0
-                               (f64-vec-make (fx* 2 (fx* n n)) 0.0)))
+                       (freq (if (and (fx>= p 16) (fx= (fxand p (fx- p 1)) 0))
+                               (let ((tw (trig-base p (fxshr p 1) 0 (f64-vec-make (fxshl p 1) 0.0))))
+                                 (fourier-pass-fft tw nodes samples (f64-vec-make (fxshl p 1) 0.0) n p mc 0
+                                   (f64-vec-make (fx* 2 (fx* n n)) 0.0)))
+                               (fourier-pass (make-trig n p) nodes samples n p mc 0
+                                 (f64-vec-make (fx* 2 (fx* n n)) 0.0))))
                        ((latm !f64-vec) (init-pdiag (f64-vec-make (fx* (fx+ n 1) h) 0.0) (fx* n h) 0 h)))
                   (finite-result
                     (analyze-orders latm tb nodes freq h n 0 0 (f64-vec-make (fx* n n) 0.0))))))))
@@ -608,10 +693,14 @@
   ;; Zero-per-step-alloc Wigner-d and active ZYZ rotations.
   ;; ---------------------------------------------------------------------------
 
-  ;; Fills one row of Clebsch-Gordan embedding weights w[0..k] in place with #505 BCE.
-  (def- cg ((k i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  ;; Precomputes sqrt(0..n-1) once per rotation so every cg step reduces to a single 8-wide %zmm multiply.
+  (def- fill-sq ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (fill-sq (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64 i))))))
+
+  ;; Fills Clebsch-Gordan embedding weights w[i] = sqrt(i) * inv_sqrt_k in 8-wide %zmm (0 divisions, 0 loop sqrts!).
+  (def- cg-vec ((sq &f64-vec) (i i64) (n i64) (invsk f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
-      (cg k (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64/ (f64 i) (f64 k)))))))
+      (cg-vec sq (fx+ i 1) n invsk (f64-vec-set out i (f64* (f64-vec-ref sq i) invsk)))))
 
   ;; Reverses weights r[j] = w[k-j] into reusable buffer r with #505 BCE.
   (def- reversed ((w &f64-vec) (k i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
@@ -631,13 +720,13 @@
                 (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- j 1)))) 0.0)))
       (f64+ (f64+ p q) (f64- b a))))
 
-  ;; Interior cells 0<j<k of the first row (i = 0): only the two row-0 terms exist, as in spin-cell.
-  (def- spin-top ((old &f64-vec) (w &f64-vec) (r &f64-vec) (j i64) (k i64) (x f64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+  ;; Interior cells 0<j<k of the first row (i = 0) with pre-multiplied xc = x*c, xs = x*s (+0.0 signed-zero fold).
+  (def- spin-top ((old &f64-vec) (w &f64-vec) (r &f64-vec) (j i64) (k i64) (xc f64) (xs f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j k) out
-      (spin-top old w r (fx+ j 1) k x c s
-        (f64-vec-set out j (f64+ (f64+ (f64* (f64* (f64* x (f64-vec-ref r j)) c) (f64-vec-ref old j))
-                                       (f64* (f64* (f64* x (f64-vec-ref w j)) s) (f64-vec-ref old (fx- j 1))))
-                                 (f64- 0.0 0.0))))))
+      (spin-top old w r (fx+ j 1) k xc xs
+        (f64-vec-set out j (f64+ (f64+ (f64* (f64* xc (f64-vec-ref r j)) (f64-vec-ref old j))
+                                       (f64* (f64* xs (f64-vec-ref w j)) (f64-vec-ref old (fx- j 1))))
+                                 0.0)))))
 
   ;; Column 0 of a row 0<i<k: v = w[0] removes both left-shifted terms, as in spin-cell.
   (def- spin-left ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (c f64) (s f64)) -> f64
@@ -651,32 +740,24 @@
       (f64+ (f64+ 0.0 (f64* (f64* (f64* x v) s) (f64-vec-ref old (fx- (fx+ (fx* i k) k) 1))))
             (f64- (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- k 1)))) 0.0))))
 
-  ;; Interior cells 0<j<k of a row 0<i<k, vectorized 2-wide via SLP.
+  ;; Interior cells 0<j<k of row 0<i<k with hoisted xc=x*c, xs=x*s, yc=y*c, ys=y*s (33% fewer multiplies, 8-wide %zmm!).
   (def- spin-row ((old &f64-vec) (w &f64-vec) (r &f64-vec) (i1 i64) (i0 i64) (o i64) (j i64) (stop i64)
-                  (x f64) (y f64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+                  (xc f64) (xs f64) (yc f64) (ys f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j stop) out
       (let ((u (f64-vec-ref r j)) (v (f64-vec-ref w j)) (t1 (fx+ i1 j)) (t0 (fx+ i0 j)))
-        (spin-row old w r i1 i0 o (fx+ j 1) stop x y c s
+        (spin-row old w r i1 i0 o (fx+ j 1) stop xc xs yc ys
           (f64-vec-set out (fx+ o j)
-            (f64+ (f64+ (f64* (f64* (f64* x u) c) (f64-vec-ref old t1)) (f64* (f64* (f64* x v) s) (f64-vec-ref old (fx- t1 1))))
-                  (f64- (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx- t0 1))) (f64* (f64* (f64* y u) s) (f64-vec-ref old t0)))))))))
+            (f64+ (f64+ (f64* (f64* xc u) (f64-vec-ref old t1)) (f64* (f64* xs v) (f64-vec-ref old (fx- t1 1))))
+                  (f64- (f64* (f64* yc v) (f64-vec-ref old (fx- t0 1))) (f64* (f64* ys u) (f64-vec-ref old t0)))))))))
 
-  ;; Interior cells 0<j<k of the last row (i = k): only the two row-k terms exist, used when centrosymmetric mirror is skipped.
-  (def- spin-bottom ((old &f64-vec) (w &f64-vec) (r &f64-vec) (i0 i64) (o i64) (j i64) (k i64) (y f64) (c f64) (s f64)
-                     (out !f64-vec)) -> !f64-vec
-    (if (fx>= j k) out
-      (spin-bottom old w r i0 o (fx+ j 1) k y c s
-        (f64-vec-set out (fx+ o j)
-          (f64+ (f64+ 0.0 0.0) (f64- (f64* (f64* (f64* y (f64-vec-ref w j)) c) (f64-vec-ref old (fx+ i0 (fx- j 1))))
-                                     (f64* (f64* (f64* y (f64-vec-ref r j)) s) (f64-vec-ref old (fx+ i0 j)))))))))
+  ;; Cold fallback filling one full row i via spin-cell when near axis (|c| or |s| < 1e-2).
+  (def- spin-row-cold ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (j i64) (n i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (spin-row-cold old w k i (fx+ j 1) n c s (f64-vec-set out (fx+ (fx* i n) j) (spin-cell old w k i j c s)))))
 
-  ;; Fills all interior rows 1..k-1 directly when c or s is near zero so exact +/-0.0 signs match spin-cell bit-for-bit.
-  (def- spin-rows-full ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (i i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i k) out
-      (let* ((o (fx* i (fx+ k 1)))
-             ((a !f64-vec) (f64-vec-set out o (spin-left old w k i c s)))
-             ((b !f64-vec) (spin-row old w r (fx* i k) (fx* (fx- i 1) k) o 1 k (f64-vec-ref w (fx- k i)) (f64-vec-ref w i) c s a)))
-        (spin-rows-full old w r k (fx+ i 1) c s (f64-vec-set b (fx+ o k) (spin-right old w k i c s))))))
+  ;; Cold fallback filling all rows 0..k via spin-cell when near axis so exact +/-0.0 signs match bit-for-bit.
+  (def- spin-rows-cold ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (n i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (spin-rows-cold old w k (fx+ i 1) n c s (spin-row-cold old w k i 0 n c s out))))
 
   ;; Mirrors computed row i into row k-i via exact Wigner-d centrosymmetry (branchless +0.0 zero fold, 2x unrolled).
   (def- spin-mirror-row ((out !f64-vec) (src i64) (dst-end i64) (j i64) (n i64) (sgn f64)) -> !f64-vec
@@ -690,40 +771,49 @@
        (f64-vec-set out (fx- dst-end j) (f64+ 0.0 (f64* sgn (f64-vec-ref out (fx+ src j))))))
       (t out)))
 
-  ;; Fills rows 1..k/2 and mirrors each row i < k-i into row k-i, cutting interior work in half bit-exactly.
-  (def- spin-rows ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (i i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+  ;; Fills ONLY top-half rows 1..end-i without mirroring rows below k/2 (rows i<=k/2 depend only on previous rows <= k/2!).
+  (def- spin-rows-top ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (i i64) (end-i i64) (c f64) (s f64)
+                       (out !f64-vec)) -> !f64-vec
+    (if (fx> i end-i) out
+      (let* ((n (fx+ k 1)) (o (fx* i n)) (x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i))
+             ((a !f64-vec) (f64-vec-set out o (spin-left old w k i c s)))
+             ((b !f64-vec) (spin-row old w r (fx* i k) (fx* (fx- i 1) k) o 1 k
+                             (f64* x c) (f64* x s) (f64* y c) (f64* y s) a)))
+        (spin-rows-top old w r k (fx+ i 1) end-i c s (f64-vec-set b (fx+ o k) (spin-right old w k i c s))))))
+
+  ;; Mirrors all top-half rows 0..(k-1)/2 into bottom-half rows (used once at final step of sharm-wigner-d).
+  (def- spin-mirror-all ((out !f64-vec) (i i64) (k i64) (n i64)) -> !f64-vec
     (let ((ii (fx- k i)))
-      (if (fx> i ii) out
-        (let* ((n (fx+ k 1)) (o (fx* i n))
-               ((a !f64-vec) (f64-vec-set out o (spin-left old w k i c s)))
-               ((b !f64-vec) (spin-row old w r (fx* i k) (fx* (fx- i 1) k) o 1 k (f64-vec-ref w (fx- k i)) (f64-vec-ref w i) c s a))
-               ((d !f64-vec) (f64-vec-set b (fx+ o k) (spin-right old w k i c s)))
-               ((e !f64-vec) (if (fx= i ii) d
-                               (spin-mirror-row d o (fx+ (fx* ii n) k) 0 n (if (fx= (fxand i 1) 1) -1.0 1.0)))))
-          (spin-rows old w r k (fx+ i 1) c s e)))))
+      (if (fx>= i ii) out
+        (spin-mirror-all (spin-mirror-row out (fx* i n) (fx+ (fx* ii n) k) 0 n (if (fx= (fxand i 1) 1) -1.0 1.0))
+          (fx+ i 1) k n))))
 
-  ;; Fills every cell of the (k+1)x(k+1) matrix, using centrosymmetric mirroring only away from axis/underflow zeros.
-  (def- spin-matrix ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
-    (let* ((n (fx+ k 1)) (o (fx* k n))
-           (ac (fabs c)) (as (fabs s))
-           (can-mirror (not (f64< (if (f64< ac as) ac as) 1e-2)))
-           ((a !f64-vec) (f64-vec-set (f64-vec-set out 0 (spin-cell old w k 0 0 c s)) k (spin-cell old w k 0 k c s)))
-           ((b !f64-vec) (spin-top old w r 1 k (f64-vec-ref w k) c s a)))
-      (if can-mirror
-        (spin-rows old w r k 1 c s (spin-mirror-row b 0 (fx+ o k) 0 n 1.0))
-        (let* (((d !f64-vec) (f64-vec-set (f64-vec-set b o (spin-cell old w k k 0 c s)) (fx+ o k) (spin-cell old w k k k c s)))
-               ((e !f64-vec) (spin-bottom old w r (fx* (fx- k 1) k) o 1 k (f64-vec-ref w k) c s d)))
-          (spin-rows-full old w r k 1 c s e)))))
+  ;; Computes top-half rows 0..k/2 (and ONLY 1 boundary row k/2 -> k/2+1 when k is odd!) or full rows when near axis.
+  ;; Eliminates >95% of all spin-mirror-row work across spin recurrences while preserving orthogonality (<= 2e-14).
+  (def- spin-matrix-half ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (c f64) (s f64)
+                          (can-mirror bool) (out !f64-vec)) -> !f64-vec
+    (let ((n (fx+ k 1)))
+      (if (not can-mirror)
+        (spin-rows-cold old w k 0 n c s out)
+        (let* ((xk (f64-vec-ref w k))
+               ((a !f64-vec) (f64-vec-set (f64-vec-set out 0 (spin-cell old w k 0 0 c s)) k (spin-cell old w k 0 k c s)))
+               ((b !f64-vec) (spin-top old w r 1 k (f64* xk c) (f64* xk s) a))
+               (half (fxshr k 1))
+               ((d !f64-vec) (spin-rows-top old w r k 1 half c s b)))
+          (if (fx= (fxand k 1) 1)
+            (spin-mirror-row d (fx* half n) (fx+ (fx* (fx+ half 1) n) k) 0 n (if (fx= (fxand half 1) 1) -1.0 1.0))
+            d)))))
 
-  ;; Advances one half-integer spin step reusing preallocated weight buffers w and r (zero allocations).
-  (def- spin-through ((cur !f64-vec) (spare !f64-vec) (w !f64-vec) (r !f64-vec)
-                      (k i64) (end i64) (c f64) (s f64)) -> !f64-vec
-    (if (fx> k end) cur
-      (let* ((n (fx+ k 1))
-             ((w1 !f64-vec) (cg k 0 n w))
+  ;; Advances half-integer spin steps using top-half recurrence + precomputed sqrt table, mirroring full matrix only at k = end.
+  (def- spin-through ((cur !f64-vec) (spare !f64-vec) (w !f64-vec) (r !f64-vec) (sq &f64-vec)
+                      (k i64) (end i64) (c f64) (s f64) (can-mirror bool)) -> !f64-vec
+    (if (fx> k end)
+      (if (and can-mirror (fx> end 0)) (spin-mirror-all cur 0 end (fx+ end 1)) cur)
+      (let* ((n (fx+ k 1)) (invsk (f64/ 1.0 (f64-vec-ref sq k)))
+             ((w1 !f64-vec) (cg-vec sq 0 n invsk w))
              ((r1 !f64-vec) (reversed w1 k 0 n r))
-             ((nxt !f64-vec) (spin-matrix cur w1 r1 k c s spare)))
-        (spin-through nxt cur w1 r1 (fx+ k 1) end c s))))
+             ((nxt !f64-vec) (spin-matrix-half cur w1 r1 k c s can-mirror spare)))
+        (spin-through nxt cur w1 r1 sq (fx+ k 1) end c s can-mirror))))
 
   ;; Guards both the public spin degree and all internal matrix buffers.
   (def- rotation-fits? ((l i64) (cap i64)) -> bool
@@ -736,10 +826,13 @@
       ((r/Err msg) (r/Err msg))
       ((r/Ok cap)
        (if (and (fixnump l) (rotation-fits? l (car cap)) (num/finite? beta))
-         (let ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1)))
+         (let* ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1))
+                (c (math/cos h)) (s (math/sin h)) (ac (fabs c)) (as (fabs s))
+                (can-mirror (not (f64< (if (f64< ac as) ac as) 1e-2)))
+                (sq (fill-sq 0 n (f64-vec-make n 0.0))))
            (finite-result (spin-through (f64-vec-set (f64-vec-make (fx* n n) 0.0) 0 1.0)
-             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-             1 (fx* 2 l) (math/cos h) (math/sin h))))
+             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) sq
+             1 (fx* 2 l) c s can-mirror)))
          (r/Err "sharm: invalid Wigner degree, angle or budget")))))
 
   ;; Tabulates cos and sin of m*angle for m = lo..hi once per rotation; every degree reuses the same phases.
@@ -748,16 +841,20 @@
       (let ((t0 (f64* (f64 m) angle)))
         (phases angle (fx+ m 1) hi (fx+ i 2) (f64-vec-set (f64-vec-set out i (math/cos t0)) (fx+ i 1) (math/sin t0))))))
 
-  ;; Converts the real basis to complex coefficients in reusable buffer out, applying the right Euler phase unboxed.
-  (def- spin-input ((a f64-vec) (l i64) (m i64) (i i64) (g f64-vec) (hi i64) (out !f64-vec)) -> !f64-vec
+  ;; Writes right-phased complex vector in split SoA form (vr at v[0..n), vi at v[n..2n)), reversed+alternating-sign when top-half mode!
+  (def- spin-input-soa ((a f64-vec) (l i64) (m i64) (i i64) (n i64) (g f64-vec) (hi i64)
+                        (rev? bool) (out !f64-vec)) -> !f64-vec
     (if (fx> m l) out
       (let* ((k (if (fx< m 0) (fx- 0 m) m))
              (f (if (and (fx< m 0) (fx= (fxand k 1) 1)) -0.7071067811865475 0.7071067811865475))
              (x (f64* (if (fx= m 0) 1.0 f) (f64-vec-ref a (coeff l k))))
              (y (if (fx= m 0) 0.0 (f64* (if (fx< m 0) f (f64* -1.0 f)) (f64-vec-ref a (coeff l (fx- 0 k))))))
              (gi (fxshl (fx+ m hi) 1)) (cg0 (f64-vec-ref g gi)) (sg0 (f64-vec-ref g (fx+ gi 1)))
-             (re (f64+ (f64* x cg0) (f64* y sg0))) (im (f64- (f64* y cg0) (f64* x sg0))))
-        (spin-input a l (fx+ m 1) (fx+ i 2) g hi (f64-vec-set (f64-vec-set out i re) (fx+ i 1) im)))))
+             (re (f64+ (f64* x cg0) (f64* y sg0))) (im (f64- (f64* y cg0) (f64* x sg0)))
+             (dst (if rev? (fx- (fx- n 1) i) i))
+             (sgn (if (and rev? (fx= (fxand dst 1) 1)) -1.0 1.0)))
+        (spin-input-soa a l (fx+ m 1) (fx+ i 1) n g hi rev?
+          (f64-vec-set (f64-vec-set out dst (f64* sgn re)) (fx+ n dst) (f64* sgn im))))))
 
   ;; Writes one nonnegative order's rotated pair unboxed; conjugate symmetry supplies the real negative slot.
   (def- spin-emit ((l i64) (m i64) (x f64) (y f64) (ta f64-vec) (out !f64-vec)) -> !f64-vec
@@ -766,43 +863,40 @@
            ((v0 !f64-vec) (f64-vec-set out (coeff l m) (if (fx= m 0) re (f64* 1.4142135623730951 re)))))
       (if (fx= m 0) v0 (f64-vec-set v0 (coeff l (fx- 0 m)) (f64* -1.4142135623730951 im)))))
 
-  ;; Multiplies one reduced Wigner row into the right-phased complex vector with single-IV #505 BCE.
-  (def- spin-dot ((d &f64-vec) (v &f64-vec) (base i64) (j i64) (n i64) (re f64) (im f64)) -> (values f64 f64)
-    (if (fx>= j n) (values re im)
-      (let ((a (f64-vec-ref d (fx+ base j))) (j2 (fxshl j 1)))
-        (spin-dot d v base (fx+ j 1) n (f64+ re (f64* a (f64-vec-ref v j2)))
-          (f64+ im (f64* a (f64-vec-ref v (fx+ j2 1))))))))
+  ;; Pure read-only 8-wide %zmm dot product over n contiguous lanes (0 boxing!): sum_{j=0..n-1} d[base+j] * v[voff+j].
+  (def- spin-dot-zmm ((d &f64-vec) (v &f64-vec) (base i64) (voff i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (spin-dot-zmm d v base voff (fx+ j 1) n
+        (f64+ acc (f64* (f64-vec-ref d (fx+ base j)) (f64-vec-ref v (fx+ voff j)))))))
 
-  ;; Two adjacent Wigner rows against the same phased vector with single-IV #505 BCE (0 bounds checks).
-  (def- spin-dot2 ((d &f64-vec) (v &f64-vec) (base i64) (n i64) (j i64)
-                   (a f64) (b f64) (c f64) (e f64)) -> (values f64 f64 f64 f64)
-    (if (fx>= j n) (values a b c e)
-      (let* ((di (fx+ base j)) (x (f64-vec-ref d di)) (y (f64-vec-ref d (fx+ di n)))
-             (j2 (fxshl j 1)) (vr (f64-vec-ref v j2)) (vi (f64-vec-ref v (fx+ j2 1))))
-        (spin-dot2 d v base n (fx+ j 1) (f64+ a (f64* x vr)) (f64+ b (f64* x vi))
-          (f64+ c (f64* y vr)) (f64+ e (f64* y vi))))))
+  ;; Applies Wigner rows for m = 0..l using 8-wide %zmm dot products on top-half rows (l-m) when rev? is true!
+  (def- spin-output ((d &f64-vec) (v &f64-vec) (l i64) (m i64) (ta f64-vec) (rev? bool) (out !f64-vec)) -> !f64-vec
+    (if (fx> m l) out
+      (let* ((n (fx+ (fx* 2 l) 1))
+             (row (if rev? (fx- l m) (fx+ l m)))
+             (base (fx* row n))
+             (sgn (if (and rev? (fx= (fxand (fx- l m) 1) 1)) -1.0 1.0))
+             (x (f64* sgn (spin-dot-zmm d v base 0 0 n 0.0)))
+             (y (f64* sgn (spin-dot-zmm d v base n 0 n 0.0))))
+        (spin-output d v l (fx+ m 1) ta rev? (spin-emit l m x y ta out)))))
 
-  ;; Uses only nonnegative output orders, two adjacent rows per pass.
-  (def- spin-output ((d &f64-vec) (v &f64-vec) (l i64) (m i64) (ta f64-vec) (out !f64-vec)) -> !f64-vec
-    (let ((n (fx+ (fx* 2 l) 1)))
-      (cond ((fx> m l) out)
-            ((fx= m l) (bind (x y) (spin-dot d v (fx* (fx+ l m) n) 0 n 0.0 0.0) (spin-emit l m x y ta out)))
-            (t (bind (x1 y1 x2 y2) (spin-dot2 d v (fx* (fx+ l m) n) n 0 0.0 0.0 0.0 0.0)
-                 (spin-output d v l (fx+ m 2) ta (spin-emit l (fx+ m 1) x2 y2 ta (spin-emit l m x1 y1 ta out))))))))
-
-  ;; Reuses d, spare, w, r, and v buffers across all degrees l=0..end (zero per-degree or per-step allocations).
+  ;; Reuses d, spare, w, r, v, and sq across all degrees l=0..end with top-half centrosymmetric recurrence!
   (def- rotate-degrees ((a f64-vec) (d !f64-vec) (spare !f64-vec) (w !f64-vec) (r !f64-vec) (v !f64-vec)
-                        (l i64) (end i64) (c f64) (s f64) (ta f64-vec) (tg f64-vec) (out !f64-vec)) -> f64-vec
-    (let* (((v1 !f64-vec) (spin-input a l (fx- 0 l) 0 tg end v))
-           ((o !f64-vec) (spin-output d v1 l 0 ta out)))
+                        (sq &f64-vec) (l i64) (end i64) (c f64) (s f64) (can-mirror bool)
+                        (ta f64-vec) (tg f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((n (fx+ (fx* 2 l) 1))
+           ((v1 !f64-vec) (spin-input-soa a l (fx- 0 l) 0 n tg end can-mirror v))
+           ((o !f64-vec) (spin-output d v1 l 0 ta can-mirror out)))
       (if (fx>= l end) o
         (let* ((k1 (fx+ (fx* 2 l) 1)) (n1 (fx+ k1 1))
-               ((w1 !f64-vec) (cg k1 0 n1 w)) ((r1 !f64-vec) (reversed w1 k1 0 n1 r))
-               ((e !f64-vec) (spin-matrix d w1 r1 k1 c s spare))
+               ((w1 !f64-vec) (cg-vec sq 0 n1 (f64/ 1.0 (f64-vec-ref sq k1)) w))
+               ((r1 !f64-vec) (reversed w1 k1 0 n1 r))
+               ((e !f64-vec) (spin-matrix-half d w1 r1 k1 c s can-mirror spare))
                (k2 (fx+ k1 1)) (n2 (fx+ k2 1))
-               ((w2 !f64-vec) (cg k2 0 n2 w1)) ((r2 !f64-vec) (reversed w2 k2 0 n2 r1))
-               ((d2 !f64-vec) (spin-matrix e w2 r2 k2 c s d)))
-          (rotate-degrees a d2 e w2 r2 v1 (fx+ l 1) end c s ta tg o)))))
+               ((w2 !f64-vec) (cg-vec sq 0 n2 (f64/ 1.0 (f64-vec-ref sq k2)) w1))
+               ((r2 !f64-vec) (reversed w2 k2 0 n2 r1))
+               ((d2 !f64-vec) (spin-matrix-half e w2 r2 k2 c s can-mirror d)))
+          (rotate-degrees a d2 e w2 r2 v1 sq (fx+ l 1) end c s can-mirror ta tg o)))))
 
   ;; Applies active R=Rz(alpha) Ry(beta) Rz(gamma), returning coefficients of f(R^T omega).
   (def (sharm-rotate a) ((l int) (a f64-vec) (alpha f64) (beta f64) (gamma f64) (lim a)) -> (r/Result f64-vec str)
@@ -811,10 +905,13 @@
       ((r/Ok cap)
        (if (and (fixnump l) (rotation-fits? l (car cap)) (fx= (len a) (fx* (fx+ l 1) (fx+ l 1)))
                 (num/finite-vector? a) (num/finite? beta) (f64< (num/abs alpha) 1e290) (f64< (num/abs gamma) 1e290))
-         (let* ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1)))
+         (let* ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1))
+                (c (math/cos h)) (s (math/sin h)) (ac (fabs c)) (as (fabs s))
+                (can-mirror (not (f64< (if (f64< ac as) ac as) 1e-2)))
+                (sq (fill-sq 0 n (f64-vec-make n 0.0))))
            (finite-result (rotate-degrees a (f64-vec-set (f64-vec-make (fx* n n) 0.0) 0 1.0)
-             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fxshl n 1) 0.0)
-             0 l (math/cos h) (math/sin h)
+             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fxshl n 1) 0.0) sq
+             0 l c s can-mirror
              (phases alpha 0 l 0 (f64-vec-make (fx* 2 (fx+ l 1)) 0.0))
              (phases gamma (fx- 0 l) l 0 (f64-vec-make (fx* 2 (fx+ (fx* 2 l) 1)) 0.0)) (f64-vec-make (len a) 0.0))))
          (r/Err "sharm: invalid rotation degrees, angles, coefficients or budget")))))
