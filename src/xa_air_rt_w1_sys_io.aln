@@ -250,7 +250,7 @@
     (parse-s "rt_w1s_str_alloc_large" (($x7 nbytes file_snapshot)) (val) nil
       "(routine\"rt_w1s_str_alloc_large\"(($x7 nbytes file_snapshot))->(val)(if(or(< nbytes 0)(u> nbytes
   536870888))(progn(call-void\"rt_prim_oob\")(ret(nil))))($x14(== nbytes 0)(data\"rt_d_empty\"))(let((totb
-  i64(and(+ nbytes 24)-8)))(impl(wasm32(progn))(portable(if(and(!= file_snapshot 0)(u>= totb 16793600))(let((
+  i64(and(+ nbytes 24)-8)))(impl(wasm32(progn))(portable(if(and(!= file_snapshot 0)(u>= totb 12582912))(let((
   sr i64(call\"rt_w1s_worker_slab_alloc\"totb 16 nbytes)))(if(!= sr 0)(let((sp i64(and sr -2)))(if(==(and sr
   1)0)($x4(i64->ptr sp)(+ 16 nbytes)0))(ret(i64->val(or sp 2)))))))))(let*((p i64($x12 file_snapshot(call
   \"rt_w1s_file_str_storage\"totb)(call\"rt_alloc\"totb)))(pp ptr(i64->ptr p)))($x3 pp 0(or(shl totb 8)16)8

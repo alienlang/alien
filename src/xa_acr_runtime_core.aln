@@ -26,7 +26,7 @@ call-void\"rt_acr_scrub_qwords\"(+ tc 122880)16))(routine\"rt_acr_tc_ffi_release
 noguard)($x9(cur(@l(+ tc 70064)0))($x12 cur(progn(@s(+ tc 70064)0 0)(@s(+ tc 74224)0 0)(while(!= cur 0)(
 $x9(nxt(@l cur 0)sz(@l cur 8))(if(== sz 1)(progn(@s cur 16 0)(@s cur 24 0)(@s cur 32 0))(if(u>= sz 4096)(
 sys-void munmap cur sz)))(set! cur nxt))))))($x12(@l(+ tc 70080)0)(@s(+ tc 70080)0 0))($x12(@l(+ tc 73816)
-0)(@s(+ tc 73816)0 0))($x12(@l(+ tc 73824)0)(@s(+ tc 73824)0 0)))"))
+0)(@s(+ tc 73816)0 0))($x12(@l(+ tc 73824)0)(@s(+ tc 73824)0 0))($x12(@l(+ tc 73936)0)(@s(+ tc 73936)0 0)))"))
 
 ;; Emit the cold-slot ledger and actor-region allocator.
 (def- xa-acr-rt-core-slab-alloc ()
@@ -260,7 +260,7 @@ i64($x9(pg 0)(impl(apple(set! pg 16384))(portable(set! pg(call\"rt_acr_pagesz\")
 >=(@gl\"acr_tc_cache\")64))(let*((dp ptr(i64->ptr(+ mslot 24)))(d i64(-(load i64 dp 0)1)))(if(<= d -16)(
 progn(store i64 dp 0 0)(xadd i64(i64->ptr(sym-addr\"acr_tc_attached\"))0 d))(store i64 dp 0 d)))(xadd i64(
 i64->ptr(sym-addr\"acr_tc_attached\"))0 -1))(@s(+ tc 122992)0 0)(@s(+ tc 123000)0 0)($x12(@l(+ tc 73816)0)
-(@s(+ tc 73816)0 0))($x12(@l(+ tc 73824)0)(@s(+ tc 73824)0 0))(if(<=(@gla\"acr_pool_cap\")16)(call-void
+(@s(+ tc 73816)0 0))($x12(@l(+ tc 73824)0)(@s(+ tc 73824)0 0))($x12(@l(+ tc 73936)0)(@s(+ tc 73936)0 0))(if(<=(@gla\"acr_pool_cap\")16)(call-void
 \"rt_acr_tc_drop_cold_pages\"tc))($x11(!= mslot 0)(call-void\"rt_acr_mag_push\"mslot tc 122944 122952 lk(
 sym-addr\"acr_tcp_batches\"))(ret))(call-void\"rt_acr_pool_lock\"lk)(@s(+ tc 122944)0(@l fp 0))(@s fp 0 tc
 )(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_tc_fresh\"()i64(let-mv((tc i64)(fresh i64))(call

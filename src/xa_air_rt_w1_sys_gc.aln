@@ -197,6 +197,7 @@
             ($x20 (and (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 4294967295) (tc-load remset-count) 32)
             16 (shl (tc-load catch-top) 1) 24 caller_fp)
           (tc-store arena-base cur_hp) (tc-store arena-depth (+ depth 1))
+          (impl (wasm32 (progn)) (portable (store i64 (i64->ptr (+ tc 73936)) 0 0)))
           ($x12 (tc-load arena-epoch) (tc-store arena-epoch depth)) (ret))))
     (routine "rt_arena_unwind_to" (($x7 fp cb)) -> () (attrs noguard)
       ($x8
@@ -281,24 +282,25 @@
           (if (or (!= (sys prlimit64 0 res 0 (ptr->i64 rl)) 0) (u< (load i64 rl 0) need)) (ret 0))
           (set! res (if (== res 9) 2 0)))
         (ret 1)))
-    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE) on [base + skip, base + sz), so a heap region that is
-    ;; filled front to back takes one fault per 2 MiB instead of 512. Linux kernels only (Apple, Windows and Wasm32
-    ;; have none to request); never in a Tier-1 sandbox (sandbox == 2, so tight max-bytes sandboxes never inflate RSS
-    ;; by 2 MiB pages), never on an ACR green-actor TC (TC+122888 != 0) or ACR-joined native main (TC+123000 != 0,
-    ;; so ACR old-gens and linear-send mremap targets keep 4 KiB pages without faulting or splitting 2 MiB THPs, while
-    ;; stock-runtime actors, main after (self), pool workers and --lib host threads keep full #270 hints), never in a
-    ;; --sandbox-worker (its seccomp filter kills madvise; only rt_opt_sbworker processes install it) or when
-    ;; sz <= skip; errors are ignored.
+    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE, 14) on [base + skip, base + sz) when skip >= 0, or on Linux
+    ;; x86-64 commit pages in one batched syscall via MADV_POPULATE_WRITE (23) on [base, base + sz) when skip < 0. Skips
+    ;; non-Linux targets, Tier-1 sandboxes (sandbox == 2), ACR green-actor/main TCs (TC+122888/123000 != 0), and
+    ;; --sandbox-worker processes (rt_opt_sbworker != 0).
     (routine "rt_w1s_thp_hint" ((base i64) (sz i64) (skip i64)) -> ()
       (attrs noguard)
       (impl
         (linux-kernel
-          (let ((tcb i64 (tc-load base)))
-            (if (and (u> sz skip) (!= (tc-load sandbox) 2)
-                     (== (load i64 (i64->ptr (+ tcb 122888)) 0) 0)
-                     (== (load i64 (i64->ptr (+ tcb 123000)) 0) 0)
-                     (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
-              (sys-void madvise (+ base skip) (- sz skip) 14))))
+          (let* ((ta ptr (i64->ptr (+ (tc-load base) 122880)))
+                 (pop b1 (< skip 0))
+                 (sk i64 (select pop 0 skip)))
+            (impl
+              (x86-64 (progn))
+              (portable (if pop (ret))))
+            (if (and (u> sz sk) (or (not pop) (u<= sz 71307264)) (!= (tc-load sandbox) 2)
+                     (== (or (load i64 ta 8)
+                             (or (load i64 ta 120)
+                                 (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
+              (sys-void madvise (+ base sk) (- sz sk) (select pop 23 14)))))
         (portable (ret))))
     ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + sz) that collections fill front to back (an
     ;; old generation or a major GC to-space): a worker thread's region from 16 MiB up is hinted whole (pool scratch
@@ -921,8 +923,10 @@
       (store i64 (i64->ptr (+ tc 69992)) 0 lv) (ret lv)))")
     (routine "rt_w1s_sbin_bytes" ((cap i64)) -> (i64)
       (attrs noguard no-tc)
-      (let ((pgmask i64 (if (== (arch-id) 1) 16383 4095)))
-        (ret (and (+ (+ 16 (* cap 24)) pgmask) (xor pgmask -1)))))
+      (let ((n i64 (+ 16 (* cap 24))))
+        (impl
+          (aarch64 (ret (and (+ n 16383) -16384)))
+          (portable (ret (and (+ n 4095) -4096))))))
     ;; Locate an existing mapping or the first empty bucket. 50% load gives short probes.
     (routine "rt_w1s_sbin_slot" ((tab i64) (m i64)) -> (i64)
       (attrs noguard no-tc)
@@ -969,14 +973,14 @@
       ((mp ptr (i64->ptr a)) (ot i64 (shr (load i64 mp 16) 8)))
       (if (and (u>= ot 16) (u<= ot (- b 24))) (store i64 mp (+ ot 16) 0)) (store i64 mp 16 0) (store i64 mp 24 0)))
       (while (== 1 1) (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (and (u>= a 262144) (u<= a 16793600))))) (progn
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 262144) 18612224)))) (progn
       (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
       (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) ($x13 op ($x9 (prev 0 cur hd) (while (!= cur 0)
       ($x9 (nxt (load i64 (i64->ptr cur) 0)) ($x11 (== (load i64 (i64->ptr cur) 8) a)
       ($x13 prev (store i64 p 24 nxt) (store i64 (i64->ptr prev) 0 nxt)) ($x3 p 8 (- cnt 1) 16 (- tot a)) (set! res cur)
-      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 33816576 mcnt 32) (impl (static (let
+      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 37748736 mcnt 32) (impl (static (let
       ((par b1 (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0)))
-      ($x10 cap (select par 202375168 33816576) mcnt (select par 64 32)))) (portable (progn))) (if (u> b cap)
+      ($x10 cap (select par 202375168 37748736) mcnt (select par 64 32)))) (portable (progn))) (if (u> b cap)
       (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) (progn (while
       (and (!= hd 0) (or (>= cnt mcnt) (u> (+ tot b) cap))) ($x9
       (nxt (load i64 (i64->ptr hd) 0) eb (load i64 (i64->ptr hd) 8)) (store i64 (i64->ptr hd) 0 ev_h)
@@ -999,67 +1003,69 @@
         ($x9 (bytes (load i64 (i64->ptr m) 0))
           (if
             (and (!= tc 0)
-              (u>= bytes 262144)
-              (u<= bytes 16793600)
+              (u<= (- bytes 262144) 18612224)
               (!= (and (load i64 (i64->ptr m) 16) 4) 0)
               (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
               (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
               (u>= (load i64 (i64->ptr (+ tc 32)) 0) 1048576)
               (== (call "rt_w1s_max_heap_cap_tc" tc) 0))
-            ($x9 (_d (call "rt_w1s_slab_pool_op" 1 m bytes)) (set! bytes bytes))
+            (let ((_d i64 (call "rt_w1s_slab_pool_op" 1 m bytes))) (progn))
             (impl (apple (call-void "rt_pal_munmap_raw" m bytes)) (portable (sys-void munmap m bytes)))))))
     (routine "rt_w1s_slab_leaf_bytes" ((need i64))
       ->
       (i64)
       (attrs noguard no-tc)
-      ($x9 (c 1048576 t (- need 16384))
-        (while (and (u< c t) (u< c 16777216)) (set! c (shl c 1)))
-        ($x14 (u<= t c) (+ c 16384))
-        (tailcall "rt_w1s_los_map_bytes" need)))
+      (if (u<= need 1064960) (ret 1064960))
+      (if (u<= need 2113536) (ret 2113536))
+      (if (u<= need 4210688) (ret 4210688))
+      (if (u<= need 8404992) (ret 8404992))
+      (tailcall "rt_w1s_los_map_bytes" need))
     ;; Allocate a non-moving LOS slab directly for large pointer-free leaves (1..16 MiB on pool workers from rt_slab_pool,
-    ;; or >16 MiB+16 KiB..512 MiB on regular threads with 2 MiB-aligned interior THP hints and bounded LOS GC pressure).
-    ;; Opts out ACR green actors (TC+122888), ACR workers (TC+122904), and ACR native main (TC+123000) so linear-send
-    ;; mremap(MREMAP_DONTUNMAP) stays zero-copy on nursery/old-gen buffers even before the first self/spawn.
-    ;; Returns (m+16)|fresh, where bit 0 is 1 iff the backing pages came from a fresh OS-zeroed mmap, or 0 to fall back.
+    ;; or >=12 MiB..512 MiB on regular threads (>=3/4 of the 16 MiB nursery) with 2 MiB-aligned interior THP hints,
+    ;; MADV_POPULATE_WRITE on fresh <=68 MiB x86-64 vecs, header bit 1 exclusive-LOS tag for regular packed vecs, and
+    ;; adaptive LOS GC pressure max(24 MiB, old_live/2)). Opts out ACR green actors (TC+122888), ACR workers (TC+122904),
+    ;; and ACR native main (TC+123000) so linear-send mremap(MREMAP_DONTUNMAP) stays zero-copy. Returns (m+16)|fresh, or 0.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
       ->
       (i64)
       (impl
         (wasm32 (ret 0))
         (portable
-          ($x8 (tc (tc-load base) sb (tc-load sandbox) nm (tc-load non-main)
-                w2 (select (== nm 2) 1 0) lo (select (!= w2 0) 1048576 16793600) hi (select (!= w2 0) 16777232 536870912))
+          (let* ((out i64 0)
+                 (tc i64 (tc-load base))
+                 (sb i64 (tc-load sandbox))
+                 (w2 b1 (== (tc-load non-main) 2))
+                 (ta ptr (i64->ptr (+ tc 122880))))
             (if
-              (or (u< totb lo) (u> totb hi)
-                (!= (tc-load arena-base) 0) (!= (tc-load arena-depth) 0)
-                (u< (- sb 1) 2) (> (call "rt_w1s_max_heap_cap") 0)
-                (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0)
-                (!= (load i64 (i64->ptr (+ tc 123000)) 0) 0)
-                (u< (- (tc-load nursery-size) 1) 1048575))
-              (ret 0))
-            (if (!= w2 0)
-              (if (u>= (load i64 (i64->ptr (+ tc 69704)) 0) 16777216) (ret 0))
-              ($x8 (ho (shr (tc-load gc-bytes-live) 1) thr (if (u> ho 268435456) ho 268435456))
-                (if
-                  (or (u>= (load i64 (i64->ptr (+ tc 69712)) 0) 128)
-                    (u>= (load i64 (i64->ptr (+ tc 69704)) 0) thr))
-                  (progn (tc-store is-major 1) (call-void "rt_gc_entry") (set! tc (tc-load base))))))
-            ($x8
-              (bytes (call "rt_w1s_slab_leaf_bytes" (+ totb 24))
-               raw (call "rt_w1s_slab_pool_op" 0 bytes (select (!= w2 0) 0 2))
-               fresh (and raw 1)
-               m (and raw -2))
-              (if (== m 0) (ret 0))
-              (if (!= fresh 0) (call-void "rt_w1s_thp_hint" m (and (+ totb 16) -2097152) 0))
-              (let ((mp ptr (i64->ptr m)))
-                ($x3 mp 0 bytes 8 1 16 (or (shl totb 8) (or sub 4)) 24 n)
-                (if (== fresh 0) (store i64 mp (+ totb 16) 0))
-                ($x13 (call "rt_w1s_los_reg" tc m totb 0)
-                  (progn
-                    (impl (apple (call-void "rt_pal_munmap_raw" m bytes)) (portable (sys-void munmap m bytes)))
-                    (ret 0)))
-                (ret (or (+ m 16) fresh))))))))))
+              (and (u<= (- totb (select w2 1048576 12582912)) (select w2 15728656 524288000)) (u>= (- sb 1) 2)
+                (== (or (tc-load arena-base) (or (tc-load arena-depth)
+                      (or (load i64 ta 8) (or (load i64 ta 24) (load i64 ta 120))))) 0)
+                (u>= (- (tc-load nursery-size) 1) 1048575) (== (call "rt_w1s_max_heap_cap") 0)
+                (or (not w2) (u< (load i64 (i64->ptr (+ tc 69704)) 0) 16777216)))
+              (progn
+                (if (not w2)
+                  ($x8 (ho (shr (tc-load gc-bytes-live) 1) thr (select (u> ho 25165824) ho 25165824))
+                    (if
+                      (or (u>= (load i64 (i64->ptr (+ tc 69712)) 0) 128)
+                        (u>= (load i64 (i64->ptr (+ tc 69704)) 0) thr))
+                      (progn (tc-store is-major 1) (call-void "rt_gc_entry") (set! tc (tc-load base))))))
+                ($x8
+                  (bytes (call "rt_w1s_slab_leaf_bytes" (+ totb 24))
+                   raw (call "rt_w1s_slab_pool_op" 0 bytes (select w2 0 2))
+                   fresh (and raw 1)
+                   m (and raw -2))
+                  (if (!= m 0)
+                    (let ((mp ptr (i64->ptr m)) (fl i64 4))
+                      (if (!= fresh 0)
+                        (progn
+                          (call-void "rt_w1s_thp_hint" m (and (+ totb 16) -2097152) 0)
+                          (if (!= sub 16) (call-void "rt_w1s_thp_hint" m (and (+ totb 4119) -4096) -1)))
+                        (store i64 mp (+ totb 16) 0))
+                      (if (and (not w2) (!= sub 16)) (set! fl 6))
+                      ($x3 mp 0 bytes 8 1 16 (or (shl totb 8) (or sub fl)) 24 n)
+                      (if (!= (call "rt_w1s_los_reg" tc m totb 0) 0)
+                        (set! out (or (+ m 16) fresh))))))))
+            (ret out)))))))
 
 ;; Non-moving Large-Object Space (LOS) promotion helpers for pointer-free leaves (>= 256 KiB): slabs use the exact
 ;; xf-leaf layout ([bytes, refcnt, hdr|4, payload..., freeze_memo=0]) tracked in TC+69648 so major GC marks in O(1)
@@ -1067,37 +1073,32 @@
 (def- xa-air-rt-w1s-los-routines ()
   (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'totb nil)
    '(
-     ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64; 2 MiB on Linux x86-64 above the 16 MiB
-     ;; slab-pool cap so the kernel aligns the VMA to 2 MiB for THP faulting); rt_w2p_xf_leaf_valid accepts both exact
-     ;; page size and rt_w1s_slab_leaf_bytes (which tail-calls here above 16 MiB + 16 KiB).
+     ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64; 2 MiB on Linux x86-64 above the 8 MiB +
+     ;; 16 KiB power-of-2 bucket cap so the kernel aligns the VMA to 2 MiB for THP faulting); rt_w2p_xf_leaf_valid
+     ;; accepts both exact page size and rt_w1s_slab_leaf_bytes (which tail-calls here above 8 MiB + 16 KiB).
      (routine "rt_w1s_los_map_bytes" ((need i64)) -> (i64) (attrs noguard no-tc)
        (impl
-        (linux-kernel (if (and (== (arch-id) 0) (u> need 16793600)) (ret (and (+ need 2097151) -2097152))))
-        (portable (progn)))
-       (let ((mask i64 (if (== (arch-id) 1) 16383 4095))) (ret (and (+ need mask) (xor mask -1)))))
+         (linux-kernel (impl (x86-64 (if (u> need 8404992) (ret (and (+ need 2097151) -2097152)))) (portable (progn))))
+         (portable (progn)))
+       (impl (aarch64 (ret (and (+ need 16383) -16384))) (portable (ret (and (+ need 4095) -4096)))))
      ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC, unmarked during minor GC
      ;; (charging actual object bytes to TC+69704/69712). Returns 1 on success, 0 on OOM.
      (routine "rt_w1s_los_reg" ((tc i64) (m i64) (totb i64) (is_maj i64)) -> (i64) (attrs noguard)
-       (let*
-         ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0))
-             (cap i64 (if (== tab 0) 0 (load i64 (i64->ptr tab) 0)))
-             (len i64 (if (== tab 0) 0 (load i64 (i64->ptr tab) 8))))
+       (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0)) (cap i64 0) (len i64 0))
+         (if (!= tab 0) (progn (set! cap (load i64 (i64->ptr tab) 0)) (set! len (load i64 (i64->ptr tab) 8))))
          (if (or (== tab 0) (>= len cap))
-           (let*
-             ((ncap i64 (if (== cap 0) 128 (shl cap 1)))
-                 (tsz i64 (call "rt_w1s_sbin_bytes" ncap))
-                 (ntab i64 (sys mmap 0 tsz 3 34 -1 0)))
-             (if (or (<= ntab 0) (u> ntab -4096)) (ret 0)) (store i64 (i64->ptr ntab) 0 ncap)
-             (store i64 (i64->ptr ntab) 8 len)
+           (let* ((ncap i64 (if (== cap 0) 128 (shl cap 1)))
+                  (ntab i64 (sys mmap 0 (call "rt_w1s_sbin_bytes" ncap) 3 34 -1 0)))
+             (if (or (<= ntab 0) (u> ntab -4096)) (progn (call-void "rt_w1s_slab_drop_tc" 0 m) (ret 0)))
+             ($x3 (i64->ptr ntab) 0 ncap 8 len)
              (if (!= tab 0)
                (progn (memcpy (i64->ptr (+ ntab 16)) (i64->ptr (+ tab 16)) (shl len 3))
                  (call-void "rt_w1s_sbin_reindex" ntab len)
-                 (impl
-                  (apple (call-void "rt_pal_munmap_raw" tab (call "rt_w1s_sbin_bytes" cap)))
-                  (portable (sys-void munmap tab (call "rt_w1s_sbin_bytes" cap))))))
+                 (let ((ob i64 (call "rt_w1s_sbin_bytes" cap)))
+                   (impl (apple (call-void "rt_pal_munmap_raw" tab ob)) (portable (sys-void munmap tab ob))))))
              (store i64 (i64->ptr (+ tc 69648)) 0 ntab) (set! tab ntab)))
          (let ((slot i64 (call "rt_w1s_sbin_slot" tab m))) (if (!= (load i64 (i64->ptr slot) 0) 0) (ret 1))
-           (storex i64 (i64->ptr (+ tab 16)) len 8 0 (if (!= is_maj 0) (or m 1) m))
+           (storex i64 (i64->ptr (+ tab 16)) len 8 0 (or m (and is_maj 1)))
            (store i64 (i64->ptr slot) 0 (+ len 1)) (store i64 (i64->ptr tab) 8 (+ len 1))
            (if (== is_maj 0) _) (ret 1))))
      ;; Promote a surviving >= 256 KiB pointer-free leaf (str, u8/i32/f32/i64/f64-vec) during major GC into a non-moving
@@ -1110,25 +1111,21 @@
          (portable
            (let ((out i64 0))
              (if (and (!= is_maj 0) (== (call "rt_w1s_max_heap_cap") 0))
-               (let*
-                 ((sub i64 (and chdr 248)) (totb i64 (shr chdr 8)) (tc i64 (tc-load base))
-                   (sb i64 (tc-load sandbox)))
-                 (if (and (== (and chdr 7) 0) (u>= totb 262144) (u<= totb 536870912)
-                         (u>= (- sb 1) 2) (== (load i64 (i64->ptr (+ tc 122904)) 0) 0)
-                         (or (== (load i64 (i64->ptr (+ tc 122888)) 0) 0) (and (!= sub 56) (!= sub 136)))
+               (let* ((sub i64 (and chdr 248)) (totb i64 (shr chdr 8)) (tc i64 (tc-load base))
+                      (ta ptr (i64->ptr (+ tc 122880))) (sb i64 (tc-load sandbox)))
+                 (if (and (== (and chdr 7) 0) (u<= (- totb 262144) 536608768)
+                         (u>= (- sb 1) 2) (== (load i64 ta 24) 0)
+                         (or (== (load i64 ta 8) 0) (and (!= sub 56) (!= sub 136)))
                          (or (and (== tg 2) (== sub 16))
                              (and (== tg 5) (or (== sub 56) (== sub 88) (== sub 136) (== sub 184) (== sub 248)))))
                   (let* ((bytes i64 (call "rt_w1s_los_map_bytes" (+ totb 24)))
                          (m i64 (call "rt_w1s_slab_pool_op" 0 bytes 1)))
                     (if (!= m 0)
                       (let ((mp ptr (i64->ptr m)))
-                        (store i64 mp 0 bytes)
-                        (if (== (call "rt_w1s_los_reg" tc m totb 1) 0)
-                          (impl
-                            (apple (call-void "rt_pal_munmap_raw" m bytes))
-                            (portable (sys-void munmap m bytes)))
+                        ($x3 mp 0 bytes 8 1)
+                        (if (!= (call "rt_w1s_los_reg" tc m totb 1) 0)
                           (let ((nobj i64 (+ m 16)))
-                            (store i64 mp 8 1) (store i64 mp 16 (or chdr 4))
+                            (store i64 mp 16 (or chdr 4))
                             (memcpy (i64->ptr (+ m 24)) (i64->ptr (+ op_i 8)) (- totb 8))
                             (store i64 mp (+ totb 16) 0) (store i64 (i64->ptr op_i) 0 (or nobj 1))
                             (set! out (or nobj tg))))))))))
