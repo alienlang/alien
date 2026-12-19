@@ -853,13 +853,14 @@
         (has-r (cat m3 ".clipShape(RoundedRectangle(cornerRadius: " (sw-q4 (dprops-rad pr)) "))"))
         ((dprops-clip pr) (cat m3 ".clipped()"))
         (t m3))))
-  ;; Lower v-text (kind 4) to idiomatic Compose Text and verbatim SwiftUI Text with canonical defaults.
-  (def- lower-text-vnode ((st DSt) (ds DStyle) (pr DProps) (ind-n i64) (stretch-w bool) (stretch-h bool)) -> DVRes
+  ;; Lower v-text (kind 4) to Compose Foundation BasicText and verbatim SwiftUI Text with canonical defaults.
+  (def- lower-text-vnode ((st DSt) (ds DStyle) (pr DProps) (ind-n i64)
+                          (kt-sw bool) (kt-sh bool) (sw-sw bool) (sw-sh bool)) -> DVRes
     (let* ((p (ind ind-n nil))
-           (mod (kt-mod "Modifier" ds pr stretch-w stretch-h))
+           (mod (kt-mod "Modifier" ds pr kt-sw kt-sh))
            (k-mod (if (equal mod "Modifier") "" (cat ", modifier = " mod)))
            (fg-val (if (dprops-has-fg pr) (dprops-fg pr) 255))
-           (k-fg (cat ", color = " (kt-rgba fg-val)))
+           (k-fg (cat "color = " (kt-rgba fg-val)))
            (k-fs (cat ", fontSize = " (kt-q4 (if (dprops-has-fs pr) (dprops-fs pr) 224) "sp")))
            (k-fw (if (dprops-has-fw pr)
                    (cat ", fontWeight = androidx.compose.ui.text.font.FontWeight(" (str (dprops-fw pr)) ")")
@@ -869,8 +870,9 @@
                                                ((fx= (dprops-ta pr) 2) "androidx.compose.ui.text.style.TextAlign.End")
                                                (t "androidx.compose.ui.text.style.TextAlign.Start")))
                    ""))
+           (k-style (cat ", style = androidx.compose.ui.text.TextStyle(" k-fg k-fs k-fw k-ta ")"))
            (k-ml (if (and (dprops-has-ml pr) (fx> (dprops-ml pr) 0)) (cat ", maxLines = " (str (dprops-ml pr))) ""))
-           (kt (cat p "Text(text = " (dprops-txt-kt pr) k-mod k-fg k-fs k-fw k-ta k-ml ")\n"))
+           (kt (cat p "androidx.compose.foundation.text.BasicText(text = " (dprops-txt-kt pr) k-mod k-style k-ml ")\n"))
            (fw-sw (sw-font-weight (if (dprops-has-fw pr) (dprops-fw pr) 400)))
            (s-fs (cat ".font(.system(size: " (sw-q4 (if (dprops-has-fs pr) (dprops-fs pr) 224)) ", weight: " fw-sw "))"))
            (s-fg (cat ".foregroundStyle(" (sw-rgba fg-val) ")"))
@@ -883,7 +885,7 @@
            (falign (cond ((and (dprops-has-ta pr) (fx= (dprops-ta pr) 1)) ".top")
                          ((and (dprops-has-ta pr) (fx= (dprops-ta pr) 2)) ".topTrailing")
                          (t ".topLeading")))
-           (sm (sw-mod ds pr stretch-w stretch-h falign))
+           (sm (sw-mod ds pr sw-sw sw-sh falign))
            (sw (cat p "Text(verbatim: " (dprops-txt-sw pr) ")" s-fs s-fg s-ml s-ta sm "\n")))
       (DVOk st kt sw)))
   ;; Extract static fixed main-axis Q4 size of a child VNode (-1 if auto, -2 if invalid/dynamic).
@@ -940,14 +942,16 @@
   (def- emit-kt-lazy-guard ((need-guard bool) (fixed-h bool) (dyn-cnt bool) (vcnt str) (ihq4 i64) (ih-kt str)) -> str
     (if (not need-guard) ""
       (let* ((max-q4 (fx* 255 ihq4))
-             (clamp "val _cap = (255L * _rp.toLong()).coerceAtMost(_c.maxHeight.toLong()).toInt(); val _mc = if (_cap < _c.maxHeight) _c.copy(minHeight = _c.minHeight.coerceAtMost(_cap), maxHeight = _cap) else _c; val _p = _m.measure(_mc); layout(_p.width, if (_cap < _c.maxHeight) _c.maxHeight else _p.height) { _p.place(0, 0) }")
+             (clamp "val _cap = (255L * _rp.toLong()).coerceAtMost(_c.maxHeight.toLong()).toInt(); val _mc = if (_cap < _c.maxHeight) androidx.compose.ui.unit.Constraints(_c.minWidth, _c.maxWidth, _c.minHeight.coerceAtMost(_cap), _cap) else _c; _p = _m.measure(_mc); _h = if (_cap < _c.maxHeight) _c.maxHeight else _p.height")
              (core (if fixed-h
-                     (cat "val _rp = " ih-kt ".roundToPx(); if (!_c.hasBoundedHeight || _rp <= 0) layout(0, 0) {} else { " clamp " }")
+                     (cat "val _rp = " ih-kt ".roundToPx(); if (!_c.hasBoundedHeight || _rp <= 0) { _p = null; _h = 0 } else { " clamp " }")
                      (cat "val _vh = if (_c.hasBoundedHeight) kotlin.math.floor((_c.maxHeight.toDouble() / density.toDouble()) * 16.0 + 0.5).toLong() else Long.MAX_VALUE; val _rp = "
-                          ih-kt ".roundToPx(); if (_vh > " (str max-q4) "L || _rp <= 0) layout(0, 0) {} else { " clamp " }"))))
-        (if dyn-cnt
-          (cat ".layout { _m, _c -> if (" vcnt " <= 256L) { val _p = _m.measure(_c); layout(_p.width, _p.height) { _p.place(0, 0) } } else { " core " } }")
-          (cat ".layout { _m, _c -> " core " }")))))
+                          ih-kt ".roundToPx(); if (_vh > " (str max-q4) "L || _rp <= 0) { _p = null; _h = 0 } else { " clamp " }")))
+             (body (if dyn-cnt
+                     (cat "if (" vcnt " <= 256L) { _p = _m.measure(_c); _h = _p.height } else { " core " }")
+                     core)))
+        (cat ".layout { _m, _c -> val _p: androidx.compose.ui.layout.Placeable?; val _h: Int; "
+             body "; layout(_p?.width ?: 0, _h) { _p?.place(0, 0) } }"))))
   ;; Lower v-lazy-list (kind 9) with exact C row geometry (no padding), bounded width/height, actual-count guard, and work/arena bounds.
   (def- lower-lazy-list ((extra fe/MirExpr) (ds DStyle) (pr DProps) (ctx DCtx) (env (map str DBind))
                          (st DSt) (depth i64) (ind-n i64) (is-root bool)
@@ -978,9 +982,12 @@
                   (if (or (not (dty-eq? (dval-ty tv) (DTInt)))
                           (fx< (dval-min-i tv) 0) (fx> (dval-max-i tv) 1000000) fixed-bad)
                     (DVFail)
-                    (let* ((st2 (make-dst (dst-next-var st1) (dst-used-st-fields st1)
+                    (let* ((const-cnt (dval-has-ci tv))
+                           (st2 (make-dst (dst-next-var st1)
+                                          (if const-cnt (dst-used-st-fields st) (dst-used-st-fields st1))
                                           (put (dst-list-ids st1) lid t) (dst-vnodes st1) (dst-nodes st1)
-                                          (dst-expr-cap st1) (dst-work-est st1) (dst-arena-est st1) (dst-used-st-whole st1)))
+                                          (dst-expr-cap st1) (dst-work-est st1) (dst-arena-est st1)
+                                          (if const-cnt (dst-used-st-whole st) (dst-used-st-whole st1))))
                            (rfn (get (dctx-fn-map ctx) rfn-idx))
                            (rps (fe/mirfn-params rfn)))
                       (if (or (not (fx= (len rps) 3)) (not (has env "_root_state"))) (DVFail)
@@ -1020,9 +1027,12 @@
                                         (ih-kt (kt-q4 ihq4 "dp")) (ih-sw (sw-q4 ihq4))
                                         (k-guard (emit-kt-lazy-guard need-kt-guard fixed-h dyn-cnt vcnt ihq4 ih-kt))
                                         (k-cnt-bind (if dyn-cnt (cat p "val " vcnt " = (" (dval-kt tv) ")\n") ""))
-                                        (k-cnt-ref (if dyn-cnt vcnt (cat "(" (dval-kt tv) ")")))
+                                        (k-cnt-ref (cond
+                                                     (dyn-cnt (cat vcnt ".toInt()"))
+                                                     (const-cnt (str (dval-ci tv)))
+                                                     (t (cat "(" (dval-kt tv) ").toInt()"))))
                                         (kt (cat k-cnt-bind p "LazyColumn(modifier = " k-core k-guard ") {\n"
-                                                 p1i "items(count = " k-cnt-ref ".toInt(), key = { _i -> _i }) { _i ->\n"
+                                                 p1i "items(count = " k-cnt-ref ", key = { _i -> _i }) { _i ->\n"
                                                  p2i "val " vidx " = _i.toLong()\n"
                                                  p2i "Box(modifier = Modifier.fillMaxWidth().height(" ih-kt "), propagateMinConstraints = true) {\n"
                                                  rkt p2i "}\n" p1i "}\n" p "}\n"))
@@ -1054,6 +1064,7 @@
                      (kw i64) (kh i64)) -> DVRes
     (let ((st0 (if (fx> depth 16) nil (bump-vnodes st)))
           (is-root (fx= root-kind 1))
+          (is-row-root (fx= root-kind 2))
           (is-any-root (fx> root-kind 0)))
       (if (null st0)
         (DVFail)
@@ -1103,7 +1114,9 @@
                                      ((and stretch-h (fx>= kh 0)) kh)
                                      (t -1)))
                                  (in-w (if (fx>= eff-kw 0) (max64 0 (fx- eff-kw (fx+ (dstyle-pad-l ds) (dstyle-pad-r ds)))) -1))
-                                 (in-h (if (fx>= eff-kh 0) (max64 0 (fx- eff-kh (fx+ (dstyle-pad-t ds) (dstyle-pad-b ds)))) -1)))
+                                 (in-h (if (fx>= eff-kh 0) (max64 0 (fx- eff-kh (fx+ (dstyle-pad-t ds) (dstyle-pad-b ds)))) -1))
+                                 (kt-sw (and stretch-w (not is-row-root)))
+                                 (kt-sh (and stretch-h (not is-row-root))))
                             (cond
                               ((and h-stretch (fx< (dstyle-h ds) 0)
                                     (or (dprops-has-bg pr) (and (dprops-has-rad pr) (fx> (dprops-rad pr) 0))
@@ -1113,13 +1126,13 @@
                               ((fx= kind (p/AM-VIEW-TEXT))
                                (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
-                                 (lower-text-vnode st1 ds pr ind-n stretch-w stretch-h)))
+                                 (lower-text-vnode st1 ds pr ind-n kt-sw kt-sh stretch-w stretch-h)))
                               ((fx= kind (p/AM-VIEW-SPACER))
                                (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
                                  (let ((p (ind ind-n nil)))
                                    (DVOk st1
-                                         (cat p "androidx.compose.foundation.layout.Spacer(modifier = " (kt-mod "Modifier" ds pr stretch-w stretch-h) ")\n")
+                                         (cat p "androidx.compose.foundation.layout.Spacer(modifier = " (kt-mod "Modifier" ds pr kt-sw kt-sh) ")\n")
                                          (cat p "Color.clear.frame(width: 0, height: 0)" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n")))))
                               ((fx= kind (p/AM-VIEW-LAZY-LIST))
                                (if (or in-row (not (match kids ((fe/MENil) t) (_ nil)))) (DVFail)
@@ -1150,7 +1163,7 @@
                                          ((DVFail) (DVFail))
                                          ((DVOk st2 ckt csw)
                                           (let* ((p (ind ind-n nil))
-                                                 (km (kt-mod "Modifier" ds pr stretch-w stretch-h)) (gp (dstyle-gap ds))
+                                                 (km (kt-mod "Modifier" ds pr kt-sw kt-sh)) (gp (dstyle-gap ds))
                                                  (k-hd (cond
                                                          (is-v (cat "androidx.compose.foundation.layout.Column(modifier = " km
                                                                     (if (fx> gp 0) (cat ", verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(" (kt-q4 gp "dp") ")") "") ")"))
