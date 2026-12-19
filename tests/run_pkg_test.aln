@@ -1198,6 +1198,11 @@
   (run-pure-wasm32-opts repo-dir alien tmp-dir name file (list "--wasm-compact" "--wasm-no-tail-call")
     " compact/no-tail-call" "_cmp" tally))
 
+;; Build one strict pure suite for wasm32-wasip1 with --wasm-no-simd at -O1 and -O2.
+(def run-pure-wasm32-no-simd (repo-dir alien tmp-dir name file tally) (!io !fs !exec)
+  (run-pure-wasm32-opts repo-dir alien tmp-dir name file (list "--wasm-no-simd")
+    " no-simd" "_nosimd" tally))
+
 ;; Runs each case function of fns under qemu-aarch64 against one strict pure aarch64-linux -O2 build of file, requiring
 ;; marker ([SKIP] without qemu-aarch64).
 (def run-a64-cases (repo-dir alien tmp-dir name file fns marker tally) (!io !fs-ro !exec)
@@ -5097,8 +5102,43 @@
                   (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" file "--run" "main")
                   nil "COMBOPT_SCIPY_OK" tally))))))))
 
-;; Runs the pure tree and clustering checks on x86-64 and AArch64.
-(def run-trees (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+;; Run one compiled binary entrypoint expecting a non-zero exit code and diagnostic err-needle.
+(def- run-bin-trap-one (repo-dir bin desc fn err-needle tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir nil (list bin "--call" fn) ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2)))
+         (p-cnt (car tally))
+         (f-cnt (cdr tally)))
+    (cond
+      ((fx= rc 0)
+       (print (cat "[FAIL] " desc ": expected trap exit != 0, got exit 0"))
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((not (s/contains out err-needle))
+       (print (cat "[FAIL] " desc ": expected diagnostic containing " (format-sexp err-needle)))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      (t
+       (print (cat "[PASS] " desc))
+       (cons (fx+ p-cnt 1) f-cnt)))))
+
+;; Walk (fn . err-needle) trap pairs against one compiled binary.
+(def- run-bin-trap-list (repo-dir bin name cases tally) (!io !fs-ro !exec)
+  (if (or (null cases) (not (sh/file-p bin)))
+    tally
+    (let ((c (car cases)))
+      (run-bin-trap-list repo-dir bin name (cdr cases)
+        (run-bin-trap-one repo-dir bin (cat name " trap " (car c)) (car c) (cdr c) tally)))))
+
+;; Build one strict pure suite binary at -O2 and assert every (fn . err-needle) entrypoint fails closed.
+(def- run-pure-traps (repo-dir alien tmp-dir name file cases tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat name "_traps")))
+         (t1 (run-marker-check repo-dir (cat name " traps build -O2")
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+               nil nil tally)))
+    (run-bin-trap-list repo-dir bin name cases t1)))
+
+;; Runs the pure tree, clustering, and SwissTable checks on x86-64, AArch64, and Wasm32.
+(def run-trees (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "trees compiles with --caps none --strict-types -O2"
       (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/trees.aln"
@@ -5115,7 +5155,18 @@
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
             "--file" "tests/swiss_map_test.aln")
       nil nil)
-    (run-pure-a64 repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")))
+    (run-pure-traps repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln"
+      (list
+        (cons "err-with-cap-ovf" "swiss_map: capacity exceeded")
+        (cons "err-ctrl-oob-neg16" "swiss_map: ctrl-at index out of bounds")
+        (cons "err-ctrl-oob-neg1" "swiss_map: ctrl-at index out of bounds")
+        (cons "err-ctrl-oob-cap" "swiss_map: ctrl-at index out of bounds")
+        (cons "err-bigint-pos" "i64 overflow")
+        (cons "err-bigint-neg" "i64 overflow")))
+    (run-pure-a64 repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")
+    (run-pure-wasm32 repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")
+    (run-pure-wasm32-no-simd repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")))
 
 ;; Runs tests/binfmt_oracle_test.aln in one mode, passing [SKIP] through uncounted when host binutils is absent.
 (def run-binfmt-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)

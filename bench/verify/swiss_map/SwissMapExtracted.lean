@@ -50,13 +50,13 @@ def swiss_map_max_cap_int : Int :=
 
 /-- Alien type: (x : Int) -> Int -/
 def swiss_map_swiss_hash (__xal_var_x : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_x) (aRet61 (let __xal_var__95__95_mg_95_1_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_1_95_k1 := (aFxXor __xal_var__95__95_mg_95_1_95_x (aFxAnd (aFxShr __xal_var__95__95_mg_95_1_95_x (AVal.int 31)) (AVal.int 1073741823))); (let __xal_var__95__95_mg_95_1_95_k2 := (aFxMul __xal_var__95__95_mg_95_1_95_k1 (AVal.int 861740826845236827)); (aFxXor __xal_var__95__95_mg_95_1_95_k2 (aFxAnd (aFxShr __xal_var__95__95_mg_95_1_95_k2 (AVal.int 30)) (AVal.int 2147483647))))))))
+  (aGuard (aIn61 __xal_var_x) (aRet61 (let __xal_var__95__95_mg_95_3_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_3_95_k1 := (aFxXor __xal_var__95__95_mg_95_3_95_x (aFxAnd (aFxShr __xal_var__95__95_mg_95_3_95_x (AVal.int 31)) (AVal.int 1073741823))); (let __xal_var__95__95_mg_95_3_95_k2 := (aFxMul __xal_var__95__95_mg_95_3_95_k1 (AVal.int 861740826845236827)); (aFxXor __xal_var__95__95_mg_95_3_95_k2 (aFxAnd (aFxShr __xal_var__95__95_mg_95_3_95_k2 (AVal.int 30)) (AVal.int 2147483647))))))))
 
 def swiss_map_swiss_hash_int (__xal_var_x : Int) : Int :=
-  (let __xal_var__95__95_mg_95_1_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_1_95_k1 := (aFxXorInt __xal_var__95__95_mg_95_1_95_x (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_1_95_x 31) 1073741823)); (let __xal_var__95__95_mg_95_1_95_k2 := (aFxMulInt __xal_var__95__95_mg_95_1_95_k1 861740826845236827); (aFxXorInt __xal_var__95__95_mg_95_1_95_k2 (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_1_95_k2 30) 2147483647)))))
+  (let __xal_var__95__95_mg_95_3_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_3_95_k1 := (aFxXorInt __xal_var__95__95_mg_95_3_95_x (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_3_95_x 31) 1073741823)); (let __xal_var__95__95_mg_95_3_95_k2 := (aFxMulInt __xal_var__95__95_mg_95_3_95_k1 861740826845236827); (aFxXorInt __xal_var__95__95_mg_95_3_95_k2 (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_3_95_k2 30) 2147483647)))))
 
 @[simp] def swiss_map_swiss_hash_typed (__xal_var_x : Int) : Int :=
-  (let __xal_var__95__95_mg_95_1_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_1_95_k1 := (aFxXorInt __xal_var__95__95_mg_95_1_95_x (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_1_95_x 31) 1073741823)); (let __xal_var__95__95_mg_95_1_95_k2 := (aFxMulInt __xal_var__95__95_mg_95_1_95_k1 861740826845236827); (aFxXorInt __xal_var__95__95_mg_95_1_95_k2 (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_1_95_k2 30) 2147483647)))))
+  (let __xal_var__95__95_mg_95_3_95_x := __xal_var_x; (let __xal_var__95__95_mg_95_3_95_k1 := (aFxXorInt __xal_var__95__95_mg_95_3_95_x (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_3_95_x 31) 1073741823)); (let __xal_var__95__95_mg_95_3_95_k2 := (aFxMulInt __xal_var__95__95_mg_95_3_95_k1 861740826845236827); (aFxXorInt __xal_var__95__95_mg_95_3_95_k2 (aFxAndInt (aFxShrInt __xal_var__95__95_mg_95_3_95_k2 30) 2147483647)))))
 
 /-- Alien type: (h : Int) -> (gmask : Int) -> Int -/
 def swiss_map_swiss_h1 (__xal_var_h : AVal) (__xal_var_gmask : AVal) : AVal :=
@@ -98,6 +98,36 @@ def swiss_map_swiss_group_base_int (__xal_var_g : Int) : Int :=
 @[simp] def swiss_map_swiss_group_base_typed (__xal_var_g : Int) : Int :=
   (aFxShlInt __xal_var_g 4)
 
+/-- Alien type: (slot : Int) -> Int -/
+def swiss_map_swiss_ctrl_off (__xal_var_slot : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_slot) (aRet61 (aFxAdd (AVal.int 16) __xal_var_slot)))
+
+def swiss_map_swiss_ctrl_off_int (__xal_var_slot : Int) : Int :=
+  (aFxAddInt 16 __xal_var_slot)
+
+@[simp] def swiss_map_swiss_ctrl_off_typed (__xal_var_slot : Int) : Int :=
+  (aFxAddInt 16 __xal_var_slot)
+
+/-- Alien type: (gmask : Int) -> (slot : Int) -> Int -/
+def swiss_map_swiss_kv_off (__xal_var_gmask : AVal) (__xal_var_slot : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_gmask) (aGuard (aIn61 __xal_var_slot) (aRet61 (aFxShl (aFxAdd (aFxAdd __xal_var_gmask (AVal.int 2)) __xal_var_slot) (AVal.int 4)))))
+
+def swiss_map_swiss_kv_off_int (__xal_var_gmask : Int) (__xal_var_slot : Int) : Int :=
+  (aFxShlInt (aFxAddInt (aFxAddInt __xal_var_gmask 2) __xal_var_slot) 4)
+
+@[simp] def swiss_map_swiss_kv_off_typed (__xal_var_gmask : Int) (__xal_var_slot : Int) : Int :=
+  (aFxShlInt (aFxAddInt (aFxAddInt __xal_var_gmask 2) __xal_var_slot) 4)
+
+/-- Alien type: (gmask : Int) -> (slot : Int) -> Int -/
+def swiss_map_swiss_val_off (__xal_var_gmask : AVal) (__xal_var_slot : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_gmask) (aGuard (aIn61 __xal_var_slot) (aRet61 (aFxAdd (aFxShl (aFxAdd (aFxAdd __xal_var_gmask (AVal.int 2)) __xal_var_slot) (AVal.int 4)) (AVal.int 8)))))
+
+def swiss_map_swiss_val_off_int (__xal_var_gmask : Int) (__xal_var_slot : Int) : Int :=
+  (aFxAddInt (aFxShlInt (aFxAddInt (aFxAddInt __xal_var_gmask 2) __xal_var_slot) 4) 8)
+
+@[simp] def swiss_map_swiss_val_off_typed (__xal_var_gmask : Int) (__xal_var_slot : Int) : Int :=
+  (aFxAddInt (aFxShlInt (aFxAddInt (aFxAddInt __xal_var_gmask 2) __xal_var_slot) 4) 8)
+
 /-- Alien type: (cap : Int) -> Int -/
 def swiss_map_swiss_max_load (__xal_var_cap : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_cap) (aRet61 (aSub __xal_var_cap (aDiv __xal_var_cap (AVal.int 8)))))
@@ -136,79 +166,82 @@ def swiss_map_swiss_ctrl_deleted_p (__xal_var_b : AVal) : AVal :=
 @[simp] def swiss_map_swiss_ctrl_deleted_p_typed (__xal_var_b : Int) : Bool :=
   (decide ((aFxWrap __xal_var_b) = (aFxWrap 254)))
 
-/-- Alien type: (w : Int) -> (pat : Int) -> Int -/
-def swiss_map_swiss_swar_nm4 (__xal_var_w : AVal) (__xal_var_pat : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_pat) (aRet61 (let __xal_var__95__95_mg_95_6_95_x := (aFxXor __xal_var_w __xal_var_pat); (aFxOr (aFxAdd (aFxAnd __xal_var__95__95_mg_95_6_95_x (AVal.int 2139062143)) (AVal.int 2139062143)) __xal_var__95__95_mg_95_6_95_x)))))
+/-- Alien type: (b : Int) -> Bool -/
+def swiss_map_swiss_ctrl_msb_p (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_b) (aFxGe (aFxAnd __xal_var_b (AVal.int 255)) (AVal.int 128)))
 
-def swiss_map_swiss_swar_nm4_int (__xal_var_w : Int) (__xal_var_pat : Int) : Int :=
-  (let __xal_var__95__95_mg_95_6_95_x := (aFxXorInt __xal_var_w __xal_var_pat); (aFxOrInt (aFxAddInt (aFxAndInt __xal_var__95__95_mg_95_6_95_x 2139062143) 2139062143) __xal_var__95__95_mg_95_6_95_x))
+@[simp] def swiss_map_swiss_ctrl_msb_p_typed (__xal_var_b : Int) : Bool :=
+  (decide ((aFxWrap (aFxAndInt __xal_var_b 255)) >= (aFxWrap 128)))
 
-@[simp] def swiss_map_swiss_swar_nm4_typed (__xal_var_w : Int) (__xal_var_pat : Int) : Int :=
-  (let __xal_var__95__95_mg_95_6_95_x := (aFxXorInt __xal_var_w __xal_var_pat); (aFxOrInt (aFxAddInt (aFxAndInt __xal_var__95__95_mg_95_6_95_x 2139062143) 2139062143) __xal_var__95__95_mg_95_6_95_x))
+/-- Alien type: (m : Int) -> Int -/
+def swiss_map_swiss_mask16_clear_lsb (__xal_var_m : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_m) (aRet61 (let __xal_var__95__95_mg_95_16_95_m := __xal_var_m; (aFxAnd __xal_var__95__95_mg_95_16_95_m (aFxSub __xal_var__95__95_mg_95_16_95_m (AVal.int 1))))))
 
-/-- Alien type: (w : Int) -> (tag : Int) -> Int -/
-def swiss_map_swiss_swar_match4 (__xal_var_w : AVal) (__xal_var_tag : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_tag) (aRet61 (let __xal_var_pat := (aFxMul (aFxAnd __xal_var_tag (AVal.int 255)) (AVal.int 16843009)); (let __xal_var_nm := (swiss_map_swiss_swar_nm4 __xal_var_w __xal_var_pat); (aFxXor (aFxAnd __xal_var_nm (AVal.int 2155905152)) (AVal.int 2155905152)))))))
+def swiss_map_swiss_mask16_clear_lsb_int (__xal_var_m : Int) : Int :=
+  (let __xal_var__95__95_mg_95_16_95_m := __xal_var_m; (aFxAndInt __xal_var__95__95_mg_95_16_95_m (aFxSubInt __xal_var__95__95_mg_95_16_95_m 1)))
 
-@[simp] def swiss_map_swiss_swar_match4_typed (__xal_var_w : Int) (__xal_var_tag : Int) : Int :=
-  (let __xal_var_pat := (aFxMulInt (aFxAndInt __xal_var_tag 255) 16843009); (let __xal_var_nm := (swiss_map_swiss_swar_nm4_typed __xal_var_w __xal_var_pat); (aFxXorInt (aFxAndInt __xal_var_nm 2155905152) 2155905152)))
+@[simp] def swiss_map_swiss_mask16_clear_lsb_typed (__xal_var_m : Int) : Int :=
+  (let __xal_var__95__95_mg_95_16_95_m := __xal_var_m; (aFxAndInt __xal_var__95__95_mg_95_16_95_m (aFxSubInt __xal_var__95__95_mg_95_16_95_m 1)))
 
-/-- Alien type: (w : Int) -> Int -/
-def swiss_map_swiss_swar_empty4 (__xal_var_w : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_w) (aRet61 (swiss_map_swiss_swar_match4 __xal_var_w (AVal.int 128))))
+/-- Alien type: (av : Int) -> (em : Int) -> Int -/
+def swiss_map_swiss_mask16_deleted (__xal_var_av : AVal) (__xal_var_em : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_av) (aGuard (aIn61 __xal_var_em) (aRet61 (aFxXor __xal_var_av __xal_var_em))))
 
-@[simp] def swiss_map_swiss_swar_empty4_typed (__xal_var_w : Int) : Int :=
-  (swiss_map_swiss_swar_match4_typed __xal_var_w 128)
+def swiss_map_swiss_mask16_deleted_int (__xal_var_av : Int) (__xal_var_em : Int) : Int :=
+  (aFxXorInt __xal_var_av __xal_var_em)
 
-/-- Alien type: (w : Int) -> Int -/
-def swiss_map_swiss_swar_empty4_valid (__xal_var_w : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_w) (aRet61 (aFxAnd (aFxAnd __xal_var_w (aFxXor (aFxShl __xal_var_w (AVal.int 1)) (AVal.int (-1)))) (AVal.int 2155905152))))
+@[simp] def swiss_map_swiss_mask16_deleted_typed (__xal_var_av : Int) (__xal_var_em : Int) : Int :=
+  (aFxXorInt __xal_var_av __xal_var_em)
 
-def swiss_map_swiss_swar_empty4_valid_int (__xal_var_w : Int) : Int :=
-  (aFxAndInt (aFxAndInt __xal_var_w (aFxXorInt (aFxShlInt __xal_var_w 1) (-1))) 2155905152)
+/-- Alien type: (av : Int) -> Int -/
+def swiss_map_swiss_mask16_full (__xal_var_av : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_av) (aRet61 (aFxXor __xal_var_av (AVal.int 65535))))
 
-@[simp] def swiss_map_swiss_swar_empty4_valid_typed (__xal_var_w : Int) : Int :=
-  (aFxAndInt (aFxAndInt __xal_var_w (aFxXorInt (aFxShlInt __xal_var_w 1) (-1))) 2155905152)
+def swiss_map_swiss_mask16_full_int (__xal_var_av : Int) : Int :=
+  (aFxXorInt __xal_var_av 65535)
 
-/-- Alien type: (w : Int) -> Int -/
-def swiss_map_swiss_swar_avail4 (__xal_var_w : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_w) (aRet61 (aFxAnd __xal_var_w (AVal.int 2155905152))))
+@[simp] def swiss_map_swiss_mask16_full_typed (__xal_var_av : Int) : Int :=
+  (aFxXorInt __xal_var_av 65535)
 
-def swiss_map_swiss_swar_avail4_int (__xal_var_w : Int) : Int :=
-  (aFxAndInt __xal_var_w 2155905152)
+/-- Alien type: (h2 : Int) -> (step : Int) -> Int -/
+def swiss_map_swiss_h2s_pack (__xal_var_h2 : AVal) (__xal_var_step : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_h2) (aGuard (aIn61 __xal_var_step) (aRet61 (aFxOr __xal_var_h2 (aFxShl __xal_var_step (AVal.int 7))))))
 
-@[simp] def swiss_map_swiss_swar_avail4_typed (__xal_var_w : Int) : Int :=
-  (aFxAndInt __xal_var_w 2155905152)
+def swiss_map_swiss_h2s_pack_int (__xal_var_h2 : Int) (__xal_var_step : Int) : Int :=
+  (aFxOrInt __xal_var_h2 (aFxShlInt __xal_var_step 7))
 
-/-- Alien type: (m0 : Int) -> (m1 : Int) -> (m2 : Int) -> (m3 : Int) -> Int -/
-def swiss_map_swiss_pack16 (__xal_var_m0 : AVal) (__xal_var_m1 : AVal) (__xal_var_m2 : AVal) (__xal_var_m3 : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_m0) (aGuard (aIn61 __xal_var_m1) (aGuard (aIn61 __xal_var_m2) (aGuard (aIn61 __xal_var_m3) (aRet61 (aFxOr (aFxOr (aFxOr (aFxAnd (aFxShr __xal_var_m0 (AVal.int 7)) (AVal.int 16843009)) (aFxAnd (aFxShr __xal_var_m1 (AVal.int 6)) (AVal.int 33686018))) (aFxAnd (aFxShr __xal_var_m2 (AVal.int 5)) (AVal.int 67372036))) (aFxAnd (aFxShr __xal_var_m3 (AVal.int 4)) (AVal.int 134744072))))))))
+@[simp] def swiss_map_swiss_h2s_pack_typed (__xal_var_h2 : Int) (__xal_var_step : Int) : Int :=
+  (aFxOrInt __xal_var_h2 (aFxShlInt __xal_var_step 7))
 
-def swiss_map_swiss_pack16_int (__xal_var_m0 : Int) (__xal_var_m1 : Int) (__xal_var_m2 : Int) (__xal_var_m3 : Int) : Int :=
-  (aFxOrInt (aFxOrInt (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_m0 7) 16843009) (aFxAndInt (aFxShrInt __xal_var_m1 6) 33686018)) (aFxAndInt (aFxShrInt __xal_var_m2 5) 67372036)) (aFxAndInt (aFxShrInt __xal_var_m3 4) 134744072))
+/-- Alien type: (h2s : Int) -> Int -/
+def swiss_map_swiss_h2s_h2 (__xal_var_h2s : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_h2s) (aRet61 (aFxAnd __xal_var_h2s (AVal.int 127))))
 
-@[simp] def swiss_map_swiss_pack16_typed (__xal_var_m0 : Int) (__xal_var_m1 : Int) (__xal_var_m2 : Int) (__xal_var_m3 : Int) : Int :=
-  (aFxOrInt (aFxOrInt (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_m0 7) 16843009) (aFxAndInt (aFxShrInt __xal_var_m1 6) 33686018)) (aFxAndInt (aFxShrInt __xal_var_m2 5) 67372036)) (aFxAndInt (aFxShrInt __xal_var_m3 4) 134744072))
+def swiss_map_swiss_h2s_h2_int (__xal_var_h2s : Int) : Int :=
+  (aFxAndInt __xal_var_h2s 127)
 
-/-- Alien type: (n0 : Int) -> (n1 : Int) -> (n2 : Int) -> (n3 : Int) -> Int -/
-def swiss_map_swiss_pack_cm16 (__xal_var_n0 : AVal) (__xal_var_n1 : AVal) (__xal_var_n2 : AVal) (__xal_var_n3 : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_n0) (aGuard (aIn61 __xal_var_n1) (aGuard (aIn61 __xal_var_n2) (aGuard (aIn61 __xal_var_n3) (aRet61 (aFxXor (aFxOr (aFxOr (aFxOr (aFxAnd (aFxShr __xal_var_n0 (AVal.int 7)) (AVal.int 16843009)) (aFxAnd (aFxShr __xal_var_n1 (AVal.int 6)) (AVal.int 33686018))) (aFxAnd (aFxShr __xal_var_n2 (AVal.int 5)) (AVal.int 67372036))) (aFxAnd (aFxShr __xal_var_n3 (AVal.int 4)) (AVal.int 134744072))) (AVal.int 252645135)))))))
+@[simp] def swiss_map_swiss_h2s_h2_typed (__xal_var_h2s : Int) : Int :=
+  (aFxAndInt __xal_var_h2s 127)
 
-def swiss_map_swiss_pack_cm16_int (__xal_var_n0 : Int) (__xal_var_n1 : Int) (__xal_var_n2 : Int) (__xal_var_n3 : Int) : Int :=
-  (aFxXorInt (aFxOrInt (aFxOrInt (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_n0 7) 16843009) (aFxAndInt (aFxShrInt __xal_var_n1 6) 33686018)) (aFxAndInt (aFxShrInt __xal_var_n2 5) 67372036)) (aFxAndInt (aFxShrInt __xal_var_n3 4) 134744072)) 252645135)
+/-- Alien type: (h2s : Int) -> Int -/
+def swiss_map_swiss_h2s_step (__xal_var_h2s : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_h2s) (aRet61 (aFxShr __xal_var_h2s (AVal.int 7))))
 
-@[simp] def swiss_map_swiss_pack_cm16_typed (__xal_var_n0 : Int) (__xal_var_n1 : Int) (__xal_var_n2 : Int) (__xal_var_n3 : Int) : Int :=
-  (aFxXorInt (aFxOrInt (aFxOrInt (aFxOrInt (aFxAndInt (aFxShrInt __xal_var_n0 7) 16843009) (aFxAndInt (aFxShrInt __xal_var_n1 6) 33686018)) (aFxAndInt (aFxShrInt __xal_var_n2 5) 67372036)) (aFxAndInt (aFxShrInt __xal_var_n3 4) 134744072)) 252645135)
+def swiss_map_swiss_h2s_step_int (__xal_var_h2s : Int) : Int :=
+  (aFxShrInt __xal_var_h2s 7)
 
-/-- Alien type: (tz : Int) -> Int -/
-def swiss_map_swiss_lane16_of_tz (__xal_var_tz : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_tz) (aRet61 (aFxAdd (aFxShl (aFxAnd __xal_var_tz (AVal.int 3)) (AVal.int 2)) (aFxShr __xal_var_tz (AVal.int 3)))))
+@[simp] def swiss_map_swiss_h2s_step_typed (__xal_var_h2s : Int) : Int :=
+  (aFxShrInt __xal_var_h2s 7)
 
-def swiss_map_swiss_lane16_of_tz_int (__xal_var_tz : Int) : Int :=
-  (aFxAddInt (aFxShlInt (aFxAndInt __xal_var_tz 3) 2) (aFxShrInt __xal_var_tz 3))
+/-- Alien type: (h2s : Int) -> Int -/
+def swiss_map_swiss_h2s_inc (__xal_var_h2s : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_h2s) (aRet61 (aFxAdd __xal_var_h2s (AVal.int 128))))
 
-@[simp] def swiss_map_swiss_lane16_of_tz_typed (__xal_var_tz : Int) : Int :=
-  (aFxAddInt (aFxShlInt (aFxAndInt __xal_var_tz 3) 2) (aFxShrInt __xal_var_tz 3))
+def swiss_map_swiss_h2s_inc_int (__xal_var_h2s : Int) : Int :=
+  (aFxAddInt __xal_var_h2s 128)
+
+@[simp] def swiss_map_swiss_h2s_inc_typed (__xal_var_h2s : Int) : Int :=
+  (aFxAddInt __xal_var_h2s 128)
 
 /-- Alien type: (x : Int) -> Int -/
 def swiss_map_swiss_i64_lo32 (__xal_var_x : AVal) : AVal :=

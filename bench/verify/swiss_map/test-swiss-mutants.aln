@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Real-production mutant testing for the SwissTable Lean 4.36.0 formal verification suite.
-;;; Reads the 26-root manifest from bench/verify/swiss_map/swiss_roots.txt, positive-control checks
-;;; unmutated SwissMapExtracted + SwissMapProof first, then injects 18 strictly non-equivalent faults
+;;; Reads the 29-root manifest from bench/verify/swiss_map/swiss_roots.txt, positive-control checks
+;;; unmutated SwissMapExtracted + SwissMapProof first, then injects 26 strictly non-equivalent faults
 ;;; directly into shared production macros/functions of temp copies of lib/swiss_map.aln, re-expands
 ;;; and re-extracts SwissMapExtracted via build/alien-lean, compiles mutated SwissMapExtracted.olean
 ;;; cleanly (rc=0), and asserts Lean 4.36.0 rejects the SPECIFIC pinned target theorem in the real
@@ -157,8 +157,8 @@
                      (list (cons "LEAN_PATH" lp)) nil 120)))))
       (build-stage-jobs kind alien alien-lean lean-bin base-dir roots (cdr preps) (cons job acc)))))
 
-;; Verify all parallel jobs in a prerequisite stage succeeded (rc == 0); returns failure count.
-(def- check-ok-stage ((stage str) (res (list any))) -> i64 !io
+;; Verify every job result in res succeeded (rc == 0); returns failure count.
+(def- check-ok-stage-loop ((stage str) (res (list any))) -> i64 !io
   (if (null res)
     0
     (let* ((r (car res)) (id (str (at r 0))) (rc (at r 1)))
@@ -166,12 +166,21 @@
              0
              (progn (print-err (cat "[FAIL] mutant " id " " stage " failed (rc=" (str rc) "): "
                                     (str (at r 2)) (str (at r 3)))) 1))
-           (check-ok-stage stage (cdr res))))))
+           (check-ok-stage-loop stage (cdr res))))))
 
-;; Verify every parallel proof-stage run failed with a genuine proof error inside its pinned target theorem.
-(def- check-proof-kills ((preps (list (list any))) (res (list any))) -> i64 !io
+;; Verify all parallel jobs in a prerequisite stage matched expected count and succeeded (rc == 0).
+(def- check-ok-stage ((stage str) (preps (list (list any))) (res (list any))) -> i64 !io
+  (if (not (fx= (len preps) (len res)))
+    (progn
+      (print-err (cat "[FAIL] stage " stage " result count mismatch: preps=" (str (len preps))
+                      " res=" (str (len res))))
+      1)
+    (check-ok-stage-loop stage res)))
+
+;; Walk aligned (preps, res) pairs verifying every mutant died inside its pinned target theorem.
+(def- check-proof-kills-loop ((preps (list (list any))) (res (list any)) (fails i64) (killed i64)) -> (values i64 i64) !io
   (if (or (null preps) (null res))
-    0
+    (values fails killed)
     (let* ((p (car preps))
            (r (car res))
            (label (nth 0 p))
@@ -180,20 +189,33 @@
            (hi (nth 3 p))
            (rc (at r 1))
            (diag (cat (str (at r 2)) (str (at r 3))))
-           (hit (diag-hits-target-error? (s/split-lines diag) "bench/verify/swiss_map/SwissMapProof.lean:" lo hi))
-           (fail
-             (cond
-               ((fx= rc 0)
-                (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean 4.36.0 proof gate!")) 1))
-               ((not hit)
-                (progn (print-err (cat "[FAIL] mutant " label " did not fail inside target theorem "
-                                       thm " (" (str lo) ".." (str hi) "): " diag)) 1))
-               (else
-                (progn (print (cat "[PASS] mutant " label " KILLED in " thm
-                                   " (re-extracted lib/swiss_map.aln -> real SwissMapProof.lean rejected)")) 0)))))
-      (fx+ fail (check-proof-kills (cdr preps) (cdr res))))))
+           (hit (diag-hits-target-error? (s/split-lines diag) "bench/verify/swiss_map/SwissMapProof.lean:" lo hi)))
+      (cond
+        ((fx= rc 0)
+         (progn
+           (print-err (cat "[FAIL] mutant " label " SURVIVED Lean 4.36.0 proof gate!"))
+           (check-proof-kills-loop (cdr preps) (cdr res) (fx+ fails 1) killed)))
+        ((not hit)
+         (progn
+           (print-err (cat "[FAIL] mutant " label " did not fail inside target theorem "
+                           thm " (" (str lo) ".." (str hi) "): " diag))
+           (check-proof-kills-loop (cdr preps) (cdr res) (fx+ fails 1) killed)))
+        (else
+         (progn
+           (print (cat "[PASS] mutant " label " KILLED in " thm
+                       " (re-extracted lib/swiss_map.aln -> real SwissMapProof.lean rejected)"))
+           (check-proof-kills-loop (cdr preps) (cdr res) fails (fx+ killed 1))))))))
 
-;; Declarative list of 18 strictly non-equivalent production mutants targeting shared macros and functions.
+;; Verify result count matches preps and every parallel proof run killed its mutant in the pinned target theorem.
+(def- check-proof-kills ((preps (list (list any))) (res (list any))) -> (values i64 i64) !io
+  (if (not (fx= (len preps) (len res)))
+    (progn
+      (print-err (cat "[FAIL] proof stage result count mismatch: preps=" (str (len preps))
+                      " res=" (str (len res))))
+      (values 1 0))
+    (check-proof-kills-loop preps res 0 0)))
+
+;; Declarative list of 26 strictly non-equivalent production mutants targeting shared macros and functions.
 (def- mutant-specs () -> (list (list str))
   (list
     (list "M01_hash_even_mul" "swiss_hash_bijective"
@@ -205,38 +227,66 @@
     (list "M04_h1_mask_oob" "h1_in_group_bounds"
           "(defmacro sw-h1-expr (h gmask) `(fxand (fxshr ,h 7) ,gmask))"
           "(defmacro sw-h1-expr (h gmask) `(fxand (fxshr ,h 7) (fx+ ,gmask 1)))")
-    (list "M05_nm4_mycroft_borrow" "swar_match_exact"
-          "(fxor (fx+ (fxand x# 2139062143) 2139062143) x#)" "(fxor (fx- x# 16843009) x#)")
-    (list "M06_match4_drop_lane0" "swar_match_exact"
-          "(fxxor (fxand nm 2155905152) 2155905152)" "(fxxor (fxand nm 2155905024) 2155905024)")
-    (list "M07_empty4_wrong_tag" "swar_empty_exact"
-          "(swiss-swar-match4 w 128)" "(swiss-swar-match4 w 254)")
-    (list "M08_eb4_deleted_leak" "swar_empty_valid_exact"
-          "(defmacro sw-eb4 (w) `(fxand ,w (fxxor (fxshl ,w 1) -1)))" "(defmacro sw-eb4 (w) `,w)")
-    (list "M09_avail4_wrong_mask" "swar_avail_valid_exact"
-          "(defmacro sw-avail4 (w) `(fxand ,w 2155905152))" "(defmacro sw-avail4 (w) `(fxand ,w 2139062143))")
-    (list "M10_pack16_lane1_shift" "pack16_lane16_exact"
-          "(fxand (fxshr ,m1 6) 33686018)" "(fxand (fxshr ,m1 7) 33686018)")
-    (list "M11_pack_cm16_xor_mask" "pack_cm16_exact"
-          "(fxxor (sw-pack16-expr ,n0 ,n1 ,n2 ,n3) 252645135)"
-          "(fxxor (sw-pack16-expr ,n0 ,n1 ,n2 ,n3) 252645134)")
-    (list "M12_lane16_tz_shift" "pack16_lane16_exact"
-          "(fx+ (fxshl (fxand ,tz 3) 2) (fxshr ,tz 3))" "(fx+ (fxshl (fxand ,tz 3) 1) (fxshr ,tz 3))")
-    (list "M13_next_group_linear" "triangular_probe_step_closed_form"
+    (list "M05_ctrl_empty_wrong" "ctrl_states_disjoint_partition"
+          "(def swiss-ctrl-empty? ((b i64)) -> bool (fx= b (sw-empty-tag-expr)))"
+          "(def swiss-ctrl-empty? ((b i64)) -> bool (fx= b (sw-deleted-tag-expr)))")
+    (list "M06_ctrl_msb_thresh" "ctrl_msb_iff_avail"
+          "(fx>= (fxand b 255) 128)" "(fx> (fxand b 255) 128)")
+    (list "M07_ctrl_msb_mask127" "ctrl_msb_iff_avail"
+          "(fx>= (fxand b 255) 128)" "(fx>= (fxand b 127) 128)")
+    (list "M08_clear_lsb_sub2" "mask16_clear_lsb_exact"
+          "(fxand m# (fx- m# 1))" "(fxand m# (fx- m# 2))")
+    (list "M09_clear_lsb_noop" "mask16_clear_lsb_exact"
+          "(fxand m# (fx- m# 1))" "m#")
+    (list "M10_del16_and_bug" "simd16_deleted_mask_exact"
+          "(defmacro sw-del16-expr (av em) `(fxxor ,av ,em))"
+          "(defmacro sw-del16-expr (av em) `(fxand ,av ,em))")
+    (list "M11_full16_mask_bug" "simd16_full_mask_exact"
+          "(defmacro sw-full16-expr (av) `(fxxor ,av 65535))"
+          "(defmacro sw-full16-expr (av) `(fxxor ,av 32767))")
+    (list "M12_h2s_pack_shift6" "h2s_pack_roundtrip_and_inc"
+          "(defmacro sw-h2s-pack-expr (h2 step) `(fxor ,h2 (fxshl ,step 7)))"
+          "(defmacro sw-h2s-pack-expr (h2 step) `(fxor ,h2 (fxshl ,step 6)))")
+    (list "M13_h2s_inc_64" "h2s_pack_roundtrip_and_inc"
+          "(defmacro sw-h2s-inc-expr (h2s) `(fx+ ,h2s 128))"
+          "(defmacro sw-h2s-inc-expr (h2s) `(fx+ ,h2s 64))")
+    (list "M14_next_group_linear" "triangular_probe_step_closed_form"
           "(defmacro sw-next-group-expr (g step gmask) `(fxand (fx+ ,g ,step) ,gmask))"
           "(defmacro sw-next-group-expr (g step gmask) `(fxand (fx+ ,g 1) ,gmask))")
-    (list "M14_max_load_100pct" "load_factor_leaves_empty"
+    (list "M15_max_load_100pct" "load_factor_leaves_empty"
           "(- cap (/ cap 8))" "cap")
-    (list "M15_pow2_cap_no_ceiling" "pow2_cap_valid"
+    (list "M16_pow2_cap_no_ceiling" "pow2_cap_valid"
           "((fx> need 7340032) 0)" "((fx> need 7340032) 8388608)")
-    (list "M16_rehash_cap_m23_ovf" "rehash_cap_leaves_growth"
+    (list "M17_rehash_cap_m23_ovf" "rehash_cap_leaves_growth"
           "((and (fx= cap 8388608) (fx< nlen 7340032)) 8388608)"
           "((and (fx= cap 8388608) (fx< nlen 7340032)) 16777216)")
-    (list "M17_group_base_shift5" "ctrl_group_in_bounds"
-          "(defmacro sw-group-base-expr (g) `(fxshl ,g 4))" "(defmacro sw-group-base-expr (g) `(fxshl ,g 5))")
-    (list "M18_i64_from_u32s_shift31" "i64_u32_roundtrip"
+    (list "M18_group_base_shift5" "ctrl_group_in_bounds"
+          "(defmacro sw-group-base-expr (g) `(fxshl ,g 4))"
+          "(defmacro sw-group-base-expr (g) `(fxshl ,g 5))")
+    (list "M19_kv_off_plus1" "kv_off_in_bounds"
+          "(defmacro sw-kv-off-expr (gmask slot) `(fxshl (fx+ (fx+ ,gmask 2) ,slot) 4))"
+          "(defmacro sw-kv-off-expr (gmask slot) `(fxshl (fx+ (fx+ ,gmask 1) ,slot) 4))")
+    (list "M20_i64_from_u32s_shift31" "i64_u32_roundtrip"
           "(defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 32)))"
-          "(defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 31)))")))
+          "(defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 31)))")
+    (list "M21_empty_tag_129" "ctrl_sentinels_pinned"
+          "(defmacro sw-empty-tag-expr () `128)"
+          "(defmacro sw-empty-tag-expr () `129)")
+    (list "M22_ctrl_empty_200" "ctrl_sentinels_pinned"
+          "(def CTRL-EMPTY () -> i64 (sw-empty-tag-expr))"
+          "(def CTRL-EMPTY () -> i64 200)")
+    (list "M23_deleted_tag_255" "ctrl_sentinels_pinned"
+          "(defmacro sw-deleted-tag-expr () `254)"
+          "(defmacro sw-deleted-tag-expr () `255)")
+    (list "M24_ctrl_deleted_255" "ctrl_sentinels_pinned"
+          "(def CTRL-DELETED () -> i64 (sw-deleted-tag-expr))"
+          "(def CTRL-DELETED () -> i64 255)")
+    (list "M25_ctrl_off_hdr32" "ctrl_group_in_bounds"
+          "(defmacro sw-hdr-bytes-expr () `16)"
+          "(defmacro sw-hdr-bytes-expr () `32)")
+    (list "M26_val_off_4" "kv_off_in_bounds"
+          "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 8))"
+          "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 4))")))
 
 ;; Parse optional `--lean <path>` and `--jobs <N>` CLI arguments (jobs clamped to 1..8).
 (def- parse-args ((args (list str)) (lean-opt str) (jobs i64)) -> (values str i64) (!fs-ro !exec !try)
@@ -251,32 +301,32 @@
      (parse-args (cddr args) lean-opt (parse-uint (cadr args) 0 0 nil)))
     (else (parse-args (cdr args) lean-opt jobs))))
 
-;; Execute all 4 parallel mutant-testing stages inside temp dir; returns total failure count.
+;; Execute all 4 parallel mutant-testing stages inside temp dir; returns (values failure-count killed-count).
 (def- run-all-stages ((dir str) (jobs i64) (alien str) (alien-lean str) (lean-bin str)
-                      (roots str) (orig str) (plines (list str)) (specs (list (list str)))) -> i64
+                      (roots str) (orig str) (plines (list str)) (specs (list (list str)))) -> (values i64 i64)
                      (!io !fs !exec !actors !try)
   (let ((base-dir (sh/path-join dir "base")))
     (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir)))
-      1
+      (values 1 0)
       (bind ((pf i64) (preps (list (list any)))) (prep-mutants dir orig plines specs nil)
         (if (not (fx= pf 0))
-          pf
-          (let ((f1 (check-ok-stage "expand"
+          (values pf 0)
+          (let ((f1 (check-ok-stage "expand" preps
                       (sh/run-parallel jobs (build-stage-jobs 'expand alien alien-lean lean-bin base-dir roots preps nil)))))
             (if (not (fx= f1 0))
-              f1
-              (let ((f2 (check-ok-stage "extract"
+              (values f1 0)
+              (let ((f2 (check-ok-stage "extract" preps
                           (sh/run-parallel jobs (build-stage-jobs 'extract alien alien-lean lean-bin base-dir roots preps nil)))))
                 (if (not (fx= f2 0))
-                  f2
-                  (let ((f3 (check-ok-stage "compile mutated SwissMapExtracted"
+                  (values f2 0)
+                  (let ((f3 (check-ok-stage "compile mutated SwissMapExtracted" preps
                               (sh/run-parallel jobs (build-stage-jobs 'olean alien alien-lean lean-bin base-dir roots preps nil)))))
                     (if (not (fx= f3 0))
-                      f3
+                      (values f3 0)
                       (check-proof-kills preps
                         (sh/run-parallel jobs (build-stage-jobs 'proof alien alien-lean lean-bin base-dir roots preps nil))))))))))))))
 
-;; Main CLI entry point verifying positive control and killing all 18 real-production SwissTable mutants.
+;; Main CLI entry point verifying positive control and killing all 26 real-production SwissTable mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (bind ((lean-bin str) (jobs i64)) (parse-args (cdr (sys-argv)) "" 6)
     (let* ((alien (sh/abs-path "build/alien"))
@@ -288,7 +338,8 @@
            (orig (sh/read-file-or "lib/swiss_map.aln" ""))
            (pbody (sh/read-file-or "bench/verify/swiss_map/SwissMapProof.lean" ""))
            (plines (if (fx> (len pbody) 0) (s/split-lines pbody) nil))
-           (specs (mutant-specs)))
+           (specs (mutant-specs))
+           (total (len specs)))
       (cond
         ((not (sh/exec-p alien)) (progn (print-err "[FAIL] swiss mutants: build/alien not found") 1))
         ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] swiss mutants: build/alien-lean not found") 1))
@@ -300,11 +351,16 @@
          (progn (print-err (cat "[FAIL] swiss mutants: requires exact Lean 4.36.0 (" lean-bin "), found: "
                                 (at r-ver 1) (at r-ver 2))) 1))
         (else
-         (let ((fails
-                 (sh/with-temp-dir "swiss-mutants"
-                   (lambda ((dir str))
-                     (run-all-stages dir jobs alien alien-lean lean-bin roots orig plines specs)))))
-           (if (fx= fails 0)
-             (progn (print (cat "[PASS] all " (str (length specs)) "/" (str (length specs))
-                                " target-pinned real-production SwissTable mutants killed by SwissMapProof.lean on Lean 4.36.0")) 0)
-             1)))))))
+         (sh/with-temp-dir "swiss-mutants"
+           (lambda ((dir str))
+             (bind ((fails i64) (killed i64))
+               (run-all-stages dir jobs alien alien-lean lean-bin roots orig plines specs)
+               (if (and (fx= fails 0) (fx= killed total))
+                 (progn
+                   (print (cat "[PASS] all " (str killed) "/" (str total)
+                               " target-pinned real-production SwissTable mutants killed by SwissMapProof.lean on Lean 4.36.0"))
+                   0)
+                 (progn
+                   (print-err (cat "[FAIL] swiss mutants: killed=" (str killed) "/" (str total)
+                                   " fails=" (str fails)))
+                   1))))))))))
