@@ -690,7 +690,7 @@
     (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new (xa-elf-code-off) nil))
          (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
          (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
-         (if (null md) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos md bclo-tbl (map) nil))))
+         nil
          (if (null li)
            nil
            (xa-air-m4b-tmpl-reach
@@ -705,15 +705,10 @@
   (if (fx<= k i)
     (xa-air-list-to-vec acc)
     (xa-air-vec-from-loop v i (fx- k 1) (cons (at v (fx- k 1)) acc))))
-;; Scan a `cmod`'s data and quote lists for builtin-closure references using a pre-built `bclo-tbl`.
+;; Scan a `cmod`'s backend data list for builtin-closure references using a pre-built `bclo-tbl` (quotes hold literals only).
 (def- xa-air-m4b-cmod-bclos-tbl (cmod bclo-tbl)
-  (let* ((d (xa-cmod-xcmdata cmod))
-         (q (xa-cmod-xcmquos cmod)))
-    (if (and (null d) (null q))
-      nil
-      (let* ((r0 (if (null d) (cons (map) nil) (xa-air-rt-scan-sexp-bclos d bclo-tbl (map) nil)))
-             (r1 (if (null q) r0 (xa-air-rt-scan-sexp-bclos q bclo-tbl (car r0) (cdr r0)))))
-        (reverse (cdr r1))))))
+  (let ((d (xa-cmod-xcmdata cmod)))
+    (if (null d) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos d bclo-tbl (map) nil))))))
 ;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
 ;; and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
 ;; long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
@@ -955,9 +950,8 @@
              (chunk-bclos (if jit-chunks nil (xa-air-m4b-filter-bclos (nth 2 unp) bclo-tbl nil)))
              (u-refs (nth 3 unp))
              (qs-roots (xa-air-m4b-qs-roots (nth 4 unp)))
-             (md-bclos (if (or jit-chunks (null mod-data)) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos mod-data bclo-tbl (map) nil)))))
              (cmod-bclos (if jit-chunks nil (xa-air-m4b-cmod-bclos-tbl cmodp bclo-tbl)))
-             (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos (xa-air-m4b-merge-bclos md-bclos cmod-bclos))))
+             (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
              (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0))))
         (if (and (not pre-jit-p) uses-jit-p (null (xa-cmod-sandbox-p cmodp)))
           ;; Late JIT ref surfaced after pre-JIT no-sb2 folding: recompile cleanly via the unified-JIT wave (`init-jit-p = t`,
@@ -2536,13 +2530,11 @@
 ;;; Overlapped Cold-Compile Drivers (Parallel bclo-tbl, Speculative hrel, Small-Mod Par)
 ;;; ============================================================================
 
-;; Collect deduplicated `rt_clo_*` references across `lmod` and `cmod` reusing an already-built `bclo-tbl`.
+;; Collect deduplicated `rt_clo_*` references across `lmod` functions and `cmod` data reusing an already-built `bclo-tbl`.
 (def- xa-air-m4b-collect-bclo-refs-tbl (lmod cmod tbl)
   (let* ((r0 (if (null lmod) (cons (map) nil) (xa-air-rt-collect-fns-bclos (xa-air-mod-funcs lmod) tbl (map) nil)))
-         (r1 (if (null lmod) r0 (xa-air-rt-scan-sexp-bclos (xa-air-mod-data lmod) tbl (car r0) (cdr r0))))
-         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+         (r2 (if (null cmod) r0 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 ;; Scan caller instructions `insts[i..n)` for escapes and call-site constant seeds without running `ipa-hrel`.
 (def- xa-air-m4b-kds-insts ((insts vec) (i i64) (n i64) cm esc-m seed-m)
   (if (fx>= i n)

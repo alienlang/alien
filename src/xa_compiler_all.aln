@@ -61971,17 +61971,20 @@
          ((pairp hd)
           (let ((h1 (car hd))
                 (h2 (cdr hd)))
-            (if (and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
-              (let ((v (car h2)))
-                (cond
-                  ((stringp v)
-                   (if (xa-air-rt-new-bclo-p v tbl seen)
-                     (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put v t seen) (cons v acc))
-                     (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))
-                  ((or (numberp v) (null v) (f64p v))
-                   (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
-                  (t (xa-air-rt-scan-list-bclos h2 (if (null tl) stk (cons tl stk)) tbl seen acc))))
-              (xa-air-rt-scan-list-bclos hd (if (null tl) stk (cons tl stk)) tbl seen acc))))
+            (cond
+              ((and (pairp h2) (null (cdr h2)) (eq h1 'imm-str))
+               (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
+              ((and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
+               (let ((v (car h2)))
+                 (cond
+                   ((stringp v)
+                    (if (xa-air-rt-new-bclo-p v tbl seen)
+                      (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put v t seen) (cons v acc))
+                      (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))
+                   ((or (numberp v) (null v) (f64p v))
+                    (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
+                   (t (xa-air-rt-scan-list-bclos h2 (if (null tl) stk (cons tl stk)) tbl seen acc)))))
+              (t (xa-air-rt-scan-list-bclos hd (if (null tl) stk (cons tl stk)) tbl seen acc)))))
          ((stringp hd)
           (if (xa-air-rt-new-bclo-p hd tbl seen)
             (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put hd t seen) (cons hd acc))
@@ -62013,14 +62016,19 @@
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins)))
-      (if (and (fx= (len op) 9) (equal op "h.clo.new"))
-        (let* ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args)))
-               (res1 (if (and (stringp lbl) (xa-air-rt-new-bclo-p lbl tbl seen))
-                       (xa-air-rt-scan-list-bclos args nil tbl (xa-sb-put lbl t seen) (cons lbl acc))
-                       (xa-air-rt-scan-list-bclos args nil tbl seen acc))))
-          (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1)))
-        (let ((res1 (xa-air-rt-scan-list-bclos args nil tbl seen acc)))
-          (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1)))))))
+      (cond
+        ((and (or (equal op "h.const") (equal op "l.const")) (pairp args)
+              (let ((tg (xa-air-v-op-tag (car args)))) (or (eq tg 'imm-str) (eq tg 'imm-sym))))
+         (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl seen acc))
+        ((and (fx= (len op) 9) (equal op "h.clo.new"))
+         (let* ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args)))
+                (res1 (if (and (stringp lbl) (xa-air-rt-new-bclo-p lbl tbl seen))
+                        (xa-air-rt-scan-list-bclos args nil tbl (xa-sb-put lbl t seen) (cons lbl acc))
+                        (xa-air-rt-scan-list-bclos args nil tbl seen acc))))
+           (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1))))
+        (t
+         (let ((res1 (xa-air-rt-scan-list-bclos args nil tbl seen acc)))
+           (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1))))))))
 
 ;; Scans all basic blocks and terminators of a function for referenced builtin closure labels.
 (def xa-air-rt-collect-blks-bclos (blks b nb tbl seen acc)
@@ -62041,22 +62049,17 @@
            (r (xa-air-rt-collect-blks-bclos blks 0 (xa-air-v-nblks blks) tbl seen acc)))
       (xa-air-rt-collect-fns-bclos (cdr fns) tbl (car r) (cdr r)))))
 
-;; Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR and compiler data/quotes.
+;; Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR functions and compiler data.
+;; Static module data (`xa-air-mod-data`) and quoted s-expressions (`xa-cmod-xcmquos`) hold only user literals, never closures.
 (def xa-air-rt-collect-bclo-refs (lmod cmod)
   (let* ((tbl (xa-air-rt-bclo-table))
          (r0 (if (null lmod)
                (cons (map) nil)
                (xa-air-rt-collect-fns-bclos (xa-air-mod-funcs lmod) tbl (map) nil)))
-         (r1 (if (null lmod)
-               r0
-               (xa-air-rt-scan-sexp-bclos (xa-air-mod-data lmod) tbl (car r0) (cdr r0))))
          (r2 (if (null cmod)
-               r1
-               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod)
-               r2
-               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+               r0
+               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 
 ;; Maps an AIR trap kind string (type, bounds, div0, fuel, stack, etc.) to its runtime trap routine label.
 (def xa-air-rt-trap-label (kind)
@@ -62154,9 +62157,9 @@
            (cond
              ((eq tg 'imm-sym)
               (let ((s (if (stringp v) v (str v))))
-                (if (or (equal s "t") (equal s "nil") (string-eq-at s 0 "rt_"))
-                  (cons s acc)
-                  (cons "rt_intern_buf" (cons s acc)))))
+                (if (or (equal s "t") (equal s "T"))
+                  acc
+                  (cons "rt_intern_buf" acc))))
              ((eq tg 'imm-f) (cons "rt_f64_box" acc))
              ((and (eq tg 'imm-i) (numberp v) (not (f64p v)) (not (xa-air-rt-fixnum-fits-p v))
                    (or (equal op "h.const")
@@ -63836,8 +63839,10 @@
 ;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
 ;; alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
 ;; for `--lib` objects. Always preserve complete signatures and the original ABI labels.
+;; Layer A OTel forms are appended when `target` enables `"otel"` or when `u-refs`/`extra-roots` reference OTel symbols.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
-  (let* ((otel-p (or (xa-air-rt-refs-use-otel-p u-refs) (xa-air-rt-refs-use-otel-p extra-roots)))
+  (let* ((otel-p (or (xa-air-rt-target-otel-p target)
+                     (xa-air-rt-refs-use-otel-p u-refs) (xa-air-rt-refs-use-otel-p extra-roots)))
          (forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for-lazy target) otel-p))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
@@ -63937,13 +63942,11 @@
       (xa-air-rt-merge-fn-bclo-lists (cdr lists) (car m) (cdr m)))))
 
 ;; Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
-;; (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+;; (`fn-lists`, module order) instead of materialized; skips `data` and `xcmquos` (user literals only, never closures).
 (def xa-air-rt-bclo-refs-from-fn-lists (fn-lists data cmod tbl)
   (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
-         (r1 (xa-air-rt-scan-sexp-bclos data tbl (car r0) (cdr r0)))
-         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+         (r2 (if (null cmod) r0 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 
 ;; Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
 (def xa-air-rt-shaken-mod-and-lbl-map-mode (target user-lmod extra-roots fix-eff-p link-mode)
@@ -296808,10 +296811,8 @@ BJ U2 ^ !BJ0 xA8w
              (bacc0 (nth 4 res))
              (rt-refs (nth 5 res))
              (chunk (xa-be-a64-stream-finish-chunk csst))
-             (b1 (if jit0 (cons bseen0 bacc0) (xa-air-rt-scan-sexp-bclos chunk-data bclo-tbl bseen0 bacc0)))
-             (b2 (if jit0 b1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl (car b1) (cdr b1))))
-             (b3 (if jit0 b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos mf) bclo-tbl (car b2) (cdr b2))))
-             (bclo-refs (if jit0 nil (reverse (cdr b3))))
+             (b2 (if jit0 (cons bseen0 bacc0) (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata mf) bclo-tbl bseen0 bacc0)))
+             (bclo-refs (if jit0 nil (reverse (cdr b2))))
              (uses-jit-p (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclo-refs)))
              (u-refs (if uses-jit-p nil rt-refs)))
         (xa-air-ok (list chunk mf u-refs bclo-refs uses-jit-p))))))
@@ -297381,13 +297382,15 @@ BJ U2 ^ !BJ0 xA8w
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
          (entry-ir (xa-obj-a64-use-err-h htake-p main-ir0))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (list entry-ir) (map) nil)))
+         (otel-p (xa-cmod-otel-p cmod0))
+         (td-o (xa-air-rt-target-with-otel td otel-p))
          (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil)
-                        (xa-obj-a64-jit-roots uses-jit-p
+                        (xa-obj-a64-jit-roots-otel uses-jit-p otel-p
                           (xa-obj-a64-darwin-main-roots apple-p nil
                             (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
          (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))
-         (raw (xa-air-rt-shaken-raw-from-refs-opts td u-refs0 extra-roots link-mode nil))
+         (raw (xa-air-rt-shaken-raw-from-refs-opts td-o u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw))
          (rt-rforms0 (nth 1 raw))
          (rt-sigs (nth 2 raw))
@@ -297396,7 +297399,7 @@ BJ U2 ^ !BJ0 xA8w
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
          (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
          (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p td)) rt-rforms0 rt-names-m))
-         (rr (xa-obj-a64-compile-rt-rforms (car pswap) td rt-sigs rt-lbl-map rt-dm cmod2p (xa-air-ra-target-a64) (not uses-jit-p)))
+         (rr (xa-obj-a64-compile-rt-rforms (car pswap) td-o rt-sigs rt-lbl-map rt-dm cmod2p (xa-air-ra-target-a64) (not uses-jit-p)))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (t-refs (if uses-jit-p nil
@@ -297427,7 +297430,6 @@ BJ U2 ^ !BJ0 xA8w
          (tramp-ir (xa-append-fast tramp-base cstubs))
          (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil) init-ir) nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
-         (td-o (xa-air-rt-target-with-otel td (xa-cmod-otel-p modf)))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
                      (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td-o minos) rt-data-pal)))
          (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms td-o minos) rt-data-pal))
@@ -459535,16 +459537,19 @@ BJ U2 ^ !BJ0 xA8w
        (cond
          ((pairp hd)
           (let ((h1 (car hd)) (h2 (cdr hd)))
-            (if (and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
-              (let ((v (car h2)))
-                (cond
-                  ((stringp v)
-                   (if (xa-air-m4b-raw-bclo-p v seen)
-                     (xa-air-m4b-scan-list-raw-bclos tl stk (xa-sb-put v t seen) (cons v acc))
-                     (xa-air-m4b-scan-list-raw-bclos tl stk seen acc)))
-                  ((or (numberp v) (null v) (f64p v)) (xa-air-m4b-scan-list-raw-bclos tl stk seen acc))
-                  (t (xa-air-m4b-scan-list-raw-bclos h2 (if (null tl) stk (cons tl stk)) seen acc))))
-              (xa-air-m4b-scan-list-raw-bclos hd (if (null tl) stk (cons tl stk)) seen acc))))
+            (cond
+              ((and (pairp h2) (null (cdr h2)) (eq h1 'imm-str))
+               (xa-air-m4b-scan-list-raw-bclos tl stk seen acc))
+              ((and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
+               (let ((v (car h2)))
+                 (cond
+                   ((stringp v)
+                    (if (xa-air-m4b-raw-bclo-p v seen)
+                      (xa-air-m4b-scan-list-raw-bclos tl stk (xa-sb-put v t seen) (cons v acc))
+                      (xa-air-m4b-scan-list-raw-bclos tl stk seen acc)))
+                   ((or (numberp v) (null v) (f64p v)) (xa-air-m4b-scan-list-raw-bclos tl stk seen acc))
+                   (t (xa-air-m4b-scan-list-raw-bclos h2 (if (null tl) stk (cons tl stk)) seen acc)))))
+              (t (xa-air-m4b-scan-list-raw-bclos hd (if (null tl) stk (cons tl stk)) seen acc)))))
          ((stringp hd)
           (if (xa-air-m4b-raw-bclo-p hd seen)
             (xa-air-m4b-scan-list-raw-bclos tl stk (xa-sb-put hd t seen) (cons hd acc))
@@ -459567,12 +459572,16 @@ BJ U2 ^ !BJ0 xA8w
   (if (fx>= i n) (cons seen acc)
     (let* ((ins (xa-air-v-inst-at insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins))
-           (res1 (if (and (fx= (len op) 9) (equal op "h.clo.new"))
-                   (let ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args))))
-                     (if (and (stringp lbl) (xa-air-m4b-raw-bclo-p lbl seen))
-                       (xa-air-m4b-scan-list-raw-bclos args nil (xa-sb-put lbl t seen) (cons lbl acc))
-                       (xa-air-m4b-scan-list-raw-bclos args nil seen acc)))
-                   (xa-air-m4b-scan-list-raw-bclos args nil seen acc))))
+           (res1 (cond
+                   ((and (or (equal op "h.const") (equal op "l.const")) (pairp args)
+                         (let ((tg (xa-air-v-op-tag (car args)))) (or (eq tg 'imm-str) (eq tg 'imm-sym))))
+                    (cons seen acc))
+                   ((and (fx= (len op) 9) (equal op "h.clo.new"))
+                    (let ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args))))
+                      (if (and (stringp lbl) (xa-air-m4b-raw-bclo-p lbl seen))
+                        (xa-air-m4b-scan-list-raw-bclos args nil (xa-sb-put lbl t seen) (cons lbl acc))
+                        (xa-air-m4b-scan-list-raw-bclos args nil seen acc))))
+                   (t (xa-air-m4b-scan-list-raw-bclos args nil seen acc)))))
       (xa-air-m4b-collect-insts-raw-bclos insts (fx+ i 1) n (car res1) (cdr res1)))))
 
 ;; Collect unseen `"rt_clo_*"` candidates across all blocks and terminators `blks[b..nb)` without `bclo-tbl`.
@@ -460577,7 +460586,7 @@ BJ U2 ^ !BJ0 xA8w
     (vec (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304 (xa-stream-new (xa-elf-code-off) nil))
          (xa-air-rt-static-data-items (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) bclo-tbl nil)
          (if (null cmodp) nil (xa-air-rt-collect-bclo-refs nil cmodp))
-         (if (null md) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos md bclo-tbl (map) nil))))
+         nil
          (if (null li)
            nil
            (xa-air-m4b-tmpl-reach
@@ -460592,15 +460601,10 @@ BJ U2 ^ !BJ0 xA8w
   (if (fx<= k i)
     (xa-air-list-to-vec acc)
     (xa-air-vec-from-loop v i (fx- k 1) (cons (at v (fx- k 1)) acc))))
-;; Scan a `cmod`'s data and quote lists for builtin-closure references using a pre-built `bclo-tbl`.
+;; Scan a `cmod`'s backend data list for builtin-closure references using a pre-built `bclo-tbl` (quotes hold literals only).
 (def- xa-air-m4b-cmod-bclos-tbl (cmod bclo-tbl)
-  (let* ((d (xa-cmod-xcmdata cmod))
-         (q (xa-cmod-xcmquos cmod)))
-    (if (and (null d) (null q))
-      nil
-      (let* ((r0 (if (null d) (cons (map) nil) (xa-air-rt-scan-sexp-bclos d bclo-tbl (map) nil)))
-             (r1 (if (null q) r0 (xa-air-rt-scan-sexp-bclos q bclo-tbl (car r0) (cdr r0)))))
-        (reverse (cdr r1))))))
+  (let ((d (xa-cmod-xcmdata cmod)))
+    (if (null d) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos d bclo-tbl (map) nil))))))
 ;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
 ;; and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
 ;; long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
@@ -460842,9 +460846,8 @@ BJ U2 ^ !BJ0 xA8w
              (chunk-bclos (if jit-chunks nil (xa-air-m4b-filter-bclos (nth 2 unp) bclo-tbl nil)))
              (u-refs (nth 3 unp))
              (qs-roots (xa-air-m4b-qs-roots (nth 4 unp)))
-             (md-bclos (if (or jit-chunks (null mod-data)) nil (reverse (cdr (xa-air-rt-scan-sexp-bclos mod-data bclo-tbl (map) nil)))))
              (cmod-bclos (if jit-chunks nil (xa-air-m4b-cmod-bclos-tbl cmodp bclo-tbl)))
-             (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos (xa-air-m4b-merge-bclos md-bclos cmod-bclos))))
+             (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
              (uses-jit-p (or jit-chunks (xa-air-m4b-any-full-runtime-ref-p bclo-refs0))))
         (if (and (not pre-jit-p) uses-jit-p (null (xa-cmod-sandbox-p cmodp)))
           ;; Late JIT ref surfaced after pre-JIT no-sb2 folding: recompile cleanly via the unified-JIT wave (`init-jit-p = t`,
@@ -462423,13 +462426,11 @@ BJ U2 ^ !BJ0 xA8w
 ;;; Overlapped Cold-Compile Drivers (Parallel bclo-tbl, Speculative hrel, Small-Mod Par)
 ;;; ============================================================================
 
-;; Collect deduplicated `rt_clo_*` references across `lmod` and `cmod` reusing an already-built `bclo-tbl`.
+;; Collect deduplicated `rt_clo_*` references across `lmod` functions and `cmod` data reusing an already-built `bclo-tbl`.
 (def- xa-air-m4b-collect-bclo-refs-tbl (lmod cmod tbl)
   (let* ((r0 (if (null lmod) (cons (map) nil) (xa-air-rt-collect-fns-bclos (xa-air-mod-funcs lmod) tbl (map) nil)))
-         (r1 (if (null lmod) r0 (xa-air-rt-scan-sexp-bclos (xa-air-mod-data lmod) tbl (car r0) (cdr r0))))
-         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+         (r2 (if (null cmod) r0 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 ;; Scan caller instructions `insts[i..n)` for escapes and call-site constant seeds without running `ipa-hrel`.
 (def- xa-air-m4b-kds-insts ((insts vec) (i i64) (n i64) cm esc-m seed-m)
   (if (fx>= i n)
@@ -463900,14 +463901,16 @@ BJ U2 ^ !BJ0 xA8w
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
-(def xa-obj-a64-jit-roots (uses-jit-p roots)
+(def xa-obj-a64-jit-roots-otel (uses-jit-p otel-p roots)
   (if uses-jit-p
     (let ((bclo-tbl (xa-air-rt-bclo-table)))
       (cons "rt_sandbox_worker_main"
         (cons "rt_w2s_jit_cli_exec"
           (cons "rt_w2s_jit_cli_cleanup"
-            (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl nil) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
+            (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl otel-p) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
+;; Backwards-compatible non-OTel wrapper over `xa-obj-a64-jit-roots-otel` for callers emitting the non-OTel closure set.
+(def xa-obj-a64-jit-roots (uses-jit-p roots) (xa-obj-a64-jit-roots-otel uses-jit-p nil roots))
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
   (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
@@ -464070,7 +464073,7 @@ BJ U2 ^ !BJ0 xA8w
          (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
          (extra-roots (xa-append-fast htake-roots
                         (xa-append-fast eb-roots
-                          (xa-obj-a64-jit-roots uses-jit-p
+                          (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
                             (xa-obj-a64-darwin-main-roots apple-p lib-p
                               (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
@@ -513947,15 +513950,14 @@ BJ U2 ^ !BJ0 xA8w
              (fn-lbl-map (xa-air-reg-lifted-lams-loop lfns fn-lbl-map0 0))
              (cmod0b (xa-air-emit-lam-clos lfns fn-lbl-map top-fn cmod0))
              (data-map (xa-air-build-data-map-loop mod-data (map)))
-             (b1 (xa-air-rt-scan-sexp-bclos mod-data bclo-tbl (nth 5 fr) (nth 6 fr))))
+             (b1 (cons (nth 5 fr) (nth 6 fr))))
         (if (or (nth 4 fr) (xa-air-rt-any-jit-ref-p (cdr b1)))
           (error jit-msg)
           (let* ((b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod0b) bclo-tbl (car b1) (cdr b1)))
-                 (b3 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod0b) bclo-tbl (car b2) (cdr b2)))
                  (_d0 (xa-acr-p-audit-sexp-stk (list mod-data) "lmod-data"))
                  (_d1 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data"))
                  (_d2 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmquos cmod0b)) "cmod-quotes"))
-                 (bclo-new (xa-acr-p-filter-bclo-refs (reverse (cdr b3)) nil))
+                 (bclo-new (xa-acr-p-filter-bclo-refs (reverse (cdr b2)) nil))
                  (lmod1 (xa-air-mk-mod "module" mod-data (xa-air-l-fix-effects-opts lfns nil) (list "target-independent")))
                  (ver (xa-acr-verify-mod-par lmod1 nil)))
             (if (null (nth 0 ver))
