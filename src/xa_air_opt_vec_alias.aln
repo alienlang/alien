@@ -177,8 +177,9 @@
 (def- xa-air-opt-cp-blk-pvec-p (blocks (b i64) (nb i64) insts (i i64) (n i64) valtbl)
   (cond
     ((fx< i n)
-     (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)))
-       (if (and (stringp op) (fx>= (len op) 7) (fx= (char-code-at op 2) 115) (fx= (char-code-at op 3) 116)
+     (let* ((ins (vec-ref insts i)) (raw (xa-air-inst-op ins))
+            (op (if (stringp raw) raw (xa-air-opt-licm-opstr raw))))
+       (if (and (fx>= (len op) 7) (fx= (char-code-at op 2) 115) (fx= (char-code-at op 3) 116)
                 (or (equal op "l.store") (equal op "l.storex"))
                 (let* ((args (xa-air-inst-args ins))
                        (t0 (if (and (pairp args) (pairp (car args))) (nth 1 (car args)) nil))
@@ -225,7 +226,7 @@
                     (and (equal op "l.storex") (fx= (xa-list-len args) 6) (null ds) (equal (xa-air-v-op-type (nth 5 args) valtbl) ety)))
                 (equal t0 ety) (equal (xa-air-opt-loop-imm (nth 4 args)) 11))
            (let* ((is-st (equal op "l.storex")) (idx (nth 2 args)) (isc (xa-air-opt-loop-imm (nth 3 args)))
-                  (iv-ok (or (xa-air-opt-lv-idx-ok-p idx isc sc iv fx)
+                  (iv-ok (or (and (or (vec-ref iv 2) (fx= (vec-ref iv 5) 1)) (xa-air-opt-lv-idx-ok-p idx isc sc iv fx))
                              (and (not (vec-ref iv 2)) (fx= (vec-ref iv 5) 8)
                                   (or (and (fx= sc 8) (equal isc 1) (xa-air-opt-loop-x-p idx (vec-ref iv 1) nil fx))
                                       (and (equal isc sc) (equal (xa-air-opt-loop-def-op idx fx) "l.sar")
@@ -283,7 +284,11 @@
             (or (and (eq cls 'pure) (not (or (equal op "l.i64.to.ptr") (equal op "l.ptr.add") (equal op "l.ptr.from.i64")
                                              (equal op "l.ptr.to.i64") (equal op "l.sym.addr"))))
                 (and (eq cls 'div) (fx= (xa-list-len args) 2)
-                     (let ((d (xa-air-opt-loop-imm (nth 1 args)))) (and (numberp d) (fx>= d 1))))
+                     (let* ((ds (xa-air-inst-dsts ins)) (dty (if (pairp ds) (nth 1 (car ds)) ""))
+                            (d (xa-air-opt-loop-imm (nth 1 args))))
+                       (and (numberp d) (fx>= d 1)
+                            (cond ((equal dty "i64") t) ((equal dty "i32") (< d 4294967296))
+                                  ((equal dty "i16") (fx< d 65536)) ((equal dty "i8") (fx< d 256)) (t nil)))))
                 (equal op "l.copy") (equal op "h.refine") (xa-air-opt-lv-cmp-op-p op)
                 (and (fx>= (len op) 2) (string-eq-at op 0 "v.")
                      (not (or (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper"))))))
@@ -475,12 +480,17 @@
         (if more (xa-air-opt-cp-mk-wb (cdr cands) (cdr unconds) matm (cdr cvs) (cdr cds) exit-ref hnm nxt fx (vec-ref (cdr cd) 1) acc1)
           (let ((res (reverse acc1))) (list (xa-air-blk-name (car res)) res (vec-ref (cdr cd) 1))))))))
 
-;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying 2-hop `subst`.
+;; Apply `subst` iteratively until fixed point (capped at `left` passes) for arbitrary-hop RMW chains.
+(def- xa-air-opt-cp-subst-fix (bv subst (left i64))
+  (if (or (fx<= left 0) (null (map-keys subst))) bv
+    (let ((nv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) subst nil)))
+      (if (equal nv bv) nv (xa-air-opt-cp-subst-fix nv subst (fx- left 1))))))
+
+;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying fixed-point `subst`.
 (def- xa-air-opt-cp-rw-blks (blks rmw-p in-set cands unconds cdescs v0s matm fh-nm hnm fx taken subst acc wbs)
   (if (null blks)
-    (let* ((v0 (xa-air-list-to-vec (append (reverse acc) wbs)))
-           (v1 (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
-      (if rmw-p (xa-air-opt-apply-subst-blks v1 0 (vec-len v1) subst nil) v1))
+    (let ((v0 (xa-air-list-to-vec (append (reverse acc) wbs))))
+      (if rmw-p (xa-air-opt-cp-subst-fix v0 subst 8) (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
     (let* ((blk (car blks)) (insts (xa-air-blk-insts blk)) (fh-p (equal (xa-air-blk-name blk) fh-nm)))
       (if (not rmw-p)
         (let* ((rw (xa-air-opt-cp-rw-insts insts 0 (vec-len insts) nil cdescs nil v0s nil subst nil))

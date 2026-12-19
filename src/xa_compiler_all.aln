@@ -163250,7 +163250,10 @@ BJ U2 ^ !BJ0 xA8w
              (arm4 (if (null arm2) nil (xa-air-opt-lv-u-arm fx lp iv cx plan4 (fx* 2 w128) lim4 (vec-ref nm 2) (vec-ref nm 4) (vec-ref nm 6) (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 4 arm2) ovl-p)))
              (wf (and (not (null (nth 0 d2))) (xa-air-opt-lv-u-has-w-p (vec-ref wa 5))))
              (r512 (if (or (null arm4) (null plan8)) nil (xa-air-opt-lv-u-avx512 fx lp iv cx plan8 d1 rsel sp ms2 wf (vec-ref nm 1) (nth 4 arm4) ovl-p))))
-        (if (null arm4) nil (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512 chk256-nm chk256))))))
+        (cond
+          ((null arm4) nil)
+          ((and ovl-p (null (nth 7 arm4))) (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa cm nil))
+          (t (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512 chk256-nm chk256)))))))
 ;; Blocks of a dual/triple-width rewrite.
 (def- xa-air-opt-lv-u-dual-asm (fn (fx vec) (lp vec) (dk vec) (wa vec) d1 d2 (nm vec) arm2 arm4 r512 chk256-nm chk256)
   (let* ((a2 (nth 0 d2)) (ms2 (nth 2 (nth 1 d2))) (href (xa-air-bref (vec-ref lp 5) (nth 2 d2)))
@@ -164547,8 +164550,9 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-air-opt-cp-blk-pvec-p (blocks (b i64) (nb i64) insts (i i64) (n i64) valtbl)
   (cond
     ((fx< i n)
-     (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)))
-       (if (and (stringp op) (fx>= (len op) 7) (fx= (char-code-at op 2) 115) (fx= (char-code-at op 3) 116)
+     (let* ((ins (vec-ref insts i)) (raw (xa-air-inst-op ins))
+            (op (if (stringp raw) raw (xa-air-opt-licm-opstr raw))))
+       (if (and (fx>= (len op) 7) (fx= (char-code-at op 2) 115) (fx= (char-code-at op 3) 116)
                 (or (equal op "l.store") (equal op "l.storex"))
                 (let* ((args (xa-air-inst-args ins))
                        (t0 (if (and (pairp args) (pairp (car args))) (nth 1 (car args)) nil))
@@ -164595,7 +164599,7 @@ BJ U2 ^ !BJ0 xA8w
                     (and (equal op "l.storex") (fx= (xa-list-len args) 6) (null ds) (equal (xa-air-v-op-type (nth 5 args) valtbl) ety)))
                 (equal t0 ety) (equal (xa-air-opt-loop-imm (nth 4 args)) 11))
            (let* ((is-st (equal op "l.storex")) (idx (nth 2 args)) (isc (xa-air-opt-loop-imm (nth 3 args)))
-                  (iv-ok (or (xa-air-opt-lv-idx-ok-p idx isc sc iv fx)
+                  (iv-ok (or (and (or (vec-ref iv 2) (fx= (vec-ref iv 5) 1)) (xa-air-opt-lv-idx-ok-p idx isc sc iv fx))
                              (and (not (vec-ref iv 2)) (fx= (vec-ref iv 5) 8)
                                   (or (and (fx= sc 8) (equal isc 1) (xa-air-opt-loop-x-p idx (vec-ref iv 1) nil fx))
                                       (and (equal isc sc) (equal (xa-air-opt-loop-def-op idx fx) "l.sar")
@@ -164653,7 +164657,11 @@ BJ U2 ^ !BJ0 xA8w
             (or (and (eq cls 'pure) (not (or (equal op "l.i64.to.ptr") (equal op "l.ptr.add") (equal op "l.ptr.from.i64")
                                              (equal op "l.ptr.to.i64") (equal op "l.sym.addr"))))
                 (and (eq cls 'div) (fx= (xa-list-len args) 2)
-                     (let ((d (xa-air-opt-loop-imm (nth 1 args)))) (and (numberp d) (fx>= d 1))))
+                     (let* ((ds (xa-air-inst-dsts ins)) (dty (if (pairp ds) (nth 1 (car ds)) ""))
+                            (d (xa-air-opt-loop-imm (nth 1 args))))
+                       (and (numberp d) (fx>= d 1)
+                            (cond ((equal dty "i64") t) ((equal dty "i32") (< d 4294967296))
+                                  ((equal dty "i16") (fx< d 65536)) ((equal dty "i8") (fx< d 256)) (t nil)))))
                 (equal op "l.copy") (equal op "h.refine") (xa-air-opt-lv-cmp-op-p op)
                 (and (fx>= (len op) 2) (string-eq-at op 0 "v.")
                      (not (or (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper"))))))
@@ -164845,12 +164853,17 @@ BJ U2 ^ !BJ0 xA8w
         (if more (xa-air-opt-cp-mk-wb (cdr cands) (cdr unconds) matm (cdr cvs) (cdr cds) exit-ref hnm nxt fx (vec-ref (cdr cd) 1) acc1)
           (let ((res (reverse acc1))) (list (xa-air-blk-name (car res)) res (vec-ref (cdr cd) 1))))))))
 
-;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying 2-hop `subst`.
+;; Apply `subst` iteratively until fixed point (capped at `left` passes) for arbitrary-hop RMW chains.
+(def- xa-air-opt-cp-subst-fix (bv subst (left i64))
+  (if (or (fx<= left 0) (null (map-keys subst))) bv
+    (let ((nv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) subst nil)))
+      (if (equal nv bv) nv (xa-air-opt-cp-subst-fix nv subst (fx- left 1))))))
+
+;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying fixed-point `subst`.
 (def- xa-air-opt-cp-rw-blks (blks rmw-p in-set cands unconds cdescs v0s matm fh-nm hnm fx taken subst acc wbs)
   (if (null blks)
-    (let* ((v0 (xa-air-list-to-vec (append (reverse acc) wbs)))
-           (v1 (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
-      (if rmw-p (xa-air-opt-apply-subst-blks v1 0 (vec-len v1) subst nil) v1))
+    (let ((v0 (xa-air-list-to-vec (append (reverse acc) wbs))))
+      (if rmw-p (xa-air-opt-cp-subst-fix v0 subst 8) (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
     (let* ((blk (car blks)) (insts (xa-air-blk-insts blk)) (fh-p (equal (xa-air-blk-name blk) fh-nm)))
       (if (not rmw-p)
         (let* ((rw (xa-air-opt-cp-rw-insts insts 0 (vec-len insts) nil cdescs nil v0s nil subst nil))
@@ -282856,9 +282869,7 @@ BJ U2 ^ !BJ0 xA8w
              (jvz (if (and (not (null vz)) (null (xa-air-blk-params vz)) (xa-be-a64-w256-vz-insts-p (xa-air-blk-insts vz)))
                     (xa-be-a64-w256-jmp-ref vz) nil)))
         (if (or (null h2) (null jvz))
-          (if (and (null a1) (null a2))
-            (xa-be-a64-w256-one-sel-ovl b t1i t2i (nth 1 targs) blocks blkidx preds-m)
-            nil)
+          (xa-be-a64-w256-one-sel-ovl b t1i t2i a1 a2 (nth 1 targs) blocks blkidx preds-m)
           (let* ((lim4 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h4) 0 (vec-len (xa-air-blk-insts h4)) nil))
                  (lim2 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h2) 0 (vec-len (xa-air-blk-insts h2)) nil))
                  (same-lim (and (not (null lim4)) (equal lim4 lim2)))
@@ -282914,7 +282925,8 @@ BJ U2 ^ !BJ0 xA8w
                    ((eq mode 'pre2) (list 'blk-ref (xa-air-blk-name (vec-ref blocks p2i)) h4vs))
                    ((eq mode 'hdr2) (list 'blk-ref h2nm h4vs))
                    (t (list 'blk-ref h0nm hv))))
-           (nvz (xa-air-mk-blk (xa-air-blk-id vzblk) (xa-air-blk-name vzblk) nil (vec)
+           (nvz (xa-air-mk-blk (xa-air-blk-id vzblk) (xa-air-blk-name vzblk) nil
+                  (xa-be-a64-w256-drop-vzu (xa-air-blk-insts vzblk) 0 (vec-len (xa-air-blk-insts vzblk)) nil)
                   (xa-air-opt-loop-jump vref) (xa-air-blk-attrs vzblk)))
            (bm1 (put (put bmap b nsblk) vzi nvz)))
       (if (not (eq mode 'pre2))
@@ -286000,30 +286012,62 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-be-a64-w256-preds2-p (ps (a i64) (b i64))
   (or (equal ps (list a b)) (equal ps (list b a))))
 
-;; Validate an overlapping-lap `lv-avx2` select (`sel256 -> chk256 / pre_128`, `chk256 -> pre_256 / pre_128`,
-;; `vhdr_256 -> vbody_256 / vtail_chk_256`, `vtail_chk_256 -> vtail_body_256 / vz_256`, `vtail_body_256 -> vz_256`):
+;; True when `insts[i..n)` contains at least one `v.zeroupper` and no other `v.*` ops (allows scalar `_r5ub_*` unbox).
+(def- xa-be-a64-w256-vz-ovl-insts-p (insts (i i64) (n i64) seen)
+  (if (fx>= i n)
+    seen
+    (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
+      (cond
+        ((equal op "v.zeroupper") (xa-be-a64-w256-vz-ovl-insts-p insts (fx+ i 1) n t))
+        ((and (fx>= (len op) 2) (string-eq-at op 0 "v.")) nil)
+        (t (xa-be-a64-w256-vz-ovl-insts-p insts (fx+ i 1) n seen))))))
+
+;; Strip `v.zeroupper` instructions from `insts[i..n)`, preserving any scalar exit unbox instructions (`_r5ub_*`).
+(def xa-be-a64-w256-drop-vzu (insts (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let ((ins (vec-ref insts i)))
+      (xa-be-a64-w256-drop-vzu insts (fx+ i 1) n
+        (if (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "v.zeroupper") acc (cons ins acc))))))
+
+;; Resolve either a preheader block (empty params, single-jump to loop header) or a CFG-threaded loop-header block.
+(def- xa-be-a64-w256-ovl-hdr ((bi i64) args blocks blkidx preds-m want-pred1 want-pred2)
+  (let ((blk (vec-ref blocks bi)))
+    (cond
+      ((and (null args) (null (xa-air-blk-params blk))
+            (if (fx< want-pred2 0)
+              (equal (get preds-m bi) (list want-pred1))
+              (xa-be-a64-w256-preds2-p (get preds-m bi) want-pred1 want-pred2)))
+       (let ((j (xa-be-a64-w256-jmp-ref blk)))
+         (if (null j) nil (get blkidx (car j)))))
+      ((xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "loop-header") bi)
+      (t nil))))
+
+;; Validate an overlapping-lap `lv-avx2` select in both dynamic (`sel -> chk -> (arm4, arm2)`) and constant-folded
+;; (`sel -> (arm4, arm2)`) forms, across preheader (`pre_256`/`pre_128`) and CFG-threaded (`vhdr_256`/`vhdr_128`) shapes:
 ;; returns the `'direct` plan `(list b ent4 -1 h2i vzi h0nm hv h4vs 'direct)` or nil.
-(def xa-be-a64-w256-one-sel-ovl ((b i64) (t1i i64) (t2i i64) ent4 blocks blkidx preds-m)
-  (let* ((chk (vec-ref blocks t1i))
-         (p2 (vec-ref blocks t2i))
-         (ct (xa-air-blk-term chk))
+(def xa-be-a64-w256-one-sel-ovl ((b i64) (t1i i64) (t2i i64) a1 a2 ent4 blocks blkidx preds-m)
+  (let* ((b1 (vec-ref blocks t1i))
+         (ct (xa-air-blk-term b1))
          (ca (if (null ct) nil (xa-air-term-args ct)))
-         (ok-chk (and (null (xa-air-blk-params chk)) (null (xa-air-blk-params p2))
-                      (equal (get preds-m t1i) (list b))
-                      (xa-be-a64-w256-preds2-p (get preds-m t2i) b t1i)
-                      (not (null ct)) (equal (xa-air-opt-licm-opstr (xa-air-term-op ct)) "br")
-                      (fx= (xa-list-len ca) 3)
-                      (xa-air-opt-loop-ref-p (nth 1 ca)) (null (nth 2 (nth 1 ca)))
-                      (xa-air-opt-loop-ref-p (nth 2 ca)) (null (nth 2 (nth 2 ca)))
-                      (equal (get blkidx (nth 1 (nth 2 ca))) t2i)))
-         (p4i (if ok-chk (get blkidx (nth 1 (nth 1 ca))) nil))
-         (p4 (if (and (numberp p4i) (equal (get preds-m p4i) (list t1i))
-                      (null (xa-air-blk-params (vec-ref blocks p4i))))
-               (vec-ref blocks p4i) nil))
-         (j4 (if (null p4) nil (xa-be-a64-w256-jmp-ref p4)))
-         (j2 (if (null p4) nil (xa-be-a64-w256-jmp-ref p2)))
-         (h4i (if (null j4) nil (get blkidx (car j4))))
-         (h2i (if (null j2) nil (get blkidx (car j2)))))
+         (chk-p (and (null a1) (null (xa-air-blk-params b1))
+                     (equal (get preds-m t1i) (list b))
+                     (not (null ct)) (equal (xa-air-opt-licm-opstr (xa-air-term-op ct)) "br")
+                     (fx= (xa-list-len ca) 3)
+                     (xa-air-opt-loop-ref-p (nth 1 ca))
+                     (xa-air-opt-loop-ref-p (nth 2 ca))
+                     (equal (get blkidx (nth 1 (nth 2 ca))) t2i)))
+         (h2i (if chk-p
+                (xa-be-a64-w256-ovl-hdr t2i (if (null a2) (nth 2 (nth 2 ca)) a2) blocks blkidx preds-m b t1i)
+                (xa-be-a64-w256-ovl-hdr t2i a2 blocks blkidx preds-m b -1)))
+         (h4i (cond
+                ((not (numberp h2i)) nil)
+                (chk-p
+                 (let ((p4i (get blkidx (nth 1 (nth 1 ca)))))
+                   (if (numberp p4i)
+                     (xa-be-a64-w256-ovl-hdr p4i (nth 2 (nth 1 ca)) blocks blkidx preds-m t1i -1)
+                     nil)))
+                (t (xa-be-a64-w256-ovl-hdr t1i a1 blocks blkidx preds-m b -1)))))
     (if (not (and (numberp h4i) (numberp h2i) (not (fx= h4i h2i))))
       nil
       (let* ((h4 (vec-ref blocks h4i))
@@ -286053,7 +286097,7 @@ BJ U2 ^ !BJ0 xA8w
                           (xa-be-a64-w256-preds2-p (get preds-m vzi) tci tbi))
                    (vec-ref blocks vzi) nil))
              (jvz (if (and (not (null vz)) (null (xa-air-blk-params vz))
-                           (xa-be-a64-w256-vz-insts-p (xa-air-blk-insts vz)))
+                           (xa-be-a64-w256-vz-ovl-insts-p (xa-air-blk-insts vz) 0 (vec-len (xa-air-blk-insts vz)) nil))
                     (xa-be-a64-w256-jmp-ref vz) nil)))
         (if (null jvz)
           nil
