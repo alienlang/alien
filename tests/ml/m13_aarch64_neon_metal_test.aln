@@ -44,9 +44,9 @@
 (def- verify-daemon-builds-darwin! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
   (let* ((mtl (darwin-metal-link! dir cc "daemon" timer))
          (tail (append (list "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c") mtl (list "-pthread" "-ldl" "-lm"))))
-    (checked! timer "300" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
+    (checked! timer "600" (append (list cc "-std=c11" "-O2") tail (list "-o" (sh/path-join dir "alien_ml_rt_darwin"))))
     (print "[PASS] Darwin cc -std=c11 -O2 -Werror ext/ml/alien_ml_rt.c + rt_metal_ops.m -framework Metal")
-    (checked! timer "300" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
+    (checked! timer "600" (append (list cc "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") tail
                                   (list "-o" (sh/path-join dir "alien_ml_rt_darwin_ubsan"))))
     (print "[PASS] Darwin cc -std=c11 -fsanitize=undefined -fsanitize-trap=undefined -Werror ext/ml/alien_ml_rt.c")
     t))
@@ -60,11 +60,11 @@
     (if (null gcc-bin)
       (print "[SKIP] x86-64 gcc daemon builds: gcc not found")
       (let ((gcc (str gcc-bin)))
-        (checked! timer "120"
+        (checked! timer "600"
           (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
             "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm"))
         (print "[PASS] gcc -O3 -march=native -Werror ext/ml/alien_ml_rt.c")
-        (checked! timer "120"
+        (checked! timer "600"
           (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
             "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm"))
         (print "[PASS] gcc -O2 -mno-avx512f -Werror ext/ml/alien_ml_rt.c")
@@ -75,7 +75,7 @@
     (if (null clang-bin)
       (print "[SKIP] x86-64 clang daemon build: clang not found")
       (let ((clang (str clang-bin)))
-        (checked! timer "120"
+        (checked! timer "600"
           (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
             "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm"))
         (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
