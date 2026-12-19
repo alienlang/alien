@@ -48,6 +48,7 @@
   (import ml.cuda_paged_attn :as pa)
   (import ml.cuda_quant_w4_turbo :as w4t)
   (import ml.llama3_serve :as l3)
+  (import ml.ml_run_util :as mru)
   (export DsConfig ds-parse-config-json dsconfig-n-layers dsconfig-dim dsconfig-n-heads dsconfig-vocab
           dsconfig-n-experts dsconfig-top-k dsconfig-first-dense dsconfig-moe-ffn dsconfig-q-rank
           DsShard ds-shard dsshard-rank dsshard-world dsshard-hl dsshard-h0 dsshard-etp dsshard-el dsshard-e0
@@ -61,78 +62,12 @@
           ds-prefill-logits! ds-engine-new-opts! ds-engine-new-tc! ds-moe-slice! ds-kv-row-bytes dsengine-kv8
           ds-engine-turbo-p)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Helpers
-  ;; ---------------------------------------------------------------------------
+  ;; --- Helpers ---
 
-  ;; Formats each element with str.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+  ;; Unwraps an (ok . v) result or raises with deepseek_r1_tp8 context.
+  (def- ok! ((what str) (r (pair sym any))) -> any (mru/must "deepseek_r1_tp8: " what r))
 
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Unwraps an (ok . v) result or raises with context.
-  (def- ok! ((what str) (r (pair sym any))) -> any
-    (if (eq (car r) 'ok) (cdr r) (error (cat "deepseek_r1_tp8: " what ": " (str (cdr r))))))
-
-  ;; List of n nils.
-  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
-
-  ;; Ceiling division.
-  (def- cdiv ((a i64) (b i64)) -> i64
-    (fx/ (fx+ a (fx- b 1)) b))
-
-  ;; Allocates and zero-fills a device slot.
-  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (l3/l3-alloc! sess dt n)))
-      (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
-      h))
-
-  ;; Fills a unique i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Uploads an i32 list into a fresh device slot.
-  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
-    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
-
-  ;; Overwrites an existing i32 slot in place (stable device address for the decode graph).
-  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
-    (let ((src (upload-i32! sess xs)))
-      (l3/l3-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
-      (l3/l3-call! sess (cat "FREE " (str src)))
-      t))
-
-  ;; Downloads the first n i32 values of slot h.
-  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
-    (_cu/i32-list (ok! "download i32" (rt/rt-download-i32 sess h)) 0 n nil))
-
-  ;; DS_LOAD_WINDOW of rows [r0, r0 + nr) x columns [c0, c0 + nc) of tensor name into dst at element offset off.
-  (def- window! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64) (dst i64) (off i64))
-    -> bool (!io !net !try)
-    (l3/l3-call! sess (j (list "DS_LOAD_WINDOW" fid (cat (st/st-pct-encode name) "@" (str r0) ":" (str nr) ":" (str c0)
-                                                         ":" (str nc))
-                               dst off)))
-    t)
-
-  ;; Fresh bf16 slot holding the given window.
-  (def- window-new! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64)) -> i64
-    (!io !net !try)
-    (let ((h (l3/l3-alloc! sess "bf16" (fx* nr nc))))
-      (window! sess fid name r0 nr c0 nc h 0)
-      h))
-
-  ;; Bytes of one W4T packed [n, k] matrix with f32 group-128 scales.
-  (def- w4-bytes ((n i64) (k i64)) -> i64
-    (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Configuration
-  ;; ---------------------------------------------------------------------------
+  ;; --- Configuration ---
 
   ;; DeepSeek-V3 / R1 architecture (config.json of DeepseekV3ForCausalLM).
   (struct DsConfig
@@ -141,19 +76,13 @@
     (norm-topk bool) (rscale f64) (first-dense i64) (vocab i64) (theta f64) (eps f64)
     (factor f64) (orig-max i64) (beta-fast f64) (beta-slow f64) (mscale f64) (mscale-all f64))
 
-  ;; Reads key as a fixnum i64, returning bad on BigInt overflow or default when absent/non-int.
-  (def- cfg-int ((m any) (key str) (default i64) (bad i64)) -> i64
-    (let ((v (sj/jget-int m key default)))
-      (if (fixnump v) v bad)))
-
   ;; Validation message for a parsed configuration, or "" when the engine supports it.
   (def- config-problem ((c DsConfig) (scoring str) (method str)) -> str
     (cond
       ((or (fx< (dsconfig-n-layers c) 1) (fx> (dsconfig-n-layers c) 1024)
            (fx< (dsconfig-dim c) 128) (fx> (dsconfig-dim c) 65536)
            (fx< (dsconfig-n-heads c) 1) (fx> (dsconfig-n-heads c) 1024)
-           (fx< (dsconfig-vocab c) 1) (fx> (dsconfig-vocab c) 16777216)
-           (not (fx= (fxmod (dsconfig-dim c) 128) 0))
+           (fx< (dsconfig-vocab c) 1) (fx> (dsconfig-vocab c) 16777216) (not (fx= (fxmod (dsconfig-dim c) 128) 0))
            (fx< (dsconfig-orig-max c) 1) (not (f64> (dsconfig-theta c) 0.0)) (not (f64> (dsconfig-eps c) 0.0)))
        "missing or invalid layer / hidden / head / vocab sizes")
       ((or (not (fx= (dsconfig-kv-rank c) 512)) (not (fx= (dsconfig-rope c) 64)) (not (fx= (dsconfig-nope c) 128))
@@ -176,46 +105,38 @@
   ;; Parses a DeepSeek-V3 / R1 config.json: (ok . DsConfig) or (err . msg).
   (def ds-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
-      (if (not (eq (car dec) 'ok))
-        dec
+      (if (not (eq (car dec) 'ok)) dec
         (let ((m (cdr dec)))
-          (if (not (mapp m))
-            (cons 'err "deepseek_r1_tp8: config root must be a JSON object")
+          (if (not (mapp m)) (cons 'err "deepseek_r1_tp8: config root must be a JSON object")
             (let* ((rs (sj/jget-map m "rope_scaling" nil))
-                   (c (make-dsconfig (cfg-int m "num_hidden_layers" 0 -1) (cfg-int m "hidden_size" 0 -1)
-                                     (cfg-int m "num_attention_heads" 0 -1) (cfg-int m "q_lora_rank" 0 -1)
-                                     (cfg-int m "kv_lora_rank" 0 -1) (cfg-int m "qk_nope_head_dim" 0 -1)
-                                     (cfg-int m "qk_rope_head_dim" 0 -1) (cfg-int m "v_head_dim" 0 -1)
-                                     (cfg-int m "intermediate_size" 0 -1) (cfg-int m "moe_intermediate_size" 0 -1)
-                                     (cfg-int m "n_routed_experts" 0 -1) (cfg-int m "n_shared_experts" 0 -1)
-                                     (cfg-int m "num_experts_per_tok" 0 -1) (cfg-int m "n_group" 1 -1)
-                                     (cfg-int m "topk_group" 1 -1) (sj/jget-bool m "norm_topk_prob" t)
+                   (c (make-dsconfig (mru/cfg-int m "num_hidden_layers" 0 -1) (mru/cfg-int m "hidden_size" 0 -1)
+                                     (mru/cfg-int m "num_attention_heads" 0 -1) (mru/cfg-int m "q_lora_rank" 0 -1)
+                                     (mru/cfg-int m "kv_lora_rank" 0 -1) (mru/cfg-int m "qk_nope_head_dim" 0 -1)
+                                     (mru/cfg-int m "qk_rope_head_dim" 0 -1) (mru/cfg-int m "v_head_dim" 0 -1)
+                                     (mru/cfg-int m "intermediate_size" 0 -1) (mru/cfg-int m "moe_intermediate_size" 0 -1)
+                                     (mru/cfg-int m "n_routed_experts" 0 -1) (mru/cfg-int m "n_shared_experts" 0 -1)
+                                     (mru/cfg-int m "num_experts_per_tok" 0 -1) (mru/cfg-int m "n_group" 1 -1)
+                                     (mru/cfg-int m "topk_group" 1 -1) (sj/jget-bool m "norm_topk_prob" t)
                                      (sj/jget-f64 m "routed_scaling_factor" 1.0)
-                                     (cfg-int m "first_k_dense_replace" 0 -1)
-                                     (cfg-int m "vocab_size" 0 -1) (sj/jget-f64 m "rope_theta" 10000.0)
+                                     (mru/cfg-int m "first_k_dense_replace" 0 -1)
+                                     (mru/cfg-int m "vocab_size" 0 -1) (sj/jget-f64 m "rope_theta" 10000.0)
                                      (sj/jget-f64 m "rms_norm_eps" 0.000001) (sj/jget-f64 rs "factor" 1.0)
-                                     (cfg-int rs "original_max_position_embeddings" 4096 -1)
+                                     (mru/cfg-int rs "original_max_position_embeddings" 4096 -1)
                                      (sj/jget-f64 rs "beta_fast" 32.0) (sj/jget-f64 rs "beta_slow" 1.0)
                                      (sj/jget-f64 rs "mscale" 1.0) (sj/jget-f64 rs "mscale_all_dim" 0.0)))
                    (why (config-problem c (sj/jget-str m "scoring_func" "") (sj/jget-str m "topk_method" ""))))
-              (if (fx> (len why) 0)
-                (cons 'err (cat "deepseek_r1_tp8: " why))
-                (cons 'ok c))))))))
+              (if (fx> (len why) 0) (cons 'err (cat "deepseek_r1_tp8: " why)) (cons 'ok c))))))))
 
   ;; True for the MoE layers.
   (def- moe-layer-p ((c DsConfig) (l i64)) -> bool
     (and (fx>= l (dsconfig-first-dense c)) (fx> (dsconfig-n-experts c) 0)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Sharding plan
-  ;; ---------------------------------------------------------------------------
+  ;; --- Sharding plan ---
 
   ;; One rank's slice: heads [h0, h0 + hl), experts [e0, e0 + el) of its group with intermediate rows [i0, i0 + il)
   ;; (etp ranks share an expert), dense FFN rows [f0, f0 + fl), shared-expert rows [s0, s0 + sl), vocab [v0, v0 + vl).
   (struct DsShard
-    (rank i64) (world i64) (pg i64)
-    (hl i64) (h0 i64)
-    (etp i64) (el i64) (e0 i64) (il i64) (i0 i64)
+    (rank i64) (world i64) (pg i64) (hl i64) (h0 i64) (etp i64) (el i64) (e0 i64) (il i64) (i0 i64)
     (fl i64) (f0 i64) (sl i64) (s0 i64) (vl i64) (v0 i64))
 
   ;; Largest expert-TP width t <= tmax (halving) that divides the ranks, keeps the slice a multiple of 128 and leaves
@@ -243,28 +164,19 @@
         (t (cons 'ok (make-dsshard rank world pg (fx/ nh world) (fx* rank (fx/ nh world)) t el (fx* (fx/ rank t) el)
                                    il (fx* (fxmod rank t) il) fl (fx* rank fl) sl (fx* rank sl) vl (fx* rank vl)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Model loading
-  ;; ---------------------------------------------------------------------------
+  ;; --- Model loading ---
 
   ;; One rank's layer. wa: fused [q_a | kv_a] rows; wuk / wuv: [hl, 128, 512] halves of kv_b; wo: o_proj columns of the
   ;; local heads; mgu / mdn: the BF16 SwiGLU (shared expert or dense FFN) with mi local rows; W4 experts when moe.
   (struct DsLayer
-    (an i64) (fn i64) (qan i64) (kvn i64)
-    (wa i64) (wqb i64) (wuk i64) (wuv i64) (wo i64)
-    (moe bool) (router i64) (bias i64) (gu-p i64) (gu-s i64) (dn-p i64) (dn-s i64)
-    (mgu i64) (mdn i64) (mi i64))
+    (an i64) (fn i64) (qan i64) (kvn i64) (wa i64) (wqb i64) (wuk i64) (wuv i64) (wo i64)
+    (moe bool) (router i64) (bias i64) (gu-p i64) (gu-s i64) (dn-p i64) (dn-s i64) (mgu i64) (mdn i64) (mi i64))
 
   ;; One rank's loaded model. embed-vp: embed holds only this rank's vocabulary rows [v0, v0 + vl) (vocab-parallel
   ;; embedding: KIMI_EMBED_VP rows plus one sum all-reduce), else the whole replicated table.
   (struct DsModel
-    (cfg DsConfig) (shard DsShard)
-    (embed i64) (fnorm i64) (lm i64)
-    (layers (list DsLayer))
-    (handles (list i64))
-    (load-ms f64)
-    (weight-bytes i64)
-    (embed-vp bool))
+    (cfg DsConfig) (shard DsShard) (embed i64) (fnorm i64) (lm i64) (layers (list DsLayer)) (handles (list i64))
+    (load-ms f64) (weight-bytes i64) (embed-vp bool))
 
   ;; Loads a replicated tensor whole: (ok . handle) unwrapped.
   (def- whole! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> i64 (!io !net !try)
@@ -273,24 +185,22 @@
   ;; W_UK (rows h*256 .. +128) and W_UV (rows h*256+128 .. +128) of kv_b for local heads i..hl-1.
   (def- load-kvb-heads! ((sess rt/RtSession) (fid i64) (l i64) (h0 i64) (hl i64) (i i64) (wuk i64) (wuv i64))
     -> bool (!io !net !try)
-    (if (fx>= i hl)
-      t
+    (if (fx>= i hl) t
       (let ((name (_cu/lname l "self_attn.kv_b_proj.weight")) (h (fx+ h0 i)))
-        (window! sess fid name (fx* h 256) 128 0 512 wuk (fx* i 65536))
-        (window! sess fid name (fx+ (fx* h 256) 128) 128 0 512 wuv (fx* i 65536))
+        (mru/st-window! sess fid name (fx* h 256) 128 0 512 wuk (fx* i 65536))
+        (mru/st-window! sess fid name (fx+ (fx* h 256) 128) 128 0 512 wuv (fx* i 65536))
         (load-kvb-heads! sess fid l h0 hl (fx+ i 1) wuk wuv))))
 
   ;; Attention tensors of layer l: (an fn qan kvn wa wqb wuk wuv wo).
   (def- load-attn! ((sess rt/RtSession) (fid i64) (c DsConfig) (sh DsShard) (l i64)) -> (list i64) (!io !net !try)
     (let* ((d (dsconfig-dim c)) (rq (dsconfig-q-rank c)) (hl (dsshard-hl sh)) (h0 (dsshard-h0 sh))
            (wa (l3/l3-alloc! sess "bf16" (fx* (fx+ rq 576) d)))
-           (_q (window! sess fid (_cu/lname l "self_attn.q_a_proj.weight") 0 rq 0 d wa 0))
-           (_k (window! sess fid (_cu/lname l "self_attn.kv_a_proj_with_mqa.weight") 0 576 0 d wa (fx* rq d)))
-           (wqb (window-new! sess fid (_cu/lname l "self_attn.q_b_proj.weight") (fx* h0 192) (fx* hl 192) 0 rq))
-           (wuk (l3/l3-alloc! sess "bf16" (fx* hl 65536)))
-           (wuv (l3/l3-alloc! sess "bf16" (fx* hl 65536)))
+           (_q (mru/st-window! sess fid (_cu/lname l "self_attn.q_a_proj.weight") 0 rq 0 d wa 0))
+           (_k (mru/st-window! sess fid (_cu/lname l "self_attn.kv_a_proj_with_mqa.weight") 0 576 0 d wa (fx* rq d)))
+           (wqb (mru/st-window-new! sess fid (_cu/lname l "self_attn.q_b_proj.weight") (fx* h0 192) (fx* hl 192) 0 rq))
+           (wuk (l3/l3-alloc! sess "bf16" (fx* hl 65536))) (wuv (l3/l3-alloc! sess "bf16" (fx* hl 65536)))
            (_b (load-kvb-heads! sess fid l h0 hl 0 wuk wuv))
-           (wo (window-new! sess fid (_cu/lname l "self_attn.o_proj.weight") 0 d (fx* h0 128) (fx* hl 128))))
+           (wo (mru/st-window-new! sess fid (_cu/lname l "self_attn.o_proj.weight") 0 d (fx* h0 128) (fx* hl 128))))
       (list (whole! sess fid (_cu/lname l "input_layernorm.weight") "bf16")
             (whole! sess fid (_cu/lname l "post_attention_layernorm.weight") "bf16")
             (whole! sess fid (_cu/lname l "self_attn.q_a_layernorm.weight") "bf16")
@@ -302,9 +212,9 @@
   (def- load-mlp! ((sess rt/RtSession) (fid i64) (l i64) (prefix str) (r0 i64) (n i64) (d i64)) -> (pair i64 i64)
     (!io !net !try)
     (let ((gu (l3/l3-alloc! sess "bf16" (fx* (fx* 2 n) d))))
-      (window! sess fid (_cu/lname l (cat prefix ".gate_proj.weight")) r0 n 0 d gu 0)
-      (window! sess fid (_cu/lname l (cat prefix ".up_proj.weight")) r0 n 0 d gu (fx* n d))
-      (cons gu (window-new! sess fid (_cu/lname l (cat prefix ".down_proj.weight")) 0 d r0 n))))
+      (mru/st-window! sess fid (_cu/lname l (cat prefix ".gate_proj.weight")) r0 n 0 d gu 0)
+      (mru/st-window! sess fid (_cu/lname l (cat prefix ".up_proj.weight")) r0 n 0 d gu (fx* n d))
+      (cons gu (mru/st-window-new! sess fid (_cu/lname l (cat prefix ".down_proj.weight")) 0 d r0 n))))
 
   ;; W4 experts of layer l: (gu-p gu-s dn-p dn-s), repacked on the GPU from the compressed-tensors codes.
   (def- load-experts! ((sess rt/RtSession) (fid i64) (c DsConfig) (sh DsShard) (l i64)) -> (list i64) (!io !net !try)
@@ -313,7 +223,7 @@
            (gus (l3/l3-alloc! sess "f32" (fx* el (fx* (fx* 2 il) (fx/ d 128)))))
            (dnp (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel d il))))
            (dns (l3/l3-alloc! sess "f32" (fx* el (fx* d (fx/ il 128))))))
-      (l3/l3-call! sess (j (list "DS_LOAD_MOE_W4" fid l el (dsshard-e0 sh) il (dsshard-i0 sh) (dsconfig-moe-ffn c) d
+      (l3/l3-call! sess (mru/j (list "DS_LOAD_MOE_W4" fid l el (dsshard-e0 sh) il (dsshard-i0 sh) (dsconfig-moe-ffn c) d
                                  gup gus dnp dns)))
       (list gup gus dnp dns)))
 
@@ -334,14 +244,12 @@
   ;; Loads layers l..n-1.
   (def- load-layers ((sess rt/RtSession) (fid i64) (c DsConfig) (sh DsShard) (l i64) (acc (list DsLayer)))
     -> (list DsLayer) (!io !net !try)
-    (if (fx>= l (dsconfig-n-layers c))
-      (reverse acc)
+    (if (fx>= l (dsconfig-n-layers c)) (reverse acc)
       (load-layers sess fid c sh (fx+ l 1) (cons (load-layer! sess fid c sh l) acc))))
 
   ;; Every device handle of the layers.
   (def- layer-handles ((ls (list DsLayer)) (acc (list i64))) -> (list i64)
-    (if (null ls)
-      acc
+    (if (null ls) acc
       (let ((x (car ls)))
         (layer-handles (cdr ls)
                        (append (list (dslayer-an x) (dslayer-fn x) (dslayer-qan x) (dslayer-kvn x) (dslayer-wa x)
@@ -354,21 +262,19 @@
                                  acc))))))
 
   ;; Every device handle of the layers (exported for loaders of other checkpoint formats).
-  (def ds-layer-handles ((ls (list DsLayer))) -> (list i64)
-    (layer-handles ls nil))
+  (def ds-layer-handles ((ls (list DsLayer))) -> (list i64) (layer-handles ls nil))
 
   ;; Resident weight bytes of one layer on this rank.
   (def- layer-bytes ((c DsConfig) (sh DsShard) (l i64)) -> i64
     (let* ((d (dsconfig-dim c)) (rq (dsconfig-q-rank c)) (hl (dsshard-hl sh))
            (attn (fx* 2 (fx+ (fx* (fx+ rq 576) d)
                              (fx+ (fx* (fx* hl 192) rq) (fx+ (fx* hl 131072) (fx+ (fx* d (fx* hl 128)) (fx* 3 d)))))))
-           (mi (if (moe-layer-p c l) (dsshard-sl sh) (dsshard-fl sh)))
-           (mlp (fx* 2 (fx* 3 (fx* mi d)))))
+           (mi (if (moe-layer-p c l) (dsshard-sl sh) (dsshard-fl sh))) (mlp (fx* 2 (fx* 3 (fx* mi d)))))
       (if (moe-layer-p c l)
         (let ((il (dsshard-il sh)) (ne (dsconfig-n-experts c)))
           (fx+ (fx+ attn mlp) (fx+ (fx* 2 (fx* ne d)) (fx+ (fx* 4 ne)
-                                                          (fx* (dsshard-el sh) (fx+ (w4-bytes (fx* 2 il) d)
-                                                                                    (w4-bytes d il)))))))
+                                                          (fx* (dsshard-el sh) (fx+ (mru/w4-bytes (fx* 2 il) d)
+                                                                                    (mru/w4-bytes d il)))))))
         (fx+ attn mlp))))
 
   ;; Resident weight bytes on one rank.
@@ -379,20 +285,18 @@
       (rank-bytes c sh (fx+ l 1) (fx+ acc (layer-bytes c sh l)))))
 
   ;; Resident weight bytes of the model slice of shard sh (exported for loaders of other checkpoint formats).
-  (def ds-rank-bytes ((c DsConfig) (sh DsShard)) -> i64
-    (rank-bytes c sh 0 0))
+  (def ds-rank-bytes ((c DsConfig) (sh DsShard)) -> i64 (rank-bytes c sh 0 0))
 
   ;; Load body inside an open epoch: (ok . DsModel) or (err . msg).
   (def- load-body ((sess rt/RtSession) (c DsConfig) (sh DsShard) (fid i64)) -> (pair sym any) (!io !net !try)
     (let ((r (xa-try (lambda ()
                        (let* ((t0 (sys-time-ns))
-                              (_p (l3/l3-call! sess "Q3_PREPARE"))
-                              (_e (l3/l3-call! sess "DS_PREPARE"))
+                              (_p (l3/l3-call! sess "Q3_PREPARE")) (_e (l3/l3-call! sess "DS_PREPARE"))
                               (_x (l3/l3-call! sess "Q3_EP_PREPARE"))
                               (emb (whole! sess fid "model.embed_tokens.weight" "bf16"))
                               (layers (load-layers sess fid c sh 0 nil))
                               (fnorm (whole! sess fid "model.norm.weight" "bf16"))
-                              (lm (window-new! sess fid "lm_head.weight" (dsshard-v0 sh) (dsshard-vl sh) 0
+                              (lm (mru/st-window-new! sess fid "lm_head.weight" (dsshard-v0 sh) (dsshard-vl sh) 0
                                                (dsconfig-dim c)))
                               (_s (l3/l3-call! sess "SYNC"))
                               (hs (append (list emb fnorm lm) (layer-handles layers nil))))
@@ -402,16 +306,7 @@
 
   ;; Loads this rank's slice of a checkpoint (one .safetensors file or a .index.json): (ok . DsModel).
   (def ds-load! ((sess rt/RtSession) (c DsConfig) (sh DsShard) (path str)) -> (pair sym any) (!io !net !try)
-    (let ((o (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path))))
-      (if (eq (car o) 'err)
-        o
-        (let* ((fid (car (cdr o)))
-               (_e (rt/rt-epoch-push sess))
-               (r (load-body sess c sh fid))
-               (_c (st/st-close! sess fid)))
-          (if (eq (car r) 'ok)
-            (let ((p (rt/rt-epoch-pop sess (dsmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
-            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+    (mru/load-ckpt-common! sess path (lambda (fid) (load-body sess c sh fid)) (lambda (m) (dsmodel-handles m))))
 
   ;; Loads a Hugging Face DeepSeek-V3 / R1 directory for rank `rank` of `world` on group pg (expert-TP width <= etp-max,
   ;; 0 = automatic): (ok . DsModel).
@@ -423,8 +318,7 @@
            (raw (xa-try (lambda () (read-file (sh/path-join dir "config.json")))))
            (pc (if (eq (at raw 0) 'ok) (ds-parse-config-json (at raw 1)) (cons 'err "deepseek_r1_tp8: missing config.json"))))
       (cond
-        ((eq (car pc) 'err) pc)
-        ((fx= (len ckpt) 0) (cons 'err (cat "deepseek_r1_tp8: no safetensors in " dir)))
+        ((eq (car pc) 'err) pc) ((fx= (len ckpt) 0) (cons 'err (cat "deepseek_r1_tp8: no safetensors in " dir)))
         (t (let ((sp (ds-shard (cdr pc) rank world pg etp-max)))
              (if (eq (car sp) 'err) sp (ds-load! sess (cdr pc) (cdr sp) ckpt)))))))
 
@@ -432,9 +326,7 @@
   (def ds-model-free! ((sess rt/RtSession) (m DsModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (dsmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Per-call working buffers (decode rows or one prefill chunk)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Per-call working buffers (decode rows or one prefill chunk) ---
 
   ;; Buffers for t rows. pos / slots / rowseq / rowlen drive DS_MLA_PREP and DS_MLA_ATTN (bt has nseq rows); po / pml
   ;; hold the split partials (0 when nsplit = 1); offs / pairs / dtmp are the grouped MoE workspaces (0: direct path);
@@ -447,8 +339,7 @@
     (t i64) (xn i64) (qkva i64) (qa i64) (q i64) (qlat i64) (olat i64) (attn i64) (part i64)
     (pos i64) (slots i64) (rowseq i64) (rowlen i64) (bt i64) (nseq i64) (nsplit i64) (chunk i64) (po i64) (pml i64)
     (rlogits i64) (tk-ids i64) (tk-loc i64) (tk-wts i64) (inter i64) (offs i64) (pairs i64) (dtmp i64) (mgu i64)
-    (mint i64) (ar32 i64) (ar32b i64) (rec i64) (rec-row0 i64) (rec-rows i64) (tile i64) (mma bool)
-    (tc bool))
+    (mint i64) (ar32 i64) (ar32b i64) (rec i64) (rec-row0 i64) (rec-rows i64) (tile i64) (mma bool) (tc bool))
 
   ;; Widest local BF16 SwiGLU over the layers.
   (def- max-mi ((ls (list DsLayer)) (best i64)) -> i64
@@ -463,16 +354,16 @@
            (po (if (fx> nsplit 1) (l3/l3-alloc! sess "f32" (fx* (fx* t nsplit) (fx* hl 512))) 0))
            (pml (if (fx> nsplit 1) (l3/l3-alloc! sess "f32" (fx* (fx* t nsplit) (fx* hl 2))) 0))
            (f32ar (and eager (fx> (dsshard-world sh) 1))))
-      (make-dsbufs t (zalloc! sess "bf16" (fx* t d)) (zalloc! sess "bf16" (fx* t (fx+ rq 576)))
-                   (zalloc! sess "bf16" (fx* t rq)) (zalloc! sess "bf16" (fx* t (fx* hl 192)))
-                   (zalloc! sess "bf16" (fx* t (fx* hl 512))) (zalloc! sess "bf16" (fx* t (fx* hl 512)))
-                   (zalloc! sess "bf16" (fx* t (fx* hl 128))) (zalloc! sess "bf16" (fx* t d))
+      (make-dsbufs t (mru/zalloc-l3! sess "bf16" (fx* t d)) (mru/zalloc-l3! sess "bf16" (fx* t (fx+ rq 576)))
+                   (mru/zalloc-l3! sess "bf16" (fx* t rq)) (mru/zalloc-l3! sess "bf16" (fx* t (fx* hl 192)))
+                   (mru/zalloc-l3! sess "bf16" (fx* t (fx* hl 512))) (mru/zalloc-l3! sess "bf16" (fx* t (fx* hl 512)))
+                   (mru/zalloc-l3! sess "bf16" (fx* t (fx* hl 128))) (mru/zalloc-l3! sess "bf16" (fx* t d))
                    (nth 0 idx) (nth 1 idx) (nth 2 idx) (nth 3 idx) (nth 4 idx) nseq nsplit chunk po pml
-                   (zalloc! sess "f32" (fx* t (_cu/imax ne 1))) (zalloc! sess "i32" (_cu/imax tkk 1))
-                   (zalloc! sess "i32" (_cu/imax tkk 1)) (zalloc! sess "f32" (_cu/imax tkk 1)) (zalloc! sess "bf16" (_cu/imax (fx* tkk il) 1))
+                   (mru/zalloc-l3! sess "f32" (fx* t (_cu/imax ne 1))) (mru/zalloc-l3! sess "i32" (_cu/imax tkk 1))
+                   (mru/zalloc-l3! sess "i32" (_cu/imax tkk 1)) (mru/zalloc-l3! sess "f32" (_cu/imax tkk 1)) (mru/zalloc-l3! sess "bf16" (_cu/imax (fx* tkk il) 1))
                    (if grouped (l3/l3-alloc! sess "u32" (fx+ ne 1)) 0) (if grouped (l3/l3-alloc! sess "u32" tkk) 0)
                    (if grouped (l3/l3-alloc! sess "f32" (fx* tkk d)) 0)
-                   (zalloc! sess "bf16" (fx* t (fx* 2 mi))) (zalloc! sess "bf16" (fx* t mi))
+                   (mru/zalloc-l3! sess "bf16" (fx* t (fx* 2 mi))) (mru/zalloc-l3! sess "bf16" (fx* t mi))
                    (if f32ar (l3/l3-alloc! sess "f32" (fx* t d)) 0) (if f32ar (l3/l3-alloc! sess "f32" (fx* t d)) 0)
                    (nth 0 rec) (nth 1 rec) (nth 2 rec) 0 nil tc)))
 
@@ -485,26 +376,19 @@
                  (dsbufs-pairs u) (dsbufs-dtmp u) (dsbufs-mgu u) (dsbufs-mint u) (dsbufs-ar32 u) (dsbufs-ar32b u)
                  (dsbufs-rec u) (dsbufs-rec-row0 u) (dsbufs-rec-rows u) tile mma (dsbufs-tc u)))
 
-  ;; The nonzero handles of xs.
-  (def- nonzero ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (cond ((null xs) (reverse acc)) ((fx= (car xs) 0) (nonzero (cdr xs) acc)) (t (nonzero (cdr xs) (cons (car xs) acc)))))
-
   ;; Compute-buffer handles of u (the caller owns the index buffers).
   (def- bufs-handles ((u DsBufs)) -> (list i64)
-    (nonzero (list (dsbufs-xn u) (dsbufs-qkva u) (dsbufs-qa u) (dsbufs-q u) (dsbufs-qlat u) (dsbufs-olat u) (dsbufs-attn u)
-          (dsbufs-part u) (dsbufs-po u) (dsbufs-pml u) (dsbufs-rlogits u) (dsbufs-tk-ids u) (dsbufs-tk-loc u)
-          (dsbufs-tk-wts u)
-          (dsbufs-inter u) (dsbufs-offs u) (dsbufs-pairs u) (dsbufs-dtmp u) (dsbufs-mgu u) (dsbufs-mint u)
-          (dsbufs-ar32 u) (dsbufs-ar32b u)) nil))
+    (mru/nonzero (list (dsbufs-xn u) (dsbufs-qkva u) (dsbufs-qa u) (dsbufs-q u) (dsbufs-qlat u) (dsbufs-olat u)
+                       (dsbufs-attn u) (dsbufs-part u) (dsbufs-po u) (dsbufs-pml u) (dsbufs-rlogits u)
+                       (dsbufs-tk-ids u) (dsbufs-tk-loc u) (dsbufs-tk-wts u) (dsbufs-inter u) (dsbufs-offs u)
+                       (dsbufs-pairs u) (dsbufs-dtmp u) (dsbufs-mgu u) (dsbufs-mint u) (dsbufs-ar32 u)
+                       (dsbufs-ar32b u)) nil))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Layer computation (shared by decode and prefill)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Layer computation (shared by decode and prefill) ---
 
   ;; Row-major C = A @ B^T (bf16 weights [n, k]) for m rows, with output dtype from C and C = alpha AB^T + beta C.
   (def- gemm-nt! ((sess rt/RtSession) (a any) (b any) (c any) (m i64) (n i64) (k i64) (beta f64)) -> bool
-    (!io !net !try)
-    (ok! "gemm" (xf/xf-gemm! sess a b c 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 beta))
+    (!io !net !try) (ok! "gemm" (xf/xf-gemm! sess a b c 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 beta))
     t)
 
   ;; Pre-attention of one layer for the rows of u: the fused q_a / kv_a projection, the latent cache write (DS_MLA_PREP,
@@ -514,7 +398,7 @@
     (let* ((c (dsmodel-cfg m)) (d (dsconfig-dim c)) (rq (dsconfig-q-rank c)) (hl (dsshard-hl (dsmodel-shard m)))
            (tt (dsbufs-t u)))
       (gemm-nt! sess (dsbufs-xn u) (dslayer-wa ly) (dsbufs-qkva u) tt (fx+ rq 576) d 0.0)
-      (l3/l3-call! sess (j (list (if (nth 5 tabs) "MLA_FP8_KV_WRITE" "DS_MLA_PREP") (dsbufs-qkva u) (dslayer-qan ly)
+      (l3/l3-call! sess (mru/j (list (if (nth 5 tabs) "MLA_FP8_KV_WRITE" "DS_MLA_PREP") (dsbufs-qkva u) (dslayer-qan ly)
                                  (dslayer-kvn ly) (nth 0 tabs) (nth 1 tabs) (dsbufs-pos u) (dsbufs-slots u) (dsbufs-qa u)
                                  cache tt rq (nth 2 tabs) (dsconfig-eps c))))
       (gemm-nt! sess (dsbufs-qa u) (dslayer-wqb ly) (dsbufs-q u) tt (fx* hl 192) rq 0.0)
@@ -528,7 +412,7 @@
       (mla-pre! sess m tabs ly cache u)
       (ok! "absorb W_UK" (xf/xf-gemm! sess (dsbufs-q u) (dslayer-wuk ly) (dsbufs-qlat u) hl tt 512 128 nil nil
                                       (fx* hl 192) 512 512 192 65536 (fx* tt 512) 1.0 0.0))
-      (l3/l3-call! sess (j (list (if (nth 5 tabs) "MLA_FP8_ATTN_DECODE" "DS_MLA_ATTN") (dsbufs-qlat u) (dsbufs-q u) cos sin
+      (l3/l3-call! sess (mru/j (list (if (nth 5 tabs) "MLA_FP8_ATTN_DECODE" "DS_MLA_ATTN") (dsbufs-qlat u) (dsbufs-q u) cos sin
                                  cache (dsbufs-bt u) (dsbufs-rowseq u)
                                  (dsbufs-rowlen u) (dsbufs-po u) (dsbufs-pml u) (dsbufs-olat u) tt hl mbps (dsbufs-nseq u)
                                  pmax (dsbufs-chunk u) (dsbufs-nsplit u) (nth 4 tabs))))
@@ -540,8 +424,7 @@
 
   ;; Verb v, or its E <= 512 KIMI_ form (rt_cuda_kimi_fp8.h: same arguments) when n experts exceed the 256 of the
   ;; DS / Q3 kernels (Kimi-K2's 384 routed experts on one rank).
-  (def- wide ((n i64) (v str) (kimi str)) -> str
-    (if (fx> n 256) kimi v))
+  (def- wide ((n i64) (v str) (kimi str)) -> str (if (fx> n 256) kimi v))
 
   ;; Routed experts of one MoE layer into dsbufs-part (overwritten): router, DS_ROUTE, EP localize (when the experts
   ;; are split into groups) and the W4 active-expert kernels: Q3's grouped kernels when u has the workspaces (prefill),
@@ -559,35 +442,33 @@
            (ids (if local (dsbufs-tk-loc u) (dsbufs-tk-ids u)))
            (tc (and grouped (dsbufs-tc u) (fx>= il 128) (fx= (fxmod il 128) 0) (fx= (fxmod d 128) 0) (fx<= el 512))))
       (if (fx<= tt 16)
-        (l3/l3-call! sess (j (list (wide ne "Q3_MOE_ROUTER_GEMV_BF16" "KIMI_ROUTER_GEMV") (dsbufs-xn u) (dslayer-router ly)
+        (l3/l3-call! sess (mru/j (list (wide ne "Q3_MOE_ROUTER_GEMV_BF16" "KIMI_ROUTER_GEMV") (dsbufs-xn u) (dslayer-router ly)
                                    (dsbufs-rlogits u) tt ne d)))
         (gemm-nt! sess (dsbufs-xn u) (dslayer-router ly) (dsbufs-rlogits u) tt ne d 0.0))
-      (l3/l3-call! sess (j (list (if (and (dsbufs-tc u) (fx<= ne 512)) "DSTC_ROUTE" (wide ne "DS_ROUTE" "KIMI_ROUTE"))
-                                 (dsbufs-rlogits u) (dslayer-bias ly) (dsbufs-tk-ids u)
-                                 (dsbufs-tk-wts u) tt ne
+      (l3/l3-call! sess (mru/j (list (if (and (dsbufs-tc u) (fx<= ne 512)) "DSTC_ROUTE" (wide ne "DS_ROUTE" "KIMI_ROUTE"))
+                                 (dsbufs-rlogits u) (dslayer-bias ly) (dsbufs-tk-ids u) (dsbufs-tk-wts u) tt ne
                                  (dsconfig-n-group c) (dsconfig-topk-group c) tk (if (dsconfig-norm-topk c) 1 0)
                                  (dsconfig-rscale c))))
       (if (fx> (dsbufs-rec u) 0)
-        (l3/l3-call! sess (j (list "L3_COPY_I32" (dsbufs-tk-ids u) (dsbufs-rec u)
+        (l3/l3-call! sess (mru/j (list "L3_COPY_I32" (dsbufs-tk-ids u) (dsbufs-rec u)
                                    (fx* tk (fx+ (dsbufs-rec-row0 u) (fx* (fx- li (dsconfig-first-dense c))
                                                                          (dsbufs-rec-rows u))))
                                    (fx* tt tk))))
         nil)
       (if local
-        (l3/l3-call! sess (j (list "Q3_EP_LOCALIZE" (dsbufs-tk-ids u) (dsbufs-tk-loc u) (if grouped (dsbufs-dtmp u) 0) tt
+        (l3/l3-call! sess (mru/j (list "Q3_EP_LOCALIZE" (dsbufs-tk-ids u) (dsbufs-tk-loc u) (if grouped (dsbufs-dtmp u) 0) tt
                                    tk (dsshard-e0 sh) el d)))
         nil)
       (if (and (not grouped) (fx<= tt 8))
-        (l3/l3-call! sess (j (list (wide el "DS_MOE_GU_W4" "KIMI_MOE_GU_W4") (dsbufs-xn u) (dslayer-gu-p ly)
+        (l3/l3-call! sess (mru/j (list (wide el "DS_MOE_GU_W4" "KIMI_MOE_GU_W4") (dsbufs-xn u) (dslayer-gu-p ly)
                                    (dslayer-gu-s ly) ids (dsbufs-inter u) tt il d el tk)))
-        (l3/l3-call! sess (j (list (cond (tc "DSTC_MOE_GU") ((and grouped (dsbufs-mma u)) "MLA_MOE_GU_MMA")
+        (l3/l3-call! sess (mru/j (list (cond (tc "DSTC_MOE_GU") ((and grouped (dsbufs-mma u)) "MLA_MOE_GU_MMA")
                                          (t (wide el "Q3_MOE_W4_GATE_UP_SILU" "KIMI_MOE_W4_GATE_UP_SILU")))
                                    (dsbufs-xn u) (dslayer-gu-p ly) (dslayer-gu-s ly) ids (if grouped (dsbufs-offs u) 0)
                                    (if grouped (dsbufs-pairs u) 0) (dsbufs-inter u) tt il d el tk))))
-      (l3/l3-call! sess (j (list (cond (tc "DSTC_MOE_DN") ((and grouped (dsbufs-mma u)) "MLA_MOE_DN_MMA")
+      (l3/l3-call! sess (mru/j (list (cond (tc "DSTC_MOE_DN") ((and grouped (dsbufs-mma u)) "MLA_MOE_DN_MMA")
                                        (t (wide el "Q3_MOE_W4_DOWN_ACC" "KIMI_MOE_W4_DOWN_ACC")))
-                                 (dsbufs-inter u) (dslayer-dn-p ly)
-                                 (dslayer-dn-s ly) ids
+                                 (dsbufs-inter u) (dslayer-dn-p ly) (dslayer-dn-s ly) ids
                                  (dsbufs-tk-wts u) (if grouped (dsbufs-offs u) 0) (if grouped (dsbufs-pairs u) 0)
                                  (if grouped (dsbufs-dtmp u) 0) (dsbufs-part u) tt d il el tk)))
       t))
@@ -598,7 +479,7 @@
     (let* ((d (dsconfig-dim (dsmodel-cfg m))) (tt (dsbufs-t u)) (mi (dslayer-mi ly)))
       (if (dslayer-moe ly) (moe-experts! sess m ly li u) nil)
       (gemm-nt! sess (dsbufs-xn u) (dslayer-mgu ly) (dsbufs-mgu u) tt (fx* 2 mi) d 0.0)
-      (l3/l3-call! sess (j (list "XFORM_SWIGLU_FWD" (dsbufs-mgu u) (xf/xf-at (dsbufs-mgu u) mi) (dsbufs-mint u) tt mi
+      (l3/l3-call! sess (mru/j (list "XFORM_SWIGLU_FWD" (dsbufs-mgu u) (xf/xf-at (dsbufs-mgu u) mi) (dsbufs-mint u) tt mi
                                  (fx* 2 mi))))
       (gemm-nt! sess (dsbufs-mint u) (dslayer-mdn ly) (dsbufs-part u) tt d mi (if (dslayer-moe ly) 1.0 0.0))
       t))
@@ -612,12 +493,12 @@
       (cond
         ((fx<= (dsshard-world sh) 1) src)
         ((fx> (dsbufs-tile u) 0)
-         (progn (l3/l3-call! sess (j (list "MLA_AR_TILED" pg seq src dst n (dsbufs-tile u)))) dst))
+         (progn (l3/l3-call! sess (mru/j (list "MLA_AR_TILED" pg seq src dst n (dsbufs-tile u)))) dst))
         ((fx= (dsbufs-ar32 u) 0)
          (progn (ok! "all-reduce" (rt/rt-dist-allreduce-into sess pg seq "sum" src dst)) dst))
-        (t (progn (l3/l3-call! sess (j (list "XFORM_CAST" src (dsbufs-ar32 u) n)))
+        (t (progn (l3/l3-call! sess (mru/j (list "XFORM_CAST" src (dsbufs-ar32 u) n)))
                   (ok! "all-reduce" (rt/rt-dist-allreduce-into sess pg seq "sum" (dsbufs-ar32 u) (dsbufs-ar32b u)))
-                  (l3/l3-call! sess (j (list "XFORM_CAST" (dsbufs-ar32b u) dst n)))
+                  (l3/l3-call! sess (mru/j (list "XFORM_CAST" (dsbufs-ar32b u) dst n)))
                   dst)))))
 
   ;; One transformer layer on the rows of u: h (residual) and u's xn (its normed input) advance to the next layer.
@@ -626,17 +507,16 @@
     (let* ((c (dsmodel-cfg m)) (d (dsconfig-dim c)) (eps (dsconfig-eps c)) (tt (dsbufs-t u)))
       (mla-attn! sess m tabs ly cache u)
       (let ((r (reduce! sess m u (fx+ seq0 (fx* 2 li)) (dsbufs-part u) h2)))
-        (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h r (dslayer-fn ly) h (dsbufs-xn u) tt d eps))))
+        (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h r (dslayer-fn ly) h (dsbufs-xn u) tt d eps))))
       (ffn! sess m ly li u)
       (let ((r (reduce! sess m u (fx+ seq0 (fx+ 1 (fx* 2 li))) (dsbufs-part u) h2)))
-        (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h r next-norm h (dsbufs-xn u) tt d eps))))
+        (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h r next-norm h (dsbufs-xn u) tt d eps))))
       t))
 
   ;; All layers from index li (caches in layer order).
   (def- layers! ((sess rt/RtSession) (m DsModel) (tabs (list any)) (ls (list DsLayer)) (li i64) (caches (list i64))
                  (u DsBufs) (h i64) (h2 i64) (seq0 i64)) -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((next (if (null (cdr ls)) (dsmodel-fnorm m) (dslayer-an (car (cdr ls))))))
         (layer! sess m tabs (car ls) li next (car caches) u h h2 seq0)
         (layers! sess m tabs (cdr ls) (fx+ li 1) (cdr caches) u h h2 seq0))))
@@ -646,8 +526,8 @@
                       (seq i64)) -> bool (!io !net !try)
     (let* ((sh (dsmodel-shard m)) (w (dsshard-world sh)) (vl (dsshard-vl sh)) (d (dsconfig-dim (dsmodel-cfg m))))
       (gemm-nt! sess x (dsmodel-lm m) logits n vl d 0.0)
-      (l3/l3-call! sess (j (list "DS_ARGMAX_PART" logits cand n vl w (dsshard-rank sh))))
-      (l3/l3-call! sess (j (list "DS_ARGMAX_FINAL" (if (fx<= w 1)
+      (l3/l3-call! sess (mru/j (list "DS_ARGMAX_PART" logits cand n vl w (dsshard-rank sh))))
+      (l3/l3-call! sess (mru/j (list "DS_ARGMAX_FINAL" (if (fx<= w 1)
                                                        cand
                                                        (progn (ok! "argmax all-reduce"
                                                                    (rt/rt-dist-allreduce-into sess (dsshard-pg sh) seq "sum"
@@ -665,8 +545,8 @@
         ((not (dsmodel-embed-vp m))
          (ok! "embed" (xf/xf-embed-fwd-v! sess (dsmodel-embed m) ids nil h n d 1 1 nil (dsconfig-vocab c) 0)))
         ((fx<= (dsshard-world sh) 1)
-         (l3/l3-call! sess (j (list "KIMI_EMBED_VP" (dsmodel-embed m) ids h n d (dsshard-v0 sh) (dsshard-vl sh)))))
-        (t (progn (l3/l3-call! sess (j (list "KIMI_EMBED_VP" (dsmodel-embed m) ids h2 n d (dsshard-v0 sh)
+         (l3/l3-call! sess (mru/j (list "KIMI_EMBED_VP" (dsmodel-embed m) ids h n d (dsshard-v0 sh) (dsshard-vl sh)))))
+        (t (progn (l3/l3-call! sess (mru/j (list "KIMI_EMBED_VP" (dsmodel-embed m) ids h2 n d (dsshard-v0 sh)
                                              (dsshard-vl sh))))
                   (reduce! sess m u seq h2 h))))
       t))
@@ -679,16 +559,14 @@
     (!io !fs !net !try)
     (let* ((c (dsmodel-cfg m)) (sh (dsmodel-shard m)) (d (dsconfig-dim c)) (tt (length ids)) (ly (nth li (dsmodel-layers m)))
            (idx (list 0 0 0 0 0)) (_c (if (not (dslayer-moe ly)) (error "deepseek_r1_tp8: slice layer is not MoE") nil))
-           (_p (l3/l3-call! sess "DSTC_PREPARE"))
-           (us (bufs-alloc sess m tt idx 1 1 16 t t (list 0 0 0) nil))
+           (_p (l3/l3-call! sess "DSTC_PREPARE")) (us (bufs-alloc sess m tt idx 1 1 16 t t (list 0 0 0) nil))
            (ut (bufs-alloc sess m tt idx 1 1 16 t t (list 0 0 0) t))
-           (tok (upload-i32! sess ids)) (h (l3/l3-alloc! sess "bf16" (fx* tt d))) (h2 (l3/l3-alloc! sess "bf16" (fx* tt d)))
+           (tok (mru/upload-i32! sess "deepseek_r1_tp8: " ids)) (h (l3/l3-alloc! sess "bf16" (fx* tt d))) (h2 (l3/l3-alloc! sess "bf16" (fx* tt d)))
            (nk (fx* tt (dsconfig-top-k c))) (il (dsshard-il sh)))
       (embed! sess m us tok tt h h2 199990)
-      (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h 0 (dslayer-fn ly) 0 (dsbufs-xn us) tt d (dsconfig-eps c))))
-      (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h 0 (dslayer-fn ly) 0 (dsbufs-xn ut) tt d (dsconfig-eps c))))
-      (moe-experts! sess m ly li us)
-      (moe-experts! sess m ly li ut)
+      (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h 0 (dslayer-fn ly) 0 (dsbufs-xn us) tt d (dsconfig-eps c))))
+      (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h 0 (dslayer-fn ly) 0 (dsbufs-xn ut) tt d (dsconfig-eps c))))
+      (moe-experts! sess m ly li us) (moe-experts! sess m ly li ut)
       (ok! "save slice" (st/st-save! sess path (list (list "inter_simt" (list nk il) (dsbufs-inter us))
                                                       (list "inter_tc" (list nk il) (dsbufs-inter ut))
                                                       (list "out_simt" (list tt d) (dsbufs-part us))
@@ -697,24 +575,14 @@
       (l3/l3-free-all! sess (append (list tok h h2) (append (bufs-handles us) (bufs-handles ut))))
       t))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Engine (static decode batch, paged latent cache, one CUDA Graph with captured all-reduces)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Engine (static decode batch, paged latent cache, one CUDA Graph with captured all-reduces) ---
 
   ;; Decode-time state; every buffer address stays fixed for graph replays.
   (struct DsEngine
-    (model DsModel)
-    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64)
-    (caches (list i64))
+    (model DsModel) (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64) (caches (list i64))
     (tok i64) (ctx i64) (err i64) (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64) (scale f64)
-    (bufs DsBufs)
-    (h i64) (h2 i64) (logits i64) (cand i64) (cand2 i64)
-    (nsplit i64)
-    (gid i64)
-    (handles (list i64))
-    (kv-bytes i64)
-    (kv8 bool)
-    (pre any))
+    (bufs DsBufs) (h i64) (h2 i64) (logits i64) (cand i64) (cand2 i64) (nsplit i64) (gid i64) (handles (list i64))
+    (kv-bytes i64) (kv8 bool) (pre any))
 
   ;; (cos sin P mbps scale kv8) for the layer calls.
   (def- engine-tabs ((e DsEngine)) -> (list any)
@@ -725,11 +593,11 @@
   (def- decode-step-ops! ((sess rt/RtSession) (e DsEngine)) -> bool (!io !net !try)
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (b (dsengine-max-batch e)) (u (dsengine-bufs e))
            (d (dsconfig-dim c)) (nl (dsconfig-n-layers c)))
-      (l3/l3-call! sess (j (list "L3_STEP_PREP" (dsengine-ctx e) (dsbufs-bt u) (dsengine-tok e) 0 (dsbufs-pos u)
+      (l3/l3-call! sess (mru/j (list "L3_STEP_PREP" (dsengine-ctx e) (dsbufs-bt u) (dsengine-tok e) 0 (dsbufs-pos u)
                                  (dsbufs-slots u) (dsbufs-rowlen u) (dsengine-cos-tab e) (dsengine-sin-tab e)
                                  (dsengine-cos-rows e) (dsengine-sin-rows e) b (dsengine-mbps e) 0 (dsengine-err e))))
       (embed! sess m u (dsengine-tok e) b (dsengine-h e) (dsengine-h2 e) (fx+ 1 (fx* 2 nl)))
-      (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" (dsengine-h e) 0 (dslayer-an (car (dsmodel-layers m))) 0
+      (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" (dsengine-h e) 0 (dslayer-an (car (dsmodel-layers m))) 0
                                  (dsbufs-xn u) b d (dsconfig-eps c))))
       (layers! sess m (engine-tabs e) (dsmodel-layers m) 0 (dsengine-caches e) u (dsengine-h e) (dsengine-h2 e) 0)
       (head-argmax! sess m (dsbufs-xn u) b (dsengine-logits e) (dsengine-cand e) (dsengine-cand2 e) (dsengine-tok e)
@@ -739,19 +607,17 @@
   ;; Allocates n per-layer latent caches of nslots tokens each (zero-filled): bf16 [nslots, 576], or with kv8 an FP8
   ;; region of nslots * 644 bytes (rt_cuda_mla_fp8.h: E4M3 c_kv + f32 per-token scale + bf16 k_pe) held as i32.
   (def- alloc-caches ((sess rt/RtSession) (n i64) (nslots i64) (kv8 bool) (acc (list i64))) -> (list i64) (!io !net !try)
-    (if (fx<= n 0)
-      acc
+    (if (fx<= n 0) acc
       (alloc-caches sess (fx- n 1) nslots kv8
-                    (cons (if kv8 (zalloc! sess "i32" (fx* nslots 161)) (zalloc! sess "bf16" (fx* nslots 576))) acc))))
+                    (cons (if kv8 (mru/zalloc-l3! sess "i32" (fx* nslots 161)) (mru/zalloc-l3! sess "bf16" (fx* nslots 576))) acc))))
 
   ;; Latent cache bytes per token and layer: 644 (FP8) or 1152 (bf16).
-  (def ds-kv-row-bytes ((kv8 bool)) -> i64
-    (if kv8 644 1152))
+  (def ds-kv-row-bytes ((kv8 bool)) -> i64 (if kv8 644 1152))
 
   ;; Builds the YaRN tables for max-ctx positions: (cos sin softmax-scale).
   (def- yarn-tables! ((sess rt/RtSession) (c DsConfig) (max-ctx i64)) -> (list any) (!io !net !try)
     (let* ((ct (l3/l3-alloc! sess "f32" (fx* max-ctx 32))) (stb (l3/l3-alloc! sess "f32" (fx* max-ctx 32)))
-           (sc (l3/l3-call! sess (j (list "DS_YARN_TABLE" ct stb max-ctx 32 (dsconfig-theta c) (dsconfig-factor c)
+           (sc (l3/l3-call! sess (mru/j (list "DS_YARN_TABLE" ct stb max-ctx 32 (dsconfig-theta c) (dsconfig-factor c)
                                           (dsconfig-orig-max c) (dsconfig-beta-fast c) (dsconfig-beta-slow c)
                                           (dsconfig-mscale c) (dsconfig-mscale-all c)
                                           (fx+ (dsconfig-nope c) (dsconfig-rope c)))))))
@@ -759,28 +625,27 @@
 
   ;; Position splits of the decode attention: about 256 blocks over the batch, pieces of >= 32 positions.
   (def- decode-nsplit ((b i64) (hl i64) (cap i64)) -> i64
-    (_cu/imax 1 (_cu/imin (cdiv 256 (fx* b (cdiv hl 16))) (cdiv cap 32))))
+    (_cu/imax 1 (_cu/imin (mru/cdiv 256 (fx* b (mru/cdiv hl 16))) (mru/cdiv cap 32))))
 
   ;; Allocates engine buffers; returns the engine with gid 0 (no graph yet).
   (def- engine-alloc ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool) (record bool) (kv8 bool)
                       (tc bool)) -> DsEngine (!io !fs !net !try)
     (let* ((c (dsmodel-cfg m)) (sh (dsmodel-shard m)) (d (dsconfig-dim c)) (nl (dsconfig-n-layers c))
-           (w (dsshard-world sh)) (mbps (cdiv max-ctx 16)) (nblocks (fx* b mbps)) (nslots (fx* nblocks 16))
-           (caches (alloc-caches sess nl nslots kv8 nil))
-           (yt (yarn-tables! sess c max-ctx))
+           (w (dsshard-world sh)) (mbps (mru/cdiv max-ctx 16)) (nblocks (fx* b mbps)) (nslots (fx* nblocks 16))
+           (caches (alloc-caches sess nl nslots kv8 nil)) (yt (yarn-tables! sess c max-ctx))
            (ns (decode-nsplit b (dsshard-hl sh) (fx* mbps 16)))
-           (idx (list (zalloc! sess "i32" b) (zalloc! sess "i32" b) (upload-i32! sess (_cu/iota-2 b nil)) (zalloc! sess "i32" b)
-                      (zalloc! sess "i32" (fx* b mbps))))
+           (idx (list (mru/zalloc-l3! sess "i32" b) (mru/zalloc-l3! sess "i32" b) (mru/upload-i32! sess "deepseek_r1_tp8: " (_cu/iota-2 b nil)) (mru/zalloc-l3! sess "i32" b)
+                      (mru/zalloc-l3! sess "i32" (fx* b mbps))))
            (nmoe (fx- nl (_cu/imin nl (dsconfig-first-dense c))))
-           (rec (if (and record (fx> nmoe 0)) (zalloc! sess "i32" (fx* nmoe (fx* b (dsconfig-top-k c)))) 0))
-           (u (bufs-alloc sess m b idx b ns (cdiv (fx* mbps 16) ns) (and tc (fx> b 5)) (not use-graph) (list rec 0 b)
+           (rec (if (and record (fx> nmoe 0)) (mru/zalloc-l3! sess "i32" (fx* nmoe (fx* b (dsconfig-top-k c)))) 0))
+           (u (bufs-alloc sess m b idx b ns (mru/cdiv (fx* mbps 16) ns) (and tc (fx> b 5)) (not use-graph) (list rec 0 b)
                           tc))
-           (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (_cu/rep-go -1 b nil))) (err (zalloc! sess "i32" 1))
-           (cr (zalloc! sess "f32" (fx* b 32))) (sr (zalloc! sess "f32" (fx* b 32)))
-           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d)))
-           (logits (zalloc! sess "f32" (fx* b (dsshard-vl sh))))
-           (cand (zalloc! sess "f32" (fx* b (fx* 2 w)))) (cand2 (zalloc! sess "f32" (fx* b (fx* 2 w))))
-           (hs (append caches (append idx (append (bufs-handles u) (nonzero (list (nth 0 yt) (nth 1 yt) tok ctx err cr sr
+           (tok (mru/zalloc-l3! sess "i32" b)) (ctx (mru/upload-i32! sess "deepseek_r1_tp8: " (_cu/rep-go -1 b nil))) (err (mru/zalloc-l3! sess "i32" 1))
+           (cr (mru/zalloc-l3! sess "f32" (fx* b 32))) (sr (mru/zalloc-l3! sess "f32" (fx* b 32)))
+           (h (mru/zalloc-l3! sess "bf16" (fx* b d))) (h2 (mru/zalloc-l3! sess "bf16" (fx* b d)))
+           (logits (mru/zalloc-l3! sess "f32" (fx* b (dsshard-vl sh))))
+           (cand (mru/zalloc-l3! sess "f32" (fx* b (fx* 2 w)))) (cand2 (mru/zalloc-l3! sess "f32" (fx* b (fx* 2 w))))
+           (hs (append caches (append idx (append (bufs-handles u) (mru/nonzero (list (nth 0 yt) (nth 1 yt) tok ctx err cr sr
                                                                                   h h2 logits cand cand2 rec)
                                                                             nil))))))
       (make-dsengine m b max-ctx mbps nblocks caches tok ctx err (nth 0 yt) (nth 1 yt) cr sr (nth 2 yt) u h h2 logits
@@ -800,13 +665,10 @@
   (def- engine-new ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool) (record bool) (kv8 bool)
                     (tc bool)) -> DsEngine (!io !fs !net !try)
     (if (or (fx< b 1) (fx> b 64) (fx< max-ctx 16)) (error "deepseek_r1_tp8: max-batch must be 1..64 and max-ctx >= 16") nil)
-    (if kv8 (l3/l3-call! sess "MLA_PREPARE") nil)
-    (if tc (l3/l3-call! sess "DSTC_PREPARE") nil)
+    (if kv8 (l3/l3-call! sess "MLA_PREPARE") nil) (if tc (l3/l3-call! sess "DSTC_PREPARE") nil)
     (let ((e0 (engine-alloc sess m b max-ctx use-graph record kv8 tc)))
-      (decode-step-ops! sess e0)
-      (l3/l3-call! sess "SYNC")
-      (if (not use-graph)
-        e0
+      (decode-step-ops! sess e0) (l3/l3-call! sess "SYNC")
+      (if (not use-graph) e0
         (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
                (cap (xa-try (lambda () (decode-step-ops! sess e0))))
                (gid (if (eq (at cap 0) 'ok)
@@ -816,14 +678,12 @@
 
   ;; Builds an engine for up to b sequences of max-ctx tokens: (ok . DsEngine). Collective over the model's group.
   (def ds-engine-new! ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool)) -> (pair sym any)
-    (!io !fs !net !try)
-    (ds-engine-new-ex! sess m b max-ctx use-graph nil))
+    (!io !fs !net !try) (ds-engine-new-ex! sess m b max-ctx use-graph nil))
 
   ;; ds-engine-new! with routing records: every decode step's MoE top-k IDs land in ds-engine-route-rec (i32
   ;; [moe layers, B, k]), and ds-prefill-logits! fills a caller record. Collective.
   (def ds-engine-new-ex! ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool) (record bool))
-    -> (pair sym any) (!io !fs !net !try)
-    (ds-engine-new-opts! sess m b max-ctx use-graph record nil 0))
+    -> (pair sym any) (!io !fs !net !try) (ds-engine-new-opts! sess m b max-ctx use-graph record nil 0))
 
   ;; ds-engine-new-ex! with the opt-in turbo modes: kv8 stores the latent cache in FP8-E4M3 (644 bytes per token and
   ;; layer instead of 1152; decode attention MLA_FP8_ATTN_DECODE), and turbo-chunk > 0 adds graph-captured
@@ -846,76 +706,43 @@
         (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
 
   ;; The decode routing record (0 without one).
-  (def ds-engine-route-rec ((e DsEngine)) -> i64
-    (dsbufs-rec (dsengine-bufs e)))
+  (def ds-engine-route-rec ((e DsEngine)) -> i64 (dsbufs-rec (dsengine-bufs e)))
 
   ;; Frees the engine graphs and buffers (the model stays loaded).
   (def ds-engine-free! ((sess rt/RtSession) (e DsEngine)) -> bool (!io !net !try)
     (if (fx> (dsengine-gid e) 0) (ok! "graph free" (cg/cg-free! sess (dsengine-gid e))) nil)
-    (if (null (dsengine-pre e)) nil (pre-free! sess (dsengine-pre e)))
-    (l3/l3-free-all! sess (dsengine-handles e)))
-
-  ;; n eager decode steps.
-  (def- decode-steps-eager! ((sess rt/RtSession) (e DsEngine) (n i64)) -> bool (!io !net !try)
-    (if (fx<= n 0) t (progn (decode-step-ops! sess e) (decode-steps-eager! sess e (fx- n 1)))))
+    (if (null (dsengine-pre e)) nil (pre-free! sess (dsengine-pre e))) (l3/l3-free-all! sess (dsengine-handles e)))
 
   ;; Runs `n` decode steps (graph replays when captured) and returns the last step's B token IDs.
   (def ds-decode-step! ((sess rt/RtSession) (e DsEngine) (n i64)) -> (list i64) (!io !fs-ro !net !try)
-    (if (fx> (dsengine-gid e) 0)
-      (ok! "graph run" (cg/cg-run! sess (dsengine-gid e) t n))
-      (decode-steps-eager! sess e n))
-    (download-i32! sess (dsengine-tok e) (dsengine-max-batch e)))
+    (if (fx> (dsengine-gid e) 0) (ok! "graph run" (cg/cg-run! sess (dsengine-gid e) t n))
+      (mru/decode-steps-eager-common! n (lambda () (decode-step-ops! sess e))))
+    (mru/download-i32-rt! sess "deepseek_r1_tp8: " (dsengine-tok e) (dsengine-max-batch e)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Prefill (eager, position chunks over equal-length prompts)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Prefill (eager, position chunks over equal-length prompts) ---
 
-  ;; Reverses each of the five row lists.
-  (def- map-rev5 ((acc (list any))) -> (list any)
-    (list (reverse (nth 0 acc)) (reverse (nth 1 acc)) (reverse (nth 2 acc)) (reverse (nth 3 acc)) (reverse (nth 4 acc))))
-
-  ;; Appends positions p..p1-1 of one prompt onto the five reversed row lists in acc.
-  (def- chunk-prompt ((ids (list i64)) (bl (list i64)) (p0 i64) (p1 i64) (pi i64) (p i64) (acc (list any)))
-    -> (list any)
-    (if (fx>= p p1)
-      acc
-      (let ((a (if (null acc) (list nil nil nil nil nil) acc)))
-        (chunk-prompt ids bl p0 p1 pi (fx+ p 1)
-                      (list (cons (nth p ids) (nth 0 a)) (cons p (nth 1 a)) (cons (pa/pa-slot bl p 16) (nth 2 a))
-                            (cons pi (nth 3 a)) (cons (fx+ p 1) (nth 4 a)))))))
-
-  ;; Row metadata of positions [p0, p1) of every prompt (prompt-major): (ids pos slots rowseq rowlen).
-  (def- chunk-rows ((prompts (list any)) (blocks (list any)) (p0 i64) (p1 i64) (pi i64) (acc (list any)))
-    -> (list any)
-    (if (null prompts)
-      (map-rev5 acc)
-      (chunk-rows (cdr prompts) (cdr blocks) p0 p1 (fx+ pi 1)
-                  (chunk-prompt (car prompts) (car blocks) p0 p1 pi p0 acc))))
-
-  ;; Row-major [B, mbps] block table.
-  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
-    (if (null seqs) nil (append (_cu/bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
-
-  ;; Runs positions [p0, p1) of every prompt through all layers (eager all-reduces); returns the bufs of the chunk
+  ;; Runs positions [p0, p1) of every vectorized prompt through all layers (eager all-reduces); returns the bufs of the chunk
   ;; (their xn holds the final-normed rows).
-  (def- prefill-chunk! ((sess rt/RtSession) (e DsEngine) (prompts (list any)) (blocks (list any)) (bt i64) (p0 i64)
+  (def- prefill-chunk! ((sess rt/RtSession) (e DsEngine) (prompts (list i64-vec)) (blocks (list i64-vec)) (bt i64) (p0 i64)
                         (p1 i64) (rec i64)) -> DsBufs (!io !fs !net !try)
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (d (dsconfig-dim c)) (bp (length prompts))
-           (tt (fx* bp (fx- p1 p0))) (rows (chunk-rows prompts blocks p0 p1 0 nil))
-           (ids (upload-i32! sess (nth 0 rows)))
-           (idx (list (upload-i32! sess (nth 1 rows)) (upload-i32! sess (nth 2 rows)) (upload-i32! sess (nth 3 rows))
-                      (upload-i32! sess (nth 4 rows)) bt))
+           (tt (fx* bp (fx- p1 p0))) (rows (mru/chunk-rows-vec prompts blocks p0 p1 0 nil))
+           (ids (mru/upload-i32! sess "deepseek_r1_tp8: " (nth 0 rows)))
+           (idx (list (mru/upload-i32! sess "deepseek_r1_tp8: " (nth 1 rows))
+                      (mru/upload-i32! sess "deepseek_r1_tp8: " (nth 2 rows))
+                      (mru/upload-i32! sess "deepseek_r1_tp8: " (nth 3 rows))
+                      (mru/upload-i32! sess "deepseek_r1_tp8: " (nth 4 rows)) bt))
            (u (bufs-alloc sess m tt idx bp 1 (fx* (dsengine-mbps e) 16) t t
-                          (list (if (fx= bp 1) rec 0) p0 (length (car prompts))) (dsbufs-tc (dsengine-bufs e))))
+                          (list (if (fx= bp 1) rec 0) p0 (i64-vec-len (car prompts))) (dsbufs-tc (dsengine-bufs e))))
            (h (l3/l3-alloc! sess "bf16" (fx* tt d))) (h2 (l3/l3-alloc! sess "bf16" (fx* tt d))))
       (embed! sess m u ids tt h h2 199998)
-      (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h 0 (dslayer-an (car (dsmodel-layers m))) 0 (dsbufs-xn u) tt d
-                                 (dsconfig-eps c))))
+      (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h 0 (dslayer-an (car (dsmodel-layers m))) 0 (dsbufs-xn u) tt d
+                                     (dsconfig-eps c))))
       (layers! sess m (engine-tabs e) (dsmodel-layers m) 0 (dsengine-caches e) u h h2 100000)
       u))
 
   ;; Prefills the chunks starting at p0 (at most `chunk` positions each); returns the last chunk's bufs.
-  (def- prefill-chunks! ((sess rt/RtSession) (e DsEngine) (prompts (list any)) (blocks (list any)) (bt i64) (p0 i64)
+  (def- prefill-chunks! ((sess rt/RtSession) (e DsEngine) (prompts (list i64-vec)) (blocks (list i64-vec)) (bt i64) (p0 i64)
                          (sl i64) (chunk i64) (rec i64)) -> DsBufs (!io !fs !net !try)
     (let* ((p1 (_cu/imin sl (fx+ p0 chunk))) (u (prefill-chunk! sess e prompts blocks bt p0 p1 rec)))
       (if (fx>= p1 sl) u (prefill-chunks! sess e prompts blocks bt p1 sl chunk rec))))
@@ -926,16 +753,15 @@
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (sh (dsmodel-shard m)) (bp (length prompts))
            (sl (length (car prompts))) (d (dsconfig-dim c)) (w (dsshard-world sh))
            (cl (fx- sl (fx* (fx/ (fx- sl 1) chunk) chunk)))
-           (bt (upload-i32! sess (block-table blocks (dsengine-mbps e))))
-           (u (prefill-chunks! sess e prompts blocks bt 0 sl chunk 0))
-           (lidx (upload-i32! sess (_cu/last-idx bp cl 0 nil)))
-           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d)))
-           (logits (l3/l3-alloc! sess "f32" (fx* bp (dsshard-vl sh))))
-           (cand (zalloc! sess "f32" (fx* bp (fx* 2 w)))) (cand2 (zalloc! sess "f32" (fx* bp (fx* 2 w))))
+           (bt (mru/upload-i32! sess "deepseek_r1_tp8: " (mru/block-table blocks (dsengine-mbps e))))
+           (u (prefill-chunks! sess e (mru/to-i64-vecs prompts) (mru/to-i64-vecs blocks) bt 0 sl chunk 0))
+           (lidx (mru/upload-i32! sess "deepseek_r1_tp8: " (_cu/last-idx bp cl 0 nil)))
+           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d))) (logits (l3/l3-alloc! sess "f32" (fx* bp (dsshard-vl sh))))
+           (cand (mru/zalloc-l3! sess "f32" (fx* bp (fx* 2 w)))) (cand2 (mru/zalloc-l3! sess "f32" (fx* bp (fx* 2 w))))
            (tok (l3/l3-alloc! sess "i32" bp)))
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (dsbufs-xn u) lidx 0 xlast bp d 1 1 0 (dsbufs-t u) 0)))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (dsbufs-xn u) lidx 0 xlast bp d 1 1 0 (dsbufs-t u) 0)))
       (head-argmax! sess m xlast bp logits cand cand2 tok 199999)
-      (download-i32! sess tok bp)))
+      (mru/download-i32-rt! sess "deepseek_r1_tp8: " tok bp)))
 
   ;; Prefills bp equal-length prompts into their paged-latent blocks in chunks of at most `chunk` positions; returns
   ;; each prompt's first generated token. Collective (eager all-reduces): every rank calls it with the same prompts.
@@ -946,8 +772,7 @@
                        (not (fx= (length blocks) (length prompts))))
                  (error "deepseek_r1_tp8: invalid prefill dimensions") nil))
            (_e (ok! "epoch push" (rt/rt-epoch-push sess)))
-           (r (xa-try (lambda () (prefill-body sess e prompts blocks chunk))))
-           (_p (rt/rt-epoch-pop sess nil)))
+           (r (xa-try (lambda () (prefill-body sess e prompts blocks chunk)))) (_p (rt/rt-epoch-pop sess nil)))
       (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1))))))
 
   ;; Prefills one prompt (fresh blocks of a scratch block manager) and returns this rank's f32 logits slice of its last
@@ -958,21 +783,19 @@
     (let* ((m (dsengine-model e)) (d (dsconfig-dim (dsmodel-cfg m))) (sl (length prompt))
            (al (pa/pa-bm-alloc (pa/pa-bm-new (dsengine-nblocks e)) (pa/pa-blocks-needed sl 16)))
            (blocks (list (if (eq (car al) 'ok) (car (cdr al)) (error (cat "deepseek_r1_tp8: " (str (cdr al)))))))
-           (out (l3/l3-alloc! sess "f32" (dsshard-vl (dsmodel-shard m))))
-           (ep (rt/rt-epoch-push sess))
+           (out (l3/l3-alloc! sess "f32" (dsshard-vl (dsmodel-shard m)))) (ep (rt/rt-epoch-push sess))
            (_e (if (eq (car ep) 'ok)
-                 nil
-                 (progn (rt/rt-free sess out) (error (cat "deepseek_r1_tp8: epoch push: " (str (cdr ep)))))))
+                 nil (progn (rt/rt-free sess out) (error (cat "deepseek_r1_tp8: epoch push: " (str (cdr ep)))))))
            (r (xa-try (lambda ()
                         (if (ds-engine-turbo-p e)
                           (gemm-nt! sess (turbo-last-row! sess e prompt (car blocks) rec) (dsmodel-lm m) out 1
                                     (dsshard-vl (dsmodel-shard m)) d 0.0)
                           (let* ((cl (fx- sl (fx* (fx/ (fx- sl 1) chunk) chunk)))
-                                 (bt (upload-i32! sess (block-table blocks (dsengine-mbps e))))
-                                 (u (prefill-chunks! sess e (list prompt) blocks bt 0 sl chunk rec))
-                                 (lidx (upload-i32! sess (list (fx- cl 1))))
+                                 (bt (mru/upload-i32! sess "deepseek_r1_tp8: " (mru/block-table blocks (dsengine-mbps e))))
+                                 (u (prefill-chunks! sess e (mru/to-i64-vecs (list prompt)) (mru/to-i64-vecs blocks) bt 0 sl chunk rec))
+                                 (lidx (mru/upload-i32! sess "deepseek_r1_tp8: " (list (fx- cl 1))))
                                  (xlast (l3/l3-alloc! sess "bf16" d)))
-                            (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (dsbufs-xn u) lidx 0 xlast 1 d 1 1 0 (dsbufs-t u)
+                            (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (dsbufs-xn u) lidx 0 xlast 1 d 1 1 0 (dsbufs-t u)
                                                        0)))
                             (gemm-nt! sess xlast (dsmodel-lm m) out 1 (dsshard-vl (dsmodel-shard m)) d 0.0))))))
            (_p (rt/rt-epoch-pop sess nil)))
@@ -997,8 +820,7 @@
   (def- turbo-tile () -> i64 524288)
 
   ;; True when the engine has turbo prefill.
-  (def ds-engine-turbo-p ((e DsEngine)) -> bool
-    (not (null (dsengine-pre e))))
+  (def ds-engine-turbo-p ((e DsEngine)) -> bool (not (null (dsengine-pre e))))
 
   ;; e with turbo state p (whose buffers join the engine's handles).
   (def- with-pre ((e DsEngine) (p DsPre)) -> DsEngine
@@ -1017,32 +839,27 @@
            (ls (dsmodel-layers m)) (caches (dsengine-caches e)))
       (if (fx= k 0)
         (progn (embed! sess m u (dspre-ids p) tt h h2 (fx+ 600000 (fx* 4 nl)))
-               (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h 0 (dslayer-an (car ls)) 0 (dsbufs-xn u) tt d eps)))
+               (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h 0 (dslayer-an (car ls)) 0 (dsbufs-xn u) tt d eps)))
                (mla-pre! sess m tabs (car ls) (car caches) u))
         (let* ((li (fx- k 1)) (ly (nth li ls)) (last (fx= k nl))
                (next (if last (dsmodel-fnorm m) (dslayer-an (nth k ls)))))
           (gemm-nt! sess (dspre-ao p) (dslayer-wo ly) (dsbufs-part u) tt d (fx* (dsshard-hl (dsmodel-shard m)) 128) 0.0)
           (let ((r (reduce! sess m u (fx+ 600000 (fx* 2 li)) (dsbufs-part u) h2)))
-            (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h r (dslayer-fn ly) h (dsbufs-xn u) tt d eps))))
+            (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h r (dslayer-fn ly) h (dsbufs-xn u) tt d eps))))
           (ffn! sess m ly li u)
           (let ((r (reduce! sess m u (fx+ 600001 (fx* 2 li)) (dsbufs-part u) h2)))
-            (l3/l3-call! sess (j (list "DS_ADD_RMSNORM" h r next h (dsbufs-xn u) tt d eps))))
+            (l3/l3-call! sess (mru/j (list "DS_ADD_RMSNORM" h r next h (dsbufs-xn u) tt d eps))))
           (if last nil (mla-pre! sess m tabs (nth k ls) (nth k caches) u))))
       t))
 
   ;; Captures segment k into a graph; returns its id.
   (def- capture-seg! ((sess rt/RtSession) (e DsEngine) (p DsPre) (u DsBufs) (k i64)) -> i64 (!io !net !try)
-    (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
-           (cap (xa-try (lambda () (pre-segment! sess e p u k)))))
-      (if (eq (at cap 0) 'ok)
-        (ok! "graph end" (cg/cg-end! sess))
-        (progn (cg/cg-end! sess) (error (cat "deepseek_r1_tp8: turbo capture failed: " (str (at cap 1))))))))
+    (mru/capture-graph! sess "deepseek_r1_tp8: " "turbo capture failed: " (lambda () (pre-segment! sess e p u k))))
 
   ;; Runs (capture nil) or captures (capture t) segments k..n; returns the graph ids.
   (def- segs! ((sess rt/RtSession) (e DsEngine) (p DsPre) (u DsBufs) (k i64) (n i64) (capture bool) (acc (list i64)))
     -> (list i64) (!io !net !try)
-    (if (fx> k n)
-      (reverse acc)
+    (if (fx> k n) (reverse acc)
       (segs! sess e p u (fx+ k 1) n capture
              (cons (if capture (capture-seg! sess e p u k) (progn (pre-segment! sess e p u k) 0)) acc))))
 
@@ -1053,29 +870,27 @@
     (l3/l3-call! sess "MLA_PREPARE")
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (d (dsconfig-dim c)) (nl (dsconfig-n-layers c))
            (hl (dsshard-hl (dsmodel-shard m))) (cap (dsengine-max-ctx e)) (mbps (dsengine-mbps e))
-           (idx (list (zalloc! sess "i32" chunk) (upload-i32! sess (_cu/rep-go -1 chunk nil)) (zalloc! sess "i32" chunk)
-                      (zalloc! sess "i32" chunk) (upload-i32! sess (_cu/rep-go -1 mbps nil))))
+           (idx (list (mru/zalloc-l3! sess "i32" chunk) (mru/upload-i32! sess "deepseek_r1_tp8: " (_cu/rep-go -1 chunk nil)) (mru/zalloc-l3! sess "i32" chunk)
+                      (mru/zalloc-l3! sess "i32" chunk) (mru/upload-i32! sess "deepseek_r1_tp8: " (_cu/rep-go -1 mbps nil))))
            (nmoe (fx- nl (_cu/imin nl (dsconfig-first-dense c))))
            (rec (if (and (fx> (dsbufs-rec (dsengine-bufs e)) 0) (fx> nmoe 0))
-                  (zalloc! sess "i32" (fx* nmoe (fx* chunk (dsconfig-top-k c)))) 0))
+                  (mru/zalloc-l3! sess "i32" (fx* nmoe (fx* chunk (dsconfig-top-k c)))) 0))
            (u0 (bufs-alloc sess m chunk idx 1 1 (fx* mbps 16) t nil (list rec 0 chunk) (dsbufs-tc (dsengine-bufs e))))
-           (bufs (list (zalloc! sess "i32" chunk) (zalloc! sess "bf16" (fx* chunk d)) (zalloc! sess "bf16" (fx* chunk d))
-                       (zalloc! sess "bf16" (fx* cap 512)) (zalloc! sess "bf16" (fx* cap 64))
-                       (zalloc! sess "bf16" (fx* cap (fx* hl 128))) (zalloc! sess "bf16" (fx* cap (fx* hl 128)))
-                       (zalloc! sess "bf16" (fx* chunk (fx* hl 128)))))
-           (hs (append idx (append bufs (nonzero (cons rec (bufs-handles u0)) nil))))
+           (bufs (list (mru/zalloc-l3! sess "i32" chunk) (mru/zalloc-l3! sess "bf16" (fx* chunk d)) (mru/zalloc-l3! sess "bf16" (fx* chunk d))
+                       (mru/zalloc-l3! sess "bf16" (fx* cap 512)) (mru/zalloc-l3! sess "bf16" (fx* cap 64))
+                       (mru/zalloc-l3! sess "bf16" (fx* cap (fx* hl 128))) (mru/zalloc-l3! sess "bf16" (fx* cap (fx* hl 128)))
+                       (mru/zalloc-l3! sess "bf16" (fx* chunk (fx* hl 128)))))
+           (hs (append idx (append bufs (mru/nonzero (cons rec (bufs-handles u0)) nil))))
            (p0 (make-dspre chunk cap u0 (nth 0 bufs) (nth 1 bufs) (nth 2 bufs) (nth 4 idx) (nth 3 bufs) (nth 4 bufs)
                            (nth 5 bufs) (nth 6 bufs) (nth 7 bufs) nil hs rec))
-           (_w (segs! sess e p0 (bufs-mode u0 0 t) 0 nl nil nil))
-           (_s (l3/l3-call! sess "SYNC"))
+           (_w (segs! sess e p0 (bufs-mode u0 0 t) 0 nl nil nil)) (_s (l3/l3-call! sess "SYNC"))
            (gids (segs! sess e p0 (bufs-mode u0 (turbo-tile) t) 0 nl t nil)))
       (make-dspre chunk cap u0 (nth 0 bufs) (nth 1 bufs) (nth 2 bufs) (nth 4 idx) (nth 3 bufs) (nth 4 bufs)
                   (nth 5 bufs) (nth 6 bufs) (nth 7 bufs) gids hs rec)))
 
   ;; Frees the segment graphs (the buffers belong to the engine's handles).
   (def- pre-free! ((sess rt/RtSession) (p DsPre)) -> bool (!io !net !try)
-    (if (null (dspre-gids p))
-      t
+    (if (null (dspre-gids p)) t
       (progn (ok! "graph free" (cg/cg-free! sess (car (dspre-gids p))))
              (pre-free! sess (make-dspre (dspre-chunk p) (dspre-cap p) (dspre-u p) (dspre-ids p) (dspre-h p) (dspre-h2 p)
                                          (dspre-bt p) (dspre-ckv p) (dspre-kpe p) (dspre-kn p) (dspre-vn p) (dspre-ao p)
@@ -1086,11 +901,11 @@
   (def- pre-attn-core! ((sess rt/RtSession) (e DsEngine) (p DsPre) (ly DsLayer) (cache i64) (cl i64) (p0 i64)) -> bool
     (!io !net !try)
     (let* ((m (dsengine-model e)) (hl (dsshard-hl (dsmodel-shard m))) (npos (fx+ p0 cl)) (hw (fx* hl 128)))
-      (l3/l3-call! sess (j (list "MLA_KV_GATHER" cache (if (dsengine-kv8 e) 1 0) (dspre-bt p) (dsengine-mbps e) npos
+      (l3/l3-call! sess (mru/j (list "MLA_KV_GATHER" cache (if (dsengine-kv8 e) 1 0) (dspre-bt p) (dsengine-mbps e) npos
                                  (dspre-ckv p) (dspre-kpe p))))
       (gemm-nt! sess (dspre-ckv p) (dslayer-wuk ly) (dspre-kn p) npos hw 512 0.0)
       (gemm-nt! sess (dspre-ckv p) (dslayer-wuv ly) (dspre-vn p) npos hw 512 0.0)
-      (l3/l3-call! sess (j (list "MLA_PREFILL_ATTN" (dsbufs-q (dspre-u p)) (dspre-kn p) (dspre-vn p) (dspre-kpe p)
+      (l3/l3-call! sess (mru/j (list "MLA_PREFILL_ATTN" (dsbufs-q (dspre-u p)) (dspre-kn p) (dspre-vn p) (dspre-kpe p)
                                  (dsengine-cos-tab e) (dsengine-sin-tab e) (dspre-ao p) cl hl npos p0
                                  (dsengine-max-ctx e) (dsengine-scale e))))
       t))
@@ -1098,8 +913,7 @@
   ;; Attention cores and segment graphs of layers l..nl-1 for one chunk.
   (def- pre-layers! ((sess rt/RtSession) (e DsEngine) (p DsPre) (ls (list DsLayer)) (caches (list i64)) (gids (list i64))
                      (cl i64) (p0 i64)) -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (progn (pre-attn-core! sess e p (car ls) (car caches) cl p0)
              (ok! "segment run" (cg/cg-run! sess (car gids) t 1))
              (pre-layers! sess e p (cdr ls) (cdr caches) (cdr gids) cl p0))))
@@ -1111,31 +925,30 @@
   ;; Copies MoE layers l..nmoe-1 of the chunk record (rows [0, cl)) into the prompt record rec [nmoe, sl, k] at p0.
   (def- rec-scatter! ((sess rt/RtSession) (p DsPre) (rec i64) (l i64) (nmoe i64) (k i64) (sl i64) (cl i64) (p0 i64))
     -> bool (!io !net !try)
-    (if (fx>= l nmoe)
-      t
-      (progn (l3/l3-call! sess (j (list "MLA_COPY_I32" (dspre-rec p) (fx* l (fx* (dspre-chunk p) k)) rec
+    (if (fx>= l nmoe) t
+      (progn (l3/l3-call! sess (mru/j (list "MLA_COPY_I32" (dspre-rec p) (fx* l (fx* (dspre-chunk p) k)) rec
                                         (fx* k (fx+ p0 (fx* l sl))) (fx* cl k))))
              (rec-scatter! sess p rec (fx+ l 1) nmoe k sl cl p0))))
 
-  ;; Runs the turbo chunks of one prompt from p0 (routing into rec when both it and the chunk record exist): full chunks
+  ;; Runs the turbo chunks of one vectorized prompt from p0 (routing into rec when both it and the chunk record exist): full chunks
   ;; replay the segment graphs, a final remainder shorter than a quarter chunk runs eagerly (prefill-chunk!, same cache)
   ;; instead of a mostly padded replay. Returns (xn rows-stride last-row) of the last chunk's final-normed rows.
-  (def- turbo-chunks! ((sess rt/RtSession) (e DsEngine) (p DsPre) (prompt (list i64)) (blocks (list i64)) (p0 i64)
+  (def- turbo-chunks! ((sess rt/RtSession) (e DsEngine) (p DsPre) (prompt i64-vec) (blocks i64-vec) (p0 i64)
                        (rec i64)) -> (list i64) (!io !fs !net !try)
-    (let* ((sl (length prompt)) (ch (dspre-chunk p)) (p1 (_cu/imin sl (fx+ p0 ch))) (cl (fx- p1 p0)))
+    (let* ((sl (i64-vec-len prompt)) (ch (dspre-chunk p)) (p1 (_cu/imin sl (fx+ p0 ch))) (cl (fx- p1 p0)))
       (if (fx< (fx* 4 cl) ch)
         (let ((ue (prefill-chunk! sess e (list prompt) (list blocks) (dspre-bt p) p0 p1 rec)))
           (list (dsbufs-xn ue) (dsbufs-t ue) (fx- cl 1)))
         (turbo-chunk! sess e p prompt blocks p0 p1 rec))))
 
   ;; One full turbo chunk [p0, p1) (graph segments + eager attention cores), then the rest of the prompt.
-  (def- turbo-chunk! ((sess rt/RtSession) (e DsEngine) (p DsPre) (prompt (list i64)) (blocks (list i64)) (p0 i64)
+  (def- turbo-chunk! ((sess rt/RtSession) (e DsEngine) (p DsPre) (prompt i64-vec) (blocks i64-vec) (p0 i64)
                       (p1 i64) (rec i64)) -> (list i64) (!io !fs !net !try)
-    (let* ((sl (length prompt)) (ch (dspre-chunk p)) (cl (fx- p1 p0))
-           (rows (chunk-rows (list prompt) (list blocks) p0 p1 0 nil)) (u (dspre-u p)) (m (dsengine-model e)))
-      (update-i32! sess (dspre-ids p) (pad (nth 0 rows) ch 0))
-      (update-i32! sess (dsbufs-pos u) (pad (nth 1 rows) ch 0))
-      (update-i32! sess (dsbufs-slots u) (pad (nth 2 rows) ch -1))
+    (let* ((sl (i64-vec-len prompt)) (ch (dspre-chunk p)) (cl (fx- p1 p0))
+           (rows (mru/chunk-rows-vec (list prompt) (list blocks) p0 p1 0 nil)) (u (dspre-u p)) (m (dsengine-model e)))
+      (mru/update-i32-l3! sess "deepseek_r1_tp8: " (dspre-ids p) (pad (nth 0 rows) ch 0))
+      (mru/update-i32-l3! sess "deepseek_r1_tp8: " (dsbufs-pos u) (pad (nth 1 rows) ch 0))
+      (mru/update-i32-l3! sess "deepseek_r1_tp8: " (dsbufs-slots u) (pad (nth 2 rows) ch -1))
       (ok! "segment run" (cg/cg-run! sess (car (dspre-gids p)) t 1))
       (pre-layers! sess e p (dsmodel-layers m) (dsengine-caches e) (cdr (dspre-gids p)) cl p0)
       (if (and (fx> rec 0) (fx> (dspre-rec p) 0))
@@ -1152,10 +965,10 @@
     (let* ((p (dsengine-pre e)) (d (dsconfig-dim (dsmodel-cfg (dsengine-model e))))
            (_c (if (or (fx> (length prompt) (dspre-cap p)) (fx< (length prompt) 1))
                  (error "deepseek_r1_tp8: turbo prompt exceeds the engine capacity") nil))
-           (_b (update-i32! sess (dspre-bt p) (_cu/bt-row blocks (dsengine-mbps e) nil)))
-           (r (turbo-chunks! sess e p prompt blocks 0 rec))
-           (lidx (upload-i32! sess (list (nth 2 r)))) (xlast (l3/l3-alloc! sess "bf16" d)))
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 0 r) lidx 0 xlast 1 d 1 1 0 (nth 1 r) 0)))
+           (_b (mru/update-i32-l3! sess "deepseek_r1_tp8: " (dspre-bt p) (_cu/bt-row blocks (dsengine-mbps e) nil)))
+           (r (turbo-chunks! sess e p (i64-vec-from-list prompt) (i64-vec-from-list blocks) 0 rec))
+           (lidx (mru/upload-i32! sess "deepseek_r1_tp8: " (list (nth 2 r)))) (xlast (l3/l3-alloc! sess "bf16" d)))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (nth 0 r) lidx 0 xlast 1 d 1 1 0 (nth 1 r) 0)))
       (l3/l3-call! sess (cat "FREE " (str lidx)))
       xlast))
 
@@ -1167,38 +980,24 @@
            (r (xa-try (lambda ()
                         (let* ((xlast (turbo-last-row! sess e prompt blocks 0))
                                (logits (l3/l3-alloc! sess "f32" (dsshard-vl sh)))
-                               (cand (zalloc! sess "f32" (fx* 2 w))) (cand2 (zalloc! sess "f32" (fx* 2 w)))
+                               (cand (mru/zalloc-l3! sess "f32" (fx* 2 w))) (cand2 (mru/zalloc-l3! sess "f32" (fx* 2 w)))
                                (tok (l3/l3-alloc! sess "i32" 1)))
                           (head-argmax! sess m xlast 1 logits cand cand2 tok 199999)
-                          (car (download-i32! sess tok 1))))))
+                          (car (mru/download-i32-rt! sess "deepseek_r1_tp8: " tok 1))))))
            (_p (rt/rt-epoch-pop sess nil)))
       (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Generation & benchmarking
-  ;; ---------------------------------------------------------------------------
-
-  ;; Greedy steps on slot 0 until a stop ID or rem == 0.
-  (def- gen-steps ((sess rt/RtSession) (e DsEngine) (rem i64) (stops (list i64)) (acc (list i64))) -> (list i64)
-    (!io !fs-ro !net !try)
-    (if (or (fx<= rem 0) (_cu/stop-p (car acc) stops))
-      (reverse acc)
-      (gen-steps sess e (fx- rem 1) stops (cons (car (ds-decode-step! sess e 1)) acc))))
+  ;; --- Generation & benchmarking ---
 
   ;; Prefills one prompt into slot 0 (room for `max-new` more tokens) and arms the decode state (block table, context,
   ;; input token) so ds-decode-step! continues it; returns the first generated token. Collective.
   (def ds-start! ((sess rt/RtSession) (e DsEngine) (prompt (list i64)) (max-new i64) (chunk i64)) -> i64
     (!io !fs !fs-ro !net !try)
-    (let* ((sl (length prompt)) (b (dsengine-max-batch e)) (u (dsengine-bufs e))
-           (al (pa/pa-bm-alloc (pa/pa-bm-new (dsengine-nblocks e)) (pa/pa-blocks-needed (fx+ sl max-new) 16)))
-           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "deepseek_r1_tp8: " (str (cdr al))))))
-           (first (if (ds-engine-turbo-p e)
-                    (turbo-first! sess e prompt blocks)
-                    (car (ds-prefill! sess e (list prompt) (list blocks) chunk)))))
-      (update-i32! sess (dsbufs-bt u) (block-table (cons blocks (rep-nil (fx- b 1) nil)) (dsengine-mbps e)))
-      (update-i32! sess (dsengine-ctx e) (cons sl (_cu/rep-go -1 (fx- b 1) nil)))
-      (update-i32! sess (dsengine-tok e) (cons first (_cu/rep-go 0 (fx- b 1) nil)))
-      first))
+    (mru/tp8-start-common! sess "deepseek_r1_tp8: " (dsengine-max-batch e) (dsengine-nblocks e) (dsengine-mbps e)
+                           (dsbufs-bt (dsengine-bufs e)) (dsengine-ctx e) (dsengine-tok e) prompt max-new
+                           (lambda (blocks)
+                             (if (ds-engine-turbo-p e) (turbo-first! sess e prompt blocks)
+                               (car (ds-prefill! sess e (list prompt) (list blocks) chunk))))))
 
   ;; Single-prompt greedy generation (prefill + decode graph): (ok . (generated-ids prefill-ns decode-ns)).
   ;; Collective: every rank runs the same prompt.
@@ -1206,48 +1005,41 @@
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((r (xa-try (lambda ()
                        (let* ((t0 (sys-time-ns))
-                              (first (ds-start! sess e prompt max-new chunk))
-                              (t1 (sys-time-ns))
-                              (ids (gen-steps sess e (fx- max-new 1) stops (list first))))
+                              (first (ds-start! sess e prompt max-new chunk)) (t1 (sys-time-ns))
+                              (ids (if (or (fx<= max-new 1) (_cu/stop-p first stops))
+                                     (list first)
+                                     (mru/gen-steps-common! (fx- max-new 1) (lambda (tk) (_cu/stop-p tk stops))
+                                                            (lambda () (ds-decode-step! sess e 1)) (list first)))))
                          (list ids (fx- t1 t0) (fx- (sys-time-ns) t1)))))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
-
-  ;; Allocates `need` blocks for each of n sequences.
-  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0)
-      (reverse acc)
-      (let ((al (pa/pa-bm-alloc free need)))
-        (if (eq (car al) 'err) (error (cat "deepseek_r1_tp8: " (str (cdr al)))) nil)
-        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
 
   ;; Decode throughput at context `ctx` for all B rows (synthetic latent history: every row starts at position ctx,
   ;; so attention reads ctx cached rows; the weights and routing are real). Runs warmup then `steps` replays in one
   ;; graph run: (ok . (decode-ns tokens)). Every row starts from token 9, so all rows route to the same experts.
   ;; Collective.
   (def ds-bench-preseed! ((sess rt/RtSession) (e DsEngine) (ctx i64) (warmup i64) (steps i64)) -> (pair sym any)
-    (!io !fs !fs-ro !net !try)
-    (ds-bench-preseed-ex! sess e ctx warmup steps nil))
+    (!io !fs !fs-ro !net !try) (ds-bench-preseed-ex! sess e ctx warmup steps nil))
 
   ;; Seed token of row i: 9 for every row, or with distinct a different token per row (so the rows route to
   ;; different experts, as a batch of independent requests does).
   (def- seed-tokens ((b i64) (i i64) (vocab i64) (distinct bool) (acc (list i64))) -> (list i64)
-    (if (fx>= i b)
-      (reverse acc)
+    (if (fx>= i b) (reverse acc)
       (seed-tokens b (fx+ i 1) vocab distinct (cons (if distinct (fxmod (fx+ 1000 (fx* 7919 i)) vocab) 9) acc))))
 
   ;; ds-bench-preseed! with distinct seed tokens per row when `distinct`. Collective.
   (def ds-bench-preseed-ex! ((sess rt/RtSession) (e DsEngine) (ctx i64) (warmup i64) (steps i64) (distinct bool))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((r (xa-try (lambda ()
-                       (let* ((b (dsengine-max-batch e)) (u (dsengine-bufs e))
+                       (let* ((pfx "deepseek_r1_tp8: ") (b (dsengine-max-batch e)) (u (dsengine-bufs e))
                               (_c (if (fx> (fx+ ctx (fx+ warmup (fx+ steps 1))) (dsengine-max-ctx e))
                                     (error "deepseek_r1_tp8: context + steps exceed the engine capacity") nil))
-                              (blocks (alloc-seqs (pa/pa-bm-new (dsengine-nblocks e)) b
-                                                  (pa/pa-blocks-needed (fx+ ctx (fx+ warmup (fx+ steps 1))) 16) nil)))
-                         (update-i32! sess (dsbufs-bt u) (block-table blocks (dsengine-mbps e)))
-                         (update-i32! sess (dsengine-ctx e) (_cu/rep-go ctx b nil))
-                         (update-i32! sess (dsengine-tok e)
-                                      (seed-tokens b 0 (dsconfig-vocab (dsmodel-cfg (dsengine-model e))) distinct nil))
+                              (blocks (car (mru/alloc-seqs pfx (pa/pa-bm-new (dsengine-nblocks e)) b
+                                                           (pa/pa-blocks-needed (fx+ ctx (fx+ warmup (fx+ steps 1))) 16)
+                                                           nil))))
+                         (mru/update-i32-l3! sess pfx (dsbufs-bt u) (mru/block-table blocks (dsengine-mbps e)))
+                         (mru/update-i32-l3! sess pfx (dsengine-ctx e) (_cu/rep-go ctx b nil))
+                         (mru/update-i32-l3! sess pfx (dsengine-tok e)
+                                             (seed-tokens b 0 (dsconfig-vocab (dsmodel-cfg (dsengine-model e))) distinct nil))
                          (ds-decode-step! sess e warmup)
                          (let* ((t0 (sys-time-ns))
                                 (toks (ds-decode-step! sess e steps)))
