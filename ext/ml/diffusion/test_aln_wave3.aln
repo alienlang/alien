@@ -1,0 +1,299 @@
+;;; ext/ml/diffusion/test_aln_wave3.aln -- Pure-Alien Wave 3 CPU test suite.
+;;; Verifies Unicode 16.0 UAX #15 NFC/NFKC, CLIP BPE tokenizer, T5 Unigram Viterbi
+;;; tokenizer (ordered normalizer/pre_tokenizer, Metaspace split, Strip JSON booleans,
+;;; fail-closed Precompiled/unknown ops), and lib/png RGB8 round-trip.
+
+(import str :as s)
+(import image :as img)
+(import png :as png)
+(import result :as res)
+(import diff_tokenizer_clip :as clip)
+(import diff_tokenizer_t5 :as t5)
+(import diff_unicode_tables :as uni)
+
+(def- fail-msg ((msg str)) -> i64 !io
+  (progn (print (cat "[FAIL] " msg)) 1))
+
+(def- check-i64 ((label str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0
+    (fail-msg (cat label " got=" (str got) " want=" (str want)))))
+
+(def- check-str ((label str) (got str) (want str)) -> i64 !io
+  (if (equal got want) 0
+    (fail-msg (cat label " mismatch"))))
+
+(def- nth-i64 ((xs (list i64)) (k i64)) -> i64
+  (if (or (null xs) (fx<= k 0))
+    (if (null xs) -1 (car xs))
+    (nth-i64 (cdr xs) (fx- k 1))))
+
+(def- utf8-from-cps-go ((cps (list i64)) (sb strbuf)) -> str
+  (if (null cps) (strbuf-to-str sb)
+    (utf8-from-cps-go (cdr cps) (uni/uni-push-cp! sb (car cps)))))
+
+(def- utf8-from-cps ((cps (list i64))) -> str
+  (utf8-from-cps-go cps (strbuf-new 32)))
+
+(def- repeat-cp-go ((k i64) (cp i64) (sb strbuf)) -> strbuf
+  (if (fx<= k 0) sb (repeat-cp-go (fx- k 1) cp (uni/uni-push-cp! sb cp))))
+
+(def- test-unicode-uax15 () -> i64 !io
+  (let* (;; UAX #15 canonical reordering + composition: a + U+0315 (ccc=232) + U+0300 (ccc=230) -> U+00E0 + U+0315
+         (s1 (utf8-from-cps (list 97 789 768)))
+         (w1 (utf8-from-cps (list 224 789)))
+         (e0 (check-str "uax15.nfc.reorder" (uni/uni-nfc-str s1) w1))
+         ;; Hangul L+V+T algorithmic composition: U+1100 + U+1161 + U+11A8 -> U+AC01
+         (s2 (utf8-from-cps (list 4352 4449 4520)))
+         (w2 (utf8-from-cps (list 44033)))
+         (e1 (check-str "uax15.nfc.hangul" (uni/uni-nfc-str s2) w2))
+         ;; Angstrom U+212B -> U+00C5 under NFC
+         (e2 (check-str "uax15.nfc.angstrom" (uni/uni-nfc-str (utf8-from-cps (list 8491))) (utf8-from-cps (list 197))))
+         ;; Combining Greek Dialytika Tonos U+0344 -> U+0308 + U+0301 under NFC
+         (e3 (check-str "uax15.nfc.0344" (uni/uni-nfc-str (utf8-from-cps (list 836))) (utf8-from-cps (list 776 769))))
+         ;; NFKC ligature U+FB01 -> "fi"
+         (e4 (check-str "uax15.nfkc.fi" (uni/uni-nfkc-str (utf8-from-cps (list 64257))) "fi"))
+         ;; Unicode White_Space excludes U+001C..U+001F (Python str.isspace divergence)
+         (e5 (check-i64 "uni.ws.001C.notS" (if (uni/uni-is-space 28) 1 0) 0))
+         (e6 (check-i64 "uni.ws.001F.notS" (if (uni/uni-is-space 31) 1 0) 0))
+         (e7 (check-i64 "uni.ws.0085.isS"  (if (uni/uni-is-space 133) 1 0) 1))
+         ;; O(k log k) stress check: 64 x U+0315 (ccc=232) + 64 x U+0300 (ccc=230) -> sorted cleanly
+         (big-in (strbuf-to-str (repeat-cp-go 64 768 (repeat-cp-go 64 789 (uni/uni-push-cp! (strbuf-new 300) 97)))))
+         (big-want (strbuf-to-str (repeat-cp-go 64 789 (repeat-cp-go 63 768 (uni/uni-push-cp! (strbuf-new 300) 224)))))
+         (e8 (check-str "uax15.nlogn.marks" (uni/uni-nfc-str big-in) big-want)))
+    (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3))
+         (fx+ (fx+ e4 e5) (fx+ e6 (fx+ e7 e8))))))
+
+(def- test-clip-bpe () -> i64 !io
+  (let* ((vocab "{\"<|startoftext|>\":49406,\"<|endoftext|>\":49407,\"c\":1,\"a\":2,\"t</w>\":3,\"ca\":4,\"cat</w>\":5,\"'s</w>\":6,\"4</w>\":7,\"2</w>\":8,\"!\":9,\"!</w>\":10,\"s</w>\":11}")
+         (merges "#version: 0.2\nc a\nca t</w>\n' s</w>\n")
+         (r (clip/clip-load-from-strings vocab merges)))
+    (if (not (car r))
+      (fail-msg "clip-load-from-strings failed")
+      (let* ((tok (cdr r))
+             (ids (clip/clip-encode tok "  CAT's   42!  "))
+             (e0 (check-i64 "clip.len" (len ids) 77))
+             (e1 (check-i64 "clip[0]=BOS" (nth-i64 ids 0) 49406))
+             (e2 (check-i64 "clip[1]=cat</w>" (nth-i64 ids 1) 5))
+             (e3 (check-i64 "clip[2]='s</w>" (nth-i64 ids 2) 6))
+             (e4 (check-i64 "clip[3]=4" (nth-i64 ids 3) 7))
+             (e5 (check-i64 "clip[4]=2" (nth-i64 ids 4) 8))
+             (e6 (check-i64 "clip[5]=!</w>" (nth-i64 ids 5) 10))
+             (e7 (check-i64 "clip[6]=EOS" (nth-i64 ids 6) 49407))
+             (e8 (check-i64 "clip[76]=PAD/EOS" (nth-i64 ids 76) 49407))
+             ;; Atomic special token <|endoftext|> must NOT be split into "<|" + "endoftext" + "|>"
+             (ids-sp (clip/clip-encode tok "cat <|endoftext|> cat"))
+             (e9  (check-i64 "clip.sp[0]=BOS" (nth-i64 ids-sp 0) 49406))
+             (e10 (check-i64 "clip.sp[1]=cat" (nth-i64 ids-sp 1) 5))
+             (e11 (check-i64 "clip.sp[2]=<|endoftext|>" (nth-i64 ids-sp 2) 49407))
+             (e12 (check-i64 "clip.sp[3]=cat" (nth-i64 ids-sp 3) 5))
+             (e13 (check-i64 "clip.sp[4]=EOS" (nth-i64 ids-sp 4) 49407))
+             ;; Unicode CJK punctuation U+3002 MUST split letters around it
+             (cjk-dot (utf8-from-cps (list 12290)))
+             (ids-u (clip/clip-encode tok (cat "cat" cjk-dot "cat")))
+             (e14 (check-i64 "clip.u[1]=cat" (nth-i64 ids-u 1) 5))
+             (e15 (check-i64 "clip.u[5]=cat" (nth-i64 ids-u 5) 5))
+             ;; Exact Unicode 16.0 General Category checks:
+             ;; U+0661=Nd, U+0964=Po, U+10D0=Ll, U+10400=Lu, U+202F=Zs
+             (e16 (check-i64 "uni.Nd.0661.notL" (if (uni/uni-is-letter 1633) 1 0) 0))
+             (e17 (check-i64 "uni.Nd.0661.isN"  (if (uni/uni-is-number 1633) 1 0) 1))
+             (e18 (check-i64 "uni.Po.0964.notL" (if (uni/uni-is-letter 2404) 1 0) 0))
+             (e19 (check-i64 "uni.Ll.10D0.isL"  (if (uni/uni-is-letter 4304) 1 0) 1))
+             (e20 (check-i64 "uni.Lu.10400.isL" (if (uni/uni-is-letter 66560) 1 0) 1))
+             (e21 (check-i64 "uni.Zs.202F.isS"  (if (uni/uni-is-space 8239) 1 0) 1))
+             ;; "cat" + U+0661 + "cat" splits into 3 runs
+             (ids-nd (clip/clip-encode tok (cat "cat" (utf8-from-cps (list 1633)) "cat")))
+             (e22 (check-i64 "clip.nd[1]=cat" (nth-i64 ids-nd 1) 5))
+             (e23 (check-i64 "clip.nd[4]=cat" (nth-i64 ids-nd 4) 5)))
+        (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3))
+                  (fx+ (fx+ e4 e5) (fx+ e6 e7)))
+             (fx+ (fx+ (fx+ e8 e9) (fx+ e10 e11))
+                  (fx+ (fx+ (fx+ e12 e13) (fx+ e14 e15))
+                       (fx+ (fx+ (fx+ e16 e17) (fx+ e18 e19))
+                            (fx+ (fx+ e20 e21) (fx+ e22 e23))))))))))
+
+(def- test-t5-unigram () -> i64 !io
+  (let* ((ms (utf8-from-cps (list 9601)))
+         (fw-hello (utf8-from-cps (list 65352 65349 65356 65356 65359)))
+         (lig-fi (utf8-from-cps (list 64257)))
+         ;; Ordered pipeline: NFKC -> Strip(left=true, right=true) -> Replace(" {2,}", ms) -> Metaspace(split=true)
+         (j (cat "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFKC\"},{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true},{\"type\":\"Replace\",\"pattern\":{\"Regex\":\" {2,}\"},\"content\":\"" ms "\"}]},"
+                 "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"always\",\"split\":true},"
+                 "\"added_tokens\":[{\"id\":1,\"content\":\"</s>\"}],"
+                 "\"model\":{\"vocab\":["
+                 "[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],"
+                 "[\"" ms "he\",-2.0],[\"llo\",-2.0],[\"" ms "hello\",-1.5],"
+                 "[\"" ms "world\",-1.2],[\"" ms "fi\",-1.0],[\"hello\",-1.4],"
+                 "[\"" ms "hello" ms "world\",-0.1]]}}"))
+         (r (t5/t5-load-from-json j))
+         ;; Metaspace prepend_scheme="never" must NOT prepend ms
+         (j-noprep (cat "{\"normalizer\":{\"type\":\"NFKC\"},"
+                        "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"never\",\"split\":true},"
+                        "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Metaspace prepend_scheme="first" must prepend ms on segment 0 ("hello") but NOT after </s> ("world")
+         (j-first (cat "{\"normalizer\":{\"type\":\"NFKC\"},"
+                       "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true},"
+                       "\"added_tokens\":[{\"id\":1,\"content\":\"</s>\"}],"
+                       "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"" ms "world\",-1.2],[\"world\",-1.1]]}}"))
+         ;; WhitespaceSplit -> Metaspace(prepend_scheme="first") on " hello":
+         ;; "hello" starts at original offset 1 (> 0), so Metaspace(first) MUST NOT prepend ms!
+         (j-ws-first (cat "{\"normalizer\":{\"type\":\"NFKC\"},"
+                          "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true}]},"
+                          "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Prepend(" ") -> WhitespaceSplit -> Metaspace(first) on "hello":
+         ;; "hello" STILL has original offset 0, so Metaspace(first) MUST prepend ms -> _hello (3)!
+         (j-prep-ws-first (cat "{\"normalizer\":{\"type\":\"Prepend\",\"prepend\":\" \"},"
+                               "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true}]},"
+                               "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Strip -> Metaspace(first) on " hello": stripped leading space -> original offset 1 (> 0) -> hello (4)!
+         (j-strip-first (cat "{\"normalizer\":{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true},"
+                             "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true},"
+                             "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Whole-string NFC & NFKC composition inside T5 pipeline:
+         ;; Bengali U+09C7 + U+09BE -> U+09CB (id 3); Korean compat Jamo U+3131 + U+314F -> U+AC00 (id 4)
+         (ben-comp (utf8-from-cps (list 2507)))
+         (ben-dec  (utf8-from-cps (list 2503 2494)))
+         (kor-comp (utf8-from-cps (list 44032)))
+         (kor-dec  (utf8-from-cps (list 12593 12623)))
+         (j-nfc-comp  (cat "{\"normalizer\":{\"type\":\"NFC\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"never\",\"split\":true},"
+                           "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ben-comp "\",-1.0]]}}"))
+         (j-nfkc-comp (cat "{\"normalizer\":{\"type\":\"NFKC\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"never\",\"split\":true},"
+                           "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" kor-comp "\",-1.0]]}}"))
+         ;; Replace("ab", "hello") -> WhitespaceSplit -> Metaspace(first) on "ab":
+         ;; HuggingFace normalizer.rs aligns replacement to last matched byte (1 != 0) -> "hello" (id 4, NOT _hello id 3)!
+         (j-rep-first (cat "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\"ab\"},\"content\":\"hello\"},"
+                           "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true}]},"
+                           "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Metaspace with "split": null AND "add_prefix_space": null MUST succeed (metaspace.rs:45)!
+         (j-split-null (cat "{\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"add_prefix_space\":null,\"split\":null},"
+                            "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "a\",-1.0],[\"" ms "b\",-1.0],[\"" ms "a" ms "b\",-0.1]]}}"))
+         ;; NFC reordering positional alignment: "\u0315\u0300" -> "\u0300\u0315" keeps offset 0 -> Metaspace(first) prepends ms!
+         (m-reord-in  (utf8-from-cps (list 789 768)))
+         (m-reord-out (utf8-from-cps (list 768 789)))
+         (j-nfc-first (cat "{\"normalizer\":{\"type\":\"NFC\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true},"
+                           "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms m-reord-out "\",-1.0],[\"" m-reord-out "\",-1.1]]}}"))
+         ;; NFC mark expansion + reordering (unicode-normalization-alignments + normalizer.rs:345):
+         ;; "\u0344\u0327" -> "\u0327\u0308\u0301" with offsets [0, 2, 2].
+         ;; Replace("\u0327", " ") -> WhitespaceSplit -> Metaspace(first):
+         ;; "\u0308\u0301" has offset 2 != 0 -> emits "\u0308\u0301" (id 4), NOT "_..." (id 3)!
+         (m-exp-in  (utf8-from-cps (list 836 807)))
+         (m-cedilla (utf8-from-cps (list 807)))
+         (m-dt-out  (utf8-from-cps (list 776 769)))
+         (j-nfc-exp (cat "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFC\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\"" m-cedilla "\"},\"content\":\" \"}]},"
+                         "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true}]},"
+                         "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms m-dt-out "\",-1.5],[\"" m-dt-out "\",-1.4]]}}"))
+         ;; Unicode 16.0.0 Kirat Rai GCB=V (U+16D63 + U+16D67): GB7 merges into 1 grapheme (8 bytes total)
+         (kr-pair (utf8-from-cps (list 93539 93543)))
+         ;; last byte of 2-byte U+00E9 starts at offset 0 -> "_hello" (id 3, NOT "hello" id 4)!
+         (e-acute (utf8-from-cps (list 233)))
+         (j-mb-rep-first (cat "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\"" e-acute "\"},\"content\":\"hello\"},"
+                              "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},{\"type\":\"Metaspace\",\"replacement\":\"" ms "\",\"prepend_scheme\":\"first\",\"split\":true}]},"
+                              "\"model\":{\"vocab\":[[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"" ms "hello\",-1.5],[\"hello\",-1.4]]}}"))
+         ;; Fail-closed checks: missing precompiled_charsmap, mistyped/null operands, empty prepend_scheme, unknown ops
+         (j-bad-pre   "{\"normalizer\":{\"type\":\"Precompiled\"},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-rep   "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\"a\"},\"content\":7},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-mrep  "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"ab\"},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-mnull "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":null},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-msch  "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":1},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-mempt "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"\"},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-norm  "{\"normalizer\":{\"type\":\"UnknownNorm\"},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}")
+         (j-bad-ptok  "{\"pre_tokenizer\":{\"type\":\"UnknownPreTok\"},\"model\":{\"vocab\":[[\"<pad>\",0.0]]}}"))
+    (if (not (car r))
+      (fail-msg "t5-load-from-json failed")
+      (let* ((tok (cdr r))
+             ;; With split=true, "  hello   world  " MUST split into [_hello(5), _world(6)] and NOT combine into _hello_world(9)!
+             (ids (t5/t5-encode tok "  hello   world  " 8))
+             (e0 (check-i64 "t5.len" (len ids) 8))
+             (e1 (check-i64 "t5[0]=_hello" (nth-i64 ids 0) 5))
+             (e2 (check-i64 "t5[1]=_world" (nth-i64 ids 1) 6))
+             (e3 (check-i64 "t5[2]=EOS" (nth-i64 ids 2) 1))
+             (e4 (check-i64 "t5[3]=PAD" (nth-i64 ids 3) 0))
+             (e5 (check-i64 "t5[7]=PAD" (nth-i64 ids 7) 0))
+             (ids-sp (t5/t5-encode tok "hello</s>world" 8))
+             (e6 (check-i64 "t5.sp[0]=_hello" (nth-i64 ids-sp 0) 5))
+             (e7 (check-i64 "t5.sp[1]=</s>" (nth-i64 ids-sp 1) 1))
+             (e8 (check-i64 "t5.sp[2]=_world" (nth-i64 ids-sp 2) 6))
+             (e9 (check-i64 "t5.sp[3]=EOS" (nth-i64 ids-sp 3) 1))
+             (ids-fw (t5/t5-encode tok fw-hello 8))
+             (e10 (check-i64 "t5.fw[0]=_hello" (nth-i64 ids-fw 0) 5))
+             (e11 (check-i64 "t5.fw[1]=EOS" (nth-i64 ids-fw 1) 1))
+             (ids-fi (t5/t5-encode tok lig-fi 8))
+             (e12 (check-i64 "t5.nfkc.fi[0]=_fi" (nth-i64 ids-fi 0) 7))
+             (r-np (t5/t5-load-from-json j-noprep))
+             (e13 (check-i64 "t5.noprep.ok" (if (car r-np) 1 0) 1))
+             (e14 (if (car r-np) (check-i64 "t5.noprep[0]=hello" (nth-i64 (t5/t5-encode (cdr r-np) "hello" 4) 0) 4) 1))
+             (r-f  (t5/t5-load-from-json j-first))
+             (e15 (check-i64 "t5.first.ok" (if (car r-f) 1 0) 1))
+             (e16 (if (car r-f) (check-i64 "t5.first[2]=world" (nth-i64 (t5/t5-encode (cdr r-f) "hello</s>world" 6) 2) 5) 1))
+             (r-wf (t5/t5-load-from-json j-ws-first))
+             (e17 (check-i64 "t5.ws-first.ok" (if (car r-wf) 1 0) 1))
+             (e18 (if (car r-wf) (check-i64 "t5.ws-first[0]=hello" (nth-i64 (t5/t5-encode (cdr r-wf) " hello" 4) 0) 4) 1))
+             (r-pwf (t5/t5-load-from-json j-prep-ws-first))
+             (e19 (check-i64 "t5.prep-ws-first.ok" (if (car r-pwf) 1 0) 1))
+             (e20 (if (car r-pwf) (check-i64 "t5.prep-ws-first[0]=_hello" (nth-i64 (t5/t5-encode (cdr r-pwf) "hello" 4) 0) 3) 1))
+             (r-sf (t5/t5-load-from-json j-strip-first))
+             (e21 (check-i64 "t5.strip-first.ok" (if (car r-sf) 1 0) 1))
+             (e22 (if (car r-sf) (check-i64 "t5.strip-first[0]=hello" (nth-i64 (t5/t5-encode (cdr r-sf) " hello" 4) 0) 4) 1))
+             (e23 (check-i64 "t5.reject.bad-pre"   (if (car (t5/t5-load-from-json j-bad-pre)) 1 0) 0))
+             (e24 (check-i64 "t5.reject.bad-rep"   (if (car (t5/t5-load-from-json j-bad-rep)) 1 0) 0))
+             (e25 (check-i64 "t5.reject.bad-mrep"  (if (car (t5/t5-load-from-json j-bad-mrep)) 1 0) 0))
+             (e26 (check-i64 "t5.reject.bad-mnull" (if (car (t5/t5-load-from-json j-bad-mnull)) 1 0) 0))
+             (e27 (check-i64 "t5.reject.bad-msch"  (if (car (t5/t5-load-from-json j-bad-msch)) 1 0) 0))
+             (e28 (check-i64 "t5.reject.bad-mempt" (if (car (t5/t5-load-from-json j-bad-mempt)) 1 0) 0))
+             (e29 (check-i64 "t5.reject.bad-norm"  (if (car (t5/t5-load-from-json j-bad-norm)) 1 0) 0))
+             (e30 (check-i64 "t5.reject.bad-ptok"  (if (car (t5/t5-load-from-json j-bad-ptok)) 1 0) 0))
+             (r-nfc (t5/t5-load-from-json j-nfc-comp))
+             (e31 (if (car r-nfc) (check-i64 "t5.nfc.bengali" (nth-i64 (t5/t5-encode (cdr r-nfc) ben-dec 4) 0) 3) 1))
+             (r-nfkc (t5/t5-load-from-json j-nfkc-comp))
+             (e32 (if (car r-nfkc) (check-i64 "t5.nfkc.hangul" (nth-i64 (t5/t5-encode (cdr r-nfkc) kor-dec 4) 0) 3) 1))
+             (r-rf (t5/t5-load-from-json j-rep-first))
+             (e33 (if (car r-rf) (check-i64 "t5.rep-first[0]=hello" (nth-i64 (t5/t5-encode (cdr r-rf) "ab" 4) 0) 4) 1))
+             (r-sn (t5/t5-load-from-json j-split-null))
+             (e34 (check-i64 "t5.split-null.ok" (if (car r-sn) 1 0) 1))
+             (e35 (if (car r-sn) (check-i64 "t5.split-null[0]=_a" (nth-i64 (t5/t5-encode (cdr r-sn) "a b" 5) 0) 3) 1))
+             (r-nf (t5/t5-load-from-json j-nfc-first))
+             (e36 (if (car r-nf) (check-i64 "t5.nfc-first[0]=_marks" (nth-i64 (t5/t5-encode (cdr r-nf) m-reord-in 4) 0) 3) 1))
+             (r-mr (t5/t5-load-from-json j-mb-rep-first))
+             (e37 (if (car r-mr) (check-i64 "t5.mb-rep-first[0]=_hello" (nth-i64 (t5/t5-encode (cdr r-mr) e-acute 4) 0) 3) 1))
+             (r-ne (t5/t5-load-from-json j-nfc-exp))
+             (e38 (if (car r-ne) (check-i64 "t5.nfc-exp-reord[0]=no_ms" (nth-i64 (t5/t5-encode (cdr r-ne) m-exp-in 4) 0) 4) 1))
+             (e39 (check-i64 "gcb.kirat-rai-V-GB7" (uni/uni-next-grapheme kr-pair 0 (len kr-pair)) 8)))
+        (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3))
+                  (fx+ (fx+ e4 e5) (fx+ e6 e7)))
+             (fx+ (fx+ (fx+ e8 e9) (fx+ e10 e11))
+                  (fx+ (fx+ (fx+ e12 e13) (fx+ e14 e15))
+                       (fx+ (fx+ (fx+ e16 e17) (fx+ e18 e19))
+                            (fx+ (fx+ (fx+ e20 e21) (fx+ e22 e23))
+                                 (fx+ (fx+ (fx+ e24 e25) (fx+ e26 e27))
+                                      (fx+ (fx+ (fx+ e28 e29) (fx+ e30 e31))
+                                           (fx+ (fx+ (fx+ e32 e33) (fx+ e34 e35))
+                                                (fx+ (fx+ e36 e37) (fx+ e38 e39))))))))))))))
+
+(def- fill-grad-go ((i i64) (n i64) (uv !u8-vec)) -> u8-vec
+  (if (fx>= i n) uv
+    (fill-grad-go (fx+ i 1) n (u8-vec-set uv i (fxand (fx* i 37) 255)))))
+
+(def- test-png-roundtrip () -> i64 !io
+  (let* ((w 16) (h 16) (n (fx* (fx* w h) 3))
+         (uv (fill-grad-go 0 n (u8-vec-make n 0)))
+         (im-r (img/image-make w h 3 8 uv)))
+    (if (not (res/ok-p im-r))
+      (fail-msg "image-make failed")
+      (let* ((im (res/ok-val im-r))
+             (enc (png/png-encode im)))
+        (if (not (res/ok-p enc))
+          (fail-msg "png-encode failed")
+          (let ((dec (png/png-decode-image (res/ok-val enc))))
+            (if (not (res/ok-p dec))
+              (fail-msg "png-decode-image failed")
+              (if (img/image-equal? im (res/ok-val dec)) 0
+                (fail-msg "png round-trip pixel mismatch")))))))))
+
+(def main () -> i64 !io
+  (let* ((e0 (test-unicode-uax15))
+         (e1 (test-clip-bpe))
+         (e2 (test-t5-unigram))
+         (e3 (test-png-roundtrip))
+         (tot (fx+ e0 (fx+ e1 (fx+ e2 e3)))))
+    (if (fx= tot 0)
+      (progn (print "[OK] All Pure-Alien Wave 3 CPU tests (UAX #15, CLIP BPE, T5 Unigram Viterbi, lib/png round-trip) PASSED!") 0)
+      1)))

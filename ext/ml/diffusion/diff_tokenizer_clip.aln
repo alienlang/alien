@@ -1,0 +1,276 @@
+;;; ext/ml/diffusion/diff_tokenizer_clip.aln -- Pure-Alien CLIP-L BPE Tokenizer.
+;;; Exact match to transformers v5.27.1 CLIPTokenizer (ftfy=False, lowercase, whitespace collapse,
+;;; GPT-2 byte-to-unicode table, </w> end-of-word BPE merges, BOS=49406, EOS/PAD=49407, max_len=77).
+;;; Reads tokenizer/vocab.json and tokenizer/merges.txt strictly via ad_ffi_read_model_file.
+
+(module diff_tokenizer_clip
+  (import str :as s)
+  (import json :as js)
+  (import diff_ffi :as ffi)
+  (import diff_unicode_tables :as u)
+
+  (export ClipTokenizer make-cliptokenizer cliptokenizer-vocab cliptokenizer-ranks
+          clip-bos-id clip-eos-id clip-max-len
+          clip-load-from-model-dir clip-load-from-strings clip-encode)
+
+  (def clip-bos-id  () -> i64 49406)
+  (def clip-eos-id  () -> i64 49407)
+  (def clip-max-len () -> i64 77)
+
+  (struct ClipTokenizer
+    (vocab (map str i64))
+    (ranks (map str i64)))
+
+  ;; Encode Unicode codepoint cp (0..511) as UTF-8 string
+  (def- cp-to-utf8 ((cp i64)) -> str
+    (if (fx< cp 128)
+      (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) cp))
+      (let* ((sb0 (strbuf-new 2))
+             (sb1 (strbuf-push-byte! sb0 (fxor 192 (fxshr cp 6))))
+             (sb2 (strbuf-push-byte! sb1 (fxor 128 (fxand cp 63)))))
+        (strbuf-to-str sb2))))
+
+  ;; Exact GPT-2 bytes_to_unicode() mapping for byte b in 0..255
+  (def- byte-to-bpe-cp ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 33) (fx<= b 126)) b)
+      ((and (fx>= b 161) (fx<= b 172)) b)
+      ((and (fx>= b 174) (fx<= b 255)) b)
+      (t
+        ;; Count how many unprintable bytes precede b
+        (let ((shift
+               (cond
+                 ((fx< b 33) b)
+                 ((fx< b 161) (fx+ 33 (fx- b 127)))
+                 (t 67)))) ;; b == 173 -> index 67 -> 256 + 67 = 323
+          (fx+ 256 shift)))))
+
+  (def- build-b2u-go ((i i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i 256) acc
+      (build-b2u-go (fx+ i 1) (pvec-push acc (cp-to-utf8 (byte-to-bpe-cp i))))))
+
+  (def- byte-to-u-table () -> (pvec str)
+    (build-b2u-go 0 (pvec-empty)))
+
+  (def- str-sub ((s str) (a i64) (b i64)) -> str
+    (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- b a)) s a b)))
+
+  ;; Parse merges.txt lines (skipping line 0 "#version: ...") into O(1) map "a\x00b" -> rank
+  (def- parse-merges-go ((lines (list str)) (rank i64) (acc (map str i64))) -> (map str i64)
+    (if (null lines) acc
+      (let ((ln (s/trim (car lines))))
+        (if (or (fx= (len ln) 0) (s/starts-with ln "#"))
+          (parse-merges-go (cdr lines) rank acc)
+          (let ((sp (s/index-of ln " ")))
+            (if (fx< sp 0)
+              (parse-merges-go (cdr lines) rank acc)
+              (let* ((a (str-sub ln 0 sp))
+                     (b (str-sub ln (fx+ sp 1) (len ln)))
+                     (key (cat a (cat "\0" b))))
+                (parse-merges-go (cdr lines) (fx+ rank 1) (map-put acc key rank)))))))))
+
+  ;; Convert raw JSON map str->any into typed (map str i64)
+  (def- json-to-vocab-go ((ks (list str)) (obj (map str any)) (acc (map str i64))) -> (map str i64)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (json-to-vocab-go (cdr ks) obj (map-put acc k (js/get-int obj k 0))))))
+
+  (def clip-load-from-strings ((vocab-json str) (merges-txt str)) -> (pair bool ClipTokenizer)
+    (let ((parsed (js/parse vocab-json)))
+      (if (not (car parsed))
+        (cons nil (make-cliptokenizer (map) (map)))
+        (let* ((obj (cdr parsed))
+               (vocab (json-to-vocab-go (map-keys obj) obj (map)))
+               (ranks (parse-merges-go (s/split-char merges-txt "\n") 0 (map))))
+          (cons t (make-cliptokenizer vocab ranks))))))
+
+  (def clip-load-from-model-dir ((model-dir str)) -> (pair bool ClipTokenizer) !ffi
+    (let* ((rv (ffi/ad-read-model-file model-dir "tokenizer" "vocab.json" 16777216))
+           (rm (ffi/ad-read-model-file model-dir "tokenizer" "merges.txt" 16777216)))
+      (if (or (not (fx= (car rv) 0)) (not (fx= (car rm) 0)))
+        (cons nil (make-cliptokenizer (map) (map)))
+        (clip-load-from-strings (cdr rv) (cdr rm)))))
+
+  ;; Whitespace normalization + ASCII/Latin-1 lowercase + common NFD->NFC combining fold
+  ;; + Unicode codepoint classification matching HuggingFace CLIPTokenizer regex:
+  ;;   <|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+
+  (def- is-ws ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12) (fx= c 11)))
+
+  (def- utf8-len ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((fx< b 224) 2)
+      ((fx< b 240) 3)
+      (t 4)))
+
+  (def- utf8-cp ((s str) (i i64) (n i64)) -> i64
+    (u/uni-utf8-cp s i n))
+
+  ;; Exact Unicode 16.0 General Categories (\p{L}, \p{N}, \s) covering U+0000..U+10FFFF
+  (def- is-unicode-letter ((cp i64)) -> bool
+    (u/uni-is-letter cp))
+
+  (def- is-unicode-digit ((cp i64)) -> bool
+    (u/uni-is-number cp))
+
+  (def- is-alpha-at ((s str) (i i64) (n i64)) -> bool
+    (u/uni-is-letter (u/uni-utf8-cp s i n)))
+
+  (def- is-digit-at ((s str) (i i64) (n i64)) -> bool
+    (u/uni-is-number (u/uni-utf8-cp s i n)))
+
+  (def- ws-span ((tstr str) (i i64) (n i64)) -> i64
+    (let ((cp (u/uni-utf8-cp tstr i n)))
+      (if (u/uni-is-space cp)
+        (let ((cl (u/uni-utf8-len (byte tstr i))))
+          (if (fx> (fx+ i cl) n) (fx- n i) cl))
+        0)))
+
+  (def- norm-text-go ((tstr str) (i i64) (n i64) (prev-ws bool) (sb strbuf)) -> str
+    (if (fx>= i n) (s/trim (strbuf-to-str sb))
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0)
+          (if prev-ws
+            (norm-text-go tstr (fx+ i w) n t sb)
+            (norm-text-go tstr (fx+ i w) n t (strbuf-push-byte! sb 32)))
+          (let* ((cp (u/uni-utf8-cp tstr i n))
+                 (cl (u/uni-utf8-len (byte tstr i)))
+                 (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl)))
+                 (sb1 (u/uni-push-lower! sb cp tstr i nxt)))
+            (norm-text-go tstr nxt n nil sb1))))))
+
+  (def- match-lit ((tstr str) (i i64) (n i64) (lit str)) -> bool
+    (let ((m (len lit)))
+      (if (fx> (fx+ i m) n) nil
+        (equal (str-sub tstr i (fx+ i m)) lit))))
+
+  ;; Exact CLIP pre-tokenization word splitter (Unicode codepoint category aware + atomic special tokens!)
+  (def- step-cp ((tstr str) (i i64) (n i64)) -> i64
+    (let ((nxt (fx+ i (utf8-len (byte tstr i)))))
+      (if (fx> nxt n) n nxt)))
+
+  (def- scan-run ((tstr str) (i i64) (n i64) (mode i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte tstr i)))
+        (cond
+          ((fx= mode 1)
+            (if (is-alpha-at tstr i n) (scan-run tstr (step-cp tstr i n) n 1) i))
+          ((fx= mode 2)
+            (if (and (not (is-ws c)) (not (is-alpha-at tstr i n)) (not (is-digit-at tstr i n))
+                     (not (and (fx= c 60)
+                               (or (match-lit tstr i n "<|startoftext|>")
+                                   (match-lit tstr i n "<|endoftext|>")))))
+              (scan-run tstr (step-cp tstr i n) n 2) i))
+          (t i)))))
+
+  (def- split-words-go ((tstr str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((c (byte tstr i)))
+        (cond
+          ((is-ws c) (split-words-go tstr (fx+ i 1) n acc))
+          ;; Atomic CLIP special tokens MUST match before default punctuation scan
+          ((and (fx= c 60) (match-lit tstr i n "<|startoftext|>"))
+            (split-words-go tstr (fx+ i 15) n (cons "<|startoftext|>" acc)))
+          ((and (fx= c 60) (match-lit tstr i n "<|endoftext|>"))
+            (split-words-go tstr (fx+ i 13) n (cons "<|endoftext|>" acc)))
+          ;; Contractions: 's 't 'm 'd 're 've 'll
+          ((and (fx= c 39) (fx< (fx+ i 1) n))
+            (let ((c1 (byte tstr (fx+ i 1))))
+              (cond
+                ((or (fx= c1 115) (fx= c1 116) (fx= c1 109) (fx= c1 100))
+                  (split-words-go tstr (fx+ i 2) n (cons (str-sub tstr i (fx+ i 2)) acc)))
+                ((and (fx< (fx+ i 2) n)
+                      (let ((c2 (byte tstr (fx+ i 2))))
+                        (or (and (fx= c1 114) (fx= c2 101))
+                            (and (fx= c1 118) (fx= c2 101))
+                            (and (fx= c1 108) (fx= c2 108)))))
+                  (split-words-go tstr (fx+ i 3) n (cons (str-sub tstr i (fx+ i 3)) acc)))
+                (t
+                  (let ((j (scan-run tstr (fx+ i 1) n 2)))
+                    (split-words-go tstr j n (cons (str-sub tstr i j) acc)))))))
+          ((is-alpha-at tstr i n)
+            (let ((j (scan-run tstr (step-cp tstr i n) n 1)))
+              (split-words-go tstr j n (cons (str-sub tstr i j) acc))))
+          ((is-digit-at tstr i n)
+            (let ((j (step-cp tstr i n)))
+              (split-words-go tstr j n (cons (str-sub tstr i j) acc))))
+          (t
+            (let ((j (scan-run tstr (step-cp tstr i n) n 2)))
+              (split-words-go tstr j n (cons (str-sub tstr i j) acc))))))))
+
+  ;; Convert word bytes -> list of BPE symbols with </w> appended to the last symbol
+  (def- word-to-syms-go ((w str) (i i64) (n i64) (b2u (pvec str)) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let* ((sym (pvec-ref b2u (byte w i)))
+             (sym2 (if (fx= (fx+ i 1) n) (cat sym "</w>") sym)))
+        (word-to-syms-go w (fx+ i 1) n b2u (cons sym2 acc)))))
+
+  ;; Find lowest-rank adjacent pair in syms
+  (def- best-pair-go ((syms (list str)) (ranks (map str i64)) (best-rank i64) (best-a str) (best-b str)) -> (pair i64 (pair str str))
+    (if (or (null syms) (null (cdr syms)))
+      (cons best-rank (cons best-a best-b))
+      (let* ((a (car syms))
+             (b (car (cdr syms)))
+             (key (cat a (cat "\0" b)))
+             (r (map-get-or ranks key 999999999)))
+        (if (fx< r best-rank)
+          (best-pair-go (cdr syms) ranks r a b)
+          (best-pair-go (cdr syms) ranks best-rank best-a best-b)))))
+
+  ;; Merge all occurrences of (a, b) into (cat a b)
+  (def- apply-merge-go ((syms (list str)) (a str) (b str) (ab str) (acc (list str))) -> (list str)
+    (cond
+      ((null syms) (reverse acc))
+      ((and (not (null (cdr syms))) (equal (car syms) a) (equal (car (cdr syms)) b))
+        (apply-merge-go (cdr (cdr syms)) a b ab (cons ab acc)))
+      (t
+        (apply-merge-go (cdr syms) a b ab (cons (car syms) acc)))))
+
+  (def- bpe-loop ((syms (list str)) (ranks (map str i64))) -> (list str)
+    (if (or (null syms) (null (cdr syms))) syms
+      (let* ((bp (best-pair-go syms ranks 999999999 "" ""))
+             (r (car bp)))
+        (if (fx>= r 999999999) syms
+          (let ((a (car (cdr bp))) (b (cdr (cdr bp))))
+            (bpe-loop (apply-merge-go syms a b (cat a b) nil) ranks))))))
+
+  (def- lookup-ids-rev-go ((syms (list str)) (vocab (map str i64)) (cnt i64) (acc (list i64))) -> (pair i64 (list i64))
+    (if (or (null syms) (fx>= cnt 75)) (cons cnt acc)
+      (lookup-ids-rev-go (cdr syms) vocab (fx+ cnt 1)
+                         (cons (map-get-or vocab (car syms) 0) acc))))
+
+  ;; Word encoder with early exit at 75 content tokens + atomic CLIP special tokens (<|startoftext|>, <|endoftext|>)
+  (def- encode-words-go ((ws (list str)) (tok ClipTokenizer) (b2u (pvec str)) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (or (null ws) (fx>= cnt 75)) (reverse acc)
+      (let ((w (car ws)))
+        (cond
+          ((equal w "<|startoftext|>")
+            (encode-words-go (cdr ws) tok b2u (fx+ cnt 1) (cons 49406 acc)))
+          ((equal w "<|endoftext|>")
+            (encode-words-go (cdr ws) tok b2u (fx+ cnt 1) (cons 49407 acc)))
+          (t
+            (let* ((syms (bpe-loop (word-to-syms-go w 0 (len w) b2u nil) (cliptokenizer-ranks tok)))
+                   (res (lookup-ids-rev-go syms (cliptokenizer-vocab tok) cnt acc)))
+              (encode-words-go (cdr ws) tok b2u (car res) (cdr res))))))))
+
+  ;; O(target) linear-time pad/truncate using tail-recursive cons + reverse
+  (def- pad-to-go ((xs (list i64)) (rem i64) (pad-id i64) (acc (list i64))) -> (list i64)
+    (if (fx<= rem 0) (reverse acc)
+      (if (null xs)
+        (pad-to-go nil (fx- rem 1) pad-id (cons pad-id acc))
+        (pad-to-go (cdr xs) (fx- rem 1) pad-id (cons (car xs) acc)))))
+
+  (def- pad-to ((xs (list i64)) (target i64) (pad-id i64)) -> (list i64)
+    (pad-to-go xs target pad-id nil))
+
+  ;; Encode prompt -> exact 77-element list of CLIP token IDs: [BOS, ..., EOS, EOS, ...]
+  ;; Matches HuggingFace CLIPTokenizer oracle order: NFC -> Replace(ws) -> Lowercase -> Split -> BPE
+  (def clip-encode ((tok ClipTokenizer) (prompt str)) -> (list i64)
+    (let* ((nfc (u/uni-nfc-str prompt))
+           (norm (norm-text-go nfc 0 (len nfc) t (strbuf-new (len nfc))))
+           (ws (split-words-go norm 0 (len norm) nil))
+           (b2u (byte-to-u-table))
+           (raw (encode-words-go ws tok b2u 0 nil))
+           (seq (cons 49406 (append raw (list 49407)))))
+      (pad-to seq 77 49407))))

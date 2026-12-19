@@ -1,0 +1,178 @@
+;;; ext/ml/diffusion/diff_slab.aln -- Pure-Alien phase-partitioned 256-byte aligned VRAM slab planner.
+;;; Mirrors bench/verify/diffusion/DiffusionProofs.lean and ext/ml/diffusion/ad_safetensors.cuh byte-for-byte.
+
+(module diff_slab
+  (export ad-phase-text ad-phase-xform ad-phase-vae ad-phase-all
+          ad-reg-count ad-slab-align
+          SlabRegion make-slabregion slabregion-id slabregion-phase slabregion-offset slabregion-size
+          SlabPlan make-slabplan slabplan-regions slabplan-total
+          align-up-256
+          plan-slab
+          format-slab-case)
+
+  (def ad-phase-text  () -> i64 1)
+  (def ad-phase-xform () -> i64 2)
+  (def ad-phase-vae   () -> i64 4)
+  (def ad-phase-all   () -> i64 7)
+  (def ad-reg-count   () -> i64 43)
+  (def ad-slab-align  () -> i64 256)
+
+  (struct SlabRegion
+    (id i64)
+    (phase i64)
+    (offset i64)
+    (size i64))
+
+  (struct SlabPlan
+    (regions (list SlabRegion))
+    (total i64))
+
+  (def align-up-256 ((n i64)) -> i64
+    (fx* (fx/ (fx+ n 255) 256) 256))
+
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  (struct BumpRes
+    (regs (list SlabRegion))
+    (cursor i64))
+
+  ;; Bump-allocate list of (id phase size) triples starting at cursor.
+  (def- bump-go ((cursor i64) (specs (list (list i64))) (acc (list SlabRegion))) -> BumpRes
+    (if (null specs)
+        (make-bumpres (reverse acc) cursor)
+        (let* ((sp (car specs))
+               (rid (car sp))
+               (pm (car (cdr sp)))
+               (sz (car (cdr (cdr sp))))
+               (off (align-up-256 cursor))
+               (asz (align-up-256 sz))
+               (reg (make-slabregion rid pm off sz)))
+          (bump-go (fx+ off asz) (cdr specs) (cons reg acc)))))
+
+  ;; Build canonical phase-partitioned VRAM slab plan matching DiffusionProofs.lean byte-for-byte.
+  ;; Parameters: is-flux has-te is-dpm B H W txt-len D NH HD
+  (def plan-slab ((is-flux bool) (has-te bool) (is-dpm bool)
+                  (b i64) (h i64) (w i64) (txt-len i64) (d i64) (nh i64) (hd i64)) -> SlabPlan
+    (let* ((h-lat (fx/ h 8))
+           (w-lat (fx/ w 8))
+           (s-vae (fx* h-lat w-lat))
+           (br-eff (min-i64 256 s-vae))
+           (c-lat (if is-flux 16 4))
+           (b-eff (if is-flux b (fx* 2 b)))
+           (s-img (fx* (fx/ h-lat 2) (fx/ w-lat 2)))
+           (s-txt (if is-flux txt-len 0))
+           (s-tot (fx+ s-img s-txt))
+           (ff-d (fx* 4 d))
+           (lat-elems (fx* (fx* b c-lat) (fx* h-lat w-lat)))
+           (persist
+             (list
+               (list 0  7 (fx* lat-elems 4))
+               (list 1  7 (fx* lat-elems 4))
+               (list 2  7 (fx* lat-elems 2))
+               (list 3  7 (if is-flux (fx* (fx* b s-txt) (fx* 4096 2)) 0))
+               (list 4  7 (if is-flux (fx* b (fx* 768 2)) 0))
+               (list 5  7 (if is-flux 0 (fx* b-eff 4)))
+               (list 6  7 (if is-flux (fx* s-tot (fx* 64 4)) 0))
+               (list 7  7 (if is-flux (fx* s-tot (fx* 64 4)) 0))
+               (list 8  7 (if is-flux 0 (fx* (fx* s-img d) 2)))
+               (list 9  7 15384)
+               (list 10 7 256)
+               (list 11 7 (fx* 32 (fx* 1024 1024)))
+               (list 12 7 (fx* 16 (fx* 1024 1024)))
+               (list 13 7 (fx* (fx* b h) (fx* w 3)))
+               (list 14 7 (if is-flux (fx* lat-elems 4) (fx* (fx* b-eff 8) (fx* (fx* h-lat w-lat) 4))))
+               (list 15 7 (if is-flux 0 (fx* lat-elems 4)))
+               (list 16 7 (if (and (not is-flux) is-dpm) (fx* lat-elems 4) 0))))
+           (s-te (max-i64 77 s-txt))
+           (text
+             (if (and is-flux has-te)
+                 (list
+                   (list 17 1 (fx* (fx* b (fx+ 77 s-txt)) 4))
+                   (list 18 1 (fx* (fx* b s-te) (fx* 4096 2)))
+                   (list 19 1 (fx* (fx* b s-te) (fx* (fx* 3 4096) 2)))
+                   (list 20 1 (fx* (fx* b s-te) (fx* 4096 2)))
+                   (list 21 1 (fx* (fx* b s-te) (fx* 10240 2)))
+                   (list 22 1 (fx* (fx* b s-te) (fx* 10240 2)))
+                   (list 23 1 (fx* 2 s-txt)))
+                 (list
+                   (list 17 1 0)
+                   (list 18 1 0)
+                   (list 19 1 0)
+                   (list 20 1 0)
+                   (list 21 1 0)
+                   (list 22 1 0)
+                   (list 23 1 0))))
+           (xform
+             (list
+               (list 24 2 (if is-flux (fx* (fx* b s-txt) (fx* d 2)) 0))
+               (list 25 2 (fx* (fx* b-eff s-img) (fx* d 2)))
+               (list 26 2 (fx* (fx* b-eff s-tot) (fx* d 2)))
+               (list 27 2 (fx* (fx* b-eff s-tot) (fx* d 2)))
+               (list 28 2 (if is-flux
+                              (fx* (fx* b-eff s-tot) (fx* (fx* 3 d) 2))
+                              (fx* (fx* b-eff s-img) (fx* (fx* 3 d) 2))))
+               (list 29 2 (fx* (fx* b-eff s-tot) (fx* (fx* nh hd) 2)))
+               (list 30 2 (fx* (fx* b-eff s-tot) (fx* (fx* nh hd) 2)))
+               (list 31 2 (fx* (fx* b-eff s-tot) (fx* (fx* nh hd) 2)))
+               (list 32 2 (if is-flux
+                              (fx* (fx* b-eff s-tot) (fx* (fx* 3 d) 2))
+                              (fx* (fx* b-eff s-img) (fx* d 2))))
+               (list 33 2 (fx* (fx* b-eff s-tot) (fx* ff-d 2)))
+               (list 34 2 (if is-flux
+                              (fx* b-eff (fx* 12 (fx* d 2)))
+                              (fx* b-eff (fx* 6 (fx* d 2)))))
+               (list 35 2 (fx* b-eff (fx* d 2)))))
+           (pong (max-i64 (fx* (fx* b (fx/ h 2)) (fx* (fx/ w 2) (fx* 512 2)))
+                          (fx* (fx* b h) (fx* w (fx* 128 2)))))
+           (vae-im2col-sz (max-i64 (fx* 48 (fx* 1024 1024)) (fx* s-vae (fx* 1536 2))))
+           (vae
+             (list
+               (list 36 4 (fx* (fx* b h) (fx* w (fx* 256 2))))
+               (list 37 4 pong)
+               (list 38 4 pong)
+               (list 39 4 vae-im2col-sz)
+               (list 40 4 (fx* (fx* br-eff s-vae) 6))
+               (list 41 4 (fx* 4 (fx* 1024 1024)))
+               (list 42 4 (fx* (fx* b h) (fx* w (fx* 3 2))))))
+           (p-res (bump-go 0 persist nil))
+           (base (align-up-256 (bumpres-cursor p-res)))
+           (t-res (bump-go base text nil))
+           (x-res (bump-go base xform nil))
+           (v-res (bump-go base vae nil))
+           (total (align-up-256 (max-i64 base (max-i64 (bumpres-cursor t-res) (max-i64 (bumpres-cursor x-res) (bumpres-cursor v-res))))))
+           (all-regs (append (bumpres-regs p-res) (append (bumpres-regs t-res) (append (bumpres-regs x-res) (bumpres-regs v-res))))))
+      (make-slabplan all-regs total)))
+
+  (def- format-reg-lines ((regs (list SlabRegion)) (acc (list str))) -> (list str)
+    (if (null regs)
+        (reverse acc)
+        (let ((r (car regs)))
+          (format-reg-lines (cdr regs)
+            (cons (cat (str (slabregion-id r)) ","
+                       (str (slabregion-phase r)) ","
+                       (str (slabregion-offset r)) ","
+                       (str (slabregion-size r)))
+                  acc)))))
+
+  (def- join-nl-go ((xs (list str)) (first bool) (sb strbuf)) -> str
+    (if (null xs)
+        (strbuf-to-str sb)
+        (let* ((sb1 (if first sb (strbuf-push-byte! sb 10)))
+               (sb2 (strbuf-push-str! sb1 (car xs))))
+          (join-nl-go (cdr xs) nil sb2))))
+
+  (def- join-nl ((xs (list str))) -> str
+    (join-nl-go xs t (strbuf-new 2048)))
+
+  (def format-slab-case ((name str) (is-flux bool) (has-te bool) (is-dpm bool)
+                         (b i64) (h i64) (w i64) (txt-len i64) (d i64) (nh i64) (hd i64)) -> str
+    (let* ((p (plan-slab is-flux has-te is-dpm b h w txt-len d nh hd))
+           (hdr (cat "CASE " name " total=" (str (slabplan-total p))))
+           (lines (cons hdr (format-reg-lines (slabplan-regions p) nil))))
+      (join-nl lines)))
+
+)

@@ -1,0 +1,282 @@
+;;; ext/ml/diffusion/diff_scheduler.aln -- Pure-Alien exact diffusers v0.43.0 diffusion schedulers.
+;;; Implements FLUX FlowMatchEulerDiscreteScheduler, DiT DDIMScheduler, and DiT DPMSolverMultistepScheduler (2M).
+
+(module diff_scheduler
+  (export ad-sched-flow-euler ad-sched-ddim ad-sched-dpm2m
+          ScheduleResult make-scheduleresult
+          scheduleresult-kind scheduleresult-num-steps scheduleresult-guidance-scalar
+          scheduleresult-sigmas scheduleresult-timesteps scheduleresult-step-order
+          scheduleresult-alpha-t scheduleresult-sigma-t scheduleresult-inv-alpha
+          scheduleresult-sigma-over-alpha scheduleresult-ddim-a-prev scheduleresult-ddim-b-prev
+          scheduleresult-dpm-sigma-ratio scheduleresult-dpm-alpha-expm1 scheduleresult-dpm-inv-r
+          scheduleresult-dpm-c0 scheduleresult-dpm-c1 scheduleresult-dpm-c2
+          f32-round bf16-round f32-bits-u32
+          f32-add f32-sub f32-mul f32-div f32-sqrt f32-log f32-exp
+          build-alpha-bar-table
+          build-flux-schedule
+          build-ddim-schedule
+          build-dpm2m-schedule)
+
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+
+  (def ad-sched-flow-euler () -> i64 0)
+  (def ad-sched-ddim       () -> i64 1)
+  (def ad-sched-dpm2m      () -> i64 2)
+
+  (struct ScheduleResult
+    (kind i64)
+    (num-steps i64)
+    (guidance-scalar f64)
+    (sigmas (pvec f64))
+    (timesteps (pvec f64))
+    (step-order (pvec i64))
+    (alpha-t (pvec f64))
+    (sigma-t (pvec f64))
+    (inv-alpha (pvec f64))
+    (sigma-over-alpha (pvec f64))
+    (ddim-a-prev (pvec f64))
+    (ddim-b-prev (pvec f64))
+    (dpm-sigma-ratio (pvec f64))
+    (dpm-alpha-expm1 (pvec f64))
+    (dpm-inv-r (pvec f64))
+    (dpm-c0 (pvec f64))
+    (dpm-c1 (pvec f64))
+    (dpm-c2 (pvec f64)))
+
+  ;; Exact IEEE-754 binary32 & bfloat16 round-to-nearest-even helpers (via ml.bin_codec)
+  (def f32-bits-u32 ((x f64)) -> i64
+    (bc/f32-to-bits x))
+
+  (def f32-round ((x f64)) -> f64
+    (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+  (def bf16-round ((x f64)) -> f64
+    ;; Round f64 -> exact f32 first, then round f32 -> exact bf16 (matches PyTorch float32 -> bfloat16)
+    (bc/bits-to-bf16 (bc/bf16-to-bits (f32-round x))))
+
+  (def f32-add ((a f64) (b f64)) -> f64 (f32-round (f64+ (f32-round a) (f32-round b))))
+  (def f32-sub ((a f64) (b f64)) -> f64 (f32-round (f64- (f32-round a) (f32-round b))))
+  (def f32-mul ((a f64) (b f64)) -> f64 (f32-round (f64* (f32-round a) (f32-round b))))
+  (def f32-div ((a f64) (b f64)) -> f64 (f32-round (f64/ (f32-round a) (f32-round b))))
+  (def f32-sqrt ((a f64)) -> f64        (f32-round (f64sqrt (f32-round a))))
+  (def f32-log ((a f64)) -> f64         (f32-round (mp/log (f32-round a))))
+  (def f32-exp ((a f64)) -> f64         (f32-round (mp/exp (f32-round a))))
+
+  (def- zeros-f64 ((n i64) (acc (pvec f64))) -> (pvec f64)
+    (if (fx<= n 0) acc (zeros-f64 (fx- n 1) (pvec-push acc 0.0))))
+
+  (def- const-i64 ((n i64) (v i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx<= n 0) acc (const-i64 (fx- n 1) v (pvec-push acc v))))
+
+  ;; ==========================================================================
+  ;; Pinned PyTorch 2.11 CPU linear beta + f64-accumulated cumprod -> FP32 alpha_bar
+  ;; Matches torch.linspace(0.0001f, 0.02f, 1000) & torch.cumprod(1 - beta, dim=0)
+  ;; (verified bit-for-bit: alpha_bar[50] == 0x3f784ebb, never 0x3f784eb8)
+  ;; ==========================================================================
+  (def- build-ab-go ((t i64) (n-train i64) (lo f64) (hi f64) (step f64)
+                     (acc-f64 f64) (out (pvec f64))) -> (pvec f64)
+    (if (fx>= t n-train)
+        out
+        (let* ((half (fx/ n-train 2))
+               (beta (if (fx< t half)
+                         (f32-add lo (f32-mul (f32-round (f64 t)) step))
+                         (f32-sub hi (f32-mul (f32-round (f64 (fx- (fx- n-train 1) t))) step))))
+               (alpha (f32-sub 1.0 beta))
+               (next-acc (f64* acc-f64 alpha))
+               (ab-f32 (f32-round next-acc)))
+          (build-ab-go (fx+ t 1) n-train lo hi step next-acc (pvec-push out ab-f32)))))
+
+  (def build-alpha-bar-table ((n-train i64)) -> (pvec f64)
+    (let* ((lo (f32-round 0.0001))
+           (hi (f32-round 0.02))
+           (step (f32-div (f32-sub hi lo) (f32-round (f64 (fx- n-train 1))))))
+      (build-ab-go 0 n-train lo hi step 1.0 (pvec-empty))))
+
+  (struct F64VecPair
+    (a (pvec f64))
+    (b (pvec f64)))
+
+  ;; ==========================================================================
+  ;; 1. FLUX FlowMatchEulerDiscreteScheduler (diffusers v0.43.0 exact rounding)
+  ;; ==========================================================================
+  (def- build-flux-sigmas-go ((i i64) (n i64) (use-dyn bool) (emu f64) (sh f64) (sh-m1 f64)
+                              (sig-acc (pvec f64)) (ts-acc (pvec f64))) -> F64VecPair
+    (if (fx>= i n)
+        (make-f64vecpair (pvec-push sig-acc 0.0) ts-acc)
+        (let* ((ti (f32-round (f64- 1.0 (f64/ (f64 i) (f64 n)))))
+               (sig (if (fx= i 0)
+                        1.0
+                        (if use-dyn
+                            (f32-div emu (f32-add emu (f32-sub (f32-div 1.0 ti) 1.0)))
+                            (f32-div (f32-mul sh ti) (f32-add 1.0 (f32-mul sh-m1 ti))))))
+               ;; Exact FluxPipeline + FluxTransformer2DModel.forward BF16 timestep chain:
+               ;; bf16(f32(bf16(f32(bf16(f32(sigma_i * 1000.0f))) / 1000.0f)) * 1000.0f)
+               (t0 (bf16-round (f32-mul sig 1000.0)))
+               (t1 (bf16-round (f32-div t0 1000.0)))
+               (ts (bf16-round (f32-mul t1 1000.0))))
+          (build-flux-sigmas-go (fx+ i 1) n use-dyn emu sh sh-m1
+                                (pvec-push sig-acc sig) (pvec-push ts-acc ts)))))
+
+  (def build-flux-schedule ((n i64) (h i64) (w i64) (use-dyn bool)
+                            (shift f64) (base-shift f64) (max-shift f64)
+                            (base-seq i64) (max-seq i64) (guidance-scale f64)) -> ScheduleResult
+    (let* ((s-img (fx* (fx/ h 16) (fx/ w 16)))
+           (m (f64/ (f64- max-shift base-shift) (f64 (fx- max-seq base-seq))))
+           (b (f64- base-shift (f64* m (f64 base-seq))))
+           (mu (f64+ (f64* (f64 s-img) m) b))
+           ;; Preserve FP64 scalar setup, round once at FP32 array-op boundary
+           (emu (f32-round (mp/exp mu)))
+           (sh (f32-round shift))
+           (sh-m1 (f32-round (f64- shift 1.0)))
+           (pair (build-flux-sigmas-go 0 n use-dyn emu sh sh-m1 (pvec-empty) (pvec-empty)))
+           (sigs (f64vecpair-a pair))
+           (ts (f64vecpair-b pair))
+           ;; Exact FluxTransformer2DModel.forward BF16 guidance scalar (3.5 -> 3504.0f)
+           (g-scalar (bf16-round (f32-mul (bf16-round guidance-scale) 1000.0)))
+           (z (zeros-f64 n (pvec-empty)))
+           (ords (const-i64 n 1 (pvec-empty))))
+      (make-scheduleresult 0 n g-scalar
+                           sigs ts ords z z z z z z z z z z z z)))
+
+  ;; ==========================================================================
+  ;; 2. DiT DDIMScheduler (leading spacing, set_alpha_to_one = true, eta = 0)
+  ;; ==========================================================================
+  (def- build-ddim-go ((i i64) (n i64) (step-ratio i64) (ab (pvec f64))
+                       (ts (pvec f64)) (at (pvec f64)) (st (pvec f64))
+                       (inva (pvec f64)) (soa (pvec f64))
+                       (ap (pvec f64)) (bp (pvec f64))) -> ScheduleResult
+    (if (fx>= i n)
+        (let ((z (zeros-f64 n (pvec-empty)))
+              (zsig (zeros-f64 (fx+ n 1) (pvec-empty)))
+              (ords (const-i64 n 1 (pvec-empty))))
+          (make-scheduleresult 1 n 0.0
+                               zsig ts ords at st inva soa ap bp z z z z z z))
+        (let* ((t-cur (fx* (fx- (fx- n 1) i) step-ratio))
+               (t-prev (fx- t-cur step-ratio))
+               (ab-cur (pvec-ref ab t-cur))
+               (ab-prev (if (fx>= t-prev 0) (pvec-ref ab t-prev) 1.0))
+               (a-cur (f32-sqrt ab-cur))
+               (s-cur (f32-sqrt (f32-sub 1.0 ab-cur)))
+               (ia (f32-div 1.0 a-cur))
+               (sa (f32-div s-cur a-cur))
+               (a-pr (f32-sqrt ab-prev))
+               (b-pr (f32-sqrt (f32-sub 1.0 ab-prev))))
+          (build-ddim-go (fx+ i 1) n step-ratio ab
+                         (pvec-push ts (f32-round (f64 t-cur)))
+                         (pvec-push at a-cur) (pvec-push st s-cur)
+                         (pvec-push inva ia) (pvec-push soa sa)
+                         (pvec-push ap a-pr) (pvec-push bp b-pr)))))
+
+  (def build-ddim-schedule ((n i64) (n-train i64)) -> ScheduleResult
+    (let* ((ab (build-alpha-bar-table n-train))
+           (step-ratio (fx/ n-train n)))
+      (build-ddim-go 0 n step-ratio ab
+                     (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty))))
+
+  ;; ==========================================================================
+  ;; 3. DiT DPMSolverMultistepScheduler (2M, dpmsolver++, final_sigmas_type=zero)
+  ;; ==========================================================================
+
+  ;; Exact IEEE-754 binary64 round-half-to-even for non-negative x,
+  ;; bit-for-bit identical to numpy np.rint(np.linspace(0, T - 1, N + 1)) used by diffusers.
+  ;; Proof boundary: DiffusionProofs.lean proves bounds on the exact-rational model (roundHalfToEven);
+  ;; production matches diffusers binary64 `k * ((T - 1) / N)` + runtime strict-decrease validation.
+  (def- round-half-to-even-f64 ((x f64)) -> i64
+    (let* ((lo (f64->int x))
+           (frac (f64- x (f64 lo))))
+      (cond
+        ((f64< frac 0.5) lo)
+        ((f64> frac 0.5) (fx+ lo 1))
+        ((fx= (fxmod lo 2) 0) lo)
+        (t (fx+ lo 1)))))
+
+  ;; Exact diffusers DPMSolverMultistepScheduler (final_sigmas_type="zero", timestep_spacing="linspace"):
+  ;;   np.linspace(0, T - 1, N + 1).round()[::-1][:-1]
+  ;;   i.e., step = (T - 1) / N in binary64, k = N - i (in 1..N): t_0 = T - 1, t_i = rint(k * step)
+  (def- build-dpm-ts-go ((i i64) (n i64) (n-train i64) (step f64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n)
+        acc
+        (let* ((k (fx- n i))
+               (t-idx (if (fx= i 0)
+                          (fx- n-train 1)
+                          (round-half-to-even-f64 (f64* (f64 k) step)))))
+          (build-dpm-ts-go (fx+ i 1) n n-train step (pvec-push acc t-idx)))))
+
+  ;; Compute alpha_t[0..N] and sigma_t[0..N] from raw sigma_raw[i] matching _sigma_to_alpha_sigma_t
+  (def- build-dpm-as-go ((i i64) (n i64) (t-ids (pvec i64)) (ab (pvec f64))
+                         (a-acc (pvec f64)) (s-acc (pvec f64))) -> F64VecPair
+    (if (fx> i n)
+        (make-f64vecpair a-acc s-acc)
+        (let* ((s-raw (if (fx= i n)
+                          0.0
+                          (let ((abi (pvec-ref ab (pvec-ref t-ids i))))
+                            (f32-sqrt (f32-div (f32-sub 1.0 abi) abi)))))
+               (a-i (f32-div 1.0 (f32-sqrt (f32-add (f32-mul s-raw s-raw) 1.0))))
+               (s-i (f32-mul s-raw a-i)))
+          (build-dpm-as-go (fx+ i 1) n t-ids ab (pvec-push a-acc a-i) (pvec-push s-acc s-i)))))
+
+  (def- build-dpm-steps-go ((i i64) (n i64) (t-ids (pvec i64))
+                            (a-all (pvec f64)) (s-all (pvec f64))
+                            (prev-h f64)
+                            (ts (pvec f64)) (ords (pvec i64))
+                            (at (pvec f64)) (st (pvec f64))
+                            (inva (pvec f64)) (soa (pvec f64))
+                            (sr (pvec f64)) (ae (pvec f64)) (ir (pvec f64))
+                            (c0 (pvec f64)) (c1 (pvec f64)) (c2 (pvec f64))) -> ScheduleResult
+    (if (fx>= i n)
+        (let ((z (zeros-f64 n (pvec-empty)))
+              (zsig (zeros-f64 (fx+ n 1) (pvec-empty))))
+          (make-scheduleresult 2 n 0.0
+                               zsig ts ords at st inva soa z z sr ae ir c0 c1 c2))
+        (let* ((a-i (pvec-ref a-all i))
+               (s-i (pvec-ref s-all i))
+               (ia (f32-div 1.0 a-i))
+               (sa (f32-div s-i a-i))
+               (ti-f (f32-round (f64 (pvec-ref t-ids i)))))
+          ;; Terminal-first branch precedence (N=1 safe; avoids log(0)!)
+          (if (fx= i (fx- n 1))
+              (build-dpm-steps-go (fx+ i 1) n t-ids a-all s-all 0.0
+                                  (pvec-push ts ti-f) (pvec-push ords 1)
+                                  (pvec-push at a-i) (pvec-push st s-i)
+                                  (pvec-push inva ia) (pvec-push soa sa)
+                                  (pvec-push sr 0.0) (pvec-push ae -1.0) (pvec-push ir 0.0)
+                                  (pvec-push c0 0.0) (pvec-push c1 1.0) (pvec-push c2 0.0))
+              (let* ((a-next (pvec-ref a-all (fx+ i 1)))
+                     (s-next (pvec-ref s-all (fx+ i 1)))
+                     (lam-i (f32-sub (f32-log a-i) (f32-log s-i)))
+                     (lam-next (f32-sub (f32-log a-next) (f32-log s-next)))
+                     (h-i (f32-sub lam-next lam-i))
+                     (ratio (f32-div s-next s-i))
+                     (expm1 (f32-sub (f32-exp (f32-sub 0.0 h-i)) 1.0))
+                     (a-expm1 (f32-mul a-next expm1))
+                     (is-ord2 (fx> i 0))
+                     (ord (if is-ord2 2 1))
+                     ;; Exact diffusers two-divide order: r0 = f32(h_prev / h); inv_r = f32(1 / r0)
+                     (r0 (if is-ord2 (f32-div prev-h h-i) 1.0))
+                     (inv-r-val (if is-ord2 (f32-div 1.0 r0) 0.0))
+                     ;; AD_STATE_FP32 coefficients
+                     (k-c0 ratio)
+                     (k-c1 (if is-ord2
+                               (f32-mul (f32-sub 0.0 a-expm1) (f32-add 1.0 (f32-mul 0.5 inv-r-val)))
+                               (f32-sub 0.0 a-expm1)))
+                     (k-c2 (if is-ord2
+                               (f32-mul a-expm1 (f32-mul 0.5 inv-r-val))
+                               0.0)))
+                (build-dpm-steps-go (fx+ i 1) n t-ids a-all s-all h-i
+                                    (pvec-push ts ti-f) (pvec-push ords ord)
+                                    (pvec-push at a-i) (pvec-push st s-i)
+                                    (pvec-push inva ia) (pvec-push soa sa)
+                                    (pvec-push sr ratio) (pvec-push ae a-expm1) (pvec-push ir inv-r-val)
+                                    (pvec-push c0 k-c0) (pvec-push c1 k-c1) (pvec-push c2 k-c2)))))))
+
+  (def build-dpm2m-schedule ((n i64) (n-train i64)) -> ScheduleResult
+    (let* ((ab (build-alpha-bar-table n-train))
+           (step (f64/ (f64 (fx- n-train 1)) (f64 n)))
+           (t-ids (build-dpm-ts-go 0 n n-train step (pvec-empty)))
+           (as-pair (build-dpm-as-go 0 n t-ids ab (pvec-empty) (pvec-empty))))
+      (build-dpm-steps-go 0 n t-ids (f64vecpair-a as-pair) (f64vecpair-b as-pair) 0.0
+                          (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)
+                          (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty))))
+
+)
