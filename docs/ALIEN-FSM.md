@@ -47,14 +47,14 @@ Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 
 CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-path heap allocations; full JSON log in [`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) comparing Pure-Alien AlienFSM against `xgrammar 0.2.9`, `llguidance 1.11.0` (`derivre 0.3.13`), `outlines-core 0.2.14`, and a hand-tuned `clang++ 23.1.3 -O3 -march=native` C++20 reference:
 
 - **Qwen-3 Scale (`V = 151,936`, 19.0 KiB bitmask):**
-  - `S1_simple_json` (`391.6 KiB` grammar): AlienFSM `0.221 us` native (`0.380 us` Python C-ext) vs `xgrammar` `1.342 us` (`3.5x - 6.1x` faster) and `llguidance` `1.623 us` (`4.3x - 7.3x` faster); compile `12.50 ms` vs `xgrammar` `15.44 ms`.
-  - `S2_tool_call_40` (40-field 8-tool union, `884.8 KiB` grammar): AlienFSM `0.260 us` native (`0.431 us` Python C-ext) vs `xgrammar` `2.183 us` (`5.1x - 8.4x` faster) and `llguidance` `2.523 us` (`5.9x - 9.7x` faster); compile `29.87 ms` vs `xgrammar` `35.31 ms`.
-  - `S3_recursive_json` (`$defs`/`$ref` recursion, `401.7 KiB` grammar): AlienFSM `0.270 us` native (`0.431 us` Python C-ext) vs `xgrammar` `1.352 us` and `llguidance` `1.702 us`.
-  - `S4_regex_uuid` (`4.8 KiB` grammar): AlienFSM `0.521 us` native (`0.710 us` Python C-ext) vs `xgrammar` `2.063 us` and `llguidance` `2.644 us`.
-  - `S5_sql_cfg` (Pushdown SQL EBNF, `210.9 KiB` grammar): AlienFSM `0.330 us` native (`0.491 us` Python C-ext) vs `xgrammar` `3.115 us` (`6.3x - 9.4x` faster) and `llguidance` `61.693 us` (`125x - 187x` faster); compile `8.32 ms` vs `xgrammar` `14.42 ms`.
-  - Speculative draft-tree verification (`emit_masks = 0`): `4.16 - 5.97 us` (64 nodes) and `6.27 - 7.89 us` (128 nodes).
+  - `S1_simple_json` (`391.6 KiB` grammar): AlienFSM `0.200 us` native (`0.280 us` Python C-ext) matching C++20 `0.200 us` (`1.00x`), vs `xgrammar` `1.402 us` (`5.0x - 7.0x` faster) and `llguidance` `1.723 us` (`6.2x - 8.6x` faster); compile `9.41 ms` vs `xgrammar` `13.82 ms`.
+  - `S2_tool_call_40` (40-field 8-tool union, `884.8 KiB` grammar): AlienFSM `0.201 us` native (`0.280 us` Python C-ext) vs C++20 `0.200 us`, `xgrammar` `1.342 us` (`4.8x - 6.7x` faster), and `llguidance` `1.733 us` (`6.2x - 8.6x` faster); compile `27.38 ms` vs `xgrammar` `22.72 ms`.
+  - `S3_recursive_json` (`$defs`/`$ref` recursion, `401.7 KiB` grammar): AlienFSM `0.151 us` native (`0.270 us` Python C-ext), **1.30x** faster than C++20 `0.196 us`, vs `xgrammar` `1.372 us` (`5.1x - 9.1x` faster) and `llguidance` `1.722 us` (`6.4x - 11.4x` faster).
+  - `S4_regex_uuid` (`4.8 KiB` grammar): AlienFSM `0.170 us` native (`0.251 us` Python C-ext), **1.24x** faster than C++20 `0.210 us`, vs `xgrammar` `1.312 us` (`5.2x - 7.7x` faster) and `llguidance` `1.742 us` (`6.9x - 10.2x` faster).
+  - `S5_sql_cfg` (Pushdown SQL EBNF, `210.2 KiB` grammar): AlienFSM `0.220 us` native (`0.320 us` Python C-ext; vs C++20 `0.210 us`, `+4.8%` Active WIP), vs `xgrammar` `2.894 us` (`9.0x - 13.2x` faster) and `llguidance` `54.232 us` (`169x - 247x` faster); compile `4.91 ms` vs `xgrammar` `11.78 ms`.
+  - Speculative draft-tree verification (`emit_masks = 0` legality-only): `0.78 - 1.85 us` (64 nodes) and `1.15 - 2.37 us` (128 nodes), or `7.69 - 11.96 us` (64 nodes with full masks; vs C++20 `0.62 - 1.12` / `0.78 - 1.30` / `6.25 - 7.45 us`, Active WIP).
 - **Llama-3 Scale (`V = 128,256`, 16.0 KiB bitmask):**
-  - Native fill p50 across `S1..S5`: `0.220 - 0.351 us` (`0.320 - 0.571 us` Python C-ext) vs `xgrammar` `1.222 - 2.664 us` and `llguidance` `1.543 - 50.175 us`.
+  - Native fill p50 across `S1..S5`: `0.171 - 0.181 us` (`0.240 - 0.361 us` Python C-ext) vs C++20 `0.171 - 0.180 us` (`S4` `#1` `1.05x`, `S2`/`S5` tie `1.00x`, `S1` `0.994x`, `S3` `0.180` vs `0.171 us` Active WIP), `xgrammar` `1.252 - 2.604 us`, and `llguidance` `1.663 - 46.460 us` (`V = 32,000` `0.105 - 0.126` vs C++20 `0.070 - 0.084 us` remains Active WIP).
 - **Live NVIDIA A100 80GB (`SM 8.0`, 50% mask density, warm L2):**
   - `V = 128,256` (`B = 1`, `fp16`): `1.74 us` CUDA Graph (`2.92 us` stream).
   - `V = 151,936` (`B = 1`, `fp16`/`bf16`): `1.80 us` CUDA Graph (`2.93 us` `bf16` stream).
