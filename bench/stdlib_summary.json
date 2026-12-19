@@ -37,16 +37,16 @@
       "workloads_faster": 474
     },
     "node": {
-      "suite_geomean": 5.413,
-      "suite_median": 5.027,
+      "suite_geomean": 5.436,
+      "suite_median": 5.049,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 5.584,
+      "workload_geomean": 5.634,
       "workload_median": 4.76,
       "workload_p25": 2.799,
       "workload_p75": 10.106,
       "workloads": 460,
-      "workloads_faster": 457
+      "workloads_faster": 460
     },
     "python": {
       "suite_geomean": 25.657,
@@ -1338,7 +1338,7 @@
       "workloads": 4
     },
     "wasm": {
-      "node": 2.962,
+      "node": 5.352,
       "workloads": 7
     },
     "wavelet": {
