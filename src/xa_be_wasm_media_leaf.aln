@@ -1351,14 +1351,14 @@
               acc)
         (or chg (not (null nis)) thit)))))
 
-;; Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
-(def xa-be-wasm-diet-diamonds-fns (fns acc)
+;; Apply compact Wasm32 fast/slow diamond outlining across `fns`, skipping hot `-O2` functions when `o2-p` is set.
+(def xa-be-wasm-diet-diamonds-fns (fns o2-p acc)
   (if (null fns)
     (reverse acc)
-    (let* ((fn (car fns)) (blks0 (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks0))
-           (wc-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")))
-      (xa-be-wasm-diet-diamonds-fns (cdr fns)
-        (cons (if (fx<= nb 0) fn
+    (let* ((fn (car fns)) (at (xa-air-fn-attrs fn)) (blks0 (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks0))
+           (wc-p (xa-air-v-has-attr-p at "wasm-compact")) (cmp-p (or (not o2-p) wc-p (xa-air-v-has-attr-p at "opt-size"))))
+      (xa-be-wasm-diet-diamonds-fns (cdr fns) o2-p
+        (cons (if (or (not cmp-p) (fx<= nb 0)) fn
                 (let* ((dm0 (if (or wc-p (fx> nb 1))
                               (xa-be-wasm-dm-scan-blks blks0 0 nb (map) (map) (map) (map) (map) (map) (map))
                               nil))
