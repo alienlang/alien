@@ -112,6 +112,30 @@
                          (f64* 1048576.0 tot-s))))
       m0)))
 
+;; Compute batched p50/p95/p99 (per-op us), ops/s, ok_iters, and MiB/s over batches * inner ops.
+(def- stats-map-batched ((samples (list i64)) (total-ns i64) (batches i64) (inner i64)
+                          (bytes-per-op i64)) -> (map str any)
+  (let* ((sorted (sort-i64 samples))
+         (p50-ns (nth-clamped sorted (fx/ (fx* batches 50) 100)))
+         (p95-ns (nth-clamped sorted (fx/ (fx* batches 95) 100)))
+         (p99-ns (nth-clamped sorted (fx/ (fx* batches 99) 100)))
+         (iters (fx* batches inner))
+         (div-us (f64* 1000.0 (f64 inner)))
+         (tot-s (let ((s0 (f64/ (f64 total-ns) 1000000000.0)))
+                  (if (f64> s0 0.0000001) s0 0.0000001)))
+         (ops (f64/ (f64 iters) tot-s))
+         (m0 (put (put (put (put (put (put (map) "iters" iters)
+                                      "ok_iters" iters)
+                                 "p50_us" (round3 (f64/ (f64 p50-ns) div-us)))
+                            "p95_us" (round3 (f64/ (f64 p95-ns) div-us)))
+                       "p99_us" (round3 (f64/ (f64 p99-ns) div-us)))
+                  "ops_per_sec" (round3 ops))))
+    (if (fx> bytes-per-op 0)
+      (put m0 "mib_per_sec"
+           (round3 (f64/ (f64* (f64 iters) (f64 bytes-per-op))
+                         (f64* 1048576.0 tot-s))))
+      m0)))
+
 ;; Attach p50_ms, p95_ms, and p99_ms to a stats map for uniform Suite 3 handshake units.
 (def- with-ms-fields ((m (map str any))) -> (map str any)
   (let ((p50 (get-or m "p50_us" 0.0))
@@ -312,35 +336,39 @@
 (def- s1b-ring-warm ((st !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec) (plen i64) (rem i64)) -> !i64-vec
   (if (fx<= rem 0)
     st
-    (let* ((k56 (i64-vec-ref req 0)) (ms (i64-vec-ref req 1))
-           ((st1 !i64-vec) (lb/loopback-ring-step-fast! st k56 plen ms))
+    (let* (((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
            ((dst1 !u8-vec) (u8-vec-copy dst 0 src 0 plen)))
       (s1b-ring-warm st1 req src dst1 plen (fx- rem 1)))))
 
-;; Measured loop for Suite 1b zero-alloc provenance loopback ring (6-register ABI, runtime req vec matching C11/Rust).
-;; Poisons dst[0] before each copy and verifies dst[0], dst[plen-1], final 100% payload, and delivered_bytes.
+;; Measured self-recursive loop for Suite 1b zero-alloc provenance loopback ring (2,000 batches x 10 = 20,000 ops).
+;; Single self-recursive 6-register-ABI loop (state = (bidx << 4) | rem, batch t0 stashed in samps[bidx]) matching C11/Rust.
 (def- s1b-ring-meas ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
-                     (idx i64)) -> !i64-vec !io
-  (let ((plen (len src)))
-    (if (fx>= idx 2000)
-      (if (or (not (fx= (i64-vec-ref st 6) (fx* 3000 plen)))
-              (not (u8-vec-eq-range dst 0 src 0 plen)))
-        (error "s1b delivered_bytes or payload verification mismatch")
-        samps)
-      (let* ((s0 (u8-vec-ref src 0))
+                     (state i64)) -> !i64-vec !io
+  (let ((rem (fxand state 15)))
+    (if (fx> rem 0)
+      (let* ((plen (len src))
+             (s0 (u8-vec-ref src 0))
+             ((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
              ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor s0 255)))
-             (t0 (sys-time-ns))
-             (k56 (i64-vec-ref req 0)) (ms (i64-vec-ref req 1))
-             ((st1 !i64-vec) (lb/loopback-ring-step-fast! st k56 plen ms))
              ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
-             (dt (fx- (sys-time-ns) t0))
              (last (fx- plen 1)))
-        (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 0) s0)
-                            (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))) 0))
+        (if (or (not (fx= (u8-vec-ref dst1 0) s0))
+                (not (fx= (u8-vec-ref dst1 last) (u8-vec-ref src last))))
           (error "s1b payload copy verification failed")
-          (s1b-ring-meas st1 (i64-vec-set samps idx dt) req src dst1 (fx+ idx 1)))))))
+          (s1b-ring-meas st1 samps req src dst1 (fx- state 1))))
+      (let* ((bidx (fxshr state 4))
+             (dt (fx- (sys-time-ns) (i64-vec-ref samps bidx)))
+             ((s1 !i64-vec) (i64-vec-set samps bidx dt))
+             (nb (fx+ bidx 1)))
+        (if (fx>= nb 2000)
+          (let ((plen (len src)))
+            (if (or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
+                    (not (u8-vec-eq-range dst 0 src 0 plen)))
+              (error "s1b delivered_bytes or payload verification mismatch")
+              s1))
+          (s1b-ring-meas st (i64-vec-set s1 nb (sys-time-ns)) req src dst (fxor (fxshl nb 4) 10)))))))
 
-;; Benchmark Suite 1b for a given payload length (1,000 warmup + 2,000 measured, matching C11/Rust 1-to-1).
+;; Benchmark Suite 1b for a given payload length (1,000 warmup + 20,000 measured = 2,000 x 10, matching C11/Rust 1-to-1).
 (def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
   (let* ((pay (mk-payload plen))
          (src-v (u8-vec-copy-str (u8-vec-make plen 0) 0 pay))
@@ -353,13 +381,13 @@
          (br (ds/dualstackstate-broker d1))
          (k56 (fxor 10 (fxor (fxshl 9 12) (fxor (fxshl 10 24) (fxor (fxshl 11 32) (fxor (fxshl 1 40) (fxshl 1 48)))))))
          (req (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 k56) 1 10000))
+         ((sv0 !i64-vec) (i64-vec-make 2000 0))
          ((st1 !i64-vec) (s1b-ring-warm (lb/loopback-ring-init br q 10 9 0 0) req src-v (u8-vec-make 1600 0) plen 1000))
          ((dst0 !u8-vec) (u8-vec-make 1600 0))
-         ((sv0 !i64-vec) (i64-vec-make 2000 0))
          (t0 (sys-time-ns))
-         ((sv !i64-vec) (s1b-ring-meas st1 sv0 req src-v dst0 0))
+         ((sv !i64-vec) (s1b-ring-meas st1 (i64-vec-set sv0 0 (sys-time-ns)) req src-v dst0 10))
          (tot (fx- (sys-time-ns) t0)))
-    (stats-map (i64v->list sv 1999 nil) tot 2000 plen)))
+    (stats-map-batched (i64v->list sv 1999 nil) tot 2000 10 plen)))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 2: Pure HTTP/1.1, HTTP/2 & HTTP/3/QPACK Codecs

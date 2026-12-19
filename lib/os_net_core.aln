@@ -13,7 +13,7 @@
     net-quarantined-p net-source-live-p net-source-invalidation-reason net-burn-oneshot
     net-ledger-conn-room net-ledger-charge net-ledger-refund
     ;; Record attachment & idempotent retirement (Sections 4.1, 4.6, K7)
-    net-attach-conn net-attach-resolve net-attach-resolve-bump net-conn-retire net-resolve-retire net-op-retire
+    net-attach-conn net-attach-resolve net-attach-resolve-bump net-attach-resolve-s1 net-conn-retire net-resolve-retire net-op-retire
     ;; Network quarantine & admin (Sections 4.7, 4.9, K8)
     net-quarantine-latch net-quarantine-finalize net-quarantine-latch-cross
     net-admin-kill net-admin-reset
@@ -352,46 +352,24 @@
                           (fx+ (cs/netbrokerstate-total-conns st2) 1)
                           (cs/netbrokerstate-total-resolves st2))))
               (res/Ok st3))))))))
-  ;; Attach a ResolveRecord while bumping next-rec-id and next-gen in ONE NetBrokerStateRec copy (K7).
+  ;; Attach a pre-validated S1 ResolveRecord using resolved slot & dom-key (returns nil on limit/state error).
+  (def net-attach-resolve-s1 ((st cs/NetBrokerState) (r cs/ResolveRecord) (s cs/NetCapRecord) (dk str)
+                              (next-rid i64) (next-g i64)) -> (? cs/NetBrokerState)
+    (cs/net-broker-attach-res-s1 st r s dk next-rid next-g))
+  ;; Attach a ResolveRecord while bumping next-rec-id and next-gen in ONE NetBrokerState copy (K7).
   (def net-attach-resolve-bump ((st cs/NetBrokerState) (r cs/ResolveRecord) (next-rid i64) (next-g i64)) -> (res/Result cs/NetBrokerState str)
     (let* ((rid (cs/resolverecord-res-id r)) (sid (cs/resolverecord-slot-id r))
-           (odom (cs/resolverecord-owner-dom r)) (ogen (cs/resolverecord-owner-gen r))
-           (dk (cs/net-dom-gen-key odom ogen)) (dmap (cs/netbrokerstate-dom-counters st))
-           (dc0 (get-or dmap dk nil)) (dc (if (null dc0) (cs/net-dom-counters-zero) dc0))
-           (s (get-or (cs/netbrokerstate-slots st) sid nil)))
-      (cond
-        ((or (not (acc/os-net-valid-id-p rid)) (fx> rid (cs/NET-MAX-ID)))
-         (res/Err "ERR_LIMIT: invalid or exhausted resolve identity"))
-        ((or (fx>= (cs/netbrokerstate-total-resolves st) (cs/NET-MAX-RESOLVES-TOTAL))
-             (fx>= (cs/netdomcounters-live-resolves dc) (cs/NET-MAX-RESOLVES-PER-DOM)))
-         (res/Err "ERR_LIMIT: resolve record limit reached"))
-        ((or (null s) (and (fx> (len (cs/netbrokerstate-resolves st)) 0)
-                           (has (cs/netbrokerstate-resolves st) rid)))
-         (res/Err "ERR_STATE: slot missing or duplicate res_id"))
-        (t
-         (let* ((s2 (cs/net-slot-with-refs s (fx+ (cs/netcaprecord-refs s) 1)))
-                (dc2 (cs/make-netdomcounters
-                       (cs/netdomcounters-occupied-slots dc) (cs/netdomcounters-live-ops dc)
-                       (cs/netdomcounters-live-handles dc) (fx+ (cs/netdomcounters-live-resolves dc) 1)
-                       (cs/netdomcounters-staging-bytes dc) (cs/netdomcounters-head-credit-bytes dc)
-                       (cs/netdomcounters-buf-credit-bytes dc)))
-                (st1 (cs/make-netbrokerstaterec
-                       (cs/netbrokerstate-boot-id st) (cs/netbrokerstate-net-epoch st)
-                       (cs/netbrokerstate-now-ms st) (cs/netbrokerstate-policy st)
-                       (cs/netbrokerstate-quar-state st) (cs/netbrokerstate-quar-reason st)
-                       (cs/netbrokerstate-fs-quar-latched st) (cs/netbrokerstate-next-slot-id st)
-                       next-rid (cs/netbrokerstate-next-handle-id st) next-g
-                       (cs/netbrokerstate-principals st)
-                       (put (cs/netbrokerstate-slots st) sid s2) (cs/netbrokerstate-ops st)
-                       (cs/netbrokerstate-handles st) (cs/netbrokerstate-conns st)
-                       (put (cs/netbrokerstate-resolves st) rid r) (cs/netbrokerstate-staged st)
-                       (cs/netbrokerstate-ifcs st) (put dmap dk dc2)
-                       (cs/netbrokerstate-total-slots st) (cs/netbrokerstate-total-ops st)
-                       (cs/netbrokerstate-total-conns st) (fx+ (cs/netbrokerstate-total-resolves st) 1)
-                       (cs/netbrokerstate-allow-loopback st) (cs/netbrokerstate-t1-mode st)
-                       (cs/netbrokerstate-k18-interlock st) (cs/netbrokerstate-quar-token st)
-                       (cs/netbrokerstate-v2-ext st) (cs/netbrokerstaterec-v3-ext st))))
-           (res/Ok st1))))))
+           (dk (cs/net-dom-gen-key (cs/resolverecord-owner-dom r) (cs/resolverecord-owner-gen r)))
+           (s (get (cs/netbrokerstate-slots st) sid))
+           (st1 (if (null s) nil (net-attach-resolve-s1 st r s dk next-rid next-g))))
+      (if (not (null st1)) (res/Ok st1)
+        (let* ((dc0 (get (cs/netbrokerstate-dom-counters st) dk))
+               (dc (if (null dc0) (cs/net-dom-counters-zero) dc0)))
+          (cond
+            ((or (not (acc/os-net-valid-id-p rid)) (fx> rid (cs/NET-MAX-ID))) (res/Err "ERR_LIMIT: invalid or exhausted resolve identity"))
+            ((or (fx>= (cs/netbrokerstate-total-resolves st) (cs/NET-MAX-RESOLVES-TOTAL))
+                 (fx>= (cs/netdomcounters-live-resolves dc) (cs/NET-MAX-RESOLVES-PER-DOM))) (res/Err "ERR_LIMIT: resolve record limit reached"))
+            (t (res/Err "ERR_STATE: slot missing or duplicate res_id")))))))
   ;; Attach a ResolveRecord to its OpRecord and source slot (increments slot.refs & resolve counts, K7).
   (def net-attach-resolve ((st cs/NetBrokerState) (r cs/ResolveRecord)) -> (res/Result cs/NetBrokerState str)
     (net-attach-resolve-bump st r (cs/netbrokerstate-next-rec-id st) (cs/netbrokerstate-next-gen st)))
@@ -905,7 +883,7 @@
   (def- net-s0-stage-checked ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)
                               (method str) (headers (list (pair str str))) (body str) (redirect-limit i64)
                               (t1-tls-pre bool)) -> (res/Result cs/NetStagedReq str)
-    (let ((slot (get-or (cs/netbrokerstate-slots st) slot-id nil)))
+    (let ((slot (get (cs/netbrokerstate-slots st) slot-id)))
       (if (or (null slot) (not (cs/net-slot-usable-for-s0-p st caller slot)))
         (res/Err "ERR_RIGHTS")
         (let ((s-ep (cs/netcaprecord-slot-epoch slot)) (max-req (cs/netcaprecord-max-req-bytes slot))
@@ -914,20 +892,19 @@
           (match (url/os-net-url-parse raw-url)
             ((res/Err e) (res/Err (cs/net-url-err-code e)))
             ((res/Ok pu)
-             (let ((sbit (url/parsedurl-scheme-bit pu))
+             (let ((sbit (url/parsedurl-scheme-bit pu)) (blen (len body))
                    (hdr-err (if (null headers) "" (cs/net-http-caller-headers-check headers))))
                (cond
-                 ((and t1-tls-pre (fx> (cs/net-t1-tls-head-len-pu method pu headers (len body)) (cs/T1-TLS-MAX-REQ-HEAD-BYTES))) (res/Err "ERR_SIZE"))
+                 ((and t1-tls-pre (fx> (cs/net-t1-tls-head-len-pu method pu headers blen) (cs/T1-TLS-MAX-REQ-HEAD-BYTES))) (res/Err "ERR_SIZE"))
                  ((or (fx= sbit 2) (fx= sbit 4)) (res/Err "ERR_NOSYS"))
                  ((not (or (fx= sbit 1) (fx= sbit 8))) (res/Err "ERR_ARG"))
-                 ((and (not (url/parsedurl-host-ip pu)) (url/os-net-special-use-name-p (url/parsedurl-host pu))) (res/Err "ERR_RIGHTS"))
                  ((or (fx< redirect-limit 0) (fx> redirect-limit max-redir)) (res/Err "ERR_ARG"))
                  ((not (or (equal method "GET") (cs/net-http-method-allowed-p method))) (res/Err "ERR_ARG"))
                  ((not (equal hdr-err "")) (res/Err hdr-err))
-                 ((fx> (len body) max-req) (res/Err "ERR_QUOTA"))
+                 ((fx> blen max-req) (res/Err "ERR_QUOTA"))
                  (t
-                  (let* ((head-str (cs/net-build-staged-head method pu headers (len body)))
-                         (hlen (len head-str)) (blen (len body))
+                  (let* ((head-str (cs/net-build-staged-head method pu headers blen))
+                         (hlen (len head-str))
                          (charge (if (fx> redirect-limit 0) (fx+ (fx* 2 blen) (fx* 2 hlen)) (fx+ blen hlen))))
                     (cond
                       ((fx> hlen (cs/NET-MAX-TX-FRAMING-BYTES)) (res/Err "ERR_SIZE"))
@@ -941,17 +918,7 @@
   (def net-s0-stage-and-admit-v2 ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)
                                   (method str) (headers (list (pair str str))) (body str)
                                   (redirect-limit i64) (receipt-full bool)) -> cs/NetCallResult
-    (let ((is-t1 (cs/net-broker-is-t1-tls-p st)))
-      (cond
-        ((not (cs/net-principal-live-p st caller)) (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st))))
-        ((net-quarantined-p st) (cs/net-call-res st (cs/net-outcome-clean "ERR_STATE" t)))
-        ((and is-t1 (fx> redirect-limit 0)) (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" nil)))
-        ((and is-t1 (fx> (len body) (cs/T1-TLS-MAX-REQ-BODY-BYTES))) (cs/net-call-res st (cs/net-outcome-clean "ERR_SIZE" nil)))
-        (t (match (net-s0-stage-checked st caller slot-id raw-url method headers body redirect-limit is-t1)
-             ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec nil)))
-             ((res/Ok stg)
-              (if receipt-full (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" nil))
-                (net-s0-admit-http-checked st caller stg))))))))
+    (cs/net-broker-s0-http-admit st caller slot-id raw-url method headers body redirect-limit nil receipt-full))
   ;; Step 1 of S0 for net-request: ownership-first slot lookup, URL/special-use/method/header/body
   ;; validation, and speculative staging bound to caller principal (confers no authority, Section 4.3).
   (def net-s0-stage-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str) (method str)
@@ -1042,41 +1009,7 @@
          (fx< (cs/netbrokerstate-total-ops st) (cs/NET-MAX-OPS-TOTAL))))
   ;; Internal non-stream S0 commit after liveness, non-quarantine, principal binding, and OP-KIND-REQUEST checks.
   (def- net-s0-admit-http-checked ((st cs/NetBrokerState) (caller cs/NetCaller) (staged cs/NetStagedReq)) -> cs/NetCallResult
-    (let* ((dom-id (cs/netcaller-dom-id caller)) (cgen (cs/netcaller-domain-gen caller))
-           (dk (cs/net-dom-gen-key dom-id cgen)) (dmap (cs/netbrokerstate-dom-counters st))
-           (dc0 (get-or dmap dk nil)) (dc (if (null dc0) (cs/net-dom-counters-zero) dc0))
-           (new-stg (fx+ (cs/netdomcounters-staging-bytes dc) (cs/netstagedreq-staging-bytes staged)))
-           (new-hd (fx+ (cs/netdomcounters-head-credit-bytes dc) (cs/netstagedreq-head-credit staged)))
-           (oid (cs/netbrokerstate-next-rec-id st)) (hid (cs/netbrokerstate-next-handle-id st))
-           (cur-gen (cs/netbrokerstate-next-gen st)))
-      (if (not (s0-admit-limits-ok-p st dc new-stg new-hd oid hid cur-gen))
-        (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" nil))
-        (let* ((gen (fx+ cur-gen 1)) (kind (cs/netstagedreq-kind staged))
-               (is-udp (fx= (url/parsedurl-scheme-bit (cs/netstagedreq-url staged)) 32))
-               (emp (cs/net-empty-outcome))
-               (op (cs/make-oprecord oid gen (cs/netbrokerstate-boot-id st) dom-id cgen kind
-                     (cs/netstagedreq-slot-id staged) (cs/netstagedreq-slot-epoch staged) 0 0 -1 0
-                     nil (cs/netstagedreq-head-credit staged) 0 (cs/netstagedreq-staging-bytes staged)
-                     (cs/DEP-NONE) 0 0 0 "" "" 0 0 63 0 0 63 emp emp nil nil nil))
-               (he (cs/make-nethandleentry hid gen oid gen (cs/netbrokerstate-boot-id st) dom-id cgen
-                     kind nil nil nil nil nil 0 nil is-udp 0 0 0 0 "" nil))
-               (dc2 (cs/make-netdomcounters (cs/netdomcounters-occupied-slots dc)
-                      (fx+ (cs/netdomcounters-live-ops dc) 1) (fx+ (cs/netdomcounters-live-handles dc) 1)
-                      (cs/netdomcounters-live-resolves dc) new-stg new-hd (cs/netdomcounters-buf-credit-bytes dc)))
-               (st2 (cs/make-netbrokerstaterec
-                      (cs/netbrokerstate-boot-id st) (cs/netbrokerstate-net-epoch st) (cs/netbrokerstate-now-ms st)
-                      (cs/netbrokerstate-policy st) (cs/netbrokerstate-quar-state st) (cs/netbrokerstate-quar-reason st)
-                      (cs/netbrokerstate-fs-quar-latched st) (cs/netbrokerstate-next-slot-id st) (fx+ oid 1) (fx+ hid 1)
-                      gen (cs/netbrokerstate-principals st) (cs/netbrokerstate-slots st)
-                      (put (cs/netbrokerstate-ops st) oid op) (put (cs/netbrokerstate-handles st) hid he)
-                      (cs/netbrokerstate-conns st) (cs/netbrokerstate-resolves st)
-                      (put (cs/netbrokerstate-staged st) oid staged) (cs/netbrokerstate-ifcs st) (put dmap dk dc2)
-                      (cs/netbrokerstate-total-slots st) (fx+ (cs/netbrokerstate-total-ops st) 1)
-                      (cs/netbrokerstate-total-conns st) (cs/netbrokerstate-total-resolves st)
-                      (cs/netbrokerstate-allow-loopback st) (cs/netbrokerstate-t1-mode st)
-                      (cs/netbrokerstate-k18-interlock st) (cs/netbrokerstate-quar-token st)
-                      (cs/netbrokerstate-v2-ext st) (cs/netbrokerstaterec-v3-ext st))))
-          (cs/net-call-res st2 (cs/net-outcome-pending "" hid gen nil))))))
+    (cs/net-broker-commit-s0 st caller staged))
   ;; Internal fast S0 commit supporting both HTTP requests and T1 UDP streams (used by net-open / net-s0-admit-request).
   (def- net-s0-admit-checked ((st cs/NetBrokerState) (caller cs/NetCaller) (staged cs/NetStagedReq)) -> cs/NetCallResult
     (if (and (cs/netbrokerstate-t1-mode st) (fx= (cs/netstagedreq-kind staged) (cs/OP-KIND-STREAM))
@@ -1108,17 +1041,7 @@
   (def net-request ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                     (raw-url str) (method str) (headers (list (pair str str)))
                     (body str) (redirect-limit i64)) -> cs/NetCallResult
-    (cond
-      ((not (cs/net-principal-live-p st caller))
-       (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st))))
-      ((cs/net-broker-is-t1-tls-p st)
-       (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" (net-quarantined-p st))))
-      ((net-quarantined-p st)
-       (cs/net-call-res st (cs/net-outcome-clean "ERR_STATE" t)))
-      (t
-       (match (net-s0-stage-checked st caller slot-id raw-url method headers body redirect-limit nil)
-         ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec nil)))
-         ((res/Ok stg) (net-s0-admit-http-checked st caller stg))))))
+    (cs/net-broker-s0-http-admit st caller slot-id raw-url method headers body redirect-limit t nil))
   ;; Step 1 of S0 for net-open (tcp or udp stream, no head credit, Sections 4.3, 4.9).
   (def net-s0-stage-open ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
                           (raw-url str)) -> cs/NetStageResult

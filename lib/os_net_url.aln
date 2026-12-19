@@ -685,7 +685,7 @@
                             (not (os-net-special-use-name-p suf)))
                      4 0)))
                 (t 0)))
-             ((and (fx>= c0 97) (fx<= c0 122) (fx= (fast-scan-dns-host pat 0 n 0 0 nil t) n)) 1)
+             ((and (fx>= c0 97) (fx<= c0 122) (fx<= n 253) (fx= (fast-scan-dns-host pat 0 n 0 nil t) n)) 1)
              ((and (ascii-digit-p c0) (ipv4-range-valid-p pat 0 n)) 2)
              ((and (fx>= (find-byte pat 0 n 58) 0) (res/ok-p (os-net-parse-ipv6-canonical pat))) 3)
              ((and (os-net-canonical-dns-name-p pat) (not (os-net-special-use-name-p pat))) 1)
@@ -890,39 +890,38 @@
           nil))))
 
   ;; Fast-path single-pass DNS host scanner on raw[i..n) for lowercase non-IPv4 multi-label names.
-  ;; Returns host end index (>= start) when raw[start..end) is a valid lowercase multi-label DNS
-  ;; name (no trailing dot, not special-use) terminated by ':', '/', '?', '#', or end-of-string.
-  ;; Returns -1 to fall back to the general parser.
-  (def- fast-scan-dns-host ((s str) (i i64) (n i64) (start i64) (lstart i64)
+  ;; Returns host end index when raw[start..end) is a valid lowercase multi-label DNS name
+  ;; (no trailing dot, not special-use) terminated by ':', '/', '?', '#', or end-of-string (6-arg reg ABI).
+  ;; Caller verifies total host length <= 253. Returns -1 to fall back to the general parser.
+  (def- fast-scan-dns-host ((s str) (i i64) (n i64) (lstart i64)
                             (has-dot bool) (all-dig bool)) -> i64
     (if (fx>= i n)
-      (fast-finish-dns-host s start i lstart has-dot all-dig)
+      (fast-finish-dns-host s i lstart has-dot all-dig)
       (let ((c (byte s i)))
         (cond
           ((and (fx>= c 97) (fx<= c 122))
-           (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot nil))
+           (fast-scan-dns-host s (fx+ i 1) n lstart has-dot nil))
           ((fx= c 46)
            (let ((llen (fx- i lstart)))
              (if (or (fx< llen 1) (fx> llen 63) (fx= (byte s (fx- i 1)) 45))
                -1
-               (fast-scan-dns-host s (fx+ i 1) n start (fx+ i 1) t t))))
+               (fast-scan-dns-host s (fx+ i 1) n (fx+ i 1) t t))))
           ((and (fx>= c 48) (fx<= c 57))
-           (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot all-dig))
+           (fast-scan-dns-host s (fx+ i 1) n lstart has-dot all-dig))
           ((fx= c 45)
            (if (fx= i lstart)
              -1
-             (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot nil)))
+             (fast-scan-dns-host s (fx+ i 1) n lstart has-dot nil)))
           ((or (fx= c 58) (fx= c 47) (fx= c 63) (fx= c 35))
-           (fast-finish-dns-host s start i lstart has-dot all-dig))
+           (fast-finish-dns-host s i lstart has-dot all-dig))
           (t -1)))))
 
-  ;; Finalize fast-scan-dns-host: verify total length <= 253, multi-label, valid final label
+  ;; Finalize fast-scan-dns-host: verify multi-label, valid final label
   ;; (not all-digits, not starting with "0x"), and fast special-use last-byte check.
-  (def- fast-finish-dns-host ((s str) (start i64) (end i64) (lstart i64)
+  (def- fast-finish-dns-host ((s str) (end i64) (lstart i64)
                               (has-dot bool) (all-dig bool)) -> i64
-    (let ((hlen (fx- end start))
-          (llen (fx- end lstart)))
-      (if (or (not has-dot) (fx< hlen 1) (fx> hlen 253) (fx< llen 1) (fx> llen 63)
+    (let ((llen (fx- end lstart)))
+      (if (or (not has-dot) (fx< llen 1) (fx> llen 63)
               all-dig (fx= (byte s (fx- end 1)) 45)
               (and (fx>= llen 2) (fx= (byte s lstart) 48) (fx= (byte s (fx+ lstart 1)) 120)))
         -1
@@ -948,30 +947,31 @@
            (if (and (fx>= digs 1) (fx>= acc 1)) (fxor (fxshl acc 14) i) -1))
           (t -1)))))
 
-  ;; Fast-path single-pass path scanner starting at pstart+1 (after leading '/').
-  ;; Stops at '?', '#', or n; returns stop index, or -1 on invalid byte / dot segment.
-  (def- fast-scan-path ((s str) (i i64) (n i64) (seg-start i64)) -> i64
+  ;; Fast-path leaf single-pass path scanner starting at pstart+1 (after leading '/').
+  ;; Falls back (-1) on segments starting with '.' or '%' (dot-segment candidates) so the loop
+  ;; stays 100% leaf with zero calls, unlocking IV-unboxing and BCE.
+  (def- fast-scan-path ((s str) (i i64) (n i64) (at-start bool)) -> i64
     (if (fx>= i n)
-      (if (dot-segment-p s seg-start n) -1 n)
+      n
       (let ((c (byte s i)))
         (cond
           ((or (and (fx>= c 97) (fx<= c 122))
                (and (fx>= c 48) (fx<= c 57))
                (and (fx>= c 65) (fx<= c 90))
-               (fx= c 45) (fx= c 95) (fx= c 46))
-           (fast-scan-path s (fx+ i 1) n seg-start))
+               (fx= c 45) (fx= c 95))
+           (fast-scan-path s (fx+ i 1) n nil))
           ((fx= c 47)
-           (if (dot-segment-p s seg-start i)
-             -1
-             (fast-scan-path s (fx+ i 1) n (fx+ i 1))))
-          ((or (fx= c 63) (fx= c 35))
-           (if (dot-segment-p s seg-start i) -1 i))
+           (fast-scan-path s (fx+ i 1) n t))
+          ((fx= c 46)
+           (if at-start -1 (fast-scan-path s (fx+ i 1) n nil)))
+          ((or (fx= c 63) (fx= c 35)) i)
           ((fx= c 37)
-           (if (and (fx< (fx+ i 2) n) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2))))
-             (fast-scan-path s (fx+ i 3) n seg-start)
-             -1))
+           (if (or at-start (not (fx< (fx+ i 2) n))
+                   (not (hexdig-p (byte s (fx+ i 1)))) (not (hexdig-p (byte s (fx+ i 2)))))
+             -1
+             (fast-scan-path s (fx+ i 3) n nil)))
           ((pchar-byte-p c)
-           (fast-scan-path s (fx+ i 1) n seg-start))
+           (fast-scan-path s (fx+ i 1) n nil))
           (t -1)))))
 
   ;; Fast-path single-pass query scanner starting after '?'; stops at '#' or n; returns -1 on invalid.
@@ -999,8 +999,8 @@
                              (astart i64)) -> (res/Result ParsedUrl str)
     (if (fx< (len raw) 0)
       (url-parse-fast-http raw n scheme sbit dp astart)
-      (let ((hend (fast-scan-dns-host raw astart n astart astart nil t)))
-        (if (fx< hend 0) (url-parse-slow raw n nil)
+      (let ((hend (fast-scan-dns-host raw astart n astart nil t)))
+        (if (or (fx< hend 0) (fx> (fx- hend astart) 253)) (url-parse-slow raw n nil)
           (let* ((has-col (and (fx< hend n) (fx= (byte raw hend) 58)))
                  (packed (if has-col (fast-scan-port-packed raw (fx+ hend 1) n 0 0) 0))
                  (port (if has-col (if (fx< packed 0) -1 (fxshr packed 14)) dp))
@@ -1009,7 +1009,7 @@
               (let* ((has-slash (and (fx< aend n) (fx= (byte raw aend) 47)))
                      (dbl-slash (and has-slash (fx< (fx+ aend 1) n) (fx= (byte raw (fx+ aend 1)) 47))))
                 (if dbl-slash (url-parse-slow raw n nil)
-                  (let ((pend (if has-slash (fast-scan-path raw (fx+ aend 1) n (fx+ aend 1)) aend)))
+                  (let ((pend (if has-slash (fast-scan-path raw (fx+ aend 1) n t) aend)))
                     (if (fx< pend 0) (url-parse-slow raw n nil)
                       (let* ((has-q (and (fx< pend n) (fx= (byte raw pend) 63)))
                              (nf (if has-q (fast-scan-query raw (fx+ pend 1) n) pend)))
