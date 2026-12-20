@@ -148,17 +148,40 @@
           (t (and (f64= (f64-vec-ref a (fx+ (fx* i d) j)) (f64-vec-ref a (fx+ (fx* j d) i)))
                   (symmetric-block? a d i (fx+ j 1))))))
 
-  ;; Keeps a clipped matrix only if the stored binary64 lanes admit a Cholesky factorization.
+  ;; Strict Cholesky verification on reconstructed blocks rejecting pivots <= 2 * eps * diag
+  ;; (1-ULP sqrt rounding artifacts on rank-deficient blocks where floor rounded away, while accepting genuine SPD blocks).
+  (def- chol-strict ((cov f64-vec) (d i64) (i i64) (j i64) (h i64) (acc f64) (out !f64-vec)) -> bool
+    (cond
+      ((fx= i d) t)
+      (t (let* ((ri (fx* i d)) (rj (fx* j d)) (q (fx+ ri j)))
+           (if (fx< h j)
+             (chol-strict cov d i j (fx+ h 1)
+               (f64+ acc (f64* (f64-vec-ref out (fx+ ri h)) (f64-vec-ref out (fx+ rj h)))) out)
+             (let* ((x (f64-vec-ref cov q)) (z (f64- x acc)))
+               (cond
+                 ((or (not (f64= x (f64-vec-ref cov (fx+ rj i)))) (not (lim/real? z))) nil)
+                 ((fx= i j)
+                  (if (and (f64> z 0.0) (f64> z (f64* 4.440892098500626e-16 x)))
+                    (chol-strict cov d (fx+ i 1) 0 0 0.0 (f64-vec-set out q (f64sqrt z)))
+                    nil))
+                 (t (let ((v (f64/ z (f64-vec-ref out (fx+ rj j)))))
+                      (chol-strict cov d i (fx+ j 1) 0 0.0 (f64-vec-set out q v)))))))))))
+
+  ;; Keeps a clipped matrix only if the stored binary64 lanes admit a Cholesky factorization above 2*eps*diag noise.
   (def- floor-candidate ((small f64-vec) (d i64) (f f64) (dd i64)) -> (r/Result f64-vec str)
     (if (not (symmetric-block? small d 0 0)) (r/Err "pgm: covariance is not exactly symmetric")
       (match (la/sym-eig (mat/make-matrix d d small))
         ((r/Err why) (r/Err why))
         ((r/Ok eig)
          (let* ((vs (la/symeigresult-values eig))
-                (v (if (f64< (f64-vec-ref vs 0) f)
+                (need (f64< (f64-vec-ref vs 0) f))
+                (v (if need
                      (reconstruct vs (mat/matrix-data (la/symeigresult-vectors eig)) f d 0 0 dd (f64-vec-make dd 0.0))
-                     small)))
-           (if (fx= (len (chol v d 0 0 0 0 0.0 dd (f64-vec-make dd 0.0))) dd)
+                     small))
+                (ok (if need
+                      (chol-strict v d 0 0 0 0.0 (f64-vec-make dd 0.0))
+                      (fx= (len (chol v d 0 0 0 0 0.0 dd (f64-vec-make dd 0.0))) dd))))
+           (if ok
              (r/Ok v) (r/Err "pgm: covariance floor does not produce a representable positive-definite block")))))))
 
   ;; Validates every block before copying it into the packed result.
