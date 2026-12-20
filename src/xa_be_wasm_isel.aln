@@ -2970,4 +2970,31 @@
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
         (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-be-wasm-rw-vshufb16-blks blks 0 nb nil)
         (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
+;; Outlined 61-bit signed fixnum guard `rt_wasm_leaf_chk_i64(x: i64)`: traps on `((x<<3)>>s3) != x`; updates `$g_leaf_err` unless `--wasm-minimal-abi`.
+(def xa-be-wasm-leaf-chk-i64-body (mc)
+  (if (xa-be-wasm-o mc "minimal-abi")
+    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82) (if 64) (unreach) (end))
+    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82)
+      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
+;; Outlined 60-bit unsigned fixnum guard `rt_wasm_leaf_chk_u64(x: i64)`: traps on `(x>>>60) != 0`; updates `$g_leaf_err` unless `--wasm-minimal-abi`.
+(def xa-be-wasm-leaf-chk-u64-body (mc)
+  (if (xa-be-wasm-o mc "minimal-abi")
+    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167) (if 64) (unreach) (end))
+    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167)
+      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
+;; Emit per-param calls to `rt_wasm_leaf_chk_i64` / `rt_wasm_leaf_chk_u64` for 64-bit params in `ps`.
+(def xa-be-wasm-leaf-call-chks (ps i fi64 fu64 acc)
+  (if (null ps) acc
+    (let ((s (str (cdr (car ps)))))
+      (xa-be-wasm-leaf-call-chks (cdr ps) (fx+ i 1) fi64 fu64
+        (cond ((or (equal s "i64") (equal s "int")) (xa-obj-wasm-call fi64 (xa-obj-wasm-local-get i acc)))
+              ((equal s "u64") (xa-obj-wasm-call fu64 (xa-obj-wasm-local-get i acc))) (t acc))))))
+;; Inline compact 61-bit signed check `((x<<3)>>s3 != x)` ORed across `i64`/`int` params for minimal-abi single-export modules.
+(def xa-be-wasm-leaf-inline-chk-min (ps i seen acc)
+  (if (null ps) (if seen (xa-be-wasm-asm acc (if 64) (unreach) (end)) acc)
+    (let ((s (str (cdr (car ps)))))
+      (if (or (equal s "i64") (equal s "int"))
+        (let ((a1 (xa-be-wasm-asm acc (lget i) (i64 3) (op 134) (i64 3) (op 135) (lget i) (op 82))))
+          (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) t (if seen (cons 114 a1) a1)))
+        (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) seen acc)))))
 
