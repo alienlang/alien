@@ -774,15 +774,20 @@
     ((equal opstr "l.trunc")
      (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
             (src-op (if has-ty (nth 1 args) (car args)))
+            (stm (if (fx> (vec-len ctx) 20) (at ctx 20) nil))
+            (ste (if (and has-d0 (not (null stm))) (get stm (xa-air-v-dst-name d0)) nil))
             (r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11)))
-       (if (eq (xa-air-v-op-tag src-op) 'imm-i)
-         (->> st
-           (xa-be-x64-emit (list 4 r-d (xa-be-x64-fold-trunc-imm (xa-air-v-op-arg1 src-op) (str d0-ty))))
-           (xa-be-x64-store-gpr d0-xloc r-d))
-         (->> st
-           (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map)
-           (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
-           (xa-be-x64-store-gpr d0-xloc r-d)))))
+       (cond
+         ((and (pairp ste) (eq (car ste) 'alias)) st)
+         ((eq (xa-air-v-op-tag src-op) 'imm-i)
+          (->> st
+            (xa-be-x64-emit (list 4 r-d (xa-be-x64-fold-trunc-imm (xa-air-v-op-arg1 src-op) (str d0-ty))))
+            (xa-be-x64-store-gpr d0-xloc r-d)))
+         ((eq ste 'nowrap) (xa-be-x64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st))
+         (t (->> st
+              (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map)
+              (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
+              (xa-be-x64-store-gpr d0-xloc r-d))))))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
 
@@ -790,7 +795,8 @@
 (def- xa-be-x64-lower-inst-op-ls (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
     ((or (equal opstr "l.store") (equal opstr "l.store.vol"))
-     (xa-be-x64-emit-store args nil loc-map vmap fr data-map st))
+     (let ((stm (if (fx> (vec-len ctx) 20) (at ctx 20) nil)))
+       (xa-be-x64-emit-store (if (null stm) args (xa-be-x64-sttr-sub-last args stm)) nil loc-map vmap fr data-map st)))
     ((equal opstr "l.sub")
      (xa-be-x64-emit-alu-gpr 24 12 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
     ((equal opstr "l.shl")
@@ -811,7 +817,9 @@
               (eq (xa-air-v-op-tag (nth 1 args)) 'var) (xa-be-x64-w64-p (str d0-ty)))
        (xa-be-x64-emit-shift-bmi2 386 d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st)
        (xa-be-x64-emit-shift 36 67 "sar" (str d0-ty) d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st)))
-    ((equal opstr "l.storex") (xa-be-x64-emit-storex args valtbl loc-map vmap fr data-map st))
+    ((equal opstr "l.storex")
+     (let ((stm (if (fx> (vec-len ctx) 20) (at ctx 20) nil)))
+       (xa-be-x64-emit-storex (if (null stm) args (xa-be-x64-sttr-sub-last args stm)) valtbl loc-map vmap fr data-map st)))
     ((equal opstr "l.store.wb") (xa-be-x64-emit-store-wb args loc-map vmap fr data-map st))
     ((equal opstr "l.select")
      (xa-be-x64-emit-select d0-xloc (nth 0 args) (nth 1 args) (nth 2 args) loc-map vmap fr data-map st))
@@ -2781,3 +2789,153 @@
     ord
     (let* (((pc0 !map) (map)) (pc (xa-be-x64-scd-pred-blks blks 0 (vec-len blks) bmap pc0)))
       (xa-be-x64-scd-walk ord blks bmap pc align-m nil nil))))
+
+;; Binary-search sorted disjoint range vector `sv` for the largest index `i` in `[lo, hi]` with `(car (at sv i)) <= ts` covering `[ts, te]`; returns index >= 0 or -1.
+(def- xa-be-x64-sttr-covers-one (sv (lo i64) (hi i64) (ts i64) (te i64) (best i64)) -> i64
+  (if (fx> lo hi)
+    (if (and (fx>= best 0) (fx<= (car (at sv best)) ts) (fx>= (cdr (at sv best)) te)) best -1)
+    (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2))) (r (at sv mid)))
+      (if (fx<= (car r) ts)
+        (xa-be-x64-sttr-covers-one sv (fx+ mid 1) hi ts te mid)
+        (xa-be-x64-sttr-covers-one sv lo (fx- mid 1) ts te best)))))
+;; True when single closed range `(slo . shi)` covers every `[dlo, dhi]` in `drs` (O(|drs|), zero vector alloc).
+(def- xa-be-x64-sttr-covers-1 (s0 drs) -> bool
+  (cond
+    ((null drs) t)
+    ((and (fx<= (car s0) (car (car drs))) (fx>= (cdr s0) (cdr (car drs)))) (xa-be-x64-sttr-covers-1 s0 (cdr drs)))
+    (t nil)))
+;; True when sorted disjoint closed range vector `sv` covers every `[dlo, dhi]` in ascending list `drs` (`O(|drs| log |sv|)`).
+(def- xa-be-x64-sttr-covers-p (sv (lo i64) (hi i64) drs) -> bool
+  (if (null drs) t
+    (let* ((d (car drs)) (idx (xa-be-x64-sttr-covers-one sv lo hi (car d) (cdr d) -1)))
+      (if (fx< idx 0) nil (xa-be-x64-sttr-covers-p sv idx hi (cdr drs))))))
+;; Build `vid -> range-data` map ONLY for vregs in `want` (`'src` gets `(lo . hi)` for 1-range or `vec` for multi-range; `'dst` gets raw list).
+(def- xa-be-x64-sttr-iv-map (ivs want acc)
+  (if (null ivs) acc
+    (let* ((iv (car ivs)) (vid (xa-air-ra-iv-vid iv)) (wk (get want vid)))
+      (xa-be-x64-sttr-iv-map (cdr ivs) want
+        (if (null wk) acc
+          (let ((rs (xa-air-ra-iv-ranges iv)))
+            (cond
+              ((null rs) acc)
+              ((eq wk 'dst) (put acc vid rs))
+              ((null (cdr rs)) (put acc vid (car rs)))
+              (t (put acc vid (xa-air-list-to-vec rs))))))))))
+;; Collect candidate narrow `l.trunc (type i8|i16|i32) (var src)` defs in `iv[i..n)` into `cand` (`t -> (cons w src)`).
+(def- xa-be-x64-sttr-coll-iv (iv i n valtbl acc)
+  (if (fx>= i n) acc
+    (let* ((ins (xa-air-v-inst-at iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (op (if (and (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cdr (cdr as))))
+                 (str (xa-air-inst-op ins)) "")))
+      (xa-be-x64-sttr-coll-iv iv (fx+ i 1) n valtbl
+        (if (and (equal op "l.trunc") (eq (xa-air-v-op-tag (car as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+          (let* ((d0 (car ds)) (dnm (xa-air-v-dst-name d0)) (dty (str (xa-air-v-param-type d0)))
+                 (w (xa-be-x64-zext-width dty)) (mty (str (xa-air-v-op-arg1 (car as))))
+                 (src (xa-air-v-op-arg1 (nth 1 as)))
+                 (sw (xa-be-x64-zext-width (xa-air-v-op-type (nth 1 as) valtbl))))
+            (if (and (fx> w 0) (fx< w 64) (fx> sw w) (equal mty dty) (not (equal src dnm)))
+              (put acc dnm (cons w src)) acc))
+          acc)))))
+;; Collect candidate narrow `l.trunc` defs across all blocks `blks[b..nb)`.
+(def- xa-be-x64-sttr-coll-blks (blks b nb valtbl acc)
+  (if (fx>= b nb) acc
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b))))
+      (xa-be-x64-sttr-coll-blks blks (fx+ b 1) nb valtbl (xa-be-x64-sttr-coll-iv iv 0 (xa-air-v-ninsts iv) valtbl acc)))))
+;; Disqualify any `l.trunc` candidate in `cand` used outside the value slot of a matching-width `l.store`/`l.store.vol`/`l.storex`.
+(def- xa-be-x64-sttr-chk-inst (ins cand bad)
+  (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+         (is-sx (equal op "l.storex"))
+         (is-st (or is-sx (equal op "l.store") (equal op "l.store.vol"))))
+    (if (and is-st (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type))
+      (let* ((rem (cdr as)) (nrem (xa-list-len rem))
+             (ar-ok (if is-sx (or (fx= nrem 4) (fx= nrem 5)) (fx= nrem 3))))
+        (if (not ar-ok)
+          (xa-be-x64-zext-mark-wl as nil cand bad)
+          (let* ((r (xa-be-x64-zext-mark-init rem cand bad)) (vop (car r)) (b1 (cdr r))
+                 (mw (xa-be-x64-zext-width (xa-air-v-op-arg1 (car as)))))
+            (cond
+              ((or (null vop)
+                   (and (eq (xa-air-v-op-tag vop) 'var) (has cand (xa-air-v-op-arg1 vop))
+                        (fx> mw 0) (fx<= mw (car (get cand (xa-air-v-op-arg1 vop)))))) b1)
+              (t (xa-be-x64-zext-mark-wl (list vop) nil cand b1))))))
+      (xa-be-x64-zext-mark-wl as nil cand bad))))
+;; Scan instructions `iv[i..n)` marking non-store uses of `l.trunc` candidates in `bad`.
+(def- xa-be-x64-sttr-chk-iv (iv i n cand bad)
+  (if (fx>= i n) bad (xa-be-x64-sttr-chk-iv iv (fx+ i 1) n cand (xa-be-x64-sttr-chk-inst (xa-air-v-inst-at iv i) cand bad))))
+;; Scan all blocks (instructions and terminators) marking non-store uses of `l.trunc` candidates in `bad`.
+(def- xa-be-x64-sttr-chk-blks (blks b nb cand bad)
+  (if (fx>= b nb) bad
+    (let* ((blk (xa-air-v-blk-at blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (b1 (xa-be-x64-sttr-chk-iv iv 0 (xa-air-v-ninsts iv) cand bad)))
+      (xa-be-x64-sttr-chk-blks blks (fx+ b 1) nb cand
+        (if (null tm) b1 (xa-be-x64-zext-mark-wl (xa-air-term-args tm) nil cand b1))))))
+;; Collect `vid -> 'src|'dst` map via `map-fold` (no `map-keys` sort) only for surviving non-scratch-GPR candidates.
+(def- xa-be-x64-sttr-want (cand bad loc-map vmap a64-p (sc1 i64) (sc2 i64))
+  (map-fold
+    (lambda (acc k v)
+      (if (has bad k) acc
+        (let* ((sv (xa-air-ra-vmap-get vmap (cdr v)))
+               (tv (xa-air-ra-vmap-get vmap k))
+               (sloc (cond
+                       ((null sv) nil)
+                       ((vecp loc-map) (if (and (fx>= sv 0) (fx< sv (vec-len loc-map))) (vec-ref loc-map sv) nil))
+                       (t (get loc-map sv))))
+               (sg (if (stringp sloc) (if a64-p (xa-be-a64-gpr-id sloc) (xa-be-x64-gpr-id sloc)) -1)))
+          (if (or (fx< sg 0) (fx= sg sc1) (fx= sg sc2) (null sv) (null tv)) acc
+            (put (put acc tv (if (eq (get acc tv) 'src) 'src 'dst)) sv 'src)))))
+    (map) cand))
+;; Finalize store-only `l.trunc` map via `map-fold`: `'alias . (var src)` when `src` covers `t`, else `'nowrap` (x64 only).
+(def- xa-be-x64-sttr-build (cand bad ivm loc-map vmap a64-p (sc1 i64) (sc2 i64))
+  (map-fold
+    (lambda (acc k v)
+      (if (has bad k) acc
+        (let* ((src (cdr v))
+               (sv (xa-air-ra-vmap-get vmap src))
+               (tv (xa-air-ra-vmap-get vmap k))
+               (sloc (cond
+                       ((null sv) nil)
+                       ((vecp loc-map) (if (and (fx>= sv 0) (fx< sv (vec-len loc-map))) (vec-ref loc-map sv) nil))
+                       (t (get loc-map sv))))
+               (sg (if (stringp sloc) (if a64-p (xa-be-a64-gpr-id sloc) (xa-be-x64-gpr-id sloc)) -1))
+               (se (if (or (fx< sg 0) (fx= sg sc1) (fx= sg sc2) (null sv) (null tv)) nil (get ivm sv)))
+               (te (if (null se) nil (get ivm tv)))
+               (ok (and (not (null se)) (pairp te)
+                        (if (vecp se) (xa-be-x64-sttr-covers-p se 0 (fx- (vec-len se) 1) te)
+                          (xa-be-x64-sttr-covers-1 se te))))
+               (ent (if ok (cons 'alias (list 'var src)) 'nowrap)))
+          (if (and (not ok) a64-p) acc (put acc k ent)))))
+    (map) cand))
+;; Return map of store-only narrow `l.trunc` dst names (`i8`/`i16`/`i32`) whose uses are all matching-width stores (shared with Wasm32).
+(def xa-be-x64-store-only-truncs-set (air-fn)
+  (let* ((blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
+         (cand (xa-be-x64-sttr-coll-blks blks 0 nb (xa-air-fn-valtbl air-fn) (map))))
+    (if (fx= (map-len cand) 0) nil
+      (let ((bad (xa-be-x64-sttr-chk-blks blks 0 nb cand (map))))
+        (if (fx= (map-len bad) (map-len cand)) nil
+          (let ((res (map-fold (lambda (acc k v) (if (has bad k) acc (put acc k t))) (map) cand)))
+            (if (fx= (map-len res) 0) nil res)))))))
+;; Map store-only narrow `l.trunc` defs (`i8`/`i16`/`i32`) to `('alias . src-op)` or `'nowrap` (shared by x86-64 & AArch64).
+(def xa-be-x64-store-only-truncs (air-fn ra-res loc-map vmap a64-p (sc1 i64) (sc2 i64))
+  (let* ((blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
+         (cand (xa-be-x64-sttr-coll-blks blks 0 nb (xa-air-fn-valtbl air-fn) (map))))
+    (if (fx= (map-len cand) 0) nil
+      (let ((bad (xa-be-x64-sttr-chk-blks blks 0 nb cand (map))))
+        (if (fx= (map-len bad) (map-len cand)) nil
+          (let ((want (xa-be-x64-sttr-want cand bad loc-map vmap a64-p sc1 sc2)))
+            (if (and a64-p (fx= (map-len want) 0)) nil
+              (let* ((ivinfo (if (or (fx= (map-len want) 0) (null ra-res)) nil (xa-air-ra-res-ivinfo ra-res)))
+                     (ivm (if (null ivinfo) (map) (xa-be-x64-sttr-iv-map (xa-air-ra-ivinfo-ivs ivinfo) want (map))))
+                     (res (xa-be-x64-sttr-build cand bad ivm loc-map vmap a64-p sc1 sc2)))
+                (if (fx= (map-len res) 0) nil res)))))))))
+;; Return the final element of non-empty list `as` with zero allocations.
+(def- xa-be-x64-sttr-last-op (as)
+  (if (null (cdr as)) (car as) (xa-be-x64-sttr-last-op (cdr as))))
+;; Tail-recursive helper rebuilding `as` with its final element replaced by `rep`.
+(def- xa-be-x64-sttr-rep-last (as rep acc)
+  (if (null (cdr as)) (reverse (cons rep acc)) (xa-be-x64-sttr-rep-last (cdr as) rep (cons (car as) acc))))
+;; Replace the final value operand of store arg list `as` with its aliased `src-op` (zero-alloc on non-alias hits).
+(def xa-be-x64-sttr-sub-last (as stm)
+  (if (or (null stm) (null as)) as
+    (let* ((a (xa-be-x64-sttr-last-op as))
+           (e (if (eq (xa-air-v-op-tag a) 'var) (get stm (xa-air-v-op-arg1 a)) nil)))
+      (if (and (pairp e) (eq (car e) 'alias)) (xa-be-x64-sttr-rep-last as (cdr e) nil) as))))

@@ -7307,6 +7307,64 @@
     (if (and (fx= ra 0) (fx= rb 0) (fx= rc 0) (fx= rd 0))
       (progn (print "[PASS] Round-5 adversarial-audit AIR/MIR soundness: fsl + r8fr + r8hl(H1-H4/M1/vec/bmdom/lv-verify/width-i8/zext2+pos) + r5ss(H1/zext2+pos) + r8ml(vis/zcl/H5/H6/i8/dup+pos) + r7rp + r8cc + h.case (35/35)") 0) 1)))
 
+;; Run Round-6 backend regressions: compiled x64/AArch64/Wasm32 emission + live cross-target execution (exact oracle "2080,255,-1\n").
+(def- run-r6-backend-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((c (tk/resolve-selftest-compiler))
+         (r (sh/exec-cmd (list c "--call" "xa-be-r6-sttr-and-layout-selftest" "--args" "()") ""))
+         (src (cat "(def fill ((b !u8-vec) (v !i32-vec) (n i64) (i i64) (x i64)) -> i64\n"
+                   "  (if (fx>= i n) (fx+ (u8-vec-ref b 0) (fx+ (u8-vec-ref b 3) (fx+ (i32-vec-ref v 0) (i32-vec-ref v 3))))\n"
+                   "    (let* ((y (fx+ x (fx* i 37))) (yb (fxand y 255))\n"
+                   "           ((b1 !u8-vec) (u8-vec-set b i yb))\n"
+                   "           ((b2 !u8-vec) (u8-vec-set b1 (fx- (fx- n 1) i) yb))\n"
+                   "           ((v1 !i32-vec) (i32-vec-set v i y))\n"
+                   "           ((v2 !i32-vec) (i32-vec-set v1 (fx- (fx- n 1) i) y)))\n"
+                   "      (fill b2 v2 n (fx+ i 1) (fx+ x 13)))))\n"
+                   "(def hi-bits ((b !u8-vec) (v !i32-vec) (x i64)) -> str\n"
+                   "  (let* (((b1 !u8-vec) (u8-vec-set b 0 (fxand x 255)))\n"
+                   "         ((v1 !i32-vec) (i32-vec-set v 0 (fx- (fxand x 255) 256))))\n"
+                   "    (cat (str (u8-vec-ref b1 0)) \",\" (str (i32-vec-ref v1 0)))))\n"
+                   "(def xa-cli-main () -> i64 (!io)\n"
+                   "  (let* (((b !u8-vec) (u8-vec-make 16 0)) ((v !i32-vec) (i32-vec-make 16 0))\n"
+                   "         (s (fill b v 16 0 165))\n"
+                   "         ((b2 !u8-vec) (u8-vec-make 4 0)) ((v2 !i32-vec) (i32-vec-make 4 0)))\n"
+                   "    (print (cat (str s) \",\" (hi-bits b2 v2 281474976710655))) 0))\n"))
+         (sp (cat work "/r6_sttr_live.aln")) (bx1 (cat work "/r6_o1")) (bx2 (cat work "/r6_o2"))
+         (ba2 (cat work "/r6_a64")) (bw2 (cat work "/r6_w32.wasm")) (wjs (cat work "/r6_w32.mjs"))
+         (_ (write-file sp src))
+         (_ (write-file wjs (cat "import fs from 'node:fs'; import {WASI} from 'node:wasi';\n"
+                                 "const w = new WASI({version:'preview1', returnOnExit:true});\n"
+                                 "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), w.getImportObject());\n"
+                                 "process.exit(w.start(instance));\n")))
+         (cx1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" sp "--bin" bx1) ""))
+         (cx2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" sp "--bin" bx2) ""))
+         (ca2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" sp "--bin" ba2) ""))
+         (cw2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--file" sp "--out-obj" bw2) ""))
+         (rx1 (if (fx= (at cx1 0) 0) (sh/exec-cmd (list bx1) "") cx1))
+         (rx2 (if (fx= (at cx2 0) 0) (sh/exec-cmd (list bx2) "") cx2))
+         (rgc (if (fx= (at cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536") "") cx2))
+         (hq (sh/which "qemu-aarch64"))
+         (has-q (and (not (null hq)) (not (equal hq ""))))
+         (ra2 (if (and (fx= (at ca2 0) 0) has-q) (sh/exec-cmd (list hq ba2) "") nil))
+         (hn (sh/which "node"))
+         (has-n (and (not (null hn)) (not (equal hn ""))))
+         (rw2 (if (and (fx= (at cw2 0) 0) has-n) (sh/exec-cmd (list hn wjs bw2) "") nil))
+         (ok-mir (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "t")))
+         (exp "2080,255,-1\n")
+         (o1 (at rx1 1))
+         (ok-run (and (fx= (at cx1 0) 0) (fx= (at cx2 0) 0) (fx= (at ca2 0) 0) (fx= (at cw2 0) 0)
+                      (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx= (at rgc 0) 0)
+                      (equal o1 exp) (equal (at rx2 1) exp) (equal (at rgc 1) exp)
+                      (or (null ra2) (and (fx= (at ra2 0) 0) (equal (at ra2 1) exp)))
+                      (or (null rw2) (and (fx= (at rw2 0) 0) (equal (at rw2 1) exp))))))
+    (if (and ok-mir ok-run)
+      (progn
+        (if (null ra2) (print "[SKIP] Round-6 AArch64 live exec: qemu-aarch64 not found") nil)
+        (if (null rw2) (print "[SKIP] Round-6 Wasm32 live exec: node not found") nil)
+        (print (cat "[PASS] Round-6 backend regressions: x64/AArch64/Wasm32 emission + live x64/GC64K"
+                    (if (null ra2) "" "/a64") (if (null rw2) "" "/wasm32") " (2080,255,-1)")) 0)
+      (progn (print-err (cat "[FAIL] Round-6 backend regressions: mir=" (str ok-mir) " run=" (str ok-run) " r=" (at r 1)
+                             " o1=" o1 " o2=" (at rx2 1) " a64=" (if (null ra2) "skip" (at ra2 1)) " w32=" (if (null rw2) "skip" (at rw2 1)))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -7379,7 +7437,8 @@
          (rc2a (run-r2-audit-c2-air-tests work))
          (rr3a (run-r3-audit-air-tests))
          (rr5a (run-r5-audit-air-tests))
+         (rr6b (run-r6-backend-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (and (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
