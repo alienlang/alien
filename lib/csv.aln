@@ -1526,23 +1526,27 @@
        (if (fx= col 0) (fxor (fxshl cstart 27) p) (flat-cell-pack data (fx+ p 1) (fx+ p 1) end (fx- col 1))))
       (t (flat-cell-pack data cstart (fx+ p 1) end col))))
 
-  ;; Scan header row 0 of a CsvFlat table for exact column name match without allocating header strings.
-  (def- flat-find-header ((data str) (pos i64) (end i64) (col i64) (name str) (nlen i64)) -> i64
+  ;; Keep the first matching index without copying fields. Return -1 for absent and -2 for ambiguous.
+  (def- flat-find-header ((data str) (pos i64) (end i64) (col i64) (name str) (nlen i64) (found i64)) -> i64
     (if (fx>= pos end)
-      -1
+      found
       (let ((us (bytes-find-byte-in data pos end 31)))
         (cond
           ((fx< us 0) -1)
-          ((and (fx= (fx- us pos) nlen) (string-eq-at data pos name)) col)
-          (t (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen))))))
+          ((and (fx= (fx- us pos) nlen) (string-eq-at data pos name))
+           (if (fx>= found 0) -2 (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen col)))
+          (t (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen found))))))
 
   ;; Resolve a column name against header row 0 of a CsvFlat table.
   (def csv-flat-col-index ((flat CsvFlat) (name str)) -> (res/Result i64 str)
     (if (fx<= (csvflat-nrows flat) 0) (res/Err "csv: missing header row")
       (let* ((offs (csvflat-row-offs flat))
              (idx (flat-find-header (csvflat-data flat) (i32-vec-ref offs 0) (fx- (i32-vec-ref offs 1) 1)
-                    0 name (string-length name))))
-        (if (fx< idx 0) (res/Err "csv: unknown column") (res/Ok idx)))))
+                    0 name (string-length name) -1)))
+        (cond
+          ((fx= idx -2) (res/Err "csv: duplicate column name"))
+          ((fx< idx 0) (res/Err "csv: unknown column"))
+          (t (res/Ok idx))))))
 
   ;; Fallback float stats loop over CsvFlat starting at row r.
   (def- flat-float-stats ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (count i64)
