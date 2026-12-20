@@ -1,0 +1,1128 @@
+#!/usr/bin/env alien-run
+;;; tests/game/test_games_v10_wasm_simd.aln -- Strict fail-closed Wasm32 instruction decoder & execution test.
+;;; Compiles isolated Wasm32 modules and test_v10_compiler_soundness.aln with SIMD128 and --wasm-no-simd,
+;;; verifies exact function bodies via a strict fail-closed Wasm 2.0 decoder, name section, call-graph
+;;; reachability, frame-global discovery, and dynamic mutation witnesses in Node V8 and Bun JSC via the
+;;; thin runner shim tests/web/games_v10_wasm_shim.mjs.
+
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; 1. Byte & assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raise failure when cond-ok is false.
+(def- chk ((cond-ok bool) (msg str)) -> bool (if cond-ok t (error (cat "FAIL: " msg))))
+;; Assert exact integer equality with diagnostic message.
+(def- chk-eq-i ((got i64) (want i64) (msg str)) -> bool
+  (if (fx= got want) t (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))))
+;; Assert thunk raises an error whose text contains needle.
+(def- chk-throws ((thunk (fn () any)) (needle str) (msg str)) -> bool !try
+  (let ((r (xa-try (lambda () (funcall thunk)))))
+    (if (eq (at r 0) 'ok) (error (cat "FAIL: " msg " did not throw"))
+      (let ((em (str (at r 1)))) (if (s/contains em needle) t (error (cat "FAIL: " msg " error=" em " missing=" needle)))))))
+;; Build a raw byte string from a list of byte values 0..255.
+(def- bytes-of-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+;; Build a raw byte string from a list of byte values 0..255.
+(def- bytes-of ((xs (list i64))) -> str (bytes-of-loop xs (strbuf-new (len xs))))
+;; Return a copy of byte string buf with byte at index idx replaced by val.
+(def- patch-byte ((buf str) (idx i64) (val i64)) -> str (cat (sub buf 0 idx) (bytes-of (list val)) (sub buf (fx+ idx 1) (len buf))))
+;; Replace span [start, start + span-len) of buf with repl padded with 0x01 nop bytes.
+(def- patch-span-nop ((buf str) (start i64) (span-len i64) (repl str)) -> str
+  (let* ((rl (len repl)) (_ (chk (fx<= rl span-len) "patch-span-nop: replacement longer than span")))
+    (cat (sub buf 0 start) repl (s/repeat (bytes-of (list 1)) (fx- span-len rl)) (sub buf (fx+ start span-len) (len buf)))))
+;; Return true when integer x appears in integer list xs.
+(def- int-in-list ((xs (list i64)) (x i64)) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (int-in-list (cdr xs) x))))
+;; Sort an integer list ascending via insertion sort (small lists like global indices).
+(def- insert-i64 ((x i64) (xs (list i64))) -> (list i64) (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (insert-i64 x (cdr xs))))))
+;; Sort an integer list ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (sort-i64 (cdr xs) (insert-i64 (car xs) acc))))
+
+;; Exact WebAssembly 2.0 SIMD128 zero-immediate sub-opcode predicate (rejects reserved holes like 0x9a).
+(def- valid-zero-imm-simd-p ((sub-op i64)) -> bool
+  (or (and (fx>= sub-op 14) (fx<= sub-op 20)) (and (fx>= sub-op 35) (fx<= sub-op 83))
+      (and (fx>= sub-op 94) (fx<= sub-op 153)) (and (fx>= sub-op 155) (fx<= sub-op 159))
+      (fx= sub-op 160) (fx= sub-op 161) (fx= sub-op 163) (fx= sub-op 164) (and (fx>= sub-op 167) (fx<= sub-op 174))
+      (fx= sub-op 177) (and (fx>= sub-op 181) (fx<= sub-op 186)) (and (fx>= sub-op 188) (fx<= sub-op 191))
+      (fx= sub-op 192) (fx= sub-op 193) (fx= sub-op 195) (fx= sub-op 196) (and (fx>= sub-op 199) (fx<= sub-op 206))
+      (fx= sub-op 209) (and (fx>= sub-op 213) (fx<= sub-op 223)) (fx= sub-op 224) (fx= sub-op 225)
+      (and (fx>= sub-op 227) (fx<= sub-op 237)) (and (fx>= sub-op 239) (fx<= sub-op 255))))
+;; Complete WebAssembly 2.0 SIMD128 f64x2 and i64x2.bitmask sub-opcode predicate.
+(def- f64x2-or-mask-p ((sub-op i64)) -> bool
+  (or (fx= sub-op 20) (fx= sub-op 33) (fx= sub-op 34) (and (fx>= sub-op 71) (fx<= sub-op 76))
+      (fx= sub-op 94) (fx= sub-op 95) (fx= sub-op 116) (fx= sub-op 117) (fx= sub-op 122) (fx= sub-op 148)
+      (fx= sub-op 196) (fx= sub-op 236) (fx= sub-op 237) (and (fx>= sub-op 239) (fx<= sub-op 247))
+      (and (fx>= sub-op 252) (fx<= sub-op 255))))
+;; Strict ULEB128 u32 reader returning (val . next-pos); rejects truncated or overlong encodings.
+(def- read-uleb-loop ((buf str) (pos i64) (end i64) (val i64) (shift i64) (cnt i64)) -> (pair i64 i64)
+  (if (fx>= pos end) (error "truncated ULEB128")
+    (let* ((b (byte buf pos)) (nc (fx+ cnt 1))
+           (_ (if (or (fx> nc 5) (and (fx= nc 5) (not (fx= (fxand b 240) 0)))) (error "overlong ULEB128") 0))
+           (nv (fxor val (fxshl (fxand b 127) shift))))
+      (if (fx= (fxand b 128) 0) (cons nv (fx+ pos 1)) (read-uleb-loop buf (fx+ pos 1) end nv (fx+ shift 7) nc)))))
+;; Read a strict 32-bit ULEB128 integer from buf[pos..end).
+(def- read-uleb ((buf str) (pos i64) (end i64)) -> (pair i64 i64) (read-uleb-loop buf pos end 0 0 0))
+
+;; Strict SLEB128 skipper validating max-bits, non-negativity when requested, and sign-extension bits.
+(def- skip-sleb-loop ((buf str) (pos i64) (end i64) (max-bits i64) (max-bytes i64) (non-neg bool) (cnt i64)) -> i64
+  (if (fx>= pos end)
+    (error "truncated SLEB128")
+    (let* ((b (byte buf pos))
+           (nc (fx+ cnt 1))
+           (_ (if (fx> nc max-bytes) (error (cat "overlong SLEB" (str max-bits))) 0)))
+      (if (fx= (fxand b 128) 0)
+        (progn
+          (if (and non-neg (not (fx= (fxand b 64) 0)))
+            (error (cat "negative SLEB" (str max-bits) " not allowed"))
+            0)
+          (if (fx= nc max-bytes)
+            (let* ((rem-bits (fx- max-bits (fx* (fx- max-bytes 1) 7)))
+                   (sign-bit (fxshl 1 (fx- rem-bits 1)))
+                   (hi-mask (fxand (fxxor (fx- (fxshl 1 rem-bits) 1) 127) 127))
+                   (expected (if (not (fx= (fxand b sign-bit) 0)) hi-mask 0)))
+              (if (not (fx= (fxand b hi-mask) expected))
+                (error (cat "invalid SLEB" (str max-bits) " sign bits"))
+                0))
+            0)
+          (fx+ pos 1))
+        (skip-sleb-loop buf (fx+ pos 1) end max-bits max-bytes non-neg nc)))))
+
+;; Skip a strict SLEB128 immediate of width max-bits in buf[pos..end).
+(def- skip-sleb ((buf str) (pos i64) (end i64) (max-bits i64) (non-neg bool)) -> i64
+  (skip-sleb-loop buf pos end max-bits (fx/ (fx+ max-bits 6) 7) non-neg 0))
+;; Skip n fixed bytes inside [pos, end), failing closed on truncation.
+(def- skip-fixed ((pos i64) (end i64) (n i64)) -> i64
+  (if (fx> (fx+ pos n) end) (error (cat "truncated fixed immediate (need " (str n) " bytes at " (str pos) "/" (str end) ")")) (fx+ pos n)))
+;; Skip a Wasm memarg (including multi-memory memidx when flags bit 6 is set).
+(def- skip-memarg ((buf str) (pos i64) (end i64)) -> i64
+  (let* ((r1 (read-uleb buf pos end)) (p1 (cdr r1))
+         (p2 (if (not (fx= (fxand (car r1) 64) 0)) (cdr (read-uleb buf p1 end)) p1)))
+    (cdr (read-uleb buf p2 end))))
+;; Strict core/SIMD128 valtype validator (rejects GC typed-reference prefixes 0x63/0x64).
+(def- skip-valtype ((buf str) (pos i64) (end i64)) -> i64
+  (if (fx>= pos end) (error "truncated valtype")
+    (let ((vt (byte buf pos)))
+      (if (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124) (fx= vt 123) (fx= vt 112) (fx= vt 111))
+        (fx+ pos 1) (error (cat "Unsupported valtype " (str vt) " at offset " (str pos)))))))
+
+;; Decoded Wasm function body byte slice and absolute file offset.
+(struct WasmBody (off i64) (bytes str))
+;; Parsed Wasm32 module metadata (imported func count, exports, names, globals, bodies).
+(struct WasmMod (bodies (vec WasmBody)) (exports (map str i64)) (func-names (map str (list i64))) (imported-funcs i64) (has-simd-tg bool))
+
+;; Parse valtype sequence inside type section, returning (next-pos . saw-v128).
+(def- parse-type-vts ((sec str) (p i64) (n i64) (end i64) (saw bool)) -> (pair i64 bool)
+  (if (fx<= n 0) (cons p saw)
+    (parse-type-vts sec (skip-valtype sec p end) (fx- n 1) end (or saw (and (fx< p end) (fx= (byte sec p) 123))))))
+;; Parse Wasm Type section (id 1), returning saw-v128 flag.
+(def- parse-type-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
+  (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in type section"))
+    (let* ((_ (if (or (fx>= p end) (not (fx= (byte sec p) 96))) (error "Unsupported type tag") 0))
+           (rp (read-uleb sec (fx+ p 1) end)) (r1 (parse-type-vts sec (cdr rp) (car rp) end saw))
+           (rr (read-uleb sec (car r1) end)) (r2 (parse-type-vts sec (cdr rr) (car rr) end (cdr r1))))
+      (parse-type-sec sec (car r2) (fx- cnt 1) end (cdr r2)))))
+;; Skip table/memory limits inside import section.
+(def- skip-limits ((sec str) (p i64) (end i64)) -> i64
+  (let* ((_ (if (fx>= p end) (error "truncated limits") 0)) (fl (byte sec p)) (p1 (cdr (read-uleb sec (fx+ p 1) end))))
+    (if (not (fx= (fxand fl 1) 0)) (cdr (read-uleb sec p1 end)) p1)))
+;; Parse Wasm Import section (id 2), returning (imported-funcs . saw-v128).
+(def- parse-import-sec ((sec str) (p i64) (cnt i64) (end i64) (imps i64) (saw bool)) -> (pair i64 bool)
+  (if (fx<= cnt 0) (if (fx= p end) (cons imps saw) (error "trailing bytes in import section"))
+    (let* ((rm (read-uleb sec p end)) (p1 (skip-fixed (cdr rm) end (car rm)))
+           (rn (read-uleb sec p1 end)) (p2 (skip-fixed (cdr rn) end (car rn)))
+           (_ (if (fx>= p2 end) (error "truncated import desc") 0)) (kind (byte sec p2)) (p3 (fx+ p2 1)))
+      (cond
+        ((fx= kind 0) (parse-import-sec sec (cdr (read-uleb sec p3 end)) (fx- cnt 1) end (fx+ imps 1) saw))
+        ((fx= kind 1) (parse-import-sec sec (skip-limits sec (skip-fixed p3 end 1) end) (fx- cnt 1) end imps saw))
+        ((fx= kind 2) (parse-import-sec sec (skip-limits sec p3 end) (fx- cnt 1) end imps saw))
+        ((fx= kind 3) (parse-import-sec sec (skip-fixed (skip-valtype sec p3 end) end 1) (fx- cnt 1) end imps (or saw (and (fx< p3 end) (fx= (byte sec p3) 123)))))
+        (t (error (cat "Unsupported import kind " (str kind))))))))
+;; Decode constant global init expression up to terminating 0x0b, returning (next-pos . saw-simd).
+(def- parse-global-init ((sec str) (p i64) (end i64) (saw bool)) -> (pair i64 bool)
+  (if (fx>= p end) (error "truncated global init expr")
+    (let ((op (byte sec p)) (p1 (fx+ p 1)))
+      (cond
+        ((fx= op 11) (cons p1 saw))
+        ((fx= op 65) (parse-global-init sec (skip-sleb sec p1 end 32 nil) end saw))
+        ((fx= op 66) (parse-global-init sec (skip-sleb sec p1 end 64 nil) end saw))
+        ((fx= op 67) (parse-global-init sec (skip-fixed p1 end 4) end saw))
+        ((fx= op 68) (parse-global-init sec (skip-fixed p1 end 8) end saw))
+        ((or (fx= op 35) (fx= op 210)) (parse-global-init sec (cdr (read-uleb sec p1 end)) end saw))
+        ((fx= op 208) (parse-global-init sec (skip-fixed p1 end 1) end saw))
+        ((fx= op 253) (let ((rs (read-uleb sec p1 end)))
+                        (if (fx= (car rs) 12) (parse-global-init sec (skip-fixed (cdr rs) end 16) end t)
+                          (error (cat "Unsupported 0xfd global init sub-opcode " (str (car rs)))))))
+        (t (error (cat "Unsupported global init opcode " (str op))))))))
+;; Parse Wasm Global section (id 6), returning saw-simd flag.
+(def- parse-global-sec ((sec str) (p i64) (cnt i64) (end i64) (saw bool)) -> bool
+  (if (fx<= cnt 0) (if (fx= p end) saw (error "trailing bytes in global section"))
+    (let* ((v128 (and (fx< p end) (fx= (byte sec p) 123))) (p1 (skip-fixed (skip-valtype sec p end) end 1))
+           (r (parse-global-init sec p1 end (or saw v128))))
+      (parse-global-sec sec (car r) (fx- cnt 1) end (cdr r)))))
+;; Parse Wasm Export section (id 7), populating export-name -> fidx map for function exports.
+(def- parse-export-sec ((sec str) (p i64) (cnt i64) (end i64) (exps (map str i64))) -> (map str i64)
+  (if (fx<= cnt 0) (if (fx= p end) exps (error "trailing bytes in export section"))
+    (let* ((rn (read-uleb sec p end)) (p1 (cdr rn)) (p2 (skip-fixed p1 end (car rn)))
+           (_ (if (fx>= p2 end) (error "truncated export desc") 0))
+           (ri (read-uleb sec (fx+ p2 1) end))
+           (nexps (if (fx= (byte sec p2) 0) (put exps (sub sec p1 p2) (car ri)) exps)))
+      (parse-export-sec sec (cdr ri) (fx- cnt 1) end nexps))))
+;; Parse Wasm Code section (id 10), recording absolute offset + slice for each body.
+(def- parse-code-sec ((buf str) (sec-start i64) (p i64) (cnt i64) (end i64) (acc (vec WasmBody))) -> (vec WasmBody)
+  (if (fx<= cnt 0) (if (fx= p end) acc (error "trailing bytes in code section"))
+    (let* ((rb (read-uleb buf p end)) (p1 (cdr rb)) (bend (fx+ p1 (car rb)))
+           (_ (if (fx> bend end) (error "truncated function body") 0)))
+      (parse-code-sec buf sec-start bend (fx- cnt 1) end (vec-push acc (make-WasmBody p1 (sub buf p1 bend)))))))
+;; Parse Wasm name subsection 1 (function names), preserving duplicate lists per name.
+(def- parse-name-sub1 ((sub-s str) (p i64) (cnt i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
+  (if (fx<= cnt 0) (if (fx= p end) fnames (error "trailing bytes in function name subsection"))
+    (let* ((rf (read-uleb sub-s p end)) (rn (read-uleb sub-s (cdr rf) end)) (p2 (cdr rn))
+           (p3 (skip-fixed p2 end (car rn))) (fnm (sub sub-s p2 p3))
+           (prev (if (has fnames fnm) (get fnames fnm) nil)))
+      (parse-name-sub1 sub-s p3 (fx- cnt 1) end (put fnames fnm (cons (car rf) prev))))))
+;; Walk subsections inside the custom "name" section.
+(def- parse-name-sec ((sec str) (p i64) (end i64) (fnames (map str (list i64)))) -> (map str (list i64))
+  (if (fx>= p end) fnames
+    (let* ((rl (read-uleb sec (fx+ p 1) end)) (ss (cdr rl)) (se (fx+ ss (car rl)))
+           (_ (if (fx> se end) (error "truncated name subsection") 0))
+           (nf (if (fx= (byte sec p) 1)
+                 (let* ((s1 (sub sec ss se)) (rc (read-uleb s1 0 (len s1)))) (parse-name-sub1 s1 (cdr rc) (car rc) (len s1) fnames))
+                 fnames)))
+      (parse-name-sec sec se end nf))))
+;; Parse all sections of a Wasm binary starting at offset 8.
+(def- parse-sections ((buf str) (pos i64) (n i64) (bodies (vec WasmBody)) (exps (map str i64))
+                      (fnames (map str (list i64))) (imps i64) (saw bool)) -> WasmMod
+  (if (fx>= pos n) (make-WasmMod bodies exps fnames imps saw)
+    (let* ((sid (byte buf pos)) (rl (read-uleb buf (fx+ pos 1) n)) (st (cdr rl)) (en (fx+ st (car rl)))
+           (_ (if (fx> en n) (error "truncated Wasm section") 0)))
+      (cond
+        ((fx= sid 1) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (parse-type-sec sec (cdr rc) (car rc) (len sec) nil)))))
+        ((fx= sid 2) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (ri (parse-import-sec sec (cdr rc) (car rc) (len sec) imps saw))) (parse-sections buf en n bodies exps fnames (car ri) (cdr ri))))
+        ((fx= sid 6) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (parse-global-sec sec (cdr rc) (car rc) (len sec) nil)))))
+        ((fx= sid 7) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies (parse-export-sec sec (cdr rc) (car rc) (len sec) exps) fnames imps saw)))
+        ((fx= sid 10) (let ((rc (read-uleb buf st en))) (parse-sections buf en n (parse-code-sec buf st (cdr rc) (car rc) en (vec)) exps fnames imps saw)))
+        ((fx= sid 0) (let* ((sec (sub buf st en)) (rn (read-uleb sec 0 (len sec))) (p1 (cdr rn)) (p2 (skip-fixed p1 (len sec) (car rn))))
+                       (parse-sections buf en n bodies exps (if (equal (sub sec p1 p2) "name") (parse-name-sec sec p2 (len sec) fnames) fnames) imps saw)))
+        (t (parse-sections buf en n bodies exps fnames imps saw))))))
+;; Parse a Wasm binary header and sections fail-closed.
+(def- parse-wasm-module ((buf str)) -> WasmMod
+  (let ((n (len buf)))
+    (if (or (fx< n 8) (not (equal (sub buf 0 8) (bytes-of (list 0 97 115 109 1 0 0 0)))))
+      (error "invalid Wasm magic/version header")
+      (parse-sections buf 8 n (vec) (map) (map) 0 nil))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Strict fail-closed Wasm instruction decoder & frame/call-graph analysis
+;; ---------------------------------------------------------------------------
+
+;; Byte offset and target index pair for decoded call/global sites.
+(struct OffIdx (off i64) (idx i64))
+;; Full decoded instruction summary for a single Wasm function body.
+(struct DecBody (simd-ops (map i64 bool)) (simd-offs (map i64 (list i64))) (xor-offs (list i64)) (calls (map i64 bool)) (call-sites (list OffIdx)) (global-gets (list OffIdx)) (global-sets (list OffIdx)) (has-v128 bool))
+;; Parse function local declarations, returning (next-pos . saw-v128).
+(def- parse-locals ((body str) (p i64) (cnt i64) (end i64) (saw bool)) -> (pair i64 bool)
+  (if (fx<= cnt 0) (cons p saw)
+    (let* ((p1 (cdr (read-uleb body p end))) (v128 (and (fx< p1 end) (fx= (byte body p1) 123))))
+      (parse-locals body (skip-valtype body p1 end) (fx- cnt 1) end (or saw v128)))))
+;; Skip n+1 ULEB128 labels for br_table.
+(def- skip-ulebs ((body str) (p i64) (n i64) (end i64)) -> i64
+  (if (fx<= n 0) p (skip-ulebs body (cdr (read-uleb body p end)) (fx- n 1) end)))
+;; Decode one 0xfc sub-opcode immediate span.
+(def- decode-fc-op ((body str) (p i64) (end i64)) -> i64
+  (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs)))
+    (cond
+      ((and (fx>= sub-op 0) (fx<= sub-op 7)) p1)
+      ((or (fx= sub-op 8) (fx= sub-op 10) (fx= sub-op 12) (fx= sub-op 14)) (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)))
+      ((or (fx= sub-op 9) (fx= sub-op 11) (fx= sub-op 13) (fx= sub-op 15) (fx= sub-op 16) (fx= sub-op 17)) (cdr (read-uleb body p1 end)))
+      (t (error (cat "Unsupported 0xfc sub-opcode " (str sub-op)))))))
+;; Decode one 0xfd SIMD128 sub-opcode and its immediates, returning (sub-op . next-pos).
+(def- decode-fd-op ((body str) (p i64) (end i64)) -> (pair i64 i64)
+  (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs))
+         (p2 (cond
+               ((or (and (fx>= sub-op 0) (fx<= sub-op 11)) (fx= sub-op 92) (fx= sub-op 93)) (skip-memarg body p1 end))
+               ((or (fx= sub-op 12) (fx= sub-op 13)) (skip-fixed p1 end 16))
+               ((and (fx>= sub-op 21) (fx<= sub-op 34)) (skip-fixed p1 end 1))
+               ((and (fx>= sub-op 84) (fx<= sub-op 91)) (skip-fixed (skip-memarg body p1 end) end 1))
+               ((valid-zero-imm-simd-p sub-op) p1)
+               (t (error (cat "Unsupported 0xfd SIMD sub-opcode " (str sub-op)))))))
+    (cons sub-op p2)))
+;; Decode blocktype immediate for block/loop/if/try, returning (next-pos . saw-v128).
+(def- decode-blocktype ((body str) (p i64) (end i64)) -> (pair i64 bool)
+  (if (fx>= p end) (error "truncated blocktype")
+    (let ((bt (byte body p)))
+      (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123) (fx= bt 112) (fx= bt 111))
+        (cons (fx+ p 1) (fx= bt 123)) (cons (skip-sleb body p end 33 t) nil)))))
+
+;; Core instruction-stream loop for strict fail-closed Wasm body decoding.
+(def- decode-body-loop ((body str) (p i64) (end i64) (ctrl (list str))
+                        (sops (map i64 bool)) (soffs (map i64 (list i64))) (xors (list i64))
+                        (calls (map i64 bool)) (csites (list OffIdx))
+                        (ggets (list OffIdx)) (gsets (list OffIdx)) (v128 bool)) -> DecBody
+  (if (fx>= p end)
+    (if (not (null ctrl))
+      (error (cat "unbalanced control nesting at end of body (depth=" (str (len ctrl)) ")"))
+      (make-DecBody sops soffs (reverse xors) calls (reverse csites) (reverse ggets) (reverse gsets) v128))
+    (let* ((_ (if (null ctrl) (error (cat "trailing bytes after function end at offset " (str p))) 0))
+           (op-pos p)
+           (op (byte body p))
+           (p1 (fx+ p 1))
+           (nxors (if (fx= op 133) (cons op-pos xors) xors)))
+      (cond
+        ((fx= op 11)
+         (decode-body-loop body p1 end (cdr ctrl) sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 5)
+         (if (not (equal (car ctrl) "if"))
+           (error "else outside if")
+           (decode-body-loop body p1 end (cons "else" (cdr ctrl)) sops soffs nxors calls csites ggets gsets v128)))
+        ((fx= op 25)
+         (if (and (not (equal (car ctrl) "try")) (not (equal (car ctrl) "catch")))
+           (error "catch_all outside try/catch")
+           (decode-body-loop body p1 end (cons "catch_all" (cdr ctrl)) sops soffs nxors calls csites ggets gsets v128)))
+        ((fx= op 7)
+         (if (and (not (equal (car ctrl) "try")) (not (equal (car ctrl) "catch")))
+           (error "catch outside try")
+           (decode-body-loop body (cdr (read-uleb body p1 end)) end (cons "catch" (cdr ctrl))
+             sops soffs nxors calls csites ggets gsets v128)))
+        ((or (fx= op 0) (fx= op 1) (fx= op 15) (fx= op 26) (fx= op 27)
+             (and (fx>= op 69) (fx<= op 196)) (fx= op 209))
+         (decode-body-loop body p1 end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+         (let* ((tag (cond ((fx= op 6) "try") ((fx= op 4) "if") (t "blk")))
+                (rb (decode-blocktype body p1 end)))
+           (decode-body-loop body (car rb) end (cons tag ctrl) sops soffs nxors calls csites ggets gsets (or v128 (cdr rb)))))
+        ((fx= op 24)
+         (if (not (equal (car ctrl) "try"))
+           (error "delegate outside try block")
+           (decode-body-loop body (cdr (read-uleb body p1 end)) end (cdr ctrl) sops soffs nxors calls csites ggets gsets v128)))
+        ((or (fx= op 16) (fx= op 18))
+         (let* ((rc (read-uleb body p1 end))
+                (cidx (car rc)))
+           (decode-body-loop body (cdr rc) end ctrl sops soffs nxors (put calls cidx t)
+             (cons (make-OffIdx op-pos cidx) csites) ggets gsets v128)))
+        ((or (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 13)
+             (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38)
+             (fx= op 63) (fx= op 64) (fx= op 210))
+         (let* ((ri (read-uleb body p1 end))
+                (imm (car ri))
+                (ng (if (fx= op 35) (cons (make-OffIdx op-pos imm) ggets) ggets))
+                (ns (if (fx= op 36) (cons (make-OffIdx op-pos imm) gsets) gsets)))
+           (decode-body-loop body (cdr ri) end ctrl sops soffs nxors calls csites ng ns v128)))
+        ((fx= op 208)
+         (let* ((_ (if (fx>= p1 end) (error "truncated ref.null") 0))
+                (ht (byte body p1))
+                (p2 (if (or (fx= ht 112) (fx= ht 111)) (skip-fixed p1 end 1) (skip-sleb body p1 end 33 nil))))
+           (decode-body-loop body p2 end ctrl sops soffs nxors calls csites ggets gsets v128)))
+        ((or (fx= op 17) (fx= op 19))
+         (decode-body-loop body (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)) end
+           ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((and (fx>= op 40) (fx<= op 62))
+         (decode-body-loop body (skip-memarg body p1 end) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 14)
+         (let ((rn (read-uleb body p1 end)))
+           (decode-body-loop body (skip-ulebs body (cdr rn) (fx+ (car rn) 1) end) end
+             ctrl sops soffs nxors calls csites ggets gsets v128)))
+        ((fx= op 28)
+         (let* ((rn (read-uleb body p1 end))
+                (rv (parse-type-vts body (cdr rn) (car rn) end v128)))
+           (decode-body-loop body (car rv) end ctrl sops soffs nxors calls csites ggets gsets (cdr rv))))
+        ((fx= op 65) (decode-body-loop body (skip-sleb body p1 end 32 nil) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 66) (decode-body-loop body (skip-sleb body p1 end 64 nil) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 67) (decode-body-loop body (skip-fixed p1 end 4) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 68) (decode-body-loop body (skip-fixed p1 end 8) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 252) (decode-body-loop body (decode-fc-op body p1 end) end ctrl sops soffs nxors calls csites ggets gsets v128))
+        ((fx= op 253)
+         (let* ((sub-pos p1)
+                (rf (decode-fd-op body p1 end))
+                (sub-op (car rf))
+                (prev (if (has soffs sub-op) (get soffs sub-op) nil)))
+           (decode-body-loop body (cdr rf) end ctrl (put sops sub-op t) (put soffs sub-op (cons sub-pos prev))
+             nxors calls csites ggets gsets v128)))
+        (t (error (cat "Unsupported Wasm opcode " (str op) " at offset " (str op-pos))))))))
+
+;; Decode a Wasm function body fail-closed, returning full instruction/call/global/SIMD metadata.
+(def- decode-func-body-full ((body str)) -> DecBody
+  (let* ((end (len body))
+         (rl (read-uleb body 0 end))
+         (rp (parse-locals body (cdr rl) (car rl) end nil))
+         (res (decode-body-loop body (car rp) end (list "fn") (map) (map) nil (map) nil nil nil (cdr rp))))
+    (make-DecBody (DecBody-simd-ops res)
+      (reverse-off-lists (map-keys (DecBody-simd-offs res)) (DecBody-simd-offs res) (map))
+      (DecBody-xor-offs res) (DecBody-calls res) (DecBody-call-sites res)
+      (DecBody-global-gets res) (DecBody-global-sets res) (DecBody-has-v128 res))))
+
+;; Reverse each accumulated offset list inside simd-offs map into source order.
+(def- reverse-off-lists ((ks (list i64)) (src (map i64 (list i64))) (dst (map i64 (list i64)))) -> (map i64 (list i64))
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (reverse-off-lists (cdr ks) src (put dst k (reverse (get src k)))))))
+
+;; Resolved named Wasm function entry pairing its module, function index, and body.
+(struct NamedBody (mod WasmMod) (fidx i64) (body WasmBody))
+
+;; Resolve unique function name from Wasm custom name section and validate its local body index.
+(def- get-named-body-info ((wasm-bytes str) (func-name str)) -> NamedBody
+  (let* ((mod (parse-wasm-module wasm-bytes))
+         (fnames (WasmMod-func-names mod))
+         (_ (chk (has fnames func-name) (cat "Function \"" func-name "\" not found in Wasm name section")))
+         (idxs (get fnames func-name))
+         (_ (chk-eq-i (len idxs) 1 (cat "Ambiguous duplicate Wasm name \"" func-name "\"")))
+         (fidx (car idxs))
+         (li (fx- fidx (WasmMod-imported-funcs mod)))
+         (bodies (WasmMod-bodies mod))
+         (_ (chk (and (fx>= li 0) (fx< li (len bodies))) (cat "Function \"" func-name "\" local index out of range"))))
+    (make-NamedBody mod fidx (at bodies li))))
+
+;; Enqueue unseen callees into BFS queue vector and visited map.
+(def- bfs-push-callees ((ks (list i64)) (seen (map i64 bool)) (q (vec i64))) -> (pair (map i64 bool) (vec i64))
+  (if (null ks)
+    (cons seen q)
+    (let ((nxt (car ks)))
+      (if (has seen nxt)
+        (bfs-push-callees (cdr ks) seen q)
+        (bfs-push-callees (cdr ks) (put seen nxt t) (vec-push q nxt))))))
+
+;; BFS over decoded call/return_call edges using O(1) index cursor.
+(def- bfs-reaches ((mod WasmMod) (target i64) (seen (map i64 bool)) (q (vec i64)) (qi i64)) -> bool
+  (if (fx>= qi (len q))
+    nil
+    (let ((cur (at q qi)))
+      (if (fx= cur target)
+        t
+        (let ((li (fx- cur (WasmMod-imported-funcs mod)))
+              (bodies (WasmMod-bodies mod)))
+          (if (or (fx< li 0) (fx>= li (len bodies)))
+            (bfs-reaches mod target seen q (fx+ qi 1))
+            (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+                   (st (bfs-push-callees (map-keys (DecBody-calls dec)) seen q)))
+              (bfs-reaches mod target (car st) (cdr st) (fx+ qi 1)))))))))
+
+;; Assert exported function reaches target-fidx via decoded call/return_call edges.
+(def- assert-export-reaches ((mod WasmMod) (exp-name str) (target-fidx i64)) -> bool
+  (let* ((exps (WasmMod-exports mod))
+         (_ (chk (has exps exp-name) (cat "Missing export \"" exp-name "\"")))
+         (start (get exps exp-name)))
+    (chk (bfs-reaches mod target-fidx (put (map) start t) (vec start) 0)
+         (cat "Export \"" exp-name "\" does not reach audited function index " (str target-fidx)))))
+
+;; Count bodies with SIMD ops, any f64x2/bitmask, and both op-a and op-b.
+(def- count-simd-loop ((bodies (vec WasmBody)) (i i64) (op-a i64) (op-b i64)
+                       (both i64) (any-simd i64) (any-f64 i64)) -> (vec i64)
+  (if (fx>= i (len bodies))
+    (vec both any-simd any-f64)
+    (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies i))))
+           (ops (DecBody-simd-ops dec))
+           (ks (map-keys ops))
+           (has-any (or (fx> (len ks) 0) (DecBody-has-v128 dec)))
+           (has-f64 (any-f64x2-p ks))
+           (has-both (and (has ops op-a) (has ops op-b))))
+      (count-simd-loop bodies (fx+ i 1) op-a op-b
+        (if has-both (fx+ both 1) both)
+        (if has-any (fx+ any-simd 1) any-simd)
+        (if has-f64 (fx+ any-f64 1) any-f64)))))
+
+;; Return true if any sub-opcode in ks is f64x2.* or i64x2.bitmask.
+(def- any-f64x2-p ((ks (list i64))) -> bool
+  (cond
+    ((null ks) nil)
+    ((f64x2-or-mask-p (car ks)) t)
+    (t (any-f64x2-p (cdr ks)))))
+
+;; Return (vec both any-simd any-f64x2-or-mask) across entire Wasm module.
+(def- count-simd-bodies ((wasm-bytes str) (op-a i64) (op-b i64)) -> (vec i64)
+  (let ((mod (parse-wasm-module wasm-bytes)))
+    (count-simd-loop (WasmMod-bodies mod) 0 op-a op-b 0 (if (WasmMod-has-simd-tg mod) 1 0) 0)))
+
+;; Add all global indices from OffIdx list into map.
+(def- add-gidxs ((xs (list OffIdx)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null xs) acc (add-gidxs (cdr xs) (put acc (OffIdx-idx (car xs)) t))))
+
+;; Scan one helper's function indices to collect shadow-frame globals.
+(def- collect-helper-globals ((mod WasmMod) (idxs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null idxs)
+    acc
+    (let* ((li (fx- (car idxs) (WasmMod-imported-funcs mod)))
+           (bodies (WasmMod-bodies mod)))
+      (if (or (fx< li 0) (fx>= li (len bodies)))
+        (collect-helper-globals mod (cdr idxs) acc)
+        (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+               (acc1 (add-gidxs (DecBody-global-sets dec) acc))
+               (acc2 (add-gidxs (DecBody-global-gets dec) acc1)))
+          (collect-helper-globals mod (cdr idxs) acc2))))))
+
+;; Walk function-name map to discover $fp/$ssp shadow-frame globals from __wasm_pro* and non-__wasm_epi1 __wasm_epi*.
+(def- frame-globals-loop ((mod WasmMod) (names (list str)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (if (or (s/starts-with nm "__wasm_pro")
+              (and (s/starts-with nm "__wasm_epi") (not (equal nm "__wasm_epi1"))))
+        (frame-globals-loop mod (cdr names) (collect-helper-globals mod (get (WasmMod-func-names mod) nm) acc))
+        (frame-globals-loop mod (cdr names) acc)))))
+
+;; Dynamically discover compacted shadow-frame global indices ($fp/$ssp).
+(def- get-frame-global-indices ((mod WasmMod)) -> (map i64 bool)
+  (frame-globals-loop mod (map-keys (WasmMod-func-names mod)) (map)))
+
+;; Collect names of __wasm_pro* and __wasm_epi* helpers called by dec.
+(def- called-frame-helpers-loop ((fnames (map str (list i64))) (names (list str)) (calls (map i64 bool))
+                                 (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (if (or (s/starts-with nm "__wasm_pro") (s/starts-with nm "__wasm_epi"))
+        (called-frame-helpers-loop fnames (cdr names) calls (add-if-called nm (get fnames nm) calls acc))
+        (called-frame-helpers-loop fnames (cdr names) calls acc)))))
+
+;; Append nm once per matching called index.
+(def- add-if-called ((nm str) (idxs (list i64)) (calls (map i64 bool)) (acc (list str))) -> (list str)
+  (if (null idxs)
+    acc
+    (add-if-called nm (cdr idxs) calls (if (has calls (car idxs)) (cons nm acc) acc))))
+
+;; Return list of __wasm_pro* / __wasm_epi* helper names called by dec.
+(def- get-called-frame-helpers ((mod WasmMod) (dec DecBody)) -> (list str)
+  (called-frame-helpers-loop (WasmMod-func-names mod) (map-keys (WasmMod-func-names mod)) (DecBody-calls dec) nil))
+
+;; Summary of outlined/inline frame prologue and global activity inside a Wasm body.
+(struct FrameAct
+  (pro-helpers (list str))
+  (epi-helpers (list str))
+  (pro-offs (list i64))
+  (epi-offs (list i64))
+  (fg-gets (list OffIdx))
+  (fg-sets (list OffIdx))
+  (min-pro-off i64))
+
+;; Populate index -> name maps for __wasm_pro* and __wasm_epi* helpers.
+(def- map-idxs-to-name ((idxs (list i64)) (nm str) (m (map i64 str))) -> (map i64 str)
+  (if (null idxs) m (map-idxs-to-name (cdr idxs) nm (put m (car idxs) nm))))
+
+;; Build (pro-map . epi-map) from module function-name map.
+(def- build-frame-helper-maps ((fnames (map str (list i64))) (names (list str))
+                               (pm (map i64 str)) (em (map i64 str))) -> (pair (map i64 str) (map i64 str))
+  (if (null names)
+    (cons pm em)
+    (let ((nm (car names)))
+      (cond
+        ((s/starts-with nm "__wasm_pro")
+         (build-frame-helper-maps fnames (cdr names) (map-idxs-to-name (get fnames nm) nm pm) em))
+        ((s/starts-with nm "__wasm_epi")
+         (build-frame-helper-maps fnames (cdr names) pm (map-idxs-to-name (get fnames nm) nm em)))
+        (t (build-frame-helper-maps fnames (cdr names) pm em))))))
+
+;; Filter OffIdx entries whose idx is in frame-globals.
+(def- filter-fg ((xs (list OffIdx)) (fgs (map i64 bool)) (acc (list OffIdx))) -> (list OffIdx)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (filter-fg (cdr xs) fgs (if (has fgs (OffIdx-idx x)) (cons x acc) acc)))))
+
+;; Compute minimum offset across integer list (or 999999999 when empty).
+(def- min-off ((xs (list i64)) (cur i64)) -> i64
+  (if (null xs) cur (min-off (cdr xs) (if (fx< (car xs) cur) (car xs) cur))))
+
+;; Extract offsets from OffIdx list.
+(def- offidx-offs ((xs (list OffIdx)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (offidx-offs (cdr xs) (cons (OffIdx-off (car xs)) acc))))
+
+;; Partition call-sites into prologue and epilogue helpers + offsets.
+(def- scan-frame-calls ((cs (list OffIdx)) (pm (map i64 str)) (em (map i64 str))
+                        (ph (list str)) (eh (list str)) (po (list i64)) (eo (list i64))) -> (vec any)
+  (if (null cs)
+    (vec (reverse ph) (reverse eh) (reverse po) (reverse eo))
+    (let* ((c (car cs))
+           (fidx (OffIdx-idx c))
+           (off (OffIdx-off c)))
+      (cond
+        ((has pm fidx) (scan-frame-calls (cdr cs) pm em (cons (get pm fidx) ph) eh (cons off po) eo))
+        ((has em fidx) (scan-frame-calls (cdr cs) pm em ph (cons (get em fidx) eh) po (cons off eo)))
+        (t (scan-frame-calls (cdr cs) pm em ph eh po eo))))))
+
+;; Inspect both outlined and inline shadow-frame activity with exact byte offsets.
+(def- get-frame-activity ((mod WasmMod) (dec DecBody) (fgs (map i64 bool))) -> FrameAct
+  (let* ((maps (build-frame-helper-maps (WasmMod-func-names mod) (map-keys (WasmMod-func-names mod)) (map) (map)))
+         (sc (scan-frame-calls (DecBody-call-sites dec) (car maps) (cdr maps) nil nil nil nil))
+         (po (at sc 2))
+         (fgg (filter-fg (DecBody-global-gets dec) fgs nil))
+         (fgs2 (filter-fg (DecBody-global-sets dec) fgs nil))
+         (all-pro (append po (offidx-offs fgs2 nil))))
+    (make-FrameAct (at sc 0) (at sc 1) po (at sc 3) fgg fgs2 (min-off all-pro 999999999))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Fail-closed decoder unit self-tests (100% parity with original JS)
+;; ---------------------------------------------------------------------------
+
+;; Encode a short ASCII string (< 128 bytes) with 1-byte ULEB128 length prefix.
+(def- enc-str-b ((s str)) -> str
+  (cat (bytes-of (list (len s))) s))
+
+;; Encode a short Wasm section (< 128 bytes) with id and 1-byte length.
+(def- enc-sec-b ((id i64) (payload str)) -> str
+  (cat (bytes-of (list id (len payload))) payload))
+
+;; Encode a short Wasm body (< 128 bytes) with 1-byte length prefix.
+(def- enc-body-b ((body str)) -> str
+  (cat (bytes-of (list (len body))) body))
+
+;; Self-test group 1 & 2: immediates, multi-byte memidx, invalid opcodes/SLEB/nesting/headers/v128.
+(def- self-test-decoder-core () -> bool !try
+  (let* ((hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+         (synth (bytes-of (list 0 210 253 73 26
+                                68 253 73 253 196 1 0 0 0 26
+                                65 0 40 66 0 253 73 26
+                                65 0 40 66 0 253 196 1 26
+                                63 128 0 26
+                                65 0 64 128 0 26 11)))
+         (resume (bytes-of (list 0 63 128 1 26 65 0 64 253 1 26 253 73 26 11)))
+         (dup-nm (cat hdr (bytes-of (list 10 7 2 2 0 11 2 0 11
+                                          0 14 4 110 97 109 101
+                                          1 7 2 0 1 102 1 1 102))))
+         (v128-loc (cat hdr (bytes-of (list 10 6 1 4 1 1 123 11))))
+         (v128-blk (cat hdr (bytes-of (list 10 9 1 7 0 2 123 0 11 26 11))))
+         (v128-glb (cat hdr (bytes-of (list 6 22 1 123 0 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11)))))
+    (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full synth)))) 0 "ignore target bytes in immediates")
+    (chk (has (DecBody-simd-ops (decode-func-body-full resume)) 73) "resume after multi-byte memory.size/grow")
+    (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full (bytes-of (list 0 63 254 1 26 11)))))) 0 "multi-byte memory.size")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 254 11)))) "Unsupported Wasm opcode" "0xfe")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 1 1 99 253 73 11)))) "Unsupported valtype" "0x63 local")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 28 1 100 253 73 11)))) "Unsupported valtype" "0x64 select")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 2 99 253 73 11 11)))) "negative SLEB33" "0x63 block")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 2 100 253 73 11 11)))) "negative SLEB33" "0x64 block")
+    (chk (has (DecBody-simd-ops (decode-func-body-full (bytes-of (list 0 253 140 1 11)))) 140) "accept i16x8.shr_s")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 253 154 1 11)))) "Unsupported 0xfd SIMD" "reserved 0x9a")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 253 201 128 128 128 128 0 11)))) "overlong ULEB128" "overlong uleb")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 65 128 128 128 128 128 0 11)))) "overlong SLEB32" "overlong sleb")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 253 12)))) "truncated fixed immediate" "trunc v128.const")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 2 64 11)))) "unbalanced control nesting" "unbalanced")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 2 64 24 0 11)))) "delegate outside try" "del in blk")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 6 64 7 0 24 0 11)))) "delegate outside try" "del in catch")
+    (chk-throws (lambda () (decode-func-body-full (bytes-of (list 0 5 11)))) "else outside if" "else")
+    (chk-throws (lambda () (parse-wasm-module (bytes-of (list 0 97)))) "invalid Wasm magic" "short hdr")
+    (chk-throws (lambda () (parse-wasm-module (bytes-of (list 0 97 115 110 1 0 0 0)))) "invalid Wasm magic" "bad magic")
+    (chk-throws (lambda () (parse-wasm-module (bytes-of (list 0 97 115 109 2 0 0 0)))) "invalid Wasm magic" "bad ver")
+    (chk-throws (lambda () (parse-wasm-module (cat hdr (bytes-of (list 10 2 0 255))))) "trailing bytes in code" "code trail")
+    (chk-throws (lambda () (parse-wasm-module (cat hdr (bytes-of (list 0 2 5 97 10 1 0))))) "truncated fixed immediate" "sec overread")
+    (chk-throws (lambda () (get-named-body-info dup-nm "f")) "Ambiguous duplicate Wasm name" "dup name")
+    (chk (fx> (at (count-simd-bodies v128-loc 73 196) 1) 0) "v128 local counts as SIMD")
+    (chk (fx> (at (count-simd-bodies v128-blk 73 196) 1) 0) "v128 blocktype counts as SIMD")
+    (chk (fx> (at (count-simd-bodies v128-glb 73 196) 1) 0) "v128 global counts as SIMD")
+    t))
+
+;; Self-test group 3 & 4: f64x2 classification + synthetic 1-import frame-global/activity unit test.
+(def- self-test-decoder-frame () -> bool
+  (let* ((f64-cases (list (cons 33 (list 0 253 33 0 11)) (cons 34 (list 0 253 34 0 11))
+                          (cons 94 (list 0 253 94 11)) (cons 95 (list 0 253 95 11))
+                          (cons 116 (list 0 253 116 11)) (cons 117 (list 0 253 117 11))
+                          (cons 122 (list 0 253 122 11)) (cons 148 (list 0 253 148 1 11))
+                          (cons 252 (list 0 253 252 1 11)) (cons 253 (list 0 253 253 1 11))
+                          (cons 254 (list 0 253 254 1 11)) (cons 255 (list 0 253 255 1 11))))
+         (_ (check-f64-cases f64-cases))
+         (hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+         (nm-sub (cat (bytes-of (list 5))
+                      (cat (bytes-of (list 0)) (enc-str-b "imp_fn")
+                           (cat (bytes-of (list 1)) (enc-str-b "__wasm_pro")
+                                (cat (bytes-of (list 2)) (enc-str-b "__wasm_epi1")
+                                     (cat (bytes-of (list 3)) (enc-str-b "caller_fn")
+                                          (cat (bytes-of (list 4)) (enc-str-b "inline_pro_fn"))))))))
+         (nm-sec (cat (enc-str-b "name") (cat (bytes-of (list 1 (len nm-sub))) nm-sub)))
+         (synth-mod
+          (cat hdr
+               (cat (enc-sec-b 1 (bytes-of (list 1 96 0 0)))
+                    (cat (enc-sec-b 2 (cat (bytes-of (list 1)) (cat (enc-str-b "e") (cat (enc-str-b "i") (bytes-of (list 0 0))))))
+                         (cat (enc-sec-b 3 (bytes-of (list 4 0 0 0 0)))
+                              (cat (enc-sec-b 10
+                                     (cat (bytes-of (list 4))
+                                          (cat (enc-body-b (bytes-of (list 0 35 2 36 2 35 3 36 3 11)))
+                                               (cat (enc-body-b (bytes-of (list 0 65 1 36 4 35 2 36 2 11)))
+                                                    (cat (enc-body-b (bytes-of (list 0 16 1 253 73 65 1 36 4 35 3 36 3 16 0 11)))
+                                                         (enc-body-b (bytes-of (list 0 35 3 36 3 253 73 11))))))))
+                                   (enc-sec-b 0 nm-sec)))))))
+         (sc (get-named-body-info synth-mod "caller_fn"))
+         (sfg (get-frame-global-indices (NamedBody-mod sc)))
+         (sc-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body sc))))
+         (sc-fr (get-frame-activity (NamedBody-mod sc) sc-dec sfg))
+         (si (get-named-body-info synth-mod "inline_pro_fn"))
+         (si-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body si))))
+         (si-fr (get-frame-activity (NamedBody-mod si) si-dec sfg)))
+    (chk-eq-i (WasmMod-imported-funcs (NamedBody-mod sc)) 1 "synth 1 import")
+    (chk-eq-i (NamedBody-fidx sc) 3 "caller_fn fidx 3")
+    (chk (equal (sort-i64 (map-keys sfg) nil) (list 2 3)) "frame globals [2, 3] excluding __wasm_epi1 $mvn")
+    (chk (equal (get-called-frame-helpers (NamedBody-mod sc) sc-dec) (list "__wasm_pro")) "called frame helpers")
+    (chk (and (fx= (len (DecBody-call-sites sc-dec)) 2)
+              (fx= (OffIdx-off (car (DecBody-call-sites sc-dec))) 1)
+              (fx= (OffIdx-idx (car (DecBody-call-sites sc-dec))) 1)
+              (fx= (OffIdx-off (car (cdr (DecBody-call-sites sc-dec)))) 13)
+              (fx= (OffIdx-idx (car (cdr (DecBody-call-sites sc-dec)))) 0)) "callSites exact")
+    (chk (and (fx= (len (DecBody-global-gets sc-dec)) 1)
+              (fx= (OffIdx-off (car (DecBody-global-gets sc-dec))) 9)
+              (fx= (OffIdx-idx (car (DecBody-global-gets sc-dec))) 3)
+              (fx= (len (DecBody-global-sets sc-dec)) 2)
+              (fx= (OffIdx-off (car (DecBody-global-sets sc-dec))) 7)
+              (fx= (OffIdx-idx (car (DecBody-global-sets sc-dec))) 4)
+              (fx= (OffIdx-off (car (cdr (DecBody-global-sets sc-dec)))) 11)
+              (fx= (OffIdx-idx (car (cdr (DecBody-global-sets sc-dec)))) 3)) "globalGets/globalSets exact")
+    (chk (and (fx= (len (FrameAct-pro-offs sc-fr)) 1) (fx= (car (FrameAct-pro-offs sc-fr)) 1)
+              (fx= (len (FrameAct-fg-gets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-gets sc-fr))) 9)
+              (fx= (len (FrameAct-fg-sets sc-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets sc-fr))) 11)
+              (fx= (FrameAct-min-pro-off sc-fr) 1)
+              (fx< (FrameAct-min-pro-off sc-fr) (fx- (car (get (DecBody-simd-offs sc-dec) 73)) 1)))
+         "caller_fn outlined prologue before f64x2.lt")
+    (chk (null (get-called-frame-helpers (NamedBody-mod si) si-dec)) "inline_pro_fn 0 helper calls")
+    (chk (and (fx= (len (DecBody-global-gets si-dec)) 1)
+              (fx= (OffIdx-off (car (DecBody-global-gets si-dec))) 1)
+              (fx= (OffIdx-idx (car (DecBody-global-gets si-dec))) 3)
+              (fx= (len (DecBody-global-sets si-dec)) 1)
+              (fx= (OffIdx-off (car (DecBody-global-sets si-dec))) 3)
+              (fx= (OffIdx-idx (car (DecBody-global-sets si-dec))) 3)) "inline_pro_fn globalGets/globalSets exact")
+    (chk (and (fx= (len (FrameAct-fg-sets si-fr)) 1) (fx= (OffIdx-off (car (FrameAct-fg-sets si-fr))) 3)
+              (fx< (FrameAct-min-pro-off si-fr) (fx- (car (get (DecBody-simd-offs si-dec) 73)) 1)))
+         "inline_pro_fn inline global.set before f64x2.lt")
+    t))
+
+;; Verify each f64x2 synthetic body decodes and classifies as f64x2-or-mask.
+(def- check-f64-cases ((cs (list (pair i64 (list i64))))) -> bool
+  (if (null cs)
+    t
+    (let* ((sub-op (car (car cs)))
+           (ops (DecBody-simd-ops (decode-func-body-full (bytes-of (cdr (car cs)))))))
+      (chk (and (has ops sub-op) (any-f64x2-p (map-keys ops))) (cat "f64x2 classify " (str sub-op)))
+      (check-f64-cases (cdr cs)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Isolated Wasm32 test fixtures, compiler driver, and shim runner
+;; ---------------------------------------------------------------------------
+
+;; Compile one Alien source file to a wasm32 --lib --caps none --strict-types -O2 module.
+(def- compile-wasm ((src-path str) (out-path str) (extra (list str))) -> str (!fs-ro !exec)
+  (let* ((argv (append (list "build/alien" "--target" "wasm32" "--lib" "--caps" "none" "--strict-types" "-O2")
+                       (append extra (list "--lib-dir" "lib" "--file" src-path "--out-obj" out-path))))
+         (rr (sh/exec-cmd argv "")))
+    (chk (fx= (at rr 0) 0) (cat "compile-wasm failed for " src-path ": " (at rr 2)))
+    (read-file out-path)))
+
+;; Build one JSON shim call spec object.
+(def- call-spec ((fn-name str) (args (vec i64))) -> str
+  (cat "{\"fn\":" (j/encode fn-name) ",\"args\":" (j/encode args) "}"))
+
+;; Build one JSON shim module entry object.
+(def- mod-spec ((path str) (calls (list str))) -> str
+  (cat "{\"path\":" (j/encode path) ",\"calls\":[" (string-join calls ",") "]}"))
+
+;; Run tests/web/games_v10_wasm_shim.mjs under runtime-bin with optional flag and return parsed output vector.
+(def- run-wasm-shim ((rt-bin str) (flag str) (specs (list str))) -> (pair str (vec any)) !exec
+  (let* ((argv (if (fx> (len flag) 0)
+                 (list rt-bin "tests/web/games_v10_wasm_shim.mjs" flag)
+                 (list rt-bin "tests/web/games_v10_wasm_shim.mjs")))
+         (payload (cat "[" (string-join specs ",") "]"))
+         (rr (sh/exec-cmd argv payload)))
+    (chk (fx= (at rr 0) 0) (cat "games_v10_wasm_shim failed (" rt-bin "): " (at rr 2)))
+    (let ((dec (j/decode (at rr 1))))
+      (chk (eq (car dec) 'ok) "games_v10_wasm_shim invalid JSON")
+      (cons (j/jget-str (cdr dec) "bun" "") (j/jget-vec (cdr dec) "out" (vec))))))
+
+;; Assert one module's single call returned exact integer want with 0 imports.
+(def- chk-call-val ((res-vec (vec any)) (mi i64) (ci i64) (want i64) (label str)) -> bool
+  (let* ((entry (at res-vec mi))
+         (vals (j/jget-vec entry "vals" (vec)))
+         (c (at vals ci)))
+    (chk-eq-i (j/jget-int entry "imps" -1) 0 (cat label " 0 imports"))
+    (chk (j/jget-bool c "ok" nil) (cat label " threw: " (j/jget-str c "err" "")))
+    (chk-eq-i (j/jget-int c "v" -999999) want label)))
+
+;; Assert one module's single call trapped with WebAssembly.RuntimeError.
+(def- chk-call-trap ((res-vec (vec any)) (mi i64) (ci i64) (label str)) -> bool
+  (let* ((entry (at res-vec mi))
+         (c (at (j/jget-vec entry "vals" (vec)) ci)))
+    (chk (and (not (j/jget-bool c "ok" t)) (j/jget-bool c "trap" nil)) (cat label " expected RuntimeError trap"))))
+
+;; Write the 7 isolated test .aln sources into tmp directory.
+(def- write-isolated-sources ((tmp str)) -> bool !fs
+  (let ((mk-vecs "  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)) (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))) ")
+        (cold-fn "(def- cold-alloc ((n i64)) -> i64 (let ((v (f64-vec-make (if (fx> n 0) n 1) 0.0))) (f64-vec-len v)))\n"))
+    (write-file (cat tmp "/only_find_hit.aln")
+      (cat "(def- find-hit-9 ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64) (flag i64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)) (c (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0))) (if c (if (fx= flag 0) j (fx+ j 100)) (find-hit-9 xs ys (fx+ j 1) n xi yi flag))) n))\n"
+           "(def- run-pos ((flag i64)) -> i64\n" mk-vecs "(find-hit-9 xs ys 0 9 0.0 0.0 flag)))\n"
+           "(export-c \"run_pos\" run-pos ((flag i32)) -> i32)\n"))
+    (write-file (cat tmp "/only_rejected.aln")
+      (cat "(def- find-hit-rej ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64) (flag i64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)) (c (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0))) (if (not (fx= flag 0)) (if c j (fx+ j 100)) (find-hit-rej xs ys (fx+ j 1) n xi yi flag))) n))\n"
+           "(def- run-rej ((flag i64)) -> i64\n" mk-vecs "(find-hit-rej xs ys 0 9 0.0 0.0 flag)))\n"
+           "(export-c \"run_rej\" run-rej ((flag i32)) -> i32)\n"))
+    (write-file (cat tmp "/only_dir_ret.aln")
+      (cat "(def- find-hit-dir ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-dir xs ys (fx+ j 1) n xi yi))) n))\n"
+           "(def- run-dir () -> i64\n" mk-vecs "(find-hit-dir xs ys 0 9 0.0 0.0)))\n"
+           "(export-c \"run_dir\" run-dir () -> i32)\n"))
+    (write-file (cat tmp "/only_cold_dir.aln")
+      (cat cold-fn "(def- find-hit-cold ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-cold xs ys (fx+ j 1) n xi yi))) (fx+ (cold-alloc n) 1)))\n"
+           "(def- cold-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64\n"
+           "  (if (fx< i iters) (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0))) (cold-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-cold xs ys 0 9 xi 0.0))))) acc))\n"
+           "(def- run-cold () -> i64\n" mk-vecs "(find-hit-cold xs ys 0 9 0.0 0.0)))\n"
+           "(def- run-cold-loop ((iters i64)) -> i64\n" mk-vecs "(cold-loop xs ys 0 iters 0)))\n"
+           "(export-c \"run_cold\" run-cold () -> i32)\n(export-c \"run_cold_loop\" run-cold-loop ((iters i32)) -> i32)\n"))
+    (write-file (cat tmp "/only_framed_dir.aln")
+      (cat cold-fn "(def- find-hit-framed ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-framed xs ys (fx+ j 1) n xi yi))) (fx+ (cold-alloc n) (f64->int (f64-vec-ref xs 0)))))\n"
+           "(def- framed-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64\n"
+           "  (if (fx< i iters) (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0))) (framed-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-framed xs ys 0 9 xi 0.0))))) acc))\n"
+           "(def- run-framed () -> i64\n" mk-vecs "(find-hit-framed xs ys 0 9 0.0 0.0)))\n"
+           "(def- run-framed-loop ((iters i64)) -> i64\n" mk-vecs "(framed-loop xs ys 0 iters 0)))\n"
+           "(export-c \"run_framed\" run-framed () -> i32)\n(export-c \"run_framed_loop\" run-framed-loop ((iters i32)) -> i32)\n"))
+    (write-file (cat tmp "/only_rec_dir.aln")
+      (cat "(def- cold-rec ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (cold-rec (fx- n 1)))))\n"
+           "(def- find-hit-rec ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64\n"
+           "  (if (fx< j n) (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi))) (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j (find-hit-rec xs ys (fx+ j 1) n xi yi))) (fx+ (cold-rec n) 1)))\n"
+           "(def- run-rec () -> i64\n" mk-vecs "(find-hit-rec xs ys 0 9 0.0 0.0)))\n"
+           "(export-c \"run_rec\" run-rec () -> i32)\n"))
+    (write-file (cat tmp "/only_ptw2.aln")
+      (cat "(def- ro-peek ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64)) -> i64\n"
+           "  (if (fx< j n) (if (f64< (f64+ (f64-vec-ref xs j) (f64-vec-ref ys j)) 0.0) j (ro-peek xs ys (fx+ j 1) n)) n))\n"
+           "(def- bump2-inner ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64) (t i64) (ticks i64)) -> f64\n"
+           "  (let ((h (ro-peek xs ys i n))) (if (fx>= h n) (bump2-outer xs ys (fx+ i 1) n t ticks) (bump2-inner (f64-vec-set xs h (f64+ (f64-vec-ref xs h) 1.0)) (f64-vec-set ys h (f64+ (f64-vec-ref ys h) 2.0)) (fx+ h 1) n t ticks))))\n"
+           "(def- bump2-outer ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64) (t i64) (ticks i64)) -> f64\n"
+           "  (if (fx< i n) (bump2-inner (f64-vec-set xs i (f64+ (f64-vec-ref xs i) 1.0)) (f64-vec-set ys i (f64+ (f64-vec-ref ys i) 2.0)) (fx+ i 1) n t ticks) (if (fx< (fx+ t 1) ticks) (bump2-outer xs ys 0 n (fx+ t 1) ticks) (f64+ (f64-vec-ref xs 0) (f64-vec-ref ys 0)))))\n"
+           "(def- run-ptw2 ((n i64) (ticks i64)) -> i64 (f64->int (bump2-outer (f64-vec-make n -5.0) (f64-vec-make n -5.0) 0 n 0 ticks)))\n"
+           "(export-c \"run_ptw2\" run-ptw2 ((n i32) (ticks i32)) -> i32)\n"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 7. PTW caller instruction scanner & aliasing patch builder
+;; ---------------------------------------------------------------------------
+
+;; Decoded caller instruction span (opcode, immediate argument, start/end offsets).
+(struct CallerIns (op i64) (arg i64) (start i64) (end i64))
+
+;; Decode run-ptw2 instructions to locate call bump2-outer and its preceding arg0/arg1 spans.
+(def- scan-caller-insts ((body str) (p i64) (end i64) (acc (vec CallerIns))) -> (vec CallerIns)
+  (if (fx>= p end)
+    acc
+    (let* ((start p)
+           (op (byte body p))
+           (p1 (fx+ p 1)))
+      (cond
+        ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+         (let ((rb (decode-blocktype body p1 end)))
+           (scan-caller-insts body (car rb) end (vec-push acc (make-CallerIns op -1 start (car rb))))))
+        ((or (fx= op 16) (fx= op 18) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 12) (fx= op 13))
+         (let ((ra (read-uleb body p1 end)))
+           (scan-caller-insts body (cdr ra) end (vec-push acc (make-CallerIns op (car ra) start (cdr ra))))))
+        ((and (fx>= op 40) (fx<= op 62))
+         (let ((np (skip-memarg body p1 end)))
+           (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+        ((fx= op 65)
+         (let ((np (skip-sleb body p1 end 32 nil)))
+           (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+        ((fx= op 66)
+         (let ((np (skip-sleb body p1 end 64 nil)))
+           (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+        ((fx= op 67) (scan-caller-insts body (fx+ p1 4) end (vec-push acc (make-CallerIns op -1 start (fx+ p1 4)))))
+        ((fx= op 68) (scan-caller-insts body (fx+ p1 8) end (vec-push acc (make-CallerIns op -1 start (fx+ p1 8)))))
+        (t (scan-caller-insts body p1 end (vec-push acc (make-CallerIns op -1 start p1))))))))
+
+;; Find index of `call target-fidx` inside decoded caller instruction vector.
+(def- find-call-idx ((ins (vec CallerIns)) (i i64) (target-fidx i64)) -> i64
+  (cond
+    ((fx>= i (len ins)) -1)
+    ((and (fx= (CallerIns-op (at ins i)) 16) (fx= (CallerIns-arg (at ins i)) target-fidx)) i)
+    (t (find-call-idx ins (fx+ i 1) target-fidx))))
+
+;; Build ptw2TrapTwin (bump2-outer__pwf -> unreachable) and ptw2AliasCaller (run-ptw2 passes (v2, v2)).
+(def- build-ptw2-mutants ((ptw2-simd str) (tmp str)) -> (pair str str) !fs
+  (let* ((caller (get-named-body-info ptw2-simd "run-ptw2"))
+         (wrap (get-named-body-info ptw2-simd "bump2-outer"))
+         (twin (get-named-body-info ptw2-simd "bump2-outer__pwf"))
+         (_ (assert-export-reaches (NamedBody-mod wrap) "run_ptw2" (NamedBody-fidx twin)))
+         (wrap-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body wrap))))
+         (_ (chk-eq-i (len (DecBody-xor-offs wrap-dec)) 1 "2-param PTW wrapper must emit 1 i64.xor alias guard"))
+         (twin-b (WasmBody-bytes (NamedBody-body twin)))
+         (tl (read-uleb twin-b 0 (len twin-b)))
+         (tp (car (parse-locals twin-b (cdr tl) (car tl) (len twin-b) nil)))
+         (twin-abs (fx+ (WasmBody-off (NamedBody-body twin)) tp))
+         (twin-span (fx- (fx- (len twin-b) tp) 1))
+         (trap-bytes (patch-byte (patch-span-nop ptw2-simd twin-abs twin-span (bytes-of (list 0)))
+                                 (fx+ (WasmBody-off (NamedBody-body twin)) (fx- (len twin-b) 1)) 11))
+         (caller-b (WasmBody-bytes (NamedBody-body caller)))
+         (cl (read-uleb caller-b 0 (len caller-b)))
+         (cp (car (parse-locals caller-b (cdr cl) (car cl) (len caller-b) nil)))
+         (ins (scan-caller-insts caller-b cp (len caller-b) (vec)))
+         (cidx (find-call-idx ins 0 (NamedBody-fidx wrap)))
+         (_ (chk (fx>= cidx 7) "Expected call to bump2-outer with 6 args in run-ptw2"))
+         (arg1 (at ins (fx- cidx 5)))
+         (arg0-ld (at ins (fx- cidx 6)))
+         (arg0-bs (at ins (fx- cidx 7)))
+         (_ (chk-eq-i (CallerIns-op arg1) 32 "arg1 must be local.get v2"))
+         (_ (chk-eq-i (CallerIns-op arg0-ld) 41 "arg0 must be i64.load v1"))
+         (_ (chk-eq-i (CallerIns-op arg0-bs) 32 "arg0 base must be local.get"))
+         (arg1-bytes (sub caller-b (CallerIns-start arg1) (CallerIns-end arg1)))
+         (arg0-span (fx- (CallerIns-end arg0-ld) (CallerIns-start arg0-bs)))
+         (alias-bytes (patch-span-nop trap-bytes (fx+ (WasmBody-off (NamedBody-body caller)) (CallerIns-start arg0-bs))
+                                      arg0-span arg1-bytes))
+         (trap-p (cat tmp "/ptw2_trap.wasm"))
+         (alias-p (cat tmp "/ptw2_alias.wasm")))
+    (write-file trap-p trap-bytes)
+    (write-file alias-p alias-bytes)
+    (cons trap-p alias-p)))
+
+;; ---------------------------------------------------------------------------
+;; 8. Static audits & mutation builders for all isolated + full modules
+;; ---------------------------------------------------------------------------
+
+;; Check whether any offset in list satisfies off > limit.
+(def- any-off-gt ((xs (list i64)) (limit i64)) -> bool
+  (cond ((null xs) nil) ((fx> (car xs) limit) t) (t (any-off-gt (cdr xs) limit))))
+
+;; Check whether every OffIdx in list satisfies off > limit.
+(def- all-offidx-gt ((xs (list OffIdx)) (limit i64)) -> bool
+  (cond ((null xs) t) ((fx<= (OffIdx-off (car xs)) limit) nil) (t (all-offidx-gt (cdr xs) limit))))
+
+;; Check whether any OffIdx in list satisfies off > limit.
+(def- any-offidx-gt ((xs (list OffIdx)) (limit i64)) -> bool
+  (cond ((null xs) nil) ((fx> (OffIdx-off (car xs)) limit) t) (t (any-offidx-gt (cdr xs) limit))))
+
+;; Audit cold/framed/rec modules and write their f64x2.lt -> eq/gt mutated copies.
+(def- audit-frame-variants ((cold-b str) (framed-b str) (rec-b str) (tmp str)) -> (vec str) !fs
+  (let* ((ci (get-named-body-info cold-b "find-hit-cold"))
+         (rc-i (get-named-body-info cold-b "run-cold"))
+         (cl-i (get-named-body-info cold-b "cold-loop"))
+         (_ (assert-export-reaches (NamedBody-mod ci) "run_cold" (NamedBody-fidx ci)))
+         (_ (assert-export-reaches (NamedBody-mod ci) "run_cold_loop" (NamedBody-fidx cl-i)))
+         (_ (assert-export-reaches (NamedBody-mod ci) "run_cold_loop" (NamedBody-fidx ci)))
+         (cfg (get-frame-global-indices (NamedBody-mod ci)))
+         (_ (chk (fx>= (len (map-keys cfg)) 2) "coldSimd must discover >= 2 frame globals"))
+         (rc-fr (get-frame-activity (NamedBody-mod ci) (decode-func-body-full (WasmBody-bytes (NamedBody-body rc-i))) cfg))
+         (_ (chk (and (fx> (len (FrameAct-pro-helpers rc-fr)) 0) (fx> (len (FrameAct-epi-helpers rc-fr)) 0))
+                 "Non-vacuity: run-cold must call __wasm_pro* and __wasm_epi*"))
+         (_ (chk (has (DecBody-calls (decode-func-body-full (WasmBody-bytes (NamedBody-body cl-i)))) (NamedBody-fidx ci))
+                 "cold-loop must call find-hit-cold directly"))
+         (c-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body ci))))
+         (c-fr (get-frame-activity (NamedBody-mod ci) c-dec cfg))
+         (_ (chk (null (get-called-frame-helpers (NamedBody-mod ci) c-dec)) "find-hit-cold 0 frame helpers"))
+         (_ (chk (and (null (FrameAct-fg-gets c-fr)) (null (FrameAct-fg-sets c-fr))) "find-hit-cold 0 inline frame globals"))
+         (c-lt (get (DecBody-simd-offs c-dec) 73))
+         (_ (chk-eq-i (len c-lt) 1 "find-hit-cold 1 f64x2.lt"))
+         (c-off (fx+ (WasmBody-off (NamedBody-body ci)) (car c-lt)))
+         (fi (get-named-body-info framed-b "find-hit-framed"))
+         (rf-i (get-named-body-info framed-b "run-framed"))
+         (fl-i (get-named-body-info framed-b "framed-loop"))
+         (_ (assert-export-reaches (NamedBody-mod fi) "run_framed" (NamedBody-fidx fi)))
+         (_ (assert-export-reaches (NamedBody-mod fi) "run_framed_loop" (NamedBody-fidx fl-i)))
+         (_ (assert-export-reaches (NamedBody-mod fi) "run_framed_loop" (NamedBody-fidx fi)))
+         (ffg (get-frame-global-indices (NamedBody-mod fi)))
+         (_ (chk (fx>= (len (map-keys ffg)) 2) "framedSimd must discover >= 2 frame globals"))
+         (_ (chk (fx> (len (FrameAct-pro-helpers (get-frame-activity (NamedBody-mod fi)
+                   (decode-func-body-full (WasmBody-bytes (NamedBody-body rf-i))) ffg))) 0)
+                 "Non-vacuity: run-framed must call __wasm_pro*"))
+         (_ (chk (has (DecBody-calls (decode-func-body-full (WasmBody-bytes (NamedBody-body fl-i)))) (NamedBody-fidx fi))
+                 "framed-loop must call find-hit-framed directly"))
+         (f-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body fi))))
+         (f-fr (get-frame-activity (NamedBody-mod fi) f-dec ffg))
+         (f-lt (get (DecBody-simd-offs f-dec) 73))
+         (_ (chk-eq-i (len f-lt) 1 "find-hit-framed 1 f64x2.lt"))
+         (_ (chk (fx< (FrameAct-min-pro-off f-fr) (fx- (car f-lt) 1)) "find-hit-framed prologue strictly before f64x2.lt"))
+         (_ (chk (or (any-off-gt (FrameAct-epi-offs f-fr) (car f-lt))
+                     (any-offidx-gt (FrameAct-fg-sets f-fr) (car f-lt)))
+                 "find-hit-framed epilogue after f64x2.lt"))
+         (f-off (fx+ (WasmBody-off (NamedBody-body fi)) (car f-lt)))
+         (ri (get-named-body-info rec-b "find-hit-rec"))
+         (rr-i (get-named-body-info rec-b "run-rec"))
+         (_ (assert-export-reaches (NamedBody-mod ri) "run_rec" (NamedBody-fidx ri)))
+         (rfg (get-frame-global-indices (NamedBody-mod ri)))
+         (_ (chk (fx>= (len (map-keys rfg)) 2) "recSimd must discover >= 2 frame globals"))
+         (_ (chk (fx> (len (FrameAct-pro-helpers (get-frame-activity (NamedBody-mod ri)
+                   (decode-func-body-full (WasmBody-bytes (NamedBody-body rr-i))) rfg))) 0)
+                 "Non-vacuity: run-rec must call __wasm_pro*"))
+         (r-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body ri))))
+         (r-fr (get-frame-activity (NamedBody-mod ri) r-dec rfg))
+         (r-lt (get (DecBody-simd-offs r-dec) 73))
+         (_ (chk-eq-i (len r-lt) 1 "find-hit-rec 1 f64x2.lt"))
+         (_ (chk (and (fx> (len (FrameAct-pro-offs r-fr)) 0) (fx> (FrameAct-min-pro-off r-fr) (car r-lt)))
+                 "find-hit-rec shrink-wrapped prologue strictly after f64x2.lt"))
+         (_ (chk (all-offidx-gt (FrameAct-fg-gets r-fr) (car r-lt)) "find-hit-rec 0 frame reads before f64x2.lt"))
+         (_ (chk (any-offidx-gt (FrameAct-fg-sets r-fr) (FrameAct-min-pro-off r-fr)) "find-hit-rec inline $ssp epilogue"))
+         (r-off (fx+ (WasmBody-off (NamedBody-body ri)) (car r-lt)))
+         (p-ceq (cat tmp "/cold_mut_eq.wasm")) (p-cgt (cat tmp "/cold_mut_gt.wasm"))
+         (p-feq (cat tmp "/framed_mut_eq.wasm")) (p-fgt (cat tmp "/framed_mut_gt.wasm"))
+         (p-req (cat tmp "/rec_mut_eq.wasm")) (p-rgt (cat tmp "/rec_mut_gt.wasm")))
+    (write-file p-ceq (patch-byte cold-b c-off 71))
+    (write-file p-cgt (patch-byte cold-b c-off 74))
+    (write-file p-feq (patch-byte framed-b f-off 71))
+    (write-file p-fgt (patch-byte framed-b f-off 74))
+    (write-file p-req (patch-byte rec-b r-off 71))
+    (write-file p-rgt (patch-byte rec-b r-off 74))
+    (vec p-ceq p-cgt p-feq p-fgt p-req p-rgt)))
+
+;; Discover bun binary via BUN_BIN, $HOME/bin/bun, /usr/local/bin/bun, or PATH.
+(def- find-bun-bin () -> (? str) (!fs-ro !exec)
+  (let ((env-b (sh/getenv "BUN_BIN")))
+    (if (not (null env-b))
+      env-b
+      (let* ((home (sh/getenv "HOME"))
+             (hb (if (null home) nil (cat home "/bin/bun"))))
+        (cond
+          ((and (not (null hb)) (sh/exec-p hb)) hb)
+          ((sh/exec-p "/usr/local/bin/bun") "/usr/local/bin/bun")
+          (t (sh/which "bun")))))))
+
+;; Assert all 23 Node/Bun execution results match expected values.
+(def- verify-runtime-results ((res (vec any)) (label str) (include-ptw-muts bool)) -> bool
+  (chk-call-val res 0 0 3 (cat label " pos_simd(0)"))
+  (chk-call-val res 0 1 103 (cat label " pos_simd(1)"))
+  (chk-call-val res 1 0 9 (cat label " mut_lt(0)"))
+  (chk-call-val res 1 1 9 (cat label " mut_lt(1)"))
+  (chk-call-val res 2 0 9 (cat label " mut_mask(0)"))
+  (chk-call-val res 2 1 9 (cat label " mut_mask(1)"))
+  (chk-call-val res 3 0 3 (cat label " dir_simd"))
+  (chk-call-val res 4 0 0 (cat label " dir_mut_gt"))
+  (chk-call-val res 5 0 3 (cat label " cold_orig"))
+  (chk-call-val res 5 1 410941 (cat label " cold_orig_loop"))
+  (chk-call-val res 6 0 10 (cat label " cold_eq"))
+  (chk-call-val res 7 0 0 (cat label " cold_gt"))
+  (chk-call-val res 7 1 100000 (cat label " cold_gt_loop"))
+  (chk-call-val res 8 0 3 (cat label " framed_orig"))
+  (chk-call-val res 8 1 565678 (cat label " framed_orig_loop"))
+  (chk-call-val res 9 0 109 (cat label " framed_eq"))
+  (chk-call-val res 10 0 3 (cat label " framed_gt"))
+  (chk-call-val res 10 1 565678 (cat label " framed_gt_loop"))
+  (chk-call-val res 11 0 3 (cat label " rec_orig"))
+  (chk-call-val res 12 0 10 (cat label " rec_eq"))
+  (chk-call-val res 13 0 3 (cat label " rec_gt_policy_pin"))
+  (chk-call-val res 14 0 -4 (cat label " ptw2_simd"))
+  (chk-call-val res 15 0 3 (cat label " pos_scalar(0)"))
+  (chk-call-val res 15 1 103 (cat label " pos_scalar(1)"))
+  (chk-call-val res 16 0 9 (cat label " rej_simd(0)"))
+  (chk-call-val res 16 1 100 (cat label " rej_simd(1)"))
+  (chk-call-val res 17 0 1 (cat label " full_simd"))
+  (chk-call-val res 18 0 1 (cat label " full_scalar"))
+  (if include-ptw-muts
+    (progn
+      (chk-call-trap res 19 0 (cat label " ptw2_trap_twin"))
+      (chk-call-val res 20 0 2 (cat label " ptw2_alias_caller"))
+      (chk-call-val res 21 0 0 (cat label " full_mut_eq")))
+    t)
+  t)
+
+;; Execute the complete Wasm32 SIMD decoder, mutation, and Node+Bun runtime suite inside tmp.
+(def- run-all-tests ((node-bin str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_ (self-test-decoder-core))
+         (_ (self-test-decoder-frame))
+         (_ (write-isolated-sources tmp))
+         (p-pos (cat tmp "/pos_simd.wasm")) (p-pscal (cat tmp "/pos_scalar.wasm"))
+         (p-rej (cat tmp "/rej_simd.wasm")) (p-dir (cat tmp "/dir_simd.wasm"))
+         (p-cold (cat tmp "/cold_simd.wasm")) (p-fr (cat tmp "/framed_simd.wasm"))
+         (p-rec (cat tmp "/rec_simd.wasm")) (p-ptw2 (cat tmp "/ptw2_simd.wasm"))
+         (pos-b (compile-wasm (cat tmp "/only_find_hit.aln") p-pos nil))
+         (pscal-b (compile-wasm (cat tmp "/only_find_hit.aln") p-pscal (list "--wasm-no-simd")))
+         (rej-b (compile-wasm (cat tmp "/only_rejected.aln") p-rej nil))
+         (dir-b (compile-wasm (cat tmp "/only_dir_ret.aln") p-dir nil))
+         (cold-b (compile-wasm (cat tmp "/only_cold_dir.aln") p-cold nil))
+         (fr-b (compile-wasm (cat tmp "/only_framed_dir.aln") p-fr nil))
+         (rec-b (compile-wasm (cat tmp "/only_rec_dir.aln") p-rec nil))
+         (ptw2-b (compile-wasm (cat tmp "/only_ptw2.aln") p-ptw2 nil))
+         (h9-s (get-named-body-info pos-b "find-hit-9"))
+         (h9-sc (get-named-body-info pscal-b "find-hit-9"))
+         (rej-i (get-named-body-info rej-b "find-hit-rej"))
+         (_ (assert-export-reaches (NamedBody-mod h9-s) "run_pos" (NamedBody-fidx h9-s)))
+         (_ (assert-export-reaches (NamedBody-mod h9-sc) "run_pos" (NamedBody-fidx h9-sc)))
+         (_ (assert-export-reaches (NamedBody-mod rej-i) "run_rej" (NamedBody-fidx rej-i)))
+         (h9-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body h9-s))))
+         (_ (chk (and (has (DecBody-simd-ops h9-dec) 73) (has (DecBody-simd-ops h9-dec) 196))
+                 "find-hit-9 must emit f64x2.lt + i64x2.bitmask"))
+         (_ (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full (WasmBody-bytes (NamedBody-body h9-sc)))))) 0
+                      "find-hit-9 --wasm-no-simd 0 SIMD"))
+         (_ (chk-eq-i (len (map-keys (DecBody-simd-ops (decode-func-body-full (WasmBody-bytes (NamedBody-body rej-i)))))) 0
+                      "find-hit-rej 0 SIMD"))
+         (_ (chk-eq-i (at (count-simd-bodies pscal-b 73 196) 1) 0 "posScalar whole module 0 SIMD"))
+         (_ (chk-eq-i (at (count-simd-bodies rej-b 73 196) 2) 0 "rejSimd whole module 0 f64x2/bitmask"))
+         (lt-offs (get (DecBody-simd-offs h9-dec) 73))
+         (mk-offs (get (DecBody-simd-offs h9-dec) 196))
+         (_ (chk-eq-i (len lt-offs) 1 "find-hit-9 1 f64x2.lt"))
+         (_ (chk-eq-i (len mk-offs) 1 "find-hit-9 1 i64x2.bitmask"))
+         (bbase (WasmBody-off (NamedBody-body h9-s)))
+         (_ (chk-eq-i (byte pos-b (fx+ bbase (car lt-offs))) 73 "offset points to f64x2.lt"))
+         (_ (chk-eq-i (byte pos-b (fx+ bbase (car mk-offs))) 196 "offset points to i64x2.bitmask"))
+         (_ (chk-eq-i (byte pos-b (fx+ bbase (fx+ (car mk-offs) 1))) 1 "bitmask high ULEB byte 0x01"))
+         (p-mlt (cat tmp "/pos_mut_lt.wasm"))
+         (p-mmk (cat tmp "/pos_mut_mask.wasm"))
+         (_ (write-file p-mlt (patch-byte pos-b (fx+ bbase (car lt-offs)) 71)))
+         (_ (write-file p-mmk (patch-byte pos-b (fx+ bbase (car mk-offs)) 195)))
+         (di (get-named-body-info dir-b "find-hit-dir"))
+         (_ (assert-export-reaches (NamedBody-mod di) "run_dir" (NamedBody-fidx di)))
+         (d-lt (get (DecBody-simd-offs (decode-func-body-full (WasmBody-bytes (NamedBody-body di)))) 73))
+         (_ (chk-eq-i (len d-lt) 1 "find-hit-dir 1 f64x2.lt"))
+         (d-off (fx+ (WasmBody-off (NamedBody-body di)) (car d-lt)))
+         (_ (chk-eq-i (byte dir-b d-off) 73 "find-hit-dir offset points to 0x49 (f64x2.lt)"))
+         (p-dmut (cat tmp "/dir_mut_gt.wasm"))
+         (_ (write-file p-dmut (patch-byte dir-b d-off 74)))
+         (fmuts (audit-frame-variants cold-b fr-b rec-b tmp))
+         (ptw-muts (build-ptw2-mutants ptw2-b tmp))
+         (full-src (cat tmp "/test_v10_full.aln"))
+         (_ (write-file full-src (cat (read-file "tests/game/test_v10_compiler_soundness.aln")
+                                      "\n(export-c \"v10_soundness_run\" run-all () -> i32)\n")))
+         (p-fs (cat tmp "/v10_simd.wasm"))
+         (p-fsc (cat tmp "/v10_nosimd.wasm"))
+         (fs-b (compile-wasm full-src p-fs nil))
+         (fsc-b (compile-wasm full-src p-fsc (list "--wasm-no-simd")))
+         (_ (chk-eq-i (at (count-simd-bodies fsc-b 73 196) 1) 0 "fullScalar whole module 0 SIMD"))
+         (fh9 (get-named-body-info fs-b "find-hit-9"))
+         (_ (assert-export-reaches (NamedBody-mod fh9) "v10_soundness_run" (NamedBody-fidx fh9)))
+         (fh9-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body fh9))))
+         (fh9-lt (get (DecBody-simd-offs fh9-dec) 73))
+         (_ (chk-eq-i (len fh9-lt) 1 "full find-hit-9 1 f64x2.lt"))
+         (_ (chk-eq-i (len (get (DecBody-simd-offs fh9-dec) 196)) 1 "full find-hit-9 1 i64x2.bitmask"))
+         (p-fmut (cat tmp "/v10_mut_eq.wasm"))
+         (_ (write-file p-fmut (patch-byte fs-b (fx+ (WasmBody-off (NamedBody-body fh9)) (car fh9-lt)) 71)))
+         (base-specs
+          (list
+            (mod-spec p-pos (list (call-spec "run_pos" (vec 0)) (call-spec "run_pos" (vec 1))))
+            (mod-spec p-mlt (list (call-spec "run_pos" (vec 0)) (call-spec "run_pos" (vec 1))))
+            (mod-spec p-mmk (list (call-spec "run_pos" (vec 0)) (call-spec "run_pos" (vec 1))))
+            (mod-spec p-dir (list (call-spec "run_dir" (vec))))
+            (mod-spec p-dmut (list (call-spec "run_dir" (vec))))
+            (mod-spec p-cold (list (call-spec "run_cold" (vec)) (call-spec "run_cold_loop" (vec 100000))))
+            (mod-spec (at fmuts 0) (list (call-spec "run_cold" (vec))))
+            (mod-spec (at fmuts 1) (list (call-spec "run_cold" (vec)) (call-spec "run_cold_loop" (vec 100000))))
+            (mod-spec p-fr (list (call-spec "run_framed" (vec)) (call-spec "run_framed_loop" (vec 100000))))
+            (mod-spec (at fmuts 2) (list (call-spec "run_framed" (vec))))
+            (mod-spec (at fmuts 3) (list (call-spec "run_framed" (vec)) (call-spec "run_framed_loop" (vec 100000))))
+            (mod-spec p-rec (list (call-spec "run_rec" (vec))))
+            (mod-spec (at fmuts 4) (list (call-spec "run_rec" (vec))))
+            (mod-spec (at fmuts 5) (list (call-spec "run_rec" (vec))))
+            (mod-spec p-ptw2 (list (call-spec "run_ptw2" (vec 8 2))))
+            (mod-spec p-pscal (list (call-spec "run_pos" (vec 0)) (call-spec "run_pos" (vec 1))))
+            (mod-spec p-rej (list (call-spec "run_rej" (vec 0)) (call-spec "run_rej" (vec 1))))
+            (mod-spec p-fs (list (call-spec "v10_soundness_run" (vec))))
+            (mod-spec p-fsc (list (call-spec "v10_soundness_run" (vec))))))
+         (node-specs
+          (append base-specs
+                  (list
+                    (mod-spec (car ptw-muts) (list (call-spec "run_ptw2" (vec 8 2))))
+                    (mod-spec (cdr ptw-muts) (list (call-spec "run_ptw2" (vec 8 2))))
+                    (mod-spec p-fmut (list (call-spec "v10_soundness_run" (vec)))))))
+         (node-res (cdr (run-wasm-shim node-bin "" node-specs)))
+         (_ (verify-runtime-results node-res "Node" t))
+         (neg-bun (sh/exec-cmd (list node-bin "tests/web/games_v10_wasm_shim.mjs" "--bun-only") "[]"))
+         (_ (chk-eq-i (at neg-bun 0) 3 "Bun probe must exit 3 on Node runtime"))
+         (bun-bin (find-bun-bin))
+         (bun-note
+          (if (null bun-bin)
+            (progn (print "[SKIP] games_v10_wasm_simd bun runtime: bun not installed on host") "bun=SKIP")
+            (let ((br (run-wasm-shim bun-bin "--bun-only" base-specs)))
+              (chk (fx> (len (car br)) 0) "Bun runtime must report non-empty Bun.version")
+              (verify-runtime-results (cdr br) "Bun" nil)
+              "bun=PASS"))))
+    (print (cat "[PASS] games_v10_wasm_simd: fail-closed decoder + Wasm name section verified exact `find-hit-9` body emits f64x2.lt+i64x2.bitmask (0 SIMD in --wasm-no-simd & exact `find-hit-rej`), Node=PASS, " bun-note))
+    0))
+
+;; CLI entry point: runs full Wasm32 SIMD decoder and execution suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (if (null node-bin)
+      (progn (print "[SKIP] games_v10_wasm_simd: node not found") 0)
+      (sh/with-temp-dir "alien-v10-wasm" (lambda ((tmp str)) -> i64 (run-all-tests node-bin tmp))))))

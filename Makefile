@@ -2055,7 +2055,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib examples/alien_os/test_os_wasm.aln; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	build/alien-run --lib-dir lib examples/alien_os/build_os_wasm.aln --out-dir "$$d"; \
-	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" node tests/web/os_wasm_e2e_test.mjs; else echo "[SKIP] tests/web/os_wasm_e2e_test.mjs: node not found"; fi
+	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" build/alien-run --lib-dir lib tests/web/os_wasm_e2e_test.aln; else echo "[SKIP] tests/web/os_wasm_e2e_test.aln: node not found"; fi
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/OsNetWlV4CompExtracted.lean,

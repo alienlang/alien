@@ -1,0 +1,594 @@
+#!/usr/bin/env alien-run
+;;; tests/web/touch_wasm32_aot_test.aln -- First-class Wasm32 Direct AOT parity, validation, budget,
+;;; and error-path test suite (Pure-Alien fixture compiler & assertions + thin Node/Bun shim
+;;; tests/web/touch_wasm32_aot_shim.mjs).
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/web/touch_wasm32_aot_test.aln [<artifacts_dir>]
+
+(import touch.bc_emit :as bc)
+(import touch.aot_wasm32 :as aw)
+(import slice_w_host_wire :as w)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Legacy profile constant (AM_PROFILE_LEGACY).
+(def- PROF-LEGACY () -> i64 0)
+;; UI v1 profile constant (AM_PROFILE_UI_V1).
+(def- PROF-UI () -> i64 2)
+;; Patch-pending status code (AM_STATUS_PATCH_PENDING).
+(def- ST-PATCH () -> i64 2)
+;; Invalid-argument error code (AM_ERR_INVALID).
+(def- ERR-INVALID () -> i64 -1)
+;; Integer overflow error code (AM_ERR_OVERFLOW).
+(def- ERR-OVERFLOW () -> i64 -2)
+;; Division-by-zero error code (AM_ERR_DIV_ZERO).
+(def- ERR-DIV-ZERO () -> i64 -3)
+;; Fuel exhaustion error code (AM_ERR_FUEL).
+(def- ERR-FUEL () -> i64 -5)
+;; Call-stack overflow error code (AM_ERR_STACK).
+(def- ERR-STACK () -> i64 -6)
+;; Out-of-memory error code (AM_ERR_OOM).
+(def- ERR-OOM () -> i64 -7)
+;; Raise failure when cond-ok is false.
+(def- chk ((c bool) (m str)) -> bool (w/chk c m))
+;; Assert exact integer equality with diagnostic context.
+(def- chk-eq-i ((g i64) (wt i64) (m str)) -> bool (w/chk-eq-i g wt m))
+;; Assert exact string equality with diagnostic context.
+(def- chk-eq-s ((g str) (wt str) (m str)) -> bool (w/chk-eq-s g wt m))
+;; Verify our local protocol constants match am_web_protocol.mjs exported values.
+(def- verify-proto-consts ((proto any)) -> bool
+  (chk-eq-i (j/jget-int proto "profLegacy" -99) (PROF-LEGACY) "proto PROF-LEGACY")
+  (chk-eq-i (j/jget-int proto "profUi" -99) (PROF-UI) "proto PROF-UI")
+  (chk-eq-i (j/jget-int proto "stPatch" -99) (ST-PATCH) "proto ST-PATCH")
+  (chk-eq-i (j/jget-int proto "errInvalid" -99) (ERR-INVALID) "proto ERR-INVALID")
+  (chk-eq-i (j/jget-int proto "errOverflow" -99) (ERR-OVERFLOW) "proto ERR-OVERFLOW")
+  (chk-eq-i (j/jget-int proto "errDivZero" -99) (ERR-DIV-ZERO) "proto ERR-DIV-ZERO")
+  (chk-eq-i (j/jget-int proto "errFuel" -99) (ERR-FUEL) "proto ERR-FUEL")
+  (chk-eq-i (j/jget-int proto "errStack" -99) (ERR-STACK) "proto ERR-STACK")
+  (chk-eq-i (j/jget-int proto "errOom" -99) (ERR-OOM) "proto ERR-OOM"))
+;; True when JSON string vector xs contains needle.
+(def- jvec-has ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has xs needle (fx+ i 1)))))
+;; Build a map of string -> true from a JSON string vector for O(1) lookup.
+(def- jvec-to-set ((xs (vec any)) (i i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i (len xs)) acc (jvec-to-set xs (fx+ i 1) (put acc (str (at xs i)) t))))
+;; Compile AlienTouch source in-process to both <prefix>.ambc and <prefix>.aot.wasm.
+(def- compile-both ((prefix str) (src str)) -> bool !fs
+  (match (bc/bc-compile-src src)
+    ((bc/BcErr code msg) (error (cat "bc-compile-src failed for " prefix " (" (str code) "): " msg)))
+    ((bc/BcOk b) (write-file (cat prefix ".ambc") b)))
+  (match (aw/aot-wasm32-compile-src src)
+    ((aw/WasmAotErr code msg) (error (cat "aot-wasm32 failed for " prefix " (" (str code) "): " msg)))
+    ((aw/WasmAotOk w) (write-file (cat prefix ".aot.wasm") w)))
+  t)
+;; Build "r=<e0>/<e1>/..." AlienTouch source expression from list of i59 expressions.
+(def- int-label-loop ((es (list str))) -> str
+  (if (null (cdr es)) (cat "(int->str " (car es) ")") (cat "(str-cat (int->str " (car es) ") (str-cat \"/\" " (int-label-loop (cdr es)) "))")))
+;; Build "r=<e0>/<e1>/..." label expression.
+(def- int-label ((es (list str))) -> str (cat "(str-cat \"r=\" " (int-label-loop es) ")"))
+;; Build bitmask sum expression from list of (cond-expr . bit-val) pairs.
+(def- bit-label-loop ((ps (list (pair str str)))) -> str
+  (let ((cur (cat "(bit " (car (car ps)) " " (cdr (car ps)) ")")))
+    (if (null (cdr ps)) cur (cat "(+ " cur " " (bit-label-loop (cdr ps)) ")"))))
+
+;; Build "r=<bitmask>" label expression.
+(def- bit-label ((ps (list (pair str str)))) -> str
+  (cat "(str-cat \"r=\" (int->str " (bit-label-loop ps) "))"))
+
+;; Build canonical adversarial fixture source wrapping expr on handler-1 tap.
+(def- adv-src ((a str) (b str) (defs str) (expr str)) -> str
+  (cat "(struct State (a i64) (b i64) (label str))\n"
+       defs "\n"
+       "(def init () -> State (make-State " a " " b " \"ready\"))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (cons (if (= (ev-handler-id ev) 1)\n"
+       "          (make-State (State-a s) (State-b s)\n"
+       "            (let ((a (State-a s)) (b (State-b s))) " expr "))\n"
+       "          s)\n"
+       "        nil))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (default-style)\n"
+       "    (vec (v-text 2 (default-style) (State-label s))\n"
+       "         (v-button 3 (default-style) \"Inc\" 1))))\n"))
+
+;; ---------------------------------------------------------------------------
+;; 2. Adversarial fixture catalog (38 core + 16 wave cases)
+;; ---------------------------------------------------------------------------
+
+;; Adversarial fixture descriptor (source inputs, tier, expected tap status and text).
+(struct AdvCase (name str) (a str) (b str) (defs str) (expr str) (tier i64) (want-st i64) (want-text str))
+
+;; Helper to build an AdvCase with default tier=2.
+(def- mk-adv ((name str) (a str) (b str) (defs str) (expr str) (tier i64) (wst i64) (wtxt str)) -> AdvCase
+  (make-AdvCase name a b defs expr tier wst wtxt))
+
+;; Build string equality work-budget fixture for op ("str-eq" or "=").
+(def- eq-work-str-case ((name str) (op str)) -> AdvCase
+  (mk-adv name "2100" "0"
+    (cat "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n"
+         "(def- eqs-loop ((n i64) (x str) (y str) (acc i64)) -> i64\n"
+         "  (if (<= n 0) acc (eqs-loop (- n 1) x y (+ acc (if (" op " x y) 1 0)))))")
+    "(let* ((x (dbl 9 \"0123456789abcdef\")) (y (dbl 9 \"0123456789abcdef\"))) (str-cat \"r=\" (int->str (eqs-loop a x y 0))))"
+    2 (ERR-FUEL) ""))
+
+;; Return the first half of the 38 core adversarial fixtures (i59, div/rem, effect, vec, depth, oom).
+(def- adv-cases-a () -> (list AdvCase)
+  (let* ((imin "-288230376151711744")
+         (imax "288230376151711743")
+         (bit-def "(def- bit ((c bool) (v i64)) -> i64 (if c v 0))\n")
+         (rec-def "(def- rec ((n i64)) -> i64 (if (<= n 0) 0 (+ 1 (rec (- n 1)))))"))
+    (list
+      (mk-adv "i59_bounds" imin imax ""
+        (int-label (list "(mob-min a b)" "(mob-max a b)" (cat "(mob-min b " imax ")")
+                         (cat "(mob-max a " imin ")") (cat "(mob-clamp a " imin " " imax ")")
+                         (cat "(mob-clamp b " imin " " imax ")") "(mob-abs (+ a 1))" "(+ a 0)" "(- b 0)"))
+        2 (ST-PATCH) (cat "r=" imin "/" imax "/" imax "/" imin "/" imin "/" imax "/" imax "/" imin "/" imax))
+      (mk-adv "i59_max_plus1" "0" imax "" (int-label (list "(+ b 1)")) 2 (ERR-OVERFLOW) "")
+      (mk-adv "i59_min_minus1" imin "0" "" (int-label (list "(- a 1)")) 2 (ERR-OVERFLOW) "")
+      (mk-adv "i59_min_mul_neg1" imin "-1" "" (int-label (list "(* a b)")) 2 (ERR-OVERFLOW) "")
+      (mk-adv "div_zero" "1" "0" "" (int-label (list "(/ a b)")) 2 (ERR-DIV-ZERO) "")
+      (mk-adv "rem_zero" "1" "0" "" (int-label (list "(% a b)")) 2 (ERR-DIV-ZERO) "")
+      (mk-adv "min_div_neg1" imin "-1" "" (int-label (list "(/ a b)")) 2 (ERR-OVERFLOW) "")
+      (mk-adv "min_rem_neg1" imin "-1" "" (int-label (list "(% a b)")) 2 (ST-PATCH) "r=0")
+      (mk-adv "abs_min" imin "0" "" (int-label (list "(mob-abs a)")) 2 (ERR-OVERFLOW) "")
+      (mk-adv "clamp_lo_gt_hi" "5" "10" "" (int-label (list "(mob-clamp a b 2)")) 2 (ERR-INVALID) "")
+      (mk-adv "neg_pow2_div_rem" "-29" "0" ""
+        (int-label (list "(/ a 8)" "(% a 8)" "(/ (- a 3) 8)" "(% (- a 3) 8)"
+                         "(/ a -8)" "(% a -8)" "(/ a 1024)" "(% a 1024)"))
+        2 (ST-PATCH) "r=-3/-5/-4/0/3/-5/0/-29")
+      (mk-adv "or_and_empty" "0" "0" ""
+        (int-label (list "(if (nilp (or)) 1 0)" "(if (= (or) false) 1 0)" "(if (= (and) t) 1 0)"))
+        2 (ST-PATCH) "r=1/0/1")
+      (mk-adv "effect_kind_wide" "4294967298" "0" "(caps log)" "(progn (make-effect a \"x\") \"r=ok\")" 2 (ERR-INVALID) "")
+      (mk-adv "effect_kind_wide_neg" "-4294967294" "0" "(caps log)" "(progn (make-effect a \"x\") \"r=ok\")" 2 (ERR-INVALID) "")
+      (mk-adv "effect_kind_log" "2" "0" "(caps log)" "(progn (make-effect a \"x\") \"r=ok\")" 2 (ST-PATCH) "r=ok")
+      (mk-adv "vec_get_negative" "-1" "0" "" (int-label (list "(vec-get (vec-push (vec 10 20) 30) a)")) 2 (ERR-INVALID) "")
+      (mk-adv "vec_get_at_len" "3" "0" "" (int-label (list "(vec-get (vec-push (vec 10 20) 30) a)")) 2 (ERR-INVALID) "")
+      (mk-adv "case_and_adt" "7" "0" (cat bit-def "(data Choice (Absent) (Present (v i64)))")
+        (cat "(let ((v (Present a))) "
+             (bit-label (list (cons "(Choice-p v)" "1") (cons "(Present-p v)" "2") (cons "(not (Absent-p v))" "4")
+                              (cons "(= (match v ((Absent) 0) (other (match other ((Present x) x) (_ 0)))) a)" "8")
+                              (cons "(= (case a ((1 7 8) 9) (else 0)) 9)" "16")))
+             ")")
+        2 (ST-PATCH) "r=31")
+      (mk-adv "depth_200_ok" "200" "0" rec-def (int-label (list "(rec a)")) 2 (ST-PATCH) "r=200")
+      (mk-adv "depth_over_256" "400" "0" rec-def (int-label (list "(rec a)")) 2 (ERR-STACK) "")
+      (mk-adv "self_tco_fuel" "0" "0" "(def- spin ((n i64)) -> i64 (spin (+ n 1)))"
+        (int-label (list "(spin a)")) 2 (ERR-FUEL) "")
+      (mk-adv "oom_pair" "100000" "0"
+        "(def- loop-pairs ((n i64) (acc (list i64))) -> i64 (if (<= n 0) 0 (loop-pairs (- n 1) (cons n acc))))"
+        (int-label (list "(loop-pairs a nil)")) 0 (ERR-OOM) "")
+      (mk-adv "oom_vec" "100000" "0"
+        "(def- loop-vecs ((n i64) (acc i64)) -> i64 (if (<= n 0) acc (let ((v (vec n n n n n n n n n n n n n n n n))) (loop-vecs (- n 1) (+ acc (vec-len v))))))"
+        (int-label (list "(loop-vecs a 0)")) 0 (ERR-OOM) "")
+      (mk-adv "oom_vec_push" "100000" "0"
+        "(def- loop-push ((n i64) (v (vec i64))) -> i64 (if (<= n 0) (vec-len v) (loop-push (- n 1) (vec-push v n))))"
+        (int-label (list "(loop-push a (vec 1))")) 0 (ERR-OOM) ""))))
+
+;; Return the second half of the 38 core adversarial fixtures (equality, work metering, W18A, tags, bitwise).
+(def- adv-cases-b () -> (list AdvCase)
+  (let* ((bit-def "(def- bit ((c bool) (v i64)) -> i64 (if c v 0))\n")
+         (list-defs
+          (cat bit-def
+               "(def- mk-list-loop ((n i64) (acc (list i64))) -> (list i64)\n"
+               "  (if (<= n 0) acc (mk-list-loop (- n 1) (cons 7 acc))))\n"
+               "(def- mk-list ((n i64) (tail i64)) -> (list i64) (mk-list-loop n (cons tail nil)))\n"
+               "(def- grow-vec ((n i64) (v (vec i64)) (x i64)) -> (vec i64)\n"
+               "  (if (<= n 0) v (grow-vec (- n 1) (vec-push v x) x)))\n")))
+    (list
+      (mk-adv "eq_structural" "7" "0"
+        (cat list-defs "(struct Pt (x i64) (s str))\n(data Opt (None) (Some (v i64)))")
+        (cat "(let* ((x (mk-list 40 7)) (y (mk-list 40 7)) (z (mk-list 40 8))\n"
+             "  (v (grow-vec 30 (vec a) a)) (w (grow-vec 30 (vec a) a)) (u (grow-vec 29 (vec a) a))\n"
+             "  (p (make-Pt a (str-cat \"s\" \"x\"))) (q (make-Pt a (str-cat \"sx\" \"\"))) (r (make-Pt a \"sy\"))\n"
+             "  (s1 (str-cat \"alp\" \"ha\")) (s2 (str-cat \"alph\" \"a\")))\n"
+             (bit-label (list (cons "(= x y)" "1") (cons "(not (= x z))" "2") (cons "(= v w)" "4")
+                              (cons "(not (= v u))" "8") (cons "(= p q)" "16") (cons "(not (= p r))" "32")
+                              (cons "(= (Some a) (Some a))" "64") (cons "(not (= (Some a) (None)))" "128")
+                              (cons "(= s1 s2)" "256") (cons "(= x x)" "512")))
+             ")")
+        2 (ST-PATCH) "r=1023")
+      (mk-adv "eq_string" "0" "0" bit-def
+        (cat "(let* ((s (str-cat \"alp\" \"ha\")) (y (str-cat \"alph\" \"a\")) (u (str-cat \"alph\" \"b\"))\n"
+             "  (e (str-cat \"\" \"\")) (h (str-cat \"h\xc3\xa9\" \"llo\")) (h2 (str-cat \"h\xc3\xa9l\" \"lo\")))\n"
+             (bit-label (list (cons "(str-eq s y)" "1") (cons "(not (str-eq s u))" "2")
+                              (cons "(not (str-eq s \"alphaX\"))" "4") (cons "(str-eq e \"\")" "8")
+                              (cons "(= s y)" "16") (cons "(str-eq h h2)" "32")
+                              (cons "(not (str-eq s \"Alpha\"))" "64") (cons "(not (= s u))" "128")))
+             ")")
+        2 (ST-PATCH) "r=255")
+      (mk-adv "eq_work_list" "1000" "550"
+        (cat list-defs
+             "(def- eq-loop ((n i64) (x (list i64)) (y (list i64)) (acc i64)) -> i64\n"
+             "  (if (<= n 0) acc (eq-loop (- n 1) x y (+ acc (if (= x y) 1 0)))))")
+        "(let* ((x (mk-list a 7)) (y (mk-list a 7))) (str-cat \"r=\" (int->str (eq-loop b x y 0))))"
+        2 (ERR-FUEL) "")
+      (eq-work-str-case "eq_work_str_eq" "str-eq")
+      (eq-work-str-case "eq_work_equal_str" "=")
+      (mk-adv "w18a_let_prop" "5" "2" ""
+        "(let* ((w 1) (ac 3) (rtl 1) (fl (pack-layout-flags w ac rtl)) (cl (mob-clamp (+ fl 10) 0 50)) (k (if (and t (> cl 10)) (+ cl a) 0))) (str-cat \"r=\" (int->str k)))"
+        2 (ST-PATCH) "r=55")
+      (mk-adv "w18a_let_shadow" "11" "3" ""
+        "(let* ((x 100) (y (+ x 1)) (x (+ a b)) (z (+ x (- y 101)))) (str-cat \"r=\" (int->str z)))"
+        2 (ST-PATCH) "r=14")
+      (mk-adv "w18a_progn_drop" "9" "4" ""
+        "(let ((r (progn 1 t nil (+ a b)))) (str-cat \"r=\" (int->str r)))"
+        2 (ST-PATCH) "r=13")
+      (mk-adv "w18a_case_let" "7" "0" ""
+        "(let* ((sel 2) (m (case sel ((1) 5) ((2 3) 10) (else 1)))) (str-cat \"r=\" (int->str (* a m))))"
+        2 (ST-PATCH) "r=70")
+      (mk-adv "cmp_non_int" "3" "0" "" "(if (< a (State-label s)) \"r=Y\" \"r=N\")" 2 (ERR-INVALID) "")
+      (mk-adv "vec_set_nil_index" "0" "0" ""
+        (int-label (list "(vec-len (vec-set (vec-push (vec 1 2) 3) nil 9))")) 2 (ERR-INVALID) "")
+      (mk-adv "int_to_str_non_int" "0" "0" "" "(str-cat \"r=\" (int->str (State-label s)))" 2 (ERR-INVALID) "")
+      (mk-adv "bitwise_values" "12345" "-98765" ""
+        (int-label (list "(bit-xor a b)" "(bit-and a b)" "(bit-or a b)")) 2 (ST-PATCH) "r=-111094/12337/-98757")
+      (mk-adv "if_and_truthy_int" "1" "2" "" "(if (and a b) \"r=Y\" \"r=N\")" 2 (ST-PATCH) "r=Y"))))
+
+;; Build Layout v2 dynamic pack-layout-flags fixture source.
+(def- lv2-src ((next-bad str)) -> str
+  (cat "(struct State (rtl i64) (bad i64))\n"
+       "(def init () -> State (make-State 0 0))\n"
+       "(def update ((s State) (ev Event)) -> (pair State (list Effect))\n"
+       "  (case (ev-kind ev) (2 (cons (make-State (if (= (State-rtl s) 0) 1 0) " next-bad ") nil)) (t (cons s nil))))\n"
+       "(def box-item ((k i64) (w i64) (h i64)) -> VNode\n"
+       "  (v-node 0 k nil nil nil (make-style w h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil))\n"
+       "(def view ((s State)) -> VNode\n"
+       "  (let* ((wmode (if (= (State-bad s) 0) 1 (State-bad s))) (fl (pack-layout-flags wmode 0 (State-rtl s))))\n"
+       "    (v-node 2 1 nil (vec (make-bind 2 1))\n"
+       "      (vec (box-item 10 1600 480) (box-item 11 1600 480) (box-item 12 1600 480))\n"
+       "      (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 fl) nil)))\n"))
+
+;; Compile Wave 14E/16D/17A/19A/19D/23B/24B extra fixtures into dir and return (name prof want-p2-st) tuples.
+(def- compile-wave-fixtures ((dir str)) -> (list (vec any)) !fs
+  (let ((cases
+         (list
+           (vec "layout_v2_dyn" (PROF-UI) (ST-PATCH) (lv2-src "0"))
+           (vec "layout_v2_bad" (PROF-UI) (ERR-INVALID) (lv2-src "3"))
+           (vec "w16d_cfold" (PROF-UI) (ST-PATCH)
+             (cat "(struct State (n i64))\n"
+                  "(def init () -> State (make-State (+ (mob-clamp 99 0 10) (+ (mob-abs -7) (+ (mob-min 5 9) (+ (mob-max 3 8) (+ (/ 29 5) (% 29 5))))))))\n"
+                  "(def update ((s State) (ev Event)) (let* ((a (if (and t (or nil t)) (case 2 (1 10) (2 20) (t 30)) 0)) (b (pack-layout-flags 1 2 1))) (cons (make-State (+ (State-n s) (+ a b))) nil)))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "w17a_cfold" (PROF-UI) (ST-PATCH)
+             (cat "(struct State (n i64) (tag str))\n"
+                  "(def init () -> State (make-State (+ (str-byte-len \"AlienTouch\") (- 0 -15)) \"ok\"))\n"
+                  "(def update ((s State) (ev Event)) (let* ((k (+ (str-byte-len \"\") (str-byte-len \"Kepler-442b\"))) (d (- 0 3))) (cons (make-State (+ (State-n s) (+ k d)) (str-cat (State-tag s) \"!\")) nil)))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (str-cat (State-tag s) (int->str (State-n s))))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "w19a_eff_ok" (PROF-UI) (ST-PATCH)
+             (cat "(caps log haptic)\n(struct State (n i64))\n(def init () -> State (make-State 1))\n"
+                  "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"hello\") (make-effect 3 \"light\"))))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "w19a_eff_deny" (PROF-UI) -99
+             (cat "(struct State (n i64))\n(def init () -> State (make-State 1))\n"
+                  "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"denied\"))))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "w19a_eff_cross_deny" (PROF-UI) -99
+             (cat "(caps haptic)\n(struct State (n i64))\n(def init () -> State (make-State 1))\n"
+                  "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"wrong-cap\"))))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "w19a_freeze" (PROF-UI) (ST-PATCH)
+             (cat "(struct State (n i64) (s str))\n(def init () -> State (make-State (freeze 42) (freeze \"abc\")))\n"
+                  "(def update ((s State) (ev Event)) (let ((b (freeze t)) (z (freeze nil))) (cons (make-State (+ (State-n s) (if b (if z 0 1) 0)) (freeze (str-cat (State-s s) \"x\"))) nil)))\n"
+                  "(def view ((s State)) (freeze (v-node 5 1 (vec (make-prop 100 (str-cat (State-s s) (int->str (State-n s))))) (vec (make-bind 2 1)) nil (default-style) nil)))\n"))
+           (vec "w19a_adt_pred" (PROF-UI) (ST-PATCH)
+             (cat "(data Act (Inc (d i64)) (Reset))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+                  "(def update ((s State) (ev Event)) (let ((a (Inc 7)) (r (Reset))) (cons (make-State (+ (State-n s) (+ (if (act-p a) 10 0) (+ (if (Inc-p a) 5 0) (if (Inc-p r) 99 (if (act-p 123) 99 1)))))) nil)))\n"
+                  "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
+           (vec "layout_v2_nested_plf" (PROF-UI) (ST-PATCH)
+             (cat "(struct State (w i64) (r i64))\n(def init () -> State (make-State 1 0))\n"
+                  "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (case (ev-kind ev) (2 (cons (make-State 2 1) nil)) (t (cons s nil))))\n"
+                  "(def box-item ((k i64) (w i64) (h i64)) -> VNode (v-node 0 k nil nil nil (make-style w h 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255) nil))\n"
+                  "(def view ((s State)) -> VNode (let* ((inner (pack-layout-flags (State-w s) 0 0)) (fl (pack-layout-flags (State-w s) (pack-layout-flags (State-w s) 0 0) (State-r s)))) (v-node 2 1 nil (vec (make-bind 2 1)) (vec (box-item 10 1600 480) (box-item 11 1600 480) (box-item 12 1600 480)) (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (+ fl (* inner 0))) nil)))\n"))
+           (vec "w23b_store4_reentrant" (PROF-LEGACY) (ST-PATCH)
+             (cat "(struct Big (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64))\n"
+                  "(data Choice (C0 (x i64)) (C1 (x i64) (y i64)))\n(struct State (acc i64))\n"
+                  "(def mk-inner ((k i64)) -> i64 (let ((b (make-Big k (+ k 1) (+ k 2) (+ k 3) (+ k 4) (+ k 5) (+ k 6) (+ k 7) (+ k 8) (+ k 9)))) (+ (Big-a b) (+ (* 10 (Big-e b)) (* 100 (Big-j b))))))\n"
+                  "(def init () -> State (make-State 1))\n"
+                  "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (let* ((k (State-acc s)) (b (make-Big (+ k 1) (+ k 2) (+ k 3) (+ k 4) (+ k 5) (mk-inner (+ k 10)) (+ k 7) (+ k 8) (+ k 9) (+ k 10))) (v (vec (Big-a b) (Big-b b) (Big-c b) (Big-d b) (Big-e b) (Big-f b) (Big-g b) (Big-h b) (Big-i b) (Big-j b))) (c1 (C1 (+ k 3) (+ k 4))) (cv (match c1 ((C0 x) x) ((C1 x y) (+ (* 1000 x) y)))) (sum (+ (vec-get v 0) (+ (* 7 (vec-get v 5)) (+ (* 13 (vec-get v 9)) cv))))) (cons (make-State sum) nil)))\n"
+                  "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-acc s)) 1))\n"))
+           (vec "w23b_tail_trap" (PROF-LEGACY) (ERR-DIV-ZERO)
+             (cat "(struct State (n i64))\n(def tail-div ((a i64) (b i64)) -> i64 (/ a b))\n"
+                  "(def wrap-tail ((k i64)) -> i64 (if (= k 0) (tail-div 99 0) (+ k 1)))\n"
+                  "(def init () -> State (make-State 0))\n"
+                  "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (wrap-tail (State-n s))) nil))\n"
+                  "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-n s)) 1))\n"))
+           (vec "w23b_tail_oob" (PROF-LEGACY) (ERR-INVALID)
+             (cat "(struct State (n i64))\n(def get-tail ((v (vec i64)) (i i64)) -> i64 (vec-get v i))\n"
+                  "(def init () -> State (make-State 0))\n"
+                  "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (get-tail (vec 10 20) 5)) nil))\n"
+                  "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-n s)) 1))\n"))
+           (vec "w24b_cstr_pair_tail" (PROF-UI) (ST-PATCH)
+             (cat "(struct State (n i64) (a str) (b str))\n"
+                  "(def- sum-tail ((i i64) (acc i64)) -> i64 (if (<= i 0) acc (sum-tail (- i 1) (+ acc i))))\n"
+                  "(def- pair-cstr ((n i64)) -> str (cdr (cons n \"adj2\")))\n"
+                  "(def init () -> State (make-State (vec-get (vec 10 20 30) 1) \"\" \"adj1\"))\n"
+                  "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (sum-tail 4 (State-n s)) (State-b s) (pair-cstr (State-n s))) nil))\n"
+                  "(def view ((s State)) -> VNode (v-node 4 1 (vec (make-prop 2 255) (make-prop 3 (+ 200 (State-n s))) (make-prop 100 (str-cat (State-a s) (str-cat \":\" (State-b s))))) nil nil (default-style) nil))\n")))))
+    (compile-wave-loop dir cases)
+    cases))
+
+;; Compile each wave fixture entry to .ambc and .aot.wasm.
+(def- compile-wave-loop ((dir str) (cs (list (vec any)))) -> bool !fs
+  (if (null cs)
+    t
+    (let ((c (car cs)))
+      (compile-both (cat dir "/" (str (at c 0))) (str (at c 3)))
+      (compile-wave-loop dir (cdr cs)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Shim command encoding & parity verification
+;; ---------------------------------------------------------------------------
+
+;; Encode one pair command JSON object for touch_wasm32_aot_shim.mjs.
+(def- pair-cmd ((prefix str) (prof i64) (tier i64) (restart bool) (hook str) (no-vm bool)) -> str
+  (cat "{\"op\":\"pair\",\"prefix\":" (j/encode prefix) ",\"prof\":" (str prof) ",\"tier\":" (str tier)
+       ",\"restart\":" (if restart "true" "false")
+       ",\"hook\":" (if (fx> (len hook) 0) (j/encode hook) "null")
+       ",\"noVm\":" (if no-vm "true" "false") "}"))
+
+;; Assert two {status, patch} JSON maps are byte-identical.
+(def- chk-step-eq ((got any) (want any) (label str)) -> bool
+  (let ((g-null (j/json-null-p got))
+        (w-null (j/json-null-p want)))
+    (if (and g-null w-null)
+      t
+      (progn
+        (chk (and (not g-null) (not w-null)) (cat label " null mismatch"))
+        (chk-eq-i (j/jget-int got "status" -999) (j/jget-int want "status" -998) (cat label " status"))
+        (let ((gp (get got "patch")) (wp (get want "patch")))
+          (if (and (j/json-null-p gp) (j/json-null-p wp))
+            t
+            (chk-eq-s (str gp) (str wp) (cat label " AMBP bytes"))))))))
+
+;; Assert AOT run validated, uninit register_aot failed closed, no argstack leak, and matched VM.
+(def- chk-pair-parity ((entry any) (label str) (want-p1 i64) (want-p2 i64) (want-text str) (check-restart bool)) -> bool
+  (let* ((vm (j/jget-map entry "vm" (map)))
+         (aot (j/jget-map entry "aot" (map)))
+         (af (j/jget-map aot "first" (map)))
+         (vp1 (j/jget-map vm "p1" (map)))
+         (vp2 (get vm "p2")))
+    (chk (j/jget-bool aot "valid" nil) (cat label " aot.wasm must validate"))
+    (chk-eq-i (j/jget-int aot "uninitRc" 0) (ERR-INVALID) (cat label " uninit register_aot must fail"))
+    (chk (not (j/jget-bool af "leaked" t)) (cat label " wrapper leaked scratch storage"))
+    (if (fx>= want-p1 -50) (chk-eq-i (j/jget-int vp1 "status" -999) want-p1 (cat label " VM p1 status")) t)
+    (if (fx>= want-p2 -50) (chk-eq-i (j/jget-int vp2 "status" -999) want-p2 (cat label " VM p2 status")) t)
+    (chk-step-eq (j/jget-map af "p1" (map)) vp1 (cat label " p1 AOT==VM"))
+    (chk-step-eq (get af "p2") vp2 (cat label " p2 AOT==VM"))
+    (if check-restart
+      (let ((as (j/jget-map aot "second" (map))))
+        (chk (not (j/jget-bool as "leaked" t)) (cat label " restart leaked scratch"))
+        (chk-step-eq (j/jget-map as "p1" (map)) (j/jget-map af "p1" (map)) (cat label " restart p1 drift"))
+        (chk-step-eq (get as "p2") (get af "p2") (cat label " restart p2 drift")))
+      t)
+    (if (fx> (len want-text) 0)
+      (chk (jvec-has (j/jget-vec vm "strs" (vec)) want-text 0) (cat label " missing rendered text: " want-text))
+      t)
+    t))
+
+;; Compile all AdvCase entries and return their JSON pair commands.
+(def- compile-adv-cmds ((dir str) (cs (list AdvCase)) (acc (list str))) -> (list str) !fs
+  (if (null cs)
+    (reverse acc)
+    (let* ((c (car cs))
+           (pfx (cat dir "/" (AdvCase-name c))))
+      (compile-both pfx (adv-src (AdvCase-a c) (AdvCase-b c) (AdvCase-defs c) (AdvCase-expr c)))
+      (compile-adv-cmds dir (cdr cs) (cons (pair-cmd pfx (PROF-LEGACY) (AdvCase-tier c) nil "" nil) acc)))))
+
+;; Verify all AdvCase results starting at index idx in out-vec.
+(def- verify-adv-results ((cs (list AdvCase)) (out-vec (vec any)) (idx i64)) -> i64
+  (if (null cs)
+    idx
+    (let ((c (car cs)))
+      (chk-pair-parity (at out-vec idx) (AdvCase-name c) (ST-PATCH) (AdvCase-want-st c) (AdvCase-want-text c) nil)
+      (verify-adv-results (cdr cs) out-vec (fx+ idx 1)))))
+
+;; Encode pair commands for all wave cases.
+(def- wave-cmds ((dir str) (cs (list (vec any))) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs)))
+      (wave-cmds dir (cdr cs) (cons (pair-cmd (cat dir "/" (str (at c 0))) (at c 1) 2 nil "" nil) acc)))))
+
+;; Verify all wave case results starting at index idx in out-vec.
+(def- verify-wave-results ((cs (list (vec any))) (out-vec (vec any)) (idx i64)) -> i64
+  (if (null cs)
+    idx
+    (let ((c (car cs)))
+      (chk-pair-parity (at out-vec idx) (str (at c 0)) (ST-PATCH) (at c 2) "" nil)
+      (verify-wave-results (cdr cs) out-vec (fx+ idx 1)))))
+
+;; Check every env function import in imps exists in core-exp-set.
+(def- check-imports-subset ((nm str) (imps (vec any)) (core-set (map str bool)) (i i64)) -> bool
+  (if (fx>= i (len imps))
+    t
+    (let ((imp (str (at imps i))))
+      (chk (has core-set imp) (cat nm ".aot.wasm imports missing core export: " imp))
+      (check-imports-subset nm imps core-set (fx+ i 1)))))
+
+;; Build self-contained artifacts directory; returns nil if build_wasm reports [SKIP] for missing clang/wasm-ld.
+(def- build-self-artifacts ((art-dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((r-vm (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
+                                  "--release" "--out-dir" art-dir) ""))
+         (vm-out (cat (at r-vm 1) "\n" (at r-vm 2)))
+         (vm-skip (or (s/contains vm-out "[SKIP]") (not (sh/file-p (cat art-dir "/alien_touch_vm.wasm"))))))
+    (if (and (fx= (at r-vm 0) 0) vm-skip)
+      nil
+      (progn
+        (chk (fx= (at r-vm 0) 0) (cat "build_wasm --release failed: " vm-out))
+        (let* ((r-core (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
+                                          "--aot-core" "--out-dir" art-dir) ""))
+               (core-out (cat (at r-core 1) "\n" (at r-core 2)))
+               (core-skip (or (s/contains core-out "[SKIP]") (not (sh/file-p (cat art-dir "/alien_touch_core.wasm"))))))
+          (if (and (fx= (at r-core 0) 0) core-skip)
+            nil
+            (progn
+              (chk (fx= (at r-core 0) 0) (cat "build_wasm --aot-core failed: " core-out))
+              (let ((apps (list
+                            (cons "counter" "examples/touch/counter.aln")
+                            (cons "pulse_feed" "examples/touch/pulse_feed.aln")
+                            (cons "w1_flex500" "bench/touch/workloads/w1_flex500.aln")
+                            (cons "w2_diff1k" "bench/touch/workloads/w2_diff1k.aln")
+                            (cons "w4_bump10k" "bench/touch/workloads/w4_bump10k.aln")
+                            (cons "w5_chat60" "bench/touch/workloads/w5_chat60.aln")
+                            (cons "alienpic" "examples/alienpic/alienpic.aln"))))
+                (build-apps-loop art-dir apps)))))))))
+
+;; Verify emit_bytecode.aln and emit_wasm.aln CLIs on counter.aln and oversize fail-closed rejection.
+(def- verify-cli-emitters ((dir str) (art-dir str)) -> bool (!fs !fs-ro !exec)
+  (let* ((cli-bc (cat dir "/cli_counter.ambc"))
+         (cli-wm (cat dir "/cli_counter.aot.wasm"))
+         (r-bc (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln"
+                                  "examples/touch/counter.aln" cli-bc) ""))
+         (_ (chk (fx= (at r-bc 0) 0) (cat "emit_bytecode.aln failed: " (at r-bc 2))))
+         (r-wm (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_wasm.aln"
+                                  "examples/touch/counter.aln" cli-wm) ""))
+         (_ (chk (fx= (at r-wm 0) 0) (cat "emit_wasm.aln failed: " (at r-wm 2))))
+         (_ (chk-eq-s (read-file cli-bc) (read-file (cat art-dir "/counter.ambc")) "emit_bytecode CLI parity"))
+         (_ (chk-eq-s (read-file cli-wm) (read-file (cat art-dir "/counter.aot.wasm")) "emit_wasm CLI parity"))
+         (huge-src (adv-src "7" "0" "" (int-label (list (cat "(vec-len (vec" (s/repeat " a" 4096) "))")))))
+         (huge-aln (cat dir "/huge.aln"))
+         (huge-out (cat dir "/huge.aot.wasm"))
+         (_ (write-file huge-aln huge-src))
+         (r-huge (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_wasm.aln"
+                                    huge-aln huge-out) ""))
+         (h-txt (cat (at r-huge 1) "\n" (at r-huge 2))))
+    (chk-eq-i (at r-huge 0) 1 "oversize emit_wasm CLI must exit 1")
+    (chk (s/contains h-txt "scratch capacity") (cat "oversize CLI output missing 'scratch capacity': " h-txt))
+    (chk (not (sh/file-p huge-out)) "oversize CLI must leave no partial artifact")))
+
+;; Compile each standard app source to .ambc and .aot.wasm inside art-dir.
+(def- build-apps-loop ((art-dir str) (apps (list (pair str str)))) -> bool (!fs !fs-ro)
+  (if (null apps)
+    t
+    (let ((nm (car (car apps)))
+          (src (read-file (cdr (car apps)))))
+      (compile-both (cat art-dir "/" nm) src)
+      (build-apps-loop art-dir (cdr apps)))))
+
+;; Run full suite against art-dir and a fresh adversarial scratch directory.
+(def- run-suite ((node-bin str) (art-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "touch-wasm32-aot-adv"
+    (lambda ((dir str)) -> i64
+      (let* ((adv-all (append (adv-cases-a) (adv-cases-b)))
+             (adv-cmds (compile-adv-cmds dir adv-all nil))
+             (_ (verify-cli-emitters dir art-dir))
+             (live-defs "(def- count-chars ((s str)) -> i64 (str-codepoints s))")
+             (dead-pfx (cat dir "/dead"))
+             (live-pfx (cat dir "/live"))
+             (_ (compile-both dead-pfx (adv-src "7" "0" live-defs (int-label (list "a")))))
+             (_ (compile-both live-pfx (adv-src "7" "0" live-defs (int-label (list "(count-chars (State-label s))")))))
+             (fz-pfx (cat dir "/fuel_zero"))
+             (_ (compile-both fz-pfx (adv-src "0" "0" "" "(str-cat (State-label s) \"!\")")))
+             (tf-pfx (cat dir "/w19d_tail_fuel1"))
+             (_ (compile-both tf-pfx
+                  (adv-src "1" "0"
+                    "(def- spin ((n i64) (s str)) -> str (if (<= n 0) (str-cat s \"DONE\") (spin (- n 1) (str-cat s \"!\"))))"
+                    "(spin a (State-label s))")))
+             (waves (compile-wave-fixtures dir))
+             (w-cmds (wave-cmds dir waves nil))
+             (std-apps (list "counter" "pulse_feed" "w1_flex500" "w2_diff1k" "w4_bump10k" "w5_chat60" "alienpic"))
+             (imp-cmds (encode-imp-cmds art-dir std-apps nil))
+             (cmds
+              (append
+                (list
+                  (pair-cmd (cat art-dir "/counter") (PROF-LEGACY) 2 nil "" nil)
+                  (pair-cmd (cat art-dir "/w1_flex500") (PROF-LEGACY) 2 nil "" nil)
+                  (pair-cmd (cat art-dir "/w4_bump10k") (PROF-LEGACY) 2 nil "" nil)
+                  (pair-cmd (cat art-dir "/w5_chat60") (PROF-LEGACY) 2 nil "" nil)
+                  (pair-cmd (cat art-dir "/alienpic") (PROF-UI) 2 t "" nil))
+                (append adv-cmds
+                  (append
+                    (list
+                      (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat dead-pfx ".aot.wasm")) "}")
+                      (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat live-pfx ".aot.wasm")) "}")
+                      (pair-cmd fz-pfx (PROF-LEGACY) 2 nil "fuel_zero" nil)
+                      (pair-cmd tf-pfx (PROF-LEGACY) 2 nil "tail_fuel1" t))
+                    (append w-cmds imp-cmds)))))
+             (rr (sh/exec-cmd (list node-bin "tests/web/touch_wasm32_aot_shim.mjs" art-dir)
+                              (cat "[" (string-join cmds ",") "]")))
+             (_ (chk (fx= (at rr 0) 0) (cat "touch_wasm32_aot_shim failed: " (at rr 2))))
+             (dec (j/decode (at rr 1)))
+             (_ (chk (eq (car dec) 'ok) "touch_wasm32_aot_shim invalid JSON"))
+             (root (cdr dec))
+             (out-vec (j/jget-vec root "out" (vec)))
+             (rt-str (j/jget-str root "runtime" ""))
+             (core-set (jvec-to-set (j/jget-vec root "coreExports" (vec)) 0 (map))))
+        (chk (j/jget-bool root "coreValid" nil) "alien_touch_core.wasm must validate")
+        (verify-proto-consts (j/jget-map root "proto" (map)))
+        (chk-pair-parity (at out-vec 0) "counter" (ST-PATCH) (ST-PATCH) "" nil)
+        (chk-pair-parity (at out-vec 1) "w1_flex500" (ST-PATCH) (ST-PATCH) "" nil)
+        (chk-pair-parity (at out-vec 2) "w4_bump10k" (ST-PATCH) (ST-PATCH) "" nil)
+        (chk-pair-parity (at out-vec 3) "w5_chat60" (ST-PATCH) (ST-PATCH) "" nil)
+        (chk-pair-parity (at out-vec 4) "alienpic" (ST-PATCH) (ST-PATCH) "" t)
+        (let* ((i1 (verify-adv-results adv-all out-vec 5))
+               (dead-imps (j/jget-vec (at out-vec i1) "imps" (vec)))
+               (live-imps (j/jget-vec (at out-vec (fx+ i1 1)) "imps" (vec)))
+               (fz (at out-vec (fx+ i1 2)))
+               (tf (at out-vec (fx+ i1 3)))
+               (i2 (verify-wave-results waves out-vec (fx+ i1 4))))
+          (chk (not (jvec-has dead-imps "am_rt_str_codepoints" 0)) "dead import must be pruned")
+          (chk (jvec-has live-imps "am_rt_str_codepoints" 0) "reachable import must be preserved")
+          (let* ((fz-vm (j/jget-map fz "vm" (map)))
+                 (fz-aot (j/jget-map fz "aot" (map)))
+                 (fz-f (j/jget-map fz-aot "first" (map))))
+            (chk (j/jget-bool fz-aot "valid" nil) "fuel_zero AOT must validate")
+            (chk-eq-i (j/jget-int fz-aot "uninitRc" 0) (ERR-INVALID) "fuel_zero uninit register_aot")
+            (chk (not (j/jget-bool fz-f "leaked" t)) "fuel_zero argstack must not leak on trap")
+            (chk-eq-i (j/jget-int (j/jget-map fz-vm "p2" (map)) "status" 0) (ST-PATCH) "fuel_zero VM benign")
+            (chk (j/jget-bool fz-aot "fired" nil) "fuel_zero hook must fire")
+            (chk-step-eq (j/jget-map fz-f "p1" (map)) (j/jget-map fz-vm "p1" (map)) "fuel_zero p1")
+            (chk-eq-i (j/jget-int (j/jget-map fz-f "p2" (map)) "status" 0) (ERR-FUEL) "fuel_zero traps AM_ERR_FUEL")
+            (chk (j/json-null-p (get (j/jget-map fz-f "p2" (map)) "patch")) "fuel_zero p2 patch null"))
+          (let* ((tf-aot (j/jget-map tf "aot" (map)))
+                 (tf-f (j/jget-map tf-aot "first" (map))))
+            (chk (j/jget-bool tf-aot "valid" nil) "w19d_tail_fuel1 AOT must validate")
+            (chk-eq-i (j/jget-int tf-aot "uninitRc" 0) (ERR-INVALID) "w19d_tail_fuel1 uninit register_aot")
+            (chk (not (j/jget-bool tf-f "leaked" t)) "w19d_tail_fuel1 argstack must not leak on trap")
+            (chk-eq-i (j/jget-int tf-aot "constCalls" 0) 1 "w19d_tail_fuel1 traps before base case")
+            (chk-eq-i (j/jget-int (j/jget-map tf-f "p2" (map)) "status" 0) (ERR-FUEL) "w19d_tail_fuel1 traps AM_ERR_FUEL"))
+          (verify-std-imports std-apps out-vec i2 core-set)
+          (let ((core-gz (j/jget-int root "coreGz9" 9999999))
+                (pic-gz (j/jget-int root "picGz9" 9999999))
+                (adv-cnt (fx+ (len adv-all) 16)))
+            (chk (fx<= pic-gz 14500) (cat "AlienPic app Wasm gz9 " (str pic-gz) " > 14500 B"))
+            (chk (fx<= (fx+ core-gz pic-gz) 51200) (cat "AlienPic AOT Wasm gz9 " (str (fx+ core-gz pic-gz)) " > 50 KiB"))
+            (print (cat "[PASS] touch_wasm32_aot_test (" rt-str "): 6/6 validated, 5/5 byte-exact AMBP parity, "
+                        (str adv-cnt) " adversarial VM/AOT cases, core+alienpic=" (str core-gz) "+" (str pic-gz)
+                        "=" (str (fx+ core-gz pic-gz)) " B gz9 (<= 50 KiB)"))
+            0))))))
+
+;; Build imports commands for all 7 standard apps.
+(def- encode-imp-cmds ((art-dir str) (apps (list str)) (acc (list str))) -> (list str)
+  (if (null apps)
+    (reverse acc)
+    (encode-imp-cmds art-dir (cdr apps)
+      (cons (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat art-dir "/" (car apps) ".aot.wasm")) "}") acc))))
+
+;; Verify all 7 standard apps only import functions exported by alien_touch_core.wasm.
+(def- verify-std-imports ((apps (list str)) (out-vec (vec any)) (idx i64) (core-set (map str bool))) -> bool
+  (if (null apps)
+    t
+    (progn
+      (check-imports-subset (car apps) (j/jget-vec (at out-vec idx) "imps" (vec)) core-set 0)
+      (verify-std-imports (cdr apps) out-vec (fx+ idx 1) core-set))))
+
+;; CLI entry point: uses <artifacts_dir> if supplied, otherwise builds self-contained artifacts in temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (cond
+      ((null node-bin) (progn (print "[SKIP] touch_wasm32_aot_test: node not found") 0))
+      ((and (fx= (len args) 1) (not (s/starts-with (car args) "-")))
+       (run-suite node-bin (car args)))
+      ((null args)
+       (sh/with-temp-dir "touch-wasm32-aot-art"
+         (lambda ((art str)) -> i64
+           (if (build-self-artifacts art)
+             (run-suite node-bin art)
+             (progn (print "[SKIP] touch_wasm32_aot_test: clang/wasm-ld not found") 0)))))
+      (t
+       (print-err "Usage: touch_wasm32_aot_test.aln [<artifacts_dir>]")
+       2))))
