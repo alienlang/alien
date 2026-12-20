@@ -124,9 +124,9 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
         "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
 
-;; The ml_mobile text runtime units and runtime harness (Section 10.2).
+;; The ml_mobile white-box pool-audit harness sources (Section 7.4).
 (def- mlm-runtime-srcs () -> (list str)
-  (append (mlm-rt-common-srcs) (list "tests/ml_mobile/runtime_harness.c")))
+  (list "ext/ml_mobile/ampk_pool.c" "tests/ml_mobile/runtime_harness.c"))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs () -> (list str)
@@ -180,6 +180,14 @@
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro,actors"
              "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_runtime_alien.aln"
              "--out-obj" (sh/path-join wd "mlm_rt_runtime_alien.o"))
+       nil nil 300))
+
+;; Compile job for the pure-Alien ml_mobile rt_runtime_state.o (shared across sanitizer tiers).
+(def- mlm-rt-state-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_runtime_state.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_runtime_state.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_runtime_state.o"))
        nil nil 300))
 
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
@@ -283,8 +291,8 @@
             (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_alien (e2e q8kv 2t)")
                              (list (art wd t0 "ampk_rt_runtime_alien") "--e2e" (cat rdir "/synth_q8kv.ampk") "2" "0" "path") (san-env) nil 120)
                         "[PASS] e2e")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (state)")
-                             (list rt "state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_state (state)")
+                             (list (art wd t0 "ampk_rt_runtime_state") "--state" (cat rdir "/synth_llama.ampk") (cat rdir "/synth_nan.ampk")) (san-env) nil 120)
                         "[PASS] state machine")
             (make-check (vec (cat (tier-name t0) " ml_mobile rt_ffi_e2e (negatives)")
                              (list (art wd t0 "ampk_rt_ffi_e2e") "--runtime-negatives" (cat rdir "/bad_tok.ampk")
@@ -292,8 +300,8 @@
                                    (cat rdir "/bad_tail_wkey.ampk"))
                              (san-env) nil 120)
                         "[PASS] runtime negatives")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (admission)")
-                             (list rt "admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_state (admission)")
+                             (list (art wd t0 "ampk_rt_runtime_state") "--admission" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
                         "[PASS] admission")
             (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_alien (ffi)")
                              (list (art wd t0 "ampk_rt_runtime_alien") "--ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
@@ -473,7 +481,18 @@
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_runtime_alien") "--ffi" (cat wd "/mlm-runtime/synth_llama.ampk"))
                            nil nil 300)
-                      "[PASS] ffi handle-table"))))
+                      "[PASS] ffi handle-table")
+          (make-check (vec "Valgrind ml_mobile rt_runtime_state (state)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_runtime_state") "--state" (cat wd "/mlm-runtime/synth_llama.ampk")
+                                 (cat wd "/mlm-runtime/synth_nan.ampk"))
+                           nil nil 300)
+                      "[PASS] state machine")
+          (make-check (vec "Valgrind ml_mobile rt_runtime_state (admission)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_runtime_state") "--admission" (cat wd "/mlm-runtime/synth_llama.ampk"))
+                           nil nil 300)
+                      "[PASS] admission"))))
 
 ;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
 (def- print-tail ((ls (list str)) (skip i64)) -> bool !io
@@ -560,9 +579,13 @@
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
                                       (list (sh/path-join wd "mlm_rt_runtime_alien.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_alien")))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile rt_runtime_state build")
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
+                                      (list (sh/path-join wd "mlm_rt_runtime_state.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_state")))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-runtime-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness")))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile speech_harness build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-speech-srcs)
@@ -578,7 +601,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -591,7 +614,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (tier-jobs wd tiers 'compile nil))))))))
+  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (tier-jobs wd tiers 'compile nil)))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

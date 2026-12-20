@@ -430,12 +430,23 @@
     (let ((inc (mlm-line-include (car lines))))
       (mlm-includes-lines (cdr lines) (if (null inc) acc (cons inc acc))))))
 
+;; Filter paths ending in .aln so mlm-imports-walk traces transitive imports of compiled .aln harnesses in suite-inputs.
+(def- mlm-aln-paths ((ps (list str))) -> (list str)
+  (cond
+    ((null ps) nil)
+    ((s/ends-with (car ps) ".aln") (cons (car ps) (mlm-aln-paths (cdr ps))))
+    (t (mlm-aln-paths (cdr ps)))))
+
 ;; Every file a script suite uses: its own path, the tree paths of its suite-inputs table (the only place a
-;; suite may name them), the modules it imports and the headers its tabled C files include.
+;; suite may name them), the modules it or its tabled .aln files import, and the headers its tabled C files include.
 (def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
   (let* ((text (read-file (sh/path-join root script)))
          (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
-    (cons script (append tabled (append (mlm-transitive-imports root text) (mlm-headers root tabled nil))))))
+    (cons script
+          (append tabled
+                  (append (mlm-transitive-imports root text)
+                          (append (mlm-imports-walk root (mlm-aln-paths tabled) nil)
+                                  (mlm-headers root tabled nil)))))))
 
 ;; The group keys of a suite-inputs table (its quoted strings that are not paths).
 (def- mlm-group-keys ((xs (list str))) -> (list str)
