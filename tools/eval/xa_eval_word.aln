@@ -66,9 +66,9 @@
 ;; 64-bit leading zero bit count (64 for 0).
 (xae-def-b xae-b-i64-clz "i64-clz" i64-clz any)
 
-;; XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
-;; builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
-;; compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
+;; XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string or u8-vec. The
+;; native builtin checks the byte buffer, then the three exact integers, then 0 <= start <= end <= (len s), so it
+;; raises the compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
 (def xae-b-bytes-xxh (args name mode)
   (xae-arity4 args name)
   (let ((s (car args)) (a (cadr args)) (b (nth 2 args)) (k (nth 3 args)))
@@ -165,6 +165,23 @@
       (xae-raise "Index out of bounds")
       (xae-u8-eq-range-loop a aoff b boff 0 cnt))))
 
+;; Overlap-safe 16-byte SIMD byte-permute on a u8-vec (`src` and `mask` may be `u8-vec` or `str`), delegating to native.
+(def xae-b-u8-vec-swizzle16 (args genv)
+  (xae-arity-exact args 6 "u8-vec-swizzle16")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-swizzle16"))
+         (s (nth 2 args))
+         (m (nth 4 args))
+         (sl (cond ((stringp s) (len s)) ((u8-vecp s) (u8-vec-len s)) (t (xae-raise "Runtime type error"))))
+         (ml (cond ((stringp m) (len m)) ((u8-vecp m) (u8-vec-len m)) (t (xae-raise "Runtime type error"))))
+         (doff (xae-expect-cidx (nth 1 args) "u8-vec-swizzle16"))
+         (soff (xae-expect-cidx (nth 3 args) "u8-vec-swizzle16"))
+         (moff (xae-expect-cidx (nth 5 args) "u8-vec-swizzle16"))
+         (dl (u8-vec-len d)))
+    (if (or (< doff 0) (< soff 0) (< moff 0) (> doff dl) (> soff sl) (> moff ml)
+            (> 16 (- dl doff)) (> 16 (- sl soff)) (> 16 (- ml moff)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-swizzle16 d doff s soff m moff))))
+
 ;; Native 64-bit wrapping unsigned ALU builtins, delegating directly to the compiled builtins after int checks.
 (xae-def-b xae-b-u64 "u64" u64 any)
 ;; Reinterpret low 64 bits as signed 64-bit integer.
@@ -225,7 +242,7 @@
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
       i64-popcnt i64-ctz i64-clz crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
       u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
-      u8-vec-copy u8-vec-fill u8-vec-eq-range
+      u8-vec-copy u8-vec-fill u8-vec-eq-range u8-vec-swizzle16
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=)))
 
@@ -275,6 +292,7 @@
     (u8-vec-copy (xae-b-u8-vec-copy arg-vals genv))
     (u8-vec-fill (xae-b-u8-vec-fill arg-vals genv))
     (u8-vec-eq-range (xae-b-u8-vec-eq-range arg-vals genv))
+    (u8-vec-swizzle16 (xae-b-u8-vec-swizzle16 arg-vals genv))
     (u64 (xae-b-u64 arg-vals genv))
     (u64->i64 (xae-b-u64-to-i64 arg-vals genv))
     (u64-not (xae-b-u64-not arg-vals genv))

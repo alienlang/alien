@@ -2716,7 +2716,8 @@
              (bi0 (xa-air-fn-blkidx air-fn))
              (bmap (if (and (mapp bi0) (fx= (map-len bi0) nb)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nb (map))))
              (has-loop (xa-air-opt-licm-has-retreat-p blocks 0 nb bmap))
-             (aug (if (and (equal tname "x86-64") has-loop)
+             (aug (if (and (equal tname "x86-64") has-loop
+                           (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size")))
                     (xa-air-ra-remat-vb-x64 blocks nb (xa-air-fn-valtbl air-fn) vregs ra-res (nth 0 sc) (nth 1 sc) split0)
                     (cons (nth 0 sc) split0)))
              (defs (car aug)) (split1 (cdr aug))
@@ -2724,7 +2725,7 @@
              (ns (map-len split)) (nv (vec-len vregs))
              (cap-ok (and (fx> ns 0)
                           (or (fx<= nv (fx* (xa-air-ra-remat-vregs-per-slot) ns))
-                              (and has-loop (fx<= nv 2048) (fx<= nv (fx* 1024 ns)))))))
+                              (and has-loop (fx<= nv 4096) (fx<= nv (fx* 1024 ns)))))))
         (if (not cap-ok) nil
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split defs (xa-air-fn-valtbl air-fn) (map) nil)))))))

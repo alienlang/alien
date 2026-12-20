@@ -1,8 +1,8 @@
 ;;; Zstandard bit readers and finite-state entropy tables (RFC 8878, Section 4.1).
 (module zstd_fse
   (export Fse make-fse fse-log fse-tab no-fse read-fse rle-fse default-fse default-coded-fse read-coded-fse
-          read-fse-counts build-into-1280 copy-default-into-1280 decorate-entry decorate-entry-1280
-          bits-at reverse-end fse-symbol fse-width fse-base)
+          read-fse-counts read-fse-counts-sc build-into-1280 build-into-1280-sc
+          copy-default-into-1280 decorate-entry decorate-entry-1280 bits-at reverse-end fse-symbol fse-width fse-base)
   (import compress_bytes :as b)
 
   ;; Packed 60-bit fixnum FSE table in i64-vec (6-shift bottom-up sequence decoding, zero variable mask shifts):
@@ -100,6 +100,95 @@
                     (if (fx< next 0) (values -1 counts) (normalized s end q left next max live min-live counts))))
                  (t (normalized s end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1) min-live
                                 (i32-vec-set counts i v))))))))
+
+  ;; Inline zero-call zeroing of (1 + r) slots at fscr[coff+i .. coff+i+r] for r in 0..3.
+  (defmacro fscr-zero-1r (fscr coff i r)
+    `(let* ((b# (fx+ ,coff ,i))
+            ((f0# (!i32-vec 320)) (i32-vec-set ,fscr (fxand b# 255) 0)))
+       (if (fx= ,r 0) f0#
+         (let (((f1# (!i32-vec 320)) (i32-vec-set f0# (fxand (fx+ b# 1) 255) 0)))
+           (if (fx= ,r 1) f1#
+             (let (((f2# (!i32-vec 320)) (i32-vec-set f1# (fxand (fx+ b# 2) 255) 0)))
+               (if (fx= ,r 2) f2#
+                 (i32-vec-set f2# (fxand (fx+ b# 3) 255) 0))))))))
+
+  ;; Stamps normalized-count parse result (delta = next - p, clen | rcnt<<8) into fscr[257..258] (-1 on error).
+  (def- fscr-norm-done ((fscr (!i32-vec 320)) (delta i64) (clen i64) (rcnt i64)) -> (!i32-vec 320)
+    (i32-vec-set (i32-vec-set fscr 257 delta) 258 (fxor clen (fxshl rcnt 8))))
+
+  ;; Cold extended zero-run continuation (r == 3) writing zeros directly into fscr[coff+sym..coff+next).
+  (def- normalized-zeros-sc ((s str) (p0 i64) (end i64) (bit i64) (left i64) (sym i64) (max i64) (live i64)
+                             (rcnt i64) (coff i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (or (fx>= sym max) (fx> (fx+ bit 2) (fxshl end 3)))
+      (fscr-norm-done fscr -1 sym rcnt)
+      (let* ((r (bits-at s end bit 2)) (next (fx+ sym r)) (q (fx+ bit 2)))
+        (if (fx>= next max)
+          (fscr-norm-done fscr -1 sym rcnt)
+          (let* ((b (fx+ coff sym))
+                 ((f1 (!i32-vec 320))
+                  (cond
+                    ((fx= r 0) fscr)
+                    ((fx= r 1) (i32-vec-set fscr (fxand b 255) 0))
+                    ((fx= r 2) (i32-vec-set (i32-vec-set fscr (fxand b 255) 0) (fxand (fx+ b 1) 255) 0))
+                    (t (i32-vec-set (i32-vec-set (i32-vec-set fscr (fxand b 255) 0) (fxand (fx+ b 1) 255) 0)
+                                    (fxand (fx+ b 2) 255) 0)))))
+            (if (fx= r 3)
+              (normalized-zeros-sc s p0 end q left next max live rcnt coff f1)
+              (normalized-fast-sc s p0 end q left next max live rcnt coff f1)))))))
+
+  ;; Cold tail-byte parser (last <= 3 bytes of FSE header) writing normalized counts directly into fscr[coff..).
+  (def- normalized-tail-sc ((s str) (p0 i64) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64)
+                            (rcnt i64) (coff i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (cond
+      ((fx= left 0) (fscr-norm-done fscr (if (fx>= live 1) (fx- (fxshr (fx+ bit 7) 3) p0) -1) i rcnt))
+      ((fx>= i max) (fscr-norm-done fscr -1 i rcnt))
+      (t (bind ((v i64) (p i64)) (probability s end bit left)
+           (cond
+             ((or (fx< v -1) (fx> v left)) (fscr-norm-done fscr -1 i rcnt))
+             ((fx= v 0)
+              (normalized-zeros-sc s p0 end p left (fx+ i 1) max live rcnt coff
+                                   (i32-vec-set fscr (fxand (fx+ coff i) 255) 0)))
+             (t
+              (normalized-tail-sc s p0 end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1)
+                                  (if (fx< v 0) (fx+ rcnt 1) rcnt) coff
+                                  (i32-vec-set fscr (fxand (fx+ coff i) 255) v))))))))
+
+  ;; 100% zero-call PWF-hoisted FSE normalized count parser writing directly into reusable fscr[coff..coff+clen)
+  ;; and tracking rare (-1) symbol count rcnt so reserved-top-n and counts-valid-sum? are eliminated in O(1).
+  (def- normalized-fast-sc ((s str) (p0 i64) (end i64) (bit i64) (left i64) (i i64) (max i64) (live i64)
+                            (rcnt i64) (coff i64) (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (cond
+      ((fx= left 0) (fscr-norm-done fscr (if (fx>= live 1) (fx- (fxshr (fx+ bit 7) 3) p0) -1) i rcnt))
+      ((fx>= i max) (fscr-norm-done fscr -1 i rcnt))
+      ((fx> (fx+ (fxshr bit 3) 4) end)
+       (normalized-tail-sc s p0 end bit left i max live rcnt coff fscr))
+      (t
+       (let* ((k (fx- 63 (i64-clz (fx+ left 1))))
+              (half (fxshl 1 k))
+              (short (fx- (fx- (fxshl half 1) 2) left))
+              (w (fxshr (bytes-u32-at s (fxshr bit 3)) (fxand bit 7)))
+              (low (fxand w (fx- half 1)))
+              (is-short (fx< low short))
+              (v (if is-short (fx- low 1)
+                   (let ((word (fxand w (fx- (fxshl half 1) 1))))
+                     (fx- (if (fx>= word half) (fx- word short) word) 1))))
+              (p (fx+ bit (if is-short k (fx+ k 1)))))
+         (cond
+           ((or (fx< v -1) (fx> v left)) (fscr-norm-done fscr -1 i rcnt))
+           ((fx= v 0)
+            (let* ((used (fx- p bit))
+                   (r (fxand (fxshr w used) 3))
+                   (next (fx+ (fx+ i 1) r))
+                   (q (fx+ p 2)))
+              (if (fx>= next max) (fscr-norm-done fscr -1 i rcnt)
+                (let (((f1 (!i32-vec 320)) (fscr-zero-1r fscr coff i r)))
+                  (if (fx< r 3)
+                    (normalized-fast-sc s p0 end q left next max live rcnt coff f1)
+                    (normalized-zeros-sc s p0 end q left next max live rcnt coff f1))))))
+           (t
+            (normalized-fast-sc s p0 end p (fx- left (if (fx< v 0) 1 v)) (fx+ i 1) max (fx+ live 1)
+                                (if (fx< v 0) (fx+ rcnt 1) rcnt) coff
+                                (i32-vec-set fscr (fxand (fx+ coff i) 255) v))))))))
 
   ;; Counts cells reserved at the top before starting the positive-frequency spread.
   (def- reserved-top ((counts i32-vec) (i i64) (top i64)) -> i64
@@ -282,25 +371,157 @@
       293601793 310379009 327156225 343933441 360711170 394265602 427820547 494929411 562038788 696256516 830474757 1098911239 2172653576 4320137737 8615105546 17205040651
       34384910348 68744649229 137464126478 274903080463 549780987920 0 0 0 0 0 0 0 0 0 0 0))
 
-  ;; Zero-alloc PWF-hoisted leaf transition builder for LL (lut-off=0) and ML (lut-off=64) FSE into packed 1280 table:
-  ;; masked index `(0|768) + (pos & 511)` proves `< 1280` statically (zero BCE) and 40-bit bzhi layout needs zero mask LUT.
-  (def- transitions-len-1280 ((tab (!i64-vec 1280)) (pos i64) (size i64) (lg63 i64) (lut-off i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
-    (if (fx>= pos size) tab
-      (let* ((idx (fx+ (if (fx= lut-off 0) 0 768) (fxand pos 511)))
-             (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
-             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (lut (len-code-1280-vec))
-             (val (fxor (fx+ (vec-ref lut (fxand (fxor sym lut-off) 127)) width)
-                        (fxor (fxshl width 5) (fxshl base 14)))))
-        (transitions-len-1280 (i64-vec-set tab idx val) (fx+ pos 1) size lg63 lut-off (i32-vec-set next sym (fx+ n 1))))))
+  ;; Unboxed u64 LL transition decorator (off=0, lut-off=0), 2x-unrolled to halve per-iter fixed-vec tag checks.
+  (def- transitions-ll-1280 ((tab (!i64-vec 1280)) (pos i64) (size i64) (lgsub i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
+    (cond
+      ((fx>= pos size) tab)
+      ((fx< (fx+ pos 1) size)
+       (let* ((lut (len-code-1280-vec))
+              (i0 (fxand pos 511))
+              (sym0 (u64-and (u64 (i64-vec-ref tab i0)) 63))
+              (s0 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n0 (i32-vec-ref next s0))
+              (w0 (u64- (u64 (i64-clz n0)) (u64 lgsub)))
+              (b0 (u64- (u64-shl (u64 n0) w0) (u64 size)))
+              (v0u (u64-and (u64-or (u64+ (u64 (vec-ref lut s0)) w0) (u64-or (u64-shl w0 5) (u64-shl b0 14))) 1099511627775))
+              ((t1 (!i64-vec 1280)) (i64-vec-set tab i0 (if (fixnump v0u) v0u 0)))
+              ((nx1 (!i32-vec 64)) (i32-vec-set next s0 (fx+ n0 1)))
+              (i1 (fxand (fx+ pos 1) 511))
+              (sym1 (u64-and (u64 (i64-vec-ref t1 i1)) 63))
+              (s1 (fxand (if (fixnump sym1) sym1 0) 63))
+              (n1 (i32-vec-ref nx1 s1))
+              (w1 (u64- (u64 (i64-clz n1)) (u64 lgsub)))
+              (b1 (u64- (u64-shl (u64 n1) w1) (u64 size)))
+              (v1u (u64-and (u64-or (u64+ (u64 (vec-ref lut s1)) w1) (u64-or (u64-shl w1 5) (u64-shl b1 14))) 1099511627775)))
+         (transitions-ll-1280 (i64-vec-set t1 i1 (if (fixnump v1u) v1u 0)) (fx+ pos 2) size lgsub (i32-vec-set nx1 s1 (fx+ n1 1)))))
+      (t
+       (let* ((idx (fxand pos 511))
+              (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63))
+              (s6 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n (i32-vec-ref next s6))
+              (wu (u64- (u64 (i64-clz n)) (u64 lgsub)))
+              (bu (u64- (u64-shl (u64 n) wu) (u64 size)))
+              (lut (len-code-1280-vec))
+              (vu (u64-and (u64-or (u64+ (u64 (vec-ref lut s6)) wu) (u64-or (u64-shl wu 5) (u64-shl bu 14))) 1099511627775)))
+         (transitions-ll-1280 (i64-vec-set tab idx (if (fixnump vu) vu 0)) (fx+ pos 1) size lgsub (i32-vec-set next s6 (fx+ n 1)))))))
 
-  ;; Zero-call PWF-hoisted leaf transition builder for offset FSE (kind=1) into packed 1280 table (512 + (pos & 255) < 1280).
-  (def- transitions-off-1280 ((tab (!i64-vec 1280)) (pos i64) (size i64) (lg63 i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
-    (if (fx>= pos size) tab
-      (let* ((idx (fx+ 512 (fxand pos 255))) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
-             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-off-1280 sym width base)))
-        (transitions-off-1280 (i64-vec-set tab idx val) (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+  ;; Unboxed u64 ML transition decorator (off=768, lut-off=64), 2x-unrolled to halve per-iter fixed-vec tag checks.
+  (def- transitions-ml-1280 ((tab (!i64-vec 1280)) (pos i64) (size i64) (lgsub i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
+    (cond
+      ((fx>= pos size) tab)
+      ((fx< (fx+ pos 1) size)
+       (let* ((lut (len-code-1280-vec))
+              (i0 (fx+ 768 (fxand pos 511)))
+              (sym0 (u64-and (u64 (i64-vec-ref tab i0)) 63))
+              (s0 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n0 (i32-vec-ref next s0))
+              (w0 (u64- (u64 (i64-clz n0)) (u64 lgsub)))
+              (b0 (u64- (u64-shl (u64 n0) w0) (u64 size)))
+              (v0u (u64-and (u64-or (u64+ (u64 (vec-ref lut (fxand (fx+ 64 s0) 127))) w0) (u64-or (u64-shl w0 5) (u64-shl b0 14))) 1099511627775))
+              ((t1 (!i64-vec 1280)) (i64-vec-set tab i0 (if (fixnump v0u) v0u 0)))
+              ((nx1 (!i32-vec 64)) (i32-vec-set next s0 (fx+ n0 1)))
+              (i1 (fx+ 768 (fxand (fx+ pos 1) 511)))
+              (sym1 (u64-and (u64 (i64-vec-ref t1 i1)) 63))
+              (s1 (fxand (if (fixnump sym1) sym1 0) 63))
+              (n1 (i32-vec-ref nx1 s1))
+              (w1 (u64- (u64 (i64-clz n1)) (u64 lgsub)))
+              (b1 (u64- (u64-shl (u64 n1) w1) (u64 size)))
+              (v1u (u64-and (u64-or (u64+ (u64 (vec-ref lut (fxand (fx+ 64 s1) 127))) w1) (u64-or (u64-shl w1 5) (u64-shl b1 14))) 1099511627775)))
+         (transitions-ml-1280 (i64-vec-set t1 i1 (if (fixnump v1u) v1u 0)) (fx+ pos 2) size lgsub (i32-vec-set nx1 s1 (fx+ n1 1)))))
+      (t
+       (let* ((idx (fx+ 768 (fxand pos 511)))
+              (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63))
+              (s6 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n (i32-vec-ref next s6))
+              (wu (u64- (u64 (i64-clz n)) (u64 lgsub)))
+              (bu (u64- (u64-shl (u64 n) wu) (u64 size)))
+              (lut (len-code-1280-vec))
+              (vu (u64-and (u64-or (u64+ (u64 (vec-ref lut (fxand (fx+ 64 s6) 127))) wu) (u64-or (u64-shl wu 5) (u64-shl bu 14))) 1099511627775)))
+         (transitions-ml-1280 (i64-vec-set tab idx (if (fixnump vu) vu 0)) (fx+ pos 1) size lgsub (i32-vec-set next s6 (fx+ n 1)))))))
+
+  ;; Places rare (-1) symbols from borrowed fscr[coff..coff+clen) at top of tab[off..off+size), 0-BCE PWF leaf.
+  (def- rare-1280-sc ((fscr (&i32-vec 320)) (coff i64) (clen i64) (i i64) (top i64) (off i64)
+                      (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (cond ((fx>= i clen) tab)
+          ((fx= (i32-vec-ref fscr (fxand (fx+ coff i) 255)) -1)
+           (rare-1280-sc fscr coff clen (fx+ i 1) (fx- top 1) off
+                         (i64-vec-set tab (fx+ (fxand off 768) (fxand top 511)) i)))
+          (t (rare-1280-sc fscr coff clen (fx+ i 1) top off tab))))
+
+  ;; 4x-unrolled PWF-hoisted leaf spreader reading normalized counts directly from borrowed fscr[coff..coff+clen).
+  (def- spread-1280-sc ((fscr (&i32-vec 320)) (coff i64) (clen i64) (i i64) (n i64) (pos i64) (step i64)
+                        (mask i64) (top i64) (off i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((o7 (fxand off 768)) (m5 (fxand mask 511)))
+      (if (fx> n 0)
+        (cond
+          ((fx> pos top)
+           (spread-1280-sc fscr coff clen i n (fxand (fx+ pos step) m5) step mask top off tab))
+          ((fx>= n 4)
+           (let* ((p0 (fxand pos 511))
+                  (p1 (fxand (fx+ pos step) m5))
+                  (p2 (fxand (fx+ p1 step) m5))
+                  (p3 (fxand (fx+ p2 step) m5)))
+             (if (and (fx<= p1 top) (fx<= p2 top) (fx<= p3 top))
+               (let* ((p4 (fxand (fx+ p3 step) m5))
+                      ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
+                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 p1) i))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 p2) i)))
+                 (spread-1280-sc fscr coff clen i (fx- n 4) p4 step mask top off (i64-vec-set t3 (fx+ o7 p3) i)))
+               (spread-1280-sc fscr coff clen i (fx- n 1) p1 step mask top off (i64-vec-set tab (fx+ o7 p0) i)))))
+          (t
+           (spread-1280-sc fscr coff clen i (fx- n 1) (fxand (fx+ pos step) m5) step mask top off
+                           (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))))
+        (let ((j (fx+ i 1)))
+          (if (fx>= j clen) tab
+            (spread-1280-sc fscr coff clen j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos step mask top off tab))))))
+
+  ;; Initializes per-symbol FSE state cursors from borrowed fscr[coff..coff+clen) into fixed (!i32-vec 64)
+  ;; while validating c in [-1, size], sum == size, and rcnt; stamps out[63] = -1 on invalid counts (max sym <= 52).
+  (def- start-cursors-64-sc ((fscr (&i32-vec 320)) (coff i64) (clen i64) (i i64) (acc i64) (rc i64)
+                             (size i64) (rcnt i64) (out (!i32-vec 64))) -> (!i32-vec 64)
+    (if (fx>= i clen)
+      (i32-vec-set out 63 (if (and (fx= acc size) (fx= rc rcnt)) 0 -1))
+      (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
+        (if (or (fx< c -1) (fx> c size))
+          (i32-vec-set out 63 -1)
+          (let ((neg (fx= c -1)))
+            (start-cursors-64-sc fscr coff clen (fx+ i 1) (fx+ acc (if neg 1 c)) (if neg (fx+ rc 1) rc)
+                                 size rcnt (i32-vec-set out (fxand i 63) (if neg 1 c))))))))
+
+  ;; Unboxed u64 OF transition decorator (off=512), 2x-unrolled to halve per-iter fixed-vec tag checks.
+  (def- transitions-off-1280 ((tab (!i64-vec 1280)) (pos i64) (size i64) (lgsub i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
+    (cond
+      ((fx>= pos size) tab)
+      ((fx< (fx+ pos 1) size)
+       (let* ((i0 (fx+ 512 (fxand pos 255)))
+              (sym0 (u64-and (u64 (i64-vec-ref tab i0)) 63))
+              (s0 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n0 (i32-vec-ref next s0))
+              (w0 (u64- (u64 (i64-clz n0)) (u64 lgsub)))
+              (b0 (u64- (u64-shl (u64 n0) w0) (u64 size)))
+              (su0 (u64 s0))
+              (v0u (u64-and (u64-or (u64+ su0 w0) (u64-or (u64-shl w0 6) (u64-or (u64-shl b0 10) (u64-shl (u64-shl (u64 1) su0) 18)))) 1125899906842623))
+              ((t1 (!i64-vec 1280)) (i64-vec-set tab i0 (if (fixnump v0u) v0u 0)))
+              ((nx1 (!i32-vec 64)) (i32-vec-set next s0 (fx+ n0 1)))
+              (i1 (fx+ 512 (fxand (fx+ pos 1) 255)))
+              (sym1 (u64-and (u64 (i64-vec-ref t1 i1)) 63))
+              (s1 (fxand (if (fixnump sym1) sym1 0) 63))
+              (n1 (i32-vec-ref nx1 s1))
+              (w1 (u64- (u64 (i64-clz n1)) (u64 lgsub)))
+              (b1 (u64- (u64-shl (u64 n1) w1) (u64 size)))
+              (su1 (u64 s1))
+              (v1u (u64-and (u64-or (u64+ su1 w1) (u64-or (u64-shl w1 6) (u64-or (u64-shl b1 10) (u64-shl (u64-shl (u64 1) su1) 18)))) 1125899906842623)))
+         (transitions-off-1280 (i64-vec-set t1 i1 (if (fixnump v1u) v1u 0)) (fx+ pos 2) size lgsub (i32-vec-set nx1 s1 (fx+ n1 1)))))
+      (t
+       (let* ((idx (fx+ 512 (fxand pos 255)))
+              (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63))
+              (s6 (fxand (if (fixnump sym0) sym0 0) 63))
+              (n (i32-vec-ref next s6))
+              (wu (u64- (u64 (i64-clz n)) (u64 lgsub)))
+              (bu (u64- (u64-shl (u64 n) wu) (u64 size)))
+              (su (u64 s6))
+              (vu (u64-and (u64-or (u64+ su wu) (u64-or (u64-shl wu 6) (u64-or (u64-shl bu 10) (u64-shl (u64-shl (u64 1) su) 18)))) 1125899906842623)))
+         (transitions-off-1280 (i64-vec-set tab idx (if (fixnump vu) vu 0)) (fx+ pos 1) size lgsub (i32-vec-set next s6 (fx+ n 1)))))))
 
   ;; Initializes per-symbol FSE state cursors into fixed (!i32-vec 64) for zero-BCE transition building.
   (def- start-cursors-64 ((counts i32-vec) (clen i64) (i i64) (out (!i32-vec 64))) -> (!i32-vec 64)
@@ -344,6 +565,37 @@
         (if (or (fx< c -1) (fx> c size)) nil
           (counts-valid-sum? counts clen (fx+ i 1) (fx+ acc (if (fx= c -1) 1 c)) size)))))
 
+  ;; Canonical FSE-1280 builder reading pre-validated counts from borrowed fscr[coff..coff+clen) with packed
+  ;; meta = (clen | rcnt<<8), eliminating counts-valid-sum? and reserved-top-n and using 100% PWF transitions-*-1280.
+  (def build-into-1280-sc ((fscr (&i32-vec 320)) (coff i64) (meta i64) (lg i64) (kind i64) (off i64)
+                           (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let* ((clen (fxand meta 255))
+           (rcnt (fxshr meta 8))
+           (max-lg (if (fx>= kind 0) (max-log-for-kind kind) -1))
+           (max-sym (cond ((fx= kind 0) 36) ((fx= kind 1) 32) ((fx= kind 2) 53) (t 0)))
+           (lg-ok (and (fx>= lg 0) (fx<= lg max-lg) (not (fx= lg 1)) (not (fx= lg 3))))
+           (size (if lg-ok (fxshl 1 lg) -1))
+           (canon (or (and (fx= kind 0) (fx= off 0) (fx<= size 512))
+                      (and (fx= kind 1) (fx= off 512) (fx<= size 256))
+                      (and (fx= kind 2) (fx= off 768) (fx<= size 512)))))
+      (if (or (not canon) (fx<= size 0) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt size)
+              (fx< coff 64) (fx> (fx+ coff clen) 256))
+        dst
+        (let* ((mask (fx- size 1))
+               (stride (fse-spread-step size))
+               (top (fx- mask rcnt))
+               ((cur (!i32-vec 64)) (start-cursors-64-sc fscr coff clen 0 0 0 size rcnt (i32-vec-make 64 0))))
+          (if (fx< (i32-vec-ref cur 63) 0)
+            dst
+            (let* (((tab (!i64-vec 1280)) (if (fx= rcnt 0) dst (rare-1280-sc fscr coff clen 0 mask off dst)))
+                   ((slots (!i64-vec 1280))
+                    (spread-1280-sc fscr coff clen 0 (i32-vec-ref fscr (fxand coff 255)) 0 stride mask top off tab))
+                   (lgsub (fx- 63 lg)))
+              (cond
+                ((fx= kind 0) (transitions-ll-1280 slots 0 size lgsub cur))
+                ((fx= kind 1) (transitions-off-1280 slots 0 size lgsub cur))
+                (t (transitions-ml-1280 slots 0 size lgsub cur)))))))))
+
   ;; Builds a sequence FSE table directly into caller-owned packed (!i64-vec 1280) dst[off..off+2^lg).
   ;; Rejects unsupported logs (including lg=1 and lg=3 where the RFC spread stride is even), out-of-range
   ;; kind/alphabet/slice, or invalid normalized counts before mutating dst.
@@ -369,11 +621,12 @@
                                           (spread-1280 counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab)
                                           (spread-1280-gen counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab)))
                ((cur (!i32-vec 64)) (start-cursors-64 counts clen 0 (i32-vec-make 64 0)))
+               (lgsub (fx- 63 lg))
                (lg63 (fx- lg 63)))
           (cond
-            ((and (fx= kind 0) (fx= off 0) (fx<= size 512)) (transitions-len-1280 slots 0 size lg63 0 cur))
-            ((and (fx= kind 1) (fx= off 512) (fx<= size 256)) (transitions-off-1280 slots 0 size lg63 cur))
-            ((and (fx= kind 2) (fx= off 768) (fx<= size 512)) (transitions-len-1280 slots 0 size lg63 64 cur))
+            ((and (fx= kind 0) (fx= off 0) (fx<= size 512)) (transitions-ll-1280 slots 0 size lgsub cur))
+            ((and (fx= kind 1) (fx= off 512) (fx<= size 256)) (transitions-off-1280 slots 0 size lgsub cur))
+            ((and (fx= kind 2) (fx= off 768) (fx<= size 512)) (transitions-ml-1280 slots 0 size lgsub cur))
             ((fx= kind 1) (transitions-off-1280-gen slots off 0 size lg63 cur))
             (t (transitions-len-1280-gen slots off 0 size lg63 (fx= kind 0) cur)))))))
 
@@ -418,6 +671,23 @@
       ((fx= kind 1) (and (fx>= symbols 1) (fx<= symbols 32)))
       ((fx= kind 2) (and (fx>= symbols 1) (fx<= symbols 53)))
       (t nil)))
+
+  ;; Zero-alloc FSE header and normalized-count parser writing counts into fscr[coff..coff+clen)
+  ;; and stamping (lg, next - p, clen | rcnt<<8) into fscr[256..258] (-1 on error).
+  (def read-fse-counts-sc ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64) (coff i64)
+                           (fscr (!i32-vec 320))) -> (!i32-vec 320)
+    (if (or (fx< p 0) (fx>= p end) (fx> end (len s))
+            (fx< max-log 5) (fx> max-log (max-log-for-kind kind))
+            (not (valid-fse-kind? kind symbols))
+            (fx< coff 64) (fx> (fx+ coff symbols) 256))
+      (i32-vec-set (i32-vec-set fscr 256 -1) 257 -1)
+      (let ((lg (fx+ 5 (fxand (byte s p) 15))))
+        (if (fx> lg max-log)
+          (i32-vec-set (i32-vec-set fscr 256 -1) 257 -1)
+          (let (((f1 (!i32-vec 320)) (normalized-fast-sc s p end (fx+ (fxshl p 3) 4) (fxshl 1 lg) 0 symbols 0 0 coff fscr)))
+            (if (fx< (i32-vec-ref f1 257) 0)
+              (i32-vec-set f1 256 -1)
+              (i32-vec-set f1 256 lg)))))))
 
   ;; Parses and validates an FSE header and normalized symbol counts, returning (values log next-pos counts).
   (def read-fse-counts ((s str) (p i64) (end i64) (symbols i64) (max-log i64) (kind i64)) -> (values i64 i64 i32-vec)

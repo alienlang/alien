@@ -280,6 +280,34 @@
           (make-pages-workload zstd dir src-raw)
           (make-dict-workload zstd dir json-raw))))
 
+;; Measures standalone `zstd/decompress` binary sizes across x86-64, AArch64, and Wasm32 (-Os and -O2).
+(def- measure-binary-sizes ((alien str) (lib-dir str) (dir str)) -> (map str any) (!io !fs-ro !fs !exec !try)
+  (let* ((caller "(import zstd :as z)\n(import result :as res)\n(def main () -> i64\n  (match (z/decompress \"\")\n    ((res/Ok s) (len s))\n    ((res/Err _) 0)))\n")
+         (src (cat dir "/zstd_size_caller.aln"))
+         (_ (if (not (sh/write-atomic src caller 420)) (error "failed to write zstd_size_caller.aln") nil))
+         (x64-os (cat dir "/zstd_os_x64"))
+         (a64-os (cat dir "/zstd_os_a64"))
+         (w32-os (cat dir "/zstd_os.wasm"))
+         (w32-osc (cat dir "/zstd_os_compact_strip.wasm"))
+         (x64-o2 (cat dir "/zstd_o2_x64"))
+         (a64-o2 (cat dir "/zstd_o2_a64"))
+         (w32-o2 (cat dir "/zstd_o2_strip.wasm"))
+         (_ (checked (list alien "-Os" "--lib-dir" lib-dir "--file" src "--bin" x64-os)))
+         (_ (checked (list alien "-Os" "--target" "aarch64-linux" "--lib-dir" lib-dir "--file" src "--bin" a64-os)))
+         (_ (checked (list alien "-Os" "--target" "wasm32-wasi" "--lib-dir" lib-dir "--file" src "--out-obj" w32-os)))
+         (_ (checked (list alien "-Os" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--lib-dir" lib-dir "--file" src "--out-obj" w32-osc)))
+         (_ (checked (list alien "-O2" "--lib-dir" lib-dir "--file" src "--bin" x64-o2)))
+         (_ (checked (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" lib-dir "--file" src "--bin" a64-o2)))
+         (_ (checked (list alien "-O2" "--target" "wasm32-wasi" "--wasm-strip" "--lib-dir" lib-dir "--file" src "--out-obj" w32-o2))))
+    (map "caller" caller
+         "x86_64_os_bytes" (len (sh/read-file-or x64-os ""))
+         "aarch64_os_bytes" (len (sh/read-file-or a64-os ""))
+         "wasm32_wasi_os_bytes" (len (sh/read-file-or w32-os ""))
+         "wasm32_wasi_os_compact_strip_bytes" (len (sh/read-file-or w32-osc ""))
+         "x86_64_o2_bytes" (len (sh/read-file-or x64-o2 ""))
+         "aarch64_o2_bytes" (len (sh/read-file-or a64-o2 ""))
+         "wasm32_wasi_o2_strip_bytes" (len (sh/read-file-or w32-o2 "")))))
+
 ;; Compiles workers, runs interleaved pinned rounds, and optionally writes JSON results.
 (def- run-bench ((repo str) (cpu str) (rounds i64) (iters i64) (warmup i64) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((alien (cat repo "/build/alien"))
@@ -317,15 +345,17 @@
                     (la (s/trim (sh/read-file-or "/proc/loadavg" "unknown"))))
                (print (cat "# load_after=" la))
                (if (fx> (len out-json) 0)
-                 (let ((doc (map "schema" 1 "suite" "zstd" "status" "wave1-wip"
-                                 "timing_method" "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)"
-                                 "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
-                                 "cpu_pin" cpu "rounds" rounds "iters" iters "warmup" warmup
-                                 "libzstd_version" zver "libzstd_library" (if lib-resolved-p resolved-lib (cat "unresolved:" resolved-lib))
-                                 "libzstd_provenance" lib-prov
-                                 "alien_flags" "-O2 --strict-types" "wrapper_c_flags" "-O3 -march=native"
-                                 "load_before" lb "load_after" la
-                                 "workloads" (apply vec rows))))
+                 (let* ((sizes (measure-binary-sizes alien (cat repo "/lib") dir))
+                        (doc (map "schema" 1 "suite" "zstd" "status" "active-wip"
+                                  "timing_method" "in-process monotonic ns (balanced 3-arm rotated interleaved rounds pinned via taskset)"
+                                  "cpu" (proc-field (s/split-lines (sh/read-file-or "/proc/cpuinfo" "")) "model name")
+                                  "cpu_pin" cpu "rounds" rounds "iters" iters "warmup" warmup
+                                  "libzstd_version" zver "libzstd_library" (if lib-resolved-p resolved-lib (cat "unresolved:" resolved-lib))
+                                  "libzstd_provenance" lib-prov
+                                  "alien_flags" "-O2 --strict-types" "wrapper_c_flags" "-O3 -march=native"
+                                  "load_before" lb "load_after" la
+                                  "binary_sizes" sizes
+                                  "workloads" (apply vec rows))))
                    (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") 420))
                      (error (cat "failed to write " out-json))
                      (print (cat "[OK] wrote " out-json))))
