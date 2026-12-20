@@ -351,6 +351,177 @@
          (r/ok-p p-wh)
          (r/err-p (s/interp-spline-batch sp-ov q-ov 0)))))
 
+;; Checks |got - want| < tol cleanly without duplicating sign branches.
+(def- near-f64? ((got f64) (want f64) (tol f64)) -> bool
+  (let ((d (f64- got want)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+;; Verifies 3D thin-plate-spline close-center fit/eval accuracy, duplicate handling, weight-ratio guard, and continuity across u2 = 16.
+(def- tps3d-close-centers-regression? ((l s/InterpLimits)) -> bool
+  (let* ((mk-c (lambda ((sep f64)) -> f64-vec
+                 (f64-vec-from-list
+                   (list -1.0 -1.0 -1.0   1.0 -1.0 -1.0   -1.0  1.0 -1.0   1.0  1.0 -1.0
+                         -1.0 -1.0  1.0   1.0 -1.0  1.0   -1.0  1.0  1.0   1.0  1.0  1.0
+                          0.5  0.2 -0.3  -0.5  0.4  0.1    0.2 -0.6  0.3  -0.3 -0.2 -0.7
+                          0.6 -0.1  0.6  -0.4  0.7 -0.2    0.0  0.0  0.0   sep  0.0  0.0))))
+         ;; Close pair at indices (0, 2) so row-0 scan sees the close pair at offset k = j0 + 1.
+         (c-off2 (f64-vec-from-list
+                   '(0.0  0.0  0.0   1.0 -1.0 -1.0   1.0e-4 0.0  0.0   1.0  1.0 -1.0
+                    -1.0 -1.0  1.0   1.0 -1.0  1.0   -1.0  1.0  1.0   1.0  1.0  1.0
+                     0.5  0.2 -0.3  -0.5  0.4  0.1    0.2 -0.6  0.3  -0.3 -0.2 -0.7
+                     0.6 -0.1  0.6  -0.4  0.7 -0.2   -1.0 -1.0 -1.0  -1.0  1.0 -1.0)))
+         (c-well (f64-vec-from-list
+                   '(-1.0 -1.0 -1.0   1.0 -1.0 -1.0   -1.0  1.0 -1.0   1.0  1.0 -1.0
+                     -1.0 -1.0  1.0   1.0 -1.0  1.0   -1.0  1.0  1.0   1.0  1.0  1.0
+                      0.5  0.2 -0.3  -0.5  0.4  0.1    0.2 -0.6  0.3  -0.3 -0.2 -0.7
+                      0.6 -0.1  0.6  -0.4  0.7 -0.2    0.0  0.0  0.0   0.1 -0.3  0.5)))
+         (ys (f64-vec-from-list '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 2.5 3.5 4.5 5.5 6.5 7.5 10.0 11.0)))
+         (ys-off2 (f64-vec-from-list '(10.0 2.0 11.0 4.0 5.0 6.0 7.0 8.0 2.5 3.5 4.5 5.5 6.5 7.5 1.0 3.0)))
+         (ys-neg (f64-vec-from-list '(-1.0 -2.0 -3.0 -4.0 -5.0 -6.0 -7.0 -8.0 -2.5 -3.5 -4.5 -5.5 -6.5 -7.5 -10.0 -11.0)))
+         ;; Zero-affine-mean values produce radial/poly L1 ratios in (2e3, 3e4) at small eps.
+         (ys-za (f64-vec-from-list
+                  '(1.033795 -1.234303 -0.772277 0.959625 -1.018996 0.712906 1.174932 -1.093166
+                    0.430601 -0.626515 0.777408 -0.290387 0.264351 -0.502912 0.770315 -0.585377)))
+         (q0 (f64-vec-from-list '(0.2 0.3 0.4)))
+         (q-za (f64-vec-from-list '(0.01 -0.01 0.01)))
+         (ql (f64-vec-from-list '(2.741657386773940 0.0 0.0)))
+         (qr (f64-vec-from-list '(2.741657386773943 0.0 0.0)))
+         (m1 (need (b/interp-rbf (funcall mk-c 1.0e-3) ys 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (v1 (need (b/interp-rbf-at m1 q0)))
+         (b1 (f64-vec-ref (need (b/interp-rbf-batch m1 q0)) 0))
+         (m2 (need (b/interp-rbf (funcall mk-c 1.0e-4) ys 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (v2 (need (b/interp-rbf-at m2 q0)))
+         (m-ridge (need (b/interp-rbf (funcall mk-c 1.0e-5) ys 3 'thin-plate-spline 1.0 1.0e-11 1 l)))
+         (v-ridge (need (b/interp-rbf-at m-ridge q0)))
+         (m-off2 (need (b/interp-rbf c-off2 ys-off2 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (v-off2 (need (b/interp-rbf-at m-off2 q0)))
+         (m-tight (need (b/interp-rbf (funcall mk-c 1.0e-4) ys 3 'thin-plate-spline 0.02 0.0 1 l)))
+         (vt (need (b/interp-rbf-at m-tight q0)))
+         (m-za1 (need (b/interp-rbf c-well ys-za 3 'thin-plate-spline 0.02 0.0 1 l)))
+         (v-za1 (need (b/interp-rbf-at m-za1 q-za)))
+         (b-za1 (f64-vec-ref (need (b/interp-rbf-batch m-za1 q-za)) 0))
+         (m-za2 (need (b/interp-rbf c-well ys-za 3 'thin-plate-spline 0.08 0.0 1 l)))
+         (v-za2 (need (b/interp-rbf-at m-za2 q-za)))
+         (b-za2 (f64-vec-ref (need (b/interp-rbf-batch m-za2 q-za)) 0))
+         (m3 (need (b/interp-rbf (funcall mk-c 1.0e-6) ys 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (vl (need (b/interp-rbf-at m3 ql)))
+         (vr (need (b/interp-rbf-at m3 qr)))
+         (bl (f64-vec-ref (need (b/interp-rbf-batch m3 ql)) 0))
+         (m3n (need (b/interp-rbf (funcall mk-c 1.0e-6) ys-neg 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (vln (need (b/interp-rbf-at m3n ql)))
+         (vrn (need (b/interp-rbf-at m3n qr)))
+         (dup-unsm (b/interp-rbf (funcall mk-c 0.0) ys 3 'thin-plate-spline 1.0 0.0 1 l))
+         (dup-sm (b/interp-rbf (funcall mk-c 0.0) ys 3 'thin-plate-spline 1.0 1.0e-3 1 l)))
+    (and (near-f64? v1 19.270402592386553 1.0e-9)
+         (= (f64->bits v1) (f64->bits b1))
+         (near-f64? v2 92.638153134671683 2.0e-7)
+         (near-f64? v-ridge 678.68556032329968 1.0e-5)
+         (near-f64? v-off2 92.638153134671683 2.0e-7)
+         (near-f64? vt 92.638153134671683 1.0e-6)
+         (near-f64? v-za1 0.77523128110173445 1.0e-12)
+         (= (f64->bits v-za1) (f64->bits b-za1))
+         (near-f64? v-za2 0.77523128110173445 1.0e-13)
+         (= (f64->bits v-za2) (f64->bits b-za2))
+         (near-f64? vr vl 1.0e-9)
+         (near-f64? vrn vln 1.0e-9)
+         (= (f64->bits vl) (f64->bits bl))
+         (r/err-p dup-unsm)
+         (r/ok-p dup-sm))))
+
+;; Builds the 27-point 3x3x3 coordinate grid at {-s, 0, +s}^3 and matching deterministic values.
+(def- mk-grid27-x ((s f64) (idx i64) (out !f64-vec)) -> f64-vec
+  (if (fx= idx 27) out
+    (let* ((ix (fx- (fx/ idx 9) 1)) (iy (fx- (fxmod (fx/ idx 3) 3) 1)) (iz (fx- (fxmod idx 3) 1)) (k (fx* idx 3)))
+      (mk-grid27-x s (fx+ idx 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set out k (f64* (f64 ix) s))
+                       (fx+ k 1) (f64* (f64 iy) s)) (fx+ k 2) (f64* (f64 iz) s))))))
+
+(def- mk-grid27-y ((idx i64) (out !f64-vec)) -> f64-vec
+  (if (fx= idx 27) out
+    (let* ((ix (f64 (fx- (fx/ idx 9) 1))) (iy (f64 (fx- (fxmod (fx/ idx 3) 3) 1))) (iz (f64 (fx- (fxmod idx 3) 1)))
+           (v (f64/ (f64+ (f64+ (f64* ix ix) (f64* 2.0 iy))
+                          (f64+ (f64* 3.0 (f64* iz iz)) (f64- (f64* 0.5 (f64 idx)) (f64* ix iy)))) 10.0)))
+      (mk-grid27-y (fx+ idx 1) (f64-vec-set out idx v)))))
+
+;; Verifies 3D thin-plate-spline and cubic fits fall back cleanly when raw coordinate differences overflow f64.
+(def- rbf3d-overflow-grid-regression? ((l s/InterpLimits)) -> bool
+  (let* ((xs (mk-grid27-x 0.99e308 0 (f64-vec-make 81 0.0)))
+         (ys (mk-grid27-y 0 (f64-vec-make 27 0.0)))
+         (q0 (f64-vec-from-list '(0.25e308 -0.35e308 0.45e308)))
+         (q1 (f64-vec-from-list '(0.99e308 0.0 0.0)))
+         (chk (lambda ((kern sym) (ridge f64) (w0 f64) (w1 f64) (chk-batch bool)) -> bool
+                (match (b/interp-rbf xs ys 3 kern 1.0e-308 ridge 1 l)
+                  ((r/Err _) nil)
+                  ((r/Ok m)
+                   (match (b/interp-rbf-at m q0)
+                     ((r/Err _) nil)
+                     ((r/Ok v0)
+                      (match (b/interp-rbf-at m q1)
+                        ((r/Err _) nil)
+                        ((r/Ok v1)
+                         (and (near-f64? v0 w0 1.0e-12) (near-f64? v1 w1 1.0e-12)
+                              (or (not chk-batch)
+                                  (match (b/interp-rbf-batch m q0)
+                                    ((r/Err _) nil)
+                                    ((r/Ok bv) (= (f64->bits v0) (f64->bits (f64-vec-ref bv 0))))))))))))))))
+    (and (funcall chk 'thin-plate-spline 0.0 0.75513364538916528 1.2 t)
+         (funcall chk 'thin-plate-spline 1.0e-3 0.75515616285688625 1.2000411322609725 nil)
+         (funcall chk 'cubic 0.0 0.74467934111194733 1.2 t))))
+
+;; Builds a 64-center 4x4x4 3D cloud on [-0.75, 0.75]^3 and asymmetric smooth target values.
+(def- mk-cloud64-x ((idx i64) (out !f64-vec)) -> f64-vec
+  (if (fx= idx 64) out
+    (let* ((ix (f64- (f64* 0.5 (f64 (fx/ idx 16))) 0.75))
+           (iy (f64- (f64* 0.5 (f64 (fxmod (fx/ idx 4) 4))) 0.75))
+           (iz (f64- (f64* 0.5 (f64 (fxmod idx 4))) 0.75))
+           (k (fx* idx 3)))
+      (mk-cloud64-x (fx+ idx 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set out k ix) (fx+ k 1) iy) (fx+ k 2) iz)))))
+
+(def- mk-cloud64-y ((idx i64) (out !f64-vec)) -> f64-vec
+  (if (fx= idx 64) out
+    (let* ((ix (f64- (f64* 0.5 (f64 (fx/ idx 16))) 0.75))
+           (iy (f64- (f64* 0.5 (f64 (fxmod (fx/ idx 4) 4))) 0.75))
+           (iz (f64- (f64* 0.5 (f64 (fxmod idx 4))) 0.75))
+           (v (f64+ (f64+ 1.0 (f64- (f64* 0.5 ix) (f64* 0.8 iy)))
+                    (f64+ (f64* 1.3 iz)
+                          (f64+ (f64- (f64* 0.3 (f64* ix ix)) (f64* 0.2 (f64* ix iy)))
+                                (f64- (f64* 0.4 (f64* iy iz)) (f64* 0.1 (f64* iz (f64* iz iz)))))))))
+      (mk-cloud64-y (fx+ idx 1) (f64-vec-set out idx v)))))
+
+;; Builds a 41-query mixed tile: 40 asymmetric in-range queries plus 1 far query at (far-x, 0.15, -0.25).
+(def- mk-mixed-tile41 ((far-x f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 41) out
+    (let* ((k (fx* i 3))
+           (qx (if (fx= i 40) far-x (f64+ -0.65 (f64* 0.033 (f64 i)))))
+           (qy (if (fx= i 40) 0.15 (f64- 0.58 (f64* 0.029 (f64 (fxmod (fx* i 7) 40))))))
+           (qz (if (fx= i 40) -0.25 (f64+ -0.52 (f64* 0.027 (f64 (fxmod (fx* i 13) 40)))))))
+      (mk-mixed-tile41 far-x (fx+ i 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set out k qx) (fx+ k 1) qy) (fx+ k 2) qz)))))
+
+;; Checks bit-for-bit equality between every lane of a 3D RBF batch and interp-rbf-at.
+(def- rbf3d-batch-bitexact? ((m b/InterpRBF) (qs f64-vec) (out f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((o (fx* i 3))
+           (qi (f64-vec-from-list (list (f64-vec-ref qs o) (f64-vec-ref qs (fx+ o 1)) (f64-vec-ref qs (fx+ o 2))))))
+      (match (b/interp-rbf-at m qi)
+        ((r/Err _) nil)
+        ((r/Ok v) (and (= (f64->bits (f64-vec-ref out i)) (f64->bits v))
+                       (rbf3d-batch-bitexact? m qs out (fx+ i 1) n)))))))
+
+;; Verifies mixed-tile fallback preserves bit-exact parity with interp-rbf-at on TPS (x=1e8) and cubic (x=1e91).
+(def- rbf3d-mixed-tile-fallback-regression? ((l s/InterpLimits)) -> bool
+  (let* ((xs (mk-cloud64-x 0 (f64-vec-make 192 0.0)))
+         (ys (mk-cloud64-y 0 (f64-vec-make 64 0.0)))
+         (mt (need (b/interp-rbf xs ys 3 'thin-plate-spline 1.0 0.0 1 l)))
+         (mc (need (b/interp-rbf xs ys 3 'cubic 1.0 0.0 1 l)))
+         (qt (mk-mixed-tile41 1.0e8 0 (f64-vec-make 123 0.0)))
+         (qc (mk-mixed-tile41 1.0e91 0 (f64-vec-make 123 0.0)))
+         (bt (b/interp-rbf-batch mt qt))
+         (bc (b/interp-rbf-batch mc qc)))
+    (and (match bt ((r/Err _) nil) ((r/Ok out) (rbf3d-batch-bitexact? mt qt out 0 41)))
+         (match bc ((r/Err _) nil) ((r/Ok out) (rbf3d-batch-bitexact? mc qc out 0 41))))))
+
 ;; Runs fixed regressions before starting the 57,600-trial mixed corpus.
 (def main () -> str
   (let* ((l (s/interp-default-limits)) (x (f64-vec-from-list '(0.0 0.25 0.5 1.0)))
@@ -359,6 +530,7 @@
          (rb (need (b/interp-rbf xy y 2 'cubic 1.0 0.0 1 l))) (f (make-fixture sp gr rb l x xy y)))
     (if (and (allocation-regressions? f) (fast-path-regressions? l)
              (spline-sorted-regressions? l) (spline-builder-regressions? l)
-             (spline-scale-overflow-regressions? l))
+             (spline-scale-overflow-regressions? l) (tps3d-close-centers-regression? l)
+             (rbf3d-overflow-grid-regression? l) (rbf3d-mixed-tile-fallback-regression? l))
       (loop-trials f 0 9871 0 0)
       "INTERP_EDGE_FAIL fixed regressions")))

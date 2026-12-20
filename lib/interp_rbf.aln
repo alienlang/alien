@@ -359,6 +359,10 @@
   (def- all-pos? ((v &f64-vec) (k i64) (n i64)) -> bool
     (or (fx>= k n) (and (f64> (f64-vec-ref v k) 0.0) (all-pos? v (fx+ k 1) n))))
 
+  ;; True when every pairwise squared distance in v[k..n) lies in the machine-precision Pade[3/3] range (>= 0.005).
+  (def- tps-dd-ok? ((v &f64-vec) (k i64) (n i64)) -> bool
+    (or (fx>= k n) (and (not (f64< (f64-vec-ref v k) 0.005)) (tps-dd-ok? v (fx+ k 1) n))))
+
   ;; Scatters upper-triangle row i kernel values acc[j] into out[i*w+j] and mirrors to out[j*w+i].
   (def- scatter-sym-row ((acc &f64-vec) (i i64) (j i64) (n i64) (w i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j n) out
@@ -387,7 +391,9 @@
              ((a1 !f64-vec) (if (fx= code 3)
                               (cubic-tile! cx cy cz a0 xi yi zi eps 1.0 j0 n)
                               (tps-p34-tile! dd1 a0 16.0 j0 n)))
-             (dup-ok (or (f64> ridge 0.0) (if (fx= code 3) (all-pos? a1 j0 n) (all-pos? dd1 j0 n)))))
+             (dup-ok (if (fx= code 3)
+                       (or (f64> ridge 0.0) (all-pos? a1 j0 n))
+                       (tps-dd-ok? dd1 j0 n))))
         (if (not dup-ok) (f64-vec-make 0 0.0)
           (let* (((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i w) i) (f64+ ridge 0.0)))
                  ((o2 !f64-vec) (scatter-sym-row a1 i j0 n w o1))
@@ -421,7 +427,7 @@
                          (cz (gather-q-axis x 0 2 0 n (f64-vec-make n 0.0)))
                          ((a3 !f64-vec) (system-matrix-3d x cx cy cz frame pow y n m code eps ridge 0 w
                                           (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make total 0.0))))
-                    (if (fx> (f64-vec-len a3) 0) a3
+                    (if (and (fx> (f64-vec-len a3) 0) (finite-vec? a3)) a3
                       (system-matrix x frame pow y d n m code eps ridge 0 0 w (f64-vec-make total 0.0))))
                   (system-matrix x frame pow y d n m code eps ridge 0 0 w (f64-vec-make total 0.0)))))
           (if (fx= (f64-vec-len a) 0) (r/Err "interp: duplicate unsmoothed centers or kernel overflow")
@@ -529,12 +535,24 @@
                      (far-term 3 x (fx* i 3) q off eps))))
         (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* term (f64-vec-ref c i)))))))
 
-  ;; True when a 3D thin-plate model satisfies the exact same predicate as sys3d-ok? (fit and eval always use the same kernel).
-  (def- model-p34-ok? ((fr f64-vec) (eps f64) (n i64)) -> bool
+  ;; Accumulates sum of |v[i]| over [i..end) to bound cancellation amplification on the Pade[3/3] fast path.
+  (def- vec-l1 ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (vec-l1 v (fx+ i 1) end (f64+ acc (absf (f64-vec-ref v i))))))
+
+  ;; True when a 3D thin-plate model satisfies sys3d-ok? and well-scaled radial weights (<= 1e3 * poly L1) so Pade[3/3] stays continuous across u2 = 16.
+  (def- model-p34-ok? ((fr f64-vec) (c f64-vec) (eps f64) (n i64)) -> bool
     (and (fx>= n 16)
          (let* ((sx (f64* eps (f64-vec-ref fr 3))) (sy (f64* eps (f64-vec-ref fr 4))) (sz (f64* eps (f64-vec-ref fr 5)))
                 (s2 (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))
-           (and (finite? s2) (f64> s2 1.0e-4) (not (f64> (f64* 4.0 s2) 16.0))))))
+           (and (finite? s2) (f64> s2 1.0e-4) (not (f64> (f64* 4.0 s2) 16.0))
+                (let* ((p1 (vec-l1 c n (f64-vec-len c) 0.0))
+                       (lim (f64* 1.0e3 p1))
+                       (c2 (f64-vec-dot c c)))
+                  (and (finite? p1)
+                       (or (and (f64> lim 1.0e-100) (finite? c2)
+                                (f64< (f64* (f64 n) c2) (f64* 0.999999 (f64* lim lim))))
+                           (let ((w1 (vec-l1 c 0 n 0.0)))
+                             (and (finite? w1) (not (f64> w1 lim)))))))))))
 
   ;; True when every pairwise squared scaled distance from 3D query (qx, qy, qz) to any center is provably <= lim.
   (def- query-u2-ok? ((fr f64-vec) (eps f64) (qx f64) (qy f64) (qz f64) (lim f64)) -> bool
@@ -573,7 +591,7 @@
       ((fx= k 3) (cubic3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
       ((fx= k 2)
        (let ((qx (f64-vec-ref q off)) (qy (f64-vec-ref q (fx+ off 1))) (qz (f64-vec-ref q (fx+ off 2))))
-         (if (and (model-p34-ok? fr eps n) (query-u2-ok? fr eps qx qy qz 16.0))
+         (if (and (query-u2-ok? fr eps qx qy qz 16.0) (model-p34-ok? fr c eps n))
            (tps3-p34 x c qx qy qz eps 0 n 0.0)
            (tps3 x c q off qx qy qz eps 0 n 0.0))))
       (t (radial-dot x q off c d k eps 0 n 0.0))))
@@ -637,7 +655,7 @@
         (dd-tile! qx qy qz (f64-vec-set dd k (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))
                   xj yj zj eps (fx+ k 1) b))))
 
-  ;; 8-wide %zmm 4-sqrt Pade[3/3] thin-plate accumulation (bit-identical to tps3-p34, max abs error <= 1.5e-14 on [0, 16]).
+  ;; 8-wide %zmm 4-sqrt Pade[3/3] thin-plate accumulation (bit-identical to tps3-p34, max abs error <= 2.4e-14 on [0, 16]).
   (def- tps-p34-tile! ((dd &f64-vec) (acc !f64-vec) (w16 f64) (k i64) (b i64)) -> !f64-vec
     (if (fx>= k b) acc
       (let* ((d (f64-vec-ref dd k))
@@ -694,10 +712,31 @@
                     (polynomial-dot q o fr (interprbf-powers g) c 3 0 n sum))))
         (finish-tile-out g q acc deg1 n base (fx+ k 1) b (f64-vec-set out qi val)))))
 
-  ;; Scalar fallback for one tile [i..end) when any query is nonfinite or outside the fast %zmm range.
-  (def- tile-fallback ((g InterpRBF) (q f64-vec) (k i64) (n i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i end) out
-      (tile-fallback g q k n (fx+ i 1) end (f64-vec-set out i (predict g q (fx* i 3) 3 k n)))))
+  ;; Scalar fallback for one tile [i..end) when any query is nonfinite or outside the fast %zmm range, reusing hoisted p34-ok.
+  (def- tile-fallback ((g InterpRBF) (q f64-vec) (k i64) (n i64) (p34-ok bool)
+                       (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end)
+      out
+      (let* ((off (fx* i 3))
+             (v
+               (if (not (finite-row? q off (fx+ off 3)))
+                 (f64/ 0.0 0.0)
+                 (let* ((c (interprbf-weights g))
+                        (fr (interprbf-frame g))
+                        (x (interprbf-centers g))
+                        (eps (interprbf-eps g))
+                        (qx (f64-vec-ref q off))
+                        (qy (f64-vec-ref q (fx+ off 1)))
+                        (qz (f64-vec-ref q (fx+ off 2)))
+                        (sum
+                          (cond
+                            ((fx= k 3)
+                             (cubic3 x c q off qx qy qz eps 0 n 0.0))
+                            ((and p34-ok (query-u2-ok? fr eps qx qy qz 16.0))
+                             (tps3-p34 x c qx qy qz eps 0 n 0.0))
+                            (t (tps3 x c q off qx qy qz eps 0 n 0.0)))))
+                   (polynomial-dot q off fr (interprbf-powers g) c 3 0 n sum)))))
+        (tile-fallback g q k n p34-ok (fx+ i 1) end (f64-vec-set out i v)))))
 
   ;; Tiled 8-wide %zmm batch driver for 3D cubic (k=3) and thin-plate-spline (k=2) models (B = 256 queries/tile).
   (def- rows3-tiled ((g InterpRBF) (q f64-vec) (k i64) (n i64) (deg1 bool) (p34-ok bool)
@@ -709,7 +748,7 @@
              (lim (if (fx= k 3) 1.0e180 16.0))
              (ok (and (or (fx= k 3) p34-ok) (tile-safe? q fr eps i end lim))))
         (if (not ok)
-          (rows3-tiled g q k n deg1 p34-ok end count qx qy qz acc (tile-fallback g q k n i end out))
+          (rows3-tiled g q k n deg1 p34-ok end count qx qy qz acc (tile-fallback g q k n p34-ok i end out))
           (let* (((qx1 !f64-vec) (gather-q-axis q i 0 0 b qx))
                  ((qy1 !f64-vec) (gather-q-axis q i 1 0 b qy))
                  ((qz1 !f64-vec) (gather-q-axis q i 2 0 b qz))
@@ -726,7 +765,7 @@
     (if (and (fx= d 3) (or (fx= k 2) (fx= k 3)))
       (let* ((c (interprbf-weights g))
              (deg1 (std-deg1-3d? (interprbf-powers g) (interprbf-degree g) n (f64-vec-len c)))
-             (p34-ok (and (fx= k 2) (model-p34-ok? (interprbf-frame g) (interprbf-eps g) n)))
+             (p34-ok (and (fx= k 2) (model-p34-ok? (interprbf-frame g) c (interprbf-eps g) n)))
              (b (if (fx< count 256) count 256)))
         (if (fx= count 0) (f64-vec-make 0 0.0)
           (rows3-tiled g q k n deg1 p34-ok 0 count (f64-vec-make b 0.0) (f64-vec-make b 0.0)
