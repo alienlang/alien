@@ -226,6 +226,100 @@
           (sym-enclosure-ok? 32 lim) (sym-enclosure-ok? 33 lim) (sym-enclosure-ok? 128 lim)
           (mixed-exp-concave-ok? lim)))))
 
+;; Uniform-view cavity helper: builds n x n zero-diagonal uniform view matrix F_{ij} = 1/(n-1).
+(def make-unif-vf ((n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* n n)) out
+    (let* ((r0 (fx/ i n)) (c0 (fxmod i n)) (w (f64/ 1.0 (f64 (fx- n 1)))))
+      (make-unif-vf n (fx+ i 1) (f64-vec-set out i (if (fx= r0 c0) 0.0 w))))))
+
+;; Sums f64-vec lanes [i..n) for energy conservation checks.
+(def sum-vec ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-vec v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Uniform gray cavity solver uses n-independent pivot nw*sden > 1e-14, finite/physical guards, and subnormal-safe q_i.
+(def uniform-cavity-pivot-and-balance? ((lim c/HeatLimits)) -> bool
+  (let* ((chk-eps (lambda ((n i64) (e0 f64) (want-ok bool)) -> bool
+                    (let* ((f (make-unif-vf n 0 (f64-vec-make (fx* n n) 0.0)))
+                           (eps (f64-vec-set (f64-vec-make n 0.5) 0 e0))
+                           (kind (i64-vec-set (i64-vec-make n 1) 0 0))
+                           (v (f64-vec-set (f64-vec-set (f64-vec-make n 0.0) 0 1000.0) 1 5.0))
+                           (res (rad/heat-radiosity-solve n (f64-vec-make n 1.0) eps f kind v lim)))
+                      (if want-ok
+                        (match res
+                          ((r/Err _) nil)
+                          ((r/Ok hr)
+                           (let* ((q (rad/heatradiosity-q hr))
+                                  (q0 (f64-vec-ref q 0)) (q1 (f64-vec-ref q 1))
+                                  (qs (sum-vec q 0 n 0.0)))
+                             (and (near (r/Ok q0) -5.0 1.0e-10)
+                                  (if (f64< e0 0.9995) (f64= q1 5.0) (near (r/Ok q1) 5.0 1.0e-10))
+                                  (near (r/Ok qs) 0.0 1.0e-10)))))
+                        (match res
+                          ((r/Err msg) (equal msg "heat: enclosure has no temperature anchor or is ill-conditioned"))
+                          ((r/Ok _) nil))))))
+         (chk-err (lambda ((res (r/Result rad/HeatRadiosity str)) (want str)) -> bool
+                    (match res ((r/Err msg) (equal msg want)) ((r/Ok _) nil))))
+         (f4 (make-unif-vf 4 0 (f64-vec-make 16 0.0)))
+         (f5 (make-unif-vf 5 0 (f64-vec-make 25 0.0)))
+         (f16 (make-unif-vf 16 0 (f64-vec-make 256 0.0)))
+         (iso (rad/heat-radiosity-solve 16 (f64-vec-make 16 1.0) (f64-vec-make 16 0.6) f16
+                (i64-vec-make 16 0) (f64-vec-make 16 1000.0) lim))
+         (iso-ok (match iso
+                   ((r/Err _) nil)
+                   ((r/Ok hr)
+                    (let ((q (rad/heatradiosity-q hr)))
+                      (and (f64= (f64-vec-ref q 0) 0.0) (f64= (sum-vec q 0 16 0.0) 0.0))))))
+         (negj (rad/heat-radiosity-solve 16 (f64-vec-make 16 1.0) (f64-vec-make 16 0.5) f16
+                 (i64-vec-set (i64-vec-make 16 1) 0 0)
+                 (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0) 0 300.0) 1 -1.0e9) lim))
+         (ovf-alpha (rad/heat-radiosity-solve 4 (f64-vec-make 4 1.0)
+                      (f64-vec-set (f64-vec-make 4 0.5) 0 1.0e-13) f4
+                      (i64-vec-set (i64-vec-make 4 1) 0 0)
+                      (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 1000.0) 1 1.0e300) lim))
+         (ovf-ji (rad/heat-radiosity-solve 4 (f64-vec-make 4 1.0) (f64-vec-make 4 0.99) f4
+                   (i64-vec-set (i64-vec-make 4 0) 1 1)
+                   (f64-vec-set (f64-vec-make 4 1000.0) 1 1.795e308) lim))
+         (nan-ti (rad/heat-radiosity-solve 4 (f64-vec-make 4 1.0)
+                   (f64-vec-set (f64-vec-make 4 0.5) 1 0.1) f4
+                   (i64-vec-set (i64-vec-make 4 1) 0 0)
+                   (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 300.0) 1 -100.0) lim))
+         (sub-q (rad/heat-radiosity-solve 5 (f64-vec-make 5 1.0)
+                  (f64-vec-set (f64-vec-make 5 0.5) 3 5.0e-324) f5
+                  (i64-vec-set (i64-vec-set (i64-vec-make 5 1) 0 0) 3 0)
+                  (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0) 0 1.0e-60) 3 1.6375e22) lim))
+         (sub-ok (match sub-q
+                   ((r/Err _) nil)
+                   ((r/Ok hr)
+                    (let* ((q (rad/heatradiosity-q hr)) (q3 (f64-vec-ref q 3)))
+                      (and (near (r/Ok q3) 2.014288290837084e-242 1.0e-254)
+                           (near (r/Ok (sum-vec q 0 5 0.0)) 0.0 1.0e-254))))))
+         (hi-q (rad/heat-radiosity-solve 4 (f64-vec-make 4 1.0)
+                 (f64-vec-set (f64-vec-make 4 0.5) 0 0.999) f4
+                 (i64-vec-set (i64-vec-make 4 1) 0 0)
+                 (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 1000.0) 1 1.0e307) lim))
+         (hi-ok (match hi-q
+                  ((r/Err _) nil)
+                  ((r/Ok hr) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q hr) 0)) -1.0e307 1.0e295)))))
+    (and (chk-eps 2 1.5e-14 t)
+         (chk-eps 4 0.25 t)
+         (chk-eps 10 1.0e-13 t)
+         (chk-eps 32 5.0e-14 t)
+         (chk-eps 100 5.0e-13 t)
+         (chk-eps 100 5.0e-14 t)
+         (chk-eps 100 1.05e-14 t)
+         (chk-eps 100 1.0e-14 nil)
+         (chk-eps 100 9.5e-15 nil)
+         (chk-eps 100 5.0e-15 nil)
+         (chk-eps 16 0.999 t)
+         (chk-eps 16 0.999999999999 t)
+         iso-ok
+         (chk-err negj "heat: nonphysical outgoing radiosity")
+         (chk-err ovf-alpha "heat: enclosure has no temperature anchor or is ill-conditioned")
+         (chk-err ovf-ji "heat: nonphysical outgoing radiosity")
+         (chk-err nan-ti "heat: nonphysical enclosure temperature or power")
+         sub-ok
+         hi-ok)))
+
 ;; Extreme-aspect parallel strips, short cylinders, and tiny/huge/wide-ratio enclosures must stay accurate.
 (def rad-extremes () -> bool
   (let* ((lim (c/heat-default-limits)) (m0 (i64-vec-from-list (list 0 0)))
@@ -262,7 +356,8 @@
          (match q-chi ((r/Err _) nil) ((r/Ok v) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q v) 0)) 5.4581729071778553e130 1.0e117)))
          (near-black-balance? lim)
          (chain-reach-ok? lim)
-         (ldlt-and-wide-ok?))))
+         (ldlt-and-wide-ok?)
+         (uniform-cavity-pivot-and-balance? lim))))
 
 ;; Do not short-circuit across categories: the old implementation must show every failing row.
 (def main () -> str
