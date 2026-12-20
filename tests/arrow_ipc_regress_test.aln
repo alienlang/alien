@@ -1416,6 +1416,142 @@
                 seen-ok)))
     (and flds-ok (depth64-dict-table-check?))))
 
+;; Builds a deterministic mixed-entropy string of n rows with short/long matches (low <= 12, low > 12, dist < 16,
+;; dist >= 16) and LCG jitter so compressed LZ4 blocks exceed 4 KiB and exercise dec-fast-u8 + dec-block-u8 slow exits.
+(def- build-lz4-mixed ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (a (fxand (fxshr st1 16) 63))
+           (b (fxand (fxshr st1 10) 63))
+           (c (fxand (fxshr st1 4) 63))
+           ((s0 !strbuf) (strbuf-push-str! sb "row_"))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s0 (fx+ 48 a)) (fx+ 48 b)) (fx+ 48 c)))
+           ((s2 !strbuf) (if (fx= (fxand i 7) 0)
+                           (strbuf-push-str! s1 "_AAAAAAAAAAAAAAAAAA_repeat17bytes!")
+                           (strbuf-push-str! s1 "_short_0123456789_"))))
+      (build-lz4-mixed (fx+ i 1) n st1 s2))))
+
+;; Builds a genuine linked-block LZ4 Block 2 (> 1 KiB compressed, hitting dec-fast-u8 and dec-parse-slow) whose
+;; every match reaches strictly BACK across the block boundary into blk1. Returns (c2 . expected-blk2).
+(def- build-linked-blk2 ((blk1 str) (k i64) (nseq i64) (out2-len i64) (csb !strbuf) (osb !strbuf)) -> (pair str str)
+  (if (fx>= k nseq)
+    (let* ((tail "END_LINK_BLK")
+           ((c1 !strbuf) (strbuf-push-str! (strbuf-push-byte! csb 192) tail))
+           ((o1 !strbuf) (strbuf-push-str! osb tail)))
+      (cons (strbuf-to-str c1) (strbuf-to-str o1)))
+    (let* ((l1 (len blk1))
+           (slow? (fx= (fxand k 15) 7))
+           (low (if slow? 15 (fxand k 12)))
+           (mlen (if slow? 24 (fx+ low 4)))
+           (lit (cat "L" (byte1 (fx+ 65 (fxand k 31))) (byte1 (fx+ 65 (fxand (fxshr k 2) 31))) "inked"))
+           (hi (len lit))
+           (dist (fx+ out2-len (fx+ 100 (fx* (fxand k 63) 128))))
+           (msrc (fx- (fx+ l1 (fx+ out2-len hi)) dist))
+           (mbytes (sub blk1 msrc (fx+ msrc mlen)))
+           ((c0 !strbuf) (strbuf-push-str! (strbuf-push-byte! csb (fxor (fxshl hi 4) low)) lit))
+           ((c1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! c0 (fxand dist 255)) (fxand (fxshr dist 8) 255)))
+           ((c2 !strbuf) (if slow? (strbuf-push-byte! c1 5) c1))
+           ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! osb lit) mbytes)))
+      (build-linked-blk2 blk1 (fx+ k 1) nseq (fx+ out2-len (fx+ hi mlen)) c2 o1))))
+
+;; Emits one overlapping match byte-by-byte inside hist (ground truth oracle for dist 4..16 x low 0..14).
+(def- push-overlap! ((hist !u8-vec) (pos i64) (dist i64) (rem i64)) -> !u8-vec
+  (if (fx<= rem 0) hist
+    (push-overlap! (u8-vec-set hist pos (u8-vec-ref hist (fx- pos dist))) (fx+ pos 1) dist (fx- rem 1))))
+
+;; Builds an LZ4 block exercising EVERY (dist, low) pair for dist in 4..16 and low in 0..14 (195 cases, covering
+;; dist 4..7 int32 runs, dist 8..15 int64 timestamps, dist 16 SIMD, and low 13..14 17B/18B matches).
+(def- build-dist-low-matrix ((dist i64) (low i64) (pos i64) (hist !u8-vec) (csb !strbuf)) -> (pair str str)
+  (cond
+    ((fx> dist 16)
+     (let* ((tail "END_DIST_LOW_MAT")
+            ((c1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! csb 240) 1) tail))
+            ((h1 !u8-vec) (u8-vec-copy-str hist pos tail)))
+       (cons (strbuf-to-str c1) (bytes-from-tvec h1 0 (fx+ pos (len tail))))))
+    ((fx> low 14) (build-dist-low-matrix (fx+ dist 1) 0 pos hist csb))
+    (t (let* ((b0 (fx+ 33 (fxmod (fx+ (fx* dist 17) low) 90)))
+              (b1 (fx+ 33 (fxmod (fx+ (fx* dist 31) (fx* low 3)) 90)))
+              (mlen (fx+ low 4))
+              ((h0 !u8-vec) (u8-vec-set (u8-vec-set hist pos b0) (fx+ pos 1) b1))
+              ((h1 !u8-vec) (push-overlap! h0 (fx+ pos 2) dist mlen))
+              ((c0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! csb (fxor 32 low)) b0) b1))
+              ((c1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! c0 (fxand dist 255)) (fxand (fxshr dist 8) 255))))
+         (build-dist-low-matrix dist (fx+ low 1) (fx+ (fx+ pos 2) mlen) h1 c1)))))
+
+;; Builds a 32 KiB int32 run payload (dist == 4 matches) or sorted int64 timestamp payload (dist == 8 matches).
+(def- build-typed-runs ((i i64) (n i64) (ts? bool) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    (ts?
+     (build-typed-runs (fx+ i 1) n t (strbuf-push-u64! sb (fx+ 1700000000000000 (fx* i 1000)))))
+    (t
+     (build-typed-runs (fx+ i 1) n nil (strbuf-push-u32! sb (fxand (fx+ (fx* (fx/ i 3) 1664525) 1013904223) 2147483647))))))
+
+;; Verifies Wave 2 zero-alloc SIMD dec-fast: full (dist 4..16) x (low 0..14) matrix across LZ4_RAW block, LZ4_FRAME,
+;; and packed bucket decoders, int32 runs (dist=4), sorted int64 timestamps (dist=8), independent and genuine
+;; cross-block linked frames, and fail-closed malformed rejection.
+(def- wave2-lz4-u8-fast? () -> bool
+  (let* ((raw (build-lz4-mixed 0 3000 42 (strbuf-new 100000)))
+         (n (len raw))
+         (f-indep (match (z4/frame raw) ((r/Ok f) f) (_ "")))
+         (f-indep-bh (bytes-u32-at f-indep 15))
+         (f-indep-comp-ok (and (fx< f-indep-bh 2147483648) (fx>= f-indep-bh 1024) (fx<= f-indep-bh 65536)))
+         ;; Full (dist 4..16) x (low 0..14) matrix seeded with 16 distinct literals + 4-byte match at dist=16.
+         (seed "0123456789ABCDEF")
+         ((h0 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 8192 0) 0 seed) 16 "0123"))
+         ((cs0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2048) 240) 1) seed) 16) 0))
+         (mp (build-dist-low-matrix 4 0 20 h0 cs0))
+         (mc (car mp)) (mo (cdr mp))
+         (d60 (cat (byte1 96) (byte1 64)))
+         (hc60 (fxand (fxshr (lz4/xxh32 d60) 8) 255))
+         (mf (cat (sub f-indep 0 4) d60 (byte1 hc60) (bytes-u32 (len mc)) mc (bytes-u32 0)))
+         (mat-raw-ok (match (z4/block-decompress-range mc 0 (len mc) (len mo)) ((r/Ok out) (equal out mo)) (_ nil)))
+         (mat-frm-ok (match (z4/frame-decompress-range mf 0 (len mf) (len mo)) ((r/Ok out) (equal out mo)) (_ nil)))
+         ;; Real int32 runs (dist=4) and sorted int64 timestamps (dist=8) on both LZ4_RAW and LZ4_FRAME.
+         (r-i32 (build-typed-runs 0 8192 nil (strbuf-new 32768)))
+         (r-ts (build-typed-runs 0 4096 t (strbuf-new 32768)))
+         (b-i32 (z4/fast-block r-i32))
+         (f-i32 (match (z4/frame r-i32) ((r/Ok f) f) (_ "")))
+         (f-ts (match (z4/frame r-ts) ((r/Ok f) f) (_ "")))
+         (typed-ok (and (match (z4/block-decompress-range b-i32 0 (len b-i32) (len r-i32)) ((r/Ok o) (equal o r-i32)) (_ nil))
+                        (match (z4/frame-decompress-range f-i32 0 (len f-i32) (len r-i32)) ((r/Ok o) (equal o r-i32)) (_ nil))
+                        (match (z4/frame-decompress-range f-ts 0 (len f-ts) (len r-ts)) ((r/Ok o) (equal o r-ts)) (_ nil))))
+         ;; Genuine linked-block frame: Block 1 (20 KiB) + Block 2 (> 1 KiB compressed) with cross-block back-references.
+         (blk1 (sub raw 0 20480))
+         (c1 (z4/fast-block blk1))
+         (b2p (build-linked-blk2 blk1 0 120 0 (strbuf-new 2048) (strbuf-new 4096)))
+         (c2 (car b2p))
+         (blk2 (cdr b2p))
+         (linked-raw (cat blk1 blk2))
+         (d40 (cat (byte1 64) (byte1 64)))
+         (hc40 (fxand (fxshr (lz4/xxh32 d40) 8) 255))
+         (payload (cat (bytes-u32 (len c1)) c1 (bytes-u32 (len c2)) c2 (bytes-u32 0)))
+         (f-link (cat (sub f-indep 0 4) d40 (byte1 hc40) payload))
+         ;; Same c1+c2 with B.Indep=1 MUST reject because c2's matches reach back into c1!
+         (f-indep-bad (cat (sub f-indep 0 4) d60 (byte1 hc60) payload))
+         (ok-indep (match (z4/frame-decompress-range f-indep 0 (len f-indep) n)
+                     ((r/Ok out) (equal out raw))
+                     (_ nil)))
+         (ok-link (match (z4/frame-decompress-range f-link 0 (len f-link) (len linked-raw))
+                    ((r/Ok out) (equal out linked-raw))
+                    (_ nil)))
+         (ok-link-bkt (let* ((spec (z4/make-decspec f-link 0 (len f-link) (len linked-raw)))
+                             (res (z4/decompress-bucket-packed (list spec)))
+                             (it (car (cdr res))))
+                        (and (fx= (at it 0) 0) (fx= (at it 1) (len linked-raw)) (equal (car res) linked-raw))))
+         (ok-indep-rej (r/err-p (z4/frame-decompress-range f-indep-bad 0 (len f-indep-bad) (len linked-raw))))
+         (ok-bkt (let* ((spec (z4/make-decspec f-indep 0 (len f-indep) n))
+                        (res (z4/decompress-bucket-packed (list spec)))
+                        (it (car (cdr res))))
+                   (and (fx= (at it 0) 0) (fx= (at it 1) n) (equal (car res) raw))))
+         (bad-trunc (sub f-indep 0 (fx- (len f-indep) 6)))
+         (bad-cap (z4/frame-decompress-range f-indep 0 (len f-indep) (fx- n 1)))
+         (bad-ok (and (r/err-p (z4/frame-decompress-range bad-trunc 0 (len bad-trunc) n))
+                      (r/err-p bad-cap))))
+    (and f-indep-comp-ok mat-raw-ok mat-frm-ok typed-ok
+         (fx>= (len c1) 1024) (fx<= (len c1) 65536) (fx>= (len c2) 1024) (fx<= (len c2) 65536)
+         ok-indep ok-link ok-link-bkt ok-indep-rej ok-bkt bad-ok)))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -1449,7 +1585,8 @@
                               (cons "structural/parallel validate, 8MiB parts & single-scan LZ4 bucket" (lambda () (structural-parallel-and-bucket-check?)))
                               (cons "audit seal (nested dict writer, list-span, dedup, M4 whole-str, UTF-8/popcnt)" (lambda () (audit-seal-check?)))
                               (cons "Round-2 audit seal (dict-count poison, delta dedup, schema, O(N) UTF-8, align)" (lambda () (round2-audit-check?)))
-                              (cons "table batch-fields parity and dict-chunk validation" (lambda () (table-fields-and-dict-check?))))
+                              (cons "table batch-fields parity and dict-chunk validation" (lambda () (table-fields-and-dict-check?)))
+                              (cons "Wave 2 dec-fast-u8 (>= 1 KiB compressed blocks, indep/linked, malformed)" (lambda () (wave2-lz4-u8-fast?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))
