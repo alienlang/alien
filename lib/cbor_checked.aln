@@ -1,0 +1,1749 @@
+;;; Pure RFC 8949 strict/deterministic CBOR wire validator and canonical checked encoder
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Opt-in Lean-4.36.0-extracted `!u8-vec` leaf primitives enforcing all 8 RFC 8949 major types,
+;;; bounded iterative state stack (zero non-tail recursion; O(1) native call stack across x86-64,
+;;; AArch64, and Wasm32 `--wasm-no-tail-call`; zero heap allocations on normal maps via
+;;; `cbor-validate-into` and `cbor-validate-with-stack`; convenience `cbor-validate`/`cbor-valid?`/
+;;; `cbor-validate-checked` allocate one bounded `!i64-vec` stack), Core Deterministic Encoding
+;;; (Section 4.2.1 shortest integers/lengths/floats, canonical NaN 0xF9 0x7E 0x00, strictly-increasing
+;;; bytewise map keys, and exact structural signed-zero `+0.0 == -0.0` map-key duplicate rejection:
+;;; normal deterministic maps without mixed signed-zero keys stay strictly zero-alloc single-pass
+;;; O(n), while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close fingerprint/
+;;; merge-sort/worklist duplicate check bounded by a validator-wide `8 * n + 256` rescan/dedup
+;;; budget (failing closed with `-2` if exceeded)), full RFC 3629 UTF-8 validation on
+;;; MT 3, and indefinite-container break discipline.
+;;; Non-deterministic mode checks RFC 8949 well-formedness, whereas deterministic mode additionally
+;;; enforces canonical shortest encodings, bytewise map-key ordering, and duplicate-key rejection.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module cbor_checked
+  (export CborHeadRes cborheadres-p cborheadres-mt cborheadres-ai cborheadres-hi cborheadres-lo cborheadres-next
+          cbor-utf8-valid? cbor-canon-ai? cbor-simple-valid? cbor-float-canon? cbor-bytes-lt?
+          cbor-head-size cbor-head-size-u64 cbor-decode-head cbor-encode-head cbor-encode-head-checked
+          cbor-encode-uint cbor-encode-nint cbor-encode-bytes cbor-encode-text cbor-encode-text-checked
+          cbor-encode-array-hdr cbor-encode-map-hdr cbor-encode-tag-hdr cbor-encode-simple cbor-encode-simple-checked
+          cbor-stack-len cbor-validate-into cbor-validate-with-stack cbor-validate cbor-valid? cbor-validate-checked)
+  (import result :as res)
+
+  ;; Decoded CBOR item head (`next < 0` on error: -1 eof/bounds, -3 reserved AI 28..30, -4 invalid AI 31, -5 non-canon, -6 invalid simple < 32).
+  (data CborHeadRes
+    (CborHeadRes (mt i64) (ai i64) (hi i64) (lo i64) (next i64)))
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Safe `i64-vec` load macro preserving builtin borrow semantics on `!i64-vec` and static bounds for Lean.
+  (defmacro get-i64 (stk i)
+    `(let ((__gi ,i)) (if (and (>= __gi 0) (< __gi (i64-vec-len ,stk))) (i64-vec-ref ,stk __gi) 0)))
+
+  ;; Safe `i64-vec` store preserving static bounds for Lean extraction.
+  (def- put-i64 ((stk !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len stk))) (i64-vec-set stk i v) stk))
+
+  ;; Big-endian 16-bit unsigned load at `buf[p..p+2)`.
+  (def- read-be16 ((buf u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  ;; Big-endian 32-bit unsigned load at `buf[p..p+4)`.
+  (def- read-be32 ((buf u8-vec) (p i64)) -> i64
+    (+ (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+          (* (get-u8 buf (+ p 2)) 256))
+       (get-u8 buf (+ p 3))))
+
+  ;; Big-endian 16-bit store into `!u8-vec` at `wp`.
+  (def- write-be16 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let (((o0 !u8-vec) (put-u8 out wp (mod (/ v 256) 256))))
+      (put-u8 o0 (+ wp 1) (mod v 256))))
+
+  ;; Big-endian 32-bit store into `!u8-vec` at `wp`.
+  (def- write-be32 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (put-u8 out wp (mod (/ v 16777216) 256)))
+           ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 65536) 256)))
+           ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ v 256) 256))))
+      (put-u8 o2 (+ wp 3) (mod v 256))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; 1. RFC 3629 Section 4 UTF-8 Span Validator (reused by lib/proto_checked.aln)
+
+  ;; True when `buf[i]` is in-bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
+  (def- cbor-utf8-loop ((buf u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (cbor-utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[p..end)` is well-formed RFC 3629 UTF-8 (handles U+0000, rejects overlongs, surrogates, >U+10FFFF).
+  (def cbor-utf8-valid? ((buf u8-vec) (p i64) (end i64)) -> bool
+    (if (or (< p 0) (< end 0) (> p end) (> end (u8-vec-len buf)))
+      nil
+      (cbor-utf8-loop buf p end (- end p))))
+
+  ;; 2. RFC 8949 Canonical Predicates (Shortest AI, Simple Values, IEEE 754 Shortest Floats, Key Order)
+
+  ;; True iff `(ai, hi, lo)` is the shortest RFC 8949 Section 4.2.1 encoding of unsigned 64-bit `(hi*2^32 + lo)`.
+  (def cbor-canon-ai? ((ai i64) (hi i64) (lo i64)) -> bool
+    (cond
+      ((or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295)) nil)
+      ((and (>= ai 0) (<= ai 23)) (and (= hi 0) (= lo ai)))
+      ((= ai 24) (and (= hi 0) (>= lo 24) (<= lo 255)))
+      ((= ai 25) (and (= hi 0) (>= lo 256) (<= lo 65535)))
+      ((= ai 26) (and (= hi 0) (>= lo 65536)))
+      ((= ai 27) (> hi 0))
+      (t nil)))
+
+  ;; True iff MT 7 simple value `(ai, b1)` is valid per RFC 8949 Section 3.3 (`AI 0..23`, or `AI 24` with `b1 >= 32`).
+  (def cbor-simple-valid? ((ai i64) (b1 i64)) -> bool
+    (cond
+      ((and (>= ai 0) (<= ai 23)) t)
+      ((= ai 24) (and (>= b1 32) (<= b1 255)))
+      (t nil)))
+
+  ;; Exact power of two `2^k` for `0 <= k <= 24` (pure integer helper for IEEE 754 subnormal narrowing).
+  (def- pow2-small ((k i64)) -> i64
+    (case k
+      (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (7 128) (8 256) (9 512) (10 1024)
+      (11 2048) (12 4096) (13 8192) (14 16384) (15 32768) (16 65536) (17 131072) (18 262144)
+      (19 524288) (20 1048576) (21 2097152) (22 4194304) (23 8388608) (else 16777216)))
+
+  ;; True iff IEEE 754 float `(ai in {25,26,27}, hi, lo)` is canonical shortest per RFC 8949 Section 4.2.1.
+  (def cbor-float-canon? ((ai i64) (hi i64) (lo i64)) -> bool
+    (cond
+      ((= ai 25)
+       (and (= hi 0) (>= lo 0) (<= lo 65535) (or (<= (mod lo 32768) 31744) (= lo 32256))))
+      ((= ai 26)
+       (if (or (not (= hi 0)) (< lo 0) (> lo 4294967295))
+         nil
+         (let ((e (mod (/ lo 8388608) 256))
+               (m (mod lo 8388608)))
+           (cond
+             ((= e 255) nil)
+             ((= e 0) (> m 0))
+             ((and (>= e 113) (<= e 142)) (not (= (mod m 8192) 0)))
+             ((and (>= e 103) (<= e 112))
+              (let ((d (pow2-small (- 126 e))))
+                (if (> d 0) (not (= (mod m d) 0)) nil)))
+             (t t)))))
+      ((= ai 27)
+       (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295))
+         nil
+         (let ((e (mod (/ hi 1048576) 2048))
+               (fhi (mod hi 1048576)))
+           (cond
+             ((= e 2047) nil)
+             ((= e 0) (or (> fhi 0) (> lo 0)))
+             ((and (>= e 897) (<= e 1150)) (not (= (mod lo 536870912) 0)))
+             ((= e 896) (not (= (mod lo 1073741824) 0)))
+             ((= e 895) (not (= (mod lo 2147483648) 0)))
+             ((and (>= e 874) (<= e 894))
+              (let ((d (pow2-small (- 894 e))))
+                (or (not (= lo 0)) (if (> d 0) (not (= (mod fhi d) 0)) nil))))
+             (t t)))))
+      (t nil)))
+
+  ;; Tail-recursive bytewise lexicographical `<` over `buf[s1..e1)` vs `buf[s2..e2)`.
+  (def- bytes-lt-loop ((buf u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= s1 e1) (< s2 e2))
+      ((>= s2 e2) nil)
+      ((<= rem 0) nil)
+      (t
+       (let ((b1 (get-u8 buf s1)) (b2 (get-u8 buf s2)))
+         (cond
+           ((< b1 b2) t)
+           ((> b1 b2) nil)
+           (t (bytes-lt-loop buf (+ s1 1) e1 (+ s2 1) e2 (- rem 1))))))))
+
+  ;; True iff `buf[s1..e1)` is strictly less than `buf[s2..e2)` in RFC 8949 Section 4.2.1 bytewise order.
+  (def cbor-bytes-lt? ((buf u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< s1 0) (< e1 s1) (> e1 n) (< s2 0) (< e2 s2) (> e2 n))
+        nil
+        (bytes-lt-loop buf s1 e1 s2 e2 (- e1 s1)))))
+
+  ;; 3. Canonical Head Size, Head Decoder & Checked Encoders
+
+  ;; Exact canonical wire byte length (`1, 2, 3, 5, 9`) for unsigned 64-bit `(hi, lo)`, or `0` if out of range.
+  (def cbor-head-size ((hi i64) (lo i64)) -> i64
+    (cond
+      ((or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295)) 0)
+      ((> hi 0) 9)
+      ((< lo 24) 1)
+      ((< lo 256) 2)
+      ((< lo 65536) 3)
+      (t 5)))
+
+  ;; Exact canonical head byte length (`1..9`) for non-negative `v`, or `0` if `v < 0`.
+  (def cbor-head-size-u64 ((v i64)) -> i64
+    (if (< v 0) 0 (cbor-head-size (/ v 4294967296) (mod v 4294967296))))
+
+  ;; Decode one CBOR head at `buf[pos..end)`; enforces canonical shortest encoding & det MT 7 validity when `det-mode = t`.
+  (def cbor-decode-head ((buf u8-vec) (pos i64) (end i64) (det-mode bool)) -> CborHeadRes
+    (if (or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (>= pos end) (>= pos (u8-vec-len buf)))
+      (CborHeadRes 0 0 0 0 -1)
+      (let* ((ib (u8-vec-ref buf pos))
+             (mt (/ ib 32))
+             (ai (mod ib 32))
+             (rem (- end pos)))
+        (cond
+          ((<= ai 23) (CborHeadRes mt ai 0 ai (+ pos 1)))
+          ((= ai 24)
+           (if (< rem 2) (CborHeadRes mt ai 0 0 -1)
+             (let ((v (get-u8 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-simple-valid? 24 v))) (CborHeadRes mt ai 0 0 -6))
+                 ((and det-mode (not (= mt 7)) (< v 24)) (CborHeadRes mt ai 0 0 -5))
+                 (t (CborHeadRes mt ai 0 v (+ pos 2)))))))
+          ((= ai 25)
+           (if (< rem 3) (CborHeadRes mt ai 0 0 -1)
+             (let ((v (read-be16 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 25 0 v))) (CborHeadRes mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (< v 256)) (CborHeadRes mt ai 0 0 -5))
+                 (t (CborHeadRes mt ai 0 v (+ pos 3)))))))
+          ((= ai 26)
+           (if (< rem 5) (CborHeadRes mt ai 0 0 -1)
+             (let ((v (read-be32 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 26 0 v))) (CborHeadRes mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (< v 65536)) (CborHeadRes mt ai 0 0 -5))
+                 (t (CborHeadRes mt ai 0 v (+ pos 5)))))))
+          ((= ai 27)
+           (if (< rem 9) (CborHeadRes mt ai 0 0 -1)
+             (let ((hi (read-be32 buf (+ pos 1)))
+                   (lo (read-be32 buf (+ pos 5))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 27 hi lo))) (CborHeadRes mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (= hi 0)) (CborHeadRes mt ai 0 0 -5))
+                 (t (CborHeadRes mt ai hi lo (+ pos 9)))))))
+          ((<= ai 30) (CborHeadRes mt ai 0 0 -3))
+          (t
+           (if (or det-mode (= mt 0) (= mt 1) (= mt 6))
+             (CborHeadRes mt ai 0 0 -4)
+             (CborHeadRes mt ai 0 0 (+ pos 1))))))))
+
+  ;; Encode canonical RFC 8949 shortest head `(mt in 0..6, hi, lo)` in-place into `!u8-vec` at `wp`.
+  (def cbor-encode-head ((out !u8-vec) (wp i64) (mt i64) (hi i64) (lo i64)) -> !u8-vec
+    (let ((sz (cbor-head-size hi lo)))
+      (if (or (< mt 0) (> mt 6) (= sz 0) (< wp 0) (> sz (- (u8-vec-len out) wp)))
+        out
+        (let ((base (* mt 32)))
+          (cond
+            ((= sz 1) (put-u8 out wp (+ base lo)))
+            ((= sz 2) (put-u8 (put-u8 out wp (+ base 24)) (+ wp 1) lo))
+            ((= sz 3) (write-be16 (put-u8 out wp (+ base 25)) (+ wp 1) lo))
+            ((= sz 5) (write-be32 (put-u8 out wp (+ base 26)) (+ wp 1) lo))
+            (t (write-be32 (write-be32 (put-u8 out wp (+ base 27)) (+ wp 1) hi) (+ wp 5) lo)))))))
+
+  ;; Checked wrapper over `cbor-encode-head` returning `Ok (buf . new-pos)` or `Err code` (-3 bad args, -1 bounds).
+  (def cbor-encode-head-checked ((out !u8-vec) (wp i64) (mt i64) (hi i64) (lo i64)) -> (res/Result (pair u8-vec i64) i64)
+    (let ((sz (cbor-head-size hi lo)))
+      (cond
+        ((or (< mt 0) (> mt 6) (= sz 0)) (res/Err -3))
+        ((or (< wp 0) (> wp (u8-vec-len out)) (> sz (- (u8-vec-len out) wp))) (res/Err -1))
+        (t (res/Ok (cons (cbor-encode-head out wp mt hi lo) (+ wp sz)))))))
+
+  ;; Encode canonical MT 0 unsigned integer `v >= 0` in-place into `!u8-vec` at `wp`.
+  (def cbor-encode-uint ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (< v 0) out (cbor-encode-head out wp 0 (/ v 4294967296) (mod v 4294967296))))
+
+  ;; Encode canonical MT 1 negative integer `v < 0` (encodes magnitude `-1 - v`) in-place into `!u8-vec` at `wp`.
+  (def cbor-encode-nint ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (>= v 0)
+      out
+      (let ((mag (- -1 v)))
+        (cbor-encode-head out wp 1 (/ mag 4294967296) (mod mag 4294967296)))))
+
+  ;; Encode canonical MT 2 byte string `src[sp..sp+slen)` in-place into `!u8-vec` at `wp`.
+  (def cbor-encode-bytes ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (if (or (< slen 0) (< wp 0) (< sp 0) (> sp (u8-vec-len src)) (> slen (- (u8-vec-len src) sp)))
+      out
+      (let ((hsz (cbor-head-size (/ slen 4294967296) (mod slen 4294967296))))
+        (if (or (= hsz 0) (> (+ hsz slen) (- (u8-vec-len out) wp)))
+          out
+          (copy-u8-span (cbor-encode-head out wp 2 (/ slen 4294967296) (mod slen 4294967296))
+                        (+ wp hsz) src sp slen)))))
+
+  ;; Encode canonical MT 3 UTF-8 text string `src[sp..sp+slen)` (fails closed on invalid UTF-8).
+  (def cbor-encode-text ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (if (or (< slen 0) (< wp 0) (< sp 0) (> sp (u8-vec-len src)) (> slen (- (u8-vec-len src) sp))
+            (not (cbor-utf8-valid? src sp (+ sp slen))))
+      out
+      (let ((hsz (cbor-head-size (/ slen 4294967296) (mod slen 4294967296))))
+        (if (or (= hsz 0) (> (+ hsz slen) (- (u8-vec-len out) wp)))
+          out
+          (copy-u8-span (cbor-encode-head out wp 3 (/ slen 4294967296) (mod slen 4294967296))
+                        (+ wp hsz) src sp slen)))))
+
+  ;; Checked wrapper over `cbor-encode-text` returning `Ok (buf . new-pos)` or `Err code` (-7 UTF-8, -1 bounds).
+  (def cbor-encode-text-checked ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (slen i64))
+      -> (res/Result (pair u8-vec i64) i64)
+    (cond
+      ((or (< slen 0) (< sp 0) (> sp (u8-vec-len src)) (> slen (- (u8-vec-len src) sp))) (res/Err -1))
+      ((not (cbor-utf8-valid? src sp (+ sp slen))) (res/Err -7))
+      (t
+       (let ((hsz (cbor-head-size (/ slen 4294967296) (mod slen 4294967296))))
+         (if (or (= hsz 0) (< wp 0) (> wp (u8-vec-len out)) (> (+ hsz slen) (- (u8-vec-len out) wp)))
+           (res/Err -1)
+           (res/Ok (cons (cbor-encode-text out wp src sp slen) (+ wp (+ hsz slen)))))))))
+
+  ;; Encode canonical MT 4 definite array header with `cnt >= 0` items.
+  (def cbor-encode-array-hdr ((out !u8-vec) (wp i64) (cnt i64)) -> !u8-vec
+    (if (< cnt 0) out (cbor-encode-head out wp 4 (/ cnt 4294967296) (mod cnt 4294967296))))
+
+  ;; Encode canonical MT 5 definite map header with `cnt >= 0` key-value pairs.
+  (def cbor-encode-map-hdr ((out !u8-vec) (wp i64) (cnt i64)) -> !u8-vec
+    (if (< cnt 0) out (cbor-encode-head out wp 5 (/ cnt 4294967296) (mod cnt 4294967296))))
+
+  ;; Encode canonical MT 6 semantic tag header with `tag >= 0`.
+  (def cbor-encode-tag-hdr ((out !u8-vec) (wp i64) (tag i64)) -> !u8-vec
+    (if (< tag 0) out (cbor-encode-head out wp 6 (/ tag 4294967296) (mod tag 4294967296))))
+
+  ;; Encode canonical MT 7 simple value (`0..23` inline, `32..255` as 2 bytes; rejects `24..31`).
+  (def cbor-encode-simple ((out !u8-vec) (wp i64) (sv i64)) -> !u8-vec
+    (cond
+      ((or (< wp 0) (>= wp (u8-vec-len out)) (< sv 0) (> sv 255) (and (>= sv 24) (<= sv 31))) out)
+      ((<= sv 23) (put-u8 out wp (+ 224 sv)))
+      ((< (- (u8-vec-len out) wp) 2) out)
+      (t (put-u8 (put-u8 out wp 248) (+ wp 1) sv))))
+
+  ;; Checked wrapper over `cbor-encode-simple` returning `Ok (buf . new-pos)` or `Err code` (-6 invalid simple, -1 bounds).
+  (def cbor-encode-simple-checked ((out !u8-vec) (wp i64) (sv i64)) -> (res/Result (pair u8-vec i64) i64)
+    (cond
+      ((or (< sv 0) (> sv 255) (and (>= sv 24) (<= sv 31))) (res/Err -6))
+      ((or (< wp 0) (>= wp (u8-vec-len out))) (res/Err -1))
+      ((<= sv 23) (res/Ok (cons (cbor-encode-simple out wp sv) (+ wp 1))))
+      ((< (- (u8-vec-len out) wp) 2) (res/Err -1))
+      (t (res/Ok (cons (cbor-encode-simple out wp sv) (+ wp 2))))))
+
+  ;; 4. Iterative Zero-Alloc RFC 8949 Single-Pass Wire Validator
+  ;; Stack layout (`!i64-vec`, length >= 6 + 6 * max-depth):
+  ;;   stk[0..4]: scratch slots (mt/code, ai/sp, hi, lo, next-pos);
+  ;;   stk[5]: shared global rescan/dedup work budget (initialized to `8 * n + 256` per `cbor-validate-into` call);
+  ;;   stk[6 + 6*idx .. 6 + 6*idx + 5]: frame (packed-cnt-flags-kind, prev-key-start, prev-key-end, cur-key-start, map-body-start, map-total-cnt).
+  ;; Frame word layout: `cnt * 256 + key-zf * 64 + sub-zf * 16 + kind` (2-bit signed-zero flags: bit0=+0.0, bit1=-0.0).
+
+  ;; Exact `!i64-vec` scratch length required by `cbor-validate-with-stack` for `max-depth` (`1..128`), or `-1`.
+  (def cbor-stack-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 128))
+      (+ 6 (* max-depth 6))
+      -1))
+
+  ;; Signed-zero flag for a canonical CBOR head: 1 for +0.0 (`f9 00 00`), 2 for -0.0 (`f9 80 00`), 0 otherwise.
+  (def- cbor-head-sz-flag ((mt i64) (ai i64) (lo i64)) -> i64
+    (if (and (= mt 7) (= ai 25))
+      (cond
+        ((= lo 0) 1)
+        ((= lo 32768) 2)
+        (t 0))
+      0))
+
+  ;; Bitwise OR of two 2-bit signed-zero presence flags (bit 0 = +0.0, bit 1 = -0.0).
+  (def- zf-or ((a i64) (b i64)) -> i64
+    (+ (if (or (= (mod a 2) 1) (= (mod b 2) 1)) 1 0)
+       (if (or (>= (/ a 2) 1) (>= (/ b 2) 1)) 2 0)))
+
+  ;; Tail-recursive bytewise equality over `buf[s1..s1+rem)` vs `buf[s2..s2+rem)`.
+  (def- bytes-eq-loop ((buf u8-vec) (s1 i64) (s2 i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf s1) (get-u8 buf s2))) nil)
+      (t (bytes-eq-loop buf (+ s1 1) (+ s2 1) (- rem 1)))))
+
+  ;; True iff `buf[s1..s1+n)` equals `buf[s2..s2+n)` byte-for-byte.
+  (def- cbor-bytes-eq? ((buf u8-vec) (s1 i64) (s2 i64) (n i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (if (or (< n 0) (< s1 0) (< s2 0) (> s1 blen) (> s2 blen) (> n (- blen s1)) (> n (- blen s2)))
+        nil
+        (bytes-eq-loop buf s1 s2 n))))
+
+  ;; Wire head byte width (`1, 2, 3, 5, 9`) for canonical additional information `ai <= 27`, or `0`.
+  (def- cbor-canon-head-width ((ai i64)) -> i64
+    (cond
+      ((and (>= ai 0) (<= ai 23)) 1)
+      ((= ai 24) 2)
+      ((= ai 25) 3)
+      ((= ai 26) 5)
+      ((= ai 27) 9)
+      (t 0)))
+
+  ;; Read canonical CBOR unsigned head argument low 32-bit limb at `buf[pos..)` for `ai <= 27`.
+  (def- cbor-canon-lo ((buf u8-vec) (pos i64) (ai i64)) -> i64
+    (cond
+      ((<= ai 23) ai)
+      ((= ai 24) (get-u8 buf (+ pos 1)))
+      ((= ai 25) (read-be16 buf (+ pos 1)))
+      ((= ai 26) (read-be32 buf (+ pos 1)))
+      (t (read-be32 buf (+ pos 5)))))
+
+  ;; Compute next byte offset after one canonical CBOR head/atom at `buf[pos..end)`, or `-1` on invalid/OOB.
+  (def- cbor-skip-step-pos ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      -1
+      (let* ((ib (u8-vec-ref buf pos))
+             (mt (/ ib 32))
+             (ai (mod ib 32))
+             (hsz (cbor-canon-head-width ai)))
+        (if (or (<= hsz 0) (< (- end pos) hsz))
+          -1
+          (let ((npos (+ pos hsz))
+                (hi (if (= ai 27) (read-be32 buf (+ pos 1)) 0))
+                (lo (cbor-canon-lo buf pos ai)))
+            (cond
+              ((or (= mt 0) (= mt 1) (= mt 6) (= mt 7)) npos)
+              ((or (= mt 2) (= mt 3))
+               (if (or (> hi 0) (< lo 0) (> lo (- end npos))) -1 (+ npos lo)))
+              ((= mt 4)
+               (if (or (> hi 0) (< lo 0) (> lo (- end npos))) -1 npos))
+              ((= mt 5)
+               (if (or (> hi 0) (< lo 0) (> lo (/ (- end npos) 2))) -1 npos))
+              (t -1)))))))
+
+  ;; Compute updated remaining item count `need'` after stepping past canonical head at `buf[pos..end)`.
+  (def- cbor-skip-step-need ((buf u8-vec) (pos i64) (need i64)) -> i64
+    (let* ((ib (get-u8 buf pos))
+           (mt (/ ib 32))
+           (ai (mod ib 32))
+           (lo (cbor-canon-lo buf pos ai)))
+      (cond
+        ((= mt 4) (+ (- need 1) lo))
+        ((= mt 5) (+ (- need 1) (* lo 2)))
+        ((= mt 6) need)
+        (t (- need 1)))))
+
+  ;; Tail-recursive budget-charged skipper for `need` canonical CBOR items in `buf[pos..end)`;
+  ;; writes `(end-pos-or-err, rem-bud)` into `out[0..1]` (`-2` if budget hits `<= 0`).
+  (def- cbor-skip-canon-bud-loop ((buf u8-vec) (pos i64) (end i64) (need i64) (bud i64)
+                                  (rem i64) (out !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= need 0) (put-i64 (put-i64 out 0 pos) 1 bud))
+      ((<= bud 0) (put-i64 (put-i64 out 0 -2) 1 0))
+      ((<= rem 0) (put-i64 (put-i64 out 0 -1) 1 bud))
+      (t
+       (let ((npos (cbor-skip-step-pos buf pos end)))
+         (if (< npos 0)
+           (put-i64 (put-i64 out 0 -1) 1 bud)
+           (cbor-skip-canon-bud-loop buf npos end (cbor-skip-step-need buf pos need)
+                                     (- bud 1) (- rem 1) out))))))
+
+  ;; Skip one canonical CBOR item in `buf[pos..end)` charging 1 unit per item against `bud`; writes `(end, rem-bud)` in `out[0..1]`.
+  (def- cbor-skip-canon-bud ((buf u8-vec) (pos i64) (end i64) (bud i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((<= bud 0) (put-i64 (put-i64 out 0 -2) 1 0))
+      ((or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf))) (put-i64 (put-i64 out 0 -1) 1 bud))
+      (t (cbor-skip-canon-bud-loop buf pos end 1 bud (- end pos) out))))
+
+  ;; Tail-recursive structural CBOR item counter for `need` items in `buf[pos..end)` (`bstr`/`tstr` counts as 1 item).
+  (def- cbor-count-items-loop ((buf u8-vec) (pos i64) (end i64) (need i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= need 0) acc)
+      ((<= rem 0) -1)
+      (t
+       (let ((npos (cbor-skip-step-pos buf pos end)))
+         (if (< npos 0)
+           -1
+           (cbor-count-items-loop buf npos end (cbor-skip-step-need buf pos need) (+ acc 1) (- rem 1)))))))
+
+  ;; Count structural CBOR items in one canonical item `buf[pos..end)` (never proportional to raw `bstr`/`tstr` byte length).
+  (def- cbor-count-items ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf)))
+      -1
+      (cbor-count-items-loop buf pos end 1 0 (- end pos))))
+
+  ;; Classify two canonical items `buf[p1..e1)` vs `buf[p2..e2)` in O(1) for containers (never re-scanning container bodies):
+  ;;   1 = already equal (equal leaf bytes, empty containers, or both +/-0.0), 0 = definitely unequal,
+  ;;   `mt * 16 + hsz` (`mt in {4, 5, 6}`, `hsz in {1, 2, 3, 5, 9}`) = matching non-empty container headers.
+  (def- cbor-sz-classify ((buf u8-vec) (p1 i64) (e1 i64) (p2 i64) (e2 i64)) -> i64
+    (let ((len1 (- e1 p1)) (blen (u8-vec-len buf)))
+      (if (or (< p1 0) (<= e1 p1) (> e1 blen) (< p2 0) (<= e2 p2) (> e2 blen) (not (= len1 (- e2 p2))))
+        0
+        (let* ((ib1 (get-u8 buf p1)) (ib2 (get-u8 buf p2))
+               (mt1 (/ ib1 32)) (mt2 (/ ib2 32))
+               (ai1 (mod ib1 32)) (ai2 (mod ib2 32)))
+          (cond
+            ((not (= mt1 mt2)) 0)
+            ((= mt1 7)
+             (cond
+               ((cbor-bytes-eq? buf p1 p2 len1) 1)
+               ((and (= len1 3)
+                     (> (cbor-head-sz-flag 7 ai1 (read-be16 buf (+ p1 1))) 0)
+                     (> (cbor-head-sz-flag 7 ai2 (read-be16 buf (+ p2 1))) 0))
+                1)
+               (t 0)))
+            ((not (= ib1 ib2)) 0)
+            ((or (= mt1 4) (= mt1 5) (= mt1 6))
+             (let ((hsz (cbor-canon-head-width ai1)))
+               (cond
+                 ((or (<= hsz 0) (> hsz len1) (not (cbor-bytes-eq? buf p1 p2 hsz))) 0)
+                 ((= hsz len1) 1)
+                 (t (+ (* mt1 16) hsz)))))
+            (t (if (cbor-bytes-eq? buf p1 p2 len1) 1 0)))))))
+
+  ;; Work cost of a leaf `cbor-sz-classify` comparison (1 for small/mismatched leaves, `len1` for byte-compared large strings).
+  (def- sz-leaf-cost ((buf u8-vec) (p1 i64) (e1 i64) (p2 i64) (e2 i64)) -> i64
+    (let ((len1 (- e1 p1)))
+      (if (or (<= len1 9) (not (= len1 (- e2 p2)))
+              (not (= (get-u8 buf p1) (get-u8 buf p2))))
+        1
+        len1)))
+
+  ;; 4a. 100% Iterative 120-Bit Signed-Zero-Normalized Canonical Hash (`O(|item|)` time, `O(1)` call stack)
+  ;; `hstk` layout (`!i64-vec`, length >= 6 + 6 * (max-depth + 2)):
+  ;;   hstk[0..5]: (end-pos-or-err, h1, h2, sp, icnt, rem-bud)
+  ;;   hstk[6 + 6*idx .. +5]: frame (kind, rem, acc1, acc2, kh1, kh2); kind: 1=TAG, 2=ARR, 3=MAP_KEY, 4=MAP_VAL.
+
+  ;; 60-bit SplitMix/FNV mixer #1 (all ops stay in signed 61-bit fixnum range `[0, 2^60 - 1]`).
+  (def- sz-mix1 ((h i64) (x i64)) -> i64
+    (let ((z (fxand (fx* (fxxor h (fxand x 1152921504606846975)) 636413622384679301)
+                    1152921504606846975)))
+      (fxxor z (fxshr z 29))))
+
+  ;; 60-bit SplitMix/FNV mixer #2 (independent odd multiplier and shift for 120-bit fingerprint).
+  (def- sz-mix2 ((h i64) (x i64)) -> i64
+    (let ((z (fxand (fx* (fxxor h (fxand x 1152921504606846975)) 922337203685477583)
+                    1152921504606846975)))
+      (fxxor z (fxshr z 31))))
+
+  ;; Commutative mod-2^60 additive map-entry accumulator #1 for entry `(kh1, kh2) -> (vh1, vh2)`.
+  (def- sz-map-acc1 ((acc1 i64) (kh1 i64) (kh2 i64) (vh1 i64) (vh2 i64)) -> i64
+    (let ((eh1 (sz-mix1 (sz-mix1 (sz-mix1 314159265358979323 kh1) vh1) (fxxor kh2 vh2))))
+      (fxand (fx+ acc1 eh1) 1152921504606846975)))
+
+  ;; Commutative bitwise-XOR map-entry accumulator #2 for entry `(kh1, kh2) -> (vh1, vh2)`.
+  (def- sz-map-acc2 ((acc2 i64) (kh1 i64) (kh2 i64) (vh1 i64) (vh2 i64)) -> i64
+    (let ((eh2 (sz-mix2 (sz-mix2 (sz-mix2 271828182845904523 vh2) kh2) (fxxor kh1 vh1))))
+      (fxxor acc2 eh2)))
+
+  ;; 60-bit head base hash #1 for normalized canonical CBOR head `(mt, ai, hi, nlo)`.
+  (def- sz-head-h1 ((mt i64) (ai i64) (hi i64) (nlo i64)) -> i64
+    (let ((tag (+ (* mt 32) ai)))
+      (if (= hi 0)
+        (sz-mix1 (sz-mix1 314159265358979323 tag) nlo)
+        (sz-mix1 (sz-mix1 (sz-mix1 314159265358979323 tag) hi) nlo))))
+
+  ;; 60-bit head base hash #2 for normalized canonical CBOR head `(mt, ai, hi, nlo)`.
+  (def- sz-head-h2 ((mt i64) (ai i64) (hi i64) (nlo i64)) -> i64
+    (let ((tag (+ (* mt 32) ai)))
+      (if (= hi 0)
+        (sz-mix2 (sz-mix2 271828182845904523 tag) nlo)
+        (sz-mix2 (sz-mix2 (sz-mix2 271828182845904523 tag) hi) nlo))))
+
+  ;; Tail-recursive raw byte-span hash folder (used for MT 2 bstr and MT 3 tstr without float normalization).
+  (def- sz-hash-bytes-loop ((buf u8-vec) (pos i64) (rem i64) (h1 i64) (h2 i64) (hstk !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (put-i64 (put-i64 hstk 1 h1) 2 h2)
+      (let ((b (get-u8 buf pos)))
+        (sz-hash-bytes-loop buf (+ pos 1) (- rem 1) (sz-mix1 h1 b) (sz-mix2 h2 b) hstk))))
+
+  ;; Write one 6-slot hash container frame at `sp` and store continuation `(npos, sp + 1)` in `hstk[0, 3]`.
+  (def- sz-hash-push ((hstk !i64-vec) (sp i64) (kind i64) (frem i64)
+                      (acc1 i64) (acc2 i64) (npos i64)) -> !i64-vec
+    (let* ((base (+ 6 (* sp 6)))
+           ((s0 !i64-vec) (put-i64 hstk base kind))
+           ((s1 !i64-vec) (put-i64 s0 (+ base 1) frem))
+           ((s2 !i64-vec) (put-i64 s1 (+ base 2) acc1))
+           ((s3 !i64-vec) (put-i64 s2 (+ base 3) acc2))
+           ((s4 !i64-vec) (put-i64 s3 (+ base 4) 0))
+           ((s5 !i64-vec) (put-i64 s4 (+ base 5) 0))
+           ((s6 !i64-vec) (put-i64 s5 0 npos)))
+      (put-i64 s6 3 (+ sp 1))))
+
+  ;; Tail-recursive completion of one hashed CBOR item at `pos`, popping/folding parent frames.
+  ;; Nested maps combine entry hashes via commutative mod-2^60 addition + XOR so key permutation is invariant.
+  (def- sz-hash-complete ((pos i64) (sp i64) (h1 i64) (h2 i64) (hstk !i64-vec)) -> !i64-vec
+    (requires (>= sp 0))
+    (decreases sp)
+    (if (<= sp 0)
+      (put-i64 (put-i64 (put-i64 (put-i64 hstk 0 pos) 1 h1) 2 h2) 3 0)
+      (let* ((base (+ 6 (* (- sp 1) 6)))
+             (kind (get-i64 hstk base))
+             (frem (get-i64 hstk (+ base 1)))
+             (acc1 (get-i64 hstk (+ base 2)))
+             (acc2 (get-i64 hstk (+ base 3))))
+        (cond
+          ((= kind 1)
+           (sz-hash-complete pos (- sp 1)
+                             (sz-mix1 (sz-mix1 acc1 h1) h2)
+                             (sz-mix2 (sz-mix2 acc2 h2) h1)
+                             hstk))
+          ((= kind 2)
+           (let ((nh1 (sz-mix1 acc1 h1))
+                 (nh2 (sz-mix2 acc2 h2)))
+             (if (<= frem 1)
+               (sz-hash-complete pos (- sp 1) (sz-mix1 nh1 4099) (sz-mix2 nh2 4099) hstk)
+               (let* (((s0 !i64-vec) (put-i64 hstk (+ base 1) (- frem 1)))
+                      ((s1 !i64-vec) (put-i64 s0 (+ base 2) nh1))
+                      ((s2 !i64-vec) (put-i64 s1 (+ base 3) nh2))
+                      ((s3 !i64-vec) (put-i64 s2 0 pos)))
+                 (put-i64 s3 3 sp)))))
+          ((= kind 3)
+           (let* (((s0 !i64-vec) (put-i64 hstk base 4))
+                  ((s1 !i64-vec) (put-i64 s0 (+ base 4) h1))
+                  ((s2 !i64-vec) (put-i64 s1 (+ base 5) h2))
+                  ((s3 !i64-vec) (put-i64 s2 0 pos)))
+             (put-i64 s3 3 sp)))
+          ((= kind 4)
+           (let* ((kh1 (get-i64 hstk (+ base 4)))
+                  (kh2 (get-i64 hstk (+ base 5)))
+                  (nacc1 (sz-map-acc1 acc1 kh1 kh2 h1 h2))
+                  (nacc2 (sz-map-acc2 acc2 kh1 kh2 h1 h2)))
+             (if (<= frem 1)
+               (sz-hash-complete pos (- sp 1)
+                                 (sz-mix1 (sz-mix1 nacc1 nacc2) 5101)
+                                 (sz-mix2 (sz-mix2 nacc2 nacc1) 5101)
+                                 hstk)
+               (let* (((s0 !i64-vec) (put-i64 hstk base 3))
+                      ((s1 !i64-vec) (put-i64 s0 (+ base 1) (- frem 1)))
+                      ((s2 !i64-vec) (put-i64 s1 (+ base 2) nacc1))
+                      ((s3 !i64-vec) (put-i64 s2 (+ base 3) nacc2))
+                      ((s4 !i64-vec) (put-i64 s3 0 pos)))
+                 (put-i64 s4 3 sp)))))
+          (t (put-i64 hstk 0 -1))))))
+
+  ;; Single iterative hash step at canonical CBOR head `buf[pos..end)`; normalizes MT 7 AI 25 `-0.0` to `+0.0`,
+  ;; and debits raw string byte length against `bud` in `hstk[5]` (fail-closed `-2`).
+  (def- sz-hash-step ((buf u8-vec) (pos i64) (end i64) (sp i64) (max-depth i64)
+                      (bud i64) (hstk !i64-vec)) -> !i64-vec
+    (cond
+      ((< sp 0) (put-i64 hstk 0 -1))
+      ((or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf))) (put-i64 hstk 0 -1))
+      (t
+       (let* ((ib (u8-vec-ref buf pos))
+              (mt (/ ib 32))
+              (ai (mod ib 32)))
+         (if (<= ai 23)
+           (let ((npos (+ pos 1))
+                 (bh1 (sz-head-h1 mt ai 0 ai))
+                 (bh2 (sz-head-h2 mt ai 0 ai)))
+             (cond
+               ((or (= mt 0) (= mt 1) (= mt 7)) (sz-hash-complete npos sp bh1 bh2 hstk))
+               ((or (= mt 2) (= mt 3))
+                (cond
+                  ((> ai (- end npos)) (put-i64 hstk 0 -1))
+                  ((> ai bud) (put-i64 (put-i64 hstk 0 -2) 5 0))
+                  (t
+                   (let (((hs1 !i64-vec) (sz-hash-bytes-loop buf npos ai bh1 bh2 (put-i64 hstk 5 (- bud ai)))))
+                     (sz-hash-complete (+ npos ai) sp (get-i64 hs1 1) (get-i64 hs1 2) hs1)))))
+               ((= mt 4)
+                (cond
+                  ((> ai (- end npos)) (put-i64 hstk 0 -1))
+                  ((= ai 0) (sz-hash-complete npos sp bh1 bh2 hstk))
+                  ((>= sp max-depth) (put-i64 hstk 0 -1))
+                  (t (sz-hash-push hstk sp 2 ai bh1 bh2 npos))))
+               ((= mt 5)
+                (cond
+                  ((> ai (/ (- end npos) 2)) (put-i64 hstk 0 -1))
+                  ((= ai 0) (sz-hash-complete npos sp bh1 bh2 hstk))
+                  ((>= sp max-depth) (put-i64 hstk 0 -1))
+                  (t (sz-hash-push hstk sp 3 ai bh1 bh2 npos))))
+               ((= mt 6)
+                (if (>= sp max-depth) (put-i64 hstk 0 -1) (sz-hash-push hstk sp 1 1 bh1 bh2 npos)))
+               (t (put-i64 hstk 0 -1))))
+           (let ((hsz (cbor-canon-head-width ai)))
+             (if (or (<= hsz 0) (< (- end pos) hsz))
+               (put-i64 hstk 0 -1)
+               (let* ((npos (+ pos hsz))
+                      (hi (if (= ai 27) (read-be32 buf (+ pos 1)) 0))
+                      (lo (cbor-canon-lo buf pos ai))
+                      (nlo (if (and (= mt 7) (= ai 25) (= lo 32768)) 0 lo))
+                      (bh1 (sz-head-h1 mt ai hi nlo))
+                      (bh2 (sz-head-h2 mt ai hi nlo)))
+                 (cond
+                   ((or (= mt 0) (= mt 1) (= mt 7)) (sz-hash-complete npos sp bh1 bh2 hstk))
+                   ((or (= mt 2) (= mt 3))
+                    (cond
+                      ((< lo 0) (put-i64 hstk 0 -1))
+                      ((or (> hi 0) (> lo (- end npos))) (put-i64 hstk 0 -1))
+                      ((> lo bud) (put-i64 (put-i64 hstk 0 -2) 5 0))
+                      (t
+                       (let (((hs1 !i64-vec) (sz-hash-bytes-loop buf npos lo bh1 bh2 (put-i64 hstk 5 (- bud lo)))))
+                         (sz-hash-complete (+ npos lo) sp (get-i64 hs1 1) (get-i64 hs1 2) hs1)))))
+                   ((= mt 4)
+                    (cond
+                      ((or (> hi 0) (< lo 0) (> lo (- end npos))) (put-i64 hstk 0 -1))
+                      ((= lo 0) (sz-hash-complete npos sp bh1 bh2 hstk))
+                      ((>= sp max-depth) (put-i64 hstk 0 -1))
+                      (t (sz-hash-push hstk sp 2 lo bh1 bh2 npos))))
+                   ((= mt 5)
+                    (cond
+                      ((or (> hi 0) (< lo 0) (> lo (/ (- end npos) 2))) (put-i64 hstk 0 -1))
+                      ((= lo 0) (sz-hash-complete npos sp bh1 bh2 hstk))
+                      ((>= sp max-depth) (put-i64 hstk 0 -1))
+                      (t (sz-hash-push hstk sp 3 lo bh1 bh2 npos))))
+                   ((= mt 6)
+                    (if (>= sp max-depth) (put-i64 hstk 0 -1) (sz-hash-push hstk sp 1 1 bh1 bh2 npos)))
+                   (t (put-i64 hstk 0 -1)))))))))))
+
+  ;; Register-resident fast loop hashing consecutive 1-byte small ints (`mt in {0,1}`, `ai <= 23`) inside an array frame (`kind == 2`).
+  ;; Produces bit-identical `(h1, h2)`, exact `icnt`, and exact `bud` debits with zero per-item `hstk` memory traffic.
+  (def- sz-hash-arr-fast ((buf u8-vec) (pos i64) (end i64) (frem i64) (acc1 i64) (acc2 i64)
+                          (icnt i64) (bud i64) (base i64) (hstk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0)
+       (let* (((s0 !i64-vec) (put-i64 hstk (+ base 1) frem))
+              ((s1 !i64-vec) (put-i64 s0 (+ base 2) acc1))
+              ((s2 !i64-vec) (put-i64 s1 (+ base 3) acc2))
+              ((s3 !i64-vec) (put-i64 s2 0 pos))
+              ((s4 !i64-vec) (put-i64 s3 4 icnt)))
+         (put-i64 s4 5 bud)))
+      ((or (<= frem 1) (<= bud 0) (>= pos end))
+       (let* (((s0 !i64-vec) (put-i64 hstk (+ base 1) frem))
+              ((s1 !i64-vec) (put-i64 s0 (+ base 2) acc1))
+              ((s2 !i64-vec) (put-i64 s1 (+ base 3) acc2))
+              ((s3 !i64-vec) (put-i64 s2 0 pos))
+              ((s4 !i64-vec) (put-i64 s3 4 icnt)))
+         (put-i64 s4 5 bud)))
+      (t
+       (let ((ib (get-u8 buf pos)))
+         (if (and (< ib 56) (<= (mod ib 32) 23))
+           (let* ((mt (/ ib 32))
+                  (ai (mod ib 32))
+                  (bh1 (sz-head-h1 mt ai 0 ai))
+                  (bh2 (sz-head-h2 mt ai 0 ai)))
+             (sz-hash-arr-fast buf (+ pos 1) end (- frem 1) (sz-mix1 acc1 bh1) (sz-mix2 acc2 bh2)
+                               (+ icnt 1) (- bud 1) base hstk (- rem 1)))
+           (let* (((s0 !i64-vec) (put-i64 hstk (+ base 1) frem))
+                  ((s1 !i64-vec) (put-i64 s0 (+ base 2) acc1))
+                  ((s2 !i64-vec) (put-i64 s1 (+ base 3) acc2))
+                  ((s3 !i64-vec) (put-i64 s2 0 pos))
+                  ((s4 !i64-vec) (put-i64 s3 4 icnt)))
+             (put-i64 s4 5 bud)))))))
+
+  ;; Helper invoking `sz-hash-arr-fast` on the top array frame (`kind == 2`, `frem > 1`).
+  (def- sz-hash-arr-burst ((buf u8-vec) (pos i64) (end i64) (base i64) (icnt i64) (bud i64)
+                           (hstk !i64-vec) (rem i64)) -> !i64-vec
+    (let ((frem (get-i64 hstk (+ base 1)))
+          (acc1 (get-i64 hstk (+ base 2)))
+          (acc2 (get-i64 hstk (+ base 3)))
+          (lim (if (< rem bud) rem bud)))
+      (if (< lim 0)
+        (put-i64 (put-i64 (put-i64 hstk 0 -2) 4 icnt) 5 0)
+        (sz-hash-arr-fast buf pos end frem acc1 acc2 icnt bud base hstk lim))))
+
+  ;; Tail-recursive iterative hash driver over one canonical CBOR item in `buf[pos..end)`.
+  (def- sz-hash-loop ((buf u8-vec) (pos i64) (end i64) (sp i64) (max-depth i64)
+                      (icnt i64) (bud i64) (hstk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= bud 0) (put-i64 (put-i64 (put-i64 hstk 0 -2) 4 icnt) 5 0))
+      ((<= rem 0) (put-i64 (put-i64 (put-i64 hstk 0 -1) 4 icnt) 5 bud))
+      ((and (> sp 0) (< pos end)
+            (< (get-u8 buf pos) 56) (<= (mod (get-u8 buf pos) 32) 23)
+            (= (get-i64 hstk (+ 6 (* (- sp 1) 6))) 2)
+            (> (get-i64 hstk (+ 7 (* (- sp 1) 6))) 1))
+       (let* (((hs1 !i64-vec) (sz-hash-arr-burst buf pos end (+ 6 (* (- sp 1) 6)) icnt bud hstk rem))
+              (npos (get-i64 hs1 0))
+              (nicnt (get-i64 hs1 4))
+              (nbud (get-i64 hs1 5)))
+         (if (<= nbud 0)
+           (put-i64 (put-i64 hs1 0 -2) 5 0)
+           (sz-hash-loop buf npos end sp max-depth nicnt nbud hs1 (- rem 1)))))
+      (t
+       (let* ((bud1 (- bud 1))
+              ((hs1 !i64-vec) (sz-hash-step buf pos end sp max-depth bud1 hstk))
+              (npos (get-i64 hs1 0))
+              (nsp (get-i64 hs1 3))
+              (sbud (get-i64 hs1 5))
+              (nbud (if (< sbud bud1) sbud bud1)))
+         (if (or (< npos 0) (<= nsp 0))
+           (put-i64 (put-i64 hs1 4 (+ icnt 1)) 5 nbud)
+           (sz-hash-loop buf npos end nsp max-depth (+ icnt 1) nbud hs1 (- rem 1)))))))
+
+  ;; Hash one canonical CBOR item in `buf[pos..end)` modulo `+0.0 == -0.0` and nested-map entry order.
+  ;; Writes `(end-pos-or-err, h1, h2, sp, icnt, rem-bud)` into `hstk[0..5]` (`len(hstk) >= 6 + 6 * (max-depth + 1)`).
+  (def- cbor-sz-hash-item ((buf u8-vec) (pos i64) (end i64) (max-depth i64) (bud i64)
+                           (hstk !i64-vec)) -> !i64-vec
+    (cond
+      ((<= bud 0) (put-i64 (put-i64 hstk 0 -2) 5 0))
+      ((or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf))
+           (< max-depth 0) (< (i64-vec-len hstk) (+ 6 (* (+ max-depth 1) 6))))
+       (put-i64 hstk 0 -1))
+      (t (sz-hash-loop buf pos end 0 (+ max-depth 1) 0 bud (put-i64 hstk 5 bud) (- end pos)))))
+
+  ;; 4b. 100% Iterative Bottom-Up Merge Sort on 5-Slot Records `(klen, h1, h2, kstart, aux)` (`O(k log k)`, `O(1)` stack)
+  ;; `recs[0..1]` header holds `(status, rem-bud)`; ping-pong halves occupy `[2 .. 2 + 5*k)` and `[2 + 5*k .. 2 + 10*k)`.
+
+  ;; Lexicographical `<=` on 3-tuple fingerprint `(klen, h1, h2)`.
+  (def- sz-fp-le? ((l1 i64) (a1 i64) (b1 i64) (l2 i64) (a2 i64) (b2 i64)) -> bool
+    (cond
+      ((< l1 l2) t)
+      ((> l1 l2) nil)
+      ((< a1 a2) t)
+      ((> a1 a2) nil)
+      (t (<= b1 b2))))
+
+  ;; Exact equality on 3-tuple fingerprint `(klen, h1, h2)`.
+  (def- sz-fp-eq? ((l1 i64) (a1 i64) (b1 i64) (l2 i64) (a2 i64) (b2 i64)) -> bool
+    (and (= l1 l2) (= a1 a2) (= b1 b2)))
+
+  ;; Write one 5-slot record `(klen, h1, h2, kstart, aux)` at `recs[off .. off+4]`.
+  (def- put-rec5 ((recs !i64-vec) (off i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> !i64-vec
+    (let* (((r0 !i64-vec) (put-i64 recs off v0))
+           ((r1 !i64-vec) (put-i64 r0 (+ off 1) v1))
+           ((r2 !i64-vec) (put-i64 r1 (+ off 2) v2))
+           ((r3 !i64-vec) (put-i64 r2 (+ off 3) v3)))
+      (put-i64 r3 (+ off 4) v4)))
+
+  ;; Copy one 5-slot record from `recs[soff..soff+4]` to `recs[doff..doff+4]`.
+  (def- copy-rec5 ((recs !i64-vec) (doff i64) (soff i64)) -> !i64-vec
+    (let ((v0 (get-i64 recs soff))
+          (v1 (get-i64 recs (+ soff 1)))
+          (v2 (get-i64 recs (+ soff 2)))
+          (v3 (get-i64 recs (+ soff 3)))
+          (v4 (get-i64 recs (+ soff 4))))
+      (put-rec5 recs doff v0 v1 v2 v3 v4)))
+
+  ;; Tail-recursive `i64` span copy inside `recs` from `soff` to `doff` for `rem` elements.
+  (def- sz-copy-i64-loop ((recs !i64-vec) (doff i64) (soff i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      recs
+      (let ((v (get-i64 recs soff)))
+        (sz-copy-i64-loop (put-i64 recs doff v) (+ doff 1) (+ soff 1) (- rem 1)))))
+
+  ;; Tail-recursive merge of sorted runs `src[i..mid)` and `src[j..right)` into `dst[out..)`.
+  (def- sz-merge-runs ((recs !i64-vec) (src i64) (dst i64) (i i64) (mid i64)
+                       (j i64) (right i64) (out i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) recs)
+      ((>= i mid)
+       (if (>= j right) recs
+         (sz-merge-runs (copy-rec5 recs (+ dst (* out 5)) (+ src (* j 5)))
+                        src dst i mid (+ j 1) right (+ out 1) (- rem 1))))
+      ((>= j right)
+       (sz-merge-runs (copy-rec5 recs (+ dst (* out 5)) (+ src (* i 5)))
+                      src dst (+ i 1) mid j right (+ out 1) (- rem 1)))
+      (t
+       (let ((io (+ src (* i 5))) (jo (+ src (* j 5))))
+         (if (sz-fp-le? (get-i64 recs io) (get-i64 recs (+ io 1)) (get-i64 recs (+ io 2))
+                        (get-i64 recs jo) (get-i64 recs (+ jo 1)) (get-i64 recs (+ jo 2)))
+           (sz-merge-runs (copy-rec5 recs (+ dst (* out 5)) io)
+                          src dst (+ i 1) mid j right (+ out 1) (- rem 1))
+           (sz-merge-runs (copy-rec5 recs (+ dst (* out 5)) jo)
+                          src dst i mid (+ j 1) right (+ out 1) (- rem 1)))))))
+
+  ;; Tail-recursive single width pass merging adjacent pairs `[left..mid)` and `[mid..right)`.
+  (def- sz-merge-pass ((recs !i64-vec) (src i64) (dst i64) (k i64) (width i64)
+                       (left i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) recs)
+      ((>= left k) recs)
+      ((<= width 0) recs)
+      (t
+       (let* ((m0 (+ left width))
+              (mid (if (< m0 k) m0 k))
+              (r0 (+ left (* width 2)))
+              (right (if (< r0 k) r0 k))
+              ((r1 !i64-vec) (sz-merge-runs recs src dst left mid mid right left (- right left))))
+         (sz-merge-pass r1 src dst k width right (- rem 1))))))
+
+  ;; Tail-recursive width-doubling bottom-up merge sort loop (`recs` has 2 header slots + 2 ping-pong halves of `5 * k` slots).
+  (def- sz-sort-loop ((recs !i64-vec) (src i64) (dst i64) (k i64) (width i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= k 0) recs)
+      ((<= rem 0) (if (= src 2) recs (sz-copy-i64-loop recs 2 src (* k 5))))
+      ((>= width k) (if (= src 2) recs (sz-copy-i64-loop recs 2 src (* k 5))))
+      (t
+       (let (((r1 !i64-vec) (sz-merge-pass recs src dst k width 0 k)))
+         (sz-sort-loop r1 dst src k (* width 2) (- rem 1))))))
+
+  ;; Sort `k` 5-slot records in `recs[2..2+5*k)` using ping-pong scratch `recs[2+5*k..2+10*k)` (preserves `recs[0..1]`).
+  (def- sz-sort-recs ((recs !i64-vec) (k i64)) -> !i64-vec
+    (if (or (<= k 1) (< (i64-vec-len recs) (+ 2 (* k 10))))
+      recs
+      (sz-sort-loop recs 2 (+ 2 (* k 5)) k 1 60)))
+
+  ;; 4c. 100% Iterative Map-Key Collection, Exact Worklist Equality & Global-Budget Duplicate Scan
+
+  ;; Tail-recursive collector hashing all `k` map keys in `buf[pos..end)` into `recs[2..2+5*k)` while debiting `bud`.
+  ;; When `skip-last-val = nil` (top-level dedup with `end = pe`), stops after key `k-1` without walking value `k-1`,
+  ;; storing key item count `icnt` in slot `+4`; when `skip-last-val = t` (nested map eq), stores value end `ve` in slot `+4`.
+  (def- sz-collect-map-keys-loop ((buf u8-vec) (pos i64) (end i64) (k i64) (idx i64) (max-depth i64)
+                                  (skip-last-val bool) (bud i64) (hstk !i64-vec) (recs !i64-vec)
+                                  (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= idx k)
+       (if (if skip-last-val (<= pos end) (= pos end))
+         (put-i64 (put-i64 recs 0 0) 1 bud)
+         (put-i64 (put-i64 recs 0 -1) 1 bud)))
+      ((<= bud 0) (put-i64 (put-i64 recs 0 -2) 1 0))
+      ((<= rem 0) (put-i64 (put-i64 recs 0 -1) 1 bud))
+      (t
+       (let* (((hs1 !i64-vec) (cbor-sz-hash-item buf pos end max-depth bud hstk))
+              (ke (get-i64 hs1 0))
+              (h1 (get-i64 hs1 1))
+              (h2 (get-i64 hs1 2))
+              (icnt (get-i64 hs1 4))
+              (bud1 (get-i64 hs1 5)))
+         (cond
+           ((= ke -2) (put-i64 (put-i64 recs 0 -2) 1 0))
+           ((or (<= ke pos) (> ke end)) (put-i64 (put-i64 recs 0 -1) 1 bud1))
+           ((and (not skip-last-val) (= (+ idx 1) k))
+            (if (not (= ke end))
+              (put-i64 (put-i64 recs 0 -1) 1 bud1)
+              (let (((r1 !i64-vec) (put-rec5 recs (+ 2 (* idx 5)) (- ke pos) h1 h2 pos icnt)))
+                (put-i64 (put-i64 r1 0 0) 1 bud1))))
+           (t
+            (let* (((hs2 !i64-vec) (cbor-skip-canon-bud buf ke end bud1 hs1))
+                   (ve (get-i64 hs2 0))
+                   (bud2 (get-i64 hs2 1)))
+              (cond
+                ((= ve -2) (put-i64 (put-i64 recs 0 -2) 1 0))
+                ((or (<= ve ke) (> ve end)) (put-i64 (put-i64 recs 0 -1) 1 bud2))
+                (t
+                 (let* ((aux (if skip-last-val ve icnt))
+                        ((r1 !i64-vec) (put-rec5 recs (+ 2 (* idx 5)) (- ke pos) h1 h2 pos aux)))
+                   (sz-collect-map-keys-loop buf ve end k (+ idx 1) max-depth skip-last-val
+                                             bud2 hs2 r1 (- rem 1))))))))))))
+
+  ;; Allocate `2 + 10 * k`-slot ping-pong buffer and hash all `k` keys of `buf[mbs..end)` into `recs[2..2+5*k)`.
+  ;; Writes `(status, rem-bud)` into `recs[0..1]`; fails closed `-2` if `bud <= 0` or `rlen > 4,194,304` (Wasm32 safe).
+  (def- sz-collect-map-keys ((buf u8-vec) (mbs i64) (end i64) (k i64) (max-depth i64)
+                             (skip-last-val bool) (bud i64)) -> !i64-vec
+    (cond
+      ((<= bud 0) (put-i64 (i64-vec-make 2 -2) 1 0))
+      ((or (<= k 0) (< max-depth 0) (> max-depth 128) (< mbs 0) (> end (u8-vec-len buf)) (>= mbs end))
+       (put-i64 (i64-vec-make 2 -1) 1 bud))
+      (t
+       (let ((hlen (+ 6 (* (+ max-depth 2) 6)))
+             (rlen (+ 2 (* k 10))))
+         (if (and (>= hlen 18) (<= hlen 810) (>= rlen 12) (<= rlen 4194304))
+           (sz-collect-map-keys-loop buf mbs end k 0 max-depth skip-last-val bud
+                                     (i64-vec-make hlen 0) (i64-vec-make rlen 0) k)
+           (put-i64 (i64-vec-make 2 -2) 1 0))))))
+
+  ;; Write one 5-slot iterative equality frame `(kind, a, b, c, d)` into `eq-stk` at index `sp`.
+  ;; Frame kinds: `0`=STREAM `(p1, p2, need, 0)`, `2`=ACTIVE_GUARD, `3`=TRY_FIRST `(k1s, k2s, 2, 0)`, `4`=DORMANT_ALT `(k1s, k2s, 2, 0)`.
+  (def- eq-put-frame ((eq-stk !i64-vec) (sp i64) (kind i64) (a i64) (b i64) (c i64) (d i64)) -> !i64-vec
+    (let* ((base (+ 4 (* sp 5)))
+           ((s0 !i64-vec) (put-i64 eq-stk base kind))
+           ((s1 !i64-vec) (put-i64 s0 (+ base 1) a))
+           ((s2 !i64-vec) (put-i64 s1 (+ base 2) b))
+           ((s3 !i64-vec) (put-i64 s2 (+ base 3) c)))
+      (put-i64 s3 (+ base 4) d)))
+
+  ;; Write `(status, sp, budget)` into `eq-stk[0..2]` (`status`: 0=ok, 2=fail, -2=budget/cap).
+  (def- eq-put-res3 ((eq-stk !i64-vec) (st i64) (sp i64) (budget i64)) -> !i64-vec
+    (put-i64 (put-i64 (put-i64 eq-stk 0 st) 1 sp) 2 budget))
+
+  ;; Write `(status, sp, budget, extra)` into `eq-stk[0..3]`.
+  (def- eq-put-res4 ((eq-stk !i64-vec) (st i64) (sp i64) (budget i64) (extra i64)) -> !i64-vec
+    (put-i64 (eq-put-res3 eq-stk st sp budget) 3 extra))
+
+  ;; Tail-recursive finder for the end index of an equal-fingerprint `(klen, h1, h2)` run starting at `i` in `recs[2..]`.
+  (def- sz-find-run-end ((recs i64-vec) (k i64) (i i64) (j i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) j)
+      ((>= j k) j)
+      (t
+       (let ((io (+ 2 (* i 5))) (jo (+ 2 (* j 5))))
+         (if (sz-fp-eq? (get-i64 recs io) (get-i64 recs (+ io 1)) (get-i64 recs (+ io 2))
+                        (get-i64 recs jo) (get-i64 recs (+ jo 1)) (get-i64 recs (+ jo 2)))
+           (sz-find-run-end recs k i (+ j 1) (- rem 1))
+           j)))))
+
+  ;; Push `DORMANT_ALT` frames for exact matching-run candidates `j in [lo..j]` of `r2` against `(k1s, v1e)`.
+  ;; Debits `bud` per candidate; never calls `cbor-skip-canon-item`; writes `(status, sp, bud, matched)` in `eq-stk[0..3]`.
+  (def- sz-push-coll-cands ((r2 i64-vec) (k1s i64) (v1e i64) (lo i64) (j i64)
+                            (sp i64) (cap i64) (bud i64) (matched i64)
+                            (eq-stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((< j lo) (eq-put-res4 eq-stk 0 sp bud matched))
+      ((<= bud 0) (eq-put-res4 eq-stk -2 sp 0 matched))
+      ((<= rem 0) (eq-put-res4 eq-stk -2 sp 0 matched))
+      (t
+       (let* ((jo (+ 2 (* j 5)))
+              (k2s (get-i64 r2 (+ jo 3)))
+              (v2e (get-i64 r2 (+ jo 4))))
+         (cond
+           ((not (= (- v2e k2s) (- v1e k1s)))
+            (sz-push-coll-cands r2 k1s v1e lo (- j 1) sp cap (- bud 1) matched eq-stk (- rem 1)))
+           ((>= sp cap) (eq-put-res4 eq-stk -2 sp 0 matched))
+           (t
+            (sz-push-coll-cands r2 k1s v1e lo (- j 1) (+ sp 1) cap (- bud 1) (+ matched 1)
+                                (eq-put-frame eq-stk sp 4 k1s k2s 2 0) (- rem 1))))))))
+
+  ;; Push run-local `[lo..hi)` candidate blocks for rare `r >= 2` 120-bit collision runs inside nested maps.
+  ;; Each `u in [lo..hi)` gets `matched-1` `DORMANT_ALT` (kind=4) frames topped by 1 `TRY_FIRST` (kind=3) frame.
+  (def- sz-push-coll-loop ((r1 i64-vec) (r2 i64-vec) (lo i64) (u i64) (hi i64)
+                           (sp i64) (cap i64) (bud i64) (eq-stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= u hi) (eq-put-res4 eq-stk 0 sp bud hi))
+      ((<= hi lo) (eq-put-res4 eq-stk -2 sp 0 hi))
+      ((<= bud 0) (eq-put-res4 eq-stk -2 sp 0 hi))
+      ((<= rem 0) (eq-put-res4 eq-stk -2 sp 0 hi))
+      (t
+       (let* ((uo (+ 2 (* u 5)))
+              (k1s (get-i64 r1 (+ uo 3)))
+              (v1e (get-i64 r1 (+ uo 4)))
+              ((s1 !i64-vec) (sz-push-coll-cands r2 k1s v1e lo (- hi 1) sp cap bud 0 eq-stk (- hi lo)))
+              (st (get-i64 s1 0))
+              (nsp (get-i64 s1 1))
+              (nbud (get-i64 s1 2))
+              (matched (get-i64 s1 3)))
+         (cond
+           ((< st 0) (eq-put-res4 s1 -2 nsp 0 hi))
+           ((<= matched 0) (eq-put-res4 s1 2 nsp nbud hi))
+           (t
+            (let (((s2 !i64-vec) (put-i64 s1 (+ 4 (* (- nsp 1) 5)) 3)))
+              (sz-push-coll-loop r1 r2 lo (+ u 1) hi nsp cap nbud s2 (- rem 1)))))))))
+
+  ;; One matching step for sorted `m`-entry nested maps `r1` and `r2` at index `i` (uses pre-recorded `vend` in slot `+4`).
+  ;; Writes `(status, next-sp, rem-bud, next-i)` into `eq-stk[0..3]` (`status`: 0=continue, 2=fail, -2=budget/cap).
+  (def- sz-map-match-step ((buf u8-vec) (r1 i64-vec) (r2 i64-vec) (m i64) (i i64)
+                           (sp i64) (cap i64) (budget i64) (eq-stk !i64-vec)) -> !i64-vec
+    (if (<= budget 0)
+      (eq-put-res4 eq-stk -2 sp 0 i)
+      (let* ((io (+ 2 (* i 5)))
+             (l1 (get-i64 r1 io))
+             (a1 (get-i64 r1 (+ io 1)))
+             (b1 (get-i64 r1 (+ io 2)))
+             (l2 (get-i64 r2 io))
+             (a2 (get-i64 r2 (+ io 1)))
+             (b2 (get-i64 r2 (+ io 2))))
+        (if (not (sz-fp-eq? l1 a1 b1 l2 a2 b2))
+          (eq-put-res4 eq-stk 2 sp (- budget 1) i)
+          (let ((run-end (sz-find-run-end r1 m i (+ i 1) (if (> m i) (- m i) 0)))
+                (run-end2 (sz-find-run-end r2 m i (+ i 1) (if (> m i) (- m i) 0))))
+            (cond
+              ((not (= run-end run-end2)) (eq-put-res4 eq-stk 2 sp (- budget 1) i))
+              ((= run-end (+ i 1))
+               (let* ((k1s (get-i64 r1 (+ io 3))) (k1e (+ k1s l1)) (v1e (get-i64 r1 (+ io 4)))
+                      (k2s (get-i64 r2 (+ io 3))) (k2e (+ k2s l2)) (v2e (get-i64 r2 (+ io 4))))
+                 (if (or (<= v1e k1e) (<= v2e k2e) (not (= (- v1e k1e) (- v2e k2e))))
+                   (eq-put-res4 eq-stk 2 sp (- budget 1) i)
+                   (let* ((kcls (cbor-sz-classify buf k1s k1e k2s k2e))
+                          (vcls (cbor-sz-classify buf k1e v1e k2e v2e))
+                          (kc (if (<= kcls 1) (sz-leaf-cost buf k1s k1e k2s k2e) 1))
+                          (vc (if (<= vcls 1) (sz-leaf-cost buf k1e v1e k2e v2e) 1))
+                          (cost (+ kc vc)))
+                     (cond
+                       ((< budget cost) (eq-put-res4 eq-stk -2 sp 0 i))
+                       ((or (= kcls 0) (= vcls 0)) (eq-put-res4 eq-stk 2 sp (- budget cost) i))
+                       ((> (+ sp (+ (if (> kcls 1) 1 0) (if (> vcls 1) 1 0))) cap)
+                        (eq-put-res4 eq-stk -2 sp 0 i))
+                       (t
+                        (let* (((s0 !i64-vec)
+                                (if (> kcls 1) (eq-put-frame eq-stk sp 0 k1s k2s 1 0) eq-stk))
+                               (sp1 (if (> kcls 1) (+ sp 1) sp))
+                               ((s1 !i64-vec)
+                                (if (> vcls 1) (eq-put-frame s0 sp1 0 k1e k2e 1 0) s0))
+                               (sp2 (if (> vcls 1) (+ sp1 1) sp1)))
+                          (eq-put-res4 s1 0 sp2 (- budget cost) (+ i 1)))))))))
+              ((<= run-end i) (eq-put-res4 eq-stk -2 sp 0 i))
+              (t (sz-push-coll-loop r1 r2 i i run-end sp cap budget eq-stk (- run-end i)))))))))
+
+  ;; Match sorted `m`-entry nested maps `r1` and `r2`, skipping already-equal leaves and pushing differing containers.
+  (def- sz-map-match-loop ((buf u8-vec) (r1 i64-vec) (r2 i64-vec) (m i64) (i i64)
+                           (sp i64) (cap i64) (budget i64) (eq-stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i m) (eq-put-res3 eq-stk 0 sp budget))
+      ((<= budget 0) (eq-put-res3 eq-stk -2 sp 0))
+      ((<= rem 0) (eq-put-res3 eq-stk -2 sp 0))
+      (t
+       (let* (((s1 !i64-vec) (sz-map-match-step buf r1 r2 m i sp cap budget eq-stk))
+              (st (get-i64 s1 0))
+              (nsp (get-i64 s1 1))
+              (nbud (get-i64 s1 2))
+              (ni (get-i64 s1 3)))
+         (if (not (= st 0))
+           (eq-put-res3 s1 st nsp nbud)
+           (sz-map-match-loop buf r1 r2 m ni nsp cap nbud s1 (- rem 1)))))))
+
+  ;; Expand one matched nested map pair starting at `(m1s, m2s)` of count `m` inside `buf[..e1)` / `buf[..e2)` iteratively.
+  ;; Preserves continuation `STREAM (m1e, m2e, need - 1)` at `sp - 1` when `need > 1`, or replaces `sp - 1` when `need == 1`.
+  (def- sz-eq-map-expand ((buf u8-vec) (m1s i64) (e1 i64) (m2s i64) (e2 i64) (m i64) (need i64)
+                          (max-depth i64) (sp i64) (cap i64) (budget i64)
+                          (eq-stk !i64-vec)) -> !i64-vec
+    (cond
+      ((<= m 0) (eq-put-res3 eq-stk 2 (- sp 1) budget))
+      ((<= budget m) (eq-put-res3 eq-stk -2 sp 0))
+      (t
+       (let* (((c1 !i64-vec) (sz-collect-map-keys buf m1s e1 m max-depth t budget))
+              (st1 (get-i64 c1 0))
+              (bud1 (get-i64 c1 1))
+              (m1e (get-i64 c1 (+ 2 (+ (* (- m 1) 5) 4)))))
+         (cond
+           ((= st1 -2) (eq-put-res3 eq-stk -2 sp 0))
+           ((or (not (= st1 0)) (<= m1e m1s) (> m1e e1)) (eq-put-res3 eq-stk 2 (- sp 1) bud1))
+           (t
+            (let* (((c2 !i64-vec) (sz-collect-map-keys buf m2s e2 m max-depth t bud1))
+                   (st2 (get-i64 c2 0))
+                   (bud2 (get-i64 c2 1))
+                   (m2e (get-i64 c2 (+ 2 (+ (* (- m 1) 5) 4)))))
+              (cond
+                ((= st2 -2) (eq-put-res3 eq-stk -2 sp 0))
+                ((or (not (= st2 0)) (<= m2e m2s) (> m2e e2) (not (= (- m1e m1s) (- m2e m2s))))
+                 (eq-put-res3 eq-stk 2 (- sp 1) bud2))
+                (t
+                 (let* ((r1 (sz-sort-recs c1 m))
+                        (r2 (sz-sort-recs c2 m))
+                        ((s0 !i64-vec)
+                         (if (> need 1)
+                           (eq-put-frame eq-stk (- sp 1) 0 m1e m2e (- need 1) 0)
+                           eq-stk))
+                        (bsp (if (> need 1) sp (- sp 1))))
+                   (sz-map-match-loop buf r1 r2 m 0 bsp cap bud2 s0 m)))))))))))
+
+  ;; One O(1) fail-unwind step of `sz-eq-loop`: pops non-guard frames or activates the next `DORMANT_ALT` below `ACTIVE_GUARD`.
+  ;; Performs zero `cbor-skip-canon-item` rescans; every step debits `budget` by 1.
+  (def- sz-eq-step-fail ((sp i64) (budget i64) (eq-stk !i64-vec)) -> !i64-vec
+    (let* ((base (+ 4 (* (- sp 1) 5)))
+           (kind (get-i64 eq-stk base)))
+      (if (and (= kind 2) (>= sp 2))
+        (let* ((pbase (+ 4 (* (- sp 2) 5)))
+               (pkind (get-i64 eq-stk pbase)))
+          (if (= pkind 4)
+            (let* ((k1s (get-i64 eq-stk (+ pbase 1)))
+                   (k2s (get-i64 eq-stk (+ pbase 2)))
+                   (ncnt (get-i64 eq-stk (+ pbase 3)))
+                   ((s0 !i64-vec) (eq-put-frame eq-stk (- sp 2) 2 0 0 0 0))
+                   ((s1 !i64-vec) (eq-put-frame s0 (- sp 1) 0 k1s k2s ncnt 0)))
+              (eq-put-res3 s1 0 sp (- budget 1)))
+            (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1))))
+        (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))))
+
+  ;; Advance top `STREAM` frame to `(np1, np2, nneed)` (popping if `nneed <= 0`), writing `(0, sp', nbud)` in `eq-stk[0..2]`.
+  (def- eq-adv-stream ((eq-stk !i64-vec) (sp i64) (np1 i64) (np2 i64) (nneed i64) (nbud i64)) -> !i64-vec
+    (if (<= nneed 0)
+      (eq-put-res3 eq-stk 0 (- sp 1) nbud)
+      (eq-put-res3 (eq-put-frame eq-stk (- sp 1) 0 np1 np2 nneed 0) 0 sp nbud)))
+
+  ;; One OK-mode lockstep pre-order step of `sz-eq-loop` on top frame `(kind, p1, p2, need, _)`.
+  ;; Arrays and tags advance in O(1) with zero stack growth and zero rescanning; only maps expand via `sz-eq-map-expand`.
+  (def- sz-eq-step-ok ((buf u8-vec) (e1 i64) (e2 i64) (max-depth i64) (sp i64) (cap i64)
+                       (budget i64) (eq-stk !i64-vec)) -> !i64-vec
+    (let* ((base (+ 4 (* (- sp 1) 5)))
+           (kind (get-i64 eq-stk base))
+           (p1 (get-i64 eq-stk (+ base 1)))
+           (p2 (get-i64 eq-stk (+ base 2)))
+           (need (get-i64 eq-stk (+ base 3))))
+      (cond
+        ((or (= kind 2) (= kind 4)) (eq-put-res3 eq-stk 0 (- sp 1) (- budget 1)))
+        ((= kind 3)
+         (if (>= sp cap)
+           (eq-put-res3 eq-stk -2 sp 0)
+           (let* (((s0 !i64-vec) (eq-put-frame eq-stk (- sp 1) 2 0 0 0 0))
+                  ((s1 !i64-vec) (eq-put-frame s0 sp 0 p1 p2 need 0)))
+             (eq-put-res3 s1 0 (+ sp 1) (- budget 1)))))
+        ((<= need 0) (eq-put-res3 eq-stk 0 (- sp 1) (- budget 1)))
+        ((or (< p1 0) (>= p1 e1) (< p2 0) (>= p2 e2)) (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))
+        (t
+         (let* ((ib1 (get-u8 buf p1)) (ib2 (get-u8 buf p2))
+                (mt1 (/ ib1 32)) (mt2 (/ ib2 32))
+                (ai1 (mod ib1 32)) (ai2 (mod ib2 32))
+                (hsz (cbor-canon-head-width ai1)))
+           (cond
+             ((not (= mt1 mt2)) (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))
+             ((= mt1 7)
+              (cond
+                ((or (<= hsz 0) (> hsz (- e1 p1)) (> hsz (- e2 p2)))
+                 (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))
+                ((and (= ib1 ib2) (cbor-bytes-eq? buf p1 p2 hsz))
+                 (eq-adv-stream eq-stk sp (+ p1 hsz) (+ p2 hsz) (- need 1) (- budget 1)))
+                ((and (= ai1 25) (= ai2 25)
+                      (> (cbor-head-sz-flag 7 25 (read-be16 buf (+ p1 1))) 0)
+                      (> (cbor-head-sz-flag 7 25 (read-be16 buf (+ p2 1))) 0))
+                 (eq-adv-stream eq-stk sp (+ p1 3) (+ p2 3) (- need 1) (- budget 1)))
+                (t (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))))
+             ((or (not (= ib1 ib2)) (<= hsz 0) (> hsz (- e1 p1)) (> hsz (- e2 p2))
+                  (not (cbor-bytes-eq? buf p1 p2 hsz)))
+              (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))
+             (t
+              (let ((np1 (+ p1 hsz)) (np2 (+ p2 hsz))
+                    (hi (if (= ai1 27) (read-be32 buf (+ p1 1)) 0))
+                    (lo (cbor-canon-lo buf p1 ai1)))
+                (cond
+                  ((or (= mt1 0) (= mt1 1))
+                   (eq-adv-stream eq-stk sp np1 np2 (- need 1) (- budget 1)))
+                  ((or (= mt1 2) (= mt1 3))
+                   (if (or (> hi 0) (< lo 0) (> lo (- e1 np1)) (> lo (- e2 np2)))
+                     (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1))
+                     (let ((cost (if (> lo 9) lo 1)))
+                       (cond
+                         ((< budget cost) (eq-put-res3 eq-stk -2 (- sp 1) 0))
+                         ((cbor-bytes-eq? buf np1 np2 lo)
+                          (eq-adv-stream eq-stk sp (+ np1 lo) (+ np2 lo) (- need 1) (- budget cost)))
+                         (t (eq-put-res3 eq-stk 1 (- sp 1) (- budget cost)))))))
+                  ((= mt1 6) (eq-adv-stream eq-stk sp np1 np2 need (- budget 1)))
+                  ((= mt1 4)
+                   (if (or (> hi 0) (< lo 0) (> lo (- e1 np1)) (> lo (- e2 np2)))
+                     (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1))
+                     (eq-adv-stream eq-stk sp np1 np2 (+ (- need 1) lo) (- budget 1))))
+                  ((= mt1 5)
+                   (cond
+                     ((or (> hi 0) (< lo 0) (> lo (/ (- e1 np1) 2)) (> lo (/ (- e2 np2) 2)))
+                      (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1)))
+                     ((= lo 0) (eq-adv-stream eq-stk sp np1 np2 (- need 1) (- budget 1)))
+                     (t
+                      (let* (((sm !i64-vec) (sz-eq-map-expand buf np1 e1 np2 e2 lo need
+                                                             max-depth sp cap (- budget 1) eq-stk))
+                             (st (get-i64 sm 0))
+                             (nsp (get-i64 sm 1))
+                             (nbud (get-i64 sm 2)))
+                        (cond
+                          ((< st 0) (eq-put-res3 sm -2 nsp 0))
+                          ((= st 2) (eq-put-res3 sm 1 (- sp 1) nbud))
+                          (t (eq-put-res3 sm 0 nsp nbud)))))))
+                  (t (eq-put-res3 eq-stk 1 (- sp 1) (- budget 1))))))))))))
+
+  ;; 100% tail-recursive iterative structural equality machine (`mode`: 0=OK, 1=FAIL); stores `(res, 0, rem-bud)` in `eq-stk[0..2]`.
+  (def- sz-eq-loop ((buf u8-vec) (e1 i64) (e2 i64) (max-depth i64) (cap i64) (sp i64) (mode i64)
+                    (budget i64) (eq-stk !i64-vec)) -> !i64-vec
+    (requires (>= budget 0))
+    (decreases budget)
+    (cond
+      ((<= budget 0) (eq-put-res3 eq-stk -2 sp 0))
+      ((<= sp 0) (eq-put-res3 eq-stk (if (= mode 0) 1 0) 0 budget))
+      (t
+       (let* (((s1 !i64-vec)
+               (if (= mode 0)
+                 (sz-eq-step-ok buf e1 e2 max-depth sp cap budget eq-stk)
+                 (sz-eq-step-fail sp budget eq-stk)))
+              (nmode (get-i64 s1 0))
+              (nsp (get-i64 s1 1))
+              (nbud (get-i64 s1 2)))
+         (if (< nmode 0)
+           (eq-put-res3 s1 -2 nsp 0)
+           (let ((nb (if (< nbud (- budget 1)) nbud (- budget 1))))
+             (if (< nb 0)
+               (eq-put-res3 s1 -2 nsp 0)
+               (sz-eq-loop buf e1 e2 max-depth cap nsp nmode nb s1))))))))
+
+  ;; Exact iterative structural equality returning `-1` (equal), `-2` (budget/cap exceeded), or `>= 0` (not equal, remaining budget).
+  ;; Sizes worklist `cap` strictly from structural CBOR item count `icnt` (NEVER raw byte length) with hard Wasm32 ceiling `cap <= 131072`,
+  ;; debiting `elen` from the shared global budget BEFORE allocating `eq-stk` so cumulative allocation stays strictly O(n).
+  (def- cbor-items-sz-eq-bud ((buf u8-vec) (p1 i64) (e1 i64) (p2 i64) (e2 i64)
+                              (icnt i64) (max-depth i64) (budget i64)) -> i64
+    (cond
+      ((<= budget 0) -2)
+      ((or (< max-depth 0) (< e1 p1)) (- budget 1))
+      (t
+       (let ((cls (cbor-sz-classify buf p1 e1 p2 e2)))
+         (cond
+           ((= cls 0)
+            (let ((cost (sz-leaf-cost buf p1 e1 p2 e2)))
+              (if (< budget cost) -2 (- budget cost))))
+           ((= cls 1)
+            (let ((cost (sz-leaf-cost buf p1 e1 p2 e2)))
+              (if (< budget cost) -2 -1)))
+           ((<= icnt 0) -2)
+           (t
+            (let* ((raw-cap (+ (* icnt 2) 8))
+                   (cap (if (> raw-cap 131072) 131072 raw-cap))
+                   (elen (+ 4 (* cap 5)))
+                   (bud1 (- budget elen)))
+              (if (and (>= cap 8) (<= cap 131072) (>= elen 4) (<= elen 655364) (> bud1 0))
+                (let* (((s0 !i64-vec) (eq-put-frame (i64-vec-make elen 0) 0 0 p1 p2 1 0))
+                       ((s1 !i64-vec) (sz-eq-loop buf e1 e2 max-depth cap 1 0 bud1 s0))
+                       (res (get-i64 s1 0))
+                       (rbud (get-i64 s1 2)))
+                  (cond
+                    ((= res 1) -1)
+                    ((< res 0) -2)
+                    ((< rbud 0) -2)
+                    (t rbud)))
+                -2))))))))
+
+  ;; Exact iterative structural equality of canonical CBOR items `buf[p1..e1)` vs `buf[p2..e2)` modulo `+0.0 == -0.0`.
+  ;; Returns `1` (equal), `0` (not equal), or `-2` (budget/capacity exceeded).
+  (def- cbor-items-sz-eq-iter? ((buf u8-vec) (p1 i64) (e1 i64) (p2 i64) (e2 i64)
+                                (icnt i64) (max-depth i64) (budget i64)) -> i64
+    (if (<= budget 0)
+      -2
+      (let ((r (cbor-items-sz-eq-bud buf p1 e1 p2 e2 icnt max-depth budget)))
+        (cond
+          ((= r -1) 1)
+          ((< r 0) -2)
+          (t 0)))))
+
+  ;; Boolean wrapper for exact structural equality of canonical CBOR items modulo `+0.0 == -0.0`.
+  (def- cbor-items-sz-eq? ((buf u8-vec) (p1 i64) (e1 i64) (p2 i64) (e2 i64) (max-depth i64)) -> bool
+    (cond
+      ((< max-depth 0) nil)
+      ((< e1 p1) nil)
+      (t
+       (let ((icnt (cbor-count-items buf p1 e1)))
+         (if (<= icnt 0)
+           nil
+           (= (cbor-items-sz-eq-iter? buf p1 e1 p2 e2 icnt max-depth (+ (* (- e1 p1) 16) 128)) 1))))))
+
+  ;; Pairwise exact verification inside one equal-fingerprint run `[i..run-end)`; returns remaining budget, `-8` dup, or `-2`.
+  (def- sz-check-run-pairs ((buf u8-vec) (recs i64-vec) (i i64) (j i64) (run-end i64)
+                            (max-depth i64) (budget i64)) -> i64
+    (requires (>= budget 0))
+    (decreases budget)
+    (cond
+      ((<= budget 0) -2)
+      ((>= (+ i 1) run-end) budget)
+      ((>= j run-end) (sz-check-run-pairs buf recs (+ i 1) (+ i 2) run-end max-depth (- budget 1)))
+      (t
+       (let* ((io (+ 2 (* i 5))) (jo (+ 2 (* j 5)))
+              (klen (get-i64 recs io))
+              (ks1 (get-i64 recs (+ io 3)))
+              (ks2 (get-i64 recs (+ jo 3)))
+              (icnt (get-i64 recs (+ io 4)))
+              (eqr (cbor-items-sz-eq-bud buf ks1 (+ ks1 klen) ks2 (+ ks2 klen) icnt max-depth budget)))
+         (cond
+           ((= eqr -1) -8)
+           ((< eqr 0) -2)
+           (t
+            (let ((nb (if (< eqr (- budget 1)) eqr (- budget 1))))
+              (if (<= nb 0)
+                -2
+                (sz-check-run-pairs buf recs i (+ j 1) run-end max-depth nb)))))))))
+
+  ;; Tail-recursive linear scan of sorted `k` key fingerprints; returns remaining global budget `>= 0`, `-8` dup, or `-2`.
+  (def- sz-scan-sorted-loop ((buf u8-vec) (recs i64-vec) (k i64) (i i64) (max-depth i64)
+                             (budget i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= (+ i 1) k) budget)
+      ((<= rem 0) -2)
+      ((<= budget 0) -2)
+      (t
+       (let ((io (+ 2 (* i 5))) (no (+ 2 (* (+ i 1) 5))))
+         (if (not (sz-fp-eq? (get-i64 recs io) (get-i64 recs (+ io 1)) (get-i64 recs (+ io 2))
+                             (get-i64 recs no) (get-i64 recs (+ no 1)) (get-i64 recs (+ no 2))))
+           (sz-scan-sorted-loop buf recs k (+ i 1) max-depth budget (- rem 1))
+           (let* ((run-end (sz-find-run-end recs k i (+ i 1) (- k i)))
+                  (rb (sz-check-run-pairs buf recs i (+ i 1) run-end max-depth budget)))
+             (cond
+               ((< rb 0) rb)
+               ((<= run-end i) -2)
+               (t (sz-scan-sorted-loop buf recs k run-end max-depth rb (- rem 1))))))))))
+
+  ;; Once-per-conflicting-map signed-zero duplicate detector (`O(1)` native call stack, bounded by validator-wide `8 * n + 256` rescan/dedup budget).
+  ;; Stops at `pe` (end of the last key, never walking the last entry's value); returns remaining budget `>= 0`, `-8` dup, or `-2`.
+  (def- cbor-map-check-sz-dups ((buf u8-vec) (mbs i64) (pe i64) (mcnt i64)
+                                (max-depth i64) (bud i64)) -> i64
+    (cond
+      ((<= bud 0) -2)
+      ((or (< mbs 0) (< pe mbs) (> pe (u8-vec-len buf)) (< max-depth 0) (< mcnt 0)) -8)
+      ((or (= mbs pe) (<= mcnt 1)) bud)
+      (t
+       (let* (((collected !i64-vec) (sz-collect-map-keys buf mbs pe mcnt max-depth nil bud))
+              (st0 (get-i64 collected 0))
+              (bud1 (get-i64 collected 1)))
+         (cond
+           ((= st0 -2) -2)
+           ((not (= st0 0)) -8)
+           (t
+            (let ((sorted (sz-sort-recs collected mcnt)))
+              (sz-scan-sorted-loop buf sorted mcnt 0 max-depth bud1 mcnt))))))))
+
+  ;; Pack iterative validator frame word `(cnt, key-zf, sub-zf, kind)`.
+  (def- pack-frame ((cnt i64) (key-zf i64) (sub-zf i64) (kind i64)) -> i64
+    (+ (* cnt 256) (+ (* key-zf 64) (+ (* sub-zf 16) kind))))
+
+  ;; Store `(r0, r1)` into scratch slots `stk[0..1]`.
+  (def- put-res2 ((stk !i64-vec) (r0 i64) (r1 i64)) -> !i64-vec
+    (put-i64 (put-i64 stk 0 r0) 1 r1))
+
+  ;; Store decoded head `(mt, ai, hi, lo, npos)` into scratch slots `stk[0..4]` (zero heap allocs).
+  (def- put-head5 ((stk !i64-vec) (mt i64) (ai i64) (hi i64) (lo i64) (npos i64)) -> !i64-vec
+    (let* (((s0 !i64-vec) (put-i64 stk 0 mt))
+           ((s1 !i64-vec) (put-i64 s0 1 ai))
+           ((s2 !i64-vec) (put-i64 s1 2 hi))
+           ((s3 !i64-vec) (put-i64 s2 3 lo)))
+      (put-i64 s3 4 npos)))
+
+  ;; Zero-alloc CBOR head decoder writing `(mt, ai, hi, lo, next)` into `stk[0..4]` (mirrors `cbor-decode-head`).
+  (def- cbor-decode-head-into ((buf u8-vec) (pos i64) (end i64) (det-mode bool) (stk !i64-vec)) -> !i64-vec
+    (if (or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (>= pos end) (>= pos (u8-vec-len buf)))
+      (put-head5 stk 0 0 0 0 -1)
+      (let* ((ib (u8-vec-ref buf pos))
+             (mt (/ ib 32))
+             (ai (mod ib 32))
+             (rem (- end pos)))
+        (cond
+          ((<= ai 23) (put-head5 stk mt ai 0 ai (+ pos 1)))
+          ((= ai 24)
+           (if (< rem 2) (put-head5 stk mt ai 0 0 -1)
+             (let ((v (get-u8 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-simple-valid? 24 v))) (put-head5 stk mt ai 0 0 -6))
+                 ((and det-mode (not (= mt 7)) (< v 24)) (put-head5 stk mt ai 0 0 -5))
+                 (t (put-head5 stk mt ai 0 v (+ pos 2)))))))
+          ((= ai 25)
+           (if (< rem 3) (put-head5 stk mt ai 0 0 -1)
+             (let ((v (read-be16 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 25 0 v))) (put-head5 stk mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (< v 256)) (put-head5 stk mt ai 0 0 -5))
+                 (t (put-head5 stk mt ai 0 v (+ pos 3)))))))
+          ((= ai 26)
+           (if (< rem 5) (put-head5 stk mt ai 0 0 -1)
+             (let ((v (read-be32 buf (+ pos 1))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 26 0 v))) (put-head5 stk mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (< v 65536)) (put-head5 stk mt ai 0 0 -5))
+                 (t (put-head5 stk mt ai 0 v (+ pos 5)))))))
+          ((= ai 27)
+           (if (< rem 9) (put-head5 stk mt ai 0 0 -1)
+             (let ((hi (read-be32 buf (+ pos 1)))
+                   (lo (read-be32 buf (+ pos 5))))
+               (cond
+                 ((and (= mt 7) det-mode (not (cbor-float-canon? 27 hi lo))) (put-head5 stk mt ai 0 0 -5))
+                 ((and det-mode (not (= mt 7)) (= hi 0)) (put-head5 stk mt ai 0 0 -5))
+                 (t (put-head5 stk mt ai hi lo (+ pos 9)))))))
+          ((<= ai 30) (put-head5 stk mt ai 0 0 -3))
+          (t
+           (if (or det-mode (= mt 0) (= mt 1) (= mt 6))
+             (put-head5 stk mt ai 0 0 -4)
+             (put-head5 stk mt ai 0 0 (+ pos 1))))))))
+
+  ;; Store `(st, next-pos, next-sp, next-items)` into `stk[0..3]` for `cbor-val-loop`.
+  (def- put-step4 ((stk !i64-vec) (st i64) (npos i64) (nsp i64) (nitems i64)) -> !i64-vec
+    (let* (((s0 !i64-vec) (put-i64 stk 0 st))
+           ((s1 !i64-vec) (put-i64 s0 1 npos))
+           ((s2 !i64-vec) (put-i64 s1 2 nsp)))
+      (put-i64 s2 3 nitems)))
+
+  ;; Bounded loop for indefinite-length byte (MT 2) or UTF-8 text (MT 3) chunks until `0xFF` Break.
+  (def- cbor-scan-indef-loop ((buf u8-vec) (pos i64) (end i64) (mt i64) (items i64)
+                              (stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (put-res2 stk -1 items))
+      ((or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf))) (put-res2 stk -1 items))
+      ((= (u8-vec-ref buf pos) 255) (put-res2 stk (+ pos 1) items))
+      ((<= items 0) (put-res2 stk -2 0))
+      (t
+       (let* (((sh !i64-vec) (cbor-decode-head-into buf pos end nil stk))
+              (cmt (get-i64 sh 0))
+              (cai (get-i64 sh 1))
+              (chi (get-i64 sh 2))
+              (clo (get-i64 sh 3))
+              (cnext (get-i64 sh 4)))
+         (cond
+           ((< cnext 0) (put-res2 sh cnext items))
+           ((not (= cmt mt)) (put-res2 sh -9 items))
+           ((= cai 31) (put-res2 sh -4 items))
+           ((or (> chi 0) (< clo 0) (> clo (- end cnext))) (put-res2 sh -1 items))
+           ((and (= mt 3) (not (cbor-utf8-valid? buf cnext (+ cnext clo)))) (put-res2 sh -7 items))
+           (t (cbor-scan-indef-loop buf (+ cnext clo) end mt (- items 1) sh (- rem 1))))))))
+
+  ;; Validate an indefinite-length byte (MT 2) or UTF-8 text (MT 3) chunk sequence; writes `(end-or-err, items)` into `stk[0..1]`.
+  (def- cbor-scan-indef-str ((buf u8-vec) (pos i64) (end i64) (mt i64) (items i64) (stk !i64-vec)) -> !i64-vec
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      (put-res2 stk -1 items)
+      (cbor-scan-indef-loop buf pos end mt items stk (- end pos))))
+
+  ;; Push a 6-slot frame `(kind-rem, -1, -1, 0, body-start, map-total-cnt)` onto affine `!i64-vec` stack at index `sp`.
+  (def- push-frame ((stk !i64-vec) (sp i64) (kind-rem i64) (body-start i64) (mcnt i64)) -> !i64-vec
+    (let* ((base (+ 6 (* sp 6)))
+           ((s0 !i64-vec) (put-i64 stk base kind-rem))
+           ((s1 !i64-vec) (put-i64 s0 (+ base 1) -1))
+           ((s2 !i64-vec) (put-i64 s1 (+ base 2) -1))
+           ((s3 !i64-vec) (put-i64 s2 (+ base 3) 0))
+           ((s4 !i64-vec) (put-i64 s3 (+ base 4) body-start)))
+      (put-i64 s4 (+ base 5) mcnt)))
+
+  ;; Bounded loop completing a finished CBOR item at `pos`, popping finished frames and checking deterministic map key order.
+  (def- cbor-complete-loop ((buf u8-vec) (pos i64) (sp i64) (stk !i64-vec)
+                            (max-depth i64) (det-mode bool) (zf i64)) -> !i64-vec
+    (requires (>= sp 0))
+    (decreases sp)
+    (if (<= sp 0)
+      (put-res2 stk 1 0)
+      (let* ((base (+ 6 (* (- sp 1) 6)))
+             (w (get-i64 stk base))
+             (kind (mod w 16))
+             (sub-zf (mod (/ w 16) 4))
+             (key-zf (mod (/ w 64) 4))
+             (cnt (/ w 256))
+             (nzf (zf-or sub-zf zf)))
+        (cond
+          ((= kind 0)
+           (if (<= cnt 1)
+             (cbor-complete-loop buf pos (- sp 1) stk max-depth det-mode nzf)
+             (put-res2 (put-i64 stk base (pack-frame (- cnt 1) 0 nzf 0)) 0 sp)))
+          ((= kind 2)
+           (let ((ps (get-i64 stk (+ base 1)))
+                 (pe (get-i64 stk (+ base 2)))
+                 (cs (get-i64 stk (+ base 3))))
+             (if (and det-mode (>= ps 0) (not (cbor-bytes-lt? buf ps pe cs pos)))
+               (put-res2 stk -8 sp)
+               (let* ((nkzf (zf-or key-zf zf))
+                      ((s0 !i64-vec) (put-i64 stk base (pack-frame cnt nkzf nzf 3)))
+                      ((s1 !i64-vec) (put-i64 s0 (+ base 1) cs))
+                      ((s2 !i64-vec) (put-i64 s1 (+ base 2) pos)))
+                 (put-res2 s2 0 sp)))))
+          ((= kind 3)
+           (if (<= cnt 1)
+             (let ((ps (get-i64 stk (+ base 1)))
+                   (pe (get-i64 stk (+ base 2)))
+                   (mbs (get-i64 stk (+ base 4)))
+                   (mcnt (get-i64 stk (+ base 5))))
+               (if (and det-mode (= key-zf 3) (> ps mbs))
+                 (let ((chk (cbor-map-check-sz-dups buf mbs pe mcnt max-depth (get-i64 stk 5))))
+                   (if (< chk 0)
+                     (put-res2 stk chk sp)
+                     (cbor-complete-loop buf pos (- sp 1) (put-i64 stk 5 chk) max-depth det-mode nzf)))
+                 (cbor-complete-loop buf pos (- sp 1) stk max-depth det-mode nzf)))
+             (put-res2 (put-i64 stk base (pack-frame (- cnt 1) key-zf nzf 1)) 0 sp)))
+          ((= kind 4) (put-res2 (put-i64 stk base (pack-frame 0 0 nzf 4)) 0 sp))
+          ((= kind 6) (put-res2 (put-i64 stk base (pack-frame 0 0 nzf 7)) 0 sp))
+          ((= kind 7) (put-res2 (put-i64 stk base (pack-frame 0 0 nzf 5)) 0 sp))
+          ((= kind 8) (cbor-complete-loop buf pos (- sp 1) stk max-depth det-mode nzf))
+          (t (put-res2 stk -1 sp))))))
+
+  ;; Complete one finished CBOR item at `pos`; writes `(code, sp')` into `stk[0..1]` (`code`: 1=done, 0=cont, <0=error).
+  (def- cbor-complete-item ((buf u8-vec) (pos i64) (sp i64) (stk !i64-vec)
+                            (max-depth i64) (det-mode bool) (zf i64)) -> !i64-vec
+    (if (< sp 0) (put-res2 stk -1 0) (cbor-complete-loop buf pos sp stk max-depth det-mode zf)))
+
+  ;; Mark the start of a map key when the top frame is awaiting a key (`kind == 1` or `kind == 5`).
+  (def- start-key-if-needed ((stk !i64-vec) (sp i64) (pos i64)) -> !i64-vec
+    (if (<= sp 0)
+      stk
+      (let* ((base (+ 6 (* (- sp 1) 6)))
+             (w (get-i64 stk base))
+             (kind (mod w 16)))
+        (cond
+          ((= kind 1) (put-i64 (put-i64 stk (+ base 3) pos) base (+ w 1)))
+          ((= kind 5) (put-i64 stk base (+ w 1)))
+          (t stk)))))
+
+  ;; Validate one non-Break MT 7 item (simple value or float) at `(ai, hi, lo, next-pos)`; returns `next-pos` or `< 0`.
+  (def- validate-mt7 ((ai i64) (hi i64) (lo i64) (next-pos i64) (det-mode bool)) -> i64
+    (cond
+      ((<= ai 24) (if (cbor-simple-valid? ai lo) next-pos -6))
+      ((<= ai 27) (if (or (not det-mode) (cbor-float-canon? ai hi lo)) next-pos -5))
+      (t -3)))
+
+  ;; Finish a completed item at `npos`, writing `(status, npos, sp', items')` into `stk[0..3]`.
+  (def- finish-item-step ((buf u8-vec) (npos i64) (sp i64) (stk !i64-vec)
+                          (max-depth i64) (items i64) (det-mode bool) (zf i64)) -> !i64-vec
+    (let* (((stk1 !i64-vec) (cbor-complete-item buf npos sp stk max-depth det-mode zf))
+           (code (get-i64 stk1 0))
+           (sp1 (get-i64 stk1 1)))
+      (cond
+        ((< code 0) (put-step4 stk1 code npos sp1 items))
+        ((= code 1) (put-step4 stk1 1 npos 0 items))
+        ((< sp1 0) (put-step4 stk1 -1 npos 0 items))
+        (t (put-step4 stk1 0 npos sp1 items)))))
+
+  ;; Execute one single CBOR validation step at `buf[pos..end)`; writes `(status, npos, nsp, nitems)` into `stk[0..3]`.
+  (def- cbor-val-step ((buf u8-vec) (pos i64) (end i64) (sp i64) (stk !i64-vec)
+                       (max-depth i64) (items i64) (det-mode bool)) -> !i64-vec
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)) (< sp 0))
+      (put-step4 stk -1 pos sp items)
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((= b 255)
+           (if (or det-mode (<= sp 0))
+             (put-step4 stk -4 pos sp items)
+             (let ((kind (mod (get-i64 stk (+ 6 (* (- sp 1) 6))) 16)))
+               (if (or (= kind 4) (= kind 5))
+                 (finish-item-step buf (+ pos 1) (- sp 1) stk max-depth items det-mode 0)
+                 (put-step4 stk -4 pos sp items)))))
+          ((<= items 0) (put-step4 stk -2 pos sp 0))
+          (t
+           (let* (((stk0 !i64-vec) (cbor-decode-head-into buf pos end det-mode (start-key-if-needed stk sp pos)))
+                  (mt (get-i64 stk0 0))
+                  (ai (get-i64 stk0 1))
+                  (hi (get-i64 stk0 2))
+                  (lo (get-i64 stk0 3))
+                  (npos (get-i64 stk0 4))
+                  (items1 (- items 1)))
+             (cond
+               ((< npos 0) (put-step4 stk0 npos pos sp items1))
+               ((or (= mt 0) (= mt 1)) (finish-item-step buf npos sp stk0 max-depth items1 det-mode 0))
+               ((or (= mt 2) (= mt 3))
+                (cond
+                  ((= ai 31)
+                   (let* (((stki !i64-vec) (cbor-scan-indef-str buf npos end mt items1 stk0))
+                          (cend (get-i64 stki 0))
+                          (items2 (get-i64 stki 1)))
+                     (if (< cend 0)
+                       (put-step4 stki cend pos sp items2)
+                       (finish-item-step buf cend sp stki max-depth items2 det-mode 0))))
+                  ((or (> hi 0) (< lo 0) (> lo (- end npos))) (put-step4 stk0 -1 pos sp items1))
+                  ((and (= mt 3) (not (cbor-utf8-valid? buf npos (+ npos lo)))) (put-step4 stk0 -7 pos sp items1))
+                  (t (finish-item-step buf (+ npos lo) sp stk0 max-depth items1 det-mode 0))))
+               ((= mt 4)
+                (cond
+                  ((>= sp max-depth) (put-step4 stk0 -2 pos sp items1))
+                  ((= ai 31) (put-step4 (push-frame stk0 sp 4 npos 0) 0 npos (+ sp 1) items1))
+                  ((or (> hi 0) (< lo 0) (> lo (- end npos))) (put-step4 stk0 -1 pos sp items1))
+                  ((= lo 0) (finish-item-step buf npos sp stk0 max-depth items1 det-mode 0))
+                  (t (put-step4 (push-frame stk0 sp (pack-frame lo 0 0 0) npos 0) 0 npos (+ sp 1) items1))))
+               ((= mt 5)
+                (cond
+                  ((>= sp max-depth) (put-step4 stk0 -2 pos sp items1))
+                  ((= ai 31) (put-step4 (push-frame stk0 sp 5 npos 0) 0 npos (+ sp 1) items1))
+                  ((or (> hi 0) (< lo 0) (> lo (/ (- end npos) 2))) (put-step4 stk0 -1 pos sp items1))
+                  ((= lo 0) (finish-item-step buf npos sp stk0 max-depth items1 det-mode 0))
+                  (t (put-step4 (push-frame stk0 sp (pack-frame lo 0 0 1) npos lo) 0 npos (+ sp 1) items1))))
+               ((= mt 6)
+                (if (>= sp max-depth)
+                  (put-step4 stk0 -2 pos sp items1)
+                  (put-step4 (push-frame stk0 sp 8 npos 0) 0 npos (+ sp 1) items1)))
+               (t
+                (let ((fpos (validate-mt7 ai hi lo npos det-mode))
+                      (zf (cbor-head-sz-flag 7 ai lo)))
+                  (if (< fpos 0)
+                    (put-step4 stk0 fpos pos sp items1)
+                    (finish-item-step buf fpos sp stk0 max-depth items1 det-mode zf)))))))))))
+
+  ;; Bounded tail-recursive single-pass CBOR validator over `buf[pos..end)`; stores end-pos or error (<0) in `stk[0]`.
+  (def- cbor-val-loop ((buf u8-vec) (pos i64) (end i64) (sp i64) (stk !i64-vec)
+                       (max-depth i64) (items i64) (det-mode bool) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (put-i64 stk 0 -1)
+      (let* (((s1 !i64-vec) (cbor-val-step buf pos end sp stk max-depth items det-mode))
+             (st (get-i64 s1 0))
+             (npos (get-i64 s1 1))
+             (nsp (get-i64 s1 2))
+             (nitems (get-i64 s1 3)))
+        (cond
+          ((< st 0) s1)
+          ((= st 1) (put-i64 s1 0 npos))
+          (t (cbor-val-loop buf npos end nsp s1 max-depth nitems det-mode (- rem 1)))))))
+
+  ;; Reusable zero-alloc RFC 8949 validator: writes result (end offset or `< 0` error) into `stk[0]` and returns `stk`.
+  (def cbor-validate-into ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                           (det-mode bool) (exact bool) (stk !i64-vec)) -> !i64-vec
+    (let ((blen (u8-vec-len buf)))
+      (if (or (< off 0) (<= n 0) (> off blen) (> n (- blen off))
+              (< max-depth 1) (> max-depth 128) (< max-items 1)
+              (< (i64-vec-len stk) (cbor-stack-len max-depth)))
+        (put-i64 stk 0 -1)
+        (let* ((end (+ off n))
+               ((stk0 !i64-vec) (put-i64 stk 5 (+ (* n 8) 256)))
+               ((stk1 !i64-vec) (cbor-val-loop buf off end 0 stk0 max-depth max-items det-mode n))
+               (r (get-i64 stk1 0)))
+          (if (and (>= r 0) exact (not (= r end)))
+            (put-i64 stk1 0 -1)
+            stk1)))))
+
+  ;; Zero-alloc RFC 8949 validator using caller-supplied `!i64-vec` stack (`len >= cbor-stack-len(max-depth)`, `max-depth in 1..128`).
+  (def cbor-validate-with-stack ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                                 (det-mode bool) (exact bool) (stk !i64-vec)) -> i64
+    (if (or (< (i64-vec-len stk) 1) (< max-depth 1) (> max-depth 128)
+            (< (i64-vec-len stk) (cbor-stack-len max-depth)))
+      -1
+      (let (((stk1 !i64-vec) (cbor-validate-into buf off n max-depth max-items det-mode exact stk)))
+        (get-i64 stk1 0))))
+
+  ;; Validate one RFC 8949 CBOR item in `buf[off..off+n)` (allocates one bounded `!i64-vec` stack); returns end offset or `< 0`.
+  (def cbor-validate ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                      (det-mode bool) (exact bool)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 128))
+      (let ((slen (cbor-stack-len max-depth)))
+        (if (and (>= slen 12) (<= slen 774))
+          (cbor-validate-with-stack buf off n max-depth max-items det-mode exact (i64-vec-make slen 0))
+          -1))
+      -1))
+
+  ;; Boolean convenience wrapper over `cbor-validate` requiring exact consumption of `buf[off..off+n)`.
+  (def cbor-valid? ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64) (det-mode bool)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (and (>= off 0) (> n 0) (<= off blen) (<= n (- blen off))
+           (= (cbor-validate buf off n max-depth max-items det-mode t) (+ off n)))))
+
+  ;; Result-returning wrapper over `cbor-validate` with human-readable error strings.
+  (def cbor-validate-checked ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                              (det-mode bool) (exact bool)) -> (res/Result i64 str)
+    (let ((r (cbor-validate buf off n max-depth max-items det-mode exact)))
+      (if (>= r 0)
+        (res/Ok r)
+        (res/Err
+          (case r
+            (-1 "cbor_checked: truncated item or invalid bounds")
+            (-2 "cbor_checked: max-depth, max-items, or validator-wide rescan/dedup budget (8*n+256) exceeded")
+            (-3 "cbor_checked: reserved additional information 28..30")
+            (-4 "cbor_checked: invalid indefinite length or unexpected break")
+            (-5 "cbor_checked: non-canonical integer, length, or float in deterministic mode")
+            (-6 "cbor_checked: invalid 1-byte simple value below 32")
+            (-7 "cbor_checked: invalid UTF-8 in text string")
+            (-8 "cbor_checked: unsorted or duplicate map key in deterministic mode")
+            (-9 "cbor_checked: mismatched major type in indefinite string chunk")
+            (else "cbor_checked: malformed CBOR wire input")))))))

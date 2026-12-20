@@ -3655,6 +3655,12 @@
     (vec "Http2CheckedExtracted" 'extracted "bench/verify/http2_checked/Http2CheckedExtracted.lean"
          "lib/http2_checked.aln"
          "@manifest:bench/verify/http2_checked/http2_roots.txt")
+    (vec "CborCheckedExtracted" 'extracted "bench/verify/cbor_checked/CborCheckedExtracted.lean"
+         "lib/cbor_checked.aln"
+         "@manifest:bench/verify/cbor_checked/cbor_roots.txt")
+    (vec "ProtoCheckedExtracted" 'extracted "bench/verify/proto_checked/ProtoCheckedExtracted.lean"
+         "lib/cbor_checked.aln,lib/proto_checked.aln"
+         "@manifest:bench/verify/proto_checked/proto_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10521,6 +10527,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict http2_checked Init-only allowlist")))
          ((null (member "Http2CheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import Http2CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "CborCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "CborCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict cbor_checked Init-only allowlist")))
+         ((null (member "CborCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import CborCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ProtoCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ProtoCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict proto_checked Init-only allowlist")))
+         ((null (member "ProtoCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ProtoCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
