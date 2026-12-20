@@ -188,43 +188,26 @@ static u16 grant_max_conns(const struct cap_net_grant_row *gr) {
     return gr->max_conns;
 }
 
-static u16 inet_csum_fold(u32 sum) {
-    while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
-    return (u16)(~sum & 0xffffu);
-}
+/* ---- Freestanding Typed Alien-S NetBroker Leaf Prototypes (capstone_nb_leaves.aln) ---- */
+extern i64 knb_ipv4_csum_at(const u8 *buf, i64 blen, i64 off);
+extern i64 knb_udp_csum_at(const u8 *buf, i64 blen, i64 ip_off, i64 ulen);
+extern i64 knb_leaf_build_udp_tx(u8 *pg, i64 pglen, const u8 *pl, i64 plen, const u8 *meta, i64 mlen);
+extern i64 knb_leaf_verify_udp_rx(const u8 *rx, i64 rxlen, i64 rbytes, u8 *meta, i64 mlen);
+extern i64 knb_leaf_check_consent_bind(const u8 *args, i64 alen);
+extern i64 knb_leaf_parse_user_req(const u8 *pg, i64 pglen, i64 op, i64 plen, u8 *out, i64 olen);
+extern i64 knb_leaf_parse_files_reply(const u8 *pg, i64 pglen, i64 rplen, u8 *out, i64 olen);
 
-static u16 ipv4_hdr_csum(const u8 *hdr) {
-    u32 sum = 0;
-    for (unsigned i = 0; i < 20; i += 2) sum += ((u32)hdr[i] << 8) | hdr[i + 1];
-    return inet_csum_fold(sum);
-}
-
+#ifdef CAPSTONE_W1_TESTS
+static u16 ipv4_hdr_csum(const u8 *hdr) { return (u16)knb_ipv4_csum_at(hdr, 20, 0); }
 static u16 udp_v4_csum(const u8 src_ip[4], const u8 dst_ip[4], const u8 *udp, u32 ulen) {
-    u32 sum = 0;
-    sum += ((u32)src_ip[0] << 8) | src_ip[1];
-    sum += ((u32)src_ip[2] << 8) | src_ip[3];
-    sum += ((u32)dst_ip[0] << 8) | dst_ip[1];
-    sum += ((u32)dst_ip[2] << 8) | dst_ip[3];
-    sum += 17u + ulen;
-    for (u32 i = 0; i + 1 < ulen; i += 2) sum += ((u32)udp[i] << 8) | udp[i + 1];
-    if (ulen & 1u) sum += (u32)udp[ulen - 1] << 8;
-    u16 c = inet_csum_fold(sum);
+    u8 tmp[20 + 64];
+    if (ulen > 64u) return 0xffffu;
+    memset(tmp, 0, 20);
+    memcpy(tmp + 12, src_ip, 4); memcpy(tmp + 16, dst_ip, 4); memcpy(tmp + 20, udp, ulen);
+    u16 c = (u16)knb_udp_csum_at(tmp, (i64)(20u + ulen), 0, (i64)ulen);
     return c == 0 ? 0xffffu : c;
 }
-
-static int udp_v4_csum_valid(const u8 src_ip[4], const u8 dst_ip[4], const u8 *udp, u32 ulen) {
-    u16 rx_csum = (u16)(((u16)udp[6] << 8) | udp[7]);
-    if (rx_csum == 0) return 1;
-    u32 sum = 0;
-    sum += ((u32)src_ip[0] << 8) | src_ip[1];
-    sum += ((u32)src_ip[2] << 8) | src_ip[3];
-    sum += ((u32)dst_ip[0] << 8) | dst_ip[1];
-    sum += ((u32)dst_ip[2] << 8) | dst_ip[3];
-    sum += 17u + ulen;
-    for (u32 i = 0; i + 1 < ulen; i += 2) sum += ((u32)udp[i] << 8) | udp[i + 1];
-    if (ulen & 1u) sum += (u32)udp[ulen - 1] << 8;
-    return inet_csum_fold(sum) == 0;
-}
+#endif
 
 static void slot_retire_or_free_locked(u32 idx) {
     struct net_pool_slot *sl = &g_net_slots[idx];
@@ -1072,36 +1055,27 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
     if (moved_pa) frame_owner[(moved_pa - G_POOL) / PG] = KERNEL_NETBROKER;
 
     if (rep_err == CAP_ERR_OK) {
-        int env_ok = 0;
-        if (moved_pa && rep_plen >= 28u && rep_plen <= 4096u - 72u) {
-            const u8 *pg = nb_pa_ptr(moved_pa);
-            const struct cap_ipc_env *fenv = (const struct cap_ipc_env *)pg;
-            const u8 *pl = pg + 72;
-            u16 dlen = cap_rd_u16(pl, 16);
-            if (fenv->magic == CAP_IPC_MAGIC_LE && fenv->version == 1 && fenv->opcode == OP_FS_BROKER_FETCH &&
-                fenv->err_code == CAP_ERR_OK && 28u + (u32)dlen == (u32)rep_plen) {
-                tx->obj_conf_cls = g32(pl, 0);
-                tx->obj_origin_foreign = g32(pl, 4);
-                tx->obj_allowed_sinks = g32(pl, 8);
-                tx->obj_meta_epoch = g32(pl, 12);
-                tx->obj_data_len = dlen;
-                tx->obj_space_epoch = g64(pl, 20);
-                tx->pending_prov_flags |= PROV_PEND_OBJ;
-                /* Record onto outer caller ReplyTicket.req_prov_pending (R14-03) while holding FrameLock! */
-                if (tx->reply_t_idx >= 0 && tx->reply_t_idx < (int)REPLY_TICKET_SHARED) {
-                    struct reply_ticket *ot = &g_tickets[tx->reply_t_idx];
-                    if (ot->state == TICKET_LIVE && ot->reply_tok == tx->reply_tok &&
-                        g_ticket_slot_ep[tx->reply_t_idx] == tx->reply_slot_ep) {
-                        ot->req_prov_pending |= PROV_PEND_OBJ;
-                        ot->pending_obj_cls = (u8)tx->obj_conf_cls;
-                        ot->pending_obj_foreign = (u8)tx->obj_origin_foreign;
-                        ot->pending_obj_sinks = (u8)tx->obj_allowed_sinks;
-                    }
+        u8 fout[32];
+        int env_ok = moved_pa && knb_leaf_parse_files_reply(nb_pa_ptr(moved_pa), PG, (i64)rep_plen, fout, sizeof fout) == 1;
+        if (env_ok) {
+            tx->obj_conf_cls = g32(fout, 0);
+            tx->obj_origin_foreign = g32(fout, 4);
+            tx->obj_allowed_sinks = g32(fout, 8);
+            tx->obj_meta_epoch = g32(fout, 12);
+            tx->obj_data_len = (u16)g32(fout, 16);
+            tx->obj_space_epoch = g64(fout, 24);
+            tx->pending_prov_flags |= PROV_PEND_OBJ;
+            if (tx->reply_t_idx >= 0 && tx->reply_t_idx < (int)REPLY_TICKET_SHARED) {
+                struct reply_ticket *ot = &g_tickets[tx->reply_t_idx];
+                if (ot->state == TICKET_LIVE && ot->reply_tok == tx->reply_tok &&
+                    g_ticket_slot_ep[tx->reply_t_idx] == tx->reply_slot_ep) {
+                    ot->req_prov_pending |= PROV_PEND_OBJ;
+                    ot->pending_obj_cls = (u8)tx->obj_conf_cls;
+                    ot->pending_obj_foreign = (u8)tx->obj_origin_foreign;
+                    ot->pending_obj_sinks = (u8)tx->obj_allowed_sinks;
                 }
-                env_ok = 1;
             }
-        }
-        if (!env_ok) {
+        } else {
             tx->files_err_code = CAP_ERR_ARG;
             tx->obj_data_len = 0;
         }
@@ -1323,54 +1297,43 @@ void netbroker_timer_tick(u64 now_ns) {
     if (woke) nb_wake_loop();
 }
 
-/* ---- Build Ethernet II + IPv4 + UDP + "AOSREQ1\0" || u64_le(wire_op_id) || payload into G_DMA_NET_POOL[slot] ---- */
-static u16 build_udp_tx_frame(u32 slot_idx, u32 dst_ip_be_val, u16 src_port, u16 dst_port, u64 wire_op_id,
+/* ---- Build Ethernet II + IPv4 + UDP + "AOSREQ1\0" || u64_le(wire_op_id) || payload via Typed Alien-S leaf ---- */
+static i64 build_udp_tx_frame(u32 slot_idx, u32 dst_ip_be_val, u16 src_port, u16 dst_port, u64 wire_op_id,
                               const u8 *payload, u16 plen) {
     static const u8 guest_mac[6] = {GUEST_MAC_BYTES};
     static const u8 src_ip[4] = {10, 42, 0, 2};
-    u8 dst_ip[4] = {(u8)(dst_ip_be_val >> 24), (u8)((dst_ip_be_val >> 16) & 0xffu),
-                    (u8)((dst_ip_be_val >> 8) & 0xffu), (u8)(dst_ip_be_val & 0xffu)};
     u8 *base = nb_pa_ptr(nb_slot_pa(slot_idx));
     memset(base, 0, PG);
-    u8 *f = base + VIRTIO_NET_HDR_SIZE;
-    memcpy(f, CAP_PEER_MAC, 6);
-    memcpy(f + 6, guest_mac, 6);
-    f[12] = 0x08;
-    f[13] = 0x00;
+    u8 meta[32];
+    __builtin_memcpy(meta + 0, &dst_ip_be_val, 4);
+    __builtin_memcpy(meta + 4, &src_port, 2);
+    __builtin_memcpy(meta + 6, &dst_port, 2);
+    __builtin_memcpy(meta + 8, &wire_op_id, 8);
+    memcpy(meta + 16, CAP_PEER_MAC, 6);
+    memcpy(meta + 22, guest_mac, 6);
+    memcpy(meta + 28, src_ip, 4);
+    return knb_leaf_build_udp_tx(base, PG, payload, (i64)plen, meta, sizeof meta);
+}
 
-    u16 udp_len = (u16)(8u + 16u + plen);
-    u16 ip_len = (u16)(20u + udp_len);
-    u8 *ip = f + 14;
-    ip[0] = 0x45;
-    ip[2] = (u8)(ip_len >> 8);
-    ip[3] = (u8)(ip_len & 0xffu);
-    ip[4] = (u8)((wire_op_id >> 8) & 0xffu);
-    ip[5] = (u8)(wire_op_id & 0xffu);
-    ip[6] = 0x40;
-    ip[8] = 64;
-    ip[9] = 17;
-    memcpy(ip + 12, src_ip, 4);
-    memcpy(ip + 16, dst_ip, 4);
-    u16 ics = ipv4_hdr_csum(ip);
-    ip[10] = (u8)(ics >> 8);
-    ip[11] = (u8)(ics & 0xffu);
-
-    u8 *udp = ip + 20;
-    udp[0] = (u8)(src_port >> 8);
-    udp[1] = (u8)(src_port & 0xffu);
-    udp[2] = (u8)(dst_port >> 8);
-    udp[3] = (u8)(dst_port & 0xffu);
-    udp[4] = (u8)(udp_len >> 8);
-    udp[5] = (u8)(udp_len & 0xffu);
-
-    u8 *up = udp + 8;
-    memcpy(up, "AOSREQ1\0", 8);
-    p64(up, 8, wire_op_id);
-    if (plen > 0) memcpy(up + 16, payload, plen);
-    u16 ucs = udp_v4_csum(src_ip, dst_ip, udp, udp_len);
-    udp[6] = (u8)(ucs >> 8);
-    udp[7] = (u8)(ucs & 0xffu);
-    return (u16)(14u + ip_len);
+static i64 nb_check_consent_bind(u64 mode, const struct nb_tx *tx, u64 now_ms, struct consent_bind **cb_out) {
+    u64 h_slot = tx->cap32_handle & 0xffffffffull, h_gen = tx->cap32_handle >> 32;
+    struct consent_bind *cb = (h_slot < 32) ? &g_consent_bind[h_slot] : 0;
+    if (cb_out) *cb_out = cb;
+    u64 fl = cb ? (u64)cap_rd_u16(g_cap32_tbl, h_slot * 32ull + 26ull) : 0ull;
+    u64 se = cb ? (u64)g32(g_cap32_tbl, h_slot * 32ull + 20ull) : 0ull;
+    u64 oid = cb ? g64(g_cap32_tbl, h_slot * 32ull) : 64ull;
+    u64 cep = cb ? g64(g_cap32_tbl, h_slot * 32ull + 8ull) : 0ull;
+    i64 live_ep = (mode != 0 && oid < 64) ? obj_get_epoch(objs, OBJS_LEN, (i64)oid) : -1;
+    u64 sp = cb ? cb->space_id : 4ull;
+    u64 args[24] = {
+        mode, h_slot, h_gen, cb ? cb->dst_dom_id : 0ull, tx->req_dom_id, cb ? cb->dst_dom_gen : 0ull,
+        tx->req_dom_gen, cb ? (u64)cb->active : 0ull, sp, cb ? cb->presented_egress_epoch : 0ull,
+        g_live_egress_epoch, sp < 4ull ? g_space_epoch[sp] : 1ull, sp < 4ull ? (u64)g_space_needs_reconcile[sp] : 1ull,
+        mode != 0 ? (u64)capstone_afs_halt_serialized() : 0ull, cb ? cb->picker_space_epoch : 0ull,
+        tx->obj_space_epoch, cb ? cb->obj_meta_epoch : 0ull, tx->obj_meta_epoch,
+        fl, se, (u64)live_ep, cep, now_ms, cb ? cb->expiry_ms : 0ull
+    };
+    return knb_leaf_check_consent_bind((const u8 *)args, sizeof args);
 }
 
 /* ---- TX Admission Cut (Section 3.4 & 4.3 Steps A -> B -> C under NetSlotLock -> DomainProvLock -> FrameLock -> PermitLock) ---- */
@@ -1449,47 +1412,15 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
     }
 
     struct consent_bind *cb = 0;
-    u64 h_slot = 0, h_gen = 0;
     if (deny_err == CAP_ERR_OK && is_consent) {
-        h_slot = tx->cap32_handle & 0xffffffffull;
-        h_gen = tx->cap32_handle >> 32;
-        if (h_slot >= 32 || h_gen == 0) {
-            deny_err = CAP_ERR_ARG;
+        i64 cb_rc = nb_check_consent_bind(1, tx, now_ms, &cb);
+        if (cb_rc != 0) {
+            deny_err = (u16)(cb_rc & 0xffffu);
+            deny_stage = (u64)(cb_rc >> 16);
+        } else if (cb->dest_ip != tx->dest_ip || cb->dest_port != tx->dest_port || cb->proto != 17u ||
+                   cb->sink != 16u) {
+            deny_err = CAP_ERR_PERM;
             deny_stage = NB_STAGE_CAP32;
-        } else {
-            cb = &g_consent_bind[h_slot];
-            u16 fl = cap_rd_u16(g_cap32_tbl, h_slot * 32ull + 26ull);
-            u32 se = g32(g_cap32_tbl, h_slot * 32ull + 20ull);
-            u64 oid = g64(g_cap32_tbl, h_slot * 32ull);
-            u64 cep = g64(g_cap32_tbl, h_slot * 32ull + 8ull);
-            i64 live_ep = oid < 64 ? obj_get_epoch(objs, OBJS_LEN, (i64)oid) : -1;
-
-            if (cb->dst_dom_id != tx->req_dom_id) {
-                deny_err = CAP_ERR_PERM;
-                deny_stage = NB_STAGE_OWNER;
-            } else if (cb->dst_dom_gen != tx->req_dom_gen) {
-                deny_err = CAP_ERR_STALE;
-                deny_stage = NB_STAGE_EPOCH;
-            } else if (!cb->active) {
-                deny_err = CAP_ERR_REVOKED;
-                deny_stage = NB_STAGE_CAP32;
-            } else if (cb->space_id >= 4ull || cb->presented_egress_epoch != g_live_egress_epoch ||
-                       (g_space_epoch[cb->space_id] & 1ull) != 0 || g_space_needs_reconcile[cb->space_id] ||
-                       capstone_afs_halt_serialized() || /* store halt, serialized with Cut 1 */
-                       cb->picker_space_epoch != g_space_epoch[cb->space_id] ||
-                       tx->obj_space_epoch != cb->picker_space_epoch ||
-                       cb->obj_meta_epoch != tx->obj_meta_epoch) {
-                deny_err = CAP_ERR_STALE;
-                deny_stage = NB_STAGE_EPOCH;
-            } else if ((fl & (CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT)) != (CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) ||
-                       (u64)se != h_gen || live_ep <= 0 || (u64)live_ep != cep || now_ms > cb->expiry_ms) {
-                deny_err = CAP_ERR_REVOKED;
-                deny_stage = NB_STAGE_CAP32;
-            } else if (cb->dest_ip != tx->dest_ip || cb->dest_port != tx->dest_port || cb->proto != 17u ||
-                       cb->sink != 16u) {
-                deny_err = CAP_ERR_PERM;
-                deny_stage = NB_STAGE_CAP32;
-            }
         }
     }
 
@@ -1586,27 +1517,34 @@ static void nb_tx_admit_and_arm(struct nb_tx *tx, int is_consent, const u8 *payl
             }
         }
         if (deny_err == CAP_ERR_OK) {
-            g_grant_live_conns[gr->grant_id]++;
-            tx->conn_charged = 1;
-            tx->grant_id = gr->grant_id;
-            tx->grant_slot_ep = gr->grant_id;
-            tx->wire_op_id = ++g_next_wire_op_id;
-            tx->src_port = (u16)(40000u + (tx->wire_op_id & 0x3fffu));
-            u16 flen = build_udp_tx_frame((u32)armed_slot, tx->dest_ip, tx->src_port, tx->dest_port, tx->wire_op_id,
-                                          payload, plen);
-            struct net_pool_slot *sl = &g_net_slots[armed_slot];
-            sl->state = NET_SLOT_TX_ARMED;
-            sl->tx_len = flen;
-            sl->drv_gen = g_nic_owner_gen;
-            sl->q_epoch = g_live_q_epoch;
-            sl->owner_tx_id = tx->id;
-            sl->owner_tx_gen = tx->tx_gen;
-            armed_gen = sl->slot_gen;
-            tx->state = NB_WAIT_TX;
-            u64 dl = now_ns + 500000000ull;
-            if (tx->outer_expires_ns > 50000000ull && dl > tx->outer_expires_ns - 50000000ull)
-                dl = tx->outer_expires_ns - 50000000ull;
-            tx->stage_deadline_ns = dl;
+            u64 wire_op = g_next_wire_op_id + 1;
+            u16 sport = (u16)(40000u + (wire_op & 0x3fffu));
+            i64 flen = build_udp_tx_frame((u32)armed_slot, tx->dest_ip, sport, tx->dest_port, wire_op, payload, plen);
+            if (flen < 0 || flen > (i64)PG) {
+                deny_err = CAP_ERR_SIZE;
+                deny_stage = NB_STAGE_NONE;
+            } else {
+                g_next_wire_op_id = wire_op;
+                g_grant_live_conns[gr->grant_id]++;
+                tx->conn_charged = 1;
+                tx->grant_id = gr->grant_id;
+                tx->grant_slot_ep = gr->grant_id;
+                tx->wire_op_id = wire_op;
+                tx->src_port = sport;
+                struct net_pool_slot *sl = &g_net_slots[armed_slot];
+                sl->state = NET_SLOT_TX_ARMED;
+                sl->tx_len = (u16)flen;
+                sl->drv_gen = g_nic_owner_gen;
+                sl->q_epoch = g_live_q_epoch;
+                sl->owner_tx_id = tx->id;
+                sl->owner_tx_gen = tx->tx_gen;
+                armed_gen = sl->slot_gen;
+                tx->state = NB_WAIT_TX;
+                u64 dl = now_ns + 500000000ull;
+                if (tx->outer_expires_ns > 50000000ull && dl > tx->outer_expires_ns - 50000000ull)
+                    dl = tx->outer_expires_ns - 50000000ull;
+                tx->stage_deadline_ns = dl;
+            }
         }
         if (is_consent) spin_unlock_irqrestore(&sched_lock, srf);
     }
@@ -1696,41 +1634,28 @@ static void nb_process_rx_done_slot(u32 si) {
     spin_unlock_irqrestore(&frame_lock, rf);
     spin_unlock(&prov_lock);
 
-    /* Validate Ethernet II + IPv4 + UDP + 48-byte "AOSRCPT1" || u64_le(wire_op_id) || sha256(payload). */
+    /* Validate Ethernet II + IPv4 + UDP + 48-byte AOSRCPT1 via Typed Alien-S leaf + os_net_rx_chunk_ok. */
     u64 now_ms = clock_ns() / 1000000ull;
     if (now_ms < 1) now_ms = 1;
-    if (rx_bytes < VIRTIO_NET_HDR_SIZE + 14 + 20 + 8 + 48) {
-        k_ipc_reply_from_kernel(tx, CAP_ERR_NET_PROTO, OUTCOME_SPENT_INDETERMINATE, NB_STAGE_NONE, 0, 0, 1);
-        nb_tx_release(tx, cap_tx_gen);
-        return;
-    }
     static const u8 guest_mac[6] = {GUEST_MAC_BYTES};
-    const u8 *f = rx_tmp + VIRTIO_NET_HDR_SIZE;
-    u16 flen = (u16)(rx_bytes - VIRTIO_NET_HDR_SIZE);
-    const u8 *ip = f + 14;
-    const u8 *udp = ip + 20;
-    const u8 *up = udp + 8;
-    u16 ip_len = (u16)(((u16)ip[2] << 8) | ip[3]);
-    u32 r_src_ip = ((u32)ip[12] << 24) | ((u32)ip[13] << 16) | ((u32)ip[14] << 8) | ip[15];
-    u32 r_dst_ip = ((u32)ip[16] << 24) | ((u32)ip[17] << 16) | ((u32)ip[18] << 8) | ip[19];
-    u16 r_sport = (u16)(((u16)udp[0] << 8) | udp[1]);
-    u16 r_dport = (u16)(((u16)udp[2] << 8) | udp[3]);
-    u16 r_ulen = (u16)(((u16)udp[4] << 8) | udp[5]);
-    u64 r_op_id = g64(up, 8);
-    u64 obs_chunk = (r_ulen >= 8u && 14u + ip_len <= flen && r_ulen == ip_len - 20u) ? (u64)(r_ulen - 8u) : 0ull;
+    u8 rmeta[72];
+    memset(rmeta, 0, sizeof rmeta);
+    __builtin_memcpy(rmeta + 0, &tx->dest_ip, 4);
+    __builtin_memcpy(rmeta + 4, &tx->src_port, 2);
+    __builtin_memcpy(rmeta + 6, &tx->dest_port, 2);
+    __builtin_memcpy(rmeta + 8, &tx->wire_op_id, 8);
+    memcpy(rmeta + 16, CAP_PEER_MAC, 6);
+    memcpy(rmeta + 22, guest_mac, 6);
+    memcpy(rmeta + 32, tx->tx_payload_sha256, 32);
+    int frame_ok = knb_leaf_verify_udp_rx(rx_tmp, sizeof rx_tmp, (i64)rx_bytes, rmeta, sizeof rmeta) == 1;
+    u64 obs_chunk = g64(rmeta, 64);
     u64 slot_ep = tx->grant_slot_ep ? tx->grant_slot_ep : 1ull;
-
     u64 rx_args[25] = {
         1, 0, 1, slot_ep, slot_ep, g_boot_id, g_boot_id, cap_req_dom, cap_req_dom, cap_req_gen, cap_req_gen,
         g_live_net_ep, g_live_net_ep, g_live_q_epoch, g_live_q_epoch, g_nic_live ? 1ull : 0ull, 1, now_ms, 0,
         capstone_dma_quarantined() ? 1ull : 0ull, obs_in_cls, obs_in_sinks, 0, obs_chunk, 1400};
-    int rx_ok = (os_net_rx_chunk_ok(rx_args, sizeof rx_args) == 1) && flen >= 14 + 20 + 8 + 48 &&
-                cap_mem_eq(f, guest_mac, 6) && cap_mem_eq(f + 6, CAP_PEER_MAC, 6) && f[12] == 0x08 && f[13] == 0x00 &&
-                ip[0] == 0x45 && ip[9] == 17 && ((ip[6] & 0x3fu) | ip[7]) == 0 && ip_len >= 20u + 8u + 48u &&
-                14u + ip_len <= flen && ipv4_hdr_csum(ip) == 0 && r_src_ip == tx->dest_ip && r_dst_ip == 0x0a2a0002u &&
-                r_sport == tx->dest_port && r_dport == tx->src_port && r_ulen == 8 + 48 && r_ulen == ip_len - 20u &&
-                udp_v4_csum_valid(ip + 12, ip + 16, udp, r_ulen) && cap_mem_eq(up, (const u8 *)"AOSRCPT1", 8) &&
-                r_op_id == tx->wire_op_id && cap_mem_eq(up + 16, tx->tx_payload_sha256, 32);
+    int rx_ok = frame_ok && (os_net_rx_chunk_ok(rx_args, sizeof rx_args) == 1);
+    const u8 *up = rx_tmp + VIRTIO_NET_HDR_SIZE + 14 + 20 + 8;
 
     if (!rx_ok) {
         k_ipc_reply_from_kernel(tx, CAP_ERR_NET_PROTO, OUTCOME_SPENT_INDETERMINATE, NB_STAGE_NONE, 0, 0, 1);
@@ -1860,108 +1785,41 @@ int netbroker_step(void) {
 
         if (st == NB_ADMITTED) {
             did_work = 1;
-            if (!tx->req_pa) {
-                k_ipc_reply_from_kernel(tx, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
+            u8 uout[32];
+            memset(uout, 0, sizeof uout);
+            i64 perr = tx->req_pa
+                           ? knb_leaf_parse_user_req(nb_pa_ptr(tx->req_pa), PG, tx->opcode, tx->payload_len, uout, sizeof uout)
+                           : CAP_ERR_ARG;
+            if (perr != 0) {
+                if (tx->req_pa) tx->ipc_op_id = g64(uout, 0);
+                k_ipc_reply_from_kernel(tx, (u16)perr, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
                 nb_tx_release(tx, tx_gen);
                 continue;
             }
-            const u8 *pg = nb_pa_ptr(tx->req_pa);
-            const struct cap_ipc_env *env = (const struct cap_ipc_env *)pg;
-            if (env->magic != CAP_IPC_MAGIC_LE || env->version != 1 || env->opcode != tx->opcode) {
-                k_ipc_reply_from_kernel(tx, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
-                nb_tx_release(tx, tx_gen);
-                continue;
-            }
-            tx->ipc_op_id = env->arg3;
-
-            if (tx->opcode == OP_NET_RECV) {
-                k_ipc_reply_from_kernel(tx, CAP_ERR_NOSYS, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
-                nb_tx_release(tx, tx_gen);
-                continue;
-            }
+            tx->ipc_op_id = g64(uout, 0);
+            tx->cap32_handle = g64(uout, 8);
+            tx->dest_ip = g32(uout, 16);
+            tx->dest_port = cap_rd_u16(uout, 20);
+            tx->data_len = cap_rd_u16(uout, 22);
             if (tx->opcode == OP_NET_UDP_DIAL_SEND) {
-                if (tx->payload_len < 8u) {
-                    k_ipc_reply_from_kernel(tx, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
-                    nb_tx_release(tx, tx_gen);
-                    continue;
-                }
-                const u8 *pl = pg + 72;
-                tx->dest_ip = g32(pl, 0);
-                tx->dest_port = cap_rd_u16(pl, 4);
-                tx->data_len = cap_rd_u16(pl, 6);
-                if (8u + (u32)tx->data_len != tx->payload_len || tx->data_len == 0 || tx->data_len > 1384u) {
-                    k_ipc_reply_from_kernel(tx, tx->data_len > 1384u ? CAP_ERR_SIZE : CAP_ERR_ARG, OUTCOME_CLEAN_NONE,
-                                            NB_STAGE_NONE, 0, 0, 0);
-                    nb_tx_release(tx, tx_gen);
-                    continue;
-                }
-                nb_tx_admit_and_arm(tx, 0, pl + 8, tx->data_len);
+                nb_tx_admit_and_arm(tx, 0, nb_pa_ptr(tx->req_pa) + 80, tx->data_len);
                 continue;
             }
             if (tx->opcode == OP_NET_CONSENT_UDP_SEND) {
-                if (tx->payload_len != 16u) {
-                    k_ipc_reply_from_kernel(tx, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
-                    nb_tx_release(tx, tx_gen);
-                    continue;
-                }
-                const u8 *pl = pg + 72;
-                u64 h = g64(pl, 0);
-                u32 dip = g32(pl, 8);
-                u16 dport = cap_rd_u16(pl, 12);
-                u16 res = cap_rd_u16(pl, 14);
-                if (res != 0 || h != env->cap32_handle) {
-                    k_ipc_reply_from_kernel(tx, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, NB_STAGE_NONE, 0, 0, 0);
-                    nb_tx_release(tx, tx_gen);
-                    continue;
-                }
-                tx->cap32_handle = h;
-                tx->dest_ip = dip;
-                tx->dest_port = dport;
-
-                /* Anti-oracle ownership-first check BEFORE Cap32 generation/revocation check (NEG-5C)! */
-                u64 h_slot = h & 0xffffffffull;
-                u64 h_gen = h >> 32;
-                u16 pre_err = CAP_ERR_OK;
-                u64 pre_stage = NB_STAGE_NONE;
+                u64 now_ms = clock_ns() / 1000000ull;
+                if (now_ms < 1) now_ms = 1;
+                struct consent_bind *cb = 0;
                 u64 prf = spin_lock_irqsave(&permit_lock);
-                if (h_slot >= 32 || h_gen == 0) {
-                    pre_err = CAP_ERR_ARG;
-                    pre_stage = NB_STAGE_CAP32;
-                } else {
-                    const struct consent_bind *cb = &g_consent_bind[h_slot];
-                    if (cb->dst_dom_id != tx->req_dom_id) {
-                        pre_err = CAP_ERR_PERM;
-                        pre_stage = NB_STAGE_OWNER;
-                    } else if (cb->dst_dom_gen != tx->req_dom_gen) {
-                        pre_err = CAP_ERR_STALE;
-                        pre_stage = NB_STAGE_EPOCH;
-                    } else if (!cb->active) {
-                        pre_err = CAP_ERR_REVOKED;
-                        pre_stage = NB_STAGE_CAP32;
-                    } else if (cb->space_id >= 4ull || cb->presented_egress_epoch != g_live_egress_epoch ||
-                               (g_space_epoch[cb->space_id] & 1ull) != 0 || g_space_needs_reconcile[cb->space_id] ||
-                               cb->picker_space_epoch != g_space_epoch[cb->space_id]) {
-                        pre_err = CAP_ERR_STALE;
-                        pre_stage = NB_STAGE_EPOCH;
-                    } else {
-                        u16 fl = cap_rd_u16(g_cap32_tbl, h_slot * 32ull + 26ull);
-                        u32 se = g32(g_cap32_tbl, h_slot * 32ull + 20ull);
-                        u64 now_ms = clock_ns() / 1000000ull;
-                        if (now_ms < 1) now_ms = 1;
-                        if ((fl & 3u) != 3u || (u64)se != h_gen || now_ms > cb->expiry_ms) {
-                            pre_err = CAP_ERR_REVOKED;
-                            pre_stage = NB_STAGE_CAP32;
-                        } else {
-                            tx->bound_space_id = cb->space_id;
-                            tx->bound_obj_id = cb->obj_id;
-                            tx->bound_obj_ver = cb->obj_ver;
-                            memcpy(tx->bound_photo_cid, cb->photo_cid, 32);
-                        }
-                    }
+                i64 pre_rc = nb_check_consent_bind(0, tx, now_ms, &cb);
+                if (pre_rc == 0) {
+                    tx->bound_space_id = cb->space_id;
+                    tx->bound_obj_id = cb->obj_id;
+                    tx->bound_obj_ver = cb->obj_ver;
+                    memcpy(tx->bound_photo_cid, cb->photo_cid, 32);
                 }
                 spin_unlock_irqrestore(&permit_lock, prf);
-                if (pre_err != CAP_ERR_OK) {
-                    k_ipc_reply_from_kernel(tx, pre_err, OUTCOME_CLEAN_NONE, pre_stage, 0, 0, 0);
+                if (pre_rc != 0) {
+                    k_ipc_reply_from_kernel(tx, (u16)(pre_rc & 0xffffu), OUTCOME_CLEAN_NONE, (u64)(pre_rc >> 16), 0, 0, 0);
                     nb_tx_release(tx, tx_gen);
                     continue;
                 }
