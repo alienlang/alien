@@ -1,10 +1,12 @@
-/* Bit-exact kernel harness for tests/ml_mobile/test_kernels_bitexact.aln. It reads the vector file
- * that the Alien reference (lib/ml_mobile/ref_numerics.aln) writes, runs every record through the
- * selected tier, and fails on any mismatch, any malformed record, or a record count that differs from
- * the header. The core uses no libc, so the same file builds hosted (main) and freestanding
- * (AMPK_NOLIBC, with tests/ml_mobile/nolibc_start.c providing _start and the system calls).
- * With --hostile the caller environment is flush-to-zero, round toward zero and sticky flags (see
- * fenv_hostile.h): every record must still match, and the environment must come back exactly.
+/* Bit-exact kernel harness for tests/ml_mobile/test_kernels_bitexact.aln. Reads the compact binary
+ * KHV1 vector file produced by tests/ml_mobile/kernels_pack.aln (encoding lib/ml_mobile/ref_numerics.aln
+ * expectations), runs every record through the selected tier, and fails on any mismatch, malformed
+ * record, or record-count divergence. Uses no libc so the same file builds hosted (x86-64/AArch64),
+ * freestanding AArch64 (AMPK_NOLIBC), and freestanding WebAssembly (harness_wasm.c).
+ * With --hostile the caller environment is flush-to-zero, round toward zero, and sticky flags
+ * (fenv_hostile.h): every record must still match and caller control/status registers must restore
+ * exactly. Where available (native + AArch64), inputs sit at the end of guard-paged buffers so any
+ * past-the-end read faults.
  * Usage: kernels_harness VECTOR_FILE [TIER [--hostile]] */
 #include "fenv_hostile.h"
 #include "harness_io.h"
@@ -19,6 +21,18 @@
 #define MAX_KBLOCKS (MAX_FLOATS / 256u)
 #define MAX_L2_M 16u
 #define MAX_L2_NB 32u
+#define GUARD_BYTES 64u
+#define GUARD_FILL 0xA5u
+
+/* KHV1 binary record tags pinned to tests/ml_mobile/kernels_pack.aln. */
+enum khv_tag {
+    KHV_H2F = 1, KHV_F2H = 2, KHV_QA8 = 3, KHV_QA256 = 4,
+    KHV_DQ8 = 5, KHV_DQ4 = 6, KHV_DQ4K = 7, KHV_DQ6K = 8,
+    KHV_DL18 = 9, KHV_DL14 = 10, KHV_DL28 = 11, KHV_DL24 = 12,
+    KHV_DF32 = 13, KHV_DF16 = 14, KHV_SF32 = 15, KHV_SSQ = 16,
+    KHV_SSQD = 17, KHV_ARSC = 18, KHV_ROPE = 19, KHV_SILU = 20,
+    KHV_F2H4 = 21, KHV_MAX = 22, KHV_MIN = 23, KHV_RELU = 24
+};
 
 static float g_x_static[MAX_FLOATS];
 static float g_y_static[MAX_FLOATS];
@@ -30,22 +44,16 @@ static uint8_t g_a_static[MAX_BLOCKS * AMPK_A8_32_BYTES];
 static uint8_t g_wq3[MAX_KBLOCKS * AMPK_Q6_K_Q_BYTES];
 static uint8_t g_wh3[MAX_KBLOCKS * AMPK_Q6_K_HDR_BYTES];
 static uint8_t g_ws2[MAX_L2_NB * 16u];
+static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES + GUARD_BYTES];
+static uint8_t g_want[MAX_BLOCKS * AMPK_A8_32_BYTES];
 
-/* The input buffers. Where the platform offers guard pages (hx_guarded) each ends where an inaccessible page
- * begins, and every record's inputs are placed at the end of their buffer, so a kernel that reads past n
- * floats or nb blocks faults instead of reading leftover bytes. */
 static float *g_xb = g_x_static, *g_yb = g_y_static;
 static uint8_t *g_wb = g_w_static, *g_ab = g_a_static;
 static float *g_x, *g_y;
-/* Quantization output, with GUARD_BYTES after each record's logical end that no kernel may touch. */
-#define GUARD_BYTES 64u
-#define GUARD_FILL 0xA5u
-static uint8_t g_got[MAX_BLOCKS * AMPK_A8_32_BYTES + GUARD_BYTES];
-static uint8_t g_want[MAX_BLOCKS * AMPK_A8_32_BYTES];
 static uint8_t *g_w, *g_a;
+static long n_fail = 0;
 
-/* Switch to guarded input buffers; returns 0 when the platform cannot provide them. Only WebAssembly, whose
- * linear memory has no guard pages, keeps the static buffers. */
+/* Switch to guarded input buffers; returns 0 when the platform cannot provide them (Wasm32). */
 static int use_guarded_inputs(void) {
     float *x = hx_guarded(sizeof g_x_static), *y = hx_guarded(sizeof g_y_static);
     uint8_t *w = hx_guarded(sizeof g_w_static), *a = hx_guarded(sizeof g_a_static);
@@ -58,76 +66,56 @@ static int use_guarded_inputs(void) {
 }
 
 typedef struct {
-    char *buf;
+    const uint8_t *buf;
     size_t pos;
     size_t len;
-} cursor;
+} bin_cur;
 
-static int is_space(char ch) {
-    return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t';
-}
-
-static const char *next_token(cursor *c) {
-    while (c->pos < c->len && is_space(c->buf[c->pos])) c->pos++;
-    if (c->pos >= c->len) return 0;
-    const char *t = c->buf + c->pos;
-    while (c->pos < c->len && !is_space(c->buf[c->pos])) c->pos++;
-    if (c->pos < c->len) c->buf[c->pos++] = '\0';
-    return t;
-}
-
-static int hex_digit(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-}
-
-static int parse_u32(const char *t, uint32_t *out) {
-    uint32_t v = 0;
-    if (t == 0 || *t == '\0' || hx_len(t) > 8) return 0;
-    for (const char *p = t; *p; p++) {
-        int d = hex_digit(*p);
-        if (d < 0) return 0;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
+/* Read little-endian u16 from binary cursor c with overflow-safe bounds check. */
+static int rd_u16(bin_cur *c, uint16_t *out) {
+    if (c->len - c->pos < 2u) return 0;
+    const uint8_t *p = c->buf + c->pos;
+    *out = (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    c->pos += 2u;
     return 1;
 }
 
-static int parse_dec(const char *t, size_t *out) {
-    size_t v = 0;
-    if (t == 0 || *t == '\0' || hx_len(t) > 9) return 0;
-    for (const char *p = t; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        v = v * 10u + (size_t)(*p - '0');
-    }
-    *out = v;
+/* Read little-endian u32 from binary cursor c with overflow-safe bounds check. */
+static int rd_u32(bin_cur *c, uint32_t *out) {
+    if (c->len - c->pos < 4u) return 0;
+    const uint8_t *p = c->buf + c->pos;
+    *out = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    c->pos += 4u;
     return 1;
 }
 
-/* Decode a hex string of exactly n bytes into out. */
-static int parse_bytes(const char *t, uint8_t *out, size_t n) {
-    if (t == 0 || hx_len(t) != 2u * n) return 0;
+/* Copy exact n raw bytes from binary cursor c into out. */
+static int rd_bytes(bin_cur *c, uint8_t *out, size_t n) {
+    if (c->len - c->pos < n) return 0;
+    if (n > 0u) AMPK_MEMCPY(out, c->buf + c->pos, n);
+    c->pos += n;
+    return 1;
+}
+
+/* Read n little-endian IEEE-754 binary32 floats from binary cursor c into out. */
+static int rd_f32s(bin_cur *c, float *out, size_t n) {
+    if (n > MAX_FLOATS || c->len - c->pos < n * 4u) return 0;
     for (size_t i = 0; i < n; i++) {
-        int hi = hex_digit(t[2 * i]);
-        int lo = hex_digit(t[2 * i + 1]);
-        if (hi < 0 || lo < 0) return 0;
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return 1;
-}
-
-static int parse_floats(cursor *c, float *out, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        uint32_t u;
-        if (!parse_u32(next_token(c), &u)) return 0;
+        uint32_t u = 0;
+        (void)rd_u32(c, &u);
         out[i] = ampk_bits_f32(u);
     }
     return 1;
 }
 
-/* The index of the first differing byte, or n when the two spans are equal. */
+/* Read n little-endian u32 words from binary cursor c into out. */
+static int rd_u32s(bin_cur *c, uint32_t *out, size_t n) {
+    if (n > MAX_FLOATS || c->len - c->pos < n * 4u) return 0;
+    for (size_t i = 0; i < n; i++) (void)rd_u32(c, &out[i]);
+    return 1;
+}
+
+/* Return index of first differing byte, or n when equal. */
 static size_t first_difference(const uint8_t *a, const uint8_t *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (a[i] != b[i]) return i;
@@ -135,8 +123,7 @@ static size_t first_difference(const uint8_t *a, const uint8_t *b, size_t n) {
     return n;
 }
 
-static long n_fail = 0;
-
+/* Report one 32-bit mismatch (capped at first 10 diagnostics). */
 static void report(const char *kind, long idx, uint32_t got, uint32_t want) {
     n_fail++;
     if (n_fail <= 10) {
@@ -152,12 +139,15 @@ static void report(const char *kind, long idx, uint32_t got, uint32_t want) {
     }
 }
 
-static void report_byte(long idx, size_t off, uint8_t got, uint8_t want) {
+/* Report one differing packed output byte with its offset (capped at first 10 diagnostics). */
+static void report_byte(const char *kind, long idx, size_t off, uint8_t got, uint8_t want) {
     n_fail++;
     if (n_fail <= 10) {
-        hx_puts(2, "[FAIL] QA8 record ");
+        hx_puts(2, "[FAIL] ");
+        hx_puts(2, kind);
+        hx_puts(2, " record ");
         hx_put_dec(2, (uint64_t)idx);
-        hx_puts(2, ": first differing block byte at offset ");
+        hx_puts(2, ": first differing byte at offset ");
         hx_put_dec(2, (uint64_t)off);
         hx_puts(2, ": got ");
         hx_put_hex32(2, got);
@@ -167,275 +157,126 @@ static void report_byte(long idx, size_t off, uint8_t got, uint8_t want) {
     }
 }
 
-/* QA8 k x... status payload: the payload is the block bytes for status 0 and exactly "-" otherwise. */
-static int run_qa8(cursor *c, const ampk_tier *tier, long idx) {
-    size_t k;
-    uint32_t want_status;
-    if (!parse_dec(next_token(c), &k) || k == 0 || k % 32 != 0 || k > MAX_FLOATS) return 0;
-    g_x = g_xb + (MAX_FLOATS - k);
-    if (!parse_floats(c, g_x, k) || !parse_u32(next_token(c), &want_status)) return 0;
-    const char *payload = next_token(c);
-    if (payload == 0) return 0;
-    size_t nbytes = (k / 32) * AMPK_A8_32_BYTES;
-    if (want_status == AMPK_OK) {
-        if (!parse_bytes(payload, g_want, nbytes)) return 0;
-    } else if (!hx_streq(payload, "-")) {
-        return 0;
-    }
-    for (size_t i = 0; i < GUARD_BYTES; i++) g_got[nbytes + i] = GUARD_FILL;
-    int rc = tier->quant_a8_32(g_x, k, g_got);
+/* Fill GUARD_BYTES trailing sentinel bytes past a packed output buffer. */
+static void guard_b_fill(uint8_t *p, size_t n) {
+    for (size_t i = 0; i < GUARD_BYTES; i++) p[n + i] = GUARD_FILL;
+}
+/* Check that all GUARD_BYTES trailing sentinel bytes remain untouched. */
+static void guard_b_check(const uint8_t *p, size_t n, const char *tag, long idx) {
     for (size_t i = 0; i < GUARD_BYTES; i++) {
-        if (g_got[nbytes + i] != GUARD_FILL) {
-            report("QA8 wrote past its output (guard byte offset)", idx, (uint32_t)i, GUARD_FILL);
-            break;
-        }
+        if (p[n + i] != GUARD_FILL) { report(tag, idx, (uint32_t)i, GUARD_FILL); break; }
     }
-    if ((uint32_t)rc != want_status) {
-        report("QA8 status", idx, (uint32_t)rc, want_status);
-    } else if (rc == AMPK_OK) {
-        size_t i = first_difference(g_got, g_want, nbytes);
-        if (i < nbytes) report_byte(idx, i, g_got[i], g_want[i]);
-    }
-    return 1;
 }
-
-static int run_dot_q(cursor *c, const ampk_tier *tier, long idx, int q4) {
-    size_t nb;
-    uint32_t want;
-    size_t wbytes = q4 ? AMPK_Q4_0_BYTES : AMPK_Q8_0_BYTES;
-    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_BLOCKS) return 0;
-    g_w = g_wb + (MAX_BLOCKS * AMPK_Q8_0_BYTES - nb * wbytes);
-    g_a = g_ab + (MAX_BLOCKS * AMPK_A8_32_BYTES - nb * AMPK_A8_32_BYTES);
-    if (!parse_bytes(next_token(c), g_w, nb * wbytes) ||
-        !parse_bytes(next_token(c), g_a, nb * AMPK_A8_32_BYTES) || !parse_u32(next_token(c), &want)) {
-        return 0;
-    }
-    float r = q4 ? tier->dot_q4_0(g_w, g_a, nb) : tier->dot_q8_0(g_w, g_a, nb);
-    if (ampk_f32_bits(r) != want) report(q4 ? "DQ4" : "DQ8", idx, ampk_f32_bits(r), want);
-    return 1;
-}
-
-/* QA256 k x... status payload: A8_256 quantization (Section 5.4, Appendix A.9). */
-static int run_qa256(cursor *c, const ampk_tier *tier, long idx) {
-    size_t k;
-    uint32_t want_status;
-    if (!parse_dec(next_token(c), &k) || k == 0 || k % 256 != 0 || k > MAX_FLOATS) return 0;
-    g_x = g_xb + (MAX_FLOATS - k);
-    if (!parse_floats(c, g_x, k) || !parse_u32(next_token(c), &want_status)) return 0;
-    const char *payload = next_token(c);
-    if (payload == 0) return 0;
-    size_t nbytes = (k / 256u) * AMPK_A8_256_BYTES;
-    if (want_status == AMPK_OK) {
-        if (!parse_bytes(payload, g_want, nbytes)) return 0;
-    } else if (!hx_streq(payload, "-")) {
-        return 0;
-    }
-    for (size_t i = 0; i < GUARD_BYTES; i++) g_got[nbytes + i] = GUARD_FILL;
-    int rc = tier->quant_a8_256(g_x, k, g_got);
-    for (size_t i = 0; i < GUARD_BYTES; i++) {
-        if (g_got[nbytes + i] != GUARD_FILL) {
-            report("QA256 wrote past output", idx, (uint32_t)i, GUARD_FILL);
-            break;
-        }
-    }
-    if ((uint32_t)rc != want_status) {
-        report("QA256 status", idx, (uint32_t)rc, want_status);
-    } else if (rc == AMPK_OK) {
-        size_t i = first_difference(g_got, g_want, nbytes);
-        if (i < nbytes) report_byte(idx, i, g_got[i], g_want[i]);
-    }
-    return 1;
-}
-
-/* DQ4K / DQ6K nb w_hex a_hex want_hex: checks BOTH Layout 0 and Layout 3 split arrays bit-exact. */
-static int run_dot_k(cursor *c, const ampk_tier *tier, long idx, int q6) {
-    size_t nb;
-    uint32_t want;
-    size_t wb = q6 ? AMPK_Q6_K_BYTES : AMPK_Q4_K_BYTES;
-    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_KBLOCKS) return 0;
-    g_w = g_wb + (sizeof g_w_static - nb * wb);
-    g_a = g_ab + (sizeof g_a_static - nb * AMPK_A8_256_BYTES);
-    if (!parse_bytes(next_token(c), g_w, nb * wb) ||
-        !parse_bytes(next_token(c), g_a, nb * AMPK_A8_256_BYTES) || !parse_u32(next_token(c), &want)) {
-        return 0;
-    }
-    float r0 = q6 ? tier->dot_q6_k(g_w, g_a, nb) : tier->dot_q4_k(g_w, g_a, nb);
-    if (ampk_f32_bits(r0) != want) report(q6 ? "DQ6K" : "DQ4K", idx, ampk_f32_bits(r0), want);
-    for (size_t s = 0; s < nb; s++) {
-        if (q6) {
-            AMPK_MEMCPY(g_wq3 + s * AMPK_Q6_K_Q_BYTES, g_w + s * AMPK_Q6_K_BYTES, AMPK_Q6_K_Q_BYTES);
-            AMPK_MEMCPY(g_wh3 + s * AMPK_Q6_K_HDR_BYTES, g_w + s * AMPK_Q6_K_BYTES + AMPK_Q6_K_Q_BYTES, AMPK_Q6_K_HDR_BYTES);
-        } else {
-            AMPK_MEMCPY(g_wh3 + s * AMPK_Q4_K_HDR_BYTES, g_w + s * AMPK_Q4_K_BYTES, AMPK_Q4_K_HDR_BYTES);
-            AMPK_MEMCPY(g_wq3 + s * AMPK_Q4_K_Q_BYTES, g_w + s * AMPK_Q4_K_BYTES + AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_Q_BYTES);
-        }
-    }
-    float r3 = q6 ? tier->dot_q6_k_l3(g_wq3, g_wh3, g_a, nb) : tier->dot_q4_k_l3(g_wq3, g_wh3, g_a, nb);
-    if (ampk_f32_bits(r3) != want) report(q6 ? "DQ6K_L3" : "DQ4K_L3", idx, ampk_f32_bits(r3), want);
-    return 1;
-}
-
-/* DL18 / DL14 nb wq_hex ws_hex a_hex want_0 ... want_3: Layout 1 (R=4, C=Bq). */
-static int run_dot_l1(cursor *c, const ampk_tier *tier, long idx, int q4) {
-    size_t nb;
-    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_L2_NB) return 0;
-    size_t qbytes = nb * (q4 ? 64u : 128u);
-    size_t sbytes = nb * 8u;
-    size_t abytes = nb * AMPK_A8_32_BYTES;
-    g_w = g_wb + (sizeof g_w_static - qbytes);
-    g_a = g_ab + (sizeof g_a_static - abytes);
-    if (!parse_bytes(next_token(c), g_w, qbytes) || !parse_bytes(next_token(c), g_ws2, sbytes) ||
-        !parse_bytes(next_token(c), g_a, abytes))
-        return 0;
-    uint32_t want[4];
-    for (size_t i = 0; i < 4u; i++) {
-        if (!parse_u32(next_token(c), &want[i])) return 0;
-    }
-    float out[4];
-    if (q4) tier->dot_q4_0_l1(g_w, g_ws2, g_a, nb, out);
-    else tier->dot_q8_0_l1(g_w, g_ws2, g_a, nb, out);
-    for (size_t i = 0; i < 4u; i++) {
-        if (ampk_f32_bits(out[i]) != want[i]) {
-            report(q4 ? "DL14" : "DL18", idx, ampk_f32_bits(out[i]), want[i]);
-            break;
-        }
-    }
-    return 1;
-}
-
-/* DL28 / DL24 m nb wq_hex ws_hex a_0 ... a_{m-1} want_0 ... want_{8*m-1}: Layout 2 (R=8, C=8). */
-static int run_dot_l2(cursor *c, const ampk_tier *tier, long idx, int q4) {
-    size_t m, nb;
-    if (!parse_dec(next_token(c), &m) || m == 0 || m > MAX_L2_M) return 0;
-    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_L2_NB) return 0;
-    size_t qbytes = nb * (q4 ? 128u : 256u);
-    size_t sbytes = nb * 16u;
-    size_t abytes = nb * AMPK_A8_32_BYTES;
-    g_w = g_wb + (sizeof g_w_static - qbytes);
-    g_a = g_ab + (sizeof g_a_static - m * abytes);
-    if (!parse_bytes(next_token(c), g_w, qbytes) || !parse_bytes(next_token(c), g_ws2, sbytes)) return 0;
-    const uint8_t *ap[MAX_L2_M];
-    for (size_t t = 0; t < m; t++) {
-        ap[t] = g_a + t * abytes;
-        if (!parse_bytes(next_token(c), g_a + t * abytes, abytes)) return 0;
-    }
-    uint32_t want[MAX_L2_M * 8u];
-    for (size_t i = 0; i < m * 8u; i++) {
-        if (!parse_u32(next_token(c), &want[i])) return 0;
-    }
-    float out[MAX_L2_M * 8u];
-    if (q4) tier->dot_q4_0_l2(g_w, g_ws2, ap, m, nb, out);
-    else tier->dot_q8_0_l2(g_w, g_ws2, ap, m, nb, out);
-    for (size_t i = 0; i < m * 8u; i++) {
-        if (ampk_f32_bits(out[i]) != want[i]) {
-            report(q4 ? "DL24" : "DL28", idx, ampk_f32_bits(out[i]), want[i]);
-            break;
-        }
-    }
-    return 1;
-}
-
-static int run_dot_f32(cursor *c, const ampk_tier *tier, long idx) {
-    size_t n;
-    uint32_t want;
-    if (!parse_dec(next_token(c), &n) || n == 0 || n > MAX_FLOATS) return 0;
-    g_x = g_xb + (MAX_FLOATS - n);
-    g_y = g_yb + (MAX_FLOATS - n);
-    if (!parse_floats(c, g_x, n) || !parse_floats(c, g_y, n) || !parse_u32(next_token(c), &want)) return 0;
-    float r = tier->dot_f32(g_x, g_y, n);
-    if (ampk_f32_bits(r) != want) report("DF32", idx, ampk_f32_bits(r), want);
-    return 1;
-}
-
-/* DF16 n off w_hex x_0..x_{n-1} want: binary16 x binary32 8-partial dot at byte alignment offset 0..3. */
-static int run_dot_f16(cursor *c, long idx) {
-    size_t n, off;
-    uint32_t want;
-    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
-    if (!parse_dec(next_token(c), &off) || off > 3u) return 0;
-    if (2u * n + off > sizeof g_w_static) return 0;
-    const char *wtok = next_token(c);
-    if (wtok == 0) return 0;
-    g_w = g_wb + (sizeof g_w_static - 2u * n - off);
-    g_x = g_xb + (MAX_FLOATS - n);
-    if (n == 0u) {
-        if (!hx_streq(wtok, "-")) return 0;
-    } else if (!parse_bytes(wtok, g_w, 2u * n)) {
-        return 0;
-    }
-    if (!parse_floats(c, g_x, n) || !parse_u32(next_token(c), &want)) return 0;
-    float r = ampk_dot_f16_f32(g_w, g_x, n);
-    if (ampk_f32_bits(r) != want) report("DF16", idx, ampk_f32_bits(r), want);
-    return 1;
-}
-
-/* SF32 (mode 0), SSQ (mode 1) and SSQD (mode 2): 8-partial sum, sum-of-squares and sum-of-squared-diffs. */
-static int run_sum_f32(cursor *c, long idx, int mode) {
-    size_t n;
-    uint32_t mean_u = 0u, want;
-    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
-    if (mode == 2 && !parse_u32(next_token(c), &mean_u)) return 0;
-    g_x = g_xb + (MAX_FLOATS - n);
-    if (!parse_floats(c, g_x, n) || !parse_u32(next_token(c), &want)) return 0;
-    float r = (mode == 0) ? ampk_sum_f32(g_x, n)
-            : (mode == 1) ? ampk_sum_sq_f32(g_x, n)
-                          : ampk_sum_sq_diff_f32(g_x, ampk_bits_f32(mean_u), n);
-    const char *tag = (mode == 0) ? "SF32" : (mode == 1) ? "SSQ" : "SSQD";
-    if (ampk_f32_bits(r) != want) report(tag, idx, ampk_f32_bits(r), want);
-    return 1;
-}
-
-/* ARSC n a b o_0..o_{n-1} ot_0..ot_{n-1} want_0..want_{n-1}: online-softmax rescale O = O*a + ot*b. */
-static int run_attn_rescale(cursor *c, long idx) {
-    size_t n;
-    uint32_t au, bu;
-    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
-    if (!parse_u32(next_token(c), &au) || !parse_u32(next_token(c), &bu)) return 0;
-    g_x = g_xb + (MAX_FLOATS - n);
-    g_y = g_yb + (MAX_FLOATS - n);
-    if (!parse_floats(c, g_x, n) || !parse_floats(c, g_y, n)) return 0;
-    ampk_attn_rescale_f32(g_x, g_y, ampk_bits_f32(au), ampk_bits_f32(bu), (uint32_t)n);
-    for (size_t i = 0; i < n; i++) {
-        uint32_t want;
-        if (!parse_u32(next_token(c), &want)) return 0;
-        if (ampk_f32_bits(g_x[i]) != want) {
-            report("ARSC", idx, ampk_f32_bits(g_x[i]), want);
-            for (size_t j = i + 1u; j < n; j++) {
-                if (!parse_u32(next_token(c), &want)) return 0;
-            }
-            break;
-        }
-    }
-    return 1;
-}
-
-/* Fill and verify 16 trailing guard floats (64 bytes) past an output float buffer. */
+/* Fill 16 trailing sentinel floats (64 bytes) past a float output buffer. */
 static void guard_f_fill(float *p, size_t n) {
     for (size_t i = 0; i < 16u; i++) p[n + i] = ampk_bits_f32(0xA5A5A5A5u);
 }
-
+/* Check that all 16 trailing sentinel floats remain untouched. */
 static void guard_f_check(const float *p, size_t n, const char *tag, long idx) {
     for (size_t i = 0; i < 16u; i++) {
-        if (ampk_f32_bits(p[n + i]) != 0xA5A5A5A5u) {
-            report(tag, idx, (uint32_t)i, 0xA5A5A5A5u);
-            break;
-        }
+        if (ampk_f32_bits(p[n + i]) != 0xA5A5A5A5u) { report(tag, idx, (uint32_t)i, 0xA5A5A5A5u); break; }
     }
 }
 
-/* ROPE mode hd x_0..x_{hd-1} cos_0..cos_{half-1} sin_0..sin_{half-1} want_0..want_{hd-1}:
- * checks both out-of-place (dst != src) and in-place aliasing (dst == src) bit-exact with guard canaries. */
-static int run_rope(cursor *c, long idx) {
-    size_t mode, hd;
-    if (!parse_dec(next_token(c), &mode) || (mode != 1u && mode != 2u)) return 0;
-    if (!parse_dec(next_token(c), &hd) || (hd & 1u) != 0u || hd == 0u || hd > 512u) return 0;
+/* Run QA8 (q256=0) or QA256 (q256=1) quantization record with trailing guard canary. */
+static int run_qa(bin_cur *c, const ampk_tier *tier, long idx, size_t k, int q256) {
+    size_t blk = q256 ? 256u : 32u, bsz = q256 ? AMPK_A8_256_BYTES : AMPK_A8_32_BYTES;
+    const char *tag = q256 ? "QA256" : "QA8";
+    uint32_t want_status = 0;
+    if (k == 0u || (k % blk) != 0u || k > MAX_FLOATS) return 0;
+    size_t nbytes = (k / blk) * bsz;
+    if (nbytes + GUARD_BYTES > sizeof g_got) return 0;
+    g_x = g_xb + (MAX_FLOATS - k);
+    if (!rd_f32s(c, g_x, k) || !rd_u32(c, &want_status)) return 0;
+    if (want_status == AMPK_OK && !rd_bytes(c, g_want, nbytes)) return 0;
+    guard_b_fill(g_got, nbytes);
+    int rc = q256 ? tier->quant_a8_256(g_x, k, g_got) : tier->quant_a8_32(g_x, k, g_got);
+    guard_b_check(g_got, nbytes, q256 ? "QA256 wrote past output" : "QA8 wrote past output", idx);
+    if ((uint32_t)rc != want_status) {
+        report(q256 ? "QA256 status" : "QA8 status", idx, (uint32_t)rc, want_status);
+    } else if (rc == AMPK_OK) {
+        size_t i = first_difference(g_got, g_want, nbytes);
+        if (i < nbytes) report_byte(tag, idx, i, g_got[i], g_want[i]);
+    }
+    return 1;
+}
+
+/* Run DQ8/DQ4/DQ4K/DQ6K dot product (and split Layout-3 check for K-quants). */
+static int run_dot_qa(bin_cur *c, const ampk_tier *tier, long idx, size_t nb, int tag) {
+    int is_k = (tag == KHV_DQ4K || tag == KHV_DQ6K);
+    size_t max_nb = is_k ? MAX_KBLOCKS : MAX_BLOCKS;
+    size_t wbsz = (tag == KHV_DQ8) ? AMPK_Q8_0_BYTES : (tag == KHV_DQ4) ? AMPK_Q4_0_BYTES
+                : (tag == KHV_DQ4K) ? AMPK_Q4_K_BYTES : AMPK_Q6_K_BYTES;
+    size_t absz = is_k ? AMPK_A8_256_BYTES : AMPK_A8_32_BYTES;
+    if (nb == 0u || nb > max_nb) return 0;
+    size_t wb = nb * wbsz, ab = nb * absz;
+    if (wb > sizeof g_w_static || ab > sizeof g_a_static) return 0;
+    g_w = g_wb + (sizeof g_w_static - wb);
+    g_a = g_ab + (sizeof g_a_static - ab);
+    uint32_t want = 0;
+    if (!rd_bytes(c, g_w, wb) || !rd_bytes(c, g_a, ab) || !rd_u32(c, &want)) return 0;
+    float r = (tag == KHV_DQ8) ? tier->dot_q8_0(g_w, g_a, nb)
+            : (tag == KHV_DQ4) ? tier->dot_q4_0(g_w, g_a, nb)
+            : (tag == KHV_DQ4K) ? tier->dot_q4_k(g_w, g_a, nb) : tier->dot_q6_k(g_w, g_a, nb);
+    const char *nm = (tag == KHV_DQ8) ? "DQ8" : (tag == KHV_DQ4) ? "DQ4" : (tag == KHV_DQ4K) ? "DQ4K" : "DQ6K";
+    if (ampk_f32_bits(r) != want) report(nm, idx, ampk_f32_bits(r), want);
+    if (is_k) {
+        int q6 = (tag == KHV_DQ6K);
+        for (size_t s = 0; s < nb; s++) {
+            if (q6) {
+                AMPK_MEMCPY(g_wq3 + s * AMPK_Q6_K_Q_BYTES, g_w + s * AMPK_Q6_K_BYTES, AMPK_Q6_K_Q_BYTES);
+                AMPK_MEMCPY(g_wh3 + s * AMPK_Q6_K_HDR_BYTES, g_w + s * AMPK_Q6_K_BYTES + AMPK_Q6_K_Q_BYTES, AMPK_Q6_K_HDR_BYTES);
+            } else {
+                AMPK_MEMCPY(g_wh3 + s * AMPK_Q4_K_HDR_BYTES, g_w + s * AMPK_Q4_K_BYTES, AMPK_Q4_K_HDR_BYTES);
+                AMPK_MEMCPY(g_wq3 + s * AMPK_Q4_K_Q_BYTES, g_w + s * AMPK_Q4_K_BYTES + AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_Q_BYTES);
+            }
+        }
+        float r3 = q6 ? tier->dot_q6_k_l3(g_wq3, g_wh3, g_a, nb) : tier->dot_q4_k_l3(g_wq3, g_wh3, g_a, nb);
+        if (ampk_f32_bits(r3) != want) report(q6 ? "DQ6K_L3" : "DQ4K_L3", idx, ampk_f32_bits(r3), want);
+    }
+    return 1;
+}
+
+/* Run DL18/DL14 (Layout 1, m=0) or DL28/DL24 (Layout 2, 1 <= m <= MAX_L2_M). */
+static int run_dot_l12(bin_cur *c, const ampk_tier *tier, long idx, size_t m, size_t nb, int q4, int is_l2) {
+    if (nb == 0u || nb > MAX_L2_NB || (is_l2 ? (m == 0u || m > MAX_L2_M) : (m != 0u))) return 0;
+    size_t qbytes = nb * (is_l2 ? (q4 ? 128u : 256u) : (q4 ? 64u : 128u));
+    size_t sbytes = nb * (is_l2 ? 16u : 8u);
+    size_t abytes = nb * AMPK_A8_32_BYTES;
+    size_t ntok = is_l2 ? m : 1u, nout = is_l2 ? (m * 8u) : 4u;
+    if (qbytes > sizeof g_w_static || sbytes > sizeof g_ws2 || ntok * abytes > sizeof g_a_static) return 0;
+    g_w = g_wb + (sizeof g_w_static - qbytes);
+    g_a = g_ab + (sizeof g_a_static - ntok * abytes);
+    uint32_t want[MAX_L2_M * 8u];
+    float out[MAX_L2_M * 8u];
+    if (!rd_bytes(c, g_w, qbytes) || !rd_bytes(c, g_ws2, sbytes) ||
+        !rd_bytes(c, g_a, ntok * abytes) || !rd_u32s(c, want, nout)) return 0;
+    if (is_l2) {
+        const uint8_t *ap[MAX_L2_M];
+        for (size_t t = 0; t < m; t++) ap[t] = g_a + t * abytes;
+        if (q4) tier->dot_q4_0_l2(g_w, g_ws2, ap, m, nb, out);
+        else tier->dot_q8_0_l2(g_w, g_ws2, ap, m, nb, out);
+    } else {
+        if (q4) tier->dot_q4_0_l1(g_w, g_ws2, g_a, nb, out);
+        else tier->dot_q8_0_l1(g_w, g_ws2, g_a, nb, out);
+    }
+    const char *nm = is_l2 ? (q4 ? "DL24" : "DL28") : (q4 ? "DL14" : "DL18");
+    for (size_t i = 0; i < nout; i++) {
+        if (ampk_f32_bits(out[i]) != want[i]) { report(nm, idx, ampk_f32_bits(out[i]), want[i]); break; }
+    }
+    return 1;
+}
+
+/* Run ROPE (out-of-place + in-place aliasing) with trailing float guard canaries. */
+static int run_rope(bin_cur *c, long idx, size_t mode, size_t hd) {
+    if ((mode != 1u && mode != 2u) || (hd & 1u) != 0u || hd == 0u || hd > 512u) return 0;
     size_t half = hd / 2u;
     g_x = g_xb + (MAX_FLOATS - hd);
-    if (!parse_floats(c, g_x, hd) || !parse_floats(c, g_aux0, half) || !parse_floats(c, g_aux1, half)) return 0;
+    if (!rd_f32s(c, g_x, hd) || !rd_f32s(c, g_aux0, half) || !rd_f32s(c, g_aux1, half) ||
+        c->len - c->pos < hd * 4u) return 0;
     guard_f_fill(g_out_f, hd);
     ampk_rope_head_f32(g_x, g_out_f, g_aux0, g_aux1, (uint32_t)hd, (uint32_t)mode);
     guard_f_check(g_out_f, hd, "ROPE wrote past output", idx);
-    /* Also check in-place aliasing dst == src in g_out_f + 1040 with trailing guard canaries. */
     float *inpl = g_out_f + 1040u;
     AMPK_MEMCPY(inpl, g_x, hd * sizeof(float));
     guard_f_fill(inpl, hd);
@@ -443,8 +284,8 @@ static int run_rope(cursor *c, long idx) {
     guard_f_check(inpl, hd, "ROPE_INPL wrote past output", idx);
     int failed = 0;
     for (size_t i = 0; i < hd; i++) {
-        uint32_t want;
-        if (!parse_u32(next_token(c), &want)) return 0;
+        uint32_t want = 0;
+        if (!rd_u32(c, &want)) return 0;
         if (!failed && ampk_f32_bits(g_out_f[i]) != want) {
             report("ROPE", idx, ampk_f32_bits(g_out_f[i]), want);
             failed = 1;
@@ -457,123 +298,86 @@ static int run_rope(cursor *c, long idx) {
     return 1;
 }
 
-/* SILU n has_up gate_0..gate_{n-1} [up_0..up_{n-1}] want_status [want_0..want_{n-1}]:
- * checks out-of-place & in-place ampk_silu_swiglu_row_f32 with guard canaries, plus 4-wide exp/SiLU. */
-static int run_silu(cursor *c, long idx) {
-    size_t n, has_up;
-    uint32_t want_status;
-    if (!parse_dec(next_token(c), &n) || n > 1024u) return 0;
-    if (!parse_dec(next_token(c), &has_up) || has_up > 1u) return 0;
+/* Run SILU/SWIGLU (out-of-place, dst==gate, dst==up, plus AArch64/Wasm32 4-wide exp/SiLU checks). */
+static int run_silu(bin_cur *c, long idx, size_t has_up, size_t n) {
+    uint32_t want_status = 0;
+    if (n > 1024u || has_up > 1u) return 0;
     g_x = g_xb + (MAX_FLOATS - n);
     g_y = g_yb + (MAX_FLOATS - n);
-    if (!parse_floats(c, g_x, n)) return 0;
-    if (has_up && !parse_floats(c, g_y, n)) return 0;
-    if (!parse_u32(next_token(c), &want_status)) return 0;
+    if (!rd_f32s(c, g_x, n) || (has_up && !rd_f32s(c, g_y, n)) || !rd_u32(c, &want_status)) return 0;
+    if (want_status == AMPK_OK && c->len - c->pos < n * 4u) return 0;
     guard_f_fill(g_out_f, n);
     int rc = ampk_silu_swiglu_row_f32(g_x, has_up ? g_y : NULL, g_out_f, (uint32_t)n);
     guard_f_check(g_out_f, n, "SILU wrote past output", idx);
     if ((uint32_t)rc != want_status) report("SILU status", idx, (uint32_t)rc, want_status);
-    /* Also verify in-place dst == gate (and dst == up when SwiGLU) with guard canaries. */
     float *inpl = g_out_f + 1040u;
     if (n > 0u) AMPK_MEMCPY(inpl, g_x, n * sizeof(float));
     guard_f_fill(inpl, n);
     int rc_in = ampk_silu_swiglu_row_f32(inpl, has_up ? g_y : NULL, inpl, (uint32_t)n);
     guard_f_check(inpl, n, "SILU_INPL wrote past output", idx);
     if ((uint32_t)rc_in != want_status) report("SILU_INPL status", idx, (uint32_t)rc_in, want_status);
-    if (want_status == AMPK_OK) {
-        int failed = 0;
-        for (size_t i = 0; i < n; i++) {
-            uint32_t want;
-            if (!parse_u32(next_token(c), &want)) return 0;
-            if (!failed && ampk_f32_bits(g_out_f[i]) != want) {
-                report(has_up ? "SWIGLU" : "SILU", idx, ampk_f32_bits(g_out_f[i]), want);
-                failed = 1;
-            }
-            if (!failed && ampk_f32_bits(inpl[i]) != want) {
-                report(has_up ? "SWIGLU_INPL" : "SILU_INPL", idx, ampk_f32_bits(inpl[i]), want);
-                failed = 1;
-            }
+    if (want_status != AMPK_OK) return 1;
+    int failed = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t want = 0;
+        if (!rd_u32(c, &want)) return 0;
+        if (!failed && ampk_f32_bits(g_out_f[i]) != want) {
+            report(has_up ? "SWIGLU" : "SILU", idx, ampk_f32_bits(g_out_f[i]), want);
+            failed = 1;
         }
-        if (has_up && !failed && n > 0u) {
-            AMPK_MEMCPY(inpl, g_y, n * sizeof(float));
-            guard_f_fill(inpl, n);
-            int rc_up = ampk_silu_swiglu_row_f32(g_x, inpl, inpl, (uint32_t)n);
-            guard_f_check(inpl, n, "SWIGLU_INPL_UP wrote past output", idx);
-            if (rc_up != AMPK_OK) report("SWIGLU_INPL_UP status", idx, (uint32_t)rc_up, AMPK_OK);
-            for (size_t i = 0; i < n && !failed; i++) {
-                if (ampk_f32_bits(inpl[i]) != ampk_f32_bits(g_out_f[i])) {
-                    report("SWIGLU_INPL_UP", idx, ampk_f32_bits(inpl[i]), ampk_f32_bits(g_out_f[i]));
-                    failed = 1;
-                }
-            }
+        if (!failed && ampk_f32_bits(inpl[i]) != want) {
+            report(has_up ? "SWIGLU_INPL" : "SILU_INPL", idx, ampk_f32_bits(inpl[i]), want);
+            failed = 1;
         }
-#if defined(__aarch64__) || defined(__wasm_simd128__)
-        /* Directly verify total 4-wide ampk_exp_f32x4 and ampk_silu_f32x4 against scalar on every 4-lane chunk. */
-        if (!has_up && !failed) {
-            for (size_t j = 0; j + 4u <= n; j += 4u) {
-                float ev[4], sv[4];
-#if defined(__aarch64__)
-                vst1q_f32(ev, ampk_exp_f32x4(vld1q_f32(g_x + j)));
-                vst1q_f32(sv, ampk_silu_f32x4(vld1q_f32(g_x + j)));
-#else
-                wasm_v128_store(ev, ampk_exp_f32x4(wasm_v128_load(g_x + j)));
-                wasm_v128_store(sv, ampk_silu_f32x4(wasm_v128_load(g_x + j)));
-#endif
-                for (size_t k = 0; k < 4u; k++) {
-                    uint32_t we = ampk_f32_bits(ampk_exp_f32(g_x[j + k]));
-                    if (ampk_f32_bits(ev[k]) != we) {
-                        report("EXP4", idx, ampk_f32_bits(ev[k]), we);
-                        failed = 1;
-                        break;
-                    }
-                    uint32_t ws = ampk_f32_bits(ampk_silu_f32(g_x[j + k]));
-                    if (ampk_f32_bits(sv[k]) != ws) {
-                        report("SILU4", idx, ampk_f32_bits(sv[k]), ws);
-                        failed = 1;
-                        break;
-                    }
-                }
-                if (failed) break;
-            }
-        }
-#endif
-    } else {
-        const char *dash = next_token(c);
-        if (dash == 0 || !hx_streq(dash, "-")) return 0;
     }
+    if (has_up && !failed && n > 0u) {
+        AMPK_MEMCPY(inpl, g_y, n * sizeof(float));
+        guard_f_fill(inpl, n);
+        int rc_up = ampk_silu_swiglu_row_f32(g_x, inpl, inpl, (uint32_t)n);
+        guard_f_check(inpl, n, "SWIGLU_INPL_UP wrote past output", idx);
+        if (rc_up != AMPK_OK) report("SWIGLU_INPL_UP status", idx, (uint32_t)rc_up, AMPK_OK);
+        for (size_t i = 0; i < n && !failed; i++) {
+            if (ampk_f32_bits(inpl[i]) != ampk_f32_bits(g_out_f[i])) {
+                report("SWIGLU_INPL_UP", idx, ampk_f32_bits(inpl[i]), ampk_f32_bits(g_out_f[i]));
+                failed = 1;
+            }
+        }
+    }
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+    if (!has_up && !failed) {
+        for (size_t j = 0; j + 4u <= n && !failed; j += 4u) {
+            float ev[4], sv[4];
+#if defined(__aarch64__)
+            vst1q_f32(ev, ampk_exp_f32x4(vld1q_f32(g_x + j)));
+            vst1q_f32(sv, ampk_silu_f32x4(vld1q_f32(g_x + j)));
+#else
+            wasm_v128_store(ev, ampk_exp_f32x4(wasm_v128_load(g_x + j)));
+            wasm_v128_store(sv, ampk_silu_f32x4(wasm_v128_load(g_x + j)));
+#endif
+            for (size_t k = 0; k < 4u; k++) {
+                uint32_t we = ampk_f32_bits(ampk_exp_f32(g_x[j + k])), ws = ampk_f32_bits(ampk_silu_f32(g_x[j + k]));
+                if (ampk_f32_bits(ev[k]) != we) { report("EXP4", idx, ampk_f32_bits(ev[k]), we); failed = 1; break; }
+                if (ampk_f32_bits(sv[k]) != ws) { report("SILU4", idx, ampk_f32_bits(sv[k]), ws); failed = 1; break; }
+            }
+        }
+    }
+#endif
     return 1;
 }
 
-/* F2H4 n off x_0..x_{n-1} want_status payload: checks ampk_store_f16_row at alignment offset 0..3. */
-static int run_f2h4(cursor *c, long idx) {
-    size_t n, off;
-    uint32_t want_status;
-    if (!parse_dec(next_token(c), &n) || n > MAX_FLOATS) return 0;
-    if (!parse_dec(next_token(c), &off) || off > 3u) return 0;
+/* Run F2H4 store at alignment offset 0..3 with trailing guard canary. */
+static int run_f2h4(bin_cur *c, long idx, size_t off, size_t n) {
+    uint32_t want_status = 0;
+    if (n > MAX_FLOATS || off > 3u) return 0;
     size_t nbytes = 2u * n;
     if (nbytes + off + GUARD_BYTES > sizeof g_got) return 0;
     g_x = g_xb + (MAX_FLOATS - n);
-    if (!parse_floats(c, g_x, n) || !parse_u32(next_token(c), &want_status)) return 0;
-    const char *payload = next_token(c);
-    if (payload == 0) return 0;
-    if (want_status == AMPK_OK) {
-        if (n == 0u) {
-            if (!hx_streq(payload, "-")) return 0;
-        } else if (!parse_bytes(payload, g_want, nbytes)) {
-            return 0;
-        }
-    } else if (!hx_streq(payload, "-")) {
-        return 0;
-    }
+    if (!rd_f32s(c, g_x, n) || !rd_u32(c, &want_status)) return 0;
+    if (want_status == AMPK_OK && nbytes > 0u && !rd_bytes(c, g_want, nbytes)) return 0;
     uint8_t *dst = g_got + off;
-    for (size_t i = 0; i < GUARD_BYTES; i++) dst[nbytes + i] = GUARD_FILL;
+    guard_b_fill(dst, nbytes);
     int rc = ampk_store_f16_row(g_x, dst, (uint32_t)n);
-    for (size_t i = 0; i < GUARD_BYTES; i++) {
-        if (dst[nbytes + i] != GUARD_FILL) {
-            report("F2H4 wrote past output", idx, (uint32_t)i, GUARD_FILL);
-            break;
-        }
-    }
+    guard_b_check(dst, nbytes, "F2H4 wrote past output", idx);
     if ((uint32_t)rc != want_status) {
         report("F2H4 status", idx, (uint32_t)rc, want_status);
     } else if (rc == AMPK_OK && nbytes > 0u) {
@@ -583,87 +387,113 @@ static int run_f2h4(cursor *c, long idx) {
     return 1;
 }
 
-/* MAX a b r, MIN a b r and RELU a r: the comparison helpers' exact bits, signed zeros included. */
-static int run_cmp(cursor *c, const char *kind, long idx) {
-    uint32_t a, b = 0, want;
-    int unary = hx_streq(kind, "RELU");
-    if (!parse_u32(next_token(c), &a) || (!unary && !parse_u32(next_token(c), &b)) ||
-        !parse_u32(next_token(c), &want)) {
-        return 0;
-    }
-    float x = ampk_bits_f32(a), y = ampk_bits_f32(b), r;
-    if (unary) {
-        r = ampk_relu(x);
-    } else if (hx_streq(kind, "MAX")) {
-        r = ampk_fmax(x, y);
-    } else {
-        r = ampk_fmin(x, y);
-    }
-    if (ampk_f32_bits(r) != want) report(kind, idx, ampk_f32_bits(r), want);
-    return 1;
-}
-
-static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long idx) {
-    uint32_t a, b;
-    if (hx_streq(kind, "H2F")) {
-        if (!parse_u32(next_token(c), &a) || !parse_u32(next_token(c), &b) || a > 0xFFFFu) return 0;
+/* Decode, validate the 8-byte header of, and dispatch one KHV1 binary record. */
+static int run_record(bin_cur *c, const ampk_tier *tier, long idx) {
+    if (c->len - c->pos < 8u) return 0;
+    uint8_t tag = c->buf[c->pos], aux = c->buf[c->pos + 1];
+    c->pos += 2u;
+    uint16_t rsv = 0;
+    uint32_t n32 = 0;
+    if (!rd_u16(c, &rsv) || !rd_u32(c, &n32) || rsv != 0u) return 0;
+    size_t n = (size_t)n32;
+    uint32_t a = 0, b = 0, want = 0;
+    switch (tag) {
+    case KHV_H2F: {
+        if (aux != 0u || n != 0u || !rd_u32(c, &a) || !rd_u32(c, &want) || a > 0xFFFFu) return 0;
         uint32_t got = ampk_f32_bits(ampk_f16_to_f32((uint16_t)a));
-        if (got != b) report("H2F", idx, got, b);
+        if (got != want) report("H2F", idx, got, want);
         return 1;
     }
-    if (hx_streq(kind, "F2H")) {
-        if (!parse_u32(next_token(c), &a) || !parse_u32(next_token(c), &b) || b > 0xFFFFu) return 0;
+    case KHV_F2H: {
+        if (aux != 0u || n != 0u || !rd_u32(c, &a) || !rd_u32(c, &want) || want > 0xFFFFu) return 0;
         uint32_t got = ampk_f32_to_f16(ampk_bits_f32(a));
-        if (got != b) report("F2H", idx, got, b);
+        if (got != want) report("F2H", idx, got, want);
         return 1;
     }
-    if (hx_streq(kind, "QA8")) return run_qa8(c, tier, idx);
-    if (hx_streq(kind, "QA256")) return run_qa256(c, tier, idx);
-    if (hx_streq(kind, "DQ8")) return run_dot_q(c, tier, idx, 0);
-    if (hx_streq(kind, "DQ4")) return run_dot_q(c, tier, idx, 1);
-    if (hx_streq(kind, "DQ4K")) return run_dot_k(c, tier, idx, 0);
-    if (hx_streq(kind, "DQ6K")) return run_dot_k(c, tier, idx, 1);
-    if (hx_streq(kind, "DL18")) return run_dot_l1(c, tier, idx, 0);
-    if (hx_streq(kind, "DL14")) return run_dot_l1(c, tier, idx, 1);
-    if (hx_streq(kind, "DL28")) return run_dot_l2(c, tier, idx, 0);
-    if (hx_streq(kind, "DL24")) return run_dot_l2(c, tier, idx, 1);
-    if (hx_streq(kind, "DF32")) return run_dot_f32(c, tier, idx);
-    if (hx_streq(kind, "DF16")) return run_dot_f16(c, idx);
-    if (hx_streq(kind, "SF32")) return run_sum_f32(c, idx, 0);
-    if (hx_streq(kind, "SSQ")) return run_sum_f32(c, idx, 1);
-    if (hx_streq(kind, "SSQD")) return run_sum_f32(c, idx, 2);
-    if (hx_streq(kind, "ARSC")) return run_attn_rescale(c, idx);
-    if (hx_streq(kind, "ROPE")) return run_rope(c, idx);
-    if (hx_streq(kind, "SILU")) return run_silu(c, idx);
-    if (hx_streq(kind, "F2H4")) return run_f2h4(c, idx);
-    if (hx_streq(kind, "MAX") || hx_streq(kind, "MIN") || hx_streq(kind, "RELU")) return run_cmp(c, kind, idx);
-    return 0;
+    case KHV_QA8: return aux == 0u && run_qa(c, tier, idx, n, 0);
+    case KHV_QA256: return aux == 0u && run_qa(c, tier, idx, n, 1);
+    case KHV_DQ8: case KHV_DQ4: case KHV_DQ4K: case KHV_DQ6K:
+        return aux == 0u && run_dot_qa(c, tier, idx, n, tag);
+    case KHV_DL18: case KHV_DL14: return run_dot_l12(c, tier, idx, aux, n, tag == KHV_DL14, 0);
+    case KHV_DL28: case KHV_DL24: return run_dot_l12(c, tier, idx, aux, n, tag == KHV_DL24, 1);
+    case KHV_DF32: {
+        if (aux != 0u || n == 0u || n > MAX_FLOATS) return 0;
+        g_x = g_xb + (MAX_FLOATS - n);
+        g_y = g_yb + (MAX_FLOATS - n);
+        if (!rd_f32s(c, g_x, n) || !rd_f32s(c, g_y, n) || !rd_u32(c, &want)) return 0;
+        uint32_t got = ampk_f32_bits(tier->dot_f32(g_x, g_y, n));
+        if (got != want) report("DF32", idx, got, want);
+        return 1;
+    }
+    case KHV_DF16: {
+        if (aux > 3u || n > MAX_FLOATS || 2u * n + aux > sizeof g_w_static) return 0;
+        g_w = g_wb + (sizeof g_w_static - 2u * n - aux);
+        g_x = g_xb + (MAX_FLOATS - n);
+        if (!rd_bytes(c, g_w, 2u * n) || !rd_f32s(c, g_x, n) || !rd_u32(c, &want)) return 0;
+        uint32_t got = ampk_f32_bits(ampk_dot_f16_f32(g_w, g_x, n));
+        if (got != want) report("DF16", idx, got, want);
+        return 1;
+    }
+    case KHV_SF32: case KHV_SSQ: case KHV_SSQD: {
+        if (aux != 0u || n > MAX_FLOATS) return 0;
+        if (tag == KHV_SSQD && !rd_u32(c, &a)) return 0;
+        g_x = g_xb + (MAX_FLOATS - n);
+        if (!rd_f32s(c, g_x, n) || !rd_u32(c, &want)) return 0;
+        float r = (tag == KHV_SF32) ? ampk_sum_f32(g_x, n)
+                : (tag == KHV_SSQ) ? ampk_sum_sq_f32(g_x, n) : ampk_sum_sq_diff_f32(g_x, ampk_bits_f32(a), n);
+        if (ampk_f32_bits(r) != want)
+            report(tag == KHV_SF32 ? "SF32" : tag == KHV_SSQ ? "SSQ" : "SSQD", idx, ampk_f32_bits(r), want);
+        return 1;
+    }
+    case KHV_ARSC: {
+        if (aux != 0u || n > MAX_FLOATS || !rd_u32(c, &a) || !rd_u32(c, &b)) return 0;
+        g_x = g_xb + (MAX_FLOATS - n);
+        g_y = g_yb + (MAX_FLOATS - n);
+        if (!rd_f32s(c, g_x, n) || !rd_f32s(c, g_y, n) || c->len - c->pos < n * 4u) return 0;
+        ampk_attn_rescale_f32(g_x, g_y, ampk_bits_f32(a), ampk_bits_f32(b), (uint32_t)n);
+        int failed = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (!rd_u32(c, &want)) return 0;
+            if (!failed && ampk_f32_bits(g_x[i]) != want) { report("ARSC", idx, ampk_f32_bits(g_x[i]), want); failed = 1; }
+        }
+        return 1;
+    }
+    case KHV_ROPE: return run_rope(c, idx, aux, n);
+    case KHV_SILU: return run_silu(c, idx, aux, n);
+    case KHV_F2H4: return run_f2h4(c, idx, aux, n);
+    case KHV_MAX: case KHV_MIN: case KHV_RELU: {
+        if (aux != 0u || n != 0u || !rd_u32(c, &a) || (tag != KHV_RELU && !rd_u32(c, &b)) || !rd_u32(c, &want)) return 0;
+        float r = (tag == KHV_RELU) ? ampk_relu(ampk_bits_f32(a))
+                : (tag == KHV_MAX) ? ampk_fmax(ampk_bits_f32(a), ampk_bits_f32(b))
+                                   : ampk_fmin(ampk_bits_f32(a), ampk_bits_f32(b));
+        if (ampk_f32_bits(r) != want)
+            report(tag == KHV_RELU ? "RELU" : tag == KHV_MAX ? "MAX" : "MIN", idx, ampk_f32_bits(r), want);
+        return 1;
+    }
+    default: return 0;
+    }
 }
 
-/* The record loop, run inside the FP-environment bracket (ampk_fenv_call). */
 typedef struct {
-    cursor *c;
+    bin_cur *c;
     const ampk_tier *tier;
     long n;
     int malformed;
 } run_ctx;
 
+/* Execute all KHV1 records inside ampk_fenv_call. */
 static int run_records(void *ctx) {
     run_ctx *rc = ctx;
     if (rc->tier->quant_a8_32(g_x, 33, g_got) != AMPK_ERR_ARG) report("QA8 k = 33 status", 0, 0, AMPK_ERR_ARG);
     if (rc->tier->quant_a8_256(g_x, 257, g_got) != AMPK_ERR_ARG) report("QA256 k = 257 status", 0, 0, AMPK_ERR_ARG);
-    const char *kind;
-    while ((kind = next_token(rc->c)) != 0) {
+    while (rc->c->pos < rc->c->len) {
         rc->n++;
-        if (!run_record(rc->c, rc->tier, kind, rc->n)) {
-            rc->malformed = 1;
-            break;
-        }
+        if (!run_record(rc->c, rc->tier, rc->n)) { rc->malformed = 1; break; }
     }
     return 0;
 }
 
-/* Run a whole vector file: "COUNT n" first, then exactly n records. Returns 0, 1 (mismatch) or 2. */
+/* Run a KHV1 binary vector file ("KHV1" + u32 count + records). Returns 0, 1 (mismatch), or 2 (format/setup). */
 int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     const ampk_tier *tier = ampk_find_tier(tier_name);
     n_fail = 0;
@@ -680,17 +510,15 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
         hx_puts(2, "[FAIL] unknown or unavailable tier\n");
         return 2;
     }
-    for (size_t i = 0; i < len; i++) {
-        if (buf[i] == '\0') {
-            hx_puts(2, "[FAIL] vector file holds a NUL byte\n");
-            return 2;
-        }
+    bin_cur c = {(const uint8_t *)buf, 0u, len};
+    uint32_t want_count = 0;
+    if (buf == 0 || len < 8u || c.buf[0] != 'K' || c.buf[1] != 'H' || c.buf[2] != 'V' || c.buf[3] != '1') {
+        hx_puts(2, "[FAIL] vector file lacks a valid KHV1 header\n");
+        return 2;
     }
-    cursor c = {buf, 0, len};
-    size_t want_count;
-    const char *head = next_token(&c);
-    if (head == 0 || !hx_streq(head, "COUNT") || !parse_dec(next_token(&c), &want_count) || want_count == 0) {
-        hx_puts(2, "[FAIL] vector file lacks a COUNT header\n");
+    c.pos = 4u;
+    if (!rd_u32(&c, &want_count) || want_count == 0u) {
+        hx_puts(2, "[FAIL] vector file lacks a valid KHV1 header\n");
         return 2;
     }
     uint64_t c0 = 0, s0 = 0, c1 = 0, s1 = 0;
@@ -700,23 +528,21 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
     ampk_fenv_read(&c0, &s0);
     run_ctx rc = {&c, tier, 0, 0};
     ampk_fenv_call(run_records, &rc);
-    long n = rc.n;
-    int malformed = rc.malformed;
     ampk_fenv_read(&c1, &s1);
 #if !defined(HX_NO_FENV)
     hx_fenv_set(HX_CONTRACT_CONTROL, 0);
 #endif
     if (c1 != c0) report("caller control register after the bracket", 0, (uint32_t)c1, (uint32_t)c0);
     if (s1 != s0) report("caller status register after the bracket", 0, (uint32_t)s1, (uint32_t)s0);
-    if (malformed) {
+    if (rc.malformed) {
         hx_puts(2, "[FAIL] malformed vector record ");
-        hx_put_dec(2, (uint64_t)n);
+        hx_put_dec(2, (uint64_t)rc.n);
         hx_puts(2, "\n");
         return 2;
     }
-    if ((size_t)n != want_count) {
+    if ((size_t)rc.n != (size_t)want_count) {
         hx_puts(2, "[FAIL] record count ");
-        hx_put_dec(2, (uint64_t)n);
+        hx_put_dec(2, (uint64_t)rc.n);
         hx_puts(2, " differs from the COUNT header\n");
         return 2;
     }
@@ -727,21 +553,21 @@ int harness_run(char *buf, size_t len, const char *tier_name, int hostile) {
         return 1;
     }
     hx_puts(1, "[PASS] ");
-    hx_put_dec(1, (uint64_t)n);
+    hx_put_dec(1, (uint64_t)rc.n);
     hx_puts(1, " kernel records bit-exact (tier ");
     hx_puts(1, tier->name);
     hx_puts(1, hostile ? ", hostile caller environment restored)\n" : ")\n");
     return 0;
 }
 
-/* Entry: VECTOR_FILE [TIER], the tier defaulting to "scalar". */
+/* Entry: VECTOR_FILE [TIER [--hostile]], tier defaulting to "scalar". */
 int hx_main(int argc, char **argv) {
     int hostile = argc == 4 && hx_streq(argv[3], "--hostile");
     if (argc < 2 || argc > 4 || (argc == 4 && !hostile)) {
         hx_puts(2, "usage: kernels_harness VECTOR_FILE [TIER [--hostile]]\n");
         return 2;
     }
-    char *buf;
+    char *buf = 0;
     long len = hx_read_file(argv[1], &buf);
     if (len < 0) {
         hx_puts(2, "[FAIL] cannot read the vector file\n");
