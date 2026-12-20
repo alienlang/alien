@@ -1,283 +1,72 @@
 /**
- * Dedicated Worker shell for AlienDB Mobile (Storage Design §§8, 9; Design §5.6).
- *
- * Manages:
- * - Per-Worker slot & memory admission (default 4 open slots, Stage 1 + Stage 2 reservations
- *   held through failed-open cleanup and trap drain).
- * - One WebAssembly.Instance per open database with handle incarnation fencing.
- * - Shell-owned per-log append/flush LSN ledger & complete Section 9 trap drain
- *   (unknown-outcome for pending calls, await in-flight storage ops, flush appended frames or
- *   emit durability-lost in full/normal mode, 0 flushes in none mode, end streams, close handles,
- *   drop instance, release Web Lock, release memory reservation).
- * - Can run both inside a browser Dedicated Worker (`self.onmessage`) and directly in Node/tests.
+ * Dedicated Worker shell for AlienDB Mobile (Storage Design sections 8, 9; Design section 5.6).
+ * Pure binary parsers, ADMN/ADMS/ADRS structural validators, CRC32C, and record codecs
+ * are routed through compiled Pure-.aln Wasm32 (`admp_codec.mjs` / `web_codec.wasm`).
+ * Keeps JS strictly to Web Worker lifecycle, serial queueing, incarnation fencing,
+ * OPFS I/O orchestration, Section 9 trap drain, and MessagePort RPC dispatch.
  */
 
 import {
-  ADMP_WASM_TOTAL_CAP,
-  ADMQ_MAX_BYTES,
-  ADMR_MAX_BYTES,
   ADMS_MAX_FILE_BYTES,
   ADMS_MIN_BYTES,
   ADMS_V2_MAX_FILE_BYTES,
   ADMS_V2_MIN_BYTES,
+  ADMQ_MAX_BYTES,
+  ADMR_MAX_BYTES,
   AlienDBError,
   DUR_CLASS_NONE,
-  DUR_CLASS_TERM,
   DUR_MODE_FULL,
   DUR_MODE_NONE,
-  DUR_MODE_NORMAL,
   OP,
-  PROFILE_CORE,
-  PROFILE_FULL,
-  PROFILE_LOCAL,
-  PROFILE_SEARCH,
   assertI61,
   assertU60,
   crc32c,
   crc32cUpdate,
   durModeFromName,
   errorCodeFromStatus,
+  findManifestSegMeta,
+  hasWebCodec,
+  initWebCodec,
+  isEngineFileName,
+  isSealedManifestSlotBytes,
+  readU16LE,
+  readU32LE,
+  readU64LE,
+  verifyAdrsFullStructSh,
+  verifySealedInnerV1,
 } from './admp_codec.mjs';
-import { OpfsAdapter } from './opfs_adapter.mjs';
+import { OpfsAdapter, isProtectedDbFile } from './opfs_adapter.mjs';
 import { WasmBridge, WasmSealBridge, profileLevelFromName } from './wasm_bridge.mjs';
 
-function isSealedManifestSlotBytes(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 65536) return false;
-  if (bytes[0] !== 0x41 || bytes[1] !== 0x44 || bytes[2] !== 0x4d || bytes[3] !== 0x4e) return false;
-  const ver = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
-  if (ver !== 1) return false;
-  const flags = bytes[18] | (bytes[19] << 8);
-  // Sealed ADME v1 manifests set bit 0 AND non-zero suite bits 1..3 (0x0003); unsealed ADMS v2 uses 0x0001.
-  return (flags & 1) !== 0 && (flags & 0x000e) !== 0;
-}
+export const DEFAULT_MAX_SLOTS = 4;
+export const DEFAULT_WORKER_MEMORY_BUDGET = 256 * 1024 * 1024;
+export const DEFAULT_DB_HEAP_BUDGET = 16 * 1024 * 1024;
+export const DEFAULT_GC_HEADROOM = 1 * 1024 * 1024;
+export const STATIC_QUARANTINE_OVERHEAD = 8 * 1024;
+export const BOOTSTRAP_ALLOWANCE = 256 * 1024;
+export const DESTROY_ALLOWANCE = 256 * 1024;
+export const BASE_WASM_RUNTIME_OVERHEAD = 2 * 1024 * 1024;
 
-function u16LELocal(b, off) {
-  return (b[off] | (b[off + 1] << 8)) >>> 0;
-}
+const WEB_CHUNK_BYTES = 1048576;
+const WEB_MAX_SEALED_SEG_BYTES = 67371192;
 
-function u32LELocal(b, off) {
-  return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
-}
+const defaultRandomBytes = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+const randomU60 = (rng) => {
+  const b = rng(8);
+  const v = (BigInt(readU32LE(b, 4) & 0x0fffffff) << 32n) | BigInt(readU32LE(b, 0));
+  return v === 0n ? 1n : v;
+};
 
-function u64LELocal(b, off) {
-  return BigInt(u32LELocal(b, off)) | (BigInt(u32LELocal(b, off + 4)) << 32n);
-}
-
-/** Deep-clone an Mv argument tree synchronously so caller mutations while queued can never smuggle blocked ops. */
+/** Deep-clone and freeze an Mv argument tree synchronously so queued caller mutations cannot smuggle blocked ops. */
 function cloneMvSnapshot(v, depth = 0) {
-  if (depth > 16) {
-    throw new AlienDBError('bad-arg', 'maintain arguments exceed maximum nesting depth');
-  }
+  if (depth > 16) throw new AlienDBError('bad-arg', 'maintain arguments exceed maximum nesting depth');
   if (v === null || v === undefined || typeof v === 'boolean' || typeof v === 'bigint' ||
-      typeof v === 'number' || typeof v === 'string') {
-    return v;
-  }
-  if (v instanceof Uint8Array) {
-    return new Uint8Array(v);
-  }
-  if (Array.isArray(v)) {
-    const out = new Array(v.length);
-    for (let i = 0; i < v.length; i++) {
-      out[i] = cloneMvSnapshot(v[i], depth + 1);
-    }
-    return Object.freeze(out);
-  }
+      typeof v === 'number' || typeof v === 'string') return v;
+  if (v instanceof Uint8Array) return new Uint8Array(v);
+  if (Array.isArray(v)) return Object.freeze(v.map((x) => cloneMvSnapshot(x, depth + 1)));
   throw new AlienDBError('bad-arg', 'unsupported value type in maintain arguments');
 }
 
-/** Parse expected SegEntry length & CRC32C for segName from a 64 KiB ADMN manifest slot. */
-function findManifestSegMeta(slot, segName) {
-  if (!(slot instanceof Uint8Array) || slot.byteLength !== 65536) return null;
-  if (slot[0] !== 0x41 || slot[1] !== 0x44 || slot[2] !== 0x4d || slot[3] !== 0x4e) return null;
-  const ns = u16LELocal(slot, 88);
-  const ng = u16LELocal(slot, 90);
-  const enc = new TextEncoder().encode(segName);
-  let off = 96 + ns * 12;
-  for (let i = 0; i < ng; i++) {
-    if (off + 72 > 65532) return null;
-    const nlen = u16LELocal(slot, off + 4);
-    if (nlen === enc.length && nlen <= 32) {
-      let eq = true;
-      for (let j = 0; j < nlen; j++) {
-        if (slot[off + 6 + j] !== enc[j]) { eq = false; break; }
-      }
-      if (eq) {
-        return {
-          length: Number(u64LELocal(slot, off + 40)),
-          crc32c: u32LELocal(slot, off + 48),
-        };
-      }
-    }
-    off += 72;
-  }
-  return null;
-}
-
-const I61_MIN_BIG = -(1n << 60n);
-
-/** Decode canonical signed 61-bit LE integer from 8 bytes; returns null on non-canonical top 4 bits. */
-function decodeCanonicalI61LE(buf, off) {
-  const lo = u32LELocal(buf, off);
-  const hi = u32LELocal(buf, off + 4);
-  const top4 = (hi & 0xf0000000) >>> 0;
-  if (top4 === 0) return (BigInt(hi) << 32n) | BigInt(lo);
-  if (top4 === 0xf0000000) {
-    const low60 = (BigInt(hi & 0x0fffffff) << 32n) | BigInt(lo);
-    return I61_MIN_BIG + low60;
-  }
-  return null;
-}
-
-/** Full ADRS v2 structural validator over an in-memory payload Uint8Array (header, ADSC, directory, PKs, offsets). */
-function verifyAdrsFullStructMem(pay, payLen) {
-  if (!(pay instanceof Uint8Array) || payLen < 24 || pay.byteLength < payLen) return false;
-  if (pay[0] !== 0x41 || pay[1] !== 0x44 || pay[2] !== 0x52 || pay[3] !== 0x53) return false;
-  if (u32LELocal(pay, 4) !== 2) return false;
-  const nt = u32LELocal(pay, 8);
-  const dirOff = u32LELocal(pay, 12);
-  const rowsOff = u32LELocal(pay, 16);
-  const slen = u32LELocal(pay, 20);
-  if (nt > 256 || slen < 14) return false;
-  const expDir = 24 + slen;
-  const expRows = expDir + nt * 24;
-  if (dirOff !== expDir || rowsOff !== expRows || expRows > payLen) return false;
-  if (pay[24] !== 0x41 || pay[25] !== 0x44 || pay[26] !== 0x53 || pay[27] !== 0x43 ||
-      u32LELocal(pay, 28) !== 1) {
-    return false;
-  }
-  let prevEnd = expRows;
-  let prevTid = 0n;
-  for (let i = 0; i < nt; i++) {
-    const deOff = dirOff + i * 24;
-    const tid = decodeCanonicalI61LE(pay, deOff);
-    if (tid === null || tid <= prevTid || tid > 2147483647n) return false;
-    const nrows = u32LELocal(pay, deOff + 8);
-    const pkOff = u32LELocal(pay, deOff + 12);
-    const offsOff = u32LELocal(pay, deOff + 16);
-    const endOff = u32LELocal(pay, deOff + 20);
-    if (nrows > 1000000 || pkOff !== prevEnd) return false;
-    const expOffs = pkOff + nrows * 8;
-    const dataStart = expOffs + (nrows + 1) * 4;
-    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen || endOff - dataStart < nrows * 2) return false;
-    let prevPk = null;
-    for (let j = 0; j < nrows; j++) {
-      const pk = decodeCanonicalI61LE(pay, pkOff + j * 8);
-      if (pk === null || (prevPk !== null && pk <= prevPk)) return false;
-      prevPk = pk;
-    }
-    let prevO = u32LELocal(pay, offsOff);
-    if (prevO !== dataStart) return false;
-    for (let j = 1; j <= nrows; j++) {
-      const oi = u32LELocal(pay, offsOff + j * 4);
-      if (oi < prevO || oi > endOff) return false;
-      prevO = oi;
-    }
-    if (prevO !== endOff) return false;
-    prevTid = tid;
-    prevEnd = endOff;
-  }
-  return prevEnd === payLen;
-}
-
-/** Bounded full ADRS v2 structural validator over a SyncAccessHandle (payload starts at file offset 80). */
-function verifyAdrsFullStructSh(sh, payLen, chunkBuf) {
-  if (payLen < 24) return false;
-  const readExact = (off, len) => {
-    const b = new Uint8Array(len);
-    return sh.read(b, { at: off }) === len ? b : null;
-  };
-  const hdr = readExact(80, 24);
-  if (!hdr || hdr[0] !== 0x41 || hdr[1] !== 0x44 || hdr[2] !== 0x52 || hdr[3] !== 0x53) return false;
-  if (u32LELocal(hdr, 4) !== 2) return false;
-  const nt = u32LELocal(hdr, 8);
-  const dirOff = u32LELocal(hdr, 12);
-  const rowsOff = u32LELocal(hdr, 16);
-  const slen = u32LELocal(hdr, 20);
-  if (nt > 256 || slen < 14) return false;
-  const expDir = 24 + slen;
-  const expRows = expDir + nt * 24;
-  if (dirOff !== expDir || rowsOff !== expRows || expRows > payLen) return false;
-  const scHdr = readExact(80 + 24, 8);
-  if (!scHdr || scHdr[0] !== 0x41 || scHdr[1] !== 0x44 || scHdr[2] !== 0x53 || scHdr[3] !== 0x43 ||
-      u32LELocal(scHdr, 4) !== 1) {
-    return false;
-  }
-  let prevEnd = expRows;
-  let prevTid = 0n;
-  for (let i = 0; i < nt; i++) {
-    const de = readExact(80 + dirOff + i * 24, 24);
-    if (!de) return false;
-    const tid = decodeCanonicalI61LE(de, 0);
-    if (tid === null || tid <= prevTid || tid > 2147483647n) return false;
-    const nrows = u32LELocal(de, 8);
-    const pkOff = u32LELocal(de, 12);
-    const offsOff = u32LELocal(de, 16);
-    const endOff = u32LELocal(de, 20);
-    if (nrows > 1000000 || pkOff !== prevEnd) return false;
-    const expOffs = pkOff + nrows * 8;
-    const dataStart = expOffs + (nrows + 1) * 4;
-    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen || endOff - dataStart < nrows * 2) return false;
-    let prevPk = null;
-    let remPks = nrows;
-    let curPkOff = 80 + pkOff;
-    while (remPks > 0) {
-      const batch = Math.min(8192, remPks);
-      const view = chunkBuf.subarray(0, batch * 8);
-      if (sh.read(view, { at: curPkOff }) !== batch * 8) return false;
-      for (let j = 0; j < batch; j++) {
-        const pk = decodeCanonicalI61LE(view, j * 8);
-        if (pk === null || (prevPk !== null && pk <= prevPk)) return false;
-        prevPk = pk;
-      }
-      curPkOff += batch * 8;
-      remPks -= batch;
-    }
-    let prevO = dataStart;
-    let remOffs = nrows + 1;
-    let curOOff = 80 + offsOff;
-    let firstO = true;
-    while (remOffs > 0) {
-      const batch = Math.min(16384, remOffs);
-      const view = chunkBuf.subarray(0, batch * 4);
-      if (sh.read(view, { at: curOOff }) !== batch * 4) return false;
-      for (let j = 0; j < batch; j++) {
-        const oi = u32LELocal(view, j * 4);
-        if (firstO) {
-          if (oi !== dataStart) return false;
-          firstO = false;
-        } else if (oi < prevO || oi > endOff) {
-          return false;
-        }
-        prevO = oi;
-      }
-      curOOff += batch * 4;
-      remOffs -= batch;
-    }
-    if (prevO !== endOff) return false;
-    prevTid = tid;
-    prevEnd = endOff;
-  }
-  return prevEnd === payLen;
-}
-
-/** Verify inner ADMS v1 plaintext (exact length, kind, version=1, 3-way trailer, full ADRS structure for ROWS). */
-function verifySealedInnerV1(pt, expLen, expCrc, expKind = 2) {
-  if (!(pt instanceof Uint8Array) || pt.byteLength < ADMS_MIN_BYTES ||
-      pt.byteLength > ADMS_MAX_FILE_BYTES || pt.byteLength !== expLen) {
-    return false;
-  }
-  if (pt[0] !== 0x41 || pt[1] !== 0x44 || pt[2] !== 0x4d || pt[3] !== 0x53) return false;
-  if (u32LELocal(pt, 4) !== 1 || pt[8] !== expKind || pt[9] !== 0 || pt[10] !== 0 || pt[11] !== 0) return false;
-  const payLen = Number(u64LELocal(pt, 64));
-  if (84 + payLen !== expLen) return false;
-  const computed = crc32c(pt, 0, pt.byteLength - 4);
-  const stored = u32LELocal(pt, pt.byteLength - 4);
-  if (computed !== stored || computed !== (expCrc >>> 0)) return false;
-  if (expKind === 2 && !verifyAdrsFullStructMem(pt.subarray(80, 80 + payLen), payLen)) return false;
-  return true;
-}
-
-/** Parse and validate openVerify option ('full' | 'lazy-block' | 0 | 1 | 2) -> integer code (0, 1, 2). */
 function parseOpenVerifyOpt(v) {
   if (v === undefined || v === null || v === 0) return 0;
   if (v === 'full' || v === 1) return 1;
@@ -285,7 +74,6 @@ function parseOpenVerifyOpt(v) {
   throw new AlienDBError('bad-arg', `invalid openVerify option: ${String(v)}`);
 }
 
-/** Parse and validate segFormat option (1 | 2 | 0 | undefined) -> integer code (0, 1, 2). */
 function parseSegFormatOpt(v) {
   if (v === undefined || v === null || v === 0) return 0;
   if (v === 1 || v === 1n) return 1;
@@ -304,35 +92,19 @@ function sealSegKindFromName(fname) {
 }
 
 function sealSegKindFromAdms(bytes, fallback = 0) {
-  if (
-    bytes instanceof Uint8Array &&
-    bytes.byteLength >= 9 &&
-    bytes[0] === 0x41 &&
-    bytes[1] === 0x44 &&
-    bytes[2] === 0x4d &&
-    bytes[3] === 0x53 &&
-    bytes[8] >= 1 &&
-    bytes[8] <= 6
-  ) {
+  if (bytes instanceof Uint8Array && bytes.byteLength >= 9 && readU32LE(bytes, 0) === 0x534d4441 &&
+      bytes[8] >= 1 && bytes[8] <= 6) {
     return bytes[8];
   }
   return fallback;
 }
 
-function u32LE(buf, off) {
-  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
-}
-
-function u64LE(buf, off) {
-  return BigInt(u32LE(buf, off)) | (BigInt(u32LE(buf, off + 4)) << 32n);
-}
-
-function parseLogSeqStr(fname) {
+function parseLogSeq(fname) {
   const m = /^log-([1-9][0-9]*)\.adml$/.exec(fname);
-  return m ? BigInt(m[1]) : 0n;
+  return m ? BigInt(m[1]) : null;
 }
 
-/** Verify OPFS FileSystemFileHandle.createSyncAccessHandle availability inside the Worker (§2). */
+/** Verify OPFS FileSystemFileHandle.createSyncAccessHandle availability inside the Worker (section 2). */
 export function checkWorkerSyncHandleSupport(env = globalThis) {
   return Boolean(
     env?.FileSystemSyncAccessHandle !== undefined ||
@@ -340,261 +112,118 @@ export function checkWorkerSyncHandleSupport(env = globalThis) {
   );
 }
 
-export const DEFAULT_MAX_SLOTS = 4;
-export const DEFAULT_WORKER_MEMORY_BUDGET = 256 * 1024 * 1024;
-export const DEFAULT_DB_HEAP_BUDGET = 16 * 1024 * 1024;
-export const DEFAULT_GC_HEADROOM = 1 * 1024 * 1024;
-export const STATIC_QUARANTINE_OVERHEAD = 8 * 1024;
-export const BOOTSTRAP_ALLOWANCE = 256 * 1024;
-export const DESTROY_ALLOWANCE = 256 * 1024;
-export const BASE_WASM_RUNTIME_OVERHEAD = 2 * 1024 * 1024;
-
-function defaultRandomBytes(n) {
-  const b = new Uint8Array(n);
-  globalThis.crypto.getRandomValues(b);
-  return b;
-}
-
-function randomU60(randomBytes) {
-  const b = randomBytes(8);
-  const lo = (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
-  const hi = ((b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) & 0x0fffffff) >>> 0;
-  const v = (BigInt(hi) << 32n) | BigInt(lo);
-  return v === 0n ? 1n : v;
-}
-
-function colTypeTag(t) {
-  if (t === 'i64') return 0n;
-  if (t === 'f64') return 1n;
-  if (t === 'bool') return 2n;
-  if (t === 'str') return 3n;
-  if (t === 'bytes') return 4n;
-  throw new AlienDBError('bad-argument', `unknown column type: ${t}`);
-}
-
-function syncGranTag(g) {
-  if (g === undefined || g === 'local') return 0n;
-  if (g === 'cell') return 1n;
-  if (g === 'row') return 2n;
-  throw new AlienDBError('bad-argument', `unknown sync granularity: ${g}`);
-}
+const COL_TYPES = Object.assign(Object.create(null), { i64: 0n, f64: 1n, bool: 2n, str: 3n, bytes: 4n });
+const SYNC_GRANS = Object.assign(Object.create(null), { local: 0n, cell: 1n, row: 2n });
+const valScalar = (v) => (typeof v === 'bigint' ? assertI61(v, 'row value') : v);
 
 function encodeTableSchema(t) {
   const cols = t.columns.map((c) => {
-    const hasMaxBytes = c.maxBytes !== undefined && c.maxBytes !== null;
+    if (typeof c.type !== 'string' || !Object.hasOwn(COL_TYPES, c.type)) {
+      throw new AlienDBError('bad-argument', `unknown column type: ${c.type}`);
+    }
+    const hasMax = c.maxBytes !== undefined && c.maxBytes !== null;
     const hasRange = c.min !== undefined || c.max !== undefined;
     return [
-      assertI61(c.id, 'column.id'),
-      c.name,
-      colTypeTag(c.type),
-      Boolean(c.nullable),
-      hasMaxBytes,
-      hasMaxBytes ? assertI61(c.maxBytes, 'column.maxBytes') : 0n,
-      hasRange,
-      hasRange ? assertI61(c.min ?? 0n, 'column.min') : 0n,
-      hasRange ? assertI61(c.max ?? 0n, 'column.max') : 0n,
+      assertI61(c.id, 'column.id'), c.name, COL_TYPES[c.type], Boolean(c.nullable),
+      hasMax, hasMax ? assertI61(c.maxBytes, 'column.maxBytes') : 0n,
+      hasRange, hasRange ? assertI61(c.min ?? 0n, 'column.min') : 0n, hasRange ? assertI61(c.max ?? 0n, 'column.max') : 0n,
     ];
   });
+  const gran = t.syncGranularity ?? 'local';
+  if (typeof gran !== 'string' || !Object.hasOwn(SYNC_GRANS, gran)) {
+    throw new AlienDBError('bad-argument', `unknown sync granularity: ${gran}`);
+  }
   return [
-    assertI61(t.id, 'table.id'),
-    t.name,
-    assertI61(t.version, 'table.version'),
-    t.pkColumn,
-    syncGranTag(t.syncGranularity),
-    assertI61(t.extraLocalStructs ?? 0n, 'table.extraLocalStructs'),
-    cols,
+    assertI61(t.id, 'table.id'), t.name, assertI61(t.version, 'table.version'), t.pkColumn,
+    SYNC_GRANS[gran], assertI61(t.extraLocalStructs ?? 0n, 'table.extraLocalStructs'), cols,
   ];
-}
-
-function encodeStructSpec(s) {
-  return [
-    assertI61(s.id, 'struct.id'),
-    assertI61(s.defVersion, 'struct.defVersion'),
-    assertI61(s.kind, 'struct.kind'),
-    s.available !== false,
-  ];
-}
-
-function validateScalarValue(v) {
-  if (typeof v === 'bigint') return assertI61(v, 'row value');
-  return v;
 }
 
 function encodeWriteOp(op) {
-  if (!op || typeof op !== 'object') {
-    throw new AlienDBError('bad-argument', 'write op must be an object');
-  }
+  if (!op || typeof op !== 'object') throw new AlienDBError('bad-argument', 'write op must be an object');
   const tid = assertI61(op.tableId, 'writeOp.tableId');
   if (op.kind === 'insert' || op.kind === 'upsert') {
-    const pk = assertI61(op.row.pk, 'row.pk');
-    const vals = op.row.values.map(validateScalarValue);
-    return [op.kind === 'insert' ? 1n : 2n, tid, [pk, vals]];
+    return [op.kind === 'insert' ? 1n : 2n, tid, [assertI61(op.row.pk, 'row.pk'), op.row.values.map(valScalar)]];
   }
   if (op.kind === 'update') {
-    const pk = assertI61(op.pk, 'update.pk');
-    const patches = op.patches.map(([ci, val]) => [assertI61(ci, 'patch.col'), validateScalarValue(val)]);
-    return [3n, tid, pk, patches];
+    return [3n, tid, assertI61(op.pk, 'update.pk'), op.patches.map(([ci, v]) => [assertI61(ci, 'patch.col'), valScalar(v)])];
   }
-  if (op.kind === 'delete') {
-    return [4n, tid, assertI61(op.pk, 'delete.pk')];
-  }
+  if (op.kind === 'delete') return [4n, tid, assertI61(op.pk, 'delete.pk')];
   throw new AlienDBError('bad-argument', `unknown write op kind: ${op.kind}`);
 }
 
-function encodeAccessPath(acc) {
-  if (!acc || acc.kind === 'scan') return [2n];
-  if (acc.kind === 'pk') return [0n, assertI61(acc.pk, 'access.pk')];
-  if (acc.kind === 'pk-range') return [1n, assertI61(acc.lo, 'access.lo'), assertI61(acc.hi, 'access.hi')];
-  throw new AlienDBError('bad-argument', `unknown access path kind: ${acc.kind}`);
-}
-
-function encodePageSpec(page) {
-  if (!page) return null;
-  if (page.kind === 'all') return [0n, assertI61(page.limit, 'page.limit')];
-  if (page.kind === 'pk-cursor') {
-    return [1n, Boolean(page.hasAfter), assertI61(page.afterPk, 'page.afterPk'), assertI61(page.limit, 'page.limit')];
-  }
-  if (page.kind === 'offset') {
-    return [
-      2n,
-      assertI61(page.handleId, 'page.handleId'),
-      assertI61(page.lsn, 'page.lsn'),
-      assertI61(page.offset, 'page.offset'),
-      assertI61(page.limit, 'page.limit'),
-    ];
-  }
-  throw new AlienDBError('bad-argument', `unknown page spec kind: ${page.kind}`);
-}
-
 function encodeQuerySpec(spec) {
-  const tid = assertI61(spec.tableId, 'query.tableId');
-  const access = encodeAccessPath(spec.access);
-  const pred = spec.predicate ?? null;
-  const sorts = spec.sorts
-    ? spec.sorts.map((s) => [assertI61(s.col, 'sort.col'), Boolean(s.desc), Boolean(s.nullsLast)])
-    : null;
-  const page = encodePageSpec(spec.page);
-  const proj = spec.projection ? spec.projection.map((c) => assertI61(c, 'projection.col')) : null;
-  const budget = spec.budget
-    ? [
-        assertI61(spec.budget.maxWork, 'budget.maxWork'),
-        assertI61(spec.budget.maxHeap, 'budget.maxHeap'),
-        assertI61(spec.budget.maxRows, 'budget.maxRows'),
-      ]
-    : null;
+  const acc = spec.access;
+  const access = !acc || acc.kind === 'scan'
+    ? [2n]
+    : acc.kind === 'pk'
+      ? [0n, assertI61(acc.pk, 'access.pk')]
+      : acc.kind === 'pk-range'
+        ? [1n, assertI61(acc.lo, 'access.lo'), assertI61(acc.hi, 'access.hi')]
+        : (() => { throw new AlienDBError('bad-argument', `unknown access path kind: ${acc.kind}`); })();
+  const p = spec.page;
+  const page = !p ? null : p.kind === 'all'
+    ? [0n, assertI61(p.limit, 'page.limit')]
+    : p.kind === 'pk-cursor'
+      ? [1n, Boolean(p.hasAfter), assertI61(p.afterPk, 'page.afterPk'), assertI61(p.limit, 'page.limit')]
+      : p.kind === 'offset'
+        ? [2n, assertI61(p.handleId, 'page.handleId'), assertI61(p.lsn, 'page.lsn'), assertI61(p.offset, 'page.offset'), assertI61(p.limit, 'page.limit')]
+        : (() => { throw new AlienDBError('bad-argument', `unknown page spec kind: ${p.kind}`); })();
   const aggMode = assertI61(spec.aggMode ?? 0n, 'query.aggMode');
-  const out = [tid, access, pred, sorts, page, proj, budget, aggMode];
-  if (aggMode === 1n) {
-    out.push(spec.aggOps ?? []);
-  } else if (aggMode === 2n) {
-    out.push(spec.aggOps ?? []);
-    out.push(assertI61(spec.groupCol, 'query.groupCol'));
-  }
+  const out = [
+    assertI61(spec.tableId, 'query.tableId'), access, spec.predicate ?? null,
+    spec.sorts ? spec.sorts.map((s) => [assertI61(s.col, 'sort.col'), Boolean(s.desc), Boolean(s.nullsLast)]) : null,
+    page,
+    spec.projection ? spec.projection.map((c) => assertI61(c, 'projection.col')) : null,
+    spec.budget ? [assertI61(spec.budget.maxWork, 'budget.maxWork'), assertI61(spec.budget.maxHeap, 'budget.maxHeap'), assertI61(spec.budget.maxRows, 'budget.maxRows')] : null,
+    aggMode,
+  ];
+  if (aggMode === 1n) out.push(spec.aggOps ?? []);
+  else if (aggMode === 2n) out.push(spec.aggOps ?? [], assertI61(spec.groupCol, 'query.groupCol'));
   return out;
 }
 
-function decodeRows(mvRows) {
-  if (!Array.isArray(mvRows)) return [];
-  return mvRows.map((r) => ({ pk: r[0], values: r[1] }));
-}
-
 function decodeQueryBody(body) {
-  if (!Array.isArray(body)) {
-    throw new AlienDBError('protocol-error', 'invalid query response body');
-  }
+  if (!Array.isArray(body)) throw new AlienDBError('protocol-error', 'invalid query response body');
   if (body.length === 7) {
-    return {
-      handleId: body[0],
-      lsn: body[1],
-      rows: decodeRows(body[2]),
-      hasMore: body[3],
-      nextPk: body[4],
-      workCharged: body[5],
-      heapCharged: body[6],
-      rawBody: body,
-    };
+    const rows = Array.isArray(body[2]) ? body[2].map((r) => ({ pk: r[0], values: r[1] })) : [];
+    return { handleId: body[0], lsn: body[1], rows, hasMore: body[3], nextPk: body[4], workCharged: body[5], heapCharged: body[6], rawBody: body };
   }
-  return {
-    handleId: body[0],
-    lsn: body[1],
-    rows: [],
-    hasMore: false,
-    nextPk: 0n,
-    workCharged: body[3] ?? 0n,
-    heapCharged: body[4] ?? 0n,
-    rawBody: body,
-  };
+  return { handleId: body[0], lsn: body[1], rows: [], hasMore: false, nextPk: 0n, workCharged: body[3] ?? 0n, heapCharged: body[4] ?? 0n, rawBody: body };
 }
 
-function parseLogSeq(logName) {
-  const m = /^log-([1-9][0-9]*)\.adml$/.exec(logName);
-  return m ? BigInt(m[1]) : null;
-}
-
-/** Per-Worker slot & memory admission controller (Storage Design §8). */
+/** Per-Worker slot & memory admission controller (Storage Design section 8). */
 export class WorkerAdmission {
-  constructor({
-    maxSlots = DEFAULT_MAX_SLOTS,
-    workerMemoryBudget = DEFAULT_WORKER_MEMORY_BUDGET,
-    staticOverhead = STATIC_QUARANTINE_OVERHEAD,
-  } = {}) {
+  constructor({ maxSlots = DEFAULT_MAX_SLOTS, workerMemoryBudget = DEFAULT_WORKER_MEMORY_BUDGET, staticOverhead = STATIC_QUARANTINE_OVERHEAD } = {}) {
     this._maxSlots = maxSlots;
     this._totalBudget = workerMemoryBudget;
     this._staticOverhead = staticOverhead;
     this._usedSlots = 0;
     this._reservedBytes = staticOverhead;
   }
+  get maxSlots() { return this._maxSlots; }
+  get usedSlots() { return this._usedSlots; }
+  get reservedBytes() { return this._reservedBytes; }
+  get remainingBytes() { return Math.max(0, this._totalBudget - this._reservedBytes); }
 
-  get maxSlots() {
-    return this._maxSlots;
-  }
-
-  get usedSlots() {
-    return this._usedSlots;
-  }
-
-  get reservedBytes() {
-    return this._reservedBytes;
-  }
-
-  get remainingBytes() {
-    return Math.max(0, this._totalBudget - this._reservedBytes);
-  }
-
-  /** Reserve 1 slot + initialBytes atomically; throws capacity-exceeded on overflow. */
   reserve(initialBytes) {
     if (this._usedSlots >= this._maxSlots) {
-      throw new AlienDBError(
-        'capacity-exceeded',
-        `worker open/lifecycle slot limit reached (${this._maxSlots})`,
-      );
+      throw new AlienDBError('capacity-exceeded', `worker open/lifecycle slot limit reached (${this._maxSlots})`);
     }
     if (initialBytes < 0 || this._reservedBytes + initialBytes > this._totalBudget) {
-      throw new AlienDBError(
-        'capacity-exceeded',
-        `worker memory budget exceeded (need ${initialBytes}, remaining ${this.remainingBytes})`,
-      );
+      throw new AlienDBError('capacity-exceeded', `worker memory budget exceeded (need ${initialBytes}, remaining ${this.remainingBytes})`);
     }
     this._usedSlots += 1;
     this._reservedBytes += initialBytes;
-    let curBytes = initialBytes;
-    let released = false;
+    let curBytes = initialBytes, released = false;
     const self = this;
-
     return {
-      get bytes() {
-        return curBytes;
-      },
-      get released() {
-        return released;
-      },
+      get bytes() { return curBytes; },
+      get released() { return released; },
       addBytes(extra) {
         if (released) throw new AlienDBError('handle-poisoned', 'reservation already released');
         if (extra < 0 || self._reservedBytes + extra > self._totalBudget) {
-          throw new AlienDBError(
-            'capacity-exceeded',
-            `stage 2 worker memory budget exceeded (need +${extra}, remaining ${self.remainingBytes})`,
-          );
+          throw new AlienDBError('capacity-exceeded', `stage 2 worker memory budget exceeded (need +${extra}, remaining ${self.remainingBytes})`);
         }
         self._reservedBytes += extra;
         curBytes += extra;
@@ -611,34 +240,13 @@ export class WorkerAdmission {
 }
 
 export class AlienDBWorkerHost {
-  /**
-   * @param {{
-   *   adapter?: OpfsAdapter,
-   *   storage?: any,
-   *   locks?: any,
-   *   randomBytes?: (n: number) => Uint8Array,
-   *   nowMs?: () => number,
-   *   durabilityClass?: number,
-   *   maxSlots?: number,
-   *   workerMemoryBudget?: number,
-   *   reqBufBytes?: number,
-   *   respBufBytes?: number,
-   *   wasmModules?: Record<string, WebAssembly.Module | Uint8Array>,
-   *   bridgeFactory?: (wasmMod: WebAssembly.Module, opts: any) => WasmBridge,
-   *   persisted?: boolean,
-   * }} [options]
-   */
   constructor(options = {}) {
+    if (options.codecWasmBytes) initWebCodec(options.codecWasmBytes);
     this._randomBytes = options.randomBytes ?? defaultRandomBytes;
-    this.adapter =
-      options.adapter ??
-      new OpfsAdapter({
-        storage: options.storage,
-        locks: options.locks,
-        randomBytes: this._randomBytes,
-        nowMs: options.nowMs,
-        durabilityClass: options.durabilityClass,
-      });
+    this.adapter = options.adapter ?? new OpfsAdapter({
+      storage: options.storage, locks: options.locks, randomBytes: this._randomBytes,
+      nowMs: options.nowMs, durabilityClass: options.durabilityClass,
+    });
     this.admission = new WorkerAdmission({
       maxSlots: options.maxSlots ?? DEFAULT_MAX_SLOTS,
       workerMemoryBudget: options.workerMemoryBudget ?? DEFAULT_WORKER_MEMORY_BUDGET,
@@ -646,95 +254,132 @@ export class AlienDBWorkerHost {
     this._reqBufBytes = options.reqBufBytes ?? ADMQ_MAX_BYTES;
     this._respBufBytes = options.respBufBytes ?? ADMR_MAX_BYTES;
     this._runtimeOverhead = BASE_WASM_RUNTIME_OVERHEAD + this._reqBufBytes + this._respBufBytes;
-    this._bridgeFactory =
-      options.bridgeFactory ?? ((mod, opts) => new WasmBridge(mod, opts));
-
-    /** @type {Map<string, WebAssembly.Module>} */
+    this._bridgeFactory = options.bridgeFactory ?? ((mod, opts) => new WasmBridge(mod, opts));
     this._compiledModules = new Map();
     if (options.wasmModules) {
       for (const [key, src] of Object.entries(options.wasmModules)) {
-        this._compiledModules.set(
-          key,
-          src instanceof WebAssembly.Module ? src : new WebAssembly.Module(src),
-        );
+        this._compiledModules.set(key, src instanceof WebAssembly.Module ? src : new WebAssembly.Module(src));
       }
     }
-
     this._persisted = Boolean(options.persisted);
     this._hasCustomStorage = Boolean(options.storage || options.adapter);
     this._workerEnv = options.workerEnv ?? globalThis;
     this._enforceSyncHandleProbe = options.enforceSyncHandleProbe ?? !this._hasCustomStorage;
     this._nextDbHandle = 1;
     this._nextIncarnation = 1n;
-    /** @type {Map<string, any>} */
     this._openDbs = new Map();
     this._droppedLateReports = 0;
     this._classProbeCount = 0;
+    this._codecInitPromise = null;
+    this._codecFetchTried = false;
   }
 
-  /** Probe Worker OPFS sync-handle capability before touching storage (Design §2). */
+  get persisted() { return this._persisted; }
+  setPersisted(val) { this._persisted = Boolean(val); }
+  get droppedLateReports() { return this._droppedLateReports; }
+  get classProbeCount() { return this._classProbeCount; }
+  get openDbCount() { return this._openDbs.size; }
+
+  /** Initialize or auto-load web_codec.wasm inside the browser Worker (falls back cleanly if default URL absent). */
+  async _ensureWebCodec(codecWasmBytes = undefined, codecWasmUrl = undefined, wasmUrl = undefined) {
+    if (codecWasmBytes) { initWebCodec(codecWasmBytes); return true; }
+    if (hasWebCodec()) return true;
+    const explicit = codecWasmUrl != null;
+    if (!explicit && this._codecFetchTried) return false;
+    if (this._codecInitPromise) return await this._codecInitPromise;
+    let url = null;
+    if (explicit) url = String(codecWasmUrl);
+    else if (typeof fetch === 'function') {
+      try {
+        url = wasmUrl ? new URL('web_codec.wasm', String(wasmUrl)).href : new URL('./dist/web_codec.wasm', import.meta.url).href;
+      } catch { url = null; }
+    }
+    if (!url) { this._codecFetchTried = true; return false; }
+    this._codecInitPromise = (async () => {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          if (explicit) throw new AlienDBError('unsupported-platform', `failed to fetch web_codec.wasm (${resp.status})`);
+          this._codecFetchTried = true;
+          return false;
+        }
+        initWebCodec(new Uint8Array(await resp.arrayBuffer()));
+        return true;
+      } catch (err) {
+        if (explicit) {
+          if (err instanceof AlienDBError) throw err;
+          throw new AlienDBError('unsupported-platform', `failed to load web_codec.wasm: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        this._codecFetchTried = true;
+        return false;
+      } finally { this._codecInitPromise = null; }
+    })();
+    return await this._codecInitPromise;
+  }
+
+  async initCodec(opts = {}) {
+    return { active: await this._ensureWebCodec(opts?.codecWasmBytes, opts?.codecWasmUrl, opts?.wasmUrl) };
+  }
+
   checkCapabilities() {
     if (this._enforceSyncHandleProbe && !checkWorkerSyncHandleSupport(this._workerEnv)) {
-      throw new AlienDBError(
-        'unsupported-platform',
-        'OPFS FileSystemFileHandle.createSyncAccessHandle is unavailable in this Worker',
-      );
+      throw new AlienDBError('unsupported-platform', 'OPFS FileSystemFileHandle.createSyncAccessHandle is unavailable in this Worker');
     }
     return { opfsSyncHandle: true };
   }
 
+  registerWasmModule(profile, source) {
+    this._compiledModules.set(profile, source instanceof WebAssembly.Module ? source : new WebAssembly.Module(source));
+  }
+
   _createBridgeForProfile(mod, expectedProfileLevel) {
-    const bridge = this._bridgeFactory(mod, {
-      reqBufBytes: this._reqBufBytes,
-      respBufBytes: this._respBufBytes,
-      expectedProfileLevel,
-    });
+    const bridge = this._bridgeFactory(mod, { reqBufBytes: this._reqBufBytes, respBufBytes: this._respBufBytes, expectedProfileLevel });
     if (bridge.profileLevel !== expectedProfileLevel) {
       bridge.dispose();
-      throw new AlienDBError(
-        'unsupported-profile',
-        `wasm module profile level ${bridge.profileLevel} does not match requested profile level ${expectedProfileLevel}`,
-      );
+      throw new AlienDBError('unsupported-profile', `wasm module profile level ${bridge.profileLevel} does not match requested profile level ${expectedProfileLevel}`);
     }
     return bridge;
   }
 
+  async _resolveWasmModule(profile = 'core', wasmBytes = undefined, wasmUrl = undefined) {
+    if (wasmBytes) return wasmBytes instanceof WebAssembly.Module ? wasmBytes : new WebAssembly.Module(wasmBytes);
+    if (this._compiledModules.has(profile)) return this._compiledModules.get(profile);
+    const effectiveUrl = wasmUrl ?? (typeof fetch === 'function' ? new URL(`./dist/profile_${profile}.wasm`, import.meta.url).href : undefined);
+    if (!effectiveUrl) throw new AlienDBError('unsupported-platform', `no wasm module registered for profile ${profile}`);
+    const key = String(effectiveUrl);
+    if (this._compiledModules.has(key)) return this._compiledModules.get(key);
+    let resp;
+    try { resp = await fetch(effectiveUrl); } catch (err) {
+      throw new AlienDBError('unsupported-platform', `failed to fetch wasm module for profile ${profile} from ${key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!resp.ok) throw new AlienDBError('unsupported-platform', `failed to fetch wasm module for profile ${profile} (${resp.status})`);
+    const mod = new WebAssembly.Module(new Uint8Array(await resp.arrayBuffer()));
+    this._compiledModules.set(key, mod);
+    return mod;
+  }
+
   async _resolveSealBridge(sealWasmBytes, sealWasmUrl) {
     if (sealWasmBytes) {
-      const mod =
-        sealWasmBytes instanceof WebAssembly.Module
-          ? sealWasmBytes
-          : new WebAssembly.Module(sealWasmBytes);
-      /* Validate required exports by constructing bridge BEFORE caching module (Sol #24). */
+      const mod = sealWasmBytes instanceof WebAssembly.Module ? sealWasmBytes : new WebAssembly.Module(sealWasmBytes);
       const bridge = new WasmSealBridge(mod);
       this._compiledModules.set('seal', mod);
       return bridge;
     }
     if (sealWasmUrl) {
       const key = `seal:${String(sealWasmUrl)}`;
-      const cached = this._compiledModules.get(key);
-      if (cached) {
-        return new WasmSealBridge(cached);
-      }
+      if (this._compiledModules.has(key)) return new WasmSealBridge(this._compiledModules.get(key));
       const resp = await fetch(String(sealWasmUrl));
-      if (!resp.ok) {
-        throw new AlienDBError('unsupported-profile', `failed to fetch profile_seal.wasm (${resp.status})`);
-      }
+      if (!resp.ok) throw new AlienDBError('unsupported-profile', `failed to fetch profile_seal.wasm (${resp.status})`);
       const mod = new WebAssembly.Module(await resp.arrayBuffer());
-      /* Validate required exports by constructing bridge BEFORE caching module (Sol #24). */
       const bridge = new WasmSealBridge(mod);
       this._compiledModules.set(key, mod);
       return bridge;
     }
-    const cached = this._compiledModules.get('seal');
-    if (cached) {
-      return new WasmSealBridge(cached);
-    }
+    if (this._compiledModules.has('seal')) return new WasmSealBridge(this._compiledModules.get('seal'));
     throw new AlienDBError('unsupported-profile', 'seal profile wasm module not provided');
   }
 
-  /* Production CSPRNG isolation: cryptographic salts ALWAYS come from crypto.getRandomValues,
-   * never from injectable options.randomBytes (Opus L5 / Sol #5). */
+  /* Production CSPRNG isolation: cryptographic salts ALWAYS come from crypto.getRandomValues. */
   _randomNonZeroSalt24() {
     if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
       throw new AlienDBError('unsupported-platform', 'crypto.getRandomValues is required for sealed databases');
@@ -742,9 +387,7 @@ export class AlienDBWorkerHost {
     for (let i = 0; i < 8; i++) {
       const s = new Uint8Array(24);
       globalThis.crypto.getRandomValues(s);
-      let acc = 0;
-      for (let j = 0; j < 24; j++) acc |= s[j];
-      if (acc !== 0) return s;
+      if (s.some((b) => b !== 0)) return s;
     }
     throw new AlienDBError('internal-error', 'failed to generate non-zero 24-byte salt');
   }
@@ -753,9 +396,7 @@ export class AlienDBWorkerHost {
     if (!db) return;
     if (db.activeLogSalt instanceof Uint8Array) db.activeLogSalt.fill(0);
     if (Array.isArray(db.sealLogs)) {
-      for (const e of db.sealLogs) {
-        if (e?.salt instanceof Uint8Array) e.salt.fill(0);
-      }
+      for (const e of db.sealLogs) if (e?.salt instanceof Uint8Array) e.salt.fill(0);
       db.sealLogs = [];
     }
     if (db.sealBridge) {
@@ -768,108 +409,25 @@ export class AlienDBWorkerHost {
   }
 
   _sealFrameBytes(db, frameBytes, expectedLsn = null) {
-    if (frameBytes.byteLength < 24) {
-      throw new AlienDBError('protocol-error', 'unsealed ADML frame too short');
-    }
-    const plen = u32LE(frameBytes, 0);
-    const opcode = u32LE(frameBytes, 4);
-    const flsn = u64LE(frameBytes, 8);
-    if (plen + 24 !== frameBytes.byteLength) {
-      throw new AlienDBError('protocol-error', 'unsealed ADML frame length mismatch');
-    }
+    if (frameBytes.byteLength < 24) throw new AlienDBError('protocol-error', 'unsealed ADML frame too short');
+    const plen = readU32LE(frameBytes, 0), opcode = readU32LE(frameBytes, 4), flsn = readU64LE(frameBytes, 8);
+    if (plen + 24 !== frameBytes.byteLength) throw new AlienDBError('protocol-error', 'unsealed ADML frame length mismatch');
     if (expectedLsn !== null && flsn !== BigInt(expectedLsn)) {
       throw new AlienDBError('protocol-error', `unsealed ADML frame LSN ${flsn} != staged LSN ${expectedLsn}`);
     }
-    const payload = frameBytes.subarray(20, 20 + plen);
     return db.sealBridge.sealLogFrame(
-      db.sealKr,
-      db.activeLogSeq,
-      db.activeLogSalt,
-      db.activeLogOffset,
-      flsn,
-      opcode,
-      payload,
+      db.sealKr, db.activeLogSeq, db.activeLogSalt, db.activeLogOffset, flsn, opcode, frameBytes.subarray(20, 20 + plen),
     );
   }
 
   _recordSealLog(sealLogs, seq, salt, firstLsn, replayEndLsn) {
     const idx = sealLogs.findIndex((e) => e.seq === seq);
-    if (idx >= 0) {
-      sealLogs[idx] = { seq, salt: salt.slice(), firstLsn, replayEndLsn };
-    } else {
-      sealLogs.push({ seq, salt: salt.slice(), firstLsn, replayEndLsn });
-      if (sealLogs.length > 16) sealLogs.shift();
-    }
-  }
-
-  get persisted() {
-    return this._persisted;
-  }
-
-  setPersisted(val) {
-    this._persisted = Boolean(val);
-  }
-
-  get droppedLateReports() {
-    return this._droppedLateReports;
-  }
-
-  get classProbeCount() {
-    return this._classProbeCount;
-  }
-
-  get openDbCount() {
-    return this._openDbs.size;
-  }
-
-  /** Register a precompiled WebAssembly.Module or raw .wasm bytes for a profile ('core'|'search'|'full'). */
-  registerWasmModule(profile, source) {
-    const mod = source instanceof WebAssembly.Module ? source : new WebAssembly.Module(source);
-    this._compiledModules.set(profile, mod);
-  }
-
-  async _resolveWasmModule(profile = 'core', wasmBytes = undefined, wasmUrl = undefined) {
-    if (wasmBytes) {
-      return wasmBytes instanceof WebAssembly.Module
-        ? wasmBytes
-        : new WebAssembly.Module(wasmBytes);
-    }
-    if (this._compiledModules.has(profile)) {
-      return this._compiledModules.get(profile);
-    }
-    const effectiveUrl =
-      wasmUrl ??
-      (typeof fetch === 'function'
-        ? new URL(`./dist/profile_${profile}.wasm`, import.meta.url).href
-        : undefined);
-    if (effectiveUrl) {
-      const key = String(effectiveUrl);
-      if (this._compiledModules.has(key)) return this._compiledModules.get(key);
-      let resp;
-      try {
-        resp = await fetch(effectiveUrl);
-      } catch (err) {
-        throw new AlienDBError(
-          'unsupported-platform',
-          `failed to fetch wasm module for profile ${profile} from ${key}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (!resp.ok) {
-        throw new AlienDBError(
-          'unsupported-platform',
-          `failed to fetch wasm module for profile ${profile} (${resp.status})`,
-        );
-      }
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      const mod = new WebAssembly.Module(buf);
-      this._compiledModules.set(key, mod);
-      return mod;
-    }
-    throw new AlienDBError('unsupported-platform', `no wasm module registered for profile ${profile}`);
+    const ent = { seq, salt: salt.slice(), firstLsn, replayEndLsn };
+    if (idx >= 0) sealLogs[idx] = ent;
+    else { sealLogs.push(ent); if (sealLogs.length > 16) sealLogs.shift(); }
   }
 
   _probeDurabilityClass(durMode) {
-    // Storage Design §4 / §11: `none` databases NEVER probe durability class!
     if (durMode === DUR_MODE_NONE) return DUR_CLASS_NONE;
     this._classProbeCount++;
     return this.adapter.durabilityClass;
@@ -881,99 +439,56 @@ export class AlienDBWorkerHost {
 
   async create(options) {
     this.checkCapabilities();
+    await this._ensureWebCodec(options.codecWasmBytes, options.codecWasmUrl, options.wasmUrl);
     const {
-      name,
-      tables,
-      schemaVersion = 1n,
-      durabilityMode = 'normal',
-      heapBudget = BigInt(DEFAULT_DB_HEAP_BUDGET),
-      gcHeadroom = BigInt(DEFAULT_GC_HEADROOM),
-      replicaId = randomU60(this._randomBytes),
-      structs = undefined,
-      profile = 'core',
-      wasmBytes = undefined,
-      wasmUrl = undefined,
+      name, tables, schemaVersion = 1n, durabilityMode = 'normal',
+      heapBudget = BigInt(DEFAULT_DB_HEAP_BUDGET), gcHeadroom = BigInt(DEFAULT_GC_HEADROOM),
+      replicaId = randomU60(this._randomBytes), structs = undefined,
+      profile = 'core', wasmBytes = undefined, wasmUrl = undefined,
     } = options;
-
     assertU60(heapBudget, 'heapBudget');
     assertU60(gcHeadroom, 'gcHeadroom');
     assertI61(schemaVersion, 'schemaVersion');
     assertU60(replicaId, 'replicaId');
     const expectedProfileLevel = profileLevelFromName(profile);
-
     const mode = durModeFromName(durabilityMode);
     const cls = this._probeDurabilityClass(mode);
 
-    // Storage Design §8: reserve slot + runtimeOverhead + bootstrapAllowance + heapBudget BEFORE first async step.
-    const totalCharge = this._runtimeOverhead + BOOTSTRAP_ALLOWANCE + Number(heapBudget);
-    const rsv = this.admission.reserve(totalCharge);
+    const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE + Number(heapBudget));
     let bridge = null;
     try {
-      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
       await this.adapter.sampleFreeSpace(true);
-
       const mod = await this._resolveWasmModule(profile, wasmBytes, wasmUrl);
       bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
-
-      const salt1 = this._randomBytes(8);
-      const hid = this._nextIncarnation++;
-      const encodedTables = tables.map(encodeTableSchema);
       const reqBody = [
-        encodedTables,
-        schemaVersion,
-        BigInt(mode),
-        BigInt(cls),
-        heapBudget,
-        gcHeadroom,
-        replicaId,
-        salt1,
-        hid,
+        tables.map(encodeTableSchema), schemaVersion, BigInt(mode), BigInt(cls),
+        heapBudget, gcHeadroom, replicaId, this._randomBytes(8), this._nextIncarnation++,
       ];
       if (structs && structs.length > 0) {
-        reqBody.push(structs.map(encodeStructSpec));
+        reqBody.push(structs.map((s) => [assertI61(s.id, 'struct.id'), assertI61(s.defVersion, 'struct.defVersion'), assertI61(s.kind, 'struct.kind'), s.available !== false]));
       }
-
-      // Step 1: Engine validates schema & generates initial files BEFORE touching storage!
-      const res = bridge.exec(OP.CREATE, reqBody, { throwOnError: true });
-      let [genesisBytes, log1HeaderBytes, manifest0Bytes] = res.body;
+      let [genesisBytes, log1HeaderBytes, manifest0Bytes] = bridge.exec(OP.CREATE, reqBody, { throwOnError: true }).body;
 
       if (options.seal) {
-        let sealBridge = null;
-        let kr = 0n;
-        let genSalt = null;
-        let log1Salt = null;
-        let manSalt = null;
+        let sealBridge = null, kr = 0n, genSalt = null, log1Salt = null, manSalt = null;
         try {
           sealBridge = await this._resolveSealBridge(options.sealWasmBytes, options.sealWasmUrl);
           kr = sealBridge.openKeyring(options.seal);
           genSalt = this._randomNonZeroSalt24();
           log1Salt = this._randomNonZeroSalt24();
           manSalt = this._randomNonZeroSalt24();
-          const firstLsn = log1HeaderBytes.byteLength >= 36 ? u64LE(log1HeaderBytes, 24) : 1n;
-          const gkind = sealSegKindFromAdms(genesisBytes, 1);
-          genesisBytes = sealBridge.sealSegment(kr, gkind, 'genesis.adms', genSalt, genesisBytes, 65536);
+          const firstLsn = log1HeaderBytes.byteLength >= 36 ? readU64LE(log1HeaderBytes, 24) : 1n;
+          genesisBytes = sealBridge.sealSegment(kr, sealSegKindFromAdms(genesisBytes, 1), 'genesis.adms', genSalt, genesisBytes, 65536);
           log1HeaderBytes = sealBridge.sealLogHeader(kr, 1n, firstLsn, log1Salt);
-          manifest0Bytes = sealBridge.sealManifest(kr, manifest0Bytes, manSalt, [
-            { seq: 1n, salt: log1Salt },
-          ]);
+          manifest0Bytes = sealBridge.sealManifest(kr, manifest0Bytes, manSalt, [{ seq: 1n, salt: log1Salt }]);
         } finally {
           if (genSalt) genSalt.fill(0);
           if (log1Salt) log1Salt.fill(0);
           if (manSalt) manSalt.fill(0);
-          if (sealBridge) {
-            if (kr >= 1n) sealBridge.closeKeyring(kr);
-            sealBridge.dispose();
-          }
+          if (sealBridge) { if (kr >= 1n) sealBridge.closeKeyring(kr); sealBridge.dispose(); }
         }
       }
-
-      // Steps 2..6: OPFS creation protocol S4.
-      const { edId } = await this.adapter.createEdition(
-        name,
-        { genesisBytes, log1HeaderBytes, manifest0Bytes },
-        { mode, cls, heapBudget },
-      );
-
+      const { edId } = await this.adapter.createEdition(name, { genesisBytes, log1HeaderBytes, manifest0Bytes }, { mode, cls, heapBudget });
       return { created: true, editionId: edId, manifestGeneration: 1n, persisted: this._persisted };
     } finally {
       if (bridge) bridge.dispose();
@@ -983,116 +498,121 @@ export class AlienDBWorkerHost {
 
   async destroy(name) {
     this.checkCapabilities();
-    // Storage Design §8: destruction uses no engine handle; charges slot + destroyAllowance.
     const rsv = this.admission.reserve(DESTROY_ALLOWANCE);
+    try { await this.adapter.destroyDatabase(name); } finally { rsv.release(); }
+  }
+
+  async _fallbackOpenReadOnly(mod, expectedProfileLevel, openCtx, roOpts) {
+    const bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
+    const inc = this._nextIncarnation++;
+    const selRes = bridge.exec(OP.OPEN_SELECT, [roOpts.selSlot0, roOpts.selSlot1], { throwOnError: true });
+    const [, , mBg, cBg, hb] = selRes.body[0];
+    if (Number(mBg) !== openCtx.rec.mode || Number(cBg) !== openCtx.rec.cls || hb !== openCtx.rec.heapBudget) {
+      bridge.dispose();
+      throw new AlienDBError('database-corrupt', 'manifest slot creation parameters disagree with .created/.stable records');
+    }
     try {
-      await this.adapter.destroyDatabase(name);
-    } finally {
-      rsv.release();
+      const roOut = await this._continueOpenFromSelected(bridge, openCtx, selRes.body, { ...roOpts, requireWritable: false, adapterWritable: false, incarnation: inc });
+      return { bridge, incarnation: inc, roOut };
+    } catch (err) {
+      bridge.dispose();
+      throw err;
     }
   }
 
-  /** Run the full engine open sequence (open-select..open-end) on a fresh WasmBridge. */
-  async _runEngineOpenPhases(bridge, openCtx, opts) {
-    const s0 = opts.selSlot0 ?? openCtx.slot0Bytes;
-    const s1 = opts.selSlot1 ?? openCtx.slot1Bytes;
-    const selRes = bridge.exec(OP.OPEN_SELECT, [s0, s1], {
-      throwOnError: true,
-    });
-    const [hdr] = selRes.body;
-    const [, , durModeBg, durClassBg, heapBudget] = hdr;
-
-    // Storage Design §5.2 step 3: manifest params MUST match `.created` (and `.stable`).
-    if (
-      Number(durModeBg) !== openCtx.rec.mode ||
-      Number(durClassBg) !== openCtx.rec.cls ||
-      heapBudget !== openCtx.rec.heapBudget
-    ) {
-      throw new AlienDBError(
-        'database-corrupt',
-        'manifest slot creation parameters disagree with .created/.stable records',
-      );
+  async _publishWritableOpen(bridge, openCtx, openOut, sealState, durMode, durClass, heapBudget, requireWritable, switchToRoFallback) {
+    const [, , targetSlotBg, manifestBytes, newLogName, newLogHeader, newlyObsolete] = openOut.endBody;
+    let fallbackRo = false;
+    try { await this.adapter.runCreationBarrierAndStabilize(openCtx); } catch (err) {
+      if (openCtx.isUnstable || requireWritable) throw err;
+      fallbackRo = true;
     }
-
-    return await this._continueOpenFromSelected(bridge, openCtx, selRes.body, opts);
+    if (fallbackRo) {
+      await switchToRoFallback();
+      return { fallbackRo: true, session: null, activeLogName: null, finalManifestGen: null };
+    }
+    const session = openCtx.createSession(durMode, durClass, heapBudget);
+    const doFlush = durMode !== DUR_MODE_NONE, newGen = openOut.selGen + 1n;
+    let pendingSeq = 0n, pendingFirstLsn = 0n, pendingLogSalt = null;
+    try {
+      let logHdrToWrite = newLogHeader, manToWrite = manifestBytes;
+      if (sealState) {
+        const newSeq = parseLogSeq(newLogName) ?? 0n;
+        const newFirstLsn = newLogHeader.byteLength >= 36 ? readU64LE(newLogHeader, 24) : 1n;
+        const newLogSalt = this._randomNonZeroSalt24();
+        let newManSalt = null;
+        try {
+          newManSalt = this._randomNonZeroSalt24();
+          logHdrToWrite = sealState.bridge.sealLogHeader(sealState.kr, newSeq, newFirstLsn, newLogSalt);
+          const nextLogs = sealState.logs.map((e) => ({ ...e, salt: e.salt.slice() }));
+          this._recordSealLog(nextLogs, newSeq, newLogSalt, newFirstLsn, 0n);
+          try { manToWrite = sealState.bridge.sealManifest(sealState.kr, manifestBytes, newManSalt, nextLogs); }
+          finally { for (const e of nextLogs) e.salt.fill(0); }
+          pendingSeq = newSeq; pendingFirstLsn = newFirstLsn; pendingLogSalt = newLogSalt.slice();
+        } finally { newLogSalt.fill(0); if (newManSalt) newManSalt.fill(0); }
+      }
+      await session.writeFile(newLogName, logHdrToWrite, { pin: true, truncate: true });
+      if (doFlush) await session.flushFile(newLogName);
+      await session.writeManifestSlot(Number(targetSlotBg), manToWrite, doFlush);
+      if (sealState && pendingLogSalt) {
+        this._recordSealLog(sealState.logs, pendingSeq, pendingLogSalt, pendingFirstLsn, 0n);
+        sealState.activeLogSeq = pendingSeq; sealState.activeLogSalt = pendingLogSalt.slice(); sealState.activeLogOffset = 100n;
+        pendingLogSalt.fill(0); pendingLogSalt = null;
+      }
+    } catch (err) {
+      if (pendingLogSalt) { pendingLogSalt.fill(0); pendingLogSalt = null; }
+      session.closeHandles();
+      if (requireWritable) throw err;
+      await switchToRoFallback();
+      return { fallbackRo: true, session: null, activeLogName: null, finalManifestGen: null };
+    }
+    bridge.exec(OP.MANIFEST_PUBLISHED, [newGen], { throwOnError: true });
+    await session.pinFile('manifest.0', false);
+    await session.pinFile('manifest.1', false);
+    await session.setActiveLog(newLogName, false);
+    if (Array.isArray(newlyObsolete)) await this._deleteObsoleteFiles(session, newLogName, newlyObsolete);
+    return { fallbackRo: false, session, activeLogName: newLogName, finalManifestGen: newGen };
   }
 
   async open(options) {
     this.checkCapabilities();
+    await this._ensureWebCodec(options.codecWasmBytes, options.codecWasmUrl, options.wasmUrl);
     const {
-      name,
-      expectedSchemaVersion = 1n,
-      requireWritable = false,
-      gcHeadroom = BigInt(DEFAULT_GC_HEADROOM),
-      profile = 'core',
-      wasmBytes = undefined,
-      wasmUrl = undefined,
-      openVerify = undefined,
-      segFormat = undefined,
+      name, expectedSchemaVersion = 1n, requireWritable = false,
+      gcHeadroom = BigInt(DEFAULT_GC_HEADROOM), profile = 'core',
+      wasmBytes = undefined, wasmUrl = undefined, openVerify = undefined, segFormat = undefined,
     } = options;
-
     assertI61(expectedSchemaVersion, 'expectedSchemaVersion');
     assertU60(gcHeadroom, 'gcHeadroom');
     const openVerifyCode = parseOpenVerifyOpt(openVerify);
     const segFormatCode = parseSegFormatOpt(segFormat);
-    // Reject segFormat: 2 or lazy-block on sealed open STRICTLY BEFORE forwarding options to OP-OPEN-BEGIN (spec §3.3).
     if (options.seal && (segFormatCode === 2 || openVerifyCode === 2)) {
       throw new AlienDBError('bad-arg', 'ADMS v2 / lazy-block open is disallowed on sealed databases');
     }
     const expectedProfileLevel = profileLevelFromName(profile);
-
-    // Stage 1 reservation BEFORE first async step (Storage Design §8).
     const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
-    let openCtx = null;
-    let bridge = null;
-    let session = null;
-    let committed = false;
-    let sealBridge = null;
-    let sealKr = 0n;
-    let sealState = null;
+    let openCtx = null, bridge = null, session = null, committed = false, sealBridge = null, sealKr = 0n, sealState = null;
 
     try {
       openCtx = await this.adapter.openPrepare(name);
-      const durMode = openCtx.rec.mode;
-      const durClass = openCtx.rec.cls;
+      const durMode = openCtx.rec.mode, durClass = openCtx.rec.cls;
       const adapterClass = this._probeDurabilityClass(durMode);
-
-      const clsOk = durMode === DUR_MODE_NONE || adapterClass >= durClass;
-      const adapterWritable = !openCtx.quarantined && clsOk;
-
-      // Storage Design §5.2 step 4: unstable edition that cannot write fails with durability-unavailable!
+      const adapterWritable = !openCtx.quarantined && (durMode === DUR_MODE_NONE || adapterClass >= durClass);
       if (openCtx.isUnstable && !adapterWritable) {
-        throw new AlienDBError(
-          'durability-unavailable',
-          'unstable edition cannot be opened read-only or under quarantine',
-        );
+        throw new AlienDBError('durability-unavailable', 'unstable edition cannot be opened read-only or under quarantine');
       }
 
-      const anySlotSealed =
-        isSealedManifestSlotBytes(openCtx.slot0Bytes) || isSealedManifestSlotBytes(openCtx.slot1Bytes);
-      let selSlot0 = openCtx.slot0Bytes;
-      let selSlot1 = openCtx.slot1Bytes;
+      const anySlotSealed = isSealedManifestSlotBytes(openCtx.slot0Bytes) || isSealedManifestSlotBytes(openCtx.slot1Bytes);
+      let selSlot0 = openCtx.slot0Bytes, selSlot1 = openCtx.slot1Bytes;
       if (!options.seal) {
-        if (anySlotSealed) {
-          throw new AlienDBError(
-            'unsupported-profile',
-            'cannot open sealed ADME v1 database without seal key',
-          );
-        }
+        if (anySlotSealed) throw new AlienDBError('unsupported-profile', 'cannot open sealed ADME v1 database without seal key');
       } else {
         sealBridge = await this._resolveSealBridge(options.sealWasmBytes, options.sealWasmUrl);
         sealKr = sealBridge.openKeyring(options.seal);
-        const minGen = options.seal.minGeneration ?? 0n;
-        const picked = sealBridge.selectAndOpenManifest(sealKr, minGen, openCtx.slot0Bytes, openCtx.slot1Bytes);
+        const picked = sealBridge.selectAndOpenManifest(sealKr, options.seal.minGeneration ?? 0n, openCtx.slot0Bytes, openCtx.slot1Bytes);
         sealState = {
-          bridge: sealBridge,
-          kr: sealKr,
-          cutLsn: picked.cutLsn,
-          durableFrontier: picked.durableFrontier,
-          logs: picked.logs,
-          activeLogSeq: 0n,
-          activeLogSalt: new Uint8Array(24),
-          activeLogOffset: 100n,
+          bridge: sealBridge, kr: sealKr, cutLsn: picked.cutLsn, durableFrontier: picked.durableFrontier,
+          logs: picked.logs, activeLogSeq: 0n, activeLogSalt: new Uint8Array(24), activeLogOffset: 100n,
         };
         selSlot0 = picked.selectedSlot === 0 ? picked.unsealedSlot : new Uint8Array(0);
         selSlot1 = picked.selectedSlot === 1 ? picked.unsealedSlot : new Uint8Array(0);
@@ -1100,589 +620,212 @@ export class AlienDBWorkerHost {
 
       const mod = await this._resolveWasmModule(profile, wasmBytes, wasmUrl);
       bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
-
-      // Run open-select first to verify manifest against `.created` and perform Stage 2 admission BEFORE load!
-      const selRes = bridge.exec(OP.OPEN_SELECT, [selSlot0, selSlot1], {
-        throwOnError: true,
-      });
-      const [hdr] = selRes.body;
-      const [, , selModeBg, selClsBg, heapBudget] = hdr;
-      if (
-        Number(selModeBg) !== durMode ||
-        Number(selClsBg) !== durClass ||
-        heapBudget !== openCtx.rec.heapBudget
-      ) {
+      const selRes = bridge.exec(OP.OPEN_SELECT, [selSlot0, selSlot1], { throwOnError: true });
+      const [, , selModeBg, selClsBg, heapBudget] = selRes.body[0];
+      if (Number(selModeBg) !== durMode || Number(selClsBg) !== durClass || heapBudget !== openCtx.rec.heapBudget) {
         throw new AlienDBError('database-corrupt', 'manifest slot disagrees with .created/.stable');
       }
 
-      // Stage 2 memory admission atomically before load runs (Storage Design §8).
       rsv.addBytes(Number(heapBudget));
-
-      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
       const freeBytes = await this.adapter.sampleFreeSpace(true);
       let incarnation = this._nextIncarnation++;
-
-      // Continue open-begin -> inspect -> load -> open-end on `bridge`.
-      // For an unstable edition, pass requireWritable=true so budget/reserve refusal returns exact engine error (e.g. capacity-exceeded).
+      const commonOpts = {
+        expectedSchemaVersion, adapterClass: durMode === DUR_MODE_NONE ? DUR_CLASS_NONE : adapterClass,
+        freeBytes, gcHeadroom, selSlot0, selSlot1, sealState, searchDefs: options?.searchDefs ?? null, openVerifyCode, segFormatCode,
+      };
       const openOut = await this._continueOpenFromSelected(bridge, openCtx, selRes.body, {
-        expectedSchemaVersion,
-        requireWritable: Boolean(requireWritable || openCtx.isUnstable),
-        adapterWritable,
-        adapterClass: durMode === DUR_MODE_NONE ? DUR_CLASS_NONE : adapterClass,
-        freeBytes,
-        gcHeadroom,
-        incarnation,
-        sealState,
-        searchDefs: options?.searchDefs ?? null,
-        openVerifyCode,
-        segFormatCode,
+        ...commonOpts, requireWritable: Boolean(requireWritable || openCtx.isUnstable), adapterWritable, incarnation,
       });
 
-      let [
-        writable,
-        degraded,
-        targetSlotBg,
-        manifestBytes,
-        newLogName,
-        newLogHeader,
-        newlyObsolete,
-        needFence,
-      ] = openOut.endBody;
+      const [writable, degraded, , , , , , needFence] = openOut.endBody;
+      let finalReadOnly = !writable, finalDegraded = Boolean(degraded);
+      let activeLogName = `log-${openOut.activeLogSeq}.adml`, finalLsn = openOut.finalLsn, finalManifestGen = openOut.selGen;
 
-      let finalReadOnly = !writable;
-      let finalDegraded = Boolean(degraded);
-      let activeLogName = `log-${openOut.activeLogSeq}.adml`;
-      let finalLsn = openOut.finalLsn;
-      let finalManifestGen = openOut.selGen;
+      const switchToRoFallback = async () => {
+        if (session) session.closeHandles();
+        bridge.dispose();
+        const fb = await this._fallbackOpenReadOnly(mod, expectedProfileLevel, openCtx, commonOpts);
+        bridge = fb.bridge; incarnation = fb.incarnation;
+        finalReadOnly = true; finalDegraded = true;
+        finalLsn = fb.roOut.finalLsn; finalManifestGen = fb.roOut.selGen;
+        activeLogName = `log-${fb.roOut.activeLogSeq}.adml`;
+        session = openCtx.createSession(durMode, durClass, heapBudget);
+      };
 
       if (!writable) {
-        // Storage Design §5.2 step 5: non-mutating open of an unstable edition fails without writing.
-        // Adapter writability was already checked in step 4; engine refusal here is budget/capacity.
-        if (openCtx.isUnstable) {
-          throw new AlienDBError('capacity-exceeded', 'engine refused writable open for unstable edition');
-        }
+        if (openCtx.isUnstable) throw new AlienDBError('capacity-exceeded', 'engine refused writable open for unstable edition');
         session = openCtx.createSession(durMode, durClass, heapBudget);
       } else {
-        // Storage Design §5.2 step 6: creation barrier + `.stable` stabilization BEFORE first mutation!
-        let barrierFallbackRo = false;
-        try {
-          await this.adapter.runCreationBarrierAndStabilize(openCtx);
-        } catch (err) {
-          if (openCtx.isUnstable || requireWritable) {
-            throw err;
-          }
-          // Stable edition creation-barrier failure falls back to read-only (`durability-degraded`)!
-          barrierFallbackRo = true;
-        }
-
-        if (barrierFallbackRo) {
-          bridge.dispose();
-          bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
-          const roIncarnation = this._nextIncarnation++;
-          const roOut = await this._runEngineOpenPhases(bridge, openCtx, {
-            expectedSchemaVersion,
-            requireWritable: false,
-            adapterWritable: false,
-            adapterClass: durMode === DUR_MODE_NONE ? DUR_CLASS_NONE : adapterClass,
-            freeBytes,
-            gcHeadroom,
-            incarnation: roIncarnation,
-            selSlot0,
-            selSlot1,
-            sealState,
-            searchDefs: options?.searchDefs ?? null,
-            openVerifyCode,
-            segFormatCode,
-          });
-          incarnation = roIncarnation;
-          finalReadOnly = true;
-          finalDegraded = true;
-          finalLsn = roOut.finalLsn;
-          finalManifestGen = roOut.selGen;
-          activeLogName = `log-${roOut.activeLogSeq}.adml`;
-          session = openCtx.createSession(durMode, durClass, heapBudget);
-        } else {
-          // Publish open-end log header & target manifest slot.
-          session = openCtx.createSession(durMode, durClass, heapBudget);
-          const doFlush = durMode !== DUR_MODE_NONE;
-          const targetSlot = Number(targetSlotBg);
-          const newGen = openOut.selGen + 1n;
-
-          let pendingSeq = 0n;
-          let pendingFirstLsn = 0n;
-          let pendingLogSalt = null;
-          try {
-            let logHdrToWrite = newLogHeader;
-            let manToWrite = manifestBytes;
-            if (sealState) {
-              const newSeq = parseLogSeqStr(newLogName);
-              const newFirstLsn = newLogHeader.byteLength >= 36 ? u64LE(newLogHeader, 24) : 1n;
-              const newLogSalt = this._randomNonZeroSalt24();
-              let newManSalt = null;
-              try {
-                newManSalt = this._randomNonZeroSalt24();
-                logHdrToWrite = sealState.bridge.sealLogHeader(sealState.kr, newSeq, newFirstLsn, newLogSalt);
-                const nextLogs = sealState.logs.map((e) => ({ ...e, salt: e.salt.slice() }));
-                this._recordSealLog(nextLogs, newSeq, newLogSalt, newFirstLsn, 0n);
-                try {
-                  manToWrite = sealState.bridge.sealManifest(sealState.kr, manifestBytes, newManSalt, nextLogs);
-                } finally {
-                  for (const e of nextLogs) e.salt.fill(0);
-                }
-                pendingSeq = newSeq;
-                pendingFirstLsn = newFirstLsn;
-                pendingLogSalt = newLogSalt.slice();
-              } finally {
-                newLogSalt.fill(0);
-                if (newManSalt) newManSalt.fill(0);
-              }
-            }
-            await session.writeFile(newLogName, logHdrToWrite, { pin: true, truncate: true });
-            if (doFlush) await session.flushFile(newLogName);
-            await session.writeManifestSlot(targetSlot, manToWrite, doFlush);
-            if (sealState && pendingLogSalt) {
-              this._recordSealLog(sealState.logs, pendingSeq, pendingLogSalt, pendingFirstLsn, 0n);
-              sealState.activeLogSeq = pendingSeq;
-              sealState.activeLogSalt = pendingLogSalt.slice();
-              sealState.activeLogOffset = 100n;
-              pendingLogSalt.fill(0);
-              pendingLogSalt = null;
-            }
-            finalManifestGen = newGen;
-          } catch (err) {
-            if (pendingLogSalt) {
-              pendingLogSalt.fill(0);
-              pendingLogSalt = null;
-            }
-            // Storage Design §5.2 step 6 / parent §6.8: open-end flush failure falls back to RO when !requireWritable.
-            if (requireWritable) {
-              throw err;
-            }
-            session.closeHandles();
-            bridge.dispose();
-            bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
-            const roIncarnation = this._nextIncarnation++;
-            const roOut = await this._runEngineOpenPhases(bridge, openCtx, {
-              expectedSchemaVersion,
-              requireWritable: false,
-              adapterWritable: false,
-              adapterClass: durMode === DUR_MODE_NONE ? DUR_CLASS_NONE : adapterClass,
-              freeBytes,
-              gcHeadroom,
-              incarnation: roIncarnation,
-              selSlot0,
-              selSlot1,
-              sealState,
-              searchDefs: options?.searchDefs ?? null,
-              openVerifyCode,
-              segFormatCode,
-            });
-            incarnation = roIncarnation;
-            finalReadOnly = true;
-            finalDegraded = true;
-            finalLsn = roOut.finalLsn;
-            finalManifestGen = roOut.selGen;
-            activeLogName = `log-${roOut.activeLogSeq}.adml`;
-            session = openCtx.createSession(durMode, durClass, heapBudget);
-            barrierFallbackRo = true;
-          }
-
-          if (!barrierFallbackRo) {
-            bridge.exec(OP.MANIFEST_PUBLISHED, [newGen], { throwOnError: true });
-            await session.pinFile('manifest.0', false);
-            await session.pinFile('manifest.1', false);
-            await session.setActiveLog(newLogName, false);
-            activeLogName = newLogName;
-
-            if (Array.isArray(newlyObsolete)) {
-              await this._deleteObsoleteFiles(session, activeLogName, newlyObsolete);
-            }
-          }
-        }
+        const pub = await this._publishWritableOpen(bridge, openCtx, openOut, sealState, durMode, durClass, heapBudget, requireWritable, switchToRoFallback);
+        if (!pub.fallbackRo) { session = pub.session; activeLogName = pub.activeLogName; finalManifestGen = pub.finalManifestGen; }
       }
 
       const dbId = `db-${this._nextDbHandle++}`;
       const dbRec = {
-        dbId,
-        incarnation,
-        name,
-        profile,
-        durMode,
-        durClass,
-        heapBudget,
-        readOnly: finalReadOnly,
-        durabilityDegraded: finalDegraded,
-        manifestGeneration: finalManifestGen,
-        persisted: this._persisted,
-        bridge,
-        session,
-        reservation: rsv,
-        activeLogName,
-        nextCkptId: (openOut.maxCkptId ?? 0n) + 1n,
-        hasMoreObsolete: Boolean(openOut.hasMoreObsolete),
+        dbId, incarnation, name, profile, durMode, durClass, heapBudget,
+        readOnly: finalReadOnly, durabilityDegraded: finalDegraded, manifestGeneration: finalManifestGen,
+        persisted: this._persisted, bridge, session, reservation: rsv, activeLogName,
+        nextCkptId: (openOut.maxCkptId ?? 0n) + 1n, hasMoreObsolete: Boolean(openOut.hasMoreObsolete),
         logLedger: new Map([[activeLogName, { appendedLsn: finalLsn, flushedLsn: finalLsn }]]),
-        inFlightStorageOps: new Set(),
-        pendingQueue: [],
-        running: false,
-        subscriptions: new Map(),
-        trapped: false,
-        draining: false,
-        drainPromise: null,
-        closing: false,
-        closePromise: null,
-        closed: false,
-        sealed: Boolean(sealState),
-        sealBridge: sealState ? sealState.bridge : null,
-        sealKr: sealState ? sealState.kr : 0n,
-        sealLogs: sealState ? sealState.logs : [],
-        activeLogSeq: sealState ? sealState.activeLogSeq : parseLogSeqStr(activeLogName),
-        activeLogSalt: sealState ? sealState.activeLogSalt : new Uint8Array(0),
-        activeLogOffset: sealState ? sealState.activeLogOffset : 0n,
+        inFlightStorageOps: new Set(), pendingQueue: [], pendingHead: 0, running: false, subscriptions: new Map(),
+        trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
+        sealed: Boolean(sealState), sealBridge: sealState?.bridge ?? null, sealKr: sealState?.kr ?? 0n,
+        sealLogs: sealState?.logs ?? [], activeLogSeq: sealState ? sealState.activeLogSeq : (parseLogSeq(activeLogName) ?? 0n),
+        activeLogSalt: sealState?.activeLogSalt ?? new Uint8Array(0), activeLogOffset: sealState?.activeLogOffset ?? 0n,
       };
       session.onLogFlushed = (flushedLogName) => {
         const led = dbRec.logLedger.get(flushedLogName);
-        if (led && led.appendedLsn > led.flushedLsn) {
-          led.flushedLsn = led.appendedLsn;
-        }
+        if (led && led.appendedLsn > led.flushedLsn) led.flushedLsn = led.appendedLsn;
       };
-
       this._openDbs.set(dbId, dbRec);
       if (!finalReadOnly && Boolean(needFence)) {
-        try {
-          await this.maintainCheckpoint(dbId);
-          finalManifestGen = dbRec.manifestGeneration;
-        } catch (fenceErr) {
-          this._openDbs.delete(dbId);
-          throw fenceErr;
+        try { await this.maintainCheckpoint(dbId); finalManifestGen = dbRec.manifestGeneration; } catch (fenceErr) {
+          this._openDbs.delete(dbId); throw fenceErr;
         }
       }
       committed = true;
-
-      return {
-        dbId,
-        name,
-        profile,
-        readOnly: finalReadOnly,
-        durabilityDegraded: finalDegraded,
-        manifestGeneration: finalManifestGen,
-        persisted: this._persisted,
-      };
+      return { dbId, name, profile, readOnly: finalReadOnly, durabilityDegraded: finalDegraded, manifestGeneration: finalManifestGen, persisted: this._persisted };
     } finally {
       if (!committed) {
-        if (sealState) {
-          sealState.activeLogSalt.fill(0);
-          for (const e of sealState.logs) e.salt.fill(0);
-        }
-        if (sealBridge) {
-          if (sealKr >= 1n) sealBridge.closeKeyring(sealKr);
-          sealBridge.dispose();
-        }
-        if (session) await session.close();
-        else if (openCtx) await openCtx.release();
+        if (sealState) { sealState.activeLogSalt.fill(0); for (const e of sealState.logs) e.salt.fill(0); }
+        if (sealBridge) { if (sealKr >= 1n) sealBridge.closeKeyring(sealKr); sealBridge.dispose(); }
+        if (session) await session.close(); else if (openCtx) await openCtx.release();
         if (bridge) bridge.dispose();
         rsv.release();
       }
     }
   }
 
-  async _continueOpenFromSelected(
-    bridge,
-    openCtx,
-    selBody,
-    {
-      expectedSchemaVersion,
-      requireWritable,
-      adapterWritable,
-      adapterClass,
-      freeBytes,
-      gcHeadroom,
-      incarnation,
-      sealState = null,
-      searchDefs = null,
-      openVerifyCode = 0,
-      segFormatCode = 0,
-    },
-  ) {
-    const [hdr, _schemaFp, activeLogSeq, _structs, segs, logs] = selBody;
+  async _continueOpenFromSelected(bridge, openCtx, selBody, opts) {
+    const {
+      expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
+      incarnation, sealState = null, searchDefs = null, openVerifyCode = 0, segFormatCode = 0,
+    } = opts;
+    const [hdr, _sfp, activeLogSeq, _structs, segs, logs] = selBody;
     const [, selGen, durModeBg, durClassBg, heapBudget] = hdr;
-
-    const sendV2Opts = openVerifyCode !== 0 || segFormatCode !== 0;
     const openBeginArgs = [
-      expectedSchemaVersion,
-      Boolean(requireWritable),
-      Boolean(adapterWritable),
-      BigInt(adapterClass),
-      freeBytes,
-      gcHeadroom,
-      incarnation,
+      expectedSchemaVersion, Boolean(requireWritable), Boolean(adapterWritable), BigInt(adapterClass),
+      freeBytes, gcHeadroom, incarnation,
     ];
-    if (sendV2Opts) {
-      openBeginArgs.push(BigInt(openVerifyCode), BigInt(segFormatCode));
-    }
+    if (openVerifyCode !== 0 || segFormatCode !== 0) openBeginArgs.push(BigInt(openVerifyCode), BigInt(segFormatCode));
     const begRes = bridge.exec(OP.OPEN_BEGIN, openBeginArgs, { throwOnError: true });
 
-    const allEntries = [];
-    for await (const [fname] of openCtx.ed.edDir.entries()) {
-      allEntries.push(fname);
-    }
-    const engineFiles = allEntries.filter(
-      (f) =>
-        f === 'manifest.0' ||
-        f === 'manifest.1' ||
-        f === 'genesis.adms' ||
-        /^log-[1-9][0-9]*\.adml$/.test(f) ||
-        /^seg-[1-9][0-9]*-[0-9]+\.adms$/.test(f),
-    );
-
+    const engineFiles = [];
+    for await (const [fname] of openCtx.ed.edDir.entries()) if (isEngineFileName(fname)) engineFiles.push(fname);
     let inspRes = bridge.exec(OP.INSPECT, [engineFiles, [], 64n], { throwOnError: true });
-    let [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
+    let [maxLogSeq, maxCkptId, _obs, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
 
     while (Array.isArray(suspects) && suspects.length > 0) {
       const samples = [];
       for (const sname of suspects) {
         const seq = parseLogSeq(sname);
-        if (seq === null) {
-          throw new AlienDBError('database-corrupt', `invalid suspect log filename ${sname}`);
-        }
+        if (seq === null) throw new AlienDBError('database-corrupt', `invalid suspect log filename ${sname}`);
         const rv = await this.adapter._readFileVal(openCtx.ed.edDir, sname);
-        if (rv.kind !== 'ok') {
-          throw new AlienDBError('persist-failed', `cannot read suspect log ${sname}`);
-        }
+        if (rv.kind !== 'ok') throw new AlienDBError('persist-failed', `cannot read suspect log ${sname}`);
         let rawSuspect = rv.bytes;
         if (sealState && rawSuspect.byteLength >= 100 && sealState.bridge.isSealedMagic(rawSuspect)) {
-          try {
-            rawSuspect = sealState.bridge.checkHigherUnlistedLog(sealState.kr, seq, rawSuspect);
-          } catch {
-            // Keep raw bytes so engine rejects corrupt/mismatched suspect if needed
-          }
+          try { rawSuspect = sealState.bridge.checkHigherUnlistedLog(sealState.kr, seq, rawSuspect); } catch { /* pass raw to engine */ }
         }
         samples.push([seq, rawSuspect]);
       }
       inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
-      [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
+      [maxLogSeq, maxCkptId, _obs, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
     }
 
-    // Pre-replay OP-OPEN-DEFS when searchDefs are supplied (Design §6.2 & §6.3).
     if (Array.isArray(searchDefs) && searchDefs.length > 0) {
-      const defList = searchDefs.map((sd) => {
-        if (Array.isArray(sd)) {
-          const fields = Array.isArray(sd[2])
-            ? sd[2].map((f) => (Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]))
-            : [];
-          return [BigInt(sd[0]), BigInt(sd[1]), fields, Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])];
-        }
-        const fields = (sd.fields || []).map((f) =>
-          Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)],
-        );
-        return [
-          BigInt(sd.tableId ?? sd.tid),
-          BigInt(sd.defVersion ?? sd.def_version ?? 1),
-          fields,
-          Boolean(sd.hasRank ?? sd.rankHasCol ?? false),
-          BigInt(sd.rankCol ?? sd.rankColIdx ?? 0),
-          Boolean(sd.rankDesc ?? false),
-        ];
-      });
+      const mapField = (f) => Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)];
+      const defList = searchDefs.map((sd) => Array.isArray(sd)
+        ? [BigInt(sd[0]), BigInt(sd[1]), (sd[2] || []).map(mapField), Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])]
+        : [BigInt(sd.tableId ?? sd.tid), BigInt(sd.defVersion ?? sd.def_version ?? 1), (sd.fields || []).map(mapField),
+           Boolean(sd.hasRank ?? sd.rankHasCol ?? false), BigInt(sd.rankCol ?? sd.rankColIdx ?? 0), Boolean(sd.rankDesc ?? false)]);
       bridge.exec(OP.OPEN_DEFS, defList, { throwOnError: true });
     }
 
-    const WEB_CHUNK_BYTES = 1048576;
-    const WEB_MAX_SEALED_SEG_BYTES = 67371192;
     for (const seg of segs) {
-      const segName = seg[1];
-      const expLen = Number(seg[2] ?? 0n);
+      const segName = seg[1], expLen = Number(seg[2] ?? 0n);
       if (!sealState && expLen > WEB_CHUNK_BYTES) {
-        // Bounded <= 1 MiB OPFS chunk reads reusing one sync access handle (Design §5.2; Opus L22; Sol #16).
         const reader = await this.adapter._openChunkReader(openCtx.ed.edDir, segName);
         if (reader.kind !== 'ok') {
-          throw new AlienDBError(
-            reader.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
-            `chunked open failed for ${segName}`,
-          );
+          throw new AlienDBError(reader.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `chunked open failed for ${segName}`);
         }
         try {
-          if (reader.totalSize !== expLen) {
-            throw new AlienDBError(
-              'database-corrupt',
-              `segment ${segName} size ${reader.totalSize} != manifest length ${expLen}`,
-            );
+          if (reader.totalSize !== expLen) throw new AlienDBError('database-corrupt', `segment ${segName} size ${reader.totalSize} != manifest length ${expLen}`);
+          for (let off = 0; off < expLen;) {
+            const ch = reader.readAt(off, WEB_CHUNK_BYTES);
+            if (!ch || ch.length === 0) throw new AlienDBError('persist-failed', `chunked read failed for ${segName}`);
+            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(expLen), ch, false], { throwOnError: true });
+            off += ch.length;
           }
-          let off = 0;
-          while (off < expLen) {
-            const chBytes = reader.readAt(off, WEB_CHUNK_BYTES);
-            if (!chBytes || chBytes.length === 0) {
-              throw new AlienDBError('persist-failed', `chunked read failed for ${segName}`);
-            }
-            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(expLen), chBytes, false], { throwOnError: true });
-            off += chBytes.length;
-          }
-        } finally {
-          reader.close();
-        }
+        } finally { reader.close(); }
         continue;
       }
-      // Check exact authoritative manifest length BEFORE allocating buffer in OPFS (Sol #16).
-      const readOpts = sealState
-        ? { maxBytes: WEB_MAX_SEALED_SEG_BYTES }
-        : (expLen > 0 ? { exactBytes: expLen } : { maxBytes: WEB_CHUNK_BYTES });
+      const readOpts = sealState ? { maxBytes: WEB_MAX_SEALED_SEG_BYTES } : (expLen > 0 ? { exactBytes: expLen } : { maxBytes: WEB_CHUNK_BYTES });
       const rv = await this.adapter._readFileVal(openCtx.ed.edDir, segName, readOpts);
-      if (rv.kind !== 'ok') {
-        throw new AlienDBError(
-          rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
-          `failed loading segment ${segName}`,
-        );
-      }
+      if (rv.kind !== 'ok') throw new AlienDBError(rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `failed loading segment ${segName}`);
       if (!sealState && expLen > 0 && rv.actualSize !== expLen) {
-        throw new AlienDBError(
-          'database-corrupt',
-          `segment ${segName} size ${rv.actualSize} != manifest length ${expLen}`,
-        );
+        throw new AlienDBError('database-corrupt', `segment ${segName} size ${rv.actualSize} != manifest length ${expLen}`);
       }
       if (sealState && rv.actualSize > WEB_MAX_SEALED_SEG_BYTES) {
-        throw new AlienDBError(
-          'database-corrupt',
-          `sealed segment ${segName} exceeds max size (${rv.actualSize})`,
-        );
+        throw new AlienDBError('database-corrupt', `sealed segment ${segName} exceeds max size (${rv.actualSize})`);
       }
       let segBytes = rv.bytes;
       if (sealState) {
-        segBytes = sealState.bridge.openSegment(
-          sealState.kr,
-          sealSegKindFromName(segName),
-          segName,
-          segBytes,
-        );
-        // Sealed ingress guard (spec §3.6): reject authenticated-but-unsupported inner ADMS v2 fail-closed.
+        segBytes = sealState.bridge.openSegment(sealState.kr, sealSegKindFromName(segName), segName, segBytes);
         if (segBytes.byteLength < ADMS_MIN_BYTES || segBytes.byteLength > ADMS_MAX_FILE_BYTES ||
-            segBytes[0] !== 0x41 || segBytes[1] !== 0x44 || segBytes[2] !== 0x4d || segBytes[3] !== 0x53 ||
-            u32LELocal(segBytes, 4) !== 1) {
+            readU32LE(segBytes, 0) !== 0x534d4441 || readU32LE(segBytes, 4) !== 1) {
           throw new AlienDBError('database-corrupt', `sealed segment ${segName} carries unsupported inner ADMS version`);
         }
         if (segBytes.length > WEB_CHUNK_BYTES) {
-          let off = 0;
-          const tot = segBytes.length;
-          while (off < tot) {
-            const end = Math.min(off + WEB_CHUNK_BYTES, tot);
-            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(tot), segBytes.subarray(off, end), false], {
-              throwOnError: true,
-            });
-            off = end;
+          for (let off = 0, tot = segBytes.length; off < tot; off += WEB_CHUNK_BYTES) {
+            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(tot), segBytes.subarray(off, Math.min(off + WEB_CHUNK_BYTES, tot)), false], { throwOnError: true });
           }
           continue;
         }
       }
       bridge.exec(OP.LOAD, [0n, segName, segBytes, false], { throwOnError: true });
     }
-    for (let li = 0; li < logs.length; li++) {
-      const lg = logs[li];
+
+    for (const lg of logs) {
       const logName = lg[1];
       const rv = await this.adapter._readFileVal(openCtx.ed.edDir, logName);
-      if (rv.kind !== 'ok') {
-        throw new AlienDBError(
-          rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
-          `failed loading log ${logName}`,
-        );
-      }
+      if (rv.kind !== 'ok') throw new AlienDBError(rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `failed loading log ${logName}`);
       let logBytes = rv.bytes;
       if (sealState) {
-        const lseq = parseLogSeqStr(logName);
+        const lseq = parseLogSeq(logName) ?? 0n;
         const sidx = sealState.logs.findIndex((e) => e.seq === lseq);
-        if (sidx < 0) {
-          throw new AlienDBError('database-corrupt', `missing sealed log metadata for ${logName}`);
-        }
+        if (sidx < 0) throw new AlienDBError('database-corrupt', `missing sealed log metadata for ${logName}`);
         const entry = sealState.logs[sidx];
-        let reqLsn = sealState.durableFrontier;
-        let endLsn = -1n;
-        let endRec = false;
+        let reqLsn = sealState.durableFrontier, endLsn = -1n, endRec = false;
         if (sidx + 1 < sealState.logs.length) {
           const nextFirst = sealState.logs[sidx + 1].firstLsn;
           const wantEnd = nextFirst > 0n ? nextFirst - 1n : 0n;
-          reqLsn = wantEnd;
-          endLsn = wantEnd;
-          endRec = entry.replayEndLsn === wantEnd && entry.replayEndLsn > 0n;
-        } else if (entry.replayEndLsn > 0n) {
-          endLsn = entry.replayEndLsn;
-          endRec = true;
-        }
-        logBytes = sealState.bridge.unsealLog(
-          sealState.kr,
-          lseq,
-          entry.salt,
-          entry.firstLsn,
-          sealState.cutLsn,
-          reqLsn,
-          endLsn,
-          endRec,
-          1000000,
-          logBytes,
-        );
+          reqLsn = wantEnd; endLsn = wantEnd; endRec = entry.replayEndLsn === wantEnd && entry.replayEndLsn > 0n;
+        } else if (entry.replayEndLsn > 0n) { endLsn = entry.replayEndLsn; endRec = true; }
+        logBytes = sealState.bridge.unsealLog(sealState.kr, lseq, entry.salt, entry.firstLsn, sealState.cutLsn, reqLsn, endLsn, endRec, 1000000, logBytes);
       }
       bridge.exec(OP.LOAD, [1n, logName, logBytes, false], { throwOnError: true });
     }
-    const loadFin = bridge.exec(OP.LOAD, [0n, '', new Uint8Array(0), true], { throwOnError: true });
-    const [finalLsn] = loadFin.body;
 
-    const newLogSeq = maxLogSeq + 1n;
-    const newLogSalt = this._randomBytes(8);
-    const endRes = bridge.exec(OP.OPEN_END, [newLogSeq, newLogSalt], { throwOnError: true });
-
+    const [finalLsn] = bridge.exec(OP.LOAD, [0n, '', new Uint8Array(0), true], { throwOnError: true }).body;
+    const endRes = bridge.exec(OP.OPEN_END, [maxLogSeq + 1n, this._randomBytes(8)], { throwOnError: true });
     return {
-      durMode: Number(durModeBg),
-      durClass: Number(durClassBg),
-      heapBudget,
-      selGen,
-      activeLogSeq,
-      maxCkptId,
-      finalLsn,
-      beginBody: begRes.body,
-      endBody: endRes.body,
-      hasMoreObsolete: Boolean(hasMoreObsolete),
+      durMode: Number(durModeBg), durClass: Number(durClassBg), heapBudget, selGen, activeLogSeq,
+      maxCkptId, finalLsn, beginBody: begRes.body, endBody: endRes.body, hasMoreObsolete: Boolean(hasMoreObsolete),
     };
   }
 
   _isTrapError(db, err) {
-    return (
-      (err instanceof AlienDBError && Boolean(err.details?.trapped)) ||
-      Boolean(db?.bridge?.trapped) ||
-      Boolean(db?.sealBridge?.trapped)
-    );
-  }
-
-  _isProtectedFile(fname, activeLogName) {
-    return (
-      typeof fname !== 'string' ||
-      fname.length === 0 ||
-      fname === 'manifest.0' ||
-      fname === 'manifest.1' ||
-      fname === 'genesis.adms' ||
-      fname === '.lock' ||
-      fname === '.stable' ||
-      fname === '.destroying' ||
-      fname.startsWith('.') ||
-      (activeLogName && fname === activeLogName)
-    );
+    return (err instanceof AlienDBError && Boolean(err.details?.trapped)) || Boolean(db?.bridge?.trapped) || Boolean(db?.sealBridge?.trapped);
   }
 
   async _deleteObsoleteFiles(session, activeLogName, files) {
     let deletedBytes = 0n;
     if (!Array.isArray(files)) return deletedBytes;
     for (const obs of files) {
-      if (this._isProtectedFile(obs, activeLogName)) {
-        continue;
-      }
+      if (isProtectedDbFile(obs, activeLogName)) continue;
       let fsz = 0n;
-      try {
-        const rv = await this.adapter._readFileVal(session.edDir, obs);
-        if (rv.kind === 'ok') fsz = BigInt(rv.bytes.length);
-      } catch {
-        // Best-effort size probe.
-      }
-      try {
-        await session.deleteFile(obs);
-        deletedBytes += fsz;
-      } catch {
-        // Best-effort obsolete deletion.
-      }
+      try { const rv = await this.adapter._readFileVal(session.edDir, obs); if (rv.kind === 'ok') fsz = BigInt(rv.bytes.length); } catch { /* ignore */ }
+      try { await session.deleteFile(obs); deletedBytes += fsz; } catch { /* best-effort */ }
     }
     return deletedBytes;
   }
@@ -1694,9 +837,7 @@ export class AlienDBWorkerHost {
     if (effFrom > toLsn) return;
     if (ledger) ledger.lostReportedLsn = toLsn;
     const ev = { type: 'durability-lost', logName, fromLsn: effFrom, toLsn };
-    for (const sub of db.subscriptions.values()) {
-      try { sub.emit(ev); } catch { /* ignore */ }
-    }
+    for (const sub of db.subscriptions.values()) { try { sub.emit(ev); } catch { /* ignore */ } }
   }
 
   // -------------------------------------------------------------------------
@@ -1705,32 +846,19 @@ export class AlienDBWorkerHost {
 
   _getDb(dbId) {
     const db = this._openDbs.get(dbId);
-    if (!db) {
-      throw new AlienDBError('handle-poisoned', `database handle ${dbId} is closed or invalid`);
-    }
+    if (!db) throw new AlienDBError('handle-poisoned', `database handle ${dbId} is closed or invalid`);
     return db;
   }
 
-  /** Track an async storage operation so Section 9 trap drain can await it before flushing. */
   trackStorageOp(dbId, promise) {
     const db = this._openDbs.get(dbId);
     if (!db) return promise;
     db.inFlightStorageOps.add(promise);
-    promise.then(
-      () => {
-        db.inFlightStorageOps.delete(promise);
-      },
-      () => {
-        db.inFlightStorageOps.delete(promise);
-      },
-    );
+    const rm = () => db.inFlightStorageOps.delete(promise);
+    promise.then(rm, rm);
     return promise;
   }
 
-  /**
-   * Deliver a storage completion report guarded by handle incarnation fencing (Design §5.6).
-   * Late reports for retired/trapped/closed incarnations are silently dropped.
-   */
   deliverStorageReport(dbId, capturedIncarnation, op, body) {
     const db = this._openDbs.get(dbId);
     if (!db || db.incarnation !== capturedIncarnation || db.trapped || db.closed || !db.bridge) {
@@ -1740,7 +868,6 @@ export class AlienDBWorkerHost {
     return this._execEngine(db, op, body);
   }
 
-  /** Enqueue one serialized operation on dbId. */
   _enqueue(dbId, taskFn, { allowClosing = false, cancelToken = null } = {}) {
     const db = this._getDb(dbId);
     if (db.trapped || db.draining || db.closed || (!allowClosing && db.closing)) {
@@ -1748,462 +875,106 @@ export class AlienDBWorkerHost {
     }
     return new Promise((resolve, reject) => {
       db.pendingQueue.push({ taskFn, resolve, reject, cancelToken, cancelled: false });
-      if (!db.running) {
-        this._pumpQueue(db);
-      }
+      if (!db.running) this._pumpQueue(db);
     });
   }
 
-  /** Out-of-band AbortSignal cancellation bypassing _enqueue (Design §6.2). */
   cancelCheckpoint(dbId, cancelToken) {
     if (cancelToken === null || cancelToken === undefined) return false;
     const db = this._openDbs.get(dbId);
     if (!db) return false;
-    if (db.activeCancelToken === cancelToken) {
-      db.activeCancelObserved = true;
-      return true;
-    }
-    for (let i = 0; i < db.pendingQueue.length; i++) {
-      if (db.pendingQueue[i].cancelToken === cancelToken) {
-        db.pendingQueue[i].cancelled = true;
-        return true;
-      }
+    if (db.activeCancelToken === cancelToken) { db.activeCancelObserved = true; return true; }
+    for (let i = db.pendingHead; i < db.pendingQueue.length; i++) {
+      if (db.pendingQueue[i].cancelToken === cancelToken) { db.pendingQueue[i].cancelled = true; return true; }
     }
     return false;
   }
 
+  _dequeuePending(db) {
+    const item = db.pendingQueue[db.pendingHead++];
+    db.pendingQueue[db.pendingHead - 1] = undefined;
+    if (db.pendingHead === db.pendingQueue.length) { db.pendingQueue.length = 0; db.pendingHead = 0; }
+    else if (db.pendingHead >= 64 && db.pendingHead * 2 >= db.pendingQueue.length) {
+      db.pendingQueue = db.pendingQueue.slice(db.pendingHead); db.pendingHead = 0;
+    }
+    return item;
+  }
+
   async _pumpQueue(db) {
     db.running = true;
-    while (db.pendingQueue.length > 0 && !db.trapped && !db.closed) {
-      const item = db.pendingQueue.shift();
-      if (item.cancelled) {
-        item.reject(new AlienDBError('aborted', 'queued checkpoint cancelled before starting'));
-        continue;
-      }
+    while (db.pendingHead < db.pendingQueue.length && !db.trapped && !db.closed) {
+      const item = this._dequeuePending(db);
+      if (item.cancelled) { item.reject(new AlienDBError('aborted', 'queued checkpoint cancelled before starting')); continue; }
       db.activeCancelToken = item.cancelToken ?? null;
       db.activeCancelObserved = false;
       try {
-        const res = await item.taskFn(db);
-        item.resolve(res);
+        item.resolve(await item.taskFn(db));
       } catch (err) {
-        if (err instanceof AlienDBError && err.details?.trapped) {
-          // Immediately fail this call and ALL queued calls with unknown-outcome, then start Section 9 drain!
-          item.reject(err);
-          this._startTrapDrain(db);
-          break;
-        }
         item.reject(err);
-      } finally {
-        db.activeCancelToken = null;
-        db.activeCancelObserved = false;
-      }
+        if (err instanceof AlienDBError && err.details?.trapped) { this._startTrapDrain(db); break; }
+      } finally { db.activeCancelToken = null; db.activeCancelObserved = false; }
     }
     db.running = false;
   }
 
-  /** Execute one ADMQ call on db.bridge; throws with details.trapped=true on Wasm trap. */
   _execEngine(db, op, body) {
-    if (db.trapped || db.closed || !db.bridge) {
-      throw new AlienDBError('handle-poisoned', 'database handle is poisoned or closed');
-    }
+    if (db.trapped || db.closed || !db.bridge) throw new AlienDBError('handle-poisoned', 'database handle is poisoned or closed');
     const res = db.bridge.exec(op, body, { throwOnError: false });
     if (res.status !== 0) {
       const code = errorCodeFromStatus(res.status);
-      // Storage Design §7.4: invalidate cached space sample on refused allocation!
-      if (code === 'storage-full' || code === 'maintenance-required') {
-        this.adapter.invalidateSpaceSample();
-      }
-      const msg = typeof res.body === 'string' ? res.body : `engine error status ${res.status}`;
-      throw new AlienDBError(code, msg, res.status);
+      if (code === 'storage-full' || code === 'maintenance-required') this.adapter.invalidateSpaceSample();
+      throw new AlienDBError(code, typeof res.body === 'string' ? res.body : `engine error status ${res.status}`, res.status);
     }
     return res.body;
   }
 
-  /**
-   * Storage Design §9 Trap Drain:
-   * 1. Complete pending calls with `unknown-outcome`, stop dispatching new storage work.
-   * 2. Await all in-flight storage ops to settle (still holding lock & memory reservation!).
-   * 3. In `full`/`normal` mode, flush every log where appendedLsn > flushedLsn, or emit
-   *    `durability-lost` for [flushedLsn+1, appendedLsn] to still-open observers. In `none` mode, 0 flushes.
-   * 4. End all observation streams.
-   * 5. Close all OPFS handles and drop the WasmBridge / WebAssembly.Instance.
-   * 6. Release Web Lock, then release memory reservation & slot.
-   */
   _startTrapDrain(db) {
     if (db.drainPromise) return db.drainPromise;
-    db.trapped = true;
-    db.draining = true;
-
-    // Complete every queued pending call with `unknown-outcome`.
-    while (db.pendingQueue.length > 0) {
-      const pending = db.pendingQueue.shift();
-      pending.reject(
-        new AlienDBError('unknown-outcome', 'database engine trapped; operation outcome unknown'),
-      );
+    db.trapped = true; db.draining = true;
+    while (db.pendingHead < db.pendingQueue.length) {
+      this._dequeuePending(db).reject(new AlienDBError('unknown-outcome', 'database engine trapped; operation outcome unknown'));
     }
-
     db.drainPromise = (async () => {
       try {
-        // Step 1: await already-dispatched storage ops to settle.
-        if (db.inFlightStorageOps.size > 0) {
-          await Promise.allSettled(Array.from(db.inFlightStorageOps));
-        }
-
-        // Step 2: flush appended frames or emit durability-lost (0 flushes in none mode).
+        if (db.inFlightStorageOps.size > 0) await Promise.allSettled(Array.from(db.inFlightStorageOps));
         if (db.durMode !== DUR_MODE_NONE) {
           for (const [logName, ledger] of db.logLedger.entries()) {
             if (ledger.appendedLsn > ledger.flushedLsn) {
               try {
                 await db.session.flushFile(logName, { allowDuringDrain: true });
                 ledger.flushedLsn = ledger.appendedLsn;
-              } catch {
-                this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
-              }
+              } catch { this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn); }
             }
           }
         }
-
-        // Step 3: end observation streams.
-        for (const sub of db.subscriptions.values()) {
-          try { sub.end('trapped'); } catch { /* ignore */ }
-        }
+        for (const sub of db.subscriptions.values()) { try { sub.end('trapped'); } catch { /* ignore */ } }
         db.subscriptions.clear();
       } finally {
-        // Step 4: close handles, wipe seal state, and drop Wasm instances.
         db.closed = true;
         this._teardownSeal(db);
         if (db.session) db.session.closeHandles();
-        if (db.bridge) {
-          db.bridge.dispose();
-          db.bridge = null;
-        }
-        // Step 5: release lock, then release memory reservation & slot.
+        if (db.bridge) { db.bridge.dispose(); db.bridge = null; }
         if (db.session) await db.session.close();
         this._openDbs.delete(db.dbId);
         db.reservation.release();
       }
     })();
-
     return db.drainPromise;
   }
 
-  /** Wait for an in-progress trap drain to finish (useful in tests & graceful shutdown). */
   async awaitDrain(dbId) {
     const db = this._openDbs.get(dbId);
-    if (db && db.drainPromise) {
-      await db.drainPromise;
-    }
+    if (db?.drainPromise) await db.drainPromise;
   }
 
-  /** Internal helper for tests/diagnostics: inspect live open DB internals safely. */
-  getDbInternalForTest(dbId) {
-    return this._openDbs.get(dbId) ?? null;
-  }
+  getDbInternalForTest(dbId) { return this._openDbs.get(dbId) ?? null; }
 
   // -------------------------------------------------------------------------
   // Data, Query, Search, Vector, Live Subscription & Maintenance Operations
   // -------------------------------------------------------------------------
 
   async newId(dbId) {
-    return await this._enqueue(dbId, async (db) => {
-      const body = this._execEngine(db, OP.NEW_ID, [this._randomBytes(8)]);
-      return body[0];
-    });
-  }
-
-  async write(dbId, ops, options = {}) {
-    const encodedOps = ops.map(encodeWriteOp);
-    const ptMs = options.physicalTimeMs !== undefined ? assertU60(options.physicalTimeMs, 'physicalTimeMs') : 0n;
-    const explicitFlush = options.flush;
-
-    return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
-      // Storage Design §5.1 & §7.4: always sample estimate() for every mode (including `none`).
-      const freeBytes = await this.adapter.sampleFreeSpace(false);
-      const reqBody = ptMs > 0n ? [encodedOps, freeBytes, ptMs] : [encodedOps, freeBytes];
-
-      const [lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.WRITE, reqBody);
-      const logName = db.activeLogName;
-
-      // Append frame to active log in LSN order and update shell-owned LSN ledger!
-      try {
-        const bytesToAppend = db.sealed ? this._sealFrameBytes(db, frameBytes, lsn) : frameBytes;
-        await this.trackStorageOp(dbId, db.session.appendLog(logName, bytesToAppend));
-        if (db.sealed) {
-          db.activeLogOffset += BigInt(bytesToAppend.byteLength);
-        }
-        const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
-        if (lsn > ledger.appendedLsn) ledger.appendedLsn = lsn;
-        db.logLedger.set(logName, ledger);
-      } catch (err) {
-        this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
-        const ledger = db.logLedger.get(logName);
-        if (db.durMode !== DUR_MODE_NONE && ledger && ledger.flushedLsn < ledger.appendedLsn) {
-          this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
-        }
-        throw err;
-      }
-
-      let pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.PERSISTED, [lsn]);
-      if (!pubBody) {
-        throw new AlienDBError('unknown-outcome', 'handle retired before write publication');
-      }
-
-      const shouldFlush =
-        db.durMode !== DUR_MODE_NONE &&
-        (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
-
-      if (shouldFlush) {
-        const ledger = db.logLedger.get(logName);
-        const prevFlushed = ledger ? ledger.flushedLsn : 0n;
-        try {
-          await this.trackStorageOp(dbId, db.session.flushFile(logName));
-        } catch (err) {
-          this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
-          if (ledger && prevFlushed < ledger.appendedLsn) {
-            this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
-          }
-          throw err;
-        }
-        pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [lsn]);
-        if (!pubBody) {
-          throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
-        }
-        if (ledger && lsn > ledger.flushedLsn) ledger.flushedLsn = lsn;
-      }
-
-      const [publishedLsn, durableFrontier, dirtyIds] = pubBody;
-      await this._notifyDirtySubscriptions(db, dirtyIds);
-
-      return {
-        lsn,
-        publishedLsn,
-        durableFrontier,
-        dirtySubscriptionIds: dirtyIds,
-      };
-    });
-  }
-
-  /** Explicitly flush the active log of an open database (no-op in `none` mode). */
-  async flush(dbId) {
-    return await this._enqueue(dbId, async (db) => {
-      if (db.durMode === DUR_MODE_NONE) return { flushedLsn: 0n };
-      const capIncarnation = db.incarnation;
-      const logName = db.activeLogName;
-      const ledger = db.logLedger.get(logName);
-      if (!ledger || ledger.appendedLsn <= ledger.flushedLsn) {
-        return { flushedLsn: ledger ? ledger.flushedLsn : 0n };
-      }
-      const prevFlushed = ledger.flushedLsn;
-      const targetLsn = ledger.appendedLsn;
-      try {
-        await this.trackStorageOp(dbId, db.session.flushFile(logName));
-      } catch (err) {
-        this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
-        if (prevFlushed < targetLsn) {
-          this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
-        }
-        throw err;
-      }
-      const pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
-      if (pubBody) {
-        if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
-        await this._notifyDirtySubscriptions(db, pubBody[2]);
-      }
-      return { flushedLsn: ledger.flushedLsn };
-    });
-  }
-
-  async get(dbId, tableId, pk) {
-    const tid = assertI61(tableId, 'tableId');
-    const pk61 = assertI61(pk, 'pk');
-    return await this._enqueue(dbId, async (db) => {
-      const [found, rowMv] = this._execEngine(db, OP.GET, [tid, pk61]);
-      if (!found || rowMv === null) return null;
-      return { pk: rowMv[0], values: rowMv[1] };
-    });
-  }
-
-  async query(dbId, spec) {
-    const qmv = encodeQuerySpec(spec);
-    return await this._enqueue(dbId, async (db) => {
-      const body = this._execEngine(db, OP.QUERY, qmv);
-      return decodeQueryBody(body);
-    });
-  }
-
-  async search(dbId, req) {
-    const tid = assertI61(req.tableId, 'search.tableId');
-    const k = assertI61(req.k, 'search.k');
-    const q = req.query;
-    const allPrefix = Boolean(req.allPrefix);
-    const unrankedOnly = Boolean(req.unrankedOnly);
-    return await this._enqueue(dbId, async (db) => {
-      const [handleId, lsn, hitsOrPks, cacheHit, indexGen] = this._execEngine(db, OP.SEARCH, [
-        tid,
-        q,
-        k,
-        allPrefix,
-        unrankedOnly,
-      ]);
-      if (unrankedOnly) {
-        return { handleId, lsn, hits: [], pks: hitsOrPks, cacheHit, indexGen };
-      }
-      const hits = hitsOrPks.map((h) => ({ pk: h[0], score: h[1] }));
-      return { handleId, lsn, hits, cacheHit, indexGen };
-    });
-  }
-
-  async vectorSearch(dbId, req) {
-    const sid = assertI61(req.structId, 'vectorSearch.structId');
-    const k = assertI61(req.k, 'vectorSearch.k');
-    const ef = assertI61(req.efSearch ?? 64n, 'vectorSearch.efSearch');
-    const exact = Boolean(req.exact);
-    const allowedPks = req.allowedPks ? req.allowedPks.map((p) => assertI61(p, 'allowedPk')) : null;
-    const bm25Pks = req.bm25Pks ? req.bm25Pks.map((p) => assertI61(p, 'bm25Pk')) : null;
-    const rrfK = req.rrfK ?? 60.0;
-    return await this._enqueue(dbId, async (db) => {
-      const [hitsMv] = this._execEngine(db, OP.VECTOR_SEARCH, [
-        sid,
-        req.vector,
-        k,
-        ef,
-        exact,
-        allowedPks,
-        bm25Pks,
-        rrfK,
-      ]);
-      return hitsMv.map((h) => ({ pk: h[0], score: h[1] }));
-    });
-  }
-
-  async maintain(dbId, args) {
-    // Synchronously snapshot & freeze args BEFORE checking blocked actions {1, 2, 30} and BEFORE enqueueing,
-    // so mutating the caller's array while queued can never smuggle action 1, 2, or 30 past the guard (spec §3.3).
-    const snapshot = cloneMvSnapshot(args);
-    if (Array.isArray(snapshot) && snapshot.length > 0) {
-      const act = snapshot[0];
-      if (act === 1n || act === 2n || act === 30n || act === 1 || act === 2 || act === 30) {
-        throw new AlienDBError(
-          'bad-arg',
-          'raw checkpoint/rotate/set-seg-format maintain actions are disallowed; use dedicated SDK methods',
-        );
-      }
-    }
-    return await this._enqueue(dbId, async (db) => {
-      return this._execEngine(db, OP.MAINTAIN, snapshot);
-    });
-  }
-
-  /** Dedicated queued runtime seg-format policy setter (OP-MAINTAIN action 30 [30, fmt, free_bytes]). */
-  async setSegFormat(dbId, fmt) {
-    const numFmt = fmt === 1 || fmt === 1n ? 1 : (fmt === 2 || fmt === 2n ? 2 : 0);
-    if (numFmt !== 1 && numFmt !== 2) {
-      throw new AlienDBError('bad-arg', `invalid segFormat: ${String(fmt)}`);
-    }
-    return await this._enqueue(dbId, async (db) => {
-      if (db.sealed && numFmt === 2) {
-        throw new AlienDBError('bad-arg', 'ADMS v2 is disallowed on sealed databases');
-      }
-      const freeBytes = await this.adapter.sampleFreeSpace(true);
-      this._execEngine(db, OP.MAINTAIN, [30n, BigInt(numFmt), freeBytes]);
-      return { segFormat: numFmt };
-    });
-  }
-
-  /** Bounded 64 KiB chunked OPFS readback validator for unsealed ADMS v1/v2 ROWS and v1 REGISTERS (spec §3.2). */
-  async _verifyUnsealedCkptReadback(session, segName, expLen, expCrc, expKind = 2, expFmt = 1) {
-    const ent = await session._acquireHandle(segName, false);
-    const sh = ent.handle;
-    const totalSize = sh.getSize();
-    if (totalSize !== expLen || expLen < ADMS_MIN_BYTES || expLen > ADMS_V2_MAX_FILE_BYTES) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback size mismatch for ${segName}`);
-    }
-    const readExact = (off, len) => {
-      const buf = new Uint8Array(len);
-      const n = sh.read(buf, { at: off });
-      if (n !== len) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback short read at ${off} for ${segName}`);
-      }
-      return buf;
-    };
-    const hdr = readExact(0, 80);
-    if (hdr[0] !== 0x41 || hdr[1] !== 0x44 || hdr[2] !== 0x4d || hdr[3] !== 0x53 ||
-        hdr[8] !== expKind || hdr[9] !== 0 || hdr[10] !== 0 || hdr[11] !== 0) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMS header for ${segName}`);
-    }
-    const ver = u32LELocal(hdr, 4);
-    const payLen = Number(u64LELocal(hdr, 64));
-    if (ver !== expFmt || !Number.isSafeInteger(payLen) || payLen < 0 || payLen > 67108864) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback bad version/payload length for ${segName}`);
-    }
-    if (expKind === 2 && payLen < 24) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback empty/truncated ADRS payload for ${segName}`);
-    }
-    const chunkBuf = new Uint8Array(65536);
-    if (ver === 1) {
-      if (expLen !== 84 + payLen || expLen > ADMS_MAX_FILE_BYTES) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback v1 length mismatch for ${segName}`);
-      }
-      let running = crc32cUpdate(0, hdr, 0, 80);
-      let off = 0;
-      while (off < payLen) {
-        const want = Math.min(65536, payLen - off);
-        const view = chunkBuf.subarray(0, want);
-        const got = sh.read(view, { at: 80 + off });
-        if (got !== want) {
-          throw new AlienDBError('database-corrupt', `checkpoint readback short chunk for ${segName}`);
-        }
-        running = crc32cUpdate(running, view, 0, want);
-        off += want;
-      }
-      const tr = readExact(80 + payLen, 4);
-      const stored = u32LELocal(tr, 0);
-      if (running !== stored || running !== (expCrc >>> 0)) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback v1 3-way CRC mismatch for ${segName}`);
-      }
-    } else if (ver === 2 && expKind === 2) {
-      const nb = payLen === 0 ? 0 : ((payLen + 65535) >>> 16);
-      const wantLen = ADMS_V2_MIN_BYTES + payLen + 4 * nb;
-      const ftLen = 20 + 4 * nb;
-      if (expLen !== wantLen || expLen > ADMS_V2_MAX_FILE_BYTES) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback v2 length mismatch for ${segName}`);
-      }
-      const footer = readExact(80 + payLen, ftLen);
-      if (footer[0] !== 0x41 || footer[1] !== 0x44 || footer[2] !== 0x4d || footer[3] !== 0x42 ||
-          u32LELocal(footer, 4) !== 65536 || u32LELocal(footer, 8) !== nb || u32LELocal(footer, 12) !== 0) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMB footer for ${segName}`);
-      }
-      const metaCrc = crc32cUpdate(crc32cUpdate(0, hdr, 0, 80), footer, 0, ftLen - 4);
-      const stored = u32LELocal(footer, ftLen - 4);
-      if (metaCrc !== stored || metaCrc !== (expCrc >>> 0)) {
-        throw new AlienDBError('database-corrupt', `checkpoint readback v2 3-way meta CRC mismatch for ${segName}`);
-      }
-      for (let b = 0; b < nb; b++) {
-        const boff = b * 65536;
-        const blen = Math.min(65536, payLen - boff);
-        const view = chunkBuf.subarray(0, blen);
-        const got = sh.read(view, { at: 80 + boff });
-        if (got !== blen) {
-          throw new AlienDBError('database-corrupt', `checkpoint readback short block ${b} for ${segName}`);
-        }
-        const gotB = crc32c(view, 0, blen);
-        const wantB = u32LELocal(footer, 16 + b * 4);
-        if (gotB !== wantB) {
-          throw new AlienDBError('database-corrupt', `checkpoint readback block ${b} CRC mismatch for ${segName}`);
-        }
-      }
-    } else {
-      throw new AlienDBError('database-corrupt', `checkpoint readback unknown ADMS version ${ver}`);
-    }
-    if (expKind === 2 && !verifyAdrsFullStructSh(sh, payLen, chunkBuf)) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADRS directory/PK/offset structure for ${segName}`);
-    }
-    // Strict EOF check (0 trailing bytes past expLen).
-    const tailProbe = new Uint8Array(1);
-    if (sh.read(tailProbe, { at: expLen }) !== 0) {
-      throw new AlienDBError('database-corrupt', `checkpoint readback trailing bytes past EOF for ${segName}`);
-    }
+    return await this._enqueue(dbId, async (db) => this._execEngine(db, OP.NEW_ID, [this._randomBytes(8)])[0]);
   }
 
   async _pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish, explicitFlush = false) {
@@ -2211,9 +982,7 @@ export class AlienDBWorkerHost {
     try {
       const bytesToAppend = db.sealed ? this._sealFrameBytes(db, frameBytes, stageLsn) : frameBytes;
       await this.trackStorageOp(dbId, db.session.appendLog(logName, bytesToAppend));
-      if (db.sealed) {
-        db.activeLogOffset += BigInt(bytesToAppend.byteLength);
-      }
+      if (db.sealed) db.activeLogOffset += BigInt(bytesToAppend.byteLength);
       const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
       if (stageLsn > ledger.appendedLsn) ledger.appendedLsn = stageLsn;
       db.logLedger.set(logName, ledger);
@@ -2225,316 +994,283 @@ export class AlienDBWorkerHost {
       }
       throw err;
     }
-
     let pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.PERSISTED, [stageLsn]);
-    if (!pubBody) {
-      throw new AlienDBError('unknown-outcome', 'handle retired before publication');
-    }
-
-    const shouldFlush =
-      db.durMode !== DUR_MODE_NONE &&
-      (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
-
-    if (shouldFlush) {
-      const ledger = db.logLedger.get(logName);
-      const prevFlushed = ledger ? ledger.flushedLsn : 0n;
-      try {
-        await this.trackStorageOp(dbId, db.session.flushFile(logName));
-      } catch (err) {
+    if (!pubBody) throw new AlienDBError('unknown-outcome', 'handle retired before publication');
+    if (db.durMode !== DUR_MODE_NONE && (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true)) {
+      const ledger = db.logLedger.get(logName), prevFlushed = ledger ? ledger.flushedLsn : 0n;
+      try { await this.trackStorageOp(dbId, db.session.flushFile(logName)); } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
-        if (ledger && prevFlushed < ledger.appendedLsn) {
-          this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
-        }
+        if (ledger && prevFlushed < ledger.appendedLsn) this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
         throw err;
       }
       pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [stageLsn]);
-      if (!pubBody) {
-        throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
-      }
+      if (!pubBody) throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
       if (ledger && stageLsn > ledger.flushedLsn) ledger.flushedLsn = stageLsn;
     }
-
     await this._notifyDirtySubscriptions(db, pubBody[2]);
     return pubBody;
   }
 
-  /** Abandon a pre-manifest checkpoint (actions 3 + 4); never called after manifest write. */
-  async _abandonCheckpoint(db, dbId, capIncarnation, segName, regSegName) {
-    try {
-      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]);
-    } catch (abErr) {
-      if (this._isTrapError(db, abErr)) throw abErr;
+  async write(dbId, ops, options = {}) {
+    const encodedOps = ops.map(encodeWriteOp);
+    const ptMs = options.physicalTimeMs !== undefined ? assertU60(options.physicalTimeMs, 'physicalTimeMs') : 0n;
+    const explicitFlush = Boolean(options && options.flush);
+    return await this._enqueue(dbId, async (db) => {
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.WRITE, ptMs > 0n ? [encodedOps, freeBytes, ptMs] : [encodedOps, freeBytes]);
+      const [publishedLsn, durableFrontier, dirtyIds] = await this._pumpStagedFrame(db, dbId, db.incarnation, lsn, frameBytes, flushBeforePublish, explicitFlush);
+      return { lsn, publishedLsn, durableFrontier, dirtySubscriptionIds: dirtyIds };
+    });
+  }
+
+  async _flushActiveLog(db, dbId, capIncarnation) {
+    if (db.durMode === DUR_MODE_NONE) return 0n;
+    const logName = db.activeLogName, ledger = db.logLedger.get(logName);
+    if (!ledger || ledger.appendedLsn <= ledger.flushedLsn) return ledger ? ledger.flushedLsn : 0n;
+    const prevFlushed = ledger.flushedLsn, targetLsn = ledger.appendedLsn;
+    try { await this.trackStorageOp(dbId, db.session.flushFile(logName)); } catch (err) {
+      this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+      if (prevFlushed < targetLsn) this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
+      throw err;
     }
-    const filesToDrop = [];
-    if (segName) filesToDrop.push(segName);
-    if (regSegName) filesToDrop.push(regSegName);
-    const reclaimed = await this._deleteObsoleteFiles(db.session, db.activeLogName, filesToDrop);
-    try {
-      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [4n, reclaimed]);
-    } catch (doneErr) {
-      if (this._isTrapError(db, doneErr)) throw doneErr;
+    const pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
+    if (pubBody) {
+      if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
+      await this._notifyDirtySubscriptions(db, pubBody[2]);
+    }
+    return ledger.flushedLsn;
+  }
+
+  async flush(dbId) {
+    return await this._enqueue(dbId, async (db) => ({ flushedLsn: await this._flushActiveLog(db, dbId, db.incarnation) }));
+  }
+
+  async get(dbId, tableId, pk) {
+    const tid = assertI61(tableId, 'tableId'), pk61 = assertI61(pk, 'pk');
+    return await this._enqueue(dbId, async (db) => {
+      const [found, rowMv] = this._execEngine(db, OP.GET, [tid, pk61]);
+      return !found || rowMv === null ? null : { pk: rowMv[0], values: rowMv[1] };
+    });
+  }
+
+  async query(dbId, spec) {
+    const qmv = encodeQuerySpec(spec);
+    return await this._enqueue(dbId, async (db) => decodeQueryBody(this._execEngine(db, OP.QUERY, qmv)));
+  }
+
+  async search(dbId, req) {
+    const tid = assertI61(req.tableId, 'search.tableId'), k = assertI61(req.k, 'search.k');
+    const allPrefix = Boolean(req.allPrefix), unrankedOnly = Boolean(req.unrankedOnly);
+    return await this._enqueue(dbId, async (db) => {
+      const [handleId, lsn, hitsOrPks, cacheHit, indexGen] = this._execEngine(db, OP.SEARCH, [tid, req.query, k, allPrefix, unrankedOnly]);
+      return unrankedOnly
+        ? { handleId, lsn, hits: [], pks: hitsOrPks, cacheHit, indexGen }
+        : { handleId, lsn, hits: hitsOrPks.map((h) => ({ pk: h[0], score: h[1] })), cacheHit, indexGen };
+    });
+  }
+
+  async vectorSearch(dbId, req) {
+    const sid = assertI61(req.structId, 'vectorSearch.structId'), k = assertI61(req.k, 'vectorSearch.k');
+    const ef = assertI61(req.efSearch ?? 64n, 'vectorSearch.efSearch');
+    const allowedPks = req.allowedPks ? req.allowedPks.map((p) => assertI61(p, 'allowedPk')) : null;
+    const bm25Pks = req.bm25Pks ? req.bm25Pks.map((p) => assertI61(p, 'bm25Pk')) : null;
+    return await this._enqueue(dbId, async (db) => {
+      const [hitsMv] = this._execEngine(db, OP.VECTOR_SEARCH, [sid, req.vector, k, ef, Boolean(req.exact), allowedPks, bm25Pks, req.rrfK ?? 60.0]);
+      return hitsMv.map((h) => ({ pk: h[0], score: h[1] }));
+    });
+  }
+
+  async maintain(dbId, args) {
+    const snapshot = cloneMvSnapshot(args);
+    if (Array.isArray(snapshot) && snapshot.length > 0 && [1n, 2n, 30n, 1, 2, 30].includes(snapshot[0])) {
+      throw new AlienDBError('bad-arg', 'raw checkpoint/rotate/set-seg-format maintain actions are disallowed; use dedicated SDK methods');
+    }
+    return await this._enqueue(dbId, async (db) => this._execEngine(db, OP.MAINTAIN, snapshot));
+  }
+
+  async setSegFormat(dbId, fmt) {
+    const numFmt = fmt === 1 || fmt === 1n ? 1 : (fmt === 2 || fmt === 2n ? 2 : 0);
+    if (numFmt !== 1 && numFmt !== 2) throw new AlienDBError('bad-arg', `invalid segFormat: ${String(fmt)}`);
+    return await this._enqueue(dbId, async (db) => {
+      if (db.sealed && numFmt === 2) throw new AlienDBError('bad-arg', 'ADMS v2 is disallowed on sealed databases');
+      const freeBytes = await this.adapter.sampleFreeSpace(true);
+      this._execEngine(db, OP.MAINTAIN, [30n, BigInt(numFmt), freeBytes]);
+      return { segFormat: numFmt };
+    });
+  }
+
+  /** Bounded 64 KiB chunked OPFS readback validator routing CRC32C & ADRS v2 checks through Pure-.aln Wasm32. */
+  async _verifyUnsealedCkptReadback(session, segName, expLen, expCrc, expKind = 2, expFmt = 1) {
+    const ent = await session._acquireHandle(segName, false);
+    const sh = ent.handle;
+    if (sh.getSize() !== expLen || expLen < ADMS_MIN_BYTES || expLen > ADMS_V2_MAX_FILE_BYTES) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback size mismatch for ${segName}`);
+    }
+    const readExact = (off, len) => {
+      const b = new Uint8Array(len);
+      if (sh.read(b, { at: off }) !== len) throw new AlienDBError('database-corrupt', `checkpoint readback short read at ${off} for ${segName}`);
+      return b;
+    };
+    const hdr = readExact(0, 80);
+    if (readU32LE(hdr, 0) !== 0x534d4441 || hdr[8] !== expKind || hdr[9] || hdr[10] || hdr[11]) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMS header for ${segName}`);
+    }
+    const ver = readU32LE(hdr, 4), payLen = Number(readU64LE(hdr, 64));
+    if (ver !== expFmt || !Number.isSafeInteger(payLen) || payLen < 0 || payLen > 67108864 || (expKind === 2 && payLen < 24)) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad version/payload length for ${segName}`);
+    }
+    const chunkBuf = new Uint8Array(65536);
+    if (ver === 1) {
+      if (expLen !== 84 + payLen || expLen > ADMS_MAX_FILE_BYTES) throw new AlienDBError('database-corrupt', `checkpoint readback v1 length mismatch for ${segName}`);
+      let running = crc32cUpdate(0, hdr, 0, 80);
+      for (let off = 0; off < payLen;) {
+        const want = Math.min(65536, payLen - off), view = chunkBuf.subarray(0, want);
+        if (sh.read(view, { at: 80 + off }) !== want) throw new AlienDBError('database-corrupt', `checkpoint readback short chunk for ${segName}`);
+        running = crc32cUpdate(running, view, 0, want);
+        off += want;
+      }
+      const stored = readU32LE(readExact(80 + payLen, 4), 0);
+      if (running !== stored || running !== (expCrc >>> 0)) throw new AlienDBError('database-corrupt', `checkpoint readback v1 3-way CRC mismatch for ${segName}`);
+    } else if (ver === 2 && expKind === 2) {
+      const nb = payLen === 0 ? 0 : ((payLen + 65535) >>> 16), ftLen = 20 + 4 * nb;
+      if (expLen !== ADMS_V2_MIN_BYTES + payLen + 4 * nb || expLen > ADMS_V2_MAX_FILE_BYTES) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v2 length mismatch for ${segName}`);
+      }
+      const footer = readExact(80 + payLen, ftLen);
+      if (readU32LE(footer, 0) !== 0x424d4441 || readU32LE(footer, 4) !== 65536 || readU32LE(footer, 8) !== nb || readU32LE(footer, 12) !== 0) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback bad ADMB footer for ${segName}`);
+      }
+      const metaCrc = crc32cUpdate(crc32cUpdate(0, hdr, 0, 80), footer, 0, ftLen - 4);
+      if (metaCrc !== readU32LE(footer, ftLen - 4) || metaCrc !== (expCrc >>> 0)) {
+        throw new AlienDBError('database-corrupt', `checkpoint readback v2 3-way meta CRC mismatch for ${segName}`);
+      }
+      for (let b = 0; b < nb; b++) {
+        const boff = b * 65536, blen = Math.min(65536, payLen - boff), view = chunkBuf.subarray(0, blen);
+        if (sh.read(view, { at: 80 + boff }) !== blen) throw new AlienDBError('database-corrupt', `checkpoint readback short block ${b} for ${segName}`);
+        if (crc32c(view, 0, blen) !== readU32LE(footer, 16 + b * 4)) throw new AlienDBError('database-corrupt', `checkpoint readback block ${b} CRC mismatch for ${segName}`);
+      }
+    } else {
+      throw new AlienDBError('database-corrupt', `checkpoint readback unknown ADMS version ${ver}`);
+    }
+    if (expKind === 2 && !verifyAdrsFullStructSh(sh, payLen, chunkBuf)) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback bad ADRS directory/PK/offset structure for ${segName}`);
+    }
+    if (sh.read(new Uint8Array(1), { at: expLen }) !== 0) {
+      throw new AlienDBError('database-corrupt', `checkpoint readback trailing bytes past EOF for ${segName}`);
     }
   }
 
-  /** Execute complete durable checkpoint protocol (OP-MAINTAIN -> OPFS segments -> OP-WRITTEN -> manifest -> cleanup). */
+  async _abandonCheckpoint(db, dbId, capIncarnation, segName, regSegName) {
+    try { this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]); } catch (e) { if (this._isTrapError(db, e)) throw e; }
+    const files = [segName, regSegName].filter(Boolean);
+    const reclaimed = await this._deleteObsoleteFiles(db.session, db.activeLogName, files);
+    try { this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [4n, reclaimed]); } catch (e) { if (this._isTrapError(db, e)) throw e; }
+  }
+
+  async _streamCkptChunks(db, name, label, maxBytes, onChunk) {
+    let off = 0, expTot = -1, done = false;
+    while (!done) {
+      await new Promise((r) => setTimeout(r, 0));
+      if (db.activeCancelObserved) throw new AlienDBError('aborted', `checkpoint cancelled during ${label} streaming`);
+      const [chBytes, totLenBg, chDone] = this._execEngine(db, OP.CHECKPOINT_READ_CHUNK, [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)]);
+      const totLen = Number(totLenBg);
+      if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > maxBytes) {
+        throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
+      }
+      if (expTot < 0) expTot = totLen;
+      else if (totLen !== expTot) throw new AlienDBError('protocol-error', `streamed ${label} total length changed`);
+      done = Boolean(chDone);
+      if (chBytes.length === 0 && !done) throw new AlienDBError('protocol-error', `zero-length non-final chunk for ${name}`);
+      if (chBytes.length > 0) {
+        if (off + chBytes.length > expTot) throw new AlienDBError('protocol-error', `streamed ${label} exceeded total length`);
+        await onChunk(chBytes, off, expTot);
+        off += chBytes.length;
+      }
+    }
+    if (expTot <= 0 || off !== expTot) throw new AlienDBError('protocol-error', `truncated streamed ${label} (${off} !== ${expTot})`);
+  }
+
+  async _writeAndVerifySealedSeg(db, dbId, name, ctBytes, kind, meta, doFlush) {
+    await this.trackStorageOp(dbId, db.session.writeFile(name, ctBytes, { truncate: true }));
+    if (doFlush) await this.trackStorageOp(dbId, db.session.flushFile(name));
+    if (typeof this._ckptPostFlushHook === 'function') await this._ckptPostFlushHook(db.session, name, true);
+    const ctBack = await db.session.readFile(name);
+    if (ctBack.byteLength !== ctBytes.byteLength) throw new AlienDBError('database-corrupt', `sealed checkpoint readback size mismatch for ${name}`);
+    const ptBack = db.sealBridge.openSegment(db.sealKr, kind, name, ctBack);
+    if (!verifySealedInnerV1(ptBack, meta.length, meta.crc32c, kind === 3 ? 3 : 2)) {
+      throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADMS v1 readback mismatch for ${name}`);
+    }
+  }
+
   async maintainCheckpoint(dbId, { cancelToken = null } = {}) {
     return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
-      const doFlush = db.durMode !== DUR_MODE_NONE;
-      const WEB_CHUNK_BYTES = 1048576;
-
-      if (db.activeCancelObserved) {
-        throw new AlienDBError('aborted', 'checkpoint cancelled before start');
-      }
-
-      // Flush pending appended log frames first so published == durable (required for uniform quiescent guard).
-      if (doFlush) {
-        const logName = db.activeLogName;
-        const ledger = db.logLedger.get(logName);
-        if (ledger && ledger.appendedLsn > ledger.flushedLsn) {
-          const prevFlushed = ledger.flushedLsn;
-          const targetLsn = ledger.appendedLsn;
-          try {
-            await this.trackStorageOp(dbId, db.session.flushFile(logName));
-          } catch (err) {
-            this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
-            if (prevFlushed < targetLsn) {
-              this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
-            }
-            throw err;
-          }
-          const flBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
-          if (flBody) {
-            if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
-            await this._notifyDirtySubscriptions(db, flBody[2]);
-          }
-        }
-      }
-
-      if (db.activeCancelObserved) {
-        throw new AlienDBError('aborted', 'checkpoint cancelled before engine start');
-      }
+      const capIncarnation = db.incarnation, doFlush = db.durMode !== DUR_MODE_NONE;
+      if (db.activeCancelObserved) throw new AlienDBError('aborted', 'checkpoint cancelled before start');
+      if (doFlush) await this._flushActiveLog(db, dbId, capIncarnation);
+      if (db.activeCancelObserved) throw new AlienDBError('aborted', 'checkpoint cancelled before engine start');
 
       const freeBytes = await this.adapter.sampleFreeSpace(false);
       const ckptId = db.nextCkptId ?? 1n;
       const [segName, segBytes, targetSlotBg, manifestGen, manifestBytes, regSegName, regSegBytes] =
         this._execEngine(db, OP.MAINTAIN, [1n, ckptId, freeBytes]);
-      // Advance attempt ID immediately upon engine acceptance (Design §6.2).
       db.nextCkptId = ckptId + 1n;
 
       const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
       const expSegMeta = findManifestSegMeta(manifestBytes, segName);
       const expRegMeta = hasRegSeg ? findManifestSegMeta(manifestBytes, regSegName) : null;
-      const pendingFeatFlags = (manifestBytes[18] | (manifestBytes[19] << 8));
-      const pendingRowFmt = (pendingFeatFlags & 1) !== 0 ? 2 : 1;
+      const pendingRowFmt = (readU16LE(manifestBytes, 18) & 1) !== 0 ? 2 : 1;
       if (!expSegMeta || (hasRegSeg && !expRegMeta)) {
         await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
         throw new AlienDBError('protocol-error', `manifest missing SegEntry metadata for ${segName}`);
       }
-      let segToWrite = segBytes;
-      let regToWrite = regSegBytes;
       let manToWrite = manifestBytes;
       try {
-        const readStreamedToBuf = async (name, label) => {
-          let off = 0;
-          let expTot = -1;
-          let buf = null;
-          let done = false;
-          while (!done) {
-            await new Promise((r) => setTimeout(r, 0));
-            if (db.activeCancelObserved) {
-              throw new AlienDBError('aborted', `checkpoint cancelled during ${label} streaming`);
-            }
-            const [chBytes, totLenBg, chDone] = this._execEngine(
-              db,
-              OP.CHECKPOINT_READ_CHUNK,
-              [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
-            );
-            const totLen = Number(totLenBg);
-            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > ADMS_MAX_FILE_BYTES) {
-              throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
-            }
-            if (expTot < 0) {
-              expTot = totLen;
-              buf = new Uint8Array(expTot);
-            } else if (totLen !== expTot) {
-              throw new AlienDBError('protocol-error', `streamed ${label} total length changed`);
-            }
-            done = Boolean(chDone);
-            if (chBytes.length === 0 && !done) {
-              throw new AlienDBError('protocol-error', `zero-length non-final chunk for ${name}`);
-            }
-            if (chBytes.length > 0) {
-              if (off + chBytes.length > expTot) {
-                throw new AlienDBError('protocol-error', `streamed ${label} exceeded total length`);
-              }
-              buf.set(chBytes, off);
-              off += chBytes.length;
-            }
-          }
-          if (expTot <= 0 || off !== expTot) {
-            throw new AlienDBError('protocol-error', `truncated streamed ${label} (${off} !== ${expTot})`);
-          }
-          return buf;
-        };
-
-        const streamToFile = async (name, label) => {
-          let off = 0;
-          let expTot = -1;
-          let done = false;
-          while (!done) {
-            await new Promise((r) => setTimeout(r, 0));
-            if (db.activeCancelObserved) {
-              throw new AlienDBError('aborted', `checkpoint cancelled during ${label} streaming`);
-            }
-            const [chBytes, totLenBg, chDone] = this._execEngine(
-              db,
-              OP.CHECKPOINT_READ_CHUNK,
-              [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
-            );
-            const totLen = Number(totLenBg);
-            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > ADMS_V2_MAX_FILE_BYTES) {
-              throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
-            }
-            if (expTot < 0) expTot = totLen;
-            else if (totLen !== expTot) {
-              throw new AlienDBError('protocol-error', `streamed ${label} total length changed`);
-            }
-            done = Boolean(chDone);
-            if (chBytes.length === 0 && !done) {
-              throw new AlienDBError('protocol-error', `zero-length non-final chunk for ${name}`);
-            }
-            if (chBytes.length > 0) {
-              if (off + chBytes.length > expTot) {
-                throw new AlienDBError('protocol-error', `streamed ${label} exceeded total length`);
-              }
-              await this.trackStorageOp(dbId, db.session.writeFileChunk(name, off, chBytes));
-              off += chBytes.length;
-            }
-          }
-          if (expTot <= 0 || off !== expTot) {
-            throw new AlienDBError('protocol-error', `truncated streamed ${label} (${off} !== ${expTot})`);
-          }
-        };
-
         if (db.sealed) {
-          // Stream plaintext > 3 MiB before sealing (Opus C2; Sol #10).
-          const plainSeg = segBytes.length > 0 ? segBytes : await readStreamedToBuf(segName, 'segment');
+          const readPlain = async (name, inline, label) => {
+            if (inline.length > 0) return inline;
+            let buf = null;
+            await this._streamCkptChunks(db, name, label, ADMS_MAX_FILE_BYTES, (ch, off, tot) => {
+              if (!buf) buf = new Uint8Array(tot);
+              buf.set(ch, off);
+            });
+            return buf;
+          };
+          const plainSeg = await readPlain(segName, segBytes, 'segment');
           if (!verifySealedInnerV1(plainSeg, expSegMeta.length, expSegMeta.crc32c, 2)) {
             throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADMS v1 mismatch for ${segName}`);
           }
-          const plainReg = hasRegSeg
-            ? (regSegBytes.length > 0 ? regSegBytes : await readStreamedToBuf(regSegName, 'register'))
-            : null;
+          const plainReg = hasRegSeg ? await readPlain(regSegName, regSegBytes, 'register') : null;
           if (hasRegSeg && !verifySealedInnerV1(plainReg, expRegMeta.length, expRegMeta.crc32c, 3)) {
             throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADRG v1 mismatch for ${regSegName}`);
           }
-          let sSalt = null;
-          let rSalt = null;
-          let mSalt = null;
           const sealedKind = sealSegKindFromAdms(plainSeg, sealSegKindFromName(segName));
           const sealedRegKind = hasRegSeg ? sealSegKindFromAdms(plainReg, sealSegKindFromName(regSegName)) : 3;
+          let segCt, regCt = null, sSalt = null, rSalt = null, mSalt = null;
           try {
             sSalt = this._randomNonZeroSalt24();
-            segToWrite = db.sealBridge.sealSegment(
-              db.sealKr,
-              sealedKind,
-              segName,
-              sSalt,
-              plainSeg,
-              65536,
-            );
+            segCt = db.sealBridge.sealSegment(db.sealKr, sealedKind, segName, sSalt, plainSeg, 65536);
             if (hasRegSeg) {
               rSalt = this._randomNonZeroSalt24();
-              regToWrite = db.sealBridge.sealSegment(
-                db.sealKr,
-                sealedRegKind,
-                regSegName,
-                rSalt,
-                plainReg,
-                65536,
-              );
+              regCt = db.sealBridge.sealSegment(db.sealKr, sealedRegKind, regSegName, rSalt, plainReg, 65536);
             }
             mSalt = this._randomNonZeroSalt24();
             manToWrite = db.sealBridge.sealManifest(db.sealKr, manifestBytes, mSalt, db.sealLogs);
-          } finally {
-            if (sSalt) sSalt.fill(0);
-            if (rSalt) rSalt.fill(0);
-            if (mSalt) mSalt.fill(0);
-          }
-          await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
-          if (doFlush) {
-            await this.trackStorageOp(dbId, db.session.flushFile(segName));
-          }
-          if (typeof this._ckptPostFlushHook === 'function') {
-            await this._ckptPostFlushHook(db.session, segName, true);
-          }
-          // Mandatory pre-publication authenticated ADME v1 readback (spec §3.2/§3.6).
-          const ctBack = await db.session.readFile(segName);
-          if (ctBack.byteLength !== segToWrite.byteLength) {
-            throw new AlienDBError('database-corrupt', `sealed checkpoint readback size mismatch for ${segName}`);
-          }
-          const ptBack = db.sealBridge.openSegment(db.sealKr, sealedKind, segName, ctBack);
-          if (!verifySealedInnerV1(ptBack, expSegMeta.length, expSegMeta.crc32c, 2)) {
-            throw new AlienDBError('database-corrupt', `sealed checkpoint inner ADMS v1 readback mismatch for ${segName}`);
-          }
-          if (hasRegSeg) {
-            await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
-            if (doFlush) {
-              await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
-            }
-            if (typeof this._ckptPostFlushHook === 'function') {
-              await this._ckptPostFlushHook(db.session, regSegName, true);
-            }
-            // Mandatory pre-publication authenticated ADME v1 readback for ADRG register segment (Sol #5).
-            const regCtBack = await db.session.readFile(regSegName);
-            if (regCtBack.byteLength !== regToWrite.byteLength) {
-              throw new AlienDBError('database-corrupt', `sealed ADRG readback size mismatch for ${regSegName}`);
-            }
-            const regPtBack = db.sealBridge.openSegment(db.sealKr, sealedRegKind, regSegName, regCtBack);
-            if (!verifySealedInnerV1(regPtBack, expRegMeta.length, expRegMeta.crc32c, 3)) {
-              throw new AlienDBError('database-corrupt', `sealed ADRG inner v1 readback mismatch for ${regSegName}`);
-            }
-          }
+          } finally { if (sSalt) sSalt.fill(0); if (rSalt) rSalt.fill(0); if (mSalt) mSalt.fill(0); }
+          await this._writeAndVerifySealedSeg(db, dbId, segName, segCt, sealedKind, expSegMeta, doFlush);
+          if (hasRegSeg) await this._writeAndVerifySealedSeg(db, dbId, regSegName, regCt, sealedRegKind, expRegMeta, doFlush);
         } else {
-          if (segBytes.length > 0) {
-            await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
-          } else {
-            await streamToFile(segName, 'segment');
-          }
-          if (doFlush) {
-            await this.trackStorageOp(dbId, db.session.flushFile(segName));
-          }
-          if (typeof this._ckptPostFlushHook === 'function') {
-            await this._ckptPostFlushHook(db.session, segName, false);
-          }
-          // Mandatory bounded 64 KiB chunked OPFS readback verification strictly BEFORE OP-WRITTEN & manifest write!
-          await this._verifyUnsealedCkptReadback(
-            db.session, segName, expSegMeta.length, expSegMeta.crc32c, 2, pendingRowFmt,
-          );
-          if (hasRegSeg) {
-            if (regSegBytes.length > 0) {
-              await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
-            } else {
-              await streamToFile(regSegName, 'register');
-            }
-            if (doFlush) {
-              await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
-            }
-            if (typeof this._ckptPostFlushHook === 'function') {
-              await this._ckptPostFlushHook(db.session, regSegName, false);
-            }
-            // Mandatory unsealed ADRG pre-publication readback (3-way CRC + strict EOF; Sol #5).
-            await this._verifyUnsealedCkptReadback(
-              db.session, regSegName, expRegMeta.length, expRegMeta.crc32c, 3, 1,
-            );
-          }
+          const writeUnsealed = async (name, inline, label, meta, kind, fmt) => {
+            if (inline.length > 0) await this.trackStorageOp(dbId, db.session.writeFile(name, inline, { truncate: true }));
+            else await this._streamCkptChunks(db, name, label, ADMS_V2_MAX_FILE_BYTES, (ch, off) => this.trackStorageOp(dbId, db.session.writeFileChunk(name, off, ch)));
+            if (doFlush) await this.trackStorageOp(dbId, db.session.flushFile(name));
+            if (typeof this._ckptPostFlushHook === 'function') await this._ckptPostFlushHook(db.session, name, false);
+            await this._verifyUnsealedCkptReadback(db.session, name, meta.length, meta.crc32c, kind, fmt);
+          };
+          await writeUnsealed(segName, segBytes, 'segment', expSegMeta, 2, pendingRowFmt);
+          if (hasRegSeg) await writeUnsealed(regSegName, regSegBytes, 'register', expRegMeta, 3, 1);
         }
-        // Final best-effort cancellation check strictly BEFORE the first manifest slot write starts!
         await new Promise((r) => setTimeout(r, 0));
-        if (db.activeCancelObserved) {
-          throw new AlienDBError('aborted', 'checkpoint cancelled before manifest write');
-        }
+        if (db.activeCancelObserved) throw new AlienDBError('aborted', 'checkpoint cancelled before manifest write');
       } catch (err) {
         if (this._isTrapError(db, err)) throw err;
         await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
@@ -2542,265 +1278,124 @@ export class AlienDBWorkerHost {
       }
 
       let writtenBody;
-      try {
-        writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null);
-      } catch (err) {
+      try { writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null); } catch (err) {
         if (this._isTrapError(db, err)) throw err;
         await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
         throw err;
       }
-      if (!writtenBody) {
-        throw new AlienDBError('unknown-outcome', 'handle retired before OP-WRITTEN');
-      }
+      if (!writtenBody) throw new AlienDBError('unknown-outcome', 'handle retired before OP-WRITTEN');
 
-      // Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
       try {
-        await this.trackStorageOp(
-          dbId,
-          db.session.writeManifestSlot(Number(targetSlotBg), manToWrite, doFlush),
-        );
+        await this.trackStorageOp(dbId, db.session.writeManifestSlot(Number(targetSlotBg), manToWrite, doFlush));
       } catch (err) {
-        try {
-          this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]);
-        } catch (mfErr) {
-          if (this._isTrapError(db, mfErr)) throw mfErr;
-        }
+        try { this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]); } catch (e) { if (this._isTrapError(db, e)) throw e; }
         throw err;
       }
-
       const pubRes = this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_PUBLISHED, [manifestGen]);
-      if (!pubRes) {
-        throw new AlienDBError('unknown-outcome', 'handle retired before OP-MANIFEST-PUBLISHED');
-      }
+      if (!pubRes) throw new AlienDBError('unknown-outcome', 'handle retired before OP-MANIFEST-PUBLISHED');
 
       const obsoleteFiles = Array.isArray(pubRes[0]) ? pubRes[0] : [];
       const deletedBytes = await this._deleteObsoleteFiles(db.session, db.activeLogName, obsoleteFiles);
       if (obsoleteFiles.length > 0 || db.hasMoreObsolete) {
-        try {
-          this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, Boolean(db.hasMoreObsolete)]);
-        } catch (obsErr) {
-          if (this._isTrapError(db, obsErr)) throw obsErr;
-        }
+        try { this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, Boolean(db.hasMoreObsolete)]); } catch (e) { if (this._isTrapError(db, e)) throw e; }
       }
-
       db.manifestGeneration = manifestGen;
-      return {
-        checkpointId: ckptId,
-        manifestGen,
-        manifestGeneration: manifestGen,
-        segmentName: segName,
-        registerSegmentName: hasRegSeg ? regSegName : null,
-        obsoleteFiles,
-      };
+      return { checkpointId: ckptId, manifestGen, manifestGeneration: manifestGen, segmentName: segName, registerSegmentName: hasRegSeg ? regSegName : null, obsoleteFiles };
     }, { cancelToken });
   }
 
-  async syncCreateGroup(dbId, groupId) {
+  async _syncGroupOp(dbId, op, groupId) {
     const gid61 = assertI61(groupId, 'groupId');
     return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
       const freeBytes = await this.adapter.sampleFreeSpace(false);
-      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_CREATE_GROUP, [
-        gid61,
-        freeBytes,
-      ]);
+      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, op, [gid61, freeBytes]);
       if (lsn > 0n && frameBytes && frameBytes.length > 0) {
-        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
+        await this._pumpStagedFrame(db, dbId, db.incarnation, lsn, frameBytes, flushBeforePublish);
       }
       return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
     });
   }
 
-  async syncJoin(dbId, groupId) {
-    const gid61 = assertI61(groupId, 'groupId');
-    return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
-      const freeBytes = await this.adapter.sampleFreeSpace(false);
-      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_JOIN, [
-        gid61,
-        freeBytes,
-      ]);
-      if (lsn > 0n && frameBytes && frameBytes.length > 0) {
-        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
-      }
-      return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
-    });
+  syncCreateGroup(dbId, groupId) { return this._syncGroupOp(dbId, OP.SYNC_CREATE_GROUP, groupId); }
+  syncJoin(dbId, groupId) { return this._syncGroupOp(dbId, OP.SYNC_JOIN, groupId); }
+
+  _sealSyncWire(db, dir, wire) {
+    if (!db.sealed || !wire || wire.byteLength === 0) return wire ?? null;
+    const salt = this._randomNonZeroSalt24();
+    try { return db.sealBridge.sealSync(db.sealKr, dir, salt, wire); } finally { salt.fill(0); }
   }
 
   async syncPass(dbId, peerId, passId, budgetRoundTrips = 16n) {
-    const pid = assertI61(passId, 'passId');
-    const bud = assertI61(budgetRoundTrips, 'budgetRoundTrips');
+    const pid = assertI61(passId, 'passId'), bud = assertI61(budgetRoundTrips, 'budgetRoundTrips');
     return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
-      if (db.sealed && (!db.sealBridge || db.sealKr < 1n)) {
-        throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
-      }
-      const [kind, wire, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
-        db,
-        OP.SYNC_PASS,
-        [peerId, pid, bud],
-      );
+      if (db.sealed && (!db.sealBridge || db.sealKr < 1n)) throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
+      const [kind, wire, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_PASS, [peerId, pid, bud]);
       if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
-        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+        await this._pumpStagedFrame(db, dbId, db.incarnation, stageLsn, frameBytes, flushBeforePublish);
       }
-      let outWire = wire ?? null;
-      if (db.sealed && outWire && outWire.byteLength > 0) {
-        const salt = this._randomNonZeroSalt24();
-        try {
-          outWire = db.sealBridge.sealSync(db.sealKr, 1, salt, outWire);
-        } finally {
-          salt.fill(0);
-        }
-      }
-      return {
-        kind,
-        wire: outWire,
-        clockSkew: Boolean(clockSkew),
-        stageLsn,
-      };
+      return { kind, wire: this._sealSyncWire(db, 1, wire), clockSkew: Boolean(clockSkew), stageLsn };
     });
   }
 
   async syncStep(dbId, req) {
     const role = assertI61(req.role, 'syncStep.role');
-    if (role !== 0n && role !== 1n) {
-      throw new AlienDBError('bad-argument', `syncStep.role must be 0 or 1 (got ${role})`);
-    }
+    if (role !== 0n && role !== 1n) throw new AlienDBError('bad-argument', `syncStep.role must be 0 or 1 (got ${role})`);
     const ptMs = assertU60(req.physicalTimeMs ?? 0n, 'syncStep.physicalTimeMs');
     const maxRespRows = assertI61(req.maxRespRows ?? 256n, 'syncStep.maxRespRows');
     return await this._enqueue(dbId, async (db) => {
-      const capIncarnation = db.incarnation;
       const freeBytes = await this.adapter.sampleFreeSpace(false);
-      let inWire = req.wire;
-      let outDir = null;
+      let inWire = req.wire, outDir = null;
       if (db.sealed) {
-        if (req.sealed === false) {
-          throw new AlienDBError('unsupported-profile', 'plaintext sync is forbidden on sealed databases');
-        }
-        if (!db.sealBridge || db.sealKr < 1n) {
-          throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
-        }
+        if (req.sealed === false) throw new AlienDBError('unsupported-profile', 'plaintext sync is forbidden on sealed databases');
+        if (!db.sealBridge || db.sealKr < 1n) throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
         const inDir = req.inDirection ?? (role === 0n ? 1 : 2);
         outDir = req.outDirection ?? (role === 0n ? 2 : 1);
-        if ((inDir !== 1 && inDir !== 2) || (outDir !== 1 && outDir !== 2)) {
-          throw new AlienDBError('unsupported-profile', 'invalid ADME v1 sync direction');
-        }
+        if ((inDir !== 1 && inDir !== 2) || (outDir !== 1 && outDir !== 2)) throw new AlienDBError('unsupported-profile', 'invalid ADME v1 sync direction');
         inWire = db.sealBridge.openSync(db.sealKr, inDir, req.wire);
-      } else if (req.sealed === true) {
-        throw new AlienDBError('unsupported-profile', 'sealed sync requested on unsealed database');
-      }
-      const [elem0, elem1, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
-        db,
-        OP.SYNC_STEP,
-        [role, req.peerId, inWire, ptMs, maxRespRows, freeBytes],
-      );
+      } else if (req.sealed === true) throw new AlienDBError('unsupported-profile', 'sealed sync requested on unsealed database');
+      const [elem0, elem1, clockSkew, stageLsn, frameBytes, flushBeforePublish] =
+        this._execEngine(db, OP.SYNC_STEP, [role, req.peerId, inWire, ptMs, maxRespRows, freeBytes]);
       if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
-        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+        await this._pumpStagedFrame(db, dbId, db.incarnation, stageLsn, frameBytes, flushBeforePublish);
       }
-      if (role === 0n) {
-        let respWire = elem0 ?? null;
-        if (db.sealed && respWire && respWire.byteLength > 0) {
-          const salt = this._randomNonZeroSalt24();
-          try {
-            respWire = db.sealBridge.sealSync(db.sealKr, outDir, salt, respWire);
-          } finally {
-            salt.fill(0);
-          }
-        }
-        return {
-          role: 0n,
-          responseWire: respWire,
-          changed: Boolean(elem1),
-          clockSkew: Boolean(clockSkew),
-          stageLsn,
-        };
-      }
-      let nextWire = elem1 ?? null;
-      if (db.sealed && nextWire && nextWire.byteLength > 0) {
-        const salt = this._randomNonZeroSalt24();
-        try {
-          nextWire = db.sealBridge.sealSync(db.sealKr, outDir, salt, nextWire);
-        } finally {
-          salt.fill(0);
-        }
-      }
-      return {
-        role: 1n,
-        kind: elem0,
-        wire: nextWire,
-        clockSkew: Boolean(clockSkew),
-        stageLsn,
-      };
+      return role === 0n
+        ? { role: 0n, responseWire: this._sealSyncWire(db, outDir, elem0), changed: Boolean(elem1), clockSkew: Boolean(clockSkew), stageLsn }
+        : { role: 1n, kind: elem0, wire: this._sealSyncWire(db, outDir, elem1), clockSkew: Boolean(clockSkew), stageLsn };
     });
   }
 
   async syncAbort(dbId, peerId) {
-    return await this._enqueue(dbId, async (db) => {
-      const [remainingPasses] = this._execEngine(db, OP.SYNC_ABORT, [peerId]);
-      return { remainingPasses };
-    });
+    return await this._enqueue(dbId, async (db) => ({ remainingPasses: this._execEngine(db, OP.SYNC_ABORT, [peerId])[0] }));
   }
 
   async syncSeal(dbId, direction, rawAdmc) {
     return await this._enqueue(dbId, async (db) => {
-      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) {
-        throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
-      }
-      const salt = this._randomNonZeroSalt24();
-      try {
-        return db.sealBridge.sealSync(db.sealKr, direction, salt, rawAdmc);
-      } finally {
-        salt.fill(0);
-      }
+      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
+      return this._sealSyncWire(db, direction, rawAdmc);
     });
   }
 
   async syncOpen(dbId, expectedDir, sealedEnv) {
     return await this._enqueue(dbId, async (db) => {
-      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) {
-        throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
-      }
+      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
       return db.sealBridge.openSync(db.sealKr, expectedDir, sealedEnv);
     });
   }
 
   async stats(dbId) {
     return await this._enqueue(dbId, async (db) => {
-      const body = this._execEngine(db, OP.STATS, null);
-      if (body.length === 2 && Array.isArray(body[0]) && Array.isArray(body[1])) {
-        const [s1, s2] = body;
+      const b = this._execEngine(db, OP.STATS, null);
+      if (b.length === 2 && Array.isArray(b[0]) && Array.isArray(b[1])) {
+        const [s1, s2] = b;
         return {
-          phase: s1[0],
-          profile: s1[1],
-          durMode: s1[2],
-          durClass: s1[3],
-          readOnly: s1[4],
-          poisoned: s1[5],
-          publishedLsn: s1[6],
-          durableFrontier: s1[7],
-          cutLsn: s2[0],
-          nextLsn: s2[1],
-          manifestGen: s2[2],
-          activeLogSeq: s2[3],
-          liveBytes: s2[4],
-          dirtySubscriptions: s2[5],
+          phase: s1[0], profile: s1[1], durMode: s1[2], durClass: s1[3], readOnly: s1[4], poisoned: s1[5],
+          publishedLsn: s1[6], durableFrontier: s1[7], cutLsn: s2[0], nextLsn: s2[1],
+          manifestGen: s2[2], activeLogSeq: s2[3], liveBytes: s2[4], dirtySubscriptions: s2[5],
         };
       }
       return {
-        phase: body[0],
-        profile: body[1],
-        durMode: body[2],
-        durClass: body[3],
-        readOnly: body[4],
-        poisoned: body[5],
-        publishedLsn: 0n,
-        durableFrontier: 0n,
-        cutLsn: 0n,
-        nextLsn: 0n,
-        manifestGen: 0n,
-        activeLogSeq: 0n,
-        liveBytes: 0n,
-        dirtySubscriptions: 0n,
+        phase: b[0], profile: b[1], durMode: b[2], durClass: b[3], readOnly: b[4], poisoned: b[5],
+        publishedLsn: 0n, durableFrontier: 0n, cutLsn: 0n, nextLsn: 0n, manifestGen: 0n, activeLogSeq: 0n, liveBytes: 0n, dirtySubscriptions: 0n,
       };
     });
   }
@@ -2831,16 +1426,8 @@ export class AlienDBWorkerHost {
     if (!db || db.closed || db.trapped) return;
     const obs = db.subscriptions.get(sid);
     db.subscriptions.delete(sid);
-    if (obs) {
-      try { obs.end('unsubscribed'); } catch { /* ignore */ }
-    }
-    try {
-      await this._enqueue(dbId, async (d) => {
-        this._execEngine(d, OP.UNSUBSCRIBE, [sid]);
-      });
-    } catch {
-      // Ignore if DB closed/trapped concurrently.
-    }
+    if (obs) { try { obs.end('unsubscribed'); } catch { /* ignore */ } }
+    try { await this._enqueue(dbId, async (d) => this._execEngine(d, OP.UNSUBSCRIBE, [sid])); } catch { /* ignore */ }
   }
 
   async _notifyDirtySubscriptions(db, dirtyIds) {
@@ -2850,14 +1437,9 @@ export class AlienDBWorkerHost {
       if (!obs) continue;
       try {
         const [changed, lsn, resMv] = this._execEngine(db, OP.SUBSCRIPTION_RESULT, [subId]);
-        if (changed) {
-          obs.emit({ type: 'update', subscriptionId: subId, lsn, result: decodeQueryBody(resMv) });
-        }
+        if (changed) obs.emit({ type: 'update', subscriptionId: subId, lsn, result: decodeQueryBody(resMv) });
       } catch (err) {
-        if ((err instanceof AlienDBError && err.details?.trapped) || db.bridge?.trapped) {
-          throw err;
-        }
-        // Ignore individual non-trap subscription evaluation failure during broadcast.
+        if ((err instanceof AlienDBError && err.details?.trapped) || db.bridge?.trapped) throw err;
       }
     }
   }
@@ -2865,103 +1447,52 @@ export class AlienDBWorkerHost {
   async close(dbId) {
     const db = this._openDbs.get(dbId);
     if (!db) return;
-    if (db.drainPromise) {
-      await db.drainPromise;
-      return;
-    }
-    if (db.closePromise) {
-      return await db.closePromise;
-    }
+    if (db.drainPromise) { await db.drainPromise; return; }
+    if (db.closePromise) return await db.closePromise;
     if (db.closed) return;
-
-    // Synchronously fence all subsequent admissions before enqueueing close teardown.
     db.closing = true;
     db.closePromise = (async () => {
-      let closeDurabilityLostErr = null;
-      let toreDown = false;
+      let closeDurabilityLostErr = null, toreDown = false;
       const finishTeardown = async (d) => {
         if (toreDown) return;
         toreDown = true;
-        if (d.inFlightStorageOps.size > 0) {
-          await Promise.allSettled(Array.from(d.inFlightStorageOps));
-        }
+        if (d.inFlightStorageOps.size > 0) await Promise.allSettled(Array.from(d.inFlightStorageOps));
         d.closed = true;
-        for (const sub of d.subscriptions.values()) {
-          try { sub.end('closed'); } catch { /* ignore */ }
-        }
+        for (const sub of d.subscriptions.values()) { try { sub.end('closed'); } catch { /* ignore */ } }
         d.subscriptions.clear();
         this._teardownSeal(d);
-        if (d.bridge) {
-          d.bridge.dispose();
-          d.bridge = null;
-        }
-        if (d.session) {
-          await d.session.close();
-        }
+        if (d.bridge) { d.bridge.dispose(); d.bridge = null; }
+        if (d.session) await d.session.close();
         this._openDbs.delete(dbId);
         d.reservation.release();
       };
-
       try {
         await this._enqueue(dbId, async (d) => {
-          // Await any already-dispatched storage ops before flushing & tearing down.
-          if (d.inFlightStorageOps.size > 0) {
-            await Promise.allSettled(Array.from(d.inFlightStorageOps));
-          }
-          // Flush any unflushed frames in normal/full mode on clean close.
+          if (d.inFlightStorageOps.size > 0) await Promise.allSettled(Array.from(d.inFlightStorageOps));
           if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
             for (const [logName, ledger] of d.logLedger.entries()) {
               if (ledger.appendedLsn > ledger.flushedLsn) {
-                const fromLsn = ledger.flushedLsn + 1n;
-                const toLsn = ledger.appendedLsn;
-                try {
-                  await d.session.flushFile(logName);
-                  ledger.flushedLsn = ledger.appendedLsn;
-                } catch (err) {
-                  // On close flush failure, emit durability-lost to observers AND reject close().
+                const fromLsn = ledger.flushedLsn + 1n, toLsn = ledger.appendedLsn;
+                try { await d.session.flushFile(logName); ledger.flushedLsn = ledger.appendedLsn; } catch (err) {
                   this._emitDurabilityLost(d, logName, fromLsn, toLsn);
                   if (!closeDurabilityLostErr) {
-                    closeDurabilityLostErr = new AlienDBError(
-                      'durability-lost',
-                      `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`,
-                      { details: { logName, fromLsn, toLsn } },
-                    );
+                    closeDurabilityLostErr = new AlienDBError('durability-lost', `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`, { details: { logName, fromLsn, toLsn } });
                   }
                 }
               }
             }
           }
-          try {
-            this._execEngine(d, OP.MAINTAIN, [6n]);
-            this._execEngine(d, OP.MAINTAIN, [7n]);
-          } catch (err) {
-            if (this._isTrapError(d, err)) {
-              throw err;
-            }
-            // Ignore non-trap close-live failures on already-poisoned handles.
+          try { this._execEngine(d, OP.MAINTAIN, [6n]); this._execEngine(d, OP.MAINTAIN, [7n]); } catch (err) {
+            if (this._isTrapError(d, err)) throw err;
           }
           await finishTeardown(d);
         }, { allowClosing: true });
-      } catch {
-        // Proceed with trap drain or teardown if queued close task was aborted by trap.
-      }
-
-      if (db.drainPromise) {
-        await db.drainPromise;
-        return;
-      }
-      if (db.bridge?.trapped) {
-        await this._startTrapDrain(db);
-        return;
-      }
-      if (!toreDown && !db.closed) {
-        await finishTeardown(db);
-      }
-      if (closeDurabilityLostErr) {
-        throw closeDurabilityLostErr;
-      }
+      } catch { /* proceed to drain or teardown */ }
+      if (db.drainPromise) { await db.drainPromise; return; }
+      if (db.bridge?.trapped) { await this._startTrapDrain(db); return; }
+      if (!toreDown && !db.closed) await finishTeardown(db);
+      if (closeDurabilityLostErr) throw closeDurabilityLostErr;
     })();
-
     return await db.closePromise;
   }
 
@@ -2972,117 +1503,68 @@ export class AlienDBWorkerHost {
   attachPort(port) {
     const portId = (this._nextPortId = (this._nextPortId ?? 0) + 1);
     const scopeTok = (tok) => (tok === null || tok === undefined ? null : `${portId}:${tok}`);
+    const handlers = Object.assign(Object.create(null), {
+      checkCapabilities: () => this.checkCapabilities(),
+      initCodec: (a) => this.initCodec(a),
+      setPersisted: (a) => { this.setPersisted(Boolean(a?.persisted)); return { persisted: this._persisted }; },
+      create: (a) => this.create(a),
+      open: (a) => this.open(a),
+      destroy: async (a) => { await this.destroy(a.name); return true; },
+      newId: (a) => this.newId(a.dbId),
+      write: (a) => this.write(a.dbId, a.ops, a.options),
+      flush: (a) => this.flush(a.dbId),
+      get: (a) => this.get(a.dbId, a.tableId, a.pk),
+      query: (a) => this.query(a.dbId, a.spec),
+      search: (a) => this.search(a.dbId, a.req),
+      vectorSearch: (a) => this.vectorSearch(a.dbId, a.req),
+      maintain: (a) => this.maintain(a.dbId, a.args),
+      setSegFormat: (a) => this.setSegFormat(a.dbId, a.segFormat),
+      maintainCheckpoint: (a) => this.maintainCheckpoint(a.dbId, { cancelToken: scopeTok(a.cancelToken) }),
+      syncCreateGroup: (a) => this.syncCreateGroup(a.dbId, a.groupId),
+      syncJoin: (a) => this.syncJoin(a.dbId, a.groupId),
+      syncPass: (a) => this.syncPass(a.dbId, a.peerId, a.passId, a.budgetRoundTrips),
+      syncStep: (a) => this.syncStep(a.dbId, a.req),
+      syncAbort: (a) => this.syncAbort(a.dbId, a.peerId),
+      syncSeal: (a) => this.syncSeal(a.dbId, a.direction, a.rawAdmc),
+      syncOpen: (a) => this.syncOpen(a.dbId, a.expectedDir, a.sealedEnv),
+      stats: (a) => this.stats(a.dbId),
+      poll: (a) => this.poll(a.dbId),
+      subscribe: (a) => this.subscribe(a.dbId, a.spec, {
+        emit: (event) => port.postMessage({ type: 'stream-event', streamId: a.streamId, event }),
+        end: (reason) => port.postMessage({ type: 'stream-end', streamId: a.streamId, reason }),
+      }),
+      unsubscribe: async (a) => { await this.unsubscribe(a.dbId, a.subId); return true; },
+      close: async (a) => { await this.close(a.dbId); return true; },
+    });
     const onMessage = async (ev) => {
       const msg = ev.data ?? ev;
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'cancel-checkpoint') {
-        this.cancelCheckpoint(msg.dbId, scopeTok(msg.cancelToken));
-        return;
-      }
+      if (msg.type === 'cancel-checkpoint') { this.cancelCheckpoint(msg.dbId, scopeTok(msg.cancelToken)); return; }
       const { id, cmd, args } = msg;
       try {
-        let result;
-        if (cmd === 'checkCapabilities') {
-          result = this.checkCapabilities();
-        } else if (cmd === 'setPersisted') {
-          this.setPersisted(Boolean(args?.persisted));
-          result = { persisted: this._persisted };
-        } else if (cmd === 'create') {
-          result = await this.create(args);
-        } else if (cmd === 'open') {
-          result = await this.open(args);
-        } else if (cmd === 'destroy') {
-          await this.destroy(args.name);
-          result = true;
-        } else if (cmd === 'newId') {
-          result = await this.newId(args.dbId);
-        } else if (cmd === 'write') {
-          result = await this.write(args.dbId, args.ops, args.options);
-        } else if (cmd === 'flush') {
-          result = await this.flush(args.dbId);
-        } else if (cmd === 'get') {
-          result = await this.get(args.dbId, args.tableId, args.pk);
-        } else if (cmd === 'query') {
-          result = await this.query(args.dbId, args.spec);
-        } else if (cmd === 'search') {
-          result = await this.search(args.dbId, args.req);
-        } else if (cmd === 'vectorSearch') {
-          result = await this.vectorSearch(args.dbId, args.req);
-        } else if (cmd === 'maintain') {
-          result = await this.maintain(args.dbId, args.args);
-        } else if (cmd === 'setSegFormat') {
-          result = await this.setSegFormat(args.dbId, args.segFormat);
-        } else if (cmd === 'maintainCheckpoint') {
-          result = await this.maintainCheckpoint(args.dbId, { cancelToken: scopeTok(args.cancelToken) });
-        } else if (cmd === 'syncCreateGroup') {
-          result = await this.syncCreateGroup(args.dbId, args.groupId);
-        } else if (cmd === 'syncJoin') {
-          result = await this.syncJoin(args.dbId, args.groupId);
-        } else if (cmd === 'syncPass') {
-          result = await this.syncPass(args.dbId, args.peerId, args.passId, args.budgetRoundTrips);
-        } else if (cmd === 'syncStep') {
-          result = await this.syncStep(args.dbId, args.req);
-        } else if (cmd === 'syncAbort') {
-          result = await this.syncAbort(args.dbId, args.peerId);
-        } else if (cmd === 'syncSeal') {
-          result = await this.syncSeal(args.dbId, args.direction, args.rawAdmc);
-        } else if (cmd === 'syncOpen') {
-          result = await this.syncOpen(args.dbId, args.expectedDir, args.sealedEnv);
-        } else if (cmd === 'stats') {
-          result = await this.stats(args.dbId);
-        } else if (cmd === 'poll') {
-          result = await this.poll(args.dbId);
-        } else if (cmd === 'subscribe') {
-          const streamId = args.streamId;
-          result = await this.subscribe(args.dbId, args.spec, {
-            emit: (event) => port.postMessage({ type: 'stream-event', streamId, event }),
-            end: (reason) => port.postMessage({ type: 'stream-end', streamId, reason }),
-          });
-        } else if (cmd === 'unsubscribe') {
-          await this.unsubscribe(args.dbId, args.subId);
-          result = true;
-        } else if (cmd === 'close') {
-          await this.close(args.dbId);
-          result = true;
-        } else {
+        if (typeof cmd !== 'string' || !Object.hasOwn(handlers, cmd)) {
           throw new AlienDBError('bad-argument', `unknown worker command: ${cmd}`);
         }
-        port.postMessage({ id, ok: true, result });
+        port.postMessage({ id, ok: true, result: await handlers[cmd](args) });
       } catch (err) {
         port.postMessage({
-          id,
-          ok: false,
-          error: {
-            code: err instanceof AlienDBError ? err.code : 'protocol-error',
-            message: err instanceof Error ? err.message : String(err),
-            status: err instanceof AlienDBError ? err.status : 0,
-          },
+          id, ok: false,
+          error: { code: err instanceof AlienDBError ? err.code : 'protocol-error', message: err instanceof Error ? err.message : String(err), status: err instanceof AlienDBError ? err.status : 0 },
         });
       }
     };
     if (typeof port.addEventListener === 'function') {
       port.addEventListener('message', onMessage);
       if (typeof port.start === 'function') port.start();
-    } else {
-      port.onmessage = onMessage;
-    }
+    } else port.onmessage = onMessage;
     return () => {
-      if (typeof port.removeEventListener === 'function') {
-        port.removeEventListener('message', onMessage);
-      } else {
-        port.onmessage = null;
-      }
+      if (typeof port.removeEventListener === 'function') port.removeEventListener('message', onMessage);
+      else port.onmessage = null;
     };
   }
 }
 
-// Auto-bind when loaded directly as a browser Dedicated Worker script.
-if (
-  typeof self !== 'undefined' &&
-  typeof self.postMessage === 'function' &&
-  typeof globalThis.document === 'undefined' &&
-  typeof process === 'undefined'
-) {
-  const defaultHost = new AlienDBWorkerHost();
-  defaultHost.attachPort(self);
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function' &&
+    typeof globalThis.document === 'undefined' && typeof process === 'undefined') {
+  new AlienDBWorkerHost().attachPort(self);
 }

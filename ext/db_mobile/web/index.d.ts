@@ -140,6 +140,8 @@ export interface CreateOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  codecWasmUrl?: string | URL;
+  codecWasmBytes?: Uint8Array | WebAssembly.Module;
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
@@ -159,12 +161,14 @@ export interface OpenOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  codecWasmUrl?: string | URL;
+  codecWasmBytes?: Uint8Array | WebAssembly.Module;
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
   openVerify?: 'full' | 'lazy-block';
   segFormat?: 1 | 2;
-  /** Optional pre-replay SearchDef definitions delivered via OP-OPEN-DEFS before replay (Design §6.2). */
+  /** Optional pre-replay SearchDef definitions delivered via OP-OPEN-DEFS before replay (Design section 6.2). */
   searchDefs?: Array<{
     tableId: bigint | number;
     defVersion: bigint | number;
@@ -380,6 +384,8 @@ export interface PlatformSupportResult {
   };
 }
 
+export function initWebCodec(wasmSource: WebAssembly.Module | Uint8Array | ArrayBuffer): boolean;
+export function hasWebCodec(): boolean;
 export function checkPlatformSupport(
   env?: Record<string, unknown>,
   options?: PlatformSupportOptions,
