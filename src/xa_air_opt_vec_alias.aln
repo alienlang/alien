@@ -1651,7 +1651,7 @@
         ""
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
                (fs (xa-air-opt-licm-facts-of v vt)))
-          (if (and (fx= off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
+          (if (and (equal off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
 
 ;; Return CSE key for saturating-sub `(l.select (l.uge L k) (l.sub L k) 0)` resolved through `sub-m`, or `""`.
 (def- xa-air-ilc-sat-key (ins def-m sub-m) -> str
@@ -1774,8 +1774,8 @@
            (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
            (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
                   (fs (xa-air-opt-licm-facts-of v vt)))
-             (or (and (fx= off 6) (xa-air-opt-loop-kind-p fs "string"))
-                 (and (fx= off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
+             (or (and (equal off 6) (xa-air-opt-loop-kind-p fs "string"))
+                 (and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
 
 ;; Match `i64` `(lim = l.sub len (i w1))` (`0 <= w1 <= 8`, `len` a proven packed-vec/string length), returning `(len . w1)` or nil.
 (def- xa-air-spb-lim-info (lim def-m vt)
