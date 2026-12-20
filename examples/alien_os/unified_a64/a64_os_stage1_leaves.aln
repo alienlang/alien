@@ -162,19 +162,19 @@
     (return 0))
   (return 1))
 
-;; Validates AOSU1 header/floor/tpkg/nrec against ctx[48] and packs 144 B cap_ba_release_admit +
-;; (rel_svn,kernel_sz,init_sz,app_cnt) into ba_out[176]; returns 0 or Stage-1 error (-18..-20).
-(def aos_a64_aosu1_check_and_pack ((u (slice u8)) (ctx (slice u8)) (ba_out (slice u8 mut))) -> i64
-  (if (or (< (len ctx) 48) (< (len ba_out) 176)) (return -18))
+;; Validates AOSU1 header/floor/tpkg/nrec against ks[192] (floor_ver) + ba_out[0]=n_valid and packs
+;; 144 B cap_ba_release_admit + (rel_svn,kernel_sz,init_sz,app_cnt) into ba_out[176]; returns 0 or -18..-20.
+(def aos_a64_aosu1_check_and_pack ((u (slice u8)) (ks (slice u8)) (ba_out (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len ba_out) 176)) (return -18))
   (if (or (< (len u) 389) (!= (load-u64 u 0) 281686861631297)) (return -18))
   (if (or (= (call-leaf aos_a64_is_zero32_at u 323) 0)
           (= (call-leaf aos_a64_is_zero32_at u 355) 0))
     (return -19))
   (let ((rel_svn i64 (load-u32 u 26))
-        (floor_ver i64 (load-u64 ctx 32)))
+        (floor_ver i64 (load-u64 ks 192))
+        (n_valid i64 (load-u64 ba_out 0)))
     (if (!= (call-leaf aos_a64_u64_lt rel_svn floor_ver) 0) (return -20))
-    ;; Pack 18 x u64 cap_ba_release_admit input vector into ba_out[0..143].
-    (put-u64! ba_out 0 (load-u64 ctx 40))
+    (put-u64! ba_out 0 n_valid)
     (put-u64! ba_out 8 1)
     (put-u64! ba_out 16 0)
     (put-u64! ba_out 24 0)
@@ -411,36 +411,125 @@
         (put-u64! plan 8 tot)
         (return tot)))))
 
-;; Plans AOSFLR1 monotonic floor advance under PermitLock -> SchedLock: checks valid + critical services + NEG-3d.
-;; out[0] holds svn on entry; writes (target_mirror, next_seq, next_ver) into out[24]. Returns 1=adv, 2=no-op, -1=EPERM.
-(def aos_a64_floor_plan_adv ((flr (slice u8)) (doms (slice u8)) (out (slice u8 mut))) -> i64
-  (if (or (< (len flr) 24) (< (len out) 24)) (return -1))
-  (if (or (= (load-u32 flr 0) 0) (= (call-leaf aos_a64_all_crit_ready doms) 0)) (return -1))
-  (let ((svn i64 (load-u64 out 0))
-        (fver i64 (load-u64 flr 16)))
+;; Copies a64_floor_state_t[24] into ks[168..200) and atomically publishes floor_seq at ks[96].
+(def aos_a64_floor_load_ks ((ks (slice u8 mut)) (flr (slice u8))) -> i64
+  (if (or (< (len ks) 208) (< (len flr) 24)) (return -1))
+  (let ((seq i64 (load-u64 flr 8)))
+    (put-u64! ks 168 (load-u32 flr 0))
+    (put-u64! ks 176 (load-u32 flr 4))
+    (put-u64! ks 184 seq)
+    (put-u64! ks 192 (load-u64 flr 16))
+    (atomic-store-rel-u64! ks 96 seq)
+    (return 0)))
+
+;; Phase 1 of AOSFLR1 monotonic floor advance: CAS-acquires ks.floor_advance_busy, locks Permit->Sched,
+;; validates floor_valid + critical services + NEG-3d, CAS-transitions HEALTH_LIVE -> HEALTH_ADVANCING,
+;; unlocks, and encodes the 512 B AOSFLR1 mirror sector into sec[0..512).
+;; Returns target_mirror (0 or 1), 2 if already at/above svn (sec[0..8]=floor_ver), or negative errno.
+(def aos_a64_floor_adv_begin ((ks (slice u8 mut)) (doms (slice u8)) (sec (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len doms) 20864) (< (len sec) 512)) (return -1))
+  (if (!= (atomic-cas-u64! ks 88 0 1) 0) (return -16))
+  (let* ((_l1 i64 (call-leaf aos_a64_lock ks 8))
+         (_l2 i64 (call-leaf aos_a64_lock ks 0))
+         (fval i64 (load-u64 ks 168))
+         (fmir i64 (load-u64 ks 176))
+         (fseq i64 (load-u64 ks 184))
+         (fver i64 (load-u64 ks 192))
+         (svn i64 (load-u64 ks 104))
+         (crit i64 (call-leaf aos_a64_all_crit_ready doms))
+         (cur_h i64 (atomic-load-acq-u64 ks 32)))
+    (if (or (= fval 0) (= crit 0))
+      (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+             (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+        (atomic-store-rel-u64! ks 88 0)
+        (return -1)))
     (if (<= svn fver)
+      (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+             (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+        (atomic-store-rel-u64! ks 88 0)
+        (if (or (= cur_h 1) (= cur_h 4))
+          (progn
+            (put-u64! sec 0 fver)
+            (return 2)))
+        (return -1)))
+    (atomic-store-rel-u64! ks 40 0)
+    (let ((prev_h i64 (atomic-cas-u64! ks 32 1 3)))
+      (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+             (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+        (if (!= prev_h 1)
+          (progn
+            (atomic-store-rel-u64! ks 88 0)
+            (return -1)))
+        (let* ((tmir i64 (bit-xor fmir 1))
+               (nseq i64 (+ fseq 1))
+               (_b i64 (call-leaf aos_a64_floor_build_sec sec nseq svn)))
+          (return tmir))))))
+
+;; Phase 2 H2 TOCTOU gate before VirtIO floor write: validates/patches crc (stored at sec[24..32]) or
+;; fails closed (-22), then locks Permit->Sched and verifies HEALTH_ADVANCING && !dirty && crit_ready.
+;; Returns 0 to proceed with write, or negative errno (-22/-1) after setting DEGRADED + releasing busy.
+(def aos_a64_floor_adv_gate ((ks (slice u8 mut)) (doms (slice u8)) (sec (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len doms) 20864) (< (len sec) 512)) (return -22))
+  (let ((crc i64 (load-u64 sec 24)))
+    (if (< crc 0)
       (progn
-        (put-u64! out 16 fver)
-        (return 2)))
-    (put-u64! out 0 (bit-xor (load-u32 flr 4) 1))
-    (put-u64! out 8 (+ (load-u64 flr 8) 1))
-    (put-u64! out 16 svn)
-    (return 1)))
+        (atomic-store-rel-u64! ks 32 2)
+        (atomic-store-rel-u64! ks 88 0)
+        (return -22)))
+    (put-u32! sec 24 (bit-and crc 4294967295))
+    (put-u32! sec 28 0)
+    (let* ((_l1 i64 (call-leaf aos_a64_lock ks 8))
+           (_l2 i64 (call-leaf aos_a64_lock ks 0))
+           (h i64 (atomic-load-acq-u64 ks 32))
+           (d i64 (atomic-load-acq-u64 ks 40))
+           (c i64 (call-leaf aos_a64_all_crit_ready doms)))
+      (if (or (!= h 3) (!= d 0) (= c 0))
+        (progn
+          (atomic-store-rel-u64! ks 32 2)
+          (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+                 (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+            (atomic-store-rel-u64! ks 88 0)
+            (return -1))))
+      (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+             (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+        (return 0)))))
 
-;; Commits target_mirror/next_seq/next_ver from plan[24] into a64_floor_state_t[24];
-;; returns 1 iff all critical services are still ready (caller checks dirty + CAS HEALTH_COMMITTED).
-(def aos_a64_floor_commit_state ((flr (slice u8 mut)) (doms (slice u8)) (plan (slice u8))) -> i64
-  (if (or (< (len flr) 24) (< (len plan) 24)) (return 0))
-  (put-u32! flr 4 (load-u64 plan 0))
-  (put-u64! flr 8 (load-u64 plan 8))
-  (put-u64! flr 16 (load-u64 plan 16))
-  (return (call-leaf aos_a64_all_crit_ready doms)))
-
-;; Patches 32-bit CRC32C into AOSFLR1 sector buffer sec[24..28); returns 0 ok, -22 if crc < 0 or short sec.
-(def aos_a64_floor_patch_crc ((sec (slice u8 mut)) (crc i64)) -> i64
-  (if (or (< (len sec) 32) (< crc 0)) (return -22))
-  (put-u32! sec 24 (bit-and crc 4294967295))
-  (return 0))
+;; Phase 3 of AOSFLR1 floor advance after VirtIO write+flush: meta[40]=(tmir, wrc, flush_rc, next_seq, next_ver).
+;; On write/flush error latches HEALTH_DEGRADED + releases busy; on success commits the exact
+;; (next_seq, next_ver) written to disk, CASes HEALTH_ADVANCING -> HEALTH_COMMITTED (or DEGRADED),
+;; and returns next_ver.
+(def aos_a64_floor_adv_finish ((ks (slice u8 mut)) (doms (slice u8)) (meta (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len doms) 20864) (< (len meta) 40)) (return -5))
+  (let ((tmir i64 (load-u64 meta 0))
+        (wrc i64 (load-u64 meta 8))
+        (frc i64 (load-u64 meta 16))
+        (nseq i64 (load-u64 meta 24))
+        (nver i64 (load-u64 meta 32)))
+    (if (or (!= wrc 0) (!= frc 0))
+      (progn
+        (atomic-store-rel-u64! ks 32 2)
+        (atomic-store-rel-u64! ks 88 0)
+        (if (or (= wrc -116) (= wrc -1))
+          (progn
+            (put-u64! meta 0 0)
+            (return wrc)))
+        (put-u64! meta 0 3)
+        (return -5)))
+    (let* ((_l1 i64 (call-leaf aos_a64_lock ks 8))
+           (_l2 i64 (call-leaf aos_a64_lock ks 0))
+           (crit i64 (call-leaf aos_a64_all_crit_ready doms))
+           (dirty i64 (atomic-load-acq-u64 ks 40)))
+      (put-u64! ks 176 tmir)
+      (put-u64! ks 184 nseq)
+      (put-u64! ks 192 nver)
+      (atomic-store-rel-u64! ks 96 nseq)
+      (if (or (!= dirty 0) (= crit 0) (!= (atomic-cas-u64! ks 32 3 4) 3))
+        (atomic-store-rel-u64! ks 32 2))
+      (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+             (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+        (atomic-store-rel-u64! ks 88 0)
+        (put-u64! meta 0 1)
+        (return nver)))))
 
 ;; Steps Hybrid PQ SigBlock verification FSM using io[4224] (supports 1..16 entries).
 ;; Returns 1=run Ed25519+ML-DSA-65 leg, 2=run cap_hybrid_sig_count (io[0]=hlen), <0=A64_SIGBLK_ERR_*.
@@ -524,6 +613,15 @@
         (set! idx (+ idx 1)))
       (put-u64! io 0 (+ 24 (* cnt 40)))
       (return 2))))
+
+;; Checks Stage-1 entry prerequisites (virtio_topology_ok && !stage1_dma_quarantined && AOSBI1 header)
+;; and latches ks.boot_flags = bi.flags. Returns 1 ok, 0 fail closed.
+(def aos_a64_s1_check_entry ((ks (slice u8 mut)) (bi (slice u8))) -> i64
+  (if (or (< (len ks) 208) (< (len bi) 56)) (return 0))
+  (if (or (= (atomic-load-acq-u64 ks 80) 0) (!= (atomic-load-acq-u64 ks 72) 0)) (return 0))
+  (if (= (call-leaf aos_a64_boot_info_check bi) 0) (return 0))
+  (put-u64! ks 56 (load-u64 bi 16))
+  (return 1))
 
 ;; Checks Stage-1 AOSC selection and AOSSLOT1 incremental frame20 checks (Steps 2 & 3 of Stage-1).
 ;; Returns 1..7 action, 0 done, or negative Stage-1 errno.
@@ -697,3 +795,146 @@
         (put-u64! st 48 0)
         (return 4)))
     (return -31)))
+
+;; Unified 3-phase AOSFLR1 floor advance dispatcher over sec_meta[552] (sector[0..512), meta[512..552)).
+;; meta = (phase, br_or_outcome, wrc, frc, unused); enforces ks.floor_advancing == 1 on phases 1/2
+;; and reads committed (next_seq, next_ver) directly from the written sector header.
+(def aos_a64_floor_adv_step ((ks (slice u8 mut)) (doms (slice u8)) (sm (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len doms) 20864) (< (len sm) 552)) (return -5))
+  (let ((ph i64 (load-u64 sm 512)))
+    (if (= ph 0) (return (call-leaf aos_a64_floor_adv_begin ks doms sm)))
+    (if (!= (atomic-load-acq-u64 ks 88) 1) (return -5))
+    (if (= ph 1) (return (call-leaf aos_a64_floor_adv_gate ks doms sm)))
+    (if (!= ph 2) (return -5))
+    (let ((tmir i64 (load-u64 sm 520))
+          (wrc i64 (load-u64 sm 528))
+          (frc i64 (load-u64 sm 536))
+          (nseq i64 (load-u64 sm 8))
+          (nver i64 (load-u64 sm 16)))
+      (if (or (!= wrc 0) (!= frc 0))
+        (progn
+          (atomic-store-rel-u64! ks 32 2)
+          (atomic-store-rel-u64! ks 88 0)
+          (if (or (= wrc -116) (= wrc -1))
+            (progn
+              (put-u64! sm 520 0)
+              (return wrc)))
+          (put-u64! sm 520 3)
+          (return -5)))
+      (let* ((_l1 i64 (call-leaf aos_a64_lock ks 8))
+             (_l2 i64 (call-leaf aos_a64_lock ks 0))
+             (crit i64 (call-leaf aos_a64_all_crit_ready doms))
+             (dirty i64 (atomic-load-acq-u64 ks 40)))
+        (put-u64! ks 176 tmir)
+        (put-u64! ks 184 nseq)
+        (put-u64! ks 192 nver)
+        (atomic-store-rel-u64! ks 96 nseq)
+        (if (or (!= dirty 0) (= crit 0) (!= (atomic-cas-u64! ks 32 3 4) 3))
+          (atomic-store-rel-u64! ks 32 2))
+        (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+               (_u2 i64 (call-leaf aos_a64_unlock ks 8)))
+          (atomic-store-rel-u64! ks 88 0)
+          (put-u64! sm 520 1)
+          (return nver))))))
+
+;; Steps slot_read_bytes over dst, 4 KiB chunk, and st[64]=(sub, slot_cap, rel_off, len, cur, end, copied, take).
+;; Returns 1=need blk read of st[7]*512 bytes at sector st[4], 0=done, -1=invalid bounds.
+(def aos_a64_s1_slot_io_step ((dst (slice u8 mut)) (chunk (slice u8)) (st (slice u8 mut))) -> i64
+  (if (or (< (len chunk) 4096) (< (len st) 64)) (return -1))
+  (let ((sub i64 (load-u64 st 0))
+        (rlen i64 (load-u64 st 24)))
+    (if (= rlen 0) (return 0))
+    (if (= sub 0)
+      (let* ((cap i64 (load-u64 st 8))
+             (roff i64 (load-u64 st 16)))
+        (if (or (<= cap 0) (< roff 0) (< rlen 0) (> roff cap) (> rlen (- cap roff)) (> rlen (len dst)))
+          (return -1))
+        (let ((s0 i64 (shr roff 9))
+              (s1 i64 (shr (+ (+ roff rlen) 511) 9)))
+          (if (or (<= s1 s0) (> (shl s1 9) cap)) (return -1))
+          (put-u64! st 32 s0)
+          (put-u64! st 40 s1)
+          (put-u64! st 48 0)
+          (let ((rem i64 (- s1 s0)))
+            (put-u64! st 56 (if (> rem 8) 8 rem)))
+          (put-u64! st 0 1)
+          (return 1))))
+    (let* ((cur i64 (load-u64 st 32))
+           (end i64 (load-u64 st 40))
+           (take i64 (load-u64 st 56))
+           (roff i64 (load-u64 st 16))
+           (c0 i64 (shl cur 9))
+           (c1 i64 (shl (+ cur take) 9))
+           (e_end i64 (+ roff rlen))
+           (lo i64 (if (> c0 roff) c0 roff))
+           (hi i64 (if (< c1 e_end) c1 e_end))
+           (n i64 (- hi lo))
+           (copied i64 (load-u64 st 48)))
+      (if (> n 0)
+        (let ((so i64 (- lo c0))
+              (doff i64 (- lo roff))
+              (i i64 0))
+          (if (or (< so 0) (> (+ so n) (len chunk)) (< doff 0) (> (+ doff n) (len dst))) (return -1))
+          (while (< i n)
+            (put! dst (+ doff i) (at chunk (+ so i)))
+            (set! i (+ i 1)))
+          (set! copied (+ copied n))
+          (put-u64! st 48 copied)))
+      (let ((nxt i64 (+ cur take)))
+        (put-u64! st 32 nxt)
+        (if (>= nxt end)
+          (return (if (= copied rlen) 0 -1)))
+        (let ((rem i64 (- end nxt)))
+          (put-u64! st 56 (if (> rem 8) 8 rem)))
+        (return 1)))))
+
+;; Steps AOSB1 Merkle CID calculation over buf, cids[2048], and st[48]=(sub, idx, nchunks, off, clen, blen).
+;; Returns 1=call cap_aosb1_leaf(buf+st[3], st[4], cids+st[1]*32), 2=call cap_aosb1_node(cids, st[2]*32), 0=done, -1=err.
+(def aos_a64_s1_merkle_step ((buf (slice u8)) (cids (slice u8 mut)) (st (slice u8 mut))) -> i64
+  (if (or (< (len cids) 2048) (< (len st) 48)) (return -1))
+  (let ((sub i64 (load-u64 st 0))
+        (blen i64 (load-u64 st 40)))
+    (if (= sub 0)
+      (progn
+        (if (or (< blen 0) (> blen (len buf))) (return -1))
+        (if (= blen 0)
+          (progn
+            (put-u64! st 8 0)
+            (put-u64! st 16 1)
+            (put-u64! st 24 0)
+            (put-u64! st 32 0)
+            (put-u64! st 0 2)
+            (return 1)))
+        (let ((nc i64 (shr (+ blen 4095) 12)))
+          (if (> nc 64) (return -1))
+          (put-u64! st 8 0)
+          (put-u64! st 16 nc)
+          (put-u64! st 24 0)
+          (put-u64! st 32 (if (< blen 4096) blen 4096))
+          (put-u64! st 0 1)
+          (return 1))))
+    (if (= sub 2) (return 0))
+    (let ((idx i64 (+ (load-u64 st 8) 1))
+          (nc i64 (load-u64 st 16)))
+      (if (< idx nc)
+        (let* ((off i64 (shl idx 12))
+               (rem i64 (- blen off)))
+          (put-u64! st 8 idx)
+          (put-u64! st 24 off)
+          (put-u64! st 32 (if (< rem 4096) rem 4096))
+          (return 1)))
+      (put-u64! st 0 2)
+      (return (if (= nc 1) 0 2)))))
+
+;; Grouped Stage-1 verification helper dispatcher over (a, b, io[16]):
+;;   io[0]=1 s1_check_entry(ks=a, bi=b), io[0]=2 floor_load_ks(ks=a, flr=b), io[0]=3 memeq32(a, b),
+;;   io[0]=5 aosu1_check_digests_and_sizes(u=a, bi_sha=b, rlen=io[1]), io[0]=6 s1_init_cid_check(u=a, got_cid=b).
+(def aos_a64_s1_check_op ((a (slice u8 mut)) (b (slice u8)) (io (slice u8 mut))) -> i64
+  (if (< (len io) 16) (return -1))
+  (let ((op i64 (load-u64 io 0)))
+    (if (= op 1) (return (call-leaf aos_a64_s1_check_entry a b)))
+    (if (= op 2) (return (call-leaf aos_a64_floor_load_ks a b)))
+    (if (= op 3) (return (call-leaf aos_a64_memeq32 a b)))
+    (if (= op 5) (return (call-leaf aos_a64_aosu1_check_digests_and_sizes a b (load-u64 io 8))))
+    (if (= op 6) (return (call-leaf aos_a64_s1_init_cid_check a b)))
+    (return -1)))

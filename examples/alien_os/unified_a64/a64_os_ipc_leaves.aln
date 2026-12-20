@@ -5,6 +5,153 @@
 ;;; Layout constants match unified_a64.h (guarded by _Static_assert in kernel_a64.c):
 ;;;   sizeof(a64_dom_t)=1304, ST_ND=16, sizeof(g_doms)=20864, A64_IPC_Q_CAP=8, A64_CAP_SLOTS=16.
 
+;; Acquires spinlock at ks[off] (off in {0, 8, 16, 24}) via checked 64-bit atomic CAS.
+(def aos_a64_lock ((ks (slice u8 mut)) (off i64)) -> i64
+  (if (or (< (len ks) 208) (< off 0) (> off 24) (!= (bit-and off 7) 0)) (return -1))
+  (while (!= (atomic-cas-u64! ks off 0 1) 0)
+    (fence-acq))
+  (return 0))
+
+;; Releases spinlock at ks[off] (off in {0, 8, 16, 24}) via checked 64-bit atomic release store.
+(def aos_a64_unlock ((ks (slice u8 mut)) (off i64)) -> i64
+  (if (or (< (len ks) 208) (< off 0) (> off 24) (!= (bit-and off 7) 0)) (return -1))
+  (atomic-store-rel-u64! ks off 0)
+  (return 0))
+
+;; Unified atomic kstate & lock-ordering helper over ks[208]:
+;;   op=0 atomic-load-acq(off), op=1 atomic-store-rel(off, val), op=2 alloc_dom_gen(ks[48]),
+;;   op=3 lock(off) + optional lock(val if val>=0), op=4 unlock(off) + optional unlock(val if val>=0),
+;;   op=5 lock frame(16)->permit(8)->sched(0), op=6 unlock sched(0)->permit(8)->frame(16).
+(def aos_a64_kstate_op ((ks (slice u8 mut)) (op i64) (off i64) (val i64)) -> i64
+  (if (< (len ks) 208) (return -1))
+  (if (= op 0)
+    (progn
+      (if (or (< off 0) (> off 200) (!= (bit-and off 7) 0)) (return 0))
+      (return (atomic-load-acq-u64 ks off))))
+  (if (= op 1)
+    (progn
+      (if (or (< off 0) (> off 200) (!= (bit-and off 7) 0)) (return -1))
+      (atomic-store-rel-u64! ks off val)
+      (return 0)))
+  (if (= op 2)
+    (let ((cur i64 (atomic-xadd-u64! ks 48 1)))
+      (if (or (= cur 0) (u>= cur 4503599627370496)) (return -12))
+      (return cur)))
+  (if (= op 3)
+    (let ((r1 i64 (call-leaf aos_a64_lock ks off)))
+      (if (!= r1 0) (return r1))
+      (if (>= val 0)
+        (let ((r2 i64 (call-leaf aos_a64_lock ks val)))
+          (if (!= r2 0)
+            (let ((_u i64 (call-leaf aos_a64_unlock ks off)))
+              (return r2)))))
+      (return 0)))
+  (if (= op 4)
+    (let ((r1 i64 (call-leaf aos_a64_unlock ks off)))
+      (if (!= r1 0) (return r1))
+      (if (>= val 0) (return (call-leaf aos_a64_unlock ks val)))
+      (return 0)))
+  (if (= op 5)
+    (let ((r1 i64 (call-leaf aos_a64_lock ks 16)))
+      (if (!= r1 0) (return r1))
+      (let ((r2 i64 (call-leaf aos_a64_lock ks 8)))
+        (if (!= r2 0)
+          (let ((_u1 i64 (call-leaf aos_a64_unlock ks 16)))
+            (return r2)))
+        (let ((r3 i64 (call-leaf aos_a64_lock ks 0)))
+          (if (!= r3 0)
+            (let* ((_u2 i64 (call-leaf aos_a64_unlock ks 8))
+                   (_u1 i64 (call-leaf aos_a64_unlock ks 16)))
+              (return r3)))
+          (return 0)))))
+  (if (= op 6)
+    (let* ((r1 i64 (call-leaf aos_a64_unlock ks 0))
+           (r2 i64 (call-leaf aos_a64_unlock ks 8))
+           (r3 i64 (call-leaf aos_a64_unlock ks 16)))
+      (if (!= r1 0) (return r1))
+      (if (!= r2 0) (return r2))
+      (if (!= r3 0) (return r3))
+      (return 0)))
+  (return -1))
+
+;; Single-owner Cut-1 close under SchedLock: transitions doms[slot] to DS_DYING and atomically
+;; updates ks.health_state / ks.health_dirty (4-state CAS) on critical domain death. Returns 1 or 0.
+(def aos_a64_cut1_end_locked ((ks (slice u8 mut)) (doms (slice u8 mut)) (slot i64) (expected_gen i64)) -> i64
+  (if (or (< (len ks) 208) (< (len doms) 20864) (< slot 0) (>= slot 16) (<= expected_gen 0))
+    (return 0))
+  (let* ((b i64 (* slot 1304))
+         (used i64 (load-u32 doms b))
+         (st i64 (load-u32 doms (+ b 4)))
+         (dgen i64 (load-u64 doms (+ b 48))))
+    (if (or (= used 0) (!= dgen expected_gen) (< st 1) (> st 3)) (return 0))
+    (put-u32! doms (+ b 4) 4)
+    (put-u32! doms (+ b 16) 1)
+    (if (!= (load-u32 doms (+ b 12)) 0)
+      (let ((cur_h i64 (atomic-load-acq-u64 ks 32)))
+        (if (= cur_h 3)
+          (atomic-store-rel-u64! ks 40 1)
+          (if (or (= cur_h 1) (= cur_h 4))
+            (let ((prev i64 (atomic-cas-u64! ks 32 cur_h 2)))
+              (if (and (!= prev cur_h) (= prev 3))
+                (atomic-store-rel-u64! ks 40 1)))))))
+    (return 1)))
+
+;; Clears all 4 TTBR0 page tables (16 KiB) for slot in pt_pool[16 x 16 KiB], optionally links
+;; L0[0]->L1, L1[0]->L2, L2[2]->L3 using slot_pa (do_link != 0), and issues fence-seq.
+(def aos_a64_mmu_init_tables ((pt_pool (slice u8 mut)) (slot i64) (slot_pa i64) (do_link i64)) -> i64
+  (if (or (< (len pt_pool) 262144) (< slot 0) (>= slot 16)) (return -1))
+  (let ((base i64 (* slot 16384))
+        (i i64 0))
+    (while (< i 16384)
+      (put-u64! pt_pool (+ base i) 0)
+      (set! i (+ i 8)))
+    (if (!= do_link 0)
+      (progn
+        (put-u64! pt_pool base (bit-or (+ slot_pa 4096) 3))
+        (put-u64! pt_pool (+ base 4096) (bit-or (+ slot_pa 8192) 3))
+        (put-u64! pt_pool (+ base 8208) (bit-or (+ slot_pa 12288) 3))))
+    (fence-seq)
+    (return 0)))
+
+;; Reads L3 PTE at index idx (0..511) using checked 64-bit acquire load.
+(def aos_a64_mmu_l3_load_acq ((l3 (slice u8)) (idx i64)) -> i64
+  (if (or (< (len l3) 4096) (< idx 0) (>= idx 512)) (return 0))
+  (return (atomic-load-acq-u64 l3 (* idx 8))))
+
+;; Acquires PermitLock, runs generation-pinned capability check on dom, and releases PermitLock.
+(def aos_a64_cap_permit_locked ((ks (slice u8 mut)) (dom (slice u8)) (cap_handle i64) (req_packed i64)) -> i64
+  (if (or (< (len ks) 208) (< (len dom) 1304)) (return 0))
+  (let ((dgen i64 (load-u64 dom 48)))
+    (if (= dgen 0) (return 0))
+    (let* ((_l i64 (call-leaf aos_a64_lock ks 8))
+           (ok i64 (call-leaf aos_a64_cap_permit_check dom dgen cap_handle req_packed))
+           (_u i64 (call-leaf aos_a64_unlock ks 8)))
+      (return ok))))
+
+;; Lock-free re-entrant EL1 fatal fault recorder: atomically latches HEALTH_DEGRADED + health_dirty,
+;; CAS-claims fi.occurred (preserving first fault metadata), and returns 1 on re-entry else 0.
+(def aos_a64_el1_fatal_record ((ks (slice u8 mut)) (fi (slice u8 mut)) (args (slice u8))) -> i64
+  (if (or (< (len ks) 208) (< (len fi) 32) (< (len args) 32)) (return 1))
+  (atomic-store-rel-u64! ks 40 1)
+  (atomic-store-rel-u64! ks 32 2)
+  (let ((cpu i64 (bit-and (load-u64 args 0) 4294967295))
+        (won i64 0)
+        (done i64 0))
+    (while (= done 0)
+      (let ((old i64 (atomic-load-acq-u64 fi 0)))
+        (if (!= (bit-and old 4294967295) 0)
+          (set! done 1)
+          (let* ((des i64 (bit-or 1 (shl cpu 32)))
+                 (prev i64 (atomic-cas-u64! fi 0 old des)))
+            (if (= prev old)
+              (progn (set! won 1) (set! done 1)))))))
+    (if (= won 0) (return 1))
+    (put-u64! fi 8 (load-u64 args 8))
+    (put-u64! fi 16 (load-u64 args 16))
+    (put-u64! fi 24 (load-u64 args 24))
+    (fence-seq)
+    (return 0)))
+
 ;; Returns 1 iff dom_id is in signed AOSI1-A64 allowlist {INIT=2, FILES=3, BLK=40, NIC=46}.
 (def aos_a64_dom_id_allowed ((dom_id i64)) -> i64
   (if (or (= dom_id 2) (= dom_id 3) (= dom_id 40) (= dom_id 46)) (return 1))
@@ -220,9 +367,9 @@
   (return 0))
 
 ;; Picks first DS_RUNNABLE domain in g_doms[16], marks DS_RUNNING + loaded_cpu_mask |= (1<<cpu),
-;; writes (dom_gen, ttbr0_pa, entry_va, stack_va) into out[32], and returns slot (0..15) or -1.
-(def aos_a64_sched_pick_runnable ((doms (slice u8 mut)) (cpu i64) (out (slice u8 mut))) -> i64
-  (if (or (< (len doms) 20864) (< (len out) 32) (< cpu 0) (>= cpu 64)) (return -1))
+;; updates pc[cpu].(loaded_slot, loaded_gen, cur_dom_dying), and returns slot (0..15) or -1.
+(def aos_a64_sched_pick_runnable ((doms (slice u8 mut)) (pc (slice u8 mut)) (cpu i64)) -> i64
+  (if (or (< (len doms) 20864) (< (len pc) 96) (< cpu 0) (>= cpu 4)) (return -1))
   (let ((s i64 0))
     (while (< s 16)
       (let* ((base i64 (* s 1304))
@@ -231,13 +378,12 @@
              (ttbr i64 (load-u64 doms (+ base 64)))
              (ent i64 (load-u64 doms (+ base 72))))
         (if (and (!= used 0) (= st 1) (!= ttbr 0) (!= ent 0))
-          (progn
+          (let ((pb i64 (* cpu 24)))
             (put-u32! doms (+ base 4) 2)
             (put-u64! doms (+ base 56) (bit-or (load-u64 doms (+ base 56)) (shl 1 cpu)))
-            (put-u64! out 0 (load-u64 doms (+ base 48)))
-            (put-u64! out 8 ttbr)
-            (put-u64! out 16 ent)
-            (put-u64! out 24 (load-u64 doms (+ base 80)))
+            (put-u32! pc pb s)
+            (put-u32! pc (+ pb 4) 0)
+            (put-u64! pc (+ pb 8) (load-u64 doms (+ base 48)))
             (return s))))
       (set! s (+ s 1))))
   (return -1))
@@ -275,18 +421,6 @@
       (if (!= (at buf i) 0) (return 0))
       (set! i (+ i 1)))
     (return 1)))
-
-;; Single-owner Cut-1 domain close transition (DS_RUNNABLE/RUNNING/BLOCKED -> DS_DYING, ipc_closed=1).
-;; Returns 0 if no-op, 1 if non-critical transitioned, 2 if critical transitioned.
-(def aos_a64_cut1_transition ((dom (slice u8 mut)) (expected_gen i64)) -> i64
-  (if (or (< (len dom) 1304) (<= expected_gen 0)) (return 0))
-  (let ((used i64 (load-u32 dom 0))
-        (st i64 (load-u32 dom 4))
-        (dgen i64 (load-u64 dom 48)))
-    (if (or (= used 0) (!= dgen expected_gen) (< st 1) (> st 3)) (return 0))
-    (put-u32! dom 4 4)
-    (put-u32! dom 16 1)
-    (return (if (!= (load-u32 dom 12) 0) 2 1))))
 
 ;; Scans EL0 L3 table for a free (0) or tombstone (1<<55) heap VA in [0x00500000, 0x005ff000).
 ;; Prefers hint_va, then orig_va, then linear scan; returns VA or 0 if none free.
@@ -567,12 +701,32 @@
         (put-u64! io 24 (if (or (= did 40) (= did 3)) 1 0))
         (return 0)))))
 
-;; Monotonic boot-wide 52-bit domain generation allocator via atomic-xadd-u64!; returns gen or -12 (AOS_ENOMEM).
-(def aos_a64_alloc_dom_gen ((gnext (slice u8 mut))) -> i64
-  (if (< (len gnext) 8) (return -12))
-  (let ((cur i64 (atomic-xadd-u64! gnext 0 1)))
-    (if (or (= cur 0) (u>= cur 4503599627370496)) (return -12))
-    (return cur)))
+;; Finalizes Cut-2 domain slot reclamation: allocates next monotonic generation, zeroes dom[1304]
+;; (setting d_state=DS_FREE), and releases Sched->Permit->Frame locks. Returns 0 or -12 (AOS_ENOMEM).
+(def aos_a64_reap_finish_locked ((ks (slice u8 mut)) (dom (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len dom) 1304)) (return -12))
+  (let* ((gen i64 (call-leaf aos_a64_kstate_op ks 2 0 0))
+         (_z i64 (call-leaf aos_a64_memzero_u64 dom))
+         (_u i64 (call-leaf aos_a64_kstate_op ks 6 0 0)))
+    (return (if (< gen 0) -12 0))))
+
+;; Acquires Frame->Sched locks, runs aos_a64_ipc_recv_step, increments host_ipc_wait_blocked on
+;; EBUSY+blocking (when io[48]!=0), and releases locks unless st==1 (caller maps move page & unlocks).
+;; io[56] in: (loaded_gen, want_fl, is_host_test, ...); out[0..40): ro[5] on st==1.
+(def aos_a64_ipc_recv_locked ((ks (slice u8 mut)) (caller (slice u8 mut)) (io (slice u8 mut))) -> i64
+  (if (or (< (len ks) 208) (< (len caller) 1304) (< (len io) 56)) (return -116))
+  (let* ((lgen i64 (load-u64 io 0))
+         (wfl i64 (load-u64 io 8))
+         (is_host i64 (load-u64 io 16))
+         (_l1 i64 (call-leaf aos_a64_lock ks 16))
+         (_l2 i64 (call-leaf aos_a64_lock ks 0))
+         (st i64 (call-leaf aos_a64_ipc_recv_step caller lgen wfl io)))
+    (if (= st 1) (return 1))
+    (if (and (!= is_host 0) (= st -16) (!= (bit-and (shr wfl 32) 1) 0))
+      (put-u64! ks 136 (+ (load-u64 ks 136) 1)))
+    (let* ((_u1 i64 (call-leaf aos_a64_unlock ks 0))
+           (_u2 i64 (call-leaf aos_a64_unlock ks 16)))
+      (return st))))
 
 ;; Lock-held EL0 SVC dispatcher validating nr, caller identity, and auth plan via io[64].
 ;; Returns 0=done(io[0]=ret,io[7]=x1), 1=ipc_send, 2=ipc_recv, 3=ipc_wait, 4=blk_io, 5=floor_adv, 6=spawn.

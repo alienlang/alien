@@ -62,8 +62,7 @@
     ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
 
   (extern-c c-ht-inst-vio "ht_install_virtio_cb" () -> void)
-  (extern-c c-leaf-vio-clr "aos_a64_vio_clear_state"
-    ((vs c-ptr) (vl u64) (rs c-ptr) (rl u64) (full i64)) -> i64)
+  (extern-c c-leaf-vio-clr "aos_a64_vio_clear_state" ((vio c-ptr) (vl u64) (mode i64)) -> i64)
   (extern-c c-k-set-bi "a64_host_set_boot_info" ((bi c-ptr)) -> void)
   (extern-c c-ht-hook "ht_set_hook" ((which u32) (val i64)) -> void)
   (extern-c c-ht-addr "ht_addr" ((which u32)) -> u64)
@@ -199,31 +198,21 @@
 
   ;; Reset kernel host-test globals directly in Pure Alien using verified ht_addr addresses.
   (def k-reset () -> bool !ffi
-    (ffi-memset (c-ht-addr 0) 0 20864)
-    (c-leaf-reset-pc (c-ht-addr 19) 96)
-    (ffi-memset (c-ht-addr 23) 0 1048640)
-    (ffi-memset (c-ht-addr 24) 0 1097728)
-    (ffi-memset (c-ht-addr 6) 0 65536)
-    (ffi-memset (c-ht-addr 1) 0 64)
-    (wr32 (c-ht-addr 15) 0 0)
-    (ffi-memset (c-ht-addr 9) 0 32)
-    (wr32 (c-ht-addr 12) 0 1)
-    (wr32 (c-ht-addr 13) 0 0)
-    (wr64 (c-ht-addr 11) 0 1)
-    (wr64 (c-ht-addr 25) 0 1)
-    (wr32 (c-ht-addr 10) 0 0)
-    (wr32 (c-ht-addr 17) 0 0)
-    (wr32 (c-ht-addr 18) 0 0)
-    (wr32 (c-ht-addr 16) 0 0)
-    (wr32 (c-ht-addr 26) 0 0)
-    (wr64 (c-ht-addr 27) 0 0)
-    (let ((flr (c-ht-addr 28)))
-      (ffi-memset flr 0 24)
-      (wr64 flr 16 1))
-    (wr32 (c-ht-addr 29) 0 0)
-    (wr32 (c-ht-addr 21) 0 0)
-    (c-ht-hook 18 0)
-    t)
+    (let ((ks (c-ht-addr 10)))
+      (ffi-memset (c-ht-addr 0) 0 20864)
+      (c-leaf-reset-pc (c-ht-addr 11) 96)
+      (ffi-memset (c-ht-addr 14) 0 1048640)
+      (ffi-memset (c-ht-addr 15) 0 1097728)
+      (ffi-memset (c-ht-addr 6) 0 65536)
+      (ffi-memset (c-ht-addr 1) 0 64)
+      (ffi-memset (c-ht-addr 9) 0 32)
+      (ffi-memset ks 0 208)
+      (wr64 ks 32 1)
+      (wr64 ks 48 1)
+      (wr64 ks 56 1)
+      (wr64 ks 192 1)
+      (c-ht-hook 18 0)
+      t))
   ;; Initialize GICv3 distributor and CPU interface.
   (def k-gic-init () -> i64 !ffi (c-k-gic-init))
   ;; Probe mock VirtIO-MMIO slots.
@@ -241,7 +230,7 @@
   ;; Return 1 when backing RAM for snap-idx (67 * 4096 B) is all zero.
   (def k-dom-ram-zero ((snap-idx i64)) -> i64 !ffi
     (if (or (fx< snap-idx 0) (fx>= snap-idx 4)) 0
-      (c-leaf-buf-zero (ffi-ptr-add (c-ht-addr 24) (fx* snap-idx 274432)) 274432)))
+      (c-leaf-buf-zero (ffi-ptr-add (c-ht-addr 15) (fx* snap-idx 274432)) 274432)))
   ;; Perform EL1 VirtIO-Blk read.
   (def k-blk-read ((slot i64) (sec int) (buf int) (n i64)) -> i64 !ffi (c-k-blk-read slot sec buf n))
   ;; Perform EL1 VirtIO-Blk write.
@@ -254,9 +243,9 @@
   (def k-topology-valid () -> i64 !ffi (c-k-topo-valid))
   ;; Return 1 when Stage-1 DMA aperture is quarantined.
   (def k-stage1-dma-quarantined () -> i64 !ffi (c-k-s1-dma-quar))
-  ;; Enable or disable mock VirtIO slot reset failure injection directly in g_host_inject_reset_fail.
+  ;; Enable or disable mock VirtIO slot reset failure injection directly in g_kstate.host_inject_reset_fail.
   (def k-inject-reset-fail ((fail i64)) -> bool !ffi
-    (wr32 (c-ht-addr 31) 0 (if (fx= fail 0) 0 1)))
+    (wr64 (c-ht-addr 10) 152 (if (fx= fail 0) 0 1)))
   ;; Invoke direct a64_virtio_sys_blk_io admission/execution.
   (def k-sys-blk-io ((slot i64) (dom i64) (gen int) (op int) (a1 int) (a2 int)) -> int !ffi
     (c-k-sys-blk-io slot dom gen op a1 a2))
@@ -354,6 +343,7 @@
   ;; Populate g_mmio and reset mock VirtIO host state in Pure Alien (0=normal, 1=shifted topology).
   (def ht-setup-topology ((shifted i64)) -> bool !ffi
     (let ((mmio (c-ht-addr 4))
+          (ks (c-ht-addr 10))
           (nslots (if (fx= shifted 0) 3 4)))
       (ffi-memset mmio 0 2048)
       (if (fx= shifted 0)
@@ -366,17 +356,17 @@
           (write-mmio-slot mmio 2 2)
           (write-mmio-slot mmio 3 2)))
       (c-ht-inst-vio)
-      (wr32 (c-ht-addr 36) 0 0)
-      (ffi-memset (c-ht-addr 37) 0 4096)
-      (wr32 (c-ht-addr 33) 0 nslots)
-      (ffi-memset (c-ht-addr 32) 0 16384)
-      (ffi-memcpy (c-ht-addr 32) mmio (fx* nslots 512))
-      (wr32 (c-ht-addr 30) 0 0)
-      (wr32 (c-ht-addr 31) 0 0)
-      (wr32 (c-ht-addr 35) 0 0)
-      (wr32 (c-ht-addr 14) 0 0)
-      (c-leaf-vio-clr (c-ht-addr 38) 144 (c-ht-addr 39) 72 1)
-      (wr32 (c-ht-addr 34) 0 0)
+      (wr64 ks 24 0)
+      (ffi-memset (c-ht-addr 17) 0 4096)
+      (wr64 ks 160 nslots)
+      (ffi-memset (c-ht-addr 16) 0 16384)
+      (ffi-memcpy (c-ht-addr 16) mmio (fx* nslots 512))
+      (wr64 ks 144 0)
+      (wr64 ks 152 0)
+      (wr64 ks 80 0)
+      (wr64 ks 72 0)
+      (c-leaf-vio-clr (c-ht-addr 17) 4376 1)
+      (wr64 ks 112 0)
       t))
   ;; Bind mock release disk buffer and byte length directly in g_mc[22..23].
   (def ht-set-rel-disk ((ptr int) (sz i64)) -> bool !ffi
@@ -397,7 +387,7 @@
       t))
   ;; Configure mock blk_drv reply sector and error code directly in g_sctl.
   (def ht-set-blk-reply ((sec int) (err i64)) -> bool !ffi
-    (let ((sc (c-ht-addr 20)))
+    (let ((sc (c-ht-addr 12)))
       (wr64 sc 16 sec)
       (wr32 sc 4 err)))
   ;; Set one mock counter/injector directly in g_mc[0..17] or install C hook (18..20).
@@ -420,7 +410,7 @@
       (ht-call-svc-gen slot lgen nr a0 a1 a2 a3 out16)))
   ;; Invoke EL0 SVC syscall with explicit per-CPU loaded_gen directly via a64_handle_el0_sync.
   (def ht-call-svc-gen ((slot i64) (gen int) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
-    (let ((pc (c-ht-addr 19))
+    (let ((pc (c-ht-addr 11))
           (tf (ffi-alloc-buf 272)))
       (wr32 pc 0 slot)
       (wr64 pc 8 gen)
@@ -492,34 +482,35 @@
           (t t)))))
   ;; Read one kernel or host-mock global counter/state value in Pure Alien.
   (def ht-global-get ((which i64)) -> int !ffi
-    (cond
-      ((fx= which 0) (rd32 (c-ht-addr 10) 0))
-      ((fx= which 1) (rd64 (c-ht-addr 11) 0))
-      ((fx= which 2) (rd32 (c-ht-addr 12) 0))
-      ((fx= which 3) (rd32 (c-ht-addr 13) 0))
-      ((fx= which 4) (rd32 (c-ht-addr 14) 0))
-      ((fx= which 5) (rd32 (c-ht-addr 15) 0))
-      ((fx= which 6) (rd32 (c-ht-addr 16) 0))
-      ((fx= which 7) (rd32 (c-ht-addr 17) 0))
-      ((fx= which 8) (rd32 (c-ht-addr 18) 0))
-      ((fx= which 9) (rd32 (c-ht-addr 9) 0))
-      ((fx= which 10) (rd32 (c-ht-addr 9) 4))
-      ((fx= which 11) (rd64 (c-ht-addr 9) 8))
-      ((fx= which 12) (rd64 (c-ht-addr 9) 16))
-      ((fx= which 13) (rd64 (c-ht-addr 9) 24))
-      ((fx= which 14) (count-active-doms 0 0))
-      ((fx= which 15) (rd32 (c-ht-addr 30) 0))
-      ((fx= which 16) (rd64 (c-ht-addr 2) 72))
-      ((fx= which 17) (rd64 (c-ht-addr 2) 80))
-      ((fx= which 18) (rd64 (c-ht-addr 2) 0))
-      ((fx= which 19) (rd64 (c-ht-addr 2) 8))
-      ((fx= which 20) (rd64 (c-ht-addr 2) 16))
-      ((fx= which 21) (rd64 (c-ht-addr 2) 24))
-      ((fx= which 22) (rd64 (c-ht-addr 2) 32))
-      ((fx= which 23) (rd64 (c-ht-addr 2) 96))
-      ((fx= which 24) (rd64 (c-ht-addr 2) 104))
-      ((fx= which 25) (rd64 (c-ht-addr 2) 136))
-      (t 0)))
+    (let ((ks (c-ht-addr 10)))
+      (cond
+        ((fx= which 0) (rd64 ks 64))
+        ((fx= which 1) (rd64 ks 48))
+        ((fx= which 2) (rd64 ks 32))
+        ((fx= which 3) (rd64 ks 40))
+        ((fx= which 4) (rd64 ks 72))
+        ((fx= which 5) (rd64 ks 136))
+        ((fx= which 6) (rd64 ks 16))
+        ((fx= which 7) (rd64 ks 0))
+        ((fx= which 8) (rd64 ks 8))
+        ((fx= which 9) (rd32 (c-ht-addr 9) 0))
+        ((fx= which 10) (rd32 (c-ht-addr 9) 4))
+        ((fx= which 11) (rd64 (c-ht-addr 9) 8))
+        ((fx= which 12) (rd64 (c-ht-addr 9) 16))
+        ((fx= which 13) (rd64 (c-ht-addr 9) 24))
+        ((fx= which 14) (count-active-doms 0 0))
+        ((fx= which 15) (rd64 ks 144))
+        ((fx= which 16) (rd64 (c-ht-addr 2) 72))
+        ((fx= which 17) (rd64 (c-ht-addr 2) 80))
+        ((fx= which 18) (rd64 (c-ht-addr 2) 0))
+        ((fx= which 19) (rd64 (c-ht-addr 2) 8))
+        ((fx= which 20) (rd64 (c-ht-addr 2) 16))
+        ((fx= which 21) (rd64 (c-ht-addr 2) 24))
+        ((fx= which 22) (rd64 (c-ht-addr 2) 32))
+        ((fx= which 23) (rd64 (c-ht-addr 2) 96))
+        ((fx= which 24) (rd64 (c-ht-addr 2) 104))
+        ((fx= which 25) (rd64 (c-ht-addr 2) 136))
+        (t 0))))
   ;; Check seeded capability permission on g_doms[slot] via direct a64_cap_permit call.
   (def ht-cap-permit ((slot i64) (ch int) (obj i64) (perm i64)) -> i64 !ffi
     (if (and (fx>= slot 0) (fx< slot 16)) (c-k-cap-perm (dom-ptr slot) ch obj perm) 0))
@@ -529,18 +520,18 @@
       (let ((l3 (rd64 (dom-ptr slot) 88)))
         (if (not (= l3 0)) (c-k-mmu-cls l3 va) -1))
       -1))
-  ;; Acquire g_sched_lock and run cut1_end_locked(slot, gen) directly from Pure Alien.
+  ;; Acquire g_kstate.sched_lock and run cut1_end_locked(slot, gen) directly from Pure Alien.
   (def ht-cut1-end ((slot i64) (gen int)) -> i64 !ffi
     (if (or (fx< slot 0) (fx>= slot 16)) -1
-      (let ((slk (c-ht-addr 17)))
-        (wr32 slk 0 1)
+      (let ((ks (c-ht-addr 10)))
+        (wr64 ks 0 1)
         (let ((rc (c-k-cut1 slot gen)))
-          (wr32 slk 0 0)
+          (wr64 ks 0 0)
           rc))))
   ;; Trigger EL0 Data Abort on slot and return 1 when ELR targets idle trampoline, writing SPSR to ospsr.
   (def ht-el0-fault-redirect ((slot i64) (gen int) (ospsr int)) -> i64 !ffi
     (if (or (fx< slot 0) (fx>= slot 16)) 0
-      (let ((pc (c-ht-addr 19))
+      (let ((pc (c-ht-addr 11))
             (d (dom-ptr slot))
             (ftf (ffi-alloc-buf 272)))
         (wr32 pc 0 slot)
@@ -550,33 +541,30 @@
         (ffi-memset ftf 0 272)
         (c-k-el0-sync ftf 2415919104)
         (if (not (= ospsr 0)) (wr64 ospsr 0 (rd64 ftf 264)) nil)
-        (let ((ok (if (= (rd64 ftf 256) (c-ht-addr 22)) 1 0)))
+        (let ((ok (if (= (rd64 ftf 256) (c-ht-addr 13)) 1 0)))
           (ffi-free-buf ftf 272)
           ok))))
   ;; Exercise lock-free re-entrant a64_el1_fatal_fault across CPU 0 and CPU 2 while spinlocks are held.
   (def ht-fatal-fault-reentrant ((e0 int) (f0 int) (r0 int) (e2 int) (f2 int) (r2 int)) -> bool !ffi
     (let ((mc (c-ht-addr 2))
-          (flk (c-ht-addr 16))
-          (slk (c-ht-addr 17))
-          (plk (c-ht-addr 18))
-          (cid (c-ht-addr 21)))
+          (ks (c-ht-addr 10)))
       (wr64 mc 72 0)
       (wr64 mc 80 0)
-      (wr32 cid 0 0)
-      (wr32 flk 0 1)
-      (wr32 plk 0 1)
-      (wr32 slk 0 1)
+      (wr64 ks 128 0)
+      (wr64 ks 16 1)
+      (wr64 ks 8 1)
+      (wr64 ks 0 1)
       (c-k-fatal-flt e0 f0 r0)
-      (wr32 cid 0 2)
+      (wr64 ks 128 2)
       (c-k-fatal-flt e2 f2 r2)
-      (wr32 cid 0 0)
-      (wr32 slk 0 0)
-      (wr32 plk 0 0)
-      (wr32 flk 0 0)
+      (wr64 ks 128 0)
+      (wr64 ks 0 0)
+      (wr64 ks 8 0)
+      (wr64 ks 16 0)
       t))
   ;; Retrieve Stage-1 verified EL0 snapshot (ptr, len) into out16 directly via aos_a64_snap_find.
   (def ht-get-snapshot ((dom i64) (out16 int)) -> i64 !ffi
-    (let* ((snaps (c-ht-addr 23))
+    (let* ((snaps (c-ht-addr 14))
            (idx (c-leaf-snap-find snaps 1048640 dom)))
       (if (fx< idx 0) 0
         (let ((base (ffi-ptr-add snaps (fx* idx 262160))))
