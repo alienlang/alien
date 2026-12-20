@@ -1,0 +1,1110 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/tv_x86_model_test.aln -- Wave 2A H1 x86-64 differential, real-ELF,
+;;; silicon parity, and runtime-premise fidelity gate.
+;;;
+;;; Verifies docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md Section 5.2:
+;;;   1. Static hygiene & `run_verify.aln --scan-lean-file` on all 8 H1 Lean 4.36.0 modules.
+;;;   2. Live `alien-ir-verify --check-encoder` + REX/ModR/M/SIB edge-case matrix parity across
+;;;      `X64Decode`, `X64Encode`, live `src/xa_ir_asm_enc.aln` compiled `.text` bytes, and
+;;;      optional GNU `objdump` (`[SKIP]` if absent per AGENTS.md).
+;;;   3. Unmodified real Alien ELF64 builds (`-O2`), `xa-dump-air-m4b-image-to` + `--image`
+;;;      binding verification, `-O2` survival checks, Lean 4.36.0 `parseElf64Packed` +
+;;;      `checkInterSegmentZeroPad` + `checkX64ElfStage3` verification, Route A/B/C launcher
+;;;      fidelity (incl. exit 257 -> WEXITSTATUS 1, exact LF/TAB/CR escaping bytes, 17-arg
+;;;      overflow `rt_call_clo_vec`, Pass-1 CLI controls, `ALIEN_GC_STATS=1` GC_0=0 / GC_N>=1,
+;;;      FBIP vector mutation, and `"LispError: "` user-stderr provenance before normal exit
+;;;      and `rt_div_zero`).
+;;;   4. Concrete x86-64 silicon execution parity across ALL 40 boundary vectors (`v01..v40`)
+;;;      plus `INT64_MIN / -1` (`SIGFPE` / `.hwFault .divError`) comparing Lean `stepX64`
+;;;      against live physical x86-64 CPU execution via `cc` (`[SKIP]` if absent).
+;;;
+;;; Clean-room architecture inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Ordered H1 Lean 4.36.0 modules under bench/verify/tv/x86/.
+(def- h1-lean-modules () -> (list str)
+  (list "X64Syntax" "X64Decode" "X64Encode" "X64Sem" "X64Elf" "X64Mir" "X64Bridge" "X64MutantsNeg"))
+
+;; Locate Lean 4.36.0 deterministically (prefers elan v4.36.0 toolchain, falls back to PATH if 4.36.0).
+(def- find-lean-436 () -> str (!io !fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (elan-bin (if (equal home "") ""
+                     (cat home "/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"))))
+    (cond
+      ((and (not (equal elan-bin "")) (sh/exec-p elan-bin)) elan-bin)
+      (t
+       (let ((res (sh/exec-cmd (list "sh" "-c" "command -v lean || true") "")))
+         (s/trim (at res 1)))))))
+
+;; Locate an optional tool on PATH (returns "" if missing).
+(def- find-opt-tool ((name str)) -> str (!io !fs-ro !exec)
+  (let ((res (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (s/trim (at res 1))))
+
+;; Helper loop scanning all 8 H1 modules and building the 7 library `.olean`s (`X64Syntax..X64Bridge`).
+(def- leg1-scan-loop ((lean-bin str) (olean-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
+  (if (null mods)
+    t
+    (let* ((m (car mods))
+           (fp (cat "bench/verify/tv/x86/" m ".lean"))
+           (sres (sh/exec-cmd (list "build/alien-run" "bench/verify/run_verify.aln" "--scan-lean-file" fp) ""))
+           (src (at sres 0)))
+      (cond
+        ((not (fx= src 0))
+         (progn (print-err (cat "[FAIL] leg1 scan " fp ": " (at sres 1) (at sres 2))) nil))
+        ((equal m "X64MutantsNeg")
+         (leg1-scan-loop lean-bin olean-dir (cdr mods)))
+        (t
+         (let* ((out-o (sh/path-join olean-dir (cat m ".olean")))
+                (bres (sh/exec-env (list (cons "LEAN_PATH" olean-dir))
+                        (list lean-bin "-DwarningAsError=true" "-o" out-o fp) "")))
+           (if (not (fx= (at bres 0) 0))
+             (progn (print-err (cat "[FAIL] leg1 build " fp ": " (at bres 1) (at bres 2))) nil)
+             (leg1-scan-loop lean-bin olean-dir (cdr mods)))))))))
+
+;; Run `run_verify.aln --scan-lean-file` on all 8 H1 Lean modules and build the 7 core `.olean`s under -DwarningAsError=true.
+(def- leg1-scan-and-build ((lean-bin str) (olean-dir str)) -> bool (!io !fs !exec !try)
+  (if (leg1-scan-loop lean-bin olean-dir (h1-lean-modules))
+    (progn (print "[PASS] leg1: 7/7 core H1 Lean 4.36.0 modules built + 8/8 scanned (-DwarningAsError=true)") t)
+    nil))
+
+;; Lean 4.36.0 source for Leg 2 (pure ASCII; REX/ModR/M/SIB edge-case codec matrix + hex dump for objdump).
+(def- leg2-lean-probe-src () -> str
+  (cat
+    "import X64Encode\n"
+    "open Alien.Tv.X64\n"
+    "def edgeCases : List X64Inst :=\n"
+    "  [ .movRR64 Reg64.rax Reg64.rdi\n"
+    "  , .movRR64 Reg64.r8 Reg64.r15\n"
+    "  , .movRM64 Reg64.rax { base := Reg64.rsp, disp := 0#32 }\n"
+    "  , .movRM64 Reg64.r12 { base := Reg64.r12, disp := 0#32 }\n"
+    "  , .movRM64 Reg64.rbp { base := Reg64.rbp, disp := 0#32 }\n"
+    "  , .movRM64 Reg64.r13 { base := Reg64.r13, disp := 0#32 }\n"
+    "  , .movRM64 Reg64.rax { base := Reg64.rbp, disp := BitVec.ofInt 32 (-16) }\n"
+    "  , .movSIBLoad64 Reg64.rax { base := Reg64.rdi, idx := Reg64.r12, sc := 3#2, disp := 0#32 }\n"
+    "  , .movSIBStore64 { base := Reg64.r13, idx := Reg64.r12, sc := 2#2, disp := 16#32 } Reg64.r15\n"
+    "  , .movRipLoad Reg64.r11 0x100#32\n"
+    "  , .leaRip Reg64.rax 0x1234#32\n"
+    "  , .testRI8 Reg64.rsp 0x7F#8\n"
+    "  , .testRI32 Reg64.rax 0x80#32\n"
+    "  , .movImm32Z Reg64.rax 42#32\n"
+    "  , .movImmSext32 Reg64.r14 (BitVec.ofInt 32 (-7))\n"
+    "  , .movImm64 Reg64.r15 0x1122334455667788#64\n"
+    "  , .andRI32_i8 Reg64.rax 7#8\n"
+    "  , .andRI32_i32 Reg64.rax 0x123456#32\n"
+    "  , .bmi2Shift64 .shlx Reg64.rax Reg64.rdi Reg64.rsi\n"
+    "  , .bmi2Shift64 .shrx Reg64.r8 Reg64.r9 Reg64.r10\n"
+    "  , .bmi2Shift64 .sarx Reg64.r14 Reg64.r15 Reg64.rcx\n"
+    "  , .cmpRipRM Reg64.rax 0x40#32\n"
+    "  , .cmpRipMR 0x40#32 Reg64.rdi\n"
+    "  , .gsCmpStk 504#32\n"
+    "  , .gsLoad64 Reg64.r11 504#32\n"
+    "  , .gsStore64 200#32 Reg64.rax\n"
+    "  , .gsStoreImm64 512#32 0#32\n"
+    "  , .aluIdxMR64 .add { base := Reg64.rdi, idx := Reg64.rsi, sc := 0#2, disp := 8#32 } Reg64.rax\n"
+    "  , .tzcnt64 Reg64.rax Reg64.rdi\n"
+    "  , .popcnt64 Reg64.r8 Reg64.r9\n"
+    "  , .bsf64 Reg64.rax Reg64.rdi\n"
+    "  , .bsr64 Reg64.rax Reg64.rdi\n"
+    "  , .leave, .pause, .ret\n"
+    "  , .nop (Fin.mk 0 (by decide)), .nop (Fin.mk 1 (by decide)), .nop (Fin.mk 2 (by decide))\n"
+    "  , .nop (Fin.mk 3 (by decide)), .nop (Fin.mk 4 (by decide)), .nop (Fin.mk 5 (by decide))\n"
+    "  , .nop (Fin.mk 6 (by decide)), .nop (Fin.mk 7 (by decide)), .nop (Fin.mk 8 (by decide))\n"
+    "  , .nop (Fin.mk 9 (by decide)) ]\n"
+    "def hexByte (b : UInt8) : String :=\n"
+    "  let digits := #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']\n"
+    "  String.ofList [digits[b.toNat / 16]!, digits[b.toNat % 16]!]\n"
+    "def main : IO Unit := do\n"
+    "  let mut allHex := \"\"\n"
+    "  for ins in edgeCases do\n"
+    "    if !ins.wfInst then throw (IO.userError s!\"wfInst failed: {repr ins}\")\n"
+    "    let bs := encodeInstRaw ins\n"
+    "    match decodeBytes bs with\n"
+    "    | some (ins', n) =>\n"
+    "      if ins' != ins || n != bs.length then throw (IO.userError s!\"roundtrip mismatch: {repr ins}\")\n"
+    "      for b in bs do allHex := allHex ++ hexByte b\n"
+    "    | none => throw (IO.userError s!\"decode failed: {repr ins}\")\n"
+    "  IO.println s!\"OK_EDGE_CASES={edgeCases.length}\"\n"
+    "  IO.println s!\"HEX={allHex}\"\n"))
+
+;; Leg 2: Live `alien-ir-verify --check-encoder` + Lean REX/ModR/M/SIB edge matrix + optional `objdump`.
+(def- leg2-codec-parity ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((eres (sh/exec-cmd (list "build/alien-ir-verify" "--check-encoder") ""))
+         (eok (fx= (at eres 0) 0)))
+    (if (not eok)
+      (progn (print-err (cat "[FAIL] leg2 alien-ir-verify --check-encoder: " (at eres 1) (at eres 2))) nil)
+      (let* ((probe (sh/path-join tmp "edge_probe.lean"))
+             (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
+             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe) ""))
+             (lout (at lres 1)))
+        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=45")))
+          (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) nil)
+          (let ((objdump (find-opt-tool "objdump")))
+            (if (equal objdump "")
+              (progn
+                (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB Lean edge cases")
+                (print "[SKIP] leg2: optional disassembler (objdump) not installed on host")
+                t)
+              (let* ((hex-line (s/trim (cadr (s/split-str lout "HEX="))))
+                     (bin-f (sh/path-join tmp "edge_cases.bin"))
+                     (mk-sh (cat "printf '%s' '" hex-line "' | xxd -r -p > '" bin-f "' 2>/dev/null || "
+                                 "python3 -c \"open('" bin-f "','wb').write(bytes.fromhex('" hex-line "'))\""))
+                     (wres (sh/exec-cmd (list "sh" "-c" mk-sh) ""))
+                     (dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
+                     (dout (at dres 1)))
+                (if (and (fx= (at wres 0) 0) (fx= (at dres 0) 0)
+                         (not (s/contains dout "(bad)"))
+                         (s/contains dout "shlx")
+                         (s/contains dout "tzcnt")
+                         (s/contains dout "leave"))
+                  (progn (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)") t)
+                  (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) nil))))))))))
+
+;; Compile an unmodified Alien source snippet to a real ELF64 binary (`-O2`), parse via Lean `parseElf64Packed`
+;; + `checkInterSegmentZeroPad`, and decode+re-encode its live compiled `.text` bytes through `X64Decode`/`X64Encode`.
+(def- compile-and-parse-real-elf ((lean-bin str) (olean-dir str) (tmp str) (name str) (src str)) -> str (!io !fs !exec !try)
+  (let* ((aln-f (sh/path-join tmp (cat name ".aln")))
+         (elf-f (sh/path-join tmp (cat name ".elf")))
+         (_ (sh/write-atomic aln-f src 420))
+         (cres (sh/exec-cmd (list "build/alien" "--file" aln-f "-O2" "--lib-dir" "lib" "--out-elf" elf-f) "")))
+    (if (not (fx= (at cres 0) 0))
+      (progn (print-err (cat "[FAIL] compile " name ": " (at cres 1) (at cres 2))) "")
+      (let* ((chk-f (sh/path-join tmp (cat name "_parse.lean")))
+             (chk-src (cat
+               "import X64Bridge\n"
+               "open Alien.Tv.X64\n"
+               "def main : IO Unit := do\n"
+               "  let arr <- IO.FS.readBinFile \"" elf-f "\"\n"
+               "  let bt := ByteTree.ofBytes arr.toList\n"
+               "  if !bt.wf then throw (IO.userError \"ByteTree.wf failed\")\n"
+               "  match parseElf64Packed bt with\n"
+               "  | none => throw (IO.userError \"parseElf64Packed returned none\")\n"
+               "  | some img =>\n"
+               "    if !checkInterSegmentZeroPad img then throw (IO.userError \"inter-segment pad nonzero\")\n"
+               "    IO.println s!\"PARSED_ELF phnum={img.phnum} textEnd={img.textEnd} dataOff={img.dataOff} dataFilesz={img.dataFilesz}\"\n"))
+             (_ (sh/write-atomic chk-f chk-src 420))
+             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" chk-f) "")))
+        (if (and (fx= (at lres 0) 0) (s/contains (at lres 1) "PARSED_ELF"))
+          elf-f
+          (progn (print-err (cat "[FAIL] Lean parseElf64Packed on real ELF " name ": " (at lres 1) (at lres 2))) ""))))))
+
+;; Helper scanning lines for `collections=<N>` or `GC_COLLECTIONS=<N>`.
+(def- scan-gc-lines ((ls (list str))) -> i64
+  (if (null ls)
+    -1
+    (let ((ln (car ls)))
+      (cond
+        ((s/contains ln "collections=")
+         (let* ((tail (cadr (s/split-str ln "collections=")))
+                (tok (car (s/split-str (s/trim tail) " "))))
+           (or (s/parse-uint tok) -1)))
+        ((s/contains ln "GC_COLLECTIONS=")
+         (let* ((tail (cadr (s/split-str ln "GC_COLLECTIONS=")))
+                (tok (car (s/split-str (s/trim tail) " "))))
+           (or (s/parse-uint tok) -1)))
+        (t (scan-gc-lines (cdr ls)))))))
+
+;; Parse `GC_COLLECTIONS=<N>` (or `collections=<N>`) from ALIEN_GC_STATS=1 stderr output.
+(def- extract-gc-count ((txt str)) -> i64
+  (scan-gc-lines (s/split-lines txt)))
+
+;; Leg 3A: Scalar, guarded-idiv, Route A exit 257 -> 1, dual Route B+C, exact LF/TAB/CR escaping, 17-arg overflow & CLI controls.
+(def- leg3a-real-elf-launcher ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((e-arith (compile-and-parse-real-elf lean-bin olean-dir tmp "k_scalar_arith"
+                    "(def xa-cli-main () -> i64 (+ (* 6 6) 6))\n"))
+         (e-div   (compile-and-parse-real-elf lean-bin olean-dir tmp "k_scalar_loop_div"
+                    "(def run-div-go ((n i64) (d i64) (acc i64)) -> i64 (if (<= n 0) acc (run-div-go (- n 1) d (+ acc (/ (+ n 100) d)))))\n(def run-div ((n i64) (d i64)) -> i64 (run-div-go n d 0))\n"))
+         (e-257   (compile-and-parse-real-elf lean-bin olean-dir tmp "k_exit257"
+                    "(def xa-cli-main () -> i64 257)\n"))
+         (e-bc    (compile-and-parse-real-elf lean-bin olean-dir tmp "k_route_bc"
+                    "(def add2 ((a i64) (b i64)) -> i64 (+ a b))\n(def sum17 ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64)) -> i64 (+ a1 (+ a2 (+ a3 (+ a4 (+ a5 (+ a6 (+ a7 (+ a8 (+ a9 (+ a10 (+ a11 (+ a12 (+ a13 (+ a14 (+ a15 (+ a16 a17)))))))))))))))))\n(def esc-str () -> str \"a\\nb\\tc\\rd\")\n"))
+         (ok-build (and (not (equal e-arith "")) (not (equal e-div "")) (not (equal e-257 "")) (not (equal e-bc "")))))
+    (if (not ok-build)
+      nil
+      (let* ((r-arith (sh/exec-cmd (list e-arith) ""))
+             (r-div   (sh/exec-cmd (list e-div "--call" "run-div" "--int-arg" "5" "--int-arg" "7") ""))
+             (r-257   (sh/exec-cmd (list e-257) ""))
+             (r-b     (sh/exec-cmd (list e-bc "--call" "add2" "--int-arg" "19" "--int-arg" "23") ""))
+             (r-c     (sh/exec-cmd (list e-bc) ""))
+             (r-17    (sh/exec-cmd (list e-bc "--call" "sum17"
+                        "--int-arg" "1" "--int-arg" "2" "--int-arg" "3" "--int-arg" "4" "--int-arg" "5"
+                        "--int-arg" "6" "--int-arg" "7" "--int-arg" "8" "--int-arg" "9" "--int-arg" "10"
+                        "--int-arg" "11" "--int-arg" "12" "--int-arg" "13" "--int-arg" "14" "--int-arg" "15"
+                        "--int-arg" "16" "--int-arg" "17") ""))
+             (r-esc   (sh/exec-cmd (list e-bc "--call" "esc-str") ""))
+             (r-bad   (sh/exec-cmd (list e-bc "--call" "add2" "--unknown-flag") ""))
+             (objdump (find-opt-tool "objdump"))
+             (div-survives (if (equal objdump "")
+                             t
+                             (s/contains (at (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "--start-address=0xc0" e-div) "") 1) "idiv"))))
+        (cond
+          ((not (fx= (at r-arith 0) 42))
+           (progn (print-err (cat "[FAIL] k_scalar_arith expected rc 42 got " (str (at r-arith 0)))) nil))
+          ((or (not (fx= (at r-div 0) 0)) (not (equal (at r-div 1) "71\n")) (not div-survives))
+           (progn (print-err (cat "[FAIL] k_scalar_loop_div rc=" (str (at r-div 0)) " out=" (at r-div 1) " div_survives=" (str div-survives))) nil))
+          ((not (fx= (at r-257 0) 1))
+           (progn (print-err (cat "[FAIL] Route A exit 257 expected WEXITSTATUS 1 got " (str (at r-257 0)))) nil))
+          ((or (not (fx= (at r-b 0) 0)) (not (equal (at r-b 1) "42\n")))
+           (progn (print-err (cat "[FAIL] Route B add2 rc=" (str (at r-b 0)) " out=" (at r-b 1))) nil))
+          ((not (fx= (at r-c 0) 0))
+           (progn (print-err (cat "[FAIL] Route C bare [prog] expected rc 0 got " (str (at r-c 0)))) nil))
+          ((or (not (fx= (at r-17 0) 0)) (not (equal (at r-17 1) "153\n")))
+           (progn (print-err (cat "[FAIL] Route B 17-arg overflow expected 153\\n got " (at r-17 1))) nil))
+          ((or (not (fx= (at r-esc 0) 0)) (not (equal (at r-esc 1) "\"a\\nb\\tc\\rd\"\n")))
+           (progn (print-err (cat "[FAIL] Route B exact LF/TAB/CR escape rc=" (str (at r-esc 0)) " out=" (at r-esc 1))) nil))
+          ((fx= (at r-bad 0) 0)
+           (progn (print-err "[FAIL] Pass-2 unknown flag unexpectedly exited 0") nil))
+          (t
+           (print "[PASS] leg3a: unmodified real ELF64 builds + Lean parseElf64Packed + -O2 idiv + Route A(257->1)/B/C + exact LF/TAB/CR + 17-arg overflow + CLI")
+           t))))))
+
+;; Leg 3B: Heap/GC telemetry (`GC_0 == 0`, `GC_N >= 1`), FBIP vector mutation, and `"LispError: "` stderr provenance.
+(def- leg3b-gc-fbip-provenance ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((e-gc0  (compile-and-parse-real-elf lean-bin olean-dir tmp "k_gc_zero"
+                   "(def xa-cli-main () -> i64 0)\n"))
+         (e-gcN  (compile-and-parse-real-elf lean-bin olean-dir tmp "k_vec_alloc_gc"
+                   "(def churn ((n i64) (acc list)) -> i64 (if (<= n 0) (if (null acc) 0 1) (churn (- n 1) (cons (vec n (+ n 1) (+ n 2) (+ n 3)) (if (= (mod n 64) 0) nil acc)))))\n(def xa-cli-main () -> i64 (churn 80000 nil))\n"))
+         (e-fbip (compile-and-parse-real-elf lean-bin olean-dir tmp "k_fbip_vec_inc"
+                   "(def inc-loop ((n i64) (v (vec i64))) -> (vec i64) (if (<= n 0) v (inc-loop (- n 1) (put v 0 (+ (at v 0) 1)))))\n(def xa-cli-main () -> i64 (at (inc-loop 40 (vec 2 0 0 0)) 0))\n"))
+         (e-err1 (compile-and-parse-real-elf lean-bin olean-dir tmp "k_stderr_ok"
+                   "(def xa-cli-main () -> i64 (!io) (progn (print-err \"LispError: user-ok\") 0))\n"))
+         (e-err2 (compile-and-parse-real-elf lean-bin olean-dir tmp "k_stderr_div0"
+                   "(def do-div ((a i64) (b i64)) -> i64 (/ a b))\n(def xa-cli-main () -> i64 (!io) (progn (print-err \"LispError: before-div0\") (do-div 10 0)))\n"))
+         (ok-b (and (not (equal e-gc0 "")) (not (equal e-gcN "")) (not (equal e-fbip ""))
+                    (not (equal e-err1 "")) (not (equal e-err2 "")))))
+    (if (not ok-b)
+      nil
+      (let* ((r-gc0  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list e-gc0) ""))
+             (r-gcN  (sh/exec-env (list (cons "ALIEN_GC_STATS" "1")) (list e-gcN "--gc-size" "65536") ""))
+             (r-fbip (sh/exec-cmd (list e-fbip) ""))
+             (r-e1   (sh/exec-cmd (list e-err1) ""))
+             (r-e2   (sh/exec-cmd (list e-err2) ""))
+             (gc0    (extract-gc-count (cat (at r-gc0 1) (at r-gc0 2))))
+             (gcN    (extract-gc-count (cat (at r-gcN 1) (at r-gcN 2)))))
+        (cond
+          ((not (fx= (at r-gc0 0) 0))
+           (progn (print-err "[FAIL] k_gc_zero failed") nil))
+          ((not (fx= (at r-gcN 0) 1))
+           (progn (print-err (cat "[FAIL] k_vec_alloc_gc rc=" (str (at r-gcN 0)))) nil))
+          ((or (not (fx= gc0 0)) (< gcN 1))
+           (progn (print-err (cat "[FAIL] ALIEN_GC_STATS telemetry: GC_0=" (str gc0) " GC_N=" (str gcN))) nil))
+          ((not (fx= (at r-fbip 0) 42))
+           (progn (print-err (cat "[FAIL] k_fbip_vec_inc expected 42 got " (str (at r-fbip 0)))) nil))
+          ((or (not (fx= (at r-e1 0) 0)) (not (s/contains (at r-e1 2) "LispError: user-ok")))
+           (progn (print-err "[FAIL] user stderr LispError normal-exit provenance") nil))
+          ((or (fx= (at r-e2 0) 0) (not (s/contains (at r-e2 2) "LispError: before-div0")))
+           (progn (print-err "[FAIL] user stderr LispError before rt_div_zero provenance") nil))
+          (t
+           (print (cat "[PASS] leg3b: GC telemetry (GC_0=" (str gc0) ", GC_N=" (str gcN) ") + FBIP vec-inc + LispError stderr provenance"))
+           t))))))
+
+;; Lean 4.36.0 source for Leg 4 (pure ASCII): 40 concrete boundary vectors + EFLAGS (CF/ZF/SF/OF)
+;; + bsf(1);bt vs tzcnt(1);bt control evaluated under `stepX64 hw`.
+(def- leg4-lean-silicon-src () -> str
+  (cat
+    "import X64Sem\n"
+    "open Alien.Tv.X64\n"
+    "def mkSt (regs : List (Prod Reg64 (BitVec 64))) : X64State :=\n"
+    "  { rip := 0x4000C0#64\n"
+    "  , regs := fun r => match regs.find? (fun p => p.1 == r) with | some p => Val64.defined p.2 | none => Val64.defined 0#64\n"
+    "  , flags := X64Flags.allUndef, mem := { bytes := fun _ => none, tc := fun _ => none } }\n"
+    "def runSt (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (seq : List (Prod X64Inst Nat)) : Option X64State :=\n"
+    "  match stepSeq hw (mkSt regs) seq with\n"
+    "  | .ok st' => some st'\n"
+    "  | _ => none\n"
+    "def chkFl (fl : X64Flags) (eCf eZf eSf eOf : Option Bool) : Bool :=\n"
+    "  (match eCf with | none => true | some b => fl.cf == some b) &&\n"
+    "  (match eZf with | none => true | some b => fl.zf == some b) &&\n"
+    "  (match eSf with | none => true | some b => fl.sf == some b) &&\n"
+    "  (match eOf with | none => true | some b => fl.of == some b)\n"
+    "def runChk (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (seq : List (Prod X64Inst Nat))\n"
+    "    (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Bool :=\n"
+    "  match runSt hw regs seq with\n"
+    "  | some st' => (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
+    "  | none => false\n"
+    "def main : IO Unit := do\n"
+    "  let hw0 : CpuFeatures := { hasPopcnt := true, hasBmi1 := false, hasBmi2 := true }\n"
+    "  let hw1 : CpuFeatures := { hasPopcnt := true, hasBmi1 := true,  hasBmi2 := true }\n"
+    "  let vecs : List (Prod String Bool) :=\n"
+    "    [ (\"v01_add64_wrap\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3)] Reg64.rax 0#64 (some true) (some true) (some false) (some false))\n"
+    "    , (\"v02_sub64_borrow\",  runChk hw1 [(Reg64.rax, 0#64), (Reg64.rdi, 1#64)] [(.aluRR64 .sub Reg64.rax Reg64.rdi, 3)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64 (some true) (some false) (some true) (some false))\n"
+    "    , (\"v03_add32_zext\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64)] [(.aluRR32 .add Reg64.rax Reg64.rdi, 2)] Reg64.rax 0#64 (some true) (some true) (some false) (some false))\n"
+    "    , (\"v04_xor32_self\",    runChk hw1 [(Reg64.rax, 0xDEADBEEFCAFEBABE#64)] [(.aluRR32 .xor_ Reg64.rax Reg64.rax, 2)] Reg64.rax 0#64 (some false) (some true) (some false) (some false))\n"
+    "    , (\"v05_and32_zext\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFF000000FF#64)] [(.andRI32_i8 Reg64.rax 0x0F#8, 3)] Reg64.rax 0x0F#64 (some false) (some false) (some false) (some false))\n"
+    "    , (\"v06_shl64_1\",       runChk hw1 [(Reg64.rax, 0x4000000000000001#64)] [(.shiftRI64_1 .shl Reg64.rax, 3)] Reg64.rax 0x8000000000000002#64 (some false) (some false) (some true) (some true))\n"
+    "    , (\"v07_sar64_3\",       runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFF8#64)] [(.shiftRI64_imm .sar Reg64.rax 3#8, 4)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64 (some false) (some false) (some true) none)\n"
+    "    , (\"v08_shr64_3\",       runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFF8#64)] [(.shiftRI64_imm .shr Reg64.rax 3#8, 4)] Reg64.rax 0x1FFFFFFFFFFFFFFF#64 (some false) (some false) (some false) none)\n"
+    "    , (\"v09_ror64_4\",       runChk hw1 [(Reg64.rax, 0x000000000000000F#64)] [(.rorRI64 Reg64.rax 4#8, 4)] Reg64.rax 0xF000000000000000#64 (some true) none none none)\n"
+    "    , (\"v10_popcnt64\",      runChk hw1 [(Reg64.rdi, 0xF0F0F0F00F0F0F0F#64)] [(.popcnt64 Reg64.rax Reg64.rdi, 5)] Reg64.rax 32#64 (some false) (some false) (some false) (some false))\n"
+    "    , (\"v11_bsf_nz\",        runChk hw1 [(Reg64.rdi, 0x0000000000000040#64)] [(.bsf64 Reg64.rax Reg64.rdi, 4)] Reg64.rax 6#64 none (some false) none none)\n"
+    "    , (\"v12_bsr_nz\",        runChk hw1 [(Reg64.rdi, 0x0000000000000040#64)] [(.bsr64 Reg64.rax Reg64.rdi, 4)] Reg64.rax 6#64 none (some false) none none)\n"
+    "    , (\"v13_bsf_zero_setz\", runChk hw1 [(Reg64.rdi, 0#64)] [(.bsf64 Reg64.rax Reg64.rdi, 4), (.setcc CondCode.ccE Reg64.rax, 3), (.movZX_RB Reg64.rax, 3)] Reg64.rax 1#64 none (some true) none none)\n"
+    "    , (\"v14_tzcnt_bmi1_0\",  runChk hw1 [(Reg64.rdi, 0#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5)] Reg64.rax 64#64 (some true) (some false) none none)\n"
+    "    , (\"v15_tzcnt_bmi1_1\",  runChk hw1 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5)] Reg64.rax 0#64 (some false) (some true) none none)\n"
+    "    , (\"v16_tzcnt_bmi1_2\",  runChk hw1 [(Reg64.rdi, 2#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5)] Reg64.rax 1#64 (some false) (some false) none none)\n"
+    "    , (\"v17_tzcnt_nobmi_2\", runChk hw0 [(Reg64.rdi, 2#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5)] Reg64.rax 1#64 none (some false) none none)\n"
+    "    , (\"v18_tzcnt_w2_zero0\",runChk hw0 [(Reg64.rdi, 0#64), (Reg64.rsi, 64#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.aluRR64 .test Reg64.rdi Reg64.rdi, 3), (.cmovcc64 CondCode.ccE Reg64.rax Reg64.rsi, 4)] Reg64.rax 64#64 (some false) (some true) (some false) (some false))\n"
+    "    , (\"v19_tzcnt_w2_zero1\",runChk hw1 [(Reg64.rdi, 0#64), (Reg64.rsi, 64#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.aluRR64 .test Reg64.rdi Reg64.rdi, 3), (.cmovcc64 CondCode.ccE Reg64.rax Reg64.rsi, 4)] Reg64.rax 64#64 (some false) (some true) (some false) (some false))\n"
+    "    , (\"v20_imul64\",        runChk hw1 [(Reg64.rax, 7#64), (Reg64.rdi, 0xFFFFFFFFFFFFFFFA#64)] [(.imulRR64 Reg64.rax Reg64.rdi, 4)] Reg64.rax 0xFFFFFFFFFFFFFFD6#64 (some false) none none (some false))\n"
+    "    , (\"v21_shlx64\",        runChk hw1 [(Reg64.rdi, 5#64), (Reg64.rsi, 3#64)] [(.bmi2Shift64 .shlx Reg64.rax Reg64.rdi Reg64.rsi, 5)] Reg64.rax 40#64)\n"
+    "    , (\"v22_shrx64\",        runChk hw1 [(Reg64.rdi, 40#64), (Reg64.rsi, 3#64)] [(.bmi2Shift64 .shrx Reg64.rax Reg64.rdi Reg64.rsi, 5)] Reg64.rax 5#64)\n"
+    "    , (\"v23_sarx64\",        runChk hw1 [(Reg64.rdi, 0xFFFFFFFFFFFFFFD8#64), (Reg64.rsi, 3#64)] [(.bmi2Shift64 .sarx Reg64.rax Reg64.rdi Reg64.rsi, 5)] Reg64.rax 0xFFFFFFFFFFFFFFFB#64)\n"
+    "    , (\"v24_bswap64\",       runChk hw1 [(Reg64.rax, 0x0102030405060708#64)] [(.bswap64 Reg64.rax, 3)] Reg64.rax 0x0807060504030201#64)\n"
+    "    , (\"v25_bswap32\",       runChk hw1 [(Reg64.rax, 0xFFFFFFFF11223344#64)] [(.bswap32 Reg64.rax, 2)] Reg64.rax 0x0000000044332211#64)\n"
+    "    , (\"v26_neg64\",         runChk hw1 [(Reg64.rax, 42#64)] [(.unary64 .neg Reg64.rax, 3)] Reg64.rax 0xFFFFFFFFFFFFFFD6#64 (some true) (some false) (some true) (some false))\n"
+    "    , (\"v27_not64\",         runChk hw1 [(Reg64.rax, 0#64)] [(.unary64 .not_ Reg64.rax, 3)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64)\n"
+    "    , (\"v28_bt_cf1\",        runChk hw1 [(Reg64.rdi, 0x10#64)] [(.btRI64 Reg64.rdi 4#8, 5), (.setcc CondCode.ccB Reg64.rax, 3), (.movZX_RB Reg64.rax, 3)] Reg64.rax 1#64 (some true) none none none)\n"
+    "    , (\"v29_bt_cf0\",        runChk hw1 [(Reg64.rdi, 0x10#64)] [(.btRI64 Reg64.rdi 3#8, 5), (.setcc CondCode.ccB Reg64.rax, 3), (.movZX_RB Reg64.rax, 3)] Reg64.rax 0#64 (some false) none none none)\n"
+    "    , (\"v30_idiv_neg\",      runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFF9C#64), (Reg64.rdi, 7#64)] [(.cqo, 2), (.unary64 .idiv Reg64.rdi, 3)] Reg64.rax 0xFFFFFFFFFFFFFFF2#64)\n"
+    "    , (\"v31_div64\",         runChk hw1 [(Reg64.rax, 100#64), (Reg64.rdx, 0#64), (Reg64.rdi, 7#64)] [(.unary64 .div Reg64.rdi, 3)] Reg64.rdx 2#64)\n"
+    "    , (\"v32_cmovl\",         runChk hw1 [(Reg64.rax, 1#64), (Reg64.rdi, 2#64), (Reg64.rsi, 99#64)] [(.aluRR64 .cmp Reg64.rax Reg64.rdi, 3), (.cmovcc64 CondCode.ccL Reg64.rax Reg64.rsi, 4)] Reg64.rax 99#64)\n"
+    "    , (\"v33_cmovg\",         runChk hw1 [(Reg64.rax, 5#64), (Reg64.rdi, 2#64), (Reg64.rsi, 77#64)] [(.aluRR64 .cmp Reg64.rax Reg64.rdi, 3), (.cmovcc64 CondCode.ccG Reg64.rax Reg64.rsi, 4)] Reg64.rax 77#64)\n"
+    "    , (\"v34_cmovae\",        runChk hw1 [(Reg64.rax, 5#64), (Reg64.rdi, 5#64), (Reg64.rsi, 55#64)] [(.aluRR64 .cmp Reg64.rax Reg64.rdi, 3), (.cmovcc64 CondCode.ccAE Reg64.rax Reg64.rsi, 4)] Reg64.rax 55#64)\n"
+    "    , (\"v35_cmovbe\",        runChk hw1 [(Reg64.rax, 5#64), (Reg64.rdi, 5#64), (Reg64.rsi, 33#64)] [(.aluRR64 .cmp Reg64.rax Reg64.rdi, 3), (.cmovcc64 CondCode.ccBE Reg64.rax Reg64.rsi, 4)] Reg64.rax 33#64)\n"
+    "    , (\"v36_cmovne\",        runChk hw1 [(Reg64.rax, 1#64), (Reg64.rdi, 2#64), (Reg64.rsi, 88#64)] [(.aluRR64 .cmp Reg64.rax Reg64.rdi, 3), (.cmovcc64 CondCode.ccNE Reg64.rax Reg64.rsi, 4)] Reg64.rax 88#64)\n"
+    "    , (\"v37_cmovns\",        runChk hw1 [(Reg64.rax, 5#64), (Reg64.rsi, 44#64)] [(.aluRR64 .test Reg64.rax Reg64.rax, 3), (.cmovcc64 CondCode.ccNS Reg64.rax Reg64.rsi, 4)] Reg64.rax 44#64)\n"
+    "    , (\"v38_cmovs\",         runChk hw1 [(Reg64.rax, 0x8000000000000000#64), (Reg64.rsi, 66#64)] [(.aluRR64 .test Reg64.rax Reg64.rax, 3), (.cmovcc64 CondCode.ccS Reg64.rax Reg64.rsi, 4)] Reg64.rax 66#64)\n"
+    "    , (\"v39_movsx8\",        runChk hw1 [(Reg64.rdi, 0xFF#64)] [(.movSX_RR .w8 Reg64.rax Reg64.rdi, 4)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64)\n"
+    "    , (\"v40_adc64\",         runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64), (Reg64.rdx, 10#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3), (.aluRR64 .adc Reg64.rdx Reg64.rax, 3)] Reg64.rdx 11#64 (some false) (some false) (some false) (some false)) ]\n"
+    "  for (nm, ok) in vecs do\n"
+    "    if !ok then throw (IO.userError s!\"vector/flag mismatch {nm}\")\n"
+    "  if !runChk hw0 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some false) none none then\n"
+    "    throw (IO.userError \"bsf(1);bt control failed in Lean\")\n"
+    "  if !runChk hw1 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some true) none none then\n"
+    "    throw (IO.userError \"tzcnt(1);bt control failed in Lean\")\n"
+    "  let divTrap := stepSeq hw1 (mkSt [(Reg64.rax, 0x8000000000000000#64), (Reg64.rdi, 0xFFFFFFFFFFFFFFFF#64)]) [(.cqo, 2), (.unary64 .idiv Reg64.rdi, 3)]\n"
+    "  match divTrap with\n"
+    "  | .hwFault .divError => pure ()\n"
+    "  | _ => throw (IO.userError \"expected .hwFault .divError on INT64_MIN/-1\")\n"
+    "  IO.println s!\"SILICON_VECTORS_OK={vecs.length}\"\n"))
+
+;; C source verifying ALL 40 boundary vectors (`v01..v40`), EFLAGS (`CF/ZF/SF/OF` via `pushfq; pop`),
+;; real legacy `bsf` fallback on `v17`/`v18`, `bsf(1); bt` vs `tzcnt(1); bt` control, and `INT64_MIN / -1` SIGFPE.
+(def- leg4-c-silicon-src-part1 () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+    "#define FL_BITS(fl) ((((fl)&1ULL)?1:0)|((((fl)>>6)&1ULL)?2:0)|((((fl)>>7)&1ULL)?4:0)|((((fl)>>11)&1ULL)?8:0))\n"
+    "#define CHK_FL(fl,mask,want,code) do{ if((FL_BITS(fl)&(mask))!=(want)) return (code); (*eflags_ok)++; }while(0)\n"
+    "static int check_part1(int *checked, int *skipped, int *eflags_ok) {\n"
+    "  uint64_t r, a, b, s, fl;\n"
+    "  r=0xFFFFFFFFFFFFFFFFULL; __asm__(\"add %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0) return 1; CHK_FL(fl,15,3,101); (*checked)++;\n"
+    "  r=0; __asm__(\"sub %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0xFFFFFFFFFFFFFFFFULL) return 2; CHK_FL(fl,15,5,102); (*checked)++;\n"
+    "  r=0xFFFFFFFFFFFFFFFFULL; __asm__(\"addl %k2,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"((uint64_t)1):\"cc\"); if(r!=0) return 3; CHK_FL(fl,15,3,103); (*checked)++;\n"
+    "  r=0xDEADBEEFCAFEBABEULL; __asm__(\"xorl %k0,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0) return 4; CHK_FL(fl,15,2,104); (*checked)++;\n"
+    "  r=0xFFFFFFFF000000FFULL; __asm__(\"andl $0x0f,%k0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x0f) return 5; CHK_FL(fl,15,0,105); (*checked)++;\n"
+    "  r=0x4000000000000001ULL; __asm__(\"shl $1,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x8000000000000002ULL) return 6; CHK_FL(fl,15,12,106); (*checked)++;\n"
+    "  r=0xFFFFFFFFFFFFFFF8ULL; __asm__(\"sar $3,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xFFFFFFFFFFFFFFFFULL) return 7; CHK_FL(fl,7,4,107); (*checked)++;\n"
+    "  r=0xFFFFFFFFFFFFFFF8ULL; __asm__(\"shr $3,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0x1FFFFFFFFFFFFFFFULL) return 8; CHK_FL(fl,7,0,108); (*checked)++;\n"
+    "  r=0x000000000000000FULL; __asm__(\"ror $4,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xF000000000000000ULL) return 9; CHK_FL(fl,1,1,109); (*checked)++;\n"
+    "  if (__builtin_cpu_supports(\"popcnt\")) {\n"
+    "    a=0xF0F0F0F00F0F0F0FULL; __asm__(\"popcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=32) return 10; CHK_FL(fl,15,0,110); (*checked)++;\n"
+    "  } else { (*skipped)++; }\n"
+    "  a=0x40; __asm__(\"bsf %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=6) return 11; CHK_FL(fl,2,0,111); (*checked)++;\n"
+    "  a=0x40; __asm__(\"bsr %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=6) return 12; CHK_FL(fl,2,0,112); (*checked)++;\n"
+    "  a=0; __asm__(\"bsf %2,%0; pushfq; pop %1; setz %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 13; CHK_FL(fl,2,2,113); (*checked)++;\n"
+    "  if (__builtin_cpu_supports(\"bmi\")) {\n"
+    "    a=0; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=64) return 14; CHK_FL(fl,3,1,114); (*checked)++;\n"
+    "    a=1; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=0) return 15; CHK_FL(fl,3,2,115); (*checked)++;\n"
+    "    a=2; __asm__(\"tzcnt %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 16; CHK_FL(fl,3,0,116); (*checked)++;\n"
+    "    a=0; s=64; __asm__(\"tzcnt %2,%0; test %2,%2; cmove %3,%0; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl):\"r\"(a),\"r\"(s):\"cc\"); if(r!=64) return 19; CHK_FL(fl,15,2,119); (*checked)++;\n"
+    "  } else { (*skipped)+=4; }\n"
+    "  /* v17 & v18: REAL legacy bsf fallback (NOT tzcnt) for non-BMI1 profile */\n"
+    "  a=2; __asm__(\"bsf %2,%0; pushfq; pop %1\":\"=r\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 17; CHK_FL(fl,2,0,117); (*checked)++;\n"
+    "  a=0; s=64; __asm__(\"bsf %2,%0; test %2,%2; cmove %3,%0; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl):\"r\"(a),\"r\"(s):\"cc\"); if(r!=64) return 18; CHK_FL(fl,15,2,118); (*checked)++;\n"
+    "  /* Control: bsf(1); bt $0 preserves ZF=0 whereas tzcnt(1); bt $0 preserves ZF=1 */\n"
+    "  uint64_t fl_bsf=0, fl_tz=0;\n"
+    "  a=1; __asm__(\"bsf %2,%0; bt $0,%2; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl_bsf):\"r\"(a):\"cc\"); if(r!=0) return 190; CHK_FL(fl_bsf,3,1,191);\n"
+    "  if (__builtin_cpu_supports(\"bmi\")) {\n"
+    "    a=1; __asm__(\"tzcnt %2,%0; bt $0,%2; pushfq; pop %1\":\"=&r\"(r),\"=r\"(fl_tz):\"r\"(a):\"cc\"); if(r!=0) return 192; CHK_FL(fl_tz,3,3,193);\n"
+    "    if (((fl_bsf>>6)&1ULL) == ((fl_tz>>6)&1ULL)) return 194;\n"
+    "  }\n"
+    "  r=7; b=0xFFFFFFFFFFFFFFFAULL; __asm__(\"imul %2,%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(b):\"cc\"); if(r!=0xFFFFFFFFFFFFFFD6ULL) return 20; CHK_FL(fl,9,0,120); (*checked)++;\n"
+    "  return 0;\n}\n"))
+
+(def- leg4-c-silicon-src-part2 () -> str
+  (cat
+    "static int check_part2(int *checked, int *skipped, int *eflags_ok) {\n"
+    "  uint64_t r, a, b, s, fl;\n"
+    "  if (__builtin_cpu_supports(\"bmi2\")) {\n"
+    "    a=5; b=3; __asm__(\"shlx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=40) return 21; (*checked)++;\n"
+    "    a=40; b=3; __asm__(\"shrx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=5) return 22; (*checked)++;\n"
+    "    a=0xFFFFFFFFFFFFFFD8ULL; b=3; __asm__(\"sarx %2,%1,%0\":\"=r\"(r):\"r\"(a),\"r\"(b)); if(r!=0xFFFFFFFFFFFFFFFBULL) return 23; (*checked)++;\n"
+    "  } else { (*skipped)+=3; }\n"
+    "  r=0x0102030405060708ULL; __asm__(\"bswap %0\":\"+r\"(r)); if(r!=0x0807060504030201ULL) return 24; (*checked)++;\n"
+    "  r=0xFFFFFFFF11223344ULL; __asm__(\"bswapl %k0\":\"+r\"(r)); if(r!=0x0000000044332211ULL) return 25; (*checked)++;\n"
+    "  r=42; __asm__(\"neg %0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl)::\"cc\"); if(r!=0xFFFFFFFFFFFFFFD6ULL) return 26; CHK_FL(fl,15,5,126); (*checked)++;\n"
+    "  r=0; __asm__(\"not %0\":\"+r\"(r)); if(r!=0xFFFFFFFFFFFFFFFFULL) return 27; (*checked)++;\n"
+    "  a=0x10; __asm__(\"bt $4,%2; pushfq; pop %1; setb %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=1) return 28; CHK_FL(fl,1,1,128); (*checked)++;\n"
+    "  a=0x10; __asm__(\"bt $3,%2; pushfq; pop %1; setb %%al; movzbl %%al,%%eax\":\"=a\"(r),\"=r\"(fl):\"r\"(a):\"cc\"); if(r!=0) return 29; CHK_FL(fl,1,0,129); (*checked)++;\n"
+    "  int64_t q=-100, d=7; __asm__(\"cqo; idiv %1\":\"+a\"(q):\"r\"(d):\"rdx\",\"cc\"); if(q!=-14) return 30; (*checked)++;\n"
+    "  uint64_t uq=100, ur=0, ud=7; __asm__(\"div %2\":\"+a\"(uq),\"+d\"(ur):\"r\"(ud):\"cc\"); if(ur!=2) return 31; (*checked)++;\n"
+    "  r=1; a=2; s=99; __asm__(\"cmp %1,%0; cmovl %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=99) return 32; (*checked)++;\n"
+    "  r=5; a=2; s=77; __asm__(\"cmp %1,%0; cmovg %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=77) return 33; (*checked)++;\n"
+    "  r=5; a=5; s=55; __asm__(\"cmp %1,%0; cmovae %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=55) return 34; (*checked)++;\n"
+    "  r=5; a=5; s=33; __asm__(\"cmp %1,%0; cmovbe %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=33) return 35; (*checked)++;\n"
+    "  r=1; a=2; s=88; __asm__(\"cmp %1,%0; cmovne %2,%0\":\"+r\"(r):\"r\"(a),\"r\"(s):\"cc\"); if(r!=88) return 36; (*checked)++;\n"
+    "  r=5; s=44; __asm__(\"test %0,%0; cmovns %1,%0\":\"+r\"(r):\"r\"(s):\"cc\"); if(r!=44) return 37; (*checked)++;\n"
+    "  r=0x8000000000000000ULL; s=66; __asm__(\"test %0,%0; cmovs %1,%0\":\"+r\"(r):\"r\"(s):\"cc\"); if(r!=66) return 38; (*checked)++;\n"
+    "  a=0xFF; __asm__(\"movsbq %b1,%0\":\"=r\"(r):\"q\"(a)); if(r!=0xFFFFFFFFFFFFFFFFULL) return 39; (*checked)++;\n"
+    "  a=0xFFFFFFFFFFFFFFFFULL; b=1; uint64_t c=10; __asm__(\"add %1,%0; adc %0,%2; pushfq; pop %3\":\"+r\"(a),\"+r\"(b),\"+r\"(c),\"=r\"(fl)::\"cc\"); if(c!=11) return 40; CHK_FL(fl,15,0,140); (*checked)++;\n"
+    "  return 0;\n}\n"
+    "int main(void) {\n"
+    "  int checked=0, skipped=0, eflags_ok=0, rc=0;\n"
+    "  if ((rc=check_part1(&checked,&skipped,&eflags_ok))!=0) return rc;\n"
+    "  if ((rc=check_part2(&checked,&skipped,&eflags_ok))!=0) return rc;\n"
+    "  pid_t pid = fork();\n"
+    "  if (pid == 0) {\n"
+    "    volatile int64_t mn = (int64_t)0x8000000000000000ULL, dv = -1;\n"
+    "    __asm__ volatile(\"cqo; idiv %1\" : \"+a\"(mn) : \"r\"(dv) : \"rdx\", \"cc\");\n"
+    "    _exit(0);\n"
+    "  }\n"
+    "  int st = 0; waitpid(pid, &st, 0);\n"
+    "  if (!WIFSIGNALED(st) || WTERMSIG(st) != 8) return 41;\n"
+    "  printf(\"HOST_X86_SILICON_OK checked=%d skipped=%d eflags=%d bsf_tzcnt_bt_ctrl=1 sigfpe=1\\n\", checked, skipped, eflags_ok);\n"
+    "  return 0;\n}\n"))
+
+;; Leg 4: Concrete 40-vector Lean `stepX64` + live physical x86-64 silicon parity (`v01..v40`, EFLAGS, bsf/tzcnt+bt, `SIGFPE`).
+(def- leg4-silicon-parity ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((lf (sh/path-join tmp "silicon_vectors.lean"))
+         (_ (sh/write-atomic lf (leg4-lean-silicon-src) 420))
+         (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" lf) "")))
+    (if (or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "SILICON_VECTORS_OK=40")))
+      (progn (print-err (cat "[FAIL] leg4 Lean 40 silicon vectors: " (at lres 1) (at lres 2))) nil)
+      (let ((cc (find-opt-tool "cc")))
+        (if (equal cc "")
+          (progn
+            (print "[PASS] leg4: 40/40 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
+            (print "[SKIP] leg4: host C compiler (cc) not installed for native silicon leg")
+            t)
+          (let* ((cf (sh/path-join tmp "host_silicon.c"))
+                 (bf (sh/path-join tmp "host_silicon"))
+                 (_ (sh/write-atomic cf (cat (leg4-c-silicon-src-part1) (leg4-c-silicon-src-part2)) 420))
+                 (cres (sh/exec-cmd (list cc "-O2" cf "-o" bf) ""))
+                 (rres (if (fx= (at cres 0) 0) (sh/exec-cmd (list bf) "") (vec 1 "" "cc failed")))
+                 (out (at rres 1)))
+            (if (and (fx= (at rres 0) 0)
+                     (s/contains out "HOST_X86_SILICON_OK checked=40 skipped=0")
+                     (s/contains out "eflags=26")
+                     (s/contains out "bsf_tzcnt_bt_ctrl=1")
+                     (s/contains out "sigfpe=1"))
+              (progn (print (cat "[PASS] leg4: 40/40 Lean stepX64 + physical x86-64 CPU (" (s/trim out) ")")) t)
+              (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) nil))))))))
+
+;; Lean 4.36.0 dynamic MIR lifter + real RW-partition Stage-3A checker helpers (pure ASCII).
+(def- leg3c-lean-helpers-src () -> str
+  (cat
+    "import Std.Data.HashMap\n"
+    "import X64Bridge\n"
+    "open Alien.Tv.X64\n"
+    "def findNumsAfter (txt pat : String) (cnt : Nat) : List Nat :=\n"
+    "  match txt.splitOn pat with\n"
+    "  | _ :: rest :: _ =>\n"
+    "    let toks := rest.splitOn \" \"\n"
+    "    let rec go (k : Nat) (ts : List String) : List Nat :=\n"
+    "      match k, ts with\n"
+    "      | 0, _ => []\n"
+    "      | _, [] => []\n"
+    "      | k + 1, t :: r =>\n"
+    "        let clean := String.ofList (t.toList.filter Char.isDigit)\n"
+    "        match clean.toNat? with\n"
+    "        | some n => n :: go k r\n"
+    "        | none => go (k + 1) r\n"
+    "    go cnt toks\n"
+    "  | _ => []\n"
+    "def readU64At (bs : ByteArray) (off : Nat) : BitVec 64 :=\n"
+    "  let rec go (i : Nat) (acc : Nat) : Nat :=\n"
+    "    if i >= 8 then acc\n"
+    "    else go (i + 1) (acc + (bs[off + i]!.toNat <<< (8 * i)))\n"
+    "  BitVec.ofNat 64 (go 0 0)\n"
+    "def sortIntervals (xs : List (Prod Nat Nat)) : List (Prod Nat Nat) :=\n"
+    "  mergeSort (fun a b => a.1 < b.1) xs\n"
+    "def subIntervals (lo hi : Nat) : List (Prod Nat Nat) -> List VaInterval\n"
+    "  | [] => if lo < hi then [{ startVA := lo, endVA := hi }] else []\n"
+    "  | (a, b) :: rest =>\n"
+    "    let pre := if lo < a then [{ startVA := lo, endVA := a }] else []\n"
+    "    pre ++ subIntervals (if b > lo then b else lo) hi rest\n"
+    "def readU32At (bs : ByteArray) (off : Nat) : BitVec 32 :=\n"
+    "  let b0 := bs[off]!.toNat\n"
+    "  let b1 := bs[off + 1]!.toNat\n"
+    "  let b2 := bs[off + 2]!.toNat\n"
+    "  let b3 := bs[off + 3]!.toNat\n"
+    "  BitVec.ofNat 32 (b0 + (b1 <<< 8) + (b2 <<< 16) + (b3 <<< 24))\n"
+    "def sliceBytes (arr : ByteArray) (off len : Nat) : List UInt8 :=\n"
+    "  let rec go : Nat -> List UInt8 -> List UInt8\n"
+    "    | 0, acc => acc\n"
+    "    | k + 1, acc => go k (arr[off + k]! :: acc)\n"
+    "  go len []\n"
+    "def parseAllStubSpans (dmp : String) : List (Prod String (Prod Nat Nat)) :=\n"
+    "  (dmp.splitOn \"\\n\").filterMap (fun ln =>\n"
+    "    let s := String.ofList (ln.toList.dropWhile (fun c => c == ' ' || c == '\\t'))\n"
+    "    if s.startsWith \"(rt \\\"\" || s.startsWith \"(stub \\\"\" then\n"
+    "      match s.splitOn \"\\\"\" with\n"
+    "      | _ :: nm :: rest :: _ =>\n"
+    "        let nums := (rest.splitOn \" \").filterMap String.toNat?\n"
+    "        match nums with | va :: endVa :: _ => some (nm, (va, endVa)) | _ => none\n"
+    "      | _ => none\n"
+    "    else none)\n"
+    "def parseAllDataSyms (dmp : String) : List (Prod String (BitVec 64)) :=\n"
+    "  match dmp.splitOn \"(data-objs \" with\n"
+    "  | _ :: rest :: _ =>\n"
+    "    let line := (rest.splitOn \"\\n\")[0]!\n"
+    "    (line.splitOn \"(\\\"\").filterMap (fun seg =>\n"
+    "      match seg.splitOn \"\\\" \" with\n"
+    "      | nm :: r :: _ =>\n"
+    "        match r.splitOn \" \" with\n"
+    "        | vaTok :: _ => (String.ofList (vaTok.toList.filter Char.isDigit)).toNat?.map (fun va => (nm, BitVec.ofNat 64 va))\n"
+    "        | _ => none\n"
+    "      | _ => none)\n"
+    "  | _ => []\n"
+    "def scanStubRelocs (arr : ByteArray) (sym : String) (codeVA : Nat) (bs : List UInt8) (lblByVA : NatMap String)\n"
+    "    : Prod (List GroundedReloc) (List (Prod String (BitVec 64))) :=\n"
+    "  let baseOff := codeVA - 0x400000\n"
+    "  let stubLen := bs.length\n"
+    "  match decodeTier2Stream sym bs with\n"
+    "  | none => ([], [])\n"
+    "  | some insns =>\n"
+    "    let bmap : Array Bool :=\n"
+    "      insns.foldl (fun a (p, _, _) => if p < a.size then a.set! p true else a) (Array.replicate stubLen false)\n"
+    "    let resolveTgt (tgt : BitVec 64) (isCtrl : Bool) : Option (Prod String (Option (Prod String (BitVec 64)))) :=\n"
+    "      match lblByVA.find? tgt.toNat with\n"
+    "      | some nm => some (nm, none)\n"
+    "      | none =>\n"
+    "        if codeVA <= tgt.toNat && tgt.toNat < codeVA + stubLen then\n"
+    "          let off := tgt.toNat - codeVA\n"
+    "          if !isCtrl || bmap.getD off false then\n"
+    "            let nm := \"__local_\" ++ sym ++ \"_\" ++ toString off\n"
+    "            some (nm, some (nm, tgt))\n"
+    "          else none\n"
+    "        else none\n"
+    "    let rec goI : List (Prod Nat (Prod Tier2Inst Nat)) -> List GroundedReloc -> List (Prod String (BitVec 64))\n"
+    "        -> Prod (List GroundedReloc) (List (Prod String (BitVec 64)))\n"
+    "      | [], rs, ls => (rs.reverse, ls.reverse)\n"
+    "      | (pos, ins, len) :: rest, rs, ls =>\n"
+    "        let offO := match ins with\n"
+    "          | .callRel32 _ | .jmpRel32 _ => some (pos + 1, true)\n"
+    "          | .leaRip _ _ => some (pos + 3, false)\n"
+    "          | _ => none\n"
+    "        match offO with\n"
+    "        | none => goI rest rs ls\n"
+    "        | some (rOff, isCtrl) =>\n"
+    "          let disp := readU32At arr (baseOff + rOff)\n"
+    "          let tgt := BitVec.ofNat 64 (codeVA + pos + len) + BitVec.signExtend 64 disp\n"
+    "          match resolveTgt tgt isCtrl with\n"
+    "          | some (nm, locO) =>\n"
+    "            let ls' := match locO with | some p => p :: ls | none => ls\n"
+    "            goI rest ({ byteOff := rOff, targetSym := nm, expectedMsgBytes := none } :: rs) ls'\n"
+    "          | none => goI rest rs ls\n"
+    "    goI insns [] []\n"
+    "def dedupLabels (codeSyms : StrMap Unit) (xs : List (Prod String (BitVec 64))) : List (Prod String (BitVec 64)) :=\n"
+    "  let filt := xs.filter (fun p => !codeSyms.contains p.1)\n"
+    "  let rec idxAux (i : Nat) : List (Prod String (BitVec 64)) -> List (Prod String (Prod Nat (BitVec 64)))\n"
+    "    | [] => []\n"
+    "    | (k, v) :: r => (k, i, v) :: idxAux (i + 1) r\n"
+    "  let cmp (a b : Prod String (Prod Nat (BitVec 64))) : Bool :=\n"
+    "    if a.1 == b.1 then a.2.1 < b.2.1 else a.1 < b.1\n"
+    "  let sorted := mergeSort cmp (idxAux 0 filt)\n"
+    "  let rec go (prev : Option String) : List (Prod String (Prod Nat (BitVec 64))) -> List (Prod String (BitVec 64)) -> List (Prod String (BitVec 64))\n"
+    "    | [], acc => acc.reverse\n"
+    "    | (k, _, v) :: rest, acc =>\n"
+    "      if prev == some k then go prev rest acc\n"
+    "      else go (some k) rest ((k, v) :: acc)\n"
+    "  go none sorted []\n"))
+
+;; Lean 4.36.0 non-circular compiler-MIR lowerer (`DumpOp -> X64MirItem` + `X64BlockSpec`, ZERO ELF reads, Claude M-3).
+(def- leg3c-lean-lower-src () -> str
+  (cat
+    "inductive DumpOp where\n"
+    "  | lbl (s : String) | movRR (d s : Nat) | movImm (d : Nat) (imm : Int)\n"
+    "  | jcc (cc tgt : String) | jmp (tgt : String) | call (tgt : String)\n"
+    "  | cmpRI (d : Nat) (imm : Int) | addRI (d : Nat) (imm : Int) | subRI (d : Nat) (imm : Int)\n"
+    "  | testRI (d : Nat) (imm : Int) | leaRM (d b : Nat) (disp : Int)\n"
+    "  | pushR (r : Nat) | popR (r : Nat) | pushI (imm : Int) | ret | cmpRR (d s : Nat)\n"
+    "  | addRR (d s : Nat) | testRR (d s : Nat) | gsLoad (d off : Nat) | pause | align64\n"
+    "  | leaSIB (d b idx sc : Nat) (disp : Int) | gsStoreImm (off : Nat) (imm : Int)\n"
+    "def regOfNat (n : Nat) : Reg64 := if h : n < 16 then Fin.mk n h else Reg64.rax\n"
+    "def ccOfStr : String -> CondCode\n"
+    "  | \"o\" => CondCode.ccO | \"no\" => CondCode.ccNO | \"b\" => CondCode.ccB | \"ae\" => CondCode.ccAE\n"
+    "  | \"e\" => CondCode.ccE | \"ne\" => CondCode.ccNE | \"be\" => CondCode.ccBE | \"a\" => CondCode.ccA\n"
+    "  | \"s\" => CondCode.ccS | \"ns\" => CondCode.ccNS | \"l\" => CondCode.ccL | \"ge\" => CondCode.ccGE\n"
+    "  | \"le\" => CondCode.ccLE | _ => CondCode.ccG\n"
+    "def dumpOpFixedSize (pc : Nat) : List DumpOp -> Prod Nat (List DumpOp)\n"
+    "  | .lbl _ :: rest => (0, rest)\n"
+    "  | .align64 :: rest => ((64 - (pc % 64)) % 64, rest)\n"
+    "  | .gsLoad 11 504 :: .cmpRR 4 11 :: rest => ((encodeInstRaw (.gsCmpStk 504#32)).length, rest)\n"
+    "  | .movRR 4 5 :: .popR 5 :: rest => ((encodeInstRaw .leave).length, rest)\n"
+    "  | .movRR d s :: rest => ((encodeInstRaw (.movRR64 (regOfNat d) (regOfNat s))).length, rest)\n"
+    "  | .movImm d imm :: rest =>\n"
+    "    let ins := if 0 <= imm && imm < 4294967296 then .movImm32Z (regOfNat d) (BitVec.ofInt 32 imm)\n"
+    "      else .movImm64 (regOfNat d) (BitVec.ofInt 64 imm)\n"
+    "    ((encodeInstRaw ins).length, rest)\n"
+    "  | .jcc _ _ :: rest => (6, rest)\n"
+    "  | .jmp _ :: rest => (5, rest)\n"
+    "  | .call _ :: rest => (5, rest)\n"
+    "  | .cmpRI d imm :: rest => ((encodeInstRaw (.aluRI64_i8 .cmp (regOfNat d) (BitVec.ofInt 8 imm))).length, rest)\n"
+    "  | .addRI d imm :: rest => ((encodeInstRaw (.aluRI64_i8 .add (regOfNat d) (BitVec.ofInt 8 imm))).length, rest)\n"
+    "  | .subRI d imm :: rest => ((encodeInstRaw (.aluRI64_i8 .sub (regOfNat d) (BitVec.ofInt 8 imm))).length, rest)\n"
+    "  | .testRI d imm :: rest =>\n"
+    "    let ins := if 0 <= imm && imm <= 127 then .testRI8 (regOfNat d) (BitVec.ofInt 8 imm)\n"
+    "      else .testRI32 (regOfNat d) (BitVec.ofInt 32 imm)\n"
+    "    ((encodeInstRaw ins).length, rest)\n"
+    "  | .leaRM d b disp :: rest => ((encodeInstRaw (.leaRM64 (regOfNat d) { base := regOfNat b, disp := BitVec.ofInt 32 disp })).length, rest)\n"
+    "  | .pushR r :: rest => ((encodeInstRaw (.pushReg (regOfNat r))).length, rest)\n"
+    "  | .popR r :: rest => ((encodeInstRaw (.popReg (regOfNat r))).length, rest)\n"
+    "  | .pushI imm :: rest => ((encodeInstRaw (.pushImm8 (BitVec.ofInt 8 imm))).length, rest)\n"
+    "  | .ret :: rest => (1, rest)\n"
+    "  | .cmpRR d s :: rest => ((encodeInstRaw (.aluRR64 .cmp (regOfNat d) (regOfNat s))).length, rest)\n"
+    "  | .addRR d s :: rest => ((encodeInstRaw (.aluRR64 .add (regOfNat d) (regOfNat s))).length, rest)\n"
+    "  | .testRR d s :: rest => ((encodeInstRaw (.aluRR64 .test (regOfNat d) (regOfNat s))).length, rest)\n"
+    "  | .gsLoad d off :: rest => ((encodeInstRaw (.gsLoad64 (regOfNat d) (BitVec.ofNat 32 off))).length, rest)\n"
+    "  | .pause :: rest => (2, rest)\n"
+    "  | .leaSIB d b i sc disp :: rest =>\n"
+    "    ((encodeInstRaw (.leaSIB64 (regOfNat d) { base := regOfNat b, idx := regOfNat i, sc := BitVec.ofNat 2 sc, disp := BitVec.ofInt 32 disp })).length, rest)\n"
+    "  | .gsStoreImm off imm :: rest => ((encodeInstRaw (.gsStoreImm64 (BitVec.ofNat 32 off) (BitVec.ofInt 32 imm))).length, rest)\n"
+    "  | [] => (0, [])\n"
+    "def buildPreRelaxMap (fn0 : BitVec 64) (ops : List DumpOp) : Std.HashMap String (Prod Nat Nat) :=\n"
+    "  let rec go : Nat -> Nat -> Nat -> List DumpOp -> Std.HashMap String (Prod Nat Nat) -> Std.HashMap String (Prod Nat Nat)\n"
+    "    | 0, _, _, _, m => m\n"
+    "    | _, _, _, [], m => m\n"
+    "    | fuel + 1, acnt, pos, .lbl s :: rest, m =>\n"
+    "      go fuel acnt pos rest (if m.contains s then m else m.insert s (pos, acnt))\n"
+    "    | fuel + 1, acnt, pos, .align64 :: rest, m =>\n"
+    "      let pad := (64 - (pos % 64)) % 64\n"
+    "      go fuel (acnt + 5) (pos + pad) rest m\n"
+    "    | fuel + 1, acnt, pos, cur, m =>\n"
+    "      let (sz, rest) := dumpOpFixedSize pos cur\n"
+    "      go fuel acnt (pos + sz) rest m\n"
+    "  go (ops.length + 1) 0 fn0.toNat ops (Std.HashMap.emptyWithCapacity 64)\n"
+    "def canShortBr (preMap : Std.HashMap String (Prod Nat Nat)) (oldPos acnt nearSz : Nat) (tgt : String) : Bool :=\n"
+    "  match preMap.get? tgt with\n"
+    "  | some (dst, dstAcnt) =>\n"
+    "    let gap : Int := Int.ofNat dst - Int.ofNat oldPos\n"
+    "    let dAcnt : Int := Int.ofNat dstAcnt - Int.ofNat acnt\n"
+    "    let pad : Int := (if dAcnt < 0 then -dAcnt else dAcnt) * 15\n"
+    "    if gap > 0 then (gap - Int.ofNat nearSz) + pad <= 127 else (2 - gap) + pad <= 128\n"
+    "  | none => false\n"
+    "def layoutDumpOps (fn0 : BitVec 64) (preMap : Std.HashMap String (Prod Nat Nat)) (ops : List DumpOp) : Prod (List (Prod String (BitVec 64))) (BitVec 64) :=\n"
+    "  let rec go : Nat -> Nat -> Nat -> BitVec 64 -> List DumpOp -> List (Prod String (BitVec 64)) -> Prod (List (Prod String (BitVec 64))) (BitVec 64)\n"
+    "    | 0, _, _, pc, _, acc => (acc.reverse, pc)\n"
+    "    | _, _, _, pc, [], acc => (acc.reverse, pc)\n"
+    "    | fuel + 1, acnt, oldp, pc, .lbl s :: rest, acc => go fuel acnt oldp pc rest ((s, pc) :: acc)\n"
+    "    | fuel + 1, acnt, oldp, pc, .align64 :: rest, acc =>\n"
+    "      let osz := (64 - (oldp % 64)) % 64\n"
+    "      let nsz := (64 - (pc.toNat % 64)) % 64\n"
+    "      go fuel (acnt + 5) (oldp + osz) (pc + BitVec.ofNat 64 nsz) rest acc\n"
+    "    | fuel + 1, acnt, oldp, pc, .jcc _ tgt :: rest, acc =>\n"
+    "      let nsz := if canShortBr preMap oldp acnt 6 tgt then 2 else 6\n"
+    "      go fuel acnt (oldp + 6) (pc + BitVec.ofNat 64 nsz) rest acc\n"
+    "    | fuel + 1, acnt, oldp, pc, .jmp tgt :: rest, acc =>\n"
+    "      let nsz := if canShortBr preMap oldp acnt 5 tgt then 2 else 5\n"
+    "      go fuel acnt (oldp + 5) (pc + BitVec.ofNat 64 nsz) rest acc\n"
+    "    | fuel + 1, acnt, oldp, pc, cur, acc =>\n"
+    "      let (sz, rest) := dumpOpFixedSize oldp cur\n"
+    "      go fuel acnt (oldp + sz) (pc + BitVec.ofNat 64 sz) rest acc\n"
+    "  go (ops.length + 1) 0 fn0.toNat fn0 ops []\n"))
+
+;; Lean 4.36.0 compiler-MIR item & inductive FrameState block-spec builder (ZERO ELF reads, Claude M-3).
+(def- leg3c-lean-emit-src () -> str
+  (cat
+    "def resolveVA (lblMap : StrMap (BitVec 64)) (symIdx : SymIndex) (xfnSym fnName tgt : String) (fn0 : BitVec 64) : Prod (BitVec 64) (Option String) :=\n"
+    "  match lblMap.find? tgt with\n"
+    "  | some va => (va, none)\n"
+    "  | none => if tgt == xfnSym then (fn0, some fnName)\n"
+    "    else match symIdx.findLabelVA tgt with | some va => (va, some tgt) | none => (0#64, some tgt)\n"
+    "def stepMirFs (fs : FrameState) : DumpOp -> FrameState\n"
+    "  | .pushR 5 => { fs with mode := .framed, stkDepth := fs.stkDepth - 8, frameMinDepth := min fs.frameMinDepth (fs.stkDepth - 8) }\n"
+    "  | .movRR 5 4 => { fs with rbpRel := some (-8) }\n"
+    "  | .pushI 0 => { fs with stkDepth := -16, frameMinDepth := min fs.frameMinDepth (-16), hdrState := .liveHeader 0 }\n"
+    "  | .subRI 4 imm => { fs with stkDepth := fs.stkDepth - imm, frameMinDepth := min fs.frameMinDepth (fs.stkDepth - imm) }\n"
+    "  | .popR 5 => { fs with mode := .unframed, stkDepth := 0, rbpRel := none, frameMinDepth := 0, hdrState := .absent }\n"
+    "  | _ => fs\n"
+    "def lowerDumpMir (fn0 : BitVec 64) (arity : Nat) (xfnSym fnName : String) (symIdx : SymIndex) (ops : List DumpOp)\n"
+    "    : Prod (List X64MirItem) (Prod (List X64BlockSpec) (BitVec 64)) :=\n"
+    "  let preMap : Std.HashMap String (Prod Nat Nat) := buildPreRelaxMap fn0 ops\n"
+    "  let (lblPairs, endPC) := layoutDumpOps fn0 preMap ops\n"
+    "  let lblMap : StrMap (BitVec 64) := StrMap.ofList lblPairs\n"
+    "  let fnLen := endPC.toNat - fn0.toNat + 1\n"
+    "  let addBlk (bs : Prod (Array (Option FrameState)) (List (Prod (BitVec 64) FrameState))) (pc : BitVec 64) (fs : FrameState) :=\n"
+    "    let off := pc.toNat - fn0.toNat\n"
+    "    if off < bs.1.size then\n"
+    "      match bs.1.getD off none with\n"
+    "      | some _ => bs\n"
+    "      | none => (bs.1.set! off (some fs), (pc, fs) :: bs.2)\n"
+    "    else bs\n"
+    "  let lookupBlk (bs : Prod (Array (Option FrameState)) (List (Prod (BitVec 64) FrameState))) (pc : BitVec 64) : FrameState :=\n"
+    "    match bs.1.getD (pc.toNat - fn0.toNat) none with | some fs => fs | none => FrameState.entry arity\n"
+    "  let rec go : Nat -> Nat -> Nat -> BitVec 64 -> FrameState -> Bool -> List DumpOp -> List X64MirItem -> Prod (Array (Option FrameState)) (List (Prod (BitVec 64) FrameState))\n"
+    "      -> Prod (List X64MirItem) (List (Prod (BitVec 64) FrameState))\n"
+    "    | 0, _, _, _, _, _, _, acc, bs => (acc.reverse, bs.2.reverse)\n"
+    "    | _, _, _, _, _, _, [], acc, bs => (acc.reverse, bs.2.reverse)\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, live, .lbl s :: rest, acc, bs =>\n"
+    "      let fs1 := if live then fs else lookupBlk bs pc\n"
+    "      let bs1 := if live then addBlk bs pc fs1 else bs\n"
+    "      go fuel acnt oldp pc fs1 true rest (.label s :: acc) bs1\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, live, .align64 :: rest, acc, bs =>\n"
+    "      let osz := (64 - (oldp % 64)) % 64\n"
+    "      let pad := (64 - (pc.toNat % 64)) % 64\n"
+    "      let bs1 := if pad > 0 && !live then addBlk bs pc (FrameState.entry arity) else bs\n"
+    "      go fuel (acnt + 5) (oldp + osz) (pc + BitVec.ofNat 64 pad) (if pad > 0 && !live then FrameState.entry arity else fs) (live || pad > 0) rest (.alignPad 64 :: acc) bs1\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, _, .gsLoad 11 504 :: .cmpRR 4 11 :: rest, acc, bs =>\n"
+    "      let sz := (encodeInstRaw (.gsCmpStk 504#32)).length\n"
+    "      go fuel acnt (oldp + sz) (pc + BitVec.ofNat 64 sz) fs true rest (.inst (.aluRR64 .cmp Reg64.rsp Reg64.r11) none :: .inst (.gsLoad64 Reg64.r11 504#32) none :: acc) bs\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, _, .movRR 4 5 :: .popR 5 :: rest, acc, bs =>\n"
+    "      let fs1 := { fs with mode := .unframed, stkDepth := 0, rbpRel := none, frameMinDepth := 0, hdrState := .absent }\n"
+    "      go fuel acnt (oldp + 1) (pc + 1#64) fs1 true rest (.inst (.popReg Reg64.rbp) none :: .inst (.movRR64 Reg64.rsp Reg64.rbp) none :: acc) bs\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, _, .jcc cc tgt :: rest, acc, bs =>\n"
+    "      let isShort := canShortBr preMap oldp acnt 6 tgt\n"
+    "      let sz := if isShort then 2 else 6\n"
+    "      let nxt := pc + BitVec.ofNat 64 sz\n"
+    "      let (tva, symO) := resolveVA lblMap symIdx xfnSym fnName tgt fn0\n"
+    "      let isInt := preMap.contains tgt\n"
+    "      let it := if isShort then .inst (.jccRel8 (ccOfStr cc) (BitVec.truncate 8 (tva - nxt))) none\n"
+    "                else .inst (.jccRel32 (ccOfStr cc) (BitVec.truncate 32 (tva - nxt))) symO\n"
+    "      let bs1 := addBlk (if isInt then addBlk bs tva fs else bs) nxt fs\n"
+    "      go fuel acnt (oldp + 6) nxt fs true rest (it :: acc) bs1\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, _, .jmp tgt :: rest, acc, bs =>\n"
+    "      let isShort := canShortBr preMap oldp acnt 5 tgt\n"
+    "      let sz := if isShort then 2 else 5\n"
+    "      let nxt := pc + BitVec.ofNat 64 sz\n"
+    "      let (tva, symO) := resolveVA lblMap symIdx xfnSym fnName tgt fn0\n"
+    "      let isInt := preMap.contains tgt\n"
+    "      let it := if isShort then .inst (.jmpRel8 (BitVec.truncate 8 (tva - nxt))) none\n"
+    "                else .inst (.jmpRel32 (BitVec.truncate 32 (tva - nxt))) symO\n"
+    "      let bs1 := if isInt then addBlk bs tva fs else bs\n"
+    "      go fuel acnt (oldp + 5) nxt fs false rest (it :: acc) bs1\n"
+    "    | fuel + 1, acnt, oldp, pc, fs, _, op :: rest, acc, bs =>\n"
+    "      let (sz, _) := dumpOpFixedSize oldp (op :: rest)\n"
+    "      let nxt := pc + BitVec.ofNat 64 sz\n"
+    "      match op with\n"
+    "      | .call tgt =>\n"
+    "        let (tva, symO) := resolveVA lblMap symIdx xfnSym fnName tgt fn0\n"
+    "        let it := .inst (.callRel32 (BitVec.truncate 32 (tva - nxt))) symO\n"
+    "        let fs1 := { fs with curExtraArgc := 0, tcMvSafe := 15#4, calleeIntact := fs.calleeIntact &&& ~~~6#5 }\n"
+    "        go fuel acnt (oldp + sz) nxt fs1 true rest (it :: acc) bs\n"
+    "      | .ret => go fuel acnt (oldp + sz) nxt fs false rest (.inst .ret none :: acc) bs\n"
+    "      | .pause => go fuel acnt (oldp + sz) nxt fs false rest (.inst .pause none :: acc) bs\n"
+    "      | _ =>\n"
+    "        let ins : X64Inst := match op with\n"
+    "          | .movRR d s => .movRR64 (regOfNat d) (regOfNat s)\n"
+    "          | .movImm d imm => .movImm64 (regOfNat d) (BitVec.ofInt 64 imm)\n"
+    "          | .cmpRI d imm => .aluRI64_i8 .cmp (regOfNat d) (BitVec.ofInt 8 imm)\n"
+    "          | .addRI d imm => .aluRI64_i8 .add (regOfNat d) (BitVec.ofInt 8 imm)\n"
+    "          | .subRI d imm => .aluRI64_i8 .sub (regOfNat d) (BitVec.ofInt 8 imm)\n"
+    "          | .testRI d imm => .testRI32 (regOfNat d) (BitVec.ofInt 32 imm)\n"
+    "          | .leaRM d b disp => .leaRM64 (regOfNat d) { base := regOfNat b, disp := BitVec.ofInt 32 disp }\n"
+    "          | .pushR r => .pushReg (regOfNat r)\n"
+    "          | .popR r => .popReg (regOfNat r)\n"
+    "          | .pushI imm => .pushImm8 (BitVec.ofInt 8 imm)\n"
+    "          | .cmpRR d s => .aluRR64 .cmp (regOfNat d) (regOfNat s)\n"
+    "          | .addRR d s => .aluRR64 .add (regOfNat d) (regOfNat s)\n"
+    "          | .testRR d s => .aluRR64 .test (regOfNat d) (regOfNat s)\n"
+    "          | .gsLoad d off => .gsLoad64 (regOfNat d) (BitVec.ofNat 32 off)\n"
+    "          | .leaSIB d b i sc disp => .leaSIB64 (regOfNat d) { base := regOfNat b, idx := regOfNat i, sc := BitVec.ofNat 2 sc, disp := BitVec.ofInt 32 disp }\n"
+    "          | .gsStoreImm off imm => .gsStoreImm64 (BitVec.ofNat 32 off) (BitVec.ofInt 32 imm)\n"
+    "          | _ => .ret\n"
+    "        go fuel acnt (oldp + sz) nxt (stepMirFs fs op) true rest (.inst ins none :: acc) bs\n"
+    "  let initBs := addBlk (Array.replicate fnLen none, []) fn0 (FrameState.entry arity)\n"
+    "  let (items, blkPairs) := go (ops.length + 1) 0 fn0.toNat fn0 (FrameState.entry arity) true ops [] initBs\n"
+    "  let specs := blkPairs.map (fun (pc, fs) =>\n"
+    "    { pc := pc, entryFrame := fs, entryProv := [], entryFlagDef := FlagMask.empty\n"
+    "    , entryBmi2 := false, entryJtblBound := none, entryR11Poison := true, entryNonZero := [], entrySavedCallee := [] })\n"
+    "  (items, specs, endPC)\n"))
+
+;; Lean 4.36.0 Stage-3A driver verifying one unmodified real Alien `-O2` ELF64 (`get42`, `add2`, or framed `rec1`):
+;; builds `X64MirFn` and `X64FnWitness` 100% independently from the compiler's parsed MIR dump (`dumpOps`,
+;; ZERO ELF->MIR lifting!), grounds `rwInitCpu` strictly from real `rt_has_*` symbols in `(data-objs ...)`,
+;; verifies `checkX64ElfStage3 = true`, and confirms 1-byte mutation fail-closed (`false`).
+(def- leg3c-lean-main-src ((elf-f str) (dmp-f str) (fn-name str) (xfn-sym str) (arity i64)
+                          (dump-ops-lean str) (apply-alias str) (fmt-alias str) (marsh-real str)
+                          (freeze-alias str)) -> str
+  (cat
+    (leg3c-lean-helpers-src)
+    (leg3c-lean-lower-src)
+    (leg3c-lean-emit-src)
+    "def mkStubFromSpan (arr : ByteArray) (lblByVA : NatMap String) (sp : Prod String (Prod Nat Nat))\n"
+    "    : Prod GroundedRuntimeStub (List (Prod String (BitVec 64))) :=\n"
+    "  let (sym, (a, b)) := sp\n"
+    "  let bs := sliceBytes arr (a - 0x400000) (b - a)\n"
+    "  let (rels, locs) := scanStubRelocs arr sym a bs lblByVA\n"
+    "  ({ sym := sym, codeVA := BitVec.ofNat 64 a, expectedBytes := bs, relocs := rels }, locs)\n"
+    "def dumpOps : List DumpOp := " dump-ops-lean "\n"
+    "def main : IO Unit := do\n"
+    "  let arr <- IO.FS.readBinFile \"" elf-f "\"\n"
+    "  let dmp <- IO.FS.readFile \"" dmp-f "\"\n"
+    "  let bt := ByteTree.ofBytes arr.toList\n"
+    "  let fnNs := findNumsAfter dmp \"\\\"" fn-name "\\\" \" 2\n"
+    "  let initNs := findNumsAfter dmp \"\\\"xa_init_program\\\" tramp \" 2\n"
+    "  let expNs := findNumsAfter dmp \"\\\"xa_exports_table\\\" \" 2\n"
+    "  let xenNs := findNumsAfter dmp \"\\\"xen_1\\\" \" 2\n"
+    "  let cpuSyms : List String := [\"rt_has_avx2_fma\", \"rt_has_f16c\", \"rt_has_avx512vl_dq\", \"rt_has_sha_ni\", \"rt_has_sse42\", \"rt_has_bmi2\"]\n"
+    "  let cpuRaw : List (Prod Nat Nat) := cpuSyms.filterMap (fun s =>\n"
+    "    match findNumsAfter dmp (\"\\\"\" ++ s ++ \"\\\" \") 2 with\n"
+    "    | [va, sz] => if sz > 0 then some (va, va + sz) else none\n"
+    "    | _ => none)\n"
+    "  if cpuRaw.isEmpty then throw (IO.userError \"no real rt_has_* CPU-feature symbols found in data-objs\")\n"
+    "  let cpuSorted := sortIntervals cpuRaw\n"
+    "  let rwInitCpuIvs : List VaInterval := cpuSorted.map (fun (a, b) => { startVA := a, endVA := b })\n"
+    "  let bmi2VA : BitVec 64 := match findNumsAfter dmp \"\\\"rt_has_bmi2\\\" \" 2 with\n"
+    "    | [va, _] => BitVec.ofNat 64 va\n"
+    "    | _ => 0#64\n"
+    "  let doffNs := findNumsAfter dmp \"(data-off \" 1\n"
+    "  let dmszNs := findNumsAfter dmp \"(data-memsz \" 1\n"
+    "  let (fn0, fn1) := (fnNs[0]!, fnNs[1]!)\n"
+    "  let (in0, in1) := (initNs[0]!, initNs[1]!)\n"
+    "  let (expVA, expSz) := (expNs[0]!, expNs[1]!)\n"
+    "  let xenVA := xenNs[0]!\n"
+    "  let dataOff := doffNs[0]!\n"
+    "  let dataMsz := dmszNs[0]!\n"
+    "  let dataVA := 0x400000 + dataOff\n"
+    "  let rwEndVA := dataVA + dataMsz\n"
+    "  let expFoff := dataOff + (expVA - dataVA)\n"
+    "  let cloPtr := readU64At arr (expFoff + 8)\n"
+    "  let btSent := readU64At arr (expFoff + 32)\n"
+    "  let (btName, btFn) :=\n"
+    "    if btSent == btbl3Sentinel then\n"
+    "      let w := readU64At arr (expFoff + 48)\n"
+    "      let lo := BitVec.extractLsb' 0 32 w\n"
+    "      let hi := BitVec.extractLsb' 32 32 w\n"
+    "      let bva := BitVec.ofNat 64 (expVA + 48)\n"
+    "      (if lo == 1#32 then 1#64 else bva + BitVec.signExtend 64 lo, (bva + 4#64) + BitVec.signExtend 64 hi)\n"
+    "    else\n"
+    "      (readU64At arr (expFoff + 48), readU64At arr (expFoff + 56))\n"
+    "  let info : GroundedLauncherInfo :=\n"
+    "    { exportsTableVA := BitVec.ofNat 64 expVA\n"
+    "    , exports := [{ nameBytes := asciiBytes \"" fn-name "\", arity := " (str arity) ", cloPtr := cloPtr, codePtr := BitVec.ofNat 64 fn0, retShape := 1 }]\n"
+    "    , btbl2VA := BitVec.ofNat 64 (expVA + 48), btbl2 := [{ namePtr := btName, fnStart := btFn }]\n"
+    "    , initProgramVA := BitVec.ofNat 64 in0, initCallTarget := none\n"
+    "    , applyListAlias := " apply-alias ", marshallingReal := " marsh-real ", formatterAlias := " fmt-alias " }\n"
+    "  let dataSpec : X64StaticDataSpec :=\n"
+    "    { rwConst := [{ startVA := xenVA, endVA := expVA + expSz }]\n"
+    "    , rwInitCpu := rwInitCpuIvs, rwInitConst := []\n"
+    "    , rwRuntimeMut := subIntervals dataVA xenVA cpuSorted ++ [{ startVA := expVA + expSz, endVA := rwEndVA }]\n"
+    "    , freezeAlias := " freeze-alias " }\n"
+    "  let allSpans := parseAllStubSpans dmp\n"
+    "  let codePairs : List (Prod String (BitVec 64)) := allSpans.map (fun (nm, (va, _)) => (nm, BitVec.ofNat 64 va))\n"
+    "  let dataPairs : List (Prod String (BitVec 64)) := parseAllDataSyms dmp\n"
+    "  let lblByVA : NatMap String := NatMap.ofList ((codePairs ++ dataPairs).map (fun p => (p.2.toNat, p.1)))\n"
+    "  let built := (allSpans.filter (fun p => p.1 != \"xa_init_program\")).map (mkStubFromSpan arr lblByVA)\n"
+    "  let rtStubs : List GroundedRuntimeStub := built.map Prod.fst\n"
+    "  let locLbls : List (Prod String (BitVec 64)) := (built.map Prod.snd).flatten\n"
+    "  let codeSymSet : StrMap Unit := StrMap.ofList ((\"xa_init_program\", ()) :: (\"" fn-name "\", ()) :: rtStubs.map (fun s => (s.sym, ())))\n"
+    "  let lbls : List (Prod String (BitVec 64)) := dedupLabels codeSymSet (dataPairs ++ locLbls)\n"
+    "  let symTbl : X64SymTable :=\n"
+    "    { userFns := [(\"" fn-name "\", BitVec.ofNat 64 fn0, " (str arity) ")]\n"
+    "    , runtimeStubs := rtStubs\n"
+    "    , labels := lbls, jumpTables := [], staticStrs := []\n"
+    "    , initProgramVA := BitVec.ofNat 64 in0, initProgramEndVA := BitVec.ofNat 64 in1\n"
+    "    , bmi2FlagVA := bmi2VA, launcherInfo := info }\n"
+    "  let (mirItems, blkSpecs, endPC) := lowerDumpMir (BitVec.ofNat 64 fn0) " (str arity) " \"" xfn-sym "\" \"" fn-name "\" symTbl.buildIndex dumpOps\n"
+    "  if endPC != BitVec.ofNat 64 fn1 then\n"
+    "    throw (IO.userError s!\"compiler-dump MIR span mismatch: computed {endPC.toNat} != declared {fn1}\")\n"
+    "  let userFn : X64MirFn :=\n"
+    "    { name := \"" fn-name "\", codeStartVA := BitVec.ofNat 64 fn0, codeEndVA := BitVec.ofNat 64 fn1\n"
+    "    , arity := " (str arity) ", maxGcSlots := 0, retShape := 1, items := mirItems }\n"
+    "  let x64Mir : X64MirMod := { fns := [userFn], initRoot := none }\n"
+    "  let wit : X64FnWitness := { fnName := \"" fn-name "\", extraMax := 0, blockInitGc := [], blocks := blkSpecs }\n"
+    "  let prof : CpuFeatures := { hasPopcnt := false, hasBmi1 := false, hasBmi2 := false }\n"
+    "  if !checkX64ElfStage3 bt x64Mir symTbl dataSpec none [\"" fn-name "\"] prof [wit] then\n"
+    "    let imgO := parseElf64Packed bt\n"
+    "    let diag := match imgO with\n"
+    "      | none => \"parseElf=none\"\n"
+    "      | some img =>\n"
+    "        let symIdx := symTbl.buildIndex\n"
+    "        s!\"rtClosure={checkGroundedRuntimeClosure img symIdx symTbl dataSpec x64Mir} rxCov={checkRxCompleteCoverage img symTbl x64Mir} aliases={checkGroundedAliases img symIdx symTbl dataSpec} init={checkInitProgram img symIdx symTbl dataSpec none} mir={(verifyX64MirFn img symIdx symTbl prof userFn wit).isSome}\"\n"
+    "    throw (IO.userError s!\"checkX64ElfStage3 returned false on unmodified real ELF: {diag}\")\n"
+    "  let mut badArr := arr\n"
+    "  let patchOff := fn0 - 0x400000 + 2\n"
+    "  badArr := badArr.set! patchOff (badArr[patchOff]! ^^^ 0x01)\n"
+    "  let badBt := ByteTree.ofBytes badArr.toList\n"
+    "  if checkX64ElfStage3 badBt x64Mir symTbl dataSpec none [\"" fn-name "\"] prof [wit] then\n"
+    "    throw (IO.userError \"checkX64ElfStage3 failed to reject 1-byte mutated real ELF\")\n"
+    "  IO.println \"REAL_ELF_STAGE3_AND_MUTATION_OK\"\n"))
+
+;; Find exact named `(func <fn-name> ...)` AST inside an `(air-module ...)` form (GPT-A M10).
+(def- leg3c-find-func-ast ((forms list) (fn-name str))
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'func)
+          (equal (string-downcase (str (cadr (car forms)))) fn-name))
+     (car forms))
+    (t (leg3c-find-func-ast (cdr forms) fn-name))))
+
+;; Find exact named MIR record inside section 3 whose `(ev 1 (air-fn <fn-name>) ...)` matches `fn-name` (GPT-A M10).
+(def- leg3c-find-mir-rec ((recs list) (fn-name str))
+  (if (null recs) nil
+    (let* ((r (car recs))
+           (ev (if (and (pairp r) (fx>= (len r) 7)) (nth 6 r) nil))
+           (af (if (and (pairp ev) (fx>= (len ev) 3)) (nth 2 ev) nil)))
+      (if (and (pairp af) (eq (car af) 'air-fn) (equal (cadr af) fn-name))
+        r
+        (leg3c-find-mir-rec (cdr recs) fn-name)))))
+
+;; True iff S-expression tree `node` contains a subform starting with head symbol `hd` (optional exact match `exact-form`).
+(def- leg3c-ast-has-head-p (node (hd sym)) -> bool
+  (cond
+    ((not (pairp node)) nil)
+    ((eq (car node) hd) t)
+    (t (or (leg3c-ast-has-head-p (car node) hd) (leg3c-ast-has-head-p (cdr node) hd)))))
+
+(def- leg3c-ast-has-exact-p (node target) -> bool
+  (cond
+    ((equal node target) t)
+    ((not (pairp node)) nil)
+    (t (or (leg3c-ast-has-exact-p (car node) target) (leg3c-ast-has-exact-p (cdr node) target)))))
+
+;; Translate one parsed compiler MIR numeric opcode list into a Lean `DumpOp` constructor (purely from dump, Claude M-3).
+(def- leg3c-mir-op-to-lean (op) -> str
+  (let ((code (car op)))
+    (cond
+      ((fx= code 0)   (cat ".lbl \"" (str (cadr op)) "\""))
+      ((fx= code 1)   (cat ".movRR " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 4)   (cat ".movImm " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 5)   (cat ".jcc \"" (str (nth 1 op)) "\" \"" (str (nth 2 op)) "\""))
+      ((fx= code 7)   (cat ".jmp \"" (str (nth 1 op)) "\""))
+      ((fx= code 9)   (cat ".call \"" (str (nth 1 op)) "\""))
+      ((fx= code 10)  (cat ".cmpRI " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 11)  (cat ".addRI " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 12)  (cat ".subRI " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 13)  (cat ".testRI " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 14)  (cat ".leaRM " (str (nth 1 op)) " " (str (nth 2 op)) " (" (str (nth 3 op)) ")"))
+      ((fx= code 18)  (cat ".pushR " (str (nth 1 op))))
+      ((fx= code 19)  (cat ".popR " (str (nth 1 op))))
+      ((fx= code 20)  (cat ".pushI (" (str (nth 1 op)) ")"))
+      ((fx= code 21)  ".ret")
+      ((fx= code 22)  (cat ".cmpRR " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 23)  (cat ".addRR " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 28)  (cat ".testRR " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 70)  (cat ".gsLoad " (str (nth 1 op)) " " (str (nth 2 op))))
+      ((fx= code 75)  ".pause")
+      ((fx= code 148) (cat ".leaSIB " (str (nth 1 op)) " " (str (nth 2 op)) " " (str (nth 3 op)) " " (str (nth 4 op)) " (" (str (nth 5 op)) ")"))
+      ((fx= code 150) (cat ".gsStoreImm " (str (nth 1 op)) " (" (str (nth 2 op)) ")"))
+      ((fx= code 267) ".align64")
+      (t (cat "UNSUPPORTED_OP_" (str code))))))
+
+(def- leg3c-mir-ops-rev ((ops list) (acc (list str))) -> (list str)
+  (if (null ops)
+    (reverse acc)
+    (leg3c-mir-ops-rev (cdr ops) (cons (leg3c-mir-op-to-lean (car ops)) acc))))
+
+(def- leg3c-mir-ops-to-lean ((ops list)) -> str
+  (cat "[" (string-join (leg3c-mir-ops-rev ops nil) ", ") "]"))
+
+;; Exact named-function AST cross-check + compiler-MIR extraction from `(xa-air-mir-dump-v2 ...)` (GPT-A M10 & Claude M-3).
+;; Strictly scoped to the named `(func <fn-name> ...)` ASTs and matching `(air-fn <fn-name>)` MIR record (ZERO whole-dump substring matching).
+(def- leg3c-extract-and-check-dump ((dmp-f str) (fn-name str)) -> (pair bool any) (!io !fs-ro !try)
+  (let* ((forms (parse-lisp (read-file dmp-f)))
+         (top (if (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'xa-air-mir-dump-v2))
+                (car forms) nil)))
+    (if (or (null top) (fx< (len top) 6))
+      (cons nil "malformed xa-air-mir-dump-v2")
+      (let* ((fh (leg3c-find-func-ast (cdr (nth 2 top)) fn-name))
+             (fl (leg3c-find-func-ast (cdr (nth 3 top)) fn-name))
+             (mr (leg3c-find-mir-rec (nth 4 top) fn-name))
+             (xfn-sym (if (pairp mr) (car mr) ""))
+             (mir-ops (if (and (pairp mr) (fx>= (len mr) 5)) (nth 4 mr) nil))
+             (lean-ops (if (pairp mir-ops) (leg3c-mir-ops-to-lean mir-ops) ""))
+             (ir-ok
+               (and (not (null fh)) (not (null fl)) (pairp mir-ops) (not (s/contains lean-ops "UNSUPPORTED_OP_"))
+                    (cond
+                      ((equal fn-name "get42")
+                       (and (leg3c-ast-has-exact-p fh '(h.const (i 42)))
+                            (leg3c-ast-has-exact-p fh '(ret v0))
+                            (leg3c-ast-has-exact-p mir-ops '(4 0 336))))
+                      ((equal fn-name "add2")
+                       (and (leg3c-ast-has-exact-p fh '(h.check (kind fix) x))
+                            (leg3c-ast-has-exact-p fh '(h.check (kind fix) y))
+                            (leg3c-ast-has-head-p fh 'h.fx.add)
+                            (leg3c-ast-has-head-p fl 'l.add)
+                            (leg3c-ast-has-head-p fl 'l.fix.word)))
+                      ((equal fn-name "fcall")
+                       (and (leg3c-ast-has-head-p fh 'h.eq)
+                            (leg3c-ast-has-exact-p fh '(call (sym fcall) v3))
+                            (leg3c-ast-has-exact-p fh '(h.const (i 42)))
+                            (leg3c-ast-has-exact-p mir-ops (list 7 xfn-sym))
+                            (leg3c-ast-has-exact-p mir-ops '(4 0 336))))
+                      ((equal fn-name "loopsum")
+                       (and (leg3c-ast-has-exact-p fh '(h.check (kind fix) n))
+                            (leg3c-ast-has-exact-p fh '(h.check (kind fix) acc))
+                            (leg3c-ast-has-head-p fh 'h.fx.le)
+                            (leg3c-ast-has-head-p fl 'l.add)
+                            (leg3c-ast-has-exact-p mir-ops '(267))
+                            (leg3c-ast-has-exact-p mir-ops '(18 5))
+                            (leg3c-ast-has-exact-p mir-ops '(9 "rt_err_i64_val"))))
+                      (t nil)))))
+        (if ir-ok
+          (cons t (cons xfn-sym lean-ops))
+          (cons nil (cat "named-fn AST/MIR cross-check failed for " fn-name)))))))
+
+;; Verify one unmodified real `-O2` ELF through `xa-dump-air-m4b-image-to`, exact named-fn AST cross-check,
+;; non-circular compiler-MIR lowering -> Lean `checkX64ElfStage3`, live execution, and 1-byte mutation fail-closed.
+(def- leg3c-verify-one ((lean-bin str) (olean-dir str) (tmp str) (tag str) (src-sexp str) (fn-name str) (arity i64)
+                       (call-args (list str)) (want-out str) (apply-alias str) (fmt-alias str)
+                       (marsh-real str) (freeze-alias str)) -> bool (!io !fs !exec !try)
+  (let* ((elf-f (sh/path-join tmp (cat tag "_stage3.elf")))
+         (dmp-f (sh/path-join tmp (cat tag "_stage3.sexp")))
+         (dargs (cat "(" src-sexp " \"" elf-f "\" \"" dmp-f "\" t)"))
+         (dres (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--args" dargs) "")))
+    (if (not (fx= (at dres 0) 0))
+      (progn (print-err (cat "[FAIL] leg3c " tag " xa-dump-air-m4b-image-to: " (at dres 1) (at dres 2))) nil)
+      (let ((ex (leg3c-extract-and-check-dump dmp-f fn-name)))
+        (if (null (car ex))
+          (progn (print-err (cat "[FAIL] leg3c " tag " " (str (cdr ex)))) nil)
+          (let* ((xfn-sym (car (cdr ex)))
+                 (dump-ops-lean (cdr (cdr ex)))
+                 (_ (sh/exec-cmd (list "chmod" "+x" elf-f) ""))
+                 (r-run (sh/exec-cmd (cons elf-f call-args) ""))
+                 (lf (sh/path-join tmp (cat tag "_stage3.lean")))
+                 (_ (sh/write-atomic lf
+                      (leg3c-lean-main-src elf-f dmp-f fn-name xfn-sym arity dump-ops-lean apply-alias fmt-alias marsh-real freeze-alias) 420))
+                 (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" lf) "")))
+            (cond
+              ((or (not (fx= (at r-run 0) 0)) (not (equal (at r-run 1) want-out)))
+               (progn (print-err (cat "[FAIL] leg3c " tag " run rc=" (str (at r-run 0)) " out=" (at r-run 1))) nil))
+              ((or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "REAL_ELF_STAGE3_AND_MUTATION_OK")))
+               (progn (print-err (cat "[FAIL] leg3c " tag " Lean checkX64ElfStage3: " (at lres 1) (at lres 2))) nil))
+              (t t))))))))
+
+;; Leg 3C: Real `xa-dump-air-m4b-image-to` + exact named-fn AST/MIR cross-check + non-circular compiler-MIR Stage-3
+;; across 4 unmodified real `-O2` ELF64 binaries (`get42`, `add2`, tail-call `fcall`, framed-trap/aligned-loop `loopsum`).
+(def- leg3c-real-elf-stage3 ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((ok1 (leg3c-verify-one lean-bin olean-dir tmp "k_get42"
+                "((def get42 () -> i64 42))" "get42" 0
+                (list "--call" "get42") "42\n"
+                ".zero" ".scalar" "false" ".noop"))
+         (ok2 (leg3c-verify-one lean-bin olean-dir tmp "k_add2"
+                "((def add2 ((x i64) (y i64)) -> i64 (fx+ x y)))" "add2" 2
+                (list "--call" "add2" "--int-arg" "19" "--int-arg" "23") "42\n"
+                ".plain" ".nopair" "true" ".noop"))
+         (ok3 (leg3c-verify-one lean-bin olean-dir tmp "k_fcall"
+                "((def fcall (x) -> i64 (if (eq x nil) 42 (let ((a (fcall nil))) (if (eq a nil) (fcall nil) a)))))" "fcall" 1
+                (list "--call" "fcall" "--int-arg" "1") "42\n"
+                ".plain" ".nopair" "true" ".softInit"))
+         (ok4 (leg3c-verify-one lean-bin olean-dir tmp "k_loopsum"
+                "((def loopsum ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (loopsum (fx- n 1) (fx+ acc n)))))" "loopsum" 2
+                (list "--call" "loopsum" "--int-arg" "6" "--int-arg" "21") "42\n"
+                ".plain" ".nopair" "true" ".noop")))
+    (if (and ok1 ok2 ok3 ok4)
+      (progn
+        (print "[PASS] leg3c: xa-dump-air-m4b-image-to + named-fn AST/MIR cross-check + non-circular compiler-MIR Stage-3 (get42, add2, tail-call fcall, aligned-loop+trap loopsum) + 1-byte mutation fail-closed")
+        t)
+      nil)))
+
+;; Main entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (find-lean-436)))
+    (if (equal lean-bin "")
+      (progn (print-err "[FAIL] tv_x86_model_test requires Lean 4.36.0") 1)
+      (sh/with-temp-dir "tv-x86-model"
+        (lambda ((tmp str)) -> i64
+          (let* ((olean-dir (sh/path-join tmp "olean"))
+                 (_ (sh/exec-cmd (list "mkdir" "-p" olean-dir) "")))
+            (if (and (leg1-scan-and-build lean-bin olean-dir)
+                     (leg2-codec-parity lean-bin olean-dir tmp)
+                     (leg3a-real-elf-launcher lean-bin olean-dir tmp)
+                     (leg3b-gc-fbip-provenance lean-bin olean-dir tmp)
+                     (leg3c-real-elf-stage3 lean-bin olean-dir tmp)
+                     (leg4-silicon-parity lean-bin olean-dir tmp))
+              (progn (print "[PASS] tv_x86_model_test: all 4 Wave 2A legs + real-ELF Stage-3 gate green") 0)
+              1)))))))

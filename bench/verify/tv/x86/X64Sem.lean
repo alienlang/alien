@@ -1489,7 +1489,7 @@ theorem sem_lea_rip_tag_eq_lea_add (hw : CpuFeatures) (st : X64State)
   · subst hr; simp [Val64.defined, hTarget]
   · simp [beq_false_of_ne hr]
 
-/-- **Theorem 4a (`sem_cmp_rip_eq_mov_r11_cmp` — `0x3B` form `a ≠ r11, b = r11`):**
+/-- **Theorem 4a (`sem_cmp_rip_eq_mov_r11_cmp` -- `0x3B` form `a ≠ r11, b = r11`):**
     Fused `cmp r_a, [rip + disp]` equals `mov r11, [rip + disp]; cmp r_a, r11`
     modulo dead `r11`, including identical `#GP`/`#PF` hardware faults. -/
 theorem sem_cmp_rip_rm_eq_mov_r11_cmp (hw : CpuFeatures) (st : X64State)
@@ -1519,7 +1519,7 @@ theorem sem_cmp_rip_rm_eq_mov_r11_cmp (hw : CpuFeatures) (st : X64State)
       · exfalso; simp only [bne_iff_ne, ne_eq] at hr; exact hr (by simpa using hc)
     simp [hNe]
 
-/-- **Theorem 4b (`sem_cmp_rip_mr_eq_mov_r11_cmp` — `0x39` form `a = r11, b ≠ r11`):**
+/-- **Theorem 4b (`sem_cmp_rip_mr_eq_mov_r11_cmp` -- `0x39` form `a = r11, b ≠ r11`):**
     Fused `cmp [rip + disp], r_b` equals `mov r11, [rip + disp]; cmp r11, r_b`
     modulo dead `r11`, including identical `#GP`/`#PF` hardware faults. -/
 theorem sem_cmp_rip_mr_eq_mov_r11_cmp (hw : CpuFeatures) (st : X64State)
