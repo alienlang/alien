@@ -919,31 +919,31 @@
          (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) 0.0)
          (autodiff_rev/ad-tbuf-err! b# cap#))))
 
-  ;; Records addition primal v = buf[a] + buf[b] and +Inf add-tag in dx (canonical KB BCE + zero-rodata-load finiteness).
+  ;; Records addition primal v = buf[a] + buf[b] and +Inf add-tag in dx (descending-BCE stores + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-add (buf n cap a b)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
            (let ((v# (f64+ (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
              (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 2047) 52)))
+               (f64-vec-set (f64-vec-set b# (fx+ cap# n#) (bits->f64 (u64-shl (u64 2047) 52))) n# v#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
 
-  ;; Records subtraction primal v = buf[a] - buf[b] and -Inf sub-tag in dx (canonical KB BCE + zero-rodata-load finiteness).
+  ;; Records subtraction primal v = buf[a] - buf[b] and -Inf sub-tag in dx (descending-BCE stores + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-sub (buf n cap a b)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#) (fx>= bb# 0) (fx< bb# n#))
            (let ((v# (f64- (f64-vec-ref b# a#) (f64-vec-ref b# bb#))))
              (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (bits->f64 (u64-shl (u64 4095) 52)))
+               (f64-vec-set (f64-vec-set b# (fx+ cap# n#) (bits->f64 (u64-shl (u64 4095) 52))) n# v#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
 
-  ;; Records multiplication primal and partials (v, vb, va) with canonical KB BCE + zero-rodata-load finiteness.
+  ;; Records multiplication primal and partials (v, vb, va) with descending-BCE stores + zero-rodata-load finiteness.
   (defmacro ad-tbuf-val-mul (buf n cap a b)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (bb# ,b))
        (if (and (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ (fxshl cap# 2) 2))
@@ -953,29 +953,29 @@
                 (v# (f64* va# vb#)))
            (if (u64>= (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
              (autodiff_rev/ad-tbuf-err! b# cap#)
-             (f64-vec-set (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) vb#) (fx+ (fx* 3 cap#) n#) va#)))
+             (f64-vec-set (f64-vec-set (f64-vec-set b# (fx+ (fx* 3 cap#) n#) va#) (fx+ cap# n#) vb#) n# v#)))
          (autodiff_rev/ad-tbuf-err! b# cap#))))
 
-  ;; Records unary square v = a^2 with partial dx = 2*a (canonical range checks + zero-subsd finiteness).
+  ;; Records unary square v = a^2 with partial dx = 2*a (descending-BCE stores + single-ucomisd finiteness).
   (defmacro ad-tbuf-val-sq (buf n cap a)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
            (let* ((va# (f64-vec-ref b# a#)) (v# (f64* va# va#)))
              (if (f64< v# (bits->f64 (u64-shl (u64 2047) 52)))
-               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) (f64+ va# va#))
+               (f64-vec-set (f64-vec-set b# (fx+ cap# n#) (f64+ va# va#)) n# v#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
 
-  ;; Records unary scalar scaling v = s * a with partial dx = s (canonical KB BCE + zero-rodata-load finiteness).
+  ;; Records unary scalar scaling v = s * a with partial dx = s (descending-BCE stores + zero-rodata-load finiteness).
   (defmacro ad-tbuf-val-scale (buf n cap s a)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (s# ,s) (a# ,a) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
            (let ((v# (f64* (f64-vec-ref b# a#) s#)))
              (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) s#)
+               (f64-vec-set (f64-vec-set b# (fx+ cap# n#) s#) n# v#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
@@ -1162,7 +1162,7 @@
                                     (f64* (f64+ (f64* -1.1382622252384216e-11 z#) 2.087614613858505e-09) z2#)) z2#)))
                       (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
                       (c# (f64+ (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)) w#)))
-                 (f64-vec-set (f64-vec-set b# n# s#) (fx+ cap# n#) c#))
+                 (f64-vec-set (f64-vec-set b# (fx+ cap# n#) c#) n# s#))
                (autodiff_rev/tbuf-sincos-cold b# n# cap# d# x#)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
@@ -1257,7 +1257,7 @@
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
            (let ((v# (f64- c# (f64-vec-ref b# a#))))
              (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-               (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) -1.0)
+               (f64-vec-set (f64-vec-set b# (fx+ cap# n#) -1.0) n# v#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))

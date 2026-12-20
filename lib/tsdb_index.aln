@@ -390,10 +390,26 @@
           ((MEq _ v) (let ((pv (get-or vm v (pvec-empty)))) (values t (pvec-list pv (fx- (pvec-len pv) 1) nil))))
           (_ (values t (union-values m vm)))))))
 
-  ;; The narrowest candidate list from the first matcher that cannot match an absent label (an equality is
-  ;; preferred), else every id; callers still check each candidate against all matchers.
+  ;; Narrowest equality matcher across ms (fewest postings in ix), or nil when ms has no non-empty MEq matcher.
+  (def- best-eq-matcher ((ix Index) (ms (list Matcher)) (best (? Matcher)) (best-len i64)) -> (? Matcher)
+    (if (null ms) best
+      (let ((m (car ms)))
+        (match m
+          ((MEq nm val)
+           (if (equal val "")
+             (best-eq-matcher ix (cdr ms) best best-len)
+             (let* ((vm (get-or (index-postings ix) nm (map)))
+                    (pv (get-or vm val (pvec-empty)))
+                    (n (pvec-len pv)))
+               (if (fx< n best-len)
+                 (best-eq-matcher ix (cdr ms) m n)
+                 (best-eq-matcher ix (cdr ms) best best-len)))))
+          (_ (best-eq-matcher ix (cdr ms) best best-len))))))
+
+  ;; The narrowest candidate list from the most selective equality matcher (fewest postings), else the first
+  ;; non-empty-matching matcher, else every id; callers still check each candidate against all matchers.
   (def index-candidates ((ix Index) (ms (list Matcher))) -> (list i64)
-    (let ((eqm (first-narrowing ms t)))
+    (let ((eqm (best-eq-matcher ix ms nil 1152921504606846975)))
       (if (not (null eqm))
         (bind ((ok bool) (ids (list i64))) (matcher-ids ix eqm) ids)
         (let ((other (first-narrowing ms nil)))
