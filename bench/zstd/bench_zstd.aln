@@ -69,67 +69,118 @@
        (if (or (fx< n 0) (fx> e (len buf))) (error "truncated chunk payload")
          (parse-chunks buf e (fx- left 1) (cons (cons q e) acc)))))))
 
-;; Decompresses all length-prefixed frames via zero-sub decompress-range and sums decoded lengths.
-(def- run-chunks-range ((buf str) (cs (list (pair i64 i64))) (total i64)) -> i64
-  (if (null cs) total
-    (let ((span (car cs)))
-      (match (z/decompress-range buf (car span) (cdr span) 67108864 8388608)
-        ((r/Ok out) (run-chunks-range buf (cdr cs) (fx+ total (len out))))
-        ((r/Err e) (error (cat "zstd chunk range failed: " e)))))))
+;; Decompresses all length-prefixed frames into reusable dst !u8-vec (ZSTD_decompressDCtx parity) and stamps total in [u-8].
+(def- run-chunks-range-dctx ((dst !u8-vec) (buf str) (cs (list (pair i64 i64))) (total i64)) -> !u8-vec
+  (if (null cs)
+    (u8-vec-set-u56 dst (fx- (u8-vec-len dst) 8) total)
+    (let* ((span (car cs))
+           ((d1 !u8-vec) (z/decompress-range-into-u8! dst buf (car span) (cdr span) 67108864 8388608))
+           (n (z/dctx-decoded-len d1)))
+      (if (fx< n 0) (error (cat "zstd dctx chunk range failed: " (z/dctx-err d1)))
+        (run-chunks-range-dctx d1 buf (cdr cs) (fx+ total n))))))
 
-;; Decompresses all length-prefixed dictionary frames via zero-sub prepared-dict range decode and sums decoded lengths.
-(def- run-chunks-dict ((buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (total i64)) -> i64
-  (if (null cs) total
-    (let ((span (car cs)))
-      (match (z/decompress-prepared-range buf (car span) (cdr span) dict 67108864 8388608)
-        ((r/Ok out) (run-chunks-dict buf dict (cdr cs) (fx+ total (len out))))
-        ((r/Err e) (error (cat "zstd dict chunk failed: " e)))))))
+;; Decompresses all length-prefixed dictionary frames into reusable dst !u8-vec (ZSTD_decompress_usingDDict parity).
+(def- run-chunks-dict-dctx ((dst !u8-vec) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (total i64)) -> !u8-vec
+  (if (null cs)
+    (u8-vec-set-u56 dst (fx- (u8-vec-len dst) 8) total)
+    (let* ((span (car cs))
+           ((d1 !u8-vec) (z/decompress-prepared-range-into-u8! dst buf (car span) (cdr span) dict 67108864 8388608))
+           (n (z/dctx-decoded-len d1)))
+      (if (fx< n 0) (error (cat "zstd dctx dict chunk failed: " (z/dctx-err d1)))
+        (run-chunks-dict-dctx d1 buf dict (cdr cs) (fx+ total n))))))
 
-;; Decompresses all length-prefixed frames once and accumulates decoded bytes into a single strbuf for SHA-256 verification.
-(def- collect-chunks ((buf str) (dict z/Dictionary) (use-dict bool) (cs (list (pair i64 i64))) (acc !strbuf)) -> str
-  (if (null cs) (strbuf-to-str acc)
+;; Decompresses all length-prefixed frames once via stateless API, returning (cons full-str max-chunk-len).
+(def- collect-chunks ((buf str) (dict z/Dictionary) (use-dict bool) (cs (list (pair i64 i64)))
+                      (mx i64) (acc !strbuf)) -> (pair str i64)
+  (if (null cs) (cons (strbuf-to-str acc) mx)
     (let* ((span (car cs))
            (res (if use-dict
                   (z/decompress-prepared-range buf (car span) (cdr span) dict 67108864 8388608)
                   (z/decompress-range buf (car span) (cdr span) 67108864 8388608))))
       (match res
-        ((r/Ok out) (collect-chunks buf dict use-dict (cdr cs) (strbuf-push-str! acc out)))
+        ((r/Ok out)
+         (let ((n (len out)))
+           (collect-chunks buf dict use-dict (cdr cs) (if (fx> n mx) n mx) (strbuf-push-str! acc out))))
         ((r/Err e) (error (cat "zstd collect failed: " e)))))))
 
-;; Executes one timed decompression pass according to mode and returns total decoded bytes.
-(def- run-once ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> i64
+;; Collects decoded bytes from the reusable DCtx path outside timing so SHA-256 is verified identically to bench_libzstd.c.
+(def- collect-chunks-dctx ((dst !u8-vec) (buf str) (dict z/Dictionary) (use-dict bool)
+                           (cs (list (pair i64 i64))) (acc !strbuf)) -> str
+  (if (null cs) (strbuf-to-str acc)
+    (let* ((span (car cs))
+           ((d1 !u8-vec) (if use-dict
+                           (z/decompress-prepared-range-into-u8! dst buf (car span) (cdr span) dict 67108864 8388608)
+                           (z/decompress-range-into-u8! dst buf (car span) (cdr span) 67108864 8388608)))
+           (n (z/dctx-decoded-len d1)))
+      (if (fx< n 0) (error (cat "zstd dctx collect failed: " (z/dctx-err d1)))
+        (let ((part (if (fx= n 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 d1 0 n) 0 n))))
+          (collect-chunks-dctx d1 buf dict use-dict (cdr cs) (strbuf-push-str! acc part)))))))
+
+;; Executes one timed reusable-context (DCtx) pass according to mode; total decoded bytes is stamped at dst[u-8].
+(def- run-once-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> !u8-vec
   (cond
     ((equal mode "single")
-     (match (z/decompress buf)
-       ((r/Ok out) (len out))
-       ((r/Err e) (error (cat "zstd single failed: " e)))))
-    ((equal mode "chunked") (run-chunks-range buf cs 0))
-    ((equal mode "dict") (run-chunks-dict buf dict cs 0))
+     (let* (((d1 !u8-vec) (z/decompress-into-u8! dst buf))
+            (n (z/dctx-decoded-len d1)))
+       (if (fx< n 0) (error (cat "zstd dctx single failed: " (z/dctx-err d1)))
+         (u8-vec-set-u56 d1 (fx- (u8-vec-len d1) 8) n))))
+    ((equal mode "chunked") (run-chunks-range-dctx dst buf cs 0))
+    ((equal mode "dict") (run-chunks-dict-dctx dst buf dict cs 0))
     (t (error (cat "unknown mode: " mode)))))
 
-;; Runs n unmeasured warmup iterations so caches and pages are resident.
-(def- warmup-loop ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (left i64) (want i64)) -> i64
-  (if (fx<= left 0) want
-    (let ((got (run-once mode buf dict cs)))
-      (if (not (fx= got want)) (error "warmup decoded length mismatch")
-        (warmup-loop mode buf dict cs (fx- left 1) want)))))
+;; Runs n unmeasured DCtx warmup iterations so caches and pages are resident.
+(def- warmup-loop-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))
+                        (left i64) (want i64)) -> !u8-vec
+  (if (fx<= left 0) dst
+    (let* (((d1 !u8-vec) (run-once-dctx dst mode buf dict cs))
+           (got (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 8))))
+      (if (not (fx= got want)) (error "dctx warmup decoded length mismatch")
+        (warmup-loop-dctx d1 mode buf dict cs (fx- left 1) want)))))
 
-;; Measures n independent iterations and returns the list of monotonic nanosecond durations.
-(def- bench-loop ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (left i64) (want i64)
-                  (acc (list i64))) -> (list i64) (!io)
+;; Measures n independent DCtx iterations and returns the list of monotonic nanosecond durations.
+(def- bench-loop-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))
+                       (left i64) (want i64) (acc (list i64))) -> (list i64) (!io)
   (if (fx<= left 0) acc
     (let* ((t0 (sys-time-ns))
-           (got (run-once mode buf dict cs))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (not (fx= got want)) (error "timed decoded length mismatch")
-        (bench-loop mode buf dict cs (fx- left 1) want (cons dt acc))))))
+           ((d1 !u8-vec) (run-once-dctx dst mode buf dict cs))
+           (dt (fx- (sys-time-ns) t0))
+           (got (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 8))))
+      (if (not (fx= got want)) (error "dctx timed decoded length mismatch")
+        (bench-loop-dctx d1 mode buf dict cs (fx- left 1) want (cons dt acc))))))
 
-;; Computes the canonical decoded output and its SHA-256 digest outside the timed loop.
-(def- verify-output ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> (pair i64 str)
-  (let ((raw (if (equal mode "single")
-               (match (z/decompress buf) ((r/Ok out) out) ((r/Err e) (error e)))
-               (collect-chunks buf dict (equal mode "dict") cs (strbuf-new 65536)))))
-    (cons (len raw) (crypto/sha256-hex raw))))
+;; Verifies byte-exact SHA-256 parity across BOTH stateless z/decompress* AND reusable z/DCtx outside timing.
+(def- verify-output ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> (pair (pair i64 i64) str)
+  (let* ((p (if (equal mode "single")
+              (match (z/decompress buf) ((r/Ok out) (cons out (len out))) ((r/Err e) (error e)))
+              (collect-chunks buf dict (equal mode "dict") cs 64 (strbuf-new 65536))))
+         (raw (car p))
+         (max-chunk (cdr p))
+         (sha-st (crypto/sha256-hex raw))
+         (raw-dctx
+           (if (equal mode "single")
+             (let* (((d1 !u8-vec) (z/decompress-into-u8! (z/make-dctx max-chunk) buf))
+                    (n (z/dctx-decoded-len d1)))
+               (cond
+                 ((fx< n 0) (error (z/dctx-err d1)))
+                 ((fx= n 0) "")
+                 (t (bytes-from-tvec d1 0 n))))
+             (collect-chunks-dctx (z/make-dctx max-chunk) buf dict (equal mode "dict") cs (strbuf-new 65536))))
+         (sha-dc (crypto/sha256-hex raw-dctx)))
+    (if (not (and (fx= (len raw) (len raw-dctx)) (equal sha-st sha-dc)))
+      (error (cat "dctx vs stateless digest mismatch: dctx=" sha-dc " stateless=" sha-st))
+      (cons (cons (len raw) max-chunk) sha-dc))))
+
+;; Formats one timing summary line (RESULT for DCtx).
+(def- format-summary ((tag str) (impl str) (mode str) (raw-bytes i64) (comp-bytes i64)
+                      (iters i64) (ts (list i64)) (digest str)) -> str
+  (let* ((mm (minmax-i64 (cdr ts) (car ts) (car ts)))
+         (mn (car mm))
+         (mx (cdr mm))
+         (med (select-kth ts iters (fxshr iters 1)))
+         (mb-s (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 med))))
+    (cat tag " impl=" impl " mode=" mode " raw_bytes=" (str raw-bytes) " comp_bytes=" (str comp-bytes)
+         " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
+         " mb_s=" (fmt-f64-2 mb-s) " sha256=" digest)))
 
 ;; CLI entrypoint: --call main --args '(mode input-path iters warmup dict-path)'
 (def main ((mode str) (input-path str) (iters i64) (warmup i64) (dict-path str)) -> i64 (!io !fs-ro)
@@ -143,17 +194,13 @@
                      (t (let ((n (bytes-u32-at buf 0)))
                           (if (fx<= n 0) (error "invalid chunk count: require >= 1")
                             (parse-chunks buf 4 n nil))))))
+           ((dctx0 !u8-vec) (z/make-dctx (cond ((equal mode "single") 4194304) ((equal mode "chunked") 65536) (t 4096))))
            (v (verify-output mode buf dict cs))
-           (raw-bytes (car v))
-           (digest (cdr v)))
-      (warmup-loop mode buf dict cs warmup raw-bytes)
-      (let* ((ts (bench-loop mode buf dict cs iters raw-bytes nil))
-             (mm (minmax-i64 (cdr ts) (car ts) (car ts)))
-             (mn (car mm))
-             (mx (cdr mm))
-             (med (select-kth ts iters (fxshr iters 1)))
-             (mb-s (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 med))))
-        (print (cat "RESULT impl=alien mode=" mode " raw_bytes=" (str raw-bytes) " comp_bytes=" (str (len buf))
-                    " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
-                    " mb_s=" (fmt-f64-2 mb-s) " sha256=" digest))
-        0))))
+           (raw-bytes (car (car v)))
+           (max-chunk (cdr (car v)))
+           (digest (cdr v))
+           ((dctx1 !u8-vec) (if (fx>= (fx- (u8-vec-len dctx0) 128) max-chunk) dctx0 (z/make-dctx max-chunk)))
+           ((dctx !u8-vec) (warmup-loop-dctx dctx1 mode buf dict cs warmup raw-bytes))
+           (ts-dctx (bench-loop-dctx dctx mode buf dict cs iters raw-bytes nil)))
+      (print (format-summary "RESULT" "alien" mode raw-bytes (len buf) iters ts-dctx digest))
+      0)))
