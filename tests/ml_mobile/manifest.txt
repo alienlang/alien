@@ -51,6 +51,7 @@ tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_pillow_goldens.txt vision
 tests/ml_mobile/rt_ffi_e2e.aln runtime,packer,speech,vision,fmt,size
+tests/ml_mobile/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,packer,size
 tests/ml_mobile/alloc_interpose.c runtime,tokenizer,speech,vision,size
 tests/ml_mobile/runtime_a64_test.c runtime,size
