@@ -48,9 +48,9 @@
     enc-fmov-w-to-s enc-fmov-s-to-w enc-fmov-x-to-d enc-fmov-d-to-x
     enc-scvtf-w-to-s enc-scvtf-x-to-s enc-scvtf-w-to-d enc-scvtf-x-to-d
     enc-ucvtf-w-to-s enc-ucvtf-x-to-s enc-ucvtf-w-to-d enc-ucvtf-x-to-d
-    enc-fcvtzs-s-to-w enc-fcvtzs-d-to-w enc-fcvt-s-to-d enc-fcvt-d-to-s
+    enc-fcvtzs-s-to-w enc-fcvtzs-d-to-w enc-fcvt-s-to-d enc-fcvt-d-to-s enc-frintm-s
     ;; NEON 128-bit vector FP (4S / 2D)
-    enc-vfadd-4s enc-vfsub-4s enc-vfmul-4s enc-vfdiv-4s enc-vfsqrt-4s enc-vfmla-4s enc-vfmls-4s
+    enc-vfadd-4s enc-vfsub-4s enc-vfabd-4s enc-vfmul-4s enc-vfdiv-4s enc-vfsqrt-4s enc-vfmla-4s enc-vfmls-4s
     enc-vfneg-4s enc-vfabs-4s enc-vfcmeq-4s enc-vfcmgt-4s enc-vfcmge-4s
     enc-vfaddp-4s enc-vfcvtzs-4s enc-vscvtf-4s
     enc-vfadd-2d enc-vfsub-2d enc-vfmul-2d enc-vfdiv-2d enc-vfsqrt-2d enc-vfmla-2d enc-vfmls-2d
@@ -764,6 +764,8 @@
   (def enc-fcvt-s-to-d ((dd i64) (sn i64)) -> i64 (u32 (b3 505593856 (fxshl (vreg sn) 5) (vreg dd))))
   ;; `fcvt sd, dn` (f64 -> f32).
   (def enc-fcvt-d-to-s ((sd i64) (dn i64)) -> i64 (u32 (b3 509755392 (fxshl (vreg dn) 5) (vreg sd))))
+  ;; `frintm sd, sn` (f32 round toward -Inf = floor, ARMv8.0 base ISA): `0x1E254000`.
+  (def enc-frintm-s ((sd i64) (sn i64)) -> i64 (u32 (b3 505757696 (fxshl (vreg sn) 5) (vreg sd))))
 
   ;; ---- NEON 128-bit Vector Floating-Point (4S & 2D) ----
 
@@ -779,6 +781,8 @@
   (def enc-vfadd-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1310774272 vd vn vm))
   ;; `fsub vd.4s, vn.4s, vm.4s`.
   (def enc-vfsub-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1319162880 vd vn vm))
+  ;; `fabd vd.4s, vn.4s, vm.4s` (`|vn - vm|` lane-wise, `0x6EA0D400`).
+  (def enc-vfabd-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1856033792 vd vn vm))
   ;; `fmul vd.4s, vn.4s, vm.4s`.
   (def enc-vfmul-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1847647232 vd vn vm))
   ;; `fdiv vd.4s, vn.4s, vm.4s`.

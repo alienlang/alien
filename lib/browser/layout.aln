@@ -365,12 +365,13 @@
     (LayLeaf (bx LayoutBox) (nid i64))
     (LayPush (fr LayFrame) (cnd ast/AmlNode) (cx i64) (cy i64) (cw i64) (nid i64)))
 
-  ;; Prepare next uniform-grid child step from `(cs, x0, cx, y0, col, ...)` and return LayPush.
-  (def- grid-u-push ((nid i64) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
+  ;; Prepare next uniform-grid child step from `(cs, x0, cx, y0, col, ...)`: inline-loops over consecutive
+  ;; plain/zmask leaf items (zero `LFGridU` / `LayPush` / stack allocations), falling back to `LayPush` on any complex item.
+  (def- grid-u-push ((lc LCtx) (nid i64) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
                      (x0 i64) (cx i64) (y0 i64) (col i64) (ncols i64) (col-w i64) (col-step i64)
                      (gap i64) (pb i64) (mb i64) (row-h i64) (rcnt i64) (row-mixed? bool) (aid i64)
                      (cs (list ast/AmlNode)) (acc (list LayoutBox)) (cnid i64)) -> LayStep
-    (let* ((nd (car cs)) (ps (ast/amlnode-props nd))
+    (let* ((nd (car cs)) (rst (cdr cs)) (ps (ast/amlnode-props nd))
            (span0 (if (null ps) 1 (find-prop-i ps (ast/PK-COLSPAN) 1)))
            (span (cond ((fx< span0 1) 1) ((fx> span0 ncols) ncols) (t span0)))
            (wrap? (and (fx> col 0) (fx> (fx+ col span) ncols)))
@@ -379,8 +380,16 @@
            (c0 (if wrap? 0 col)) (cx0 (if wrap? x0 cx))
            (rh0 (if wrap? 0 row-h)) (rc0 (if wrap? 0 rcnt)) (rm0 (if wrap? nil row-mixed?))
            (item-w (if (fx= span 1) col-w (qadd (fx* span col-w) (fx* (fx- span 1) gap)))))
-      (LayPush (LFGridU nid k st bx by box-w x0 cx0 y1 c0 span ncols col-w col-step gap pb mb rh0 rc0 rm0 aid (cdr cs) acc0)
-        nd cx0 y1 item-w cnid)))
+      (bind (ch cnid1) (try-fast-grid-item nd lc cx0 y1 item-w cnid)
+        (if (not (null ch))
+          (bind ((acc2 (list LayoutBox)) (ny i64) (nc i64) (nrh i64) (nrc i64) (nrm bool))
+                (advance-grid-row ch y1 c0 span ncols gap rh0 rc0 rm0 acc0)
+            (if (null rst)
+              (finish-grid-leaf nid k st bx by box-w pb mb aid ny nrh nrc nrm acc2 cnid1)
+              (let ((ncx (cond ((fx= nc 0) x0) ((fx= span 1) (qadd cx0 col-step)) (t (qadd x0 (fx* nc col-step))))))
+                (grid-u-push lc nid k st bx by box-w x0 ncx ny nc ncols col-w col-step gap pb mb nrh nrc nrm aid rst acc2 cnid1))))
+          (LayPush (LFGridU nid k st bx by box-w x0 cx0 y1 c0 span ncols col-w col-step gap pb mb rh0 rc0 rm0 aid rst acc0)
+            nd cx0 y1 item-w cnid)))))
 
   ;; Prepare next explicit-track-grid child step and return LayPush.
   (def- grid-t-push ((nid i64) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
@@ -400,7 +409,7 @@
         nd cx y1 item-w cnid)))
 
   ;; Start laying out a 2D CSS Grid container (NK-GRID) without recursion (returns LayLeaf if empty, else LayPush).
-  (def- layout-grid-step ((nd ast/AmlNode) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
+  (def- layout-grid-step ((lc LCtx) (nd ast/AmlNode) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
                           (cx i64) (cy i64) (cw i64) (pb i64) (mb i64) (nid i64)) -> LayStep
     (let ((cs (ast/amlnode-children nd)) (k (ast/amlnode-kind nd)) (aid (ast/amlnode-action-id nd)))
       (if (null cs)
@@ -427,7 +436,7 @@
                    (ncols (if (fx> gc 0) gc (let ((n0 (lim/lim-fxd (qadd cw gap) (qadd min-c gap))))
                                               (cond ((fx< n0 1) 1) ((fx> n0 64) 64) (t n0)))))
                    (col-w (qmax 64 (lim/lim-fxd (qmax 0 (qsub cw (qmul-pos (fx- ncols 1) gap))) ncols))))
-              (grid-u-push nid k st bx by box-w cx cx cy 0 ncols col-w (qadd col-w gap) gap pb mb 0 0 nil aid cs nil (fx+ nid 1))))))))
+              (grid-u-push lc nid k st bx by box-w cx cx cy 0 ncols col-w (qadd col-w gap) gap pb mb 0 0 nil aid cs nil (fx+ nid 1))))))))
 
   ;; Start laying out a Flow/VStack/Block/Heading/Paragraph container without recursion.
   (def- layout-flow-step ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
@@ -482,7 +491,107 @@
       (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines
         (ast/amlnode-action-id nd) "" nil final-h)))
 
+  ;; Inline plain-child helper for unchecked children: lays out `nd` as a leaf without pushing a `LayFrame`
+  ;; (handles `NK-TEXT` and 1-child plain `NK-H1..NK-P` wrapping `NK-TEXT`, rejecting `NFLAG-MEDIA-COND`).
+  (def- try-plain-leaf ((nd ast/AmlNode) (lc LCtx) (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> (values (? LayoutBox) i64)
+    (let ((sid (ast/amlnode-style-id nd)) (k (ast/amlnode-kind nd)))
+      (if (and (fx>= avail-w 0) (fx>= sid 0) (fx< sid 60)
+               (not (fx= (fxand (lctx-pmask lc) (fxshl 1 sid)) 0))
+               (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0))
+        (cond
+          ((fx= k (ast/NK-TEXT))
+           (values (text-leaf-box nd k (at (lctx-styles lc) sid) (lctx-font lc) x0 y0 avail-w nid) (fx+ nid 1)))
+          ((and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-P)))
+           (let ((cs (ast/amlnode-children nd)))
+             (if (and (not (null cs)) (null (cdr cs)))
+               (let* ((c (car cs)) (csid (ast/amlnode-style-id c)))
+                 (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
+                          (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
+                          (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
+                   (let* ((st (at (lctx-styles lc) sid))
+                          (fs (effective-font-size-q4 k st))
+                          (line-h (if (fx= fs 256) 341 (qadd fs (lim/lim-fxd fs 3))))
+                          (cst (at (lctx-styles lc) csid))
+                          (cfs (let ((f (ast/computedstyle-font-size-q4 cst))) (if (fx<= f 0) 256 f)))
+                          (cline-h (if (fx= cfs 256) 341 (qadd cfs (lim/lim-fxd cfs 3))))
+                          (disp (ast/amlnode-text c))
+                          (lines (wrap-text-lines disp avail-w cfs (lctx-font lc)))
+                          (bh (if (or (null lines) (null (cdr lines))) cline-h (fx* (len lines) cline-h)))
+                          (b1 (make-layoutbox (fx+ nid 1) (ast/NK-TEXT) (make-rectq4 x0 y0 avail-w bh) cst disp lines
+                                (ast/amlnode-action-id c) "" nil bh))
+                          (final-h (if (fx> line-h bh) line-h bh))
+                          (txt (ast/amlnode-text nd)))
+                     (values (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil
+                               (ast/amlnode-action-id nd) (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
+                             (fx+ nid 2)))
+                   (values nil nid)))
+               (values nil nid))))
+          (t (values nil nid)))
+        (values nil nid))))
+
+  ;; Zero-frame plain-children loop for `try-fast-grid-item`; returns `(values (? LayoutBox) next-nid)` (nil on non-plain child).
+  (def- try-zmask-children ((cs (list ast/AmlNode)) (fnid i64) (k i64) (st ast/ComputedStyle) (lc LCtx)
+                            (bx i64) (by i64) (box-w i64) (cx i64) (cur-y i64) (cw i64)
+                            (gap i64) (pb i64) (line-h i64) (txt str) (aid i64) (link-url str)
+                            (acc (list LayoutBox)) (nid i64)) -> (values (? LayoutBox) i64)
+    (if (null cs)
+      (let* ((h0 (ast/computedstyle-h-q4 st))
+             (auto-h (qadd (qsub cur-y by) pb))
+             (fh (if (fx>= h0 0) h0 (qmax line-h auto-h))))
+        (values (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st txt nil aid link-url (reverse acc) fh) nid))
+      (let ((c (car cs)) (rst (cdr cs)))
+        (bind (cb nid1) (try-plain-leaf c lc cx cur-y cw nid)
+          (if (not (null cb))
+            (let* ((y1 (qadd cur-y (rectq4-h (layoutbox-rect cb))))
+                   (yn (if (null rst) y1 (qadd y1 gap))))
+              (try-zmask-children rst fnid k st lc bx by box-w cx yn cw gap pb line-h txt aid link-url (cons cb acc) nid1))
+            (values nil nid))))))
+
+  ;; Try laying out a grid item `nd` completely without allocating any `LayFrame` (plain leaf or `zmask` plain-flow box).
+  (def- try-fast-grid-item ((nd ast/AmlNode) (lc LCtx) (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> (values (? LayoutBox) i64)
+    (let ((sid (ast/amlnode-style-id nd)) (k (ast/amlnode-kind nd)))
+      (if (and (fx>= avail-w 0) (fx>= sid 0) (fx< sid 60)
+               (not (fx= (fxand (lctx-zmask lc) (fxshl 1 sid)) 0))
+               (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0)
+               (or (fx= k (ast/NK-BOX)) (fx= k (ast/NK-VSTACK)) (fx= k (ast/NK-SECTION))))
+        (let* ((st (at (lctx-styles lc) sid))
+               (cs (ast/amlnode-children nd))
+               (pl (ast/computedstyle-pad-l-q4 st)) (pr (ast/computedstyle-pad-r-q4 st))
+               (pt (ast/computedstyle-pad-t-q4 st)) (pb (ast/computedstyle-pad-b-q4 st))
+               (fs (effective-font-size-q4 k st))
+               (line-h (if (fx= fs 256) 341 (qadd fs (lim/lim-fxd fs 3))))
+               (txt (ast/amlnode-text nd)))
+          (if (null cs)
+            (let* ((h0 (ast/computedstyle-h-q4 st))
+                   (fh (if (fx>= h0 0) h0 (qmax line-h (qadd pt pb)))))
+              (values (make-layoutbox nid k (make-rectq4 x0 y0 avail-w fh) st txt nil (ast/amlnode-action-id nd) "" nil fh) (fx+ nid 1)))
+            (try-zmask-children cs nid k st lc x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
+              (qmax 0 (qsub avail-w (qadd pl pr))) (ast/computedstyle-gap-q4 st) pb line-h txt
+              (ast/amlnode-action-id nd) "" nil (fx+ nid 1))))
+        (try-plain-leaf nd lc x0 y0 avail-w nid))))
+
+  ;; Fast-path zero-frame flow layout for a `zmask` container whose children are all plain leaves (cards, list items,
+  ;; callouts). Falls back seamlessly to `LFFlow` at the first non-plain child while preserving already-laid-out boxes!
+  (def- zmask-flow-fast ((cs (list ast/AmlNode)) (fnid i64) (k i64) (st ast/ComputedStyle) (lc LCtx)
+                         (bx i64) (by i64) (box-w i64) (cx i64) (cur-y i64) (cw i64)
+                         (gap i64) (pb i64) (line-h i64) (txt str) (aid i64) (link-url str)
+                         (acc (list LayoutBox)) (nid i64)) -> LayStep
+    (if (null cs)
+      (let* ((h0 (ast/computedstyle-h-q4 st))
+             (auto-h (qadd (qsub cur-y by) pb))
+             (fh (if (fx>= h0 0) h0 (qmax line-h auto-h))))
+        (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st txt nil aid link-url (reverse acc) fh) nid))
+      (let ((c (car cs)) (rst (cdr cs)))
+        (bind (cb nid1) (try-plain-leaf c lc cx cur-y cw nid)
+          (if (not (null cb))
+            (let* ((y1 (qadd cur-y (rectq4-h (layoutbox-rect cb))))
+                   (yn (if (null rst) y1 (qadd y1 gap))))
+              (zmask-flow-fast rst fnid k st lc bx by box-w cx yn cw gap pb line-h txt aid link-url (cons cb acc) nid1))
+            (LayPush (LFFlow 0 fnid k st bx by box-w cx cur-y cw gap pb 0 line-h 0 txt aid link-url rst acc)
+              c cx cur-y cw nid))))))
+
   ;; Plain-style 1-child container step (inlines plain NK-TEXT child; else pushes LFFlow with zero recursion).
+  ;; Caller (`layout-node-step`) has already checked `nd`'s media condition, preserving exact Q4 saturation behavior.
   (def- layout-plain-container-step ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx)
                                      (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> LayStep
     (let* ((c (car (ast/amlnode-children nd)))
@@ -534,9 +643,17 @@
          (let ((pl (ast/computedstyle-pad-l-q4 st))
                (pr (ast/computedstyle-pad-r-q4 st))
                (pt (ast/computedstyle-pad-t-q4 st))
-               (pb (ast/computedstyle-pad-b-q4 st)))
-           (layout-flow-step nd k st x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
-             (qmax 0 (qsub avail-w (qadd pl pr))) pt pb 0 nid)))
+               (pb (ast/computedstyle-pad-b-q4 st))
+               (cs (ast/amlnode-children nd)))
+           (if (null cs)
+             (layout-flow-step nd k st x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
+               (qmax 0 (qsub avail-w (qadd pl pr))) pt pb 0 nid)
+             (let* ((fs (effective-font-size-q4 k st))
+                    (line-h (if (fx= fs 256) 341 (qadd fs (lim/lim-fxd fs 3))))
+                    (txt (ast/amlnode-text nd)))
+               (zmask-flow-fast cs nid k st lc x0 y0 avail-w (qadd x0 pl) (qadd y0 pt)
+                 (qmax 0 (qsub avail-w (qadd pl pr))) (ast/computedstyle-gap-q4 st) pb line-h txt
+                 (ast/amlnode-action-id nd) (if (fx= k (ast/NK-LINK)) txt "") nil (fx+ nid 1))))))
         (t (layout-boxed-step nd k st lc x0 y0 avail-w nid)))))
 
   ;; General box-model step (margins, padding, explicit sizes) returning LayLeaf or LayPush without recursion.
@@ -625,7 +742,7 @@
              (LayPush (LFFlow 2 nid k st bx by box-w cx cy cw gap pb mb 0 ch "" aid "" (cdr cs) nil)
                (car cs) cx cy cw (fx+ nid 1)))))
         ((fx= k (ast/NK-GRID))
-         (layout-grid-step nd st bx by box-w cx cy cw pb mb nid))
+         (layout-grid-step lc nd st bx by box-w cx cy cw pb mb nid))
         ((or (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-TR)))
          (let ((cs (ast/amlnode-children nd))
                (gap (ast/computedstyle-gap-q4 st))
@@ -727,7 +844,7 @@
          (if (null rem)
            (finish-grid-leaf fnid k st bx by box-w pb mb aid ny nrh nrc nrm acc2 nid)
            (let ((ncx (cond ((fx= nc 0) x0) ((fx= span 1) (qadd cx0 col-step)) (t (qadd x0 (fx* nc col-step))))))
-             (grid-u-push fnid k st bx by box-w x0 ncx ny nc ncols col-w col-step gap pb mb nrh nrc nrm aid rem acc2 nid)))))
+             (grid-u-push lc fnid k st bx by box-w x0 ncx ny nc ncols col-w col-step gap pb mb nrh nrc nrm aid rem acc2 nid)))))
       ((LFGridT fnid k st bx by box-w col-xs col-ws y1 c0 span ncols gap pb mb rh0 rc0 rm0 aid rem acc0)
        (bind ((acc2 (list LayoutBox)) (ny i64) (nc i64) (nrh i64) (nrc i64) (nrm bool))
              (advance-grid-row ch y1 c0 span ncols gap rh0 rc0 rm0 acc0)
