@@ -1,0 +1,6 @@
+*.o
+*.so
+*.a
+*.manifest.json
+amoe_source_manifest.json
+ptxas_*.log

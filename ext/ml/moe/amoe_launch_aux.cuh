@@ -108,8 +108,8 @@ amoe_shared_bf16_gu_kernel(
             int idx = tid + it * 128, r = idx >> 3, c8 = idx & 7, sw = amoe_swz8(r, c8);
             if (m0 + r < B) amoe_cp_async_16(&sA[st][r][sw], x + (size_t)(m0 + r) * D + k0 + (c8 << 3));
             else *reinterpret_cast<uint4 *>(&sA[st][r][sw]) = make_uint4(0u, 0u, 0u, 0u);
-            amoe_cp_async_16(&sBg[st][r][sw], wg_b + (size_t)r * D + k0 + (c8 << 3));
-            amoe_cp_async_16(&sBu[st][r][sw], wu_b + (size_t)r * D + k0 + (c8 << 3));
+            amoe_cp_async_16_l2_256(&sBg[st][r][sw], wg_b + (size_t)r * D + k0 + (c8 << 3));
+            amoe_cp_async_16_l2_256(&sBu[st][r][sw], wu_b + (size_t)r * D + k0 + (c8 << 3));
         }
         amoe_cp_async_commit();
     };
@@ -192,7 +192,7 @@ amoe_shared_bf16_dn_kernel(
             int idx = tid + it * 128, r = idx >> 3, c8 = idx & 7, sw = amoe_swz8(r, c8);
             if (m0 + r < B) amoe_cp_async_16(&sA[st][r][sw], inter + (size_t)(m0 + r) * Is + k0 + (c8 << 3));
             else *reinterpret_cast<uint4 *>(&sA[st][r][sw]) = make_uint4(0u, 0u, 0u, 0u);
-            amoe_cp_async_16(&sB[st][r][sw], wb + (size_t)r * Is + k0 + (c8 << 3));
+            amoe_cp_async_16_l2_256(&sB[st][r][sw], wb + (size_t)r * Is + k0 + (c8 << 3));
         }
         amoe_cp_async_commit();
     };
