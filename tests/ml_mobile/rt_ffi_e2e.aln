@@ -6,9 +6,11 @@
 ;;; With --speech it instead drives the Wave 5 bindings (rt-audio-encode, rt-vad-step, rt-vad-reset) on a
 ;;; Whisper and a Silero VAD package, including their error and short-buffer paths; with --vision / --vision-ffi
 ;;; it drives the Wave 6 rt-image-embed and low-level hex/raw FFI guard contracts on vision and VAD packages;
-;;; with --w2-oracles it verifies golden GGML Q4_K/Q6_K L3 EMBED dequantization and vocab=261 Layout-2 parity.
-;;; Compiled natively by tests/ml_mobile/test_runtime.aln (w2-oracles), tests/ml_mobile/test_packer_rt.aln (text),
-;;; tests/ml_mobile/test_speech.aln (speech), and tests/ml_mobile/test_vision.aln (vision).
+;;; with --w2-oracles it verifies golden GGML Q4_K/Q6_K L3 EMBED dequantization and vocab=261 Layout-2 parity;
+;;; with --runtime-negatives it verifies runtime rejection of arch/tok mismatch, bad META tail, Whisper key in text
+;;; packages, and RMSNORM/GELU overflow. Compiled natively by tests/ml_mobile/test_runtime.aln (w2-oracles &
+;;; runtime negatives), tests/ml_mobile/test_packer_rt.aln (text), tests/ml_mobile/test_speech.aln (speech),
+;;; tests/ml_mobile/test_vision.aln (vision), and tests/run_sanitizers_test.aln (UBSan-trap runtime negatives).
 
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.rt :as rt)
@@ -682,29 +684,91 @@
             (t nil))
           1)))))
 
-;; Entry point: argv[1] = path to .ampk file, or --speech / --vision / --vision-ffi / --w2-oracles / --ffi-long / --kv-pair / --tok-open modes.
+;; Verify an invalid package fails rt-open with -AMPK_ERR_FORMAT (-2) and exact expected validation reason
+;; (never a missing-file or non-regular-file I/O error), closing any leaked handle on failure.
+(def- check-open-format-err ((label str) (path str) (want-msg str)) -> bool (!io !ffi)
+  (let* ((h (rt/rt-open path 0 0 2 268435456 t))
+         (e (rt/rt-last-error))
+         (msg (cdr e)))
+    (if (and (fx= h -2) (equal msg want-msg))
+      t
+      (progn
+        (if (fx> h 0) (rt/rt-close h) 0)
+        (print-err (cat "[FAIL] " (cat label (cat " rc=" (cat (str h) (cat " msg=" msg))))))
+        nil))))
+
+;; Verify a valid overflow fixture fails rt-append(0) with -AMPK_ERR_NONFINITE (-5) and closes cleanly.
+(def- check-append-nonfinite ((label str) (path str)) -> bool (!io !ffi)
+  (let ((h (rt/rt-open path 0 0 2 268435456 t)))
+    (if (fx<= h 0)
+      (progn (print-err (cat "[FAIL] " (cat label (cat " fixture open failed: rc=" (str h))))) nil)
+      (let* ((rc (rt/rt-append h 0))
+             (cl (rt/rt-close h)))
+        (if (and (fx= rc -5) (fx= cl 0))
+          t
+          (progn
+            (print-err (cat "[FAIL] " (cat label (cat " did not fail AMPK_ERR_NONFINITE: rc=" (cat (str rc) (cat " close=" (str cl)))))))
+            nil))))))
+
+;; --runtime-negatives mode: reject arch/tok mismatch, bad META tail, optional Whisper key in text package,
+;; and RMSNORM / GELU tanh cube overflow via public Alien FFI.
+(def- run-runtime-negatives ((bad-tok str) (bad-tail str) (norm-ovf str) (gelu-ovf str) (wkey-tail (? str))) -> i64 (!io !ffi)
+  (let* ((ok1 (check-open-format-err "arch/tokenizer-family mismatch" bad-tok "tokenizer family mismatch"))
+         (ok2 (and ok1 (check-open-format-err "invalid META variable tail" bad-tail "META tail token id >= vocab")))
+         (ok3 (and ok2 (if (null wkey-tail)
+                         t
+                         (check-open-format-err "text package with Whisper META tail key" wkey-tail
+                                                "Whisper META tail key in a non-Whisper package"))))
+         (ok4 (and ok3 (check-append-nonfinite "RMSNORM overflow to +inf" norm-ovf)))
+         (ok5 (and ok4 (check-append-nonfinite "GELU tanh cube overflow" gelu-ovf))))
+    (if ok5
+      (progn
+        (print (cat "[PASS] runtime negatives: arch/tok mismatch, META tail token>=vocab"
+                    (cat (if (null wkey-tail) "" ", Whisper tail key in a text package")
+                         ", RMSNORM +inf overflow, GELU tanh cube overflow rejected")))
+        0)
+      1)))
+
+;; Print CLI usage and return exit status 2.
+(def- print-usage () -> i64 (!io)
+  (progn
+    (print-err "usage: rt_ffi_e2e <model.ampk> | --speech ... | --vision ... | --vision-ffi <p> <o> | --w2-oracles <q4> <q6> <l0> <l2> | --runtime-negatives <btok> <btail> <novf> <govf> [bwkey] | --ffi-long <m> | --kv-pair <f16> <q8> <bf16> <bq8> | --tok-open <m> <txt> <flags>")
+    2))
+
+;; True when s starts with "--" (a mode flag rather than a positional model path).
+(def- flag-arg-p ((s str)) -> bool
+  (and (fx>= (len s) 2) (fx= (at s 0) 45) (fx= (at s 1) 45)))
+
+;; Entry point: argv[1] = path to .ampk file, or --speech / --vision / --vision-ffi / --w2-oracles / --runtime-negatives / --ffi-long / --kv-pair / --tok-open modes.
 (def xa-cli-main () -> i64 (!io !ffi)
-  (let ((args (sys-argv)))
-    (cond
-      ((and (fx= (len args) 6) (equal (cadr args) "--speech"))
-       (run-speech (at args 2) (at args 3) (int (at args 4)) (int (at args 5))))
-      ((and (fx= (len args) 4) (equal (cadr args) "--vision")) (run-vision (at args 2) (at args 3)))
-      ((and (fx= (len args) 4) (equal (cadr args) "--vision-ffi")) (run-vision-ffi (at args 2) (at args 3)))
-      ((and (fx= (len args) 6) (equal (cadr args) "--w2-oracles"))
-       (run-w2-oracles (at args 2) (at args 3) (at args 4) (at args 5)))
-      ((and (fx= (len args) 3) (equal (cadr args) "--ffi-long")) (run-ffi-long (at args 2)))
-      ((and (fx= (len args) 6) (equal (cadr args) "--kv-pair"))
-       (run-kv-pair (at args 2) (at args 3) (at args 4) (at args 5)))
-      ((and (fx= (len args) 5) (equal (cadr args) "--tok-open"))
-       (run-tok-open (at args 2) (at args 3) (at args 4)))
-      ((fx< (len args) 2)
-       (progn (print-err "usage: rt_ffi_e2e <model.ampk> | --speech ... | --vision ... | --vision-ffi <p> <o> | --w2-oracles <q4> <q6> <l0> <l2> | --ffi-long <m> | --kv-pair <f16> <q8> <bf16> <bq8> | --tok-open <m> <txt> <flags>") 2))
-      (t (let* ((path (cadr args))
-                (fn (run-negatives path)))
-           (if (not (fx= fn 0))
-             1
-             (let ((h (rt/rt-open path 0 0 2 268435456 t)))
-               (if (fx<= h 0)
-                 (let ((e (rt/rt-last-error)))
-                   (print-err (cat "[FAIL] rt-ffi-e2e open: " (cat (str (car e)) (cat " " (cdr e))))) 1)
-                 (run-e2e path h)))))))))
+  (let* ((args (sys-argv))
+         (n (len args)))
+    (if (fx< n 2)
+      (print-usage)
+      (let ((a1 (cadr args)))
+        (cond
+          ((equal a1 "--speech")
+           (if (fx= n 6) (run-speech (at args 2) (at args 3) (int (at args 4)) (int (at args 5))) (print-usage)))
+          ((equal a1 "--vision") (if (fx= n 4) (run-vision (at args 2) (at args 3)) (print-usage)))
+          ((equal a1 "--vision-ffi") (if (fx= n 4) (run-vision-ffi (at args 2) (at args 3)) (print-usage)))
+          ((equal a1 "--w2-oracles")
+           (if (fx= n 6) (run-w2-oracles (at args 2) (at args 3) (at args 4) (at args 5)) (print-usage)))
+          ((equal a1 "--runtime-negatives")
+           (if (or (fx= n 6) (fx= n 7))
+             (run-runtime-negatives (at args 2) (at args 3) (at args 4) (at args 5)
+                                    (if (fx= n 7) (at args 6) nil))
+             (print-usage)))
+          ((equal a1 "--ffi-long") (if (fx= n 3) (run-ffi-long (at args 2)) (print-usage)))
+          ((equal a1 "--kv-pair")
+           (if (fx= n 6) (run-kv-pair (at args 2) (at args 3) (at args 4) (at args 5)) (print-usage)))
+          ((equal a1 "--tok-open")
+           (if (fx= n 5) (run-tok-open (at args 2) (at args 3) (at args 4)) (print-usage)))
+          ((or (flag-arg-p a1) (not (fx= n 2))) (print-usage))
+          (t (let ((fn (run-negatives a1)))
+               (if (not (fx= fn 0))
+                 1
+                 (let ((h (rt/rt-open a1 0 0 2 268435456 t)))
+                   (if (fx<= h 0)
+                     (let ((e (rt/rt-last-error)))
+                       (print-err (cat "[FAIL] rt-ffi-e2e open: " (cat (str (car e)) (cat " " (cdr e))))) 1)
+                     (run-e2e a1 h)))))))))))
