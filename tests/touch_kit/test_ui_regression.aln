@@ -1,0 +1,322 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_ui_regression.aln -- Pure-Alien Standing UI Regression Gate for AlienTouch Kit:
+;;; 1. Deterministic noisy-touch-trace & single pure gesture arbiter invariants (tkGestureStep + Mode 2).
+;;; 2. Live compiled AOT Wasm32 showcase (alien_touch_core.wasm + showcase.aot.wasm) at 390x844 iPhone
+;;;    viewport: real state transitions, scrollWidth <= clientWidth, >= 40px touch targets, zero
+;;;    overlapping sibling interactive rects, front-to-back elementFromPoint(cx, cy) ownership, & polish.
+;;; 3. Optional Playwright WebKit (hasTouch: true) live browser replay (--require-webkit fails closed).
+
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Raise a descriptive error when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] ui_regression: " msg))))
+
+;; True when JSON map m has key with strict JSON boolean true.
+(def- jtrue ((m (map str any)) (k str)) -> bool
+  (and (has m k) (eq (get m k) '__sjson_true)))
+
+;; True when JSON map m has key with strict JSON boolean false.
+(def- jfalse ((m (map str any)) (k str)) -> bool
+  (and (has m k) (eq (get m k) '__sjson_false)))
+
+;; Convert a JSON number (int or f64) to f64.
+(def- to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
+
+;; Inclusive f64 <= failing closed on NaN.
+(def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Inclusive f64 >= failing closed on NaN.
+(def- f64ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+;; Return f64 minimum of a and b.
+(def- f64min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+;; Return f64 maximum of a and b.
+(def- f64max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; True when string list args contains exact flag fl.
+(def- has-flag ((args (list str)) (fl str)) -> bool
+  (cond ((null args) nil) ((equal (car args) fl) t) (t (has-flag (cdr args) fl))))
+
+;; Print suite pass line and increment count.
+(def- pass-suite ((n i64) (name str)) -> i64 !io
+  (print (cat "  [PASS] " name))
+  (fx+ n 1))
+
+;; True when JSON string vector xs contains an exact match for want.
+(def- has-text ((xs (vec any)) (want str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) want) t) (t (has-text xs want (fx+ i 1)))))
+
+;; True when JSON string vector xs contains any entry containing substring sub.
+(def- has-text-sub ((xs (vec any)) (sub str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((s/contains (str (at xs i)) sub) t) (t (has-text-sub xs sub (fx+ i 1)))))
+
+;; Verify all 5 jittered-tap outcomes in Suite 1.
+(def- chk-s1-items ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    (chk (fx= (len xs) 5) "expected 5 jitter traces")
+    (let ((it (at xs i)))
+      (chk (and (fx= (int (get it "taps")) 1) (fx= (int (get it "prev")) 0)
+                (jfalse it "moved") (equal (j/jget-str it "phase" "") "Idle"))
+           (cat "jitter trace #" (str i) " failed"))
+      (chk-s1-items xs (fx+ i 1)))))
+
+;; Verify Suites 1..4 (noisy touch traces, Mode 2 DOM jitter/drag, single-consumer scroll, horizontal swipe).
+(def- check-gestures ((g (map str any))) -> i64 !io
+  (let ((slop (to-f64 (get g "tapSlop")))
+        (s2 (get g "s2"))
+        (s3 (get g "s3"))
+        (s4 (get g "s4")))
+    (chk (and (f64ge slop 8.0) (f64le slop 12.0)) "tap slop must be in [8, 12] px")
+    (chk-s1-items (get g "s1") 0)
+    (let ((p1 (pass-suite 0 "1. Noisy jittered taps (0, 3, 6, 8, 9.5 px) fire exact-1-tap with 0 preventDefault")))
+      (chk (and (equal (j/jget-str s2 "ph0" "") "TouchDown") (equal (j/jget-str s2 "ph1" "") "TapCandidate")
+                (fx= (int (get s2 "prevA")) 0) (equal (j/jget-str s2 "ph2" "") "Idle")
+                (fx= (int (get s2 "prevB")) 0) (fx= (int (get s2 "prevC")) 1)
+                (equal (j/jget-str s2 "ph3" "") "ScrollChrome") (fx= (int (get s2 "ho")) 480)
+                (fx= (int (get s2 "fs")) 0) (equal (j/jget-str s2 "prop" "") "-30px"))
+           "Suite 2 Mode 2 DOM touchmove invariants failed")
+      (let ((p2 (pass-suite p1 "2. Mode 2 DOM touchmove ignores <= 8px jitter (0 preventDefault) and locks >= 10px drag")))
+        (chk (and (jfalse s3 "simDown") (jtrue s3 "consOk") (fx= (int (get s3 "taps3")) 0)
+                  (fx= (int (get s3 "downHo")) 960) (fx> (int (get s3 "downFs")) 0)
+                  (jfalse s3 "simUp") (jfalse s3 "upHdrMoved") (fx= (int (get s3 "upHo")) 960)
+                  (fx> (int (get s3 "upFs")) 0) (fx< (int (get s3 "upFs")) (int (get s3 "downFs")))
+                  (fx= (int (get s3 "rstFs")) 0) (fx= (int (get s3 "rstHo")) 960)
+                  (equal (j/jget-str s3 "pullPhase" "") "ScrollChrome") (fx= (int (get s3 "pullFd")) 0)
+                  (fx= (int (get s3 "pullHd")) -640) (fx= (int (get s3 "pullHo")) 320))
+             "Suite 3 single-consumer scroll invariants failed")
+        (let ((p3 (pass-suite p2 "3. Single-consumer scroll: mutual exclusion, conservation, upward non-resurface, & pull-past-top")))
+          (chk (and (equal (j/jget-str s4 "p1" "") "ScrollHoriz") (jfalse s4 "pd1")
+                    (fx= (int (get s4 "hd1")) 0) (fx= (int (get s4 "fd1")) 0)
+                    (equal (j/jget-str s4 "p2" "") "ScrollHoriz") (jfalse s4 "pd2")
+                    (jfalse s4 "tap") (equal (j/jget-str s4 "pe" "") "Idle"))
+               "Suite 4 horizontal-inside-vertical swipe failed")
+          (pass-suite p3 "4. Horizontal-inside-vertical swipe locks ScrollHoriz without hijacking chrome/feed"))))))
+
+;; Build node-id -> parent-id and node-id -> rect-vec lookup maps from layout rects vector.
+(def- build-rect-maps ((rects (vec any)) (i i64) (by-id (map i64 (vec any))) (par (map i64 i64)))
+    -> (pair (map i64 (vec any)) (map i64 i64))
+  (if (fx>= i (len rects))
+    (cons by-id par)
+    (let* ((r (at rects i))
+           (id (int (at r 0)))
+           (p (int (at r 2))))
+      (build-rect-maps rects (fx+ i 1) (put by-id id r) (put par id p)))))
+
+;; True when node-id is anc-id or a descendant of anc-id using parent map par.
+(def- descendant-p ((par (map i64 i64)) (anc-id i64) (cur i64)) -> bool
+  (cond
+    ((fx= cur 0) nil)
+    ((fx= cur anc-id) t)
+    ((has par cur) (descendant-p par anc-id (get par cur)))
+    (t nil)))
+
+;; Front-to-back hit-test returning the topmost non-caps rect id covering (px, py), or 0 if none.
+(def- elem-from-point ((rects (vec any)) (i i64) (px f64) (py f64) (hit i64)) -> i64
+  (if (fx>= i (len rects))
+    hit
+    (let* ((r (at rects i))
+           (x (to-f64 (at r 3))) (y (to-f64 (at r 4)))
+           (w (to-f64 (at r 5))) (h (to-f64 (at r 6)))
+           (is-caps (fx= (int (at r 8)) 1))
+           (nh (if (and (f64> w 0.0) (f64> h 0.0) (not is-caps)
+                        (f64ge px x) (f64le px (f64+ x w)) (f64ge py y) (f64le py (f64+ y h)))
+                 (int (at r 0))
+                 hit)))
+      (elem-from-point rects (fx+ i 1) px py nh))))
+
+;; Check horizontal overflow and collect visible interactive rects.
+(def- scan-rects ((lbl str) (rects (vec any)) (i i64) (vp-w f64) (vis (list (vec any)))) -> (list (vec any))
+  (if (fx>= i (len rects))
+    (reverse vis)
+    (let* ((r (at rects i))
+           (id (int (at r 0))) (kind (int (at r 1)))
+           (x (to-f64 (at r 3))) (w (to-f64 (at r 5))) (h (to-f64 (at r 6)))
+           (inter (fx= (int (at r 7)) 1)) (is-caps (fx= (int (at r 8)) 1)))
+      (if (and (f64> w 0.0) (f64> h 0.0))
+        (progn
+          (chk (f64ge x -1.0) (cat lbl ": negative x on node " (str id)))
+          (chk (f64le (f64+ x w) (f64+ vp-w 1.0)) (cat lbl ": horizontal overflow on node " (str id)))
+          (if (and inter (not is-caps))
+            (let ((min-h (if (fx= kind 7) 24.0 39.5)))
+              (chk (and (f64ge h min-h) (f64ge w 24.0)) (cat lbl ": undersized target node " (str id)))
+              (scan-rects lbl rects (fx+ i 1) vp-w (cons r vis)))
+            (scan-rects lbl rects (fx+ i 1) vp-w vis)))
+        (scan-rects lbl rects (fx+ i 1) vp-w vis)))))
+
+;; Group visible interactive rects by parent id into (cons parent-ids map) for same-parent overlap checks.
+(def- group-by-parent ((vis (list (vec any))) (pks (list i64)) (acc (map i64 (list (vec any)))))
+  -> (pair (list i64) (map i64 (list (vec any))))
+  (if (null vis)
+    (cons pks acc)
+    (let* ((r (car vis))
+           (pid (int (at r 2)))
+           (ex (has acc pid))
+           (cur (if ex (get acc pid) nil))
+           (pks2 (if ex pks (cons pid pks))))
+      (group-by-parent (cdr vis) pks2 (put acc pid (cons r cur))))))
+
+;; Verify no two interactive rects in the same parent group overlap.
+(def- check-sib-pair ((lbl str) (a (vec any)) (rest (list (vec any)))) -> bool
+  (if (null rest)
+    t
+    (let* ((b (car rest))
+           (ax (to-f64 (at a 3))) (ay (to-f64 (at a 4))) (aw (to-f64 (at a 5))) (ah (to-f64 (at a 6)))
+           (bx (to-f64 (at b 3))) (by (to-f64 (at b 4))) (bw (to-f64 (at b 5))) (bh (to-f64 (at b 6)))
+           (ox (f64max 0.0 (f64- (f64min (f64+ ax aw) (f64+ bx bw)) (f64max ax bx))))
+           (oy (f64max 0.0 (f64- (f64min (f64+ ay ah) (f64+ by bh)) (f64max ay by)))))
+      (chk (f64= (f64* ox oy) 0.0) (cat lbl ": overlapping sibling controls"))
+      (check-sib-pair lbl a (cdr rest)))))
+
+;; Verify all sibling pairs within one parent group have zero overlap.
+(def- check-group-overlaps ((lbl str) (grp (list (vec any)))) -> bool
+  (if (null grp)
+    t
+    (progn
+      (check-sib-pair lbl (car grp) (cdr grp))
+      (check-group-overlaps lbl (cdr grp)))))
+
+;; Verify zero sibling overlaps across all parent groups.
+(def- check-all-parent-overlaps ((lbl str) (ks (list i64)) (by-par (map i64 (list (vec any))))) -> bool
+  (if (null ks)
+    t
+    (progn
+      (check-group-overlaps lbl (get by-par (car ks)))
+      (check-all-parent-overlaps lbl (cdr ks) by-par))))
+
+;; Verify front-to-back elementFromPoint ownership for every on-screen interactive rect.
+(def- check-vis-invariants ((lbl str) (rects (vec any)) (par (map i64 i64)) (vis (list (vec any))) (vp-h f64)) -> bool
+  (if (null vis)
+    t
+    (let* ((r (car vis))
+           (id (int (at r 0)))
+           (cx (f64+ (to-f64 (at r 3)) (f64/ (to-f64 (at r 5)) 2.0)))
+           (cy (f64+ (to-f64 (at r 4)) (f64/ (to-f64 (at r 6)) 2.0))))
+      (if (and (f64ge cy 0.0) (f64le cy vp-h))
+        (let ((hit (elem-from-point rects 0 cx cy 0)))
+          (chk (and (not (fx= hit 0)) (descendant-p par id hit))
+               (cat lbl ": elementFromPoint intercepted node " (str id) " by " (str hit))))
+        t)
+      (check-vis-invariants lbl rects par (cdr vis) vp-h))))
+
+;; Run all 4 layout and hit-test invariants on one snapshot; returns node-id -> rect-vec map.
+(def- assert-layout-hit-test ((lbl str) (rects (vec any))) -> (map i64 (vec any))
+  (chk (fx> (len rects) 0) (cat lbl ": empty layout tree"))
+  (let* ((maps (build-rect-maps rects 0 (map) (map)))
+         (vis (scan-rects lbl rects 0 390.0 nil))
+         (grp (group-by-parent vis nil (map))))
+    (chk (not (null vis)) (cat lbl ": no visible interactive controls"))
+    (check-all-parent-overlaps lbl (car grp) (cdr grp))
+    (check-vis-invariants lbl rects (cdr maps) vis 844.0)
+    (car maps)))
+
+;; Find first rect matching text s100 equal to a or b, or raise error if absent.
+(def- find-rect-text ((rects (vec any)) (i i64) (a str) (b str)) -> (vec any)
+  (cond
+    ((fx>= i (len rects)) (error (cat "[FAIL] ui_regression: missing rect with text " a "/" b)))
+    ((let ((t0 (str (at (at rects i) 9)))) (or (equal t0 a) (equal t0 b))) (at rects i))
+    (t (find-rect-text rects (fx+ i 1) a b))))
+
+;; Find first rect whose toggle binding b[5] equals hid, or raise error if absent.
+(def- find-rect-b5 ((rects (vec any)) (i i64) (hid i64)) -> (vec any)
+  (cond
+    ((fx>= i (len rects)) (error (cat "[FAIL] ui_regression: missing rect with b[5]=" (str hid))))
+    ((fx= (int (at (at rects i) 10)) hid) (at rects i))
+    (t (find-rect-b5 rects (fx+ i 1) hid))))
+
+;; Verify all Wasm step status codes (rc===2, flags===1, cmRc===0).
+(def- check-steps-ok ((steps (vec any)) (i i64)) -> bool
+  (if (fx>= i (len steps))
+    t
+    (let ((st (at steps i)))
+      (chk (and (fx= (int (get st "rc")) 2) (fx= (int (get st "flags")) 1) (fx= (int (get st "cmRc")) 0))
+           (cat "showcase step #" (str i) " failed"))
+      (check-steps-ok steps (fx+ i 1)))))
+
+;; Verify every handler dispatch resolved a committed bound node (target id > 0).
+(def- check-bound-targets ((ts (vec any)) (i i64)) -> bool
+  (if (fx>= i (len ts))
+    t
+    (let ((e (at ts i)))
+      (chk (fx> (int (at e 2)) 0)
+           (cat "no committed node bound to slot " (str (int (at e 0))) " handler " (str (int (at e 1)))))
+      (check-bound-targets ts (fx+ i 1)))))
+
+;; Verify Suites 5..8 on the live compiled AOT showcase snapshots.
+(def- check-showcase ((sc (map str any)) (p0 i64)) -> i64 !io
+  (chk (and (fx= (int (get sc "initRc")) 0) (fx= (int (get sc "regRc")) 0)) "am_wasm_init/register_aot failed")
+  (chk (fx= (len (get sc "boundTargets")) 6) "expected 6 bound handler dispatches")
+  (check-bound-targets (get sc "boundTargets") 0)
+  (check-steps-ok (get sc "steps") 0)
+  (let* ((feed (get sc "feed")) (ft (get feed "texts")) (fr (get feed "rects"))
+         (fby (assert-layout-hit-test "Tab0-Feed" fr))
+         (no-r (find-rect-text fr 0 "NO" "ZO")))
+    (chk (and (has-text ft "TouchKit" 0) (has-text ft "1000 Cards" 0) (has-text ft "500 rows" 0)) "Feed texts missing")
+    (let ((av (get fby (int (at no-r 2)))))
+      (chk (and (f64ge (to-f64 (at av 5)) 33.5) (f64ge (to-f64 (at av 6)) 33.5)) "Feed avatar < 34pt"))
+    (let* ((p5 (pass-suite p0 "5. Live AOT showcase Feed tab (390x844): zero overflow, >=40px targets, elementFromPoint, 34pt avatar"))
+           (gal (get sc "gallery")) (gt (get gal "texts")) (gr (get gal "rects"))
+           (_g1 (assert-layout-hit-test "Tab1-Gallery" gr))
+           (atog (find-rect-b5 gr 0 90))
+           (hlbl (find-rect-text gr 0 "Haptics" "Haptics"))
+           (gd (get sc "galleryDark")) (gdt (get gd "texts"))
+           (_g2 (assert-layout-hit-test "Tab1-Gallery-Dark" (get gd "rects"))))
+      (chk (and (has-text gt "Buttons & Badges" 0) (has-text gt "Inputs & Controls" 0)
+                (has-text gt "Sheets, Dialogs & Toasts" 0)) "Gallery texts missing")
+      (chk (f64ge (f64- (to-f64 (at hlbl 3)) (f64+ (to-f64 (at atog 3)) (to-f64 (at atog 5)))) 11.5)
+           "Alerts->Haptics gap < 12px")
+      (chk (has-text (get sc "galleryOffTexts") "OFF" 0) "toggle state transition failed")
+      (chk (has-text gdt "Dark" 0) "theme cycle Light -> Dark failed")
+      (let* ((p6 (pass-suite p5 "6. Live AOT showcase Gallery tab: real state transitions, 12pt toggle spacing, hit-test & theme cycle"))
+             (mod (get sc "modal")) (am (get sc "afterModal")))
+        (chk (fx= (int (get mod "presLen")) 1) "Sheet M presentation must mount")
+        (chk (has-text-sub (get mod "texts") "Sheet Detent" 0) "Sheet title missing")
+        (assert-layout-hit-test "Modal-Sheet-M" (get mod "rects"))
+        (chk (fx= (int (get am "presLen")) 0) "Sheet M must pop cleanly")
+        (assert-layout-hit-test "Tab1-After-Modal-Close" (get am "rects"))
+        (let* ((p7 (pass-suite p6 "7. Live AOT showcase Modal Sheet open -> hit-test isolation -> origin-checked Close"))
+               (svc (get sc "services")) (st (get svc "texts")))
+          (chk (and (has-text st "Caps & Services" 0) (has-text st "27 Icons (Tier A + B)" 0)) "Services texts missing")
+          (assert-layout-hit-test "Tab2-Services" (get svc "rects"))
+          (pass-suite p7 "8. Live AOT showcase Services tab: 27-icon catalog + capability chips pass layout & hit-test"))))))
+
+;; Verify Suite 9 optional Playwright WebKit gate (failing closed when --require-webkit is set).
+(def- check-webkit ((wk (map str any)) (req-wk bool) (p0 i64)) -> i64 !io
+  (if (not (jtrue wk "installed"))
+    (if req-wk
+      (error "Playwright WebKit required (--require-webkit) but 'playwright' package is not installed")
+      (progn
+        (print "  [INFO] Playwright WebKit not installed on this headless Linux host (run with --require-webkit where installed)")
+        p0))
+    (let ((dc (get wk "domCheck")))
+      (chk (jfalse dc "overflow") "WebKit scrollWidth > clientWidth")
+      (chk (fx> (int (get dc "buttonCount")) 0) "WebKit rendered zero visible buttons")
+      (chk (fx= (int (get dc "intercepted")) 0) "WebKit elementFromPoint intercepted")
+      (pass-suite p0 "9. Playwright WebKit (hasTouch: true, 390x844): real DOM scrollWidth, elementFromPoint, & touch traces"))))
+
+;; Entrypoint building the AOT showcase bundle, running ui_regression_shim.mjs under node, and checking all suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((req-wk (has-flag (cdr (sys-argv)) "--require-webkit"))
+         (node (sh/sys-which "node")))
+    (if (null node)
+      (progn (print "[SKIP] tests/touch_kit/test_ui_regression.aln: node not found") 0)
+      (progn
+        (print "Running AlienTouch Kit Standing UI Regression Gate...")
+        (sh/with-temp-dir "tk_ui_reg"
+          (lambda ((tdir str)) -> i64
+            (let* ((b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                         "examples/touch_kit_showcase/build_web.aln" "--out" tdir) ""))
+                   (_b (chk (fx= (at b 0) 0) (cat "build_web.aln failed: " (at b 2))))
+                   (r (sh/exec-cmd (list node "tests/touch_kit/ui_regression_shim.mjs" tdir) ""))
+                   (_r (chk (fx= (at r 0) 0) (cat "ui_regression_shim.mjs failed: " (at r 1) "\n" (at r 2))))
+                   (dec (j/decode (s/trim (at r 1))))
+                   (_d (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec)))))
+                   (doc (cdr dec))
+                   (p4 (check-gestures (get doc "gestures")))
+                   (p8 (check-showcase (get doc "showcase") p4))
+                   (ptot (check-webkit (get doc "webkit") req-wk p8)))
+              (print (cat "\nALL " (str ptot) " STANDING UI REGRESSION SUITES PASSED!"))
+              0)))))))

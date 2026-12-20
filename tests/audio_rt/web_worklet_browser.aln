@@ -1,0 +1,281 @@
+#!/usr/bin/env alien-run
+;;; tests/audio_rt/web_worklet_browser.aln -- Pure-Alien [BROWSER] AudioWorklet + OfflineAudioContext
+;;; & Real Studio certification runner (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md section 5.1).
+;;; Owns CLI parsing, cert.html template, browser discovery, independent Jury/RBJ EQ oracle math,
+;;; Studio CSP/COOP/COEP/19-module assertions, and browser REPORT verification, delegating only
+;;; Node HTTP/Worklet/Playwright/CDP host bridging to tests/audio_rt/web_worklet_browser_shim.mjs.
+
+(import ml.math_pure :as m)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Raise a descriptive error when ok is false.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] [BROWSER] " msg))))
+
+;; True when JSON map m has key with strict JSON boolean true.
+(def- jtrue ((m (map str any)) (k str)) -> bool
+  (and (has m k) (eq (get m k) '__sjson_true)))
+
+;; Convert a JSON number (int or f64) to f64.
+(def- to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
+
+;; Inclusive f64 <= failing closed on NaN.
+(def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Absolute difference between two f64 numbers.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Locate repo root containing ext/audio_rt/web/adsp_main.mjs.
+(def- find-root ((dir (? str))) -> str !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/audio_rt/web/adsp_main.mjs")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root p))))))
+
+;; Build the browser OfflineAudioContext AudioWorklet certification HTML page with __ADSP_MODE__ placeholder.
+(def- cert-html-template () -> str
+  (cat
+    "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Alien audio_rt [BROWSER] Cert</title></head>\n"
+    "<body><pre id=\"out\">running...</pre>\n<script type=\"module\">\n"
+    "import { createAdspWorklet, detectVariant } from \"/web/adsp_main.mjs\";\n"
+    "import { ADSP_OK, EV_FLAG_SINGLE, EV_PARAM } from \"/web/adsp_ring.mjs\";\n"
+    "const MODE = __ADSP_MODE__;\n"
+    "const REPORT = { mode: MODE, crossOriginIsolated: !!globalThis.crossOriginIsolated, checks: [], rtf: {}, errors: [] };\n"
+    "function assert(c, m) { if (!c) throw new Error(\"ASSERT FAILED [\" + MODE + \"]: \" + m); REPORT.checks.push(m); }\n"
+    "async function fetchJson(u) { const r = await fetch(u); if (!r.ok) throw new Error(u + \" -> \" + r.status); return r.json(); }\n"
+    "async function fetchBytes(u) { const r = await fetch(u); if (!r.ok) throw new Error(u + \" -> \" + r.status); return new Uint8Array(await r.arrayBuffer()); }\n"
+    "async function loadArtifacts(k) {\n"
+    "  const [manifest, wasmShared, wasmUnshared] = await Promise.all([fetchJson(\"/bundles/\"+k+\".manifest.json\"), fetchBytes(\"/bundles/\"+k+\".shared.wasm\"), fetchBytes(\"/bundles/\"+k+\".unshared.wasm\")]);\n"
+    "  return { manifest, wasmShared, wasmUnshared };\n}\n"
+    "function sendParamPairs(h, pairs) {\n"
+    "  if (h.variant === \"shared\") {\n"
+    "    const w = Math.max(0, h.producer.position());\n"
+    "    assert(h.producer.pushBatch(pairs.map(({id, value}) => ({kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: id>>>0, when: w, group: 0, value}))) === ADSP_OK, \"shared pushBatch\");\n"
+    "  } else {\n"
+    "    for (const {id, value} of pairs) assert(h.producer.enqueueUnit([{kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: id>>>0, offset: 0, group: 0, value}]) === ADSP_OK, \"unshared enqueueUnit\");\n"
+    "  }\n}\n"
+    "async function runOfflineKernel(key, { sr = 48000, frames = 48000, inCh = 2, outCh = 2, setupParams = null, sendEvents = null }) {\n"
+    "  const { manifest, wasmShared, wasmUnshared } = await loadArtifacts(key);\n"
+    "  const picked = detectVariant(wasmShared, wasmUnshared), want = MODE === \"shared\" ? \"shared\" : \"unshared\";\n"
+    "  assert(picked && picked.variant === want, key + \": detectVariant==\" + want);\n"
+    "  const ctx = new OfflineAudioContext(outCh, frames, sr);\n"
+    "  await ctx.audioWorklet.addModule(\"/web/adsp_processor.mjs\");\n"
+    "  const handle = await createAdspWorklet(ctx, manifest, { wasmShared, wasmUnshared }, { processorName: \"adsp-audio-worklet\", setupParams });\n"
+    "  if (inCh > 0) {\n"
+    "    const inBuf = ctx.createBuffer(inCh, frames, sr);\n"
+    "    for (let c = 0; c < inCh; c++) { const ch = inBuf.getChannelData(c); for (let i = 0; i < frames; i++) ch[i] = 0.5 * Math.sin((2 * Math.PI * (440 + c * 110) * i) / sr); }\n"
+    "    const src = ctx.createBufferSource(); src.buffer = inBuf; src.connect(handle.inputGains[0]); src.start(0);\n"
+    "  }\n"
+    "  handle.node.connect(ctx.destination); if (sendEvents) sendEvents(handle);\n"
+    "  const t0 = performance.now(), rendered = await ctx.startRendering(), wallMs = Math.max(0.01, performance.now() - t0);\n"
+    "  REPORT.rtf[key] = Number((((frames / sr) * 1000) / wallMs).toFixed(2));\n"
+    "  let energy = 0, maxAbs = 0;\n"
+    "  for (let c = 0; c < outCh; c++) { const ch = rendered.getChannelData(c); for (let i = 0; i < ch.length; i++) { const v = ch[i]; if (!Number.isFinite(v)) throw new Error(\"non-finite\"); energy += v * v; maxAbs = Math.max(maxAbs, Math.abs(v)); } }\n"
+    "  await handle.retire(); return { energy, maxAbs };\n}\n"
+    "async function main() {\n"
+    "  if (MODE === \"shared\") { assert(globalThis.crossOriginIsolated === true, \"COOP/COEP\"); assert(typeof SharedArrayBuffer === \"function\", \"SAB\"); }\n"
+    "  else { assert(globalThis.crossOriginIsolated !== true, \"non-isolated\"); }\n"
+    "  const gm = await runOfflineKernel(\"gain_mix\", { sr: 48000, frames: 24000, inCh: 2, outCh: 2, setupParams: [{ id: 0, value: 0.5 }, { id: 1, value: 0.25 }] });\n"
+    "  assert(gm.maxAbs > 0.2 && gm.maxAbs < 0.3, \"gain_mix peak ~0.25\");\n"
+    "  const bq = await runOfflineKernel(\"biquad8\", { sr: 48000, frames: 24000, inCh: 2, outCh: 2 });\n"
+    "  assert(bq.energy > 10.0, \"biquad8 non-zero energy\");\n"
+    "  const syn = await runOfflineKernel(\"synth64\", { sr: 48000, frames: 48000, inCh: 0, outCh: 2, sendEvents: (h) => sendParamPairs(h, [{id:0,value:261.63/48000},{id:64,value:0.8},{id:1,value:329.63/48000},{id:65,value:0.7},{id:2,value:392.0/48000},{id:66,value:0.7}]) });\n"
+    "  assert(syn.energy > 1.0, \"synth64 polyphonic audio\");\n"
+    "  let rej64 = false; const ctxRec = new OfflineAudioContext(2, 4096, 48000); await ctxRec.audioWorklet.addModule(\"/web/adsp_processor.mjs\");\n"
+    "  try { const a64 = await loadArtifacts(\"gain_mix_64\"); assert(Boolean(detectVariant(a64.wasmShared, a64.wasmUnshared)), \"gain_mix_64 variant\"); await createAdspWorklet(ctxRec, a64.manifest, { wasmShared: a64.wasmShared, wasmUnshared: a64.wasmUnshared }, { processorName: \"adsp-audio-worklet\" }); } catch (_) { rej64 = true; }\n"
+    "  assert(rej64, \"gain_mix_64 rejected\");\n"
+    "  const aOk = await loadArtifacts(\"gain_mix\"); assert(Boolean(detectVariant(aOk.wasmShared, aOk.wasmUnshared)), \"gain_mix recovery variant\");\n"
+    "  const recH = await createAdspWorklet(ctxRec, aOk.manifest, { wasmShared: aOk.wasmShared, wasmUnshared: aOk.wasmUnshared }, { processorName: \"adsp-audio-worklet\" });\n"
+    "  recH.node.connect(ctxRec.destination); await ctxRec.startRendering(); await recH.retire();\n"
+    "  assert(true, \"recovered on same AudioContext\"); REPORT.ok = true;\n}\n"
+    "main().catch((e) => { REPORT.ok = false; REPORT.errors.push(String(e?.stack || e)); }).finally(() => {\n"
+    "  document.getElementById(\"out\").textContent = JSON.stringify(REPORT, null, 2); globalThis.__ADSP_CERT_RESULT__ = REPORT;\n});\n"
+    "</script></body></html>\n"))
+
+;; Independent Pure-Alien EQ band oracle: < 500 Hz Jury-stable 1st-order shelf, >= 500 Hz RBJ peaking (q = 1.2).
+(def- eq-oracle-band ((freq f64) (g-db f64)) -> (vec f64)
+  (let ((pi 3.141592653589793)
+        (ln10 2.302585092994046))
+    (if (f64< freq 500.0)
+      (let* ((g (m/exp (f64* (f64/ g-db 20.0) ln10)))
+             (p0 (m/exp (f64/ (f64* -2.0 (f64* pi freq)) 48000.0)))
+             (p
+               (cond
+                 ((f64> p0 0.985) 0.985)
+                 ((f64< p0 0.5) 0.5)
+                 (t p0))))
+        (vec (f64+ 1.0 (f64* (f64- g 1.0) (f64- 1.0 p))) (f64- 0.0 p) 0.0 (f64- 0.0 p) 0.0))
+      (let* ((a (m/exp (f64* (f64/ g-db 40.0) ln10)))
+             (w0 (f64/ (f64* 2.0 (f64* pi freq)) 48000.0))
+             (al (f64/ (m/sin w0) 2.4))
+             (a0 (f64+ 1.0 (f64/ al a))))
+        (vec (f64/ (f64+ 1.0 (f64* al a)) a0) (f64/ (f64* -2.0 (m/cos w0)) a0) (f64/ (f64- 1.0 (f64* al a)) a0)
+             (f64/ (f64* -2.0 (m/cos w0)) a0) (f64/ (f64- 1.0 (f64/ al a)) a0))))))
+
+;; Verify all 8 EQ bands' admissibility and exact coefficient parity against the independent Pure-Alien oracle.
+(def- verify-eq-bands ((fv str) (bank (vec any)) (adm (vec any)) (freqs (list f64)) (gains (list f64)) (sct i64)) -> bool
+  (if (null freqs)
+    t
+    (let* ((want (eq-oracle-band (car freqs) (car gains)))
+           (off (fx* sct 5)))
+      (chk (eq (at adm sct) '__sjson_true) (cat "studio EQ band " (str sct) " not admissible (" fv ")"))
+      (chk (and (f64le (f64-abs (f64- (to-f64 (at bank off)) (at want 0))) 1.0e-6)
+                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 1))) (at want 1))) 1.0e-6)
+                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 2))) (at want 2))) 1.0e-6)
+                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 3))) (at want 3))) 1.0e-6)
+                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 4))) (at want 4))) 1.0e-6))
+           (cat "studio EQ band " (str sct) " coeff mismatch (" fv ")"))
+      (verify-eq-bands fv bank adm (cdr freqs) (cdr gains) (fx+ sct 1)))))
+
+;; Verify headless studio/cert contract checks for one variant (shared or unshared).
+(def- verify-variant-contract ((fv str) (v (map str any))) -> bool
+  (let ((gmo (get v "gmOut"))
+        (freqs (list 60.0 170.0 350.0 1000.0 2500.0 5000.0 10000.0 14000.0))
+        (gains (list 6.0 -6.0 3.0 -3.0 6.0 -6.0 3.0 -3.0)))
+    (chk (not (jtrue v "badProcName")) (cat "unexpected processorName (" fv ")"))
+    (chk (equal (j/jget-str v "picked" "") fv) (cat "detectVariant mismatch for " fv))
+    (chk (jtrue v "gmHasIn") (cat "gain_mix missing inputGains[0] (" fv ")"))
+    (chk (and (f64le (f64-abs (f64- (to-f64 (at gmo 0)) 0.25)) 1.0e-4)
+              (f64le (f64-abs (f64- (to-f64 (at gmo 1)) 0.125)) 1.0e-4))
+         (cat "gain_mix setupParams scaling failed (" fv ")"))
+    (chk (fx= (int (get v "brc")) 0) (cat "studio sendBankUpdate failed (" fv ")"))
+    (chk (f64le (to-f64 (get v "flatMaxDiff")) 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
+    (verify-eq-bands fv (get v "eqBank") (get v "eqAdm") freqs gains 0)
+    (chk (and (fx= (int (get v "eqRc")) 0) (f64le (to-f64 (get v "eqMaxDiff")) 1.0e-4))
+         (cat "studio EQ sendBankUpdate mismatch (" fv ")"))
+    (chk (fx= (int (get v "prc")) 0) (cat "studio sendParamEvents failed (" fv ")"))
+    (chk (and (f64= (to-f64 (get v "pkBoot")) 0.0) (f64> (to-f64 (get v "pkNote")) 1.0e-3))
+         (cat "studio synth64 boot silence / note audibility failed (" fv ")"))
+    (chk (jtrue v "rej64") (cat "gain_mix_64 must fail closed (" fv ")"))))
+
+;; Verify self-check JSON payload for bundle servers and/or Studio server.
+(def- verify-self-check ((doc (map str any))) -> i64 !io
+  (if (has doc "bundle")
+    (let* ((b (get doc "bundle"))
+           (html (j/jget-str b "htmlIso" ""))
+           (ct (get b "contract"))
+           (vs (get ct "variants")))
+      (chk (and (equal (j/jget-str b "isoCoop" "") "same-origin")
+                (equal (j/jget-str b "isoCoep" "") "require-corp")
+                (equal (j/jget-str b "stdCoop" "") ""))
+           "COOP/COEP header verification failed")
+      (chk (jtrue b "webOk") "Failed to serve /web/adsp_processor.mjs")
+      (chk (and (not (s/contains html "adsp-processor")) (not (s/contains html "inputNodes"))
+                (s/contains html "createAdspWorklet(ctx, manifest,") (s/contains html "handle.inputGains[0]"))
+           "cert HTML failed worklet API contract check")
+      (verify-variant-contract "shared" (get vs "shared"))
+      (verify-variant-contract "unshared" (get vs "unshared"))
+      (chk (and (jtrue ct "convOk") (jtrue ct "convMatch")) "convolver_1s setupTables check failed")
+      (print "[OK] [BROWSER] local COOP/COEP + MessagePort bundle servers & headless studio/cert contract verified"))
+    nil)
+  (if (has doc "studio")
+    (let* ((st (get doc "studio"))
+           (html (j/jget-str st "html" "")))
+      (chk (jtrue st "htmlOk") "Studio index.html HTTP check failed")
+      (chk (and (s/contains html "Content-Security-Policy") (not (s/contains html "frame-ancestors")))
+           "Studio index.html CSP self-check failed")
+      (chk (and (equal (j/jget-str st "isoCoop" "") "same-origin")
+                (equal (j/jget-str st "isoCoep" "") "require-corp"))
+           "Studio isolated server COOP/COEP header check failed")
+      (chk (and (jtrue st "manOk") (fx= (int (get st "modCount")) 19) (jtrue st "modsOk")
+                (fx= (int (get st "workerCount")) 2) (jtrue st "workersOk"))
+           "Studio 19 audited + 2 worker wasm32 modules self-check failed")
+      (print "[OK] [BROWSER] local Studio server verified (index.html, CSP, 19 audited + 2 worker wasm32 modules)"))
+    nil)
+  0)
+
+;; Verify live browser certification result entries.
+(def- verify-browser-results ((rs (vec any)) (i i64)) -> i64 !io
+  (if (fx>= i (len rs))
+    0
+    (let* ((r (at rs i))
+           (eng (j/jget-str r "engine" ""))
+           (mode (j/jget-str r "mode" ""))
+           (errs (get r "errors"))
+           (chks (get r "checks")))
+      (chk (and (jtrue r "ok") (fx= (len errs) 0))
+           (cat "[BROWSER:" eng ":" mode "] failed: " (j/encode errs)))
+      (print (cat "[OK] [BROWSER:" eng ":" mode "] " (str (len chks)) " checks PASSED; RTF=" (j/encode (get r "rtf"))))
+      (verify-browser-results rs (fx+ i 1)))))
+
+;; Probe host Chrome/Chromium binary via env vars and PATH.
+(def- find-chrome () -> str (!fs-ro !exec)
+  (let* ((c1 (or (sh/getenv "CHROME_BIN") ""))
+         (c2 (or (sh/getenv "CHROMIUM_BIN") ""))
+         (cands (list c1 c2 "google-chrome" "google-chrome-stable" "chromium" "chromium-browser"
+                      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")))
+    (find-chrome-loop cands)))
+
+;; Return first existing executable candidate path or "".
+(def- find-chrome-loop ((cs (list str))) -> str (!fs-ro !exec)
+  (if (null cs)
+    ""
+    (let ((c (car cs)))
+      (cond
+        ((equal c "") (find-chrome-loop (cdr cs)))
+        ((and (s/starts-with c "/") (sh/file-p c)) c)
+        (t (let ((w (sh/which c))) (if (and (not (null w)) (not (equal w ""))) w (find-chrome-loop (cdr cs)))))))))
+
+;; Parse CLI arguments into #(specPath studioDir requireBrowser browser selfCheck).
+(def- parse-args ((xs (list str)) (sp str) (sd str) (req bool) (br str) (sc bool)) -> (vec any)
+  (if (null xs)
+    (vec sp sd req br sc)
+    (let ((a (car xs)))
+      (cond
+        ((equal a "--require-browser") (parse-args (cdr xs) sp sd t br sc))
+        ((equal a "--self-check") (parse-args (cdr xs) sp sd req br t))
+        ((equal a "--browser")
+         (if (null (cdr xs)) (error "dangling --browser flag") (parse-args (cdr (cdr xs)) sp sd req (car (cdr xs)) sc)))
+        ((equal a "--studio-dir")
+         (if (null (cdr xs)) (error "dangling --studio-dir flag") (parse-args (cdr (cdr xs)) sp (car (cdr xs)) req br sc)))
+        ((s/starts-with a "-") (error (cat "unknown option: " a)))
+        ((equal sp "") (parse-args (cdr xs) a sd req br sc))
+        (t (error (cat "unexpected positional argument: " a)))))))
+
+;; CLI entrypoint driving web_worklet_browser_shim.mjs under node and verifying all results in Pure Alien.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((opts (parse-args (cdr (sys-argv)) "" "" nil "auto" nil))
+         (sp (str (at opts 0)))
+         (sd (str (at opts 1)))
+         (req-br (if (at opts 2) t nil))
+         (br (str (at opts 3)))
+         (sc (if (at opts 4) t nil))
+         (root (find-root (sh/cwd)))
+         (node (or (sh/which "node") "")))
+    (cond
+      ((and (equal sp "") (equal sd ""))
+       (print-err "Usage: web_worklet_browser.aln [<worklet_spec.json>] [--studio-dir <dir>] [--require-browser] [--browser auto|chromium|firefox|webkit] [--self-check]")
+       2)
+      ((equal node "")
+       (print "[SKIP] [BROWSER] node not found on PATH")
+       (if req-br 1 0))
+      (t
+       (sh/with-temp-dir "adsp-br-runner"
+         (lambda ((tdir str)) -> i64
+           (let* ((ch-path (sh/path-join tdir "cert.html"))
+                  (cfg-path (sh/path-join tdir "cfg.json"))
+                  (_w1 (write-file ch-path (cert-html-template)))
+                  (chrome (if sc "" (find-chrome)))
+                  (cfg (j/encode (map "specPath" sp "studioDir" sd "selfCheck" sc "browser" br
+                                      "certHtmlPath" ch-path "chromeBin" chrome)))
+                  (_w2 (write-file cfg-path cfg))
+                  (shim (sh/path-join root "tests/audio_rt/web_worklet_browser_shim.mjs"))
+                  (r (sh/exec-cmd (list node shim cfg-path) ""))
+                  (rc (at r 0))
+                  (out (s/trim (at r 1)))
+                  (err (s/trim (at r 2))))
+             (if (not (fx= rc 0))
+               (progn (print-err (cat "[FAIL] [BROWSER] shim failed (rc=" (str rc) "):\n" out "\n" err)) 1)
+               (let* ((dec (j/decode out))
+                      (_d (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec)))))
+                      (doc (cdr dec)))
+                 (if sc
+                   (verify-self-check doc)
+                   (if (jtrue doc "ran")
+                     (verify-browser-results (get doc "results") 0)
+                     (let ((msg "no Playwright or Chrome/Chromium binary found on host (set CHROME_BIN or install playwright to run live AudioWorklet cert)"))
+                       (if req-br
+                         (progn (print-err (cat "[FAIL] [BROWSER] " msg)) 1)
+                         (progn (print (cat "[SKIP] [BROWSER] " msg)) 0))))))))))))))
