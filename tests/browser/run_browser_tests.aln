@@ -20,7 +20,7 @@
 ;;;  15. Live `--acr` loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E (`examples/alien_browser/https_cors_sri_demo.aln`)
 ;;;  16. Live `--acr` loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E (`examples/alien_browser/v8_e2e_demo.aln`)
 ;;;  17. AlienBrowser V15 AlienNet `anet-5` Mock Bridge + ADMC v1/v2 + BM25 Omnibox (`tests/browser/test_browser_anet5_mock.aln`, >= 53 checks) + Wave 21C `a11y-lint --strict` & Demo (`examples/alien_browser/touch_browser_demo.aln`)
-;;;  18. AlienBrowser V15 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v14.c` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
+;;;  18. AlienBrowser V17 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v17.c` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
 ;;;  19. AlienBrowser V15 Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
 ;;;  20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E Gate
 ;;; Every build artifact goes to a private per-run sh/with-temp-dir directory, so concurrent runs never collide.

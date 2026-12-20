@@ -125,19 +125,8 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
-function bytesToBase64(bytes) {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 4096) {
-    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 4096)));
-  }
-  return btoa(bin);
-}
-
-function base64ToBytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function bytesFromBase64(b64) {
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 
 function isAmlSource(src) {
@@ -168,11 +157,7 @@ function normalizeUrl(raw) {
 }
 
 function resolveHref(href, base) {
-  try {
-    return new URL(href, base).href;
-  } catch {
-    return href;
-  }
+  try { return new URL(href, base).href; } catch { return href; }
 }
 
 export function isPdfBytes(bytes) {
@@ -182,72 +167,6 @@ export function isPdfBytes(bytes) {
 
 export function isPdfUrlOrType(url, type) {
   return /application\/pdf/i.test(type || "") || /\.pdf(?:\?|#|$)/i.test(url || "");
-}
-
-// Minimal valid %PDF-1.4 document with Title, readable text lines, and a safe HTTPS link for `about:pdf`.
-function buildSamplePdfBytes() {
-  const stream = [
-    "BT /F1 14 Tf 40 720 Td",
-    "(AlienBrowser V10 Zero-Cap PDF Viewer) Tj 0 -24 Td",
-    "(Parsed and rendered 100% inside alien_browser.wasm with 0 Wasm imports.) Tj 0 -20 Td",
-    "(No browser PDF plugin, no JavaScript execution, <= 4 MiB / <= 32 pages.) Tj 0 -20 Td",
-    "(Drag and drop any local .pdf file onto the viewport to inspect it safely.) Tj 0 -24 Td",
-    "(Safe link: https://example.com/) Tj",
-    "ET",
-  ].join("\n");
-  const objs = [
-    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-    `4 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`,
-    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    "6 0 obj\n<< /Title (AlienBrowser V10 Zero-Cap PDF) >>\nendobj\n",
-  ];
-  let out = "%PDF-1.4\n";
-  const offs = [0];
-  for (const o of objs) {
-    offs.push(out.length);
-    out += o;
-  }
-  const xrefPos = out.length;
-  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i < offs.length; i++) out += `${String(offs[i]).padStart(10, "0")} 00000 n \n`;
-  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Info 6 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
-  return TE.encode(out);
-}
-
-// Synthesize a clean 1.2s 22050 Hz 16-bit mono PCM WAV (C-major + 440 Hz chime) for `about:audio`.
-function buildDemoWavBytes() {
-  const rate = 22050;
-  const frames = Math.floor(rate * 1.2);
-  const dataBytes = frames * 2;
-  const buf = new ArrayBuffer(44 + dataBytes);
-  const dv = new DataView(buf);
-  const u8 = new Uint8Array(buf);
-  const putStr = (off, s) => { for (let i = 0; i < s.length; i++) u8[off + i] = s.charCodeAt(i); };
-  putStr(0, "RIFF");
-  dv.setUint32(4, 36 + dataBytes, true);
-  putStr(8, "WAVE");
-  putStr(12, "fmt ");
-  dv.setUint32(16, 16, true);
-  dv.setUint16(20, 1, true); // PCM
-  dv.setUint16(22, 1, true); // mono
-  dv.setUint32(24, rate, true);
-  dv.setUint32(28, rate * 2, true);
-  dv.setUint16(32, 2, true);
-  dv.setUint16(34, 16, true);
-  putStr(36, "data");
-  dv.setUint32(40, dataBytes, true);
-  const freqs = [261.63, 329.63, 392.0, 440.0];
-  for (let i = 0; i < frames; i++) {
-    const t = i / rate;
-    const env = Math.min(1, t / 0.03) * Math.exp(-2.2 * t);
-    let s = 0;
-    for (const f of freqs) s += Math.sin(2 * Math.PI * f * t);
-    const v = Math.max(-32767, Math.min(32767, Math.round((s / freqs.length) * env * 22000)));
-    dv.setInt16(44 + i * 2, v, true);
-  }
-  return u8;
 }
 
 // ---------------------------------------------------------------------------
@@ -377,133 +296,39 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 </html>`;
 }
 
-function audioDemoHtml() {
-  const c = themeColors();
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Zero-Trust WAV Audio</title>
-<style>
-body { margin: 0; padding: 48px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
-main { max-width: 680px; margin: 0 auto; }
-h1 { font-size: 32px; margin: 0 0 12px; }
-p { color: ${c.muted}; }
-.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; margin: 16px 0; }
-code { font-family: monospace; font-size: 14px; color: ${c.accent}; }
-a { color: ${c.accent}; }
-</style>
-</head>
-<body>
-<main>
-<h1>Zero-Trust WAV PCM Player</h1>
-<p>The synthesized 440 Hz + C-major chord WAV buffer below is decoded strictly inside <code>alien_browser_media.wasm</code> with zero browser codec parsing.</p>
-<div class="card">
-<p><b>Verified Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio playback.</p>
-<p>Use the player pill at the bottom of the viewport to play or pause the decoded stream.</p>
-</div>
-<p><a href="aml://home">Back to Home</a> &middot; <a href="about:pdf">Try Zero-Cap PDF Viewer</a></p>
-</main>
-</body>
-</html>`;
-}
-
 function htmlJsDemo() {
   const c = themeColors();
-  return `<!doctype html>
-<html>
-<head>
-<title>Interactive JS-DOM Demo</title>
-<style>
-body { margin: 0; padding: 36px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
-main { max-width: 700px; margin: 0 auto; }
-h1 { font-size: 32px; margin: 0 0 10px; }
-p { color: ${c.muted}; }
-.row { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
-button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 16px; font-size: 15px; font-weight: bold; }
-#out { padding: 16px; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; background: ${c.card}; font-family: monospace; font-size: 14px; color: ${c.fg}; }
-.ready { background: #d1fae5 !important; border-left: 4px solid #059669 !important; }
-.chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; }
-.chip { display: block; padding: 6px 6px; text-align: center; border-radius: 999px; border: 1px solid ${c.border}; background: ${c.card}; font-family: monospace; font-size: 11px; color: ${c.accent}; }
-.active { background: #0f766e; color: #ffffff; border-color: #2dd4bf; }
-code { font-family: monospace; color: ${c.accent}; }
-a { color: ${c.accent}; }
-</style>
-</head>
-<body>
-<main>
+  return `<!doctype html><html><head><title>Interactive JS-DOM Demo</title><style>
+body{margin:0;padding:36px 24px;background:${c.bg};color:${c.fg};font-family:sans-serif;font-size:16px;line-height:1.5;}
+main{max-width:700px;margin:0 auto;}h1{font-size:32px;margin:0 0 10px;}p{color:${c.muted};}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0;}
+button{background:${c.btn};color:#fff;border:1px solid ${c.btnBdr};border-radius:10px;padding:10px 16px;font-size:15px;font-weight:bold;}
+#out{padding:16px;border:1px solid ${c.border};border-left:3px solid ${c.accent};border-radius:10px;background:${c.card};font-family:monospace;font-size:14px;color:${c.fg};}
+.ready{background:#d1fae5!important;border-left:4px solid #059669!important;}
+.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0;}
+.chip{display:block;padding:6px;text-align:center;border-radius:999px;border:1px solid ${c.border};background:${c.card};font-family:monospace;font-size:11px;color:${c.accent};}
+.active{background:#0f766e;color:#fff;border-color:#2dd4bf;}code{font-family:monospace;color:${c.accent};}a{color:${c.accent};}
+</style></head><body><main>
 <h1>Interactive JS-DOM Demo</h1>
 <p>Triggers lazy <code>alien_browser_js.wasm</code> (0 imports) on demand for <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
-<div class="row">
-<button id="a">Toggle classList + dataset</button>
-<button id="b">Count .chip elements</button>
-<button id="c">Reset</button>
-</div>
+<div class="row"><button id="a">Toggle classList + dataset</button><button id="b">Count .chip elements</button><button id="c">Reset</button></div>
 <div id="out" data-clicks="0">Booting lazy JS-DOM engine...</div>
 <div class="chips"><div class="chip">classList</div><div class="chip">dataset</div><div class="chip">setTimeout</div><div class="chip">fetch()</div></div>
-<p><a href="aml://home">Back to Home</a></p>
-</main>
-<script>
-var n = 0;
-var out = document.getElementById("out");
-setTimeout(function() {
-  var cfg = JSON.parse('{"tier":"4-tier-lazy","sandbox":"0-imports"}');
-  out.classList.add("ready");
-  out.textContent = "Ready: " + JSON.stringify(cfg).split(",").join(", ");
-}, 0);
-document.getElementById("a").addEventListener("click", function() {
-  n = n + 1;
-  out.classList.toggle("active");
-  out.dataset.clicks = String(n);
-  out.textContent = "clicks=" + out.dataset.clicks + " active=" + out.classList.contains("active");
-  console.log("js-dom toggle n=" + n);
-});
-document.getElementById("b").addEventListener("click", function() {
-  var chips = document.querySelectorAll(".chip");
-  out.textContent = "querySelectorAll(.chip) matched " + chips.length + " elements";
-});
-document.getElementById("c").addEventListener("click", function() {
-  n = 0;
-  out.classList.remove("active");
-  out.dataset.clicks = "0";
-  out.textContent = "Reset complete";
-});
+<p><a href="aml://home">Back to Home</a></p></main><script>
+var n=0,out=document.getElementById("out");
+setTimeout(function(){var cfg=JSON.parse('{"tier":"4-tier-lazy","sandbox":"0-imports"}');out.classList.add("ready");out.textContent="Ready: "+JSON.stringify(cfg).split(",").join(", ");},0);
+document.getElementById("a").addEventListener("click",function(){n=n+1;out.classList.toggle("active");out.dataset.clicks=String(n);out.textContent="clicks="+out.dataset.clicks+" active="+out.classList.contains("active");console.log("js-dom toggle n="+n);});
+document.getElementById("b").addEventListener("click",function(){var chips=document.querySelectorAll(".chip");out.textContent="querySelectorAll(.chip) matched "+chips.length+" elements";});
+document.getElementById("c").addEventListener("click",function(){n=0;out.classList.remove("active");out.dataset.clicks="0";out.textContent="Reset complete";});
 console.log("html-js-demo ready");
-</script>
-</body>
-</html>`;
-}
-
-function amlDemoSrc() {
-  const c = themeColors();
-  return `(aml 1
-  (head
-    (title "AML Reactive Demo")
-    (caps none)
-    (theme
-      (token bg ${c.bg})
-      (token card ${c.card})
-      (token fg ${c.fg})
-      (style root (bg @bg) (fg @fg) (pad 24px) (gap 14px))
-      (style tile (bg @card) (fg @fg) (pad 16px) (radius 10px) (border 1px ${c.border}))
-      (style btn (bg ${c.btn}) (fg #ffffff) (pad 10px) (radius 8px))))
-  (state (clicks i64 0))
-  (update (on (Inc) (set clicks (+ clicks 1))))
-  (view
-    (page :style root
-      (h1 "AlienBrowser Markup (AML)")
-      (p "Pure S-expressions, formally audited, zero ambient authority.")
-      (btn :style btn :on-tap (Inc) "Click +1")
-      (grid :cols (auto-fit 240px) :gap 12px
-        (box :style tile (h2 "Tier 1 Sandbox") (p "Zero network, zero storage, zero auto-fetch."))
-        (box :style tile (h2 "Reactive State") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`;
+</script></body></html>`;
 }
 
 function builtinPage(url) {
   const key = url.replace(/^aml:\/\//, "").replace(/\/+$/, "");
   if (key === "" || key === "home" || key === "newtab") return { kind: "html", src: homeHtml() };
   if (key === "html-js-demo") return { kind: "html", src: htmlJsDemo() };
-  if (key === "aml-demo" || key === "dashboard") return { kind: "aml", src: amlDemoSrc() };
+  if (key === "aml-demo" || key === "dashboard") return { kind: "aml", lazyKind: 1 };
   return null;
 }
 
@@ -582,107 +407,19 @@ function probeByobSupport() {
 
 const ANET5_BYOB_OK = probeByobSupport();
 
-// Hardened anet-5 CSP connect-src validator (matching examples/alien_os/web_net_bridge.mjs).
-export function anet5CspConnectAllowed(targetUrl, baseOrigin = "", cspConnect = "'self'") {
-  if (!targetUrl || typeof targetUrl !== "string" || targetUrl.length > 8192) return false;
-  for (let i = 0; i < targetUrl.length; i++) {
-    const cc = targetUrl.charCodeAt(i);
-    if (cc < 32 || cc === 127) return false;
-  }
-  let parsed;
-  try {
-    parsed = baseOrigin ? new URL(targetUrl, baseOrigin) : new URL(targetUrl);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:") return false;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") ||
-      host.endsWith(".local") || host.endsWith(".internal") ||
-      /^127\./.test(host) || /^0\./.test(host) || /^10\./.test(host) ||
-      /^192\.168\./.test(host) || /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
-      host === "::" || host === "::1" ||
-      (host.includes(":") && (/^f[cd]/.test(host) || /^fe[89ab]/.test(host) || host.startsWith("::ffff:") || host.includes(":ffff:")))) {
-    return false;
-  }
-  let baseOrig = "";
-  try { baseOrig = baseOrigin ? new URL(baseOrigin).origin : ""; } catch { baseOrig = ""; }
-  const policyList = String(cspConnect || "'self'").split("\n").map((s) => s.trim()).filter(Boolean);
-  if (!policyList.length) return false;
-  for (const rawCsp of policyList) {
-    const segs = rawCsp.split(";").map((s) => s.trim()).filter(Boolean);
-    let connectToks = null;
-    let defaultToks = null;
-    let hasNamedDir = false;
-    for (const seg of segs) {
-      const parts = seg.split(/\s+/).filter(Boolean).map((t) => t.toLowerCase());
-      if (!parts.length) continue;
-      const head = parts[0];
-      if (head === "connect-src") {
-        hasNamedDir = true;
-        if (connectToks === null) connectToks = parts.slice(1);
-      } else if (head === "default-src") {
-        hasNamedDir = true;
-        if (defaultToks === null) defaultToks = parts.slice(1);
-      } else if (/^[a-z][a-z0-9-]*-src$/.test(head) || head === "base-uri" || head === "form-action" || head === "frame-ancestors" || head === "sandbox") {
-        hasNamedDir = true;
-      }
-    }
-    const tokens = connectToks !== null
-      ? connectToks
-      : defaultToks !== null
-        ? defaultToks
-        : !hasNamedDir && segs.length > 0
-          ? segs[0].split(/\s+/).filter(Boolean).map((t) => t.toLowerCase())
-          : [];
-    if (!tokens.length || tokens.includes("'none'")) return false;
-    let policyAllowed = false;
-    for (const tok of tokens) {
-      if (tok === "'self'" && baseOrig && parsed.origin === baseOrig) { policyAllowed = true; break; }
-      if (tok === "https:" && parsed.protocol === "https:") { policyAllowed = true; break; }
-      if (tok.startsWith("https://")) {
-        if (tok.includes("*") || tok.includes("?") || tok.includes("#") || tok.includes("@") || tok.includes("\\")) continue;
-        const slashIdx = tok.indexOf("/", 8);
-        if (slashIdx !== -1 && slashIdx !== tok.length - 1) continue;
-        try {
-          const tu = new URL(tok);
-          if (tu.protocol !== "https:" || tu.username || tu.password || tu.search || tu.hash) continue;
-          if (tu.pathname && tu.pathname !== "/") continue;
-          if (tu.origin === parsed.origin) { policyAllowed = true; break; }
-        } catch {}
-      }
-    }
-    if (!policyAllowed) return false;
-  }
-  return true;
+// Hardened anet-5 CSP connect-src validator delegating to Pure-Alien alien_browser_media.wasm (fail-closed).
+export function anet5CspConnectAllowed(targetUrl, baseOrigin = "", cspConnect = "'self'", mw = null) {
+  if (!mw || !mw.e || typeof mw.e.browser_media_csp_connect_ok !== "function") return false;
+  if (!targetUrl || typeof targetUrl !== "string") return false;
+  return mw.withStrings([targetUrl, String(baseOrigin || ""), String(cspConnect || "'self'")], (t, b, c) =>
+    Number(mw.e.browser_media_csp_connect_ok(t[0].v, t[1], b[0].v, b[1], c[0].v, c[1])) === 1);
 }
 
-// Extract Content-Security-Policy directives from `<meta http-equiv="Content-Security-Policy" content="...">`.
-function extractMetaCsp(html) {
-  if (!html || typeof html !== "string") return "";
-  const metas = html.match(/<meta\b[^>]*>/gi);
-  if (!metas) return "";
-  const policies = [];
-  for (const tag of metas) {
-    if (!/\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy(?:\s|>|\/|$))/i.test(tag)) continue;
-    const cm = tag.match(/\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    if (cm) {
-      const val = (cm[1] ?? cm[2] ?? cm[3] ?? "").trim();
-      if (val) policies.push(val);
-    }
-  }
-  return policies.join("\n");
-}
-
-// Combine response header CSP and `<meta>` CSP as newline-delimited intersected policies (every policy with connect-src/default-src must allow).
-function combinePageCsp(headerCsp, html) {
-  const rawPols = [String(headerCsp || "").trim(), ...extractMetaCsp(html).split("\n")]
-    .flatMap((p) => p.split(","))
-    .map((s) => s.trim())
-    .filter((s) => /(?:^|;)\s*(?:connect-src|default-src)(?:\s|$)/i.test(s));
-  return rawPols.length ? rawPols.join("\n") : "'self'";
+function combinePageCspWithWasm(headerCsp, html, mw) {
+  const fallback = String(headerCsp || "").trim() || "'self'";
+  if (!mw || !mw.e || typeof mw.e.browser_media_combine_csp !== "function") return fallback;
+  return mw.withStrings([String(headerCsp || ""), String(html || "")], (h, s) =>
+    mw.callText("browser_media_combine_csp", [...h, ...s], 4096, 65536)) || fallback;
 }
 
 async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapPlain = true, metaOut = null) {
@@ -788,174 +525,36 @@ function wikipediaRestUrl(u) {
   return `https://${m[1].toLowerCase()}.wikipedia.org/api/rest_v1/page/html/${title}`;
 }
 
-function safeInlineMd(raw, baseUrl) {
-  let out = "";
-  let i = 0;
-  while (i < raw.length) {
-    if (raw[i] === "!" && raw[i + 1] === "[") {
-      const cb = raw.indexOf("]", i + 2);
-      if (cb > i + 1 && raw[cb + 1] === "(") {
-        const cp = raw.indexOf(")", cb + 2);
-        if (cp > cb + 1) {
-          const alt = raw.slice(i + 2, cb).trim();
-          if (alt) out += `<code>[img: ${escapeHtml(alt.slice(0, 60))}]</code> `;
-          i = cp + 1;
-          continue;
-        }
-      }
-    }
-    if (raw[i] === "[") {
-      const cb = raw.indexOf("]", i + 1);
-      if (cb > i && raw[cb + 1] === "(") {
-        const cp = raw.indexOf(")", cb + 2);
-        if (cp > cb + 1) {
-          const label = raw.slice(i + 1, cb).trim();
-          const hrefRaw = raw.slice(cb + 2, cp).trim().split(/\s+/)[0] || "";
-          const resolved = resolveHref(hrefRaw, baseUrl);
-          if (label && /^https?:\/\//i.test(resolved)) {
-            out += `<a href="${escapeHtml(resolved)}">${escapeHtml(label)}</a>`;
-          } else if (label) {
-            out += escapeHtml(label);
-          }
-          i = cp + 1;
-          continue;
-        }
-      }
-    }
-    if (raw[i] === "`") {
-      const ce = raw.indexOf("`", i + 1);
-      if (ce > i + 1) {
-        out += `<code>${escapeHtml(raw.slice(i + 1, ce))}</code>`;
-        i = ce + 1;
-        continue;
-      }
-    }
-    if (raw[i] === "*" && raw[i + 1] === "*") {
-      const ce = raw.indexOf("**", i + 2);
-      if (ce > i + 2) {
-        out += `<b>${escapeHtml(raw.slice(i + 2, ce))}</b>`;
-        i = ce + 2;
-        continue;
-      }
-    }
-    out += escapeHtml(raw[i]);
-    i++;
-  }
-  return out;
+// Jina Reader Markdown->HTML compiler & error-envelope check in Pure-Alien alien_browser_media.wasm.
+function isJinaErrorEnvelope(raw, mw) {
+  if (!mw || !mw.e || typeof mw.e.browser_media_is_jina_error !== "function") return false;
+  return mw.withStrings([String(raw || "")], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1])) === 1);
 }
 
-function jinaReaderToHtml(text, pageUrl) {
-  const c = themeColors();
-  let title = pageUrl;
-  let body = text;
-  const tm = /^Title:\s*(.+)$/m.exec(text.slice(0, 1024));
-  if (tm) title = tm[1].trim();
-  const mc = text.indexOf("Markdown Content:");
-  if (mc >= 0) body = text.slice(mc + 17).trim();
-  const lines = body.split(/\r?\n/);
-  const parts = [];
-  let inList = false;
-  let inCode = false;
-  let codeLines = [];
-  const flushList = () => { if (inList) { parts.push("</ul>"); inList = false; } };
-  for (let idx = 0; idx < lines.length && parts.length < 400; idx++) {
-    const ln = lines[idx];
-    const t = ln.trim();
-    if (t.startsWith("```")) {
-      if (inCode) {
-        parts.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
-        codeLines = [];
-        inCode = false;
-      } else {
-        flushList();
-        inCode = true;
-      }
-      continue;
-    }
-    if (inCode) { if (codeLines.length < 400) codeLines.push(ln); continue; }
-    if (!t) { flushList(); continue; }
-    if (/^[-=*_]{3,}$/.test(t)) { flushList(); parts.push("<hr>"); continue; }
-    const hm = /^(#{1,4})\s+(.+)$/.exec(t);
-    if (hm) {
-      flushList();
-      const lvl = hm[1].length;
-      parts.push(`<h${lvl}>${safeInlineMd(hm[2], pageUrl)}</h${lvl}>`);
-      continue;
-    }
-    if (idx + 1 < lines.length && /^={3,}$/.test(lines[idx + 1].trim())) {
-      flushList();
-      parts.push(`<h1>${safeInlineMd(t, pageUrl)}</h1>`);
-      idx++;
-      continue;
-    }
-    if (idx + 1 < lines.length && /^-{3,}$/.test(lines[idx + 1].trim()) && t.length < 120) {
-      flushList();
-      parts.push(`<h2>${safeInlineMd(t, pageUrl)}</h2>`);
-      idx++;
-      continue;
-    }
-    const lm = /^[-*+]\s+(.+)$/.exec(t);
-    if (lm) {
-      if (!inList) { parts.push("<ul>"); inList = true; }
-      parts.push(`<li>${safeInlineMd(lm[1], pageUrl)}</li>`);
-      continue;
-    }
-    flushList();
-    if (t.startsWith("> ")) {
-      parts.push(`<blockquote>${safeInlineMd(t.slice(2), pageUrl)}</blockquote>`);
-    } else {
-      parts.push(`<p>${safeInlineMd(t, pageUrl)}</p>`);
-    }
+function jinaReaderToHtml(text, pageUrl, mw) {
+  if (!mw || !mw.e || typeof mw.e.browser_media_jina_to_html !== "function") {
+    return `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
   }
-  if (inCode && codeLines.length) parts.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
-  flushList();
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>
-body { margin: 0; padding: 32px 24px 64px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.6; }
-main { max-width: 760px; margin: 0 auto; }
-h1 { font-size: 30px; line-height: 1.2; margin: 0 0 12px; }
-h2 { font-size: 22px; margin: 24px 0 10px; }
-h3 { font-size: 18px; margin: 18px 0 8px; }
-p, li { margin: 8px 0; }
-a { color: ${c.accent}; }
-code { font-family: monospace; font-size: 14px; background: ${c.card}; border: 1px solid ${c.border}; padding: 1px 5px; border-radius: 4px; color: ${c.fg}; }
-pre { background: ${c.card}; border: 1px solid ${c.border}; padding: 12px 14px; border-radius: 8px; }
-blockquote { border-left: 3px solid ${c.border}; padding-left: 14px; color: ${c.muted}; margin: 12px 0; }
-hr { border: 0; border-top: 1px solid ${c.border}; margin: 20px 0; }
-.meta { font-size: 13px; color: ${c.muted}; margin-bottom: 18px; }
-</style></head><body><main>
-${title && !parts.some((p) => p.startsWith("<h1>")) ? `<h1>${escapeHtml(title)}</h1>\n` : ""}<p class="meta">${escapeHtml(pageUrl)}</p>
-${parts.join("\n")}
-</main></body></html>`;
-}
-
-// True when a Jina Reader response is its own failure envelope rather than page content. Only the reader header
-// (the lines before "Markdown Content:") or a JSON error object is inspected, and every marker is anchored at a line
-// start, so articles that merely mention AsyncSocketException or ERR_SSL_* in their prose or title still render.
-function isJinaErrorEnvelope(raw) {
-  const head = raw.slice(0, 4096);
-  if (head.trimStart().startsWith("{")) {
-    try {
-      const j = JSON.parse(raw.length <= 65536 ? raw : "");
-      if (j && typeof j === "object" && !Array.isArray(j) && (j.data === null || j.data === undefined) &&
-          (typeof j.code === "number" || typeof j.status === "number") && (j.message || j.name)) return true;
-    } catch {}
-  }
-  const mc = head.indexOf("Markdown Content:");
-  const header = mc >= 0 ? head.slice(0, mc) : head.slice(0, 600);
-  return /^(?:Title:[ \t]*Error(?:[ \t]+\d{3}\b[^\n]*)?[ \t]*\r?$|Warning:[ \t]*Target URL returned error\b|Failed to fetch\b|(?:Error:[ \t]*)?(?:AsyncSocketException\b|(?:net::)?ERR_[A-Z0-9_]+\b))/m.test(header);
+  return mw.withStrings([String(text || ""), String(pageUrl || "")], (r, u) =>
+    mw.callText("browser_media_jina_to_html", [...r, ...u, prefersDark() ? 1 : 0], 65536, 4 * 1024 * 1024))
+    || `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
 }
 
 // Fetch a page's HTML: first-party fetches first (Wikipedia REST for /wiki/ titles, then direct CORS), and
 // only then the fixed list of public CORS gateways (raw HTML first, then Jina Reader fallback so any public
 // site loads even when raw CORS proxies rate-limit or require keys). Also falls back to http:// on TLS-less
 // legacy hosts (e.g. info.cern.ch) when https:// fails.
-async function runAttempt(a, u, signal, onPartial) {
+async function runAttempt(a, u, signal, onPartial, getMediaWasm = null) {
+  let mwReady = null;
+  const mwP = a.kind === "jina" && getMediaWasm
+    ? getMediaWasm().then((w) => { mwReady = w; return w; }).catch(() => null)
+    : null;
   const onChunk = onPartial
     ? (partial, received, total) => {
         if (a.kind === "jina") {
-          if (isJinaErrorEnvelope(partial)) return;
+          if (!mwReady || isJinaErrorEnvelope(partial, mwReady)) return;
           onPartial({
-            html: jinaReaderToHtml(partial, a.pageUrl || u.href),
+            html: jinaReaderToHtml(partial, a.pageUrl || u.href, mwReady),
             via: a.via,
             themed: true,
             effectiveUrl: a.downgradedUrl || null,
@@ -978,8 +577,10 @@ async function runAttempt(a, u, signal, onPartial) {
   const fetchMeta = { csp: "" };
   const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, wrapPlain, fetchMeta);
   if (a.kind === "jina") {
-    if (isJinaErrorEnvelope(raw)) throw new Error("upstream TLS/connection error");
-    return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
+    const mw = mwP ? await mwP : null;
+    if (!mw) throw new Error("media wasm unavailable for Jina validation");
+    if (isJinaErrorEnvelope(raw, mw)) throw new Error("upstream TLS/connection error");
+    return { html: jinaReaderToHtml(raw, a.pageUrl || u.href, mw), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null, csp: fetchMeta.csp };
   }
   return { html: raw, via: a.via, themed: false, effectiveUrl: null, csp: fetchMeta.csp };
 }
@@ -1013,7 +614,7 @@ async function fetchUrlPdfBytes(rawUrl, signal) {
 
 // Fetch a page with progressive streaming: try first-party CORS (Wikipedia REST / direct) first, then race
 // public CORS gateways in parallel so a stalled gateway never blocks the page for seconds.
-async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
+async function fetchUrlHtml(rawUrl, signal, onPartial = null, getMediaWasm = null) {
   const u = new URL(rawUrl);
   const directAttempts = [];
   const wiki = wikipediaRestUrl(u);
@@ -1024,7 +625,7 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
   for (const a of directAttempts) {
     if (signal && signal.aborted) throw new DOMException("aborted", "AbortError");
     try {
-      return await runAttempt(a, u, signal, onPartial);
+      return await runAttempt(a, u, signal, onPartial, getMediaWasm);
     } catch (err) {
       if (signal && signal.aborted) throw err;
       lastErr = err;
@@ -1032,16 +633,13 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
   }
 
   // Parallel proxy race: start raw HTML proxy and Jina Reader together; first winner streams immediately.
-  const proxyAttempts = [];
-  for (const p of PROXIES) {
-    proxyAttempts.push({
-      via: `proxy:${p.name}`,
-      kind: p.kind,
-      url: p.wrap(u.href),
-      pageUrl: u.href,
-      ms: p.kind === "jina" ? READER_TIMEOUT_MS : PROXY_TIMEOUT_MS,
-    });
-  }
+  const proxyAttempts = PROXIES.map((p) => ({
+    via: `proxy:${p.name}`,
+    kind: p.kind,
+    url: p.wrap(u.href),
+    pageUrl: u.href,
+    ms: p.kind === "jina" ? READER_TIMEOUT_MS : PROXY_TIMEOUT_MS,
+  }));
   // Explicit HTTP-only fallback strictly for known TLS-less historical host info.cern.ch;
   // never silently downgrade arbitrary HTTPS URLs, and surface the http:// URL honestly in the omnibox.
   if (u.protocol === "https:" && u.hostname.toLowerCase() === "info.cern.ch") {
@@ -1056,11 +654,8 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
     });
   }
 
-  if (proxyAttempts.length === 0) {
-    throw lastErr || new Error("network error");
-  }
-
-  return raceProxyAttempts(proxyAttempts, (a, sig, emit) => runAttempt(a, u, sig, emit), onPartial, signal, lastErr);
+  if (proxyAttempts.length === 0) throw lastErr || new Error("network error");
+  return raceProxyAttempts(proxyAttempts, (a, sig, emit) => runAttempt(a, u, sig, emit, getMediaWasm), onPartial, signal, lastErr);
 }
 
 // Race proxy attempts in parallel. `start(attempt, signal, emit)` returns a promise of the page; `emit` forwards
@@ -1132,11 +727,6 @@ export async function runPool(jobs, n, signal) {
     }
   };
   await Promise.all(Array.from({ length: Math.max(0, Math.min(n, jobs.length)) }, worker));
-}
-
-// True for JPEG bytes (SOI marker) or a JPEG content type: Sniff JPEG magic bytes (decoded natively inside Wasm32 via lib/jpeg.aln since R6).
-export function isJpeg(bytes, type) {
-  return (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) || /image\/(?:jpe?g|pjpeg)/i.test(type || "");
 }
 
 // Per-image pixel budget so `total` images fit the Wasm page cap of 4,194,304 px (at most 1 MP each).
@@ -1342,129 +932,81 @@ async function boot() {
   const sansU8 = sansBuf ? new Uint8Array(sansBuf) : null;
   const fontBytes = [sansU8, null, null];
   let fontsLoaded = 0;
+  // Generic singleton lazy Wasm loader with OOM / memory-threshold recycling.
+  function makeLazyWasm({ url, label, maxMem, validate, onReady = null, onFail = "throw", setRef }) {
+    let inst = null, pending = null;
+    return async function load() {
+      if (inst && inst.memoryBytes() < maxMem) return inst;
+      if (inst) { inst = null; pending = null; setRef(null); }
+      if (!pending) {
+        pending = (async () => {
+          showSubPill(label, 2000);
+          const buf = await getBuf(url);
+          const cand = await validate(buf);
+          if (!cand) { if (onFail === "null") return null; throw new Error(`Could not load or validate ${url}`); }
+          const w = new AlienWasm(cand.inst.exports);
+          w.onFatal = () => { if (inst === w) { inst = null; pending = null; setRef(null); } };
+          inst = w;
+          setRef(w);
+          if (onReady) onReady(w);
+          return w;
+        })().catch((err) => { pending = null; if (onFail === "null") return null; throw err; });
+      }
+      return pending;
+    };
+  }
+
   let mediaWasm = null;
-  let mediaPromise = null;
-  let jsWasm = null;
-  let jsPromise = null;
-
-  // Lazily fetch, ABI-validate (0 imports + required exports), and instantiate alien_browser_media.wasm
-  // only on first image/SVG/PDF/audio decode, recycling the instance if it OOMs or exceeds RECYCLE_BYTES.
-  async function loadMediaWasm() {
-    if (wasmProfile === "full") return null;
-    if (mediaWasm && mediaWasm.memoryBytes() < RECYCLE_BYTES) return mediaWasm;
-    if (mediaWasm) {
-      mediaWasm = null;
-      mediaPromise = null;
-    }
-    if (!mediaPromise) {
-      mediaPromise = (async () => {
-        showSubPill("Loading alien_browser_media.wasm...", 2000);
-        const buf = await getBuf(`./alien_browser_media.wasm?v=${ASSET_VER}`);
-        const cand = await tryCompileAndValidateMediaWasm(buf);
-        if (!cand) throw new Error("Could not load or validate ./alien_browser_media.wasm");
-        const mw = new AlienWasm(cand.inst.exports);
-        mw.onFatal = () => {
-          if (mediaWasm === mw) {
-            mediaWasm = null;
-            mediaPromise = null;
-          }
-        };
-        mediaWasm = mw;
-        if (fontBytes[0] && mediaWasm.e.browser_media_load_font) {
-          mediaWasm.withStrings([fontBytes[0]], ([p, len]) => Number(mediaWasm.e.browser_media_load_font(0n, p.v, len)));
-        }
-        return mediaWasm;
-      })().catch((err) => {
-        mediaPromise = null;
-        throw err;
-      });
-    }
-    return mediaPromise;
-  }
   let imgdecWasm = null;
-  let imgdecPromise = null;
+  let jsWasm = null;
   const REQUIRED_IMGDEC_EXPORTS = [
-    "alien_wasm_alloc",
-    "alien_wasm_free",
-    "browser_imgdec_decode_image_rgba",
-    "browser_imgdec_decode_data_uri_rgba",
-    "browser_imgdec_inline_media_json",
+    "alien_wasm_alloc", "alien_wasm_free",
+    "browser_imgdec_decode_image_rgba", "browser_imgdec_decode_data_uri_rgba", "browser_imgdec_inline_media_json",
   ];
-  async function loadImgdecWasm() {
-    if (imgdecWasm && imgdecWasm.memoryBytes() < 48 * 1024 * 1024) return imgdecWasm;
-    if (imgdecWasm) {
-      imgdecWasm = null;
-      imgdecPromise = null;
-    }
-    if (!imgdecPromise) {
-      imgdecPromise = (async () => {
-        showSubPill("Loading 64 MiB alien_browser_imgdec.wasm...", 1800);
-        const buf = await getBuf(`./alien_browser_imgdec.wasm?v=${ASSET_VER}`);
-        if (!validateWasmMemoryCeiling(buf, 1024, true)) return null;
-        const cand = await tryCompileAndValidateWebWasm(buf, REQUIRED_IMGDEC_EXPORTS);
-        if (!cand) return null;
-        const iw = new AlienWasm(cand.inst.exports);
-        iw.onFatal = () => {
-          if (imgdecWasm === iw) {
-            imgdecWasm = null;
-            imgdecPromise = null;
-          }
-        };
-        imgdecWasm = iw;
-        return imgdecWasm;
-      })().catch(() => {
-        imgdecPromise = null;
-        return null;
-      });
-    }
-    return imgdecPromise;
-  }
-
+  const loadShellWasm = makeLazyWasm({
+    url: `./alien_browser_media.wasm?v=${ASSET_VER}`,
+    label: "Loading alien_browser_media.wasm...",
+    maxMem: RECYCLE_BYTES,
+    validate: tryCompileAndValidateMediaWasm,
+    onReady: (mw) => {
+      if (fontBytes[0] && mw.e.browser_media_load_font) {
+        mw.withStrings([fontBytes[0]], ([p, len]) => Number(mw.e.browser_media_load_font(0n, p.v, len)));
+      }
+    },
+    setRef: (w) => { mediaWasm = w; },
+  });
+  // In full profile, W already provides media/AML/omnibox/reader decoders; only shell-only features call loadShellWasm().
+  const loadMediaWasm = () => (wasmProfile === "full" ? Promise.resolve(null) : loadShellWasm());
   const ensureMediaWasm = loadMediaWasm;
+  const loadImgdecWasm = makeLazyWasm({
+    url: `./alien_browser_imgdec.wasm?v=${ASSET_VER}`,
+    label: "Loading 64 MiB alien_browser_imgdec.wasm...",
+    maxMem: 48 * 1024 * 1024,
+    validate: async (buf) => (validateWasmMemoryCeiling(buf, 1024, true) ? tryCompileAndValidateWebWasm(buf, REQUIRED_IMGDEC_EXPORTS) : null),
+    onFail: "null",
+    setRef: (w) => { imgdecWasm = w; },
+  });
+  const loadJsWasm = makeLazyWasm({
+    url: `./alien_browser_js.wasm?v=${ASSET_VER}`,
+    label: "Loading alien_browser_js.wasm...",
+    maxMem: RECYCLE_BYTES,
+    validate: tryCompileAndValidateJsWasm,
+    setRef: (w) => { jsWasm = w; },
+  });
 
-  // Lazily fetch, ABI-validate (0 imports + required exports), and instantiate alien_browser_js.wasm
-  // ONLY when browser_web_has_scripts(html) === 1 or DevTools REPL runs, recycling on OOM or RECYCLE_BYTES.
-  async function loadJsWasm() {
-    if (jsWasm && jsWasm.memoryBytes() < RECYCLE_BYTES) return jsWasm;
-    if (jsWasm) {
-      jsWasm = null;
-      jsPromise = null;
-    }
-    if (!jsPromise) {
-      jsPromise = (async () => {
-        showSubPill("Loading alien_browser_js.wasm...", 2000);
-        const buf = await getBuf(`./alien_browser_js.wasm?v=${ASSET_VER}`);
-        const cand = await tryCompileAndValidateJsWasm(buf);
-        if (!cand) throw new Error("Could not load or validate ./alien_browser_js.wasm");
-        const jw = new AlienWasm(cand.inst.exports);
-        jw.onFatal = () => {
-          if (jsWasm === jw) {
-            jsWasm = null;
-            jsPromise = null;
-          }
-        };
-        jsWasm = jw;
-        return jsWasm;
-      })().catch((err) => {
-        jsPromise = null;
-        throw err;
-      });
-    }
-    return jsPromise;
-  }
-
-  // Fulfill pending JS fetch() URLs under anet-5 CSP connect-src + BYOB safe fetch.
-  async function fulfillJsPendingFetches(baseOrigin, urls, cspConnect = "'self'") {
+  // Fulfill pending JS fetch() URLs under Pure-Alien anet-5 CSP connect-src + BYOB safe fetch.
+  async function fulfillJsPendingFetches(baseOrigin, urls, headerCsp = "", htmlSrc = "") {
     const out = {};
     const list = Array.isArray(urls) ? urls.slice(0, 8) : [];
+    if (!list.length) return out;
+    const mw = await loadShellWasm().catch(() => null);
+    if (!mw) return out;
+    const cspConnect = combinePageCspWithWasm(headerCsp, htmlSrc, mw);
     for (const rawUrl of list) {
-      if (!anet5CspConnectAllowed(rawUrl, baseOrigin, cspConnect)) continue;
+      if (!anet5CspConnectAllowed(rawUrl, baseOrigin, cspConnect, mw)) continue;
       let resolvedUrl;
-      try {
-        resolvedUrl = baseOrigin ? new URL(rawUrl, baseOrigin).href : new URL(rawUrl).href;
-      } catch {
-        continue;
-      }
+      try { resolvedUrl = baseOrigin ? new URL(rawUrl, baseOrigin).href : new URL(rawUrl).href; }
+      catch { continue; }
       try {
         const txt = await fetchTextStream(resolvedUrl, null, DIRECT_TIMEOUT_MS, { redirect: "error" }, null, false);
         const body = txt.slice(0, 65536);
@@ -1485,14 +1027,25 @@ async function boot() {
       if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
       if (!JW || !JW.e.browser_js_exec_page_json) return null;
       const base = d.base || d.url || "";
-      const htmlBytes = capBytes(TE.encode(d.src || ""), MAX_DOC_BYTES);
+      const htmlStr = d.src || "";
+      const htmlBytes = capBytes(TE.encode(htmlStr), MAX_DOC_BYTES);
       const stateJson = JSON.stringify(d.jsState || {});
       const fcacheJson = JSON.stringify(d.jsFetchCache || {});
-      const csp = d.cspConnect || "'self'";
+      let csp = d.effectiveCsp || "";
+      if (!csp) {
+        if (htmlStr.toLowerCase().includes("content-security-policy")) {
+          const mw = await loadShellWasm().catch(() => null);
+          if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
+          csp = combinePageCspWithWasm(d.headerCsp || "", htmlStr, mw);
+        } else {
+          csp = d.headerCsp || "'self'";
+        }
+        d.effectiveCsp = csp;
+      }
       let res = JW.withStrings([htmlBytes, base, stateJson, clickKey, evSpec, fcacheJson, csp],
         (h, u, st, ck, ev, fc, cs) => JW.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]));
       if (res && res.ok && Array.isArray(res.pending_fetches) && res.pending_fetches.length > 0) {
-        const fetched = await fulfillJsPendingFetches(base, res.pending_fetches, csp);
+        const fetched = await fulfillJsPendingFetches(base, res.pending_fetches, d.headerCsp || "", d.src || "");
         if (S.doc !== d || (d.loadGen || 0) !== gen) return null;
         if (Object.keys(fetched).length > 0) {
           d.jsFetchCache = { ...(d.jsFetchCache || {}), ...fetched };
@@ -1798,18 +1351,9 @@ async function boot() {
         if (info && info.ok) {
           d.title = info.title || d.title || "PDF Document";
           d.meta = info;
-          const c = themeColors();
-          const summaryHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(d.title)}</title>` +
-            `<style>body{margin:0;background:${c.bg};color:${c.fg};font-family:sans-serif;padding:36px 24px;}` +
-            `main{max-width:720px;margin:0 auto;}h1{margin:0 0 10px;font-size:28px;}` +
-            `.card{padding:16px;background:${c.card};border:1px solid ${c.border};border-radius:10px;margin-top:16px;}` +
-            `p{color:${c.muted};line-height:1.6;}</style></head><body><main>` +
-            `<h1>${escapeHtml(d.title)}</h1>` +
-            `<div class="card"><p><b>Zero-Cap PDF Verified via Lazy alien_browser_media.wasm (0 imports)</b></p>` +
-            `<p>URL: ${escapeHtml(info.url || d.url)}</p>` +
-            `<p>Boxes: ${info.boxes | 0} &middot; Links: ${info.links | 0} &middot; Content height: ${info.content_h | 0}px &middot; Size: ${pdfBytes.length} bytes</p>` +
-            `</div></main></body></html>`;
-          const pdfHtml = (typeof info.html === "string" && info.html.length > 0) ? info.html : summaryHtml;
+          const pdfHtml = (typeof info.html === "string" && info.html.length > 0)
+            ? info.html
+            : errorPage(info.url || d.url, d.title, `Zero-Cap PDF (${pdfBytes.length} bytes)`, "");
           const htmlBytes = capBytes(TE.encode(pdfHtml), MAX_DOC_BYTES);
           r = W.withStrings(["about:pdf", htmlBytes], (u, h) =>
             W.call("browser_render_web_rgba", [...u, ...h, ...renderArgsHtml(), S.scrollY, dark], W.frame, need, false));
@@ -2071,7 +1615,6 @@ async function boot() {
     S.focusIdx = -1; focusedNonTextCtl = null;
     if (btnReader) btnReader.setAttribute("aria-pressed", String(!!doc.readerOn));
     doc.loadGen = (doc.loadGen || 0) + 1;
-    if (doc.kind === "html" && !doc.cspConnect) doc.cspConnect = combinePageCsp("", doc.src);
     S.doc = doc;
     S.formVals = doc.formVals ? { ...doc.formVals } : {};
     S.scrollY = scrollY;
@@ -2133,7 +1676,13 @@ async function boot() {
       setLoading(false);
       S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: "about:", builtin: true };
-      commit({ kind: "pdf", url, pdfBytes: buildSamplePdfBytes(), title: "AlienBrowser V10 Zero-Cap PDF", via: "builtin" });
+      const mw = await loadShellWasm().catch(() => null);
+      if (seq !== S.navSeq) return;
+      const pdfBytes = mw ? mw.callRawBytes("browser_media_sample_pdf", [], mw.json, 4096, 65536) : null;
+      commit(pdfBytes
+        ? { kind: "pdf", url, pdfBytes, title: "AlienBrowser V10 Zero-Cap PDF", via: "builtin" }
+        : { kind: "html", url, title: "PDF Error", via: "error", themed: true,
+            src: errorPage(url, "PDF unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD") });
       return;
     }
 
@@ -2141,8 +1690,13 @@ async function boot() {
       setLoading(false);
       S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: "about:", builtin: true };
-      commit({ kind: "html", url, src: audioDemoHtml(), title: "Pure-Alien WAV Audio Player", via: "builtin", themed: true });
-      decodeAndLoadWav(buildDemoWavBytes(), "440 Hz C-Major Chime (about:audio)").catch(() => {});
+      const mw = await loadShellWasm().catch(() => null);
+      if (seq !== S.navSeq) return;
+      const src = mw ? mw.callText("browser_media_builtin_page", [0, prefersDark() ? 1 : 0], 4096, 65536) : null;
+      const wav = mw ? mw.callRawBytes("browser_media_demo_wav", [], mw.json, 65536, 131072) : null;
+      commit({ kind: "html", url, src: src || errorPage(url, "Audio unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD"),
+        title: "Pure-Alien WAV Audio Player", via: "builtin", themed: true });
+      if (wav) decodeAndLoadWav(wav, "440 Hz C-Major Chime (about:audio)").catch(() => {});
       return;
     }
 
@@ -2151,6 +1705,15 @@ async function boot() {
       S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: "aml://", builtin: true };
       const page = builtinPage(url);
+      if (page && page.lazyKind !== undefined) {
+        const mw = await loadShellWasm().catch(() => null);
+        if (seq !== S.navSeq) return;
+        const src = mw ? mw.callText("browser_media_builtin_page", [page.lazyKind, prefersDark() ? 1 : 0], 4096, 65536) : "";
+        commit(src ? { kind: page.kind, url, src, title: "", via: "builtin" }
+          : { kind: "html", url, title: "Built-in page unavailable", via: "error", themed: true,
+              src: errorPage(url, "Built-in page unavailable", "Could not load alien_browser_media.wasm.", "ERR_MEDIA_LOAD") });
+        return;
+      }
       commit(page ? { ...page, url, title: "", via: "builtin" } :
         { kind: "html", url, title: "", via: "error", themed: true,
           errMeta: { url, heading: "Page not found", detail: "There is no built-in page at this address.", code: "ERR_AML_NOT_FOUND" },
@@ -2204,7 +1767,7 @@ async function boot() {
           renderDoc();
         }
       };
-      const { html, via, themed, effectiveUrl, csp } = await fetchUrlHtml(canonical, ctl.signal, onPartial);
+      const { html, via, themed, effectiveUrl, csp } = await fetchUrlHtml(canonical, ctl.signal, onPartial, loadShellWasm);
       if (ctl.signal.aborted || seq !== S.navSeq) return;
       const finalUrl = effectiveUrl || canonical;
       if (html.startsWith("%PDF-")) {
@@ -2220,7 +1783,7 @@ async function boot() {
         return;
       }
       const remoteAml = /\.aml(?:\?|#|$)/i.test(finalUrl) && isAmlSource(html);
-      const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, cspConnect: combinePageCsp(csp, html), fetchMs: performance.now() - t0 };
+      const finalDoc = { kind: remoteAml ? "aml" : "html", url: finalUrl, src: html, title: "", via, themed: !!themed, headerCsp: csp || "", fetchMs: performance.now() - t0 };
       if (pushed) {
         const keepY = S.scrollY;
         resetFieldForNewHtml(S, finalDoc.kind === "html" ? finalDoc.src : null, closeField);
@@ -2555,7 +2118,7 @@ async function boot() {
     const nextIdx = r.index | 0;
     const total = r.count | 0;
     if (total > 0 && prevIdx >= 0 && ((dir > 0 && nextIdx <= prevIdx) || (dir < 0 && nextIdx >= prevIdx))) {
-      S.focusIdx = -1; focusedNonTextCtl = null;
+      S.focusIdx = -1;
       focusedNonTextCtl = null;
       closeField(true);
       return false;
@@ -2875,6 +2438,15 @@ async function boot() {
     return open;
   }
 
+  function resetJsDocState(d) {
+    d.jsState = {};
+    d.jsFetchCache = {};
+    d.jsLastApplyJson = null;
+    d.jsClickKeys = [];
+    d.jsBooted = false;
+    d.jsBooting = false;
+  }
+
   // ----- 1-Click Reader Mode -----
 
   async function toggleReaderMode() {
@@ -2890,12 +2462,7 @@ async function boot() {
       d.readerOrig = null;
       if (btnReader) btnReader.setAttribute("aria-pressed", "false");
       d.loadGen = (d.loadGen || 0) + 1;
-      d.jsState = {};
-      d.jsFetchCache = {};
-      d.jsLastApplyJson = null;
-      d.jsClickKeys = [];
-      d.jsBooted = false;
-      d.jsBooting = false;
+      resetJsDocState(d);
       d.src = orig.src;
       d.title = orig.title;
       d.themed = orig.themed;
@@ -2932,12 +2499,7 @@ async function boot() {
     // 3. Commit teardown atomically ONLY after extraction succeeds & generation matches!
     d.loadGen = startGen + 1;
     abortSubresources();
-    d.jsState = {};
-    d.jsFetchCache = {};
-    d.jsLastApplyJson = null;
-    d.jsClickKeys = [];
-    d.jsBooted = false;
-    d.jsBooting = false;
+    resetJsDocState(d);
     try {
       if (jsWasm && jsWasm.e.browser_js_realm_reset_v15) jsWasm.e.browser_js_realm_reset_v15();
       if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
@@ -2958,16 +2520,14 @@ async function boot() {
     showSubPill(`Reader Mode: ${words} words (${mins} min read)`, 2000);
   }
 
-  // ----- Persistent Bookmarks & History (CRC32C + salt-bound corruption/truncation-checked ADML v1 WAL) -----
+  // ----- Persistent Bookmarks & History (Crash-Atomic AlienFS OPFS/IDB A/B + one-time legacy ADML v1 WAL migration) -----
 
   const MAX_WAL_FIELD_BYTES = 4000;
-  const MAX_WAL_EXPORT_BYTES = 2 * 1024 * 1024;
 
   function trimUtf8(str, maxBytes) {
     const s = String(str || "");
     if (TE.encode(s).length <= maxBytes) return s;
-    let out = "";
-    let used = 0;
+    let out = "", used = 0;
     for (const ch of s) {
       const n = TE.encode(ch).length;
       if (used + n > maxBytes) break;
@@ -2983,62 +2543,42 @@ async function boot() {
     return [u, trimUtf8(title || u, MAX_WAL_FIELD_BYTES)];
   }
 
-  // O(1) fixed-offset ASCII case-insensitive prefix match (never scans past needle length).
-  function startsWithAsciiCI(src, needleLower, pos) {
-    const m = needleLower.length;
-    if (pos + m > src.length) return false;
-    for (let j = 0; j < m; j += 1) {
-      let c = src.charCodeAt(pos + j);
-      if (c >= 65 && c <= 90) c += 32;
-      if (c !== needleLower.charCodeAt(j)) return false;
-    }
-    return true;
-  }
-
-  // Strictly O(n) zero-allocation ASCII case-insensitive substring search (used only for closing tags).
-  function indexOfAsciiCI(src, needleLower, from) {
-    const n = src.length;
-    const m = needleLower.length;
-    if (m === 0) return from;
-    const first = needleLower.charCodeAt(0);
-    for (let i = from; i <= n - m; i += 1) {
-      let c = src.charCodeAt(i);
-      if (c >= 65 && c <= 90) c += 32;
-      if (c === first && startsWithAsciiCI(src, needleLower, i)) return i;
-    }
-    return -1;
-  }
-
-  // Linear O(n) HTML text extractor (bounded to 128 KiB, zero regex, zero toLowerCase(), exact offsets).
-  function stripHtmlLinear(raw, maxBytes = 131072) {
-    const src = String(raw || "").slice(0, maxBytes);
-    const parts = [];
-    let i = 0;
-    const n = src.length;
-    const isTagBound = (idx) => {
-      if (idx >= n) return true;
-      const c = src.charCodeAt(idx);
-      return c <= 32 || c === 47 || c === 62;
-    };
-    while (i < n) {
-      const lt = src.indexOf("<", i);
-      if (lt < 0) { parts.push(src.slice(i)); break; }
-      if (lt > i) parts.push(src.slice(i, lt));
-      if (startsWithAsciiCI(src, "script", lt + 1) && isTagBound(lt + 7)) {
-        const end = indexOfAsciiCI(src, "</script>", lt + 7);
-        i = end < 0 ? n : end + 9;
-        parts.push(" ");
-      } else if (startsWithAsciiCI(src, "style", lt + 1) && isTagBound(lt + 6)) {
-        const end = indexOfAsciiCI(src, "</style>", lt + 6);
-        i = end < 0 ? n : end + 8;
-        parts.push(" ");
-      } else {
-        const gt = src.indexOf(">", lt + 1);
-        i = gt < 0 ? n : gt + 1;
-        parts.push(" ");
+  function mergeLibraryEntries(existing, incoming, cap = 256) {
+    const mp = new Map();
+    for (const list of [incoming, existing]) {
+      for (const x of list || []) {
+        if (Array.isArray(x) && x.length === 2) {
+          const p = sanitizeWalPair(x[0], x[1]);
+          if (p) { mp.delete(p[0]); mp.set(p[0], p); }
+        }
       }
     }
-    return parts.join("");
+    const vals = [...mp.values()];
+    return vals.length > cap ? vals.slice(vals.length - cap) : vals;
+  }
+
+  function applyBookmarkDelta(baseBms, delta) {
+    const bmMap = new Map();
+    for (const x of baseBms || []) {
+      if (Array.isArray(x) && x.length === 2) {
+        const p = sanitizeWalPair(x[0], x[1]);
+        if (p) bmMap.set(p[0], p);
+      }
+    }
+    let action = "saved";
+    if (delta && delta.remove) {
+      bmMap.delete(delta.remove);
+      action = "removed";
+    } else if (delta && delta.toggle) {
+      const p = sanitizeWalPair(delta.toggle[0], delta.toggle[1]);
+      if (p) {
+        if (bmMap.has(p[0])) { bmMap.delete(p[0]); action = "removed"; }
+        else if (bmMap.size < 256) { bmMap.set(p[0], p); action = "added"; }
+        else action = "full";
+      }
+    }
+    const vals = [...bmMap.values()];
+    return { bms: vals.length > 256 ? vals.slice(vals.length - 256) : vals, action };
   }
 
   // Lazy opt-in AlienFS OPFS/IDB A/B persistence handle & serialized library commit queue (0 B cold-boot cost).
@@ -3047,32 +2587,15 @@ async function boot() {
   let alienFsHydrated = false;
   function ensureAlienFsPersist() {
     if (!alienFsPersistPromise) {
-      alienFsPersistPromise = import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}`)
-        .then((m) => m.createAlienFsPersist("alien_browser_state"))
-        .catch(() => null);
+      alienFsPersistPromise = Promise.all([
+        import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}`),
+        loadShellWasm(),
+      ]).then(([m, mw]) => m.createAlienFsPersist("alien_browser_state", mw)).catch(() => null);
     }
     return alienFsPersistPromise;
   }
 
-  function mergeLibraryEntries(existing, incoming, cap = 256) {
-    const mp = new Map();
-    for (const x of incoming || []) {
-      if (Array.isArray(x) && x.length === 2) {
-        const p = sanitizeWalPair(x[0], x[1]);
-        if (p) mp.set(p[0], p);
-      }
-    }
-    for (const x of existing || []) {
-      if (Array.isArray(x) && x.length === 2) {
-        const p = sanitizeWalPair(x[0], x[1]);
-        if (p) mp.set(p[0], p);
-      }
-    }
-    const vals = [...mp.values()];
-    return vals.length > cap ? vals.slice(vals.length - cap) : vals;
-  }
-
-  // Lazy opt-in On-Device Reader AI Summarize (0 B cold-boot cost; zero cold fetches).
+  // Lazy opt-in On-Device Reader AI Summarize (0 B cold-boot cost; runs Pure-Alien summarizer inside media Wasm).
   let readerAiModPromise = null;
   async function runReaderAiSummarize() {
     const d = S.doc;
@@ -3082,9 +2605,8 @@ async function boot() {
     }
     try {
       if (!readerAiModPromise) readerAiModPromise = import(`./browser_reader_ai.mjs?v=${ASSET_VER}`);
-      const ai = await readerAiModPromise;
-      const plain = stripHtmlLinear(d.src, 131072);
-      const res = ai.summarizeReaderText(plain, { maxBullets: 3, title: d.title || "" });
+      const [ai, mw] = await Promise.all([readerAiModPromise, loadShellWasm()]);
+      const res = ai.summarizeReaderText(d.src, { maxBullets: 3, title: d.title || "", wasm: mw });
       const topLine = res.bullets && res.bullets.length ? res.bullets[0] : "No summary sentences found";
       showSubPill(`AI Summary (${res.wasmTier}/${res.sentences} sents): ${topLine.slice(0, 120)}`, 5000);
       const btnAi = $("btn-reader-ai");
@@ -3099,8 +2621,7 @@ async function boot() {
   // Unlocked hydration body (invoked strictly inside `alienFsQueue` -- zero self-deadlock).
   async function hydrateAlienFsUnlocked() {
     if (alienFsHydrated) return;
-    let hasV14 = false;
-    let legacyWalB64 = null;
+    let hasV14 = false, legacyWalB64 = null;
     try {
       hasV14 = localStorage.getItem("alien_browser_alienfs_v14") === "1";
       legacyWalB64 = localStorage.getItem(WAL_STORAGE_KEY);
@@ -3119,17 +2640,15 @@ async function boot() {
           S.library.walValid = !!be.durable;
         }
       } else if (legacyWalB64) {
-        const MW = await loadMediaWasm();
+        const MW = W && W.e.browser_storage_import_wal ? W : await loadMediaWasm();
         if (MW && MW.e.browser_storage_import_wal) {
-          const bytes = base64ToBytes(legacyWalB64);
-          const parsed = MW.withStrings([bytes, WAL_SALT], (w, s) =>
+          const parsed = MW.withStrings([bytesFromBase64(legacyWalB64), WAL_SALT], (w, s) =>
             MW.callJson("browser_storage_import_wal", [...w, ...s]));
           if (parsed && Array.isArray(parsed.bookmarks)) {
             const migBms = mergeLibraryEntries(S.library.bookmarks, parsed.bookmarks, 256);
             const migHist = mergeLibraryEntries(S.library.history, parsed.history, 256);
             const migBlob = TE.encode(JSON.stringify({ bookmarks: migBms, history: migHist }));
             if (migBlob.byteLength + 32 <= 262144) {
-              // Atomic conditional migration under lock: never overwrites a frame committed concurrently by another tab.
               const res = await be.update((existingPayload) => {
                 if (existingPayload) {
                   try {
@@ -3158,7 +2677,7 @@ async function boot() {
       S.library.walValid = false;
     } finally {
       alienFsHydrated = true;
-      try { updateBookmarkButton(); } catch {}
+      try { updateStarButton(); } catch {}
     }
   }
 
@@ -3167,237 +2686,132 @@ async function boot() {
     return alienFsQueue;
   }
 
+  function hasNativeWalExports() {
+    return Boolean(W && W.e && W.e.browser_storage_import_wal && W.e.browser_storage_export_wal);
+  }
+
+  function hasPersistedLibraryFlag() {
+    try {
+      return localStorage.getItem("alien_browser_alienfs_v14") === "1" || !!localStorage.getItem(WAL_STORAGE_KEY);
+    } catch { return false; }
+  }
+
+  function isBuiltinHistoryUrl(u) {
+    return !u || u === "about:home" || u === HOME_URL || u.startsWith("aml://") || u.startsWith("about:");
+  }
+
   function loadLibraryFromWal() {
     S.library = { bookmarks: [], history: [], walBytes: 0, walValid: true };
-    if (!W || !W.e.browser_storage_import_wal) {
-      // Zero cold fetches when neither V14 AlienFS state nor V13 legacy WAL exists.
-      let needHydrate = false;
+    if (hasNativeWalExports()) {
+      let rawB64 = null;
+      try { rawB64 = localStorage.getItem(WAL_STORAGE_KEY); } catch { return; }
+      if (!rawB64) { alienFsHydrated = true; return; }
       try {
-        needHydrate = localStorage.getItem("alien_browser_alienfs_v14") === "1" || !!localStorage.getItem(WAL_STORAGE_KEY);
-      } catch {}
-      if (needHydrate) void hydrateAlienFsLibrary();
-      else alienFsHydrated = true;
+        const bytes = bytesFromBase64(rawB64);
+        const parsed = W.withStrings([bytes, WAL_SALT], (w, s) => W.callJson("browser_storage_import_wal", [...w, ...s]));
+        if (parsed && Array.isArray(parsed.bookmarks) && Array.isArray(parsed.history)) {
+          S.library.bookmarks = mergeLibraryEntries([], parsed.bookmarks, 256);
+          S.library.history = mergeLibraryEntries([], parsed.history, 256);
+          S.library.walBytes = bytes.length;
+          S.library.walValid = true;
+        } else { S.library.walValid = false; }
+      } catch { S.library.walValid = false; }
+      alienFsHydrated = true;
       return;
     }
-    let rawB64 = null;
-    try { rawB64 = localStorage.getItem(WAL_STORAGE_KEY); } catch { return; }
-    if (!rawB64) return;
-    try {
-      const bytes = base64ToBytes(rawB64);
-      const parsed = W.withStrings([bytes, WAL_SALT], (w, s) =>
-        W.callJson("browser_storage_import_wal", [...w, ...s]));
-      if (!parsed || !Array.isArray(parsed.bookmarks) || !Array.isArray(parsed.history)) {
-        // Fail closed cleanly on any corrupted or truncated WAL blob (CRC32C+salt integrity check, not cryptographic auth).
-        S.library = { bookmarks: [], history: [], walBytes: 0, walValid: false };
-        return;
-      }
-      S.library.bookmarks = parsed.bookmarks
-        .filter((x) => Array.isArray(x) && x.length === 2)
-        .map((x) => sanitizeWalPair(x[0], x[1]))
-        .filter(Boolean);
-      S.library.history = parsed.history
-        .filter((x) => Array.isArray(x) && x.length === 2)
-        .map((x) => sanitizeWalPair(x[0], x[1]))
-        .filter(Boolean);
-      S.library.walBytes = bytes.length;
-      S.library.walValid = true;
-    } catch {
-      S.library = { bookmarks: [], history: [], walBytes: 0, walValid: false };
-    }
+    if (hasPersistedLibraryFlag()) void hydrateAlienFsLibrary();
+    else alienFsHydrated = true;
   }
 
-  const MAX_WAL_JSON_BYTES = 1800000;
-
-  // Read latest WAL from localStorage and merge with in-memory bookmarks/history so concurrent windows
-  // navigating do not clobber bookmarks added in another window.
-  function readStoredWalSnapshot() {
-    try {
-      const b64 = localStorage.getItem(WAL_STORAGE_KEY);
-      if (!b64 || !W || !W.e.browser_storage_import_wal) return null;
-      const bytes = base64ToBytes(b64);
-      if (!bytes.length || bytes.length > MAX_WAL_EXPORT_BYTES) return null;
-      const parsed = W.withStrings([bytes, WAL_SALT], (w, s) =>
-        W.callJson("browser_storage_import_wal", [...w, ...s]));
-      if (!parsed || !Array.isArray(parsed.bookmarks) || !Array.isArray(parsed.history)) return null;
-      return parsed;
-    } catch { return null; }
+  function bytesToBase64(u8) {
+    let bin = "";
+    for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+    return btoa(bin);
   }
 
-  function commitLibraryWalSync(bmDelta = null, attempt = 0) {
-    if (!W || !W.e.browser_storage_export_wal) {
-      // Optimistic in-memory update + serialized cross-tab atomic read-modify-write via `be.update(...)`.
-      const applyDelta = (baseBms, delta) => {
-        const bmMap = new Map();
-        for (const x of baseBms || []) {
-          if (Array.isArray(x) && x.length === 2) {
-            const p = sanitizeWalPair(x[0], x[1]);
-            if (p) bmMap.set(p[0], p);
-          }
-        }
-        if (delta && delta.remove) bmMap.delete(delta.remove);
-        else if (delta && delta.toggle) {
-          const p = sanitizeWalPair(delta.toggle[0], delta.toggle[1]);
-          if (p) {
-            if (bmMap.has(p[0])) bmMap.delete(p[0]);
-            else bmMap.set(p[0], p);
-          }
-        }
-        const vals = [...bmMap.values()];
-        return vals.length > 256 ? vals.slice(vals.length - 256) : vals;
-      };
-      const preBms = (S.library.bookmarks || []).map((x) => (Array.isArray(x) ? [...x] : x));
-      S.library.bookmarks = applyDelta(preBms, bmDelta);
-      const latestHistEntry = (S.library.history || []).length > 0 ? S.library.history[S.library.history.length - 1] : null;
-      // Skip lazy AlienFS module fetch on fresh aml://home cold boot until the user bookmarks or navigates.
-      const hasNonHome = S.library.bookmarks.length > 0 || (S.library.history || []).some((h) => Array.isArray(h) && h[0] && h[0] !== "about:home" && h[0] !== "aml://home");
-      if (!bmDelta && !hasNonHome) return true;
-      const deltaSnap = bmDelta ? { remove: bmDelta.remove || null, toggle: bmDelta.toggle ? [...bmDelta.toggle] : null } : null;
-      const histSnap = latestHistEntry ? [...latestHistEntry] : null;
-      alienFsQueue = alienFsQueue.then(async () => {
-        if (!alienFsHydrated) await hydrateAlienFsUnlocked();
-        const be = await ensureAlienFsPersist();
-        if (!be) { S.library.walValid = false; return; }
-        let committedBytes = 0;
-        const res = await be.update((latestPayload) => {
-          let diskBms = preBms;
-          let diskHist = S.library.history || [];
-          if (latestPayload) {
-            try {
-              const parsed = JSON.parse(TD.decode(latestPayload));
-              if (parsed && Array.isArray(parsed.bookmarks)) diskBms = parsed.bookmarks;
-              if (parsed && Array.isArray(parsed.history)) diskHist = parsed.history;
-            } catch {}
-          }
-          const nextBms = applyDelta(diskBms, deltaSnap);
-          let nextHist = histSnap ? mergeLibraryEntries([histSnap], diskHist, 256) : diskHist.slice(-256);
-          let blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
-          while (blob.byteLength + 32 > 262144 && nextHist.length > 0) {
-            nextHist = nextHist.slice(Math.ceil(nextHist.length / 2));
-            blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
-          }
-          if (blob.byteLength + 32 > 262144) throw new RangeError("ERR_QUOTA: 256 KiB ceiling exceeded");
-          S.library.bookmarks = nextBms;
-          S.library.history = nextHist;
-          committedBytes = blob.byteLength;
-          return blob;
-        });
-        S.library.walBytes = committedBytes;
-        S.library.walValid = !!(res && res.durable);
-        if (res && res.durable) {
-          try { localStorage.setItem("alien_browser_alienfs_v14", "1"); } catch {}
-        } else {
-          showSubPill("Storage unavailable: library is session-only", 2200);
-        }
-        try { updateBookmarkButton(); } catch {}
-      }).catch(() => {
-        S.library.walValid = false;
-      });
-      return true;
-    }
-    const beforeRaw = (() => { try { return localStorage.getItem(WAL_STORAGE_KEY); } catch { return null; } })();
-    const disk = readStoredWalSnapshot();
-    const bmMap = new Map();
-    const baseBms = disk ? disk.bookmarks : S.library.bookmarks;
-    for (const x of baseBms) {
-      if (Array.isArray(x) && x.length === 2) {
-        const p = sanitizeWalPair(x[0], x[1]);
-        if (p) bmMap.set(p[0], p);
-      }
-    }
-    let deltaAction = "saved";
-    if (bmDelta && bmDelta.remove) {
-      bmMap.delete(bmDelta.remove);
-      deltaAction = "removed";
-    } else if (bmDelta && bmDelta.toggle) {
-      const pair = bmDelta.toggle;
-      if (bmMap.has(pair[0])) {
-        bmMap.delete(pair[0]);
-        deltaAction = "removed";
-      } else {
-        if (bmMap.size >= 256) {
-          showSubPill("Bookmark limit (256) reached", 1800);
-          return false;
-        }
-        bmMap.set(pair[0], pair);
-        deltaAction = "added";
-      }
-    } else if (bmDelta && bmDelta.add) {
-      if (!bmMap.has(bmDelta.add[0]) && bmMap.size >= 256) {
-        showSubPill("Bookmark limit (256) reached", 1800);
-        return false;
-      }
-      bmMap.set(bmDelta.add[0], bmDelta.add);
-      deltaAction = "added";
-    }
-    let bms = Array.from(bmMap.values());
-    const histMap = new Map();
-    const baseHist = disk ? disk.history : S.library.history;
-    for (const x of baseHist) {
-      if (!Array.isArray(x) || x.length !== 2) continue;
-      const p = sanitizeWalPair(x[0], x[1]);
-      if (p) { histMap.delete(p[0]); histMap.set(p[0], p); }
-    }
-    if (bmDelta && bmDelta.histAdd) {
-      const p = sanitizeWalPair(bmDelta.histAdd[0], bmDelta.histAdd[1]);
-      if (p) {
-        const curList = Array.from(histMap.values());
-        const last = curList.length ? curList[curList.length - 1] : null;
-        if (!bmDelta.add && !bmDelta.remove && !bmDelta.toggle && last && last[0] === p[0] && (!p[1] || last[1] === p[1])) {
-          S.library.bookmarks = bms;
-          S.library.history = curList.slice(-512);
-          return "saved";
-        }
-        histMap.delete(p[0]);
-        histMap.set(p[0], p);
-      }
-    }
-    let hist = Array.from(histMap.values()).slice(-512);
-    let payload = JSON.stringify({ bookmarks: bms, history: hist });
-    while (TE.encode(payload).length > MAX_WAL_JSON_BYTES && hist.length > 0) {
-      hist = hist.slice(Math.max(1, Math.floor(hist.length / 4)));
-      payload = JSON.stringify({ bookmarks: bms, history: hist });
-    }
-    if (TE.encode(payload).length > MAX_WAL_JSON_BYTES) {
-      showSubPill("WAL save skipped: payload exceeds 2 MiB budget", 2000);
-      return false;
-    }
-    const walBytes = W.withStrings([payload, WAL_SALT], (j, s) =>
-      W.callRawBytes("browser_storage_export_wal", [...j, ...s], W.json, 256 * 1024, MAX_WAL_EXPORT_BYTES));
-    if (!walBytes || !walBytes.length) {
-      showSubPill("WAL save failed: export rejected", 2000);
-      return false;
-    }
-    try {
-      const curRaw = localStorage.getItem(WAL_STORAGE_KEY);
-      if (curRaw !== beforeRaw) {
-        if (attempt < 3) return commitLibraryWalSync(bmDelta, attempt + 1);
-        showSubPill("WAL save aborted: concurrent edit conflict", 2000);
-        return false;
-      }
-      localStorage.setItem(WAL_STORAGE_KEY, bytesToBase64(walBytes));
-      S.library.bookmarks = bms;
-      S.library.history = hist;
-      S.library.walBytes = walBytes.length;
-      S.library.walValid = true;
-      return deltaAction;
-    } catch {
-      showSubPill("WAL save failed: storage quota exceeded", 2000);
-      return false;
-    }
-  }
-
-  // Serialize cross-window WAL read-modify-write strictly INSIDE Web Locks API (`navigator.locks`) so
-  // concurrent windows commit atomically once under the lock (best-effort CAS abort when Web Locks is absent).
-  let walWriteQueue = Promise.resolve(true);
   function saveLibraryToWal(bmDelta = null) {
-    const run = () => {
+    const preBms = (S.library.bookmarks || []).map((x) => (Array.isArray(x) ? [...x] : x));
+    const { bms, action } = applyBookmarkDelta(preBms, bmDelta);
+    if (action === "full") {
+      showSubPill("Bookmark limit (256) reached", 1800);
+      return Promise.resolve(false);
+    }
+    S.library.bookmarks = bms;
+    const histEntry = bmDelta && bmDelta.histAdd ? sanitizeWalPair(bmDelta.histAdd[0], bmDelta.histAdd[1]) : null;
+    if (histEntry) S.library.history = mergeLibraryEntries([histEntry], S.library.history, 256);
+    if (hasNativeWalExports()) {
+      const writeNativeWal = () => {
+        try {
+          let baseBms = S.library.bookmarks, baseHist = S.library.history;
+          const curB64 = localStorage.getItem(WAL_STORAGE_KEY);
+          if (curB64) {
+            const parsed = W.withStrings([bytesFromBase64(curB64), WAL_SALT], (w, s) => W.callJson("browser_storage_import_wal", [...w, ...s]));
+            if (parsed && Array.isArray(parsed.bookmarks)) {
+              baseBms = applyBookmarkDelta(mergeLibraryEntries([], parsed.bookmarks, 256), bmDelta).bms;
+              baseHist = histEntry ? mergeLibraryEntries([histEntry], parsed.history || [], 256) : mergeLibraryEntries([], parsed.history || [], 256);
+            }
+          }
+          const json = JSON.stringify({ bookmarks: baseBms, history: baseHist });
+          const wal = W.withStrings([json, WAL_SALT], (j, s) => W.callRawBytes("browser_storage_export_wal", [...j, ...s], W.json, 16384, 2 * 1024 * 1024));
+          if (wal && wal.length) {
+            localStorage.setItem(WAL_STORAGE_KEY, bytesToBase64(wal));
+            S.library.bookmarks = baseBms;
+            S.library.history = baseHist;
+            S.library.walBytes = wal.length;
+            S.library.walValid = true;
+          }
+        } catch { S.library.walValid = false; }
+        return action;
+      };
       if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
-        return navigator.locks.request("alien_browser_adml_wal_v1", () => commitLibraryWalSync(bmDelta, 0));
+        return navigator.locks.request("alien_browser_adml_wal_v1", writeNativeWal).catch(() => action);
       }
-      return Promise.resolve(commitLibraryWalSync(bmDelta, 0));
-    };
-    const p = walWriteQueue.then(run, run).catch(() => false);
-    walWriteQueue = p;
+      return Promise.resolve(writeNativeWal());
+    }
+    const isBmMutation = Boolean(bmDelta && (bmDelta.toggle || bmDelta.remove));
+    const hasExternalHist = (S.library.history || []).some((h) => Array.isArray(h) && !isBuiltinHistoryUrl(h[0]));
+    // Zero cold fetches of browser_persist_alienfs.mjs / alien_browser_media.wasm for built-in aml:// & about: views
+    // until the user actually bookmarks a page, visits an external URL, or has existing persisted state.
+    if (!isBmMutation && !S.library.bookmarks.length && !hasExternalHist && !hasPersistedLibraryFlag()) {
+      return Promise.resolve(action);
+    }
+    const deltaSnap = bmDelta ? { remove: bmDelta.remove || null, toggle: bmDelta.toggle ? [...bmDelta.toggle] : null } : null;
+    const histSnap = histEntry ? [...histEntry] : null;
+    const p = alienFsQueue.then(async () => {
+      if (!alienFsHydrated) await hydrateAlienFsUnlocked();
+      const be = await ensureAlienFsPersist();
+      if (!be) { S.library.walValid = false; return action; }
+      let committedBytes = 0;
+      const res = await be.update((latestPayload) => {
+        let diskBms = preBms, diskHist = S.library.history || [];
+        if (latestPayload) {
+          try {
+            const parsed = JSON.parse(TD.decode(latestPayload));
+            if (parsed && Array.isArray(parsed.bookmarks)) diskBms = parsed.bookmarks;
+            if (parsed && Array.isArray(parsed.history)) diskHist = parsed.history;
+          } catch {}
+        }
+        const nextBms = applyBookmarkDelta(diskBms, deltaSnap).bms;
+        let nextHist = histSnap ? mergeLibraryEntries([histSnap], diskHist, 256) : diskHist.slice(-256);
+        let blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
+        while (blob.byteLength + 32 > 262144 && nextHist.length > 0) {
+          nextHist = nextHist.slice(Math.ceil(nextHist.length / 2));
+          blob = TE.encode(JSON.stringify({ bookmarks: nextBms, history: nextHist }));
+        }
+        if (blob.byteLength + 32 > 262144) throw new RangeError("ERR_QUOTA: 256 KiB ceiling exceeded");
+        S.library.bookmarks = nextBms;
+        S.library.history = nextHist;
+        committedBytes = blob.byteLength;
+        return blob;
+      });
+      S.library.walBytes = committedBytes;
+      S.library.walValid = !!(res && res.durable);
+      if (res && res.durable) { try { localStorage.setItem("alien_browser_alienfs_v14", "1"); } catch {} }
+      else showSubPill("Storage unavailable: library is session-only", 2200);
+      try { updateStarButton(); } catch {}
+      return action;
+    }).catch(() => { S.library.walValid = false; return false; });
+    alienFsQueue = p.then(() => {}, () => {});
     return p;
   }
 
@@ -3535,14 +2949,18 @@ async function boot() {
       return;
     }
     if (d.url === "about:audio") {
-      d.src = audioDemoHtml();
-      S.scrollY = keepY;
-      renderDoc();
+      const mw = await loadShellWasm().catch(() => null);
+      const src = mw ? mw.callText("browser_media_builtin_page", [0, prefersDark() ? 1 : 0], 4096, 65536) : null;
+      if (src && S.doc === d) { d.src = src; S.scrollY = keepY; renderDoc(); }
       return;
     }
     if (d.url && d.url.startsWith("aml://")) {
       const page = builtinPage(d.url);
-      if (page) {
+      if (page && page.lazyKind !== undefined) {
+        const mw = await loadShellWasm().catch(() => null);
+        const src = mw ? mw.callText("browser_media_builtin_page", [page.lazyKind, prefersDark() ? 1 : 0], 4096, 65536) : null;
+        if (src && S.doc === d) { d.kind = page.kind; d.src = src; S.scrollY = keepY; renderDoc(); }
+      } else if (page) {
         d.kind = page.kind;
         d.src = page.src;
         S.scrollY = keepY;
@@ -4026,16 +3444,12 @@ async function boot() {
       wasmProfile !== "full" && W.e.browser_web_has_inline_media
         ? Number(W.e.browser_web_has_inline_media()) === 1
         : Boolean(list && list.has_inline_media);
-    const legacyInlineItems =
-      !hasInline && wasmProfile !== "full" && W.e.browser_web_inline_media_json
-        ? (W.callJson("browser_web_inline_media_json", []) || []).slice(0, 24)
-        : [];
-    if (!css.length && !imgs.length && !audios.length && !hasInline && !legacyInlineItems.length) return;
+    if (!css.length && !imgs.length && !audios.length && !hasInline) return;
     const ctl = new AbortController();
     const inst = W;
     const domRev = W.e.browser_web_dom_tree_rev ? Number(W.e.browser_web_dom_tree_rev()) : 0;
     const st = {
-      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length + legacyInlineItems.length + (hasInline ? 1 : 0), imgOk: 0,
+      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length + (hasInline ? 1 : 0), imgOk: 0,
       cssNext: 0, cssRes: new Array(css.length),
       live: () => S.sub === st && !ctl.signal.aborted && S.doc === d && W === inst,
     };
@@ -4060,7 +3474,7 @@ async function boot() {
             await loadInlineMediaItem(st, it, domRev);
           }
         }]
-      : legacyInlineItems.map((it) => () => loadInlineMediaItem(st, it));
+      : [];
     const jobs = [
       ...css.map((u, i) => () => loadCss(st, u, i)),
       ...imgs.map((u) => () => loadImg(st, u)),
