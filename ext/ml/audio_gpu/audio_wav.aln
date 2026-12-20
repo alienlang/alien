@@ -1,0 +1,194 @@
+;;; audio_wav.aln -- Pure-Alien WAV Decoder (PCM8/16/24/32, IEEE-F32/64, EXTENSIBLE)
+;;; and Exact Fractional-Phase Blackman-Windowed-Sinc (32-tap) 16 kHz Resampler.
+
+(module audio_wav
+  (export WavMono make-wavmono wavmono-ok wavmono-rate wavmono-samples wavmono-err
+          decode-wav-mono-16k
+          resample-kaiser-sinc
+          resample-blackman-sinc
+          pack-f64-vec-to-f32-le
+          bessel-i0)
+
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import flac_lpc :as m)
+
+  (struct WavMono
+    (ok bool)
+    (rate i64)
+    (samples f64-vec)
+    (err str))
+
+  (def- pi () -> f64 3.14159265358979323846)
+
+  ;; Modified Bessel function of the first kind I0(x) via power series (converges to <1e-16).
+  (def- bessel-i0-go ((x2-4 f64) (k i64) (term f64) (sum f64)) -> f64
+    (if (or (fx> k 32) (f64< term (f64* sum 1.0e-16)))
+      sum
+      (let* ((kf (f64 k))
+             (next (f64/ (f64* term x2-4) (f64* kf kf))))
+        (bessel-i0-go x2-4 (fx+ k 1) next (f64+ sum next)))))
+
+  (def bessel-i0 ((x f64)) -> f64
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (bessel-i0-go (f64* (f64* 0.25 ax) ax) 1 1.0 1.0)))
+
+  (def- sinc ((x f64)) -> f64
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (f64< ax 1.0e-12)
+        1.0
+        (let ((px (f64* (pi) x)))
+          (f64/ (m/f64-sin px) px)))))
+
+  (def- f64-cos ((x f64)) -> f64
+    (m/f64-sin (f64+ x (f64* 0.5 (pi)))))
+
+  (def- sample-zero-pad ((src f64-vec) (idx i64) (n i64)) -> f64
+    (if (or (fx< idx 0) (fx>= idx n)) 0.0 (f64-vec-ref src idx)))
+
+  ;; Exact fractional-phase Blackman-windowed-sinc resampler (32 taps: half=16,
+  ;; cutoff fc = 0.45 * min(1, ratio) cycles/sample -> 2*fc = 0.90 * min(1, ratio) in sinc(x)=sin(pi*x)/(pi*x)).
+  ;; Normalizes per-phase tap sum to 1.0 so constant DC signals are preserved to machine precision.
+  (def- eval-tap-sum ((src f64-vec) (n-in i64) (pos f64) (center i64) (k i64)
+                      (two-fc f64) (acc f64) (wsum f64)) -> (pair f64 f64)
+    (if (fx> k 16)
+      (cons acc wsum)
+      (let* ((idx (fx+ center k))
+             (dt (f64- (f64 idx) pos))
+             (u (f64/ dt 16.0))
+             (u2 (f64* u u)))
+        (if (not (f64< u2 1.0))
+          (eval-tap-sum src n-in pos center (fx+ k 1) two-fc acc wsum)
+          (let* ((phi (f64* (pi) (f64+ u 1.0)))
+                 (win (f64+ (f64- 0.42 (f64* 0.5 (f64-cos phi)))
+                            (f64* 0.08 (f64-cos (f64* 2.0 phi)))))
+                 (h (f64* (f64* two-fc (sinc (f64* two-fc dt))) win))
+                 (s (sample-zero-pad src idx n-in)))
+            (eval-tap-sum src n-in pos center (fx+ k 1) two-fc
+                          (f64+ acc (f64* h s)) (f64+ wsum h)))))))
+
+  (def- resample-go ((src f64-vec) (n-in i64) (src-rate i64) (dst-rate i64)
+                     (two-fc f64) (dst !f64-vec) (i i64) (n-out i64)) -> !f64-vec
+    (if (fx>= i n-out)
+      dst
+      (let* ((pos (f64/ (f64 (fx* i src-rate)) (f64 dst-rate)))
+             (center (m/f64-floor-int pos))
+             (aw (eval-tap-sum src n-in pos center -15 two-fc 0.0 0.0))
+             (val (if (f64> (cdr aw) 1.0e-12) (f64/ (car aw) (cdr aw)) 0.0))
+             ((d1 !f64-vec) (f64-vec-set dst i val)))
+        (resample-go src n-in src-rate dst-rate two-fc d1 (fx+ i 1) n-out))))
+
+  (def resample-blackman-sinc ((src f64-vec) (src-rate i64) (dst-rate i64)) -> f64-vec
+    (let ((n-in (len src)))
+      (cond
+        ((or (fx<= n-in 0) (fx<= src-rate 0) (fx<= dst-rate 0)) (pcm/empty-f64))
+        ((fx= src-rate dst-rate) src)
+        (t
+         (let* ((n-out (fx/ (fx* n-in dst-rate) src-rate))
+                (ratio (f64/ (f64 dst-rate) (f64 src-rate)))
+                (two-fc (f64* (if (f64< ratio 1.0) ratio 1.0) 0.90)))
+           (if (fx<= n-out 0)
+             (pcm/empty-f64)
+             (let* (((dst !f64-vec) (f64-vec-make n-out 0.0))
+                    (res-v (resample-go src n-in src-rate dst-rate two-fc dst 0 n-out)))
+               res-v)))))))
+
+  ;; Export alias retaining backwards compatibility for callers referencing resample-kaiser-sinc.
+  (def resample-kaiser-sinc ((src f64-vec) (src-rate i64) (dst-rate i64)) -> f64-vec
+    (resample-blackman-sinc src src-rate dst-rate))
+
+  (def- pow2-f64 ((exp i64) (acc f64)) -> f64
+    (if (fx<= exp 0) acc
+      (pow2-f64 (fx- exp 1) (f64* acc 2.0))))
+
+  (def- scale-int-bits ((bits i64)) -> f64
+    (cond
+      ((fx= bits 8) 128.0)
+      ((fx= bits 16) 32768.0)
+      ((fx= bits 24) 8388608.0)
+      ((fx= bits 32) 2147483648.0)
+      (t (pow2-f64 (fx- bits 1) 1.0))))
+
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64< x 3.4e38) (f64> x -3.4e38)))
+
+  (def- all-finite-flt-go ((s f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (finite-f64-p (f64-vec-ref s i))) nil)
+      (t (all-finite-flt-go s (fx+ i 1) n))))
+
+  (def- sum-ch-int ((s i64-vec) (base i64) (c i64) (nch i64) (acc f64)) -> f64
+    (if (fx>= c nch) acc
+      (sum-ch-int s base (fx+ c 1) nch (f64+ acc (f64 (i64-vec-ref s (fx+ base c)))))))
+
+  (def- sum-ch-flt ((s f64-vec) (base i64) (c i64) (nch i64) (acc f64)) -> f64
+    (if (fx>= c nch) acc
+      (sum-ch-flt s base (fx+ c 1) nch (f64+ acc (f64-vec-ref s (fx+ base c))))))
+
+  (def- downmix-int-go ((s i64-vec) (nch i64) (inv-scale f64) (dst !f64-vec) (f i64) (nf i64)) -> !f64-vec
+    (if (fx>= f nf) dst
+      (let* ((v (f64* (sum-ch-int s (fx* f nch) 0 nch 0.0) inv-scale))
+             ((d1 !f64-vec) (f64-vec-set dst f v)))
+        (downmix-int-go s nch inv-scale d1 (fx+ f 1) nf))))
+
+  (def- downmix-flt-go ((s f64-vec) (nch i64) (inv-ch f64) (dst !f64-vec) (f i64) (nf i64)) -> !f64-vec
+    (if (fx>= f nf) dst
+      (let* ((v (f64* (sum-ch-flt s (fx* f nch) 0 nch 0.0) inv-ch))
+             ((d1 !f64-vec) (f64-vec-set dst f v)))
+        (downmix-flt-go s nch inv-ch d1 (fx+ f 1) nf))))
+
+  (def decode-wav-mono-16k ((raw-bytes str)) -> WavMono
+    (let ((ins (wav/wav-inspect raw-bytes)))
+      (if (res/err-p ins)
+        (make-wavmono nil 0 (pcm/empty-f64) (res/err-err ins))
+        (let ((dec (wav/wav-decode raw-bytes)))
+          (if (res/err-p dec)
+            (make-wavmono nil 0 (pcm/empty-f64) (res/err-err dec))
+            (let* ((wi (res/ok-val ins))
+                   (p (res/ok-val dec))
+                   (rate (pcm/pcm-rate p))
+                   (nch (pcm/pcm-channels p))
+                   (nf (pcm/pcm-frames p))
+                   (bits (pcm/pcm-bits p))
+                   (is-flt (pcm/pcm-float p))
+                   (container (wav/wavinfo-container wi))
+                   (frame-bytes (fx* nch (fx/ container 8)))
+                   (data-sz (wav/wavinfo-data-size wi)))
+              (cond
+                ((or (fx< nch 1) (fx> nch 8))
+                 (make-wavmono nil 0 (pcm/empty-f64) "unsupported channel count (expected 1..8)"))
+                ((or (fx< rate 8000) (fx> rate 192000))
+                 (make-wavmono nil 0 (pcm/empty-f64) "unsupported sample rate (expected 8000..192000 Hz)"))
+                ((fx<= nf 0)
+                 (make-wavmono nil 0 (pcm/empty-f64) "empty WAV (0 frames)"))
+                ((and (not is-flt) (or (fx< bits 8) (fx> bits 32)))
+                 (make-wavmono nil 0 (pcm/empty-f64) "unsupported integer bit depth"))
+                ((or (fx<= frame-bytes 0) (fx< data-sz 0)
+                     (not (fx= (fxmod data-sz frame-bytes) 0))
+                     (not (fx= (fx/ data-sz frame-bytes) nf)))
+                 (make-wavmono nil 0 (pcm/empty-f64) "truncated or partial WAV data frame"))
+                ((and is-flt (not (all-finite-flt-go (pcm/pcm-fsamples p) 0 (len (pcm/pcm-fsamples p)))))
+                 (make-wavmono nil 0 (pcm/empty-f64) "nonfinite float sample in WAV"))
+                (t
+                 (let* (((mono !f64-vec) (f64-vec-make nf 0.0))
+                        (m1 (if is-flt
+                              (downmix-flt-go (pcm/pcm-fsamples p) nch (f64/ 1.0 (f64 nch)) mono 0 nf)
+                              (downmix-int-go (pcm/pcm-samples p) nch
+                                              (f64/ 1.0 (f64* (scale-int-bits bits) (f64 nch)))
+                                              mono 0 nf)))
+                        (m16 (resample-blackman-sinc m1 rate 16000)))
+                   (make-wavmono t 16000 m16 ""))))))))))
+
+  (def- pack-f32-go ((sb !strbuf) (tab f64-vec) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((bits (wav/f32-bits-of (f64-vec-ref v i) tab))
+             ((s0 !strbuf) (strbuf-push-byte! sb (fxand bits 255)))
+             ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr bits 8) 255)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bits 16) 255)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bits 24) 255))))
+        (pack-f32-go s3 tab v (fx+ i 1) n))))
+
+  (def pack-f64-vec-to-f32-le ((v f64-vec)) -> str
+    (strbuf-to-str (pack-f32-go (strbuf-new (fx* (len v) 4)) (wav/f64-pow2-table) v 0 (len v)))))
