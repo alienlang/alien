@@ -437,38 +437,57 @@
     (if (fx>= j n) dn
       (sqrt-row-off qrow koff (fx+ j 1) n (f64-vec-set dn (fx+ koff j) (f64sqrt (f64-vec-ref qrow j))))))
 
-  ;; Sums qrow[j] into fit and rrow[j] * target[row + j] into cross in exact sample order; writes (fit, cross) to
-  ;; rrow[0..1] after finishing all reads to avoid per-row (values f64 f64) boxing.
-  (def- scale2-sum-acc ((qrow &f64-vec) (rrow !f64-vec) (target f64-vec) (row i64) (j i64) (n i64)
-                        (fit f64) (cross f64)) -> !f64-vec
-    (if (fx>= j n) (f64-vec-set (f64-vec-set rrow 0 fit) 1 cross)
-      (let ((qj (f64-vec-ref qrow j)) (rj (f64-vec-ref rrow j)) (tj (f64-vec-ref target (fx+ row j))))
-        (scale2-sum-acc qrow rrow target row (fx+ j 1) n (f64+ fit qj) (f64+ cross (f64* rj tj))))))
+  ;; 4-way deterministic sum reduction over v[j..n) (bit-identical across -O1/-O2/AArch64/Wasm32, hides addsd latency).
+  (def- sum-slice4-go ((v &f64-vec) (j i64) (lim i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= j lim) (f64+ (f64+ s0 s1) (f64+ s2 s3))
+      (sum-slice4-go v (fx+ j 4) lim
+        (f64+ s0 (f64-vec-ref v j)) (f64+ s1 (f64-vec-ref v (fx+ j 1)))
+        (f64+ s2 (f64-vec-ref v (fx+ j 2))) (f64+ s3 (f64-vec-ref v (fx+ j 3))))))
 
-  ;; Accumulates raw stress, squared-distance denominator, and NaN-safe branchless minsd positivity check into rrow[0..2].
-  (def- stress2-sum-acc ((qrow &f64-vec) (dn &f64-vec) (target f64-vec) (row i64) (koff i64) (j i64) (n i64)
-                         (raw f64) (fit f64) (rmin f64) (rrow !f64-vec)) -> !f64-vec
-    (if (fx>= j n) (f64-vec-set (f64-vec-set (f64-vec-set rrow 0 raw) 1 fit) 2 (if (f64> rmin 0.0) 1.0 0.0))
-      (let* ((r (f64-vec-ref dn (fx+ koff j))) (e (f64- r (f64-vec-ref target (fx+ row j)))))
-        (stress2-sum-acc qrow dn target row koff (fx+ j 1) n
-          (f64+ raw (f64* e e)) (f64+ fit (f64-vec-ref qrow j)) (if (f64> r rmin) rmin r) rrow))))
+  ;; Tail helper finishing the remaining 0..3 lanes of sum-slice4.
+  (def- sum-slice-tail ((v &f64-vec) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc (sum-slice-tail v (fx+ j 1) n (f64+ acc (f64-vec-ref v j)))))
 
-  ;; Computes target[row + j] * ((xa - xc[j]) / dist[koff + j]) into urow[j] (triggers #608 SLP v.div / divpd).
-  (def- guttman-div-row ((target f64-vec) (dist &f64-vec) (xc &f64-vec) (row i64) (koff i64) (xa f64)
-                         (j i64) (n i64) (urow !f64-vec)) -> !f64-vec
+  ;; Deterministic 4-accumulator sum of v[j..n) added onto acc.
+  (def- sum-row ((v &f64-vec) (j i64) (n i64) (acc f64)) -> f64
+    (let* ((cnt (fx- n j)) (lim (fx+ j (fxand cnt -4)))
+           (s (if (fx> lim j) (sum-slice4-go v j lim 0.0 0.0 0.0 0.0) 0.0)))
+      (sum-slice-tail v lim n (f64+ acc s))))
+
+  ;; 8-wide %zmm elementwise product rrow[j] = rrow[j] * target[row + j] (5 GPRs, 1 store).
+  (def- scale2-mul-row ((target &f64-vec) (row i64) (j i64) (n i64) (rrow !f64-vec)) -> !f64-vec
+    (if (fx>= j n) rrow
+      (let ((v (f64* (f64-vec-ref rrow j) (f64-vec-ref target (fx+ row j)))))
+        (scale2-mul-row target row (fx+ j 1) n (f64-vec-set rrow j v)))))
+
+  ;; 8-wide %zmm squared stress error: rrow[j] = (dn[koff + j] - target[row + j])^2 (7 GPRs, 1 store).
+  (def- stress2-err-row ((dn &f64-vec) (target &f64-vec) (row i64) (koff i64) (j i64) (n i64) (rrow !f64-vec)) -> !f64-vec
+    (if (fx>= j n) rrow
+      (let ((e (f64- (f64-vec-ref dn (fx+ koff j)) (f64-vec-ref target (fx+ row j)))))
+        (stress2-err-row dn target row koff (fx+ j 1) n (f64-vec-set rrow j (f64* e e))))))
+
+  ;; 8-wide %zmm minimum reduction over dn[i..end) (Family 5 vminpd, NaN-safe via (if (f64> r rmin) rmin r)).
+  (def- stress2-min-row ((dn &f64-vec) (i i64) (end i64) (rmin f64)) -> f64
+    (if (fx>= i end) (f64+ 0.0 rmin)
+      (let ((r (f64-vec-ref dn i)))
+        (stress2-min-row dn (fx+ i 1) end (if (f64> r rmin) rmin r)))))
+
+  ;; 8-wide %zmm shared weight quotient: wrow[j] = target[row + j] / dist[koff + j] (computed ONCE for both x & y!).
+  (def- guttman-w-row ((target &f64-vec) (dist &f64-vec) (row i64) (koff i64) (j i64) (n i64) (wrow !f64-vec)) -> !f64-vec
+    (if (fx>= j n) wrow
+      (let ((w (f64/ (f64-vec-ref target (fx+ row j)) (f64-vec-ref dist (fx+ koff j)))))
+        (guttman-w-row target dist row koff (fx+ j 1) n (f64-vec-set wrow j w)))))
+
+  ;; 8-wide %zmm coordinate Guttman product: urow[j] = wrow[j] * (xa - xc[j]) (5 GPRs, 1 store).
+  (def- guttman-mul-row ((wrow &f64-vec) (xc &f64-vec) (xa f64) (j i64) (n i64) (urow !f64-vec)) -> !f64-vec
     (if (fx>= j n) urow
-      (let ((u (f64* (f64-vec-ref target (fx+ row j))
-                     (f64/ (f64- xa (f64-vec-ref xc j)) (f64-vec-ref dist (fx+ koff j))))))
-        (guttman-div-row target dist xc row koff xa (fx+ j 1) n (f64-vec-set urow j u)))))
+      (let ((u (f64* (f64-vec-ref wrow j) (f64- xa (f64-vec-ref xc j)))))
+        (guttman-mul-row wrow xc xa (fx+ j 1) n (f64-vec-set urow j u)))))
 
-  ;; Subtracts urow[j] from out[j] in place (vectorizable 2-wide subpd).
+  ;; Subtracts urow[j] from out[j] in place (8-wide %zmm).
   (def- sub-row ((urow &f64-vec) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j n) out
       (sub-row urow (fx+ j 1) n (f64-vec-set out j (f64- (f64-vec-ref out j) (f64-vec-ref urow j))))))
-
-  ;; Sums urow[j] for j in [j, n) in exact ascending order.
-  (def- sum-row ((urow &f64-vec) (j i64) (n i64) (acc f64)) -> f64
-    (if (fx>= j n) acc (sum-row urow (fx+ j 1) n (f64+ acc (f64-vec-ref urow j)))))
 
   ;; Safe single-coordinate Guttman row with explicit destination row index i.
   (def- guttman-safe-c ((xc &f64-vec) (target f64-vec) (dist &f64-vec) (i i64) (row i64) (koff i64) (xa f64)
@@ -489,7 +508,7 @@
   (def- zero-fill-n ((p i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= p n) out (zero-fill-n (fx+ p 1) n (f64-vec-set out p 0.0))))
 
-  ;; Unified strictly self-tail-recursive planar SMACOF driver (phase: 0=record, 1=maj-x, 2=maj-y, 3=scale, 4=stress; O(1) stack).
+  ;; Unified strictly self-tail-recursive planar SMACOF driver (phase: 0=record, 1=maj-xy fused, 3=scale, 4=stress; O(1) stack).
   (def- smacof2-go ((w SmacofWork) (tpos bool) (all-pos bool) (phase i64)
                     (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
                     (yx !f64-vec) (yy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
@@ -505,32 +524,27 @@
              (r/Ok (vec (join-xy-scaled xx xy scale 0 n (f64-vec-make (fx* n 2) 0.0)) rr nn))
              (let* ((np (fx/ (fx* n (fx- n 1)) 2))
                     (ap (and tpos (f64= (f64-vec-ref dc (fx+ np 2)) 1.0))))
-               (smacof2-go w tpos ap 1 xx xy dc (zero-fill-n 0 n yx) yy dn qrow rrow j raw norm rr nn 0 0 0.0 0.0 t)))))
+               (smacof2-go w tpos ap 1 xx xy dc (zero-fill-n 0 n yx) (zero-fill-n 0 n yy)
+                 dn qrow rrow j raw norm rr nn 0 0 0.0 0.0 t)))))
         ((fx= phase 1)
          (if (fx>= (fx+ i 1) n)
-           (smacof2-go w tpos all-pos 2 xx xy dc (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yx) (zero-fill-n 0 n yy)
-                       dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)
-           (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (xa (f64-vec-ref xx i)) (ga (f64-vec-ref yx i)))
+           (let ((inv-n (f64/ 1.0 (f64 n))))
+             (smacof2-go w tpos all-pos 3 xx xy dc (scale-lanes-n inv-n 0 n yx) (scale-lanes-n inv-n 0 n yy)
+                         dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t))
+           (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0))
+                  (xa (f64-vec-ref xx i)) (ya (f64-vec-ref xy i))
+                  (gx (f64-vec-ref yx i)) (gy (f64-vec-ref yy i)))
              (if all-pos
-               (let* (((u1 !f64-vec) (guttman-div-row target dc xx row koff xa j0 n qrow))
-                      ((o1 !f64-vec) (sub-row u1 j0 n yx)) (g1 (sum-row u1 j0 n ga)))
-                 (smacof2-go w tpos all-pos 1 xx xy dc (f64-vec-set o1 i g1) yy dn u1 rrow
+               (let* (((w1 !f64-vec) (guttman-w-row target dc row koff j0 n qrow))
+                      ((u1 !f64-vec) (guttman-mul-row w1 xx xa j0 n rrow))
+                      ((ox1 !f64-vec) (sub-row u1 j0 n yx)) (gx1 (sum-row u1 j0 n gx))
+                      ((u2 !f64-vec) (guttman-mul-row w1 xy ya j0 n u1))
+                      ((oy1 !f64-vec) (sub-row u2 j0 n yy)) (gy1 (sum-row u2 j0 n gy)))
+                 (smacof2-go w tpos all-pos 1 xx xy dc (f64-vec-set ox1 i gx1) (f64-vec-set oy1 i gy1) dn w1 u2
                              step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))
-               (let (((o1 !f64-vec) (guttman-safe-c xx target dc i row koff xa j0 n ga yx)))
-                 (smacof2-go w tpos all-pos 1 xx xy dc o1 yy dn qrow rrow
-                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))))))
-        ((fx= phase 2)
-         (if (fx>= (fx+ i 1) n)
-           (smacof2-go w tpos all-pos 3 xx xy dc yx (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yy)
-                       dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)
-           (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (ya (f64-vec-ref xy i)) (ga (f64-vec-ref yy i)))
-             (if all-pos
-               (let* (((u1 !f64-vec) (guttman-div-row target dc xy row koff ya j0 n qrow))
-                      ((o1 !f64-vec) (sub-row u1 j0 n yy)) (g1 (sum-row u1 j0 n ga)))
-                 (smacof2-go w tpos all-pos 2 xx xy dc yx (f64-vec-set o1 i g1) dn u1 rrow
-                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))
-               (let (((o1 !f64-vec) (guttman-safe-c xy target dc i row koff ya j0 n ga yy)))
-                 (smacof2-go w tpos all-pos 2 xx xy dc yx o1 dn qrow rrow
+               (let* (((ox1 !f64-vec) (guttman-safe-c xx target dc i row koff xa j0 n gx yx))
+                      ((oy1 !f64-vec) (guttman-safe-c xy target dc i row koff ya j0 n gy yy)))
+                 (smacof2-go w tpos all-pos 1 xx xy dc ox1 oy1 dn qrow rrow
                              step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))))))
         ((fx= phase 3)
          (if (fx>= (fx+ i 1) n)
@@ -541,8 +555,8 @@
            (let* ((j0 (fx+ i 1))
                   ((q1 !f64-vec) (fill-q2 yx yy (f64-vec-ref yx i) (f64-vec-ref yy i) j0 n qrow))
                   ((r1 !f64-vec) (sqrt-row q1 j0 n rrow))
-                  ((r2 !f64-vec) (scale2-sum-acc q1 r1 target (fx* i n) j0 n a0 a1))
-                  (f1 (f64-vec-ref r2 0)) (c1 (f64-vec-ref r2 1)))
+                  ((r2 !f64-vec) (scale2-mul-row target (fx* i n) j0 n r1))
+                  (f1 (sum-row q1 j0 n a0)) (c1 (sum-row r2 j0 n a1)))
              (smacof2-go w tpos all-pos 3 xx xy dc yx yy dn q1 r2 step raw norm rh nh (fx+ i 1) 0 f1 c1 t))))
         (t
          (if (fx>= (fx+ i 1) n)
@@ -556,8 +570,9 @@
            (let* ((j0 (fx+ i 1)) (koff (fx- k j0))
                   ((q1 !f64-vec) (fill-q2 yx yy (f64-vec-ref yx i) (f64-vec-ref yy i) j0 n qrow))
                   ((d1 !f64-vec) (sqrt-row-off q1 koff j0 n dn))
-                  ((r1 !f64-vec) (stress2-sum-acc q1 d1 target (fx* i n) koff j0 n a0 a1 (if pos 1.0 0.0) rrow))
-                  (sr1 (f64-vec-ref r1 0)) (sf1 (f64-vec-ref r1 1)) (p1 (f64= (f64-vec-ref r1 2) 1.0)))
+                  ((r1 !f64-vec) (stress2-err-row d1 target (fx* i n) koff j0 n rrow))
+                  (sr1 (sum-row r1 j0 n a0)) (sf1 (sum-row q1 j0 n a1))
+                  (p1 (and pos (f64> (stress2-min-row d1 (fx+ koff j0) (fx+ koff n) 1.0) 0.0))))
              (smacof2-go w tpos all-pos 4 xx xy dc yx yy d1 q1 r1 step raw norm rh nh
                          (fx+ i 1) (fx+ k (fx- n j0)) sr1 sf1 p1)))))))
 
