@@ -1006,12 +1006,73 @@
          (check-sub-33x29 (fx-dri-440-33) h440-2 h440-4 h440-8)
          (check-sub-33x29 (fx-dri-411-33) h411-2 h411-4 h411-8))))
 
+;; Builds a minimal 8x8 or 16x8 baseline grayscale JPEG with custom AC Huffman codes exercising decode-ac-slow! c2 < 10.
+(def- mk-ac-slow-gray ((w i64) (scan-hex str)) -> str
+  (unhex (cat "ffd8ffdb004300"
+              "0808080808080808080808080808080808080808080808080808080808080808"
+              "0808080808080808080808080808080808080808080808080808080808080808"
+              "ffc0000b08000800" (if (fx= w 16) "10" "08") "01011100"
+              "ffc40014000100000000000000000000000000000000"
+              "ffc4001a1000030101010100000000000000000000000102f091e1f1"
+              "ffda0008010100003f00" scan-hex "ffd9")))
+
+;; Verifies decode-ac-slow! (c2 < 10 fused AC path) never injects phantom zero bits on truncated scans
+;; and preserves exact nk=63/64 run boundaries, qz==0 skips, active coefficient writes, and block-to-block cleanup.
+(def- test-scaled-ac-slow-eof-boundaries () -> bool
+  (let* ((lim (img/image-default-limits))
+         (sh (lambda ((im img/Image)) -> str
+               (let ((bv (img/image-bytes im)))
+                 (hex32-loop (sha256 (bytes-from-tvec bv 0 (u8-vec-len bv))) 0 (strbuf-new 64)))))
+         (err? (lambda ((r (res/Result img/Image str))) -> bool
+                 (match r ((res/Err _) t) ((res/Ok _) nil))))
+         (j422 (fx-base-422-33))
+         (j422-c3-no (sub j422 0 (fx- (len j422) 5)))
+         (j422-c3-eoi (cat j422-c3-no (unhex "ffd9")))
+         (tr1 (mk-ac-slow-gray 8 "37"))
+         (tr2 (mk-ac-slow-gray 8 "5d"))
+         (act1 (mk-ac-slow-gray 8 "59"))
+         (act2 (mk-ac-slow-gray 16 "3560"))
+         (qz0 (mk-ac-slow-gray 8 "74"))
+         (nk63 (mk-ac-slow-gray 8 "6dbd"))
+         (nk64 (mk-ac-slow-gray 8 "6debfb"))
+         (i-a1-2 (ok-img (jth/jpeg-decode-scaled act1 2 lim) "act1 s2"))
+         (i-a1-4 (ok-img (jth/jpeg-decode-scaled act1 4 lim) "act1 s4"))
+         (i-a2-2 (ok-img (jth/jpeg-decode-scaled act2 2 lim) "act2 s2"))
+         (i-a2-4 (ok-img (jth/jpeg-decode-scaled act2 4 lim) "act2 s4"))
+         (i-a2-8 (ok-img (jth/jpeg-decode-scaled act2 8 lim) "act2 s8"))
+         (i-qz-2 (ok-img (jth/jpeg-decode-scaled qz0 2 lim) "qz0 s2"))
+         (i-63-2 (ok-img (jth/jpeg-decode-scaled nk63 2 lim) "nk63 s2"))
+         (i-63-8 (ok-img (jth/jpeg-decode-scaled nk63 8 lim) "nk63 s8")))
+    (and (funcall err? (jth/jpeg-decode-scaled j422-c3-eoi 2 lim))
+         (funcall err? (jth/jpeg-decode-scaled j422-c3-eoi 4 lim))
+         (funcall err? (jth/jpeg-decode-scaled j422-c3-eoi 8 lim))
+         (funcall err? (jth/jpeg-decode-scaled-lenient j422-c3-no 2 lim))
+         (funcall err? (jth/jpeg-decode-scaled-lenient j422-c3-no 4 lim))
+         (funcall err? (jth/jpeg-decode-scaled-lenient j422-c3-no 8 lim))
+         (funcall err? (jth/jpeg-decode-scaled tr1 2 lim))
+         (funcall err? (jth/jpeg-decode-scaled tr1 4 lim))
+         (funcall err? (jth/jpeg-decode-scaled tr1 8 lim))
+         (funcall err? (jth/jpeg-decode-scaled tr2 2 lim))
+         (funcall err? (jth/jpeg-decode-scaled tr2 4 lim))
+         (funcall err? (jth/jpeg-decode-scaled nk64 2 lim))
+         (funcall err? (jth/jpeg-decode-scaled nk64 4 lim))
+         (funcall err? (jth/jpeg-decode-scaled nk64 8 lim))
+         (equal (funcall sh i-a1-2) "27d269807c9d51d6b3693682d5ab4af158544dec58e05443b7c692990e87c091")
+         (equal (funcall sh i-a1-4) "f312658575277fb39bec46d5d82d30cc5a3a7801ccd1110ed1524ac48cd7eb8e")
+         (equal (funcall sh i-a2-2) "babd68bd2c83ab4c409f17ff1faf51c5637f92ac1460d1e7ce0a36ef16d735e5")
+         (equal (funcall sh i-a2-4) "57cc05a55af7a72290e595ebea21d54f4736eb4cf865a0ad7a103fbef1b36093")
+         (equal (funcall sh i-a2-8) "af472cf2977dbfccc45851e12525627fc9ecc03f274f108a865b18a672f38ba6")
+         (equal (funcall sh i-qz-2) "4e972baaee2ad54f78153134ef6484cd1a8e383d21582a21a481d4d214161916")
+         (equal (funcall sh i-63-2) "4e972baaee2ad54f78153134ef6484cd1a8e383d21582a21a481d4d214161916")
+         (equal (funcall sh i-63-8) "76be8b528d0075f7aae98d6fa57a6d3c83ae480a8469e668d7b0af968995ac71"))))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
     ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
     ((not (test-cmyk-app14-inversion)) "FAIL: test-cmyk-app14-inversion")
     ((not (test-subsampled-422-440-411)) "FAIL: test-subsampled-422-440-411")
+    ((not (test-scaled-ac-slow-eof-boundaries)) "FAIL: test-scaled-ac-slow-eof-boundaries")
     ((not (test-security-rejections)) "FAIL: test-security-rejections")
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w10-hardening)) "FAIL: test-w10-hardening")
