@@ -97,9 +97,10 @@
   (def otel-u64-from-i64 ((v i64)) -> OtelU64
     (make-otelu64 (fxand (fxshr v 32) 4294967295) (fxand v 4294967295)))
 
-  ;; True iff at least one limb of u is non-zero.
+  ;; True iff at least one unsigned 32-bit limb of u is non-zero (masks dirty upper bits).
   (def otel-u64-nonzero-p ((u OtelU64)) -> bool
-    (or (not (fx= (otelu64-hi32 u) 0)) (not (fx= (otelu64-lo32 u) 0))))
+    (or (not (fx= (fxand (otelu64-hi32 u) 4294967295) 0))
+        (not (fx= (fxand (otelu64-lo32 u) 4294967295) 0))))
 
   ;; Pure tagged OTel attribute value (zero f64: doubles carry raw IEEE-754 64-bit limbs).
   (data OtelVal
