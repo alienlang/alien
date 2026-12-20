@@ -183,7 +183,7 @@
     ((fx= (ffi-read-u8 a i) (byte s i)) (buf-eq-str-loop a s (fx+ i 1) n))
     (t nil)))
 
-;; Fill dst[0..n) with deterministic PCM matching speech_harness.c / ampk_jni_test.c:
+;; Fill dst[0..n) with deterministic PCM matching rt_speech_e2e.aln / rt_speech_a64.aln:
 ;; s = s * 1664525 + 1013904223 (mod 2^32), dst[i] = (float)(((s >> 16) & 1023) - 512) * 0.00125f.
 (def- fill-det-pcm ((dst int) (i i64) (n i64) (st i64)) -> i64 (!ffi)
   (if (fx>= i n)
@@ -207,7 +207,7 @@
           (ffi-write-u8 dst off 238)
           (fill-rgb-row dst y (fx+ x 1) w3 st s))))))
 
-;; Fill deterministic RGB8 image matching vision_harness.c / ampk_jni_test.c.
+;; Fill deterministic RGB8 image matching rt_vision_e2e.aln / rt_vision_a64.aln.
 (def- fill-det-rgb ((dst int) (y i64) (w i64) (h i64) (st i64) (s i64)) -> i64 (!ffi)
   (if (fx>= y h)
     0
