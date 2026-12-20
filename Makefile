@@ -910,9 +910,10 @@ endif
 ML_RT_DIR := ext/ml
 ML_RT_BUILD := $(ML_RT_DIR)/build
 ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_dispatch.c $(ML_RT_DIR)/rt_vulkan_ops.c
+ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
-ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN
+ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
 # Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
@@ -932,6 +933,7 @@ ML_RT_PACK_DEP :=
 ML_RT_PACK_INC :=
 endif
 ML_RT_VULKAN_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_VULKAN_SRCS))
+ML_RT_HOPPER_SOC_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_HOPPER_SOC_SRCS))
 # Records ML_RT_PACK_PTX; rewritten only when it changes, so toggling it rebuilds both binaries.
 ML_RT_PACK_MODE := $(ML_RT_BUILD)/.pack_mode
 ML_DW_LINK = -L$(ML_RT_BUILD) -lalien_ml_rt -Wl,-rpath,'$$ORIGIN'
@@ -1007,9 +1009,10 @@ $(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_
 	mkdir -p $(ML_PTXZ_DIR)
 	$(CC) $(ML_RT_FLAGS) -E $(ML_RT_DIR)/alien_ml_rt.c -o $(ML_PTXZ_DIR)/rt.i
 	$(CC) $(ML_RT_FLAGS) -fPIC -fvisibility=hidden -E $(ML_RT_DIR)/alien_ml_rt_lib.c -o $(ML_PTXZ_DIR)/lib.i
+	$(CC) $(ML_RT_FLAGS) -fPIC -fvisibility=hidden -E $(ML_RT_DIR)/rt_cuda_hopper_soc.c -o $(ML_PTXZ_DIR)/hsoc.i
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/pack-ptx.aln --src $(ML_RT_DIR) \
-		--out $(ML_PTXZ_DIR) --pre $(ML_PTXZ_DIR)/rt.i --pre $(ML_PTXZ_DIR)/lib.i --quiet
-	rm -f $(ML_PTXZ_DIR)/rt.i $(ML_PTXZ_DIR)/lib.i
+		--out $(ML_PTXZ_DIR) --pre $(ML_PTXZ_DIR)/rt.i --pre $(ML_PTXZ_DIR)/lib.i --pre $(ML_PTXZ_DIR)/hsoc.i --quiet
+	rm -f $(ML_PTXZ_DIR)/rt.i $(ML_PTXZ_DIR)/lib.i $(ML_PTXZ_DIR)/hsoc.i
 	touch $@
 
 .PHONY: ml-rt-pack-mode-force
@@ -1019,13 +1022,13 @@ $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
 	@mkdir -p $(ML_RT_BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)" ]; then printf '%s\n' '$(ML_RT_PACK_PTX)' > $@; fi
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_RT_DIR)/rt_cuda_hopper_soc_ptx.c $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_RT_DIR)/rt_cuda_hopper_soc_ptx.c $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
