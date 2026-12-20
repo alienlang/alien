@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **Hopper `sm_90a` Modular CUDA Runtime SoC Kernels (`af7e52cbd3`):** Landed FP8 Grouped GEMM (`1,184.8 TF`, `1.060x`), Persistent FA3 FP8 (`684.9 TF`, `1.88x-2.26x` SDPA), BF16 Dense GEMM (`1.045x`), and `residual_rmsnorm` (`2.189 TB/s`, `89.5%` peak) while cutting `size.ext_ml.tu_bytes` by `-69,814 B` ([`results_hopper_soc_dual_arch_oss.json`](../bench/ml/results_hopper_soc_dual_arch_oss.json)).
+- **720th Verified Perf Merge (`#1066`, `1bb3900523`):** Swept `15/15 #1` across `cone` (`5.63x` min C), `geom3d` (`3.16x` min C), `manifold` (`2.72x` min C, `13.4x` less alloc), `spectral_pde` (`2.66x` min C), and `ddg` (`2.00x` min C) with zero `src/` edits.
 - **ML PTX Diet & Hopper Hardening (`7acf43d0f4`, `502f271f5d`):** Compacted static PTX emitters and zipper-trie need-lines in `lib/ml/` and hardened `ml-hopper` `sm_90a` KVQ/RoPE/SwiGLU/WGMMA numerics, guards, and host tests.
 - **Lean 4.36.0 Checked Wasm32 & HPACK/HTTP/2 Wire Codecs (`1f3c84d1cf`):** Extended formally verified codec/wire-format kernels with Lean 4.36.0 proofs across Wasm32 and HPACK/HTTP/2 codecs. Clean-room design inspiration credit: [anthropics/rattle](https://github.com/anthropics/rattle) (Anthropic PBC, Apache-2.0); implemented 100% clean-room in pure Alien.
 - **JSON, UTF-8 & CSV Hot-Path SIMD/`u64` SWAR + `--opt-notes` Bailout Elimination (`9544d4d0c5`):** Accelerated core text/serialization kernels (`json`, `utf8`, `csv`) using inline SIMD/`u64` SWAR probes and cleared remaining `--opt-notes` bailouts.
