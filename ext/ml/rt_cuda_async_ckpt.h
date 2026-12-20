@@ -186,9 +186,25 @@ typedef struct {
 
     /* Open read-only shard readers (main thread only) */
     RtCkptOpenShard readers[RT_CKPT_MAX_OPEN];
+
+    /* Background writer thread handle (per session) */
+    pthread_t writer_tid;
 } RtAsyncCkptState;
 
-static RtAsyncCkptState g_ackpt;
+/* Process-wide unique temp-file counter so concurrent sessions sharing a directory never collide. */
+static _Atomic unsigned long long g_ackpt_tmp_seq = 0;
+
+static RtAsyncCkptState *rt_ackpt_state(RtState *st, bool create) {
+    RtAsyncCkptState *A = st ? (RtAsyncCkptState *)st->ackpt_state : NULL;
+    if (A || !create || !st) return A;
+    A = (RtAsyncCkptState *)calloc(1, sizeof(*A));
+    if (!A) return NULL;
+    A->staging.pref.dirfd = -1;
+    A->w_pref.dirfd = -1;
+    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) A->readers[i].fd = -1;
+    st->ackpt_state = A;
+    return A;
+}
 
 static double rt_ackpt_now_ms(void) {
     struct timespec ts;
@@ -224,17 +240,17 @@ static uint64_t rt_ackpt_hash_update(uint64_t h, const void *buf, size_t n) {
     return h;
 }
 
-static RtCkptJobRecord *rt_ackpt_find_rec_locked(uint64_t job_id) {
+static RtCkptJobRecord *rt_ackpt_find_rec_locked(RtAsyncCkptState *A, uint64_t job_id) {
     for (int i = 0; i < RT_CKPT_MAX_HISTORY; ++i) {
-        if (g_ackpt.hist[i].job_id == job_id && g_ackpt.hist[i].state != RT_CKPT_ST_NONE) {
-            return &g_ackpt.hist[i];
+        if (A->hist[i].job_id == job_id && A->hist[i].state != RT_CKPT_ST_NONE) {
+            return &A->hist[i];
         }
     }
     return NULL;
 }
 
-static RtCkptJobRecord *rt_ackpt_alloc_rec_locked(uint64_t job_id) {
-    RtCkptJobRecord *r = &g_ackpt.hist[job_id % RT_CKPT_MAX_HISTORY];
+static RtCkptJobRecord *rt_ackpt_alloc_rec_locked(RtAsyncCkptState *A, uint64_t job_id) {
+    RtCkptJobRecord *r = &A->hist[job_id % RT_CKPT_MAX_HISTORY];
     memset(r, 0, sizeof(*r));
     r->job_id = job_id;
     return r;
@@ -270,7 +286,7 @@ static void rt_ackpt_free_staging(RtCkptStaging *sg) {
     sg->pref.dirfd = -1;
 }
 
-static bool rt_ackpt_write_all_fd(int fd, const uint8_t *buf, size_t n, uint64_t *written_out) {
+static bool rt_ackpt_write_all_fd(pthread_mutex_t *mu, int fd, const uint8_t *buf, size_t n, uint64_t *written_out) {
     size_t off = 0;
     while (off < n) {
         size_t chunk = n - off;
@@ -283,15 +299,15 @@ static bool rt_ackpt_write_all_fd(int fd, const uint8_t *buf, size_t n, uint64_t
         if (w == 0) return false;
         off += (size_t)w;
         if (written_out) {
-            pthread_mutex_lock(&g_ackpt.mu);
+            if (mu) pthread_mutex_lock(mu);
             *written_out += (uint64_t)w;
-            pthread_mutex_unlock(&g_ackpt.mu);
+            if (mu) pthread_mutex_unlock(mu);
         }
     }
     return true;
 }
 
-static bool rt_ackpt_commit_file_worker(const RtPathRef *ref, const RtCkptHeader *hdr,
+static bool rt_ackpt_commit_file_worker(pthread_mutex_t *mu, const RtPathRef *ref, const RtCkptHeader *hdr,
                                         const RtCkptTensorDesc *descs, uint32_t n_descs,
                                         const uint8_t *data, uint64_t data_bytes,
                                         bool do_fsync, unsigned long long tag,
@@ -306,12 +322,12 @@ static bool rt_ackpt_commit_file_worker(const RtPathRef *ref, const RtCkptHeader
     RtCkptHeader h = *hdr;
     h.payload_hash = rt_ackpt_hash_update(14695981039346656037ULL, data, (size_t)data_bytes);
 
-    bool ok = rt_ackpt_write_all_fd(fd, (const uint8_t *)&h, sizeof(h), progress_ptr);
+    bool ok = rt_ackpt_write_all_fd(mu, fd, (const uint8_t *)&h, sizeof(h), progress_ptr);
     if (ok && n_descs > 0) {
-        ok = rt_ackpt_write_all_fd(fd, (const uint8_t *)descs, (size_t)n_descs * sizeof(RtCkptTensorDesc), progress_ptr);
+        ok = rt_ackpt_write_all_fd(mu, fd, (const uint8_t *)descs, (size_t)n_descs * sizeof(RtCkptTensorDesc), progress_ptr);
     }
     if (ok && data_bytes > 0) {
-        ok = rt_ackpt_write_all_fd(fd, data, (size_t)data_bytes, progress_ptr);
+        ok = rt_ackpt_write_all_fd(mu, fd, data, (size_t)data_bytes, progress_ptr);
     }
     if (ok && do_fsync) {
         if (fsync(fd) != 0) ok = false;
@@ -347,43 +363,43 @@ static bool rt_ackpt_commit_file_worker(const RtPathRef *ref, const RtCkptHeader
 }
 
 static void *rt_ackpt_writer_main(void *arg) {
-    (void)arg;
-    pthread_mutex_lock(&g_ackpt.mu);
+    RtAsyncCkptState *A = (RtAsyncCkptState *)arg;
+    pthread_mutex_lock(&A->mu);
     for (;;) {
-        while (!g_ackpt.has_work && !g_ackpt.thread_stop) {
-            pthread_cond_wait(&g_ackpt.cv_work, &g_ackpt.mu);
+        while (!A->has_work && !A->thread_stop) {
+            pthread_cond_wait(&A->cv_work, &A->mu);
         }
-        if (g_ackpt.thread_stop && !g_ackpt.has_work) break;
+        if (A->thread_stop && !A->has_work) break;
 
-        uint64_t jid = g_ackpt.w_job_id;
-        RtPathRef pref = g_ackpt.w_pref;
-        g_ackpt.w_pref.dirfd = -1;
-        bool sess_reserved = g_ackpt.w_sess_reserved;
-        g_ackpt.w_sess_reserved = false;
-        RtCkptHeader hdr = g_ackpt.w_hdr;
-        RtCkptTensorDesc *descs = g_ackpt.w_descs;
-        uint32_t n_descs = g_ackpt.w_n_descs;
-        uint8_t *data = g_ackpt.w_data;
-        bool data_owned = g_ackpt.w_data_owned;
-        uint64_t data_bytes = g_ackpt.w_data_bytes;
-        bool do_fsync = g_ackpt.w_do_fsync;
-        unsigned long long tag = ++g_ackpt.tmp_tag;
-        g_ackpt.inflight_descs = descs;
-        g_ackpt.inflight_data = data_owned ? data : NULL;
-        g_ackpt.w_descs = NULL;
-        g_ackpt.w_n_descs = 0;
-        g_ackpt.w_data = NULL;
-        g_ackpt.w_data_owned = false;
-        g_ackpt.w_data_bytes = 0;
-        g_ackpt.has_work = false;
+        uint64_t jid = A->w_job_id;
+        RtPathRef pref = A->w_pref;
+        A->w_pref.dirfd = -1;
+        bool sess_reserved = A->w_sess_reserved;
+        A->w_sess_reserved = false;
+        RtCkptHeader hdr = A->w_hdr;
+        RtCkptTensorDesc *descs = A->w_descs;
+        uint32_t n_descs = A->w_n_descs;
+        uint8_t *data = A->w_data;
+        bool data_owned = A->w_data_owned;
+        uint64_t data_bytes = A->w_data_bytes;
+        bool do_fsync = A->w_do_fsync;
+        unsigned long long tag = atomic_fetch_add_explicit(&g_ackpt_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        A->inflight_descs = descs;
+        A->inflight_data = data_owned ? data : NULL;
+        A->w_descs = NULL;
+        A->w_n_descs = 0;
+        A->w_data = NULL;
+        A->w_data_owned = false;
+        A->w_data_bytes = 0;
+        A->has_work = false;
 
-        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(jid);
+        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(A, jid);
         uint64_t *prog_ptr = rec ? &rec->bytes_written : NULL;
-        pthread_mutex_unlock(&g_ackpt.mu);
+        pthread_mutex_unlock(&A->mu);
 
         double t0 = rt_ackpt_now_ms();
         char werr[192] = {0};
-        bool ok = rt_ackpt_commit_file_worker(&pref, &hdr, descs, n_descs, data, data_bytes,
+        bool ok = rt_ackpt_commit_file_worker(&A->mu, &pref, &hdr, descs, n_descs, data, data_bytes,
                                               do_fsync, tag, prog_ptr, werr, sizeof(werr));
         double disk_ms = rt_ackpt_now_ms() - t0;
 
@@ -404,8 +420,8 @@ static void *rt_ackpt_writer_main(void *arg) {
         free(descs);
         if (data_owned) free(data);
 
-        pthread_mutex_lock(&g_ackpt.mu);
-        rec = rt_ackpt_find_rec_locked(jid);
+        pthread_mutex_lock(&A->mu);
+        rec = rt_ackpt_find_rec_locked(A, jid);
         if (rec) {
             rec->disk_ms = disk_ms;
             if (ok) {
@@ -417,97 +433,100 @@ static void *rt_ackpt_writer_main(void *arg) {
                 snprintf(rec->err_msg, sizeof(rec->err_msg), "%s", werr);
             }
         }
-        g_ackpt.last_disk_ms = disk_ms;
-        g_ackpt.inflight_descs = NULL;
-        g_ackpt.inflight_data = NULL;
-        g_ackpt.w_descs = NULL;
-        g_ackpt.w_data = NULL;
-        g_ackpt.w_data_owned = false;
-        g_ackpt.writer_busy = false;
-        pthread_cond_broadcast(&g_ackpt.cv_done);
+        A->last_disk_ms = disk_ms;
+        A->inflight_descs = NULL;
+        A->inflight_data = NULL;
+        A->w_descs = NULL;
+        A->w_data = NULL;
+        A->w_data_owned = false;
+        A->writer_busy = false;
+        pthread_cond_broadcast(&A->cv_done);
     }
-    pthread_mutex_unlock(&g_ackpt.mu);
+    pthread_mutex_unlock(&A->mu);
     return NULL;
 }
 
-static bool rt_ackpt_ensure_init(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (!g_ackpt.mu_init) {
-        if (pthread_mutex_init(&g_ackpt.mu, NULL) != 0 ||
-            pthread_cond_init(&g_ackpt.cv_work, NULL) != 0 ||
-            pthread_cond_init(&g_ackpt.cv_done, NULL) != 0) {
+static RtAsyncCkptState *rt_ackpt_ensure_init(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    RtAsyncCkptState *A = rt_ackpt_state(st, true);
+    if (!A) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "failed to allocate async ckpt state");
+        return NULL;
+    }
+    if (!A->mu_init) {
+        if (pthread_mutex_init(&A->mu, NULL) != 0 ||
+            pthread_cond_init(&A->cv_work, NULL) != 0 ||
+            pthread_cond_init(&A->cv_done, NULL) != 0) {
             strcpy(errcode, "ERR_INTERNAL");
             snprintf(errbuf, errsz, "failed to initialize async ckpt synchronization");
-            return false;
+            return NULL;
         }
-        g_ackpt.mu_init = true;
-        g_ackpt.staging.pref.dirfd = -1;
-        g_ackpt.w_pref.dirfd = -1;
-        for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) g_ackpt.readers[i].fd = -1;
+        A->mu_init = true;
     }
-    if (st->is_cuda && st->cu.loaded && !g_ackpt.cuda_ready) {
+    if (st->is_cuda && st->cu.loaded && !A->cuda_ready) {
         if (st->cu.dl_handle) {
             void *s1 = dlsym(st->cu.dl_handle, "cuMemHostAlloc");
             void *s2 = dlsym(st->cu.dl_handle, "cuMemFreeHost");
-            if (s1) memcpy(&g_ackpt.cuMemHostAlloc, &s1, sizeof(s1));
-            if (s2) memcpy(&g_ackpt.cuMemFreeHost, &s2, sizeof(s2));
+            if (s1) memcpy(&A->cuMemHostAlloc, &s1, sizeof(s1));
+            if (s2) memcpy(&A->cuMemFreeHost, &s2, sizeof(s2));
         }
         if (st->cu.cuStreamCreate &&
-            st->cu.cuStreamCreate(&g_ackpt.copy_stream, 1u /* CU_STREAM_NON_BLOCKING */) != CUDA_SUCCESS) {
+            st->cu.cuStreamCreate(&A->copy_stream, 1u /* CU_STREAM_NON_BLOCKING */) != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "failed to create async checkpoint copy stream");
-            return false;
+            return NULL;
         }
         if (st->cu.cuEventCreate &&
-            (st->cu.cuEventCreate(&g_ackpt.ev_compute, 2u /* DISABLE_TIMING */) != CUDA_SUCCESS ||
-             st->cu.cuEventCreate(&g_ackpt.ev_d2h, 2u /* DISABLE_TIMING */) != CUDA_SUCCESS)) {
-            if (g_ackpt.ev_compute && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(g_ackpt.ev_compute);
-            if (g_ackpt.ev_d2h && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(g_ackpt.ev_d2h);
-            if (g_ackpt.copy_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(g_ackpt.copy_stream);
-            g_ackpt.ev_compute = NULL;
-            g_ackpt.ev_d2h = NULL;
-            g_ackpt.copy_stream = NULL;
+            (st->cu.cuEventCreate(&A->ev_compute, 2u /* DISABLE_TIMING */) != CUDA_SUCCESS ||
+             st->cu.cuEventCreate(&A->ev_d2h, 2u /* DISABLE_TIMING */) != CUDA_SUCCESS)) {
+            if (A->ev_compute && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(A->ev_compute);
+            if (A->ev_d2h && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(A->ev_d2h);
+            if (A->copy_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(A->copy_stream);
+            A->ev_compute = NULL;
+            A->ev_d2h = NULL;
+            A->copy_stream = NULL;
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "failed to create async checkpoint events");
-            return false;
+            return NULL;
         }
-        g_ackpt.cuda_ready = true;
+        A->cuda_ready = true;
     }
-    g_ackpt.initialized = true;
-    return true;
+    A->initialized = true;
+    return A;
 }
 
 /* Wait for any active background write to finish so staging buffer can be safely reused/freed. */
-static void rt_ackpt_wait_writer_idle(const RtState *live_st) {
-    if (!g_ackpt.mu_init) return;
-    pthread_mutex_lock(&g_ackpt.mu);
-    while (g_ackpt.writer_busy) {
-        pthread_cond_wait(&g_ackpt.cv_done, &g_ackpt.mu);
+static void rt_ackpt_wait_writer_idle(const RtState *live_st, RtAsyncCkptState *A) {
+    if (!A || !A->mu_init) return;
+    pthread_mutex_lock(&A->mu);
+    while (A->writer_busy) {
+        pthread_cond_wait(&A->cv_done, &A->mu);
     }
     for (int i = 0; i < RT_CKPT_MAX_HISTORY; ++i) {
-        rt_ackpt_register_sess_locked(live_st, &g_ackpt.hist[i]);
+        rt_ackpt_register_sess_locked(live_st, &A->hist[i]);
     }
-    pthread_mutex_unlock(&g_ackpt.mu);
+    pthread_mutex_unlock(&A->mu);
 }
 
-static bool rt_ackpt_alloc_pinned(RtState *st, size_t bytes, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_ackpt_alloc_pinned(RtState *st, RtAsyncCkptState *A, size_t bytes, char *errcode, char *errbuf, size_t errsz) {
     if (bytes > RT_CKPT_MAX_PINNED_BYTES) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "CKPT_ASYNC_INIT pinned_bytes exceeds limit");
         return false;
     }
-    rt_ackpt_wait_writer_idle(st);
-    if (g_ackpt.pinned_buf) {
-        if (g_ackpt.pinned_is_cu && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.pinned_buf);
-        else free(g_ackpt.pinned_buf);
-        g_ackpt.pinned_buf = NULL;
-        g_ackpt.pinned_cap = 0;
-        g_ackpt.pinned_is_cu = false;
+    rt_ackpt_wait_writer_idle(st, A);
+    if (A->pinned_buf) {
+        if (A->pinned_is_cu && A->cuMemFreeHost) (void)A->cuMemFreeHost(A->pinned_buf);
+        else free(A->pinned_buf);
+        A->pinned_buf = NULL;
+        A->pinned_cap = 0;
+        A->pinned_is_cu = false;
     }
     if (bytes == 0) return true;
     void *p = NULL;
     bool is_cu = false;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && g_ackpt.cuMemHostAlloc && g_ackpt.cuMemFreeHost) {
-        if (g_ackpt.cuMemHostAlloc(&p, bytes, 0u) == CUDA_SUCCESS && p) {
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && A->cuMemHostAlloc && A->cuMemFreeHost) {
+        if (A->cuMemHostAlloc(&p, bytes, 0u) == CUDA_SUCCESS && p) {
             is_cu = true;
         }
     }
@@ -519,19 +538,19 @@ static bool rt_ackpt_alloc_pinned(RtState *st, size_t bytes, char *errcode, char
             return false;
         }
     }
-    g_ackpt.pinned_buf = (uint8_t *)p;
-    g_ackpt.pinned_cap = bytes;
-    g_ackpt.pinned_is_cu = is_cu;
+    A->pinned_buf = (uint8_t *)p;
+    A->pinned_cap = bytes;
+    A->pinned_is_cu = is_cu;
     return true;
 }
 
-static bool rt_ackpt_ensure_bounce(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+static bool rt_ackpt_ensure_bounce(RtState *st, RtAsyncCkptState *A, char *errcode, char *errbuf, size_t errsz) {
     for (int i = 0; i < 2; ++i) {
-        if (g_ackpt.bounce[i]) continue;
+        if (A->bounce[i]) continue;
         void *p = NULL;
         bool is_cu = false;
-        if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && g_ackpt.cuMemHostAlloc && g_ackpt.cuMemFreeHost) {
-            if (g_ackpt.cuMemHostAlloc(&p, RT_CKPT_BOUNCE_BYTES, 0u) == CUDA_SUCCESS && p) is_cu = true;
+        if (st->is_cuda && st->cu.loaded && !st->cu.is_mock && A->cuMemHostAlloc && A->cuMemFreeHost) {
+            if (A->cuMemHostAlloc(&p, RT_CKPT_BOUNCE_BYTES, 0u) == CUDA_SUCCESS && p) is_cu = true;
         }
         if (!p) p = malloc(RT_CKPT_BOUNCE_BYTES);
         if (!p) {
@@ -539,8 +558,8 @@ static bool rt_ackpt_ensure_bounce(RtState *st, char *errcode, char *errbuf, siz
             snprintf(errbuf, errsz, "failed to allocate bounce buffer");
             return false;
         }
-        g_ackpt.bounce[i] = (uint8_t *)p;
-        g_ackpt.bounce_is_cu[i] = is_cu;
+        A->bounce[i] = (uint8_t *)p;
+        A->bounce_is_cu[i] = is_cu;
     }
     return true;
 }
@@ -554,112 +573,123 @@ static void rt_ackpt_close_reader(RtCkptOpenShard *rd) {
     rd->fd = -1;
 }
 
-/* Note: writer thread handle stored statically so shutdown can join it cleanly. */
-static pthread_t g_ackpt_writer_tid;
-
-static bool rt_ackpt_start_writer_thread(char *errcode, char *errbuf, size_t errsz) {
-    if (g_ackpt.thread_started) return true;
-    g_ackpt.thread_stop = false;
-    if (pthread_create(&g_ackpt_writer_tid, NULL, rt_ackpt_writer_main, NULL) != 0) {
+static bool rt_ackpt_start_writer_thread(RtAsyncCkptState *A, char *errcode, char *errbuf, size_t errsz) {
+    if (A->thread_started) return true;
+    A->thread_stop = false;
+    if (pthread_create(&A->writer_tid, NULL, rt_ackpt_writer_main, A) != 0) {
         strcpy(errcode, "ERR_INTERNAL");
         snprintf(errbuf, errsz, "failed to spawn async checkpoint writer thread");
         return false;
     }
-    g_ackpt.thread_started = true;
+    A->thread_started = true;
     return true;
 }
 
 /* Called during rt_cleanup_all BEFORE rt_safetensors_teardown and rt_cuda_shutdown. */
 static void rt_async_ckpt_shutdown(RtState *st) {
-    if (!g_ackpt.initialized && !g_ackpt.mu_init) return;
-    if (g_ackpt.mu_init) {
-        pthread_mutex_lock(&g_ackpt.mu);
-        while (g_ackpt.writer_busy) {
-            pthread_cond_wait(&g_ackpt.cv_done, &g_ackpt.mu);
+    RtAsyncCkptState *A = st ? (RtAsyncCkptState *)st->ackpt_state : NULL;
+    if (!A) return;
+    if (A->mu_init) {
+        pthread_mutex_lock(&A->mu);
+        while (A->writer_busy) {
+            pthread_cond_wait(&A->cv_done, &A->mu);
         }
         for (int i = 0; i < RT_CKPT_MAX_HISTORY; ++i) {
-            rt_ackpt_register_sess_locked(st, &g_ackpt.hist[i]);
-            if (g_ackpt.hist[i].sess_owner == st) {
-                g_ackpt.hist[i].sess_owner = NULL;
-                g_ackpt.hist[i].in_session = false;
+            rt_ackpt_register_sess_locked(st, &A->hist[i]);
+            if (A->hist[i].sess_owner == st) {
+                A->hist[i].sess_owner = NULL;
+                A->hist[i].in_session = false;
             }
         }
-        g_ackpt.thread_stop = true;
-        pthread_cond_broadcast(&g_ackpt.cv_work);
-        pthread_mutex_unlock(&g_ackpt.mu);
-        if (g_ackpt.thread_started) {
-            (void)pthread_join(g_ackpt_writer_tid, NULL);
-            g_ackpt.thread_started = false;
+        A->thread_stop = true;
+        pthread_cond_broadcast(&A->cv_work);
+        pthread_mutex_unlock(&A->mu);
+        if (A->thread_started) {
+            (void)pthread_join(A->writer_tid, NULL);
+            A->thread_started = false;
         }
     }
-    rt_ackpt_free_staging(&g_ackpt.staging);
-    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) rt_ackpt_close_reader(&g_ackpt.readers[i]);
+    rt_ackpt_free_staging(&A->staging);
+    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) rt_ackpt_close_reader(&A->readers[i]);
     bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
     bool cu_ok = st && st->is_cuda && st->cu.loaded && !st->poisoned && !cap_blocked;
-    if (g_ackpt.pinned_buf) {
-        if (g_ackpt.pinned_is_cu) {
-            if (cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.pinned_buf);
-            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_ackpt.pinned_buf);
+    if (A->pinned_buf) {
+        if (A->pinned_is_cu) {
+            if (cu_ok && A->cuMemFreeHost) (void)A->cuMemFreeHost(A->pinned_buf);
+            else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(A->pinned_buf);
         } else {
-            free(g_ackpt.pinned_buf);
+            free(A->pinned_buf);
         }
-        g_ackpt.pinned_buf = NULL;
-        g_ackpt.pinned_cap = 0;
+        A->pinned_buf = NULL;
+        A->pinned_cap = 0;
     }
     for (int i = 0; i < 2; ++i) {
-        if (g_ackpt.bounce[i]) {
-            if (g_ackpt.bounce_is_cu[i]) {
-                if (cu_ok && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.bounce[i]);
-                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(g_ackpt.bounce[i]);
+        if (A->bounce[i]) {
+            if (A->bounce_is_cu[i]) {
+                if (cu_ok && A->cuMemFreeHost) (void)A->cuMemFreeHost(A->bounce[i]);
+                else if (cap_blocked) (void)rt_cublas_defer_stuck_handle(A->bounce[i]);
             } else {
-                free(g_ackpt.bounce[i]);
+                free(A->bounce[i]);
             }
-            g_ackpt.bounce[i] = NULL;
+            A->bounce[i] = NULL;
         }
     }
-    if (g_ackpt.cuda_ready && cu_ok) {
-        if (g_ackpt.ev_compute && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(g_ackpt.ev_compute);
-        if (g_ackpt.ev_d2h && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(g_ackpt.ev_d2h);
-        if (g_ackpt.copy_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(g_ackpt.copy_stream);
+    if (A->cuda_ready && cu_ok) {
+        if (A->ev_compute && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(A->ev_compute);
+        if (A->ev_d2h && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(A->ev_d2h);
+        if (A->copy_stream && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(A->copy_stream);
     }
-    g_ackpt.ev_compute = NULL;
-    g_ackpt.ev_d2h = NULL;
-    g_ackpt.copy_stream = NULL;
-    g_ackpt.cuda_ready = false;
-    if (g_ackpt.mu_init) {
-        pthread_cond_destroy(&g_ackpt.cv_done);
-        pthread_cond_destroy(&g_ackpt.cv_work);
-        pthread_mutex_destroy(&g_ackpt.mu);
-        g_ackpt.mu_init = false;
+    A->ev_compute = NULL;
+    A->ev_d2h = NULL;
+    A->copy_stream = NULL;
+    A->cuda_ready = false;
+    if (A->mu_init) {
+        pthread_cond_destroy(&A->cv_done);
+        pthread_cond_destroy(&A->cv_work);
+        pthread_mutex_destroy(&A->mu);
+        A->mu_init = false;
     }
-    g_ackpt.initialized = false;
+    free(A);
+    st->ackpt_state = NULL;
 }
 
-/* Drops inherited async checkpoint state in a fork() child without touching parent threads,
- * CUDA driver APIs, or parent-owned files on disk. */
-static inline void rt_async_ckpt_fork_drop_all(void) {
-    if (!g_ackpt.initialized && !g_ackpt.mu_init) return;
-    if (g_ackpt.staging.pref.dirfd >= 0) close(g_ackpt.staging.pref.dirfd);
-    free(g_ackpt.staging.items);
-    free(g_ackpt.staging.hash_tab);
-    if (g_ackpt.w_pref.dirfd >= 0) close(g_ackpt.w_pref.dirfd);
-    free(g_ackpt.w_descs);
-    if (g_ackpt.w_data_owned) free(g_ackpt.w_data);
+/* Fork child inspection: returns true if st's async ckpt writer was busy or its mutex was locked. */
+static inline bool rt_async_ckpt_fork_check_busy(RtState *st, const pthread_mutex_t *fresh) {
+    RtAsyncCkptState *A = st ? (RtAsyncCkptState *)st->ackpt_state : NULL;
+    if (!A || !A->mu_init) return false;
+    if (pthread_mutex_trylock(&A->mu) == 0) {
+        bool busy = A->writer_busy;
+        pthread_mutex_unlock(&A->mu);
+        return busy;
+    }
+    memcpy(&A->mu, fresh, sizeof(*fresh));
+    return true;
+}
+
+/* Drops inherited async checkpoint state for an abandoned session in a fork() child without touching
+ * parent threads, CUDA driver APIs, or parent-owned files on disk. */
+static inline void rt_async_ckpt_fork_drop(RtState *st) {
+    RtAsyncCkptState *A = st ? (RtAsyncCkptState *)st->ackpt_state : NULL;
+    if (!A) return;
+    if (A->staging.pref.dirfd >= 0) close(A->staging.pref.dirfd);
+    free(A->staging.items);
+    free(A->staging.hash_tab);
+    if (A->w_pref.dirfd >= 0) close(A->w_pref.dirfd);
+    free(A->w_descs);
+    if (A->w_data_owned) free(A->w_data);
     for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) {
-        if (g_ackpt.readers[i].in_use) {
-            if (g_ackpt.readers[i].fd >= 0) close(g_ackpt.readers[i].fd);
-            free(g_ackpt.readers[i].descs);
-            free(g_ackpt.readers[i].hash_tab);
+        if (A->readers[i].in_use) {
+            if (A->readers[i].fd >= 0) close(A->readers[i].fd);
+            free(A->readers[i].descs);
+            free(A->readers[i].hash_tab);
         }
     }
-    if (g_ackpt.pinned_buf && !g_ackpt.pinned_is_cu) free(g_ackpt.pinned_buf);
+    if (A->pinned_buf && !A->pinned_is_cu) free(A->pinned_buf);
     for (int i = 0; i < 2; ++i) {
-        if (g_ackpt.bounce[i] && !g_ackpt.bounce_is_cu[i]) free(g_ackpt.bounce[i]);
+        if (A->bounce[i] && !A->bounce_is_cu[i]) free(A->bounce[i]);
     }
-    memset(&g_ackpt, 0, sizeof(g_ackpt));
-    g_ackpt.staging.pref.dirfd = -1;
-    g_ackpt.w_pref.dirfd = -1;
-    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) g_ackpt.readers[i].fd = -1;
+    free(A);
+    st->ackpt_state = NULL;
 }
 
 /* Helper: reset optimizer round bookkeeping if handle is a registered optim state. */
@@ -765,10 +795,10 @@ static bool rt_ackpt_stage_add_one(RtState *st, RtCkptStaging *sg, const char *n
     return true;
 }
 
-static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint8_t **out_buf, bool *out_owned,
+static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const RtCkptStaging *sg, uint8_t **out_buf, bool *out_owned,
                                       char *errcode, char *errbuf, size_t errsz) {
     uint64_t total = sg->total_data_bytes;
-    bool direct_pinned = (total <= (uint64_t)g_ackpt.pinned_cap && g_ackpt.pinned_buf != NULL);
+    bool direct_pinned = (total <= (uint64_t)A->pinned_cap && A->pinned_buf != NULL);
     uint8_t *dst = NULL;
     bool owned = false;
 
@@ -779,7 +809,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
     }
 
     if (direct_pinned) {
-        dst = g_ackpt.pinned_buf;
+        dst = A->pinned_buf;
         owned = false;
     } else {
         if (total > (uint64_t)SIZE_MAX) {
@@ -798,13 +828,13 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
 
     /* Order copy_stream after current compute stream via event (zero full-device sync). */
     bool use_async_cu = st->is_cuda && st->cu.loaded && !st->cu.is_mock &&
-                        g_ackpt.cuda_ready && g_ackpt.copy_stream &&
+                        A->cuda_ready && A->copy_stream &&
                         st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuStreamWaitEvent &&
                         st->cu.cuEventRecord && st->cu.cuEventSynchronize;
 
     if (use_async_cu) {
-        if (st->cu.cuEventRecord(g_ackpt.ev_compute, st->cu.stream) != CUDA_SUCCESS ||
-            st->cu.cuStreamWaitEvent(g_ackpt.copy_stream, g_ackpt.ev_compute, 0u) != CUDA_SUCCESS) {
+        if (st->cu.cuEventRecord(A->ev_compute, st->cu.stream) != CUDA_SUCCESS ||
+            st->cu.cuStreamWaitEvent(A->copy_stream, A->ev_compute, 0u) != CUDA_SUCCESS) {
             if (owned) free(dst);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: copy-stream event ordering failed");
@@ -818,7 +848,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
             const RtCkptStageItem *it = &sg->items[i];
             RtSlot *slot = rt_lookup_handle(st, it->handle);
             if (!slot || (uint64_t)slot->nbytes != it->desc.nbytes) {
-                if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(g_ackpt.copy_stream);
+                if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(A->copy_stream);
                 if (owned) free(dst);
                 strcpy(errcode, "ERR_INVALID_ARG");
                 snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
@@ -827,9 +857,9 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
             if (it->desc.nbytes == 0) continue;
             if (slot->is_cuda) {
                 CUresult r = st->cu.cuMemcpyDtoHAsync_v2(dst + it->desc.data_offset, slot->dev_ptr,
-                                                         (size_t)it->desc.nbytes, g_ackpt.copy_stream);
+                                                         (size_t)it->desc.nbytes, A->copy_stream);
                 if (r != CUDA_SUCCESS) {
-                    if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(g_ackpt.copy_stream);
+                    if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(A->copy_stream);
                     if (owned) free(dst);
                     strcpy(errcode, "ERR_CUDA");
                     snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (%d)", (int)r);
@@ -840,8 +870,8 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
                 memcpy(dst + it->desc.data_offset, slot->host_ptr, (size_t)it->desc.nbytes);
             }
         }
-        if (st->cu.cuEventRecord(g_ackpt.ev_d2h, g_ackpt.copy_stream) != CUDA_SUCCESS ||
-            st->cu.cuEventSynchronize(g_ackpt.ev_d2h) != CUDA_SUCCESS) {
+        if (st->cu.cuEventRecord(A->ev_d2h, A->copy_stream) != CUDA_SUCCESS ||
+            st->cu.cuEventSynchronize(A->ev_d2h) != CUDA_SUCCESS) {
             if (owned) free(dst);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: D2H copy event sync failed");
@@ -849,7 +879,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
         }
     } else if (use_async_cu) {
         /* Streaming D2H through pinned bounce buffer into host staging (for >pinned_cap checkpoints). */
-        if (!rt_ackpt_ensure_bounce(st, errcode, errbuf, errsz)) {
+        if (!rt_ackpt_ensure_bounce(st, A, errcode, errbuf, errsz)) {
             if (owned) free(dst);
             return false;
         }
@@ -871,18 +901,18 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, const RtCkptStaging *sg, uint
             size_t rem = (size_t)it->desc.nbytes;
             while (rem > 0) {
                 size_t chunk = rem > RT_CKPT_BOUNCE_BYTES ? RT_CKPT_BOUNCE_BYTES : rem;
-                CUresult r = st->cu.cuMemcpyDtoHAsync_v2(g_ackpt.bounce[0],
+                CUresult r = st->cu.cuMemcpyDtoHAsync_v2(A->bounce[0],
                                                          slot->dev_ptr + (CUdeviceptr)off,
-                                                         chunk, g_ackpt.copy_stream);
+                                                         chunk, A->copy_stream);
                 if (r != CUDA_SUCCESS ||
-                    st->cu.cuEventRecord(g_ackpt.ev_d2h, g_ackpt.copy_stream) != CUDA_SUCCESS ||
-                    st->cu.cuEventSynchronize(g_ackpt.ev_d2h) != CUDA_SUCCESS) {
+                    st->cu.cuEventRecord(A->ev_d2h, A->copy_stream) != CUDA_SUCCESS ||
+                    st->cu.cuEventSynchronize(A->ev_d2h) != CUDA_SUCCESS) {
                     if (owned) free(dst);
                     strcpy(errcode, "ERR_CUDA");
                     snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: chunked D2H failed");
                     return false;
                 }
-                memcpy(dst + it->desc.data_offset + off, g_ackpt.bounce[0], chunk);
+                memcpy(dst + it->desc.data_offset + off, A->bounce[0], chunk);
                 off += chunk;
                 rem -= chunk;
             }
@@ -959,7 +989,7 @@ static const RtCkptTensorDesc *rt_ackpt_reader_find(const RtCkptOpenShard *rd, c
     return NULL;
 }
 
-static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, const char *name,
+static bool rt_ackpt_load_slice_one(RtState *st, RtAsyncCkptState *A, const RtCkptOpenShard *rd, const char *name,
                                     uint64_t dst_h, uint64_t dst_eoff, uint64_t src_eoff, uint64_t ecount,
                                     char *errcode, char *errbuf, size_t errsz) {
     const RtCkptTensorDesc *d = rt_ackpt_reader_find(rd, name);
@@ -1028,20 +1058,20 @@ static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, cons
         return true;
     }
 
-    if (!rt_ackpt_ensure_bounce(st, errcode, errbuf, errsz)) return false;
+    if (!rt_ackpt_ensure_bounce(st, A, errcode, errbuf, errsz)) return false;
     size_t off = 0;
     size_t rem = (size_t)copy_bytes;
     while (rem > 0) {
         size_t chunk = rem > RT_CKPT_BOUNCE_BYTES ? RT_CKPT_BOUNCE_BYTES : rem;
-        if (!rt_ackpt_pread_all(rd->fd, g_ackpt.bounce[0], chunk, (off_t)(file_pos + off))) {
+        if (!rt_ackpt_pread_all(rd->fd, A->bounce[0], chunk, (off_t)(file_pos + off))) {
             strcpy(errcode, "ERR_IO");
             snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: pread failed for '%s'", name);
             return false;
         }
         CUresult r = (st->cu.cuMemcpyHtoDAsync_v2 && !st->cu.is_mock)
                          ? st->cu.cuMemcpyHtoDAsync_v2(slot->dev_ptr + (CUdeviceptr)(dst_boff + off),
-                                                       g_ackpt.bounce[0], chunk, st->cu.stream)
-                         : rt_cu_htod(st, slot->dev_ptr + (CUdeviceptr)(dst_boff + off), g_ackpt.bounce[0], chunk);
+                                                       A->bounce[0], chunk, st->cu.stream)
+                         : rt_cu_htod(st, slot->dev_ptr + (CUdeviceptr)(dst_boff + off), A->bounce[0], chunk);
         if (r != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: H2D copy failed (%d)", (int)r);
@@ -1263,7 +1293,8 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
     }
 
     /* --- Async Sharded Checkpointing RPCs --- */
-    if (!rt_ackpt_ensure_init(st, errcode, errbuf, errsz)) return -1;
+    RtAsyncCkptState *A = rt_ackpt_ensure_init(st, errcode, errbuf, errsz);
+    if (!A) return -1;
 
     if (strcmp(verb, "CKPT_ASYNC_INIT") == 0) {
         uint64_t pbytes = 0;
@@ -1272,8 +1303,8 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_INIT expects <pinned_bytes>");
             return -1;
         }
-        if (!rt_ackpt_alloc_pinned(st, (size_t)pbytes, errcode, errbuf, errsz)) return -1;
-        snprintf(payload, payload_sz, "%zu %d", g_ackpt.pinned_cap, g_ackpt.pinned_is_cu ? 1 : 0);
+        if (!rt_ackpt_alloc_pinned(st, A, (size_t)pbytes, errcode, errbuf, errsz)) return -1;
+        snprintf(payload, payload_sz, "%zu %d", A->pinned_cap, A->pinned_is_cu ? 1 : 0);
         return 1;
     }
 
@@ -1290,7 +1321,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_BEGIN expects <path> <step> <rank> <world> [sync_0_1] [fsync_0_1]");
             return -1;
         }
-        if (g_ackpt.staging.active) {
+        if (A->staging.active) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_BEGIN: another checkpoint job is already staging");
             return -1;
@@ -1341,34 +1372,34 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_BEGIN: hash table allocation failed");
             return -1;
         }
-        uint64_t jid = ++g_ackpt.next_job_id;
-        g_ackpt.staging.active = true;
-        g_ackpt.staging.job_id = jid;
-        g_ackpt.staging.step = step;
-        g_ackpt.staging.rank = (uint32_t)rank;
-        g_ackpt.staging.world_size = (uint32_t)world;
-        g_ackpt.staging.sync_mode = (sync_mode != 0);
-        g_ackpt.staging.do_fsync = (do_fsync != 0);
-        g_ackpt.staging.sess_reserved = sess_reserved;
-        g_ackpt.staging.pref = pref;
-        g_ackpt.staging.items = NULL;
-        g_ackpt.staging.n_items = 0;
-        g_ackpt.staging.cap_items = 0;
-        g_ackpt.staging.total_data_bytes = 0;
-        g_ackpt.staging.hash_tab = ht;
-        g_ackpt.staging.hash_cap = RT_CKPT_HASH_CAP;
+        uint64_t jid = ++A->next_job_id;
+        A->staging.active = true;
+        A->staging.job_id = jid;
+        A->staging.step = step;
+        A->staging.rank = (uint32_t)rank;
+        A->staging.world_size = (uint32_t)world;
+        A->staging.sync_mode = (sync_mode != 0);
+        A->staging.do_fsync = (do_fsync != 0);
+        A->staging.sess_reserved = sess_reserved;
+        A->staging.pref = pref;
+        A->staging.items = NULL;
+        A->staging.n_items = 0;
+        A->staging.cap_items = 0;
+        A->staging.total_data_bytes = 0;
+        A->staging.hash_tab = ht;
+        A->staging.hash_cap = RT_CKPT_HASH_CAP;
         snprintf(payload, payload_sz, "%" PRIu64, jid);
         return 1;
     }
 
     if (strcmp(verb, "CKPT_ASYNC_ABORT") == 0) {
         uint64_t jid = 0;
-        if (ntoks != 4 || !rt_parse_u64(toks[3], &jid) || !g_ackpt.staging.active || g_ackpt.staging.job_id != jid) {
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &jid) || !A->staging.active || A->staging.job_id != jid) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_ABORT: no matching staging job");
             return -1;
         }
-        rt_ackpt_free_staging(&g_ackpt.staging);
+        rt_ackpt_free_staging(&A->staging);
         return 1;
     }
 
@@ -1382,12 +1413,12 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_ADD expects <job_id> <name> <handle> [global_numel] [shard_offset]");
             return -1;
         }
-        if (!g_ackpt.staging.active || g_ackpt.staging.job_id != jid) {
+        if (!A->staging.active || A->staging.job_id != jid) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: no matching staging job");
             return -1;
         }
-        return rt_ackpt_stage_add_one(st, &g_ackpt.staging, toks[4], h, gnum, soff, errcode, errbuf, errsz) ? 1 : -1;
+        return rt_ackpt_stage_add_one(st, &A->staging, toks[4], h, gnum, soff, errcode, errbuf, errsz) ? 1 : -1;
     }
 
     if (strcmp(verb, "CKPT_ASYNC_ADD_MANY") == 0) {
@@ -1399,7 +1430,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_ADD_MANY expects <job_id> <n 1..60> (<name> <h> <gnum> <soff>)...");
             return -1;
         }
-        if (!g_ackpt.staging.active || g_ackpt.staging.job_id != jid) {
+        if (!A->staging.active || A->staging.job_id != jid) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_ADD_MANY: no matching staging job");
             return -1;
@@ -1413,12 +1444,12 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
                 snprintf(errbuf, errsz, "CKPT_ASYNC_ADD_MANY: invalid numeric arg at item %d", i);
                 return -1;
             }
-            if (!rt_ackpt_stage_add_one(st, &g_ackpt.staging, toks[5 + 4 * i], h, gnum, soff,
+            if (!rt_ackpt_stage_add_one(st, &A->staging, toks[5 + 4 * i], h, gnum, soff,
                                         errcode, errbuf, errsz)) {
                 return -1;
             }
         }
-        snprintf(payload, payload_sz, "%u", g_ackpt.staging.n_items);
+        snprintf(payload, payload_sz, "%u", A->staging.n_items);
         return 1;
     }
 
@@ -1429,15 +1460,15 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT expects <job_id>");
             return -1;
         }
-        if (!g_ackpt.staging.active || g_ackpt.staging.job_id != jid) {
+        if (!A->staging.active || A->staging.job_id != jid) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: no matching staging job");
             return -1;
         }
         /* Ensure any prior background write finished before reusing pinned staging buffer. */
-        rt_ackpt_wait_writer_idle(st);
+        rt_ackpt_wait_writer_idle(st, A);
 
-        RtCkptStaging *sg = &g_ackpt.staging;
+        RtCkptStaging *sg = &A->staging;
         size_t desc_bytes = 0;
         if (__builtin_mul_overflow((size_t)sg->n_items, sizeof(RtCkptTensorDesc), &desc_bytes)) {
             rt_ackpt_free_staging(sg);
@@ -1457,7 +1488,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         double t_snap0 = rt_ackpt_now_ms();
         uint8_t *host_data = NULL;
         bool data_owned = false;
-        if (!rt_ackpt_snapshot_to_host(st, sg, &host_data, &data_owned, errcode, errbuf, errsz)) {
+        if (!rt_ackpt_snapshot_to_host(st, A, sg, &host_data, &data_owned, errcode, errbuf, errsz)) {
             free(descs);
             rt_ackpt_free_staging(sg);
             return -1;
@@ -1491,8 +1522,9 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             double t_disk0 = rt_ackpt_now_ms();
             char werr[192] = {0};
             uint64_t prog = 0;
-            bool ok = rt_ackpt_commit_file_worker(&pref, &hdr, descs, n_descs, host_data, data_bytes,
-                                                  do_fsync, ++g_ackpt.tmp_tag, &prog, werr, sizeof(werr));
+            unsigned long long tag = atomic_fetch_add_explicit(&g_ackpt_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+            bool ok = rt_ackpt_commit_file_worker(NULL, &pref, &hdr, descs, n_descs, host_data, data_bytes,
+                                                  do_fsync, tag, &prog, werr, sizeof(werr));
             double disk_ms = rt_ackpt_now_ms() - t_disk0;
             bool in_sess = pref.in_session;
             const RtState *sowner = pref.owner;
@@ -1514,8 +1546,8 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             free(descs);
             if (data_owned) free(host_data);
 
-            pthread_mutex_lock(&g_ackpt.mu);
-            RtCkptJobRecord *rec = rt_ackpt_alloc_rec_locked(jid);
+            pthread_mutex_lock(&A->mu);
+            RtCkptJobRecord *rec = rt_ackpt_alloc_rec_locked(A, jid);
             rec->total_bytes = total_file_bytes;
             rec->bytes_written = ok ? total_file_bytes : 0;
             rec->snap_ms = snap_ms;
@@ -1526,10 +1558,10 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             rec->sess_registered = sess_registered;
             rec->state = ok ? RT_CKPT_ST_DONE : RT_CKPT_ST_ERROR;
             if (!ok) snprintf(rec->err_msg, sizeof(rec->err_msg), "%s", werr);
-            g_ackpt.total_jobs++;
-            g_ackpt.last_snap_ms = snap_ms;
-            g_ackpt.last_disk_ms = disk_ms;
-            pthread_mutex_unlock(&g_ackpt.mu);
+            A->total_jobs++;
+            A->last_snap_ms = snap_ms;
+            A->last_disk_ms = disk_ms;
+            pthread_mutex_unlock(&A->mu);
 
             if (!ok) {
                 strcpy(errcode, "ERR_IO");
@@ -1541,7 +1573,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         }
 
         /* Non-blocking async path: hand snapshot to background POSIX writer thread and return immediately! */
-        if (!rt_ackpt_start_writer_thread(errcode, errbuf, errsz)) {
+        if (!rt_ackpt_start_writer_thread(A, errcode, errbuf, errsz)) {
             if (sess_reserved && pref.in_session) {
                 rt_pg_release_session_reservation(pref.owner, pref.leaf);
             }
@@ -1551,8 +1583,8 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             return -1;
         }
 
-        pthread_mutex_lock(&g_ackpt.mu);
-        RtCkptJobRecord *rec = rt_ackpt_alloc_rec_locked(jid);
+        pthread_mutex_lock(&A->mu);
+        RtCkptJobRecord *rec = rt_ackpt_alloc_rec_locked(A, jid);
         rec->state = RT_CKPT_ST_WRITING;
         rec->total_bytes = total_file_bytes;
         rec->bytes_written = 0;
@@ -1561,23 +1593,23 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         rec->in_session = pref.in_session;
         rec->sess_owner = pref.owner;
         memcpy(rec->sess_leaf, pref.leaf, sizeof(rec->sess_leaf));
-        g_ackpt.w_job_id = jid;
-        g_ackpt.w_pref = pref;
-        g_ackpt.w_sess_reserved = sess_reserved;
-        g_ackpt.w_hdr = hdr;
-        g_ackpt.w_descs = descs;
-        g_ackpt.w_n_descs = n_descs;
-        g_ackpt.w_data = host_data;
-        g_ackpt.w_data_owned = data_owned;
-        g_ackpt.w_data_bytes = data_bytes;
-        g_ackpt.w_do_fsync = do_fsync;
-        g_ackpt.w_snap_ms = snap_ms;
-        g_ackpt.writer_busy = true;
-        g_ackpt.has_work = true;
-        g_ackpt.total_jobs++;
-        g_ackpt.last_snap_ms = snap_ms;
-        pthread_cond_signal(&g_ackpt.cv_work);
-        pthread_mutex_unlock(&g_ackpt.mu);
+        A->w_job_id = jid;
+        A->w_pref = pref;
+        A->w_sess_reserved = sess_reserved;
+        A->w_hdr = hdr;
+        A->w_descs = descs;
+        A->w_n_descs = n_descs;
+        A->w_data = host_data;
+        A->w_data_owned = data_owned;
+        A->w_data_bytes = data_bytes;
+        A->w_do_fsync = do_fsync;
+        A->w_snap_ms = snap_ms;
+        A->writer_busy = true;
+        A->has_work = true;
+        A->total_jobs++;
+        A->last_snap_ms = snap_ms;
+        pthread_cond_signal(&A->cv_work);
+        pthread_mutex_unlock(&A->mu);
 
         snprintf(payload, payload_sz, "%" PRIu64 " %" PRIu64 " %.3f 0.000", jid, total_file_bytes, snap_ms);
         return 1;
@@ -1590,17 +1622,17 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_POLL expects <job_id>");
             return -1;
         }
-        pthread_mutex_lock(&g_ackpt.mu);
-        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(jid);
+        pthread_mutex_lock(&A->mu);
+        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(A, jid);
         if (!rec) {
-            pthread_mutex_unlock(&g_ackpt.mu);
+            pthread_mutex_unlock(&A->mu);
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_POLL: unknown job_id");
             return -1;
         }
         rt_ackpt_register_sess_locked(st, rec);
         RtCkptJobRecord snap = *rec;
-        pthread_mutex_unlock(&g_ackpt.mu);
+        pthread_mutex_unlock(&A->mu);
         snprintf(payload, payload_sz, "%s %" PRIu64 " %" PRIu64 " %.3f %.3f",
                  rt_ackpt_state_str(snap.state), snap.bytes_written, snap.total_bytes,
                  snap.snap_ms, snap.disk_ms);
@@ -1616,10 +1648,10 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_WAIT expects <job_id> [timeout_ms]");
             return -1;
         }
-        pthread_mutex_lock(&g_ackpt.mu);
-        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(jid);
+        pthread_mutex_lock(&A->mu);
+        RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(A, jid);
         if (!rec) {
-            pthread_mutex_unlock(&g_ackpt.mu);
+            pthread_mutex_unlock(&A->mu);
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_ASYNC_WAIT: unknown job_id");
             return -1;
@@ -1634,19 +1666,19 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         bool timed_out = false;
         while (rec->state == RT_CKPT_ST_WRITING) {
             if (tmo_ms > 0) {
-                int wr = pthread_cond_timedwait(&g_ackpt.cv_done, &g_ackpt.mu, &dl);
+                int wr = pthread_cond_timedwait(&A->cv_done, &A->mu, &dl);
                 if (wr == ETIMEDOUT) { timed_out = true; break; }
             } else {
-                pthread_cond_wait(&g_ackpt.cv_done, &g_ackpt.mu);
+                pthread_cond_wait(&A->cv_done, &A->mu);
             }
-            rec = rt_ackpt_find_rec_locked(jid);
+            rec = rt_ackpt_find_rec_locked(A, jid);
             if (!rec) break;
         }
         if (rec) rt_ackpt_register_sess_locked(st, rec);
         RtCkptJobRecord snap;
         memset(&snap, 0, sizeof(snap));
         if (rec) snap = *rec;
-        pthread_mutex_unlock(&g_ackpt.mu);
+        pthread_mutex_unlock(&A->mu);
 
         if (timed_out) {
             strcpy(errcode, "ERR_TIMEOUT");
@@ -1669,14 +1701,14 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_STAT takes no args");
             return -1;
         }
-        pthread_mutex_lock(&g_ackpt.mu);
-        bool busy = g_ackpt.writer_busy;
-        uint64_t jobs = g_ackpt.total_jobs;
-        double ls = g_ackpt.last_snap_ms;
-        double ld = g_ackpt.last_disk_ms;
-        pthread_mutex_unlock(&g_ackpt.mu);
+        pthread_mutex_lock(&A->mu);
+        bool busy = A->writer_busy;
+        uint64_t jobs = A->total_jobs;
+        double ls = A->last_snap_ms;
+        double ld = A->last_disk_ms;
+        pthread_mutex_unlock(&A->mu);
         snprintf(payload, payload_sz, "%zu %d %" PRIu64 " %d %.3f %.3f",
-                 g_ackpt.pinned_cap, g_ackpt.pinned_is_cu ? 1 : 0, jobs, busy ? 1 : 0, ls, ld);
+                 A->pinned_cap, A->pinned_is_cu ? 1 : 0, jobs, busy ? 1 : 0, ls, ld);
         return 1;
     }
 
@@ -1689,7 +1721,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         }
         int lid = -1;
         for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) {
-            if (!g_ackpt.readers[i].in_use) { lid = i; break; }
+            if (!A->readers[i].in_use) { lid = i; break; }
         }
         if (lid < 0) {
             strcpy(errcode, "ERR_OOM");
@@ -1797,7 +1829,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             ht[slot_i] = i + 1u;
         }
 
-        RtCkptOpenShard *rd = &g_ackpt.readers[lid];
+        RtCkptOpenShard *rd = &A->readers[lid];
         rd->in_use = true;
         rd->fd = fd;
         rd->hdr = hdr;
@@ -1813,12 +1845,12 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
     if (strcmp(verb, "CKPT_LOAD_VERIFY") == 0) {
         int lid = -1;
         if (ntoks != 4 || !rt_parse_int(toks[3], &lid) || lid < 0 || lid >= RT_CKPT_MAX_OPEN ||
-            !g_ackpt.readers[lid].in_use) {
+            !A->readers[lid].in_use) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_LOAD_VERIFY: invalid shard id");
             return -1;
         }
-        RtCkptOpenShard *rd = &g_ackpt.readers[lid];
+        RtCkptOpenShard *rd = &A->readers[lid];
         uint8_t *tmp = (uint8_t *)malloc(RT_CKPT_WRITE_CHUNK);
         if (!tmp) {
             strcpy(errcode, "ERR_OOM");
@@ -1854,7 +1886,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
         uint64_t dst_h = 0, doff = 0, soff = 0, cnt = 0;
         if (ntoks < 6 || ntoks > 9 ||
             !rt_parse_int(toks[3], &lid) || lid < 0 || lid >= RT_CKPT_MAX_OPEN ||
-            !g_ackpt.readers[lid].in_use || !rt_parse_u64(toks[5], &dst_h) ||
+            !A->readers[lid].in_use || !rt_parse_u64(toks[5], &dst_h) ||
             (ntoks >= 7 && !rt_parse_u64(toks[6], &doff)) ||
             (ntoks >= 8 && !rt_parse_u64(toks[7], &soff)) ||
             (ntoks >= 9 && !rt_parse_u64(toks[8], &cnt))) {
@@ -1862,14 +1894,14 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
             snprintf(errbuf, errsz, "CKPT_LOAD_SLICE expects <lid> <name> <dst_h> [dst_eoff] [src_eoff] [ecount]");
             return -1;
         }
-        return rt_ackpt_load_slice_one(st, &g_ackpt.readers[lid], toks[4], dst_h, doff, soff, cnt,
+        return rt_ackpt_load_slice_one(st, A, &A->readers[lid], toks[4], dst_h, doff, soff, cnt,
                                        errcode, errbuf, errsz) ? 1 : -1;
     }
 
     if (strcmp(verb, "CKPT_LOAD_SLICE_MANY") == 0) {
         int lid = -1, n = 0;
         if (ntoks < 5 || !rt_parse_int(toks[3], &lid) || lid < 0 || lid >= RT_CKPT_MAX_OPEN ||
-            !g_ackpt.readers[lid].in_use || !rt_parse_int(toks[4], &n) ||
+            !A->readers[lid].in_use || !rt_parse_int(toks[4], &n) ||
             n < 1 || n > 48 || ntoks != 5 + 5 * n) {
             strcpy(errcode, "ERR_PARSE");
             snprintf(errbuf, errsz, "CKPT_LOAD_SLICE_MANY expects <lid> <n 1..48> (<name> <dst_h> <doff> <soff> <cnt>)...");
@@ -1885,7 +1917,7 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
                 snprintf(errbuf, errsz, "CKPT_LOAD_SLICE_MANY: invalid numeric arg at item %d", i);
                 return -1;
             }
-            if (!rt_ackpt_load_slice_one(st, &g_ackpt.readers[lid], toks[5 + 5 * i], dst_h, doff, soff, cnt,
+            if (!rt_ackpt_load_slice_one(st, A, &A->readers[lid], toks[5 + 5 * i], dst_h, doff, soff, cnt,
                                          errcode, errbuf, errsz)) {
                 return -1;
             }
@@ -1897,12 +1929,12 @@ RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *
     if (strcmp(verb, "CKPT_LOAD_CLOSE") == 0) {
         int lid = -1;
         if (ntoks != 4 || !rt_parse_int(toks[3], &lid) || lid < 0 || lid >= RT_CKPT_MAX_OPEN ||
-            !g_ackpt.readers[lid].in_use) {
+            !A->readers[lid].in_use) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "CKPT_LOAD_CLOSE: invalid shard id");
             return -1;
         }
-        rt_ackpt_close_reader(&g_ackpt.readers[lid]);
+        rt_ackpt_close_reader(&A->readers[lid]);
         return 1;
     }
 

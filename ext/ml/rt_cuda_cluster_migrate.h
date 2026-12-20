@@ -37,44 +37,57 @@ typedef struct {
     uint64_t batch_switches;
 } RtMigState;
 
-static RtMigState g_mig;
+static RtMigState *rt_mig_state(RtState *st, bool create) {
+    RtMigState *mg = st ? (RtMigState *)st->mig_state : NULL;
+    if (mg || !create || !st) return mg;
+    mg = (RtMigState *)calloc(1, sizeof(*mg));
+    if (mg) st->mig_state = mg;
+    return mg;
+}
 
 static void rt_mig_cleanup(RtState *st) {
-    (void)st;
-    memset(&g_mig, 0, sizeof(g_mig));
+    if (!st || !st->mig_state) return;
+    free(st->mig_state);
+    st->mig_state = NULL;
 }
 
-static void rt_mig_sync_model(const RtLlama3Model *m) {
+static RtMigState *rt_mig_sync_model(RtState *st, const RtLlama3Model *m) {
+    RtMigState *mg = rt_mig_state(st, m != NULL);
+    if (!mg) return NULL;
     if (!m) {
-        memset(&g_mig, 0, sizeof(g_mig));
-        return;
+        memset(mg, 0, sizeof(*mg));
+        return mg;
     }
-    if (g_mig.model != m) {
-        memset(&g_mig, 0, sizeof(g_mig));
-        g_mig.model = m;
-        g_mig.max_batch = m->batch;
+    if (mg->model != m) {
+        memset(mg, 0, sizeof(*mg));
+        mg->model = m;
+        mg->max_batch = m->batch;
     }
+    return mg;
 }
 
-static int rt_mig_max_seqs(const RtLlama3Model *m) {
+static int rt_mig_max_seqs(const RtState *st, const RtLlama3Model *m) {
     if (m->spec) return 1;
-    return (g_mig.model == m && g_mig.max_batch > 0) ? g_mig.max_batch : m->batch;
+    const RtMigState *mg = st ? (const RtMigState *)st->mig_state : NULL;
+    return (mg && mg->model == m && mg->max_batch > 0) ? mg->max_batch : m->batch;
 }
 
-static uint64_t rt_mig_active_pages_sum(void) {
+static uint64_t rt_mig_active_pages_sum(const RtState *st) {
+    const RtMigState *mg = st ? (const RtMigState *)st->mig_state : NULL;
+    if (!mg) return 0;
     uint64_t sum = 0;
-    for (int i = 0; i < LLAMA3_MAX_BATCH; ++i) sum += (uint64_t)g_mig.active_pages[i];
+    for (int i = 0; i < LLAMA3_MAX_BATCH; ++i) sum += (uint64_t)mg->active_pages[i];
     return sum;
 }
 
 /* Overflow-checked, alignment-checked, pool-bounded KV geometry for any allocated slot seq. */
-static bool rt_mig_geom(const RtLlama3Model *m, int seq, int n_blocks, int wire_kv,
+static bool rt_mig_geom(const RtState *st, const RtLlama3Model *m, int seq, int n_blocks, int wire_kv,
                         uint64_t *seq_kv_off, uint64_t *seq_sc_off,
                         uint64_t *local_kv_bytes, uint64_t *local_sc_bytes,
                         uint64_t *wire_kv_bytes, uint64_t *wire_sc_bytes,
                         uint64_t *layer_wire_bytes, uint64_t *payload_wire_bytes,
                         char *errcode, char *errbuf, size_t errsz) {
-    int max_seqs = rt_mig_max_seqs(m);
+    int max_seqs = rt_mig_max_seqs(st, m);
     if (seq < 0 || seq >= max_seqs || n_blocks < 1 || n_blocks > m->blocks) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "migration seq=%d or n_blocks=%d out of range (seqs=%d blocks=%d)",
@@ -165,7 +178,7 @@ static bool rt_mig_upload_tables(RtState *st, const RtLlama3Model *m, int seq, i
                                  int wire_kv, uint32_t *out_spl, uint64_t *out_payload,
                                  char *errcode, char *errbuf, size_t errsz) {
     uint64_t s_kv = 0, s_sc = 0, l_lkv = 0, l_lsc = 0, l_wkv = 0, l_wsc = 0, l_tot = 0, payload = 0;
-    if (!rt_mig_geom(m, seq, n_blocks, wire_kv, &s_kv, &s_sc, &l_lkv, &l_lsc,
+    if (!rt_mig_geom(st, m, seq, n_blocks, wire_kv, &s_kv, &s_sc, &l_lkv, &l_lsc,
                      &l_wkv, &l_wsc, &l_tot, &payload, errcode, errbuf, errsz))
         return false;
     uint64_t h_ptrs[RT_KVX_MAX_SEGS], h_offs[RT_KVX_MAX_SEGS], h_lens[RT_KVX_MAX_SEGS];
@@ -215,7 +228,7 @@ static bool rt_mig_upload_tables(RtState *st, const RtLlama3Model *m, int seq, i
 static bool rt_mig_reclaim_pages(RtState *st, const RtLlama3Model *m, int seq, int n_blocks,
                                  CUstream stream, char *errcode, char *errbuf, size_t errsz) {
     uint64_t s_kv = 0, s_sc = 0, l_lkv = 0, l_lsc = 0, l_wkv = 0, l_wsc = 0, l_tot = 0, payload = 0;
-    if (!rt_mig_geom(m, seq, n_blocks, m->kv_dtype, &s_kv, &s_sc, &l_lkv, &l_lsc,
+    if (!rt_mig_geom(st, m, seq, n_blocks, m->kv_dtype, &s_kv, &s_sc, &l_lkv, &l_lsc,
                      &l_wkv, &l_wsc, &l_tot, &payload, errcode, errbuf, errsz))
         return false;
     size_t kv_words = (size_t)(l_lkv / 4u);
@@ -242,10 +255,13 @@ static bool rt_mig_reclaim_pages(RtState *st, const RtLlama3Model *m, int seq, i
         snprintf(errbuf, errsz, "migration page scrub sync failed");
         return false;
     }
-    g_mig.active_pages[seq] = 0u;
-    g_mig.seq_pos[seq] = 0u;
-    g_mig.last_tok[seq] = 0u;
-    g_mig.pages_reclaimed += (uint64_t)n_blocks;
+    RtMigState *mg = rt_mig_state(st, false);
+    if (mg) {
+        mg->active_pages[seq] = 0u;
+        mg->seq_pos[seq] = 0u;
+        mg->last_tok[seq] = 0u;
+        mg->pages_reclaimed += (uint64_t)n_blocks;
+    }
     return true;
 }
 
@@ -253,7 +269,7 @@ static bool rt_mig_reclaim_pages(RtState *st, const RtLlama3Model *m, int seq, i
 static bool rt_mig_apply_slot(RtState *st, RtLlama3Model *m, int dst_seq, int n_tokens, int last_tok,
                               int set_step_mode, char *errcode, char *errbuf, size_t errsz) {
     if (set_step_mode == 0) return true;
-    int max_seqs = rt_mig_max_seqs(m);
+    int max_seqs = rt_mig_max_seqs(st, m);
     if (dst_seq < 0 || dst_seq >= max_seqs || last_tok < 0 || last_tok >= m->shape.vocab ||
         n_tokens < 1 || n_tokens > m->capacity) {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -305,7 +321,7 @@ static bool rt_mig_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
     int pg_id = -1, peer = -1, src_seq = -1, n_tokens = 0, last_tok = 0, reclaim = 0;
     if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
         !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, rt_mig_max_seqs(m) - 1, &src_seq) ||
+        !rt_xf_int(args[2], 0, rt_mig_max_seqs(st, m) - 1, &src_seq) ||
         !rt_xf_int(args[3], 1, m->capacity, &n_tokens) ||
         !rt_xf_int(args[4], 0, m->shape.vocab - 1, &last_tok) ||
         !rt_xf_int(args[6], 0, 1, &reclaim)) {
@@ -389,11 +405,14 @@ static bool rt_mig_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
     uint64_t total_sent = payload_bytes + sizeof(g_kvx.host_hdr);
     g_kvx.xfer_count++;
     g_kvx.total_bytes += total_sent;
-    g_mig.mig_out_count++;
-    g_mig.total_mig_bytes += total_sent;
-    g_mig.total_mig_us += xfer_us;
+    RtMigState *mg = rt_mig_state(st, false);
+    if (mg) {
+        mg->mig_out_count++;
+        mg->total_mig_bytes += total_sent;
+        mg->total_mig_us += xfer_us;
+    }
     snprintf(reply, rsz, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %d %d %" PRIu64,
-             xfer_us, reclaim_us, total_sent, n_blocks, wire_kv, g_mig.pages_reclaimed);
+             xfer_us, reclaim_us, total_sent, n_blocks, wire_kv, mg ? mg->pages_reclaimed : UINT64_C(0));
     return true;
 }
 
@@ -410,7 +429,7 @@ static bool rt_mig_recv(RtState *st, RtLlama3Model *m, char **args, char *reply,
     int pg_id = -1, peer = -1, dst_seq = -1, set_step_mode = 0;
     if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
         !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, rt_mig_max_seqs(m) - 1, &dst_seq) ||
+        !rt_xf_int(args[2], 0, rt_mig_max_seqs(st, m) - 1, &dst_seq) ||
         !rt_xf_int(args[3], 0, 2, &set_step_mode)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid LLAMA3_MIG_RECV arguments");
@@ -476,12 +495,15 @@ static bool rt_mig_recv(RtState *st, RtLlama3Model *m, char **args, char *reply,
     uint64_t total_recv = payload_bytes + sizeof(hdr);
     g_kvx.xfer_count++;
     g_kvx.total_bytes += total_recv;
-    g_mig.active_pages[dst_seq] = hdr.n_blocks;
-    g_mig.seq_pos[dst_seq] = hdr.n_tokens;
-    g_mig.last_tok[dst_seq] = hdr.first_tok;
-    g_mig.mig_in_count++;
-    g_mig.total_mig_bytes += total_recv;
-    g_mig.total_mig_us += elapsed;
+    RtMigState *mg = rt_mig_state(st, false);
+    if (mg) {
+        mg->active_pages[dst_seq] = hdr.n_blocks;
+        mg->seq_pos[dst_seq] = hdr.n_tokens;
+        mg->last_tok[dst_seq] = hdr.first_tok;
+        mg->mig_in_count++;
+        mg->total_mig_bytes += total_recv;
+        mg->total_mig_us += elapsed;
+    }
     snprintf(reply, rsz, "%" PRIu64 " %" PRIu64 " %u %u %u %u",
              elapsed, total_recv, hdr.n_tokens, hdr.first_tok, hdr.wire_kv, hdr.n_blocks);
     return true;
@@ -494,13 +516,14 @@ static bool rt_mig_recv(RtState *st, RtLlama3Model *m, char **args, char *reply,
  * ------------------------------------------------------------------------- */
 static bool rt_mig_recv_commit(RtState *st, RtLlama3Model *m, char **args, char *reply, size_t rsz,
                                char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (!g_kvx.async_pending) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "no pending async KV receive to commit");
         return false;
     }
     int dst_seq = -1, set_step_mode = 0;
-    if (!rt_xf_int(args[0], 0, rt_mig_max_seqs(m) - 1, &dst_seq) ||
+    if (!rt_xf_int(args[0], 0, rt_mig_max_seqs(st, m) - 1, &dst_seq) ||
         !rt_xf_int(args[1], 0, 2, &set_step_mode)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid LLAMA3_MIG_RECV_COMMIT arguments");
@@ -547,12 +570,15 @@ static bool rt_mig_recv_commit(RtState *st, RtLlama3Model *m, char **args, char 
     uint64_t total_us = rt_llama3_time_us() - g_kvx.async_start_us;
     g_kvx.xfer_count++;
     g_kvx.total_bytes += g_kvx.async_bytes;
-    g_mig.active_pages[dst_seq] = hdr.n_blocks;
-    g_mig.seq_pos[dst_seq] = hdr.n_tokens;
-    g_mig.last_tok[dst_seq] = hdr.first_tok;
-    g_mig.mig_in_count++;
-    g_mig.total_mig_bytes += g_kvx.async_bytes;
-    g_mig.total_mig_us += unpack_us;
+    RtMigState *mg = rt_mig_state(st, false);
+    if (mg) {
+        mg->active_pages[dst_seq] = hdr.n_blocks;
+        mg->seq_pos[dst_seq] = hdr.n_tokens;
+        mg->last_tok[dst_seq] = hdr.first_tok;
+        mg->mig_in_count++;
+        mg->total_mig_bytes += g_kvx.async_bytes;
+        mg->total_mig_us += unpack_us;
+    }
     snprintf(reply, rsz, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %u",
              total_us, unpack_us, g_kvx.async_bytes, hdr.n_tokens, hdr.first_tok, hdr.wire_kv);
     return true;
@@ -572,17 +598,19 @@ static bool rt_mig_set_batch(RtState *st, RtLlama3Model *m, char **args, char *r
         snprintf(errbuf, errsz, "Llama-3 process group mismatch in LLAMA3_MIG_SET_BATCH");
         return false;
     }
+    RtMigState *mg = rt_mig_state(st, false);
+    int max_b = (mg && mg->max_batch > 0) ? mg->max_batch : m->batch;
     int new_batch = 0;
     char lc[64] = {0}, lb[256] = {0};
     if (m->spec || m->mode != L3_MODE_STEP || g_kvx.async_pending) {
         strcpy(lc, "ERR_INVALID_ARG");
         snprintf(lb, sizeof(lb), "LLAMA3_MIG_SET_BATCH requires non-spec whole-step graph mode and idle kv_stream");
-    } else if (!rt_xf_int(args[0], 1, g_mig.max_batch, &new_batch)) {
+    } else if (!rt_xf_int(args[0], 1, max_b, &new_batch)) {
         strcpy(lc, "ERR_INVALID_ARG");
-        snprintf(lb, sizeof(lb), "LLAMA3_MIG_SET_BATCH new_batch must be in 1..%d", g_mig.max_batch);
+        snprintf(lb, sizeof(lb), "LLAMA3_MIG_SET_BATCH new_batch must be in 1..%d", max_b);
     }
     DistPreflight pf = { m->pg_id, lc[0] ? -1 : RT_MIG_OP_SET_BATCH, (int64_t)m->next_run,
-                         (int64_t)(m->input_signature & INT64_MAX), new_batch, g_mig.max_batch };
+                         (int64_t)(m->input_signature & INT64_MAX), new_batch, max_b };
     bool pre = (lc[0] && !rt_llama3_reject_together()) ||
                dist_nccl_preflight(st, pg, &pf, true, NULL, errcode, errbuf, errsz);
     if (lc[0]) {
@@ -600,11 +628,11 @@ static bool rt_mig_set_batch(RtState *st, RtLlama3Model *m, char **args, char *r
         int sms = rt_pa_query_sms(st);
         if (m->kv_dtype == L3T_KV_BF16) {
             RtPagedAttnPlan pl;
-            if (rt_pa_make_plan(1, g_mig.max_batch, hq, hkv, m->shape.dh, m->blocks, sms, 0, &pl))
+            if (rt_pa_make_plan(1, max_b, hq, hkv, m->shape.dh, m->blocks, sms, 0, &pl))
                 m->pa_pb = pl.PB;
         } else {
             RtKvqPlan kp;
-            if (rt_kvq_make_plan(1, g_mig.max_batch, hq, hkv, m->shape.dh, m->blocks, sms, 0, &kp))
+            if (rt_kvq_make_plan(1, max_b, hq, hkv, m->shape.dh, m->blocks, sms, 0, &kp))
                 m->pa_pb = kp.PB;
         }
     }
@@ -649,7 +677,7 @@ static bool rt_mig_set_batch(RtState *st, RtLlama3Model *m, char **args, char *r
         return false;
     }
     m->have_logits = false;
-    g_mig.batch_switches++;
+    if (mg) mg->batch_switches++;
     uint64_t sw_us = rt_llama3_time_us() - t0;
     snprintf(reply, rsz, "%" PRIu64 " %d %d", sw_us, m->batch, m->pa_pb);
     return true;
@@ -690,7 +718,7 @@ static bool rt_mig_reclaim(RtState *st, RtLlama3Model *m, char **args, char *rep
         return false;
     }
     int seq = -1, n_tokens = 0;
-    if (!rt_xf_int(args[0], 0, rt_mig_max_seqs(m) - 1, &seq) ||
+    if (!rt_xf_int(args[0], 0, rt_mig_max_seqs(st, m) - 1, &seq) ||
         !rt_xf_int(args[1], 1, m->capacity, &n_tokens)) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "invalid LLAMA3_MIG_RECLAIM arguments");
@@ -708,8 +736,9 @@ static bool rt_mig_reclaim(RtState *st, RtLlama3Model *m, char **args, char *rep
     if (!rt_mig_reclaim_pages(st, m, seq, n_blocks, g_kvx.kv_stream, errcode, errbuf, errsz))
         return false;
     uint64_t elapsed = rt_llama3_time_us() - t0;
+    RtMigState *mg = rt_mig_state(st, false);
     snprintf(reply, rsz, "%" PRIu64 " %d %" PRIu64 " %" PRIu64,
-             elapsed, n_blocks, g_mig.pages_reclaimed, rt_mig_active_pages_sum());
+             elapsed, n_blocks, mg ? mg->pages_reclaimed : UINT64_C(0), rt_mig_active_pages_sum(st));
     return true;
 }
 
@@ -732,11 +761,13 @@ static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int n
     int argc = ntoks - 3;
     RtLlama3Model *m = st->llama3_model;
     if (strcmp(verb, "LLAMA3_MIG_INFO") == 0 && argc == 0) {
-        rt_mig_sync_model(m);
+        RtMigState *mg = rt_mig_sync_model(st, m);
         snprintf(reply, rsz, "%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %d %d",
-                 g_mig.mig_out_count, g_mig.mig_in_count, g_mig.pages_reclaimed, rt_mig_active_pages_sum(),
-                 g_mig.total_mig_bytes, g_mig.total_mig_us, g_mig.batch_switches,
-                 m ? m->batch : 0, m ? g_mig.max_batch : 0);
+                 mg ? mg->mig_out_count : UINT64_C(0), mg ? mg->mig_in_count : UINT64_C(0),
+                 mg ? mg->pages_reclaimed : UINT64_C(0), rt_mig_active_pages_sum(st),
+                 mg ? mg->total_mig_bytes : UINT64_C(0), mg ? mg->total_mig_us : UINT64_C(0),
+                 mg ? mg->batch_switches : UINT64_C(0),
+                 m ? m->batch : 0, (m && mg) ? mg->max_batch : (m ? m->batch : 0));
         return 1;
     }
     if (!m) {
@@ -744,7 +775,11 @@ static int rt_mig_try_dispatch(RtState *st, const char *verb, char **toks, int n
         snprintf(errbuf, errsz, "LLAMA3_MIG_* requires an active Llama-3 model");
         return -1;
     }
-    rt_mig_sync_model(m);
+    if (!rt_mig_sync_model(st, m)) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "LLAMA3_MIG state allocation failed");
+        return -1;
+    }
     if (strcmp(verb, "LLAMA3_MIG_SEND") == 0 && argc == 7)
         return rt_mig_send(st, m, args, reply, rsz, errcode, errbuf, errsz) ? 1 : -1;
     if (strcmp(verb, "LLAMA3_MIG_RECV") == 0 && argc == 5)

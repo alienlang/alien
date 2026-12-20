@@ -344,25 +344,32 @@ typedef struct {
     CUfunction transpose;
 } RtQ3VlState;
 
-static RtQ3VlState g_q3vl;
-
 #define RT_Q3VL_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 
-/* Loads the transpose module once (never during a capture). */
+/* Loads the transpose module once per session (never during a capture). */
 static bool rt_q3vl_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_q3vl.mod) return true;
+    RtQ3VlState *q = (RtQ3VlState *)st->q3vl_state;
+    if (q && q->mod) return true;
     if (st->cu.is_capturing) {
         RT_Q3VL_ERR("ERR_INVALID_ARG", "Q3VL module must be loaded outside CUDA Graph capture");
         return false;
     }
+    if (!q) {
+        q = (RtQ3VlState *)calloc(1, sizeof(*q));
+        if (!q) {
+            RT_Q3VL_ERR("ERR_OOM", "Q3VL state allocation failed");
+            return false;
+        }
+        st->q3vl_state = q;
+    }
     CUmodule mod = NULL;
     if (st->cu.cuModuleLoadDataEx(&mod, RT_Q3VL_PTX, 0, NULL, NULL) != CUDA_SUCCESS || !mod ||
-        st->cu.cuModuleGetFunction(&g_q3vl.transpose, mod, "q3vl_transpose_b16") != CUDA_SUCCESS) {
+        st->cu.cuModuleGetFunction(&q->transpose, mod, "q3vl_transpose_b16") != CUDA_SUCCESS) {
         if (mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
         RT_Q3VL_ERR("ERR_CUDA", "Q3VL module load failed");
         return false;
     }
-    g_q3vl.mod = mod;
+    q->mod = mod;
     return true;
 }
 
@@ -372,7 +379,8 @@ static bool rt_q3vl_transpose(RtState *st, CUdeviceptr src, CUdeviceptr dst, uin
     unsigned gx = (cols + 31u) / 32u, gy = (rows + 31u) / 32u;
     if (gy > 65535u) gy = 65535u;
     void *params[] = {&src, &dst, &rows, &cols};
-    if (st->cu.cuLaunchKernel(g_q3vl.transpose, gx, gy, 1, 32, 8, 1, 0, st->cu.stream, params, NULL) != CUDA_SUCCESS) {
+    RtQ3VlState *q = (RtQ3VlState *)st->q3vl_state;
+    if (st->cu.cuLaunchKernel(q->transpose, gx, gy, 1, 32, 8, 1, 0, st->cu.stream, params, NULL) != CUDA_SUCCESS) {
         RT_Q3VL_ERR("ERR_CUDA", "Q3VL transpose launch failed");
         return false;
     }
@@ -569,13 +577,16 @@ static int rt_cuda_qwen3_vl_tp8_try_dispatch(RtState *st, const char *verb, char
 
 /* Session teardown: unloads the transpose module. */
 static void rt_q3vl_cleanup(RtState *st) {
-    if (g_q3vl.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtQ3VlState *q = st ? (RtQ3VlState *)st->q3vl_state : NULL;
+    if (!q) return;
+    if (q->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_q3vl.mod);
-    } else if (g_q3vl.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_q3vl.mod);
+        (void)st->cu.cuModuleUnload(q->mod);
+    } else if (q->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)q->mod);
     }
-    memset(&g_q3vl, 0, sizeof(g_q3vl));
+    free(q);
+    st->q3vl_state = NULL;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_QWEN3_VL_TP8_H */

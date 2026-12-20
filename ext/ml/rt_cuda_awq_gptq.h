@@ -10790,29 +10790,15 @@ static const char *const RT_AWQ_NAMES[RT_AWQ_NFNS] = {
 
 #define RT_AWQ_ERR(code, ...) do { strcpy(errcode, (code)); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 
-typedef struct {
-    CUdeviceptr qw_buf;
-    size_t qw_alloc;
-    CUdeviceptr qz_buf;
-    size_t qz_alloc;
-    CUdeviceptr sc_buf;
-    size_t sc_alloc;
-    CUdeviceptr xperm_buf;
-    size_t xperm_alloc;
-    int pbuf;
-} RtAwqScratch;
-
-static RtAwqScratch g_awq_scratch;
-
 static void rt_awq_trim_scratch(RtState *st) {
-    if (!st || !st->is_cuda || !st->cu.loaded) return;
-    if ((g_awq_scratch.qw_buf || g_awq_scratch.qz_buf || g_awq_scratch.sc_buf || g_awq_scratch.xperm_buf) && !st->poisoned) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing || st->cu.capture_stuck) return;
+    if ((st->cu.awq_qw_buf || st->cu.awq_qz_buf || st->cu.awq_sc_buf || st->cu.awq_xperm_buf) && !st->poisoned) {
         (void)rt_cuda_sync(st);
     }
-    if (g_awq_scratch.qw_buf) { rt_cuda_free_dev(st, g_awq_scratch.qw_buf, g_awq_scratch.qw_alloc); g_awq_scratch.qw_buf = 0; g_awq_scratch.qw_alloc = 0; }
-    if (g_awq_scratch.qz_buf) { rt_cuda_free_dev(st, g_awq_scratch.qz_buf, g_awq_scratch.qz_alloc); g_awq_scratch.qz_buf = 0; g_awq_scratch.qz_alloc = 0; }
-    if (g_awq_scratch.sc_buf) { rt_cuda_free_dev(st, g_awq_scratch.sc_buf, g_awq_scratch.sc_alloc); g_awq_scratch.sc_buf = 0; g_awq_scratch.sc_alloc = 0; }
-    if (g_awq_scratch.xperm_buf) { rt_cuda_free_dev(st, g_awq_scratch.xperm_buf, g_awq_scratch.xperm_alloc); g_awq_scratch.xperm_buf = 0; g_awq_scratch.xperm_alloc = 0; }
+    if (st->cu.awq_qw_buf) { rt_cuda_free_dev(st, st->cu.awq_qw_buf, st->cu.awq_qw_alloc); st->cu.awq_qw_buf = 0; st->cu.awq_qw_alloc = 0; }
+    if (st->cu.awq_qz_buf) { rt_cuda_free_dev(st, st->cu.awq_qz_buf, st->cu.awq_qz_alloc); st->cu.awq_qz_buf = 0; st->cu.awq_qz_alloc = 0; }
+    if (st->cu.awq_sc_buf) { rt_cuda_free_dev(st, st->cu.awq_sc_buf, st->cu.awq_sc_alloc); st->cu.awq_sc_buf = 0; st->cu.awq_sc_alloc = 0; }
+    if (st->cu.awq_xperm_buf) { rt_cuda_free_dev(st, st->cu.awq_xperm_buf, st->cu.awq_xperm_alloc); st->cu.awq_xperm_buf = 0; st->cu.awq_xperm_alloc = 0; }
 }
 
 static bool rt_awq_ensure_buf(RtState *st, CUdeviceptr *ptr, size_t *alloc, size_t need) {
@@ -10901,7 +10887,7 @@ static bool rt_awq_pipe_upload(RtState *st, RtStState *s, const RtStShard *sh, u
     if (!s->pinned[0]) return rt_st_upload(st, s, sh, off, nbytes, dst, NULL, errcode, errbuf, errsz);
     uint64_t done = 0;
     while (done < nbytes) {
-        int b = g_awq_scratch.pbuf;
+        int b = st->cu.awq_pbuf;
         size_t len = (size_t)((nbytes - done) < RT_ST_CHUNK ? (nbytes - done) : RT_ST_CHUNK);
         if (!rt_st_wait_buf(st, s, b)) {
             RT_AWQ_ERR("ERR_SESSION_POISONED", "staged upload event sync failed");
@@ -10921,7 +10907,7 @@ static bool rt_awq_pipe_upload(RtState *st, RtStState *s, const RtStShard *sh, u
             return false;
         }
         s->ev_pending[b] = true;
-        g_awq_scratch.pbuf = b ^ 1;
+        st->cu.awq_pbuf = b ^ 1;
         done += len;
     }
     s->bytes_loaded += nbytes;
@@ -11340,9 +11326,9 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS: destination buffer too small or wrong dtype");
         return -1;
     }
-    if (!rt_awq_ensure_buf(st, &g_awq_scratch.qw_buf, &g_awq_scratch.qw_alloc, max_qw_b) ||
-        !rt_awq_ensure_buf(st, &g_awq_scratch.qz_buf, &g_awq_scratch.qz_alloc, max_qz_b) ||
-        !rt_awq_ensure_buf(st, &g_awq_scratch.sc_buf, &g_awq_scratch.sc_alloc, max_sc_b)) {
+    if (!rt_awq_ensure_buf(st, &st->cu.awq_qw_buf, &st->cu.awq_qw_alloc, max_qw_b) ||
+        !rt_awq_ensure_buf(st, &st->cu.awq_qz_buf, &st->cu.awq_qz_alloc, max_qz_b) ||
+        !rt_awq_ensure_buf(st, &st->cu.awq_sc_buf, &st->cu.awq_sc_alloc, max_sc_b)) {
         RT_AWQ_ERR("ERR_OOM", "AWQ_LOAD_SAFETENSORS: scratch device buffer allocation failed");
         return -1;
     }
@@ -11356,18 +11342,18 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
         const RtStShard *shw = &f->shards[tw->shard];
         const RtStShard *shz = &f->shards[tz->shard];
         const RtStShard *shs = &f->shards[ts->shard];
-        if (!rt_awq_pipe_upload(st, s, shw, shw->data_off + tw->begin, tw->end - tw->begin, g_awq_scratch.qw_buf, errcode, errbuf, errsz) ||
-            !rt_awq_pipe_upload(st, s, shz, shz->data_off + tz->begin, tz->end - tz->begin, g_awq_scratch.qz_buf, errcode, errbuf, errsz) ||
-            !rt_awq_pipe_upload(st, s, shs, shs->data_off + ts->begin, ts->end - ts->begin, g_awq_scratch.sc_buf, errcode, errbuf, errsz)) {
+        if (!rt_awq_pipe_upload(st, s, shw, shw->data_off + tw->begin, tw->end - tw->begin, st->cu.awq_qw_buf, errcode, errbuf, errsz) ||
+            !rt_awq_pipe_upload(st, s, shz, shz->data_off + tz->begin, tz->end - tz->begin, st->cu.awq_qz_buf, errcode, errbuf, errsz) ||
+            !rt_awq_pipe_upload(st, s, shs, shs->data_off + ts->begin, ts->end - ts->begin, st->cu.awq_sc_buf, errcode, errbuf, errsz)) {
             return -1;
         }
         uint32_t uN = ns[i];
         uint32_t usdt = (uint32_t)rt_awq_scale_dt_code((RtDtype)rt_st_dtypes[ts->dtype].rt);
         if (!is_gptq) {
-            void *p1[] = {&g_awq_scratch.qw_buf, &ppk, &uN, &K, &row_off};
+            void *p1[] = {&st->cu.awq_qw_buf, &ppk, &uN, &K, &row_off};
             unsigned gx1 = (unsigned)(((uN >> 3) + 7u) >> 3);
             if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_QW, gx1, G, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
-            void *p2[] = {&g_awq_scratch.qz_buf, &g_awq_scratch.sc_buf, &usdt, &pso, &pzo, &uN, &G, &uNtot, &row_off};
+            void *p2[] = {&st->cu.awq_qz_buf, &st->cu.awq_sc_buf, &usdt, &pso, &pzo, &uN, &G, &uNtot, &row_off};
             unsigned gx2 = (unsigned)(((uint64_t)uN * (uint64_t)G + 255u) / 256u);
             if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz) < 0) return -1;
         } else {
@@ -11405,10 +11391,10 @@ static int rt_awq_load_safetensors(RtState *st, bool is_gptq, char **a, int narg
                 free(h_perm);
             }
             uint32_t uZb = (uint32_t)zbias;
-            void *p1[] = {&g_awq_scratch.qw_buf, &perm_dev, &ppk, &uN, &K, &row_off};
+            void *p1[] = {&st->cu.awq_qw_buf, &perm_dev, &ppk, &uN, &K, &row_off};
             unsigned gx1 = (unsigned)(((uint64_t)(uN >> 3) * (uint64_t)G + 7u) / 8u);
             if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_QW, gx1, 1u, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
-            void *p2[] = {&g_awq_scratch.qz_buf, &g_awq_scratch.sc_buf, &usdt, &pso, &pzo, &uN, &G, &uZb, &uNtot, &row_off};
+            void *p2[] = {&st->cu.awq_qz_buf, &st->cu.awq_sc_buf, &usdt, &pso, &pzo, &uN, &G, &uZb, &uNtot, &row_off};
             unsigned gx2 = (unsigned)(((uint64_t)uN * (uint64_t)G + 255u) / 256u);
             if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_GPTQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz) < 0) return -1;
         }
@@ -11568,20 +11554,20 @@ static int rt_awq_w4_gemm(RtState *st, char **a, char *errcode, char *errbuf, si
     CUdeviceptr px = px_raw;
     if (perm) {
         size_t need_bytes = (size_t)mk * (in_f32 ? 4u : 2u);
-        if (st->cu.is_capturing && (!g_awq_scratch.xperm_buf || g_awq_scratch.xperm_alloc < need_bytes)) {
+        if (st->cu.is_capturing && (!st->cu.awq_xperm_buf || st->cu.awq_xperm_alloc < need_bytes)) {
             RT_AWQ_ERR("ERR_CAPTURE", "AWQ_W4_GEMM with perm requires warm-up before CUDA Graph capture");
             return -1;
         }
-        if (!rt_awq_ensure_buf(st, &g_awq_scratch.xperm_buf, &g_awq_scratch.xperm_alloc, need_bytes)) {
+        if (!rt_awq_ensure_buf(st, &st->cu.awq_xperm_buf, &st->cu.awq_xperm_alloc, need_bytes)) {
             RT_AWQ_ERR("ERR_OOM", "AWQ_W4_GEMM: xperm scratch alloc failed");
             return -1;
         }
-        CUdeviceptr psrc = px_raw, pdst = g_awq_scratch.xperm_buf, pprm = perm->dev_ptr;
+        CUdeviceptr psrc = px_raw, pdst = st->cu.awq_xperm_buf, pprm = perm->dev_ptr;
         uint32_t uf32 = in_f32 ? 1u : 0u;
         void *pp[] = {&psrc, &pdst, &pprm, &m, &k, &uf32};
         if (rt_awq_launch3(st, RT_AWQ_FN_PERMUTE_X, (unsigned)((mk + 255u) / 256u), 1u, 1u, 256u, pp, errcode, errbuf, errsz) < 0)
             return -1;
-        px = g_awq_scratch.xperm_buf;
+        px = st->cu.awq_xperm_buf;
     }
 
     CUdeviceptr pp = pk->dev_ptr, ps = sc->dev_ptr, pz = zr->dev_ptr;
@@ -11946,18 +11932,18 @@ static bool rt_awq_symgptq_repack_slice(RtState *st, RtStState *s, const RtStFil
         RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: qweight slice size overflow");
         return false;
     }
-    if (!rt_awq_ensure_buf(st, &g_awq_scratch.qw_buf, &g_awq_scratch.qw_alloc, (size_t)need_b)) {
+    if (!rt_awq_ensure_buf(st, &st->cu.awq_qw_buf, &st->cu.awq_qw_alloc, (size_t)need_b)) {
         RT_AWQ_ERR("ERR_OOM", "SYMGPTQ: scratch GPU buffer OOM");
         return false;
     }
     bool uok = (r0 == 0 && nr == tw->shape[1])
-                   ? rt_st_upload(st, s, shw, off, need_b, g_awq_scratch.qw_buf, NULL, errcode, errbuf, errsz)
+                   ? rt_st_upload(st, s, shw, off, need_b, st->cu.awq_qw_buf, NULL, errcode, errbuf, errsz)
                    : rt_st_upload_strided_rows(st, s, shw, off, rows, src_row_b, r0_b, copy_b, copy_b,
-                                               g_awq_scratch.qw_buf, errcode, errbuf, errsz);
+                                               st->cu.awq_qw_buf, errcode, errbuf, errsz);
     if (!uok) return false;
     CUdeviceptr perm_dev = 0;
     uint32_t uN = (uint32_t)nr, uK = (uint32_t)nc, uG = uK >> 7;
-    void *p1[] = {&g_awq_scratch.qw_buf, &perm_dev, &dst_pk, &uN, &uK, &row_off};
+    void *p1[] = {&st->cu.awq_qw_buf, &perm_dev, &dst_pk, &uN, &uK, &row_off};
     uint64_t warps = (uint64_t)(uN >> 3) * (uint64_t)uG;
     uint64_t gx64 = (warps + 7u) / 8u;
     if (gx64 == 0u || gx64 > (uint64_t)UINT32_MAX) {
@@ -12301,9 +12287,9 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
         RT_AWQ_ERR("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: destination buffer too small");
         return -1;
     }
-    if (!rt_awq_ensure_buf(st, &g_awq_scratch.qw_buf, &g_awq_scratch.qw_alloc, max_qw_b) ||
-        !rt_awq_ensure_buf(st, &g_awq_scratch.qz_buf, &g_awq_scratch.qz_alloc, max_qz_b) ||
-        !rt_awq_ensure_buf(st, &g_awq_scratch.sc_buf, &g_awq_scratch.sc_alloc, max_sc_b)) {
+    if (!rt_awq_ensure_buf(st, &st->cu.awq_qw_buf, &st->cu.awq_qw_alloc, max_qw_b) ||
+        !rt_awq_ensure_buf(st, &st->cu.awq_qz_buf, &st->cu.awq_qz_alloc, max_qz_b) ||
+        !rt_awq_ensure_buf(st, &st->cu.awq_sc_buf, &st->cu.awq_sc_alloc, max_sc_b)) {
         RT_AWQ_ERR("ERR_OOM", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: scratch GPU alloc failed");
         return -1;
     }
@@ -12335,19 +12321,19 @@ static int rt_awq_load_safetensors_awq_sliced(RtState *st, char **a, int nargs,
             return -1;
         }
         if (!rt_st_upload_strided_rows(st, s, shw, qw_off, nc[i], qw_row_b, qw_col_b, qw_copy_b, qw_copy_b,
-                                       g_awq_scratch.qw_buf, errcode, errbuf, errsz) ||
+                                       st->cu.awq_qw_buf, errcode, errbuf, errsz) ||
             !rt_st_upload_strided_rows(st, s, shz, qz_off, nc[i] >> 7, qz_row_b, qz_col_b, qz_copy_b, qz_copy_b,
-                                       g_awq_scratch.qz_buf, errcode, errbuf, errsz) ||
+                                       st->cu.awq_qz_buf, errcode, errbuf, errsz) ||
             !rt_st_upload_strided_rows(st, s, shs, sc_off, nc[i] >> 7, sc_row_b, sc_col_b, sc_copy_b, sc_copy_b,
-                                       g_awq_scratch.sc_buf, errcode, errbuf, errsz)) {
+                                       st->cu.awq_sc_buf, errcode, errbuf, errsz)) {
             return -1;
         }
         uint32_t uN = (uint32_t)nr[i];
         uint32_t usdt = (uint32_t)rt_awq_scale_dt_code((RtDtype)rt_st_dtypes[ts->dtype].rt);
-        void *p1[] = {&g_awq_scratch.qw_buf, &ppk, &uN, &uK, &row_off};
+        void *p1[] = {&st->cu.awq_qw_buf, &ppk, &uN, &uK, &row_off};
         unsigned gx1 = (unsigned)(((uN >> 3) + 7u) >> 3);
         if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_QW, gx1, uG, 1u, 256u, p1, errcode, errbuf, errsz) < 0) return -1;
-        void *p2[] = {&g_awq_scratch.qz_buf, &g_awq_scratch.sc_buf, &usdt, &pso, &pzo, &uN, &uG, &uNtot, &row_off};
+        void *p2[] = {&st->cu.awq_qz_buf, &st->cu.awq_sc_buf, &usdt, &pso, &pzo, &uN, &uG, &uNtot, &row_off};
         unsigned gx2 = (unsigned)(((uint64_t)uN * (uint64_t)uG + 255u) / 256u);
         if (rt_awq_launch3(st, RT_AWQ_FN_REPACK_AWQ_SZ, gx2, 1u, 1u, 256u, p2, errcode, errbuf, errsz) < 0) return -1;
         row_off += uN;

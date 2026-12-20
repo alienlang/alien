@@ -198,6 +198,8 @@ typedef struct {
     CUresult (*cuMemHostAlloc)(void **, size_t, unsigned int);
     CUresult (*cuMemFreeHost)(void *);
     CUresult (*cuEventQuery)(CUevent);
+    const RtState *owner;
+    CUcontext owner_ctx;
 } RtNcclPackState;
 
 static RtNcclPackState g_nccl_pack;
@@ -238,6 +240,8 @@ static void rt_nccl_pack_init(RtState *st) {
     if (pk->tried) return;
     {
         pk->tried = true;
+        pk->owner = st;
+        pk->owner_ctx = st->cu.ctx;
         const char *env = getenv("ALIEN_ML_MULTI_PACK_KERNEL");
         if (env && strcmp(env, "0") == 0) return;
         if (!st->cu.dl_handle || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction ||
@@ -270,6 +274,8 @@ static void rt_nccl_pack_init(RtState *st) {
         if (!ok) {
             rt_nccl_pack_release(st, true);
             pk->tried = true; /* keep the D2D-copy path for the rest of the session */
+            pk->owner = st;
+            pk->owner_ctx = st->cu.ctx;
             return;
         }
         pk->usable = true;
@@ -281,6 +287,7 @@ static bool rt_nccl_pack_ensure(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || st->cu.is_capturing) return false;
     rt_nccl_pack_init(st);
     if (!pk->usable || pk->unsafe) return false;
+    if ((pk->owner && pk->owner != st) || (pk->owner_ctx && pk->owner_ctx != st->cu.ctx)) return false;
     if (pk->ev_pending) {
         CUresult q = pk->cuEventQuery(pk->ev);
         if (q != CUDA_SUCCESS) {
@@ -311,7 +318,8 @@ static bool rt_nccl_pack_capture_ready(RtState *st) {
         rt_nccl_pack_init(st);
         if (relaxed) (void)st->cu.cuThreadExchangeStreamCaptureMode(&mode);
     }
-    return pk->usable && pk->fn;
+    return pk->usable && pk->fn &&
+           (!pk->owner || pk->owner == st) && (!pk->owner_ctx || pk->owner_ctx == st->cu.ctx);
 }
 
 /* C4 CGRAPH_BEGIN pre-hook (alien_ml_rt.c, before the capture starts): loads the pack module outside capture, so a
@@ -325,6 +333,7 @@ static inline void rt_nccl_pack_prepare_capture(RtState *st) {
  * copy was never enqueued, -1 = enqueued but not proven complete (dst must then be leaked, never reused). */
 static int rt_nccl_pack_upload_cap(RtState *st, CUdeviceptr dst, const void *host, size_t nbytes) {
     RtNcclPackState *pk = &g_nccl_pack;
+    if ((pk->owner && pk->owner != st) || (pk->owner_ctx && pk->owner_ctx != st->cu.ctx)) return 0;
     rt_nccl_p2p_resolve(st);
     if (!st->cu.cuStreamCreate || !st->cu.cuMemcpyHtoDAsync_v2 || !g_nccl_p2p.cuStreamQuery) return 0;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
@@ -479,6 +488,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
  * for the last table use, then frees the module, buffers and event. */
 static void rt_nccl_opt_shutdown(RtState *st) {
     RtNcclPackState *pk = &g_nccl_pack;
+    if (pk->owner && pk->owner != st) return;
     bool idle = !pk->unsafe && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
                 !st->cu.is_capturing && !st->cu.capture_stuck;
     if (idle && pk->ev_pending && pk->cuEventQuery) {

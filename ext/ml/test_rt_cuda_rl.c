@@ -17,6 +17,7 @@ static bool rt_ext_parse_f32(const char *s, float *out) {
     return true;
 }
 
+#define RT_STANDALONE_TEST_NO_CUBLAS_DEFER 1
 #include "rt_cuda_rl.h"
 
 #define CHECK(expr) do { \

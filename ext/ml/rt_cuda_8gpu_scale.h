@@ -610,16 +610,17 @@ typedef struct {
     CUfunction fn_slice_seq;
 } RtScale8Mod;
 
-static RtScale8Mod g_scale8;
-
 static void rt_scale8_shutdown(RtState *st) {
-    if (g_scale8.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+    RtScale8Mod *s8 = st ? (RtScale8Mod *)st->scale8_state : NULL;
+    if (!s8) return;
+    if (s8->mod && st->is_cuda && st->cu.loaded && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(g_scale8.mod);
-    } else if (g_scale8.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_scale8.mod);
+        (void)st->cu.cuModuleUnload(s8->mod);
+    } else if (s8->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)s8->mod);
     }
-    memset(&g_scale8, 0, sizeof(g_scale8));
+    free(s8);
+    st->scale8_state = NULL;
 }
 
 static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -628,14 +629,24 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
         snprintf(errbuf, errsz, "8-GPU scale verbs require a CUDA session");
         return false;
     }
-    if (g_scale8.mod && g_scale8.ctx == st->cu.ctx) return true;
+    RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
+    if (s8 && s8->mod && s8->ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "run SCALE8_PREPARE before CUDA Graph capture");
         return false;
     }
-    if (g_scale8.mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(g_scale8.mod);
-    memset(&g_scale8, 0, sizeof(g_scale8));
+    if (!s8) {
+        s8 = (RtScale8Mod *)calloc(1, sizeof(*s8));
+        if (!s8) {
+            strcpy(errcode, "ERR_OOM");
+            snprintf(errbuf, errsz, "scale8 state allocation failed");
+            return false;
+        }
+        st->scale8_state = s8;
+    }
+    if (s8->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(s8->mod);
+    memset(s8, 0, sizeof(*s8));
     CUmodule m = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&m, RT_CUDA_8GPU_SCALE_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !m) {
@@ -657,16 +668,16 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
             return false;
         }
     }
-    g_scale8.mod = m;
-    g_scale8.ctx = st->cu.ctx;
-    g_scale8.fn_merge_f32 = fns[0];
-    g_scale8.fn_merge_bf16 = fns[1];
-    g_scale8.fn_lse_to_norm = fns[2];
-    g_scale8.fn_add_f32 = fns[3];
-    g_scale8.fn_add_bf16 = fns[4];
-    g_scale8.fn_slice_seq = fns[5];
-    g_scale8.fn_add_f32_v4 = fns[6];
-    g_scale8.fn_merge_bf16_v4 = fns[7];
+    s8->mod = m;
+    s8->ctx = st->cu.ctx;
+    s8->fn_merge_f32 = fns[0];
+    s8->fn_merge_bf16 = fns[1];
+    s8->fn_lse_to_norm = fns[2];
+    s8->fn_add_f32 = fns[3];
+    s8->fn_add_bf16 = fns[4];
+    s8->fn_slice_seq = fns[5];
+    s8->fn_add_f32_v4 = fns[6];
+    s8->fn_merge_bf16_v4 = fns[7];
     return true;
 }
 
@@ -725,8 +736,9 @@ static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, i
     uint64_t gx64 = (ucnt + 255ULL) / 256ULL;
     unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
     void *params[3] = { &dst->dev_ptr, &src->dev_ptr, &ucnt };
-    CUfunction fn = (dst->dtype == DT_BF16) ? g_scale8.fn_add_bf16
-                                            : (use_v4 ? g_scale8.fn_add_f32_v4 : g_scale8.fn_add_f32);
+    RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
+    CUfunction fn = (dst->dtype == DT_BF16) ? s8->fn_add_bf16
+                                            : (use_v4 ? s8->fn_add_f32_v4 : s8->fn_add_f32);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
@@ -1635,15 +1647,16 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
                       (((uint64_t)oa->dev_ptr & 15ULL) == 0ULL) && (((uint64_t)ob->dev_ptr & 7ULL) == 0ULL);
         unsigned int gx, bx;
         CUfunction fn;
+        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
         if (use_v4) {
             uint64_t gx64 = (urows + 3ULL) / 4ULL;
             gx = (gx64 > 65535ULL) ? 65535u : (unsigned int)gx64;
             bx = 128u;
-            fn = g_scale8.fn_merge_bf16_v4;
+            fn = s8->fn_merge_bf16_v4;
         } else {
             gx = (urows > 65535ULL) ? 65535u : (unsigned int)urows;
             bx = (ud <= 32u) ? 32u : (ud <= 64u ? 64u : 128u);
-            fn = (ob->dtype == DT_BF16) ? g_scale8.fn_merge_bf16 : g_scale8.fn_merge_f32;
+            fn = (ob->dtype == DT_BF16) ? s8->fn_merge_bf16 : s8->fn_merge_f32;
         }
         void *params[6] = { &oa->dev_ptr, &la->dev_ptr, &ob->dev_ptr, &lb->dev_ptr, &urows, &ud };
         CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
@@ -1691,7 +1704,8 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         uint64_t gx64 = (urows + 255ULL) / 256ULL;
         unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
         void *params[4] = { &sl->dev_ptr, &sn->dev_ptr, &urows, &bf };
-        CUresult r = st->cu.cuLaunchKernel(g_scale8.fn_lse_to_norm, gx, 1u, 1u, 256u, 1u, 1u, 0u,
+        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
+        CUresult r = st->cu.cuLaunchKernel(s8->fn_lse_to_norm, gx, 1u, 1u, 256u, 1u, 1u, 0u,
                                            st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
             rt_cgraph_mark_failed(st);
@@ -1762,7 +1776,8 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         uint64_t gx64 = (total - 1ULL) / 256ULL + 1ULL;
         unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
         void *params[9] = { &sslot->dev_ptr, &dslot->dev_ptr, &ubh, &uss, &usd, &uso, &udo, &usc, &udw };
-        CUresult r = st->cu.cuLaunchKernel(g_scale8.fn_slice_seq, gx, 1u, 1u, 256u, 1u, 1u, 0u,
+        RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
+        CUresult r = st->cu.cuLaunchKernel(s8->fn_slice_seq, gx, 1u, 1u, 256u, 1u, 1u, 0u,
                                            st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
             rt_cgraph_mark_failed(st);

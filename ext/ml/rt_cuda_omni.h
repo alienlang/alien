@@ -7463,16 +7463,17 @@ typedef struct {
     CUfunction fn[RT_OMNI_FN_COUNT];
 } RtOmniState;
 
-static RtOmniState g_rt_omni_state = {0};
-
 static void rt_omni_shutdown(RtState *st) {
-    if (g_rt_omni_state.mod && st && st->is_cuda && st->cu.loaded && !st->poisoned &&
+    RtOmniState *os = st ? (RtOmniState *)st->omni_state : NULL;
+    if (!os) return;
+    if (os->mod && st->is_cuda && st->cu.loaded && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.cuModuleUnload) {
-        (void)st->cu.cuModuleUnload(g_rt_omni_state.mod);
-    } else if (g_rt_omni_state.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_rt_omni_state.mod);
+        (void)st->cu.cuModuleUnload(os->mod);
+    } else if (os->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)os->mod);
     }
-    memset(&g_rt_omni_state, 0, sizeof(g_rt_omni_state));
+    free(os);
+    st->omni_state = NULL;
 }
 
 /* Parsed device slot operand. */
@@ -7500,27 +7501,37 @@ static bool rt_omni_ensure_module(RtState *st, char *errcode, char *errbuf, size
         rt_omni_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "OMNI kernels require a physical CUDA backend");
         return false;
     }
-    if (g_rt_omni_state.mod && g_rt_omni_state.owner_ctx == st->cu.ctx) return true;
+    RtOmniState *os = (RtOmniState *)st->omni_state;
+    if (os && os->mod && os->owner_ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         rt_omni_err(errcode, "ERR_CAPTURE", errbuf, errsz, "call OMNI_PREPARE before CUDA Graph capture");
         return false;
     }
-    memset(&g_rt_omni_state, 0, sizeof(g_rt_omni_state));
-    CUresult r = st->cu.cuModuleLoadDataEx(&g_rt_omni_state.mod, RT_OMNI_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !g_rt_omni_state.mod) {
+    if (!os) {
+        os = (RtOmniState *)calloc(1, sizeof(*os));
+        if (!os) {
+            rt_omni_err(errcode, "ERR_OOM", errbuf, errsz, "OMNI state allocation failed");
+            return false;
+        }
+        st->omni_state = os;
+    }
+    if (os->mod && st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(os->mod);
+    memset(os, 0, sizeof(*os));
+    CUresult r = st->cu.cuModuleLoadDataEx(&os->mod, RT_OMNI_PTX, 0, NULL, NULL);
+    if (r != CUDA_SUCCESS || !os->mod) {
         rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleLoadDataEx(omni) failed: %d", (int)r);
         return false;
     }
     for (int i = 0; i < RT_OMNI_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&g_rt_omni_state.fn[i], g_rt_omni_state.mod, k_rt_omni_names[i]);
-        if (r != CUDA_SUCCESS || !g_rt_omni_state.fn[i]) {
-            st->cu.cuModuleUnload(g_rt_omni_state.mod);
-            memset(&g_rt_omni_state, 0, sizeof(g_rt_omni_state));
+        r = st->cu.cuModuleGetFunction(&os->fn[i], os->mod, k_rt_omni_names[i]);
+        if (r != CUDA_SUCCESS || !os->fn[i]) {
+            st->cu.cuModuleUnload(os->mod);
+            memset(os, 0, sizeof(*os));
             rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", k_rt_omni_names[i], (int)r);
             return false;
         }
     }
-    g_rt_omni_state.owner_ctx = st->cu.ctx;
+    os->owner_ctx = st->cu.ctx;
     return true;
 }
 
@@ -7567,7 +7578,8 @@ static int rt_omni_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigne
     for (int i = 0; i < nops; ++i) hs[i] = ops[i]->h;
     if (gx == 0 || gx > 0x7fffffffu || gy == 0 || gy > 65535u) return RT_OMNI_BAD("%s: empty or oversized grid", k_rt_omni_names[fn]);
     if (!rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    CUresult r = st->cu.cuLaunchKernel(g_rt_omni_state.fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtOmniState *os = (RtOmniState *)st->omni_state;
+    CUresult r = st->cu.cuLaunchKernel(os->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) return rt_omni_err(errcode, "ERR_CUDA", errbuf, errsz, "omni kernel %s launch failed: %d",
                                               k_rt_omni_names[fn], (int)r);
     st->cuda_launches++;
@@ -7928,7 +7940,7 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
             if (ok) {
                 uint32_t roff = p == 0 ? 0u : uI;
                 void *qp[] = {&raw, &sdt[p], &cbuf, &dsgu, &uI, &uD, &roff, &err};
-                ok = rt_st_launch(st, g_rt_omni_state.fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)uI * (uD / g128) * 32u, qp,
+                ok = rt_st_launch(st, ((RtOmniState *)st->omni_state)->fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)uI * (uD / g128) * 32u, qp,
                                   errcode, errbuf, errsz) > 0;
             }
         }
@@ -7942,7 +7954,7 @@ static int rt_omni_load_moe_layer_w4(RtState *st, char **a, char *errcode, char 
         if (ok) {
             uint32_t roff = 0u;
             void *qp[] = {&raw, &sdt[2], &cbuf, &dsdn, &uD, &uI, &roff, &err};
-            ok = rt_st_launch(st, g_rt_omni_state.fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)uD * (uI / g128) * 32u, qp,
+            ok = rt_st_launch(st, ((RtOmniState *)st->omni_state)->fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)uD * (uI / g128) * 32u, qp,
                               errcode, errbuf, errsz) > 0;
         }
         if (ok) {
@@ -8126,7 +8138,7 @@ static int rt_omni_load_w4(RtState *st, char **a, int nnames, char *errcode, cha
         int sdt = rt_st_float_code((RtDtype)rt_st_dtypes[t->dtype].rt);
         uint32_t rows = (uint32_t)t->shape[0];
         void *qp[] = {&raw, &sdt, &cbuf, &ps, &rows, &k32, &row_off, &err};
-        ok = rt_st_launch(st, g_rt_omni_state.fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)rows * (k32 / 128u) * 32u, qp,
+        ok = rt_st_launch(st, ((RtOmniState *)st->omni_state)->fn[RT_OMNI_FN_QUANT_MSE], (uint64_t)rows * (k32 / 128u) * 32u, qp,
                           errcode, errbuf, errsz) > 0;
         row_off += rows;
     }
