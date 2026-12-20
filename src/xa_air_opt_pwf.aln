@@ -326,9 +326,26 @@
         t
         (xa-air-pwf-any-probe-p blocks (fx+ b 1) nb)))))
 
-;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
-;; call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
-;; arena depth, GC state, or any object header/address).
+;; True when `ins` is a fresh primitive-vector allocation (`rt_b_{u8,i32,i64,f32,f64}_vec_make` or
+;; `rt_w1d_u8_vec_make_uninit`), which cannot alias, freeze, or invalidate existing proven-writable primitive vectors.
+(def- xa-air-pwf-pvec-make-p (ins) -> bool
+  (and (equal (xa-air-pwf-op ins) "call.rt")
+       (let ((rtn (xa-air-v-callee-name (xa-air-inst-args ins))) (na (xa-list-len (xa-air-inst-args ins))))
+         (and (stringp rtn)
+              (or (and (fx= na 2) (equal rtn "rt_w1d_u8_vec_make_uninit"))
+                  (and (fx= na 3)
+                       (xa-set-has rtn " rt_b_u8_vec_make rt_b_i32_vec_make rt_b_i64_vec_make rt_b_f32_vec_make rt_b_f64_vec_make ")))))))
+
+;; Filter proof map `st` keeping only pointer-free primitive-vector kinds (`u8`/`i32`/`i64`/`f32`/`f64`, dropping `strbuf`).
+(def- xa-air-pwf-keep-pvec-st (ks st acc)
+  (if (null ks) acc
+    (let* ((k (car ks)) (pf (get st k)) (knd (if (pairp pf) (car pf) nil)))
+      (xa-air-pwf-keep-pvec-st (cdr ks) st
+        (if (or (eq knd 'u8) (eq knd 'i32) (eq knd 'i64) (eq knd 'f32) (eq knd 'f64))
+          (put acc k pf) acc)))))
+
+;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, a fresh primitive-vec
+;; allocation, or a direct call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns`.
 (def- xa-air-pwf-safe-inst-ro-p (ins ro-fns)
   (let ((op (xa-air-pwf-op ins)))
     (cond
@@ -336,19 +353,130 @@
        (let ((args (xa-air-inst-args ins)))
          (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
               (has ro-fns (str (xa-air-v-op-arg1 (car args)))))))
+      ((xa-air-pwf-pvec-make-p ins) t)
       (t (xa-air-pwf-safe-inst-p ins)))))
 
+;; Pure zero-alloc read-only runtime callees safe inside `ro-fns` (matches `xa-air-pwf-ro-rt-ok-p`).
+(def- xa-air-pwf-ro-rt2-p (rtn) -> bool
+  (and (stringp rtn)
+       (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
+           (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
+           (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_u8_vec_eq16_mask rt_b_f64_to_f32_bits rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_non_ascii rt_b_str_eq rt_b_string_eq_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
+
+;; Collect SSA vars defined by `(h.const (data vec_...))` carrying `(kind vec)` (static `.rodata` subtag-104 boxed vecs).
+(def- xa-air-pwf-ro-cvec-iv (insts (i i64) (n i64) cv)
+  (if (fx>= i n) cv
+    (let* ((ins (xa-air-v-inst-at insts i)) (d (xa-air-pwf-dst ins)) (as (xa-air-inst-args ins)))
+      (xa-air-pwf-ro-cvec-iv insts (fx+ i 1) n
+        (if (and (stringp d) (equal (xa-air-pwf-op ins) "h.const") (pairp as) (null (cdr as))
+                 (eq (xa-air-v-op-tag (car as)) 'imm-data)
+                 (string-eq-at (str (xa-air-v-op-arg1 (car as))) 0 "vec_")
+                 (equal (xa-air-h2l-extract-fact-kind (xa-air-inst-facts ins)) "vec"))
+          (put cv d t) cv)))))
+
+;; Collect static `.rodata` boxed-vec SSA vars across all blocks of a function.
+(def- xa-air-pwf-ro-cvec-blks ((blocks vec) (b i64) (nb i64) cv)
+  (if (fx>= b nb) cv
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-pwf-ro-cvec-blks blocks (fx+ b 1) nb (xa-air-pwf-ro-cvec-iv iv 0 (xa-air-v-ninsts iv) cv)))))
+
+;; Scan block instructions for strict zero-store zero-alloc read-only purity (computing `.rodata` `vec_*` map `cv` lazily).
+(def- xa-air-pwf-ro2-scan-iv ((blocks vec) (nb i64) insts (i i64) (n i64) cv cs)
+  (if (fx>= i n) (list t cv cs)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (cond
+        ((xa-air-pwf-ro-op-p op) (xa-air-pwf-ro2-scan-iv blocks nb insts (fx+ i 1) n cv cs))
+        ((and (equal op "call.rt") (pairp args))
+         (let ((rtn (xa-air-v-callee-name args)))
+           (cond
+             ((xa-air-pwf-ro-rt2-p rtn) (xa-air-pwf-ro2-scan-iv blocks nb insts (fx+ i 1) n cv cs))
+             ((and (fx= (xa-list-len args) 3) (equal rtn "rt_b_vec_ref") (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+              (let ((cv1 (if (null cv) (xa-air-pwf-ro-cvec-blks blocks 0 nb (map)) cv)))
+                (if (has cv1 (xa-air-v-op-arg1 (nth 1 args)))
+                  (xa-air-pwf-ro2-scan-iv blocks nb insts (fx+ i 1) n cv1 cs)
+                  (list nil nil nil))))
+             (t (list nil nil nil)))))
+        ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (xa-air-pwf-ro2-scan-iv blocks nb insts (fx+ i 1) n cv (cons (str (xa-air-v-op-arg1 (car args))) cs)))
+        (t (list nil nil nil))))))
+
+;; Scan all blocks of a function for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+(def- xa-air-pwf-ro2-scan-blks ((blocks vec) (b i64) (nb i64) cv cs)
+  (if (fx>= b nb) (cons t cs)
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term)))) (targs (if (null term) nil (xa-air-term-args term))))
+      (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (cons nil nil)
+        (let ((ir (xa-air-pwf-ro2-scan-iv blocks nb (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk)) cv cs)))
+          (cond
+            ((not (nth 0 ir)) (cons nil nil))
+            ((or (equal top "jump") (equal top "br") (equal top "switch")
+                 (equal top "ret") (equal top "trap") (equal top "unreachable"))
+             (xa-air-pwf-ro2-scan-blks blocks (fx+ b 1) nb (nth 1 ir) (nth 2 ir)))
+            ((and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+             (xa-air-pwf-ro2-scan-blks blocks (fx+ b 1) nb (nth 1 ir) (cons (str (xa-air-v-op-arg1 (car targs))) (nth 2 ir))))
+            (t (cons nil nil))))))))
+
+;; Collect local read-only candidates into `(cand-set . ((name . callees) ...))` (excluding `"acr-preempt"`).
+(def- xa-air-pwf-ro2-cands (fns m lst)
+  (if (null fns) (cons m lst)
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0))
+           (ok0 (and (fx> nb 0) (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "acr-preempt"))))
+           (sr (if ok0 (xa-air-pwf-ro2-scan-blks blks 0 nb nil nil) (cons nil nil))))
+      (if (car sr)
+        (let ((nm (str (xa-air-fn-name fn))))
+          (xa-air-pwf-ro2-cands (cdr fns) (put m nm t) (cons (cons nm (cdr sr)) lst)))
+        (xa-air-pwf-ro2-cands (cdr fns) m lst)))))
+
+;; Record reverse call edges `callee -> nm` for `cs`; returns `(ok . rev1)`.
+(def- xa-air-pwf-ro2-rev (nm cs m rev)
+  (if (null cs) (cons t rev)
+    (let ((c (car cs)))
+      (cond
+        ((not (has m c)) (cons nil rev))
+        ((equal c nm) (xa-air-pwf-ro2-rev nm (cdr cs) m rev))
+        (t (let ((prev (get rev c)))
+             (xa-air-pwf-ro2-rev nm (cdr cs) m
+               (if (and (pairp prev) (equal (car prev) nm)) rev (put rev c (cons nm prev))))))))))
+
+;; Propagate read-only rejections across reverse call edges `rev` in `O(V + E)` time.
+(def- xa-air-pwf-ro2-prop (callers wl rev m)
+  (cond
+    ((pairp callers)
+     (let ((caller (car callers)))
+       (if (has m caller)
+         (xa-air-pwf-ro2-prop (cdr callers) (cons caller wl) rev (del m caller))
+         (xa-air-pwf-ro2-prop (cdr callers) wl rev m))))
+    ((pairp wl) (xa-air-pwf-ro2-prop (get rev (car wl)) (cdr wl) rev m))
+    (t m)))
+
+;; Seed rejection worklist `wl` with callers of non-candidate callees and propagate in `O(V + E)`.
+(def- xa-air-pwf-ro2-seed (lst m rev wl)
+  (if (null lst) (xa-air-pwf-ro2-prop nil wl rev m)
+    (let* ((e (car lst)) (nm (car e)))
+      (if (not (has m nm))
+        (xa-air-pwf-ro2-seed (cdr lst) m rev wl)
+        (let ((rr (xa-air-pwf-ro2-rev nm (cdr e) m rev)))
+          (if (car rr)
+            (xa-air-pwf-ro2-seed (cdr lst) m (cdr rr) wl)
+            (xa-air-pwf-ro2-seed (cdr lst) (del m nm) (cdr rr) (cons nm wl))))))))
+
 ;; Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
-(def xa-air-pwf-ro-fns (fns acc) (let ((_ acc)) (xa-air-pwf-ro-fns-gfp fns)))
+(def xa-air-pwf-ro-fns (fns acc)
+  (let* ((_ acc) (cr (xa-air-pwf-ro2-cands fns (map) nil)))
+    (if (fx= (map-len (car cr)) 0) (car cr) (xa-air-pwf-ro2-seed (cdr cr) (car cr) (map) nil))))
 
 ;; Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 ;; ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
 (def- xa-air-pwf-xfer (insts i n st ro-fns)
-  (cond
-    ((fx>= i n) st)
-    ((xa-air-pwf-safe-inst-ro-p (xa-air-v-inst-at insts i) ro-fns)
-     (xa-air-pwf-xfer insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst (xa-air-v-inst-at insts i))) ro-fns))
-    (t (map))))
+  (if (fx>= i n) st
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (cond
+        ((xa-air-pwf-pvec-make-p ins)
+         (xa-air-pwf-xfer insts (fx+ i 1) n
+           (xa-air-pwf-kill (xa-air-pwf-keep-pvec-st (map-keys st) st (map)) (xa-air-pwf-dst ins)) ro-fns))
+        ((xa-air-pwf-safe-inst-ro-p ins ro-fns)
+         (xa-air-pwf-xfer insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst ins)) ro-fns))
+        (t (map))))))
 
 ;; Proofs `st` without any proof of the SSA name `k` (a name being bound anew).
 (def xa-air-pwf-kill (st k) (if (and (not (null k)) (has st k)) (del st k) st))

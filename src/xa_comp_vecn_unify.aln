@@ -2085,3 +2085,43 @@
 ;; Public post-PWF pass: peels loop-invariant tag/subtag/length guard chains out of loop headers into the preheader.
 (def xa-air-opt-peel-inv-lh-guards-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-plg-rounds fn 4)))
+
+;;; ============================================================================
+;;; Sethi-Ullman Register-Pressure Guard for `xa-air-opt-l-sink-single-use-fn`
+;;; ============================================================================
+
+;; Count `'var` operands in `args` (capped at 2).
+(def- xa-air-sink-var-arity (args (acc i64)) -> i64
+  (cond
+    ((or (null args) (fx>= acc 2)) acc)
+    ((and (pairp (car args)) (eq (car (car args)) 'var))
+     (xa-air-sink-var-arity (cdr args) (fx+ acc 1)))
+    (t (xa-air-sink-var-arity (cdr args) acc))))
+
+;; True when `snm` is defined by a non-sunk instruction in `insts[k..tu)`.
+(def- xa-air-sink-def-in-win-p ((insts vec) (k i64) (tu i64) snm sunk-m) -> bool
+  (if (fx>= k tu) nil
+    (let ((ds (if (has sunk-m k) nil (xa-air-inst-dsts (vec-ref insts k)))))
+      (if (and (pairp ds) (null (cdr ds)) (equal (car (car ds)) snm))
+        t
+        (xa-air-sink-def-in-win-p insts (fx+ k 1) tu snm sunk-m)))))
+
+;; True when `targs` (operands of `insts[tu]`) has a non-sunk sibling `'var` != `dn` defined strictly in `(i, tu)`.
+(def- xa-air-sink-sib-in-range-p (targs dn (insts vec) (i i64) (tu i64) sunk-m) -> bool
+  (if (null targs) nil
+    (let ((o (car targs)))
+      (if (and (pairp o) (eq (car o) 'var) (pairp (cdr o)) (not (equal (nth 1 o) dn))
+               (xa-air-sink-def-in-win-p insts (fx+ i 1) tu (nth 1 o) sunk-m))
+        t
+        (xa-air-sink-sib-in-range-p (cdr targs) dn insts i tu sunk-m)))))
+
+;; Sethi-Ullman profitability filter for sinking `ins` at `i` (dest `dn`, lifetime extension count `ext`) to `tu`:
+;; prevents sinking multi-register (`>= 2` var) trees with `ext == 1` across > 64 insns or past an evaluated sibling of `tu`.
+(def xa-air-sink-su-ok-p ((insts vec) (i i64) (tu i64) dn args (ext i64) sunk-m) -> bool
+  (cond
+    ((fx> ext 1) nil)
+    ((fx= ext 0) t)
+    ((fx<= (xa-air-sink-var-arity args 0) 1) t)
+    ((fx> (fx- tu i) 64) nil)
+    (t (not (xa-air-sink-sib-in-range-p (xa-air-inst-args (vec-ref insts tu)) dn insts i tu sunk-m)))))
+
