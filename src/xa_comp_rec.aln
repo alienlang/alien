@@ -2444,7 +2444,7 @@
                         (f3b (if (eq f3 f2b) f3 (xa-air-opt-r1-sar3-fn f3)))
                         (f4 (xa-air-opt-r1-sink-br-fn (xa-air-kd-post-seed-fn (xa-air-opt-r2-post-dom-fn f3b))))
                         (f5 (xa-air-opt-r1-load2-win-fn f4))
-                        (f6a (xa-air-opt-kb-lo32-fn (if (eq f5 f4) f5 (xa-air-opt-r1-sink-br-fn f5))))
+                        (f6a (xa-air-opt-kb-sms-fn (xa-air-opt-kb-lo32-fn (if (eq f5 f4) f5 (xa-air-opt-r1-sink-br-fn f5)))))
                         (f6 (if (null (xa-air-v-get-attr (xa-air-fn-attrs f6a) "ipa-ub")) f6a (xa-air-opt-q17-bundle-fn f6a)))
                         (f7 (let ((fa (xa-air-fn-attrs f6)))
                               (if (or (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))

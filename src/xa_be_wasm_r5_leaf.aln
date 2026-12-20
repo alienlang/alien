@@ -1467,7 +1467,7 @@
                 (if (!= (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) 0)
                   (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
                     (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
-                      (call-void "rt_w1s_sbin_mark" (- obj 16))))))
+                      (call-void "rt_w1s_sbin_mark" (and obj -4096))))))
               (ret v)))
           (let ((hdr i64 (load i64 (i64->ptr obj) 0))) (if (!= (and hdr 1) 0) (ret (or (- hdr 1) tg)))
             (let ((totb i64 (shr hdr 8)))

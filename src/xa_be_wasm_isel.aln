@@ -1252,7 +1252,7 @@
 ;; Model the few portable runtime probes with defined single-instance behavior.
 (def xa-be-wasm-sys-const (nm)
   (cond
-    ((xa-set-has nm " futex sched_yield nanosleep madvise mprotect rt_sigaction rt_sigprocmask sigaltstack close fsync membarrier set_robust_list munlock mlock getuid geteuid getgid getegid ") 0)
+    ((xa-set-has nm " futex sched_yield sched_getaffinity nanosleep madvise mprotect rt_sigaction rt_sigprocmask sigaltstack close fsync membarrier set_robust_list munlock mlock getuid geteuid getgid getegid ") 0)
     ((xa-set-has nm " getpid gettid getppid ") 1)
     (t nil)))
 ;; Format a user-facing diagnostic for an unsupported syscall on wasm32.

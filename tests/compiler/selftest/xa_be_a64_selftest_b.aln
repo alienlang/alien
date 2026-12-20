@@ -1141,6 +1141,7 @@
                 (equal (xa-be-a64-sys-num "prctl") 167)
                 (equal (xa-be-a64-sys-num "accept4") 242)
                 (equal (xa-be-a64-sys-num "prlimit64") 261)
+                (equal (xa-be-a64-sys-num "sched_getaffinity") 123)
                 (equal (xa-be-a64-sys-num "seccomp") 277)
                 (equal (xa-be-a64-sys-num "statx") 291)
                 (equal (xa-be-a64-sys-num "close_range") 436)))

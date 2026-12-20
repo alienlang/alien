@@ -1,0 +1,93 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression: 64B-aligned >=12 MiB LOS slab capture across spawn under parent major-GC churn,
+;; real SHARED_BIN (subtag 144 via actor send/recv) m+48 bit-1/bit-2 payload isolation on sbin
+;; registration and drop, and post-BCE shift-mask-shift signed l.sar preservation on >=2^63 masks.
+
+;; Allocate an n-element f64-vec with tagged endpoints (0, n/2, n-1).
+(def- mk-f64-los ((n i64) (base f64)) -> f64-vec
+  (let* (((v0 !f64-vec) (f64-vec-make n base))
+         ((v1 !f64-vec) (f64-vec-set v0 0 (f64+ base 1.25)))
+         ((v2 !f64-vec) (f64-vec-set v1 (fxshr n 1) (f64+ base 2.5))))
+    (f64-vec-set v2 (fx- n 1) (f64+ base 3.75))))
+
+;; Verify tagged endpoints of an f64-vec match expected base offsets.
+(def- chk-f64-los ((v f64-vec) (n i64) (base f64)) -> bool
+  (and (f64= (f64-vec-ref v 0) (f64+ base 1.25))
+       (f64= (f64-vec-ref v (fxshr n 1)) (f64+ base 2.5))
+       (f64= (f64-vec-ref v (fx- n 1)) (f64+ base 3.75))))
+
+;; Parent churn loop allocating k transient 12.8 MiB f64-vecs to trigger major GCs and slab-pool reuse.
+(def- churn-los ((k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc
+    (let* ((v (mk-f64-los 1600000 (f64 k)))
+           (s (f64+ acc (f64-vec-ref v 1599999))))
+      (churn-los (fx- k 1) s))))
+
+;; Build a 256 KiB string filled with byte 0x06 (bit 1 and bit 2 both set at m+48 in a SHARED_BIN).
+(def- mk-bit6-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (mk-bit6-str (string-append s s) (fx- k 1))))
+
+;; Verify bytes [i..lim) (covering slab offset m+48) are untouched 0x06 bytes.
+(def- chk-bit6-str ((s str) (i i64) (lim i64)) -> bool
+  (cond
+    ((fx>= i lim) t)
+    ((fx= (byte s i) 6) (chk-bit6-str s (fx+ i 1) lim))
+    (t nil)))
+
+;; Send a fresh 256 KiB 0x06-filled string to parent so parent receives a real subtag-144 SHARED_BIN.
+(def- sbin-sender ((parent any)) -> any !actors
+  (let* ((b6 (bytes-from-tvec (u8-vec-make 16 6) 0 16))
+         (s256 (mk-bit6-str b6 14)))
+    (send parent s256)))
+
+;; Child actor verifying captured 12.8 MiB LOS, 16 MiB LOS, and real SHARED_BIN after parent GC churn.
+(def- child-verify ((parent any) (v12 f64-vec) (v16 f64-vec) (sbin str)) -> any !actors
+  (let* ((_go (recv))
+         (ok12 (chk-f64-los v12 1600000 10.0))
+         (ok16 (chk-f64-los v16 2000000 20.0))
+         (oks (and (fx= (len sbin) 262144) (chk-bit6-str sbin 0 64))))
+    (send parent (list ok12 ok16 oks))))
+
+;; Receive and drop k real 256 KiB 0x06-filled SHARED_BINs across major-GC churn (must never enter rt_slab_pool).
+(def- drop-sbin-loop ((k i64)) -> bool !actors
+  (if (fx<= k 0) t
+    (let* ((me (self))
+           (_p (spawn (lambda () (sbin-sender me)) nil))
+           (sb (recv))
+           (ok (and (fx= (len sb) 262144) (chk-bit6-str sb 0 64))))
+      (if ok (drop-sbin-loop (fx- k 1)) nil))))
+
+;; Exercise post-BCE shift-mask-shift with >= 2^63 sign-bit masks (must preserve signed l.sar sign extension).
+(def- sms-sign-check ((x int)) -> (values int int)
+  (let* ((m 9223372036854775808)
+         (a (u64-sar (u64-and (u64-shl x 62) m) 62))
+         (b (u64-sar (u64-and (u64-shl x 4) m) 4)))
+    (values a b)))
+
+;; Run all Wave-4A Round-3 regression checks and return deterministic summary list.
+(def main () !actors
+  (let* ((me (self))
+         (v12 (mk-f64-los 1600000 10.0))
+         (v16 (mk-f64-los 2000000 20.0))
+         (_sp (spawn (lambda () (sbin-sender me)) nil))
+         (sbin (recv))
+         (child (spawn (lambda () (child-verify me v12 v16 sbin)) nil))
+         (ok-drop (drop-sbin-loop 4))
+         (churn-sum (churn-los 6 0.0))
+         (_sig (send child 'go))
+         (res (recv)))
+    (bind (a0 b0) (sms-sign-check (u64 2))
+      (bind (a1 b1) (sms-sign-check (u64 576460752303423488))
+        (bind (a2 b2) (sms-sign-check (u64 0))
+          (list (nth 0 res)
+                (nth 1 res)
+                (nth 2 res)
+                (chk-bit6-str sbin 0 64)
+                ok-drop
+                (f64= churn-sum 43.5)
+                (u64= a0 (u64- (u64 0) (u64 2)))
+                (u64= b0 (u64 0))
+                (u64= a1 (u64 0))
+                (u64= b1 (u64-shl (u64 31) 59))
+                (u64= a2 (u64 0))
+                (u64= b2 (u64 0))))))))
