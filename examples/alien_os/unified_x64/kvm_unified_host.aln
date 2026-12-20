@@ -1,0 +1,231 @@
+;;; Pure-Alien POSIX host I/O, locking, getrandom, and event-loop polling helpers for kvm_unified.
+;;; Runs strictly on the host main thread; all Linux x86-64 UAPI constants and struct offsets are
+;;; compile-time _Static_assert verified in kvm_unified.c.
+
+(module kvm_unified_host
+  (export
+    ReadRes make-ReadRes ReadRes-rc ReadRes-err ReadRes-ptr ReadRes-len
+    LockRes make-LockRes LockRes-ok LockRes-lock-fd LockRes-dir-fd
+    DiskRes make-DiskRes DiskRes-ok DiskRes-fd DiskRes-sectors
+    get-errno errno-str read-cstr
+    read-reg-file free-buf open-dir-lock open-disk host-getrandom
+    host-atomic-write host-close host-recv host-send host-eventfd host-socketpair
+    wait-or-stop)
+
+  (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+  (extern-c c-eventfd "eventfd" ((initval u32) (flags i32)) -> i32)
+  (extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+  (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-getrandom "getrandom" ((buf c-ptr) (n u64) (flags u32)) -> i64)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-atomic-write "ku_atomic_write_file"
+    ((tmp c-str) (dst c-str) (dir-fd i32) (buf c-ptr) (n u64) (inj i32)) -> i32)
+  (extern-c c-check-stop "ku_check_stop" ((timed-out i32)) -> i32)
+
+  ;; Result of reading a regular file into a malloc buffer (rc: 0=ok, -1=open, -2=stat/size, -3=read/oom).
+  (struct ReadRes (rc i64) (err i64) (ptr int) (len i64))
+
+  ;; Result of opening and locking a lockfile and its parent directory fd.
+  (struct LockRes (ok bool) (lock-fd i64) (dir-fd i64))
+
+  ;; Result of opening and validating a regular block disk image.
+  (struct DiskRes (ok bool) (fd i64) (sectors i64))
+
+  ;; Narrow a bounded exact int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read current thread errno via glibc __errno_location().
+  (def get-errno () -> i64 !ffi
+    (let ((p (c-errno-loc)))
+      (if (= p 0) 0 (ffi-read-i32 p 0))))
+
+  ;; Measure NUL-terminated C string length at ptr+off bounded by lim.
+  (def- cstr-len ((ptr int) (off i64) (i i64) (lim i64)) -> i64 !ffi
+    (if (or (fx>= i lim) (fx= (ffi-read-u8 ptr (fx+ off i)) 0))
+      i
+      (cstr-len ptr off (fx+ i 1) lim)))
+
+  ;; Read a NUL-terminated C string at ptr+off bounded by lim bytes.
+  (def read-cstr ((ptr int) (off i64) (lim i64)) -> str !ffi
+    (if (= ptr 0) "" (ffi-read-str (+ ptr off) (cstr-len ptr off 0 lim))))
+
+  ;; Format errno e via glibc strerror(e).
+  (def errno-str ((e i64)) -> str !ffi
+    (read-cstr (c-strerror e) 0 128))
+
+  ;; Release a C heap buffer obtained from malloc / read-reg-file.
+  (def free-buf ((p int)) -> i64 !ffi
+    (if (not (= p 0)) (progn (c-free p) 0) 0))
+
+  ;; Close a POSIX file descriptor if non-negative.
+  (def host-close ((fd i64)) -> i64 !ffi
+    (if (fx>= fd 0) (progn (c-close fd) 0) 0))
+
+  ;; Read exactly want bytes from fd into buf starting at done (retrying EINTR=4).
+  (def- read-all-loop ((fd i64) (buf int) (done i64) (want i64)) -> i64 !ffi
+    (if (fx>= done want)
+      done
+      (let ((n (c-read fd (+ buf done) (fx- want done))))
+        (cond
+          ((> n 0) (read-all-loop fd buf (fx+ done (as-fx n)) want))
+          ((and (< n 0) (fx= (get-errno) 4)) (read-all-loop fd buf done want))
+          (t done)))))
+
+  ;; Open, fstat-verify as a regular file within [min-sz, max-sz], and read whole contents into a NUL-terminated malloc buffer.
+  (def read-reg-file ((path str) (min-sz i64) (max-sz i64) (extra-flags i64)) -> ReadRes !ffi
+    ;; O_RDONLY(0) | O_CLOEXEC(524288) | O_NONBLOCK(2048) | O_NOCTTY(256) = 526592 (fxor is bitwise inclusive OR)
+    (let ((fd (c-open path (fxor 526592 extra-flags) 0)))
+      (if (fx< fd 0)
+        (make-ReadRes -1 (get-errno) 0 0)
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close fd) (make-ReadRes -3 12 0 0))
+            (let* ((sr (c-fstat fd st))
+                   (mode (if (fx= sr 0) (ffi-read-u32 st 24) 0))
+                   (sz (if (fx= sr 0) (ffi-read-i64 st 48) -1)))
+              (ffi-free-buf st 144)
+              (if (or (not (fx= sr 0)) (not (fx= (fxand mode 61440) 32768))
+                      (< sz 0) (< sz min-sz) (> sz max-sz))
+                (progn (c-close fd) (make-ReadRes -2 22 0 0))
+                (let* ((want (as-fx sz))
+                       (buf (c-malloc (fx+ want 1))))
+                  (if (= buf 0)
+                    (progn (c-close fd) (make-ReadRes -3 12 0 0))
+                    (let ((done (read-all-loop fd buf 0 want)))
+                      (c-close fd)
+                      (if (not (fx= done want))
+                        (progn (c-free buf) (make-ReadRes -3 5 0 0))
+                        (progn
+                          (ffi-write-u8 buf want 0)
+                          (make-ReadRes 0 0 buf want)))))))))))))
+
+  ;; Acquire an exclusive non-blocking flock on a regular lockfile and open its parent directory fd.
+  (def open-dir-lock ((lock-path str) (dir-path str)) -> LockRes !ffi
+    ;; O_RDWR(2)|O_CREAT(64)|O_NOFOLLOW(131072)|O_CLOEXEC(524288)|O_NOCTTY(256) = 655682; mode 0600 = 384
+    (let ((lfd (c-open lock-path 655682 384)))
+      (if (fx< lfd 0)
+        (make-LockRes nil -1 -1)
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close lfd) (make-LockRes nil -1 -1))
+            (let* ((sr (c-fstat lfd st))
+                   (mode (if (fx= sr 0) (ffi-read-u32 st 24) 0)))
+              (ffi-free-buf st 144)
+              ;; S_IFMT=61440 S_IFREG=32768 LOCK_EX|LOCK_NB=6
+              (if (or (not (fx= sr 0)) (not (fx= (fxand mode 61440) 32768)) (not (fx= (c-flock lfd 6) 0)))
+                (progn (c-close lfd) (make-LockRes nil -1 -1))
+                ;; O_RDONLY(0)|O_DIRECTORY(65536)|O_CLOEXEC(524288) = 589824
+                (let ((dfd (c-open dir-path 589824 0)))
+                  (if (fx< dfd 0)
+                    (progn (c-close lfd) (make-LockRes nil -1 -1))
+                    (make-LockRes t lfd dfd))))))))))
+
+  ;; Open and validate a regular VirtIO-Blk backing disk image (>= 512 bytes).
+  (def open-disk ((path str)) -> DiskRes !ffi
+    (if (fx= (len path) 0)
+      (make-DiskRes t -1 0)
+      ;; O_RDWR(2)|O_CLOEXEC(524288)|O_NONBLOCK(2048)|O_NOCTTY(256) = 526594
+      (let ((fd (c-open path 526594 0)))
+        (if (fx< fd 0)
+          (make-DiskRes nil -1 0)
+          (let ((st (ffi-alloc-buf 144)))
+            (if (= st 0)
+              (progn (c-close fd) (make-DiskRes nil -1 0))
+              (let* ((sr (c-fstat fd st))
+                     (mode (if (fx= sr 0) (ffi-read-u32 st 24) 0))
+                     (sz (if (fx= sr 0) (ffi-read-i64 st 48) -1)))
+                (ffi-free-buf st 144)
+                (if (or (not (fx= sr 0)) (not (fx= (fxand mode 61440) 32768)) (< sz 512))
+                  (progn (c-close fd) (make-DiskRes nil -1 0))
+                  (make-DiskRes t fd (as-fx (/ sz 512)))))))))))
+
+  ;; Fill n bytes at buf+off from Linux getrandom(2), retrying EINTR.
+  (def- getrandom-loop ((buf int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n)
+      0
+      (let ((r (c-getrandom (+ buf off) (fx- n off) 0)))
+        (cond
+          ((> r 0) (getrandom-loop buf (fx+ off (as-fx r)) n))
+          ((and (< r 0) (fx= (get-errno) 4)) (getrandom-loop buf off n))
+          (t -1)))))
+
+  ;; Fill n bytes at buf from Linux getrandom(2); returns 0 on success or -1 on error.
+  (def host-getrandom ((buf int) (n i64)) -> i64 !ffi
+    (getrandom-loop buf 0 n))
+
+  ;; Atomically write buf[0..n) to dst-path via tmp-path with optional fsync + dir-fd fsync.
+  (def host-atomic-write ((tmp str) (dst str) (dir-fd i64) (buf int) (n i64) (inj i64)) -> i64 !ffi
+    (c-atomic-write tmp dst dir-fd buf n inj))
+
+  ;; Non-blocking datagram receive on host VirtIO-Net socketpair fd (MSG_DONTWAIT=64).
+  (def host-recv ((fd i64) (buf int) (cap i64)) -> i64 !ffi
+    (if (fx< fd 0) -1 (as-fx (c-recv fd buf cap 64))))
+
+  ;; Non-blocking datagram send on host VirtIO-Net socketpair fd (MSG_DONTWAIT=64); 0 on full send.
+  (def host-send ((fd i64) (buf int) (n i64)) -> i64 !ffi
+    (if (and (fx>= fd 0) (= (c-send fd buf n 64) n)) 0 -1))
+
+  ;; Create a non-blocking CLOEXEC eventfd (EFD_NONBLOCK|EFD_CLOEXEC = 526336).
+  (def host-eventfd () -> i64 !ffi
+    (c-eventfd 0 526336))
+
+  ;; Create an AF_UNIX(1) SOCK_DGRAM|SOCK_CLOEXEC(524290) socketpair into 8-byte buffer sv-buf.
+  (def host-socketpair ((sv-buf int)) -> i64 !ffi
+    (c-socketpair 1 524290 0 sv-buf))
+
+  ;; Briefly spin up to 250 us waiting for stop_ready or a queued vTPM CRB request.
+  (def- spin-wait ((dl int)) -> bool (!io !ffi)
+    (cond
+      ((not (fx= (c-check-stop 0) 0)) t)
+      ((>= (sys-time-ns) dl) nil)
+      (t (spin-wait dl))))
+
+  ;; Pack one struct pollfd (8 B: fd@0, events=POLLIN(1)@4, revents=0@6) at pfds + idx*8.
+  (def- add-pollfd ((pfds int) (idx i64) (fd i64)) -> i64 !ffi
+    (if (fx< fd 0)
+      idx
+      (let ((o (fx* idx 8)))
+        (ffi-write-i32 pfds o fd)
+        (ffi-write-i32 pfds (fx+ o 4) 1)
+        (fx+ idx 1))))
+
+  ;; Drain readable eventfds in pfds[0..nf) after poll() returns > 0.
+  (def- drain-evts ((pfds int) (k i64) (nf i64) (stop-fd i64) (vtpm-fd i64) (tmp8 int)) -> i64 !ffi
+    (if (fx>= k nf)
+      0
+      (let* ((o (fx* k 8))
+             (fd (ffi-read-i32 pfds o))
+             (rev (ffi-read-u16 pfds (fx+ o 6))))
+        (if (and (not (fx= (fxand rev 1) 0)) (or (fx= fd stop-fd) (fx= fd vtpm-fd)))
+          (progn (c-read fd tmp8 8) 0)
+          0)
+        (drain-evts pfds (fx+ k 1) nf stop-fd vtpm-fd tmp8))))
+
+  ;; Check broken devices, timeout, and stop_ready; otherwise spin/poll eventfds and net socket.
+  (def wait-or-stop ((start-ns int) (timeout-s i64) (spin bool) (stop-fd i64) (net-fd i64) (vtpm-fd i64)) -> bool (!io !ffi)
+    (let* ((timed-out (if (> (- (sys-time-ns) start-ns) (* timeout-s 1000000000)) 1 0))
+           (st (c-check-stop timed-out)))
+      (cond
+        ((not (fx= (fxand st 1) 0)) t)
+        ((and spin (spin-wait (+ (sys-time-ns) 250000))) nil)
+        (t
+         (let ((pfds (ffi-alloc-buf 32)))
+           (if (= pfds 0)
+             nil
+             (let* ((n1 (add-pollfd pfds 0 stop-fd))
+                    (n2 (add-pollfd pfds n1 net-fd))
+                    (nf (add-pollfd pfds n2 vtpm-fd)))
+               (if (and (fx> nf 0) (fx> (c-poll pfds nf 2) 0))
+                 (drain-evts pfds 0 nf stop-fd vtpm-fd (+ pfds 24))
+                 nil)
+               (ffi-free-buf pfds 32)
+               nil))))))))

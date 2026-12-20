@@ -21,17 +21,18 @@ static i64 spawn_bench(u64 mode, u32 caps, u32 aff) {
     if (d < 0) panic("cannot spawn the in-memory bench image");
     return d;
 }
-static void report_cpus(const char *tag) {
-    static const char *const kn[8] = {"ticks",    "switches",    "idle",        "tick_cyc",
-                                      "syscalls", "sysret_fast", "sysret_slow", "faults"};
+static void emit_buf(const u8 *b, i64 n) {
+    if (n > 0) uart_write((const char *)b, (size_t)n);
+}
+static void emit_msg(i64 mid) {
+    u8 buf[256];
+    emit_buf(buf, kc2_fmt_shell_msg(buf, sizeof buf, mid));
+}
+static void report_cpus(unsigned tag) {
+    u8 buf[256];
     for (unsigned c = 0; c < ncpu; ++c) {
-        u64 r[8] = {c, 0, 0, 0, 0, 0, 0, 0};
-        i64 faults = kcore_leaf_cpu_report_row(st, ST_LEN, (const u8 *)percpu, sizeof percpu, (u8 *)r, sizeof r);
-        u64 vals[8] = {r[0], r[1], r[2], r[4] ? r[3] / r[4] : 0, r[5], r[6], r[7], (u64)faults};
-        print(tag);
-        kv("cpu", c);
-        for (unsigned k = 0; k < 8; ++k) kv(kn[k], vals[k]);
-        print("\n");
+        p64(buf, 0, c | ((u64)tag << 8));
+        emit_buf(buf, kc2_fmt_cpu_row(st, ST_LEN, (const u8 *)percpu, sizeof percpu, buf, sizeof buf));
     }
 }
 static void reset_all(void) {
@@ -42,58 +43,32 @@ static void reset_all(void) {
 /* Preemptive round robin: domain 0 spins forever on vCPU 0; odd counters share vCPU 0, even ones float. */
 static void cmd_sched(const u64 a[8]) {
     if (!kcore_leaf_shell_check_args(4, (const u8 *)a, 64)) {
-        print("error: usage: sched <ms 1..60000> <counters 0..15> <quantum_us 50..100000>\n");
+        emit_msg(0);
         return;
     }
-    u64 ms = a[0], ncount = a[1], quantum_us = a[2];
+    u64 ms = a[0], ncount = a[1], quantum_us = a[2], us, cnts[ST_ND];
     u32 all = (1u << ncpu) - 1;
     reset_all();
     spawn_bench(BENCH_SPIN, 0, 1);
     for (unsigned i = 1; i <= ncount; ++i) spawn_bench(BENCH_COUNT, 0, (i & 1) ? 1u : all);
-    u64 us, cnts[ST_ND], sum[7] = {ncpu, ncount, 0, 0, 0, 0, 0};
     run_domains(ms, quantum_us, &us);
-    print("sched cpus=");
-    num(ncpu);
-    static const char *const sk0[4] = {"doms", "ms", "quantum_us", "lapic_khz"};
-    u64 sv0[4] = {ncount + 1, ms, quantum_us, lapic_khz};
-    for (unsigned k = 0; k < 4; ++k) kv(sk0[k], sv0[k]);
-    print("\n");
+    u8 buf[384];
+    u64 m0[6] = {0, ncpu, ncount, ms, quantum_us, lapic_khz};
+    memcpy(buf, m0, sizeof m0);
+    emit_buf(buf, kc2_fmt_sched(st, ST_LEN, (const u8 *)cnts, sizeof cnts, buf, sizeof buf));
     for (unsigned d = 0; d <= ncount; ++d) {
-        const u8 *e = st + ST_DOM(d);
         cnts[d] = d ? *ctrl(d, 0) : 0;
-        print("dom=");
-        num(d);
-        print(d ? " kind=count" : " kind=spin");
-        static const char *const dk[4] = {"aff", "runs", "preempts", "migr"};
-        u64 dv[4] = {g32(e, D_AFF), g64(e, D_RUNS), g64(e, D_PREEMPT), g64(e, D_MIGR)};
-        for (unsigned k = 0; k < 4; ++k) kv(dk[k], dv[k]);
-        if (d) kv("count", cnts[d]);
-        print("\n");
+        u64 m1[6] = {1, d, cnts[d], 0, 0, 0};
+        memcpy(buf, m1, sizeof m1);
+        emit_buf(buf, kc2_fmt_sched(st, ST_LEN, (const u8 *)cnts, sizeof cnts, buf, sizeof buf));
     }
-    report_cpus("sched-cpu");
-    i64 ok = kcore_leaf_sched_summarize(st, ST_LEN, (const u8 *)cnts, sizeof cnts, (u8 *)sum, sizeof sum);
-    static const char *const sk1[8] = {"spin_preempts", "min_count", "total_count", "elapsed_us",
-                                       "work_per_ms",   "ticks",     "switches",    "migrations"};
-    u64 sv1[8] = {sum[5], sum[1], sum[0], us, us ? sum[0] * 1000 / us : 0, sum[2], sum[3], sum[4]};
-    print("sched result=");
-    print(ok ? "ok" : "starved");
-    for (unsigned k = 0; k < 8; ++k) kv(sk1[k], sv1[k]);
-    print("\n");
+    report_cpus(0);
+    u64 m2[6] = {2, ncpu, ncount, us, 0, 0};
+    memcpy(buf, m2, sizeof m2);
+    emit_buf(buf, kc2_fmt_sched(st, ST_LEN, (const u8 *)cnts, sizeof cnts, buf, sizeof buf));
     reset_all();
 }
 
-static void print_stats(const char *name, u64 *a, unsigned n) {
-    u64 s[3];
-    (void)kcore_leaf_stats_u64((u8 *)a, (i64)(n * sizeof(u64)), (i64)n, (u8 *)s, sizeof s);
-    static const char *const suf[4] = {"_cyc_med=", "_ns_med=", "_cyc_min=", "_cyc_mean="};
-    u64 v[4] = {s[1], s[1] * 1000000 / tsc_khz, s[0], s[2] / n};
-    for (unsigned i = 0; i < 4; ++i) {
-        print(" ");
-        print(name);
-        print(suf[i]);
-        num(v[i]);
-    }
-}
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
     for (;;) {
@@ -110,6 +85,7 @@ static int wait_count(unsigned d, u64 at_least, u64 ms) {
 }
 /* Re-mints every probe's capability to the shared frame, maps it read-only again and restarts the probes. */
 static void shoot_arm(unsigned nprobe) {
+    u64 hw = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
     spin_lock(&sched_lock);
     for (unsigned d = 0; d < nprobe; ++d) {
         u8 *caps = caps_all + d * CAPS_DOM;
@@ -117,11 +93,8 @@ static void shoot_arm(unsigned nprobe) {
             cap_check(caps, CAPS_DOM, objs, OBJS_LEN, CAP_SHARED, AOS_R_USE) != 1)
             panic("shared-frame capability");
         if (!dom_map_shared(d, shared_frame)) panic("map shared frame");
-        *ctrl(d, 0) = 0;
-        *ctrl(d, 1) = 0;
-        doms[d].end = END_NONE;
-        dom_ctx_reset(d);
-        p32(st, ST_DOM(d) + D_STATE, DS_RUNNABLE);
+        *ctrl(d, 0) = *ctrl(d, 1) = 0;
+        (void)kc2_shell_shoot_arm((u8 *)doms, sizeof doms, st, ST_LEN, (i64)d, (i64)hw);
     }
     spin_unlock(&sched_lock);
     for (unsigned d = 0; d < nprobe; ++d) kick_cpu(d + 1);
@@ -163,11 +136,11 @@ static u64 shoot_once(unsigned nprobe, u64 *full, u64 *ipi) {
 static void cmd_shoot(const u64 a[8]) {
     static u64 full[512], ipi[512];
     if (ncpu < 2) {
-        print("shoot result=skip reason=needs-2-cpus\n");
+        emit_msg(1);
         return;
     }
     if (!kcore_leaf_shell_check_args(5, (const u8 *)a, 64)) {
-        print("error: usage: shoot <iters 1..512>\n");
+        emit_msg(2);
         return;
     }
     u64 iters = a[0];
@@ -192,65 +165,49 @@ static void cmd_shoot(const u64 a[8]) {
         if (i + 1 < iters) shoot_arm(nprobe);
     }
     if (!sched_stop_aps(apmask)) panic("an AP did not stop its scheduler");
+    i64 acks = kc2_shoot_verify_final(st, ST_LEN, (const u8 *)percpu, sizeof percpu, (i64)ncpu, (i64)nprobe);
+    if (acks < 0) panic("probe re-armed after the final shootdown");
     for (unsigned d = 0; d < nprobe; ++d)
-        if (g32(st, ST_DOM(d) + D_STATE) != DS_FAULTED || g64(dom_pt(d), ((U_SHARED >> 12) & 511) * 8) != 0 ||
+        if (g64(dom_pt(d), ((U_SHARED >> 12) & 511) * 8) != 0 ||
             cap_check(caps_all + d * CAPS_DOM, CAPS_DOM, objs, OBJS_LEN, CAP_SHARED, AOS_R_USE) != 0)
             panic("probe re-armed after the final shootdown");
-    u64 acks = 0;
-    for (unsigned c = 1; c < ncpu; ++c) acks += percpu[c].shoot_ipis;
-    static const char *const shk[7] = {"cpus", "targets", "iters", "faults", "ipis", "stale_max", "final_revoked"};
-    u64 shv[7] = {ncpu, nprobe, iters, faults, acks, stale, 1};
-    print("shoot result=ok");
-    for (unsigned k = 0; k < 7; ++k) kv(shk[k], shv[k]);
-    print_stats("full", full, (unsigned)iters);
-    print_stats("ipi", ipi, (unsigned)iters);
-    print("\n");
+    u8 buf[512];
+    u64 shv[7] = {ncpu, nprobe, iters, faults, (u64)acks, stale, tsc_khz};
+    memcpy(buf, shv, sizeof shv);
+    emit_buf(buf, kc2_fmt_shoot((u8 *)full, (i64)(iters * sizeof(u64)), (u8 *)ipi, (i64)(iters * sizeof(u64)), buf, sizeof buf));
     reset_all();
 }
 
 /* ---- Generic domains: spawn-elf / spawn-mem queue a domain, run executes everything queued ---- */
 static void spawn_print(i64 d) {
-    if (d >= 0) {
-        print("spawn ok dom=");
-        num((u64)d);
-        kv("pages", doms[d].pages);
-        print(" entry=");
-        hex(doms[d].entry);
-        print("\n");
-    } else {
-        print("spawn rejected err=");
-        snum(d);
-        print(" reason=");
-        print(spawn_reason(d));
-        print("\n");
-    }
+    u8 buf[256];
+    emit_buf(buf, kc2_fmt_spawn((const u8 *)doms, sizeof doms, d, buf, sizeof buf));
 }
 static void cmd_spawn(const u64 a[8], int disk) {
     if (!kcore_leaf_shell_check_args(disk ? 6 : 7, (const u8 *)a, 64)) {
-        print("error: usage: spawn-elf <sector> <len> <caps> <aff> <a0> <a1> <a2> [peer] | spawn-mem <img> ...\n");
+        emit_msg(3);
         return;
     }
     u64 av[3] = {a[4], a[5], a[6]};
     int pr = a[7] < ST_ND ? (int)a[7] : -1;
     if (disk) spawn_print(stage_spawn(a[0], a[1], -1, (u32)a[2], (u32)a[3], av, pr));
-    else if (a[0] != 0) print("error: in-memory image index out of range\n");
+    else if (a[0] != 0) emit_msg(4);
     else spawn_print(dom_spawn(img_bench, (u64)(img_bench_end - img_bench), -1, (u32)a[2], (u32)a[3], av, pr));
 }
 static void cmd_run(const u64 a[8]) {
     if (!kcore_leaf_shell_check_args(8, (const u8 *)a, 64)) {
-        print("error: usage: run <ms 1..120000> [quantum_us 50..100000]\n");
+        emit_msg(5);
         return;
     }
     u64 us, n = 0;
     int to = run_domains(a[0], a[1], &us);
     for (unsigned d = 0; d < ST_ND; ++d) n += doms[d].used != 0;
-    print(to ? "run result=timeout" : "run result=ok");
-    kv("doms", n);
-    kv("elapsed_us", us);
-    print("\n");
+    u8 buf[384];
+    u64 meta[7] = {4, (u64)to, n, us, 0, 0, 0};
+    emit_buf(buf, kc2_fmt_kern_msg((const u8 *)percpu, sizeof percpu, (const u8 *)meta, sizeof meta, buf, sizeof buf));
     for (unsigned d = 0; d < ST_ND; ++d)
         if (doms[d].used) dom_report(d);
-    report_cpus("run-cpu");
+    report_cpus(1);
     reset_all();
 }
 
@@ -260,30 +217,16 @@ static void cmd_run(const u64 a[8]) {
  * else SGDT must store the GDTR limit into ctrl[2] and reach #UD (umip_gp=0 umip_vec=0). */
 static void cmd_witness(void) {
     static const u64 modes[4] = {10, 11, 12, 13};
-    u64 cr4;
+    u64 cr4, us = 0;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
-    u64 umip_cpuid = umip_cpuid_bit();
-    int umip = (int)((cr4 >> 11) & 1);
     reset_all();
     for (unsigned d = 0; d < 4; ++d)
         if (spawn_bench(modes[d], 0, 1u) != (i64)d) panic("witness domain index");
-    u64 us = 0;
     int to = run_domains(2000, 1000, &us);
-    u64 dirty = percpu[0].dirty_faults, leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
-    u64 meta[8] = {cr4, umip_cpuid, (u64)(*ctrl(3, 2) & 0xffffu), dirty, leaks, cr4_prot_bits, (u64)to, U_SHARED};
-    i64 wr = kcore_leaf_witness_check(st, ST_LEN, (const u8 *)meta, sizeof meta);
-    static const char *const wk[9] = {"cpus", "dirty_traps", "flag_leaks", "smep",    "smap",
-                                      "umip_cpuid", "umip",   "umip_gp",   "umip_vec"};
-    u64 wv[9] = {ncpu, dirty, leaks, (cr4 >> 20) & 1, (cr4 >> 21) & 1, umip_cpuid,
-                 (u64)umip, (u64)((wr >> 1) & 1), (u64)(wr >> 8)};
-    print((wr & 1) ? "witness ok" : "witness fail");
-    for (unsigned k = 0; k < 9; ++k) kv(wk[k], wv[k]);
-    print(" vecs=");
-    for (unsigned d = 0; d < 4; ++d) {
-        if (d) print(",");
-        num(g32(st, ST_DOM(d) + D_FVEC));
-    }
-    print("\n");
+    u64 meta[9] = {cr4, umip_cpuid_bit(), (u64)(*ctrl(3, 2) & 0xffffu), percpu[0].dirty_faults,
+                   __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED), cr4_prot_bits, (u64)to, U_SHARED, ncpu};
+    u8 buf[384];
+    emit_buf(buf, kc2_fmt_witness(st, ST_LEN, (const u8 *)meta, sizeof meta, buf, sizeof buf));
     reset_all();
 }
 
@@ -308,8 +251,8 @@ static void dispatch(char *line) {
     case 12:
         print("halt\n");
         poweroff(0);
-    case 13: print("help smp prot witness sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n"); break;
-    default: print("error: unknown command\n"); break;
+    case 13: emit_msg(6); break;
+    default: emit_msg(7); break;
     }
 }
 _Noreturn void shell_loop(void) {
@@ -317,6 +260,6 @@ _Noreturn void shell_loop(void) {
     for (;;) {
         print("os> ");
         if (uart_readline(line, sizeof line)) dispatch(line);
-        else print("error: line too long\n");
+        else emit_msg(8);
     }
 }

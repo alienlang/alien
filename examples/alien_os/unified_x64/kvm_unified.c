@@ -1,8 +1,8 @@
-/* kvm_unified: thin C-ABI KVM/VirtIO/CRB runtime shims for the AlienOS unified kernel VMM.
- * CLI parsing, option marshalling, path derivation, ELF64/PVH validation, CAPSTONE-VTPM-V1
- * execution, host VirtIO-Net wire handling, exit telemetry, and event-loop orchestration live
- * in Pure Alien (kvm_unified_*.aln); VirtIO-MMIO, CRB MMIO, GPU 2D, Blk/Net/Input/FloorPort/
- * PVH/COM1/KVM state logic lives in MIR-verified Typed Alien-S leaves (kvm_unified_vmm_leaves.aln). */
+/* kvm_unified: thin C-ABI KVM/VirtIO/CRB pthread & MMIO boundary shims for the AlienOS unified kernel VMM.
+ * CLI parsing, POSIX file/lock/disk/floor/vTPM host I/O, ELF64/PVH validation, KVM VM/RAM/CPUID/BSP setup,
+ * 26-cmd CAPSTONE-VTPM-V1, VirtIO-Net host wire peer, exit telemetry, and event-loop polling live in Pure
+ * Alien (kvm_unified_*.aln); VirtIO-MMIO, CRB MMIO, GPU 2D, Blk/Net/Input/FloorPort/PVH/COM1/KVM state
+ * transitions live in MIR-verified Typed Alien-S leaves (kvm_unified_vmm_leaves.aln). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -32,55 +32,39 @@
 typedef uint8_t u8;
 typedef int64_t i64;
 
-/* ---- Shared POSIX regular-file, lockfile, and atomic-write helpers (used by vTPM, FloorPort, ELF, GPU) ---- */
-static int ku_read_file_ex(const char *path, uint64_t min_sz, uint64_t max_sz, int extra_flags,
-                           void **out_ptr, i64 *out_len) {
-    *out_ptr = NULL;
-    *out_len = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | extra_flags);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uint64_t)st.st_size < min_sz || (uint64_t)st.st_size > max_sz) {
-        close(fd);
-        return -2;
-    }
-    size_t want = (size_t)st.st_size, done = 0;
-    u8 *buf = malloc(want + 1);
-    while (buf && done < want) {
-        ssize_t n = read(fd, buf + done, want - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += (size_t)n;
-    }
-    close(fd);
-    if (!buf || done != want) {
-        free(buf);
-        return -3;
-    }
-    buf[want] = 0;
-    *out_ptr = buf;
-    *out_len = (i64)want;
-    return 0;
-}
-static int ku_open_dir_lock(const char *lock_path, const char *dir_path, int *lock_fd, int *dir_fd) {
-    int lfd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0600);
-    struct stat lst;
-    if (lfd < 0 || fstat(lfd, &lst) != 0 || !S_ISREG(lst.st_mode) || flock(lfd, LOCK_EX | LOCK_NB) != 0) {
-        if (lfd >= 0) close(lfd);
-        return -1;
-    }
-    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) {
-        close(lfd);
-        return -1;
-    }
-    *lock_fd = lfd;
-    *dir_fd = dfd;
-    return 0;
-}
-static int ku_atomic_write_file(const char *tmp_path, const char *dst_path, int dir_fd,
-                                const void *buf, size_t len, int inj_dirsync) {
+/* ---- Compile-time Linux x86-64 UAPI locks shared with kvm_unified_host.aln & kvm_unified_kvm.aln ---- */
+_Static_assert((O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY) == 526592 &&
+               (O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY) == 526594 &&
+               (O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY) == 655682 &&
+               (O_RDONLY | O_DIRECTORY | O_CLOEXEC) == 589824 && O_NOFOLLOW == 131072 &&
+               (LOCK_EX | LOCK_NB) == 6 && (EFD_NONBLOCK | EFD_CLOEXEC) == 526336 && POLLIN == 1 &&
+               AF_UNIX == 1 && (SOCK_DGRAM | SOCK_CLOEXEC) == 524290 && MSG_DONTWAIT == 64 &&
+               (PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE) == 16418 &&
+               MAP_SHARED == 1 && MADV_HUGEPAGE == 14 && S_IFMT == 61440 && S_IFREG == 32768 && S_IFCHR == 8192 &&
+               sizeof(struct stat) == 144 && offsetof(struct stat, st_mode) == 24 &&
+               offsetof(struct stat, st_size) == 48 && sizeof(struct pollfd) == 8 && EINTR == 4 && ENOENT == 2 &&
+               ENODEV == 19 && EACCES == 13 && EPERM == 1 && EISDIR == 21 && ENXIO == 6 && ENOTDIR == 20 &&
+               ENOTTY == 25 && EINVAL == 22 && E2BIG == 7,
+               "Linux x86-64 POSIX UAPI mismatch with kvm_unified_host.aln");
+_Static_assert(KVM_GET_API_VERSION == 44544ul && KVM_CREATE_VM == 44545ul && KVM_CHECK_EXTENSION == 44547ul &&
+               KVM_CAP_IRQCHIP == 0 && KVM_GET_VCPU_MMAP_SIZE == 44548ul && KVM_SET_TSS_ADDR == 44615ul &&
+               KVM_CREATE_IRQCHIP == 44640ul && KVM_CREATE_VCPU == 44609ul &&
+               KVM_SET_USER_MEMORY_REGION == 1075883590ul && KVM_GET_SUPPORTED_CPUID == 3221794309ul &&
+               KVM_SET_CPUID2 == 1074310800ul && KVM_GET_TSC_KHZ == 44707ul && KVM_GET_SREGS == 2167975555ul &&
+               KVM_SET_SREGS == 1094233732ul && KVM_SET_REGS == 1083223682ul &&
+               sizeof(struct kvm_userspace_memory_region) == 32 && sizeof(struct kvm_regs) == 144 &&
+               offsetof(struct kvm_regs, rbx) == 8 && offsetof(struct kvm_regs, rip) == 128 &&
+               offsetof(struct kvm_regs, rflags) == 136 && sizeof(struct kvm_sregs) == 312 &&
+               sizeof(struct kvm_run) == 2352 && sizeof(struct kvm_cpuid2) == 8 &&
+               sizeof(struct kvm_cpuid_entry2) == 40,
+               "Linux x86-64 KVM UAPI mismatch with kvm_unified_kvm.aln");
+
+/* ---- Thin variadic/macro POSIX shims + shared atomic-write barrier ---- */
+int ku_open(const char *p, int fl, unsigned mode) { return open(p, fl, mode); }
+int ku_fstat(int fd, void *st) { return fstat(fd, (struct stat *)st); }
+long ku_ioctl(int fd, unsigned long req, unsigned long arg) { return ioctl(fd, req, arg); }
+int ku_atomic_write_file(const char *tmp_path, const char *dst_path, int dir_fd,
+                         const void *buf, size_t len, int inj_dirsync) {
     (void)unlink(tmp_path);
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0600);
     if (fd < 0) return -1;
@@ -106,16 +90,12 @@ static int ku_atomic_write_file(const char *tmp_path, const char *dst_path, int 
     return (dir_fd >= 0 && (inj_dirsync || fsync(dir_fd) != 0)) ? -2 : 0;
 }
 
-#include "vmm_tpm.h"
-
-#define EXIT_NO_KVM 77
 #define VD_FRAME_MAX 1514u
 #define VD_F_ACCEPTING 1u
 #define VD_F_RESETTING 2u
 #define VD_F_CAPSTONE 4u
 #define VD_F_QUARANTINED 8u
 #define MAX_INP_EVENTS 32
-#define ELF_MAX_PHDRS 64
 #define VGPU_PPM_SIZE (15 + VGPU_W * VGPU_H * 3)
 
 /* ---- MIR-verified Typed Alien-S Host VMM leaf prototypes (kvm_unified_vmm_leaves.aln) ---- */
@@ -125,6 +105,9 @@ extern i64 vmm_vd_push_used_write(u8 *vr, i64 vl, i64 qi, u8 *ram, i64 rl, i64 i
 extern i64 vmm_vd_mmio_read(const u8 *vr, i64 vl, i64 off);
 extern i64 vmm_vd_mmio_write(u8 *vr, i64 vl, i64 off, i64 val, i64 broken);
 extern i64 vmm_vd_lifecycle(u8 *vr, i64 vl, i64 op_kind, i64 cap, i64 arg);
+extern i64 vmm_vtpm_mmio_ctrl(u8 *st, i64 sl, u8 *bufs, i64 bl, u8 *args, i64 al);
+extern i64 vmm_vtpm_take_state(u8 *st, i64 sl, u8 *rbuf, i64 rl, u8 *dst, i64 dl);
+extern i64 vmm_vtpm_finish_state(u8 *st, i64 sl, u8 *dbuf, i64 dl, i64 wgen);
 extern i64 vmm_gpu_exec_cmd(const u8 *vr, i64 vl, u8 *ram, i64 rl, u8 *gs, i64 gl);
 extern i64 vmm_gpu_blit_2d(u8 *sc, i64 sl, const u8 *ram, i64 rl, const u8 *gs, i64 gl);
 extern i64 vmm_gpu_pack_ppm_rgb(const u8 *px, i64 pl, u8 *out, i64 ol);
@@ -142,18 +125,14 @@ extern i64 vmm_net_ctrl(u8 *vr, i64 vl, u8 *ram, i64 rl, u8 *ns, i64 nl);
 extern i64 vmm_inp_ctrl(u8 *st, i64 sl, const u8 *evs, i64 el, i64 op_a0, i64 a1);
 extern i64 vmm_inp_pack_event(const u8 *vr, i64 vl, u8 *ram, i64 rl, i64 head, i64 ev);
 extern i64 vmm_floor_mmio_op(u8 *buf, i64 bl, i64 off, i64 wr, i64 nsvn, i64 st_svn);
-extern i64 vmm_build_pvh_start_info(u8 *ram, i64 rl, const u8 *o, i64 ol, const u8 *kp, i64 kl);
 extern i64 vmm_com1_read_reg(u8 *cr, i64 cl, i64 reg_rx, i64 now);
 extern i64 vmm_com1_write_byte(u8 *cr, i64 cl, u8 *line, i64 ll, i64 reg_ch);
 extern i64 vmm_io_bounds_ok(i64 dir_sz, i64 cnt, i64 doff, i64 hdr_sz, i64 run_sz);
 extern i64 vmm_io_classify(i64 pds, i64 cnt, i64 val, i64 afs);
 extern i64 vmm_mmio_route(i64 addr);
-extern i64 vmm_cpuid_patch(u8 *ent, i64 el, i64 nent, i64 mode, i64 arg);
-extern i64 vmm_bsp_sregs_init(u8 *sr, i64 sl);
 extern i64 vmm_timer_op(u8 *dl, i64 dl_len, i64 now, i64 active, i64 deadline);
-extern i64 vmm_elf_copy(u8 *ram, i64 rl, const u8 *img, i64 il, const u8 *plan, i64 pl);
 
-/* ---- Fixed-layout ABI structs locked against kvm_unified_vmm_leaves.aln & kvm_unified_main.aln ---- */
+/* ---- Fixed-layout ABI structs locked against kvm_unified_vmm_leaves.aln & kvm_unified_*.aln ---- */
 typedef struct {
     uint64_t desc, avail, used;
     uint32_t num, ready;
@@ -166,6 +145,11 @@ typedef struct {
     u8 config[8];
     Vq q[2];
 } VdevRegs;
+typedef struct {
+    uint32_t loc_assigned, cmd_ready, tpm_sts, tpm_idle;
+    uint32_t go_idle_req, worker_busy, inject_timeout, req_len;
+    uint64_t reset_gen, req_gen;
+} VtpmCrbState;
 typedef struct {
     uint64_t res_pa[4];
     uint32_t res_len[4], res_w[4], res_h[4], scanout_res, flush_op;
@@ -214,11 +198,6 @@ typedef struct {
     u8 captest[64];
 } OptScalars;
 typedef struct {
-    uint64_t entry, size, nspans;
-    u8 sha256[32];
-    uint64_t spans[ELF_MAX_PHDRS][3];
-} KimgPlan;
-typedef struct {
     uint64_t off, len;
     uint32_t pending, violations, applied, _pad;
 } AfsCutState;
@@ -226,11 +205,23 @@ typedef struct {
     i64 stats[9];
     char why[256];
 } VmSummary;
+typedef struct {
+    int32_t kvm, vm, ncpu, stop_evt_fd, net_fd, _pad;
+    uint64_t run_size, ram, tsc_khz;
+    int32_t vcpu[MAX_CPUS];
+    uint64_t run[MAX_CPUS];
+} VmAttach;
 
 _Static_assert(sizeof(Vq) == 40 && offsetof(Vq, num) == 24 && offsetof(Vq, last_avail) == 32, "Vq");
 _Static_assert(sizeof(VdevRegs) == 160 && offsetof(VdevRegs, flags) == 28 && offsetof(VdevRegs, reset_gen) == 48 &&
                offsetof(VdevRegs, dma_lo) == 56 && offsetof(VdevRegs, config) == 72 && offsetof(VdevRegs, q) == 80,
                "VdevRegs");
+_Static_assert(sizeof(VtpmCrbState) == 48 && offsetof(VtpmCrbState, loc_assigned) == 0 &&
+               offsetof(VtpmCrbState, cmd_ready) == 4 && offsetof(VtpmCrbState, tpm_sts) == 8 &&
+               offsetof(VtpmCrbState, tpm_idle) == 12 && offsetof(VtpmCrbState, go_idle_req) == 16 &&
+               offsetof(VtpmCrbState, worker_busy) == 20 && offsetof(VtpmCrbState, inject_timeout) == 24 &&
+               offsetof(VtpmCrbState, req_len) == 28 && offsetof(VtpmCrbState, reset_gen) == 32 &&
+               offsetof(VtpmCrbState, req_gen) == 40, "VtpmCrbState");
 _Static_assert(sizeof(GpuState) == 232 && offsetof(GpuState, flush_op) == 84 && offsetof(GpuState, resp_gpa) == 112 &&
                offsetof(GpuState, broken_tmp) == 156 && offsetof(GpuState, flushes) == 168 &&
                offsetof(GpuState, stall_pending) == 216, "GpuState");
@@ -246,11 +237,13 @@ _Static_assert(sizeof(Com1Regs) == 24 && offsetof(Com1Regs, lcr) == 8 && offseto
 _Static_assert(sizeof(OptScalars) == 448 && offsetof(OptScalars, pin) == 72 &&
                offsetof(OptScalars, capstone_test_id) == 88 && offsetof(OptScalars, inp_evs) == 96 &&
                offsetof(OptScalars, tsc_khz) == 352 && offsetof(OptScalars, captest) == 384, "OptScalars");
-_Static_assert(sizeof(KimgPlan) == 1592 && offsetof(KimgPlan, sha256) == 24 && offsetof(KimgPlan, spans) == 56,
-               "KimgPlan");
 _Static_assert(sizeof(AfsCutState) == 32 && offsetof(AfsCutState, pending) == 16 &&
                offsetof(AfsCutState, violations) == 20 && offsetof(AfsCutState, applied) == 24, "AfsCutState");
 _Static_assert(sizeof(VmSummary) == 328 && offsetof(VmSummary, why) == 72, "VmSummary");
+_Static_assert(sizeof(VmAttach) == 96 && offsetof(VmAttach, run_size) == 24 && offsetof(VmAttach, vcpu) == 48 &&
+               offsetof(VmAttach, run) == 64, "VmAttach");
+_Static_assert(TPM_CRB_DATA_BUFFER_SIZE == 3968u && G_BOOT_INFO_FLAG_CAPSTONE == 1u &&
+               G_BOOT_INFO_FLAG_FLOOR == 2u && G_BOOT_INFO_FLAG_TPM == 4u, "CRB/BootInfo");
 _Static_assert(sizeof(struct boot_info_cap) == 88 && offsetof(struct boot_info_cap, kernel_sha256) == 24 &&
                offsetof(struct boot_info_cap, floor_init_svn) == 64, "boot_info_cap");
 _Static_assert(sizeof(struct kvm_cpuid_entry2) == 40 && offsetof(struct kvm_cpuid_entry2, ebx) == 16 &&
@@ -275,8 +268,15 @@ struct Vdev {
     uint64_t irqs, requests, bytes;
 };
 typedef struct {
+    int present, evt_fd, inject_stall_ms, req_pending;
     pthread_mutex_t lock;
-    int present, lock_fd, dir_fd;
+    VtpmCrbState crb;
+    uint32_t ctrl_start;
+    u8 bufs[TPM_CRB_DATA_BUFFER_SIZE * 2]; /* [0..3968) data_buf, [3968..7936) req_buf */
+} VtpmDev;
+typedef struct {
+    pthread_mutex_t lock;
+    int present, dir_fd;
     uint32_t cur_svn, status;
     char *path, *tmp_path;
 } FloorDev;
@@ -289,13 +289,13 @@ typedef struct {
     u8 line[512];
 } Com1;
 typedef struct {
-    int kvm, vm, ncpu, stop_evt_fd, host_net_fd, vcpu[MAX_CPUS];
+    int kvm, vm, ncpu, stop_evt_fd, vcpu[MAX_CPUS];
     struct kvm_run *run[MAX_CPUS];
     size_t run_size;
     pthread_t thread[MAX_CPUS], bt, rt, ct;
     pthread_barrier_t start;
     u8 *ram;
-    uint64_t tsc_khz, start_ns;
+    uint64_t tsc_khz;
     atomic_int stop, stop_ready, exit_code;
     char why[256];
 } Vm;
@@ -338,11 +338,17 @@ static Net net;
 static Gpu gpu;
 static Inp inp;
 static FloorDev floor_dev;
-static u8 *kimg_raw;
-static KimgPlan kimg_plan;
+static VtpmDev g_vtpm;
 static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected, net_gpa_checked;
 static uint64_t vm_main_start_ns;
 
+/* ---- Core time/signal/stop helpers ---- */
+static void on_kick(int sig) { (void)sig; }
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 static void timespec_add_ms(struct timespec *ts, long ms) {
     clock_gettime(CLOCK_REALTIME, ts);
     ts->tv_nsec += ms * 1000000L;
@@ -350,6 +356,100 @@ static void timespec_add_ms(struct timespec *ts, long ms) {
         ts->tv_sec += ts->tv_nsec / 1000000000L;
         ts->tv_nsec %= 1000000000L;
     }
+}
+static void vm_finish(int code, const char *why) {
+    if (atomic_exchange(&vm.stop, 1)) return;
+    atomic_store(&vm.exit_code, code);
+    snprintf(vm.why, sizeof vm.why, "%s", why);
+    for (int i = 0; i < vm.ncpu; ++i)
+        if (vm.run[i]) __atomic_store_n(&vm.run[i]->immediate_exit, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < vm.ncpu; ++i)
+        if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
+    atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
+    if (vm.stop_evt_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(vm.stop_evt_fd, &one, sizeof one);
+        (void)wr;
+    }
+}
+static void pin_self(int cpu) {
+    if (cpu < 0) return;
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(cpu, &s);
+    if (pthread_setaffinity_np(pthread_self(), sizeof s, &s) != 0) {
+        fprintf(stderr, "kvm_unified: cannot pin to CPU %d\n", cpu);
+        exit(1);
+    }
+}
+
+/* ---- Thin vTPM CRB mutex/atomic boundary shim (state machine in kvm_unified_vmm_leaves.aln) ---- */
+void ku_vtpm_attach(int evt_fd, int inj_timeout, int inj_stall_ms) {
+    memset(&g_vtpm, 0, sizeof g_vtpm);
+    g_vtpm.evt_fd = evt_fd;
+    g_vtpm.inject_stall_ms = inj_stall_ms;
+    g_vtpm.crb.inject_timeout = (uint32_t)inj_timeout;
+    g_vtpm.crb.tpm_idle = 1u;
+    pthread_mutex_init(&g_vtpm.lock, NULL);
+    g_vtpm.present = 1;
+}
+void ku_vtpm_detach(void) {
+    if (!g_vtpm.present) return;
+    pthread_mutex_destroy(&g_vtpm.lock);
+    g_vtpm.present = 0;
+}
+int ku_vtpm_take_req(void *buf) {
+    VtpmDev *t = &g_vtpm;
+    if (!t->present || !__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE)) return 0;
+    pthread_mutex_lock(&t->lock);
+    if (!__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&t->lock);
+        return 0;
+    }
+    int32_t sms = (int32_t)t->inject_stall_ms;
+    memcpy((u8 *)buf + 8, &sms, 4);
+    int rlen = (int)vmm_vtpm_take_state((u8 *)&t->crb, sizeof t->crb, t->bufs + TPM_CRB_DATA_BUFFER_SIZE,
+                                        TPM_CRB_DATA_BUFFER_SIZE, (u8 *)buf, 4096);
+    __atomic_store_n(&t->req_pending, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&t->lock);
+    return rlen;
+}
+void ku_vtpm_finish_req(uint64_t worker_gen, const void *buf, uint32_t rsp_len) {
+    VtpmDev *t = &g_vtpm;
+    if (!t->present) return;
+    if (rsp_len > TPM_CRB_DATA_BUFFER_SIZE) rsp_len = 0;
+    pthread_mutex_lock(&t->lock);
+    i64 act = vmm_vtpm_finish_state((u8 *)&t->crb, sizeof t->crb, t->bufs, TPM_CRB_DATA_BUFFER_SIZE, (i64)worker_gen);
+    if (act == 1 && rsp_len > 0) memcpy(t->bufs, buf, rsp_len);
+    if (act == 1 || act == 2) __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&t->lock);
+}
+static int vtpm_mmio(VtpmDev *t, uint64_t off, int is_write, u8 *data, uint32_t len) {
+    if (!t->present || off >= G_TPM_CRB_SIZE) return -1;
+    if (!is_write && off == TPM_CRB_CTRL_START_0 && len == 4u) {
+        uint32_t val = __atomic_load_n(&t->ctrl_start, __ATOMIC_ACQUIRE);
+        memcpy(data, &val, 4);
+        return 0;
+    }
+    pthread_mutex_lock(&t->lock);
+    uint32_t a[10] = {(uint32_t)off, len, (uint32_t)is_write,
+                      __atomic_load_n(&t->ctrl_start, __ATOMIC_ACQUIRE),
+                      (uint32_t)__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE), 0, 0, 0, 0, 0};
+    if (is_write && len <= 8u) memcpy(&a[8], data, len);
+    i64 act = vmm_vtpm_mmio_ctrl((u8 *)&t->crb, sizeof t->crb, t->bufs, sizeof t->bufs, (u8 *)a, sizeof a);
+    if (act & 1) __atomic_store_n(&t->ctrl_start, a[5], __ATOMIC_RELEASE);
+    if (act & 2) __atomic_store_n(&t->req_pending, (int)a[6], __ATOMIC_RELEASE);
+    if (!is_write && len <= 8u) {
+        if (act & 32) memset(data, 0, len);
+        else memcpy(data, &a[8], len);
+    }
+    pthread_mutex_unlock(&t->lock);
+    if ((act & 16) && t->evt_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(t->evt_fd, &one, sizeof one);
+        (void)wr;
+    }
+    return 0;
 }
 
 /* ---- Thin VirtIO-MMIO v2 transport wrappers (backed by kvm_unified_vmm_leaves.aln) ---- */
@@ -364,8 +464,7 @@ static void vd_raise_irq_locked(Vdev *v, uint32_t isr_bit) {
 }
 static void vd_fault(Vdev *v, const char *why) {
     if (v->r.flags & VD_F_CAPSTONE) {
-        v->r.flags = (v->r.flags | VD_F_QUARANTINED) & ~VD_F_ACCEPTING;
-        v->r.status |= VD_S_NEEDS_RESET;
+        vmm_vd_lifecycle((u8 *)&v->r, sizeof v->r, 5, 0, 0);
         snprintf(v->err, sizeof v->err, "%s: %s", v->name, why);
         vd_raise_irq_locked(v, 2u);
     } else if (!atomic_exchange(&v->broken, 1)) {
@@ -431,62 +530,6 @@ static int vd_mmio(Vdev *v, uint64_t off, int is_write, u8 *data, uint32_t len) 
     int keep = (v->r.flags & VD_F_CAPSTONE) != 0;
     pthread_mutex_unlock(&v->lock);
     return (rc && keep) ? 0 : rc;
-}
-
-/* ---- Core runtime helpers ---- */
-static void on_kick(int sig) { (void)sig; }
-static uint64_t now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-static void vm_finish(int code, const char *why) {
-    if (atomic_exchange(&vm.stop, 1)) return;
-    atomic_store(&vm.exit_code, code);
-    snprintf(vm.why, sizeof vm.why, "%s", why);
-    for (int i = 0; i < vm.ncpu; ++i)
-        if (vm.run[i]) __atomic_store_n(&vm.run[i]->immediate_exit, 1, __ATOMIC_RELEASE);
-    for (int i = 0; i < vm.ncpu; ++i)
-        if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
-    atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
-    if (vm.stop_evt_fd >= 0) {
-        uint64_t one = 1;
-        ssize_t wr = write(vm.stop_evt_fd, &one, sizeof one);
-        (void)wr;
-    }
-}
-static void pin_self(int cpu) {
-    if (cpu < 0) return;
-    cpu_set_t s;
-    CPU_ZERO(&s);
-    CPU_SET(cpu, &s);
-    if (pthread_setaffinity_np(pthread_self(), sizeof s, &s) != 0) {
-        fprintf(stderr, "kvm_unified: cannot pin to CPU %d\n", cpu);
-        exit(1);
-    }
-}
-
-/* ---- Pre-validated ELF64 staging & PVH boot info ---- */
-int ku_read_reg_file(const char *path, uint64_t min_sz, uint64_t max_sz, void **out_ptr, i64 *out_len) {
-    return ku_read_file_ex(path, min_sz, max_sz, 0, out_ptr, out_len);
-}
-void ku_free_buf(void *p) { free(p); }
-void ku_kimg_stage(void *img, const void *plan, uint64_t plen) {
-    free(kimg_raw);
-    kimg_raw = (u8 *)img;
-    memset(&kimg_plan, 0, sizeof kimg_plan);
-    if (plan && plen <= sizeof kimg_plan) memcpy(&kimg_plan, plan, (size_t)plen);
-}
-static void write_start_info(void) {
-    opt.tsc_khz = vm.tsc_khz;
-    opt.bi_flags = G_BOOT_INFO_FLAG_CAPSTONE |
-                   (g_vtpm.present ? G_BOOT_INFO_FLAG_TPM : (floor_dev.present ? G_BOOT_INFO_FLAG_FLOOR : 0u));
-    opt.floor_init_svn = floor_dev.present ? (uint64_t)floor_dev.cur_svn : 0ull;
-    if (vmm_build_pvh_start_info(vm.ram, G_RAM_SIZE, (const u8 *)&opt, sizeof opt,
-                                 (const u8 *)&kimg_plan, sizeof kimg_plan) < 0) {
-        fprintf(stderr, "kvm_unified: failed to build PVH start_info\n");
-        _exit(1);
-    }
 }
 
 /* ---- COM1 16550 UART ---- */
@@ -655,7 +698,6 @@ static void blk_exec_one_locked(BlkReq *req) {
             pthread_mutex_unlock(&afs_cut_lock);
         }
     }
-
     pthread_mutex_lock(&blk.dev.lock);
     if (--blk.dev.active_workers == 0) pthread_cond_broadcast(&blk.dev.drain_cond);
     req->m.comp_flags = st | ((uint32_t)(atomic_load(&blk.dev.broken) != 0) << 8);
@@ -852,7 +894,6 @@ static void inp_reset(Vdev *v) {
     i64 a0 = (((i64)(opt.capstone != 0) << 16) | (uint32_t)opt.inp_ev_cnt) << 2;
     vmm_inp_ctrl((u8 *)&in->st, sizeof in->st, (const u8 *)opt.inp_evs, sizeof opt.inp_evs, a0, 0);
 }
-
 static void gpu_notify(Vdev *v, unsigned qi) {
     Gpu *g = (Gpu *)v;
     if (qi != 0) return;
@@ -953,22 +994,7 @@ static void *capstone_timer_thread(void *arg) {
     return NULL;
 }
 
-/* ---- FloorPort host-file anti-rollback device (AOSF parsed/encoded in Pure Alien) ---- */
-int ku_floor_lock(const char *path, const char *lock_path, const char *dir_path, const char *tmp_path) {
-    floor_dev.present = 0;
-    floor_dev.lock_fd = floor_dev.dir_fd = -1;
-    floor_dev.status = FLOOR_STATUS_OK;
-    pthread_mutex_init(&floor_dev.lock, NULL);
-    if (!path || !path[0]) return 0;
-    if (ku_open_dir_lock(lock_path, dir_path, &floor_dev.lock_fd, &floor_dev.dir_fd) != 0) return -1;
-    floor_dev.path = strdup(path);
-    floor_dev.tmp_path = strdup(tmp_path);
-    return (floor_dev.path && floor_dev.tmp_path) ? 0 : -1;
-}
-void ku_floor_enable(uint32_t init_svn) {
-    floor_dev.cur_svn = init_svn;
-    floor_dev.present = 1;
-}
+/* ---- FloorPort MMIO handler (locking and initial AOSF validation live in Pure Alien) ---- */
 static int floor_mmio(uint64_t off, int is_write, u8 *data, uint32_t len) {
     if (len != 4 || (off & 3) || off >= G_FLOOR_MMIO_SIZE) return -1;
     if (!floor_dev.present) {
@@ -994,7 +1020,7 @@ static int floor_mmio(uint64_t off, int is_write, u8 *data, uint32_t len) {
     return rc;
 }
 
-/* ---- vCPU exit dispatch & KVM setup ---- */
+/* ---- vCPU exit dispatch ---- */
 static void dump_vcpu(int i, const char *why) {
     struct kvm_regs r = {0};
     struct kvm_sregs s = {0};
@@ -1064,31 +1090,9 @@ static int handle_mmio(int i) {
     vm_finish(1, "unhandled or invalid MMIO access");
     return -1;
 }
-
-static struct kvm_cpuid2 *cached_cpuid = NULL;
-static int set_cpuid_vcpu(int vcpu, int id, int copy) {
-    struct kvm_cpuid2 *c = cached_cpuid;
-    if (!c) return -1;
-    if (copy) {
-        size_t bytes = sizeof *c + c->nent * sizeof(struct kvm_cpuid_entry2);
-        c = malloc(bytes);
-        if (!c) return -1;
-        memcpy(c, cached_cpuid, bytes);
-    }
-    vmm_cpuid_patch((u8 *)c->entries, (i64)(c->nent * sizeof(struct kvm_cpuid_entry2)), c->nent, 1, id);
-    int r = ioctl(vcpu, KVM_SET_CPUID2, c);
-    int e = errno;
-    if (copy) free(c);
-    errno = e;
-    return r;
-}
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
-    if (i > 0 && set_cpuid_vcpu(vm.vcpu[i], i, 1) != 0) {
-        fprintf(stderr, "kvm_unified: vcpu %d KVM_SET_CPUID2: %s\n", i, strerror(errno));
-        vm_finish(1, "KVM_SET_CPUID2 failed");
-    }
     sigset_t kicks, cur;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
@@ -1133,138 +1137,11 @@ static void *vcpu_main(void *arg) {
     }
     return NULL;
 }
-typedef struct {
-    int rc, err;
-} VmPrepRes;
-static void *vm_prep_thread(void *arg) {
-    VmPrepRes *res = (VmPrepRes *)arg;
-    res->rc = res->err = 0;
-    size_t align = 2u << 20;
-    u8 *raw = mmap(NULL, G_RAM_SIZE + align, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (raw == MAP_FAILED) {
-        res->rc = -1;
-        res->err = errno;
-        return NULL;
-    }
-    uintptr_t base = ((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1);
-    size_t head = base - (uintptr_t)raw, tail = align - head;
-    if (head) munmap(raw, head);
-    if (tail) munmap((u8 *)(base + G_RAM_SIZE), tail);
-    vm.ram = (u8 *)base;
-#ifdef MADV_HUGEPAGE
-    (void)madvise(vm.ram, G_RAM_SIZE, MADV_HUGEPAGE);
-#endif
-    if (vmm_elf_copy(vm.ram, G_RAM_SIZE, kimg_raw, (i64)kimg_plan.size, (const u8 *)&kimg_plan, sizeof kimg_plan) < 0) {
-        fprintf(stderr, "kvm_unified: failed to copy PVH ELF kernel into guest RAM\n");
-        free(kimg_raw);
-        kimg_raw = NULL;
-        res->rc = -2;
-        res->err = EINVAL;
-        return NULL;
-    }
-    free(kimg_raw);
-    kimg_raw = NULL;
-    int err = E2BIG;
-    for (uint32_t nent = 128, attempt = 0; attempt < 5 && !cached_cpuid; ++attempt, nent *= 2) {
-        struct kvm_cpuid2 *c = calloc(1, sizeof *c + nent * sizeof(struct kvm_cpuid_entry2));
-        if (!c) {
-            err = ENOMEM;
-            break;
-        }
-        c->nent = nent;
-        if (ioctl(vm.kvm, KVM_GET_SUPPORTED_CPUID, c) == 0) {
-            vmm_cpuid_patch((u8 *)c->entries, (i64)(c->nent * sizeof(struct kvm_cpuid_entry2)),
-                            c->nent, 0, (opt.mask_smap != 0) | ((opt.mask_umip != 0) << 1));
-            cached_cpuid = c;
-            return NULL;
-        }
-        err = errno;
-        free(c);
-        if (err != E2BIG) break;
-    }
-    res->rc = -2;
-    res->err = err;
-    return NULL;
-}
-static int vm_create(const char *kvm_dev) {
-    vm.kvm = open(kvm_dev, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (vm.kvm < 0) {
-        int e = errno;
-        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM || e == EISDIR || e == ENXIO || e == ENOTDIR)
-            return fprintf(stderr, "[SKIP] kvm_unified: %s unavailable: %s\n", kvm_dev, strerror(e)), EXIT_NO_KVM;
-        return fprintf(stderr, "kvm_unified: open %s: %s\n", kvm_dev, strerror(e)), 1;
-    }
-    struct stat kst;
-    int api = -1;
-    const char *skip_why = NULL;
-    if (fstat(vm.kvm, &kst) != 0 || !S_ISCHR(kst.st_mode)) skip_why = "is not a character device";
-    else if ((api = ioctl(vm.kvm, KVM_GET_API_VERSION, 0)) < 0 && (errno == ENOTTY || errno == EINVAL))
-        skip_why = "is not a KVM device";
-    if (skip_why) {
-        fprintf(stderr, "[SKIP] kvm_unified: %s %s\n", kvm_dev, skip_why);
-        close(vm.kvm);
-        vm.kvm = -1;
-        return EXIT_NO_KVM;
-    }
-    if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0)
-        return fprintf(stderr, "kvm_unified: KVM API 12 with KVM_CAP_IRQCHIP required\n"), 1;
-    VmPrepRes prep = {0, 0};
-    pthread_t pt;
-    int prep_async = pthread_create(&pt, NULL, vm_prep_thread, &prep) == 0;
-    const char *fail_msg = NULL;
-    vm.vm = ioctl(vm.kvm, KVM_CREATE_VM, 0);
-    if (vm.vm < 0 || ioctl(vm.vm, KVM_SET_TSS_ADDR, 0xfffbd000ul) != 0 ||
-        ioctl(vm.vm, KVM_CREATE_IRQCHIP, 0) != 0) {
-        fail_msg = "KVM_CREATE_VM/IRQCHIP";
-        goto fail_join;
-    }
-    int msz = ioctl(vm.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz < (int)sizeof(struct kvm_run)) {
-        fail_msg = "KVM_GET_VCPU_MMAP_SIZE";
-        goto fail_join;
-    }
-    vm.run_size = (size_t)msz;
-    vm.ncpu = opt.cpus;
-    for (int i = 0; i < vm.ncpu; ++i) {
-        vm.vcpu[i] = ioctl(vm.vm, KVM_CREATE_VCPU, i);
-        vm.run[i] = vm.vcpu[i] >= 0 ? mmap(NULL, vm.run_size, PROT_READ | PROT_WRITE, MAP_SHARED, vm.vcpu[i], 0) : MAP_FAILED;
-        if (vm.vcpu[i] < 0 || vm.run[i] == MAP_FAILED) {
-            fail_msg = "vcpu setup";
-            goto fail_join;
-        }
-    }
-    if (prep_async) pthread_join(pt, NULL);
-    else vm_prep_thread(&prep);
-    if (prep.rc != 0) {
-        errno = prep.err;
-        return perror(prep.rc == -1 ? "mmap guest RAM" : "KVM_GET_SUPPORTED_CPUID"), 1;
-    }
-    struct kvm_userspace_memory_region region = {0, 0, 0, G_RAM_SIZE, (uint64_t)(uintptr_t)vm.ram};
-    if (ioctl(vm.vm, KVM_SET_USER_MEMORY_REGION, &region) != 0) return perror("KVM_SET_USER_MEMORY_REGION"), 1;
-    if (set_cpuid_vcpu(vm.vcpu[0], 0, 0) != 0) return perror("vcpu setup"), 1;
-    long khz = ioctl(vm.vcpu[0], KVM_GET_TSC_KHZ, 0);
-    if (khz <= 0) return fprintf(stderr, "kvm_unified: KVM_GET_TSC_KHZ failed\n"), 1;
-    vm.tsc_khz = (uint64_t)khz;
-    write_start_info();
-    struct kvm_sregs s;
-    struct kvm_regs r = {.rip = kimg_plan.entry, .rbx = G_PVH_INFO, .rflags = 2};
-    if (ioctl(vm.vcpu[0], KVM_GET_SREGS, &s) != 0) return perror("BSP registers"), 1;
-    vmm_bsp_sregs_init((u8 *)&s, sizeof s);
-    if (ioctl(vm.vcpu[0], KVM_SET_SREGS, &s) != 0 || ioctl(vm.vcpu[0], KVM_SET_REGS, &r) != 0)
-        return perror("BSP registers"), 1;
-    return 0;
-fail_join:;
-    int saved_err = errno;
-    if (prep_async) pthread_join(pt, NULL);
-    errno = saved_err;
-    return perror(fail_msg), 1;
-}
 
-/* ---- Thin C-ABI shims invoked from Pure-Alien kvm_unified_main.aln ---- */
+/* ---- Thin main-thread lifecycle shims invoked from Pure-Alien kvm_unified_*.aln ---- */
 void ku_init_early(void) {
     vm_main_start_ns = now_ns();
-    vm.stop_evt_fd = vm.host_net_fd = blk.fd = -1;
+    vm.stop_evt_fd = blk.fd = -1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa = {.sa_handler = on_kick};
     sigaction(SIGUSR1, &sa, NULL);
@@ -1287,17 +1164,21 @@ void ku_set_com1(void *buf, uint64_t n, int interactive) {
     com1.script_len = (size_t)n;
     com1.r.interactive = (u8)(interactive != 0);
 }
-int ku_disk_prepare(const char *path) {
-    blk.fd = -1;
-    if (!path || !path[0]) return 0;
-    blk.fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    struct stat st;
-    if (blk.fd < 0 || fstat(blk.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 512) {
-        if (blk.fd >= 0) close(blk.fd);
-        blk.fd = -1;
-        return -1;
+void ku_set_disk(int fd, uint64_t sectors) {
+    blk.fd = fd;
+    blk.sectors = sectors;
+}
+int ku_set_floor(int dir_fd, uint32_t init_svn, const char *path, const char *tmp_path) {
+    pthread_mutex_init(&floor_dev.lock, NULL);
+    floor_dev.dir_fd = dir_fd;
+    floor_dev.cur_svn = init_svn;
+    floor_dev.status = FLOOR_STATUS_OK;
+    floor_dev.present = (dir_fd >= 0);
+    if (floor_dev.present) {
+        floor_dev.path = strdup(path);
+        floor_dev.tmp_path = strdup(tmp_path);
+        if (!floor_dev.path || !floor_dev.tmp_path) return -1;
     }
-    blk.sectors = (uint64_t)st.st_size / 512;
     return 0;
 }
 static void vdev_init(Vdev *v, const char *name, int kind, int gsi, i64 arg,
@@ -1312,18 +1193,27 @@ static void vdev_init(Vdev *v, const char *name, int kind, int gsi, i64 arg,
     v->reset = rs;
     vmm_vd_lifecycle((u8 *)&v->r, sizeof v->r, kind, opt.capstone != 0, arg);
 }
-int ku_vm_start(const char *kvm_dev, const char *ppm, const char *ppm_tmp) {
+int ku_vm_attach_and_spawn(const void *att_buf, const char *ppm, const char *ppm_tmp) {
+    VmAttach a;
+    memcpy(&a, att_buf, sizeof a);
+    if (a.ncpu < 1 || a.ncpu > MAX_CPUS) return 1;
     if (ppm && ppm[0]) {
         gpu.ppm_path = strdup(ppm);
         gpu.ppm_tmp = strdup(ppm_tmp);
         if (!gpu.ppm_path || !gpu.ppm_tmp) return 1;
     }
-    vm.stop_evt_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    int rc = vm_create(kvm_dev), sv[2];
-    if (rc) return rc;
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) return perror("socketpair"), 1;
-    net.fd = sv[0];
-    vm.host_net_fd = sv[1];
+    vm.kvm = a.kvm;
+    vm.vm = a.vm;
+    vm.ncpu = a.ncpu;
+    vm.stop_evt_fd = a.stop_evt_fd;
+    vm.run_size = (size_t)a.run_size;
+    vm.ram = (u8 *)(uintptr_t)a.ram;
+    vm.tsc_khz = a.tsc_khz;
+    net.fd = a.net_fd;
+    for (int i = 0; i < vm.ncpu; ++i) {
+        vm.vcpu[i] = a.vcpu[i];
+        vm.run[i] = (struct kvm_run *)(uintptr_t)a.run[i];
+    }
     if (blk.fd >= 0) {
         vdev_init(&blk.dev, "virtio-blk", 0, GSI_BLK, (i64)blk.sectors, blk_notify, blk_reset);
         pthread_cond_init(&blk.cond, NULL);
@@ -1339,46 +1229,16 @@ int ku_vm_start(const char *kvm_dev, const char *ppm, const char *ppm_tmp) {
     if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) return perror("pthread_barrier_init"), 1;
     for (int i = 0; i < vm.ncpu; ++i)
         if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) return perror("vcpu thread"), 1;
-    vm.start_ns = now_ns();
     pthread_barrier_wait(&vm.start);
     return 0;
 }
-i64 ku_net_host_recv(void *buf, uint64_t cap) {
-    return vm.host_net_fd < 0 ? -1 : (i64)recv(vm.host_net_fd, buf, (size_t)cap, MSG_DONTWAIT);
-}
-int ku_net_host_send(const void *buf, uint64_t n) {
-    return vm.host_net_fd >= 0 && send(vm.host_net_fd, buf, (size_t)n, MSG_DONTWAIT) == (ssize_t)n ? 0 : -1;
-}
-static int main_has_work(void) {
-    return atomic_load_explicit(&vm.stop_ready, memory_order_acquire) ||
-           (g_vtpm.present && __atomic_load_n(&g_vtpm.req_pending, __ATOMIC_ACQUIRE));
-}
-int ku_wait_or_stop(int spin) {
+int ku_check_stop(int timed_out) {
     Vdev *devs[4] = {&blk.dev, &net.dev, &gpu.dev, &inp.dev};
     for (int k = 0; k < 4; ++k)
         if (atomic_load(&devs[k]->broken)) vm_finish(1, devs[k]->err);
-    if (now_ns() - vm.start_ns > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
-    if (atomic_load_explicit(&vm.stop_ready, memory_order_acquire)) return 1;
-    if (spin) {
-        uint64_t dl = now_ns() + 250000ull;
-        while (!main_has_work() && now_ns() < dl)
-            for (int k = 0; k < 32; ++k) __asm__ volatile("pause");
-        if (main_has_work()) return 0;
-    }
-    struct pollfd pfds[3];
-    nfds_t nf = 0;
-    if (vm.stop_evt_fd >= 0) pfds[nf++] = (struct pollfd){vm.stop_evt_fd, POLLIN, 0};
-    if (vm.host_net_fd >= 0) pfds[nf++] = (struct pollfd){vm.host_net_fd, POLLIN, 0};
-    if (g_vtpm.present && g_vtpm.fds[2] >= 0) pfds[nf++] = (struct pollfd){g_vtpm.fds[2], POLLIN, 0};
-    if (nf > 0 && poll(pfds, nf, 2) > 0) {
-        for (nfds_t k = 0; k < nf; ++k)
-            if ((pfds[k].fd == vm.stop_evt_fd || pfds[k].fd == g_vtpm.fds[2]) && (pfds[k].revents & POLLIN)) {
-                uint64_t tmp;
-                ssize_t r = read(pfds[k].fd, &tmp, 8);
-                (void)r;
-            }
-    }
-    return 0;
+    if (timed_out) vm_finish(1, "timeout");
+    return (atomic_load_explicit(&vm.stop_ready, memory_order_acquire) ? 1 : 0) |
+           ((g_vtpm.present && __atomic_load_n(&g_vtpm.req_pending, __ATOMIC_ACQUIRE)) ? 2 : 0);
 }
 int ku_vm_finish_and_join(void *out_summary) {
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
@@ -1393,9 +1253,6 @@ int ku_vm_finish_and_join(void *out_summary) {
     }
     if (vm.ct) pthread_join(vm.ct, NULL);
     pthread_join(vm.rt, NULL);
-    if (vm.stop_evt_fd >= 0) close(vm.stop_evt_fd);
-    if (vm.host_net_fd >= 0) close(vm.host_net_fd);
-    vm.stop_evt_fd = vm.host_net_fd = -1;
     pthread_mutex_lock(&com1.lock);
     com1_flush_locked(0);
     pthread_mutex_unlock(&com1.lock);
@@ -1407,6 +1264,5 @@ int ku_vm_finish_and_join(void *out_summary) {
         snprintf(s.why, sizeof s.why, "%s", vm.why);
         memcpy(out_summary, &s, sizeof s);
     }
-    ku_vtpm_shutdown();
     return code;
 }

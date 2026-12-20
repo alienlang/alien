@@ -46,40 +46,6 @@ static inline size_t u_strlen(const char *s) {
 }
 static inline void u_print(const char *s) { sys3(SYS_CONSOLE_WRITE, CAP_CONSOLE, (u64)(uintptr_t)s, u_strlen(s)); }
 
-/* Line builder: decimal, hexadecimal and text appends into one console write. */
-struct line {
-    char b[240];
-    size_t n;
-};
-static inline void l_str(struct line *l, const char *s) {
-    while (*s && l->n < sizeof l->b - 1) l->b[l->n++] = *s++;
-}
-static inline void l_dec(struct line *l, i64 v) {
-    char d[24];
-    int i = 0;
-    u64 x = v < 0 ? 0 - (u64)v : (u64)v;
-    if (v < 0) l_str(l, "-");
-    do d[i++] = (char)('0' + x % 10), x /= 10;
-    while (x);
-    while (i && l->n < sizeof l->b - 1) l->b[l->n++] = d[--i];
-}
-static inline void l_hex(struct line *l, u64 v) {
-    l_str(l, "0x");
-    for (int i = 60; i >= 0; i -= 4)
-        if (l->n < sizeof l->b - 1) l->b[l->n++] = "0123456789abcdef"[(v >> i) & 15];
-}
-static inline void l_kv(struct line *l, const char *k, i64 v) {
-    l_str(l, " ");
-    l_str(l, k);
-    l_str(l, "=");
-    l_dec(l, v);
-}
-static inline void l_end(struct line *l) {
-    l->b[l->n++] = '\n';
-    sys3(SYS_CONSOLE_WRITE, CAP_CONSOLE, (u64)(uintptr_t)l->b, l->n);
-    l->n = 0;
-}
-
 /* FPU state captured by user_start.S before the first user instruction touches it. */
 struct entry_fpu {
     u64 xmm[16][2], ymm_hi[16][2];

@@ -7,16 +7,13 @@
 
   (import kvm_unified_tpm_state :as st)
   (import kvm_unified_tpm_ops :as ops)
+  (import kvm_unified_host :as host)
 
   ;; Result of executing and persisting one vTPM CRB command.
   (struct TpmReqRes (rsp str) (dev st/TpmDev))
 
   ;; Result of parsing and verifying optional command session authorization.
   (struct AuthRes (rc i64) (dev st/TpmDev) (auth st/TpmAuth) (params str))
-
-  (extern-c c-vtpm-persist "ku_vtpm_persist" ((buf c-ptr) (len u64)) -> i32)
-  (extern-c c-vtpm-load-raw "ku_vtpm_load_raw" ((out-ptr c-ptr) (out-len c-ptr)) -> i32)
-  (extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
 
   ;; TPM2_CC_EvictControl command code (0x0120).
   (def- CC-EVICT-CONTROL () -> i64 288)
@@ -391,27 +388,24 @@
   ;; Narrow a bounded exact int to fixnum i64.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; Load existing persisted AOSVTPM1 file (if any) via C shim and initialize TpmDev, or nil on error.
-  (def tpm-init-dev ((has-seed bool) (seed str) (tamper bool)) -> (? st/TpmDev) !ffi
-    (let ((meta (ffi-alloc-buf 16)))
-      (if (= meta 0)
-        nil
-        (let* ((rc (c-vtpm-load-raw meta (ffi-ptr-add meta 8)))
-               (ptr (ffi-read-ptr meta 0))
-               (n (ffi-read-i64 meta 8)))
-          (ffi-free-buf meta 16)
-          (cond
-            ((fx= rc 1) (st/fresh-tpm-dev (st/empty-nv-state) has-seed seed tamper))
-            ((not (fx= rc 0)) nil)
-            (t
-             (let* ((n-fx (as-fx n))
-                    (raw (ffi-read-str ptr n-fx))
-                    (_ (c-free-buf ptr))
-                    (nv (st/decode-nv-state raw)))
-               (if (null nv) nil (st/fresh-tpm-dev nv has-seed seed tamper)))))))))
+  ;; Load existing persisted AOSVTPM1 file (if any) via Pure-Alien host I/O (O_NOFOLLOW=131072) and initialize TpmDev.
+  (def tpm-init-dev ((path str) (has-seed bool) (seed str) (tamper bool)) -> (? st/TpmDev) !ffi
+    (let* ((rd (host/read-reg-file path 1 1048576 131072))
+           (rc (host/ReadRes-rc rd)))
+      (cond
+        ((and (fx= rc -1) (fx= (host/ReadRes-err rd) 2))
+         (st/fresh-tpm-dev (st/empty-nv-state) has-seed seed tamper))
+        ((not (fx= rc 0)) nil)
+        (t
+         (let* ((ptr (host/ReadRes-ptr rd))
+                (raw (ffi-read-str ptr (host/ReadRes-len rd)))
+                (_ (host/free-buf ptr))
+                (nv (st/decode-nv-state raw)))
+           (if (null nv) nil (st/fresh-tpm-dev nv has-seed seed tamper)))))))
 
   ;; Execute one queued vTPM CRB request with atomic 3-barrier persistence and M1 session rollback.
-  (def tpm-handle-request ((dev st/TpmDev) (cmd str)) -> TpmReqRes !ffi
+  (def tpm-handle-request ((dev st/TpmDev) (cmd str) (path str) (tmp-path str) (dir-fd i64) (inj-dirsync i64))
+    -> TpmReqRes !ffi
     (let* ((res (exec-cmd dev (st/TpmDev-durable-nv dev) cmd))
            (rsp0 (ops/CmdRes-rsp res))
            (dev1 (ops/CmdRes-dev res))
@@ -436,7 +430,7 @@
                              (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev)))
              (progn
                (ffi-write-bytes buf blen blob)
-               (let ((prc (c-vtpm-persist buf blen)))
+               (let ((prc (host/host-atomic-write tmp-path path dir-fd buf blen inj-dirsync)))
                  (ffi-zeroize! buf blen)
                  (ffi-free-buf buf blen)
                  (cond

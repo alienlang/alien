@@ -45,7 +45,7 @@
     find-obj-slot find-nv-slot find-sess-slot find-free-obj find-free-nv find-free-sess
     handle-name check-policy-pcr build-err build-rsp)
 
-  (extern-c c-getrandom "ku_getrandom" ((buf c-ptr) (n u64)) -> i32)
+  (import kvm_unified_host :as host)
 
   ;; TPM_ST_NO_SESSIONS wire tag (0x8001).
   (def ST-NO-SESSIONS () -> i64 32769)
@@ -423,7 +423,7 @@
        (let ((buf (ffi-alloc-buf n)))
          (if (= buf 0)
            (make-RngRes nil "" dev)
-           (let* ((rc (c-getrandom buf n))
+           (let* ((rc (host/host-getrandom buf n))
                   (out (if (fx= rc 0) (ffi-read-str buf n) "")))
              (ffi-zeroize! buf n)
              (ffi-free-buf buf n)

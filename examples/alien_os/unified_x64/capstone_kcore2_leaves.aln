@@ -1,0 +1,949 @@
+;;; AlienOS Unified Kernel Core Wave-16C freestanding Typed Alien-S leaves (capstone_kcore2_leaves.aln).
+;;; Emitted into .alien.kern and linked into k_kdomain.o (shared by kernel.c, kdomain.c, kdev.c, kshell.c);
+;;; pure Typed Alien-S (no heap, no FP/SIMD/x87, <= 6 flattened ABI words, empty constant pool)
+;;; verified --strict-unpriv on both x86-64 and AArch64 and exact RX-byte audited in unified*.elf.
+
+;; Packs 4 ASCII bytes starting at index i of s into a positive little-endian 32-bit fixnum.
+(def xa-kc2-u32-le (s i)
+  (fxor (byte s i)
+        (fxor (fxshl (byte s (fx+ i 1)) 8)
+              (fxor (fxshl (byte s (fx+ i 2)) 16)
+                    (fxshl (byte s (fx+ i 3)) 24)))))
+
+;; Tail-recursively builds Typed Alien-S byte-write statements appending ASCII literal s into slice `out` at cursor `p`.
+(def xa-kc2-lit-stmts (s i n acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx<= (fx+ i 4) n)
+     (xa-kc2-lit-stmts s (fx+ i 4) n
+                       (cons '(set! p (+ p 4))
+                             (cons (list 'put-u32! 'out 'p (xa-kc2-u32-le s i)) acc))))
+    ((fx<= (fx+ i 2) n)
+     (xa-kc2-lit-stmts s (fx+ i 2) n
+                       (cons '(set! p (+ p 2))
+                             (cons (list 'put-u16! 'out 'p (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8))) acc))))
+    (t
+     (xa-kc2-lit-stmts s (fx+ i 1) n
+                       (cons '(set! p (+ p 1))
+                             (cons (list 'put! 'out 'p (byte s i)) acc))))))
+
+;; Emits a Typed Alien-S (progn ...) that appends ASCII literal s to `out` at cursor `p`.
+(def xa-kc2-lit (s)
+  (cons 'progn (xa-kc2-lit-stmts s 0 (len s) nil)))
+
+;; Emits a Typed Alien-S (progn ...) appending " <k>=<u64>" to `out` at cursor `p`.
+(def xa-kc2-kv (k vexpr)
+  (list 'progn (xa-kc2-lit (cat " " k "=")) (list 'set! 'p (list 'call-leaf 'kc2_put_u64 'out 'p vexpr))))
+
+;; Emits a Typed Alien-S (progn ...) appending " <k>=<hex>" to `out` at cursor `p`.
+(def xa-kc2-kv-hex (k vexpr)
+  (list 'progn (xa-kc2-lit (cat " " k "=")) (list 'set! 'p (list 'call-leaf 'kc2_put_hex 'out 'p vexpr))))
+
+;; Emits a Typed Alien-S (progn ...) appending " <k>=<s64>" to `out` at cursor `p`.
+(def xa-kc2-kv-s64 (k vexpr)
+  (list 'progn (xa-kc2-lit (cat " " k "=")) (list 'set! 'p (list 'call-leaf 'kc2_put_s64 'out 'p vexpr))))
+
+;; Tail-recursively folds reversed (test body) arms into nested Typed Alien-S (if test body acc).
+(def xa-kc2-if-fold (rarms acc)
+  (if (null rarms) acc
+    (xa-kc2-if-fold (cdr rarms) (list 'if (car (car rarms)) (car (cdr (car rarms))) acc))))
+
+;; Builds nested Typed Alien-S (if test body else) from a list of (test body) pairs.
+(def xa-kc2-if-chain (arms else-body)
+  (xa-kc2-if-fold (reverse arms) else-body))
+
+;; Tail-recursively expands a list of (key vexpr) pairs into `xa-kc2-kv` statements.
+(def xa-kc2-kv-seq (pairs acc)
+  (if (null pairs) (cons 'progn (reverse acc))
+    (xa-kc2-kv-seq (cdr pairs) (cons (xa-kc2-kv (car (car pairs)) (car (cdr (car pairs)))) acc))))
+
+;; Primitive arithmetic, unsigned/signed/hex formatting, and heapsort+stats leaves.
+(def xa-kc2-prim-src ()
+  '(;; Unsigned 64-bit integer division a / b (returns 0 if b == 0), zero traps.
+    (def kc2_udiv64 ((a i64) (b i64)) -> i64
+      (if (= b 0) (return 0))
+      (let ((q i64 0) (r i64 0) (i i64 63))
+        (while (>= i 0)
+          (set! r (bit-or (shl r 1) (bit-and (shr a i) 1)))
+          (if (u>= r b) (progn (set! r (- r b)) (set! q (bit-or q (shl 1 i)))))
+          (set! i (- i 1)))
+        (return q)))
+
+    ;; Appends unsigned decimal val to out at offset p; returns new offset (or p if out has < 21 B remaining).
+    (def kc2_put_u64 ((out (slice u8 mut)) (p i64) (val i64)) -> i64
+      (if (or (< p 0) (> (+ p 21) (len out))) (return p))
+      (if (= val 0) (progn (put! out p 48) (return (+ p 1))))
+      (let ((v i64 val) (n i64 0) (l i64 0) (r i64 0))
+        (while (!= v 0)
+          (let* ((q i64 (shr (umulh v -3689348814741910323) 3))
+                 (rem i64 (- v (* q 10))))
+            (put! out (+ p n) (+ 48 rem))
+            (set! n (+ n 1))
+            (set! v q)))
+        (set! r (- n 1))
+        (while (< l r)
+          (let ((tl i64 (at out (+ p l))))
+            (put! out (+ p l) (at out (+ p r)))
+            (put! out (+ p r) tl))
+          (set! l (+ l 1)) (set! r (- r 1)))
+        (return (+ p n))))
+
+    ;; Appends signed decimal val to out at offset p; returns new offset.
+    (def kc2_put_s64 ((out (slice u8 mut)) (p i64) (val i64)) -> i64
+      (if (or (< p 0) (> (+ p 22) (len out))) (return p))
+      (if (< val 0)
+        (progn
+          (put! out p 45)
+          (return (call-leaf kc2_put_u64 out (+ p 1) (- 0 val))))
+        (return (call-leaf kc2_put_u64 out p val))))
+
+    ;; Appends "0x" + 16 lowercase hex digits of val to out at offset p; returns new offset.
+    (def kc2_put_hex ((out (slice u8 mut)) (p i64) (val i64)) -> i64
+      (if (or (< p 0) (> (+ p 18) (len out))) (return p))
+      (put! out p 48) (put! out (+ p 1) 120)
+      (let ((i i64 0))
+        (while (< i 16)
+          (let ((nib i64 (bit-and (shr val (- 60 (* i 4))) 15)))
+            (put! out (+ (+ p 2) i) (if (< nib 10) (+ 48 nib) (+ 87 nib))))
+          (set! i (+ i 1)))
+        (return (+ p 18))))
+
+    ;; Formats one scalar value into out[0..24): kind=0 unsigned dec, kind=1 signed dec, kind=2 hex.
+    (def kc2_fmt_val ((out (slice u8 mut)) (val i64) (kind i64)) -> i64
+      (if (< (len out) 24) (return -1))
+      (if (= kind 0) (return (call-leaf kc2_put_u64 out 0 val)))
+      (if (= kind 1) (return (call-leaf kc2_put_s64 out 0 val)))
+      (if (= kind 2) (return (call-leaf kc2_put_hex out 0 val)))
+      (return -1))
+
+    ;; In-place O(n log n) unsigned heapsort over arr[0..n*8) + min@0 med@8 sum@16 into out[0..24).
+    (def kc2_sort_stats ((arr (slice u8 mut)) (n i64) (out (slice u8 mut))) -> i64
+      (if (or (<= n 0) (> n (shr (len arr) 3)) (< (len out) 24)) (return -1))
+      (if (> n 1)
+        (let ((start i64 (- (shr n 1) 1)))
+          (while (>= start 0)
+            (let ((root i64 start) (done i64 0))
+              (while (= done 0)
+                (let ((ch i64 (+ (shl root 1) 1)))
+                  (if (>= ch n) (set! done 1)
+                    (let ((sw i64 root) (rv i64 (load-u64 arr (shl root 3)))
+                          (cv i64 (load-u64 arr (shl ch 3))))
+                      (if (u> cv rv) (progn (set! sw ch) (set! rv cv)))
+                      (if (and (< (+ ch 1) n) (u> (load-u64 arr (shl (+ ch 1) 3)) rv)) (set! sw (+ ch 1)))
+                      (if (= sw root) (set! done 1)
+                        (let ((a i64 (load-u64 arr (shl root 3))) (b i64 (load-u64 arr (shl sw 3))))
+                          (put-u64! arr (shl root 3) b) (put-u64! arr (shl sw 3) a) (set! root sw))))))))
+            (set! start (- start 1)))
+          (let ((end i64 (- n 1)))
+            (while (> end 0)
+              (let ((a i64 (load-u64 arr 0)) (b i64 (load-u64 arr (shl end 3))))
+                (put-u64! arr 0 b) (put-u64! arr (shl end 3) a))
+              (let ((root i64 0) (done i64 0))
+                (while (= done 0)
+                  (let ((ch i64 (+ (shl root 1) 1)))
+                    (if (>= ch end) (set! done 1)
+                      (let ((sw i64 root) (rv i64 (load-u64 arr (shl root 3)))
+                            (cv i64 (load-u64 arr (shl ch 3))))
+                        (if (u> cv rv) (progn (set! sw ch) (set! rv cv)))
+                        (if (and (< (+ ch 1) end) (u> (load-u64 arr (shl (+ ch 1) 3)) rv)) (set! sw (+ ch 1)))
+                        (if (= sw root) (set! done 1)
+                          (let ((x i64 (load-u64 arr (shl root 3))) (y i64 (load-u64 arr (shl sw 3))))
+                            (put-u64! arr (shl root 3) y) (put-u64! arr (shl sw 3) x) (set! root sw))))))))
+              (set! end (- end 1))))))
+      (let ((i i64 0) (sm i64 0))
+        (while (< i n) (set! sm (+ sm (load-u64 arr (shl i 3)))) (set! i (+ i 1)))
+        (put-u64! out 0 (load-u64 arr 0))
+        (put-u64! out 8 (load-u64 arr (shl (shr n 1) 3)))
+        (put-u64! out 16 sm)
+        (return 0)))))
+
+;; Shell CPU row formatter and sched report formatter leaves.
+(def xa-kc2-fmt-shell-p1 ()
+  (list
+    ;; Formats "<tag> cpu=C ticks=... switches=... idle=... tick_cyc=... syscalls=... sysret_fast=... sysret_slow=... faults=...\n".
+    ;; Pre-loaded out[0..8): c_tag = cpu | (tag << 8) where tag=0 -> "sched-cpu", tag=1 -> "run-cpu".
+    (list 'def 'kc2_fmt_cpu_row '((st (slice u8)) (pc (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len st) 5120) (< (len pc) 1024) (< (len out) 256)) (return -1))
+      (list 'let* '((c_tag i64 (load-u64 out 0)) (c i64 (bit-and c_tag 255)) (tag i64 (shr c_tag 8))
+                    (so i64 (+ 4096 (shl c 8))) (po i64 (shl c 8))
+                    (tc i64 (load-u64 pc (+ po 168))) (tk i64 (load-u64 pc (+ po 176)))
+                    (tcyc i64 (if (!= tk 0) (call-leaf kc2_udiv64 tc tk) 0)) (p i64 0))
+        '(if (>= c 4) (return -1))
+        (list 'if '(= tag 0) (xa-kc2-lit "sched-cpu") (xa-kc2-lit "run-cpu"))
+        (xa-kc2-kv-seq
+          '(("cpu" c) ("ticks" (load-u64 st (+ so 16))) ("switches" (load-u64 st (+ so 24)))
+            ("idle" (load-u64 st (+ so 32))) ("tick_cyc" tcyc) ("syscalls" (load-u64 pc (+ po 208)))
+            ("sysret_fast" (load-u64 pc (+ po 216))) ("sysret_slow" (load-u64 pc (+ po 224)))
+            ("faults" (load-u64 pc (+ po 192))))
+          nil)
+        (xa-kc2-lit "\n")
+        '(return p)))
+
+    ;; Formats cmd_sched lines into out[0..384); pre-loaded out[0..48) holds meta:
+    ;; mode@0: 0 header (ncpu@8 ncount@16 ms@24 quantum_us@32 lapic_khz@40);
+    ;; 1 dom row (d@8 cnt@16); 2 summary (ncpu@8 ncount@16 us@24).
+    (list 'def 'kc2_fmt_sched '((st (slice u8)) (cnts (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len st) 5120) (< (len cnts) 128) (< (len out) 384)) (return -1))
+      (list 'let* '((mode i64 (load-u64 out 0)) (m1 i64 (load-u64 out 8)) (m2 i64 (load-u64 out 16))
+                    (m3 i64 (load-u64 out 24)) (m4 i64 (load-u64 out 32)) (m5 i64 (load-u64 out 40)) (p i64 0))
+        (list 'if '(= mode 0)
+          (list 'progn
+            (xa-kc2-lit "sched cpus=")
+            '(set! p (call-leaf kc2_put_u64 out p m1))
+            (xa-kc2-kv-seq '(("doms" (+ m2 1)) ("ms" m3) ("quantum_us" m4) ("lapic_khz" m5)) nil)
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (list 'if '(= mode 1)
+          (list 'let '((eo i64 (shl m1 8)))
+            '(if (or (< m1 0) (>= m1 16)) (return -1))
+            (xa-kc2-lit "dom=")
+            '(set! p (call-leaf kc2_put_u64 out p m1))
+            (list 'if '(!= m1 0) (xa-kc2-lit " kind=count") (xa-kc2-lit " kind=spin"))
+            (xa-kc2-kv-seq
+              '(("aff" (load-u32 st (+ eo 4))) ("runs" (load-u64 st (+ eo 16)))
+                ("preempts" (load-u64 st (+ eo 24))) ("migr" (load-u64 st (+ eo 32))))
+              nil)
+            (list 'if '(!= m1 0) (xa-kc2-kv "count" 'm2))
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (list 'let '((tot i64 0) (mn i64 -1) (tks i64 0) (sw i64 0) (mg i64 0)
+                     (sp i64 (load-u64 st 24)) (i i64 1))
+          '(while (<= i m2)
+             (let ((v i64 (load-u64 cnts (shl i 3))))
+               (set! tot (+ tot v))
+               (if (u< v mn) (set! mn v)))
+             (set! mg (+ mg (load-u64 st (+ (shl i 8) 32))))
+             (set! i (+ i 1)))
+          '(if (= m2 0) (set! mn 0))
+          '(set! i 0)
+          '(while (< i m1)
+             (let ((co i64 (+ 4096 (shl i 8))))
+               (set! tks (+ tks (load-u64 st (+ co 16))))
+               (set! sw (+ sw (load-u64 st (+ co 24)))))
+             (set! i (+ i 1)))
+          (list 'let '((ok i64 (if (and (> sp 0) (or (= m2 0) (> mn 0))) 1 0))
+                       (wpm i64 (if (!= m3 0) (call-leaf kc2_udiv64 (* tot 1000) m3) 0)))
+            (list 'if '(!= ok 0) (xa-kc2-lit "sched result=ok") (xa-kc2-lit "sched result=starved"))
+            (xa-kc2-kv-seq
+              '(("spin_preempts" sp) ("min_count" mn) ("total_count" tot) ("elapsed_us" m3)
+                ("work_per_ms" wpm) ("ticks" tks) ("switches" sw) ("migrations" mg))
+              nil)
+            (xa-kc2-lit "\n")
+            '(return p)))))))
+
+;; Shootdown and witness report formatter leaves for kshell.c.
+(def xa-kc2-fmt-shell-p2 ()
+  (list
+    ;; Sorts full[0..iters*8) and ipi[0..iters*8) and formats the complete "shoot result=ok ...\n" line into out[0..512).
+    ;; Pre-loaded out[0..56): ncpu@0 nprobe@8 iters@16 faults@24 acks@32 stale@40 tsc_khz@48.
+    (list 'def 'kc2_fmt_shoot '((full (slice u8 mut)) (ipi (slice u8 mut)) (out (slice u8 mut))) '-> 'i64
+      '(if (< (len out) 512) (return -1))
+      (list 'let* '((nc i64 (load-u64 out 0)) (np i64 (load-u64 out 8)) (it i64 (load-u64 out 16))
+                    (flt i64 (load-u64 out 24)) (acks i64 (load-u64 out 32)) (stl i64 (load-u64 out 40))
+                    (tk i64 (load-u64 out 48)) (p i64 0))
+        '(if (or (<= it 0) (< (len full) (shl it 3)) (< (len ipi) (shl it 3))) (return -1))
+        '(if (!= (call-leaf kc2_sort_stats full it out) 0) (return -1))
+        (list 'let* '((fmin i64 (load-u64 out 0)) (fmed i64 (load-u64 out 8)) (fsum i64 (load-u64 out 16)))
+          '(if (!= (call-leaf kc2_sort_stats ipi it out) 0) (return -1))
+          (list 'let* '((imin i64 (load-u64 out 0)) (imed i64 (load-u64 out 8)) (isum i64 (load-u64 out 16))
+                        (fns i64 (call-leaf kc2_udiv64 (* fmed 1000000) tk))
+                        (fmn i64 (call-leaf kc2_udiv64 fsum it))
+                        (ins i64 (call-leaf kc2_udiv64 (* imed 1000000) tk))
+                        (imn i64 (call-leaf kc2_udiv64 isum it)))
+            (xa-kc2-lit "shoot result=ok")
+            (xa-kc2-kv-seq
+              '(("cpus" nc) ("targets" np) ("iters" it) ("faults" flt) ("ipis" acks) ("stale_max" stl)
+                ("final_revoked" 1) ("full_cyc_med" fmed) ("full_ns_med" fns)
+                ("full_cyc_min" fmin) ("full_cyc_mean" fmn) ("ipi_cyc_med" imed)
+                ("ipi_ns_med" ins) ("ipi_cyc_min" imin) ("ipi_cyc_mean" imn))
+              nil)
+            (xa-kc2-lit "\n")
+            '(return p)))))
+
+    ;; Verifies cmd_witness invariants and formats the full "witness ok/fail ... vecs=...\n" line into out[0..384).
+    ;; meta[0..72): cr4@0 umip_cpuid@8 gdtr_lim@16 dirty@24 leaks@32 cr4_prot@40 to@48 u_shared@56 ncpu@64.
+    (list 'def 'kc2_fmt_witness '((st (slice u8)) (meta (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len st) 1024) (< (len meta) 72) (< (len out) 384)) (return -1))
+      (list 'let* '((cr4 i64 (load-u64 meta 0)) (ucp i64 (load-u64 meta 8))
+                    (lim i64 (load-u64 meta 16)) (dirty i64 (load-u64 meta 24))
+                    (leaks i64 (load-u64 meta 32)) (cpb i64 (load-u64 meta 40))
+                    (to i64 (load-u64 meta 48)) (ush i64 (load-u64 meta 56))
+                    (ncpu i64 (load-u64 meta 64)) (umip i64 (bit-and (shr cr4 11) 1))
+                    (v0 i64 (load-u32 st 48)) (v1 i64 (load-u32 st 304))
+                    (v2 i64 (load-u32 st 560)) (v3 i64 (load-u32 st 816))
+                    (ugp i64 (if (= v3 13) 1 0)) (uvec i64 (if (!= ugp 0) v3 0))
+                    (uok i64 (if (!= umip 0)
+                               (if (and (= ugp 1) (= lim 0)) 1 0)
+                               (if (and (= v3 6) (= lim 71)) 1 0)))
+                    (ok i64 (if (and (= to 0) (= dirty 3) (= leaks 0)
+                                     (= (bit-and cr4 cpb) cpb) (= umip ucp)
+                                     (= (load-u32 st 0) 3) (= v0 6)
+                                     (= (load-u32 st 256) 3) (= v1 14) (= (load-u64 st 312) ush)
+                                     (= (load-u32 st 512) 3) (= v2 13)
+                                     (= (load-u32 st 768) 3) (!= uok 0))
+                              1 0))
+                    (p i64 0))
+        (list 'if '(!= ok 0) (xa-kc2-lit "witness ok") (xa-kc2-lit "witness fail"))
+        (xa-kc2-kv-seq
+          '(("cpus" ncpu) ("dirty_traps" dirty) ("flag_leaks" leaks)
+            ("smep" (bit-and (shr cr4 20) 1)) ("smap" (bit-and (shr cr4 21) 1))
+            ("umip_cpuid" ucp) ("umip" umip) ("umip_gp" ugp) ("umip_vec" uvec))
+          nil)
+        (xa-kc2-lit " vecs=")
+        '(set! p (call-leaf kc2_put_u64 out p v0)) (xa-kc2-lit ",")
+        '(set! p (call-leaf kc2_put_u64 out p v1)) (xa-kc2-lit ",")
+        '(set! p (call-leaf kc2_put_u64 out p v2)) (xa-kc2-lit ",")
+        '(set! p (call-leaf kc2_put_u64 out p v3))
+        (xa-kc2-lit "\n")
+        '(return p)))))
+
+;; Domain spawn result & dom_report formatter leaves (replaces spawn_reason, spawn_print, and dom_report).
+(def xa-kc2-fmt-dom-src ()
+  (list
+    ;; Formats "spawn ok dom=D pages=P entry=0x...\n" (d>=0) or "spawn rejected err=D reason=...\n" (d<0) into out[0..256).
+    (list 'def 'kc2_fmt_spawn '((doms (slice u8)) (d i64) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len doms) 20096) (< (len out) 256)) (return -1))
+      (list 'let '((p i64 0))
+        (list 'if '(>= d 0)
+          (list 'let '((o i64 (* d 1256)))
+            '(if (>= d 16) (return -1))
+            (xa-kc2-lit "spawn ok dom=")
+            '(set! p (call-leaf kc2_put_u64 out p d))
+            (xa-kc2-kv "pages" '(load-u64 doms (+ o 152)))
+            (xa-kc2-kv-hex "entry" '(load-u64 doms (+ o 40)))
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (xa-kc2-lit "spawn rejected err=")
+        '(set! p (call-leaf kc2_put_s64 out p d))
+        (xa-kc2-lit " reason=")
+        (list 'let '((e i64 (- 0 d)))
+          (xa-kc2-if-chain
+            (list (list '(= e 1) (xa-kc2-lit "bad-elf-identity"))
+                  (list '(= e 2) (xa-kc2-lit "w+x-segment"))
+                  (list '(= e 3) (xa-kc2-lit "filesz>memsz"))
+                  (list '(= e 4) (xa-kc2-lit "truncated-image"))
+                  (list '(= e 5) (xa-kc2-lit "segment-outside-user-window"))
+                  (list '(= e 6) (xa-kc2-lit "misaligned-segment"))
+                  (list '(= e 7) (xa-kc2-lit "bad-segment-flags"))
+                  (list '(= e 9) (xa-kc2-lit "not-et-exec"))
+                  (list '(= e 10) (xa-kc2-lit "forbidden-segment-type"))
+                  (list '(= e 11) (xa-kc2-lit "overlapping-pt-load"))
+                  (list '(= e 12) (xa-kc2-lit "entry-not-executable"))
+                  (list '(= e 13) (xa-kc2-lit "out-of-frames"))
+                  (list '(= e 14) (xa-kc2-lit "no-free-domain"))
+                  (list '(= e 15) (xa-kc2-lit "image-too-large"))
+                  (list '(= e 16) (xa-kc2-lit "disk-read-failed"))
+                  (list '(= e 17) (xa-kc2-lit "no-pt-load"))
+                  (list '(= e 18) (xa-kc2-lit "permission-denied"))
+                  (list '(= e 19) (xa-kc2-lit "staging-busy")))
+            (xa-kc2-lit "unknown")))
+        (xa-kc2-lit "\n")
+        '(return p)))
+
+    ;; Formats the full dom_report(d) line from doms[16] and st[8192] into out[0..384); pre-loaded out[0..8) = d.
+    (list 'def 'kc2_fmt_dom_report '((doms (slice u8)) (st (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len doms) 20096) (< (len st) 4096) (< (len out) 384)) (return -1))
+      (list 'let* '((d i64 (load-u64 out 0)) (o i64 (* d 1256)) (eo i64 (shl d 8)) (s i64 (load-u32 st eo))
+                    (endv i64 (load-u32 doms (+ o 80)))
+                    (ec i64 (load-u32 doms (+ o 84)))
+                    (ec_s i64 (if (>= ec 2147483648) (- ec 4294967296) ec))
+                    (p i64 0))
+        '(if (or (< d 0) (>= d 16)) (return -1))
+        (xa-kc2-lit "dom=")
+        '(set! p (call-leaf kc2_put_u64 out p d))
+        (xa-kc2-if-chain
+          (list (list '(= endv 1)
+                      (list 'progn (xa-kc2-lit " state=exited exit=") '(set! p (call-leaf kc2_put_s64 out p ec_s))))
+                (list '(= s 3)
+                      (list 'progn
+                        (xa-kc2-lit " state=faulted")
+                        (xa-kc2-kv "vec" '(load-u32 st (+ eo 48)))
+                        (xa-kc2-kv "err" '(load-u64 st (+ eo 72)))
+                        (xa-kc2-kv-hex "cr2" '(load-u64 st (+ eo 56)))
+                        (xa-kc2-kv-hex "rip" '(load-u64 st (+ eo 64)))
+                        (xa-kc2-kv "moved" '(load-u32 doms (+ o 96)))))
+                (list '(= endv 4) (xa-kc2-lit " state=guard reason=invalid-syscall-return"))
+                (list '(= endv 3) (xa-kc2-lit " state=killed")))
+          (xa-kc2-lit " state=timeout"))
+        (xa-kc2-kv-seq
+          '(("runs" (load-u64 st (+ eo 16))) ("preempts" (load-u64 st (+ eo 24)))
+            ("migr" (load-u64 st (+ eo 32))))
+          nil)
+        (xa-kc2-kv-hex "cpus" '(load-u32 doms (+ o 100)))
+        (xa-kc2-kv "pages" '(load-u64 doms (+ o 152)))
+        (xa-kc2-lit "\n")
+        '(return p)))))
+
+;; Kernel console report formatters: smp, boot banner, trap panic, irqs, run header, prot, and gpuinput.
+(def xa-kc2-fmt-kern-p1 ()
+  (list
+    ;; Formats 5 kernel/shell report lines into out[0..384) selected by meta[0] (mode):
+    ;; 0=cmd_smp (ncpu@8), 1=boot_banner (ncpu@8 tsc@16 lapic@24 flags@32),
+    ;; 2=kernel_trap (vec@8 err@16 rip@24 cr2@32 cpu@40 in_leaves@48),
+    ;; 3=cmd_irqs (blk@8 net@16 gpu@24 inp@32 spur@40),
+    ;; 4=cmd_run (to@8 ndoms@16 elapsed_us@24).
+    (list 'def 'kc2_fmt_kern_msg '((pc (slice u8)) (meta (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len pc) 1024) (< (len meta) 56) (< (len out) 384)) (return -1))
+      (list 'let '((mode i64 (load-u64 meta 0)) (p i64 0))
+        (list 'if '(= mode 0)
+          (list 'let '((nc i64 (load-u64 meta 8)) (c i64 0))
+            (xa-kc2-lit "smp cpus=")
+            '(set! p (call-leaf kc2_put_u64 out p nc))
+            (list 'while '(< c nc)
+              (list 'if '(!= c 0) (xa-kc2-lit ",") (xa-kc2-lit " apic="))
+              '(set! p (call-leaf kc2_put_u64 out p (load-u64 pc (+ (shl c 8) 32))))
+              '(set! c (+ c 1)))
+            '(set! c 0)
+            (list 'while '(< c nc)
+              (list 'if '(!= c 0) (xa-kc2-lit ",") (xa-kc2-lit " gs="))
+              (list 'if '(!= (load-u64 pc (+ (shl c 8) 72)) 0) (xa-kc2-lit "ok") (xa-kc2-lit "bad"))
+              '(set! c (+ c 1)))
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (list 'if '(= mode 1)
+          (list 'let '((fl i64 (load-u64 meta 32)))
+            (xa-kc2-lit "AlienOS unified x86-64")
+            (xa-kc2-kv-seq '(("cpus" (load-u64 meta 8)) ("tsc_khz" (load-u64 meta 16)) ("lapic_khz" (load-u64 meta 24))) nil)
+            (list 'if '(!= (bit-and fl 1) 0) (xa-kc2-lit " fpu=xsave") (xa-kc2-lit " fpu=fxsave"))
+            (list 'if '(!= (bit-and fl 2) 0) (xa-kc2-lit " pcid=on") (xa-kc2-lit " pcid=off"))
+            (list 'if '(!= (bit-and fl 4) 0) (xa-kc2-lit " blk=ok") (xa-kc2-lit " blk=none"))
+            (list 'if '(!= (bit-and fl 8) 0) (xa-kc2-lit " net=ok\n") (xa-kc2-lit " net=none\n"))
+            '(return p)))
+        (list 'if '(= mode 2)
+          (list 'progn
+            (xa-kc2-lit "kernel panic: trap vector=")
+            '(set! p (call-leaf kc2_put_u64 out p (load-u64 meta 8)))
+            (xa-kc2-kv "error" '(load-u64 meta 16))
+            (xa-kc2-kv-hex "rip" '(load-u64 meta 24))
+            (xa-kc2-kv-hex "cr2" '(load-u64 meta 32))
+            (xa-kc2-kv "cpu" '(load-u64 meta 40))
+            (list 'if '(!= (load-u64 meta 48) 0) (xa-kc2-lit " (Alien-S bounds trap)"))
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (list 'if '(= mode 3)
+          (list 'progn
+            (xa-kc2-lit "irqs")
+            (xa-kc2-kv-seq
+              '(("blk" (load-u64 meta 8)) ("net" (load-u64 meta 16)) ("gpu" (load-u64 meta 24))
+                ("inp" (load-u64 meta 32)) ("isr_empty" (load-u64 meta 40)))
+              nil)
+            (xa-kc2-lit "\n")
+            '(return p)))
+        (list 'if '(= mode 4)
+          (list 'progn
+            (list 'if '(!= (load-u64 meta 8) 0) (xa-kc2-lit "run result=timeout") (xa-kc2-lit "run result=ok"))
+            (xa-kc2-kv-seq '(("doms" (load-u64 meta 16)) ("elapsed_us" (load-u64 meta 24))) nil)
+            (xa-kc2-lit "\n")
+            '(return p)))
+        '(return -1)))))
+
+;; cmd_prot and cmd_gpuinput full audit + report formatter leaves.
+(def xa-kc2-fmt-kern-p2 ()
+  (list
+    ;; Audits per-CPU protection status and formats the full "prot ok/fail ... page0=...\n" line into out[0..512).
+    ;; meta[0..96): synced@0 ncpu@8 cr4_prot@16 umip_cpuid@24 leaks@32 wx@40 ist@48 guard_pg0@56
+    ;; xcr0@64 xsave_mode@72 fpu_size@80 pcid_on@88.
+    (list 'def 'kc2_fmt_prot '((pc (slice u8)) (meta (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len pc) 1024) (< (len meta) 96) (< (len out) 512)) (return -1))
+      (list 'let* '((sync i64 (load-u64 meta 0)) (nc i64 (load-u64 meta 8)) (cpb i64 (load-u64 meta 16))
+                    (ucp i64 (load-u64 meta 24)) (leaks i64 (load-u64 meta 32)) (wx i64 (load-u64 meta 40))
+                    (ist i64 (load-u64 meta 48)) (gp i64 (load-u64 meta 56))
+                    (guard i64 (bit-and gp 1)) (pg0 i64 (bit-and (shr gp 1) 1))
+                    (all i64 sync) (c i64 0) (p i64 0))
+        '(while (and (!= all 0) (< c nc))
+           (if (= (load-u64 pc (+ (shl c 8) 80)) 0) (set! all 0))
+           (set! c (+ c 1)))
+        (list 'let* '((cr0 i64 (load-u64 pc 112)) (cr4 i64 (load-u64 pc 120)) (efer i64 (load-u64 pc 128))
+                      (umip i64 (bit-and (shr cr4 11) 1))
+                      (ok i64 (if (and (!= all 0) (!= wx 0) (!= ist 0) (!= guard 0) (!= pg0 0)
+                                       (= leaks 0) (= umip ucp)) 1 0)))
+          (list 'if '(!= ok 0) (xa-kc2-lit "prot ok") (xa-kc2-lit "prot fail"))
+          (xa-kc2-kv-seq
+            '(("cpus" nc) ("cr0_em" (bit-and (shr cr0 2) 1)) ("cr0_ts" (bit-and (shr cr0 3) 1))
+              ("cr0_mp" (bit-and (shr cr0 1) 1)) ("osfxsr" (bit-and (shr cr4 9) 1))
+              ("osxsave" (bit-and (shr cr4 18) 1)))
+            nil)
+          (xa-kc2-kv-hex "xcr0" '(load-u64 meta 64))
+          (list 'if '(!= (load-u64 meta 72) 0) (xa-kc2-lit " fpu=xsave") (xa-kc2-lit " fpu=fxsave"))
+          (xa-kc2-kv-seq
+            '(("fpu_bytes" (load-u64 meta 80)) ("smep" (bit-and (shr cpb 20) 1)) ("smap" (bit-and (shr cpb 21) 1))
+              ("umip_cpuid" ucp) ("umip" umip) ("flag_leaks" leaks) ("pcid" (load-u64 meta 88))
+              ("sce" (bit-and efer 1)) ("wx" wx) ("ist" (if (!= ist 0) 5 0))
+              ("sysret_guard" guard) ("all_cpus" all))
+            nil)
+          (list 'if '(!= pg0 0) (xa-kc2-lit " page0=unmapped\n") (xa-kc2-lit " page0=mapped\n"))
+          '(return p))))
+
+    ;; Verifies all 30 cmd_gpuinput result words in v[0..240) and formats the full "gpuinput result=...\n" into out[0..512).
+    (list 'def 'kc2_fmt_gpuinput '((v (slice u8)) (evt (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (or (< (len v) 240) (< (len evt) 8) (< (len out) 512)) (return -1))
+      (list 'let '((ok i64 1) (i i64 4) (p i64 0))
+        '(if (or (!= (load-u64 v 0) 4611) (!= (load-u64 v 8) 4353)
+                 (!= (load-u64 v 16) 320) (!= (load-u64 v 24) 200))
+           (set! ok 0))
+        '(while (< i 13) (if (!= (load-u64 v (shl i 3)) 4352) (set! ok 0)) (set! i (+ i 1)))
+        '(if (or (!= (load-u64 v 104) 0) (!= (load-u64 v 112) 1) (!= (load-u64 v 120) 1)
+                 (< (load-u64 v 128) 11) (< (load-u64 v 136) 1))
+           (set! ok 0))
+        '(let ((h1 i64 (load-u64 v 144)) (h1b i64 (load-u64 v 152))
+               (h2 i64 (load-u64 v 192)) (h2b i64 (load-u64 v 200)))
+           (if (or (<= h1 0) (<= h1b 0) (= h1 h1b)
+                   (!= (load-u64 v 160) 1) (!= (load-u64 v 168) 0)
+                   (!= (load-u64 v 176) 0) (!= (load-u64 v 184) 1)
+                   (<= h2 0) (<= h2b 0) (= h2 h2b)
+                   (!= (load-u64 v 208) 0) (!= (load-u64 v 216) 0)
+                   (!= (load-u64 v 224) 0) (!= (load-u64 v 232) 1))
+             (set! ok 0)))
+        (list 'if '(!= ok 0) (xa-kc2-lit "gpuinput result=ok") (xa-kc2-lit "gpuinput result=fail"))
+        (xa-kc2-kv-seq
+          '(("w" (load-u64 v 16)) ("h" (load-u64 v 24)) ("rect_spoof" (load-u64 v 104))
+            ("rect_ok" (load-u64 v 112)) ("ev_type" (load-u16 evt 0)) ("ev_code" (load-u16 evt 2))
+            ("ev_val" (load-u32 evt 4)) ("oneshot_1" (load-u64 v 160)) ("oneshot_replay" (load-u64 v 168))
+            ("aba_consume" (load-u64 v 176)) ("aba_revoke" (load-u64 v 224)) ("revoked" (load-u64 v 216))
+            ("gpu_irqs" (load-u64 v 128)) ("inp_irqs" (load-u64 v 136)))
+          nil)
+        (xa-kc2-lit "\n")
+        '(return p)))))
+
+;; Kernel core state-machine leaves: percpu protection recorder, shootdown final check, unmap walker, legacy domain ops.
+(def xa-kc2-core-ops-p1 ()
+  '(;; Records CR0/CR4/EFER/XCR0/LSTAR/STAR/FMASK into percpu[c] and computes prot_ok from regs[0..104).
+    ;; regs: cr0@0 cr4@8 efer@16 xcr0@24 lstar@32 star@40 fmask@48 kgs@56 xsave@64 cpb@72 sysent@80 xcr0_w@88 pg0@96.
+    (def kc2_record_cpu_prot ((pc (slice u8 mut)) (c i64) (regs (slice u8))) -> i64
+      (if (or (< (len pc) 1024) (< (len regs) 104) (< c 0) (>= c 4)) (return -1))
+      (let* ((o i64 (shl c 8)) (cr0 i64 (load-u64 regs 0)) (cr4 i64 (load-u64 regs 8))
+             (efer i64 (load-u64 regs 16)) (xcr0 i64 (load-u64 regs 24))
+             (lstar i64 (load-u64 regs 32)) (star i64 (load-u64 regs 40))
+             (fmask i64 (load-u64 regs 48)) (kgs i64 (load-u64 regs 56))
+             (xs i64 (load-u64 regs 64)) (cpb i64 (load-u64 regs 72))
+             (se i64 (load-u64 regs 80)) (xw i64 (load-u64 regs 88)) (pg0 i64 (load-u64 regs 96))
+             (c4w i64 (bit-or (bit-or 1696 cpb) (if (!= xs 0) 262144 0)))
+             (starw i64 (bit-or (shl 35 48) (shl 24 32)))
+             (ok i64 (if (and (= (bit-and cr0 2147549219) 2147549219) (= (bit-and cr0 12) 0)
+                              (= (bit-and cr4 c4w) c4w) (= (bit-and efer 3329) 3329)
+                              (= lstar se) (= star starw) (= fmask 292608)
+                              (= kgs 0) (= pg0 0) (= xcr0 xw))
+                       1 0)))
+        (put-u64! pc (+ o 112) cr0) (put-u64! pc (+ o 120) cr4) (put-u64! pc (+ o 128) efer)
+        (put-u64! pc (+ o 136) xcr0) (put-u64! pc (+ o 144) lstar) (put-u64! pc (+ o 152) star)
+        (put-u64! pc (+ o 160) fmask) (put-u64! pc (+ o 80) ok)
+        (return ok)))
+
+    ;; Verifies all nprobe domains in st are DS_FAULTED and sums percpu[1..ncpu].shoot_ipis (returns sum or -1).
+    (def kc2_shoot_verify_final ((st (slice u8)) (pc (slice u8)) (ncpu i64) (nprobe i64)) -> i64
+      (if (or (< (len st) 4096) (< (len pc) 1024) (< nprobe 0) (> nprobe 16) (> ncpu 4)) (return -1))
+      (let ((d i64 0))
+        (while (< d nprobe)
+          (if (!= (load-u32 st (shl d 8)) 3) (return -1))
+          (set! d (+ d 1))))
+      (let ((c i64 1) (acks i64 0))
+        (while (< c ncpu)
+          (set! acks (+ acks (load-u64 pc (+ (shl c 8) 184))))
+          (set! c (+ c 1)))
+        (return acks)))
+
+    ;; Walks n user pages at va in pt[4096]: clears tombstones and unmaps present PTEs, transitions owned pool
+    ;; frames (to KERNEL_RECLAIM when is_cap!=0), appends freed PAs to out[0..nf*8), returns nf | (unmap_mask << 8).
+    ;; Pre-loaded out[0..16): va_d_cap = (va & ~4095) | (d << 4) | (is_cap << 8) @0, n (1..32) @8.
+    (def kc2_mem_unmap_walk ((pt (slice u8 mut)) (owners (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pt) 4096) (< (len owners) 4096) (< (len out) 256)) (return -1))
+      (let* ((va_d_cap i64 (load-u64 out 0)) (n i64 (load-u64 out 8))
+             (va0 i64 (bit-and va_d_cap -4096)) (d i64 (bit-and (shr va_d_cap 4) 15))
+             (isc i64 (bit-and (shr va_d_cap 8) 1)) (i i64 0) (nf i64 0) (um i64 0))
+        (if (or (<= n 0) (> n 32)) (return -1))
+        (while (< i n)
+          (let* ((va i64 (+ va0 (shl i 12))) (off i64 (shl (bit-and (shr va 12) 511) 3))
+                 (e i64 (load-u64 pt off)))
+            (if (= e 512) (put-u64! pt off 0)
+              (if (= (bit-and e 5) 5)
+                (let ((pa i64 (bit-and e 4503599627366400)))
+                  (put-u64! pt off 0)
+                  (set! um (bit-or um (shl 1 i)))
+                  (if (and (u>= pa 16777216) (u< pa 33554432))
+                    (let ((fi i64 (shr (- pa 16777216) 12)))
+                      (if (= (at owners fi) (+ d 1))
+                        (progn
+                          (if (!= isc 0) (put! owners fi 252))
+                          (put-u64! out (shl nf 3) pa)
+                          (set! nf (+ nf 1))))))))))
+          (set! i (+ i 1)))
+        (return (bit-or nf (shl um 8)))))
+
+    ;; Unpacks legacy IPC receive descriptor out[0..24) (with d at out[24..32)) into trap frame f[176] and clears move_pending.
+    (def kc2_dom_legacy_recv ((doms (slice u8 mut)) (f (slice u8 mut)) (out (slice u8))) -> i64
+      (if (or (< (len doms) 20096) (< (len f) 176) (< (len out) 32)) (return -1))
+      (let* ((d i64 (load-u64 out 24)) (o i64 (* d 1256)) (k i64 (load-u32 out 20))
+             (mva i64 (if (!= k 0) (+ 1075314688 (shl (- k 1) 12)) 0)))
+        (if (or (< d 0) (>= d 16)) (return -1))
+        (if (and (>= k 1) (<= k 16))
+          (put-u32! doms (+ o 112) (bit-and (load-u32 doms (+ o 112)) (bit-xor -1 (shl 1 (- k 1))))))
+        (put-u64! f 112 (load-u64 out 0))
+        (put-u64! f 88 (load-u32 out 8))
+        (put-u64! f 56 mva)
+        (return 0)))
+
+    ;; Combines legacy dom_init_legacy + dom_publish_st + ctx_reset for dom_spawn into one leaf call.
+    ;; args[0..48): entry@0 a0@8 a1@16 a2@24 d_parent@32 (d|(parent<<32)) aff_hw@40 (eff_aff|(hw_bits<<32)).
+    (def kc2_dom_spawn_finish ((doms (slice u8 mut)) (st (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< (len args) 48)) (return -1))
+      (let* ((d_parent i64 (load-u64 args 32)) (aff_hw i64 (load-u64 args 40))
+             (d i64 (bit-and d_parent 15)) (par i64 (shr d_parent 32))
+             (aff i64 (bit-and aff_hw 4294967295)) (hw i64 (shr aff_hw 32))
+             (o i64 (* d 1256)) (so i64 (shl d 8)) (z i64 0))
+        (put-u32! doms (+ o 76) (bit-and par 4294967295))
+        (put-u32! doms (+ o 88) 0)
+        (put-u64! doms (+ o 40) (load-u64 args 0))
+        (put-u64! doms (+ o 48) (load-u64 args 8))
+        (put-u64! doms (+ o 56) (load-u64 args 16))
+        (put-u64! doms (+ o 64) (load-u64 args 24))
+        (while (< z 208) (put-u64! doms (+ (+ o 160) z) 0) (set! z (+ z 8)))
+        (put-u32! doms (+ o 168) 7)
+        (put-u32! st (+ so 4) aff)
+        (put-u64! st (+ so 40) (load-u64 doms (+ o 32)))
+        (put-u32! st so 1)
+        (set! z 0)
+        (while (< z 176) (put-u64! st (+ (+ so 80) z) 0) (set! z (+ z 8)))
+        (put-u64! st (+ so 216) (load-u64 args 0))
+        (put-u64! st (+ so 224) 51) (put-u64! st (+ so 232) 514)
+        (put-u64! st (+ so 240) 1075838976) (put-u64! st (+ so 248) 43)
+        (put-u64! st (+ so 152) (load-u64 args 8))
+        (put-u64! st (+ so 160) (load-u64 args 16))
+        (put-u64! st (+ so 168) (load-u64 args 24))
+        (put-u64! st (+ so 128) hw)
+        (return 0)))))
+
+;; kdev.c unified state-machine, VirtIO-Blk/Net/GPU/Input planning, and Cap32 selftest table leaves.
+(def xa-kc2-core-ops-p2 ()
+  '(;; Unified kdev_state (112 B) state machine:
+    ;; offsets: closed_gen@0 owner_gen@8 cur_tok@16 cur_resv@24 cur_op@32 rx_pa@40 rx_len@48
+    ;;          blk_busy@56 rx_busy@64 tx_busy@72 blk_up@80 net_up@84 gpu_up@88 inp_up@92
+    ;;          dma_q@96 needs_reset@100 cfg_irq@104.
+    ;; op: 0=vdev_reset_commit(is_net, ok) -> act_mask(bit0=afs_comp, bit1=mask_net, bit2=mask_blk);
+    ;;     1=blk_init_check(cgen) -> 0/-1/-117; 2=blk_init_commit(cgen);
+    ;;     4=blk_close(dgen); 5=blk_quarantine; 6=blk_idle(dgen); 7=blk_irq_live(cgen);
+    ;;     8=kxfer_check(cap, auto_init, busy_chk) -> 0=ok, 1=need_init, <0 err;
+    ;;     9=net_rx_done(r) -> clamped_len or -5 EIO;
+    ;;     10=gpu_commit_meta(band, rx_ry, rw_rh) -> 0/err; 11=net_reinit(ok).
+    (def kc2_kdev_state_op ((ks (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (if (< (len ks) 112) (return -22))
+      (if (= op 0)
+        (if (!= a1 0)
+          (if (!= a0 0)
+            (progn (put-u32! ks 84 0) (put-u64! ks 64 0) (put-u64! ks 72 0) (return 0))
+            (progn (put-u32! ks 80 0) (put-u64! ks 56 0) (return 1)))
+          (progn
+            (put-u32! ks 96 1) (put-u32! ks 80 0)
+            (if (!= a0 0) (progn (put-u32! ks 84 0) (return 6)) (return 4)))))
+      (if (= op 1)
+        (if (!= (load-u32 ks 96) 0) (return -1)
+          (if (u<= a0 (load-u64 ks 0)) (return -117) (return 0))))
+      (if (= op 2) (progn (put-u32! ks 80 1) (put-u64! ks 56 0) (put-u64! ks 8 a0) (return 0)))
+      (if (= op 4)
+        (progn
+          (put-u32! ks 80 0) (put-u64! ks 56 0)
+          (if (u> a0 (load-u64 ks 0)) (put-u64! ks 0 a0))
+          (return 0)))
+      (if (= op 5) (progn (put-u32! ks 96 1) (put-u32! ks 80 0) (return 0)))
+      (if (= op 6)
+        (return (if (and (!= (load-u32 ks 80) 0) (= (load-u64 ks 56) 0)
+                         (= (load-u64 ks 8) a0) (= (load-u32 ks 96) 0)) 1 0)))
+      (if (= op 7)
+        (return (if (and (!= (load-u32 ks 80) 0) (= (load-u64 ks 8) a0) (u> a0 (load-u64 ks 0))) 1 0)))
+      (if (= op 8)
+        (progn
+          (if (and (!= a0 0) (!= (load-u64 ks 8) 0)) (return -1))
+          (if (= (load-u32 ks 80) 0) (return (if (!= a1 0) 1 (if (!= a0 0) -22 -1))))
+          (if (!= (load-u64 ks 56) 0) (return -16))
+          (return 0)))
+      (if (= op 9)
+        (let ((r i64 a0) (rlen i64 (load-u64 ks 48)))
+          (put-u64! ks 64 0) (put-u64! ks 40 0) (put-u64! ks 48 0)
+          (if (< r 0) (return -5))
+          (let ((got i64 (bit-and r 4294967295)))
+            (return (if (u> got rlen) rlen got)))))
+      (if (= op 11) (progn (put-u32! ks 84 a0) (put-u64! ks 64 0) (put-u64! ks 72 0) (return 0)))
+      (return -22))
+
+    ;; Validates Capstone VirtIO-Blk IO request directly against kdev_state ks[112].
+    ;; d_op = (d + 1) | (op << 32). Returns 0=submit ok, 1=status ok, or -AOS_E*.
+    (def kc2_kdev_blk_io_check ((ks (slice u8)) (d_op i64) (caller_gen i64) (sector i64)) -> i64
+      (if (< (len ks) 112) (return -22))
+      (let* ((dp1 i64 (bit-and d_op 4294967295)) (op i64 (shr d_op 32))
+             (dq i64 (load-u32 ks 96)) (up i64 (load-u32 ks 80))
+             (og i64 (load-u64 ks 8)) (clg i64 (load-u64 ks 0)) (busy i64 (load-u64 ks 56)))
+        (if (!= dq 0) (return -1))
+        (if (or (= up 0) (!= og caller_gen) (u<= caller_gen clg)) (return -117))
+        (if (= op 2) (return (if (= busy dp1) 1 -22)))
+        (if (!= busy 0) (return -16))
+        (if (or (= op 0) (= op 1))
+          (if (or (u< sector 8208) (!= (bit-and sector 7) 0) (u> sector 16376)) (return -1)))
+        (if (and (!= op 6) (!= op 0) (!= op 1)) (return -22))
+        (return 0)))
+
+    ;; Emits the 12-step Cap32 selftest plan for cmd_gpuinput into out[0..192) (12 x 16 B: kind@0 dst@4 slot_or_src@8 fl@12).
+    ;; kind: 0=mint(slot, os_flag), 1=consume(v_idx_handle), 2=revoke(slot).
+    (def kc2_gpuinput_cap32_plan ((out (slice u8 mut))) -> i64
+      (if (< (len out) 192) (return -1))
+      ;; 0: v[18]=mint(24,os), 1: v[20]=consume(v18), 2: v[21]=consume(v18), 3: v[19]=mint(24,os),
+      ;; 4: v[22]=consume(v18), 5: v[23]=consume(v19), 6: v[24]=mint(25,lv), 7: v[26]=revoke(25),
+      ;; 8: v[27]=consume(v24), 9: v[25]=mint(25,lv), 10: v[28]=consume(v24), 11: v[29]=consume(v25).
+      (put-u64! out 0 77309411328)   (put-u64! out 8 4294967320)
+      (put-u64! out 16 85899345921)  (put-u64! out 24 18)
+      (put-u64! out 32 90194313217)  (put-u64! out 40 18)
+      (put-u64! out 48 81604378624)  (put-u64! out 56 4294967320)
+      (put-u64! out 64 94489280513)  (put-u64! out 72 18)
+      (put-u64! out 80 98784247809)  (put-u64! out 88 19)
+      (put-u64! out 96 103079215104) (put-u64! out 104 25)
+      (put-u64! out 112 111669149698) (put-u64! out 120 25)
+      (put-u64! out 128 115964116993) (put-u64! out 136 24)
+      (put-u64! out 144 107374182400) (put-u64! out 152 25)
+      (put-u64! out 160 120259084289) (put-u64! out 168 24)
+      (put-u64! out 176 124554051585) (put-u64! out 184 25)
+      (return 12))
+
+    ;; Pushes 40 synthetic timestamped events into inp_ring[1024] / inp_meta[32] to test overflow accounting.
+    (def kc2_inp_inject_ovf ((ring (slice u8 mut)) (meta (slice u8 mut)) (t_us i64)) -> i64
+      (if (or (< (len ring) 1024) (< (len meta) 32)) (return -1))
+      (let ((k i64 0))
+        (while (< k 40)
+          (let* ((hd i64 (load-u32 meta 4)) (tl i64 (load-u32 meta 8))
+                 (seq i64 (+ (load-u64 meta 16) 1)) (ovf i64 (load-u64 meta 24))
+                 (used i64 (bit-and (- tl hd) 4294967295)))
+            (put-u64! meta 16 seq)
+            (if (< used 32)
+              (let ((o i64 (shl (bit-and tl 31) 5)))
+                (put-u64! ring o 0) (put-u64! ring (+ o 8) t_us)
+                (put-u64! ring (+ o 16) seq) (put-u64! ring (+ o 24) ovf)
+                (put-u32! meta 8 (bit-and (+ tl 1) 4294967295)))
+              (put-u64! meta 24 (+ ovf 1))))
+          (set! k (+ k 1)))
+        (return 0)))))
+
+;; Part 3: kdev IRQ/boot/GPU, kernel trap/timer/TSC, legacy domain lifecycle, ELF page copy, and shell shoot-arm leaves.
+(def xa-kc2-core-ops-p3 ()
+  '(;; Unified struct irqline lines[4] (24 B/entry: pin@0 vec@4 owner@8 masked@12 pending@16) state machine.
+    ;; op_w = op | (which << 8).
+    ;; op=0 irq_register(d) -> pin or -16 EBUSY; op=1 irq_ack(d) -> pin or -1 EPERM;
+    ;; op=2 clear_owner(d) -> pin or -1; op=3 capstone_irq_gate(d, flags=dq|(live<<1)|(ack<<2)) -> pin or -AOS_E*;
+    ;; op=4 pin_mask(masked) -> pin; op=5 boot_cfg -> dev_id|(nq<<8)|(gsi<<16)|(vec<<24).
+    (def kc2_kdev_irq_op ((lines (slice u8 mut)) (op_w i64) (a0 i64) (a1 i64)) -> i64
+      (if (< (len lines) 96) (return -22))
+      (let* ((op i64 (bit-and op_w 255)) (w i64 (bit-and (shr op_w 8) 3)) (o i64 (* w 24))
+             (pin i64 (load-u32 lines o))
+             (ow0 i64 (load-u32 lines (+ o 8)))
+             (ow i64 (if (>= ow0 2147483648) (- ow0 4294967296) ow0)))
+        (if (= op 0)
+          (if (and (>= ow 0) (!= ow a0)) (return -16)
+            (progn (put-u32! lines (+ o 8) a0) (put-u64! lines (+ o 16) 0) (return pin))))
+        (if (= op 1)
+          (if (!= ow a0) (return -1) (return pin)))
+        (if (= op 2)
+          (if (!= ow a0) (return -1)
+            (progn (put-u32! lines (+ o 8) 4294967295) (put-u64! lines (+ o 16) 0) (return pin))))
+        (if (= op 3)
+          (let ((dq i64 (bit-and a1 1)) (lv i64 (bit-and (shr a1 1) 1)) (ack i64 (bit-and (shr a1 2) 1)))
+            (if (!= dq 0) (return -1))
+            (if (= lv 0) (return -117))
+            (if (= ack 0)
+              (if (and (>= ow 0) (!= ow a0)) (return -16)
+                (progn (put-u32! lines (+ o 8) a0) (put-u64! lines (+ o 16) 0) (return pin))))
+            (if (!= ow a0) (return -1) (return pin))))
+        (if (= op 4) (progn (put-u32! lines (+ o 12) a0) (return pin)))
+        (if (= op 5)
+          (if (= w 0) (return (bit-or 2 (bit-or (shl 1 8) (bit-or (shl 16 16) (shl 80 24)))))
+            (if (= w 1) (return (bit-or 1 (bit-or (shl 2 8) (bit-or (shl 17 16) (shl 81 24)))))
+              (if (= w 2) (return (bit-or 16 (bit-or (shl 1 8) (bit-or (shl 18 16) (shl 82 24)))))
+                (return (bit-or 18 (bit-or (shl 1 8) (bit-or (shl 19 16) (shl 83 24)))))))))
+        (return -22)))
+
+    ;; Kernel trap/timer/TSC helper (mode = meta[0]):
+    ;; mode=0 trap_classify(c@8 vec@16 cs@24 rflags@32): returns 0=timer, 1=eoi, 2=shoot, 3=kick, 4..7=dev_irq, 8=spur, 9=fault, 10=panic;
+    ;; mode=1 begin_stop_if_idle(c@8): clears pc[c].timer_on if idle+stopped, returns 1 or 0;
+    ;; mode=2 timer_deadline(t0@8 dl@16): checks live_domains & sets st[ST_STOP]=1, returns bit0=to | bit1=clear_dl;
+    ;; mode=3 tsc_finish(tp3@8 tp4@16 tsc_khz@24): writes skew_us@0 rtt_us@8.
+    (def kc2_kern_trap_timer ((st (slice u8 mut)) (pc (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len st) 6152) (< (len pc) 1024) (< (len meta) 40)) (return -1))
+      (let ((m i64 (load-u64 meta 0)))
+        (if (= m 0)
+          (let* ((c i64 (load-u64 meta 8)) (v i64 (load-u64 meta 16))
+                 (cs i64 (load-u64 meta 24)) (rf i64 (load-u64 meta 32)) (po i64 (shl c 8)))
+            (if (= v 48) (return (if (!= (load-u64 pc (+ po 56)) 0) 0 1)))
+            (if (= v 64) (return 2))
+            (if (= v 65) (progn (put-u64! pc (+ po 200) (+ (load-u64 pc (+ po 200)) 1)) (return 3)))
+            (if (and (>= v 80) (<= v 83)) (return (+ 4 (- v 80))))
+            (if (= v 255) (return 8))
+            (if (and (< v 32) (= (bit-and cs 3) 3))
+              (progn
+                (if (!= (bit-and rf 263168) 0) (put-u64! pc (+ po 232) (+ (load-u64 pc (+ po 232)) 1)))
+                (return 9)))
+            (return 10)))
+        (if (= m 1)
+          (let* ((c i64 (load-u64 meta 8)) (nxt i64 (load-u64 meta 16)) (po i64 (shl c 8)))
+            (return (if (and (= nxt -1) (!= (load-u64 st 6144) 0) (!= (load-u64 pc (+ po 56)) 0)) 1 0))))
+        (if (= m 2)
+          (let ((t0 i64 (load-u64 meta 8)) (dl i64 (load-u64 meta 16)) (live i64 0) (d i64 0))
+            (while (< d 16)
+              (let ((s i64 (load-u32 st (shl d 8))))
+                (if (or (= s 1) (= s 2) (= s 4)) (progn (set! live 1) (set! d 16))))
+              (set! d (+ d 1)))
+            (if (and (!= dl 0) (or (u>= t0 dl) (= live 0)))
+              (progn
+                (put-u64! st 6144 1)
+                (return (bit-or 2 (if (and (u>= t0 dl) (!= live 0)) 1 0)))))
+            (return 0)))
+        (if (= m 3)
+          (let ((tk i64 (load-u64 meta 24)))
+            (put-u64! meta 0 (if (!= tk 0) (call-leaf kc2_udiv64 (* (load-u64 meta 8) 1000) tk) 0))
+            (put-u64! meta 8 (if (!= tk 0) (call-leaf kc2_udiv64 (* (load-u64 meta 16) 1000) tk) 0))
+            (return 0)))
+        (return -1)))
+
+    ;; Legacy domain lifecycle helper (op_d = op | (d << 8), a01 = (a0 & 0xffffffff) | (a1 << 32)):
+    ;; op=0 dom_end_locked(why, code) -> 1 if transitioned to DS_DEAD else 0;
+    ;; op=1 dom_irq_wake(which) -> 1 if woke else 0; op=2 send_wake -> 1 if woke else 0;
+    ;; op=3 reap_check -> 0 unused, 1 alive/needs_revoke, 2 dead; op=4 zero_dom_slot;
+    ;; op=5 block_wait(kind: 0=ipc_wait, >0=irq_wait=kind) -> sets DS_BLOCKED.
+    (def kc2_dom_misc_op ((doms (slice u8 mut)) (st (slice u8 mut)) (op_d i64) (a01 i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096)) (return 0))
+      (let* ((op i64 (bit-and op_d 255)) (d i64 (bit-and (shr op_d 8) 15))
+             (a0 i64 (bit-and a01 4294967295)) (a1 i64 (shr a01 32))
+             (o i64 (* d 1256)) (so i64 (shl d 8)) (sv i64 (load-u32 st so)))
+        (if (= op 0)
+          (if (and (!= (load-u32 doms (+ o 72)) 0) (or (= sv 1) (= sv 2) (= sv 4)))
+            (progn
+              (put-u32! doms (+ o 80) a0) (put-u32! doms (+ o 84) (bit-and a1 4294967295)) (put-u32! st so 5)
+              (return 1))
+            (return 0)))
+        (if (= op 1)
+          (if (and (= (load-u32 doms (+ o 88)) (+ a0 1)) (= sv 4))
+            (progn (put-u32! doms (+ o 88) 0) (return 1))
+            (return 0)))
+        (if (= op 2)
+          (if (and (!= (load-u32 doms (+ o 92)) 0) (= sv 4))
+            (progn (put-u32! doms (+ o 92) 0) (return 1))
+            (return 0)))
+        (if (= op 3)
+          (if (= (load-u32 doms (+ o 72)) 0) (return 0) (return (if (= sv 5) 2 1))))
+        (if (= op 4)
+          (let ((z i64 0))
+            (while (< z 1256) (put-u64! doms (+ o z) 0) (set! z (+ z 8)))
+            (return 0)))
+        (if (= op 5)
+          (progn
+            (if (= a0 0) (put-u32! doms (+ o 92) 1) (put-u32! doms (+ o 88) a0))
+            (put-u32! st so 4)
+            (return 0)))
+        (return 0)))))
+
+;; Part 4: ELF page-window copy and shell shoot-arm leaves.
+(def xa-kc2-core-ops-p4 ()
+  '(;; Copies one page window of ELF segment seg[0..40) (fo@0 va@8 fsz@16 pg@32) from img into dst[4096].
+    (def kc2_elf_page_copy ((img (slice u8)) (dst (slice u8 mut)) (seg (slice u8))) -> i64
+      (if (or (< (len dst) 4096) (< (len seg) 40)) (return -1))
+      (let* ((fo i64 (load-u64 seg 0)) (va i64 (load-u64 seg 8))
+             (fsz i64 (load-u64 seg 16)) (pg i64 (load-u64 seg 32))
+             (lo i64 (if (u> pg va) pg va))
+             (hi i64 (if (u< (+ pg 4096) (+ va fsz)) (+ pg 4096) (+ va fsz))))
+        (if (u> hi lo)
+          (let ((n i64 (- hi lo)) (doff i64 (- lo pg)) (soff i64 (+ fo (- lo va))) (i i64 0))
+            (if (or (> (+ doff n) 4096) (> (+ soff n) (len img))) (return -1))
+            (while (< i n) (put! dst (+ doff i) (at img (+ soff i))) (set! i (+ i 1)))))
+        (return 0)))
+
+    ;; Resets doms[d] end/ctx and arms st[d].state = DS_RUNNABLE(1) for kshell shoot_arm.
+    (def kc2_shell_shoot_arm ((doms (slice u8 mut)) (st (slice u8 mut)) (d i64) (hw i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< d 0) (>= d 16)) (return -1))
+      (let ((o i64 (* d 1256)) (so i64 (shl d 8)) (z i64 0))
+        (put-u32! doms (+ o 80) 0)
+        (while (< z 176) (put-u64! st (+ (+ so 80) z) 0) (set! z (+ z 8)))
+        (put-u64! st (+ so 216) (load-u64 doms (+ o 40)))
+        (put-u64! st (+ so 224) 51) (put-u64! st (+ so 232) 514)
+        (put-u64! st (+ so 240) 1075838976) (put-u64! st (+ so 248) 43)
+        (put-u64! st (+ so 152) (load-u64 doms (+ o 48)))
+        (put-u64! st (+ so 160) (load-u64 doms (+ o 56)))
+        (put-u64! st (+ so 168) (load-u64 doms (+ o 64)))
+        (put-u64! st (+ so 128) hw)
+        (put-u32! st so 1)
+        (return 0)))))
+
+;; Part 5: User-copy step, fault recorder, GPU commit prep, shell static messages, and kernel register tables.
+(def xa-kc2-core-ops-p5 ()
+  (list
+    ;; Computes next page-aligned chunk for dom_copy_user:
+    ;; Pre-loaded out[0..24): va@0 rem@8 to_user@16. Validates [va, va+rem) in [U_LO, U_HI) and looks up PTE in pt[4096].
+    ;; Writes pa_plus_off@0 take@8 into out[0..16); returns 1 ok, 0 fault.
+    '(def kc2_dom_copy_step ((pt (slice u8)) (out (slice u8 mut))) -> i64
+       (if (or (< (len pt) 4096) (< (len out) 24)) (return 0))
+       (let* ((va i64 (load-u64 out 0)) (rem i64 (load-u64 out 8)) (tw i64 (load-u64 out 16)))
+         (if (or (u< va 1073741824) (u>= va 1075838976) (u> rem (- 1075838976 va))) (return 0))
+         (let ((e i64 (load-u64 pt (shl (bit-and (shr va 12) 511) 3))))
+           (if (or (!= (bit-and e 5) 5) (and (!= tw 0) (= (bit-and e 2) 0))) (return 0))
+           (let* ((pa i64 (bit-and e 4503599627366400))
+                  (off i64 (bit-and va 4095))
+                  (rpg i64 (- 4096 off))
+                  (take i64 (if (u< rpg rem) rpg rem)))
+             (put-u64! out 0 (+ pa off))
+             (put-u64! out 8 take)
+             (return 1)))))
+
+    ;; Records Ring-3 fault metadata into doms[d] and checks moved-page tombstone directly in pt[4096].
+    ;; meta[0..32): d@0 vec@8 cr2@16 rip@24 (bit63 of d = capstone_mode).
+    '(def kc2_dom_fault_record ((doms (slice u8 mut)) (pt (slice u8)) (meta (slice u8))) -> i64
+       (if (or (< (len doms) 20096) (< (len pt) 4096) (< (len meta) 32)) (return -1))
+       (let* ((d0 i64 (load-u64 meta 0)) (d i64 (bit-and d0 15)) (capm i64 (bit-and (shr d0 63) 1))
+              (vec i64 (load-u64 meta 8)) (cr2 i64 (load-u64 meta 16)) (rip i64 (load-u64 meta 24))
+              (o i64 (* d 1256)) (mv i64 0))
+         (if (and (= vec 14) (u>= cr2 1073741824) (u< cr2 1075838976))
+           (if (= (load-u64 pt (shl (bit-and (shr cr2 12) 511) 3)) 512) (set! mv 1)))
+         (if (!= capm 0)
+           (progn (put-u64! doms (+ o 120) vec) (put-u64! doms (+ o 136) cr2) (put-u64! doms (+ o 144) rip))
+           (put-u32! doms (+ o 80) 2))
+         (put-u32! doms (+ o 96) mv)
+         (return mv)))
+
+    ;; Formats static shell messages (help/usage/errors/prompts) into out[0..256) by msg_id (0..8).
+    (list 'def 'kc2_fmt_shell_msg '((out (slice u8 mut)) (mid i64)) '-> 'i64
+      '(if (< (len out) 256) (return -1))
+      (list 'let '((p i64 0))
+        (xa-kc2-if-chain
+          (list (list '(= mid 0) (xa-kc2-lit "error: usage: sched <ms 1..60000> <counters 0..15> <quantum_us 50..100000>\n"))
+                (list '(= mid 1) (xa-kc2-lit "shoot result=skip reason=needs-2-cpus\n"))
+                (list '(= mid 2) (xa-kc2-lit "error: usage: shoot <iters 1..512>\n"))
+                (list '(= mid 3) (xa-kc2-lit "error: usage: spawn-elf <sector> <len> <caps> <aff> <a0> <a1> <a2> [peer] | spawn-mem <img> ...\n"))
+                (list '(= mid 4) (xa-kc2-lit "error: in-memory image index out of range\n"))
+                (list '(= mid 5) (xa-kc2-lit "error: usage: run <ms 1..120000> [quantum_us 50..100000]\n"))
+                (list '(= mid 6) (xa-kc2-lit "help smp prot witness sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n"))
+                (list '(= mid 7) (xa-kc2-lit "error: unknown command\n")))
+          (xa-kc2-lit "error: line too long\n"))
+        '(return p)))
+
+    ;; Computes VirtIO-GPU commit geometry for capstone_gpu_commit_user into out[0..48):
+    ;; Pre-loaded out[0..40): band@0 rx@8 ry@16 rw@24 rh@32 -> writes dst_base@0 row_bytes@8 rid@16 xy@24 wh@32 row_stride@40.
+    '(def kc2_kdev_gpu_commit_prep ((out (slice u8 mut))) -> i64
+       (if (< (len out) 48) (return -1))
+       (let* ((band i64 (load-u64 out 0)) (rx i64 (load-u64 out 8)) (ry i64 (load-u64 out 16))
+              (rw i64 (load-u64 out 24)) (rh i64 (load-u64 out 32))
+              (base i64 (if (= band 0) 37253120 37515264))
+              (rid i64 (if (= band 0) 1 2)))
+         (put-u64! out 0 (+ base (shl (+ (* ry 320) rx) 2)))
+         (put-u64! out 8 (shl rw 2))
+         (put-u64! out 16 rid)
+         (put-u64! out 24 (bit-or (shl rx 16) ry))
+         (put-u64! out 32 (bit-or (shl rw 16) rh))
+         (put-u64! out 40 1280)
+         (return 0)))))
+
+;; Full Unified Kernel Core Wave-16C Typed Alien-S leaf module (33 leaves).
+(def xa-kcore2-mod-src ()
+  (append (xa-kc2-prim-src) (xa-kc2-fmt-shell-p1) (xa-kc2-fmt-shell-p2)
+          (xa-kc2-fmt-dom-src) (xa-kc2-fmt-kern-p1) (xa-kc2-fmt-kern-p2)
+          (xa-kc2-core-ops-p1) (xa-kc2-core-ops-p2) (xa-kc2-core-ops-p3)
+          (xa-kc2-core-ops-p4) (xa-kc2-core-ops-p5)))
+
+;; Emits the Unified Kernel Core Wave-16C leaf blob (.alien.kern) and x86-64 MIR dump.
+(def xa-kcore2-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-kcore2-mod-src)) "capstone_kcore2_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the Unified Kernel Core Wave-16C AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-kcore2-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-kcore2-mod-src)) out))
