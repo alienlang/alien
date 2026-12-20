@@ -160,11 +160,11 @@
                      "--wasm-compact" "--wasm-min-pages" "8" "-O1" "--lib-dir" (cat root "/lib")
                      "--file" (cat app-dir "/mvc/alienpic_db_wasm.aln")
                      "--out-obj" (cat stage "/alienpic_db.wasm"))))
-    ;; 3. Generate square PWA icons
-    (let ((icon-bin (cat tmp "/gen_icons")))
-      (run-cmd (list "cc" "-O2" (cat app-dir "/gen_icons.c")
-                     "-lm" "-lz" "-o" icon-bin))
-      (run-cmd (list icon-bin icons-tmp)))
+    ;; 3. Generate square PWA icons in pure Alien (zero cc/zlib)
+    (let ((alien-run (let ((b (cat root "/build/alien-run")))
+                       (if (sh/file-p b) b "alien-run"))))
+      (run-cmd (list alien-run "--lib-dir" (cat root "/lib")
+                     (cat app-dir "/gen_icons.aln") icons-tmp)))
     ;; 4. Bundle 7 core ES modules into 1 alien_touch_web.mjs + stage stripped app glue/db/css
     (let* ((core-js-raw (bundle-core-js web-core))
            (glue-js-raw (rewrite-app-glue (read-file (cat app-dir "/web/alienpic_web.mjs"))))

@@ -105,9 +105,8 @@ build/alien-run --no-cache examples/touch/emit_bytecode.aln \
 The full `AlienPic` editorial asset library (240 bespoke 640x480 alien photos across 6 worlds plus 12 dedicated creator profile avatars) is checked in under [`examples/alienpic/assets/`](../alienpic/assets/) (`photo_0..239.jpg` and `avatar_0..11.jpg`; see [`examples/alienpic/README.md`](../alienpic/README.md)). For minimal synthetic smoke tests, you can also generate the 6 legacy deterministic alien-world PNGs:
 
 ```sh
-clang -std=c11 -O2 -Wall -Wextra -Werror examples/touch/alienpic_gen_assets.c \
-  -lz -lm -o /tmp/alien-touch-artifacts/alienpic_gen_assets
-/tmp/alien-touch-artifacts/alienpic_gen_assets /tmp/alien-touch-artifacts
+build/alien-run --lib-dir lib examples/touch/alienpic_gen_assets.aln \
+  /tmp/alien-touch-artifacts
 ```
 
 Slab footprint presets in `ext/touch/core/am_runtime.h` (`AM_SLAB_WIDGET` < 1 MiB for widgets/App Clips/`wasm32`, `AM_SLAB_COMPACT` < 4 MiB, `AM_SLAB_FEED` < 8 MiB for 10K-row feeds like `alienpic.aln`, `AM_SLAB_MAX` ~114 MiB) produce byte-identical AMBP output and compile freestanding to `wasm32-unknown-unknown`.
