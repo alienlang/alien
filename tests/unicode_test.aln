@@ -648,6 +648,42 @@
         ((fx>= (cdr (car r)) 0) (cat "FAIL " (car (car r)) " check " (str (cdr (car r)))))
         (t (report (cdr r)))))
 
+;; Verifies zero-alloc strict-slice valid-to and count-cps across 0..35B lengths with poison bytes right at hi < len(s).
+(def- utf8-slice-boundary-ok? ((k i64)) -> bool
+  (if (fx> k 35) t
+    (let* ((pad (rep "a" k))
+           (ff (bytes-byte 255))
+           (s-asc (cat ff pad ff (bytes-byte 128) (bytes-byte 192) (bytes-byte 175)))
+           (hi (fx+ 1 k))
+           (u8-ok (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (s-u8 (cat ff pad u8-ok ff))
+           (hi-u8 (fx+ hi 9))
+           (s-trunc (cat ff pad (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+           (hi-trunc (fx+ hi 2))
+           (s-ctl (cat ff pad (bytes-byte 0) (bytes-byte 31) (bytes-byte 127) ff))
+           (hi-ctl (fx+ hi 3)))
+      (and (fx= (u8/valid-to s-asc 1 hi) hi)
+           (fx= (u8/count-cps s-asc 1 hi 0) k)
+           (fx= (u8/valid-to s-u8 1 hi-u8) hi-u8)
+           (fx= (u8/count-cps s-u8 1 hi-u8 0) (fx+ k 3))
+           (fx= (u8/valid-to s-trunc 1 hi-trunc) hi)
+           (fx= (u8/valid-to s-ctl 1 hi-ctl) hi-ctl)
+           (fx= (u8/count-cps s-ctl 1 hi-ctl 0) (fx+ k 3))
+           (utf8-slice-boundary-ok? (fx+ k 1))))))
+
+;; Verifies O(1) stack on alternating ASCII + non-ASCII strict sub-slices (guards --wasm-no-tail-call / --wasm-embedded).
+(def- utf8-slice-stack-ok? () -> bool
+  (let* ((e2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (s1 (cat (rep (cat (rep "a" 22) e2) 32768) (bytes-byte 255)))
+         (s2 (cat (rep (cat (rep "a" 16) e2) 32768) "zz"))
+         (hi2 (fx- (len s2) 1)))
+    (and (fx= (u8/valid-to s1 0 786432) 786432)
+         (fx= (u8/valid-to s1 0 (len s1)) 786432)
+         (fx= (u8/count-cps s1 0 786432 0) 753664)
+         (fx= (u8/valid-to s2 0 hi2) hi2)
+         (fx= (u8/count-cps s2 0 hi2 0) (fx+ (fx* 17 32768) 1)))))
+
 ;; Runs the conformance files and the unit sections.
 (def main () -> str (!io !fs-ro)
   (let* ((nt (normalization-test))
@@ -655,6 +691,8 @@
          (cf (case-folding-test))
          (sc (special-casing-test))
          (wp (word-path-test))
+         (sb (utf8-slice-boundary-ok? 0))
+         (ss (utf8-slice-stack-ok?))
          (unit (report (unit-tests)))
          (lic (license-ok?)))
     (cond ((not nt) "FAIL NormalizationTest.txt")
@@ -663,5 +701,7 @@
           ((not cf) "FAIL CaseFolding.txt")
           ((not sc) "FAIL SpecialCasing.txt")
           ((not wp) "FAIL word fast paths")
+          ((not sb) "FAIL utf8 strict-slice boundary regressions")
+          ((not ss) "FAIL utf8 strict-slice alternating stack-safety regressions")
           ((fx> (len unit) 0) unit)
           (t "ALL_TESTS_PASSED"))))

@@ -178,35 +178,62 @@
            (fxor (fxor (fxor 240 (fxshr cp 18)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
                  (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
 
-  ;; Cold helper for bounded valid-to slices (0 <= i < n < len s): slices once so valid-to stays tail-call fast.
-  (def- valid-slice ((s str) (i i64) (n i64)) -> i64
-    (fx+ i (valid-word (sub s i n) 0 (fx- n i))))
+  ;; High-bit broadcast constant 0x8080808080808080 for bounded 8-byte/16-byte u64 ASCII SWAR scans.
+  (defmacro swar8-msb ()
+    `(u64* (u64 72340172838076673) (u64 128)))
+
+  ;; Self-tail-recursive 16-byte (2x u64) SWAR ASCII scan over s[i..n) where lim16 = n - 16 (zero loads >= n; O(1) stack).
+  ;; Skips full 16B ASCII chunks and returns the first non-ASCII byte in the stopping 16B block, or i when i > lim16.
+  (def- ascii16-skip ((s str) (i i64) (lim16 i64)) -> i64
+    (if (fx<= i lim16)
+      (let* ((w0 (bytes-u64-at s i))
+             (w1 (bytes-u64-at s (fx+ i 8)))
+             (msb (swar8-msb)))
+        (if (u64= (u64-and (u64-or w0 w1) msb) (u64 0))
+          (ascii16-skip s (fx+ i 16) lim16)
+          (let ((m0 (u64-and w0 msb)))
+            (if (not (u64= m0 (u64 0)))
+              (fx+ i (fxshr (i64-ctz m0) 3))
+              (fx+ (fx+ i 8) (fxshr (i64-ctz (u64-and w1 msb)) 3))))))
+      i))
 
   ;; End of the well-formed prefix of s[i..n): n, or the offset of the first ill-formed sequence.
-  ;; Uses 4-byte word ASCII + AVX2 bytes-find-non-ascii and word-at-a-time 2/3-byte validation;
-  ;; bounded slices (0 <= i < n < len s) delegate to valid-slice so whole-string calls stay tail-call fast.
+  ;; Whole-suffix calls use 16B u64 SWAR + AVX2/NEON bytes-find-non-ascii; strict sub-slices (n < len s) use zero-alloc
+  ;; bounded 16B u64 SWAR (ascii16-skip, zero loads >= n, O(1) stack on every target).
   (def valid-to ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< n (len s)) (fx>= i 0) (fx< i n))
-      (valid-slice s i n)
-      (valid-word s i n)))
+    (valid-word s i n))
 
-  ;; Single-load 4-byte word UTF-8 validator while at least 4 bytes remain, entering SIMD on ASCII runs.
+  ;; Zero-alloc self-tail-recursive UTF-8 validator: 16B u64 SWAR + hardware bytes-find-non-ascii on whole suffixes or
+  ;; bounded ascii16-skip on strict sub-slices (zero loads >= n), plus paired 2/3-byte word checks (O(1) stack).
   (def- valid-word ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n)
       (valid-tail s i n)
       (let ((w (bytes-u32-at s i)))
         (cond
           ((fx= (fxand w 128) 0)
-           (valid-word s
-             (cond
-               ((fx= (fxand w 2155905152) 0)
-                (if (and (fx<= (fx+ i 8) n) (fx= (fxand (bytes-u32-at s (fx+ i 4)) 2155905152) 0))
-                  (bytes-find-non-ascii s (fx+ i 8))
-                  (fx+ i 4)))
-               ((fx> (fxand w 32768) 0) (fx+ i 1))
-               ((fx> (fxand w 8388608) 0) (fx+ i 2))
-               (t (fx+ i 3)))
-             n))
+           (cond
+             ((fx<= (fx+ i 16) n)
+              (let* ((w0 (bytes-u64-at s i))
+                     (w1 (bytes-u64-at s (fx+ i 8)))
+                     (msb (swar8-msb)))
+                (if (u64= (u64-and (u64-or w0 w1) msb) (u64 0))
+                  (valid-word s
+                    (if (fx= n (len s))
+                      (bytes-find-non-ascii s (fx+ i 16))
+                      (ascii16-skip s (fx+ i 16) (fx- n 16)))
+                    n)
+                  (let ((m0 (u64-and w0 msb)))
+                    (valid-word s
+                      (if (not (u64= m0 (u64 0)))
+                        (fx+ i (fxshr (i64-ctz m0) 3))
+                        (fx+ (fx+ i 8) (fxshr (i64-ctz (u64-and w1 msb)) 3)))
+                      n)))))
+             ((fx<= (fx+ i 8) n)
+              (let ((m0 (u64-and (bytes-u64-at s i) (swar8-msb))))
+                (if (u64= m0 (u64 0)) (valid-tail s (fx+ i 8) n) (valid-word s (fx+ i (fxshr (i64-ctz m0) 3)) n))))
+             (t
+              (let ((m4 (fxand w 2155905152)))
+                (if (fx= m4 0) (valid-tail s (fx+ i 4) n) (valid-word s (fx+ i (fxshr (i64-ctz m4) 3)) n))))))
           ((and (w2? w) (fx> (fxand w 30) 0))
            (let ((h1 (fxshr w 16)))
              (if (and (w2? h1) (fx> (fxand h1 30) 0))
@@ -219,7 +246,7 @@
                i)))
           (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-word s (fx+ i (fxand d 7)) n))))))))
 
-  ;; Byte-by-byte tail of valid-to for the final < 7 bytes of s[i..n).
+  ;; Byte-by-byte tail of valid-to for the final < 8 bytes of s[i..n).
   (def- valid-tail ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
@@ -238,21 +265,21 @@
              i))
           (t (let ((d (dec s i n))) (if (fx< d 0) i (valid-tail s (fx+ i (fxand d 7)) n))))))))
 
-  ;; Number of scalars in well-formed s[i..n): skips sustained ASCII runs via SIMD bytes-find-non-ascii when
-  ;; scanning to (len s), and counts non-continuation bytes 7 at a time via hardware i64-popcnt on non-ASCII.
+  ;; Number of scalars in well-formed s[i..n): skips sustained ASCII runs via SIMD bytes-find-non-ascii on whole
+  ;; suffixes or bounded ascii16-skip on strict slices (O(1) stack), and counts non-continuation bytes 8 at a time via i64-popcnt.
   (def count-cps ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
-      ((fx<= (fx+ i 7) n)
-       (let ((w (bytes-u56-at s i)))
-         (if (fx= (fxand w 36170086419038336) 0)
-           (if (and (fx<= (fx+ i 14) n) (fx= (fxand (bytes-u56-at s (fx+ i 7)) 36170086419038336) 0))
-             (if (fx= n (len s))
-               (let ((j (bytes-find-non-ascii s i)))
-                 (count-cps s j n (fx+ acc (fx- j i))))
-               (count-cps s (fx+ i 14) n (fx+ acc 14)))
-             (count-cps s (fx+ i 7) n (fx+ acc 7)))
-           (let ((conts (i64-popcnt (fxand (fxand w 36170086419038336) (fxxor (fxshl w 1) -1)))))
-             (count-cps s (fx+ i 7) n (fx+ acc (fx- 7 conts)))))))
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i)) (msb (swar8-msb)))
+         (if (u64= (u64-and w msb) (u64 0))
+           (if (and (fx<= (fx+ i 16) n) (u64= (u64-and (bytes-u64-at s (fx+ i 8)) msb) (u64 0)))
+             (let ((j (if (fx= n (len s))
+                        (bytes-find-non-ascii s (fx+ i 16))
+                        (ascii16-skip s (fx+ i 16) (fx- n 16)))))
+               (count-cps s j n (fx+ acc (fx- j i))))
+             (count-cps s (fx+ i 8) n (fx+ acc 8)))
+           (let ((conts (i64-popcnt (u64-and (u64-and w msb) (u64-not (u64-shl w 1))))))
+             (count-cps s (fx+ i 8) n (fx+ acc (fx- 8 conts)))))))
       ((fx>= i n) acc)
       (t (count-cps s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1))))))
 
@@ -264,8 +291,7 @@
         ((fx>= j n) (res/Ok (strbuf-to-str (strbuf-push-slice! out s i n))))
         ((fx> (fx+ (fx+ (strbuf-len out) (fx- j i)) 3) (max-bytes)) (res/Err (limit-error)))
         (t (repair s (fx+ j (bad-len s j n)) n
-                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-slice! out s i j) 239) 191)
-                                      189))))))
+                   (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-slice! out s i j) 49135) 189))))))
 
   ;; s with every maximal ill-formed subpart replaced by U+FFFD (s itself when it is well-formed); Err only when
   ;; the repaired string would exceed 64 MiB.
