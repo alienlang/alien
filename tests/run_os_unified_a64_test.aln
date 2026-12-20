@@ -1042,13 +1042,15 @@
     (if (fx= (at ra 0) 0) pq-o
       (progn (print-err (cat "FAIL build-host-pq-x64-obj:\n" (at ra 2))) ""))))
 
-;; Compiles and executes host_test_a64_kernel linked with real x64_leaves.o + x64_hal_leaves.o +
-;; mldsa65-leaf.x64.o + user_a64_files.c (-DA64_USER_UNIT_TEST) against host-disk and k-elf.
+;; Compiles and executes host_test_a64_kernel (Pure-Alien .aln + thin host_test_a64_shim.c)
+;; linked with real x64_leaves.o + x64_hal_leaves.o + mldsa65-leaf.x64.o + user_a64_files.c
+;; (-DA64_USER_UNIT_TEST) against host-disk and k-elf.
 (def- compile-and-run-host-harness ((clang str) (as-bin str) (work str)
                                     (host-disk str) (k-elf str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((hal-dir (cat work "/hal"))
          (hal-x64-o (cat hal-dir "/x64_hal_leaves.o"))
          (files-host-o (cat work "/user_a64_files_host.o"))
+         (aln-host-o (cat work "/host_test_a64_kernel.o"))
          (host-bin (cat work "/host_test_a64_kernel"))
          (pq-x64-o (build-host-pq-x64-obj as-bin work))
          (r-as (if (not (equal pq-x64-o ""))
@@ -1062,22 +1064,29 @@
                          "-c" "examples/alien_os/unified_a64/user_a64_files.c"
                          "-o" files-host-o) "")
                  (vec 1 "" (cat "as x64_hal_leaves.S failed: " (at r-as 2)))))
-         (r-cc (if (fx= (at r-fh 0) 0)
+         (r-aln (if (fx= (at r-fh 0) 0)
+                  (sh/exec-timeout 120 nil
+                    (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/unified_a64"
+                          "--out-obj" aln-host-o
+                          "--file" "examples/alien_os/unified_a64/host_test_a64_kernel.aln") "")
+                  (vec 1 "" (cat "user_a64_files.c host compile failed: " (at r-fh 2)))))
+         (r-cc (if (fx= (at r-aln 0) 0)
                  (sh/exec-timeout 60 nil
                    (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_HOST_TEST"
                          "-I" "examples/alien_os/unified_a64"
-                         "examples/alien_os/unified_a64/host_test_a64_kernel.c"
+                         aln-host-o
+                         "examples/alien_os/unified_a64/host_test_a64_shim.c"
                          "examples/alien_os/unified_a64/kernel_a64.c"
                          "examples/alien_os/unified_a64/mmu_a64.c"
                          "examples/alien_os/unified_a64/virtio_mmio_a64.c"
                          "examples/alien_os/unified_a64/gicv3_a64.c"
                          files-host-o (cat work "/x64_leaves.o") hal-x64-o pq-x64-o
-                         "-o" host-bin) "")
-                 (vec 1 "" (cat "user_a64_files.c host compile failed: " (at r-fh 2))))))
+                         "-lm" "-lpthread" "-o" host-bin) "")
+                 (vec 1 "" (cat "host_test_a64_kernel.aln compile failed: " (at r-aln 2))))))
     (if (not (fx= (at r-cc 0) 0))
       (progn (print-err (cat "FAIL host harness compile:\n" (at r-cc 2))) 1)
       (let ((r-run (sh/exec-timeout 60 nil (list host-bin "--disk" host-disk "--kernel" k-elf) "")))
-        (if (fx= (at r-run 0) 0)
+        (if (and (fx= (at r-run 0) 0) (s/contains (at r-run 1) "PASS A64 Tier-2 host unit harness"))
           (progn (print (s/trim (at r-run 1))) 0)
           (progn (print-err (cat "FAIL Tier-2 host unit harness rc=" (str (at r-run 0)) "\n"
                                  (at r-run 1) (at r-run 2))) 1))))))
