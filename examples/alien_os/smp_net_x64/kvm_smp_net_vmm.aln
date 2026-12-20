@@ -2,12 +2,12 @@
 ;;; and final exit-verdict reporter for kvm_smp_net.
 
 (module kvm_smp_net_vmm
-  (export prepare-elf write-pvh-start-info report-final-verdict)
+  (export prepare-elf load-script write-pvh-start-info report-final-verdict)
 
-  (extern-c c-read-reg "ksn_read_reg_file" ((path c-str) (min-sz u64) (max-sz u64) (out-sz c-ptr)) -> c-ptr)
-  (extern-c c-free-ptr "ksn_free_ptr" ((p c-ptr)) -> void)
+  (import kvm_smp_net_kvm :as kvm)
+
   (extern-c c-elf-validate-loads "ksn_elf_validate_loads" ((img c-ptr) (sz u64) (entry u64)) -> c-ptr)
-  (extern-c c-elf-set-img "ksn_elf_set_image" ((img c-ptr) (sz u64) (entry u64)) -> void)
+  (extern-c c-init-com1 "ksn_init_com1" ((buf c-ptr) (n u64) (interactive i32) (quiet i32)) -> i32)
 
   ;; Result of scanning PT_NOTE / program headers for Xen PVH entry.
   (struct NoteScan (err str) (found bool) (entry i64))
@@ -113,34 +113,50 @@
                      (let ((es (ffi-read-cstr err-p 128)))
                        (cons (if (stringp es) es "invalid PT_LOAD") 0)))))))))))))
 
-  ;; Read and validate the ELF64 PVH kernel before /dev/kvm opens; prints diagnostics and returns 0 or -1.
-  (def prepare-elf ((path str)) -> i64 (!io !ffi)
-    (let ((sbuf (ffi-alloc-buf 8)))
-      (if (= sbuf 0)
-        -1
-        (let ((img (c-read-reg path 64 68157440 sbuf)))
-          (if (= img 0)
-            (let* ((ec (as-fx (ffi-read-u64 sbuf 0)))
-                   (why (cond
-                          ((fx= ec 1) "cannot open the kernel image")
-                          ((fx= ec 2) "kernel image is not a regular file of a plausible size")
-                          (t "short read of the kernel image"))))
-              (ffi-free-buf sbuf 8)
-              (print-err (cat "kvm_smp_net: bad ELF: " why))
+  ;; Read and validate the ELF64 PVH kernel before /dev/kvm opens; returns #(ok_code img sz entry).
+  (def prepare-elf ((path str)) -> (vec int) (!io !ffi)
+    (let* ((rf (kvm/read-reg-file path 64 68157440))
+           (img (at rf 0))
+           (sz (as-fx (at rf 1)))
+           (ec (as-fx (at rf 2))))
+      (if (not (fx= ec 0))
+        (let ((why (cond
+                     ((fx= ec 1) "cannot open the kernel image")
+                     ((fx= ec 2) "kernel image is not a regular file of a plausible size")
+                     (t "short read of the kernel image"))))
+          (print-err (cat "kvm_smp_net: bad ELF: " why))
+          (print-err (cat "kvm_smp_net: cannot load PVH ELF kernel " path))
+          (vec -1 0 0 0))
+        (let ((vr (validate-elf-buf img sz)))
+          (if (fx> (len (car vr)) 0)
+            (progn
+              (print-err (cat "kvm_smp_net: bad ELF: " (car vr)))
               (print-err (cat "kvm_smp_net: cannot load PVH ELF kernel " path))
-              -1)
-            (let* ((sz (as-fx (ffi-read-u64 sbuf 0)))
-                   (_ (ffi-free-buf sbuf 8))
-                   (vr (validate-elf-buf img sz)))
-              (if (fx> (len (car vr)) 0)
-                (progn
-                  (print-err (cat "kvm_smp_net: bad ELF: " (car vr)))
-                  (print-err (cat "kvm_smp_net: cannot load PVH ELF kernel " path))
-                  (c-free-ptr img)
-                  -1)
-                (progn
-                  (c-elf-set-img img sz (cdr vr))
-                  0))))))))
+              (ffi-free-buf img (fx+ sz 1))
+              (vec -1 0 0 0))
+            (vec 0 img sz (cdr vr)))))))
+
+  ;; Load script snapshot (regular file or inline text) or enable interactive COM1, then init signals/COM1.
+  (def load-script ((script-path str) (has-sp bool) (script-text str) (has-st bool) (quiet bool)) -> i64 (!io !ffi)
+    (let ((q (if quiet 1 0)))
+      (cond
+        (has-sp
+         (let* ((rf (kvm/read-reg-file script-path 0 16777216))
+                (ptr (at rf 0))
+                (slen (as-fx (at rf 1)))
+                (ec (as-fx (at rf 2))))
+           (if (not (fx= ec 0))
+             (progn (print-err (cat "kvm_smp_net: cannot read " script-path)) 1)
+             (as-fx (c-init-com1 ptr slen 0 q)))))
+        (has-st
+         (let* ((n (len script-text))
+                (buf (ffi-alloc-buf (fx+ n 1))))
+           (if (= buf 0) 1
+             (progn
+               (if (fx> n 0) (ffi-write-bytes buf n script-text) nil)
+               (ffi-write-u8 buf n 0)
+               (as-fx (c-init-com1 buf n 0 q))))))
+        (t (as-fx (c-init-com1 0 0 1 q))))))
 
   ;; Write Xen PVH v1 hvm_start_info (0x6000), 3-entry E820 memmap (0x6040), and cmdline (0x6100).
   (def write-pvh-start-info ((ram int) (cpus i64) (tsc-khz int)) -> bool !ffi

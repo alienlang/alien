@@ -7,13 +7,108 @@
   (import kvm_boot_vmm :as vmm)
   (import kvm_boot_warm :as warm)
 
-  (extern-c c-guest-ram-size "kb_guest_ram_size" () -> u64)
   (extern-c c-same-inode "kb_same_inode" ((a c-str) (b c-str)) -> i32)
   (extern-c c-is-exec-reg "kb_is_exec_reg_file" ((p c-str)) -> i32)
-  (extern-c c-pin-cpus "kb_pin_cpus" ((ncpus i32) (exact-only i32) (out-cpus c-ptr) (out-fb c-ptr)) -> i32)
+  (extern-c c-sched-affinity "kb_sched_affinity" ((is-set i32) (buf c-ptr) (sz u64)) -> i32)
   (extern-c c-spawn-mode "kb_bench_spawn_mode" ((unshare c-str) (base c-str) (out-ns c-ptr)) -> i32)
   (extern-c c-fork-mode "kb_bench_fork_mode" ((base c-str) (use-ns i32) (out-ns c-ptr)) -> i32)
-  (extern-c c-atomic-write "kb_atomic_write_file" ((path c-str) (data c-str) (dlen u64) (g1 c-str) (g2 c-str)) -> i32)
+
+  ;; True when CPU index c (0..1023) is set in a 128-byte Linux cpu_set_t buffer.
+  (def- cpuset-isset ((buf int) (c i64)) -> bool !ffi
+    (not (fx= (fxand (ffi-read-u32 buf (fxshl (fxshr c 5) 2)) (fxshl 1 (fxand c 31))) 0)))
+
+  ;; Set CPU index c (0..1023) in a 128-byte Linux cpu_set_t buffer.
+  (def- cpuset-set ((buf int) (c i64)) -> bool !ffi
+    (let ((off (fxshl (fxshr c 5) 2)))
+      (ffi-write-i32 buf off (fxor (ffi-read-u32 buf off) (fxshl 1 (fxand c 31))))
+      t))
+
+  ;; True when two 128-byte cpu_set_t buffers have identical 32-bit words.
+  (def- cpuset-eq ((a int) (b int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i 32) t)
+      ((not (fx= (ffi-read-u32 a (fxshl i 2)) (ffi-read-u32 b (fxshl i 2)))) nil)
+      (t (cpuset-eq a b (fx+ i 1)))))
+
+  ;; Populate preferred CPUs [12..12+ncpus) in req and out-cpus; returns t iff all are allowed in avail.
+  (def- fill-pref-cpus ((avail int) (req int) (out-cpus int) (i i64) (ncpus i64) (all-ok bool)) -> bool !ffi
+    (if (fx>= i ncpus)
+      all-ok
+      (let ((c (fx+ 12 i)))
+        (ffi-write-i32 out-cpus (fxshl i 2) c)
+        (cpuset-set req c)
+        (fill-pref-cpus avail req out-cpus (fx+ i 1) ncpus (and all-ok (cpuset-isset avail c))))))
+
+  ;; Scan CPUs 0..1023 for the first ncpus allowed in avail, recording them in req and out-cpus.
+  (def- fill-fb-cpus ((avail int) (req int) (out-cpus int) (c i64) (n i64) (ncpus i64)) -> i64 !ffi
+    (cond
+      ((or (fx>= c 1024) (fx>= n ncpus)) n)
+      ((cpuset-isset avail c)
+       (ffi-write-i32 out-cpus (fxshl n 2) c)
+       (cpuset-set req c)
+       (fill-fb-cpus avail req out-cpus (fx+ c 1) (fx+ n 1) ncpus))
+      (t (fill-fb-cpus avail req out-cpus (fx+ c 1) n ncpus))))
+
+  ;; Pin process to preferred CPUs [12..12+ncpus) or fallback CPUs; returns 0, -1, -2, -3, or -4.
+  (def- pin-cpus ((ncpus i64) (exact-only bool) (out-cpus int) (out-fb int)) -> i64 (!io !ffi)
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        -1
+        (let* ((avail buf)
+               (req (ffi-ptr-add buf 128))
+               (_ (ffi-write-i32 out-fb 0 0))
+               (rc
+                 (if (not (fx= (c-sched-affinity 0 avail 128) 0))
+                   (progn (print-err "kvm_boot: sched_getaffinity failed") -1)
+                   (let ((all-pref (fill-pref-cpus avail req out-cpus 0 ncpus t)))
+                     (cond
+                       (exact-only (if (cpuset-eq avail req 0) 0 -4))
+                       ((and (not all-pref)
+                             (progn (ffi-memset req 0 128)
+                                    (fx< (fill-fb-cpus avail req out-cpus 0 0 ncpus) ncpus)))
+                        -2)
+                       (t
+                        (if (not all-pref) (ffi-write-i32 out-fb 0 1) nil)
+                        (if (and (fx= (c-sched-affinity 1 req 128) 0)
+                                 (fx= (c-sched-affinity 0 avail 128) 0)
+                                 (cpuset-eq avail req 0))
+                          0 -3)))))))
+          (ffi-free-buf buf 256)
+          rc))))
+
+  ;; Encode raw bytes into lowercase hex for temporary file naming.
+  (def- hex-encode-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s))
+      (bytes-concat (reverse acc))
+      (let* ((b (byte s i))
+             (hi (fxshr b 4))
+             (lo (fxand b 15))
+             (h "0123456789abcdef"))
+        (hex-encode-loop s (fx+ i 1)
+          (cons (sub h lo (fx+ lo 1)) (cons (sub h hi (fx+ hi 1)) acc))))))
+
+  ;; Write JSON report atomically via sibling temp file, verifying destination does not alias inputs.
+  (def- atomic-write-file ((path str) (data str) (g1 str) (g2 str)) -> bool (!io !fs-ro !fs !try !ffi)
+    (let* ((tmp (cat path ".tmp." (hex-encode-loop (sys-random-bytes 8) 0 nil)))
+           (wr (xa-try (lambda () (write-file tmp data)))))
+      (cond
+        ((not (and (vecp wr) (fx>= (len wr) 1) (eq (at wr 0) 'ok)))
+         (print-err (cat "kvm_boot: write json output '" path "' failed"))
+         (xa-try (lambda () (sys-unlink tmp)))
+         nil)
+        ((or (and (fx> (len g1) 0) (not (fx= (c-same-inode g1 path) 0)))
+             (and (fx> (len g2) 0) (not (fx= (c-same-inode g2 path) 0))))
+         (print-err "kvm_boot: benchmark input and JSON destination must be distinct")
+         (xa-try (lambda () (sys-unlink tmp)))
+         nil)
+        (t
+         (let ((rr (xa-try (lambda () (sys-rename tmp path)))))
+           (if (and (vecp rr) (fx>= (len rr) 1) (eq (at rr 0) 'ok))
+             t
+             (progn
+               (print-err (cat "kvm_boot: rename json output '" path "' failed"))
+               (xa-try (lambda () (sys-unlink tmp)))
+               nil)))))))
 
   ;; Locate an executable unshare binary across standard system directories, or "".
   (def- find-unshare-bin () -> str !ffi
@@ -72,10 +167,10 @@
               (cons 0 (make-SuiteMeta uok1 uskip1 cok1 cskip1 dbytes 0 0 0))))))))
 
   ;; Run the untimed cold + Linux baseline warmup round; updates unshare/clone skip status on denial.
-  (def- run-cold-warmup ((kern str) (disk str) (base str) (un-bin str)
+  (def- run-cold-warmup ((kvm-dev str) (kern str) (disk str) (base str) (un-bin str)
                          (do-cold bool) (do-warm bool) (has-base bool)
                          (sm SuiteMeta) (scratch int)) -> (pair i64 SuiteMeta) (!io !ffi)
-    (let ((rc0 (if do-cold (vmm/boot-bench-one kern disk (if do-warm 1 0) scratch) 0)))
+    (let ((rc0 (if do-cold (vmm/boot-bench-one kvm-dev kern disk (if do-warm 1 0) scratch) 0)))
       (if (not (fx= rc0 0))
         (cons rc0 sm)
         (let ((dbytes (if do-cold (ffi-read-u64 scratch 24) (SuiteMeta-disk-bytes sm))))
@@ -90,12 +185,12 @@
             (t (run-ns-warmup base un-bin sm dbytes scratch)))))))
 
   ;; Execute one arm of rotated round r, recording timestamps into sbuf; returns (rc . updated-pool).
-  (def- run-one-arm ((arm i64) (r i64) (kern str) (disk str) (base str) (un-bin str)
+  (def- run-one-arm ((arm i64) (r i64) (kvm-dev str) (kern str) (disk str) (base str) (un-bin str)
                      (do-cold bool) (do-warm bool) (has-base bool)
                      (sm SuiteMeta) (pool warm/WarmPool) (sbuf int) (scratch int)) -> (pair i64 warm/WarmPool) (!io !ffi)
     (cond
       ((and (fx= arm 0) do-cold)
-       (if (not (fx= (vmm/boot-bench-one kern disk (if do-warm 1 0) scratch) 0))
+       (if (not (fx= (vmm/boot-bench-one kvm-dev kern disk (if do-warm 1 0) scratch) 0))
          (progn (print-err (cat "kvm_boot: AlienOS VM boot failed at run " (str r))) (cons 1 pool))
          (progn
            (put-sample sbuf 0 r (ffi-read-u64 scratch 0))
@@ -137,23 +232,23 @@
       (t (cons 0 pool))))
 
   ;; Run inner arm rotation j in [0..n-arms) for measured round r.
-  (def- run-round-arms ((r i64) (j i64) (n-arms i64) (kern str) (disk str) (base str) (un-bin str)
+  (def- run-round-arms ((r i64) (j i64) (n-arms i64) (kvm-dev str) (kern str) (disk str) (base str) (un-bin str)
                         (do-cold bool) (do-warm bool) (has-base bool)
                         (sm SuiteMeta) (pool warm/WarmPool) (sbuf int) (scratch int)) -> (pair i64 warm/WarmPool) (!io !ffi)
     (if (fx>= j n-arms) (cons 0 pool)
       (let* ((arm (mod (fx+ r j) n-arms))
-             (rr (run-one-arm arm r kern disk base un-bin do-cold do-warm has-base sm pool sbuf scratch)))
+             (rr (run-one-arm arm r kvm-dev kern disk base un-bin do-cold do-warm has-base sm pool sbuf scratch)))
         (if (not (fx= (car rr) 0)) rr
-          (run-round-arms r (fx+ j 1) n-arms kern disk base un-bin do-cold do-warm has-base sm (cdr rr) sbuf scratch)))))
+          (run-round-arms r (fx+ j 1) n-arms kvm-dev kern disk base un-bin do-cold do-warm has-base sm (cdr rr) sbuf scratch)))))
 
   ;; Run all 31 rotated measurement rounds.
-  (def- run-samples-loop ((r i64) (n-arms i64) (kern str) (disk str) (base str) (un-bin str)
+  (def- run-samples-loop ((r i64) (n-arms i64) (kvm-dev str) (kern str) (disk str) (base str) (un-bin str)
                           (do-cold bool) (do-warm bool) (has-base bool)
                           (sm SuiteMeta) (pool warm/WarmPool) (sbuf int) (scratch int)) -> (pair i64 warm/WarmPool) (!io !ffi)
     (if (fx>= r 31) (cons 0 pool)
-      (let ((rr (run-round-arms r 0 n-arms kern disk base un-bin do-cold do-warm has-base sm pool sbuf scratch)))
+      (let ((rr (run-round-arms r 0 n-arms kvm-dev kern disk base un-bin do-cold do-warm has-base sm pool sbuf scratch)))
         (if (not (fx= (car rr) 0)) rr
-          (run-samples-loop (fx+ r 1) n-arms kern disk base un-bin do-cold do-warm has-base sm (cdr rr) sbuf scratch)))))
+          (run-samples-loop (fx+ r 1) n-arms kvm-dev kern disk base un-bin do-cold do-warm has-base sm (cdr rr) sbuf scratch)))))
 
   ;; Read procfs text file if present and readable; falls back to empty string on absence or read error.
   (def- read-proc-or-empty ((path str)) -> str (!fs-ro !try)
@@ -174,7 +269,7 @@
   ;; Assemble JSON arm entries, write JSON atomically, and print summary rows for boot+warm bench.
   (def- finish-boot-bench ((kern str) (disk str) (json-path str) (cpu0 i64) (cpu1 i64) (cpu-fb bool)
                            (do-cold bool) (do-warm bool) (has-base bool)
-                           (sm SuiteMeta) (sbuf int)) -> i64 (!io !fs-ro !try !ffi)
+                           (sm SuiteMeta) (sbuf int)) -> i64 (!io !fs-ro !fs !try !ffi)
     (let* ((cold-e (if do-cold
                      (list (fmt/make-ArmEntry "alienos_kvm_banner" "host-open-to-banner" (slot-stats sbuf 0))
                            (fmt/make-ArmEntry "alienos_kvm_ps" "host-open-to-ps" (slot-stats sbuf 1))
@@ -200,12 +295,12 @@
                      nil))
            (all-e (append cold-e (append warm-e base-e)))
            (meta (read-host-meta))
-           (gram (c-guest-ram-size))
+           (gram 8388608)
            (jtxt (fmt/format-boot-bench-json (car meta) (cdr meta) gram
                    cpu0 cpu1 cpu-fb (SuiteMeta-disk-bytes sm)
                    do-warm (SuiteMeta-w-rounds sm) (SuiteMeta-msr-cnt sm) (SuiteMeta-w-pages sm) all-e))
            (g2 (if do-warm disk "")))
-      (if (not (fx= (c-atomic-write json-path jtxt (len jtxt) kern g2) 0))
+      (if (not (atomic-write-file json-path jtxt kern g2))
         1
         (progn
           (fmt/print-boot-summary gram cpu0 cpu1 cpu-fb do-cold do-warm
@@ -214,11 +309,11 @@
           0))))
 
   ;; Run warm checkpoint init, rotated 31-round samples, teardown, and report emission.
-  (def- run-bench-after-warmup ((kern str) (disk str) (base str) (json-path str) (un-bin str)
+  (def- run-bench-after-warmup ((kvm-dev str) (kern str) (disk str) (base str) (json-path str) (un-bin str)
                                 (cpu0 i64) (cpu1 i64) (cpu-fb bool)
                                 (do-cold bool) (do-warm bool) (has-base bool)
-                                (sm1 SuiteMeta) (buf int) (scratch int)) -> i64 (!io !fs-ro !try !ffi)
-    (let ((winit (if do-warm (warm/warm-init-all kern disk (if cpu-fb 0 1)) (cons 0 (warm/empty-warm-pool)))))
+                                (sm1 SuiteMeta) (buf int) (scratch int)) -> i64 (!io !fs-ro !fs !try !ffi)
+    (let ((winit (if do-warm (warm/warm-init-all kvm-dev kern disk (if cpu-fb 0 1)) (cons 0 (warm/empty-warm-pool)))))
       (if (not (fx= (car winit) 0))
         (progn (ffi-free-buf buf 160) (car winit))
         (let* ((pool0 (cdr winit))
@@ -228,7 +323,7 @@
                       (SuiteMeta-cl-ok sm1) (SuiteMeta-cl-skip sm1) dbytes msrs 0 0))
                (sbuf (ffi-alloc-buf 3224))
                (n-arms (if do-warm 8 5))
-               (sres (run-samples-loop 0 n-arms kern disk base un-bin do-cold do-warm has-base sm2 pool0 sbuf scratch))
+               (sres (run-samples-loop 0 n-arms kvm-dev kern disk base un-bin do-cold do-warm has-base sm2 pool0 sbuf scratch))
                (src (car sres))
                (fin (if do-warm (warm/warm-finish-all (cdr sres)) (cons 0 0)))
                (wr (car fin))
@@ -244,8 +339,8 @@
           rc))))
 
   ;; Execute the pinned cold-boot / warm-VM / Linux-baseline benchmark suite.
-  (def run-bench-suite ((kern str) (disk str) (base str) (json-path str)
-                        (do-cold bool) (do-warm bool)) -> i64 (!io !fs-ro !try !ffi)
+  (def run-bench-suite ((kvm-dev str) (kern str) (disk str) (base str) (json-path str)
+                        (do-cold bool) (do-warm bool)) -> i64 (!io !fs-ro !fs !try !ffi)
     (let ((has-base (fx> (len base) 0)))
       (cond
         ((and do-warm (not (fx= (c-same-inode disk json-path) 0)))
@@ -256,7 +351,7 @@
          (print-err (cat "kvm_boot: baseline '" base "' must be an executable regular file")) 1)
         (t
          (let* ((buf (ffi-alloc-buf 160))
-                (rc-pin (c-pin-cpus 2 0 buf (ffi-ptr-add buf 8))))
+                (rc-pin (pin-cpus 2 nil buf (ffi-ptr-add buf 8))))
            (if (not (fx= rc-pin 0))
              (let* ((c0 (rd-i32 buf 0))
                     (c1 (rd-i32 buf 4))
@@ -277,15 +372,15 @@
                            (if (fx> (len un-bin) 0) "" "unshare not found")
                            t "" 0 0 0 0))
                     (wres (if (or do-cold has-base)
-                            (run-cold-warmup kern disk base un-bin do-cold do-warm has-base sm0 scratch)
+                            (run-cold-warmup kvm-dev kern disk base un-bin do-cold do-warm has-base sm0 scratch)
                             (cons 0 sm0))))
                (if (not (fx= (car wres) 0))
                  (progn (ffi-free-buf buf 160) (car wres))
-                 (run-bench-after-warmup kern disk base json-path un-bin cpu0 cpu1 cpu-fb
+                 (run-bench-after-warmup kvm-dev kern disk base json-path un-bin cpu0 cpu1 cpu-fb
                    do-cold do-warm has-base (cdr wres) buf scratch)))))))))
 
   ;; Execute the 4-CPU pinned user-ELF benchmark (--bench-user / --bench-user-fallback).
-  (def run-user-bench ((kern str) (disk str) (json-path str) (allow-fb bool)) -> i64 (!io !fs-ro !try !ffi)
+  (def run-user-bench ((kvm-dev str) (kern str) (disk str) (json-path str) (allow-fb bool)) -> i64 (!io !fs-ro !fs !try !ffi)
     (cond
       ((not (fx= (c-same-inode disk json-path) 0))
        (print-err "kvm_boot: user benchmark disk and JSON destination must be distinct") 1)
@@ -298,7 +393,7 @@
               (p-dsk (ffi-ptr-add buf 24))
               (p-sys (ffi-ptr-add buf 32))
               (p-mov (ffi-ptr-add buf 280))
-              (rc-pin (c-pin-cpus 4 (if allow-fb 0 1) p-cpus p-fb)))
+              (rc-pin (pin-cpus 4 (not allow-fb) p-cpus p-fb)))
          (if (not (fx= rc-pin 0))
            (progn
              (ffi-free-buf buf 544)
@@ -309,7 +404,7 @@
                  ((fx= rc-pin -2) "[SKIP] bench-user-fallback: fewer than four allowed CPUs")
                  (t "[SKIP] bench-user-fallback: could not pin the selected CPU set")))
              77)
-           (let ((rc (vmm/user-bench-run kern disk p-sys p-dsk)))
+           (let ((rc (vmm/user-bench-run kvm-dev kern disk p-sys p-dsk)))
              (if (not (fx= rc 0))
                (progn (ffi-free-buf buf 544) rc)
                (let* ((cpus (vec (rd-i32 p-cpus 0) (rd-i32 p-cpus 4)
@@ -319,11 +414,11 @@
                       (sys-arm (fmt/compute-arm-stats (read-u64-list-loop p-sys 30 nil)))
                       (mov-arm (fmt/compute-arm-stats (read-u64-list-loop p-mov 30 nil)))
                       (meta (read-host-meta))
-                      (gram (c-guest-ram-size))
+                      (gram 8388608)
                       (jtxt (fmt/format-user-bench-json (car meta) (cdr meta) gram
                               cpus allow-fb used-fb dbytes sys-arm mov-arm)))
                  (ffi-free-buf buf 544)
-                 (if (not (fx= (c-atomic-write json-path jtxt (len jtxt) disk kern) 0))
+                 (if (not (atomic-write-file json-path jtxt disk kern))
                    1
                    (progn
                      (fmt/print-user-summary cpus used-fb sys-arm mov-arm)

@@ -1,31 +1,22 @@
-;;; Pure-Alien KVM VM orchestration for kvm_boot: PVH start_info writer, vCPU run loop,
-;;; cold-boot benchmark arm, user-ELF benchmark arm, and interactive/script guest runner.
+;;; Pure-Alien KVM VM orchestration for kvm_boot: CPUID filtering, flat32 vCPU setup,
+;;; PVH start_info writer, vCPU run loop, cold-boot/user-ELF benchmark arms, and guest runner.
 
 (module kvm_boot_vmm
   (export
+    vm-ram vm-disk-size vm-mark-host-dirty fill-flat32-sregs vm-init-vcpu
     write-pvh-start-info vm-run-until boot-bench-one user-bench-run run-guest)
 
   (import kvm_boot_com1 :as com1)
 
   (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
   (extern-c c-stop-signal "kb_stop_signal" () -> i32)
-  (extern-c c-guest-ram-size "kb_guest_ram_size" () -> u64)
-  (extern-c c-vm-alloc "kb_vm_alloc" () -> c-ptr)
-  (extern-c c-vm-free "kb_vm_free" ((vm c-ptr)) -> void)
   (extern-c c-vm-create "kb_vm_create_mode"
-    ((vm c-ptr) (kern c-str) (disk c-str) (blk-slot i32) (legacy-used i32) (blk-stall i32)
-     (no-start-info i32) (mask-smap i32) (mask-umip i32) (ro i32) (hybrid i32)
-     (packed-tx i32)) -> i32)
+    ((vm c-ptr) (kvm-dev c-str) (kern c-str) (disk c-str) (flags i32)) -> i32)
   (extern-c c-vm-destroy "kb_vm_destroy" ((vm c-ptr)) -> void)
-  (extern-c c-vm-ram "kb_vm_ram" ((vm c-ptr)) -> c-ptr)
-  (extern-c c-vm-disk-size "kb_vm_disk_size" ((vm c-ptr)) -> u64)
-  (extern-c c-vm-mark-dirty "kb_vm_mark_host_dirty" ((vm c-ptr) (addr u64) (len u64)) -> void)
-  (extern-c c-vblk-live "kb_vblk_is_live" ((vm c-ptr)) -> i32)
-  (extern-c c-vblk-shutdown "kb_vblk_shutdown_state" ((vm c-ptr)) -> i32)
+  (extern-c c-kvm-ioctl "kb_kvm_ioctl" ((vm c-ptr) (op i32) (arg c-ptr)) -> i32)
   (extern-c c-vcpu-step "kb_vcpu_step" ((vm c-ptr) (out6 c-ptr)) -> i32)
-  (extern-c c-dump-regs "kb_vm_get_dump_regs" ((vm c-ptr) (out7 c-ptr)) -> void)
-  (extern-c c-read-reg-file "kb_read_reg_file" ((path c-str) (out-len c-ptr)) -> c-ptr)
-  (extern-c c-free-ptr "kb_free_ptr" ((p c-ptr)) -> void)
+  (extern-c c-open-reg-file "kb_open_reg_file" ((path c-str) (out-len c-ptr)) -> i32)
+  (extern-c c-close-fd "kb_close_fd" ((fd i32)) -> void)
   (extern-c c-arm-watchdog "kb_arm_watchdog" ((secs u32)) -> i32)
   (extern-c c-clear-alarm "kb_clear_alarm" () -> void)
   (extern-c c-tty-enter "kb_tty_enter" () -> i32)
@@ -33,6 +24,147 @@
 
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read guest RAM base pointer from Vm+16 (layout pinned by _Static_assert in kvm_boot.c).
+  (def vm-ram ((vm int)) -> int !ffi (ffi-read-u64 vm 16))
+
+  ;; Read backing disk byte length from Vm+40.
+  (def vm-disk-size ((vm int)) -> int !ffi (ffi-read-u64 vm 40))
+
+  ;; Mark guest physical pages [first..last] dirty in Vm.host_dirty (Vm+88, 256 B).
+  (def- mark-dirty-loop ((vm int) (p i64) (last i64)) -> bool !ffi
+    (if (fx> p last)
+      t
+      (let* ((off (fx+ 88 (fxshl (fxshr p 5) 2)))
+             (old (ffi-read-u32 vm off)))
+        (ffi-write-i32 vm off (fxor old (fxshl 1 (fxand p 31))))
+        (mark-dirty-loop vm (fx+ p 1) last))))
+
+  ;; Mark host-written guest RAM span [addr, addr+n) dirty when hybrid warm reset is active.
+  (def vm-mark-host-dirty ((vm int) (addr int) (n int)) -> bool !ffi
+    (let ((rw-end (ffi-read-u64 vm 56)))
+      (if (and (not (= rw-end 0)) (> n 0) (<= addr 8388608) (<= n (- 8388608 addr)))
+        (mark-dirty-loop vm (fxshr (as-fx addr) 12) (fxshr (as-fx (- (+ addr n) 1)) 12))
+        t)))
+
+  ;; Write one struct kvm_segment descriptor (24 B) at sr+off.
+  (def- write-seg ((sr int) (off i64) (lim i64) (sel i64) (typ i64)
+                   (pres i64) (db i64) (s i64) (g i64) (unusable i64)) -> bool !ffi
+    (ffi-write-i32 sr (fx+ off 8) lim)
+    (ffi-write-u16 sr (fx+ off 12) sel)
+    (ffi-write-u8 sr (fx+ off 14) typ)
+    (ffi-write-u8 sr (fx+ off 15) pres)
+    (ffi-write-u8 sr (fx+ off 17) db)
+    (ffi-write-u8 sr (fx+ off 18) s)
+    (ffi-write-u8 sr (fx+ off 20) g)
+    (ffi-write-u8 sr (fx+ off 22) unusable)
+    t)
+
+  ;; Populate flat 32-bit protected-mode segments and CR0=0x11 in struct kvm_sregs (312 B),
+  ;; preserving apic_base at offset 272.
+  (def fill-flat32-sregs ((sr int)) -> bool !ffi
+    (ffi-memset sr 0 272)
+    (ffi-memset (ffi-ptr-add sr 280) 0 32)
+    (write-seg sr 0 4294967295 8 11 1 1 1 1 0)
+    (write-seg sr 24 4294967295 16 3 1 1 1 1 0)
+    (write-seg sr 48 4294967295 16 3 1 1 1 1 0)
+    (write-seg sr 72 4294967295 16 3 1 1 1 1 0)
+    (write-seg sr 96 4294967295 16 3 1 1 1 1 0)
+    (write-seg sr 120 4294967295 16 3 1 1 1 1 0)
+    (write-seg sr 144 103 0 11 1 0 0 0 0)
+    (write-seg sr 168 0 0 2 0 0 0 0 1)
+    (ffi-write-u64 sr 224 17)
+    t)
+
+  ;; Filter KVM_GET_SUPPORTED_CPUID entries in-place for warm PV isolation and SMAP/UMIP masks.
+  (def- filter-cpuid-loop ((buf int) (i i64) (nent i64) (keep i64)
+                           (warm bool) (mask-smap bool) (mask-umip bool)) -> i64 !ffi
+    (if (fx>= i nent)
+      keep
+      (let* ((so (fx+ 8 (fx* i 40)))
+             (fn (ffi-read-u32 buf so))
+             (idx (ffi-read-u32 buf (fx+ so 4)))
+             (drop (and warm (or (and (fx>= fn 1073741824) (fx<= fn 1342177279)) (fx= fn 2147483658)))))
+        (if drop
+          (filter-cpuid-loop buf (fx+ i 1) nent keep warm mask-smap mask-umip)
+          (let ((doff (fx+ 8 (fx* keep 40))))
+            (if (not (fx= doff so)) (ffi-copy-at buf doff buf so 40) nil)
+            (if (and warm (or (fx= fn 10) (fx= fn 2147483682)))
+              (progn
+                (ffi-write-i32 buf (fx+ doff 12) 0)
+                (ffi-write-i32 buf (fx+ doff 16) 0)
+                (ffi-write-i32 buf (fx+ doff 20) 0)
+                (ffi-write-i32 buf (fx+ doff 24) 0))
+              nil)
+            (if (and warm (fx= fn 1))
+              (ffi-write-i32 buf (fx+ doff 20) (fxand (ffi-read-u32 buf (fx+ doff 20)) 2147483615))
+              nil)
+            (if (and warm (fx= fn 2147483649))
+              (ffi-write-i32 buf (fx+ doff 20) (fxand (ffi-read-u32 buf (fx+ doff 20)) 4286578683))
+              nil)
+            (if (and (fx= fn 7) (fx= idx 0))
+              (progn
+                (if mask-smap
+                  (ffi-write-i32 buf (fx+ doff 16) (fxand (ffi-read-u32 buf (fx+ doff 16)) 4293918719))
+                  nil)
+                (if mask-umip
+                  (ffi-write-i32 buf (fx+ doff 20) (fxand (ffi-read-u32 buf (fx+ doff 20)) 4294967291))
+                  nil))
+              nil)
+            (filter-cpuid-loop buf (fx+ i 1) nent (fx+ keep 1) warm mask-smap mask-umip))))))
+
+  ;; Query supported CPUID (retrying on E2BIG), apply policy filters, and install via KVM_SET_CPUID2.
+  (def- setup-vcpu-cpuid ((vm int) (nent i64) (attempt i64)
+                         (warm bool) (mask-smap bool) (mask-umip bool)) -> bool (!io !ffi)
+    (if (fx>= attempt 4)
+      (progn (print-err "kvm_boot: KVM_SET_CPUID2 failed") nil)
+      (let* ((sz (fx+ 8 (fx* nent 40)))
+             (buf (ffi-alloc-buf sz)))
+        (if (= buf 0)
+          nil
+          (progn
+            (ffi-write-i32 buf 0 nent)
+            (let ((grc (c-kvm-ioctl vm 4 buf)))
+              (cond
+                ((fx= grc 0)
+                 (let* ((got (ffi-read-u32 buf 0))
+                        (kept (filter-cpuid-loop buf 0 got 0 warm mask-smap mask-umip))
+                        (_ (ffi-write-i32 buf 0 kept))
+                        (src (c-kvm-ioctl vm 5 buf)))
+                   (ffi-free-buf buf sz)
+                   (if (fx= src 0) t (progn (print-err "kvm_boot: KVM_SET_CPUID2 failed") nil))))
+                ((fx= grc -2)
+                 (ffi-free-buf buf sz)
+                 (setup-vcpu-cpuid vm (fx* nent 2) (fx+ attempt 1) warm mask-smap mask-umip))
+                (t
+                 (ffi-free-buf buf sz)
+                 (print-err "kvm_boot: KVM_GET_SUPPORTED_CPUID failed")
+                 nil))))))))
+
+  ;; Configure warm PV CPUID enforcement, CPUID filters, flat32 sregs, and initial PVH entry regs.
+  (def vm-init-vcpu ((vm int) (warm bool) (no-start-info bool)
+                     (mask-smap bool) (mask-umip bool)) -> bool (!io !ffi)
+    (cond
+      ((and warm (not (fx= (c-kvm-ioctl vm 9 0) 0)))
+       (print-err "kvm_boot: KVM must enforce the warm PV CPUID mask") nil)
+      ((not (setup-vcpu-cpuid vm 256 0 warm mask-smap mask-umip)) nil)
+      (t
+       (let ((buf (ffi-alloc-buf 456)))
+         (if (= buf 0)
+           nil
+           (let* ((sr buf)
+                  (rg (ffi-ptr-add buf 312))
+                  (entry (ffi-read-u64 vm 64))
+                  (ok (and (fx= (c-kvm-ioctl vm 2 sr) 0)
+                           (fill-flat32-sregs sr)
+                           (fx= (c-kvm-ioctl vm 3 sr) 0)
+                           (progn
+                             (ffi-write-u64 rg 128 entry)
+                             (ffi-write-u64 rg 8 (if no-start-info 0 24576))
+                             (ffi-write-u64 rg 136 2)
+                             (fx= (c-kvm-ioctl vm 1 rg) 0)))))
+             (ffi-free-buf buf 456)
+             (if ok t (progn (print-err "kvm_boot: vCPU register init failed") nil))))))))
 
   ;; Format an unsigned 64-bit integer as fixed-width 16-digit lowercase 0x hex for crash diagnostics.
   (def- hex-u64-loop ((v int) (rem i64) (acc (list str))) -> str
@@ -42,21 +174,23 @@
              (ch (sub "0123456789abcdef" d (fx+ d 1))))
         (hex-u64-loop (/ v 16) (fx- rem 1) (cons ch acc)))))
 
-  ;; Format and print guest vCPU register snapshot to stderr.
+  ;; Format and print guest vCPU register snapshot to stderr using KVM_GET_REGS and KVM_GET_SREGS.
   (def- dump-vcpu-state ((vm int) (reason str)) -> bool (!io !ffi)
-    (let ((buf (ffi-alloc-buf 56)))
+    (let ((buf (ffi-alloc-buf 456)))
       (if (= buf 0)
         (progn (print-err (cat "kvm_boot: " reason)) nil)
-        (progn
-          (c-dump-regs vm buf)
-          (let ((rip (ffi-read-u64 buf 0))
-                (rsp (ffi-read-u64 buf 8))
-                (rax (ffi-read-u64 buf 16))
-                (cr0 (ffi-read-u64 buf 24))
-                (cr2 (ffi-read-u64 buf 32))
-                (cr3 (ffi-read-u64 buf 40))
-                (efer (ffi-read-u64 buf 48)))
-            (ffi-free-buf buf 56)
+        (let* ((rg buf)
+               (sr (ffi-ptr-add buf 144)))
+          (c-kvm-ioctl vm 0 rg)
+          (c-kvm-ioctl vm 2 sr)
+          (let ((rip (ffi-read-u64 rg 128))
+                (rsp (ffi-read-u64 rg 48))
+                (rax (ffi-read-u64 rg 0))
+                (cr0 (ffi-read-u64 sr 224))
+                (cr2 (ffi-read-u64 sr 232))
+                (cr3 (ffi-read-u64 sr 240))
+                (efer (ffi-read-u64 sr 264)))
+            (ffi-free-buf buf 456)
             (print-err (cat "kvm_boot: " reason
                             " (rip=" (hex-u64-loop rip 16 nil)
                             " rsp=" (hex-u64-loop rsp 16 nil)
@@ -70,17 +204,16 @@
   ;; Write Xen PVH v1 hvm_start_info, 2-entry E820 memmap, and optional cmdline into guest RAM.
   ;; Marks [0x6000, 0x7000) host-dirty for hybrid warm-reset tracking.
   (def write-pvh-start-info ((vm int) (cmdline str)) -> bool !ffi
-    (let* ((ram (c-vm-ram vm))
-           (ram-sz (c-guest-ram-size))
+    (let* ((ram (vm-ram vm))
            (has-cmd (fx> (len cmdline) 0))
            (p-info (ffi-ptr-add ram 24576))
            (p-map (ffi-ptr-add ram 24640))
            (p-cmd (ffi-ptr-add ram 24704)))
-      (c-vm-mark-dirty vm 24576 4096)
+      (vm-mark-host-dirty vm 24576 4096)
       (ffi-memset p-info 0 56)
       (ffi-memset p-map 0 48)
       (ffi-write-u64 p-map 0 0)
-      (ffi-write-u64 p-map 8 ram-sz)
+      (ffi-write-u64 p-map 8 8388608)
       (ffi-write-i32 p-map 16 1)
       (ffi-write-u64 p-map 24 4272947200)
       (ffi-write-u64 p-map 32 4096)
@@ -106,7 +239,7 @@
             (fx= (com1/Com1-stage u) 0)
             (fx= port 1021)
             (fx= dir 0)
-            (not (fx= (c-vblk-live vm) 0))))
+            (fx= (fxand (ffi-read-u32 vm 416) 15) 15)))
       ((fx= stop 2) (not (= (com1/Com1-t-banner u) 0)))
       ((fx= stop 3) (not (= (com1/Com1-t-ps u) 0)))
       ((fx= stop 4) (com1/com1-cur-ex-done-p u))
@@ -123,11 +256,14 @@
                        (str (com1/Com1-stage u))))
        1)
       (t
-       (let ((st (c-vblk-shutdown vm)))
+       (let ((stall-pending (ffi-read-u32 vm 488))
+             (stall (ffi-read-u32 vm 484))
+             (resets (ffi-read-u32 vm 492)))
          (cond
-           ((fx< st 0) (print-err "kvm_boot: guest shut down without resetting a stalled request") 1)
-           ((fx> st 0)
-            (print-err (cat "kvm_boot: blk-stall: " (str (fx- st 1)) " stalled request(s) reset by the guest"))
+           ((not (fx= stall-pending 0))
+            (print-err "kvm_boot: guest shut down without resetting a stalled request") 1)
+           ((not (fx= stall 0))
+            (print-err (cat "kvm_boot: blk-stall: " (str resets) " stalled request(s) reset by the guest"))
             0)
            (t 0))))))
 
@@ -171,8 +307,15 @@
          (dump-vcpu-state vm "unhandled exit")
          (cons 1 u))
         (t
-         (dump-vcpu-state vm (if (= (ffi-read-u64 evt 0) 0) "unmapped MMIO" "invalid virtio-mmio access"))
-         (cons 1 u)))))
+         (let* ((kind (ffi-read-u64 evt 0))
+                (rw (if (= (ffi-read-u64 evt 8) 0) "read" "write"))
+                (addr (ffi-read-u64 evt 16))
+                (mlen (ffi-read-u64 evt 24)))
+           (print-err (cat (if (= kind 0) "kvm_boot: unmapped MMIO " "kvm_boot: invalid virtio-mmio ")
+                           rw (if (= kind 0) " at " " at offset ") (hex-u64-loop addr 16 nil)
+                           " len=" (str mlen)))
+           (dump-vcpu-state vm (if (= kind 0) "unmapped MMIO" "invalid virtio-mmio access"))
+           (cons 1 u))))))
 
   ;; Run vCPU until stop condition (0=halt 1=pre-banner 2=banner 3=ps 4=exchange).
   (def vm-run-until ((vm int) (u com1/Com1) (stop i64) (sample-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
@@ -187,35 +330,39 @@
           res))))
 
   ;; Boot one fresh VM from before open(/dev/kvm) through banner, ps, and halt; writes 4 u64s to out4.
-  (def boot-bench-one ((kern str) (disk str) (ro i64) (out4 int)) -> i64 (!io !ffi)
-    (let ((vm (c-vm-alloc)))
+  (def boot-bench-one ((kvm-dev str) (kern str) (disk str) (ro i64) (out4 int)) -> i64 (!io !ffi)
+    (let ((vm (ffi-alloc-buf 512)))
       (if (= vm 0)
         1
         (let* ((t0 (c-now-ns))
-               (rc0 (c-vm-create vm kern disk 0 0 0 0 0 0 ro 0 1)))
-          (if (not (fx= rc0 0))
-            (progn (c-vm-free vm) rc0)
-            (let* ((_ (write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
-                   (u0 (com1/com1-init 2 "" t nil))
-                   (_ (com1/com1-sync-c-flags vm u0))
-                   (res (vm-run-until vm u0 0 0))
-                   (rc1 (car res))
-                   (u1 (cdr res))
-                   (dbytes (c-vm-disk-size vm)))
-              (c-vm-destroy vm)
-              (c-vm-free vm)
-              (if (not (fx= rc1 0))
-                rc1
-                (let ((tb (com1/Com1-t-banner u1))
-                      (tp (com1/Com1-t-ps u1)))
-                  (if (or (< tb t0) (< tp tb))
-                    (progn (print-err "kvm_boot: invalid bench timestamps") 1)
-                    (progn
-                      (ffi-write-u64 out4 0 (- tb t0))
-                      (ffi-write-u64 out4 8 (- tp t0))
-                      (ffi-write-u64 out4 16 (- tp tb))
-                      (ffi-write-u64 out4 24 dbytes)
-                      0))))))))))
+               (flags (if (not (fx= ro 0)) 1 0))
+               (rc0 (c-vm-create vm kvm-dev kern disk flags)))
+          (cond
+            ((not (fx= rc0 0)) (progn (ffi-free-buf vm 512) rc0))
+            ((not (vm-init-vcpu vm nil nil nil nil))
+             (progn (c-vm-destroy vm) (ffi-free-buf vm 512) 1))
+            (t
+             (let* ((_ (write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
+                    (u0 (com1/com1-init 2 "" t nil))
+                    (_ (com1/com1-sync-c-flags vm u0))
+                    (res (vm-run-until vm u0 0 0))
+                    (rc1 (car res))
+                    (u1 (cdr res))
+                    (dbytes (vm-disk-size vm)))
+               (c-vm-destroy vm)
+               (ffi-free-buf vm 512)
+               (if (not (fx= rc1 0))
+                 rc1
+                 (let ((tb (com1/Com1-t-banner u1))
+                       (tp (com1/Com1-t-ps u1)))
+                   (if (or (< tb t0) (< tp tb))
+                     (progn (print-err "kvm_boot: invalid bench timestamps") 1)
+                     (progn
+                       (ffi-write-u64 out4 0 (- tb t0))
+                       (ffi-write-u64 out4 8 (- tp t0))
+                       (ffi-write-u64 out4 16 (- tp tb))
+                       (ffi-write-u64 out4 24 dbytes)
+                       0)))))))))))
 
   ;; Build one ExchangeStep for user-ELF arm a (0=elf-bench-sys, 1=elf-bench-move).
   (def- user-arm-step ((arm i64) (timed bool) (round i64)) -> com1/ExchangeStep
@@ -244,41 +391,62 @@
       (fill-user-rounds v0 0)))
 
   ;; Run the single-VM user-ELF benchmark (elf-bench-sys and elf-bench-move, 1 warmup + 31 rotated rounds).
-  (def user-bench-run ((kern str) (disk str) (sys-mov-buf int) (dsk-out int)) -> i64 (!io !ffi)
-    (let ((vm (c-vm-alloc)))
+  (def user-bench-run ((kvm-dev str) (kern str) (disk str) (sys-mov-buf int) (dsk-out int)) -> i64 (!io !ffi)
+    (let ((vm (ffi-alloc-buf 512)))
       (if (= vm 0)
         1
-        (let ((rc0 (c-vm-create vm kern disk 0 0 0 0 0 0 1 0 0)))
-          (if (not (fx= rc0 0))
-            (progn (c-vm-free vm) rc0)
-            (let* ((_ (write-pvh-start-info vm "alienfs.defer"))
-                   (steps (build-user-steps))
-                   (u0 (com1/com1-init 2 "" nil nil))
-                   (_ (com1/com1-sync-c-flags vm u0))
-                   (u1 (cdr (com1/com1-with-exchanges u0 steps nil)))
-                   (res (vm-run-until vm u1 0 sys-mov-buf))
-                   (dbytes (c-vm-disk-size vm)))
-              (ffi-write-u64 dsk-out 0 dbytes)
-              (c-vm-destroy vm)
-              (c-vm-free vm)
-              (car res)))))))
+        (let ((rc0 (c-vm-create vm kvm-dev kern disk 1)))
+          (cond
+            ((not (fx= rc0 0)) (progn (ffi-free-buf vm 512) rc0))
+            ((not (vm-init-vcpu vm nil nil nil nil))
+             (progn (c-vm-destroy vm) (ffi-free-buf vm 512) 1))
+            (t
+             (let* ((_ (write-pvh-start-info vm "alienfs.defer"))
+                    (steps (build-user-steps))
+                    (u0 (com1/com1-init 2 "" nil nil))
+                    (_ (com1/com1-sync-c-flags vm u0))
+                    (u1 (cdr (com1/com1-with-exchanges u0 steps nil)))
+                    (res (vm-run-until vm u1 0 sys-mov-buf))
+                    (dbytes (vm-disk-size vm)))
+               (ffi-write-u64 dsk-out 0 dbytes)
+               (c-vm-destroy vm)
+               (ffi-free-buf vm 512)
+               (car res))))))))
 
-  ;; Load script snapshot if requested, returning (ok . script-str).
-  (def- load-script-snapshot ((path str)) -> (pair bool str) !ffi
+  ;; Load script snapshot via O_NONBLOCK regular-file fd and sys-fd-read-exact-ptr (16 MiB cap).
+  (def- load-script-snapshot ((path str)) -> (pair bool str) (!io !ffi)
     (let ((lbuf (ffi-alloc-buf 8)))
       (if (= lbuf 0)
         (cons nil "")
-        (let ((p (c-read-reg-file path lbuf)))
-          (if (= p 0)
+        (let ((fd (c-open-reg-file path lbuf)))
+          (if (fx< fd 0)
             (progn (ffi-free-buf lbuf 8) (cons nil ""))
-            (let* ((n (as-fx (ffi-read-u64 lbuf 0)))
-                   (s (if (fx> n 0) (ffi-read-str p n) "")))
-              (ffi-free-buf lbuf 8)
-              (c-free-ptr p)
-              (cons t s)))))))
+            (let* ((sz (ffi-read-u64 lbuf 0))
+                   (_ (ffi-free-buf lbuf 8)))
+              (cond
+                ((> sz 16777216)
+                 (print-err (cat "kvm_boot: script file '" path "' exceeds 16 MiB limit"))
+                 (c-close-fd fd)
+                 (cons nil ""))
+                ((= sz 0) (c-close-fd fd) (cons t ""))
+                (t
+                 (let* ((n (as-fx sz))
+                        (buf (ffi-alloc-buf n)))
+                   (if (= buf 0)
+                     (progn (c-close-fd fd) (cons nil ""))
+                     (let ((got (sys-fd-read-exact-ptr fd buf n)))
+                       (c-close-fd fd)
+                       (if (not (fx= got n))
+                         (progn
+                           (print-err (cat "kvm_boot: failed to read script '" path "'"))
+                           (ffi-free-buf buf n)
+                           (cons nil ""))
+                         (let ((s (ffi-read-str buf n)))
+                           (ffi-free-buf buf n)
+                           (cons t s))))))))))))))
 
   ;; Execute an interactive or scripted guest run with watchdog and raw-TTY teardown.
-  (def run-guest ((kern str) (disk str) (script-path str) (has-script bool)
+  (def run-guest ((kvm-dev str) (kern str) (disk str) (script-path str) (has-script bool)
                   (blk-slot i64) (legacy-used i64) (blk-stall i64)
                   (no-start-info i64) (mask-smap i64) (mask-umip i64)
                   (timeout-sec i64)) -> i64 (!io !ffi)
@@ -291,22 +459,28 @@
          (let ((tty-st (if has-script 0 (c-tty-enter))))
            (if (fx< tty-st 0)
              1
-             (let ((vm (c-vm-alloc)))
+             (let ((vm (ffi-alloc-buf 512)))
                (if (= vm 0)
                  (progn (if has-script (c-clear-alarm) nil) (c-tty-restore tty-st) 1)
-                 (let* ((rc0 (c-vm-create vm kern disk blk-slot legacy-used blk-stall
-                               no-start-info mask-smap mask-umip 0 0 0))
+                 (let* ((rc0 (c-vm-create vm kvm-dev kern disk 0))
                         (rc1
-                          (if (not (fx= rc0 0))
-                            rc0
-                            (let* ((cmd (if (not (fx= blk-stall 0)) "alienfs.defer" ""))
-                                   (_ (if (fx= no-start-info 0) (write-pvh-start-info vm cmd) nil))
-                                   (u0 (com1/com1-init (if has-script 1 0) (cdr sr) nil nil))
-                                   (_ (com1/com1-sync-c-flags vm u0))
-                                   (rr (vm-run-until vm u0 0 0)))
-                              (c-vm-destroy vm)
-                              (car rr)))))
-                   (c-vm-free vm)
+                          (cond
+                            ((not (fx= rc0 0)) rc0)
+                            ((not (vm-init-vcpu vm nil (not (fx= no-start-info 0))
+                                    (not (fx= mask-smap 0)) (not (fx= mask-umip 0))))
+                             (c-vm-destroy vm) 1)
+                            (t
+                             (ffi-write-i32 vm 476 blk-slot)
+                             (ffi-write-i32 vm 480 legacy-used)
+                             (ffi-write-i32 vm 484 blk-stall)
+                             (let* ((cmd (if (not (fx= blk-stall 0)) "alienfs.defer" ""))
+                                    (_ (if (fx= no-start-info 0) (write-pvh-start-info vm cmd) nil))
+                                    (u0 (com1/com1-init (if has-script 1 0) (cdr sr) nil nil))
+                                    (_ (com1/com1-sync-c-flags vm u0))
+                                    (rr (vm-run-until vm u0 0 0)))
+                               (c-vm-destroy vm)
+                               (car rr))))))
+                   (ffi-free-buf vm 512)
                    (if has-script (c-clear-alarm) nil)
                    (let ((rc2 (if (and (fx= (c-stop-signal) 14) (not (fx= rc1 0)))
                                 (progn

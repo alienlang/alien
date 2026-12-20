@@ -10,9 +10,33 @@
           init-floor-wctr! save-floor-file! init-tpm-state!
           save-tpm-nv-file! save-tpm-anchor-file!)
 
-  (extern-c c-atomic-write "atomic_write_file" ((path c-str) (buf c-ptr) (n u64)) -> i32)
+  (extern-c c-open-dir "dhw_blk_open_dir" ((dir c-str)) -> i32)
+  (extern-c c-flush-at "dhw_blk_flush_at" ((dirfd i32) (base c-str) (buf c-ptr) (n u64)) -> i32)
+  (extern-c c-close-fd "dhw_close_fd" ((fd i32)) -> void)
   (extern-c c-read-exact "dhw_read_exact_file_nofollow" ((path c-str) (buf c-ptr) (n u64)) -> i64)
   (extern-c c-path-exists "dhw_path_exists_lstat" ((path c-str)) -> i32)
+
+  ;; Scan backwards from idx for '/' (47); returns index or -1 if absent.
+  (def- rfind-slash ((s str) (idx i64)) -> i64
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (byte s idx) 47) idx)
+      (t (rfind-slash s (fx- idx 1)))))
+
+  ;; Atomically write buf[0..n) to path via pinned parent dirfd (tmp + fsync + renameat + dir fsync).
+  (def- atomic-write-path! ((path str) (buf int) (n i64)) -> bool !ffi
+    (let ((plen (len path)))
+      (if (fx= plen 0) t
+        (let* ((sl (rfind-slash path (fx- plen 1)))
+               (dir (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub path 0 sl))))
+               (base (if (fx< sl 0) path (sub path (fx+ sl 1) plen))))
+          (if (or (fx= (len base) 0) (fx> (len base) 255) (equal base ".") (equal base ".."))
+            nil
+            (let ((dfd (c-open-dir dir)))
+              (if (fx< dfd 0) nil
+                (let ((rc (c-flush-at dfd base buf n)))
+                  (c-close-fd dfd)
+                  (fx= rc 0)))))))))
 
   ;; Pure-Alien TPM NV & scratch state holding zero-GC binary image buffers and host file paths.
   ;; meta (256B): [0..8)=started flag, [8..20)=12B AOSF floor buf, [32..192)=160B TPM param scratch.
@@ -138,7 +162,7 @@
     (if (fx= (len path) 0) t
       (progn
         (ffi-write-i32 buf 1248 (ffi-crc32c buf 1248))
-        (fx= (c-atomic-write path buf 1256) 0))))
+        (atomic-write-path! path buf 1256))))
 
   ;; Return persisted wctr counter value for handle 0x01A1B00E when WRITTEN, else 0.
   (def- tpm-nv-get-wctr ((buf int)) -> int !ffi
@@ -184,7 +208,7 @@
           (ffi-write-u64 anc 24 (tpm-nv-get-wctr nv))
           (if (car dig) (ffi-write-bytes (ffi-ptr-add anc 32) 32 (cdr dig)) nil)
           (ffi-write-i32 anc 64 (ffi-crc32c anc 64))
-          (fx= (c-atomic-write path anc 72) 0)))))
+          (atomic-write-path! path anc 72)))))
 
   ;; Load optional 12-byte AOSF floor file with CRC-32C check; returns (cons ok init-wctr).
   (def init-floor-wctr! ((st TpmSt) (has-flr bool) (req-floor bool)) -> (pair bool i64) (!io !ffi)
@@ -212,7 +236,7 @@
           (ffi-write-bytes buf 4 "AOSF")
           (ffi-write-i32 buf 4 wctr)
           (ffi-write-i32 buf 8 (ffi-crc32c buf 8))
-          (fx= (c-atomic-write flr buf 12) 0)))))
+          (atomic-write-path! flr buf 12)))))
 
   ;; Verify loaded TpmNvImage against existing 72-byte AOSTPMA1 anchor file (anti-replay check).
   (def- check-anchor-state! ((st TpmSt) (has-anc bool) (req-tpm bool) (tpm-init bool)) -> bool (!io !ffi)

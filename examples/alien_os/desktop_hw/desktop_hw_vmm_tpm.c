@@ -35,38 +35,6 @@ int write_all_fd(int fd, const uint8_t *buf, size_t n) {
     return 0;
 }
 
-static int fsync_parent_dir(const char *path) {
-    char dir[PATH_MAX];
-    const char *slash = strrchr(path, '/');
-    if (!slash) { dir[0] = '.'; dir[1] = '\0'; }
-    else if (slash == path) { dir[0] = '/'; dir[1] = '\0'; }
-    else {
-        size_t dlen = (size_t)(slash - path);
-        if (dlen >= sizeof dir) return -1;
-        memcpy(dir, path, dlen);
-        dir[dlen] = '\0';
-    }
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return -1;
-    int frc = fsync(dfd), crc = close(dfd);
-    return (frc == 0 && crc == 0) ? 0 : -1;
-}
-
-int atomic_write_file(const char *path, const uint8_t *buf, size_t n) {
-    static unsigned tmp_seq = 0;
-    if (!path || !path[0]) return 0;
-    char tmp[PATH_MAX];
-    int pn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld.%u", path, (long)getpid(), tmp_seq++);
-    if (pn <= 0 || (size_t)pn >= sizeof tmp) return -1;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    int wrc = write_all_fd(fd, buf, n);
-    int frc = (wrc == 0) ? fsync(fd) : -1;
-    int crc = close(fd);
-    if (wrc != 0 || frc != 0 || crc != 0 || rename(tmp, path) != 0) { (void)unlink(tmp); return -1; }
-    return fsync_parent_dir(path);
-}
-
 int64_t dhw_read_exact_file_nofollow(const char *path, uint8_t *buf, uint64_t exact_len) {
     if (!path || !buf) return -1;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
