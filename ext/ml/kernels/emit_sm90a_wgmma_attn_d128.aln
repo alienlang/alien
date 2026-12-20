@@ -1,0 +1,756 @@
+;;; ext/ml/kernels/emit_sm90a_wgmma_attn_d128.aln -- Pure-Alien PTX emitter for Hopper sm_90a
+;;; 3-WG Warp-Specialized Ping-Pong FA3 (D=128, BM=128, BC=128, BF16 & FP8 E4M3).
+;;; 100% pure (--caps none, zero effects, zero !dyn).
+
+(module emit_sm90a_wgmma_attn_d128
+  (import emit_sm90a_wgmma_common :as c)
+  (import emit_sm90a_wgmma_attn_d128_ops :as ops)
+  (export emit-sm90a-ws-attn-d128!)
+
+  ;; Formats %<pfx>_<ks>_<ai> comma-space register list for ks in [0, n-ks), ai in [0, 4).
+  (def- push-ab-decl! ((sb !strbuf) (pfx str) (ks i64) (n-ks i64) (ai i64)) -> !strbuf
+    (cond
+      ((fx>= ks n-ks) sb)
+      ((fx>= ai 4) (push-ab-decl! sb pfx (fx+ ks 1) n-ks 0))
+      (t
+       (let* ((sep (if (and (fx= ks 0) (fx= ai 0)) "" ", "))
+              ((sb1 !strbuf) (strbuf-push-str! sb (cat sep pfx "_" (str ks) "_" (str ai)))))
+         (push-ab-decl! sb1 pfx ks n-ks (fx+ ai 1))))))
+
+  ;; Emits mbarrier.init sequence for D=128 FA3 (18 barriers for FP8, 16 for BF16).
+  (def- push-init-mb! ((sb !strbuf) (is-fp8 bool)) -> !strbuf
+    (let* ((mb-kf (if is-fp8 16 32))
+           (mb-vf (fx+ mb-kf 24))
+           (mb-ke (fx+ mb-vf 24))
+           (mb-ve (fx+ mb-ke 24))
+           (vf-cnt (if is-fp8 "128" "1"))
+           ((sb1 !strbuf)
+            (c/push-lines! sb
+              '("  @!%p_t0 bra L_MB_INIT_DONE;"
+                "  mbarrier.init.shared::cta.b64 [%r_mb], 1;"
+                "  mbarrier.init.shared::cta.b64 [%r_mb+8], 1;")))
+           ((sb2 !strbuf)
+            (if is-fp8
+              sb1
+              (c/push-lines! sb1
+                '("  mbarrier.init.shared::cta.b64 [%r_mb+16], 128;"
+                  "  mbarrier.init.shared::cta.b64 [%r_mb+24], 128;"))))
+           ((sb3 !strbuf) (push-init-mb-stg! sb2 0 mb-kf mb-vf mb-ke mb-ve vf-cnt))
+           ((sb4 !strbuf)
+            (if is-fp8
+              (c/push-lines! sb3
+                '("  mbarrier.init.shared::cta.b64 [%r_mb+112], 1;"
+                  "  mbarrier.init.shared::cta.b64 [%r_mb+120], 1;"
+                  "  mbarrier.init.shared::cta.b64 [%r_mb+128], 128;"
+                  "  mbarrier.init.shared::cta.b64 [%r_mb+136], 128;"))
+              sb3)))
+      (c/push-ln! sb4 "L_MB_INIT_DONE:")))
+
+  ;; Emits per-stage mbarrier.init lines for stages s in [0, 3).
+  (def- push-init-mb-stg! ((sb !strbuf) (s i64) (mb-kf i64) (mb-vf i64) (mb-ke i64) (mb-ve i64) (vf-cnt str)) -> !strbuf
+    (if (fx>= s 3)
+      sb
+      (let ((o (fx* s 8)))
+        (push-init-mb-stg!
+          (c/push-lines! sb
+            (list (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-kf o)) "], 1;")
+                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-vf o)) "], " vf-cnt ";")
+                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ke o)) "], 256;")
+                  (cat "  mbarrier.init.shared::cta.b64 [%r_mb+" (str (fx+ mb-ve o)) "], 256;")))
+          (fx+ s 1) mb-kf mb-vf mb-ke mb-ve vf-cnt))))
+
+  ;; Emits diagonal-XOR 4x4 prmt.b32 V-transpose inner loop for FP8 WG2 producer.
+  (def- push-fp8-vtr-go! ((sb !strbuf) (kh i64) (j i64)) -> !strbuf
+    (cond
+      ((fx>= kh 2) sb)
+      ((fx>= j 4) (push-fp8-vtr-go! sb (fx+ kh 1) 0))
+      (t
+       (let ((vr-base (fx* kh 4096))
+             (vt-base (fx* kh 8192)))
+         (push-fp8-vtr-go!
+           (c/push-lines! sb
+             (list (cat "  shl.b32 %r_blk, %r_w, 2; add.u32 %r_blk, %r_blk, " (str j) "; xor.b32 %r_blk, %r_blk, %r_dglo;")
+                   "  shr.u32 %r_c16, %r_blk, 2; and.b32 %r_sub, %r_blk, 3;"
+                   "  shl.b32 %r_t0, %r_c16, 10; shl.b32 %r_t1, %r_sub, 7; add.u32 %r_t0, %r_t0, %r_t1;"
+                   "  add.u32 %r_t0, %r_t0, %r_vrbase;"
+                   (cat "  ld.shared.b32 %r_v0, [%r_t0+" (str vr-base) "];")
+                   (cat "  ld.shared.b32 %r_v1, [%r_t0+" (str (fx+ vr-base 64)) "];")
+                   (cat "  ld.shared.b32 %r_v2, [%r_t0+" (str (fx+ vr-base 512)) "];")
+                   (cat "  ld.shared.b32 %r_v3, [%r_t0+" (str (fx+ vr-base 576)) "];")
+                   "  prmt.b32 %r_p0, %r_v0, %r_v1, 0x5140; prmt.b32 %r_p1, %r_v2, %r_v3, 0x5140;"
+                   "  prmt.b32 %r_p2, %r_v0, %r_v1, 0x7362; prmt.b32 %r_p3, %r_v2, %r_v3, 0x7362;"
+                   "  prmt.b32 %r_o0, %r_p0, %r_p1, 0x5410; prmt.b32 %r_o1, %r_p0, %r_p1, 0x7632;"
+                   "  prmt.b32 %r_o2, %r_p2, %r_p3, 0x5410; prmt.b32 %r_o3, %r_p2, %r_p3, 0x7632;"
+                   "  shl.b32 %r_sub4, %r_sub, 2;"
+                   "  xor.b32 %r_t0, %r_swe, %r_c16; shl.b32 %r_t0, %r_t0, 4; add.u32 %r_t0, %r_t0, %r_sub4; add.u32 %r_t0, %r_t0, %r_vtbase;"
+                   (cat "  st.shared.b32 [%r_t0+" (str vt-base) "], %r_o0; st.shared.b32 [%r_t0+" (str (fx+ vt-base 64)) "], %r_o1;")
+                   "  xor.b32 %r_t0, %r_swo, %r_c16; shl.b32 %r_t0, %r_t0, 4; add.u32 %r_t0, %r_t0, %r_sub4; add.u32 %r_t0, %r_t0, %r_vtbase;"
+                   (cat "  st.shared.b32 [%r_t0+" (str (fx+ vt-base 128)) "], %r_o2; st.shared.b32 [%r_t0+" (str (fx+ vt-base 192)) "], %r_o3;")))
+           kh (fx+ j 1))))))
+
+  ;; Emits FP8 WG2 producer body (3D TMA loads + 128-thread async V-transpose).
+  (def- push-fp8-producer! ((sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              '("L_PRODUCER:"
+                "  setmaxnreg.dec.sync.aligned.u32 40;"
+                "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_DONE;"
+                "  cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_hkv32, %rd_hkv;"
+                "  @!%p_lt0 bra L_P_START;"
+                "  add.u64 %rd_t0, %rd_qs, %rd_qtile; cvt.u32.u64 %r_qrow0, %rd_t0;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb], 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb];"
+                "  add.u32 %r_t0, %r_sm, 4096;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb];"
+                "  add.u32 %r_qrow0, %r_qrow0, 64; add.u32 %r_mb_cur, %r_mb, 8;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 8192;"
+                "  add.u32 %r_t0, %r_sm, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                "  add.u32 %r_t0, %r_sm, 12288;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                "  cvt.u32.u64 %r_krow, %rd_ks;"
+                "  add.u32 %r_mb_cur, %r_mb, 16;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
+                "  add.u32 %r_sm_off, %r_sm, 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_mb_cur, %r_mb, 112;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
+                "  add.u32 %r_sm_off, %r_sm, 114688;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "L_P_START:"
+                "  mov.u64 %rd_tile, 0;"
+                "L_PROD_LOOP:"
+                "  setp.ge.u64 %p0, %rd_tile, %rd_ntiles; @%p0 bra L_DONE;"
+                "  add.u64 %rd_tnxt, %rd_tile, 1;"
+                "  @!%p_lt0 bra L_P_TRANSPOSE;"
+                "  setp.ge.u64 %p0, %rd_tnxt, %rd_ntiles; @%p0 bra L_P_TRANSPOSE;"
+                "  cvt.u32.u64 %r_t0, %rd_tnxt; rem.u32 %r_stg2, %r_t0, 3;"
+                "  mul.lo.u64 %rd_t0, %rd_tnxt, 128; add.u64 %rd_t0, %rd_ks, %rd_t0; cvt.u32.u64 %r_krow, %rd_t0;"
+                "  setp.lt.u64 %p0, %rd_tnxt, 3; @%p0 bra L_P_LDK;"
+                "  sub.u32 %r_t1, %r_t0, 3; div.u32 %r_ph, %r_t1, 3; and.b32 %r_ph, %r_ph, 1;"
+                "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, 64; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb2 !strbuf) (c/push-mbar-wait! sb1 "L_P_WKE" "%r_mb_cur" "%r_ph"))
+           ((sb3 !strbuf)
+            (c/push-lines! sb2
+              '("L_P_LDK:"
+                "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, 16; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
+                "  mul.lo.u32 %r_sm_off, %r_stg2, 16384; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  and.b32 %r_vrs, %r_t0, 1;"
+                "  setp.lt.u64 %p0, %rd_tnxt, 2; @%p0 bra L_P_LDVR;"
+                "  sub.u32 %r_t1, %r_t0, 2; shr.u32 %r_ph, %r_t1, 1; and.b32 %r_ph, %r_ph, 1;"
+                "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_P_WVRE" "%r_mb_cur" "%r_ph"))
+           ((sb5 !strbuf)
+            (c/push-lines! sb4
+              '("L_P_LDVR:"
+                "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 112; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
+                "  mul.lo.u32 %r_sm_off, %r_vrs, 16384; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 114688;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "L_P_TRANSPOSE:"
+                "  cvt.u32.u64 %r_t0, %rd_tile; rem.u32 %r_stg, %r_t0, 3;"
+                "  and.b32 %r_vrs, %r_t0, 1; shr.u32 %r_ph2, %r_t0, 1; and.b32 %r_ph2, %r_ph2, 1;"
+                "  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 112; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_P_WVRF" "%r_mb_cur" "%r_ph2"))
+           ((sb7 !strbuf)
+            (c/push-lines! sb6
+              '("  setp.lt.u64 %p0, %rd_tile, 3; @%p0 bra L_P_DO_VTR;"
+                "  sub.u32 %r_t1, %r_t0, 3; div.u32 %r_ph, %r_t1, 3; and.b32 %r_ph, %r_ph, 1;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_P_WVE" "%r_mb_cur" "%r_ph"))
+           ((sb9 !strbuf)
+            (c/push-lines! sb8
+              '("L_P_DO_VTR:"
+                "  mul.lo.u32 %r_sm_vr, %r_vrs, 16384; add.u32 %r_sm_vr, %r_sm_vr, %r_sm; add.u32 %r_sm_vr, %r_sm_vr, 114688;"
+                "  mul.lo.u32 %r_sm_vt, %r_stg, 16384; add.u32 %r_sm_vt, %r_sm_vt, %r_sm; add.u32 %r_sm_vt, %r_sm_vt, 65536;"
+                "  and.b32 %r_dglo, %r_ltid, 15; shr.u32 %r_t0, %r_ltid, 4; and.b32 %r_pair, %r_t0, 1;"
+                "  shr.u32 %r_w, %r_ltid, 5;"
+                "  shl.b32 %r_dg, %r_pair, 4; or.b32 %r_dg, %r_dg, %r_dglo; shl.b32 %r_d, %r_dg, 2;"
+                "  mul.lo.u32 %r_vrbase, %r_pair, 8192; add.u32 %r_vrbase, %r_vrbase, %r_sm_vr;"
+                "  shl.b32 %r_t0, %r_dglo, 2; add.u32 %r_vrbase, %r_vrbase, %r_t0;"
+                "  shl.b32 %r_vtbase, %r_d, 6; add.u32 %r_vtbase, %r_vtbase, %r_sm_vt;"
+                "  and.b32 %r_swe, %r_dglo, 1; shl.b32 %r_swe, %r_swe, 1; or.b32 %r_swo, %r_swe, 1;")))
+           ((sb10 !strbuf) (push-fp8-vtr-go! sb9 0 0)))
+      (c/push-lines! sb10
+        '("  shl.b32 %r_t1, %r_vrs, 3; add.u32 %r_mb_cur, %r_mb, 128; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+          "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+          "  fence.proxy.async.shared::cta;"
+          "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+          "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+          "  mov.u64 %rd_tile, %rd_tnxt;"
+          "  bra L_PROD_LOOP;"))))
+
+  ;; Emits persistent work-tile decoder for BF16 D=128 FA3 (who is "P" or "C").
+  (def- push-bf16-decode! ((sb !strbuf) (who str)) -> !strbuf
+    (c/push-lines! sb
+      (list (cat "  @!%p_pers bra L_DEC_SINGLE_" who ";")
+            "  add.u32 %r_nqt, %r_qlen32, 127; shr.u32 %r_nqt, %r_nqt, 7;"
+            "  mov.u32 %r_grid, %nctaid.x;"
+            "  mov.u32 %r_ew, %r_widx;"
+            (cat "  @!%p_causal bra L_SN_OK_" who ";")
+            "  div.u32 %r_t0, %r_widx, %r_grid;"
+            (cat "  and.b32 %r_t1, %r_t0, 1; setp.eq.u32 %p0, %r_t1, 0; @%p0 bra L_SN_OK_" who ";")
+            "  mul.lo.u32 %r_t0, %r_t0, %r_grid; sub.u32 %r_t1, %r_nwork, %r_t0;"
+            "  min.u32 %r_t1, %r_t1, %r_grid;"
+            "  sub.u32 %r_ew, %r_widx, %r_t0; sub.u32 %r_t1, %r_t1, 1; sub.u32 %r_ew, %r_t1, %r_ew;"
+            "  add.u32 %r_ew, %r_t0, %r_ew;"
+            (cat "L_SN_OK_" who ":")
+            "  ld.param.s64 %rds_t, [p_H]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rd_H, %rds_t;"
+            "  ld.param.s64 %rds_t, [p_H_kv]; max.s64 %rds_t, %rds_t, 0; mov.b64 %rd_Hkv, %rds_t;"
+            "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+            "  cvt.u32.u64 %r_t0, %rd_G; cvt.u32.u64 %r_t1, %rd_H;"
+            (cat "  @%p_causal bra L_DEC_CAUSAL_" who ";")
+            "  mul.lo.u32 %r_t1, %r_t0, %r_nqt;"
+            "  div.u32 %r_t0, %r_ew, %r_t1; rem.u32 %r_t1, %r_ew, %r_t1;"
+            "  cvt.u32.u64 %r_h32, %rd_Hkv;"
+            "  div.u32 %r_hkv32, %r_t0, %r_h32; cvt.u64.u32 %rd_b, %r_hkv32;"
+            "  rem.u32 %r_hkv32, %r_t0, %r_h32; cvt.u64.u32 %rd_hkv, %r_hkv32;"
+            "  cvt.u32.u64 %r_t0, %rd_G;"
+            "  div.u32 %r_h32, %r_t1, %r_t0; cvt.u64.u32 %rd_qt_ord, %r_h32;"
+            "  rem.u32 %r_t1, %r_t1, %r_t0;"
+            "  mad.lo.u32 %r_h32, %r_hkv32, %r_t0, %r_t1; cvt.u64.u32 %rd_h, %r_h32;"
+            (cat "  bra L_DEC_DENSE_" who ";")
+            (cat "L_DEC_CAUSAL_" who ":")
+            "  ld.param.s64 %rds_t, [p_B]; max.s64 %rds_t, %rds_t, 0; cvt.u32.s64 %r_h32, %rds_t;"
+            "  mul.lo.u32 %r_h32, %r_h32, %r_t1;"
+            "  div.u32 %r_hkv32, %r_ew, %r_h32; rem.u32 %r_t0, %r_ew, %r_h32;"
+            "  sub.u32 %r_hkv32, %r_nqt, %r_hkv32; sub.u32 %r_hkv32, %r_hkv32, 1; cvt.u64.u32 %rd_qt_ord, %r_hkv32;"
+            "  div.u32 %r_h32, %r_t0, %r_t1; cvt.u64.u32 %rd_b, %r_h32;"
+            "  rem.u32 %r_h32, %r_t0, %r_t1; cvt.u64.u32 %rd_h, %r_h32;"
+            "  cvt.u32.u64 %r_t0, %rd_G; div.u32 %r_hkv32, %r_h32, %r_t0; cvt.u64.u32 %rd_hkv, %r_hkv32;"
+            (cat "L_DEC_DENSE_" who ":")
+            "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
+            "  cvt.u64.u32 %rd_qlen, %r_qlen32; cvt.u64.s32 %rd_klen, %r_klen32;"
+            "  mul.lo.u64 %rd_qs, %rd_b, %rd_qlen;"
+            "  mul.lo.u64 %rd_ks, %rd_b, %rd_klen;"
+            (cat "  bra L_DEC_NT_" who ";")
+            (cat "L_DEC_SINGLE_" who ":")
+            "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
+            (cat "L_DEC_NT_" who ":")
+            "  mov.u64 %rd_kmax, %rd_klen;"
+            (cat "  @!%p_causal bra L_NT_" who ";")
+            "  add.u64 %rd_t0, %rd_qtile, 128; add.u64 %rd_t0, %rd_t0, %rd_klen;"
+            "  setp.le.u64 %p0, %rd_t0, %rd_qlen;"
+            "  @%p0 mov.u64 %rd_kmax, 0;"
+            "  @!%p0 sub.u64 %rd_t0, %rd_t0, %rd_qlen;"
+            "  @!%p0 min.u64 %rd_kmax, %rd_klen, %rd_t0;"
+            (cat "L_NT_" who ":")
+            "  add.u64 %rd_ntiles, %rd_kmax, 127; shr.u64 %rd_ntiles, %rd_ntiles, 7;")))
+
+  ;; Emits persistent BF16 WG2 producer body (Q-prefetch overlap + 3-stage KV TMA ring).
+  (def- push-bf16-producer! ((sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              '("L_PRODUCER:"
+                "  setmaxnreg.dec.sync.aligned.u32 40;"
+                "  setp.ne.u32 %p0, %r_ltid, 0; @%p0 bra L_DONE;"
+                "  mov.u32 %r_qph, 0; mov.u32 %r_qfirst, 1;"
+                "  mov.u32 %r_pstg, 0; mov.u32 %r_pph, 0; mov.u32 %r_gkv, 0;"
+                "L_P_WORK:"
+                "  setp.ge.u32 %p0, %r_widx, %r_nwork; @%p0 bra L_DONE;")))
+           ((sb2 !strbuf) (push-bf16-decode! sb1 "P"))
+           ((sb3 !strbuf)
+            (c/push-lines! sb2
+              '("  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_P_NEXT_W;"
+                "  cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_hkv32, %rd_hkv;"
+                "  setp.ne.u32 %p0, %r_qfirst, 0; @%p0 bra L_P_LDQ;"
+                "  add.u32 %r_mb_cur, %r_mb, 16;")))
+           ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_P_WQE0" "%r_mb_cur" "%r_qph"))
+           ((sb5 !strbuf) (c/push-ln! sb4 "  add.u32 %r_mb_cur, %r_mb, 24;"))
+           ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_P_WQE1" "%r_mb_cur" "%r_qph"))
+           ((sb7 !strbuf)
+            (c/push-lines! sb6
+              '("  xor.b32 %r_qph, %r_qph, 1;"
+                "L_P_LDQ:"
+                "  mov.u32 %r_qfirst, 0;"
+                "  add.u64 %rd_t0, %rd_qs, %rd_qtile; cvt.u32.u64 %r_qrow0, %rd_t0;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb], 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb];"
+                "  add.u32 %r_t0, %r_sm, 8192;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb];"
+                "  add.u32 %r_qrow0, %r_qrow0, 64; add.u32 %r_mb_cur, %r_mb, 8;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 16384;"
+                "  add.u32 %r_t0, %r_sm, 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {0, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                "  add.u32 %r_t0, %r_sm, 24576;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_t0], [%rd_tmq, {64, %r_h32, %r_qrow0}], [%r_mb_cur];"
+                "  mov.u64 %rd_tile, 0;"
+                "L_PROD_LOOP:"
+                "  setp.ge.u64 %p0, %rd_tile, %rd_ntiles; @%p0 bra L_P_NEXT_W;"
+                "  mul.lo.u64 %rd_t0, %rd_tile, 128; add.u64 %rd_t0, %rd_ks, %rd_t0; cvt.u32.u64 %r_krow, %rd_t0;"
+                "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDK;"
+                "  xor.b32 %r_t0, %r_pph, 1;"
+                "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 80; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_P_WKE" "%r_mb_cur" "%r_t0"))
+           ((sb9 !strbuf)
+            (c/push-lines! sb8
+              '("L_P_LDK:"
+                "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 32; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 32768;"
+                "  mul.lo.u32 %r_sm_off, %r_pstg, 32768; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 32768;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmk, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  setp.lt.u32 %p0, %r_gkv, 3; @%p0 bra L_P_LDV;"
+                "  xor.b32 %r_t0, %r_pph, 1;"
+                "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb10 !strbuf) (c/push-mbar-wait! sb9 "L_P_WVE" "%r_mb_cur" "%r_t0"))
+           ((sb11 !strbuf)
+            (c/push-lines! sb10
+              '("L_P_LDV:"
+                "  shl.b32 %r_t1, %r_pstg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r_mb_cur], 32768;"
+                "  mul.lo.u32 %r_sm_off, %r_pstg, 32768; add.u32 %r_sm_off, %r_sm_off, %r_sm; add.u32 %r_sm_off, %r_sm_off, 131072;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {0, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u32 %r_sm_off, %r_sm_off, 16384;"
+                "  cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r_sm_off], [%rd_tmv, {64, %r_hkv32, %r_krow}], [%r_mb_cur];"
+                "  add.u64 %rd_tile, %rd_tile, 1; add.u32 %r_gkv, %r_gkv, 1;")))
+           ((sb12 !strbuf) (ops/push-d128-adv-stg! sb11 "%r_pstg" "%r_pph" "%r_pstg" "%r_pph")))
+      (c/push-lines! sb12
+        '("  bra L_PROD_LOOP;"
+          "L_P_NEXT_W:"
+          "  mov.u32 %r_t0, %nctaid.x; @!%p_pers mov.u32 %r_t0, 1;"
+          "  add.u32 %r_widx, %r_widx, %r_t0;"
+          "  bra L_P_WORK;"))))
+
+  ;; Emits FP8 grid setup (L2-GQA grid, dense/jagged range) for D=128 FA3.
+  (def- push-fp8-grid! ((sb !strbuf)) -> !strbuf
+    (c/push-lines! sb
+      '("  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
+        "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
+        "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
+        "  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+        "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
+        "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
+        "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
+        "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
+        "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
+        "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
+        "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
+        "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
+        "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
+        "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
+        "  @%p_dense bra L_DENSE_RANGE;"
+        "  shl.b64 %rd_t0, %rd_b, 2;"
+        "  add.u64 %rd_idx, %rd_cuq, %rd_t0;"
+        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
+        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
+        "  cvt.u64.s32 %rd_qs, %rs_s; cvt.u64.s32 %rd_qe, %rs_e;"
+        "  min.u64 %rd_qs, %rd_qs, %rd_totQ; min.u64 %rd_qe, %rd_qe, %rd_totQ;"
+        "  sub.u64 %rd_qlen, %rd_qe, %rd_qs;"
+        "  add.u64 %rd_idx, %rd_cuk, %rd_t0;"
+        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
+        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
+        "  cvt.u64.s32 %rd_ks, %rs_s; cvt.u64.s32 %rd_ke, %rs_e;"
+        "  min.u64 %rd_ks, %rd_ks, %rd_totK; min.u64 %rd_ke, %rd_ke, %rd_totK;"
+        "  sub.u64 %rd_klen, %rd_ke, %rd_ks;"
+        "  bra L_RANGE_OK;"
+        "L_DENSE_RANGE:"
+        "  div.u64 %rd_qlen, %rd_totQ, %rd_B; mul.lo.u64 %rd_qs, %rd_b, %rd_qlen; add.u64 %rd_qe, %rd_qs, %rd_qlen;"
+        "  div.u64 %rd_klen, %rd_totK, %rd_B; mul.lo.u64 %rd_ks, %rd_b, %rd_klen; add.u64 %rd_ke, %rd_ks, %rd_klen;"
+        "L_RANGE_OK:"
+        "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
+        "  cvt.s32.u64 %r_klen32, %rd_klen;")))
+
+  ;; Emits BF16 grid setup (persistent dense or non-persistent jagged) for D=128 FA3.
+  (def- push-bf16-grid! ((sb !strbuf)) -> !strbuf
+    (c/push-lines! sb
+      '("  div.u64 %rd_G, %rd_H, %rd_Hkv;"
+        "  and.b32 %r_t0, %rs_mode, 1; setp.ne.u32 %p_causal, %r_t0, 0;"
+        "  and.b32 %r_t0, %rs_mode, 2; setp.ne.u32 %p_hstu, %r_t0, 0;"
+        "  setp.eq.u64 %p_dense, %rd_cuq, 0;"
+        "  mov.u32 %r_t0, %nctaid.y; setp.eq.u32 %p_pers, %r_t0, 1;"
+        "  and.pred %p_pers, %p_pers, %p_dense;"
+        "  @%p_pers bra L_PERS_SETUP;"
+        "  mov.u32 %r_t0, %ctaid.y; cvt.u64.u32 %rd_t0, %r_t0;"
+        "  div.u64 %rd_b, %rd_t0, %rd_Hkv; rem.u64 %rd_hkv, %rd_t0, %rd_Hkv;"
+        "  setp.ge.u64 %p0, %rd_b, %rd_B; @%p0 bra L_DONE;"
+        "  mov.u32 %r_t0, %ctaid.x; cvt.u64.u32 %rd_t0, %r_t0;"
+        "  div.u64 %rd_qt_ord, %rd_t0, %rd_G; rem.u64 %rd_gh, %rd_t0, %rd_G;"
+        "  mad.lo.u64 %rd_h, %rd_hkv, %rd_G, %rd_gh;"
+        "  mov.u32 %r_t1, %nctaid.x; cvt.u64.u32 %rd_t0, %r_t1; div.u64 %rd_nqt, %rd_t0, %rd_G;"
+        "  @%p_causal sub.u64 %rd_t0, %rd_nqt, 1;"
+        "  @%p_causal sub.u64 %rd_qt_ord, %rd_t0, %rd_qt_ord;"
+        "  shl.b64 %rd_qtile, %rd_qt_ord, 7;"
+        "  @%p_dense bra L_DENSE_SINGLE;"
+        "  shl.b64 %rd_t0, %rd_b, 2;"
+        "  add.u64 %rd_idx, %rd_cuq, %rd_t0;"
+        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
+        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
+        "  cvt.u64.s32 %rd_qs, %rs_s; cvt.u64.s32 %rd_qe, %rs_e;"
+        "  min.u64 %rd_qs, %rd_qs, %rd_totQ; min.u64 %rd_qe, %rd_qe, %rd_totQ;"
+        "  sub.u64 %rd_qlen, %rd_qe, %rd_qs;"
+        "  add.u64 %rd_idx, %rd_cuk, %rd_t0;"
+        "  ld.global.s32 %rs_s, [%rd_idx]; ld.global.s32 %rs_e, [%rd_idx+4];"
+        "  max.s32 %rs_s, %rs_s, 0; max.s32 %rs_e, %rs_e, %rs_s;"
+        "  cvt.u64.s32 %rd_ks, %rs_s; cvt.u64.s32 %rd_ke, %rs_e;"
+        "  min.u64 %rd_ks, %rd_ks, %rd_totK; min.u64 %rd_ke, %rd_ke, %rd_totK;"
+        "  sub.u64 %rd_klen, %rd_ke, %rd_ks;"
+        "  bra L_SINGLE_OK;"
+        "L_DENSE_SINGLE:"
+        "  div.u64 %rd_qlen, %rd_totQ, %rd_B; mul.lo.u64 %rd_qs, %rd_b, %rd_qlen; add.u64 %rd_qe, %rd_qs, %rd_qlen;"
+        "  div.u64 %rd_klen, %rd_totK, %rd_B; mul.lo.u64 %rd_ks, %rd_b, %rd_klen; add.u64 %rd_ke, %rd_ks, %rd_klen;"
+        "L_SINGLE_OK:"
+        "  setp.ge.u64 %p0, %rd_qtile, %rd_qlen; @%p0 bra L_DONE;"
+        "  mov.u32 %r_widx, 0; mov.u32 %r_nwork, 1;"
+        "  bra L_RANGE_OK;"
+        "L_PERS_SETUP:"
+        "  div.u64 %rd_qlen, %rd_totQ, %rd_B; div.u64 %rd_klen, %rd_totK, %rd_B;"
+        "  setp.eq.u64 %p0, %rd_qlen, 0; @%p0 bra L_DONE;"
+        "  add.u64 %rd_nqt, %rd_qlen, 127; shr.u64 %rd_nqt, %rd_nqt, 7;"
+        "  setp.gt.u64 %p0, %rd_B, 2147483647; @%p0 bra L_DONE;"
+        "  setp.gt.u64 %p0, %rd_H, 2147483647; @%p0 bra L_DONE;"
+        "  setp.gt.u64 %p0, %rd_nqt, 2147483647; @%p0 bra L_DONE;"
+        "  mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
+        "  mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;"
+        "  cvt.u32.u64 %r_nwork, %rd_t0;"
+        "  mov.u32 %r_widx, %ctaid.x;"
+        "L_RANGE_OK:"
+        "  cvt.u32.u64 %r_qlen32, %rd_qlen; cvt.s32.u64 %r_klen32, %rd_klen;")))
+
+  ;; Emits FP8 consumer warpgroups body (WG0/WG1) + epilogue for D=128 FA3.
+  (def- push-fp8-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              '("  mov.u64 %rd_kmax, %rd_klen;"
+                "  @!%p_causal bra L_NT;"
+                "  add.u64 %rd_t0, %rd_qtile, 128; add.u64 %rd_t0, %rd_t0, %rd_klen;"
+                "  setp.le.u64 %p0, %rd_t0, %rd_qlen;"
+                "  @%p0 mov.u64 %rd_kmax, 0;"
+                "  @!%p0 sub.u64 %rd_t0, %rd_t0, %rd_qlen;"
+                "  @!%p0 min.u64 %rd_kmax, %rd_klen, %rd_t0;"
+                "L_NT:"
+                "  add.u64 %rd_ntiles, %rd_kmax, 127; shr.u64 %rd_ntiles, %rd_ntiles, 7;"
+                "  @%p_is_prod bra L_PRODUCER;"
+                "  setmaxnreg.inc.sync.aligned.u32 232;"
+                "  shr.u32 %r_wid, %r_ltid, 5; and.b32 %r_lane, %r_ltid, 31;"
+                "  shr.u32 %r_grp, %r_lane, 2; and.b32 %r_csub, %r_lane, 3; shl.b32 %r_csub2, %r_csub, 1;"
+                "  setp.gt.f32 %p_pos_sc, %f_scale, 0f00000000;"
+                "  mul.f32 %f_scl2e, %f_scale, 0f3FB8AA3B;"
+                "  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;"
+                "  mov.u64 %rd_fast_kend, %rd_klen;"
+                "  @!%p_causal bra L_FK_OK;"
+                "  add.u64 %rd_t0, %rd_qwg, %rd_klen; add.u64 %rd_t0, %rd_t0, 1;"
+                "  setp.le.u64 %p0, %rd_t0, %rd_qlen;"
+                "  @%p0 mov.u64 %rd_fast_kend, 0;"
+                "  @!%p0 sub.u64 %rd_t0, %rd_t0, %rd_qlen;"
+                "  @!%p0 min.u64 %rd_fast_kend, %rd_klen, %rd_t0;"
+                "L_FK_OK:"
+                "  shl.b32 %r_t0, %r_wid, 4; add.u32 %r_t0, %r_t0, %r_grp; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  add.u64 %rd_ql0, %rd_qwg, %rd_t0; add.u64 %rd_qr0, %rd_qs, %rd_ql0;"
+                "  cvt.u32.u64 %r_ql0, %rd_ql0; cvt.u32.u64 %r_qr0, %rd_qr0;"
+                "  cvt.u32.u64 %r_b32, %rd_b; cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_qlen32, %rd_qlen;"
+                "  mov.s32 %r_elim0, %r_klen32; mov.s32 %r_elim1, %r_klen32;"
+                "  @!%p_causal bra L_ELIM_OK;"
+                "  cvt.s32.u64 %rs_s, %rd_ql0; add.s32 %rs_e, %rs_s, %r_klen32;"
+                "  cvt.s32.u64 %rs_s, %rd_qlen; sub.s32 %rs_e, %rs_e, %rs_s; add.s32 %rs_e, %rs_e, 1;"
+                "  min.s32 %r_elim0, %r_klen32, %rs_e; add.s32 %rs_e, %rs_e, 8; min.s32 %r_elim1, %r_klen32, %rs_e;"
+                "L_ELIM_OK:"
+                "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;"
+                "  mov.f32 %f_l0, 0f00000000; mov.f32 %f_l1, 0f00000000;")))
+           ((sb2 !strbuf) (c/push-zero-range! sb1 "%o_" 0 64))
+           ((sb3 !strbuf)
+            (c/push-lines! sb2
+              (list "  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_EPILOGUE;"
+                    (cat "  shr.u32 %r_t0, %r_sm, 4; cvt.u64.u32 %rd_dq0, %r_t0; or.b64 %rd_dq0, %rd_dq0, " (c/WGMMA-DESC-SWZ64) ";")
+                    "  mov.u64 %rd_dq_my, %rd_dq0; @%p_is_wg1 add.u64 %rd_dq_my, %rd_dq_my, 512;"
+                    "  add.u64 %rd_dk0, %rd_dq0, 1024;"
+                    "  add.u64 %rd_dv0, %rd_dq0, 4096;"
+                    "  mov.u32 %r_mb_cur, %r_mb; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;")))
+           ((sb4 !strbuf) (c/push-mbar-wait! sb3 "L_WQ" "%r_mb_cur" "0"))
+           ((sb5 !strbuf)
+            (c/push-lines! sb4
+              '("  @%p_is_wg1 bar.sync 2, 256;"
+                "  add.u32 %r_mb_cur, %r_mb, 16;")))
+           ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_WKF0" "%r_mb_cur" "0"))
+           ((sb7 !strbuf) (ops/push-d128-qk! (c/push-ln! sb6 "  mov.u64 %rd_dk_cur, %rd_dk0;") t s-csv))
+           ((sb8 !strbuf)
+            (c/push-lines! sb7
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  add.u32 %r_mb_cur, %r_mb, 64; mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "  mov.u64 %rd_k0, 0;")))
+           ((sb9 !strbuf) (ops/push-d128-sm1-and-pack! sb8 "PRO" "%rd_k0" "%a" t))
+           ((sb10 !strbuf)
+            (c/push-lines! sb9
+              '("  sub.u64 %rd_ntm1, %rd_ntiles, 1;"
+                "  mov.u64 %rd_tile, 0; mov.u32 %r_stg, 0; mov.u32 %r_ph, 0;"
+                "L_LOOP:"
+                "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_A;")))
+           ((sb11 !strbuf) (ops/push-d128-step! sb10 "EV" "%a" "%b" t s-csv o-csv))
+           ((sb12 !strbuf) (c/push-ln! sb11 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_B;"))
+           ((sb13 !strbuf) (ops/push-d128-step! sb12 "OD" "%b" "%a" t s-csv o-csv))
+           ((sb14 !strbuf)
+            (c/push-lines! sb13
+              '("  bra L_LOOP;"
+                "L_END_A:"
+                "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb15 !strbuf) (c/push-mbar-wait! sb14 "L_WVF_EA" "%r_mb_cur" "%r_ph"))
+           ((sb16 !strbuf)
+            (ops/push-d128-pv!
+              (c/push-ln! sb15 "  mul.lo.u32 %r_t1, %r_stg, 1024; cvt.u64.u32 %rd_t0, %r_t1; add.u64 %rd_dv_cur, %rd_dv0, %rd_t0;")
+              "%a" t o-csv))
+           ((sb17 !strbuf)
+            (c/push-lines! sb16
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "  bra L_EPILOGUE;"
+                "L_END_B:"
+                "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 40; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb18 !strbuf) (c/push-mbar-wait! sb17 "L_WVF_EB" "%r_mb_cur" "%r_ph"))
+           ((sb19 !strbuf)
+            (ops/push-d128-pv!
+              (c/push-ln! sb18 "  mul.lo.u32 %r_t1, %r_stg, 1024; cvt.u64.u32 %rd_t0, %r_t1; add.u64 %rd_dv_cur, %rd_dv0, %rd_t0;")
+              "%b" t o-csv))
+           ((sb20 !strbuf)
+            (c/push-lines! sb19
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 88; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "L_EPILOGUE:")))
+           ((sb21 !strbuf) (ops/push-d128-epilogue! sb20 t out-dt)))
+      (c/push-ln! sb21 "  bra L_DONE;")))
+
+  ;; Emits BF16 persistent consumer warpgroups body (WG0/WG1) + epilogue for D=128 FA3.
+  (def- push-bf16-consumer! ((sb !strbuf) (out-dt str) (s-csv str) (o-csv str)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (c/push-lines! sb
+              (list "  @%p_is_prod bra L_PRODUCER;"
+                    "  setmaxnreg.inc.sync.aligned.u32 232;"
+                    "  mov.u32 %r_t0, %tid.x; and.b32 %r_t0, %r_t0, 3; shl.b32 %r_csub2, %r_t0, 1;"
+                    "  setp.gt.f32 %p_pos_sc, %f_scale, 0f00000000;"
+                    "  mul.f32 %f_scl2e, %f_scale, 0f3FB8AA3B;"
+                    (cat "  shr.u32 %r_t0, %r_sm, 4; cvt.u64.u32 %rd_dq0, %r_t0; or.b64 %rd_dq0, %rd_dq0, " (c/WGMMA-DESC-SWZ128) ";")
+                    "  mov.u64 %rd_dq_my, %rd_dq0; @%p_is_wg1 add.u64 %rd_dq_my, %rd_dq_my, 1024;"
+                    "  add.u64 %rd_dk0, %rd_dq0, 2048;"
+                    (cat "  add.u32 %r_t0, %r_sm, 131072; shr.u32 %r_t0, %r_t0, 4; cvt.u64.u32 %rd_dv0, %r_t0; or.b64 %rd_dv0, %rd_dv0, " (c/WGMMA-DESC-BF16-V128) ";")
+                    "  mov.u32 %r_qph, 0; mov.u32 %r_stg, 0; mov.u32 %r_ph, 0;"
+                    "  setp.ne.u32 %p_has_run, 0, 0;"
+                    "L_C_WORK:"
+                    "  setp.ge.u32 %p0, %r_widx, %r_nwork; @%p0 bra L_DONE;")))
+           ((sb2 !strbuf) (push-bf16-decode! sb1 "C"))
+           ((sb3 !strbuf)
+            (c/push-lines! sb2
+              '("  mov.u64 %rd_qwg, %rd_qtile; @%p_is_wg1 add.u64 %rd_qwg, %rd_qwg, 64;"
+                "  mov.u64 %rd_fast_kend, %rd_klen;"
+                "  @!%p_causal bra L_FK_OK;"
+                "  add.u64 %rd_t0, %rd_qwg, %rd_klen; add.u64 %rd_t0, %rd_t0, 1;"
+                "  setp.le.u64 %p0, %rd_t0, %rd_qlen;"
+                "  @%p0 mov.u64 %rd_fast_kend, 0;"
+                "  @!%p0 sub.u64 %rd_t0, %rd_t0, %rd_qlen;"
+                "  @!%p0 min.u64 %rd_fast_kend, %rd_klen, %rd_t0;"
+                "L_FK_OK:"
+                "  mov.u32 %r_t1, %tid.x; and.b32 %r_t1, %r_t1, 127;"
+                "  shr.u32 %r_wid, %r_t1, 5; and.b32 %r_lane, %r_t1, 31; shr.u32 %r_grp, %r_lane, 2;"
+                "  shl.b32 %r_t0, %r_wid, 4; add.u32 %r_t0, %r_t0, %r_grp; cvt.u64.u32 %rd_t0, %r_t0;"
+                "  add.u64 %rd_ql0, %rd_qwg, %rd_t0; add.u64 %rd_qr0, %rd_qs, %rd_ql0;"
+                "  cvt.u32.u64 %r_ql0, %rd_ql0; cvt.u32.u64 %r_qr0, %rd_qr0;"
+                "  cvt.u32.u64 %r_b32, %rd_b; cvt.u32.u64 %r_h32, %rd_h; cvt.u32.u64 %r_qlen32, %rd_qlen;"
+                "  mov.s32 %r_elim0, %r_klen32; mov.s32 %r_elim1, %r_klen32;"
+                "  @!%p_causal bra L_ELIM_OK;"
+                "  cvt.s32.u64 %rs_s, %rd_ql0; add.s32 %rs_e, %rs_s, %r_klen32;"
+                "  cvt.s32.u64 %rs_s, %rd_qlen; sub.s32 %rs_e, %rs_e, %rs_s; add.s32 %rs_e, %rs_e, 1;"
+                "  min.s32 %r_elim0, %r_klen32, %rs_e; add.s32 %rs_e, %rs_e, 8; min.s32 %r_elim1, %r_klen32, %rs_e;"
+                "L_ELIM_OK:"
+                "  mov.f32 %f_m0, 0fFF800000; mov.f32 %f_m1, 0fFF800000;"
+                "  mov.f32 %f_l0, 0f00000000; mov.f32 %f_l1, 0f00000000;")))
+           ((sb4 !strbuf) (c/push-zero-range! sb3 "%o_" 0 64))
+           ((sb5 !strbuf)
+            (c/push-lines! sb4
+              '("  setp.eq.u64 %p0, %rd_ntiles, 0; @%p0 bra L_EPILOGUE;"
+                "  not.pred %p0, %p_is_wg1; and.pred %p0, %p0, %p_has_run;"
+                "  @%p0 bar.sync 1, 256;"
+                "  setp.eq.u32 %p_has_run, 0, 0;"
+                "  mov.u32 %r_mb_cur, %r_mb; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;")))
+           ((sb6 !strbuf) (c/push-mbar-wait! sb5 "L_WQ" "%r_mb_cur" "%r_qph"))
+           ((sb7 !strbuf)
+            (c/push-lines! sb6
+              '("  xor.b32 %r_qph, %r_qph, 1;"
+                "  @%p_is_wg1 bar.sync 2, 256;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 32; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")))
+           ((sb8 !strbuf) (c/push-mbar-wait! sb7 "L_WKF0" "%r_mb_cur" "%r_ph"))
+           ((sb9 !strbuf)
+            (ops/push-d128-qk!
+              (c/push-ln! sb8 "  mul.lo.u32 %r_t1, %r_stg, 2048; cvt.u64.u32 %rd_t0, %r_t1; add.u64 %rd_dk_cur, %rd_dk0, %rd_t0;")
+              nil s-csv))
+           ((sb10 !strbuf)
+            (c/push-lines! sb9
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 80; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "  mov.u64 %rd_k0, 0;")))
+           ((sb11 !strbuf) (ops/push-d128-sm1-and-pack! sb10 "PRO" "%rd_k0" "%a" nil))
+           ((sb12 !strbuf)
+            (c/push-lines! sb11
+              '("  sub.u64 %rd_ntm1, %rd_ntiles, 1;"
+                "  mov.u64 %rd_tile, 0;"
+                "L_LOOP:"
+                "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_A;")))
+           ((sb13 !strbuf) (ops/push-d128-step! sb12 "EV" "%a" "%b" nil s-csv o-csv))
+           ((sb14 !strbuf) (c/push-ln! sb13 "  setp.ge.u64 %p0, %rd_tile, %rd_ntm1; @%p0 bra L_END_B;"))
+           ((sb15 !strbuf) (ops/push-d128-step! sb14 "OD" "%b" "%a" nil s-csv o-csv))
+           ((sb16 !strbuf)
+            (c/push-lines! sb15
+              '("  bra L_LOOP;"
+                "L_END_A:"
+                "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
+           ((sb17 !strbuf) (ops/push-d128-rescale-only! sb16 "EA"))
+           ((sb18 !strbuf) (c/push-ln! sb17 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"))
+           ((sb19 !strbuf) (c/push-mbar-wait! sb18 "L_WVF_EA" "%r_mb_cur" "%r_ph"))
+           ((sb20 !strbuf)
+            (ops/push-d128-pv!
+              (c/push-ln! sb19 "  mul.lo.u32 %r_t1, %r_stg, 2048; cvt.u64.u32 %rd_t0, %r_t1; add.u64 %rd_dv_cur, %rd_dv0, %rd_t0;")
+              "%a" nil o-csv))
+           ((sb21 !strbuf)
+            (c/push-lines! sb20
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+           ((sb22 !strbuf) (ops/push-d128-adv-stg! sb21 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
+           ((sb23 !strbuf)
+            (c/push-lines! sb22
+              '("  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "  bra L_EPILOGUE;"
+                "L_END_B:"
+                "  add.u32 %r_mb_cur, %r_mb, 16; @%p_is_wg1 add.u32 %r_mb_cur, %r_mb_cur, 8;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                "  @!%p_is_wg1 bar.sync 1, 256; @%p_is_wg1 bar.sync 2, 256;")))
+           ((sb24 !strbuf) (ops/push-d128-rescale-only! sb23 "EB"))
+           ((sb25 !strbuf) (c/push-ln! sb24 "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 56; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"))
+           ((sb26 !strbuf) (c/push-mbar-wait! sb25 "L_WVF_EB" "%r_mb_cur" "%r_ph"))
+           ((sb27 !strbuf)
+            (ops/push-d128-pv!
+              (c/push-ln! sb26 "  mul.lo.u32 %r_t1, %r_stg, 2048; cvt.u64.u32 %rd_t0, %r_t1; add.u64 %rd_dv_cur, %rd_dv0, %rd_t0;")
+              "%b" nil o-csv))
+           ((sb28 !strbuf)
+            (c/push-lines! sb27
+              '("  wgmma.wait_group.sync.aligned 0;"
+                "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, 104; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;"
+                "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+           ((sb29 !strbuf) (ops/push-d128-adv-stg! sb28 "%r_stg" "%r_ph" "%r_stg" "%r_ph"))
+           ((sb30 !strbuf)
+            (c/push-lines! sb29
+              '("  @!%p_is_wg1 bar.arrive 2, 256;"
+                "  @%p_is_wg1  bar.arrive 1, 256;"
+                "L_EPILOGUE:")))
+           ((sb31 !strbuf) (ops/push-d128-epilogue! sb30 nil out-dt)))
+      (c/push-lines! sb31
+        '("L_C_NEXT_W:"
+          "  mov.u32 %r_t0, %nctaid.x; @!%p_pers mov.u32 %r_t0, 1;"
+          "  add.u32 %r_widx, %r_widx, %r_t0;"
+          "  bra L_C_WORK;"))))
+
+  ;; Emits complete Hopper sm_90a D=128 3-WG Warp-Specialized Ping-Pong FA3 kernel into sb.
+  (def emit-sm90a-ws-attn-d128! ((sb !strbuf) (dt str) (out-dt str)) -> !strbuf
+    (let* ((is-fp8 (equal dt "e4m3"))
+           (n-mb (if is-fp8 "18" "16"))
+           (n-k-pv (if is-fp8 4 8))
+           (a-decl (strbuf-to-str (push-ab-decl! (strbuf-new 256) "%a" 0 n-k-pv 0)))
+           (b-decl (strbuf-to-str (push-ab-decl! (strbuf-new 256) "%b" 0 n-k-pv 0)))
+           (s-decl (strbuf-to-str (c/push-reg-range! (strbuf-new 448) "%s_" 0 64 ", ")))
+           (o-decl (strbuf-to-str (c/push-reg-range! (strbuf-new 448) "%o_" 0 64 ", ")))
+           (s-csv (strbuf-to-str (c/push-reg-range! (strbuf-new 384) "%s_" 0 64 ",")))
+           (o-csv (strbuf-to-str (c/push-reg-range! (strbuf-new 384) "%o_" 0 64 ",")))
+           (extra-pred (if is-fp8 "" ", %p_pers, %p_has_run"))
+           (extra-b32 (if is-fp8 ", %r_v1, %r_v2, %r_v3, %r_p0, %r_p1, %r_p2, %r_p3, %r_o0, %r_o1, %r_o2, %r_o3" ""))
+           (extra-u32 (if is-fp8
+                        ", %r_sm_vt, %r_sm_vr, %r_dglo, %r_pair, %r_w, %r_dg, %r_d, %r_blk, %r_c16, %r_sub, %r_vrbase, %r_vtbase, %r_swe, %r_swo, %r_sub4, %r_vrs, %r_b32, %r_qlen32, %r_ql0, %r_qr0"
+                        ", %r_pstg, %r_pph, %r_gkv, %r_qph, %r_qfirst, %r_nqt, %r_nwork, %r_widx, %r_ew, %r_grid, %r_b32, %r_qlen32, %r_ql0, %r_qr0"))
+           ((sb1 !strbuf)
+            (c/push-lines! sb
+              (list (cat ".visible .entry alien_sm90a_jag_attn_fwd_" dt "_" out-dt "_d128(")
+                    "  .param .align 64 .b8 p_tmap_q[128],"
+                    "  .param .align 64 .b8 p_tmap_k[128],"
+                    "  .param .align 64 .b8 p_tmap_v[128],"
+                    "  .param .u64 p_cu_q,"
+                    "  .param .u64 p_cu_k,"
+                    "  .param .u64 p_out,"
+                    "  .param .u64 p_lse,"
+                    "  .param .s64 p_B,"
+                    "  .param .s64 p_total_q,"
+                    "  .param .s64 p_total_k,"
+                    "  .param .s64 p_H,"
+                    "  .param .s64 p_H_kv,"
+                    "  .param .f32 p_eff_scale,"
+                    "  .param .f32 p_out_scale,"
+                    "  .param .s32 p_mode"
+                    ")"
+                    ".reqntid 384, 1, 1"
+                    "{"
+                    (cat "  .shared .align 8 .u64 mbar[" n-mb "];")
+                    (cat "  .reg .pred %p0, %p_t0, %p_t1, %p_lt0, %p_causal, %p_hstu, %p_dense, %p_norm, %p_pos_sc, %p_fast, %p_vis" extra-pred ";")
+                    "  .reg .pred %p_r0, %p_r1, %p_v0, %p_v1, %p_l0v, %p_l1v, %p_c0, %p_lse, %p_oaln, %p_is_wg1, %p_is_prod;"
+                    "  .reg .b16 %h0, %h1;"
+                    (cat "  .reg .b32 " a-decl ", " b-decl ", %r_v0" extra-b32 ";")
+                    "  .reg .u32 %r_tid, %r_wg, %r_ltid, %r_wid, %r_lane, %r_grp, %r_csub, %r_csub2, %r_sm, %r_mb;"
+                    (cat "  .reg .u32 %r_h32, %r_hkv32, %r_qrow0, %r_krow, %r_stg, %r_stg2, %r_ph, %r_ph2, %r_mb_cur, %r_t0, %r_t1, %r_sm_off" extra-u32 ";")
+                    "  .reg .s32 %rs_s, %rs_e, %rs_mode, %r_k0, %r_kc, %r_klen32, %r_elim0, %r_elim1;"
+                    "  .reg .s64 %rds_t;"
+                    "  .reg .u64 %rd_tmq, %rd_tmk, %rd_tmv, %rd_cuq, %rd_cuk, %rd_out, %rd_lse;"
+                    "  .reg .u64 %rd_B, %rd_totQ, %rd_totK, %rd_H, %rd_Hkv, %rd_b, %rd_h, %rd_G, %rd_hkv, %rd_qt_ord, %rd_gh, %rd_nqt;"
+                    "  .reg .u64 %rd_qs, %rd_qe, %rd_qlen, %rd_ks, %rd_ke, %rd_klen, %rd_qtile, %rd_qwg;"
+                    "  .reg .u64 %rd_qr0, %rd_qr1, %rd_ql0, %rd_ql1, %rd_kmax, %rd_fast_kend;"
+                    "  .reg .u64 %rd_k0, %rd_k1, %rd_dq0, %rd_dq_my, %rd_dk0, %rd_dv0, %rd_dk_cur, %rd_dv_cur, %rd_da, %rd_db;"
+                    "  .reg .u64 %rd_ob0, %rd_ob1, %rd_idx, %rd_t0, %rd_tile, %rd_ntiles, %rd_ntm1, %rd_tnxt;"
+                    "  .reg .f32 %f_scale, %f_scl2e, %f_osc, %f_m0, %f_m1, %f_l0, %f_l1, %f_rm0, %f_rm0b, %f_rm1, %f_rm1b;"
+                    "  .reg .f32 %f_nm0, %f_nm1, %f_nml0, %f_nml1, %f_al0, %f_al1, %f_rs0, %f_rs0b, %f_rs1, %f_rs1b, %f_inv0, %f_inv1, %f_rinv0, %f_rinv1, %ft0;"
+                    (cat "  .reg .f32 " s-decl ";")
+                    (cat "  .reg .f32 " o-decl ";")
+                    "  mov.b64 %rd_t0, p_tmap_q; cvta.param.u64 %rd_tmq, %rd_t0;"
+                    "  mov.b64 %rd_t0, p_tmap_k; cvta.param.u64 %rd_tmk, %rd_t0;"
+                    "  mov.b64 %rd_t0, p_tmap_v; cvta.param.u64 %rd_tmv, %rd_t0;"
+                    "  ld.param.u64 %rd_cuq, [p_cu_q]; ld.param.u64 %rd_cuk, [p_cu_k];")))
+           ((sb2 !strbuf) (c/push-ld-nonneg! sb1 "%rd_B" "p_B"))
+           ((sb3 !strbuf) (c/push-ld-nonneg! sb2 "%rd_totQ" "p_total_q"))
+           ((sb4 !strbuf) (c/push-ld-nonneg! sb3 "%rd_totK" "p_total_k"))
+           ((sb5 !strbuf) (c/push-ld-nonneg! sb4 "%rd_H" "p_H"))
+           ((sb6 !strbuf) (c/push-ld-nonneg! sb5 "%rd_Hkv" "p_H_kv"))
+           ((sb7 !strbuf)
+            (c/push-lines! sb6
+              '("  ld.param.f32 %f_scale, [p_eff_scale];"
+                "  ld.param.s32 %rs_mode, [p_mode];"
+                "  setp.eq.u64 %p0, %rd_B, 0; @%p0 bra L_DONE;"
+                "  setp.eq.u64 %p0, %rd_H, 0; @%p0 bra L_DONE;"
+                "  setp.eq.u64 %p0, %rd_Hkv, 0; @%p0 bra L_DONE;"
+                "  rem.u64 %rd_t0, %rd_H, %rd_Hkv; setp.ne.u64 %p0, %rd_t0, 0; @%p0 bra L_DONE;")))
+           ((sb8 !strbuf) (if is-fp8 (push-fp8-grid! sb7) (push-bf16-grid! sb7)))
+           ((sb9 !strbuf)
+            (c/push-lines! sb8
+              '("  mov.u32 %r_tid, %tid.x; shr.u32 %r_wg, %r_tid, 7; and.b32 %r_ltid, %r_tid, 127;"
+                "  setp.eq.u32 %p_t0, %r_tid, 0; setp.eq.u32 %p_lt0, %r_ltid, 0;"
+                "  setp.eq.u32 %p_is_prod, %r_wg, 2; setp.eq.u32 %p_is_wg1, %r_wg, 1;"
+                "  mov.u32 %r_sm, dyn_smem; add.u32 %r_sm, %r_sm, 1023; and.b32 %r_sm, %r_sm, 0xfffffc00;"
+                "  mov.u32 %r_mb, mbar;")))
+           ((sb10 !strbuf) (push-init-mb! sb9 is-fp8))
+           ((sb11 !strbuf)
+            (c/push-lines! sb10
+              '("  fence.mbarrier_init.release.cluster;"
+                "  bar.sync 0;")))
+           ((sb12 !strbuf)
+            (if is-fp8
+              (push-fp8-producer! (push-fp8-consumer! sb11 out-dt s-csv o-csv))
+              (push-bf16-producer! (push-bf16-consumer! sb11 out-dt s-csv o-csv)))))
+      (c/push-lines! sb12 '("L_DONE:" "  ret;" "}")))))

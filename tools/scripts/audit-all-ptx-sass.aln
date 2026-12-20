@@ -11,6 +11,7 @@
 (import sjson :as j)
 (import cli :as cli)
 (import sh :as sh)
+(import fs_safe :as fs-safe)
 (import ptx_common :as pc)
 
 ;; ===========================================================================
@@ -275,14 +276,15 @@
 (def- c-source-path-p ((p str)) -> bool
   (or (s/ends-with p ".h") (s/ends-with p ".c") (s/ends-with p ".inc")))
 
-;; Recursively collects all non-symlink .h/.c/.inc file paths under dir without following symlinks.
+;; Recursively collects all non-symlink .h/.c/.inc file paths under dir without following symlinks,
+;; skipping build output directories so pre-existing generated overlays are never double-counted.
 (def- walk-c-files-entries ((dir str) (ents (list str)) (acc (list str))) -> (list str) !fs-ro
   (if (null ents)
     acc
     (let* ((name (car ents))
            (full (sh/path-join dir name)))
       (cond
-        ((or (equal name ".") (equal name "..") (sh/symlink-p full))
+        ((or (equal name ".") (equal name "..") (equal name "build") (sh/symlink-p full))
          (walk-c-files-entries dir (cdr ents) acc))
         ((sh/dir-p full)
          (let ((sub-ents (sys-readdir full)))
@@ -327,14 +329,50 @@
            (acc1 (filter-ptx-arrays fname arrs acc)))
       (discover-static-loop (cdr paths) acc1))))
 
-;; Collects #(id header ptx) for every static and dynamically generated PTX module under ext/ml.
+;; Emits Pure-Alien build-time PTX overlays into a canonicalized temp directory and extracts their PTX modules.
+;; Fails closed when ext/ml/kernels/emit_ml_ptx.aln is present but alien-run, temp dir, or emission fails.
+(def- discover-generated-ptx-overlays ((ext-ml-dir str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
+  (let* ((emit-script (sh/path-join (sh/path-join ext-ml-dir "kernels") "emit_ml_ptx.aln"))
+         (repo-root (sh/dirname (sh/dirname ext-ml-dir)))
+         (local-ar (sh/path-join repo-root "build/alien-run"))
+         (ar (if (and (sh/file-p local-ar) (sh/exec-p local-ar)) local-ar (sh/which "alien-run"))))
+    (cond
+      ((not (sh/file-p emit-script)) nil)
+      ((null ar)
+       (error (cat "audit-all-ptx-sass: alien-run not found for " emit-script)))
+      (t
+       (let ((raw-td (sh/mktemp-dir "alien_audit_gen_ptx_")))
+         (if (not (stringp raw-td))
+           (error "audit-all-ptx-sass: mktemp-dir failed for Pure-Alien PTX overlays")
+           (let* ((canon (fs-safe/realpath-m raw-td))
+                  (td (if (car canon) (cdr canon) nil))
+                  (r (if (null td)
+                       (vec 'err (cat "canonicalizing temp dir failed: " (cdr canon)))
+                       (xa-try
+                         (lambda ()
+                           (let* ((lib-dir (sh/path-join repo-root "lib"))
+                                  (res (sh/exec-env (list (cons "TMPDIR" td))
+                                                    (list (str ar) "--lib-dir" lib-dir emit-script
+                                                          "--out-dir" td) "")))
+                             (if (not (fx= (at res 0) 0))
+                               (error (cat "emit_ml_ptx.aln failed: " (at res 2)))
+                               (let* ((ents (sys-readdir td))
+                                      (files (if (pairp ents) (walk-c-files-entries td ents nil) nil)))
+                                 (discover-static-loop (s/sort-strings files) nil))))))))
+                  (_rm (sh/rm-rf raw-td)))
+             (if (and (vecp r) (eq (at r 0) 'ok))
+               (at r 1)
+               (error (cat "audit-all-ptx-sass: PTX overlay discovery failed: " (str (at r 1))))))))))))
+
+;; Collects #(id header ptx) for every static, build-time generated, and dynamic PTX module under ext/ml.
 (def- discover-all-ptx-modules ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
   (let* ((ents (sys-readdir ext-ml-dir))
          (raw-files (if (pairp ents) (walk-c-files-entries ext-ml-dir ents nil) nil))
          (sorted-files (s/sort-strings raw-files))
          (static-mods (discover-static-loop sorted-files nil))
+         (gen-mods (discover-generated-ptx-overlays ext-ml-dir))
          (dyn-mods (extract-decode-variants ext-ml-dir cc-bin)))
-    (append static-mods dyn-mods)))
+    (append static-mods gen-mods dyn-mods)))
 
 ;; ===========================================================================
 ;; PTX Entry Splitting & Target Detection

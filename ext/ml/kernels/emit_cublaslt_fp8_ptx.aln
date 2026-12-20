@@ -1,9 +1,10 @@
-;;; tools/scripts/gen_cublaslt_fp8_ptx.aln -- Auxiliary PTX generator for ext/ml/rt_cublaslt_fp8.h
+;;; ext/ml/kernels/emit_cublaslt_fp8_ptx.aln -- Auxiliary PTX generator for ext/ml/rt_cublaslt_fp8.h
 ;;;
 ;;; Emits dual zero-spill PTX modules (sm_80 software OFP8 codecs and sm_89+ native
 ;;; hardware FP8 conversions) plus C string-literal escaping for C11 header embedding.
 
-(module gen_cublaslt_fp8_ptx
+(module emit_cublaslt_fp8_ptx
+  (import emit_ptx_common :as pc)
   (export emit-fp8-aux-ptx c-escape-ptx push-lines)
 
   ;; Appends each string in lines followed by a newline into sb.
@@ -18,43 +19,9 @@
       (strbuf-to-str sb)
       (join-sections (cdr secs) (push-lines (car secs) sb))))
 
-  ;; Escapes backslashes and double quotes in one PTX line for C string literals.
-  (def- escape-c-line-loop ((ln str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((b (byte ln i)))
-        (cond
-          ((fx= b 92) (escape-c-line-loop ln (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((fx= b 34) (escape-c-line-loop ln (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          (t (escape-c-line-loop ln (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-  ;; Emits C string literal lines for PTX text, terminating the last line with a semicolon.
-  (def- c-escape-lines-loop ((lines (list str)) (sb !strbuf)) -> !strbuf
-    (if (null lines)
-      sb
-      (let* ((ln (car lines))
-             (rest (cdr lines))
-             ((sb1 !strbuf) (strbuf-push-str! sb "    \""))
-             ((sb2 !strbuf) (escape-c-line-loop ln 0 (len ln) sb1))
-             ((sb3 !strbuf) (strbuf-push-str! sb2 "\\n\""))
-             ((sb4 !strbuf) (if (null rest) (strbuf-push-byte! sb3 59) sb3)))
-        (c-escape-lines-loop rest (strbuf-push-byte! sb4 10)))))
-
-  ;; Splits PTX source on LF without adding an extra empty line after a trailing newline.
-  (def- split-ptx-lines-loop ((ptx str) (start i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= start n)
-      (reverse acc)
-      (let ((nl (string-find ptx "\n" start)))
-        (if (fx< nl 0)
-          (reverse (cons (sub ptx start n) acc))
-          (split-ptx-lines-loop ptx (fx+ nl 1) n (cons (sub ptx start nl) acc))))))
-
   ;; Formats a PTX source string as a static const char C array named sym.
   (def c-escape-ptx ((ptx str) (sym str)) -> str
-    (let* ((lines (split-ptx-lines-loop ptx 0 (len ptx) nil))
-           ((sb !strbuf) (strbuf-new (fx+ (len ptx) 1024)))
-           ((sb1 !strbuf) (strbuf-push-str! sb (cat "static const char " sym "[] =\n"))))
-      (strbuf-to-str (c-escape-lines-loop lines sb1))))
+    (pc/c-escape-ptx ptx sym))
 
   ;; Bit-exact software OFP8 E4M3FN and E5M2 encode PTX helpers for sm_80.
   (def- sw-fp8-encode-lines () -> (list str)
