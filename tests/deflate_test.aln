@@ -9,6 +9,7 @@
 
 (import deflate :as z)
 (import deflate_huff :as dh)
+(import deflate_inf :as dinf)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------
@@ -2981,6 +2982,145 @@
       "OOM_GATE_OK neon_l1_trunc"
       "FAIL neon_l1_trunc")))
 
+;; Regression coverage for lib/deflate_inf.aln fused 11-bit long-match inflate kernel and -into! parity.
+(def- t-fused-inf-regress ((tl Tally)) -> Tally
+  (let* ((rec "{\"id\":1048576,\"user\":\"alien_codec_test\",\"payload\":\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\",\"tags\":[\"fast\",\"pure\",\"verified\"],\"score\":99.5}\n")
+         (big-json (rep rec 1200))
+         (n-json (len big-json))
+         (raw-l6 (z/deflate-compress-level big-json 6))
+         (zl-l1 (z/zlib-compress-level big-json 1))
+         (zl-l6 (z/zlib-compress-level big-json 6))
+         ((d0 !u8-vec) (z/deflate-decompress-into! raw-l6 (u8-vec-make 0 0) 67108864))
+         (l0 (z/deflate-into-len d0))
+         (ok-raw (and (fx= l0 n-json) (equal (bytes-from-tvec d0 0 l0) big-json)))
+         ((d1 !u8-vec) (z/zlib-decompress-into! zl-l1 (u8-vec-make (fx+ n-json 328) 0) 67108864))
+         (l1 (z/deflate-into-len d1))
+         (ok-zl1 (and (fx= l1 n-json) (equal (bytes-from-tvec d1 0 l1) big-json)))
+         ((d2 !u8-vec) (z/zlib-decompress-into! zl-l6 (u8-vec-make 512 0) 67108864))
+         (l2 (z/deflate-into-len d2))
+         (ok-zl6 (and (fx= l2 n-json) (equal (bytes-from-tvec d2 0 l2) big-json)))
+         ((d-lim !u8-vec) (z/deflate-decompress-into! raw-l6 (u8-vec-make 0 0) 1000))
+         (ok-lim (and (fx= (z/deflate-into-len d-lim) -1) (equal (z/deflate-into-err d-lim) "deflate: output exceeds limit")))
+         ((d-tr !u8-vec) (z/deflate-decompress-into! (sub raw-l6 0 (fx- (len raw-l6) 3)) (u8-vec-make 0 0) 67108864))
+         (ok-tr (fx< (z/deflate-into-len d-tr) 0))
+         ((d-ov !u8-vec) (z/deflate-decompress-into! (z/deflate-compress-level (rep "ABCDEFGH" 4096) 6) (u8-vec-make 0 0) 67108864))
+         (l-ov (z/deflate-into-len d-ov))
+         (ok-ov (and (fx= l-ov 32768) (equal (bytes-from-tvec d-ov 0 l-ov) (rep "ABCDEFGH" 4096))))
+         (lns-hit (u8-vec-set (u8-vec-make 286 8) 280 2))
+         (lns-miss (u8-vec-make 286 8))
+         (ok-pred (and (dinf/has-long-match? lns-hit 286) (not (dinf/has-long-match? lns-miss 286))
+                       (not (dinf/has-long-match? lns-hit 270)))))
+    (->> tl
+      (check "fused-inf raw-l6 long-match -into! roundtrip" ok-raw)
+      (check "fused-inf zlib-l1 long-match -into! pre-sized roundtrip" ok-zl1)
+      (check "fused-inf zlib-l6 long-match -into! grow-buf roundtrip" ok-zl6)
+      (check "fused-inf output limit rejected" ok-lim)
+      (check "fused-inf truncated stream rejected" ok-tr)
+      (check "fused-inf periodic dist=8 overlap roundtrip" ok-ov)
+      (check "fused-inf has-long-match? predicate" ok-pred))))
+
+;; Builds a synthetic mixed-entropy buffer with 4/5 pseudo-random bytes + 3/4-byte dist=8 repeats to exercise mode 2.
+(def- mk-short-dist-buf ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+           (s4 (fxand (fx+ (fx* s3 1103515245) 12345) 2147483647))
+           (b0 (fxand (fxshr s1 16) 255)) (b1 (fxand (fxshr s2 16) 255))
+           (b2 (fxand (fxshr s3 16) 255)) (b3 (fxand (fxshr s4 16) 255))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb b0) b1) b2) b3))
+           ((sb2 !strbuf) (if (fx= (fxand i 1) 0)
+                            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 65) b0) b1) b2)
+                            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 b0) b1) b2) b3))))
+      (mk-short-dist-buf (fx+ i 1) n s4 sb2))))
+
+;; Builds an adversarial 39-byte periodic input that biases 4-of-39 sampling toward 16 bytes while 240 unsampled bytes dominate.
+(def- mk-periodic39-buf ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (r (fxand (fxshr s1 16) 255))
+           (j (fxmod i 65535))
+           (b (if (fx< (fxmod j 39) 4) (fxand r 15) (fx+ 16 (fxmod r 240)))))
+      (mk-periodic39-buf (fx+ i 1) n s1 (strbuf-push-byte! sb b)))))
+
+;; Builds a 32 KiB structured buffer whose dynamic block has > 420 compressed bytes and no short-code long-match or short-dist.
+(def- mk-mode0-buf ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (a (fx+ 32 (fxmod (fxshr s1 16) 90)))
+           (b (fx+ 32 (fxmod (fxshr s2 16) 90)))
+           (w (cat (cat "key_" (cat (bytes-byte a) (bytes-byte b)))
+                   (cat "=" (cat (str (fxand (fxshr s1 8) 4095)) ";\n")))))
+      (mk-mode0-buf (fx+ i 1) n s2 (strbuf-push-str! sb w)))))
+
+;; Builds a 100 KiB buffer dominated by 100..200-byte repeated segments to verify L7/L9 long-match compression ratio.
+(def- mk-longmatch-buf ((i i64) (n i64) (st i64) (base str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (off (fxmod (fxshr s1 16) 800))
+           (ln (fx+ 100 (fxmod (fxshr s1 8) 101)))
+           (seg (sub base off (fx+ off ln))))
+      (mk-longmatch-buf (fx+ i 1) n s1 base (strbuf-push-str! sb seg)))))
+
+;; Regression coverage for Wave 2 adaptive 10/11/12-bit inflate regimes (mode 0 general, mode 1 zmm, mode 2 short-dist) and encoder audit fixes.
+(def- t-fused-inf-modes-regress ((tl Tally)) -> Tally
+  (let* ((m0-src (mk-mode0-buf 0 3200 1337 (strbuf-new 65536)))
+         (c-m0-r (z/deflate-compress-level m0-src 6))
+         (c-m0-z1 (z/zlib-compress-level m0-src 1))
+         ((dp0 !u8-vec) (z/deflate-decompress-into! c-m0-r (u8-vec-make 0 0) 67108864))
+         (lp0 (z/deflate-into-len dp0))
+         (ok-m0-r (and (fx> (len c-m0-r) 2000) (fx= lp0 (len m0-src)) (equal (bytes-from-tvec dp0 0 lp0) m0-src)))
+         ((dp1 !u8-vec) (z/zlib-decompress-into! c-m0-z1 (u8-vec-make (fx+ (len m0-src) 328) 0) 67108864))
+         (lp1 (z/deflate-into-len dp1))
+         (ok-m0-z1 (and (fx> (len c-m0-z1) 2000) (fx= lp1 (len m0-src)) (equal (bytes-from-tvec dp1 0 lp1) m0-src)))
+         ;; Directly verify fused-build-tab! selects mode 0 (tab[7164] == 0) on a complete balanced 12-bit tree.
+         (m0-lens (u8-vec-fill (u8-vec-fill (u8-vec-make 320 0) 0 256 8) 256 32 5))
+         (m0-cl (i32-vec-set (i32-vec-make 16 0) 8 256))
+         (m0-cd (i32-vec-set (i32-vec-make 16 0) 5 32))
+         ((m0-tab !i32-vec) (dinf/fused-build-tab! m0-lens 256 32 m0-cl m0-cd 0 0 (i32-vec-make 7168 0)))
+         (ok-m0-sel (fx= (i32-vec-ref m0-tab 7164) 0))
+         (mixed (mk-short-dist-buf 0 4096 42 (strbuf-new 32768)))
+         (c-mix-r (z/deflate-compress-level mixed 6))
+         (c-mix-z (z/zlib-compress-level mixed 6))
+         ((dm0 !u8-vec) (z/deflate-decompress-into! c-mix-r (u8-vec-make 0 0) 67108864))
+         (lm0 (z/deflate-into-len dm0))
+         (ok-m2-r (and (fx= lm0 (len mixed)) (equal (bytes-from-tvec dm0 0 lm0) mixed)))
+         ((dm1 !u8-vec) (z/zlib-decompress-into! c-mix-z (u8-vec-make 1024 0) 67108864))
+         (lm1 (z/deflate-into-len dm1))
+         (ok-m2-z (and (fx= lm1 (len mixed)) (equal (bytes-from-tvec dm1 0 lm1) mixed)))
+         (ln258 (cat (rep "A" 5000) (rep "AB" 5000) (rep "ABC" 5000) (rep "ABCD" 5000)))
+         (c-258 (z/deflate-compress-level ln258 6))
+         ((d258 !u8-vec) (z/deflate-decompress-into! c-258 (u8-vec-make 0 0) 67108864))
+         (l258 (z/deflate-into-len d258))
+         (ok-258 (and (fx= l258 (len ln258)) (equal (bytes-from-tvec d258 0 l258) ln258)))
+         (sd-hit (u8-vec-set (u8-vec-make 320 6) (fx+ 286 5) 1))
+         (sd-miss (u8-vec-make 320 6))
+         (ok-sd (and (dinf/has-short-dist? sd-hit 286 30) (not (dinf/has-short-dist? sd-miss 286 30))
+                     (not (dinf/has-short-dist? sd-hit 286 4))))
+         ;; Adversarial 39-byte periodic sampled L1 input must fall back to stored (no expansion).
+         (p39 (mk-periodic39-buf 0 131070 9 (strbuf-new 131070)))
+         (c-p39 (z/deflate-compress-level p39 1))
+         (ok-p39 (and (fx<= (len c-p39) (fx+ (len p39) 64)) (equal (z/deflate-decompress c-p39) (res/ok p39))))
+         ;; L7/L9 long-match ratio regression check (must stay tight, not degrade via L6 nice<=52 shortcut).
+         (lm-base (mk-short-dist-buf 0 140 77 (strbuf-new 1200)))
+         (lm-src (mk-longmatch-buf 0 650 17 lm-base (strbuf-new 100000)))
+         (c-lm7 (z/deflate-compress-level lm-src 7))
+         (c-lm9 (z/deflate-compress-level lm-src 9))
+         (ok-lm79 (and (fx> (len lm-src) 80000) (fx<= (len c-lm7) 4500) (fx<= (len c-lm9) 4200)
+                       (equal (z/deflate-decompress c-lm7) (res/ok lm-src))
+                       (equal (z/deflate-decompress c-lm9) (res/ok lm-src)))))
+    (->> tl
+      (check "fused-inf mode0 12-bit general raw-l6 -into! roundtrip" ok-m0-r)
+      (check "fused-inf mode0 12-bit general zlib-l1 -into! roundtrip" ok-m0-z1)
+      (check "fused-inf mode0 fused-build-tab! selects mode 0" ok-m0-sel)
+      (check "fused-inf mode2 10-bit short-dist raw-l6 -into! roundtrip" ok-m2-r)
+      (check "fused-inf mode2 10-bit short-dist zlib-l6 -into! roundtrip" ok-m2-z)
+      (check "fused-inf dist=1..4 ln=258 overlap -into! roundtrip" ok-258)
+      (check "fused-inf has-short-dist? predicate" ok-sd)
+      (check "l1 sampled raw-lit 39B periodic input falls back to stored" ok-p39)
+      (check "l7/l9 long-match compression ratio preserved" ok-lm79))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -3020,7 +3160,9 @@
               (t-round10-audit)
               (t-round11-audit)
               (t-round12-audit)
-              (t-round13-audit))))
+              (t-round13-audit)
+              (t-fused-inf-regress)
+              (t-fused-inf-modes-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
