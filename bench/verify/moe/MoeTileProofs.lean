@@ -4,7 +4,8 @@
    FP8 scale-floor & NaN-propagating amax reduction, prefill/decode storage
    separation, and Hopper monotonic-step mbarrier ring parity
    (`ext/ml/moe/amoe_dispatch.cuh`, `ext/ml/moe/amoe_plan.cuh`,
-    `ext/ml/moe/amoe_sm90_tma.cuh`, `ext/ml/moe/amoe_gemm_sm*.cuh`).
+    `ext/ml/moe/amoe_launch.cuh`, `ext/ml/moe/amoe_sm90_tma.cuh`,
+    `ext/ml/moe/amoe_gemm_sm*.cuh`).
 
    Pure Lean 4.36.0 `Init` only (zero external imports, complete kernel-checked proofs).
 
@@ -14,6 +15,7 @@
       - `paddedOffsets_aligned` and `paddedOffsets_monotone`
       - `paddedOffsets_upper_bound` (`<= M + E * (TM - 1)`)
       - `totalTiles_upper_bound` (`<= M / TM + E`)
+      - `totalTiles_tight_grid_bound` (`<= min M ((M + E * (TM - 1)) / TM)`)
    2. Padded slot map and tile accesses:
       - `paddedSlotMap_injective_disjoint_cover`
       - `tile_expert_search_exact` (binary search over `tileOffsets[0..E]`)
@@ -26,7 +28,11 @@
    4. FP8 E4M3 scale floor and NaN-propagating amax reduction:
       - `fp8_scale_floor_safe` and `amax_reduce_nan_propagating`
    5. Prefill vs decode storage separation:
-      - `prefill_decode_storage_separation` (`B >= 33` never touches decode-only storage)
+      - `prefill_never_touches_x_fp8_tok` (load-bearing `selectActSource`-derived
+        guard proving `B >= 33` never writes `X_fp8_tok`/`s_x_tok` for any dtype)
+      - `prefill_decode_storage_separation` (`B >= 33` never touches decode-only
+        storage `X_fp8_tok`, `s_x_tok`, or `split_k_scratch`, including sparse
+        BF16 `TM = 16` `bf16_direct` prefill)
    6. Hopper `sm_90a` monotonic-step paired mbarrier ring protocol:
       - `ring_step_parity_sound`
 -/
@@ -157,6 +163,45 @@ theorem totalTiles_upper_bound (TM : Nat) (hTM : 0 < TM)
       Nat.lt_of_mul_lt_mul_right hlt
     omega
   exact ⟨h1, h2⟩
+
+/-- Exact tight launch-grid bound (`mt16 = min(M, (M + E * 15) / 16)` in
+    `ext/ml/moe/amoe_launch.cuh:84-85,174-175` and `max_tiles = (M + E * 63) / 64`
+    in `ext/ml/moe/amoe_launch.cuh:95,103,184,203`):
+    every active tile holds at least one token (`totalTiles <= M`) AND
+    `totalTiles * TM <= M + E * (TM - 1)` implies `totalTiles <= (M + E * (TM - 1)) / TM`. -/
+theorem totalTiles_tight_grid_bound (TM : Nat) (hTM : 0 < TM)
+    (counts : Nat → Nat) (E M : Nat) (hsum : sumCounts counts E = M) :
+    totalTiles TM counts E ≤ M ∧
+    totalTiles TM counts E ≤ (M + E * (TM - 1)) / TM ∧
+    totalTiles TM counts E ≤ min M ((M + E * (TM - 1)) / TM) := by
+  have hmul := tileOffsets_mul_TM TM hTM counts E
+  have hub := (totalTiles_upper_bound TM hTM counts E M hsum).1
+  have hleDiv : totalTiles TM counts E ≤ (M + E * (TM - 1)) / TM :=
+    (Nat.le_div_iff_mul_le hTM).mpr hub
+  have hleM : totalTiles TM counts E ≤ M := by
+    have haux : ∀ n, paddedOffsets TM counts n ≤ sumCounts counts n * TM := by
+      intro n
+      induction n with
+      | zero => simp [paddedOffsets, sumCounts]
+      | succ n ih =>
+        simp only [paddedOffsets, sumCounts, Nat.add_mul]
+        have hstep : paddedCount TM (counts n) ≤ counts n * TM := by
+          cases hc : counts n with
+          | zero =>
+            rw [(paddedCount_aligned_and_bounded TM 0 hTM).2.2.2.2]
+            simp
+          | succ c' =>
+            have hb := (paddedCount_aligned_and_bounded TM (c' + 1) hTM).2.2.1
+            have hmul1 : (c' + 1) * TM = c' * TM + TM := by rw [Nat.add_mul, Nat.one_mul]
+            have hge : c' ≤ c' * TM := Nat.le_mul_of_pos_right c' hTM
+            omega
+        omega
+    have hpad := haux E
+    rw [hsum] at hpad
+    unfold totalTiles
+    rw [← hmul] at hpad
+    exact Nat.le_of_mul_le_mul_right hpad hTM
+  exact ⟨hleM, hleDiv, Nat.le_min.mpr ⟨hleM, hleDiv⟩⟩
 
 /-! ## 2. Padded slot map, binary-search tile lookup, and persistent grid -/
 
@@ -634,13 +679,22 @@ inductive ActSource where
   | xPerm
   deriving DecidableEq
 
-/-- Decode-only workspace buffers (`X_fp8_tok`, `s_x_tok`, `split_k_scratch`,
-    `shared_split_k_scratch`). -/
-def usesDecodeOnlyStorage (B : Nat) : Bool := decide (B ≤ 32)
+/-- Host-side tile height `TM in {16, 64}` selector (`amoe_select_tm` in
+    `ext/ml/moe/amoe_plan.cuh:260-266`). -/
+def selectTM (B K E cutoff : Nat) : Nat :=
+  if B ≤ 32 then 16
+  else if B * K < cutoff * E then 16 else 64
 
-/-- Host-side activation source selector (Section 4.2). -/
-def selectActSource (B : Nat) : ActSource :=
-  if B ≤ 32 then ActSource.directGatherX else ActSource.xPerm
+/-- Sparse-prefill BF16 direct-gather predicate (`dtype == AMOE_DTYPE_BF16 && TM == 16`,
+    matching `bf16_direct` in `ext/ml/moe/amoe_launch.cuh:43`). -/
+def isBf16Direct (B K E cutoff dtype : Nat) : Bool :=
+  decide (dtype = 0) && decide (selectTM B K E cutoff = 16)
+
+/-- Host-side activation source selector matching `ext/ml/moe/amoe_launch.cuh:43-64`:
+    decode (`B <= 32`) OR sparse BF16 `TM == 16` prefill (`bf16_direct`) reads `X`
+    directly via `inv_padded_tok`; all other prefill paths materialize `X_perm`. -/
+def selectActSource (B K E cutoff dtype : Nat) : ActSource :=
+  if B ≤ 32 ∨ isBf16Direct B K E cutoff dtype = true then ActSource.directGatherX else ActSource.xPerm
 
 /-- Host-side whole-group-128 `split_k` selector (Section 4.2). -/
 def selectSplitK (B numSMs estTiles nTiles numKGroups : Nat) : Nat :=
@@ -652,37 +706,86 @@ def selectSplitK (B numSMs estTiles nTiles numKGroups : Nat) : Nat :=
   else
     1
 
-/-- Host-side tile height `TM in {16, 64}` selector (Section 4.2). -/
-def selectTM (B K E cutoff : Nat) : Nat :=
-  if B ≤ 32 then 16
-  else if B * K < cutoff * E then 16 else 64
+/-- Whether the routed launch path writes decode-only FP8 token buffers
+    `X_fp8_tok` and `s_x_tok` (sized for `Bdec = min(Bmax, 32)` tokens in
+    `ext/ml/moe/amoe_plan.cuh:195,230`; written strictly in the `is_w8a8` branch of
+    `if (is_decode || bf16_direct)` at `ext/ml/moe/amoe_launch.cuh:44-52`, where
+    `AMOE_DTYPE_FP8_E4M3 = 1`). -/
+def touchesXFp8Tok (B K E cutoff dtype : Nat) : Bool :=
+  decide (selectActSource B K E cutoff dtype = ActSource.directGatherX) && decide (dtype = 1)
 
-/-- Prefill vs decode storage separation:
-    1. Whenever `B >= 33` (prefill): `selectSplitK = 1`, activation source is
-       strictly `xPerm`, `usesDecodeOnlyStorage = false` (decode-only buffers
-       are strictly unreachable), and `TM in {16, 64}`.
+/-- Whether the routed launch path addresses any decode-only workspace buffer
+    (`X_fp8_tok`, `s_x_tok`, or `split_k_scratch`, all sized for `Bdec = min(Bmax, 32)`
+    in `ext/ml/moe/amoe_plan.cuh:195,200,230`), derived from `selectActSource` and
+    `selectSplitK`. -/
+def usesDecodeOnlyStorage (B K E cutoff dtype numSMs estTiles nTiles numKGroups : Nat) : Bool :=
+  touchesXFp8Tok B K E cutoff dtype ||
+    decide (1 < selectSplitK B numSMs estTiles nTiles numKGroups)
+
+/-- In prefill (`B >= 33`), `X_fp8_tok` and `s_x_tok` are never touched for any
+    `dtype`, even when `bf16_direct` takes the `directGatherX` path (`dtype = 0`,
+    `TM = 16`). Widening `bf16_direct` to allow `dtype = 1` (`AMOE_DTYPE_FP8_E4M3`)
+    refutes this theorem. -/
+theorem prefill_never_touches_x_fp8_tok (B K E cutoff dtype : Nat) (hPre : 33 ≤ B) :
+    touchesXFp8Tok B K E cutoff dtype = false := by
+  unfold touchesXFp8Tok selectActSource isBf16Direct
+  have hnot : ¬(B ≤ 32) := by omega
+  by_cases hdt : dtype = 1
+  · subst hdt; simp [hnot]
+  · simp [hdt]
+
+/-- Prefill vs decode storage separation (aligned with `bf16_direct` in
+    `ext/ml/moe/amoe_launch.cuh:43-64`):
+    1. Whenever `B >= 33` (prefill): `selectSplitK = 1`, `touchesXFp8Tok = false`,
+       and `usesDecodeOnlyStorage = false` (derived from `selectActSource` and
+       `selectSplitK`, so decode-only buffers `X_fp8_tok`, `s_x_tok`, and
+       `split_k_scratch` remain unreachable even when `bf16_direct` gathers `X`
+       directly), `TM in {16, 64}`, non-BF16 or `TM = 64` prefill uses `xPerm`,
+       and sparse BF16 `TM = 16` prefill uses `directGatherX` without touching
+       decode-only storage.
     2. Whenever `1 <= B <= 32` (decode): activation source is `directGatherX`,
        `TM = 16`, and when `numKGroups >= 1`, `1 <= selectSplitK <= min 16 numKGroups`. -/
 theorem prefill_decode_storage_separation
-    (B K E cutoff numSMs estTiles nTiles numKGroups : Nat) :
+    (B K E cutoff dtype numSMs estTiles nTiles numKGroups : Nat) :
     (33 ≤ B →
       selectSplitK B numSMs estTiles nTiles numKGroups = 1 ∧
-      selectActSource B = ActSource.xPerm ∧
-      usesDecodeOnlyStorage B = false ∧
-      (selectTM B K E cutoff = 16 ∨ selectTM B K E cutoff = 64)) ∧
+      touchesXFp8Tok B K E cutoff dtype = false ∧
+      usesDecodeOnlyStorage B K E cutoff dtype numSMs estTiles nTiles numKGroups = false ∧
+      (selectTM B K E cutoff = 16 ∨ selectTM B K E cutoff = 64) ∧
+      ((dtype ≠ 0 ∨ selectTM B K E cutoff = 64) → selectActSource B K E cutoff dtype = ActSource.xPerm) ∧
+      ((dtype = 0 ∧ selectTM B K E cutoff = 16) → selectActSource B K E cutoff dtype = ActSource.directGatherX)) ∧
     (1 ≤ B → B ≤ 32 → 1 ≤ numKGroups →
-      selectActSource B = ActSource.directGatherX ∧
+      selectActSource B K E cutoff dtype = ActSource.directGatherX ∧
       selectTM B K E cutoff = 16 ∧
       1 ≤ selectSplitK B numSMs estTiles nTiles numKGroups ∧
       selectSplitK B numSMs estTiles nTiles numKGroups ≤ min 16 numKGroups) := by
   constructor
   · intro hPre
     have hnot : ¬(B ≤ 32) := by omega
-    refine ⟨by simp [selectSplitK, hnot], by simp [selectActSource, hnot],
-            by simp [usesDecodeOnlyStorage, hnot], ?_⟩
-    unfold selectTM
-    simp only [hnot, ite_false]
-    split <;> simp
+    have hsk : selectSplitK B numSMs estTiles nTiles numKGroups = 1 := by
+      simp [selectSplitK, hnot]
+    have hxf : touchesXFp8Tok B K E cutoff dtype = false :=
+      prefill_never_touches_x_fp8_tok B K E cutoff dtype hPre
+    have hdec : usesDecodeOnlyStorage B K E cutoff dtype numSMs estTiles nTiles numKGroups = false := by
+      unfold usesDecodeOnlyStorage
+      rw [hxf, hsk]
+      rfl
+    refine ⟨hsk, hxf, hdec, ?_, ?_, ?_⟩
+    · unfold selectTM
+      simp only [hnot, ite_false]
+      split <;> simp
+    · intro hNonDirect
+      unfold selectActSource isBf16Direct
+      have hbf : (decide (dtype = 0) && decide (selectTM B K E cutoff = 16)) ≠ true := by
+        intro hEq
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hEq
+        rcases hNonDirect with hdt | htm
+        · exact hdt hEq.1
+        · omega
+      simp [hnot, hbf]
+    · intro hDirect
+      unfold selectActSource isBf16Direct
+      simp [hDirect.1, hDirect.2]
   · intro _ hDec hKG
     refine ⟨by simp [selectActSource, hDec], by simp [selectTM, hDec], ?_, ?_⟩
     · unfold selectSplitK
