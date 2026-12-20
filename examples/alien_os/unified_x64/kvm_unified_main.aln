@@ -1,10 +1,12 @@
 ;;; Pure-Alien entry point and host event loop for kvm_unified:
 ;;; parses strict CLI options, validates ELF64/PVH kernel & files pre-/dev/kvm,
-;;; runs the Pure-Alien CAPSTONE-VTPM-V1 engine and VirtIO-Net host wire responder,
-;;; and coordinates thin KVM/VirtIO/CRB C-ABI shims.
+;;; creates the KVM VM + guest RAM + CPUID + PVH/BSP state, runs CAPSTONE-VTPM-V1
+;;; and VirtIO-Net host wire responder, and coordinates thin vCPU/I/O C-ABI shims.
 
 (import kvm_unified_cli :as cli)
+(import kvm_unified_host :as host)
 (import kvm_unified_elf :as elf)
+(import kvm_unified_kvm :as kvm)
 (import kvm_unified_wire :as wire)
 (import kvm_unified_tpm_state :as tpmst)
 (import kvm_unified_tpm :as tpm)
@@ -12,34 +14,27 @@
 (extern-c c-init-early "ku_init_early" () -> void)
 (extern-c c-cpu-setsize "ku_cpu_setsize" () -> i32)
 (extern-c c-opts-load "ku_opts_load" ((buf c-ptr) (n u64)) -> i32)
-(extern-c c-read-reg "ku_read_reg_file"
-  ((path c-str) (min-sz u64) (max-sz u64) (out-ptr c-ptr) (out-len c-ptr)) -> i32)
-(extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
 (extern-c c-set-com1 "ku_set_com1" ((buf c-ptr) (n u64) (interactive i32)) -> void)
-(extern-c c-disk-prepare "ku_disk_prepare" ((path c-str)) -> i32)
-(extern-c c-floor-lock "ku_floor_lock"
-  ((path c-str) (lock-path c-str) (dir-path c-str) (tmp-path c-str)) -> i32)
-(extern-c c-floor-enable "ku_floor_enable" ((init-svn u32)) -> void)
-(extern-c c-vtpm-open "ku_vtpm_open"
-  ((path c-str) (lock-path c-str) (tmp-path c-str) (dir-path c-str)
-   (inj-timeout i32) (inj-dirsync i32) (inj-stall-ms i32)) -> i32)
+(extern-c c-set-disk "ku_set_disk" ((fd i32) (sectors u64)) -> void)
+(extern-c c-set-floor "ku_set_floor" ((dir-fd i32) (svn u32) (path c-str) (tmp c-str)) -> i32)
+(extern-c c-vtpm-attach "ku_vtpm_attach" ((evt-fd i32) (inj-timeout i32) (inj-stall-ms i32)) -> void)
+(extern-c c-vtpm-detach "ku_vtpm_detach" () -> void)
 (extern-c c-vtpm-take "ku_vtpm_take_req" ((buf c-ptr)) -> i32)
 (extern-c c-vtpm-finish "ku_vtpm_finish_req" ((gen u64) (buf c-ptr) (n u32)) -> void)
-(extern-c c-vtpm-shutdown "ku_vtpm_shutdown" () -> void)
-(extern-c c-vm-start "ku_vm_start" ((kvm-dev c-str) (ppm c-str) (ppm-tmp c-str)) -> i32)
-(extern-c c-net-recv "ku_net_host_recv" ((buf c-ptr) (cap u64)) -> i64)
-(extern-c c-net-send "ku_net_host_send" ((buf c-ptr) (n u64)) -> i32)
-(extern-c c-wait-or-stop "ku_wait_or_stop" ((spin i32)) -> i32)
 (extern-c c-vm-finish-join "ku_vm_finish_and_join" ((out c-ptr)) -> i32)
+
+;; Host vTPM persistence handles and eventfd owned by the main thread.
+(struct VtpmHost (ok bool) (present bool) (dev (? tpmst/TpmDev))
+  (path str) (tmp-path str) (lock-fd i64) (dir-fd i64) (evt-fd i64) (inj-dirsync i64))
+
+;; Host FloorPort lock state and initial SVN.
+(struct FloorHost (ok bool) (present bool) (svn i64) (lock-fd i64) (dir-fd i64))
 
 ;; Mutable host-loop runtime state (event counters, vTPM state, and non-blocking stall state).
 (struct LoopSt
   (tpm-dev (? tpmst/TpmDev))
   (echoed i64) (udp-rx i64)
   (stall-active bool) (stall-gen i64) (stall-dl int) (stall-cmd str))
-
-;; Result of setup-vtpm initialization.
-(struct InitTpmRes (ok bool) (dev (? tpmst/TpmDev)))
 
 ;; Result of one vTPM polling/execution step.
 (struct StepTpmRes (did-work bool) (st LoopSt))
@@ -83,8 +78,8 @@
          (head (sub s 0 take)))
     (if (fx>= take n) head (pad-zeros (fx- n take) head))))
 
-;; Pack UniCfg scalar options + InpEv[32] + PVH captest[64] into 448-byte OptScalars struct for C.
-(def- push-opts ((c cli/UniCfg)) -> bool !ffi
+;; Pack UniCfg scalar options + InpEv[32] + PVH captest[64] into 448-byte OptScalars buffer (caller frees).
+(def- build-opts-buf ((c cli/UniCfg)) -> int !ffi
   (let* ((evs (cli/UniCfg-inp-evs c))
          (cnt (let ((k (length evs))) (if (fx> k 32) 32 k)))
          (ct (if (cli/UniCfg-has-capstone-test c) (cli/UniCfg-capstone-test c) ""))
@@ -116,37 +111,30 @@
                     (pad-cstr ct 64)))
          (buf (ffi-alloc-buf 448)))
     (if (= buf 0)
-      nil
-      (let ((_ (ffi-write-bytes buf 448 blob))
-            (rc (c-opts-load buf 448)))
-        (ffi-free-buf buf 448)
-        (fx= rc 0)))))
+      0
+      (progn
+        (ffi-write-bytes buf 448 blob)
+        (if (fx= (c-opts-load buf 448) 0) buf (progn (ffi-free-buf buf 448) 0))))))
 
-;; Return the parent directory of a POSIX path (matching dirname(3) for non-trailing-slash paths).
+;; Return the parent directory of a POSIX path by scanning backward for '/'.
 (def- parent-dir-scan ((p str) (i i64)) -> str
   (cond
     ((fx< i 0) ".")
     ((fx= (byte p i) 47) (if (fx= i 0) "/" (sub p 0 i)))
     (t (parent-dir-scan p (fx- i 1)))))
 
-;; Return the parent directory of p by scanning backward for '/'.
+;; Return parent directory of p (matching dirname(3) for non-trailing-slash paths).
 (def- parent-dir ((p str)) -> str
   (parent-dir-scan p (fx- (len p) 1)))
 
-;; Configure COM1 serial input (script file via ku_read_reg_file, inline text, or interactive stdin).
+;; Configure COM1 serial input (script file via host/read-reg-file, inline text, or interactive stdin).
 (def- setup-com1 ((c cli/UniCfg)) -> bool (!io !ffi)
   (cond
     ((cli/UniCfg-has-script-path c)
-     (let ((meta (ffi-alloc-buf 16)))
-       (if (= meta 0)
-         nil
-         (let* ((rc (c-read-reg (cli/UniCfg-script-path c) 0 16777216 meta (ffi-ptr-add meta 8)))
-                (ptr (ffi-read-ptr meta 0))
-                (n (ffi-read-i64 meta 8)))
-           (ffi-free-buf meta 16)
-           (if (fx= rc 0)
-             (progn (c-set-com1 ptr n 0) t)
-             (progn (print-err (cat "kvm_unified: cannot read " (cli/UniCfg-script-path c))) nil))))))
+     (let ((rd (host/read-reg-file (cli/UniCfg-script-path c) 0 16777216 0)))
+       (if (fx= (host/ReadRes-rc rd) 0)
+         (progn (c-set-com1 (host/ReadRes-ptr rd) (host/ReadRes-len rd) 0) t)
+         (progn (print-err (cat "kvm_unified: cannot read " (cli/UniCfg-script-path c))) nil))))
     ((cli/UniCfg-has-script-text c)
      (let* ((txt (cli/UniCfg-script-text c))
             (n (len txt))
@@ -159,38 +147,45 @@
            t))))
     (t (c-set-com1 0 0 1) t)))
 
-;; Open and validate the vTPM state file if --tpm-file was specified; returns InitTpmRes.
-(def- setup-vtpm ((c cli/UniCfg)) -> InitTpmRes (!io !ffi)
-  (if (not (cli/UniCfg-has-tpm-file c))
-    (make-InitTpmRes t nil)
-    (let* ((p (cli/UniCfg-tpm-file c))
-           (rc (c-vtpm-open p (cat p ".lock") (cat p ".tmp") (parent-dir p)
-                            (if (cli/UniCfg-inject-tpm-timeout c) 1 0)
-                            (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0)
-                            (cli/UniCfg-inject-tpm-stall-ms c))))
-      (if (not (fx= rc 0))
-        (progn (print-err (cat "kvm_unified: failed to init vTPM " (cli/UniCfg-tpm-file c)))
-               (make-InitTpmRes nil nil))
-        (let ((dev (tpm/tpm-init-dev (cli/UniCfg-has-tpm-seed c)
-                                     (cli/UniCfg-tpm-seed-raw c)
-                                     (cli/UniCfg-inject-tpm-tamper c))))
-          (if (null dev)
-            (progn
-              (c-vtpm-shutdown)
-              (print-err (cat "kvm_unified: failed to init vTPM " (cli/UniCfg-tpm-file c)))
-              (make-InitTpmRes nil nil))
-            (make-InitTpmRes t dev)))))))
+;; Close vTPM host fds and detach CRB state cleanly.
+(def- close-vtpm ((vh VtpmHost)) -> i64 !ffi
+  (if (VtpmHost-present vh) (c-vtpm-detach) nil)
+  (host/host-close (VtpmHost-lock-fd vh))
+  (host/host-close (VtpmHost-dir-fd vh))
+  (host/host-close (VtpmHost-evt-fd vh)))
 
-;; Execute one vTPM command and publish its response via ku_vtpm_finish_req, scrubbing the C scratch buffer.
-(def- finish-tpm-cmd ((dev tpmst/TpmDev) (gen i64) (cmd str) (tbuf int)) -> tpmst/TpmDev !ffi
-  (let* ((r (tpm/tpm-handle-request dev cmd))
-         (rsp (tpm/TpmReqRes-rsp r))
-         (dev1 (tpm/TpmReqRes-dev r))
-         (rlen (len rsp)))
-    (if (fx> rlen 0) (ffi-write-bytes tbuf rlen rsp) nil)
-    (c-vtpm-finish gen tbuf rlen)
-    (ffi-zeroize! tbuf 3968)
-    dev1))
+;; Open, lock, load, and attach vTPM state if --tpm-file was specified; returns VtpmHost.
+(def- setup-vtpm ((c cli/UniCfg)) -> VtpmHost (!io !ffi)
+  (if (not (cli/UniCfg-has-tpm-file c))
+    (make-VtpmHost t nil nil "" "" -1 -1 -1 0)
+    (let* ((p (cli/UniCfg-tpm-file c))
+           (tp (cat p ".tmp"))
+           (lk (host/open-dir-lock (cat p ".lock") (parent-dir p))))
+      (if (not (host/LockRes-ok lk))
+        (progn (print-err (cat "kvm_unified: failed to init vTPM " p))
+               (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+        (let ((efd (host/host-eventfd)))
+          (if (fx< efd 0)
+            (progn (host/host-close (host/LockRes-lock-fd lk))
+                   (host/host-close (host/LockRes-dir-fd lk))
+                   (print-err (cat "kvm_unified: failed to init vTPM " p))
+                   (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+            (let ((dev (tpm/tpm-init-dev p
+                                         (cli/UniCfg-has-tpm-seed c)
+                                         (cli/UniCfg-tpm-seed-raw c)
+                                         (cli/UniCfg-inject-tpm-tamper c))))
+              (if (null dev)
+                (progn (host/host-close (host/LockRes-lock-fd lk))
+                       (host/host-close (host/LockRes-dir-fd lk))
+                       (host/host-close efd)
+                       (print-err (cat "kvm_unified: failed to init vTPM " p))
+                       (make-VtpmHost nil nil nil "" "" -1 -1 -1 0))
+                (progn
+                  (c-vtpm-attach efd
+                                 (if (cli/UniCfg-inject-tpm-timeout c) 1 0)
+                                 (cli/UniCfg-inject-tpm-stall-ms c))
+                  (make-VtpmHost t t dev p tp (host/LockRes-lock-fd lk) (host/LockRes-dir-fd lk) efd
+                                 (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0)))))))))))
 
 ;; Castagnoli CRC32C bit loop over 1 byte.
 (def- crc32c-bits ((crc i64) (b i64)) -> i64
@@ -209,37 +204,59 @@
         (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
 
 ;; Lock and validate 12-byte AOSF floor file in Pure Alien (matching lock-before-read order).
-(def- setup-floor ((c cli/UniCfg)) -> bool (!io !ffi)
+(def- setup-floor ((c cli/UniCfg)) -> FloorHost (!io !ffi)
   (if (not (cli/UniCfg-has-floor-file c))
-    (fx= (c-floor-lock "" "" "" "") 0)
-    (let ((fp (cli/UniCfg-floor-file c)))
-      (if (not (fx= (c-floor-lock fp (cat fp ".lock") (parent-dir fp) (cat fp ".tmp")) 0))
-        (progn (print-err (cat "kvm_unified: floor lock contention on " fp ".lock")) nil)
-        (let ((meta (ffi-alloc-buf 16)))
-          (if (= meta 0)
-            nil
-            (let* ((rc (c-read-reg fp 12 12 meta (ffi-ptr-add meta 8)))
-                   (ptr (ffi-read-ptr meta 0)))
-              (ffi-free-buf meta 16)
-              (if (not (fx= rc 0))
-                (progn (print-err (cat "kvm_unified: malformed or missing floor file " fp)) nil)
-                (let* ((raw (ffi-read-str ptr 12))
-                       (_ (c-free-buf ptr))
-                       (magic (rd-le32 raw 0))
-                       (svn (rd-le32 raw 4))
-                       (crc (rd-le32 raw 8)))
-                  (if (or (not (fx= magic 1179864897)) (not (fx= (crc32c-loop raw 0 8 4294967295) crc)))
-                    (progn (print-err (cat "kvm_unified: bad magic or CRC32C in floor file " fp)) nil)
-                    (progn (c-floor-enable svn) t)))))))))))
+    (progn (c-set-floor -1 0 "" "") (make-FloorHost t nil 0 -1 -1))
+    (let* ((fp (cli/UniCfg-floor-file c))
+           (lk (host/open-dir-lock (cat fp ".lock") (parent-dir fp))))
+      (if (not (host/LockRes-ok lk))
+        (progn (print-err (cat "kvm_unified: floor lock contention on " fp ".lock"))
+               (make-FloorHost nil nil 0 -1 -1))
+        (let ((rd (host/read-reg-file fp 12 12 0)))
+          (if (not (fx= (host/ReadRes-rc rd) 0))
+            (progn (host/host-close (host/LockRes-lock-fd lk))
+                   (host/host-close (host/LockRes-dir-fd lk))
+                   (print-err (cat "kvm_unified: malformed or missing floor file " fp))
+                   (make-FloorHost nil nil 0 -1 -1))
+            (let* ((ptr (host/ReadRes-ptr rd))
+                   (raw (ffi-read-str ptr 12))
+                   (_ (host/free-buf ptr))
+                   (magic (rd-le32 raw 0))
+                   (svn (rd-le32 raw 4))
+                   (crc (rd-le32 raw 8)))
+              (cond
+                ((or (not (fx= magic 1179864897)) (not (fx= (crc32c-loop raw 0 8 4294967295) crc)))
+                 (progn (host/host-close (host/LockRes-lock-fd lk))
+                        (host/host-close (host/LockRes-dir-fd lk))
+                        (print-err (cat "kvm_unified: bad magic or CRC32C in floor file " fp))
+                        (make-FloorHost nil nil 0 -1 -1)))
+                ((not (fx= (c-set-floor (host/LockRes-dir-fd lk) svn fp (cat fp ".tmp")) 0))
+                 (progn (host/host-close (host/LockRes-lock-fd lk))
+                        (host/host-close (host/LockRes-dir-fd lk))
+                        (make-FloorHost nil nil 0 -1 -1)))
+                (t
+                 (make-FloorHost t t svn (host/LockRes-lock-fd lk) (host/LockRes-dir-fd lk)))))))))))
+
+;; Execute one vTPM command and publish its response via ku_vtpm_finish_req, scrubbing the C scratch buffer.
+(def- finish-tpm-cmd ((vh VtpmHost) (dev tpmst/TpmDev) (gen i64) (cmd str) (tbuf int)) -> tpmst/TpmDev !ffi
+  (let* ((r (tpm/tpm-handle-request dev cmd (VtpmHost-path vh) (VtpmHost-tmp-path vh)
+                                    (VtpmHost-dir-fd vh) (VtpmHost-inj-dirsync vh)))
+         (rsp (tpm/TpmReqRes-rsp r))
+         (dev1 (tpm/TpmReqRes-dev r))
+         (rlen (len rsp)))
+    (if (fx> rlen 0) (ffi-write-bytes tbuf rlen rsp) nil)
+    (c-vtpm-finish gen tbuf rlen)
+    (ffi-zeroize! tbuf 3968)
+    dev1))
 
 ;; Service pending or stalled vTPM CRB requests (tbuf[0..16)=meta, tbuf[16..3984)=cmd); returns StepTpmRes.
-(def- step-tpm ((st LoopSt) (tbuf int)) -> StepTpmRes (!io !ffi)
+(def- step-tpm ((vh VtpmHost) (st LoopSt) (tbuf int)) -> StepTpmRes (!io !ffi)
   (let ((dev (LoopSt-tpm-dev st)))
     (cond
       ((null dev) (make-StepTpmRes nil st))
       ((LoopSt-stall-active st)
        (if (>= (sys-time-ns) (LoopSt-stall-dl st))
-         (let ((dev1 (finish-tpm-cmd dev (LoopSt-stall-gen st) (LoopSt-stall-cmd st) tbuf)))
+         (let ((dev1 (finish-tpm-cmd vh dev (LoopSt-stall-gen st) (LoopSt-stall-cmd st) tbuf)))
            (make-StepTpmRes t
              (LoopSt-with-stall-cmd
                (LoopSt-with-stall-active (LoopSt-with-tpm-dev st dev1) nil)
@@ -249,8 +266,7 @@
        (let ((rlen (c-vtpm-take tbuf)))
          (if (fx<= rlen 0)
            (make-StepTpmRes nil st)
-           (let* ((gen0 (ffi-read-i64 tbuf 0))
-                  (gen (as-fx gen0))
+           (let* ((gen (as-fx (ffi-read-i64 tbuf 0)))
                   (stall-ms (ffi-read-i32 tbuf 8))
                   (cmd (ffi-read-str (+ tbuf 16) rlen)))
              (ffi-zeroize! tbuf 4096)
@@ -261,18 +277,17 @@
                      (LoopSt-with-stall-gen (LoopSt-with-stall-active st t) gen)
                      (+ (sys-time-ns) (* stall-ms 1000000)))
                    cmd))
-               (let ((dev1 (finish-tpm-cmd dev gen cmd tbuf)))
+               (let ((dev1 (finish-tpm-cmd vh dev gen cmd tbuf)))
                  (make-StepTpmRes t (LoopSt-with-tpm-dev st dev1)))))))))))
 
-;; Drain up to rem queued host-end VirtIO-Net frames on sv[1] so guest traffic cannot starve watchdog or vTPM.
-(def- drain-net ((c cli/UniCfg) (st LoopSt) (nbuf int) (rem i64)) -> LoopSt !ffi
+;; Drain up to rem queued host-end VirtIO-Net frames on hnet-fd so guest traffic cannot starve watchdog or vTPM.
+(def- drain-net ((c cli/UniCfg) (hnet-fd i64) (st LoopSt) (nbuf int) (rem i64)) -> LoopSt !ffi
   (if (fx<= rem 0)
     st
-    (let ((rlen0 (c-net-recv nbuf 2048)))
-      (if (<= rlen0 0)
+    (let ((rlen (host/host-recv hnet-fd nbuf 2048)))
+      (if (fx<= rlen 0)
         st
-        (let* ((rlen (as-fx rlen0))
-               (frame (ffi-read-str nbuf rlen))
+        (let* ((frame (ffi-read-str nbuf rlen))
                (res (wire/process-host-frame
                       frame
                       (cli/UniCfg-net-echo c)
@@ -286,34 +301,34 @@
                (ech-inc (if (fx> (len rep) 0)
                           (progn
                             (ffi-write-bytes nbuf (len rep) rep)
-                            (if (fx= (c-net-send nbuf (len rep)) 0) 1 0))
+                            (if (fx= (host/host-send hnet-fd nbuf (len rep)) 0) 1 0))
                           0)))
-          (drain-net c (LoopSt-with-udp-rx
-                         (LoopSt-with-echoed st (fx+ (LoopSt-echoed st) ech-inc))
-                         (fx+ (LoopSt-udp-rx st) rx-inc))
+          (drain-net c hnet-fd
+                     (LoopSt-with-udp-rx
+                       (LoopSt-with-echoed st (fx+ (LoopSt-echoed st) ech-inc))
+                       (fx+ (LoopSt-udp-rx st) rx-inc))
                      nbuf (fx- rem 1)))))))
 
 ;; Main host event loop servicing vTPM CRB, bounded host VirtIO-Net bursts, and watchdog until guest stops.
-(def- event-loop ((c cli/UniCfg) (st LoopSt) (nbuf int) (tbuf int)) -> LoopSt (!io !ffi)
-  (let* ((tr (step-tpm st tbuf))
+(def- event-loop ((c cli/UniCfg) (vh VtpmHost) (start-ns int) (stop-fd i64) (hnet-fd i64)
+                  (st LoopSt) (nbuf int) (tbuf int)) -> LoopSt (!io !ffi)
+  (let* ((tr (step-tpm vh st tbuf))
          (did-tpm (StepTpmRes-did-work tr))
-         (st1 (drain-net c (StepTpmRes-st tr) nbuf 64)))
-    (if (not (fx= (c-wait-or-stop (if did-tpm 1 0)) 0))
+         (st1 (drain-net c hnet-fd (StepTpmRes-st tr) nbuf 64)))
+    (if (host/wait-or-stop start-ns (cli/UniCfg-timeout c) did-tpm stop-fd hnet-fd (VtpmHost-evt-fd vh))
       st1
-      (event-loop c st1 nbuf tbuf))))
+      (event-loop c vh start-ns stop-fd hnet-fd st1 nbuf tbuf))))
 
-;; Read NUL-terminated C string from ptr[off..off+max-len).
-(def- read-cstr-len ((ptr int) (off i64) (i i64) (lim i64)) -> i64 !ffi
-  (if (or (fx>= i lim) (fx= (ffi-read-u8 ptr (fx+ off i)) 0))
-    i
-    (read-cstr-len ptr off (fx+ i 1) lim)))
-
-;; Join VM threads, read VmSummary from C, print exit telemetry to stderr, and return exit code.
-(def- finish-and-report ((c cli/UniCfg) (st LoopSt)) -> i64 (!io !ffi)
+;; Join VM threads, read VmSummary from C, close host fds, print exit telemetry to stderr, and return exit code.
+(def- finish-and-report ((c cli/UniCfg) (vh VtpmHost) (stop-fd i64) (hnet-fd i64) (st LoopSt)) -> i64 (!io !ffi)
   (let ((sbuf (ffi-alloc-buf 328)))
     (if (= sbuf 0)
-      (c-vm-finish-join 0)
+      (let ((code (c-vm-finish-join 0)))
+        (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) code)
       (let* ((code (c-vm-finish-join sbuf))
+             (_ (host/host-close stop-fd))
+             (_ (host/host-close hnet-fd))
+             (_ (close-vtpm vh))
              (breq (ffi-read-i64 sbuf 8))
              (birq (ffi-read-i64 sbuf 16))
              (ntx (ffi-read-i64 sbuf 24))
@@ -322,8 +337,7 @@
              (gpaok (ffi-read-i64 sbuf 48))
              (b1log (ffi-read-i64 sbuf 56))
              (b1us (ffi-read-i64 sbuf 64))
-             (wlen (read-cstr-len sbuf 72 0 255))
-             (why (ffi-read-str (+ sbuf 72) wlen))
+             (why (host/read-cstr sbuf 72 255))
              (base (cat "kvm_unified: " why " (exit " (str code)
                         "; blk_reqs=" (str breq) " blk_irqs=" (str birq)
                         " net_tx=" (str ntx) " net_rx=" (str nrx)
@@ -338,45 +352,65 @@
           nil)
         code))))
 
+;; Run VM once options, COM1, ELF, disk, floor, and vTPM are prepared.
+(def- launch-vm ((cfg cli/UniCfg) (opt-buf int) (kimg elf/ElfImg) (fl FloorHost) (vh VtpmHost)) -> i64 (!io !ffi)
+  (let* ((ppm (if (cli/UniCfg-has-scanout-ppm cfg) (cli/UniCfg-scanout-ppm cfg) ""))
+         (ppm-tmp (if (fx> (len ppm) 0) (cat ppm ".tmp") ""))
+         ;; G_BOOT_INFO_FLAG_CAPSTONE=1, FLOOR=2, TPM=4
+         (bi-flags (fxor 1 (if (VtpmHost-present vh) 4 (if (FloorHost-present fl) 2 0))))
+         (kr (kvm/kvm-create-and-start
+               (cli/UniCfg-kvm-dev cfg) (cli/UniCfg-cpus cfg)
+               (cli/UniCfg-mask-smap cfg) (cli/UniCfg-mask-umip cfg)
+               (elf/ElfImg-ptr kimg) (elf/ElfImg-sz kimg) (elf/ElfImg-plan kimg)
+               opt-buf bi-flags (if (FloorHost-present fl) (FloorHost-svn fl) 0) ppm ppm-tmp))
+         (_ (ffi-free-buf opt-buf 448)))
+    (if (not (fx= (kvm/KvmStartRes-rc kr) 0))
+      (progn (close-vtpm vh) (kvm/KvmStartRes-rc kr))
+      (let* ((start-ns (sys-time-ns))
+             (stop-fd (kvm/KvmStartRes-stop-fd kr))
+             (hnet-fd (kvm/KvmStartRes-host-net-fd kr))
+             (nbuf (ffi-alloc-buf 2048))
+             (tbuf (ffi-alloc-buf 4096)))
+        (if (or (= nbuf 0) (= tbuf 0))
+          (progn
+            (if (not (= nbuf 0)) (ffi-free-buf nbuf 2048) nil)
+            (if (not (= tbuf 0)) (ffi-free-buf tbuf 4096) nil)
+            (print-err "kvm_unified: out of memory allocating host buffers")
+            (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) 1)
+          (let* ((st0 (make-LoopSt (VtpmHost-dev vh) 0 0 nil 0 0 ""))
+                 (stf (event-loop cfg vh start-ns stop-fd hnet-fd st0 nbuf tbuf)))
+            (ffi-zeroize! tbuf 4096)
+            (ffi-free-buf nbuf 2048)
+            (ffi-free-buf tbuf 4096)
+            (finish-and-report cfg vh stop-fd hnet-fd stf)))))))
+
 ;; Entry point for kvm_unified.
 (def main () -> i64 (!io !ffi)
   (c-init-early)
   (let* ((argv (sys-argv))
          (args (if (pairp argv) (cdr argv) nil))
          (cfg (cli/parse-unified-args args (fx- (c-cpu-setsize) 1))))
-    (cond
-      ((not (cli/UniCfg-ok cfg)) (progn (cli/print-usage) 2))
-      ((not (push-opts cfg)) (progn (cli/print-usage) 2))
-      ((or (not (setup-com1 cfg))
-           (not (elf/prepare-kernel-elf (cli/UniCfg-kernel cfg) (cli/UniCfg-capstone cfg)))
-           (not (if (cli/UniCfg-has-disk cfg)
-                  (if (fx= (c-disk-prepare (cli/UniCfg-disk cfg)) 0)
-                    t
-                    (progn (print-err (cat "kvm_unified: cannot open disk " (cli/UniCfg-disk cfg))) nil))
-                  (fx= (c-disk-prepare "") 0)))
-           (not (setup-floor cfg)))
-       1)
-      (t
-       (let ((tv (setup-vtpm cfg)))
-         (if (not (InitTpmRes-ok tv))
-           1
-           (let* ((ppm (if (cli/UniCfg-has-scanout-ppm cfg) (cli/UniCfg-scanout-ppm cfg) ""))
-                  (ppm-tmp (if (fx> (len ppm) 0) (cat ppm ".tmp") ""))
-                  (rc (c-vm-start (cli/UniCfg-kvm-dev cfg) ppm ppm-tmp)))
-             (if (not (fx= rc 0))
-               (progn (c-vtpm-shutdown) rc)
-               (let* ((nbuf (ffi-alloc-buf 2048))
-                      (tbuf (ffi-alloc-buf 4096)))
-                 (if (or (= nbuf 0) (= tbuf 0))
+    (if (not (cli/UniCfg-ok cfg))
+      (progn (cli/print-usage) 2)
+      (let ((opt-buf (build-opts-buf cfg)))
+        (cond
+          ((= opt-buf 0) (progn (cli/print-usage) 2))
+          ((not (setup-com1 cfg)) (progn (ffi-free-buf opt-buf 448) 1))
+          (t
+           (let ((kimg (elf/prepare-kernel-elf (cli/UniCfg-kernel cfg) (cli/UniCfg-capstone cfg))))
+             (if (not (elf/ElfImg-ok kimg))
+               (progn (ffi-free-buf opt-buf 448) 1)
+               (let ((dk (host/open-disk (if (cli/UniCfg-has-disk cfg) (cli/UniCfg-disk cfg) ""))))
+                 (if (not (host/DiskRes-ok dk))
+                   (progn (host/free-buf (elf/ElfImg-ptr kimg))
+                          (ffi-free-buf opt-buf 448)
+                          (print-err (cat "kvm_unified: cannot open disk " (cli/UniCfg-disk cfg))) 1)
                    (progn
-                     (if (not (= nbuf 0)) (ffi-free-buf nbuf 2048) nil)
-                     (if (not (= tbuf 0)) (ffi-free-buf tbuf 4096) nil)
-                     (print-err "kvm_unified: out of memory allocating host buffers")
-                     (c-vtpm-shutdown)
-                     1)
-                   (let* ((st0 (make-LoopSt (InitTpmRes-dev tv) 0 0 nil 0 0 ""))
-                          (stf (event-loop cfg st0 nbuf tbuf)))
-                     (ffi-zeroize! tbuf 4096)
-                     (ffi-free-buf nbuf 2048)
-                     (ffi-free-buf tbuf 4096)
-                     (finish-and-report cfg stf))))))))))))
+                     (c-set-disk (host/DiskRes-fd dk) (host/DiskRes-sectors dk))
+                     (let ((fl (setup-floor cfg)))
+                       (if (not (FloorHost-ok fl))
+                         (progn (host/free-buf (elf/ElfImg-ptr kimg)) (ffi-free-buf opt-buf 448) 1)
+                         (let ((vh (setup-vtpm cfg)))
+                           (if (not (VtpmHost-ok vh))
+                             (progn (host/free-buf (elf/ElfImg-ptr kimg)) (ffi-free-buf opt-buf 448) 1)
+                             (launch-vm cfg opt-buf kimg fl vh))))))))))))))))

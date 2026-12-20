@@ -1,0 +1,245 @@
+;;; Pure-Alien KVM VM creator, guest RAM mapper, CPUID configurator, PVH loader, and BSP initializer.
+;;; Runs strictly on the host main thread before vCPU/I/O pthreads launch; all Linux x86-64 KVM
+;;; ioctl numbers and struct layouts are compile-time _Static_assert verified in kvm_unified.c.
+
+(module kvm_unified_kvm
+  (export KvmStartRes make-KvmStartRes KvmStartRes-rc KvmStartRes-stop-fd KvmStartRes-host-net-fd
+          kvm-create-and-start)
+
+  (import kvm_unified_host :as host)
+
+  (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+  (extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> u64)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (adv i32)) -> i32)
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-vmm-elf-copy "vmm_elf_copy"
+    ((ram c-ptr) (rl i64) (img c-ptr) (il i64) (plan c-ptr) (pl i64)) -> i64)
+  (extern-c c-vmm-cpuid-patch "vmm_cpuid_patch"
+    ((ent c-ptr) (el i64) (nent i64) (mode i64) (arg i64)) -> i64)
+  (extern-c c-vmm-pvh-info "vmm_build_pvh_start_info"
+    ((ram c-ptr) (rl i64) (opt c-ptr) (ol i64) (kp c-ptr) (kl i64)) -> i64)
+  (extern-c c-vmm-bsp-sregs "vmm_bsp_sregs_init" ((sr c-ptr) (sl i64)) -> i64)
+  (extern-c c-vm-attach-spawn "ku_vm_attach_and_spawn"
+    ((att c-ptr) (ppm c-str) (ppm-tmp c-str)) -> i32)
+
+  ;; Result of KVM VM setup and pthread launch (rc: 0=ok, 77=EXIT_NO_KVM, 1=error).
+  (struct KvmStartRes (rc i64) (stop-fd i64) (host-net-fd i64))
+
+  ;; Narrow a bounded exact int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; True when mmap returned MAP_FAILED ((void*)-1) or NULL.
+  (def- mmap-failed-p ((p int)) -> bool
+    (or (= p 0) (= p 18446744073709551615)))
+
+  ;; True when errno e indicates /dev/kvm is absent or inaccessible (maps to EXIT_NO_KVM=77).
+  (def- no-kvm-errno-p ((e i64)) -> bool
+    (or (fx= e 2) (fx= e 19) (fx= e 13) (fx= e 1) (fx= e 21) (fx= e 6) (fx= e 20)))
+
+  ;; Open /dev/kvm and verify it is a KVM API 12 char device with KVM_CAP_IRQCHIP. Returns fd >= 0, -77 skip, or -1 fail.
+  (def- open-kvm-device ((kvm-dev str)) -> i64 (!io !ffi)
+    (let ((fd (c-open kvm-dev 526594 0)))
+      (if (fx< fd 0)
+        (let ((e (host/get-errno)))
+          (if (no-kvm-errno-p e)
+            (progn (print-err (cat "[SKIP] kvm_unified: " kvm-dev " unavailable: " (host/errno-str e))) -77)
+            (progn (print-err (cat "kvm_unified: open " kvm-dev ": " (host/errno-str e))) -1)))
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (host/host-close fd) -1)
+            (let* ((sr (c-fstat fd st))
+                   (mode (if (fx= sr 0) (ffi-read-u32 st 24) 0)))
+              (ffi-free-buf st 144)
+              (if (or (not (fx= sr 0)) (not (fx= (fxand mode 61440) 8192)))
+                (progn (print-err (cat "[SKIP] kvm_unified: " kvm-dev " is not a character device"))
+                       (host/host-close fd) -77)
+                (let ((api (as-fx (c-ioctl fd 44544 0))))
+                  (cond
+                    ((and (fx< api 0) (let ((e (host/get-errno))) (or (fx= e 25) (fx= e 22))))
+                     (progn (print-err (cat "[SKIP] kvm_unified: " kvm-dev " is not a KVM device"))
+                            (host/host-close fd) -77))
+                    ((or (not (fx= api 12)) (<= (c-ioctl fd 44547 0) 0))
+                     (progn (print-err "kvm_unified: KVM API 12 with KVM_CAP_IRQCHIP required")
+                            (host/host-close fd) -1))
+                    (t fd))))))))))
+
+  ;; Allocate 2 MiB-aligned 64 MiB guest RAM via mmap + munmap trim + MADV_HUGEPAGE; returns base or 0.
+  (def- alloc-guest-ram () -> int !ffi
+    (let* ((ram-sz 67108864)
+           (align 2097152)
+           (raw (c-mmap 0 (fx+ ram-sz align) 3 16418 -1 0)))
+      (if (mmap-failed-p raw)
+        0
+        (let* ((mask (- align 1))
+               (base (- (+ raw mask) (mod (+ raw mask) align)))
+               (head (as-fx (- base raw)))
+               (tail (fx- align head)))
+          (if (fx> head 0) (progn (c-munmap raw head) nil) nil)
+          (if (fx> tail 0) (progn (c-munmap (+ base ram-sz) tail) nil) nil)
+          (c-madvise base ram-sz 14)
+          base))))
+
+  ;; Query KVM_GET_SUPPORTED_CPUID with doubling entry capacity and apply SMAP/UMIP masks; returns heap ptr or 0.
+  (def- fetch-cpuid ((kvm-fd i64) (nent i64) (attempt i64) (mask-bits i64)) -> int !ffi
+    (if (fx>= attempt 5)
+      0
+      (let* ((bytes (fx+ 8 (fx* nent 40)))
+             (c (c-calloc 1 bytes)))
+        (if (= c 0)
+          0
+          (progn
+            (ffi-write-i32 c 0 nent)
+            (if (= (c-ioctl kvm-fd 3221794309 c) 0)
+              (let ((got (ffi-read-u32 c 0)))
+                (c-vmm-cpuid-patch (+ c 8) (fx* got 40) got 0 mask-bits)
+                c)
+              (let ((e (host/get-errno)))
+                (c-free c)
+                (if (fx= e 7) (fetch-cpuid kvm-fd (fx* nent 2) (fx+ attempt 1) mask-bits) 0))))))))
+
+  ;; Create vCPUs 0..ncpu-1, mmap their kvm_run pages, and install per-vCPU CPUID2 into att[48..96).
+  (def- create-vcpus ((vm-fd i64) (run-sz i64) (cpuid int) (att int) (i i64) (ncpu i64)) -> bool !ffi
+    (if (fx>= i ncpu)
+      t
+      (let ((vfd (as-fx (c-ioctl vm-fd 44609 i))))
+        (if (fx< vfd 0)
+          nil
+          (let ((rmap (c-mmap 0 run-sz 3 1 vfd 0)))
+            (if (mmap-failed-p rmap)
+              nil
+              (let ((got (ffi-read-u32 cpuid 0)))
+                (c-vmm-cpuid-patch (+ cpuid 8) (fx* got 40) got 1 i)
+                (if (not (= (c-ioctl vfd 1074310800 cpuid) 0))
+                  nil
+                  (progn
+                    (ffi-write-i32 att (fx+ 48 (fx* i 4)) vfd)
+                    (ffi-write-u64 att (fx+ 64 (fx* i 8)) rmap)
+                    (create-vcpus vm-fd run-sz cpuid att (fx+ i 1) ncpu))))))))))
+
+  ;; Configure BSP PVH start_info, sregs, and regs for vcpu 0; returns tsc_khz > 0 or -1 on error.
+  (def- init-bsp ((vcpu0 i64) (ram int) (opt-buf int) (kplan-buf int) (kplan-len i64)
+                  (bi-flags i64) (floor-svn i64) (entry int)) -> i64 (!io !ffi)
+    (let ((khz (as-fx (c-ioctl vcpu0 44707 0))))
+      (if (fx<= khz 0)
+        (progn (print-err "kvm_unified: KVM_GET_TSC_KHZ failed") -1)
+        (progn
+          (ffi-write-u64 opt-buf 352 khz)
+          (ffi-write-u64 opt-buf 360 bi-flags)
+          (ffi-write-u64 opt-buf 368 floor-svn)
+          (if (< (c-vmm-pvh-info ram 67108864 opt-buf 448 kplan-buf kplan-len) 0)
+            (progn (print-err "kvm_unified: failed to build PVH start_info") -1)
+            (let ((sregs (ffi-alloc-buf 312))
+                  (regs (ffi-alloc-buf 144)))
+              (if (or (= sregs 0) (= regs 0))
+                (progn
+                  (if (not (= sregs 0)) (ffi-free-buf sregs 312) nil)
+                  (if (not (= regs 0)) (ffi-free-buf regs 144) nil)
+                  -1)
+                (let ((ok (and (= (c-ioctl vcpu0 2167975555 sregs) 0)
+                               (>= (c-vmm-bsp-sregs sregs 312) 0)
+                               (= (c-ioctl vcpu0 1094233732 sregs) 0)
+                               (progn
+                                 (ffi-zeroize! regs 144)
+                                 (ffi-write-u64 regs 8 24576)
+                                 (ffi-write-u64 regs 128 entry)
+                                 (ffi-write-u64 regs 136 2)
+                                 (= (c-ioctl vcpu0 1083223682 regs) 0)))))
+                  (ffi-free-buf sregs 312)
+                  (ffi-free-buf regs 144)
+                  (if ok khz (progn (print-err "kvm_unified: BSP registers failed") -1))))))))))
+
+  ;; Helper completing VM memory registration, vCPU/BSP setup, socketpair, and C pthread launch.
+  (def- start-vm-body ((kvm-fd i64) (vm-fd i64) (run-sz i64) (ncpu i64) (mask-bits i64)
+                       (kimg-ptr int) (kimg-sz i64) (kplan-buf int) (kplan-len i64) (entry int)
+                       (opt-buf int) (bi-flags i64) (floor-svn i64) (ppm str) (ppm-tmp str))
+    -> KvmStartRes (!io !ffi)
+    (let ((ram (alloc-guest-ram)))
+      (if (= ram 0)
+        (progn (host/free-buf kimg-ptr) (print-err "kvm_unified: mmap guest RAM failed") (make-KvmStartRes 1 -1 -1))
+        (let ((ec (c-vmm-elf-copy ram 67108864 kimg-ptr kimg-sz kplan-buf kplan-len)))
+          (host/free-buf kimg-ptr)
+          (if (< ec 0)
+            (progn (print-err "kvm_unified: failed to copy PVH ELF kernel into guest RAM") (make-KvmStartRes 1 -1 -1))
+            (let ((cpuid (fetch-cpuid kvm-fd 128 0 mask-bits))
+                  (mreg (ffi-alloc-buf 32))
+                  (att (ffi-alloc-buf 96))
+                  (sv (ffi-alloc-buf 8)))
+              (if (or (= cpuid 0) (= mreg 0) (= att 0) (= sv 0))
+                (progn
+                  (if (not (= cpuid 0)) (c-free cpuid) nil)
+                  (if (not (= mreg 0)) (ffi-free-buf mreg 32) nil)
+                  (if (not (= att 0)) (ffi-free-buf att 96) nil)
+                  (if (not (= sv 0)) (ffi-free-buf sv 8) nil)
+                  (print-err "kvm_unified: KVM_GET_SUPPORTED_CPUID or OOM failed")
+                  (make-KvmStartRes 1 -1 -1))
+                (progn
+                  (ffi-zeroize! mreg 32)
+                  (ffi-write-u64 mreg 16 67108864)
+                  (ffi-write-u64 mreg 24 ram)
+                  (let* ((mem-ok (= (c-ioctl vm-fd 1075883590 mreg) 0))
+                         (vcpu-ok (and mem-ok (create-vcpus vm-fd run-sz cpuid att 0 ncpu))))
+                    (c-free cpuid)
+                    (ffi-free-buf mreg 32)
+                    (if (not vcpu-ok)
+                      (progn (ffi-free-buf att 96) (ffi-free-buf sv 8)
+                             (print-err "kvm_unified: vcpu/memory setup failed")
+                             (make-KvmStartRes 1 -1 -1))
+                      (let* ((vcpu0 (ffi-read-i32 att 48))
+                             (khz (init-bsp vcpu0 ram opt-buf kplan-buf kplan-len bi-flags floor-svn entry))
+                             (stop-fd (if (fx> khz 0) (host/host-eventfd) -1))
+                             (sp-rc (if (fx> khz 0) (host/host-socketpair sv) -1))
+                             (net-fd (if (fx= sp-rc 0) (ffi-read-i32 sv 0) -1))
+                             (hnet-fd (if (fx= sp-rc 0) (ffi-read-i32 sv 4) -1)))
+                        (ffi-free-buf sv 8)
+                        (if (or (fx<= khz 0) (not (fx= sp-rc 0)))
+                          (progn (ffi-free-buf att 96) (host/host-close stop-fd) (make-KvmStartRes 1 -1 -1))
+                          (progn
+                            (ffi-write-i32 att 0 kvm-fd)
+                            (ffi-write-i32 att 4 vm-fd)
+                            (ffi-write-i32 att 8 ncpu)
+                            (ffi-write-i32 att 12 stop-fd)
+                            (ffi-write-i32 att 16 net-fd)
+                            (ffi-write-i32 att 20 0)
+                            (ffi-write-u64 att 24 run-sz)
+                            (ffi-write-u64 att 32 ram)
+                            (ffi-write-u64 att 40 khz)
+                            (let ((rc (c-vm-attach-spawn att ppm ppm-tmp)))
+                              (ffi-free-buf att 96)
+                              (if (fx= rc 0)
+                                (make-KvmStartRes 0 stop-fd hnet-fd)
+                                (progn (host/host-close stop-fd) (host/host-close hnet-fd)
+                                       (make-KvmStartRes rc -1 -1)))))))))))))))))
+
+  ;; Open /dev/kvm, create VM + IRQCHIP + vCPUs + guest RAM + PVH/BSP state, and launch C worker/vCPU threads.
+  (def kvm-create-and-start ((kvm-dev str) (ncpu i64) (mask-smap bool) (mask-umip bool)
+                             (kimg-ptr int) (kimg-sz i64) (kplan-str str)
+                             (opt-buf int) (bi-flags i64) (floor-svn i64) (ppm str) (ppm-tmp str))
+    -> KvmStartRes (!io !ffi)
+    (let ((kvm-fd (open-kvm-device kvm-dev)))
+      (cond
+        ((fx= kvm-fd -77) (host/free-buf kimg-ptr) (make-KvmStartRes 77 -1 -1))
+        ((fx< kvm-fd 0) (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1))
+        (t
+         (let* ((vm-fd (as-fx (c-ioctl kvm-fd 44545 0)))
+                (tss-ok (and (fx>= vm-fd 0) (= (c-ioctl vm-fd 44615 4294692864) 0)))
+                (irq-ok (and tss-ok (= (c-ioctl vm-fd 44640 0) 0)))
+                (run-sz (if irq-ok (as-fx (c-ioctl kvm-fd 44548 0)) -1)))
+           (if (or (not irq-ok) (fx< run-sz 2352))
+             (progn (host/free-buf kimg-ptr) (print-err "kvm_unified: KVM_CREATE_VM/IRQCHIP failed")
+                    (make-KvmStartRes 1 -1 -1))
+             (let* ((plen (len kplan-str))
+                    (pbuf (ffi-alloc-buf plen)))
+               (if (= pbuf 0)
+                 (progn (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1))
+                 (progn
+                   (ffi-write-bytes pbuf plen kplan-str)
+                   (let* ((entry (ffi-read-u64 pbuf 0))
+                          (mbits (fxor (if mask-smap 1 0) (if mask-umip 2 0)))
+                          (res (start-vm-body kvm-fd vm-fd run-sz ncpu mbits kimg-ptr kimg-sz pbuf plen entry
+                                              opt-buf bi-flags floor-svn ppm ppm-tmp)))
+                     (ffi-free-buf pbuf plen)
+                     res)))))))))))

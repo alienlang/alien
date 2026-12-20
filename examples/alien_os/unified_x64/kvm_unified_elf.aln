@@ -1,12 +1,12 @@
 ;;; Pure-Alien ELF64 + Xen PVH kernel image validator and pre-KVM staging loader for kvm_unified.
 
 (module kvm_unified_elf
-  (export prepare-kernel-elf)
+  (export ElfImg make-ElfImg ElfImg-ok ElfImg-ptr ElfImg-sz ElfImg-plan prepare-kernel-elf)
 
-  (extern-c c-read-reg "ku_read_reg_file"
-    ((path c-str) (min-sz u64) (max-sz u64) (out-ptr c-ptr) (out-len c-ptr)) -> i32)
-  (extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
-  (extern-c c-kimg-stage "ku_kimg_stage" ((img c-ptr) (plan c-ptr) (plen u64)) -> void)
+  (import kvm_unified_host :as host)
+
+  ;; Validated PVH kernel image buffer and packed KimgPlan bytes handed directly to kvm_unified_kvm.
+  (struct ElfImg (ok bool) (ptr int) (sz i64) (plan str))
 
   ;; Validated PT_LOAD segment span for overlap, W^X page-sharing, and PVH entry checks.
   (struct ElfSpan (lo i64) (hi i64) (file-hi i64) (pg-lo i64) (pg-hi i64) (off i64) (flags i64))
@@ -234,42 +234,29 @@
   (def- pack-spans ((spans (list ElfSpan)) (acc str)) -> str
     (cat acc (pack-spans-loop spans nil)))
 
-  ;; Print pre-KVM ELF error messages matching kvm_unified contract and return nil.
-  (def- fail-elf ((path str) (bad str)) -> bool !io
+  ;; Print pre-KVM ELF error messages matching kvm_unified contract and return empty ElfImg.
+  (def- fail-elf ((path str) (bad str)) -> ElfImg !io
     (print-err (cat "kvm_unified: bad ELF: " bad))
     (print-err (cat "kvm_unified: cannot load PVH ELF kernel " path))
-    nil)
+    (make-ElfImg nil 0 0 ""))
 
-  ;; Read, validate, and stage the Xen PVH ELF64 kernel image before /dev/kvm opens.
-  (def prepare-kernel-elf ((path str) (want-sha bool)) -> bool (!io !ffi)
-    (c-kimg-stage 0 0 0)
-    (let ((meta (ffi-alloc-buf 16)))
-      (if (= meta 0)
-        (fail-elf path "out of memory allocating ELF metadata buffer")
-        (let* ((rc (c-read-reg path 64 68157440 meta (ffi-ptr-add meta 8)))
-               (img (ffi-read-ptr meta 0))
-               (sz (ffi-read-i64 meta 8)))
-          (ffi-free-buf meta 16)
-          (cond
-            ((fx= rc -1) (fail-elf path "cannot open the kernel image"))
-            ((fx= rc -2) (fail-elf path "kernel image is not a regular file of a plausible size"))
-            ((not (fx= rc 0)) (fail-elf path "short read of the kernel image"))
-            (t
-             (let* ((sz-fx (as-fx sz))
-                    (acc (validate-elf img sz-fx)))
-               (if (fx> (len (ElfAcc-err acc)) 0)
-                 (progn (c-free-buf img) (fail-elf path (ElfAcc-err acc)))
-                 (let* ((spans (ElfAcc-spans acc))
-                        (sha (if want-sha (sha256 (ffi-read-str img sz-fx))
-                               (cat (wr-u64 0) (wr-u64 0) (wr-u64 0) (wr-u64 0))))
-                        (plan (cat (wr-u64 (ElfAcc-entry acc)) (wr-u64 sz-fx) (wr-u64 (length spans))
-                                   sha (pack-spans spans "")))
-                        (plen (len plan))
-                        (pbuf (ffi-alloc-buf plen)))
-                   (if (= pbuf 0)
-                     (progn (c-free-buf img) (fail-elf path "out of memory allocating ELF plan buffer"))
-                     (progn
-                       (ffi-write-bytes pbuf plen plan)
-                       (c-kimg-stage img pbuf plen)
-                       (ffi-free-buf pbuf plen)
-                       t))))))))))))
+  ;; Read, validate, and pack the Xen PVH ELF64 kernel image before /dev/kvm opens.
+  (def prepare-kernel-elf ((path str) (want-sha bool)) -> ElfImg (!io !ffi)
+    (let* ((rd (host/read-reg-file path 64 68157440 0))
+           (rc (host/ReadRes-rc rd))
+           (img (host/ReadRes-ptr rd))
+           (sz (host/ReadRes-len rd)))
+      (cond
+        ((fx= rc -1) (fail-elf path "cannot open the kernel image"))
+        ((fx= rc -2) (fail-elf path "kernel image is not a regular file of a plausible size"))
+        ((not (fx= rc 0)) (fail-elf path "short read of the kernel image"))
+        (t
+         (let ((acc (validate-elf img sz)))
+           (if (fx> (len (ElfAcc-err acc)) 0)
+             (progn (host/free-buf img) (fail-elf path (ElfAcc-err acc)))
+             (let* ((spans (ElfAcc-spans acc))
+                    (sha (if want-sha (sha256 (ffi-read-str img sz))
+                           (cat (wr-u64 0) (wr-u64 0) (wr-u64 0) (wr-u64 0))))
+                    (plan (cat (wr-u64 (ElfAcc-entry acc)) (wr-u64 sz) (wr-u64 (length spans))
+                               sha (pack-spans spans ""))))
+               (make-ElfImg t img sz plan)))))))))

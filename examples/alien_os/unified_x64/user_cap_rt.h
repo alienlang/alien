@@ -134,54 +134,115 @@ static inline i64 cap_sys_keystore(u64 ks_cap, u64 op, u64 buf_va, u64 buf_len, 
 }
 
 /* Freestanding Typed Alien-S Ring-3 service utility leaves (capstone_uapp_leaves.aln). */
-_Static_assert(sizeof(struct cap_ipc_env) == 72, "cap_ipc_env ABI mismatch with capstone_uapp_leaves.aln");
-_Static_assert(sizeof(struct dom_ident_out) == 136 && offsetof(struct dom_ident_out, dep_count) == 32 &&
-                   offsetof(struct dom_ident_out, deps) == 40 && sizeof(struct svc_ready_obs) == 104 &&
-                   offsetof(struct svc_ready_obs, deps) == 8,
-               "dom_ident_out/svc_ready_obs ABI mismatch with capstone_uapp_leaves.aln");
+_Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) == 136 &&
+                   offsetof(struct dom_ident_out, dep_count) == 32 && offsetof(struct dom_ident_out, deps) == 40 &&
+                   sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8 &&
+                   U_HEAP == 0x40100000ull && U_DMA == 0x40190000ull &&
+                   SYS_MEM_ALLOC_PAGES == 0 && SYS_MEM_UNMAP == 1 && SYS_DMA_ALLOC_PINNED == 2 &&
+                   SYS_CAP_INSPECT == 5 && SYS_IRQ_REGISTER == 11 && SYS_IRQ_ACK == 12 &&
+                   SYS_CLOCK_NS == 13 && SYS_YIELD == 14 && SYS_CONSOLE_WRITE == 15 &&
+                   SYS_IRQ_WAIT == 17 && SYS_BLK_IO == 19 && SYS_CAP32_OP == 20 && SYS_GPU_COMMIT == 21 &&
+                   SYS_INP_RECV == 22 && SYS_DOM_IDENT == 23 && SYS_DOMAIN_SPAWN_CERT == 25 &&
+                   SYS_SVC_READY == 26 && DOM_KERNEL == 1u && DOM_FILES == 3u && DOM_ALIEN_PIC == 6u &&
+                   DOM_PROBE == 9u && DOM_ALIEN_AI == 13u && DOM_DISPLAY == 14u &&
+                   DOM_BLK_DRV == 40u && DOM_NIC_DRV == 46u,
+               "Ring-3 ABI constants mismatch with capstone_uapp/usvc/disp_leaves.aln");
 extern i64 uapp_leaf_build_ipc_env(u8 *pg, i64 pglen, const u8 *pl, i64 plen, const u8 *hdr, i64 hlen);
 extern i64 uapp_leaf_ident_check(const u8 *id, i64 ilen, i64 target_dom, i64 mode);
-extern i64 uapp_leaf_build_ks_mint_r3(u8 *mb, i64 mlen);
-extern i64 uapp_leaf_build_fs_name_req(u8 *pl, i64 plen, const u8 *name, i64 nlen, i64 sid);
-extern i64 uapp_leaf_check_fs_read_rep(const u8 *pg, i64 pglen, const u8 *want, i64 wlen);
-extern i64 uapp_leaf_build_pic_dl(u8 *dl, i64 dlen, i64 green);
-extern i64 uapp_leaf_build_pic_consent_req(u8 *creq, i64 clen, i64 gtok);
-extern i64 uapp_leaf_build_pic_net_req(u8 *nreq, i64 nlen, i64 cap32_h);
-extern i64 uapp_leaf_check_pic_rcpt(const u8 *pg, i64 pglen, i64 rep_msg);
-extern i64 uapp_leaf_build_pic_export_req(u8 *pl, i64 plen, i64 seq);
 extern i64 uapp_leaf_files_enc_commit_sp(u8 *o, i64 olen, const u8 *sp3, i64 slen, const u8 *pm, i64 plen);
 extern i64 uapp_leaf_files_parse_sb(const u8 *sb, i64 slen, u8 *out, i64 olen);
-extern i64 uapp_leaf_disp_build_ticket(u8 *treq, i64 tlen, u8 *nreq, i64 nlen, const u8 *p, i64 plen);
-extern i64 uapp_leaf_disp_gesture_valid(const u8 *inp, i64 ilen, const u8 *p, i64 plen);
-extern i64 uapp_leaf_init_build_create_req(u8 *out, i64 olen, const u8 *name, i64 nlen, const u8 *data, i64 dlen);
 extern i64 uapp_leaf_files_replay_check(const u8 *frame, i64 flen, u8 *st, i64 slen, u8 *ckpt, i64 clen);
-extern i64 uapp_leaf_files_eff_policy(const u8 *meta, i64 mlen, const u8 *fp, i64 flen, u8 *out, i64 olen);
-extern i64 uapp_leaf_disp_step_consent(const u8 *ev, i64 elen, u8 *st, i64 slen);
 extern i64 uapp_leaf_files_check_policy_hdr(const u8 *pi, i64 pilen, const u8 *digs, i64 dlen, const u8 *hashes, i64 hlen);
 extern i64 uapp_leaf_files_pack_mut_plan(u8 *plan, i64 plen, const u8 *meta, i64 mlen, const u8 *rep, i64 rlen);
-extern i64 uapp_leaf_disp_check_consent(const u8 *pl, i64 plen, const u8 *eg, i64 elen);
-extern i64 uapp_leaf_init_parse_stat_rep(const u8 *pg, i64 pglen, u8 *out, i64 olen);
 extern i64 uapp_leaf_files_check_sealed(const u8 *meta, i64 mlen, const u8 *row, i64 rlen);
 extern i64 uapp_leaf_files_verify_core(const u8 *core, i64 clen, const u8 *rows, i64 rlen, i64 nrows);
 extern i64 uapp_leaf_fill_svc_obs(u8 *obs, i64 olen, const u8 *id, i64 ilen, const u8 *extra32, i64 elen);
-extern i64 uapp_leaf_pic_parse_consent(const u8 *pg, i64 pglen, u8 *out, i64 olen);
-extern i64 uapp_leaf_disp_check_env(const u8 *pg, i64 pglen, i64 op, i64 plen);
+extern i64 uapp_leaf_err_map(i64 kind, i64 code, i64 outcome);
+extern i64 uapp_leaf_files_eval_obj(const u8 *core, i64 clen, const u8 *meta, i64 mlen, u8 *io, i64 iolen);
+
+typedef i64 (*uapp_step_fn)(u8 *st, i64 sl, u8 *io, i64 il, u8 *mem, i64 ml);
+
+/* Fail-closed Ring-3 pointer allowlist: state buffer, U_HEAP, U_DMA, or kernel-received U_MOVE slot. */
+static inline int uapp_range_ok(uintptr_t addr, size_t n, uintptr_t st_base, size_t st_len, u32 rx_mask) {
+    if (n == 0) return 1;
+    if (addr + n < addr) return 0;
+    if (addr >= st_base && addr <= st_base + st_len && n <= (st_base + st_len) - addr) return 1;
+    if (addr >= (uintptr_t)U_HEAP && addr < (uintptr_t)U_HEAP_END && n <= (uintptr_t)U_HEAP_END - addr) return 1;
+    if (addr >= (uintptr_t)U_DMA && addr < (uintptr_t)U_DMA_END && n <= (uintptr_t)U_DMA_END - addr) return 1;
+    if (addr >= (uintptr_t)U_MOVE && addr < (uintptr_t)U_MOVE_END) {
+        u32 slot = (u32)((addr - (uintptr_t)U_MOVE) >> 12);
+        uintptr_t slot_end = (uintptr_t)U_MOVE + ((uintptr_t)(slot + 1u) << 12);
+        if (slot < 16u && (rx_mask & (1u << slot)) != 0u && n <= slot_end - addr) return 1;
+    }
+    return 0;
+}
+
+/* Shared Ring-3 effect-handler trampoline driving MIR-verified Typed Alien-S service state machines. */
+static inline i64 uapp_run_machine(uapp_step_fn step, u8 *st, i64 sl, u64 a0, u64 a1, u64 a2) {
+    u64 io[16] = {a0, a1, a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    u32 rx_mask = 0;
+    uintptr_t st_base = (uintptr_t)st;
+    size_t st_len = sl > 0 ? (size_t)sl : 0;
+    for (;;) {
+        u8 *mem = st;
+        i64 mlen = 0;
+        if (io[11] != 0) {
+            if ((i64)io[12] < 0 || !uapp_range_ok((uintptr_t)io[11], (size_t)io[12], st_base, st_len, rx_mask))
+                return AOS_EFAULT;
+            mem = (u8 *)(uintptr_t)io[11];
+            mlen = (i64)io[12];
+        }
+        i64 act = step(st, sl, (u8 *)io, sizeof io, mem, mlen);
+        if (act == 0) return (i64)io[0];
+        if (act == 1) {
+            i64 r = sys6((i64)io[0], io[1], io[2], io[3], io[4], io[5]);
+            io[6] = (u64)r;
+            if ((i64)io[0] == SYS_MEM_UNMAP && r > 0 && (io[1] & 4095ull) == 0) {
+                u64 u_lo = io[1];
+                u64 u_hi = u_lo + ((u64)r << 12);
+                if (u_lo >= U_MOVE && u_lo < U_MOVE_END) {
+                    u32 base = (u32)((u_lo - U_MOVE) >> 12);
+                    for (i64 k = 0; k < r && base + (u32)k < 16u; ++k) rx_mask &= ~(1u << (base + (u32)k));
+                }
+                if (io[11] >= u_lo && io[11] < u_hi) {
+                    io[11] = 0;
+                    io[12] = 0;
+                }
+            }
+        } else if (act == 2) {
+            io[6] = (u64)cap_sys_send(io[0], io[1], io[2], io[3], &io[7]);
+        } else if (act == 3) {
+            i64 r = cap_sys_recv((int)io[0], &io[7], &io[8], &io[9], &io[10]);
+            io[6] = (u64)r;
+            if (r >= 0 && io[8] >= U_MOVE && io[8] < U_MOVE_END && (io[8] & 4095ull) == 0)
+                rx_mask |= (1u << (u32)((io[8] - U_MOVE) >> 12));
+        } else if (act == 4) {
+            io[6] = (u64)cap_sys_floor(io[0], io[1], &io[7]);
+        } else if (act == 5) {
+            io[6] = (u64)cap_sys_keystore(io[0], io[1], io[2], io[3], &io[7]);
+        } else if (act == 6) {
+            for (int p = 0; p < 512; ++p) __asm__ volatile("pause");
+            (void)sys0(SYS_YIELD);
+        } else if (act == 7) {
+            if (!uapp_range_ok((uintptr_t)io[0], (size_t)io[2], st_base, st_len, rx_mask) ||
+                !uapp_range_ok((uintptr_t)io[1], (size_t)io[2], st_base, st_len, rx_mask))
+                return AOS_EFAULT;
+            u_memcpy((void *)(uintptr_t)io[0], (const void *)(uintptr_t)io[1], (size_t)io[2]);
+        } else if (act == 8) {
+            if (!uapp_range_ok((uintptr_t)io[0], (size_t)io[2], st_base, st_len, rx_mask))
+                return AOS_EFAULT;
+            u_memset((void *)(uintptr_t)io[0], (u8)io[1], (size_t)io[2]);
+        } else if (act != 9) {
+            return AOS_EINVAL;
+        }
+    }
+}
 
 static inline u64 uapp_fill_ipc_env(u64 page_va, const struct dom_ident_out *id, u16 op, u16 err, u16 is_rep,
                                     u64 cap32_h, u64 arg0, u64 arg1, u64 arg3, const u8 *pl, u16 plen) {
-    u8 hdr[56];
-    u_memset(hdr, 0, sizeof hdr);
-    u_p16(hdr, 0, op);
-    u_p16(hdr, 2, err);
-    u_p16(hdr, 4, is_rep);
-    u_p32(hdr, 8, (u32)id->dom_id);
-    u_p64(hdr, 16, id->dom_gen);
-    u_p64(hdr, 24, cap32_h);
-    u_p64(hdr, 32, arg0);
-    u_p64(hdr, 40, arg1);
-    u_p64(hdr, 48, arg3);
-    i64 r = uapp_leaf_build_ipc_env((u8 *)(uintptr_t)page_va, 4096, pl ? pl : hdr,
-                                    pl ? (i64)plen : 0, hdr, sizeof hdr);
+    u64 hdr[7] = {(u64)op | ((u64)err << 16) | ((u64)is_rep << 32), (u32)id->dom_id, id->dom_gen, cap32_h, arg0, arg1, arg3};
+    i64 r = uapp_leaf_build_ipc_env((u8 *)(uintptr_t)page_va, 4096, pl ? pl : (const u8 *)hdr,
+                                    pl ? (i64)plen : 0, (const u8 *)hdr, sizeof hdr);
     return r < 0 ? 0ull : (u64)r;
 }
 
