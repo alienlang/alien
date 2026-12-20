@@ -1606,7 +1606,7 @@
 
 ;; Scan a framed `no-tc`+`noguard` body collecting callee-saved regs referenced outside exact save/restore slots.
 (def- xa-be-x64-framed-used-cs (xs save-m used)
-  (if (null xs)
+  (if (or (null xs) (fx= used 61448))
     used
     (let* ((ins (car xs)) (op (car ins)))
       (cond

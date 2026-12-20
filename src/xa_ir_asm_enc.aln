@@ -2035,11 +2035,12 @@
 ;; Stream-encode user AIR->x64 IR with full user-ELF fusions (including tagged `lea [rip+lbl+tag]`).
 (def xa-stream-add-fn-ir-user (insts vbase sst) (xa-stream-add-fn-ir-user-mode insts vbase sst 'user))
 ;; Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
-;; `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
-(def- xa-stream-resolve-rels-rev (rrels last cvbase tbl acc)
-  (if (null rrels)
-    (i64-vec-from-list acc)
-    (let* ((rent (car rrels))
+;; Resolve deferred relocations for a pre-assembled XAO chunk directly into preallocated `!i64-vec` `out` in one pass
+;; (zero list reversal or intermediate cons allocation), failing on unknown labels or `i32` overflow.
+(def- xa-stream-resolve-rels-fill (rels (idx i64) (last i64) (cvbase i64) tbl (out !i64-vec)) -> !i64-vec
+  (if (null rels)
+    out
+    (let* ((rent (car rels))
            (fwd-idx (fx- last (car rent)))
            (el (cdr rent))
            (lbl (car el))
@@ -2049,14 +2050,15 @@
         (let* ((nxt (fx+ cvbase (cdr el))) (rel (fx- dst nxt)))
           (if (and (fx>= rel -2147483648) (fx<= rel 2147483647))
             (let ((pk (fxor 288230376151711744 (fxand rel 4294967295))))
-              (xa-stream-resolve-rels-rev (cdr rrels) last cvbase tbl (cons fwd-idx (cons pk acc))))
+              (xa-stream-resolve-rels-fill (cdr rels) (fx+ idx 2) last cvbase tbl
+                (i64-vec-set (i64-vec-set out idx fwd-idx) (fx+ idx 1) pk)))
             (error (cat "32-bit immediate/disp/rel out of range: " (xa-gas-lbl lbl)))))))))
 ;; Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
 (def- xa-stream-resolve-rels (rels last cvbase tbl acc)
   (cond
     ((null rels) (i64-vec-from-list nil))
     ((null tbl) (error (cat "Unknown x86 label: " (xa-gas-lbl (car (cdr (car rels)))))))
-    (t (xa-stream-resolve-rels-rev (reverse rels) last cvbase tbl nil))))
+    (t (xa-stream-resolve-rels-fill rels 0 last cvbase tbl (i64-vec-make (fx* (xa-list-len rels) 2) 0)))))
 ;; Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
 (def- xa-stream-resolve-chunk (el tbl)
   (let* ((pvec (at el 0))

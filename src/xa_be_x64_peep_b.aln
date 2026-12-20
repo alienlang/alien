@@ -954,7 +954,7 @@
 
 ;; Collect bitmask of callee-saved GPRs referenced in framed body `xs` (ignoring frame-pointer push/pop/mov).
 (def- xa-be-x64-sp-used-cs-mask (xs acc)
-  (if (null xs)
+  (if (or (null xs) (fx= acc 61448))
     acc
     (let ((ins (car xs)))
       (if (or (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5)) (fx= (car ins) 20))

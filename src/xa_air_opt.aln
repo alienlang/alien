@@ -311,8 +311,10 @@
 ;; Rewrites a target's edge arguments only when an actual copy substitution is present.
 (def- xa-air-opt-subst-blkref (opnd subst)
   (if (and (pairp opnd) (eq (car opnd) 'blk-ref))
-    (let* ((args (nth 2 opnd)) (nargs (xa-air-opt-subst-ops-if-changed args args subst)))
-      (if (eq args nargs) opnd (list 'blk-ref (nth 1 opnd) nargs)))
+    (let ((args (car (cddr opnd))))
+      (if (null args) opnd
+        (let ((nargs (xa-air-opt-subst-ops-if-changed args args subst)))
+          (if (eq args nargs) opnd (list 'blk-ref (cadr opnd) nargs)))))
     opnd))
 
 ;; Rewrites `len-of`/`len-lin` peer var references inside an `imm-fact` operand through `subst` when peers resolve to `'var`.
@@ -345,17 +347,19 @@
 (def- xa-air-opt-subst-ops-if-changed (ops orig subst)
   (if (null ops) orig
     (let ((op (car ops)))
-      (cond
-        ((not (pairp op)) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))
-        ((eq (car op) 'var)
-         (let ((rep (get subst (cadr op))))
-           (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-             (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
-        ((or (eq (car op) 'blk-ref) (eq (car op) 'sw-arm) (eq (car op) 'imm-fact))
-         (let ((next (xa-air-opt-subst-op op subst)))
-           (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-             (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
-        (t (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))))))
+      (if (not (pairp op))
+        (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+        (let ((tag (car op)))
+          (cond
+            ((eq tag 'var)
+             (let ((rep (get subst (cadr op))))
+               (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+                 (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
+            ((or (eq tag 'blk-ref) (eq tag 'sw-arm) (eq tag 'imm-fact))
+             (let ((next (xa-air-opt-subst-op op subst)))
+               (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+                 (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
+            (t (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))))))))
 
 ;; Applies operand substitution across an instruction or terminator operand list in order.
 (def xa-air-opt-subst-ops (ops subst acc)
@@ -447,7 +451,7 @@
 
 ;; Reuses unchanged instruction vectors without re-analyzing the unchanged prefix when an edit is found.
 (def xa-air-opt-subst-insts-if-changed ((insts vec) (i i64) (n i64) subst)
-  (if (fx>= i n)
+  (if (or (fx>= i n) (fx= (map-len subst) 0))
     insts
     (let* ((ins (vec-ref insts i)) (next (xa-air-opt-subst-inst ins subst)))
       (if (eq ins next)
@@ -467,7 +471,8 @@
 ;; Block parameters with their `len-of` facts rewritten through subst (the same list when none needs it), so an
 ;; eliminated or renamed referent never leaves a dangling parameter fact.
 (def xa-air-opt-subst-params (ps subst)
-  (if (not (xa-air-opt-subst-params-need-p ps subst)) ps (xa-air-opt-subst-params-loop ps subst nil)))
+  (if (or (null ps) (fx= (map-len subst) 0) (not (xa-air-opt-subst-params-need-p ps subst)))
+    ps (xa-air-opt-subst-params-loop ps subst nil)))
 
 ;; Tail-recursive list loop backing xa-air-opt-subst-params.
 (def- xa-air-opt-subst-params-loop (ps subst acc)
@@ -483,81 +488,66 @@
 ;; Finalizes deferred copy/elision substitutions across every instruction, terminator and block-parameter `len-of`
 ;; fact in a block vector.
 (def xa-air-opt-apply-subst-blks (blocks b nb subst acc)
-  (if (fx>= b nb)
-    (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (term (xa-air-blk-term blk))
-           (ninsts (xa-air-opt-subst-insts-if-changed insts 0 (vec-len insts) subst))
-           (nterm (xa-air-opt-subst-term term subst))
-           (params (xa-air-blk-params blk))
-           (nparams (xa-air-opt-subst-params params subst))
-           (nblk (if (and (eq ninsts insts) (eq nterm term) (eq nparams params))
-                   blk
-                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) nparams ninsts nterm (xa-air-blk-attrs blk)))))
-      (xa-air-opt-apply-subst-blks blocks (fx+ b 1) nb subst (cons nblk acc)))))
+  (cond
+    ((and (fx= b 0) (null acc) (fx= (map-len subst) 0)) blocks)
+    ((fx>= b nb) (xa-air-list-to-vec (reverse acc)))
+    (t
+     (let* ((blk (vec-ref blocks b)) (insts (vec-ref blk 4)) (term (vec-ref blk 5)) (params (vec-ref blk 3))
+            (ninsts (xa-air-opt-subst-insts-if-changed insts 0 (vec-len insts) subst))
+            (nterm (xa-air-opt-subst-term term subst))
+            (nparams (xa-air-opt-subst-params params subst))
+            (nblk (if (and (eq ninsts insts) (eq nterm term) (eq nparams params)) blk
+                    (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) nparams ninsts nterm (vec-ref blk 6)))))
+       (xa-air-opt-apply-subst-blks blocks (fx+ b 1) nb subst (cons nblk acc))))))
 
 ;; Copies all entries of `src` (key list `ks`) into a fresh unique `!map` `dst`.
 (def xa-air-copy-to-umap (ks src (dst !map)) -> !map
   (if (null ks) dst (xa-air-copy-to-umap (cdr ks) src (put dst (car ks) (get src (car ks))))))
 
-;; Unified in-place `!map` builder for `xa-air-opt-rebuild-blks-loop` and `xa-air-opt-rebuild-vt-loop` (`full-p`:
-;; renumber blocks + build `blkidx`, else check `bid == b` and return `(valtbl valord)` or `nil`).
-(def- xa-air-opt-rebuild-u ((blocks vec) (b i64) (nb i64) full-p blk-acc bparams (cur-b i64) insts (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
+;; Tight 9-arg in-place `!map` `valtbl` + `valord` builder for position-numbered blocks; returns nil if any `bid != b`.
+(def- xa-air-opt-rebuild-bi ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (valtbl !map) valord-rev (vid i64))
   (cond
-    ((pairp dsts)
-     (let ((d (car dsts)))
-       (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts i ni (cdr dsts) iop ifacts
-         (put valtbl (car d) (list vid (car (cdr d)) ifacts cur-b (fx- i 1) iop))
-         (cons (car d) valord-rev) (fx+ vid 1) blkidx)))
-    ((pairp bparams)
-     (let ((p (car bparams)))
-       (xa-air-opt-rebuild-u blocks b nb full-p blk-acc (cdr bparams) cur-b insts i ni nil nil nil
-         (put valtbl (car p) (list vid (car (cdr p)) (nth 2 p) cur-b -1 "param"))
-         (cons (car p) valord-rev) (fx+ vid 1) blkidx)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
-       (if (null ds)
-         (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil valtbl valord-rev vid blkidx)
-         (let ((op (vec-ref ins 2)) (facts (vec-ref ins 4)) (d0 (car ds)))
-           (if (null (cdr ds))
-             (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil
-               (put valtbl (car d0) (list vid (car (cdr d0)) facts cur-b i op))
-               (cons (car d0) valord-rev) (fx+ vid 1) blkidx)
-             (xa-air-opt-rebuild-u blocks b nb full-p blk-acc nil cur-b insts (fx+ i 1) ni ds op facts valtbl valord-rev vid blkidx))))))
-    ((fx>= b nb)
-     (if full-p (list (xa-air-list-to-vec (reverse blk-acc)) valtbl (reverse valord-rev) blkidx) (list valtbl (reverse valord-rev))))
+       (cond
+         ((null ds) (xa-air-opt-rebuild-bi blocks b nb insts (fx+ i 1) ni valtbl valord-rev vid))
+         ((null (cdr ds))
+          (let ((d0 (car ds)))
+            (xa-air-opt-rebuild-bi blocks b nb insts (fx+ i 1) ni
+              (put valtbl (car d0) (list vid (cadr d0) (vec-ref ins 4) (fx- b 1) i (vec-ref ins 2)))
+              (cons (car d0) valord-rev) (fx+ vid 1))))
+         (t
+          (let ((ov (xa-air-opt-rb-dsts-ord ds valord-rev vid)))
+            (xa-air-opt-rebuild-bi blocks b nb insts (fx+ i 1) ni
+              (xa-air-opt-rb-dsts-m ds (vec-ref ins 2) (vec-ref ins 4) (fx- b 1) i vid valtbl) (car ov) (cdr ov)))))))
+    ((fx>= b nb) (list valtbl (reverse valord-rev)))
     (t
      (let* ((blk0 (vec-ref blocks b)) (bid (vec-ref blk0 1)))
-       (if (and (not full-p) (not (equal bid b)))
-         nil
-         (let* ((bname (vec-ref blk0 2))
-                (bps (vec-ref blk0 3))
-                (is (vec-ref blk0 4))
-                (nblk (if (or (not full-p) (fx= bid b))
-                        blk0
-                        (xa-air-mk-blk b bname bps is (vec-ref blk0 5) (vec-ref blk0 6)))))
-           (xa-air-opt-rebuild-u blocks (fx+ b 1) nb full-p
-             (if full-p (cons nblk blk-acc) nil) bps b is 0 (vec-len is) nil nil nil
-             valtbl valord-rev vid (if full-p (put blkidx bname b) blkidx))))))))
+       (if (not (equal bid b)) nil
+         (let* ((bps (vec-ref blk0 3)) (is (vec-ref blk0 4)))
+           (if (null bps)
+             (xa-air-opt-rebuild-bi blocks (fx+ b 1) nb is 0 (vec-len is) valtbl valord-rev vid)
+             (let ((ov (xa-air-opt-rb-bp-ord bps valord-rev vid)))
+               (xa-air-opt-rebuild-bi blocks (fx+ b 1) nb is 0 (vec-len is)
+                 (xa-air-opt-rb-bp-m bps b vid valtbl) (car ov) (cdr ov))))))))))
 
 ;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx after IR rewrites.
 (def xa-air-opt-rebuild-fn (fn blocks)
-  (let ((bi (xa-air-opt-rebuild-u blocks 0 (vec-len blocks) t nil nil 0 nil 0 0 nil nil nil (map) nil 0 (map))))
+  (let* ((nb (vec-len blocks)) (rb (xa-air-opt-rb-renum-blks blocks 0 nb nil (map) nil))
+         (nblks (car rb)) (vr (xa-air-opt-rebuild-bi nblks 0 nb (vec) 0 0 (map) nil 0)))
     (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-      (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-      (nth 0 bi) (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn))))
+      (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (nth 0 vr) (nth 1 vr) (cdr rb) (xa-air-fn-attrs fn))))
 
 ;; The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
 ;; `(valtbl valord)`, or nil as soon as a block's id differs from its index.
 (def xa-air-opt-rebuild-vt-loop (blocks (b i64) (nb i64) valtbl valord-rev (vid i64))
-  (xa-air-opt-rebuild-u blocks b nb nil nil nil b nil 0 0 nil nil nil
-    (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid (map)))
+  (xa-air-opt-rebuild-bi blocks b nb (vec) 0 0
+    (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid))
 
 ;; xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: rebuilds only
 ;; valtbl and valord, falling back to the full rebuild when a block id does not match its position.
 (def xa-air-opt-rebuild-fn-bi (fn blocks blkidx)
-  (let ((vr (xa-air-opt-rebuild-u blocks 0 (vec-len blocks) nil nil nil 0 nil 0 0 nil nil nil (map) nil 0 (map))))
+  (let ((vr (xa-air-opt-rebuild-bi blocks 0 (vec-len blocks) (vec) 0 0 (map) nil 0)))
     (if (null vr)
       (xa-air-opt-rebuild-fn fn blocks)
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
@@ -736,7 +726,7 @@
 ;; Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
 ;; exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
 ;; distinct target.
-(def- xa-air-opt-blk-succs-2 (args blkidx s1 s2)
+(def xa-air-opt-blk-succs-2 (args blkidx s1 s2)
   (if (null args)
     (cond ((null s1) nil) ((null s2) (list s1)) (t (list s1 s2)))
     (let* ((a (car args)) (tag (if (pairp a) (car a) nil)))
@@ -758,7 +748,7 @@
   (let* ((term (cond (scan-insts-p nil) ((vecp blk) (vec-ref blk 5)) (t (xa-air-blk-term blk))))
          (fast (if (or scan-insts-p (null blkidx) (null term))
                  'slow
-                 (xa-air-opt-blk-succs-2 (if (vecp term) (vec-ref term 2) (xa-air-term-args term)) blkidx nil nil))))
+                 (xa-air-opt-term-succs-fast term blkidx))))
     (if (not (eq fast 'slow)) fast (xa-air-opt-blk-succs-gen blk blkidx scan-insts-p))))
 
 ;; General case of xa-air-opt-blk-succs-opt.
@@ -839,8 +829,10 @@
     (let ((s (car edges)) (more (cdr edges)))
       (if (fx= (i64-vec-ref seen s) 0)
         (let ((ss (xa-air-opt-succs-at succs s blocks blkidx scan-insts-p)))
-          (xa-air-opt-rpo-dfs-dense s ss (cons (if (null more) b (cons b more)) parents)
-            (i64-vec-set seen s 1) post blocks blkidx scan-insts-p succs))
+          (if (null ss)
+            (xa-air-opt-rpo-dfs-dense b more parents (i64-vec-set seen s 1) (cons s post) blocks blkidx scan-insts-p succs)
+            (xa-air-opt-rpo-dfs-dense s ss (cons (if (null more) b (cons b more)) parents)
+              (i64-vec-set seen s 1) post blocks blkidx scan-insts-p succs)))
         (xa-air-opt-rpo-dfs-dense b more parents seen post blocks blkidx scan-insts-p succs)))))
 
 ;; For large CFGs, build a sparse successor table instead of copying a large visitation vector in Stage 0.
@@ -912,7 +904,7 @@
       (xa-air-opt-pri-loop blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc) (xa-air-opt-add-preds-u b succs preds-m)))))
 
 ;; O(1) dense `!vec` predecessor accumulator for `xa-air-opt-pri-loop-v` (zero per-edge HAMT hashing).
-(def- xa-air-opt-add-preds-v ((b i64) succs (pv !vec)) -> !vec
+(def xa-air-opt-add-preds-v ((b i64) succs (pv !vec)) -> !vec
   (if (null succs) pv
     (let ((s (car succs)))
       (xa-air-opt-add-preds-v b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
@@ -928,7 +920,7 @@
     (cons (xa-air-list-to-vec succ-acc) pv)
     (let* ((blk (vec-ref blocks b))
            (term (vec-ref blk 5))
-           (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-blk-succs-2 (vec-ref term 2) blkidx nil nil)))
+           (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-term-succs-fast term blkidx)))
            (succs (if (not (eq s2 'slow))
                     s2
                     (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
@@ -1342,44 +1334,50 @@
          (cond ((and mt (not mf)) (xa-air-v-op-arg2 t1)) ((and mf (not mt)) (xa-air-v-op-arg2 f1)) (t nil))))
       (t nil))))
 
-;; Common dominating `ref:` root for parameter index `j` across all predecessors `ps` (using `exit-m`), or nil.
-(def- xa-air-opt-dp-join-param-root (ps j tname blocks exit-m root)
+;; Gather `(cons pred-ptr-map edge-arg-vec)` once per predecessor for a join block, or nil if any pred lacks a sole edge.
+(def- xa-air-opt-dp-join-gather (ps tname blocks exit-m acc)
   (if (null ps)
+    acc
+    (let* ((pid (car ps))
+           (est (if (vecp exit-m) (vec-ref exit-m pid) (get exit-m pid)))
+           (ea (if (null est) nil (xa-air-opt-dp-pred-eargs pid tname blocks))))
+      (if (not (pairp ea))
+        nil
+        (xa-air-opt-dp-join-gather (cdr ps) tname blocks exit-m
+          (cons (cons (at est 4) (xa-air-list-to-vec ea)) acc))))))
+
+;; Common dominating `ref:` root for parameter index `j` across pre-gathered `(pm . ea-vec)` preds `gps`, or nil.
+(def- xa-air-opt-dp-join-param-root (gps (j i64) root)
+  (if (null gps)
     root
-    (let* ((pid (car ps))
-           (est (get exit-m pid))
-           (ea (if (null est) nil (xa-air-opt-dp-pred-eargs pid tname blocks)))
-           (arg (if (and (pairp ea) (fx< j (xa-list-len ea))) (nth j ea) nil)))
+    (let* ((g (car gps)) (ev (cdr g))
+           (arg (if (fx< j (vec-len ev)) (vec-ref ev j) nil)))
       (if (not (and (pairp arg) (eq (xa-air-v-op-tag arg) 'var)))
         nil
-        (let ((r (xa-air-opt-dp-ref-get (xa-air-v-op-arg1 arg) (at est 4))))
+        (let ((r (xa-air-opt-dp-ref-get (xa-air-v-op-arg1 arg) (car g))))
           (if (or (null root) (equal root r))
-            (xa-air-opt-dp-join-param-root (cdr ps) j tname blocks exit-m r)
+            (xa-air-opt-dp-join-param-root (cdr gps) j r)
             nil))))))
 
-;; True when every predecessor in `ps` passes a proven packed-vector `var` (via `valtbl` or `pv:` in `ptr-m`) at param `j`.
-(def- xa-air-opt-dp-join-param-pv-p (ps j tname blocks exit-m valtbl)
-  (if (null ps)
+;; True when every pre-gathered `(pm . ea-vec)` pred in `gps` passes a proven packed-vector `var` at param `j`.
+(def- xa-air-opt-dp-join-param-pv-p (gps (j i64) valtbl)
+  (if (null gps)
     t
-    (let* ((pid (car ps))
-           (est (get exit-m pid))
-           (ea (if (null est) nil (xa-air-opt-dp-pred-eargs pid tname blocks)))
-           (arg (if (and (pairp ea) (fx< j (xa-list-len ea))) (nth j ea) nil)))
+    (let* ((g (car gps)) (ev (cdr g))
+           (arg (if (fx< j (vec-len ev)) (vec-ref ev j) nil)))
       (if (not (and (pairp arg) (eq (xa-air-v-op-tag arg) 'var)))
         nil
-        (let* ((av (xa-air-v-op-arg1 arg)) (pm (at est 4)))
-          (if (or (has pm (cat "pv:" av)) (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts av valtbl)))
-            (xa-air-opt-dp-join-param-pv-p (cdr ps) j tname blocks exit-m valtbl)
+        (let ((av (xa-air-v-op-arg1 arg)))
+          (if (or (has (car g) (cat "pv:" av)) (xa-air-dp-packed-vec-kind-p (xa-air-v-val-facts av valtbl)))
+            (xa-air-opt-dp-join-param-pv-p (cdr gps) j valtbl)
             nil))))))
 
-;; Bind `ref:<param> -> root` and `pv:<param> -> t` in `pm` for `val` parameters of DAG join `blk`.
-(def xa-air-opt-dp-join-refs (params j ps tname blocks exit-m pm am valtbl)
-  (if (null params)
+;; Inner loop of `xa-air-opt-dp-join-refs` using pre-gathered `gps` (`(pm . ea-vec)` list) for O(1) param lookup.
+(def xa-air-opt-dp-join-refs-gps (params (j i64) gps pm am valtbl)
+  (if (or (null params) (null gps))
     pm
-    (let* ((p (car params))
-           (pn (xa-air-v-param-name p))
-           (is-val (equal (str (xa-air-v-param-type p)) "val"))
-           (r (if is-val (xa-air-opt-dp-join-param-root ps j tname blocks exit-m nil) nil))
+    (let* ((p (car params)) (pn (xa-air-v-param-name p)) (is-val (equal (str (xa-air-v-param-type p)) "val"))
+           (r (if is-val (xa-air-opt-dp-join-param-root gps j nil) nil))
            (rfs (if (null r) nil (xa-air-v-val-facts r valtbl)))
            (ok (and (not (null r))
                     (or (has pm (cat "s104:" r)) (has am (cat "vl:" r)) (has pm (cat "pv:" r))
@@ -1387,9 +1385,14 @@
                         (and (xa-air-dp-vec-kind-p rfs) (not (null (xa-air-dp-len-is-fact rfs)))))))
            (pm1 (if ok (put pm (cat "ref:" pn) r) pm))
            (pv-ok (and is-val (or (and ok (or (has pm (cat "pv:" r)) (xa-air-dp-packed-vec-kind-p rfs)))
-                                  (xa-air-opt-dp-join-param-pv-p ps j tname blocks exit-m valtbl))))
+                                  (xa-air-opt-dp-join-param-pv-p gps j valtbl))))
            (pm2 (if pv-ok (put pm1 (cat "pv:" pn) t) pm1)))
-      (xa-air-opt-dp-join-refs (cdr params) (fx+ j 1) ps tname blocks exit-m pm2 am valtbl))))
+      (xa-air-opt-dp-join-refs-gps (cdr params) (fx+ j 1) gps pm2 am valtbl))))
+
+;; Bind `ref:<param> -> root` and `pv:<param> -> t` in `pm` for `val` parameters of DAG join `blk`.
+(def xa-air-opt-dp-join-refs (params j ps tname blocks exit-m pm am valtbl)
+  (let ((gps (if (null params) nil (xa-air-opt-dp-join-gather ps tname blocks exit-m nil))))
+    (if (null gps) pm (xa-air-opt-dp-join-refs-gps params j gps pm am valtbl))))
 
 ;; Record `ref:`/`lbv:`/`pv:` on `d0` from `ref-src` for `h.refine`, `l.copy`, or length-preserving `call.rt` mutators.
 (def xa-air-opt-dp-bind-ref-inst (d0 op args ref-src ptr-m valtbl)
@@ -2944,7 +2947,6 @@
                   (if (null nx)
                     (list wl vis (put acc1 'overflow t) 0)
                     (xa-air-opt-licm-used-body (cdr bids) sums body amap valtbl blocks (nth 0 nx) (nth 1 nx) acc1 (nth 2 nx))))))))))))
-
 ;; True when `us` contains at least one optional GP/raw-GP `l.load` candidate eligible for dead-base exemption.
 (def- xa-air-opt-licm-has-db-cand-p (us opt valtbl) -> bool
   (if (null us)
@@ -2956,7 +2958,6 @@
                (pairp as) (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as)))
         t
         (xa-air-opt-licm-has-db-cand-p (cdr us) opt valtbl)))))
-
 ;; Removes optional GP `l.load` instructions whose root base has zero remaining body/post-loop/sibling uses.
 (def- xa-air-opt-licm-exempt-loop (us opt used own amap valtbl blocks raw-lim)
   (if (or (null us) (fx= (map-len opt) 0))
@@ -2974,7 +2975,6 @@
                                      (or (eq (xa-air-opt-licm-var-rclass br valtbl) 'gp)
                                          (eq (xa-air-opt-licm-var-rclass rt valtbl) 'gp)))))))))
       (xa-air-opt-licm-exempt-loop (cdr us) (if ex (del opt dn) opt) used own amap valtbl blocks raw-lim))))
-
 ;; Exempts optional GP `l.load` hoists whose base register dies before the loop (net GP pressure delta <= 0).
 (def xa-air-opt-licm-exempt-dead-base (us opt bids sums bm (cx vec) amap raw-lim)
   (let ((valtbl (vec-ref cx 3)))

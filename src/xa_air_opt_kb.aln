@@ -680,9 +680,9 @@
   (if (fx>= i n)
     (list av-m fold-m slen-m spec-m cand)
     (let* ((ins (vec-ref insts i))
-           (op (xa-air-inst-op ins))
+           (op (vec-ref ins 2))
            (opstr (if (stringp op) op (str op)))
-           (c0 (if (fx>= (len opstr) 4) (char-code-at opstr 0) 0))
+           (c0 (if (fx>= (len opstr) 4) (byte opstr 0) 0))
            (r (cond
                 ((fx= c0 108) (xa-air-opt-kb-step-l ins opstr blocks valtbl av-m fold-m slen-m spec-m cand))
                 ((fx= c0 104) (xa-air-opt-kb-step-h ins opstr blkidx valtbl av-m fold-m slen-m spec-m cand))
@@ -725,15 +725,17 @@
 
 ;; Records the live out-edges of a terminator: a `br` on a decided condition keeps only its taken edge.
 (def- xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl (pend-m !map)) -> !map
-  (let* ((args (if (null term) nil (xa-air-term-args term)))
-         (cv (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
-                      (eq (xa-air-v-op-tag (car args)) 'var))
-               (get fold-m (xa-air-v-op-arg1 (car args)))
-               nil)))
-    (cond
-      ((eq cv 'true) (xa-air-opt-kb-edge (nth 1 args) r rn blkidx av-m valtbl pend-m))
-      ((eq cv 'false) (xa-air-opt-kb-edge (nth 2 args) r rn blkidx av-m valtbl pend-m))
-      (t (xa-air-opt-kb-edges-all args r rn blkidx av-m valtbl pend-m)))))
+  (if (null term) pend-m
+    (let* ((top (vec-ref term 1)) (args (vec-ref term 2))
+           (c0 (if (and (stringp top) (fx> (len top) 0)) (byte top 0) 0)))
+      (cond
+        ((or (fx= c0 114) (fx= c0 116) (fx= c0 117)) pend-m)
+        ((and (fx= c0 98) (equal top "br") (pairp args))
+         (let ((cv (if (and (pairp (car args)) (eq (car (car args)) 'var)) (get fold-m (cadr (car args))) nil)))
+           (cond ((eq cv 'true) (xa-air-opt-kb-edge (cadr args) r rn blkidx av-m valtbl pend-m))
+                 ((eq cv 'false) (xa-air-opt-kb-edge (car (cddr args)) r rn blkidx av-m valtbl pend-m))
+                 (t (xa-air-opt-kb-edges-all (cdr args) r rn blkidx av-m valtbl pend-m)))))
+        (t (xa-air-opt-kb-edges-all args r rn blkidx av-m valtbl pend-m))))))
 
 ;; True when some edge record is `top` (every argument unknown).
 (def xa-air-opt-kb-any-top-p (edges)
@@ -1189,16 +1191,16 @@
   (if (or (fx>= i n) (fx= flags 3))
     flags
     (let* ((ins (vec-ref insts i))
-           (op (xa-air-inst-op ins))
+           (op (vec-ref ins 2))
            (opstr (if (stringp op) op (str op)))
-           (c2 (if (fx>= (len opstr) 4) (char-code-at opstr 2) 0)))
+           (c2 (if (fx>= (len opstr) 4) (byte opstr 2) 0)))
       (cond
         ((and (fx= c2 99) (or (and (fx= (len opstr) 6) (equal opstr "h.case")) (equal opstr "h.catch.enter")))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 2)))
         ((and (fx= (fxand flags 1) 0)
-              (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (xa-air-inst-args ins) valtbl blocks))
-                  (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (xa-air-inst-args ins))
-                       (xa-air-opt-kb-chain-p insts i (xa-air-inst-args ins)))
+              (or (and (fx= c2 108) (equal opstr "l.load") (xa-air-opt-kb-const-len-load-p (vec-ref ins 3) valtbl blocks))
+                  (and (or (fx= c2 97) (fx= c2 115)) (xa-air-opt-kb-link-shape-p opstr (vec-ref ins 3))
+                       (xa-air-opt-kb-chain-p insts i (vec-ref ins 3)))
                   (and (fx= c2 109) (xa-air-opt-r2-kb-mul-trig-p opstr c2 ins valtbl blocks))
                   (and (xa-air-opt-kb-cmp-op-p opstr c2) (xa-air-opt-kb-cmp-decided-p opstr insts i valtbl blocks))))
          (xa-air-opt-kb-scan-insts insts (fx+ i 1) n valtbl blocks (fxor flags 1)))
@@ -1208,7 +1210,7 @@
 (def- xa-air-opt-kb-scan ((blocks vec) (b i64) (nb i64) valtbl (flags i64)) -> i64
   (if (or (fx>= b nb) (fx= flags 3))
     flags
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+    (let ((insts (vec-ref (vec-ref blocks b) 4)))
       (xa-air-opt-kb-scan blocks (fx+ b 1) nb valtbl (xa-air-opt-kb-scan-insts insts 0 (vec-len insts) valtbl blocks flags)))))
 
 ;; Counts uses and rewrites the live blocks of a walked function (wr = (av-m fold-m live-m cand)); returns the rebuilt
@@ -1223,8 +1225,9 @@
     (cond
       ((fx= (map-len (car rw)) 0) fn)
       ((nth 2 rw)
-       (xa-air-opt-l-cfg-dce
-         (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil) blkidx)))
+       (let ((cd (xa-air-opt-l-cfg-dce-blks (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil) blkidx
+                   (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))))
+         (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd))))
       (t (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) (car rw) nil) blkidx)))))
 
 ;; AIR-L known-bits pass over one function (see the module header): folds the comparisons, constants and and/shift
@@ -2933,7 +2936,62 @@
              (p2 (xa-air-lo32-elide-blks blks1 0 nb valtbl (nth 0 s2) (nth 1 s2) kff n64-2 (map) nil nil)))
         (if (not (or (cdr p1) (nth 2 p2)))
           fn
-          (let* ((bv0 (nth 0 p2))
-                 (sub (nth 1 p2))
-                 (bv (if (fx= (map-len sub) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb sub nil))))
-            (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn bv))))))))
+          (let* ((bv0 (nth 0 p2)) (sub (nth 1 p2))
+                 (bv (if (fx= (map-len sub) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb sub nil)))
+                 (cd (xa-air-opt-l-cfg-dce-blks bv blkidx (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))))
+            (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd))))))))
+
+;; Copies non-zero entries of dense edge-count vector `cnt` into unique `!map` `pm`.
+(def xa-air-opt-i64v-to-map ((cnt i64-vec) (i i64) (n i64) (pm !map)) -> !map
+  (if (fx>= i n) pm
+    (let ((v (i64-vec-ref cnt i)))
+      (xa-air-opt-i64v-to-map cnt (fx+ i 1) n (if (fx= v 0) pm (put pm i v))))))
+
+;; Increments incoming edge counts in `!i64-vec` `pc` for terminator `tm` via fast opcode dispatch.
+(def xa-air-opt-dp-pc-term-v (tm blkidx (pc !i64-vec)) -> !i64-vec
+  (if (not (vecp tm)) (xa-air-opt-l-fd-incnt-ops-v (xa-air-term-args tm) blkidx pc)
+    (let ((op (vec-ref tm 1)) (args (vec-ref tm 2)))
+      (if (not (and (stringp op) (fx> (len op) 0)))
+        (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)
+        (case (byte op 0)
+          (106 (if (and (equal op "jump") (pairp args) (null (cdr args)) (pairp (car args)) (eq (car (car args)) 'blk-ref))
+                 (let ((b1 (get blkidx (cadr (car args)))))
+                   (if (null b1) pc (i64-vec-set pc b1 (fx+ (i64-vec-ref pc b1) 1))))
+                 (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+          (98 (if (and (equal op "br") (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
+                (let ((r1 (cadr args)) (r2 (car (cddr args))))
+                  (if (and (pairp r1) (eq (car r1) 'blk-ref) (pairp r2) (eq (car r2) 'blk-ref))
+                    (let* ((b1 (get blkidx (cadr r1))) (b2 (get blkidx (cadr r2)))
+                           ((p1 !i64-vec) (if (null b1) pc (i64-vec-set pc b1 (fx+ (i64-vec-ref pc b1) 1)))))
+                      (if (null b2) p1 (i64-vec-set p1 b2 (fx+ (i64-vec-ref p1 b2) 1))))
+                    (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+                (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+          (114 (if (equal op "ret") pc (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+          (116 (if (or (equal op "trap") (and (fx>= (len op) 8) (string-eq-at op 0 "tailcall")))
+                 pc (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+          (117 (if (equal op "unreachable") pc (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))
+          (else (xa-air-opt-l-fd-incnt-ops-v args blkidx pc)))))))
+
+;; Dense `!i64-vec` terminator-only edge counter matching `xa-air-opt-l-dp-pred-counts-noh-lp`.
+(def xa-air-opt-dp-pc-noh-v ((blocks vec) (b i64) (nb i64) blkidx (pc !i64-vec)) -> !i64-vec
+  (if (fx>= b nb) pc
+    (let* ((blk (vec-ref blocks b)) (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk)))
+           ((p0 !i64-vec) (if (fx= b 0) (i64-vec-set pc 0 2) pc)))
+      (xa-air-opt-dp-pc-noh-v blocks (fx+ b 1) nb blkidx (if (null tm) p0 (xa-air-opt-dp-pc-term-v tm blkidx p0))))))
+;; Scans `insts[i..n)` for `h.case`/`h.catch.enter` abnormal edges into dense `!i64-vec` `pc`.
+(def xa-air-opt-pc-insts-v ((insts vec) (i i64) (n i64) blkidx (pc !i64-vec)) -> !i64-vec
+  (if (fx>= i n) pc
+    (let* ((ins (vec-ref insts i)) (ivp (vecp ins)) (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (hit (if (stringp op0)
+                  (and (fx>= (len op0) 6) (fx= (byte op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+                  (or (eq op0 'h.case) (eq op0 'h.catch.enter)))))
+      (xa-air-opt-pc-insts-v insts (fx+ i 1) n blkidx
+        (if hit (xa-air-opt-l-fd-incnt-ops-v (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) blkidx pc) pc)))))
+;; Single-pass `(list pv rpo idom-v rn pc saw-it)` builder for dom-prop/norm-idx (falls back over `dense-cap`).
+(def xa-air-opt-pri-pc-v ((blocks vec) (nb i64) blkidx has-hnd)
+  (if (fx> nb (xa-air-opt-dense-cap))
+    (let ((p (xa-air-opt-blks-pri-v blocks blkidx)))
+      (list (nth 0 p) (nth 1 p) (nth 2 p) (nth 3 p) (xa-air-opt-l-dp-pred-counts-v blocks nb blkidx has-hnd) (not (xa-air-r4-no-reg-p blocks 0 nb))))
+    (let* ((sp (xa-air-opt-pri-pc-loop-v blocks (fx- nb 1) blkidx has-hnd nil (xa-air-mk-vec-fill nb nil) (i64-vec-make nb 0) nil))
+           (pv (nth 1 sp)) (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (nth 0 sp))) (rn (xa-air-opt-rpo-rank rpo nb)))
+      (list pv rpo (xa-air-opt-idom-dense-pv-v rpo pv nb rn) rn (nth 2 sp) (nth 3 sp)))))
