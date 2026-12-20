@@ -14787,32 +14787,44 @@ typedef struct {
     bool tc_ok;            /* mla_tc_attn may use RT_MX_TC_SMEM bytes of dynamic shared memory */
 } RtMlaState;
 
-static RtMlaState g_mx;
-
 #define RT_MLA_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 #define RT_MX_FP8_ROW 644u
 #define RT_MX_MAX_E 512
 #define RT_MX_TILE_MAX (1u << 20)
 #define RT_MX_TC_SMEM 102848u /* TC_SMEM of mla_tc_attn */
 
+static RtMlaState *rt_mx_state(RtState *st, bool create) {
+    RtMlaState *mx = st ? (RtMlaState *)st->mx_state : NULL;
+    if (mx || !create || !st) return mx;
+    mx = (RtMlaState *)calloc(1, sizeof(*mx));
+    if (mx) st->mx_state = mx;
+    return mx;
+}
+
 /* Loads this module (and the DeepSeek module whose split combine MLA_FP8_ATTN_DECODE reuses); never during capture. */
 static bool rt_mx_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_mx.mod) return true;
+    RtMlaState *mx = rt_mx_state(st, false);
+    if (mx && mx->mod) return true;
     if (st->cu.is_capturing) {
         RT_MLA_ERR("ERR_CAPTURE", "run MLA_PREPARE before CUDA Graph capture");
         return false;
     }
     if (!rt_ds_ensure_module(st, errcode, errbuf, errsz)) return false;
+    mx = rt_mx_state(st, true);
+    if (!mx) {
+        RT_MLA_ERR("ERR_OOM", "MLA state allocation failed");
+        return false;
+    }
     static const char *const names[RT_MX_FN_COUNT] = {"mla8_prep", "mla8_attn16", "mla8_attn8", "mla_kv_gather",
                                                       "mla_pf_attn", "mla_moe_gu_mma", "mla_moe_dn_mma",
                                                       "mla_moe_group", "mla_moe_reduce", "mla_tc_attn"};
     CUmodule mod = NULL;
     bool ok = st->cu.cuModuleLoadDataEx(&mod, RT_MLA_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mod;
     for (int i = 0; ok && i < RT_MX_FN_COUNT; ++i)
-        ok = st->cu.cuModuleGetFunction(&g_mx.fn[i], mod, names[i]) == CUDA_SUCCESS;
+        ok = st->cu.cuModuleGetFunction(&mx->fn[i], mod, names[i]) == CUDA_SUCCESS;
     if (!ok) {
         if (mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-        memset(&g_mx, 0, sizeof(g_mx));
+        memset(mx, 0, sizeof(*mx));
         RT_MLA_ERR("ERR_CUDA", "MLA FP8 / prefill module load failed");
         return false;
     }
@@ -14823,9 +14835,9 @@ static bool rt_mx_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
         void *sym = dlsym(st->cu.dl_handle, "cuFuncSetAttribute");
         memcpy(&set_attr, &sym, sizeof(set_attr));
     }
-    g_mx.tc_ok = set_attr && set_attr(g_mx.fn[RT_MX_FN_TC_ATTN], 8 /* MAX_DYNAMIC_SHARED_SIZE_BYTES */,
-                                      (int)RT_MX_TC_SMEM) == CUDA_SUCCESS;
-    g_mx.mod = mod;
+    mx->tc_ok = set_attr && set_attr(mx->fn[RT_MX_FN_TC_ATTN], 8 /* MAX_DYNAMIC_SHARED_SIZE_BYTES */,
+                                     (int)RT_MX_TC_SMEM) == CUDA_SUCCESS;
+    mx->mod = mod;
     return true;
 }
 
@@ -14835,8 +14847,9 @@ static int rt_mla_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned
         RT_MLA_ERR("ERR_INVALID_ARG", "MLA kernel %d grid overflow (%u,%u,%u)", fn, gx, gy, gz);
         return -1;
     }
+    RtMlaState *mx = rt_mx_state(st, false);
     unsigned smem = fn == RT_MX_FN_TC_ATTN ? RT_MX_TC_SMEM : 0u;
-    CUresult r = st->cu.cuLaunchKernel(g_mx.fn[fn], gx, gy, gz, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
+    CUresult r = st->cu.cuLaunchKernel(mx->fn[fn], gx, gy, gz, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_MLA_ERR("ERR_CUDA", "MLA kernel %d launch failed: %d", fn, (int)r);
         return -1;
@@ -14941,7 +14954,8 @@ static int rt_mx_attn_mode(RtState *st, char **a, int mode, char *errcode, char 
         return -1;
     }
     if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 11, errcode, errbuf, errsz)) return -1;
-    if (mode != 0 && !g_mx.tc_ok) {
+    RtMlaState *mx = rt_mx_state(st, false);
+    if (mode != 0 && (!mx || !mx->tc_ok)) {
         RT_MLA_ERR("ERR_UNSUPPORTED", "MLA tensor-core decode attention needs %u bytes of dynamic shared memory", RT_MX_TC_SMEM);
         return -1;
     }
@@ -15168,7 +15182,8 @@ static int rt_mx_ar_tiled(RtState *st, char **a, char *errcode, char *errbuf, si
                                                  dst->dev_ptr + off * esz, (int64_t)n, src->dtype, errcode, errbuf,
                                                  errsz))
             return -1;
-        g_mx.n_tiled_ar++;
+        RtMlaState *mx = rt_mx_state(st, true);
+        if (mx) mx->n_tiled_ar++;
     }
     return 1;
 }
@@ -15225,7 +15240,8 @@ static int rt_cuda_mla_try_dispatch(RtState *st, const char *verb, char **toks, 
         return rt_mx_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "MLA_TILED_COUNT") == 0) {
-        snprintf(payload, payload_sz, "%llu", (unsigned long long)g_mx.n_tiled_ar);
+        RtMlaState *mx = rt_mx_state(st, false);
+        snprintf(payload, payload_sz, "%llu", (unsigned long long)(mx ? mx->n_tiled_ar : 0ULL));
         return 1;
     }
     static const struct { const char *name; int nargs; int (*fn)(RtState *, char **, char *, char *, size_t); } verbs[] = {
@@ -15248,13 +15264,16 @@ static int rt_cuda_mla_try_dispatch(RtState *st, const char *verb, char **toks, 
 }
 
 static void rt_mx_cleanup(RtState *st) {
-    if (g_mx.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtMlaState *mx = st ? (RtMlaState *)st->mx_state : NULL;
+    if (!mx) return;
+    if (mx->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_mx.mod);
-    } else if (g_mx.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_mx.mod);
+        (void)st->cu.cuModuleUnload(mx->mod);
+    } else if (mx->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)mx->mod);
     }
-    memset(&g_mx, 0, sizeof(g_mx));
+    free(mx);
+    st->mx_state = NULL;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_MLA_FP8_H */

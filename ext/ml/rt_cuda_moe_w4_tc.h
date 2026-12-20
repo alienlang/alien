@@ -8568,8 +8568,6 @@ typedef struct {
     uint64_t n_launch[4]; /* n8 / n32 / any-I / sk2 expert kernel launches (DSTC_COUNT) */
 } RtMwState;
 
-static RtMwState g_mw;
-
 #define RT_MW_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 #define RT_MW_MAX_E 512
 #define RT_MW_N32_AVG 8u       /* average pairs per expert from which the 32-token kernels take a call */
@@ -8578,16 +8576,30 @@ static RtMwState g_mw;
 #define RT_MW_DN8_ROWS 512u    /* rows per block of ds_moe_w4_tc_dn_n8 (MW_DNR_MT 2 x 4 warps x 16 x MW_DNR_R 4) */
 #define RT_MW_DN32_ROWS 256u   /* rows per block of ds_moe_w4_tc_dn_n32 (2 x 4 x 16 x 2) */
 
-/* Loads this module; never during capture. */
+static RtMwState *rt_mw_state(RtState *st, bool create) {
+    RtMwState *mw = st ? (RtMwState *)st->mw_state : NULL;
+    if (mw || !create || !st) return mw;
+    mw = (RtMwState *)calloc(1, sizeof(*mw));
+    if (mw) st->mw_state = mw;
+    return mw;
+}
+
+/* Loads this module per session; never during capture. */
 static bool rt_mw_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_mw.mod && g_mw.ctx == st->cu.ctx) return true;
-    if (g_mw.mod) {
-        if (st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(g_mw.mod);
-        memset(&g_mw, 0, sizeof(g_mw));
-    }
+    RtMwState *mw = rt_mw_state(st, false);
+    if (mw && mw->mod && mw->ctx == st->cu.ctx) return true;
     if (st->cu.is_capturing) {
         RT_MW_ERR("ERR_CAPTURE", "run DSTC_PREPARE before CUDA Graph capture");
         return false;
+    }
+    mw = rt_mw_state(st, true);
+    if (!mw) {
+        RT_MW_ERR("ERR_OOM", "tensor-core W4 MoE state allocation failed");
+        return false;
+    }
+    if (mw->mod) {
+        if (st->cu.cuModuleUnload && !st->poisoned) (void)st->cu.cuModuleUnload(mw->mod);
+        memset(mw, 0, sizeof(*mw));
     }
     static const char *const names[RT_MW_FN_COUNT] = {"ds_moe_w4_tc_group", "ds_moe_w4_tc_gu_n8", "ds_moe_w4_tc_gu_n8_sk2",
                                                       "ds_moe_w4_tc_gu_n32", "ds_moe_w4_tc_dn_n8", "ds_moe_w4_tc_dn_n32",
@@ -8595,25 +8607,26 @@ static bool rt_mw_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
     CUmodule mod = NULL;
     bool ok = st->cu.cuModuleLoadDataEx(&mod, RT_MW_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mod;
     for (int i = 0; ok && i < RT_MW_FN_COUNT; ++i)
-        ok = st->cu.cuModuleGetFunction(&g_mw.fn[i], mod, names[i]) == CUDA_SUCCESS;
+        ok = st->cu.cuModuleGetFunction(&mw->fn[i], mod, names[i]) == CUDA_SUCCESS;
     if (!ok) {
         if (mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-        memset(&g_mw, 0, sizeof(g_mw));
+        memset(mw, 0, sizeof(*mw));
         RT_MW_ERR("ERR_CUDA", "tensor-core W4 MoE module load failed");
         return false;
     }
-    g_mw.ctx = st->cu.ctx;
-    g_mw.mod = mod;
+    mw->ctx = st->cu.ctx;
+    mw->mod = mod;
     if (st->cu.cuFuncSetAttribute) {
-        (void)st->cu.cuFuncSetAttribute(g_mw.fn[RT_MW_FN_GU8_SK2], CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
-        (void)st->cu.cuFuncSetAttribute(g_mw.fn[RT_MW_FN_DN32], CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        (void)st->cu.cuFuncSetAttribute(mw->fn[RT_MW_FN_GU8_SK2], CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        (void)st->cu.cuFuncSetAttribute(mw->fn[RT_MW_FN_DN32], CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
     }
     return true;
 }
 
 static int rt_mw_launch3(RtState *st, int fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, void **params,
                          char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(g_mw.fn[fn], gx, gy, gz, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtMwState *mw = rt_mw_state(st, false);
+    CUresult r = st->cu.cuLaunchKernel(mw->fn[fn], gx, gy, gz, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_MW_ERR("ERR_CUDA", "tensor-core W4 MoE kernel %d launch failed: %d", fn, (int)r);
         return -1;
@@ -8688,7 +8701,8 @@ static int rt_mw_moe_gu(RtState *st, char **a, char *errcode, char *errbuf, size
     int fn_gu = n32 ? RT_MW_FN_GU32 : (use_sk2 ? RT_MW_FN_GU8_SK2 : RT_MW_FN_GU8);
     unsigned gx_gu = use_sk2 ? (ui / 32u) : (ui / 64u);
     int rc = rt_mw_launch3(st, fn_gu, gx_gu, ue, gz, 128u, pg, errcode, errbuf, errsz);
-    if (rc > 0) g_mw.n_launch[n32 ? 1 : (use_sk2 ? 3 : 0)]++;
+    RtMwState *mw = rt_mw_state(st, false);
+    if (rc > 0 && mw) mw->n_launch[n32 ? 1 : (use_sk2 ? 3 : 0)]++;
     return rc;
 }
 
@@ -8739,7 +8753,8 @@ static int rt_mw_moe_dn(RtState *st, char **a, char *errcode, char *errbuf, size
     }
     void *rparams[] = {&p[7], &p[3], &p[8], &ut, &ud, &ue, &uk};
     int rc = rt_mw_launch(st, RT_MW_FN_REDUCE, (ud / 4u + 255u) / 256u, ut, 256u, rparams, errcode, errbuf, errsz);
-    if (rc > 0) g_mw.n_launch[bucket]++;
+    RtMwState *mw = rt_mw_state(st, false);
+    if (rc > 0 && mw) mw->n_launch[bucket]++;
     return rc;
 }
 
@@ -8792,9 +8807,12 @@ static int rt_cuda_mw_try_dispatch(RtState *st, const char *verb, char **toks, i
             return -1;
         }
         if (verb[5] == 'P') return rt_mw_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        snprintf(payload, payload_sz, "%llu %llu %llu %llu", (unsigned long long)g_mw.n_launch[0],
-                 (unsigned long long)g_mw.n_launch[1], (unsigned long long)g_mw.n_launch[2],
-                 (unsigned long long)g_mw.n_launch[3]);
+        RtMwState *mw = rt_mw_state(st, false);
+        snprintf(payload, payload_sz, "%llu %llu %llu %llu",
+                 (unsigned long long)(mw ? mw->n_launch[0] : 0ULL),
+                 (unsigned long long)(mw ? mw->n_launch[1] : 0ULL),
+                 (unsigned long long)(mw ? mw->n_launch[2] : 0ULL),
+                 (unsigned long long)(mw ? mw->n_launch[3] : 0ULL));
         return 1;
     }
     static const struct { const char *name; int nargs; int (*fn)(RtState *, char **, char *, char *, size_t); } verbs[] = {
@@ -8815,13 +8833,16 @@ static int rt_cuda_mw_try_dispatch(RtState *st, const char *verb, char **toks, i
 }
 
 static void rt_mw_cleanup(RtState *st) {
-    if (g_mw.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtMwState *mw = st ? (RtMwState *)st->mw_state : NULL;
+    if (!mw) return;
+    if (mw->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_mw.mod);
-    } else if (g_mw.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_mw.mod);
+        (void)st->cu.cuModuleUnload(mw->mod);
+    } else if (mw->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)mw->mod);
     }
-    memset(&g_mw, 0, sizeof(g_mw));
+    free(mw);
+    st->mw_state = NULL;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_MOE_W4_TC_H */

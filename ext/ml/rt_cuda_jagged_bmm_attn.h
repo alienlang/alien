@@ -47114,8 +47114,12 @@ static inline void rt_cuda_jag_bmm_attn_free(RtState *st, RtJagBmmAttnState *js)
         if (js->mod_sm89) (void)st->cu.cuModuleUnload(js->mod_sm89);
         if (js->mod_sm80) (void)st->cu.cuModuleUnload(js->mod_sm80);
     } else if (cap_blocked) {
+#if defined(RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE)
         if (js->mod_sm89) (void)rt_cublas_defer_stuck_handle((void *)js->mod_sm89);
         if (js->mod_sm80) (void)rt_cublas_defer_stuck_handle((void *)js->mod_sm80);
+#elif !defined(RT_STANDALONE_TEST_NO_CUBLAS_DEFER)
+#error "rt_cublas.h must be included before rt_cuda_jagged_bmm_attn.h"
+#endif
     }
     memset(js, 0, sizeof(*js));
 }
