@@ -2841,3 +2841,111 @@
       (if (and (fx= (map-len (car sc)) 0) (fx= (map-len (cdr sc)) 0))
         ir
         (xa-be-a64-dts-rw ir (car sc) (cdr sc) nil)))))
+
+;; ============================================================================
+;; AArch64 MIR Tail-Jump Block Deduplication (`xa-be-a64-dedup-tail-blks`)
+;;   Cross-target mirror of `xa-be-x64-dedup-tail-blks`: redirects duplicate
+;;   short 1..6-instruction blocks ending in local `(b L)`/`(b-far L)` to
+;;   identical earlier suffixes using function-scoped `.Ldta_<fn>_<k>` labels.
+;; ============================================================================
+
+;; True when AArch64 MIR instruction `ins` is safe inside a deduplicated tail-jump suffix (no labels, calls, or SP writes).
+(def- xa-be-a64-dtl-safe-op-p (ins) -> bool
+  (let ((op (car ins)))
+    (and (not (case op
+                ((lbl bl blr br ret brk svc hvc smc nop align8 align16 align32 raw-u32
+                  stp-pre ldp-post sub-sp add-sp cmp-sp adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl
+                  adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl
+                  adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
+                  bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                  dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) t)
+                (else nil)))
+         (or (eq op 'b) (eq op 'b-far)
+             (not (and (pairp (cdr ins)) (equal (nth 1 ins) 31)
+                       (case op ((mov-rr mov-rr32 add-i add-i12 sub-i sub-i12 add-r sub-r) t) (else nil))))))))
+;; True when `ins` is an unconditional local branch `(b L)` or `(b-far L)`.
+(def- xa-be-a64-dtl-jmp-p (ins) -> bool
+  (let ((op (car ins))) (and (or (eq op 'b) (eq op 'b-far)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
+;; Canonicalize `(b-far L)` to `(b L)` for suffix key matching.
+(def- xa-be-a64-dtl-norm (ins) (if (eq (car ins) 'b-far) (list 'b (nth 1 ins)) ins))
+;; Build canonical string key for `iv[s..e]`, returning nil if any op is unsafe or branches back to `forbid`.
+(def- xa-be-a64-dtl-key ((iv vec) (s i64) (e i64) forbid acc)
+  (if (fx> s e) (xa-join-rev acc)
+    (let* ((ins (vec-ref iv s)) (op (car ins))
+           (bad (or (not (xa-be-a64-dtl-safe-op-p ins))
+                    (and (fx< s e) (or (eq op 'b) (eq op 'b-far)))
+                    (and (not (null forbid)) (or (eq op 'b) (eq op 'b-far)) (equal (nth 1 ins) forbid)))))
+      (if bad nil (xa-be-a64-dtl-key iv (fx+ s 1) e forbid (cons (cat (str (xa-be-a64-dtl-norm ins)) ";") acc))))))
+;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at local branch `iv[j]`.
+(def- xa-be-a64-dtl-rec-suf ((iv vec) (j i64) (k i64) seen)
+  (if (or (fx< k 0) (fx< k (fx- j 5))) seen
+    (let ((key (xa-be-a64-dtl-key iv k j nil nil)))
+      (if (null key) seen
+        (xa-be-a64-dtl-rec-suf iv j (fx- k 1) (if (has seen key) seen (put seen key k)))))))
+;; Return index of the first local unconditional branch in `iv[i..lim)` if all preceding ops are safe, else `-1`.
+(def- xa-be-a64-dtl-find-jmp ((iv vec) (i i64) (lim i64)) -> i64
+  (if (fx>= i lim) -1
+    (let ((ins (vec-ref iv i)))
+      (cond ((xa-be-a64-dtl-jmp-p ins) i)
+            ((not (xa-be-a64-dtl-safe-op-p ins)) -1)
+            (t (xa-be-a64-dtl-find-jmp iv (fx+ i 1) lim))))))
+;; Mark inclusive index range `[s..e]` for removal in `m`.
+(def- xa-be-a64-dtl-mark-drop ((s i64) (e i64) m)
+  (if (fx> s e) m (xa-be-a64-dtl-mark-drop (fx+ s 1) e (put m s t))))
+;; Walk `iv[0..n)` recording earliest suffixes at local branches and matching cold duplicate tail-jump blocks.
+(def- xa-be-a64-dtl-scan ((iv vec) (i i64) (n i64) prev-nf nonbr-m pfx seen redir ins-lbl drop-m (nk i64))
+  (if (fx>= i n) (list redir ins-lbl drop-m)
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (cond
+        ((and (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has nonbr-m (nth 1 ins))))
+         (let* ((clbl (nth 1 ins))
+                (ej (xa-be-a64-dtl-find-jmp iv (fx+ i 1) (let ((m (fx+ i 7))) (if (fx< m n) m n))))
+                (key (if (fx> ej i) (xa-be-a64-dtl-key iv (fx+ i 1) ej clbl nil) nil))
+                (k0 (if (stringp key) (get seen key) nil)))
+           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)))
+             (let* ((has-ex (and (fx> k0 0) (eq (car (vec-ref iv (fx- k0 1))) 'lbl)
+                                 (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                    (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
+                                ((has ins-lbl k0) (get ins-lbl k0))
+                                (prev-nf clbl)
+                                (t (cat pfx (str nk)))))
+                    (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
+                    (nk1 (if (or has-ex (has ins-lbl k0) prev-nf) nk (fx+ nk 1)))
+                    (dm1 (if prev-nf (xa-be-a64-dtl-mark-drop i ej drop-m) drop-m)))
+               (xa-be-a64-dtl-scan iv (if prev-nf (fx+ ej 1) (fx+ i 1)) n prev-nf nonbr-m pfx seen (put redir clbl tlbl) il1 dm1 nk1))
+             (xa-be-a64-dtl-scan iv (fx+ i 1) n nil nonbr-m pfx seen redir ins-lbl drop-m nk))))
+        ((xa-be-a64-dtl-jmp-p ins)
+         (xa-be-a64-dtl-scan iv (fx+ i 1) n t nonbr-m pfx (xa-be-a64-dtl-rec-suf iv i i seen) redir ins-lbl drop-m nk))
+        (t
+         (let ((nf (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk) (eq op 'br))))
+           (xa-be-a64-dtl-scan iv (fx+ i 1) n nf nonbr-m pfx seen redir ins-lbl drop-m nk)))))))
+;; Rewrite branch targets via `redir`, insert fresh local suffix labels from `ins-lbl`, and drop dead duplicate blocks.
+(def- xa-be-a64-dtl-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((has drop-m i) (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m acc))
+    (t
+     (let* ((a0 (if (has ins-lbl i) (cons (list 'lbl (get ins-lbl i)) acc) acc))
+            (ins (vec-ref iv i)) (op (car ins))
+            (ni (cond
+                  ((and (or (eq op 'b) (eq op 'b-far)) (has redir (nth 1 ins))) (list op (get redir (nth 1 ins))))
+                  ((and (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+                        (has redir (nth 2 ins)))
+                   (list op (nth 1 ins) (get redir (nth 2 ins))))
+                  ((and (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+                        (has redir (nth 3 ins)))
+                   (list op (nth 1 ins) (nth 2 ins) (get redir (nth 3 ins))))
+                  (t ins))))
+       (xa-be-a64-dtl-apply iv (fx+ i 1) n redir ins-lbl drop-m (cons ni a0))))))
+;; True when AArch64 MIR list `xs` has at least `k` elements (zero-alloc pre-check).
+(def- xa-be-a64-dtl-len-ge-p (xs (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-a64-dtl-len-ge-p (cdr xs) (fx- k 1)))))
+;; Public AArch64 MIR pass: redirect duplicate short local tail-jump blocks to identical earlier suffixes ending in local `b`.
+(def xa-be-a64-dedup-tail-blks (ir fn-lbl)
+  (if (or (not (xa-be-a64-dtl-len-ge-p ir 1024)) (xa-be-a64-peep-has-catch-top-p ir)) ir
+    (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+           (nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
+           (pfx (cat ".Ldta_" (str fn-lbl) "_"))
+           (r (xa-be-a64-dtl-scan iv 0 n nil nonbr-m pfx (map) (map) (map) (map) 0)))
+      (if (fx= (map-len (nth 0 r)) 0) ir
+        (xa-be-a64-dtl-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
