@@ -304,6 +304,7 @@ int32_t ae_ffi_submit_slot(void *eng, uint32_t slot_id, uint64_t gen,
                            uint32_t num_images, uint32_t flags, uint64_t rgb_used_bytes);
 int32_t ae_ffi_query_slot(void *eng, uint32_t slot_id, uint64_t gen, float *out_stats_4);
 int32_t ae_ffi_wait_slot(void *eng, uint32_t slot_id, uint64_t gen, float *out_stats_4);
+int32_t ae_ffi_wait_slot_stats(void *eng, uint32_t slot_id, uint64_t gen, AeBatchStats *out_stats);
 int32_t ae_ffi_release_slot(void *eng, uint32_t slot_id, uint64_t gen);
 int32_t ae_ffi_get_hbm_stats(void *eng, uint64_t *out_u64_10);
 void ae_ffi_destroy(void *eng);
