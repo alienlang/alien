@@ -752,12 +752,12 @@
          (nl-other (xav-path-join td "nl_other"))
          (nl-link (xav-path-join td "nl_link"))
          (setup-sh
-           (cat "PATH=/usr/bin:/bin; nl='\n'; case $1 in /*) ac=$1 ;; *) ac=$PWD/$1 ;; esac; "
+           (cat "POSIXLY_CORRECT=1; export POSIXLY_CORRECT; PATH=/usr/bin:/bin; nl='\n'; case $1 in /*) ac=$1 ;; *) ac=$PWD/$1 ;; esac; "
                 "mkdir -p -- \"$5\" \"$6\" \"$7\" && "
                 "ln -s -- \"$ac\" \"$2\" && ln -s -- \"$4\" \"$3\" && ln -s -- \"$3\" \"$4\" && "
                 "ln -s -- \"$ac\" \"$5/irv_path_bin\" && "
-                "printf '#!/bin/sh\n' > \"$6/v$nl\" && chmod 0700 -- \"$6/v$nl\" && "
-                "printf '#!/bin/sh\n' > \"$7/v\" && chmod 0700 -- \"$7/v\" && "
+                "printf '#!/bin/sh\n' > \"$6/v$nl\" && chmod -- 0700 \"$6/v$nl\" && "
+                "printf '#!/bin/sh\n' > \"$7/v\" && chmod -- 0700 \"$7/v\" && "
                 "ln -s -- \"$7/v\" \"$6/v\" && "
                 "ln -s -- \"$6/v$nl\" \"$8\""))
          (ln-rc (nth 0 (sys-exec (list "/bin/sh" "-c" setup-sh "_" comp sym-ok sym-a sym-b pbin nl-real nl-other nl-link) "")))
@@ -774,7 +774,7 @@
            (cat "CDPATH= cd -- \"$2\" || exit 1; "
                 "PATH=/usr/bin:/bin ln -s -- \"$1\" ./alien-ir-verify && "
                 "printf '(def main () -> i64 42)\n' > bare_ok.aln && "
-                "PATH=':/usr/bin:/bin' alien-ir-verify --file bare_ok.aln"))
+                "POSIXLY_CORRECT=1 PATH=':/usr/bin:/bin' alien-ir-verify --file bare_ok.aln"))
          (cli-ok
            (and (stringp self-d)
                 (equal self-d-noproc self-d)
