@@ -1373,7 +1373,7 @@
 
 ;; True when `v` is provably in `[0, 2^(22+3*d))` (masked small non-negative int `<= 4194303`, shifted <= 3, or bounded add tree, << 2^50 for d<=4).
 (def- xa-air-dsb-small-nonneg-p (v def-m (d i64)) -> bool
-  (xa-air-snn-wl (list (cons v d)) def-m nil nil 32))
+  (or (fx>= (xa-air-dsb-z8-max v def-m) 0) (xa-air-snn-wl (list (cons v d)) def-m nil nil 32)))
 
 ;; Unwrap a single `(l.fix.word raw)` backedge wrapper if present.
 (def- xa-air-dsb-unwrap-fw (v def-m)
@@ -1650,7 +1650,8 @@
 (def- xa-air-dsb-small-mask (v def-m) -> i64
   (let ((di (get def-m v)))
     (if (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
-      (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
+      (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1))
+      (xa-air-dsb-z8-max v def-m))))
 
 ;; Bounded-depth (`d <= 5`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
 (def- xa-air-dsb-ub-add-rec (v def-m span-m (acc i64) (d i64))
@@ -2147,29 +2148,18 @@
                                 (xa-air-dual-str-mem-p (xa-air-v-op-arg1 (nth 1 dr)) vbs)
                                 (xa-air-dsb-small-nonneg-p (xa-air-v-op-arg1 (nth 2 dr)) def-m 7)
                                 (xa-air-dsb-dom-ge0-p raw bid hdr blks idom pc def-m span-m 64 nil t))))
+                        ((eq mode 'dec-ctz)
+                         (let ((pr (xa-air-dsb-dec-ctz-vb raw vbs t def-m)))
+                           (and (pairp pr)
+                                (or (xa-air-dsb-dom-ge0-p (car pr) bid hdr blks idom pc def-m span-m 64 t lo50-p)
+                                    (xa-air-dsb-dom-ge0-p (cdr pr) bid hdr blks idom pc def-m span-m 64 t lo50-p)))))
                         ((eq mode 'dec-u)
-                         (and (xa-air-dsb-dec-of-p raw (car vbs) def-m 2)
+                         (and (or (xa-air-dsb-dec-of-p raw (car vbs) def-m 2) (not (null (xa-air-dsb-dec-ctz-vb raw vbs nil def-m))))
                               (or (xa-air-dsb-dom-ge0-p raw bid hdr blks idom pc def-m span-m 64 nil lo50-p)
                                   (xa-air-dsb-dom-ge0-p (car vbs) bid hdr blks idom pc def-m span-m 64 t lo50-p))))
                         (t (xa-air-dsb-lh-inc-any-p vbs raw bid hdr blks preds-m idom pc def-m len-m
                              (if (or (eq mode 'inc-ub) (eq mode 'inc-ub-u)) ubt-v nil) (eq mode 'inc-ub) span-m)))))))
       (if ok (xa-air-dsb-lh-bes-ok-p (cdr bes) j mode vbs hdr blks preds-m idom pc def-m len-m ubt-v span-m lo50-p) nil))))
-
-;; Split `all-p` into `(preheader-args . backedge-list)` for `idom` preheader `d`.
-(def- xa-air-dsb-lh-split-preds (ps (d i64) pre bes)
-  (if (null ps) (cons pre bes)
-    (let ((e (car ps)))
-      (if (fx= (car e) d) (xa-air-dsb-lh-split-preds (cdr ps) d (cdr e) bes)
-        (xa-air-dsb-lh-split-preds (cdr ps) d pre (cons e bes))))))
-
-;; True when every backedge `(bid . args)` passes `pn` unchanged at slot `j` (loop-invariant phi, e.g. `ocap_lh0`).
-(def- xa-air-dsb-lh-inv-p (bes (j i64) pn) -> bool
-  (cond
-    ((null bes) t)
-    ((let ((as (cdr (car bes))))
-       (and (fx< j (xa-list-len as)) (eq (xa-air-v-op-tag (nth j as)) 'var) (equal (xa-air-v-op-arg1 (nth j as)) pn)))
-     (xa-air-dsb-lh-inv-p (cdr bes) j pn))
-    (t nil)))
 
 ;; Walk loop-header params seeding loop-invariant (`ubt`/`ub3`/`ge0`/`f57`), decreasing `ub3`, or increasing `ubt`/`ub`/`ge0` phis.
 (def- xa-air-dsb-lh-seed-ps (bps (j i64) pre-as bes (hdr i64) (blks vec) preds-m idom pc def-m len-m vb-by-val span-m)
@@ -2200,8 +2190,13 @@
                                      (and (not (null a0)) (xa-air-dsb-lo50-p a0 def-m span-m))))
                   (let ((s-dec (put span-m (cat "ub3u|" pn) u3u)))
                     (if (and (not (null a0)) (xa-air-dsb-lo50-p a0 def-m span-m)) (put s-dec (cat "lo50|" pn) t) s-dec)))
-                 ((and g0 (pairp u3) (xa-air-dsb-lh-bes-ok-p bes j 'dec vbs hdr blks preds-m idom pc def-m len-m nil span-m t))
-                  (xa-air-dsb-put-all vbs "ub3|" u3 (xa-air-dsb-put-ge0-all vbs t span-m)))
+                 ((and g0 (pairp u3) (xa-air-dsb-lh-bes-ok-p bes j 'dec vbs hdr blks preds-m idom pc def-m len-m nil span-m t)) (xa-air-dsb-put-all vbs "ub3|" u3 (xa-air-dsb-put-ge0-all vbs t span-m)))
+                 ((and (pairp u3)
+                       (xa-air-dsb-lh-bes-ok-p bes j 'dec-ctz vbs hdr blks preds-m idom pc def-m len-m nil span-m
+                         (or g0 (and (not (null a0)) (xa-air-dsb-lo50-p a0 def-m span-m)))))
+                  (let ((s-dec (xa-air-dsb-put-all vbs "ub3|" u3 span-m)))
+                    (if (or g0 (and (not (null a0)) (xa-air-dsb-lo50-p a0 def-m span-m)))
+                      (xa-air-dsb-put-all vbs "lo50|" t s-dec) s-dec)))
                  ((and g0 (pairp uu) (xa-air-dsb-lh-bes-ok-p bes j 'inc-ub-u vbs hdr blks preds-m idom pc def-m len-m uu span-m t))
                   (let ((su (xa-air-dsb-put-span pn (car uu) (cdr uu) (xa-air-dsb-put-ge0-all vbs t span-m))))
                     (if p-i64 (put su (cat "f57u|" pn) t) su)))
@@ -2481,10 +2476,11 @@
         (t nil)))))
 
 ;; Sound induction check proving loop-header `val (fix)` param `pn` stays within `[0, 2^57 - 1]` (`fit60`).
-(def xa-air-uiv2-infer-f60-p (eds pn (hbid i64) body-set (blocks vec) idom valtbl fn) -> bool
-  (and (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)
-       (let ((pc (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map))))
-         (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc valtbl fn nil nil))))
+;; Returns `(cons ok pc1)` reusing/lazily computing predecessor counts `pc` at most once per loop header.
+(def xa-air-uiv2-infer-f60-pc (eds pn (hbid i64) body-set (blocks vec) idom pc valtbl fn)
+  (if (not (xa-air-uiv2-f60-ent-ok-p eds body-set valtbl nil)) (cons nil pc)
+    (let ((pc1 (if (null pc) (xa-air-opt-l-dp-pred-counts blocks 0 (vec-len blocks) (xa-air-fn-blkidx fn) (map)) pc)))
+      (cons (xa-air-uiv2-f60-eds-p eds pn hbid body-set blocks idom pc1 valtbl fn nil nil) pc1))))
 
 ;; Offset self-copy sub-span witness: true when `dst = (d_t + C) >> 3` (`0 <= C <= 4096`, `C % 8 == 0`), `d_u = d_t >> 3`
 ;; is proven non-negative in `span-m`, `src = ((d_t + C) - dist_t) >> 3` or `((d_t - dist_t) + C) >> 3`, and `1 <= dist_u <= d_u`.

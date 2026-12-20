@@ -31,10 +31,13 @@
 (def- join-lines ((xs (list str))) -> str
   (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
 
+;; Counts non-overlapping occurrences of `pat` in `text` inside `[i, lim)`.
+(def- count-sub-range ((text str) (pat str) (i i64) (lim i64) (n i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (or (fx< j 0) (fx>= j lim)) n (count-sub-range text pat (fx+ j (len pat)) lim (fx+ n 1)))))
 ;; Counts non-overlapping occurrences of `pat` in `text` starting at offset `i`.
 (def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
-  (let ((j (string-find text pat i)))
-    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+  (count-sub-range text pat i (len text) n))
 
 ;; Part 1 of probe source: BMI2 bzhi/tzcnt, extended >64-block bitstream loop, and backref sub-spans.
 (def- probe-src-a () -> str
@@ -810,6 +813,236 @@
                    (fx+ (report (fx= (at cwasm 0) 0) "cross-target wasm32-wasi -O2 --verify-ir" (at cwasm 2))
                         (run-audit-gates work alien src)))))))
 
+;; Wave 15 wide-copy + spin-hint + VEX.128 + live division-trap probe source.
+(def- w15-probe-src () -> str
+  (join-lines
+    (list
+      "(def- wide-copy-32-64 ((src &u8-vec) (dst !u8-vec) (n i64) (dv i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> i64"
+      "  (if (fx<= n 0) (fx+ (fx+ (fx+ s0 s1) (fx+ s2 s3)) (fx+ (fx+ s4 s5) (fx+ s6 s7)))"
+      "    (if (fx= (fxand n 127) 127) (fx+ (fx/ s0 dv) (fx+ s1 s2))"
+      "      (let* ((w0 (u64-xor (u64 s0) (u64 (fx+ (fx* n 2654435761) s1))))"
+      "             (k0 (u64-and (u64 n) 15)) (k1 (u64-and (u64 (fx+ n 3)) 31))"
+      "             (k2 (u64-shr w0 58)) (k3 (u64-shr (u64-xor w0 (u64 -1)) 58))"
+      "             (m0 (u64-and w0 (u64- (u64-shl (u64 1) k0) 1))) (w1 (u64-shr w0 k0))"
+      "             (m1 (u64-and w1 (u64- (u64-shl (u64 1) k1) 1))) (w2 (u64-shr w1 k1))"
+      "             (m2 (u64-and w2 (u64- (u64-shl (u64 1) k2) 1))) (w3 (u64-shl w2 (u64-and k2 7)))"
+      "             (m3 (u64-and w3 (u64- (u64-shl (u64 1) k3) 1))) (w4 (u64-shr w3 (u64-and k3 7)))"
+      "             (soff (fxand (fx* n 64) 3840))"
+      "             (doff (fxand (fx* (fx+ n 1) 64) 3840))"
+      "             ((d1 !u8-vec) (u8-vec-copy dst doff src soff 64))"
+      "             ((d2 !u8-vec) (u8-vec-copy d1 (fx+ doff 64) src (fx+ soff 64) 32))"
+      "             ((d3 !u8-vec) (u8-vec-copy d2 (fx+ doff 96) src (fx+ soff 96) 16))"
+      "             (q (fx/ (fx+ (u8-vec-u32-at d3 doff) (u8-vec-u32-at d3 (fx+ doff 64))) dv))"
+      "             (nx (u64-and (u64-xor (u64+ m0 m1) (u64+ m2 (u64+ m3 w4))) 1152921504606846975)))"
+      "        (wide-copy-32-64 src d3 (fx- n 1) dv (fx+ q (if (fixnump nx) nx 0)) (fx+ s1 1) (fx+ s2 2) (fx+ s3 3) (fx+ s4 4) (fx+ s5 5) (fx+ s6 6) (fx+ s7 7))))))"
+      "(def- wide-copy-32 ((src &u8-vec) (dst !u8-vec) (n i64) (dv i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> i64"
+      "  (if (fx<= n 0) (fx+ (fx+ (fx+ s0 s1) (fx+ s2 s3)) (fx+ (fx+ s4 s5) (fx+ s6 s7)))"
+      "    (if (fx= (fxand n 127) 127) (fx+ (fx/ s0 dv) (fx+ s1 s2))"
+      "      (let* ((w0 (u64-xor (u64 s0) (u64 (fx+ (fx* n 2654435761) s1))))"
+      "             (k0 (u64-and (u64 n) 15)) (k1 (u64-and (u64 (fx+ n 3)) 31))"
+      "             (k2 (u64-shr w0 58)) (k3 (u64-shr (u64-xor w0 (u64 -1)) 58))"
+      "             (m0 (u64-and w0 (u64- (u64-shl (u64 1) k0) 1))) (w1 (u64-shr w0 k0))"
+      "             (m1 (u64-and w1 (u64- (u64-shl (u64 1) k1) 1))) (w2 (u64-shr w1 k1))"
+      "             (m2 (u64-and w2 (u64- (u64-shl (u64 1) k2) 1))) (w3 (u64-shl w2 (u64-and k2 7)))"
+      "             (m3 (u64-and w3 (u64- (u64-shl (u64 1) k3) 1))) (w4 (u64-shr w3 (u64-and k3 7)))"
+      "             (soff (fxand (fx* n 32) 3840))"
+      "             (doff (fxand (fx* (fx+ n 1) 32) 3840))"
+      "             ((d1 !u8-vec) (u8-vec-copy dst doff src soff 32))"
+      "             ((d2 !u8-vec) (u8-vec-copy d1 (fx+ doff 32) src (fx+ soff 32) 16))"
+      "             (q (fx/ (fx+ (u8-vec-u32-at d2 doff) (u8-vec-u32-at d2 (fx+ doff 32))) dv))"
+      "             (nx (u64-and (u64-xor (u64+ m0 m1) (u64+ m2 (u64+ m3 w4))) 1152921504606846975)))"
+      "        (wide-copy-32 src d2 (fx- n 1) dv (fx+ q (if (fixnump nx) nx 0)) (fx+ s1 1) (fx+ s2 2) (fx+ s3 3) (fx+ s4 4) (fx+ s5 5) (fx+ s6 6) (fx+ s7 7))))))"
+      "(def- run-wide-copy ((n i64) (dv i64)) -> i64"
+      "  (let* (((s0 !u8-vec) (u8-vec-make 4224 0))"
+      "         ((s1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 s0 0 1145258561) 64 1212630597))"
+      "         ((s2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 s1 128 1280002633) 192 1347374669))"
+      "         ((d0 !u8-vec) (u8-vec-make 4224 0)))"
+      "    (fx+ (wide-copy-32-64 s2 d0 n dv 7 11 13 17 19 23 29 31)"
+      "         (wide-copy-32 s2 (u8-vec-make 4224 1) (fx+ n 1) dv 3 5 7 11 13 17 19 23))))"
+      "(def main () -> i64 !io (print (cat \"W15=\" (str (run-wide-copy 48 3)))) 0)"
+      "(def main-trap-64 () -> i64 !io"
+      "  (let (((s0 !u8-vec) (u8-vec-make 4224 7)) ((d0 !u8-vec) (u8-vec-make 4224 0)))"
+      "    (wide-copy-32-64 s0 d0 48 0 7 11 13 17 19 23 29 31)))"
+      "(def main-trap-32 () -> i64 !io"
+      "  (let (((s0 !u8-vec) (u8-vec-make 4224 7)) ((d0 !u8-vec) (u8-vec-make 4224 0)))"
+      "    (wide-copy-32 s0 d0 48 0 3 5 7 11 13 17 19 23)))")))
+
+;; Negative control for `dec-ctz` BCE soundness: upper-bounded (`ub3|`) but very-negative entry cursor (`-2^59`)
+;; MUST NOT stamp `lo50|` or elide the `bytes-u64-at` bounds check at `-O2`.
+(def- w15-dec-ctz-neg-src () -> str
+  (join-lines
+    (list
+      "(def- bad-dec-ctz ((s str) (cur i64) (acc i64)) -> i64"
+      "  (if (fx< cur 0) (let ((w (bytes-u64-at s (fxshr cur 3)))) (fx+ acc (if (fixnump w) w 0)))"
+      "    (let* ((w (bytes-u64-at s (fxshr cur 3)))"
+      "           (b0 (u64-shl (u64-or w 1) (u64-and (u64-xor (u64 cur) 7) 7)))"
+      "           (b1 (u64-shl b0 8))"
+      "           (ncur (fx- (fxor cur 7) (i64-ctz b1))))"
+      "      (bad-dec-ctz s ncur (fx+ acc (fxand cur 7))))))"
+      "(def- call-bad ((s str) (cur i64)) -> i64"
+      "  (if (fx<= cur (fxshl (fx- (len s) 8) 3)) (bad-dec-ctz s cur 0) 0))"
+      "(def main () -> i64 !io (print (str (call-bad \"0123456789abcdef0123456789abcdef\" -576460752303423488))) 0)")))
+
+;; Generate a live `uiv2` hot-partner dependency chain of length `k` with non-entry loop header (`licm_pre0` -> `entry`, `h > 0`):
+;; EVERY slot `p0..p_{k-1}` pays via `(fxshr p_i 3)` and passes `p_{i+1}` into slot `i` (`p_{i+1}` depends on slot `i`).
+;; Positive (`esc-p = nil`): all `k` slots unbox (`uiv2_p0_lh0 .. uiv2_p{k-1}_lh0`).
+;; Negative (`esc-p = t`): ONLY `p0` escapes to `(cons p0 bag)`, cascade-rejecting all `k` slots to `0`.
+(def- w15-uiv2-chain-params ((i i64) (k i64) (acc list)) -> str
+  (if (fx>= i k) (join-lines (reverse acc))
+    (w15-uiv2-chain-params (fx+ i 1) k (cons (cat " (p" (str i) " i64)") acc))))
+(def- w15-uiv2-chain-args ((i i64) (k i64) (acc list)) -> str
+  (if (fx>= i k) (join-lines (reverse acc))
+    (w15-uiv2-chain-args (fx+ i 1) k
+      (cons (if (fx< (fx+ i 1) k) (cat " p" (str (fx+ i 1))) (cat " (fxand (fx+ p" (str (fx- k 1)) " 1) 1023)")) acc))))
+(def- w15-uiv2-chain-pays ((i i64) (k i64) (acc str)) -> str
+  (if (fx>= i k) acc
+    (w15-uiv2-chain-pays (fx+ i 1) k (cat "(fx+ " acc " (fxshr p" (str i) " 3))"))))
+(def- w15-uiv2-chain-inits ((i i64) (k i64) (acc list)) -> str
+  (if (fx>= i k) (join-lines (reverse acc))
+    (w15-uiv2-chain-inits (fx+ i 1) k (cons (cat " " (str (fx+ i 1))) acc))))
+(def- w15-uiv2-chain-src ((k i64) (esc-p bool)) -> str
+  (let ((inits (w15-uiv2-chain-inits 0 k nil))
+        (b-arg (if esc-p "(cons p0 bag)" "bag")))
+    (cat
+      "(def- chain-lp ((k0 i64) (n i64)" (w15-uiv2-chain-params 0 k nil) " (acc i64) bag) -> i64\n"
+      "  (if (fx<= n 0) (fx+ acc (if (pairp bag) (car bag) 0))\n"
+      "    (chain-lp k0 (fx- n 1)" (w15-uiv2-chain-args 0 k nil) " (fx+ " (w15-uiv2-chain-pays 0 k "acc") " (fxshr k0 3)) " b-arg ")))\n"
+      "(def main () -> i64 !io (print (cat \"CH=\" (str (fx+ (chain-lp 7 20" inits " 0 nil) (chain-lp 11 19" inits " 1 nil))))) 0)\n")))
+
+;; Count disassembly lines in `txt` containing BOTH `needle1` and `needle2` on the same line.
+(def- count-lines-both ((txt str) (needle1 str) (needle2 str) (pos i64) (acc i64)) -> i64
+  (if (fx>= pos (len txt)) acc
+    (let* ((nl (string-find txt "\n" pos))
+           (end (if (fx< nl 0) (len txt) nl))
+           (line (substring txt pos end))
+           (hit (and (fx>= (string-find line needle1 0) 0) (fx>= (string-find line needle2 0) 0))))
+      (count-lines-both txt needle1 needle2 (fx+ end 1) (if hit (fx+ acc 1) acc)))))
+
+;; Extract disassembly slice for one ELF symbol `<sym>` from full `objdump -d` text.
+(def- objdump-fn-slice ((txt str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:"))
+         (p (string-find txt hdr 0)))
+    (if (fx< p 0) ""
+      (let ((e (string-find txt "\n\n" p)))
+        (if (fx< e 0) (substring txt p (len txt)) (substring txt p e))))))
+
+;; Run Wave 15 wide-copy + VEX.128 + 3-tier parity + live rt_div_zero trap + dec-ctz neg + uiv2 chain scaling + unit selftest gates.
+(def- run-w15-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat work "/w15_probe.aln"))
+         (e1 (cat work "/w15_o1.elf"))
+         (e2 (cat work "/w15_o2.elf"))
+         (_w (write-file src (w15-probe-src)))
+         (c1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--file" src "--out-elf" e1) ""))
+         (c2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "-g" "--verify-ir" "--file" src "--out-elf" e2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list e1 "--call" "main") "") (vec 1 "" "build fail")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main") "") (vec 1 "" "build fail")))
+         (r2na (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_AVX512=1" e2 "--call" "main") "") (vec 1 "" "build fail")))
+         (r2nb (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" e2 "--call" "main") "") (vec 1 "" "build fail")))
+         (rt64-0 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main-trap-64") "") (vec 0 "" "build fail")))
+         (rt64-1 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_AVX512=1" e2 "--call" "main-trap-64") "") (vec 0 "" "build fail")))
+         (rt64-2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" e2 "--call" "main-trap-64") "") (vec 0 "" "build fail")))
+         (rt32-0 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main-trap-32") "") (vec 0 "" "build fail")))
+         (rt32-1 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_AVX512=1" e2 "--call" "main-trap-32") "") (vec 0 "" "build fail")))
+         (rt32-2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" e2 "--call" "main-trap-32") "") (vec 0 "" "build fail")))
+         (divz-ok (lambda (r) (and (fx= (at r 0) 1) (fx>= (string-find (cat (at r 1) (at r 2)) "Division by zero" 0) 0))))
+         (f-c (report (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)) "W15 compile -O1 and -O2 --verify-ir" (cat (at c1 2) (at c2 2))))
+         (f-p (fx+ (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal (at r1 1) (at r2 1))
+                                (fx>= (string-find (at r2 1) "W15=" 0) 0))
+                           "W15 -O1 vs -O2 exact wide-copy-64 + wide-copy-32 parity" (cat (at r1 1) " != " (at r2 1)))
+                   (fx+ (report (and (fx= (at r2na 0) 0) (equal (at r2 1) (at r2na 1)))
+                                "W15 AVX-512 vs ALIEN_NO_AVX512=1 parity" (cat (at r2 1) " != " (at r2na 1)))
+                        (fx+ (report (and (fx= (at r2nb 0) 0) (equal (at r2 1) (at r2nb 1)))
+                                     "W15 AVX-512 vs ALIEN_NO_BMI2=1 parity" (cat (at r2 1) " != " (at r2nb 1)))
+                             (fx+ (report (and (divz-ok rt64-0) (divz-ok rt64-1) (divz-ok rt64-2))
+                                          "W15 wide-copy-32-64 live Division by zero trap (exit=1) across all 3 CPU tiers"
+                                          (cat "rc=" (str (at rt64-0 0)) "," (str (at rt64-1 0)) "," (str (at rt64-2 0)) " msg=" (s/trunc (at rt64-0 2) 80 "...")))
+                                  (report (and (divz-ok rt32-0) (divz-ok rt32-1) (divz-ok rt32-2))
+                                          "W15 wide-copy-32 (AVX2-only) live Division by zero trap (exit=1) across all 3 CPU tiers"
+                                          (cat "rc=" (str (at rt32-0 0)) "," (str (at rt32-1 0)) "," (str (at rt32-2 0)) " msg=" (s/trunc (at rt32-0 2) 80 "..."))))))))
+         (od-bin (sh/which "objdump"))
+         (f-od (if (not (null od-bin))
+                 (let* ((od (sh/exec-cmd (list od-bin "-d" e2) ""))
+                        (txt (if (fx= (at od 0) 0) (at od 1) ""))
+                        (s64 (objdump-fn-slice txt "toplevel.lambda0"))
+                        (s32 (objdump-fn-slice txt "toplevel.lambda1"))
+                        (zmm64 (count-sub s64 "%zmm" 0 0))
+                        (ymm64 (count-sub s64 "%ymm" 0 0))
+                        (v128-64 (count-lines-both s64 "\tvmovdqu" "%xmm" 0 0))
+                        (vzu64 (count-sub s64 "\tvzeroupper" 0 0))
+                        (dvz64 (count-sub s64 "<rt_div_zero>" 0 0))
+                        (zmm32 (count-sub s32 "%zmm" 0 0))
+                        (ymm32 (count-sub s32 "%ymm" 0 0))
+                        (v128-32 (count-lines-both s32 "\tvmovdqu" "%xmm" 0 0))
+                        (vzu32 (count-sub s32 "\tvzeroupper" 0 0))
+                        (dvz32 (count-sub s32 "<rt_div_zero>" 0 0)))
+                   (report (and (fx>= zmm64 2) (fx>= ymm64 2) (fx>= v128-64 2) (fx>= vzu64 1) (fx>= dvz64 1)
+                                (fx= zmm32 0) (fx>= ymm32 2) (fx>= vzu32 1) (fx>= v128-32 4) (fx>= dvz32 1))
+                           (cat "W15 per-fn objdump: 64B(zmm=" (str zmm64) ",ymm=" (str ymm64) ",vex128=" (str v128-64) ",vzu=" (str vzu64) ",dvz=" (str dvz64) ") 32B-AVX2(zmm=" (str zmm32) ",ymm=" (str ymm32) ",vex128=" (str v128-32) ",vzu=" (str vzu32) ",dvz=" (str dvz32) ")")
+                           (cat "64B=" (str (list zmm64 ymm64 v128-64 vzu64 dvz64)) " 32B=" (str (list zmm32 ymm32 v128-32 vzu32 dvz32)))))
+                 (progn (print "[SKIP] W15 objdump check: objdump not found") 0)))
+         ;; Negative control: unguarded very-negative entry cursor into `dec-ctz` loop must trap OOB at -O2.
+         (dsrc (cat work "/w15_dec_ctz_neg.aln"))
+         (de2 (cat work "/w15_dec_ctz_neg.elf"))
+         (_wd (write-file dsrc (w15-dec-ctz-neg-src)))
+         (dc2 (sh/exec-cmd (list "timeout" "120" alien "-O2" "--verify-ir" "--file" dsrc "--out-elf" de2) ""))
+         (dr2 (if (fx= (at dc2 0) 0) (sh/exec-cmd (list de2 "--call" "main") "") (vec 0 "" "build fail")))
+         (f-neg (report (and (fx= (at dc2 0) 0) (not (fx= (at dr2 0) 0))
+                             (or (fx>= (string-find (cat (at dr2 1) (at dr2 2)) "bounds" 0) 0)
+                                 (fx>= (string-find (cat (at dr2 1) (at dr2 2)) "range" 0) 0)))
+                        "W15 negative control: dec-ctz loop with very-negative ub3-only cursor traps OOB at -O2"
+                        (cat "rc=" (str (at dr2 0)) " msg=" (s/trunc (cat (at dr2 1) (at dr2 2)) 120 "..."))))
+         ;; End-to-end positive + negative `uiv2` reverse-dependency worklist cascade gate (k=30, non-entry header h > 0):
+         ;; positive (no escape) MUST unbox all 30 slots (`uiv2_p*_lh0 >= 30`) and match `-O1` == `-O2` == `CH=3126`;
+         ;; negative (only p0 escapes to cons) MUST cascade-reject all 30 (`uiv2_p=0`, `l.alloc>=1`) and match `-O1` == `-O2` == `CH=3165`.
+         (cp30 (cat work "/w15_uiv2_p30.aln"))
+         (cn30 (cat work "/w15_uiv2_n30.aln"))
+         (cap30 (cat work "/w15_uiv2_p30.airl"))
+         (can30 (cat work "/w15_uiv2_n30.airl"))
+         (cep1 (cat work "/w15_uiv2_p30_o1.elf"))
+         (cep2 (cat work "/w15_uiv2_p30_o2.elf"))
+         (cen1 (cat work "/w15_uiv2_n30_o1.elf"))
+         (cen2 (cat work "/w15_uiv2_n30_o2.elf"))
+         (_wc1 (write-file cp30 (w15-uiv2-chain-src 30 nil)))
+         (_wc2 (write-file cn30 (w15-uiv2-chain-src 30 t)))
+         (caip (sh/exec-cmd (list "timeout" "120" alien "-O2" "--emit-air-l" "--file" cp30 "--out" cap30) ""))
+         (cain (sh/exec-cmd (list "timeout" "120" alien "-O2" "--emit-air-l" "--file" cn30 "--out" can30) ""))
+         (ccp1 (sh/exec-cmd (list "timeout" "120" alien "-O1" "--file" cp30 "--out-elf" cep1) ""))
+         (ccp2 (sh/exec-cmd (list "timeout" "120" alien "-O2" "--file" cp30 "--out-elf" cep2) ""))
+         (ccn1 (sh/exec-cmd (list "timeout" "120" alien "-O1" "--file" cn30 "--out-elf" cen1) ""))
+         (ccn2 (sh/exec-cmd (list "timeout" "120" alien "-O2" "--file" cn30 "--out-elf" cen2) ""))
+         (atp (if (fx= (at caip 0) 0) (read-file cap30) ""))
+         (atn (if (fx= (at cain 0) 0) (read-file can30) ""))
+         (uiv-pos (count-sub atp "(uiv2_p" 0 0))
+         (uiv-neg (count-sub atn "(uiv2_p" 0 0))
+         (licm-p (count-sub atp "(block licm_pre0" 0 0))
+         (licm-n (count-sub atn "(block licm_pre0" 0 0))
+         (cons-live (count-sub atn "(l.alloc " 0 0))
+         (crp1 (if (fx= (at ccp1 0) 0) (sh/exec-cmd (list cep1 "--call" "main") "") (vec 1 "" "build fail")))
+         (crp2 (if (fx= (at ccp2 0) 0) (sh/exec-cmd (list cep2 "--call" "main") "") (vec 1 "" "build fail")))
+         (crn1 (if (fx= (at ccn1 0) 0) (sh/exec-cmd (list cen1 "--call" "main") "") (vec 1 "" "build fail")))
+         (crn2 (if (fx= (at ccn2 0) 0) (sh/exec-cmd (list cen2 "--call" "main") "") (vec 1 "" "build fail")))
+         (op-ok (and (fx= (at crp1 0) 0) (fx= (at crp2 0) 0) (equal (at crp1 1) (at crp2 1)) (equal (at crp2 1) "CH=3126\n0\n")))
+         (on-ok (and (fx= (at crn1 0) 0) (fx= (at crn2 0) 0) (equal (at crn1 1) (at crn2 1)) (equal (at crn2 1) "CH=3165\n0\n")))
+         (f-uiv (report (and (fx= (at caip 0) 0) (fx= (at cain 0) 0)
+                             (fx= (at ccp1 0) 0) (fx= (at ccp2 0) 0) (fx= (at ccn1 0) 0) (fx= (at ccn2 0) 0)
+                             op-ok on-ok (fx>= licm-p 1) (fx>= licm-n 1)
+                             (fx>= uiv-pos 30) (fx= uiv-neg 0) (fx>= cons-live 1))
+                        (cat "W15 uiv2 worklist live 30-hop cascade + -O1/-O2 oracle parity (pos uiv2_p=" (str uiv-pos) "/30 CH=3126 -> neg uiv2_p=" (str uiv-neg) "/30 CH=3165, l.alloc=" (str cons-live) ", h>0)")
+                        (cat "rc=" (str (at caip 0)) "," (str (at cain 0)) " pos=" (str uiv-pos) "(" (at crp1 1) "/" (at crp2 1) ") neg=" (str uiv-neg) "(" (at crn1 1) "/" (at crn2 1) ") l.alloc=" (str cons-live))))
+         (f-irv (if (sh/exec-p irv)
+                  (let ((vx (sh/exec-cmd (list "timeout" "300" irv "--file" src "--arch" "x86-64") "")))
+                    (report (fx= (at vx 0) 0) "W15 alien-ir-verify w15_probe x86-64 (VEX128+AVX2+AVX-512 dominance)"
+                            (s/trunc (cat (at vx 1) (at vx 2)) 400 "...")))
+                  (report nil "alien-ir-verify executable present" (cat "missing: " irv))))
+         (st-bin (env-or "ALIEN_SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (f-st (if (sh/exec-p st-bin)
+                 (let ((rs (sh/exec-cmd (list "timeout" "60" st-bin "--call" "xa-be-x64-w15-soundness-selftest") "")))
+                   (report (and (fx= (at rs 0) 0) (equal (s/trim (at rs 1)) "t"))
+                           "W15 compiler unit selftest: H1 _a512_disp, H2/M1 PAUSE+361/382+VEX128+SSE81/151/362+rel32, H3 zext, H4 i32 edge-f60, ipa-ub remap"
+                           (cat (at rs 1) (at rs 2))))
+                 (report nil "alien-compiler-selftest executable present" (cat "missing: " st-bin)))))
+    (fx+ (fx+ f-c f-p) (fx+ (fx+ f-od f-neg) (fx+ f-uiv (fx+ f-irv f-st))))))
+
 ;; CLI entry point running all Wave 14 + Carbon BMI2, dom-span-bce, RA/sink, and PWF regression gates.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cdr (sys-argv)))
@@ -882,7 +1115,8 @@
                (report nil "alien-ir-verify executable present" (cat "missing: " irv))))
          (f7 (run-extra-gates work alien src))
          (f8 (run-w3-gates work alien irv))
-         (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+         (f9 (run-w15-gates work alien irv))
+         (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ (fx+ f7 f8) f9)))))
     (if (fx= fails 0)
       (progn (print "w14_bmi2_bzhi_dsb_sub_test: PASS") 0)
       (progn (print (cat "w14_bmi2_bzhi_dsb_sub_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

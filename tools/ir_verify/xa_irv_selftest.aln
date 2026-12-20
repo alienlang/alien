@@ -2083,6 +2083,7 @@
     (cons "air-mir-neg-sibvec-rsp-index" "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210")
     (cons "air-mir-neg-sibvec-st-rsp-index" "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211")
     (cons "air-mir-neg-sibvec-kind" "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210")
+    (cons "air-mir-neg-sibvec-vex128-unguarded" "[neg MIR] xfn_sibvec_1023b@2: numeric SIMD opcode 210 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence")
     (cons "air-mir-neg-sibvec-scale" "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211")
     (cons "air-mir-neg-sibvec-arity" "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210")
     (cons "air-mir-neg-sibvec-float-kind" "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211")
