@@ -1817,3 +1817,36 @@
 ;; Entry point verifying dedup alignment/labels, standalone SSA verifier, switch unfold budget, and select flip hardening.
 (def xa-be-wasm-st-sw-hardening-checks () -> bool
   (and (xa-be-wasm-st-sw-hardening-dedup-v) (xa-be-wasm-st-sw-hardening-unfold-fl)))
+
+;; Verify `xa-air-opt-r4-rec-leaf2-fn`: sunk `l.sub`/`l.fix.word` in `sid` peels when `(k1 & 7) == 0`, rejects
+;; wrapped `l.fix.word` when `(k1 & 7) != 0` (tag-mask counterexample `k1=7, step=1, k2=8`), and allows raw `i64`.
+(def xa-air-r4rl2-tag-selftest () -> bool
+  (let* ((mk-val (lambda (k1 step)
+                   (cat "(air-module m (func pr ((v val) (n val)) -> (val) (attrs (effects trap div noreturn) loop-opt) "
+                        "(block entry ((v val) (n val)) (= (b i64) (l.val.bits n)) (= (c0 b1) (l.eq b (i 0))) (br c0 thn els)) "
+                        "(block thn () (ret v)) "
+                        "(block els () (= (c1 b1) (l.eq b (i " (str k1) "))) (br c1 rf rs)) "
+                        "(block rf () (= (vb0 i64) (l.val.bits v)) (= (vb1 i64) (l.add vb0 (i 8))) (= (vr val) (l.fix.word vb1)) (jump rf2 vr)) "
+                        "(block rf2 ((rv val)) (ret rv)) "
+                        "(block rs () (= (b1 i64) (l.sub b (i " (str step) "))) (= (v9 val) (l.fix.word b1)) (= (r val) (call (sym pr) v v9)) (ret r))))")))
+         (s-raw (cat "(air-module m (func pr ((v i64) (n i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt) "
+                     "(block entry ((v i64) (n i64)) (= (c0 b1) (l.eq n (i 0))) (br c0 thn els)) "
+                     "(block thn () (ret v)) "
+                     "(block els () (= (c1 b1) (l.eq n (i 7))) (br c1 rf rs)) "
+                     "(block rf () (= (vr i64) (l.add v (i 1))) (jump rf2 vr)) "
+                     "(block rf2 ((rv i64)) (ret rv)) "
+                     "(block rs () (= (b1 i64) (l.sub n (i 1))) (= (r i64) (call (sym pr) v b1)) (ret r))))"))
+         (run1 (lambda (s)
+                 (let* ((m0 (cdr (xa-air-parse-str s)))
+                        (f0 (car (xa-air-mod-funcs m0)))
+                        (f1 (xa-air-opt-r4-rec-leaf2-fn f0))
+                        (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))
+                        (ok-v (car (xa-air-verify-mod m1)))
+                        (txt (xa-air-print-mod m1)))
+                   (list ok-v (fx>= (string-find txt "rl2_sl_" 0) 0) txt))))
+         (r-pos (run1 (mk-val 8 8)))
+         (r-neg (run1 (mk-val 7 1)))
+         (r-raw (run1 s-raw)))
+    (and (nth 0 r-pos) (nth 1 r-pos) (fx>= (string-find (nth 2 r-pos) "(i 16)" 0) 0)
+         (nth 0 r-neg) (not (nth 1 r-neg))
+         (nth 0 r-raw) (nth 1 r-raw) (fx>= (string-find (nth 2 r-raw) "(i 8)" 0) 0))))
