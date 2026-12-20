@@ -78,27 +78,30 @@
       (crc16-loop1 tb s (fx+ i 1) n
                    (fxxor (fxand (fxshl c 8) 65535) (i64-vec-ref tb (fxxor (fxshr c 8) (byte s i)))))))
 
-  ;; Slicing-by-8 CRC-16: the running CRC folds into the first two bytes of each 8-byte step.
-  (def- crc16-loop8 ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
+
+  ;; Slicing-by-8 CRC-16 with unboxed u64 running state c (zero tag/untag shifts per 8-byte step).
+  (def- crc16-loop8 ((tb i64-vec) (s str) (i i64) (n i64) (c int)) -> i64
     (if (fx> (fx+ i 8) n)
-      (crc16-loop1 tb s i n c)
-      (let* ((hi (fxxor (bytes-u32be-at s i) (fxshl c 16)))
-             (lo (bytes-u32be-at s (fx+ i 4))))
-        (crc16-loop8 tb s (fx+ i 8) n
-                     (fxxor (fxxor (fxxor (i64-vec-ref tb (fx+ 1792 (fxshr hi 24)))
-                                          (i64-vec-ref tb (fx+ 1536 (fxand (fxshr hi 16) 255))))
-                                   (fxxor (i64-vec-ref tb (fx+ 1280 (fxand (fxshr hi 8) 255)))
-                                          (i64-vec-ref tb (fx+ 1024 (fxand hi 255)))))
-                            (fxxor (fxxor (i64-vec-ref tb (fx+ 768 (fxshr lo 24)))
-                                          (i64-vec-ref tb (fx+ 512 (fxand (fxshr lo 16) 255))))
-                                   (fxxor (i64-vec-ref tb (fx+ 256 (fxand (fxshr lo 8) 255)))
-                                          (i64-vec-ref tb (fxand lo 255)))))))))
+      (crc16-loop1 tb s i n (u64-fx c 65535))
+      (let* ((w (u64-xor (u64-bswap (bytes-u64-at s i)) (u64-shl c 48)))
+             (r0 (u64-xor (u64 (i64-vec-ref tb (fx+ 1792 (u64-fx (u64-shr w 56) 255))))
+                          (u64 (i64-vec-ref tb (fx+ 1536 (u64-fx (u64-shr w 48) 255))))))
+             (r1 (u64-xor (u64 (i64-vec-ref tb (fx+ 1280 (u64-fx (u64-shr w 40) 255))))
+                          (u64 (i64-vec-ref tb (fx+ 1024 (u64-fx (u64-shr w 32) 255))))))
+             (r2 (u64-xor (u64 (i64-vec-ref tb (fx+ 768 (u64-fx (u64-shr w 24) 255))))
+                          (u64 (i64-vec-ref tb (fx+ 512 (u64-fx (u64-shr w 16) 255))))))
+             (r3 (u64-xor (u64 (i64-vec-ref tb (fx+ 256 (u64-fx (u64-shr w 8) 255))))
+                          (u64 (i64-vec-ref tb (u64-fx w 255))))))
+        (crc16-loop8 tb s (fx+ i 8) n (u64-xor (u64-xor r0 r1) (u64-xor r2 r3))))))
 
   ;; Continues a running CRC-16 over s[from .. to) (the range is clamped to the string).
   (def crc16-update ((tb i64-vec) (c i64) (s str) (from i64) (to i64)) -> i64
     (let ((a (if (fx< from 0) 0 from)) (b (if (fx> to (len s)) (len s) to)))
       (if (fx< (i64-vec-len tb) 2048) (crc16-loop1 (crc16-table) s a b (fxand c 65535))
-        (crc16-loop8 tb s a b (fxand c 65535)))))
+        (crc16-loop8 tb s a b (u64 (fxand c 65535))))))
 
   ;; CRC-16 of s[from .. to) with a prebuilt table.
   (def crc16 ((tb i64-vec) (s str) (from i64) (to i64)) -> i64
@@ -134,59 +137,67 @@
           ((fx< i 48) (fxand (fx+ (fx* 3 i) 5) 15))
           (t (fxand (fx* 7 i) 15))))
 
-  ;; Round function source form for step i over the symbols b, c, d.
+  ;; Round function source form for step i over unboxed u64 symbols b, c, d.
+  ;; Round 2 uses (b & d) | (c & ~d) so c & ~d resolves off the critical path of b.
   (def- md5-f ((i i64) (b sym) (c sym) (d sym)) -> any
-    (cond ((fx< i 16) (list 'fxxor d (list 'fxand b (list 'fxxor c d))))
-          ((fx< i 32) (list 'fxxor c (list 'fxand d (list 'fxxor b c))))
-          ((fx< i 48) (list 'fxxor b (list 'fxxor c d)))
-          (t (list 'fxxor c (list 'fxor b (list 'fxxor d 4294967295))))))
+    (cond ((fx< i 16) (list 'u64-xor d (list 'u64-and b (list 'u64-xor c d))))
+          ((fx< i 32) (list 'u64-or (list 'u64-and b d) (list 'u64-and c (list 'u64-not d))))
+          ((fx< i 48) (list 'u64-xor b (list 'u64-xor c d)))
+          (t (list 'u64-xor c (list 'u64-or b (list 'u64-not d))))))
 
-  ;; Unrolled let* bindings for the 64 steps; reassociates ((a + k) + w) + F(b, c, d) off the critical path
-  ;; and omits the redundant inner 32-bit mask inside the rotation (the outer sum masks to 32 bits).
-  (def- md5-steps ((i i64) (ks (list i64)) (ss (list i64)) (regs (list sym)) (acc (list any))) -> (list any)
+  ;; Signed 32-bit representation of a 32-bit MD5 sine constant so x86-64 encodes add $imm32 instead of movabs.
+  (def- md5-ks ((k i64)) -> i64
+    (if (fx>= k 2147483648) (fx- k 4294967296) k))
+
+  ;; Source form of 32-bit message word j of the block at p (upper 32 bits ignored by MD5 mod-2^32 ops).
+  (def- md5-word-form ((nb i64) (j i64)) -> any
+    (cond
+      ((fx= nb 0) (list 'u64 (list 'bytes-u32-at 's (list 'fx+ 'p (fx* 4 j)))))
+      ((fx= nb 4) (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p j))))
+      ((fx= nb 2)
+       (list 'u64-or (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx* 2 j)))) 65535)
+             (list 'u64-shl (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 2 j) 1)))) 16)))
+      (t
+       (let ((b (fx* 4 j)))
+         (list 'u64-or
+               (list 'u64-or (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p b))) 255)
+                     (list 'u64-shl (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 1)))) 255) 8))
+               (list 'u64-or (list 'u64-shl (list 'u64-and (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 2)))) 255) 16)
+                     (list 'u64-shl (list 'u64 (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ b 3)))) 24)))))))
+
+  ;; Unrolled let* bindings for the 64 MD5 steps in unboxed u64: loads words lazily in round 1, uses signed 32-bit
+  ;; sine constants, and emits the exact masked 32-bit rotate idiom matched to 1-insn ror32/i32.rotr by AIR-L lo32.
+  (def- md5-steps ((nb i64) (i i64) (ks (list i64)) (ss (list i64)) (regs (list sym)) (acc (list any))) -> (list any)
     (if (fx= i 64)
       (reverse acc)
       (let* ((a (car regs)) (b (car (cdr regs))) (c (car (cdr (cdr regs)))) (d (car (cdr (cdr (cdr regs)))))
-             (w (sym (cat "w" (str (md5-g i)))))
+             (g (md5-g i))
+             (wsym (sym (cat "w" (str g))))
+             (acc1 (if (fx< i 16) (cons (list wsym (md5-word-form nb i)) acc) acc))
              (s (car ss))
              (nv (sym (cat "v" (str i))))
-             (sum (list 'fxand (list 'fx+ (list 'fx+ (list 'fx+ a (car ks)) w) (md5-f i b c d)) 4294967295))
-             (rot (list 'fxand (list 'fx+ b (list 'fxor (list 'fxshl 'x s) (list 'fxshr 'x (fx- 32 s)))) 4294967295)))
-        (md5-steps (fx+ i 1) (cdr ks) (cdr ss) (list d nv b c) (cons (list nv (list 'let (list (list 'x sum)) rot)) acc)))))
+             (sum (list 'u64+ (list 'u64+ (list 'u64+ a (md5-ks (car ks))) wsym) (md5-f i b c d)))
+             (rot (list 'u64+ b (list 'u64-and (list 'u64-or (list 'u64-shl 'x s) (list 'u64-shr 'x (fx- 32 s))) 4294967295))))
+        (md5-steps nb (fx+ i 1) (cdr ks) (cdr ss) (list d nv b c)
+                   (cons (list nv (list 'let (list (list 'x (list 'u64-and sum 4294967295))) rot)) acc1)))))
 
-  ;; Source form of message word j of the block at p: little-endian bytes of a string (nb 0), or packed signed
-  ;; samples of an i64-vec (nb = 1, 2 or 4 bytes per sample, 4 / nb samples per word).
-  (def- md5-word-form ((nb i64) (j i64)) -> any
-    (cond
-      ((fx= nb 0) (list 'bytes-u32-at 's (list 'fx+ 'p (fx* 4 j))))
-      ((fx= nb 4) (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p j)) 4294967295))
-      ((fx= nb 2) (list 'fxor (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx* 2 j))) 65535)
-                        (list 'fxshl (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 2 j) 1))) 65535) 16)))
-      (t (list 'fxor (list 'fxor (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx* 4 j))) 255)
-                               (list 'fxshl (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 4 j) 1))) 255) 8))
-               (list 'fxor (list 'fxshl (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 4 j) 2))) 255) 16)
-                     (list 'fxshl (list 'fxand (list 'i64-vec-ref 's (list 'fx+ 'p (fx+ (fx* 4 j) 3))) 255) 24))))))
+  ;; Source form converting a u64 expression masked to 32 bits back to an i64 fixnum with zero runtime check.
+  (def- md5-fx32 ((e any) (tmp sym)) -> any
+    (list 'let (list (list tmp (list 'u64-and e 4294967295))) (list 'if (list 'fixnump tmp) tmp 0)))
 
-  ;; let* bindings loading the 16 message words of the block at p.
-  (def- md5-words ((nb i64) (j i64) (acc (list any))) -> (list any)
-    (if (fx= j 16)
-      (reverse acc)
-      (md5-words nb (fx+ j 1) (cons (list (sym (cat "w" (str j))) (md5-word-form nb j)) acc))))
-
-  ;; Generates a 6-param zero-TLS-spill block loop over whole 64-byte blocks of s[p .. n) where pn packs
-  ;; p (bits 0..29) and n (bits 30..59), returning (stop a b c d).
+  ;; Generates a 7-param block loop over whole 64-byte blocks of s[p .. n), returning (stop a b c d).
   (defmacro def-md5-run (name nb)
     (let ((step (if (fx= nb 0) 64 (fx/ 64 nb))))
-      (list 'def- name (list (list 's (if (fx= nb 0) 'str 'i64-vec)) (list 'pn 'i64) (list 'a 'i64) (list 'b 'i64)
+      (list 'def- name (list (list 's (if (fx= nb 0) 'str 'i64-vec)) (list 'p 'i64) (list 'n 'i64) (list 'a 'i64) (list 'b 'i64)
                              (list 'c 'i64) (list 'd 'i64))
             '-> 'i64-vec
-            (list 'let '((p (fxand pn 1073741823)) (n (fxshr pn 30)))
-                  (list 'if (list 'fx> (list 'fx+ 'p step) 'n)
-                        (list 'i64-vec-from-list (list 'list 'p 'a 'b 'c 'd))
-                        (list 'let* (append (md5-words nb 0 nil) (md5-steps 0 (md5-k) (md5-s) (list 'a 'b 'c 'd) nil))
-                              (list name 's (list 'fx+ 'pn step)
-                                    (list 'fxand (list 'fx+ 'a 'v60) 4294967295) (list 'fxand (list 'fx+ 'b 'v63) 4294967295)
-                                    (list 'fxand (list 'fx+ 'c 'v62) 4294967295) (list 'fxand (list 'fx+ 'd 'v61) 4294967295))))))))
+            (list 'if (list 'fx> (list 'fx+ 'p step) 'n)
+                  (list 'i64-vec-from-list (list 'list 'p 'a 'b 'c 'd))
+                  (list 'let* (append '((a0 (u64 a)) (b0 (u64 b)) (c0 (u64 c)) (d0 (u64 d)))
+                                      (md5-steps nb 0 (md5-k) (md5-s) (list 'a0 'b0 'c0 'd0) nil))
+                        (list name 's (list 'fx+ 'p step) 'n
+                              (md5-fx32 '(u64+ a0 v60) 'ma) (md5-fx32 '(u64+ b0 v63) 'mb)
+                              (md5-fx32 '(u64+ c0 v62) 'mc) (md5-fx32 '(u64+ d0 v61) 'md)))))))
 
   (def-md5-run md5-run 0)
   (def-md5-run md5-run-s1 1)
@@ -197,20 +208,9 @@
   (def md5-new () -> Md5
     (make-md5 1732584193 4023233417 2562383102 271733878 0 ""))
 
-  ;; Runs the block loop over s[p .. n) in slices below 2^30 bytes so the 30-bit packed offset pn never overflows.
-  (def- md5-run-safe ((s str) (p i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> i64-vec
-    (if (fx< n 1073741824)
-      (md5-run s (fxor p (fxshl n 30)) a b c d)
-      (let* ((chunk (fxand (fx- n p) -64))
-             (take (if (fx> chunk 536870912) 536870912 chunk)))
-        (if (fx<= take 0)
-          (i64-vec-from-list (list p a b c d))
-          (let ((st (md5-run (sub s p (fx+ p take)) (fxshl take 30) a b c d)))
-            (md5-run-safe s (fx+ p take) n (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)))))))
-
   ;; Runs the block loop over s[p .. n); the result holds the stop offset then the four chaining words.
   (def- md5-blocks ((m Md5) (s str) (p i64) (n i64)) -> i64-vec
-    (md5-run-safe s p n (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+    (md5-run s p n (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
 
   ;; Absorbs s: completes the pending tail first, then whole blocks in place, then keeps the new tail.
   (def md5-update ((m Md5) (s str)) -> Md5
@@ -222,7 +222,7 @@
          (let* ((need (fx- 64 k))
                 (st (md5-blocks m (cat tl (sub s 0 need)) 0 64))
                 (whole (fx+ need (fxand (fx- n need) -64)))
-                (st2 (md5-run-safe s need whole (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
+                (st2 (md5-run s need whole (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4))))
            (make-md5 (i64-vec-ref st2 1) (i64-vec-ref st2 2) (i64-vec-ref st2 3) (i64-vec-ref st2 4) total (sub s whole n))))
         (t
          (let* ((whole (fxand n -64)) (st (md5-blocks m s 0 whole)))
@@ -232,12 +232,11 @@
   ;; context has no pending tail; returns the context and the first sample not absorbed (callers pack the rest).
   (def md5-update-samples ((m Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
     (if (or (fx> (len (md5-tail m)) 0) (not (or (fx= nb 1) (fx= nb 2) (fx= nb 4)))
-            (fx< from 0) (fx< to 0) (fx>= from to) (fx> to (len v)) (fx>= to 1073741824))
+            (fx< from 0) (fx< to 0) (fx>= from to) (fx> to (len v)))
       (cons m from)
-      (let* ((pn (fxor from (fxshl to 30)))
-             (st (cond ((fx= nb 1) (md5-run-s1 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
-                       ((fx= nb 2) (md5-run-s2 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
-                       (t (md5-run-s4 v pn (md5-a m) (md5-b m) (md5-c m) (md5-d m)))))
+      (let* ((st (cond ((fx= nb 1) (md5-run-s1 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+                       ((fx= nb 2) (md5-run-s2 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))
+                       (t (md5-run-s4 v from to (md5-a m) (md5-b m) (md5-c m) (md5-d m)))))
              (stop (i64-vec-ref st 0)))
         (cons (make-md5 (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)
                         (fx+ (md5-total m) (fx* (fx- stop from) nb)) "")

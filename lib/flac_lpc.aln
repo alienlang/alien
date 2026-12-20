@@ -14,7 +14,7 @@
 
 (module flac_lpc
   (export f64-cos f64-sin f64-log2 f64-log10 f64-floor-int f64-round-int tukey LpcSet lpcset-coefs lpcset-errors lpcset-order
-          analyze analyze-q15 window-q15 best-order expected-bits quantize)
+          analyze analyze-q15 window-into solve-windowed window-q15 best-order expected-bits quantize)
 
   ;; ---------------------------------------------------------------------------
   ;; Math kernel
@@ -68,18 +68,12 @@
   (def f64-sin ((x f64)) -> f64
     (f64-cos (f64- x 1.5707963267948966)))
 
-  ;; atanh series 2 * (z + z^3/3 + z^5/5 + ...) summed to 30 terms.
+  ;; atanh series 2 * (z + z^3/3 + z^5/5 + ...) summed to 17 terms (full IEEE-754 f64 precision for |z| <= 1/3).
   (def- atanh2 ((z f64) (z2 f64) (k i64) (term f64) (acc f64)) -> f64
-    (if (fx> k 61) (f64* 2.0 acc)
+    (if (fx> k 33) (f64* 2.0 acc)
       (atanh2 z z2 (fx+ k 2) (f64* term z2) (f64+ acc (f64/ term (f64 k))))))
 
-  ;; Splits a positive x into (m, e) with x = m * 2^e and m in [1, 2).
-  (def- norm2 ((x f64) (e i64)) -> f64
-    (cond ((f64>= x 2.0) (norm2 (f64* x 0.5) (fx+ e 1)))
-          ((f64< x 1.0) (norm2 (f64* x 2.0) (fx- e 1)))
-          (t x)))
-
-  ;; Exponent e of norm2.
+  ;; Exponent e of positive normal/subnormal x with x = m * 2^e and m in [1, 2).
   (def- exp2-of ((x f64) (e i64)) -> i64
     (cond ((f64>= x 2.0) (exp2-of (f64* x 0.5) (fx+ e 1)))
           ((f64< x 1.0) (exp2-of (f64* x 2.0) (fx- e 1)))
@@ -89,14 +83,29 @@
   (def- f64>= ((a f64) (b f64)) -> bool
     (or (f64> a b) (f64= a b)))
 
-  ;; log2(x) for finite positive x: -1100.0 (below any finite result) for zero, negative or NaN input, the encoder's
-  ;; sentinel, and +inf for +inf, which the halving loops of norm2 and exp2-of would never finish.
+  ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
+  (defmacro u64-fx (x mask)
+    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
+
+  ;; log2(x) for finite positive x: -1100.0 (below any finite result) for zero, negative or NaN input, and +inf for +inf.
+  ;; Uses O(1) IEEE-754 exponent/mantissa bit extraction on normal positives and falls back to scaling for subnormals.
   (def f64-log2 ((x f64)) -> f64
     (cond
       ((not (f64> x 0.0)) -1100.0)
       ((not (f64< x (f64 "inf"))) x)
-      (t (let* ((e (exp2-of x 0)) (m (norm2 x 0)) (z (f64/ (f64- m 1.0) (f64+ m 1.0))))
-           (f64+ (f64 e) (f64* (atanh2 z (f64* z z) 1 z 0.0) 1.4426950408889634))))))
+      (t (let* ((b0 (f64->bits x))
+                (raw-e (u64-fx (u64-shr b0 52) 2047)))
+           (if (fx> raw-e 0)
+             (let* ((e (fx- raw-e 1023))
+                    (m (bits->f64 (u64-or (u64-and b0 4503599627370495) 4607182418800017408)))
+                    (z (f64/ (f64- m 1.0) (f64+ m 1.0))))
+               (f64+ (f64 e) (f64* (atanh2 z (f64* z z) 1 z 0.0) 1.4426950408889634)))
+             (let* ((xs (f64* x 4503599627370496.0))
+                    (bs (f64->bits xs))
+                    (e (fx- (u64-fx (u64-shr bs 52) 2047) 1075))
+                    (m (bits->f64 (u64-or (u64-and bs 4503599627370495) 4607182418800017408)))
+                    (z (f64/ (f64- m 1.0) (f64+ m 1.0))))
+               (f64+ (f64 e) (f64* (atanh2 z (f64* z z) 1 z 0.0) 1.4426950408889634))))))))
 
   ;; log10(x) for finite positive x (sentinels as f64-log2).
   (def f64-log10 ((x f64)) -> f64
@@ -132,71 +141,68 @@
           (tukey-fill (ones (f64-vec-make n 0.0) 0 n) 0 np n)
           (ones (f64-vec-make n 0.0) 0 n)))))
 
-  ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills).
-  (def- windowed ((x i64-vec) (off i64) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; Windowed samples x[i] * w[i] into out[0 .. n) (4x unrolled for independent cvtsi2sd+mulsd throughput + tail).
+  (def- windowed0-tail ((x &i64-vec) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (windowed x off w (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) (fx+ i 1) n)))
+      (windowed0-tail x w (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))) (fx+ i 1) n)))
 
-  ;; Single-backedge 8-lag autocorrelation pass computing lags k..k+7 over y[0 .. stop) in 8 independent XMM
-  ;; accumulators (fits inside x86-64's 16 XMM registers with zero spills and <= 8 return values).
-  (def- lag-dot8 ((y f64-vec) (k i64) (i i64) (stop i64)
-                  (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64))
-    -> (values f64 f64 f64 f64 f64 f64 f64 f64)
-    (if (fx>= i stop) (values a0 a1 a2 a3 a4 a5 a6 a7)
-      (let ((yi (f64-vec-ref y i)) (p (fx+ i k)))
-        (lag-dot8 y k (fx+ i 1) stop
-          (f64+ a0 (f64* yi (f64-vec-ref y p)))
-          (f64+ a1 (f64* yi (f64-vec-ref y (fx+ p 1))))
-          (f64+ a2 (f64* yi (f64-vec-ref y (fx+ p 2))))
-          (f64+ a3 (f64* yi (f64-vec-ref y (fx+ p 3))))
-          (f64+ a4 (f64* yi (f64-vec-ref y (fx+ p 4))))
-          (f64+ a5 (f64* yi (f64-vec-ref y (fx+ p 5))))
-          (f64+ a6 (f64* yi (f64-vec-ref y (fx+ p 6))))
-          (f64+ a7 (f64* yi (f64-vec-ref y (fx+ p 7))))))))
+  ;; 4x-unrolled windowed conversion x[0 .. n) * w[0 .. n) -> out[0 .. n).
+  (def- windowed0 ((x &i64-vec) (w f64-vec) (out !f64-vec) (i i64) (n4 i64) (n i64)) -> !f64-vec
+    (if (fx> i n4)
+      (windowed0-tail x w out i n)
+      (let* (((o0 !f64-vec) (f64-vec-set out i (f64* (f64 (i64-vec-ref x i)) (f64-vec-ref w i))))
+             ((o1 !f64-vec) (f64-vec-set o0 (fx+ i 1) (f64* (f64 (i64-vec-ref x (fx+ i 1))) (f64-vec-ref w (fx+ i 1)))))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 2) (f64* (f64 (i64-vec-ref x (fx+ i 2))) (f64-vec-ref w (fx+ i 2))))))
+        (windowed0 x w (f64-vec-set o2 (fx+ i 3) (f64* (f64 (i64-vec-ref x (fx+ i 3))) (f64-vec-ref w (fx+ i 3))))
+                   (fx+ i 4) n4 n))))
 
-  ;; Single-backedge 4-lag autocorrelation pass computing lags k..k+3 over y[0 .. stop) in 4 XMM accumulators.
-  (def- lag-dot4 ((y f64-vec) (k i64) (i i64) (stop i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> (values f64 f64 f64 f64)
-    (if (fx>= i stop) (values a0 a1 a2 a3)
-      (let ((yi (f64-vec-ref y i)) (p (fx+ i k)))
-        (lag-dot4 y k (fx+ i 1) stop
-          (f64+ a0 (f64* yi (f64-vec-ref y p)))
-          (f64+ a1 (f64* yi (f64-vec-ref y (fx+ p 1))))
-          (f64+ a2 (f64* yi (f64-vec-ref y (fx+ p 2))))
-          (f64+ a3 (f64* yi (f64-vec-ref y (fx+ p 3))))))))
+  ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills).
+  (def- windowed ((x &i64-vec) (off i64) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx= off 0) (windowed0 x w out i (fx- n 4) n))
+      ((fx>= i n) out)
+      (t (windowed x off w (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) (fx+ i 1) n))))
 
-  ;; Single-backedge autocorrelation lag tail sum_{i=i0}^{stop-1} y[i] * y[i + k].
-  (def- lag-dot1 ((y f64-vec) (k i64) (i i64) (stop i64) (acc f64)) -> f64
+  ;; Single-backedge 8-accumulator same-lag autocorrelation loop (step-w == 8 -> lowered to 2x-unrolled 8-wide 512-bit
+  ;; AVX-512 %zmm SIMD = 16 f64 MACs/iter by xa-air-opt-lv-try-f64-red-wide, with zero shift-copy or extra buffer).
+  (def- lag-dot-w8 ((y &f64-vec) (k i64) (i i64) (stop8 i64)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> f64
+    (if (fx>= i stop8)
+      (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7)))
+      (lag-dot-w8 y k (fx+ i 8) stop8
+        (f64+ a0 (f64* (f64-vec-ref y i) (f64-vec-ref y (fx+ i k))))
+        (f64+ a1 (f64* (f64-vec-ref y (fx+ i 1)) (f64-vec-ref y (fx+ (fx+ i 1) k))))
+        (f64+ a2 (f64* (f64-vec-ref y (fx+ i 2)) (f64-vec-ref y (fx+ (fx+ i 2) k))))
+        (f64+ a3 (f64* (f64-vec-ref y (fx+ i 3)) (f64-vec-ref y (fx+ (fx+ i 3) k))))
+        (f64+ a4 (f64* (f64-vec-ref y (fx+ i 4)) (f64-vec-ref y (fx+ (fx+ i 4) k))))
+        (f64+ a5 (f64* (f64-vec-ref y (fx+ i 5)) (f64-vec-ref y (fx+ (fx+ i 5) k))))
+        (f64+ a6 (f64* (f64-vec-ref y (fx+ i 6)) (f64-vec-ref y (fx+ (fx+ i 6) k))))
+        (f64+ a7 (f64* (f64-vec-ref y (fx+ i 7)) (f64-vec-ref y (fx+ (fx+ i 7) k)))))))
+
+  ;; Single-backedge 1-lag tail sum_{i=i0}^{stop-1} y[i] * y[i + k].
+  (def- lag-dot1 ((y &f64-vec) (k i64) (i i64) (stop i64) (acc f64)) -> f64
     (if (fx>= i stop) acc
       (lag-dot1 y k (fx+ i 1) stop (f64+ acc (f64* (f64-vec-ref y i) (f64-vec-ref y (fx+ i k)))))))
 
-  ;; Fills autocorrelation lags out[k .. maxlag] using 8-lag and 4-lag single passes.
-  (def- autoc-fill ((y f64-vec) (n i64) (k i64) (maxlag i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx> k maxlag) out)
-      ((and (fx<= (fx+ k 7) maxlag) (fx> (fx- n (fx+ k 7)) 0))
-       (let ((stop (fx- n (fx+ k 7))))
-         (bind (r0 r1 r2 r3 r4 r5 r6 r7) (lag-dot8 y k 0 stop 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
-           (let* (((o0 !f64-vec) (f64-vec-set out k (lag-dot1 y k stop (fx- n k) r0)))
-                  ((o1 !f64-vec) (f64-vec-set o0 (fx+ k 1) (lag-dot1 y (fx+ k 1) stop (fx- n (fx+ k 1)) r1)))
-                  ((o2 !f64-vec) (f64-vec-set o1 (fx+ k 2) (lag-dot1 y (fx+ k 2) stop (fx- n (fx+ k 2)) r2)))
-                  ((o3 !f64-vec) (f64-vec-set o2 (fx+ k 3) (lag-dot1 y (fx+ k 3) stop (fx- n (fx+ k 3)) r3)))
-                  ((o4 !f64-vec) (f64-vec-set o3 (fx+ k 4) (lag-dot1 y (fx+ k 4) stop (fx- n (fx+ k 4)) r4)))
-                  ((o5 !f64-vec) (f64-vec-set o4 (fx+ k 5) (lag-dot1 y (fx+ k 5) stop (fx- n (fx+ k 5)) r5)))
-                  ((o6 !f64-vec) (f64-vec-set o5 (fx+ k 6) (lag-dot1 y (fx+ k 6) stop (fx- n (fx+ k 6)) r6))))
-             (autoc-fill y n (fx+ k 8) maxlag (f64-vec-set o6 (fx+ k 7) r7))))))
-      ((and (fx<= (fx+ k 3) maxlag) (fx> (fx- n (fx+ k 3)) 0))
-       (let ((stop (fx- n (fx+ k 3))))
-         (bind (r0 r1 r2 r3) (lag-dot4 y k 0 stop 0.0 0.0 0.0 0.0)
-           (let* (((o0 !f64-vec) (f64-vec-set out k (lag-dot1 y k stop (fx- n k) r0)))
-                  ((o1 !f64-vec) (f64-vec-set o0 (fx+ k 1) (lag-dot1 y (fx+ k 1) stop (fx- n (fx+ k 1)) r1)))
-                  ((o2 !f64-vec) (f64-vec-set o1 (fx+ k 2) (lag-dot1 y (fx+ k 2) stop (fx- n (fx+ k 2)) r2))))
-             (autoc-fill y n (fx+ k 4) maxlag (f64-vec-set o2 (fx+ k 3) r3))))))
-      (t (autoc-fill y n (fx+ k 1) maxlag (f64-vec-set out k (lag-dot1 y k 0 (fx- n k) 0.0))))))
+  ;; Fills autocorrelation lags k .. maxlag of y[0 .. n) into out using 512-bit AVX-512 lag-dot-w8 + scalar tail.
+  (def- autoc-fill8 ((y &f64-vec) (n i64) (k i64) (maxlag i64) (out !f64-vec)) -> !f64-vec
+    (if (fx> k maxlag) out
+      (let* ((m (fx- n k))
+             (m8 (fxand m -8))
+             (s0 (if (fx> m8 0) (lag-dot-w8 y k 0 m8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0))
+             (s1 (lag-dot1 y k m8 m s0)))
+        (autoc-fill8 y n (fx+ k 1) maxlag (f64-vec-set out k s1)))))
 
-  ;; Fast 4-lag autocorrelation lags 0 .. maxlag of the windowed block x[off .. off + n) (single y buffer).
-  (def- autoc-fast ((x i64-vec) (off i64) (n i64) (w f64-vec) (maxlag i64)) -> f64-vec
-    (let ((y (windowed x off w (f64-vec-make n 0.0) 0 n)))
-      (autoc-fill y n 0 maxlag (f64-vec-make (fx+ maxlag 1) 0.0))))
+  ;; Computes autocorrelation lags 0 .. maxlag of y[0 .. n) strictly in-bounds using non-FMA AVX-512/AVX2 lag-dot-w8
+  ;; for cross-target bit-exact determinism even when len(y) > n.
+  (def- autoc-simd ((y &f64-vec) (n i64) (maxlag i64)) -> f64-vec
+    (let* ((m8 (fxand n -8))
+           (r0a (if (fx> m8 0) (lag-dot-w8 y 0 0 m8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0))
+           (r0 (lag-dot1 y 0 m8 n r0a))
+           ((v0 !f64-vec) (f64-vec-set (f64-vec-make (fx+ maxlag 1) 0.0) 0 r0)))
+      (if (or (not (f64> r0 0.0)) (not (f64= (f64- r0 r0) 0.0)))
+        v0
+        (autoc-fill8 y n 1 maxlag v0))))
 
   ;; Fills the Q15 window lanes from the float window.
   (def- q15-fill ((out !i64-vec) (w f64-vec) (i i64) (n i64)) -> !i64-vec
@@ -214,39 +220,62 @@
   ;; its prediction error; order is the highest order solved.
   (struct LpcSet (coefs (vec f64-vec)) (errors f64-vec) (order i64))
 
-  ;; sum_{j=1}^{i-1} a[j-1] * r[i-j].
+  ;; Windows x[0 .. n) into caller-owned scratch y[0 .. n) and returns y (no-op if n is out of bounds).
+  (def window-into ((x &i64-vec) (w f64-vec) (y !f64-vec) (n i64)) -> !f64-vec
+    (if (or (fx<= n 0) (fx> n (len x)) (fx> n (len w)) (fx> n (len y)))
+      y
+      (windowed0 x w y 0 (fx- n 4) n)))
+
+  ;; Copies the first ord entries of es into dst[0 .. ord) when Levinson-Durbin exits before max order.
+  (def- f64-prefix ((es &f64-vec) (i i64) (ord i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i ord) dst (f64-prefix es (fx+ i 1) ord (f64-vec-set dst i (f64-vec-ref es i)))))
+
+  ;; sum_{j=1}^{i-1} a[j-1] * r[i - j] over autocorrelation vector r.
   (def- lev-dot ((a f64-vec) (r f64-vec) (i i64) (j i64) (acc f64)) -> f64
-    (if (fx>= j i) acc (lev-dot a r i (fx+ j 1) (f64+ acc (f64* (f64-vec-ref a (fx- j 1)) (f64-vec-ref r (fx- i j)))))))
+    (if (fx>= j i) acc
+      (lev-dot a r i (fx+ j 1) (f64+ acc (f64* (f64-vec-ref a (fx- j 1)) (f64-vec-ref r (fx- i j)))))))
 
-  ;; Next coefficient vector: a'[j] = a[j] - k * a[i-2-j] for j < i - 1, a'[i-1] = k.
-  (def- lev-next ((a f64-vec) (k f64) (i i64) (j i64) (acc (list f64))) -> (list f64)
-    (cond ((fx= j (fx- i 1)) (reverse (cons k acc)))
-          (t (lev-next a k i (fx+ j 1) (cons (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- i 2) j)))) acc)))))
+  ;; Fills next coefficient vector dst[0..i-1]: dst[j] = a[j] - k * a[i-2-j] for j < i - 1, dst[i-1] = k (zero list alloc).
+  (def- lev-next-vec ((a f64-vec) (k f64) (i i64) (j i64) (dst !f64-vec)) -> f64-vec
+    (if (fx= j (fx- i 1))
+      (f64-vec-set dst j k)
+      (lev-next-vec a k i (fx+ j 1)
+                    (f64-vec-set dst j (f64- (f64-vec-ref a j) (f64* k (f64-vec-ref a (fx- (fx- i 2) j))))))))
 
-  ;; Levinson-Durbin recursion from order i to max on autocorrelation r with error err (stops early on non-finite/non-positive error).
-  (def- levinson ((r f64-vec) (a f64-vec) (err f64) (i i64) (max i64) (cs (list f64-vec)) (es (list f64))) -> LpcSet
-    (if (or (fx> i max) (not (f64> err 0.0)) (not (f64= (f64- err err) 0.0)))
-      (make-lpcset (apply vec (reverse cs)) (f64-vec-from-list (reverse es)) (fx- i 1))
-      (let ((k (f64/ (f64- (f64-vec-ref r i) (lev-dot a r i 1 0.0)) err)))
-        (if (not (f64= (f64- k k) 0.0))
-          (make-lpcset (apply vec (reverse cs)) (f64-vec-from-list (reverse es)) (fx- i 1))
-          (let ((a2 (f64-vec-from-list (lev-next a k i 0 nil)))
-                (e2 (f64* err (f64- 1.0 (f64* k k)))))
-            (levinson r a2 e2 (fx+ i 1) max (cons a2 cs) (cons e2 es)))))))
+  ;; Levinson-Durbin recursion from order i to max on autocorrelation r with error err.
+  (def- levinson ((r f64-vec) (a f64-vec) (err f64) (i i64) (max i64) (cs (list f64-vec)) (es !f64-vec)) -> LpcSet
+    (let ((ord (fx- i 1)))
+      (if (or (fx> i max) (not (f64> err 0.0)) (not (f64= (f64- err err) 0.0)))
+        (let ((ev (if (fx= ord max) es (f64-prefix es 0 ord (f64-vec-make ord 0.0)))))
+          (make-lpcset (apply vec (reverse cs)) ev ord))
+        (let ((k (f64/ (f64- (f64-vec-ref r i) (lev-dot a r i 1 0.0)) err)))
+          (if (not (f64= (f64- k k) 0.0))
+            (let ((ev (if (fx= ord max) es (f64-prefix es 0 ord (f64-vec-make ord 0.0)))))
+              (make-lpcset (apply vec (reverse cs)) ev ord))
+            (let ((a2 (lev-next-vec a k i 0 (f64-vec-make i 0.0)))
+                  (e2 (f64* err (f64- 1.0 (f64* k k)))))
+              (levinson r a2 e2 (fx+ i 1) max (cons a2 cs) (f64-vec-set es ord e2))))))))
 
-  ;; Windows x[off .. off+n), computes its autocorrelation via AVX2 lag-dot, and solves orders 1..maxorder
-  ;; (fewer when the error vanishes; order 0 when bounds are invalid, signal is silent, or autocorrelation overflows).
+  ;; Solves orders 1..min(mo, n-1) from already-windowed borrowed y[0 .. n) using non-FMA AVX-512/AVX2 lag-dot-w8.
+  (def solve-windowed ((y &f64-vec) (n i64) (mo i64)) -> LpcSet
+    (let ((mo1 (if (fx< mo (fx- n 1)) mo (fx- n 1))))
+      (if (or (fx<= mo1 0) (fx<= n 1) (fx> n (len y)))
+        (make-lpcset (vec) (f64-vec-from-list nil) 0)
+        (let* ((r (autoc-simd y n mo1))
+               (r0 (f64-vec-ref r 0)))
+          (if (or (not (f64> r0 0.0)) (not (f64= (f64- r0 r0) 0.0)))
+            (make-lpcset (vec) (f64-vec-from-list nil) 0)
+            (levinson r (f64-vec-from-list nil) r0 1 mo1 nil (f64-vec-make mo1 0.0)))))))
+
+  ;; Windows x[off .. off+n), computes its autocorrelation via non-FMA AVX-512/AVX2 lag-dot-w8, and solves orders 1..maxorder.
   (def analyze ((x i64-vec) (off i64) (n i64) (w f64-vec) (maxorder i64)) -> LpcSet
     (let ((mo (if (fx< maxorder (fx- n 1)) maxorder (fx- n 1))))
       (if (or (fx< off 0) (fx<= n 1) (fx<= mo 0) (fx> off (len x)) (fx> n (fx- (len x) off)) (fx< (len w) n))
         (make-lpcset (vec) (f64-vec-from-list nil) 0)
-        (let* ((r (autoc-fast x off n w mo))
-               (r0 (f64-vec-ref r 0)))
-          (if (or (not (f64> r0 0.0)) (not (f64= (f64- r0 r0) 0.0)))
-            (make-lpcset (vec) (f64-vec-from-list nil) 0)
-            (levinson r (f64-vec-from-list nil) r0 1 mo nil nil))))))
+        (let (((y !f64-vec) (windowed x off w (f64-vec-make n 0.0) 0 n)))
+          (solve-windowed y n mo)))))
 
-  ;; analyze with a precomputed Q15 window parameter kept for API compatibility (delegates to AVX2 autoc-fast).
+  ;; analyze with a precomputed Q15 window parameter kept for API compatibility (delegates to SIMD analyze).
   (def analyze-q15 ((x i64-vec) (off i64) (n i64) (w f64-vec) (wq i64-vec) (maxorder i64)) -> LpcSet
     (let ((_ (len wq))) (analyze x off n w maxorder)))
 
@@ -280,12 +309,12 @@
           (let ((a (if (f64< v 0.0) (f64* v -1.0) v)))
             (cmax c (fx+ j 1) order (if (f64> a acc) a acc)))))))
 
-  ;; Quantizes with error feedback: q[j] = round(c[j] * 2^shift + carried error), clamped to [lo, hi].
-  (def- quant-loop ((c f64-vec) (j i64) (order i64) (scale f64) (lo i64) (hi i64) (e f64) (acc (list i64))) -> (list i64)
-    (if (fx>= j order) (reverse acc)
+  ;; Quantizes with error feedback directly into dst[0..order) (zero list allocation).
+  (def- quant-vec ((c f64-vec) (j i64) (order i64) (scale f64) (lo i64) (hi i64) (e f64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= j order) dst
       (let* ((v (f64+ (f64* (f64-vec-ref c j) scale) e))
              (q0 (f64-round-int v)) (q (cond ((fx> q0 hi) hi) ((fx< q0 lo) lo) (t q0))))
-        (quant-loop c (fx+ j 1) order scale lo hi (f64- v (f64 q)) (cons q acc)))))
+        (quant-vec c (fx+ j 1) order scale lo hi (f64- v (f64 q)) (i64-vec-set dst j q)))))
 
   ;; Quantizes the order-order predictor c to precision bits (2..15): returns (shift . coefficients), or a shift
   ;; of -1 when the coefficients are all zero, not finite, out of bounds, or would need a negative shift.
@@ -297,4 +326,5 @@
           (let* ((lg (exp2-of m 0)) (sh0 (fx- (fx- precision 2) lg)) (sh (if (fx> sh0 15) 15 sh0)))
             (if (fx< sh 0) (cons -1 (i64-vec-make 0 0))
               (let ((hi (fx- (fxshl 1 (fx- precision 1)) 1)))
-                (cons sh (i64-vec-from-list (quant-loop c 0 order (f64 (fxshl 1 sh)) (fx- (fx- hi) 1) hi 0.0 nil)))))))))))
+                (cons sh (quant-vec c 0 order (f64 (fxshl 1 sh)) (fx- (fx- hi) 1) hi 0.0 (i64-vec-make order 0))))))))))
+)
