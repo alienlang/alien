@@ -1,8 +1,9 @@
 /* examples/alien_os/unified_a64/user_a64_files.c -- Razor-thin freestanding EM_AARCH64 EL0 SVC #0
  * shell shared by all 4 Capstone EL0 services (init=0, blk=1, files=2, nic=3 via A64_EL0_SVC_ID).
- * All AOSP1/IFC/AOSKBLK1/AOSN1-A64/IPC/supervision state machines live in a64_os_user_leaves.aln. */
+ * All AOSP1/IFC/AOSKBLK1/AOSN1-A64/IPC/supervision/page-zeroing live in a64_os_user_leaves.aln. */
 #include "user_a64_rt.h"
 
+extern int64_t aos_a64_zero_page(uint8_t *buf, uint64_t blen);
 extern int64_t aos_a64_files_state_init(uint8_t *st, uint64_t slen);
 extern int64_t aos_a64_files_handle_ctl(uint8_t *st, uint64_t slen, const uint8_t *sec, uint64_t seclen,
                                         int64_t hdr, int64_t arg);
@@ -31,7 +32,7 @@ static void el0_exec_cmd(uint64_t cmd[16]) {
   } else if (cmd[0] == 2ULL) {
     u_cpu_yield();
   } else if (cmd[0] == 3ULL && cmd[1] != 0ULL) {
-    u_memset((uint8_t *)(uintptr_t)cmd[1], 0, A64_AOSKBLK1_SECTOR_BYTES);
+    (void)aos_a64_zero_page((uint8_t *)(uintptr_t)cmd[1], A64_AOSKBLK1_SECTOR_BYTES);
   }
 }
 
@@ -67,7 +68,7 @@ static inline uint8_t *files_io_sec_ptr(void) { return (uint8_t *)(uintptr_t)A64
 
 void a64_files_state_init(void) {
   (void)aos_a64_files_state_init((uint8_t *)&g_fs, sizeof(g_fs));
-  u_memset(files_io_sec_ptr(), 0, A64_AOSKBLK1_SECTOR_BYTES);
+  (void)aos_a64_zero_page(files_io_sec_ptr(), A64_AOSKBLK1_SECTOR_BYTES);
 }
 
 uint8_t *a64_files_state_ptr(void) { return (uint8_t *)&g_fs; }
