@@ -44,6 +44,8 @@ tests/ml_mobile/rt_metal_host_tests.aln metal_host,fmt,size
 tests/ml_mobile/rt_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
 tests/ml_mobile/speech_harness.c speech,size
+tests/ml_mobile/rt_mini_diff.aln speech,vision,fmt,size
+tests/ml_mobile/rt_speech_diff.aln speech,fmt,size
 tests/ml_mobile/rt_speech_e2e.aln speech,fmt,size
 tests/ml_mobile/test_speech_host.aln speech,fmt,size
 tests/ml_mobile/test_vision.aln vision,fmt,size
@@ -54,6 +56,7 @@ tests/ml_mobile/mlm_bench_fx_quality.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_cohorts.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_screens.aln bench_protocol,fmt,size
 tests/ml_mobile/vision_harness.c vision,size
+tests/ml_mobile/rt_vision_diff.aln vision,fmt,size
 tests/ml_mobile/rt_vision_e2e.aln vision,fmt,size
 tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
