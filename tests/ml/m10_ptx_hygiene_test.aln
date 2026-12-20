@@ -16,6 +16,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import fs_safe :as fs-safe)
 
 ;; Assert cond-val is truthy, raising a formatted error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
@@ -151,9 +152,11 @@
   (assert-true "runtime extractor includes only alien_ml_rt.c"
                (let ((incs (local-includes-lines (s/split-lines (build-dumper-c-src nil)) nil)))
                  (and (fx= (length incs) 1) (equal (car incs) "alien_ml_rt.c"))))
-  (assert-true "PTX extractors link libm, libdl and pthread"
-               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x")))
-                 (and (not (null (member "-lm" cmd)))
+  (assert-true "PTX extractors link libm, libdl and pthread and enable generated PTX overlays"
+               (let ((cmd (extractor-cc-cmd "cc" "x.c" "x" "ptxdir")))
+                 (and (not (null (member "-DALIEN_ML_HAVE_GENERATED_PTX" cmd)))
+                      (not (null (member "-Iptxdir" cmd)))
+                      (not (null (member "-lm" cmd)))
                       (not (null (member "-ldl" cmd)))
                       (not (null (member "-lpthread" cmd))))))
   (let* ((entries (sys-readdir "lib/ml"))
@@ -336,9 +339,10 @@
        "}\n\n"))
 
 ;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
-;; standalone extractors always link the same libm, libdl and pthread set.
-(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str)) -> (list str)
-  (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path "-lm" "-ldl" "-lpthread"))
+;; standalone extractors always link the same libm, libdl and pthread set and see generated PTX overlays.
+(def- extractor-cc-cmd ((cc str) (c-path str) (bin-path str) (ptx-dir str)) -> (list str)
+  (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+        c-path "-o" bin-path "-lm" "-ldl" "-lpthread"))
 
 ;; Build the C11 extractor source that includes only ext/ml/alien_ml_rt.c and writes every embedded
 ;; and generated PTX module of its include closure; standalone headers get their own extractors.
@@ -392,8 +396,8 @@
        "}\n"))
 
 ;; Compile and run one extractor per standalone header group in td, returning all dumped module names.
-(def- dump-standalone-groups ((cc str) (td str) (groups (list (pair str (list str)))) (acc (list str)))
-  -> (list str) (!fs !exec !try)
+(def- dump-standalone-groups ((cc str) (td str) (ptx-dir str) (groups (list (pair str (list str))))
+                              (acc (list str))) -> (list str) (!fs !exec !try)
   (if (null groups)
     acc
     (let* ((header (car (car groups)))
@@ -401,14 +405,14 @@
            (c-path (sh/path-join td (cat "dump_" stem ".c")))
            (bin-path (sh/path-join td (cat "dump_" stem)))
            (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
-           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path) "")))
+           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
       (if (not (fx= (at comp 0) 0))
         (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
                     "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
         (let ((run (sh/exec-cmd (list bin-path td) "")))
           (if (not (fx= (at run 0) 0))
             (error (cat "standalone dumper execution failed for " header ": " (at run 2)))
-            (dump-standalone-groups cc td (cdr groups)
+            (dump-standalone-groups cc td ptx-dir (cdr groups)
                                     (append acc (parse-dumped-names (s/split-lines (at run 1)) nil)))))))))
 
 ;; Count `.visible .entry` (or bare `.entry`) kernel declarations in PTX text.
@@ -606,6 +610,24 @@
       (list (cons "alien_dist_f32_to_bf16" "L_TAIL:")
             (cons "alien_dist_bf16_to_f32" "L_TAIL:")))))
 
+;; Emit all build-time Pure-Alien PTX overlays into ptx-dir using emit_ml_ptx.aln (tmp-dir must exist and be canonical).
+(def- emit-generated-ptx-overlays ((tmp-dir str) (ptx-dir str)) -> bool (!fs !fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))
+         (_chk (if (null ar) (error "gate2_builtin_ptx: alien-run not found for emit_ml_ptx.aln") nil))
+         (res (sh/exec-env (list (cons "TMPDIR" tmp-dir))
+                           (list (str ar) "--lib-dir" "lib"
+                                 "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir) "")))
+    (if (fx= (at res 0) 0)
+      t
+      (error (cat "emit_ml_ptx.aln failed in gate2_builtin_ptx: " (at res 2))))))
+
+;; Resolves an existing temp directory path to its symlink-free canonical form (macOS /var -> /private/var).
+(def- canonical-temp-dir ((raw any)) -> str (!fs-ro !try)
+  (if (not (stringp raw))
+    (error "mktemp-dir failed")
+    (let ((cr (fs-safe/realpath-m raw)))
+      (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))))
+
 ;; Gate 2: Extract every embedded + generated PTX module via C11 and verify sm_80/sm_89/sm_90 0-spill and 0-stack.
 (def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((entries (s/sort-strings (sys-readdir "ext/ml")))
@@ -619,13 +641,19 @@
       (progn
         (print (cat "[SKIP] gate2_builtin_ptx: C11 compiler not found (scanned " (str (length cands)) " arrays)"))
         t)
-      (let* ((td (sh/mktemp-dir "alien_m10_ptx_"))
+      (let* ((raw-td (sh/mktemp-dir "alien_m10_ptx_"))
+             (td (canonical-temp-dir raw-td))
              (r (xa-try
                   (lambda ()
-                    (let* ((c-path (sh/path-join td "dump_ptx.c"))
+                    (let* ((ptx-dir (sh/path-join td "gen_ptx"))
+                           (_emit (emit-generated-ptx-overlays td ptx-dir))
+                           (gen-entries (s/sort-strings (sys-readdir ptx-dir)))
+                           (gen-groups (standalone-array-groups ptx-dir gen-entries nil nil))
+                           (_ug (check-unique-groups (append standalone gen-groups) cands))
+                           (c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))
-                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path) "")))
+                           (comp (sh/exec-cmd (extractor-cc-cmd cc c-path bin-path ptx-dir) "")))
                       (if (not (fx= (at comp 0) 0))
                         (error (cat "C11 dump_ptx compile failed: " (at comp 2)))
                         nil)
@@ -634,7 +662,8 @@
                           (error (cat "dump_ptx execution failed: " (at run 2)))
                           nil)
                         (let* ((dumped (append (parse-dumped-names (s/split-lines (at run 1)) nil)
-                                               (dump-standalone-groups cc td standalone nil)))
+                                               (dump-standalone-groups cc td ptx-dir standalone nil)
+                                               (dump-standalone-groups cc td ptx-dir gen-groups nil)))
                                (n-mods (length dumped))
                                (ptxas (find-ptxas-exe))
                                (info (collect-ptx-jobs td dumped 0 nil))
@@ -739,13 +768,14 @@
         (list "cuda_rl" "ext/ml/test_rt_cuda_rl.c" "")))
 
 ;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
-(def- run-c-harness ((cc str) (td str) (h (list str))) -> bool (!fs !exec !try)
+(def- run-c-harness ((cc str) (td str) (ptx-dir str) (h (list str))) -> bool (!fs !exec !try)
   (let* ((label (car h))
          (src (car (cdr h)))
          (arg (car (cdr (cdr h))))
          (bin (sh/path-join td (cat "harness_" label)))
          (comp (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
-                                  "-Werror" "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm") "")))
+                                  "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                  "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm") "")))
     (if (not (fx= (at comp 0) 0))
       (error (cat "C HARNESS BUILD FAIL (" src "): " (at comp 2)))
       (let ((run (sh/exec-cmd (if (fx= (len arg) 0) (list bin) (list bin arg)) "")))
@@ -755,20 +785,29 @@
                       " rc=" (str (at run 0)) "): " (at run 1) "\n" (at run 2))))))))
 
 ;; Build and run every harness in order, returning how many passed.
-(def- run-c-harnesses ((cc str) (td str) (hs (list (list str))) (n i64)) -> i64 (!fs !exec !try)
+(def- run-c-harnesses ((cc str) (td str) (ptx-dir str) (hs (list (list str))) (n i64)) -> i64 (!fs !exec !try)
   (if (null hs)
     n
     (progn
-      (run-c-harness cc td (car hs))
-      (run-c-harnesses cc td (cdr hs) (fx+ n 1)))))
+      (run-c-harness cc td ptx-dir (car hs))
+      (run-c-harnesses cc td ptx-dir (cdr hs) (fx+ n 1)))))
 
 ;; Gate 4: Verify the standalone C ABI harnesses build warning-free and pass their CPU self-tests.
 (def- test-gate4-standalone-c-abi () -> bool (!io !fs !fs-ro !exec !try)
   (let ((cc (find-cc-exe)))
     (if (null cc)
       (progn (print "[SKIP] gate4_standalone_c_abi: C11 compiler not found") t)
-      (let* ((td (sh/mktemp-dir "alien_m10_cabi_"))
-             (r (xa-try (lambda () (run-c-harnesses cc td (standalone-c-harnesses) 0))))
+      (let* ((raw-td (sh/mktemp-dir "alien_m10_cabi_"))
+             (td (canonical-temp-dir raw-td))
+             (ptx-dir (sh/path-join td "ptx"))
+             (r (xa-try (lambda ()
+                          (let ((gen (sh/exec-env (list (cons "TMPDIR" td))
+                                                  (list "./build/alien-run" "--lib-dir" "lib"
+                                                        "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir
+                                                        "--only" "jagged-bmm-attn") "")))
+                            (if (not (fx= (at gen 0) 0))
+                              (error (cat "EMIT PTX FAIL: " (at gen 2)))
+                              (run-c-harnesses cc td ptx-dir (standalone-c-harnesses) 0))))))
              (_rm (sh/rm-rf td)))
         (if (eq (at r 0) 'ok)
           (progn

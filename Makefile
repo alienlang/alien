@@ -914,6 +914,10 @@ ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_dispatch.c $(ML_RT_DIR)/rt_vulkan_ops.c
 ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
+ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/ml/math_pure.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/sh.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
+ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h
+ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
+ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC
@@ -922,9 +926,11 @@ ML_RT_SHARED := -shared
 # Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
 # generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
 # time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
-# unpacked sources directly as plain C without the Alien toolchain (set ML_HSOC_GEN_PTX=1 to also emit Pure-.aln Hopper PTX).
+# unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
+# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal plain-C build.
 ML_RT_PACK_PTX ?= 1
 ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
+ML_GEN_PTX ?= 1
 ML_PTXZ_DIR := $(ML_RT_BUILD)/ptx_z
 ML_PTXZ_STAMP := $(ML_PTXZ_DIR)/.stamp
 ifeq ($(ML_HSOC_GEN_PTX),1)
@@ -932,6 +938,12 @@ ML_RT_FLAGS += -DRT_HSOC_HAVE_GENERATED_PTX
 ML_HSOC_PTX_DEP := $(ML_HSOC_PTX_C)
 else
 ML_HSOC_PTX_DEP :=
+endif
+ifeq ($(ML_GEN_PTX),1)
+ML_RT_FLAGS += -DALIEN_ML_HAVE_GENERATED_PTX
+ML_GEN_PTX_DEP := $(ML_GEN_PTX_STAMP) $(ML_GEN_PTX_HEADERS)
+else
+ML_GEN_PTX_DEP :=
 endif
 ifeq ($(ML_RT_PACK_PTX),1)
 ML_RT_SRC_DIR := $(ML_PTXZ_DIR)
@@ -1019,13 +1031,30 @@ $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln --emit-c $@
 
+# Emits Pure-Alien PTX overlay headers into ext/ml/build/ (zero checked-in PTX dumps, zero Python, zero nvcc).
+$(ML_GEN_PTX_STAMP): $(ML_KERNEL_ALN_SRCS) Makefile | build/alien build/alien-run
+	mkdir -p $(ML_RT_BUILD)
+	@set -eu; $(SCRIPT_CACHE_SH); d=$$(cd -P -- "$(ML_RT_BUILD)" && pwd -P); \
+		TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"
+	@touch $@
+
+$(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
+	@if [ ! -f "$@" ]; then \
+		set -eu; $(SCRIPT_CACHE_SH); d=$$(cd -P -- "$(ML_RT_BUILD)" && pwd -P); \
+		TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+			$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+		touch $(ML_GEN_PTX_STAMP); \
+	fi
+
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
 # overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
-$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
+$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
 	@set -eu; mkdir -p $(ML_PTXZ_DIR); \
 	stage=$$(mktemp -d $(ML_RT_BUILD)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
 	cp $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m "$$stage"/; \
 	if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then cp $(ML_HSOC_PTX_C) "$$stage/rt_cuda_hopper_soc_ptx.c"; fi; \
+	if [ "$(ML_GEN_PTX)" = 1 ]; then cp $(ML_GEN_PTX_HEADERS) "$$stage"/; fi; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o $(ML_PTXZ_DIR)/rt.i; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o $(ML_PTXZ_DIR)/lib.i; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o $(ML_PTXZ_DIR)/hsoc.i; \
@@ -1039,13 +1068,17 @@ ml-rt-pack-mode-force:
 
 $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
 	@mkdir -p $(ML_RT_BUILD)
-	@if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)" ]; then printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)' > $@; fi
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)" ]; then \
+		rm -f $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_PTXZ_STAMP); \
+		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)' > $@; \
+	fi
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
+	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 

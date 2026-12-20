@@ -6,6 +6,7 @@
 ;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/m17_sm90a_wgmma_ffi_test.aln
 
 (import sh :as sh)
+(import fs_safe :as fs-safe)
 (import str :as s)
 (import testkit :as tk)
 
@@ -49,8 +50,8 @@
 
 ;; Pins NaN propagation in every attention kernel's online softmax, ReLU NaN propagation & GELU large-negative
 ;; zero clamp in Grouped GEMM epilogues, persistent FA3 32-bit work-count overflow guards, and GQA-8 reduce LSE guard.
-(def- ptx-nan-pin! () -> bool (!io !fs-ro)
-  (let ((hdr (read-file "ext/ml/rt_cuda_sm90a_wgmma.h"))
+(def- ptx-nan-pin! ((ptx-dir str)) -> bool (!io !fs-ro)
+  (let ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_sm90a_wgmma_ptx.h")))
         (fah (read-file "ext/ml/rt_cuda_flash_attn.h")))
     (check! "softmax row max is NaN-propagating"
             (and (all-ops-are? hdr "max.NaN.f32" " %f_rm0, %f_rm0, ") (all-ops-are? hdr "max.NaN.f32" " %f_rm1, %f_rm1, ")
@@ -116,7 +117,7 @@
     ok))
 
 ;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and test_rt_sm90a_wgmma.
-(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+(def- build-c-artifacts! ((cc str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
          (env-lib (if (stringp raw-lib) raw-lib ""))
          (reuse-lib (and (fx> (len env-lib) 0)
@@ -126,15 +127,29 @@
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
          (test-bin (sh/path-join tmp "test_rt_sm90a_wgmma"))
+         (ok-hsoc (if reuse-lib
+                    t
+                    (run-step! "emit Hopper SoC PTX overlay"
+                               (list "build/alien-run" "--lib-dir" "lib"
+                                     "ext/ml/hopper/emit_hopper_soc_ptx.aln" "--emit-c"
+                                     (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c"))
+                               nil nil)))
          (ok1 (if reuse-lib
                 t
-                (run-step! "build libalien_ml_rt.so"
-                           (append (list cc "-O2")
-                                   (append (c-flags)
-                                           (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                         "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
-                                                   (c-libs))))
-                           nil nil)))
+                (and ok-hsoc
+                     (run-step! "build libalien_ml_rt.so"
+                                (append (list cc "-O2")
+                                        (append (c-flags)
+                                                (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
+                                                              "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                                              "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                                              (cat "-I" ptx-dir) "-Iext/ml"
+                                                              "-fPIC" "-shared" "-fvisibility=hidden"
+                                                              "ext/ml/alien_ml_rt_lib.c"
+                                                              "ext/ml/rt_cuda_hopper_soc.c"
+                                                              "-o" so-path)
+                                                        (c-libs))))
+                                nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
@@ -266,11 +281,18 @@
        (tk/skip-suite! "m17_sm90a_wgmma_ffi_test" "no C compiler found")
        0)
       (t
-       (ptx-nan-pin!)
        (sh/with-temp-dir
          "m17_sm90a_wgmma_ffi"
          (lambda (tmp)
-           (let* ((built (build-c-artifacts! cc tmp))
+           (let* ((cr (fs-safe/realpath-m tmp))
+                  (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
+                  (ptx-dir (sh/path-join canon-tmp "ptx"))
+                  (ok-ptx (run-step! "emit Pure-Alien PTX overlays"
+                                     (list "build/alien-run" "--lib-dir" "lib"
+                                           "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
+                                     (list (cons "TMPDIR" canon-tmp)) nil))
+                  (_pin (if ok-ptx (ptx-nan-pin! ptx-dir) nil))
+                  (built (if ok-ptx (build-c-artifacts! cc tmp ptx-dir) (cons nil (list "" "" ""))))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))

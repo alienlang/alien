@@ -1,0 +1,198 @@
+;;; ext/ml/kernels/emit_ml_ptx.aln -- Build-time Pure-Alien PTX overlay generator for ext/ml/.
+;;;
+;;; Emits C11 *_ptx.h overlay headers into --out-dir directly from Pure-Alien (--caps none)
+;;; PTX emitters with zero checked-in PTX dumps, zero Python, and zero nvcc.
+;;; Usage:
+;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME]
+;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a
+
+(import ml.cuda_gemm_sym :as sym)
+(import emit_cublaslt_fp8_ptx :as fp8)
+(import emit_swish_ln :as swish)
+(import emit_jagged_bmm_attn :as jag)
+(import emit_sm90a_wgmma :as sm90a)
+(import sh :as sh)
+
+;; True when sys-lstat tuple st describes a regular file (S_IFREG).
+(def- reg-stat-p ((st any)) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; True when sys-lstat tuple st describes a real directory (S_IFDIR, never symlink)
+;; that is not world-writable without the sticky bit (allows 0700/0755/0775 and sticky 01777 /tmp).
+(def- dir-stat-p ((st any)) -> bool
+  (and (not (null st))
+       (fx= (fxand (nth 2 st) 61440) 16384)
+       (or (fx= (fxand (nth 2 st) 2) 0)
+           (not (fx= (fxand (nth 2 st) 512) 0)))))
+
+;; Runs sys-lstat under xa-try, returning (cons 'ok st) or (cons 'err nil) on ELOOP/EACCES/ENOTDIR.
+(def- safe-lstat ((path str)) -> (pair sym any) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat path)))))
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (cons 'ok (at r 1))
+      (cons 'err nil))))
+
+;; Strips trailing slashes from p while preserving "/".
+(def- strip-slashes ((p str) (n i64)) -> str
+  (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+    (strip-slashes p (fx- n 1))
+    (sub p 0 n)))
+
+;; Walks every prefix of p via safe-lstat; returns true iff every existing prefix is a real
+;; non-symlink directory (failing closed on symlinks, non-directories, or stat errors).
+(def- safe-dir-prefixes-p ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
+  (cond
+    ((fx> i n) t)
+    ((and (fx< i n) (not (fx= (byte p i) 47)))
+     (safe-dir-prefixes-p p (fx+ i 1) n))
+    (t
+     (let ((pfx (sub p 0 i)))
+       (if (or (fx= (len pfx) 0) (equal pfx "."))
+         (safe-dir-prefixes-p p (fx+ i 1) n)
+         (let ((lr (safe-lstat pfx)))
+           (cond
+             ((not (eq (car lr) 'ok)) nil)
+             ((null (cdr lr)) (safe-dir-prefixes-p p (fx+ i 1) n))
+             ((not (dir-stat-p (cdr lr))) nil)
+             (t (safe-dir-prefixes-p p (fx+ i 1) n)))))))))
+
+;; Validates --out-dir syntactically and against symlinked/non-directory prefixes, returning
+;; the normalized path or nil on any unsafe path (empty, NUL, "..", symlink, or non-dir).
+(def- validate-out-dir ((raw str)) -> (? str) (!fs-ro !try)
+  (let ((n (len raw)))
+    (if (or (fx= n 0) (fx>= (bytes-find-byte raw 0 0) 0))
+      nil
+      (let ((q (strip-slashes raw n)))
+        (if (or (equal q "..")
+                (fx>= (string-find (cat "/" q "/") "/../" 0) 0)
+                (not (safe-dir-prefixes-p q (if (fx= (byte q 0) 47) 1 0) (len q))))
+          nil
+          q)))))
+
+;; Ensures dir exists as a real non-symlink directory, catching ELOOP/EACCES/ENOTDIR fail-closed.
+(def- ensure-safe-dir ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let ((mr (xa-try (lambda () (sh/mkdir-p dir)))))
+    (if (not (and (vecp mr) (eq (at mr 0) 'ok) (at mr 1)))
+      (progn (print-err (cat "emit_ml_ptx: failed creating output directory: " dir)) nil)
+      (let ((lr (safe-lstat dir)))
+        (if (and (eq (car lr) 'ok) (dir-stat-p (cdr lr)))
+          t
+          (progn (print-err (cat "emit_ml_ptx: refusing non-directory or symlink output dir: " dir)) nil))))))
+
+;; Writes content atomically only when changed, re-verifying the full ancestor prefix chain,
+;; directory trust, and target regularity immediately before publication (strongest fail-closed
+;; confinement available in Alien stdlib, which has no openat/O_NOFOLLOW primitive).
+(def- write-if-changed ((dir str) (fname str) (content str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((pfx-ok (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
+         (dlr (safe-lstat dir))
+         (path (sh/path-join dir fname)))
+    (if (not (and pfx-ok (eq (car dlr) 'ok) (dir-stat-p (cdr dlr))))
+      (progn (print-err (cat "emit_ml_ptx: refusing non-directory, untrusted, or symlink output dir: " dir)) nil)
+      (let ((lr (safe-lstat path)))
+        (cond
+          ((not (eq (car lr) 'ok))
+           (progn (print-err (cat "emit_ml_ptx: cannot lstat target: " path)) nil))
+          ((and (not (null (cdr lr))) (not (reg-stat-p (cdr lr))))
+           (progn (print-err (cat "emit_ml_ptx: refusing non-regular target: " path)) nil))
+          (t
+           (let ((cur (if (null (cdr lr)) nil (sh/read-file-or path nil))))
+             (if (and (stringp cur) (equal cur content))
+               t
+               (let ((pfx2 (safe-dir-prefixes-p dir (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47)) 1 0) (len dir)))
+                     (dlr2 (safe-lstat dir))
+                     (lr2 (safe-lstat path)))
+                 (if (and pfx2
+                          (eq (car dlr2) 'ok) (dir-stat-p (cdr dlr2))
+                          (eq (car lr2) 'ok) (or (null (cdr lr2)) (reg-stat-p (cdr lr2))))
+                   (sh/write-atomic path content 420)
+                   (progn
+                     (print-err (cat "emit_ml_ptx: refusing unsafe dir or non-regular target before publish: " path))
+                     nil)))))))))))
+
+;; Formats the rt_cuda_gemm_sym_ptx.h overlay header wrapping ml.cuda_gemm_sym/sym-gemm-c-block.
+(def- format-sym-header () -> str
+  (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from lib/ml/cuda_gemm_sym.aln. */\n"
+       "#ifndef ALIEN_ML_RT_CUDA_GEMM_SYM_PTX_H\n"
+       "#define ALIEN_ML_RT_CUDA_GEMM_SYM_PTX_H\n"
+       (sym/sym-gemm-c-block)
+       "#endif /* ALIEN_ML_RT_CUDA_GEMM_SYM_PTX_H */\n"))
+
+;; Formats the rt_cublaslt_fp8_ptx.h overlay header from emit_cublaslt_fp8_ptx.aln.
+(def- format-fp8-header () -> str
+  (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_cublaslt_fp8_ptx.aln. */\n"
+       "#ifndef ALIEN_ML_RT_CUBLASLT_FP8_PTX_H\n"
+       "#define ALIEN_ML_RT_CUBLASLT_FP8_PTX_H\n\n"
+       (fp8/c-escape-ptx (fp8/emit-fp8-aux-ptx "sm_80") "RT_FP8_AUX_SM80_PTX")
+       "\n"
+       (fp8/c-escape-ptx (fp8/emit-fp8-aux-ptx "sm_89") "RT_FP8_AUX_SM89_PTX")
+       "\n"
+       "#endif /* ALIEN_ML_RT_CUBLASLT_FP8_PTX_H */\n"))
+
+;; Emits one named overlay into out-dir when enabled by target.
+(def- emit-one ((dir str) (target str) (name str) (fname str) (content-fn (fn () str))) -> bool (!io !fs !fs-ro !try)
+  (if (or (equal target "all") (equal target name))
+    (if (write-if-changed dir fname (funcall content-fn))
+      t
+      (progn (print-err (cat "emit_ml_ptx: failed writing " fname)) nil))
+    t))
+
+;; True when val looks like a CLI flag rather than an option value.
+(def- flag-like-p ((val str)) -> bool
+  (and (fx> (len val) 0) (fx= (byte val 0) 45)))
+
+;; Parses --out-dir DIR and optional --only NAME from argv, rejecting missing, flag-like, or duplicate flags.
+(def- parse-args ((args (list str)) (out-dir (? str)) (only (? str))) -> (? (pair str str))
+  (cond
+    ((null args)
+     (if (and (stringp out-dir) (fx> (len out-dir) 0))
+       (cons out-dir (if (stringp only) only "all"))
+       nil))
+    ((and (equal (car args) "--out-dir") (null out-dir) (not (null (cdr args))))
+     (let ((val (car (cdr args))))
+       (if (or (fx= (len val) 0) (flag-like-p val))
+         nil
+         (parse-args (cdr (cdr args)) val only))))
+    ((and (equal (car args) "--only") (null only) (not (null (cdr args))))
+     (let ((val (car (cdr args))))
+       (if (or (fx= (len val) 0) (flag-like-p val))
+         nil
+         (parse-args (cdr (cdr args)) out-dir val))))
+    (t nil)))
+
+;; True when only names a supported overlay selector.
+(def- valid-only-p ((only str)) -> bool
+  (or (equal only "all")
+      (equal only "sym")
+      (equal only "fp8")
+      (equal only "swish-ln")
+      (equal only "jagged-bmm-attn")
+      (equal only "sm90a")))
+
+;; CLI entrypoint emitting Pure-Alien PTX overlay headers into --out-dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((parsed (parse-args (cdr (sys-argv)) nil nil)))
+    (if (or (null parsed) (not (valid-only-p (cdr parsed))))
+      (progn
+        (print-err "usage: emit_ml_ptx.aln --out-dir DIR [--only all|sym|fp8|swish-ln|jagged-bmm-attn|sm90a]")
+        1)
+      (let* ((raw-dir (car parsed))
+             (only (cdr parsed))
+             (dir (validate-out-dir raw-dir)))
+        (cond
+          ((null dir)
+           (progn
+             (print-err (cat "emit_ml_ptx: refusing unsafe or symlinked output directory: " raw-dir))
+             1))
+          ((not (ensure-safe-dir dir)) 1)
+          (t
+           (let ((ok (and (emit-one dir only "sym" "rt_cuda_gemm_sym_ptx.h"
+                                    (lambda () -> str (format-sym-header)))
+                          (emit-one dir only "fp8" "rt_cublaslt_fp8_ptx.h"
+                                    (lambda () -> str (format-fp8-header)))
+                          (emit-one dir only "swish-ln" "rt_cuda_swish_ln_ptx.h"
+                                    (lambda () -> str (swish/emit-swish-ln-ptx-header)))
+                          (emit-one dir only "jagged-bmm-attn" "rt_cuda_jagged_bmm_attn_ptx.h"
+                                    (lambda () -> str (jag/emit-jag-bmm-attn-ptx-header)))
+                          (emit-one dir only "sm90a" "rt_cuda_sm90a_wgmma_ptx.h"
+                                    (lambda () -> str (sm90a/emit-sm90a-wgmma-ptx-header))))))
+             (if ok 0 1))))))))
