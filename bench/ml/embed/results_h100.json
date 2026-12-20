@@ -1,0 +1,331 @@
+{
+  "benchmark": "alien-embed-h100",
+  "benchmark_scope": "synthetic_block_stack_matched_seq_dist",
+  "provenance": {
+    "code_commit": "c8cbf098c0bd",
+    "dirty_tree": false,
+    "source_tree_sha256": "4ec540b99c2e2af8e5aa148ee05904987539faf15ad5a59441ccd137aaa9966b",
+    "script_sha256": "f60848977a998310ee59338e7880d8d88636d1eb242a898acc4413aace2f0b11",
+    "lib1_sha256": "57420a5401d00a014973938cfb3bf1076c6a38fa066d8942bb962c826552c872",
+    "lib2_sha256": "f824ef4b2475c3a6823e1295edde2833745587f8094c68b07f5847abfeddc84d",
+    "sanity_bin_sha256": "95a8c3e61631675ec497f1808b5844c1994802d050d9f52dd83710341286e345",
+    "build_flags": "-O3 -std=c++17 -arch=sm_90a -lineinfo",
+    "nvcc_version": "release 12.8, V12.8.93",
+    "gpu": "NVIDIA H100",
+    "compute_capability": "9.0",
+    "python_version": "3.14.10",
+    "torch_version": "2.17.0a0",
+    "torch_cuda_version": "13.3.0",
+    "triton_version": "3.10.0",
+    "version_note": "stripped internal build suffix after '+' for Pure-OSS hygiene",
+    "selected_suites": [
+      "1",
+      "2",
+      "3"
+    ],
+    "torch_compile_enabled": true,
+    "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
+    "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/*) encoded as path\\0bytes\\0",
+    "classification_statistic": "median_ms",
+    "tie_band": [
+      0.98,
+      1.02
+    ],
+    "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)"
+  },
+  "precision": "bfloat16",
+  "baselines_note": "Synthetic shared-weight RMSNorm/SwiGLU block-stack matching layer count, dimensions (Vision-SigLIP2 uses synthetic Dh=64 proxy vs model Dh=72), and ragged length distribution. Causal right-padded baselines pass is_causal=True with attn_mask=None to unlock native FA2/cuDNN SDPA. vLLM is not installed in this H100 environment; comparisons are live interleaved A-B-B-A vs PyTorch HF-padded CG, tuned-bucket exact-repacked length-sorted CG, and torch.compile sorted CG.",
+  "summary_vs_padded_cg": {
+    "win": 4,
+    "tie": 0,
+    "loss": 2
+  },
+  "summary_vs_sorted_cg": {
+    "win": 3,
+    "tie": 0,
+    "loss": 3
+  },
+  "summary_vs_sorted_compile_cg": {
+    "win": 1,
+    "tie": 0,
+    "loss": 5
+  },
+  "offline_workloads": [
+    {
+      "workload": "Text-200",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 102400,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 249.987,
+        "qps": 2048.1,
+        "tok_per_sec": 409621.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 250.047,
+      "pytorch_hf_padded_cg": {
+        "ms": 257.854,
+        "qps": 1985.6,
+        "tok_per_sec": 397124.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 258.125,
+        "qps": 1983.5,
+        "tok_per_sec": 396707.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 223.684,
+        "alien_paired_ms": 250.903,
+        "speedup_x": 0.892,
+        "classification": "loss"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.031,
+      "speedup_vs_pytorch_sorted_cg": 1.032,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999947,
+        "rel_l2": 0.010299,
+        "max_abs": 0.003906
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999947,
+        "rel_l2": 0.010299,
+        "max_abs": 0.003906
+      },
+      "status": "Active WIP (optimization in progress)"
+    },
+    {
+      "workload": "Text-Mixed",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 512,
+      "tokens_per_pass": 134836,
+      "sorted_chunk_bs": 32,
+      "alien_embed": {
+        "ms": 337.842,
+        "qps": 1515.5,
+        "tok_per_sec": 399110.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 338.667,
+      "pytorch_hf_padded_cg": {
+        "ms": 651.305,
+        "qps": 786.1,
+        "tok_per_sec": 207024.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 364.982,
+        "qps": 1402.8,
+        "tok_per_sec": 369432.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 316.053,
+        "alien_paired_ms": 338.579,
+        "speedup_x": 0.933,
+        "classification": "loss"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.928,
+      "speedup_vs_pytorch_sorted_cg": 1.078,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999946,
+        "rel_l2": 0.010374,
+        "max_abs": 0.004395
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999946,
+        "rel_l2": 0.010374,
+        "max_abs": 0.004395
+      },
+      "status": "Active WIP (optimization in progress)"
+    },
+    {
+      "workload": "Text-450",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 256,
+      "tokens_per_pass": 115200,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 314.828,
+        "qps": 813.1,
+        "tok_per_sec": 365915.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 315.647,
+      "pytorch_hf_padded_cg": {
+        "ms": 304.997,
+        "qps": 839.4,
+        "tok_per_sec": 377708.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 305.573,
+        "qps": 837.8,
+        "tok_per_sec": 376997.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 262.702,
+        "alien_paired_ms": 316.088,
+        "speedup_x": 0.831,
+        "classification": "loss"
+      },
+      "speedup_vs_pytorch_padded_cg": 0.969,
+      "speedup_vs_pytorch_sorted_cg": 0.968,
+      "classification_vs_padded": "loss",
+      "classification_vs_sorted": "loss",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999945,
+        "rel_l2": 0.010472,
+        "max_abs": 0.003906
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999945,
+        "rel_l2": 0.010472,
+        "max_abs": 0.003906
+      },
+      "status": "Active WIP (optimization in progress)"
+    },
+    {
+      "workload": "Long-Stress",
+      "model_architecture_template": "Qwen/Qwen3-Embedding-0.6B",
+      "docs_per_pass": 128,
+      "tokens_per_pass": 140351,
+      "sorted_chunk_bs": 32,
+      "alien_embed": {
+        "ms": 503.083,
+        "qps": 254.4,
+        "tok_per_sec": 278982.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 500.46,
+      "pytorch_hf_padded_cg": {
+        "ms": 754.739,
+        "qps": 169.6,
+        "tok_per_sec": 185960.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 481.016,
+        "qps": 266.1,
+        "tok_per_sec": 291781.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 426.72,
+        "alien_paired_ms": 500.939,
+        "speedup_x": 0.852,
+        "classification": "loss"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.5,
+      "speedup_vs_pytorch_sorted_cg": 0.961,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "loss",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999942,
+        "rel_l2": 0.010802,
+        "max_abs": 0.003418
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999942,
+        "rel_l2": 0.010802,
+        "max_abs": 0.003418
+      },
+      "status": "Active WIP (optimization in progress)"
+    },
+    {
+      "workload": "Vision-SigLIP2",
+      "model_architecture_template": "google/siglip2-so400m-synthetic-proxy-dh64",
+      "docs_per_pass": 64,
+      "tokens_per_pass": 46656,
+      "sorted_chunk_bs": 64,
+      "alien_embed": {
+        "ms": 152.404,
+        "qps": 419.9,
+        "tok_per_sec": 306135.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 152.188,
+      "pytorch_hf_padded_cg": {
+        "ms": 138.612,
+        "qps": 461.7,
+        "tok_per_sec": 336595.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 138.701,
+        "qps": 461.4,
+        "tok_per_sec": 336379.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 118.023,
+        "alien_paired_ms": 152.494,
+        "speedup_x": 0.774,
+        "classification": "loss"
+      },
+      "speedup_vs_pytorch_padded_cg": 0.91,
+      "speedup_vs_pytorch_sorted_cg": 0.911,
+      "classification_vs_padded": "loss",
+      "classification_vs_sorted": "loss",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999993,
+        "rel_l2": 0.003795,
+        "max_abs": 0.000977
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999993,
+        "rel_l2": 0.003795,
+        "max_abs": 0.000977
+      },
+      "proxy_note": "Synthetic Dh=64 proxy (true SigLIP2-SO400M uses Dh=72).",
+      "status": "Active WIP (optimization in progress)"
+    },
+    {
+      "workload": "Multimodal-Qwen3-VL-8B",
+      "model_architecture_template": "Qwen/Qwen3-VL-8B-Instruct",
+      "docs_per_pass": 64,
+      "tokens_per_pass": 45028,
+      "sorted_chunk_bs": 16,
+      "alien_embed": {
+        "ms": 1100.167,
+        "qps": 58.2,
+        "tok_per_sec": 40928.0,
+        "kv_cache_bytes": 0
+      },
+      "alien_paired_sorted_ms": 1100.806,
+      "pytorch_hf_padded_cg": {
+        "ms": 1601.869,
+        "qps": 40.0,
+        "tok_per_sec": 28110.0
+      },
+      "pytorch_sorted_cg": {
+        "ms": 1216.64,
+        "qps": 52.6,
+        "tok_per_sec": 37010.0
+      },
+      "pytorch_sorted_compile_cg": {
+        "ms": 1135.958,
+        "alien_paired_ms": 1101.377,
+        "speedup_x": 1.031,
+        "classification": "win"
+      },
+      "speedup_vs_pytorch_padded_cg": 1.456,
+      "speedup_vs_pytorch_sorted_cg": 1.105,
+      "classification_vs_padded": "win",
+      "classification_vs_sorted": "win",
+      "inner_replays_per_evict": 1,
+      "parity_vs_padded": {
+        "cos": 0.999945,
+        "rel_l2": 0.010456,
+        "max_abs": 0.001953
+      },
+      "parity_vs_sorted": {
+        "cos": 0.999945,
+        "rel_l2": 0.010456,
+        "max_abs": 0.001953
+      }
+    }
+  ]
+}

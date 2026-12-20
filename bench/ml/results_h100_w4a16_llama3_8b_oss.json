@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "suite": "h100_w4a16_llama3_8b_oss",
+  "benchmark_scope": "synthetic_fixed_kv_forward_pass",
+  "provenance": {
+    "code_commit": "c8cbf098c0bd",
+    "dirty_tree": false,
+    "source_tree_sha256": "4ec540b99c2e2af8e5aa148ee05904987539faf15ad5a59441ccd137aaa9966b",
+    "script_sha256": "f60848977a998310ee59338e7880d8d88636d1eb242a898acc4413aace2f0b11",
+    "lib1_sha256": "57420a5401d00a014973938cfb3bf1076c6a38fa066d8942bb962c826552c872",
+    "lib2_sha256": "f824ef4b2475c3a6823e1295edde2833745587f8094c68b07f5847abfeddc84d",
+    "sanity_bin_sha256": "95a8c3e61631675ec497f1808b5844c1994802d050d9f52dd83710341286e345",
+    "build_flags": "-O3 -std=c++17 -arch=sm_90a -lineinfo",
+    "nvcc_version": "release 12.8, V12.8.93",
+    "gpu": "NVIDIA H100",
+    "compute_capability": "9.0",
+    "python_version": "3.14.10",
+    "torch_version": "2.17.0a0",
+    "torch_cuda_version": "13.3.0",
+    "triton_version": "3.10.0",
+    "version_note": "stripped internal build suffix after '+' for Pure-OSS hygiene",
+    "selected_suites": [
+      "1",
+      "2",
+      "3"
+    ],
+    "torch_compile_enabled": true,
+    "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
+    "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/*) encoded as path\\0bytes\\0",
+    "classification_statistic": "median_ms",
+    "tie_band": [
+      0.98,
+      1.02
+    ],
+    "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)"
+  },
+  "model": {
+    "name": "llama3_8b",
+    "layers": 32,
+    "d_model": 4096,
+    "n_heads": 32,
+    "n_kv_heads": 8,
+    "head_dim": 128,
+    "ffn_dim": 14336
+  },
+  "quantization": {
+    "format": "W4A16",
+    "weight_bits": 4,
+    "activation_dtype": "bf16",
+    "group_size": 128
+  },
+  "baselines_note": "32 distinct-weight Llama-3 8B W4A16 layers timed as a fixed-KV forward pass (excluding KV append and LM-head sampling). Decode compares against both eager torch._weight_int4pack_mm CG and torch.compile(int4pack_layer) CG; prefill compares against both torch._weight_int4pack_mm CG and compiled pure-PyTorch streaming dequant+BF16 cuBLAS CG.",
+  "summary_vs_pytorch_int4pack_cg": {
+    "win": 5,
+    "tie": 1,
+    "loss": 1
+  },
+  "summary_vs_pytorch_strongest_cg": {
+    "win": 2,
+    "tie": 0,
+    "loss": 5
+  },
+  "comparisons": {
+    "decode_b1": {
+      "phase": "decode",
+      "batch": 1,
+      "seq_len": 64,
+      "alien_ml": {
+        "median_ms": 3.5849,
+        "tokens_per_second": 278.9
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 3.653,
+        "tokens_per_second": 273.7
+      },
+      "speedup_x": 1.019,
+      "classification": "tie",
+      "inner_replays_per_evict": 2,
+      "parity": {
+        "cos": 0.999543,
+        "rel_l2": 0.030241,
+        "max_abs": 0.046875
+      },
+      "pytorch_int4pack_compile_cg": {
+        "median_ms": 2.5949,
+        "alien_paired_ms": 3.5618,
+        "speedup_x": 0.729,
+        "classification": "loss"
+      },
+      "strongest_baseline": "pytorch_int4pack_compile_cg",
+      "speedup_vs_strongest": 0.729,
+      "classification_vs_strongest": "loss",
+      "status": "Active WIP (optimization in progress)"
+    },
+    "decode_b4": {
+      "phase": "decode",
+      "batch": 4,
+      "seq_len": 64,
+      "alien_ml": {
+        "median_ms": 5.1927,
+        "tokens_per_second": 770.3
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 4.642,
+        "tokens_per_second": 861.7
+      },
+      "speedup_x": 0.894,
+      "classification": "loss",
+      "inner_replays_per_evict": 2,
+      "parity": {
+        "cos": 0.9996,
+        "rel_l2": 0.028292,
+        "max_abs": 0.050781
+      },
+      "pytorch_int4pack_compile_cg": {
+        "median_ms": 3.4474,
+        "alien_paired_ms": 5.1711,
+        "speedup_x": 0.667,
+        "classification": "loss"
+      },
+      "strongest_baseline": "pytorch_int4pack_compile_cg",
+      "speedup_vs_strongest": 0.667,
+      "classification_vs_strongest": "loss",
+      "status": "Active WIP (optimization in progress)"
+    },
+    "decode_b8": {
+      "phase": "decode",
+      "batch": 8,
+      "seq_len": 64,
+      "alien_ml": {
+        "median_ms": 5.8083,
+        "tokens_per_second": 1377.3
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 6.575,
+        "tokens_per_second": 1216.7
+      },
+      "speedup_x": 1.132,
+      "classification": "win",
+      "inner_replays_per_evict": 2,
+      "parity": {
+        "cos": 0.999599,
+        "rel_l2": 0.028318,
+        "max_abs": 0.054688
+      },
+      "pytorch_int4pack_compile_cg": {
+        "median_ms": 5.3356,
+        "alien_paired_ms": 5.7877,
+        "speedup_x": 0.922,
+        "classification": "loss"
+      },
+      "strongest_baseline": "pytorch_int4pack_compile_cg",
+      "speedup_vs_strongest": 0.922,
+      "classification_vs_strongest": "loss",
+      "status": "Active WIP (optimization in progress)"
+    },
+    "decode_b16": {
+      "phase": "decode",
+      "batch": 16,
+      "seq_len": 64,
+      "alien_ml": {
+        "median_ms": 7.1434,
+        "tokens_per_second": 2239.8
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 9.9527,
+        "tokens_per_second": 1607.6
+      },
+      "speedup_x": 1.393,
+      "classification": "win",
+      "inner_replays_per_evict": 2,
+      "parity": {
+        "cos": 0.99959,
+        "rel_l2": 0.028641,
+        "max_abs": 0.0625
+      },
+      "pytorch_int4pack_compile_cg": {
+        "median_ms": 8.7065,
+        "alien_paired_ms": 7.138,
+        "speedup_x": 1.22,
+        "classification": "win"
+      },
+      "strongest_baseline": "pytorch_int4pack_compile_cg",
+      "speedup_vs_strongest": 1.22,
+      "classification_vs_strongest": "win"
+    },
+    "decode_b32": {
+      "phase": "decode",
+      "batch": 32,
+      "seq_len": 64,
+      "alien_ml": {
+        "median_ms": 10.5291,
+        "tokens_per_second": 3039.2
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 17.6294,
+        "tokens_per_second": 1815.1
+      },
+      "speedup_x": 1.674,
+      "classification": "win",
+      "inner_replays_per_evict": 2,
+      "parity": {
+        "cos": 0.999589,
+        "rel_l2": 0.028664,
+        "max_abs": 0.0625
+      },
+      "pytorch_int4pack_compile_cg": {
+        "median_ms": 16.4938,
+        "alien_paired_ms": 10.6035,
+        "speedup_x": 1.555,
+        "classification": "win"
+      },
+      "strongest_baseline": "pytorch_int4pack_compile_cg",
+      "speedup_vs_strongest": 1.555,
+      "classification_vs_strongest": "win"
+    },
+    "prefill_s128": {
+      "phase": "prefill",
+      "batch": 1,
+      "seq_len": 128,
+      "alien_ml": {
+        "median_ms": 16.9029,
+        "tokens_per_second": 7572.7
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 62.1335,
+        "tokens_per_second": 2060.1
+      },
+      "speedup_x": 3.676,
+      "classification": "win",
+      "inner_replays_per_evict": 1,
+      "parity": {
+        "cos": 0.99992,
+        "rel_l2": 0.012678,
+        "max_abs": 0.15625
+      },
+      "pytorch_pure_dequant_mm_cg": {
+        "dequant_backend": "torch.compile(pure_pytorch_w4_dequant) + torch.mm",
+        "median_ms": 16.3117,
+        "alien_paired_ms": 16.9052,
+        "speedup_x": 0.965,
+        "classification": "loss"
+      },
+      "strongest_baseline": "pytorch_pure_dequant_mm_cg",
+      "speedup_vs_strongest": 0.965,
+      "classification_vs_strongest": "loss",
+      "status": "Active WIP (optimization in progress)"
+    },
+    "prefill_s512": {
+      "phase": "prefill",
+      "batch": 1,
+      "seq_len": 512,
+      "alien_ml": {
+        "median_ms": 22.215,
+        "tokens_per_second": 23047.5
+      },
+      "pytorch_int4pack_cg": {
+        "median_ms": 243.7123,
+        "tokens_per_second": 2100.8
+      },
+      "speedup_x": 10.971,
+      "classification": "win",
+      "inner_replays_per_evict": 1,
+      "parity": {
+        "cos": 0.999928,
+        "rel_l2": 0.012034,
+        "max_abs": 0.15625
+      },
+      "pytorch_pure_dequant_mm_cg": {
+        "dequant_backend": "torch.compile(pure_pytorch_w4_dequant) + torch.mm",
+        "median_ms": 20.2702,
+        "alien_paired_ms": 22.5953,
+        "speedup_x": 0.897,
+        "classification": "loss"
+      },
+      "strongest_baseline": "pytorch_pure_dequant_mm_cg",
+      "speedup_vs_strongest": 0.897,
+      "classification_vs_strongest": "loss",
+      "status": "Active WIP (optimization in progress)"
+    }
+  }
+}

@@ -67,13 +67,25 @@ HEADERS := h100_tma_common.cuh h100_flash_decode_reduce.cuh h100_flash_decode.cu
            h100_fused_swiglu.cuh h100_kv_quant_write.cuh h100_kv_quant_decode.cuh \
            alien_h100_batch1.h
 
-all: libalien_h100_batch1.so
+HEADERS_B2 := h100_tma_common.cuh h100_flash_decode_reduce.cuh \
+              h100_moe_gate_dispatch.cuh h100_moe_permute.cuh \
+              h100_embed_varlen.cuh h100_embed_pool_rope.cuh \
+              h100_w4a16_gemv.cuh h100_w8a16_rmsnorm.cuh \
+              alien_h100_batch2.h
+
+all: libalien_h100_batch1.so libalien_h100_batch2.so
 
 libalien_h100_batch1.so: h100_batch1_api.cu $(HEADERS)
 	$(NVCC) $(NVCC_FLAGS) --shared -o $@ h100_batch1_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
 
 h100_batch1_sanity: h100_batch1_api.cu $(HEADERS)
 	$(NVCC) $(NVCC_FLAGS) -DALIEN_H100_SANITY_MAIN -o $@ h100_batch1_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
+
+libalien_h100_batch2.so: h100_batch2_api.cu $(HEADERS_B2)
+	$(NVCC) $(NVCC_FLAGS) --shared -o $@ h100_batch2_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
+
+h100_batch2_sanity: h100_batch2_api.cu $(HEADERS_B2)
+	$(NVCC) $(NVCC_FLAGS) -DALIEN_H100_BATCH2_SANITY_MAIN -o $@ h100_batch2_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
 
 $(HOST_BUILD_DIR):
 	mkdir -p $(HOST_BUILD_DIR)
@@ -104,7 +116,7 @@ check-lines:
 	done
 
 clean:
-	rm -f libalien_h100_batch1.so h100_batch1_sanity
+	rm -f libalien_h100_batch1.so h100_batch1_sanity libalien_h100_batch2.so h100_batch2_sanity
 	rm -rf $(HOST_BUILD_DIR)
 
 PTXAS ?= ptxas
