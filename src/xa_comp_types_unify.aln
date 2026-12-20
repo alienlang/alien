@@ -437,8 +437,9 @@
                  (xa-avl-put " ?eclaims" ptbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
            (p0 (not (null (xa-sb-get-val nm ptbl))))
            (n0 (not (null (xa-sb-get-val nm ntbl))))
-           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0)))
-           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)))
+           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0) (xa-gtrec-fields-bad-p (cdr d) 1 s0)))
+           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)
+                   (xa-gtrec-fields-bad-p (cdr d) 2 s0)))
            (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)))))
       (xa-gtyp-claim-pass (cdr decls)
         (if (and p1 (not p0)) (xa-avl-put nm t ptbl) ptbl)
@@ -457,7 +458,8 @@
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
            (hot (and (not (null hit)) (not (null (cdr hit)))
-                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0)))))
+                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst)
+                       (or (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0) (xa-gtrec-cast-bad-p (cdr hit) subst))))))
       (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc) neg))))
 
 ;; Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the

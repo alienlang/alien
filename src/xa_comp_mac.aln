@@ -1930,7 +1930,7 @@
 
 ;; Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
 (def- xa-typ-builtin-ret-str (hname argc)
-  (let ((c (xa-kv-code hname " string-append:* cat:* string-downcase:1 number-to-string:1 sha256:1 symbol-to-string:1 slice-to-string:1 f64->str:1 bytes-concat:1 str:1 mmap-file:1 strbuf-to-str:1 hmac-sha256:2 string-ref:2 ffi-read-str:2 substring:3 sub:3 bytes-from-tvec:3 ext-bytes-to-str:3 ")))
+  (let ((c (xa-kv-code hname " string-append:* cat:* string-downcase:1 number-to-string:1 sha256:1 symbol-to-string:1 slice-to-string:1 f64->str:1 bytes-concat:1 str:1 mmap-file:1 strbuf-to-str:1 hmac-sha256:2 string-ref:2 ffi-read-str:2 substring:3 sub:3 bytes-from-tvec:3 ext-bytes-to-str:3 otel-ctx-get:0 otel-ctx-tracestate:0 otel-ctx-baggage:0 ")))
     (if (or (fx= c 42) (xa-typ-arity-ok-p c argc)) "str" 0)))
 
 ;; Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.

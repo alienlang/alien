@@ -2228,6 +2228,211 @@
                (cat "rc=" (str (at mdl 0)) " insns=" (str (at mdl 1)) " bytes=" (str (at mdl 2))))))
     (+ f1 f2 f3 f4)))
 
+;; Verify gradual-cast record soundness across contravariant callback parameters and positive/negative controls.
+(def- check-rec-cast-polarity-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p1 (jpath work "rec_cast_cb_list.aln"))
+         (_ (write-file p1
+              (cat "(def run ((g (fn ((fn ((list (record (:x i64)))) i64)) i64))) -> i64\n"
+                   "  (funcall g (lambda ((rs (list (record (:x i64))))) -> i64 (fx+ (get (car rs) ':x) 1))))\n"
+                   "(def evil (cb) (funcall cb (list (map ':x \"bad\"))))\n(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any evil)))\n")))
+         (r1 (exec-tmo "10" (list alien "--check-only" "--file" p1)))
+         (f1 (report (and (not (fx= (at r1 0) 0)) (has-sub (cat (at r1 1) (at r1 2)) "Type error"))
+               "rec-cast-reject cb-list-rec"
+               (cat "rc=" (str (at r1 0)) " out=" (s/trunc (cat (at r1 1) (at r1 2)) 200 "..."))))
+         (p2 (jpath work "rec_cast_cb_rec.aln"))
+         (_ (write-file p2
+              (cat "(def run ((g (fn ((fn ((record (:rs (list (record (:x i64)))))) i64)) i64))) -> i64\n"
+                   "  (funcall g (lambda ((r (record (:rs (list (record (:x i64))))))) -> i64 (fx+ (get (car (get r ':rs)) ':x) 1))))\n"
+                   "(def evil (cb) (funcall cb (map ':rs (list (map ':x \"bad\")))))\n(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any evil)))\n")))
+         (r2 (exec-tmo "10" (list alien "--check-only" "--file" p2)))
+         (f2 (report (and (not (fx= (at r2 0) 0)) (has-sub (cat (at r2 1) (at r2 2)) "Type error"))
+               "rec-cast-reject cb-nested-rec"
+               (cat "rc=" (str (at r2 0)) " out=" (s/trunc (cat (at r2 1) (at r2 2)) 200 "..."))))
+         (p3 (jpath work "rec_cast_contra_sink.aln"))
+         (_ (write-file p3
+              (cat "(struct (Sink A) (put (fn (A) i64)))\n"
+                   "(def run ((s (Sink (fn ((list (record (:x i64)))) i64)))) -> i64\n"
+                   "  (funcall (Sink-put s) (lambda ((rs (list (record (:x i64))))) -> i64 (get (car rs) ':x))))\n"
+                   "(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any 0)))\n")))
+         (r3 (exec-tmo "10" (list alien "--check-only" "--file" p3)))
+         (f3 (report (and (not (fx= (at r3 0) 0)) (has-sub (cat (at r3 1) (at r3 2)) "Type error"))
+               "rec-cast-reject contra-sink-cb-rec"
+               (cat "rc=" (str (at r3 0)) " out=" (s/trunc (cat (at r3 1) (at r3 2)) 200 "..."))))
+         (p4 (jpath work "rec_cast_neg_ok.aln"))
+         (_ (write-file p4
+              (cat "(def take-fn ((f (fn ((record (:x i64))) i64))) -> i64 (funcall f (map ':x 41)))\n"
+                   "(def take-rec ((r (record (:x i64)))) -> i64 (fx+ (get r ':x) 1))\n"
+                   "(def id-any (x) x)\n(def h (r) (fx+ (get r ':x) 1))\n"
+                   "(def main () -> i64 (fx+ (take-fn (id-any h)) (take-rec (id-any (map ':x 1)))))\n")))
+         (r4 (exec-tmo "10" (list alien "--check-only" "--file" p4)))
+         (f4 (report (fx= (at r4 0) 0)
+               "rec-cast-ok negative-param-and-top-guarded"
+               (cat "rc=" (str (at r4 0)) " out=" (s/trunc (cat (at r4 1) (at r4 2)) 200 "...")))))
+    (+ f1 f2 f3 f4)))
+
+;; Run one `--check-only` gradual-cast record soundness case (want-rej = t expects Type error, nil expects rc=0).
+(def- chk-rec-cast-one ((alien str) (work str) (tag str) (src str) (want-rej bool)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work (cat tag ".aln")))
+         (_ (write-file p src))
+         (r (exec-tmo "15" (list alien "--check-only" "--file" p)))
+         (out (cat (at r 1) (at r 2)))
+         (ok (if want-rej (and (not (fx= (at r 0) 0)) (has-sub out "Type error")) (fx= (at r 0) 0))))
+    (report ok tag (cat "rc=" (str (at r 0)) " out=" (s/trunc out 200 "...")))))
+
+;; Build `n` repeated `" i64"` tokens for oversized tuple / wide-generic record cast fixtures.
+(def- rep-i64-str ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-i64-str (fx- n 1) (cat acc " i64"))))
+
+;; Build `(:f0 i64) ... (:f{n-1} i64)` fields for a valid `n`-field closed record cast fixture.
+(def- mk-rec-fields-str ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (mk-rec-fields-str (fx+ i 1) n (cat acc " (:f" (str i) " i64)"))))
+
+;; Build `A0 ... A{n-1}` type-parameter list for wide generic variance scan checks.
+(def- mk-tparams-str ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (mk-tparams-str (fx+ i 1) n (cat acc " A" (str i)))))
+
+;; Wrap `inner` in `d` layers of `(Ref ...)` for nested invariant generic linear-visit checks.
+(def- mk-ref-ty ((d i64) (inner str)) -> str
+  (if (fx<= d 0) inner (mk-ref-ty (fx- d 1) (cat "(Ref " inner ")"))))
+
+;; Wrap expression `expr` in `d` calls to `(mk-ref ...)` for nested invariant generic runtime checks.
+(def- mk-ref-val ((d i64) (expr str)) -> str
+  (if (fx<= d 0) expr (mk-ref-val (fx- d 1) (cat "(mk-ref " expr ")"))))
+
+;; Unwrap expression `expr` through `d` calls to `(funcall (Ref-get ...) )`.
+(def- mk-ref-unw ((d i64) (expr str)) -> str
+  (if (fx<= d 0) expr (mk-ref-unw (fx- d 1) (cat "(funcall (Ref-get " expr "))"))))
+
+;; Verify gradual-cast record polarity across nominal struct/data wrappers, literal slots, negative widening,
+;; invariant/mixed-variance generics, union/het/vn/nullable/or/values/pid terms.
+(def- check-rec-cast-nom-and-forms-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((id "(def id-any (x) x)\n")
+         (cb "(lambda ((rs (list (record (:x i64))))) -> i64 (fx+ (get (car rs) ':x) 1))")
+         (cr "(lambda ((r (record (:x i64)))) -> i64 (fx+ (get r ':x) 1))")
+         (f1 (chk-rec-cast-one alien work "rc_nom_struct_wrap"
+               (cat "(struct Wrap (f (fn ((list (record (:x i64)))) i64)))\n"
+                    "(def run ((g (fn (Wrap) i64))) -> i64 (funcall g (make-Wrap " cb ")))\n"
+                    "(def evil (w) (funcall (vec-ref w 1) (list (map ':x \"bad\"))))\n"
+                    id "(def main () -> i64 (run (id-any evil)))\n") t))
+         (f2 (chk-rec-cast-one alien work "rc_nom_data_wrap"
+               (cat "(data WrapA (WVal (f (fn ((list (record (:x i64)))) i64))))\n"
+                    "(def run ((g (fn (WrapA) i64))) -> i64 (funcall g (WVal " cb ")))\n"
+                    "(def evil (w) (funcall (vec-ref w 1) (list (map ':x \"bad\"))))\n"
+                    id "(def main () -> i64 (run (id-any evil)))\n") t))
+         (f3 (chk-rec-cast-one alien work "rc_nom_gwrap"
+               (cat "(struct (GWrap A) (v A) (f (fn ((list (record (:x i64)))) i64)))\n"
+                    "(def run ((g (fn ((GWrap i64)) i64))) -> i64 (funcall g (make-GWrap 1 " cb ")))\n"
+                    "(def evil (w) (funcall (vec-ref w 2) (list (map ':x \"bad\"))))\n"
+                    id "(def main () -> i64 (run (id-any evil)))\n") t))
+         (f4 (chk-rec-cast-one alien work "rc_nom_holdr_rej"
+               (cat "(struct HoldR (r (record (:x i64))))\n"
+                    "(def use-h ((h HoldR)) -> i64 (fx+ (get (HoldR-r h) ':x) 1))\n"
+                    id "(def main () -> i64 (use-h (id-any (vec '__struct_holdr (map ':x \"bad\")))))\n") t))
+         (f5 (chk-rec-cast-one alien work "rc_nom_holdr_widen_ok"
+               (cat "(struct HoldR (r (record (:x i64))))\n"
+                    id "(def main () (id-any (make-HoldR (map ':x 1))))\n") nil))
+         (f6 (chk-rec-cast-one alien work "rc_neg_widen_any"
+               (cat "(def call-bad (cb) (funcall cb (list (map ':x \"bad\"))))\n"
+                    "(def main () -> i64 (call-bad " cb "))\n") t))
+         (f7 (chk-rec-cast-one alien work "rc_neg_widen_fn"
+               (cat "(def call-fn ((cb fn)) (funcall cb (list (map ':x \"bad\"))))\n"
+                    "(def main () (call-fn " cb "))\n") t))
+         (f8 (chk-rec-cast-one alien work "rc_lit_vec_slot3"
+               (cat "(def call-v (v) (funcall (at v 0) (list (map ':x \"bad\"))))\n"
+                    id "(def main () (call-v (vec " cb " (id-any 0))))\n") t))
+         (f8b (chk-rec-cast-one alien work "rc_lit_vec_pos_slot3"
+                (cat "(def (forge A) ((x A) (y any)) -> A y)\n"
+                     id "(def main () (forge (vec (map ':x 1) (id-any 0)) (id-any 0)))\n") t))
+         (f9 (chk-rec-cast-one alien work "rc_u_left"
+               (cat "(def (forge A) ((x A) (y any)) -> A y)\n"
+                    id "(def main () (let ((u (map-fold (lambda (acc k v) \"s\")\n"
+                    "  (lambda ((g (fn ((list (record (:x i64)))) i64))) -> i64 (funcall g (list (map ':x 1)))) (map ':a 1))))\n"
+                    "  (forge u (id-any 0))))\n") t))
+         (f10 (chk-rec-cast-one alien work "rc_u_right"
+                (cat "(def (forge A) ((x A) (y any)) -> A y)\n"
+                     id "(def main () (let ((u (map-fold (lambda (acc k v)\n"
+                     "  (lambda ((g (fn ((list (record (:x i64)))) i64))) -> i64 (funcall g (list (map ':x 1))))) \"s\" (map ':a 1))))\n"
+                     "  (forge u (id-any 0))))\n") t))
+         (f11 (chk-rec-cast-one alien work "rc_invbox_cb"
+                (cat "(struct (InvBox A) (get (fn () A)) (put (fn (A) i64)))\n"
+                     "(def run ((b (InvBox (fn ((list (record (:x i64)))) i64)))) -> i64 (funcall (InvBox-put b) " cb "))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f12 (chk-rec-cast-one alien work "rc_invbox_rec"
+                (cat "(struct (InvBox A) (get (fn () A)) (put (fn (A) i64)))\n"
+                     "(def run ((b (InvBox (record (:x i64))))) -> i64 (get (funcall (InvBox-get b)) ':x))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f13 (chk-rec-cast-one alien work "rc_het_vec"
+                (cat "(def (forge A) ((x A) (y any)) -> A y)\n"
+                     id "(def main () (forge (vec (map ':x 1) \"s\") (id-any 0)))\n") t))
+         (f14 (chk-rec-cast-one alien work "rc_vn_cb"
+                (cat "(def run ((g (fn ((fn ((vec (record (:x i64)) 3)) i64)) i64))) -> i64\n"
+                     "  (funcall g (lambda ((v (vec (record (:x i64)) 3))) -> i64 (get (at v 0) ':x))))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f15 (chk-rec-cast-one alien work "rc_or_cb_rej"
+                (cat "(def run ((g (fn ((fn ((or i64 (list (record (:x i64))))) i64)) i64))) -> i64\n"
+                     "  (funcall g (lambda ((x (or i64 (list (record (:x i64)))))) -> i64 1)))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f16 (chk-rec-cast-one alien work "rc_or_neg_ok"
+                (cat "(def take-or ((f (fn ((or i64 (list (record (:x i64))))) i64))) -> i64 (funcall f 1))\n"
+                     "(def h (x) 1)\n" id "(def main () -> i64 (take-or (id-any h)))\n") nil))
+         (f17 (chk-rec-cast-one alien work "rc_values_ret_rej"
+                (cat "(def run ((f (fn () (values i64 (record (:x i64)))))) -> i64\n"
+                     "  (mv-let (a b) (funcall f) (fx+ a (get b ':x))))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f18 (chk-rec-cast-one alien work "rc_opt_cb_rej"
+                (cat "(def run ((g (fn ((fn ((? (vec (record (:x i64))))) i64)) i64))) -> i64\n"
+                     "  (funcall g (lambda ((v (? (vec (record (:x i64)))))) -> i64 (if (null v) 0 (get (at v 0) ':x)))))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f19 (chk-rec-cast-one alien work "rc_pid_cb_ok"
+                (cat "(def run ((g (fn ((fn ((pid (record (:x i64)))) i64)) i64))) -> i64\n"
+                     "  (funcall g (lambda ((p (pid (record (:x i64))))) -> i64 1)))\n"
+                     "(def h (cb) 1)\n" id "(def main () -> i64 (run (id-any h)))\n") nil))
+         (f20 (chk-rec-cast-one alien work "rc_pr_var_idx_rej"
+                (cat "(struct (Pr A B) (put (fn (A) i64)) (get (fn () B)))\n"
+                     "(def run ((p (Pr i64 (record (:x i64))))) -> i64 (get (funcall (Pr-get p)) ':x))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") t))
+         (f21 (chk-rec-cast-one alien work "rc_pr_var_idx_ok"
+                (cat "(struct (Pr A B) (put (fn (A) i64)) (get (fn () B)))\n"
+                     "(def run ((p (Pr (record (:x i64)) i64))) -> i64 (funcall (Pr-put p) (map ':x 1)))\n"
+                     id "(def main () -> i64 (run (id-any 0)))\n") nil))
+         (f22 (chk-rec-cast-one alien work "rc_direct_rec_param_widen_ok"
+                (cat "(def call-it (f v) (funcall f v))\n"
+                     "(def main () (call-it " cr " (map ':x 1)))\n") nil)))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f8b f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22)))
+
+;; Verify 12-level invariant generic O(d) visit (prints 42), O(N) wide-generic variance scan,
+;; fail-closed step budget (>4096), and valid 1,000-field record boundary acceptance.
+(def- check-rec-cast-budget-and-bigo-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((ref-src (cat "(struct (Ref A) (get (fn () A)) (put (fn (A) i64)))\n"
+                       "(def (mk-ref A) ((x A)) -> (Ref A) (make-Ref (lambda () -> A x) (lambda ((v A)) -> i64 0)))\n"
+                       "(def id-any (x) x)\n"
+                       "(def read12 ((r " (mk-ref-ty 12 "i64") ")) -> i64 " (mk-ref-unw 12 "r") ")\n"
+                       "(def xa-cli-main () -> i64 !io (print (str (read12 (id-any " (mk-ref-val 12 "42") ")))) 0)\n"))
+         (p1 (jpath work "rc_ref12.aln")) (e1 (jpath work "rc_ref12_bin"))
+         (_ (write-file p1 ref-src))
+         (c1 (exec-tmo "30" (list alien "--file" p1 "--out-elf" e1)))
+         (r1 (if (fx= (at c1 0) 0) (exec-tmo "10" (list e1)) (vec -1 "" "")))
+         (f1 (report (and (fx= (at c1 0) 0) (fx= (at r1 0) 0) (has-sub (at r1 1) "42"))
+               "rec-cast-ok ref12-nested-invariant-prints-42"
+               (cat "c=" (str (at c1 0)) "/" (s/trunc (cat (at c1 1) (at c1 2)) 160 "...") " r=" (at r1 1))))
+         (f2 (chk-rec-cast-one alien work "rc_budget_over_4096_rej"
+               (cat "(def run ((g (fn ((fn ((tuple (record (:x i64))" (rep-i64-str 4100 "") ")) i64)) i64))) -> i64 0)\n"
+                    "(def id-any (x) x)\n(def main () -> i64 (run (id-any 0)))\n") t))
+         (f3 (chk-rec-cast-one alien work "rc_valid_1000_field_rec_ok"
+               (cat "(def take-big ((r (record" (mk-rec-fields-str 0 1000 "") "))) -> i64 (get r ':f0))\n"
+                    "(def id-any (x) x)\n(def main () -> i64 (take-big (id-any (map))))\n") nil))
+         (w128-hdr (cat "(struct (W128" (mk-tparams-str 0 128 "") ") (put (fn (A0) i64)) (get (fn () A127)))\n"))
+         (f4 (chk-rec-cast-one alien work "rc_wide128_cov_tail_rej"
+               (cat w128-hdr "(def run ((w (W128" (rep-i64-str 127 "") " (record (:x i64))))) -> i64\n"
+                    "  (get (funcall (W128-get w)) ':x))\n(def id-any (x) x)\n(def main () -> i64 (run (id-any 0)))\n") t))
+         (f5 (chk-rec-cast-one alien work "rc_wide128_contra_head_ok"
+               (cat w128-hdr "(def run ((w (W128 (record (:x i64))" (rep-i64-str 127 "") "))) -> i64\n"
+                    "  (funcall (W128-put w) (map ':x 1)))\n(def id-any (x) x)\n(def main () -> i64 (run (id-any 0)))\n") nil)))
+    (+ f1 f2 f3 f4 f5)))
+
 ;; Entrypoint running all frontend soundness, compound refinement, cross-target, record semantics, and Big-O checks.
 (def main () -> i64 (!io !fs !exec)
   (let* ((alien "./build/alien")
@@ -2257,8 +2462,11 @@
          (f6 (check-cross-target alien work))
          (f7 (check-rec-semantics alien work))
          (f7b (check-rec-match-analysis-pins alien work))
+         (f7c (check-rec-cast-polarity-pins alien work))
+         (f7d (check-rec-cast-nom-and-forms-pins alien work))
+         (f7e (check-rec-cast-budget-and-bigo-pins alien work))
          (f8 (check-rec-bigo alien work))
-         (tot (+ f1 f2 f3 f4 f4b f4c f4d f4e f5 f5b f5c f5d f5e f5f f5g f5h f5i f5j f5k f5l f5m f6 f7 f7b f8))
+         (tot (+ f1 f2 f3 f4 f4b f4c f4d f4e f5 f5b f5c f5d f5e f5f f5g f5h f5i f5j f5k f5l f5m f6 f7 f7b f7c f7d f7e f8))
          (_ (sh/rm-rf work)))
     (if (fx= tot 0)
       (progn (print "ALL FRONTEND STRICT/REFINE/BIGO CHECKS PASSED") 0)

@@ -1304,8 +1304,27 @@
          (xa-acr-cfg-resolve-jtbl-tgts (cdr tgts) lbl-map fn-name tlbl
            (xa-sb-put bid t seen) (cons bid acc)))))))
 
+;; True iff `lbl` is a jump-table target or table data label (local unit prefix or unprefixed `xjt*`).
+(def- xa-acr-cfg-jtbl-sym-p (lbl apfx dpfx tpfx)
+  (and (stringp lbl)
+       (or (xa-acr-p-starts-with-p lbl apfx) (xa-acr-p-starts-with-p lbl dpfx) (xa-acr-p-starts-with-p lbl tpfx)
+           (xa-acr-p-starts-with-p lbl "xjta_") (xa-acr-p-starts-with-p lbl "xjtb_")
+           (xa-acr-p-starts-with-p lbl "xjtd_") (xa-acr-p-starts-with-p lbl "xjtbl_"))))
+
+;; Increment integer reference/dispatch count for label key `k` in map `m`.
+(def- xa-acr-cfg-inc-cnt (k m)
+  (let ((c (xa-sb-get-val k m)))
+    (xa-sb-put k (if (numberp c) (fx+ c 1) 1) m)))
+
+;; Increment reference counts in `refs` for every string operand in `ops`.
+(def- xa-acr-cfg-str-ops-inc (ops refs)
+  (cond
+    ((null ops) refs)
+    ((stringp (car ops)) (xa-acr-cfg-str-ops-inc (cdr ops) (xa-acr-cfg-inc-cnt (car ops) refs)))
+    (t (xa-acr-cfg-str-ops-inc (cdr ops) refs))))
+
 ;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
-(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name apfx dpfx ic-acc sc-acc ex-acc)
+(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map jtbl-map fn-name apfx dpfx tpfx ic-acc sc-acc ex-acc)
   (if (fx>= i nb)
     (list (xa-air-list-to-vec (reverse ic-acc))
           (xa-air-list-to-vec (reverse sc-acc))
@@ -1325,6 +1344,8 @@
                      (cond
                        ((not (null hit)) (cons (xa-acr-cfg-add-succ (cdr hit) s0) nil))
                        ((xa-acr-cfg-known-trap-p targ) (cons s0 nil))
+                       ((xa-acr-cfg-jtbl-sym-p targ apfx dpfx tpfx)
+                        (error (xa-cat4 "acr-cfg: external branch to jump-table label " (str targ) " in " fn-name)))
                        (t (cons s0 targ)))))
                   ((eq tkind 'jtbl)
                    ;; Wire exact .data jump-table targets when jtbl-map is supplied, else local xjta_..xjtd_ fallback.
@@ -1345,18 +1366,34 @@
                             (cons tgts nil)))))))
                   ((eq tkind 'jmp-r) (cons nil (cat "jmp-r:" (str targ))))
                   (t (cons s0 nil)))))
-      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name apfx dpfx
+      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name apfx dpfx tpfx
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
-;; Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
-(def- xa-acr-cfg-collect-indeg (raw-vec succs-v i nb has-in)
+;; Build `(jtbl-in . claimed-tbl-counts)`: block IDs targeted by verified `'jtbl` edges and per-table dispatch counts.
+(def- xa-acr-cfg-collect-jtbl-in (raw-vec succs-v i nb jtbl-in claimed)
   (if (fx>= i nb)
-    has-in
+    (cons jtbl-in claimed)
     (let* ((rb (at raw-vec i))
-           (poll-p (nth 2 rb))
-           (has1 (xa-air-l-rcc-name-set (at succs-v i) has-in))
-           (has2 (if (and poll-p (fx< (fx+ i 1) nb)) (xa-sb-put (fx+ i 1) t has1) has1)))
-      (xa-acr-cfg-collect-indeg raw-vec succs-v (fx+ i 1) nb has2))))
+           (is-jt (eq (nth 3 rb) 'jtbl))
+           (j1 (if is-jt (xa-air-l-rcc-name-set (at succs-v i) jtbl-in) jtbl-in))
+           (c1 (if (and is-jt (stringp (nth 4 rb))) (xa-acr-cfg-inc-cnt (nth 4 rb) claimed) claimed)))
+      (xa-acr-cfg-collect-jtbl-in raw-vec succs-v (fx+ i 1) nb j1 c1))))
+
+;; Fail closed if any `<objpfx>xjtbl_*` address-taken reference lacks a 1:1 verified `'jtbl` dispatch, or if any
+;; non-local jump-table target/table label is address-taken.
+(def- xa-acr-cfg-check-tbl-refs (ks addr-refs claimed lbl-map apfx dpfx tpfx fn-name)
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (cond
+        ((and (stringp k) (xa-acr-p-starts-with-p k tpfx))
+         (let ((rc (xa-sb-get-val k addr-refs)) (cc (xa-sb-get-val k claimed)))
+           (if (and (numberp cc) (fx= rc cc))
+             (xa-acr-cfg-check-tbl-refs (cdr ks) addr-refs claimed lbl-map apfx dpfx tpfx fn-name)
+             (error (xa-cat4 "acr-cfg: unclaimed jump-table reference " k " in " fn-name)))))
+        ((and (stringp k) (not (xa-sb-has-p k lbl-map)) (xa-acr-cfg-jtbl-sym-p k apfx dpfx tpfx))
+         (error (xa-cat4 "acr-cfg: unclaimed jump-table reference " k " in " fn-name)))
+        (t (xa-acr-cfg-check-tbl-refs (cdr ks) addr-refs claimed lbl-map apfx dpfx tpfx fn-name))))))
 
 ;; True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
 ;; function) or a ".L" string. Any other string label is global and can be entered from outside.
@@ -1373,10 +1410,10 @@
      t)
     (t (xa-acr-cfg-lbls-global-p (cdr lbls) apfx dpfx))))
 
-;; Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
-;; label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
-;; catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
-;; edges, not entries, and label definitions (op 0) are not references.
+;; Collect address-taken label counts over every instruction, dead blocks included: the label operand of each
+;; non-branch label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label
+;; ops. A catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are
+;; CFG edges, not entries, and label definitions (op 0) are not references.
 (def- xa-acr-cfg-addr-refs (xs refs)
   (if (null xs)
     refs
@@ -1384,10 +1421,10 @@
       (cond
         ((or (fx<= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
          (xa-acr-cfg-addr-refs (cdr xs) refs))
-        ((or (fx= op 15) (fx= op 16)) (xa-acr-cfg-addr-refs (cdr xs) (xa-sb-put (nth 2 ins) t refs)))
+        ((or (fx= op 15) (fx= op 16)) (xa-acr-cfg-addr-refs (cdr xs) (xa-acr-cfg-inc-cnt (nth 2 ins) refs)))
         ((or (fx= op 9) (fx= op 17) (fx= op 47))
-         (xa-acr-cfg-addr-refs (cdr xs) (xa-sb-put (nth 1 ins) t refs)))
-        (t (xa-acr-cfg-addr-refs (cdr xs) (xa-air-lean-str-ops (cdr ins) refs)))))))
+         (xa-acr-cfg-addr-refs (cdr xs) (xa-acr-cfg-inc-cnt (nth 1 ins) refs)))
+        (t (xa-acr-cfg-addr-refs (cdr xs) (xa-acr-cfg-str-ops-inc (cdr ins) refs)))))))
 
 ;; Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
 ;; address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
@@ -1478,12 +1515,13 @@
              (nb (len raw-vec)))
         (if (fx<= nb 0)
           (error (cat "acr-cfg: no machine blocks for " fn-name))
-          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name apfx dpfx nil nil nil))
+          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map jtbl-map fn-name apfx dpfx tpfx nil nil nil))
                  (icnt-v (nth 0 rr))
                  (succs-v (nth 1 rr))
                  (ext-v (nth 2 rr))
-                 (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
-                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name apfx dpfx))
+                 (jt-cov (xa-acr-cfg-collect-jtbl-in raw-vec succs-v 0 nb (map) (map)))
+                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb (car jt-cov) fn-name apfx dpfx))
+                 (_tcov (xa-acr-cfg-check-tbl-refs (map-keys addr-refs) addr-refs (cdr jt-cov) lbl-map apfx dpfx tpfx fn-name))
                  (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs apfx dpfx nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
