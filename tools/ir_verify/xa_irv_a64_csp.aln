@@ -2664,11 +2664,8 @@
              (t om)))
           (t
            (let ((hit (cond
-                        ((and (fx>= k 600) (fx< k 631))
-                         (or (not (fx= (fxand wm (xav-bit (fx- k 600))) 0))
-                             (and (fx>= v 10) (fx<= v 40) (not (fx= (fxand wm (xav-bit (fx- v 10))) 0)))
-                             (and (fx>= v 50) (fx<= v 80) (not (fx= (fxand wm (xav-bit (fx- v 50))) 0)))))
-                        ((fx= k 640) (or (not (fx= (fxand wm (xav-bit (fxshr v 5))) 0)) (not (fx= (fxand wm (xav-bit (fxand v 31))) 0))))
+                        ((or (and (fx>= k 600) (fx< k 631)) (fx= k 640) (and (fx>= k 1000) (fx< k 1131)))
+                         (xav-a64-gc-orrm-kill-fxv-p k v wm))
                         ((and (fx>= k 512) (fx< k 543)) (not (fx= (fxand wm (xav-bit (fx- k 512))) 0)))
                         ((and (fx>= k 800) (fx< k 831)) (not (fx= (fxand wm (xav-bit (fx- k 800))) 0)))
                         ((and (fx>= k 900) (fx< k 931)) (not (fx= (fxand wm (xav-bit (fx- k 900))) 0)))
@@ -2718,7 +2715,7 @@
            (let ((nv (fxand v 58720256))) (if (fx= nv 0) acc (put acc k nv))))
           ((or (and (fx>= k 719) (fx<= k 725)) (and (fx>= k 769) (fx<= k 775)) (fx= k 135) (fx= k 139))
            (let ((nv (fxand v 66584576))) (if (fx= nv 0) acc (put acc k nv))))
-          ((or (fx= k 136) (and (fx>= k 969) (fx<= k 975))) (put acc k v))
+          ((or (fx= k 136) (and (fx>= k 969) (fx<= k 975)) (and (fx>= k 1119) (fx<= k 1125))) (put acc k v))
           ((and (or (fx= k 144) (fx= k 145) (fx= k 146))
                 (fx= (get-or om 144 0) 1)
                 (or (has om 145) (let ((v3 (get-or om 143 -1))) (and (fx>= v3 19) (fx<= v3 25))))
@@ -2946,30 +2943,33 @@
        (or (and (fx= (get-or om (fx+ 600 r1) 0) 1) (fx= (get-or om (fx+ 600 r2) 0) (fx+ 50 r1)))
            (and (fx= (get-or om (fx+ 600 r2) 0) 1) (fx= (get-or om (fx+ 600 r1) 0) (fx+ 50 r2))))))
 
-;; Update pending verified-fixvec bounds check `om[640]` on a flag-setting instruction (`cmp-r-lsl ridx rlen 3` sets `ridx*32+rv`; others clear).
+;; Update pending verified-fixvec bounds check `om[640]` on a flag-setting instruction (`cmp-r-lsl ridx rlen 3` sets
+;; `ridx*32+rv`; `cmp-r ridx rlen` sets `1024+ridx*32+rv`; others clear).
 (def xav-a64-gc-fxv-flag-om ((ins list) (om xai-int-int-map) (pfix i64)) -> xai-int-int-map
   (let* ((om0 (if (has om 640) (del om 640) om))
-         (op (car ins)))
-    (if (and (eq op 'cmp-r-lsl) (equal (xav-i3 ins) 3) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins)))
+         (op (car ins))
+         (sc1 (and (eq op 'cmp-r-lsl) (equal (xav-i3 ins) 3)))
+         (sc8 (eq op 'cmp-r)))
+    (if (and (or sc1 sc8) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins)))
       (let* ((ri (xav-i1 ins)) (rl (xav-i2 ins))
              (lv (if (and (fx>= rl 0) (fx< rl 31)) (get-or om0 (fx+ 600 rl) 0) 0)))
         (if (and (fx>= lv 10) (fx<= lv 40) (fx>= ri 0) (fx< ri 31)
-                 (not (fx= ri (fx- lv 10))) (not (fx= (fxand pfix (xav-bit ri)) 0)))
-          (put om0 640 (fxor (fxshl ri 5) (fx- lv 10)))
+                 (not (fx= ri (fx- lv 10))) (or sc8 (not (fx= (fxand pfix (xav-bit ri)) 0))))
+          (put om0 640 (fxor (if sc8 1024 0) (fxor (fxshl ri 5) (fx- lv 10))))
           om0))
       om0)))
 
-;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` unsigned).
+;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
 (def xav-a64-gc-fxv-bcond ((st vec) (cc str) (taken-p bool)) -> vec
   (let ((om (at st 15)))
     (if (not (has om 640))
       st
-      (let* ((p (get om 640)) (ri (fxshr p 5)) (rv (fxand p 31))
+      (let* ((p (get om 640)) (sc8 (not (fx= (fxand p 1024) 0))) (ri (fxand (fxshr p 5) 31)) (rv (fxand p 31))
              (om0 (del om 640))
              (ok (if taken-p
                    (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
                    (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
-        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ 50 rv)) om0))))))
+        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
 
 ;; Evaluate AArch64 condition code `cc` against 4-bit NZCV flags (`N=8, Z=4, C=2, V=1`): 1=true, 0=false, -1=unknown.
 (def xav-a64-nzcv-cc-eval ((cc str) (nzcv i64)) -> i64

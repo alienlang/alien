@@ -182,7 +182,6 @@
 ;; Emit an AIR-H2L function instruction with 4-argument list `(list a b c d)`.
 (def xa-air-h2l-ef4 (ty op a b c d st) (xa-air-h2l-emit-fresh ty op (list a b c d) st))
 
-
 ;; Defining instruction of SSA var `vn` in `fn` (its first destination is `vn`), or nil for a block parameter.
 (def- xa-air-l-r1w-def (vn fn)
   (let* ((blocks (xa-air-fn-blocks fn))
@@ -331,49 +330,66 @@
            ((xa-air-l-r1w-clears-p ins) nil)
            ((string-eq-at op 0 "l.") (xa-air-l-r1w-any-tainted-p as tm))
            (t nil)))))
-;; Tainted set `tm` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
-(def- xa-air-l-r1w-taint-insts (insts j n b fn preds tm fx)
-  (if (fx>= j n)
-    tm
-    (xa-air-l-r1w-taint-insts insts (fx+ j 1) n b fn preds
-      (if (xa-air-l-r1w-taints-p insts j b fn preds tm fx)
-        (put tm (xa-air-v-dst-name (car (xa-air-inst-dsts (vec-ref insts j)))) t)
-        tm)
-      (xa-air-l-r1w-fx-step insts j fx))))
-;; Tainted set `tm` after marking each `i64` block parameter of `params` whose incoming argument in `vals` is tainted.
-(def- xa-air-l-r1w-taint-params (params vals tm)
-  (if (or (null params) (null vals))
-    tm
-    (xa-air-l-r1w-taint-params (cdr params) (cdr vals)
-      (if (and (equal (str (xa-air-v-param-type (car params))) "i64") (xa-air-l-r1w-tainted-op-p (car vals) tm))
-        (put tm (xa-air-v-param-name (car params)) t)
-        tm))))
-;; Tainted set `tm` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
-(def- xa-air-l-r1w-taint-edges (args fn tm)
-  (if (null args)
-    tm
+;; Advance static-data (`dv`), loaded-val (`vt`), and `l.val.bits` (`tm`) taint maps across one instruction `ins`.
+(def- xa-air-l-r1w-fv-step (ins tm dv vt)
+  (let* ((ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+         (d0 (if (pairp ds) (xa-air-v-dst-name (car ds)) nil))
+         (dty (if (pairp ds) (str (xa-air-v-param-type (car ds))) ""))
+         (vp (and (not (null d0)) (equal dty "val")))
+         (cp (and (or (equal op "h.refine") (equal op "l.copy") (equal op "h.copy")) (pairp as)))
+         (sl (and (equal op "l.select") (fx>= (xa-list-len as) 3)))
+         (dv1 (if (and vp (or (and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-data))
+                              (and cp (xa-air-l-r1w-tainted-op-p (car as) dv))
+                              (and sl (or (xa-air-l-r1w-tainted-op-p (nth 1 as) dv) (xa-air-l-r1w-tainted-op-p (nth 2 as) dv)))))
+                (put dv d0 t) dv))
+         (vt1 (if (and vp (or (and (or (equal op "l.load") (equal op "l.loadx") (and (equal op "call.rt") (equal (xa-air-v-callee-name as) "rt_b_vec_ref")))
+                                   (fx>= (xa-list-len as) 2) (xa-air-l-r1w-tainted-op-p (nth 1 as) dv1))
+                              (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0") (pairp as) (xa-air-l-r1w-tainted-op-p (car as) tm))
+                              (and cp (xa-air-l-r1w-tainted-op-p (car as) vt))
+                              (and sl (or (xa-air-l-r1w-tainted-op-p (nth 1 as) vt) (xa-air-l-r1w-tainted-op-p (nth 2 as) vt)))))
+                (put vt d0 t) vt))
+         (tm1 (if (and (not (null d0)) (equal dty "i64") (equal op "l.val.bits") (pairp as) (xa-air-l-r1w-tainted-op-p (car as) vt1)) (put tm d0 t) tm)))
+    (cons tm1 (cons dv1 vt1))))
+;; Tainted state `(tm . fv)` after the instructions `insts[j..n)` of block `b`, threading live `tag0` set `fx`.
+(def- xa-air-l-r1w-taint-insts (insts j n b fn preds tm fx fv)
+  (if (fx>= j n) (cons tm fv)
+    (let* ((r0 (if (null fv) (cons tm nil) (xa-air-l-r1w-fv-step (vec-ref insts j) tm (car fv) (cdr fv))))
+           (tm0 (car r0))
+           (tm1 (if (xa-air-l-r1w-taints-p insts j b fn preds tm0 fx)
+                  (put tm0 (xa-air-v-dst-name (car (xa-air-inst-dsts (vec-ref insts j)))) t) tm0)))
+      (xa-air-l-r1w-taint-insts insts (fx+ j 1) n b fn preds tm1 (if (null preds) fx (xa-air-l-r1w-fx-step insts j fx)) (cdr r0)))))
+;; Tainted state `(tm . fv)` after marking block parameters of `params` whose incoming arguments in `vals` are tainted.
+(def- xa-air-l-r1w-taint-params (params vals tm fv)
+  (if (or (null params) (null vals)) (cons tm fv)
+    (let* ((p (car params)) (ty (str (xa-air-v-param-type p))) (nm (xa-air-v-param-name p)) (v (car vals))
+           (tm1 (if (and (equal ty "i64") (xa-air-l-r1w-tainted-op-p v tm)) (put tm nm t) tm))
+           (fv1 (if (or (null fv) (not (equal ty "val"))) fv
+                  (cons (if (xa-air-l-r1w-tainted-op-p v (car fv)) (put (car fv) nm t) (car fv))
+                        (if (xa-air-l-r1w-tainted-op-p v (cdr fv)) (put (cdr fv) nm t) (cdr fv))))))
+      (xa-air-l-r1w-taint-params (cdr params) (cdr vals) tm1 fv1))))
+;; Tainted state `(tm . fv)` after the edge arguments of terminator operands `args` (`blk-ref` and `sw-arm` targets).
+(def- xa-air-l-r1w-taint-edges (args fn tm fv)
+  (if (null args) (cons tm fv)
     (let* ((a (car args))
            (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
-           (bi (if (null br) nil (get (xa-air-fn-blkidx fn) (xa-air-v-op-arg1 br)))))
-      (xa-air-l-r1w-taint-edges (cdr args) fn
-        (if (numberp bi)
-          (xa-air-l-r1w-taint-params (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) bi)) (nth 2 br) tm)
-          tm)))))
+           (bi (if (null br) nil (get (xa-air-fn-blkidx fn) (xa-air-v-op-arg1 br))))
+           (r (if (numberp bi) (xa-air-l-r1w-taint-params (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) bi)) (nth 2 br) tm fv) (cons tm fv))))
+      (xa-air-l-r1w-taint-edges (cdr args) fn (car r) (cdr r)))))
 ;; One pass of the taint analysis over `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
-(def- xa-air-l-r1w-taint-blks (blocks b nb fn preds tm fx-in)
-  (if (fx>= b nb)
-    tm
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (bfx (let ((f0 (get fx-in b))) (if (null f0) (map) f0)))
-           (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm bfx))
-           (term (xa-air-blk-term blk)))
-      (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds
-        (if (not (null term)) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1) fx-in))))
-;; Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
-(def- xa-air-l-r1w-taint-fix (blocks nb fn preds tm fx-in)
-  (let ((tm1 (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm fx-in)))
-    (if (fx= (map-len tm1) (map-len tm)) tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1 fx-in))))
+(def- xa-air-l-r1w-taint-blks (blocks b nb fn preds tm fx-in fv)
+  (if (fx>= b nb) (cons tm fv)
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
+           (bfx (let ((f0 (if (null fx-in) nil (get fx-in b)))) (if (null f0) (map) f0)))
+           (r1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm bfx fv))
+           (term (xa-air-blk-term blk))
+           (r2 (if (null term) r1 (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn (car r1) (cdr r1)))))
+      (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds (car r2) fx-in (cdr r2)))))
+;; Fixpoint of xa-air-l-r1w-taint-blks from `(tm . fv)` (all sets only grow, so it terminates within the number of values).
+(def- xa-air-l-r1w-taint-fix (blocks nb fn preds tm fx-in fv)
+  (let* ((r (xa-air-l-r1w-taint-blks blocks 0 nb fn preds tm fx-in fv)) (tm1 (car r)) (fv1 (cdr r)))
+    (if (and (fx= (map-len tm1) (map-len tm))
+             (or (null fv) (and (fx= (map-len (car fv1)) (map-len (car fv))) (fx= (map-len (cdr fv1)) (map-len (cdr fv))))))
+      tm1 (xa-air-l-r1w-taint-fix blocks nb fn preds tm1 fx-in fv1))))
 ;; `attrs` without its `tag0` entries.
 (def xa-air-l-r1w-drop-tag0 (attrs acc)
   (cond
@@ -412,64 +428,52 @@
                   (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
           acc)
         (or chg (not (null ni)))))))
-;; Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
-(def- xa-air-l-r1w-need-insts (insts (i i64) (n i64) (mask i64)) -> i64
-  (if (or (fx>= i n) (fx= mask 7))
-    mask
-    (let* ((ins (vec-ref insts i))
-           (o0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
-           (op (if (stringp o0) o0 (str o0)))
-           (c0 (if (fx>= (len op) 5) (char-code-at op 0) 0))
-           (c2 (if (fx= c0 108) (char-code-at op 2) 0))
+;; Scan `insts[i..n)` for R1W necessity bitmask (bits 1=mul, 2=tag0 fix.word, 4=sar3, plus `a64-p`: 8=data, 16=gc).
+(def- xa-air-l-r1w-need-insts (insts (i i64) (n i64) (mask i64) a64-p) -> i64
+  (if (or (fx>= i n) (fx= mask (if a64-p 31 7))) mask
+    (let* ((ins (vec-ref insts i)) (o0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
+           (op (if (stringp o0) o0 (str o0))) (c0 (if (fx>= (len op) 4) (char-code-at op 0) 0))
+           (c2 (if (and (fx= c0 108) (fx>= (len op) 5)) (char-code-at op 2) 0))
            (m1 (cond
                  ((and (fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf"))) (fxor mask 1))
-                 ((and (fx= c2 102) (equal op "l.fix.word")) (fxor mask 2))
+                 ((and (fx= c2 102) (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")) (fxor mask 2))
                  ((and (fx= c2 115) (equal op "l.sar") (fx= (fxand mask 4) 0))
-                  (let ((as (xa-air-inst-args ins)))
-                    (if (and (pairp as) (pairp (cdr as)) (equal (nth 1 as) '(imm-i 3))) (fxor mask 4) mask)))
-                 (t mask))))
-      (xa-air-l-r1w-need-insts insts (fx+ i 1) n m1))))
-;; Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
-(def- xa-air-l-r1w-needs-mask (blocks (b i64) (nb i64) (mask i64)) -> i64
-  (cond
-    ((or (fx= mask 7) (fx>= b nb)) mask)
-    (t (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
-         (xa-air-l-r1w-needs-mask blocks (fx+ b 1) nb (xa-air-l-r1w-need-insts insts 0 (vec-len insts) mask))))))
+                  (let ((as (xa-air-inst-args ins))) (if (and (pairp as) (pairp (cdr as)) (equal (nth 1 as) '(imm-i 3))) (fxor mask 4) mask)))
+                 ((and a64-p (fx= (fxand mask 8) 0) (fx= c0 104) (equal op "h.const")
+                       (let ((as (xa-air-inst-args ins))) (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-data))))
+                  (fxor mask 8))
+                 (t mask)))
+           (m2 (if (and a64-p (fx= (fxand m1 16) 0)
+                        (or (and (fx= c0 99) (if (equal op "call.rt") (not (xa-be-a64-rt-nogc-p (xa-air-v-callee-name (xa-air-inst-args ins)))) (xa-air-v-any-call-op-p op)))
+                            (and (fx= c0 104) (equal op "h.mv.call"))
+                            (and (fx= c0 108) (or (string-eq-at op 0 "l.alloc") (equal op "l.gc.poll") (equal op "l.store.wb")))))
+                 (fxor m1 16) m1)))
+      (xa-air-l-r1w-need-insts insts (fx+ i 1) n m2 a64-p))))
+;; Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar, plus 8=data and 16=gc when `a64-p`).
+(def- xa-air-l-r1w-needs-mask (blocks (b i64) (nb i64) (mask i64) a64-p) -> i64
+  (if (or (fx= mask (if a64-p 31 7)) (fx>= b nb)) mask
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-l-r1w-needs-mask blocks (fx+ b 1) nb (xa-air-l-r1w-need-insts insts 0 (vec-len insts) mask a64-p) a64-p))))
 ;; GC-root rule R1 legalization of a function's final AIR-L, run by both backends before instruction selection.
-;; Products whose fixnum proof alien-ir-verify might not see after register allocation (no constant or call-free
-;; built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
-;; shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
-;; Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 (def xa-air-l-r1w-fn (fn) (xa-air-l-r1w-fn-ex fn nil))
-;; Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+;; Extended R1W legalization (`rt0-p = t` enables x86-64 runtime `tag0` branches; `'a64` adds GC-capable `.rodata` taint).
 (def xa-air-l-r1w-fn-ex (fn rt0-p)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (xa-air-v-nblks blocks))
-         (mask (if (fx= nb 0) 0 (xa-air-l-r1w-needs-mask blocks 0 nb 0))))
-    (if (and (not (fx= (fxand mask 3) 3)) (not (fx= (fxand mask 5) 5)))
-      fn
-      (let* ((need-sm (not (fx= (fxand mask 4) 0)))
-             (sm-r (if (not need-sm) nil (xa-air-l-r1w-sarmul-run blocks nb (xa-air-fn-blkidx fn))))
-             (sm-bs (if (pairp sm-r) (car sm-r) nil))
-             (sm-fx (if (pairp sm-r) (cdr sm-r) nil))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blocks)) (a64-p (eq rt0-p 'a64))
+         (mask (if (fx= nb 0) 0 (xa-air-l-r1w-needs-mask blocks 0 nb 0 a64-p)))
+         (need-mul (fx= (fxand mask 3) 3)) (need-sm (fx= (fxand mask 5) 5)) (need-fv (and a64-p (fx= (fxand mask 26) 26))))
+    (if (and (not need-mul) (not need-sm) (not need-fv)) fn
+      (let* ((sm-r (if need-sm (xa-air-l-r1w-sarmul-run blocks nb (xa-air-fn-blkidx fn)) nil))
+             (sm-bs (if (pairp sm-r) (car sm-r) nil)) (sm-fx (if (pairp sm-r) (cdr sm-r) nil))
              (fn1 (if (null sm-bs) fn (xa-air-opt-rebuild-fn-bi fn sm-bs (xa-air-fn-blkidx fn))))
-             (bs1 (xa-air-fn-blocks fn1))
-             (tm (if (not (fx= (fxand mask 3) 3))
-                   (map)
-                   (let* ((fx-in1 (if (and (not rt0-p) (null sm-bs) (not (null sm-fx)))
-                                    sm-fx
-                                    (xa-air-l-r1w-fx-run-ex bs1 nb (xa-air-fn-blkidx fn1) rt0-p)))
-                          ((preds0 !map) (put (map) (xa-air-blk-name (vec-ref bs1 0)) (cons 1 -1)))
-                          (preds (xa-air-l-r1w-preds bs1 0 nb preds0)))
-                     (xa-air-l-r1w-taint-fix bs1 nb fn1 preds (map) fx-in1))))
+             (bs1 (xa-air-fn-blocks fn1)) (rt0 (eq rt0-p t))
+             (fx-in1 (cond ((not need-mul) nil) ((and (not rt0) (null sm-bs) (not (null sm-fx))) sm-fx)
+                           (t (xa-air-l-r1w-fx-run-ex bs1 nb (xa-air-fn-blkidx fn1) rt0))))
+             (preds (if need-mul (xa-air-l-r1w-preds bs1 0 nb (put (map) (xa-air-blk-name (vec-ref bs1 0)) (cons 1 -1))) nil))
+             (tm (if (or need-mul need-fv) (xa-air-l-r1w-taint-fix bs1 nb fn1 preds (map) fx-in1 (if need-fv (cons (map) (map)) nil)) (map)))
              (tb (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks bs1 0 nb tm nil nil))))
-        (cond
-          ((not (null tb))
-           (xa-air-mk-fn (xa-air-fn-name fn1) (xa-air-fn-params fn1) (xa-air-fn-rets fn1) (xa-air-fn-effects fn1)
-             (xa-air-fn-caps fn1) tb (xa-air-fn-valtbl fn1) (xa-air-fn-valord fn1) (xa-air-fn-blkidx fn1)
-             (xa-air-fn-attrs fn1)))
-          ((not (null sm-bs)) fn1)
-          (t fn))))))
+        (cond ((not (null tb)) (xa-air-mk-fn (xa-air-fn-name fn1) (xa-air-fn-params fn1) (xa-air-fn-rets fn1) (xa-air-fn-effects fn1)
+                                 (xa-air-fn-caps fn1) tb (xa-air-fn-valtbl fn1) (xa-air-fn-valord fn1) (xa-air-fn-blkidx fn1) (xa-air-fn-attrs fn1)))
+              ((not (null sm-bs)) fn1) (t fn))))))
 ;; Zero-allocation static RO-data `"l_64".."l_127"` lookup via binary dispatch.
 (def- xa-air-h2l-l-name-hi ((vid i64)) -> str
   (cond

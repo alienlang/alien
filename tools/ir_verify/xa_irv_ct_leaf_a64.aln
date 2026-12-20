@@ -548,3 +548,448 @@
       ((not (xcl-shim-r3-selftest-ok-p)) (cons nil "xcl shim R3 tc-save token / CATCH_REC offset regression"))
       ((not (xcl-bsearch-and-maps-ok-p emap smap)) (cons nil "xcl bsearch / single-source map coverage regression"))
       (t (xcl-selftest-loop (xcl-unit-cases) 0 emap smap)))))
+
+;;; ============================================================================
+;;; Section 13e: AArch64 verified-fixvec R1 bounds/mask helpers and fixtures
+;;; ============================================================================
+
+;; Record sound strict unsigned upper bound `u` (`0 < u < 2^31`) for GPR `rd` in `om[1100+rd]`.
+(def xav-a64-gc-set-ub ((st vec) (rd i64) (ub i64)) -> vec
+  (let ((u (fxand ub 2147483647)))
+    (if (and (fx>= rd 0) (fx< rd 31) (fx> u 0)) (put st 15 (put (at st 15) (fx+ 1100 rd) u)) st)))
+
+;; Strict unsigned upper bound of `(and-r rd r1 r2)` from constant or tracked non-negative operands (`0` if unknown).
+(def xav-a64-gc-andr-ub ((om xai-int-int-map) (cs xai-int-int-map) (r1 i64) (r2 i64)) -> i64
+  (let ((u1 (cond ((and (has cs r1) (fx>= (get cs r1) 0) (fx< (get cs r1) 2147483647)) (fx+ (get cs r1) 1))
+                  ((and (fx>= r1 0) (fx< r1 31)) (get-or om (fx+ 1100 r1) 0)) (t 0)))
+        (u2 (cond ((and (has cs r2) (fx>= (get cs r2) 0) (fx< (get cs r2) 2147483647)) (fx+ (get cs r2) 1))
+                  ((and (fx>= r2 0) (fx< r2 31)) (get-or om (fx+ 1100 r2) 0)) (t 0))))
+    (cond ((and (fx> u1 0) (fx> u2 0)) (if (fx< u1 u2) u1 u2)) ((fx> u1 0) u1) (t u2))))
+
+;; Propagate fixvec kind (`600+r`), length (`1000+r`), parent (`1040+r`), and upper bound (`1100+r`) on `(mov-rr rd rs)`.
+(def xav-a64-gc-movrr-fxv ((s1 vec) (om xai-int-int-map) (rd i64) (rs i64)) -> vec
+  (if (not (and (fx>= rd 0) (fx< rd 31) (fx>= rs 0) (fx< rs 31))) s1
+    (let* ((m0 (at s1 15))
+           (m1 (if (has m0 (fx+ 600 rs)) (put m0 (fx+ 600 rd) (get m0 (fx+ 600 rs))) m0))
+           (m2 (if (has om (fx+ 1000 rs)) (put m1 (fx+ 1000 rd) (get om (fx+ 1000 rs))) m1))
+           (m3 (if (has m0 (fx+ 1040 rs)) (put m2 (fx+ 1040 rd) (get m0 (fx+ 1040 rs))) m2))
+           (m4 (if (has om (fx+ 1100 rs)) (put m3 (fx+ 1100 rd) (get om (fx+ 1100 rs))) m3)))
+      (if (eq m4 m0) s1 (put s1 15 m4)))))
+
+;; Record checked fixvec payload pointer (`om[600+rd]=2`, remaining elems `om[1000+rd]=vlen-k0`, parent `om[1040+rd]`) on `(add-i rd rn imm)`.
+(def xav-a64-gc-fxv-addi ((s1 vec) (om xai-int-int-map) (rd i64) (rn i64) (imm i64)) -> vec
+  (let* ((vl (get-or om (fx+ 1000 rn) 0)) (k0 (fxshr (fx- imm 11) 3)))
+    (if (not (and (fx> vl 0) (fx>= k0 0) (fx< k0 vl))) s1
+      (let* ((m0 (put (put (at s1 15) (fx+ 600 rd) 2) (fx+ 1000 rd) (fx- vl k0)))
+             (m1 (if (and (fx= k0 0) (not (fx= rd rn))) (put m0 (fx+ 1040 rd) rn) m0)))
+        (put s1 15 m1)))))
+
+;; True when `(ldr-rx rd rb ri sc)` loads an in-bounds, 8-byte-aligned element of a verified-immutable fixvec (`om[600+rb]==2`).
+(def xav-a64-gc-fxv-rx-ok-p ((om xai-int-int-map) (cs xai-int-int-map) (pfix i64) (rb i64) (ri i64) (sc i64)) -> bool
+  (if (not (and (fx>= rb 0) (fx< rb 31) (fx>= ri 0) (fx< ri 31) (fx= (get-or om (fx+ 600 rb) 0) 2)))
+    nil
+    (let ((rem (get-or om (fx+ 1000 rb) 0)))
+      (if (fx<= rem 0) nil
+        (let* ((rv (get-or om (fx+ 1040 rb) -1)) (ub (get-or om (fx+ 1100 ri) 0))
+               (hc (has cs ri)) (cv (if hc (get cs ri) -1)) (iv (get-or om (fx+ 600 ri) 0)))
+          (cond
+            ((fx= sc 0)
+             (and (or (not (fx= (fxand pfix (xav-bit ri)) 0)) (and hc (fx>= cv 0) (fx= (fxand cv 7) 0)))
+                  (or (and (fx> ub 0) (fx< (fxshr (fx- ub 1) 3) rem))
+                      (and hc (fx>= cv 0) (fx< (fxshr cv 3) rem))
+                      (and (fx>= rv 0) (fx= iv (fx+ 50 rv))))))
+            ((fx= sc 1)
+             (or (and (fx> ub 0) (fx< (fx- ub 1) rem))
+                 (and hc (fx>= cv 0) (fx< cv rem))
+                 (and (fx>= rv 0) (fx= iv (fx+ 82 rv)))))
+            (t nil)))))))
+
+;; True when `(ldr-x/ldur-x rd base off)` loads an in-bounds element of a verified-immutable fixvec (`om[600+base]==1|3`).
+(def xav-a64-gc-fxv-ldx-ok-p ((om xai-int-int-map) (base i64) (off i64)) -> bool
+  (and (fx>= base 0) (fx< base 31)
+       (or (and (fx= off 11) (fx= (get-or om (fx+ 600 base) 0) 3))
+           (and (fx= (get-or om (fx+ 600 base) 0) 1) (fx>= off 11) (fx= (fxand (fx- off 11) 7) 0)
+                (fx< (fxshr (fx- off 11) 3) (get-or om (fx+ 1000 base) 0))))))
+
+;; True when AIR index `ir` of `(l.loadx (type val) vr ir sc off)` is proven in `[0, rem)` and 8-byte aligned via
+;; `l.and` mask or `u8` byte load (`l.zext i64 (l.load/l.loadx i8 ...)` [<< 3] when `rem >= 256`).
+(def xav-a64-csp-fv-mask-ok-p ((ir str) (sc i64) (rem i64) (defs map)) -> bool
+  (let* ((pi (get-or defs ir nil))
+         (imm-of (lambda (op) -> i64
+                   (if (and (pairp op) (equal (xav-air-id (car op)) "i") (fixnump (nth 1 op)) (fx>= (nth 1 op) 0))
+                     (nth 1 op) -1)))
+         (u8-zext-p (lambda (zi) -> bool
+                      (and (pairp zi) (equal (nth 1 zi) "l.zext") (fx= (xav-list-len (nth 2 zi)) 2)
+                           (equal (nth 0 (nth 2 zi)) '(type i64)) (symbolp (nth 1 (nth 2 zi)))
+                           (let ((li (get-or defs (str (nth 1 (nth 2 zi))) nil)))
+                             (and (pairp li) (or (equal (nth 1 li) "l.load") (equal (nth 1 li) "l.loadx"))
+                                  (pairp (nth 2 li)) (equal (nth 0 (nth 2 li)) '(type i8))))))))
+    (cond
+      ((and (pairp pi) (equal (nth 1 pi) "l.and") (fx= (xav-list-len (nth 2 pi)) 2))
+       (let* ((m0 (imm-of (nth 0 (nth 2 pi))))
+              (m1 (imm-of (nth 1 (nth 2 pi))))
+              (ok (lambda ((m i64)) -> bool
+                    (and (fx>= m 0)
+                         (or (and (fx= sc 8) (fx< m rem))
+                             (and (fx= sc 1) (fx= (fxand m 7) 0) (fx< (fxshr m 3) rem)))))))
+         (or (ok m0) (ok m1))))
+      ((and (fx>= rem 256) (fx= sc 8) (u8-zext-p pi)) t)
+      ((and (fx>= rem 256) (fx= sc 1) (pairp pi) (equal (nth 1 pi) "l.shl") (fx= (xav-list-len (nth 2 pi)) 2)
+            (symbolp (nth 0 (nth 2 pi))) (fx= (imm-of (nth 1 (nth 2 pi))) 3))
+       (u8-zext-p (get-or defs (str (nth 0 (nth 2 pi))) nil)))
+      (t nil))))
+
+;; Check whether fixvec `om` key `k`/`v` in `600..630`, `640`, or `1000..1130` is invalidated by GPR write mask `wm`.
+(def xav-a64-gc-orrm-kill-fxv-p ((k i64) (v i64) (wm i64)) -> bool
+  (cond
+    ((and (fx>= k 600) (fx< k 631))
+     (or (not (fx= (fxand wm (xav-bit (fx- k 600))) 0))
+         (and (fx>= v 10) (fx<= v 40) (not (fx= (fxand wm (xav-bit (fx- v 10))) 0)))
+         (and (fx>= v 50) (fx<= v 80) (not (fx= (fxand wm (xav-bit (fx- v 50))) 0)))
+         (and (fx>= v 82) (fx<= v 112) (not (fx= (fxand wm (xav-bit (fx- v 82))) 0)))))
+    ((fx= k 640)
+     (or (not (fx= (fxand wm (xav-bit (fxand (fxshr v 5) 31))) 0))
+         (not (fx= (fxand wm (xav-bit (fxand v 31))) 0))))
+    ((and (fx>= k 1000) (fx< k 1031)) (not (fx= (fxand wm (xav-bit (fx- k 1000))) 0)))
+    ((and (fx>= k 1040) (fx< k 1071))
+     (or (not (fx= (fxand wm (xav-bit (fx- k 1040))) 0))
+         (and (fx>= v 0) (fx< v 31) (not (fx= (fxand wm (xav-bit v)) 0)))))
+    ((and (fx>= k 1100) (fx< k 1131)) (not (fx= (fxand wm (xav-bit (fx- k 1100))) 0)))
+    (t nil)))
+
+;; Build an AIR-bound `-v2` AArch64 fixture with one verified-immutable all-fixnum vector (`vlen` elems) for `ldr-rx`/`ldur-x`.
+(def- xav-a64-fxv-rx-dump ((fname str) (vlen i64) (tail list)) -> list
+  (let* ((dv (vec-make vlen 10))
+         (ins (append
+                (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                  '(mov-rr 2 0) '(adr-ldr-x 0 "xq_fxvrx"))
+                tail
+                '((lbl ".Lskip") (movz 0 7 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (ni (xav-list-len ins))
+         (ci (fx+ 10 (xav-list-len tail))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-fxvrx" nil
+      (list 'air-module 'm
+        (list 'data 'v_fxvrx 'vec dv)
+        (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs)
+          '(block entry ((a val) (b val))
+            (= (q val) (h.const (data v_fxvrx)))
+            (= (e val) (l.load (type val) q (i 11)))
+            (= (r val) (call.rt (sym rt_b_cons) e b))
+            (ret r))))
+      (list (list fname 2 48 t ins nil
+              (list 'ev 1
+                (list 'csp-v1 2 7
+                  (list 'imap (list 'fn fname) (list 0 0 'main 9 10) (list 0 1 'main 10 (fx- ci 1))
+                    (list 0 2 'main (fx- ci 1) ci) (list 0 3 'main ci ni))
+                  (list 'def '("a" ((main -2 0)) "x0") '("b" ((main -2 0)) "x1") '("q" ((main 9 0)) "x0")
+                    (list "r" (list (list 'main (fx- ci 1) 0)) "x0"))
+                  '(use)
+                  (list 'calls (list (fx- ci 1) '(air 0 2 main) 1)))
+                (list 'air-fn fname)
+                '(tier2-v1 (sig (params val val) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Find the MIR index of an embedded `adr-ldr-x` inside `tail` starting at `idx`, or `-1` if none exists.
+(def- xav-a64-fxv-rx2-adr-idx ((xs list) (idx i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'adr-ldr-x)) idx)
+    (t (xav-a64-fxv-rx2-adr-idx (cdr xs) (fx+ idx 1)))))
+
+;; Build a 2-vector `-v2` AArch64 fixture (`x5` = `v_fxv2` [`vlen2`], `x0` = `v_fxvrx` [`vlen`]; `conflict-p` reuses `"xq_fxvrx"`).
+(def- xav-a64-fxv-rx2-dump ((fname str) (vlen i64) (vlen2 i64) (conflict-p bool) (tail list)) -> list
+  (let* ((lbl2 (if conflict-p "xq_fxvrx" "xq_fxv2"))
+         (q3d (if (xav-list-fold (lambda ((a bool) x) -> bool (or a (and (pairp x) (eq (car x) 'adr-ldr-x) (equal (xav-i2 x) "xq_fxvrx")))) nil tail)
+                'v_fxvrx 'v_fxv2))
+         (ins (append
+                (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
+                  '(mov-rr 2 0) (list 'adr-ldr-x 5 lbl2) '(adr-ldr-x 0 "xq_fxvrx"))
+                tail
+                '((lbl ".Lskip") (movz 0 7 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (ni (xav-list-len ins))
+         (ci (fx+ 11 (xav-list-len tail)))
+         (ak (xav-a64-fxv-rx2-adr-idx tail 11))
+         (air-b (if (fx< ak 0)
+                  '(block entry ((a val) (b val))
+                    (= (q2 val) (h.const (data v_fxv2)))
+                    (= (q val) (h.const (data v_fxvrx)))
+                    (= (e val) (l.load (type val) q (i 11)))
+                    (= (r val) (call.rt (sym rt_b_cons) e b))
+                    (ret r))
+                  (list 'block 'entry '((a val) (b val))
+                    '(= (q2 val) (h.const (data v_fxv2)))
+                    '(= (q val) (h.const (data v_fxvrx)))
+                    '(= (e0 val) (l.load (type val) q (i 11)))
+                    (list '= '(q3 val) (list 'h.const (list 'data q3d)))
+                    '(= (e val) (l.load (type val) q (i 11)))
+                    '(= (r val) (call.rt (sym rt_b_cons) e b))
+                    '(ret r))))
+         (im (if (fx< ak 0)
+               (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 11)
+                 (list 0 2 'main 11 (fx- ci 1)) (list 0 3 'main (fx- ci 1) ci) (list 0 4 'main ci ni))
+               (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 11)
+                 (list 0 2 'main 11 ak) (list 0 3 'main ak (fx+ ak 1))
+                 (list 0 4 'main (fx+ ak 1) (fx- ci 1)) (list 0 5 'main (fx- ci 1) ci) (list 0 6 'main ci ni))))
+         (cai (if (fx< ak 0) 3 5)))
+    (list 'xa-air-a64-mir-dump-v2 "a64-fxvrx2" nil
+      (list 'air-module 'm
+        (list 'data 'v_fxvrx 'vec (vec-make vlen 10))
+        (list 'data 'v_fxv2 'vec (vec-make vlen2 10))
+        (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs) air-b))
+      (list (list fname 2 48 t ins nil
+              (list 'ev 1
+                (list 'csp-v1 2 7 im
+                  (list 'def '("a" ((main -2 0)) "x0") '("b" ((main -2 0)) "x1") '("q2" ((main 9 0)) "x5")
+                    '("q" ((main 10 0)) "x0") (list "r" (list (list 'main (fx- ci 1) 0)) "x0"))
+                  '(use)
+                  (list 'calls (list (fx- ci 1) (list 'air 0 cai 'main) 1)))
+                (list 'air-fn fname)
+                '(tier2-v1 (sig (params val val) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Build an AIR-bound `-v2` A-CSP fixture indexing a `vlen`-element fixvec (`u8-sh < 0`: `l.and mask`; `u8-sh == 0`: `u8`
+;; `sc=8`; `u8-sh > 0`: `u8 << u8-sh` `sc=1`) with result `ev` live across `rt_b_cons` in non-root slot `[x29 - 32]`.
+(def- xav-a64-csp-fv-mask-dump ((fname str) (vlen i64) (sc i64) (off i64) (mask i64) (u8-sh i64)) -> list
+  (let* ((pre (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24) '(mov-rr 19 0)))
+         (ep '((ldur-x 0 29 -32) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (body (cond
+                 ((fx< u8-sh 0)
+                  '((adr-ldr-x 2 "xq_fvm") (and-bm 3 1 61 1) (add-i 16 2 11) (ldr-rx 0 16 3 0)
+                    (stur-x 0 29 -32) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")))
+                 ((fx= u8-sh 0)
+                  '((adr-ldr-x 2 "xq_fvm") (ldur-b 4 29 -24) (and-bm 3 4 0 1) (add-i 16 2 11) (ldr-rx 0 16 3 1)
+                    (stur-x 0 29 -32) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")))
+                 (t
+                  '((adr-ldr-x 2 "xq_fvm") (ldur-b 4 29 -24) (mov-rr 5 4) (and-bm 3 5 61 1) (add-i 16 2 11)
+                    (ldr-rx 0 16 3 0) (stur-x 0 29 -32) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")))))
+         (air-b (cond
+                  ((fx< u8-sh 0)
+                   (list 'block 'entry '((a val) (k i64))
+                     '(= (fv val) (h.const (data v_fvm)) (facts (kind vec)))
+                     (list '= '(ix i64) (list 'l.and 'k (list 'i mask)))
+                     (list '= '(ev val) (list 'l.loadx '(type val) 'fv 'ix (list 'i sc) (list 'i off)))
+                     '(= (r val) (call.rt (sym rt_b_cons) a a)) '(ret ev)))
+                  ((fx= u8-sh 0)
+                   (list 'block 'entry '((a val) (k i64))
+                     '(= (fv val) (h.const (data v_fvm)) (facts (kind vec)))
+                     '(= (bv i8) (l.load (type i8) a (i 0)))
+                     '(= (uz i64) (l.zext (type i64) bv))
+                     (list '= '(ev val) (list 'l.loadx '(type val) 'fv 'uz (list 'i sc) (list 'i off)))
+                     '(= (r val) (call.rt (sym rt_b_cons) a a)) '(ret ev)))
+                  (t
+                   (list 'block 'entry '((a val) (k i64))
+                     '(= (fv val) (h.const (data v_fvm)) (facts (kind vec)))
+                     '(= (bv i8) (l.load (type i8) a (i 0)))
+                     '(= (uz i64) (l.zext (type i64) bv))
+                     (list '= '(ix i64) (list 'l.shl 'uz (list 'i u8-sh)))
+                     (list '= '(ev val) (list 'l.loadx '(type val) 'fv 'ix (list 'i sc) (list 'i off)))
+                     '(= (r val) (call.rt (sym rt_b_cons) a a)) '(ret ev)))))
+         (csp (cond
+                ((fx< u8-sh 0)
+                 (list 'csp-v1 2 7
+                   (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 11) '(0 2 main 11 13)
+                     '(0 3 main 13 17) '(0 4 main 17 22))
+                   '(def ("a" ((main -2 0)) "x19") ("k" ((main -2 0)) "x1") ("fv" ((main 9 0)) "x2")
+                     ("ix" ((main 10 0)) "x3") ("ev" ((main 12 0)) "x0") ("r" ((main 16 0)) "x0"))
+                   '(use) '(calls (16 (air 0 3 main) 1))))
+                ((fx= u8-sh 0)
+                 (list 'csp-v1 2 7
+                   (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 11) '(0 2 main 11 12)
+                     '(0 3 main 12 14) '(0 4 main 14 18) '(0 5 main 18 23))
+                   '(def ("a" ((main -2 0)) "x19") ("k" ((main -2 0)) "x1") ("fv" ((main 9 0)) "x2")
+                     ("bv" ((main 10 0)) "x4") ("uz" ((main 11 0)) "x3") ("ev" ((main 13 0)) "x0") ("r" ((main 17 0)) "x0"))
+                   '(use) '(calls (17 (air 0 4 main) 1))))
+                (t
+                 (list 'csp-v1 2 7
+                   (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 11) '(0 2 main 11 12)
+                     '(0 3 main 12 13) '(0 4 main 13 15) '(0 5 main 15 19) '(0 6 main 19 24))
+                   '(def ("a" ((main -2 0)) "x19") ("k" ((main -2 0)) "x1") ("fv" ((main 9 0)) "x2")
+                     ("bv" ((main 10 0)) "x4") ("uz" ((main 11 0)) "x5") ("ix" ((main 12 0)) "x3")
+                     ("ev" ((main 14 0)) "x0") ("r" ((main 18 0)) "x0"))
+                   '(use) '(calls (18 (air 0 5 main) 1)))))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-fvm" nil
+      (list 'air-module 'm
+        (list 'data 'v_fvm 'vec (vec-make vlen 10))
+        (list 'func (string-to-symbol fname) '((a val) (k i64)) '-> '(val) '(attrs) air-b))
+      (list (list fname 2 48 t (append pre (append body ep)) nil
+              (list 'ev 1 csp (list 'air-fn fname)
+                '(tier2-v1 (sig (params val i64) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Positive AArch64 fixvec `ldr-rx`/`ldur-x` R1 & A-CSP masked-index/u8 fixtures.
+(def xav-a64-fxv-rx-pos-cases () -> list
+  (list
+    (list "a64-pos-fxv-rx-mask-andbm" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p1" 4 '((and-bm 1 2 61 1) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-mask-andr-nonpow2" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p2" 6 '((movz 4 40 0) (and-r 1 2 4) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-andr-r1-const" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p2b" 4 '((movz 4 3 0) (and-r 1 4 2) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-andr-min-ub" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p2c" 4 '((and-bm 4 2 0 2) (and-bm 5 2 0 1) (and-r 1 4 5) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-sc8-andbm" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p3" 4 '((and-bm 1 2 0 1) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-ldrb-vlen256" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p3b" 256 '((ldur-b 1 29 -24) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-ldurx-const-inb" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p4" 4 '((ldur-x 3 0 35) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-pos-fxv-rx-cmp-sc8" t
+      (xav-a64-fxv-rx-dump "xfn_frx_p5" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))))
+    (list "a64-csp-pos-fixvec-masked-loadx" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_p1" 4 1 11 24 -1))
+    (list "a64-csp-pos-fixvec-masked-loadx-sc8" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_p2" 4 8 11 3 -1))
+    (list "a64-csp-pos-fixvec-u8-sc8-256" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_p3" 256 8 11 0 0))
+    (list "a64-csp-pos-fixvec-u8-sc1-256" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_p4" 256 1 11 0 3))))
+
+;; Negative AArch64 fixvec invalidation and A-CSP boundary pins (vector re-pointing, index clobber, kill rules, u8/mask bounds).
+(def- xav-a64-fxv-rx-neg-kill-cases ((er str) (ec str)) -> list
+  (list
+    (list "a64-neg-fxv-rx-repoint-adr" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_ra1" 4 1 nil '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (adr-ldr-x 0 "xq_fxv2") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-repoint-movrr" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_ra2" 4 1 nil '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (mov-rr 0 5) (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-repoint-movz-movrr" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_ra3" 4 1 nil '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (movz 0 0 0) (mov-rr 0 5) (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-cmp-idx-movz" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ci1" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (movz 2 4097 0) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-cmp-idx-addi" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ci2" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (add-i 2 2 4095) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-cmp-idx-movrr" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ci3" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (mov-rr 2 30) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-cmp-idx-ldrb" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ci4" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (ldur-b 2 29 -24) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-cmp-rv-repoint" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_ci5" 4 1 nil '((ldur-x 4 0 3) (cmp-r 2 4) (adr-ldr-x 0 "xq_fxv2") (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-sc0-wrong-vec" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_wv1" 4 1 nil '((and-bm 2 2 61 60) (ldur-x 4 0 3) (cmp-r-lsl 2 4 3) (bcond "cs" ".Lskip") (add-i 16 5 11) (ldr-rx 3 16 2 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-sc1-byte-bound" t
+      (xav-a64-fxv-rx-dump "xfn_frx_bb1" 4 '((and-bm 2 2 61 60) (ldur-x 4 0 3) (cmp-r-lsl 2 4 3) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-sc1-wrong-vec" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_wv2" 4 1 nil '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (add-i 16 5 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-addi-k0-parent" t
+      (xav-a64-fxv-rx-dump "xfn_frx_kp1" 4 '((ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (add-i 16 0 19) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-ldurx-unaligned" t
+      (xav-a64-fxv-rx-dump "xfn_frx_lu1" 4 '((ldur-x 3 0 15) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-ldurx-header-off" t
+      (xav-a64-fxv-rx-dump "xfn_frx_lu2" 4 '((ldur-x 3 0 3) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-andr-r1-off1" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ar1" 4 '((movz 4 4 0) (and-r 1 4 2) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-andr-r1-big" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ar2" 4 '((movz 4 32768 1) (and-r 1 4 2) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-andr-r2-big" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ar3" 4 '((movz 4 32768 1) (and-r 1 2 4) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-ldrb-vlen255" t
+      (xav-a64-fxv-rx-dump "xfn_frx_lb1" 255 '((ldur-b 1 29 -24) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-len" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_kl1" 4 1 nil '((stur-x 5 29 -24) (ldur-x 0 29 -24) (ldur-x 3 0 35) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-parent-rv" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_kp2" 4 1 nil '((add-i 16 5 11) (adr-ldr-x 5 "xq_fxvrx") (ldur-x 4 5 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-parent-rp" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_kp3" 6 4 nil '((add-i 16 0 11) (add-i 16 5 19) (ldur-x 4 0 3) (cmp-r 2 4) (bcond "cs" ".Lskip") (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-ub-movk" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ku1" 4 '((and-bm 1 2 0 1) (movk 1 1 1) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-ub-csel" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ku2" 4 '((and-bm 1 2 0 1) (cmp-i 2 0) (csel 1 2 1 "eq") (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-ub-ldp" t
+      (xav-a64-fxv-rx-dump "xfn_frx_ku3" 4 '((and-bm 1 2 0 1) (ldp-off 1 4 29 -3) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-conflict-vlen" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_cv1" 4 1 t '((ldur-x 3 0 11) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-csp-neg-fixvec-masked-loadx-sc8-oob" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n2" 4 8 11 4 -1) ec)
+    (list "a64-csp-neg-fixvec-masked-loadx-sc8-k0-oob" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n3" 4 8 19 3 -1) ec)
+    (list "a64-csp-neg-fixvec-masked-loadx-unaligned" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n4" 4 1 11 12 -1) ec)
+    (list "a64-csp-neg-fixvec-u8-sc8-255" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n5" 255 8 11 0 0) ec)
+    (list "a64-csp-neg-fixvec-u8-sc8-k0-oob" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n6" 256 8 19 0 0) ec)
+    (list "a64-csp-neg-fixvec-u8-sc1-255" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n7" 255 1 11 0 3) ec)
+    (list "a64-csp-neg-fixvec-u8-sc1-shl2" nil (xav-a64-csp-fv-mask-dump "xfn_fvm_n8" 256 1 11 0 2) ec)))
+
+;; Recursively replace subforms equal to `old` with `new` inside s-expression `x`.
+(def- xav-a64-sexp-subst (x old new)
+  (cond
+    ((equal x old) new)
+    ((pairp x) (cons (xav-a64-sexp-subst (car x) old new) (xav-a64-sexp-subst (cdr x) old new)))
+    (t x)))
+
+;; Negative AArch64 fixvec guard pins covering constant-index alignment/sign, base kinds, upper-bound sources,
+;; A-CSP u8/shift/offset guards, add-i alignment, byte-compare pfix, and 10..40/50..80 vector-register kills.
+(def- xav-a64-fxv-rx-neg-guard-cases ((er str) (ec str)) -> list
+  (list
+    (list "a64-neg-fxv-rx-sc0-const-unaligned" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g1" 4 '((movz 1 12 0) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-sc0-const-neg" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g2" 4 '((movn 1 7 0) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-sc1-const-neg" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g3" 4 '((movn 1 0 0) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-ldurx-kind2-base" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g4" 4 '((add-i 16 0 11) (ldur-x 3 16 11) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-csp-neg-fixvec-u8-i16-load" nil
+      (xav-a64-sexp-subst (xav-a64-csp-fv-mask-dump "xfn_fvm_n9" 256 8 11 0 0)
+        '(= (bv i8) (l.load (type i8) a (i 0))) '(= (bv i16) (l.load (type i16) a (i 0)))) ec)
+    (list "a64-csp-neg-fixvec-u8-sext" nil
+      (xav-a64-sexp-subst (xav-a64-csp-fv-mask-dump "xfn_fvm_n10" 256 8 11 0 0)
+        '(= (uz i64) (l.zext (type i64) bv)) '(= (uz i64) (l.sext (type i64) bv))) ec)
+    (list "a64-csp-neg-fixvec-u8-sc1-shl4" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_n11" 256 1 11 0 4) ec)
+    (list "a64-csp-neg-fixvec-u8-sc8-shl3" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_n12" 256 8 11 0 3) ec)
+    (list "a64-neg-fxv-rx-addr-no-ub" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g9" 4 '((movz 4 3 0) (add-r 1 4 2) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-ldurh-no-ub256" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g10" 256 '((ldur-h 1 29 -24) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-andbm0-no-ub" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g11" 4 '((and-bm0 1 2 0 1) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-ubfm-src-rn" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g12" 4 '((and-bm 1 2 0 0) (ubfm 1 2 61 60) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-andbm-src-rn" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g13" 4 '((and-bm 1 2 0 1) (and-bm 1 2 61 60) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-len-holder" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_g14a" 4 1 nil '((ldur-x 4 0 3) (adr-ldr-x 0 "xq_fxv2") (cmp-r 2 4) (bcond "cs" ".Lskip") (add-i 16 0 11) (ldr-rx 3 16 2 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-len-holder-k3" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_g14b" 4 1 nil '((and-bm 2 2 61 60) (ldur-x 4 0 3) (adr-ldr-x 0 "xq_fxv2") (cmp-r-lsl 2 4 3) (bcond "cs" ".Lskip") (add-r 16 0 2) (ldur-x 3 16 11) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kill-byte-bnd" t
+      (xav-a64-fxv-rx2-dump "xfn_frx_g15" 4 1 nil '((and-bm 2 2 61 60) (ldur-x 4 0 3) (cmp-r-lsl 2 4 3) (bcond "cs" ".Lskip") (adr-ldr-x 0 "xq_fxv2") (add-i 16 0 11) (ldr-rx 3 16 2 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-kind1-base" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g16" 4 '((movz 1 0 0) (ldr-rx 3 0 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-csp-neg-fixvec-masked-off-lt11" nil
+      (xav-a64-csp-fv-mask-dump "xfn_fvm_n13" 4 1 3 24 -1) ec)
+    (list "a64-neg-fxv-rx-addi-unaligned" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g18" 4 '((movz 1 0 0) (add-i 16 0 15) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+    (list "a64-neg-fxv-rx-byte-cmp-nonpfix" t
+      (xav-a64-fxv-rx-dump "xfn_frx_g19" 4 '((ldur-x 4 0 3) (cmp-r-lsl 2 4 3) (bcond "cs" ".Lskip") (add-r 16 0 2) (ldur-x 3 16 11) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)))
+
+;; Negative AArch64 fixvec `ldr-rx`/`ldur-x`/`add-i` R1 and A-CSP soundness pins.
+(def xav-a64-fxv-rx-neg-cases () -> list
+  (let ((er "R1 violation: raw unboxed value in callee-saved GC root reg x19 at call rt_b_cons")
+        (ec "val ev live across a cold safepoint is in no root register or GC slot"))
+    (append
+      (list
+        (list "a64-neg-fxv-rx-forged-oob-4097" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n1" 4 '((movz 1 4097 0) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-aligned-oob-const" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n2" 4 '((movz 1 32 0) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-mask-oob-andbm" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n3" 4 '((and-bm 1 2 61 2) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-mask-unaligned" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n4" 4 '((and-bm 1 2 0 3) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-addi-base-oob" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n5" 4 '((movz 1 0 0) (add-i 16 0 43) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-addi-shift-ovf" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n6" 4 '((and-bm 1 2 61 1) (add-i 16 0 19) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-unbounded-pfix" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n7" 4 '((and-bm 1 2 61 60) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-sc8-mask-oob" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n8" 4 '((movz 4 4 0) (and-r 1 2 4) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-sc8-const-oob" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n11" 4 '((movz 1 4 0) (add-i 16 0 11) (ldr-rx 3 16 1 1) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-ldurx-const-oob" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n9" 4 '((ldur-x 3 0 43) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-neg-fxv-rx-andr-oob" t
+          (xav-a64-fxv-rx-dump "xfn_frx_n10" 4 '((movz 4 32 0) (and-r 1 2 4) (add-i 16 0 11) (ldr-rx 3 16 1 0) (add-i 19 3 8) (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons"))) er)
+        (list "a64-csp-neg-fixvec-masked-loadx-oob" nil
+          (xav-a64-csp-fv-mask-dump "xfn_fvm_n1" 4 1 11 32 -1) ec))
+      (append (xav-a64-fxv-rx-neg-kill-cases er ec) (xav-a64-fxv-rx-neg-guard-cases er ec)))))
