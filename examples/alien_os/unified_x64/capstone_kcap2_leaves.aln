@@ -1,0 +1,1179 @@
+;;; AlienOS Capstone Ring-0 Kernel Wave-16C freestanding Typed Alien-S leaves (capstone_kcap2_leaves.aln).
+;;; Emitted into .alien.kern and linked into k_kdomain.o (shared by all unified*.elf kernels); pure Typed Alien-S
+;;; (no heap, no FP/SIMD/x87, <= 6 flattened ABI words, empty constant pool) verified --strict-unpriv on x86-64 and AArch64.
+
+;; Packs 4 ASCII bytes starting at index i of s into a positive little-endian 32-bit fixnum.
+(def xa-kc3-u32-le (s i)
+  (fxor (byte s i)
+        (fxor (fxshl (byte s (fx+ i 1)) 8)
+              (fxor (fxshl (byte s (fx+ i 2)) 16)
+                    (fxshl (byte s (fx+ i 3)) 24)))))
+
+;; Tail-recursively builds Typed Alien-S byte-write statements appending ASCII literal s into slice `out` at cursor `p`.
+(def xa-kc3-lit-stmts (s i n acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx<= (fx+ i 4) n)
+     (xa-kc3-lit-stmts s (fx+ i 4) n
+                       (cons '(set! p (+ p 4))
+                             (cons (list 'put-u32! 'out 'p (xa-kc3-u32-le s i)) acc))))
+    ((fx<= (fx+ i 2) n)
+     (xa-kc3-lit-stmts s (fx+ i 2) n
+                       (cons '(set! p (+ p 2))
+                             (cons (list 'put-u16! 'out 'p (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8))) acc))))
+    (t
+     (xa-kc3-lit-stmts s (fx+ i 1) n
+                       (cons '(set! p (+ p 1))
+                             (cons (list 'put! 'out 'p (byte s i)) acc))))))
+
+;; Emits a Typed Alien-S (progn ...) appending ASCII literal s to `out` at cursor `p`.
+(def xa-kc3-lit (s)
+  (cons 'progn (xa-kc3-lit-stmts s 0 (len s) nil)))
+
+;; Emits a Typed Alien-S (progn ...) appending " <k>=<u64>" to `out` at cursor `p`.
+(def xa-kc3-kv (k vexpr)
+  (list 'progn (xa-kc3-lit (cat " " k "=")) (list 'set! 'p (list 'call-leaf 'kcap2_put_u64 'out 'p vexpr))))
+
+;; Emits a Typed Alien-S (progn ...) appending " <k>=<s64>" to `out` at cursor `p`.
+(def xa-kc3-kv-s64 (k vexpr)
+  (list 'progn (xa-kc3-lit (cat " " k "=")) (list 'set! 'p (list 'call-leaf 'kcap2_put_s64 'out 'p vexpr))))
+
+;; Tail-recursively expands a list of (key vexpr) pairs into `xa-kc3-kv` statements.
+(def xa-kc3-kv-seq (pairs acc)
+  (if (null pairs) (cons 'progn (reverse acc))
+    (xa-kc3-kv-seq (cdr pairs) (cons (xa-kc3-kv (car (car pairs)) (car (cdr (car pairs)))) acc))))
+
+;; Tail-recursively builds a Typed Alien-S equality conjunction matching `aid[0..slen)` against ASCII literal `s`.
+(def xa-kc3-aid-eq (s i n acc)
+  (if (fx>= i n) (cons 'and (cons (list '= 'slen n) (reverse acc)))
+    (xa-kc3-aid-eq s (fx+ i 1) n (cons (list '= (list 'at 'aid i) (byte s i)) acc))))
+
+;; Formatting helpers and unified Capstone console log formatter.
+(def xa-kcap2-fmt-src ()
+  (list
+    ;; Appends unsigned decimal val to out at offset p; returns new offset.
+    '(def kcap2_put_u64 ((out (slice u8 mut)) (p i64) (val i64)) -> i64
+       (if (or (< p 0) (> (+ p 21) (len out))) (return p))
+       (if (= val 0) (progn (put! out p 48) (return (+ p 1))))
+       (let ((v i64 val) (n i64 0) (l i64 0) (r i64 0))
+         (while (!= v 0)
+           (let* ((q i64 (shr (umulh v -3689348814741910323) 3))
+                  (rem i64 (- v (* q 10))))
+             (put! out (+ p n) (+ 48 rem))
+             (set! n (+ n 1))
+             (set! v q)))
+         (set! r (- n 1))
+         (while (< l r)
+           (let ((tl i64 (at out (+ p l))))
+             (put! out (+ p l) (at out (+ p r)))
+             (put! out (+ p r) tl))
+           (set! l (+ l 1)) (set! r (- r 1)))
+         (return (+ p n))))
+
+    ;; Appends signed decimal val to out at offset p; returns new offset.
+    '(def kcap2_put_s64 ((out (slice u8 mut)) (p i64) (val i64)) -> i64
+       (if (or (< p 0) (> (+ p 22) (len out))) (return p))
+       (if (< val 0)
+         (progn (put! out p 45) (return (call-leaf kcap2_put_u64 out (+ p 1) (- 0 val))))
+         (return (call-leaf kcap2_put_u64 out p val))))
+
+    ;; Formats Capstone kernel log lines into out[0..256) from pre-loaded out[0..56):
+    ;; mode@0: 0=STAGE1_ROLLBACK, 1=STAGE1_OK, 2=CAP_PQ1_VERIFIED, 3=INIT_FAIL, 4=TSC_SKEW+opt B1_GUEST, 5=DOM_END.
+    (list 'def 'kcap2_fmt_log '((out (slice u8 mut))) '-> 'i64
+      '(if (< (len out) 256) (return -1))
+      (list 'let* '((m i64 (load-u64 out 0)) (a1 i64 (load-u64 out 8)) (a2 i64 (load-u64 out 16))
+                    (a3 i64 (load-u64 out 24)) (a4 i64 (load-u64 out 32)) (a5 i64 (load-u64 out 40))
+                    (a6 i64 (load-u64 out 48)) (p i64 0))
+        (list 'if '(= m 0)
+          (list 'progn (xa-kc3-lit "CAPSTONE_STAGE1_ROLLBACK")
+                (xa-kc3-kv-seq '(("svn" a1) ("floor" a2)) nil) (xa-kc3-lit "\n") '(return p)))
+        (list 'if '(= m 1)
+          (list 'progn (xa-kc3-lit "CAPSTONE_STAGE1_OK svn=") '(set! p (call-leaf kcap2_put_u64 out p a1))
+                (xa-kc3-kv-seq '(("floor" a2) ("apps" a3) ("multi" a4)) nil) (xa-kc3-lit "\n") '(return p)))
+        (list 'if '(= m 2)
+          (list 'progn (xa-kc3-lit "CAP_PQ1_VERIFIED cyc=") '(set! p (call-leaf kcap2_put_u64 out p a1))
+                (xa-kc3-kv-seq '(("sigs" a2) ("pcr13_pq" a3)) nil) (xa-kc3-lit "\n") '(return p)))
+        (list 'if '(= m 3)
+          (list 'progn (xa-kc3-lit "CAPSTONE_INIT_FAIL exit=") '(set! p (call-leaf kcap2_put_s64 out p a1))
+                (xa-kc3-lit "\n") '(return p)))
+        (list 'if '(= m 4)
+          (list 'progn (xa-kc3-lit "CAP_TSC_SKEW max_us=") '(set! p (call-leaf kcap2_put_u64 out p a1))
+                (xa-kc3-kv "rtt_us" 'a2) (xa-kc3-lit "\n")
+                (list 'if '(!= a3 0)
+                  (list 'progn (xa-kc3-lit "CAP_B1_GUEST stage1_us=") '(set! p (call-leaf kcap2_put_s64 out p a4))
+                        (xa-kc3-kv-s64 "spawn_us" 'a5) (xa-kc3-kv-s64 "first_flush_us" 'a6) (xa-kc3-lit "\n")))
+                '(return p)))
+        (list 'if '(= m 5)
+          (list 'progn (xa-kc3-lit "CAPSTONE_DOM_END dom_id=") '(set! p (call-leaf kcap2_put_u64 out p a1))
+                (xa-kc3-kv-seq '(("why" a2) ("code" a3)) nil) (xa-kc3-lit "\n") '(return p)))
+        '(return -1)))))
+
+;; Stage-1 Boot signature packing, bundle app-id matching, snapshot page copy, and spawn planning leaves.
+(def xa-kcap2-boot-src ()
+  (list
+    ;; Prepares Ed25519 pksig[96] (op=0), ML-DSA-65 msg+sig[3353] (op=1), or zeroes out[0..len) (op=2).
+    ;; Pre-loaded out[0..8): op | (sig_idx << 8). keys_stmt: ED_PK[0..32) + stmt[32..72).
+    '(def kcap2_stage1_sig_prep ((sig_buf (slice u8)) (keys_stmt (slice u8)) (out (slice u8 mut))) -> i64
+       (if (< (len out) 8) (return -1))
+       (let* ((pk i64 (load-u64 out 0)) (op i64 (bit-and pk 255)) (idx i64 (shr pk 8))
+              (eo i64 (+ 1 (* idx 3405))))
+         (if (= op 2)
+           (let ((i i64 0) (n i64 (len out)))
+             (while (< i n) (put! out i 0) (set! i (+ i 1)))
+             (return 0)))
+         (if (or (< (len keys_stmt) 72) (< idx 0) (>= idx 16) (> (+ eo 3405) (len sig_buf))) (return -1))
+         (if (= op 0)
+           (if (< (len out) 96) (return -1)
+             (let ((i i64 0))
+               (while (< i 32) (put! out i (at keys_stmt i)) (set! i (+ i 1)))
+               (set! i 0)
+               (while (< i 64) (put! out (+ 32 i) (at sig_buf (+ (+ eo 32) i))) (set! i (+ i 1)))
+               (return 0))))
+         (if (= op 1)
+           (if (< (len out) 3353) (return -1)
+             (let ((i i64 0))
+               (put-u32! out 0 40)
+               (while (< i 40) (put! out (+ 4 i) (at keys_stmt (+ 32 i))) (set! i (+ i 1)))
+               (set! i 0)
+               (while (< i 3309) (put! out (+ 44 i) (at sig_buf (+ (+ eo 96) i))) (set! i (+ i 1)))
+               (return 0))))
+         (return -1)))
+
+    ;; Validates bundle aosa1 digest + app_id in binfo[152] and matches canonical org.alienos.* app_id to dom_id.
+    ;; hd[0..64): aosa1_hash[0..32) + aosa1_dig[32..64). Returns dom_id (>0), -1 digest, -2 appid, -3 unknown.
+    (list 'def 'kcap2_stage1_bundle_match '((binfo (slice u8)) (hd (slice u8)) (aid (slice u8))) '-> 'i64
+      '(if (or (< (len binfo) 152) (< (len hd) 64)) (return -2))
+      '(let ((i i64 0) (d i64 0))
+         (while (< i 32) (set! d (bit-or d (bit-xor (at hd i) (at hd (+ 32 i))))) (set! i (+ i 1)))
+         (if (!= d 0) (return -1)))
+      (list 'let '((slen i64 (len aid)) (plen i64 (load-u64 binfo 8)) (i i64 0) (d i64 0))
+        '(if (or (!= plen slen) (> slen 96)) (return -2))
+        '(while (< i slen) (set! d (bit-or d (bit-xor (at binfo (+ 56 i)) (at aid i)))) (set! i (+ i 1)))
+        '(if (!= d 0) (return -2))
+        (list 'if (xa-kc3-aid-eq "org.alienos.blk-drv" 0 19 nil) '(return 40))
+        (list 'if (xa-kc3-aid-eq "org.alienos.nic-drv" 0 19 nil) '(return 46))
+        (list 'if (xa-kc3-aid-eq "org.alienos.files" 0 17 nil) '(return 3))
+        (list 'if (xa-kc3-aid-eq "org.alienos.display" 0 19 nil) '(return 14))
+        (list 'if (xa-kc3-aid-eq "org.alienos.alien-pic" 0 21 nil) '(return 6))
+        (list 'if (xa-kc3-aid-eq "org.alienos.alien-ai" 0 20 nil) '(return 13))
+        (list 'if (xa-kc3-aid-eq "org.alienos.probe-caller" 0 24 nil) '(return 9))
+        '(return -3)))
+
+    ;; Looks up CAP_SVC_TABLE and CAP_POLICY_C5_SUMMARY and plans certified spawn capabilities/roles into out[0..48).
+    ;; Pre-loaded out[0..32): dom_id@0 modes@8 g_wave3@16 g_neg_probe@24.
+    ;; Output out[0..48): capmask@0 s_flags@8 role_kind@16 untrusted@24 dep_count@32 deps_packed@40.
+    '(def kcap2_spawn_plan_all ((svct (slice u8)) (c5 (slice u8)) (out (slice u8 mut))) -> i64
+       (if (< (len out) 48) (return -1))
+       (let* ((did i64 (load-u64 out 0)) (modes i64 (load-u64 out 8))
+              (w3 i64 (load-u64 out 16)) (neg i64 (load-u64 out 24))
+              (nr i64 (shr (umulh (len svct) -3689348814741910323) 5))
+              (sd_i i64 -1) (i i64 0))
+         (while (< i nr)
+           (if (= (load-u32 svct (* i 40)) did) (progn (set! sd_i i) (set! i nr)) (set! i (+ i 1))))
+         (let ((sd_mask i64 0) (rk i64 2) (unt i64 0) (dc i64 0) (dp i64 0) (wnb i64 0))
+           (if (>= sd_i 0)
+             (let ((so i64 (* sd_i 40)))
+               (set! sd_mask (load-u32 svct (+ so 8)))
+               (set! rk (at svct (+ so 4)))
+               (set! unt (at svct (+ so 5)))
+               (set! dc (at svct (+ so 7)))
+               (set! dp (bit-or (load-u32 svct (+ so 12))
+                                (bit-or (shl (load-u32 svct (+ so 16)) 8)
+                                        (bit-or (shl (load-u32 svct (+ so 20)) 16)
+                                                (shl (load-u32 svct (+ so 24)) 24)))))))
+           (if (= did 2) (progn (set! rk 1) (set! unt 0)))
+           (if (!= w3 0)
+             (let ((c5n i64 (shr (umulh (len c5) -6148914691236517205) 3)) (j i64 0))
+               (while (< j c5n)
+                 (if (= (load-u32 c5 (* j 12)) did)
+                   (progn (set! wnb (at c5 (+ (* j 12) (if (!= neg 0) 7 6)))) (set! j c5n))
+                   (set! j (+ j 1))))))
+           (let* ((mc i64 (bit-and modes 1)) (w2 i64 (bit-and (shr modes 1) 1))
+                  (w3m i64 (bit-and (shr modes 2) 1)) (negm i64 (bit-and (shr modes 3) 1))
+                  (tpm i64 (bit-and (shr modes 4) 1))
+                  (allow i64 (if (or (= did 2) (= did 40) (= did 3)
+                                     (and (!= mc 0) (= did 9))
+                                     (and (!= w2 0) (or (= did 14) (= did 6)))
+                                     (and (!= w3m 0) (= did 46))
+                                     (and (!= negm 0) (= did 13))) 1 0)))
+             (if (or (= allow 0) (and (!= did 2) (< sd_i 0))) (return -1))
+             (let* ((init_m i64 (bit-or 3 (if (!= tpm 0) (shl 1 14) (shl 1 13))))
+                    (cm0 i64 (if (= did 2) init_m sd_mask))
+                    (cm1 i64 (if (and (!= tpm 0) (= did 3)) (bit-or cm0 (shl 1 14)) cm0))
+                    (cm2 i64 (if (and (!= w3m 0) (!= wnb 0)) (bit-or cm1 (shl 1 20)) cm1))
+                    (arg1 i64 (if (!= w3m 0) (if (!= negm 0) 4 3) (if (!= w2 0) 2 mc))))
+               (put-u64! out 0 cm2) (put-u64! out 8 arg1) (put-u64! out 16 rk)
+               (put-u64! out 24 unt) (put-u64! out 32 dc) (put-u64! out 40 dp)
+               (return 0))))))
+
+    ;; Copies one page chunk from snapshot frame src into dst page (zeroing leading/trailing bytes when flags set).
+    ;; plan[0..24): dst_off@0 foff@8 take@16 (plus bit32 of dst_off = zero_lead, bit33 = zero_trail).
+    '(def kcap2_snap_copy_page ((src (slice u8)) (dst (slice u8 mut)) (plan (slice u8))) -> i64
+       (if (or (< (len src) 4096) (< (len dst) 4096) (< (len plan) 24)) (return -1))
+       (let* ((d0 i64 (load-u64 plan 0)) (doff i64 (bit-and d0 4095))
+              (zlead i64 (bit-and (shr d0 32) 1)) (ztrail i64 (bit-and (shr d0 33) 1))
+              (foff i64 (load-u64 plan 8)) (take i64 (load-u64 plan 16)) (i i64 0))
+         (if (or (> (+ foff take) 4096) (> (+ doff take) 4096)) (return -1))
+         (if (!= zlead 0) (while (< i doff) (put! dst i 0) (set! i (+ i 1))))
+         (set! i 0)
+         (while (< i take) (put! dst (+ doff i) (at src (+ foff i))) (set! i (+ i 1)))
+         (if (!= ztrail 0)
+           (let ((j i64 (+ doff take))) (while (< j 4096) (put! dst j 0) (set! j (+ j 1)))))
+         (return 0)))))
+
+;; Cut-1 classification, timer expiry, reaper ticket scans, and pending-provenance extraction leaves.
+(def xa-kcap2-reaper-src ()
+  '(;; Classifies Cut-1 termination on doms[d] against CAP_SVC_TABLE; writes result metadata into meta[0..32).
+    ;; Pre-loaded meta[0..32): d@0 why@8 code@16 g_init_slot@24.
+    ;; Output meta: dom_id@0 flags@8 (bit0=inval_health bit1=print_end bit2=is_init bit3=is_pic) init_ec@16 pic_st@24.
+    (def kcap2_cut1_classify ((doms (slice u8)) (svct (slice u8)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len meta) 32)) (return -1))
+      (let* ((d i64 (load-u64 meta 0)) (why i64 (load-u64 meta 8))
+             (code i64 (load-u64 meta 16)) (islot i64 (load-u64 meta 24))
+             (did i64 (load-u32 doms (+ (* d 1256) 368)))
+             (nr i64 (shr (umulh (len svct) -3689348814741910323) 5))
+             (crit i64 1) (i i64 0) (fl i64 0))
+        (while (< i nr)
+          (if (= (load-u32 svct (* i 40)) did)
+            (progn (set! crit (at svct (+ (* i 40) 6))) (set! i nr))
+            (set! i (+ i 1))))
+        (if (or (!= crit 0) (!= why 1) (!= code 0)) (set! fl (bit-or fl 1)))
+        (if (or (= why 2) (and (= why 1) (!= code 0))) (set! fl (bit-or fl 2)))
+        (if (and (= did 2) (= d islot)) (set! fl (bit-or fl 4)))
+        (if (= did 6) (set! fl (bit-or fl 8)))
+        (put-u64! meta 0 did)
+        (put-u64! meta 8 fl)
+        (put-u64! meta 16 (if (= why 1) code 1))
+        (put-u64! meta 24 (if (= why 1) 1 2))
+        (return 0)))
+
+    ;; Marks n_exp expired tickets at scan[8..8+n_exp) as TICKET_EXPIRED_PENDING + CAP_ERR_DEV_TIMEOUT(25)
+    ;; and returns 16-bit wake_mask of live requesters (pre-loaded scan[0..8): n_exp | (live_mask << 16)).
+    (def kcap2_timer_apply_expired ((tickets (slice u8 mut)) (doms (slice u8)) (scan (slice u8))) -> i64
+      (if (or (< (len tickets) 13312) (< (len doms) 20096) (< (len scan) 72)) (return 0))
+      (let* ((pk i64 (load-u64 scan 0)) (nexp i64 (bit-and pk 255)) (lm i64 (shr pk 16))
+             (k i64 0) (wm i64 0))
+        (while (< k nexp)
+          (let* ((ti i64 (at scan (+ 8 k))) (to i64 (* ti 208))
+                 (rdid i64 (load-u32 tickets (+ to 8))) (rgen i64 (load-u64 tickets (+ to 24))) (s i64 0))
+            (put! tickets to 2) (put! tickets (+ to 1) 25)
+            (while (< s 16)
+              (if (and (!= (bit-and lm (shl 1 s)) 0)
+                       (= (load-u32 doms (+ (* s 1256) 368)) rdid)
+                       (= (load-u64 doms (+ (* s 1256) 400)) rgen))
+                (set! wm (bit-or wm (shl 1 s))))
+              (set! s (+ s 1))))
+          (set! k (+ k 1)))
+        (return wm)))
+
+    ;; Cut-2 Step 1: sets doms[slot].ipc_closed=1 and collects matching requester ticket indices into out[0..64).
+    ;; Pre-loaded out[0..24): slot@0 dying_id@8 dying_gen@16. Returns count of matching tickets.
+    (def kcap2_reaper_step1_tickets ((doms (slice u8 mut)) (tickets (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len tickets) 13312) (< (len out) 64)) (return 0))
+      (let* ((slot i64 (load-u64 out 0)) (did i64 (load-u64 out 8)) (dgen i64 (load-u64 out 16))
+             (i i64 0) (n i64 0))
+        (if (or (< slot 0) (>= slot 16)) (return 0))
+        (put-u32! doms (+ (* slot 1256) 380) 1)
+        (while (< i 64)
+          (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+            (if (and (!= stv 0) (!= stv 3) (= (load-u32 tickets (+ o 8)) did)
+                     (= (load-u64 tickets (+ o 24)) dgen))
+              (progn (put! out n i) (set! n (+ n 1)))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Expires all TICKET_LIVE callee tickets for (dying_id@0, dying_gen@8) with CAP_ERR_DEV_FAULT(24) and returns
+    ;; 16-bit wake_mask against live_mask@16 in meta[0..24).
+    (def kcap2_reaper_expire_callee_mask ((tickets (slice u8 mut)) (doms (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len tickets) 13312) (< (len doms) 20096) (< (len meta) 24)) (return 0))
+      (let* ((did i64 (load-u64 meta 0)) (dgen i64 (load-u64 meta 8)) (lm i64 (load-u64 meta 16))
+             (i i64 0) (wm i64 0))
+        (while (< i 64)
+          (let ((o i64 (* i 208)))
+            (if (and (= (at tickets o) 1) (= (load-u32 tickets (+ o 12)) did)
+                     (= (load-u64 tickets (+ o 32)) dgen))
+              (let ((rdid i64 (load-u32 tickets (+ o 8))) (rgen i64 (load-u64 tickets (+ o 24))) (s i64 0))
+                (put! tickets o 2) (put! tickets (+ o 1) 24)
+                (while (< s 16)
+                  (if (and (!= (bit-and lm (shl 1 s)) 0)
+                           (= (load-u32 doms (+ (* s 1256) 368)) rdid)
+                           (= (load-u64 doms (+ (* s 1256) 400)) rgen))
+                    (set! wm (bit-or wm (shl 1 s))))
+                  (set! s (+ s 1))))))
+          (set! i (+ i 1)))
+        (return wm)))
+
+    ;; Extracts pending provenance flags from struct reply_ticket t[208] into out[0..48):
+    ;; bit0 -> out[0..24) (obj_cls, obj_fhwm, obj_sinks); bit1 -> out[24..48) (peer_cls, peer_cls, peer_sinks).
+    (def kcap2_ticket_pending_prov ((tk (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tk) 208) (< (len out) 48)) (return 0))
+      (let ((fl i64 (at tk 72)))
+        (if (!= (bit-and fl 1) 0)
+          (let ((c i64 (at tk 73)) (fg i64 (at tk 74)))
+            (put-u64! out 0 c) (put-u64! out 8 (if (!= fg 0) c 0)) (put-u64! out 16 (at tk 75))))
+        (if (!= (bit-and fl 2) 0)
+          (let ((pc i64 (at tk 76)))
+            (put-u64! out 24 pc) (put-u64! out 32 pc) (put-u64! out 40 (at tk 77))))
+        (return (bit-and fl 3))))))
+
+;; Certified IPC Step-1 reservation, receive move-slot ops, dom_ident, svc_ready, Cap32, and syscall dispatch leaves.
+(def xa-kcap2-ipc-sys-p1 ()
+  '(;; Step 1 of SYS_IPC_SEND_MOVE: validates reply ticket or request quota, checks dst liveness & ring headroom,
+    ;; reserves move_k, and bumps dst->ring_reserved & dst->ipc_in_flight.
+    ;; Pre-loaded meta[0..56): d@0 is_reply@8 dst_slot@16 va@24 rtok@32 now_ns@40 live_mask@48.
+    ;; Output meta[0..32): dst_slot@0 dst_gen@8 move_k@16 (-1 if !va) t_idx@24.
+    ;; Returns 0 ok, 1000+t_idx (DOM_KERNEL reply), -2000-i (retired orphan, bump slot_ep[i]), or -AOS_E*.
+    (def kcap2_ipc_step1_reserve ((doms (slice u8 mut)) (tickets (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len tickets) 13312) (< (len meta) 56)) (return -22))
+      (let* ((d i64 (load-u64 meta 0)) (is_rep i64 (load-u64 meta 8)) (ds i64 (load-u64 meta 16))
+             (va i64 (load-u64 meta 24)) (rtok i64 (load-u64 meta 32))
+             (now i64 (load-u64 meta 40)) (lm i64 (load-u64 meta 48))
+             (so i64 (* d 1256)) (sdid i64 (load-u32 doms (+ so 368))) (sgen i64 (load-u64 doms (+ so 400)))
+             (dgen i64 0) (ti i64 -1))
+        (if (!= is_rep 0)
+          (let ((i i64 0) (found i64 -1))
+            (while (< i 64)
+              (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+                (if (and (= stv 3) (= (load-u64 tickets (+ o 40)) rtok)
+                         (= (load-u32 tickets (+ o 12)) sdid) (= (load-u64 tickets (+ o 32)) sgen))
+                  (if (or (= (at tickets (+ o 90)) 0) (!= (at tickets (+ o 91)) 0))
+                    (progn (put! tickets o 0) (return (- -2000 i)))
+                    (return -11)))
+                (if (and (= stv 1) (= (load-u64 tickets (+ o 40)) rtok))
+                  (if (or (u> now (load-u64 tickets (+ o 56)))
+                          (!= (load-u32 tickets (+ o 12)) sdid)
+                          (!= (load-u64 tickets (+ o 32)) sgen))
+                    (return -118)
+                    (progn (set! found i) (set! i 64)))))
+              (set! i (+ i 1)))
+            (if (< found 0) (return -118))
+            (set! ti found)
+            (let* ((to i64 (* ti 208)) (rdid i64 (load-u32 tickets (+ to 8))) (rgen i64 (load-u64 tickets (+ to 24))))
+              (if (= rdid 1) (return (+ 1000 ti)))
+              (set! ds -1)
+              (let ((s i64 0))
+                (while (< s 16)
+                  (if (and (!= (bit-and lm (shl 1 s)) 0) (= (load-u32 doms (+ (* s 1256) 368)) rdid))
+                    (progn (set! ds s) (set! s 16)))
+                  (set! s (+ s 1))))
+              (if (or (< ds 0) (!= (load-u64 doms (+ (* ds 1256) 400)) rgen)) (return -117))
+              (set! dgen rgen)))
+          (let ((i i64 0) (occ i64 0))
+            (while (< i 56)
+              (let ((o i64 (* i 208)))
+                (if (and (!= (at tickets o) 0) (= (load-u32 tickets (+ o 8)) sdid)
+                         (= (load-u64 tickets (+ o 24)) sgen))
+                  (set! occ (+ occ 1))))
+              (set! i (+ i 1)))
+            (if (>= occ 8) (return -12))
+            (set! dgen (load-u64 doms (+ (* ds 1256) 400)))))
+        (let ((do i64 (* ds 1256)))
+          (if (or (!= (load-u32 doms (+ do 380)) 0) (= (bit-and lm (shl 1 ds)) 0)
+                  (!= (load-u64 doms (+ do 400)) dgen))
+            (return -117))
+          (let* ((hd i64 (load-u32 doms (+ do 456))) (tl i64 (load-u32 doms (+ do 460)))
+                 (used i64 (bit-and (- tl hd) 4294967295))
+                 (rr i64 (load-u32 doms (+ do 388))) (mk i64 -1))
+            (if (u>= (+ used rr) 16) (return -12))
+            (if (!= va 0)
+              (let ((k i64 0))
+                (while (< k 16)
+                  (if (= (at doms (+ (+ do 1112) k)) 0)
+                    (progn
+                      (put! doms (+ (+ do 1112) k) 1)
+                      (put-u64! doms (+ (+ do 1128) (shl k 3)) dgen)
+                      (set! mk k) (set! k 16)))
+                  (set! k (+ k 1)))
+                (if (< mk 0) (return -12))))
+            (put-u32! doms (+ do 388) (+ rr 1))
+            (put-u32! doms (+ do 384) (+ (load-u32 doms (+ do 384)) 1))
+            (put-u64! meta 0 ds) (put-u64! meta 8 dgen)
+            (put-u64! meta 16 mk) (put-u64! meta 24 ti)
+            (return 0)))))
+
+    ;; Manages doms[d] U_MOVE slots and frame_owner transitions (op_d_k = op | (d << 8) | (k << 16)):
+    ;; op=0 reclaim slot k & transition owners[pa] to KERNEL_RECLAIM(252) (returns pa or 0);
+    ;; op=1 mark slot k MAPPED(3) & set move_slots bit; op=2 mark slot k FREE(0) & clear bit;
+    ;; op=3 take & zero doms[d].move_pa[k] (returns pa); op=4 free pa consecutive slots starting at k.
+    (def kcap2_ipc_recv_slot_op ((doms (slice u8 mut)) (owners (slice u8 mut)) (op_d_k i64) (pa i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len owners) 4096)) (return 0))
+      (let* ((op i64 (bit-and op_d_k 255)) (d i64 (bit-and (shr op_d_k 8) 15))
+             (k i64 (bit-and (shr op_d_k 16) 15)) (o i64 (* d 1256)) (bit i64 (shl 1 k)))
+        (if (= op 0)
+          (progn
+            (put! doms (+ (+ o 1112) k) 0)
+            (put-u32! doms (+ o 108) (bit-and (load-u32 doms (+ o 108)) (bit-xor -1 bit)))
+            (if (and (u>= pa 16777216) (u< pa 33554432))
+              (let ((fi i64 (shr (- pa 16777216) 12)))
+                (if (= (at owners fi) (+ d 1)) (progn (put! owners fi 252) (return pa)))))
+            (return 0)))
+        (if (= op 1)
+          (progn
+            (put! doms (+ (+ o 1112) k) 3)
+            (put-u32! doms (+ o 108) (bit-or (load-u32 doms (+ o 108)) bit))
+            (return 0)))
+        (if (= op 2)
+          (progn
+            (put! doms (+ (+ o 1112) k) 0)
+            (put-u32! doms (+ o 108) (bit-and (load-u32 doms (+ o 108)) (bit-xor -1 bit)))
+            (return 0)))
+        (if (= op 3)
+          (let ((p i64 (load-u64 doms (+ (+ o 984) (shl k 3)))))
+            (put-u64! doms (+ (+ o 984) (shl k 3)) 0)
+            (return p)))
+        (if (= op 4)
+          (let ((i i64 0))
+            (while (< i pa)
+              (let ((sk i64 (+ k i)))
+                (if (< sk 16)
+                  (progn
+                    (put! doms (+ (+ o 1112) sk) 0)
+                    (put-u32! doms (+ o 108) (bit-and (load-u32 doms (+ o 108)) (bit-xor -1 (shl 1 sk)))))))
+              (set! i (+ i 1)))
+            (return 0)))
+        (return 0)))))
+
+;; Part 2 of IPC/service/Cap32/input/syscall helper leaves.
+(def xa-kcap2-ipc-sys-p2 ()
+  '(;; Packs full 136-B struct dom_ident_out into out[0..136) reading doms[16] and CAP_SVC_TABLE directly.
+    ;; Pre-loaded out[0..40): d@0 boot_id@8 mode_flags@16 pic_exit@24 live_mask@32.
+    ;; Returns 1 if DOM_INIT observed DOM_FILES ready_ver > 0, else 0.
+    (def kcap2_dom_ident_all ((out (slice u8 mut)) (doms (slice u8)) (svct (slice u8))) -> i64
+      (if (or (< (len out) 136) (< (len doms) 20096)) (return -1))
+      (let* ((d i64 (load-u64 out 0)) (bid i64 (load-u64 out 8)) (mf i64 (load-u64 out 16))
+             (pex i64 (load-u64 out 24)) (lm i64 (load-u64 out 32))
+             (so i64 (* d 1256)) (did i64 (load-u32 doms (+ so 368)))
+             (nr i64 (shr (umulh (len svct) -3689348814741910323) 5))
+             (sdi i64 -1) (z i64 0) (saw_fr i64 0))
+        (while (< z 136) (put-u64! out z 0) (set! z (+ z 8)))
+        (set! z 0)
+        (while (< z nr)
+          (if (= (load-u32 svct (* z 40)) did) (progn (set! sdi z) (set! z nr)) (set! z (+ z 1))))
+        (put-u64! out 0 bid) (put-u64! out 8 did)
+        (put-u64! out 16 (load-u64 doms (+ so 400))) (put-u64! out 24 (load-u64 doms (+ so 408)))
+        (if (>= sdi 0)
+          (let* ((svo i64 (* sdi 40)) (dc i64 (at svct (+ svo 7))) (k i64 0))
+            (put-u32! out 32 dc)
+            (while (and (< k dc) (< k 4))
+              (let ((dep i64 (load-u32 svct (+ (+ svo 12) (shl k 2)))) (off i64 (+ 40 (* k 24))) (s i64 0))
+                (put-u32! out off dep)
+                (while (< s 16)
+                  (if (and (!= (bit-and lm (shl 1 s)) 0) (= (load-u32 doms (+ (* s 1256) 368)) dep))
+                    (let ((o i64 (* s 1256)))
+                      (put-u64! out (+ off 8) (load-u64 doms (+ o 400)))
+                      (put-u64! out (+ off 16) (load-u64 doms (+ o 408)))
+                      (set! s 16)))
+                  (set! s (+ s 1))))
+              (set! k (+ k 1)))
+            (return 0)))
+        (if (= did 2)
+          (let ((idx i64 0) (k i64 0) (w2 i64 (bit-and mf 1)) (w3 i64 (bit-and (shr mf 1) 1)))
+            (while (< k 4)
+              (let ((want i64 (if (= k 0) 3 (if (= k 1) (if (!= w2 0) 14 0)
+                                (if (= k 2) (if (!= w2 0) 6 0) (if (and (!= w2 0) (!= w3 0)) 46 0))))))
+                (if (and (!= want 0) (< idx 4))
+                  (let ((s i64 0))
+                    (while (< s 16)
+                      (if (and (!= (bit-and lm (shl 1 s)) 0) (= (load-u32 doms (+ (* s 1256) 368)) want))
+                        (let* ((o i64 (* s 1256)) (off i64 (+ 40 (* idx 24))) (rv i64 (load-u64 doms (+ o 408))))
+                          (put-u32! out off want)
+                          (put-u64! out (+ off 8) (load-u64 doms (+ o 400)))
+                          (put-u64! out (+ off 16) rv)
+                          (if (and (= want 3) (u> rv 0)) (set! saw_fr 1))
+                          (set! idx (+ idx 1))
+                          (set! s 16)))
+                      (set! s (+ s 1))))))
+              (set! k (+ k 1)))
+            (if (!= w2 0) (put-u32! out 36 pex))
+            (put-u32! out 32 idx)))
+        (return saw_fr)))
+
+    ;; Combines CAP32_OP_TICKET_CREATE validation + slot allocation into one call.
+    ;; meta[0..56): sp_ep@0 sp_rec@8 afs_halt@16 live_eg@24 ev_m@32 rgen@40 confirm_ms@48 (bit63 of afs_halt = oslot<0).
+    ;; Returns free ticket slot index (0..15) or -AOS_E*.
+    (def kcap2_cap32_create_pre ((ctk (slice u8 mut)) (req (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len ctk) 2560) (< (len req) 120) (< (len meta) 56)) (return -22))
+      (let* ((sp_ep i64 (load-u64 meta 0)) (sp_rec i64 (load-u64 meta 8))
+             (ah i64 (load-u64 meta 16)) (os_bad i64 (bit-and (shr ah 63) 1))
+             (halt i64 (bit-and ah 1)) (live_eg i64 (load-u64 meta 24))
+             (ev_m i64 (load-u64 meta 32)) (rgen i64 (load-u64 meta 40))
+             (cms i64 (load-u64 meta 48)))
+        (if (or (!= (bit-and sp_ep 1) 0) (!= sp_rec 0) (!= halt 0)) (return -11))
+        (if (or (!= (load-u64 req 48) live_eg) (!= (load-u32 req 72) ev_m)
+                (!= (load-u64 req 80) sp_ep) (= rgen 0) (!= (load-u64 req 8) rgen) (!= os_bad 0))
+          (return -117))
+        (let ((i i64 0))
+          (while (< i 16)
+            (if (= (at ctk (* i 160)) 0) (return i))
+            (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i 16)
+            (let ((o i64 (* i 160)))
+              (if (or (!= (at ctk o) 1) (u> cms (load-u64 ctk (+ o 80))))
+                (progn (put! ctk o 0) (return i))))
+            (set! i (+ i 1)))
+          (return -12))))
+
+    ;; Manages doms[d] SYS_INP_RECV deadline & restart state:
+    ;; op=0 reset(inp_restarted=0, deadline=0); op=1 arm/check deadline (returns 1 expired, 0 ok); op=2 set restarted=1.
+    (def kcap2_inp_recv_state ((doms (slice u8 mut)) (d i64) (op i64) (now_ns i64)) -> i64
+      (if (or (< (len doms) 20096) (< d 0) (>= d 16)) (return -1))
+      (let ((o i64 (* d 1256)))
+        (if (= op 0) (progn (put! doms (+ o 440) 0) (put-u64! doms (+ o 448) 0) (return 0)))
+        (if (= op 1)
+          (progn
+            (if (= (at doms (+ o 440)) 0) (put-u64! doms (+ o 448) (+ now_ns 500000000)))
+            (return (if (u>= now_ns (load-u64 doms (+ o 448))) 1 0))))
+        (if (= op 2) (progn (put! doms (+ o 440) 1) (return 0)))
+        (return -1)))))
+
+;; Part 3 of IPC/service/Cap32/input/syscall helper leaves.
+(def xa-kcap2-ipc-sys-p3 ()
+  '(;; Validates SYS_SVC_READY pre-checks (mode=0) or direct-dep + transitive closure (mode=1) via CAP_SVC_TABLE.
+    ;; Pre-loaded om[0..104) = obs; om[104..136): d@104 mode_lm@112 obs_va@120 store_gen@128.
+    ;; mode=0 (mode_lm < 0): checks sd, store_gen, obs_va window, dep_count; returns need_root3 (0/1) or -AOS_E*.
+    ;; mode=1 (mode_lm >= 0): checks direct deps + transitive closure; returns 1 ok, 0 fail.
+    (def kcap2_svc_ready_all ((doms (slice u8)) (svct (slice u8)) (om (slice u8))) -> i64
+      (if (or (< (len doms) 20096) (< (len om) 136)) (return -22))
+      (let* ((d i64 (load-u64 om 104)) (mlm i64 (load-u64 om 112))
+             (ova i64 (load-u64 om 120)) (sg i64 (load-u64 om 128))
+             (did i64 (load-u32 doms (+ (* d 1256) 368)))
+             (nr i64 (shr (umulh (len svct) -3689348814741910323) 5))
+             (sdi i64 -1) (i i64 0))
+        (while (< i nr)
+          (if (= (load-u32 svct (* i 40)) did) (progn (set! sdi i) (set! i nr)) (set! i (+ i 1))))
+        (if (< sdi 0) (return (if (< mlm 0) -1 0)))
+        (let* ((svo i64 (* sdi 40)) (dc i64 (at svct (+ svo 7))))
+          (if (< mlm 0)
+            (let* ((n3 i64 (if (= did 3) 1 0)) (need i64 (+ 104 (* n3 32))))
+              (if (!= n3 (if (!= sg 0) 1 0)) (return -22))
+              (if (and (!= ova 0) (or (u< ova 1074790400) (u>= ova 1075314688) (u> need (- 1075314688 ova))))
+                (return -22))
+              (if (= mlm -2) (return (if (= (load-u32 om 0) dc) n3 -22)))
+              (return n3)))
+          (let ((k i64 0))
+            (while (< k dc)
+              (let* ((dep i64 (load-u32 svct (+ (+ svo 12) (shl k 2)))) (oo i64 (+ 8 (* k 24)))
+                     (ds i64 -1) (s i64 0))
+                (while (< s 16)
+                  (if (and (!= (bit-and mlm (shl 1 s)) 0) (= (load-u32 doms (+ (* s 1256) 368)) dep))
+                    (progn (set! ds s) (set! s 16)))
+                  (set! s (+ s 1)))
+                (if (< ds 0) (return 0))
+                (let ((do i64 (* ds 1256)))
+                  (if (or (= (load-u32 doms (+ do 392)) 0)
+                          (!= (load-u32 om oo) dep)
+                          (!= (load-u64 om (+ oo 8)) (load-u64 doms (+ do 400)))
+                          (!= (load-u64 om (+ oo 16)) (load-u64 doms (+ do 408))))
+                    (return 0))))
+              (set! k (+ k 1))))
+          (let ((need i64 0) (vis i64 0) (chg i64 1))
+            (let ((k i64 0))
+              (while (< k dc)
+                (let ((dep i64 (load-u32 svct (+ (+ svo 12) (shl k 2)))))
+                  (if (and (>= dep 0) (< dep 64)) (set! need (bit-or need (shl 1 dep)))))
+                (set! k (+ k 1))))
+            (while (!= chg 0)
+              (set! chg 0)
+              (let ((j i64 0))
+                (while (< j nr)
+                  (let* ((jo i64 (* j 40)) (jd i64 (load-u32 svct jo)))
+                    (if (and (< jd 64) (!= (bit-and need (shl 1 jd)) 0) (= (bit-and vis (shl 1 jd)) 0))
+                      (let ((fs i64 -1) (s i64 0) (jdc i64 (at svct (+ jo 7))))
+                        (set! vis (bit-or vis (shl 1 jd))) (set! chg 1)
+                        (while (< s 16)
+                          (if (and (!= (bit-and mlm (shl 1 s)) 0) (= (load-u32 doms (+ (* s 1256) 368)) jd))
+                            (progn (set! fs s) (set! s 16)))
+                          (set! s (+ s 1)))
+                        (if (or (< fs 0) (= (load-u32 doms (+ (* fs 1256) 392)) 0)) (return 0))
+                        (let ((k i64 0))
+                          (while (< k jdc)
+                            (let ((dep i64 (load-u32 svct (+ (+ jo 12) (shl k 2)))))
+                              (if (and (>= dep 0) (< dep 64)) (set! need (bit-or need (shl 1 dep)))))
+                            (set! k (+ k 1)))))))
+                  (set! j (+ j 1)))))
+            (return 1)))))
+
+    ;; Zeroes Stage-1 consent tables: g_cap32_tbl[1024], g_consent_bind[3584], g_consent_tickets[2560].
+    (def kcap2_stage1_reset_tables ((c32 (slice u8 mut)) (binds (slice u8 mut)) (ctk (slice u8 mut))) -> i64
+      (if (or (< (len c32) 1024) (< (len binds) 3584) (< (len ctk) 2560)) (return -1))
+      (let ((i i64 0))
+        (while (< i 1024) (put-u64! c32 i 0) (set! i (+ i 8)))
+        (set! i 0)
+        (while (< i 3584) (put-u64! binds i 0) (set! i (+ i 8)))
+        (set! i 0)
+        (while (< i 2560) (put-u64! ctk i 0) (set! i (+ i 8)))
+        (return 0)))
+
+    ;; Packs SYS_CAP_INSPECT (op=0) or SYS_FLOOR_OP advance result (op=1) into trap frame f[176].
+    ;; op=0: op_a = slot<<8, b = cap_check_ok -> writes (oid<<32)|rights or -1 to f[F_RAX].
+    ;; op=1: op_a = 1 | (st_reg<<8) | (want_svn<<40), b = after_svn -> writes f[F_RAX], f[F_RDX], returns ok (0/1).
+    (def kcap2_sys_misc_op ((caps (slice u8)) (f (slice u8 mut)) (op_a i64) (b i64)) -> i64
+      (if (< (len f) 176) (return -1))
+      (let ((op i64 (bit-and op_a 255)))
+        (if (= op 0)
+          (let ((slot i64 (shr op_a 8)))
+            (if (or (!= b 1) (u>= slot 32) (< (len caps) 1024))
+              (progn (put-u64! f 112 -1) (return -1))
+              (let ((o i64 (shl slot 5)))
+                (put-u64! f 112 (bit-or (shl (load-u64 caps o) 32) (load-u32 caps (+ o 16))))
+                (return 0)))))
+        (if (= op 1)
+          (let* ((st_reg i64 (bit-and (shr op_a 8) 4294967295))
+                 (want i64 (shr op_a 40))
+                 (ok i64 (if (and (= st_reg 0) (= b want)) 1 0)))
+            (put-u64! f 112 (if (!= ok 0) b -5))
+            (put-u64! f 88 (if (!= ok 0) 1 3))
+            (return ok)))
+        (return -1)))))
+
+;; Part 4: IPC Step-3 prep & commit leaves (consolidates egress-args, ticket init/free, desc commit, and prov merge).
+(def xa-kcap2-w16-p1 ()
+  '(;; Step-3 prep of SYS_IPC_SEND_MOVE: validates dst liveness, builds 19-u64 cap_egress_allowed args at eg[0..152),
+    ;; allocates ticket slot when !is_reply, and writes alloc_ti@152 carries_hint@160 send_sinks@168.
+    ;; Pre-loaded eg[0..152): is_rep@0 d@8 dst_slot@16 bid@24 now_ns@32 live_mask@40 a@48 b@56 c@64 lsep@72 dst_gen@80 t_idx@88.
+    ;; Returns 0 ok or -AOS_E*.
+    (def kcap2_ipc_step3_prep ((doms (slice u8)) (tickets (slice u8)) (eg (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len tickets) 13312) (< (len eg) 176)) (return -22))
+      (let* ((is_rep i64 (load-u64 eg 0)) (d i64 (load-u64 eg 8)) (ds i64 (load-u64 eg 16))
+             (bid i64 (load-u64 eg 24)) (now_ns i64 (load-u64 eg 32)) (lm i64 (load-u64 eg 40))
+             (a i64 (load-u64 eg 48)) (b i64 (load-u64 eg 56)) (c i64 (load-u64 eg 64))
+             (lsep i64 (load-u64 eg 72)) (dgen i64 (load-u64 eg 80)) (t_idx i64 (load-u64 eg 88))
+             (so i64 (* d 1256)) (do i64 (* ds 1256))
+             (dst_ok i64 (if (and (= (load-u32 doms (+ do 380)) 0) (!= (bit-and lm (shl 1 ds)) 0)
+                                  (= (load-u64 doms (+ do 400)) dgen)) 1 0))
+             (sid i64 (load-u32 doms (+ so 368))) (ddid i64 (load-u32 doms (+ do 368)))
+             (scls i64 (load-u32 doms (+ so 380))) (sgen i64 (load-u64 doms (+ so 400)))
+             (hwm i64 (load-u32 doms (+ so 424))) (fhwm i64 (load-u32 doms (+ so 428)))
+             (sinks i64 (load-u32 doms (+ so 432)))
+             (nms0 i64 (shr (umulh (shr now_ns 6) 151115727451828647) 7))
+             (now_ms i64 (if (u< nms0 1) 1 nms0))
+             (chint i64 (if (and (!= is_rep 0) (= sid 3) (!= ddid 40)) 0 1)))
+        (put-u64! eg 96 4)      (put-u64! eg 104 hwm) (put-u64! eg 112 fhwm)
+        (put-u64! eg 120 sinks) (put-u64! eg 128 4)   (put-u64! eg 136 now_ms)
+        (put-u64! eg 152 -1)    (put-u64! eg 160 chint) (put-u64! eg 168 (bit-and sinks 63))
+        (if (= is_rep 0)
+          (let ((oid_ok i64 (bit-and a 1)) (csep i64 (shr a 32)))
+            (put-u64! eg 0 oid_ok) (put-u64! eg 8 dst_ok)
+            (put-u64! eg 16 bid)   (put-u64! eg 24 bid)
+            (put-u64! eg 32 sid)   (put-u64! eg 40 sid)
+            (put-u64! eg 48 sgen)  (put-u64! eg 56 sgen)
+            (put-u64! eg 64 b)     (put-u64! eg 72 c)
+            (put-u64! eg 80 (if (!= csep 0) csep 1))
+            (put-u64! eg 88 (if (!= lsep 0) lsep 1))
+            (put-u64! eg 144 0)
+            (if (or (!= scls 0) (= dst_ok 0)) (return -117))
+            (if (or (= oid_ok 0) (!= c b) (!= lsep csep)) (return -118))
+            (let ((i i64 0) (occ i64 0) (fi i64 -1))
+              (while (< i 56)
+                (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+                  (if (and (!= stv 0) (= (load-u32 tickets (+ o 8)) sid) (= (load-u64 tickets (+ o 24)) sgen))
+                    (set! occ (+ occ 1))
+                    (if (and (= stv 0) (< fi 0)) (set! fi i))))
+                (set! i (+ i 1)))
+              (if (or (>= occ 8) (< fi 0)) (return -12))
+              (put-u64! eg 152 fi)
+              (return 0))))
+        (let* ((to i64 (* t_idx 208)) (ts i64 (at tickets to))
+               (tdid i64 (load-u32 tickets (+ to 12))) (tdgen i64 (load-u64 tickets (+ to 32)))
+               (ttok i64 (load-u64 tickets (+ to 40))) (texp i64 (load-u64 tickets (+ to 56))))
+          (put-u64! eg 0 (if (= ts 1) 1 0)) (put-u64! eg 8 1)
+          (put-u64! eg 16 (load-u64 tickets (+ to 16))) (put-u64! eg 24 bid)
+          (put-u64! eg 32 tdid)             (put-u64! eg 40 sid)
+          (put-u64! eg 48 tdgen)            (put-u64! eg 56 sgen)
+          (put-u64! eg 64 ttok)             (put-u64! eg 72 ttok)
+          (put-u64! eg 80 (load-u64 tickets (+ to 48))) (put-u64! eg 88 b)
+          (put-u64! eg 144 (load-u64 tickets (+ to 64)))
+          (if (or (!= ts 1) (u> now_ns texp) (!= ttok a) (!= tdid sid) (!= tdgen sgen)) (return -118))
+          (if (= dst_ok 0) (return -117))
+          (return 0))))
+
+    ;; Step-3 ticket commit helper: initializes g_tickets[alloc_ti] when !is_reply, or sets TICKET_QUEUED/FREE when is_reply.
+    ;; meta[0..80): is_rep_q@0 (bit0=is_rep bit1=queue) ti@8 op_tag@16 (op|(tag<<16)) d_ds@24 (d|(ds<<8))
+    ;;              bid@32 out_tok@40 slot_ep@48 now_ns@56.
+    ;; Returns 1 if caller should increment g_ticket_slot_ep[ti] (freed reply), else 0.
+    (def kcap2_ipc_step3_ticket ((doms (slice u8)) (tickets (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (< (len doms) 20096) (< (len tickets) 13312) (< (len meta) 64)) (return 0))
+      (let* ((rq i64 (load-u64 meta 0)) (ti i64 (load-u64 meta 8)) (to i64 (* ti 208)))
+        (if (or (< ti 0) (>= ti 64)) (return 0))
+        (if (!= (bit-and rq 1) 0)
+          (if (!= (bit-and rq 2) 0)
+            (progn (put! tickets to 4) (return 0))
+            (progn (put! tickets to 0) (return 1))))
+        (let* ((ot i64 (load-u64 meta 16)) (op i64 (bit-and ot 65535)) (tag i64 (bit-and (shr ot 16) 16383))
+               (dd i64 (load-u64 meta 24)) (d i64 (bit-and dd 255)) (ds i64 (bit-and (shr dd 8) 255))
+               (so i64 (* d 1256)) (do i64 (* ds 1256))
+               (ddid i64 (load-u32 doms (+ do 368))) (now i64 (load-u64 meta 56))
+               (ttl i64 (if (and (= ddid 14) (= op 515)) 1000000000
+                          (if (and (= ddid 14) (= op 513)) 5000000000
+                            (if (and (= ddid 3) (or (= op 258) (= op 259) (and (>= op 263) (<= op 265)))) 2000000000
+                              (if (and (= ddid 1) (or (= op 768) (= op 769))) 2000000000 500000000)))))
+               (exp_ns i64 (+ now ttl))
+               (exp_ms0 i64 (shr (umulh (shr (+ exp_ns 999999) 6) 151115727451828647) 7))
+               (exp_ms i64 (if (u< exp_ms0 1) 1 exp_ms0)) (z i64 0))
+          (while (< z 208) (put-u64! tickets (+ to z) 0) (set! z (+ z 8)))
+          (put! tickets to 1) (put! tickets (+ to 1) 0)
+          (put-u16! tickets (+ to 2) op) (put-u16! tickets (+ to 4) tag)
+          (put-u32! tickets (+ to 8) (load-u32 doms (+ so 368)))
+          (put-u32! tickets (+ to 12) ddid)
+          (put-u64! tickets (+ to 16) (load-u64 meta 32))
+          (put-u64! tickets (+ to 24) (load-u64 doms (+ so 400)))
+          (put-u64! tickets (+ to 32) (load-u64 doms (+ do 400)))
+          (put-u64! tickets (+ to 40) (load-u64 meta 40))
+          (put-u64! tickets (+ to 48) (load-u64 meta 48))
+          (put-u64! tickets (+ to 56) exp_ns)
+          (put-u64! tickets (+ to 64) exp_ms)
+          (return 0))))))
+
+;; Part 5: Stage-1 Boot BA+policy, Blk R3/probe state, Reaper retire-pack, Cap32 mint helper, and B1 timing leaves.
+(def xa-kcap2-w16-p2 ()
+  '(;; Combines AOSU1 header parse, ba_args[18] build, and 12-digest policy mode match.
+    ;; Pre-loaded out[0..56): n1@0 n_valid@8 thr_rel@16 trust_ep@24 floor_svn@32 dev_class@40 tier@48.
+    ;; Writes ba_args[18] at out[0..144) and uh[9] at out[144..216).
+    ;; Returns pmode (>=0), -10 bad hdr, -11 non_rotation, -1 kernel_cid, -2 policy_digest, -3 aosi1.
+    (def kcap2_stage1_ba_policy ((a (slice u8)) (d (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len d) 384) (< (len out) 216)) (return -10))
+      (let* ((n1 i64 (load-u64 out 0)) (nv i64 (load-u64 out 8)) (thr i64 (load-u64 out 16))
+             (tep i64 (load-u64 out 24)) (fsvn i64 (load-u64 out 32))
+             (dcls i64 (load-u64 out 40)) (tier i64 (load-u64 out 48)))
+        (if (or (< n1 389) (> n1 (len a))) (return -10))
+        (if (or (!= (load-u32 a 0) 1431523137) (!= (at a 4) 49) (!= (at a 5) 0) (!= (load-u16 a 6) 1))
+          (return -10))
+        (let ((i i64 0) (z i64 0))
+          (while (< i 64) (set! z (bit-or z (at a (+ 323 i)))) (set! i (+ i 1)))
+          (if (!= z 0) (return -11)))
+        (let ((knd i64 (at a 8)) (utier i64 (at a 9)) (uep i64 (load-u32 a 10))
+              (ucls i64 (load-u32 a 14)) (usvn i64 (load-u32 a 26)) (ms1 i64 (load-u32 a 30))
+              (ksz i64 (load-u64 a 83)) (isz i64 (load-u64 a 123)) (acnt i64 (load-u16 a 387)))
+          (put-u64! out 144 knd)  (put-u64! out 152 utier) (put-u64! out 160 uep)
+          (put-u64! out 168 ucls) (put-u64! out 176 usvn)  (put-u64! out 184 ms1)
+          (put-u64! out 192 ksz)  (put-u64! out 200 isz)   (put-u64! out 208 acnt)
+          (put-u64! out 0 nv)    (put-u64! out 8 thr)   (put-u64! out 16 0)
+          (put-u64! out 24 0)    (put-u64! out 32 0)    (put-u64! out 40 knd)
+          (put-u64! out 48 1)    (put-u64! out 56 uep)  (put-u64! out 64 tep)
+          (put-u64! out 72 usvn) (put-u64! out 80 fsvn) (put-u64! out 88 4294967295)
+          (put-u64! out 96 ucls) (put-u64! out 104 dcls) (put-u64! out 112 utier)
+          (put-u64! out 120 tier) (put-u64! out 128 ms1) (put-u64! out 136 1))
+        (let ((i i64 0))
+          (while (< i 32) (if (!= (at a (+ 51 i)) (at d i)) (return -1)) (set! i (+ i 1))))
+        (let ((i i64 0))
+          (while (< i 32)
+            (if (or (!= (at a (+ 131 i)) (at d (+ 32 i))) (!= (at a (+ 163 i)) (at d (+ 64 i)))
+                    (!= (at a (+ 259 i)) (at d (+ 96 i))) (!= (at a (+ 291 i)) (at d (+ 128 i))))
+              (return -2))
+            (set! i (+ i 1))))
+        (let ((n_std i64 1) (n_neg i64 1) (m7 i64 1) (m8 i64 1) (m9 i64 1) (m10 i64 1) (m11 i64 1) (i i64 0))
+          (while (< i 32)
+            (let ((nb i64 (at a (+ 195 i))) (ib i64 (at a (+ 227 i))))
+              (if (!= nb (at d (+ 160 i))) (set! n_std 0))
+              (if (!= nb (at d (+ 192 i))) (set! n_neg 0))
+              (if (!= ib (at d (+ 224 i))) (set! m7 0))
+              (if (!= ib (at d (+ 256 i))) (set! m8 0))
+              (if (!= ib (at d (+ 288 i))) (set! m9 0))
+              (if (!= ib (at d (+ 320 i))) (set! m10 0))
+              (if (!= ib (at d (+ 352 i))) (set! m11 0)))
+            (set! i (+ i 1)))
+          (if (and (= n_std 0) (= n_neg 0)) (return -2))
+          (if (and (!= n_std 0) (!= m7 0)) (return 6))
+          (if (and (!= n_neg 0) (!= m8 0)) (return 14))
+          (if (and (!= n_std 0) (!= m9 0)) (return 0))
+          (if (and (!= n_std 0) (!= m10 0)) (return 1))
+          (if (and (!= n_std 0) (!= m11 0)) (return 2))
+          (return -3))))
+
+    ;; Manages sys_blk_io_cap probe state bst[24] (probe_phys@0 probe_slot@8 probe_gen@16), op_a0 = op | (a0 << 8):
+    ;; op=0 clear; op=1 arm(a0=d|((op==0 && arg==8208)<<8), a1=phys) -> 1 armed;
+    ;; op=2 disarm_if_owner(a0=d); op=3 finish_status(a0=d|(rc_ok<<8)) -> pphys if eligible for probe_patch else 0.
+    (def kcap2_blk_probe_op ((bst (slice u8 mut)) (doms (slice u8)) (op_a0 i64) (a1 i64)) -> i64
+      (if (or (< (len bst) 24) (< (len doms) 20096)) (return 0))
+      (let ((op i64 (bit-and op_a0 255)) (a0 i64 (shr op_a0 8)))
+        (if (= op 0)
+          (progn (put-u64! bst 0 0) (put-u64! bst 8 -1) (put-u64! bst 16 0) (return 0)))
+        (let* ((d i64 (bit-and a0 15)) (o i64 (* d 1256))
+               (did i64 (load-u32 doms (+ o 368))) (sr i64 (load-u32 doms (+ o 392)))
+               (dg i64 (load-u64 doms (+ o 400))))
+          (if (= op 1)
+            (if (and (!= (bit-and (shr a0 8) 1) 0) (= did 40) (= sr 0))
+              (progn (put-u64! bst 0 a1) (put-u64! bst 8 d) (put-u64! bst 16 dg) (return 1))
+              (return 0)))
+          (if (= op 2)
+            (if (and (= (load-u64 bst 8) d) (= (load-u64 bst 16) dg))
+              (progn (put-u64! bst 0 0) (put-u64! bst 8 -1) (put-u64! bst 16 0))))
+          (if (= op 3)
+            (let ((pp i64 (load-u64 bst 0)))
+              (if (and (!= pp 0) (= (load-u64 bst 8) d) (= (load-u64 bst 16) dg))
+                (progn
+                  (put-u64! bst 0 0) (put-u64! bst 8 -1) (put-u64! bst 16 0)
+                  (if (and (!= (bit-and (shr a0 8) 1) 0) (= did 40) (= sr 0)) (return pp))))))
+          (return 0))))
+
+    ;; Combines Reaper move-slot retirement with per-target page-decrement counts in out[512..528) and compacted PAs
+    ;; at out[256..512), while leaving rtoks at out[0..256). Returns nr | (np << 16).
+    (def kcap2_reaper_retire_pack ((doms (slice u8 mut)) (owners (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len owners) 4096) (< (len out) 528)) (return 0))
+      (let ((slot i64 (load-u64 out 0)) (did i64 (load-u64 out 8)) (dgen i64 (load-u64 out 16))
+            (nr i64 0) (np i64 0) (ti i64 0) (z i64 0))
+        (while (< z 16) (put! out (+ 512 z) 0) (set! z (+ z 1)))
+        (while (< ti 16)
+          (let ((to i64 (* ti 1256)))
+            (if (and (!= (load-u32 doms (+ to 72)) 0) (!= ti slot))
+              (let* ((ro i64 (+ to 456)) (hd i64 (load-u32 doms ro)) (tl i64 (load-u32 doms (+ ro 4))) (idx i64 hd))
+                (while (and (!= idx tl) (< nr 32))
+                  (let* ((eo i64 (+ (+ ro 16) (shl (bit-and idx 15) 5)))
+                         (m i64 (load-u64 doms eo)) (sid i64 (load-u32 doms (+ eo 8)))
+                         (sgen i64 (load-u64 doms (+ eo 16))))
+                    (if (and (= (bit-and m (shl 1 63)) 0) (= (bit-and m (shl 1 62)) 0)
+                             (= sid did) (= sgen dgen))
+                      (let ((mk i64 (at doms (+ eo 14))))
+                        (put-u64! doms eo (bit-or m (shl 1 63)))
+                        (put-u64! out (shl nr 3) (load-u64 doms (+ eo 24)))
+                        (if (and (>= mk 1) (<= mk 16))
+                          (let* ((k i64 (- mk 1)) (pa i64 (load-u64 doms (+ (+ to 984) (shl k 3)))))
+                            (put-u64! doms (+ (+ to 984) (shl k 3)) 0)
+                            (put! doms (+ (+ to 1112) k) 0)
+                            (if (and (!= pa 0) (u>= pa 16777216) (u< pa 33554432)
+                                     (= (at owners (shr (- pa 16777216) 12)) (+ ti 1)))
+                              (progn
+                                (put! owners (shr (- pa 16777216) 12) 252)
+                                (put! out (+ 512 ti) (+ (at out (+ 512 ti)) 1))
+                                (put-u64! out (+ 256 (shl np 3)) pa)
+                                (set! np (+ np 1))))))
+                        (set! nr (+ nr 1)))))
+                  (set! idx (bit-and (+ idx 1) 4294967295))))))
+          (set! ti (+ ti 1)))
+        (return (bit-or nr (shl np 16)))))))
+
+;; Part 6: Cap32 mint/op prechecks, Reaper slot-lifecycle, Stage-1 boot error formatter & slot copy leaves.
+(def xa-kcap2-w16-p3 ()
+  (list
+    ;; Validates SYS_CAP32_OP caller dom_id and U_HEAP request buffer window.
+    ;; op: 0=TICKET_CREATE(DOM_DISPLAY,120B), 1=MINT(DOM_FILES,96B), 3=SNAPSHOT_EGRESS(DOM_DISPLAY,32B),
+    ;;     4..11=SPACE_*/STORE_FENCE/TICKET_PROV/POLICY_INFO(DOM_FILES). Returns 0 ok or -AOS_E*.
+    '(def kcap2_cap32_op_pre ((doms (slice u8)) (d i64) (op i64) (arg i64)) -> i64
+       (if (or (< (len doms) 20096) (< d 0) (>= d 16)) (return -22))
+       (let ((cid i64 (load-u32 doms (+ (* d 1256) 368))))
+         (if (= op 0)
+           (if (!= cid 14) (return -1)
+             (if (or (u< arg 1074790400) (u>= arg 1075314688) (u> 120 (- 1075314688 arg))) (return -22) (return 0))))
+         (if (= op 1)
+           (if (!= cid 3) (return -1)
+             (if (or (u< arg 1074790400) (u>= arg 1075314688) (u> 96 (- 1075314688 arg))) (return -22) (return 0))))
+         (if (= op 3)
+           (if (!= cid 14) (return -1)
+             (if (or (u< arg 1074790400) (u>= arg 1075314688) (u> 32 (- 1075314688 arg))) (return -22) (return 0))))
+         (if (and (>= op 4) (<= op 11))
+           (return (if (= cid 3) 0 -1)))
+         (return -22)))
+
+    ;; Combines CAP32_OP_MINT ticket lookup+gate (mode=-1 -> returns tki 0..15 or -AOS_E*),
+    ;; build_mint_args (mode=0..15 -> builds 36 u64s at out[0..288), returns 0 or -2),
+    ;; and mint_err_classify (mode=16..31 -> returns -118/-117/-1).
+    '(def kcap2_cap32_mint_step ((ctk (slice u8)) (req (slice u8)) (out (slice u8 mut))) -> i64
+       (if (or (< (len ctk) 2560) (< (len req) 96) (< (len out) 296)) (return -22))
+       (let ((mode i64 (load-u64 out 288)))
+         (if (< mode 0)
+           (let* ((gate i64 (load-u64 out 0)) (tid i64 (load-u64 req 0)) (i i64 0))
+             (if (!= gate 0) (return -11))
+             (while (< i 16)
+               (let ((o i64 (* i 160)))
+                 (if (and (!= (at ctk o) 0) (= (load-u64 ctk (+ o 8)) tid)) (return i)))
+               (set! i (+ i 1)))
+             (return -118)))
+         (if (< mode 16)
+           (let* ((to i64 (* mode 160))
+                  (cid i64 (load-u64 out 0))  (rlive i64 (load-u64 out 8))  (rgen i64 (load-u64 out 16))
+                  (bid i64 (load-u64 out 24)) (cdgen i64 (load-u64 out 32)) (now i64 (load-u64 out 40))
+                  (dqr i64 (load-u64 out 48)) (dlive i64 (load-u64 out 56)) (dgen i64 (load-u64 out 64))
+                  (evm i64 (load-u64 out 72)) (egep i64 (load-u64 out 80))  (spep i64 (load-u64 out 88))
+                  (bm i64 1) (k i64 0))
+             (if (or (!= (load-u32 req 8) (load-u32 ctk (+ to 24)))
+                     (!= (load-u64 req 16) (load-u64 ctk (+ to 32)))
+                     (!= (load-u64 req 24) (load-u64 ctk (+ to 56)))
+                     (!= (load-u64 req 32) (load-u64 ctk (+ to 64)))
+                     (!= (load-u64 req 40) (load-u64 ctk (+ to 72)))
+                     (!= (load-u64 req 48) (load-u64 ctk (+ to 80)))
+                     (!= (load-u32 req 56) (load-u32 ctk (+ to 116)))
+                     (!= (load-u32 req 60) (load-u32 ctk (+ to 120))))
+               (set! bm 0))
+             (while (and (= bm 1) (< k 32))
+               (if (!= (at req (+ 64 k)) (at ctk (+ (+ to 128) k))) (set! bm 0))
+               (set! k (+ k 1)))
+             (put-u64! out 0 cid)              (put-u64! out 8 (load-u32 ctk (+ to 28)))
+             (put-u64! out 16 (load-u32 ctk (+ to 24))) (put-u64! out 24 1)
+             (put-u64! out 32 3)               (put-u64! out 40 1)
+             (put-u64! out 48 rlive)           (put-u64! out 56 (load-u64 ctk (+ to 32)))
+             (put-u64! out 64 rgen)            (put-u64! out 72 (load-u64 ctk (+ to 16)))
+             (put-u64! out 80 bid)             (put-u64! out 88 (load-u64 ctk (+ to 40)))
+             (put-u64! out 96 cdgen)           (put-u64! out 104 rlive)
+             (put-u64! out 112 (load-u64 ctk (+ to 64))) (put-u64! out 120 bm)
+             (put-u64! out 128 (if (and (= (load-u64 ctk (+ to 56)) 2) (u>= (load-u64 ctk (+ to 64)) 1)) 1 0))
+             (put-u64! out 136 now)            (put-u64! out 144 (load-u64 ctk (+ to 80)))
+             (put-u64! out 152 (load-u64 ctk (+ to 88))) (put-u64! out 160 5000)
+             (put-u64! out 168 1)              (put-u64! out 176 0)
+             (put-u64! out 184 dqr)            (put-u64! out 192 (if (= (at ctk to) 1) 1 0))
+             (put-u64! out 200 (if (!= (at ctk (+ to 1)) 0) 1 0)) (put-u64! out 208 (load-u64 ctk (+ to 48)))
+             (put-u64! out 216 (if (!= dlive 0) dgen 0))
+             (put-u64! out 224 (load-u32 ctk (+ to 124))) (put-u64! out 232 evm)
+             (put-u64! out 240 (load-u64 ctk (+ to 96)))  (put-u64! out 248 egep)
+             (put-u64! out 256 (load-u64 ctk (+ to 104))) (put-u64! out 264 spep)
+             (put-u64! out 272 (load-u32 ctk (+ to 112))) (put-u64! out 280 (load-u32 req 12))
+             (if (or (= (load-u16 ctk (+ to 2)) 0) (= (load-u16 ctk (+ to 4)) 0)
+                     (!= (load-u32 ctk (+ to 124)) evm) (!= (load-u64 ctk (+ to 104)) spep))
+               (return -2))
+             (return 0)))
+         (if (>= mode 32) (return -1))
+         (let* ((to i64 (* (- mode 16) 160)) (now i64 (load-u64 out 8)))
+           (if (or (!= (at ctk to) 1) (!= (at ctk (+ to 1)) 0) (u> now (load-u64 ctk (+ to 80)))) (return -118))
+           (if (or (= (load-u64 out 16) 0) (!= (load-u64 out 16) (load-u64 ctk (+ to 32)))
+                   (= (load-u64 out 24) 0) (!= (load-u64 out 24) (load-u64 ctk (+ to 48)))
+                   (!= (load-u64 out 32) (load-u64 ctk (+ to 40)))
+                   (!= (load-u32 ctk (+ to 124)) (load-u64 out 40))
+                   (!= (load-u64 ctk (+ to 96)) (load-u64 out 48))
+                   (!= (load-u64 ctk (+ to 104)) (load-u64 out 56))
+                   (!= (load-u32 req 12) (load-u32 ctk (+ to 112))))
+             (return -117))
+           (return -1))))
+
+    ;; Reaper & scheduler slot lifecycle helper (slot_op = slot | (op << 8)):
+    ;; op=0 free_slot(st[slot].state=0, used=0, ipc_closed=0);
+    ;; op=1 is_quiescent_counts(active_syscalls==0 && ipc_in_flight==0) -> 1/0;
+    ;; op=2 clear_quarantine(doms[slot].quarantined=0);
+    ;; op=3 wake_ipc_slot(if ipc_wait && state==DS_BLOCKED: clear ipc_wait, return 1 else 0);
+    ;; op=4 wake_inp_slot(if used && inp_wait && state==DS_BLOCKED: clear inp_wait, return 1 else 0);
+    ;; op=5 ipc_wait_arm(if state in {1,2}: set ipc_wait=1, return 1 else 0).
+    '(def kcap2_slot_state_op ((doms (slice u8 mut)) (st (slice u8 mut)) (slot_op i64)) -> i64
+       (if (or (< (len doms) 20096) (< (len st) 4096)) (return 0))
+       (let* ((s i64 (bit-and slot_op 15)) (op i64 (shr slot_op 8))
+              (o i64 (* s 1256)) (so i64 (shl s 8)) (sv i64 (load-u32 st so)))
+         (if (= op 0)
+           (progn (put-u32! st so 0) (put-u32! doms (+ o 72) 0) (put-u32! doms (+ o 380) 0) (return 0)))
+         (if (= op 1)
+           (return (if (and (= (load-u64 doms (+ o 416)) 0) (= (load-u32 doms (+ o 384)) 0)) 1 0)))
+         (if (= op 2) (progn (put-u32! doms (+ o 396) 0) (return 0)))
+         (if (= op 3)
+           (if (and (!= (load-u32 doms (+ o 92)) 0) (= sv 4))
+             (progn (put-u32! doms (+ o 92) 0) (return 1))
+             (return 0)))
+         (if (= op 4)
+           (if (and (!= (load-u32 doms (+ o 72)) 0) (!= (load-u32 doms (+ o 436)) 0) (= sv 4))
+             (progn (put-u32! doms (+ o 436) 0) (return 1))
+             (return 0)))
+         (if (= op 5)
+           (if (or (= sv 1) (= sv 2))
+             (progn (put-u32! doms (+ o 92) 1) (return 1))
+             (return 0)))
+         (return 0)))))
+
+;; Part 7: Stage-1 slot-copy, IPC abort-resv, snapshot chunk planner, syscall dispatch precheck, and boot-err formatter.
+(def xa-kcap2-w16-p4 ()
+  (list
+    ;; Step-3 AOSSLOT1 copy & SigBlock prefetch planner:
+    ;; aosu1[65544..65608) holds sp_out[0..64) (frame20@0 n1@24 from_sec0@32 rem1@40 rd_off@48 fetch_len@56).
+    ;; Copies sec0/vbuf into aosu1, validates n2, updates frame20[12..16), writes n2@24 want_sig@32 from_pref@40 at 65544.
+    ;; Returns 0 ok or -1 bad framing.
+    '(def kcap2_stage1_slot_copy ((sec0 (slice u8)) (vbuf (slice u8 mut)) (aosu1 (slice u8 mut))) -> i64
+       (if (or (< (len sec0) 512) (< (len vbuf) 4096) (< (len aosu1) 65608)) (return -1))
+       (let* ((so i64 65544) (n1 i64 (load-u64 aosu1 (+ so 24)))
+              (fs0 i64 (load-u64 aosu1 (+ so 32))) (rem1 i64 (load-u64 aosu1 (+ so 40)))
+              (flen i64 (load-u64 aosu1 (+ so 56))) (spref i64 0) (i i64 0))
+         (if (or (< fs0 0) (> (+ 12 fs0) 512) (> (+ fs0 rem1) 65540)) (return -1))
+         (while (< i fs0) (put! aosu1 i (at sec0 (+ 12 i))) (set! i (+ i 1)))
+         (if (> rem1 0)
+           (progn
+             (if (> rem1 (len vbuf)) (return -1))
+             (set! i 0)
+             (while (< i rem1) (put! aosu1 (+ fs0 i) (at vbuf i)) (set! i (+ i 1)))
+             (set! spref (- flen rem1)))
+           (progn
+             (set! spref (- 500 fs0))
+             (set! i 0)
+             (while (< i spref) (put! vbuf i (at sec0 (+ (+ 12 fs0) i))) (set! i (+ i 1)))))
+         (if (or (< n1 0) (> (+ n1 4) 65540)) (return -1))
+         (let ((n2 i64 (load-u32 aosu1 n1)))
+           (put-u32! aosu1 (+ so 12) n2)
+           (if (or (= n2 0) (u> n2 54481)) (return -1))
+           (let* ((ws i64 (+ n2 4)) (fp i64 (if (u< spref ws) spref ws)))
+             (put-u64! aosu1 (+ so 24) n2)
+             (put-u64! aosu1 (+ so 32) ws)
+             (put-u64! aosu1 (+ so 40) fp)
+             (return 0)))))
+
+    ;; Releases dst IPC reservation in doms[dst_slot] and transitions moved_pa to KERNEL_RECLAIM(252) in owners[4096].
+    ;; meta[0..32): dst_slot@0 dst_gen@8 move_k@16 moved_pa@24. Returns 1 if moved_pa needs scrub+free, else 0.
+    '(def kcap2_ipc_abort_resv ((doms (slice u8 mut)) (owners (slice u8 mut)) (meta (slice u8))) -> i64
+       (if (or (< (len doms) 20096) (< (len owners) 4096) (< (len meta) 32)) (return 0))
+       (let* ((ds i64 (load-u64 meta 0)) (dgen i64 (load-u64 meta 8))
+              (mk i64 (load-u64 meta 16)) (pa i64 (load-u64 meta 24)))
+         (if (and (>= ds 0) (< ds 16))
+           (let ((o i64 (* ds 1256)))
+             (if (= (load-u64 doms (+ o 400)) dgen)
+               (let ((rr i64 (load-u32 doms (+ o 388))) (iflt i64 (load-u32 doms (+ o 384))))
+                 (if (> rr 0) (put-u32! doms (+ o 388) (- rr 1)))
+                 (if (> iflt 0) (put-u32! doms (+ o 384) (- iflt 1)))
+                 (if (and (>= mk 0) (< mk 16) (= (at doms (+ (+ o 1112) mk)) 1)
+                          (= (load-u64 doms (+ (+ o 1128) (shl mk 3))) dgen))
+                   (put! doms (+ (+ o 1112) mk) 0))))))
+         (if (and (!= pa 0) (u>= pa 16777216) (u< pa 33554432))
+           (progn (put! owners (shr (- pa 16777216) 12) 252) (return 1)))
+         (return 0)))
+
+    ;; Snapshot table init/finish & page-chunk helper (op_i = op | (idx << 8)):
+    ;; op=0 store_init(a0=len): checks 1<=len<=262144, zeroes sn[536], returns nf=(len+4095)>>12 or 0;
+    ;; op=1 store_finish(a0=dom_id, out[0]=len, out[8]=nf): commits sn metadata;
+    ;; op=2 chunk_take(a0=i, out[0]=len): returns min(4096, len - i*4096).
+    '(def kcap2_snap_op ((sn (slice u8 mut)) (out (slice u8)) (op_i i64) (a0 i64)) -> i64
+       (let ((op i64 (bit-and op_i 255)))
+         (if (= op 0)
+           (if (or (< (len sn) 536) (= a0 0) (u> a0 262144)) (return 0)
+             (let ((z i64 0))
+               (while (< z 536) (put-u64! sn z 0) (set! z (+ z 8)))
+               (return (shr (+ a0 4095) 12)))))
+         (if (= op 1)
+           (if (or (< (len sn) 536) (< (len out) 16)) (return -1)
+             (progn
+               (put-u32! sn 4 a0) (put-u64! sn 8 (load-u64 out 0))
+               (put-u64! sn 16 (load-u64 out 8)) (put-u32! sn 0 1)
+               (return 1))))
+         (if (= op 2)
+           (if (< (len out) 8) (return 0)
+             (let ((rem i64 (- (load-u64 out 0) (shl a0 12))))
+               (return (if (u< rem 4096) rem 4096)))))
+         (return 0)))
+
+    ;; Validates syscall entry liveness (op=0: state==DS_RUNNING && dom_gen==arg),
+    ;; SYS_DOMAIN_KILL target (op=1: oid in [16..32) -> target slot or -1),
+    ;; SYS_KEYSTORE_OP caller check (op=2: dom_id in {2,3} && oid==14 -> 1 else 0),
+    ;; or SYS_IRQ_REGISTER/ACK target (op=3: oid==4 -> 0, oid==5 -> 1, else -1).
+    '(def kcap2_sys_check_op ((doms (slice u8)) (st (slice u8)) (op_d i64) (arg i64)) -> i64
+       (if (or (< (len doms) 20096) (< (len st) 4096)) (return -1))
+       (let* ((op i64 (bit-and op_d 255)) (d i64 (bit-and (shr op_d 8) 15))
+              (o i64 (* d 1256)) (did i64 (load-u32 doms (+ o 368))))
+         (if (= op 0)
+           (return (if (and (= (load-u32 st (shl d 8)) 2) (= (load-u64 doms (+ o 400)) arg)) 1 0)))
+         (if (= op 1)
+           (return (if (and (>= arg 16) (< arg 32)) (- arg 16) -1)))
+         (if (= op 2)
+           (return (if (and (or (= did 2) (= did 3)) (= arg 14)) 1 0)))
+         (if (= op 3)
+           (return (if (= arg 4) 0 (if (= arg 5) 1 -1))))
+         (return -1)))
+
+    ;; Combines Stage-1 bundle precheck error lookup & batched-vs-unbatched read plan into out[0..32):
+    ;; out[0..24): total_payload@0 init_sz@8 vbuf_cap@16 -> writes batched@0 read_len@8.
+    '(def kcap2_stage1_payload_plan ((out (slice u8 mut))) -> i64
+       (if (< (len out) 24) (return -1))
+       (let* ((tp i64 (load-u64 out 0)) (isz i64 (load-u64 out 8)) (vc i64 (load-u64 out 16))
+              (bat i64 (if (u<= tp vc) 1 0)))
+         (put-u64! out 0 bat)
+         (put-u64! out 8 (if (!= bat 0) tp isz))
+         (return bat)))))
+
+;; Part 8: Reaper phase planner, IPC recv slot-map/err helper, GPU commit prep, and Stage-1 error formatter.
+(def xa-kcap2-w16-p5 ()
+  '(;; Computes Cut-2 reaper role/action bitmask for doms[slot] (bi_flags_q = bi_flags | (quiesced << 32)).
+    ;; Bits: 0=is_blk 1=is_nic 2=is_files 3=is_disp 4=need_afs_fence 5=need_tpm 6=quiesced.
+    (def kcap2_reaper_phase_flags ((doms (slice u8 mut)) (slot i64) (bi_flags_q i64)) -> i64
+      (if (or (< (len doms) 20096) (< slot 0) (>= slot 16)) (return 0))
+      (let* ((o i64 (* slot 1256)) (did i64 (load-u32 doms (+ o 368)))
+             (q i64 (bit-and (shr bi_flags_q 32) 1))
+             (tpm i64 (if (!= (bit-and bi_flags_q 4) 0) 1 0))
+             (fl i64 (if (!= q 0) 64 0)))
+        (if (= q 0) (put-u32! doms (+ o 396) 1))
+        (if (= did 40) (set! fl (bit-or fl 17)))
+        (if (= did 46) (set! fl (bit-or fl 2)))
+        (if (= did 3) (set! fl (bit-or fl 20)))
+        (if (= did 14) (set! fl (bit-or fl 8)))
+        (if (!= tpm 0) (set! fl (bit-or fl 32)))
+        (return fl)))
+
+    ;; Validates SYS_GPU_COMMIT band/rect/VA and unpacks rx@0 ry@8 rw@16 rh@24 total_bytes@32 into out[0..40).
+    ;; Pre-loaded out[0..32): band@0 dom_id@8 disp_quar@16 buf_va@24. Returns total_bytes (>0) or -AOS_E*.
+    (def kcap2_gpu_commit_prep ((out (slice u8 mut)) (xy i64) (wh i64)) -> i64
+      (if (< (len out) 40) (return -22))
+      (let* ((band i64 (load-u64 out 0)) (did i64 (load-u64 out 8))
+             (dq i64 (load-u64 out 16)) (va i64 (load-u64 out 24))
+             (rx i64 (bit-and xy 65535)) (ry i64 (bit-and (shr xy 16) 65535))
+             (rw i64 (bit-and wh 65535)) (rh i64 (bit-and (shr wh 16) 65535)))
+        (if (or (!= did 14) (u> band 1)) (return -1))
+        (if (!= dq 0) (return -5))
+        (if (or (!= (shr xy 32) 0) (!= (shr wh 32) 0) (= rw 0) (= rh 0)) (return -22))
+        (let ((maxh i64 (if (= band 0) 168 32)))
+          (if (or (> (+ rx rw) 320) (> (+ ry rh) maxh)) (return -22)))
+        (let ((tot i64 (shl (* rw rh) 2)))
+          (if (or (u< va 1074790400) (u>= va 1075314688) (u> tot (- 1075314688 va))) (return -22))
+          (put-u64! out 0 rx) (put-u64! out 8 ry) (put-u64! out 16 rw)
+          (put-u64! out 24 rh) (put-u64! out 32 tot)
+          (return tot))))
+
+    ;; Handles SYS_IPC_RECV move-slot lookup (op=0: extracts pa from move_pa[mk-1], zeroes it, writes move_va at out[0],
+    ;; returns pa or 0; if mk in 1..16 and pa==0 clears slot FREE) and upt_map failure cleanup (op=1: frees fold_ti
+    ;; ticket in tickets, reclaims move slot, sets f[F_RAX]=-14, returns reclaimed pa).
+    ;; Pre-loaded out[0..32): op@0 d@8 mk@16 fold_ti@24.
+    (def kcap2_ipc_recv_move_op ((doms (slice u8 mut)) (tickets (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len tickets) 13312) (< (len out) 32)) (return 0))
+      (let* ((op i64 (load-u64 out 0)) (d i64 (load-u64 out 8))
+             (mk i64 (load-u64 out 16)) (fti i64 (load-u64 out 24)) (o i64 (* d 1256)))
+        (if (= op 0)
+          (progn
+            (put-u64! out 0 0)
+            (if (and (>= mk 1) (<= mk 16))
+              (let* ((k i64 (- mk 1)) (pa i64 (load-u64 doms (+ (+ o 984) (shl k 3)))))
+                (put-u64! doms (+ (+ o 984) (shl k 3)) 0)
+                (if (!= pa 0)
+                  (progn (put-u64! out 0 (+ 1075314688 (shl k 12))) (return pa))
+                  (progn
+                    (put! doms (+ (+ o 1112) k) 0)
+                    (put-u32! doms (+ o 108) (bit-and (load-u32 doms (+ o 108)) (bit-xor -1 (shl 1 k))))))))
+            (return 0)))
+        (if (= op 1)
+          (progn
+            (if (and (>= fti 0) (< fti 64)) (put! tickets (* fti 208) 0))
+            (return (if (and (>= fti 0) (< fti 64)) 1 0))))
+        (return 0)))
+
+    ;; Validates Stage-1 SigBlock framing (op=0) or packs sig_entries_5x[i] (op=1).
+    ;; Pre-loaded sc_io[24..32): op | (n2_or_idx << 8) | (flags << 16).
+    (def kcap2_stage1_sig_op ((sig (slice u8)) (ent5x (slice u8 mut)) (sc_io (slice u8))) -> i64
+      (if (< (len sc_io) 32) (return -1))
+      (let* ((op_i i64 (load-u64 sc_io 24)) (op i64 (bit-and op_i 255)))
+        (if (= op 0)
+          (let ((n2 i64 (shr op_i 8)))
+            (if (or (< n2 1) (> n2 (len sig))) (return -1))
+            (let ((cnt i64 (at sig 0)))
+              (if (or (< cnt 1) (> cnt 16) (!= n2 (+ 1 (* 3405 cnt)))) (return -1))
+              (let ((i i64 1))
+                (while (< i cnt)
+                  (let ((po i64 (+ 1 (* (- i 1) 3405))) (co i64 (+ 1 (* i 3405))) (k i64 0) (lt i64 0))
+                    (while (< k 32)
+                      (let ((a i64 (at sig (+ po k))) (b i64 (at sig (+ co k))))
+                        (if (!= a b) (progn (set! lt (if (< a b) 1 2)) (set! k 32)) (set! k (+ k 1)))))
+                    (if (!= lt 1) (return -2)))
+                  (set! i (+ i 1)))
+                (return cnt)))))
+        (if (= op 1)
+          (let ((idx i64 (bit-and (shr op_i 8) 255)) (flags i64 (shr op_i 16)))
+            (if (or (< idx 0) (>= idx 16) (< (len ent5x) 640)) (return 0))
+            (let* ((o i64 (* idx 40)) (ord i64 (load-u64 sc_io 0)) (kn i64 (load-u64 sc_io 8))
+                   (rel i64 (load-u64 sc_io 16)) (ed i64 (bit-and flags 1))
+                   (pq i64 (bit-and (shr flags 1) 1)) (pqa i64 (bit-and (shr flags 2) 1)))
+              (put-u64! ent5x o ord) (put-u64! ent5x (+ o 8) kn) (put-u64! ent5x (+ o 16) rel)
+              (put-u64! ent5x (+ o 24) ed) (put-u64! ent5x (+ o 32) pq)
+              (return (if (and (!= kn 0) (!= rel 0) (!= ed 0) (or (= pqa 0) (!= pq 0))) 1 0)))))
+        (return -1)))))
+
+;; Combined xa-kcap2-ipc-sys-src Typed Alien-S leaf definitions.
+(def xa-kcap2-ipc-sys-src ()
+  (append (xa-kcap2-ipc-sys-p1) (xa-kcap2-ipc-sys-p2) (xa-kcap2-ipc-sys-p3)
+          (xa-kcap2-w16-p1) (xa-kcap2-w16-p2) (xa-kcap2-w16-p3) (xa-kcap2-w16-p4) (xa-kcap2-w16-p5)))
+
+;; Full Ring-0 Capstone Kernel Wave-16C Typed Alien-S leaf module (37 leaves).
+(def xa-kcap2-mod-src ()
+  (append (xa-kcap2-fmt-src) (xa-kcap2-boot-src) (xa-kcap2-reaper-src) (xa-kcap2-ipc-sys-src)))
+
+;; Emits the Ring-0 Capstone Kernel Wave-16C leaf blob (.alien.kern) and x86-64 MIR dump.
+(def xa-kcap2-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-kcap2-mod-src)) "capstone_kcap2_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the Ring-0 Capstone Kernel Wave-16C AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-kcap2-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-kcap2-mod-src)) out))

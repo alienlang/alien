@@ -1,0 +1,252 @@
+;;; AlienOS Unified Ring-3 Test Program freestanding Typed Alien-S leaves (capstone_uprog_leaves.aln).
+;;; Emitted into .text.alien_uprog and linked into the Ring-3 test ELFs (bench, fpu, spawner, child,
+;;; irqio, mover). Pure Typed Alien-S (no heap, no FP/SIMD/x87, <= 6 flattened ABI words, empty
+;;; constant pool) verified --strict-unpriv on both x86-64 and AArch64.
+
+;; Line formatting helpers (signed decimal, 64-bit hex, template formatter) shared by Ring-3 test ELFs.
+(def xa-uprog-fmt-src ()
+  '(;; Appends signed 64-bit decimal val into out at pos; returns updated pos.
+    (def uprog_put_dec ((out (slice u8 mut)) (pos i64) (val i64)) -> i64
+      (let ((lim i64 (len out)) (p i64 pos) (v i64 val))
+        (if (>= p lim) (return p))
+        (if (< v 0) (progn (put! out p 45) (set! p (+ p 1)) (set! v (- 0 v))))
+        (if (= v 0) (progn (if (< p lim) (progn (put! out p 48) (set! p (+ p 1)))) (return p)))
+        (let ((start i64 p) (n i64 0))
+          (while (and (!= v 0) (< (+ start n) lim))
+            (let* ((q i64 (shr (umulh v -3689348814741910323) 3))
+                   (rem i64 (- v (* q 10))))
+              (put! out (+ start n) (+ 48 rem))
+              (set! n (+ n 1)) (set! v q)))
+          (let ((l i64 start) (r i64 (- (+ start n) 1)))
+            (while (< l r)
+              (let ((tmp i64 (at out l)))
+                (put! out l (at out r)) (put! out r tmp))
+              (set! l (+ l 1)) (set! r (- r 1))))
+          (return (+ start n)))))
+
+    ;; Appends "0x" + 16 lowercase hex digits of val into out at pos; returns updated pos.
+    (def uprog_put_hex ((out (slice u8 mut)) (pos i64) (val i64)) -> i64
+      (let ((lim i64 (len out)) (p i64 pos) (sh i64 60))
+        (if (< (+ p 2) (+ lim 1)) (progn (put! out p 48) (put! out (+ p 1) 120) (set! p (+ p 2))))
+        (while (and (>= sh 0) (< p lim))
+          (let ((d i64 (bit-and (shr val sh) 15)))
+            (put! out p (if (< d 10) (+ 48 d) (+ 87 d)))
+            (set! p (+ p 1)) (set! sh (- sh 4))))
+        (return p)))
+
+    ;; Formats tpl into out substituting %d (signed i64), %x (0x16hex), %o (ok/bad), %c (clean/leak) from vals.
+    (def uprog_leaf_fmt ((out (slice u8 mut)) (tpl (slice u8)) (vals (slice u8))) -> i64
+      (let ((ol i64 (len out)) (tl i64 (len tpl)) (vl i64 (len vals)) (p i64 0) (i i64 0) (vi i64 0))
+        (while (and (< i tl) (< p ol))
+          (let ((c i64 (at tpl i)))
+            (if (and (= c 37) (< (+ i 1) tl) (<= (+ vi 8) vl))
+              (let ((sp i64 (at tpl (+ i 1))) (v i64 (load-u64 vals vi)))
+                (set! vi (+ vi 8)) (set! i (+ i 2))
+                (if (= sp 100) (set! p (call-leaf uprog_put_dec out p v))
+                  (if (= sp 120) (set! p (call-leaf uprog_put_hex out p v))
+                    (if (= sp 111)
+                      (if (!= v 0)
+                        (if (<= (+ p 2) ol) (progn (put! out p 111) (put! out (+ p 1) 107) (set! p (+ p 2))))
+                        (if (<= (+ p 3) ol) (progn (put! out p 98) (put! out (+ p 1) 97) (put! out (+ p 2) 100) (set! p (+ p 3)))))
+                      (if (= sp 99)
+                        (if (!= v 0)
+                          (if (<= (+ p 5) ol)
+                            (progn (put! out p 99) (put! out (+ p 1) 108) (put! out (+ p 2) 101) (put! out (+ p 3) 97) (put! out (+ p 4) 110) (set! p (+ p 5))))
+                          (if (<= (+ p 4) ol)
+                            (progn (put! out p 108) (put! out (+ p 1) 101) (put! out (+ p 2) 97) (put! out (+ p 3) 107) (set! p (+ p 4))))))))))
+              (progn (put! out p c) (set! p (+ p 1)) (set! i (+ i 1))))))
+        (return p)))))
+
+;; FPU entry-state probe, lane initializer, reference chain verifier, spawner and child evaluators.
+(def xa-uprog-fpu-cap-src ()
+  '(;; Checks entry_fpu[0..528) for zeroed XMM/YMM_hi and default MXCSR/FCW; writes [ok, avx, bad, mxcsr, fcw] to out[0..40).
+    (def uprog_leaf_fpu_probe ((ef (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len ef) 528) (< (len out) 40)) (return 0))
+      (let* ((hw i64 (load-u64 ef 520)) (avx i64 (if (!= (bit-and hw 1) 0) 1 0))
+             (mx i64 (load-u32 ef 512)) (fcw i64 (bit-and (load-u32 ef 516) 65535))
+             (bad i64 0) (i i64 0))
+        (while (< i 32)
+          (if (!= (load-u64 ef (* i 8)) 0) (set! bad (+ bad 1)))
+          (if (and (!= avx 0) (!= (load-u64 ef (+ 256 (* i 8))) 0)) (set! bad (+ bad 1)))
+          (set! i (+ i 1)))
+        (let ((ok i64 (if (and (= bad 0) (= mx 8064) (= fcw 895)) 1 0)))
+          (put-u64! out 0 ok) (put-u64! out 8 avx) (put-u64! out 16 bad)
+          (put-u64! out 24 mx) (put-u64! out 32 fcw)
+          (return ok))))
+
+    ;; Initializes FPU stress state[0..512) (128 u32) and ref[0..256) (64 u32) from seed.
+    (def uprog_leaf_fpu_init ((st (slice u8 mut)) (ref (slice u8 mut)) (seed i64)) -> i64
+      (if (or (< (len st) 512) (< (len ref) 256)) (return -1))
+      (let ((i i64 0))
+        (while (< i 16)
+          (let ((j i64 0))
+            (while (< j 4)
+              (let* ((idx i64 (+ (* i 4) j))
+                     (v0 i64 (bit-and (+ (+ (* seed 2654435761) (* i 16)) (+ (* j 4) 1)) 4294967295))
+                     (vh i64 (bit-and (bit-xor (bit-xor (shl seed 16) idx) 2779096485) 4294967295)))
+                (put-u32! st (* idx 4) v0)
+                (put-u32! ref (* idx 4) v0)
+                (put-u32! st (+ 256 (* idx 4)) vh))
+              (set! j (+ j 1))))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Runs iters reference chain on ref[0..256), compares against st[0..512), writes [sum, want, ok] to args[32..56).
+    ;; args[0..56): seed@0 iters@8 avx@16 x87@24 sum@32 want@40 ok@48.
+    (def uprog_leaf_fpu_verify ((st (slice u8)) (ref (slice u8 mut)) (args (slice u8 mut))) -> i64
+      (if (or (< (len st) 512) (< (len ref) 256) (< (len args) 56)) (return 0))
+      (let* ((seed i64 (load-u64 args 0)) (iters i64 (load-u64 args 8))
+             (avx i64 (load-u64 args 16)) (x87 i64 (load-u64 args 24))
+             (it i64 0))
+        (while (< it iters)
+          (let ((i i64 0))
+            (while (< i 60)
+              (let ((a i64 (load-u32 ref (* i 4))) (b i64 (load-u32 ref (* (+ i 4) 4))))
+                (put-u32! ref (* i 4) (bit-and (+ a b) 4294967295)))
+              (set! i (+ i 1))))
+          (let ((j i64 0))
+            (while (< j 4)
+              (let ((a i64 (load-u32 ref (* (+ 60 j) 4))) (b i64 (load-u32 ref (* j 4))))
+                (put-u32! ref (* (+ 60 j) 4) (bit-and (+ a b) 4294967295)))
+              (set! j (+ j 1))))
+          (set! it (+ it 1)))
+        (let ((ok i64 (if (= x87 (+ seed iters)) 1 0)) (sum i64 0) (want i64 0) (k i64 0))
+          (while (< k 64)
+            (let ((sv i64 (load-u32 st (* k 4))) (rv i64 (load-u32 ref (* k 4))))
+              (if (!= sv rv) (set! ok 0))
+              (set! sum (bit-and (+ sum sv) 4294967295))
+              (set! want (bit-and (+ want rv) 4294967295))
+              (if (!= avx 0)
+                (let ((sh i64 (load-u32 st (+ 256 (* k 4))))
+                      (eh i64 (bit-and (bit-xor (bit-xor (shl seed 16) k) 2779096485) 4294967295)))
+                  (if (!= sh eh) (set! ok 0))
+                  (set! sum (bit-and (+ sum sh) 4294967295))
+                  (set! want (bit-and (+ want eh) 4294967295)))))
+            (set! k (+ k 1)))
+          (set! sum (bit-and (+ sum x87) 4294967295))
+          (set! want (bit-and (+ want (+ seed iters)) 4294967295))
+          (let ((final_ok i64 (if (and (!= ok 0) (= sum want)) 1 0)))
+            (put-u64! args 32 sum) (put-u64! args 40 want) (put-u64! args 48 final_ok)
+            (return final_ok)))))
+
+    ;; Evaluates KIND_SPAWNER syscall results in v[0..80): [child,rej,msg,src,spin,kill,after,zero,der,rvk].
+    ;; Packs report args [child,rej,msg,spin,kill,after,capchk,ok] into v[0..64) and returns ok (1/0).
+    (def uprog_leaf_spawner_eval ((v (slice u8 mut))) -> i64
+      (if (< (len v) 80) (return 0))
+      (let* ((child i64 (load-u64 v 0)) (rej i64 (load-u64 v 8)) (msg i64 (load-u64 v 16))
+             (src i64 (load-u64 v 24)) (spin i64 (load-u64 v 32)) (kill i64 (load-u64 v 40))
+             (after i64 (load-u64 v 48)) (zero i64 (load-u64 v 56)) (der i64 (load-u64 v 64))
+             (rvk i64 (load-u64 v 72))
+             (capchk i64 (bit-or (if (= zero -1) 1 0)
+                                 (bit-or (if (= der 1) 2 0) (if (= rvk 0) 4 0))))
+             (ok i64 (if (and (= capchk 7) (>= child 0) (= rej -8) (= msg 3289894975)
+                              (= src child) (>= spin 0) (= kill 0) (= after -1)) 1 0)))
+        (put-u64! v 24 spin) (put-u64! v 32 kill) (put-u64! v 40 after)
+        (put-u64! v 48 capchk) (put-u64! v 56 ok)
+        (return ok)))
+
+    ;; Computes KIND_CHILD 6-bit verification mask from [sp, blk, ins, der, kil, arg, hello] in v[0..56).
+    (def uprog_leaf_child_bits ((v (slice u8))) -> i64
+      (if (< (len v) 56) (return 0))
+      (let* ((b0 i64 (if (= (load-u64 v 0) -1) 1 0))
+             (b1 i64 (if (= (load-u64 v 8) -1) 2 0))
+             (b2 i64 (if (= (load-u64 v 16) 3) 4 0))
+             (b3 i64 (if (= (load-u64 v 24) -1) 8 0))
+             (b4 i64 (if (= (load-u64 v 32) -1) 16 0))
+             (b5 i64 (if (and (= (load-u64 v 40) 7) (= (load-u64 v 48) 12)) 32 0)))
+        (return (bit-or (bit-or b0 b1) (bit-or (bit-or b2 b3) (bit-or b4 b5))))))))
+
+;; VirtIO-Blk/Net test pattern codecs and Mover linear-page pattern/sequence verifiers.
+(def xa-uprog-io-mover-src ()
+  '(;; Blk 4 KiB pattern ops (mode = mode_sec >> 60): 0=check read pattern at sector, 1=fill write pattern, 2=compare buf==wbuf.
+    (def uprog_leaf_blk_pat ((buf (slice u8 mut)) (wbuf (slice u8)) (mode_sec i64)) -> i64
+      (let ((mode i64 (shr mode_sec 60)) (sec i64 (bit-and mode_sec 1152921504606846975)) (k i64 0))
+        (if (< (len buf) 4096) (return 0))
+        (if (= mode 0)
+          (progn
+            (while (< k 4096)
+              (let ((want i64 (bit-and (+ (* (+ sec (shr k 9)) 31) (bit-and k 511)) 255)))
+                (if (!= (at buf k) want) (return 0)))
+              (set! k (+ k 1)))
+            (return 1)))
+        (if (= mode 1)
+          (progn
+            (while (< k 4096)
+              (put! buf k (bit-and (+ (* k 7) 90) 255))
+              (set! k (+ k 1)))
+            (return 1)))
+        (if (< (len wbuf) 4096) (return 0))
+        (while (< k 4096)
+          (if (!= (at buf k) (at wbuf k)) (return 0))
+          (set! k (+ k 1)))
+        (return 1)))
+
+    ;; Net 90-byte VirtIO-Net+Ethernet frame helper (mode = mode_iter >> 60): 0=build TX frame, 1=verify echoed RX frame.
+    ;; Returns 0 on success, -5 on MAC mismatch, -6 on payload mismatch.
+    (def uprog_leaf_net_frame ((tx (slice u8 mut)) (rx (slice u8)) (mode_iter i64)) -> i64
+      (if (< (len tx) 90) (return -5))
+      (let ((mode i64 (shr mode_iter 60)) (iter i64 (bit-and mode_iter 1152921504606846975)))
+        (if (= mode 0)
+          (progn
+            (put-u64! tx 0 0) (put-u32! tx 8 0)
+            ;; HOST_MAC = 02 00 00 00 00 02; GUEST_MAC = 52 54 00 12 34 56; ethertype = 88 b5
+            (put! tx 12 2) (put! tx 13 0) (put! tx 14 0) (put! tx 15 0) (put! tx 16 0) (put! tx 17 2)
+            (put! tx 18 82) (put! tx 19 84) (put! tx 20 0) (put! tx 21 18) (put! tx 22 52) (put! tx 23 86)
+            (put! tx 24 136) (put! tx 25 181)
+            (let ((k i64 0))
+              (while (< k 64)
+                (put! tx (+ 26 k) (bit-and (+ (* iter 13) k) 255))
+                (set! k (+ k 1))))
+            (return 0)))
+        (if (< (len rx) 90) (return -5))
+        (if (or (!= (at rx 12) 82) (!= (at rx 13) 84) (!= (at rx 14) 0) (!= (at rx 15) 18)
+                (!= (at rx 16) 52) (!= (at rx 17) 86) (!= (at rx 18) 2) (!= (at rx 19) 0)
+                (!= (at rx 20) 0) (!= (at rx 21) 0) (!= (at rx 22) 0) (!= (at rx 23) 2))
+          (return -5))
+        (let ((k i64 0))
+          (while (< k 66)
+            (if (!= (at rx (+ 24 k)) (at tx (+ 24 k))) (return -6))
+            (set! k (+ k 1))))
+        (return 0)))
+
+    ;; Fills a 4 KiB mover page with pattern(msg, i) = msg ^ (i * 0x9e3779b97f4a7c15).
+    (def uprog_leaf_mover_fill ((pg (slice u8 mut)) (msg i64)) -> i64
+      (if (< (len pg) 4096) (return -1))
+      (let ((i i64 0))
+        (while (< i 512)
+          (put-u64! pg (* i 8) (bit-xor msg (* i -7046029254386353131)))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Verifies moved page pg[0..4096) at pg_va in [U_MOVE, U_MOVE_END) matches pattern(msg, i). Returns 1 ok / 0 bad.
+    (def uprog_leaf_mover_check ((pg (slice u8)) (msg i64) (pg_va i64)) -> i64
+      (if (or (< (len pg) 4096) (u< pg_va 1075314688) (u>= pg_va 1075380224)) (return 0))
+      (let ((i i64 0))
+        (while (< i 512)
+          (if (!= (load-u64 pg (* i 8)) (bit-xor msg (* i -7046029254386353131))) (return 0))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Validates one mover_sink message (args = [msg, pg_va, nsend]) against seq[0..128) and page contents; updates seq[tok].
+    (def uprog_leaf_mover_sink_step ((pg (slice u8)) (seq (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len seq) 128) (< (len args) 24)) (return 0))
+      (let* ((msg i64 (load-u64 args 0)) (pg_va i64 (load-u64 args 8)) (nsend i64 (load-u64 args 16))
+             (tok i64 (shr msg 32)) (n i64 (bit-and msg 4294967295)))
+        (if (or (<= msg 0) (u< tok 1) (u> tok nsend) (u>= tok 16)) (return 0))
+        (let ((prev i64 (load-u64 seq (* tok 8))))
+          (if (!= n (+ prev 1)) (return 0))
+          (if (= (call-leaf uprog_leaf_mover_check pg msg pg_va) 0) (return 0))
+          (put-u64! seq (* tok 8) n)
+          (return 1))))))
+
+;; Full Ring-3 Test Program Typed Alien-S leaf module (12 leaves).
+(def xa-uprog-mod-src ()
+  (append (xa-uprog-fmt-src) (xa-uprog-fpu-cap-src) (xa-uprog-io-mover-src)))
+
+;; Emits the Ring-3 Test Program leaf blob (.text.alien_uprog) and x86-64 MIR dump.
+(def xa-uprog-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-uprog-mod-src)) "capstone_uprog_leaves" ".text.alien_uprog" raw wrapper dump))
+
+;; Emits the Ring-3 Test Program AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-uprog-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-uprog-mod-src)) out))
