@@ -6297,6 +6297,11 @@
       (list "--strict-types" "--caps" "none") "magic-four" nil "CP_MAGIC4_OK solutions=7040" (list 'o2))
     (run-modes-call repo-dir alien "cp qc-solve dynamic queue growth" "tests/cp_edge_test.aln"
       (list "--strict-types" "--caps" "none") "qc-growth-check" nil "CP_QC_GROWTH_OK cases=9" (list 'o2 'o2gc))
+    (run-modes repo-dir alien "cp qc-solve O(1)-stack & exit-path checks" "tests/cp_qc_wasm32_test.aln"
+      (list "--strict-types" "--caps" "none") "CP_QC_WASM32_OK" (list 'o1 'o2 'o2gc))
+    (run-pure-a64-marker repo-dir alien tmp-dir "cp_qc_wasm32" "tests/cp_qc_wasm32_test.aln" "CP_QC_WASM32_OK")
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "cp_qc_wasm32" "tests/cp_qc_wasm32_test.aln"
+      (list "--strict-types" "--caps" "none") nil)
     (run-peak-live-cases-rt repo-dir alien tmp-dir "cp 50000 malformed/edge models"
       "tests/cp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "CP_EDGE_OK trials=50000"
       (vec 524288 100663296 0 30) (list 'o2 'o2gc))))

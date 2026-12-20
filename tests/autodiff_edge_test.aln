@@ -267,10 +267,44 @@
               (and (u64= (f64->bits e) 0) (bits-zero-lanes? d1 d2 d12)
                    (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -745.2 0.0 0.0 0.0)))))
             (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -745.2 1.0 2.0 3.0)
-              (and (u64= (f64->bits e) 0) (bits-zero-lanes? d1 d2 d12)))
+              (and (u64= (f64->bits e) 0)
+                   (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -745.2 1.0 2.0 3.0)))))
             (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -800.0 1.0 2.0 3.0)
-              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -800.0 1.0 2.0 3.0)))))))
-    (and ok-ph ok-sub ok-exp)))
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -800.0 1.0 2.0 3.0))))
+            ;; Exact cancellation near exp overflow (d12 = exp(700)*(1e10 - 1e10) = 0.0, never spurious NaN)
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 700.0 1.0e5 -1.0e5 1.0e10)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 700.0 1.0e5 -1.0e5 1.0e10))))
+            ;; Overflowed primal with opposite-sign ab and a*b (d12 = -Inf, never spurious NaN)
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 709.8 1.0 -1.0 0.5)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 709.8 1.0 -1.0 0.5))))
+            ;; Extreme-scale d12 recovery without premature v*a underflow (exact finite normal d12)
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -500.0 1.0e-200 1.0e300 0.0)
+              (and (f64> d12 7.0e-118)
+                   (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -500.0 1.0e-200 1.0e300 0.0)))))
+            ;; Underflowed primal with large tangents recovers exact finite d12 via hyper-exp-slow
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -800.0 1.0e200 1.0e200 0.0)
+              (and (f64> d12 3.0e52)
+                   (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -800.0 1.0e200 1.0e200 0.0)))))
+            ;; Subnormal a*b product (p*p == 0 with a != 0, b != 0) recovers via hyper-exp-slow
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 500.0 1.0e-200 1.0e-200 0.0)
+              (and (f64> d12 1.0e-183)
+                   (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 500.0 1.0e-200 1.0e-200 0.0)))))
+            ;; Normal fast-path and single-zero-tangent parity checks
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -0.5 1.5 -2.0 0.25)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -0.5 1.5 -2.0 0.25))))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 0.5 0.0 1.0e-200 0.0)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 0.5 0.0 1.0e-200 0.0))))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 0.5 1.0e-200 0.0 0.0)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 0.5 1.0e-200 0.0 0.0))))))
+         (ok-cos-scale
+          (and
+            ;; Extreme-scale mixed term in hyper-u-cos near pi/2 avoids subnormal loss and underflow to -0.0
+            (bind ((c f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-cos 1.5707963267948966 1.0e-308 1.0e308 0.0)
+              (and (f64< d12 -6.0e-17)
+                   (hu-bits-match? c d1 d2 d12 (ad/hyper-cos (ad/make-hyperdual 1.5707963267948966 1.0e-308 1.0e308 0.0)))))
+            (bind ((c f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-cos 1.5707963267948966 1.0e-300 1.0e300 0.0)
+              (hu-bits-match? c d1 d2 d12 (ad/hyper-cos (ad/make-hyperdual 1.5707963267948966 1.0e-300 1.0e300 0.0)))))))
+    (and ok-ph ok-sub ok-exp ok-cos-scale)))
 
 ;; Verifies hyper-u-{sin,cos,exp} preserve -0.0, short-circuit zero tangents cleanly, and reject NaN/Inf on every lane.
 (def- hyper-u-trig-exp-edge-check () -> bool
@@ -297,7 +331,9 @@
             (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp nz 0.0 0.0 0.0)
               (and (f64= e 1.0) (bits-zero-lanes? d1 d2 d12)))
             (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 1.25 0.0 0.0 0.0)
-              (and (u64= (f64->bits e) (f64->bits (math/exp 1.25))) (bits-zero-lanes? d1 d2 d12)))))
+              (and (u64= (f64->bits e) (f64->bits (math/exp 1.25))) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 0.5 nz 0.0 0.0)
+              (and (u64= (f64->bits e) (f64->bits (math/exp 0.5))) (bits-zero-lanes? d1 d2 d12)))))
          (ok-nonfin
           (and
             (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin nan 0.0 0.0 0.0) (nan-p? v))
@@ -434,6 +470,32 @@
                   (u64= (f64->bits (f64-vec-ref hm 1)) (f64->bits dbl-max))
                   (u64= (f64->bits (f64-vec-ref hm 2)) (f64->bits dbl-max))
                   (u64= (f64->bits (f64-vec-ref hm 3)) (f64->bits dbl-max))))))
+         (ok-exp-hess
+          ;; End-to-end ad-hessian-u parity on f(x, y) = exp(-500 + 1e-200*x + 1e250*y) at (0, 0)
+          (let* ((z2 (f64-vec-from-list (list 0.0 0.0)))
+                 (hu (ad/ad-hessian-u
+                       (lambda ((xv f64-vec) (ia i64) (ib i64)) -> (values f64 f64 f64 f64)
+                         (let ((a (cond ((fx= ia 0) 1.0e-200) (t 1.0e250)))
+                               (b (cond ((fx= ib 0) 1.0e-200) (t 1.0e250))))
+                           (ad/hyper-u-exp (f64+ -500.0 (f64+ (f64* 1.0e-200 (f64-vec-ref xv 0))
+                                                              (f64* 1.0e250 (f64-vec-ref xv 1))))
+                             a b 0.0)))
+                       z2 lim))
+                 (hb (ad/ad-hessian
+                       (lambda ((xs (vec ad/HyperDual))) -> ad/HyperDual
+                         (ad/hyper-exp (ad/hyper-add (ad/make-hyperdual -500.0 0.0 0.0 0.0)
+                                         (ad/hyper-add (ad/hyper-scale 1.0e-200 (at xs 0))
+                                                       (ad/hyper-scale 1.0e250 (at xs 1))))))
+                       z2 lim)))
+            (match hu
+              ((res/Err _) nil)
+              ((res/Ok vu)
+               (match hb
+                 ((res/Err _) nil)
+                 ((res/Ok vb)
+                  (and (f64> (f64-vec-ref vu 1) 7.0e-168)
+                       (u64= (f64->bits (f64-vec-ref vu 1)) (f64->bits (f64-vec-ref vb 1)))
+                       (u64= (f64->bits (f64-vec-ref vu 2)) (f64->bits (f64-vec-ref vb 2))))))))))
          (ok-reject
           (and
             (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
@@ -444,7 +506,7 @@
                                           (values 1.0 0.0 (f64- 0.0 inf) 0.0)) x2 lim))
             (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
                                           (values 1.0 0.0 0.0 nan)) x2 lim)))))
-    (and ok-parity ok-large-fin ok-reject)))
+    (and ok-parity ok-large-fin ok-exp-hess ok-reject)))
 
 ;; The runner times this entire call and a library raise or hang fails the suite.
 (def main () -> str

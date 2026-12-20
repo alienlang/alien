@@ -1314,17 +1314,23 @@
       (t
        (bind ((s f64) (c f64)) (sincos-u v)
          (values c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
-           (f64+ (prod-i (f64- 0.0 s) ab) (if (or (f64= c 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* (f64- 0.0 c) a) b))))))))
+           (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
 
-  ;; Unboxed hyper-dual exponential using ml.math_pure/exp with zero-tangent short-circuit.
+  ;; Unboxed hyper-dual exponential using ml.math_pure/exp with zero-tangent short-circuit and EFloat recovery.
   (def hyper-u-exp ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
-    (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
-      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
-      (let ((v (math/exp xv)))
-        (if (and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
-          (values v 0.0 0.0 0.0)
-          (values v (prod-i v a) (prod-i v b)
-            (f64+ (prod-i v ab) (if (or (f64= v 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* v a) b))))))))
+    (cond
+      ((not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
+       (values (math/exp xv) 0.0 0.0 0.0))
+      (t
+       (let* ((v (math/exp xv)) (p (f64* a b))
+              (r1 (f64* v a)) (r2 (f64* v b)) (r12 (f64* v (f64+ ab p)))
+              (chk (f64+ (f64+ r1 r2) r12)))
+         (if (and (f64< (f64+ (f64* xv xv) (f64- chk chk)) 490000.0)
+                  (or (f64> (f64* p p) 0.0) (f64= a 0.0) (f64= b 0.0)))
+           (values v r1 r2 r12)
+           (hyper-exp-slow xv a b ab))))))
 
   ;; Fills upper triangle of the Hessian using an unboxed hyper-dual callback (zero struct/vec allocations).
   (def- hessian-u-loop ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
