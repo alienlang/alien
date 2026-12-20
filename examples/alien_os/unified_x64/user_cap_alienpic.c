@@ -40,6 +40,17 @@ static i64 disp_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva, u32
     return cap_rpc(CAP_EP_DISPLAY, DOM_DISPLAY, op, 0ull, pl, plen, op_id, out_pva, out_src);
 }
 
+static i64 pic_fail_rpc(const char *tag, int log_src, u32 src_dom, i64 rep, u64 pva, i64 code) {
+    u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
+    if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+    struct line el = {.n = 0};
+    l_str(&el, tag);
+    if (log_src) l_kv(&el, "src", (i64)src_dom);
+    l_kv(&el, "err", (i64)err);
+    l_end(&el);
+    return code;
+}
+
 i64 user_main(u64 a0, u64 a1, u64 a2) {
     (void)a0;
     (void)a1;
@@ -47,10 +58,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     if (sys2(SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) return 1;
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
-    struct svc_ready_obs *obs = (struct svc_ready_obs *)(uintptr_t)(U_HEAP + 512);
-    u_memset(obs, 0, sizeof *obs);
-    obs->dep_count = id->dep_count;
-    for (u32 i = 0; i < id->dep_count && i < 4; ++i) obs->deps[i] = id->deps[i];
+    (void)uapp_leaf_fill_svc_obs((u8 *)(uintptr_t)(U_HEAP + 512), sizeof(struct svc_ready_obs),
+                                 (const u8 *)id, sizeof *id, (const u8 *)id, 0);
     if (sys2(SYS_SVC_READY, U_HEAP + 512, 0ull) <= 0) return 3;
 
     u64 t_start_ns = (u64)sys0(SYS_CLOCK_NS), pva = 0;
@@ -66,16 +75,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
 
     u8 pg_req[8] = {1, 0, 0, 0, 0, 0, 0, 0};
     rep = disp_rpc(OP_UI_POLL_GESTURE, pg_req, sizeof pg_req, 202ull, &pva, &src_dom);
-    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
-        u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
-        if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-        struct line el = {.n = 0};
-        l_str(&el, "CAPSTONE_W2_GESTURE_ERR");
-        l_kv(&el, "src", (i64)src_dom);
-        l_kv(&el, "err", (i64)err);
-        l_end(&el);
-        return 5;
-    }
+    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0)
+        return pic_fail_rpc("CAPSTONE_W2_GESTURE_ERR", 1, src_dom, rep, pva, 5);
     u64 gesture_tok_id = u_g64((const u8 *)(uintptr_t)(pva + 72), 0);
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (gesture_tok_id == 0ull) return 6;
@@ -83,21 +84,13 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u8 creq[20];
     (void)uapp_leaf_build_pic_consent_req(creq, sizeof creq, (i64)gesture_tok_id);
     rep = disp_rpc(OP_UI_CONSENT_REQ, creq, sizeof creq, 203ull, &pva, &src_dom);
-    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
-        u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
-        if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-        struct line el = {.n = 0};
-        l_str(&el, "CAPSTONE_W2_CONSENT_ERR");
-        l_kv(&el, "src", (i64)src_dom);
-        l_kv(&el, "err", (i64)err);
-        l_end(&el);
-        return 7;
-    }
-    u64 cap32_h = u_g64((const u8 *)(uintptr_t)(pva + 72), 0);
-    u64 overlay_flush_ns = u_g64((const u8 *)(uintptr_t)(pva + 72), 8);
-    u64 confirm_ns = u_g64((const u8 *)(uintptr_t)(pva + 72), 16);
+    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0)
+        return pic_fail_rpc("CAPSTONE_W2_CONSENT_ERR", 1, src_dom, rep, pva, 7);
+    u64 c_out[3];
+    int cok = uapp_leaf_pic_parse_consent((const u8 *)(uintptr_t)pva, 4096, (u8 *)c_out, sizeof c_out) == 1;
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
-    if (cap32_h == 0ull) return 8;
+    if (!cok) return 8;
+    u64 cap32_h = c_out[0], overlay_flush_ns = c_out[1], confirm_ns = c_out[2];
 
     if (sys1(SYS_CAP_INSPECT, CAP_EP_NETBROKER) < 0) {
         u64 elapsed_ms = ((u64)sys0(SYS_CLOCK_NS) - t_start_ns) / 1000000ull;
@@ -112,15 +105,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     u8 nreq[16];
     (void)uapp_leaf_build_pic_net_req(nreq, sizeof nreq, (i64)cap32_h);
     rep = cap_rpc(CAP_EP_NETBROKER, DOM_KERNEL, OP_NET_CONSENT_UDP_SEND, cap32_h, nreq, sizeof nreq, 204ull, &pva, &src_dom);
-    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0) {
-        u32 err = rep >= 0 ? (u32)((rep >> 16) & 0xffffu) : 0xffffu;
-        if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-        struct line el = {.n = 0};
-        l_str(&el, "CAPSTONE_W3_NET_ERR");
-        l_kv(&el, "err", (i64)err);
-        l_end(&el);
-        return 9;
-    }
+    if (rep < 0 || !pva || ((rep >> 16) & 0xffffu) != 0)
+        return pic_fail_rpc("CAPSTONE_W3_NET_ERR", 0, src_dom, rep, pva, 9);
     i64 rcpt_len = uapp_leaf_check_pic_rcpt((const u8 *)(uintptr_t)pva, 4096, rep);
     (void)sys2(SYS_MEM_UNMAP, pva, 1);
     if (rcpt_len <= 0) return 10;

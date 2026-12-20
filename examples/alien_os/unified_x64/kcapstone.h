@@ -142,8 +142,45 @@ struct consent_bind {
     u8 photo_cid[32];
 };
 
-_Static_assert(sizeof(struct consent_ticket) == 160, "consent_ticket ABI mismatch with capstone_boot_leaves.aln");
-_Static_assert(sizeof(struct consent_bind) == 112, "consent_bind ABI mismatch with capstone_boot_leaves.aln");
+_Static_assert(sizeof(struct consent_ticket) == 160 && offsetof(struct consent_ticket, state) == 0 &&
+                   offsetof(struct consent_ticket, cancelled) == 1 && offsetof(struct consent_ticket, dest_port) == 2 &&
+                   offsetof(struct consent_ticket, proto) == 4 && offsetof(struct consent_ticket, ticket_id) == 8 &&
+                   offsetof(struct consent_ticket, boot_id) == 16 && offsetof(struct consent_ticket, req_dom_id) == 24 &&
+                   offsetof(struct consent_ticket, owner_dom_id) == 28 &&
+                   offsetof(struct consent_ticket, req_dom_gen) == 32 &&
+                   offsetof(struct consent_ticket, owner_dom_gen) == 40 &&
+                   offsetof(struct consent_ticket, display_dom_gen) == 48 &&
+                   offsetof(struct consent_ticket, space_id) == 56 && offsetof(struct consent_ticket, obj_id) == 64 &&
+                   offsetof(struct consent_ticket, obj_ver) == 72 && offsetof(struct consent_ticket, expiry_ms) == 80 &&
+                   offsetof(struct consent_ticket, confirm_ms) == 88 &&
+                   offsetof(struct consent_ticket, presented_egress_epoch) == 96 &&
+                   offsetof(struct consent_ticket, picker_space_epoch) == 104 &&
+                   offsetof(struct consent_ticket, obj_meta_epoch) == 112 &&
+                   offsetof(struct consent_ticket, sink) == 116 && offsetof(struct consent_ticket, dest_ip) == 120 &&
+                   offsetof(struct consent_ticket, ev_m_gen) == 124 && offsetof(struct consent_ticket, photo_cid) == 128,
+               "consent_ticket ABI mismatch with capstone_boot_leaves.aln / capstone_nb_leaves.aln");
+_Static_assert(sizeof(struct consent_bind) == 112 && offsetof(struct consent_bind, active) == 0 &&
+                   offsetof(struct consent_bind, dest_port) == 2 && offsetof(struct consent_bind, proto) == 4 &&
+                   offsetof(struct consent_bind, dst_dom_id) == 8 &&
+                   offsetof(struct consent_bind, obj_meta_epoch) == 12 &&
+                   offsetof(struct consent_bind, dst_dom_gen) == 16 && offsetof(struct consent_bind, space_id) == 24 &&
+                   offsetof(struct consent_bind, obj_id) == 32 && offsetof(struct consent_bind, obj_ver) == 40 &&
+                   offsetof(struct consent_bind, expiry_ms) == 48 &&
+                   offsetof(struct consent_bind, presented_egress_epoch) == 56 &&
+                   offsetof(struct consent_bind, picker_space_epoch) == 64 && offsetof(struct consent_bind, sink) == 72 &&
+                   offsetof(struct consent_bind, dest_ip) == 76 && offsetof(struct consent_bind, photo_cid) == 80,
+               "consent_bind ABI mismatch with capstone_boot_leaves.aln / capstone_nb_leaves.aln");
+_Static_assert(sizeof(struct reply_ticket) == 208 && offsetof(struct reply_ticket, req_dom_id) == 8 &&
+                   offsetof(struct reply_ticket, dst_dom_id) == 12 && offsetof(struct reply_ticket, boot_id) == 16 &&
+                   offsetof(struct reply_ticket, req_dom_gen) == 24 && offsetof(struct reply_ticket, dst_dom_gen) == 32 &&
+                   offsetof(struct reply_ticket, reply_tok) == 40 && offsetof(struct reply_ticket, slot_ep) == 48 &&
+                   offsetof(struct reply_ticket, expires_ns) == 56 && offsetof(struct reply_ticket, lease_exp_ms) == 64 &&
+                   offsetof(struct reply_ticket, req_prov_pending) == 72 &&
+                   offsetof(struct reply_ticket, afs_dev_issued) == 90 && offsetof(struct reply_ticket, afs_dev_done) == 91,
+               "reply_ticket ABI mismatch with capstone_kcap_leaves.aln");
+_Static_assert(sizeof(struct dom_ident_out) == 136 && offsetof(struct dom_ident_out, deps) == 40 &&
+                   sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8,
+               "dom_ident_out/svc_ready_obs ABI mismatch with capstone_kcap_leaves.aln");
 _Static_assert(CONSENT_TICKET_CAP == 16, "CONSENT_TICKET_CAP ABI mismatch with capstone_boot_leaves.aln");
 _Static_assert(U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull &&
                    G_BOOT_INFO_FLAG_CAPSTONE == 1u && G_BOOT_INFO_FLAG_TPM == 4u,
@@ -169,6 +206,57 @@ extern i64 kcap_leaf_calc_b1_us(const u8 *ns, i64 nlen, u8 *out, i64 olen);
 extern i64 kcap_leaf_slot_prefetch_plan(const u8 *sec0, i64 slen, const u8 *caps, i64 clen, u8 *out, i64 olen);
 extern i64 kcap_leaf_sig_classify(const u8 *sbuf, i64 slen, const u8 *keys, i64 klen, u8 *out, i64 olen);
 extern i64 kcap_leaf_next_bundle_row(const u8 *aosu1, i64 alen, i64 ap, u8 *out, i64 olen);
+extern i64 kcap_leaf_ct_mem_eq(const u8 *a, i64 alen, const u8 *b, i64 blen, i64 n);
+extern i64 kcap_leaf_slot_read_step(i64 rel_off, i64 ln, i64 cur_sec, u8 *out, i64 olen);
+extern i64 kcap_leaf_elf_budget_pages(const u8 *img, i64 ilen, i64 ph);
+extern i64 kcap_leaf_boot_bundle_parse(const u8 *bbuf, i64 blen, i64 n, u8 *out, i64 olen);
+extern i64 kcap_leaf_cticket_find(const u8 *tbl, i64 tlen, i64 tid);
+extern i64 kcap_leaf_cticket_create_check(const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_mint_err_classify(const u8 *tk, i64 tlen, const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_cap32_revoke_check(const u8 *tbl, i64 tlen, i64 arg, i64 caller_id);
+extern i64 kcap_leaf_slot_sig_plan(u8 *frame20, i64 flen, const u8 *aosu1, i64 alen, u8 *out, i64 olen);
+extern i64 kcap_leaf_sig_step_pack(u8 *ent5x, i64 elen, const u8 *sc_io, i64 slen, i64 idx, i64 flags);
+
+/* Freestanding Typed Alien-S Capstone IPC, Reaper & Service leaves (capstone_kcap_leaves.aln). */
+extern i64 kcap_leaf_ticket_ttl_ns(i64 dst_dom_id, i64 opcode);
+extern i64 kcap_leaf_ipc_send_precheck(i64 msg, i64 va, i64 cap, i64 rtok);
+extern i64 kcap_leaf_ticket_find_reply(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_ticket_quota_alloc(const u8 *tickets, i64 tlen, i64 dom_id, i64 dom_gen, i64 need_slot);
+extern i64 kcap_leaf_ipc_reserve_dst(u8 *mstates, i64 mlen, u8 *mgens, i64 glen, i64 dst_gen, i64 ring_va);
+extern i64 kcap_leaf_build_egress_args(u8 *out, i64 olen, const u8 *doms, i64 dlen, const u8 *tk, i64 tlen);
+extern i64 kcap_leaf_ticket_init(u8 *nt, i64 nlen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_ipc_commit_desc(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *desc, i64 dslen);
+extern i64 kcap_leaf_ticket_take_expired(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, u8 *meta, i64 mlen);
+extern i64 kcap_leaf_ipc_fill_recv_regs(u8 *f, i64 flen, const u8 *out, i64 olen, i64 move_va, i64 is_syn);
+extern i64 kcap_leaf_reaper_q_op(u8 *q, i64 qlen, u8 *meta, i64 mlen, i64 op);
+extern i64 kcap_leaf_timer_scan_tickets(u8 *tickets, i64 tlen, u8 *slot_ep, i64 slen, u8 *out, i64 olen);
+extern i64 kcap_leaf_reaper_expire_callee(u8 *tickets, i64 tlen, i64 dying_id, i64 dying_gen, u8 *out, i64 olen);
+extern i64 kcap_leaf_reaper_revoke_consent(u8 *ctickets, i64 clen, u8 *cbinds, i64 blen, i64 dying_id, i64 dying_gen);
+extern i64 kcap_leaf_reaper_retire_moves(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *out, i64 outlen);
+extern i64 kcap_leaf_reaper_detach_own_moves(u8 *doms, i64 dlen, u8 *owners, i64 olen, u8 *out, i64 outlen);
+extern i64 kcap_leaf_slot_on_cpu_mask(const u8 *st, i64 slen, const u8 *percpu, i64 plen, i64 slot, i64 dying_cr3);
+extern i64 kcap_leaf_dep_bfs_apply(u8 *doms, i64 dlen, const u8 *svct, i64 slen, i64 dying_id);
+extern i64 kcap_leaf_transitive_ready(const u8 *doms, i64 dlen, const u8 *svct, i64 slen, i64 dom_id, i64 live_mask);
+extern i64 kcap_leaf_dom_ident_pack(u8 *out, i64 olen, const u8 *doms, i64 dlen, const u8 *st, i64 slen);
+extern i64 kcap_leaf_svc_ready_check(const u8 *doms, i64 dlen, const u8 *obs, i64 olen, i64 live_mask, i64 sd_pk);
+extern i64 kcap_leaf_dom_init_spawn(u8 *doms, i64 dlen, const u8 *hdr, i64 hlen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_spawn_abort_caps(u8 *caps, i64 clen, i64 slot, i64 parent, i64 ep_slot);
+extern i64 kcap_leaf_cap32_mint_pre(const u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *out, i64 olen);
+extern i64 kcap_leaf_spawn_cap_plan(i64 dom_id, i64 sd_mask, i64 modes, i64 want_nb);
+extern i64 kcap_leaf_blk_cap_check(i64 op, i64 dom_id, i64 arg, i64 tpm_mode);
+extern i64 kcap_leaf_blk_probe_patch(u8 *page, i64 plen, i64 tpm_mode);
+extern i64 kcap_leaf_mem_cap_check(const u8 *mstates, i64 mlen, i64 nr, i64 va, i64 n);
+extern i64 kcap_leaf_dom_elf_seg_plan(const u8 *hdr, i64 hlen, i64 idx, u8 *out, i64 olen);
+extern i64 kcap_leaf_floor_inp_check(i64 kind, i64 dom_id, i64 oid, i64 arg);
+extern i64 kcap_leaf_ipc_release_resv(u8 *doms, i64 dlen, i64 dst_slot, i64 dst_gen, i64 move_k);
+extern i64 kcap_leaf_pool_trans(u8 *owners, i64 olen, i64 pa, i64 dn);
+extern i64 kcap_leaf_inp_expired_mask(const u8 *doms, i64 dlen, i64 now_ns);
+extern i64 kcap_leaf_spawn_mint_plan(const u8 *doms, i64 dlen, const u8 *st, i64 slen, u8 *out, i64 olen);
+extern i64 kcap_leaf_blk_dma_owned(const u8 *owners, i64 olen, i64 pa, i64 d);
+extern i64 kcap_leaf_snap_find(const u8 *snaps, i64 slen, i64 op, i64 arg);
+extern i64 kcap_leaf_policy_lookup(const u8 *tbl, i64 tlen, i64 op, i64 dom_id, i64 neg);
+extern i64 kcap_leaf_prov_merge(u8 *doms, i64 dlen, i64 slot, i64 hf, i64 sinks);
+extern i64 kcap_leaf_cut1_begin(u8 *doms, i64 dlen, u8 *st, i64 slen, i64 d, i64 wc);
 
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
 extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;

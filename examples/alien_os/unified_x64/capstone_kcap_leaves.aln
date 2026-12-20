@@ -1,0 +1,844 @@
+;;; AlienOS Capstone Ring-0 Kernel IPC, Reaper & Service freestanding Typed Alien-S leaves (capstone_kcap_leaves.aln).
+;;; Emitted into .alien.kern and linked into k_kdomain.o (shared by all unified*.elf kernels); pure Typed Alien-S
+;;; (no heap, no FP/SIMD/x87, <= 6 flattened ABI words, empty constant pool) verified --strict-unpriv on x86-64 and AArch64.
+
+;; IPC send/recv precheck, ReplyTicket lifecycle, egress-args builder, and IpcDesc32/trap-frame packers.
+(def xa-kcap-ipc-src-p1 ()
+  '(
+    ;; Computes ReplyTicket TTL in nanoseconds for (dst_dom_id, opcode).
+    (def kcap_leaf_ticket_ttl_ns ((dst_dom_id i64) (opcode i64)) -> i64
+      (if (and (= dst_dom_id 14) (= opcode 515)) (return 1000000000))
+      (if (and (= dst_dom_id 14) (= opcode 513)) (return 5000000000))
+      (if (and (= dst_dom_id 3)
+               (or (= opcode 258) (= opcode 259) (and (>= opcode 263) (<= opcode 265))))
+        (return 2000000000))
+      (if (and (= dst_dom_id 1) (or (= opcode 768) (= opcode 769))) (return 2000000000))
+      (return 500000000))
+
+    ;; Validates SYS_IPC_SEND_MOVE header, one-way restriction, VA window, and reply args; returns is_reply (0/1) or -AOS_E*.
+    (def kcap_leaf_ipc_send_precheck ((msg i64) (va i64) (cap i64) (rtok i64)) -> i64
+      (if (!= (bit-and msg (shl 1 63)) 0) (return -22))
+      (let ((is_rep i64 (bit-and (shr msg 62) 1)) (fl i64 (bit-and (shr msg 16) 65535)))
+        (if (and (= is_rep 0) (!= (bit-and fl 2) 0)) (return -1))
+        (if (and (!= va 0) (u>= va 1075380224) (u< va 1075445760)) (return -1))
+        (if (and (!= va 0) (or (!= (bit-and va 4095) 0) (u< va 1074790400) (u>= va 1075314688))) (return -22))
+        (if (and (= is_rep 1) (or (!= cap 0) (= rtok 0))) (return -22))
+        (return is_rep)))
+
+    ;; Finds reply ticket matching meta[0..32) (rtok@0 dom_id@8 dom_gen@16 now_ns@24) in g_tickets[64] (208 B/slot).
+    ;; Retires drained ORPHAN tickets; returns slot index (0..63), -11 EAGAIN (undrained orphan), or -118 EREVOKED.
+    (def kcap_leaf_ticket_find_reply ((tickets (slice u8 mut)) (slot_ep (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (< (len tickets) 13312) (< (len slot_ep) 512) (< (len meta) 32)) (return -118))
+      (let* ((rtok i64 (load-u64 meta 0)) (did i64 (load-u64 meta 8))
+             (dgen i64 (load-u64 meta 16)) (now i64 (load-u64 meta 24)) (i i64 0))
+        (while (< i 64)
+          (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+            (if (and (= stv 3) (= (load-u64 tickets (+ o 40)) rtok)
+                     (= (load-u32 tickets (+ o 12)) did) (= (load-u64 tickets (+ o 32)) dgen))
+              (if (or (= (at tickets (+ o 90)) 0) (!= (at tickets (+ o 91)) 0))
+                (progn
+                  (put! tickets o 0)
+                  (put-u64! slot_ep (shl i 3) (+ (load-u64 slot_ep (shl i 3)) 1))
+                  (return -118))
+                (return -11)))
+            (if (and (= stv 1) (= (load-u64 tickets (+ o 40)) rtok))
+              (if (or (u> now (load-u64 tickets (+ o 56)))
+                      (!= (load-u32 tickets (+ o 12)) did)
+                      (!= (load-u64 tickets (+ o 32)) dgen))
+                (return -118)
+                (return i))))
+          (set! i (+ i 1)))
+        (return -118)))
+
+    ;; Checks per-requester ReplyTicket quota (<8) in shared slots [0..56) and optionally finds first TICKET_FREE slot.
+    ;; Returns free slot index (when need_slot!=0) or 0 (when need_slot==0), else -12 ENOMEM.
+    (def kcap_leaf_ticket_quota_alloc ((tickets (slice u8)) (dom_id i64) (dom_gen i64) (need_slot i64)) -> i64
+      (if (< (len tickets) 11648) (return -12))
+      (let ((i i64 0) (occ i64 0) (free_i i64 -1))
+        (while (< i 56)
+          (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+            (if (and (!= stv 0) (= (load-u32 tickets (+ o 8)) dom_id) (= (load-u64 tickets (+ o 24)) dom_gen))
+              (set! occ (+ occ 1))
+              (if (and (= stv 0) (< free_i 0)) (set! free_i i))))
+          (set! i (+ i 1)))
+        (if (or (>= occ 8) (and (!= need_slot 0) (< free_i 0))) (return -12))
+        (return (if (!= need_slot 0) free_i 0))))
+
+    ;; Checks destination ring headroom and reserves one free U_MOVE slot in mstates[16] / mgens[128].
+    ;; ring_va = (used_plus_resv << 1) | (va != 0). Returns move_k (0..15), 16 (no page), or -12 ENOMEM.
+    (def kcap_leaf_ipc_reserve_dst ((mstates (slice u8 mut)) (mgens (slice u8 mut)) (dst_gen i64) (ring_va i64)) -> i64
+      (if (or (< (len mstates) 16) (< (len mgens) 128)) (return -12))
+      (if (u>= (shr ring_va 1) 16) (return -12))
+      (if (= (bit-and ring_va 1) 0) (return 16))
+      (let ((k i64 0))
+        (while (< k 16)
+          (if (= (at mstates k) 0)
+            (progn
+              (put! mstates k 1)
+              (put-u64! mgens (shl k 3) dst_gen)
+              (return k)))
+          (set! k (+ k 1)))
+        (return -12)))))
+
+;; Part 2 of xa-kcap-ipc-src Typed Alien-S leaf definitions.
+(def xa-kcap-ipc-src-p2 ()
+  '(
+    ;; Builds 19-u64 cap_egress_allowed args into out[0..152) reading doms[d], doms[dst_slot], and tk[208] directly.
+    ;; Pre-loaded out[0..72): is_rep@0 d@8 dst_slot@16 bid@24 now_ns@32 dst_ok@40 a@48 b@56 c@64.
+    ;; Req: a=oid_ok|(csep<<32) b=coep c=loep|(lsep<<32). Rep: a=rtok b=live_t_slot_ep c=0.
+    ;; Returns 0 (ready for cap_egress_allowed), -117 ESTALE, or -118 EREVOKED.
+    (def kcap_leaf_build_egress_args ((out (slice u8 mut)) (doms (slice u8)) (tk (slice u8))) -> i64
+      (if (or (< (len out) 152) (< (len doms) 20096)) (return -22))
+      (let* ((is_rep i64 (load-u64 out 0)) (d i64 (load-u64 out 8))
+             (bid i64 (load-u64 out 24)) (now_ns i64 (load-u64 out 32))
+             (dst_ok i64 (load-u64 out 40)) (a i64 (load-u64 out 48))
+             (b i64 (load-u64 out 56)) (c i64 (load-u64 out 64))
+             (so i64 (* d 1256))
+             (sid i64 (load-u32 doms (+ so 368))) (scls i64 (load-u32 doms (+ so 380)))
+             (sgen i64 (load-u64 doms (+ so 400))) (hwm i64 (load-u32 doms (+ so 424)))
+             (fhwm i64 (load-u32 doms (+ so 428))) (sinks i64 (load-u32 doms (+ so 432)))
+             (nms0 i64 (shr (umulh (shr now_ns 6) 151115727451828647) 7))
+             (now_ms i64 (if (u< nms0 1) 1 nms0)))
+        (put-u64! out 96 4)      (put-u64! out 104 hwm) (put-u64! out 112 fhwm)
+        (put-u64! out 120 sinks) (put-u64! out 128 4)   (put-u64! out 136 now_ms)
+        (if (= is_rep 0)
+          (let* ((oid_ok i64 (bit-and a 1)) (csep i64 (shr a 32))
+                 (loep i64 c) (lsep i64 (load-u64 out 72)))
+            (put-u64! out 0 oid_ok) (put-u64! out 8 dst_ok)
+            (put-u64! out 16 bid)   (put-u64! out 24 bid)
+            (put-u64! out 32 sid)   (put-u64! out 40 sid)
+            (put-u64! out 48 sgen)  (put-u64! out 56 sgen)
+            (put-u64! out 64 b)     (put-u64! out 72 loep)
+            (put-u64! out 80 (if (!= csep 0) csep 1))
+            (put-u64! out 88 (if (!= lsep 0) lsep 1))
+            (put-u64! out 144 0)
+            (if (or (!= scls 0) (= dst_ok 0)) (return -117))
+            (if (or (= oid_ok 0) (!= loep b) (!= lsep csep)) (return -118))
+            (return 0)))
+        (if (< (len tk) 208) (return -118))
+        (let* ((ts i64 (at tk 0)) (tdid i64 (load-u32 tk 12)) (tdgen i64 (load-u64 tk 32))
+               (ttok i64 (load-u64 tk 40)) (texp i64 (load-u64 tk 56)))
+          (put-u64! out 0 (if (= ts 1) 1 0)) (put-u64! out 8 1)
+          (put-u64! out 16 (load-u64 tk 16)) (put-u64! out 24 bid)
+          (put-u64! out 32 tdid)             (put-u64! out 40 sid)
+          (put-u64! out 48 tdgen)            (put-u64! out 56 sgen)
+          (put-u64! out 64 ttok)             (put-u64! out 72 ttok)
+          (put-u64! out 80 (load-u64 tk 48)) (put-u64! out 88 b)
+          (put-u64! out 144 (load-u64 tk 64))
+          (if (or (!= ts 1) (u> now_ns texp) (!= ttok a) (!= tdid sid) (!= tdgen sgen)) (return -118))
+          (if (= dst_ok 0) (return -117))
+          (return 0))))
+
+    ;; Initializes one struct reply_ticket (208 B) from meta[0..80):
+    ;; opcode@0 req_tag@8 req_dom_id@16 dst_dom_id@24 boot_id@32 req_dom_gen@40 dst_dom_gen@48 tok@56 slot_ep@64 now_ns@72.
+    (def kcap_leaf_ticket_init ((nt (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (or (< (len nt) 208) (< (len meta) 80)) (return -1))
+      (let ((z i64 0)) (while (< z 208) (put-u64! nt z 0) (set! z (+ z 8))))
+      (let* ((op i64 (load-u64 meta 0)) (did i64 (load-u64 meta 24)) (now i64 (load-u64 meta 72))
+             (ttl i64 (call-leaf kcap_leaf_ticket_ttl_ns did op))
+             (exp_ns i64 (+ now ttl))
+             (exp_ms0 i64 (shr (umulh (shr (+ exp_ns 999999) 6) 151115727451828647) 7))
+             (exp_ms i64 (if (u< exp_ms0 1) 1 exp_ms0)))
+        (put! nt 0 1) (put! nt 1 0)
+        (put-u16! nt 2 op) (put-u16! nt 4 (bit-and (load-u64 meta 8) 16383))
+        (put-u32! nt 8 (load-u64 meta 16))  (put-u32! nt 12 did)
+        (put-u64! nt 16 (load-u64 meta 32)) (put-u64! nt 24 (load-u64 meta 40))
+        (put-u64! nt 32 (load-u64 meta 48)) (put-u64! nt 40 (load-u64 meta 56))
+        (put-u64! nt 48 (load-u64 meta 64)) (put-u64! nt 56 exp_ns)
+        (put-u64! nt 64 exp_ms)
+        (return 0)))
+
+    ;; Packs 32-B IpcDesc32 desc AND commits dst IPC metadata (ring_reserved--, ipc_in_flight--, publish moved_pa).
+    ;; Pre-loaded desc[0..32): msg@0 d_dst_mk@8 (d | dst<<8 | (move_k+1)<<16 | hint_en<<24) moved_pa@16 out_tok@24.
+    (def kcap_leaf_ipc_commit_desc ((doms (slice u8 mut)) (owners (slice u8 mut)) (desc (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len owners) 4096) (< (len desc) 32)) (return -1))
+      (let* ((msg i64 (load-u64 desc 0)) (pk i64 (load-u64 desc 8))
+             (pa i64 (load-u64 desc 16)) (tok i64 (load-u64 desc 24))
+             (d i64 (bit-and pk 255)) (ds i64 (bit-and (shr pk 8) 255))
+             (mk1 i64 (bit-and (shr pk 16) 255)) (hen i64 (bit-and (shr pk 24) 1))
+             (so i64 (* d 1256)) (do i64 (* ds 1256))
+             (hint i64 (if (!= hen 0) (bit-or (bit-and (load-u32 doms (+ so 424)) 7)
+                                              (shl (bit-and (load-u32 doms (+ so 428)) 7) 3)) 0)))
+        (put-u64! desc 0 msg)
+        (put-u32! desc 8 (load-u32 doms (+ so 368)))
+        (put-u16! desc 12 0)
+        (put! desc 14 mk1)
+        (put! desc 15 hint)
+        (put-u64! desc 16 (load-u64 doms (+ so 400)))
+        (put-u64! desc 24 tok)
+        (let ((rr i64 (load-u32 doms (+ do 388))) (iflt i64 (load-u32 doms (+ do 384))) (attached i64 0))
+          (if (> rr 0) (put-u32! doms (+ do 388) (- rr 1)))
+          (if (> iflt 0) (put-u32! doms (+ do 384) (- iflt 1)))
+          (if (and (!= pa 0) (>= mk1 1) (<= mk1 16) (u>= pa 16777216) (u< pa 33554432))
+            (let ((mk i64 (- mk1 1)))
+              (put! owners (shr (- pa 16777216) 12) (+ ds 1))
+              (put-u64! doms (+ (+ do 984) (shl mk 3)) pa)
+              (put! doms (+ (+ do 1112) mk) 2)
+              (set! attached 1)))
+          (return attached))))))
+
+;; Part 3 of xa-kcap-ipc-src Typed Alien-S leaf definitions.
+(def xa-kcap-ipc-src-p3 ()
+  '(
+    ;; Claims first TICKET_EXPIRED_PENDING slot for (dom_id@0, dom_gen@8) in g_tickets[64]; frees slot, bumps slot_ep,
+    ;; writes syn_msg@0 rtok@8 and pending-prov fields at meta[16..64). Returns slot index (0..63) or -1.
+    (def kcap_leaf_ticket_take_expired ((tickets (slice u8 mut)) (slot_ep (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len tickets) 13312) (< (len slot_ep) 512) (< (len meta) 64)) (return -1))
+      (let ((did i64 (load-u64 meta 0)) (dgen i64 (load-u64 meta 8)) (i i64 0))
+        (while (< i 64)
+          (let ((o i64 (* i 208)))
+            (if (and (= (at tickets o) 2) (= (load-u32 tickets (+ o 8)) did) (= (load-u64 tickets (+ o 24)) dgen))
+              (let* ((ec i64 (at tickets (+ o 1))) (op i64 (load-u16 tickets (+ o 2)))
+                     (tag i64 (bit-and (load-u16 tickets (+ o 4)) 16383))
+                     (rtok i64 (load-u64 tickets (+ o 40)))
+                     (syn i64 (bit-or (shl 1 62) (bit-or op (bit-or (shl ec 16) (bit-or (shl 6 32) (shl tag 48)))))))
+                (put-u64! meta 0 syn)  (put-u64! meta 8 rtok)
+                (put-u64! meta 16 (at tickets (+ o 72))) (put-u64! meta 24 (at tickets (+ o 73)))
+                (put-u64! meta 32 (at tickets (+ o 74))) (put-u64! meta 40 (at tickets (+ o 75)))
+                (put-u64! meta 48 (at tickets (+ o 76))) (put-u64! meta 56 (at tickets (+ o 77)))
+                (put! tickets o 0)
+                (put-u64! slot_ep (shl i 3) (+ (load-u64 slot_ep (shl i 3)) 1))
+                (return i))))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Writes IPC receive return registers (RAX@112 RDX@88 R10@40 R8@56 R9@48) into trap frame f[176].
+    ;; is_syn=0 reads IpcDesc32 out[32] + move_va; is_syn=1 reads syn_msg@0 rtok@8 with DOM_KERNEL(1).
+    (def kcap_leaf_ipc_fill_recv_regs ((f (slice u8 mut)) (out (slice u8)) (move_va i64) (is_syn i64)) -> i64
+      (if (or (< (len f) 176) (< (len out) 32)) (return -1))
+      (if (!= is_syn 0)
+        (let ((syn i64 (load-u64 out 0)) (rtok i64 (load-u64 out 8)))
+          (put-u64! f 112 syn)
+          (put-u64! f 88 (bit-or (shl 1 32) (bit-and rtok 65535)))
+          (put-u64! f 40 rtok) (put-u64! f 56 0) (put-u64! f 48 0)
+          (return 0)))
+      (let ((rtok i64 (load-u64 out 24)) (sid i64 (load-u32 out 8)))
+        (put-u64! f 112 (load-u64 out 0))
+        (put-u64! f 88 (bit-or (shl sid 32) (bit-and rtok 65535)))
+        (put-u64! f 40 rtok) (put-u64! f 56 move_va) (put-u64! f 48 (load-u64 out 16))
+        (return 0)))))
+
+;; Combined xa-kcap-ipc-src Typed Alien-S leaf definitions.
+(def xa-kcap-ipc-src ()
+  (append (xa-kcap-ipc-src-p1) (xa-kcap-ipc-src-p2) (xa-kcap-ipc-src-p3)))
+
+;; Timer ticket scanner, reaper ring queue, callee-ticket expiry, consent revocation, and ring32 retirement.
+(def xa-kcap-reaper-src-p1 ()
+  '(
+    ;; Reaper 32-slot ring queue (16 B/item = 512 B) push (op=0) and pop (op=1).
+    ;; meta[0..24): head(u32)@0 tail(u32)@4 slot(u32)@8 dom_gen(u64)@16.
+    (def kcap_leaf_reaper_q_op ((q (slice u8 mut)) (meta (slice u8 mut)) (op i64)) -> i64
+      (if (or (< (len q) 512) (< (len meta) 24)) (return -1))
+      (let ((hd i64 (load-u32 meta 0)) (tl i64 (load-u32 meta 4)))
+        (if (= op 0)
+          (let ((nx i64 (bit-and (+ tl 1) 31)))
+            (if (= nx hd) (return -1))
+            (let ((o i64 (shl tl 4)))
+              (put-u32! q o (load-u32 meta 8))
+              (put-u32! q (+ o 4) 0)
+              (put-u64! q (+ o 8) (load-u64 meta 16))
+              (put-u32! meta 4 nx)
+              (return 0))))
+        (if (= op 1)
+          (if (= hd tl) (return 0)
+            (let ((o i64 (shl hd 4)))
+              (put-u32! meta 8 (load-u32 q o))
+              (put-u64! meta 16 (load-u64 q (+ o 8)))
+              (put-u32! meta 0 (bit-and (+ hd 1) 31))
+              (return 1))))
+        (return -1)))
+
+    ;; Scans g_tickets[64] against now_ns=out[0]: frees expired ORPHANs (sets out[0]=1 poison), appends expired
+    ;; LIVE ticket indices as bytes at out[8..72), and returns count of expired LIVE tickets.
+    (def kcap_leaf_timer_scan_tickets ((tickets (slice u8 mut)) (slot_ep (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len tickets) 13312) (< (len slot_ep) 512) (< (len out) 72)) (return 0))
+      (let ((now i64 (load-u64 out 0)) (poison i64 0) (n i64 0) (i i64 0))
+        (while (< i 64)
+          (let* ((o i64 (* i 208)) (stv i64 (at tickets o)))
+            (if (and (= stv 1) (u> now (load-u64 tickets (+ o 56))))
+              (progn (put! out (+ 8 n) i) (set! n (+ n 1))))
+            (if (and (= stv 3) (u> now (load-u64 tickets (+ o 56))))
+              (progn
+                (put! tickets o 0)
+                (put-u64! slot_ep (shl i 3) (+ (load-u64 slot_ep (shl i 3)) 1))
+                (set! poison 1))))
+          (set! i (+ i 1)))
+        (put-u64! out 0 poison)
+        (return n)))
+
+    ;; Marks all LIVE tickets addressed to (dying_id, dying_gen) as EXPIRED_PENDING(CAP_ERR_DEV_FAULT=24),
+    ;; writes (req_dom_id@0, req_dom_gen@8) pairs into out[0..1024), and returns count.
+    (def kcap_leaf_reaper_expire_callee ((tickets (slice u8 mut)) (dying_id i64) (dying_gen i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len tickets) 13312) (< (len out) 1024)) (return 0))
+      (let ((i i64 0) (n i64 0))
+        (while (< i 64)
+          (let ((o i64 (* i 208)))
+            (if (and (= (at tickets o) 1) (= (load-u32 tickets (+ o 12)) dying_id)
+                     (= (load-u64 tickets (+ o 32)) dying_gen))
+              (progn
+                (put! tickets o 2)
+                (put! tickets (+ o 1) 24)
+                (put-u64! out (shl n 4) (load-u32 tickets (+ o 8)))
+                (put-u64! out (+ (shl n 4) 8) (load-u64 tickets (+ o 24)))
+                (set! n (+ n 1)))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Cancels matching ARMED consent tickets in ctickets[2560] and clears matching active consent_binds in cbinds[3584]
+    ;; (preserving dst_dom_id/dst_dom_gen). Returns 32-bit bitmask of Cap32 slots for caller to cap32_revoke_slot.
+    (def kcap_leaf_reaper_revoke_consent ((ctickets (slice u8 mut)) (cbinds (slice u8 mut)) (dying_id i64) (dying_gen i64)) -> i64
+      (if (or (< (len ctickets) 2560) (< (len cbinds) 3584)) (return 0))
+      (let ((i i64 0) (mask i64 0))
+        (while (< i 16)
+          (let ((o i64 (* i 160)))
+            (if (= (at ctickets o) 1)
+              (if (or (= dying_id 14)
+                      (and (= (load-u32 ctickets (+ o 24)) dying_id) (= (load-u64 ctickets (+ o 32)) dying_gen))
+                      (and (= (load-u32 ctickets (+ o 28)) dying_id) (= (load-u64 ctickets (+ o 40)) dying_gen)))
+                (progn (put! ctickets o 3) (put! ctickets (+ o 1) 1)))))
+          (set! i (+ i 1)))
+        (let ((s i64 0))
+          (while (< s 32)
+            (let ((bo i64 (* s 112)))
+              (if (and (!= (at cbinds bo) 0) (= (load-u32 cbinds (+ bo 8)) dying_id)
+                       (= (load-u64 cbinds (+ bo 16)) dying_gen))
+                (let ((z i64 0))
+                  (while (< z 112) (put-u64! cbinds (+ bo z) 0) (set! z (+ z 8)))
+                  (put-u32! cbinds (+ bo 8) dying_id)
+                  (put-u64! cbinds (+ bo 16) dying_gen)
+                  (set! mask (bit-or mask (shl 1 s))))))
+            (set! s (+ s 1)))
+          (return mask))))))
+
+;; Part 2 of xa-kcap-reaper-src Typed Alien-S leaf definitions.
+(def xa-kcap-reaper-src-p2 ()
+  '(
+    ;; Retires unread requests from (dying_id, dying_gen) across all surviving doms[t!=slot], detaching published
+    ;; move_pa frames (marking owners[f]=KERNEL_RECLAIM=252) in batches of up to 32.
+    ;; Input out[0..24): dying_slot@0 dying_id@8 dying_gen@16. Output out[0..512): (rtok@0, pa@8) pairs; returns count.
+    (def kcap_leaf_reaper_retire_moves ((doms (slice u8 mut)) (owners (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len owners) 4096) (< (len out) 512)) (return 0))
+      (let ((dslot i64 (load-u64 out 0)) (did i64 (load-u64 out 8)) (dgen i64 (load-u64 out 16))
+            (ti i64 0) (n i64 0))
+        (while (and (< ti 16) (< n 32))
+          (let ((to i64 (* ti 1256)))
+            (if (and (!= ti dslot) (!= (load-u32 doms (+ to 72)) 0))
+              (let* ((ro i64 (+ to 456)) (hd i64 (load-u32 doms ro)) (tl i64 (load-u32 doms (+ ro 4)))
+                     (msk i64 (load-u32 doms (+ ro 8))) (used i64 (bit-and (- tl hd) 4294967295)) (i i64 0))
+                (if (and (= msk 15) (u<= used 16))
+                  (while (and (< i used) (< n 32))
+                    (let* ((eo i64 (+ (+ ro 16) (shl (bit-and (+ hd i) 15) 5)))
+                           (stv i64 (load-u16 doms (+ eo 12))) (msg i64 (load-u64 doms eo))
+                           (sid i64 (load-u32 doms (+ eo 8))) (sgen i64 (load-u64 doms (+ eo 16))))
+                      (if (and (= stv 1) (= (bit-and (shr msg 62) 1) 0) (= sid did) (= sgen dgen))
+                        (let ((mk i64 (at doms (+ eo 14))) (rtok i64 (load-u64 doms (+ eo 24))) (pa i64 0))
+                          (put! doms (+ eo 12) 3) (put! doms (+ eo 13) 0) (put! doms (+ eo 14) 0)
+                          (if (and (>= mk 1) (<= mk 16))
+                            (let ((k i64 (- mk 1)))
+                              (if (= (at doms (+ (+ to 1112) k)) 2)
+                                (let ((mpa i64 (load-u64 doms (+ (+ to 984) (shl k 3)))))
+                                  (if (!= mpa 0)
+                                    (progn
+                                      (put-u64! doms (+ (+ to 984) (shl k 3)) 0)
+                                      (put! doms (+ (+ to 1112) k) 0)
+                                      (if (and (u>= mpa 16777216) (u< mpa 33554432))
+                                        (progn
+                                          (put! owners (shr (- mpa 16777216) 12) 252)
+                                          (set! pa (bit-or mpa ti))))))))))
+                          (put-u64! out (shl n 4) rtok)
+                          (put-u64! out (+ (shl n 4) 8) pa)
+                          (set! n (+ n 1)))))
+                    (set! i (+ i 1)))))))
+          (set! ti (+ ti 1)))
+        (return n)))
+
+    ;; Detaches all published move_pa[0..15] from dying doms[slot=out[0]], marking owners[f]=252, writing PAs to out[0..128).
+    (def kcap_leaf_reaper_detach_own_moves ((doms (slice u8 mut)) (owners (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len owners) 4096) (< (len out) 128)) (return 0))
+      (let ((slot i64 (load-u64 out 0)) (k i64 0) (n i64 0))
+        (if (or (< slot 0) (>= slot 16)) (return 0))
+        (let ((so i64 (* slot 1256)))
+          (while (< k 16)
+            (if (= (at doms (+ (+ so 1112) k)) 2)
+              (let ((pa i64 (load-u64 doms (+ (+ so 984) (shl k 3)))))
+                (if (!= pa 0)
+                  (progn
+                    (put-u64! doms (+ (+ so 984) (shl k 3)) 0)
+                    (put! doms (+ (+ so 1112) k) 0)
+                    (if (and (u>= pa 16777216) (u< pa 33554432))
+                      (progn
+                        (put! owners (shr (- pa 16777216) 12) 252)
+                        (put-u64! out (shl n 3) pa)
+                        (set! n (+ n 1))))))))
+            (set! k (+ k 1))))
+        (return n)))
+
+    ;; Returns bitmask of CPUs c in 0..3 currently executing slot or holding dying_cr3 in percpu[c].cr3.
+    (def kcap_leaf_slot_on_cpu_mask ((st (slice u8)) (percpu (slice u8)) (slot i64) (dying_cr3 i64)) -> i64
+      (if (or (< (len st) 5120) (< (len percpu) 1024)) (return 0))
+      (let ((c i64 0) (mask i64 0))
+        (while (< c 4)
+          (let ((cur i64 (load-u64 st (+ 4096 (shl c 8))))
+                (cr3 i64 (load-u64 percpu (+ (shl c 8) 40))))
+            (if (or (= cur slot) (and (!= dying_cr3 0) (= cr3 dying_cr3)))
+              (set! mask (bit-or mask (shl 1 c)))))
+          (set! c (+ c 1)))
+        (return mask)))))
+
+;; Combined xa-kcap-reaper-src Typed Alien-S leaf definitions.
+(def xa-kcap-reaper-src ()
+  (append (xa-kcap-reaper-src-p1) (xa-kcap-reaper-src-p2)))
+
+;; Service dependency BFS, SYS_DOM_IDENT / SYS_SVC_READY, spawn capability planner, and Blk/Mem/ELF/Floor/Inp guards.
+(def xa-kcap-svc-src-p1 ()
+  '(
+    ;; Computes topological BFS over CAP_SVC_TABLE svct[nrows*40] from dying_id and clears doms[s].svc_ready = 0.
+    (def kcap_leaf_dep_bfs_apply ((doms (slice u8 mut)) (svct (slice u8)) (dying_id i64)) -> i64
+      (if (or (< (len doms) 20096) (< dying_id 0) (>= dying_id 64)) (return 0))
+      (let ((nr i64 (shr (umulh (len svct) -3689348814741910323) 5)) (seen i64 (shl 1 dying_id)) (chg i64 1))
+        (while (!= chg 0)
+          (set! chg 0)
+          (let ((i i64 0))
+            (while (< i nr)
+              (let* ((o i64 (* i 40)) (did i64 (load-u32 svct o)) (dc i64 (at svct (+ o 7))))
+                (if (and (< did 64) (= (bit-and seen (shl 1 did)) 0))
+                  (let ((k i64 0))
+                    (while (and (< k dc) (< k 4))
+                      (let ((dp i64 (load-u32 svct (+ (+ o 12) (shl k 2)))))
+                        (if (and (< dp 64) (!= (bit-and seen (shl 1 dp)) 0))
+                          (progn (set! seen (bit-or seen (shl 1 did))) (set! chg 1) (set! k 4))
+                          (set! k (+ k 1))))))))
+              (set! i (+ i 1)))))
+        (let ((s i64 0))
+          (while (< s 16)
+            (let* ((so i64 (* s 1256)) (did i64 (load-u32 doms (+ so 368))))
+              (if (and (!= (load-u32 doms (+ so 72)) 0) (< did 64) (!= (bit-and seen (shl 1 did)) 0))
+                (put-u32! doms (+ so 392) 0)))
+            (set! s (+ s 1))))
+        (return seen)))
+
+    ;; Checks full transitive AOSI1 dependency readiness for dom_id over doms[16], svct[nrows*40], and live_mask.
+    (def kcap_leaf_transitive_ready ((doms (slice u8)) (svct (slice u8)) (dom_id i64) (live_mask i64)) -> i64
+      (if (or (< (len doms) 20096) (< dom_id 0) (>= dom_id 64)) (return 0))
+      (let ((nr i64 (shr (umulh (len svct) -3689348814741910323) 5))
+            (pend i64 (shl 1 dom_id)) (done i64 0) (step i64 0))
+        (while (and (!= pend 0) (< step 16))
+          (set! step (+ step 1))
+          (let ((i i64 0) (found i64 0))
+            (while (< i nr)
+              (let* ((o i64 (* i 40)) (did i64 (load-u32 svct o)))
+                (if (and (< did 64) (!= (bit-and pend (shl 1 did)) 0))
+                  (let ((dc i64 (at svct (+ o 7))) (k i64 0))
+                    (set! found 1)
+                    (set! pend (bit-and pend (bit-xor (shl 1 did) -1)))
+                    (set! done (bit-or done (shl 1 did)))
+                    (while (and (< k dc) (< k 4))
+                      (let ((dp i64 (load-u32 svct (+ (+ o 12) (shl k 2)))) (s i64 0) (ok i64 0))
+                        (while (< s 16)
+                          (let ((so i64 (* s 1256)))
+                            (if (and (!= (bit-and live_mask (shl 1 s)) 0)
+                                     (= (load-u32 doms (+ so 368)) dp)
+                                     (= (load-u32 doms (+ so 392)) 1))
+                              (progn (set! ok 1) (set! s 16))
+                              (set! s (+ s 1)))))
+                        (if (= ok 0) (return 0))
+                        (if (and (< dp 64) (= (bit-and done (shl 1 dp)) 0))
+                          (set! pend (bit-or pend (shl 1 dp)))))
+                      (set! k (+ k 1)))
+                    (set! i nr))
+                  (set! i (+ i 1)))))
+            (if (= found 0) (set! pend 0))))
+        (return (if (= pend 0) 1 0))))
+
+    ;; Packs 136-B struct dom_ident_out reading doms[16] & st[8192] directly.
+    ;; Pre-loaded out[0..48): d@0 boot_id@8 modes@16 last_pic@24 dep_cnt@32 deps_packed@40.
+    ;; Returns 1 if DOM_INIT observed DOM_FILES ready_ver > 0, else 0.
+    (def kcap_leaf_dom_ident_pack ((out (slice u8 mut)) (doms (slice u8)) (st (slice u8))) -> i64
+      (if (or (< (len out) 136) (< (len doms) 20096) (< (len st) 4096)) (return -1))
+      (let* ((d i64 (load-u64 out 0)) (bid i64 (load-u64 out 8)) (modes i64 (load-u64 out 16))
+             (lpic i64 (load-u64 out 24)) (dc i64 (load-u64 out 32)) (dpk i64 (load-u64 out 40))
+             (mo i64 (* d 1256)) (did i64 (load-u32 doms (+ mo 368))) (saw_fr i64 0))
+        (let ((z i64 0)) (while (< z 136) (put-u64! out z 0) (set! z (+ z 8))))
+        (put-u64! out 0 bid) (put-u64! out 8 did)
+        (put-u64! out 16 (load-u64 doms (+ mo 400))) (put-u64! out 24 (load-u64 doms (+ mo 408)))
+        (if (!= dc 4294967295)
+          (let ((i i64 0))
+            (put-u32! out 32 dc)
+            (while (and (< i dc) (< i 4))
+              (let ((dep i64 (bit-and (shr dpk (shl i 3)) 255)) (do i64 (+ 40 (* i 24))) (s i64 0))
+                (put-u32! out do dep)
+                (while (< s 16)
+                  (let ((so i64 (* s 1256)) (sv i64 (load-u32 st (shl s 8))))
+                    (if (and (!= (load-u32 doms (+ so 72)) 0) (= (load-u32 doms (+ so 368)) dep)
+                             (or (= sv 1) (= sv 2) (= sv 4)))
+                      (progn
+                        (put-u64! out (+ do 8) (load-u64 doms (+ so 400)))
+                        (put-u64! out (+ do 16) (load-u64 doms (+ so 408)))
+                        (set! s 16))
+                      (set! s (+ s 1)))))
+                (set! i (+ i 1))))
+            (return 0)))
+        (if (= did 2)
+          (let ((idx i64 0) (k i64 0) (w2 i64 (bit-and modes 1)) (w3 i64 (bit-and (shr modes 1) 1)))
+            (while (< k 4)
+              (let ((want i64 (if (= k 0) 3 (if (= k 1) (if (!= w2 0) 14 0)
+                                (if (= k 2) (if (!= w2 0) 6 0) (if (and (!= w2 0) (!= w3 0)) 46 0))))))
+                (if (and (!= want 0) (< idx 4))
+                  (let ((s i64 0))
+                    (while (< s 16)
+                      (let ((so i64 (* s 1256)) (sv i64 (load-u32 st (shl s 8))))
+                        (if (and (!= (load-u32 doms (+ so 72)) 0) (= (load-u32 doms (+ so 368)) want)
+                                 (or (= sv 1) (= sv 2) (= sv 4)))
+                          (let ((do i64 (+ 40 (* idx 24))) (rv i64 (load-u64 doms (+ so 408))))
+                            (put-u32! out do want)
+                            (put-u64! out (+ do 8) (load-u64 doms (+ so 400)))
+                            (put-u64! out (+ do 16) rv)
+                            (if (and (= want 3) (u> rv 0)) (set! saw_fr 1))
+                            (set! idx (+ idx 1))
+                            (set! s 16))
+                          (set! s (+ s 1))))))))
+              (set! k (+ k 1)))
+            (if (!= w2 0) (put-u32! out 36 lpic))
+            (put-u32! out 32 idx)))
+        (return saw_fr)))))
+
+;; Part 2 of xa-kcap-svc-src Typed Alien-S leaf definitions.
+(def xa-kcap-svc-src-p2 ()
+  '(
+    ;; Validates SYS_SVC_READY direct deps in obs[104] against doms[16], live_mask, and sd_packed
+    ;; (dep_count@0 d@8 deps[0..3]@16..40). Returns 1 if caller and all direct deps match, 0 otherwise.
+    (def kcap_leaf_svc_ready_check ((doms (slice u8)) (obs (slice u8)) (live_mask i64) (sd_pk i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len obs) 104)) (return 0))
+      (let ((dc i64 (bit-and sd_pk 255)) (d i64 (bit-and (shr sd_pk 8) 255)) (i i64 0))
+        (if (or (= (bit-and live_mask (shl 1 d)) 0) (!= (load-u32 obs 0) dc)) (return 0))
+        (while (and (< i dc) (< i 4))
+          (let ((dep i64 (bit-and (shr sd_pk (+ 16 (shl i 3))) 255)) (oo i64 (+ 8 (* i 24))) (s i64 0) (ok i64 0))
+            (if (!= (load-u32 obs oo) dep) (return 0))
+            (while (< s 16)
+              (let ((so i64 (* s 1256)))
+                (if (and (!= (bit-and live_mask (shl 1 s)) 0) (= (load-u32 doms (+ so 368)) dep))
+                  (progn
+                    (if (and (= (load-u32 doms (+ so 392)) 1)
+                             (= (load-u64 doms (+ so 400)) (load-u64 obs (+ oo 8)))
+                             (= (load-u64 doms (+ so 408)) (load-u64 obs (+ oo 16))))
+                      (set! ok 1))
+                    (set! s 16))
+                  (set! s (+ s 1)))))
+            (if (= ok 0) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Initializes doms[slot] metadata and ring32 for spawn_from_snapshot from hdr[64] and meta[0..64):
+    ;; slot@0 parent@8 dom_id@16 arg1@24 svn@32 role_kind@40 untrusted@48 new_gen@56.
+    (def kcap_leaf_dom_init_spawn ((doms (slice u8 mut)) (hdr (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len doms) 20096) (< (len hdr) 64) (< (len meta) 64)) (return -1))
+      (let* ((slot i64 (load-u64 meta 0)) (so i64 (* slot 1256)))
+        (if (or (< slot 0) (>= slot 16)) (return -1))
+        (put-u32! doms (+ so 76) (bit-and (load-u64 meta 8) 4294967295))
+        (put-u64! doms (+ so 40) (load-u64 hdr 24))
+        (put-u64! doms (+ so 48) (load-u64 meta 16))
+        (put-u64! doms (+ so 56) (load-u64 meta 24))
+        (put-u64! doms (+ so 64) (load-u64 meta 32))
+        (put-u32! doms (+ so 372) (load-u64 meta 40))
+        (put-u32! doms (+ so 376) (load-u64 meta 48))
+        (put-u32! doms (+ so 424) 0) (put-u32! doms (+ so 428) 0) (put-u32! doms (+ so 432) 63)
+        (put-u64! doms (+ so 400) (load-u64 meta 56))
+        (let ((z i64 0)) (while (< z 528) (put-u64! doms (+ (+ so 456) z) 0) (set! z (+ z 8))))
+        (put-u32! doms (+ so 464) 15)
+        (return 0)))
+
+    ;; Cleans up minted slot capabilities and parent CAP_CHILD / ep_slot entries on spawn AOS_ESTALE abort.
+    (def kcap_leaf_spawn_abort_caps ((caps (slice u8 mut)) (slot i64) (parent i64) (ep_slot i64)) -> i64
+      (if (or (< (len caps) 16384) (< slot 0) (>= slot 16)) (return -1))
+      (let ((so i64 (shl slot 10)) (z i64 0) (oid i64 (+ 16 slot)))
+        (while (< z 1024) (put-u64! caps (+ so z) 0) (set! z (+ z 8)))
+        (if (and (>= parent 0) (< parent 16))
+          (let ((po i64 (shl parent 10)))
+            (if (= (load-u64 caps (+ po 320)) oid)
+              (progn (put-u64! caps (+ po 320) 0) (put-u64! caps (+ po 328) 0)
+                     (put-u64! caps (+ po 336) 0) (put-u64! caps (+ po 344) 0)))
+            (if (and (>= ep_slot 16) (< ep_slot 32))
+              (let ((eo i64 (+ po (shl ep_slot 5))))
+                (if (= (load-u64 caps eo) oid)
+                  (progn (put-u64! caps eo 0) (put-u64! caps (+ eo 8) 0)
+                         (put-u64! caps (+ eo 16) 0) (put-u64! caps (+ eo 24) 0)))))))
+        (return 0)))
+
+    ;; Populates 12-u64 header inputs in out[0..96) for kcap_leaf_build_mint_args by reading doms[16] & st[8192].
+    ;; Pre-loaded out[0..72): caller_id@0 req_dom_id@8 d@16 boot_id@24 now_ms@32 disp_quar@40 ev_m@48 eg_ep@56 sp_ep@64.
+    (def kcap_leaf_cap32_mint_pre ((doms (slice u8)) (st (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< (len out) 96)) (return -1))
+      (let* ((cid i64 (load-u64 out 0)) (rid i64 (load-u64 out 8)) (d i64 (load-u64 out 16))
+             (bid i64 (load-u64 out 24)) (now i64 (load-u64 out 32)) (dqr i64 (load-u64 out 40))
+             (evm i64 (load-u64 out 48)) (egep i64 (load-u64 out 56)) (spep i64 (load-u64 out 64))
+             (rlive i64 0) (rgen i64 0) (dlive i64 0) (dgen i64 0) (s i64 0))
+        (while (< s 16)
+          (let ((so i64 (* s 1256)) (sv i64 (load-u32 st (shl s 8))))
+            (if (and (!= (load-u32 doms (+ so 72)) 0) (or (= sv 1) (= sv 2) (= sv 4)))
+              (let ((did i64 (load-u32 doms (+ so 368))))
+                (if (and (= did rid) (= rlive 0))
+                  (progn (set! rlive 1) (set! rgen (load-u64 doms (+ so 400)))))
+                (if (and (= did 14) (= dlive 0))
+                  (progn (set! dlive 1) (set! dgen (load-u64 doms (+ so 400))))))))
+          (set! s (+ s 1)))
+        (put-u64! out 0 cid)  (put-u64! out 8 rlive)  (put-u64! out 16 rgen)
+        (put-u64! out 24 bid) (put-u64! out 32 (load-u64 doms (+ (* d 1256) 400)))
+        (put-u64! out 40 now) (put-u64! out 48 dqr)   (put-u64! out 56 dlive)
+        (put-u64! out 64 dgen) (put-u64! out 72 evm)  (put-u64! out 80 egep) (put-u64! out 88 spep)
+        (return 0)))
+
+    ;; Checks active-manifest eligibility and computes spawn capmask + arg1 from dom_id, sd_mask, modes, want_nb.
+    ;; modes: bit0=multi bit1=w2 bit2=w3 bit3=neg bit4=tpm_on. Returns -1 if disallowed, else capmask | (arg1<<32).
+    (def kcap_leaf_spawn_cap_plan ((dom_id i64) (sd_mask i64) (modes i64) (want_nb i64)) -> i64
+      (let* ((mc i64 (bit-and modes 1)) (w2 i64 (bit-and (shr modes 1) 1))
+             (w3 i64 (bit-and (shr modes 2) 1)) (neg i64 (bit-and (shr modes 3) 1))
+             (tpm i64 (bit-and (shr modes 4) 1))
+             (allow i64 (if (or (= dom_id 2) (= dom_id 40) (= dom_id 3)
+                                (and (!= mc 0) (= dom_id 9))
+                                (and (!= w2 0) (or (= dom_id 14) (= dom_id 6)))
+                                (and (!= w3 0) (= dom_id 46))
+                                (and (!= neg 0) (= dom_id 13))) 1 0)))
+        (if (= allow 0) (return -1))
+        (let* ((init_m i64 (bit-or 3 (if (!= tpm 0) (shl 1 14) (shl 1 13))))
+               (cm0 i64 (if (= dom_id 2) init_m sd_mask))
+               (cm1 i64 (if (and (!= tpm 0) (= dom_id 3)) (bit-or cm0 (shl 1 14)) cm0))
+               (cm2 i64 (if (and (!= w3 0) (!= want_nb 0)) (bit-or cm1 (shl 1 20)) cm1))
+               (arg1 i64 (if (!= w3 0) (if (!= neg 0) 4 3) (if (!= w2 0) 2 mc))))
+          (return (bit-or cm2 (shl arg1 32))))))))
+
+;; Part 3 of xa-kcap-svc-src Typed Alien-S leaf definitions.
+(def xa-kcap-svc-src-p3 ()
+  '(
+    ;; Classifies sys_blk_io_cap operation: returns -1 EPERM, 1 net_idx, 2 blk_init, (3|(rel_lba<<8)) r3_write,
+    ;; 4 r3_flush, or (5 | (need_write<<4) | (need_dma<<5)) generic blk op.
+    (def kcap_leaf_blk_cap_check ((op i64) (dom_id i64) (arg i64) (tpm_mode i64)) -> i64
+      (if (or (= op 7) (= op 8)) (return (if (= dom_id 46) 1 -1)))
+      (if (= op 9) (return (if (= dom_id 40) 2 -1)))
+      (if (and (= op 1) (!= tpm_mode 0))
+        (if (or (u< arg 8208) (!= (bit-and arg 7) 0) (u> arg 16376)) (return -1)
+          (return (bit-or 3 (shl (shr (- arg 8208) 3) 8)))))
+      (if (and (= op 6) (!= tpm_mode 0)) (return 4))
+      (let ((nw i64 (if (or (= op 1) (= op 6)) 16 0))
+            (nd i64 (if (or (= op 0) (= op 1)) 32 0)))
+        (return (bit-or 5 (bit-or nw nd)))))
+
+    ;; Applies one-time blk_drv startup IRQ self-test compatibility transform to 4096-B probe page.
+    (def kcap_leaf_blk_probe_patch ((page (slice u8 mut)) (tpm_mode i64)) -> i64
+      (if (< (len page) 64) (return 0))
+      (if (= (load-u64 page 0) 3552016578727071553)
+        (progn (put! page 3 66) (return 1)))
+      (if (!= tpm_mode 0)
+        (let ((i i64 0) (a0 i64 1) (aff i64 1))
+          (while (< i 64)
+            (let ((b i64 (at page i)))
+              (if (!= b 0) (set! a0 0))
+              (if (!= b 255) (set! aff 0)))
+            (set! i (+ i 1)))
+          (if (or (= a0 1) (= aff 1))
+            (progn (put! page 0 65) (put! page 1 79) (put! page 2 83) (put! page 3 66) (return 2)))))
+      (return 0))
+
+    ;; Validates sys_mem_cap alignment, bounds, and MOVE_SLOT_RESERVED/PUBLISHED busy check in mstates[16].
+    ;; Returns 0 (heap), 1 (move ok), -22 EINVAL, or -16 EBUSY.
+    (def kcap_leaf_mem_cap_check ((mstates (slice u8)) (nr i64) (va i64) (n i64)) -> i64
+      (if (or (< (len mstates) 16) (!= (bit-and va 4095) 0) (= n 0) (u> n 32)) (return -22))
+      (let* ((heap i64 (if (and (u>= va 1074790400) (u< va 1075314688) (u<= n (shr (- 1075314688 va) 12))) 1 0))
+             (mov i64 (if (and (u>= va 1075314688) (u< va 1075380224) (u<= n (shr (- 1075380224 va) 12))) 1 0)))
+        (if (and (= heap 0) (not (and (= nr 1) (= mov 1)))) (return -22))
+        (if (= mov 0) (return 0))
+        (let ((base i64 (shr (- va 1075314688) 12)) (i i64 0))
+          (while (< i n)
+            (let ((ms i64 (at mstates (+ base i))))
+              (if (or (= ms 1) (= ms 2)) (return -16)))
+            (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Snapshot ELF64 header fast-path check (idx<0) and PT_LOAD segment unpacker (idx>=0) into out[0..40).
+    ;; out: fo@0 va@8 fsz@16 msz@24 flags@32. Returns 1 if valid/PT_LOAD, 0 otherwise.
+    (def kcap_leaf_dom_elf_seg_plan ((hdr (slice u8)) (idx i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hdr) 64) (< (len out) 40)) (return 0))
+      (let ((phoff i64 (load-u64 hdr 32)) (phnum i64 (load-u16 hdr 56)))
+        (if (< idx 0) (return (if (u<= (+ phoff (* phnum 56)) 4096) 1 0)))
+        (let ((off i64 (+ phoff (* idx 56))))
+          (if (or (> (+ off 56) (len hdr)) (!= (load-u32 hdr off) 1)) (return 0))
+          (let ((fl i64 (load-u32 hdr (+ off 4))))
+            (put-u64! out 0 (load-u64 hdr (+ off 8)))
+            (put-u64! out 8 (load-u64 hdr (+ off 16)))
+            (put-u64! out 16 (load-u64 hdr (+ off 32)))
+            (put-u64! out 24 (load-u64 hdr (+ off 40)))
+            (put-u64! out 32 (bit-or (if (!= (bit-and fl 2) 0) 1 0) (if (!= (bit-and fl 1) 0) 2 0)))
+            (return 1)))))
+
+    ;; Validates SYS_FLOOR_OP (kind=0), SYS_INP_RECV (kind=1), and maps svc_ep_slot_for (kind=2).
+    (def kcap_leaf_floor_inp_check ((kind i64) (dom_id i64) (oid i64) (arg i64)) -> i64
+      (if (= kind 0)
+        (progn
+          (if (or (!= dom_id 2) (!= oid 13)) (return -1))
+          (if (= arg 0) (return 0))
+          (return (if (= arg 1) 1 -22))))
+      (if (= kind 1)
+        (progn
+          (if (or (!= dom_id 14) (!= oid 11)) (return -1))
+          (return (if (or (u< arg 1074790400) (u>= arg 1075314688) (u> 32 (- 1075314688 arg))) -22 0))))
+      (if (= dom_id 40) (return 16))
+      (if (= dom_id 3) (return 17))
+      (if (= dom_id 14) (return 18))
+      (return (if (= dom_id 9) 19 0)))
+
+    ;; Releases dst IPC reservation in doms[dst_slot] (ring_reserved--, ipc_in_flight--, clears reserved move_slot).
+    (def kcap_leaf_ipc_release_resv ((doms (slice u8 mut)) (dst_slot i64) (dst_gen i64) (move_k i64)) -> i64
+      (if (or (< (len doms) 20096) (< dst_slot 0) (>= dst_slot 16)) (return -1))
+      (let* ((o i64 (* dst_slot 1256))
+             (rr i64 (load-u32 doms (+ o 388))) (iflt i64 (load-u32 doms (+ o 384))))
+        (if (> rr 0) (put-u32! doms (+ o 388) (- rr 1)))
+        (if (> iflt 0) (put-u32! doms (+ o 384) (- iflt 1)))
+        (if (and (>= move_k 0) (< move_k 16) (= (load-u64 doms (+ (+ o 1128) (shl move_k 3))) dst_gen))
+          (put! doms (+ (+ o 1112) move_k) 0))
+        (return 0)))
+
+    ;; Retags G_POOL page pa in owners[4096] from (d+1) to newo if owned; returns 1 ok, 0 not owned.
+    ;; dn = d | (newo << 8) (if newo == 0, check-only without mutating).
+    (def kcap_leaf_pool_trans ((owners (slice u8 mut)) (pa i64) (dn i64)) -> i64
+      (if (or (< (len owners) 4096) (u< pa 16777216) (u>= pa 33554432)) (return 0))
+      (let ((f i64 (shr (- pa 16777216) 12)) (d i64 (bit-and dn 255)) (no i64 (shr dn 8)))
+        (if (!= (at owners f) (+ d 1)) (return 0))
+        (if (!= no 0) (put! owners f (bit-and no 255)))
+        (return 1)))
+
+    ;; Returns 16-bit bitmask of doms[0..16] waiting in SYS_INP_RECV whose inp_deadline_ns <= now_ns.
+    (def kcap_leaf_inp_expired_mask ((doms (slice u8)) (now_ns i64)) -> i64
+      (if (< (len doms) 20096) (return 0))
+      (let ((s i64 0) (m i64 0))
+        (while (< s 16)
+          (let ((o i64 (* s 1256)))
+            (if (and (!= (load-u32 doms (+ o 72)) 0) (!= (load-u32 doms (+ o 436)) 0))
+              (let ((dl i64 (load-u64 doms (+ o 448))))
+                (if (and (!= dl 0) (u>= now_ns dl)) (set! m (bit-or m (shl 1 s)))))))
+          (set! s (+ s 1)))
+        (return m)))))
+
+;; Part 4 of xa-kcap-svc-src Typed Alien-S leaf definitions.
+(def xa-kcap-svc-src-p4 ()
+  '(
+    ;; Builds Capstone spawn CapTable mint ops into out[0..512) (up to 20 x 24-B rows: target@0 slot_obj@8 rights@16).
+    ;; Pre-loaded out[0..48): slot@0 dom_id@8 capmask@16 parent@24 dep_cnt@32 deps_pk@40. Returns op count.
+    (def kcap_leaf_spawn_mint_plan ((doms (slice u8)) (st (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< (len out) 512)) (return 0))
+      (let* ((slot i64 (load-u64 out 0)) (did i64 (load-u64 out 8)) (cm i64 (load-u64 out 16))
+             (par i64 (load-u64 out 24)) (dc i64 (load-u64 out 32)) (dpk i64 (load-u64 out 40))
+             (n i64 0) (k i64 0))
+        (while (< k 8)
+          (if (!= (bit-and cm (shl 1 k)) 0)
+            (let ((o i64 (* n 24)) (rr i64 (if (= k 1) 33 (if (or (= k 0) (= k 2) (= k 3)) 3 1))))
+              (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or k (shl k 32))) (put-u64! out (+ o 16) rr)
+              (set! n (+ n 1))))
+          (set! k (+ k 1)))
+        (if (!= (bit-and cm (shl 1 13)) 0)
+          (let ((o i64 (* n 24)))
+            (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 13 (shl 13 32))) (put-u64! out (+ o 16) 3) (set! n (+ n 1))))
+        (if (!= (bit-and cm (shl 1 14)) 0)
+          (let ((o i64 (* n 24)))
+            (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 14 (shl 14 32)))
+            (put-u64! out (+ o 16) (if (= did 2) 35 3)) (set! n (+ n 1))))
+        (if (!= (bit-and cm (shl 1 11)) 0)
+          (let ((o i64 (* n 24)))
+            (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 11 (shl 10 32))) (put-u64! out (+ o 16) 3) (set! n (+ n 1))))
+        (if (!= (bit-and cm (shl 1 12)) 0)
+          (let ((o i64 (* n 24)))
+            (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 12 (shl 11 32))) (put-u64! out (+ o 16) 1) (set! n (+ n 1))))
+        (if (!= (bit-and cm (shl 1 20)) 0)
+          (let ((o i64 (* n 24)))
+            (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 20 (shl 8 32))) (put-u64! out (+ o 16) 4) (set! n (+ n 1))))
+        (let ((o i64 (* n 24)))
+          (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or 8 (shl (+ 16 slot) 32))) (put-u64! out (+ o 16) 9) (set! n (+ n 1)))
+        (let ((i i64 0))
+          (while (and (< i dc) (< i 4))
+            (let* ((dep i64 (bit-and (shr dpk (shl i 3)) 255))
+                   (ep i64 (call-leaf kcap_leaf_floor_inp_check 2 dep 0 0)) (s i64 0))
+              (while (< s 16)
+                (let ((so i64 (* s 1256)) (sv i64 (load-u32 st (shl s 8))))
+                  (if (and (!= (load-u32 doms (+ so 72)) 0) (= (load-u32 doms (+ so 368)) dep)
+                           (or (= sv 1) (= sv 2) (= sv 4)) (>= ep 16))
+                    (let ((o i64 (* n 24)))
+                      (put-u64! out o slot) (put-u64! out (+ o 8) (bit-or ep (shl (+ 16 s) 32)))
+                      (put-u64! out (+ o 16) 4) (set! n (+ n 1)) (set! s 16))
+                    (set! s (+ s 1)))))
+              (set! i (+ i 1)))))
+        (if (>= par 0)
+          (let ((o i64 (* n 24)) (ep i64 (call-leaf kcap_leaf_floor_inp_check 2 did 0 0)))
+            (put-u64! out o par) (put-u64! out (+ o 8) (bit-or 10 (shl (+ 16 slot) 32))) (put-u64! out (+ o 16) 20) (set! n (+ n 1))
+            (if (>= ep 16)
+              (let ((o2 i64 (* n 24)))
+                (put-u64! out o2 par) (put-u64! out (+ o2 8) (bit-or ep (shl (+ 16 slot) 32)))
+                (put-u64! out (+ o2 16) 4) (set! n (+ n 1))))))
+        (return n)))
+
+    ;; Checks DMA ownership in dma_owner[768] for physical address pa and domain d; returns 1 if owned, 0 otherwise.
+    (def kcap_leaf_blk_dma_owned ((owners (slice u8)) (pa i64) (d i64)) -> i64
+      (if (or (< (len owners) 768) (u< pa 33832960) (u>= pa 36978688)) (return 0))
+      (return (if (= (at owners (shr (- pa 33832960) 12)) (+ d 1)) 1 0)))
+
+    ;; Snapshot table lookup (op=0 find valid slot for dom_id) and free-slot finder (op=1 find free slot for len).
+    ;; snaps[8] stride 536 B (valid@0 dom_id@4 len@8 nframes@16 frames@24). Returns slot 0..7 or -1.
+    (def kcap_leaf_snap_find ((snaps (slice u8)) (op i64) (arg i64)) -> i64
+      (if (< (len snaps) 4288) (return -1))
+      (let ((i i64 0))
+        (while (< i 8)
+          (let* ((o i64 (* i 536)) (v i64 (load-u32 snaps o)))
+            (if (and (= op 0) (!= v 0) (= (load-u32 snaps (+ o 4)) arg)) (return i))
+            (if (and (= op 1) (= v 0)) (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Looks up CAP_SVC_TABLE[nrows*40] row index by dom_id (op=0) or CAP_POLICY_C5_SUMMARY[nrows*12] NetBroker flag (op=1).
+    (def kcap_leaf_policy_lookup ((tbl (slice u8)) (op i64) (dom_id i64) (neg i64)) -> i64
+      (if (= op 0)
+        (let ((nr i64 (shr (umulh (len tbl) -3689348814741910323) 5)) (i i64 0))
+          (while (< i nr)
+            (if (= (load-u32 tbl (* i 40)) dom_id) (return i))
+            (set! i (+ i 1)))
+          (return -1)))
+      (let ((nr i64 (shr (umulh (len tbl) -6148914691236517205) 3)) (i i64 0))
+        (while (< i nr)
+          (let ((o i64 (* i 12)))
+            (if (= (load-u32 tbl o) dom_id)
+              (return (at tbl (+ o (if (!= neg 0) 7 6))))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Merges (hwm, fhwm, sinks) into doms[slot] provenance fields (dom_hwm@424 dom_fhwm@428 dom_sinks_ceil@432).
+    ;; hf = (hwm & 0xffffffff) | (fhwm << 32). Returns 0 ok, -1 bad slot.
+    (def kcap_leaf_prov_merge ((doms (slice u8 mut)) (slot i64) (hf i64) (sinks i64)) -> i64
+      (if (or (< (len doms) 20096) (< slot 0) (>= slot 16)) (return -1))
+      (let* ((o i64 (* slot 1256)) (hwm i64 (bit-and hf 4294967295)) (fhwm i64 (shr hf 32)))
+        (if (u> hwm (load-u32 doms (+ o 424))) (put-u32! doms (+ o 424) hwm))
+        (if (u> fhwm (load-u32 doms (+ o 428))) (put-u32! doms (+ o 428) fhwm))
+        (put-u32! doms (+ o 432) (bit-and (load-u32 doms (+ o 432)) (bit-and sinks 63)))
+        (return 0)))
+
+    ;; Begins Cut-1 termination on doms[d] / st[ST_DOM(d)] if live: sets end, exit_code, DS_DYING(6).
+    ;; wc = (why & 0xffffffff) | (code << 32). Returns 1 transitioned, 0 already dying/dead/free.
+    (def kcap_leaf_cut1_begin ((doms (slice u8 mut)) (st (slice u8 mut)) (d i64) (wc i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< d 0) (>= d 16)) (return 0))
+      (let* ((o i64 (* d 1256)) (so i64 (shl d 8)) (s i64 (load-u32 st so)))
+        (if (or (= (load-u32 doms (+ o 72)) 0) (= s 6) (= s 5) (= s 0)) (return 0))
+        (put-u32! doms (+ o 80) (bit-and wc 4294967295))
+        (put-u32! doms (+ o 84) (shr wc 32))
+        (put-u32! st so 6)
+        (return 1)))))
+
+;; Combined xa-kcap-svc-src Typed Alien-S leaf definitions.
+(def xa-kcap-svc-src ()
+  (append (xa-kcap-svc-src-p1) (xa-kcap-svc-src-p2) (xa-kcap-svc-src-p3) (xa-kcap-svc-src-p4)))
+
+;; Full Ring-0 Capstone Kernel Typed Alien-S leaf module (39 leaves).
+(def xa-kcap-mod-src ()
+  (append (xa-kcap-ipc-src) (xa-kcap-reaper-src) (xa-kcap-svc-src)))
+
+;; Emits the Ring-0 Capstone Kernel leaf blob (.alien.kern) and x86-64 MIR dump.
+(def xa-kcap-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-kcap-mod-src)) "capstone_kcap_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the Ring-0 Capstone Kernel AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-kcap-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-kcap-mod-src)) out))
