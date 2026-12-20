@@ -1,0 +1,70 @@
+#!/bin/sh
+# Alien pre-push hook: validates every pushed ref update from Git stdin via tools/scripts/check_pre_push.aln.
+# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 4-binary toolchain
+# alien-compiler/alien/alien-run/alien-fmt, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
+# Restricts PATH before the first external command and resolves refs/remotes/origin/main ONCE to a single 40-hex SHA
+# shared by both the gate archive and sub-validators (--trusted-ref).
+set -eu
+export PATH="/usr/bin:/bin"
+HOOK_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+for bin in alien-compiler alien alien-run alien-fmt; do
+  if [ ! -x "$HOOK_DIR/$bin" ]; then
+    echo "pre-push: trusted $HOOK_DIR/$bin missing; re-run 'make install-hooks' from a trusted checkout" >&2
+    exit 1
+  fi
+done
+export ALIEN_TRUSTED_BIN_DIR="$HOOK_DIR"
+export ALIEN_TRUSTED_RUN="$HOOK_DIR/alien-run"
+export ALIEN_TRUSTED_FMT="$HOOK_DIR/alien-fmt"
+export PATH="$HOOK_DIR:/usr/bin:/bin"
+TRUSTED_REF_SHA=$(git -c core.hooksPath=/dev/null show-ref --verify --hash "refs/remotes/origin/main" 2>/dev/null || true)
+TRUSTED_SHA=""
+if [ -n "$TRUSTED_REF_SHA" ]; then
+  TRUSTED_SHA=$(git -c core.hooksPath=/dev/null rev-parse --verify --end-of-options "${TRUSTED_REF_SHA}^{commit}" 2>/dev/null || true)
+fi
+if [ -z "$TRUSTED_SHA" ]; then
+  echo "pre-push: cannot resolve exact trusted ref refs/remotes/origin/main (run 'git fetch origin main')" >&2
+  exit 1
+fi
+TRUSTED_DIR=""
+cleanup() {
+  if [ -n "$TRUSTED_DIR" ] && [ -d "$TRUSTED_DIR" ]; then
+    rm -rf "$TRUSTED_DIR"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+if git -c core.hooksPath=/dev/null cat-file -e "${TRUSTED_SHA}:tools/scripts/check_pre_push.aln" 2>/dev/null; then
+  TRUSTED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prepush-trusted-XXXXXX")
+  git -c core.hooksPath=/dev/null archive "$TRUSTED_SHA" -- lib tools/scripts/check_pre_push.aln | tar -xf - -C "$TRUSTED_DIR"
+  GATE_LIB="$TRUSTED_DIR/lib"
+  GATE_SCRIPT="$TRUSTED_DIR/tools/scripts/check_pre_push.aln"
+elif [ -f "$HOOK_DIR/tools/scripts/check_pre_push.aln" ] && [ -d "$HOOK_DIR/lib" ]; then
+  GATE_LIB="$HOOK_DIR/lib"
+  GATE_SCRIPT="$HOOK_DIR/tools/scripts/check_pre_push.aln"
+else
+  echo "pre-push: trusted check_pre_push.aln missing from both $TRUSTED_SHA and $HOOK_DIR; re-run 'make install-hooks'" >&2
+  exit 1
+fi
+ZERO="0000000000000000000000000000000000000000"
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+  # Ref deletion has no new commits to validate.
+  if [ "$local_sha" = "$ZERO" ]; then
+    continue
+  fi
+  if [ "$remote_sha" = "$ZERO" ]; then
+    base="$TRUSTED_SHA"
+  else
+    base="$remote_sha"
+  fi
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    "$HOOK_DIR/alien-run" --lib-dir "$GATE_LIB" "$GATE_SCRIPT" --base "$base" --head "$local_sha" --trusted-ref "$TRUSTED_SHA" --require-ff
+  else
+    # Worker topic branches are pushed for safekeeping before review (no Reviewed-By: trailer yet),
+    # while still enforcing hygiene, formatting, LOC caps, OSS leaks, and non-.aln freeze checks
+    # using validators pinned strictly to TRUSTED_SHA (refs/remotes/origin/main).
+    "$HOOK_DIR/alien-run" --lib-dir "$GATE_LIB" "$GATE_SCRIPT" --base "$base" --head "$local_sha" --trusted-ref "$TRUSTED_SHA" --skip-review-trailer
+  fi
+done

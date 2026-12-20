@@ -1,0 +1,61 @@
+# Base-controlled Pure-Alien pre-push gate & budget tamper check CI template.
+#
+# Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ because the repository automation token lacks the
+# `workflow` scope; to enable it, copy this file to .github/workflows/pre-push-gate.yml and push with `workflow` scope.
+#
+# Security architecture:
+#   - Triggered on `pull_request_target` so GitHub ALWAYS loads this workflow definition strictly from the protected
+#     base branch (`main`), NEVER from the PR head (a PR cannot weaken or skip this workflow).
+#   - Checks out ONLY the trusted base commit (`github.event.pull_request.base.sha`) and builds `alien-run` & `alien-fmt`
+#     strictly from base.
+#   - Fetches `github.event.pull_request.head.sha` purely as immutable git object data: zero untrusted PR code,
+#     Makefile, build scripts, or validators are ever checked out into the main workspace or executed.
+#   - Completely separated from `tools/ci/perf-guard.yml`, which executes candidate PR benchmarks under `pull_request`.
+
+name: Pre-Push Gate (Trusted Base)
+
+on:
+  pull_request_target:
+    branches: [main]
+
+concurrency:
+  group: pre-push-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  trusted-pre-push-gate:
+    name: Pure-Alien Pre-Push Gate & Budget Tamper Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trusted base commit (never checks out or executes PR code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR candidate commits as immutable git object data only
+        run: git fetch --no-tags origin "refs/pull/${{ github.event.pull_request.number }}/head"
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Build trusted runner & formatter strictly from base commit
+        run: |
+          make bootstrap
+          NO_RENDER=1 make build/alien-run build/alien-fmt
+
+      - name: Run trusted Pure-Alien gate against PR git object range
+        run: |
+          ./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+          ./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --trusted-ref "${{ github.event.pull_request.base.sha }}" \
+            --skip-review-trailer
