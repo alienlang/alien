@@ -354,9 +354,64 @@
                   (ok-err n-bad "stiff: invalid Jacobian output")
                   (ok-err r-bad "stiff: invalid RHS output"))))) nil)))
 
+;; 2D nonlinear autonomous solver exercising rescaled Newton norm fallback on k=1.
+(rad/define-radau-jac direct-rescaled-k1
+  (_t y yo dst do)
+  (let ((a (f64-vec-ref y yo)) (b (f64-vec-ref y (fx+ yo 1))))
+    (f64-vec-set (f64-vec-set dst do (f64+ 1.0 (f64* b b))) (fx+ do 1) (f64- 1.0 (f64* a a))))
+  (_t y dst)
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst 0 0.0) 1 (f64* 2.0 b)) 2 (f64* -2.0 a)) 3 0.0)))
+
+;; 2D nonlinear autonomous solver where k=1 fits direct RMS and k>=2 overflows into rescaled Newton norm.
+(rad/define-radau-jac direct-rescaled-kn
+  (_t y yo dst do)
+  (let ((a (f64-vec-ref y yo)) (b (f64-vec-ref y (fx+ yo 1))))
+    (f64-vec-set (f64-vec-set dst do (f64+ 1.0e-30 (f64* 1.0e70 (f64* b b))))
+      (fx+ do 1) (f64- 1.0e-30 (f64* 1.0e70 (f64* a a)))))
+  (_t y dst)
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst 0 0.0) 1 (f64* 2.0e70 b)) 2 (f64* -2.0e70 a)) 3 0.0)))
+
+;; Verifies 2D direct Radau Newton kernels preserve corrections when rescaled RMS fallback triggers on k=1 and k>=2.
+(def check-radau2-rescaled-norm () -> bool
+  (let* ((id (no-mass))
+         (y0 (f64-vec-from-list (list 0.0 0.0)))
+         (rhs1 (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                   (f64-vec-from-list (list (f64+ 1.0 (f64* b b)) (f64- 1.0 (f64* a a)))))))
+         (jac1 (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                   (f64-vec-from-list (list 0.0 (f64* 2.0 b) (f64* -2.0 a) 0.0))))))
+    (and
+      (r/result-unwrap-or
+        (let-result ((o (s/stiff-options 1.0e-6 1.0e-160 0.5 1.0e-30 1.0))
+                     (lim (s/stiff-limits 4096 200))
+                     (d1 (direct-rescaled-k1 0.0 0.5 y0 id o lim))
+                     (r1 (rad/stiff-radau-jac rhs1 jac1 0.0 0.5 y0 id o lim)))
+          (r/Ok (and (f64< (oc/absf (f64- (f64-vec-ref (at d1 1) 0) (f64-vec-ref (at r1 1) 0))) 1.0e-6)
+                     (f64< (oc/absf (f64- (f64-vec-ref (at d1 1) 1) (f64-vec-ref (at r1 1) 1))) 1.0e-6)
+                     (> (at d1 2) 1))))
+        nil)
+      (r/result-unwrap-or
+        (let-result ((o (s/stiff-options 1.0e-6 1.0e-160 1.0e-2 1.0e-30 1.0))
+                     (lim (s/stiff-limits 4096 120)))
+          (let ((rhsn (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                        (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                          (f64-vec-from-list (list (f64+ 1.0e-30 (f64* 1.0e70 (f64* b b)))
+                                                   (f64- 1.0e-30 (f64* 1.0e70 (f64* a a))))))))
+                (jacn (lambda ((_t f64) (y f64-vec)) -> f64-vec
+                        (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+                          (f64-vec-from-list (list 0.0 (f64* 2.0e70 b) (f64* -2.0e70 a) 0.0))))))
+            (r/Ok (and (match (direct-rescaled-kn 0.0 1.0e-2 y0 id o lim)
+                         ((r/Err msg) (equal msg "radau: step limit reached")) ((r/Ok _) nil))
+                       (match (rad/stiff-radau-jac rhsn jacn 0.0 1.0e-2 y0 id o lim)
+                         ((r/Err msg) (equal msg "radau: step limit reached")) ((r/Ok _) nil))))))
+        nil))))
+
 ;; Every reproduction runs separately as well, so an old raise cannot mask later failures.
 (def main () -> str
   (if (and (review-lu) (review-scale) (review-step) (review-zeros) (review-clock) (review-probe) (review-initial-event)
            (review-hidden-column) (review-wide-probe) (review-overflow-quotient) (review-color-fallback)
-           (review-radau-retry) (review-radau-direct))
+           (review-radau-retry) (review-radau-direct) (check-radau2-rescaled-norm))
     "STIFF_DAE_REVIEW_OK ALL_TESTS_PASSED" "FAIL stiff DAE review"))
