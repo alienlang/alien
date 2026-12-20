@@ -10,6 +10,7 @@
 ;;;   5. Host C suite (make -C ext/ml test-hopper-soc) when cc is present.
 
 (import ml.cuda_hopper_sm90a_isa :as h90)
+(import ml.math_pure :as mp)
 (import sh :as sh)
 
 ;; True when needle occurs in hay.
@@ -106,9 +107,190 @@
                           (fx= (count-occ o2 "bytes spill loads" 0 0) 4)))
              (progn (print "[PASS] ptxas -arch=sm_90a -v: 6/6 entries, 0 spills, 0 stack") t))))))
 
+;; True when x is NaN.
+(def- f-nan? ((x f64)) -> bool (not (f64= x x)))
+
+;; Absolute value of an f64 value.
+(def- f-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when x is finite (not NaN or +/-Inf).
+(def- f-fin? ((x f64)) -> bool (and (f64= x x) (f64< x 1e300) (f64> x -1e300)))
+
+;; NaN-propagating minimum of two f64 values.
+(def- f-min-nan ((a f64) (b f64)) -> f64
+  (cond
+    ((or (f-nan? a) (f-nan? b)) (f64/ 0.0 0.0))
+    ((f64< a b) a)
+    (t b)))
+
+;; NaN-propagating maximum of two f64 values.
+(def- f-max-nan ((a f64) (b f64)) -> f64
+  (cond
+    ((or (f-nan? a) (f-nan? b)) (f64/ 0.0 0.0))
+    ((f64> a b) a)
+    (t b)))
+
+;; Computes max over one 128-element FA3 tile using NaN-propagating max.
+(def- sim-fa3-rm ((sv f64-vec) (k0 i64) (sk i64) (elim i64) (i i64) (rm f64)) -> f64
+  (if (fx>= i 128)
+    rm
+    (let* ((col (fx+ k0 i))
+           (si (if (and (fx< col elim) (fx< col sk)) (f64-vec-ref sv col) (f64/ -1.0 0.0))))
+      (sim-fa3-rm sv k0 sk elim (fx+ i 1) (f-max-nan rm si)))))
+
+;; Emulates IEEE-754 binary32 RNE overflow to +/-Inf (threshold 2^128 - 2^103 = 3.4028235677973366e38).
+(def- f32-ovf ((x f64)) -> f64
+  (cond
+    ((f-nan? x) x)
+    ((not (f64< x 3.4028235677973366e38)) (f64/ 1.0 0.0))
+    ((not (f64> x -3.4028235677973366e38)) (f64/ -1.0 0.0))
+    (t x)))
+
+;; Accumulates (rs, o, sd-hits, prod-hits) over one 128-element FA3 tile with FP32 overflow emulation.
+(def- sim-fa3-acc ((fp8 bool) (sv f64-vec) (vv f64-vec) (k0 i64) (sk i64) (elim i64)
+                   (scl2e f64) (cm f64) (neg-ms f64) (use-fma bool) (use-4d bool) (b1-v f64)
+                   (i i64) (rs f64) (o f64) (sdh f64) (prh f64)) -> (list f64)
+  (if (fx>= i 128)
+    (list rs o sdh prh)
+    (let* ((col (fx+ k0 i))
+           (si (if (and (fx< col elim) (fx< col sk)) (f64-vec-ref sv col) (f64/ -1.0 0.0)))
+           (sd (f32-ovf (f64- si cm)))
+           (sd-ovf (and (f-fin? si) (f-fin? cm) (not (f-fin? sd))))
+           (prod-ovf (and (f-fin? si) (f-fin? cm) (not sd-ovf)
+                          (or (not (f-fin? (f32-ovf (f64* si scl2e))))
+                              (not (f-fin? (f32-ovf (f64* cm scl2e)))))))
+           (sarg (if sd-ovf
+                   (f32-ovf (f64- (f32-ovf (f64* si scl2e)) (f32-ovf (f64* cm scl2e))))
+                   (f32-ovf (f64* sd scl2e))))
+           (arg (if use-fma (f32-ovf (f64+ (f32-ovf (f64* si scl2e)) neg-ms)) sarg))
+           (e (mp/exp (f64* (f-min-nan arg 0.0) 0.6931471805599453)))
+           (p (if fp8 (f64* e 256.0) e))
+           (vi
+             (cond
+               ((fx< col sk) (f64-vec-ref vv col))
+               (use-4d 0.0)
+               (t b1-v))))
+      (sim-fa3-acc fp8 sv vv k0 sk elim scl2e cm neg-ms use-fma use-4d b1-v (fx+ i 1)
+                   (f64+ rs p) (f64+ o (f64* p vi))
+                   (if sd-ovf (f64+ sdh 1.0) sdh) (if prod-ovf (f64+ prh 1.0) prh)))))
+
+;; Loops across all 128-col tiles for one FA3 row, returning (m l o d-hits sd-hits prod-hits).
+(def- sim-fa3-tiles ((fp8 bool) (sv f64-vec) (vv f64-vec) (sk i64) (ntiles i64)
+                     (scl2e f64) (elim i64) (use-4d bool) (b1-v f64) (force-slow bool)
+                     (kt i64) (m f64) (l f64) (o f64) (dh f64) (sdh f64) (prh f64)) -> (list f64)
+  (if (fx>= kt ntiles)
+    (list m l o dh sdh prh)
+    (let* ((ninf (f64/ -1.0 0.0))
+           (pinf (f64/ 1.0 0.0))
+           (k0 (fx* kt 128))
+           (rm (sim-fa3-rm sv k0 sk elim 0 ninf))
+           (nm (f-max-nan m rm))
+           (d (f32-ovf (f64- m nm)))
+           (d-ovf (and (f-fin? m) (f-fin? nm) (f64= d ninf)))
+           (dsc (if d-ovf
+                  (f32-ovf (f64- (f32-ovf (f64* m scl2e)) (f32-ovf (f64* nm scl2e))))
+                  (f32-ovf (f64* d scl2e))))
+           (al (cond
+                 ((fx= kt 0) 1.0)
+                 ((f64= m nm) 1.0)
+                 ((f-nan? nm) nm)
+                 ((f-fin? nm) (mp/exp (f64* (f-min-nan dsc 0.0) 0.6931471805599453)))
+                 (t 0.0)))
+           (l1 (f64* l al))
+           (o1 (f64* o al))
+           (cm (if (f64= nm ninf) 0.0 nm))
+           (neg-ms (if (f-fin? nm) (f32-ovf (f64- 0.0 (f32-ovf (f64* nm scl2e)))) pinf))
+           (use-fma (and (not force-slow) (not (f64> (f-abs neg-ms) 1024.0))))
+           (ndh (if d-ovf (f64+ dh 1.0) dh))
+           (ro (sim-fa3-acc fp8 sv vv k0 sk elim scl2e cm neg-ms use-fma use-4d b1-v 0 0.0 o1 sdh prh)))
+      (sim-fa3-tiles fp8 sv vv sk ntiles scl2e elim use-4d b1-v force-slow (fx+ kt 1)
+                     nm (f64+ l1 (nth 0 ro)) (nth 1 ro) ndh (nth 2 ro) (nth 3 ro)))))
+
+;; Emulates one FA3 BF16/FP8 tiled softmax row (128-col tiles, 4D TMA zero-fill, per-branch FP32 guards).
+(def- sim-fa3-row ((fp8 bool) (sv f64-vec) (vv f64-vec) (sk i64)
+                   (eff-sc f64) (elim i64) (use-4d bool) (b1-v f64) (force-slow bool)) -> (list f64)
+  (let* ((ninf (f64/ -1.0 0.0))
+         (st (sim-fa3-tiles fp8 sv vv sk (fxshr (fx+ sk 127) 7)
+                            (f64* eff-sc 1.44269504089) elim use-4d b1-v force-slow 0 ninf 0.0 0.0 0.0 0.0 0.0))
+         (m (nth 0 st)) (l (nth 1 st)) (o (nth 2 st))
+         (dh (nth 3 st)) (sdh (nth 4 st)) (prh (nth 5 st))
+         (bad (or (f-nan? l) (f-nan? m)))
+         (inv (cond (bad (f64+ l m)) ((f64> l 0.0) (f64/ 1.0 l)) (t 0.0)))
+         (bias (if fp8 (f64* 8.0 0.69314718056) 0.0))
+         (rlse (cond (bad (f64+ l m)) ((f64> l 0.0) (f64+ (f64* m eff-sc) (f64- (mp/log l) bias))) (t ninf)))
+         (rnm (cond (bad (f64+ l m)) ((f64> l 0.0) (f64* m eff-sc)) (t ninf))))
+    (list (f64* o inv) rlse rnm inv dh sdh prh)))
+
+;; Builds a constant f64-vec of length n, optionally overriding index idx with ov.
+(def- mk-f64v ((n i64) (val f64) (idx i64) (ov f64)) -> f64-vec
+  (let ((v (f64-vec-make n val)))
+    (if (and (fx>= idx 0) (fx< idx n)) (f64-vec-set v idx ov) v)))
+
+;; Fills indices [lo, hi) of f64-vec v with val.
+(def- fill-range ((v f64-vec) (i i64) (hi i64) (val f64)) -> f64-vec
+  (if (fx>= i hi) v (fill-range (f64-vec-set v i val) (fx+ i 1) hi val)))
+
+;; Builds a two-half f64-vec of length 2*half with v0 on [0,half) and v1 on [half,2*half).
+(def- mk-f64v2 ((half i64) (v0 f64) (v1 f64)) -> f64-vec
+  (fill-range (f64-vec-make (fx* half 2) v0) half (fx* half 2) v1))
+
+;; Runs all 11 per-mode FA3 FP64 oracle cases for either BF16 (fp8=nil) or FP8 (fp8=t).
+(def- check-fa3-oracle-mode ((fp8 bool)) -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (big 1.7014118346046923e38)
+         (sm-sc 1.1754943508222875e-38)
+         (ref-o (f64/ (f64* 10.0 (mp/exp -4.0)) (f64+ 1.0 (mp/exp -4.0))))
+         (r1 (sim-fa3-row fp8 (mk-f64v 128 0.25 0 nan) (mk-f64v 128 2.0 -1 0.0) 128 0.088388 128 t 0.0 nil))
+         (r2 (sim-fa3-row fp8 (mk-f64v 128 nan -1 0.0) (mk-f64v 128 3.0 -1 0.0) 128 0.088388 128 t 0.0 nil))
+         (r3 (sim-fa3-row fp8 (mk-f64v 128 2000.0 5 nan) (mk-f64v 128 2.0 -1 0.0) 128 1.0 128 t 0.0 nil))
+         (r4 (sim-fa3-row fp8 (mk-f64v 128 0.0 0 pinf) (mk-f64v 128 5.0 -1 0.0) 128 0.088388 128 t 0.0 nil))
+         (r5 (sim-fa3-row fp8 (mk-f64v 128 ninf -1 0.0) (mk-f64v 128 7.0 -1 0.0) 128 0.088388 128 t 0.0 nil))
+         (r6 (sim-fa3-row fp8 (mk-f64v 192 0.5 -1 0.0) (mk-f64v 192 4.0 -1 0.0) 192 0.25 192 t nan nil))
+         (r7 (sim-fa3-row fp8 (mk-f64v 256 1.0 200 nan) (mk-f64v 256 2.5 -1 0.0) 256 0.5 192 t 0.0 nil))
+         (s8 (mk-f64v2 128 (f64- 0.0 big) big))
+         (v8 (mk-f64v2 128 10.0 0.0))
+         (s9 (mk-f64v2 64 (f64- 0.0 big) big))
+         (v9 (mk-f64v2 64 10.0 0.0))
+         (s10 (mk-f64v2 64 1.0e38 3.0e38))
+         (v10 (mk-f64v2 64 5.0 2.0))
+         (s10b (mk-f64v2 64 8.507059173023462e37 1.7014118346046923e38))
+         (v10b (mk-f64v2 64 7.0 1.0))
+         (s11 (mk-f64v2 64 -2.0e38 -1.0e38))
+         (v11 (mk-f64v2 64 5.0 3.0))
+         (r8 (sim-fa3-row fp8 s8 v8 256 sm-sc 256 t 0.0 nil))
+         (r9 (sim-fa3-row fp8 s9 v9 128 sm-sc 128 t 0.0 t))
+         (r10 (sim-fa3-row fp8 s10 v10 128 2.77 128 t 0.0 t))
+         (r10b (sim-fa3-row fp8 s10b v10b 128 16.0 128 t 0.0 t))
+         (r11 (sim-fa3-row fp8 s11 v11 128 2.5 128 t 0.0 t)))
+    (and (check! "oracle 1 single NaN" (and (f-nan? (nth 0 r1)) (f-nan? (nth 1 r1)) (f-nan? (nth 2 r1)) (f-nan? (nth 3 r1))))
+         (check! "oracle 2 all NaN" (and (f-nan? (nth 0 r2)) (f-nan? (nth 1 r2))))
+         (check! "oracle 3 high-scale NaN" (and (f-nan? (nth 0 r3)) (f-nan? (nth 1 r3))))
+         (check! "oracle 4 +Inf logit" (and (f-nan? (nth 0 r4)) (f-nan? (nth 1 r4))))
+         (check! "oracle 5 all -Inf" (and (f64= (nth 0 r5) 0.0) (f64= (nth 1 r5) ninf) (f64= (nth 2 r5) ninf) (f64= (nth 3 r5) 0.0)))
+         (check! "oracle 6 4D TMA cross-batch"
+                 (and (f64< (f-abs (f64- (nth 0 r6) 4.0)) 1e-4)
+                      (f64< (f-abs (f64- (nth 1 r6) (f64+ 0.125 (mp/log 192.0)))) 1e-4)))
+         (check! "oracle 7 masked tail NaN" (and (f64< (f-abs (f64- (nth 0 r7) 2.5)) 1e-4) (f-fin? (nth 1 r7))))
+         (check! "oracle 8 d-ovf rescale" (and (f64> (nth 4 r8) 0.0) (f64< (f-abs (f64- (nth 0 r8) ref-o)) 1e-3)))
+         (check! "oracle 9 sd-ovf slow-path" (and (f64> (nth 5 r9) 0.0) (f64< (f-abs (f64- (nth 0 r9) ref-o)) 1e-3)))
+         (check! "oracle 10a pos prod-ovf" (and (f64> (nth 6 r10) 0.0) (f64< (f-abs (f64- (nth 0 r10) 2.0)) 1e-4)))
+         (check! "oracle 10b 2^126/2^127 sc16" (and (f64> (nth 6 r10b) 0.0) (f64< (f-abs (f64- (nth 0 r10b) 1.0)) 1e-4)))
+         (check! "oracle 11 neg prod-ovf" (and (f64> (nth 6 r11) 0.0) (f64< (f-abs (f64- (nth 0 r11) 3.0)) 1e-4))))))
+
+;; Runs all 12 FA3 BF16/FP8 FP64 softmax & 4D TMA isolation oracle cases.
+(def- check-fa3-fp64-oracle () -> bool (!io)
+  (check-fa3-oracle-mode nil)
+  (check-fa3-oracle-mode t)
+  (check! "oracle 12 INT_MAX-63 nqt" (fx= (fxshr (fx+ 2147483584 127) 7) 16777216))
+  (print "[PASS] FA3 BF16/FP8 FP64 oracle (12 cases in Pure Alien)")
+  t)
+
 ;; Main entrypoint.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (check-isa-primitives)
+  (check-fa3-fp64-oracle)
   (let* ((raw-ar (sh/getenv-or "ALIEN_RUN" "build/alien-run"))
          (alien-run (if (and (fx> (len raw-ar) 0) (equal (sub raw-ar 0 1) "/"))
                       raw-ar

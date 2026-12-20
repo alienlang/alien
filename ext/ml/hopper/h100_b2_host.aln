@@ -1,0 +1,597 @@
+;;; ext/ml/hopper/h100_b2_host.aln -- 100% Pure-Alien C-ABI host library for Hopper Batch 2.
+;;;
+;;; Exports all 13 alien_h100_* Batch 2 C-ABI symbols (alien_h100_batch2.h) via (export-c ...)
+;;; for compilation into libalien_h100_batch2.so with `alien --lib --strict-c-abi
+;;; --lib-prefix h100b2_ --out-obj` + h100_cu_driver.c + h100_b2_exports.map.
+
+(import h100_b2_host_util :as hu)
+(import h100_b2_moe :as b2moe)
+(import h100_b2_embed :as b2emb)
+(import h100_b2_w4a16 :as b2w4)
+(import h100_b2_w8a16_rms :as b2w8)
+
+(extern-c cu-check-sm90a "h100_cu_check_sm90a" ((stream c-ptr)) -> i32)
+(extern-c cu-pin-mod "h100_cu_pin_mod" ((mod-id i32) (ptx c-str) (stream c-ptr)) -> i64)
+(extern-c cu-unpin-mod "h100_cu_unpin_mod" ((tok i64)) -> i32)
+(extern-c cu-launch "h100_cu_launch"
+  ((tok i64) (name c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32)
+   (stream c-ptr) (params c-ptr)) -> i32)
+(extern-c cu-alloc-async "h100_cu_alloc_async" ((bytes u64) (stream c-ptr)) -> u64)
+(extern-c cu-free-async "h100_cu_free_async" ((dptr u64) (stream c-ptr) (tok i64)) -> i32)
+
+;; Pins PTX module mod-id in stream's CUDA context (emitting PTX only on cold miss); returns tok>0 or -10.
+(def- acquire-b2-mod ((mod-id i64) (stream int)) -> i64 !ffi
+  (let ((t0 (cu-pin-mod mod-id "" stream)))
+    (if (not (fx= t0 0))
+      t0
+      (let ((ptx (cond
+                   ((fx= mod-id 1) (b2moe/h100-b2-moe-ptx))
+                   ((fx= mod-id 2) (b2emb/h100-b2-embed-ptx))
+                   ((fx= mod-id 3) (b2w4/h100-b2-w4a16-ptx))
+                   (t (b2w8/h100-b2-w8a16-rms-ptx)))))
+        (cu-pin-mod mod-id ptx stream)))))
+
+;; Writes one u64/pointer arg slot k into 256B param buffer (ptrs at 0..127, vals at 128..255).
+(def- put-u64! ((buf int) (k i64) (v int)) -> i64 !ffi
+  (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+    (ffi-write-u64 vp 0 v) (ffi-write-ptr buf (fx* k 8) vp) 0))
+
+;; Writes one signed i64 arg slot k into 256B param buffer (ptrs at 0..127, vals at 128..255).
+(def- put-i64! ((buf int) (k i64) (v int)) -> i64 !ffi
+  (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+    (ffi-write-i64 vp 0 v) (ffi-write-ptr buf (fx* k 8) vp) 0))
+
+;; Writes one signed i32 arg slot k into 256B param buffer (ptrs at 0..127, vals at 128..255).
+(def- put-i32! ((buf int) (k i64) (v i64)) -> i64 !ffi
+  (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+    (ffi-write-i32 vp 0 v) (ffi-write-ptr buf (fx* k 8) vp) 0))
+
+;; Writes one float32 arg slot k into 256B param buffer (ptrs at 0..127, vals at 128..255).
+(def- put-f32! ((buf int) (k i64) (v f64)) -> i64 !ffi
+  (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+    (ffi-write-f32 vp 0 v) (ffi-write-ptr buf (fx* k 8) vp) 0))
+
+;; Acquires pinned module, launches with pre-populated 256B param buffer, unpins and frees buffer.
+(def- launch-with-buf ((mod-id i64) (name str) (gx i64) (gy i64) (gz i64) (bx i64)
+                       (stream int) (buf int)) -> i64 !ffi
+  (let* ((tok (acquire-b2-mod mod-id stream))
+         (rc (if (fx<= tok 0) -10 (let ((r (cu-launch tok name gx gy gz bx 1 1 0 stream buf))) (cu-unpin-mod tok) r))))
+    (ffi-free-buf buf 256) rc))
+
+;; Returns required MoE dispatch workspace bytes (0 on invalid N, E, K).
+(def b2-moe-workspace-bytes ((n i64) (e i64) (k i64)) -> int
+  (hu/moe-workspace-bytes n e k))
+
+;; Launches 1-level or 2-level 0-atomic parallel prefix scan over MoE tile histograms.
+(def- moe-launch-scan ((tc int) (to int) (bs int) (bo int) (cnt int)
+                       (gh i64) (gl2 i64) (e i64) (stream int)) -> i64 !ffi
+  (if (= gl2 0)
+    (let ((b (ffi-alloc-buf 256)))
+      (if (= b 0)
+        -10
+        (progn
+          (put-u64! b 0 tc) (put-u64! b 1 to) (put-u64! b 2 cnt)
+          (put-i32! b 3 gh) (put-i32! b 4 e)
+          (launch-with-buf 1 "k_h100_moe_tile_scan" e 1 1 256 stream b))))
+    (let ((b1 (ffi-alloc-buf 256)))
+      (if (= b1 0)
+        -10
+        (progn
+          (put-u64! b1 0 tc) (put-u64! b1 1 to) (put-u64! b1 2 bs)
+          (put-i32! b1 3 gh) (put-i32! b1 4 e)
+          (let ((r1 (launch-with-buf 1 "k_h100_moe_tile_scan_lvl1" gl2 e 1 256 stream b1)))
+            (if (not (fx= r1 0))
+              r1
+              (let ((b2 (ffi-alloc-buf 256)))
+                (if (= b2 0)
+                  -10
+                  (progn
+                    (put-u64! b2 0 bs) (put-u64! b2 1 bo) (put-u64! b2 2 cnt)
+                    (put-i32! b2 3 gl2) (put-i32! b2 4 e)
+                    (let ((r2 (launch-with-buf 1 "k_h100_moe_tile_scan" e 1 1 256 stream b2)))
+                      (if (not (fx= r2 0))
+                        r2
+                        (let ((b3 (ffi-alloc-buf 256)))
+                          (if (= b3 0)
+                            -10
+                            (progn
+                              (put-u64! b3 0 to) (put-u64! b3 1 bo)
+                              (put-i32! b3 2 gh) (put-i32! b3 3 e)
+                              (launch-with-buf 1 "k_h100_moe_tile_scan_add" gl2 e 1 256 stream b3))))))))))))))))
+
+;; Launches MoE expert scan, slot scatter, and optional Switch-style aux-loss reduction/finalize.
+(def- moe-launch-tail ((tidx int) (to int) (offs int) (smap int) (cnt int)
+                       (bps int) (eps int) (aux int) (gh i64) (gt i64)
+                       (nk int) (n i64) (e i64) (k i64) (stream int)) -> i64 !ffi
+  (let ((be (ffi-alloc-buf 256)))
+    (if (= be 0)
+      -10
+      (progn
+        (put-u64! be 0 cnt) (put-u64! be 1 offs) (put-i32! be 2 e)
+        (let ((re (launch-with-buf 1 "k_h100_moe_expert_scan" 1 1 1 256 stream be)))
+          (if (not (fx= re 0))
+            re
+            (let ((bs (ffi-alloc-buf 256)))
+              (if (= bs 0)
+                -10
+                (progn
+                  (put-u64! bs 0 tidx) (put-u64! bs 1 to) (put-u64! bs 2 offs)
+                  (put-u64! bs 3 smap) (put-i64! bs 4 nk) (put-i32! bs 5 e)
+                  (let ((rs (launch-with-buf 1 "k_h100_moe_scatter_slots" gh 1 1 256 stream bs)))
+                    (if (or (not (fx= rs 0)) (= aux 0))
+                      rs
+                      (let ((br (ffi-alloc-buf 256)))
+                        (if (= br 0)
+                          -10
+                          (progn
+                            (put-u64! br 0 bps) (put-u64! br 1 eps)
+                            (put-i32! br 2 gt) (put-i32! br 3 e)
+                            (let ((rr (launch-with-buf 1 "k_h100_moe_aux_loss_reduce" e 1 1 256 stream br)))
+                              (if (not (fx= rr 0))
+                                rr
+                                (let ((bf (ffi-alloc-buf 256)))
+                                  (if (= bf 0)
+                                    -10
+                                    (progn
+                                      (put-u64! bf 0 eps) (put-u64! bf 1 cnt) (put-u64! bf 2 aux)
+                                      (put-i32! bf 3 n) (put-i32! bf 4 e) (put-i32! bf 5 k)
+                                      (launch-with-buf 1 "k_h100_moe_aux_loss_finalize" 1 1 1 256 stream bf))))))))))))))))))))
+
+;; Validates inputs/workspace/aliasing and runs full fused MoE gate + top-K + 0-atomic dispatch.
+(def b2-moe-gate-dispatch ((logits int) (n i64) (e i64) (k i64)
+                           (tidx int) (tw int) (cnt int) (offs int) (smap int)
+                           (aux int) (ws int) (ws-bytes int) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let ((nk (* n k))
+          (need (hu/moe-workspace-bytes n e k)))
+      (cond
+        ((or (= logits 0) (= tidx 0) (= tw 0) (= cnt 0) (= offs 0) (= smap 0) (= ws 0)
+             (fx<= n 0) (fx<= e 0) (fx> e 256) (fx<= k 0) (fx> k 8) (fx> k e)
+             (> nk (hu/INT32-MAX)) (= need 0) (< ws-bytes need)) -1)
+        ((or (not (hu/aligned-p logits 2)) (not (hu/aligned-p tidx 4)) (not (hu/aligned-p tw 4))
+             (not (hu/aligned-p cnt 4)) (not (hu/aligned-p offs 4)) (not (hu/aligned-p smap 4))
+             (not (hu/aligned-p ws 8)) (and (not (= aux 0)) (not (hu/aligned-p aux 4)))) -3)
+        ((hu/outs-bad-p
+           (list (list tidx (* nk 4)) (list tw (* nk 4)) (list cnt (* e 4))
+                 (list offs (* (+ e 1) 4)) (list smap (* nk 4))
+                 (list aux (if (= aux 0) 0 4)) (list ws need))
+           (list (list logits (* (* n e) 2)))) -3)
+        (t
+         (let* ((gh (/ (+ nk 255) 256))
+                (gl2 (if (> gh 256) (/ (+ gh 255) 256) 0))
+                (gt (/ (+ n 7) 8))
+                (btc (hu/align16 (* (* gh e) 4)))
+                (bto (hu/align16 (* (* gh e) 4)))
+                (bbs (if (> gl2 0) (hu/align16 (* (* gl2 e) 4)) 0))
+                (bbo (if (> gl2 0) (hu/align16 (* (* gl2 e) 4)) 0))
+                (bps (hu/align16 (* (* gt e) 8)))
+                (p-tc ws)
+                (p-to (+ p-tc btc))
+                (p-bs (+ p-to bto))
+                (p-bo (+ p-bs bbs))
+                (p-ps (+ p-bo bbo))
+                (p-ep (+ p-ps bps))
+                (do-aux (if (= aux 0) 0 1)))
+           (if (or (> gh (hu/INT32-MAX)) (> gt (hu/INT32-MAX)))
+             -1
+             (let ((b0 (ffi-alloc-buf 256)))
+               (if (= b0 0)
+                 -10
+                 (let ((gh-i (fx+ gh 0))
+                       (gl2-i (fx+ gl2 0))
+                       (gt-i (fx+ gt 0)))
+                   (put-u64! b0 0 logits) (put-u64! b0 1 tidx) (put-u64! b0 2 tw)
+                   (put-u64! b0 3 p-ps) (put-i32! b0 4 n) (put-i32! b0 5 e)
+                   (put-i32! b0 6 k) (put-i32! b0 7 gt-i) (put-i32! b0 8 do-aux)
+                   (let ((r0 (launch-with-buf 1 "k_h100_moe_topk_softmax_bf16" gt-i 1 1 256 stream b0)))
+                     (if (not (fx= r0 0))
+                       r0
+                       (let ((bh (ffi-alloc-buf 256)))
+                         (if (= bh 0)
+                           -10
+                           (progn
+                             (put-u64! bh 0 tidx) (put-u64! bh 1 p-tc)
+                             (put-i64! bh 2 nk) (put-i32! bh 3 e)
+                             (let ((rh (launch-with-buf 1 "k_h100_moe_hist_tiles" gh-i 1 1 256 stream bh)))
+                               (if (not (fx= rh 0))
+                                 rh
+                                 (let ((rs (moe-launch-scan p-tc p-to p-bs p-bo cnt gh-i gl2-i e stream)))
+                                   (if (not (fx= rs 0))
+                                     rs
+                                     (moe-launch-tail tidx p-to offs smap cnt p-ps p-ep aux
+                                                      gh-i gt-i nk n e k stream))))))))))))))))))))
+
+;; Validates inputs/aliasing and launches MoE token permutation (BF16 gather + optional weight gather).
+(def b2-moe-permute ((x int) (smap int) (tw int) (xp int) (wp int)
+                     (n i64) (d i64) (k i64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let* ((nk (* n k))
+           (bx (hu/checked-mul-bytes n d 2))
+           (bxp (hu/checked-mul-bytes nk d 2))
+           (bnk4 (hu/checked-mul-bytes nk 1 4)))
+      (cond
+        ((or (= x 0) (= smap 0) (= tw 0) (= xp 0)
+             (fx<= n 0) (fx<= d 0) (fx<= k 0) (fx> k 8) (> nk (hu/INT32-MAX))
+             (< bx 0) (< bxp 0) (< bnk4 0)) -1)
+        ((or (not (hu/aligned-p x 2)) (not (hu/aligned-p xp 2))
+             (not (hu/aligned-p smap 4)) (not (hu/aligned-p tw 4))
+             (and (not (= wp 0)) (not (hu/aligned-p wp 4)))) -3)
+        ((hu/outs-bad-p (list (list xp bxp) (list wp (if (= wp 0) 0 bnk4)))
+                        (list (list x bx) (list smap bnk4) (list tw bnk4))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 x) (put-u64! b 1 smap) (put-u64! b 2 tw)
+               (put-u64! b 3 xp) (put-u64! b 4 wp)
+               (put-i32! b 5 n) (put-i32! b 6 d) (put-i32! b 7 k)
+               (launch-with-buf 1 "k_h100_moe_permute_bf16" n 1 1 256 stream b)))))))))
+
+;; Validates inputs/aliasing and launches MoE weighted BF16 combine across K experts per token.
+(def b2-moe-combine ((yp int) (smap int) (tw int) (yo int)
+                     (n i64) (d i64) (k i64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let* ((nk (* n k))
+           (byp (hu/checked-mul-bytes nk d 2))
+           (byo (hu/checked-mul-bytes n d 2))
+           (bnk4 (hu/checked-mul-bytes nk 1 4)))
+      (cond
+        ((or (= yp 0) (= smap 0) (= tw 0) (= yo 0)
+             (fx<= n 0) (fx<= d 0) (fx<= k 0) (fx> k 8) (> nk (hu/INT32-MAX))
+             (< byp 0) (< byo 0) (< bnk4 0)) -1)
+        ((or (not (hu/aligned-p yp 2)) (not (hu/aligned-p yo 2))
+             (not (hu/aligned-p smap 4)) (not (hu/aligned-p tw 4))) -3)
+        ((hu/outs-bad-p (list (list yo byo))
+                        (list (list yp byp) (list smap bnk4) (list tw bnk4))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 yp) (put-u64! b 1 smap) (put-u64! b 2 tw) (put-u64! b 3 yo)
+               (put-i32! b 4 n) (put-i32! b 5 d) (put-i32! b 6 k)
+               (launch-with-buf 1 "k_h100_moe_combine_bf16" n 1 1 256 stream b)))))))))
+
+;; Pins module 2 and pre-allocates host buffers before cu-alloc-async; unpins & frees d_bad on all paths.
+(def- run-with-cu-prepass ((pre bool) (cu int) (bs i64) (toks i64) (msl i64) (stream int)
+                           (p-main int) (main-fn str) (gx i64) (gy i64) (gz i64) (bx i64)
+                           (dbad-slot i64)) -> i64 !ffi
+  (let ((tok (acquire-b2-mod 2 stream)))
+    (if (fx<= tok 0)
+      (progn (ffi-free-buf p-main 256) -10)
+      (let ((p-val (if pre (ffi-alloc-buf 256) 0)))
+        (if (and pre (= p-val 0))
+          (progn (cu-unpin-mod tok) (ffi-free-buf p-main 256) -10)
+          (let ((d-bad (if pre (cu-alloc-async 4 stream) 0)))
+            (if (and pre (= d-bad 0))
+              (progn (cu-unpin-mod tok) (if pre (ffi-free-buf p-val 256) 0) (ffi-free-buf p-main 256) -10)
+              (let ((vr (if pre
+                          (progn
+                            (put-u64! p-val 0 cu) (put-i32! p-val 1 bs) (put-i32! p-val 2 toks)
+                            (put-i32! p-val 3 msl) (put-u64! p-val 4 d-bad)
+                            (let ((r (cu-launch tok "k_h100_embed_validate_cu" 1 1 1 256 1 1 0 stream p-val)))
+                              (ffi-free-buf p-val 256) r))
+                          0)))
+                (if (not (fx= vr 0))
+                  (progn (if pre (cu-free-async d-bad stream tok) 0) (cu-unpin-mod tok) (ffi-free-buf p-main 256) -10)
+                  (progn
+                    (put-u64! p-main dbad-slot d-bad)
+                    (let* ((kr (cu-launch tok main-fn gx gy gz bx 1 1 0 stream p-main))
+                           (fr (if pre (cu-free-async d-bad stream tok) 0))
+                           (_ (cu-unpin-mod tok))
+                           (_ (ffi-free-buf p-main 256)))
+                      (if (and (fx= kr 0) (fx= fr 0)) 0 -10))))))))))))
+
+;; Validates inputs/strides/aliasing and launches ragged varlen FlashAttention (D=64/128, causal 0/1).
+(def b2-embed-varlen-fa ((q int) (k int) (v int) (cu int) (o int)
+                         (bs i64) (hq i64) (hkv i64) (d i64) (toks i64) (msl i64)
+                         (st3 int) (scale f64) (causal i64) (stream int)) -> i64 !ffi
+  (cond
+    ((not (fx= (cu-check-sm90a stream) 0)) -2)
+    ((= st3 0) -1)
+    (t
+     (let* ((qst-in (ffi-read-i64 st3 0))
+            (kst-in (ffi-read-i64 st3 8))
+            (vst-in (ffi-read-i64 st3 16))
+            (min-q (* hq d))
+            (min-kv (* hkv d))
+            (qst (if (> qst-in 0) qst-in min-q))
+            (kst (if (> kst-in 0) kst-in min-kv))
+            (vst (if (> vst-in 0) vst-in min-kv))
+            (bq (hu/checked-stride-bytes toks qst min-q 2))
+            (bk (hu/checked-stride-bytes toks kst min-kv 2))
+            (bv (hu/checked-stride-bytes toks vst min-kv 2))
+            (bo (hu/checked-stride-bytes toks min-q min-q 2)))
+       (cond
+         ((or (= q 0) (= k 0) (= v 0) (= cu 0) (= o 0)
+              (fx<= bs 0) (fx> bs 65535) (fx<= hq 0) (fx> hq 65535)
+              (fx<= hkv 0) (fx> hkv hq) (not (fx= (fxmod hq hkv) 0))
+              (and (not (fx= d 64)) (not (fx= d 128)))
+              (fx<= toks 0) (fx<= msl 0) (> msl (- (hu/INT32-MAX) 63))
+              (not (hu/f32-finite-p scale))
+              (< qst-in 0) (< kst-in 0) (< vst-in 0)
+              (and (> qst-in 0) (< qst-in min-q))
+              (and (> kst-in 0) (< kst-in min-kv))
+              (and (> vst-in 0) (< vst-in min-kv))
+              (< bq 0) (< bk 0) (< bv 0) (< bo 0)) -1)
+         ((or (not (hu/aligned-p q 2)) (not (hu/aligned-p k 2)) (not (hu/aligned-p v 2))
+              (not (hu/aligned-p o 2)) (not (hu/aligned-p cu 4))) -3)
+         ((hu/outs-bad-p (list (list o bo))
+                         (list (list q bq) (list k bk) (list v bv) (list cu (* (+ bs 1) 4)))) -3)
+         (t
+          (let ((b (ffi-alloc-buf 256)))
+            (if (= b 0)
+              -10
+              (let* ((gx (/ (+ msl 63) 64))
+                     (gctas (* (* gx hq) bs))
+                     (pre (or (fx> bs 512) (> gctas (/ 134217728 bs))))
+                     (fn-nm (cond
+                              ((and (fx= d 128) (not (fx= causal 0))) "k_h100_embed_varlen_fa_bf16_d128_c1")
+                              ((fx= d 128) "k_h100_embed_varlen_fa_bf16_d128_c0")
+                              ((not (fx= causal 0)) "k_h100_embed_varlen_fa_bf16_d64_c1")
+                              (t "k_h100_embed_varlen_fa_bf16_d64_c0"))))
+                (put-u64! b 0 q) (put-u64! b 1 k) (put-u64! b 2 v)
+                (put-u64! b 3 cu) (put-u64! b 5 o)
+                (put-i32! b 6 bs) (put-i32! b 7 hq) (put-i32! b 8 hkv)
+                (put-i32! b 9 toks) (put-i32! b 10 msl)
+                (put-i64! b 11 qst) (put-i64! b 12 kst) (put-i64! b 13 vst)
+                (put-f32! b 14 scale)
+                (run-with-cu-prepass pre cu bs toks msl stream b fn-nm
+                                     (fx/ (fx+ msl 63) 64) hq bs 128 4))))))))))
+
+;; Validates inputs/aliasing and launches FP64-accumulated sequence pool + L2 normalization.
+(def b2-embed-pool-l2norm ((h int) (cu int) (y int) (bs i64) (d i64) (toks i64)
+                           (mode i64) (eps f64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let ((bh (hu/checked-mul-bytes toks d 2))
+          (bcu (hu/checked-mul-bytes (+ bs 1) 1 4))
+          (by (hu/checked-mul-bytes bs d 2)))
+      (cond
+        ((or (= h 0) (= cu 0) (= y 0)
+             (fx<= bs 0) (> bs (- (hu/INT32-MAX) 1)) (fx<= d 0) (fx<= toks 0)
+             (fx< mode 0) (fx> mode 2) (not (hu/f32-finite-p eps)) (< eps 0.0)
+             (< bh 0) (< bcu 0) (< by 0)) -1)
+        ((or (not (hu/aligned-p h 2)) (not (hu/aligned-p y 2)) (not (hu/aligned-p cu 4))) -3)
+        ((hu/outs-bad-p (list (list y by)) (list (list h bh) (list cu bcu))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 h) (put-u64! b 1 cu) (put-u64! b 3 y)
+               (put-i32! b 4 bs) (put-i32! b 5 d) (put-i32! b 6 toks)
+               (put-i32! b 7 mode) (put-f32! b 8 eps)
+               (run-with-cu-prepass (fx> bs 512) cu bs toks 0 stream b
+                                    "k_h100_embed_pool_l2norm_bf16" bs 1 1 256 2)))))))))
+
+;; ---- Suite B2-3 & B2-4: W4A16, W8A16, QKV+RoPE D=64, RMSNorm ----
+
+;; Validates inputs/aliasing and dispatches W4A16 BF16 GEMV (M<=2) or 4-way K-split TC GEMM (M>=3).
+(def b2-w4a16-gemv ((x int) (wq int) (sc int) (y int) (m i64) (n i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((not (fx= (cu-check-sm90a stream) 0)) -2)
+    ((or (= x 0) (= wq 0) (= sc 0) (= y 0)
+         (fx<= m 0) (fx<= n 0) (fx< k 128) (not (fx= (fxmod k 128) 0))) -1)
+    ((or (not (hu/aligned-p x 2)) (not (hu/aligned-p y 2))
+         (not (hu/aligned-p sc 2)) (not (hu/aligned-p wq 16))) -3)
+    ((hu/outs-bad-p
+       (list (list y (* (* m n) 2)))
+       (list (list x (* (* m k) 2)) (list wq (* (* n (/ k 8)) 4)) (list sc (* (* n (/ k 128)) 2)))) -3)
+    (t
+     (let ((b (ffi-alloc-buf 256)))
+       (if (= b 0)
+         -10
+         (progn
+           (put-u64! b 0 x) (put-u64! b 1 wq) (put-u64! b 2 sc) (put-u64! b 3 y)
+           (put-i32! b 4 m) (put-i32! b 5 n) (put-i32! b 6 k)
+           (if (fx<= m 2)
+             (let ((gn (fx/ (fx+ n 3) 4)))
+               (if (fx> gn (hu/INT32-MAX))
+                 (progn (ffi-free-buf b 256) -1)
+                 (launch-with-buf 3 (if (fx= m 1) "k_h100_w4a16_gemv_128b_bf16_m1" "k_h100_w4a16_gemv_128b_bf16_m2")
+                                  gn 1 1 128 stream b)))
+             (let ((gn (fx/ (fx+ n 15) 16)))
+               (cond
+                 ((fx> gn (hu/INT32-MAX)) (progn (ffi-free-buf b 256) -1))
+                 ((fx<= m 16) (launch-with-buf 3 "k_h100_w4a16_tc_gemm_bf16_bm1" gn 1 1 128 stream b))
+                 (t
+                  (let ((gm (fx/ (fx+ m 31) 32)))
+                    (if (fx> gm 65535)
+                      (progn (ffi-free-buf b 256) -1)
+                      (launch-with-buf 3 "k_h100_w4a16_tc_gemm_bf16_bm2" gn gm 1 128 stream b)))))))))))))
+
+;; Validates inputs/aliasing and launches W4A16 packed INT4 -> BF16 dequantization kernel.
+(def b2-w4a16-dequant ((wq int) (sc int) (wo int) (n i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((not (fx= (cu-check-sm90a stream) 0)) -2)
+    ((or (= wq 0) (= sc 0) (= wo 0) (fx<= n 0) (fx< k 128) (not (fx= (fxmod k 128) 0))) -1)
+    ((or (not (hu/aligned-p wq 4)) (not (hu/aligned-p sc 2)) (not (hu/aligned-p wo 16))) -3)
+    ((hu/outs-bad-p (list (list wo (* (* n k) 2)))
+                    (list (list wq (* (* n (/ k 8)) 4)) (list sc (* (* n (/ k 128)) 2)))) -3)
+    (t
+     (let* ((tot (* n (/ k 8)))
+            (g (/ (+ tot 255) 256)))
+       (if (> g (hu/INT32-MAX))
+         -1
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 wq) (put-u64! b 1 sc) (put-u64! b 2 wo)
+               (put-i32! b 3 n) (put-i32! b 4 k)
+               (launch-with-buf 3 "k_h100_w4a16_dequant_bf16" (fx/ (fx+ (fx* n (fx/ k 8)) 255) 256)
+                                1 1 256 stream b)))))))))
+
+;; Validates inputs/aliasing and dispatches W8A16 BF16 GEMV (M<=2) or 4-way K-split TC GEMM (M>=3).
+(def b2-w8a16-gemv ((x int) (wq int) (sc int) (y int) (m i64) (n i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((not (fx= (cu-check-sm90a stream) 0)) -2)
+    ((or (= x 0) (= wq 0) (= sc 0) (= y 0)
+         (fx<= m 0) (fx<= n 0) (fx< k 16) (not (fx= (fxmod k 16) 0))) -1)
+    ((or (not (hu/aligned-p x 2)) (not (hu/aligned-p y 2))
+         (not (hu/aligned-p sc 2)) (not (hu/aligned-p wq 16))) -3)
+    ((hu/outs-bad-p
+       (list (list y (* (* m n) 2)))
+       (list (list x (* (* m k) 2)) (list wq (* n k)) (list sc (* n 2)))) -3)
+    (t
+     (let ((b (ffi-alloc-buf 256)))
+       (if (= b 0)
+         -10
+         (progn
+           (put-u64! b 0 x) (put-u64! b 1 wq) (put-u64! b 2 sc) (put-u64! b 3 y)
+           (put-i32! b 4 m) (put-i32! b 5 n) (put-i32! b 6 k)
+           (if (fx<= m 2)
+             (let ((gn (fx/ (fx+ n 3) 4)))
+               (if (fx> gn (hu/INT32-MAX))
+                 (progn (ffi-free-buf b 256) -1)
+                 (launch-with-buf 4 (if (fx= m 1) "k_h100_w8a16_gemv_smallm_bf16_m1" "k_h100_w8a16_gemv_smallm_bf16_m2")
+                                  gn 1 1 128 stream b)))
+             (let ((gn (fx/ (fx+ n 15) 16)))
+               (cond
+                 ((fx> gn (hu/INT32-MAX)) (progn (ffi-free-buf b 256) -1))
+                 ((fx<= m 16) (launch-with-buf 4 "k_h100_w8a16_tc_gemm_bf16_bm1" gn 1 1 128 stream b))
+                 (t
+                  (let ((gm (fx/ (fx+ m 31) 32)))
+                    (if (fx> gm 65535)
+                      (progn (ffi-free-buf b 256) -1)
+                      (launch-with-buf 4 "k_h100_w8a16_tc_gemm_bf16_bm2" gn gm 1 128 stream b)))))))))))))
+
+;; Validates inputs/aliasing and launches W8A16 per-channel INT8 -> BF16 dequantization kernel.
+(def b2-w8a16-dequant ((wq int) (sc int) (wo int) (n i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((not (fx= (cu-check-sm90a stream) 0)) -2)
+    ((or (= wq 0) (= sc 0) (= wo 0) (fx<= n 0) (fx< k 16) (not (fx= (fxmod k 16) 0))) -1)
+    ((or (not (hu/aligned-p wq 8)) (not (hu/aligned-p sc 2)) (not (hu/aligned-p wo 16))) -3)
+    ((hu/outs-bad-p (list (list wo (* (* n k) 2))) (list (list wq (* n k)) (list sc (* n 2)))) -3)
+    (t
+     (let* ((tot (* n (/ k 8)))
+            (g (/ (+ tot 255) 256)))
+       (if (> g (hu/INT32-MAX))
+         -1
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 wq) (put-u64! b 1 sc) (put-u64! b 2 wo)
+               (put-i32! b 3 n) (put-i32! b 4 k)
+               (launch-with-buf 4 "k_h100_w8a16_dequant_bf16" (fx/ (fx+ (fx* n (fx/ k 8)) 255) 256)
+                                1 1 256 stream b)))))))))
+
+;; Validates inputs/aliasing and launches fused QKV split + rotary position embedding for Dh=64.
+(def b2-qkv-rope-d64 ((qkv int) (ct int) (st int) (pids int) (qo int) (ko int) (vo int)
+                      (ntok i64) (hq i64) (hkv i64) (mpos i64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let* ((toth (+ hq (* 2 hkv)))
+           (bqkv (hu/checked-mul-bytes ntok toth 128))
+           (bcs (hu/checked-mul-bytes mpos 1 128))
+           (bpos (hu/checked-mul-bytes ntok 1 4))
+           (bqo (hu/checked-mul-bytes ntok hq 128))
+           (bko (hu/checked-mul-bytes ntok hkv 128)))
+      (cond
+        ((or (= qkv 0) (= ct 0) (= st 0) (= pids 0) (= qo 0) (= ko 0) (= vo 0)
+             (fx<= ntok 0) (fx<= hq 0) (fx<= hkv 0) (fx<= mpos 0)
+             (< bqkv 0) (< bcs 0) (< bpos 0) (< bqo 0) (< bko 0)) -1)
+        ((or (not (hu/aligned-p qkv 2)) (not (hu/aligned-p qo 2)) (not (hu/aligned-p ko 2))
+             (not (hu/aligned-p vo 2)) (not (hu/aligned-p ct 4)) (not (hu/aligned-p st 4))
+             (not (hu/aligned-p pids 4))) -3)
+        ((hu/outs-bad-p (list (list qo bqo) (list ko bko) (list vo bko))
+                        (list (list qkv bqkv) (list ct bcs) (list st bcs) (list pids bpos))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 qkv) (put-u64! b 1 ct) (put-u64! b 2 st) (put-u64! b 3 pids)
+               (put-u64! b 4 qo) (put-u64! b 5 ko) (put-u64! b 6 vo)
+               (put-i32! b 7 ntok) (put-i32! b 8 hq) (put-i32! b 9 hkv) (put-i32! b 10 mpos)
+               (launch-with-buf 2 "k_h100_qkv_rope_d64_bf16" ntok 1 1 256 stream b)))))))))
+
+;; Validates inputs/aliasing (allowing exact in-place Y == X) and launches BF16 RMSNorm.
+(def b2-rmsnorm ((x int) (w int) (y int) (m i64) (d i64) (eps f64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let ((bmd (* (* m d) 2))
+          (bd (* d 2)))
+      (cond
+        ((or (= x 0) (= w 0) (= y 0) (fx<= m 0) (fx<= d 0) (not (fx= (fxmod d 8) 0))
+             (not (hu/f32-finite-p eps)) (< eps 0.0)) -1)
+        ((or (not (hu/aligned-p x 16)) (not (hu/aligned-p w 16)) (not (hu/aligned-p y 16))) -3)
+        ((or (hu/any-span-wraps-p (list (list x bmd) (list w bd) (list y bmd)))
+             (hu/range-overlap-p y bmd w bd)
+             (and (not (= y x)) (hu/range-overlap-p y bmd x bmd))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 x) (put-u64! b 1 0) (put-u64! b 2 w) (put-u64! b 3 y)
+               (put-i32! b 4 m) (put-i32! b 5 d) (put-f32! b 6 eps)
+               (launch-with-buf 4 "k_h100_rmsnorm_bf16_add0" m 1 1 256 stream b)))))))))
+
+;; Validates inputs/aliasing (allowing exact in-place Y == X_inout) and launches fused Residual Add + RMSNorm.
+(def b2-add-rmsnorm ((x int) (r int) (w int) (y int) (m i64) (d i64) (eps f64) (stream int)) -> i64 !ffi
+  (if (not (fx= (cu-check-sm90a stream) 0))
+    -2
+    (let ((bmd (* (* m d) 2))
+          (bd (* d 2)))
+      (cond
+        ((or (= x 0) (= r 0) (= w 0) (= y 0) (fx<= m 0) (fx<= d 0) (not (fx= (fxmod d 8) 0))
+             (not (hu/f32-finite-p eps)) (< eps 0.0)) -1)
+        ((or (not (hu/aligned-p x 16)) (not (hu/aligned-p r 16))
+             (not (hu/aligned-p w 16)) (not (hu/aligned-p y 16))) -3)
+        ((or (hu/any-span-wraps-p (list (list x bmd) (list r bmd) (list w bd) (list y bmd)))
+             (hu/range-overlap-p x bmd r bmd) (hu/range-overlap-p x bmd w bd)
+             (hu/range-overlap-p y bmd w bd) (hu/range-overlap-p y bmd r bmd)
+             (and (not (= y x)) (hu/range-overlap-p y bmd x bmd))) -3)
+        (t
+         (let ((b (ffi-alloc-buf 256)))
+           (if (= b 0)
+             -10
+             (progn
+               (put-u64! b 0 x) (put-u64! b 1 r) (put-u64! b 2 w) (put-u64! b 3 y)
+               (put-i32! b 4 m) (put-i32! b 5 d) (put-f32! b 6 eps)
+               (launch-with-buf 4 "k_h100_rmsnorm_bf16_add1" m 1 1 256 stream b)))))))))
+
+;; ---- 13 C-ABI Exports (exact alien_h100_batch2.h contract) ----
+
+(export-c "alien_h100_moe_workspace_bytes" b2-moe-workspace-bytes
+  ((N i32) (E i32) (K i32)) -> u64 :on-error 0)
+(export-c "alien_h100_moe_gate_dispatch_bf16" b2-moe-gate-dispatch
+  ((logits c-ptr) (N i32) (E i32) (K i32) (topk_idx c-ptr) (topk_w c-ptr)
+   (counts c-ptr) (offsets c-ptr) (slot_map c-ptr) (aux_loss_out c-ptr)
+   (workspace c-ptr) (workspace_bytes u64) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_moe_permute_bf16" b2-moe-permute
+  ((X c-ptr) (slot_map c-ptr) (topk_w c-ptr) (X_perm c-ptr) (W_perm c-ptr)
+   (N i32) (D i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_moe_combine_bf16" b2-moe-combine
+  ((Y_perm c-ptr) (slot_map c-ptr) (topk_w c-ptr) (Y_out c-ptr)
+   (N i32) (D i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "h100_b2_varlen_fa_impl" b2-embed-varlen-fa
+  ((Q c-ptr) (K c-ptr) (V c-ptr) (cu_seqlens c-ptr) (O c-ptr)
+   (B i32) (Hq i32) (Hkv i32) (D i32) (total_tok i32) (max_seqlen i32)
+   (strides3 c-ptr) (scale f32) (is_causal i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_embed_pool_l2norm_bf16" b2-embed-pool-l2norm
+  ((H c-ptr) (cu_seqlens c-ptr) (Y c-ptr) (B i32) (D i32) (total_tok i32)
+   (pool_mode i32) (eps f32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_w4a16_gemv_bf16" b2-w4a16-gemv
+  ((X c-ptr) (W_q c-ptr) (scales c-ptr) (Y c-ptr) (M i32) (N i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_w4a16_dequant_bf16" b2-w4a16-dequant
+  ((W_q c-ptr) (scales c-ptr) (W_out c-ptr) (N i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_w8a16_gemv_bf16" b2-w8a16-gemv
+  ((X c-ptr) (W_q c-ptr) (scales c-ptr) (Y c-ptr) (M i32) (N i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_w8a16_dequant_bf16" b2-w8a16-dequant
+  ((W_q c-ptr) (scales c-ptr) (W_out c-ptr) (N i32) (K i32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_qkv_rope_d64_bf16" b2-qkv-rope-d64
+  ((QKV c-ptr) (cos_tab c-ptr) (sin_tab c-ptr) (pos_ids c-ptr)
+   (Q_out c-ptr) (K_out c-ptr) (V_out c-ptr) (n_tok i32) (Hq i32) (Hkv i32) (max_pos i32)
+   (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_rmsnorm_bf16" b2-rmsnorm
+  ((X c-ptr) (W c-ptr) (Y c-ptr) (M i32) (D i32) (eps f32) (stream c-ptr)) -> i32 :on-error -10)
+(export-c "alien_h100_add_rmsnorm_bf16" b2-add-rmsnorm
+  ((X_inout c-ptr) (R c-ptr) (W c-ptr) (Y c-ptr) (M i32) (D i32) (eps f32) (stream c-ptr)) -> i32 :on-error -10)
