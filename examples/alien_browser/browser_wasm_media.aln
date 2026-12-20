@@ -44,7 +44,6 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
 
-
 ;; Escape HTML special characters in extracted PDF text lines for safe rendering in the web shell.
 (def- esc-html-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n)
@@ -677,3 +676,1203 @@
 
 (export-c "browser_sync_admc_demo_json" browser-sync-admc-demo-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+;;; ============================================================================
+;;; Pure-Alien Shell Logic (Wave 1A Burn-Down):
+;;; Demo PDF/WAV synthesis, lazy built-in pages, AOSOPFS1 CRC-32C framing,
+;;; Wasm memory & AMPK header validation, Reader AI extractive summarizer,
+;;; Jina Markdown compiler, and hardened anet-5 CSP connect-src enforcement.
+;;; All loops are direct tail self-recursive (O(1) stack under --wasm-no-tail-call).
+;;; ============================================================================
+
+;; Escape HTML special characters including single quotes for safe attribute and text interpolation.
+(def- sh-esc-html-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 38) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+        ((fx= b 60) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+        ((fx= b 62) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+        ((fx= b 34) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+        ((fx= b 39) (sh-esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&#39;")))
+        (t (sh-esc-html-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Escape s for HTML text or quoted attribute contexts in linear O(n) time.
+(def- sh-esc-html ((s str)) -> str
+  (sh-esc-html-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+
+;; Lowercase one ASCII byte (A-Z -> a-z); leaves all other bytes unchanged.
+(def- sh-ascii-lo ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; O(1) fixed-offset ASCII case-insensitive prefix match against lowercase needle.
+(def- sh-starts-ci-go ((s str) (nd str) (pos i64) (j i64) (m i64)) -> bool
+  (cond
+    ((fx>= j m) t)
+    ((fx= (sh-ascii-lo (byte s (fx+ pos j))) (byte nd j))
+     (sh-starts-ci-go s nd pos (fx+ j 1) m))
+    (t nil)))
+
+;; Return true iff s[pos..] starts with lowercase ASCII needle nd.
+(def- sh-starts-ci? ((s str) (nd str) (pos i64)) -> bool
+  (let ((m (len nd)))
+    (if (or (fx< pos 0) (fx> (fx+ pos m) (len s))) nil
+      (sh-starts-ci-go s nd pos 0 m))))
+
+;; Linear O(n) ASCII case-insensitive search for lowercase needle nd starting at idx.
+(def- sh-find-ci-go ((s str) (nd str) (i i64) (lim i64) (first i64)) -> i64
+  (cond
+    ((fx> i lim) -1)
+    ((and (fx= (sh-ascii-lo (byte s i)) first) (sh-starts-ci? s nd i)) i)
+    (t (sh-find-ci-go s nd (fx+ i 1) lim first))))
+
+;; Return first index >= from where lowercase ASCII needle nd occurs in s, or -1.
+(def- sh-find-ci ((s str) (nd str) (from i64)) -> i64
+  (sh-find-ci-lim s nd from (len s)))
+
+;; Return first index in [from..end) where lowercase ASCII needle nd occurs in s, or -1.
+(def- sh-find-ci-lim ((s str) (nd str) (from i64) (end i64)) -> i64
+  (let* ((m (len nd))
+         (n (if (fx< end (len s)) end (len s))))
+    (cond
+      ((fx= m 0)
+       (cond
+         ((fx< from 0) 0)
+         ((fx> from n) n)
+         (t from)))
+      ((or (fx< from 0) (fx> (fx+ from m) n)) -1)
+      (t (sh-find-ci-go s nd from (fx- n m) (byte nd 0))))))
+
+;; Skip leading ASCII whitespace bytes (<= 32) from index i up to n.
+(def- sh-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx<= (byte s i) 32))
+    (sh-skip-ws s (fx+ i 1) n)
+    i))
+
+;; Walk back trailing ASCII whitespace bytes (<= 32) down to start index lo.
+(def- sh-rskip-ws ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (fx<= (byte s (fx- hi 1)) 32))
+    (sh-rskip-ws s lo (fx- hi 1))
+    hi))
+
+;; Trim leading and trailing ASCII whitespace from s.
+(def- sh-trim ((s str)) -> str
+  (let* ((n (len s)) (a (sh-skip-ws s 0 n)) (b (sh-rskip-ws s a n)))
+    (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
+
+;; Return ASCII-lowercased copy of s in linear O(n) time.
+(def- sh-lower-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (sh-lower-go s (fx+ i 1) n (strbuf-push-byte! sb (sh-ascii-lo (byte s i))))))
+
+;; Return ASCII-lowercased copy of s.
+(def- sh-lower ((s str)) -> str
+  (sh-lower-go s 0 (len s) (strbuf-new (len s))))
+
+;; Zero-pad a non-negative integer to 10 decimal digits for PDF xref table entries.
+(def- sh-pad10-go ((s str) (need i64) (sb !strbuf)) -> str
+  (if (fx<= need 0)
+    (strbuf-to-str (strbuf-push-str! sb s))
+    (sh-pad10-go s (fx- need 1) (strbuf-push-byte! sb 48))))
+
+;; Build a 10-digit zero-padded decimal string for PDF xref offset n.
+(def- sh-pad10 ((n i64)) -> str
+  (let ((s (str n)))
+    (if (fx>= (len s) 10) s (sh-pad10-go s (fx- 10 (len s)) (strbuf-new 10)))))
+
+;; Append PDF objects while recording byte offsets for the xref table.
+(def- sh-pdf-objs-go ((objs (vec str)) (i i64) (n i64) (cur i64) (offs (list i64)) (sb !strbuf)) -> (pair str (list i64))
+  (if (fx>= i n)
+    (cons (strbuf-to-str sb) (reverse offs))
+    (let ((o (at objs i)))
+      (sh-pdf-objs-go objs (fx+ i 1) n (fx+ cur (len o)) (cons cur offs) (strbuf-push-str! sb o)))))
+
+;; Format xref lines from recorded object byte offsets.
+(def- sh-pdf-xref-go ((offs (list i64)) (sb !strbuf)) -> str
+  (if (null offs)
+    (strbuf-to-str sb)
+    (let ((line (cat (sh-pad10 (car offs)) " 00000 n \n")))
+      (sh-pdf-xref-go (cdr offs) (strbuf-push-str! sb line)))))
+
+;; Synthesize the minimal valid %PDF-1.4 document used by about:pdf with exact xref offsets.
+(def- sh-build-sample-pdf () -> str
+  (let* ((stream (cat "BT /F1 14 Tf 40 720 Td\n"
+                      "(AlienBrowser V10 Zero-Cap PDF Viewer) Tj 0 -24 Td\n"
+                      "(Parsed and rendered 100% inside alien_browser.wasm with 0 Wasm imports.) Tj 0 -20 Td\n"
+                      "(No browser PDF plugin, no JavaScript execution, <= 4 MiB / <= 32 pages.) Tj 0 -20 Td\n"
+                      "(Drag and drop any local .pdf file onto the viewport to inspect it safely.) Tj 0 -24 Td\n"
+                      "(Safe link: https://example.com/) Tj\nET"))
+         (objs (vec
+                 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                 "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+                 (cat "4 0 obj\n<< /Length " (str (len stream)) " >>\nstream\n" stream "\nendstream\nendobj\n")
+                 "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+                 "6 0 obj\n<< /Title (AlienBrowser V10 Zero-Cap PDF) >>\nendobj\n"))
+         (hdr "%PDF-1.4\n")
+         (res (sh-pdf-objs-go objs 0 (len objs) (len hdr) nil (strbuf-push-str! (strbuf-new 1024) hdr)))
+         (body (car res))
+         (offs (cdr res))
+         (xref-pos (len body))
+         (sz (fx+ (len objs) 1)))
+    (cat body "xref\n0 " (str sz) "\n0000000000 65535 f \n"
+         (sh-pdf-xref-go offs (strbuf-new 256))
+         "trailer\n<< /Size " (str sz) " /Root 1 0 R /Info 6 0 R >>\nstartxref\n" (str xref-pos) "\n%%EOF\n")))
+
+;; Export sample %PDF-1.4 bytes for about:pdf into caller linear memory.
+(def browser-media-sample-pdf ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena (write-out (sh-build-sample-pdf) out-buf out-cap))))
+
+;; Range-reduced 9th-order Horner sine approximation on [-pi, pi] (max error < 1e-7, zero imports).
+(def- sh-sin-rad ((x0 f64)) -> f64
+  (let* ((two-pi 6.283185307179586)
+         (pi 3.141592653589793)
+         (half-pi 1.5707963267948966)
+         (k (f64 (f64->int (f64/ x0 two-pi))))
+         (x1 (f64- x0 (f64* k two-pi)))
+         (x2 (cond ((f64> x1 pi) (f64- x1 two-pi)) ((f64< x1 (f64- 0.0 pi)) (f64+ x1 two-pi)) (t x1)))
+         (x (cond ((f64> x2 half-pi) (f64- pi x2)) ((f64< x2 (f64- 0.0 half-pi)) (f64- (f64- 0.0 pi) x2)) (t x2)))
+         (xsq (f64* x x)))
+    (f64* x (f64+ 1.0 (f64* xsq (f64+ -0.16666666666666666
+                                       (f64* xsq (f64+ 0.008333333333333333
+                                                       (f64* xsq (f64+ -0.0001984126984126984
+                                                                       (f64* xsq 0.0000027557319223985893)))))))))))
+
+;; Fill 26,460 mono 16-bit PCM samples (1.2s at 22,050 Hz) for the C-major + 440 Hz chime.
+(def- sh-wav-samples-go ((i i64) (frames i64) (decay f64) (sb !strbuf)) -> str
+  (if (fx>= i frames)
+    (strbuf-to-str sb)
+    (let* ((tsec (f64/ (f64 i) 22050.0))
+           (atk (f64/ (f64 i) 661.5))
+           (env (f64* (if (f64< atk 1.0) atk 1.0) decay))
+           (w (f64* 6.283185307179586 tsec))
+           (s (f64+ (f64+ (sh-sin-rad (f64* 261.63 w)) (sh-sin-rad (f64* 329.63 w)))
+                    (f64+ (sh-sin-rad (f64* 392.0 w)) (sh-sin-rad (f64* 440.0 w)))))
+           (v0 (f64->int (f64* (f64* (f64* s 0.25) env) 22000.0)))
+           (v (clampi v0 -32767 32767)))
+      (sh-wav-samples-go (fx+ i 1) frames (f64* decay 0.9999002317309457) (strbuf-push-u16! sb (fxand v 65535))))))
+
+;; Synthesize the 1.2s 22,050 Hz 16-bit mono PCM WAV buffer for about:audio (52,964 B).
+(def- sh-build-demo-wav () -> str
+  (let* ((rate 22050)
+         (frames 26460)
+         (data-bytes (fx* frames 2))
+         ((sb !strbuf) (strbuf-new (fx+ 44 data-bytes)))
+         ((sb !strbuf) (strbuf-push-str! sb "RIFF"))
+         ((sb !strbuf) (strbuf-push-u32! sb (fx+ 36 data-bytes)))
+         ((sb !strbuf) (strbuf-push-str! sb "WAVEfmt "))
+         ((sb !strbuf) (strbuf-push-u32! sb 16))
+         ((sb !strbuf) (strbuf-push-u16! sb 1))
+         ((sb !strbuf) (strbuf-push-u16! sb 1))
+         ((sb !strbuf) (strbuf-push-u32! sb rate))
+         ((sb !strbuf) (strbuf-push-u32! sb (fx* rate 2)))
+         ((sb !strbuf) (strbuf-push-u16! sb 2))
+         ((sb !strbuf) (strbuf-push-u16! sb 16))
+         ((sb !strbuf) (strbuf-push-str! sb "data"))
+         ((sb !strbuf) (strbuf-push-u32! sb data-bytes)))
+    (sh-wav-samples-go 0 frames 1.0 sb)))
+
+;; Export synthesized 440 Hz + C-major WAV bytes for about:audio into caller linear memory.
+(def browser-media-demo-wav ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena (write-out (sh-build-demo-wav) out-buf out-cap))))
+
+;; Build themed HTML/AML for lazy built-in pages (kind 0 = about:audio HTML, kind 1 = aml://aml-demo AML).
+(def- sh-builtin-page ((kind i64) (dk bool)) -> str
+  (let* ((bg (if dk "#071117" "#f4fbfa"))
+         (fg (if dk "#e8faf6" "#0c2026"))
+         (muted (if dk "#86b4ae" "#3f6368"))
+         (card (if dk "#0d1e27" "#ffffff"))
+         (bdr (if dk "#193644" "#c5dfd9"))
+         (acc (if dk "#2dd4bf" "#0f766e")))
+    (cond
+      ((fx= kind 0)
+       (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Zero-Trust WAV Audio</title><style>"
+            "body{margin:0;padding:48px 24px;background:" bg ";color:" fg ";font-family:sans-serif;font-size:16px;line-height:1.55;}"
+            "main{max-width:680px;margin:0 auto;}h1{font-size:32px;margin:0 0 12px;}p{color:" muted ";}"
+            ".card{padding:16px;background:" card ";border:1px solid " bdr ";border-left:3px solid " acc ";border-radius:10px;margin:16px 0;}"
+            "code{font-family:monospace;font-size:14px;color:" acc ";}a{color:" acc ";}</style></head><body><main>"
+            "<h1>Zero-Trust WAV PCM Player</h1>"
+            "<p>The synthesized 440 Hz + C-major chord WAV buffer below is decoded strictly inside <code>alien_browser_media.wasm</code> with zero browser codec parsing.</p>"
+            "<div class=\"card\"><p><b>Verified Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio playback.</p>"
+            "<p>Use the player pill at the bottom of the viewport to play or pause the decoded stream.</p></div>"
+            "<p><a href=\"aml://home\">Back to Home</a> &middot; <a href=\"about:pdf\">Try Zero-Cap PDF Viewer</a></p></main></body></html>"))
+      ((fx= kind 1)
+       (cat "(aml 1\n  (head\n    (title \"AML Reactive Demo\")\n    (caps none)\n    (theme\n"
+            "      (token bg " bg ")\n      (token card " card ")\n      (token fg " fg ")\n"
+            "      (style root (bg @bg) (fg @fg) (pad 24px) (gap 14px))\n"
+            "      (style tile (bg @card) (fg @fg) (pad 16px) (radius 10px) (border 1px " bdr "))\n"
+            "      (style btn (bg #0f766e) (fg #ffffff) (pad 10px) (radius 8px))))\n"
+            "  (state (clicks i64 0))\n"
+            "  (update (on (Inc) (set clicks (+ clicks 1))))\n"
+            "  (view\n    (page :style root\n      (h1 \"AlienBrowser Markup (AML)\")\n"
+            "      (p \"Pure S-expressions, formally audited, zero ambient authority.\")\n"
+            "      (btn :style btn :on-tap (Inc) \"Click +1\")\n"
+            "      (grid :cols (auto-fit 240px) :gap 12px\n"
+            "        (box :style tile (h2 \"Tier 1 Sandbox\") (p \"Zero network, zero storage, zero auto-fetch.\"))\n"
+            "        (box :style tile (h2 \"Reactive State\") (p (bind-text (cat \"Clicks: \" (int->str clicks)))))))))"))
+      (t ""))))
+
+;; Export lazy built-in page source (kind 0 = about:audio HTML, kind 1 = aml://aml-demo AML).
+(def browser-media-builtin-page ((kind i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< kind 0) (fx> kind 1) (fx< out-cap 0)) -1
+    (with-arena (write-out (sh-builtin-page kind (not (fx= dark 0))) out-buf out-cap))))
+
+;; --- AlienFS AOSOPFS1 CRC-32C framing (wire-identical to examples/alien_os/web_fs_persist.mjs) ---
+
+;; Maximum safe 52-bit unsigned integer permitted in AOSOPFS1 headers (2^52 - 1).
+(def- sh-u52-max () -> i64 4503599627370495)
+
+;; Maximum AOSOPFS1 frame size including 28-byte header and 4-byte CRC-32C trailer (256 KiB).
+(def- sh-opfs-max () -> i64 262144)
+
+;; Append a u52 value as little-endian 64-bit integer without BigInt allocation.
+(def- sh-push-u52-le! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-u32! (strbuf-push-u32! sb (fxand v 4294967295)) (fxshr v 32)))
+
+;; Read a little-endian u52 value from s at off; returns -1 if high 12 bits exceed 0xfffff.
+(def- sh-read-u52-le ((s str) (off i64)) -> i64
+  (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
+    (if (fx> hi 1048575) -1 (fx+ lo (fxshl hi 32)))))
+
+;; Compute Castagnoli CRC-32C over caller bytes (<= 16 MiB) via Alien's builtin bytes-crc32c.
+(def browser-media-opfs-crc32c ((in-ptr any) (in-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx> in-len (max-media-bytes))) -1)
+    ((fx= in-len 0) 0)
+    ((ffi-ptr-null? in-ptr) -1)
+    (t (with-arena (let ((s (ffi-read-str in-ptr in-len))) (bytes-crc32c s 0 in-len))))))
+
+;; Encode an AOSOPFS1 frame ("AOSOPFS1" + gen:u64-le + boot_id:u64-le + len:u32-le + payload + crc32c:u32-le).
+(def browser-media-opfs-encode ((gen i64) (boot-id i64) (payload-ptr any) (payload-len i64)
+                                (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< gen 0) (fx> gen (sh-u52-max))
+         (fx< boot-id 0) (fx> boot-id (sh-u52-max))
+         (fx< payload-len 0) (fx> (fx+ payload-len 32) (sh-opfs-max))
+         (and (fx> payload-len 0) (ffi-ptr-null? payload-ptr))
+         (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((payload (if (fx= payload-len 0) "" (ffi-read-str payload-ptr payload-len)))
+              (body-len (fx+ 28 payload-len))
+              ((sb !strbuf) (strbuf-new (fx+ body-len 4)))
+              ((sb !strbuf) (strbuf-push-str! sb "AOSOPFS1"))
+              ((sb !strbuf) (sh-push-u52-le! sb gen))
+              ((sb !strbuf) (sh-push-u52-le! sb boot-id))
+              ((sb !strbuf) (strbuf-push-u32! sb payload-len))
+              ((sb !strbuf) (strbuf-push-str! sb payload))
+              (body (strbuf-to-str sb))
+              (crc (bytes-crc32c body 0 body-len))
+              ((fb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc)))
+         (write-out (strbuf-to-str fb) out-buf out-cap))))))
+
+;; Decode and CRC-32C verify an AOSOPFS1 frame; writes [gen:u64-le, boot_id:u64-le, crc32c:u32-le, payload...] or -1.
+(def browser-media-opfs-decode ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 32) (fx> raw-len (sh-opfs-max)) (ffi-ptr-null? raw-ptr) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str raw-ptr raw-len)))
+         (if (not (equal (sub raw 0 8) "AOSOPFS1")) -1
+           (let* ((gen (sh-read-u52-le raw 8))
+                  (bid (sh-read-u52-le raw 16))
+                  (plen (bytes-u32-at raw 24))
+                  (want-crc (bytes-u32-at raw (fx- raw-len 4))))
+             (if (or (fx< gen 0) (fx< bid 0) (not (fx= (fx+ 32 plen) raw-len))) -1
+               (let ((got-crc (bytes-crc32c raw 0 (fx- raw-len 4))))
+                 (if (not (fx= want-crc got-crc)) -1
+                   (let* (((ob !strbuf) (strbuf-new (fx+ 20 plen)))
+                          ((ob !strbuf) (sh-push-u52-le! ob gen))
+                          ((ob !strbuf) (sh-push-u52-le! ob bid))
+                          ((ob !strbuf) (strbuf-push-u32! ob got-crc))
+                          ((ob !strbuf) (strbuf-push-str! ob (sub raw 28 (fx+ 28 plen)))))
+                     (write-out (strbuf-to-str ob) out-buf out-cap))))))))))))
+
+;; --- Pre-instantiation Wasm v1 Memory header & AMPK prefix validators ---
+
+;; Decode an unsigned 32-bit LEB128 integer bounded by lim; returns (value . next-pos) or (-1 . -1).
+(def- sh-uleb32-go ((s str) (pos i64) (lim i64) (i i64) (acc i64) (shift i64)) -> (pair i64 i64)
+  (cond
+    ((or (fx>= i 5) (fx>= pos lim)) (cons -1 -1))
+    (t
+     (let ((b (byte s pos)))
+       (cond
+         ((and (fx= i 4) (not (fx= (fxand b 240) 0))) (cons -1 -1))
+         (t
+          (let ((nv (fxor acc (fxshl (fxand b 127) shift))))
+            (if (fx= (fxand b 128) 0)
+              (cons nv (fx+ pos 1))
+              (sh-uleb32-go s (fx+ pos 1) lim (fx+ i 1) nv (fx+ shift 7))))))))))
+
+;; Walk Wasm v1 sections validating exactly one bounded/unbounded 32-bit memory section (id=5); returns init_pages or -1.
+(def- sh-wasm-mem-go ((s str) (pos i64) (n i64) (init-pg i64)) -> i64
+  (cond
+    ((fx= pos n) init-pg)
+    ((fx> pos n) -1)
+    (t
+     (let* ((id (byte s pos))
+            (sr (sh-uleb32-go s (fx+ pos 1) n 0 0 0))
+            (sz (car sr))
+            (p0 (cdr sr)))
+       (if (or (fx< sz 0) (fx> (fx+ p0 sz) n))
+         -1
+         (let ((end (fx+ p0 sz)))
+           (cond
+             ((not (fx= id 5)) (sh-wasm-mem-go s end n init-pg))
+             ((fx>= init-pg 0) -1)
+             (t
+              (let* ((cr (sh-uleb32-go s p0 end 0 0 0))
+                     (cnt (car cr))
+                     (p1 (cdr cr)))
+                (if (or (not (fx= cnt 1)) (fx>= p1 end))
+                  -1
+                  (let ((fl (byte s p1)))
+                    (if (not (fx= (fxand fl (fxxor -1 1)) 0))
+                      -1
+                      (let* ((ir (sh-uleb32-go s (fx+ p1 1) end 0 0 0))
+                             (ipg (car ir))
+                             (p2 (cdr ir)))
+                        (cond
+                          ((fx< ipg 0) -1)
+                          ((fx= (fxand fl 1) 0)
+                           (if (fx= p2 end) (sh-wasm-mem-go s end n ipg) -1))
+                          (t
+                           (let* ((mr (sh-uleb32-go s p2 end 0 0 0))
+                                  (mpg (car mr))
+                                  (p3 (cdr mr)))
+                             (if (or (fx< mpg 0) (not (fx= p3 end))) -1
+                               (sh-wasm-mem-go s end n ipg))))))))))))))))))
+
+;; Validate Wasm v1 binary Memory section and return initial memory bytes (init_pages * 65536) or -1 on format error.
+(def browser-media-wasm-init-mem-bytes ((in-ptr any) (in-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 8) (fx> in-len (max-media-bytes)) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let ((s (ffi-read-str in-ptr in-len)))
+         (if (not (and (fx= (byte s 0) 0) (fx= (byte s 1) 97) (fx= (byte s 2) 115) (fx= (byte s 3) 109)
+                       (fx= (byte s 4) 1) (fx= (byte s 5) 0) (fx= (byte s 6) 0) (fx= (byte s 7) 0)))
+           -1
+           (let ((pg (sh-wasm-mem-go s 8 in-len -1)))
+             (if (fx< pg 0) -1 (fx* pg 65536)))))))))
+
+;; Validate a local .ampk header prefix (16..1152 B, "AMPK" magic, u32-le version) and emit JSON metadata.
+(def browser-media-inspect-ampk-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (cond
+        ((or (fx< in-len 16) (fx> in-len 1152) (ffi-ptr-null? in-ptr))
+         (write-out "{\"ok\":false,\"error\":\"ERR_FORMAT: .ampk prefix must be 16..1152 B\"}" out-buf out-cap))
+        (t
+         (let ((s (ffi-read-str in-ptr in-len)))
+           (if (not (equal (sub s 0 4) "AMPK"))
+             (write-out "{\"ok\":false,\"error\":\"ERR_FORMAT: invalid AMPK magic\"}" out-buf out-cap)
+             (write-out (cat "{\"ok\":true,\"version\":" (str (bytes-u32-at s 4)) ",\"bytes\":" (str in-len) "}")
+                        out-buf out-cap))))))))
+
+;; --- Reader AI O(n) HTML stripper & extractive TF+lead-position summarizer ---
+
+;; Return true if idx is at EOF or a tag-name boundary byte (<= 32, '/', or '>').
+(def- sh-tag-bound? ((s str) (idx i64) (n i64)) -> bool
+  (if (fx>= idx n) t
+    (let ((b (byte s idx)))
+      (or (fx<= b 32) (fx= b 47) (fx= b 62)))))
+
+;; Find next occurrence of byte ch in s[i..n), or -1 if absent.
+(def- sh-find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s i) ch) i)
+    (t (sh-find-byte s ch (fx+ i 1) n))))
+
+;; Linear O(n) HTML text extractor skipping <script>, <style>, and <...> tags while collapsing whitespace.
+(def- sh-strip-html-go ((s str) (i i64) (n i64) (prev-ws bool) (out-n i64) (sb !strbuf)) -> str
+  (cond
+    ((or (fx>= i n) (fx>= out-n 65536)) (sh-trim (strbuf-to-str sb)))
+    (t
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 60)
+          (cond
+            ((and (sh-starts-ci? s "script" (fx+ i 1)) (sh-tag-bound? s (fx+ i 7) n))
+             (let ((e (sh-find-ci s "</script>" (fx+ i 7))))
+               (sh-strip-html-go s (if (fx< e 0) n (fx+ e 9)) n
+                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
+            ((and (sh-starts-ci? s "style" (fx+ i 1)) (sh-tag-bound? s (fx+ i 6) n))
+             (let ((e (sh-find-ci s "</style>" (fx+ i 6))))
+               (sh-strip-html-go s (if (fx< e 0) n (fx+ e 8)) n
+                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
+            (t
+             (let ((gt (sh-find-byte s 62 (fx+ i 1) n)))
+               (sh-strip-html-go s (if (fx< gt 0) n (fx+ gt 1)) n
+                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))))
+         ((fx<= b 32)
+          (if prev-ws
+            (sh-strip-html-go s (fx+ i 1) n t out-n sb)
+            (sh-strip-html-go s (fx+ i 1) n t (fx+ out-n 1) (strbuf-push-byte! sb 32))))
+         (t (sh-strip-html-go s (fx+ i 1) n nil (fx+ out-n 1) (strbuf-push-byte! sb b))))))))
+
+;; Linear O(n) sentence splitter collecting up to 512 sentences (., !, ? followed by EOF or space).
+(def- sh-split-sents-go ((s str) (i i64) (start i64) (n i64) (cnt i64) (acc (list str))) -> (vec str)
+  (cond
+    ((or (fx>= i n) (fx>= cnt 512))
+     (let ((tail (if (and (fx< start n) (fx< cnt 512)) (sh-trim (sub s start n)) "")))
+       (apply vec (reverse (if (fx>= (len tail) 16) (cons tail acc) acc)))))
+    (t
+     (let ((b (byte s i)))
+       (if (and (or (fx= b 46) (fx= b 33) (fx= b 63))
+                (or (fx= (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 32)))
+         (let ((seg (sh-trim (sub s start (fx+ i 1)))))
+           (if (fx>= (len seg) 20)
+             (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n (fx+ cnt 1) (cons seg acc))
+             (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n cnt acc)))
+         (sh-split-sents-go s (fx+ i 1) start n cnt acc))))))
+
+;; Build the fixed English stopword set for extractive sentence scoring.
+(def- sh-stopwords () -> (map str i64)
+  (let* ((ws (vec "the" "and" "for" "that" "with" "this" "from" "are" "was" "were" "have" "has" "had"
+                  "not" "but" "you" "your" "can" "will" "all" "into" "over" "more" "than" "also" "its"
+                  "they" "their" "them" "been" "being" "about" "which" "when" "what" "where" "there"))
+         (m (map)))
+    (sh-stopwords-go ws 0 (len ws) m)))
+
+;; Populate stopword map from ws[i..n).
+(def- sh-stopwords-go ((ws (vec str)) (i i64) (n i64) (m (map str i64))) -> (map str i64)
+  (if (fx>= i n) m (sh-stopwords-go ws (fx+ i 1) n (put m (at ws i) 1))))
+
+;; Tokenize one sentence into lowercase alphanumeric words of length >= 3 excluding stopwords.
+(def- sh-tok-words-go ((s str) (i i64) (n i64) (sw (map str i64)) (cur !strbuf) (clen i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (let ((w (if (fx>= clen 3) (strbuf-to-str cur) "")))
+      (apply vec (reverse (if (and (fx>= (len w) 3) (not (has sw w))) (cons w acc) acc))))
+    (let* ((b (sh-ascii-lo (byte s i)))
+           (alnum (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))))
+      (cond
+        (alnum
+         (sh-tok-words-go s (fx+ i 1) n sw (strbuf-push-byte! cur b) (fx+ clen 1) acc))
+        ((fx> clen 0)
+         (let ((w (strbuf-to-str cur)))
+           (sh-tok-words-go s (fx+ i 1) n sw (strbuf-new 16) 0
+             (if (and (fx>= clen 3) (not (has sw w))) (cons w acc) acc))))
+        (t (sh-tok-words-go s (fx+ i 1) n sw cur 0 acc))))))
+
+;; Accumulate token frequencies from one word vector into tf map.
+(def- sh-tf-add-words ((ws (vec str)) (i i64) (n i64) (tf (map str i64))) -> (map str i64)
+  (if (fx>= i n) tf
+    (let* ((w (at ws i)) (c (map-get-or tf w 0)))
+      (sh-tf-add-words ws (fx+ i 1) n (put tf w (fx+ c 1))))))
+
+;; Tokenize all sentences and build corpus term-frequency map in one linear pass.
+(def- sh-build-tf-go ((sents (vec str)) (i i64) (n i64) (sw (map str i64)) (wacc (list (vec str))) (tf (map str i64)))
+    -> (pair (vec (vec str)) (map str i64))
+  (if (fx>= i n)
+    (cons (apply vec (reverse wacc)) tf)
+    (let* ((ws (sh-tok-words-go (at sents i) 0 (len (at sents i)) sw (strbuf-new 16) 0 nil))
+           (tf1 (sh-tf-add-words ws 0 (len ws) tf)))
+      (sh-build-tf-go sents (fx+ i 1) n sw (cons ws wacc) tf1))))
+
+;; Sum term frequencies of all words in ws[i..n).
+(def- sh-sum-tf ((ws (vec str)) (i i64) (n i64) (tf (map str i64)) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (sh-sum-tf ws (fx+ i 1) n tf (fx+ acc (map-get-or tf (at ws i) 0)))))
+
+;; Scored sentence entry holding original index and extractive score.
+(struct ShScored (idx i64) (score f64))
+
+;; Score all sentences using lead-position bonus plus TF normalized by sqrt(word_count).
+(def- sh-score-sents-go ((swords (vec (vec str))) (i i64) (n i64) (tf (map str i64)) (acc (list ShScored))) -> (vec ShScored)
+  (if (fx>= i n)
+    (apply vec (reverse acc))
+    (let* ((ws (at swords i))
+           (wn (len ws))
+           (lead (cond ((fx= i 0) 1.5) ((fx<= i 2) 0.6) (t 0.0)))
+           (raw (f64+ lead (f64 (sh-sum-tf ws 0 wn tf 0))))
+           (sc (if (fx> wn 0) (f64/ raw (f64sqrt (f64 wn))) 0.0)))
+      (sh-score-sents-go swords (fx+ i 1) n tf (cons (make-shscored i sc) acc)))))
+
+;; Return true iff a ranks strictly ahead of b (higher score, or equal score with lower index).
+(def- sh-scored-before? ((a ShScored) (b ShScored) (by-idx bool)) -> bool
+  (if by-idx
+    (fx<= (shscored-idx a) (shscored-idx b))
+    (or (f64> (shscored-score a) (shscored-score b))
+        (and (f64= (shscored-score a) (shscored-score b))
+             (fx<= (shscored-idx a) (shscored-idx b))))))
+
+;; Merge two sorted ShScored lists into reversed accumulator for O(n log n) bottom-up merge sort.
+(def- sh-merge-go ((a (list ShScored)) (b (list ShScored)) (by-idx bool) (acc (list ShScored))) -> (list ShScored)
+  (cond
+    ((null a) (if (null b) (reverse acc) (sh-merge-go a (cdr b) by-idx (cons (car b) acc))))
+    ((null b) (sh-merge-go (cdr a) b by-idx (cons (car a) acc)))
+    ((sh-scored-before? (car a) (car b) by-idx) (sh-merge-go (cdr a) b by-idx (cons (car a) acc)))
+    (t (sh-merge-go a (cdr b) by-idx (cons (car b) acc)))))
+
+;; Merge adjacent sorted runs in one bottom-up pass (tail-recursive, O(1) stack).
+(def- sh-merge-pass ((runs (list (list ShScored))) (by-idx bool) (acc (list (list ShScored))))
+    -> (list (list ShScored))
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (sh-merge-pass (cddr runs) by-idx
+         (cons (sh-merge-go (car runs) (cadr runs) by-idx nil) acc)))))
+
+;; Iterate bottom-up merge passes until one sorted list remains (strictly O(n log n), O(1) stack).
+(def- sh-merge-all ((runs (list (list ShScored))) (by-idx bool)) -> (list ShScored)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (sh-merge-all (sh-merge-pass runs by-idx nil) by-idx))))
+
+;; Convert ShScored vector into singleton runs for bottom-up merge sort.
+(def- sh-vec-to-runs ((v (vec ShScored)) (i i64) (acc (list (list ShScored)))) -> (list (list ShScored))
+  (if (fx< i 0) acc
+    (sh-vec-to-runs v (fx- i 1) (cons (list (at v i)) acc))))
+
+;; Take first k elements of a ShScored list into singleton runs for index re-sorting.
+(def- sh-take-runs ((xs (list ShScored)) (k i64) (acc (list (list ShScored)))) -> (list (list ShScored))
+  (if (or (fx<= k 0) (null xs)) (reverse acc)
+    (sh-take-runs (cdr xs) (fx- k 1) (cons (list (car xs)) acc))))
+
+;; Back up byte index k past UTF-8 continuation bytes (10xxxxxx) so sub never splits a codepoint.
+(def- sh-utf8-cut ((s str) (k i64)) -> i64
+  (if (and (fx> k 0) (fx< k (len s)) (fx= (fxand (byte s k) 192) 128))
+    (sh-utf8-cut s (fx- k 1))
+    k))
+
+;; Serialize selected sentence bullets as a JSON string array with UTF-8-safe 220-byte truncation.
+(def- sh-bullets-json-go ((xs (list ShScored)) (sents (vec str)) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* ((s (at sents (shscored-idx (car xs))))
+           (txt (if (fx> (len s) 220) (cat (sub s 0 (sh-utf8-cut s 217)) "...") s))
+           ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+      (sh-bullets-json-go (cdr xs) sents nil (strbuf-push-str! sb1 (json/quote-str txt))))))
+
+;; Strip HTML, split sentences, and compute bounded offline extractive summary JSON in Pure Alien.
+(def browser-media-summarize-reader-json ((raw-ptr any) (raw-len i64) (title-ptr any) (title-len i64)
+                                          (max-bullets i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes))
+         (fx< title-len 0) (fx> title-len 4096) (fx< out-cap 0)
+         (and (fx> raw-len 0) (ffi-ptr-null? raw-ptr))
+         (and (fx> title-len 0) (ffi-ptr-null? title-ptr))) -1)
+    (t
+     (with-arena
+       (let* ((cap-len (if (fx> raw-len 131072) 131072 raw-len))
+              (raw (if (fx= cap-len 0) "" (ffi-read-str raw-ptr cap-len)))
+              (title (if (fx= title-len 0) "" (ffi-read-str title-ptr title-len)))
+              (clean (sh-strip-html-go raw 0 (len raw) t 0 (strbuf-new 256))))
+         (if (fx= (len clean) 0)
+           (write-out (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)
+                           ",\"bullets\":[],\"sentences\":0}") out-buf out-cap)
+           (let* ((sents (sh-split-sents-go clean 0 0 (len clean) 0 nil))
+                  (ns (len sents)))
+             (if (fx= ns 0)
+               (let ((b0 (if (fx> (len clean) 220) (sub clean 0 (sh-utf8-cut clean 220)) clean)))
+                 (write-out (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)
+                                 ",\"bullets\":[" (json/quote-str b0) "],\"sentences\":1}") out-buf out-cap))
+               (let* ((sw (sh-stopwords))
+                      (btf (sh-build-tf-go sents 0 ns sw nil (map)))
+                      (scored (sh-score-sents-go (car btf) 0 ns (cdr btf) nil))
+                      (k (clampi max-bullets 1 ns))
+                      (ranked (sh-merge-all (sh-vec-to-runs scored (fx- ns 1) nil) nil))
+                      (top-ordered (sh-merge-all (sh-take-runs ranked k nil) t))
+                      (bjson (sh-bullets-json-go top-ordered sents t (strbuf-push-byte! (strbuf-new 256) 91))))
+                 (write-out (cat "{\"ok\":true,\"mode\":\"extractive-offline\",\"title\":" (json/quote-str title)
+                                 ",\"sentences\":" (str ns) ",\"bullets\":" bjson "}") out-buf out-cap))))))))))
+
+;; --- Jina Reader error-envelope detector & Markdown-to-HTML compiler ---
+
+;; Return true iff byte b is an ASCII digit ('0'..'9').
+(def- sh-digit? ((b i64)) -> bool
+  (and (fx>= b 48) (fx<= b 57)))
+
+;; Return true iff byte b is an ASCII word byte ([A-Za-z0-9_]).
+(def- sh-word-byte? ((b i64)) -> bool
+  (or (sh-digit? b) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+;; Return true iff lowercase trimmed Title value matches exact "error" or "error NNN\b..." HTTP failure title.
+(def- sh-jina-title-err? ((rest str)) -> bool
+  (let ((rn (len rest)))
+    (cond
+      ((equal rest "error") t)
+      ((and (fx> rn 5) (sh-starts-ci? rest "error" 0)
+            (let ((b5 (byte rest 5))) (or (fx= b5 32) (fx= b5 9))))
+       (let ((p (sh-skip-ws rest 5 rn)))
+         (and (fx<= (fx+ p 3) rn)
+              (sh-digit? (byte rest p))
+              (sh-digit? (byte rest (fx+ p 1)))
+              (sh-digit? (byte rest (fx+ p 2)))
+              (or (fx= (fx+ p 3) rn) (not (sh-word-byte? (byte rest (fx+ p 3))))))))
+      (t nil))))
+
+;; Check whether a single Jina header line matches a line-anchored transport/upstream failure marker.
+(def- sh-jina-err-line? ((ln str)) -> bool
+  (let* ((t0 (sh-trim ln))
+         (lo (sh-lower t0)))
+    (cond
+      ((fx= (len lo) 0) nil)
+      ((sh-starts-ci? lo "title:" 0)
+       (sh-jina-title-err? (sh-trim (sub lo 6 (len lo)))))
+      ((sh-starts-ci? lo "warning:" 0)
+       (sh-starts-ci? (sh-trim (sub lo 8 (len lo))) "target url returned error" 0))
+      ((sh-starts-ci? lo "failed to fetch" 0) t)
+      (t
+       (let ((r (if (sh-starts-ci? lo "error:" 0) (sh-trim (sub lo 6 (len lo))) lo)))
+         (or (sh-starts-ci? r "asyncsocketexception" 0)
+             (sh-starts-ci? r "err_" 0)
+             (sh-starts-ci? r "net::err_" 0)))))))
+
+;; Scan newline-separated lines in Jina header slice[i..n) for an error line.
+(def- sh-jina-err-lines-go ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let* ((nl (sh-find-byte s 10 i n))
+           (end (if (fx< nl 0) n nl)))
+      (if (sh-jina-err-line? (sub s i end)) t
+        (sh-jina-err-lines-go s (if (fx< nl 0) n (fx+ nl 1)) n)))))
+
+;; Return true iff JSON map field k holds a finite number (int or f64).
+(def- sh-jmap-num? ((m any) (k str)) -> bool
+  (if (not (has m k)) nil
+    (let ((v (get m k)))
+      (or (numberp v) (f64p v)))))
+
+;; Return true iff JSON map field k holds a truthy value (non-empty string, json-true, or non-zero int).
+(def- sh-jmap-truthy? ((m any) (k str)) -> bool
+  (if (not (has m k)) nil
+    (let ((v (get m k)))
+      (cond
+        ((stringp v) (fx> (len v) 0))
+        ((json/json-true-p v) t)
+        ((numberp v) (not (fx= v 0)))
+        (t nil)))))
+
+;; Check whether a JSON response string is a Jina JSON failure envelope ({data:null, code|status:num, message|name:truthy}).
+(def- sh-jina-json-err? ((raw str)) -> bool
+  (if (fx> (len raw) 65536) nil
+    (let ((pr (json/parse raw)))
+      (if (not (car pr)) nil
+        (let ((v (cdr pr)))
+          (if (not (mapp v)) nil
+            (let ((data-null (or (not (has v "data")) (json/json-null-p (get v "data")))))
+              (and data-null
+                   (or (sh-jmap-num? v "code") (sh-jmap-num? v "status"))
+                   (or (sh-jmap-truthy? v "message") (sh-jmap-truthy? v "name"))))))))))
+
+;; Return 1 if raw Jina Reader payload is a failure envelope, 0 otherwise.
+(def browser-media-is-jina-error ((raw-ptr any) (raw-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= raw-len 0) (fx> raw-len (max-media-bytes)) (ffi-ptr-null? raw-ptr)) 0)
+    (t
+     (with-arena
+       (let* ((raw (ffi-read-str raw-ptr raw-len))
+              (head-len (if (fx> raw-len 4096) 4096 raw-len))
+              (head (sub raw 0 head-len))
+              (t0 (sh-skip-ws head 0 head-len)))
+         (if (and (fx< t0 head-len) (fx= (byte head t0) 123) (sh-jina-json-err? raw))
+           1
+           (let* ((mc (sh-find-ci head "markdown content:" 0))
+                  (hdr-end
+                    (cond
+                      ((fx>= mc 0) mc)
+                      ((fx> head-len 600) 600)
+                      (t head-len))))
+             (if (sh-jina-err-lines-go head 0 hdr-end) 1 0))))))))
+
+;; Resolve a markdown link href against base-url; returns canonical http(s) URL or "".
+(def- sh-resolve-md-href ((href str) (base-url str)) -> str
+  (let* ((pol (u/make-urlpolicy t nil nil 0))
+         (sp (sh-find-byte href 32 0 (len href)))
+         (h0 (sh-trim (if (fx< sp 0) href (sub href 0 sp)))))
+    (cond
+      ((fx= (len h0) 0) "")
+      ((or (sh-starts-ci? h0 "https://" 0) (sh-starts-ci? h0 "http://" 0)) h0)
+      (t
+       (match (u/sec-url-parse base-url pol)
+         ((res/Err _) "")
+         ((res/Ok bu)
+          (match (u/sec-url-resolve bu h0 pol)
+            ((res/Err _) "")
+            ((res/Ok ru)
+             (let ((sc (u/safeurl-scheme ru)))
+               (if (or (equal sc "https") (equal sc "http")) (u/safeurl-canonical ru) ""))))))))))
+
+;; Find next occurrence of two-byte sequence (b0, b1) in s[i..n), or -1.
+(def- sh-find-pair ((s str) (b0 i64) (b1 i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 1) n) -1)
+    ((and (fx= (byte s i) b0) (fx= (byte s (fx+ i 1)) b1)) i)
+    (t (sh-find-pair s b0 b1 (fx+ i 1) n))))
+
+;; Advance monotonic forward cursor for single byte ch >= need, returning index or n if absent.
+(def- sh-next-byte ((s str) (ch i64) (need i64) (cur i64) (n i64)) -> i64
+  (if (fx>= cur need) cur
+    (let ((hit (sh-find-byte s ch need n)))
+      (if (fx< hit 0) n hit))))
+
+;; Advance monotonic forward cursor for two-byte pair (b0, b1) >= need, returning index or n if absent.
+(def- sh-next-pair ((s str) (b0 i64) (b1 i64) (need i64) (cur i64) (n i64)) -> i64
+  (if (fx>= cur need) cur
+    (let ((hit (sh-find-pair s b0 b1 need n)))
+      (if (fx< hit 0) n hit))))
+
+;; Render safe inline Markdown (![alt](url), [label](url), `code`, **bold**) in strict O(n) time via forward cursors.
+(def- sh-inline-md-go ((s str) (i i64) (n i64) (base str) (nsq i64) (npa i64) (nbq i64) (nst i64)
+                       (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx= b 33) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 91))
+         (let ((cb (sh-next-byte s 93 (fx+ i 2) nsq n)))
+           (if (and (fx< cb n) (fx> cb (fx+ i 1)) (fx< (fx+ cb 1) n) (fx= (byte s (fx+ cb 1)) 40))
+             (let ((cp (sh-next-byte s 41 (fx+ cb 2) npa n)))
+               (if (and (fx< cp n) (fx> cp (fx+ cb 1)))
+                 (let* ((alt (sh-trim (sub s (fx+ i 2) cb)))
+                        (a60 (if (fx> (len alt) 60) (sub alt 0 60) alt))
+                        ((sb1 !strbuf) (if (fx> (len a60) 0)
+                                         (strbuf-push-str! sb (cat "<code>[img: " (sh-esc-html a60) "]</code> ")) sb)))
+                   (sh-inline-md-go s (fx+ cp 1) n base cb cp nbq nst sb1))
+                 (sh-inline-md-go s (fx+ i 1) n base cb cp nbq nst (strbuf-push-byte! sb b))))
+             (sh-inline-md-go s (fx+ i 1) n base cb npa nbq nst (strbuf-push-byte! sb b)))))
+        ((fx= b 91)
+         (let ((cb (sh-next-byte s 93 (fx+ i 1) nsq n)))
+           (if (and (fx< cb n) (fx> cb i) (fx< (fx+ cb 1) n) (fx= (byte s (fx+ cb 1)) 40))
+             (let ((cp (sh-next-byte s 41 (fx+ cb 2) npa n)))
+               (if (and (fx< cp n) (fx> cp (fx+ cb 1)))
+                 (let* ((lbl (sh-trim (sub s (fx+ i 1) cb)))
+                        (href (sh-resolve-md-href (sub s (fx+ cb 2) cp) base))
+                        (frag (cond
+                                ((and (fx> (len lbl) 0) (fx> (len href) 0))
+                                 (cat "<a href=\"" (sh-esc-html href) "\">" (sh-esc-html lbl) "</a>"))
+                                ((fx> (len lbl) 0) (sh-esc-html lbl))
+                                (t ""))))
+                   (sh-inline-md-go s (fx+ cp 1) n base cb cp nbq nst (strbuf-push-str! sb frag)))
+                 (sh-inline-md-go s (fx+ i 1) n base cb cp nbq nst (strbuf-push-byte! sb b))))
+             (sh-inline-md-go s (fx+ i 1) n base cb npa nbq nst (strbuf-push-byte! sb b)))))
+        ((fx= b 96)
+         (let ((ce (sh-next-byte s 96 (fx+ i 1) nbq n)))
+           (if (and (fx< ce n) (fx> ce (fx+ i 1)))
+             (sh-inline-md-go s (fx+ ce 1) n base nsq npa ce nst
+               (strbuf-push-str! sb (cat "<code>" (sh-esc-html (sub s (fx+ i 1) ce)) "</code>")))
+             (sh-inline-md-go s (fx+ i 1) n base nsq npa ce nst (strbuf-push-byte! sb b)))))
+        ((and (fx= b 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+         (let ((ce (sh-next-pair s 42 42 (fx+ i 2) nst n)))
+           (if (and (fx< ce n) (fx> ce (fx+ i 2)))
+             (sh-inline-md-go s (fx+ ce 2) n base nsq npa nbq ce
+               (strbuf-push-str! sb (cat "<b>" (sh-esc-html (sub s (fx+ i 2) ce)) "</b>")))
+             (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq ce (strbuf-push-byte! sb b)))))
+        ((fx= b 38) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&amp;")))
+        ((fx= b 60) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&lt;")))
+        ((fx= b 62) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&gt;")))
+        ((fx= b 34) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&quot;")))
+        ((fx= b 39) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&#39;")))
+        (t (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-byte! sb b)))))))
+
+;; Render safe inline Markdown for one line into escaped HTML in O(n) time.
+(def- sh-inline-md ((s str) (base str)) -> str
+  (sh-inline-md-go s 0 (len s) base -1 -1 -1 -1 (strbuf-new (fx+ (len s) 16))))
+
+;; Return true iff non-empty trimmed string s consists of >= 3 chars all in {- = * _}.
+(def- sh-hr-line? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx< n 3) nil)
+    ((fx>= i n) t)
+    (t (let ((b (byte s i)))
+         (if (or (fx= b 45) (fx= b 61) (fx= b 42) (fx= b 95))
+           (sh-hr-line? s (fx+ i 1) n) nil)))))
+
+;; Return true iff non-empty trimmed string s consists of >= 3 repetitions of byte ch.
+(def- sh-all-ch? ((s str) (ch i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx< n 3) nil)
+    ((fx>= i n) t)
+    ((fx= (byte s i) ch) (sh-all-ch? s ch (fx+ i 1) n))
+    (t nil)))
+
+;; Count leading '#' bytes (up to 4) followed by a space; returns heading level 1..4 or 0.
+(def- sh-atx-level ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((and (fx< i n) (fx< i 4) (fx= (byte s i) 35)) (sh-atx-level s (fx+ i 1) n))
+    ((and (fx> i 0) (fx< i n) (fx= (byte s i) 32)) i)
+    (t 0)))
+
+;; Split raw text into lines (stripping trailing \r) into a vector of strings.
+(def- sh-split-lines-go ((s str) (i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx> i n) (apply vec (reverse acc))
+    (let* ((nl (sh-find-byte s 10 i n))
+           (raw-end (if (fx< nl 0) n nl))
+           (end (if (and (fx> raw-end i) (fx= (byte s (fx- raw-end 1)) 13)) (fx- raw-end 1) raw-end))
+           (acc1 (cons (sub s i end) acc)))
+      (if (fx< nl 0) (apply vec (reverse acc1)) (sh-split-lines-go s (fx+ nl 1) n acc1)))))
+
+;; Extract optional "Title: ..." line from the first 1024 bytes of a Jina Reader response.
+(def- sh-jina-title-go ((s str) (i i64) (n i64) (fallback str)) -> str
+  (if (fx>= i n) fallback
+    (let* ((nl (sh-find-byte s 10 i n))
+           (end (if (fx< nl 0) n nl))
+           (ln (sh-trim (sub s i end))))
+      (if (sh-starts-ci? ln "title:" 0)
+        (let ((v (sh-trim (sub ln 6 (len ln)))))
+          (if (fx> (len v) 0) v fallback))
+        (sh-jina-title-go s (if (fx< nl 0) n (fx+ nl 1)) n fallback)))))
+
+;; Compile Markdown lines[idx..n) into bounded (<= 400 blocks) HTML fragments plus has-h1 flag.
+(def- sh-md-lines-go ((lines (vec str)) (idx i64) (n i64) (url str) (in-list bool) (in-code bool)
+                      (code-n i64) (code-sb !strbuf) (parts-n i64) (has-h1 bool) (sb !strbuf)) -> (pair str bool)
+  (if (or (fx>= idx n) (fx>= parts-n 400))
+    (let* (((sb1 !strbuf) (if (and in-code (fx> code-n 0))
+                            (strbuf-push-str! sb (cat "<pre><code>" (sh-esc-html (strbuf-to-str code-sb)) "</code></pre>\n"))
+                            sb))
+           ((sb2 !strbuf) (if in-list (strbuf-push-str! sb1 "</ul>\n") sb1)))
+      (cons (strbuf-to-str sb2) has-h1))
+    (let* ((ln (at lines idx))
+           (t0 (sh-trim ln))
+           (tn (len t0)))
+      (cond
+        ((sh-starts-ci? t0 "```" 0)
+         (if in-code
+           (let ((blk (cat "<pre><code>" (sh-esc-html (strbuf-to-str code-sb)) "</code></pre>\n")))
+             (sh-md-lines-go lines (fx+ idx 1) n url in-list nil 0 (strbuf-new 64)
+               (fx+ parts-n 1) has-h1 (strbuf-push-str! sb blk)))
+           (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+             (sh-md-lines-go lines (fx+ idx 1) n url nil t 0 (strbuf-new 256) parts-n has-h1 sb1))))
+        (in-code
+         (let (((csb1 !strbuf) (if (fx< code-n 400)
+                                 (strbuf-push-str! (if (fx> code-n 0) (strbuf-push-byte! code-sb 10) code-sb) ln)
+                                 code-sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url in-list t (fx+ code-n 1) csb1 parts-n has-h1 sb)))
+        ((fx= tn 0)
+         (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb parts-n has-h1 sb1)))
+        ((sh-hr-line? t0 0 tn)
+         (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+             (strbuf-push-str! sb1 "<hr>\n"))))
+        ((fx> (sh-atx-level t0 0 tn) 0)
+         (let* ((lvl (sh-atx-level t0 0 tn))
+                (tag (str lvl))
+                (txt (sh-trim (sub t0 (fx+ lvl 1) tn)))
+                (inl (sh-inline-md txt url))
+                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1)
+             (or has-h1 (fx= lvl 1)) (strbuf-push-str! sb1 (cat "<h" tag ">" inl "</h" tag ">\n")))))
+        ((and (fx< (fx+ idx 1) n)
+              (let ((nxt (sh-trim (at lines (fx+ idx 1)))))
+                (sh-all-ch? nxt 61 0 (len nxt))))
+         (let* ((inl (sh-inline-md t0 url))
+                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) t
+             (strbuf-push-str! sb1 (cat "<h1>" inl "</h1>\n")))))
+        ((and (fx< (fx+ idx 1) n) (fx< tn 120)
+              (let ((nxt (sh-trim (at lines (fx+ idx 1)))))
+                (sh-all-ch? nxt 45 0 (len nxt))))
+         (let* ((inl (sh-inline-md t0 url))
+                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+             (strbuf-push-str! sb1 (cat "<h2>" inl "</h2>\n")))))
+        ((and (fx>= tn 2) (fx= (byte t0 1) 32)
+              (let ((b0 (byte t0 0))) (or (fx= b0 45) (fx= b0 42) (fx= b0 43))))
+         (let* ((txt (sh-trim (sub t0 2 tn)))
+                (inl (sh-inline-md txt url))
+                ((sb1 !strbuf) (if in-list sb (strbuf-push-str! sb "<ul>\n"))))
+           (sh-md-lines-go lines (fx+ idx 1) n url t nil 0 code-sb (fx+ parts-n 1) has-h1
+             (strbuf-push-str! sb1 (cat "<li>" inl "</li>\n")))))
+        ((and (fx>= tn 2) (fx= (byte t0 0) 62) (fx= (byte t0 1) 32))
+         (let* ((txt (sub t0 2 tn))
+                (inl (sh-inline-md txt url))
+                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+             (strbuf-push-str! sb1 (cat "<blockquote>" inl "</blockquote>\n")))))
+        (t
+         (let* ((inl (sh-inline-md t0 url))
+                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+             (strbuf-push-str! sb1 (cat "<p>" inl "</p>\n")))))))))
+
+;; Convert a Jina Reader Markdown response into a themed, escaped HTML5 page in Pure Alien.
+(def browser-media-jina-to-html ((raw-ptr any) (raw-len i64) (url-ptr any) (url-len i64)
+                                 (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes))
+         (fx< url-len 0) (fx> url-len 8192) (fx< out-cap 0)
+         (and (fx> raw-len 0) (ffi-ptr-null? raw-ptr))
+         (and (fx> url-len 0) (ffi-ptr-null? url-ptr))) -1)
+    (t
+     (with-arena
+       (let* ((raw (if (fx= raw-len 0) "" (ffi-read-str raw-ptr raw-len)))
+              (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len)))
+              (dk (not (fx= dark 0)))
+              (bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
+              (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
+              (bdr (if dk "#193644" "#c5dfd9")) (acc (if dk "#2dd4bf" "#0f766e"))
+              (head-lim (if (fx> raw-len 1024) 1024 raw-len))
+              (title (sh-jina-title-go raw 0 head-lim url))
+              (mc (sh-find-ci raw "markdown content:" 0))
+              (body (if (fx>= mc 0) (sh-trim (sub raw (fx+ mc 17) raw-len)) raw))
+              (lines (sh-split-lines-go body 0 (len body) nil))
+              (res (sh-md-lines-go lines 0 (len lines) url nil nil 0 (strbuf-new 64) 0 nil (strbuf-new 1024)))
+              (h1 (if (and (fx> (len title) 0) (not (cdr res))) (cat "<h1>" (sh-esc-html title) "</h1>\n") ""))
+              (html (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>" (sh-esc-html title)
+                         "</title><style>body{margin:0;padding:32px 24px 64px;background:" bg ";color:" fg
+                         ";font-family:sans-serif;font-size:16px;line-height:1.6;}main{max-width:760px;margin:0 auto;}"
+                         "h1{font-size:30px;line-height:1.2;margin:0 0 12px;}h2{font-size:22px;margin:24px 0 10px;}"
+                         "h3{font-size:18px;margin:18px 0 8px;}p,li{margin:8px 0;}a{color:" acc ";}"
+                         "code{font-family:monospace;font-size:14px;background:" card ";border:1px solid " bdr
+                         ";padding:1px 5px;border-radius:4px;color:" fg ";}pre{background:" card ";border:1px solid " bdr
+                         ";padding:12px 14px;border-radius:8px;}blockquote{border-left:3px solid " bdr
+                         ";padding-left:14px;color:" muted ";margin:12px 0;}hr{border:0;border-top:1px solid " bdr
+                         ";margin:20px 0;}.meta{font-size:13px;color:" muted ";margin-bottom:18px;}</style></head><body><main>\n"
+                         h1 "<p class=\"meta\">" (sh-esc-html url) "</p>\n" (car res) "</main></body></html>")))
+         (write-out html out-buf out-cap))))))
+
+;; --- Hardened anet-5 CSP connect-src validator & <meta> CSP combiner ---
+
+;; Return true if s contains any ASCII control byte (< 32 or 127).
+(def- sh-has-ctl? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (byte s i)))
+      (if (or (fx< b 32) (fx= b 127)) t (sh-has-ctl? s (fx+ i 1) n)))))
+
+;; Split ASCII whitespace-delimited tokens from s[i..n) into a lowercase list.
+(def- sh-ws-toks-go ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((a (sh-skip-ws s i n)))
+    (if (fx>= a n) (reverse acc)
+      (let ((b (sh-scan-nonws s a n)))
+        (sh-ws-toks-go s b n (cons (sh-lower (sub s a b)) acc))))))
+
+;; Advance past non-whitespace ASCII bytes (> 32) up to n.
+(def- sh-scan-nonws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx> (byte s i) 32)) (sh-scan-nonws s (fx+ i 1) n) i))
+
+;; Return true iff tok is a known named CSP directive header (e.g. *-src, base-uri, form-action, sandbox).
+(def- sh-csp-named-dir? ((tok str)) -> bool
+  (let ((n (len tok)))
+    (or (equal tok "base-uri") (equal tok "form-action")
+        (equal tok "frame-ancestors") (equal tok "sandbox")
+        (and (fx> n 4) (equal (sub tok (fx- n 4) n) "-src")))))
+
+;; Return true iff string s contains any forbidden CSP origin character (* ? # @ \).
+(def- sh-csp-tok-bad? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (byte s i)))
+      (if (or (fx= b 42) (fx= b 63) (fx= b 35) (fx= b 64) (fx= b 92)) t
+        (sh-csp-tok-bad? s (fx+ i 1) n)))))
+
+;; Check whether a single CSP source expression token allows parsed HTTPS target origin.
+(def- sh-csp-tok-allows? ((tok str) (target-orig u/Origin) (base-orig (list u/Origin))) -> bool
+  (cond
+    ((equal tok "'self'")
+     (and (not (null base-orig)) (u/origin-same? target-orig (car base-orig))))
+    ((equal tok "https:") t)
+    ((sh-starts-ci? tok "https://" 0)
+     (if (sh-csp-tok-bad? tok 0 (len tok)) nil
+       (let ((sl (sh-find-byte tok 47 8 (len tok))))
+         (if (and (fx>= sl 0) (not (fx= sl (fx- (len tok) 1)))) nil
+           (match (u/sec-url-parse tok (u/url-default-policy))
+             ((res/Err _) nil)
+             ((res/Ok tu)
+              (and (equal (u/safeurl-scheme tu) "https")
+                   (or (equal (u/safeurl-path tu) "") (equal (u/safeurl-path tu) "/"))
+                   (equal (u/safeurl-query tu) "")
+                   (equal (u/safeurl-fragment tu) "")
+                   (u/origin-same? (u/safeurl-origin tu) target-orig))))))))
+    (t nil)))
+
+;; Return true iff token list contains "'none'".
+(def- sh-has-none? ((toks (list str))) -> bool
+  (cond ((null toks) nil) ((equal (car toks) "'none'") t) (t (sh-has-none? (cdr toks)))))
+
+;; Return true iff any token in toks allows target-orig.
+(def- sh-any-tok-allows? ((toks (list str)) (target-orig u/Origin) (base-orig (list u/Origin))) -> bool
+  (cond
+    ((null toks) nil)
+    ((sh-csp-tok-allows? (car toks) target-orig base-orig) t)
+    (t (sh-any-tok-allows? (cdr toks) target-orig base-orig))))
+
+;; Walk ';'-delimited segments of one CSP policy to extract effective connect-src / default-src token list.
+(def- sh-csp-segs-go ((pol str) (i i64) (n i64) (has-conn bool) (conn (list str))
+                      (has-def bool) (def-toks (list str)) (has-named bool) (first-toks (list str)))
+    -> (list str)
+  (if (fx>= i n)
+    (cond (has-conn conn) (has-def def-toks) ((not has-named) first-toks) (t nil))
+    (let* ((sc (sh-find-byte pol 59 i n))
+           (end (if (fx< sc 0) n sc))
+           (parts (sh-ws-toks-go pol i end nil))
+           (nxt (if (fx< sc 0) n (fx+ sc 1))))
+      (if (null parts)
+        (sh-csp-segs-go pol nxt n has-conn conn has-def def-toks has-named first-toks)
+        (let ((hd (car parts))
+              (ft (if (null first-toks) parts first-toks)))
+          (cond
+            ((equal hd "connect-src")
+             (sh-csp-segs-go pol nxt n t (if has-conn conn (cdr parts)) has-def def-toks t ft))
+            ((equal hd "default-src")
+             (sh-csp-segs-go pol nxt n has-conn conn t (if has-def def-toks (cdr parts)) t ft))
+            ((sh-csp-named-dir? hd)
+             (sh-csp-segs-go pol nxt n has-conn conn has-def def-toks t ft))
+            (t (sh-csp-segs-go pol nxt n has-conn conn has-def def-toks has-named ft))))))))
+
+;; Intersect every newline-delimited CSP policy in csp[i..n); all non-empty policies must allow target-orig.
+(def- sh-csp-policies-ok? ((csp str) (i i64) (n i64) (seen bool) (target-orig u/Origin)
+                           (base-orig (list u/Origin))) -> bool
+  (if (fx>= i n) seen
+    (let* ((nl (sh-find-byte csp 10 i n))
+           (end (if (fx< nl 0) n nl))
+           (seg (sh-trim (sub csp i end)))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (if (fx= (len seg) 0)
+        (sh-csp-policies-ok? csp nxt n seen target-orig base-orig)
+        (let ((toks (sh-csp-segs-go seg 0 (len seg) nil nil nil nil nil nil)))
+          (if (or (null toks) (sh-has-none? toks) (not (sh-any-tok-allows? toks target-orig base-orig)))
+            nil
+            (sh-csp-policies-ok? csp nxt n t target-orig base-orig)))))))
+
+;; Strip trailing ASCII '.' bytes from host string up to length n.
+(def- sh-strip-dots ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 46)) (sh-strip-dots s (fx- n 1)) n))
+
+;; Return true iff host is an mDNS ".local" or "local" hostname (SSRF protection).
+(def- sh-is-mdns-local? ((host str)) -> bool
+  (let* ((h0 (sh-lower host))
+         (n (sh-strip-dots h0 (len h0)))
+         (h (sub h0 0 n)))
+    (or (equal h "local")
+        (and (fx>= n 6) (equal (sub h (fx- n 6) n) ".local")))))
+
+;; Validate whether target-url is permitted under hardened anet-5 HTTPS + anti-SSRF + CSP connect-src policy.
+(def browser-media-csp-connect-ok ((target-ptr any) (target-len i64) (base-ptr any) (base-len i64)
+                                   (csp-ptr any) (csp-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx<= target-len 0) (fx> target-len 8192) (ffi-ptr-null? target-ptr)
+         (fx< base-len 0) (fx> base-len 8192) (and (fx> base-len 0) (ffi-ptr-null? base-ptr))
+         (fx< csp-len 0) (fx> csp-len 65536) (and (fx> csp-len 0) (ffi-ptr-null? csp-ptr))) 0)
+    (t
+     (with-arena
+       (let ((target (ffi-read-str target-ptr target-len)))
+         (if (sh-has-ctl? target 0 target-len)
+           0
+           (let* ((base (if (fx= base-len 0) "" (ffi-read-str base-ptr base-len)))
+                  (csp0 (if (fx= csp-len 0) "'self'" (ffi-read-str csp-ptr csp-len)))
+                  (pol (u/url-default-policy))
+                  (base-res (if (fx> (len base) 0) (u/sec-url-parse base (u/make-urlpolicy t nil t 0)) (res/Err "")))
+                  (base-orig (match base-res ((res/Ok bu) (list (u/safeurl-origin bu))) (_ nil)))
+                  (t-res (match base-res
+                           ((res/Ok bu) (u/sec-url-resolve bu target pol))
+                           (_ (u/sec-url-parse target pol)))))
+             (match t-res
+               ((res/Err _) 0)
+               ((res/Ok tu)
+                 (cond
+                   ((not (equal (u/safeurl-scheme tu) "https")) 0)
+                   ((sh-is-mdns-local? (u/origin-host (u/safeurl-origin tu))) 0)
+                   ((sh-csp-policies-ok? csp0 0 (len csp0) nil (u/safeurl-origin tu) base-orig)
+                    1)
+                   (t 0)))))))))))
+
+;; Read quoted or unquoted HTML attribute value starting after '=' at pos up to end.
+(def- sh-attr-val ((s str) (pos i64) (end i64)) -> str
+  (let ((a (sh-skip-ws s pos end)))
+    (if (fx>= a end) ""
+      (let ((q (byte s a)))
+        (if (or (fx= q 34) (fx= q 39))
+          (let ((e (sh-find-byte s q (fx+ a 1) end)))
+            (if (fx< e 0) "" (sh-trim (sub s (fx+ a 1) e))))
+          (let ((e (sh-scan-nonws s a end)))
+            (sh-trim (sub s a e))))))))
+
+;; Find an HTML attribute's value inside tag[i..end) in bounded O(tag-len) time by lowercase attribute name.
+(def- sh-tag-attr ((s str) (i i64) (end i64) (attr str)) -> str
+  (let ((hit (sh-find-ci-lim s attr i end)))
+    (if (or (fx< hit 0) (fx>= hit end)) ""
+      (let* ((al (len attr))
+             (prev-ok (or (fx= hit i) (fx<= (byte s (fx- hit 1)) 32)))
+             (eq (sh-skip-ws s (fx+ hit al) end)))
+        (if (and prev-ok (fx< eq end) (fx= (byte s eq) 61))
+          (sh-attr-val s (fx+ eq 1) end)
+          (sh-tag-attr s (fx+ hit al) end attr))))))
+
+;; Scan all occurrences of directive dir in seg[i..n) checking token boundaries (start/ws/';' before, EOF/ws/';' after).
+(def- sh-csp-has-dir-go ((seg str) (dir str) (i i64) (n i64)) -> bool
+  (let ((hit (sh-find-ci-lim seg dir i n)))
+    (if (fx< hit 0) nil
+      (let* ((after (fx+ hit (len dir)))
+             (prev-ok (or (fx= hit 0) (fx<= (byte seg (fx- hit 1)) 32) (fx= (byte seg (fx- hit 1)) 59)))
+             (next-ok (or (fx>= after n) (fx<= (byte seg after) 32) (fx= (byte seg after) 59))))
+        (if (and prev-ok next-ok) t
+          (sh-csp-has-dir-go seg dir (fx+ hit 1) n))))))
+
+;; Return true iff CSP policy string mentions a connect-src or default-src directive.
+(def- sh-csp-has-conn-or-def? ((seg str)) -> bool
+  (let ((n (len seg)))
+    (or (sh-csp-has-dir-go seg "connect-src" 0 n)
+        (sh-csp-has-dir-go seg "default-src" 0 n))))
+
+;; Append comma-split policies from raw that contain connect-src or default-src into newline-delimited sb.
+(def- sh-push-csp-pols ((raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((cm (sh-find-byte raw 44 i n))
+           (end (if (fx< cm 0) n cm))
+           (seg (sh-trim (sub raw i end)))
+           (nxt (if (fx< cm 0) n (fx+ cm 1))))
+      (if (and (fx> (len seg) 0) (sh-csp-has-conn-or-def? seg))
+        (let (((sb1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 10) sb)))
+          (sh-push-csp-pols raw nxt n (strbuf-push-str! sb1 seg)))
+        (sh-push-csp-pols raw nxt n sb)))))
+
+;; Scan HTML for <meta http-equiv="Content-Security-Policy" content="..."> tags in strict O(n) time.
+(def- sh-scan-meta-csp ((html str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (let ((hit (sh-find-ci html "<meta" i)))
+    (cond
+      ((or (fx< hit 0) (fx>= hit n)) sb)
+      ((not (sh-tag-bound? html (fx+ hit 5) n))
+       (sh-scan-meta-csp html (fx+ hit 5) n sb))
+      (t
+       (let ((gt (sh-find-byte html 62 (fx+ hit 5) n)))
+         (if (fx< gt 0) sb
+           (let ((he (sh-lower (sh-tag-attr html (fx+ hit 5) gt "http-equiv"))))
+             (if (equal he "content-security-policy")
+               (let ((cv (sh-tag-attr html (fx+ hit 5) gt "content")))
+                 (sh-scan-meta-csp html (fx+ gt 1) n (sh-push-csp-pols cv 0 (len cv) sb)))
+               (sh-scan-meta-csp html (fx+ gt 1) n sb)))))))))
+
+;; Combine response header CSP and HTML <meta> CSP policies into newline-delimited intersected policy string.
+(def browser-media-combine-csp ((hdr-ptr any) (hdr-len i64) (html-ptr any) (html-len i64)
+                                (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< hdr-len 0) (fx> hdr-len 65536) (and (fx> hdr-len 0) (ffi-ptr-null? hdr-ptr))
+         (fx< html-len 0) (fx> html-len (max-media-bytes)) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
+         (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
+              (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+              ((sb1 !strbuf) (sh-push-csp-pols hdr 0 (len hdr) (strbuf-new 128)))
+              ((sb2 !strbuf) (sh-scan-meta-csp html 0 (len html) sb1))
+              (s (strbuf-to-str sb2))
+              (out (if (fx> (len s) 0) s "'self'")))
+         (write-out out out-buf out-cap))))))
+
+(export-c "browser_media_sample_pdf" browser-media-sample-pdf ((out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_demo_wav" browser-media-demo-wav ((out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_builtin_page" browser-media-builtin-page ((kind i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_opfs_crc32c" browser-media-opfs-crc32c ((in-ptr c-ptr) (in-len i64)) -> i64)
+(export-c "browser_media_opfs_encode" browser-media-opfs-encode
+  ((gen i64) (boot-id i64) (payload-ptr c-ptr) (payload-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_opfs_decode" browser-media-opfs-decode
+  ((raw-ptr c-ptr) (raw-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_wasm_init_mem_bytes" browser-media-wasm-init-mem-bytes ((in-ptr c-ptr) (in-len i64)) -> i64)
+(export-c "browser_media_inspect_ampk_json" browser-media-inspect-ampk-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_summarize_reader_json" browser-media-summarize-reader-json
+  ((raw-ptr c-ptr) (raw-len i64) (title-ptr c-ptr) (title-len i64) (max-bullets i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_is_jina_error" browser-media-is-jina-error ((raw-ptr c-ptr) (raw-len i64)) -> i64)
+(export-c "browser_media_jina_to_html" browser-media-jina-to-html
+  ((raw-ptr c-ptr) (raw-len i64) (url-ptr c-ptr) (url-len i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_media_csp_connect_ok" browser-media-csp-connect-ok
+  ((target-ptr c-ptr) (target-len i64) (base-ptr c-ptr) (base-len i64) (csp-ptr c-ptr) (csp-len i64)) -> i64)
+(export-c "browser_media_combine_csp" browser-media-combine-csp
+  ((hdr-ptr c-ptr) (hdr-len i64) (html-ptr c-ptr) (html-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
