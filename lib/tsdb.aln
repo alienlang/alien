@@ -492,7 +492,15 @@
   (def- copy-vals ((v f64-vec) (a i64) (o i64) (k i64) (m i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= k m) out (copy-vals v a o (fx+ k 1) m (f64-vec-set out (fx+ o k) (f64-vec-ref v (fx+ a k))))))
 
-  ;; One Samples from parts in order: single whole part zero-copy, single sliced part via iv-slice/fv-slice (capped at 64 MiB).
+  ;; Copies kept timestamps of parts into one byte builder via bulk AVX2 bytes-from-tvec (caps at 64 MiB).
+  (def- concat-ts-bytes ((ps (list Part)) (sb !strbuf)) -> str
+    (if (null ps) (strbuf-to-str sb)
+      (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
+        (concat-ts-bytes (cdr ps)
+          (if (fx> m 0) (strbuf-push-str! sb (bytes-from-tvec (g/samples-ts (part-sm pt)) a m)) sb)))))
+
+  ;; One Samples from parts in order: single whole part zero-copy, single sliced part via iv-slice/fv-slice,
+  ;; multi-part timestamps via bulk AVX2 bytes-from-tvec + bytes-to-i64-vec up to 64 MiB (handles fixnum & BigInt).
   (def- concat-parts ((ps (list Part))) -> g/Samples
     (cond
       ((null ps) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
@@ -503,8 +511,12 @@
            ((and (fx= a 0) (fx= b (q/samples-len sm))) sm)
            (t (g/make-samples (q/iv-slice (g/samples-ts sm) a b) (q/fv-slice (g/samples-vals sm) a b))))))
       (t (let ((n (parts-len ps 0)))
-           (g/make-samples (if (parts-fix-p ps) (concat-ts ps 0 (i64-vec-make n 0)) (i64-vec-from-list (parts-ts-list ps nil)))
-                           (concat-vals ps 0 (f64-vec-make n 0.0)))))))
+           (g/make-samples
+             (cond
+               ((fx<= n 8388608) (bytes-to-i64-vec (concat-ts-bytes ps (strbuf-new (fxshl n 3))) 0 n))
+               ((parts-fix-p ps) (concat-ts ps 0 (i64-vec-make n 0)))
+               (t (i64-vec-from-list (parts-ts-list ps nil))))
+             (concat-vals ps 0 (f64-vec-make n 0.0)))))))
 
   ;; The samples of series s within [lo, hi]: overlapping chunks decoded, the rest pruned, then the head.
   (def- series-range ((s Series) (lo int) (hi int) (lim g/TsdbLimits)) -> (r/Result SeriesData str)

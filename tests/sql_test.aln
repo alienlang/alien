@@ -1661,6 +1661,45 @@
       (ck "sql_num real-text-e20 formats +Inf as Inf" "Inf" (sn/real-text-e20 (f64/ 1.0 0.0)))
       (ck "sql_num real-text-e20 formats -Inf as -Inf" "-Inf" (sn/real-text-e20 (f64/ -1.0 0.0))))))
 
+;; Repeats single ASCII byte b k times into a string.
+(def- rep-byte ((b i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-byte b (fx- k 1) (strbuf-push-byte! sb b))))
+
+;; Verifies 0..33B SWAR identifier boundaries in sql_lex (lowercase, uppercase at lane k, $, _, non-ASCII >= 128,
+;; and uppercase keyword right after separator in the same 8-byte word).
+(def- sql-swar-loop ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((p (rep-byte 97 k (strbuf-new (fx+ k 1))))
+           (db0 (sql/sql-open))
+           (id-lo (cat "x" p))
+           (id-up (cat "x" p "Z"))
+           (id-dl (cat "x" p "$_9"))
+           (id-u8 (cat "x" p (bytes-byte 195) (bytes-byte 169)))
+           ;; Lowercase identifier followed immediately by space + UPPERCASE keyword in the same 8B word!
+           (q-iso (cat "SELECT 1 AS " id-lo " FROM (SELECT 1)"))
+           (q-up (cat "SELECT " id-up " FROM (SELECT 2 AS " (cat "x" p "z") ")"))
+           (q-dl (cat "SELECT 3 AS " id-dl))
+           (q-u8 (cat "SELECT 4 AS " id-u8))
+           (ok-iso (match (sql/sql-query db0 q-iso)
+                     ((r/Ok sr) (equal (car (sql/sqlresult-columns sr)) id-lo))
+                     (_ nil)))
+           (ok-up (match (sql/sql-query db0 q-up)
+                    ((r/Ok sr) (and (equal (car (sql/sqlresult-columns sr)) (cat "x" p "z"))
+                                    (equal (sql/sql-value-text (at (car (sql/sqlresult-rows sr)) 0)) "2")))
+                    (_ nil)))
+           (ok-dl (match (sql/sql-query db0 q-dl)
+                    ((r/Ok sr) (equal (car (sql/sqlresult-columns sr)) id-dl))
+                    (_ nil)))
+           (ok-u8 (match (sql/sql-query db0 q-u8)
+                    ((r/Ok sr) (equal (car (sql/sqlresult-columns sr)) id-u8))
+                    (_ nil))))
+      (if (and ok-iso ok-up ok-dl ok-u8) (sql-swar-loop (fx+ k 1)) nil))))
+
+;; SWAR 0..33B boundary & lane-isolation tests for sql_lex.
+(def- t-swar-bounds ((tl Tally)) -> Tally
+  (->> tl
+    (ckb "sql_lex 0..33B SWAR ident/case/$/UTF-8 boundary & lane isolation" (sql-swar-loop 0))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1707,7 +1746,8 @@
               (t-compound-rows)
               (t-review-r16)
               (t-security-dos)
-              (t-wasm-stack))))
+              (t-wasm-stack)
+              (t-swar-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

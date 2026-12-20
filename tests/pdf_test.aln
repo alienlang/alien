@@ -611,10 +611,37 @@
                       (_ nil)))
                    (_ nil)))))))
 
+;; Loops k = 0..33 verifying pdf_obj 8B SWAR boundaries: skip-ws (all 6 PDF ws bytes + binary comments),
+;; scan-regular (ASCII + control 0x01 + high 0xff + delimiters), parse-literal-at/lit-slow, and plain-end/literal-len.
+(def- pdf-swar-loop ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((p (rep "a" k))
+           (ws-in (cat (rep (bytes-byte 0) k) "\t\n" (bytes-byte 12) "\r %" p (bytes-byte 255) "\r" (rep " " k) "42"))
+           (ok-ws (equal (ps ws-in) "42"))
+           (nm-raw (cat "N" p (bytes-byte 1) (bytes-byte 255) "z"))
+           (ok-reg (bind ((o po/Obj) (q i64)) (po/parse-name-at (cat nm-raw "/rest") 0 (fx+ (len nm-raw) 5))
+                     (and (equal (po/obj-name o) nm-raw) (fx= q (len nm-raw)))))
+           (lit-in (cat p "\\n" p "(ok)" p "\r\n" p ")"))
+           (lit-want (cat p "\n" p "(ok)" p "\n" p))
+           (ok-lit (bind ((o po/Obj) (q i64)) (po/parse-literal-at lit-in 0 (len lit-in))
+                     (and (equal (po/obj-str o "") lit-want) (fx= q (len lit-in)))))
+           (esc-hi (cat p (bytes-byte 255) p (bytes-byte 128) p))
+           (ok-hi (and (equal (po/escape-literal esc-hi) (cat "(" esc-hi ")"))
+                       (fx= (po/literal-len esc-hi) (fx+ (len esc-hi) 2))))
+           (esc-sp (cat p "(" p "\\" p (bytes-byte 7) p))
+           (esc-got (po/escape-literal esc-sp))
+           (ok-sp (and (fx= (po/literal-len esc-sp) (len esc-got))
+                       (equal (po/obj-str (po esc-got) "") esc-sp))))
+      (if (and ok-ws ok-reg ok-lit ok-hi ok-sp) (pdf-swar-loop (fx+ k 1)) nil))))
+
+;; 0..33B SWAR boundary & binary-byte checks for pdf_obj.
+(def- swar-boundary-checks () -> (list (? str))
+  (list (chk "pdf_obj 0..33B SWAR ws/comment/regular/literal/plain-end bounds" (pdf-swar-loop 0))))
+
 ;; Entry point: every check must pass.
 (def main () -> str
   (let* ((all (append (lexer-checks) (filter-checks) (enc-checks) (writer-checks) (misc-checks) (roundtrip-checks) (text-checks) (review1-checks)
-                      (review1-text) (text-regress-checks)))
+                      (review1-text) (text-regress-checks) (swar-boundary-checks)))
          (bad (failures all nil)))
     (if (null bad) (cat "ALL_TESTS_PASSED checks=" (str (length all))) (cat "FAIL: " (string-join bad ", ")))))
 
