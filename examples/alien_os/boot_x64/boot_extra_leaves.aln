@@ -1,0 +1,848 @@
+;;; examples/alien_os/boot_x64/boot_extra_leaves.aln -- Freestanding Typed Alien-S Ring-0
+;;; AlienFS v1 codec/table, user ELF64 plan/fault-mutator, capability lineage, KV reply
+;;; validator, and guest parser leaves for boot_x64.
+
+;; Freestanding Typed Alien-S AlienFS v1 CRC-32, superblock, and record validation leaves.
+(def xa-boot-afs-core-src ()
+  '(;; Populate 256-entry reflected IEEE 802.3 CRC-32 lookup table (1024 B) for 1-lookup/byte CRC.
+    (def afs_aln_crc32_init_tab ((tab (slice u8 mut))) -> i64
+      (if (< (len tab) 1024) (return -1))
+      (let* ((i i64 0))
+        (while (< i 256)
+          (let* ((c i64 i)
+                 (b i64 0))
+            (while (< b 8)
+              (if (!= (bit-and c 1) 0)
+                (set! c (bit-xor (shr c 1) 3988292384))
+                (set! c (shr c 1)))
+              (set! b (+ b 1)))
+            (put-u32! tab (shl i 2) c))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Compute reflected IEEE 802.3 / ISO-HDLC CRC-32 (0xedb88320) over buf[0..n) via 256-entry table.
+    (def afs_aln_crc32 ((buf (slice u8)) (tab (slice u8)) (n i64)) -> i64
+      (if (or (< n 0) (> n (len buf)) (< (len tab) 1024)) (return 0))
+      (let* ((crc i64 4294967295)
+             (i i64 0))
+        (while (< i n)
+          (let* ((idx i64 (bit-and (bit-xor crc (at buf i)) 255)))
+            (set! crc (bit-xor (shr crc 8) (load-u32 tab (shl idx 2)))))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor crc 4294967295) 4294967295))))
+
+    ;; Return 1 iff buf[off..off+n) are all zero bytes.
+    (def afs_aln_zero_bytes ((buf (slice u8)) (off i64) (n i64)) -> i64
+      (if (or (< off 0) (< n 0) (> (+ off n) (len buf))) (return 0))
+      (let* ((i i64 off)
+             (end i64 (+ off n)))
+        (while (<= (+ i 8) end)
+          (if (!= (load-u64 buf i) 0) (return 0))
+          (set! i (+ i 8)))
+        (while (< i end)
+          (if (!= (at buf i) 0) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Return 1 iff buf[0..512) holds valid AlienFS v1 superblock fields and zero padding.
+    (def afs_aln_valid_super ((buf (slice u8))) -> i64
+      (if (< (len buf) 512) (return 0))
+      (if (or (!= (at buf 0) 65) (!= (at buf 1) 76) (!= (at buf 2) 73) (!= (at buf 3) 69)
+              (!= (at buf 4) 78) (!= (at buf 5) 70) (!= (at buf 6) 83) (!= (at buf 7) 0)
+              (!= (load-u32 buf 8) 1) (!= (load-u32 buf 12) 128) (!= (load-u32 buf 16) 128))
+        (return 0))
+      (return (call-leaf afs_aln_zero_bytes buf 20 488)))
+
+    ;; Populate a fresh 512-byte AlienFS v1 superblock sector in buf[0..512) with CRC-32.
+    (def afs_aln_fill_super ((buf (slice u8 mut)) (tab (slice u8))) -> i64
+      (if (or (< (len buf) 512) (< (len tab) 1024)) (return -1))
+      (let* ((i i64 0))
+        (while (< i 512) (put! buf i 0) (set! i (+ i 1)))
+        (put! buf 0 65) (put! buf 1 76) (put! buf 2 73) (put! buf 3 69)
+        (put! buf 4 78) (put! buf 5 70) (put! buf 6 83) (put! buf 7 0)
+        (put-u32! buf 8 1) (put-u32! buf 12 128) (put-u32! buf 16 128)
+        (put-u32! buf 508 (call-leaf afs_aln_crc32 buf tab 508))
+        (return 0)))
+
+    ;; Return 1 iff buf[0..512) is a bytewise zero-or-expected prefix of a first-format superblock.
+    ;; A bad checksum alone must not authorize overwriting unfamiliar media.
+    (def afs_aln_first_format_ok ((buf (slice u8)) (exp (slice u8 mut)) (tab (slice u8))) -> i64
+      (if (or (< (len buf) 512) (< (len exp) 512) (< (len tab) 1024)) (return 0))
+      (let* ((rc i64 (call-leaf afs_aln_fill_super exp tab))
+             (i i64 0))
+        (if (!= rc 0) (return 0))
+        (while (< i 512)
+          (let* ((b i64 (at buf i)))
+            (if (and (!= b 0) (!= b (at exp i))) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Return 1 iff key[off..off+klen) is a valid 1..32B AlienFS key (portable chars, not "." or "..").
+    (def afs_aln_valid_key ((buf (slice u8)) (off i64) (klen i64)) -> i64
+      (if (or (< off 0) (<= klen 0) (> klen 32) (> (+ off klen) (len buf))) (return 0))
+      (if (and (= (at buf off) 46)
+               (or (= klen 1) (and (= klen 2) (= (at buf (+ off 1)) 46))))
+        (return 0))
+      (let* ((i i64 0))
+        (while (< i klen)
+          (let* ((ch i64 (at buf (+ off i)))
+                 (ok i64 (if (or (and (>= ch 65) (<= ch 90)) (and (>= ch 97) (<= ch 122))
+                                 (and (>= ch 48) (<= ch 57)) (= ch 46) (= ch 95) (= ch 45))
+                           1 0)))
+            (if (= ok 0) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Return 1 iff buf[0..512) is a structurally valid AlienFS v1 log record for `sector`.
+    ;; Bound both on-disk key and value lengths before reading payload bytes.
+    (def afs_aln_valid_record ((buf (slice u8)) (sector i64)) -> i64
+      (if (< (len buf) 512) (return 0))
+      (let* ((klen i64 (at buf 9))
+             (vlen i64 (bit-or (at buf 10) (shl (at buf 11) 8)))
+             (op i64 (at buf 8))
+             (used i64 (+ (+ 12 klen) vlen)))
+        (if (or (> klen 32) (> vlen 256) (> used 508)) (return 0))
+        (if (or (!= (at buf 0) 65) (!= (at buf 1) 70) (!= (at buf 2) 82) (!= (at buf 3) 49)
+                (!= (load-u32 buf 4) (- sector 128)))
+          (return 0))
+        (if (= (call-leaf afs_aln_valid_key buf 12 klen) 0) (return 0))
+        (if (and (!= op 1) (not (and (= op 2) (= vlen 0)))) (return 0))
+        (return (call-leaf afs_aln_zero_bytes buf used (- 508 used)))))))
+
+;; Freestanding Typed Alien-S AlienFS v1 record encoder, entry table, and listing leaves.
+(def xa-boot-afs-tbl-src ()
+  '(;; Encode an AlienFS v1 log record into buf[0..512) using pre-seeded seq=buf[4..8), op=buf[8].
+    (def afs_aln_encode_record ((buf (slice u8 mut)) (key (slice u8)) (val (slice u8))) -> i64
+      (let* ((klen i64 (len key))
+             (vlen i64 (len val)))
+        (if (or (< (len buf) 512) (> klen 32) (> vlen 256)) (return -1))
+        (let* ((seq i64 (load-u32 buf 4))
+               (op i64 (at buf 8))
+               (i i64 0))
+          (while (< i 512) (put! buf i 0) (set! i (+ i 1)))
+          (put! buf 0 65) (put! buf 1 70) (put! buf 2 82) (put! buf 3 49)
+          (put-u32! buf 4 seq) (put! buf 8 op) (put! buf 9 klen)
+          (put! buf 10 (bit-and vlen 255)) (put! buf 11 (bit-and (shr vlen 8) 255))
+          (set! i 0)
+          (while (< i klen) (put! buf (+ 12 i) (at key i)) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i vlen) (put! buf (+ (+ 12 klen) i) (at val i)) (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Compute 8-bit FNV-1a key tag over buf[off..off+klen).
+    (def afs_aln_key_tag ((buf (slice u8)) (off i64) (klen i64)) -> i64
+      (if (or (< off 0) (< klen 0) (> (+ off klen) (len buf))) (return 0))
+      (let* ((h i64 2166136261)
+             (i i64 0))
+        (while (< i klen)
+          (set! h (bit-and (* (bit-xor h (at buf (+ off i))) 16777619) 4294967295))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor h (shr h 8)) 255))))
+
+    ;; Look up the live key before considering a free slot (ins=1) in entries[127] (stride 292 B).
+    ;; hi_ins = high_slot | (insert << 16). Returns slot index 0..126 or -1.
+    (def afs_aln_find_entry ((entries (slice u8)) (key (slice u8)) (hi_ins i64)) -> i64
+      (let* ((klen i64 (len key))
+             (hi i64 (bit-and hi_ins 65535))
+             (ins i64 (bit-and (shr hi_ins 16) 1)))
+        (if (or (< (len entries) 37084) (> hi 127) (<= klen 0) (> klen 32)) (return -1))
+        (let* ((tag i64 (call-leaf afs_aln_key_tag key 0 klen))
+               (free_idx i64 -1)
+               (i i64 0))
+          (while (< i hi)
+            (let* ((base i64 (* i 292))
+                   (eklen i64 (at entries (+ base 290))))
+              (if (= eklen 0)
+                (if (< free_idx 0) (set! free_idx i))
+                (if (and (= eklen klen) (= (at entries (+ base 291)) tag))
+                  (let* ((j i64 0)
+                         (same i64 1))
+                    (while (< j klen)
+                      (if (!= (at entries (+ base j)) (at key j))
+                        (progn (set! same 0) (break)))
+                      (set! j (+ j 1)))
+                    (if (= same 1) (return i))))))
+            (set! i (+ i 1)))
+          (if (= ins 0) (return -1))
+          (if (>= free_idx 0) (return free_idx))
+          (if (< hi 127) (return hi) (return -1)))))
+
+    ;; Apply a validated PUT/DEL record in buf[0..512) to entries[idx] (stride 292 B).
+    (def afs_aln_apply_record ((entries (slice u8 mut)) (buf (slice u8)) (idx i64)) -> i64
+      (if (or (< (len entries) 37084) (< (len buf) 512) (< idx 0) (>= idx 127)) (return -1))
+      (let* ((base i64 (* idx 292))
+             (op i64 (at buf 8))
+             (i i64 0))
+        (if (= op 2)
+          (progn
+            (while (< i 292) (put! entries (+ base i) 0) (set! i (+ i 1)))
+            (return 0)))
+        (let* ((klen i64 (at buf 9))
+               (vlen i64 (bit-or (at buf 10) (shl (at buf 11) 8))))
+          (if (or (> klen 32) (> vlen 256)) (return -1))
+          (put! entries (+ base 290) klen)
+          (put! entries (+ base 291) (call-leaf afs_aln_key_tag buf 12 klen))
+          (put! entries (+ base 288) (bit-and vlen 255))
+          (put! entries (+ base 289) (bit-and (shr vlen 8) 255))
+          (set! i 0)
+          (while (< i klen) (put! entries (+ base i) (at buf (+ 12 i))) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i vlen) (put! entries (+ (+ base 32) i) (at buf (+ (+ 12 klen) i))) (set! i (+ i 1)))
+          (return 1))))
+
+    ;; List live keys into out[0..cap) starting at cur_hi = cursor | (high_slot << 16).
+    ;; mode 0 = all-or-ENOSPC (-28); mode 1 = paginated, returning (pos | (next << 32)) or -28.
+    (def afs_aln_list_from ((entries (slice u8)) (out (slice u8 mut)) (cur_hi i64) (mode i64)) -> i64
+      (let* ((cur i64 (bit-and cur_hi 65535))
+             (hi i64 (bit-and (shr cur_hi 16) 65535))
+             (cap i64 (len out)))
+        (if (or (< (len entries) 37084) (< cap 0) (> hi 127) (> cur 127)) (return -22))
+        (let* ((pos i64 0)
+               (next i64 0)
+               (i i64 cur))
+          (if (= mode 0)
+            (let* ((need i64 0)
+                   (k i64 0))
+              (while (< k hi)
+                (let* ((ek i64 (at entries (+ (* k 292) 290))))
+                  (if (> ek 0) (set! need (+ need (+ ek 1)))))
+                (set! k (+ k 1)))
+              (if (> need cap) (return -28))))
+          (while (< i hi)
+            (let* ((base i64 (* i 292))
+                   (ek i64 (at entries (+ base 290))))
+              (if (> ek 0)
+                (if (> (+ ek 1) (- cap pos))
+                  (if (= pos 0) (return -28) (progn (set! next i) (break)))
+                  (let* ((j i64 0))
+                    (while (< j ek) (put! out (+ pos j) (at entries (+ base j))) (set! j (+ j 1)))
+                    (put! out (+ pos ek) 10)
+                    (set! pos (+ pos (+ ek 1)))))))
+            (set! i (+ i 1)))
+          (return (bit-or pos (shl next 32))))))))
+
+;; Freestanding Typed Alien-S user ELF64 plan validator and fault-mutator leaves.
+(def xa-boot-ud-elf-src ()
+  '(;; Validate a user ELF64 image and copy ehdr (64B) + phdr[phnum] into out[0..960).
+    ;; Returns 0 on valid plan, -2 on W+X violation, -1 on any other invalid field.
+    (def ud_aln_elf_plan ((elf (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((n i64 (len elf)))
+        (if (or (< n 64) (< (len out) 960)) (return -1))
+        (let* ((i i64 0))
+          (while (< i 64) (put! out i (at elf i)) (set! i (+ i 1))))
+        (let* ((typ i64 (bit-or (at elf 16) (shl (at elf 17) 8)))
+               (mach i64 (bit-or (at elf 18) (shl (at elf 19) 8)))
+               (ver i64 (load-u32 elf 20))
+               (ent i64 (load-u64 elf 24))
+               (phoff i64 (load-u64 elf 32))
+               (ehsz i64 (bit-or (at elf 52) (shl (at elf 53) 8)))
+               (phesz i64 (bit-or (at elf 54) (shl (at elf 55) 8)))
+               (phnum i64 (bit-or (at elf 56) (shl (at elf 57) 8))))
+          (if (or (!= (at elf 0) 127) (!= (at elf 1) 69) (!= (at elf 2) 76) (!= (at elf 3) 70)
+                  (!= (at elf 4) 2) (!= (at elf 5) 1) (!= (at elf 6) 1) (!= ver 1)
+                  (!= typ 2) (!= mach 62) (!= ehsz 64) (!= phesz 56)
+                  (= phnum 0) (> phnum 16) (u< phoff 64) (u> phoff n)
+                  (u> (* phnum 56) (- n phoff)))
+            (return -1))
+          (let* ((occ i64 0)
+                 (ent_ok i64 0)
+                 (k i64 0))
+            (while (< k phnum)
+              (let* ((po i64 (+ phoff (* k 56)))
+                     (doff i64 (+ 64 (* k 56)))
+                     (j i64 0))
+                (while (< j 56) (put! out (+ doff j) (at elf (+ po j))) (set! j (+ j 1)))
+                (let* ((pt i64 (load-u32 elf po))
+                       (pf i64 (load-u32 elf (+ po 4)))
+                       (soff i64 (load-u64 elf (+ po 8)))
+                       (sva i64 (load-u64 elf (+ po 16)))
+                       (sfsz i64 (load-u64 elf (+ po 32)))
+                       (smsz i64 (load-u64 elf (+ po 40)))
+                       (sal i64 (load-u64 elf (+ po 48))))
+                  (if (or (!= pt 1) (u> sfsz smsz) (u> soff n) (u> sfsz (- n soff))
+                          (!= (bit-and pf (bit-not 7)) 0))
+                    (return -1))
+                  ;; Reject PF_W + PF_X, including empty segments.
+                  (if (= (bit-and pf 3) 3) (return -2))
+                  (if (!= smsz 0)
+                    (progn
+                      (if (or (= (bit-and pf 4) 0) (u< sva 1073741824) (u>= sva 1073807360)
+                              (u> smsz (- 1073807360 sva))
+                              (!= (bit-and (bit-xor soff sva) 4095) 0))
+                        (return -1))
+                      (if (u> sal 1)
+                        (if (or (!= (bit-and sal (- sal 1)) 0)
+                                (!= (bit-and (bit-xor soff sva) (- sal 1)) 0))
+                          (return -1)))
+                      (let* ((pg i64 (shr (- sva 1073741824) 12))
+                             (pg_end i64 (shr (- (+ sva (- smsz 1)) 1073741824) 12)))
+                        (while (<= pg pg_end)
+                          (let* ((bit i64 (shl 1 pg)))
+                            (if (!= (bit-and occ bit) 0) (return -1))
+                            (set! occ (bit-or occ bit)))
+                          (set! pg (+ pg 1))))
+                      (if (and (!= (bit-and pf 1) 0) (u>= ent sva) (u< (- ent sva) sfsz))
+                        (set! ent_ok 1))))))
+              (set! k (+ k 1)))
+            (if (= ent_ok 1) (return 0) (return -1))))))
+
+    ;; Mutate one checked ELF field in buf for fault id 0..15 matching enum elf_fault.
+    (def ud_aln_mutate_elf ((buf (slice u8 mut)) (fault i64) (phoff i64) (size i64)) -> i64
+      (if (or (< (len buf) 176) (< phoff 64) (> (+ phoff 112) (len buf))) (return -1))
+      (let* ((p0 i64 phoff)
+             (p1 i64 (+ phoff 56)))
+        (if (= fault 0) (put-u64! buf (+ p0 40) -1))
+        (if (= fault 1) (put-u64! buf (+ p0 40) (- (load-u64 buf (+ p0 32)) 1)))
+        (if (= fault 2) (put-u64! buf (+ p0 8) size))
+        (if (= fault 3) (progn (put-u64! buf (+ p0 8) -16) (put-u64! buf (+ p0 32) 32)))
+        (if (= fault 4) (put-u64! buf 32 -17))
+        (if (= fault 5)
+          (let* ((j i64 0))
+            (while (< j 56) (put! buf (+ p1 j) (at buf (+ p0 j))) (set! j (+ j 1)))))
+        (if (= fault 6)
+          (progn
+            (put-u64! buf (+ p1 16) (+ (load-u64 buf (+ p0 16)) 2048))
+            (put-u64! buf (+ p1 8) (+ (load-u64 buf (+ p0 8)) 2048))
+            (put-u64! buf (+ p1 32) 0) (put-u64! buf (+ p1 40) 256)))
+        (if (= fault 7) (put-u64! buf (+ p0 16) 0))
+        (if (= fault 8) (put-u64! buf (+ p0 16) 1048576))
+        (if (= fault 9) (put-u64! buf (+ p0 16) 140737488355328))
+        (if (= fault 10) (put-u64! buf (+ p0 16) -140737488355328))
+        (if (= fault 11)
+          (progn
+            (put-u64! buf (+ p1 16) 1073803264) (put-u64! buf (+ p1 8) 0)
+            (put-u64! buf (+ p1 32) 0) (put-u64! buf (+ p1 40) 8192)))
+        (if (= fault 12) (put-u32! buf (+ p1 4) 2))
+        (if (= fault 13) (put-u64! buf 24 1073774592))
+        (if (= fault 14) (put-u64! buf 24 1073807360))
+        (if (= fault 15) (put-u64! buf 24 140737488355328))
+        (return 0)))))
+
+;; Freestanding Typed Alien-S capability lineage, KV reply validation, and guest parser leaves.
+(def xa-boot-ud-cap-src ()
+  '(;; Locate active capability slot 0..7 with handle h in caps[256] (stride 32B); -1 if absent.
+    (def ud_aln_cap_find ((caps (slice u8)) (h i64)) -> i64
+      (if (< (len caps) 256) (return -1))
+      (let* ((i i64 0))
+        (while (< i 8)
+          (let* ((base i64 (shl i 5)))
+            (if (and (!= (load-u32 caps (+ base 24)) 0) (= (load-u64 caps base) h))
+              (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Revoke target_h (>= 2) and all transitive descendants in caps[256] when parent_h is an ancestor.
+    ;; Caller already authorized parent_h with CAP_GRANT; a slot reused by mint gets a fresh handle.
+    (def ud_aln_cap_revoke ((caps (slice u8 mut)) (parent_h i64) (target_h i64)) -> i64
+      (if (or (< (len caps) 256) (u< target_h 2)) (return -13))
+      (let* ((ci i64 (call-leaf ud_aln_cap_find caps target_h)))
+        (if (< ci 0) (return -13))
+        (let* ((ai i64 (call-leaf ud_aln_cap_find caps (load-u64 caps (+ (shl ci 5) 8))))
+               (steps i64 0))
+          (while (and (>= ai 0) (< steps 8))
+            (let* ((ah i64 (load-u64 caps (shl ai 5))))
+              (if (or (= ah parent_h) (u< ah 2)) (break))
+              (set! ai (call-leaf ud_aln_cap_find caps (load-u64 caps (+ (shl ai 5) 8))))
+              (set! steps (+ steps 1))))
+          (if (or (< ai 0) (!= (load-u64 caps (shl ai 5)) parent_h)) (return -13))
+          (let* ((mask i64 (shl 1 ci))
+                 (pass i64 0))
+            (while (< pass 6)
+              (let* ((i i64 2))
+                (while (< i 8)
+                  (let* ((base i64 (shl i 5)))
+                    (if (!= (load-u32 caps (+ base 24)) 0)
+                      (let* ((qi i64 (call-leaf ud_aln_cap_find caps (load-u64 caps (+ base 8)))))
+                        (if (and (>= qi 0) (!= (bit-and mask (shl 1 qi)) 0))
+                          (set! mask (bit-or mask (shl 1 i)))))))
+                  (set! i (+ i 1))))
+              (set! pass (+ pass 1)))
+            (let* ((k i64 2))
+              (while (< k 8)
+                (if (!= (bit-and mask (shl 1 k)) 0)
+                  (put-u32! caps (+ (shl k 5) 24) 0))
+                (set! k (+ k 1))))
+            (return 0)))))
+
+    ;; Validate fixed-size kv_request reply snapshot against req for syscall op (SYS_FS_*).
+    (def ud_aln_kv_reply_ok ((req (slice u8)) (rep (slice u8)) (op i64)) -> i64
+      (if (or (< (len req) 32) (< (len rep) 32)) (return 0))
+      (let* ((rk i64 (load-u64 req 0)) (rv i64 (load-u64 req 8)) (rc i64 (load-u64 req 16))
+             (pk i64 (load-u64 rep 0)) (pv i64 (load-u64 rep 8)) (pc i64 (load-u64 rep 16))
+             (pr i64 (load-u64 rep 24)))
+        (if (or (u> pk 32) (u> pv 256) (!= pk rk) (!= pv rv)) (return 0))
+        (let* ((lim i64 (if (or (= op 8) (= op 9)) 256 0)))
+          (if (> pr lim) (return 0))
+          (if (or (!= op 9) (< pr 0))
+            (if (= pc rc) (return 1) (return 0)))
+          (if (or (= pc 0) (and (> pr 0) (u> pc rc) (u< pc 127))) (return 1) (return 0)))))
+
+    ;; Parse non-empty NUL-terminated unsigned 32-bit decimal in s; returns value or -1 on error.
+    (def guest_aln_parse_u32 ((s (slice u8))) -> i64
+      (let* ((n i64 (len s))
+             (v i64 0)
+             (saw_nul i64 0)
+             (i i64 0))
+        (if (or (<= n 0) (= (at s 0) 0)) (return -1))
+        (while (< i n)
+          (let* ((ch i64 (at s i)))
+            (if (= ch 0) (progn (set! saw_nul 1) (break)))
+            (if (or (< ch 48) (> ch 57)) (return -1))
+            (set! v (+ (* v 10) (- ch 48)))
+            (if (> v 4294967295) (return -1)))
+          (set! i (+ i 1)))
+        (if (= saw_nul 0) (return -1))
+        (return v)))))
+
+;; Freestanding Typed Alien-S kernel W^X page-table, KV-bounds, PVH memmap, and ASCII sanitizer leaves.
+(def xa-boot-ud-pt-src ()
+  '(;; Populate kernel_pt[4][512] (16 KiB) with 4 KiB W^X pages and mark pd_mmio[512] (4 KiB) NX.
+    ;; args[0..40): u64 {text_lo, text_hi, ro_hi, leaves_lo, leaves_hi}.
+    (def ud_aln_protect_kernel ((kpt (slice u8 mut)) (pd_mmio (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len kpt) 16384) (< (len pd_mmio) 4096) (< (len args) 40)) (return -1))
+      (let* ((nx i64 (shl 1 63))
+             (text_lo i64 (load-u64 args 0))
+             (text_hi i64 (load-u64 args 8))
+             (ro_hi i64 (load-u64 args 16))
+             (lv_lo i64 (load-u64 args 24))
+             (lv_hi i64 (load-u64 args 32))
+             (i i64 1))
+        (put-u64! kpt 0 0)
+        (while (< i 2048)
+          (let* ((pa i64 (shl i 12))
+                 (exec i64 (if (or (and (u>= pa text_lo) (u< pa text_hi))
+                                   (and (u>= pa lv_lo) (u< pa lv_hi))) 1 0))
+                 (ro i64 (if (and (u>= pa text_hi) (u< pa ro_hi)) 1 0))
+                 (fl i64 (if (= exec 1) 0 (if (= ro 1) nx (bit-or 2 nx)))))
+            (put-u64! kpt (shl i 3) (bit-or (bit-or pa 1) fl)))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i 512)
+          (let* ((off i64 (shl i 3)))
+            (put-u64! pd_mmio off (bit-or (load-u64 pd_mmio off) nx)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Verify every 4 KiB page in [lo, hi) of kpt[16384] matches PRESENT | flags (ignoring `ignore` bits).
+    (def ud_aln_kernel_span_ok ((kpt (slice u8)) (lo i64) (hi i64) (flags i64) (ignore i64)) -> i64
+      (if (or (< (len kpt) 16384) (u> lo hi) (u> hi 8388608)) (return 0))
+      (if (= lo hi) (return 1))
+      (let* ((nx i64 (shl 1 63))
+             (mask i64 (bit-and (bit-or (bit-or 4503599627366400 nx) 7) (bit-not ignore)))
+             (pg i64 (shr lo 12))
+             (end_pg i64 (shr (- hi 1) 12)))
+        (while (<= pg end_pg)
+          (let* ((e i64 (load-u64 kpt (shl pg 3))))
+            (if (!= (bit-and e mask) (bit-or (bit-or (shl pg 12) 1) flags)) (return 0)))
+          (set! pg (+ pg 1)))
+        (return 1)))
+
+    ;; Verify page 0 unmapped and all 6 kernel W^X spans in kpt[16384].
+    ;; args[0..64): u64 {text_lo, text_hi, ro_hi, pool, pool_end, bss_end, leaves_lo, leaves_hi}.
+    (def ud_aln_kernel_mappings_ok ((kpt (slice u8)) (args (slice u8))) -> i64
+      (if (or (< (len kpt) 16384) (< (len args) 64)) (return 0))
+      (if (!= (load-u64 kpt 0) 0) (return 0))
+      (let* ((nx i64 (shl 1 63))
+             (wnx i64 (bit-or 2 nx))
+             (t0 i64 (load-u64 args 0)) (t1 i64 (load-u64 args 8))
+             (r1 i64 (load-u64 args 16)) (p0 i64 (load-u64 args 24))
+             (p1 i64 (load-u64 args 32)) (b1 i64 (load-u64 args 40))
+             (l0 i64 (load-u64 args 48)) (l1 i64 (load-u64 args 56)))
+        (if (= (call-leaf ud_aln_kernel_span_ok kpt t0 t1 0 0) 0) (return 0))
+        (if (= (call-leaf ud_aln_kernel_span_ok kpt t1 r1 nx 0) 0) (return 0))
+        (if (= (call-leaf ud_aln_kernel_span_ok kpt r1 p0 wnx 0) 0) (return 0))
+        (if (= (call-leaf ud_aln_kernel_span_ok kpt p1 b1 wnx 0) 0) (return 0))
+        (if (= (call-leaf ud_aln_kernel_span_ok kpt p0 p1 nx 2) 0) (return 0))
+        (return (call-leaf ud_aln_kernel_span_ok kpt l0 l1 0 0))))
+
+    ;; Exercise all 12 kv_reply_ok positive/negative boundary cases using 64-byte scratch req/rep buffer.
+    (def ud_aln_verify_kv_bounds ((req (slice u8 mut)) (rep (slice u8 mut))) -> i64
+      (if (or (< (len req) 32) (< (len rep) 32)) (return 0))
+      (let* ((i i64 0))
+        (while (< i 32) (put-u64! req i 0) (put-u64! rep i 0) (set! i (+ i 8)))
+        (if (= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
+        (put-u64! rep 24 256)
+        (if (= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
+        (put-u64! rep 24 257)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
+        (put-u64! rep 24 (bit-not (shl 1 63)))
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
+        (put-u64! rep 24 0) (put-u64! rep 0 33)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
+        (put-u64! rep 0 0) (put-u64! rep 8 257)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
+        (put-u64! rep 8 0) (put-u64! rep 24 1)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 12) 0) (return 0))
+        (put-u64! rep 24 0)
+        (if (= (call-leaf ud_aln_kv_reply_ok req rep 7) 0) (return 0))
+        (put-u64! req 16 3) (put-u64! rep 16 4) (put-u64! rep 24 1)
+        (if (= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
+        (put-u64! rep 16 3)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
+        (put-u64! rep 16 4) (put-u64! rep 24 0)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
+        (put-u64! rep 16 127) (put-u64! rep 24 1)
+        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
+        (return 1)))
+
+    ;; Validate PVH hvm_memmap_entry[n] (24B stride), sum usable RAM with overflow guard, and verify
+    ;; coverage of [0x100000, img_end). Stores total RAM in out[0..8); returns 1=ok, 0=uncovered, -1=bad.
+    (def guest_aln_check_pvh_memmap ((mm (slice u8)) (out (slice u8 mut)) (n i64) (img_end i64)) -> i64
+      (if (or (<= n 0) (> n 64) (< (len mm) (* n 24)) (< (len out) 8)) (return -1))
+      (let* ((ram i64 0)
+             (covers i64 0)
+             (i i64 0))
+        (while (< i n)
+          (let* ((off i64 (* i 24))
+                 (addr i64 (load-u64 mm off))
+                 (sz i64 (load-u64 mm (+ off 8)))
+                 (ty i64 (load-u32 mm (+ off 16))))
+            (if (= ty 1)
+              (progn
+                (if (or (u> sz (- -1 addr)) (u> sz (- -1 ram))) (return -1))
+                (set! ram (+ ram sz))
+                (if (and (u<= addr 1048576) (u>= (+ addr sz) img_end)) (set! covers 1)))))
+          (set! i (+ i 1)))
+        (put-u64! out 0 ram)
+        (if (= covers 1) (return 1) (return 0))))
+
+    ;; Copy n bytes from src to dst, replacing non-printable bytes (and '\n' unless allow_nl=1) with '?'.
+    (def guest_aln_sanitize_ascii ((src (slice u8)) (dst (slice u8 mut)) (n i64) (allow_nl i64)) -> i64
+      (if (or (< n 0) (> n (len src)) (> n (len dst))) (return -1))
+      (let* ((i i64 0))
+        (while (< i n)
+          (let* ((b i64 (at src i))
+                 (ok i64 (if (or (and (>= b 32) (<= b 126)) (and (!= allow_nl 0) (= b 10))) 1 0)))
+            (put! dst i (if (= ok 1) b 63)))
+          (set! i (+ i 1)))
+        (return n)))))
+
+;; Freestanding Typed Alien-S TSS64, IDT256, and 32-exception gate validator leaves.
+(def xa-boot-trap-src ()
+  '(;; Initialize 104-byte TSS64 and 16-byte GDT TSS descriptor; args[0..56): {tss_pa, rsp0, ist0..ist4}.
+    ;; Fails closed (-1) if rsp0 is null or not 16-byte aligned.
+    (def guest_aln_init_tss ((tss (slice u8 mut)) (desc (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len tss) 104) (< (len desc) 16) (< (len args) 56)) (return -1))
+      (let* ((base i64 (load-u64 args 0))
+             (rsp0 i64 (load-u64 args 8))
+             (i i64 0))
+        (if (or (= rsp0 0) (!= (bit-and rsp0 15) 0)) (return -1))
+        (while (< i 104) (put! tss i 0) (set! i (+ i 1)))
+        (put-u64! tss 4 rsp0)
+        (put-u64! tss 36 (load-u64 args 16))
+        (put-u64! tss 44 (load-u64 args 24))
+        (put-u64! tss 52 (load-u64 args 32))
+        (put-u64! tss 60 (load-u64 args 40))
+        (put-u64! tss 68 (load-u64 args 48))
+        (put! tss 102 104) (put! tss 103 0)
+        (put-u64! desc 0 (bit-or (bit-or 103 (shl (bit-and base 16777215) 16))
+                                 (bit-or (shl 137 40) (shl (bit-and base 4278190080) 32))))
+        (put-u64! desc 8 (shr base 32))
+        (return 0)))
+
+    ;; Populate 256-entry IDT (4096 B) using vecs[0..32) + bad_isr at vecs[32] and ist_tab[0..32).
+    (def guest_aln_init_idt ((idt (slice u8 mut)) (vecs (slice u8)) (ist_tab (slice u8))) -> i64
+      (if (or (< (len idt) 4096) (< (len vecs) 264) (< (len ist_tab) 32)) (return -1))
+      (let* ((bad i64 (load-u64 vecs 256))
+             (v i64 0))
+        (while (< v 256)
+          (let* ((addr i64 (if (< v 32) (load-u64 vecs (shl v 3)) bad))
+                 (ist i64 (if (< v 32) (at ist_tab v) 0))
+                 (off i64 (shl v 4))
+                 (lo i64 (bit-or (bit-and addr 65535)
+                                 (bit-or (shl 24 16)
+                                         (bit-or (shl ist 32)
+                                                 (bit-or (shl 142 40)
+                                                         (shl (bit-and (shr addr 16) 65535) 48)))))))
+            (put-u64! idt off lo)
+            (put-u64! idt (+ off 8) (bit-and (shr addr 32) 4294967295)))
+          (set! v (+ v 1)))
+        (return 0)))
+
+    ;; Verify all 32 architectural exception IDT gates match vecs[0..32), ist_tab[0..32), and are distinct.
+    ;; Fixed constant bound n = 32 architectural x86-64 exception vectors.
+    (def guest_aln_exception_gates_ok ((idt (slice u8)) (vecs (slice u8)) (ist_tab (slice u8))) -> i64
+      (if (or (< (len idt) 512) (< (len vecs) 256) (< (len ist_tab) 32)) (return 0))
+      (let* ((i i64 0))
+        (while (< i 32)
+          (let* ((off i64 (shl i 4))
+                 (lo i64 (load-u64 idt off))
+                 (hi i64 (load-u64 idt (+ off 8)))
+                 (addr i64 (bit-or (bit-and lo 65535)
+                                   (bit-or (shl (bit-and (shr lo 48) 65535) 16)
+                                           (shl (bit-and hi 4294967295) 32))))
+                 (sel i64 (bit-and (shr lo 16) 65535))
+                 (ist i64 (bit-and (shr lo 32) 255))
+                 (typ i64 (bit-and (shr lo 40) 255))
+                 (res i64 (shr hi 32))
+                 (want i64 (load-u64 vecs (shl i 3))))
+            (if (or (!= addr want) (!= ist (at ist_tab i)) (!= sel 24) (!= typ 142) (!= res 0))
+              (return 0))
+            (let* ((j i64 0))
+              (while (< j i)
+                (if (= (load-u64 vecs (shl j 3)) want) (return 0))
+                (set! j (+ j 1)))))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Return 1 iff exception vector is one of the 16 Ring-3 retireable user fault vectors.
+    (def guest_aln_user_fault_vec ((vec i64)) -> i64
+      (if (u> vec 21) (return 0))
+      (if (!= (bit-and (shl 1 vec) 2850043) 0) (return 1) (return 0)))
+
+    ;; Verify the 5 dedicated IST stacks (vectors 14,8,1,2,18), 16-byte alignment, monotonicity, and TSS rsp0.
+    ;; tops[0..48): u64 {exception_stack_top, pf_ist, df_ist, db_ist, nmi_ist, mc_ist}.
+    (def guest_aln_ist_gates_ok ((idt (slice u8)) (tss (slice u8)) (tops (slice u8))) -> i64
+      (if (or (< (len idt) 512) (< (len tss) 104) (< (len tops) 48)) (return 0))
+      (let* ((prior i64 (load-u64 tops 0))
+             (i i64 0))
+        (if (!= (load-u64 tss 4) prior) (return 0))
+        (while (< i 5)
+          (let* ((v i64 (if (= i 0) 14 (if (= i 1) 8 (if (= i 2) 1 (if (= i 3) 2 18)))))
+                 (top i64 (load-u64 tops (shl (+ i 1) 3)))
+                 (ist_byte i64 (at idt (+ (shl v 4) 4)))
+                 (tss_ist i64 (load-u64 tss (+ 36 (shl i 3)))))
+            (if (or (!= ist_byte (+ i 1)) (!= tss_ist top)
+                    (!= (bit-and top 15) 0) (u< top (+ prior 4096)))
+              (return 0))
+            (set! prior top))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Freestanding Typed Alien-S per-process page tables, cap mint, user-span, RX alias, and W+X test leaves.
+(def xa-boot-ud-extra-src ()
+  '(;; Zero process 4-level page-table slab tbl[0..16384) and wire kernel/user roots.
+    ;; args[0..24): u64 {tbl_pa, pd_low_pa, pd_mmio_pa}.
+    (def ud_aln_new_tables ((tbl (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len tbl) 16384) (< (len args) 24)) (return -1))
+      (let* ((tpa i64 (load-u64 args 0))
+             (pdl i64 (load-u64 args 8))
+             (pdm i64 (load-u64 args 16))
+             (nx i64 (shl 1 63))
+             (i i64 0))
+        (while (< i 16384) (put-u64! tbl i 0) (set! i (+ i 8)))
+        (put-u64! tbl 0 (bit-or (+ tpa 4096) 7))
+        (put-u64! tbl 4096 (bit-or pdl 3))
+        (put-u64! tbl 4104 (bit-or (+ tpa 8192) 7))
+        (put-u64! tbl 4120 (bit-or (bit-or pdm 3) nx))
+        (put-u64! tbl 8192 (bit-or (+ tpa 12288) 7))
+        (return 0)))
+
+    ;; Mint an attenuated child capability into the first free slot 2..7 of caps[256].
+    ;; args[0..48): u64 {parent_h, parent_rights, parent_gen, parent_target, req_rights, next_handle}.
+    ;; Returns newly allocated handle (>= 2), -13 (-EACCES), or -28 (-ENOSPC).
+    (def ud_aln_cap_mint ((caps (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len caps) 256) (< (len args) 48)) (return -13))
+      (let* ((ph i64 (load-u64 args 0))
+             (pr i64 (load-u64 args 8))
+             (pg i64 (load-u64 args 16))
+             (pt i64 (load-u64 args 24))
+             (rr i64 (load-u64 args 32))
+             (nh i64 (load-u64 args 40)))
+        (if (or (= rr 0) (!= (bit-and rr (bit-not pr)) 0)) (return -13))
+        (let* ((i i64 2))
+          (while (< i 8)
+            (let* ((base i64 (shl i 5)))
+              (if (= (load-u32 caps (+ base 24)) 0)
+                (progn
+                  (if (u>= nh (bit-not (shl 1 63))) (return -28))
+                  (put-u64! caps base nh)
+                  (put-u64! caps (+ base 8) ph)
+                  (put-u64! caps (+ base 16) pg)
+                  (put-u32! caps (+ base 24) rr)
+                  (put-u32! caps (+ base 28) pt)
+                  (return nh))))
+            (set! i (+ i 1)))
+          (return -28))))
+
+    ;; Validate one-page user span [va, va+n) in pt[4096] + owners[64] and return supervisor PA or 0.
+    ;; args[0..40): u64 {va, n, required_pte_bits, pages_pa, pid_plus_1}.
+    (def ud_aln_user_span ((pt (slice u8)) (owners (slice u8)) (args (slice u8))) -> i64
+      (if (or (< (len pt) 4096) (< (len owners) 64) (< (len args) 40)) (return 0))
+      (let* ((va i64 (load-u64 args 0))
+             (n i64 (load-u64 args 8))
+             (req i64 (load-u64 args 16))
+             (ppa i64 (load-u64 args 24))
+             (own i64 (load-u64 args 32))
+             (off i64 (bit-and va 4095)))
+        (if (or (u< va 1073741824) (u>= va 1073872896) (u> n (- 4096 off))) (return 0))
+        (let* ((ix i64 (shr (- va 1073741824) 12))
+               (v i64 (load-u64 pt (shl ix 3)))
+               (mask i64 (bit-or 5 req))
+               (pa i64 (bit-and v 4503599627366400))
+               (poff i64 (- pa ppa)))
+          (if (or (!= (bit-and v mask) mask) (u>= poff 262144)) (return 0))
+          (if (!= (at owners (shr poff 12)) own) (return 0))
+          (return (bit-or pa off)))))
+
+    ;; Verify every executable user PTE in pt[4096] is RO/U and has a RO/NX supervisor alias in kpt[16384].
+    ;; Returns count of verified RX user pages, or -1 on any permission mismatch.
+    (def ud_aln_rx_alias_ok ((pt (slice u8)) (kpt (slice u8))) -> i64
+      (if (or (< (len pt) 4096) (< (len kpt) 16384)) (return -1))
+      (let* ((nx i64 (shl 1 63))
+             (kmask i64 (bit-or (bit-or 4503599627366400 nx) 7))
+             (cnt i64 0)
+             (i i64 0))
+        (while (< i 512)
+          (let* ((e i64 (load-u64 pt (shl i 3))))
+            (if (and (!= (bit-and e 1) 0) (= (bit-and e nx) 0))
+              (let* ((pa i64 (bit-and e 4503599627366400))
+                     (pg i64 (shr pa 12)))
+                (if (u>= pg 2048) (return -1))
+                (let* ((al i64 (load-u64 kpt (shl pg 3))))
+                  (if (or (!= (bit-and e 6) 4)
+                          (!= (bit-and al kmask) (bit-or (bit-or pa 1) nx)))
+                    (return -1))
+                  (set! cnt (+ cnt 1))))))
+          (set! i (+ i 1)))
+        (return cnt)))
+
+    ;; Verify both active and empty-segment W+X ELF64 mutations are rejected with -2 by ud_aln_elf_plan.
+    (def ud_aln_reject_wx ((elf (slice u8)) (copy (slice u8 mut)) (pbuf (slice u8 mut))) -> i64
+      (let* ((n i64 (len elf)))
+        (if (or (< n 64) (< (len copy) n) (< (len pbuf) 960)) (return 0))
+        (if (!= (call-leaf ud_aln_elf_plan elf pbuf) 0) (return 0))
+        (let* ((phoff i64 (load-u64 pbuf 32))
+               (phnum i64 (bit-or (at pbuf 56) (shl (at pbuf 57) 8)))
+               (i i64 0))
+          (while (< i n) (put! copy i (at elf i)) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i phnum)
+            (if (!= (bit-and (load-u32 pbuf (+ (+ 64 (* i 56)) 4)) 1) 0)
+              (let* ((foff i64 (+ (+ phoff (* i 56)) 4)))
+                (put! copy foff (bit-or (at copy foff) 2))
+                (break)))
+            (set! i (+ i 1)))
+          (if (!= (call-leaf ud_aln_elf_plan copy pbuf) -2) (return 0))
+          (if (!= (call-leaf ud_aln_elf_plan elf pbuf) 0) (return 0))
+          (if (or (< phnum 2) (!= (load-u64 pbuf (+ 120 40)) 0)) (return 0))
+          (set! i 0)
+          (while (< i n) (put! copy i (at elf i)) (set! i (+ i 1)))
+          (let* ((eoff i64 (+ phoff 60)))
+            (put! copy eoff (bit-or (at copy eoff) 3)))
+          (if (= (call-leaf ud_aln_elf_plan copy pbuf) -2) (return 1) (return 0)))))))
+
+;; Freestanding Typed Alien-S SYSRET return validator, frame allocator, and service-clean check leaves.
+(def xa-boot-ud-ret-src ()
+  '(;; Validate canonical SYSRET RIP (RX user page) and RSP (in (USER_STACK, USER_TOP], RW user page).
+    ;; args[0..32): u64 {rip, rsp, pages_pa, pid_plus_1}.
+    (def ud_aln_valid_return ((pt (slice u8)) (owners (slice u8)) (args (slice u8))) -> i64
+      (if (or (< (len pt) 4096) (< (len owners) 64) (< (len args) 32)) (return 0))
+      (let* ((rip i64 (load-u64 args 0))
+             (rsp i64 (load-u64 args 8))
+             (ppa i64 (load-u64 args 16))
+             (own i64 (load-u64 args 24))
+             (nx i64 (shl 1 63)))
+        (if (or (u< rip 1073741824) (u>= rip 1073872896)
+                (u<= rsp 1073868800) (u> rsp 1073872896))
+          (return 0))
+        (let* ((rix i64 (shr (- rip 1073741824) 12))
+               (rv i64 (load-u64 pt (shl rix 3)))
+               (rpa i64 (bit-and rv 4503599627366400))
+               (rpo i64 (- rpa ppa)))
+          (if (or (!= (bit-and rv 5) 5) (!= (bit-and rv (bit-or nx 2)) 0)
+                  (u>= rpo 262144) (!= (at owners (shr rpo 12)) own))
+            (return 0)))
+        (let* ((sp1 i64 (- rsp 1))
+               (six i64 (shr (- sp1 1073741824) 12))
+               (sv i64 (load-u64 pt (shl six 3)))
+               (spa i64 (bit-and sv 4503599627366400))
+               (spo i64 (- spa ppa)))
+          (if (or (!= (bit-and sv 7) 7) (u>= spo 262144) (!= (at owners (shr spo 12)) own))
+            (return 0))
+          (return 1))))
+
+    ;; Claim first free frame 0..63 in owners[64], map it at va in pt[4096], and return frame index or -1.
+    ;; args[0..32): u64 {va, flags, pages_pa, pid_plus_1}.
+    (def ud_aln_alloc_page ((pt (slice u8 mut)) (owners (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len pt) 4096) (< (len owners) 64) (< (len args) 32)) (return -1))
+      (let* ((va i64 (load-u64 args 0))
+             (fl i64 (load-u64 args 8))
+             (ppa i64 (load-u64 args 16))
+             (own i64 (load-u64 args 24))
+             (i i64 0))
+        (if (or (u< va 1073741824) (u>= va 1073872896)) (return -1))
+        (while (< i 64)
+          (if (= (at owners i) 0)
+            (let* ((ix i64 (shr (- va 1073741824) 12)))
+              (put! owners i own)
+              (put-u64! pt (shl ix 3) (bit-or (bit-or (+ ppa (shl i 12)) 5) fl))
+              (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Return 1 iff owners[0..64) has no frames owned by pid 1 and pt[0..4096) is all zero.
+    (def ud_aln_service_clean ((pt (slice u8)) (owners (slice u8))) -> i64
+      (if (or (< (len pt) 4096) (< (len owners) 64)) (return 0))
+      (let* ((i i64 0))
+        (while (< i 64)
+          (if (= (at owners i) 1) (return 0))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i 4096)
+          (if (!= (load-u64 pt i) 0) (return 0))
+          (set! i (+ i 8)))
+        (return 1)))))
+
+;; Combined freestanding boot_x64 extra leaf source list.
+(def xa-boot-extra-src ()
+  (append (xa-boot-afs-core-src)
+          (append (xa-boot-afs-tbl-src)
+                  (append (xa-boot-ud-elf-src)
+                          (append (xa-boot-ud-cap-src)
+                                  (append (xa-boot-ud-pt-src)
+                                          (append (xa-boot-trap-src)
+                                                  (append (xa-boot-ud-extra-src)
+                                                          (xa-boot-ud-ret-src)))))))))
+
+;; Public exported ABI symbols of boot-extra-leaves.o.
+(def xa-boot-extra-exports ()
+  '("afs_aln_crc32_init_tab" "afs_aln_crc32" "afs_aln_zero_bytes" "afs_aln_valid_super"
+    "afs_aln_fill_super" "afs_aln_first_format_ok" "afs_aln_valid_key" "afs_aln_valid_record"
+    "afs_aln_encode_record" "afs_aln_find_entry" "afs_aln_apply_record" "afs_aln_list_from"
+    "ud_aln_elf_plan" "ud_aln_mutate_elf" "ud_aln_cap_find" "ud_aln_cap_revoke"
+    "ud_aln_kv_reply_ok" "guest_aln_parse_u32"
+    "ud_aln_protect_kernel" "ud_aln_kernel_mappings_ok" "ud_aln_verify_kv_bounds"
+    "guest_aln_check_pvh_memmap" "guest_aln_sanitize_ascii"
+    "guest_aln_init_tss" "guest_aln_init_idt" "guest_aln_exception_gates_ok"
+    "guest_aln_user_fault_vec" "guest_aln_ist_gates_ok"
+    "ud_aln_new_tables" "ud_aln_cap_mint" "ud_aln_user_span" "ud_aln_rx_alias_ok"
+    "ud_aln_reject_wx" "ud_aln_valid_return" "ud_aln_alloc_page" "ud_aln_service_clean"))
+
+;; Map each AIR-L function name in fns to its `xfn_` MIR entry label.
+(def xa-boot-extra-mir-defs (fns acc)
+  (if (null fns) acc
+    (let ((nm (xa-air-fn-name (car fns))))
+      (xa-boot-extra-mir-defs (cdr fns) (put acc nm (cat "xfn_" nm))))))
+
+;; Compiles, AIR-verifies, optimizes, and emits boot-extra-leaves.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-boot-emit-extra (raw wrapper mir-x64) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-extra-src)))
+         (m (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))
+         (opt (xa-air-opt-l-mod m))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (labels (xa-os-s-build-labels routines (map)))
+         (comp (xa-boot-compile-x64-loop (xa-air-mod-funcs lmod) labels (xa-cmod-new) nil))
+         (fn-irs (nth 0 comp))
+         (cmod-out (nth 1 comp))
+         (ir (xa-os-s-flatten fn-irs nil))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 extra text base"))
+    (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot extra leaf needs no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
+    (write-file mir-x64
+      (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+        (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs
+          (xa-boot-extra-mir-defs (xa-air-mod-funcs lmod) (map)) (cons "(\n" nil))
+        ")\n"))
+    (write-file wrapper
+      (xa-boot-asm-symbols-at (xa-boot-extra-exports) "boot_extra_leaves" tbl base size
+        (cat ".section .text.alien_extra,\"ax\",@progbits\n.balign 16\nboot_extra_leaves:\n"
+             ".incbin \"boot-extra-leaves.elf\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))

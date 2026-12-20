@@ -38,6 +38,34 @@ extern i64 cap_check(const void *caps, i64 cn, const void *objs, i64 on, i64 slo
 extern i64 cap_revoke_slot(void *caps, i64 cn, i64 slot);
 extern const char smp_leaves_name[];
 
+/* ---- Freestanding Typed Alien-S smp_kernel auxiliary leaves (smp-kernel-leaves.o) ---- */
+extern i64 sk_aln_protect_pt(void *pt0, i64 n0, void *pt2, i64 n2, const void *args, i64 an);
+extern i64 sk_aln_protect_pd(void *pd, i64 n0, void *pd_mmio, i64 n1, i64 pt0_pa, i64 pt2_pa);
+extern i64 sk_aln_verify_wx_pt(const void *pt0, i64 n0, const void *pt2, i64 n2, const void *args, i64 an);
+extern i64 sk_aln_verify_wx_pd(const void *pd, i64 n0, const void *pd_mmio, i64 n1, i64 pt0_pa, i64 pt2_pa);
+extern i64 sk_aln_cmdline_value(const void *cmd, i64 cn, const void *key, i64 kn);
+extern i64 sk_aln_parse_u64(const void *s, i64 sn);
+extern i64 sk_aln_st_reset(void *st_buf, i64 sn);
+extern i64 sk_aln_dom_ctx(void *st_buf, i64 sn, i64 d, i64 entry_va, i64 dirty);
+extern i64 sk_aln_dom_create(void *dom_mem, i64 dn, void *st_buf, i64 sn, const void *args, i64 an);
+extern i64 sk_aln_sort_u64_stats(void *arr, i64 an, void *out, i64 on, i64 n);
+extern i64 sk_aln_witness_fault_ok(const void *st_buf, i64 sn, i64 d, i64 vec, i64 err, i64 entry_va);
+extern i64 sk_aln_port_entry(const void *netp, i64 nn, i64 port);
+extern i64 sk_aln_init_cpu_tables(void *gdt_buf, i64 gn, void *tss_buf, i64 tn, const void *args, i64 an);
+extern i64 sk_aln_init_idt(void *idt_buf, i64 in_len, const void *exc, i64 en, const void *misc, i64 mn);
+extern i64 sk_aln_check_cpu_prot(const void *regs, i64 rn);
+extern i64 sk_aln_check_all_prot(const void *pcs, i64 pn, i64 ncpu_v, i64 synced_v, i64 cr4_bits);
+
+_Static_assert(ST_LEN == 8192 && ST_ND == 16 && ST_DOM(1) == 256 && ST_CPU(0) == 4096 &&
+               ST_CPU(1) == 4352 && P_CUR == 0 && P_LAST == 8 && MAX_CPUS == 4 &&
+               D_STATE == 0 && D_AFF == 4 && D_KIND == 12 && D_CR3 == 40 && D_FVEC == 48 &&
+               D_FCPU == 52 && D_FRIP == 64 && D_FERR == 72 && D_CTX == 80 && CTX_BYTES == 176 &&
+               F_RIP == 17 && F_SS == 21 && NET_PT == 256 && USEL_DATA == 0x23 &&
+               USEL_CODE == 0x2b && KSEL_CODE == 0x18 && U_DATA == 0x40002000ull &&
+               DS_RUNNABLE == 1 && DS_FAULTED == 3 && G_AP_TRAMP == 0x8000ull &&
+               VEC_TIMER == 48 && VEC_SHOOT == 64 && VEC_KICK == 65 && VEC_SPURIOUS == 255,
+               "smp_net.h constants must match sk_aln_* leaves");
+
 /* ---- Assembly ---- */
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
 extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
@@ -109,8 +137,19 @@ struct percpu {
     u64 dirty_faults; /* Ring-3 domain faults (not ticks or IPIs) whose saved RFLAGS had both AC and DF set */
 } __attribute__((aligned(64)));
 
-_Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
-_Static_assert(sizeof(struct gate64) == 16, "x86 IDT gate layout");
+_Static_assert(sizeof(struct percpu) == 192 && offsetof(struct percpu, prot_ok) == 64 &&
+               offsetof(struct percpu, cr0) == 80 && offsetof(struct percpu, cr4) == 88 &&
+               offsetof(struct percpu, efer) == 96,
+               "struct percpu layout must match sk_aln_check_all_prot");
+_Static_assert(sizeof(struct tss64) == 104 && offsetof(struct tss64, rsp) == 4 &&
+               offsetof(struct tss64, ist) == 36 && offsetof(struct tss64, iomap) == 102 &&
+               RFLAGS_DF == (1ull << 10) && RFLAGS_AC == (1ull << 18),
+               "x86 TSS and RFLAGS layout must match sk_aln_* leaves");
+_Static_assert(sizeof(struct gate64) == 16 && offsetof(struct gate64, selector) == 2 &&
+               offsetof(struct gate64, ist) == 4 && offsetof(struct gate64, type) == 5 &&
+               offsetof(struct gate64, mid) == 6 && offsetof(struct gate64, hi) == 8 &&
+               offsetof(struct gate64, reserved) == 12,
+               "x86 IDT gate layout must match sk_aln_init_idt");
 
 static struct percpu percpu[MAX_CPUS];
 static _Alignas(4096) u64 kernel_pt0[512];
@@ -288,55 +327,30 @@ static void delay_us(u64 us) {
 }
 
 /* ---- Per-CPU descriptor tables, GS_BASE and LAPIC ---- */
-static void set_gate(unsigned v, void (*isr)(void), u8 ist) {
-    u64 a = (u64)(uintptr_t)isr;
-    idt[v] = (struct gate64){(u16)a, KSEL_CODE, ist, 0x8e, (u16)(a >> 16), (u32)(a >> 32), 0};
-}
 static void idt_init(void) {
     /* One stub per architectural exception vector, so vectors that push an error code (#VC, #SX) keep the frame
-     * layout exact instead of reaching the error-less isr_other. */
+     * layout exact instead of reaching the error-less isr_other. NMI uses IST3, #DF uses IST1, and
+     * timer/shootdown/kick/spurious share IST2 (interrupt gates never nest them on one CPU). */
     static void (*const exc[32])(void) = {isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
                                           isr_8,  isr_9,  isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
                                           isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23,
                                           isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31};
-    for (unsigned v = 0; v < 256; ++v) set_gate(v, isr_other, 0);
-    for (unsigned v = 0; v < 32; ++v) set_gate(v, exc[v], 0);
-    set_gate(2, isr_2, 3); /* NMI must not overwrite a double-fault frame. */
-    set_gate(8, isr_8, 1);
-    /* Timer, shootdown and kick share IST2: interrupt gates never nest them on one CPU. */
-    set_gate(VEC_TIMER, isr_48, 2);
-    set_gate(VEC_SHOOT, isr_64, 2);
-    set_gate(VEC_KICK, isr_65, 2);
-    set_gate(VEC_SPURIOUS, isr_255, 2);
+    const u64 misc[5] = {(u64)(uintptr_t)isr_other, (u64)(uintptr_t)isr_48, (u64)(uintptr_t)isr_64,
+                         (u64)(uintptr_t)isr_65, (u64)(uintptr_t)isr_255};
+    if (sk_aln_init_idt(idt, sizeof idt, exc, sizeof exc, misc, sizeof misc) != 0) panic("init IDT");
 }
 /* Demote bootstrap huge pages containing kernel code and leaves to 4 KiB W^X pages,
  * unmap page 0, and mark all remaining supervisor RAM and MMIO non-executable. */
 static void protect_kernel(void) {
-    const u64 nx = 1ull << 63, pg_base = 0x101ull; /* P | G */
-    u64 text_lo = (u64)(uintptr_t)__kernel_text_start;
-    u64 text_hi = (u64)(uintptr_t)__kernel_text_end;
-    u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end;
-    u64 leaves_vma = (u64)(uintptr_t)__alien_leaves_vma;
-    u64 leaves_lo = leaves_vma & ~4095ull;
-    u64 leaves_hi = (u64)(uintptr_t)__alien_leaves_end;
-    int has_leaves = leaves_hi > leaves_vma;
-    kernel_pt0[0] = 0;
-    for (u64 i = 1; i < 512; ++i) {
-        u64 pa = i * 4096ull;
-        int exec = (pa == G_AP_TRAMP) || (pa >= text_lo && pa < text_hi);
-        int ro = pa >= text_hi && pa < ro_hi;
-        kernel_pt0[i] = pa | pg_base | (exec ? 0ull : ro ? nx : (2ull | nx));
+    u64 lv = (u64)(uintptr_t)__alien_leaves_vma;
+    u64 args[6] = {(u64)(uintptr_t)__kernel_text_start, (u64)(uintptr_t)__kernel_text_end,
+                   (u64)(uintptr_t)__kernel_ro_end,     lv,
+                   lv & ~4095ull,                       (u64)(uintptr_t)__alien_leaves_end};
+    if (sk_aln_protect_pt(kernel_pt0, sizeof kernel_pt0, kernel_pt2, sizeof kernel_pt2, args, sizeof args) != 0 ||
+        sk_aln_protect_pd(kernel_pd, sizeof kernel_pd, kernel_pd_mmio, sizeof kernel_pd_mmio,
+                          (i64)(uintptr_t)kernel_pt0, (i64)(uintptr_t)kernel_pt2) != 0) {
+        panic("protect_kernel");
     }
-    for (u64 i = 0; i < 512; ++i) {
-        u64 pa = 0x400000ull + i * 4096ull;
-        int exec = has_leaves && pa >= leaves_lo && pa < leaves_hi;
-        kernel_pt2[i] = pa | pg_base | (exec ? 0ull : (2ull | nx));
-    }
-    kernel_pd[0] = (u64)(uintptr_t)kernel_pt0 | 3ull;
-    kernel_pd[1] |= nx;
-    kernel_pd[2] = (u64)(uintptr_t)kernel_pt2 | 3ull;
-    for (unsigned i = 3; i < 512; ++i) kernel_pd[i] |= nx;
-    for (unsigned i = 0; i < 512; ++i) kernel_pd_mmio[i] |= nx;
     /* Toggle CR4.PGE to flush pre-existing global 2 MiB TLB entries on the BSP. */
     u64 cr4;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
@@ -364,35 +378,24 @@ static void record_cpu_prot(struct percpu *p) {
     p->cr0 = cr0;
     p->cr4 = cr4;
     p->efer = efer;
-    p->prot_ok = (cr0 & 0x8001000bull) == 0x8001000bull && /* PG | WP | TS | MP | PE */
-                 (cr4 & (cr4_prot_bits | 0x20ull)) == (cr4_prot_bits | 0x20ull) && /* PAE */
-                 (efer & 0xc01ull) == 0xc00ull && /* NXE | LMA, no SCE */
-                 cr3 == (u64)(uintptr_t)kernel_pml4 && kernel_pt0[0] == 0;
+    u64 pregs[7] = {cr0, cr4, efer, cr3, cr4_prot_bits, (u64)(uintptr_t)kernel_pml4, kernel_pt0[0]};
+    p->prot_ok = (u64)(sk_aln_check_cpu_prot(pregs, sizeof pregs) == 1);
     __atomic_store_n(&p->prot_gen, gen, __ATOMIC_RELEASE);
 }
 static void cpu_init(unsigned c) {
     struct percpu *p = &percpu[c];
     struct tss64 *t = &tss[c];
-    u64 base = (u64)(uintptr_t)t;
     p->self = p;
     p->cpu = c;
     p->apic = lapic_read(0x20) >> 24;
     p->cr3 = (u64)(uintptr_t)kernel_pml4;
-    memset(t, 0, sizeof *t);
-    t->rsp[0] = (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]);
-    t->ist[0] = (u64)(uintptr_t)(df_stacks[c] + sizeof df_stacks[c]);
-    t->ist[1] = (u64)(uintptr_t)(irq_stacks[c] + sizeof irq_stacks[c]);
-    t->ist[2] = (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c]);
-    t->iomap = sizeof *t;
     u64 *g = gdt[c];
-    g[0] = 0;
-    g[1] = 0x00cf9a000000ffffull;
-    g[2] = 0x00cf92000000ffffull;
-    g[3] = 0x00af9a000000ffffull;
-    g[4] = 0x00cff2000000ffffull;
-    g[5] = 0x00affa000000ffffull;
-    g[6] = (sizeof *t - 1) | ((base & 0xffffffull) << 16) | 0x890000000000ull | ((base & 0xff000000ull) << 32);
-    g[7] = base >> 32;
+    u64 targs[5] = {(u64)(uintptr_t)t,
+                    (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]),
+                    (u64)(uintptr_t)(df_stacks[c] + sizeof df_stacks[c]),
+                    (u64)(uintptr_t)(irq_stacks[c] + sizeof irq_stacks[c]),
+                    (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c])};
+    if (sk_aln_init_cpu_tables(g, sizeof gdt[c], t, sizeof *t, targs, sizeof targs) != 0) panic("init cpu tables");
     const struct table_ptr gdtr = {sizeof gdt[c] - 1, (u64)(uintptr_t)g};
     const struct table_ptr idtr = {sizeof idt - 1, (u64)(uintptr_t)idt};
     __asm__ volatile("lgdt %0\n\t"
@@ -428,32 +431,14 @@ static void cpu_init(unsigned c) {
 }
 
 /* ---- Boot parameters, LAPIC calibration and AP bring-up ---- */
-/* Appends one decimal digit, saturating to ~0 so an overlong number can never wrap into the accepted range. */
-static u64 dec_push(u64 v, char ch) {
-    u64 d = (u64)(ch - '0');
-    return v > (~0ull - d) / 10 ? ~0ull : v * 10 + d;
-}
-/* Value of `key=` in the n-byte command line s (0 when absent); the scan never leaves the PVH page. */
-static u64 cmdline_value(const char *s, u64 n, const char *key) {
-    for (u64 i = 0; i < n && s[i]; ++i) {
-        u64 j = i;
-        const char *k = key;
-        while (*k && j < n && s[j] == *k) ++j, ++k;
-        if (*k == 0 && j < n && s[j] == '=' && (i == 0 || s[i - 1] == ' ')) {
-            u64 v = 0;
-            for (++j; j < n && s[j] >= '0' && s[j] <= '9'; ++j) v = dec_push(v, s[j]);
-            return v;
-        }
-    }
-    return 0;
-}
 static void parse_boot(void) {
     const struct hvm_start_info *si = (const void *)(uintptr_t)boot_info;
     if (si->magic != 0x336ec578u || si->cmdline_paddr < 0x1000 || si->cmdline_paddr >= G_PVH_END)
         panic("PVH start_info without a command line");
     const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
-    tsc_khz = cmdline_value(cmd, G_PVH_END - si->cmdline_paddr, "tsc_khz");
-    ncpu_req = cmdline_value(cmd, G_PVH_END - si->cmdline_paddr, "cpus");
+    i64 clen = (i64)(G_PVH_END - si->cmdline_paddr);
+    tsc_khz = (u64)sk_aln_cmdline_value(cmd, clen, "tsc_khz", 7);
+    ncpu_req = (u64)sk_aln_cmdline_value(cmd, clen, "cpus", 4);
     if (tsc_khz < 100000 || tsc_khz > 100000000 || ncpu_req < 1 || ncpu_req > MAX_CPUS)
         panic("bad cpus= or tsc_khz= boot parameter");
 }
@@ -623,45 +608,32 @@ static u8 *dom_data(unsigned d) { return dom_base(d) + 0x4000; }
 /* Spinning and counting domains start with RFLAGS.AC|DF already set (as their DIRTY_FLAGS prologue sets them), so
  * every tick that interrupts one is a dirty Ring-3 trap and `sched` can require dirty_traps == ticks - idle_ticks. */
 static void dom_ctx(unsigned d, u8 *entry) {
-    u8 *c = st + ST_DOM(d) + D_CTX;
-    int dirty = entry == u_spin || entry == u_count;
-    memset(c, 0, CTX_BYTES);
-    p64(c, 8 * F_RIP, UVA(entry));
-    p64(c, 8 * F_CS, USEL_CODE);
-    p64(c, 8 * F_RFLAGS, dirty ? 0x202 | RFLAGS_AC | RFLAGS_DF : 0x202);
-    p64(c, 8 * F_RSP, U_DATA + 4096);
-    p64(c, 8 * F_SS, USEL_DATA);
+    int dirty = (entry == u_spin || entry == u_count);
+    if (sk_aln_dom_ctx(st, sizeof st, (i64)d, (i64)UVA(entry), dirty) != 0) panic("dom_ctx");
 }
 static void dom_create(unsigned d, unsigned kind, u32 aff) {
-    u8 *b = dom_base(d);
-    memset(b, 0, 0x5000);
-    u64 pml4 = (u64)(uintptr_t)b;
-    p64(b, 0, (pml4 + 0x1000) | 7);
-    p64(b, 0x1000, kernel_pdpt[0]);
-    p64(b, 0x1008, (pml4 + 0x2000) | 7);
-    p64(b, 0x1018, kernel_pdpt[3]);
-    p64(b, 0x2000, (pml4 + 0x3000) | 7);
-    p64(dom_pt(d), 0, (u64)pte_encode((i64)(uintptr_t)user_code_start, 0x5, 0));
-    p64(dom_pt(d), 16, (u64)pte_encode((i64)(uintptr_t)dom_data(d), 0x7, 1));
-    u8 *e = st + ST_DOM(d);
-    memset(e, 0, 80);
-    p32(e, D_STATE, DS_RUNNABLE);
-    p32(e, D_AFF, aff);
-    p32(e, D_KIND, kind);
-    p64(e, D_CR3, pml4);
-    dom_ctx(d, kind == KIND_SPIN       ? u_spin
-               : kind == KIND_PROBE    ? u_probe
-               : kind == KIND_DIRTY_UD ? u_dirty_ud
-               : kind == KIND_DIRTY_PF ? u_dirty_pf
-               : kind == KIND_DIRTY_GP ? u_dirty_gp
-               : kind == KIND_UMIP     ? u_umip
-                                       : u_count);
+    u8 *entry = kind == KIND_SPIN       ? u_spin
+                : kind == KIND_PROBE    ? u_probe
+                : kind == KIND_DIRTY_UD ? u_dirty_ud
+                : kind == KIND_DIRTY_PF ? u_dirty_pf
+                : kind == KIND_DIRTY_GP ? u_dirty_gp
+                : kind == KIND_UMIP     ? u_umip
+                                        : u_count;
+    u64 args[10] = {d,
+                    kind,
+                    aff,
+                    (u64)(uintptr_t)dom_base(d),
+                    kernel_pdpt[0],
+                    kernel_pdpt[3],
+                    (u64)pte_encode((i64)(uintptr_t)user_code_start, 0x5, 0),
+                    (u64)pte_encode((i64)(uintptr_t)dom_data(d), 0x7, 1),
+                    UVA(entry),
+                    (u64)(entry == u_spin || entry == u_count)};
+    if (sk_aln_dom_create(dom_base(d), 0x5000, st, sizeof st, args, sizeof args) != 0) panic("dom_create");
 }
 static void st_reset(void) {
-    memset(st, 0, sizeof st);
+    if (sk_aln_st_reset(st, sizeof st) != 0) panic("st_reset");
     for (unsigned c = 0; c < MAX_CPUS; ++c) {
-        p64(st, ST_CPU(c) + P_CUR, (u64)-1);
-        p64(st, ST_CPU(c) + P_LAST, (u64)-1);
         percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
         percpu[c].dirty_traps = percpu[c].dirty_faults = 0;
     }
@@ -725,48 +697,21 @@ static void cmd_prot(void) {
         }
     }
     int page0_ok = kernel_pt0[0] == 0;
-    u64 text_lo = (u64)(uintptr_t)__kernel_text_start;
-    u64 text_hi = (u64)(uintptr_t)__kernel_text_end;
-    u64 ro_hi = (u64)(uintptr_t)__kernel_ro_end;
-    u64 leaves_vma = (u64)(uintptr_t)__alien_leaves_vma;
-    u64 leaves_lo = leaves_vma & ~4095ull;
-    u64 leaves_hi = (u64)(uintptr_t)__alien_leaves_end;
-    int has_leaves = leaves_hi > leaves_vma;
+    u64 lv = (u64)(uintptr_t)__alien_leaves_vma;
+    u64 wargs[6] = {(u64)(uintptr_t)__kernel_text_start, (u64)(uintptr_t)__kernel_text_end,
+                    (u64)(uintptr_t)__kernel_ro_end,     lv,
+                    lv & ~4095ull,                       (u64)(uintptr_t)__alien_leaves_end};
     int wx_ok = page0_ok &&
                 (kernel_pml4[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pdpt | 3) &&
                 (kernel_pdpt[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pd | 3) &&
                 (kernel_pdpt[3] & (addr | perm)) == ((u64)(uintptr_t)kernel_pd_mmio | 3) &&
-                (kernel_pd[0] & (addr | perm)) == ((u64)(uintptr_t)kernel_pt0 | 3) &&
-                (kernel_pd[2] & (addr | perm)) == ((u64)(uintptr_t)kernel_pt2 | 3);
-    for (u64 i = 1; i < 512; ++i) {
-        u64 pa = i * 4096ull, e = kernel_pt0[i];
-        int exec = (pa == G_AP_TRAMP) || (pa >= text_lo && pa < text_hi);
-        int ro = pa >= text_hi && pa < ro_hi;
-        u64 want = exec ? 0ull : ro ? nx : (2ull | nx);
-        if ((e & (addr | perm)) != (pa | want | 1)) wx_ok = 0;
-    }
-    for (u64 i = 0; i < 512; ++i) {
-        u64 pa = 0x400000ull + i * 4096ull, e = kernel_pt2[i];
-        int exec = has_leaves && pa >= leaves_lo && pa < leaves_hi;
-        u64 want = exec ? 0ull : (2ull | nx);
-        if ((e & (addr | perm)) != (pa | want | 1)) wx_ok = 0;
-    }
-    for (u64 i = 1; i < 512; ++i)
-        if (i != 2 && (kernel_pd[i] & (addr | perm)) != ((i << 21) | nx | 0x83ull)) wx_ok = 0;
-    for (u64 i = 0; i < 512; ++i)
-        if ((kernel_pd_mmio[i] & (addr | perm)) != ((0xc0000000ull + (i << 21)) | nx | 0x83ull)) wx_ok = 0;
-    int cr0_ts_all = synced, cr4_all = synced, no_sce_all = synced, prot_all = synced;
-    int smep_all = synced && (cr4_prot_bits & (1ull << 20)) != 0;
-    int smap_all = synced && (cr4_prot_bits & (1ull << 21)) != 0;
-    for (unsigned c = 0; synced && c < ncpu; ++c) {
-        u64 c0 = percpu[c].cr0, c4 = percpu[c].cr4, ef = percpu[c].efer;
-        if ((c0 & 0x1000aull) != 0x1000aull) cr0_ts_all = 0;
-        if ((c4 & cr4_prot_bits) != cr4_prot_bits) cr4_all = 0;
-        if (!(c4 & (1ull << 20))) smep_all = 0;
-        if (!(c4 & (1ull << 21))) smap_all = 0;
-        if ((ef & 1ull) != 0) no_sce_all = 0;
-        if (!percpu[c].prot_ok) prot_all = 0;
-    }
+                sk_aln_verify_wx_pt(kernel_pt0, sizeof kernel_pt0, kernel_pt2, sizeof kernel_pt2,
+                                    wargs, sizeof wargs) == 1 &&
+                sk_aln_verify_wx_pd(kernel_pd, sizeof kernel_pd, kernel_pd_mmio, sizeof kernel_pd_mmio,
+                                    (i64)(uintptr_t)kernel_pt0, (i64)(uintptr_t)kernel_pt2) == 1;
+    i64 pm = sk_aln_check_all_prot(percpu, sizeof percpu, (i64)ncpu, synced, (i64)cr4_prot_bits);
+    int cr0_ts_all = (pm & 1) != 0, cr4_all = (pm & 2) != 0, smep_all = (pm & 4) != 0;
+    int smap_all = (pm & 8) != 0, no_sce_all = (pm & 16) != 0, prot_all = (pm & 32) != 0;
     int nmi_ist = idt[2].ist == 3;
     for (unsigned c = 0; c < ncpu; ++c)
         if (tss[c].ist[2] != (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c])) nmi_ist = 0;
@@ -866,14 +811,6 @@ static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
     print("\n");
 }
 
-static void sort_u64(u64 *a, unsigned n) {
-    for (unsigned i = 1; i < n; ++i)
-        for (unsigned j = i; j > 0 && a[j - 1] > a[j]; --j) {
-            u64 t = a[j];
-            a[j] = a[j - 1];
-            a[j - 1] = t;
-        }
-}
 static int wait_until(volatile const u64 *word, u64 at_least, u64 ms) {
     u64 t0 = rdtsc();
     while (*word < at_least)
@@ -949,25 +886,24 @@ static u64 shoot_once(unsigned nprobe, u64 *full, u64 *ipi) {
     return stale;
 }
 static void print_stats(const char *name, u64 *a, unsigned n) {
-    sort_u64(a, n);
-    u64 sum = 0;
-    for (unsigned i = 0; i < n; ++i) sum += a[i];
+    u64 stats[3] = {0, 0, 0};
+    if (sk_aln_sort_u64_stats(a, (i64)n * 8, stats, sizeof stats, (i64)n) != 0) panic("sort_u64_stats");
     print(" ");
     print(name);
     print("_cyc_med=");
-    num(a[n / 2]);
+    num(stats[0]);
     print(" ");
     print(name);
     print("_ns_med=");
-    num(a[n / 2] * 1000000 / tsc_khz);
+    num(stats[0] * 1000000 / tsc_khz);
     print(" ");
     print(name);
     print("_cyc_min=");
-    num(a[0]);
+    num(stats[1]);
     print(" ");
     print(name);
     print("_cyc_mean=");
-    num(sum / n);
+    num(stats[2] / n);
 }
 static void cmd_shoot(u64 iters) {
     static u64 full[512], ipi[512];
@@ -1024,12 +960,9 @@ static void cmd_shoot(u64 iters) {
     print("\n");
 }
 
-/* Checks one `witness` domain's fault record: vector, error code, faulting vCPU 0 and a RIP inside its stub. */
+/* Checks one `witness` domain's fault record via freestanding Typed Alien-S leaf. */
 static int witness_fault_ok(unsigned d, u32 vec, u64 err, u8 *entry) {
-    const u8 *e = st + ST_DOM(d);
-    u64 rip = g64(e, D_FRIP);
-    return g32(e, D_STATE) == DS_FAULTED && g32(e, D_FVEC) == vec && g64(e, D_FERR) == err && g32(e, D_FCPU) == 0 &&
-           rip >= UVA(entry) && rip < UVA(entry) + 16;
+    return sk_aln_witness_fault_ok(st, sizeof st, (i64)d, (i64)vec, (i64)err, (i64)UVA(entry)) == 1;
 }
 /* Live Ring-3 architectural witness on vCPU 0: three domains set RFLAGS.AC|DF and raise #UD, #PF (read of the
  * unmapped shared page) and #GP (CPL-3 HLT), and a fourth runs SGDT. Exactly 3 dirty domain faults with
@@ -1084,9 +1017,7 @@ static void cmd_witness(void) {
 
 /* ---- Network service ---- */
 static int port_entry(u64 port) {
-    for (int i = 0; i < 4; ++i)
-        if (*(u16 *)(NETP + NET_PT + 16 * i) == port && *(u32 *)(NETP + NET_PT + 16 * i + 4) != 0) return i;
-    return -1;
+    return (int)sk_aln_port_entry(NETP, NET_LEN, (i64)port);
 }
 static void net_boot(void) {
     static const u8 ip[4] = {GUEST_IP_BYTES};
@@ -1200,9 +1131,9 @@ static char *word(char **rest) {
 static u64 arg(char **rest, u64 dflt) {
     char *w = word(rest);
     if (!*w) return dflt;
-    u64 v = 0;
-    for (; *w >= '0' && *w <= '9'; ++w) v = dec_push(v, *w);
-    return *w ? ~0ull : v;
+    size_t n = 0;
+    while (w[n]) ++n;
+    return (u64)sk_aln_parse_u64(w, (i64)(n + 1));
 }
 static void dispatch(char *line) {
     char *rest = line;

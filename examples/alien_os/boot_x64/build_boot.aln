@@ -22,6 +22,8 @@
   (list "emitter.aln" "emitter" "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S"
         "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S"
         "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump" "boot-isa.o"
+        "boot-extra-leaves.elf" "boot-extra-leaves.elf.map" "boot-extra-leaves.S"
+        "boot-extra-leaves.x64.airdump" "boot-extra-leaves.o"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
@@ -278,11 +280,14 @@
          (mua (cat work "/user-leaves-a64.mir"))
          (args (str (list elf asm mkx mka (cat work "/user-leaves.elf") (cat work "/user-leaves.S") mux mua)))
          (iargs (str (list (cat work "/boot-isa.elf") (cat work "/boot-isa.S") (cat work "/boot-isa.x64.airdump"))))
+         (eargs (str (list (cat work "/boot-extra-leaves.elf") (cat work "/boot-extra-leaves.S")
+                           (cat work "/boot-extra-leaves.x64.airdump"))))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
-                                 (read-file (cat (boot-src) "kernel_emit.aln")) "\n")))))
+                                 (read-file (cat (boot-src) "kernel_emit.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_extra_leaves.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe) 600)
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit" "--args" args) "")))
@@ -290,7 +295,10 @@
              (progn (print-err (cat "FAIL: boot leaf emission: " (at r 1) (at r 2))) nil)))
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-isa" "--args" iargs) "")))
            (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
-             (progn (print-err (cat "FAIL: boot ISA leaf emission: " (at r 1) (at r 2))) nil))))))
+             (progn (print-err (cat "FAIL: boot ISA leaf emission: " (at r 1) (at r 2))) nil)))
+         (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-extra" "--args" eargs) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot extra leaf emission: " (at r 1) (at r 2))) nil))))))
 
 ;; Keep all kernel and user C wrappers free of libc, TLS, and vector register state.
 (def- boot-cc ((cc str) (src str) (out str) (extra (list str))) -> bool (!fs-ro !io !exec)
@@ -318,14 +326,16 @@
        (build-user-elf work cc ld "2" "rogue-fault")))
 
 ;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
-(def- build-guest ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
+(def- build-guest ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !io !exec)
   (let* ((src (boot-src))
          (guest (cat work "/guest.o"))
          (entry (cat work "/boot_entry.o"))
          (leaves (cat work "/kernel-leaves.o"))
          (isa (cat work "/boot-isa.o"))
+         (extra (cat work "/boot-extra-leaves.o"))
          (out (cat work "/alienos-x64.elf")))
-    (and (boot-cc cc "guest.c" guest nil)
+    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 38 "extra x86-64")
+         (boot-cc cc "guest.c" guest nil)
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
          (boot-cc cc "alienfs.c" (cat work "/alienfs.o") nil)
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
@@ -333,8 +343,9 @@
          (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
+         (boot-command (list as "--64" "-I" work "-o" extra (cat work "/boot-extra-leaves.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa
+                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa extra
                              (cat work "/user-entry.o") (cat work "/user-images.o")
                              (cat work "/user-domain.o") (cat work "/alienfs.o"))
                        120))))
@@ -368,7 +379,7 @@
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
       ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld)
-            (build-guest work cc as ld) (build-host work cc)) 0)
+            (build-guest work cc as ld verifier) (build-host work cc)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
 
 ;; Use absolute output paths when invoking the emitter or checking existing artifacts.

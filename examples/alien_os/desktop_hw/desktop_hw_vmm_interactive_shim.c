@@ -393,6 +393,19 @@ int dhw_fifo_enqueue(InteractiveState *is, uint32_t type, uint32_t code, uint32_
     return 0;
 }
 
+int64_t dhw_is_claim_ev(InteractiveState *is) {
+    if (is->fifo_len > 0u) {
+        is->claimed_ev = is->fifo[is->fifo_head];
+        is->fifo_head = (is->fifo_head + 1u) % DHW_INP_FIFO_CAP;
+        --is->fifo_len;
+        is->claimed_valid = 1;
+        return (int64_t)is->claimed_ev.time_ms;
+    }
+    is->claimed_valid = 0;
+    memset(&is->claimed_ev, 0, sizeof is->claimed_ev);
+    return -1;
+}
+
 uint64_t dhw_is_get(const InteractiveState *is, int field) {
     switch (field) {
     case 0: return (uint64_t)is->fifo_len;
@@ -407,38 +420,46 @@ uint64_t dhw_is_get(const InteractiveState *is, int field) {
     case 9: return (uint64_t)(is->client_fd >= 0 ? 1 : 0);
     case 10: return (uint64_t)is->quit_requested;
     case 11: return (uint64_t)is->snap_thread_started;
+    case 12: return (uint64_t)is->enabled;
+    case 13: return (uint64_t)is->lock_pending;
+    case 14: return is->lock_deadline_ns;
+    case 15: return (uint64_t)is->sak_hook;
+    case 16: return (uint64_t)is->timer_redraw_pending;
+    case 17: return (uint64_t)is->watchdog_tripped;
+    case 18: return (uint64_t)is->claimed_valid;
+    case 19: return (uint64_t)is->claimed_ev.type;
+    case 20: return (uint64_t)is->claimed_ev.code;
+    case 21: return (uint64_t)is->claimed_ev.val;
+    case 22: return (uint64_t)is->claimed_ev.time_ms;
+    case 23: return (uint64_t)is->claimed_ev.ev_seq;
+    case 24: return (uint64_t)is->claimed_ev.ev_sak_gen;
     default: return 0;
     }
 }
 
 void dhw_is_set(InteractiveState *is, int field, uint64_t val) {
     switch (field) {
-    case 0: is->timer_redraw_pending = (int)val; break;
-    case 1: is->sak_hook = (int)val; break;
-    case 2: is->quit_requested = (int)val; break;
+    case 4: is->lock_completed_gen = (uint32_t)val; break;
+    case 5: ++is->route_commit_ok; break;
+    case 6: ++is->route_commit_drop; break;
+    case 10: is->quit_requested = (int)val; break;
+    case 13: is->lock_pending = (int)val; break;
+    case 15: is->sak_hook = (int)val; break;
+    case 16: is->timer_redraw_pending = (int)val; break;
     default: break;
     }
 }
 
-uint64_t dhw_gpu_get(const GpuState *gpu, int field) {
-    switch (field) {
-    case 0: return (uint64_t)gpu->flushes;
-    case 1: return (uint64_t)gpu->dropped_flushes;
-    case 2: return (uint64_t)gpu->last_ev_seq;
-    case 3: return gpu->last_strip_fnv;
-    default: return 0;
-    }
-}
-
-int dhw_snap_submit(InteractiveState *is, const GpuState *gpu, const char *name) {
+int dhw_snap_submit(InteractiveState *is, int have_scanout, uint32_t scanout_sak_gen,
+                    const uint8_t *scanout_rgb, const char *name) {
     if (is->snap_dir_fd < 0 || !is->snap_thread_started) return -1;
     uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
-    if (is->lock_pending || !gpu->have_scanout || gpu->scanout_sak_gen != cur_gen) return -2;
+    if (is->lock_pending || !have_scanout || !scanout_rgb || scanout_sak_gen != cur_gen) return -2;
     pthread_mutex_lock(&is->snap_mu);
     if (is->snap_busy || is->snap_done) { pthread_mutex_unlock(&is->snap_mu); return -3; }
-    memcpy(is->snap_rgb, gpu->scanout_rgb, (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u);
+    memcpy(is->snap_rgb, scanout_rgb, (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u);
     snprintf(is->snap_name, sizeof is->snap_name, "%s", name);
-    is->snap_job_sak_gen = gpu->scanout_sak_gen;
+    is->snap_job_sak_gen = scanout_sak_gen;
     int tgt = (is->snap_stall_post_load_ms > 0)
                   ? (int)(atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire) + 1u)
                   : 0;
