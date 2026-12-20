@@ -5,12 +5,12 @@
   (import compress_bytes :as b)
   (import zstd_fse :as f)
 
-  ;; Packed i32 lookup table maps each depth-bit prefix to (symbol * 16 + width), with an optional cached 2048-slot
-  ;; 2-symbol decode table: sym1(8) | sym2(8)<<8 | total_bits(4)<<16 | shift(8 or 16)<<24.
-  (struct Huff (depth i64) (tab i32-vec) (tab2 (? (i32-vec 2048))))
+  ;; Packed i32 lookup table maps each depth-bit prefix to (symbol * 16 + width), with optional cached 2048-slot
+  ;; 2-symbol decode and 6-cycle shift metadata tables.
+  (struct Huff (depth i64) (tab i32-vec) (tab2 (? (i32-vec 2048))) (meta2 (? (u8-vec 2048))))
 
   ;; An empty Huffman table prohibits treeless literals until initialized.
-  (def no-huff () -> Huff (make-huff 0 (i32-vec-make 0 0) nil))
+  (def no-huff () -> Huff (make-huff 0 (i32-vec-make 0 0) nil nil))
 
   ;; Unpacks direct four-bit weights in natural symbol order.
   (def- direct ((s str) (p i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
@@ -122,13 +122,19 @@
             (if (not (huff-gap-valid? rank1 gap))
               (values (no-huff) -1)
               (let ((tab (canonical ws n (fx- 64 (i64-clz gap)) depth (i32-vec-make size 0))))
-                (values (make-huff depth tab nil) p))))))))
+                (values (make-huff depth tab nil nil) p))))))))
 
-  ;; Pre-builds the cached 2048-slot 2-symbol lookup table on a valid Huffman tree (for prepared dictionaries).
+  ;; Pre-builds the cached 2048-slot 2-symbol lookup and shift-metadata tables on a valid Huffman tree.
   (def warm-huff ((tree Huff)) -> Huff
     (let ((d (huff-depth tree)))
-      (if (or (fx<= d 0) (not (null (huff-tab2 tree)))) tree
-        (make-huff d (huff-tab tree) (build-tab2 (huff-tab tree) (fx- 11 d) 0 (i32-vec-make 2048 0))))))
+      (cond ((fx<= d 0) tree)
+            ((not (null (huff-meta2 tree))) tree)
+            ((not (null (huff-tab2 tree)))
+             (let ((t2 (huff-tab2 tree)))
+               (if (null t2) tree
+                 (make-huff d (huff-tab tree) t2 (build-meta2 t2 0 (u8-vec-make 2048 0))))))
+            (t (let ((t2 (build-tab2 (huff-tab tree) (fx- 11 d) 0 (i32-vec-make 2048 0))))
+                 (make-huff d (huff-tab tree) t2 (build-meta2 t2 0 (u8-vec-make 2048 0))))))))
 
   ;; Decodes either Huffman tree header representation without reading past its enclosing section.
   (def read-huff ((s str) (p i64) (end i64)) -> (values Huff i64)
@@ -201,53 +207,20 @@
   (struct QuadEnd (a i64) (c i64) (d i64) (e i64) (end i64) (left i64) (last i64)
                   (depth i64) (mask i64) (orig i32-vec))
 
-  ;; One 4-stream X2 step using cached tab2 directly (zero build-meta2 for repeat/small blocks < 10 KiB).
-  (defmacro decode-quad-step-t2 (table out bA bC bD bE oa oc od oe nbA nbC nbD nbE noa noc nod noe nout body)
-    `(let* ((kA# (u64-shr ,bA 53)) (eA# (i32-vec-ref ,table (fxand (if (fixnump kA#) kA# 0) 2047)))
-            (,nbA (u64-shl ,bA (u64 (fxshr eA# 16))))
-            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,oa eA#)) (,noa (fx+ ,oa (fxand (fxshr eA# 27) 3)))
-            (kC# (u64-shr ,bC 53)) (eC# (i32-vec-ref ,table (fxand (if (fixnump kC#) kC# 0) 2047)))
-            (,nbC (u64-shl ,bC (u64 (fxshr eC# 16))))
-            ((o2# !u8-vec) (u8-vec-set-u16 o1# ,oc eC#)) (,noc (fx+ ,oc (fxand (fxshr eC# 27) 3)))
-            (kD# (u64-shr ,bD 53)) (eD# (i32-vec-ref ,table (fxand (if (fixnump kD#) kD# 0) 2047)))
-            (,nbD (u64-shl ,bD (u64 (fxshr eD# 16))))
-            ((o3# !u8-vec) (u8-vec-set-u16 o2# ,od eD#)) (,nod (fx+ ,od (fxand (fxshr eD# 27) 3)))
-            (kE# (u64-shr ,bE 53)) (eE# (i32-vec-ref ,table (fxand (if (fixnump kE#) kE# 0) 2047)))
-            (,nbE (u64-shl ,bE (u64 (fxshr eE# 16))))
-            ((,nout !u8-vec) (u8-vec-set-u16 o3# ,oe eE#)) (,noe (fx+ ,oe (fxand (fxshr eE# 27) 3))))
-       ,body))
-
-  ;; 4-way interleaved 5-lookup/refill directly on cached tab2 using pre-biased ap57 and (ap57|7)-tzcnt.
-  (defmacro decode-quad-x2-t2 (source table out ap cp dp ep oa oc od oe nap ncp ndp nep noa noc nod noe nout body)
-    `(let* ((bA0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,ap 3)) 1) (u64-and (u64-xor (u64 ,ap) 7) 7)))
-            (bC0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,cp 3)) 1) (u64-and (u64-xor (u64 ,cp) 7) 7)))
-            (bD0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,dp 3)) 1) (u64-and (u64-xor (u64 ,dp) 7) 7)))
-            (bE0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,ep 3)) 1) (u64-and (u64-xor (u64 ,ep) 7) 7))))
-       (decode-quad-step-t2 ,table ,out bA0# bC0# bD0# bE0# ,oa ,oc ,od ,oe bA1# bC1# bD1# bE1# pA1# pC1# pD1# pE1# o04#
-         (decode-quad-step-t2 ,table o04# bA1# bC1# bD1# bE1# pA1# pC1# pD1# pE1# bA2# bC2# bD2# bE2# pA2# pC2# pD2# pE2# o14#
-           (decode-quad-step-t2 ,table o14# bA2# bC2# bD2# bE2# pA2# pC2# pD2# pE2# bA3# bC3# bD3# bE3# pA3# pC3# pD3# pE3# o24#
-             (decode-quad-step-t2 ,table o24# bA3# bC3# bD3# bE3# pA3# pC3# pD3# pE3# bA4# bC4# bD4# bE4# pA4# pC4# pD4# pE4# o34#
-               (decode-quad-step-t2 ,table o34# bA4# bC4# bD4# bE4# pA4# pC4# pD4# pE4# bA5# bC5# bD5# bE5# ,noa ,noc ,nod ,noe ,nout
-                 (let* ((,nap (fx- (fxor ,ap 7) (i64-ctz bA5#)))
-                        (,ncp (fx- (fxor ,cp 7) (i64-ctz bC5#)))
-                        (,ndp (fx- (fxor ,dp 7) (i64-ctz bD5#)))
-                        (,nep (fx- (fxor ,ep 7) (i64-ctz bE5#))))
-                   ,body))))))))
-
-  ;; One 4-stream X2 step using split (tab2, meta2 2048B) for 6-cycle shift chain, 3 shifts/lookup, and zero BCE.
+  ;; One 4-stream X2 step using split (tab2, meta2 2048B) for 6-cycle shift chain, 2 shifts/lookup, and zero BCE.
   (defmacro decode-quad-step-m (table meta out bA bC bD bE oa oc od oe nbA nbC nbD nbE noa noc nod noe nout body)
     `(let* ((kA# (fxand (let ((u# (u64-shr ,bA 53))) (if (fixnump u#) u# 0)) 2047))
             (mA# (u8-vec-ref ,meta kA#)) (,nbA (u64-shl ,bA (u64 mA#)))
-            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,oa (i32-vec-ref ,table kA#))) (,noa (fx+ ,oa (fxand (fxshr mA# 6) 3)))
+            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,oa (i32-vec-ref ,table kA#))) (,noa (fx+ ,oa (fxshr mA# 6)))
             (kC# (fxand (let ((u# (u64-shr ,bC 53))) (if (fixnump u#) u# 0)) 2047))
             (mC# (u8-vec-ref ,meta kC#)) (,nbC (u64-shl ,bC (u64 mC#)))
-            ((o2# !u8-vec) (u8-vec-set-u16 o1# ,oc (i32-vec-ref ,table kC#))) (,noc (fx+ ,oc (fxand (fxshr mC# 6) 3)))
+            ((o2# !u8-vec) (u8-vec-set-u16 o1# ,oc (i32-vec-ref ,table kC#))) (,noc (fx+ ,oc (fxshr mC# 6)))
             (kD# (fxand (let ((u# (u64-shr ,bD 53))) (if (fixnump u#) u# 0)) 2047))
             (mD# (u8-vec-ref ,meta kD#)) (,nbD (u64-shl ,bD (u64 mD#)))
-            ((o3# !u8-vec) (u8-vec-set-u16 o2# ,od (i32-vec-ref ,table kD#))) (,nod (fx+ ,od (fxand (fxshr mD# 6) 3)))
+            ((o3# !u8-vec) (u8-vec-set-u16 o2# ,od (i32-vec-ref ,table kD#))) (,nod (fx+ ,od (fxshr mD# 6)))
             (kE# (fxand (let ((u# (u64-shr ,bE 53))) (if (fixnump u#) u# 0)) 2047))
             (mE# (u8-vec-ref ,meta kE#)) (,nbE (u64-shl ,bE (u64 mE#)))
-            ((,nout !u8-vec) (u8-vec-set-u16 o3# ,oe (i32-vec-ref ,table kE#))) (,noe (fx+ ,oe (fxand (fxshr mE# 6) 3))))
+            ((,nout !u8-vec) (u8-vec-set-u16 o3# ,oe (i32-vec-ref ,table kE#))) (,noe (fx+ ,oe (fxshr mE# 6))))
        ,body))
 
   ;; 4-way interleaved 5-lookup/refill using pre-biased ap57=(ap-57), (ap57|7)-tzcnt, and split (tab2, meta2 2048B).
@@ -288,63 +261,33 @@
             (,ncur (fx- (fxor ,cur 7) (i64-ctz b5#))))
        ,body))
 
-  ;; 4-way interleaved 4-lookup/refill (16 bytes/iter, max 44 + 7 = 51 <= 64 bits) X1 decoder using pre-biased ap57,
-  ;; (ap57|7)-tzcnt, unboxed u64 dword accumulation, and 4x u8-vec-set-u32.
-  (defmacro decode-quad-x1-4 (source table sh out left ap cp dp ep oa nap ncp ndp nep nout body)
-    `(let* ((sh# (u64 ,sh))
-            (bA0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,ap 3)) 1) (u64-and (u64-xor (u64 ,ap) 7) 7)))
-            (bC0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,cp 3)) 1) (u64-and (u64-xor (u64 ,cp) 7) 7)))
-            (bD0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,dp 3)) 1) (u64-and (u64-xor (u64 ,dp) 7) 7)))
-            (bE0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,ep 3)) 1) (u64-and (u64-xor (u64 ,ep) 7) 7)))
-            ;; Step 0
-            (kA0# (u64-and (u64-shr bA0# sh#) 2047)) (eA0# (i32-vec-ref ,table (if (fixnump kA0#) kA0# 0)))
-            (bA1# (u64-shl bA0# (u64 (fxand eA0# 15)))) (wA0# (u64-shr (u64 eA0#) 4))
-            (kC0# (u64-and (u64-shr bC0# sh#) 2047)) (eC0# (i32-vec-ref ,table (if (fixnump kC0#) kC0# 0)))
-            (bC1# (u64-shl bC0# (u64 (fxand eC0# 15)))) (wC0# (u64-shr (u64 eC0#) 4))
-            (kD0# (u64-and (u64-shr bD0# sh#) 2047)) (eD0# (i32-vec-ref ,table (if (fixnump kD0#) kD0# 0)))
-            (bD1# (u64-shl bD0# (u64 (fxand eD0# 15)))) (wD0# (u64-shr (u64 eD0#) 4))
-            (kE0# (u64-and (u64-shr bE0# sh#) 2047)) (eE0# (i32-vec-ref ,table (if (fixnump kE0#) kE0# 0)))
-            (bE1# (u64-shl bE0# (u64 (fxand eE0# 15)))) (wE0# (u64-shr (u64 eE0#) 4))
-            ;; Step 1
-            (kA1# (u64-and (u64-shr bA1# sh#) 2047)) (eA1# (i32-vec-ref ,table (if (fixnump kA1#) kA1# 0)))
-            (bA2# (u64-shl bA1# (u64 (fxand eA1# 15)))) (wA1# (u64-or wA0# (u64-shl (u64-shr (u64 eA1#) 4) 8)))
-            (kC1# (u64-and (u64-shr bC1# sh#) 2047)) (eC1# (i32-vec-ref ,table (if (fixnump kC1#) kC1# 0)))
-            (bC2# (u64-shl bC1# (u64 (fxand eC1# 15)))) (wC1# (u64-or wC0# (u64-shl (u64-shr (u64 eC1#) 4) 8)))
-            (kD1# (u64-and (u64-shr bD1# sh#) 2047)) (eD1# (i32-vec-ref ,table (if (fixnump kD1#) kD1# 0)))
-            (bD2# (u64-shl bD1# (u64 (fxand eD1# 15)))) (wD1# (u64-or wD0# (u64-shl (u64-shr (u64 eD1#) 4) 8)))
-            (kE1# (u64-and (u64-shr bE1# sh#) 2047)) (eE1# (i32-vec-ref ,table (if (fixnump kE1#) kE1# 0)))
-            (bE2# (u64-shl bE1# (u64 (fxand eE1# 15)))) (wE1# (u64-or wE0# (u64-shl (u64-shr (u64 eE1#) 4) 8)))
-            ;; Step 2
-            (kA2# (u64-and (u64-shr bA2# sh#) 2047)) (eA2# (i32-vec-ref ,table (if (fixnump kA2#) kA2# 0)))
-            (bA3# (u64-shl bA2# (u64 (fxand eA2# 15)))) (wA2# (u64-or wA1# (u64-shl (u64-shr (u64 eA2#) 4) 16)))
-            (kC2# (u64-and (u64-shr bC2# sh#) 2047)) (eC2# (i32-vec-ref ,table (if (fixnump kC2#) kC2# 0)))
-            (bC3# (u64-shl bC2# (u64 (fxand eC2# 15)))) (wC2# (u64-or wC1# (u64-shl (u64-shr (u64 eC2#) 4) 16)))
-            (kD2# (u64-and (u64-shr bD2# sh#) 2047)) (eD2# (i32-vec-ref ,table (if (fixnump kD2#) kD2# 0)))
-            (bD3# (u64-shl bD2# (u64 (fxand eD2# 15)))) (wD2# (u64-or wD1# (u64-shl (u64-shr (u64 eD2#) 4) 16)))
-            (kE2# (u64-and (u64-shr bE2# sh#) 2047)) (eE2# (i32-vec-ref ,table (if (fixnump kE2#) kE2# 0)))
-            (bE3# (u64-shl bE2# (u64 (fxand eE2# 15)))) (wE2# (u64-or wE1# (u64-shl (u64-shr (u64 eE2#) 4) 16)))
-            ;; Step 3 + late oc/od/oe + 4x u32 stores + sentinel ctz cursor update
-            (kA3# (u64-and (u64-shr bA3# sh#) 2047)) (eA3# (i32-vec-ref ,table (if (fixnump kA3#) kA3# 0)))
-            (bA4# (u64-shl bA3# (u64 (fxand eA3# 15))))
-            (vA# (let ((u# (u64-and (u64-or wA2# (u64-shl (u64-shr (u64 eA3#) 4) 24)) 4294967295))) (if (fixnump u#) u# 0)))
-            ((o1# !u8-vec) (u8-vec-set-u32 ,out ,oa vA#)) (oc# (fx+ ,oa ,left))
-            (kC3# (u64-and (u64-shr bC3# sh#) 2047)) (eC3# (i32-vec-ref ,table (if (fixnump kC3#) kC3# 0)))
-            (bC4# (u64-shl bC3# (u64 (fxand eC3# 15))))
-            (vC# (let ((u# (u64-and (u64-or wC2# (u64-shl (u64-shr (u64 eC3#) 4) 24)) 4294967295))) (if (fixnump u#) u# 0)))
-            ((o2# !u8-vec) (u8-vec-set-u32 o1# oc# vC#)) (od# (fx+ oc# ,left))
-            (kD3# (u64-and (u64-shr bD3# sh#) 2047)) (eD3# (i32-vec-ref ,table (if (fixnump kD3#) kD3# 0)))
-            (bD4# (u64-shl bD3# (u64 (fxand eD3# 15))))
-            (vD# (let ((u# (u64-and (u64-or wD2# (u64-shl (u64-shr (u64 eD3#) 4) 24)) 4294967295))) (if (fixnump u#) u# 0)))
-            ((o3# !u8-vec) (u8-vec-set-u32 o2# od# vD#)) (oe# (fx+ od# ,left))
-            (kE3# (u64-and (u64-shr bE3# sh#) 2047)) (eE3# (i32-vec-ref ,table (if (fixnump kE3#) kE3# 0)))
-            (bE4# (u64-shl bE3# (u64 (fxand eE3# 15))))
-            (vE# (let ((u# (u64-and (u64-or wE2# (u64-shl (u64-shr (u64 eE3#) 4) 24)) 4294967295))) (if (fixnump u#) u# 0)))
-            ((,nout !u8-vec) (u8-vec-set-u32 o3# oe# vE#))
-            (,nap (fx- (fxor ,ap 7) (i64-ctz bA4#)))
-            (,ncp (fx- (fxor ,cp 7) (i64-ctz bC4#)))
-            (,ndp (fx- (fxor ,dp 7) (i64-ctz bD4#)))
-            (,nep (fx- (fxor ,ep 7) (i64-ctz bE4#))))
+  ;; Single-lane 4-lookup/refill helper using pre-biased cur57=(cur-57) and sentinel ctz (uses only 2 live scratch GPRs).
+  (defmacro decode-x1-lane4 (source table shu out cur op ncur nout body)
+    `(let* ((b0# (u64-shl (u64-or (bytes-u64-at ,source (fxshr ,cur 3)) 1) (u64-and (u64-xor (u64 ,cur) 7) 7)))
+            (k0# (u64-and (u64-shr b0# ,shu) 2047)) (e0# (i32-vec-ref ,table (if (fixnump k0#) k0# 0)))
+            (b1# (u64-shl b0# (u64 (fxand e0# 15)))) (w0# (u64-shr (u64 e0#) 4))
+            (k1# (u64-and (u64-shr b1# ,shu) 2047)) (e1# (i32-vec-ref ,table (if (fixnump k1#) k1# 0)))
+            (b2# (u64-shl b1# (u64 (fxand e1# 15)))) (w1# (u64-or w0# (u64-shl (u64-shr (u64 e1#) 4) 8)))
+            (k2# (u64-and (u64-shr b2# ,shu) 2047)) (e2# (i32-vec-ref ,table (if (fixnump k2#) k2# 0)))
+            (b3# (u64-shl b2# (u64 (fxand e2# 15)))) (w2# (u64-or w1# (u64-shl (u64-shr (u64 e2#) 4) 16)))
+            (k3# (u64-and (u64-shr b3# ,shu) 2047)) (e3# (i32-vec-ref ,table (if (fixnump k3#) k3# 0)))
+            (b4# (u64-shl b3# (u64 (fxand e3# 15))))
+            (v# (let ((u# (u64-and (u64-or w2# (u64-shl (u64-shr (u64 e3#) 4) 24)) 4294967295))) (if (fixnump u#) u# 0)))
+            ((,nout !u8-vec) (u8-vec-set-u32 ,out ,op v#))
+            (,ncur (fx- (fxor ,cur 7) (i64-ctz b4#))))
        ,body))
+
+  ;; Spill-free 4-stream X1 16B/iter decoder: retires each lane's (b, w) scratch registers before starting the next lane.
+  (defmacro decode-quad-x1-4 (source table sh out left ap cp dp ep oa nap ncp ndp nep nout body)
+    `(let ((sh# (u64 ,sh)))
+       (decode-x1-lane4 ,source ,table sh# ,out ,ap ,oa ,nap o1#
+         (let ((oc# (fx+ ,oa ,left)))
+           (decode-x1-lane4 ,source ,table sh# o1# ,cp oc# ,ncp o2#
+             (let ((od# (fx+ oc# ,left)))
+               (decode-x1-lane4 ,source ,table sh# o2# ,dp od# ,ndp o3#
+                 (let ((oe# (fx+ od# ,left)))
+                   (decode-x1-lane4 ,source ,table sh# o3# ,ep oe# ,nep ,nout
+                     ,body)))))))))
 
   ;; Register-lean 1-lane X1 decoder: accumulates 4-byte word in unboxed u64 and updates cur incrementally.
   (defmacro decode-lane-x1 (source table sh out cur op ncur nout body)
@@ -538,24 +481,9 @@
                (oa1 (u8-vec-u32-at o0 (fx- u 4))))
           (quad4-x1-tails-u8 s qe ap1 cp1 dp1 ep1 oa1 o0)))))
 
-  ;; Tail-recursive, zero-BCE (i32-vec 2048), 5-lookup/refill 4-stream X2 decoder directly on cached tab2 (< 10 KiB).
-  (def- quad4-x2-t2 ((s str) (tab2 (i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
-                     (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
-    (let* ((sd (fx- se left)) (sc (fx- sd left)) (sa (fx- sc left))
-           (oa (fxand oac 1048575)) (oc (fxand (fxshr oac 20) 1048575))
-           (od (fxand ode 1048575)) (oe (fxand (fxshr ode 20) 1048575)))
-      (if (and (fx<= oa sa) (fx<= oc sc)
-               (fx<= od sd) (fx<= oe se)
-               (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxshr ac64 30))
-               (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxshr de64 30)))
-        (decode-quad-x2-t2 s tab2 out ap cp dp ep oa oc od oe ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 o4
-          (quad4-x2-t2 s tab2 left se ac64 de64 ap1 cp1 dp1 ep1
-                       (fxor oa1 (fxshl oc1 20)) (fxor od1 (fxshl oe1 20)) o4))
-        (quad4-exit out ap cp dp ep oac ode))))
-
   ;; Tail-recursive, zero-BCE (i32-vec 2048)+(u8-vec 2048), 5-lookup/refill 4-stream X2 Huffman decoder.
   ;; Since last <= left (0 <= left-last <= 3), sd=se-left, sc=sd-left, sa=sc-left stay <= true stream ends - 10
-  ;; while proving oa..oe <= se <= out.len-74 to BCE in 14 params (6-cycle shlx, 3 shifts/lookup, zero bD spill).
+  ;; while proving oa..oe <= se <= out.len-74 to BCE in 14 params (6-cycle shlx, 2 shifts/lookup, zero bD spill).
   (def- quad4-x2 ((s str) (tab2 (i32-vec 2048)) (meta2 (u8-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
     (let* ((sd (fx- se left)) (sc (fx- sd left)) (sa (fx- sc left))
@@ -579,9 +507,10 @@
       (quad4-exit buf ap cp dp ep oac ode)
       (quad4-x2 s tab2 meta2 left se ac64 de64 ap cp dp ep oac ode buf)))
 
-  ;; Launches leaf quad4-x2 (with 6-cycle meta2 for >= 10 KiB blocks, else direct tab2) into reusable !u8-vec.
+  ;; Launches leaf quad4-x2 using cached meta2 (or building once on fallback) into reusable !u8-vec.
   (def- quad4-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
-                        (ap i64) (cp i64) (dp i64) (ep i64) (tab2 (i32-vec 2048))
+                        (ap i64) (cp i64) (dp i64) (ep i64)
+                        (tab2 (i32-vec 2048)) (meta2 (? (u8-vec 2048)))
                         (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (se (fx- total 10))
@@ -599,12 +528,10 @@
                 (fx> (fx* left 3) total)
                 (fx> se (fx- (u8-vec-len buf) 74)))
           (quad4-tails-u8 s tab2 qe ap cp dp ep 0 left (fxshl left 1) (fx* left 3) buf)
-          (let* (((o0 !u8-vec)
-                  (if (fx>= total 10240)
-                    (quad4-meta2-go s tab2 (build-meta2 tab2 0 (u8-vec-make 2048 0)) left se ac64 de64
-                                    (fx- ap 57) (fx- cp 57) (fx- dp 57) (fx- ep 57) oac0 ode0 buf)
-                    (quad4-x2-t2 s tab2 left se ac64 de64
-                                 (fx- ap 57) (fx- cp 57) (fx- dp 57) (fx- ep 57) oac0 ode0 buf)))
+          (let* ((m2 (if (null meta2) (build-meta2 tab2 0 (u8-vec-make 2048 0)) meta2))
+                 ((o0 !u8-vec)
+                  (quad4-meta2-go s tab2 m2 left se ac64 de64
+                                  (fx- ap 57) (fx- cp 57) (fx- dp 57) (fx- ep 57) oac0 ode0 buf))
                  (u (u8-vec-len o0))
                  (ap1 (u8-vec-u32-at o0 (fx- u 32)))
                  (cp1 (u8-vec-u32-at o0 (fx- u 28)))
@@ -672,17 +599,27 @@
                      (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n buf0)
                      (quad4-x1-start-u8 s a c d e end ap cp dp ep depth mask tab k last buf0)))
                   (t
-                   (quad4-start-u8 s a c d e end ap cp dp ep tab2 depth mask tab k last buf0))))))))))
+                   (quad4-start-u8 s a c d e end ap cp dp ep tab2 (huff-meta2 tree) depth mask tab k last buf0))))))))))
 
-  ;; Copies n bytes from string s[q..q+n) into reusable padded !u8-vec (zero-alloc for short spans).
+  ;; Zero-alloc PWF-hoisted copy of n bytes from s[q..q+n) directly into reusable padded !u8-vec (8x u32 / 32B unrolled).
   (def- raw-to-u8 ((s str) (q i64) (n i64) (dst !u8-vec) (i i64)) -> !u8-vec
     (cond
-      ((fx>= (fx- n i) 64) (u8-vec-copy-str dst i (sub s (fx+ q i) (fx+ q n))))
+      ((fx<= (fx+ i 32) n)
+       (let* ((p (fx+ q i))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst i (bytes-u32-at s p)))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ i 4) (bytes-u32-at s (fx+ p 4))))
+              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ i 8) (bytes-u32-at s (fx+ p 8))))
+              ((d4 !u8-vec) (u8-vec-set-u32 d3 (fx+ i 12) (bytes-u32-at s (fx+ p 12))))
+              ((d5 !u8-vec) (u8-vec-set-u32 d4 (fx+ i 16) (bytes-u32-at s (fx+ p 16))))
+              ((d6 !u8-vec) (u8-vec-set-u32 d5 (fx+ i 20) (bytes-u32-at s (fx+ p 20))))
+              ((d7 !u8-vec) (u8-vec-set-u32 d6 (fx+ i 24) (bytes-u32-at s (fx+ p 24))))
+              ((d8 !u8-vec) (u8-vec-set-u32 d7 (fx+ i 28) (bytes-u32-at s (fx+ p 28)))))
+         (raw-to-u8 s q n d8 (fx+ i 32))))
       ((fx<= (fx+ i 4) n) (raw-to-u8 s q n (u8-vec-set-u32 dst i (bytes-u32-at s (fx+ q i))) (fx+ i 4)))
       ((fx< i n) (raw-to-u8 s q n (u8-vec-set dst i (byte s (fx+ q i))) (fx+ i 1)))
       (t dst)))
 
-  ;; Parses literal header and (if kind == 2) Huffman tree + adaptive X2 tab2 warmup without touching the literal buffer.
+  ;; Parses literal header and (if kind == 2) Huffman tree + adaptive X2 tab2/meta2 warmup without touching the literal buffer.
   ;; Returns (err, kind, fmt, data-start, next-pos, lit-len, tree); negative next-pos signals max-out limit exceeded.
   (def parse-literals-hdr ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 i64 i64 i64 i64 Huff)
     (if (or (fx< p 0) (fx>= p end) (fx> end (len s)))
@@ -704,11 +641,17 @@
                        (if (or (fx< start 0) (fx= (huff-depth tree) 0))
                          (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
                          (let* ((cached (huff-tab2 tree))
-                                (want-x2 (and (null cached) (or (fx>= n 8192) (and (fx= kind 3) (fx>= n 512))) (or (fx= fmt 0) (fx< r 134217720))))
-                                (tree2 (if want-x2
-                                         (make-huff (huff-depth tree) (huff-tab tree)
-                                           (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0)))
-                                         tree)))
+                                (ok-x2 (or (fx= fmt 0) (fx< r 134217720)))
+                                (want-m2 (and ok-x2 (fx> fmt 0)))
+                                (tree2 (cond
+                                         ((and (null cached) ok-x2 (or (fx>= n 4096) (and (fx= kind 3) (fx>= n 512))))
+                                          (let ((t2 (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0))))
+                                            (make-huff (huff-depth tree) (huff-tab tree) t2
+                                                       (if want-m2 (build-meta2 t2 0 (u8-vec-make 2048 0)) nil))))
+                                         ((and (not (null cached)) (null (huff-meta2 tree)) want-m2)
+                                          (make-huff (huff-depth tree) (huff-tab tree) cached
+                                                     (build-meta2 cached 0 (u8-vec-make 2048 0))))
+                                         (t tree))))
                            (values "" kind fmt start r n tree2)))))))))))
 
   ;; Decodes parsed literals directly into caller-owned reusable affine !u8-vec (returns len == 0 on Huffman error).
