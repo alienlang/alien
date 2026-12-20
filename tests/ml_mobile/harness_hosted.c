@@ -118,6 +118,8 @@ unsigned long hx_getauxval(unsigned long type) {
 #endif
 }
 
+#ifndef AMPK_HOSTED_NO_MAIN
 int main(int argc, char **argv) {
     return hx_main(argc, argv);
 }
+#endif
