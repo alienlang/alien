@@ -1,0 +1,49 @@
+#!/bin/sh
+# Alien pre-commit hook: catches deterministic violations on staged index changes immediately at `git commit` time.
+# Enable once per clone/worktree via: make install-hooks (installs immutable hooks, full 4-binary toolchain
+# alien-compiler/alien/alien-run/alien-fmt, and trusted bootstrap lib/+tools/scripts/ outside the working tree).
+# Restricts PATH before the first external command and pins refs/remotes/origin/main once to a single 40-hex SHA.
+set -eu
+export PATH="/usr/bin:/bin"
+HOOK_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+for bin in alien-compiler alien alien-run alien-fmt; do
+  if [ ! -x "$HOOK_DIR/$bin" ]; then
+    echo "pre-commit: trusted $HOOK_DIR/$bin missing; re-run 'make install-hooks' from a trusted checkout" >&2
+    exit 1
+  fi
+done
+export ALIEN_TRUSTED_BIN_DIR="$HOOK_DIR"
+export ALIEN_TRUSTED_RUN="$HOOK_DIR/alien-run"
+export ALIEN_TRUSTED_FMT="$HOOK_DIR/alien-fmt"
+export PATH="$HOOK_DIR:/usr/bin:/bin"
+TRUSTED_REF_SHA=$(git -c core.hooksPath=/dev/null show-ref --verify --hash "refs/remotes/origin/main" 2>/dev/null || true)
+TRUSTED_SHA=""
+if [ -n "$TRUSTED_REF_SHA" ]; then
+  TRUSTED_SHA=$(git -c core.hooksPath=/dev/null rev-parse --verify --end-of-options "${TRUSTED_REF_SHA}^{commit}" 2>/dev/null || true)
+fi
+if [ -z "$TRUSTED_SHA" ]; then
+  echo "pre-commit: cannot resolve exact trusted ref refs/remotes/origin/main (run 'git fetch origin main')" >&2
+  exit 1
+fi
+TRUSTED_DIR=""
+cleanup() {
+  if [ -n "$TRUSTED_DIR" ] && [ -d "$TRUSTED_DIR" ]; then
+    rm -rf "$TRUSTED_DIR"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+if git -c core.hooksPath=/dev/null cat-file -e "${TRUSTED_SHA}:tools/scripts/check_pre_push.aln" 2>/dev/null; then
+  TRUSTED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/precommit-trusted-XXXXXX")
+  git -c core.hooksPath=/dev/null archive "$TRUSTED_SHA" -- lib tools/scripts/check_pre_push.aln | tar -xf - -C "$TRUSTED_DIR"
+  GATE_LIB="$TRUSTED_DIR/lib"
+  GATE_SCRIPT="$TRUSTED_DIR/tools/scripts/check_pre_push.aln"
+elif [ -f "$HOOK_DIR/tools/scripts/check_pre_push.aln" ] && [ -d "$HOOK_DIR/lib" ]; then
+  GATE_LIB="$HOOK_DIR/lib"
+  GATE_SCRIPT="$HOOK_DIR/tools/scripts/check_pre_push.aln"
+else
+  echo "pre-commit: trusted check_pre_push.aln missing from both $TRUSTED_SHA and $HOOK_DIR; re-run 'make install-hooks'" >&2
+  exit 1
+fi
+"$HOOK_DIR/alien-run" --lib-dir "$GATE_LIB" "$GATE_SCRIPT" --staged --trusted-ref "$TRUSTED_SHA"
