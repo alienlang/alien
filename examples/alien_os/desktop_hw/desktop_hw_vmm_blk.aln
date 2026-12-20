@@ -2,13 +2,8 @@
 ;;; dirfd-pinned atomic fsync persistence (replacing desktop_hw_vmm_blk.c).
 
 (module desktop_hw_vmm_blk
+  (import desktop_hw_vmm_posix :as posix)
   (export BlkSt BlkSt-ok blk-init! blk-cleanup! handle-blk-mmio!)
-
-  (extern-c c-blk-open-dir "dhw_blk_open_dir" ((dir c-str)) -> i32)
-  (extern-c c-blk-load-at "dhw_blk_load_at" ((dirfd i32) (base c-str) (buf c-ptr) (max-sz u64)) -> i32)
-  (extern-c c-blk-flush-at "dhw_blk_flush_at" ((dirfd i32) (base c-str) (buf c-ptr) (n u64)) -> i32)
-  (extern-c c-close-fd "dhw_close_fd" ((fd i32)) -> void)
-  (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
 
   ;; Pure-Alien VirtIO-Blk device state (regs: 0=dirfd, 8=capacity, 16=cur_sector, 24=buf_gpa,
   ;; 32=last_status, 40=read_cnt, 48=write_cnt, 56=flush_cnt, 64=dirty).
@@ -58,11 +53,6 @@
           (cons nil (cons "" ""))
           (cons t (cons dir base))))))
 
-  ;; Convert a POSIX errno value into a non-null error string via strerror.
-  (def- err-str ((e i64)) -> str !ffi
-    (let ((s (ffi-read-cstr (c-strerror e) 128)))
-      (if (stringp s) s "unknown error")))
-
   ;; Initialize VirtIO-Blk state: pin no-symlink parent dirfd and load existing regular image if present.
   (def blk-init! ((image-path str)) -> BlkSt (!io !ffi)
     (let ((regs (ffi-alloc-buf 72)))
@@ -78,21 +68,21 @@
               (make-BlkSt nil 0 0 ""))
             (let* ((dir (car (cdr sp)))
                    (base (cdr (cdr sp)))
-                   (dirfd (c-blk-open-dir dir)))
+                   (dirfd (posix/open-dir dir)))
               (if (fx< dirfd 0)
-                (let ((emsg (if (fx< dirfd -1) (err-str (fx- 0 dirfd)) "invalid path")))
+                (let ((emsg (if (fx< dirfd -1) (posix/err-str (fx- 0 dirfd)) "invalid path")))
                   (print-err (cat "desktop_hw_vmm: cannot open --blk-image parent dir " dir ": " emsg))
                   (ffi-free-buf regs 72)
                   (make-BlkSt nil 0 0 ""))
                 (let* ((disk-bytes 131072)
                        (buf (ffi-alloc-buf disk-bytes))
-                       (lrc (c-blk-load-at dirfd base buf disk-bytes)))
+                       (lrc (posix/blk-load-at dirfd base buf disk-bytes)))
                   (if (not (fx= lrc 0))
                     (let ((emsg (if (fx< lrc -100)
-                                  (cat ": " (err-str (fx- (fx- 0 lrc) 100)))
+                                  (cat ": " (posix/err-str (fx- (fx- 0 lrc) 100)))
                                   " (must be a regular aligned file <= 128 KiB)")))
                       (print-err (cat "desktop_hw_vmm: invalid or unreadable --blk-image " image-path emsg))
-                      (c-close-fd dirfd)
+                      (posix/close-fd dirfd)
                       (ffi-free-buf buf disk-bytes)
                       (ffi-free-buf regs 72)
                       (make-BlkSt nil 0 0 ""))
@@ -105,7 +95,7 @@
   (def blk-cleanup! ((b BlkSt)) -> bool !ffi
     (if (not (= (BlkSt-regs b) 0))
       (let ((dirfd (bget b 0)))
-        (if (fx>= dirfd 0) (c-close-fd dirfd) nil)
+        (if (fx>= dirfd 0) (posix/close-fd dirfd) nil)
         (ffi-free-buf (BlkSt-regs b) 72))
       nil)
     (if (not (= (BlkSt-disk-buf b) 0)) (ffi-free-buf (BlkSt-disk-buf b) 131072) nil)
@@ -118,12 +108,13 @@
       (cond
         ((or (= buf 0) (fx= cap 0)) (bset b 32 1) 0)
         ((fx= cmd 3)
-         (let ((frc (c-blk-flush-at (bget b 0) (BlkSt-base-name b) buf (fx* cap 512))))
-           (if (not (fx= frc 0))
+         (let* ((fc (bget b 56))
+                (ok (posix/atomic-write-at (bget b 0) (BlkSt-base-name b) buf (fx* cap 512) fc)))
+           (if (not ok)
              (progn (bset b 32 3) 0)
              (progn
                (bset b 64 0)
-               (bset b 56 (fxand (fx+ (bget b 56) 1) 4294967295))
+               (bset b 56 (fxand (fx+ fc 1) 4294967295))
                (bset b 32 0)
                0))))
         ((and (not (fx= cmd 1)) (not (fx= cmd 2))) (bset b 32 4) 0)

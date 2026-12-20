@@ -9,8 +9,9 @@
     com1-init com1-with-exchanges com1-reset-lsr-polls com1-snapshot-clean com1-sync-c-flags
     com1-handle-io com1-cur-ex-done-p)
 
+  (import kvm_boot_sys :as ksys)
+
   (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
-  (extern-c c-poll-stdin "kb_poll_stdin" ((timeout-ms i32) (buf c-ptr) (cap u64)) -> i64)
 
   ;; One step in a benchmark or warm-audit serial exchange plan.
   (struct ExchangeStep
@@ -278,7 +279,7 @@
              (cap (if (fx> avail-space 4096) 4096 avail-space)))
         (if (or (fx<= cap 0) (= poll-buf 0))
           (cons (if (= poll-buf 0) 3 0) u)
-          (let ((got (c-poll-stdin timeout-ms poll-buf cap)))
+          (let ((got (ksys/poll-stdin timeout-ms poll-buf cap)))
             (cond
               ((fx> got 0)
                (let* ((s (ffi-read-str poll-buf got))

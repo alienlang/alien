@@ -36,6 +36,12 @@
      (list 'progn
            (xa-sk-emit-str (nth 1 x) (nth 2 x) (cat " " (nth 3 x) "=") 0 nil)
            (list 'set! (nth 2 x) (list 'call-leaf 'sk_put_u64 (nth 1 x) (nth 2 x) (xa-sk-expand (nth 4 x))))))
+    ((eq (car x) 'req!)
+     (list 'call-leaf 'sk_req (nth 1 x) (xa-sk-expand (nth 2 x)) (xa-sk-expand (nth 3 x))
+           (list 'bit-or (xa-sk-expand (nth 4 x)) (list 'shl (xa-sk-expand (nth 5 x)) 8))
+           (xa-sk-expand (nth 6 x))))
+    ((eq (car x) 'void!)
+     (list 'let* (list (list '_v 'i64 (xa-sk-expand (nth 1 x)))) '(set! _v 0)))
     ((eq (car x) 'eq-tok?) (xa-sk-eq-tok (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x) 0 nil))
     (t (xa-sk-expand-list x nil))))
 
@@ -276,9 +282,11 @@
       (let* ((tk i64 0)
              (nc i64 0)
              (n i64 (len cmd))
-             (i i64 0))
+             (s0 i64 (load-u64 out 0))
+             (i i64 s0))
+        (if (or (< s0 0) (>= s0 n)) (return -1))
         (while (and (< i n) (!= (at cmd i) 0))
-          (let* ((at0 i64 (if (or (= i 0) (= (at cmd (- i 1)) 32)) 1 0)))
+          (let* ((at0 i64 (if (or (= i s0) (= (at cmd (- i 1)) 32)) 1 0)))
             (if (= at0 1)
               (let* ((j i64 -1)
                      (which i64 0))
@@ -1215,7 +1223,7 @@
         (put-u64! pcs (+ off 64) ok)
         (return ok)))))
 
-;; Combined freestanding smp_kernel auxiliary leaf source list (40 leaves).
+;; Combined freestanding smp_kernel auxiliary + BSP control-plane leaf source list (59 leaves).
 (def xa-sk-leaves-src ()
   (xa-sk-expand
     (append (xa-sk-fmt-src)
@@ -1229,16 +1237,13 @@
                                                                     (append (xa-sk-prot-src)
                                                                             (append (xa-sk-net-src)
                                                                                     (append (xa-sk-hw-src)
-                                                                                            (xa-sk-hw2-src))))))))))))))
+                                                                                            (append (xa-sk-hw2-src)
+                                                                                                    (xa-sk-ctrl-src)))))))))))))))
 
 ;; Public exported ABI symbols of smp-kernel-leaves.o called from smp_kernel.c.
 (def xa-sk-exports ()
-  '("sk_aln_wx_pt" "sk_aln_wx_pd" "sk_aln_parse_boot" "sk_aln_st_reset" "sk_aln_trap_classify"
-    "sk_aln_fmt_trap" "sk_aln_parse_cmd" "sk_aln_dom_setup" "sk_aln_sort_u64_stats"
-    "sk_aln_shoot_ops" "sk_aln_fmt_shoot" "sk_aln_sched_collect" "sk_aln_sched_fmt_doms"
-    "sk_aln_sched_fmt_tail" "sk_aln_witness_report" "sk_aln_fmt_boot" "sk_aln_prot_report"
-    "sk_aln_net_ops" "sk_aln_init_cpu_tables" "sk_aln_init_idt" "sk_aln_record_cpu_prot"
-    "sk_aln_lapic_op" "sk_aln_check_nmi_ist"))
+  '("sk_aln_init_idt" "sk_aln_init_cpu_tables" "sk_aln_lapic_op" "sk_aln_record_cpu_prot"
+    "sk_aln_trap_classify" "sk_aln_fmt_trap" "sk_aln_ctrl_step"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits smp-kernel-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-sk (raw wrapper dump) !fs-rw

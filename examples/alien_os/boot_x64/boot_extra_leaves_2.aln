@@ -1,0 +1,845 @@
+;;; examples/alien_os/boot_x64/boot_extra_leaves_2.aln -- Companion freestanding Typed Alien-S
+;;; Ring-0 leaves for AlienFS get/list, unified PVH boot verification, guest shell dispatch and
+;;; formatting, and user-domain orchestration (all --strict-unpriv MIR verified).
+
+;; Build a Typed Alien-S expression matching slice `buf[start..end)` against ASCII string `s`.
+(def xa-s-eq-span-acc (buf start s i acc)
+  (if (>= i (len s))
+    (if (= (len s) 1) (car acc) (cons 'and (reverse acc)))
+    (xa-s-eq-span-acc buf start s (+ i 1)
+      (cons (list '= (list 'at buf (if (= i 0) start (list '+ start i))) (byte s i)) acc))))
+
+;; Build a Typed Alien-S boolean expression matching `buf[start..start+n)` against ASCII `s`.
+(def xa-s-eq-span (buf start n s)
+  (list 'and (list '= n (len s)) (xa-s-eq-span-acc buf start s 0 nil)))
+
+;; Build a Typed Alien-S span-based command classifier body from an alist of `(name . code)`.
+(def xa-s-span-dispatch-acc (buf start n pairs acc)
+  (if (null pairs)
+    (cons 'progn (reverse (cons '(return 0) acc)))
+    (let ((p (car pairs)))
+      (xa-s-span-dispatch-acc buf start n (cdr pairs)
+        (cons (list 'if (xa-s-eq-span buf start n (car p)) (list 'return (cdr p))) acc)))))
+
+;; Emit a Typed Alien-S statement writing ASCII `s` at `dst[base+pos..]` and advancing `pos`.
+(def xa-s-put-str-at-acc (dst base pos s i acc)
+  (if (>= i (len s))
+    (list 'progn
+      (list 'if (list 'or (list '< pos 0) (list '> (list '+ base (list '+ pos (len s))) (list 'len dst)))
+        '(return -1))
+      (cons 'progn (reverse (cons (list 'set! pos (list '+ pos (len s))) acc))))
+    (xa-s-put-str-at-acc dst base pos s (+ i 1)
+      (cons (list 'put! dst (list '+ base (list '+ pos i)) (byte s i)) acc))))
+
+;; Emit a Typed Alien-S statement storing ASCII `s` into `ctx.out` (base 384) and setting act[0]=0, act[1]=len.
+(def xa-s-ctx-err (ctx s)
+  (let ((full (cat "error: " s "\n")))
+    (list 'let* '((pos i64 0))
+      (xa-s-put-str-at-acc ctx 384 'pos full 0 nil)
+      (list 'put-u64! ctx 0 0)
+      (list 'put-u64! ctx 8 'pos)
+      '(return 0))))
+
+;; Emit a Typed Alien-S statement storing ASCII `s` into `ctx.out` (base 384) and setting act[0]=act_code, act[1]=len.
+(def xa-s-ctx-msg (ctx act-code s)
+  (list 'let* '((pos i64 0))
+    (xa-s-put-str-at-acc ctx 384 'pos s 0 nil)
+    (list 'put-u64! ctx 0 act-code)
+    (list 'put-u64! ctx 8 'pos)
+    '(return 0)))
+
+;; AlienFS v1 combined get-copy and state-checked list leaves.
+(def xa-boot-afs2-src ()
+  '(;; Look up key across active entry slots (len(entries) / 292 <= 127) and copy value into out.
+    (def afs_aln_get_copy ((entries (slice u8)) (key (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((elen i64 (len entries))
+             (cap_e i64 (if (> elen 37084) 37084 elen))
+             (hi0 i64 (shr (* cap_e 3592) 20))
+             (hi i64 (if (> (* hi0 292) cap_e) (- hi0 1) hi0))
+             (idx i64 (call-leaf afs_aln_get_lookup entries key hi)))
+        (if (< idx 0) (return idx))
+        (let* ((base i64 (* idx 292))
+               (vlen i64 (load-u16 entries (+ base 288))))
+          (if (< (len out) vlen) (return -28))
+          (let* ((i i64 0))
+            (while (< i vlen)
+              (put! out i (at entries (+ (+ base 32) i)))
+              (set! i (+ i 1))))
+          (return vlen))))
+
+    ;; Check FS online state and cursor bounds (cursor=st.op_meta, paged=st.op_kind), then list.
+    (def afs_aln_list_checked ((entries (slice u8)) (st (slice u8)) (out (slice u8 mut))) -> i64
+      (if (< (len st) 2096) (return -22))
+      (let* ((cursor i64 (load-u64 st 32))
+             (paged i64 (load-u64 st 40)))
+        (if (and (!= paged 0) (u>= cursor 127)) (return -22))
+        (if (= (bit-and (shr (load-u64 st 16) 8) 255) 0) (return -19))
+        (let* ((hi i64 (load-u64 st 0)))
+          (return (call-leaf afs_aln_list_from entries out (bit-or cursor (shl hi 16)) paged)))))))
+
+;; Unified PVH/MB2 boot-info verification leaf operating over ram_hi[0x1000..0x800000).
+;; Shared struct guest_state layout (336 B):
+;;   0:blk_sectors 8:boot_ram 16:flags(b0=blk b1=packed b2=pvh b3=defer b4=attempted)
+;;   24:boot_memmap_entries 32:active_count 40:probe_slot 48:probe_vector 56:probe_running
+;;   64:fs_status 72..328:domains[8] 328..336:bitmap[8]
+(def xa-boot-guest2-boot-src ()
+  (list
+    ;; Match NUL-terminated PVH cmdline at ram[co..co+rem): returns 10=packed+defer, 8=defer, 0=none.
+    (list 'def 'guest_aln_check_pvh_cmd_at '((ram (slice u8)) (co i64) (rem i64)) '-> 'i64
+      '(if (or (< co 0) (< rem 0) (> (+ co rem) (len ram))) (return 0))
+      (list 'if (list 'and '(>= rem 34)
+                      (xa-s-eq-span-acc 'ram 'co "alienfs.defer alienos.packed-com1" 0 nil)
+                      '(= (at ram (+ co 33)) 0))
+        '(return 10))
+      (list 'if (list 'and '(>= rem 14)
+                      (xa-s-eq-span-acc 'ram 'co "alienfs.defer" 0 nil)
+                      '(= (at ram (+ co 13)) 0))
+        '(return 8))
+      '(return 0))
+
+    ;; Validate MB2 or PVH start_info, E820 memmap coverage, and PVH cmdline over ram[1..0x800000) into gst.
+    ;; args[0..24): {boot_magic, boot_info, img_end}. Returns 0=ok, -1=start_info, -2=memmap, -3=uncovered.
+    '(def guest_aln_check_boot_info ((ram (slice u8)) (gst (slice u8 mut)) (args (slice u8))) -> i64
+       (if (or (< (len ram) 8388607) (< (len gst) 336) (< (len args) 24)) (return -1))
+       (let* ((magic i64 (load-u64 args 0))
+              (binfo i64 (load-u64 args 8))
+              (img_end i64 (load-u64 args 16)))
+         (if (= magic 920085129)
+           (progn
+             (put-u64! gst 16 (bit-and (load-u64 gst 16) (bit-xor -1 4)))
+             (return 0)))
+         (if (or (!= magic 862897528) (= binfo 0) (u> binfo 8388552)) (return -1))
+         (let* ((so i64 (- binfo 1)))
+           (if (!= (load-u32 ram so) 862897528) (return -1))
+           (let* ((ver i64 (load-u32 ram (+ so 4)))
+                  (cmd i64 (load-u64 ram (+ so 24)))
+                  (mp i64 (load-u64 ram (+ so 40)))
+                  (n i64 (load-u32 ram (+ so 48))))
+             (if (or (< ver 1) (= n 0) (> n 64) (= mp 0) (u>= mp 8388608)
+                     (u> (* n 24) (- 8388608 mp)))
+               (return -2))
+             (let* ((mo i64 (- mp 1))
+                    (tr i64 0)
+                    (cov i64 0)
+                    (i i64 0))
+               (while (< i n)
+                 (let* ((eo i64 (+ mo (* i 24)))
+                        (addr i64 (load-u64 ram eo))
+                        (sz i64 (load-u64 ram (+ eo 8)))
+                        (tp i64 (load-u32 ram (+ eo 16))))
+                   (if (= tp 1)
+                     (progn
+                       (if (or (u> sz (- -1 addr)) (u> sz (- -1 tr))) (return -2))
+                       (set! tr (+ tr sz))
+                       (if (and (u<= addr 1048576) (u>= (+ addr sz) img_end)) (set! cov 1)))))
+                 (set! i (+ i 1)))
+               (if (= cov 0) (return -3))
+               (put-u64! gst 8 tr)
+               (put-u64! gst 24 n)
+               (let* ((fl i64 (bit-or (load-u64 gst 16) 4)))
+                 (if (and (!= cmd 0) (u< cmd 8388608))
+                   (set! fl (bit-or fl (call-leaf guest_aln_check_pvh_cmd_at ram (- cmd 1) (- 8388608 cmd)))))
+                 (put-u64! gst 16 fl)
+                 (return 0)))))))))
+
+;; Span-based tokenizers, parsers, and classifiers operating inside line[0..n).
+(def xa-boot-guest2-tok-src ()
+  (list
+    ;; Parse unsigned 32-bit decimal integer from line[start..end); returns value or -1.
+    '(def guest_aln_u32_at ((line (slice u8)) (start i64) (end i64)) -> i64
+       (if (or (< start 0) (< end start) (> end (len line)) (= start end)) (return -1))
+       (let* ((v i64 0)
+              (i i64 start))
+         (while (< i end)
+           (let* ((c i64 (at line i)))
+             (if (or (< c 48) (> c 57)) (return -1))
+             (set! v (+ (* v 10) (- c 48)))
+             (if (u> v 4294967295) (return -1)))
+           (set! i (+ i 1)))
+         (return v)))
+
+    ;; Parse decimal slot token in line[start..end) and check active flag in gst.domains (offset 72).
+    '(def guest_aln_slot_at ((gst (slice u8)) (line (slice u8)) (start i64) (end i64)) -> i64
+       (if (< (len gst) 336) (return -1))
+       (let* ((s i64 (call-leaf guest_aln_u32_at line start end)))
+         (if (or (< s 0) (>= s 8)) (return -1))
+         (if (= (load-u32 gst (+ 72 (shl s 5))) 0) (return -1))
+         (return s)))
+
+    ;; Find NUL-terminated string end starting at pos within line.
+    '(def guest_aln_cstr_end ((line (slice u8)) (pos i64)) -> i64
+       (let* ((n i64 (len line))
+              (i i64 pos))
+         (while (and (< i n) (!= (at line i) 0)) (set! i (+ i 1)))
+         (return i)))
+
+    ;; Classify command span line[start..start+n) into opcode 1..25 (0 = defer to user/unknown).
+    (list 'def 'guest_aln_classify_at '((line (slice u8)) (start i64) (n i64)) '-> 'i64
+      '(if (or (< start 0) (< n 0) (> (+ start n) (len line))) (return 0))
+      (xa-s-span-dispatch-acc 'line 'start 'n
+        '(("warm-dirty-probe" . 1) ("spawn" . 2) ("send" . 3) ("revoke" . 4)
+          ("fault" . 5) ("kfault" . 6) ("blk-write" . 7) ("blk-read" . 8)
+          ("blk-write4k" . 9) ("blk-read4k" . 10) ("fs-status" . 11)
+          ("fs-put" . 12) ("fs-get" . 13) ("fs-ls" . 14) ("fs-del" . 15)
+          ("kv-put" . 16) ("kv-get" . 17) ("kv-ls" . 18) ("kv-del" . 19)
+          ("ps" . 20) ("mem" . 21) ("uname" . 22) ("bootinfo" . 23)
+          ("help" . 24) ("halt" . 25))
+        nil))
+
+    ;; Classify fault/kfault subcommand span line[start..start+n): 0=empty 14=pf 13=gp 6=ud 8=df -1=bad.
+    (list 'def 'guest_aln_sub_at '((line (slice u8)) (start i64) (n i64)) '-> 'i64
+      '(if (= n 0) (return 0))
+      '(if (or (< start 0) (< n 0) (> (+ start n) (len line))) (return -1))
+      (list 'if (xa-s-eq-span 'line 'start 'n "pf") '(return 14))
+      (list 'if (xa-s-eq-span 'line 'start 'n "gp") '(return 13))
+      (list 'if (xa-s-eq-span 'line 'start 'n "ud") '(return 6))
+      (list 'if (xa-s-eq-span 'line 'start 'n "df") '(return 8))
+      '(return -1))
+
+    ;; Parse `key [value]` from line[pos..end) into ctx.req (meta = pos | (end<<16) | (op<<32)).
+    '(def guest_aln_kv_parse_at ((line (slice u8)) (ctx (slice u8 mut)) (meta i64)) -> i64
+       (let* ((pos i64 (bit-and meta 65535))
+              (end i64 (bit-and (shr meta 16) 65535))
+              (op i64 (shr meta 32)))
+         (if (or (< (len ctx) 384) (< pos 0) (< end pos) (> end (len line))) (return -1))
+         (let* ((i i64 pos))
+           (while (and (< i end) (= (at line i) 32)) (set! i (+ i 1)))
+           (let* ((ks i64 i))
+             (while (and (< i end) (!= (at line i) 32)) (set! i (+ i 1)))
+             (let* ((klen i64 (- i ks)))
+               (while (and (< i end) (= (at line i) 32)) (set! i (+ i 1)))
+               (let* ((vs i64 i)
+                      (vlen i64 (- end vs)))
+                 (if (or (= klen 0) (> klen 32) (> vlen 256)
+                         (and (= op 7) (= vlen 0)) (and (!= op 7) (!= vlen 0)))
+                   (return -1))
+                 (let* ((j i64 0))
+                   (while (< j 320) (put-u64! ctx (+ 64 j) 0) (set! j (+ j 8)))
+                   (put-u64! ctx 64 klen)
+                   (put-u64! ctx 72 vlen)
+                   (set! j 0)
+                   (while (< j klen) (put! ctx (+ 96 j) (at line (+ ks j))) (set! j (+ j 1)))
+                   (set! j 0)
+                   (while (< j vlen) (put! ctx (+ 128 j) (at line (+ vs j))) (set! j (+ j 1)))
+                   (return 0))))))))))
+
+;; Guest shell command planners operating over struct guest_state[336], line, and struct guest_cmd_buf[4736].
+;; ctx layout: 0..64=act[8], 64..384=kv_request[320], 384..4736=out[4352].
+;; Action codes in act[0]:
+;;   0=PRINT 1=HALT 2=USER_CMD 3=WARM_DIRTY 4=KFAULT 5=SPAWN 6=PS 7=SEND 8=REVOKE 9=FAULT
+;;   10=BLK 11=FS_STATUS 12=STORAGE
+(def xa-boot-guest2-plan-src ()
+  (list
+    ;; Plan simple commands (id=ctx.act[6], apos=ctx.act[7]): 1, 6, 11, 20..25.
+    (list 'def 'guest_aln_plan_simple '((gst (slice u8)) (line (slice u8)) (ctx (slice u8 mut))) '-> 'i64
+      '(let* ((id i64 (load-u64 ctx 48))
+              (apos i64 (load-u64 ctx 56))
+              (aend i64 (call-leaf guest_aln_cstr_end line apos))
+              (alen i64 (- aend apos)))
+         (if (= id 1)
+           (if (or (= (bit-and (load-u64 gst 16) 2) 0) (!= alen 0))
+             (if (!= alen 0)
+               (progn (put-u64! ctx 0 0) (return 1))
+               (progn (put-u64! ctx 0 0) (return 2)))
+             (progn (put-u64! ctx 0 3) (return 0))))
+         (if (= id 6)
+           (let* ((v i64 (call-leaf guest_aln_sub_at line apos alen)))
+             (if (= v 14) (progn (put-u64! ctx 0 4) (put-u64! ctx 16 1073750016) (return 0)))
+             (if (= v 8) (progn (put-u64! ctx 0 4) (put-u64! ctx 16 -9223372036854771712) (return 0)))
+             (return 3)))
+         (if (!= alen 0) (return 1))
+         (if (= id 11) (progn (put-u64! ctx 0 11) (return 0)))
+         (if (= id 20)
+           (if (= (load-u64 gst 32) 0) (return 4) (progn (put-u64! ctx 0 6) (return 0))))
+         (if (= id 21) (return 5))
+         (if (= id 22) (return 6))
+         (if (= id 23) (return 7))
+         (if (= id 24) (return 8))
+         (if (= id 25) (return 9))
+         (return 2)))
+
+    ;; Render simple-command text responses (codes 1..9 from guest_aln_plan_simple) into ctx.out (offset 384).
+    (list 'def 'guest_aln_emit_simple '((gst (slice u8)) (ctx (slice u8 mut)) (code i64)) '-> 'i64
+      (list 'if '(= code 1) (xa-s-ctx-err 'ctx "unexpected arguments"))
+      (list 'if '(= code 2) (xa-s-ctx-err 'ctx "unknown command"))
+      (list 'if '(= code 3) (xa-s-ctx-err 'ctx "usage: kfault <pf|df>"))
+      (list 'if '(= code 4) (xa-s-ctx-msg 'ctx 0 "ps active=0\n"))
+      (list 'if '(= code 6) (xa-s-ctx-msg 'ctx 0 "AlienOS x86-64\n"))
+      (list 'if '(= code 8)
+        (xa-s-ctx-msg 'ctx 0
+          (cat "help uname bootinfo ps spawn send revoke fault kfault blk-write blk-read blk-write4k "
+               "blk-read4k mem elf-start elf-ps elf-pcid elf-wx elf-invalid elf-arch elf-kv-bounds "
+               "elf-pointer-check elf-move elf-move-write elf-rogue elf-bench-sys elf-bench-move "
+               "fs-status fs-put fs-get fs-ls fs-del kv-put kv-get kv-ls kv-del halt\n")))
+      (list 'if '(= code 9) (xa-s-ctx-msg 'ctx 1 "halt\n"))
+      '(if (= code 5)
+         (let* ((used i64 0)
+                (b i64 (at gst 328))
+                (i i64 0))
+           (while (< i 8)
+             (if (!= (bit-and b (shl 1 i)) 0) (set! used (+ used 1)))
+             (set! i (+ i 1)))
+           (let* ((pos i64 384))
+             (put! ctx pos 109) (put! ctx (+ pos 1) 101) (put! ctx (+ pos 2) 109)
+             (put! ctx (+ pos 3) 32) (put! ctx (+ pos 4) 117) (put! ctx (+ pos 5) 115)
+             (put! ctx (+ pos 6) 101) (put! ctx (+ pos 7) 100) (put! ctx (+ pos 8) 61)
+             (set! pos (call-leaf boot_aln_fmt_u64 ctx (+ pos 9) used))
+             (put! ctx pos 32) (put! ctx (+ pos 1) 102) (put! ctx (+ pos 2) 114)
+             (put! ctx (+ pos 3) 101) (put! ctx (+ pos 4) 101) (put! ctx (+ pos 5) 61)
+             (set! pos (call-leaf boot_aln_fmt_u64 ctx (+ pos 6) (- 8 used)))
+             (put! ctx pos 10)
+             (put-u64! ctx 0 0)
+             (put-u64! ctx 8 (- (+ pos 1) 384))
+             (return 0))))
+      (list 'if '(= code 7)
+        (list 'let* '((pos i64 0)
+                      (pvh i64 (if (!= (bit-and (load-u64 gst 16) 4) 0) 1 0))
+                      (mm i64 (load-u64 gst 24))
+                      (ram i64 (load-u64 gst 8)))
+          (list 'if '(= pvh 0)
+            (xa-s-put-str-at-acc 'ctx 384 'pos "bootinfo proto=multiboot2\n" 0 nil)
+            (list 'progn
+              (xa-s-put-str-at-acc 'ctx 384 'pos "bootinfo proto=pvh memmap=" 0 nil)
+              '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) mm) 384))
+              (xa-s-put-str-at-acc 'ctx 384 'pos " ram=" 0 nil)
+              '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) ram) 384))
+              (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil)))
+          '(put-u64! ctx 0 0)
+          '(put-u64! ctx 8 pos)
+          '(return 0)))
+      '(return 0))))
+
+;; Guest shell domain, block, and filesystem command planners and dispatcher.
+(def xa-boot-guest2-plan-b-src ()
+  (list
+    ;; Plan domain commands (id=ctx.act[6], apos=ctx.act[7]): 2=spawn, 3=send, 4=revoke, 5=fault.
+    (list 'def 'guest_aln_plan_dom '((gst (slice u8)) (line (slice u8 mut)) (ctx (slice u8 mut))) '-> 'i64
+      '(let* ((id i64 (load-u64 ctx 48))
+              (apos i64 (load-u64 ctx 56))
+              (w1 i64 (call-leaf guest_aln_next_word line apos))
+              (s1 i64 (bit-and w1 65535))
+              (e1 i64 (bit-and (shr w1 16) 65535))
+              (n1 i64 (bit-and (shr w1 32) 65535))
+              (l1 i64 (- e1 s1)))
+         (if (= id 2)
+           (if (or (= l1 0) (>= l1 24) (!= (at line n1) 0))
+             (return 10)
+             (progn (put-u64! ctx 0 5) (put-u64! ctx 16 s1) (put-u64! ctx 24 l1) (return 0))))
+         (if (= id 3)
+           (let* ((src i64 (call-leaf guest_aln_slot_at gst line s1 e1))
+                  (w2 i64 (call-leaf guest_aln_next_word line n1))
+                  (s2 i64 (bit-and w2 65535))
+                  (e2 i64 (bit-and (shr w2 16) 65535))
+                  (n2 i64 (bit-and (shr w2 32) 65535))
+                  (dst i64 (call-leaf guest_aln_slot_at gst line s2 e2))
+                  (mend i64 (call-leaf guest_aln_cstr_end line n2))
+                  (mlen i64 (- mend n2)))
+             (if (or (< src 0) (< dst 0) (= mlen 0))
+               (return 11)
+               (progn
+                 (put-u64! ctx 0 7) (put-u64! ctx 16 src) (put-u64! ctx 24 dst)
+                 (put-u64! ctx 32 n2) (put-u64! ctx 40 mlen)
+                 (return 0)))))
+         (let* ((sl i64 (call-leaf guest_aln_slot_at gst line s1 e1))
+                (aend i64 (call-leaf guest_aln_cstr_end line n1))
+                (rlen i64 (- aend n1)))
+           (if (< sl 0) (return 12))
+           (if (= id 4)
+             (if (!= rlen 0) (return 13)
+               (progn (put-u64! ctx 0 8) (put-u64! ctx 16 sl) (return 0)))
+             (let* ((v i64 (call-leaf guest_aln_sub_at line n1 rlen)))
+               (if (= v 0) (set! v 14))
+               (if (or (= v 14) (= v 13) (= v 6))
+                 (progn (put-u64! ctx 0 9) (put-u64! ctx 16 sl) (put-u64! ctx 24 v) (return 0))
+                 (return 14)))))))
+
+    ;; Plan block (7..10) and filesystem/KV (12..19) commands (id=ctx.act[6], apos=ctx.act[7]).
+    (list 'def 'guest_aln_plan_blk_fs '((gst (slice u8)) (line (slice u8 mut)) (ctx (slice u8 mut))) '-> 'i64
+      '(let* ((id i64 (load-u64 ctx 48))
+              (apos i64 (load-u64 ctx 56)))
+         (if (<= id 10)
+           (let* ((wr i64 (if (or (= id 7) (= id 9)) 1 0))
+                  (big i64 (if (or (= id 9) (= id 10)) 1 0))
+                  (w1 i64 (call-leaf guest_aln_next_word line apos))
+                  (s1 i64 (bit-and w1 65535))
+                  (e1 i64 (bit-and (shr w1 16) 65535))
+                  (n1 i64 (bit-and (shr w1 32) 65535))
+                  (sec i64 (call-leaf guest_aln_u32_at line s1 e1))
+                  (tend i64 (call-leaf guest_aln_cstr_end line n1))
+                  (tlen i64 (- tend n1)))
+             (if (or (< sec 0) (and (!= wr 0) (= tlen 0)) (and (= wr 0) (!= tlen 0)))
+               (return (if (!= wr 0) 15 16)))
+             (if (= (bit-and (load-u64 gst 16) 1) 0) (return 17))
+             (put-u64! ctx 0 10) (put-u64! ctx 16 sec) (put-u64! ctx 24 wr)
+             (put-u64! ctx 32 big) (put-u64! ctx 40 n1) (put-u64! ctx 48 tlen)
+             (return 0))
+           (let* ((svc i64 (if (>= id 16) 1 0))
+                  (sub i64 (if (>= id 16) (- id 16) (- id 12)))
+                  (op i64 (if (= sub 0) 7 (if (= sub 1) 8 (if (= sub 2) 9 12))))
+                  (aend i64 (call-leaf guest_aln_cstr_end line apos)))
+             (if (= op 9)
+               (if (!= aend apos) (return 18)
+                 (let* ((j i64 0))
+                   (while (< j 320) (put-u64! ctx (+ 64 j) 0) (set! j (+ j 8)))
+                   (put-u64! ctx 0 12) (put-u64! ctx 16 op) (put-u64! ctx 24 svc) (return 0)))
+               (let* ((meta i64 (bit-or apos (bit-or (shl aend 16) (shl op 32)))))
+                 (if (!= (call-leaf guest_aln_kv_parse_at line ctx meta) 0)
+                   (return 18)
+                   (progn (put-u64! ctx 0 12) (put-u64! ctx 16 op) (put-u64! ctx 24 svc) (return 0)))))))))
+
+    ;; Emit domain/block/FS usage errors (codes 10..18) into ctx.out.
+    (list 'def 'guest_aln_emit_err2 '((ctx (slice u8 mut)) (code i64)) '-> 'i64
+      (list 'if '(= code 10) (xa-s-ctx-err 'ctx "usage: spawn <name>"))
+      (list 'if '(= code 11) (xa-s-ctx-err 'ctx "usage: send <active-src> <active-dst> <message>"))
+      (list 'if '(= code 12) (xa-s-ctx-err 'ctx "expected active slot"))
+      (list 'if '(= code 13) (xa-s-ctx-err 'ctx "usage: revoke <slot>"))
+      (list 'if '(= code 14) (xa-s-ctx-err 'ctx "usage: fault <slot> [pf|gp|ud]"))
+      (list 'if '(= code 15) (xa-s-ctx-err 'ctx "usage: blk-write <sector> <text>"))
+      (list 'if '(= code 16) (xa-s-ctx-err 'ctx "usage: blk-read <sector>"))
+      (list 'if '(= code 17) (xa-s-ctx-err 'ctx "no virtio-mmio block device"))
+      (list 'if '(= code 18) (xa-s-ctx-err 'ctx "invalid filesystem arguments"))
+      '(return 0))
+
+    ;; Top-level guest shell planner: parses line, fills ctx.act/ctx.req/ctx.out for C executor.
+    (list 'def 'guest_aln_dispatch_plan '((gst (slice u8)) (line (slice u8 mut)) (ctx (slice u8 mut))) '-> 'i64
+      '(if (or (< (len gst) 336) (< (len ctx) 4736)) (return -1))
+      '(put-u64! ctx 0 0)
+      '(put-u64! ctx 8 0)
+      '(let* ((w0 i64 (call-leaf guest_aln_next_word line 0))
+              (cs i64 (bit-and w0 65535))
+              (ce i64 (bit-and (shr w0 16) 65535))
+              (ap i64 (bit-and (shr w0 32) 65535))
+              (cl i64 (- ce cs)))
+         (if (= cl 0) (return 0))
+         (let* ((id i64 (call-leaf guest_aln_classify_at line cs cl)))
+           (if (= id 0)
+             (progn (put-u64! ctx 0 2) (put-u64! ctx 16 cs) (put-u64! ctx 24 ap) (return 0)))
+           (put-u64! ctx 48 id)
+           (put-u64! ctx 56 ap)
+           (if (or (= id 1) (= id 6) (= id 11) (>= id 20))
+             (let* ((rc i64 (call-leaf guest_aln_plan_simple gst line ctx)))
+               (if (> rc 0) (set! rc (call-leaf guest_aln_emit_simple gst ctx rc)))
+               (return 0)))
+           (let* ((rc i64 (if (<= id 5)
+                            (call-leaf guest_aln_plan_dom gst line ctx)
+                            (call-leaf guest_aln_plan_blk_fs gst line ctx))))
+             (if (> rc 0) (set! rc (call-leaf guest_aln_emit_err2 ctx rc))
+               (if (= (load-u64 ctx 0) 12)
+                 (progn (put-u64! ctx 32 cs) (put-u64! ctx 40 cl))))
+             (return 0)))))))
+
+;; Guest shell post-execution formatters for spawn, ps, blk, and fs-status.
+(def xa-boot-guest2-finish-src ()
+  (list
+    ;; Commit newly spawned domain (slot=act[5], frame=act[6], name=line[act[2]..+act[3])) and format line.
+    (list 'def 'guest_aln_spawn_finish '((gst (slice u8 mut)) (line (slice u8)) (ctx (slice u8 mut))) '-> 'i64
+      '(if (or (< (len gst) 336) (< (len ctx) 4736)) (return -1))
+      (list 'let* '((ns i64 (load-u64 ctx 16))
+                    (nl i64 (load-u64 ctx 24))
+                    (slot i64 (load-u64 ctx 40))
+                    (frame i64 (load-u64 ctx 48))
+                    (doff i64 (+ 72 (shl slot 5)))
+                    (pos i64 0)
+                    (i i64 0))
+        '(if (or (u>= slot 8) (u>= frame 8) (<= nl 0) (>= nl 24) (> (+ ns nl) (len line))) (return -1))
+        '(put-u32! gst doff 1)
+        '(put-u32! gst (+ doff 4) frame)
+        '(while (< i nl) (put! gst (+ (+ doff 8) i) (at line (+ ns i))) (set! i (+ i 1)))
+        '(put! gst (+ (+ doff 8) nl) 0)
+        '(put-u64! gst 32 (+ (load-u64 gst 32) 1))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "spawn slot=" 0 nil)
+        '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) slot) 384))
+        (xa-s-put-str-at-acc 'ctx 384 'pos " frame=" 0 nil)
+        '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) frame) 384))
+        (xa-s-put-str-at-acc 'ctx 384 'pos " name=" 0 nil)
+        '(set! i 0)
+        '(while (< i nl) (put! ctx (+ (+ 384 pos) i) (at line (+ ns i))) (set! i (+ i 1)))
+        '(set! pos (+ pos nl))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil)
+        '(return pos)))
+
+    ;; Format full `ps` header and every active domain row using signed i64 cap values in ctx[64..128).
+    (list 'def 'guest_aln_ps_fmt '((gst (slice u8)) (ctx (slice u8 mut))) '-> 'i64
+      '(if (or (< (len gst) 336) (< (len ctx) 4736)) (return -1))
+      (list 'let* '((pos i64 0)
+                    (s i64 0))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "ps active=" 0 nil)
+        '(set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) (load-u64 gst 32)) 384))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil)
+        '(while (< s 8)
+           (let* ((doff i64 (+ 72 (shl s 5))))
+             (if (!= (load-u32 gst doff) 0)
+               (let* ((fr i64 (load-u32 gst (+ doff 4)))
+                      (cv i64 (load-u64 ctx (+ 64 (shl s 3))))
+                      (j i64 0))
+                 (put! ctx (+ 384 pos) 115) (put! ctx (+ 385 pos) 108) (put! ctx (+ 386 pos) 111)
+                 (put! ctx (+ 387 pos) 116) (put! ctx (+ 388 pos) 61) (set! pos (+ pos 5))
+                 (set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) s) 384))
+                 (put! ctx (+ 384 pos) 32) (put! ctx (+ 385 pos) 102) (put! ctx (+ 386 pos) 114)
+                 (put! ctx (+ 387 pos) 97) (put! ctx (+ 388 pos) 109) (put! ctx (+ 389 pos) 101)
+                 (put! ctx (+ 390 pos) 61) (set! pos (+ pos 7))
+                 (set! pos (- (call-leaf boot_aln_fmt_u64 ctx (+ 384 pos) fr) 384))
+                 (put! ctx (+ 384 pos) 32) (put! ctx (+ 385 pos) 99) (put! ctx (+ 386 pos) 97)
+                 (put! ctx (+ 387 pos) 112) (put! ctx (+ 388 pos) 61) (set! pos (+ pos 5))
+                 (set! pos (- (call-leaf boot_aln_fmt_i64 ctx (+ 384 pos) cv) 384))
+                 (put! ctx (+ 384 pos) 32) (put! ctx (+ 385 pos) 110) (put! ctx (+ 386 pos) 97)
+                 (put! ctx (+ 387 pos) 109) (put! ctx (+ 388 pos) 101) (put! ctx (+ 389 pos) 61)
+                 (set! pos (+ pos 6))
+                 (while (< j 24)
+                   (let* ((c i64 (at gst (+ (+ doff 8) j))))
+                     (if (= c 0) (break))
+                     (put! ctx (+ 384 pos) c)
+                     (set! pos (+ pos 1)))
+                   (set! j (+ j 1)))
+                 (put! ctx (+ 384 pos) 10)
+                 (set! pos (+ pos 1)))))
+           (set! s (+ s 1)))
+        '(return pos)))
+
+    ;; Format block command completion (rc, wr, payload) into ctx.out (offset 384); returns length.
+    (list 'def 'guest_aln_blk_finish '((payload (slice u8)) (ctx (slice u8 mut)) (rc i64) (wr i64)) '-> 'i64
+      '(if (< (len ctx) 4736) (return -1))
+      (list 'if '(= rc -2) (xa-s-ctx-err 'ctx "virtio queue stopped"))
+      (list 'if '(= rc -3) (xa-s-ctx-err 'ctx "virtio queue stopped; reset failed"))
+      (list 'if '(!= rc 0) (xa-s-ctx-err 'ctx "block I/O failed"))
+      (list 'if '(!= wr 0) (xa-s-ctx-msg 'ctx 0 "blk-write ok\n"))
+      (list 'let* '((plen i64 (len payload)) (pos i64 0) (i i64 0))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "blk-read: " 0 nil)
+        '(while (< i plen)
+           (let* ((b i64 (at payload i)))
+             (if (= b 0) (break))
+             (put! ctx (+ 384 pos) (if (and (>= b 32) (<= b 126)) b 63))
+             (set! pos (+ pos 1)))
+           (set! i (+ i 1)))
+        (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil)
+        '(put-u64! ctx 0 0)
+        '(put-u64! ctx 8 pos)
+        '(return 0)))))
+
+;; Guest fault classifier, fs-status/storage reply formatters, and unified guest command dispatcher.
+(def xa-boot-guest2-finish-b-src ()
+  (list
+    ;; Format fs-status line (code 0..5) directly into ctx.out (offset 384); returns length.
+    (list 'def 'guest_aln_fmt_fs_status '((ctx (slice u8 mut)) (code i64)) '-> 'i64
+      (list 'let* '((pos i64 0))
+        (list 'if '(= code 0) (xa-s-put-str-at-acc 'ctx 384 'pos "fs unavailable\n" 0 nil))
+        (list 'if '(= code 1) (xa-s-put-str-at-acc 'ctx 384 'pos "fs write-failed\n" 0 nil))
+        (list 'if '(= code 2) (xa-s-put-str-at-acc 'ctx 384 'pos "fs cached: device unavailable\n" 0 nil))
+        (list 'if '(= code 3) (xa-s-put-str-at-acc 'ctx 384 'pos "fs ready: recovered torn superblock\n" 0 nil))
+        (list 'if '(= code 4) (xa-s-put-str-at-acc 'ctx 384 'pos "fs ready: recovered torn tail\n" 0 nil))
+        (list 'if '(= code 5) (xa-s-put-str-at-acc 'ctx 384 'pos "fs ready\n" 0 nil))
+        '(return pos)))
+
+    ;; Classify a kernel_fault exception and pre-validate probe fault state.
+    ;; args[56]: {vector, error, cs, fault_addr, rip, syscall_entry, out_probe_rc}.
+    ;; Returns: 0=#DF, 1=kernel_trap, 2=debug_at_syscall, 3=user_or_probe (args[48]=probe_rc).
+    '(def guest_aln_fault_classify ((gst (slice u8)) (args (slice u8 mut))) -> i64
+       (if (or (< (len gst) 336) (< (len args) 56)) (return 0))
+       (let* ((vec i64 (load-u64 args 0))
+              (err i64 (load-u64 args 8))
+              (cs i64 (load-u64 args 16))
+              (fa i64 (load-u64 args 24))
+              (rip i64 (load-u64 args 32))
+              (se i64 (load-u64 args 40)))
+         (if (= vec 8) (return 0))
+         (if (!= (call-leaf guest_aln_user_fault_vec vec) 1) (return 1))
+         (if (and (= vec 1) (= (bit-and cs 65535) 24) (= rip se)) (return 2))
+         (if (!= (bit-and cs 3) 3) (return 1))
+         (let* ((run i64 (load-u64 gst 56))
+                (pvec i64 (load-u64 gst 48))
+                (slot i64 (load-u64 gst 40))
+                (prc i64 0))
+           (if (and (!= run 0) (= vec pvec) (u< slot 8)
+                    (!= (load-u32 gst (+ 72 (shl slot 5))) 0) (= rip 1073741824))
+             (if (= vec 14)
+               (set! prc (if (and (= err 5) (= fa 1048576)) 1 -1))
+               (set! prc (if (= err 0) 1 -1))))
+           (put-u64! args 48 prc)
+           (return 3))))
+
+    ;; Format storage reply (ctx.req at +64, cmd in line[act[4]..+act[5]]) into ctx.out (+384).
+    ;; meta = op | (mode<<8) | (prev_cur<<16). Returns positive len on ok, negative -len on invalid reply.
+    (list 'def 'guest_aln_storage_fmt_result '((line (slice u8)) (ctx (slice u8 mut)) (meta i64)) '-> 'i64
+      '(if (< (len ctx) 4736) (return -1))
+      (list 'let* '((op i64 (bit-and meta 255))
+                    (mode i64 (bit-and (shr meta 8) 255))
+                    (prev i64 (bit-and (shr meta 16) 65535))
+                    (cs i64 (load-u64 ctx 32))
+                    (cl i64 (load-u64 ctx 40))
+                    (klen i64 (load-u64 ctx 64))
+                    (vlen i64 (load-u64 ctx 72))
+                    (cur i64 (load-u64 ctx 80))
+                    (res i64 (load-u64 ctx 88))
+                    (pos i64 0)
+                    (i i64 0))
+        (list 'if '(< res 0)
+          (list 'progn
+            (list 'if '(= res -2)
+              (xa-s-put-str-at-acc 'ctx 384 'pos "error: key not found\n" 0 nil)
+              (list 'progn
+                (xa-s-put-str-at-acc 'ctx 384 'pos "error: filesystem status=" 0 nil)
+                '(set! pos (- (call-leaf boot_aln_fmt_i64 ctx (+ 384 pos) res) 384))
+                (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil)))
+            '(return pos)))
+        (list 'if '(or (> res 256) (u> klen 32) (u> vlen 256)
+                       (and (= op 9) (!= cur 0) (or (= res 0) (u<= cur prev) (u>= cur 127)))
+                       (and (!= op 9) (!= op 8) (!= res 0)))
+          (list 'progn
+            (xa-s-put-str-at-acc 'ctx 384 'pos "error: invalid filesystem reply\n" 0 nil)
+            '(return (- 0 pos))))
+        (list 'if '(<= mode 2)
+          (list 'progn
+            '(while (< i cl) (put! ctx (+ 384 i) (at line (+ cs i))) (set! i (+ i 1)))
+            '(set! pos cl)
+            (list 'if '(= mode 0)
+              (list 'progn (xa-s-put-str-at-acc 'ctx 384 'pos " ok\n" 0 nil) '(return pos))
+              (xa-s-put-str-at-acc 'ctx 384 'pos ":\n" 0 nil))))
+        '(let* ((allow_nl i64 (if (>= mode 2) 1 0))
+                (j i64 0))
+           (while (< j res)
+             (let* ((b i64 (at ctx (+ 128 j)))
+                    (ok i64 (if (or (and (>= b 32) (<= b 126)) (and (!= allow_nl 0) (= b 10))) 1 0)))
+               (put! ctx (+ (+ 384 pos) j) (if (= ok 1) b 63)))
+             (set! j (+ j 1)))
+           (set! pos (+ pos res)))
+        (list 'if '(= mode 1) (xa-s-put-str-at-acc 'ctx 384 'pos "\n" 0 nil))
+        '(return pos)))
+
+    ;; Dispatch guest shell sub-ops via ctx.act[7]: 0=plan, 1=spawn_finish, 2=ps_fmt, 3=fs_status, 4=storage_fmt.
+    '(def guest_aln_cmd ((gst (slice u8 mut)) (line (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+       (if (or (< (len gst) 336) (< (len ctx) 4736)) (return -1))
+       (let* ((op i64 (load-u64 ctx 56)))
+         (if (= op 0) (return (call-leaf guest_aln_dispatch_plan gst line ctx)))
+         (if (= op 1) (return (call-leaf guest_aln_spawn_finish gst line ctx)))
+         (if (= op 2) (return (call-leaf guest_aln_ps_fmt gst ctx)))
+         (if (= op 3)
+           (let* ((fr i64 (load-u64 ctx 0))
+                  (wf i64 (bit-and (load-u64 ctx 8) 255))
+                  (rec i64 (bit-and (shr (load-u64 ctx 8) 8) 255))
+                  (blk i64 (bit-and (load-u64 gst 16) 1))
+                  (code i64 (if (< fr 0) 0
+                              (if (!= wf 0) 1
+                                (if (= blk 0) 2
+                                  (if (= rec 2) 3 (if (= rec 1) 4 5)))))))
+             (return (call-leaf guest_aln_fmt_fs_status ctx code))))
+         (if (= op 4) (return (call-leaf guest_aln_storage_fmt_result line ctx (load-u64 ctx 0))))
+         (return -1)))))
+
+;; User-domain CPUID decoder, rogue/command reply formatters, and arch-check leaves.
+(def xa-boot-ud2-src ()
+  (list
+    ;; Decode 5 CPUID leaves (80 B: 0x80000000, 0x80000001, 0, 1, 7) into out[24]: {amd, sep, cr4_prot}.
+    ;; Returns 0 on ok, -1 if extended features missing, -2 if NX/SYSCALL missing.
+    '(def ud_aln_decode_cpuid ((cp (slice u8)) (out (slice u8 mut))) -> i64
+       (if (or (< (len cp) 80) (< (len out) 24)) (return -1))
+       (if (u< (load-u32 cp 0) 2147483649) (return -1))
+       (let* ((ed i64 (load-u32 cp 28)))
+         (if (!= (bit-and ed 1050624) 1050624) (return -2))
+         (let* ((mb i64 (load-u32 cp 32))
+                (vb i64 (load-u32 cp 36))
+                (vc i64 (load-u32 cp 40))
+                (vd i64 (load-u32 cp 44))
+                (l1c i64 (load-u32 cp 56))
+                (l1d i64 (load-u32 cp 60))
+                (l7b i64 (load-u32 cp 68))
+                (l7c i64 (load-u32 cp 72))
+                (amd i64 (if (or (and (= vb 1752462657) (= vd 1769238117) (= vc 1145913699))
+                                 (and (= vb 1869052232) (= vd 1852131182) (= vc 1701734773))) 1 0))
+                (sep i64 (if (!= (bit-and l1d 2048) 0) 1 0))
+                (cr4 i64 (if (!= (bit-and l1c 131072) 0) 131072 0)))
+           (if (u>= mb 7)
+             (progn
+               (if (!= (bit-and l7b 128) 0) (set! cr4 (bit-or cr4 1048576)))
+               (if (!= (bit-and l7b 1048576) 0) (set! cr4 (bit-or cr4 2097152)))
+               (if (!= (bit-and l7c 4) 0) (set! cr4 (bit-or cr4 2048)))))
+           (put-u64! out 0 amd)
+           (put-u64! out 8 sep)
+           (put-u64! out 16 cr4)
+           (return 0))))
+
+    ;; Plan `elf-rogue <arg>`: meta = (proc0_state & 0xFF) | ((has_umip & 1) << 8).
+    ;; Returns positive (test | (want_vec << 8)) to execute, or negative (-out_len) with formatted text in out.
+    (list 'def 'ud_aln_rogue_plan '((arg (slice u8)) (out (slice u8 mut)) (meta i64)) '-> 'i64
+      (list 'let* '((test i64 (call-leaf ud_aln_classify_rogue arg))
+                    (p0st i64 (bit-and meta 255))
+                    (umip i64 (bit-and (shr meta 8) 1))
+                    (pos i64 0))
+        (list 'if '(or (= test 0) (and (= test 7) (!= p0st 2)))
+          (list 'progn
+            (xa-s-put-str 'out 'pos
+              "error: elf-rogue <kernel|sibling|wx|nx|divide|flags|umip> (sibling requires kv-svc)\n")
+            '(return (- 0 pos))))
+        (list 'if '(and (= test 17) (= umip 0))
+          (list 'progn (xa-s-put-str 'out 'pos "umip=off\n") '(return (- 0 pos))))
+        '(let* ((want i64 (if (= test 11) 0 (if (= test 16) 6 (if (= test 17) 13 14)))))
+           (return (bit-or test (shl want 8))))))
+
+    ;; Format standard success or failure status line for user command idc (2..13) into out; returns length.
+    (list 'def 'ud_aln_ucmd_msg '((out (slice u8 mut)) (idc i64) (ok i64)) '-> 'i64
+      (list 'let* '((pos i64 0))
+        (list 'if '(= idc 2)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-start ok\n")
+            (xa-s-put-str 'out 'pos "error: elf-start failed\n")))
+        (list 'if '(= idc 3)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf kv-svc waiting\n")
+            (xa-s-put-str 'out 'pos "elf kv-svc inactive\n")))
+        (list 'if '(= idc 4)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "pcid=on\n")
+            (xa-s-put-str 'out 'pos "pcid=off\n")))
+        (list 'if '(= idc 5)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf rejected PF_W|PF_X\n")
+            (xa-s-put-str 'out 'pos "error: W^X regression\n")))
+        (list 'if '(= idc 6)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-invalid ok\n")
+            (xa-s-put-str 'out 'pos "error: malformed ELF accepted\n")))
+        (list 'if '(= idc 7)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-pointer-check ok\n")
+            (xa-s-put-str 'out 'pos "error: syscall pointer guard regression\n")))
+        (list 'if '(= idc 9)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-kv-bounds ok\n")
+            (xa-s-put-str 'out 'pos "error: invalid KV bounds\n")))
+        (list 'if '(or (= idc 10) (= idc 11))
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-move ok: receiver verified page\n")
+            (xa-s-put-str 'out 'pos "error: elf-move failed\n")))
+        (list 'if '(= idc 12)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-bench-sys ok\n")
+            (xa-s-put-str 'out 'pos "error: elf-bench-sys failed\n")))
+        (list 'if '(= idc 13)
+          (list 'if '(!= ok 0) (xa-s-put-str 'out 'pos "elf-bench-move ok\n")
+            (xa-s-put-str 'out 'pos "error: elf-bench-move failed\n")))
+        '(return pos)))))
+
+;; User-domain arch verifier, RX page protection, release scan, and negative ELF test leaves.
+(def xa-boot-ud2-b-src ()
+  (list
+    ;; Validate privileged x86-64 architectural registers stored at args[64..208); 1=ok, 2=CR4, 0=err.
+    '(def ud_aln_arch_regs_at ((args (slice u8))) -> i64
+       (if (< (len args) 208) (return 0))
+       (let* ((cr4 i64 (load-u64 args 112))
+              (c4p i64 (load-u64 args 120)))
+         (if (!= (bit-and cr4 3278848) c4p) (return 2))
+         (if (or (!= (load-u64 args 64) 16) (!= (load-u64 args 72) 16) (!= (load-u64 args 80) 16)
+                 (!= (load-u64 args 88) 0) (!= (load-u64 args 96) 0)
+                 (!= (bit-and (load-u64 args 104) 65546) 65546)
+                 (!= (bit-and (load-u64 args 128) 2049) 2049)
+                 (!= (load-u64 args 136) 0) (!= (load-u64 args 144) 0) (!= (load-u64 args 152) 0))
+           (return 0))
+         (if (and (!= (load-u64 args 192) 0) (!= (load-u64 args 160) 0)) (return 0))
+         (if (and (!= (load-u64 args 200) 0)
+                  (or (!= (load-u64 args 168) 0) (!= (load-u64 args 176) 0) (!= (load-u64 args 184) 0)))
+           (return 0))
+         (return 1)))
+
+    ;; Format `elf-arch ok ...` status line from 6 u64s at args[208..256) into out.
+    (list 'def 'ud_aln_arch_fmt_at '((out (slice u8 mut)) (args (slice u8))) '-> 'i64
+      '(if (< (len args) 256) (return -1))
+      (list 'let* '((pos i64 0))
+        (xa-s-put-str 'out 'pos "elf-arch ok dirty_traps=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 208)))
+        (xa-s-put-str 'out 'pos " flag_leaks=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 216)))
+        (xa-s-put-str 'out 'pos " smep=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 224)))
+        (xa-s-put-str 'out 'pos " smap=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 232)))
+        (xa-s-put-str 'out 'pos " umip=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 240)))
+        (xa-s-put-str 'out 'pos " umip_vec=")
+        '(set! pos (call-leaf boot_aln_fmt_u64 out pos (load-u64 args 248)))
+        (xa-s-put-str 'out 'pos "\n")
+        '(return pos)))
+
+    ;; Verify kernel page mappings, privileged arch regs, and segment-witness counts; formats out.
+    ;; args[264]: 0..64=kargs[8], 64..208=regs[18], 208..256=vals[6], 256..264=seg_ok. Returns out len.
+    (list 'def 'ud_aln_arch_check_fmt '((kpt (slice u8)) (args (slice u8)) (out (slice u8 mut))) '-> 'i64
+      '(if (< (len args) 264) (return -1))
+      (list 'let* '((pos i64 0) (rrc i64 0))
+        (list 'if '(!= (call-leaf ud_aln_kernel_mappings_ok kpt args) 1)
+          (list 'progn
+            (xa-s-put-str 'out 'pos "elf-arch: unexpected kernel mappings\nerror: invalid ELF arch state\n")
+            '(return pos)))
+        '(set! rrc (call-leaf ud_aln_arch_regs_at args))
+        (list 'if '(= rrc 2)
+          (list 'progn
+            (xa-s-put-str 'out 'pos "elf-arch: unexpected CR4 protection\nerror: invalid ELF arch state\n")
+            '(return pos)))
+        (list 'if '(or (!= rrc 1) (= (load-u64 args 256) 0))
+          (list 'progn (xa-s-put-str 'out 'pos "error: invalid ELF arch state\n") '(return pos)))
+        '(return (call-leaf ud_aln_arch_fmt_at out args))))
+
+    ;; Protect RX user pages after load: clears WRITE on kpt and NX on pt; writes invlpg PAs into pbuf[0..cnt*8).
+    ;; pbuf[960]=pages_base, pbuf[984]=nd, pbuf[1024+d*24]={desc0, desc1, va}. Returns invlpg count.
+    '(def ud_aln_load_rx_protect ((pt (slice u8 mut)) (kpt (slice u8 mut)) (pbuf (slice u8 mut))) -> i64
+       (if (or (< (len pt) 4096) (< (len kpt) 16384) (< (len pbuf) 2048)) (return -1))
+       (let* ((pages_base i64 (load-u64 pbuf 960))
+              (nd i64 (load-u64 pbuf 984))
+              (cnt i64 0)
+              (d i64 0))
+         (while (< d nd)
+           (let* ((off i64 (+ 1024 (* d 24)))
+                  (d0 i64 (load-u64 pbuf off))
+                  (va i64 (load-u64 pbuf (+ off 16))))
+             (if (!= (bit-and (shr d0 40) 1) 0)
+               (let* ((pa i64 (+ pages_base (shl (bit-and d0 255) 12)))
+                      (koff i64 (shl (shr pa 12) 3))
+                      (old i64 (load-u64 kpt koff))
+                      (upd i64 (bit-and old (bit-xor -1 2)))
+                      (poff i64 (shl (shr (- va 1073741824) 12) 3)))
+                 (if (!= old upd)
+                   (progn
+                     (put-u64! kpt koff upd)
+                     (put-u64! pbuf (shl cnt 3) pa)
+                     (set! cnt (+ cnt 1))))
+                 (put-u64! pt poff (bit-and (load-u64 pt poff) 9223372036854775807)))))
+           (set! d (+ d 1)))
+         (return cnt)))
+
+    ;; Scan owners[64] for owner_id (pbuf[8]), restore WRITE on kpt, clear owners, and record frame indices
+    ;; (idx | (invlpg_flag << 8)) in pbuf[0..cnt*8). pbuf[0]=pages_base. Returns count.
+    '(def ud_aln_release_scan ((owners (slice u8 mut)) (kpt (slice u8 mut)) (pbuf (slice u8 mut))) -> i64
+       (if (or (< (len owners) 64) (< (len kpt) 16384) (< (len pbuf) 512)) (return 0))
+       (let* ((pages_base i64 (load-u64 pbuf 0))
+              (oid i64 (load-u64 pbuf 8))
+              (cnt i64 0)
+              (i i64 0))
+         (while (< i 64)
+           (if (= (at owners i) oid)
+             (let* ((pa i64 (+ pages_base (shl i 12)))
+                    (koff i64 (shl (shr pa 12) 3))
+                    (old i64 (load-u64 kpt koff))
+                    (upd i64 (bit-or old 2))
+                    (inv i64 0))
+               (if (!= old upd) (progn (put-u64! kpt koff upd) (set! inv 1)))
+               (put! owners i 0)
+               (put-u64! pbuf (shl cnt 3) (bit-or i (shl inv 8)))
+               (set! cnt (+ cnt 1))))
+           (set! i (+ i 1)))
+         (return cnt)))
+
+    ;; Run negative ELF rejection suite: pbuf[0]==0 -> W^X (rogue), pbuf[0]==1 -> malformed ELF (kv).
+    '(def ud_aln_elf_neg_test ((elf (slice u8)) (copy (slice u8 mut)) (pbuf (slice u8 mut))) -> i64
+       (if (< (len pbuf) 960) (return 0))
+       (if (= (at pbuf 0) 0)
+         (return (call-leaf ud_aln_reject_wx elf copy pbuf))
+         (return (call-leaf ud_aln_verify_elf_rejections elf copy pbuf))))))
+
+;; Combined companion extra leaf source list.
+(def xa-boot-extra2-src ()
+  (append (xa-boot-afs2-src)
+          (append (xa-boot-guest2-boot-src)
+                  (append (xa-boot-guest2-tok-src)
+                          (append (xa-boot-guest2-plan-src)
+                                  (append (xa-boot-guest2-plan-b-src)
+                                          (append (xa-boot-guest2-finish-src)
+                                                  (append (xa-boot-guest2-finish-b-src)
+                                                          (append (xa-boot-ud2-src)
+                                                                  (xa-boot-ud2-b-src))))))))))
+
+;; Public exported ABI symbols contributed by boot_extra_leaves_2.aln.
+(def xa-boot-extra2-exports ()
+  '("afs_aln_get_copy" "afs_aln_list_checked"
+    "guest_aln_check_boot_info" "guest_aln_fault_classify"
+    "guest_aln_cmd" "guest_aln_blk_finish"
+    "ud_aln_decode_cpuid" "ud_aln_rogue_plan"
+    "ud_aln_ucmd_msg" "ud_aln_arch_check_fmt"
+    "ud_aln_load_rx_protect" "ud_aln_release_scan" "ud_aln_elf_neg_test"))

@@ -78,6 +78,8 @@ _Static_assert(sizeof(struct kvm_userspace_memory_region) == 32u && sizeof(struc
                    KVM_SET_USER_MEMORY_REGION == 1075883590u && KVM_GET_SUPPORTED_CPUID == 3221794309u &&
                    KVM_SET_CPUID2 == 1074310800u && KVM_GET_SREGS == 2167975555u &&
                    KVM_SET_SREGS == 1094233732u && KVM_SET_REGS == 1083223682u &&
+                   KVM_SET_SIGNAL_MASK == 1074048651u && SIG_SETMASK == 2 && SIGUSR1 == 10 &&
+                   sizeof(sigset_t) == 128u && offsetof(struct kvm_signal_mask, sigset) == 4u &&
                    offsetof(struct kvm_cpuid2, nent) == 0u && offsetof(struct kvm_cpuid2, entries) == 8u &&
                    sizeof(struct kvm_cpuid_entry2) == 40u &&
                    offsetof(struct kvm_cpuid_entry2, function) == 0u &&
@@ -102,6 +104,7 @@ _Static_assert(sizeof(struct kvm_userspace_memory_region) == 32u && sizeof(struc
 typedef struct {
     int pin[MAX_CPUS], dev_cpu, wire_cpu, poll_mode, timeout;
 } Opts;
+_Static_assert(sizeof(Opts) == 32u, "Opts layout must match kvm_smp_net_kvm.aln info[112..144)");
 
 typedef struct {
     pthread_mutex_t lock;
@@ -114,13 +117,12 @@ _Static_assert(sizeof(((Com1 *)0)->st) == 64u && sizeof(((Com1 *)0)->line) == 51
                "Com1 state buffer sizes must match vmm_aln_com1_{out,in}");
 
 typedef struct {
-    int kvm, vm, ncpu, vcpu[MAX_CPUS];
+    int ncpu, sig_fallback_mask, vcpu[MAX_CPUS];
     struct kvm_run *run[MAX_CPUS];
     size_t run_size;
     pthread_t thread[MAX_CPUS];
     pthread_barrier_t start;
     uint8_t *ram;
-    uint64_t tsc_khz;
     atomic_int stop, stop_ready, exit_code;
     char why[256];
 } Vm;
@@ -273,7 +275,7 @@ static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_
         pthread_mutex_unlock(&com1.lock);
         return 0;
     }
-    if (((com1.st[0] >> 56) & 1) && com1.st[2] >= com1.st[3]) {
+    if (count == 1 && ((com1.st[0] >> 56) & 1) && com1.st[2] >= com1.st[3]) {
         com1.st[2] = com1.st[3] = 0;
         struct pollfd p = {STDIN_FILENO, POLLIN, 0};
         if (poll(&p, 1, 0) > 0) {
@@ -290,11 +292,11 @@ static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_
         }
     }
     com1.st[5] = reg;
-    com1.st[6] = size;
+    com1.st[6] = ((uint64_t)count << 32) | size;
     com1.st[7] = now_ns();
     int64_t rc = vmm_aln_com1_in(com1.st, sizeof com1.st, com1.script ? com1.script : "", (int64_t)com1.st[3], data, size);
     pthread_mutex_unlock(&com1.lock);
-    if (rc < 0) return -1;
+    if (rc < 0) return (int)rc;
     if (rc > 0) usleep(200);
     return 0;
 }
@@ -343,26 +345,17 @@ static int handle_io(int i) {
             vm_finish(1, "COM1 access wider than one byte");
             return -1;
         }
-        unsigned reg = port - 0x3f8u;
-        if (!out && count != 1) {
-            vm_finish(1, "COM1 string input (count != 1)");
-            return -1;
-        }
-        if (out && count != 1 && (reg != 0 || count > 16)) {
-            vm_finish(1, "COM1 string output outside THR or beyond 16 bytes");
-            return -1;
-        }
-        if (out && (reg == 5 || reg == 6)) {
-            vm_finish(1, "write to a read-only COM1 register");
-            return -1;
-        }
         int crc = com1_io(port, out, data, size, count);
-        if (crc == -2) {
-            vm_finish(1, "COM1 string output with DLAB set");
-            return -1;
-        }
-        if (crc != 0) {
-            vm_finish(1, "script ended while the guest waited for input");
+        if (crc < 0) {
+            static const char *const errs[5] = {
+                "script ended while the guest waited for input",
+                "COM1 string output with DLAB set",
+                "COM1 string output outside THR or beyond 16 bytes",
+                "write to a read-only COM1 register",
+                "COM1 string input (count != 1)"
+            };
+            int idx = -1 - crc;
+            vm_finish(1, (idx >= 0 && idx < 5) ? errs[idx] : errs[0]);
             return -1;
         }
         return 0;
@@ -376,26 +369,12 @@ static int handle_io(int i) {
 static void *vcpu_main(void *arg) {
     int i = (int)(intptr_t)arg;
     pin_self(opt.pin[i]);
-    sigset_t kicks, cur;
+    sigset_t kicks;
     sigemptyset(&kicks);
     sigaddset(&kicks, SIGUSR1);
-    int mask_err = pthread_sigmask(SIG_SETMASK, NULL, &cur);
-    if (mask_err) {
-        fprintf(stderr, "kvm_smp_net: cannot query signal mask: %s\n", strerror(mask_err));
-        exit(1);
-    }
-    sigdelset(&cur, SIGUSR1);
-    _Static_assert(sizeof(sigset_t) >= 8, "sigset_t >= 8 bytes");
-    union {
-        struct kvm_signal_mask sm;
-        uint8_t raw[sizeof(struct kvm_signal_mask) + 8];
-    } smbuf = {0};
-    smbuf.sm.len = 8;
-    memcpy(smbuf.sm.sigset, &cur, 8);
-    if (ioctl(vm.vcpu[i], KVM_SET_SIGNAL_MASK, &smbuf.sm) != 0) {
-        fprintf(stderr, "kvm_smp_net: vcpu %d KVM_SET_SIGNAL_MASK failed (%s); falling back to SIG_UNBLOCK\n",
-                i, strerror(errno));
-        if ((mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL)) != 0) {
+    if ((vm.sig_fallback_mask & (1 << i)) != 0) {
+        int mask_err = pthread_sigmask(SIG_UNBLOCK, &kicks, NULL);
+        if (mask_err != 0) {
             fprintf(stderr, "kvm_smp_net: cannot unblock vCPU kick: %s\n", strerror(mask_err));
             exit(1);
         }
@@ -597,8 +576,6 @@ int ksn_attach_vm(const uint8_t *info, const uint8_t *elf_img) {
     if (u[2] > (uint64_t)MAX_CPUS) return -1;
     int ncpu = (int)u[2];
     if (ncpu <= 0 || ncpu > MAX_CPUS) return -1;
-    vm.kvm = (int)u[0];
-    vm.vm = (int)u[1];
     vm.ncpu = ncpu;
     vm.run_size = (size_t)u[3];
     vm.ram = (uint8_t *)(uintptr_t)u[4];
@@ -606,8 +583,8 @@ int ksn_attach_vm(const uint8_t *info, const uint8_t *elf_img) {
         vm.vcpu[i] = (int)u[5 + i];
         vm.run[i] = (struct kvm_run *)(uintptr_t)u[9 + i];
     }
-    vm.tsc_khz = u[13];
-    opt = (Opts){{o[0], o[1], o[2], o[3]}, o[4], o[5], o[6], o[7]};
+    memcpy(&opt, info + 112, sizeof opt);
+    vm.sig_fallback_mask = o[8];
     for (int j = 0; j < kimg.nspans; ++j)
         if (kimg.spans[j].file_hi > kimg.spans[j].lo)
             memcpy(vm.ram + kimg.spans[j].lo, elf_img + kimg.spans[j].off,
