@@ -1,0 +1,2126 @@
+;;; tools/scripts/ml_guard/ptx_lex.aln -- Lexical, UCN/UTF-8 identifier, C11 trigraph, and PTX frontier primitives.
+;;;
+;;; Pure, zero-I/O lexer module imported by tools/scripts/ml_guard/ptx_scan.aln.
+
+(module ml_guard.ptx_lex
+  (export ascii-lower ptx-file-p horiz-ws-p ws-byte-p digit-p hex-digit-p ident-char-p ident-start-p ident-start-at-p utf8-encode-cp match-ucn-ident skip-horiz-ws translate-c11-trigraphs span-bytes skip-line-splice log-next skip-line-comment skip-block-comment digit-sep-p skip-char match-str-prefix scan-ident-logical feed-ptx-chunk norm-carry-text frontier-step frontier-step-src cxx-ext-p cxx-alt-op-p scan-c-str-info skip-c-str-end skip-pp-hws-info skip-pp-hws skip-pp-eol pp-hash-len pp-paste-len scan-inc-quoted-logical resolve-inc-path resolve-inc-path-ex bom-len has-ptx-entry-p has-ptx-target-p norm-ptx-stream skip-lex-ws strip-str-splices pp-line-empty-p match-if-not-defined raw-ptx-header-p merge-bool-maps-s2l del-bool-keys intersect-bool-two dgd-empty dgd-empty-p dgd-add1 dgd-del1 dgd-compose dgd-apply dgd-join join-endif-guards alloc-tm-sid tm-sort-dedup mk-tm-entry merge-tm-pair fold-tm-cached cache-valid-tm guards-clean-tm scan-header-meta header-guard-key resolve-inc-kids get-header-meta get-trans-meta resolve-dedup-inc-targets project-ctx-tm project-ctx-tm-cached ctx-sig-match-p scan-num-logical skip-num-logical parse-macro-params scan-pp-op c-quote-str)
+
+  (import str :as s)
+  (import ml_guard.ptx_branch :as br)
+
+  ;; ASCII lowercase conversion (tail-recursive, O(N) on short filenames/extensions).
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let ((c (byte s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+                          (cons (if (and (fx>= c 65) (fx<= c 90)) (bytes-byte (fx+ c 32)) (sub s i (fx+ i 1))) acc)))))
+
+  ;; Returns ASCII-lowercased copy of `s`.
+  (def ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) nil))
+
+  ;; True when `name` is a raw `.ptx` file (case-insensitive).
+  (def ptx-file-p ((name str)) -> bool
+    (s/ends-with (ascii-lower name) ".ptx"))
+
+  ;; True when byte `c` is ASCII horizontal whitespace (` `, `\t`, `\v`, `\f`).
+  (def horiz-ws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12)))
+
+  ;; True when byte `c` is ASCII whitespace (` `, `\t`, `\r`, `\n`, `\v`, `\f`).
+  (def ws-byte-p ((c i64)) -> bool
+    (or (horiz-ws-p c) (fx= c 10) (fx= c 13)))
+
+  ;; True when byte `c` is an ASCII digit (`0`-`9`).
+  (def digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; True when byte `c` is an ASCII hex digit (`0`-`9`, `a`-`f`, `A`-`F`).
+  (def hex-digit-p ((c i64)) -> bool
+    (or (digit-p c) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+
+  ;; Hex nibble value of `c` or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; True when byte `c` is a C/C++ identifier character (`[A-Za-z0-9_]` or UTF-8 non-ASCII byte `>= 128`).
+  (def ident-char-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (digit-p c)
+        (fx= c 95)
+        (fx>= c 128)))
+
+  ;; True when byte `c` is a C/C++ identifier start (`[A-Za-z_]` or UTF-8 non-ASCII byte `>= 128`).
+  (def ident-start-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95)
+        (fx>= c 128)))
+
+  ;; Encodes Unicode scalar `cp` (`0..0x10FFFF`) into canonical UTF-8 bytes so `\uXXXX`/`\UXXXXXXXX` and UTF-8
+  ;; identifiers normalize to the exact same macro table key.
+  (def utf8-encode-cp ((cp i64)) -> str
+    (cond
+      ((or (fx< cp 0) (fx> cp 1114111)) "?")
+      ((fx<= cp 127) (bytes-byte cp))
+      ((fx<= cp 2047)
+       (cat (bytes-byte (fx+ 192 (fx/ cp 64)))
+            (bytes-byte (fx+ 128 (fxand cp 63)))))
+      ((fx<= cp 65535)
+       (cat (bytes-byte (fx+ 224 (fx/ cp 4096)))
+            (bytes-byte (fx+ 128 (fxand (fx/ cp 64) 63)))
+            (bytes-byte (fx+ 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fx+ 240 (fx/ cp 262144)))
+            (bytes-byte (fx+ 128 (fxand (fx/ cp 4096) 63)))
+            (bytes-byte (fx+ 128 (fxand (fx/ cp 64) 63)))
+            (bytes-byte (fx+ 128 (fxand cp 63)))))))
+
+  ;; True when byte `c` is a PTX identifier start (`[A-Za-z_%$]`).
+  (def- ptx-id-start-p ((c i64)) -> bool
+    (or (ident-start-p c) (fx= c 37) (fx= c 36)))
+
+  ;; True when byte `c` is a PTX identifier continuation (`[A-Za-z0-9_%$]`).
+  (def- ptx-id-cont-p ((c i64)) -> bool
+    (or (ident-char-p c) (fx= c 37) (fx= c 36)))
+
+  ;; Advances past zero or more horizontal whitespace bytes (` `, `\t`, `\v`, `\f`).
+  (def skip-horiz-ws ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (horiz-ws-p (byte src i))) (skip-horiz-ws src (fx+ i 1) n) i))
+
+  ;; Translates a C11 trigraph third byte (`/`->`\`, `=`->`#`, `'`->`^`, `(`->`[`, `)`->`]`, `!`->`|`, `<`->`{`, `>`->`}`, `-`->`~`), or "".
+  (def- c11-trigraph-char ((c i64)) -> str
+    (cond
+      ((fx= c 47) "\\")
+      ((fx= c 61) "#")
+      ((fx= c 39) "^")
+      ((fx= c 40) "[")
+      ((fx= c 41) "]")
+      ((fx= c 33) "|")
+      ((fx= c 60) "{")
+      ((fx= c 62) "}")
+      ((fx= c 45) "~")
+      (t "")))
+
+  ;; Builds an index map `{0 -> t0, 1 -> t1, ...}` from reversed trigraph positions `rev` in O(T) (tail-recursive).
+  (def- build-tpos-map ((rev (list i64)) (idx i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null rev) m (build-tpos-map (cdr rev) (fx- idx 1) (put m idx (car rev)))))
+
+  ;; C11 5.1.1.2 Phase 1 trigraph translation (invoked ONLY for `.c`/`.h` containing `"??"`; C++17+ removed trigraphs).
+  ;; Returns `(translated-src . sorted-trigraph-tri-positions-map)` so `(span-bytes pmap s e)` recovers exact physical
+  ;; on-disk source byte spans in O(log T) without undercounting trigraph-heavy string literals! O(N) tail-recursive.
+  (def translate-c11-trigraphs ((src str) (i i64) (n i64) (tri-len i64) (parts (list str)) (tpos (list i64)) (tcnt i64))
+    -> (pair str any)
+    (if (fx>= i n)
+      (cons (string-join (reverse parts) "")
+            (if (fx= tcnt 0) nil (cons tcnt (build-tpos-map tpos (fx- tcnt 1) (make-map)))))
+      (let ((q (string-find src "??" i)))
+        (cond
+          ((or (fx< q 0) (fx>= (fx+ q 2) n))
+           (cons (string-join (reverse (cons (sub src i n) parts)) "")
+                 (if (fx= tcnt 0) nil (cons tcnt (build-tpos-map tpos (fx- tcnt 1) (make-map))))))
+          (t
+           (let ((rep (c11-trigraph-char (byte src (fx+ q 2)))))
+             (if (fx> (len rep) 0)
+               (let* ((seg-len (fx- q i))
+                      (p1 (if (fx> seg-len 0) (cons (sub src i q) parts) parts))
+                      (t-at (fx+ tri-len seg-len)))
+                 (translate-c11-trigraphs src (fx+ q 3) n (fx+ t-at 1) (cons rep p1) (cons t-at tpos) (fx+ tcnt 1)))
+               (let ((seg-len (fx- (fx+ q 1) i)))
+                 (translate-c11-trigraphs src (fx+ q 1) n (fx+ tri-len seg-len)
+                                          (cons (sub src i (fx+ q 1)) parts) tpos tcnt)))))))))
+
+  ;; Binary search returning count of entries in sorted `tpos` map strictly less than `x` (O(log T)).
+  (def- tri-count-before ((tpos (map i64 i64)) (x i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (fx< (get tpos mid) x)
+          (tri-count-before tpos x (fx+ mid 1) hi)
+          (tri-count-before tpos x lo mid)))))
+
+  ;; Recovers exact physical on-disk byte length for translated span `[s, e)` using sorted trigraph offsets `pmap` (or nil).
+  (def span-bytes ((pmap any) (s i64) (e i64)) -> i64
+    (let ((base (fx- e s)))
+      (if (null pmap)
+        base
+        (let* ((tn (car pmap))
+               (tm (cdr pmap))
+               (c1 (tri-count-before tm s 0 tn))
+               (c2 (tri-count-before tm e 0 tn)))
+          (fx+ base (fx* 2 (fx- c2 c1)))))))
+
+  ;; Skips zero or more C/C++ line splices (`\` followed by `[ \t\v\f]*` and (`\r\n` | `\n` | `\r`)) at `i`.
+  ;; (C11 `??/` trigraphs are already translated in Phase 1 for non-C++ sources, so C++17 `??/` never splices.)
+  (def skip-line-splice ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte src i) 92))
+      (let ((k (skip-horiz-ws src (fx+ i 1) n)))
+        (cond
+          ((and (fx< k n) (fx= (byte src k) 10)) (skip-line-splice src (fx+ k 1) n))
+          ((and (fx< k n) (fx= (byte src k) 13))
+           (skip-line-splice src (if (and (fx< (fx+ k 1) n) (fx= (byte src (fx+ k 1)) 10)) (fx+ k 2) (fx+ k 1)) n))
+          (t i)))
+      i))
+
+  ;; Logical next index after byte at `i`, skipping any immediately following backslash-newline / trigraph line splices.
+  (def log-next ((src str) (i i64) (n i64)) -> i64
+    (skip-line-splice src (fx+ i 1) n))
+
+  ;; Scans backwards over horizontal whitespace immediately before index `j`, returning index of first non-horiz-ws or -1.
+  (def- back-horiz-ws ((src str) (j i64)) -> i64
+    (if (and (fx>= j 0) (horiz-ws-p (byte src j))) (back-horiz-ws src (fx- j 1)) j))
+
+  ;; Logical previous index before `i`, skipping backwards over any `\` or `??/` line splices.
+  (def- log-prev ((src str) (i i64)) -> i64
+    (if (fx<= i 0)
+      -1
+      (let* ((last (fx- i 1))
+             (b (byte src last)))
+        (cond
+          ((or (fx= b 10) (fx= b 13))
+           (let* ((before-nl (if (and (fx= b 10) (fx> last 0) (fx= (byte src (fx- last 1)) 13))
+                               (fx- last 2)
+                               (fx- last 1)))
+                  (bs (back-horiz-ws src before-nl)))
+             (if (and (fx>= bs 0) (fx= (byte src bs) 92))
+               (log-prev src bs)
+               last)))
+          (t last)))))
+
+  ;; Skips a `//` line comment honoring `\` line splices and terminating on unspliced LF, CRLF, or lone CR.
+  (def skip-line-comment ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 10) (fx+ i 1))
+          ((fx= b 13) (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)))
+          ((fx= b 92)
+           (let ((j (skip-line-splice src i n)))
+             (if (fx> j i) (skip-line-comment src j n) (skip-line-comment src (fx+ i 1) n))))
+          (t (skip-line-comment src (fx+ i 1) n))))))
+
+  ;; Skips a `/* ... */` block comment honoring line splices inside the closing `*` `/` pair.
+  (def skip-block-comment ((src str) (i i64) (n i64)) -> i64
+    (let ((p (skip-line-splice src i n)))
+      (cond
+        ((fx>= p n) n)
+        ((fx= (byte src p) 42)
+         (let ((q (log-next src p n)))
+           (if (and (fx< q n) (fx= (byte src q) 47)) (fx+ q 1) (skip-block-comment src q n))))
+        (t (skip-block-comment src (fx+ p 1) n)))))
+
+  ;; True when `'` at index `i` is a C++14 numeric digit separator (e.g. `1'000`, `0x1'ff`), honoring line splices.
+  (def digit-sep-p ((src str) (i i64) (n i64)) -> bool
+    (let ((prev (log-prev src i))
+          (nxt (log-next src i n)))
+      (and (fx>= prev 0) (fx< nxt n)
+           (hex-digit-p (byte src prev))
+           (hex-digit-p (byte src nxt))
+           (not (let ((p2 (log-prev src prev)))
+                  (and (fx>= p2 0)
+                       (fx= (byte src p2) 117)
+                       (fx= (byte src prev) 56)
+                       (let ((p3 (log-prev src p2)))
+                         (or (fx< p3 0) (not (ident-char-p (byte src p3)))))))))))
+
+  ;; Advances past a C/C++ character literal starting after its opening `'`, honoring line splices and escapes.
+  (def skip-char ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((j (skip-line-splice src i n)))
+        (if (fx> j i)
+          (skip-char src j n)
+          (let ((b (byte src i)))
+            (cond
+              ((fx= b 92) (skip-char src (fx+ (skip-line-splice src (fx+ i 1) n) 1) n))
+              ((or (fx= b 39) (fx= b 10) (fx= b 13)) (fx+ i 1))
+              (t (skip-char src (fx+ i 1) n))))))))
+
+  ;; Converts a decoded scalar codepoint to an ASCII 1-byte string (or `"?"` for non-ASCII > 127).
+  (def- codepoint-str ((v i64)) -> str
+    (if (and (fx>= v 0) (fx<= v 127)) (bytes-byte v) "?"))
+
+  ;; Maps standard Unicode ASCII character names (including every ASCII whitespace name) used by C++23 `\N{...}` to ASCII.
+  (def- decode-unicode-ascii-name ((nm str)) -> str
+    (cond
+      ((equal nm "FULL STOP") ".")
+      ((equal nm "SPACE") " ")
+      ((or (equal nm "CHARACTER TABULATION") (equal nm "HORIZONTAL TABULATION")) "\t")
+      ((or (equal nm "LINE FEED") (equal nm "NEXT LINE")) "\n")
+      ((equal nm "CARRIAGE RETURN") "\r")
+      ((or (equal nm "LINE TABULATION") (equal nm "VERTICAL TABULATION")) (bytes-byte 11))
+      ((equal nm "FORM FEED") (bytes-byte 12))
+      ((equal nm "LOW LINE") "_")
+      ((equal nm "LEFT PARENTHESIS") "(")
+      ((equal nm "RIGHT PARENTHESIS") ")")
+      ((equal nm "SEMICOLON") ";")
+      ((equal nm "LEFT CURLY BRACKET") "{")
+      ((equal nm "RIGHT CURLY BRACKET") "}")
+      ((equal nm "PERCENT SIGN") "%")
+      ((equal nm "DOLLAR SIGN") "$")
+      ((equal nm "SOLIDUS") "/")
+      ((equal nm "ASTERISK") "*")
+      ((equal nm "DIGIT ZERO") "0")
+      ((equal nm "DIGIT ONE") "1")
+      ((equal nm "DIGIT TWO") "2")
+      ((equal nm "DIGIT THREE") "3")
+      ((equal nm "DIGIT FOUR") "4")
+      ((equal nm "DIGIT FIVE") "5")
+      ((equal nm "DIGIT SIX") "6")
+      ((equal nm "DIGIT SEVEN") "7")
+      ((equal nm "DIGIT EIGHT") "8")
+      ((equal nm "DIGIT NINE") "9")
+      ((and (s/starts-with nm "LATIN SMALL LETTER ") (fx= (len nm) 20))
+       (let ((c (byte nm 19)))
+         (if (and (fx>= c 65) (fx<= c 90)) (bytes-byte (fx+ c 32)) "?")))
+      ((and (s/starts-with nm "LATIN CAPITAL LETTER ") (fx= (len nm) 22))
+       (let ((c (byte nm 21)))
+         (if (and (fx>= c 65) (fx<= c 90)) (bytes-byte c) "?")))
+      (t "?")))
+
+  ;; Reads a C++23 `\N{NAME}` body starting after `{`, honoring line splices; returns `(next-idx . decoded-str-or-empty)`.
+  (def- decode-named-ucn ((src str) (i i64) (n i64) (parts (list str))) -> (pair i64 str)
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        (cons p "")
+        (let ((b (byte src p)))
+          (cond
+            ((fx= b 125) (cons (fx+ p 1) (decode-unicode-ascii-name (string-join (reverse parts) ""))))
+            ((or (fx= b 10) (fx= b 13) (fx= b 34)) (cons p ""))
+            (t (decode-named-ucn src (fx+ p 1) n (cons (sub src p (fx+ p 1)) parts))))))))
+
+  ;; Parses an arbitrary-length C/C++ hex escape run after `\x` modulo 256 (zero overflow); returns (next-idx . byte-val).
+  (def- decode-hex-esc ((src str) (i i64) (n i64) (val i64)) -> (pair i64 i64)
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        (cons p val)
+        (let ((h (hex-val (byte src p))))
+          (if (fx< h 0) (cons p val) (decode-hex-esc src (fx+ p 1) n (fxand (fx+ (fx* val 16) h) 255)))))))
+
+  ;; Parses a C++23 delimited `\x{H+}` / `\u{H+}` hex escape starting after `{`, saturating above 0x10FFFF cleanly.
+  (def- decode-braced-hex ((src str) (i i64) (n i64) (val i64) (got bool)) -> (pair i64 i64)
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        (cons p (if got val -1))
+        (let ((b (byte src p)))
+          (cond
+            ((fx= b 125) (cons (fx+ p 1) (if got val -1)))
+            (t
+             (let ((h (hex-val b)))
+               (if (fx< h 0)
+                 (cons p -1)
+                 (let ((nv (if (fx> val 1114111) 1114112 (fx+ (fx* val 16) h))))
+                   (decode-braced-hex src (fx+ p 1) n nv t))))))))))
+
+  ;; Parses a C++23 delimited `\o{O+}` octal escape starting after `{`.
+  (def- decode-braced-oct ((src str) (i i64) (n i64) (val i64) (got bool)) -> (pair i64 i64)
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        (cons p (if got val -1))
+        (let ((b (byte src p)))
+          (cond
+            ((fx= b 125) (cons (fx+ p 1) (if got val -1)))
+            ((and (fx>= b 48) (fx<= b 55))
+             (let ((nv (if (fx> val 1114111) 1114112 (fx+ (fx* val 8) (fx- b 48)))))
+               (decode-braced-oct src (fx+ p 1) n nv t)))
+            (t (cons p -1)))))))
+
+  ;; Parses exactly `rem` hex digits (for `\uXXXX` and `\UXXXXXXXX`), honoring line splices; returns `(next-idx . val|-1)`.
+  (def- decode-fixed-hex ((src str) (i i64) (n i64) (rem i64) (val i64)) -> (pair i64 i64)
+    (if (fx<= rem 0)
+      (cons i val)
+      (let ((p (skip-line-splice src i n)))
+        (if (fx>= p n)
+          (cons p -1)
+          (let ((h (hex-val (byte src p))))
+            (if (fx< h 0)
+              (cons p -1)
+              (decode-fixed-hex src (fx+ p 1) n (fx- rem 1) (fx+ (fx* val 16) h))))))))
+
+  ;; Parses up to 3 octal digits (honoring line splices) for logical string decoding; returns (next-idx . byte-val).
+  (def- decode-oct-esc ((src str) (i i64) (n i64) (val i64) (cnt i64)) -> (pair i64 i64)
+    (let ((p (skip-line-splice src i n)))
+      (if (or (fx>= p n) (fx>= cnt 3))
+        (cons p val)
+        (let ((b (byte src p)))
+          (if (and (fx>= b 48) (fx<= b 55))
+            (decode-oct-esc src (fx+ p 1) n (fxand (fx+ (fx* val 8) (fx- b 48)) 255) (fx+ cnt 1))
+            (cons p val))))))
+
+  ;; Fast index of next special byte (`"`, `\`, `?`, `\n`, `\r`) inside a regular C string literal starting at `i`.
+  (def- scan-plain-chunk ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (if (or (fx= b 34) (fx= b 92) (fx= b 63) (fx= b 10) (fx= b 13)) i (scan-plain-chunk src (fx+ i 1) n)))))
+
+  ;; Decodes one escape sequence after `\` or `??/` starting at logical index `k`, returning `(next-idx . decoded-str)`.
+  (def- decode-one-esc ((src str) (k i64) (n i64)) -> (pair i64 str)
+    (if (fx>= k n)
+      (cons n "")
+      (let ((e (byte src k))
+            (k1 (skip-line-splice src (fx+ k 1) n)))
+        (cond
+          ((fx= e 110) (cons (fx+ k 1) "\n"))
+          ((fx= e 114) (cons (fx+ k 1) "\r"))
+          ((fx= e 116) (cons (fx+ k 1) "\t"))
+          ((fx= e 118) (cons (fx+ k 1) (bytes-byte 11)))
+          ((fx= e 102) (cons (fx+ k 1) (bytes-byte 12)))
+          ((and (fx= e 120) (fx< k1 n) (fx= (byte src k1) 123))
+           (let ((br (decode-braced-hex src (fx+ k1 1) n 0 nil)))
+             (if (fx>= (cdr br) 0) (cons (car br) (codepoint-str (cdr br))) (cons (fx+ k 1) "x"))))
+          ((fx= e 120)
+           (let ((hr (decode-hex-esc src (fx+ k 1) n 0)))
+             (if (fx> (car hr) k1) (cons (car hr) (bytes-byte (cdr hr))) (cons (fx+ k 1) "x"))))
+          ((and (fx= e 111) (fx< k1 n) (fx= (byte src k1) 123))
+           (let ((bo (decode-braced-oct src (fx+ k1 1) n 0 nil)))
+             (if (fx>= (cdr bo) 0) (cons (car bo) (codepoint-str (cdr bo))) (cons (fx+ k 1) "o"))))
+          ((fx= e 117)
+           (let ((ur (if (and (fx< k1 n) (fx= (byte src k1) 123))
+                       (decode-braced-hex src (fx+ k1 1) n 0 nil)
+                       (decode-fixed-hex src (fx+ k 1) n 4 0))))
+             (if (fx>= (cdr ur) 0) (cons (car ur) (codepoint-str (cdr ur))) (cons (fx+ k 1) "u"))))
+          ((fx= e 85)
+           (let ((ur (decode-fixed-hex src (fx+ k 1) n 8 0)))
+             (if (fx>= (cdr ur) 0) (cons (car ur) (codepoint-str (cdr ur))) (cons (fx+ k 1) "U"))))
+          ((and (fx= e 78) (fx< k1 n) (fx= (byte src k1) 123))
+           (let ((nr (decode-named-ucn src (fx+ k1 1) n nil)))
+             (if (fx> (len (cdr nr)) 0) nr (cons (fx+ k 1) "N"))))
+          ((and (fx>= e 48) (fx<= e 55))
+           (let ((or1 (decode-oct-esc src k n 0 0)))
+             (cons (car or1) (bytes-byte (cdr or1)))))
+          (t (cons (fx+ k 1) (sub src k (fx+ k 1))))))))
+
+  ;; Scans a regular C/C++ string literal starting after its opening `"`, honoring `\` line splices and
+  ;; C11/C++17/C++23 escape sequences (`\n`, `\t`, `\xH+`, `\x{H+}`, `\o{O+}`, `\OOO`, `\uXXXX`, `\UXXXXXXXX`, `\N{...}`).
+  ;; (C11 trigraphs are translated in Phase 1 before scanning; C++17+ leaves `??` literal.)
+  (def- scan-str-decoded ((src str) (i i64) (n i64) (parts (list str))) -> (pair i64 str)
+    (if (fx>= i n)
+      (cons n (string-join (reverse parts) ""))
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 34) (cons (fx+ i 1) (string-join (reverse parts) "")))
+          ((or (fx= b 10) (fx= b 13)) (cons i (string-join (reverse parts) "")))
+          ((fx= b 92)
+           (let ((sp (skip-line-splice src i n)))
+             (if (fx> sp i)
+               (scan-str-decoded src sp n parts)
+               (let ((dr (decode-one-esc src (skip-line-splice src (fx+ i 1) n) n)))
+                 (scan-str-decoded src (car dr) n (cons (cdr dr) parts))))))
+          (t
+           (let* ((j0 (scan-plain-chunk src i n))
+                  (j (if (fx> j0 i) j0 (fx+ i 1))))
+             (scan-str-decoded src j n (cons (sub src i j) parts))))))))
+
+  ;; Strips physical `\`+newline line splices from raw string spelling `src[i..end]` so C11 phase-2 spliced strings
+  ;; stringize identically to GCC/Clang under `#param`.
+  (def strip-str-splices ((src str) (i i64) (end i64) (parts (list str))) -> str
+    (cond
+      ((fx>= i end) (string-join (reverse parts) ""))
+      ((fx= (byte src i) 92)
+       (let ((sp (skip-line-splice src i end)))
+         (if (fx> sp i)
+           (strip-str-splices src sp end parts)
+           (strip-str-splices src (fx+ i 1) end (cons "\\" parts)))))
+      (t
+       (let* ((j0 (scan-plain-chunk src i end))
+              (j (if (fx> j0 i) j0 (fx+ i 1))))
+         (strip-str-splices src j end (cons (sub src i j) parts))))))
+
+  ;; Scans a C++ raw string literal delimiter after `R"` starting at `i` (<= 16 d-chars before `(`), returning `(` index or -1.
+  (def- scan-raw-delim-end ((src str) (i i64) (n i64) (cnt i64)) -> i64
+    (if (or (fx>= i n) (fx> cnt 16))
+      -1
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 40) i)
+          ((or (fx<= c 32) (fx= c 41) (fx= c 92)) -1)
+          (t (scan-raw-delim-end src (fx+ i 1) n (fx+ cnt 1)))))))
+
+  ;; If `src` at `i` starts a C/C++ string-literal prefix (`u8"`, `u"`, `U"`, `L"`, `"`, plus C++11 raw `R"`/`LR"`/`uR"`/
+  ;; `UR"`/`u8R"` ONLY when `is-cxx` is true so C11 `#define R ...` before `"..."` never triggers raw-string decoding!),
+  ;; returns `(kind . quote-idx)` (2=raw, 1=regular, 0=none).
+  (def match-str-prefix ((src str) (i i64) (n i64) (is-cxx bool)) -> (pair i64 i64)
+    (let* ((b (byte src i))
+           (prev (log-prev src i))
+           (prev-ok (or (fx< prev 0) (not (ident-char-p (byte src prev)))))
+           (i1 (log-next src i n)))
+      (cond
+        ((fx= b 34) (cons 1 i))
+        ((not prev-ok) (cons 0 -1))
+        ((and is-cxx (fx= b 82) (fx< i1 n) (fx= (byte src i1) 34)
+              (fx>= (scan-raw-delim-end src (fx+ i1 1) n 0) 0))
+         (cons 2 i1))
+        ((and (or (fx= b 76) (fx= b 117) (fx= b 85)) (fx< i1 n))
+         (let ((b1 (byte src i1))
+               (i2 (log-next src i1 n)))
+           (cond
+             ((fx= b1 34) (cons 1 i1))
+             ((and is-cxx (fx= b1 82) (fx< i2 n) (fx= (byte src i2) 34)
+                   (fx>= (scan-raw-delim-end src (fx+ i2 1) n 0) 0))
+              (cons 2 i2))
+             ((and (fx= b 117) (fx= b1 56) (fx< i2 n))
+              (let ((b2 (byte src i2))
+                    (i3 (log-next src i2 n)))
+                (cond
+                  ((fx= b2 34) (cons 1 i2))
+                  ((and is-cxx (fx= b2 82) (fx< i3 n) (fx= (byte src i3) 34)
+                        (fx>= (scan-raw-delim-end src (fx+ i3 1) n 0) 0))
+                   (cons 2 i3))
+                  (t (cons 0 -1)))))
+             (t (cons 0 -1)))))
+        (t (cons 0 -1)))))
+
+  ;; Matches a C11/C++17 universal character name (`\uXXXX`, `\UXXXXXXXX`, or C++23 `\u{H+}`) starting at `\` index `i`
+  ;; (honoring line splices); returns `(end-idx . canonical-utf8)` for valid non-ASCII Unicode scalars (`>= 0x80`, non-surrogate),
+  ;; or `(-1 . "")` otherwise.
+  (def match-ucn-ident ((src str) (i i64) (n i64)) -> (pair i64 str)
+    (if (or (fx>= i n) (not (fx= (byte src i) 92)))
+      (cons -1 "")
+      (let ((k (skip-line-splice src (fx+ i 1) n)))
+        (if (fx>= k n)
+          (cons -1 "")
+          (let ((e (byte src k))
+                (k1 (skip-line-splice src (fx+ k 1) n)))
+            (cond
+              ((fx= e 117)
+               (let* ((ur (if (and (fx< k1 n) (fx= (byte src k1) 123))
+                            (decode-braced-hex src (fx+ k1 1) n 0 nil)
+                            (decode-fixed-hex src (fx+ k 1) n 4 0)))
+                      (cp (cdr ur)))
+                 (if (and (fx>= cp 128) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343))))
+                   (cons (car ur) (utf8-encode-cp cp))
+                   (cons -1 ""))))
+              ((fx= e 85)
+               (let* ((ur (decode-fixed-hex src (fx+ k 1) n 8 0))
+                      (cp (cdr ur)))
+                 (if (and (fx>= cp 128) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343))))
+                   (cons (car ur) (utf8-encode-cp cp))
+                   (cons -1 ""))))
+              (t (cons -1 ""))))))))
+
+  ;; True when byte index `i` begins a C/C++ identifier (ASCII/UTF-8 `ident-start-p` OR a valid UCN `\uXXXX`/`\UXXXXXXXX`).
+  (def ident-start-at-p ((src str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((b (byte src i)))
+           (or (ident-start-p b)
+               (and (fx= b 92) (fx>= (car (match-ucn-ident src i n)) 0))))))
+
+  ;; Scans contiguous `ident-char-p` bytes starting at `i` without crossing line splices.
+  (def- scan-ident-run ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-char-p (byte src i))) (scan-ident-run src (fx+ i 1) n) i))
+
+  ;; Scans a C/C++ identifier starting at `i` (honoring line splices AND C11/C++17 UCNs `\uXXXX`/`\UXXXXXXXX` normalized
+  ;; to canonical UTF-8!) and returns `(end-idx . logical-spelling)` with a zero-extra-allocation fast path for plain ASCII.
+  (def scan-ident-logical ((src str) (i i64) (n i64) (parts (list str))) -> (pair i64 str)
+    (let ((j (scan-ident-run src i n)))
+      (if (and (fx< j n) (or (fx= (byte src j) 92) (fx= (byte src j) 63)))
+        (let ((sp (skip-line-splice src j n)))
+          (cond
+            ((fx> sp j)
+             (let ((p1 (if (fx> j i) (cons (sub src i j) parts) parts)))
+               (if (and (fx< sp n)
+                        (or (ident-char-p (byte src sp))
+                            (and (fx= (byte src sp) 92) (fx>= (car (match-ucn-ident src sp n)) 0))))
+                 (scan-ident-logical src sp n p1)
+                 (cons j (if (null parts) (sub src i j) (string-join (reverse p1) ""))))))
+            ((fx= (byte src j) 92)
+             (let ((ur (match-ucn-ident src j n)))
+               (if (fx>= (car ur) 0)
+                 (let ((p1 (if (fx> j i) (cons (sub src i j) parts) parts)))
+                   (scan-ident-logical src (car ur) n (cons (cdr ur) p1)))
+                 (cons j (if (null parts) (sub src i j) (string-join (reverse (cons (sub src i j) parts)) ""))))))
+            (t (cons j (if (null parts) (sub src i j) (string-join (reverse (cons (sub src i j) parts)) ""))))))
+        (cons j (if (null parts) (sub src i j) (string-join (reverse (cons (sub src i j) parts)) ""))))))
+
+  ;; Tail-recursive helper advancing past remaining ASCII whitespace bytes.
+  (def- skip-ws-rest ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (skip-ws-rest s (fx+ i 1) n) i))
+
+  ;; Skips 1+ ASCII whitespace bytes starting at `i`; returns index after whitespace, or -1 if none at `i`.
+  (def- skip-ws-1plus ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ws-byte-p (byte s i)))) -1 (skip-ws-rest s (fx+ i 1) n)))
+
+  ;; Scans next plain non-whitespace, non-slash byte index inside decoded PTX text.
+  (def- scan-ptx-chunk ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (ws-byte-p b) (fx= b 47)) i (scan-ptx-chunk s (fx+ i 1) n)))))
+
+  ;; Finds next LF or CR in decoded PTX text (for `//` PTX line comments), or -1.
+  (def- find-ptx-eol ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (if (or (fx= b 10) (fx= b 13)) i (find-ptx-eol s (fx+ i 1) n)))))
+
+  ;; Stateful PTX stream normalizer across adjacent concatenated literals:
+  ;;   st: 0=normal, 1=in `/*...*/` (prev!=`*`), 2=in `/*...*/` (prev==`*`), 3=in `//...`, 4=pending `/` at literal end.
+  ;; Collapses any consecutive mix of whitespace and PTX comments into at most ONE `" "` and handles split `"/* x*"`+`"/ 8.0"`.
+  (def norm-ptx-stream ((s str) (i i64) (n i64) (st i64) (last-ws bool) (parts (list str))) -> (pair str i64)
+    (if (fx>= i n)
+      (cons (string-join (reverse parts) "") st)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= st 1)
+           (let ((end (string-find s "*/" i)))
+             (if (fx>= end 0)
+               (norm-ptx-stream s (fx+ end 2) n 0 t (if last-ws parts (cons " " parts)))
+               (let ((ends-star (fx= (byte s (fx- n 1)) 42)))
+                 (cons (string-join (reverse parts) "") (if ends-star 2 1))))))
+          ((fx= st 2)
+           (if (fx= b 47)
+             (norm-ptx-stream s (fx+ i 1) n 0 t (if last-ws parts (cons " " parts)))
+             (norm-ptx-stream s i n 1 last-ws parts)))
+          ((fx= st 3)
+           (let ((eol (find-ptx-eol s i n)))
+             (if (fx>= eol 0)
+               (norm-ptx-stream s (fx+ eol 1) n 0 t (if last-ws parts (cons " " parts)))
+               (cons (string-join (reverse parts) "") 3))))
+          ((fx= st 4)
+           (cond
+             ((fx= b 42) (norm-ptx-stream s (fx+ i 1) n 1 last-ws parts))
+             ((fx= b 47) (norm-ptx-stream s (fx+ i 1) n 3 last-ws parts))
+             (t (norm-ptx-stream s i n 0 nil (cons "/" parts)))))
+          ((ws-byte-p b)
+           (norm-ptx-stream s (skip-ws-rest s (fx+ i 1) n) n 0 t (if last-ws parts (cons " " parts))))
+          ((fx= b 47)
+           (cond
+             ((fx>= (fx+ i 1) n) (cons (string-join (reverse parts) "") 4))
+             ((fx= (byte s (fx+ i 1)) 42) (norm-ptx-stream s (fx+ i 2) n 1 last-ws parts))
+             ((fx= (byte s (fx+ i 1)) 47) (norm-ptx-stream s (fx+ i 2) n 3 last-ws parts))
+             (t (norm-ptx-stream s (fx+ i 1) n 0 nil (cons "/" parts)))))
+          (t
+           (let ((j (scan-ptx-chunk s i n)))
+             (norm-ptx-stream s j n 0 nil (cons (sub s i j) parts))))))))
+
+  ;; Advances past a PTX identifier starting at `i` in normalized PTX text `s`.
+  (def- skip-ptx-id ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ptx-id-cont-p (byte s i))) (skip-ptx-id s (fx+ i 1) n) i))
+
+  ;; True when normalized PTX text `s` starting at index `i` (immediately after `.entry`) has a valid PTX kernel
+  ;; declaration shape: either `<ws+> <ptx-id> <ws*> (` OR `<ws*> (` (macro-substituted kernel name like
+  ;; `".visible .entry " name "(\n"` in ext/ml/rt_cuda_quant_mma.h), while rejecting prose like `.entry point is missing`.
+  (def- entry-decl-after-p ((s str) (i i64) (n i64)) -> bool
+    (let ((w (skip-ws-1plus s i n)))
+      (cond
+        ((and (fx>= w 0) (fx< w n) (fx= (byte s w) 40)) t)
+        ((and (fx>= w 0) (fx< w n) (ptx-id-start-p (byte s w)))
+         (let* ((id-end (skip-ptx-id s (fx+ w 1) n))
+                (p0 (skip-ws-rest s id-end n)))
+           (and (fx< p0 n) (fx= (byte s p0) 40))))
+        (t nil))))
+
+  ;; True when byte `p` is a valid boundary immediately before a standalone `.entry` PTX directive (ws, `;`, `{`, `}`).
+  (def- entry-prev-ok-p ((p i64)) -> bool
+    (or (ws-byte-p p) (fx= p 59) (fx= p 123) (fx= p 125)))
+
+  ;; Computes trailing unfinished `.entry` declaration state (`0`=none, `1`=inside `<ptx-id>` after `.entry `,
+  ;; `2`=after `.entry <ptx-id> ` waiting for `(`) at end of normalized string `s`, so arbitrarily long kernel names
+  ;; split across adjacent literals can never overflow the fixed carry window.
+  (def- trailing-entry-state ((s str) (pos i64) (n i64) (best i64)) -> i64
+    (let ((k (string-find s ".entry" pos)))
+      (if (fx< k 0)
+        best
+        (let* ((prev-ok (or (fx= k 0) (entry-prev-ok-p (byte s (fx- k 1)))))
+               (w (if prev-ok (skip-ws-1plus s (fx+ k 6) n) -1))
+               (cand (if (and (fx>= w 0) (fx< w n) (ptx-id-start-p (byte s w)))
+                       (let ((id-end (skip-ptx-id s (fx+ w 1) n)))
+                         (cond
+                           ((fx= id-end n) 1)
+                           ((fx= (skip-ws-rest s id-end n) n) 2)
+                           (t 0)))
+                       0)))
+          (trailing-entry-state s (fx+ k 1) n (if (fx> cand 0) cand best))))))
+
+  ;; Advances unfinished `.entry` state (`1`=in id, `2`=post-id ws) across normalized segment `seg`; returns
+  ;; `(matched-p . new-pend-state)` in O(len seg).
+  (def- step-entry-pend ((seg str) (n i64) (pend i64)) -> (pair bool i64)
+    (cond
+      ((or (fx= pend 0) (fx= n 0)) (cons nil pend))
+      ((fx= pend 1)
+       (let* ((id-end (skip-ptx-id seg 0 n))
+              (p0 (skip-ws-rest seg id-end n)))
+         (cond
+           ((and (fx< p0 n) (fx= (byte seg p0) 40)) (cons t 0))
+           ((fx= id-end n) (cons nil 1))
+           ((fx= p0 n) (cons nil 2))
+           (t (cons nil 0)))))
+      ((fx= pend 2)
+       (let ((p0 (skip-ws-rest seg 0 n)))
+         (cond
+           ((and (fx< p0 n) (fx= (byte seg p0) 40)) (cons t 0))
+           ((fx= p0 n) (cons nil 2))
+           (t (cons nil 0)))))
+      (t (cons nil 0))))
+
+  ;; Searches ALL occurrences of `.version` + ws+ + digit in normalized PTX text `s`.
+  (def- has-ptx-version-p ((s str) (pos i64) (n i64)) -> bool
+    (let ((k (string-find s ".version" pos)))
+      (if (fx< k 0)
+        nil
+        (let ((w (skip-ws-1plus s (fx+ k 8) n)))
+          (if (and (fx>= w 0) (fx< w n) (digit-p (byte s w)))
+            t
+            (has-ptx-version-p s (fx+ k 1) n))))))
+
+  ;; Searches ALL occurrences of `.visible` + ws+ + `.entry` declaration in normalized PTX text `s`.
+  (def- has-ptx-visible-entry-p ((s str) (pos i64) (n i64)) -> bool
+    (let ((k (string-find s ".visible" pos)))
+      (if (fx< k 0)
+        nil
+        (let ((w (skip-ws-1plus s (fx+ k 8) n)))
+          (if (and (fx>= w 0) (fx<= (fx+ w 6) n)
+                   (equal (sub s w (fx+ w 6)) ".entry")
+                   (entry-decl-after-p s (fx+ w 6) n))
+            t
+            (has-ptx-visible-entry-p s (fx+ k 1) n))))))
+
+  ;; Searches ALL occurrences of `.target` + ws+ + `sm_` + digit in normalized PTX text `s`.
+  (def has-ptx-target-p ((s str) (pos i64) (n i64)) -> bool
+    (let ((k (string-find s ".target" pos)))
+      (if (fx< k 0)
+        nil
+        (let ((w (skip-ws-1plus s (fx+ k 7) n)))
+          (if (and (fx>= w 0) (fx< (fx+ w 3) n)
+                   (equal (sub s w (fx+ w 3)) "sm_")
+                   (digit-p (byte s (fx+ w 3))))
+            t
+            (has-ptx-target-p s (fx+ k 1) n))))))
+
+  ;; Searches ALL occurrences of standalone valid PTX kernel entry `.entry <ptx-id> (` or `.entry (`.
+  (def has-ptx-entry-p ((s str) (pos i64) (n i64)) -> bool
+    (let ((k (string-find s ".entry" pos)))
+      (if (fx< k 0)
+        nil
+        (let ((prev-ok (or (fx= k 0) (entry-prev-ok-p (byte s (fx- k 1))))))
+          (if (and prev-ok (entry-decl-after-p s (fx+ k 6) n))
+            t
+            (has-ptx-entry-p s (fx+ k 1) n))))))
+
+  ;; True when normalized PTX text `s` contains any valid PTX directive (`.version <d>`, `.visible .entry`, `.target sm_<d>`,
+  ;; or `.entry <id>(`).
+  (def- ptx-marker-p ((s str)) -> bool
+    (let ((n (len s)))
+      (or (has-ptx-version-p s 0 n)
+          (has-ptx-visible-entry-p s 0 n)
+          (has-ptx-target-p s 0 n)
+          (has-ptx-entry-p s 0 n))))
+
+  ;; Keeps at most the last 64 bytes of already-normalized PTX text `norm` as the adjacent-literal carry window.
+  (def- tail-carry-norm ((norm str)) -> str
+    (let ((n (len norm))) (if (fx<= n 64) norm (sub norm (fx- n 64) n))))
+
+  ;; Processes one decoded literal chunk against `(has-ptx carry ptx-st pend)`, returning `(found new-carry new-st new-pend)`.
+  (def feed-ptx-chunk ((chunk str) (has-ptx bool) (carry str) (ptx-st i64) (pend i64)) -> (list any)
+    (if has-ptx
+      (list t "" 0 0)
+      (let* ((last-ws (and (fx> (len carry) 0) (fx= (byte carry (fx- (len carry) 1)) 32)))
+             (nr (norm-ptx-stream chunk 0 (len chunk) ptx-st last-ws nil))
+             (seg (car nr))
+             (nst (cdr nr))
+             (pr (step-entry-pend seg (len seg) pend))
+             (combined (if (fx= (len carry) 0) seg (cat carry seg)))
+             (found (or (car pr) (ptx-marker-p combined)))
+             (npend (if found
+                      0
+                      (let ((tr (trailing-entry-state combined 0 (len combined) 0)))
+                        (if (fx> tr 0) tr (cdr pr))))))
+        (list found (if found "" (tail-carry-norm combined)) (if found 0 nst) npend))))
+
+  ;; True when `tail` (length >= 2, starting with `.`) is a live prefix of `.version <d>`, `.target sm_<d>`, or `.visible`.
+  (def- live-any-dot-tail-p ((tail str)) -> bool
+    (let ((n (len tail)))
+      (cond
+        ((or (s/starts-with ".version" tail) (s/starts-with ".target" tail) (s/starts-with ".visible" tail)) t)
+        ((and (s/starts-with tail ".version") (fx> n 8) (ws-byte-p (byte tail 8))) (fx>= (skip-ws-rest tail 8 n) n))
+        ((and (s/starts-with tail ".target") (fx> n 7) (ws-byte-p (byte tail 7)))
+         (let ((w (skip-ws-rest tail 7 n)))
+           (or (fx>= w n) (s/starts-with "sm_" (sub tail w n)))))
+        ((and (s/starts-with tail ".visible") (fx> n 8) (ws-byte-p (byte tail 8)))
+         (let ((w (skip-ws-rest tail 8 n)))
+           (if (fx>= w n)
+             t
+             (let ((rest (sub tail w n)))
+               (or (s/starts-with ".entry" rest)
+                   (and (s/starts-with rest ".entry") (fx> (len rest) 6) (ws-byte-p (byte rest 6))
+                        (fx>= (skip-ws-rest rest 6 (len rest)) (len rest))))))))
+        (t nil))))
+
+  ;; True when `tail` (length >= 2, starting with `.`) is a live prefix of `.entry <id>(`.
+  (def- live-entry-dot-tail-p ((tail str)) -> bool
+    (let ((n (len tail)))
+      (or (s/starts-with ".entry" tail)
+          (and (s/starts-with tail ".entry") (fx> n 6) (ws-byte-p (byte tail 6)) (fx>= (skip-ws-rest tail 6 n) n)))))
+
+  ;; Scans backward from `i` in normalized carry `c` for the rightmost `.` whose suffix is a live PTX directive prefix,
+  ;; preserving `.entry`'s exact `entry-prev-ok-p` boundary class (`"."` vs `"!."`).
+  (def- find-live-dot-tail ((c str) (i i64) (n i64)) -> str
+    (cond
+      ((fx< i 0) "")
+      ((fx= (byte c i) 46)
+       (let ((tail (sub c i n))
+             (prev-ok (or (fx= i 0) (entry-prev-ok-p (byte c (fx- i 1))))))
+         (cond
+           ((fx= (len tail) 1) (if prev-ok "." "!."))
+           ((live-any-dot-tail-p tail) tail)
+           ((and prev-ok (live-entry-dot-tail-p tail)) tail)
+           (t (find-live-dot-tail c (fx- i 1) n)))))
+      (t (find-live-dot-tail c (fx- i 1) n))))
+
+  ;; Canonicalizes normalized carry text `c` into the exact finite Myhill-Nerode equivalence class for `norm-ptx-stream`
+  ;; and `ptx-marker-p`: live PTX directive prefix, `" "` (ws boundary, last-ws=t), `""` (empty/`;`/`{`/`}` boundary,
+  ;; last-ws=nil), or `"!"` (non-entry-boundary byte like `"x!"` or `"f.h"`, last-ws=nil).
+  (def norm-carry-text ((c str)) -> str
+    (let ((n (len c)))
+      (if (fx= n 0)
+        ""
+        (let ((lt (find-live-dot-tail c (fx- n 1) n)))
+          (cond
+            ((fx> (len lt) 0) lt)
+            ((fx= (byte c (fx- n 1)) 32) " ")
+            ((entry-prev-ok-p (byte c (fx- n 1))) "")
+            (t "!"))))))
+
+  ;; Thin lexer wrappers threading `feed-ptx-chunk` + `norm-carry-text` into `ml_guard.ptx_branch` frontier engines.
+  (def frontier-step-src ((body str) (src-rel str) (syn-b i64) (fs (list (list any))) (has-ptx bool)
+                          (contrib (map str i64)) (acc (list (list any)))) -> (list any)
+    (br/frontier-step-src body src-rel syn-b fs has-ptx contrib acc feed-ptx-chunk norm-carry-text))
+
+  ;; Backwards-compatible wrapper for `frontier-step-src` without origin-file tracking.
+  (def frontier-step ((body str) (fs (list (list any))) (has-ptx bool) (acc (list (list any))))
+    -> (pair bool (list (list any)))
+    (br/frontier-step body fs has-ptx acc feed-ptx-chunk norm-carry-text))
+
+  ;; True when `rel` has a C++/CUDA extension (including uppercase `.C` and `.H` per GCC/Clang conventions) where
+  ;; alternative operator tokens (`and`, `or`, `not_eq`, ...) are reserved keywords rather than valid C11 macro names.
+  (def cxx-ext-p ((rel str)) -> bool
+    (or (s/ends-with rel ".C") (s/ends-with rel ".H")
+        (let ((lo (ascii-lower rel)))
+          (or (s/ends-with lo ".cc") (s/ends-with lo ".cpp") (s/ends-with lo ".cxx") (s/ends-with lo ".c++")
+              (s/ends-with lo ".cp") (s/ends-with lo ".hh") (s/ends-with lo ".hpp") (s/ends-with lo ".hxx")
+              (s/ends-with lo ".h++") (s/ends-with lo ".cu") (s/ends-with lo ".cuh") (s/ends-with lo ".ipp")
+              (s/ends-with lo ".tpp") (s/ends-with lo ".inl")))))
+
+  ;; True when `id` is a C++ alternative operator keyword (must break string-literal adjacency like `&&`/`||`/`!=`).
+  (def cxx-alt-op-p ((id str)) -> bool
+    (or (equal id "and") (equal id "or") (equal id "xor") (equal id "not") (equal id "bitand")
+        (equal id "bitor") (equal id "compl") (equal id "and_eq") (equal id "or_eq")
+        (equal id "xor_eq") (equal id "not_eq")))
+
+  ;; Zero-allocation scan to the closing quote of an ordinary C/C++ string literal (exact match to `scan-str-decoded`
+  ;; end offset, used when the single-state frontier already matched PTX (`pend == 3`) and `body` is unused!).
+  (def- skip-str-end-loop ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 34) (fx+ i 1))
+          ((or (fx= b 10) (fx= b 13)) i)
+          ((fx= b 92)
+           (let ((i1 (fx+ i 1)))
+             (if (and (fx< i1 n)
+                      (let ((c2 (byte src i1)))
+                        (and (not (fx= c2 10)) (not (fx= c2 13)) (not (fx= c2 32))
+                             (not (fx= c2 9)) (not (fx= c2 92)) (not (fx= c2 63)))))
+               (skip-str-end-loop src (fx+ i 2) n)
+               (let ((sp (skip-line-splice src i n)))
+                 (if (fx> sp i)
+                   (skip-str-end-loop src sp n)
+                   (let ((q (skip-line-splice src i1 n)))
+                     (skip-str-end-loop src (if (fx< q n) (fx+ q 1) n) n)))))))
+          (t
+           (let ((j (scan-plain-chunk src i n)))
+             (skip-str-end-loop src (if (fx> j i) j (fx+ i 1)) n)))))))
+
+  ;; Zero-allocation end-index scanner for ordinary (`kind == 1`) or C++ raw (`kind == 2`) string literals.
+  (def skip-c-str-end ((src str) (n i64) (kind i64) (qidx i64)) -> i64
+    (if (fx= kind 2)
+      (let* ((lp (scan-raw-delim-end src (fx+ qidx 1) n 0))
+             (delim (sub src (fx+ qidx 1) lp))
+             (term (cat ")" delim "\""))
+             (tpos (string-find src term (fx+ lp 1))))
+        (if (fx< tpos 0) n (fx+ tpos (len term))))
+      (skip-str-end-loop src (fx+ qidx 1) n)))
+
+  ;; Decodes a regular or raw C/C++ string literal at `(kind, qidx)` returning `(end-idx . decoded-body)`.
+  (def scan-c-str-info ((src str) (n i64) (kind i64) (qidx i64) (is-cxx bool)) -> (pair i64 str)
+    (if (fx= kind 2)
+      (let* ((lp (scan-raw-delim-end src (fx+ qidx 1) n 0))
+             (delim (sub src (fx+ qidx 1) lp))
+             (term (cat ")" delim "\""))
+             (tpos (string-find src term (fx+ lp 1)))
+             (end (if (fx< tpos 0) n (fx+ tpos (len term)))))
+        (cons end (sub src (fx+ lp 1) (if (fx< tpos 0) n tpos))))
+      (scan-str-decoded src (fx+ qidx 1) n nil)))
+
+  ;; Skips horizontal preprocessing whitespace on the current logical directive line, distinguishing real whitespace or
+  ;; `/* ... */` comments (`saw-ws = t`) from standalone line splices (`saw-ws` unchanged!). Returns `(next-i . saw-ws)`.
+  (def skip-pp-hws-info ((src str) (i i64) (n i64) (saw-ws bool)) -> (pair i64 bool)
+    (if (fx>= i n)
+      (cons n saw-ws)
+      (let ((b (byte src i)))
+        (cond
+          ((horiz-ws-p b) (skip-pp-hws-info src (fx+ i 1) n t))
+          ((or (fx= b 92) (fx= b 63))
+           (let ((sp (skip-line-splice src i n)))
+             (if (fx> sp i) (skip-pp-hws-info src sp n saw-ws) (cons i saw-ws))))
+          ((fx= b 47)
+           (let ((j (log-next src i n)))
+             (if (and (fx< j n) (fx= (byte src j) 42))
+               (skip-pp-hws-info src (skip-block-comment src (fx+ j 1) n) n t)
+               (cons i saw-ws))))
+          (t (cons i saw-ws))))))
+
+  ;; Skips horizontal preprocessing whitespace on the current logical directive line (returns next byte index).
+  (def skip-pp-hws ((src str) (i i64) (n i64)) -> i64
+    (car (skip-pp-hws-info src i n nil)))
+
+  ;; Skips any whitespace, line splices, `//` line comments, and `/* ... */` block comments (used to peek `(` after a
+  ;; function-like macro invocation).
+  (def skip-lex-ws ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((ws-byte-p b) (skip-lex-ws src (fx+ i 1) n))
+          ((or (fx= b 92) (fx= b 63))
+           (let ((sp (skip-line-splice src i n)))
+             (if (fx> sp i) (skip-lex-ws src sp n) i)))
+          ((fx= b 47)
+           (let ((j (log-next src i n)))
+             (cond
+               ((and (fx< j n) (fx= (byte src j) 47)) (skip-lex-ws src (skip-line-comment src (fx+ j 1) n) n))
+               ((and (fx< j n) (fx= (byte src j) 42)) (skip-lex-ws src (skip-block-comment src (fx+ j 1) n) n))
+               (t i))))
+          (t i)))))
+
+  ;; Advances past the remainder of the current logical line in real lexical context: handles `//` line comments,
+  ;; `/* ... */` multiline block comments, regular/raw string literals, char literals (like `'"'`), and line splices.
+  (def skip-pp-eol ((src str) (i i64) (n i64) (is-cxx bool)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 10) (fx+ i 1))
+          ((fx= b 13) (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)))
+          ((or (fx= b 92) (fx= b 63))
+           (let ((sp (skip-line-splice src i n)))
+             (skip-pp-eol src (if (fx> sp i) sp (fx+ i 1)) n is-cxx)))
+          ((fx= b 47)
+           (let ((j (log-next src i n)))
+             (cond
+               ((and (fx< j n) (fx= (byte src j) 47)) (skip-line-comment src (fx+ j 1) n))
+               ((and (fx< j n) (fx= (byte src j) 42)) (skip-pp-eol src (skip-block-comment src (fx+ j 1) n) n is-cxx))
+               (t (skip-pp-eol src (fx+ i 1) n is-cxx)))))
+          ((fx= b 39)
+           (skip-pp-eol src (if (and is-cxx (digit-sep-p src i n)) (fx+ i 1) (skip-char src (fx+ i 1) n)) n is-cxx))
+          ((or (fx= b 34) (fx= b 82) (fx= b 76) (fx= b 117) (fx= b 85))
+           (let ((mp (match-str-prefix src i n is-cxx)))
+             (if (or (fx= (car mp) 1) (fx= (car mp) 2))
+               (skip-pp-eol src (skip-c-str-end src n (car mp) (cdr mp)) n is-cxx)
+               (skip-pp-eol src (fx+ i 1) n is-cxx))))
+          (t (skip-pp-eol src (fx+ i 1) n is-cxx))))))
+
+  ;; Length of a `#` or C11 `%:` digraph directive/stringize introducer at `i`, or 0.
+  ;; (C11 `??=` trigraphs are already translated to `#` in Phase 1; C++17+ leaves `??=` literal.)
+  (def pp-hash-len ((src str) (i i64) (n i64) (is-cxx bool)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 35) 1)
+          ((fx= b 37)
+           (let ((j (log-next src i n)))
+             (if (and (fx< j n) (fx= (byte src j) 58)) (fx- (fx+ j 1) i) 0)))
+          (t 0)))))
+
+  ;; Length of a `##`, C11 `%:%:`, or (in C mode only) `??=??=` token-paste operator at `i`, or 0.
+  (def pp-paste-len ((src str) (i i64) (n i64) (is-cxx bool)) -> i64
+    (let ((h1 (pp-hash-len src i n is-cxx)))
+      (if (fx= h1 0)
+        0
+        (let* ((j (skip-line-splice src (fx+ i h1) n))
+               (h2 (pp-hash-len src j n is-cxx)))
+          (if (fx> h2 0) (fx- (fx+ j h2) i) 0)))))
+
+  ;; Scans a `#include` quoted (`"..."`) or angled (`<...>`) header name starting after its opening delimiter,
+  ;; stripping logical backslash-newline / trigraph line splices! Returns logical header name or `""` if unterminated.
+  (def scan-inc-quoted-logical ((src str) (i i64) (n i64) (close-b i64) (parts (list str))) -> str
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        ""
+        (let ((b (byte src p)))
+          (cond
+            ((fx= b close-b) (string-join (reverse parts) ""))
+            ((or (fx= b 10) (fx= b 13)) "")
+            (t (scan-inc-quoted-logical src (fx+ p 1) n close-b (cons (sub src p (fx+ p 1)) parts))))))))
+
+  ;; Splits `/`-delimited path `p` into non-empty components, collapsing `.` and `..` (tail-recursive).
+  (def- norm-path-segs ((p str) (i i64) (n i64) (rev (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse rev) "/")
+      (let* ((sl (string-find p "/" i))
+             (e (if (fx< sl 0) n sl))
+             (seg (sub p i e))
+             (nxt (if (fx< sl 0) n (fx+ sl 1))))
+        (cond
+          ((or (fx= (len seg) 0) (equal seg ".")) (norm-path-segs p nxt n rev))
+          ((equal seg "..") (norm-path-segs p nxt n (if (null rev) nil (cdr rev))))
+          (t (norm-path-segs p nxt n (cons seg rev)))))))
+
+  ;; Directory prefix of relative path `rel` (e.g. `"sub/a.c"` -> `"sub"`, `"a.c"` -> `""`).
+  (def- rel-dirname ((rel str) (i i64)) -> str
+    (cond
+      ((fx< i 0) "")
+      ((fx= (byte rel i) 47) (sub rel 0 i))
+      (t (rel-dirname rel (fx- i 1)))))
+
+  ;; Returns 3 when `src` starts with a UTF-8 BOM (`EF BB BF`), else 0 (preserves physical byte offsets without slicing).
+  (def bom-len ((src str)) -> i64
+    (if (and (fx>= (len src) 3) (fx= (byte src 0) 239) (fx= (byte src 1) 187) (fx= (byte src 2) 191)) 3 0))
+
+  ;; Resolves a local `#include` path honoring delimiter kind: quoted (`angled-p = nil`) checks `cur-rel`'s directory
+  ;; first then `ext/ml/` root; angled (`angled-p = t`, `-Iext/ml`) checks `ext/ml/` root first then `cur-rel`'s dir.
+  (def resolve-inc-path-ex ((cur-rel str) (inc str) (angled-p bool) (file-map (map str str))) -> str
+    (if (or (fx= (len inc) 0) (fx= (map-len file-map) 0))
+      ""
+      (let* ((dir (rel-dirname cur-rel (fx- (len cur-rel) 1)))
+             (full (if (fx= (len dir) 0) inc (cat dir "/" inc)))
+             (c-sib (norm-path-segs full 0 (len full) nil))
+             (c-root (norm-path-segs inc 0 (len inc) nil)))
+        (cond
+          (angled-p
+           (cond ((has file-map c-root) c-root) ((has file-map c-sib) c-sib) (t "")))
+          ((has file-map c-sib) c-sib)
+          ((has file-map c-root) c-root)
+          (t "")))))
+
+  ;; Resolves a quoted local `#include "inc"` path relative to `cur-rel`'s directory first, then `ext/ml/` root.
+  (def resolve-inc-path ((cur-rel str) (inc str) (file-map (map str str))) -> str
+    (resolve-inc-path-ex cur-rel inc nil file-map))
+
+  ;; True when the remainder of the current preprocessing line from `p` holds only hws/comments until EOL/EOF.
+  (def pp-line-empty-p ((src str) (p i64) (n i64)) -> bool
+    (let ((i (skip-pp-hws src p n)))
+      (cond
+        ((fx>= i n) t)
+        ((or (fx= (byte src i) 10) (fx= (byte src i) 13)) t)
+        ((and (fx= (byte src i) 47) (let ((j (log-next src i n))) (and (fx< j n) (fx= (byte src j) 47)))) t)
+        (t nil))))
+
+  ;; Matches `#if !defined(G)` or `#if !defined G` starting at `p`, returning `G` (or `""` if not a pure guard).
+  (def match-if-not-defined ((src str) (p i64) (n i64)) -> str
+    (let ((i0 (skip-pp-hws src p n)))
+      (if (or (fx>= i0 n) (not (fx= (byte src i0) 33)))
+        ""
+        (let ((i1 (skip-pp-hws src (fx+ i0 1) n)))
+          (if (or (fx>= i1 n) (not (ident-start-at-p src i1 n)))
+            ""
+            (let ((dr (scan-ident-logical src i1 n nil)))
+              (if (not (equal (cdr dr) "defined"))
+                ""
+                (let ((i2 (skip-pp-hws src (car dr) n)))
+                  (cond
+                    ((fx>= i2 n) "")
+                    ((fx= (byte src i2) 40)
+                     (let ((i3 (skip-pp-hws src (fx+ i2 1) n)))
+                       (if (or (fx>= i3 n) (not (ident-start-at-p src i3 n)))
+                         ""
+                         (let* ((gr (scan-ident-logical src i3 n nil))
+                                (i4 (skip-pp-hws src (car gr) n)))
+                           (if (and (fx< i4 n) (fx= (byte src i4) 41) (pp-line-empty-p src (fx+ i4 1) n))
+                             (cdr gr)
+                             "")))))
+                    ((ident-start-at-p src i2 n)
+                     (let ((gr (scan-ident-logical src i2 n nil)))
+                       (if (pp-line-empty-p src (car gr) n) (cdr gr) "")))
+                    (t ""))))))))))
+
+  ;; Advances past a PTX `//...` line comment (stops after `\n` or `\r`, or at `n`).
+  (def- skip-ptx-line ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((or (fx= (byte src i) 10) (fx= (byte src i) 13)) (fx+ i 1))
+      (t (skip-ptx-line src (fx+ i 1) n))))
+
+  ;; Skips leading ASCII whitespace, `//...` line comments, and `/*...*/` block comments in-place on `src` without
+  ;; allocating any copy, returning the byte index of the first non-comment token (or `n`).
+  (def- skip-ptx-leading ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((ws-byte-p b) (skip-ptx-leading src (fx+ i 1) n))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 47))
+           (skip-ptx-leading src (skip-ptx-line src (fx+ i 2) n) n))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 42))
+           (let ((end (string-find src "*/" (fx+ i 2))))
+             (if (fx< end 0) n (skip-ptx-leading src (fx+ end 2) n))))
+          (t i)))))
+
+  ;; Advances over 1+ ASCII digits starting at `i`; returns index after digits, or -1 if none.
+  (def- scan-digits ((src str) (i i64) (n i64) (got bool)) -> i64
+    (cond
+      ((and (fx< i n) (digit-p (byte src i))) (scan-digits src (fx+ i 1) n t))
+      (got i)
+      (t -1)))
+
+  ;; True when `src` starts (in-place, zero allocation for non-PTX files) with a canonical PTX `.version M.N` directive
+  (def raw-ptx-header-p ((src str)) -> bool
+    (let* ((n (len src))
+           (p0 (skip-ptx-leading src 0 n)))
+      (if (not (and (fx<= (fx+ p0 11) n) (equal (sub src p0 (fx+ p0 8)) ".version")))
+        nil
+        (let ((p1 (skip-ptx-leading src (fx+ p0 8) n)))
+          (if (or (fx<= p1 (fx+ p0 8)) (fx>= p1 n) (not (digit-p (byte src p1))))
+            nil
+            (let ((p2 (scan-digits src p1 n nil)))
+              (if (or (fx< p2 0) (fx>= (fx+ p2 1) n) (not (fx= (byte src p2) 46)))
+                nil
+                (let ((p3 (scan-digits src (fx+ p2 1) n nil)))
+                  (if (or (fx< p3 0)
+                          (and (fx< p3 n) (not (or (ws-byte-p (byte src p3)) (fx= (byte src p3) 47)))))
+                    nil
+                    (let ((p4 (skip-ptx-leading src p3 n)))
+                      (if (or (fx>= (fx+ p4 1) n) (not (fx= (byte src p4) 46))
+                              (not (let ((c (byte src (fx+ p4 1))))
+                                     (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))))
+                        nil
+                        (let* ((norm (car (norm-ptx-stream src p4 n 0 nil nil)))
+                               (nn (len norm)))
+                          (or (has-ptx-target-p norm 0 nn) (has-ptx-entry-p norm 0 nn))))))))))))))
+
+  ;; Merges two string->bool maps via Small-to-Large (O(min(|a|, |b|))) maintaining strict set invariant (only `t` values).
+  (def merge-bool-maps-s2l ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (cond
+      ((fx= (map-len a) 0) b)
+      ((fx= (map-len b) 0) a)
+      ((eq a b) a)
+      ((fx<= (map-len a) (map-len b))
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool) (if v (put acc k t) acc)) b a))
+      (t
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool) (if v (put acc k t) acc)) a b))))
+
+  ;; Deletes every truthy key in `ks` from set `m` in strict O(min(|ks|, |m|)) with ZERO `nil` tombstones!
+  (def del-bool-keys ((ks (map str bool)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((or (fx= (map-len ks) 0) (fx= (map-len m) 0)) m)
+      ((fx<= (map-len ks) (map-len m))
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                   (if (and v (has acc k)) (del acc k) acc))
+                 m ks))
+      (t
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                   (if (and v (not (and (has ks k) (get ks k)))) (put acc k t) acc))
+                 (make-map) m))))
+
+  ;; Exact O(min(|a|, |b|)) intersection of two tombstone-free string sets with O(1) pointer fast path `(eq a b)`.
+  (def intersect-bool-two ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (cond
+      ((eq a b) a)
+      ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (make-map))
+      ((fx<= (map-len a) (map-len b))
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                   (if (and v (has b k) (get b k)) (put acc k t) acc))
+                 (make-map) a))
+      (t
+       (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                   (if (and v (has a k) (get a k)) (put acc k t) acc))
+                 (make-map) b))))
+
+  ;; Empty guard delta `(list must-add must-del may-add may-del)` with strict invariant `ma n md = 0`, `ya n yd = 0`, `ma <= ya`, `yd <= md`.
+  (def dgd-empty () -> (list (map str bool))
+    (let ((e (make-map))) (list e e e e)))
+
+  ;; True when guard delta `d` touches zero keys across must/may adds and deletes.
+  (def dgd-empty-p ((d (list (map str bool)))) -> bool
+    (and (fx= (map-len (nth 0 d)) 0) (fx= (map-len (nth 1 d)) 0)
+         (fx= (map-len (nth 2 d)) 0) (fx= (map-len (nth 3 d)) 0)))
+
+  ;; Guard delta adding one active guard `k` to both `must` and `may` sets.
+  (def dgd-add1 ((k str)) -> (list (map str bool))
+    (let ((e (make-map))
+          (s (put (make-map) k t)))
+      (list s e s e)))
+
+  ;; Guard delta removing one `#undef`'d guard `k` from both `must` and `may` sets.
+  (def dgd-del1 ((k str)) -> (list (map str bool))
+    (let ((e (make-map))
+          (s (put (make-map) k t)))
+      (list e s e s)))
+
+  ;; Composes sequential guard deltas `d1` followed by `d2` in O(|d1| + |d2|) preserving zero `nil` tombstones.
+  (def dgd-compose ((d1 (list (map str bool))) (d2 (list (map str bool)))) -> (list (map str bool))
+    (cond
+      ((dgd-empty-p d1) d2)
+      ((dgd-empty-p d2) d1)
+      (t
+       (let ((ma1 (nth 0 d1))
+             (md1 (nth 1 d1))
+             (ya1 (nth 2 d1))
+             (yd1 (nth 3 d1))
+             (ma2 (nth 0 d2))
+             (md2 (nth 1 d2))
+             (ya2 (nth 2 d2))
+             (yd2 (nth 3 d2)))
+         (list (merge-bool-maps-s2l ma2 (del-bool-keys md2 ma1))
+               (merge-bool-maps-s2l md2 (del-bool-keys ma2 md1))
+               (merge-bool-maps-s2l ya2 (del-bool-keys yd2 ya1))
+               (merge-bool-maps-s2l yd2 (del-bool-keys ya2 yd1)))))))
+
+  ;; Applies guard delta `d` to `(must-map . may-map)` in O(|d|), never scanning unchanged guards!
+  (def dgd-apply ((dg (pair (map str bool) (map str bool))) (d (list (map str bool))))
+    -> (pair (map str bool) (map str bool))
+    (if (dgd-empty-p d)
+      dg
+      (cons (merge-bool-maps-s2l (nth 0 d) (del-bool-keys (nth 1 d) (car dg)))
+            (merge-bool-maps-s2l (nth 2 d) (del-bool-keys (nth 3 d) (cdr dg))))))
+
+  ;; Tail-recursive arm-list fold of `dgd-join`.
+  (def- dgd-join-loop ((arms (list (list (map str bool)))) (has-else bool)
+                       (ma (map str bool)) (md (map str bool)) (ya (map str bool)) (yd (map str bool)))
+    -> (list (map str bool))
+    (if (null arms)
+      (list ma md ya yd)
+      (let ((a (car arms)))
+        (dgd-join-loop (cdr arms) has-else
+                       (if has-else (intersect-bool-two ma (nth 0 a)) ma)
+                       (merge-bool-maps-s2l (nth 1 a) md)
+                       (merge-bool-maps-s2l (nth 2 a) ya)
+                       (if has-else (intersect-bool-two yd (nth 3 a)) yd)))))
+
+  ;; Joins non-empty arm guard deltas `arms` across `#endif` or computed `#include` forks in strict O(|touched-guards|):
+  ;; `must` intersects adds / unions dels; `may` unions adds / intersects dels (`not has-else` adds implicit empty arm).
+  (def dgd-join ((arms (list (list (map str bool)))) (has-else bool)) -> (list (map str bool))
+    (if (null arms)
+      (dgd-empty)
+      (let ((a0 (car arms))
+            (e (make-map)))
+        (dgd-join-loop (cdr arms) has-else
+                       (if has-else (nth 0 a0) e)
+                       (nth 1 a0)
+                       (nth 2 a0)
+                       (if has-else (nth 3 a0) e)))))
+
+  ;; Picks the arm `(list dgd arm-must arm-may)` with largest `|dgd.md|` so `#endif` reuses that arm's ALREADY-COMPUTED
+  ;; `arm-must` in O(1) pointer reuse and deletes ONLY the smaller arms' `md`s (strict O(K log K) on ALL trees, incl. empty `#else`!).
+  (def- pick-best-must-arm ((arms (list (list any))) (best any) (best-sz i64) (others (list (map str bool))))
+    -> (pair any (list (map str bool)))
+    (if (null arms)
+      (cons best others)
+      (let* ((a (car arms))
+             (md (nth 1 (nth 0 a)))
+             (sz (map-len md)))
+        (if (or (null best) (fx> sz best-sz))
+          (pick-best-must-arm (cdr arms) a sz (if (null best) others (cons (nth 1 (nth 0 best)) others)))
+          (pick-best-must-arm (cdr arms) best best-sz (cons md others))))))
+
+  ;; Deletes remaining smaller arms' `md` sets from `acc` via O(min(|md|, |acc|)) `del-bool-keys`.
+  (def- fold-must-mds ((mds (list (map str bool))) (acc (map str bool))) -> (map str bool)
+    (if (null mds) acc (fold-must-mds (cdr mds) (del-bool-keys (car mds) acc))))
+
+  ;; Picks the arm `(list dgd arm-must arm-may)` with largest `|dgd.ya|` across ALL arms for O(1)/O(N log N) `#endif`
+  ;; `may-dg` joining without re-folding growing child deltas onto `entry-may` (even when `|out-dgd.yd| > 0`!).
+  (def- pick-best-may-arm ((arms (list (list any))) (best any) (best-sz i64) (others (list (map str bool))))
+    -> (pair any (list (map str bool)))
+    (if (null arms)
+      (cons best others)
+      (let* ((a (car arms))
+             (ya (nth 2 (nth 0 a)))
+             (sz (map-len ya)))
+        (if (or (null best) (fx> sz best-sz))
+          (pick-best-may-arm (cdr arms) a sz (if (null best) others (cons (nth 2 (nth 0 best)) others)))
+          (pick-best-may-arm (cdr arms) best best-sz (cons ya others))))))
+
+  ;; Folds remaining smaller arms' `ya` maps into `acc` via Small-to-Large union.
+  (def- fold-may-yas ((yas (list (map str bool))) (acc (map str bool))) -> (map str bool)
+    (if (null yas) acc (fold-may-yas (cdr yas) (merge-bool-maps-s2l (car yas) acc))))
+
+  ;; Computes joined `#endif` `(must . may)` guard pair from `edg`, `out-dgd`, current arm's `(cur-d, cur-dg)`, and
+  (def join-endif-guards ((edg (pair (map str bool) (map str bool))) (out-dgd (list (map str bool)))
+                          (cur-d (list (map str bool))) (cur-dg (pair (map str bool) (map str bool)))
+                          (done-dgs (list (list any)))) -> (pair (map str bool) (map str bool))
+    (let* ((all-arms (cons (list cur-d (car cur-dg) (cdr cur-dg)) done-dgs))
+           (pm-m (pick-best-must-arm all-arms nil -1 nil))
+           (big-a (car pm-m))
+           (big-ma (nth 0 (nth 0 big-a)))
+           (em (car edg))
+           (out-ma (nth 0 out-dgd))
+           (base-m (if (fx= (map-len big-ma) (map-len out-ma))
+                     (nth 1 big-a)
+                     (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                                 (if (and v (not (or (has em k) (has out-ma k)))) (del acc k) acc))
+                               (nth 1 big-a) big-ma)))
+           (nmust (fold-must-mds (cdr pm-m) base-m))
+           (pm-y (pick-best-may-arm all-arms nil -1 nil))
+           (big-y (car pm-y))
+           (big-yd (nth 3 (nth 0 big-y)))
+           (ey (cdr edg))
+           (out-yd (nth 3 out-dgd))
+           (base-y (if (fx= (map-len big-yd) (map-len out-yd))
+                     (nth 2 big-y)
+                     (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool)
+                                 (if (and v (has ey k) (not (has out-yd k))) (put acc k t) acc))
+                               (nth 2 big-y) big-yd)))
+           (nmay (fold-may-yas (cdr pm-y) base-y)))
+      (cons nmust nmay)))
+
+  ;; Tail-recursive reverse-append `rev-prefix` onto `tail`.
+  (def- rev-append-tm ((xs (list (list any))) (tail (list (list any)))) -> (list (list any))
+    (if (null xs) tail (rev-append-tm (cdr xs) (cons (car xs) tail))))
+
+  ;; Allocates the next unique positive transitive-summary ID in `ic`, returning `(new-sid . updated-ic)`.
+  (def alloc-tm-sid ((ic (map str any))) -> (pair i64 (map str any))
+    (let ((nid (if (has ic "tm-nid") (fx+ (get ic "tm-nid") 1) 1)))
+      (cons nid (put ic "tm-nid" nid))))
+
+  ;; Single-pass O(k) deduplication of `trans-meta` entries by `sid`, simultaneously checking whether the unique `sid`
+  (def- tm-dedup-scan ((xs (list (list any))) (seen (map i64 bool)) (prev i64) (asc bool) (desc bool)
+                       (max-sid i64) (cnt i64) (acc (list (list any)))) -> (list any)
+    (if (null xs)
+      (list acc asc desc max-sid cnt)
+      (let* ((tm (car xs))
+             (s (nth 3 tm)))
+        (if (has seen s)
+          (tm-dedup-scan (cdr xs) seen prev asc desc max-sid cnt acc)
+          (let ((nasc (if (fx= cnt 0) t (and asc (fx< prev s))))
+                (ndesc (if (fx= cnt 0) t (and desc (fx> prev s))))
+                (nmax (if (fx> s max-sid) s max-sid)))
+            (tm-dedup-scan (cdr xs) (put seen s t) s nasc ndesc nmax (fx+ cnt 1) (cons tm acc)))))))
+
+  ;; Inserts `tm` (with `sid == s`) into ascending list `ys` (used ONLY for tiny `cnt <= 16` O(1) constant fallback).
+  (def- tm-ins-one ((tm (list any)) (s i64) (ys (list (list any))) (rev (list (list any)))) -> (list (list any))
+    (cond
+      ((null ys) (rev-append-tm rev (list tm)))
+      ((fx< s (nth 3 (car ys))) (rev-append-tm rev (cons tm ys)))
+      (t (tm-ins-one tm s (cdr ys) (cons (car ys) rev)))))
+
+  ;; O(1)-bounded insertion sort for `cnt <= 16` non-monotone entries.
+  (def- tm-ins-sort ((xs (list (list any))) (acc (list (list any)))) -> (list (list any))
+    (if (null xs) acc (tm-ins-sort (cdr xs) (tm-ins-one (car xs) (nth 3 (car xs)) acc nil))))
+
+  ;; Scatters `xs` into 256 buckets keyed by byte `((sid >> shift) & 255)` for strict O(k) LSD radix sort.
+  (def- tm-radix-scatter ((xs (list (list any))) (shift i64) (bks (map i64 (list (list any)))))
+    -> (map i64 (list (list any)))
+    (if (null xs)
+      bks
+      (let* ((tm (car xs))
+             (b (fxand (fxshr (nth 3 tm) shift) 255))
+             (cur (if (has bks b) (get bks b) nil)))
+        (tm-radix-scatter (cdr xs) shift (put bks b (cons tm cur))))))
+
+  ;; Gathers buckets `b = 255..0` via `rev-append-tm`, preserving LSD stability in strict O(k + 256).
+  (def- tm-radix-gather ((b i64) (bks (map i64 (list (list any)))) (acc (list (list any)))) -> (list (list any))
+    (if (fx< b 0)
+      acc
+      (tm-radix-gather (fx- b 1) bks (if (has bks b) (rev-append-tm (get bks b) acc) acc))))
+
+  ;; Base-256 LSD radix sort over positive integer `sid`s (`ceil(log_256(max-sid))` <= 3 passes for <16M headers -> O(k)!).
+  (def- tm-radix-loop ((xs (list (list any))) (shift i64) (rem-max i64)) -> (list (list any))
+    (if (fx<= rem-max 0)
+      xs
+      (let ((bks (tm-radix-scatter xs shift (make-map))))
+        (tm-radix-loop (tm-radix-gather 255 bks nil) (fx+ shift 8) (fxshr rem-max 8)))))
+
+  ;; Deduplicates and canonically orders cached child `trans-meta` entries by ascending `sid` in strict O(k) worst-case
+  ;; (O(k) zero-pass fast path on monotone ascending/descending lists; O(k) base-256 LSD radix sort otherwise!).
+  (def tm-sort-dedup ((xs (list (list any)))) -> (list (list any))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let* ((ds (tm-dedup-scan xs (make-map) 0 t t 0 0 nil))
+             (rev-u (nth 0 ds)))
+        (cond
+          ((nth 2 ds) rev-u)
+          ((nth 1 ds) (reverse rev-u))
+          ((fx<= (nth 4 ds) 16) (tm-ins-sort rev-u nil))
+          (t (tm-radix-loop rev-u 0 (nth 3 ds)))))))
+
+  ;; Constructs an 8-field `trans-meta` entry `(list uids hdyn tguards sid base extra-u extra-g hpaste)` preserving
+  ;; `base` + tiny `(extra-u, extra-g)` deltas whenever `|extra| <= |base|` so shared-leaf wrappers merge in O(|extra|)!
+  (def mk-tm-entry ((base any) (loc-u (map str bool)) (loc-d bool) (loc-p bool) (loc-g (map str bool))
+                    (ic (map str any))) -> (pair (list any) (map str any))
+    (let ((emp (make-map)))
+      (cond
+        ((null base)
+         (let ((ar (alloc-tm-sid ic)))
+           (cons (list loc-u loc-d loc-g (car ar) nil emp emp loc-p) (cdr ar))))
+        ((and (fx= (map-len loc-u) 0) (fx= (map-len loc-g) 0)
+              (or (not loc-d) (nth 1 base)) (or (not loc-p) (nth 7 base)))
+         (cons base ic))
+        (t
+         (let* ((nu (merge-bool-maps-s2l loc-u (nth 0 base)))
+                (nd (or loc-d (nth 1 base)))
+                (np (or loc-p (nth 7 base)))
+                (ng (merge-bool-maps-s2l loc-g (nth 2 base)))
+                (rbase (if (null (nth 4 base)) base (nth 4 base)))
+                (eu (merge-bool-maps-s2l loc-u (nth 5 base)))
+                (eg (merge-bool-maps-s2l loc-g (nth 6 base)))
+                (keep (and (fx<= (map-len eu) (map-len (nth 0 rbase)))
+                           (fx<= (map-len eg) (fx+ (map-len (nth 2 rbase)) 16))))
+                (ar (alloc-tm-sid ic)))
+           (cons (list nu nd ng (car ar) (if keep rbase nil) (if keep eu emp) (if keep eg emp) np) (cdr ar)))))))
+
+  ;; Memoized pairwise union of two root `trans-meta` entries keyed by `"tmu:<lo>:<hi>"`.
+  (def- merge-tm-roots ((a (list any)) (b (list any)) (ic (map str any))) -> (pair (list any) (map str any))
+    (let ((sa (nth 3 a))
+          (sb (nth 3 b)))
+      (if (fx= sa sb)
+        (cons a ic)
+        (let* ((lo (if (fx< sa sb) sa sb))
+               (hi (if (fx< sa sb) sb sa))
+               (ukey (cat "tmu:" (str lo) ":" (str hi))))
+          (if (has ic ukey)
+            (cons (get ic ukey) ic)
+            (let* ((nu (merge-bool-maps-s2l (nth 0 a) (nth 0 b)))
+                   (nd (or (nth 1 a) (nth 1 b)))
+                   (np (or (nth 7 a) (nth 7 b)))
+                   (ng (merge-bool-maps-s2l (nth 2 a) (nth 2 b)))
+                   (ar (alloc-tm-sid ic))
+                   (emp (make-map))
+                   (res (list nu nd ng (car ar) nil emp emp np)))
+              (cons res (put (cdr ar) ukey res))))))))
+
+  ;; Shared-base-aware pairwise union of two cached `trans-meta` entries: when `a` and `b` wrap the same large root base
+  (def merge-tm-pair ((a (list any)) (b (list any)) (ic (map str any))) -> (pair (list any) (map str any))
+    (let ((sa (nth 3 a))
+          (sb (nth 3 b)))
+      (if (fx= sa sb)
+        (cons a ic)
+        (let* ((ba (if (null (nth 4 a)) a (nth 4 a)))
+               (bb (if (null (nth 4 b)) b (nth 4 b)))
+               (sba (nth 3 ba))
+               (sbb (nth 3 bb)))
+          (cond
+            ((fx= sba sbb)
+             (cond
+               ((fx= sa sba) (cons b ic))
+               ((fx= sb sbb) (cons a ic))
+               ((fx>= (map-len (nth 5 a)) (map-len (nth 5 b)))
+                (mk-tm-entry a (nth 5 b) (nth 1 b) (nth 7 b) (nth 6 b) ic))
+               (t (mk-tm-entry b (nth 5 a) (nth 1 a) (nth 7 a) (nth 6 a) ic))))
+            ((or (not (null (nth 4 a))) (not (null (nth 4 b))))
+             (let* ((rm (merge-tm-roots ba bb ic))
+                    (m1 (mk-tm-entry (car rm) (nth 5 a) (nth 1 a) (nth 7 a) (nth 6 a) (cdr rm))))
+               (mk-tm-entry (car m1) (nth 5 b) (nth 1 b) (nth 7 b) (nth 6 b) (cdr m1))))
+            (t (merge-tm-roots a b ic)))))))
+
+  ;; Folds a sorted deduplicated list of cached child `trans-meta` entries via shared-base-aware `merge-tm-pair`.
+  (def fold-tm-cached ((kids (list (list any))) (cur (list any)) (ic (map str any))) -> (pair (list any) (map str any))
+    (if (null kids)
+      (cons cur ic)
+      (let ((mr (merge-tm-pair cur (car kids) ic)))
+        (fold-tm-cached (cdr kids) (car mr) (cdr mr)))))
+
+  ;; O(min(|macros|, |uids|)) check that NO active macro in `macros` appears in `uids`.
+  (def- cache-valid-map-p ((macros (map str any)) (uids (map str bool))) -> bool
+    (cond
+      ((or (fx= (map-len macros) 0) (fx= (map-len uids) 0)) t)
+      ((fx<= (map-len macros) (map-len uids))
+       (map-fold (lambda ((ok bool) (k str) (v any)) -> bool
+                   (if (not ok) nil (not (and (pairp v) (has uids k)))))
+                 t macros))
+      (t
+       (map-fold (lambda ((ok bool) (k str) (_v bool)) -> bool
+                   (if (not ok) nil (not (and (has macros k) (pairp (get macros k))))))
+                 t uids))))
+
+  ;; Shared-base memoized helper for `cache-valid-tm`: checks `base` via `smap` in O(1) then only tiny `extra-u`!
+  (def- cv-tm-rec ((macros (map str any)) (tm (list any)) (smap (map i64 bool))) -> (pair bool (map i64 bool))
+    (let ((sid (nth 3 tm)))
+      (cond
+        ((has smap sid) (cons (get smap sid) smap))
+        ((not (null (nth 4 tm)))
+         (let ((br (cv-tm-rec macros (nth 4 tm) smap)))
+           (if (not (car br))
+             (cons nil (put (cdr br) sid nil))
+             (let ((ok (cache-valid-map-p macros (nth 5 tm))))
+               (cons ok (put (cdr br) sid ok))))))
+        (t
+         (let ((ok (cache-valid-map-p macros (nth 0 tm))))
+           (cons ok (put smap sid ok)))))))
+
+  ;; Pointer-identity + shared-base memoized `cache-valid-p` on `tmeta` in `ic`: O(1) on unchanged caller `macros`!
+  (def cache-valid-tm ((macros (map str any)) (tmeta (list any)) (ic (map str any))) -> (pair bool (map str any))
+    (if (fx= (map-len macros) 0)
+      (cons t ic)
+      (let* ((snap (if (has ic "cv-snap") (get ic "cv-snap") nil))
+             (smap (if (and (pairp snap) (eq (car snap) macros)) (cdr snap) (make-map)))
+             (r (cv-tm-rec macros tmeta smap)))
+        (cons (car r) (put ic "cv-snap" (cons macros (cdr r)))))))
+
+  ;; O(min(|tguards|, |may-dg|)) check that NO guard in `tguards` is active in `may-dg`.
+  (def- guards-clean-map-p ((tguards (map str bool)) (may-dg (map str bool))) -> bool
+    (cond
+      ((or (fx= (map-len tguards) 0) (fx= (map-len may-dg) 0)) t)
+      ((fx<= (map-len tguards) (map-len may-dg))
+       (map-fold (lambda ((ok bool) (k str) (_v bool)) -> bool
+                   (if (not ok) nil (not (and (has may-dg k) (get may-dg k)))))
+                 t tguards))
+      (t
+       (map-fold (lambda ((ok bool) (k str) (v bool)) -> bool
+                   (if (not ok) nil (not (and v (has tguards k)))))
+                 t may-dg))))
+
+  ;; Shared-base memoized helper for `guards-clean-tm`: checks `base` via `smap` in O(1) then only tiny `extra-g`!
+  (def- gc-tm-rec ((may-dg (map str bool)) (tm (list any)) (smap (map i64 bool))) -> (pair bool (map i64 bool))
+    (let ((sid (nth 3 tm)))
+      (cond
+        ((has smap sid) (cons (get smap sid) smap))
+        ((not (null (nth 4 tm)))
+         (let ((br (gc-tm-rec may-dg (nth 4 tm) smap)))
+           (if (not (car br))
+             (cons nil (put (cdr br) sid nil))
+             (let ((ok (guards-clean-map-p (nth 6 tm) may-dg)))
+               (cons ok (put (cdr br) sid ok))))))
+        (t
+         (let ((ok (guards-clean-map-p (nth 2 tm) may-dg)))
+           (cons ok (put smap sid ok)))))))
+
+  ;; Pointer-identity + shared-base memoized `guards-clean-p` on `tmeta` in `ic`: O(1) on unchanged `may-dg`!
+  (def guards-clean-tm ((may-dg (map str bool)) (tmeta (list any)) (ic (map str any))) -> (pair bool (map str any))
+    (if (fx= (map-len may-dg) 0)
+      (cons t ic)
+      (let* ((snap (if (has ic "gc-snap") (get ic "gc-snap") nil))
+             (smap (if (and (pairp snap) (eq (car snap) may-dg)) (cdr snap) (make-map)))
+             (r (gc-tm-rec may-dg tmeta smap)))
+        (cons (car r) (put ic "gc-snap" (cons may-dg (cdr r)))))))
+
+  ;; Single-pass O(N) header metadata scanner.
+  (def- scan-header-meta-loop ((src str) (i i64) (n i64) (at-bol bool) (is-cxx bool)
+                               (ids (map str bool)) (sincs (list (pair bool str))) (has-dyn bool) (has-paste bool)
+                               (stage i64) (gname str) (depth i64) (has-def bool)) -> (list any)
+    (if (fx>= i n)
+      (list (if (or (fx= stage 2) (and (fx= stage 3) has-def)) gname "") ids (reverse sincs) has-dyn has-paste)
+      (let ((b (byte src i))
+            (bad-st (if (or (fx= stage 0) (fx= stage 3)) -1 stage)))
+        (cond
+          ((or (fx= b 10) (fx= b 13))
+           (scan-header-meta-loop src (fx+ i 1) n t is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+          ((and (fx= b 92) (fx> (skip-line-splice src i n) i))
+           (scan-header-meta-loop src (skip-line-splice src i n) n at-bol is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+          ((horiz-ws-p b)
+           (scan-header-meta-loop src (fx+ i 1) n at-bol is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+          ((fx= b 47)
+           (let ((j (log-next src i n)))
+             (cond
+               ((and (fx< j n) (fx= (byte src j) 47))
+                (scan-header-meta-loop src (skip-line-comment src (fx+ j 1) n) n t is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+               ((and (fx< j n) (fx= (byte src j) 42))
+                (scan-header-meta-loop src (skip-block-comment src (fx+ j 1) n) n at-bol is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+               (t (scan-header-meta-loop src (fx+ i 1) n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def)))))
+          ((and (or (fx= b 35) (fx= b 37) (fx= b 63)) (fx> (pp-paste-len src i n is-cxx) 0))
+           (scan-header-meta-loop src (fx+ i (pp-paste-len src i n is-cxx)) n nil is-cxx ids sincs has-dyn t bad-st gname depth has-def))
+          ((and at-bol (or (fx= b 35) (fx= b 37) (fx= b 63)) (fx> (pp-hash-len src i n is-cxx) 0))
+           (let* ((hl (pp-hash-len src i n is-cxx))
+                  (d (skip-pp-hws src (fx+ i hl) n)))
+             (if (or (fx>= d n) (not (ident-start-at-p src d n)))
+               (scan-header-meta-loop src (fx+ i hl) n nil is-cxx ids sincs has-dyn has-paste (if (fx= stage 3) -1 stage) gname depth has-def)
+               (let* ((dr (scan-ident-logical src d n nil))
+                      (kw (cdr dr))
+                      (k0 (skip-pp-hws src (car dr) n)))
+                 (cond
+                   ((and (equal kw "pragma") (fx= depth 0) (fx< k0 n) (ident-start-at-p src k0 n)
+                         (let ((pr (scan-ident-logical src k0 n nil)))
+                           (and (equal (cdr pr) "once") (pp-line-empty-p src (car pr) n))))
+                    (scan-header-meta-loop src (skip-pp-eol src k0 n is-cxx) n t is-cxx ids sincs has-dyn has-paste 2 "#pragma once" 0 t))
+                   ((and (fx= stage 0) (equal kw "ifndef") (fx< k0 n) (ident-start-at-p src k0 n))
+                    (let* ((gr (scan-ident-logical src k0 n nil))
+                           (nids (put ids (cdr gr) t)))
+                      (if (pp-line-empty-p src (car gr) n)
+                        (scan-header-meta-loop src (skip-pp-eol src (car gr) n is-cxx) n t is-cxx nids sincs has-dyn has-paste 1 (cdr gr) 1 nil)
+                        (scan-header-meta-loop src (skip-pp-eol src (car gr) n is-cxx) n t is-cxx nids sincs has-dyn has-paste -1 gname 1 nil))))
+                   ((and (fx= stage 0) (equal kw "if"))
+                    (let ((g2 (match-if-not-defined src k0 n)))
+                      (if (fx> (len g2) 0)
+                        (scan-header-meta-loop src (skip-pp-eol src k0 n is-cxx) n t is-cxx (put ids g2 t) sincs has-dyn has-paste 1 g2 1 nil)
+                        (scan-header-meta-loop src (skip-pp-eol src k0 n is-cxx) n t is-cxx ids sincs has-dyn has-paste -1 gname 1 nil))))
+                   ((or (equal kw "if") (equal kw "ifdef") (equal kw "ifndef"))
+                    (scan-header-meta-loop src (skip-pp-eol src (car dr) n is-cxx) n t is-cxx ids sincs has-dyn has-paste
+                                           bad-st gname (fx+ depth 1) has-def))
+                   ((and (equal kw "endif") (fx> depth 0))
+                    (let ((nd (fx- depth 1)))
+                      (scan-header-meta-loop src (skip-pp-eol src (car dr) n is-cxx) n t is-cxx ids sincs has-dyn has-paste
+                                             (if (and (fx= stage 1) (fx= nd 0)) 3 stage) gname nd has-def)))
+                   ((and (or (equal kw "else") (equal kw "elif")) (fx= stage 1) (fx= depth 1))
+                    (scan-header-meta-loop src (skip-pp-eol src (car dr) n is-cxx) n t is-cxx ids sincs has-dyn has-paste -1 gname depth has-def))
+                   ((or (equal kw "else") (equal kw "elif") (equal kw "endif"))
+                    (scan-header-meta-loop src (skip-pp-eol src (car dr) n is-cxx) n t is-cxx ids sincs has-dyn has-paste stage gname depth has-def))
+                   ((equal kw "include")
+                    (let ((nxt (skip-pp-eol src (car dr) n is-cxx)))
+                      (cond
+                        ((and (fx< k0 n) (fx= (byte src k0) 34))
+                         (let ((s (scan-inc-quoted-logical src (fx+ k0 1) n 34 nil)))
+                           (scan-header-meta-loop src nxt n t is-cxx ids
+                                                  (if (fx> (len s) 0) (cons (cons nil s) sincs) sincs) has-dyn has-paste bad-st gname depth has-def)))
+                        ((and (fx< k0 n) (fx= (byte src k0) 60))
+                         (let ((s (scan-inc-quoted-logical src (fx+ k0 1) n 62 nil)))
+                           (scan-header-meta-loop src nxt n t is-cxx ids
+                                                  (if (fx> (len s) 0) (cons (cons t s) sincs) sincs) has-dyn has-paste bad-st gname depth has-def)))
+                        (t (scan-header-meta-loop src (car dr) n nil is-cxx ids sincs t has-paste bad-st gname depth has-def)))))
+                   ((and (equal kw "define") (fx= stage 1) (fx= depth 1) (fx< k0 n) (ident-start-at-p src k0 n))
+                    (let ((gr (scan-ident-logical src k0 n nil)))
+                      (scan-header-meta-loop src (car gr) n nil is-cxx (put ids (cdr gr) t) sincs has-dyn has-paste stage gname depth
+                                             (or has-def (equal (cdr gr) gname)))))
+                   ((and (equal kw "undef") (fx< k0 n) (ident-start-at-p src k0 n))
+                    (let ((gr (scan-ident-logical src k0 n nil)))
+                      (scan-header-meta-loop src (skip-pp-eol src (car gr) n is-cxx) n t is-cxx (put ids (cdr gr) t) sincs has-dyn has-paste
+                                             (if (equal (cdr gr) gname) -1 stage) gname depth has-def)))
+                   (t (scan-header-meta-loop src (car dr) n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def)))))))
+          ((or (digit-p b)
+               (and (fx= b 46)
+                    (let ((q (skip-line-splice src (fx+ i 1) n)))
+                      (and (fx< q n) (digit-p (byte src q))))))
+           (scan-header-meta-loop src (skip-num-logical src i n is-cxx) n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def))
+          ((fx= b 39)
+           (let ((nxt (if (and is-cxx (digit-sep-p src i n)) (fx+ i 1) (skip-char src (fx+ i 1) n))))
+             (scan-header-meta-loop src nxt n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def)))
+          ((or (fx= b 34) (fx= b 82) (fx= b 76) (fx= b 117) (fx= b 85))
+           (let ((mp (match-str-prefix src i n is-cxx)))
+             (cond
+               ((or (fx= (car mp) 1) (fx= (car mp) 2))
+                (let ((end (skip-c-str-end src n (car mp) (cdr mp))))
+                  (scan-header-meta-loop src end n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def)))
+               ((ident-start-at-p src i n)
+                (let ((ir (scan-ident-logical src i n nil)))
+                  (scan-header-meta-loop src (car ir) n nil is-cxx (put ids (cdr ir) t) sincs has-dyn has-paste bad-st gname depth has-def)))
+               (t (scan-header-meta-loop src (fx+ i 1) n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def)))))
+          ((ident-start-at-p src i n)
+           (let ((ir (scan-ident-logical src i n nil)))
+             (scan-header-meta-loop src (car ir) n nil is-cxx (put ids (cdr ir) t) sincs has-dyn has-paste bad-st gname depth has-def)))
+          (t (scan-header-meta-loop src (fx+ i 1) n nil is-cxx ids sincs has-dyn has-paste bad-st gname depth has-def))))))
+
+  ;; Entry wrapper scanning single-pass header metadata starting past any UTF-8 BOM.
+  (def scan-header-meta ((s-src str) (is-cxx bool)) -> (list any)
+    (scan-header-meta-loop s-src (bom-len s-src) (len s-src) t is-cxx (make-map) nil nil nil 0 "" 0 nil))
+
+  ;; Computes the guard key for local header `(trel, guard)` (`"once:<trel>"` for `#pragma once`, `guard` for `#ifndef`/`#if !defined`, else `""`).
+  (def header-guard-key ((trel str) (guard str)) -> str
+    (if (equal guard "#pragma once") (cat "once:" trel) guard))
+
+  ;; Resolves static local `#include` specs `(angled-p . path)` of `cur-rel` into distinct non-self `fmap` target keys.
+  (def resolve-inc-kids ((cur-rel str) (incs (list (pair bool str))) (fmap (map str str)) (acc (list str))) -> (list str)
+    (if (null incs)
+      (reverse acc)
+      (let* ((spec (car incs))
+             (ch (resolve-inc-path-ex cur-rel (cdr spec) (car spec) fmap)))
+        (resolve-inc-kids cur-rel (cdr incs) fmap
+                          (if (and (fx> (len ch) 0) (not (equal ch cur-rel)) (has fmap ch)) (cons ch acc) acc)))))
+
+  ;; Retrieves or computes `(list guard-str used-idents-map s-src pmap static-incs has-dyn-inc has-paste)` for `trel`.
+  (def get-header-meta ((trel str) (is-cxx bool) (file-map (map str str)) (inc-cache (map str any)))
+    -> (pair (list any) (map str any))
+    (let ((mkey (cat (if is-cxx "m1:" "m0:") trel)))
+      (if (has inc-cache mkey)
+        (cons (get inc-cache mkey) inc-cache)
+        (let* ((hsrc (get file-map trel))
+               (do-tri (and (not is-cxx) (fx>= (string-find hsrc "??" 0) 0)))
+               (tr (if do-tri (translate-c11-trigraphs hsrc 0 (len hsrc) 0 nil nil 0) (cons hsrc nil)))
+               (s-src (car tr))
+               (pmap (cdr tr))
+               (mr (scan-header-meta s-src is-cxx))
+               (meta (list (nth 0 mr) (nth 1 mr) s-src pmap (nth 2 mr) (nth 3 mr) (nth 4 mr))))
+          (cons meta (put inc-cache mkey meta))))))
+
+  ;; Pops all `(v . vmeta)` pairs of one Tarjan SCC from `tstk` down to root `root-v`, removing each from `on-t`.
+  (def- tarjan-pop-scc ((tstk (list (pair str (list any)))) (root-v str) (on-t (map str bool))
+                        (acc (list (pair str (list any))))) -> (list any)
+    (let* ((hd (car tstk))
+           (v (car hd))
+           (rest (cdr tstk))
+           (on2 (del on-t v))
+           (nacc (cons hd acc)))
+      (if (equal v root-v) (list nacc rest on2) (tarjan-pop-scc rest root-v on2 nacc))))
+
+  ;; Appends all already-cached child `trans-meta` entries of `kids` onto `acc` (O(deg)).
+  (def- collect-cached-kid-tms ((kids (list str)) (pref str) (ic (map str any)) (acc (list (list any))))
+    -> (list (list any))
+    (if (null kids)
+      acc
+      (let ((ckey (cat pref (car kids))))
+        (collect-cached-kid-tms (cdr kids) pref ic (if (has ic ckey) (cons (get ic ckey) acc) acc)))))
+
+  ;; Aggregates local metadata and cached external child closures across every `(v . vmeta)` in one multi-node SCC.
+  (def- scc-collect-meta ((nodes (list (pair str (list any)))) (pref str) (fmap (map str str)) (ic (map str any))
+                          (uids (map str bool)) (hdyn bool) (hpaste bool) (tguards (map str bool))
+                          (ext-tms (list (list any)))) -> (list any)
+    (if (null nodes)
+      (list uids hdyn hpaste tguards ext-tms)
+      (let* ((nd (car nodes))
+             (v (car nd))
+             (vm (cdr nd))
+             (nu (merge-bool-maps-s2l (nth 1 vm) uids))
+             (ndyn (or hdyn (nth 5 vm)))
+             (npst (or hpaste (nth 6 vm)))
+             (gk (header-guard-key v (nth 0 vm)))
+             (ng (if (fx> (len gk) 0) (put tguards gk t) tguards))
+             (kids (resolve-inc-kids v (nth 4 vm) fmap nil))
+             (ntms (collect-cached-kid-tms kids pref ic ext-tms)))
+        (scc-collect-meta (cdr nodes) pref fmap ic nu ndyn npst ng ntms))))
+
+  ;; Caches exact SCC closure `ctm` under `(cat pref v)` for EVERY vertex `v` in `nodes` (O(|SCC|)).
+  (def- cache-scc-nodes ((nodes (list (pair str (list any)))) (pref str) (ctm (list any)) (ic (map str any)))
+    -> (map str any)
+    (if (null nodes) ic (cache-scc-nodes (cdr nodes) pref ctm (put ic (cat pref (car (car nodes))) ctm))))
+
+  ;; Updates parent DFS frame's `low[p] = min(low[p], child-low)` and optionally appends finished `child-tm` to `ctms`.
+  (def- tarjan-return-parent ((rest (list (list any))) (clow i64) (ctm any) (low (map str i64)))
+    -> (pair (list (list any)) (map str i64))
+    (let* ((p (car rest))
+           (pv (nth 0 p))
+           (plow (get low pv))
+           (nlow (if (fx< clow plow) (put low pv clow) low))
+           (nctms (if (null ctm) (nth 3 p) (cons ctm (nth 3 p)))))
+      (cons (cons (list pv (nth 1 p) (nth 2 p) nctms) (cdr rest)) nlow)))
+
+  ;; Iterative tail-recursive Tarjan's SCC over local `#include` graphs: visits EVERY vertex once and EVERY edge at most
+  ;; twice, caching EVERY singleton node AND EVERY multi-node cyclic SCC in strict O(V + E) amortized time on ALL graphs!
+  (def- trans-meta-tarjan ((stk (list (list any))) (tstk (list (pair str (list any)))) (on-t (map str bool))
+                           (disc (map str i64)) (low (map str i64)) (timer i64) (is-cxx bool) (fmap (map str str))
+                           (ic (map str any))) -> (pair (list any) (map str any))
+    (let* ((pref (if is-cxx "tm1:" "tm0:"))
+           (top (car stk))
+           (rest (cdr stk))
+           (cur (nth 0 top))
+           (meta (nth 1 top))
+           (rem (nth 2 top))
+           (ctms (nth 3 top)))
+      (if (pairp rem)
+        (let* ((ch (car rem))
+               (r2 (cdr rem))
+               (ckey (cat pref ch)))
+          (cond
+            ((has ic ckey)
+             (trans-meta-tarjan (cons (list cur meta r2 (cons (get ic ckey) ctms)) rest)
+                                tstk on-t disc low timer is-cxx fmap ic))
+            ((has on-t ch)
+             (let* ((cl (get low cur))
+                    (cd (get disc ch))
+                    (nlow (if (fx< cd cl) (put low cur cd) low)))
+               (trans-meta-tarjan (cons (list cur meta r2 ctms) rest) tstk on-t disc nlow timer is-cxx fmap ic)))
+            ((has disc ch)
+             (trans-meta-tarjan (cons (list cur meta r2 ctms) rest) tstk on-t disc low timer is-cxx fmap ic))
+            (t
+             (let* ((gm (get-header-meta ch is-cxx fmap ic))
+                    (cmeta (car gm))
+                    (ic1 (cdr gm))
+                    (ckids (resolve-inc-kids ch (nth 4 cmeta) fmap nil)))
+               (trans-meta-tarjan (cons (list ch cmeta ckids nil) (cons (list cur meta r2 ctms) rest))
+                                  (cons (cons ch cmeta) tstk) (put on-t ch t)
+                                  (put disc ch timer) (put low ch timer) (fx+ timer 1) is-cxx fmap ic1)))))
+        (let ((clow (get low cur))
+              (cdisc (get disc cur)))
+          (cond
+            ((not (fx= clow cdisc))
+             (let ((rp (tarjan-return-parent rest clow nil low)))
+               (trans-meta-tarjan (car rp) tstk on-t disc (cdr rp) timer is-cxx fmap ic)))
+            ((equal (car (car tstk)) cur)
+             (let* ((skids (tm-sort-dedup ctms))
+                    (gk (header-guard-key cur (nth 0 meta)))
+                    (loc-g (if (fx> (len gk) 0) (put (make-map) gk t) (make-map)))
+                    (mr (if (null skids)
+                          (mk-tm-entry nil (nth 1 meta) (nth 5 meta) (nth 6 meta) loc-g ic)
+                          (let ((fr (fold-tm-cached (cdr skids) (car skids) ic)))
+                            (mk-tm-entry (car fr) (nth 1 meta) (nth 5 meta) (nth 6 meta) loc-g (cdr fr)))))
+                    (res (car mr))
+                    (ic2 (put (cdr mr) (cat pref cur) res))
+                    (on2 (del on-t cur)))
+               (if (null rest)
+                 (cons res ic2)
+                 (let ((rp (tarjan-return-parent rest clow res low)))
+                   (trans-meta-tarjan (car rp) (cdr tstk) on2 disc (cdr rp) timer is-cxx fmap ic2)))))
+            (t
+             (let* ((sp (tarjan-pop-scc tstk cur on-t nil))
+                    (nodes (nth 0 sp))
+                    (tstk2 (nth 1 sp))
+                    (on2 (nth 2 sp))
+                    (cm (scc-collect-meta nodes pref fmap ic (make-map) nil nil (make-map) nil))
+                    (skids (tm-sort-dedup (nth 4 cm)))
+                    (mr (if (null skids)
+                          (mk-tm-entry nil (nth 0 cm) (nth 1 cm) (nth 2 cm) (nth 3 cm) ic)
+                          (let ((fr (fold-tm-cached (cdr skids) (car skids) ic)))
+                            (mk-tm-entry (car fr) (nth 0 cm) (nth 1 cm) (nth 2 cm) (nth 3 cm) (cdr fr)))))
+                    (ctm (car mr))
+                    (ic2 (cache-scc-nodes nodes pref ctm (cdr mr))))
+               (if (null rest)
+                 (cons ctm ic2)
+                 (let ((rp (tarjan-return-parent rest clow ctm low)))
+                   (trans-meta-tarjan (car rp) tstk2 on2 disc (cdr rp) timer is-cxx fmap ic2))))))))))
+
+  ;; Computes and caches exact 8-field `(list uids hdyn tguards sid base eu eg hpaste)` for `trel` and EVERY reachable
+  ;; header/SCC via iterative Tarjan's SCC in strict O(V + E) amortized time with O(|extra|) shared-base union reuse!
+  (def get-trans-meta ((trel str) (is-cxx bool) (fmap (map str str)) (ic (map str any)))
+    -> (pair (list any) (map str any))
+    (let ((tkey (cat (if is-cxx "tm1:" "tm0:") trel)))
+      (if (has ic tkey)
+        (cons (get ic tkey) ic)
+        (let* ((gm (get-header-meta trel is-cxx fmap ic))
+               (meta (car gm))
+               (ic0 (cdr gm))
+               (kids (resolve-inc-kids trel (nth 4 meta) fmap nil))
+               (d0 (put (make-map) trel 0)))
+          (trans-meta-tarjan (list (list trel meta kids nil)) (list (cons trel meta)) (put (make-map) trel t)
+                             d0 d0 1 is-cxx fmap ic0)))))
+
+  ;; Exact structural equality of two small `pnode` lists (for branch-preserving `#include` target deduplication).
+  (def- pns-list-eq-p ((a (list any)) (b (list any))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((br/pnode-eq-p (car a) (car b)) (pns-list-eq-p (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Exact structural equality of two target predicate payloads (`nil` or `(cons kpred pnodes)`).
+  (def- pns-eq-p ((a any) (b any)) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t (and (br/kpred-eq-p (car a) (car b)) (pns-list-eq-p (cdr a) (cdr b))))))
+
+  ;; True when exact predicate payload `pns` is already in `seen-list`.
+  (def- pns-mem-p ((pns any) (seen-list (list any))) -> bool
+    (cond
+      ((null seen-list) nil)
+      ((pns-eq-p pns (car seen-list)) t)
+      (t (pns-mem-p pns (cdr seen-list)))))
+
+  ;; Resolves every `(pred . (angled-p . path))` target in `targets` to `(pred . trel)`, deduplicating ONLY identical
+  (def resolve-dedup-inc-targets ((targets (list (pair any (pair bool str)))) (cur-rel str) (fmap (map str str))
+                                  (all-ok bool) (first-trel str) (same-p bool)
+                                  (seen (map str (list any))) (acc (list (pair any str)))
+                                  (miss-pns (list any))) -> (list any)
+    (if (null targets)
+      (list all-ok (if same-p first-trel "") (reverse acc) (reverse miss-pns))
+      (let* ((pt (car targets))
+             (pns (car pt))
+             (spec (cdr pt))
+             (trel (resolve-inc-path-ex cur-rel (cdr spec) (car spec) fmap)))
+        (if (fx= (len trel) 0)
+          (resolve-dedup-inc-targets (cdr targets) cur-rel fmap nil first-trel nil seen acc (cons pns miss-pns))
+          (let* ((ft (if (fx= (len first-trel) 0) trel first-trel))
+                 (sp (and same-p (equal trel ft)))
+                 (prev (if (has seen trel) (get seen trel) nil)))
+            (if (pns-mem-p pns prev)
+              (resolve-dedup-inc-targets (cdr targets) cur-rel fmap all-ok ft sp seen acc miss-pns)
+              (resolve-dedup-inc-targets (cdr targets) cur-rel fmap all-ok ft sp (put seen trel (cons pns prev))
+                                         (cons (cons pns trel) acc) miss-pns)))))))
+
+  ;; Checks that macro body token list `ts` has `<= 64` tokens AND `<= 1024` raw payload bytes (O(1) early exit so huge
+  ;; replacement tokens like a 256 KiB string never get serialized into projected summary keys!).
+  (def- toks-compact-p ((ts (list (pair i64 any))) (ntoks i64) (nbytes i64)) -> bool
+    (cond
+      ((or (fx> ntoks 64) (fx> nbytes 1024)) nil)
+      ((null ts) t)
+      (t
+       (let* ((v (cdr (car ts)))
+              (b (if (pairp v) (fx+ (len (car v)) (len (cdr v))) (len v))))
+         (toks-compact-p (cdr ts) (fx+ ntoks 1) (fx+ nbytes b))))))
+
+  ;; Checks that macro parameter map `pm` has `<= 32` params with every parameter name `<= 128` bytes (prevents huge
+  ;; 8 KiB parameter names from bloating projected summary keys).
+  (def- params-compact-p ((pm (map str i64))) -> bool
+    (and (fx<= (map-len pm) 32)
+         (map-fold (lambda ((ok bool) (k str) (_v i64)) -> bool (and ok (fx<= (len k) 128))) t pm)))
+
+  ;; True when every variant in macro definition list `vs` is unconditional (`vtag == nil`, `kills == nil`) and compact
+  ;; (`<= 64` tokens, `<= 1024` payload bytes, `<= 32` params each `<= 128` bytes) so projected summary keys stay O(1).
+  (def- vs-uncond-p ((vs (list any))) -> bool
+    (cond
+      ((null vs) t)
+      (t
+       (let ((v (car vs)))
+         (cond
+           ((or (not (null (br/var-vtag v))) (not (null (br/var-kills v)))) nil)
+           ((br/var-undef-p v) (vs-uncond-p (cdr vs)))
+           ((or (not (toks-compact-p (nth 3 v) 0 0)) (not (params-compact-p (nth 1 v)))) nil)
+           (t (vs-uncond-p (cdr vs))))))))
+
+  ;; Lossless length-prefixed encoding of a macro body token list.
+  (def- enc-toks ((ts (list (pair i64 any))) (acc (list str))) -> str
+    (if (null ts)
+      (string-join (reverse acc) "")
+      (let* ((tk (car ts))
+             (tag (car tk))
+             (v (cdr tk))
+             (s (if (pairp v)
+                  (cat (str tag) "R" (str (len (car v))) ":" (car v) ":" (str (len (cdr v))) ":" (cdr v) ";")
+                  (cat (str tag) "S" (str (len v)) ":" v ";"))))
+        (enc-toks (cdr ts) (cons s acc)))))
+
+  ;; Lossless encoding of a macro parameter map `(map str i64)` in sorted key order.
+  (def- enc-params ((ks (list str)) (pm (map str i64)) (acc (list str))) -> str
+    (if (null ks)
+      (string-join (reverse acc) "")
+      (let ((k (car ks)))
+        (enc-params (cdr ks) pm (cons (cat (str (len k)) ":" k "=" (str (get pm k)) ",") acc)))))
+
+  ;; Lossless encoding of an unconditional macro variant list `vs`.
+  (def- enc-vs ((vs (list any)) (acc (list str))) -> str
+    (if (null vs)
+      (string-join (reverse acc) "|")
+      (let ((d (car vs)))
+        (if (br/var-undef-p d)
+          (enc-vs (cdr vs) (cons "U" acc))
+          (let* ((pm (nth 1 d))
+                 (pks (s/sort-strings (map-fold (lambda ((a (list str)) (k str) (_v i64)) -> (list str) (cons k a)) nil pm)))
+                 (ep (enc-params pks pm nil))
+                 (eb (enc-toks (nth 3 d) nil)))
+            (enc-vs (cdr vs) (cons (cat (if (nth 0 d) "F" "O") (str (nth 2 d)) "P" (str (len ep)) ":" ep "B" (str (len eb)) ":" eb) acc)))))))
+
+  ;; Encodes sorted projected macro entries and sorted guard keys into one injective canonical context signature.
+  (def- enc-proj-macros ((ks (list str)) (sub-m (map str any)) (acc (list str))) -> str
+    (if (null ks)
+      (string-join (reverse acc) "")
+      (let* ((k (car ks))
+             (ev (enc-vs (get sub-m k) nil)))
+        (enc-proj-macros (cdr ks) sub-m (cons (cat "M" (str (len k)) ":" k "=" (str (len ev)) ":" ev ";") acc)))))
+
+  ;; Encodes sorted projected guard keys with length prefixes.
+  (def- enc-proj-guards ((ks (list str)) (acc (list str))) -> str
+    (if (null ks)
+      (string-join (reverse acc) "")
+      (let ((k (car ks))) (enc-proj-guards (cdr ks) (cons (cat "G" (str (len k)) ":" k ";") acc)))))
+
+  ;; Extracts canonical identifier spelling from token `(tag . v)` (stripping bit-6 raw-UCN `"<canon>\x00<raw>"` suffix,
+  ;; matching `tok-canon` in `ptx_scan.aln`).
+  (def- tok-canon-val ((tag i64) (v any)) -> str
+    (let ((s (if (pairp v) (car v) v)))
+      (if (fx= (fxand tag 64) 0)
+        s
+        (let ((z (string-find s (bytes-byte 0) 0)))
+          (if (fx>= z 0) (sub s 0 z) s)))))
+
+  ;; Walks one macro body token list `ts` (masking token kind with `15`, matching `tok-kind`!), aborting (`nil`) on
+  (def- close-toks-ctx ((ts (list (pair i64 any))) (macros (map str any)) (st (list any))) -> (list any)
+    (cond
+      ((or (null ts) (not (nth 0 st))) st)
+      (t
+       (let* ((tk (car ts))
+              (tag (car tk))
+              (k (fxand tag 15)))
+         (cond
+           ((fx= k 8) (list nil 0 (nth 2 st) nil nil))
+           ((fx= k 1)
+            (let* ((nm (tok-canon-val tag (cdr tk)))
+                   (sm (nth 2 st)))
+              (if (and (not (has sm nm)) (has macros nm) (pairp (get macros nm)))
+                (let ((mv (get macros nm)))
+                  (if (or (fx>= (nth 1 st) 16) (fx> (len nm) 128) (not (vs-uncond-p mv)))
+                    (list nil 0 sm nil nil)
+                    (close-toks-ctx (cdr ts) macros
+                                    (list t (fx+ (nth 1 st) 1) (put sm nm mv) (cons nm (nth 3 st)) (cons nm (nth 4 st))))))
+                (close-toks-ctx (cdr ts) macros st))))
+           (t (close-toks-ctx (cdr ts) macros st)))))))
+
+  ;; Walks every variant body in `vs` through `close-toks-ctx`.
+  (def- close-vs-ctx ((vs (list any)) (macros (map str any)) (st (list any))) -> (list any)
+    (cond
+      ((or (null vs) (not (nth 0 st))) st)
+      ((not (br/var-undef-p (car vs))) (close-vs-ctx (cdr vs) macros (close-toks-ctx (nth 3 (car vs)) macros st)))
+      (t (close-vs-ctx (cdr vs) macros st))))
+
+  ;; Transitively closes projected caller macro set `sub-m` over identifier references inside replacement bodies (and
+  ;; aborts if any projected caller macro uses `##` pasting or exceeds 16 compact unconditional macros!).
+  (def- close-ctx-wl ((wl (list str)) (macros (map str any)) (st (list any))) -> (list any)
+    (cond
+      ((or (null wl) (not (nth 0 st))) st)
+      (t
+       (let* ((k (car wl))
+              (st1 (close-vs-ctx (get (nth 2 st) k) macros (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) nil))))
+         (close-ctx-wl (append (nth 4 st1) (cdr wl)) macros st1)))))
+
+  ;; Projects caller `(macros, done-guards)` onto `tmeta`'s `(uids, tguards)` in O(min(|macros|, |uids|)) AND transitively
+  (def project-ctx-tm ((macros (map str any)) (done-guards (pair (map str bool) (map str bool)))
+                       (tmeta (list any)) (has-str-def bool)) -> any
+    (let ((uids (nth 0 tmeta))
+          (tguards (nth 2 tmeta))
+          (must-dg (car done-guards))
+          (may-dg (cdr done-guards)))
+      (if (or (nth 7 tmeta)
+              (fx> (if (fx<= (map-len macros) (map-len uids)) (map-len macros) (map-len uids)) 512)
+              (fx> (if (fx<= (map-len may-dg) (map-len tguards)) (map-len may-dg) (map-len tguards)) 512))
+        nil
+        (let* ((mr0 (if (fx<= (map-len macros) (map-len uids))
+                      (map-fold (lambda ((st (list any)) (k str) (v any)) -> (list any)
+                                  (cond
+                                    ((not (nth 0 st)) st)
+                                    ((and (pairp v) (has uids k))
+                                     (if (or (fx>= (nth 1 st) 16) (fx> (len k) 128) (not (vs-uncond-p v)))
+                                       (list nil 0 (nth 2 st) nil)
+                                       (list t (fx+ (nth 1 st) 1) (put (nth 2 st) k v) (cons k (nth 3 st)))))
+                                    (t st)))
+                                (list t 0 (make-map) nil) macros)
+                      (map-fold (lambda ((st (list any)) (k str) (_u bool)) -> (list any)
+                                  (cond
+                                    ((not (nth 0 st)) st)
+                                    ((and (has macros k) (pairp (get macros k)))
+                                     (let ((v (get macros k)))
+                                       (if (or (fx>= (nth 1 st) 16) (fx> (len k) 128) (not (vs-uncond-p v)))
+                                         (list nil 0 (nth 2 st) nil)
+                                         (list t (fx+ (nth 1 st) 1) (put (nth 2 st) k v) (cons k (nth 3 st))))))
+                                    (t st)))
+                                (list t 0 (make-map) nil) uids)))
+               (mr (if (nth 0 mr0)
+                     (close-ctx-wl (nth 3 mr0) macros (list t (nth 1 mr0) (nth 2 mr0) (nth 3 mr0) nil))
+                     mr0)))
+          (if (not (nth 0 mr))
+            nil
+            (let ((gr (if (fx<= (map-len may-dg) (map-len tguards))
+                        (map-fold (lambda ((st (list any)) (g str) (v bool)) -> (list any)
+                                    (cond
+                                      ((not (nth 0 st)) st)
+                                      ((and v (has tguards g))
+                                       (if (or (fx>= (nth 1 st) 16) (fx> (len g) 128) (not (and (has must-dg g) (get must-dg g))))
+                                         (list nil 0 (nth 2 st) nil)
+                                         (list t (fx+ (nth 1 st) 1) (put (nth 2 st) g t) (cons g (nth 3 st)))))
+                                      (t st)))
+                                  (list t 0 (make-map) nil) may-dg)
+                        (map-fold (lambda ((st (list any)) (g str) (_u bool)) -> (list any)
+                                    (cond
+                                      ((not (nth 0 st)) st)
+                                      ((and (has may-dg g) (get may-dg g))
+                                       (if (or (fx>= (nth 1 st) 16) (fx> (len g) 128) (not (and (has must-dg g) (get must-dg g))))
+                                         (list nil 0 (nth 2 st) nil)
+                                         (list t (fx+ (nth 1 st) 1) (put (nth 2 st) g t) (cons g (nth 3 st)))))
+                                      (t st)))
+                                  (list t 0 (make-map) nil) tguards))))
+              (if (not (nth 0 gr))
+                nil
+                (let* ((sub-m (nth 2 mr))
+                       (sub-g (nth 2 gr))
+                       (skm (s/sort-strings (nth 3 mr)))
+                       (skg (s/sort-strings (nth 3 gr)))
+                       (sig (cat (if has-str-def "1|" "0|") (enc-proj-macros skm sub-m nil) "#" (enc-proj-guards skg nil))))
+                  (if (fx> (len sig) 4096) nil (list sig sub-m (cons sub-g sub-g)))))))))))
+
+  ;; Pointer-identity memoized wrapper around `project-ctx-tm` stored in `ic` under `"proj-snap"`, interning each
+  (def project-ctx-tm-cached ((macros (map str any)) (done-guards (pair (map str bool) (map str bool)))
+                              (tmeta (list any)) (has-str-def bool) (ic (map str any)))
+    -> (pair any (map str any))
+    (let* ((sid (nth 3 tmeta))
+           (snap (if (has ic "proj-snap") (get ic "proj-snap") nil))
+           (same (and (pairp snap) (eq (nth 0 snap) macros) (eq (nth 1 snap) done-guards)
+                      (equal (nth 2 snap) has-str-def)))
+           (pmap (if same (nth 3 snap) (make-map))))
+      (if (has pmap sid)
+        (cons (get pmap sid) ic)
+        (let ((pr (project-ctx-tm macros done-guards tmeta has-str-def)))
+          (if (null pr)
+            (cons nil (put ic "proj-snap" (list macros done-guards has-str-def (put pmap sid nil))))
+            (let* ((sig (nth 0 pr))
+                   (sids (if (has ic "sig-ids") (get ic "sig-ids") (make-map)))
+                   (id (if (has sids sig) (get sids sig) (fx+ (map-len sids) 1)))
+                   (ic1 (if (has sids sig) ic (put ic "sig-ids" (put sids sig id))))
+                   (res (list id sig (nth 1 pr) (nth 2 pr))))
+              (cons res (put ic1 "proj-snap" (list macros done-guards has-str-def (put pmap sid res))))))))))
+
+  ;; True when byte `c` is an ASCII exponent marker (`e`, `E`, `p`, `P`) that binds a following `+`/`-` in a pp-number.
+  (def- pp-exp-char-p ((c i64)) -> bool
+    (or (fx= c 101) (fx= c 69) (fx= c 112) (fx= c 80)))
+
+  ;; Unified dialect-aware C11/C++17 pp-number scanner across line splices: consumes `[0-9a-zA-Z_.]`, exponent signs
+  ;; `[eEpP][+-]`, and (when `is-cxx` is true) C++14 digit separators `'[0-9a-zA-Z_]` as ONE atomic pp-number token!
+  (def scan-num-logical ((src str) (i i64) (n i64) (is-cxx bool) (parts (list str))) -> (pair i64 any)
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        (cons p (string-join (reverse parts) ""))
+        (let ((c (byte src p)))
+          (cond
+            ((or (ident-char-p c) (fx= c 46))
+             (let* ((np (cons (sub src p (fx+ p 1)) parts))
+                    (q (skip-line-splice src (fx+ p 1) n)))
+               (if (and (pp-exp-char-p c) (fx< q n)
+                        (let ((s (byte src q))) (or (fx= s 43) (fx= s 45))))
+                 (scan-num-logical src (fx+ q 1) n is-cxx (cons (sub src q (fx+ q 1)) np))
+                 (scan-num-logical src (fx+ p 1) n is-cxx np))))
+            ((and is-cxx (fx= c 39))
+             (let ((q (skip-line-splice src (fx+ p 1) n)))
+               (if (and (fx< q n) (ident-char-p (byte src q)))
+                 (scan-num-logical src (fx+ q 1) n is-cxx (cons (sub src q (fx+ q 1)) (cons "'" parts)))
+                 (cons p (string-join (reverse parts) "")))))
+            (t (cons p (string-join (reverse parts) ""))))))))
+
+  ;; Zero-allocation dialect-aware C11/C++14 pp-number skipper matching `scan-num-logical` end offset identically.
+  (def skip-num-logical ((src str) (i i64) (n i64) (is-cxx bool)) -> i64
+    (let ((p (skip-line-splice src i n)))
+      (if (fx>= p n)
+        n
+        (let ((c (byte src p)))
+          (cond
+            ((or (ident-char-p c) (fx= c 46))
+             (let ((q (skip-line-splice src (fx+ p 1) n)))
+               (if (and (pp-exp-char-p c) (fx< q n)
+                        (let ((s (byte src q))) (or (fx= s 43) (fx= s 45))))
+                 (skip-num-logical src (fx+ q 1) n is-cxx)
+                 (skip-num-logical src (fx+ p 1) n is-cxx))))
+            ((and is-cxx (fx= c 39))
+             (let ((q (skip-line-splice src (fx+ p 1) n)))
+               (if (and (fx< q n) (ident-char-p (byte src q)))
+                 (skip-num-logical src (fx+ q 1) n is-cxx)
+                 p)))
+            (t p))))))
+
+  ;; Parses comma-separated macro parameters between `(` and `)` into `(list end-idx param-map va-idx)` where `va-idx` is
+  ;; the 0-based index of `...` (`__VA_ARGS__`), or -1 for non-variadic macros.
+  (def parse-macro-params ((src str) (i i64) (n i64) (idx i64) (pm (map str i64)) (va i64)) -> (list any)
+    (let ((p (skip-pp-hws src i n)))
+      (cond
+        ((fx>= p n) (list n pm va))
+        ((fx= (byte src p) 41) (list (fx+ p 1) pm va))
+        ((fx= (byte src p) 44) (parse-macro-params src (fx+ p 1) n idx pm va))
+        ((and (fx<= (fx+ p 3) n) (equal (sub src p (fx+ p 3)) "..."))
+         (parse-macro-params src (fx+ p 3) n (fx+ idx 1) (put pm "__VA_ARGS__" idx) idx))
+        ((ident-start-at-p src p n)
+         (let ((ir (scan-ident-logical src p n nil)))
+           (parse-macro-params src (car ir) n (fx+ idx 1) (put pm (cdr ir) idx) va)))
+        (t (list (skip-pp-eol src p n nil) (make-map) -1)))))
+
+  ;; Scans a 2-character C operator starting at `p` (e.g. `==`, `!=`, `<=`, `>=`, `&&`, `||`, `<<`, `>>`), returning its
+  ;; string spelling and end index `(end . op-str)`.
+  (def scan-pp-op ((src str) (p i64) (n i64)) -> (pair i64 any)
+    (let ((b (byte src p))
+          (q (log-next src p n)))
+      (if (fx< q n)
+        (let ((b2 (byte src q)))
+          (cond
+            ((and (fx= b 61) (fx= b2 61)) (cons (fx+ q 1) "=="))
+            ((and (fx= b 33) (fx= b2 61)) (cons (fx+ q 1) "!="))
+            ((and (fx= b 60) (fx= b2 61)) (cons (fx+ q 1) "<="))
+            ((and (fx= b 62) (fx= b2 61)) (cons (fx+ q 1) ">="))
+            ((and (fx= b 38) (fx= b2 38)) (cons (fx+ q 1) "&&"))
+            ((and (fx= b 124) (fx= b2 124)) (cons (fx+ q 1) "||"))
+            ((and (fx= b 60) (fx= b2 60)) (cons (fx+ q 1) "<<"))
+            ((and (fx= b 62) (fx= b2 62)) (cons (fx+ q 1) ">>"))
+            (t (cons (fx+ p 1) (sub src p (fx+ p 1))))))
+        (cons (fx+ p 1) (sub src p (fx+ p 1))))))
+
+  ;; Escapes raw string `s` into a valid C double-quoted string literal token spelling (`"..."`, escaping `\` and `"`).
+  (def- c-quote-str-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (cat "\"" (string-join (reverse acc) "") "\"")
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 92) (c-quote-str-loop s (fx+ i 1) n (cons "\\\\" acc)))
+          ((fx= c 34) (c-quote-str-loop s (fx+ i 1) n (cons "\\\"" acc)))
+          ((fx= c 10) (c-quote-str-loop s (fx+ i 1) n (cons "\\n" acc)))
+          ((fx= c 13) (c-quote-str-loop s (fx+ i 1) n (cons "\\r" acc)))
+          (t (c-quote-str-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+  ;; Wraps string `s` as a C string literal token spelling (`"..."`).
+  (def c-quote-str ((s str)) -> str
+    (c-quote-str-loop s 0 (len s) nil))
+
+  ;; Verifies that projecting caller `(macros, done-guards)` onto `act-tm` (including dynamic `#include` deps!) still
+  ;; matches cached context signature `sig` (O(1) pointer-identity memoized via `project-ctx-tm-cached`!).
+  (def ctx-sig-match-p ((macros (map str any)) (done-guards (pair (map str bool) (map str bool)))
+                        (act-tm (list any)) (has-str-def bool) (sig str) (ic (map str any)))
+    -> (pair bool (map str any))
+    (let ((r (project-ctx-tm-cached macros done-guards act-tm has-str-def ic)))
+      (cons (and (not (null (car r))) (equal (nth 1 (car r)) sig)) (cdr r)))))
