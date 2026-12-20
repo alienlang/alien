@@ -1,0 +1,380 @@
+;;; examples/alien_os/unified_a64/a64_os_stage1_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; leaves for CAPSTONE-A64-V1 Stage-1 boot verification, AOSFLR1 dual-mirror floor, AOSC selection,
+;;; AOSU1 manifest + 6 arch-pinned policy digests, AOSA1 parsing, and ELF64 PT_LOAD mapping.
+;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
+
+;; Unsigned 64-bit greater-than comparison (a > b as uint64_t); returns 1 iff a >_u b.
+(def aos_a64_u64_gt ((a i64) (b i64)) -> i64
+  (let ((sa i64 (if (< a 0) 1 0))
+        (sb i64 (if (< b 0) 1 0)))
+    (if (!= sa sb) (return sa))
+    (return (if (> a b) 1 0))))
+
+;; Unsigned 64-bit less-than comparison (a < b as uint64_t); returns 1 iff a <_u b.
+(def aos_a64_u64_lt ((a i64) (b i64)) -> i64
+  (return (call-leaf aos_a64_u64_gt b a)))
+
+;; Constant-time equality over len bytes at a[off_a..+n] and b[off_b..+n]; returns 1 iff equal.
+(def aos_a64_slice_eq_at ((a (slice u8)) (off_a i64) (b (slice u8)) (off_b_n i64)) -> i64
+  (let ((off_b i64 (bit-and off_b_n 65535))
+        (n i64 (shr off_b_n 16)))
+    (if (or (< off_a 0) (< off_b 0) (< n 0) (> (+ off_a n) (len a)) (> (+ off_b n) (len b)))
+      (return 0))
+    (let ((diff i64 0) (i i64 0))
+      (while (< i n)
+        (set! diff (bit-or diff (bit-xor (at a (+ off_a i)) (at b (+ off_b i)))))
+        (set! i (+ i 1)))
+      (return (if (= diff 0) 1 0)))))
+
+;; Returns 1 iff all 32 bytes at buf[off..+32] are zero.
+(def aos_a64_is_zero32_at ((buf (slice u8)) (off i64)) -> i64
+  (if (or (< off 0) (> (+ off 32) (len buf))) (return 0))
+  (let ((acc i64 0) (i i64 0))
+    (while (< i 32)
+      (set! acc (bit-or acc (at buf (+ off i))))
+      (set! i (+ i 1)))
+    (return (if (= acc 0) 1 0))))
+
+;; ---- AOSFLR1 dual-mirror floor codec, verify, and selection leaves ----
+
+;; Verifies one 32-byte (or 512-byte) AOSFLR1 mirror header against caller-supplied cap_crc32c(sec[0..23]).
+;; Returns 1 iff magic=="AOSFLR1\0", floor_ver != 0, crc >= 0, and crc == rd_u32(sec, 24).
+(def aos_a64_floor_mirror_check ((sec (slice u8)) (crc i64)) -> i64
+  (if (or (< (len sec) 32) (< crc 0)) (return 0))
+  (if (!= (load-u64 sec 0) 13882761409679169) (return 0))
+  (if (= (load-u64 sec 16) 0) (return 0))
+  (return (if (= (load-u32 sec 24) (bit-and crc 4294967295)) 1 0)))
+
+;; Dual-mirror AOSFLR1 selector: enforces NEG-3b 512 B equality on equal seq, writes a64_floor_state_t
+;; into out[0..23] using caller (crc0, crc1) in out[0..15]; returns 0, -1, -2, or -3.
+(def aos_a64_floor_select_dual ((sec0 (slice u8)) (sec8 (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (< (len sec0) 512) (< (len sec8) 512) (< (len out) 24)) (return -1))
+  (let* ((crc0 i64 (load-u64 out 0))
+         (crc1 i64 (load-u64 out 8))
+         (v0 i64 (call-leaf aos_a64_floor_mirror_check sec0 crc0))
+         (v1 i64 (call-leaf aos_a64_floor_mirror_check sec8 crc1)))
+    (if (and (= v0 0) (= v1 0)) (return -2))
+    (if (and (!= v0 0) (!= v1 0))
+      (let ((s0 i64 (load-u64 sec0 8))
+            (s1 i64 (load-u64 sec8 8)))
+        (if (and (= s0 s1) (= (call-leaf aos_a64_slice_eq_at sec0 0 sec8 (shl 512 16)) 0))
+          (return -3))
+        (if (!= (call-leaf aos_a64_u64_gt s1 s0) 0)
+          (progn
+            (put-u32! out 0 1)
+            (put-u32! out 4 1)
+            (put-u64! out 8 s1)
+            (put-u64! out 16 (load-u64 sec8 16))
+            (return 0))
+          (progn
+            (put-u32! out 0 1)
+            (put-u32! out 4 0)
+            (put-u64! out 8 s0)
+            (put-u64! out 16 (load-u64 sec0 16))
+            (return 0)))))
+    (if (!= v0 0)
+      (progn
+        (put-u32! out 0 1)
+        (put-u32! out 4 0)
+        (put-u64! out 8 (load-u64 sec0 8))
+        (put-u64! out 16 (load-u64 sec0 16)))
+      (progn
+        (put-u32! out 0 1)
+        (put-u32! out 4 1)
+        (put-u64! out 8 (load-u64 sec8 8))
+        (put-u64! out 16 (load-u64 sec8 16))))
+    (return 0)))
+
+;; Encodes a zero-padded 512 B AOSFLR1 mirror sector with magic "AOSFLR1\0", seq, and floor_ver.
+(def aos_a64_floor_build_sec ((sec (slice u8 mut)) (seq i64) (floor_ver i64)) -> i64
+  (if (< (len sec) 512) (return -1))
+  (let ((i i64 0))
+    (while (< i 512)
+      (put-u64! sec i 0)
+      (set! i (+ i 8))))
+  (put-u64! sec 0 13882761409679169)
+  (put-u64! sec 8 seq)
+  (put-u64! sec 16 floor_ver)
+  (return 0))
+
+;; ---- Stage-1 BootInfo, AOSC selection, AOSU1 manifest + 6 policy digests, AOSA1 & ELF PT_LOAD ----
+
+;; Verifies AOSBI1 boot_info_t header (56 B): magic=="AOSBI1\0\0", version==1, CAPSTONE flag bit 0 set.
+(def aos_a64_boot_info_check ((bi (slice u8))) -> i64
+  (if (< (len bi) 56) (return 0))
+  (if (!= (load-u64 bi 0) 54190715129665) (return 0))
+  (if (!= (load-u32 bi 8) 1) (return 0))
+  (if (= (bit-and (load-u64 bi 16) 1) 0) (return 0))
+  (return 1))
+
+;; Selects active AOSC mirror from 8 KiB dual-mirror buffer given cap_aosc_valid results v0, v1.
+;; Returns 0 (mirror 0), 4096 (mirror 1), -4 (equal seq split-brain), or -5 (neither valid).
+(def aos_a64_aosc_select ((aosc8k (slice u8)) (v0 i64) (v1 i64)) -> i64
+  (if (< (len aosc8k) 4224) (return -5))
+  (if (and (= v0 0) (= v1 0))
+    (let ((s0 i64 (load-u64 aosc8k 8))
+          (s1 i64 (load-u64 aosc8k 4104)))
+      (if (and (= s0 s1) (= (call-leaf aos_a64_slice_eq_at aosc8k 0 aosc8k (bit-or 4096 (shl 128 16))) 0))
+        (return -4))
+      (return (if (!= (call-leaf aos_a64_u64_gt s1 s0) 0) 4096 0))))
+  (if (= v0 0) (return 0))
+  (if (= v1 0) (return 4096))
+  (return -5))
+
+;; Checks all 6 arch-pinned CAPSTONE-A64-V1 policy digests at aosu1[131..322]; returns 1 iff all match.
+(def aos_a64_check_policy_digests ((u (slice u8))) -> i64
+  (if (< (len u) 323) (return 0))
+  ;; AOSP1 @ 131
+  (if (or (!= (load-u32 u 131) 1956339839) (!= (load-u32 u 135) 1997915751)
+          (!= (load-u32 u 139) 978696852)  (!= (load-u32 u 143) 4228977029)
+          (!= (load-u32 u 147) 3537268963) (!= (load-u32 u 151) 4015469282)
+          (!= (load-u32 u 155) 3099417388) (!= (load-u32 u 159) 894819994))
+    (return 0))
+  ;; AOSBS1 @ 163
+  (if (or (!= (load-u32 u 163) 1045907334) (!= (load-u32 u 167) 1232153399)
+          (!= (load-u32 u 171) 956390674)  (!= (load-u32 u 175) 842364657)
+          (!= (load-u32 u 179) 3109265777) (!= (load-u32 u 183) 3031027455)
+          (!= (load-u32 u 187) 2660649545) (!= (load-u32 u 191) 1903431895))
+    (return 0))
+  ;; AOSN1_A64 @ 195
+  (if (or (!= (load-u32 u 195) 952364572)  (!= (load-u32 u 199) 791767747)
+          (!= (load-u32 u 203) 4278519636) (!= (load-u32 u 207) 1362031001)
+          (!= (load-u32 u 211) 1056424909) (!= (load-u32 u 215) 624914242)
+          (!= (load-u32 u 219) 2538058570) (!= (load-u32 u 223) 2171674295))
+    (return 0))
+  ;; AOSI1_A64 @ 227
+  (if (or (!= (load-u32 u 227) 3865101032) (!= (load-u32 u 231) 101546741)
+          (!= (load-u32 u 235) 511794048)  (!= (load-u32 u 239) 2791346620)
+          (!= (load-u32 u 243) 2577513588) (!= (load-u32 u 247) 3907225120)
+          (!= (load-u32 u 251) 2530188850) (!= (load-u32 u 255) 2707314252))
+    (return 0))
+  ;; AOSD1 @ 259
+  (if (or (!= (load-u32 u 259) 1096776226) (!= (load-u32 u 263) 518521241)
+          (!= (load-u32 u 267) 3247355657) (!= (load-u32 u 271) 1284034625)
+          (!= (load-u32 u 275) 365593182)  (!= (load-u32 u 279) 3775349095)
+          (!= (load-u32 u 283) 2504865502) (!= (load-u32 u 287) 731273845))
+    (return 0))
+  ;; AOSH1_A64 @ 291
+  (if (or (!= (load-u32 u 291) 3315228051) (!= (load-u32 u 295) 2007752040)
+          (!= (load-u32 u 299) 2908204276) (!= (load-u32 u 303) 1279003508)
+          (!= (load-u32 u 307) 1209624609) (!= (load-u32 u 311) 1770670316)
+          (!= (load-u32 u 315) 376878477)  (!= (load-u32 u 319) 601623041))
+    (return 0))
+  (return 1))
+
+;; Validates AOSU1 header/floor/tpkg/nrec against ctx[48] and packs 144 B cap_ba_release_admit +
+;; (rel_svn,kernel_sz,init_sz,app_cnt) into ba_out[176]; returns 0 or Stage-1 error (-18..-20).
+(def aos_a64_aosu1_check_and_pack ((u (slice u8)) (ctx (slice u8)) (ba_out (slice u8 mut))) -> i64
+  (if (or (< (len ctx) 48) (< (len ba_out) 176)) (return -18))
+  (if (or (< (len u) 389) (!= (load-u64 u 0) 281686861631297)) (return -18))
+  (if (or (= (call-leaf aos_a64_is_zero32_at u 323) 0)
+          (= (call-leaf aos_a64_is_zero32_at u 355) 0))
+    (return -19))
+  (let ((rel_svn i64 (load-u32 u 26))
+        (floor_ver i64 (load-u64 ctx 32)))
+    (if (!= (call-leaf aos_a64_u64_lt rel_svn floor_ver) 0) (return -20))
+    ;; Pack 18 x u64 cap_ba_release_admit input vector into ba_out[0..143].
+    (put-u64! ba_out 0 (load-u64 ctx 40))
+    (put-u64! ba_out 8 1)
+    (put-u64! ba_out 16 0)
+    (put-u64! ba_out 24 0)
+    (put-u64! ba_out 32 0)
+    (put-u64! ba_out 40 (at u 8))
+    (put-u64! ba_out 48 1)
+    (put-u64! ba_out 56 (load-u32 u 10))
+    (put-u64! ba_out 64 1)
+    (put-u64! ba_out 72 rel_svn)
+    (put-u64! ba_out 80 floor_ver)
+    (put-u64! ba_out 88 4294967295)
+    (put-u64! ba_out 96 (load-u32 u 14))
+    (put-u64! ba_out 104 1128353841)
+    (put-u64! ba_out 112 (at u 9))
+    (put-u64! ba_out 120 6)
+    (put-u64! ba_out 128 (load-u32 u 30))
+    (put-u64! ba_out 136 1)
+    (put-u64! ba_out 144 rel_svn)
+    (put-u64! ba_out 152 (load-u64 u 83))
+    (put-u64! ba_out 160 (load-u64 u 123))
+    (put-u64! ba_out 168 (load-u16 u 387))
+    (return 0)))
+
+;; Verifies kernel_cid == bi.kernel_sha256 (-22), all 6 arch-pinned policy digests (-23),
+;; and kernel_sz/init_sz bounds inside region_len (-24). Called after cap_ba_release_admit == 1.
+(def aos_a64_aosu1_check_digests_and_sizes ((u (slice u8)) (bi_sha (slice u8)) (region_len i64)) -> i64
+  (if (or (< (len u) 389) (< (len bi_sha) 32)) (return -22))
+  (if (= (call-leaf aos_a64_slice_eq_at u 51 bi_sha (shl 32 16)) 0) (return -22))
+  (if (= (call-leaf aos_a64_check_policy_digests u) 0) (return -23))
+  (let ((ksz i64 (load-u64 u 83))
+        (isz i64 (load-u64 u 123)))
+    (if (or (= ksz 0) (= isz 0) (< ksz 0) (< isz 0) (> isz 262144)
+            (< region_len 0) (> ksz region_len) (> isz (- region_len ksz)))
+      (return -24))
+    (return 0)))
+
+;; Parses next SysBundleRef at meta[0]=ap; meta[8]=expect_off, meta[16]=region_len, meta[24]=max_vbuf.
+;; Writes (slen, aid_off, dig_off, boff, blen, next_ap) into meta[0..47]; returns 0 or -29/-30/-31.
+(def aos_a64_aosu1_next_bundle ((u (slice u8)) (meta (slice u8 mut))) -> i64
+  (if (< (len meta) 48) (return -29))
+  (let ((n1 i64 (len u))
+        (ap i64 (load-u64 meta 0))
+        (exp_off i64 (load-u64 meta 8))
+        (reg_len i64 (load-u64 meta 16))
+        (max_vb i64 (load-u64 meta 24)))
+    (if (or (< ap 0) (> (+ ap 2) n1)) (return -29))
+    (let ((slen i64 (load-u16 u ap)))
+      (set! ap (+ ap 2))
+      (if (or (= slen 0) (> slen 96) (> (+ ap (+ slen 48)) n1)) (return -30))
+      (let* ((aid_off i64 ap)
+             (dig_off i64 (+ ap slen))
+             (boff i64 (load-u64 u (+ dig_off 32)))
+             (blen i64 (load-u64 u (+ dig_off 40))))
+        (if (or (!= boff exp_off) (< blen 4) (< boff 0) (> boff reg_len)
+                (> blen (- reg_len boff)) (> blen max_vb))
+          (return -31))
+        (put-u64! meta 0 slen)
+        (put-u64! meta 8 aid_off)
+        (put-u64! meta 16 dig_off)
+        (put-u64! meta 24 boff)
+        (put-u64! meta 32 blen)
+        (put-u64! meta 40 (+ dig_off 48))
+        (return 0)))))
+
+;; Classifies signed CAPSTONE-A64-V1 service app_id slice -> dom_id (40=blk, 3=files, 46=nic, -1=unknown).
+(def aos_a64_classify_svc_id ((aid (slice u8))) -> i64
+  (let ((n i64 (len aid)))
+    (if (and (!= n 17) (!= n 19)) (return -1))
+    ;; Common prefix "org.alienos." (12 bytes): "org."=778531439, "alie"=1701407841, "nos."=779317102
+    (if (or (!= (load-u32 aid 0) 778531439)
+            (!= (load-u32 aid 4) 1701407841)
+            (!= (load-u32 aid 8) 779317102))
+      (return -1))
+    (if (= n 17)
+      (if (and (= (load-u32 aid 12) 1701603686) (= (at aid 16) 115))
+        (return 3)
+        (return -1)))
+    ;; 19-byte suffixes: "blk-drv" ("blk-"=762014818, "drv"=100,114,118) or "nic-drv" ("nic-"=761489774)
+    (if (and (= (at aid 16) 100) (= (at aid 17) 114) (= (at aid 18) 118))
+      (progn
+        (if (= (load-u32 aid 12) 762014818) (return 40))
+        (if (= (load-u32 aid 12) 761489774) (return 46))))
+    (return -1)))
+
+;; Parses AOSA1 manifest, checks app_id == aid and entry bounds, classifies dom_id, and writes
+;; entry_cid[32] || entry_sz(8) into out[0..39]. Returns dom_id (> 0), -35 (parse/id mismatch), or -36 (unknown svc).
+(def aos_a64_parse_aosa1_svc ((w (slice u8)) (aid (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((n i64 (len w)) (al i64 (len aid)))
+    (if (or (< n 10) (< (len out) 40) (!= (load-u64 w 0) 281686526086977)) (return -35))
+    (let ((idl i64 (load-u16 w 8)))
+      (if (or (= idl 0) (> idl 96) (!= idl al) (> (+ 10 idl) n)) (return -35))
+      (if (= (call-leaf aos_a64_slice_eq_at w 10 aid (shl idl 16)) 0) (return -35))
+      (let ((p i64 (+ 10 idl)))
+        (if (> (+ p 66) n) (return -35))
+        (let ((nent i64 (load-u16 w (+ p 64)))
+              (ep i64 (+ p 66)))
+          (if (or (< nent 1) (> (+ ep 43) n) (!= (at w ep) 2)) (return -35))
+          (let ((esz i64 (load-u64 w (+ ep 33))))
+            (if (or (<= esz 0) (> esz 262144)) (return -35))
+            (let ((i i64 0))
+              (while (< i 32)
+                (put! out i (at w (+ ep (+ 1 i))))
+                (set! i (+ i 1))))
+            (put-u64! out 32 esz)
+            (let ((dom i64 (call-leaf aos_a64_classify_svc_id aid)))
+              (if (< dom 0) (return -36))
+              (return dom))))))))
+
+;; Validates AOSU1 version-string tail and required service mask (blk=40, files=3, nic=46).
+;; Returns 0 on success, or exact Stage-1 error code (-38, -39, -40).
+(def aos_a64_aosu1_check_tail ((u (slice u8)) (ap i64) (seen_mask i64)) -> i64
+  (let ((n1 i64 (len u)))
+    (if (or (< ap 0) (> (+ ap 2) n1)) (return -38))
+    (let ((vlen i64 (load-u16 u ap)))
+      (if (!= (+ ap (+ 2 vlen)) n1) (return -39))
+      ;; req_mask = (1<<40) | (1<<3) | (1<<46) = 71468255805448
+      (if (!= (bit-and seen_mask 71468255805448) 71468255805448) (return -40))
+      (return 0))))
+
+;; Copies intersecting slice [max(rel_off, chunk_lo), min(end_rel, chunk_hi)) from chunk into dst.
+;; meta[40] = (chunk_lo, chunk_hi, rel_off, end_rel, dst_pos); updates meta[32]=dst_pos, returns bytes copied.
+(def aos_a64_slot_copy_chunk ((dst (slice u8 mut)) (chunk (slice u8)) (meta (slice u8 mut))) -> i64
+  (if (< (len meta) 40) (return -1))
+  (let* ((clo i64 (load-u64 meta 0))
+         (chi i64 (load-u64 meta 8))
+         (rlo i64 (load-u64 meta 16))
+         (rhi i64 (load-u64 meta 24))
+         (dpos i64 (load-u64 meta 32))
+         (copy_lo i64 (if (> rlo clo) rlo clo))
+         (copy_hi i64 (if (< rhi chi) rhi chi)))
+    (if (<= copy_hi copy_lo) (return 0))
+    (let ((cnt i64 (- copy_hi copy_lo))
+          (soff i64 (- copy_lo clo)))
+      (if (or (< soff 0) (< dpos 0) (> (+ soff cnt) (len chunk)) (> (+ dpos cnt) (len dst)))
+        (return -1))
+      (let ((i i64 0))
+        (while (< i cnt)
+          (put! dst (+ dpos i) (at chunk (+ soff i)))
+          (set! i (+ i 1))))
+      (put-u64! meta 32 (+ dpos cnt))
+      (return cnt))))
+
+;; Plans one ELF64 PT_LOAD segment seg_idx in [0x00400000, 0x00500000) with overflow-safe bounds;
+;; writes (vaddr, foff, filesz, lo, hi, pte_flags) into out[48]. Returns 0=skip, 1=map, -1=invalid.
+(def aos_a64_elf_seg_plan ((elf (slice u8)) (seg_idx i64) (out (slice u8 mut))) -> i64
+  (let ((n i64 (len elf)))
+    (if (or (< n 64) (< seg_idx 0) (< (len out) 48)) (return -1))
+    (let ((phoff i64 (load-u64 elf 32))
+          (phnum i64 (load-u16 elf 56)))
+      (if (or (>= seg_idx phnum) (< phoff 64) (>= phoff n)) (return -1))
+      (let ((span i64 (* seg_idx 56)))
+        (if (or (< span 0) (> span (- n phoff))) (return -1))
+        (let ((poff i64 (+ phoff span)))
+          (if (< (- n poff) 56) (return -1))
+          (if (!= (load-u32 elf poff) 1) (return 0))
+          (let ((pflags i64 (load-u32 elf (+ poff 4)))
+                (foff i64 (load-u64 elf (+ poff 8)))
+                (vaddr i64 (load-u64 elf (+ poff 16)))
+                (filesz i64 (load-u64 elf (+ poff 32)))
+                (memsz i64 (load-u64 elf (+ poff 40))))
+            (if (= memsz 0) (return 0))
+            (if (or (< vaddr 4194304) (>= vaddr 5242880) (< memsz 0) (< filesz 0) (< foff 0)
+                    (> filesz memsz) (> foff n) (> filesz (- n foff)) (> memsz (- 5242880 vaddr)))
+              (return -1))
+            (let* ((lo i64 (bit-and vaddr -4096))
+                   (hi i64 (bit-and (+ (+ vaddr memsz) 4095) -4096))
+                   (pf i64 4))
+              (if (!= (bit-and pflags 1) 0)
+                (set! pf (bit-or pf 2))
+                (if (!= (bit-and pflags 2) 0) (set! pf (bit-or pf 1))))
+              (if (or (< lo 4194304) (> hi 5242880)) (return -1))
+              (put-u64! out 0 vaddr)
+              (put-u64! out 8 foff)
+              (put-u64! out 16 filesz)
+              (put-u64! out 24 lo)
+              (put-u64! out 32 hi)
+              (put-u64! out 40 pf)
+              (return 1))))))))
+
+;; Zeroes 4 KiB EL0 backing page dst_pg and copies intersecting ELF segment bytes per meta[32]=(foff,vaddr,filesz,pg).
+(def aos_a64_elf_copy_page ((dst_pg (slice u8 mut)) (elf (slice u8)) (meta (slice u8))) -> i64
+  (if (or (< (len dst_pg) 4096) (< (len meta) 32)) (return -1))
+  (let ((z i64 0))
+    (while (< z 4096)
+      (put-u64! dst_pg z 0)
+      (set! z (+ z 8))))
+  (let* ((foff i64 (load-u64 meta 0))
+         (vaddr i64 (load-u64 meta 8))
+         (filesz i64 (load-u64 meta 16))
+         (pg i64 (load-u64 meta 24))
+         (seg_end i64 (+ vaddr filesz))
+         (copy_lo i64 (if (> pg vaddr) pg vaddr))
+         (copy_hi i64 (if (< (+ pg 4096) seg_end) (+ pg 4096) seg_end)))
+    (if (> copy_hi copy_lo)
+      (let ((cnt i64 (- copy_hi copy_lo))
+            (doff i64 (- copy_lo pg))
+            (soff i64 (+ foff (- copy_lo vaddr)))
+            (i i64 0))
+        (if (or (< soff 0) (> (+ soff cnt) (len elf)) (> (+ doff cnt) 4096)) (return -1))
+        (while (< i cnt)
+          (put! dst_pg (+ doff i) (at elf (+ soff i)))
+          (set! i (+ i 1)))))
+    (return 0)))
