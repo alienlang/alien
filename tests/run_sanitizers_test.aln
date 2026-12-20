@@ -166,6 +166,14 @@
              "--out-obj" (sh/path-join wd "mlm_rt_ffi_e2e.o"))
        nil nil 300))
 
+;; Compile job for the pure-Alien ml_mobile rt_kernel_unit.o (shared across sanitizer tiers).
+(def- mlm-rt-unit-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_kernel_unit.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_kernel_unit.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_kernel_unit.o"))
+       nil nil 300))
+
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
@@ -251,12 +259,16 @@
                              (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt"))
                              (san-env) nil 120)
                         "[PASS] format harness")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (layout1)")
-                             (list rt "layout1") (san-env) nil 120)
-                        "[PASS] layout1 parity")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (sample)")
-                             (list rt "sample" (cat rdir "/sampler_vectors.txt")) (san-env) nil 120)
-                        "[PASS] sampler oracle")
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit (layout1)")
+                             (list (art wd t0 "ampk_rt_kernel_unit") "--layout1") (san-env) nil 120)
+                        "[PASS] layout1 parity: 104 Q4_0 and Q8_0 rows bit-exact with layout0")
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit (l2-pad)")
+                             (list (art wd t0 "ampk_rt_kernel_unit") "--l2-pad") (san-env) nil 120)
+                        "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0")
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit (sample)")
+                             (list (art wd t0 "ampk_rt_kernel_unit") "--sample" (cat rdir "/sampler_vectors.txt"))
+                             (san-env) nil 120)
+                        "[PASS] sampler oracle: 75 vectors bit-exact with ref_sample.aln")
             (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (e2e llama 4t)")
                              (list rt "e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path") (san-env) nil 120)
                         "[PASS] e2e")
@@ -428,7 +440,22 @@
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_vision_harness") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1")
                            nil nil 600)
-                      "[PASS] vision-e2e"))))
+                      "[PASS] vision-e2e")
+          (make-check (vec "Valgrind ml_mobile rt_kernel_unit (layout1)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_kernel_unit") "--layout1")
+                           nil nil 300)
+                      "[PASS] layout1 parity: 104 Q4_0 and Q8_0 rows bit-exact with layout0")
+          (make-check (vec "Valgrind ml_mobile rt_kernel_unit (l2-pad)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_kernel_unit") "--l2-pad")
+                           nil nil 300)
+                      "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0")
+          (make-check (vec "Valgrind ml_mobile rt_kernel_unit (sample)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_kernel_unit") "--sample" (cat wd "/mlm-runtime/sampler_vectors.txt"))
+                           nil nil 300)
+                      "[PASS] sampler oracle: 75 vectors bit-exact with ref_sample.aln"))))
 
 ;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
 (def- print-tail ((ls (list str)) (skip i64)) -> bool !io
@@ -437,10 +464,21 @@
     ((fx> skip 0) (print-tail (cdr ls) (fx- skip 1)))
     (t (progn (print (cat "    " (car ls))) (print-tail (cdr ls) 0)))))
 
-;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout text; true on pass.
+;; True when any line in ls starts with want (used to avoid substring matches inside debug prefixes).
+(def- any-line-starts-with ((ls (list str)) (want str)) -> bool
+  (cond
+    ((null ls) nil)
+    ((s/starts-with (car ls) want) t)
+    (t (any-line-starts-with (cdr ls) want))))
+
+;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line; true on pass.
 (def- report-one ((r any) (want str)) -> bool !io
   (let* ((out (at r 2))
-         (ok (and (fx= (at r 1) 0) (or (fx= (len want) 0) (fx>= (s/index-of out want) 0)))))
+         (ok (and (fx= (at r 1) 0)
+                  (or (fx= (len want) 0)
+                      (if (s/starts-with want "[PASS]")
+                        (any-line-starts-with (s/split-lines out) want)
+                        (fx>= (s/index-of out want) 0))))))
     (if ok
       (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
       (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
@@ -494,6 +532,12 @@
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
                                       (list (sh/path-join wd "mlm_rt_ffi_e2e.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_ffi_e2e"))))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "")
+                                      (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_sample.c"
+                                            (sh/path-join wd "mlm_rt_kernel_unit.o") (art wd t0 "ampk_fenv.o")
+                                            "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_kernel_unit")))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-runtime-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness")))))))
@@ -512,7 +556,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -525,7 +569,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (tier-jobs wd tiers 'compile nil))))))
+  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (tier-jobs wd tiers 'compile nil)))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
