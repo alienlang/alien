@@ -6,7 +6,9 @@
 ;;; PyTorch's T per-table EmbeddingBag launches + concat copy in both serving and training:
 ;;;   * rse-fwd-ptx: 128-bit vectorized sub-warp pooling (sum/mean, empty-bag -> exact 0,
 ;;;     FP32 accumulation, live OOB index/offset trap 719) directly into [B, T, D].
-;;;   * rse-bwd-scatter-ptx: zero-preprocess drop-in multi-table d_weights scatter (FP32).
+;;;   * rse-bwd-scatter-ptx: zero-preprocess drop-in multi-table d_weights scatter (FP32);
+;;;     emits 128-bit red.global.add.v4.f32 on sm_90/sm_90a/sm_100/sm_120 (PTX 8.1+, 16B
+;;;     alignment trap) and scalar red.global.add.f32 on sm_80/sm_86/sm_89.
 ;;;   * rse-bwd-adagrad-ptx: 100% zero-atomic, bit-exact A/B/A deterministic CSC row-sparse
 ;;;     gradient reduction + fused Adagrad row update (compact [U, D] outputs, zero full-table copy).
 
@@ -25,7 +27,9 @@
           rse-fwd-kernels-for rse-bwd-scatter-kernels-for rse-bwd-adagrad-kernels-for
           rse-all-kernels-for
           rse-fwd-plan-build rse-bwd-scatter-plan-build rse-bwd-adagrad-plan-build
-          rse-fwd-plan-compile! rse-bwd-scatter-plan-compile! rse-bwd-adagrad-plan-compile!
+          rse-fwd-plan-compile-for! rse-fwd-plan-compile!
+          rse-bwd-scatter-plan-compile-for! rse-bwd-scatter-plan-compile!
+          rse-bwd-adagrad-plan-compile!
           rse-plan-free!
           rse-f32-bits-lr-default rse-f32-bits-eps-default)
 
@@ -57,7 +61,7 @@
   ;; True when `arch` is a supported PTX target ISA.
   (def rse-arch-ok-p ((arch str)) -> bool
     (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_89")
-        (equal arch "sm_90") (equal arch "sm_100") (equal arch "sm_120")))
+        (equal arch "sm_90") (equal arch "sm_90a") (equal arch "sm_100") (equal arch "sm_120")))
   ;; Maximum valid bag/row count for supported embedding dim `d` (0 when unsupported), avoiding division.
   (def- max-for-dim ((d i64)) -> i64 (cond ((fx= d 32) 67108863) ((fx= d 64) 33554431) ((fx= d 128) 16777215) (t 0)))
 
@@ -115,6 +119,7 @@
     (let ((ver (cond
                  ((equal arch "sm_120") ".version 8.7")
                  ((equal arch "sm_100") ".version 8.6")
+                 ((or (equal arch "sm_90") (equal arch "sm_90a")) ".version 8.1")
                  (t ".version 7.8"))))
       (append (list ver (cat ".target " arch) ".address_size 64" ""
                     (cat ".visible .entry " nm "("))
@@ -235,21 +240,34 @@
                            (u/il "mul.f32 %v4, %v4, %inv|mul.f32 %v5, %v5, %inv|mul.f32 %v6, %v6, %inv|mul.f32 %v7, %v7, %inv"))))))
       (append ld sc)))
 
+  ;; True when arch supports Hopper+ 128-bit vector global atomic add (red.global.add.v4.f32, PTX 8.1+).
+  (def- arch-red-v4-p ((arch str)) -> bool
+    (or (equal arch "sm_90") (equal arch "sm_90a") (equal arch "sm_100") (equal arch "sm_120")))
+
   ;; Emits FP32 global atomic reductions into d_weights for 4 (f32) or 8 (bf16/f16) lanes.
-  (def- bwd-scatter-adds ((dt sym)) -> (list str)
-    (if (eq dt 'f32)
-      (u/il "red.global.add.f32 [%p_dw], %v0|red.global.add.f32 [%p_dw+4], %v1|red.global.add.f32 [%p_dw+8], %v2|red.global.add.f32 [%p_dw+12], %v3")
-      (u/il (cat "red.global.add.f32 [%p_dw], %v0|red.global.add.f32 [%p_dw+4], %v1|red.global.add.f32 [%p_dw+8], %v2|"
-                 "red.global.add.f32 [%p_dw+12], %v3|red.global.add.f32 [%p_dw+16], %v4|red.global.add.f32 [%p_dw+20], %v5|"
-                 "red.global.add.f32 [%p_dw+24], %v6|red.global.add.f32 [%p_dw+28], %v7"))))
+  (def- bwd-scatter-adds ((arch str) (dt sym)) -> (list str)
+    (cond
+      ((and (arch-red-v4-p arch) (eq dt 'f32))
+       (u/il "red.global.add.v4.f32 [%p_dw], {%v0, %v1, %v2, %v3}"))
+      ((arch-red-v4-p arch)
+       (u/il "red.global.add.v4.f32 [%p_dw], {%v0, %v1, %v2, %v3}|red.global.add.v4.f32 [%p_dw+16], {%v4, %v5, %v6, %v7}"))
+      ((eq dt 'f32)
+       (u/il "red.global.add.f32 [%p_dw], %v0|red.global.add.f32 [%p_dw+4], %v1|red.global.add.f32 [%p_dw+8], %v2|red.global.add.f32 [%p_dw+12], %v3"))
+      (t
+       (u/il (cat "red.global.add.f32 [%p_dw], %v0|red.global.add.f32 [%p_dw+4], %v1|red.global.add.f32 [%p_dw+8], %v2|"
+                  "red.global.add.f32 [%p_dw+12], %v3|red.global.add.f32 [%p_dw+16], %v4|red.global.add.f32 [%p_dw+20], %v5|"
+                  "red.global.add.f32 [%p_dw+24], %v6|red.global.add.f32 [%p_dw+28], %v7")))))
   ;; Emits scatter-backward prologue guards (launch shape, 64-bit lens, 16B/4B alignment, overflow-free bag).
-  (def- bwd-scatter-prologue ((d i64) (wl i64) (bpc i64) (rb-in i64) (dw-lane-bytes i64)) -> (list str)
+  (def- bwd-scatter-prologue ((arch str) (d i64) (wl i64) (bpc i64) (rb-in i64) (dw-lane-bytes i64)) -> (list str)
     (append
       (ptx-launch-guard)
       (u/il (cat "ld.param.u64 %dout, [p_dout]|ld.param.u64 %pidx, [p_idx]|ld.param.u64 %poff, [p_off]|ld.param.u64 %dw, [p_dw]|"
                  "ld.param.u32 %nbags, [p_nbags]|ld.param.u32 %nrows, [p_nrows]|ld.param.u32 %nnz, [p_nnz]|"
                  "or.b64 %tmp64, %pidx, %poff; or.b64 %tmp64, %tmp64, %dw|and.b64 %tmp64, %tmp64, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap|"
-                 "and.b64 %tmp64, %dout, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap|ld.param.u64 %p_cur, [p_dout_len]|"
+                 (if (arch-red-v4-p arch)
+                   "or.b64 %tmp64, %dout, %dw; and.b64 %tmp64, %tmp64, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap|"
+                   "and.b64 %tmp64, %dout, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap|")
+                 "ld.param.u64 %p_cur, [p_dout_len]|"
                  "mul.wide.u32 %tmp64, %nbags, " (str d) "|setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap|ld.param.u64 %p_cur, [p_dw_len]|"
                  "mul.wide.u32 %tmp64, %nrows, " (str d) "|setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap|ld.param.u64 %p_cur, [p_idx_len]|"
                  "cvt.u64.u32 %tmp64, %nnz|setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap|ld.param.u64 %p_cur, [p_off_len]|"
@@ -284,8 +302,8 @@
                                 "cvt.u64.u32 %p_dw, %dw_off|add.u64 %p_dw, %p_dw, %tmp64|add.u64 %p_dw, %p_dw, %dw")))
            (tail (list "  add.u32 %k, %k, 1;" "  bra L_LOOP;" "L_EXIT:" "  ret;" "}")))
       (string-join
-        (append hdr regs (bwd-scatter-prologue d wl bpc rb-in dw-lane-bytes)
-                (bwd-scatter-load-scale dt is-mean) loop-hdr (bwd-scatter-adds dt) tail)
+        (append hdr regs (bwd-scatter-prologue arch d wl bpc rb-in dw-lane-bytes)
+                (bwd-scatter-load-scale dt is-mean) loop-hdr (bwd-scatter-adds arch dt) tail)
         "\n")))
   ;; Scatter backward PTX targeting sm_80.
   (def rse-bwd-scatter-ptx ((dt sym) (mode sym) (d i64)) -> str (rse-bwd-scatter-ptx-for "sm_80" dt mode d))
@@ -535,14 +553,34 @@
       (lambda ((k any)) -> str (rsekspec-ptx k))
       (lambda ((k any)) -> i64 (rsekspec-threads k)) "" nil acc))
 
+  ;; Compiles a forward multi-table EmbeddingBag CUDA-Graph plan targeting arch.
+  (def (rse-fwd-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rse-fwd-kernels-for arch c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rse-fwd-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
+
   ;; Compiles a forward multi-table EmbeddingBag CUDA-Graph plan targeting sm_80.
   (def (rse-fwd-plan-compile! !e)
     ((load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-kspecs! load-k (rse-fwd-kernels-for "sm_80" c) (map))))
+    (rse-fwd-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  ;; Compiles a drop-in scatter backward CUDA-Graph plan targeting arch.
+  (def (rse-bwd-scatter-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rse-bwd-scatter-kernels-for arch c) (map))))
       (if (eq (car kr) 'err) kr
-        (let* ((kids (cdr kr)) (pl (rse-fwd-plan-build c refs kids))
+        (let* ((kids (cdr kr)) (pl (rse-bwd-scatter-plan-build c refs kids))
                (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
           (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
 
@@ -551,11 +589,7 @@
     ((load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-kspecs! load-k (rse-bwd-scatter-kernels-for "sm_80" c) (map))))
-      (if (eq (car kr) 'err) kr
-        (let* ((kids (cdr kr)) (pl (rse-bwd-scatter-plan-build c refs kids))
-               (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
-          (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
+    (rse-bwd-scatter-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
 
   ;; Compiles a zero-atomic deterministic CSC row-sparse Adagrad backward plan targeting sm_80.
   (def (rse-bwd-adagrad-plan-compile! !e)
