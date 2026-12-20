@@ -2085,9 +2085,18 @@
              (b (f64+ -1.0 2.220446049250313e-16))
              (g4 (ok (o/specfn-gauss 'jacobi 4 a b))))
         (require-close (f64-vec-ref (cdr g4) 1) 1.0416666666666667 1e-12 "Gauss-Jacobi n=4 interior weight near -1"))
+      (require-close (ok (e/specfn-ellipkinc 1.0 -5.0e+2)) 0.17387457461426936 1e-13 "F(1.0, -5e2) fast RF negative m")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -1.0e+306)) 3.5307723114326727e-151 1e-13 "F(1.0, -1e306) below 1e306 threshold")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -2.0e+306)) 2.499083689598415e-151 1e-13 "F(1.0, -2e306) above 1e306 threshold")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -1.754e+307)) 8.464728837325275e-152 1e-13 "F(1.0, -1.754e307) scaled RF window")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -1.76e+307)) 8.450328704148573e-152 1e-13 "F(1.0, -1.76e307) scaled RF window")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -1.8e+307)) 8.356173505301786e-152 1e-13 "F(1.0, -1.8e307) scaled RF window")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -2.0e+307)) 7.928540206467796e-152 1e-13 "F(1.0, -2e307) scaled RF guard")
+      (require-close (ok (e/specfn-ellipkinc 1.0 -1.0e+308)) 3.5537981623626132e-152 1e-13 "F(1.0, -1e308) scaled RF guard")
+      (require-close (e/specfn-ellipkinc-f64 1.5 -1.7e+308) 2.731767132912856e-152 1e-13 "F_f64(1.5, -1.7e308) scaled RF guard")
     ) out))
 
 ;; Returns a deterministic numerical transcript for the four-mode harness.
 (def main () -> str
   (let ((raw (review-checks (certificates (fixture-transcript)))))
-    (cat "SPECFN_OK references=1600 review=43 sha256=" (hash/sha256-hex (strbuf-to-str raw)) " ALL_TESTS_PASSED")))
+    (cat "SPECFN_OK references=1600 review=52 sha256=" (hash/sha256-hex (strbuf-to-str raw)) " ALL_TESTS_PASSED")))
