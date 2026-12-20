@@ -1289,6 +1289,7 @@
     (print "  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
     (print "  --wasm-stack-size <KiB>   wasm32: shadow root stack size in KiB, 128..16384 (default: 1024; 192 compact)")
     (print "  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
+    (print "  --wasm-minimal-abi        wasm32 --lib: export only memory + export-c functions (omit alien_* ABI-v1 helpers)")
     (print "  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
     (print "                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
     0))
@@ -1536,7 +1537,7 @@
 ;; -import-memory/-min-pages/-max-pages/-stack-size) is set.
 (def xac-wasm-flags-p ((opts xac-Opts)) -> bool
   (or (get opts "wasm-no-eh") (get opts "wasm-no-simd") (get opts "wasm-no-tail-call") (get opts "wasm-compact")
-      (get opts "wasm-strip") (get opts "wasm-embedded") (get opts "wasm-import-memory")
+      (get opts "wasm-strip") (get opts "wasm-embedded") (get opts "wasm-import-memory") (get opts "wasm-minimal-abi")
       (not (null (get opts "wasm-min-pages"))) (not (null (get opts "wasm-max-pages")))
       (not (null (get opts "wasm-stack-size")))))
 
@@ -1799,6 +1800,7 @@
     ((equal a "--wasm-compact") "wasm-compact")
     ((equal a "--wasm-strip") "wasm-strip")
     ((equal a "--wasm-import-memory") "wasm-import-memory")
+    ((equal a "--wasm-minimal-abi") "wasm-minimal-abi")
     ((equal a "--wasm-embedded") "wasm-embedded")
     ((equal a "--auto-xao") "auto-xao")
     ((equal a "--raw") "raw")
