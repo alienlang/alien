@@ -20,6 +20,9 @@
 (module fs_safe
   (import path :as path)
   (export symlink-p
+          has-descendant-after-p
+          apple-sys-link-policy-p
+          symlink-ancestor-p
           realpath-m
           resolve-canonical
           walk-files-safe)
@@ -325,6 +328,104 @@
         (if (null st)
           nil
           (fx= (st-fmt st) 40960)))))
+
+  ;; Advance index `i` past any consecutive '/' bytes in `p[i..n)`, returning the first non-'/' index (or `n`).
+  (def- skip-slashes ((p str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte p i) 47))
+      (skip-slashes p (fx+ i 1) n)
+      i))
+
+  ;; Advance index `i` to the next '/' byte in `p[i..n)` (or `n`).
+  (def- scan-comp-end ((p str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (fx= (byte p i) 47)))
+      (scan-comp-end p (fx+ i 1) n)
+      i))
+
+  ;; True when the first non-empty component in `p[i..n)` after skipping leading '/' and `.` segments exists and is
+  ;; not `..` (so `/tmp/.`, `/var//./.`, `/tmp/..`, and `/tmp/../child` return nil, while `/tmp//a`, `/tmp/./sub`,
+  ;; and `/tmp/.hidden` return t). Callers must pass `0 <= i <= n <= (len p)`.
+  (def has-descendant-after-p ((p str) (i i64) (n i64)) -> bool
+    (let ((s (skip-slashes p i n)))
+      (if (fx>= s n)
+        nil
+        (let* ((e (scan-comp-end p s n))
+               (clen (fx- e s)))
+          (cond
+            ((and (fx= clen 1) (fx= (byte p s) 46)) (has-descendant-after-p p e n))
+            ((and (fx= clen 2) (fx= (byte p s) 46) (fx= (byte p (fx+ s 1)) 46)) nil)
+            (t t))))))
+
+  ;; Pure host-gated policy for macOS root OS symlinks (`/tmp` -> `private/tmp` or `/var` -> `private/var`):
+  ;; returns t only when running on Darwin, `pfx` has a genuine descendant (`has-child`), the link target matches
+  ;; `private<pfx>` or `/private<pfx>`, and both `/private` and `/private<pfx>` are real non-symlink directories.
+  (def apple-sys-link-policy-p ((darwin bool) (pfx str) (has-child bool) (tgt str)
+                                (priv-dir-p bool) (target-dir-p bool)) -> bool
+    (and darwin has-child
+         (or (equal pfx "/tmp") (equal pfx "/var"))
+         (or (equal tgt (cat "private" pfx)) (equal tgt (cat "/private" pfx)))
+         priv-dir-p target-dir-p))
+
+  ;; Live probe for macOS root OS symlinks backing `apple-sys-link-policy-p`; fails closed on any lstat/readlink error.
+  (def- apple-sys-link-p ((darwin bool) (pfx str) (has-child bool)) -> bool (!fs-ro !try)
+    (if (not (and darwin has-child (or (equal pfx "/tmp") (equal pfx "/var"))))
+      nil
+      (let* ((rl (xa-try (lambda () (sys-readlink pfx))))
+             (tgt (if (and (vecp rl) (eq (at rl 0) 'ok) (stringp (at rl 1))) (at rl 1) ""))
+             (want2 (cat "/private" pfx))
+             (sp (try-lstat "/private"))
+             (sd (try-lstat want2)))
+        (apple-sys-link-policy-p darwin pfx has-child tgt (st-dir-p sp) (st-dir-p sd)))))
+
+  ;; Append one normalized path component `seg` to accumulated prefix `cur` (`abs` for leading '/', `dbl` for leading "//").
+  (def- join-prefix-seg ((cur str) (seg str) (abs bool) (dbl bool)) -> str
+    (cond
+      ((fx> (len cur) 0) (cat cur "/" seg))
+      (dbl (cat "//" seg))
+      (abs (cat "/" seg))
+      (t seg)))
+
+  ;; Walk each path component of `p` once via `sys-lstat`, collapsing interior '/' runs as `cur` is built so
+  ;; repeated separators are scanned once in O(1)/byte and never copied into later prefixes (per-component `sys-lstat`
+  ;; prefixes remain O(k * d) over real component bytes because Alien has no `fstatat` primitive yet, bounded by OS
+  ;; `PATH_MAX` <= 4096). Returns t if any component is a symlink (other than a Darwin-verified `/tmp` or `/var`
+  ;; ancestor with a non-`.`/`..` first child) or fails lstat.
+  (def- symlink-prefix-loop ((p str) (i i64) (n i64) (cur str) (abs bool) (dbl bool) (darwin bool)) -> bool (!fs-ro !try)
+    (let ((s (skip-slashes p i n)))
+      (if (fx>= s n)
+        nil
+        (let* ((e (scan-comp-end p s n))
+               (seg (sub p s e))
+               (has-slash (fx< e n))
+               (next-i (skip-slashes p e n))
+               (has-more (fx< next-i n)))
+          (if (or (equal seg ".") (equal seg ".."))
+            (if has-more (symlink-prefix-loop p next-i n cur abs dbl darwin) nil)
+            (let* ((pfx (join-prefix-seg cur seg abs dbl))
+                   (lr (xa-try (lambda () (sys-lstat pfx)))))
+              (if (not (and (vecp lr) (eq (at lr 0) 'ok)))
+                t
+                (let ((st (at lr 1)))
+                  (cond
+                    ((and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+                     (if (and has-more (apple-sys-link-p darwin pfx (has-descendant-after-p p next-i n)))
+                       (symlink-prefix-loop p next-i n pfx abs dbl darwin)
+                       t))
+                    ((and (not (null st)) has-slash (not (st-dir-p st))) t)
+                    (has-more (symlink-prefix-loop p next-i n pfx abs dbl darwin))
+                    (t nil))))))))))
+
+  ;; True when `p` or any existing ancestor directory of `p` is a symbolic link (fails closed on lstat errors).
+  ;; Callers must pass detected host OS state for `darwin` and reject `..` traversal up front: when `darwin` is t,
+  ;; macOS's root OS ancestor symlinks (`/tmp` -> `private/tmp`, `/var` -> `private/var`) are permitted strictly when
+  ;; their first non-`.` component exists and is not `..`; bare `/tmp`, `/tmp/.`, `/var`, `/var//./.`, and all other
+  ;; symlinks return t. Advisory (TOCTOU) and bounded by OS `PATH_MAX` (no `fstatat` primitive yet).
+  (def symlink-ancestor-p ((p str) (darwin bool)) -> bool (!fs-ro !try)
+    (let ((n (len p)))
+      (if (fx= n 0)
+        nil
+        (let ((abs (fx= (byte p 0) 47))
+              (dbl (and (fx>= n 2) (fx= (byte p 0) 47) (fx= (byte p 1) 47))))
+          (symlink-prefix-loop p 0 n "" abs dbl darwin)))))
 
   ;; Canonicalizes a path like `realpath -m` (missing trailing components allowed, <= 40 symlinks), returning
   ;; (cons t path) or (cons nil err); fails closed on unverifiable components and non-directory intermediates.
