@@ -289,40 +289,33 @@
            (bits->f64 (u64+ (f64->bits ,m) (u64-shl sb# 52))))
          (exp-neg-cold a#))))
 
-  ;; Pass 2 (2x-unrolled __pwf): applies exact 2^k exponent add in place in e (1 integer add/lane, 0 mulsd, <= 1 ULP).
+  ;; Pass 2 (4x-unrolled __pwf): applies exact 2^k exponent add in place in e (1 branch/4 lanes on |z|<707.5, <= 1 ULP).
   (def- exp-scale-p2! ((e !f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((i1 (fx+ i 1))
-              (e0 (scale-exp-one (f64-vec-ref z i) (f64-vec-ref e i)))
-              (e1 (scale-exp-one (f64-vec-ref z i1) (f64-vec-ref e i1))))
-         (exp-scale-p2! (f64-vec-set (f64-vec-set e i1 e1) i e0) z (fx+ i 2) n)))
-      ((fx< i n)
-       (exp-scale-p2! (f64-vec-set e i (scale-exp-one (f64-vec-ref z i) (f64-vec-ref e i))) z (fx+ i 1) n))
-      (t e)))
-
-  ;; Pass 2b (4x-unrolled __pwf): fills branchless sign indicator sig[i] = (signbit(z[i]) ? 1.0 : 0.0) across [i, n).
-  (def- prep-sgn-loop! ((sig !f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              (s3 (bits->f64 (u64-and (u64- 0 (u64-shr (f64->bits (f64-vec-ref z i3)) 63)) 4607182418800017408)))
-              (s0 (bits->f64 (u64-and (u64- 0 (u64-shr (f64->bits (f64-vec-ref z i)) 63)) 4607182418800017408)))
-              (s1 (bits->f64 (u64-and (u64- 0 (u64-shr (f64->bits (f64-vec-ref z i1)) 63)) 4607182418800017408)))
-              (s2 (bits->f64 (u64-and (u64- 0 (u64-shr (f64->bits (f64-vec-ref z i2)) 63)) 4607182418800017408))))
-         (prep-sgn-loop! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sig i3 s3) i s0) i1 s1) i2 s2) z (fx+ i 4) n)))
+              (a0 (bits->f64 (u64-and (f64->bits (f64-vec-ref z i)) 9223372036854775807)))
+              (a1 (bits->f64 (u64-and (f64->bits (f64-vec-ref z i1)) 9223372036854775807)))
+              (a2 (bits->f64 (u64-and (f64->bits (f64-vec-ref z i2)) 9223372036854775807)))
+              (a3 (bits->f64 (u64-and (f64->bits (f64-vec-ref z i3)) 9223372036854775807))))
+         (if (and (f64< a0 707.5) (f64< a1 707.5) (f64< a2 707.5) (f64< a3 707.5))
+           (let* ((s0 (f64->bits (f64+ (f64* (f64- 0.0 a0) 1.4426950408889634) 6755399441055744.0)))
+                  (s1 (f64->bits (f64+ (f64* (f64- 0.0 a1) 1.4426950408889634) 6755399441055744.0)))
+                  (s2 (f64->bits (f64+ (f64* (f64- 0.0 a2) 1.4426950408889634) 6755399441055744.0)))
+                  (s3 (f64->bits (f64+ (f64* (f64- 0.0 a3) 1.4426950408889634) 6755399441055744.0)))
+                  (e3 (bits->f64 (u64+ (f64->bits (f64-vec-ref e i3)) (u64-shl s3 52))))
+                  (e0 (bits->f64 (u64+ (f64->bits (f64-vec-ref e i)) (u64-shl s0 52))))
+                  (e1 (bits->f64 (u64+ (f64->bits (f64-vec-ref e i1)) (u64-shl s1 52))))
+                  (e2 (bits->f64 (u64+ (f64->bits (f64-vec-ref e i2)) (u64-shl s2 52)))))
+             (exp-scale-p2! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set e i3 e3) i e0) i1 e1) i2 e2) z (fx+ i 4) n))
+           (let* ((e0 (scale-exp-one (f64-vec-ref z i) (f64-vec-ref e i)))
+                  (e1 (scale-exp-one (f64-vec-ref z i1) (f64-vec-ref e i1)))
+                  (e2 (scale-exp-one (f64-vec-ref z i2) (f64-vec-ref e i2)))
+                  (e3 (scale-exp-one (f64-vec-ref z i3) (f64-vec-ref e i3))))
+             (exp-scale-p2! (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set e i3 e3) i e0) i1 e1) i2 e2) z (fx+ i 4) n)))))
       ((fx< i n)
-       (let ((sg (bits->f64 (u64-and (u64- 0 (u64-shr (f64->bits (f64-vec-ref z i)) 63)) 4607182418800017408))))
-         (prep-sgn-loop! (f64-vec-set sig i sg) z (fx+ i 1) n)))
-      (t sig)))
-
-  ;; Pass 3 (4-wide AVX2 / 8-wide AVX-512 / NEON): overwrites sig[i] with ((1 - sgn)*e + sgn) / (1 + e) (<= 3 ULP).
-  (def- sig-from-e-p3! ((sig !f64-vec) (e &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) sig
-      (let* ((ei (f64-vec-ref e i))
-             (sg (f64-vec-ref sig i))
-             (num (f64+ (f64* (f64- 1.0 sg) ei) sg)))
-        (sig-from-e-p3! (f64-vec-set sig i (f64/ num (f64+ 1.0 ei))) e (fx+ i 1) n))))
+       (exp-scale-p2! (f64-vec-set e i (scale-exp-one (f64-vec-ref z i) (f64-vec-ref e i))) z (fx+ i 1) n))
+      (t e)))
 
   ;; Pass 4 (4-wide AVX2 / 8-wide AVX-512 / NEON): overwrites e[i] with min(z[i], -0.0) - log1p(e[i]) (<= 3 ULP, exact -0.0).
   (def- log-inplace-p4! ((e !f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -343,16 +336,26 @@
              (zlo (if (f64> zj -0.0) -0.0 zj)))
         (log-inplace-p4! (f64-vec-set e i (f64- zlo lp1)) z (fx+ i 1) n))))
 
-  ;; Exported full-domain IEEE-754 SIMD sigmoid(-z): out[0..n) = 1 / (1 + exp(z[0..n))) (<= 3 ULP, fail-closed).
+  ;; Pass 3 (8-wide %zmm / 4-wide %ymm SIMD): sig[i] = ((1 - sg)*e[i] + sg) / (1 + e[i]) using branchless fmin/fmax sign step (<= 3 ULP, 0 prep-sgn!).
+  (def- sig-from-ez-p3! ((sig !f64-vec) (e &f64-vec) (z &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) sig
+      (let* ((ei (f64-vec-ref e i))
+             (zj (f64-vec-ref z i))
+             (t0 (f64* (f64* (f64- 0.0 zj) 1.0e300) 1.0e300))
+             (sg0 (if (f64> t0 0.0) t0 0.0))
+             (sg (if (f64< sg0 1.0) sg0 1.0))
+             (num (f64+ (f64* (f64- 1.0 sg) ei) sg)))
+        (sig-from-ez-p3! (f64-vec-set sig i (f64/ num (f64+ 1.0 ei))) e z (fx+ i 1) n))))
+
+  ;; Exported full-domain elementwise IEEE-754 SIMD sigmoid(-z): out[0..n) = 1 / (1 + exp(z[0..n))) (<= 3 ULP, fail-closed).
   (def vec-sigmoid-neg! ((out !f64-vec) (z &f64-vec) (n i64)) -> !f64-vec
     (if (and (fx>= n 0) (fx<= n (f64-vec-len out)) (fx<= n (f64-vec-len z)))
       (let* (((m !f64-vec) (exp-m-p1! (exp-r-p1! (f64-vec-make n 0.0) z 0 n) 0 n))
-             ((e !f64-vec) (exp-scale-p2! m z 0 n))
-             ((sgn !f64-vec) (prep-sgn-loop! out z 0 n)))
-        (sig-from-e-p3! sgn e 0 n))
+             ((e !f64-vec) (exp-scale-p2! m z 0 n)))
+        (sig-from-ez-p3! out e z 0 n))
       out))
 
-  ;; Exported full-domain IEEE-754 SIMD log(sigmoid(z)): out[0..n) = log(sigmoid(z[0..n))) (<= 3 ULP, fail-closed).
+  ;; Exported full-domain elementwise IEEE-754 SIMD log(sigmoid(z)): out[0..n) = log(sigmoid(z[0..n))) (<= 3 ULP, fail-closed).
   (def vec-log-sigmoid! ((out !f64-vec) (z &f64-vec) (n i64)) -> !f64-vec
     (if (and (fx>= n 0) (fx<= n (f64-vec-len out)) (fx<= n (f64-vec-len z)))
       (let* (((m !f64-vec) (exp-m-p1! (exp-r-p1! out z 0 n) 0 n))
@@ -509,17 +512,29 @@
                                             (t 0))))
                               (shew-round-half hi lo tail-s)))))))))))))))
 
-  ;; Neumaier compensated sum over v[0..n), preserving -Inf/NaN and <= 2 ULP even under extreme cancellation/absorption.
+  ;; 2x-unrolled Neumaier compensated sum over non-positive v[0..n) (0 bitcasts: s<=0, x<=0 => |s|>=|x| iff not(s>x), bit-exact!).
   (def- sum-neumaier ((v &f64-vec) (i i64) (n i64) (s f64) (c f64)) -> f64
-    (if (fx>= i n) (f64+ s c)
-      (let* ((x (f64-vec-ref v i))
-             (t0 (f64+ s x))
-             (c1 (if (f64= (f64- t0 t0) 0.0)
-                   (let ((as (bits->f64 (u64-and (f64->bits s) 9223372036854775807)))
-                         (ax (bits->f64 (u64-and (f64->bits x) 9223372036854775807))))
-                     (if (not (f64< as ax)) (f64+ c (f64+ (f64- s t0) x)) (f64+ c (f64+ (f64- x t0) s))))
-                   0.0)))
-        (sum-neumaier v (fx+ i 1) n t0 c1))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((x0 (f64-vec-ref v i))
+              (x1 (f64-vec-ref v (fx+ i 1)))
+              (t0 (f64+ s x0))
+              (c1 (if (f64= (f64- t0 t0) 0.0)
+                    (if (not (f64> s x0)) (f64+ c (f64+ (f64- s t0) x0)) (f64+ c (f64+ (f64- x0 t0) s)))
+                    0.0))
+              (t1 (f64+ t0 x1))
+              (c2 (if (f64= (f64- t1 t1) 0.0)
+                    (if (not (f64> t0 x1)) (f64+ c1 (f64+ (f64- t0 t1) x1)) (f64+ c1 (f64+ (f64- x1 t1) t0)))
+                    0.0)))
+         (sum-neumaier v (fx+ i 2) n t1 c2)))
+      ((fx< i n)
+       (let* ((x (f64-vec-ref v i))
+              (t0 (f64+ s x))
+              (c1 (if (f64= (f64- t0 t0) 0.0)
+                    (if (not (f64> s x)) (f64+ c (f64+ (f64- s t0) x)) (f64+ c (f64+ (f64- x t0) s)))
+                    0.0)))
+         (f64+ t0 c1)))
+      (t (f64+ s c))))
 
   ;; Evaluates exp(-a) * 2^768 in normal range for a in [690, 780) (0 intermediate subnormal rounding; 0.0 for >= 780/+Inf).
   (def- exp-scaled-768 ((a f64)) -> f64
@@ -548,13 +563,12 @@
              (c1 (if (not (f64< s x)) (f64+ c (f64+ (f64- s t0) x)) (f64+ c (f64+ (f64- x t0) s)))))
         (logsum-tiny-exact z (fx+ i 1) n t0 c1))))
 
-  ;; Exported fused full-domain IEEE-754 SIMD sigmoid(-z) + compensated sum log(sigmoid(z)) (<= 3 ULP, fail-closed).
+  ;; Exported fused full-domain elementwise IEEE-754 SIMD sigmoid(-z) + compensated sum log(sigmoid(z)) (<= 3 ULP, bit-reproducible, fail-closed).
   (def vec-logit-neg-and-logsum! ((sig !f64-vec) (z &f64-vec) (n i64)) -> (values f64-vec f64)
     (if (and (fx>= n 0) (fx<= n (f64-vec-len sig)) (fx<= n (f64-vec-len z)))
       (let* (((m !f64-vec) (exp-m-p1! (exp-r-p1! (f64-vec-make n 0.0) z 0 n) 0 n))
              ((e !f64-vec) (exp-scale-p2! m z 0 n))
-             ((sgn !f64-vec) (prep-sgn-loop! sig z 0 n))
-             ((s1 !f64-vec) (sig-from-e-p3! sgn e 0 n))
+             ((s1 !f64-vec) (sig-from-ez-p3! sig e z 0 n))
              ((lp !f64-vec) (log-inplace-p4! e z 0 n))
              (lsum0 (sum-neumaier lp 0 n 0.0 0.0))
              (lsum (cond
@@ -604,13 +618,25 @@
     (if (fx>= i cnt) dst
       (copy-slice-loop! (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) cnt)))
 
+  ;; Straight-line 8-lane slice copy dst[doff..doff+7] = src[soff..soff+7] (1 check each, 0 loop overhead for n=8 NUTS draws!).
+  (def- copy-slice8! ((dst !f64-vec) (src &f64-vec) (doff0 i64) (soff0 i64)) -> !f64-vec
+    (let* ((doff (fxand doff0 33554431)) (soff (fxand soff0 33554431))
+           (v7 (f64-vec-ref src (fx+ soff 7))) (v0 (f64-vec-ref src soff))
+           (v1 (f64-vec-ref src (fx+ soff 1))) (v2 (f64-vec-ref src (fx+ soff 2)))
+           (v3 (f64-vec-ref src (fx+ soff 3))) (v4 (f64-vec-ref src (fx+ soff 4)))
+           (v5 (f64-vec-ref src (fx+ soff 5))) (v6 (f64-vec-ref src (fx+ soff 6)))
+           ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst (fx+ doff 7) v7) doff v0) (fx+ doff 1) v1) (fx+ doff 2) v2)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set d1 (fx+ doff 3) v3) (fx+ doff 4) v4) (fx+ doff 5) v5) (fx+ doff 6) v6)))
+
   ;; Exported fail-closed slice copy dst[doff..doff+cnt) = src[soff..soff+cnt), ignoring invalid bounds without panicking.
   (def copy-slice! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (cnt i64)) -> !f64-vec
     (let ((dl (f64-vec-len dst)) (sl (f64-vec-len src)))
       (if (and (fx>= cnt 0) (fx>= doff 0) (fx>= soff 0)
                (fx<= doff dl) (fx<= soff sl)
                (fx<= cnt (fx- dl doff)) (fx<= cnt (fx- sl soff)))
-        (copy-slice-loop! dst src doff soff 0 cnt)
+        (if (and (fx= cnt 8) (fx< doff 33554424) (fx< soff 33554424))
+          (copy-slice8! dst src doff soff)
+          (copy-slice-loop! dst src doff soff 0 cnt))
         dst)))
 
   ;; Seeds a SplitMix64 state from seed mod 2^64, bit-exact with splitmix64.c.
