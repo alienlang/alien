@@ -2770,3 +2770,134 @@
         (at res 10) (at res 11) (at res 12) (at res 13) (at res 14) (at res 15) (at res 16) (at res 17) (at res 18) (at res 19) (at res 20))
       (at res 1))
     res))
+
+;; Emit SysV x86-64 zero-GC export-c trampoline (supports `c-ptr` via 32B stack BigInt, unboxed `f32`/`f64`, strict `i64`).
+(def xa-be-x64-emit-nogc-tramp (c-sym alien-fn params ret-ty rf64-p tc-r15-p on-err out-p)
+  (let* ((ac (xa-be-x64-count-param-tys params 0 0)) (ngpr (car ac)) (nfpr (cdr ac))
+         (ncptr (xa-lrt-count-cptr params 0)) (frame-sz (fx+ 144 (fx* ncptr 32)))
+         (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
+         (l-fail (cat ".Ltramp_fail_" c-sym)) (l-gsk (cat ".Ltramp_gsk_" c-sym)) (l-ep (cat ".Ltramp_ep_" c-sym))
+         (a0 (->> (list (list 0 c-sym)) (xa-be-x64-tramp-emit-const "18 3;18 5;18 12;18 13;18 14;18 15;12 4 152")
+               (xa-be-x64-tramp-save-gprs 0 ngpr) (xa-be-x64-tramp-save-fprs 0 nfpr) (cons '(9 "rt_lib_enter"))
+               (cons '(28 0 0)) (cons (list 5 "e" l-fail))))
+         (a1b (if tc-r15-p (->> a0 (xa-be-x64-tramp-emit-const "1 15 0;70 12 70016;70 13 70024;4 3 7;4 14 7"))
+                (->> a0 (xa-be-x64-tramp-emit-const "3 4 112 2;3 4 120 0;2 11 0 70032;3 4 128 11;22 2 0")
+                  (cons (list 5 "e" l-gsk)) (cons '(3 0 70032 2)) (cons (list 0 l-gsk))
+                  (xa-be-x64-tramp-emit-const "2 12 0 70016;2 13 0 70024;4 3 7;4 14 7;4 15 7"))))
+         (a4 (->> a1b (xa-be-x64-tramp-emit-const "1 10 4;20 0;1 5 4;20 0") (cons (list 12 4 frame-sz))
+               (cons '(3 5 -144 10)) (xa-be-x64-tramp-sysv-entry-onto-opt c-sym tc-offs -24 tc-r15-p out-p nil)
+               (cons '(2 10 5 -144)) (xa-fsc-x64-marshal-core params nil 0 0 0 0 0 10 5 -176 -32 c-sym nil) (cons (list 9 alien-fn))))
+         (a8 (cond
+               ((and rf64-p (equal ret-ty "f64")) (->> a4 (cons '(2 10 5 -144)) (cons '(96 10 0 0))))
+               ((and rf64-p (equal ret-ty "f32")) (->> a4 (cons '(117 0 0)) (cons '(2 10 5 -144)) (cons '(115 10 0 0))))
+               (t (xa-be-x64-tramp-unmarshal-ret ret-ty -144 c-sym a4))))
+         (a11 (xa-be-x64-tramp-sysv-exit-onto-opt c-sym tc-offs -24 -144 (xa-list-len params) tc-r15-p out-p a8))
+         (a12 (if (or tc-r15-p out-p) a11 (xa-be-x64-tramp-emit-gs-restore (cat ".Ltramp_prok_" c-sym) (cat ".Ltramp_dnok_" c-sym) a11)))
+         (a13 (cond ((equal ret-ty "void") a12) ((equal ret-ty "f64") (cons '(95 0 10 0) a12))
+                    ((equal ret-ty "f32") (cons '(114 0 10 0) a12)) (t (cons '(2 0 10 0) a12))))
+         (a14 (->> a13 (cons '(1 4 10)) (cons (list 0 l-ep))
+                (xa-rev-prepend '((11 4 152) (19 15) (19 14) (19 13) (19 12) (19 5) (19 3) (21)))))
+         (a17 (xa-be-x64-tramp-sysv-catch-onto-opt c-sym tc-offs -24 -144 tc-r15-p out-p nil a14))
+         (a18 (cond (tc-r15-p a17) (out-p (cons '(9 "__xa_x64_tramp_gs_rest") a17))
+                    (t (xa-be-x64-tramp-emit-gs-restore (cat ".Ltramp_prer_" c-sym) (cat ".Ltramp_dner_" c-sym) a17)))))
+    (->> a18 (xa-be-x64-tramp-err-ret-onto ret-ty on-err) (cons '(1 4 10)) (cons (list 7 l-ep))
+      (cons (list 0 l-fail)) (xa-be-x64-tramp-err-ret-onto ret-ty on-err) (cons (list 7 l-ep)) reverse)))
+
+;; Push length-prefixed canonical token `tag + len(s) + ":" + s + ";"` onto reversed chunk list `acc`.
+(def- xa-fsc-cp-enc-tok (tag s acc) (cons ";" (cons s (cons ":" (cons (str (len s)) (cons tag acc))))))
+
+;; Encode optional metadata (attrs/facts/dst-tail) unambiguously into reversed string chunk list `acc`.
+(def- xa-fsc-cp-enc-meta (x acc)
+  (if (null x) (cons "0;" acc) (xa-fsc-cp-enc-tok "M" (format-sexp x) acc)))
+
+;; Tail-recursively encode operand worklist `wl` under local-def renaming map `ren` into reversed chunk list `acc`.
+(def- xa-fsc-cp-enc-ops-wl (wl ren acc)
+  (if (null wl) acc
+    (let ((it (car wl)) (rest (cdr wl)))
+      (cond
+        ((eq it 'end) (xa-fsc-cp-enc-ops-wl rest ren (cons "]" acc)))
+        ((not (pairp it)) (xa-fsc-cp-enc-ops-wl rest ren (xa-fsc-cp-enc-tok "Q" (format-sexp it) acc)))
+        (t (let ((tg (xa-air-v-op-tag it)))
+             (cond
+               ((eq tg 'var)
+                (let ((v (xa-air-v-op-arg1 it)))
+                  (if (has ren v)
+                    (xa-fsc-cp-enc-ops-wl rest ren (cons ";" (cons (str (get ren v)) (cons "L" acc))))
+                    (xa-fsc-cp-enc-ops-wl rest ren (xa-fsc-cp-enc-tok "V" v acc)))))
+               ((and (eq tg 'imm-i) (pairp (cdr it)) (null (cdr (cdr it))) (numberp (nth 1 it)) (not (f64p (nth 1 it))))
+                (xa-fsc-cp-enc-ops-wl rest ren (cons ";" (cons (str (nth 1 it)) (cons "I" acc)))))
+               ((and (eq tg 'imm-nil) (null (cdr it))) (xa-fsc-cp-enc-ops-wl rest ren (cons "N;" acc)))
+               ((and (or (eq tg 'imm-type) (eq tg 'imm-sym)) (pairp (cdr it)) (null (cdr (cdr it))) (stringp (nth 1 it)))
+                (xa-fsc-cp-enc-ops-wl rest ren (xa-fsc-cp-enc-tok (if (eq tg 'imm-type) "T" "Y") (nth 1 it) acc)))
+               ((eq tg 'blk-ref)
+                (xa-fsc-cp-enc-ops-wl (xa-append-fast (nth 2 it) (cons 'end rest)) ren
+                  (cons "[" (xa-fsc-cp-enc-tok "B" (str (xa-air-v-op-arg1 it)) acc))))
+               ((eq tg 'sw-arm)
+                (xa-fsc-cp-enc-ops-wl (cons (nth 2 it) (cons 'end rest)) ren
+                  (cons "[" (xa-fsc-cp-enc-tok "W" (format-sexp (nth 1 it)) acc))))
+               (t (xa-fsc-cp-enc-ops-wl rest ren (xa-fsc-cp-enc-tok "O" (format-sexp it) acc))))))))))
+
+;; Bind block params or inst dsts `ds` to sequential local ordinals `nid..`; returns `(list ren' nid' acc')` or nil on dup.
+(def- xa-fsc-cp-bind-canon (ds ren (nid i64) acc)
+  (if (null ds) (list ren nid (cons "]" acc))
+    (let* ((d (car ds)) (nm (xa-air-v-dst-name d)))
+      (if (has ren nm) nil
+        (xa-fsc-cp-bind-canon (cdr ds) (put ren nm nid) (fx+ nid 1) (xa-fsc-cp-enc-meta (cdr d) acc))))))
+
+;; Encode instructions `iv[i..n)` into canonical reversed chunk list `acc` under `(ren, nid)`; returns `(cons ren' acc')` or nil.
+(def- xa-fsc-cp-enc-insts ((iv vec) (i i64) (n i64) ren (nid i64) acc)
+  (if (fx>= i n) (cons ren acc)
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
+           (a0 (cons "[" (xa-fsc-cp-enc-meta (xa-air-inst-attrs ins)
+                           (xa-fsc-cp-enc-meta (xa-air-inst-facts ins) (xa-fsc-cp-enc-tok "P" op acc)))))
+           (a1 (cons "[" (cons "]" (xa-fsc-cp-enc-ops-wl (xa-air-inst-args ins) ren a0))))
+           (br (xa-fsc-cp-bind-canon (xa-air-inst-dsts ins) ren nid a1)))
+      (if (null br) nil (xa-fsc-cp-enc-insts iv (fx+ i 1) n (nth 0 br) (nth 1 br) (nth 2 br))))))
+
+;; Compute the O(|block|) canonical alpha-normalized signature string of edge block `nm`, or nil if ineligible.
+(def- xa-fsc-cp-blk-sig (nm (blks vec) blkidx)
+  (let ((blk (xa-fsc-blk-at blks blkidx nm)))
+    (if (or (null blk)
+            (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+            (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
+      nil
+      (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+             (ta (if (null tm) nil (xa-air-term-args tm))))
+        (if (or (null tm) (not (xa-set-has top " jump ret tailcall tailcall.u "))
+                (and (equal top "jump")
+                     (not (and (fx= (xa-list-len ta) 1) (eq (xa-air-v-op-tag (car ta)) 'blk-ref)
+                               (not (equal (str (xa-air-v-op-arg1 (car ta))) nm))))))
+          nil
+          (let ((pr (xa-fsc-cp-bind-canon (xa-air-blk-params blk) (map) 0 (cons "[" (xa-fsc-cp-enc-meta (xa-air-blk-attrs blk) nil)))))
+            (if (null pr) nil
+              (let* ((iv (xa-air-blk-insts blk))
+                     (ir (xa-fsc-cp-enc-insts iv 0 (vec-len iv) (nth 0 pr) (nth 1 pr) (cons "[" (nth 2 pr)))))
+                (if (null ir) nil
+                  (let* ((a1 (xa-fsc-cp-enc-meta (xa-air-term-attrs tm) (xa-fsc-cp-enc-tok "Z" top (cons "]" (cdr ir)))))
+                         (a2 (xa-fsc-cp-enc-ops-wl ta (car ir) (cons "[" a1))))
+                    (string-join (reverse (cons "]" a2)) "")))))))))))
+
+;; Lazily compute and intern block `nm`'s canonical signature ID in `aeq = (list bnm->id sig->id next-id)` (`-1` if ineligible).
+(def- xa-fsc-cp-blk-sig-id (nm (blks vec) blkidx aeq)
+  (let ((bm (nth 0 aeq)) (sm (nth 1 aeq)) (nxt (nth 2 aeq)))
+    (if (has bm nm)
+      (cons (get bm nm) aeq)
+      (let ((sig (xa-fsc-cp-blk-sig nm blks blkidx)))
+        (cond
+          ((null sig) (cons -1 (list (put bm nm -1) sm nxt)))
+          ((has sm sig) (let ((sid (get sm sig))) (cons sid (list (put bm nm sid) sm nxt))))
+          (t (cons nxt (list (put bm nm nxt) (put sm sig nxt) (fx+ nxt 1)))))))))
+
+;; O(N)-total canonical block-signature interning alpha-equivalence check for `blk-ref`s `ref1` and `ref2`.
+(def xa-fsc-cp-blks-alpha-eq-cached (ref1 ref2 (blks vec) blkidx aeq)
+  (cond
+    ((equal ref1 ref2) (cons t aeq))
+    ((not (and (eq (xa-air-v-op-tag ref1) 'blk-ref) (eq (xa-air-v-op-tag ref2) 'blk-ref)
+               (equal (nth 2 ref1) (nth 2 ref2))))
+     (cons nil aeq))
+    (t (let* ((aeq0 (if (pairp aeq) aeq (list (map) (map) 0)))
+              (r1 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref1)) blks blkidx aeq0)))
+         (if (fx< (car r1) 0)
+           (cons nil (cdr r1))
+           (let ((r2 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref2)) blks blkidx (cdr r1))))
+             (cons (fx= (car r1) (car r2)) (cdr r2))))))))

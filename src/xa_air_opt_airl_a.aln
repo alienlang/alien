@@ -799,7 +799,7 @@
         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
           (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) ext1 tmp-id
           (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))))
-;; Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64` / same-type `f64` copies.
+;; Constant-folds `l.bitcast` across `f64 <-> i64` constants and cancels bit-exact `f64 <-> i64`, `f32 <-> i32`, and same-type copies.
 (def- xa-air-opt-l-sr-bitcast ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                                tmp-id acc chg acc-keep nchg-keep d0 dsts dty args facts isrc attrs ins fit61-m alloc-m fstore1)
   (let* ((ok2 (and (pairp args) (pairp (cdr args)) (null (cddr args)) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -825,17 +825,16 @@
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 (put ci64-m d0 rv) cb1-m not-b1-m def-m
            (put subst d0 (xa-air-iop rv)) (list nfit alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
       ((and ok2 (not (null s-var))
-            (or (and (equal dty "f64") (equal s-ty "f64"))
-                (and (not (null sd))
-                     (or (and (equal dty "f64") (eq (car sd) 'i64-from-f64)) (and (equal dty "i64") (eq (car sd) 'f64-from-i64)))
-                     (eq (xa-air-v-op-tag (nth 1 sd)) 'var) (equal (str (xa-air-v-op-type (nth 1 sd) valtbl)) dty))))
-       (let ((cr (xa-air-opt-l-copy-to-op d0 (if (equal s-ty dty) src-op (nth 1 sd)) dty valtbl tag0-m ci64-m def-m fit61-m subst)))
+            (or (and (equal s-ty dty) (xa-set-has dty " f64 f32 i64 i32 "))
+                (and (not (null sd)) (eq (car sd) 'bc-from) (equal (nth 1 sd) dty)
+                     (eq (xa-air-v-op-tag (nth 2 sd)) 'var) (equal (str (xa-air-v-op-type (nth 2 sd) valtbl)) dty))))
+       (let ((cr (xa-air-opt-l-copy-to-op d0 (if (equal s-ty dty) src-op (nth 2 sd)) dty valtbl tag0-m ci64-m def-m fit61-m subst)))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr)
            (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id (xa-air-opt-l-sr-acc insts i ins acc chg t) t)))
       (t
-       (let ((ndef (cond ((and ok2 (equal dty "f64") (equal s-ty "i64")) (put def-m d0 (list 'f64-from-i64 src-op)))
-                         ((and ok2 (equal dty "i64") (equal s-ty "f64")) (put def-m d0 (list 'i64-from-f64 src-op)))
-                         (t def-m))))
+       (let* ((pair-ok (and ok2 (or (and (equal dty "f64") (equal s-ty "i64")) (and (equal dty "i64") (equal s-ty "f64"))
+                                    (and (equal dty "f32") (equal s-ty "i32")) (and (equal dty "i32") (equal s-ty "f32")))))
+              (ndef (if pair-ok (put def-m d0 (list 'bc-from s-ty src-op)) def-m)))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id acc-keep nchg-keep))))))
 ;; Folds or lowers unsigned division and remainder by supported positive constants.
 (def- xa-air-opt-l-sr-unsigned-divrem ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m
@@ -2929,7 +2928,8 @@
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm)
                   (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                   (xa-air-term-src tm) (xa-air-term-attrs tm))))
-           (nat (if (fx= b h) (cons "r2hb-done" (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk))))
+           (nat0 (if (fx= b h) (cons "r2hb-done" (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk)))
+           (nat (xa-air-r2u-ren-battrs nat0 bset-n sfx nil)))
       (xa-air-r2hb-clone (cdr dks) h blocks vren bset-n sfx fset
         (cons (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm nat) acc)))))
 ;; Retarget all outside predecessors in `out-m` from `hnm -> dp-nm` and mark original loop blocks cold + `"r2hb-done"`.

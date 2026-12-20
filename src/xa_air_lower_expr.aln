@@ -2560,7 +2560,7 @@
     (t nil)))
 
 ;; Strip any stale or structured `"crf-notrap"` attribute from `attrs`.
-(def- xa-air-l-strip-crf-notrap (attrs acc)
+(def xa-air-l-strip-crf-notrap (attrs acc)
   (cond ((null attrs) (reverse acc))
         ((xa-air-l-crf-notrap-attr-p (car attrs)) (xa-air-l-strip-crf-notrap (cdr attrs) acc))
         (t (xa-air-l-strip-crf-notrap (cdr attrs) (cons (car attrs) acc)))))
