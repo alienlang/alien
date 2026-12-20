@@ -499,6 +499,21 @@
                   (let ((p8 (sweep-w3a-8t "go-w3a-8t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot))) paces runs tot)))
                     (cons (cat (w3-summary (cdr p8) runs tot) " (p=" (str (car p8)) ")") (w3-row-json-ex (cdr p8) runs tot (car p8))))
                   (cons "skipped" "\"skipped\"")))
+         ;; Common matched offered load (p=480 ns/producer) and unpaced (p=0) transparency tiers across all 3 arms.
+         (a8m (run-trials-i64 "alien-w3a-8t-m480" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=9" (cat work "/alien_w3_w7") "--" "w3a_8t" (str tot) "480")) runs "elapsed_ns" 0 nil))
+         (c8m-j (if has-cpp
+                  (w3-row-json-ex (run-trials-i64 "cpp-w3a-8t-m480" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_8t" (str tot) "480")) runs "elapsed_ns" 0 nil) runs tot 480)
+                  "\"skipped\""))
+         (g8m-j (if has-go
+                  (w3-row-json-ex (run-trials-i64 "go-w3a-8t-m480" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot) "480")) runs "elapsed_ns" 0 nil) runs tot 480)
+                  "\"skipped\""))
+         (a8u (run-trials-i64 "alien-w3a-8t-p0" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=9" (cat work "/alien_w3_w7") "--" "w3a_8t" (str tot) "0")) runs "elapsed_ns" 0 nil))
+         (c8u-j (if has-cpp
+                  (w3-row-json (run-trials-i64 "cpp-w3a-8t-p0" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_8t" (str tot) "0")) runs "elapsed_ns" 0 nil) runs tot)
+                  "\"skipped\""))
+         (g8u-j (if has-go
+                  (w3-row-json (run-trials-i64 "go-w3a-8t-p0" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot) "0")) runs "elapsed_ns" 0 nil) runs tot)
+                  "\"skipped\""))
          (asat-ns (f64/ (f64 (car (run-median-i64 "alien-w3b-sat" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
          (csat-j (if has-cpp
                    (f2 (f64/ (f64 (car (run-median-i64 "cpp-w3b-sat" (pin-cmd ts c1 (list (cat work "/cpp_bench") "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
@@ -508,12 +523,17 @@
                    "\"skipped\"")))
     (print (cat "  W3a-1T  : Alien=" (w3-summary a1t runs tot) "  C++=" (car c1t-j) "  Go=" (car g1t-j)))
     (print (cat "  W3a-8T  : Alien=" (w3-summary (cdr a8p) runs tot) " (p=" (str (car a8p)) ")  C++=" (car c8t-j) "  Go=" (car g8t-j)))
+    (print (cat "  W3a-8Tm : Alien=" (w3-summary a8m runs tot) " (common p=480)"))
     (print (cat "  W3b-sat : Alien=" (f2 asat-ns) " ns/sp  C++=" csat-j "  Go=" gsat-j))
     (cat "\"w3\":{\"total_spans\":" (str tot)
          ",\"w3a_1t\":{\"alien\":" (w3-row-json a1t runs tot)
          ",\"cpp\":" (cdr c1t-j) ",\"go\":" (cdr g1t-j) "}"
          ",\"w3a_8t\":{\"alien\":" (w3-row-json-ex (cdr a8p) runs tot (car a8p))
          ",\"cpp\":" (cdr c8t-j) ",\"go\":" (cdr g8t-j) "}"
+         ",\"w3a_8t_matched\":{\"pace_ns\":480,\"alien\":" (w3-row-json-ex a8m runs tot 480)
+         ",\"cpp\":" c8m-j ",\"go\":" g8m-j "}"
+         ",\"w3a_8t_unpaced\":{\"alien\":" (w3-row-json a8u runs tot)
+         ",\"cpp\":" c8u-j ",\"go\":" g8u-j "}"
          ",\"w3b_sat\":{\"alien_ns_span\":" (f2 asat-ns) ",\"cpp_ns_span\":" csat-j ",\"go_ns_span\":" gsat-j "}}")))
 
 ;; Run W4 (Multi-Fixture W3C traceparent + tracestate + baggage Round-Trip, 1M iterations).
@@ -693,14 +713,22 @@
            (ok (and (fx= (res-i64 m "ok_ctx" -1) n) (fx= (res-i64 m "scope_oom_drops" -1) 0))))
       (count-w7a-valid (cdr xs) (if ok (fx+ acc 1) acc)))))
 
-;; Count valid W7b trials (recorded_spans == actors) across all runs.
-(def- count-w7b-valid ((xs (list (pair i64 (map str str)))) (acc i64)) -> i64
+;; Count valid W7b trials (all actors recorded, resumed, zero drops, clean shutdown, and detached RSS when Alien).
+(def- count-w7b-valid ((xs (list (pair i64 (map str str)))) (is-alien bool) (acc i64)) -> i64
   (if (null xs)
     acc
     (let* ((m (cdr (car xs)))
            (n (res-i64 m "actors" 10000))
-           (ok (fx= (res-i64 m "recorded_spans" -1) n)))
-      (count-w7b-valid (cdr xs) (if ok (fx+ acc 1) acc)))))
+           (rec-ok (fx= (res-i64 m "recorded_spans" -1) n))
+           (al-ok (or (not is-alien)
+                      (and (fx= (res-i64 m "ok_resumed" -1) n)
+                           (fx= (res-i64 m "ring_dropped" -1) 0)
+                           (fx= (res-i64 m "scope_oom_drops" -1) 0)
+                           (fx= (res-i64 m "shutdown_ok" -1) 1)
+                           (fx> (res-i64 m "rss_parked_kib" 0) 0)
+                           (fx< (res-i64 m "rss_parked_kib" 999999) (fx* n 10)))))
+           (ok (and rec-ok al-ok)))
+      (count-w7b-valid (cdr xs) is-alien (if ok (fx+ acc 1) acc)))))
 
 ;; Format one W7a result into JSON, requiring all trials to pass.
 (def- w7a-row-json ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
@@ -725,8 +753,8 @@
          ",\"wake_ns_per_actor\":" ns-j ",\"scope_oom_drops\":" (str oom)
          ",\"overflow_spans\":" (str ovf) "}")))
 
-;; Format one W7b result into JSON, requiring ALL trials to record all actors.
-(def- w7b-row-json ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
+;; Format one W7b result into JSON, requiring ALL trials to record all actors (and detach cleanly on Alien).
+(def- w7b-row-json ((trials (list (pair i64 (map str str)))) (runs i64) (is-alien bool)) -> str
   (let* ((med (nth (/ runs 2) trials))
          (m (cdr med))
          (med-res-ns (car med))
@@ -736,26 +764,31 @@
          (delta-kib (res-i64 m "rss_delta_kib" 0))
          (oom (res-i64 m "scope_oom_drops" 0))
          (ovf (res-i64 m "overflow_spans" 0))
-         (vt (count-w7b-valid trials 0))
+         (vt (count-w7b-valid trials is-alien 0))
          (valid (fx= vt runs))
          (rss-mib (f64/ (f64 rss-kib) 1024.0))
          (kib-per (f64/ (f64 delta-kib) (f64 n)))
-         (ns-j (if valid (f2 (f64/ (f64 med-res-ns) (f64 n))) "null")))
+         (ns-j (if valid (f2 (f64/ (f64 med-res-ns) (f64 n))) "null"))
+         (extra (if is-alien
+                  (cat ",\"tc_cache\":64,\"ok_resumed\":" (str (res-i64 m "ok_resumed" 0))
+                       ",\"ring_dropped\":" (str (res-i64 m "ring_dropped" 0))
+                       ",\"shutdown_ok\":" (str (res-i64 m "shutdown_ok" 0)))
+                  "")))
     (cat "{\"valid\":" (if valid "true" "false")
          ",\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
          ",\"actors\":" (str n) ",\"recorded_spans\":" (str rec) ",\"rss_parked_mib\":" (f2 rss-mib)
          ",\"rss_delta_kib\":" (str delta-kib) ",\"kib_per_span\":" (f2 kib-per)
          ",\"resume_ns_per_span\":" ns-j ",\"scope_oom_drops\":" (str oom)
-         ",\"overflow_spans\":" (str ovf) "}")))
+         ",\"overflow_spans\":" (str ovf) extra "}")))
 
 ;; Format concise console summary for one W7b trial list.
-(def- w7b-summary ((trials (list (pair i64 (map str str)))) (runs i64)) -> str
+(def- w7b-summary ((trials (list (pair i64 (map str str)))) (runs i64) (is-alien bool)) -> str
   (let* ((med (nth (/ runs 2) trials))
          (m (cdr med))
          (n (res-i64 m "actors" 10000))
          (rec (res-i64 m "recorded_spans" 0))
          (oom (res-i64 m "scope_oom_drops" 0))
-         (vt (count-w7b-valid trials 0))
+         (vt (count-w7b-valid trials is-alien 0))
          (mib (f2 (f64/ (f64 (res-i64 m "rss_parked_kib" 0)) 1024.0))))
     (if (fx= vt runs)
       (cat mib " MiB / " (f2 (f64/ (f64 (car med)) (f64 n))) " ns")
@@ -783,19 +816,19 @@
          (a7b (run-trials-i64 "alien-w7b" (pin-cmd ts c-srv (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=64" (cat work "/alien_w3_w7") "--" "w7b" "10000")) runs "resume_elapsed_ns" 0 nil))
          (c7b-p (if has-cpp
                   (let ((ts7 (run-trials-i64 "cpp-w7b" (pin-cmd ts c-srv (list (cat work "/cpp_bench") "w7b" "10000")) runs "resume_elapsed_ns" 0 nil)))
-                    (cons (w7b-summary ts7 runs) (w7b-row-json ts7 runs)))
+                    (cons (w7b-summary ts7 runs nil) (w7b-row-json ts7 runs nil)))
                   (cons "skipped" "\"skipped\"")))
          (g7b-p (if has-go
                   (let ((ts7 (run-trials-i64 "go-w7b" (pin-cmd ts c-srv (list "env" "GOMAXPROCS=4" (cat work "/go_bench") "w7b" "10000")) runs "resume_elapsed_ns" 0 nil)))
-                    (cons (w7b-summary ts7 runs) (w7b-row-json ts7 runs)))
+                    (cons (w7b-summary ts7 runs nil) (w7b-row-json ts7 runs nil)))
                   (cons "skipped" "\"skipped\""))))
     (print (cat "  W7a (100k) : Alien=" (f2 (f64/ (f64 (res-i64 (cdr a7a-m) "rss_parked_kib" 0)) 1024.0)) " MiB / "
                 (f2 (f64/ (f64 (car a7a-m)) 100000.0)) " ns/wake (oom=" (str (res-i64 (cdr a7a-m) "scope_oom_drops" 0))
                 ") | C++=" (car c7a-p) " | Go=" (car g7a-p)))
-    (print (cat "  W7b (10k)  : Alien=" (w7b-summary a7b runs) " | C++=" (car c7b-p) " | Go=" (car g7b-p)))
+    (print (cat "  W7b (10k)  : Alien=" (w7b-summary a7b runs t) " | C++=" (car c7b-p) " | Go=" (car g7b-p)))
     (cat "\"w7\":{\"w7a\":{\"alien\":" (w7a-row-json a7a runs)
          ",\"cpp\":" (cdr c7a-p) ",\"go\":" (cdr g7a-p) "}"
-         ",\"w7b\":{\"alien\":" (w7b-row-json a7b runs)
+         ",\"w7b\":{\"alien\":" (w7b-row-json a7b runs t)
          ",\"cpp\":" (cdr c7b-p) ",\"go\":" (cdr g7b-p) "}}")))
 
 ;; ---------------------------------------------------------------------------
