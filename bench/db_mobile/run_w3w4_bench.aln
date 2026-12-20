@@ -7,16 +7,84 @@
 
 (import sh :as sh)
 (import str :as s)
+(import sjson :as j)
 
-;; Extract a JSON string value for key `"key":"val"` from a compact single-line JSON object.
-(def- json-str-field ((line str) (key str)) -> str
-  (let* ((pat (cat "\"" key "\":\""))
-         (idx (string-find line pat 0)))
-    (if (fx< idx 0)
-      ""
-      (let* ((s0 (fx+ idx (len pat)))
-             (e0 (string-find line "\"" s0)))
-        (if (fx< e0 0) "" (sub line s0 e0))))))
+;; Insert x into ascending sorted list of f64.
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x))
+        ((not (f64> x (car xs))) (cons x xs))
+        (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+;; Sort a list of f64 values ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Return element i of an f64 list (100% tail-recursive).
+(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+  (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
+
+;; Return the median of a non-empty list of f64 values.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sorted (sort-f64 xs nil)) (mid (fx/ (len sorted) 2)))
+    (nth-f64 sorted mid)))
+
+;; Collect numeric field k from trial maps into a list of f64.
+(def- col-f64 ((ms (list any)) (k str) (acc (list f64))) -> (list f64)
+  (if (null ms) (reverse acc) (col-f64 (cdr ms) k (cons (j/jget-f64 (car ms) k 0.0) acc))))
+
+;; Decode one single-line W3 JSON trial map or fail loudly.
+(def- decode-w3-trial ((raw str) (label str)) -> any
+  (let ((dec (j/decode raw)))
+    (if (or (null dec) (not (car dec)))
+      (error (cat "invalid W3 JSON from " label ": " raw))
+      (cdr dec))))
+
+;; Replace numeric metric keys in base map m0 with per-field medians across ms.
+(def- median-keys-loop ((ms (list any)) (ks (list str)) (int-keys (list str)) (acc any)) -> any
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (acc1 (if (has (car ms) k)
+                   (let ((mv (median-f64 (col-f64 ms k nil))))
+                     (put acc k (if (not (null (member k int-keys))) (int mv) mv)))
+                   acc)))
+      (median-keys-loop ms (cdr ks) int-keys acc1))))
+
+;; Summarize N W3 trial maps into one median JSON map preserving string/metadata fields.
+(def- summarize-w3-trials ((ms (list any))) -> any
+  (let ((fks (list "seed_ms" "point_get_p50_us" "point_get_p99_us" "point_get_ops_s"
+                   "range50_p50_us" "range50_p99_us" "range50_ops_s"
+                   "single_commit_p50_ms" "single_commit_p99_ms" "single_commit_ops_s"
+                   "batch1000_commit_ms" "batch1000_rows_s"
+                   "reopen_ms" "reopen_full_verify_ms" "reopen_first_commit_ms" "vmhwm_kb"))
+        (iks (list "vmhwm_kb")))
+    (median-keys-loop ms fks iks (car ms))))
+
+;; Run N interleaved paired W3 trials (alternating alien/sqlite order on each trial) and verify exact parity.
+(def- run-w3-trials ((exe str) (tmp str) (i i64) (n i64) (al-acc (list any)) (sq-acc (list any)))
+    -> (list (list any)) (!exec !fs !io)
+  (if (fx>= i n)
+    (list (reverse al-acc) (reverse sq-acc))
+    (let* ((ad (sh/path-join tmp (cat "w3_alien_" (str i))))
+           (sd (sh/path-join tmp (cat "w3_sqlite_" (str i))))
+           (_m1 (sh/mkdir-p ad))
+           (_m2 (sh/mkdir-p sd))
+           (even? (fx= (fxmod i 2) 0))
+           (j1 (must-exec-argv (list exe (if even? "alien" "sqlite") (if even? ad sd))))
+           (j2 (must-exec-argv (list exe (if even? "sqlite" "alien") (if even? sd ad))))
+           (al-m (decode-w3-trial (if even? j1 j2) "alien"))
+           (sq-m (decode-w3-trial (if even? j2 j1) "sqlite"))
+           (ph-al (j/jget-str al-m "point_hash" ""))
+           (ph-sq (j/jget-str sq-m "point_hash" ""))
+           (rh-al (j/jget-str al-m "range_hash" ""))
+           (rh-sq (j/jget-str sq-m "range_hash" ""))
+           (rd-al (j/jget-str al-m "reopen_digest" ""))
+           (rd-sq (j/jget-str sq-m "reopen_digest" "")))
+      (if (or (equal ph-al "") (not (equal ph-al ph-sq)) (equal rh-al "") (not (equal rh-al rh-sq))
+              (equal rd-al "") (not (equal rd-al rd-sq)))
+        (error (cat "W3 PARITY MISMATCH trial " (str i) ": alien point=" ph-al " range=" rh-al
+                    " reopen=" rd-al " vs sqlite point=" ph-sq " range=" rh-sq " reopen=" rd-sq))
+        (run-w3-trials exe tmp (fx+ i 1) n (cons al-m al-acc) (cons sq-m sq-acc))))))
 
 ;; Execute one argv command directly (no shell interpolation), returning trimmed stdout or failing loudly.
 (def- must-exec-argv ((argv (list str))) -> str (!exec !io)
@@ -33,16 +101,12 @@
          (chk (sh/exec-cmd (list cc probe-c "-lsqlite3" "-o" probe-bin) "")))
     (fx= (at chk 0) 0)))
 
-;; Build and run W3 durable OLTP benchmark for both AlienDB Mobile and SQLite3 WAL FULL, verifying parity.
+;; Build and run W3 durable OLTP benchmark for both AlienDB Mobile and SQLite3 WAL FULL (7 interleaved trials).
 (def- run-w3-durable ((root str) (alien-bin str) (tmp str) (cc str)) -> str (!exec !fs !io)
   (let* ((lib-dir (sh/path-join root "lib"))
          (obj (sh/path-join tmp "profile_core_native_o2.o"))
          (hc-obj (sh/path-join tmp "host_codec_native.o"))
          (exe (sh/path-join tmp "bench_w3_durable"))
-         (al-dir (sh/path-join tmp "w3_alien"))
-         (sq-dir (sh/path-join tmp "w3_sqlite"))
-         (_mk1 (sh/mkdir-p al-dir))
-         (_mk2 (sh/mkdir-p sq-dir))
          (_o (must-exec-argv (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi"
                                    "-O2" "--lib" "--lib-dir" lib-dir
                                    "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
@@ -58,21 +122,19 @@
                                    (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                    (sh/path-join root "bench/db_mobile/bench_w3_durable.c")
                                    obj hc-obj "-lsqlite3" "-pthread" "-lm" "-o" exe)))
-         (al-json (must-exec-argv (list exe "alien" al-dir)))
-         (sq-json (must-exec-argv (list exe "sqlite" sq-dir)))
-         (ph-al (json-str-field al-json "point_hash"))
-         (ph-sq (json-str-field sq-json "point_hash"))
-         (rh-al (json-str-field al-json "range_hash"))
-         (rh-sq (json-str-field sq-json "range_hash"))
-         (rd-al (json-str-field al-json "reopen_digest"))
-         (rd-sq (json-str-field sq-json "reopen_digest")))
-    (if (or (equal ph-al "") (not (equal ph-al ph-sq)) (equal rh-al "") (not (equal rh-al rh-sq))
-            (equal rd-al "") (not (equal rd-al rd-sq)))
-      (error (cat "W3 PARITY MISMATCH: alien point=" ph-al " range=" rh-al " reopen=" rd-al
-                  " vs sqlite point=" ph-sq " range=" rh-sq " reopen=" rd-sq))
-      (progn
-        (print (cat "[PASS] W3 durable parity: point_hash=" ph-al " range_hash=" rh-al " reopen_digest=" rd-al))
-        (cat "{\"parity_ok\":true,\"alien\":" al-json ",\"sqlite\":" sq-json "}")))))
+         (trials 7)
+         (pair (run-w3-trials exe tmp 0 trials nil nil))
+         (al-med (summarize-w3-trials (car pair)))
+         (sq-med (summarize-w3-trials (car (cdr pair))))
+         (ph-al (j/jget-str al-med "point_hash" ""))
+         (rh-al (j/jget-str al-med "range_hash" ""))
+         (rd-al (j/jget-str al-med "reopen_digest" ""))
+         (w3-obj (put (put (put (put (put (map) "parity_ok" t) "trials_per_engine" trials) "interleaved" t)
+                           "alien" al-med)
+                      "sqlite" sq-med)))
+    (print (cat "[PASS] W3 durable parity (" (str trials) " interleaved trials): point_hash=" ph-al
+                " range_hash=" rh-al " reopen_digest=" rd-al))
+    (j/encode w3-obj)))
 
 ;; Build and run W4 10,000-row plaintext ADMC sync reconciliation benchmark.
 (def- run-w4-sync ((root str) (alien-bin str) (tmp str)) -> str (!exec !io)

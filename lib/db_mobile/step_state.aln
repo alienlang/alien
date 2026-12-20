@@ -4,7 +4,7 @@
 (module db_mobile.step_state
   (export
     PHASE-UNINIT PHASE-OPEN-SELECTED PHASE-OPEN-INSPECTING PHASE-OPEN-LOADING
-    PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING DEFAULT-MAX-SKEW-MS
+    PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING PHASE-READY-DEFERRED phase-readable-p DEFAULT-MAX-SKEW-MS
     StagedWriteInfo make-stagedwriteinfo stagedwriteinfo-tids stagedwriteinfo-ops
     stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep stagedwriteinfo-sync-delta-bytes
     R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped
@@ -63,6 +63,10 @@
   (def PHASE-POISONED () -> i64 5)
   ;; Writable OP-OPEN-END returned new manifest/log; awaiting OP-MANIFEST-PUBLISHED(open-end-gen) (section 6.8).
   (def PHASE-OPEN-FINISHING () -> i64 6)
+  ;; Clean writable open-end deferred until first mutation: reads allowed, mutations require OP-MANIFEST-PUBLISHED.
+  (def PHASE-READY-DEFERRED () -> i64 7)
+  ;; True iff phase permits read-only data queries (PHASE-READY or PHASE-READY-DEFERRED).
+  (def phase-readable-p ((ph i64)) -> bool (or (fx= ph (PHASE-READY)) (fx= ph (PHASE-READY-DEFERRED))))
 
   ;; Default clock skew cap (24 hours in milliseconds, section 9.4).
   (def DEFAULT-MAX-SKEW-MS () -> i64 86400000)

@@ -177,7 +177,10 @@
   (def- handle-search-maintain ((st SearchState) (act i64) (xs (vec pr/Mv))) -> SearchStepOut
     (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
       (cond
-        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+        ((or (if (fx= act 13)
+               (not (ss/phase-readable-p (core/corestate-phase c)))
+               (not (fx= (core/corestate-phase c) (core/PHASE-READY))))
+             (null eng))
          (fail-out st (sc/STATUS-NOT-OPEN) "adms: search maintenance requires ready handle"))
         ((and (not (fx= act 13)) (ss/core-state-quarantined-p c))
          (fail-out st (sc/STATUS-CORRUPT) "adms: handle quarantined after corruption"))
@@ -287,7 +290,7 @@
   ;; OP-SEARCH body: [tid, query-str, k, all-prefix, unranked-matches-only].
   (def- handle-search ((st SearchState) (body pr/Mv)) -> SearchStepOut
     (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
-      (if (or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+      (if (or (not (ss/phase-readable-p (core/corestate-phase c))) (null eng))
         (fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
         (let ((xs (sc/mv-as-list body)))
           (if (or (null xs) (not (fx= (vec-len xs) 5)))
@@ -512,8 +515,10 @@
                                                            (put acc tid idx1))))))))))))))))))))
 
   ;; Execute OP-OPEN-END under SearchState, pairing persisted ADMF+ADMD segments with pre-replay OP-OPEN-DEFS.
+  ;; Skips search re-recovery when materializing from PHASE-READY-DEFERRED (indexes already recovered on open).
   (def- handle-search-open-end ((st SearchState) (c core/CoreState) (msg pr/Msg)) -> SearchStepOut
-    (let* ((m0 (core/corestate-sel-manifest c))
+    (let* ((ph0 (core/corestate-phase c))
+           (m0 (core/corestate-sel-manifest c))
            (smap (core/corestate-loaded-segs c))
            (r2 (core/corestate-r2 c))
            (hm (ss/r2extstate-loaded-mapped r2))
@@ -523,7 +528,8 @@
            (co (core/core-step-msg c msg))
            (c1 (core/stepout-state co))
            (ph1 (core/corestate-phase c1)))
-      (if (or (null m0) (and (not (fx= ph1 (core/PHASE-READY))) (not (fx= ph1 (core/PHASE-OPEN-FINISHING)))))
+      (if (or (fx= ph0 (ss/PHASE-READY-DEFERRED)) (null m0)
+              (and (not (ss/phase-readable-p ph1)) (not (fx= ph1 (core/PHASE-OPEN-FINISHING)))))
         (wrap-core-out st co)
         (let ((structs (sg/manifest-structs m0)) (eng1 (core/corestate-eng c1)))
           (if (or (null structs) (null eng1))

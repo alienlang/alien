@@ -388,6 +388,532 @@ static void self_close_dur_cb(void *vctx, uint64_t from_lsn, uint64_t to_lsn) {
     c->close_rc = adm_db_close(c->db);
 }
 
+/* Locate the single edition directory path "<root>/<db_name>/ed-*" for on-disk audit assertions. */
+static bool defopen_find_ed_dir(const char *root, const char *db_name, char *out, size_t out_cap) {
+    char ndir[768];
+    if (snprintf(ndir, sizeof(ndir), "%s/%s", root, db_name) >= (int)sizeof(ndir)) return false;
+    DIR *d = opendir(ndir);
+    if (d == NULL) return false;
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "ed-", 3u) == 0) {
+            if (snprintf(out, out_cap, "%s/%s", ndir, de->d_name) < (int)out_cap) {
+                found = true;
+            }
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Read maximum valid manifest generation across manifest.0 and manifest.1 directly from disk. */
+static uint64_t read_disk_max_manifest_gen(const char *ed_dir) {
+    uint64_t best = 0u;
+    const char *names[2] = { "manifest.0", "manifest.1" };
+    for (int i = 0; i < 2; i++) {
+        char p[1536];
+        if (snprintf(p, sizeof(p), "%s/%s", ed_dir, names[i]) >= (int)sizeof(p)) continue;
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) continue;
+        uint8_t buf[65536];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        close(fd);
+        AdmSlotHeader hdr;
+        if (n == 65536 && adm_admn_slot_header(buf, 65536u, &hdr) == ADM_OK && hdr.generation > best) {
+            best = hdr.generation;
+        }
+    }
+    return best;
+}
+
+/* Count log-*.adml files in ed_dir and report total size of the single log if count == 1. */
+static int count_disk_logs(const char *ed_dir, off_t *out_single_size) {
+    if (out_single_size != NULL) *out_single_size = -1;
+    DIR *d = opendir(ed_dir);
+    if (d == NULL) return -1;
+    int cnt = 0;
+    off_t last_sz = -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "log-", 4u) == 0 && strstr(de->d_name, ".adml") != NULL) {
+            char p[1536];
+            if (snprintf(p, sizeof(p), "%s/%s", ed_dir, de->d_name) >= (int)sizeof(p)) continue;
+            struct stat st;
+            if (stat(p, &st) == 0) {
+                last_sz = st.st_size;
+                cnt++;
+            }
+        }
+    }
+    closedir(d);
+    if (cnt == 1 && out_single_size != NULL) *out_single_size = last_sz;
+    return cnt;
+}
+
+static void defopen_tamper_hook(AdmDbHandle *h, const char *seg_name, void *ctx) {
+    (void)h;
+    const char *ed_dir = (const char *)ctx;
+    char p[1536];
+    if (snprintf(p, sizeof(p), "%s/%s", ed_dir, seg_name) >= (int)sizeof(p)) return;
+    int fd = open(p, O_RDWR);
+    if (fd >= 0) {
+        uint8_t b = 0u;
+        if (pread(fd, &b, 1u, 100) == 1) {
+            b ^= 0xFFu;
+            (void)pwrite(fd, &b, 1u, 100);
+        }
+        close(fd);
+    }
+}
+
+static void run_deferred_reopen_and_cutover_tests(AdmShell *dsh, const char *root) {
+    CHECK(adm_shell_set_mmap_enabled(dsh, true) == ADM_OK, "defopen: enable mmap on direct shell");
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 65536u);
+    buf_init(&msg, 65536u);
+
+    uint8_t salt[8] = { 31, 32, 33, 34, 35, 36, 37, 38 };
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1); mv_str(&body, "items"); mv_int(&body, 1); mv_str(&body, "id");
+      mv_int(&body, 0); mv_int(&body, 0);
+      mv_list(&body, 2u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "body"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1); mv_int(&body, ADM_DUR_MODE_FULL); mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, UINT64_C(16) * 1024u * 1024u); mv_int(&body, 0); mv_int(&body, 1);
+    mv_bytes(&body, salt, sizeof(salt)); mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
+    CHECK(adm_db_create(dsh, "def_cutover_db", ADM_DUR_MODE_FULL, UINT64_C(16) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    CHECK(adm_db_open(dsh, "def_cutover_db", 1, &db, &w, &d) == ADM_OK && w == 1, "defopen: initial open");
+    CHECK(adm_db_set_seg_format(db, 2) == ADM_OK, "defopen: set ADMS v2");
+
+    /* Seed 1,600 rows (~160 KiB -> >= 3 ADMS v2 64 KiB blocks so lazy corruption targets block >= 1). */
+    char vbuf[96];
+    for (int batch = 0; batch < 16; batch++) {
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 100u);
+        for (int j = 0; j < 100; j++) {
+            int64_t pk = (int64_t)(batch * 100 + j + 1);
+            snprintf(vbuf, sizeof(vbuf), "defopen-payload-row-%06lld-0123456789abcdef0123456789abcdef",
+                     (long long)pk);
+            mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+            mv_list(&body, 2u); mv_int(&body, pk);
+              mv_list(&body, 2u); mv_int(&body, pk); mv_str(&body, vbuf);
+        }
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "defopen: seed batch write");
+    }
+
+    /* 1. Atomic checkpoint active-log cutover: covered WAL deleted, single fresh 36-byte log active. */
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: checkpoint with atomic log cutover");
+    CHECK(adm_db_close(db) == ADM_OK, "defopen: close after checkpoint");
+    db = NULL;
+
+    char ed_dir[1100];
+    CHECK(defopen_find_ed_dir(root, "def_cutover_db", ed_dir, sizeof(ed_dir)), "defopen: locate ed_dir");
+    off_t single_log_sz = -1;
+    CHECK(count_disk_logs(ed_dir, &single_log_sz) == 1 && single_log_sz == 36,
+          "defopen: checkpoint atomically cut over to single 36-byte header-only active log");
+    uint64_t gen_post_ckpt = read_disk_max_manifest_gen(ed_dir);
+    CHECK(gen_post_ckpt >= 2u, "defopen: post-checkpoint disk manifest gen >= 2");
+
+    /* 2. Deferred clean writable reopen: reads succeed AND close emits 0 manifest writes & 0 new logs. */
+    AdmOpenOptsV2 opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    opts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    opts.require_writable = 1;
+    opts.mmap_override = 1;
+    opts.open_verify = ADM_OPEN_VERIFY_LAZY_BLOCK;
+    opts.seg_format_override = 2;
+
+    CHECK(adm_db_open_with_opts2(dsh, "def_cutover_db", &opts, &db, &w, &d) == ADM_OK && w == 1 && d == 0,
+          "defopen: deferred writable lazy_block reopen");
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt && count_disk_logs(ed_dir, &single_log_sz) == 1,
+          "defopen: deferred reopen emitted 0 manifest writes and 0 log rotations");
+
+    uint8_t rbuf[512];
+    size_t got = 0u;
+    CHECK(adm_db_get_pk(db, 1, 1500, rbuf, sizeof(rbuf), &got) == ADM_OK && got > 0u,
+          "defopen: direct R1 get_pk succeeds in PHASE-READY-DEFERRED");
+    CHECK(adm_db_range_pk(db, 1, 10, 20, 20, resp, 262144u, &rlen) == ADM_OK && rlen > 0u,
+          "defopen: direct R1 range_pk succeeds in PHASE-READY-DEFERRED");
+    body.len = 0u; mv_list(&body, 0u); finish_admq(&msg, 7u, &body);
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: OP-STATS succeeds in PHASE-READY-DEFERRED");
+    {
+        /* H2: OP-STATS MUST normalize PHASE-READY-DEFERRED -> phase=4 (PHASE-READY) and read_only=false! */
+        uint32_t sst = 999u, outer_c = 0u, s1_c = 0u;
+        int64_t s_ph = -1, s_prof = -1, s_dm = -1, s_dc = -1;
+        bool s_ro = true;
+        MvCur scur;
+        CHECK(admr_header_ok(resp, rlen, &sst, &scur) && sst == 0u &&
+                  mv_rd_list(&scur, &outer_c) && outer_c == 2u &&
+                  mv_rd_list(&scur, &s1_c) && s1_c == 8u &&
+                  mv_rd_int(&scur, &s_ph) && mv_rd_int(&scur, &s_prof) &&
+                  mv_rd_int(&scur, &s_dm) && mv_rd_int(&scur, &s_dc) &&
+                  mv_rd_bool(&scur, &s_ro) && s_ph == 4 && !s_ro,
+              "defopen: H2 OP-STATS normalizes PHASE-READY-DEFERRED to phase=4 and read_only=false");
+    }
+    body.len = 0u; mv_list(&body, 0u); finish_admq(&msg, 8u, &body);
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: OP-POLL succeeds in PHASE-READY-DEFERRED");
+    {
+        /* H2: OP-POLL MUST normalize PHASE-READY-DEFERRED -> read_only=false! */
+        uint32_t pst = 999u, p_c = 0u, dirty_c = 0u;
+        bool p_pois = true, p_ro = true, p_fence = true;
+        MvCur pcur;
+        CHECK(admr_header_ok(resp, rlen, &pst, &pcur) && pst == 0u &&
+                  mv_rd_list(&pcur, &p_c) && p_c == 4u &&
+                  mv_rd_list(&pcur, &dirty_c) && dirty_c == 0u &&
+                  mv_rd_bool(&pcur, &p_pois) && mv_rd_bool(&pcur, &p_ro) && mv_rd_bool(&pcur, &p_fence) &&
+                  !p_pois && !p_ro && !p_fence,
+              "defopen: H2 OP-POLL normalizes PHASE-READY-DEFERRED to read_only=false");
+    }
+    {
+        /* L4: adm_db_manifest_generation is a pure read-only getter (0 disk writes, 0 fsyncs!). */
+        uint64_t fl0 = adm_shell_store(dsh)->faults.flush_file_count;
+        uint64_t dfl0 = adm_shell_store(dsh)->faults.flush_dir_count;
+        uint64_t got_gen = 0u;
+        CHECK(adm_db_manifest_generation(db, &got_gen) == ADM_OK && got_gen == gen_post_ckpt &&
+                  adm_shell_store(dsh)->faults.flush_file_count == fl0 &&
+                  adm_shell_store(dsh)->faults.flush_dir_count == dfl0 &&
+                  read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt,
+              "defopen: L4 adm_db_manifest_generation does NOT force materialization or disk syncs");
+    }
+    {
+        /* Framing/CRC + allowlist regression on healthy deferred handle: garbage, bad CRC, unknown op 999,
+         * and lifecycle op 1 MUST NOT materialize or bump manifest generation! */
+        uint64_t fl0 = adm_shell_store(dsh)->faults.flush_file_count;
+        uint64_t dfl0 = adm_shell_store(dsh)->faults.flush_dir_count;
+        uint8_t garb[24];
+        memset(garb, 'X', sizeof(garb));
+        uint32_t est = 999u;
+        MvCur ecur;
+        CHECK(adm_db_exec_raw(db, garb, sizeof(garb), resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 2u,
+              "defopen: garbage frame returns ProtoBadLength (2) without materializing");
+        /* Unknown op 999 with valid ADMQ framing/CRC -> ProtoBadCode (6), 0 disk syncs! */
+        body.len = 0u; mv_list(&body, 0u); finish_admq(&msg, 999u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 6u,
+              "defopen: unknown op 999 returns ProtoBadCode (6) without materializing");
+        /* Corrupted CRC on OP-SUBSCRIBE (32) -> ProtoBadCrc (5), 0 disk syncs! */
+        body.len = 0u; mv_list(&body, 0u); finish_admq(&msg, 32u, &body);
+        msg.data[msg.len - 1u] ^= 0xFFu;
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 5u,
+              "defopen: bad CRC on op 32 returns ProtoBadCrc (5) without materializing");
+        /* Lifecycle OP-CREATE (1) and OP-OPEN-END (6) blocked fail-closed by adm_exec_raw_disallowed! */
+        body.len = 0u; mv_list(&body, 0u); finish_admq(&msg, 1u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "defopen: raw OP-CREATE (1) blocked with ADM_ERR_BAD_ARG without materializing");
+        {
+            const uint8_t oe_salt[8] = {9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u};
+            body.len = 0u; mv_list(&body, 2u); mv_int(&body, 99); mv_bytes(&body, oe_salt, 8u);
+            finish_admq(&msg, 6u, &body);
+            CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+                  "defopen: raw OP-OPEN-END (6) blocked with ADM_ERR_BAD_ARG (zero phase desync)");
+        }
+        /* OP-SUBSCRIPTION-RESULT (34) missing sub -> ADMR 302, 0 disk syncs! */
+        body.len = 0u; mv_list(&body, 1u); mv_int(&body, 999); finish_admq(&msg, 34u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 302u,
+              "defopen: OP-SUBSCRIPTION-RESULT missing sub returns ADMR 302 without materializing");
+        /* OP-MAINTAIN unknown act 999 -> ADMR 901, 0 disk syncs! */
+        body.len = 0u; mv_list(&body, 1u); mv_int(&body, 999); finish_admq(&msg, 70u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 901u,
+              "defopen: OP-MAINTAIN unknown act 999 returns ADMR 901 without materializing");
+        /* OP-CHECKPOINT-READ-CHUNK (71) and OP-CHECKPOINT-ATTACH-EXT (72) without active ckpt -> ADMR 106, 0 syncs! */
+        body.len = 0u; mv_list(&body, 3u); mv_str(&body, "seg-1-0.adms"); mv_int(&body, 0); mv_int(&body, 1024);
+        finish_admq(&msg, 71u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 106u,
+              "defopen: OP-CHECKPOINT-READ-CHUNK (71) idle returns ADMR 106 without materializing");
+        {
+            const uint8_t dummy_seg[4] = {1u, 2u, 3u, 4u};
+            body.len = 0u; mv_list(&body, 2u); mv_str(&body, "seg-1-0.adms"); mv_bytes(&body, dummy_seg, 4u);
+            finish_admq(&msg, 72u, &body);
+            CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                      admr_header_ok(resp, rlen, &est, &ecur) && est == 106u,
+                  "defopen: OP-CHECKPOINT-ATTACH-EXT (72) idle returns ADMR 106 without materializing");
+        }
+        /* OP-MAINTAIN close act 6 & 7 -> ADMR 0, 0 disk syncs! */
+        body.len = 0u; mv_list(&body, 1u); mv_int(&body, 6); finish_admq(&msg, 70u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 0u,
+              "defopen: OP-MAINTAIN close act 6 returns ADMR 0 without materializing");
+        body.len = 0u; mv_list(&body, 1u); mv_int(&body, 7); finish_admq(&msg, 70u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &est, &ecur) && est == 0u,
+              "defopen: OP-MAINTAIN close act 7 returns ADMR 0 without materializing");
+        CHECK(adm_shell_store(dsh)->faults.flush_file_count == fl0 &&
+                  adm_shell_store(dsh)->faults.flush_dir_count == dfl0 &&
+                  read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt,
+              "defopen: invalid/unknown/lifecycle/close raw ops performed 0 disk syncs & 0 manifest bump");
+    }
+    CHECK(adm_db_close(db) == ADM_OK, "defopen: close deferred handle with 0 mutations");
+    db = NULL;
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt && count_disk_logs(ed_dir, &single_log_sz) == 1 &&
+              single_log_sz == 36,
+          "defopen: read+close on deferred handle left disk manifest gen and 36B log untouched");
+
+    /* 3. Deferred reopen -> raw OP-OPEN-END blocked, bad-CRC write returns ADMR 5 with 0 syncs,
+     *    stale free-space drop (4 KiB) returns ADMR 110 with 0 manifest bump ->
+     *    subsequent get_pk + restored-space write materialize open-end cleanly! */
+    CHECK(adm_db_open_with_opts2(dsh, "def_cutover_db", &opts, &db, &w, &d) == ADM_OK && w == 1,
+          "defopen: reopen for materialization test");
+    {
+        uint64_t fl0 = adm_shell_store(dsh)->faults.flush_file_count;
+        uint64_t dfl0 = adm_shell_store(dsh)->faults.flush_dir_count;
+        const uint8_t oe_salt[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        body.len = 0u; mv_list(&body, 2u); mv_int(&body, 77); mv_bytes(&body, oe_salt, 8u);
+        finish_admq(&msg, 6u, &body);
+        CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "defopen: raw OP-OPEN-END before write blocked with ADM_ERR_BAD_ARG");
+        /* Bad-CRC adm_db_write_raw MUST return ADMR 5 (ProtoBadCrc) with 0 disk syncs & gen unchanged! */
+        body.len = 0u; mv_list(&body, 2u); mv_list(&body, 0u); mv_int(&body, INT64_C(64) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        msg.data[msg.len - 1u] ^= 0xFFu;
+        uint32_t bc_st = 999u;
+        MvCur bc_cur;
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &bc_st, &bc_cur) && bc_st == 5u,
+              "defopen: bad-CRC adm_db_write_raw returns ADMR 5 (ProtoBadCrc) without materializing");
+        CHECK(adm_shell_store(dsh)->faults.flush_file_count == fl0 &&
+                  adm_shell_store(dsh)->faults.flush_dir_count == dfl0 &&
+                  read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt,
+              "defopen: raw OP-OPEN-END + bad-CRC write kept manifest gen unchanged with 0 syncs");
+    }
+    CHECK(adm_db_get_pk(db, 1, 42, rbuf, sizeof(rbuf), &got) == ADM_OK, "defopen: read before first write");
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 9999);
+        mv_list(&body, 2u); mv_int(&body, 9999); mv_str(&body, "after-deferred-materialize");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    {
+        uint64_t fl0 = adm_shell_store(dsh)->faults.flush_file_count;
+        uint64_t dfl0 = adm_shell_store(dsh)->faults.flush_dir_count;
+        adm_shell_store(dsh)->faults.override_free_space = 4096;
+        uint32_t sf_st = 999u;
+        MvCur sf_cur;
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &sf_st, &sf_cur) && sf_st == 110u,
+              "defopen: live free-space drop to 4 KiB returns ADMR 110 (EngAdmitStorageFull)");
+        CHECK(adm_shell_store(dsh)->faults.flush_file_count == fl0 &&
+                  adm_shell_store(dsh)->faults.flush_dir_count == dfl0 &&
+                  read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt,
+              "defopen: storage-full deferred rejection performed 0 disk syncs & 0 manifest bump");
+        adm_shell_store(dsh)->faults.override_free_space = -1;
+    }
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: first durable write materializes deferred open-end cleanly after space restored");
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt + 1u,
+          "defopen: first write materialized manifest gen + 1 on disk");
+
+    /* 4. Failed checkpoint cutover (post-flush tamper readback rejection) abandons cleanly without losing WAL row 9999. */
+    adm_test_set_ckpt_post_flush_hook(defopen_tamper_hook, ed_dir);
+    int32_t bad_ckpt = adm_db_maintain_checkpoint(db, resp, 262144u, &rlen);
+    adm_test_set_ckpt_post_flush_hook(NULL, NULL);
+    CHECK(bad_ckpt == ADM_ERR_CORRUPT, "defopen: tampered checkpoint cutover fails closed with ADM_ERR_CORRUPT");
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen_post_ckpt + 1u,
+          "defopen: failed checkpoint cutover published ZERO manifest bump");
+    CHECK(adm_db_close(db) == ADM_OK, "defopen: close after failed checkpoint");
+    db = NULL;
+
+    /* Reopen with FULL verify to prove both pre-checkpoint rows and WAL row 9999 survived cleanly! */
+    AdmOpenOptsV2 full_opts = opts;
+    full_opts.open_verify = ADM_OPEN_VERIFY_FULL;
+    CHECK(adm_db_open_with_opts2(dsh, "def_cutover_db", &full_opts, &db, &w, &d) == ADM_OK && w == 1,
+          "defopen: full-verify reopen after write+failed-ckpt succeeds");
+    CHECK(adm_db_get_pk(db, 1, 1500, rbuf, sizeof(rbuf), &got) == ADM_OK &&
+              adm_db_get_pk(db, 1, 9999, rbuf, sizeof(rbuf), &got) == ADM_OK,
+          "defopen: full-verify reopen recovered both checkpointed row 1500 and WAL row 9999");
+    /* Cleanly checkpoint row 9999 so a fresh lazy-block segment exists for corruption test #5. */
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "defopen: clean checkpoint after recovery");
+    CHECK(adm_db_close(db) == ADM_OK, "defopen: close before lazy corruption test");
+    db = NULL;
+
+    /* 5. Flip 1 byte in unverified block >= 1 of seg-*-0.adms: deferred lazy_block reopen must fail closed on read. */
+    char seg_path[1536] = { 0 };
+    DIR *sd = opendir(ed_dir);
+    if (sd != NULL) {
+        struct dirent *de;
+        while ((de = readdir(sd)) != NULL) {
+            if (strncmp(de->d_name, "seg-", 4u) == 0 && strstr(de->d_name, "-0.adms") != NULL) {
+                (void)snprintf(seg_path, sizeof(seg_path), "%s/%s", ed_dir, de->d_name);
+            }
+        }
+        closedir(sd);
+    }
+    CHECK(seg_path[0] != '\0', "defopen: located row segment for lazy corruption test");
+    int sfd = open(seg_path, O_RDWR);
+    struct stat sst;
+    CHECK(sfd >= 0 && fstat(sfd, &sst) == 0 && sst.st_size > 80000, "defopen: row segment > 80 KiB");
+    if (sfd >= 0 && sst.st_size > 80000) {
+        uint8_t b = 0u;
+        off_t flip_off = (off_t)(sst.st_size - 4096); /* inside last payload block, well before ADMB footer */
+        if (flip_off < 70000) flip_off = 70000;
+        CHECK(pread(sfd, &b, 1u, flip_off) == 1, "defopen: read target byte");
+        b ^= 0xFFu;
+        CHECK(pwrite(sfd, &b, 1u, flip_off) == 1, "defopen: flip 1 byte in unverified lazy block");
+        close(sfd);
+    }
+    CHECK(adm_db_open_with_opts2(dsh, "def_cutover_db", &opts, &db, &w, &d) == ADM_OK && w == 1,
+          "defopen: deferred lazy_block open defers block >= 1 check until read");
+    int32_t cor_rc = adm_db_get_pk(db, 1, 9999, rbuf, sizeof(rbuf), &got);
+    if (cor_rc == ADM_OK) {
+        /* Scan range across all rows to guarantee touching the flipped block! */
+        cor_rc = adm_db_range_pk(db, 1, 1, 9999, 2000, resp, 262144u, &rlen);
+    }
+    CHECK(cor_rc == ADM_ERR_CORRUPT, "defopen: lazy read of corrupted block fails closed with ADM_ERR_CORRUPT");
+    uint64_t gen_pre_qwrite = read_disk_max_manifest_gen(ed_dir);
+    uint64_t qfl0 = adm_shell_store(dsh)->faults.flush_file_count;
+    uint64_t qdfl0 = adm_shell_store(dsh)->faults.flush_dir_count;
+    MvCur qcur;
+    uint32_t qst = 0u;
+    /* On quarantined deferred handle, garbage frame MUST return ProtoBadMagic (2), NOT fake 914! */
+    {
+        uint8_t garb[24];
+        memset(garb, 'X', sizeof(garb));
+        uint32_t gst = 999u;
+        MvCur gcur;
+        CHECK(adm_db_exec_raw(db, garb, sizeof(garb), resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &gst, &gcur) && gst == 2u,
+              "defopen: garbage frame on quarantined deferred handle returns ProtoBadLength (2), never fake 914");
+    }
+    /* Undersized resp_cap (< 21 B) on genuine 914 reply MUST stash reply for adm_db_read_response! */
+    {
+        uint8_t tiny[4];
+        size_t need_len = 0u;
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_len) ==
+                  ADM_ERR_CAPACITY_EXCEEDED && need_len == 21u,
+              "defopen: undersized resp_cap on quarantined deferred write returns CAPACITY_EXCEEDED (need=21)");
+        CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == 21u &&
+                  admr_header_ok(resp, rlen, &qst, &qcur) && qst == 914u,
+              "defopen: adm_db_read_response retrieves stashed 21B ADMR STATUS-CORRUPT (914) cleanly");
+    }
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &qst, &qcur) && qst == 914u,
+          "defopen: subsequent write on lazy-corrupted deferred handle returns ADMR STATUS-CORRUPT (914)");
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen_pre_qwrite &&
+              adm_shell_store(dsh)->faults.flush_file_count == qfl0 &&
+              adm_shell_store(dsh)->faults.flush_dir_count == qdfl0,
+          "defopen: M1 rejected write on quarantined deferred handle performs 0 disk syncs & 0 manifest bump");
+    CHECK(adm_db_close(db) == ADM_OK, "defopen: close corrupted handle cleanly");
+    CHECK(adm_db_destroy(dsh, "def_cutover_db") == ADM_OK, "defopen: destroy test db");
+
+    /* 6. C2 regression: SyncReplica writable deferred reopen + synced write + checkpoint + reopen! */
+    {
+        uint8_t ssalt[8] = { 41, 42, 43, 44, 45, 46, 47, 48 };
+        body.len = 0u;
+        mv_list(&body, 9u);
+        mv_list(&body, 1u);
+          mv_list(&body, 7u);
+          mv_int(&body, 1); mv_str(&body, "sitems"); mv_int(&body, 1); mv_str(&body, "id");
+          mv_int(&body, 1); mv_int(&body, 1); /* SyncCell synced table */
+          mv_list(&body, 2u);
+            mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+            mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+            mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "body"); mv_int(&body, 3);
+            mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_int(&body, 1); mv_int(&body, ADM_DUR_MODE_FULL); mv_int(&body, ADM_DUR_CLASS_POWER);
+        mv_int(&body, UINT64_C(16) * 1024u * 1024u); mv_int(&body, 0); mv_int(&body, 1);
+        mv_bytes(&body, ssalt, sizeof(ssalt)); mv_int(&body, 1);
+        finish_admq(&msg, 1u, &body);
+        CHECK(adm_db_create(dsh, "def_sync_db", ADM_DUR_MODE_FULL, UINT64_C(16) * 1024u * 1024u,
+                            msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "defopen-c2: create synced db");
+
+        AdmDbHandle *sdb = NULL;
+        CHECK(adm_db_open(dsh, "def_sync_db", 1, &sdb, &w, &d) == ADM_OK && w == 1, "defopen-c2: initial open");
+        CHECK(adm_db_set_seg_format(sdb, 2) == ADM_OK, "defopen-c2: set ADMS v2");
+        /* Bind sync group 42, insert row 1, checkpoint (atomic cutover to 36B header-only log + ADRG), close! */
+        body.len = 0u;
+        mv_list(&body, 2u); mv_int(&body, 42); mv_int(&body, INT64_C(64) * 1024 * 1024);
+        finish_admq(&msg, 48u, &body);
+        uint32_t cgst = 999u;
+        MvCur cgcur;
+        CHECK(adm_db_sync_step_durable(sdb, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &cgst, &cgcur) && cgst == 0u,
+              "defopen-c2: OP-SYNC-CREATE-GROUP succeeds");
+        body.len = 0u;
+        mv_list(&body, 3u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 1);
+            mv_list(&body, 2u); mv_int(&body, 1); mv_str(&body, "synced-row-1");
+        mv_int(&body, INT64_C(64) * 1024 * 1024);
+        mv_int(&body, 1000);
+        finish_admq(&msg, 16u, &body);
+        uint32_t sw1st = 999u;
+        CHECK(adm_db_write_raw(sdb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &sw1st, &cgcur) && sw1st == 0u,
+              "defopen-c2: write synced row 1");
+        CHECK(adm_db_maintain_checkpoint(sdb, resp, 262144u, &rlen) == ADM_OK, "defopen-c2: checkpoint ADRG+cutover");
+        CHECK(adm_db_close(sdb) == ADM_OK, "defopen-c2: close after checkpoint");
+        sdb = NULL;
+
+        char sed_dir[1100];
+        CHECK(defopen_find_ed_dir(root, "def_sync_db", sed_dir, sizeof(sed_dir)), "defopen-c2: locate ed_dir");
+        uint64_t sgen0 = read_disk_max_manifest_gen(sed_dir);
+        CHECK(adm_db_open_with_opts2(dsh, "def_sync_db", &opts, &sdb, &w, &d) == ADM_OK && w == 1 && d == 0,
+              "defopen-c2: deferred writable reopen of synced DB");
+        CHECK(read_disk_max_manifest_gen(sed_dir) == sgen0,
+              "defopen-c2: deferred synced reopen emitted 0 manifest writes");
+        /* Write synced row 2 (exercises SyncReplica local upsert after deferred materialization!). */
+        body.len = 0u;
+        mv_list(&body, 3u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 2);
+            mv_list(&body, 2u); mv_int(&body, 2); mv_str(&body, "synced-row-2-after-deferred");
+        mv_int(&body, INT64_C(64) * 1024 * 1024);
+        mv_int(&body, 2000);
+        finish_admq(&msg, 16u, &body);
+        uint32_t sw2st = 999u;
+        CHECK(adm_db_write_raw(sdb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &sw2st, &cgcur) && sw2st == 0u,
+              "defopen-c2: SyncReplica write succeeds on deferred writable reopen (not locked read-only!)");
+        CHECK(read_disk_max_manifest_gen(sed_dir) == sgen0 + 1u,
+              "defopen-c2: synced write materialized deferred open-end gen + 1");
+        CHECK(adm_db_get_pk(sdb, 1, 2, rbuf, sizeof(rbuf), &got) == ADM_OK && got > 0u,
+              "defopen-c2: read back synced row 2");
+        CHECK(adm_db_close(sdb) == ADM_OK, "defopen-c2: close synced db");
+        CHECK(adm_db_destroy(dsh, "def_sync_db") == ADM_OK, "defopen-c2: destroy synced db");
+    }
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
 static void run_direct_shell_test(const AdmConfig *cfg) {
     AdmShell *dsh = NULL;
     CHECK(adm_shell_create_direct(cfg, &dsh) == ADM_OK && dsh != NULL, "adm_shell_create_direct");
@@ -561,6 +1087,7 @@ static void run_direct_shell_test(const AdmConfig *cfg) {
 
     CHECK(adm_db_close(ddb) == ADM_OK, "direct shell close db");
     CHECK(adm_db_destroy(dsh, "direct_r1_db") == ADM_OK, "direct shell destroy db");
+    run_deferred_reopen_and_cutover_tests(dsh, cfg->root_dir);
     CHECK(adm_shell_destroy(dsh) == ADM_OK, "direct shell destroy");
     buf_free(&body);
     buf_free(&msg);
@@ -1222,7 +1749,318 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
 /* --------------------------------------------------------------------------
  * Profile 2 (search) end-to-end: OP-SEARCH + OP-SEARCH-MATCHES + persist/reopen
  * -------------------------------------------------------------------------- */
-static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
+/* Write an ADMS v1 segment file (<80B header> + payload + 4B CRC32C) into ed_dir for C1 persisted search fixture. */
+static bool write_adms_v1_fixture_seg(const char *ed_dir, const char *seg_name, uint8_t kind,
+                                      const uint8_t schema_fp[32], uint32_t schema_ver,
+                                      uint32_t owner_id, uint32_t def_ver, uint64_t cut_lsn,
+                                      uint64_t ckpt_id, const uint8_t *payload, size_t plen,
+                                      uint64_t *out_len, uint32_t *out_crc) {
+    size_t tot = 80u + plen + 4u;
+    uint8_t *buf = (uint8_t *)calloc(1u, tot);
+    if (buf == NULL) return false;
+    memcpy(buf, "ADMS", 4u);
+    adm_put_le32(buf + 4u, 1u);
+    buf[8] = kind;
+    memcpy(buf + 12u, schema_fp, 32u);
+    adm_put_le32(buf + 44u, schema_ver);
+    adm_put_le32(buf + 48u, owner_id);
+    adm_put_le32(buf + 52u, def_ver);
+    adm_put_le64(buf + 56u, cut_lsn);
+    adm_put_le64(buf + 64u, (uint64_t)plen);
+    adm_put_le64(buf + 72u, ckpt_id);
+    if (plen > 0u) memcpy(buf + 80u, payload, plen);
+    uint32_t crc = adm_crc32c(buf, 80u + plen);
+    adm_put_le32(buf + 80u + plen, crc);
+    char path[1536];
+    bool ok = false;
+    if (snprintf(path, sizeof(path), "%s/%s", ed_dir, seg_name) < (int)sizeof(path)) {
+        int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            ok = (write(fd, buf, tot) == (ssize_t)tot);
+            close(fd);
+        }
+    }
+    free(buf);
+    if (ok) {
+        *out_len = (uint64_t)tot;
+        *out_crc = crc;
+    }
+    return ok;
+}
+
+/* Append 2 SegEntry records (ADMF + ADMD) into the highest-generation ADMN v1 slot in ed_dir and re-CRC. */
+static bool patch_manifest_append_search_segs(const char *ed_dir, const char *admf_name, uint64_t admf_len,
+                                              uint32_t admf_crc, const char *admd_name, uint64_t admd_len,
+                                              uint32_t admd_crc, uint64_t *out_cut_lsn, uint32_t *out_sver,
+                                              uint8_t out_fp[32], bool dry_read_only) {
+    const char *names[2] = { "manifest.0", "manifest.1" };
+    int best_i = -1;
+    uint64_t best_g = 0u;
+    uint8_t *slot = (uint8_t *)malloc(65536u);
+    uint8_t *tmp = (uint8_t *)malloc(65536u);
+    if (slot == NULL || tmp == NULL) { free(slot); free(tmp); return false; }
+    for (int i = 0; i < 2; i++) {
+        char p[1536];
+        if (snprintf(p, sizeof(p), "%s/%s", ed_dir, names[i]) >= (int)sizeof(p)) continue;
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, tmp, 65536u);
+        close(fd);
+        AdmSlotHeader hdr;
+        if (n == 65536 && adm_admn_slot_header(tmp, 65536u, &hdr) == ADM_OK && hdr.generation > best_g) {
+            best_g = hdr.generation;
+            best_i = i;
+            memcpy(slot, tmp, 65536u);
+        }
+    }
+    free(tmp);
+    if (best_i < 0) { free(slot); return false; }
+    if (out_fp != NULL) memcpy(out_fp, slot + 28u, 32u);
+    if (out_sver != NULL) *out_sver = adm_get_le32(slot + 60u);
+    if (out_cut_lsn != NULL) *out_cut_lsn = adm_get_le64(slot + 64u);
+    if (dry_read_only) { free(slot); return true; }
+
+    /* ADMN header is 96 B: ns@88(u16), ng@90(u16), nl@92(u16), pad@94(u16). Struct=12B, Seg=72B, Log=64B. */
+    uint16_t ns = (uint16_t)(slot[88] | ((uint16_t)slot[89] << 8));
+    uint16_t ng = (uint16_t)(slot[90] | ((uint16_t)slot[91] << 8));
+    uint16_t nl = (uint16_t)(slot[92] | ((uint16_t)slot[93] << 8));
+    uint64_t cut_lsn = adm_get_le64(slot + 64u);
+    size_t off_segs = 96u + (size_t)ns * 12u;
+    size_t off_logs = off_segs + (size_t)ng * 72u;
+    size_t log_bytes = (size_t)nl * 64u;
+    if (off_logs + log_bytes + 144u > 65532u) { free(slot); return false; }
+    /* Shift logs forward by 2 * 72 = 144 bytes to insert ADMF + ADMD SegEntry records. */
+    memmove(slot + off_logs + 144u, slot + off_logs, log_bytes);
+    uint8_t *e1 = slot + off_logs;
+    memset(e1, 0, 144u);
+    const char *snames[2] = { admf_name, admd_name };
+    const uint8_t skinds[2] = { 4u, 5u }; /* SEG-KIND-SEARCH=4, SEG-KIND-SEARCH-DEL=5 */
+    const uint64_t slens[2] = { admf_len, admd_len };
+    const uint32_t scrcs[2] = { admf_crc, admd_crc };
+    for (int k = 0; k < 2; k++) {
+        uint8_t *e = e1 + (size_t)k * 72u;
+        size_t nlen = strlen(snames[k]);
+        e[0] = skinds[k];
+        e[4] = (uint8_t)(nlen & 0xFFu);
+        e[5] = (uint8_t)((nlen >> 8) & 0xFFu);
+        memcpy(e + 6u, snames[k], nlen);
+        adm_put_le64(e + 40u, slens[k]);
+        adm_put_le32(e + 48u, scrcs[k]);
+        adm_put_le64(e + 56u, cut_lsn);
+        adm_put_le32(e + 64u, 1u); /* owner_id = tid 1 */
+        adm_put_le32(e + 68u, 1u); /* def_version = 1 */
+    }
+    uint16_t ng2 = (uint16_t)(ng + 2u);
+    slot[90] = (uint8_t)(ng2 & 0xFFu);
+    slot[91] = (uint8_t)((ng2 >> 8) & 0xFFu);
+    memset(slot + off_logs + 144u + log_bytes, 0, 65532u - (off_logs + 144u + log_bytes));
+    adm_put_le32(slot + 65532u, adm_crc32c(slot, 65532u));
+
+    char p[1536];
+    bool ok = false;
+    if (snprintf(p, sizeof(p), "%s/%s", ed_dir, names[best_i]) < (int)sizeof(p)) {
+        int fd = open(p, O_RDWR);
+        if (fd >= 0) {
+            ok = (pwrite(fd, slot, 65536u, 0) == 65536);
+            close(fd);
+        }
+    }
+    free(slot);
+    return ok;
+}
+
+/* Deferred Search/Full regression: real persisted Search/Full fixture (ADMF + ADMD segments at gen >= 2 with single 36B
+ * header-only log) -> deferred writable open -> OP-SEARCH OK -> 3 writes OK -> checkpoint OK -> generation advances! */
+static void run_search_deferred_admf_test(AdmShell *sh, const char *root, const char *db_name) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg, defs;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+    buf_init(&defs, 256u);
+
+    uint8_t salt[8] = { 51, 52, 53, 54, 55, 56, 57, 58 };
+    build_create_3col_table(&msg, "docs", salt);
+    CHECK(adm_db_create(sh, db_name, ADM_DUR_MODE_FULL, UINT64_C(16) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "c1-defsearch: create db");
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    CHECK(adm_db_open(sh, db_name, 1, &db, &w, &d) == ADM_OK && w == 1, "c1-defsearch: open");
+    CHECK(adm_db_set_seg_format(db, 2) == ADM_OK, "c1-defsearch: set ADMS v2");
+
+    /* Insert 2 docs, register SearchDef, flush delta, encode ADMF+ADMD, and checkpoint with WAL cutover! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 2u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 1);
+        mv_list(&body, 3u); mv_int(&body, 1); mv_str(&body, "quantum alpha engine"); mv_int(&body, 50);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 2);
+        mv_list(&body, 3u); mv_int(&body, 2); mv_str(&body, "quantum beta mobile"); mv_int(&body, 90);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    MvCur cur;
+    uint32_t stc = 999u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &stc, &cur) && stc == 0u,
+          "c1-defsearch: seed 2 docs");
+
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, true); mv_int(&body, 2); mv_bool(&body, true);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: register search def");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: flush search delta");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 13); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: encode ADMF+ADMD");
+    uint32_t ecnt = 0u, pcnt = 0u, tcnt = 0u;
+    int64_t sgen = 0, nsid = 0, segid = 0;
+    const uint8_t *admf_p = NULL, *admd_p = NULL;
+    size_t admf_n = 0u, admd_n = 0u;
+    CHECK(mv_rd_list(&cur, &ecnt) && ecnt == 3u && mv_rd_int(&cur, &sgen) && mv_rd_int(&cur, &nsid) &&
+              mv_rd_list(&cur, &pcnt) && pcnt == 1u && mv_rd_list(&cur, &tcnt) && tcnt == 3u &&
+              mv_rd_int(&cur, &segid) && mv_rd_bytes_or_str(&cur, 6u, &admf_p, &admf_n) &&
+              mv_rd_bytes_or_str(&cur, 6u, &admd_p, &admd_n) && admf_n > 0u && admd_n > 0u,
+          "c1-defsearch: extract encoded ADMF+ADMD bytes");
+    uint8_t *admf_copy = (uint8_t *)malloc(admf_n);
+    uint8_t *admd_copy = (uint8_t *)malloc(admd_n);
+    CHECK(admf_copy != NULL && admd_copy != NULL, "c1-defsearch: alloc ADMF+ADMD copies");
+    if (admf_copy != NULL) memcpy(admf_copy, admf_p, admf_n);
+    if (admd_copy != NULL) memcpy(admd_copy, admd_p, admd_n);
+
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "c1-defsearch: checkpoint with atomic WAL cutover");
+    CHECK(adm_db_close(db) == ADM_OK, "c1-defsearch: close to install ADMF+ADMD fixture");
+    db = NULL;
+
+    /* Install real ADMS v1 ADMF + ADMD segments into the gen >= 2 edition with single 36B header-only log! */
+    char ed_dir[1100];
+    CHECK(defopen_find_ed_dir(root, db_name, ed_dir, sizeof(ed_dir)), "c1-defsearch: locate ed_dir");
+    uint64_t cut_lsn = 0u, admf_flen = 0u, admd_flen = 0u;
+    uint32_t sver = 0u, admf_crc = 0u, admd_crc = 0u;
+    uint8_t sfp[32];
+    CHECK(patch_manifest_append_search_segs(ed_dir, NULL, 0u, 0u, NULL, 0u, 0u, &cut_lsn, &sver, sfp, true),
+          "c1-defsearch: read manifest metadata");
+    CHECK(write_adms_v1_fixture_seg(ed_dir, "seg-1-1.adms", 4u, sfp, sver, 1u, 1u, cut_lsn, 1u,
+                                    admf_copy, admf_n, &admf_flen, &admf_crc),
+          "c1-defsearch: write seg-1-1.adms (ADMF)");
+    CHECK(write_adms_v1_fixture_seg(ed_dir, "seg-1-2.adms", 5u, sfp, sver, 1u, 1u, cut_lsn, 1u,
+                                    admd_copy, admd_n, &admd_flen, &admd_crc),
+          "c1-defsearch: write seg-1-2.adms (ADMD)");
+    CHECK(patch_manifest_append_search_segs(ed_dir, "seg-1-1.adms", admf_flen, admf_crc,
+                                            "seg-1-2.adms", admd_flen, admd_crc, NULL, NULL, NULL, false),
+          "c1-defsearch: append ADMF+ADMD SegEntries to manifest");
+    free(admf_copy);
+    free(admd_copy);
+
+    off_t lsz = -1;
+    uint64_t gen0 = read_disk_max_manifest_gen(ed_dir);
+    CHECK(gen0 >= 2u && count_disk_logs(ed_dir, &lsz) == 1 && lsz == 36,
+          "c1-defsearch: fixture has gen >= 2 + single 36B header-only log");
+
+    /* Deferred writable open with OP-OPEN-DEFS -> 0 manifest bump -> OP-SEARCH OK -> 3 writes OK -> ckpt OK! */
+    mv_list(&defs, 1u);
+    mv_list(&defs, 6u);
+      mv_int(&defs, 1); mv_int(&defs, 1);
+      mv_list(&defs, 1u); mv_list(&defs, 2u); mv_int(&defs, 1); mv_real(&defs, 1.0);
+      mv_bool(&defs, true); mv_int(&defs, 2); mv_bool(&defs, true);
+    AdmOpenOptsV2 sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.struct_size = (uint32_t)sizeof(AdmOpenOptsV2);
+    sopts.abi_version = ADM_OPEN_OPTS_V2_VERSION;
+    sopts.require_writable = 1;
+    sopts.mmap_override = 1;
+    sopts.open_defs_mv = defs.data;
+    sopts.open_defs_mv_len = defs.len;
+    sopts.open_verify = ADM_OPEN_VERIFY_LAZY_BLOCK;
+    sopts.seg_format_override = 2;
+
+    CHECK(adm_db_open_with_opts2(sh, db_name, &sopts, &db, &w, &d) == ADM_OK && db != NULL && w == 1 && d == 0,
+          "c1-defsearch: deferred writable open of persisted ADMF+ADMD fixture succeeds");
+    CHECK(read_disk_max_manifest_gen(ed_dir) == gen0,
+          "c1-defsearch: deferred open emitted 0 manifest writes");
+
+    /* Search OK on deferred handle! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quantum"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: OP-SEARCH succeeds in deferred phase");
+    uint32_t sc0 = 0u, hc0 = 0u;
+    int64_t shid = 0, slsn = 0;
+    CHECK(mv_rd_list(&cur, &sc0) && sc0 == 5u && mv_rd_int(&cur, &shid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hc0) && hc0 == 2u,
+          "c1-defsearch: OP-SEARCH returns both persisted ADMF docs");
+
+    /* 3 writes OK on deferred Search/Full handle (MUST materialize cleanly, NEVER fake 914 or 908!). */
+    const char *wtexts[3] = { "quantum gamma three", "quantum delta four", "quantum epsilon five" };
+    for (int wi = 0; wi < 3; wi++) {
+        int64_t wpk = (int64_t)(3 + wi);
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, wpk);
+            mv_list(&body, 3u); mv_int(&body, wpk); mv_str(&body, wtexts[wi]); mv_int(&body, 100 + wi);
+        mv_int(&body, INT64_C(64) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        uint32_t wst = 999u;
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+                  admr_header_ok(resp, rlen, &wst, &cur) && wst == 0u,
+              "c1-defsearch: write succeeds after deferred Search/Full open");
+    }
+    uint64_t gen_after_w = 0u;
+    CHECK(adm_db_manifest_generation(db, &gen_after_w) == ADM_OK && gen_after_w == gen0 + 1u,
+          "c1-defsearch: first write materialized manifest gen + 1");
+
+    /* Search finds all 5 docs (2 persisted ADMF + 3 new writes)! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quantum"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: OP-SEARCH after 3 writes");
+    sc0 = 0u; hc0 = 0u;
+    CHECK(mv_rd_list(&cur, &sc0) && sc0 == 5u && mv_rd_int(&cur, &shid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hc0) && hc0 == 5u,
+          "c1-defsearch: OP-SEARCH returns all 5 docs");
+
+    /* Flush + encode + reopen search segs, then checkpoint -> generation advances! */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: flush search delta post-write");
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 13); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: encode search segs post-write");
+    /* Pass raw Mv list element [2] (pairs) from action 13 straight into action 14 [14, tid, gen, nsid, pairs]. */
+    int64_t g2 = 0, ns2 = 0;
+    uint32_t ec2 = 0u;
+    CHECK(mv_rd_list(&cur, &ec2) && ec2 == 3u && mv_rd_int(&cur, &g2) && mv_rd_int(&cur, &ns2),
+          "c1-defsearch: parse action 13 header");
+    size_t pairs_off = cur.pos;
+    size_t pairs_len = cur.len - pairs_off;
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 14); mv_int(&body, 1); mv_int(&body, g2); mv_int(&body, ns2);
+    buf_put(&body, cur.p + pairs_off, pairs_len);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "c1-defsearch: action 14 reopen search segs");
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "c1-defsearch: checkpoint succeeds after 3 writes on deferred Search/Full handle");
+    uint64_t gen_after_ck = 0u;
+    CHECK(adm_db_manifest_generation(db, &gen_after_ck) == ADM_OK && gen_after_ck == gen_after_w + 1u,
+          "c1-defsearch: checkpoint advances manifest generation");
+
+    CHECK(adm_db_close(db) == ADM_OK, "c1-defsearch: close");
+    CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "c1-defsearch: destroy");
+    buf_free(&defs);
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+static void run_search_tests(AdmShell *sh, const char *root, const char *db_name, bool keep_db) {
     uint8_t *resp = (uint8_t *)malloc(262144u);
     size_t rlen = 0u;
     Buf body, msg;
@@ -1472,6 +2310,9 @@ static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
         CHECK(adm_db_close(odb) == ADM_OK, "search-od: close");
         CHECK(adm_db_destroy(sh, "search_open_defs_db") == ADM_OK, "search-od: destroy");
     }
+
+    /* Deferred Search/Full regression on profile_search_native with real persisted ADMF+ADMD fixture! */
+    run_search_deferred_admf_test(sh, root, "search_c1_defopen_db");
 
     buf_free(&body);
     buf_free(&msg);
@@ -3946,6 +4787,8 @@ static void run_r2_p2_adms_v2_tests(AdmShell *sh) {
     AdmDbHandle *db_nm = NULL;
     CHECK(adm_db_open_with_opts2(sh, "r2_p2_v2_db", &opts_nommap, &db_nm, &w, &d) == ADM_OK,
           "P2: open non-mmap (mmap_override=2) for readback fault-injection");
+    CHECK(adm_db_set_seg_format(db_nm, 2) == ADM_OK,
+          "P2: materialize deferred open-end before readback tamper generation check");
     uint64_t gen_before = 0u, gen_after = 0u;
     CHECK(adm_db_manifest_generation(db_nm, &gen_before) == ADM_OK, "P2: read manifest_gen before tamper");
 
@@ -4197,9 +5040,10 @@ int main(int argc, char **argv) {
         run_sealed_e2e_tests(sh, root);
 #endif
     } else if (prof == 2) {
-        run_search_tests(sh, "search_e2e_db", keep_root);
+        run_search_tests(sh, root, "search_e2e_db", keep_root);
     } else {
         run_full_tests(sh);
+        run_search_deferred_admf_test(sh, root, "full_c1_defopen_db");
         run_r2_p2_vector_host_tests(sh, root, tmpdir);
     }
 

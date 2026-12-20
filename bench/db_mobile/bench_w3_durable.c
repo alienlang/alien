@@ -554,6 +554,40 @@ static void run_alien(const char *wdir) {
     }
     double reopen_full_verify_ms = (double)(now_ns() - t_fr0) / 1e6;
 
+    /* 6. Symmetric first durable single-row commit on a fresh reopened handle (pre-builds ADMQ request
+     *    before timer, matching SQLite's pre-prepared/bound statement on a fresh reopened handle). */
+    if (adm_db_close(db) != ADM_OK) die("adm_db_close pre-first-commit");
+    db = NULL;
+    if (adm_db_open_with_opts2(sh, "w3_bench", &ropts, &db, &w, &d) != ADM_OK || w != 1 || d != 0) {
+        die("adm_db_open_with_opts2 pre-first-commit");
+    }
+    {
+        char fc_body[160];
+        int64_t fc_pk = last_pk + 1;
+        make_row_body(fc_pk, fc_body, sizeof(fc_body));
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u);
+          mv_int(&body, 1);
+          mv_int(&body, 1);
+          mv_list(&body, 2u);
+            mv_int(&body, fc_pk);
+            mv_list(&body, 3u);
+            mv_int(&body, fc_pk);
+            mv_int(&body, make_row_val(fc_pk));
+            mv_str(&body, fc_body);
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+    }
+    size_t fc_rlen = 0u;
+    uint64_t t_fc0 = now_ns();
+    if (adm_db_write_raw(db, msg.data, msg.len, 1, resp, rcap, &fc_rlen) != ADM_OK) {
+        die("adm_db_write_raw reopen first commit");
+    }
+    double reopen_first_commit_ms = (double)(now_ns() - t_fc0) / 1e6;
+    if (fc_rlen < 20u || adm_get_le32(resp + 12u) != 0u) die("alien reopen first commit status");
+
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
     if (adm_db_close(db) != ADM_OK) die("adm_db_close final");
@@ -572,13 +606,13 @@ static void run_alien(const char *wdir) {
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"
            "\"batch1000_commit_ms\":%.3f,\"batch1000_rows_s\":%.1f,"
-           "\"reopen_ms\":%.3f,\"reopen_full_verify_ms\":%.3f,\"reopen_ok\":true,"
+           "\"reopen_ms\":%.3f,\"reopen_full_verify_ms\":%.3f,\"reopen_first_commit_ms\":%.3f,\"reopen_ok\":true,"
            "\"reopen_page_cache\":\"uncontrolled_warm\","
            "\"reopen_digest\":\"%" PRIu64 "\",\"vmhwm_kb\":%" PRIu64 ","
            "\"point_hash\":\"%" PRIu64 "\",\"range_hash\":\"%" PRIu64 "\"}\n",
            SEED_ROWS, seed_ms, pt_p50, pt_p99, pt_ops, rg_p50, rg_p99, rg_ops,
            sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_full_verify_ms,
-           reopen_digest, vmhwm_kb, pt_hash, rg_hash);
+           reopen_first_commit_ms, reopen_digest, vmhwm_kb, pt_hash, rg_hash);
 }
 
 /* --------------------------------------------------------------------------
@@ -805,9 +839,34 @@ static void run_sqlite(const char *wdir) {
     if (seen_rows != last_pk) die("sqlite reopen digest row count");
     sq_check(db, sqlite3_finalize(st_all), SQLITE_OK, "finalize reopen digest");
 
+    /* 6. Symmetric first durable single-row commit on a fresh reopened handle (pre-prepares & binds stmt
+     *    before timer, matching Alien's pre-encoded ADMQ request on a fresh reopened handle). */
+    sq_check(db, sqlite3_finalize(st_get), SQLITE_OK, "finalize reopen get");
+    st_get = NULL;
+    if (sqlite3_close(db) != SQLITE_OK) die("sqlite3_close pre-first-commit");
+    db = NULL;
+    if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open pre-first-commit");
+    sq_enable_wal(db);
+    sq_exec(db, "PRAGMA synchronous=FULL;");
+    sq_exec(db, "PRAGMA mmap_size=67108864;");
+    sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
+    sqlite3_stmt *st_fc = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO items(id, val, body) VALUES(?, ?, ?);", -1, &st_fc, NULL) != SQLITE_OK) {
+        die("prepare reopen first commit");
+    }
+    char fc_body[160];
+    int64_t fc_pk = last_pk + 1;
+    make_row_body(fc_pk, fc_body, sizeof(fc_body));
+    sq_check(db, sqlite3_bind_int64(st_fc, 1, fc_pk), SQLITE_OK, "fc bind pk");
+    sq_check(db, sqlite3_bind_int64(st_fc, 2, make_row_val(fc_pk)), SQLITE_OK, "fc bind val");
+    sq_check(db, sqlite3_bind_text(st_fc, 3, fc_body, -1, SQLITE_STATIC), SQLITE_OK, "fc bind body");
+    uint64_t t_fc0 = now_ns();
+    sq_check(db, sqlite3_step(st_fc), SQLITE_DONE, "fc step");
+    double reopen_first_commit_ms = (double)(now_ns() - t_fc0) / 1e6;
+    sq_check(db, sqlite3_finalize(st_fc), SQLITE_OK, "finalize reopen first commit");
+
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
-    sq_check(db, sqlite3_finalize(st_get), SQLITE_OK, "finalize reopen get");
     if (sqlite3_close(db) != SQLITE_OK) die("sqlite3_close final");
     free(sc_lat);
     free(rg_lat);
@@ -818,11 +877,12 @@ static void run_sqlite(const char *wdir) {
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"
            "\"batch1000_commit_ms\":%.3f,\"batch1000_rows_s\":%.1f,"
-           "\"reopen_ms\":%.3f,\"reopen_ok\":true,\"reopen_page_cache\":\"uncontrolled_warm\","
+           "\"reopen_ms\":%.3f,\"reopen_first_commit_ms\":%.3f,\"reopen_ok\":true,\"reopen_page_cache\":\"uncontrolled_warm\","
            "\"reopen_digest\":\"%" PRIu64 "\",\"vmhwm_kb\":%" PRIu64 ","
            "\"point_hash\":\"%" PRIu64 "\",\"range_hash\":\"%" PRIu64 "\"}\n",
            SEED_ROWS, seed_ms, pt_p50, pt_p99, pt_ops, rg_p50, rg_p99, rg_ops,
-           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_digest, vmhwm_kb, pt_hash, rg_hash);
+           sc_p50_ms, sc_p99_ms, sc_ops, bc_ms, bc_rows_s, reopen_ms, reopen_first_commit_ms,
+           reopen_digest, vmhwm_kb, pt_hash, rg_hash);
 }
 
 int main(int argc, char **argv) {
