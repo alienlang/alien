@@ -29,10 +29,14 @@
   (defmacro swar8-u64 (c)
     `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to exact first byte offset 0..7 with zero BigInt boxing.
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
-    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
-       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+    `(fxshr (i64-ctz ,m) 3))
+
+  ;; Borrow-free 4-op 8-byte u64 check for one ASCII byte pattern p in clean ASCII (all bytes < 128).
+  (defmacro one-byte-u64 (w p)
+    `(let ((ob--x (u64-xor ,w ,p)))
+       (u64-and (u64-not (u64+ ob--x (swar8-u64 127))) (swar8-u64 128))))
 
   ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
   (defmacro toml-bad-raw (w)
@@ -54,7 +58,8 @@
                            (u64+ (u64-xor tb2--w ,p2) (swar8-u64 127))))
          (swar8-u64 128))))
 
-  ;; Borrow-free 8-byte u64 check for JSON/TOML basic-string special bytes (< 32, >= 128, '"' 34, '\\' 92).
+  ;; 8-byte u64 SWAR mask for JSON/TOML basic-string specials (< 32, >= 128, '"' 34, '\\' 92): cross-lane carries from
+  ;; >= 128 bytes can perturb higher lanes after an earlier match, so only the lowest flagged bit (i64-ctz) is exact.
   (defmacro basic-spec-u64 (w)
     `(let ((bs--w ,w))
        (u64-and
@@ -64,7 +69,8 @@
                                (u64+ (u64-xor bs--w (swar8-u64 92)) (swar8-u64 127))))))
          (swar8-u64 128))))
 
-  ;; Borrow-free 8-byte u64 check for non-[a-z_] bytes (stops on space, '=', '.', ']', '\n', digits, uppercase, etc.).
+  ;; 8-byte u64 SWAR mask for non-[a-z_] bytes (stops on space, '=', '.', ']', '\n', digits, uppercase, etc.): carries
+  ;; from >= 128 bytes can perturb higher lanes after a match, so only the lowest flagged bit (i64-ctz) is exact.
   (defmacro bare-nonaz-u64 (w)
     `(let ((bn--w ,w))
        (u64-and
@@ -622,7 +628,7 @@
       (bytes-concat (reverse acc))
       (bytes-concat (reverse (cons (bytes-concat (reverse acc)) blocks)))))
 
-  ;; Non-loop 3-word (24-byte) u64 SWAR basic-string special finder (zero loop-BCE prologue, zero vzeroupper on short strings).
+  ;; Non-loop 3-word (24-byte) + 25th-byte quote check u64 SWAR basic-string special finder (zero AVX vzeroupper on <=24B strings).
   (def- scan-basic-short ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
       (let ((m0 (basic-spec-u64 (bytes-u64-at s i))))
@@ -638,33 +644,52 @@
                       (let ((m2 (basic-spec-u64 (bytes-u64-at s i2))))
                         (if (not (u64= m2 (u64 0)))
                           (fx+ i2 (swar8-hit m2))
-                          (bytes-find-json-special s (fx+ i 24) n)))
+                          (let ((i3 (fx+ i 24)))
+                            (if (and (fx< i3 n) (fx= (byte s i3) 34)) i3 (bytes-find-json-special s i3 n)))))
                       (bytes-find-json-special s i2 n)))))
               (bytes-find-json-special s i1 n)))))
       (bytes-find-json-special s i n)))
 
-  ;; Compact 16-byte (2x u64) SWAR two-byte finder in clean ASCII (all bytes < 128; returns n if absent; zero BigInt boxing!).
-  (def- find-2byte-swar ((s str) (i i64) (n i64) (c1 i64) (c2 i64)) -> i64
-    (let ((p1 (swar8-u64 c1))
-          (p2 (swar8-u64 c2)))
-      (cond
-        ((fx<= (fx+ i 16) n)
-         (let ((m0 (two-byte-u64 (bytes-u64-at s i) p1 p2))
-               (m1 (two-byte-u64 (bytes-u64-at s (fx+ i 8)) p1 p2)))
-           (cond
-             ((u64= (u64-or m0 m1) (u64 0))
-              (find-2byte-swar s (fx+ i 16) n c1 c2))
-             ((not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)))
-             (t (fx+ (fx+ i 8) (swar8-hit m1))))))
-        ((fx<= (fx+ i 8) n)
-         (let ((m0 (two-byte-u64 (bytes-u64-at s i) p1 p2)))
-           (if (u64= m0 (u64 0)) (find-2byte-swar s (fx+ i 8) n c1 c2) (fx+ i (swar8-hit m0)))))
-        ((fx< i n) (let ((b (byte s i))) (if (or (fx= b c1) (fx= b c2)) i (find-2byte-swar s (fx+ i 1) n c1 c2))))
-        (t n))))
+  ;; Shared 16B+8B+1B bounded SWAR loop body for clean-ASCII 1-byte and 2-byte finders (zero loads >= n; 1 branch/16B).
+  (defmacro swar16-find-body (step16 step8 step1 m0-expr m1-expr tail-hit miss-val)
+    `(cond
+       ((fx<= (fx+ i 16) n)
+        (let ((m0 ,m0-expr) (m1 ,m1-expr))
+          (cond
+            ((u64= (u64-or m0 m1) (u64 0)) ,step16)
+            ((not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)))
+            (t (fx+ (fx+ i 8) (swar8-hit m1))))))
+       ((fx<= (fx+ i 8) n)
+        (let ((m0 ,m0-expr))
+          (if (u64= m0 (u64 0)) ,step8 (fx+ i (swar8-hit m0)))))
+       ((fx< i n) (let ((b (byte s i))) (if ,tail-hit i ,step1)))
+       (t ,miss-val)))
 
-  ;; Finds first occurrence of byte ch in clean-ASCII s[i..n) via find-2byte-swar (returns -1 if absent, zero BigInt boxing).
+  ;; Bounded 16B+8B+1B SWAR finder for one clean-ASCII byte ch (returns -1 if absent; LICM hoists swar8-u64 ch).
+  (def- find-1byte-u64 ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (let ((p (swar8-u64 ch)))
+      (swar16-find-body
+        (find-1byte-u64 s (fx+ i 16) n ch)
+        (find-1byte-u64 s (fx+ i 8) n ch)
+        (find-1byte-u64 s (fx+ i 1) n ch)
+        (one-byte-u64 (bytes-u64-at s i) p)
+        (one-byte-u64 (bytes-u64-at s (fx+ i 8)) p)
+        (fx= b ch) -1)))
+
+  ;; Bounded 16B+8B+1B SWAR finder for either clean-ASCII byte c1 or c2 (returns n if absent; LICM hoists swar8-u64).
+  (def- find-2byte-u64 ((s str) (i i64) (n i64) (c1 i64) (c2 i64)) -> i64
+    (let ((p1 (swar8-u64 c1)) (p2 (swar8-u64 c2)))
+      (swar16-find-body
+        (find-2byte-u64 s (fx+ i 16) n c1 c2)
+        (find-2byte-u64 s (fx+ i 8) n c1 c2)
+        (find-2byte-u64 s (fx+ i 1) n c1 c2)
+        (two-byte-u64 (bytes-u64-at s i) p1 p2)
+        (two-byte-u64 (bytes-u64-at s (fx+ i 8)) p1 p2)
+        (or (fx= b c1) (fx= b c2)) n)))
+
+  ;; Finds first occurrence of byte ch in clean-ASCII s[i..n) via 16B u64 SWAR (returns -1 if absent, zero loads >= n).
   (def- find-byte-swar ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (let ((j (find-2byte-swar s i n ch ch))) (if (fx>= j n) -1 j)))
+    (find-1byte-u64 s i n ch))
 
   ;; Consumes optional trailing horizontal ws/comment and newline after a clean-lf? value; returns next line start or -1.
   (def- fast-eol ((s str) (p4 i64) (n i64)) -> i64
@@ -739,7 +764,7 @@
   ;; Finds next '"', '\', CR, or invalid control inside a multiline basic string (mode 2=clean-lf uses 16B SWAR skipping '\n').
   (def- scan-ml-basic-stop ((s str) (i i64) (n i64) (mode i64)) -> i64
     (if (fx= mode 2)
-      (find-2byte-swar s i n 34 92)
+      (find-2byte-u64 s i n 34 92)
       (let* ((j (bytes-find-json-special s i n))
              (d (if (fx> mode 0) -1 (bytes-find-byte-in s i j 127))))
         (cond
@@ -845,19 +870,21 @@
          (values nil "toml: invalid control character in literal string" 0))
         (t (values t (sub s start q) (fx+ q 1))))))
 
-  ;; Checks s[i..end) for multiline literal disallowed control bytes (< 32 except tab 9 and LF 10, or DEL 127) via SWAR7.
-  ;; Stops on CR (13) or invalid control, returning the first stop offset or end if clean.
+  ;; Checks s[i..end) for multiline literal disallowed control bytes (< 32 except tab 9 and LF 10, or DEL 127) via 8B u64 SWAR.
+  ;; Stops on CR (13) or invalid control, returning the first stop offset or end if clean (zero loads >= end).
   (def- scan-ml-lit-ctrl ((s str) (i i64) (end i64)) -> i64
     (cond
       ((fx>= i end) end)
-      ((fx<= (fx+ i 7) end)
-       (let* ((w (bytes-u56-at s i))
-              (t0 (fx+ w (swar7 96)))
-              (t1 (fx+ (fxxor w (swar7 127)) (swar7 127)))
-              (m (fxand (fxor w (fxxor (fxand t0 t1) -1)) (swar7 128))))
-         (if (fx= m 0)
-           (scan-ml-lit-ctrl s (fx+ i 7) end)
-           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i))
+              (m (u64-and
+                   (u64-or w
+                     (u64-not (u64-and (u64+ w (swar8-u64 96))
+                                       (u64+ (u64-xor w (swar8-u64 127)) (swar8-u64 127)))))
+                   (swar8-u64 128))))
+         (if (u64= m (u64 0))
+           (scan-ml-lit-ctrl s (fx+ i 8) end)
+           (let* ((hit (fx+ i (swar8-hit m)))
                   (b (byte s hit)))
              (cond
                ((fx>= b 128) (scan-ml-lit-ctrl s (skip-hi-bytes s (fx+ hit 1) end) end))
@@ -1241,14 +1268,14 @@
 
   ;; Ultra-fast single-pass single-line literal string parser when clean-lf? holds (16B SWAR, zero AVX vzeroupper).
   (def- parse-lit-clean ((s str) (i i64) (n i64)) -> (values bool str i64)
-    (let* ((start (fx+ i 1)) (q (find-2byte-swar s start n 39 10)))
+    (let* ((start (fx+ i 1)) (q (find-2byte-u64 s start n 39 10)))
       (if (and (fx< q n) (fx= (byte s q) 39))
         (values t (sub s start q) (fx+ q 1))
         (parse-literal-str s i n))))
 
   ;; Ultra-fast multiline literal string loop when clean-lf? holds (16B u64 SWAR, zero AVX vzeroupper).
   (def- scan-ml-lit-clean-loop ((s str) (start i64) (i i64) (n i64)) -> (values bool str i64)
-    (let ((qp (find-byte-swar s i n 39)))
+    (let ((qp (find-1byte-u64 s i n 39)))
       (if (fx< qp 0) (values nil "toml: unterminated multiline literal string" 0)
         (let ((q (count-run s qp n 39 0)))
           (cond
@@ -1261,18 +1288,23 @@
     (let ((start (if (and (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 3)) 10)) (fx+ i 4) (fx+ i 3))))
       (scan-ml-lit-clean-loop s start start n)))
 
-  ;; Compact closed-world slice equality for s[lo..hi) against cached string of equal length slen (stringp-refined, zero rt calls).
+  ;; Compact closed-world slice equality for s[lo..hi) against cached string of equal length slen (1..24 B inline, zero rt calls).
   (def- slice-eq-fast? ((s str) (lo i64) (hi i64) (cached str) (slen i64)) -> bool
-    (if (stringp cached)
-      (cond
-        ((and (fx>= slen 8) (fx<= slen 16))
-         (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
-              (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
-        ((and (fx>= slen 4) (fx< slen 8))
-         (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0))
-              (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at cached (fx- slen 4)))))
-        (t (string-eq-at s lo cached)))
-      nil))
+    (cond
+      ((and (fx>= slen 8) (fx<= slen 16))
+       (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
+            (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
+      ((and (fx>= slen 17) (fx<= slen 24))
+       (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
+            (u64= (bytes-u64-at s (fx+ lo 8)) (bytes-u64-at cached 8))
+            (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
+      ((and (fx>= slen 4) (fx< slen 8))
+       (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0))
+            (fx= (bytes-u32-at s (fx- hi 4)) (bytes-u32-at cached (fx- slen 4)))))
+      ((fx= slen 2) (fx= (bytes-u16-at s lo) (bytes-u16-at cached 0)))
+      ((fx= slen 3) (and (fx= (bytes-u16-at s lo) (bytes-u16-at cached 0)) (fx= (byte s (fx+ lo 2)) (byte cached 2))))
+      ((fx= slen 1) (fx= (byte s lo) (byte cached 0)))
+      (t (string-eq-at s lo cached))))
 
   ;; Fast O(1) 8-bit hash into 0..255 for short single-line composite literals `[...]` / `{...}` (<= 64 B).
   (def- hash-slice-64 ((s str) (lo i64) (hi i64)) -> i64
