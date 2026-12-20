@@ -152918,7 +152918,7 @@ KJ U2 ^ !KJ0 xA8w
         ""
         (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
                (fs (xa-air-opt-licm-facts-of v vt)))
-          (if (and (fx= off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
+          (if (and (equal off 6) (xa-air-opt-loop-kind-p fs "string")) (cat "s:" v) ""))))))
 
 ;; Return CSE key for saturating-sub `(l.select (l.uge L k) (l.sub L k) 0)` resolved through `sub-m`, or `""`.
 (def- xa-air-ilc-sat-key (ins def-m sub-m) -> str
@@ -153041,8 +153041,8 @@ KJ U2 ^ !KJ0 xA8w
            (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
            (let* ((v (xa-air-v-op-arg1 (nth 1 as))) (off (xa-air-v-op-arg1 (nth 2 as)))
                   (fs (xa-air-opt-licm-facts-of v vt)))
-             (or (and (fx= off 6) (xa-air-opt-loop-kind-p fs "string"))
-                 (and (fx= off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
+             (or (and (equal off 6) (xa-air-opt-loop-kind-p fs "string"))
+                 (and (equal off 3) (xa-air-opt-licm-pvec-kind-p fs))))))))
 
 ;; Match `i64` `(lim = l.sub len (i w1))` (`0 <= w1 <= 8`, `len` a proven packed-vec/string length), returning `(len . w1)` or nil.
 (def- xa-air-spb-lim-info (lim def-m vt)
@@ -190125,13 +190125,13 @@ KJ U2 ^ !KJ0 xA8w
   (let ((op (car ins)))
     (cond ((fx= op 10) (not (fx= (nth 1 ins) d)))
           ((or (fx= op 22) (fx= op 28)) (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)))) (t nil))))
-;; Exact worklist dead-register proof for sinking `(1 d s)` across `(cmp; jcc L)` (respecting `call-ar-m` & Win64).
+;; Exact worklist dead-register proof for sinking `(1 d s)` across `(cmp; jcc L)` (respecting `call-ar-m`, traps, `tc-r15` & Win64).
 (def- xa-be-x64-smj-dead-wl ((r i64) xs wl seen lt-m sr call-ar-m win64-p (fuel i64))
   (cond
-    ((fx<= fuel 0) nil)
-    ((null xs) (if (null wl) t (xa-be-x64-smj-dead-wl r (car wl) (cdr wl) seen lt-m sr call-ar-m win64-p fuel)))
+    ((or (fx<= fuel 0) (null xs)) nil)
     (t
-     (let* ((ins (car xs)) (op (car ins)) (f1 (fx- fuel 1)))
+     (let* ((ins (car xs)) (op (car ins)) (f1 (fx- fuel 1))
+            (rt0-ok (fx= (fxand (if win64-p 61688 61496) (fxshl 1 r)) 0)))
        (cond
          ((or (and (fx= op 2) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r))) (and (fx= op 4) (fx= (nth 1 ins) r))
               (and (or (fx= op 1) (fx= op 56) (fx= op 14) (fx= op 288) (fx= op 135) (fx= op 261) (fx= op 38) (fx= op 143) (fx= op 245))
@@ -190141,7 +190141,7 @@ KJ U2 ^ !KJ0 xA8w
               (and (fx= op 19) (fx= (nth 1 ins) r) (not (fx= r 4)))
               (and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) r) (fx= (nth 2 ins) r))
               (and (fx= op 9) (fx= r 0) (not (null call-ar-m)) (has call-ar-m (nth 1 ins)))
-              (and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt0-p (nth 1 ins)) (not (fx= r 4)) (not (fx= r 5))))
+              (and (or (fx= op 7) (fx= op 9)) rt0-ok (xa-be-x64-noreturn-rt0-p (nth 1 ins))))
           (if (null wl) t (xa-be-x64-smj-dead-wl r (car wl) (cdr wl) seen lt-m sr call-ar-m win64-p f1)))
          ((or
             (and (or (fx= op 18) (fx= op 19)) (not (fx= (nth 1 ins) r)) (not (fx= r 4)))
@@ -190167,11 +190167,12 @@ KJ U2 ^ !KJ0 xA8w
             (if (null wl) t (xa-be-x64-smj-dead-wl r (car wl) (cdr wl) seen lt-m sr call-ar-m win64-p f1)) nil))
          ((and (or (fx= op 5) (fx= op 6)) (fx< (xa-list-len wl) 32))
           (let ((lbl (nth 2 ins)))
-            (cond ((or (has seen lbl) (and (xa-be-x64-noreturn-rt0-p lbl) (not (fx= r 4)) (not (fx= r 5))))
+            (cond ((or (has seen lbl) (and rt0-ok (xa-be-x64-noreturn-rt0-p lbl)))
                    (xa-be-x64-smj-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p f1))
                   (t (let ((t1 (get lt-m lbl)))
                        (if (null t1) nil (xa-be-x64-smj-dead-wl r (cdr xs) (cons t1 wl) (put seen lbl t) lt-m sr call-ar-m win64-p f1)))))))
          ((or (fx= op 5) (fx= op 6) (fx= op 9)) nil)
+         ((and (fx= r 15) (or (fx= op 70) (fx= op 71) (fx= op 150))) nil)
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))
               (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0))
                 (xa-be-x64-smj-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p f1) nil))))))))
