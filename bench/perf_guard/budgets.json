@@ -635,8 +635,8 @@
     "size.symbolic_lisp_o2_x64.text": 236022,
     "size.tests.loc": 1618374,
     "size.tests_non_aln.loc": 104443,
-    "size.tools.loc": 525456,
-    "size.tools_non_aln.loc": 29839
+    "size.tools.loc": 510260,
+    "size.tools_non_aln.loc": 18780
   },
   "profiles": [
     {
