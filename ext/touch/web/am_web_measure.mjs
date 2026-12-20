@@ -1,5 +1,5 @@
 import {AM,G,M,OA,decodeAmmq,encodeAmmr} from "./am_web_codec.mjs";
-export const AM_WEB_FONT_STACK='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+const AM_WEB_FONT_STACK='-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 export const fontCss=(q,w)=>`${w} ${q/16}px ${AM_WEB_FONT_STACK}`;
 export const lineHQ4=(q)=>M.ceil(q*1.25);
 export class TextMeasurer{
