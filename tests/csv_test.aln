@@ -428,6 +428,20 @@
            ((res/Ok s) (fx= (len s) 15000))
            ((res/Err _) nil)))))
 
+;; Name-based analytics must not silently select one of two differently valued columns.
+(def- flat-duplicate-header-tests ((o csv/CsvOpts)) -> bool
+  (match (csv/csv-parse-flat-opts "amount,id,\"amount\",amount2\n10,7,1000,8\n" o)
+    ((res/Err _) nil)
+    ((res/Ok ft)
+     (and (err-has (csv/csv-flat-col-index ft "amount") "duplicate column name")
+          (err-has (csv/csv-flat-stats-col ft "amount") "duplicate column name")
+          (err-has (csv/csv-flat-group-count ft "amount") "duplicate column name")
+          (ok-is (csv/csv-flat-col-index ft "id") 1)
+          (ok-is (csv/csv-flat-col-index ft "amount2") 3)
+          (err-has (csv/csv-flat-col-index ft "Amount") "unknown column")
+          (ok-is (csv/csv-flat-format-finish ft (csv/csvopts-with-crlf o nil) (strbuf-new 64))
+            "amount,id,amount,amount2\n10,7,1000,8\n")))))
+
 ;; Exercises zero-copy CsvFlat analytics and streaming formatter against standard table APIs.
 (def- flat-analytics-tests ((o csv/CsvOpts)) -> bool
   (let ((sample "id,region,val\n1,north,10\n2,south,20\n3,north,30\n4,north,\"40,0\"\n")
@@ -776,6 +790,7 @@
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
       ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
+      ((not (flat-duplicate-header-tests o)) "FAIL: ambiguous flat header")
       ((not (flat-analytics-tests o)) "FAIL: csv-flat analytics and formatter")
       ((not (flat-stream-regress o)) "FAIL: csv-flat stream/cap/hash regressions")
       ((not (flat-format-limit-tests o)) "FAIL: csv-flat-format-finish limits")
