@@ -42,7 +42,8 @@
         (list "tests/media/tile_test.aln" "MEDIA_TILE_OK")
         (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")
         (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")
-        (list "tests/media/webp_meta_hardening_test.aln" "MEDIA_WEBP_META_HARDENING_OK")))
+        (list "tests/media/webp_meta_hardening_test.aln" "MEDIA_WEBP_META_HARDENING_OK")
+        (list "tests/media/sdk_contract_test.aln" "MEDIA_SDK_CONTRACT_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -200,7 +201,7 @@
            (equal marker "MEDIA_WEBP_VP8_ENC_OK") (equal marker "MEDIA_WEBP_ANIM_ENC_OK")
            (equal marker "MEDIA_META_OK") (equal marker "MEDIA_TILE_OK")
            (equal marker "MEDIA_JPEG_THUMB_OK") (equal marker "MEDIA_GIF_BMP_HARDENING_OK")
-           (equal marker "MEDIA_WEBP_META_HARDENING_OK"))
+           (equal marker "MEDIA_WEBP_META_HARDENING_OK") (equal marker "MEDIA_SDK_CONTRACT_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_WEBP_VP8_OK")
        (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
