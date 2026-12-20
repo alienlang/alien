@@ -476,11 +476,8 @@
       ((or (not (fx= (bytes-u32-at s 0) 1)) (fx< (len s) 5)) -2)
       (t (let ((k (byte s 4))) (if (and (or (fx= k 2) (fx= k 4)) (fx< (len s) 9)) -2 k)))))
 
-  ;; End offset of the packed row at p when it advances strictly and stays inside s (p < end <= len(s)), else -1, so a
-  ;; corrupt end offset can never stall, rewind or overrun a row walk.
-  (def- packed-row-end ((s str) (p i64)) -> i64
-    (if (or (fx< p 0) (fx> (fx+ p 16) (len s))) -1
-      (let ((e (bytes-u32-at s (fx+ p 12)))) (if (and (fx> e p) (fx<= e (len s))) e -1))))
+  ;; End offset of the packed row at p when it advances strictly and stays inside s (p < end <= len(s)), else -1.
+  (def- packed-row-end ((s str) (p i64)) -> i64 (drp/rowpack-chunk-row-end s p))
 
   ;; Typed-decode k consecutive packed rows at p with dec, in order, returning them with the offset just past them.
   (def- (dec-packed-rows a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (list a)))
@@ -499,8 +496,11 @@
       ((res/Err e) (res/Err e))
       ((res/Ok s)
        (case (packed-kind s)
-         (0 (res/Err (core/RepoErrNotFound (cat name " not found"))))
-         (1 (match (funcall dec s 5) ((res/Ok v) (res/Ok v)) ((res/Err m) (res/Err (core/RepoErrDecode m)))))
+         (0 (if (fx= (len s) 5) (res/Err (core/RepoErrNotFound (cat name " not found")))
+              (res/Err (core/RepoErrInternal "trailing packed row bytes"))))
+         (1 (match (funcall dec s 5)
+              ((res/Ok v) (if (fx= (packed-row-end s 5) (len s)) (res/Ok v) (res/Err (core/RepoErrInternal "trailing packed row bytes"))))
+              ((res/Err m) (res/Err (core/RepoErrDecode m)))))
          (else (res/Err (core/RepoErrInternal "bad opt row")))))))
 
   ;; Typed-decode a packed row-list reply (kind 2) in order.
@@ -510,14 +510,16 @@
       ((res/Err e) (res/Err e))
       ((res/Ok s)
        (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
-         (match (dec-packed-rows s 9 (bytes-u32-at s 5) dec nil) ((res/Ok pr) (res/Ok (car pr))) ((res/Err e) (res/Err e)))))))
+         (match (dec-packed-rows s 9 (bytes-u32-at s 5) dec nil)
+           ((res/Ok pr) (if (fx= (cdr pr) (len s)) (res/Ok (car pr)) (res/Err (core/RepoErrInternal "trailing packed row bytes"))))
+           ((res/Err e) (res/Err e)))))))
 
   ;; Typed-decode k packed (i64 key, u32-counted rows) groups at p into an in-place affine !map (zero intermediate map copies).
   (def- (dec-packed-groups a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 (list a))))
       -> (res/Result (map i64 (list a)) core/RepoErr) !e
     (cond
-      ((fx<= k 0) (res/Ok acc))
-      ((or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
+      ((fx<= k 0) (if (fx= p (len s)) (res/Ok acc) (res/Err (core/RepoErrInternal "trailing packed group bytes"))))
+      ((or (fx< p 0) (fx> p (fx- (len s) 12)) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed group")))
       (t (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
            ((res/Err e) (res/Err e))
            ((res/Ok pr) (dec-packed-groups s (cdr pr) (fx- k 1) dec (put acc (bytes-i64-at s p) (car pr))))))))
@@ -538,7 +540,7 @@
   ;; Typed-decode k packed rows at p into an in-place affine !map keyed by row pk (zero intermediate map copies).
   (def- (dec-packed-map a !e) ((s str) (p i64) (k i64) (dec (fn (str i64) (res/Result a str) !e)) (acc (!map i64 a)))
       -> (res/Result (map i64 a) core/RepoErr) !e
-    (if (fx<= k 0) (res/Ok acc)
+    (if (fx<= k 0) (if (fx= p (len s)) (res/Ok acc) (res/Err (core/RepoErrInternal "trailing packed map bytes")))
       (let ((e (packed-row-end s p)))
         (if (or (fx< e 0) (not (rp/rowpack-i64-ok s p))) (res/Err (core/RepoErrInternal "truncated packed row"))
           (match (funcall dec s p)
@@ -580,7 +582,7 @@
                                        (acc (!map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
     (cond
       ((fx> k 0)
-       (if (or (fx> (fx+ p 12) (len s)) (not (rp/rowpack-i64-ok s p)))
+       (if (or (fx< p 0) (fx> p (fx- (len s) 12)) (not (rp/rowpack-i64-ok s p)))
          (res/Err (core/RepoErrInternal "truncated packed group"))
          (match (dec-packed-rows s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) dec nil)
            ((res/Err e) (res/Err e))
