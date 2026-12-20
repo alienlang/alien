@@ -21,12 +21,50 @@
 (def- xa-be-x64-call-op-p (opstr)
   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.rt") (equal opstr "call.clo")
       (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
+;; Zero-HAMT check for wide `imm-type` operands on a call/ret/tailcall (skips `valtbl` lookups on scalar functions).
+(def- xa-be-x64-wide-imm-ops-p (ops)
+  (cond ((not (pairp ops)) nil)
+        ((let ((op (car ops)))
+           (and (pairp op) (eq (xa-air-v-op-tag op) 'imm-type) (xa-be-x64-wide-ty-p (xa-air-v-op-arg1 op)))) t)
+        (t (xa-be-x64-wide-imm-ops-p (cdr ops)))))
+;; Zero-HAMT check whether any instruction in `insts[i..n)` defines a wide vector or passes a wide `imm-type` to a call.
+(def- xa-be-x64-wide-def-insts-p (insts (i i64) (n i64))
+  (if (fx>= i n) nil
+    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i))) (ivp (vecp ins))
+           (dsts (if ivp (vec-ref ins 1) (xa-air-inst-dsts ins))))
+      (cond
+        ((and (pairp dsts) (xa-be-x64-wide-params-p dsts)) t)
+        ((let* ((op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins))) (opstr (if (stringp op0) op0 (str op0)))
+                (c0 (if (fx>= (len opstr) 4) (char-code-at opstr 0) 0)))
+           (and (or (fx= c0 99) (and (fx= c0 104) (equal opstr "h.mv.call")))
+                (xa-be-x64-call-op-p opstr)
+                (xa-be-x64-wide-imm-ops-p (if ivp (vec-ref ins 3) (xa-air-inst-args ins)))))
+         t)
+        (t (xa-be-x64-wide-def-insts-p insts (fx+ i 1) n))))))
+;; Zero-HAMT pre-scan across blocks `b..nb-1`: returns t only if any block param, inst def, or ret/tailcall imm-type is wide.
+(def- xa-be-x64-wide-def-blks-p (blks (b i64) (nb i64))
+  (if (fx>= b nb) nil
+    (let* ((blk (if (vecp blks) (vec-ref blks b) (xa-air-v-blk-at blks b))) (bvp (vecp blk))
+           (bps (if bvp (vec-ref blk 3) (xa-air-blk-params blk)))
+           (insts (if bvp (vec-ref blk 4) (xa-air-blk-insts blk))))
+      (cond
+        ((and (pairp bps) (xa-be-x64-wide-params-p bps)) t)
+        ((xa-be-x64-wide-def-insts-p insts 0 (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts))) t)
+        ((let* ((tm (if bvp (vec-ref blk 5) (xa-air-blk-term blk)))
+                (top0 (cond ((null tm) nil) ((vecp tm) (vec-ref tm 1)) (t (xa-air-term-op tm))))
+                (top (cond ((null top0) "") ((stringp top0) top0) (t (str top0))))
+                (c0 (if (fx>= (len top) 3) (char-code-at top 0) 0)))
+           (and (or (fx= c0 114) (fx= c0 116)) (or (equal top "ret") (xa-air-v-tailcall-op-p top))
+                (xa-be-x64-wide-imm-ops-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)))))
+         t)
+        (t (xa-be-x64-wide-def-blks-p blks (fx+ b 1) nb))))))
 ;; Names the first place where air-fn would pass a 256-bit vector across a function boundary, or returns nil.
 (def xa-be-x64-wide-abi-site (air-fn)
-  (let ((valtbl (xa-air-fn-valtbl air-fn)) (blks (xa-air-fn-blocks air-fn)))
+  (let ((blks (xa-air-fn-blocks air-fn)))
     (cond ((xa-be-x64-wide-params-p (xa-air-fn-params air-fn)) "a parameter")
           ((xa-be-x64-wide-tys-p (xa-air-fn-rets air-fn)) "a return value")
-          (t (xa-be-x64-wide-abi-blks blks 0 (xa-air-v-nblks blks) valtbl)))))
+          ((not (xa-be-x64-wide-def-blks-p blks 0 (xa-air-v-nblks blks))) nil)
+          (t (xa-be-x64-wide-abi-blks blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl air-fn))))))
 ;; Scans blocks b..nb-1 for a call, tail-call or return that would carry a 256-bit vector; returns its description.
 (def- xa-be-x64-wide-abi-blks (blks b nb valtbl)
   (if (fx>= b nb) nil

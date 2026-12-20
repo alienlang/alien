@@ -2593,3 +2593,119 @@
         (append (xa-air-opt-bigo-order-checks)
           (append (xa-air-opt-bigo-brs-checks) (xa-air-opt-gvn-legacy-av-checks)))))
     nil))
+
+;; Handler-free `h.case` arm entering a join reachable via normal edges: R3 pred-st-fwd must NOT rewrite the join
+;; without updating the `h.case` arm, R2 GVN must NOT reuse a non-dominating value across the `h.case` arm, and R7
+;; join-kind must NOT stamp a kind across the `h.case` arm.
+(def xa-air-opt-st-w1-hcase-join-p ()
+  (let* ((src (cat "(air-module m\n"
+                   "  (func f ((c b1) (b val ((kind u8-vec))) (u val) (x i64) (y i64) (v1 i32) (v2 i32)) -> (i32)\n"
+                   "    (attrs (effects read write) loop-opt)\n"
+                   "    (block e ((c b1) (b val ((kind u8-vec))) (u val) (x i64) (y i64) (v1 i32) (v2 i32))\n"
+                   "      (h.case u (foo (j u)) (default (j u)))\n"
+                   "      (br c p1 p2))\n"
+                   "    (block p1 ()\n"
+                   "      (= (s1 i64) (l.add x y))\n"
+                   "      (l.store (type i32) b (i 11) v1)\n"
+                   "      (jump (j b)))\n"
+                   "    (block p2 ()\n"
+                   "      (= (s2 i64) (l.add x y))\n"
+                   "      (l.store (type i32) b (i 11) v2)\n"
+                   "      (jump (j b)))\n"
+                   "    (block j ((jp val))\n"
+                   "      (= (s3 i64) (l.add x y))\n"
+                   "      (= (ld i32) (l.load (type i32) b (i 11)))\n"
+                   "      (= (t0 i32) (l.trunc (type i32) s3))\n"
+                   "      (= (r i32) (l.add ld t0))\n"
+                   "      (ret r))))\n"))
+         (p (xa-air-parse-str src)))
+    (if (xa-air-err-p p) nil
+      (let* ((fn0 (car (xa-air-mod-funcs (cdr p))))
+             (fn1 (xa-air-opt-r3-pred-st-fwd-fn fn0))
+             (fn2 (xa-air-opt-r2-gvn-fn fn1))
+             (fn3 (xa-air-opt-r7-join-kind-fn fn2))
+             (jb (vec-ref (xa-air-fn-blocks fn3) 3))
+             (jinsts (xa-air-blk-insts jb))
+             (jps (xa-air-blk-params jb)))
+        (and (fx= (xa-list-len jps) 1)
+             (null (xa-air-v-param-facts (car jps)))
+             (fx= (xa-air-opt-st-count-op-insts jinsts 0 (vec-len jinsts) "l.load" 0) 1)
+             (fx= (xa-air-opt-st-count-op-insts jinsts 0 (vec-len jinsts) "l.add" 0) 2))))))
+
+;; Handler-free `h.case` bypassing a branch into join `j`: `xa-air-opt-l-dom-prop-core` must NOT fold `j`'s
+;; `l.ult x 20` branch using `c`'s path fact (Sol Round-2 H1 7-block reproducer).
+(def xa-air-opt-st-w1-hcase-domprop-p ()
+  (let* ((src (cat "(air-module m\n"
+                   "  (func f ((u val) (x i64)) -> (i64) (attrs (effects trap) loop-opt)\n"
+                   "    (block e ((u val) (x i64)) (h.case u (foo (j u)) (default (a))) (jump a))\n"
+                   "    (block a () (= (small b1) (l.ult x (i 20))) (br small c d))\n"
+                   "    (block c () (jump (j u)))\n"
+                   "    (block d () (ret (i 2)))\n"
+                   "    (block j ((jp val)) (= (small2 b1) (l.ult x (i 20))) (br small2 yes no))\n"
+                   "    (block yes () (ret (i 1)))\n"
+                   "    (block no () (ret (i 0)))))\n"))
+         (p (xa-air-parse-str src)))
+    (if (xa-air-err-p p) nil
+      (let* ((fn0 (car (xa-air-mod-funcs (cdr p))))
+             (fn1 (xa-air-opt-l-dom-prop-core fn0))
+             (bi1 (xa-air-fn-blkidx fn1))
+             (jid (get bi1 "j"))
+             (noid (get bi1 "no"))
+             (jb (if (null jid) nil (vec-ref (xa-air-fn-blocks fn1) jid))))
+        (and (not (null jb)) (not (null noid))
+             (equal (str (xa-air-term-op (xa-air-blk-term jb))) "br"))))))
+
+;; Same-source `h.case` + `br` into `j` (`e -> j` via `h.case` AND `e -> j` via `br small j d`):
+;; `xa-air-opt-l-dom-prop-core` must NOT propagate the `br` true-arm fact into `j` (Sol Round-3 H1 6-block reproducer).
+(def xa-air-opt-st-w1-hcase-same-src-p ()
+  (let* ((src (cat "(air-module m\n"
+                   "  (func f ((u val) (x i64)) -> (i64) (attrs (effects trap) loop-opt)\n"
+                   "    (block e ((u val) (x i64)) (= (small b1) (l.ult x (i 20))) (h.case u (foo (j u)) (default (d))) (br small (j u) d))\n"
+                   "    (block d () (ret (i 2)))\n"
+                   "    (block j ((jp val)) (br small yes no))\n"
+                   "    (block yes () (ret (i 1)))\n"
+                   "    (block no () (ret (i 0)))))\n"))
+         (p (xa-air-parse-str src)))
+    (if (xa-air-err-p p) nil
+      (let* ((fn0 (car (xa-air-mod-funcs (cdr p))))
+             (fn1 (xa-air-opt-l-dom-prop-core fn0))
+             (bi1 (xa-air-fn-blkidx fn1))
+             (jid (get bi1 "j"))
+             (noid (get bi1 "no"))
+             (jb (if (null jid) nil (vec-ref (xa-air-fn-blocks fn1) jid))))
+        (and (not (null jb)) (not (null noid))
+             (equal (str (xa-air-term-op (xa-air-blk-term jb))) "br"))))))
+
+;; Symbol-form lone `l.alloc` carrying a stale `alloc-batch-member` attr must be stripped by `xa-air-opt-l-coalesce-blk`.
+(def xa-air-opt-st-w1-sym-batch-strip-p ()
+  (let* ((ins (xa-air-mk-inst (list (list "p" "ptr")) 'l.alloc (list (xa-air-iop 24) (xa-air-iop 6152))
+                nil nil (list "alloc-batch-member")))
+         (blk (xa-air-mk-blk 0 "e" nil (vec ins) (xa-air-mk-term "ret" (list (xa-air-vop "p")) nil nil) nil))
+         (res (xa-air-opt-l-coalesce-blk blk))
+         (nins (vec-ref (xa-air-blk-insts (car res)) 0)))
+    (and (cdr res) (not (xa-air-v-has-attr-p (xa-air-inst-attrs nins) "alloc-batch-member")))))
+
+;; `xa-air-opt-l-dp-pred-counts` must ADD +2 on `"handler"` blocks rather than clobbering prior edges from `0..b-1`.
+(def xa-air-opt-st-w1-dp-pc-handler-add-p ()
+  (let* ((src (cat "(air-module m\n"
+                   "  (func f ((c b1)) -> (i64)\n"
+                   "    (block e ((c b1))\n"
+                   "      (h.catch.enter (blk h))\n"
+                   "      (br c a h))\n"
+                   "    (block a ()\n"
+                   "      (jump h))\n"
+                   "    (block h () (attrs handler)\n"
+                   "      (ret (i 0)))))\n"))
+         (p (xa-air-parse-str src)))
+    (if (xa-air-err-p p) nil
+      (let* ((fn0 (car (xa-air-mod-funcs (cdr p))))
+             (blks (xa-air-fn-blocks fn0))
+             (bi (xa-air-fn-blkidx fn0))
+             (pm (xa-air-opt-l-dp-pred-counts blks 0 (vec-len blks) bi (map)))
+             (pm-lp (xa-air-opt-l-dp-pred-counts-lp blks 0 (vec-len blks) bi (map))))
+        (and (equal (get pm 2) 5) (equal (get pm-lp 2) 5))))))
+
+;; Verified register-only FP/SIMD op 86 (`addsd-xx`) must pass x86-64 frame compaction with zero callee-saved GPR mask.
+(def xa-air-opt-st-w1-crf-fp-op86-p ()
+  (let ((ins (list 86 0 1)))
+    (and (not (xa-be-x64-crf-bad-ins-p ins)) (fx= (xa-be-x64-crf-ins-cs-mask ins) 0))))

@@ -1019,7 +1019,18 @@
               (t
                (let ((em1 (xa-be-a64-peep-record-edge tgt copy-m and-m slot-m ext-m kt cmp-sig mvclr-p back-m edge-m)))
                  (xa-be-a64-peep-run-r6 r1 cfg safe-slot-min fpd-env fpd1 nil nil nil nil nil (cons nil nil) nil nil em1 (cons ins acc)))))))
-         (else (xa-be-a64-peep-run-r6-g2 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1)))))))
+         ((bcond cbz cbnz tbz tbnz)
+          (xa-be-a64-peep-run-r6-g2 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
+         ((cmp-i tst-bm cmp-r tst-r cmn-i cmp-i12 cmn-i12 tst-bm0 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr)
+          (xa-be-a64-peep-run-r6-g3 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
+         ((add-i sub-i ubfm sbfm)
+          (xa-be-a64-peep-run-r6-g4 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
+         ((ldur-x stur-x and-bm mul and-bm0 ldur-q stur-q cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s)
+          (xa-be-a64-peep-run-r6-g5 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
+         ((ldr-x bl ret adr-lbl adr-ldr-x cset csel sub-r orr-r and-r eor-r movk adr-lbl-add ldr-rx ldr-w ldur-w ldr-b ldur-b)
+          (xa-be-a64-peep-run-r6-g7 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1))
+         (else
+          (xa-be-a64-peep-run-r6-g6 cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p edge-m acc ins r1 op slot-m qslot-m fpd1)))))))
 
 ;; Dispatch group 2 of `xa-be-a64-peep-run-r6` covering the `bcond cbz cbnz tbz tbnz` arm, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g3`.
@@ -1950,99 +1961,114 @@
 (def- xa-be-a64-peep-bl-use (lbl bl-use trap-live call-use-m)
   (cond
     ((xa-be-a64-peep-noreturn-trap-p lbl) trap-live)
-    ((and (not (null call-use-m)) (has call-use-m lbl))
-     (let ((v (get call-use-m lbl))) (fxor (fxand bl-use 536346624) (if (pairp v) (car v) v))))
-    ((equal lbl "rt_tail_guard_chk") (fxor trap-live 2048))
-    (t (let ((rm (xa-be-a64-peep-rt-arity-mask lbl))) (if (fx>= rm 0) (fxor (fxand bl-use 536346624) rm) bl-use)))))
+    (t
+     (let ((v (if (null call-use-m) nil (get call-use-m lbl))))
+       (cond
+         ((not (null v)) (fxor (fxand bl-use 536346624) (if (pairp v) (car v) v)))
+         ((equal lbl "rt_tail_guard_chk") (fxor trap-live 2048))
+         (t (let ((rm (xa-be-a64-peep-rt-arity-mask lbl))) (if (fx>= rm 0) (fxor (fxand bl-use 536346624) rm) bl-use))))))))
 
-;; Return packed 58-bit fixnum `(use-mask | (def-mask << 29))` for one AArch64 IR instruction (zero allocation).
+;; Cold fallback of `xa-be-a64-peep-live-ud` for infrequent AArch64 opcodes (atomics, FP/SIMD, barriers, wide shifts).
+(def- xa-be-a64-peep-live-ud-cold (ins op bl-use)
+  (case op
+    ((ldr-w ldur-w ldr-b ldur-b adds-i subs-i add-i12 sub-i12 adds-i12 subs-i12 and-bm0 orr-bm0 eor-bm0
+      mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
+      ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldrsb-x ldursb-x
+      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+     (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+    ((str-w stur-w str-b stur-b str-h stur-h
+      cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
+      stlr-x stlr-w stlr-h stlr-b)
+     (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))))
+    ((b-far bcond-far brk nop
+      dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex align8 align16 align32)
+     0)
+    ((mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
+      fmov-xd fmov-xs fcvtzs-xd
+      v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
+     (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
+    ((cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm0
+      cbz-far cbnz-far tbz-far tbnz-far br
+      dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg)
+     (xa-be-a64-peep-gbit (cadr ins)))
+    ((lslv lsrv asrv adds-r subs-r add-ext sub-ext
+      add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+      bic-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+      smulh umulh sdiv udiv udiv32 rorv rorv32 csinc csinv csneg
+      ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
+      stlxr-x stlxr-w stlxr-h stlxr-b)
+     (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
+       (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+    ((str-rx str-rw str-rh str-rb)
+     (fxor (xa-be-a64-peep-gbit (cadr ins))
+       (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
+    (stp-pre
+     (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
+             (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+       (fxshl (xa-be-a64-peep-gbit (nth 3 ins)) 29)))
+    (ldp-post
+     (fxor (xa-be-a64-peep-gbit (nth 3 ins))
+       (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins))
+                (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+         29)))
+    (adr-str-x (fxor (xa-be-a64-peep-gbit (cadr ins)) (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
+    ((cmp-sp fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
+     (xa-be-a64-peep-gbit (nth 2 ins)))
+    ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq)
+     (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+    ((madd msub)
+     (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins))
+             (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))
+       (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+    ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (xa-be-a64-peep-gbit (nth 3 ins)))
+    (blr (fxor (fxor bl-use (xa-be-a64-peep-gbit (cadr ins))) 140736951484416))
+    (svc 536871231)
+    ((casal-x casal-w casal-h casal-b)
+     (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
+             (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+       (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
+    ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+      ldsetal-x ldsetal-w ldclral-x ldclral-w)
+     (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
+       (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
+    ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
+      fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
+      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
+      v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
+      v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
+     0)
+    (else 536870911)))
+
+;; Return packed 58-bit fixnum `(use-mask | (def-mask << 29))` for one AArch64 IR instruction (hot ops first, cold split).
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex nop align8 align16 align32 brk)
-       0)
-      ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset
-        mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
-        fmov-xd fmov-xs fcvtzs-xd
-        v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
-       (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
-      (movk (xa-be-a64-peep-gbit (cadr ins)))
-      ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
-        add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
-        and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
-        ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
-        ldr-b ldur-b ldrsb-x ldursb-x
-        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+      ((ldr-x ldur-x mov-rr add-i sub-i and-bm ubfm sbfm orr-bm eor-bm)
        (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
-      ((add-r sub-r adds-r subs-r add-ext sub-ext
-        add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-        and-r bic-r orr-r eor-r orn-r
-        and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-        mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32
-        csel csinc csinv csneg
-        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx
-        stlxr-x stlxr-w stlxr-h stlxr-b)
+      ((str-x stur-x cmp-r tst-r)
+       (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))))
+      ((lbl b bcond ret) 0)
+      ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset)
+       (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
+      ((cmp-i cbz cbnz tbz tbnz tst-bm) (xa-be-a64-peep-gbit (cadr ins)))
+      (bl
+       (let* ((lbl (cadr ins))
+              (v (if (null call-use-m) nil (get call-use-m lbl)))
+              (dmask (if (pairp v) (fxshl (cdr v) 29) 140736951484416)))
+         (fxor (xa-be-a64-peep-bl-use lbl bl-use trap-live call-use-m) dmask)))
+      ((add-r sub-r ldr-rx csel and-r orr-r eor-r mul)
        (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
          (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
-      ((casal-x casal-w casal-h casal-b)
-       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
-               (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
-         (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
-      ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
-        ldsetal-x ldsetal-w ldclral-x ldclral-w)
-       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
-         (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
-      ((madd msub)
-       (fxor (fxor (xa-be-a64-peep-gbit (nth 2 ins))
-               (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))
-         (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
-      ((cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-        dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg br)
-       (xa-be-a64-peep-gbit (cadr ins)))
-      ((cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr
-        str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-        stlr-x stlr-w stlr-h stlr-b)
-       (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))))
-      ((cmp-sp fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
-       (xa-be-a64-peep-gbit (nth 2 ins)))
-      ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq)
-       (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
-      ((str-rx str-rw str-rh str-rb)
-       (fxor (xa-be-a64-peep-gbit (cadr ins))
-         (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
-      (adr-str-x (fxor (xa-be-a64-peep-gbit (cadr ins)) (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
-      (ldp-off
-       (fxor (xa-be-a64-peep-gbit (nth 3 ins))
-         (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))) 29)))
-      (ldp-post
-       (fxor (xa-be-a64-peep-gbit (nth 3 ins))
-         (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins))
-                  (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
-           29)))
       (stp-off
        (fxor (xa-be-a64-peep-gbit (cadr ins))
          (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
-      (stp-pre
-       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
-               (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
-         (fxshl (xa-be-a64-peep-gbit (nth 3 ins)) 29)))
-      ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (xa-be-a64-peep-gbit (nth 3 ins)))
-      (bl
-       (let* ((lbl (cadr ins))
-              (v (if (and (not (null call-use-m)) (has call-use-m lbl)) (get call-use-m lbl) nil))
-              (dmask (if (pairp v) (fxshl (cdr v) 29) 140736951484416)))
-         (fxor (xa-be-a64-peep-bl-use lbl bl-use trap-live call-use-m) dmask)))
-      (blr (fxor (fxor bl-use (xa-be-a64-peep-gbit (cadr ins))) 140736951484416))
-      (svc 536871231)
-      ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
-        fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-        cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di
-        v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
-        v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
-       0)
-      (else 536870911))))
+      (ldp-off
+       (fxor (xa-be-a64-peep-gbit (nth 3 ins))
+         (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))) 29)))
+      (movk (xa-be-a64-peep-gbit (cadr ins)))
+      (else (xa-be-a64-peep-live-ud-cold ins op bl-use)))))
 
 ;; Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination `0..25` is dead.
 (def xa-be-a64-peep-pure-dce-p (ins)
@@ -2087,7 +2113,7 @@
 ;; Partition `ir` into basic blocks `(bid rev-insns buse bdef succ-lbls exit-live fallthrough-p)`,
 ;; computing `buse`/`bdef` incrementally in one pass and tracking local `adr-lbl` (catch handlers) without a pre-scan.
 ;; When `raw-mv-p` is true, `(ret)` always preserves `x0..x7` (`536346879`) even if `(str-x 31 28 224)` ran earlier.
-(def xa-be-a64-peep-split-blks-ex (xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m raw-mv-p has-ladr lbl-m acc)
+(def xa-be-a64-peep-split-blks-ex (xs bid cur-rev cur-nonlbl seen-clr buse bdef bl-use trap-live call-use-m raw-mv-p has-ladr (lbl-m !map) acc)
   (if (null xs)
     (let ((acc1 (if (null cur-rev) acc (cons (list bid cur-rev buse bdef nil 536870911 nil) acc))))
       (list acc1 lbl-m has-ladr))

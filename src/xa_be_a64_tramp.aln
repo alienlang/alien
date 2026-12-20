@@ -470,6 +470,13 @@
     (t
      (let* ((f (car xs)) (op (car f)))
        (case op
+         ((load loadx store storex vload vstore set! + - * / and or xor shl shr sar
+           == != < <= > >= u< u<= u> u>= i64->ptr ptr->i64 val->i64 i64->val
+           call call-void call-clo tc-load tc-store hp-get hp-set hl-get hl-set
+           data sym-addr select popcnt ctz clz zext sext trunc umulh smulh ptr+
+           memcpy memset fix-word nil true f64->bits bits->f64 f+ f- f* f/ f< f<= f> f>= f== f-ord
+           f32->f64 f64->f32 sys sys-void load-acq store-rel cmpxchg xadd fence break continue)
+          (xa-be-a64-rt-sv-body (cdr xs) next deps fn-lbl-map))
          (ret (if (pairp (cddr f)) nil (xa-be-a64-rt-sv-body (cdr xs) next deps fn-lbl-map)))
          (tailcall-clo nil)
          (tailcall
