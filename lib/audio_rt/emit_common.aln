@@ -7,7 +7,10 @@
     cnt-step-kind find-reset-init reset-val-bits count-reset-run
     bit-eq-flit-p expr-bit-eq-p expr-o1-bit-eq-p denan-match-bound zero-guard-f32-p
     precompute-step-safe-outs safe-in-ports-for-wires collect-xf-steps
-    prog-finite-regions prog-finite-delays
+    prog-finite-regions prog-finite-delays prog-base-nn nn-merge-safe-ins
+    expr-facts-mask expr-non-nan-p expr-in-s14-p expr-in-i32-range-p expr-finite-p
+    expr-safe-in-p expr-safe32-noop-p nn-update-var stmts-collect-nn step-outs-non-nan expr-has-div-p
+    unwrap-elided-expr direct-leaf-p copy-prop-xvar-stmts
     reserved-ib-name-p promo-delays-ok-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
 
   (import audio_rt.ir :as ir)
@@ -439,4 +442,833 @@
     (let* ((k (sc/program-kernel p))
            (rm (index-reset-inits (sc/program-resets p) (map)))
            (bad-d (cdr (scan-steps-fin-writes (ir/kernel-steps k) (map) (map)))))
-      (collect-fin-dls rm (sc/program-delays p) bad-d (map)))))
+      (collect-fin-dls rm (sc/program-delays p) bad-d (map))))
+
+  ;; ---- Shared Static IEEE-754 Finiteness, Range, Non-NaN & `safe32` No-Op Fact Analysis ----
+
+  ;; Build initial `nn` map seeded with statically proven-finite `KState`/`KConst` regions and delay lines.
+  (def prog-base-nn ((p sc/Program)) -> (map str bool)
+    (let* ((m1 (map-fold (lambda ((acc (map str bool)) (rn str) (_ bool)) -> (map str bool)
+                           (map-put acc (cat "__freg_" rn) t))
+                         (map) (prog-finite-regions p))))
+      (map-fold (lambda ((acc (map str bool)) (ln str) (_ bool)) -> (map str bool)
+                  (map-put acc (cat "__fdl_" ln) t))
+                m1 (prog-finite-delays p))))
+
+  ;; Merge statically proven `safe32` input port flags `pm` (`port -> bool`) into `nn` under `"__safe_in_<pt>"`.
+  (def nn-merge-safe-ins ((nn (map str bool)) (pm (map i64 bool))) -> (map str bool)
+    (if (fx= (len pm) 0) nn
+      (map-fold (lambda ((acc (map str bool)) (pt i64) (ok bool)) -> (map str bool)
+                  (if ok (map-put acc (cat "__safe_in_" (str pt)) t) acc))
+                nn pm)))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite (not Inf/NaN).
+  (def- f32-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+
+  ;; True when IEEE-754 f64 value `v` is finite (not Inf/NaN).
+  (def- f64-finite-p ((v f64)) -> bool (and (f64= v v) (f64= (f64- v v) 0.0)))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^30, +2^30]`.
+  (def- f32-safe-i32-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 157))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^12, +2^12]` (`|x| < 4096`).
+  (def- f32-safe-s12-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 139))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and within `[-2^14, +2^14]` (`|x| < 16384`).
+  (def- f32-safe-s14-p ((bits i64)) -> bool (fx< (fxand (fxshr bits 23) 255) 141))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite with `|x| <= 1.0`.
+  (def- f32-unit-p ((bits i64)) -> bool (fx<= (fxand bits 2147483647) 1065353216))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite and `>= 1.0`.
+  (def- f32-ge-one-p ((bits i64)) -> bool
+    (let ((u (fxand bits 4294967295))) (and (fx>= u 1065353216) (fx< u 2139095040))))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is positive finite and `>= 1e-4`.
+  (def- f32-pos-eps-p ((bits i64)) -> bool
+    (let ((u (fxand bits 4294967295))) (and (fx>= u 953267991) (fx< u 2139095040))))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite with `|x| <= 125.0`.
+  (def- f32-e125-p ((bits i64)) -> bool (fx<= (fxand bits 2147483647) 1123680256))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is finite in `[-125.0, 0.0]`.
+  (def- f32-nonpos-e125-p ((bits i64)) -> bool
+    (let ((u (fxand bits 4294967295)) (a (fxand bits 2147483647)))
+      (or (fx= a 0) (and (not (fx= (fxand u 2147483648) 0)) (fx<= a 1123680256)))))
+
+  ;; True when IEEE-754 f32 bit pattern `bits` is exact `+0.0` or normal `>= 2^-100` (`safe32` is bit-exact noop).
+  (def- f32-safe-const-p ((bits i64)) -> bool
+    (let ((u (fxand bits 4294967295)) (a (fxand bits 2147483647)))
+      (or (fx= u 0) (and (fx>= a 226492416) (fx< a 2139095040)))))
+
+  ;; True when `ty` is `TF32` or `TF32x4` (both use IEEE-754 binary32 lanes).
+  (def- f32-or-v4-ty-p ((ty ir/Ty)) -> bool
+    (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+
+  ;; Close monotonicity implications among `expr-facts-mask` bits in O(1):
+  ;; bits: 0=NN 1=FIN 2=I32 3=S14 4=S12 5=E125 6=NPE 7=UNIT 8=U12 9=GE1 10=POS 11=S12S2; 13..21=LO-CLAMP 23..31=HI-CLAMP.
+  (def- facts-close ((m i64)) -> i64
+    (let* ((m1 (if (not (fx= (fxand m 256) 0)) (fxor m 544) m))
+           (m2 (if (not (fx= (fxand m1 192) 0)) (fxor m1 32) m1))
+           (m3 (if (not (fx= (fxand m2 512) 0)) (fxor m2 1026) m2))
+           (m4 (if (not (fx= (fxand m3 1024) 0)) (fxor m3 2) m3))
+           (m5 (if (not (fx= (fxand m4 32) 0)) (fxor m4 16) m4))
+           (m6 (if (not (fx= (fxand m5 16) 0)) (fxor m5 8) m5))
+           (m7 (if (not (fx= (fxand m6 8) 0)) (fxor m6 4) m6))
+           (m8 (if (not (fx= (fxand m7 4) 0)) (fxor m7 2) m7)))
+      (if (not (fx= (fxand m8 2) 0)) (fxor m8 1) m8)))
+
+  ;; True when `e` is an `XIn` port proven `safe32` from an upstream step's `SOut`.
+  (def expr-safe-in-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (match e ((ir/XIn pt) (or (map-get nn (cat "__safe_in_" (str pt))) nil)) (_ nil)))
+
+  ;; True when `i32` expr `e` is `(IOr (IAnd _ m) c)` with exponent bits cleared by `m` and `exp <= 139` (`|f| < 8192`).
+  (def- i32-bits-s14-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XIBin (ir/IOr) (ir/TI32) (ir/XIBin (ir/IAnd) (ir/TI32) _ (ir/XInt (ir/TI32) m)) (ir/XInt (ir/TI32) c))
+       (and (fixnump m) (fixnump c)
+            (fx= (fxand m 2139095040) 0)
+            (fx<= (fxand c 2139095040) 1166016512)))
+      (_ nil)))
+
+  ;; True when `i32` expr `e` (or a tracked `XVar`) guarantees `BitsIF(e)` is finite in `[-8192, 8192]`.
+  (def- bits-if-s14-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (or (i32-bits-s14-p e)
+        (match e
+          ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bfin_" nm)) nil)))
+          (_ nil))))
+
+  ;; True when `i32` expr `e` guarantees `BitsIF(e)` is finite in `[1.0, 2.0)` (sign=0, exp=127).
+  (def- i32-bits-unit12-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XIBin (ir/IOr) (ir/TI32) (ir/XIBin (ir/IAnd) (ir/TI32) _ (ir/XInt (ir/TI32) m)) (ir/XInt (ir/TI32) c))
+       (and (fixnump m) (fixnump c)
+            (fx= (fxand m 4286578688) 0)
+            (fx= (fxand c 4286578688) 1065353216)))
+      (_ nil)))
+
+  ;; True when `i32` expr `e` guarantees `BitsIF(e)` is finite in `[1.0, 8192.0)` (sign=0, exp in `127..139`).
+  (def- i32-bits-pos1-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XIBin (ir/IOr) (ir/TI32) (ir/XIBin (ir/IAnd) (ir/TI32) _ (ir/XInt (ir/TI32) m)) (ir/XInt (ir/TI32) c))
+       (and (fixnump m) (fixnump c)
+            (fx= (fxand m 4286578688) 0)
+            (let ((ce (fxand c 4286578688))) (and (fx>= ce 1065353216) (fx<= ce 1166016512)))))
+      (_ nil)))
+
+  ;; Strictly node-budgeted structural bit-equality on expressions (`rem` caps total node comparisons; `(eq a b)` is O(1)).
+  (def- expr-eq-b ((a ir/Expr) (b ir/Expr) (rem i64)) -> (values bool i64)
+    (cond
+      ((eq a b) (values t rem))
+      ((fx<= rem 0) (values nil 0))
+      (t
+       (let ((r1 (fx- rem 1)))
+         (match a
+           ((ir/XVar n1) (values (match b ((ir/XVar n2) (equal n1 n2)) (_ nil)) r1))
+           ((ir/XF32 u1) (values (match b ((ir/XF32 u2) (fx= (fxand u1 4294967295) (fxand u2 4294967295))) (_ nil)) r1))
+           ((ir/XInt t1 v1) (values (match b ((ir/XInt t2 v2) (and (equal t1 t2) (equal v1 v2))) (_ nil)) r1))
+           ((ir/XIn p1) (values (match b ((ir/XIn p2) (fx= p1 p2)) (_ nil)) r1))
+           ((ir/XSplat t1 x1)
+            (match b
+              ((ir/XSplat t2 x2) (if (equal t1 t2) (expr-eq-b x1 x2 r1) (values nil r1)))
+              (_ (values nil r1))))
+           ((ir/XExtract t1 l1 x1)
+            (match b
+              ((ir/XExtract t2 l2 x2) (if (and (equal t1 t2) (fx= l1 l2)) (expr-eq-b x1 x2 r1) (values nil r1)))
+              (_ (values nil r1))))
+           ((ir/XFUn o1 t1 x1)
+            (match b
+              ((ir/XFUn o2 t2 x2) (if (and (equal o1 o2) (equal t1 t2)) (expr-eq-b x1 x2 r1) (values nil r1)))
+              (_ (values nil r1))))
+           ((ir/XFBin o1 t1 x1 y1)
+            (match b
+              ((ir/XFBin o2 t2 x2 y2)
+               (if (and (equal o1 o2) (equal t1 t2))
+                 (bind (ok1 r2) (expr-eq-b x1 x2 r1) (if ok1 (expr-eq-b y1 y2 r2) (values nil r2)))
+                 (values nil r1)))
+              (_ (values nil r1))))
+           ((ir/XGuard t1 x1 y1)
+            (match b
+              ((ir/XGuard t2 x2 y2)
+               (if (equal t1 t2)
+                 (bind (ok1 r2) (expr-eq-b x1 x2 r1) (if ok1 (expr-eq-b y1 y2 r2) (values nil r2)))
+                 (values nil r1)))
+              (_ (values nil r1))))
+           (_ (values nil r1)))))))
+
+  ;; Budgeted bitmask for direct `CvtFI32` truncation of an `e125`/`npe125` float (`1` = `[-125,125]`, `2` = `[-125,0]`).
+  (def- i32-e125-trunc-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
+    (if (fx<= rem 0) (values 0 0)
+      (let ((r1 (fx- rem 1)))
+        (match e
+          ((ir/XVar nm)
+           (values
+             (if (reserved-ib-name-p nm) 0
+               (fxor (if (or (map-get nn (cat "__ie125t_" nm)) nil) 1 0)
+                     (if (or (map-get nn (cat "__inpe125t_" nm)) nil) 2 0)))
+             r1))
+          ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) a)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (values (fxor (if (not (fx= (fxand ma 32) 0)) 1 0)
+                           (if (not (fx= (fxand ma 64) 0)) 2 0)) r2)))
+          (_ (values 0 r1))))))
+
+  ;; Budgeted bitmask for `i32` exponent-range facts (`1` = trunc `[-125,125]`, `2` = trunc `[-125,0]`,
+  ;; `4` = floor-or-trunc `[-126,125]`, `8` = floor-or-trunc `[-126,0]`).
+  (def- i32-e125-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
+    (if (fx<= rem 0) (values 0 0)
+      (let ((r1 (fx- rem 1)))
+        (match e
+          ((ir/XVar nm)
+           (values
+             (if (reserved-ib-name-p nm) 0
+               (let* ((t1 (if (or (map-get nn (cat "__ie125t_" nm)) nil) 1 0))
+                      (t2 (if (or (map-get nn (cat "__inpe125t_" nm)) nil) 2 0))
+                      (f1 (if (or (not (fx= t1 0)) (map-get nn (cat "__ie125_" nm)) nil) 4 0))
+                      (f2 (if (or (not (fx= t2 0)) (map-get nn (cat "__inpe125_" nm)) nil) 8 0)))
+                 (fxor t1 (fxor t2 (fxor f1 f2)))))
+             r1))
+          ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) _)
+           (bind (tm r2) (i32-e125-trunc-mask-b nn e r1)
+             (values (fxor tm (fxshl tm 2)) r2)))
+          ((ir/XSelect (ir/TI32) _ th b)
+           (if (fx< r1 2) (values 0 0)
+             (let ((r2 (fx- r1 2)))
+               (match th
+                 ((ir/XIBin (ir/ISubW) (ir/TI32) a (ir/XInt (ir/TI32) 1))
+                  (bind (eq? r3) (expr-eq-b a b r2)
+                    (if eq?
+                      (bind (tm r4) (i32-e125-trunc-mask-b nn a r3) (values (fxshl tm 2) r4))
+                      (values 0 r3))))
+                 (_ (values 0 r2))))))
+          (_ (values 0 r1))))))
+
+  ;; Budgeted wrapper for `i32-e125-mask` (`<= 32` AST node visits).
+  (def- i32-e125-mask ((nn (map str bool)) (e ir/Expr)) -> i64
+    (bind (m _r) (i32-e125-mask-b nn e 32) m))
+
+  ;; Budgeted bitmask for `((kf + 127) << 23)` exponent shifts: pre-charges matched nodes against `rem`.
+  (def- i32-exp-shift-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
+    (if (fx< rem 4) (values 0 0)
+      (let ((r1 (fx- rem 4)))
+        (match e
+          ((ir/XIBin (ir/IShl) (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) k (ir/XInt (ir/TI32) 127)) (ir/XInt (ir/TI32) 23))
+           (i32-e125-mask-b nn k r1))
+          (_ (values 0 r1))))))
+
+  ;; Budgeted wrapper for `i32-exp-shift-mask` (`<= 32` AST node visits).
+  (def- i32-exp-shift-mask ((nn (map str bool)) (e ir/Expr)) -> i64
+    (bind (m _r) (i32-exp-shift-mask-b nn e 32) m))
+
+  ;; Compute `expr-facts-mask` for an `XF32` constant bit pattern in O(1).
+  (def- f32-const-facts ((bits i64)) -> i64
+    (if (not (f32-finite-p bits)) 0
+      (facts-close
+        (fxor 2
+          (fxor (if (f32-safe-i32-p bits) 4 0)
+            (fxor (if (f32-safe-s14-p bits) 8 0)
+              (fxor (if (f32-safe-s12-p bits) 16 0)
+                (fxor (if (f32-e125-p bits) 32 0)
+                  (fxor (if (f32-nonpos-e125-p bits) 64 0)
+                    (fxor (if (f32-unit-p bits) 128 0)
+                      (fxor (if (f32-ge-one-p bits) 512 0)
+                            (if (f32-pos-eps-p bits) 1024 0))))))))))))
+
+  ;; Compute `expr-facts-mask` for an `XVar` lookup in `nn` in O(1).
+  (def- var-facts ((nn (map str bool)) (nm str)) -> i64
+    (if (reserved-ib-name-p nm) 0
+      (facts-close
+        (fxor (if (or (map-get nn nm) nil) 1 0)
+          (fxor (if (or (map-get nn (cat "__fin_" nm)) nil) 2 0)
+            (fxor (if (or (map-get nn (cat "__i32_" nm)) nil) 4 0)
+              (fxor (if (or (map-get nn (cat "__s14_" nm)) nil) 8 0)
+                (fxor (if (or (map-get nn (cat "__s12_" nm)) nil) 16 0)
+                  (fxor (if (or (map-get nn (cat "__e125_" nm)) nil) 32 0)
+                    (fxor (if (or (map-get nn (cat "__npe125_" nm)) nil) 64 0)
+                      (fxor (if (or (map-get nn (cat "__unit_" nm)) nil) 128 0)
+                        (fxor (if (or (map-get nn (cat "__u12_" nm)) nil) 256 0)
+                          (fxor (if (or (map-get nn (cat "__ge1_" nm)) nil) 512 0)
+                                (if (or (map-get nn (cat "__pos_" nm)) nil) 1024 0))))))))))))))
+
+  ;; Compute `expr-facts-mask` for `FPmin`/`FPmax` from already-computed child masks `ma`, `mb` in O(1).
+  (def- facts-minmax ((op ir/FBin) (ty ir/Ty) (ma i64) (mb i64)) -> i64
+    (let* ((nn-a (not (fx= (fxand ma 1) 0))) (nn-b (not (fx= (fxand mb 1) 0)))
+           (fin-a (not (fx= (fxand ma 2) 0))) (fin-b (not (fx= (fxand mb 2) 0)))
+           (base (if (and nn-a nn-b) 1 0)))
+      (if (not (f32-or-v4-ty-p ty)) base
+        (let* ((both-iv (fxand (fxand ma mb) 1788))
+               (fin-out (if (and fin-a fin-b) 2 0)))
+          (if (equal op (ir/FPmax))
+            (let* ((hi-a (fxand (fxshr ma 21) 1788)) (hi-b (fxand (fxshr mb 21) 1788))
+                   (clamped (fxor (fxand mb hi-a) (fxand ma hi-b)))
+                   (lo-out (fxshl (fxor (if nn-a (fxand mb 1788) 0) (if nn-b (fxand ma 1788) 0)) 11))
+                   (ge1 (if (or (and (not (fx= (fxand ma 512) 0)) fin-b)
+                                (and (not (fx= (fxand mb 512) 0)) fin-a)) 512 0))
+                   (pos (if (or (and (not (fx= (fxand ma 1024) 0)) fin-b)
+                                (and (not (fx= (fxand mb 1024) 0)) fin-a)) 1024 0)))
+              (fxor (facts-close (fxor base (fxor fin-out (fxor both-iv (fxor clamped (fxor ge1 pos)))))) lo-out))
+            (let* ((lo-a (fxand (fxshr ma 11) 1788)) (lo-b (fxand (fxshr mb 11) 1788))
+                   (clamped (fxor (fxand mb lo-a) (fxand ma lo-b)))
+                   (hi-out (fxshl (fxor (if nn-a (fxand mb 1788) 0) (if nn-b (fxand ma 1788) 0)) 21)))
+              (fxor (facts-close (fxor base (fxor fin-out (fxor both-iv clamped)))) hi-out)))))))
+
+  ;; Compute `expr-facts-mask` for `XFBin` from precomputed child masks `ma`, `mb`, charging `rem` for any equality check.
+  (def- facts-fbin-b ((op ir/FBin) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (ma i64) (mb i64) (rem i64)) -> (values i64 i64)
+    (cond
+      ((or (equal op (ir/FPmin)) (equal op (ir/FPmax))) (values (facts-minmax op ty ma mb) rem))
+      ((not (f32-or-v4-ty-p ty)) (values 0 rem))
+      ((or (equal op (ir/FAdd)) (equal op (ir/FSub)))
+       (let* ((is-sub (equal op (ir/FSub)))
+              (i32-ab (and (not (fx= (fxand ma 4) 0)) (not (fx= (fxand mb 4) 0))))
+              (s14-ab (and (not (fx= (fxand ma 8) 0)) (not (fx= (fxand mb 8) 0))))
+              (s12-ab (and (not (fx= (fxand ma 16) 0)) (not (fx= (fxand mb 16) 0))))
+              (s12-3 (or (and (not (fx= (fxand ma 2048) 0)) (not (fx= (fxand mb 16) 0)))
+                         (and (not (fx= (fxand ma 16) 0)) (not (fx= (fxand mb 2048) 0)))))
+              (e125-ab (and (not (fx= (fxand ma 32) 0)) (not (fx= (fxand mb 32) 0))))
+              (cvts-b (and (not (fx= (fxand ma 4) 0))
+                           (match b ((ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) _) t) (_ nil))))
+              (ge1-add (and (not is-sub) s14-ab (not (fx= (fxand ma 512) 0)) (not (fx= (fxand mb 512) 0))))
+              (unit-sub
+                (and is-sub
+                     (or (and (not (fx= (fxand ma 256) 0))
+                              (match b ((ir/XF32 bits) (fx= (fxand bits 4294967295) 1065353216)) (_ nil)))
+                         (and (match a ((ir/XF32 bits) (fx= (fxand bits 4294967295) 1065353216)) (_ nil))
+                              (match b
+                                ((ir/XFBin (ir/FDiv) _ (ir/XF32 nbits) _)
+                                 (and (fx= (fxand nbits 4294967295) 1065353216) (not (fx= (fxand mb 128) 0))))
+                                (_ nil)))))))
+         (values
+           (fxor
+             (facts-close
+               (fxor (if (or i32-ab cvts-b) 1 0)
+                 (fxor (if s14-ab 4 0)
+                   (fxor (if (or s12-ab s12-3) 8 0)
+                     (fxor (if e125-ab 16 0)
+                       (fxor (if ge1-add 512 0) (if unit-sub 128 0)))))))
+             (if s12-ab 2048 0))
+           rem)))
+      ((equal op (ir/FMul))
+       (let* ((fin-a (not (fx= (fxand ma 2) 0))) (fin-b (not (fx= (fxand mb 2) 0)))
+              (u-a (not (fx= (fxand ma 128) 0))) (u-b (not (fx= (fxand mb 128) 0)))
+              (i32-ab (and (not (fx= (fxand ma 4) 0)) (not (fx= (fxand mb 4) 0))))
+              (s14-ab (and (not (fx= (fxand ma 8) 0)) (not (fx= (fxand mb 8) 0))))
+              (s12-m (or (and u-a (not (fx= (fxand mb 32) 0))) (and (not (fx= (fxand ma 32) 0)) u-b)))
+              (fin-m (or (and fin-a u-b) (and u-a fin-b))))
+         (values
+           (facts-close
+             (fxor (if i32-ab 1 0)
+               (fxor (if fin-m 2 0)
+                 (fxor (if s14-ab 4 0)
+                   (fxor (if s12-m 16 0) (if (and u-a u-b) 128 0))))))
+           rem)))
+      ((equal op (ir/FDiv))
+       (let ((ge1-b (not (fx= (fxand mb 512) 0)))
+             (s12-div (and (not (fx= (fxand ma 16) 0)) (not (fx= (fxand mb 512) 0)))))
+         (cond
+           ((and (not (fx= (fxand ma 128) 0)) ge1-b)
+            (values (facts-close (fxor 128 (if s12-div 16 0))) rem))
+           ((and (not (fx= (fxand ma 1024) 0)) (not (fx= (fxand ma 128) 0)) (not (fx= (fxand mb 1) 0)))
+            (match b
+              ((ir/XFBin (ir/FPmax) bty x y)
+               (if (equal bty ty)
+                 (bind (ok1 r2) (expr-eq-b x a rem)
+                   (if ok1 (values (facts-close (fxor 128 (if s12-div 16 0))) r2)
+                     (bind (ok2 r3) (expr-eq-b y a r2)
+                       (values (facts-close (fxor (if ok2 128 0) (if s12-div 16 0))) r3))))
+                 (values (facts-close (if s12-div 16 0)) rem)))
+              (_ (values (facts-close (if s12-div 16 0)) rem))))
+           (t (values (facts-close (if s12-div 16 0)) rem)))))
+      (t (values 0 rem))))
+
+  ;; Compute `expr-facts-mask` for `XCvt` threading and charging the shared node-visit budget `rem`.
+  (def- facts-cvt-b ((nn (map str bool)) (op ir/Cvt) (fr ir/Ty) (to ir/Ty) (a ir/Expr) (rem i64)) -> (values i64 i64)
+    (cond
+      ((or (equal op (ir/CvtS)) (equal op (ir/CvtU)))
+       (if (and (equal op (ir/CvtS)) (equal fr (ir/TI32)) (equal to (ir/TF32)))
+         (if (fx<= rem 0)
+           (values 3 0)
+           (bind (km r2) (i32-e125-mask-b nn a rem)
+             (cond
+               ((not (fx= (fxand km 2) 0)) (values (facts-close 64) r2))
+               ((not (fx= (fxand km 1) 0)) (values (facts-close 32) r2))
+               ((not (fx= (fxand km 4) 0)) (values (facts-close 16) r2))
+               ((fx>= r2 4)
+                (let ((r3 (fx- r2 4)))
+                  (if (match a
+                        ((ir/XIBin (ir/ISubW) (ir/TI32) (ir/XIBin (ir/IShrU) (ir/TI32) _ (ir/XInt (ir/TI32) 23)) (ir/XInt (ir/TI32) 127)) t)
+                        (_ nil))
+                    (values (facts-close 16) r3)
+                    (values 3 r3))))
+               (t (values 3 r2)))))
+         (values 1 rem)))
+      ((and (equal op (ir/BitsIF)) (equal fr (ir/TI32)) (equal to (ir/TF32)))
+       (if (fx<= rem 0)
+         (values 0 0)
+         (match a
+           ((ir/XVar nm)
+            (let ((r1 (fx- rem 1)))
+              (if (reserved-ib-name-p nm)
+                (values 0 r1)
+                (let* ((u12 (or (map-get nn (cat "__bu12_" nm)) nil))
+                       (ge1 (or (map-get nn (cat "__bpos1_" nm)) nil))
+                       (unit (or (map-get nn (cat "__bexu_" nm)) nil))
+                       (s14 (or (map-get nn (cat "__bfin_" nm)) nil))
+                       (fin (or s14 (map-get nn (cat "__bex_" nm)) nil)))
+                  (values (facts-close (fxor (if u12 256 0) (fxor (if ge1 512 0) (fxor (if unit 128 0) (fxor (if s14 8 0) (if fin 2 0)))))) r1)))))
+           ((ir/XIBin (ir/IOr) (ir/TI32) lhs rhs)
+            (if (fx< rem 4)
+              (values 0 0)
+              (let ((r1 (fx- rem 4)))
+                (match lhs
+                  ((ir/XIBin (ir/IAnd) (ir/TI32) _ (ir/XInt (ir/TI32) m))
+                   (match rhs
+                     ((ir/XInt (ir/TI32) c)
+                      (if (and (fixnump m) (fixnump c))
+                        (let* ((m0 (fx= (fxand m 4286578688) 0))
+                               (ce (fxand c 4286578688))
+                               (u12 (and m0 (fx= ce 1065353216)))
+                               (ge1 (and m0 (fx>= ce 1065353216) (fx<= ce 1166016512)))
+                               (s14 (and (fx= (fxand m 2139095040) 0) (fx<= (fxand c 2139095040) 1166016512))))
+                          (values (facts-close (fxor (if u12 256 0) (fxor (if ge1 512 0) (if s14 10 0)))) r1))
+                        (values 0 r1)))
+                     (_ (values 0 r1))))
+                  (_ (values 0 r1))))))
+           ((ir/XIBin (ir/IShl) (ir/TI32) _ _)
+            (bind (em r2) (i32-exp-shift-mask-b nn a rem)
+              (let ((unit (not (fx= (fxand em 8) 0)))
+                    (fin (not (fx= (fxand em 4) 0))))
+                (values (facts-close (fxor (if unit 128 0) (if fin 2 0))) r2))))
+           (_ (values 0 (fx- rem 1))))))
+      (t (values 0 rem))))
+
+  ;; Budgeted O(1) bottom-up fact bitmask for `e` under `nn`, threading remaining AST node budget `rem` (`<= 32` nodes total).
+  ;; Returning `0` on budget exhaustion is strictly conservative (never enables an unsound elision) and prevents Θ(n^2) walks.
+  (def- expr-facts-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
+    (if (fx<= rem 0)
+      (values 0 0)
+      (let ((r1 (fx- rem 1)))
+        (match e
+          ((ir/XF32 bits) (values (f32-const-facts bits) r1))
+          ((ir/XF64 v) (values (if (f64-finite-p v) 1 0) r1))
+          ((ir/XVar nm) (values (var-facts nn nm) r1))
+          ((ir/XLoad ty rn _) (values (if (and (f32-or-v4-ty-p ty) (or (map-get nn (cat "__freg_" rn)) nil)) 3 0) r1))
+          ((ir/XDelayRead ln _) (values (if (or (map-get nn (cat "__fdl_" ln)) nil) 3 0) r1))
+          ((ir/XIn pt) (values (if (or (map-get nn (cat "__safe_in_" (str pt))) nil) 3 0) r1))
+          ((ir/XSplat ty a)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (values (if (f32-or-v4-ty-p ty) (fxand ma 2047) (fxand ma 1)) r2)))
+          ((ir/XExtract _ _ a)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (values (fxand ma 2047) r2)))
+          ((ir/XInsert ty _ a v)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (bind (mv r3) (expr-facts-mask-b nn v r2)
+               (let ((m (fxand ma mv)))
+                 (values (if (f32-or-v4-ty-p ty) (fxand m 2047) (fxand m 1)) r3)))))
+          ((ir/XGuard ty a r)
+           (bind (mr r2) (expr-facts-mask-b nn r r1)
+             (if (not (f32-or-v4-ty-p ty))
+               (values (fxand mr 1) r2)
+               (bind (ma r3) (expr-facts-mask-b nn a r2)
+                 (values (facts-close (fxor (fxand mr 3) (fxand ma 2046))) r3)))))
+          ((ir/XFUn op ty a)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (values
+               (cond
+                 ((or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)))
+                  (if (f32-or-v4-ty-p ty) (fxand ma 191) (fxand ma 1)))
+                 ((equal op (ir/FCanon)) (if (f32-or-v4-ty-p ty) (fxand ma 131) 0))
+                 (t 0))
+               r2)))
+          ((ir/XFma ty a b c)
+           (if (not (f32-or-v4-ty-p ty))
+             (values 0 r1)
+             (bind (ma r2) (expr-facts-mask-b nn a r1)
+               (bind (mb r3) (expr-facts-mask-b nn b r2)
+                 (bind (mc r4) (expr-facts-mask-b nn c r3)
+                   (let* ((i32-abc (and (not (fx= (fxand ma 4) 0)) (not (fx= (fxand mb 4) 0)) (not (fx= (fxand mc 4) 0))))
+                          (s14-abc (and (not (fx= (fxand ma 8) 0)) (not (fx= (fxand mb 8) 0)) (not (fx= (fxand mc 8) 0))))
+                          (u-a (not (fx= (fxand ma 128) 0)))
+                          (fin-f (and u-a (not (fx= (fxand mb 4) 0)) (not (fx= (fxand mc 8) 0))))
+                          (s14-f (and u-a (not (fx= (fxand mb 16) 0)) (not (fx= (fxand mc 16) 0))))
+                          (s12-f (and u-a (not (fx= (fxand mb 32) 0)) (not (fx= (fxand mc 32) 0))))
+                          (e125-f (and u-a (not (fx= (fxand mb 128) 0)) (not (fx= (fxand mc 128) 0)))))
+                     (values
+                       (facts-close
+                         (fxor (if i32-abc 1 0)
+                           (fxor (if fin-f 2 0)
+                             (fxor (if s14-abc 4 0)
+                               (fxor (if s14-f 8 0) (fxor (if s12-f 16 0) (if e125-f 32 0)))))))
+                       r4)))))))
+          ((ir/XFBin op ty a b)
+           (bind (ma r2) (expr-facts-mask-b nn a r1)
+             (bind (mb r3) (expr-facts-mask-b nn b r2)
+               (facts-fbin-b op ty a b ma mb r3))))
+          ((ir/XCvt op fr to a) (facts-cvt-b nn op fr to a r1))
+          ((ir/XSelect ty m a b) (facts-select-b nn ty m a b r1))
+          (_ (values 0 r1))))))
+
+  ;; Budgeted helper for `XSelect` fact analysis (charges all equality & child walks against `rem`).
+  (def- facts-select-b ((nn (map str bool)) (ty ir/Ty) (m ir/Expr) (a ir/Expr) (b ir/Expr) (rem i64)) -> (values i64 i64)
+    (bind (mb r2) (expr-facts-mask-b nn b rem)
+      (bind (is-dn r3)
+            (if (ir/ty-float-p ty)
+              (match m
+                ((ir/XFCmp (ir/FEq) mty x1 x2)
+                 (if (equal mty ty)
+                   (bind (e1 r2a) (expr-eq-b x1 x2 r2) (if e1 (expr-eq-b x1 a r2a) (values nil r2a)))
+                   (values nil r2)))
+                (_ (values nil r2)))
+              (values nil r2))
+        (if is-dn
+          (values (fxand mb 1) r3)
+          (bind (div-hit r4)
+                (if (and (f32-or-v4-ty-p ty) (not (fx= (fxand mb 128) 0)))
+                  (match m
+                    ((ir/XFCmp cmp cty c1 c2)
+                     (if (and (equal cty ty) (or (equal cmp (ir/FLt)) (equal cmp (ir/FLe))))
+                       (match a
+                         ((ir/XFBin (ir/FDiv) dty d1 d2)
+                          (if (equal dty ty)
+                            (bind (e1 r3a) (expr-eq-b c1 d1 r3) (if e1 (expr-eq-b c2 d2 r3a) (values nil r3a)))
+                            (values nil r3)))
+                         (_ (values nil r3)))
+                       (values nil r3)))
+                    (_ (values nil r3)))
+                  (values nil r3))
+            (if div-hit
+              (match a
+                ((ir/XFBin (ir/FDiv) _ d1 d2)
+                 (bind (m1 r5) (expr-facts-mask-b nn d1 r4)
+                   (bind (m2 r6) (expr-facts-mask-b nn d2 r5)
+                     (let* ((ge1-2 (not (fx= (fxand m2 512) 0)))
+                            (u1 (not (fx= (fxand m1 128) 0)))
+                            (p1 (not (fx= (fxand m1 1024) 0)))
+                            (u-div (or (and u1 p1) (and u1 ge1-2)))
+                            (s12-div (and (not (fx= (fxand m1 16) 0)) ge1-2))
+                            (ma (facts-close (fxor (if u-div 128 0) (if s12-div 16 0)))))
+                       (values (fxand (fxand ma mb) 2047) r6)))))
+                (_ (values 0 r4)))
+              (bind (ma r5) (expr-facts-mask-b nn a r4)
+                (values (if (f32-or-v4-ty-p ty) (fxand (fxand ma mb) 2047) (fxand (fxand ma mb) 1)) r5))))))))
+
+  ;; Strictly O(1) bounded (`<= 32` AST node visits) bottom-up fact bitmask for expression `e` under `nn`.
+  (def expr-facts-mask ((nn (map str bool)) (e ir/Expr)) -> i64
+    (bind (m _rem) (expr-facts-mask-b nn e 32) m))
+
+  ;; Sound static check: true only when `e` is guaranteed never to produce a NaN lane.
+  (def expr-non-nan-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (not (fx= (fxand (expr-facts-mask nn e) 1) 0)))
+
+  ;; True when `e` is finite and strictly inside `[-2^14, +2^14]` (`TF32`/`TF32x4`).
+  (def expr-in-s14-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (not (fx= (fxand (expr-facts-mask nn e) 8) 0)))
+
+  ;; True when `e` is finite and guaranteed strictly inside `[-2^30, +2^30]`.
+  (def expr-in-i32-range-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (not (fx= (fxand (expr-facts-mask nn e) 4) 0)))
+
+  ;; Sound static check: true when `TF32`/`TF32x4` expr `e` is guaranteed finite (safe for exact `XGuard` elision).
+  (def expr-finite-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (not (fx= (fxand (expr-facts-mask nn e) 2) 0)))
+
+  ;; Budgeted check: true when `e` is `FSub(s14, 1.0f)` charging `FSub` + literal against `rem`.
+  (def- fsub-one-s14-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values bool i64)
+    (if (fx< rem 2) (values nil 0)
+      (match e
+        ((ir/XFBin (ir/FSub) (ir/TF32) x (ir/XF32 bits))
+         (if (fx= (fxand bits 4294967295) 1065353216)
+           (bind (mx r2) (expr-facts-mask-b nn x (fx- rem 2)) (values (not (fx= (fxand mx 8) 0)) r2))
+           (values nil (fx- rem 2))))
+        (_ (values nil (fx- rem 1))))))
+
+  ;; Budgeted O(1) helper for `expr-safe32-noop-p` (`rem` strictly bounds total AST node visits to <= 16).
+  (def- expr-safe32-noop-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values bool i64)
+    (if (fx<= rem 0)
+      (values nil 0)
+      (let ((r1 (fx- rem 1)))
+        (if (expr-safe-in-p nn e)
+          (values t r1)
+          (match e
+            ((ir/XF32 bits) (values (f32-safe-const-p bits) r1))
+            ((ir/XSelect (ir/TF32) _ a b)
+             (bind (ok1 r2) (expr-safe32-noop-b nn a r1)
+               (if ok1 (expr-safe32-noop-b nn b r2) (values nil r2))))
+            ((ir/XFBin (ir/FPmax) (ir/TF32) a b)
+             (if (fx< r1 2)
+               (values nil 0)
+               (let ((r2 (fx- r1 2)))
+                 (cond
+                   ((match b ((ir/XF32 bits) (fx= (fxand bits 4294967295) 0)) (_ nil)) (fsub-one-s14-b nn a r2))
+                   ((match a ((ir/XF32 bits) (fx= (fxand bits 4294967295) 0)) (_ nil)) (fsub-one-s14-b nn b r2))
+                   (t (values nil r2))))))
+            (_ (values nil r1)))))))
+
+  ;; True when `safe32(e)` (`FFlush(XGuard(e, +0.0))`) is mathematically a 0-ULP bit-exact identity on `e` (O(1) bounded).
+  (def expr-safe32-noop-p ((nn (map str bool)) (e ir/Expr)) -> bool
+    (bind (ok _rem) (expr-safe32-noop-b nn e 16) ok))
+
+  ;; Helper to set or clear key `k` in `m` based on boolean `flag`.
+  (def- map-set-bool ((m (map str bool)) (k str) (flag bool)) -> (map str bool)
+    (if flag (map-put m k t) (map-del m k)))
+
+  ;; Update non-NaN, finite, unit, pos, s12/s14/i32-range, and finite-bitcast facts for binding `nm = e` in one O(|e|) pass.
+  (def nn-update-var ((nn (map str bool)) (nm str) (e ir/Expr)) -> (map str bool)
+    (if (reserved-ib-name-p nm) nn
+      (let* ((m (expr-facts-mask nn e))
+             (n0 (map-set-bool nn nm (not (fx= (fxand m 1) 0))))
+             (n1 (map-set-bool n0 (cat "__fin_" nm) (not (fx= (fxand m 2) 0))))
+             (n2 (map-set-bool n1 (cat "__i32_" nm) (not (fx= (fxand m 4) 0))))
+             (n3 (map-set-bool n2 (cat "__s14_" nm) (not (fx= (fxand m 8) 0))))
+             (n4 (map-set-bool n3 (cat "__s12_" nm) (not (fx= (fxand m 16) 0))))
+             (n5 (map-set-bool n4 (cat "__e125_" nm) (not (fx= (fxand m 32) 0))))
+             (n6 (map-set-bool n5 (cat "__npe125_" nm) (not (fx= (fxand m 64) 0))))
+             (n7 (map-set-bool n6 (cat "__unit_" nm) (not (fx= (fxand m 128) 0))))
+             (n8 (map-set-bool n7 (cat "__u12_" nm) (not (fx= (fxand m 256) 0))))
+             (n9 (map-set-bool n8 (cat "__ge1_" nm) (not (fx= (fxand m 512) 0))))
+             (n10 (map-set-bool n9 (cat "__pos_" nm) (not (fx= (fxand m 1024) 0))))
+             (km (i32-e125-mask nn e))
+             (em (i32-exp-shift-mask nn e))
+             (n11 (map-set-bool n10 (cat "__bu12_" nm) (i32-bits-unit12-p e)))
+             (n12 (map-set-bool n11 (cat "__inpe125t_" nm) (not (fx= (fxand km 2) 0))))
+             (n13 (map-set-bool n12 (cat "__inpe125_" nm) (not (fx= (fxand km 8) 0))))
+             (n14 (map-set-bool n13 (cat "__bexu_" nm) (not (fx= (fxand em 8) 0))))
+             (n15 (map-set-bool n14 (cat "__ie125t_" nm) (not (fx= (fxand km 1) 0))))
+             (n16 (map-set-bool n15 (cat "__ie125_" nm) (not (fx= (fxand km 4) 0))))
+             (n17 (map-set-bool n16 (cat "__bpos1_" nm) (i32-bits-pos1-p e)))
+             (n18 (map-set-bool n17 (cat "__bex_" nm) (not (fx= (fxand em 4) 0)))))
+        (map-set-bool n18 (cat "__bfin_" nm) (i32-bits-s14-p e)))))
+
+  ;; Update `nn` map and per-port non-NaN output map across statement list `ss`.
+  (def- scan-non-nan-stmts ((ss (list ir/Stmt)) (nn (map str bool)) (outs (map i64 bool)))
+      -> (pair (map str bool) (map i64 bool))
+    (if (null ss) (cons nn outs)
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
+        ((ir/SSet nm e)
+         (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
+        ((ir/SOut pt e)
+         (let* ((prev (map-get outs pt))
+                (ok (and (expr-non-nan-p nn e) (if (null prev) t prev))))
+           (scan-non-nan-stmts (cdr ss) nn (map-put outs pt ok))))
+        ((ir/SIf _ th el)
+         (let* ((rt (scan-non-nan-stmts th nn outs))
+                (re (scan-non-nan-stmts el nn (cdr rt))))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr re))))
+        ((ir/SFor _ _ body)
+         (let ((rb (scan-non-nan-stmts body (map) outs)))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
+        ((ir/SLoopExit _ _ _ body)
+         (let ((rb (scan-non-nan-stmts body (map) outs)))
+           (scan-non-nan-stmts (cdr ss) (map) (cdr rb))))
+        (_ (scan-non-nan-stmts (cdr ss) nn outs)))))
+
+  ;; Collect variables statically proven non-NaN/finite across `ss`.
+  (def stmts-collect-nn ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (car (scan-non-nan-stmts ss acc (map))))
+
+  ;; Return `port -> bool` map of `SOut` ports in `st` statically proven non-NaN.
+  (def step-outs-non-nan ((st ir/Step)) -> (map i64 bool)
+    (cdr (scan-non-nan-stmts (ir/step-body st) (map) (map))))
+
+  ;; Strictly node-budgeted helper: threads remaining node visits `rem` across all siblings, returning `-1` on hit.
+  (def- expr-has-div-b ((e ir/Expr) (rem i64)) -> i64
+    (if (fx<= rem 0) rem
+      (let ((r1 (fx- rem 1)))
+        (match e
+          ((ir/XFBin (ir/FDiv) _ _ _) -1)
+          ((ir/XFUn (ir/FSqrt) _ _) -1)
+          ((ir/XFBin _ _ a b)
+           (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b b r2))))
+          ((ir/XFUn _ _ a) (expr-has-div-b a r1))
+          ((ir/XFma _ a b c)
+           (let ((r2 (expr-has-div-b a r1)))
+             (if (fx< r2 0) -1
+               (let ((r3 (expr-has-div-b b r2))) (if (fx< r3 0) -1 (expr-has-div-b c r3))))))
+          ((ir/XGuard _ a r)
+           (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b r r2))))
+          ((ir/XSelect _ _ a b)
+           (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b b r2))))
+          (_ r1)))))
+
+  ;; True when `e` contains an expensive `FDiv` or `FSqrt` within a strict 16-total-node visit budget (strictly O(1)).
+  (def expr-has-div-p ((e ir/Expr)) -> bool (fx< (expr-has-div-b e 16) 0))
+
+  ;; True when `e` is a direct zero-copy register/constant leaf (keeps elided-guard unwrapping strictly O(1)).
+  (def direct-leaf-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XVar _) t)
+      ((ir/XIn _) t)
+      ((ir/XIdx (ir/IVar _)) t)
+      ((ir/XF32 _) t)
+      ((ir/XSplat _ (ir/XF32 _)) t)
+      ((ir/XExtract _ 0 (ir/XVar _)) t)
+      (_ nil)))
+
+  ;; Unwrap one statically elided `XGuard`/`FCanon`/`safe32` wrapper over a direct leaf in strictly O(1) time.
+  (def unwrap-elided-expr ((nn (map str bool)) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XGuard ty a _)
+       (if (and (direct-leaf-p a) (f32-or-v4-ty-p ty) (expr-finite-p nn a)) a e))
+      ((ir/XFUn (ir/FCanon) (ir/TF32) a)
+       (if (and (direct-leaf-p a) (expr-non-nan-p nn a)) a e))
+      ((ir/XFUn (ir/FFlush) (ir/TF32) a)
+       (let ((z (zero-guard-f32-p a)))
+         (if (and (not (null z)) (direct-leaf-p z) (expr-safe32-noop-p nn z)) z e)))
+      (_ e)))
+
+  ;; ---- Shared O(N log N) Float/Vector Copy Propagation (incl. Pre-First-SSet KState Copies) ----
+
+  ;; True when `ty` lives in an FP/SIMD register.
+  (def- ty-fp-vec-p ((ty ir/Ty)) -> bool (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+
+  ;; Count bindings/mutations per variable across `ss` in one O(|ss|) pass (`SLet` +1, `SSet`/`SFor`/`SLoopExit` +2).
+  (def- cp-count-writes ((ss (list ir/Stmt)) (acc (map str i64))) -> (map str i64)
+    (if (null ss) acc
+      (cp-count-writes (cdr ss)
+        (match (car ss)
+          ((ir/SLet nm _ _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 1)))
+          ((ir/SSet nm _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 2)))
+          ((ir/SIf _ th el) (cp-count-writes el (cp-count-writes th acc)))
+          ((ir/SFor vn _ b) (cp-count-writes b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
+          ((ir/SLoopExit vn _ _ b) (cp-count-writes b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
+          (_ acc)))))
+
+  ;; Record variable mention at top-level index `idx` into `um`.
+  (def- cp-ix-uses ((ix ir/IExpr) (idx i64) (um (map str i64))) -> (map str i64)
+    (match ix
+      ((ir/IVar v) (map-put um v idx))
+      ((ir/IAdd a b) (cp-ix-uses b idx (cp-ix-uses a idx um)))
+      ((ir/IMulc _ a) (cp-ix-uses a idx um))
+      ((ir/IMask _ a) (cp-ix-uses a idx um))
+      ((ir/IClamp _ _ a) (cp-ix-uses a idx um))
+      (_ um)))
+
+  ;; Record all variable reads in `e` at top-level index `idx` into `um`.
+  (def- cp-expr-uses ((e ir/Expr) (idx i64) (um (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar v) (map-put um v idx))
+      ((ir/XIdx ix) (cp-ix-uses ix idx um))
+      ((ir/XLoad _ _ ix) (cp-ix-uses ix idx um))
+      ((ir/XBlockIn _ ix) (cp-ix-uses ix idx um))
+      ((ir/XDelayRead _ d) (cp-expr-uses d idx um))
+      ((ir/XFBin _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
+      ((ir/XFUn _ _ a) (cp-expr-uses a idx um))
+      ((ir/XFma _ a b c) (cp-expr-uses c idx (cp-expr-uses b idx (cp-expr-uses a idx um))))
+      ((ir/XFCmp _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
+      ((ir/XIBin _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
+      ((ir/XIUn _ _ a) (cp-expr-uses a idx um))
+      ((ir/XICmp _ _ a b) (cp-expr-uses b idx (cp-expr-uses a idx um)))
+      ((ir/XSelect _ m a b) (cp-expr-uses b idx (cp-expr-uses a idx (cp-expr-uses m idx um))))
+      ((ir/XGuard _ a r) (cp-expr-uses r idx (cp-expr-uses a idx um)))
+      ((ir/XCvt _ _ _ a) (cp-expr-uses a idx um))
+      ((ir/XSplat _ a) (cp-expr-uses a idx um))
+      ((ir/XExtract _ _ a) (cp-expr-uses a idx um))
+      ((ir/XInsert _ _ a v) (cp-expr-uses v idx (cp-expr-uses a idx um)))
+      ((ir/XHadd _ a) (cp-expr-uses a idx um))
+      (_ um)))
+
+  ;; Record all variable mentions and nested writes inside sub-block `ss` at enclosing top-level index `idx`.
+  (def- cp-scan-sub ((ss (list ir/Stmt)) (idx i64) (um (map str i64)) (sp (map str i64)))
+      -> (pair (map str i64) (map str i64))
+    (if (null ss) (cons um sp)
+      (match (car ss)
+        ((ir/SLet nm _ e) (cp-scan-sub (cdr ss) idx (cp-expr-uses e idx um) (map-put sp nm -1)))
+        ((ir/SSet nm e) (cp-scan-sub (cdr ss) idx (cp-expr-uses e idx (map-put um nm idx)) (map-put sp nm -1)))
+        ((ir/SStore _ _ ix v) (cp-scan-sub (cdr ss) idx (cp-expr-uses v idx (cp-ix-uses ix idx um)) sp))
+        ((ir/SIf c th el)
+         (let* ((p1 (cp-scan-sub th idx (cp-expr-uses c idx um) sp))
+                (p2 (cp-scan-sub el idx (car p1) (cdr p1))))
+           (cp-scan-sub (cdr ss) idx (car p2) (cdr p2))))
+        ((ir/SFor vn _ b)
+         (let ((p1 (cp-scan-sub b idx um (map-put sp vn -1)))) (cp-scan-sub (cdr ss) idx (car p1) (cdr p1))))
+        ((ir/SLoopExit vn _ test b)
+         (let ((p1 (cp-scan-sub b idx (cp-expr-uses test idx um) (map-put sp vn -1))))
+           (cp-scan-sub (cdr ss) idx (car p1) (cdr p1))))
+        ((ir/SOut _ e) (cp-scan-sub (cdr ss) idx (cp-expr-uses e idx um) sp))
+        ((ir/SDelayWrite _ v) (cp-scan-sub (cdr ss) idx (cp-expr-uses v idx um) sp)))))
+
+  ;; Single O(|ss|) prepass over top-level `ss` computing `(use-max . sset-pos . slet-cnt)`.
+  (def- cp-scan-top ((ss (list ir/Stmt)) (idx i64) (um (map str i64)) (sp (map str i64)) (lc (map str i64)))
+      -> (pair (map str i64) (pair (map str i64) (map str i64)))
+    (if (null ss) (cons um (cons sp lc))
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp
+                      (map-put lc nm (fx+ (or (map-get lc nm) 0) 1))))
+        ((ir/SSet nm e)
+         (let ((sp1 (if (map-has sp nm) (map-put sp nm -1) (map-put sp nm idx))))
+           (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp1 lc)))
+        ((ir/SStore _ _ ix v)
+         (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses v idx (cp-ix-uses ix idx um)) sp lc))
+        ((ir/SIf c th el)
+         (let* ((p1 (cp-scan-sub th idx (cp-expr-uses c idx um) sp))
+                (p2 (cp-scan-sub el idx (car p1) (cdr p1))))
+           (cp-scan-top (cdr ss) (fx+ idx 1) (car p2) (cdr p2) lc)))
+        ((ir/SFor vn _ b)
+         (let ((p1 (cp-scan-sub b idx um (map-put sp vn -1))))
+           (cp-scan-top (cdr ss) (fx+ idx 1) (car p1) (cdr p1) lc)))
+        ((ir/SLoopExit vn _ test b)
+         (let ((p1 (cp-scan-sub b idx (cp-expr-uses test idx um) (map-put sp vn -1))))
+           (cp-scan-top (cdr ss) (fx+ idx 1) (car p1) (cdr p1) lc)))
+        ((ir/SOut _ e) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses e idx um) sp lc))
+        ((ir/SDelayWrite _ v) (cp-scan-top (cdr ss) (fx+ idx 1) (cp-expr-uses v idx um) sp lc)))))
+
+  ;; Single-pass O(|ss| log |ss|) copy propagation applying active rename map `ren` (incl. pre-SSet KState reads).
+  ;; Pre-SSet renames require `nm-lu <= w-pos`, so no read after `SSet nm` can ever reference a renamed copy of `nm`.
+  (def- cp-walk ((ss (list ir/Stmt)) (wc (map str i64)) (seen (map str bool)) (ren (map str str))
+                 (top-p bool) (idx i64) (um (map str i64)) (sp (map str i64)) (lc (map str i64))
+                 (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty (ir/XVar src))
+         (let* ((src1 (or (map-get ren src) src))
+                (sw (or (map-get wc src1) 0))
+                (w-pos (if top-p (or (map-get sp src1) -1) -1))
+                (sc-lc (if top-p (or (map-get lc src1) 0) 0))
+                (nm-lu (or (map-get um nm) -1))
+                (before-w (and top-p (fx> w-pos idx) (fx<= nm-lu w-pos)
+                               (or (fx= sc-lc 0) (and (fx= sc-lc 1) (or (map-get seen src1) nil)))))
+                (ok (and (ty-fp-vec-p ty) (not (equal nm src1))
+                         (fx= (or (map-get wc nm) 0) 1)
+                         (or (fx= sw 0) (and (fx= sw 1) (or (map-get seen src1) nil)) before-w))))
+           (if ok
+             (cp-walk (cdr ss) wc seen (map-put ren nm src1) top-p (fx+ idx 1) um sp lc acc)
+             (cp-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm) top-p (fx+ idx 1) um sp lc
+               (cons (ir/SLet nm ty (ir/XVar src1)) acc)))))
+        ((ir/SLet nm ty e)
+         (cp-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm) top-p (fx+ idx 1) um sp lc
+           (cons (ir/SLet nm ty (opt/subst-ren-expr e ren)) acc)))
+        ((ir/SSet nm e)
+         (let ((e1 (opt/subst-ren-expr e ren)))
+           (cp-walk (cdr ss) wc seen (map-del ren nm) top-p (fx+ idx 1) um sp lc
+             (cons (ir/SSet nm e1) acc))))
+        ((ir/SStore ty rn ix v)
+         (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+           (cons (ir/SStore ty rn (opt/subst-ren-ix ix ren) (opt/subst-ren-expr v ren)) acc)))
+        ((ir/SIf c th el)
+         (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+           (cons (ir/SIf (opt/subst-ren-expr c ren)
+                         (cp-walk th wc seen ren nil 0 (map) (map) (map) nil)
+                         (cp-walk el wc seen ren nil 0 (map) (map) (map) nil)) acc)))
+        ((ir/SFor vn n body)
+         (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+           (cons (ir/SFor vn n (cp-walk body wc seen (map-del ren vn) nil 0 (map) (map) (map) nil)) acc)))
+        ((ir/SLoopExit vn n test body)
+         (let ((ren1 (map-del ren vn)))
+           (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+             (cons (ir/SLoopExit vn n (opt/subst-ren-expr test ren1)
+                                 (cp-walk body wc seen ren1 nil 0 (map) (map) (map) nil)) acc))))
+        ((ir/SOut pt e)
+         (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+           (cons (ir/SOut pt (opt/subst-ren-expr e ren)) acc)))
+        ((ir/SDelayWrite ln v)
+         (cp-walk (cdr ss) wc seen ren top-p (fx+ idx 1) um sp lc
+           (cons (ir/SDelayWrite ln (opt/subst-ren-expr v ren)) acc))))))
+
+  ;; Copy-propagate promoted/aliased float & vector `SLet nm (XVar src)` bindings across `ss` in O(|ss| log |ss|).
+  (def copy-prop-xvar-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt)
+    (let* ((wc (cp-count-writes ss (map)))
+           (info (cp-scan-top ss 0 (map) (map) (map))))
+      (cp-walk ss wc (map) (map) t 0 (car info) (car (cdr info)) (cdr (cdr info)) nil))))
