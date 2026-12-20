@@ -242,7 +242,7 @@
                     (kv-u32 (cat pfx "feed_forward_length") ffn)
                     (kv-u32 (cat pfx "attention.head_count") heads)
                     (kv-u32 (cat pfx "attention.head_count_kv") kvh)
-                    (kv-u32 (cat pfx "context_length") 128)
+                    (kv-u32 (cat pfx "context_length") 2048)
                     (kv-u32 (cat pfx "attention.key_length") hd)
                     (kv-f32 (cat pfx "attention.layer_norm_rms_epsilon") (rn/f32-bits (rn/r32 1.0e-5)))
                     (kv-f32 (cat pfx "rope.freq_base") (rn/f32-bits (rn/r32 1000000.0)))
@@ -870,6 +870,26 @@
            (nb (gs/gguf-tensor-bytes dt dims)))
       (lay-sparse-descs (cdr specs) (fx+ aoff nb) (cons (enc-sparse-desc nm dims dt aoff) acc)))))
 
+;; Compute Region 3 KV-cache bytes via bounded 1,152-byte fd-pread of the AMPK v1 prefix (O(1) I/O), or 0 on error.
+(def- pkg-r3-bytes ((path str)) -> i64 (!fs !fs-ro)
+  (let ((fd (fd-open path 64 0)))
+    (if (fx< fd 0)
+      0
+      (let* ((pfx (fd-pread fd (ad/prefix-bytes) 0))
+             (_c (fd-close fd)))
+        (if (fx< (len pfx) (ad/prefix-bytes))
+          0
+          (let* ((layers (ad/meta32 pfx 36))
+                 (kvh (ad/meta32 pfx 56))
+                 (hd (ad/meta32 pfx 60))
+                 (tmax (ad/meta32 pfx 68))
+                 (kv-fmt (ad/meta32 pfx 76))
+                 (row-b (cond
+                          ((fx= kv-fmt (ad/dt-f16)) (fx* 2 hd))
+                          ((fx= kv-fmt (ad/dt-q8-0)) (fx* 34 (fx/ hd 32)))
+                          (t 0))))
+            (fx* layers (fx* 2 (fx* kvh (fx* tmax row-b))))))))))
+
 ;; Check Wave 2 multi-architecture pack + E2E parity + real BPE tokenize (incl. Llama 3 ignore_merges)
 ;; + F16 vs Q8_0 KV pair + mixed-QKV activation quantization + live bias/QK-norm numerical oracles.
 (def- test-w2-multi-arch ((dir str) (hbin str) (rt-bin str) (llama-gpath str) (llama-p0 str)) -> i64 (!io !fs !fs-ro !exec)
@@ -886,11 +906,22 @@
          (q2-g (cat dir "/arch_2.gguf"))
          (q2-f16 (cat dir "/arch_2_m2.ampk"))
          (q2-q8 (cat dir "/arch_2_q8kv.ampk"))
+         (q2-bf16 (cat dir "/arch_2_big_f16.ampk"))
+         (q2-bq8 (cat dir "/arch_2_big_q8.ampk"))
          (r-q8 (pio/pack-gguf-file-ex q2-g q2-q8 2 8 8 2 80))
-         (kv-r (if (car r-q8) (sh/exec-cmd (list hbin "kv-pair" q2-f16 q2-q8) "") (vec 1 "" (cdr r-q8))))
-         (f-kv (if (fx= (at kv-r 0) 0)
-                 (progn (print (s/trim (at kv-r 1))) 0)
-                 (progn (print-err (cat "[FAIL] Qwen2.5 F16 vs Q8_0 kv-pair: " (at kv-r 2))) 1)))
+         (r-bf16 (pio/pack-gguf-file-ex q2-g q2-bf16 2 1 8 2 1200))
+         (r-bq8 (pio/pack-gguf-file-ex q2-g q2-bq8 2 8 8 2 1200))
+         (r3-16 (if (car r-q8) (pkg-r3-bytes q2-f16) 0))
+         (r3-8 (if (car r-q8) (pkg-r3-bytes q2-q8) 0))
+         (kv-r (if (and (car r-q8) (car r-bf16) (car r-bq8))
+                 (sh/exec-cmd (list rt-bin "--kv-pair" q2-f16 q2-q8 q2-bf16 q2-bq8) "")
+                 (vec 1 "" (cat (cdr r-q8) " " (cdr r-bf16) " " (cdr r-bq8)))))
+         (f-kv (if (and (fx= (at kv-r 0) 0) (fx> r3-16 0) (fx> r3-8 0) (fx< r3-8 r3-16))
+                 (progn
+                   (print (cat (s/trim (at kv-r 1)) " meta_kv_bytes " (str r3-16) " -> " (str r3-8)
+                               " (saved " (str (fx- r3-16 r3-8)) " B)"))
+                   0)
+                 (progn (print-err (cat "[FAIL] Qwen2.5 F16 vs Q8_0 kv-pair: r3=" (str r3-16) "/" (str r3-8) " " (at kv-r 2))) 1)))
          ;; 4) Qwen3 Q4_K_M: qdim=512!=emb=256 + Q/K HEAD_RMSNORM + NeoX RoPE + L0==L3 + Fam 2 tokenize
          (f-a3 (check-arch-e2e dir hbin rt-bin 3 "Qwen3 Q4_K_M (QK-norm+NeoX) L0 == L3" 1 8 "hello hi 12<|im_end|>" "260,261,32,49,50,268"))
          ;; 5) SmolLM2: Layout 0 == Layout 2 + Fam 3 tokenize (single-digit + case-sensitive `'S` stays unmerged `'`,`S`!)
