@@ -293,15 +293,20 @@
                        (t (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
                             (r/Ok (make-diskloc h (fx+ o ml) bl))))))))))))))
 
-  ;; Reads batch headers i..cnt-1 from fd, aborting early and returning (nil . t) if any batch uses compression.
-  (def- locate-plain-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (lim m/Limits) (i i64) (cnt i64)
+  ;; Reads batch headers i..cnt-1 from fd, validating schema-totals on every visited batch and aborting early
+  ;; returning (nil . t) if any batch uses compression.
+  (def- locate-plain-fd ((fd i64) (sz i64) (ft m/Footer) (limit i64) (tot (pair i64 i64)) (lim m/Limits) (i i64) (cnt i64)
                          (acc (list DiskLoc))) -> (r/Result (pair (list DiskLoc) bool) str) (!fs-ro !try)
     (if (fx>= i cnt)
       (r/Ok (cons (reverse acc) nil))
       (ok-let ((l (locate-fd fd sz ft limit lim i)))
-        (if (fx>= (m/rbheader-codec (diskloc-hdr l)) 0)
-          (r/Ok (cons nil t))
-          (locate-plain-fd fd sz ft limit lim (fx+ i 1) cnt (cons l acc))))))
+        (let ((h (diskloc-hdr l)))
+          (cond
+            ((not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
+             (r/Err "arrow: record batch node or buffer count does not match the schema"))
+            ((fx>= (m/rbheader-codec h) 0)
+             (r/Ok (cons nil t)))
+            (t (locate-plain-fd fd sz ft limit tot lim (fx+ i 1) cnt (cons l acc))))))))
 
   ;; Converts an in-memory m/Buf into a memory-backed MmapBuf (handle == 0).
   (def- buf->mbuf ((b m/Buf)) -> MmapBuf
@@ -627,7 +632,7 @@
                  (mb (build-mbatch mh (cmplan-loc cp) sc sel tot (map) lim (car pre))))
           (finish-cm-wave mh (cdr ps) sc sel tot lim rs (cdr pre) (cons mb acc))))))
 
-  ;; Reads all batches of a compressed non-dictionary IPC file over live mmap handle mh in <= 32 MiB compressed waves:
+  ;; Reads all batches of a compressed non-dictionary IPC file over live mmap handle mh in ~32 MiB target waves:
   ;; raw (-1) buffers stay zero-copy on mh (zero pread/GC), only genuinely compressed buffers are pread & decompressed.
   ;; Returns (batches . used-mh?).
   (def- read-comp-mmap-waves ((fd i64) (sz i64) (mh i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64))
@@ -937,79 +942,408 @@
   ;; Public file entry points
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans blocks i..cnt-1 to check whether they form a strictly contiguous sequence (> 64 MiB total, each block
-  ;; <= 16 MiB, individually 8-byte aligned, within limit). Returns (end-last . exact-seam-bytes), or (-1 . 0).
-  (def- contig-plain-plan ((ft m/Footer) (i i64) (cnt i64) (base0 i64) (expect i64) (limit i64) (seam i64))
-    -> (r/Result (pair i64 i64) str)
+  ;; Checks one buffer descriptor of a compressed batch for contiguous single-wave fast-path eligibility.
+  ;; Skips payload pread on unused validity buffers when skip? is true (null_count == 0, matching plan-cm-buf and
+  ;; rd/take-validity). Rejects overlapping/aliased/out-of-order non-skipped descriptors (off < prev-end) so aliased
+  ;; buffers cannot inflate the density sum, enforces cumulative output <= 128 MiB and need + outb <= limits-bytes,
+  ;; and returns (values updated-outb updated-inb updated-prev-end) with outb = -1 to decline cleanly to mmap.
+  (def- probe-contig-buf ((fd i64) (sz i64) (body i64) (bsz i64) (h m/RbHeader) (bi i64) (skip? bool)
+                          (need i64) (outb i64) (inb i64) (prev-end i64) (lim m/Limits)) -> (values i64 i64 i64) (!fs-ro !try)
+    (if (fx>= bi (m/rbheader-buffer-count h))
+      (values -1 0 0)
+      (let* ((bf (m/buffer-at h bi)) (off (car bf)) (n (cdr bf)))
+        (cond
+          ((or (fx< off 0) (fx< n 0) (fx> off bsz) (fx> n (fx- bsz off))) (values -1 0 0))
+          ((not (fx= (fxand off 7) 0)) (values -1 0 0))
+          ((or skip? (fx= n 0)) (values outb inb prev-end))
+          ((or (fx< off prev-end) (fx< n 8) (fx> n 67108864)) (values -1 0 0))
+          (t (match (pread-exact fd sz (fx+ body off) 8)
+               ((r/Err _e) (values -1 0 0))
+               ((r/Ok p8)
+                (let ((pfx (parse-comp-prefix8 p8)))
+                  (if (or (fx< pfx 0) (fx> pfx 67108864) (fx> pfx (fx- 134217728 outb)))
+                    (values -1 0 0)
+                    (match (charge-bytes (fx+ need outb) pfx lim)
+                      ((r/Err _e) (values -1 0 0))
+                      ((r/Ok _pk)
+                       (let ((inb1 (if (fx> n (fx- 134217728 inb)) 134217728 (fx+ inb n))))
+                         (values (fx+ outb pfx) inb1 (fx+ off n))))))))))))))
+
+  ;; Walks schema + FieldNodes of one batch in O(1) stack to verify every non-skipped buffer is non-overlapping
+  ;; (off >= prev-end), has a valid compressed prefix (>= 0, not raw -1), and keeps cumulative need + outb within
+  ;; limits-bytes. Returns (values updated-outb updated-inb), with outb = -1 to decline cleanly to mmap.
+  (def- probe-contig-loop ((fd i64) (sz i64) (loc DiskLoc) (need i64) (outb i64) (inb i64) (prev-end i64)
+                           (lim m/Limits) (fs (vec m/Field)) (i i64) (top? bool) (ni i64) (bi i64)
+                           (stk (list (tuple (vec m/Field) i64 bool)))) -> (values i64 i64) (!fs-ro !try)
+    (let ((h (diskloc-hdr loc))
+          (body (diskloc-body loc))
+          (bsz (diskloc-size loc)))
+      (cond
+        ((fx>= i (len fs))
+         (if (null stk)
+           (values outb inb)
+           (let ((up (car stk)))
+             (probe-contig-loop fd sz loc need outb inb prev-end lim (at up 0) (at up 1) (at up 2) ni bi (cdr stk)))))
+        ((fx>= ni (m/rbheader-node-count h)) (values -1 0))
+        (t
+         (let* ((f (at fs i)) (nd (m/node-at h ni)) (n (car nd)) (nulls (cdr nd))
+                (ni1 (fx+ ni 1)) (i1 (fx+ i 1)) (de (m/field-dict f)) (ty (m/field-type f))
+                (stk1 (if (fx< i1 (len fs)) (cons (vec fs i1 top?) stk) stk)))
+           (cond
+             ((or (fx< n 0) (fx< nulls 0) (fx> nulls n) (fx> n (m/limits-rows lim))) (values -1 0))
+             ((and top? (not (fx= n (m/rbheader-length h)))) (values -1 0))
+             ((not (null de)) (values -1 0))
+             ((match ty ((m/TNull) t) (_ nil))
+              (probe-contig-loop fd sz loc need outb inb prev-end lim fs i1 top? ni1 bi stk))
+             (t (bind ((ov i64) (iv i64) (pv i64)) (probe-contig-buf fd sz body bsz h bi (fx= nulls 0) need outb inb prev-end lim)
+                  (if (fx< ov 0) (values -1 0)
+                    (let ((lk (layout-kind ty)))
+                      (cond
+                        ((fx= lk 0)
+                         (bind ((od i64) (id i64) (pd i64)) (probe-contig-buf fd sz body bsz h (fx+ bi 1) nil need ov iv pv lim)
+                           (if (fx< od 0) (values -1 0)
+                             (probe-contig-loop fd sz loc need od id pd lim fs i1 top? ni1 (fx+ bi 2) stk))))
+                        ((fx= lk 1)
+                         (bind ((oo i64) (io i64) (po i64)) (probe-contig-buf fd sz body bsz h (fx+ bi 1) nil need ov iv pv lim)
+                           (if (fx< oo 0) (values -1 0)
+                             (bind ((od i64) (id i64) (pd i64)) (probe-contig-buf fd sz body bsz h (fx+ bi 2) nil need oo io po lim)
+                               (if (fx< od 0) (values -1 0)
+                                 (probe-contig-loop fd sz loc need od id pd lim fs i1 top? ni1 (fx+ bi 3) stk))))))
+                        ((fx= lk 2)
+                         (bind ((oo i64) (io i64) (po i64)) (probe-contig-buf fd sz body bsz h (fx+ bi 1) nil need ov iv pv lim)
+                           (if (fx< oo 0) (values -1 0)
+                             (probe-contig-loop fd sz loc need oo io po lim (m/field-children f) 0 nil ni1 (fx+ bi 2) stk1))))
+                        (t
+                         (probe-contig-loop fd sz loc need ov iv pv lim (m/field-children f) 0 nil ni1 (fx+ bi 1) stk1)))))))))))))
+
+  ;; Pass 1 of contiguous single-wave eligibility: reads and validates metadata headers for ALL batches i..cnt-1
+  ;; (exact schema-totals node/buffer counts and codec >= 0) BEFORE any buffer descriptor or prefix is touched.
+  ;; Returns (r/Err ...) immediately on schema-totals mismatch (zero payload preads or double metadata reads) and
+  ;; (r/Ok nil) to decline cleanly to mmap on mixed plain batches or locate failures.
+  (def- locate-comp-headers ((fd i64) (sz i64) (ft m/Footer) (limit i64) (tot (pair i64 i64)) (lim m/Limits)
+                             (i i64) (cnt i64) (acc (list DiskLoc))) -> (r/Result (list DiskLoc) str) (!fs-ro !try)
     (if (fx>= i cnt)
-      (r/Ok (if (fx> (fx- expect base0) 67108864) (cons expect seam) (cons -1 0)))
+      (r/Ok (reverse acc))
+      (match (locate-fd fd sz ft limit lim i)
+        ((r/Err _e) (r/Ok nil))
+        ((r/Ok loc)
+         (let ((h (diskloc-hdr loc)))
+           (cond
+             ((not (and (fx= (car tot) (m/rbheader-node-count h))
+                        (fx= (cdr tot) (m/rbheader-buffer-count h))))
+              (r/Err "arrow: record batch node or buffer count does not match the schema"))
+             ((fx< (m/rbheader-codec h) 0) (r/Ok nil))
+             (t (locate-comp-headers fd sz ft limit tot lim (fx+ i 1) cnt (cons loc acc)))))))))
+
+  ;; Pass 2 of contiguous single-wave eligibility: probes non-skipped buffer prefixes across pre-validated DiskLocs,
+  ;; enforcing non-raw prefixes, cumulative output <= 128 MiB, peak need + outb <= limits-bytes, and payload density
+  ;; (span <= 2 * sum_buf_bytes + 4 MiB so sparse crafted files skip bulk 64 MiB pread). Returns total detached
+  ;; input bytes inb (>= 0) when eligible, or -1 to decline cleanly to mmap.
+  (def- probe-contig-locs ((fd i64) (sz i64) (locs (list DiskLoc)) (sc m/Schema) (span i64) (need i64)
+                           (lim m/Limits) (cnt i64) (outb i64) (inb i64)) -> i64 (!fs-ro !try)
+    (if (null locs)
+      (if (and (fx>= inb (fx* cnt 524288)) (fx<= span (fx+ (fxshl inb 1) 4194304))) inb -1)
+      (bind ((o1 i64) (i1 i64)) (probe-contig-loop fd sz (car locs) need outb inb 0 lim (m/schema-fields sc) 0 t 0 0 nil)
+        (if (fx< o1 0) -1 (probe-contig-locs fd sz (cdr locs) sc span need lim cnt o1 i1)))))
+
+  ;; Inspects ALL batches 0..cnt-1 for contiguous chunk-wave compressed fast-path eligibility:
+  ;; validates schema-totals across ALL batches first (propagating schema-totals mismatch directly as r/Err before
+  ;; any buffer pread), then checks non-skipped buffer prefixes, output <= 128 MiB, peak ReadLimits, average
+  ;; compressed batch size >= 512 KiB, and payload density. Returns total input bytes inb (>= 0) or -1 to decline.
+  (def- probe-contig-all ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (tot (pair i64 i64))
+                          (span i64) (need i64) (lim m/Limits) (cnt i64)) -> (r/Result i64 str) (!fs-ro !try)
+    (ok-let ((locs (locate-comp-headers fd sz ft limit tot lim 0 cnt nil)))
+      (if (null locs) (r/Ok -1) (r/Ok (probe-contig-locs fd sz locs sc span need lim cnt 0 0)))))
+
+  ;; Detaches every buffer in rs that borrowed backing chunk c zero-copy (including 0-byte single-raw-block slices
+  ;; replaced with m/empty-buf at zero allocation), so chunk c goes completely dead immediately and is never retained
+  ;; in MmapTable or promoted to LOS by GC.
+  (def- unpin-chunk-bufs ((rs (vec (r/Result m/Buf str))) (c str) (i i64) (n i64)
+                          (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (fx>= i n)
+      out
+      (let ((e (at rs i)))
+        (match e
+          ((r/Ok b)
+           (if (eq (m/buf-src b) c)
+             (let ((ln (m/buf-len b)))
+               (if (fx= ln 0)
+                 (unpin-chunk-bufs rs c (fx+ i 1) n (vec-set out i (r/Ok (m/empty-buf))))
+                 (let* ((o (m/buf-off b)) (cp (sub c o (fx+ o ln))))
+                   (unpin-chunk-bufs rs c (fx+ i 1) n (vec-set out i (r/Ok (m/make-buf cp 0 ln)))))))
+             (unpin-chunk-bufs rs c (fx+ i 1) n (vec-set out i e))))
+          (_ (unpin-chunk-bufs rs c (fx+ i 1) n (vec-set out i e)))))))
+
+  ;; Streams contiguous all-compressed batches i..cnt-1 in balanced <= 48 MiB chunk waves (splitting evenly across
+  ;; k = ceil(span / 48 MiB) waves when batch sizes fit <= 48 MiB so no tiny tail wave starves cores, dropping each
+  ;; chunk completely before the next wave so the 64 MiB nursery never overflows into LOS promotion).
+  (def- read-contig-comp-waves ((fd i64) (sz i64) (ft m/Footer) (sc m/Schema) (sel (vec i64)) (lim m/Limits)
+                                (i i64) (cnt i64) (rem-w i64) (chunk-cap i64) (used i64) (acc (list m/Batch)))
+    -> (r/Result (list MmapBatch) str) (!fs-ro !try)
+    (if (fx>= i cnt)
+      (r/Ok (batches->mbatches (reverse acc) nil))
+      (ok-let ((b0 (m/block-at (m/footer-batches ft) i)))
+        (let* ((base (m/block-offset b0))
+               (rem-b (fx- cnt i))
+               (w (if (fx> rem-w 1) rem-w 1))
+               (want (fx+ i (fx/ (fx+ rem-b (fx- w 1)) w)))
+               (hi-lim (if (fx< want cnt) want cnt)))
+          (ok-let ((sp (wave-span ft base i i hi-lim chunk-cap i base)))
+            (let* ((hi0 (car sp)) (end0 (cdr sp))
+                   (hi (if (fx> hi0 i) hi0 (fx+ i 1)))
+                   (clen (if (fx> hi0 i) (fx- end0 base) (fx+ (m/block-meta b0) (m/block-body b0)))))
+              (ok-let ((wres (decode-contig-comp-chunk fd sz base clen ft sc sel lim i hi used acc)))
+                (read-contig-comp-waves fd sz ft sc sel lim hi cnt (if (fx> rem-w 1) (fx- rem-w 1) 1)
+                                        chunk-cap (cdr wres) (car wres)))))))))
+
+  ;; Plans batches i..hi-1 located inside one seam-aligned chunk c (starting at c-off) with zero sub/cat copies;
+  ;; waveloc-src is "" because every non-empty compressed buffer is resolved through rs.
+  (def- plan-contig-chunk-range ((c str) (c-off i64) (ft m/Footer) (sc m/Schema) (sel (vec i64)) (lim m/Limits)
+                                 (i i64) (hi i64) (acc (list WaveLoc))) -> (r/Result (list WaveLoc) str)
+    (if (fx>= i hi)
+      (r/Ok (reverse acc))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (let* ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b))
+               (soff (fx- off c-off)))
+          (ok-let ((fr (rd/block-frame c (m/make-block soff ml bl) (len c) lim)))
+            (match fr
+              ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
+              ((rd/Framed msg bo _next)
+               (if (not (fx= (m/message-kind msg) 3))
+                 (r/Err "arrow: record batch block does not hold a record batch")
+                 (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
+                   (if (fx< (m/rbheader-codec h) 0)
+                     (r/Err "arrow: expected compressed record batch")
+                     (ok-let ((js (rd/plan-batch c bo (m/message-body msg) h sc sel lim)))
+                       (plan-contig-chunk-range c c-off ft sc sel lim (fx+ i 1) hi
+                                                (cons (make-waveloc "" 0 (m/message-body msg) h js) acc)))))))))))))
+
+  ;; Reads one <= 48 MiB contiguous chunk [c-off .. c-off + c-len), decompresses batches i..hi-1 across all cores,
+  ;; detaches any single-raw-block zero-copy slices so c is never retained or LOS-promoted, and loads the batches.
+  (def- decode-contig-comp-chunk ((fd i64) (sz i64) (c-off i64) (c-len i64) (ft m/Footer) (sc m/Schema) (sel (vec i64))
+                                  (lim m/Limits) (i i64) (hi i64) (used i64) (acc (list m/Batch)))
+    -> (r/Result (pair (list m/Batch) i64) str) (!fs-ro !try)
+    (ok-let ((c (pread-exact fd sz c-off c-len))
+             (ps (plan-contig-chunk-range c c-off ft sc sel lim i hi nil)))
+      (let* ((js (wave-all-jobs ps nil))
+             (out-cap (let ((b (m/limits-bytes lim))) (if (fx< b 134217728) b 134217728))))
+        (ok-let ((out-c (jobs-cost js 0 (fx- out-cap used)))
+                 (u-out (charge-bytes used out-c lim))
+                 (_u-pk (charge-bytes u-out c-len lim)))
+          (let* ((rs0 (if (null js) (vec) (rd/run-jobs (job-vec js nil))))
+                 (nrs (len rs0))
+                 (rs (if (fx= nrs 0) rs0 (unpin-chunk-bufs rs0 c 0 nrs (vec-make nrs (r/Ok (m/empty-buf)))))))
+            (load-wave-batches ps sc sel (rd/empty-dicts) lim rs 0 u-out acc))))))
+
+  ;; True when error string e reports a ReadLimits materialized-byte-limit rejection.
+  (def- limit-err? ((e str)) -> bool
+    (fx>= (string-find e "materialized byte limit" 0) 0))
+
+  ;; Finds the exclusive end batch index hi in [i .. cnt] whose blocks lie completely inside [base .. c-end).
+  (def- contig-in-chunk-hi ((ft m/Footer) (i i64) (cnt i64) (c-end i64)) -> (r/Result i64 str)
+    (if (fx>= i cnt)
+      (r/Ok i)
+      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
+        (if (fx> (fx+ (fx+ (m/block-offset b) (m/block-meta b)) (m/block-body b)) c-end)
+          (r/Ok i)
+          (contig-in-chunk-hi ft (fx+ i 1) cnt c-end)))))
+
+  ;; Decodes batches i..hi-1 of already-read chunk src via parallel wave decompression when mixed compression appears.
+  ;; Returns (r/Ok nil) ONLY on ReadLimits exceedance (so read-file-os-open falls back monotonically to read-waves-fd).
+  (def- decode-contig-mixed ((src str) (c-base i64) (c-len i64) (ft m/Footer) (sc m/Schema) (sel (vec i64))
+                             (ds rd/Dicts) (lim m/Limits) (i i64) (hi i64) (u-base i64) (u-cur i64)
+                             (kept? bool) (acc (list m/Batch))) -> (r/Result (? (pair (list m/Batch) i64)) str)
+    (ok-let ((ps (plan-wave-chunk src c-base ft sc sel lim i hi nil)))
+      (let* ((js (wave-all-jobs ps nil))
+             (has-plain? (or kept? (wave-has-plain? ps))))
+        (match (if has-plain?
+                 (if kept? (r/Ok u-cur) (charge-bytes u-base c-len lim))
+                 (r/Ok u-base))
+          ((r/Err _e) (r/Ok nil))
+          ((r/Ok u0)
+           (match (if (null js) (r/Ok (cons (vec) u0)) (run-planned js u0 lim))
+             ((r/Err e) (if (limit-err? e) (r/Ok nil) (r/Err e)))
+             ((r/Ok decd)
+              (match (if has-plain?
+                       (r/Ok (cdr decd))
+                       (charge-retained-src js (car decd) src c-len (cdr decd) lim))
+                ((r/Err e) (if (limit-err? e) (r/Ok nil) (r/Err e)))
+                ((r/Ok u-ret)
+                 (ok-let ((wres (load-wave-batches ps sc sel ds lim (car decd) 0 u-ret acc)))
+                   (r/Ok wres)))))))))))
+
+  ;; Decodes batches i..hi-1 contained inside one chunk src at c-base (len c-len): runs a tight zero-allocation loop
+  ;; while batches are plain (codec < 0), and hands any compressed suffix to parallel decode-contig-mixed in-place.
+  (def- decode-contig-slice ((src str) (c-base i64) (c-len i64) (ft m/Footer) (sc m/Schema) (sel (vec i64))
+                             (ds rd/Dicts) (lim m/Limits) (i i64) (hi i64) (u-base i64) (u-cur i64)
+                             (kept? bool) (acc (list m/Batch))) -> (r/Result (? (pair (list m/Batch) i64)) str)
+    (if (fx>= i hi)
+      (r/Ok (cons acc (if kept? u-cur u-base)))
+      (ok-let ((b (m/block-at (m/footer-batches ft) i))
+               (fr (rd/block-frame src (m/make-block (fx- (m/block-offset b) c-base) (m/block-meta b) (m/block-body b))
+                                   c-len lim)))
+        (match fr
+          ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
+          ((rd/Framed msg bo _next)
+           (if (not (fx= (m/message-kind msg) 3))
+             (r/Err "arrow: record batch block does not hold a record batch")
+             (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
+               (if (fx>= (m/rbheader-codec h) 0)
+                 (decode-contig-mixed src c-base c-len ft sc sel ds lim i hi u-base u-cur kept? acc)
+                 (match (if kept? (r/Ok u-cur) (charge-bytes u-base c-len lim))
+                   ((r/Err _e) (r/Ok nil))
+                   ((r/Ok u-pl)
+                    (ok-let ((x (rd/load-batch-structural src bo (m/message-body msg) h sc sel ds lim u-pl (map))))
+                      (decode-contig-slice src c-base c-len ft sc sel ds lim (fx+ i 1) hi u-base
+                                           (cdr x) t (cons (car x) acc)))))))))))))
+
+  ;; Streams 64 MiB chunks from [off .. end-last) (Chunk 0 is exactly 64 MiB so the nursery resizes cleanly to 128 MiB),
+  ;; decoding plain batches zero-copy and mixed compressed batches in parallel in-place while dropping unretained chunks.
+  (def- read-contig-64m ((fd i64) (sz i64) (ft m/Footer) (sc m/Schema) (sel (vec i64)) (ds rd/Dicts) (lim m/Limits)
+                         (off i64) (end-last i64) (i i64) (cnt i64) (used i64) (tail str) (acc (list m/Batch)))
+    -> (r/Result (? (list m/Batch)) str) (!fs-ro !try)
+    (if (fx>= i cnt)
+      (r/Ok (reverse acc))
+      (let* ((rem (fx- end-last off)) (take (if (fx> rem 67108864) 67108864 rem)) (c-end (fx+ off take)))
+        (match (charge-bytes used take lim)
+          ((r/Err _e) (r/Ok nil))
+          ((r/Ok _u-pk)
+           (ok-let ((c (pread-exact fd sz off take)))
+             (ok-let ((st (if (fx= (len tail) 0)
+                            (r/Ok (cons acc used))
+                            (ok-let ((bs (m/block-at (m/footer-batches ft) i)))
+                              (let* ((blen (fx+ (m/block-meta bs) (m/block-body bs)))
+                                     (st-s (cat tail (sub c 0 (fx- blen (len tail))))))
+                                (decode-contig-slice st-s (m/block-offset bs) blen ft sc sel ds lim i (fx+ i 1)
+                                                     used used nil acc))))))
+               (if (null st)
+                 (r/Ok nil)
+                 (let ((i1 (if (fx= (len tail) 0) i (fx+ i 1))))
+                   (ok-let ((hi (contig-in-chunk-hi ft i1 cnt c-end))
+                            (sl (decode-contig-slice c off take ft sc sel ds lim i1 hi (cdr st) (cdr st) nil (car st))))
+                     (if (null sl)
+                       (r/Ok nil)
+                       (if (fx>= hi cnt)
+                         (r/Ok (reverse (car sl)))
+                         (ok-let ((bn (m/block-at (m/footer-batches ft) hi)))
+                           (let* ((no (m/block-offset bn))
+                                  (nt (if (fx< no c-end) (sub c (fx- no off) take) "")))
+                             (read-contig-64m fd sz ft sc sel ds lim c-end end-last hi cnt (cdr sl) nt
+                                              (car sl))))))))))))))))
+
+  ;; Fused result of scanning contiguous > 64 MiB blocks (end < 0 if ineligible; sp-i < 0 if seam tail > 64 MiB).
+  (struct ContigPlan (end i64) (seam i64) (sp-i i64) (sp-off i64))
+
+  ;; Fast contiguous chunk-wave path for > 64 MiB all-compressed IPC files (<= 128 batches, >= 512 KiB avg compressed
+  ;; batch payload, <= 128 MiB input span, <= 128 MiB decompressed output, <= 16 MiB batches, dense non-overlapping
+  ;; payload): verifies all batches 0..cnt-1 (all-batch schema-totals + codec >= 0 before any buffer pread, returning
+  ;; Err directly on schema-totals mismatch; then non-raw compressed prefixes, output cap, granularity, density, and
+  ;; peak ReadLimits) before streaming balanced <= 48 MiB contiguous chunks (leaving >= 16 MiB headroom inside the
+  ;; 64 MiB nursery, zero over-read, zero seam stitching, unpinning any single-raw-block slices including 0-byte ones).
+  (def- try-read-contig-comp ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (tot (pair i64 i64))
+                              (sel (vec i64)) (lim m/Limits) (cnt i64)) -> (r/Result (? (list MmapBatch)) str) (!fs-ro !try)
+    (if (fx> cnt 128)
+      (r/Ok nil)
+      (match (m/block-at (m/footer-batches ft) 0)
+        ((r/Err _e) (r/Ok nil))
+        ((r/Ok b0)
+         (let ((base0 (m/block-offset b0)))
+           (match (contig-plain-plan ft 0 cnt base0 base0 limit 0 -1 0)
+             ((r/Err _e) (r/Ok nil))
+             ((r/Ok pl)
+              (let* ((end-last (contigplan-end pl))
+                     (span (fx- end-last base0))
+                     (chunk-cap 50331648)
+                     (nw (fx/ (fx+ span (fx- chunk-cap 1)) chunk-cap))
+                     (need (if (fx< span chunk-cap) span chunk-cap)))
+                (if (or (fx< end-last 0) (fx> span 134217728))
+                  (r/Ok nil)
+                  (match (charge-bytes 0 need lim)
+                    ((r/Err _e) (r/Ok nil))
+                    ((r/Ok _u-in)
+                     (ok-let ((inb (probe-contig-all fd sz ft limit sc tot span need lim cnt)))
+                       (if (fx< inb 0)
+                         (r/Ok nil)
+                         (match (read-contig-comp-waves fd sz ft sc sel lim 0 cnt nw chunk-cap 0 nil)
+                           ((r/Err _e) (r/Ok nil))
+                           ((r/Ok bs) (r/Ok bs))))))))))))))))
+
+  ;; Scans blocks i..cnt-1 in one O(N) pass to check whether they form a strictly contiguous sequence (> 64 MiB total,
+  ;; each block <= 16 MiB, individually 8-byte aligned, within limit) while tracking the first block crossing
+  ;; base0 + 64 MiB in O(1) extra work. Returns ContigPlan (end = -1 when ineligible, sp-i = -1 when tail > 64 MiB).
+  (def- contig-plain-plan ((ft m/Footer) (i i64) (cnt i64) (base0 i64) (expect i64) (limit i64)
+                           (seam i64) (sp-i i64) (sp-off i64)) -> (r/Result ContigPlan str)
+    (if (fx>= i cnt)
+      (if (fx> (fx- expect base0) 67108864)
+        (if (and (fx>= sp-i 0) (fx<= (fx- expect sp-off) 67108864))
+          (r/Ok (make-contigplan expect seam sp-i sp-off))
+          (r/Ok (make-contigplan expect seam -1 0)))
+        (r/Ok (make-contigplan -1 0 -1 0)))
       (ok-let ((b (m/block-at (m/footer-batches ft) i)))
         (let* ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)) (blen (fx+ ml bl)))
           (cond
             ((not (block-aligned8? off ml bl)) (r/Err "arrow: unaligned file block"))
             ((or (fx< off 0) (fx< ml 8) (fx< bl 0) (fx> off limit) (fx> blen (fx- limit off)))
              (r/Err "arrow: file block out of bounds"))
-            ((or (not (fx= off expect)) (fx> blen 16777216)) (r/Ok (cons -1 0)))
+            ((or (not (fx= off expect)) (fx> blen 16777216)) (r/Ok (make-contigplan -1 0 -1 0)))
             (t (let* ((end (fx+ off blen))
                       (k0 (fxshr (fx- off base0) 26))
                       (k1 (fxshr (fx- (fx- end 1) base0) 26))
-                      (seam1 (if (fx= k0 k1) seam (fx+ seam blen))))
-                 (contig-plain-plan ft (fx+ i 1) cnt base0 end limit seam1))))))))
+                      (seam1 (if (fx= k0 k1) seam (fx+ seam blen)))
+                      (hit-sp? (and (fx< sp-i 0) (fx> (fx- end base0) 67108864)))
+                      (sp-i1 (if hit-sp? i sp-i))
+                      (sp-off1 (if hit-sp? off sp-off)))
+                 (contig-plain-plan ft (fx+ i 1) cnt base0 end limit seam1 sp-i1 sp-off1))))))))
 
-  ;; Reads [off .. end) from already-open fd in exact non-overlapping <= 64 MiB chunks (zero over-read / double-read).
-  ;; Chunk 0 is exactly 64 MiB (totb > 64 MiB) so the runtime nursery sizes cleanly to 128 MiB without old-gen copies.
-  (def- pread-contig-chunks ((fd i64) (sz i64) (off i64) (end i64) (acc (list str))) -> (r/Result (vec str) str) (!fs-ro !try)
-    (if (fx>= off end)
-      (r/Ok (apply vec (reverse acc)))
-      (let* ((rem (fx- end off)) (take (if (fx> rem 67108864) 67108864 rem)))
-        (ok-let ((c (pread-exact fd sz off take)))
-          (pread-contig-chunks fd sz (fx+ off take) end (cons c acc))))))
+  ;; Reads 2 seam-aligned chunks (c0 = 64 MiB exact for 128 MiB nursery sizing, c1 = tail <= 64 MiB), decoding plain
+  ;; batches zero-copy and mixed compressed batches in-place without discarding or rereading chunks.
+  (def- read-contig-2chunk ((fd i64) (sz i64) (base0 i64) (sp-i i64) (sp-off i64) (end-last i64) (ft m/Footer)
+                            (sc m/Schema) (sel (vec i64)) (ds rd/Dicts) (lim m/Limits) (cnt i64) (used i64))
+    -> (r/Result (? (list m/Batch)) str) (!fs-ro !try)
+    (ok-let ((c0 (pread-exact fd sz base0 67108864))
+             (r0 (decode-contig-slice c0 base0 67108864 ft sc sel ds lim 0 sp-i used used nil nil)))
+      (if (null r0)
+        (r/Ok nil)
+        (let ((c1-len (fx- end-last sp-off)))
+          (match (charge-bytes (cdr r0) c1-len lim)
+            ((r/Err _e) (r/Ok nil))
+            ((r/Ok _u1)
+             (ok-let ((c1 (pread-exact fd sz sp-off c1-len))
+                      (r1 (decode-contig-slice c1 sp-off c1-len ft sc sel ds lim sp-i cnt (cdr r0) (cdr r0) nil (car r0))))
+               (if (null r1) (r/Ok nil) (r/Ok (reverse (car r1)))))))))))
 
-  ;; Decodes batches i..cnt-1 from non-overlapping 64 MiB chunks (zero-copy for non-seam batches, stitching only the
-  ;; single <= 16 MiB batch that crosses a 64 MiB chunk boundary).
-  (def- decode-contig-batches ((chunks (vec str)) (base0 i64) (ft m/Footer) (sc m/Schema) (sel (vec i64))
-                               (ds rd/Dicts) (lim m/Limits) (i i64) (cnt i64) (used i64) (acc (list m/Batch)))
-    -> (r/Result (list m/Batch) str)
-    (if (fx>= i cnt)
-      (r/Ok (reverse acc))
-      (ok-let ((b (m/block-at (m/footer-batches ft) i)))
-        (let* ((off (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)) (blen (fx+ ml bl))
-               (rel (fx- off base0)) (k (fxshr rel 26)) (ink (fxand rel 67108863))
-               (ck (at chunks k)) (remk (fx- (len ck) ink))
-               (src (if (fx<= blen remk) ck (cat (sub ck ink (len ck)) (sub (at chunks (fx+ k 1)) 0 (fx- blen remk)))))
-               (soff (if (fx<= blen remk) ink 0)))
-          (ok-let ((fr (rd/block-frame src (m/make-block soff ml bl) (len src) lim)))
-            (match fr
-              ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
-              ((rd/Framed msg bo _next)
-               (if (not (fx= (m/message-kind msg) 3))
-                 (r/Err "arrow: record batch block does not hold a record batch")
-                 (ok-let ((h (m/parse-record-batch (m/message-header msg) lim))
-                          (js (rd/plan-batch src bo (m/message-body msg) h sc sel lim))
-                          (decd (if (null js) (r/Ok (cons (vec) used)) (run-planned js used lim)))
-                          (pre (if (null js) (r/Ok (cons (map) 0)) (buffers-of js (car decd) 0 (map))))
-                          (x (rd/load-batch-structural src bo (m/message-body msg) h sc sel ds lim (cdr decd) (car pre))))
-                   (decode-contig-batches chunks base0 ft sc sel ds lim (fx+ i 1) cnt (cdr x) (cons (car x) acc)))))))))))
-
-  ;; Fast path for contiguous > 64 MiB plain files with <= 16 MiB batches: reads exact total-span in disjoint 64 MiB
-  ;; chunks (zero over-read/double-read, upfront exact ReadLimits charge, nursery-sized to avoid old-gen copies).
+  ;; Fast path for contiguous > 64 MiB plain-leading files (<= 16 MiB batches): checks footer contiguity and upfront
+  ;; ReadLimits BEFORE reading any chunks (zero per-batch header preads), then reads 2 seam-aligned chunks (when tail
+  ;; <= 64 MiB) or streaming 64 MiB chunks, decoding plain batches zero-copy and mixed compressed batches in-place.
   (def- try-read-contig-plain ((fd i64) (sz i64) (ft m/Footer) (limit i64) (sc m/Schema) (sel (vec i64))
                                (ds rd/Dicts) (lim m/Limits) (cnt i64) (used i64) (full? bool))
     -> (r/Result (? a/Table) str) (!fs-ro !try)
-    (ok-let ((b0 (m/block-at (m/footer-batches ft) 0))
-             (pl (contig-plain-plan ft 0 cnt (m/block-offset b0) (m/block-offset b0) limit 0)))
-      (let ((base0 (m/block-offset b0)) (end-last (car pl)) (seam (cdr pl)))
-        (if (fx< end-last 0)
-          (r/Ok nil)
-          (let ((need (fx+ (fx- end-last base0) seam)))
-            (match (charge-bytes used need lim)
-              ((r/Err _e) (r/Ok nil))
-              ((r/Ok u-all)
-               (ok-let ((chunks (pread-contig-chunks fd sz base0 end-last nil))
-                        (bs (decode-contig-batches chunks base0 ft sc sel ds lim 0 cnt u-all nil)))
-                 (if full?
-                   (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (a/make-table sc bs (m/footer-meta ft))))
-                   (r/Ok (a/make-table sc bs (m/footer-meta ft))))))))))))
+    (match (m/block-at (m/footer-batches ft) 0)
+      ((r/Err _e) (r/Ok nil))
+      ((r/Ok b0)
+       (let ((base0 (m/block-offset b0)))
+         (match (contig-plain-plan ft 0 cnt base0 base0 limit 0 -1 0)
+           ((r/Err _e) (r/Ok nil))
+           ((r/Ok pl)
+            (let* ((end-last (contigplan-end pl)) (seam (contigplan-seam pl))
+                   (sp-i (contigplan-sp-i pl)) (sp-off (contigplan-sp-off pl))
+                   (span (fx- end-last base0)))
+              (if (fx< end-last 0)
+                (r/Ok nil)
+                (let ((need (if (fx>= sp-i 0)
+                              (fx+ 67108864 (fx- end-last sp-off))
+                              (fx+ span seam))))
+                  (match (charge-bytes used need lim)
+                    ((r/Err _e) (r/Ok nil))
+                    ((r/Ok _u-all)
+                     (ok-let ((bs (if (fx>= sp-i 0)
+                                    (read-contig-2chunk fd sz base0 sp-i sp-off end-last ft sc sel ds lim cnt used)
+                                    (read-contig-64m fd sz ft sc sel ds lim base0 end-last 0 cnt used "" nil))))
+                       (cond
+                         ((null bs) (r/Ok nil))
+                         (full? (ok-let ((_v (rd/validate-batches-parallel bs nil)))
+                                  (r/Ok (a/make-table sc bs (m/footer-meta ft)))))
+                         (t (r/Ok (a/make-table sc bs (m/footer-meta ft)))))))))))))))))
 
   ;; Reads footer, dictionaries, and all batches from an already-open fd (caller closes fd).
   (def- read-file-os-open ((fd i64) (sz i64) (lim m/Limits) (full? bool)) -> (r/Result a/Table str) (!fs-ro !try)
@@ -1021,8 +1355,8 @@
         (ok-let ((dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 dfields)))
           (if (fx= cnt 0)
             (r/Ok (a/make-table sc nil (m/footer-meta ft)))
-            (ok-let ((loc0 (locate-fd fd sz ft limit lim 0)))
-              (if (fx< (m/rbheader-codec (diskloc-hdr loc0)) 0)
+            (ok-let ((l0 (locate-fd fd sz ft limit lim 0)))
+              (if (fx< (m/rbheader-codec (diskloc-hdr l0)) 0)
                 (ok-let ((fast (try-read-contig-plain fd sz ft limit sc sel (car dx) lim cnt (cdr dx) full?)))
                   (if (not (null fast))
                     (r/Ok fast)
@@ -1067,46 +1401,54 @@
         (if (fx= cnt 0)
           (ok-let ((_dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 (rd/dict-fields (m/schema-fields sc) 0 (map)))))
             (r/Ok (make-mmaptable sc nil (m/footer-meta ft) 0)))
-          (ok-let ((lp (locate-plain-fd fd sz ft limit lim 0 cnt nil)))
-            (let ((locs (car lp)) (comp? (cdr lp)))
-              (if (fx> ndicts 0)
-                ;; Dictionary-encoded files load via pooled wave fd-pread into memory-backed MmapTable (handle == 0).
-                (let ((dfields (rd/dict-fields (m/schema-fields sc) 0 (map))))
-                  (ok-let ((dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 dfields))
-                           (tb (read-waves-fd fd sz ft limit sc sel (car dx) lim 0 cnt (cdr dx)
-                                              (if comp? 50331648 67108864) nil nil)))
-                    (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0))))
-                ;; Non-dictionary file (plain or compressed): map zero-copy with fd-mmap-ro!
-                (let ((mh (fd-mmap-ro fd sz 0)))
-                  (if (fx<= mh 0)
-                    (ok-let ((tb (read-waves-fd fd sz ft limit sc sel (rd/empty-dicts) lim 0 cnt 0
+          (let ((tot (rd/schema-totals sc)))
+            (ok-let ((lp (locate-plain-fd fd sz ft limit tot lim 0 cnt nil)))
+              (let ((locs (car lp)) (comp? (cdr lp)))
+                (if (fx> ndicts 0)
+                  ;; Dictionary-encoded files load via pooled wave fd-pread into memory-backed MmapTable (handle == 0).
+                  (let ((dfields (rd/dict-fields (m/schema-fields sc) 0 (map))))
+                    (ok-let ((dx (load-dicts-fd fd sz ft limit lim 0 (rd/empty-dicts) 0 dfields))
+                             (tb (read-waves-fd fd sz ft limit sc sel (car dx) lim 0 cnt (cdr dx)
                                                 (if comp? 50331648 67108864) nil nil)))
-                      (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0)))
-                    (if comp?
-                      ;; Compressed non-dictionary file: raw (-1) buffers stay zero-copy on mh; only genuinely
-                      ;; compressed buffers (prefix >= 0) are pread and decompressed in <= 32 MiB parallel waves.
-                      (let ((bt (xa-try (lambda ()
-                                          (read-comp-mmap-waves fd sz mh ft limit sc sel (rd/schema-totals sc) lim 0 cnt 0 nil nil)))))
-                        (if (not (eq (at bt 0) 'ok))
-                          (progn (fd-munmap mh) (r/Err "arrow: I/O error while reading compressed file"))
-                          (match (at bt 1)
-                            ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
-                            ((r/Ok pr)
-                             (if (cdr pr)
-                               (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) mh))
-                               (progn (fd-munmap mh) (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) 0))))))))
-                      ;; Plain uncompressed file without dictionaries: pure zero-copy fd-mmap-ro.
-                      (let ((bt (xa-try (lambda ()
-                                          (build-all-mbatches mh locs sc sel (rd/schema-totals sc) (map) lim nil)))))
-                        (if (not (eq (at bt 0) 'ok))
-                          (progn (fd-munmap mh) (r/Err "arrow: I/O error while mapping file"))
-                          (match (at bt 1)
-                            ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
-                            ((r/Ok bs) (r/Ok (make-mmaptable sc bs (m/footer-meta ft) mh))))))))))))))))
+                      (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0))))
+                  ;; Non-dictionary file (plain or compressed): contiguous > 64 MiB (<= 128 MiB input, <= 128 MiB
+                  ;; decompressed output) all-compressed files within ReadLimits take balanced <= 48 MiB contiguous
+                  ;; chunk waves with pmap-vec; plain, mixed, raw (-1), high-expansion, and tight-limit files use mmap.
+                  (ok-let ((fast-comp (if comp? (try-read-contig-comp fd sz ft limit sc tot sel lim cnt) (r/Ok nil))))
+                    (if (not (null fast-comp))
+                      (r/Ok (make-mmaptable sc fast-comp (m/footer-meta ft) 0))
+                      (let ((mh (fd-mmap-ro fd sz 0)))
+                        (if (fx<= mh 0)
+                          (ok-let ((tb (read-waves-fd fd sz ft limit sc sel (rd/empty-dicts) lim 0 cnt 0
+                                                      (if comp? 50331648 67108864) nil nil)))
+                            (r/Ok (make-mmaptable sc (batches->mbatches (a/table-batches tb) nil) (m/footer-meta ft) 0)))
+                          (if comp?
+                            ;; Compressed non-dictionary file: raw (-1) buffers stay zero-copy on mh; only genuinely
+                            ;; compressed buffers (prefix >= 0) are pread and decompressed in ~32 MiB target waves.
+                            (let ((bt (xa-try (lambda ()
+                                                (read-comp-mmap-waves fd sz mh ft limit sc sel tot lim 0 cnt 0 nil nil)))))
+                              (if (not (eq (at bt 0) 'ok))
+                                (progn (fd-munmap mh) (r/Err "arrow: I/O error while reading compressed file"))
+                                (match (at bt 1)
+                                  ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
+                                  ((r/Ok pr)
+                                   (if (cdr pr)
+                                     (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) mh))
+                                     (progn (fd-munmap mh) (r/Ok (make-mmaptable sc (car pr) (m/footer-meta ft) 0))))))))
+                            ;; Plain uncompressed file without dictionaries: pure zero-copy fd-mmap-ro.
+                            (let ((bt (xa-try (lambda ()
+                                                (build-all-mbatches mh locs sc sel tot (map) lim nil)))))
+                              (if (not (eq (at bt 0) 'ok))
+                                (progn (fd-munmap mh) (r/Err "arrow: I/O error while mapping file"))
+                                (match (at bt 1)
+                                  ((r/Err e) (progn (fd-munmap mh) (r/Err e)))
+                                  ((r/Ok bs) (r/Ok (make-mmaptable sc bs (m/footer-meta ft) mh)))))))))))))))))))
 
-  ;; Reads an Arrow IPC File via zero-copy fd-mmap-ro for non-dictionary files (O(1) structural validation, zero
-  ;; data pages faulted for uncompressed and raw (-1) buffers, selective <= 32 MiB parallel wave decompression for
-  ;; genuinely compressed buffers) or wave-streamed fd-pread into memory-backed MmapTable (handle == 0) for
+  ;; Reads an Arrow IPC File via zero-copy fd-mmap-ro for non-dictionary plain, mixed, and raw (-1) files (O(1)
+  ;; structural validation, zero data pages faulted for uncompressed and raw (-1) buffers), balanced <= 48 MiB
+  ;; contiguous fd-pread + parallel decompression chunk waves (handle == 0, <= 128 MiB input / <= 128 MiB output)
+  ;; for contiguous > 64 MiB all-compressed non-dictionary files when within ReadLimits, selective ~32 MiB target
+  ;; parallel wave decompression over fd-mmap-ro otherwise, or wave-streamed fd-pread (handle == 0) for
   ;; dictionary-encoded files. Requires an immutable, stable backing file (use read-file-os for mutable or
   ;; untrusted files); call mmap-table-close when done.
   (def read-file-mmap-limited ((path str) (lim m/Limits)) -> (r/Result MmapTable str) (!fs-ro !fs !try)
