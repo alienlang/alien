@@ -4581,6 +4581,18 @@
       (equal root "alien_extracted")
       (equal root "alien_compiler_proofs")
       (equal root "alien_opt_rules")
+      (equal root "ExtractedS1")
+      (equal root "AlienOSModel")
+      (equal root "ExtractedUnified")
+      (equal root "UnifiedRefinementProofs")
+      (equal root "MlMobileQuantContracts")
+      (equal root "MlMobileLayoutContracts")
+      (equal root "MlMobilePlanContracts")
+      (equal root "OsVaultSmExtracted")
+      (equal root "OsVaultExtExtracted")
+      (equal root "OsVaultV2SmExtracted")
+      (equal root "OsVaultSafety")
+      (equal root "OsVaultLockDag")
       (not (null (rv-crypto-module-entry root)))))
 
 ;; Return why import path nm is forbidden, or nil when the strict allowlist accepts it. A proof file that can
@@ -12408,12 +12420,14 @@
              (if (car rd) (cons 'ok (cdr rd))
                (cons 'err (cat mod ": cannot read the regenerated prelude: " (cdr rd))))))))
       ((equal (at entry 4) "os-net-freestanding")
-       (let* ((runner (sh/path-join root "build/alien-run"))
-              (ext (sh/path-join root "tools/os_unified_extract.aln"))
+       (let* ((tr-dir (sh/getenv-or "ALIEN_TRUSTED_SCRIPTS_DIR" ""))
+              (sroot (if (fx> (len tr-dir) 0) tr-dir root))
+              (runner (sh/path-join root "build/alien-run"))
+              (ext (sh/path-join sroot "tools/os_unified_extract.aln"))
               (src-p (sh/path-join root (at entry 3)))
               (cn-p (sh/path-join root "examples/alien_os/unified_x64/capstone_net_leaves.aln"))
               (r (sh/exec-timeout tsecs nil
-                   (list runner "--lib-dir" (sh/path-join root "lib") ext
+                   (list runner "--lib-dir" (sh/path-join sroot "lib") ext
                          "--os-net-freestanding" "--src" src-p
                          "--capstone-net-src" cn-p "--out" regen) "")))
          (if (not (fx= (at r 0) 0))
