@@ -1730,18 +1730,19 @@
     ((eq (xa-air-v-op-tag op) 'var) (xa-air-dsb-const-lb (xa-air-v-op-arg1 op) def-m span-m vt d))
     (t -1)))
 
-;; True when `v` is proven in `[0, m]` (`m >= 0`) via mask or `mask + imm` so `((v | (hi << s)) & m) == v`.
-(def- xa-air-dsb-packed-lo-ok-p (v (m i64) def-m) -> bool
-  (let ((dv (get def-m v)))
-    (if (not (and (pairp dv) (fx= (xa-list-len (cdr dv)) 2))) nil
-      (cond
-        ((and (equal (car dv) "l.and") (eq (xa-air-v-op-tag (nth 2 dv)) 'imm-i))
-         (let ((m0 (xa-air-v-op-arg1 (nth 2 dv)))) (and (xa-air-s3-fixnum-p m0) (>= m0 0) (<= m0 m))))
-        ((and (equal (car dv) "l.add") (eq (xa-air-v-op-tag (nth 1 dv)) 'var) (eq (xa-air-v-op-tag (nth 2 dv)) 'imm-i))
-         (let ((c (xa-air-v-op-arg1 (nth 2 dv))))
-           (if (and (xa-air-s3-fixnum-p c) (>= c 0) (<= c m))
-             (xa-air-dsb-packed-lo-ok-p (xa-air-v-op-arg1 (nth 1 dv)) (- m c) def-m) nil)))
-        (t nil)))))
+;; True when `v` is proven in `[0, m]` (`m >= 0`, `d <= 8`) via mask or `mask + imm` so `((v | (hi << s)) & m) == v`.
+(def- xa-air-dsb-packed-lo-ok-p (v (m i64) def-m (d i64)) -> bool
+  (if (fx<= d 0) nil
+    (let ((dv (get def-m v)))
+      (if (not (and (pairp dv) (fx= (xa-list-len (cdr dv)) 2))) nil
+        (cond
+          ((and (equal (car dv) "l.and") (eq (xa-air-v-op-tag (nth 2 dv)) 'imm-i))
+           (let ((m0 (xa-air-v-op-arg1 (nth 2 dv)))) (and (xa-air-s3-fixnum-p m0) (>= m0 0) (<= m0 m))))
+          ((and (equal (car dv) "l.add") (eq (xa-air-v-op-tag (nth 1 dv)) 'var) (eq (xa-air-v-op-tag (nth 2 dv)) 'imm-i))
+           (let ((c (xa-air-v-op-arg1 (nth 2 dv))))
+             (if (and (xa-air-s3-fixnum-p c) (>= c 0) (<= c m))
+               (xa-air-dsb-packed-lo-ok-p (xa-air-v-op-arg1 (nth 1 dv)) (- m c) def-m (fx- d 1)) nil)))
+          (t nil))))))
 
 ;; Extract packed low-field variable from `u = (l.or a b)` under low-bit mask `m = (1 << k) - 1` (`16 <= k <= 56`), else nil.
 (def- xa-air-dsb-unpack-or-lo (u (m i64) def-m)
@@ -1756,11 +1757,11 @@
           ((and (pairp db) (equal (car db) "l.shl") (fx= (xa-list-len (cdr db)) 2) (eq (xa-air-v-op-tag (nth 2 db)) 'imm-i)
                 (let ((s (xa-air-v-op-arg1 (nth 2 db))))
                   (and (xa-air-s3-fixnum-p s) (fx>= s 16) (fx<= s 62) (>= (fxshl 1 s) (fx+ m 1))))
-                (xa-air-dsb-packed-lo-ok-p a m def-m)) a)
+                (xa-air-dsb-packed-lo-ok-p a m def-m 8)) a)
           ((and (pairp da) (equal (car da) "l.shl") (fx= (xa-list-len (cdr da)) 2) (eq (xa-air-v-op-tag (nth 2 da)) 'imm-i)
                 (let ((s (xa-air-v-op-arg1 (nth 2 da))))
                   (and (xa-air-s3-fixnum-p s) (fx>= s 16) (fx<= s 62) (>= (fxshl 1 s) (fx+ m 1))))
-                (xa-air-dsb-packed-lo-ok-p b m def-m)) b)
+                (xa-air-dsb-packed-lo-ok-p b m def-m 8)) b)
           (t nil))))))
 
 ;; Sound constant lower bound `>= 0` (capped at `1073741823`) for `i64` var `v` across `select`/`max`/masks/shifts, else -1.
@@ -1785,7 +1786,9 @@
                    (t cached))))
               ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
                (let ((u (xa-air-v-op-arg1 (car as))) (k (xa-air-v-op-arg1 (cadr as))))
-                 (if (and (xa-air-s3-fixnum-p k) (fx>= k 0) (fx<= k 6) (xa-air-dsb-nn-lo57-p u def-m span-m nil))
+                 (if (and (xa-air-s3-fixnum-p k) (fx>= k 0)
+                          (or (and (fx<= k 5) (xa-air-dsb-nn-lo57-p u def-m span-m nil))
+                              (and (fx<= k 2) (xa-air-dsb-nn-lo57-p u def-m span-m t))))
                    (let* ((lu (xa-air-dsb-op-lb (car as) def-m span-m vt (fx- d 1))) (lu0 (if (fx>= lu 0) lu 0)))
                      (xa-air-ra-max2 cached (if (fx> lu0 (fxshr 1073741823 k)) 1073741823 (fxshl lu0 k))))
                    cached)))
@@ -1845,7 +1848,14 @@
                 (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) vt))))
                   (and (pairp rg) (>= (car rg) -230584300921369395))))
                ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (equal (cadr as) '(imm-i 3)))
-                (xa-air-dsb-lo50-p (xa-air-v-op-arg1 (car as)) def-m span-m))
+                (let ((u (xa-air-v-op-arg1 (car as))))
+                  (or (xa-air-dsb-nn-lo57-p u def-m span-m nil)
+                      (has len-m u)
+                      (pairp (xa-air-dsb-hi-len u def-m len-m))
+                      (and (has span-m (cat "ub|" u)) (xa-air-dsb-lo50-p u def-m span-m))
+                      (and (not (null vt)) (equal (str (xa-air-v-op-type (car as) vt)) "i64")
+                           (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts u vt))))
+                             (and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 576460752303423487)))))))
                ((and (equal op "l.sub") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'var)
                      (xa-air-dsb-nn-lo57-p (xa-air-v-op-arg1 (cadr as)) def-m span-m t))
@@ -1868,7 +1878,8 @@
                ((and (equal (car di) "l.shl") (fx= (xa-list-len (cdr di)) 2)
                      (eq (xa-air-v-op-tag (nth 1 di)) 'var) (equal (nth 2 di) '(imm-i 3)))
                 (let ((u (xa-air-v-op-arg1 (nth 1 di))))
-                  (or (has span-m (cat "ub|" u)) (xa-air-dsb-nn-lo57-p u def-m span-m nil))))
+                  (or (xa-air-dsb-nn-lo57-p u def-m span-m nil)
+                      (and (has span-m (cat "ub|" u)) (xa-air-dsb-lo50-p u def-m span-m)))))
                (t nil))))))
 
 ;; True when `wrap64(hi - lo) >=_s 0` soundly implies `lo <=_s hi` (`hi >= 0` for any `lo`, or `hi >= -2^61 && lo <= +2^61`).

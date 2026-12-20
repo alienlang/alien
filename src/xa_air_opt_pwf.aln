@@ -344,8 +344,8 @@
         (if (or (eq knd 'u8) (eq knd 'i32) (eq knd 'i64) (eq knd 'f32) (eq knd 'f64))
           (put acc k pf) acc)))))
 
-;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, a fresh primitive-vec
-;; allocation, or a direct call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns`.
+;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct call
+;; to a strictly read-only zero-store zero-alloc leaf function in `ro-fns`.
 (def- xa-air-pwf-safe-inst-ro-p (ins ro-fns)
   (let ((op (xa-air-pwf-op ins)))
     (cond
@@ -353,7 +353,6 @@
        (let ((args (xa-air-inst-args ins)))
          (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
               (has ro-fns (str (xa-air-v-op-arg1 (car args)))))))
-      ((xa-air-pwf-pvec-make-p ins) t)
       (t (xa-air-pwf-safe-inst-p ins)))))
 
 ;; Pure zero-alloc read-only runtime callees safe inside `ro-fns` (matches `xa-air-pwf-ro-rt-ok-p`).

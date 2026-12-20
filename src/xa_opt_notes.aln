@@ -907,13 +907,25 @@
                    (if (and (not (eq pk 'none)) (not (eq pk 'conflict))) (cons (put live-in qn (cons pk t)) lm) (cons (xa-air-pwf-kill live-in qn)
                        (map-fold (lambda (a k r) (if (stringp r) (xa-on-pwf-put-loss a qn k r) a)) lm lmap)))))))
       (xa-on-pwf-param-commit (cdr ps) (fx+ j 1) acc (car pr) (cdr pr) rb da))))
-;; Full-block PWF companion transfer over `insts[i..n)` sharing exact `xa-air-pwf-safe-inst-ro-p` + `xa-air-pwf-kill`.
-(def- xa-on-pwf-xfer-both (insts (i i64) (n i64) st lm ro-fns) (if (fx>= i n) (cons st lm) (let ((ins (vec-ref insts i))) (if (xa-air-pwf-safe-inst-ro-p ins ro-fns)
-        (xa-on-pwf-xfer-both insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst ins)) lm ro-fns)
-        (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-               (cn (if (and (pairp as) (or (equal op "call") (equal op "call.rt") (equal op "call.u"))) (xa-air-v-callee-name as) nil))
-               (det (cat "proof_killed:" (if (stringp cn) (cat "op=" op ",callee=" cn) (cat "op=" op)))))
-          (xa-on-pwf-xfer-both insts (fx+ i 1) n (map) (xa-on-pwf-kill-all (map-keys st) st det lm) ro-fns))))))
+;; Record non-kept (`'strbuf`) proofs in `st` (outside `keep`) as killed by `reason` into 2-level `lm`.
+(def- xa-on-pwf-kill-dropped (ks st keep reason lm) (if (null ks) lm
+    (let* ((v (car ks)) (pf (if (has keep v) nil (get st v))))
+      (xa-on-pwf-kill-dropped (cdr ks) st keep reason (if (pairp pf) (xa-on-pwf-put-loss lm v (car pf) reason) lm)))))
+;; Full-block PWF companion transfer over `insts[i..n)` sharing exact `xa-air-pwf-xfer` (`pvec-make-p` + `safe-inst-ro-p`).
+(def- xa-on-pwf-xfer-both (insts (i i64) (n i64) st lm ro-fns) (if (fx>= i n) (cons st lm) (let ((ins (vec-ref insts i)))
+      (cond
+        ((xa-air-pwf-pvec-make-p ins)
+         (let* ((keep (xa-air-pwf-keep-pvec-st (map-keys st) st (map)))
+                (lm1 (if (fx= (map-len keep) (map-len st)) lm
+                       (xa-on-pwf-kill-dropped (map-keys st) st keep
+                         (cat "proof_killed:op=call.rt,callee=" (xa-air-v-callee-name (xa-air-inst-args ins))) lm))))
+           (xa-on-pwf-xfer-both insts (fx+ i 1) n (xa-air-pwf-kill keep (xa-air-pwf-dst ins)) lm1 ro-fns)))
+        ((xa-air-pwf-safe-inst-ro-p ins ro-fns)
+         (xa-on-pwf-xfer-both insts (fx+ i 1) n (xa-air-pwf-kill st (xa-air-pwf-dst ins)) lm ro-fns))
+        (t (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+                  (cn (if (and (pairp as) (or (equal op "call") (equal op "call.rt") (equal op "call.u"))) (xa-air-v-callee-name as) nil))
+                  (det (cat "proof_killed:" (if (stringp cn) (cat "op=" op ",callee=" cn) (cat "op=" op)))))
+             (xa-on-pwf-xfer-both insts (fx+ i 1) n (map) (xa-on-pwf-kill-all (map-keys st) st det lm) ro-fns)))))))
 ;; Build incoming loss states `lsts` for edges `es` from `lexits`, clearing site container on the true probe arm.
 (def- xa-on-pwf-edge-lsts (es lexits wsite acc) (if (null es) (reverse acc) (let* ((e (car es)) (p (nth 0 e)) (lm0 (or (get lexits p) (map))) (site (get wsite p)))
       (xa-on-pwf-edge-lsts (cdr es) lexits wsite (cons (if (and (pairp site) (fx= (nth 1 e) 1) (has lm0 (nth 4 site))) (del lm0 (nth 4 site)) lm0) acc)))))

@@ -265,6 +265,145 @@
       "         ((b1 !u8-vec) (bad-or b o0 32 2)))"
       "    (u8-vec-ref b1 0)))")))
 
+;; Adversarial reproducer C1 (`probe1h`): tagged `val.bits` `f57|` shifted by 6 (`(fx* n 64)` with `n = 2^54`) must trap OOB!
+(def- neg-probe1h-src () -> str
+  (join-lines
+    (list
+      "(def- mul64-oob-write ((buf !u8-vec) (n i64) (iters i64)) -> !u8-vec"
+      "  (if (fx<= iters 0) buf"
+      "    (let* ((x (fx* n 64)) (lim (fx- (u8-vec-len buf) 1)))"
+      "      (if (and (fx>= (fx- x 57) 0) (fx<= x lim))"
+      "        (mul64-oob-write (u8-vec-set buf x 99) n (fx- iters 1))"
+      "        buf))))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 128 64))"
+      "         ((buf !u8-vec) (u8-vec-make sz 42))"
+      "         (n (if (fx> (len (sys-argv)) 100) 1 18014398509481984))"
+      "         ((b2 !u8-vec) (mul64-oob-write buf n 2)))"
+      "    (print (cat \"RES=\" (str (u8-vec-ref b2 0)))) 0))")))
+
+;; Adversarial reproducer C2 (`probe2d`): `ge-neg61-p` on `(l.shl u 3)` (`(fx* a 8)` with `a = 2^57`) must trap OOB!
+(def- neg-probe2d-src () -> str
+  (join-lines
+    (list
+      "(def- shl3-oob-write ((buf !u8-vec) (a i64) (iters i64)) -> !u8-vec"
+      "  (if (fx<= iters 0) buf"
+      "    (if (fx>= a 0)"
+      "      (let* ((hi (fx* a 8)) (lim (fx- (u8-vec-len buf) 1)))"
+      "        (if (and (fx>= (fx- hi 57) 0) (fx<= hi lim))"
+      "          (shl3-oob-write (u8-vec-set buf hi 99) a (fx- iters 1))"
+      "          buf))"
+      "      buf)))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 128 64))"
+      "         ((buf !u8-vec) (u8-vec-make sz 42))"
+      "         (a (if (fx> (len (sys-argv)) 100) -1 144115188075855872))"
+      "         ((b2 !u8-vec) (shl3-oob-write buf a 2)))"
+      "    (print (cat \"RES=\" (str (u8-vec-ref b2 0)))) 0))")))
+
+;; Adversarial reproducer C3 (`probe3jj`): `uiv2-or-guard-wl` `<= 2^61 - 1` upper-bound check on `val.bits` & `l.shl`.
+(def- probe3jj-src () -> str
+  (join-lines
+    (list
+      "(def- dec-wrap-jj ((pn i64) (big i64) (m i64) (k i64) (iters i64) (acc i64)) -> i64"
+      "  (if (fx<= iters 0) acc"
+      "    (let* ((a (fxand m 524287)) (s1 (fxshl a 3)) (s2 (fx+ s1 s1)) (s3 (fxshl s2 3))"
+      "           (s4 (fx+ s3 s3)) (s5 (fxshl s4 3)) (s6 (fx+ s5 s5)) (step (fxshl s6 3))"
+      "           (nxt (fx- pn step)) (diff (fx- nxt big))"
+      "           (u1 (fx* pn k)) (u2 (fx* (fx+ pn 1) k)) (u3 (fx* (fx+ pn 2) k))"
+      "           (u4 (fx* (fx+ pn 3) k)) (u5 (fx* (fx+ pn 4) k)) (u6 (fx* (fx+ pn 5) k))"
+      "           (hit (if (fx> (fx+ pn pn) 0) 1 0))"
+      "           (ux (fxxor (fxxor (fxxor u1 u2) (fxxor u3 u4)) (fxxor u5 u6)))"
+      "           (na (fx+ acc (fx+ hit (fxand ux 1)))))"
+      "      (if (fx>= (fxor diff (fxand m 1)) 0)"
+      "        (dec-wrap-jj nxt big m k (fx- iters 1) na) na))))"
+      "(def main () -> i64 !io"
+      "  (let* ((raw-big (if (fx> (len (sys-argv)) 100) 0 1152921504606846975))"
+      "         (big (if (fx< raw-big 0) 0 raw-big))"
+      "         (p0 (if (fx> (len (sys-argv)) 100) 1 0))"
+      "         (m (if (fx> (len (sys-argv)) 100) 100000000 524287))"
+      "         (k (if (fx> (len (sys-argv)) 100) 7 3)))"
+      "    (print (cat \"RES=\" (str (dec-wrap-jj p0 big m k 36000000 0)))) 0))")))
+
+;; Adversarial reproducer H1: `le-pos61-p` `(l.shl u 3)` (`a = 2^57 - 1`, `lo = 2^63 - 64 > +2^61`) & `l.shr 2` (`2^62 - 1 > +2^61`).
+(def- neg-h1-le61-src () -> str
+  (join-lines
+    (list
+      "(def- shr2-loop ((s str) (h i64) (w i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc"
+      "    (let* ((lo2 (u64-shr (u64 w) 2))"
+      "           (lo3 (u64-shr (u64 w) 3))"
+      "           (d2 (u64- (u64 h) lo2))"
+      "           (d3 (u64- (u64 h) lo3)))"
+      "      (if (u64= (u64-shr (u64-or d2 d3) 63) (u64 0))"
+      "        (shr2-loop s (fx+ h 1) w (fx- n 1) (fx+ acc (byte s h)))"
+      "        acc))))"
+      "(def- h1-oob-write ((buf !u8-vec) (hi i64) (a i64) (iters i64)) -> !u8-vec"
+      "  (if (fx<= iters 0) buf"
+      "    (let* ((lo (fx* a 8)) (lim (fx- (u8-vec-len buf) 1)))"
+      "      (if (and (fx>= (fx- hi lo) 0) (fx<= hi lim))"
+      "        (h1-oob-write (u8-vec-set buf hi 99) hi a (fx- iters 1))"
+      "        buf))))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 128 64))"
+      "         ((buf !u8-vec) (u8-vec-make sz 42))"
+      "         (hi (if (fx> (len (sys-argv)) 100) 10 -100))"
+      "         (a (if (fx> (len (sys-argv)) 100) 1 144115188075855871))"
+      "         (w (if (fx> (len (sys-argv)) 100) 0 -1))"
+      "         (st (shr2-loop \"abcd\" -2 w 2 0))"
+      "         ((b2 !u8-vec) (h1-oob-write buf (fx+ hi st) a 2)))"
+      "    (print (cat \"RES=\" (str (u8-vec-ref b2 0)))) 0))")))
+
+;; Compile and run an OOB negative-control probe at both -O1 and -O2, requiring clean `rc == 1` (`Index out of bounds`, never SIGSEGV).
+(def- check-oob-both ((work str) (alien str) (tag str) (code str) (label str)) -> i64 (!io !fs !exec)
+  (let* ((psrc (cat work "/" tag ".aln"))
+         (e1 (cat work "/" tag "_o1.elf"))
+         (e2 (cat work "/" tag "_o2.elf"))
+         (_w (write-file psrc code))
+         (c1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" psrc "--out-elf" e1) ""))
+         (c2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--file" psrc "--out-elf" e2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list e1 "--call" "main") "") (vec 0 "" "build fail o1")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main") "") (vec 0 "" "build fail o2")))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)
+                  (fx= (at r1 0) 1) (fx= (at r2 0) 1)
+                  (fx>= (string-find (at r1 2) "Index out of bounds" 0) 0)
+                  (fx>= (string-find (at r2 2) "Index out of bounds" 0) 0))))
+    (report ok label (cat "o1_rc=" (str (at r1 0)) " o2_rc=" (str (at r2 0)) " err=" (at r2 2)))))
+
+;; Run all Wave-2 audit regression gates (`probe1h`, `probe2d`, `probe3jj`, `H1` `le-pos61`/`l.shr 2`, `H2` ACR/Lean BMI2 gate).
+(def- run-audit-gates ((work str) (alien str) (src str)) -> i64 (!io !fs !exec)
+  (let* ((f1h (check-oob-both work alien "w14_p1h" (neg-probe1h-src) "C1 probe1h: tagged f57 shl 6 traps OOB cleanly at -O1 & -O2"))
+         (f2d (check-oob-both work alien "w14_p2d" (neg-probe2d-src) "C2 probe2d: ge-neg61 shl 3 traps OOB cleanly at -O1 & -O2"))
+         (fh1 (check-oob-both work alien "w14_h1" (neg-h1-le61-src) "H1 le-pos61: shl 3 (2^57-1) & l.shr 2 trap OOB cleanly at -O1 & -O2"))
+         (jjsrc (cat work "/w14_p3jj.aln"))
+         (jje1 (cat work "/w14_p3jj_o1.elf"))
+         (jje2 (cat work "/w14_p3jj_o2.elf"))
+         (_wj (write-file jjsrc (probe3jj-src)))
+         (jc1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" jjsrc "--out-elf" jje1) ""))
+         (jc2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--file" jjsrc "--out-elf" jje2) ""))
+         (jr1 (if (fx= (at jc1 0) 0) (sh/exec-cmd (list jje1 "--call" "main") "") (vec 1 "" "build fail")))
+         (jr2 (if (fx= (at jc2 0) 0) (sh/exec-cmd (list jje2 "--call" "main") "") (vec 1 "" "build fail")))
+         (f3j (report (and (fx= (at jc1 0) 0) (fx= (at jc2 0) 0)
+                           (fx= (at jr1 0) 0) (fx= (at jr2 0) 0)
+                           (equal (at jr1 1) (at jr2 1))
+                           (fx>= (string-find (at jr2 1) "RES=38445503" 0) 0))
+                      "C3 probe3jj: uiv2-or-guard-wl <= 2^61-1 exact -O1/-O2 parity (RES=38445503)"
+                      (cat (at jr1 1) " vs " (at jr2 1))))
+         (eacr (cat work "/w14_acr.elf"))
+         (cacr (sh/exec-cmd (list "timeout" "180" alien "-O2" "--acr" "--file" src "--out-elf" eacr) ""))
+         (racr (if (fx= (at cacr 0) 0) (sh/exec-cmd (list eacr "--call" "main") "") (vec 1 "" "build fail")))
+         (comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+         (lnf (cat work "/w14_lean_o2.txt"))
+         (cln (if (sh/exec-p comp)
+                (sh/exec-cmd (list "timeout" "180" comp "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" src "--arg" lnf) "")
+                (vec 1 "" "missing compiler")))
+         (lntxt (if (fx= (at cln 0) 0) (read-file lnf) "bmi2"))
+         (fh2 (report (and (fx= (at cacr 0) 0) (fx= (at racr 0) 0)
+                           (fx= (at cln 0) 0) (fx= (count-sub lntxt "bmi2" 0 0) 0))
+                      "H2 BMI2 gating: >64-block --acr runs cleanly & Lean dump emits 0 bmi2 ops"
+                      (cat (at cacr 2) (at cln 2)))))
+    (fx+ (fx+ f1h f2d) (fx+ fh1 (fx+ f3j fh2)))))
+
 ;; Run negative OOB trap checks and cross-target + PWF opt-notes gates; returns failure count.
 (def- run-extra-gates ((work str) (alien str) (src str)) -> i64 (!io !fs !exec)
   (let* ((csrc (cat work "/w14_neg_c56.aln"))
@@ -293,7 +432,8 @@
                       "PWF opt-notes gate: 0 proof_killed across primitive-vec make & ro-lut-code"
                       (cat (at cpwf 1) (at cpwf 2)))
               (fx+ (report (fx= (at ca64 0) 0) "cross-target aarch64-linux -O2 --verify-ir" (at ca64 2))
-                   (report (fx= (at cwasm 0) 0) "cross-target wasm32-wasi -O2 --verify-ir" (at cwasm 2)))))))
+                   (fx+ (report (fx= (at cwasm 0) 0) "cross-target wasm32-wasi -O2 --verify-ir" (at cwasm 2))
+                        (run-audit-gates work alien src)))))))
 
 ;; CLI entry point running all Wave 14 + Carbon BMI2, dom-span-bce, RA/sink, and PWF regression gates.
 (def xa-cli-main () -> i64 (!io !fs !exec)

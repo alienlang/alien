@@ -1789,11 +1789,15 @@
       ((fx= ukind 4) '("rdi" "rsi" "rdx" "rcx"))
       ((fx= ukind 5) '("rax" "rcx" "r11" "rdi" "rsi" "rdx" "r10" "r8" "r9"))
       (t nil))))
+;; True when `flm` (`fn-lbl-map`) enables trusted x86-64 BMI1+BMI2 lowering (`shlx`/`shrx`/`sarx`/`bzhi`/`tzcnt`).
+(def xa-be-x64-bmi2-enabled-p (flm) -> bool
+  (and (mapp flm) (not (has flm 'xa-no-bmi2))
+       (or (has flm 'xa-fpx-preconditions) (has flm 'xa-fpx-runtime-preconditions))))
 ;; Returns the x86-64 register clobber list for an `l.*` AIR-L instruction (delegates to `xa-be-x64-mir-l-clobbers-con`).
 (def xa-be-x64-mir-l-clobbers (opstr (c2 i64) raw-args all-caller-clobs)
   (xa-be-x64-mir-l-clobbers-con opstr c2 (xa-be-x64-mir-l-constraints opstr c2) raw-args all-caller-clobs))
 ;; Lower an instruction using the opcode already decoded by the MIR block walk.
-(def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns)
+(def- xa-be-x64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs nogc-fns bmi2-p)
   (let* ((isv (vecp ins))
          (raw-args (if isv (vec-ref ins 3) (nth 3 ins)))
          (dsts (if isv (vec-ref ins 1) (nth 1 ins)))
@@ -1818,7 +1822,10 @@
               (cold-alloc-p (and alloc-p (equal opstr "l.alloc") (not dir-p)))
               (flags (cond (cold-alloc-p 257) (alloc-p 1) (t 0)))
               (con0 (xa-be-x64-mir-l-constraints opstr c2))
-              (con (if (and (fx= con0 10) (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")) 8 con0))
+              (con (if (and (fx= con0 10) bmi2-p (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")
+                            (pairp (cdr raw-args)) (eq (xa-air-v-op-tag (cadr raw-args)) 'var)
+                            (pairp dsts) (xa-be-x64-w64-p (str (xa-air-v-param-type (car dsts)))))
+                     8 con0))
               (ukind (fxand con 7))
               (clobbers (if dir-p all-caller-clobs
                           (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs)))
@@ -1973,7 +1980,8 @@
         (xa-be-x64-mir-insts-rev
           insts (fx+ i 2) n vmap vrep-m target all-caller-clobs nogc-fns
           (cons (cdr mm) (cons (car mm) acc)) fmask clo-rev)
-        (let* ((mi0 (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns))
+        (let* ((mi0 (xa-be-x64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs nogc-fns
+                      (not (fx= (fxand fmask 16384) 0))))
                (mi (cond
                      ((fx= (fxand fmask 13312) 1024) (xa-be-x64-mir-cold-call op mi0 nil))
                      ((fx= (fxand fmask 13312) 9216) (xa-be-x64-mir-cold-call op mi0 t))
@@ -2107,8 +2115,8 @@
         (or catch-p blk-catch)
         csp-off fn-lay))))
 ;; Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
-;; vreg list needed to drive register allocation.
-(def xa-be-x64-build-mir-nogc (air-fn target nogc-fns)
+;; vreg list needed to drive register allocation (threading `flm` for BMI2 clobber parity).
+(def xa-be-x64-build-mir-nogc-flm (air-fn target nogc-fns flm)
   (let* ((blocks (xa-air-fn-blocks air-fn))
          (nblks (xa-air-v-nblks blocks))
          (valtbl (xa-air-fn-valtbl air-fn))
@@ -2128,15 +2136,18 @@
                           (put (map) 0 t)
                           blocks bmap (put (map) 0 nil) (map))))
          (mir-vrep-m (if (xa-be-x64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (csp-off (cond ((not (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 4096)
-                        ((xa-air-ra-tgt-is-pinned-p target "r12") 0) (t 8192)))
+         (csp0 (cond ((not (xa-be-x64-cold-csp-ok-p blocks 0 nblks)) 4096)
+                     ((xa-air-ra-tgt-is-pinned-p target "r12") 0) (t 8192)))
+         (csp-off (if (xa-be-x64-bmi2-enabled-p flm) (fxor csp0 16384) csp0))
          (bres (xa-be-x64-mir-blocks-loop blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nogc-fns nil nil nil nil csp-off
                  (xa-air-int-fn-layout air-fn target))))
     (list
       (xa-air-ra-mk-mfn (xa-air-fn-name air-fn) vregs (nth 0 bres) (nth 1 bres) (nth 2 bres) (xa-air-fn-attrs air-fn))
       vmap vrep-m bmap (nth 3 bres))))
+;; Build MIR with direct-callee `nogc-fns` and conservative BMI2 disabled (`flm = nil`).
+(def xa-be-x64-build-mir-nogc (air-fn target nogc-fns) (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns nil))
 ;; Build MIR for a single function without assuming anything about direct callees.
-(def xa-be-x64-build-mir (air-fn target) (xa-be-x64-build-mir-nogc air-fn target nil))
+(def xa-be-x64-build-mir (air-fn target) (xa-be-x64-build-mir-nogc-flm air-fn target nil nil))
 
 ;;; ============================================================================
 ;;; Wave 13 floating-point legalization
