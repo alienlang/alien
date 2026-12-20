@@ -154,11 +154,12 @@
         (let* (;; LE words: ALNR + version 1 + RESP_OK + FIN, then sid and payload length.
                ((sb1 !strbuf) (strbuf-push-u64! sb 283679675796545))
                ((sb2 !strbuf) (strbuf-push-u64! sb1 (fxor sid (fxshl plen 32))))
-               ;; LE initial credits: one item, 65536 bytes, followed by zero metadata entries and body length.
-               ((sb3 !strbuf) (strbuf-push-u64! sb2 281474976710657))
-               ((sb4 !strbuf) (strbuf-push-u16! sb3 0))
-               ((sb5 !strbuf) (strbuf-push-u32! sb4 blen)))
-          (strbuf-push-str! sb5 body)))))
+               ;; LE initial credits (1 item, 65536 bytes) + zero metadata count + body length packed as 7+7 bytes.
+               ((sb3 !strbuf) (strbuf-push-u56! sb2 281474976710657))
+               ((sb4 !strbuf) (strbuf-push-u56! sb3 (fxshl blen 24))))
+          (if (fx= blen 8)
+            (strbuf-push-u32! (strbuf-push-u32! sb4 (bytes-u32-at body 0)) (bytes-u32-at body 4))
+            (strbuf-push-str! sb4 body))))))
 
   ;; Use the transport's write-all operation once per nonempty batch.
   (def- flush-alnr ((fd i64) (wire str)) -> bool !io
