@@ -34,7 +34,11 @@
     "size.codec_jpeg_only_a64.bytes": 4096,
     "size.codec_png_only_a64.bytes": 4096,
     "size.codec_webp_only_a64.bytes": 4096,
-    "size.codec_yuv_only_a64.bytes": 4096
+    "size.codec_yuv_only_a64.bytes": 4096,
+    "size.ext_ml_c.loc": 1,
+    "size.ext_ml_cu.loc": 1,
+    "size.ext_ml_h.loc": 1,
+    "size.tools_non_aln.loc": 1
   },
   "workloads": {
     "bench/leaf_cabi/kernels.aln": "5b766aa0ef96cf9c6fd4cd3899452a1a8bd6c27ec33881be9a90378b8bebf20b",
@@ -71,7 +75,7 @@
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "c5df3c362bea0575651c2eac3b5f9567a3ce05770bba9bd339156633e4fcbcd7"
+    "tools/scripts/perf_guard/catalog.aln": "232a2a560ed2a4e99d8f9e65044502c743855c9c3a16b9071e17b0fbb0acd5a1"
   },
   "debts": [],
   "raises": [
@@ -466,6 +470,9 @@
     "size.deltablue_os_a64.bytes": 65040,
     "size.ext_db_mobile.loc": 31906,
     "size.ext_ml.tu_bytes": 60275631,
+    "size.ext_ml_c.loc": 103620,
+    "size.ext_ml_cu.loc": 66840,
+    "size.ext_ml_h.loc": 1329800,
     "size.ext_ml_mobile.loc": 23205,
     "size.ext_other.loc": 28998,
     "size.ext_touch.loc": 53582,
@@ -596,7 +603,8 @@
     "size.rt_templates.bytes": 1420000,
     "size.src.loc": 530000,
     "size.tests.loc": 1456789,
-    "size.tools.loc": 487454
+    "size.tools.loc": 487454,
+    "size.tools_non_aln.loc": 38696
   },
   "profiles": [
     {
