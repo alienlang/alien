@@ -4,6 +4,7 @@
 (import nlsq :as lm)
 (import nlsq_linear :as lin)
 (import autodiff_rules :as r)
+(import ml.math_pure :as math)
 (import result :as res)
 
 ;; Uses a reproducible 32-bit LCG with no dependency on clock or random syscalls.
@@ -180,9 +181,275 @@
          (res/none-p (lin/cholesky-step m2 v2 i2 nan))
          (res/none-p (lin/cholesky-step (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) 0.0)))))
 
+;; Absolute difference helper for differential AD checks.
+(def- abs-d ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Verifies an unboxed 4-f64 hyper-dual matches a boxed HyperDual within tol on all four lanes.
+(def- hu-match? ((v f64) (d1 f64) (d2 f64) (d12 f64) (ref ad/HyperDual) (tol f64)) -> bool
+  (and (f64< (abs-d (f64- v (ad/hyperdual-v ref))) tol)
+       (f64< (abs-d (f64- d1 (ad/hyperdual-d1 ref))) tol)
+       (f64< (abs-d (f64- d2 (ad/hyperdual-d2 ref))) tol)
+       (f64< (abs-d (f64- d12 (ad/hyperdual-d12 ref))) tol)))
+
+;; Checks whether two finite f64 values are within max-ulp ULPs of each other.
+(def- ulp-within? ((a f64) (b f64) (max-ulp i64)) -> bool
+  (let* ((ba (f64->bits a)) (bb (f64->bits b))
+         (sa (u64-shr ba 63)) (sb (u64-shr bb 63))
+         (ma (u64-and ba 9223372036854775807)) (mb (u64-and bb 9223372036854775807))
+         (d (if (u64= sa sb)
+              (if (u64>= ma mb) (u64- ma mb) (u64- mb ma))
+              (u64+ ma mb))))
+    (u64<= d max-ulp)))
+
+;; Checks raw +0.0 IEEE-754 bits (0) on all three inactive tangent lanes.
+(def- bits-zero-lanes? ((d1 f64) (d2 f64) (d12 f64)) -> bool
+  (and (u64= (f64->bits d1) 0) (u64= (f64->bits d2) 0) (u64= (f64->bits d12) 0)))
+
+;; Checks exact IEEE-754 raw-bit equality on all four lanes against a boxed HyperDual.
+(def- hu-bits-match? ((v f64) (d1 f64) (d2 f64) (d12 f64) (ref ad/HyperDual)) -> bool
+  (and (u64= (f64->bits v) (f64->bits (ad/hyperdual-v ref)))
+       (u64= (f64->bits d1) (f64->bits (ad/hyperdual-d1 ref)))
+       (u64= (f64->bits d2) (f64->bits (ad/hyperdual-d2 ref)))
+       (u64= (f64->bits d12) (f64->bits (ad/hyperdual-d12 ref)))))
+
+;; Sweeps 2,001 points across [-pi/4, pi/4] checking hyper-u-sin <= 1 ULP parity for zero and nonzero tangents.
+(def- hu-sin-sweep-ok? ((i i64) (n i64)) -> bool
+  (if (fx> i n) t
+    (let* ((v (f64* (f64- (f64/ (f64 (fx* 2 i)) (f64 n)) 1.0) 0.7853981633974483))
+           (ok-z (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin v 0.0 0.0 0.0)
+                   (and (ulp-within? s (math/sin v) 1) (bits-zero-lanes? d1 d2 d12))))
+           (ref (ad/hyper-sin (ad/make-hyperdual v 1.5 -0.75 0.25)))
+           (ok-nz (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin v 1.5 -0.75 0.25)
+                    (hu-match? s d1 d2 d12 ref 1.0e-14))))
+      (if (and ok-z ok-nz) (hu-sin-sweep-ok? (fx+ i 1) n) nil))))
+
+;; Verifies hyper-u-sin and hyper-u-cos <= 1 ULP zero-tangent and boxed parity across quadrants and Payne-Hanek.
+(def- hu-large-list-ok? ((xs (list f64))) -> bool
+  (if (null xs) t
+    (let* ((v (car xs))
+           (ok-sz (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin v 0.0 0.0 0.0)
+                    (and (ulp-within? s (math/sin v) 1) (bits-zero-lanes? d1 d2 d12))))
+           (ok-snz (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin v 1.25 -2.5 0.5)
+                     (hu-match? s d1 d2 d12 (ad/hyper-sin (ad/make-hyperdual v 1.25 -2.5 0.5)) 1.0e-14)))
+           (ok-cz (bind ((c f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-cos v 0.0 0.0 0.0)
+                    (and (u64= (f64->bits c) (f64->bits (math/cos v))) (bits-zero-lanes? d1 d2 d12))))
+           (ok-cnz (bind ((c f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-cos v 1.25 -2.5 0.5)
+                     (hu-match? c d1 d2 d12 (ad/hyper-cos (ad/make-hyperdual v 1.25 -2.5 0.5)) 1.0e-14))))
+      (if (and ok-sz ok-snz ok-cz ok-cnz) (hu-large-list-ok? (cdr xs)) nil))))
+
+;; Verifies raw-bit parity on +-1e308, +-DBL_MAX, subnormals, +-2^20 Payne-Hanek transition, and exp over/underflow.
+(def- hu-extreme-parity-check () -> bool
+  (let* ((dbl-max (bits->f64 9218868437227405311))
+         (ndbl-max (f64- 0.0 dbl-max))
+         (min-sub (bits->f64 1))
+         (nmin-sub (f64- 0.0 min-sub))
+         (ok-ph
+          (hu-large-list-ok?
+            (list 1048575.5 1048576.0 1048576.5 -1048575.5 -1048576.0 -1048576.5
+                  1.0e308 -1.0e308 dbl-max ndbl-max)))
+         (ok-sub
+          (and
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin min-sub 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits (math/sin min-sub))) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin nmin-sub 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits (math/sin nmin-sub))) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin 1.0e-310 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits (math/sin 1.0e-310))) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin -1.0e-310 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits (math/sin -1.0e-310))) (bits-zero-lanes? d1 d2 d12)))))
+         (ok-exp
+          (and
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 709.8 0.0 0.0 0.0)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 709.8 0.0 0.0 0.0))))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 709.8 1.0 2.0 3.0)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual 709.8 1.0 2.0 3.0))))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -745.2 0.0 0.0 0.0)
+              (and (u64= (f64->bits e) 0) (bits-zero-lanes? d1 d2 d12)
+                   (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -745.2 0.0 0.0 0.0)))))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -745.2 1.0 2.0 3.0)
+              (and (u64= (f64->bits e) 0) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp -800.0 1.0 2.0 3.0)
+              (hu-bits-match? e d1 d2 d12 (ad/hyper-exp (ad/make-hyperdual -800.0 1.0 2.0 3.0)))))))
+    (and ok-ph ok-sub ok-exp)))
+
+;; Verifies hyper-u-{sin,cos,exp} preserve -0.0, short-circuit zero tangents cleanly, and reject NaN/Inf on every lane.
+(def- hyper-u-trig-exp-edge-check () -> bool
+  (let* ((nz (bits->f64 (u64-shl (u64 1) 63)))
+         (pz 0.0)
+         (nan (r/bad-f64))
+         (pinf (bits->f64 9218868437227405312))
+         (ninf (f64- 0.0 pinf))
+         (nan-p? (lambda ((x f64)) -> bool (not (f64= x x))))
+         (ok-zero
+          (and
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin nz 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits nz)) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin pz 0.0 0.0 0.0)
+              (and (u64= (f64->bits s) (f64->bits pz)) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin nz 1.0 2.0 3.0)
+              (and (u64= (f64->bits s) (f64->bits nz)) (f64= d1 1.0) (f64= d2 2.0) (f64= d12 3.0)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin 3.141592653589793 0.0 0.0 0.0)
+              (and (ulp-within? s (math/sin 3.141592653589793) 1) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((s f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-sin -3.141592653589793 0.0 0.0 0.0)
+              (and (ulp-within? s (math/sin -3.141592653589793) 1) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((c f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-cos nz 0.0 0.0 0.0)
+              (and (f64= c 1.0) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp nz 0.0 0.0 0.0)
+              (and (f64= e 1.0) (bits-zero-lanes? d1 d2 d12)))
+            (bind ((e f64) (d1 f64) (d2 f64) (d12 f64)) (ad/hyper-u-exp 1.25 0.0 0.0 0.0)
+              (and (u64= (f64->bits e) (f64->bits (math/exp 1.25))) (bits-zero-lanes? d1 d2 d12)))))
+         (ok-nonfin
+          (and
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin nan 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin pinf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin ninf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 0.3 nan 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 0.3 0.0 pinf 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 0.3 0.0 0.0 ninf) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 1.5 nan 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 1.5 0.0 pinf 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-sin 1.5 0.0 0.0 ninf) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos nan 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos pinf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos ninf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos 0.3 nan 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos 0.3 0.0 pinf 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-cos 0.3 0.0 0.0 ninf) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp nan 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp pinf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp ninf 0.0 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp 0.3 nan 0.0 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp 0.3 0.0 pinf 0.0) (nan-p? v))
+            (bind ((v f64) (_a f64) (_b f64) (_c f64)) (ad/hyper-u-exp 0.3 0.0 0.0 ninf) (nan-p? v))))
+         (ok-large
+          (hu-large-list-ok?
+            (list 0.7853981633974483 -0.7853981633974483 1.0 -1.0 1.5707963267948966 -1.5707963267948966
+                  2.3 -2.3 3.141592653589793 -3.141592653589793 4.71238898038469 -4.71238898038469
+                  6.283185307179586 100.25 -100.25 1048575.5 -1048575.5 1.0e8 -1.0e8 1.0e22 -1.0e22))))
+    (and ok-zero ok-nonfin ok-large (hu-sin-sweep-ok? 0 2000) (hu-extreme-parity-check))))
+
+;; Primal scalar objective for ad-hessian-u differential parity vs boxed ad-hessian and finite differences.
+(def- hess-obj-primal ((x f64-vec)) -> f64
+  (let* ((x0 (f64-vec-ref x 0)) (x1 (f64-vec-ref x 1)) (x2 (f64-vec-ref x 2)) (x3 (f64-vec-ref x 3))
+         (r0 (f64- x1 (f64* x0 x0))) (r1 (f64- x2 (f64* x1 x1))) (r2 (f64- x3 (f64* x2 x2)))
+         (q0 (f64- 1.0 x0)) (q1 (f64- 1.0 x1)) (q2 (f64- 1.0 x2)))
+    (f64+ (f64+ (f64* 100.0 (f64+ (f64* r0 r0) (f64+ (f64* r1 r1) (f64* r2 r2))))
+                (f64+ (f64* q0 q0) (f64+ (f64* q1 q1) (f64* q2 q2))))
+          (f64+ (f64+ (math/sin x0) (math/sin x2))
+                (f64+ (math/cos x1) (math/exp (f64* 0.25 (f64* x0 x3))))))))
+
+;; Boxed HyperDual version of hess-obj-primal for exact reference Hessian computation.
+(def- hess-obj-boxed ((xs (vec ad/HyperDual))) -> ad/HyperDual
+  (let* ((x0 (at xs 0)) (x1 (at xs 1)) (x2 (at xs 2)) (x3 (at xs 3))
+         (r0 (ad/hyper-sub x1 (ad/hyper-sq x0))) (r1 (ad/hyper-sub x2 (ad/hyper-sq x1)))
+         (r2 (ad/hyper-sub x3 (ad/hyper-sq x2)))
+         (q0 (ad/hyper-rsub-const 1.0 x0)) (q1 (ad/hyper-rsub-const 1.0 x1)) (q2 (ad/hyper-rsub-const 1.0 x2))
+         (ros (ad/hyper-add (ad/hyper-scale 100.0 (ad/hyper-add (ad/hyper-sq r0)
+                                                    (ad/hyper-add (ad/hyper-sq r1) (ad/hyper-sq r2))))
+                (ad/hyper-add (ad/hyper-sq q0) (ad/hyper-add (ad/hyper-sq q1) (ad/hyper-sq q2))))))
+    (ad/hyper-add ros (ad/hyper-add (ad/hyper-add (ad/hyper-sin x0) (ad/hyper-sin x2))
+                        (ad/hyper-add (ad/hyper-cos x1) (ad/hyper-exp (ad/hyper-scale 0.25 (ad/hyper-mul x0 x3))))))))
+
+;; Evaluates one Rosenbrock-like unboxed hyper-dual pair 100*(b - a^2)^2 + (1 - a)^2.
+(def- rosen-pair-u ((av f64) (a1 f64) (a2 f64) (bv f64) (b1 f64) (b2 f64)) -> (values f64 f64 f64 f64)
+  (bind ((a2v f64) (a21 f64) (a22 f64) (a212 f64)) (ad/hyper-u-sq av a1 a2 0.0)
+    (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (ad/hyper-u-sub bv b1 b2 0.0 a2v a21 a22 a212)
+      (bind ((r2v f64) (r21 f64) (r22 f64) (r212 f64)) (ad/hyper-u-sq rv r1 r2 r12)
+        (bind ((hrv f64) (hr1 f64) (hr2 f64) (hr12 f64)) (ad/hyper-u-scale 100.0 r2v r21 r22 r212)
+          (bind ((qv f64) (q1 f64) (q2 f64) (q12 f64)) (ad/hyper-u-rsub-const 1.0 av a1 a2 0.0)
+            (bind ((q2v f64) (q21 f64) (q22 f64) (q212 f64)) (ad/hyper-u-sq qv q1 q2 q12)
+              (ad/hyper-u-add hrv hr1 hr2 hr12 q2v q21 q22 q212))))))))
+
+;; Unboxed 4-f64 hyper-dual version of hess-obj-primal covering fast (|x0|<pi/4) and cold (|x2|>=pi/4) sin paths.
+(def- hess-obj-unboxed ((x f64-vec) (ia i64) (ib i64)) -> (values f64 f64 f64 f64)
+  (let* ((x0 (f64-vec-ref x 0)) (d10 (if (fx= ia 0) 1.0 0.0)) (d20 (if (fx= ib 0) 1.0 0.0))
+         (x1 (f64-vec-ref x 1)) (d11 (if (fx= ia 1) 1.0 0.0)) (d21 (if (fx= ib 1) 1.0 0.0))
+         (x2 (f64-vec-ref x 2)) (d12 (if (fx= ia 2) 1.0 0.0)) (d22 (if (fx= ib 2) 1.0 0.0))
+         (x3 (f64-vec-ref x 3)) (d13 (if (fx= ia 3) 1.0 0.0)) (d23 (if (fx= ib 3) 1.0 0.0)))
+    (bind ((p0v f64) (p01 f64) (p02 f64) (p012 f64)) (rosen-pair-u x0 d10 d20 x1 d11 d21)
+      (bind ((p1v f64) (p11 f64) (p12 f64) (p112 f64)) (rosen-pair-u x1 d11 d21 x2 d12 d22)
+        (bind ((p2v f64) (p21 f64) (p22 f64) (p212 f64)) (rosen-pair-u x2 d12 d22 x3 d13 d23)
+          (bind ((s0v f64) (s01 f64) (s02 f64) (s012 f64)) (ad/hyper-u-sin x0 d10 d20 0.0)
+            (bind ((s2v f64) (s21 f64) (s22 f64) (s212 f64)) (ad/hyper-u-sin x2 d12 d22 0.0)
+              (bind ((c1v f64) (c11 f64) (c12 f64) (c112 f64)) (ad/hyper-u-cos x1 d11 d21 0.0)
+                (bind ((mv f64) (m1 f64) (m2 f64) (m12 f64)) (ad/hyper-u-mul x0 d10 d20 0.0 x3 d13 d23 0.0)
+                  (bind ((smv f64) (sm1 f64) (sm2 f64) (sm12 f64)) (ad/hyper-u-scale 0.25 mv m1 m2 m12)
+                    (bind ((ev f64) (e1 f64) (e2 f64) (e12 f64)) (ad/hyper-u-exp smv sm1 sm2 sm12)
+                      (bind ((t0v f64) (t01 f64) (t02 f64) (t012 f64)) (ad/hyper-u-add p0v p01 p02 p012 p1v p11 p12 p112)
+                        (bind ((t1v f64) (t11 f64) (t12 f64) (t112 f64)) (ad/hyper-u-add t0v t01 t02 t012 p2v p21 p22 p212)
+                          (bind ((t2v f64) (t21 f64) (t22 f64) (t212 f64)) (ad/hyper-u-add s0v s01 s02 s012 s2v s21 s22 s212)
+                            (bind ((t3v f64) (t31 f64) (t32 f64) (t312 f64)) (ad/hyper-u-add c1v c11 c12 c112 ev e1 e2 e12)
+                              (bind ((t4v f64) (t41 f64) (t42 f64) (t412 f64)) (ad/hyper-u-add t2v t21 t22 t212 t3v t31 t32 t312)
+                                (ad/hyper-u-add t1v t11 t12 t112 t4v t41 t42 t412)))))))))))))))))
+
+;; Computes central finite-difference Hessian entry H[i,j] for hess-obj-primal with step h.
+(def- fd-hess-entry ((x f64-vec) (i i64) (j i64) (h f64)) -> f64
+  (let* ((xi (f64-vec-ref x i)) (xj (f64-vec-ref x j)))
+    (if (fx= i j)
+      (let ((xp (f64-vec-set x i (f64+ xi h)))
+            (xm (f64-vec-set x i (f64- xi h))))
+        (f64/ (f64+ (f64- (hess-obj-primal xp) (f64* 2.0 (hess-obj-primal x))) (hess-obj-primal xm)) (f64* h h)))
+      (let ((xpp (f64-vec-set (f64-vec-set x i (f64+ xi h)) j (f64+ xj h)))
+            (xpm (f64-vec-set (f64-vec-set x i (f64+ xi h)) j (f64- xj h)))
+            (xmp (f64-vec-set (f64-vec-set x i (f64- xi h)) j (f64+ xj h)))
+            (xmm (f64-vec-set (f64-vec-set x i (f64- xi h)) j (f64- xj h))))
+        (f64/ (f64+ (f64- (f64- (hess-obj-primal xpp) (hess-obj-primal xpm)) (hess-obj-primal xmp))
+                (hess-obj-primal xmm))
+          (f64* 4.0 (f64* h h)))))))
+
+;; Compares ad-hessian-u against boxed ad-hessian and central finite differences across all 16 entries.
+(def- hess-u-grid-ok? ((hu f64-vec) (hb f64-vec) (x f64-vec) (i i64) (j i64)) -> bool
+  (cond
+    ((fx= i 4) t)
+    ((fx= j 4) (hess-u-grid-ok? hu hb x (fx+ i 1) 0))
+    (t (let* ((k (fx+ (fx* i 4) j)) (vu (f64-vec-ref hu k)) (vb (f64-vec-ref hb k))
+              (vf (fd-hess-entry x i j 1.0e-4))
+              (scale (f64+ 1.0 (abs-d vb))))
+         (if (and (f64< (abs-d (f64- vu vb)) (f64* 1.0e-12 scale))
+                  (f64< (abs-d (f64- vu vf)) (f64* 1.0e-3 scale)))
+           (hess-u-grid-ok? hu hb x i (fx+ j 1))
+           nil)))))
+
+;; Verifies ad-hessian-u exact parity vs boxed ad-hessian and finite diffs, plus rejection of nonfinite lanes.
+(def- ad-hessian-u-parity-check () -> bool
+  (let* ((lim (ad/ad-limits))
+         (x (f64-vec-from-list (list 0.35 -0.65 1.85 -0.45)))
+         (nan (r/bad-f64))
+         (inf (bits->f64 9218868437227405312))
+         (ok-parity
+          (match (ad/ad-hessian-u hess-obj-unboxed x lim)
+            ((res/Err _) nil)
+            ((res/Ok hu)
+             (match (ad/ad-hessian hess-obj-boxed x lim)
+               ((res/Err _) nil)
+               ((res/Ok hb) (hess-u-grid-ok? hu hb x 0 0))))))
+         (x2 (f64-vec-from-list (list 1.0 2.0)))
+         (dbl-max (bits->f64 9218868437227405311))
+         (ok-large-fin
+          (match (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
+                                    (values 1.0e308 1.0e308 -1.0e308 dbl-max)) x2 lim)
+            ((res/Err _) nil)
+            ((res/Ok hm)
+             (and (u64= (f64->bits (f64-vec-ref hm 0)) (f64->bits dbl-max))
+                  (u64= (f64->bits (f64-vec-ref hm 1)) (f64->bits dbl-max))
+                  (u64= (f64->bits (f64-vec-ref hm 2)) (f64->bits dbl-max))
+                  (u64= (f64->bits (f64-vec-ref hm 3)) (f64->bits dbl-max))))))
+         (ok-reject
+          (and
+            (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
+                                          (values nan 0.0 0.0 0.0)) x2 lim))
+            (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
+                                          (values 1.0 inf 0.0 0.0)) x2 lim))
+            (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
+                                          (values 1.0 0.0 (f64- 0.0 inf) 0.0)) x2 lim))
+            (res/err-p (ad/ad-hessian-u (lambda ((_x f64-vec) (_i i64) (_j i64)) -> (values f64 f64 f64 f64)
+                                          (values 1.0 0.0 0.0 nan)) x2 lim)))))
+    (and ok-parity ok-large-fin ok-reject)))
+
 ;; The runner times this entire call and a library raise or hang fails the suite.
 (def main () -> str
   (if (and (boundary-check) (control-check) (nlsq-deep-stack-check) (nlsq-linear-guard-check)
+           (hyper-u-trig-exp-edge-check) (ad-hessian-u-parity-check)
            (fuzz 54000 12345 (ad/ad-limits) (lm/nlsq-options)))
     "autodiff: 54000 randomized edge checks, 0 raises ALL_TESTS_PASSED"
     (error "autodiff edge boundary/control regression")))
