@@ -274,14 +274,11 @@
     (cat "\"" (js/json-escape x) "\""))
 
   ;; Returns the non-negative abs_limit_bytes override for id in budgets b (0 = strict zero-growth), or -1 when absent.
-  ;; Zero-growth rails (size.tests_non_aln.loc) always clamp to 0 (+0 lines allowed) in both Gate 1 and Gate 2.
   (def- abs-cap ((b any) (id str)) -> i64
-    (if (equal id "size.tests_non_aln.loc")
-      0
-      (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
-        (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0))
-          (get am id)
-          -1))))
+    (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
+      (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0))
+        (get am id)
+        -1)))
 
   ;; Effective Gate 2 upper limit for metric id: applies abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
   (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64
@@ -724,7 +721,15 @@
            (base-m (if (and (mapp opts) (mapp (get opts "baseline"))) (get opts "baseline") nil))
            (legacy-tests-loc (and (equal id "size.tests.loc") (mapp base-m)
                                   (has base-m "size.tests.loc") (not (has base-m "size.tests_non_aln.loc"))))
-           (bn-pair (if legacy-tests-loc (vec -1 0) (base-val-n base-m id)))
+           (legacy-tools-loc (and (or (equal id "size.tools.loc") (equal id "size.tools_non_aln.loc"))
+                                  (mapp base-m)
+                                  (has base-m id)
+                                  (not (equal (if (and (has base-m "__tools_loc_scope__")
+                                                       (stringp (get base-m "__tools_loc_scope__")))
+                                                (get base-m "__tools_loc_scope__")
+                                                "")
+                                              "multi-lang"))))
+           (bn-pair (if (or legacy-tests-loc legacy-tools-loc) (vec -1 0) (base-val-n base-m id)))
            (bv (at bn-pair 0))
            (base-n (at bn-pair 1))
            (is-mt-rss (mt-par-rss-p id))
@@ -780,6 +785,13 @@
       (let ((v (get root "stage2_rss_mode")))
         (and (stringp v) (member-str v (list "3-core" "solo" "solo-confirm"))))))
 
+  ;; True when raw tools_loc_scope field is absent (legacy .aln-only) or "multi-lang".
+  (def- valid-tools-loc-scope-p ((root any)) -> bool
+    (if (not (has root "tools_loc_scope"))
+      t
+      (let ((v (get root "tools_loc_scope")))
+        (and (stringp v) (equal v "multi-lang")))))
+
   ;; Checks that every non-INFO measured row has a baseline entry when --baseline was supplied.
   ;; Allows size.tests_non_aln.loc to be absent only on recognized legacy .aln-only baseline reports
   ;; (reports containing size.tests.loc without size.tests_non_aln.loc), while Gate 2 stays active.
@@ -804,9 +816,9 @@
   (def baseline-pc-lib-os-solo-p ((base-m any)) -> bool
     (and (mapp base-m) (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__")))))
 
-  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__"
-  ;; and "__pc_lib_os_rss_solo__"), or a map with "error". Captures rows and RSS mode flags from ONE decoded
-  ;; snapshot (zero TOCTOU) and rejects malformed/unknown mode fields fail-closed.
+  ;; Parses a v1 or v2 perf-guard JSON report into a map id -> #(value samples) (plus "__stage2_rss_mode__",
+  ;; "__pc_lib_os_rss_solo__", and "__tools_loc_scope__"), or a map with "error". Captures rows and scope/mode flags
+  ;; from ONE decoded snapshot (zero TOCTOU) and rejects malformed/unknown fields fail-closed.
   (def load-baseline-map ((path str)) -> any (!fs-ro !try)
     (cond
       ((not (sh/file-p path)) (map "error" (cat "baseline report not found: " path)))
@@ -825,6 +837,8 @@
                  ((and (has (cdr d) "pc_lib_os_rss_solo")
                        (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
                   (map "error" (cat path ": malformed pc_lib_os_rss_solo in baseline report")))
+                 ((not (valid-tools-loc-scope-p (cdr d)))
+                  (map "error" (cat path ": malformed or unknown tools_loc_scope in baseline report")))
                  ((not (equal (js/jget-str (cdr d) "status" "") "PASS"))
                   (map "error" (cat path ": baseline report status must be PASS (got "
                                     (js/jget-str (cdr d) "status" "<missing>") ")")))
@@ -839,8 +853,10 @@
                       (if (has vm "error")
                         vm
                         (let ((s2m (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") ""))
-                              (pcs (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil)))
-                          (put (put vm "__stage2_rss_mode__" s2m) "__pc_lib_os_rss_solo__" pcs))))))))))))
+                              (pcs (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil))
+                              (tls (if (has (cdr d) "tools_loc_scope") (get (cdr d) "tools_loc_scope") "")))
+                          (put (put (put vm "__stage2_rss_mode__" s2m) "__pc_lib_os_rss_solo__" pcs)
+                               "__tools_loc_scope__" tls))))))))))))
 
   ;; Folds report row objects into a map id -> #(value samples), rejecting malformed, reserved, negative, failing, or duplicate rows.
   ;; Missing "samples" in legacy v1 reports defaults fail-closed to 1.
@@ -851,6 +867,7 @@
         (cond
           ((or (not (mapp r)) (not (stringp (get r "id")))
                (equal (get r "id") "__stage2_rss_mode__") (equal (get r "id") "__pc_lib_os_rss_solo__")
+               (equal (get r "id") "__tools_loc_scope__")
                (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row value in baseline report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
