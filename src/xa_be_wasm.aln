@@ -2825,41 +2825,42 @@
     "(if (== m 0) (progn (call-void \"rt_gc_oom\") (ret (nil)))) "
     "(ret (i64->val (shl m 3)))))) "))
 
-;; Jonkers two-pass threaded sliding compaction kernel (`rt_wasm_gc_compact_span`), with optional low-hole spill
-;; controlled by `rt_wasm_scratch_cells + 128/+136` (`lim1 != 0`: when `dst + totb > lim1`, records low-hole end in
-;; `+136` on pass 1 using two-bin first-fit so large objects go to `dst1` while smaller objects pack into `lim1`).
-(def- xa-be-wasm-diet-gc-compact-span (sym-th)
+;; Jonkers two-pass threaded sliding compaction kernel (`rt_wasm_gc_compact_span`), with zero-live skip, tight
+;; dead-run coalescing, optional `-O2` inlined pass-0 threading (`fast-p`), and two-bin low-hole spill (`+128/+136`).
+(def- xa-be-wasm-diet-gc-compact-span (sym-th fast-p)
   (cat
     "(routine \"rt_wasm_gc_compact_span\" ((r1_s i64) (r1_u i64) (r2_s i64) (r2_u i64) (o_s i64) (o_u i64) (o_all i64) (dst0 i64)) -> (i64) (attrs noguard wasm-unchecked) "
-    "(let* ((sp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 128))) (l0 i64 (load i64 sp 0)) (lim1 i64 (and l0 -2)) (sp_on i64 (!= lim1 0)) (max1 i64 (select (and l0 1) 16384 lim1)) (dst1 i64 (load i64 sp 8)) (d1 i64 dst0) (d2 i64 dst0) (pass i64 0)) "
-    "(call-void \"rt_w1s_gc_scan_all_roots\" (tc-load base) r1_s r1_u r2_s r2_u 0 5 0) "
-    sym-th
-    "(while (u< o_s o_u) "
-    "(let* ((hdr i64 (load i64 (i64->ptr o_s) 0)) (sz i64 (shr hdr 8))) "
-    "(if (or o_all (and hdr 1)) (set! o_s (call \"rt_w1s_gc_scan_obj_2gen\" o_s r1_s r1_u r2_s r2_u 0 5)) "
-    "(set! o_s (+ o_s (select (== sz 0) 8 sz)))))) "
+    "(let* ((sp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 128))) (l0 i64 (load i64 sp 0)) (lim1 i64 (and l0 -2)) (sp_on i64 (!= lim1 0)) (max1 i64 (select (and l0 1) 16384 lim1)) (dst1 i64 (load i64 sp 8)) "
+    (if fast-p "(r1z i64 (select (u> r1_u r1_s) (- r1_u r1_s) 0)) (r2z i64 (select (u> r2_u r2_s) (- r2_u r2_s) 0)) " "")
+    "(d1 i64 dst0) (d2 i64 (select sp_on dst1 dst0)) (pass i64 0)) "
+    (if fast-p "(if (== (or r1z r2z) 0) (progn (if sp_on (store i64 sp 8 dst0)) (ret d2))) " "")
+    "(call-void \"rt_w1s_gc_scan_all_roots\" (tc-load base) r1_s r1_u r2_s r2_u 0 5 0) " sym-th
+    "(while (u< o_s o_u) (let* ((hdr i64 (load i64 (i64->ptr o_s) 0)) (sz i64 (shr hdr 8))) "
+    "(if (or o_all (and hdr 1)) (set! o_s (call \"rt_w1s_gc_scan_obj_2gen\" o_s r1_s r1_u r2_s r2_u 0 5)) (set! o_s (+ o_s (select (== sz 0) 8 sz)))))) "
     "(while (< pass 2) (set! d1 dst0) (set! d2 (select sp_on dst1 dst0)) (let ((ri i64 0)) (while (< ri 2) "
-    "(let ((p i64 (select ri r2_s r1_s)) (pe i64 (select ri r2_u r1_u)) (d0 i64 0)) "
-    "(while (u< p pe) "
-    "(let* ((pp ptr (i64->ptr p)) (w i64 (load i64 pp 0))) "
-    "(if (or (< w 0) (and w 1)) "
-    "(let ((cur i64 w) (dst i64 d2)) (set! d0 0) "
-    "(if sp_on (let ((t i64 w)) (while (< t 0) (set! t (load i64 (i64->ptr (and t -8)) 0))) "
-    "(let ((tsz i64 (shr t 8))) (if (and (u<= tsz max1) (u<= (+ d1 tsz) lim1)) (set! dst d1))))) "
+    "(let ((p i64 (select ri r2_s r1_s)) (pe i64 (select ri r2_u r1_u))" (if fast-p "" " (d0 i64 0)") ") (while (u< p pe) "
+    "(let* ((pp ptr (i64->ptr p)) (w i64 (load i64 pp 0))) (if (or (< w 0) (and w 1)) (let ((cur i64 w) (dst i64 d2))" (if fast-p " " " (set! d0 0) ")
+    "(if sp_on (let ((t i64 w)) (while (< t 0) (set! t (load i64 (i64->ptr (and t -8)) 0))) (let ((tsz i64 (shr t 8))) (if (and (u<= tsz max1) (u<= (+ d1 tsz) lim1)) (set! dst d1))))) "
     "(while (< cur 0) (let* ((tg i64 (and cur 7)) (sl ptr (i64->ptr (and cur -8))) (nx i64 (load i64 sl 0))) (store i64 sl 0 (or dst tg)) (set! cur nx))) "
-    "(let ((totb i64 (shr cur 8))) "
-    "(store i64 pp 0 (select pass (and cur -2) cur)) "
+    "(let ((totb i64 (shr cur 8))) (store i64 pp 0 (select pass (and cur -2) cur)) "
     "(if pass (if (!= dst p) (memcpy (i64->ptr dst) pp totb)) "
-    "(call \"rt_w1s_gc_scan_obj_2gen\" p r1_s r1_u r2_s r2_u 0 5)) "
+    (if fast-p
+      (cat "(let* ((k i64 (and (shr cur 3) 31)) (sb i64 8) (se i64 24)) "
+           "(if (!= k 1) (if (== k 13) (progn (set! sb 16) (set! se (+ 16 (shl (load i64 pp 8) 3)))) "
+           "(progn (set! sb (select (== k 4) 32 (select (or (== k 29) (== k 21)) 16 8))) (set! se (select (or (== k 29) (== k 4)) totb (select (== k 21) 24 (select (and (shr 38306088 k) 1) 16 0))))))) "
+           "(set! sb (+ p sb)) (set! se (+ p se)) (while (u< sb se) (let* ((sbp ptr (i64->ptr sb)) (ov i64 (load i64 sbp 0)) (tg i64 (and ov 7))) "
+           "(if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (or (u< (- obj r1_s) r1z) (u< (- obj r2_s) r2z)) "
+           "(let ((op ptr (i64->ptr obj))) (store i64 sbp 0 (load i64 op 0)) (store i64 op 0 (or (or sb tg) (shl 1 63))))))) (set! sb (+ sb 8)))))) ")
+      "(call \"rt_w1s_gc_scan_obj_2gen\" p r1_s r1_u r2_s r2_u 0 5)) ")
     "(if (== dst d2) (set! d2 (+ d2 totb)) (set! d1 (+ d1 totb))) (set! p (+ p totb)))) "
-    "(let ((sz i64 (shr w 8))) (if (== d0 0) (set! d0 p)) (set! p (+ p (select (== sz 0) 8 sz))) "
-    "(if (== pass 0) (store i64 (i64->ptr d0) 0 (shl (- p d0) 8)))))))) (set! ri (+ ri 1)))) (set! pass (+ pass 1))) "
-    "(if sp_on (store i64 sp 8 d1)) (ret d2))) "))
+    (if fast-p
+      "(let ((d0 i64 p) (sz i64 (shr w 8))) (set! p (+ p (select (== sz 0) 8 sz))) (if (== pass 0) (progn (let ((go i64 1)) (while (and go (u< p pe)) (let ((w2 i64 (load i64 (i64->ptr p) 0))) (if (or (< w2 0) (and w2 1)) (set! go 0) (let ((s2 i64 (shr w2 8))) (set! p (+ p (select (== s2 0) 8 s2)))))))) (store i64 (i64->ptr d0) 0 (shl (- p d0) 8))))))))) "
+      "(let ((sz i64 (shr w 8))) (if (== d0 0) (set! d0 p)) (set! p (+ p (select (== sz 0) 8 sz))) (if (== pass 0) (store i64 (i64->ptr d0) 0 (shl (- p d0) 8)))))))) ")
+    "(set! ri (+ ri 1)))) (set! pass (+ pass 1))) (if sp_on (store i64 sp 8 d1)) (ret d2))) "))
 
 ;; Zero-alloc Jonkers threaded sliding mark-compact GC fallback (`rt_wasm_gc_compact_span`, `rt_wasm_gc_compact`),
 ;; embedded FFI reclaim wrapper (`rt_wasm_ffi_alloc_emb`), and `rt_ffi_alloc_buf` override, using `rt_wasm_gc_mark_all`.
-;; Keeps linear-memory OOM monotone under `--wasm-max-pages`, `--wasm-import-memory`, or host `memory.grow` caps.
-(def xa-be-wasm-diet-gc-compact-routines (uses-syms uses-arena uses-heap peak-p cmem-p has-fs)
+(def xa-be-wasm-diet-gc-compact-routines (uses-syms uses-arena uses-heap peak-p cmem-p has-fs fast-p)
   (let* ((sym-sw
            (if (not uses-syms) ""
              "(let ((dirty i64 (tc-load weak-sym-dirty)) (bkts i64 (load i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0)) (osz_u i64 (select (u> ob os) (- ob os) 0))) (if (and (!= (and dirty 3) 0) (!= bkts 0)) (let ((bp i64 bkts) (bend i64 (+ bkts 4096)) (any_s i64 0)) (while (u< bp bend) (let ((cur i64 (load i64 (i64->ptr bp) 0))) (if (!= cur 0) (let ((pa i64 bp)) (while (!= cur 0) (let ((nxt i64 (load i64 (i64->ptr cur) 24))) (if (or (u< (- cur ns) nsz_u) (u< (- cur os) osz_u)) (if (!= (and (load i64 (i64->ptr cur) 0) 1) 0) (progn (store i64 (i64->ptr pa) 0 cur) (set! pa (+ cur 24)) (set! any_s 1)) (store i64 (i64->ptr pa) 0 nxt)) (set! pa (+ cur 24))) (set! cur nxt)))))) (set! bp (+ bp 8))) (tc-store weak-sym-dirty (if (!= any_s 0) 2 0))))) "))
@@ -2872,8 +2873,8 @@
                   ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl))) "))))
     (xa-std-parse-lisp
       (cat
-        (xa-be-wasm-diet-gc-mark-routines)
-        (xa-be-wasm-diet-gc-compact-span sym-th)
+        (xa-be-wasm-diet-gc-mark-routines fast-p)
+        (xa-be-wasm-diet-gc-compact-span sym-th fast-p)
 
         "(routine \"rt_wasm_gc_compact\" ((ns i64) (ne i64) (cur_hp i64) (os i64) (oe i64) (ob i64) (extra_need i64)) -> (i64) (attrs noguard wasm-unchecked) "
         "(let* ((tight i64 (< extra_need 0)) (en i64 (select tight (- -1 extra_need) extra_need)) "
@@ -2884,10 +2885,11 @@
         "(call-void \"rt_wasm_rem_drop\" 0) "
         "(call-void \"rt_wasm_gc_mark_all\" ns cur_hp os ob) "
         sym-sw
+        (if fast-p "(let ((hn i64 (load i64 sc 64)) (ho i64 (load i64 sc 72))) (set! cur_hp (select (!= hn 0) hn ns)) (set! ob (select (!= ho 0) ho os)) (set! nsz_u (select (u> cur_hp ns) (- cur_hp ns) 0))) " "")
         "(let* ((old_brk i64 (load i64 (i64->ptr (sym-addr \"rt_wasm_mm_brk\")) 0)) (al0 i64 (tc-load gc-bytes-alloc)) (hlv0 i64 (load i64 sc 40)) "
         "(o_lo i64 os) (o_hi i64 oe) (n_lo i64 ns) (n_hi i64 ne) "
         "(cur i64 (load i64 (i64->ptr (sym-addr \"rt_wasm_mm_free\")) 0)) "
-        "(r_os i64 0) (r_oe i64 0) (r_ob i64 0) (r_ns i64 0) (r_ne i64 0) (r_hp i64 0) (live_o i64 0) (ok i64 1)) "
+        "(r_os i64 0) (r_oe i64 0) (r_ob i64 0) (r_ns i64 0) (r_ne i64 0) (r_hp i64 0) (live_o i64 0) (pk_rsz i64 0) (ok i64 1)) "
         "(while (!= cur 0) (let* ((cp ptr (i64->ptr cur)) (ce i64 (+ cur (load i64 cp 8)))) "
         "(set! o_lo (select (== ce os) cur o_lo)) (set! o_hi (select (== cur oe) ce o_hi)) "
         "(set! n_lo (select (== ce ns) cur n_lo)) (set! n_hi (select (== cur ne) ce n_hi)) "
@@ -2900,8 +2902,8 @@
         "(lv i64 (- fin r_lo)) (cap_top i64 (select at_brk mem_top r_hi)) (av i64 (- cap_top r_lo)) "
         "(omin i64 (and (+ (+ lv en) 4095) -4096)) (nt0 i64 (+ omin 4096)) (l4k i64 (and (+ lv 4095) -4096)) "
         "(lv8 i64 (and (+ (+ lv (shr lv 1)) 8191) -4096)) (hlv i64 (select (u> lv hlv0) lv hlv0)) "
-        "(nc0 i64 (and (+ (select (!= (shr al0 25) 0) (shl hlv 2) hlv) 4095) -4096)) "
-        "(nh i64 (select tight 4096 (select (> en 0) 16384 524288))) "
+        "(nc0 i64 (and (+ (select (!= (shr al0 24) 0) (shl hlv 2) hlv) 4095) -4096)) "
+        "(nh i64 (select tight 4096 917504)) "
         "(nc1 i64 (select (u< nc0 16384) 16384 nc0)) (ncap i64 (select (u> nc1 nh) nh nc1)) (nsz2 i64 0) (osz2 i64 0)) "
         "(set! live_o lv) "
         "(if (and at_brk (== tight 0)) "
@@ -2911,12 +2913,13 @@
         "(if (u< av nt0) "
         "(let ((of i64 (u<= omin av))) (set! ok (and (> en 0) of)) "
         "(set! osz2 (select of omin l4k)) (set! nsz2 (select (u>= (- av osz2) 4096) 4096 0))) "
-        "(let* ((n0 i64 (and (shr (- av omin) 2) -4096)) "
+        "(let* ((fr i64 (- av omin)) (n0 i64 (and (select (!= (shr al0 25) 0) (+ (shr fr 2) (shr fr 3)) (shr fr 2)) -4096)) "
         "(n2 i64 (select (u< n0 4096) 4096 (select (u> n0 ncap) ncap n0))) "
         "(av0 i64 (- av n2)) (avo i64 (select (u>= av0 nt0) (- av0 4096) av0)) "
         "(wsz i64 (select tight (+ l4k 8192) (+ lv8 (shl n2 1)))) "
         "(o0 i64 (select (u> wsz omin) wsz omin))) "
         "(set! nsz2 n2) (set! osz2 (select (== omin 0) 0 (select (u> o0 avo) avo o0))))) "
+        "(if (and (== at_brk 0) (!= ok 0) grow_ok (u<= nsz2 4096)) (set! pk_rsz (+ lv8 (shl ncap 1)))) "
         "(let* ((nb i64 (+ r_lo osz2)) (ne2 i64 (+ nb nsz2))) "
         "(call-void \"rt_wasm_gc_trim_hi\" ne2 r_hi at_brk) "
         "(if osz2 (progn (set! r_os r_lo) (set! r_oe nb) (set! r_ob fin))) "
@@ -2948,10 +2951,9 @@
         "(o_w i64 (and (+ o_fin (select sw_p (+ en 4095) (select tight 12287 (+ (+ en (shr ol 1)) 20479)))) -4096)) "
         "(o_lim i64 (select (and (or o_atb tight) (u< o_w o_max)) o_w o_max)) "
         "(mv_n i64 (and evac o_atb (== n_atb 0) (== extra_need 0) (u< (- n_hi n_lo) 65536) (u>= (- o_max o_lim) 65536)))) "
-        "(let ((nf4 i64 (and (+ n_fin 4095) -4096)) (fo i64 (u> (+ o_fin en) o_lim))) "
-        "(if (or tight fo "
-        "(and (!= nl 0) (u>= (- n_top nf4) (+ (+ ol nl) (+ en 4096))))) "
-        "(set! n_top nf4)) "
+        "(let* ((nf4 i64 (and (+ n_fin 4095) -4096)) (fo i64 (u> (+ o_fin en) o_lim)) "
+        "(tr i64 (and (== tight 0) (== fo 0) (!= nl 0) (u>= (- n_top nf4) (+ (+ ol nl) (+ en 8192)))))) "
+        "(if (or tight fo tr) (set! n_top nf4)) (if tr (set! pk_rsz (and (+ (+ ol nl) (+ en 8191)) -4096))) "
         "(call-void \"rt_wasm_gc_trim_hi\" (select mv_n n_lo n_top) n_hi n_atb) "
         "(if mv_n (progn (set! r_ns o_lim) (set! r_ne (+ o_lim 65536)) (set! r_hp o_lim)) "
         "(if (u> n_top n_lo) (progn (set! r_ns n_lo) (set! r_ne n_top) (set! r_hp n_fin)) (tc-store is-major 1))) "
@@ -2967,8 +2969,8 @@
         "(tc-store gc-bytes-live live_o) (if (u> tot_lv hlv0) (store i64 sc 40 tot_lv)) " pk-upd "(tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1)) "
         "(let ((t0 i64 (== extra_need -1))) "
         "(if t0 (progn (store i64 sc 16 (+ al0 1)) (tc-store is-major 1))) "
-        "(if (or (and t0 (> tot_lv 0)) (and (== tight 0) (or (== ok 0) (and (u> un (- o_hi o_lo)) (u< o_hi old_brk) (== n_hi old_brk))))) "
-        "(let* ((rsz i64 (and (+ (+ tot_lv en) (select t0 4095 8191)) -4096)) (m i64 (call \"rt_wasm_gc_alloc_raw\" rsz t0))) "
+        "(if (or (and t0 (> tot_lv 0)) (and (== tight 0) (or (== ok 0) (!= pk_rsz 0) (and (u> un (- o_hi o_lo)) (u< o_hi old_brk) (== n_hi old_brk))))) "
+        "(let* ((rsz0 i64 (and (+ (+ tot_lv en) (select t0 4095 8191)) -4096)) (rsz i64 (select (u> pk_rsz rsz0) pk_rsz rsz0)) (m i64 (call \"rt_wasm_gc_alloc_raw\" rsz t0))) "
         "(if (> m 0) (if (or (== t0 0) (u< m r_os)) "
         "(progn (tc-store old-alt-end rsz) (tc-store is-major t0) (tc-store gc-bytes-alloc al0) (ret m)) "
         "(call-void \"rt_wasm_gc_trim_hi\" m (+ m rsz) 0)))))) "
