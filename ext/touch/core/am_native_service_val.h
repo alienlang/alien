@@ -12,6 +12,12 @@
 extern "C" {
 #endif
 
+#if defined(AM_NATIVE_OUTLINE_HELPERS) && (defined(__clang__) || defined(__GNUC__))
+#define AM_NSV_LINK __attribute__((noinline, unused)) static
+#else
+#define AM_NSV_LINK static inline
+#endif
+
 static inline int am_nsv_hex(uint8_t c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'a' && c <= 'f') return 10 + (int)(c - 'a');
@@ -22,14 +28,10 @@ static inline int am_nsv_hex(uint8_t c) {
 static inline bool am_nsv_url_rest(uint8_t c) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
     switch (c) {
-        case '-': case '.': case '_': case '~':
-        case '!': case '$': case '&': case '\'':
-        case '(': case ')': case '*': case '+':
-        case ',': case ';': case '=': case ':':
-        case '@': case '/': case '?': case '#':
-            return true;
-        default:
-            return false;
+        case '-': case '.': case '_': case '~': case '!': case '$': case '&': case '\'':
+        case '(': case ')': case '*': case '+': case ',': case ';': case '=': case ':':
+        case '@': case '/': case '?': case '#': return true;
+        default: return false;
     }
 }
 
@@ -90,7 +92,7 @@ static inline bool am_nsv_emit_utf8(uint32_t cp, uint8_t *out, size_t cap, size_
     return true;
 }
 
-static inline bool am_nsv_decode_str(const uint8_t *s, size_t len, size_t *io_pos,
+AM_NSV_LINK bool am_nsv_decode_str(const uint8_t *s, size_t len, size_t *io_pos,
                                      uint8_t *out, size_t cap, size_t *out_len) {
     size_t i = *io_pos, ol = 0;
     if (i >= len || s[i++] != '"') return false;
@@ -140,7 +142,7 @@ static inline bool am_nsv_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static inline int am_validate_native_service_json(const char *service_id,
+AM_NSV_LINK int am_validate_native_service_json(const char *service_id,
                                                   const uint8_t *body, size_t body_len,
                                                   AmNativeServiceArgs *out) {
     if (service_id == NULL || body == NULL || out == NULL) return AM_ERR_DISPATCH_FAILED;
