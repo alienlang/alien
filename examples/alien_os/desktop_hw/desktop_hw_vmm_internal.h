@@ -12,16 +12,6 @@
 
 #define EXIT_NO_KVM 77
 
-typedef struct {
-    const char *kvm_dev;
-    const char *sock_dir;
-    const char *sock_base;
-    const char *snap_dir;
-    int interactive;
-    int timeout_sec;
-    int test_eintr_before_entry;
-} VmmOpts;
-
 /* Snapshot writer completion status codes. */
 #define DHW_SNAP_ST_NONE    0
 #define DHW_SNAP_ST_OK      1
@@ -30,18 +20,8 @@ typedef struct {
 #define DHW_SNAP_ST_IOERR   4
 
 typedef struct {
-    int enabled;
-    int sock_dir_fd;
     int snap_dir_fd;
-    int listen_fd;
-    int client_fd;
-    char sock_base[128];
-
-    /* Lock-free monotonic SAK generation (shared with SNAP pthread) & EINTR counter. */
     _Atomic uint32_t active_sak_gen;
-    uint32_t eintr_count;
-
-    /* Off-loop snapshot writer thread (bounded single RAM slot). */
     pthread_t snap_thread;
     int snap_thread_started;
     pthread_mutex_t snap_mu;
@@ -57,38 +37,24 @@ typedef struct {
     int snap_stall_pre_linkat_ms;
     int snap_stall_post_load_ms;
     _Atomic uint32_t snap_post_load_hits;
-} InteractiveState;
+} SnapState;
 
-/* ---- File & Dirfd POSIX Boundary Helpers (desktop_hw_vmm_tpm.c) ---- */
-uint64_t now_ns(void);
-int read_all_fd(int fd, uint8_t *buf, size_t n);
-int write_all_fd(int fd, const uint8_t *buf, size_t n);
-int64_t dhw_read_exact_file_nofollow(const char *path, uint8_t *buf, uint64_t exact_len);
-int dhw_path_exists_lstat(const char *path);
-int dhw_blk_open_dir(const char *dir);
-int dhw_blk_load_at(int dirfd, const char *base, uint8_t *buf, uint64_t max_bytes);
-int dhw_blk_flush_at(int dirfd, const char *base, const uint8_t *buf, uint64_t nbytes);
-void dhw_close_fd(int fd);
-int dhw_write_ppm_p6(const char *path, const char *hdr, uint64_t hlen,
-                     const uint8_t *rgb, uint64_t rlen);
+/* Non-variadic POSIX openat/stat shims (desktop_hw_vmm_tpm.c). */
+int dhw_openat_nv(int dirfd, const char *path, int kind, int *err_out);
+int dhw_fstat_info(int fd, uint64_t *size_out, int *err_out);
+int dhw_lstat_exists(const char *path);
 
-/* ---- Interactive Socket, Safe Directory Custody & Off-Loop SNAP (desktop_hw_vmm_interactive_shim.c) ---- */
-int validate_safe_dir(const char *path);
-int interactive_init(InteractiveState *is, const VmmOpts *o);
-void interactive_cleanup(InteractiveState *is);
-uint32_t dhw_sak_inc(InteractiveState *is);
-uint64_t dhw_is_stat(const InteractiveState *is, int field);
-int64_t dhw_read_reg_file_nofollow(const char *path, uint8_t *buf, uint64_t max_sz);
-const char *dhw_last_io_err(void);
-int dhw_sock_send(InteractiveState *is, const char *msg);
-void dhw_sock_close_client(InteractiveState *is);
-int dhw_sock_accept(InteractiveState *is);
-int64_t dhw_sock_read(InteractiveState *is, uint8_t *buf, uint64_t cap);
-int dhw_snap_submit(InteractiveState *is, uint32_t scanout_sak_gen,
+/* Interactive socket & off-loop SNAP pthread shims (desktop_hw_vmm_interactive_shim.c). */
+int dhw_snap_init(SnapState *ss, const char *snap_dir);
+void dhw_snap_cleanup(SnapState *ss);
+int dhw_bind_unix_in_dir(int dfd, const char *base);
+int dhw_accept_peercred(int lfd);
+uint32_t dhw_sak_inc(SnapState *ss);
+uint64_t dhw_snap_stat(const SnapState *ss, int field);
+int dhw_snap_submit(SnapState *ss, uint32_t scanout_sak_gen,
                     const uint8_t *scanout_rgb, const char *name);
-int dhw_snap_poll_done(InteractiveState *is, uint32_t *out_gen, char *out_name, uint64_t name_cap);
-int dhw_snap_set_stall(InteractiveState *is, int kind, int ms);
-int dhw_snap_is_active(InteractiveState *is);
-void dhw_snap_unlink(InteractiveState *is, const char *name);
+int dhw_snap_poll_done(SnapState *ss, uint32_t *out_gen, char *out_name, uint64_t name_cap);
+int dhw_snap_set_stall(SnapState *ss, int kind, int ms);
+int dhw_snap_is_active(SnapState *ss);
 
 #endif /* DESKTOP_HW_VMM_INTERNAL_H */

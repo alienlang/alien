@@ -1,10 +1,9 @@
 /* examples/alien_os/desktop_hw/desktop_hw_vmm.c -- Razor-thin /dev/kvm ioctl/mmap/signal boundary
- * for desktop_hw_vmm_main.aln (CLI, ELF64, GPU/Input/Blk/FloorPort/vTPM MMIO & interactive FSM live in Pure Alien). */
+ * for desktop_hw_vmm_main.aln (CLI, ELF64, MMIO devices, POSIX I/O & interactive FSM live in Pure Alien). */
 #include "desktop_hw_vmm_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <inttypes.h>
 #include <linux/kvm.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,19 +17,11 @@
 static void dhw_sigalrm_noop(int sig) { (void)sig; }
 
 typedef struct {
-    VmmOpts o;
-    char *owned_strs[4];
-    int kvm_fd, vm_fd, vcpu_fd, run_sz;
+    int kvm_fd, vm_fd, vcpu_fd, run_sz, interactive;
     struct kvm_run *run;
     uint8_t *ram;
-    InteractiveState is;
+    SnapState ss;
     sigset_t alrm_set;
-    int eintr_test_armed;
-    uint64_t t0_ns;
-    uint64_t deadline_ns;
-    uint64_t mmio_addr;
-    int mmio_is_write;
-    uint32_t mmio_val;
 } DhwVmmCtx;
 
 _Static_assert(DHW_BOOTINFO_GPA == 0x8000u && DHW_BOOTINFO_MAGIC == 0x414F4857u &&
@@ -45,40 +36,15 @@ DhwVmmCtx *dhw_ctx_new(void) {
     ctx->kvm_fd = ctx->vm_fd = ctx->vcpu_fd = -1;
     ctx->run = MAP_FAILED;
     ctx->ram = MAP_FAILED;
-    ctx->o.kvm_dev = "/dev/kvm";
-    ctx->o.timeout_sec = 15;
+    ctx->ss.snap_dir_fd = -1;
     return ctx;
 }
 
-int dhw_opts_set_str(DhwVmmCtx *ctx, int field, const char *s) {
-    if (!ctx || !s || field < 0 || field >= 4) return -1;
-    char *cp = strdup(s);
-    if (!cp) return -1;
-    free(ctx->owned_strs[field]);
-    ctx->owned_strs[field] = cp;
-    switch (field) {
-    case 0: ctx->o.kvm_dev = cp; return 0;
-    case 1: ctx->o.sock_dir = cp; return 0;
-    case 2: ctx->o.sock_base = cp; return 0;
-    case 3: ctx->o.snap_dir = cp; return 0;
-    default: return -1;
-    }
-}
-
-void dhw_opts_set_u32(DhwVmmCtx *ctx, int field, uint32_t v) {
-    if (!ctx) return;
-    switch (field) {
-    case 0: ctx->o.timeout_sec = (int)v; break;
-    case 1: ctx->o.interactive = (int)v; break;
-    case 2: ctx->o.test_eintr_before_entry = (int)v; break;
-    default: break;
-    }
-}
-
-int dhw_vmm_open_kvm(DhwVmmCtx *ctx) {
-    ctx->kvm_fd = open(ctx->o.kvm_dev, O_RDWR | O_CLOEXEC);
+int dhw_vmm_open_kvm(DhwVmmCtx *ctx, const char *kvm_dev) {
+    const char *dev = (kvm_dev && kvm_dev[0]) ? kvm_dev : "/dev/kvm";
+    ctx->kvm_fd = open(dev, O_RDWR | O_CLOEXEC);
     if (ctx->kvm_fd < 0) {
-        fprintf(stderr, "desktop_hw_vmm: cannot open %s: %s\n", ctx->o.kvm_dev, strerror(errno));
+        fprintf(stderr, "desktop_hw_vmm: cannot open %s: %s\n", dev, strerror(errno));
         return EXIT_NO_KVM;
     }
     if (ioctl(ctx->kvm_fd, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) return EXIT_NO_KVM;
@@ -89,11 +55,7 @@ int dhw_vmm_open_kvm(DhwVmmCtx *ctx) {
 }
 
 uint8_t *dhw_vmm_ram_ptr(DhwVmmCtx *ctx) { return ctx ? ctx->ram : NULL; }
-InteractiveState *dhw_vmm_is_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->is : NULL; }
-uint64_t dhw_vmm_t0_ns(const DhwVmmCtx *ctx) { return ctx ? ctx->t0_ns : 0ull; }
-uint64_t dhw_mmio_addr(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_addr : 0ull; }
-int dhw_mmio_is_write(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_is_write : 0; }
-uint32_t dhw_mmio_val(const DhwVmmCtx *ctx) { return ctx ? ctx->mmio_val : 0u; }
+SnapState *dhw_vmm_ss_ptr(DhwVmmCtx *ctx) { return ctx ? &ctx->ss : NULL; }
 void dhw_mmio_reply(DhwVmmCtx *ctx, uint32_t val) {
     if (ctx && ctx->run != MAP_FAILED) memcpy(ctx->run->mmio.data, &val, 4u);
 }
@@ -135,8 +97,7 @@ static int setup_long_mode(int kvm_fd, int vcpu_fd, uint64_t entry_rip) {
     return ioctl(vcpu_fd, KVM_SET_REGS, &regs);
 }
 
-int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
-    VmmOpts *o = &ctx->o;
+int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip, int interactive, const char *snap_dir) {
     struct kvm_userspace_memory_region mem = {
         .slot = 0, .flags = 0, .guest_phys_addr = 0,
         .memory_size = DHW_RAM_SIZE, .userspace_addr = (uint64_t)(uintptr_t)ctx->ram
@@ -148,7 +109,8 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
         setup_long_mode(ctx->kvm_fd, ctx->vcpu_fd, entry_rip) != 0) return -1;
 
     if (sigemptyset(&ctx->alrm_set) != 0 || sigaddset(&ctx->alrm_set, SIGALRM) != 0) return -1;
-    if (o->interactive) {
+    ctx->interactive = interactive ? 1 : 0;
+    if (ctx->interactive) {
         if (ioctl(ctx->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
             fprintf(stderr, "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported\n");
             return -1;
@@ -172,44 +134,30 @@ int dhw_vmm_start(DhwVmmCtx *ctx, uint64_t entry_rip) {
             fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
             return -1;
         }
-    }
-    if (interactive_init(&ctx->is, o) != 0) return -1;
-    if (ctx->is.enabled) {
+        if (dhw_snap_init(&ctx->ss, snap_dir) != 0) return -1;
         struct itimerval it = {.it_interval = {0, 10000}, .it_value = {0, 10000}};
         if (setitimer(ITIMER_REAL, &it, NULL) != 0) return -1;
-        ctx->eintr_test_armed = o->test_eintr_before_entry ? 1 : 0;
     }
-    ctx->t0_ns = now_ns();
-    ctx->deadline_ns = ctx->t0_ns + (uint64_t)o->timeout_sec * 1000000000ull;
     return 0;
 }
 
-int dhw_vmm_step(DhwVmmCtx *ctx) {
-    if (ctx->is.enabled && ctx->eintr_test_armed) {
-        ctx->eintr_test_armed = 0;
-        (void)pthread_kill(pthread_self(), SIGALRM);
-    }
-    if (now_ns() > ctx->deadline_ns) {
-        fprintf(stderr, "desktop_hw_vmm: guest timeout after %d s\n", ctx->o.timeout_sec);
-        return -1;
-    }
+int dhw_vmm_step(DhwVmmCtx *ctx, uint64_t *mmio_out) {
     int rrc = ioctl(ctx->vcpu_fd, KVM_RUN, 0);
     if (rrc != 0) {
         if (errno == EINTR) {
-            if (ctx->is.enabled) {
-                ++ctx->is.eintr_count;
+            if (ctx->interactive) {
                 struct timespec zts = {0, 0};
                 while (sigtimedwait(&ctx->alrm_set, NULL, &zts) > 0) {}
                 ctx->run->immediate_exit = 0;
             }
-            return 0;
+            return 2;
         }
         fprintf(stderr, "desktop_hw_vmm: KVM_RUN failed: %s\n", strerror(errno));
         return -1;
     }
     struct kvm_run *run = ctx->run;
     if (run->exit_reason == KVM_EXIT_INTR) {
-        if (ctx->is.enabled) {
+        if (ctx->interactive) {
             struct timespec zts = {0, 0};
             while (sigtimedwait(&ctx->alrm_set, NULL, &zts) > 0) {}
             run->immediate_exit = 0;
@@ -222,7 +170,7 @@ int dhw_vmm_step(DhwVmmCtx *ctx) {
             io_bytes > (size_t)ctx->run_sz - (size_t)run->io.data_offset) return -1;
         uint8_t *p = (uint8_t *)run + run->io.data_offset;
         if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_COM1_PORT && run->io.size == 1) {
-            if (!ctx->is.enabled) {
+            if (!ctx->interactive) {
                 for (uint32_t i = 0; i < run->io.count; ++i) putchar((int)p[i]);
                 fflush(stdout);
             }
@@ -237,11 +185,11 @@ int dhw_vmm_step(DhwVmmCtx *ctx) {
     }
     if (run->exit_reason == KVM_EXIT_MMIO) {
         if (run->mmio.len != 4u) return -1;
-        ctx->mmio_addr = (uint64_t)run->mmio.phys_addr;
-        ctx->mmio_is_write = (int)run->mmio.is_write;
         uint32_t val = 0u;
         if (run->mmio.is_write) memcpy(&val, run->mmio.data, 4u);
-        ctx->mmio_val = val;
+        mmio_out[0] = (uint64_t)run->mmio.phys_addr;
+        mmio_out[1] = (uint64_t)run->mmio.is_write;
+        mmio_out[2] = (uint64_t)val;
         return 4;
     }
     fprintf(stderr, "desktop_hw_vmm: unexpected KVM exit_reason=%u\n", run->exit_reason);
@@ -250,18 +198,17 @@ int dhw_vmm_step(DhwVmmCtx *ctx) {
 
 int dhw_vmm_finish_and_free(DhwVmmCtx *ctx, int rc) {
     if (!ctx) return rc;
-    if (ctx->is.enabled) {
+    if (ctx->interactive) {
         struct itimerval off_it;
         memset(&off_it, 0, sizeof off_it);
         (void)setitimer(ITIMER_REAL, &off_it, NULL);
-        interactive_cleanup(&ctx->is);
+        dhw_snap_cleanup(&ctx->ss);
     }
     if (ctx->run != MAP_FAILED && ctx->run_sz > 0) munmap(ctx->run, (size_t)ctx->run_sz);
     if (ctx->vcpu_fd >= 0) close(ctx->vcpu_fd);
     if (ctx->ram != MAP_FAILED) munmap(ctx->ram, DHW_RAM_SIZE);
     if (ctx->vm_fd >= 0) close(ctx->vm_fd);
     if (ctx->kvm_fd >= 0) close(ctx->kvm_fd);
-    for (int i = 0; i < 4; ++i) free(ctx->owned_strs[i]);
     free(ctx);
     return rc;
 }

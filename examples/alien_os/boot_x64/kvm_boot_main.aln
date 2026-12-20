@@ -5,13 +5,13 @@
 (import kvm_boot_bench :as bench)
 (import kvm_boot_vmm :as vmm)
 
-(extern-c c-init-signals "kb_init_signals" () -> i32)
+(extern-c c-install-stop-sig "kb_install_stop_sig" ((sig i32) (unblock i32)) -> i32)
 (extern-c c-faults-enabled "kb_test_warm_faults_enabled" () -> i32)
 (extern-c c-set-warm-fault "kb_set_warm_fault" ((fid i32)) -> void)
 
 ;; Main entry point for kvm_boot.
 (def main () -> i64 (!io !fs-ro !fs !try !ffi)
-  (if (not (fx= (c-init-signals) 0))
+  (if (not (fx= (c-install-stop-sig 10 -1) 0))
     1
     (let* ((argv (sys-argv))
            (prog (if (pairp argv) (car argv) "kvm_boot"))
