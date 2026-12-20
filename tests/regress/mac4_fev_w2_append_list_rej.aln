@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must never widen `append` of `(list i64)` + `list` to `"any"`.
+(def- bad ((xs (list i64)) (l list)) -> i64
+  (if (fx= (len xs) 999) (fx+ (append xs l) 1) 0))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad (list 1) (list 2)))
+
+;; Entry point.
+(def main () (m))

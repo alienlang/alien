@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must not clobber concrete `(list str)` with dynamic arg `x` inside `append`.
+(def- need-li ((xs (list i64))) -> i64 (len xs))
+
+;; Macro exercising dead-branch `append` of `(list str)` with untyped `x`.
+(defmacro m (k x)
+  (if (= k 999) (need-li (append (list "a") x)) 1))
+
+;; Entry point.
+(def main () (m 1 nil))

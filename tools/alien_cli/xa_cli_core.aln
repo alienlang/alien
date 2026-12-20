@@ -918,16 +918,19 @@
         (xac-uuid-chars-p s (fx+ i 1) n)
         nil))))
 
-;; Read a 36-byte kernel CSPRNG UUID from /proc/sys/kernel/random/uuid without forking, or nil if unavailable.
+;; Read a 36-byte kernel CSPRNG UUID via `sys-random-bytes` (1 syscall), falling back to `/proc/sys/kernel/random/uuid`.
 (def- xac-read-proc-uuid () -> any (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file "/proc/sys/kernel/random/uuid")))))
-    (if (not (eq (at r 0) 'ok))
-      nil
-      (let* ((s (xac-trim (at r 1)))
-             (n (len s)))
-        (if (and (fx>= n 36) (fx<= n 64) (xac-uuid-chars-p s 0 n))
-          s
-          nil)))))
+  (let ((fast (xac-fast-uuid)))
+    (if fast
+      fast
+      (let ((r (xa-try (lambda () (read-file "/proc/sys/kernel/random/uuid")))))
+        (if (not (eq (at r 0) 'ok))
+          nil
+          (let* ((s (xac-trim (at r 1)))
+                 (n (len s)))
+            (if (and (fx>= n 36) (fx<= n 64) (xac-uuid-chars-p s 0 n))
+              s
+              nil)))))))
 
 ;; Read the effective UID from procfs, or return nil if it cannot be established without a fork.
 (def- xac-proc-euid () -> any (!fs-ro !try)
@@ -1021,18 +1024,22 @@
     p
     (cat "./" p)))
 
-;; Verify via kernel eaccess (test -x) that the current user can execute path, respecting noexec mounts and POSIX ACLs.
+;; Verify via kernel eaccess (`test -x`, rejecting non-regular/0-exec-bit paths before forking) that the current user
+;; can execute `path`, respecting `noexec` mounts, over-mounts, POSIX ACLs, supplementary groups, and LSMs.
+(def- xac-exec-ok-st-p ((path str) (st any)) -> bool (!fs-ro !exec !try)
+  (if (or (null st)
+          (nth 3 st)
+          (not (fx= (fxand (nth 2 st) 61440) 32768))
+          (fx= (fxand (nth 2 st) 73) 0))
+    nil
+    (let ((rc (nth 0 (sys-exec (list "test" "-x" path) ""))))
+      (if (fx= rc 127)
+        (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0)
+        (fx= rc 0)))))
+
+;; Verify via kernel eaccess (`test -x`) that the current user can execute `path`.
 (def xac-exec-ok-p ((path str)) -> bool (!fs-ro !exec !try)
-  (let ((st (xac-try-stat path)))
-    (if (or (null st)
-            (nth 3 st)
-            (not (fx= (fxand (nth 2 st) 61440) 32768))
-            (fx= (fxand (nth 2 st) 73) 0))
-      nil
-      (let ((rc (nth 0 (sys-exec (list "test" "-x" path) ""))))
-        (if (fx= rc 127)
-          (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0)
-          (fx= rc 0))))))
+  (xac-exec-ok-st-p path (xac-try-stat path)))
 
 ;; Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
 (def xac-resolve-tool ((opts xac-Opts) (key str) (self-dir str) (names xac-StrList) (label str) (flag str)) -> (xac-Result str) (!fs-ro !exec !try)
@@ -1044,7 +1051,7 @@
           (cond
             ((not (xac-stat-regular-p st))
              (cons nil (cat label " binary not found: " explicit)))
-            ((not (and (xac-stat-regular-exec-p st) (xac-exec-ok-p explicit)))
+            ((not (and (xac-stat-regular-exec-p st) (xac-exec-ok-st-p explicit st)))
              (cons nil (cat label " binary is not executable: " explicit)))
             (t (cons t explicit)))))
       (let ((hit (xac-find-tool self-dir names)))
@@ -1062,7 +1069,7 @@
           (cond
             ((not (xac-stat-regular-p st))
              (cons nil (cat "compiler binary not found: " explicit)))
-            ((not (and (xac-stat-regular-exec-p st) (xac-exec-ok-p explicit)))
+            ((not (and (xac-stat-regular-exec-p st) (xac-exec-ok-st-p explicit st)))
              (cons nil (cat "compiler binary is not executable: " explicit)))
             (t (cons t (cons explicit st))))))
       (let ((hit (xac-find-tool-st self-dir (list "alien-compiler" "xa_stage2"))))

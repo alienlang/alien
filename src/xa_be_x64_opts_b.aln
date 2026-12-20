@@ -1060,7 +1060,7 @@
              (if (and (fx>= gm 0) (fx= (fxand gm 2048) 0)) (xa-be-x64-sw-trap-body-p (cdr xs) (fx- k 1) nil) nil)))))))
 
 ;; Collect clean direct, 1-hop split, or cold noreturn trap targets for prefix shrink-wrapping (SysV-only caller).
-(def- xa-be-x64-sw-collect-exits (xs full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p tails m)
+(def- xa-be-x64-sw-collect-exits (xs full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p tails (m !map)) -> map
   (if (null xs)
     m
     (let ((ins (car xs)))
@@ -1072,16 +1072,16 @@
               (if (null split)
                 (let* ((index (if (null tails) (xa-be-x64-sw-local-tails full-rest (map)) tails))
                        (lcfg (xa-be-x64-sw-parse-leaf-cfg (nth 1 ins) index forbid-m win64-p))
-                       (m1 (cond
-                             ((not (null lcfg)) (put m (nth 1 ins) lcfg))
-                             ((and allow-split-p (xa-be-x64-sw-trap-body-p (cdr xs) 16 nil)
-                                   (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 16))
-                              (put m (nth 1 ins) 'trap))
-                             (t m))))
+                       ((m1 !map) (cond
+                                    ((not (null lcfg)) (put m (nth 1 ins) lcfg))
+                                    ((and allow-split-p (xa-be-x64-sw-trap-body-p (cdr xs) 16 nil)
+                                          (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 16))
+                                     (put m (nth 1 ins) 'trap))
+                                    (t m))))
                   (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p index m1))
                 (let* ((index (if (null tails) (xa-be-x64-sw-local-tails full-rest (map)) tails))
                        (target (get index (nth 3 split)))
-                       (m1 (if (xa-be-x64-peep-flags-dead-next-p target nil 16) (put m (nth 1 ins) split) m)))
+                       ((m1 !map) (if (xa-be-x64-peep-flags-dead-next-p target nil 16) (put m (nth 1 ins) split) m)))
                   (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p index m1))))))
         (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p forbid-m win64-p tails m)))))
 

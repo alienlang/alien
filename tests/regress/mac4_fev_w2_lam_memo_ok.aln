@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2
+;; Wave 2 regression: >128 monomorphic calls to a local lambda must be memoized in `xa-fev` without hitting the 128-call budget cliff.
+
+;; Helper invoking a local lambda 150 times with identical `i64` argument types.
+(def- w2-lam-150 ((x i64)) -> i64
+  (let ((f (lambda (a) (fx+ a 1))))
+    (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) (fx+ (f x) 0))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+;; Macro calling `w2-lam-150` on fast-path.
+(defmacro w2-use-lam-150 (k) (w2-lam-150 k))
+
+;; Invoke `w2-use-lam-150` and verify result.
+(def main () (w2-use-lam-150 0))

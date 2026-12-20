@@ -682,7 +682,7 @@
 ;; Map `xa-on-ll-loop` over `fns` (single implementation for both `on-p = nil` and `on-p = t` with exact callsite `I-from` edges under `snap`).
 (def- xa-on-ll-map-fns (fns cands (budget i64) snap on-p acc ev) (if (null fns) (xa-on-ret (reverse acc) ev on-p)
     (let* ((fn (car fns)) (attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn))
-           (ok (and (xa-air-opt-licm-tag-p attrs "loop-opt") (not (xa-air-ipa-top-init-p fn))
+           (ok (and (xa-air-opt-licm-tag-p attrs "loop-opt") (not (xa-air-ipa-top-init-p fn)) (not (xa-air-ptw-cold-wrap-p fn))
                     (not (xa-air-v-has-attr-p attrs "wproof-body")) (not (xa-air-v-has-attr-p attrs "pure"))
                     (not (xa-air-v-has-attr-p attrs "noalloc")) (not (xa-air-v-has-attr-p attrs "total"))
                     (not (xa-air-opt-has-handler-p blocks 0 (vec-len blocks)))))
