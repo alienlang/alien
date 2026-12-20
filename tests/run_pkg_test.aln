@@ -2118,6 +2118,32 @@
       (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
                            (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
+;; Runs file's main with --gc-stats in each mode, failing closed on TRUE_PEAK_LIVE in (0, max-live] bytes
+;; alongside PEAK_LIVE in [0, max-live] and ALLOC_BYTES > 0 (safe when zero GCs ran or LOS dominated peak).
+(def run-true-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (desc (cat label " " (mode-label m)))
+           (argv (append (cons alien (mode-flags m))
+                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main" "--gc-stats"))))
+           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (peak (peak-live-bytes out))
+           (true-peak (stat-figure out "TRUE_PEAK_LIVE="))
+           (alloc (stat-figure out "ALLOC_BYTES="))
+           (ok (and (fx= rc 0) (s/contains out marker) (fx> true-peak 0) (fx<= true-peak max-live)
+                    (fx>= peak 0) (fx<= peak max-live) (fx> alloc 0))))
+      (if ok
+        (print (cat "[PASS] " desc " (TRUE_PEAK_LIVE=" (str true-peak) ", PEAK_LIVE=" (str peak) ", ALLOC_BYTES=" (str alloc) ")"))
+        (progn
+          (print (cat "[FAIL] " desc ": exit " (str rc) ", TRUE_PEAK_LIVE=" (str true-peak) ", PEAK_LIVE=" (str peak)
+                      ", ALLOC_BYTES=" (str alloc) " (limit " (str max-live) ")"))
+          (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+      (run-true-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
+                                (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
 ;; Runs case function fn of the built binary bin with --gc-stats in a fresh process under `timeout`, requiring exit 0,
 ;; marker, PEAK_LIVE and ALLOC_BYTES figures within limits (mem-limits) and, when limits bound it, a VMHWM_KB figure
 ;; printed by the case within limits (a missing or malformed figure fails; PEAK_LIVE is 0 when no GC ran).
@@ -5307,7 +5333,7 @@
     (run-modes repo-dir alien "audio_regress review regressions (C1-C3, H1-H4, M1, M3, L1)" "tests/audio_regress_test.aln"
       (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "audio_regress" "tests/audio_regress_test.aln" "io,try")
-    (run-peak-live-modes repo-dir alien "audio 6M-sample float WAV decode PEAK_LIVE <= 128 MiB" "tests/audio_mem_test.aln"
+    (run-true-peak-live-modes repo-dir alien "audio 6M-sample float WAV decode TRUE_PEAK_LIVE <= 128 MiB" "tests/audio_mem_test.aln"
       (list "--strict-types" "--caps" "none") "AUDIO_MEM_OK" 134217728 (list 'o1 'o2 'o2gc))
     (run-modes repo-dir alien "audio_r57 FLAC sync scan stops at the decoder limits" "tests/audio_r57_regress_test.aln"
       (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
