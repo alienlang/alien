@@ -913,6 +913,45 @@
             ((w0 !i64-vec) (xa-air-ra-wv-vids (vec-ref blk 3) (if (fx>= nbw 100) (fx* nbw 4) nbw) wm)))
        (xa-air-ra-wv-blks-c ord blks dv sp x64-p nms 0 nnm nbw w0 pcands)))))
 
+;; Backward cross-block 2-address ALU chain weight propagation for loop blocks (`bw >= 100`, walked in reverse RPO):
+;; in SSA, an unrolled 2-address accumulator chain `v0 -> v1 -> ... -> vk` splits into `k` short vregs of weight
+;; `~2*bw..3*bw` (often across small guard-split blocks), letting an idle loop-spanning phi pin a register and spill
+;; the entire hot chain. Propagating capped chain weight backward (`<= 12*bw`, strictly O(I), zero alloc) keeps hot chains in regs.
+(def- xa-air-ra-wv-chain-op-p (op) -> bool
+  (and (stringp op) (fx>= (len op) 4) (fx= (at op 0) 108) (fx= (at op 1) 46)
+       (let ((c2 (at op 2)))
+         (or (and (fx= c2 115) (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.sub")))
+             (and (fx= c2 97) (or (equal op "l.add") (equal op "l.and")))
+             (and (fx= c2 111) (equal op "l.or"))
+             (and (fx= c2 120) (equal op "l.xor"))))))
+(def- xa-air-ra-wv-chain-ms ((ms vec) (i i64) (bw i64) (cap i64) (lim i64) (wm !i64-vec)) -> !i64-vec
+  (if (fx< i 0) wm
+    (let* ((mi (vec-ref ms i)) (ds (vec-ref mi 2)) (us (vec-ref mi 1)))
+      (if (and (pairp ds) (null (cdr ds)) (pairp us) (xa-air-ra-wv-chain-op-p (vec-ref mi 0)))
+        (let* ((dv (vec-ref (car ds) 1)) (uv (vec-ref (car us) 1)) (n (i64-vec-len wm))
+               (ok (and (numberp dv) (numberp uv) (not (fx= dv uv)) (fx>= dv 0) (fx< dv n) (fx>= uv 0) (fx< uv n))))
+          (if (not ok)
+            (xa-air-ra-wv-chain-ms ms (fx- i 1) bw cap lim wm)
+            (let ((wd (i64-vec-ref wm dv)) (wu (i64-vec-ref wm uv)))
+              (if (and (fx> wd 0) (fx>= wu bw) (fx<= wu lim))
+                (let ((nw (fx+ wu wd)))
+                  (xa-air-ra-wv-chain-ms ms (fx- i 1) bw cap lim (i64-vec-set wm uv (if (fx> nw cap) cap nw))))
+                (xa-air-ra-wv-chain-ms ms (fx- i 1) bw cap lim wm)))))
+        (xa-air-ra-wv-chain-ms ms (fx- i 1) bw cap lim wm)))))
+(def- xa-air-ra-wv-chain-rord (rord blks dv sp (wm !i64-vec)) -> !i64-vec
+  (if (null rord) wm
+    (let* ((bid (car rord)) (d (if (null dv) 0 (i64-vec-ref dv bid))))
+      (if (fx<= d 0)
+        (xa-air-ra-wv-chain-rord (cdr rord) blks dv sp wm)
+        (let* ((blk (vec-ref blks bid))
+               (bw (if (null sp) (xa-air-ra-w-blk-bw blk bid dv) (xa-air-ra-w-blk-bw-sp blk bid dv sp)))
+               (ms (vec-ref blk 4)) (nm (vec-len ms))
+               ((w1 !i64-vec) (if (and (fx>= bw 100) (fx> nm 0))
+                                (xa-air-ra-wv-chain-ms ms (fx- nm 1) bw (fx* bw 12) (fx* bw 4) wm) wm)))
+          (xa-air-ra-wv-chain-rord (cdr rord) blks dv sp w1))))))
+(def xa-air-ra-wv-chain-blks (ord blks dv sp (wm !i64-vec)) -> !i64-vec
+  (xa-air-ra-wv-chain-rord (reverse ord) blks dv sp wm))
+
 ;; Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
 (def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))
 ;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs,

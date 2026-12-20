@@ -632,8 +632,30 @@
                   (f1024 (cat (hex "28b52ffd030000682104002000") (b/repeat-byte 65 1024) b2h b2))
                   (f1025 (cat (hex "28b52ffd030000682104082000") (b/repeat-byte 65 1025) b2h b2)))
              (and (match (z/decompress-dict f1024 d1025 131072 131072) ((res/Err _) t) (_ nil))
-                  (match (z/decompress-dict f1025 d1025 131072 131072) ((res/Err _) t) (_ nil))))))
-    (and ok-sol-plain ok-sol-dict ok-empty-msg ok-shrink ok-bhdr ok-dict-wlim ok-dict-16m ok-fmt-16m ok-multi-raw ok-cd28 ok-b1280 ok-w14-oow)))
+                  (match (z/decompress-dict f1025 d1025 131072 131072) ((res/Err _) t) (_ nil)))))
+         ;; Wave 15 regression: 7-seq frame (71 seq bits >= 57 refill threshold) with prepared dict (du8 len 128 > 64)
+         ;; enters seq-u8-dict-leaf and exits via err=2 fallback into run-u8-seq
+         ;; at exact dict boundary past=dn=64 (Ok, 490 B) vs past=dn+1=65 (Err); also covers raw-dict path.
+         (ok-w15-dict-boundary
+           (let* ((d64 (b/repeat-byte 68 64))
+                  (fr-ok (cat (hex "28b52ffd0000250100a8") (b/repeat-byte 66 21) (hex "0754030628608001061860800146")))
+                  (fr-bad (cat (hex "28b52ffd0000250100a8") (b/repeat-byte 66 21) (hex "0754030628608001061860800147")))
+                  (ok-raw (and (match (z/decompress-dict fr-ok d64 131072 131072)
+                                 ((res/Ok v) (and (fx= (len v) 490) (equal (substring v 0 70) (cat "BBB" (cat d64 "BBB")))))
+                                 (_ nil))
+                               (match (z/decompress-dict fr-bad d64 131072 131072) ((res/Err _) t) (_ nil)))))
+             (and ok-raw
+                  (match (z/prepare-dict d64)
+                    ((res/Ok pd)
+                     (and (match (z/decompress-prepared-dict fr-ok pd 131072 131072)
+                            ((res/Ok v)
+                             (and (fx= (len v) 490)
+                                  (equal (substring v 0 70) (cat "BBB" (cat d64 "BBB")))
+                                  (match (z/decompress-dict fr-ok d64 131072 131072) ((res/Ok vr) (equal v vr)) (_ nil))))
+                            (_ nil))
+                          (match (z/decompress-prepared-dict fr-bad pd 131072 131072) ((res/Err _) t) (_ nil))))
+                    (_ nil))))))
+    (and ok-sol-plain ok-sol-dict ok-empty-msg ok-shrink ok-bhdr ok-dict-wlim ok-dict-16m ok-fmt-16m ok-multi-raw ok-cd28 ok-b1280 ok-w14-oow ok-w15-dict-boundary)))
 
 ;; Verifies 3-way error parity across typed, stateless, and reusable DCtx decoders.
 (def- check-3way-err ((label str) (s str) (want str) (check-typed bool)) -> bool
@@ -752,9 +774,139 @@
          (check-3way-err "w3-mf-252" w-mf252 "zstd: invalid literal-length FSE table" nil)
          (check-3way-err "w3-mf-of" w-mfof "zstd: invalid offset FSE table" nil))))
 
+;; Wave 15 differential boundary helpers: pure-Alien RFC 8878 RLE-sequence & depth-11 4-stream Huffman builders.
+(def- w15-bytes-lp ((rs (list i64)) (sb !strbuf)) -> str
+  (if (null rs) (strbuf-to-str sb) (w15-bytes-lp (cdr rs) (strbuf-push-byte! sb (car rs)))))
+(def- w15-bytes ((xs (list i64))) -> str (w15-bytes-lp xs (strbuf-new (length xs))))
+(def- w15-le-u16 ((v i64)) -> str (w15-bytes (list (fxand v 255) (fxand (fxshr v 8) 255))))
+(def- w15-le-u24 ((v i64)) -> str (w15-bytes (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255))))
+(def- w15-le-u32 ((v i64)) -> str
+  (w15-bytes (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255))))
+(def- w15-mk-lit-lp ((i i64) (n i64) (mul i64) (add i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (w15-mk-lit-lp (fx+ i 1) n mul add (strbuf-push-byte! sb (fxand (fx+ (fx* i mul) add) 255)))))
+(def- w15-mk-lit ((n i64) (mul i64) (add i64)) -> str (w15-mk-lit-lp 0 n mul add (strbuf-new n)))
+(def- w15-push-bits ((v i64) (n i64) (c i64) (b i64) (acc (list i64))) -> (values i64 i64 (list i64))
+  (if (fx<= n 0) (values c b acc)
+    (let* ((bit (fxand v 1)) (c1 (fxor c (fxshl bit b))) (b1 (fx+ b 1)))
+      (if (fx= b1 8) (w15-push-bits (fxshr v 1) (fx- n 1) 0 0 (cons c1 acc))
+        (w15-push-bits (fxshr v 1) (fx- n 1) c1 b1 acc)))))
+(def- w15-fin-bits ((cur i64) (cb i64) (bs (list i64))) -> str
+  (bind ((c1 i64) (b1 i64) (acc (list i64))) (w15-push-bits 1 1 cur cb bs)
+    (w15-bytes (reverse (if (fx> b1 0) (cons c1 acc) acc)))))
+(def- w15-pack-seqs ((rs (list (list i64))) (c i64) (b i64) (acc (list i64))) -> str
+  (if (null rs) (w15-fin-bits c b acc)
+    (let ((q (car rs)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (nth 0 q) (nth 1 q) c b acc)
+        (bind ((c2 i64) (b2 i64) (a2 (list i64))) (w15-push-bits (nth 2 q) (nth 3 q) c1 b1 a1)
+          (bind ((c3 i64) (b3 i64) (a3 (list i64))) (w15-push-bits (nth 4 q) (nth 5 q) c2 b2 a2)
+            (w15-pack-seqs (cdr rs) c3 b3 a3)))))))
+(def- w15-rle-frame ((lits str) (llc i64) (ofc i64) (mlc i64) (seqs (list (list i64)))) -> str
+  (let* ((ll (len lits))
+         (lh (cond ((fx< ll 32) (w15-bytes (list (fxshl ll 3))))
+                   ((fx< ll 4096) (w15-bytes (list (fxor (fxshl (fxand ll 15) 4) 4) (fxand (fxshr ll 4) 255))))
+                   (t (w15-bytes (list (fxor (fxshl (fxand ll 15) 4) 12) (fxand (fxshr ll 4) 255) (fxand (fxshr ll 12) 255))))))
+         (nseq (length seqs))
+         (sh (if (fx< nseq 128) (w15-bytes (list nseq))
+               (w15-bytes (list (fx+ (fxshr nseq 8) 128) (fxand nseq 255)))))
+         (bs (w15-pack-seqs (reverse seqs) 0 0 nil))
+         (pay (cat lh (cat lits (cat sh (cat (w15-bytes (list 84 llc ofc mlc)) bs)))))
+         (bh (w15-le-u24 (fxor (fxshl (len pay) 3) 5))))
+    (cat (hex "28b52ffd0040") (cat bh pay))))
+(def- w15-oracle-tot ((xs (list (list i64))) (a i64)) -> i64
+  (if (null xs) a (w15-oracle-tot (cdr xs) (fx+ a (fx+ (nth 0 (car xs)) (nth 1 (car xs)))))))
+(def- w15-cp-lit ((i i64) (l i64) (lits str) (lp i64) (o i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i l) v (w15-cp-lit (fx+ i 1) l lits lp o (u8-vec-set v (fx+ o i) (byte lits (fx+ lp i))))))
+(def- w15-cp-mat ((i i64) (m i64) (dst i64) (dist i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i m) v
+    (let ((b (u8-vec-ref v (fx- (fx+ dst i) dist))))
+      (w15-cp-mat (fx+ i 1) m dst dist (u8-vec-set v (fx+ dst i) b)))))
+(def- w15-vec-to-str ((i i64) (n i64) (v u8-vec) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (w15-vec-to-str (fx+ i 1) n v (strbuf-push-byte! sb (u8-vec-ref v i)))))
+(def- w15-oracle-lp ((xs (list (list i64))) (lits str) (lp i64) (o i64) (out !u8-vec)) -> str
+  (if (null xs) (w15-vec-to-str 0 o out (strbuf-new o))
+    (let* ((q (car xs)) (l (nth 0 q)) (m (nth 1 q)) (dist (nth 2 q)) (dst (fx+ o l))
+           ((o1 !u8-vec) (w15-cp-lit 0 l lits lp o out))
+           ((o2 !u8-vec) (w15-cp-mat 0 m dst dist o1)))
+      (w15-oracle-lp (cdr xs) lits (fx+ lp l) (fx+ dst m) o2))))
+(def- w15-oracle-seq ((lits str) (ops (list (list i64)))) -> str
+  (w15-oracle-lp ops lits 0 0 (u8-vec-make (w15-oracle-tot ops 0) 0)))
+(def- w15-rep-lp ((i i64) (n i64) (x (list i64)) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i n) acc (w15-rep-lp (fx+ i 1) n x (cons x acc))))
+(def- w15-rep ((n i64) (x (list i64))) -> (list (list i64)) (w15-rep-lp 0 n x nil))
+(def- w15-huff-sym-len ((s i64)) -> i64 (if (fx< s 10) (fx+ s 1) 11))
+(def- w15-huff-sym-code ((s i64)) -> i64 (if (fx= s 10) 0 1))
+(def- w15-huff-enc-lp ((rs (list i64)) (c i64) (b i64) (acc (list i64))) -> str
+  (if (null rs) (w15-fin-bits c b acc)
+    (let ((s (car rs)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (w15-huff-sym-code s) (w15-huff-sym-len s) c b acc)
+        (w15-huff-enc-lp (cdr rs) c1 b1 a1)))))
+(def- w15-huff-enc-stream ((syms (list i64))) -> str (w15-huff-enc-lp (reverse syms) 0 0 nil))
+(def- w15-huff-mk-lp ((i i64) (lim i64) (align i64) (k i64) (bb i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i lim)
+    (let* ((nd0 (fxand (fx- align (fxand bb 7)) 7)) (nd (if (fx= nd0 0) 8 nd0)))
+      (reverse (cons (fx- nd 1) acc)))
+    (let ((s (mod (fx+ (fx+ (fx* i 7) align) (fx* k 3)) 12)))
+      (w15-huff-mk-lp (fx+ i 1) lim align k (fx+ bb (w15-huff-sym-len s)) (cons s acc)))))
+(def- w15-huff-mk-stream ((n i64) (align i64) (k i64)) -> (list i64) (w15-huff-mk-lp 0 (fx- n 1) align k 0 nil))
+(def- w15-huff-d11-case ((n i64) (align i64)) -> bool
+  (let* ((st0 (w15-huff-mk-stream n align 0)) (st1 (w15-huff-mk-stream n align 1))
+         (st2 (w15-huff-mk-stream n align 2)) (st3 (w15-huff-mk-stream n align 3))
+         (e0 (w15-huff-enc-stream st0)) (e1 (w15-huff-enc-stream st1))
+         (e2 (w15-huff-enc-stream st2)) (e3 (w15-huff-enc-stream st3))
+         (tree (hex "8aba9876543210"))
+         (jt (cat (w15-le-u16 (len e0)) (cat (w15-le-u16 (len e1)) (w15-le-u16 (len e2)))))
+         (lbody (cat tree (cat jt (cat e0 (cat e1 (cat e2 e3))))))
+         (tot (fx* n 4))
+         (hdr (w15-le-u32 (fxor 10 (fxor (fxshl tot 4) (fxshl (len lbody) 18)))))
+         (bbody (cat hdr (cat lbody (hex "00"))))
+         (fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len bbody) 3) 5)) bbody)))
+         (exp (cat (w15-bytes st0) (cat (w15-bytes st1) (cat (w15-bytes st2) (w15-bytes st3))))))
+    (match (z/decompress fr) ((res/Ok v) (equal v exp)) (_ nil))))
+(def- w15-check-seq ((lits str) (llc i64) (ofc i64) (mlc i64) (seqs (list (list i64))) (ops (list (list i64)))) -> bool
+  (let ((fr (w15-rle-frame lits llc ofc mlc seqs)) (exp (w15-oracle-seq lits ops)))
+    (match (z/decompress fr) ((res/Ok v) (equal v exp)) (_ nil))))
+(def- w15-bitlen ((x i64) (b i64)) -> i64 (if (fx<= x 0) b (w15-bitlen (fxshr x 1) (fx+ b 1))))
+(def- w15-per-ms ((ms (list (list i64))) (dist i64) (oc i64) (oev i64)) -> bool
+  (if (null ms) t
+    (let* ((q (car ms)) (m (nth 0 q)) (mc (nth 1 q)) (meb (nth 2 q)) (mev (nth 3 q)))
+      (and (w15-check-seq (w15-mk-lit (fx* 65 8) 29 (fx+ (fx* dist 7) m)) 25 oc mc
+             (w15-rep 8 (list 1 6 mev meb oev oc)) (w15-rep 8 (list 65 m dist)))
+           (w15-per-ms (cdr ms) dist oc oev)))))
+(def- w15-per-ds ((ds (list i64))) -> bool
+  (if (null ds) t
+    (let* ((dist (car ds)) (ov (fx+ dist 3)) (oc (fx- (w15-bitlen ov 0) 1)) (oev (fx- ov (fxshl 1 oc))))
+      (and (w15-per-ms '((3 0 0 0) (15 12 0 0) (16 13 0 0) (17 14 0 0) (31 28 0 0) (32 29 0 0)
+                         (64 39 3 5) (65 39 3 6) (128 42 5 29) (192 43 7 61) (256 43 7 125) (257 43 7 126)) dist oc oev)
+           (w15-per-ds (cdr ds))))))
+(def- w15-huff-all ((n i64) (a i64)) -> bool (if (fx>= a 8) t (and (w15-huff-d11-case n a) (w15-huff-all n (fx+ a 1)))))
+(def wave15-regressions () -> bool
+  (let* (;; 1. Wide literal copies near/at exact literal buffer end: l = 64, 65, 127, 128, 129.
+         (ok-lit1
+           (w15-check-seq (w15-mk-lit (fx+ (fx* 64 3) (fx+ (fx* 65 3) (fx* 127 3))) 37 11) 25 3 0
+             (append (w15-rep 3 '(0 6 0 0 3 3)) (append (w15-rep 3 '(1 6 0 0 3 3)) (w15-rep 3 '(63 6 0 0 3 3))))
+             (append (w15-rep 3 '(64 3 8)) (append (w15-rep 3 '(65 3 8)) (w15-rep 3 '(127 3 8))))))
+         (ok-lit2
+           (w15-check-seq (w15-mk-lit (fx+ (fx* 128 4) (fx* 129 4)) 71 3) 26 3 0
+             (append (w15-rep 4 '(0 7 0 0 3 3)) (w15-rep 4 '(1 7 0 0 3 3)))
+             (append (w15-rep 4 '(128 3 8)) (w15-rep 4 '(129 3 8)))))
+         ;; 2. Periodic & short/long matches: 13 distances (1..65, incl dist=3 RLE 20B/step-15) x 12 lengths (3..257).
+         (ok-periodic (w15-per-ds '(1 2 3 4 7 8 15 16 31 32 63 64 65)))
+         ;; 3. Continuation-driven output growth (FCS=0): err=2 slow-arm retry + err=5 fast-body packed continuation.
+         (ok-grow2
+           (w15-check-seq (w15-mk-lit (fx* 129 80) 19 5) 26 4 43
+             (w15-rep 80 '(1 7 126 7 1 4)) (w15-rep 80 '(129 257 14))))
+         (ok-grow5
+           (w15-check-seq (w15-mk-lit (fx* 15 200) 23 9) 15 4 31
+             (w15-rep 200 '(0 0 0 0 1 4)) (w15-rep 200 '(15 34 14))))
+         ;; 4. Max-depth-11 4-stream Huffman blocks across all 8 bit-cursor alignments (0..7):
+         ;;    quad4-x1 (256 lits) + split tab2/meta2 quad4-x2 (8,448 lits).
+         (ok-huff-d11-x1 (w15-huff-all 64 0))
+         (ok-huff-d11-x2 (w15-huff-all 2112 0)))
+    (and ok-lit1 ok-lit2 ok-periodic ok-grow2 ok-grow5 ok-huff-d11-x1 ok-huff-d11-x2)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

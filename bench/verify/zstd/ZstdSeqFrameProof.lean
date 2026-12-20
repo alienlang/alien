@@ -1069,16 +1069,10 @@ theorem wild_rle_u32_broadcast_matches_bytewise (b0 b1 : Nat) (hb0 : b0 < 256) (
   rw [hw1_1, hw1_2, hw1_3, hw2_1, hw2_2, hw2_3]
   exact ⟨⟨hw1_0, h1m, h2m, h3m⟩, ⟨hw2_0, h5m, h6m, h7m⟩⟩
 
-/-- Real `emit-u8-block` + `seq-u8-leaf` bounds and 40-byte trailer disjointness theorem:
-    Starting from the EXACT `emit-u8-block` setup (`osafe = outLen - 128`,
-    `ecap = min (base + cap) osafe`, `ocap = ecap - lend`) and `seq-u8-leaf`'s checked runtime guards
-    (`lp + l <= lend`, `(o - lp) + m <= ocap`, `1 <= dist <= o + l`, `dist <= win`), derives:
-    1. Output end `total = o + l + m` plus ALL remaining trailing literals `lend - (lp + l)` stays
-       strictly `<= min (base + cap) (outLen - 128)` (never overflows caller cap OR output vector).
-    2. Both the 32-byte literal wildcopy `[o, o + 32)` AND the 16-byte match wildcopy
-       `[o + l, o + l + 16)` stay strictly inside `[0, outLen - 40)`, mathematically disjoint from
-       the 40-byte exit trailer `[outLen - 40, outLen)`.
-    3. The match source `[o + l - dist, o + l)` has non-negative start and respects `win`. -/
+/-- Arithmetic bounds model lemma (distinct from extracted-function proofs below) for the 128-byte
+    output-slack / 32-byte literal / 16-byte match wildcopy invariants (`outLen - 128`).
+    See `seq_leaf_w15_256b_slack_and_wide_copy_disjoint` below for the live Wave 15 256-byte slack
+    and 128-byte literal / 64-byte match wide-copy bounds. -/
 theorem seq_leaf_bounds_and_40b_trailer_disjoint
     (base cap outLen win lend o lp l m dist : Nat)
     (hout_min : 128 ≤ outLen)
@@ -1102,6 +1096,182 @@ theorem seq_leaf_bounds_and_40b_trailer_disjoint
   have hmin_os : Nat.min (base + cap) (outLen - 128) ≤ outLen - 128 := Nat.min_le_right _ _
   dsimp only
   refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, g_dist_win⟩
+
+/-- Arithmetic bounds model lemma (distinct from extracted-function proofs below) matching the live
+    Wave 15 `run-u8-seq` + `seq-u8-bulk` / `seq-u8-leaf` / `seq-u8-dict-leaf` cap expression
+    `ocap = min ((base + cap) - (lend - lp)) (outLen - 256)` (`lib/zstd_seq.aln:1051,1206,1303`)
+    and literal slack guard `lend <= litLen - 128` (`lib/zstd_seq.aln:1049`):
+    1. Output end `total = o + l + m` plus trailing literals `lend - (lp + l)` stays `<= base + cap`,
+       and `total <= outLen - 256`.
+    2. Wide 128-byte literal source read `[lp, lp + 128)` stays `<= litLen`, and wide destination
+       writes `[o, o + 128)` and `[dst, dst + 64)` / `[total, total + 64)` stay strictly
+       `< outLen - 40`, disjoint from `[outLen - 40, outLen)`.
+    3. History matches (`dist <= dst`) stay in `[0, total]` with `dist <= win`; cross-dictionary
+       matches (`dist > dst`, `past = dist - dst <= dn`, `m <= past`, `m <= 64`) read `soff = dn - past`
+       with exact payload `[soff, soff + m) <= dn` and full 64-byte wild copy `[soff, soff + 64) < dn + 64`
+       (covering 16B, 32B, and 64B `u8-vec-copy` arms in `seq-u8-dict-leaf`) inside padded `du8`. -/
+theorem seq_leaf_w15_256b_slack_and_wide_copy_disjoint
+    (base cap outLen litLen win dn lend o lp l m dist : Nat)
+    (hout_min : 256 ≤ outLen)
+    (hlit_slack : lend + 128 ≤ litLen)
+    (hlend_le : lend - lp ≤ base + cap)
+    (g_lit : lp + l ≤ lend)
+    (g_cap : o + l + m ≤ Nat.min ((base + cap) - (lend - lp)) (outLen - 256))
+    (g_dist_pos : 1 ≤ dist)
+    (g_dist_win : dist ≤ o + l → dist ≤ win)
+    (g_dict : dist > o + l → dist - (o + l) ≤ dn ∧ m ≤ dist - (o + l) ∧ m ≤ 64) :
+    let dst := o + l
+    let total := dst + m
+    total + (lend - (lp + l)) ≤ base + cap ∧
+    total ≤ outLen - 256 ∧
+    lp + 128 ≤ litLen ∧
+    o + 128 < outLen - 40 ∧
+    dst + 64 < outLen - 40 ∧
+    total + 64 < outLen - 40 ∧
+    (dist ≤ dst → dst - dist + m ≤ total ∧ dist ≤ win) ∧
+    (dist > dst →
+      let past := dist - dst
+      let soff := dn - past
+      soff + m ≤ dn ∧ soff + 64 < dn + 64) := by
+  have hmin_bc : Nat.min ((base + cap) - (lend - lp)) (outLen - 256) ≤ (base + cap) - (lend - lp) :=
+    Nat.min_le_left _ _
+  have hmin_os : Nat.min ((base + cap) - (lend - lp)) (outLen - 256) ≤ outLen - 256 :=
+    Nat.min_le_right _ _
+  dsimp only
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, fun hle => ⟨by omega, g_dist_win hle⟩, fun hgt => ?_⟩
+  have ⟨hpdn, hmp, _⟩ := g_dict hgt
+  omega
+
+/-- Arithmetic model lemma for the live packed `err = 5` continuation handoff in `seq-u8-bulk`
+    and `seq-u8-leaf` (`lib/zstd_seq.aln:768,839`), unpacked in `run-u8-seq` (`lib/zstd_seq.aln:1106-1108`):
+    `errWord = 5 ||| ((l <<< 4) ||| (m <<< 12))` (fits in `u32` for `l < 256`, `m < 2^20`).
+    Unpacking `(errWord &&& 7)` recovers tag `5` (disjoint from tags `0..4, 6, 7`),
+    `((errWord >>> 4) &&& 255)` recovers exact literal length `l`, and `(errWord >>> 12)` recovers
+    exact match length `m`. -/
+theorem seq_err5_pack_roundtrip (l m : Nat)
+    (hl : l < 256) (hm : m < 2 ^ 20) :
+    let errWord := 5 ||| ((l <<< 4) ||| (m <<< 12))
+    errWord < 2 ^ 32 ∧
+    (errWord &&& 7) = 5 ∧
+    ((errWord >>> 4) &&& 255) = l ∧
+    (errWord >>> 12) = m := by
+  have hlm : (l <<< 4) ||| (m <<< 12) = l * 16 + m * 4096 := by
+    have h1 : l ||| (m <<< 8) = l + m * 256 := pack_or_add l m 8 hl
+    have h2 : ((l ||| (m <<< 8)) <<< 4) = (l <<< 4) ||| (m <<< 12) := by
+      apply Nat.eq_of_testBit_eq; intro i
+      simp only [Nat.testBit_shiftLeft, Nat.testBit_or]
+      by_cases h4 : 4 ≤ i
+      · simp only [h4, decide_true, Bool.true_and]
+        by_cases h12 : 12 ≤ i
+        · have h8 : 8 ≤ i - 4 := by omega
+          have heq : i - 4 - 8 = i - 12 := by omega
+          simp [h12, h8, heq]
+        · have h8 : ¬ (8 ≤ i - 4) := by omega
+          simp [h12, h8]
+      · have h12 : ¬ (12 ≤ i) := by omega
+        simp [h4, h12]
+    rw [← h2, h1, Nat.shiftLeft_eq]
+    omega
+  have headd : 5 ||| ((l <<< 4) ||| (m <<< 12)) = 5 + l * 16 + m * 4096 := by
+    have h := pack_or_add 5 (l + m * 256) 4 (by decide)
+    have h1 : (l + m * 256) <<< 4 = l * 16 + m * 4096 := by rw [Nat.shiftLeft_eq]; omega
+    rw [hlm, ← h1, h]; omega
+  dsimp only
+  rw [headd]
+  have h7 : ((5 + l * 16 + m * 4096) &&& 7) = (5 + l * 16 + m * 4096) % 8 := by
+    have := Nat.and_two_pow_sub_one_eq_mod (5 + l * 16 + m * 4096) 3; simpa using this
+  have hsr4 : (5 + l * 16 + m * 4096) >>> 4 = (5 + l * 16 + m * 4096) / 16 := Nat.shiftRight_eq_div_pow _ 4
+  have h255 : (((5 + l * 16 + m * 4096) / 16) &&& 255) = ((5 + l * 16 + m * 4096) / 16) % 256 := by
+    have := Nat.and_two_pow_sub_one_eq_mod ((5 + l * 16 + m * 4096) / 16) 8; simpa using this
+  have hsr12 : (5 + l * 16 + m * 4096) >>> 12 = (5 + l * 16 + m * 4096) / 4096 := Nat.shiftRight_eq_div_pow _ 12
+  rw [h7, hsr4, h255, hsr12]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+/-- Arithmetic model lemma for Wave 15's inline `dist == 3` 20-byte RLE tiling in `u8-wild-rle16`
+    (`lib/zstd_seq.aln:551-559`) and step-15 tail in `copy-match-16-loop` (`lib/zstd_seq.aln:589-591`):
+    Given source bytes `(b0, b1, b2)` packed in `t3 = b0 + 256*b1 + 65536*b2`, the three 32-bit
+    words `r0 = t3 ||| ((t3 &&& 255) <<< 24)`, `r1 = (t3 >>> 8) ||| ((t3 &&& 65535) <<< 16)`, and
+    `r2 = (t3 >>> 16) ||| (t3 <<< 8)` hold exact byte lanes `(b0,b1,b2,b0)`, `(b1,b2,b0,b1)`, and
+    `(b2,b0,b1,b2)` -- so writing `(r0, r1, r2, r0, r1)` at `+0..+16` tiles all 20 bytes
+    `[dst..dst+20)` periodically mod 3 (covering 16B wildcopy and step-15 `copy-match-16-loop`). -/
+theorem wild_rle_dist3_matches_bytewise (b0 b1 b2 : Nat)
+    (hb0 : b0 < 256) (hb1 : b1 < 256) (hb2 : b2 < 256) :
+    let t3 := b0 + 256 * b1 + 65536 * b2
+    let r0 := t3 ||| ((t3 &&& 255) <<< 24)
+    let r1 := (t3 >>> 8) ||| ((t3 &&& 65535) <<< 16)
+    let r2 := (t3 >>> 16) ||| (t3 <<< 8)
+    (r0 % 256 = b0 ∧ (r0 / 256) % 256 = b1 ∧ (r0 / 65536) % 256 = b2 ∧ (r0 / 16777216) % 256 = b0) ∧
+    (r1 % 256 = b1 ∧ (r1 / 256) % 256 = b2 ∧ (r1 / 65536) % 256 = b0 ∧ (r1 / 16777216) % 256 = b1) ∧
+    (r2 % 256 = b2 ∧ (r2 / 256) % 256 = b0 ∧ (r2 / 65536) % 256 = b1 ∧ (r2 / 16777216) % 256 = b2) := by
+  dsimp only
+  have ht3_lt24 : b0 + 256 * b1 + 65536 * b2 < 2 ^ 24 := by omega
+  have h255 : (b0 + 256 * b1 + 65536 * b2) &&& 255 = b0 := by
+    have h : (b0 + 256 * b1 + 65536 * b2) &&& 255 = (b0 + 256 * b1 + 65536 * b2) % 256 := by
+      have := Nat.and_two_pow_sub_one_eq_mod (b0 + 256 * b1 + 65536 * b2) 8; simpa using this
+    rw [h]; omega
+  have h65535 : (b0 + 256 * b1 + 65536 * b2) &&& 65535 = b0 + 256 * b1 := by
+    have h : (b0 + 256 * b1 + 65536 * b2) &&& 65535 = (b0 + 256 * b1 + 65536 * b2) % 65536 := by
+      have := Nat.and_two_pow_sub_one_eq_mod (b0 + 256 * b1 + 65536 * b2) 16; simpa using this
+    rw [h]; omega
+  have hsr8 : (b0 + 256 * b1 + 65536 * b2) >>> 8 = b1 + 256 * b2 := by
+    rw [Nat.shiftRight_eq_div_pow]; have : 2 ^ 8 = 256 := rfl; rw [this]; omega
+  have hsr16 : (b0 + 256 * b1 + 65536 * b2) >>> 16 = b2 := by
+    rw [Nat.shiftRight_eq_div_pow]; have : 2 ^ 16 = 65536 := rfl; rw [this]; omega
+  have hr0 : (b0 + 256 * b1 + 65536 * b2) ||| (((b0 + 256 * b1 + 65536 * b2) &&& 255) <<< 24) =
+      b0 + 256 * b1 + 65536 * b2 + b0 * 16777216 := by
+    rw [h255]; have := pack_or_add (b0 + 256 * b1 + 65536 * b2) b0 24 ht3_lt24; simpa using this
+  have hr1 : ((b0 + 256 * b1 + 65536 * b2) >>> 8) ||| (((b0 + 256 * b1 + 65536 * b2) &&& 65535) <<< 16) =
+      b1 + 256 * b2 + (b0 + 256 * b1) * 65536 := by
+    rw [hsr8, h65535]; have := pack_or_add (b1 + 256 * b2) (b0 + 256 * b1) 16 (by omega); simpa using this
+  have hr2 : ((b0 + 256 * b1 + 65536 * b2) >>> 16) ||| ((b0 + 256 * b1 + 65536 * b2) <<< 8) =
+      b2 + (b0 + 256 * b1 + 65536 * b2) * 256 := by
+    rw [hsr16]; have := pack_or_add b2 (b0 + 256 * b1 + 65536 * b2) 8 hb2; simpa using this
+  rw [hr0, hr1, hr2]
+  have hbyte : ∀ a b c d : Nat, a < 256 → b < 256 → c < 256 → d < 256 →
+      let w := a + 256 * b + 65536 * c + 16777216 * d
+      w % 256 = a ∧ (w / 256) % 256 = b ∧ (w / 65536) % 256 = c ∧ (w / 16777216) % 256 = d := by
+    intro a b c d ha hb hc hd
+    dsimp only
+    have h1 : (a + 256 * b + 65536 * c + 16777216 * d) / 256 = b + 256 * c + 65536 * d := by omega
+    have h2 : (a + 256 * b + 65536 * c + 16777216 * d) / 65536 = c + 256 * d := by omega
+    have h3 : (a + 256 * b + 65536 * c + 16777216 * d) / 16777216 = d := by omega
+    rw [h1, h2, h3]; exact ⟨by omega, by omega, by omega, by omega⟩
+  have h0e : b0 + 256 * b1 + 65536 * b2 + b0 * 16777216 = b0 + 256 * b1 + 65536 * b2 + 16777216 * b0 := by omega
+  have h1e : b1 + 256 * b2 + (b0 + 256 * b1) * 65536 = b1 + 256 * b2 + 65536 * b0 + 16777216 * b1 := by omega
+  have h2e : b2 + (b0 + 256 * b1 + 65536 * b2) * 256 = b2 + 256 * b0 + 65536 * b1 + 16777216 * b2 := by omega
+  rw [h0e, h1e, h2e]
+  exact ⟨hbyte b0 b1 b2 b0 hb0 hb1 hb2 hb0,
+         hbyte b1 b2 b0 b1 hb1 hb2 hb0 hb1,
+         hbyte b2 b0 b1 b2 hb2 hb0 hb1 hb2⟩
+
+/-- Arithmetic model lemma for Wave 15's parallel pre-biased `bit57 = bit - 57` single-shift
+    sequence refill cursor (`lib/zstd_seq.aln:630-690,1045-1051`): whenever `57 <= bit` and
+    `bit - 57 <= (sLen - 8) * 8` (`8 <= sLen`), the 8-byte load at `p = bit57 / 8` satisfies
+    `p + 8 <= sLen`, `8 * p + 56 + r = bit - 1`, and for every `1 <= need <= 57`, right-shifting
+    by `sh1 = 57 + r - need` (`sh1 < 64`) and masking `need` bits extracts exact bits
+    `[57 + r - need .. 56 + r]` (corresponding to unread stream bits `[bit - need .. bit - 1]`);
+    when `need = 0`, masking with `2 ^ 0 - 1 = 0` yields `0` even for `r = 7` (`sh1 = 64 -> 0 mod 64`). -/
+theorem seq_bit57_refill_bounds_exact (bit sLen w : Nat)
+    (hsLen : 8 ≤ sLen) (hbit : 57 ≤ bit) (hub : bit - 57 ≤ (sLen - 8) * 8) :
+    let bit57 := bit - 57
+    let p := bit57 / 8
+    let r := bit57 % 8
+    p + 8 ≤ sLen ∧
+    8 * p + 56 + r = bit - 1 ∧
+    (∀ need, 1 ≤ need → need ≤ 57 →
+      let sh1 := 57 + r - need
+      sh1 < 64 ∧
+      (∀ j, j < need → ((w >>> sh1) &&& (2 ^ need - 1)).testBit j = w.testBit (sh1 + j))) ∧
+    ((w >>> ((57 + r) % 64)) &&& (2 ^ 0 - 1) = 0) := by
+  dsimp only
+  have hr_lt : (bit - 57) % 8 < 8 := Nat.mod_lt _ (by decide)
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro need h1 h57
+    refine ⟨by omega, ?_⟩
+    intro j hj
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+    simp [hj]
+  · simp
 
 /-- Direct bridge to extracted `zstd_seq/seq-err`: every sequence error code (`1..5`) maps to a
     fail-closed `SInvalid` or `SStopped` tagged vector for both `sb = AVal.nil` and any populated
