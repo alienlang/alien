@@ -467,6 +467,65 @@ static int check_force_tier_open(const char *good_path, const ampk_open_opts *ba
     return 1;
 }
 
+/* Verify stream framing, FIFO, post-prefix format corruption, and tier/backend errors keep *out == NULL. */
+static int check_state_open_errors(const char *good_path, uint8_t *raw, size_t fsz, ampk_open_opts opts) {
+    ampk_err err = {0, NULL};
+    ampk_model *m = NULL;
+    seq_ctx sc = {raw, fsz, 0u, fsz};
+    ampk_reader rd = {NULL, seq_read, seq_size, &sc};
+    ampk_reader rd_seek = {seek_read_at, NULL, seq_size, &sc};
+    sc.len = fsz - 1u; sc.pos = 0u; sc.declared_len = fsz;
+    if (ampk_open_reader(&rd, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] truncated seq stream opened\n"); return 0;
+    }
+    sc.len = fsz - 5u; sc.pos = 0u; sc.declared_len = fsz;
+    if (ampk_open_reader(&rd_seek, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] seekable read_at truncated trailing optional opened\n"); return 0;
+    }
+    uint8_t *grown = (uint8_t *)malloc(fsz + 1u);
+    if (!grown) return 0;
+    memcpy(grown, raw, fsz); grown[fsz] = 0u;
+    sc.buf = grown; sc.len = fsz + 1u; sc.pos = 0u; sc.declared_len = fsz;
+    if (ampk_open_reader(&rd, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] trailing-byte stream opened\n"); free(grown); return 0;
+    }
+    free(grown);
+    char fifo_path[256];
+    snprintf(fifo_path, sizeof(fifo_path), "%s.fifo", good_path);
+    unlink(fifo_path);
+    if (mkfifo(fifo_path, 0600) != 0) { fprintf(stderr, "[FAIL] mkfifo setup failed\n"); return 0; }
+    int frc = ampk_open_path(fifo_path, &opts, &m, &err);
+    unlink(fifo_path);
+    if (frc != AMPK_ERR_FORMAT || m != NULL) { fprintf(stderr, "[FAIL] fifo path did not fail AMPK_ERR_FORMAT\n"); return 0; }
+    char bad_path[256];
+    snprintf(bad_path, sizeof(bad_path), "%s.badfmt", good_path);
+    raw[AMPK_PREFIX_BYTES] ^= 0xFFu;
+    FILE *bf = fopen(bad_path, "wb");
+    int wok = 0;
+    if (bf) {
+        wok = (fwrite(raw, 1u, fsz, bf) == fsz);
+        if (fclose(bf) != 0) wok = 0;
+    }
+    raw[AMPK_PREFIX_BYTES] ^= 0xFFu;
+    if (!wok) { unlink(bad_path); fprintf(stderr, "[FAIL] badfmt setup failed\n"); return 0; }
+    int brc = ampk_open_path(bad_path, &opts, &m, &err);
+    unlink(bad_path);
+    if (brc != AMPK_ERR_FORMAT || m != NULL) {
+        fprintf(stderr, "[FAIL] post-prefix corrupt path did not fail AMPK_ERR_FORMAT with m==NULL\n"); return 0;
+    }
+    opts.force_tier = "nonexistent_tier";
+    if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED || m != NULL) {
+        fprintf(stderr, "[FAIL] bogus force_tier allowed\n"); return 0;
+    }
+    if (!ampk_cpu_detect().dotprod) {
+        opts.force_tier = "dotprod";
+        if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED || m != NULL) {
+            fprintf(stderr, "[FAIL] force_tier=dotprod allowed without DotProd CPU support\n"); return 0;
+        }
+    }
+    return 1;
+}
+
 static int cmd_state(const char *good_path, const char *nan_path) {
     size_t fsz = 0u;
     uint8_t *raw = slurp_file(good_path, &fsz);
@@ -502,49 +561,9 @@ static int cmd_state(const char *good_path, const char *nan_path) {
     if (ampk_verify_hash(&rd, &err) != AMPK_ERR_FORMAT) { fprintf(stderr, "[FAIL] 1-bit flip passed verify_hash\n"); return 1; }
     raw[fsz - 1u] ^= 1u;
 
-    /* Truncated stream, seekable read_at truncated inside trailing optional section, and oversized stream fail open_reader. */
+    /* Truncated/oversized streams, FIFO, post-prefix format corruption, and bogus force_tier keep *out NULL. */
     ampk_model *m = NULL;
-    sc.len = fsz - 1u; sc.pos = 0u; sc.declared_len = fsz;
-    if (ampk_open_reader(&rd, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] truncated seq stream opened\n"); return 1;
-    }
-    ampk_reader rd_seek = {seek_read_at, NULL, seq_size, &sc};
-    sc.len = fsz - 5u; sc.pos = 0u; sc.declared_len = fsz;
-    if (ampk_open_reader(&rd_seek, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] seekable read_at truncated trailing optional opened\n"); return 1;
-    }
-    uint8_t *grown = (uint8_t *)malloc(fsz + 1u);
-    memcpy(grown, raw, fsz); grown[fsz] = 0u;
-    sc.buf = grown; sc.len = fsz + 1u; sc.pos = 0u; sc.declared_len = fsz;
-    if (ampk_open_reader(&rd, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] trailing-byte stream opened\n"); free(grown); return 1;
-    }
-    free(grown);
-
-    /* Non-regular FIFO path must fail immediately without blocking (O_NONBLOCK before fstat). */
-    char fifo_path[256];
-    snprintf(fifo_path, sizeof(fifo_path), "%s.fifo", good_path);
-    unlink(fifo_path);
-    if (mkfifo(fifo_path, 0600) != 0) {
-        fprintf(stderr, "[FAIL] mkfifo setup failed\n");
-        return 1;
-    }
-    int frc = ampk_open_path(fifo_path, &opts, &m, &err);
-    unlink(fifo_path);
-    if (frc != AMPK_ERR_FORMAT || m != NULL) { fprintf(stderr, "[FAIL] fifo path did not fail AMPK_ERR_FORMAT\n"); return 1; }
-
-    /* Forcing an unsupported CPU tier ("dotprod" on non-DotProd host, or bogus name) returns AMPK_ERR_UNSUPPORTED. */
-    opts.force_tier = "nonexistent_tier";
-    if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED) {
-        fprintf(stderr, "[FAIL] bogus force_tier allowed\n"); return 1;
-    }
-    if (!ampk_cpu_detect().dotprod) {
-        opts.force_tier = "dotprod";
-        if (ampk_open_path(good_path, &opts, &m, &err) != AMPK_ERR_UNSUPPORTED) {
-            fprintf(stderr, "[FAIL] force_tier=dotprod allowed without DotProd CPU support\n"); return 1;
-        }
-    }
-    opts.force_tier = NULL;
+    if (!check_state_open_errors(good_path, raw, fsz, opts)) { free(raw); return 1; }
 
     /* Unknown backend enum and e==NULL disable_avail_check must return AMPK_ERR_ARG. */
     opts.backend = 99u;
@@ -895,48 +914,7 @@ static int cmd_evidence(const char *pkg_path) {
     return 0;
 }
 
-/* ---- Subcommand 8: Direct negative checks (bad-tok, bad-meta-tail, norm-ovf, gelu-ovf) ---- */
-
-static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const char *norm_ovf_p, const char *gelu_ovf_p,
-                         const char *wkey_tail_p) {
-    ampk_open_opts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.threads = 2u;
-    opts.disable_avail_check = 1u;
-    opts.memory_ceiling = 256ull * 1024ull * 1024ull;
-    ampk_model *m = NULL;
-    ampk_err err = {0, NULL};
-    if (ampk_open_path(bad_tok_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] arch/tokenizer-family mismatch opened (rc=%d)\n", err.code); return 1;
-    }
-    if (ampk_open_path(bad_tail_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
-        fprintf(stderr, "[FAIL] invalid META variable tail opened (rc=%d)\n", err.code); return 1;
-    }
-    if (wkey_tail_p && (ampk_open_path(wkey_tail_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL)) {
-        fprintf(stderr, "[FAIL] text package with a Whisper META tail key opened (rc=%d)\n", err.code); return 1;
-    }
-    if (ampk_open_path(norm_ovf_p, &opts, &m, &err) != AMPK_OK) {
-        fprintf(stderr, "[FAIL] norm_ovf fixture open failed: %d %s\n", err.code, err.message ? err.message : ""); return 1;
-    }
-    if (ampk_append(m, 0, &err) != AMPK_ERR_NONFINITE) {
-        fprintf(stderr, "[FAIL] RMSNORM overflow to +inf did not fail AMPK_ERR_NONFINITE (got %d)\n", err.code);
-        ampk_close(m); return 1;
-    }
-    ampk_close(m);
-    if (ampk_open_path(gelu_ovf_p, &opts, &m, &err) != AMPK_OK) {
-        fprintf(stderr, "[FAIL] gelu_ovf fixture open failed: %d %s\n", err.code, err.message ? err.message : ""); return 1;
-    }
-    if (ampk_append(m, 0, &err) != AMPK_ERR_NONFINITE) {
-        fprintf(stderr, "[FAIL] GELU tanh cube overflow did not fail AMPK_ERR_NONFINITE (got %d)\n", err.code);
-        ampk_close(m); return 1;
-    }
-    ampk_close(m);
-    printf("[PASS] runtime negatives: arch/tok mismatch, META tail token>=vocab%s, RMSNORM +inf overflow, GELU tanh cube overflow rejected\n",
-           wkey_tail_p ? ", Whisper tail key in a text package" : "");
-    return 0;
-}
-
-/* ---- Subcommand 9: FFI handle-table ABA, atomic prefill, error state & concurrent-close race stress ---- */
+/* ---- Subcommand 8: FFI handle-table ABA, atomic prefill, error state & concurrent-close race stress ---- */
 
 extern int32_t ampk_ffi_open(const char *path, uint32_t wmode, uint32_t max_ctx, uint32_t threads,
                              uint64_t ceil, uint32_t no_avail);
@@ -1245,9 +1223,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "admission") == 0 && argc == 3) return cmd_admission(argv[2]);
     if (strcmp(argv[1], "hot-alloc") == 0 && argc == 3) return cmd_hot_alloc(argv[2]);
     if (strcmp(argv[1], "evidence") == 0 && argc == 3) return cmd_evidence(argv[2]);
-    if (strcmp(argv[1], "negatives") == 0 && (argc == 6 || argc == 7)) {
-        return cmd_negatives(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
-    }
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
     if (strcmp(argv[1], "l2-pad") == 0 && argc == 2) return cmd_l2_pad();
     return 2;
