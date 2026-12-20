@@ -460,6 +460,9 @@
                      (list (cons "ALIEN_ACR_MAX_MBOX" "256"))
                      (list "--acr" "--strict-types" "-O2" "--file" "tests/mvc/mvc_stream_test.aln" "--run" "main-mbox"))
                    (mk-acr-job env dir "mvc_w6_telemetry_acr_test" "-O2" nil)
+                   (mk-alien-job env "mvc_w6_telemetry_acr_test main-cap64 --acr-coop -O1 (ALIEN_ACR_MAX_MBOX=64 W=1)" 'ret42 "42"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "64") (cons "ALIEN_ACR_WORKERS" "1"))
+                     (list "--acr" "--acr-coop" "--strict-types" "-O1" "--file" "tests/mvc/mvc_w6_telemetry_acr_test.aln" "--run" "main-cap64"))
                    (mk-acr-job env dir "mvc_fullstack_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_universal_test" "-O2" nil)
                    (mk-acr-job env dir "fuzz_mvc_adversarial_test" "-O2" nil)

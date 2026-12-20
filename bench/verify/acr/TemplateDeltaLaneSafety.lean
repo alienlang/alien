@@ -2577,6 +2577,17 @@ theorem mlaneHead_depth_no_wrap {depth : Nat} (h : depth < mlaneMaxDepth) :
   unfold mlaneMaxDepth at h ⊢
   omega
 
+/-- Because 16-byte-aligned lane nodes have `ptr % 16 = 0` (`ptr % 2 = 0`), every open head word
+    `encodeHead ptr depth` is even and strictly distinct from the empty frozen sentinel `1`,
+    while `decodeDepth 1 = 0` so depth-based emptiness checks treat `1` as empty. -/
+theorem mlaneHead_freeze_bit_disjoint {ptr depth : Nat} (hp : ptr < 2 ^ 48) (halign : ptr % 16 = 0) :
+    encodeHead ptr depth % 2 = 0 ∧ encodeHead ptr depth ≠ 1 ∧ decodeDepth 1 = 0 := by
+  have hadd : encodeHead ptr depth = depth * 2 ^ 48 + ptr :=
+    nat_shl_or_eq_add depth ptr 48 hp
+  refine ⟨?_, ?_, by decide⟩
+  · rw [hadd]; omega
+  · rw [hadd]; omega
+
 /-- Iterative pointer-reversal loop of `rt_acr_mlane_reverse` (`src/xa_acr_runtime_sched.aln:2352`). -/
 def revLoop {α : Type} : List α → List α → List α
   | prev, [] => prev
@@ -3609,74 +3620,113 @@ theorem dekker_pushNotify_wakes_asleep {s s' : DekSys} (hr : DekReach .faithful 
 
 /-! ### 3.3 Bounded `ALIEN_ACR_MAX_MBOX` Capacity Accounting (`MlaneCap`) -/
 
-/-- Capacity mode: `.faithful` publishes `act+224 := cnt` in `rt_acr_mlane_take_locked` and
-    decrements it in `rt_acr_mlane_pop`; `.brokenM2` omits `act+224` accounting (Wave 12D R1 M2). -/
+/-- Capacity mode: `.faithful` publishes `act+224 := cnt` AND atomically freezes the fan-in lane
+    (`acr_mlane_head` bit 0 / `act+152` bit 1 cleared) whenever `spillLane` sees
+    `mlen + plen + laneLen + 8192 >= mcap` (with `deliverAccept` requiring a frozen lane once
+    `mlen + plen + 8192 >= mcap`);
+    `.brokenNoFreeze` omits near-cap lane freezing (showing the split-CAS `+1` overshoot);
+    `.brokenM2` omits `act+224` accounting. -/
 inductive CapMode where
   | faithful
+  | brokenNoFreeze
   | brokenM2
   deriving DecidableEq, Repr
 
-/-- Mailbox + fan-in lane capacity state for native main, faithfully splitting `rt_acr_mlane_push`
-    (`src/xa_acr_runtime_sched.aln:2265-2309`) into `pushCheck` (cap check) and `pushCas` (CAS loop
-    checking only `depth < 4096`). -/
+/-- Runtime fail-closed ceiling on packed `act+168 >>> 32` (`sig_cnt <= 2^31 - 1 < 2^31`),
+    matching `(u>= (shr (@l act 168) 32) 2147483647)` in `rt_acr_deliver_msg`
+    (`src/xa_acr_runtime_sched.aln`). -/
+def sigCountMax : Nat := 2147483647
+
+/-- Mailbox + fan-in lane capacity state covering both native-main `mlane` (`acr_mlane_head`) and
+    green-actor `glane` (`act+152`), splitting lane push into non-atomic `pushCheck` (cap check)
+    and `pushCas` (CAS loop checking `laneFrozen = false ∧ depth < 4096`), together with
+    `directSlot` data accounting (`TC+122960`) and single-page mixed data/tag-2 batch detachment. -/
 structure CapSys where
-  mlen : Nat        -- act+168 (locked queue length)
-  pcurLen : Nat     -- actual unread messages in private batch (act+232 or acr_mlane_pcur)
-  plen : Nat        -- act+224 (published count read by cap check)
+  mlen : Nat        -- act+168 & 0xFFFFFFFF (locked ordinary data queue length)
+  sigLen : Nat      -- act+168 >>> 32 (locked cap-exempt runtime lifecycle signal count)
+  pcurLen : Nat     -- actual unread ordinary data messages in private batch (act+232 or acr_mlane_pcur)
+  pcurSigLen : Nat  -- actual unread tag-2 local_down signals in detached shared immediate page (act+232)
+  plen : Nat        -- act+224 (published data-only private batch count read by cap check)
   ovfLen : Nat      -- acr_mlane_ovf length
-  laneLen : Nat     -- acr_mlane_head depth
+  laneLen : Nat     -- acr_mlane_head / act+152 depth
+  directData : Nat  -- unconsumed ordinary data immediate in TC+122960 (0 or 1)
+  laneFrozen : Bool -- acr_mlane_head bit 0 (frozen) / act+152 bit 1 cleared (disarmed)
   pending : Nat     -- concurrent threads in flight between pushCheck and pushCas/pushAbort
   peakPending : Nat -- high-water mark of concurrent in-flight pushers
   rejected : Nat    -- number of -1 (mbox full) rejections
   deriving DecidableEq, Repr
 
 /-- Initial empty mailbox state. -/
-def CapSys.init : CapSys := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩
+def CapSys.init : CapSys := ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩
 
-/-- Exact total unread messages held across all 4 tiers of native main's inbox. -/
-def totalUnread (s : CapSys) : Nat := s.mlen + s.pcurLen + s.ovfLen + s.laneLen
+/-- Exact total unread ordinary data messages held across all mailbox tiers (`queue`, `pcur`, `ovf`,
+    `lane`, and `directSlot`). -/
+def totalUnread (s : CapSys) : Nat := s.mlen + s.pcurLen + s.ovfLen + s.laneLen + s.directData
 
-/-- Actions affecting mailbox capacity accounting (`rt_acr_mlane_push`, `rt_acr_mlane_spill_locked`,
-    `rt_acr_deliver_msg`, `rt_acr_mlane_take_locked`, `rt_acr_mlane_pop`, `rt_acr_recv_mbox_impl`). -/
+/-- Actions affecting mailbox capacity accounting (`rt_acr_mlane_push`/`rt_acr_glane_push`,
+    `rt_acr_mlane_spill_locked`/`rt_acr_glane_spill_locked`, `rt_acr_deliver_msg`,
+    `rt_acr_mlane_take_locked`, `rt_acr_mlane_pop`, `rt_acr_recv`, `rt_acr_recv_mbox_impl`). -/
 inductive CapAct where
-  /-- Pre-CAS cap check of `rt_acr_mlane_push` (`:2272-2275`): checks `mcap >= 65536`,
-      `laneLen + mlen + plen + 8192 < mcap`, and `laneLen < 4096`, then enters the in-flight
-      node-allocation / CAS-retry window (`pending += 1`). -/
+  /-- Pre-CAS cap check of `rt_acr_mlane_push` / `rt_acr_glane_push`: checks `mcap >= 65536`,
+      `laneFrozen = false`, `laneLen + mlen + plen + 8192 < mcap`, and `laneLen < 4096`, then
+      enters the in-flight node-allocation / CAS-retry window (`pending += 1`). -/
   | pushCheck
-  /-- CAS commit of `rt_acr_mlane_push` (`:2287-2302`): decrements `pending` (`pending > 0`) and
-      pushes onto `laneLen` checking ONLY `laneLen < 4096` (NOT re-checking `mcap`). -/
+  /-- Atomic CAS commit of `rt_acr_mlane_push` / `rt_acr_glane_push`: decrements `pending`
+      (`pending > 0`) and pushes onto `lane` iff `laneFrozen = false ∧ laneLen < 4096`. -/
   | pushCas
-  /-- Abort of an in-flight `rt_acr_mlane_push` (`rt_acr_mlane_node == 0` or retry sees
-      `depth >= 4096`): decrements `pending` without pushing. -/
+  /-- Abort of an in-flight lane push (`rt_acr_mlane_node == 0`, frozen lane observed on CAS
+      retry, or `depth >= 4096`): decrements `pending` and falls back to locked admission. -/
   | pushAbort
   /-- `rt_acr_mlane_spill_locked`: drains `k <= ovfLen` from `ovf` into `queue`. -/
   | spillOvf (k : Nat)
-  /-- `rt_acr_mlane_spill_locked`: when `ovf = 0`, drains `lane` into `k` queue words + `laneLen - k` ovf words. -/
+  /-- `rt_acr_mlane_spill_locked` / `rt_acr_glane_spill_locked`: when `ovf = 0`, drains `lane`
+      into `k` queue words + `laneLen - k` ovf words and atomically sets `laneFrozen := true`
+      whenever `mcap >= 65536 ∧ mlen + plen + laneLen + 8192 >= mcap` (in `.faithful`). -/
   | spillLane (k : Nat)
-  /-- `rt_acr_deliver_msg` (after spilling `ovf` & `lane` to 0): admits 1 message if `mlen + plen < mcap`. -/
+  /-- `rt_acr_deliver_msg` (after spilling `ovf` & `lane` to 0 and freezing when near cap):
+      admits 1 ordinary data message (or trapped user `exit-actor`) if `mlen + plen + directData < mcap`. -/
   | deliverAccept
-  /-- `rt_acr_deliver_msg` (after spilling `ovf` & `lane` to 0): rejects `-1` if `mlen + plen >= mcap`. -/
+  /-- `rt_acr_deliver_msg` (after spilling `ovf` & `lane` to 0): rejects `-1` if
+      `mlen + plen + directData >= mcap`. -/
   | deliverReject
-  /-- `rt_acr_mlane_take_locked` taking `ovf` into `pcur` (when `pcur = 0, mlen = 0, ovf > 0`). -/
+  /-- `rt_acr_deliver_msg` direct immediate handoff into `TC+122960` when empty and `mcap > 1`. -/
+  | deliverDirect
+  /-- Receiver pops an ordinary data immediate from `TC+122960`. -/
+  | directPop
+  /-- `rt_acr_mlane_take_locked` / glane re-arm unfreezing an empty lane when the mailbox is empty. -/
+  | unfreezeLane
+  /-- `rt_acr_deliver_msg` with `is_sig != 0` (linked trapped `EXIT`, local/remote `DOWN`, `noproc`):
+      bypasses `mcap` after spilling `ovf` & `lane` to 0 while `sigLen < sigCountMax`, incrementing `sigLen`. -/
+  | deliverSignal
+  /-- Fail-closed signal drop (`ret -2`) at the `sigLen >= sigCountMax` ceiling or host OOM. -/
+  | deliverSignalReject
+  /-- `rt_acr_recv` / `rt_acr_recv_mbox_impl` pops 1 lifecycle signal from `act+200` / `act+72`. -/
+  | signalPop
+  /-- `rt_acr_mlane_take_locked` taking `ovf` into `pcur` (when `pcur = 0, mlen = 0, sigLen = 0, directData = 0, ovf > 0`). -/
   | takeOvf
-  /-- `rt_acr_mlane_take_locked` taking `lane` into `pcur` (when `pcur = 0, mlen = 0, ovf = 0, lane > 0`). -/
+  /-- `rt_acr_mlane_take_locked` taking `lane` into `pcur` (when `pcur = 0, mlen = 0, sigLen = 0, directData = 0, ovf = 0, lane > 0`). -/
   | takeLane
-  /-- `rt_acr_mlane_pop` / private batch pop (decrements `pcurLen` and `plen`). -/
+  /-- `rt_acr_mlane_pop` / private batch data pop (decrements `pcurLen` and `plen`). -/
   | pcurPop
-  /-- `rt_acr_recv_mbox_impl` pops 1 message from `queue` and optionally detaches `k` immediate words to `pcur`. -/
+  /-- Private batch tag-2 signal pop (`xa-acr-rt-abi-mailbox-pop-batch`): decrements `pcurSigLen`, leaving `plen` unchanged. -/
+  | pcurPopSignal
+  /-- `rt_acr_recv_mbox_impl` pops 1 ordinary data message from `queue` and detaches `k` data words to `pcur`. -/
   | queuePop (k : Nat)
+  /-- `rt_acr_recv_mbox_impl` pops 1 item (`popIsSig`) from a shared immediate page and detaches `kData` data
+      words + `kSig` tag-2 signal words into `act+232`, publishing only `kData` into `act+224`. -/
+  | queuePopMixed (popIsSig : Bool) (kData kSig : Nat)
   deriving DecidableEq, Repr
 
 /-- Executable step function for `MlaneCap`. -/
 def stepCap (mode : CapMode) (mcap : Nat) (s : CapSys) (a : CapAct) : Option CapSys :=
   match a with
   | .pushCheck =>
-    if mcap ≥ 65536 ∧ s.laneLen + s.mlen + s.plen + 8192 < mcap ∧ s.laneLen < mlaneMaxDepth then
+    if mcap ≥ 65536 ∧ s.laneFrozen = false ∧ s.laneLen + s.mlen + s.plen + 8192 < mcap ∧ s.laneLen < mlaneMaxDepth then
       let pend' := s.pending + 1
       some { s with pending := pend', peakPending := max s.peakPending pend' }
     else none
   | .pushCas =>
-    if s.pending > 0 ∧ s.laneLen < mlaneMaxDepth then
+    if s.pending > 0 ∧ s.laneFrozen = false ∧ s.laneLen < mlaneMaxDepth then
       some { s with laneLen := s.laneLen + 1, pending := s.pending - 1 }
     else none
   | .pushAbort =>
@@ -3688,35 +3738,82 @@ def stepCap (mode : CapMode) (mcap : Nat) (s : CapSys) (a : CapAct) : Option Cap
       some { s with mlen := s.mlen + k, ovfLen := s.ovfLen - k }
     else none
   | .spillLane k =>
-    if s.ovfLen = 0 ∧ s.laneLen > 0 ∧ k ≤ s.laneLen then
-      some { s with mlen := s.mlen + k, ovfLen := s.laneLen - k, laneLen := 0 }
+    let nearCap : Bool := decide (mcap ≥ 65536 ∧ s.mlen + s.plen + s.laneLen + 8192 ≥ mcap)
+    let doFreeze : Bool := match mode with | .faithful => nearCap | .brokenNoFreeze => false | .brokenM2 => false
+    if s.ovfLen = 0 ∧ k ≤ s.laneLen ∧ (s.laneLen > 0 ∨ (doFreeze = true ∧ s.laneFrozen = false)) then
+      some { s with mlen := s.mlen + k, ovfLen := s.laneLen - k, laneLen := 0,
+                    laneFrozen := if doFreeze then true else s.laneFrozen }
     else none
   | .deliverAccept =>
-    if s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.mlen + s.plen < mcap then
+    let nearCap : Bool := decide (mcap ≥ 65536 ∧ s.mlen + s.plen + 8192 ≥ mcap)
+    let laneOk : Bool := match mode with | .faithful => (!nearCap) || s.laneFrozen | _ => true
+    if s.ovfLen = 0 ∧ s.laneLen = 0 ∧ laneOk = true ∧ s.mlen + s.plen + s.directData < mcap then
       some { s with mlen := s.mlen + 1 }
     else none
   | .deliverReject =>
-    if s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.mlen + s.plen ≥ mcap then
+    if s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.mlen + s.plen + s.directData ≥ mcap then
       some { s with rejected := s.rejected + 1 }
     else none
+  | .deliverDirect =>
+    if s.mlen = 0 ∧ s.sigLen = 0 ∧ s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧
+       s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.directData = 0 ∧ mcap > 1 then
+      some { s with directData := 1 }
+    else none
+  | .directPop =>
+    if s.directData > 0 then
+      some { s with directData := s.directData - 1 }
+    else none
+  | .unfreezeLane =>
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧ s.mlen = 0 ∧ s.sigLen = 0 ∧
+       s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.directData = 0 ∧ s.laneFrozen = true then
+      some { s with laneFrozen := false }
+    else none
+  | .deliverSignal =>
+    if s.ovfLen = 0 ∧ s.laneLen = 0 ∧ s.sigLen < sigCountMax then
+      some { s with sigLen := s.sigLen + 1 }
+    else none
+  | .deliverSignalReject =>
+    some s
+  | .signalPop =>
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧ s.sigLen > 0 then
+      some { s with sigLen := s.sigLen - 1 }
+    else none
   | .takeOvf =>
-    if s.pcurLen = 0 ∧ s.mlen = 0 ∧ s.ovfLen > 0 then
-      let plen' := match mode with | .faithful => s.ovfLen | .brokenM2 => 0
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧ s.mlen = 0 ∧ s.sigLen = 0 ∧ s.directData = 0 ∧ s.ovfLen > 0 then
+      let plen' := match mode with | .brokenM2 => 0 | _ => s.ovfLen
       some { s with pcurLen := s.ovfLen, plen := plen', ovfLen := 0 }
     else none
   | .takeLane =>
-    if s.pcurLen = 0 ∧ s.mlen = 0 ∧ s.ovfLen = 0 ∧ s.laneLen > 0 then
-      let plen' := match mode with | .faithful => s.laneLen | .brokenM2 => 0
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧ s.mlen = 0 ∧ s.sigLen = 0 ∧ s.directData = 0 ∧ s.ovfLen = 0 ∧ s.laneLen > 0 then
+      let plen' := match mode with | .brokenM2 => 0 | _ => s.laneLen
       some { s with pcurLen := s.laneLen, plen := plen', laneLen := 0 }
     else none
   | .pcurPop =>
     if s.pcurLen > 0 then
-      let plen' := match mode with | .faithful => s.pcurLen - 1 | .brokenM2 => 0
+      let plen' := match mode with | .brokenM2 => 0 | _ => s.pcurLen - 1
       some { s with pcurLen := s.pcurLen - 1, plen := plen' }
     else none
+  | .pcurPopSignal =>
+    if s.pcurSigLen > 0 then
+      some { s with pcurSigLen := s.pcurSigLen - 1 }
+    else none
   | .queuePop k =>
-    if s.pcurLen = 0 ∧ s.mlen > 0 ∧ k < s.mlen then
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 ∧ s.mlen > 0 ∧ k < s.mlen then
       some { s with mlen := s.mlen - 1 - k, pcurLen := k, plen := k }
+    else none
+  | .queuePopMixed popIsSig kData kSig =>
+    if s.pcurLen = 0 ∧ s.pcurSigLen = 0 then
+      match popIsSig with
+      | false =>
+        if s.mlen > 0 ∧ kData < s.mlen ∧ kSig ≤ s.sigLen then
+          some { s with mlen := s.mlen - 1 - kData, sigLen := s.sigLen - kSig,
+                        pcurLen := kData, pcurSigLen := kSig, plen := kData }
+        else none
+      | true =>
+        if s.sigLen > 0 ∧ kData ≤ s.mlen ∧ kSig < s.sigLen then
+          some { s with mlen := s.mlen - kData, sigLen := s.sigLen - 1 - kSig,
+                        pcurLen := kData, pcurSigLen := kSig, plen := kData }
+        else none
     else none
 
 /-- Reachability for `MlaneCap`. -/
@@ -3725,27 +3822,23 @@ inductive CapReach (mode : CapMode) (mcap : Nat) : CapSys → Prop where
   | step (s s' : CapSys) (a : CapAct) :
       CapReach mode mcap s → stepCap mode mcap s a = some s' → CapReach mode mcap s'
 
-/-- Non-racing (quiescent-delivery / single-sender) reachability: every `deliverAccept` occurs
-    when `pending = 0` (no in-flight lane pusher is stalled across locked delivery) and at most
-    `4096` pushers are in flight simultaneously (`pending < 4096` on `pushCheck`). -/
-inductive CapReachNoRace (mcap : Nat) : CapSys → Prop where
-  | init : CapReachNoRace mcap CapSys.init
-  | step (s s' : CapSys) (a : CapAct) :
-      CapReachNoRace mcap s →
-      (a = .deliverAccept → s.pending = 0) →
-      (a = .pushCheck → s.pending < mlaneMaxDepth) →
-      stepCap .faithful mcap s a = some s' →
-      CapReachNoRace mcap s'
-
 /-- Inductive invariant of `.faithful` `MlaneCap` under arbitrary concurrent `pushCheck`/`pushCas`
-    interleavings: `act+224` equals `pcurLen`, `lane` and `ovf` stay `<= 4096`, `pending <= peakPending`,
-    and `totalUnread + pending <= mcap + peakPending` (tight: see `wit_split_push_overshoots_by_one`). -/
+    interleavings: `act+224` equals `pcurLen` (data-only), `lane` and `ovf` stay `<= 4096`,
+    `sigLen <= sigCountMax (< 2^31)`, `directData <= 1`, a frozen lane is always empty, an open
+    lane at `mcap >= 65536` always preserves at least `mlaneMaxDepth` (`4096`) headroom below
+    `mcap`, and **`totalUnread s <= mcap`** holds strictly with zero concurrent overshoot. -/
 structure CapInv (mcap : Nat) (s : CapSys) : Prop where
   plen_exact : s.plen = s.pcurLen
   lane_le : s.laneLen ≤ mlaneMaxDepth
   ovf_le : s.ovfLen ≤ mlaneMaxDepth
+  sig_le : s.sigLen ≤ sigCountMax
+  direct_le : s.directData ≤ 1
+  frozen_empty : s.laneFrozen = true → s.laneLen = 0
+  small_cap_no_lane : mcap < 65536 → s.laneLen = 0 ∧ s.ovfLen = 0 ∧ s.pending = 0
+  open_headroom : mcap ≥ 65536 → s.laneFrozen = false →
+    s.mlen + s.pcurLen + s.ovfLen + s.directData ≤ mcap - mlaneMaxDepth
   pending_le_peak : s.pending ≤ s.peakPending
-  total_plus_pending_le : totalUnread s + s.pending ≤ mcap + s.peakPending
+  total_le_mcap : totalUnread s ≤ mcap
 
 /-- Every `.faithful` step preserves `CapInv`. -/
 theorem stepCap_faithful_preserves_inv {mcap : Nat} {s s' : CapSys} {a : CapAct}
@@ -3753,181 +3846,213 @@ theorem stepCap_faithful_preserves_inv {mcap : Nat} {s s' : CapSys} {a : CapAct}
   have hp := hi.plen_exact
   have hl := hi.lane_le
   have ho := hi.ovf_le
+  have hsig := hi.sig_le
+  have hd := hi.direct_le
+  have hfe := hi.frozen_empty
+  have hsc := hi.small_cap_no_lane
+  have hoh := hi.open_headroom
   have hpp := hi.pending_le_peak
-  have ht := hi.total_plus_pending_le
-  cases a <;> dsimp only [stepCap] at hstep <;> split at hstep
+  have ht := hi.total_le_mcap
+  cases a <;> dsimp only [stepCap] at hstep
   · -- pushCheck
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, hl, ho, ?_, ?_⟩
-    · dsimp only; omega
-    · unfold totalUnread mlaneMaxDepth at *; dsimp only; omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, hd, hfe, ?_, hoh, ?_, ht⟩
+      · intro hlt; omega
+      · dsimp only; omega
+    · simp at hstep
   · -- pushCas
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, ?_, ho, ?_, ?_⟩
-    · dsimp only; unfold mlaneMaxDepth at *; omega
-    · dsimp only; omega
-    · unfold totalUnread at *; dsimp only; omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      have hge : mcap ≥ 65536 := by
+        rcases Nat.lt_or_ge mcap 65536 with hlt | hge
+        · have ⟨_, _, hp0⟩ := hsc hlt; omega
+        · exact hge
+      have hhr := hoh hge hcond.2.1
+      refine ⟨hp, ?_, ho, hsig, hd, ?_, ?_, hoh, ?_, ?_⟩
+      · dsimp only; unfold mlaneMaxDepth at *; omega
+      · intro hfr; simp [hcond.2.1] at hfr
+      · intro hlt; omega
+      · dsimp only; omega
+      · unfold totalUnread mlaneMaxDepth at *; dsimp only; omega
+    · simp at hstep
   · -- pushAbort
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, hl, ho, ?_, ?_⟩
-    · dsimp only; omega
-    · unfold totalUnread at *; dsimp only; omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, hd, hfe, ?_, hoh, ?_, ht⟩
+      · intro hlt; have ⟨h1, h2, h3⟩ := hsc hlt; exact ⟨h1, h2, by dsimp only; omega⟩
+      · dsimp only; omega
+    · simp at hstep
   · -- spillOvf
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, hl, ?_, hpp, ?_⟩ <;> unfold totalUnread at * <;> dsimp only <;> omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ?_, hsig, hd, hfe, ?_, ?_, hpp, ?_⟩
+      · dsimp only; omega
+      · intro hlt; have ⟨_, h2, _⟩ := hsc hlt; omega
+      · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
   · -- spillLane
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, ?_, ?_, hpp, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      by_cases hnc : mcap ≥ 65536 ∧ s.mlen + s.plen + s.laneLen + 8192 ≥ mcap
+      · have hdec : decide (mcap ≥ 65536 ∧ s.mlen + s.plen + s.laneLen + 8192 ≥ mcap) = true := decide_eq_true hnc
+        refine ⟨hp, by unfold mlaneMaxDepth; dsimp only; omega, ?_, hsig, hd, ?_, ?_, ?_, hpp, ?_⟩
+        · dsimp only; omega
+        · intro _; rfl
+        · intro hlt; omega
+        · intro _ hopen; simp [hdec] at hopen
+        · unfold totalUnread at *; dsimp only; omega
+      · have hdec : decide (mcap ≥ 65536 ∧ s.mlen + s.plen + s.laneLen + 8192 ≥ mcap) = false := decide_eq_false hnc
+        have hlp : s.laneLen > 0 := by rcases hcond.2.2 with h1 | ⟨h2, _⟩; exact h1; simp [hdec] at h2
+        have hge : mcap ≥ 65536 := by
+          rcases Nat.lt_or_ge mcap 65536 with hlt | hge
+          · have ⟨h1, _, _⟩ := hsc hlt; omega
+          · exact hge
+        refine ⟨hp, by unfold mlaneMaxDepth; dsimp only; omega, ?_, hsig, hd, ?_, ?_, ?_, hpp, ?_⟩
+        · dsimp only; omega
+        · intro _; rfl
+        · intro hlt; omega
+        · intro _ _; dsimp only; unfold mlaneMaxDepth at *; omega
+        · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
   · -- deliverAccept
-    rename_i hcond
-    cases hstep
-    refine ⟨hp, hl, ho, hpp, ?_⟩
-    unfold totalUnread at *
-    dsimp only
-    omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, hd, hfe, hsc, ?_, hpp, ?_⟩
+      · intro hge hopen
+        have hlt_near : s.mlen + s.plen + 8192 < mcap := by
+          rcases Nat.lt_or_ge (s.mlen + s.plen + 8192) mcap with hlt | hge_near
+          · exact hlt
+          · have hdec : decide (mcap ≥ 65536 ∧ s.mlen + s.plen + 8192 ≥ mcap) = true :=
+              decide_eq_true ⟨hge, hge_near⟩
+            have hok := hcond.2.2.1
+            dsimp only at hopen
+            simp [hdec, hopen] at hok
+        dsimp only; unfold mlaneMaxDepth at *; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
   · -- deliverReject
-    cases hstep
-    exact ⟨hp, hl, ho, hpp, ht⟩
-  · simp at hstep
+    split at hstep
+    · cases hstep; exact ⟨hp, hl, ho, hsig, hd, hfe, hsc, hoh, hpp, ht⟩
+    · simp at hstep
+  · -- deliverDirect
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, by dsimp only; omega, hfe, hsc, ?_, hpp, ?_⟩
+      · intro hge _; dsimp only; unfold mlaneMaxDepth at *; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
+  · -- directPop
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, by dsimp only; omega, hfe, hsc, ?_, hpp, ?_⟩
+      · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
+  · -- unfreezeLane
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨hp, hl, ho, hsig, hd, ?_, hsc, ?_, hpp, ht⟩
+      · intro hfr; simp at hfr
+      · intro hge _; dsimp only; unfold mlaneMaxDepth at *; omega
+    · simp at hstep
+  · -- deliverSignal
+    split at hstep
+    · rename_i hcond; cases hstep
+      exact ⟨hp, hl, ho, by dsimp only; omega, hd, hfe, hsc, hoh, hpp, ht⟩
+    · simp at hstep
+  · -- deliverSignalReject
+    cases hstep; exact ⟨hp, hl, ho, hsig, hd, hfe, hsc, hoh, hpp, ht⟩
+  · -- signalPop
+    split at hstep
+    · rename_i hcond; cases hstep
+      exact ⟨hp, hl, ho, by dsimp only; omega, hd, hfe, hsc, hoh, hpp, ht⟩
+    · simp at hstep
   · -- takeOvf
-    rename_i hcond
-    cases hstep
-    refine ⟨rfl, hl, ?_, hpp, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨rfl, hl, by unfold mlaneMaxDepth; dsimp only; omega, hsig, hd, hfe, ?_, ?_, hpp, ?_⟩
+      · intro hlt; have ⟨_, h2, _⟩ := hsc hlt; omega
+      · intro hge _; dsimp only; unfold mlaneMaxDepth at *; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
   · -- takeLane
-    rename_i hcond
-    cases hstep
-    refine ⟨rfl, ?_, ho, hpp, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨rfl, by unfold mlaneMaxDepth; dsimp only; omega, ho, hsig, hd, ?_, ?_, ?_, hpp, ?_⟩
+      · intro _; rfl
+      · intro hlt; have ⟨h1, _, _⟩ := hsc hlt; omega
+      · intro hge _; dsimp only; unfold mlaneMaxDepth at *; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
   · -- pcurPop
-    rename_i hcond
-    cases hstep
-    refine ⟨rfl, hl, ho, hpp, ?_⟩
-    unfold totalUnread at *
-    dsimp only
-    omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨rfl, hl, ho, hsig, hd, hfe, hsc, ?_, hpp, ?_⟩
+      · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
+  · -- pcurPopSignal
+    split at hstep
+    · cases hstep; exact ⟨hp, hl, ho, hsig, hd, hfe, hsc, hoh, hpp, ht⟩
+    · simp at hstep
   · -- queuePop
-    rename_i hcond
-    cases hstep
-    refine ⟨rfl, hl, ho, hpp, ?_⟩
-    unfold totalUnread at *
-    dsimp only
-    omega
-  · simp at hstep
+    split at hstep
+    · rename_i hcond; cases hstep
+      refine ⟨rfl, hl, ho, hsig, hd, hfe, hsc, ?_, hpp, ?_⟩
+      · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+      · unfold totalUnread at *; dsimp only; omega
+    · simp at hstep
+  · -- queuePopMixed
+    split at hstep
+    · rename_i popIsSig kData kSig hcond
+      cases popIsSig
+      · dsimp only at hstep
+        split at hstep
+        · rename_i h2; cases hstep
+          refine ⟨rfl, hl, ho, by dsimp only; omega, hd, hfe, hsc, ?_, hpp, ?_⟩
+          · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+          · unfold totalUnread at *; dsimp only; omega
+        · simp at hstep
+      · dsimp only at hstep
+        split at hstep
+        · rename_i h2; cases hstep
+          refine ⟨rfl, hl, ho, by dsimp only; omega, hd, hfe, hsc, ?_, hpp, ?_⟩
+          · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
+          · unfold totalUnread at *; dsimp only; omega
+        · simp at hstep
+    · simp at hstep
 
 /-- **Capacity inductive invariant**: every reachable `.faithful` state satisfies `CapInv`. -/
 theorem cap_reachable_inv {mcap : Nat} {s : CapSys} (hr : CapReach .faithful mcap s) :
     CapInv mcap s := by
   induction hr with
-  | init => exact ⟨rfl, by decide, by decide, Nat.le_refl _, Nat.zero_le _⟩
+  | init =>
+    refine ⟨rfl, by decide, by decide, by decide, by decide, ?_, ?_, ?_, Nat.le_refl _, Nat.zero_le _⟩
+    · intro h; cases h
+    · intro _; exact ⟨rfl, rfl, rfl⟩
+    · intro hge _; unfold CapSys.init mlaneMaxDepth; dsimp only; omega
   | step _ _ _ _ hstep ih => exact stepCap_faithful_preserves_inv ih hstep
 
-/-- **True concurrent `ALIEN_ACR_MAX_MBOX` bound**: across arbitrary non-atomic `pushCheck` /
-    `pushCas` interleavings, `totalUnread s + s.pending <= mcap + s.peakPending`, so with at most
-    `k` concurrent in-flight pushers (`s.peakPending <= k`), `totalUnread s <= mcap + k`. -/
-theorem cap_total_unread_plus_pending_le {mcap : Nat} {s : CapSys}
+/-- **Strict concurrent `ALIEN_ACR_MAX_MBOX` bound**: across arbitrary non-atomic `pushCheck` /
+    `pushCas` interleavings, arbitrarily many concurrent descheduled pushers (`pending`),
+    trapped user `exit-actor` calls, and `directSlot` data words, `totalUnread s <= mcap` holds
+    strictly with zero concurrent overshoot. -/
+theorem cap_strict_total_unread_le_mcap {mcap : Nat} {s : CapSys}
     (hr : CapReach .faithful mcap s) :
-    totalUnread s + s.pending ≤ mcap + s.peakPending :=
-  (cap_reachable_inv hr).total_plus_pending_le
+    totalUnread s ≤ mcap :=
+  (cap_reachable_inv hr).total_le_mcap
 
-/-- Corollary: total unread messages never exceed `mcap + s.peakPending` (`<= mcap + k` for `k`
-    concurrent in-flight pushers). -/
-theorem cap_total_unread_le_mcap_plus_peak {mcap : Nat} {s : CapSys}
-    (hr : CapReach .faithful mcap s) :
-    totalUnread s ≤ mcap + s.peakPending := by
-  have h := cap_total_unread_plus_pending_le hr
-  omega
-
-/-- **Exact quiescent-delivery / single-sender corollary (`totalUnread <= mcap`)**: when no
-    in-flight pusher stalls across `deliverAccept` (e.g., single-sender or drained in-flight
-    pushers before locked delivery, `CapReachNoRace`), `totalUnread s + s.pending <= mcap`,
-    so `totalUnread s <= mcap` holds identically! -/
-theorem cap_no_race_total_unread_le_mcap {mcap : Nat} {s : CapSys}
-    (hr : CapReachNoRace mcap s) :
-    s.plen = s.pcurLen ∧ s.laneLen ≤ mlaneMaxDepth ∧ s.ovfLen ≤ mlaneMaxDepth ∧
-    totalUnread s + s.pending ≤ mcap := by
-  induction hr with
-  | init => exact ⟨rfl, by decide, by decide, Nat.zero_le _⟩
-  | step s s' a _ hdel hchk hstep ih =>
-    rcases ih with ⟨hp, hl, ho, ht⟩
-    cases a <;> dsimp only [stepCap] at hstep <;> split at hstep
-    · -- pushCheck
-      rename_i hcond
-      have hp_lt := hchk rfl
-      cases hstep
-      refine ⟨hp, hl, ho, ?_⟩
-      unfold totalUnread mlaneMaxDepth at *
-      dsimp only
-      omega
-    · simp at hstep
-    · -- pushCas
-      rename_i hcond
-      cases hstep
-      refine ⟨hp, ?_, ho, ?_⟩
-      · dsimp only; unfold mlaneMaxDepth at *; omega
-      · unfold totalUnread at *; dsimp only; omega
-    · simp at hstep
-    · -- pushAbort
-      rename_i hcond
-      cases hstep
-      refine ⟨hp, hl, ho, ?_⟩
-      unfold totalUnread at *; dsimp only; omega
-    · simp at hstep
-    · -- spillOvf
-      rename_i hcond
-      cases hstep
-      refine ⟨hp, hl, ?_, ?_⟩ <;> unfold totalUnread at * <;> dsimp only <;> omega
-    · simp at hstep
-    · -- spillLane
-      rename_i hcond
-      cases hstep
-      refine ⟨hp, ?_, ?_, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-    · simp at hstep
-    · -- deliverAccept
-      rename_i hcond
-      have hp0 := hdel rfl
-      cases hstep
-      refine ⟨hp, hl, ho, ?_⟩
-      unfold totalUnread at *; dsimp only; omega
-    · simp at hstep
-    · -- deliverReject
-      cases hstep
-      exact ⟨hp, hl, ho, ht⟩
-    · simp at hstep
-    · -- takeOvf
-      rename_i hcond
-      cases hstep
-      refine ⟨rfl, hl, ?_, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-    · simp at hstep
-    · -- takeLane
-      rename_i hcond
-      cases hstep
-      refine ⟨rfl, ?_, ho, ?_⟩ <;> unfold totalUnread mlaneMaxDepth at * <;> dsimp only <;> omega
-    · simp at hstep
-    · -- pcurPop
-      rename_i hcond
-      cases hstep
-      refine ⟨rfl, hl, ho, ?_⟩
-      unfold totalUnread at *; dsimp only; omega
-    · simp at hstep
-    · -- queuePop
-      rename_i hcond
-      cases hstep
-      refine ⟨rfl, hl, ho, ?_⟩
-      unfold totalUnread at *; dsimp only; omega
-    · simp at hstep
+/-- **Frozen lane blocks every descheduled CAS**: once `laneFrozen = true` (set atomically by
+    `spillLane` at `mlen + plen + laneLen + 8192 >= mcap`, required by `deliverAccept` once
+    `mlen + plen + 8192 >= mcap`), `pushCas` returns `none`, forcing every in-flight pusher to
+    abort and enter locked admission. -/
+theorem cap_frozen_blocks_pushCas (mode : CapMode) (mcap : Nat) (s : CapSys)
+    (hfr : s.laneFrozen = true) :
+    stepCap mode mcap s .pushCas = none := by
+  unfold stepCap
+  simp [hfr]
 
 /-- **`act+224` exactness**: in every reachable `.faithful` state, `act+224` equals `pcurLen`. -/
 theorem cap_act224_exact {mcap : Nat} {s : CapSys} (hr : CapReach .faithful mcap s) :
@@ -3942,15 +4067,16 @@ theorem cap_lane_and_ovf_bounded {mcap : Nat} {s : CapSys} (hr : CapReach .faith
 
 /-- **Exact locked-path rejection at cap `65536`**: when `mcap = 65536`, `ovf` and `lane` are
     drained, and `totalUnread s >= 65536`, locked delivery rejects (`deliverAccept = none`,
-    `deliverReject = some _`) regardless of how messages are split between `queue` and `pcur`. -/
+    `deliverReject = some _`) regardless of how messages are split across `queue`, `pcur`, and
+    `directSlot`. -/
 theorem cap_65536_exact_reject {s : CapSys} (hr : CapReach .faithful 65536 s)
     (hovf : s.ovfLen = 0) (hlane : s.laneLen = 0) (hfull : totalUnread s ≥ 65536) :
     stepCap .faithful 65536 s .deliverAccept = none ∧
     ∃ s', stepCap .faithful 65536 s .deliverReject = some s' ∧ s'.rejected = s.rejected + 1 := by
   have hp := cap_act224_exact hr
   unfold totalUnread at hfull
-  have hge : s.mlen + s.plen ≥ 65536 := by omega
-  have hnotlt : ¬ (s.mlen + s.plen < 65536) := by omega
+  have hge : s.mlen + s.plen + s.directData ≥ 65536 := by omega
+  have hnotlt : ¬ (s.mlen + s.plen + s.directData < 65536) := by omega
   let s' : CapSys := { s with rejected := s.rejected + 1 }
   refine ⟨?_, s', ?_, rfl⟩
   · unfold stepCap; simp [hnotlt]
@@ -3975,141 +4101,220 @@ theorem mlane_push_headroom_8192 (mode : CapMode) (mcap : Nat) (s : CapSys)
 /-- Repeat sequential `pushCheck; pushCas` `n` times starting from `CapSys.init` (`peakPending = 1`
     for `n >= 1`, `pending = 0` after each push). -/
 private theorem repeat_mlanePush_reach (mode : CapMode) (n : Nat) (hn : n ≤ 64) :
-    CapReach mode 65536 ⟨0, 0, 0, 0, n, 0, if n = 0 then 0 else 1, 0⟩ := by
+    CapReach mode 65536 ⟨0, 0, 0, 0, 0, 0, n, 0, false, 0, if n = 0 then 0 else 1, 0⟩ := by
   induction n with
   | zero => exact CapReach.init
   | succ k ih =>
     have hr := ih (by omega)
-    have hchk : stepCap mode 65536 ⟨0, 0, 0, 0, k, 0, if k = 0 then 0 else 1, 0⟩ .pushCheck =
-        some ⟨0, 0, 0, 0, k, 1, 1, 0⟩ := by
+    have hchk : stepCap mode 65536 ⟨0, 0, 0, 0, 0, 0, k, 0, false, 0, if k = 0 then 0 else 1, 0⟩ .pushCheck =
+        some ⟨0, 0, 0, 0, 0, 0, k, 0, false, 1, 1, 0⟩ := by
       unfold stepCap mlaneMaxDepth
       have hc : (65536 : Nat) ≥ 65536 ∧ k + 0 + 0 + 8192 < 65536 ∧ k < 4096 := by omega
       have hmax : max (if k = 0 then 0 else 1) 1 = 1 := by split <;> decide
       simp [hc, hmax]
-    have hcas : stepCap mode 65536 ⟨0, 0, 0, 0, k, 1, 1, 0⟩ .pushCas =
-        some ⟨0, 0, 0, 0, k + 1, 0, 1, 0⟩ := by
+    have hcas : stepCap mode 65536 ⟨0, 0, 0, 0, 0, 0, k, 0, false, 1, 1, 0⟩ .pushCas =
+        some ⟨0, 0, 0, 0, 0, 0, k + 1, 0, false, 0, 1, 0⟩ := by
       unfold stepCap mlaneMaxDepth
       have hc : (1 : Nat) > 0 ∧ k < 4096 := by omega
       simp [hc]
     have hstep := CapReach.step _ _ .pushCas (CapReach.step _ _ .pushCheck hr hchk) hcas
     simpa using hstep
 
-/-- Repeat `deliverAccept` `n` times in `.faithful` while 1 pusher is descheduled (`pending = 1`). -/
-private theorem repeat_deliver_with_pending (n : Nat) (hn : n ≤ 65536)
-    (h0 : CapReach .faithful 65536 ⟨0, 0, 0, 0, 0, 1, 1, 0⟩) :
-    CapReach .faithful 65536 ⟨n, 0, 0, 0, 0, 1, 1, 0⟩ := by
+/-- Repeat `deliverAccept` `n` times in `.brokenNoFreeze` while 1 pusher is descheduled (`pending = 1`). -/
+private theorem repeat_deliver_brokenNoFreeze (n : Nat) (hn : n ≤ 65536)
+    (h0 : CapReach .brokenNoFreeze 65536 ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩) :
+    CapReach .brokenNoFreeze 65536 ⟨n, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by
   induction n with
   | zero => exact h0
   | succ k ih =>
     have hr := ih (by omega)
-    have hstep : stepCap .faithful 65536 ⟨k, 0, 0, 0, 0, 1, 1, 0⟩ .deliverAccept =
-        some ⟨k + 1, 0, 0, 0, 0, 1, 1, 0⟩ := by
+    have hstep : stepCap .brokenNoFreeze 65536 ⟨k, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ .deliverAccept =
+        some ⟨k + 1, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by
       unfold stepCap
       have hk : k < 65536 := by omega
       simp [hk]
     exact CapReach.step _ _ .deliverAccept hr hstep
 
-/-- **Tightness witness (1 descheduled pusher reaches `mcap + 1 = 65537`)**:
-    under sequential consistency with the real split `pushCheck`/`pushCas` of `rt_acr_mlane_push`,
-    a single pusher P passes `pushCheck` at `0 + 0 + 0 + 8192 < 65536` (`pending = 1`), other
-    senders fill `queue` to `65536` via `deliverAccept`, and P's `pushCas` commits (`laneLen = 0 < 4096`),
-    reaching `totalUnread = 65537 = 65536 + 1` with `pending = 0` and `peakPending = 1`!
-    This proves both that `totalUnread <= mcap + peakPending` is tight for `k` concurrent pushers
-    and why omitting `act+224` (`+62` even with `pending = 0` during delivery) is a distinct bug. -/
-theorem wit_split_push_overshoots_by_one :
-    ∃ s, CapReach .faithful 65536 s ∧
+/-- Repeat `deliverAccept` `n` times in `.faithful` before freezing (`n <= 57344`, `pending = 1`). -/
+private theorem repeat_deliver_faithful_open (n : Nat) (hn : n ≤ 57344)
+    (h0 : CapReach .faithful 65536 ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩) :
+    CapReach .faithful 65536 ⟨n, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by
+  induction n with
+  | zero => exact h0
+  | succ k ih =>
+    have hr := ih (by omega)
+    have hstep : stepCap .faithful 65536 ⟨k, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ .deliverAccept =
+        some ⟨k + 1, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by
+      unfold stepCap
+      have hk1 : k + 0 + 0 < 65536 := by omega
+      have hnc : ¬ (65536 ≥ 65536 ∧ k + 0 + 8192 ≥ 65536) := by omega
+      simp only [decide_eq_false hnc, Bool.not_false, Bool.true_or, hk1, and_self, ↓reduceIte]
+    exact CapReach.step _ _ .deliverAccept hr hstep
+
+/-- Repeat `deliverAccept` `n` times in `.faithful` after freezing (`57344 + n <= 65536`, `pending = 1`). -/
+private theorem repeat_deliver_faithful_frozen (n : Nat) (hn : 57344 + n ≤ 65536)
+    (h0 : CapReach .faithful 65536 ⟨57344, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩) :
+    CapReach .faithful 65536 ⟨57344 + n, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ := by
+  induction n with
+  | zero => exact h0
+  | succ k ih =>
+    have hr := ih (by omega)
+    have hstep : stepCap .faithful 65536 ⟨57344 + k, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ .deliverAccept =
+        some ⟨57344 + k + 1, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ := by
+      unfold stepCap
+      have hk : 57344 + k + 0 + 0 < 65536 := by omega
+      simp only [Bool.or_true, and_self, hk, ↓reduceIte]
+    exact CapReach.step _ _ .deliverAccept hr hstep
+
+/-- **Negative control (omitting near-cap lane freeze overshoots cap by 1)**:
+    without atomically freezing the lane head when `spillLane` sees
+    `mlen + plen + laneLen + 8192 >= mcap` (`.brokenNoFreeze`),
+    a single pusher descheduled between `pushCheck` and `pushCas` commits onto an open lane after
+    locked senders fill `queue` to `65536`, reaching `totalUnread = 65536 + 1 = 65537`. -/
+theorem mut_no_freeze_overshoots_by_one :
+    ∃ s, CapReach .brokenNoFreeze 65536 s ∧
       s.peakPending = 1 ∧ s.pending = 0 ∧ totalUnread s = 65536 + 1 := by
-  have hchk : stepCap .faithful 65536 CapSys.init .pushCheck =
-      some ⟨0, 0, 0, 0, 0, 1, 1, 0⟩ := by decide
-  have hr1 : CapReach .faithful 65536 ⟨0, 0, 0, 0, 0, 1, 1, 0⟩ :=
+  have hchk : stepCap .brokenNoFreeze 65536 CapSys.init .pushCheck =
+      some ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by decide
+  have hr1 : CapReach .brokenNoFreeze 65536 ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ :=
     CapReach.step _ _ .pushCheck CapReach.init hchk
-  have hrFull := repeat_deliver_with_pending 65536 (Nat.le_refl _) hr1
-  have hcas : stepCap .faithful 65536 ⟨65536, 0, 0, 0, 0, 1, 1, 0⟩ .pushCas =
-      some ⟨65536, 0, 0, 0, 1, 0, 1, 0⟩ := by decide
+  have hrFull := repeat_deliver_brokenNoFreeze 65536 (Nat.le_refl _) hr1
+  have hcas : stepCap .brokenNoFreeze 65536 ⟨65536, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ .pushCas =
+      some ⟨65536, 0, 0, 0, 0, 0, 1, 0, false, 0, 1, 0⟩ := by decide
   have hrOver := CapReach.step _ _ .pushCas hrFull hcas
-  exact ⟨⟨65536, 0, 0, 0, 1, 0, 1, 0⟩, hrOver, rfl, rfl, by decide⟩
+  exact ⟨⟨65536, 0, 0, 0, 0, 0, 1, 0, false, 0, 1, 0⟩, hrOver, rfl, rfl, by decide⟩
+
+/-- **Faithful freeze control on the exact same interleaving**:
+    with `.faithful`, locked admission freezes the lane at `57344` (`spillLane 0` sets
+    `laneFrozen = true`), reaches exact cap `65536`, and rejects BOTH the descheduled pusher's
+    `pushCas = none` AND its locked fallback `deliverAccept = none`, keeping `totalUnread = 65536`. -/
+theorem wit_freeze_blocks_descheduled_pusher :
+    ∃ s, CapReach .faithful 65536 s ∧ s.laneFrozen = true ∧ s.pending = 1 ∧
+      totalUnread s = 65536 ∧
+      stepCap .faithful 65536 s .pushCas = none ∧
+      stepCap .faithful 65536 s .deliverAccept = none := by
+  have hchk : stepCap .faithful 65536 CapSys.init .pushCheck =
+      some ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ := by decide
+  have hr1 := CapReach.step _ _ .pushCheck CapReach.init hchk
+  have hrEdge := repeat_deliver_faithful_open 57344 (Nat.le_refl _) hr1
+  have hfrz : stepCap .faithful 65536 ⟨57344, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ (.spillLane 0) =
+      some ⟨57344, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ := by decide
+  have hrFrz := CapReach.step _ _ (.spillLane 0) hrEdge hfrz
+  have hrFull := repeat_deliver_faithful_frozen 8192 (by omega) hrFrz
+  have heq : (57344 : Nat) + 8192 = 65536 := by omega
+  rw [heq] at hrFull
+  exact ⟨⟨65536, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩, hrFull, rfl, rfl, by decide, by decide, by decide⟩
 
 /-- Repeat `deliverAccept` `n` times in `.brokenM2` when `plen = 0`, `pcurLen = 62`, `pending = 0`. -/
 private theorem repeat_deliver_brokenM2 (n : Nat) (hn : n ≤ 65536)
-    (h0 : CapReach .brokenM2 65536 ⟨0, 62, 0, 0, 0, 0, 1, 0⟩) :
-    CapReach .brokenM2 65536 ⟨n, 62, 0, 0, 0, 0, 1, 0⟩ := by
+    (h0 : CapReach .brokenM2 65536 ⟨0, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩) :
+    CapReach .brokenM2 65536 ⟨n, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ := by
   induction n with
   | zero => exact h0
   | succ k ih =>
     have hr := ih (by omega)
-    have hstep : stepCap .brokenM2 65536 ⟨k, 62, 0, 0, 0, 0, 1, 0⟩ .deliverAccept =
-        some ⟨k + 1, 62, 0, 0, 0, 0, 1, 0⟩ := by
+    have hstep : stepCap .brokenM2 65536 ⟨k, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ .deliverAccept =
+        some ⟨k + 1, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ := by
       unfold stepCap
       have hk : k < 65536 := by omega
       simp [hk]
     exact CapReach.step _ _ .deliverAccept hr hstep
 
-/-- Repeat `deliverAccept` `n` times in `.faithful` when `plen = 62`, `pcurLen = 62`, `pending = 0`. -/
-private theorem repeat_deliver_faithful (n : Nat) (hn : n ≤ 65474)
-    (h0 : CapReach .faithful 65536 ⟨0, 62, 62, 0, 0, 0, 1, 0⟩) :
-    CapReach .faithful 65536 ⟨n, 62, 62, 0, 0, 0, 1, 0⟩ := by
+/-- Repeat `deliverAccept` `n` times in `.faithful` before freezing when `plen = 62, pcurLen = 62`. -/
+private theorem repeat_deliver_faithful_m2_open (n : Nat) (hn : n ≤ 57282)
+    (h0 : CapReach .faithful 65536 ⟨0, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩) :
+    CapReach .faithful 65536 ⟨n, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ := by
   induction n with
   | zero => exact h0
   | succ k ih =>
     have hr := ih (by omega)
-    have hstep : stepCap .faithful 65536 ⟨k, 62, 62, 0, 0, 0, 1, 0⟩ .deliverAccept =
-        some ⟨k + 1, 62, 62, 0, 0, 0, 1, 0⟩ := by
+    have hstep : stepCap .faithful 65536 ⟨k, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ .deliverAccept =
+        some ⟨k + 1, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ := by
       unfold stepCap
-      have hc : (0 : Nat) = 0 ∧ (0 : Nat) = 0 ∧ k + 62 < 65536 := by omega
-      simp [hc]
+      have hk : k + 62 + 0 < 65536 := by omega
+      have hnc : ¬ (65536 ≥ 65536 ∧ k + 62 + 8192 ≥ 65536) := by omega
+      simp only [decide_eq_false hnc, Bool.not_false, Bool.true_or, hk, and_self, ↓reduceIte]
     exact CapReach.step _ _ .deliverAccept hr hstep
 
-/-- **Mutation M2 (Wave 12D R1 M2: omitting `act+224` (`pcurLen`) from the cap check)**:
+/-- Repeat `deliverAccept` `n` times in `.faithful` after freezing when `plen = 62, pcurLen = 62`. -/
+private theorem repeat_deliver_faithful_m2_frozen (n : Nat) (hn : 57282 + n ≤ 65474)
+    (h0 : CapReach .faithful 65536 ⟨57282, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩) :
+    CapReach .faithful 65536 ⟨57282 + n, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩ := by
+  induction n with
+  | zero => exact h0
+  | succ k ih =>
+    have hr := ih (by omega)
+    have hstep : stepCap .faithful 65536 ⟨57282 + k, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩ .deliverAccept =
+        some ⟨57282 + k + 1, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩ := by
+      unfold stepCap
+      have hk : 57282 + k + 62 + 0 < 65536 := by omega
+      simp only [Bool.or_true, and_self, hk, ↓reduceIte]
+    exact CapReach.step _ _ .deliverAccept hr hstep
+
+/-- **Mutation M2 (omitting `act+224` (`pcurLen`) from the cap check)**:
     pushing 64 words sequentially (`pushCheck; pushCas`, so `pending = 0` throughout delivery!),
     taking the lane batch (`pcurLen = 64`), popping 2 words (`pcurLen = 62`), and sending `65536`
     locked messages reaches `totalUnread = 65536 + 62 = 65598` under `.brokenM2` (exceeding
-    `mcap + peakPending = 65537` by 61 messages, and exceeding `mcap` by 62 even with `pending = 0`)! -/
+    `mcap = 65536` by 62 even with `pending = 0`)! -/
 theorem mut_m2_omitting_act224_admits_65536_plus_62 :
     ∃ s, CapReach .brokenM2 65536 s ∧ s.pending = 0 ∧
       totalUnread s = 65536 + 62 ∧ totalUnread s > 65536 + s.peakPending := by
   have h64 := repeat_mlanePush_reach .brokenM2 64 (Nat.le_refl _)
-  have htake : stepCap .brokenM2 65536 ⟨0, 0, 0, 0, 64, 0, 1, 0⟩ .takeLane =
-      some ⟨0, 64, 0, 0, 0, 0, 1, 0⟩ := by decide
-  have hpop1 : stepCap .brokenM2 65536 ⟨0, 64, 0, 0, 0, 0, 1, 0⟩ .pcurPop =
-      some ⟨0, 63, 0, 0, 0, 0, 1, 0⟩ := by decide
-  have hpop2 : stepCap .brokenM2 65536 ⟨0, 63, 0, 0, 0, 0, 1, 0⟩ .pcurPop =
-      some ⟨0, 62, 0, 0, 0, 0, 1, 0⟩ := by decide
-  have hr62 : CapReach .brokenM2 65536 ⟨0, 62, 0, 0, 0, 0, 1, 0⟩ :=
+  have htake : stepCap .brokenM2 65536 ⟨0, 0, 0, 0, 0, 0, 64, 0, false, 0, 1, 0⟩ .takeLane =
+      some ⟨0, 0, 64, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hpop1 : stepCap .brokenM2 65536 ⟨0, 0, 64, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ .pcurPop =
+      some ⟨0, 0, 63, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hpop2 : stepCap .brokenM2 65536 ⟨0, 0, 63, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ .pcurPop =
+      some ⟨0, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hr62 : CapReach .brokenM2 65536 ⟨0, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩ :=
     CapReach.step _ _ .pcurPop
       (CapReach.step _ _ .pcurPop
         (CapReach.step _ _ .takeLane h64 htake) hpop1) hpop2
   have hfinal := repeat_deliver_brokenM2 65536 (Nat.le_refl _) hr62
-  exact ⟨⟨65536, 62, 0, 0, 0, 0, 1, 0⟩, hfinal, rfl, by decide, by decide⟩
+  exact ⟨⟨65536, 0, 62, 0, 0, 0, 0, 0, false, 0, 1, 0⟩, hfinal, rfl, by decide, by decide⟩
 
 /-- **Faithful control on the M2 trace**: with `act+224 = 62` and `pending = 0`, `.faithful`
-    reaches exact cap `65474 + 62 = 65536` and rejects the very next (`65537`-th) message! -/
+    freezes at `57282 + 62 = 57344`, reaches exact cap `65474 + 62 = 65536`, and rejects the very
+    next (`65537`-th) message! -/
 theorem faithful_m2_control_stops_at_65536 :
     ∃ s, CapReach .faithful 65536 s ∧ s.pcurLen = 62 ∧ s.pending = 0 ∧
       totalUnread s = 65536 ∧ stepCap .faithful 65536 s .deliverAccept = none := by
   have h64 := repeat_mlanePush_reach .faithful 64 (Nat.le_refl _)
-  have htake : stepCap .faithful 65536 ⟨0, 0, 0, 0, 64, 0, 1, 0⟩ .takeLane =
-      some ⟨0, 64, 64, 0, 0, 0, 1, 0⟩ := by decide
-  have hpop1 : stepCap .faithful 65536 ⟨0, 64, 64, 0, 0, 0, 1, 0⟩ .pcurPop =
-      some ⟨0, 63, 63, 0, 0, 0, 1, 0⟩ := by decide
-  have hpop2 : stepCap .faithful 65536 ⟨0, 63, 63, 0, 0, 0, 1, 0⟩ .pcurPop =
-      some ⟨0, 62, 62, 0, 0, 0, 1, 0⟩ := by decide
-  have hr62 : CapReach .faithful 65536 ⟨0, 62, 62, 0, 0, 0, 1, 0⟩ :=
+  have htake : stepCap .faithful 65536 ⟨0, 0, 0, 0, 0, 0, 64, 0, false, 0, 1, 0⟩ .takeLane =
+      some ⟨0, 0, 64, 0, 64, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hpop1 : stepCap .faithful 65536 ⟨0, 0, 64, 0, 64, 0, 0, 0, false, 0, 1, 0⟩ .pcurPop =
+      some ⟨0, 0, 63, 0, 63, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hpop2 : stepCap .faithful 65536 ⟨0, 0, 63, 0, 63, 0, 0, 0, false, 0, 1, 0⟩ .pcurPop =
+      some ⟨0, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ := by decide
+  have hr62 : CapReach .faithful 65536 ⟨0, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ :=
     CapReach.step _ _ .pcurPop
       (CapReach.step _ _ .pcurPop
         (CapReach.step _ _ .takeLane h64 htake) hpop1) hpop2
-  have hfinal := repeat_deliver_faithful 65474 (Nat.le_refl _) hr62
-  exact ⟨⟨65474, 62, 62, 0, 0, 0, 1, 0⟩, hfinal, rfl, rfl, by decide, by decide⟩
+  have hrEdge := repeat_deliver_faithful_m2_open 57282 (Nat.le_refl _) hr62
+  have hfrz : stepCap .faithful 65536 ⟨57282, 0, 62, 0, 62, 0, 0, 0, false, 0, 1, 0⟩ (.spillLane 0) =
+      some ⟨57282, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩ := by decide
+  have hrFrz := CapReach.step _ _ (.spillLane 0) hrEdge hfrz
+  have hfinal := repeat_deliver_faithful_m2_frozen 8192 (by omega) hrFrz
+  have heq : (57282 : Nat) + 8192 = 65474 := by omega
+  rw [heq] at hfinal
+  exact ⟨⟨65474, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩, hfinal, rfl, rfl, by decide, by decide⟩
 
 /-- `spillOvf` and `spillLane` conserve `totalUnread` identically (moving messages between tiers). -/
 theorem cap_spill_conserves_total {mode : CapMode} {mcap : Nat} {s s' : CapSys} {k : Nat}
     (hstep : stepCap mode mcap s (.spillOvf k) = some s' ∨
              stepCap mode mcap s (.spillLane k) = some s') :
     totalUnread s' = totalUnread s := by
-  rcases hstep with h | h <;> dsimp only [stepCap] at h <;> split at h
-  · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
-  · simp at h
-  · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
-  · simp at h
+  rcases hstep with h | h
+  · dsimp only [stepCap] at h; split at h
+    · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
+    · simp at h
+  · cases mode <;> dsimp only [stepCap] at h <;> split at h
+    · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
+    · simp at h
+    · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
+    · simp at h
+    · rename_i hcond; cases h; unfold totalUnread; dsimp only; omega
+    · simp at h
 
 /-- `takeOvf` and `takeLane` conserve `totalUnread` identically. -/
 theorem cap_take_conserves_total {mode : CapMode} {mcap : Nat} {s s' : CapSys}
@@ -4141,6 +4346,84 @@ theorem cap_deliverReject_preserves_total {mode : CapMode} {mcap : Nat} {s s' : 
   split at hstep
   · cases hstep; exact ⟨rfl, rfl⟩
   · simp at hstep
+
+/-- **GH #7 cap-exempt runtime lifecycle signal delivery (model-level below `sigCountMax`, excluding host OOM)**:
+    once `ovf` and `lane` are drained under `mlk` and `s.sigLen < sigCountMax`, `deliverSignal` (`is_sig != 0`)
+    succeeds regardless of whether `mlen + plen >= mcap`, incrementing `sigLen` while leaving ordinary data
+    `totalUnread` unchanged. -/
+theorem cap_signal_never_dropped_at_full (mode : CapMode) (mcap : Nat) (s : CapSys)
+    (hovf : s.ovfLen = 0) (hlane : s.laneLen = 0) (hsig : s.sigLen < sigCountMax) :
+    ∃ s', stepCap mode mcap s .deliverSignal = some s' ∧
+      s'.sigLen = s.sigLen + 1 ∧ totalUnread s' = totalUnread s := by
+  refine ⟨{ s with sigLen := s.sigLen + 1 }, ?_, rfl, rfl⟩
+  unfold stepCap
+  simp [hovf, hlane, hsig]
+
+/-- `signalPop` decrements `sigLen` by 1 while preserving ordinary data `totalUnread`. -/
+theorem cap_signalPop_preserves_total {mode : CapMode} {mcap : Nat} {s s' : CapSys}
+    (hstep : stepCap mode mcap s .signalPop = some s') :
+    s'.sigLen + 1 = s.sigLen ∧ totalUnread s' = totalUnread s := by
+  dsimp only [stepCap] at hstep
+  split at hstep
+  · rename_i hcond; cases hstep; exact ⟨by dsimp only; omega, rfl⟩
+  · simp at hstep
+
+/-- **Reachable `sigLen < 2^31` bound (enforced at runtime by
+    `(u>= (shr (@l act 168) 32) 2147483647)` in `rt_acr_deliver_msg`)**:
+    every reachable `.faithful` state satisfies `s.sigLen <= sigCountMax < 2^31`, so the packed
+    `act+168` upper 32-bit counter can never wrap or set bit 63. -/
+theorem cap_sigLen_lt_2pow31 {mcap : Nat} {s : CapSys} (hr : CapReach .faithful mcap s) :
+    s.sigLen < 2 ^ 31 := by
+  have hle := (cap_reachable_inv hr).sig_le
+  unfold sigCountMax at hle
+  omega
+
+/-- **GH #7 single-page mixed immediate batch accounting**: detaching a shared immediate page
+    with `kData` data words and `kSig` tag-2 signals publishes ONLY `kData` into `act+224`,
+    decrements `totalUnread` by `1` iff the popped item was data (`0` if tag-2), and popping a
+    tag-2 signal from `act+232` (`pcurPopSignal`) leaves `act+224` and `totalUnread` unchanged. -/
+theorem cap_mixed_page_detach_and_sig_pop_exact {mode : CapMode} {mcap : Nat} {s s' : CapSys} :
+    (∀ popIsSig kData kSig,
+      stepCap mode mcap s (.queuePopMixed popIsSig kData kSig) = some s' →
+      s'.plen = kData ∧ s'.pcurLen = kData ∧ s'.pcurSigLen = kSig ∧
+      totalUnread s' + (if popIsSig then 0 else 1) = totalUnread s) ∧
+    (stepCap mode mcap s .pcurPopSignal = some s' →
+      s'.pcurSigLen + 1 = s.pcurSigLen ∧ s'.plen = s.plen ∧ totalUnread s' = totalUnread s) := by
+  constructor
+  · intro popIsSig kData kSig hstep
+    dsimp only [stepCap] at hstep
+    split at hstep
+    · rename_i h0
+      cases popIsSig
+      · dsimp only at hstep
+        split at hstep
+        · rename_i h1; cases hstep
+          refine ⟨rfl, rfl, rfl, ?_⟩
+          unfold totalUnread; simp only [Bool.false_eq_true, ↓reduceIte]; omega
+        · simp at hstep
+      · dsimp only at hstep
+        split at hstep
+        · rename_i h1; cases hstep
+          refine ⟨rfl, rfl, rfl, ?_⟩
+          unfold totalUnread; simp only [↓reduceIte]; omega
+        · simp at hstep
+    · simp at hstep
+  · intro hstep
+    dsimp only [stepCap] at hstep
+    split at hstep
+    · rename_i h1; cases hstep
+      exact ⟨by dsimp only; omega, rfl, rfl⟩
+    · simp at hstep
+
+/-- Packed `act+168` layout `(sigLen << 32) | dataLen`: for `dataLen < 2^32` (covering the
+    runtime's `ALIEN_ACR_MAX_MBOX <= 100,000,000`) and `sigLen < 2^31`, both fields round-trip
+    exactly without carry, and the packed word is zero iff both counts are zero. -/
+theorem cap_packed_act168_roundtrip (dataLen sigLen : Nat)
+    (hd : dataLen < 2 ^ 32) (_hs : sigLen < 2 ^ 31) :
+    let w := sigLen * 2 ^ 32 + dataLen
+    w % 2 ^ 32 = dataLen ∧ w / 2 ^ 32 = sigLen ∧ (w = 0 ↔ dataLen = 0 ∧ sigLen = 0) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩ <;> omega
 
 end MlaneSafety
 
@@ -4324,11 +4607,51 @@ theorem wit_scan_mru_and_freeSlot :
     boundary (`57344`). -/
 theorem wit_mlane_cap_threshold_65536 :
     stepCap .faithful 65535 CapSys.init .pushCheck = none ∧
-    stepCap .faithful 65536 CapSys.init .pushCheck = some ⟨0, 0, 0, 0, 0, 1, 1, 0⟩ ∧
-    stepCap .faithful 65536 ⟨0, 0, 0, 0, 0, 1, 1, 0⟩ .pushCas = some ⟨0, 0, 0, 0, 1, 0, 1, 0⟩ ∧
-    stepCap .faithful 65536 ⟨57343, 0, 0, 0, 0, 0, 0, 0⟩ .pushCheck =
-      some ⟨57343, 0, 0, 0, 0, 1, 1, 0⟩ ∧
-    stepCap .faithful 65536 ⟨57344, 0, 0, 0, 0, 0, 0, 0⟩ .pushCheck = none := by
+    stepCap .faithful 65536 CapSys.init .pushCheck = some ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ ∧
+    stepCap .faithful 65536 ⟨0, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ .pushCas =
+      some ⟨0, 0, 0, 0, 0, 0, 1, 0, false, 0, 1, 0⟩ ∧
+    stepCap .faithful 65536 ⟨57343, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩ .pushCheck =
+      some ⟨57343, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ ∧
+    stepCap .faithful 65536 ⟨57344, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩ .pushCheck = none := by
+  decide
+
+/-- Witness 13 (GH #7): at saturated `ALIEN_ACR_MAX_MBOX = 65536`, ordinary `deliverAccept`
+    is rejected (`none`) while `deliverReject` records `-1` and cap-exempt `deliverSignal`
+    delivers `EXIT`/`DOWN` (`sigLen = 1`) without perturbing ordinary data `totalUnread = 65536`. -/
+theorem wit_signal_delivered_at_cap_65536 :
+    let sFull : CapSys := ⟨65536, 0, 0, 0, 0, 0, 0, 0, true, 0, 0, 0⟩
+    stepCap .faithful 65536 sFull .deliverAccept = none ∧
+    stepCap .faithful 65536 sFull .deliverReject = some ⟨65536, 0, 0, 0, 0, 0, 0, 0, true, 0, 0, 1⟩ ∧
+    stepCap .faithful 65536 sFull .deliverSignal = some ⟨65536, 1, 0, 0, 0, 0, 0, 0, true, 0, 0, 0⟩ ∧
+    totalUnread ⟨65536, 1, 0, 0, 0, 0, 0, 0, true, 0, 0, 0⟩ = 65536 := by
+  decide
+
+/-- Witness 14 (GH #7 single-page mixed batch & signal ceiling): detaching a shared mixed
+    immediate page (`2` data + `2` tag-2 signals) publishes data-only `plen = 1` (`act+224`),
+    `pcurPopSignal` leaves `plen = 1` unchanged, and `deliverSignal` fails closed at
+    `sigLen = 2147483647` (`2^31 - 1`). -/
+theorem wit_mixed_page_detach_and_sig_ceiling :
+    let sMixed : CapSys := ⟨2, 2, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩
+    let sDet   : CapSys := ⟨0, 0, 1, 2, 1, 0, 0, 0, false, 0, 0, 0⟩
+    let sCeil  : CapSys := ⟨4, sigCountMax, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩
+    stepCap .faithful 4 sMixed (.queuePopMixed false 1 2) = some sDet ∧
+    stepCap .faithful 4 sDet .pcurPopSignal = some ⟨0, 0, 1, 1, 1, 0, 0, 0, false, 0, 0, 0⟩ ∧
+    stepCap .faithful 4 sCeil .deliverSignal = none ∧
+    stepCap .faithful 4 sCeil .deliverSignalReject = some sCeil := by
+  decide
+
+/-- Witness 15 (threshold-crossing lane spill & armed-lane `-2` reject): spilling `1` lane word
+    from `mlen = 57343` (`mcap - 8193`) crosses `mcap - 8192`, atomically freezes the lane in one
+    step, and immediately enables `deliverAccept`; meanwhile `deliverSignalReject` on an armed
+    lane (`laneLen = 1`, `laneFrozen = false`, at `mlen = 57344`) leaves the lane and counts
+    byte-identical without spilling or freezing. -/
+theorem wit_spill_crosses_freeze_and_armed_reject :
+    let sCross : CapSys := ⟨57343, 0, 0, 0, 0, 0, 1, 0, false, 1, 1, 0⟩
+    let sFrz   : CapSys := ⟨57344, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩
+    let sArmed : CapSys := ⟨57344, sigCountMax, 0, 0, 0, 0, 1, 0, false, 0, 0, 0⟩
+    stepCap .faithful 65536 sCross (.spillLane 1) = some sFrz ∧
+    stepCap .faithful 65536 sFrz .deliverAccept = some ⟨57345, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ ∧
+    stepCap .faithful 65536 sArmed .deliverSignalReject = some sArmed := by
   decide
 
 /-- Witness 12: Dekker repeated-OOM drain on a non-empty overflow chain (`spillFromOvf 0` then

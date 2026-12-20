@@ -113,7 +113,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
   - Staged `io_uring` writes reuse cached 64 KiB slabs (`ALIEN_ACR_URING_SEND_POOL_CAP`) only after every SEND CQE completes. Under `--acr`, `sys-time-ns`, `recv-match` `:after` deadlines, and reactor/dirty-I/O timers read Linux vDSO `clock_gettime` (`ALIEN_ACR_NO_VDSO=1` forces syscalls).
 - **Actor descriptors & lock-free liveness:**
   - 224-byte descriptors recycle only when all scheduler, lookup, and link references drop. Local PIDs never repeat and live in a 262,144-bucket table (2 MiB demand-zero) behind 256 stripe locks.
-  - `rt_acr_pid_alive` (`rt_acr_tbl_alive_lf`) checks liveness lock-free via acquire loads and a per-stripe even/odd unlink sequence counter, falling back to the locked path only on concurrent stripe unlinks. `ALIEN_ACR_MAX_LIVE` and `ALIEN_ACR_MAX_MBOX` bound live actors and mailboxes.
+  - `rt_acr_pid_alive` (`rt_acr_tbl_alive_lf`) checks liveness lock-free via acquire loads and a per-stripe even/odd unlink sequence counter, falling back to the locked path only on concurrent stripe unlinks. `ALIEN_ACR_MAX_LIVE` bounds live actors, while `ALIEN_ACR_MAX_MBOX` bounds ordinary queued messages (including user-initiated trapped `exit-actor` notices, which raise mailbox capacity exceeded at cap; runtime-generated linked `EXIT` and local/remote monitor `DOWN` notices are cap-exempt).
 - **Distinct `ST_WAITING_IO` (state 5):**
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
@@ -197,7 +197,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L972). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1008). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
@@ -218,7 +218,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **`ALIEN_ACR_MAX_MBOX`:**
   - **Range:** `1..100000000`
   - **Default:** `1000000`
-  - **Purpose:** Maximum queued messages per actor mailbox
+  - **Purpose:** Maximum queued ordinary application messages per actor mailbox (strictly enforced across both locked delivery and concurrent lock-free fan-in lanes via near-cap lane freezing; includes user-initiated `(exit-actor target reason)` notices delivered to `trap-exit` actors, which raise mailbox capacity exceeded at cap, while `'kill` bypasses the mailbox and terminates immediately). Runtime-generated lifecycle notices (linked process `(exit pid normal|error|noproc)`, local monitor `(down pid normal|error|noproc)`, and remote monitor `(:down ref pid normal|error|noproc|:noconnection)`) are exempt from `ALIEN_ACR_MAX_MBOX` so supervisors and monitors receive crash/exit notifications even at a saturated mailbox. Cap-exempt notices remain subject to host memory limits and are dropped on allocation failure (`-2` OOM) or if an actor's queued signal counter reaches its `2^31 - 1` ceiling; adversarial churn of many linked/monitored deaths into a non-draining actor grows memory proportionally to the queued notices.
 - **`ALIEN_ACR_FSGSBASE`:**
   - **Range:** `0..1`
   - **Default:** `1` (auto)
@@ -365,7 +365,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln)):** Dedicated QEMU user-mode matrix covering core, library, reactor, UDP-multishot/`SEND_ZC`, TCP hazard-pin, and grouped hook-rejection checks.
 - **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers `lib/acr_reload.aln` closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
 - **Lean 4 formal verification (`make verify-acr`, wired into `make verify`):**
-  - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,722 public (1,888 total) machine-checked theorems**:
+  - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,735 public (1,910 total) machine-checked theorems**:
     - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`.
     - Protocols & networking: `AcrProtocols.lean`, `CrdtSec.lean`, `QuicH2Safety.lean`, `RaftSafety.lean`, `RaftWalMembershipSafety.lean`, `SessionSafety.lean`, `UringPbufSafety.lean`, `UringSendZcSafety.lean`.
     - Pruning, pools & HTTP/3: `TemplateDeltaLaneSafety.lean`, `TreeShakePoolSafety.lean`, `AdaptiveNurseryEpollH3Safety.lean`.
