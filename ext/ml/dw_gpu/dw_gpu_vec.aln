@@ -1,0 +1,20 @@
+;;; dw_gpu_vec.aln -- Typed AQL Vector Search Descriptors for AlienDW-GPU (Pure)
+
+(module dw_gpu_vec
+  (export AqlVecSearch make-aqlvecsearch aqlvecsearch-metric aqlvecsearch-k aqlvecsearch-r
+          aql-validate-ivf-shape)
+
+  (struct AqlVecSearch
+    (metric i64) (k i64) (r i64) (nprobe i64) (rerank bool) (prenormalized bool))
+
+  (def aql-validate-ivf-shape ((dim i64) (m-sub i64) (nlist i64) (nprobe i64) (k i64) (r i64)) -> bool
+    (and (fx> dim 0)
+         (fx> m-sub 0)
+         (fx= (fx- dim (fx* (fx/ dim m-sub) m-sub)) 0)
+         (fx> nlist 0)
+         (fx>= nprobe 1)
+         (fx<= nprobe 256)
+         (fx<= nprobe nlist)
+         (fx>= k 1)
+         (fx<= k r)
+         (fx<= r 256))))
