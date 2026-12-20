@@ -28,13 +28,37 @@
           lid-vnet-reset lid-sched-tick lid-sched-fault lid-lapic-eoi lid-lapic-timer
           lid-ipi-send lid-tlb-map lid-tlb-unmap lid-tlb-shoot lid-tlb-wait lid-tlb-ack)
 
-  (extern-c c-map-aos "lsec_map_aos"
-    ((elf c-str) (base-off u64) (offs c-ptr) (n i32)) -> i32)
-  (extern-c c-call "lsec_call"
-    ((impl i32) (lid i32) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
-  (extern-c c-trap "lsec_trap_probe"
-    ((impl i32) (lid i32) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i32)
-  (extern-c c-memcmp "lsec_memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-aos-table "lsec_aos_table" () -> c-ptr)
+  (extern-c c-open-ro "lsec_open_ro" ((path c-str)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-call-raw "lsec_call_raw"
+    ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-trap-fork "lsec_trap_fork" ((impl i32)) -> i32)
+  (extern-c c-exit "_exit" ((code i32)) -> void)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-pte-encode "pte_encode" ((a0 i64) (a1 i64) (a2 i64)) -> i64)
+  (extern-c c-obj-init "obj_init" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
+  (extern-c c-obj-revoke-all "obj_revoke_all" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
+  (extern-c c-cap-mint "cap_mint" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-cap-check "cap_check" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-cap-revoke-slot "cap_revoke_slot" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
+  (extern-c c-net-poll "net_poll" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64)) -> i64)
+  (extern-c c-csum-add "csum_add" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
+  (extern-c c-csum-fold "csum_fold" ((a0 i64)) -> i64)
+  (extern-c c-vnet-init "vnet_init" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64)) -> i64)
+  (extern-c c-vnet-reset "vnet_reset" ((a0 c-ptr) (a1 i64)) -> i64)
+  (extern-c c-sched-tick "sched_tick" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64)) -> i64)
+  (extern-c c-sched-fault "sched_fault" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-lapic-eoi "lapic_eoi" ((a0 c-ptr) (a1 i64)) -> i64)
+  (extern-c c-lapic-timer "lapic_timer" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64)) -> i64)
+  (extern-c c-ipi-send "ipi_send" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64)) -> i64)
+  (extern-c c-tlb-map "tlb_map" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64)) -> i64)
+  (extern-c c-tlb-unmap "tlb_unmap" ((a0 c-ptr) (a1 i64) (a2 i64)) -> i64)
+  (extern-c c-tlb-shoot "tlb_shoot" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+  (extern-c c-tlb-wait "tlb_wait" ((a0 c-ptr) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
+  (extern-c c-tlb-ack "tlb_ack" ((a0 c-ptr) (a1 i64) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64)) -> i64)
 
   ;; Signed/unsigned 64-bit boundary constants.
   (def i64-min () -> int -9223372036854775808)
@@ -213,13 +237,52 @@
   ;; RPC stop opcode.
   (def rpc-stop () -> i64 32767)
 
+  ;; Dispatch one direct C-twin (net_c.o) leaf call with exact C-ABI arity.
+  (def- call-c-leaf ((lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
+    (let ((x0 (u64->i64 a0)) (x1 (u64->i64 a1)) (x2 (u64->i64 a2))
+          (x3 (u64->i64 a3)) (x4 (u64->i64 a4)) (x5 (u64->i64 a5)))
+      (cond
+        ((fx= lid 0) (c-pte-encode x0 x1 x2))
+        ((fx= lid 1) (c-obj-init a0 x1 x2 x3 x4))
+        ((fx= lid 2) (c-obj-revoke-all a0 x1 x2))
+        ((fx= lid 3) (c-cap-mint a0 x1 a2 x3 x4 x5))
+        ((fx= lid 4) (c-cap-check a0 x1 a2 x3 x4 x5))
+        ((fx= lid 5) (c-cap-revoke-slot a0 x1 x2))
+        ((fx= lid 6) (c-net-poll a0 x1 a2 x3 x4))
+        ((fx= lid 7) (c-csum-add a0 x1 x2 x3 x4))
+        ((fx= lid 8) (c-csum-fold x0))
+        ((fx= lid 9) (c-vnet-init a0 x1 a2 x3))
+        ((fx= lid 10) (c-vnet-reset a0 x1))
+        ((fx= lid 11) (c-sched-tick a0 x1 a2 x3 x4))
+        ((fx= lid 12) (c-sched-fault a0 x1 a2 x3 x4 x5))
+        ((fx= lid 13) (c-lapic-eoi a0 x1))
+        ((fx= lid 14) (c-lapic-timer a0 x1 x2 x3))
+        ((fx= lid 15) (c-ipi-send a0 x1 x2 x3))
+        ((fx= lid 16) (c-tlb-map a0 x1 x2 x3))
+        ((fx= lid 17) (c-tlb-unmap a0 x1 x2))
+        ((fx= lid 18) (c-tlb-shoot a0 x1 a2 x3 x4 x5))
+        ((fx= lid 19) (c-tlb-wait a0 x1 x2 x3 x4))
+        ((fx= lid 20) (c-tlb-ack a0 x1 a2 x3 x4 x5))
+        (t -9999))))
+
   ;; Dispatch one leaf call across impl 0 (Alien-S) or 1 (C twin).
   (def call-leaf ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
-    (c-call impl lid (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5)))
+    (cond
+      ((and (fx= impl 0) (fx>= lid 0) (fx< lid 21))
+       (let ((fn (ffi-read-u64 (c-aos-table) (fx* lid 8))))
+         (c-call-raw fn (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5))))
+      ((fx= impl 1) (call-c-leaf lid a0 a1 a2 a3 a4 a5))
+      (t -9999)))
 
   ;; Fork and verify that one leaf call traps on ud2 (SIGILL) inside impl's own code range.
   (def trap-probe ((impl i64) (lid i64) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> i64 !ffi
-    (c-trap impl lid (u64->i64 a0) (u64->i64 a1) (u64->i64 a2) (u64->i64 a3) (u64->i64 a4) (u64->i64 a5)))
+    (let ((rc (c-trap-fork impl)))
+      (if (fx= rc 0)
+        (progn
+          (call-leaf impl lid a0 a1 a2 a3 a4 a5)
+          (c-exit 0)
+          0)
+        rc)))
 
   ;; Return true when n bytes at a and b differ.
   (def mem-diff? ((a int) (b int) (n i64)) -> bool !ffi
@@ -402,7 +465,44 @@
               (progn (ffi-write-u64 offs (fx* i 8) off)
                      (parse-sym-offs wrap (cdr names) (fx+ i 1) offs))))))))
 
-  ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable through the C boundary shim.
+  ;; Verify all 21 offsets lie inside [0, code-sz) before mapping.
+  (def- offs-in-range-p ((offs int) (code-sz int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i 21) t)
+      ((>= (ffi-read-u64 offs (fx* i 8)) code-sz) nil)
+      (t (offs-in-range-p offs code-sz (fx+ i 1)))))
+
+  ;; Populate g_aos_table[0..20] = code-base + offs[i] and [21..22] = [code-base, code-end).
+  (def- fill-aos-table ((tbl int) (offs int) (code-base int) (code-end int) (i i64)) -> bool !ffi
+    (if (fx>= i 21)
+      (progn
+        (ffi-write-u64 tbl 168 code-base)
+        (ffi-write-u64 tbl 176 code-end)
+        t)
+      (progn
+        (ffi-write-u64 tbl (fx* i 8) (+ code-base (ffi-read-u64 offs (fx* i 8))))
+        (fill-aos-table tbl offs code-base code-end (fx+ i 1)))))
+
+  ;; Open, fstat, bounds-check, and PROT_READ|PROT_EXEC mmap smp-net-leaves.elf into g_aos_table.
+  (def- map-aos-elf ((elf str) (base-off int) (offs int)) -> bool !ffi
+    (let ((fd (c-open-ro elf)))
+      (if (fx< fd 0) nil
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close fd) nil)
+            (let* ((rc (c-fstat fd st))
+                   (fsz (ffi-read-i64 st 48))
+                   (_ (ffi-free-buf st 144)))
+              (if (or (not (fx= rc 0)) (<= fsz 0) (<= fsz base-off)
+                      (not (offs-in-range-p offs (- fsz base-off) 0)))
+                (progn (c-close fd) nil)
+                (let ((m (c-mmap 0 fsz 5 2 fd 0)))
+                  (c-close fd)
+                  (if (or (= m 0) (= m -1) (= m (u64-max)))
+                    nil
+                    (fill-aos-table (c-aos-table) offs (+ m base-off) (+ m fsz) 0))))))))))
+
+  ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable directly in Pure Alien.
   (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi !try)
     (let ((rr (xa-try (lambda () (read-file wrap-path)))))
       (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
@@ -414,7 +514,7 @@
           (if (< base-off 0) nil
             (let* ((offs (ffi-alloc-buf 168))
                    (ok (and (parse-sym-offs wrap (leaf-names) 0 offs)
-                            (fx= (c-map-aos elf base-off offs 21) 0))))
+                            (map-aos-elf elf base-off offs))))
               (ffi-free-buf offs 168)
               ok))))))
 

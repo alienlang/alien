@@ -59,6 +59,7 @@
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
                                  (read-file (src "net_emit.aln")) "\n"
+                                 (read-file (src "smp_kernel_ctrl.aln")) "\n"
                                  (read-file (src "smp_kernel_leaves.aln")) "\n"
                                  (read-file (src "kvm_vmm_leaves.aln")) "\n")))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
@@ -324,7 +325,7 @@
 (def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
   (let ((lds (src "kernel.ld"))
         (base (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"))
-        (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 40 "sk x86-64")))
+        (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 59 "sk x86-64")))
     (if (fx> (len sk-err) 0)
       (progn (print-err (cat "FAIL: sk MIR gate: " sk-err)) nil)
       (and (run-ok (append (list cc "-O2") (kflags) (list "-c" (src "smp_kernel.c") "-o" (cat work "/smp_kernel.o")))

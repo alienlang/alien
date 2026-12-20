@@ -13,6 +13,7 @@
   (extern-c c-ioctl-u64 "ksn_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i64)
   (extern-c c-ioctl-ptr "ksn_ioctl_ptr" ((fd i32) (req u64) (arg c-ptr)) -> i64)
   (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-sigmask "pthread_sigmask" ((how i32) (set c-ptr) (oldset c-ptr)) -> i32)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
   (extern-c c-patch-cpuid "vmm_aln_patch_cpuid"
@@ -125,9 +126,42 @@
           (ffi-free-buf rg 144)
           err))))
 
-  ;; Create vCPUs 0..ncpu-1, mmap kvm_run pages, configure CPUID, and store fds/ptrs in info[40..104).
+  ;; Install KVM_SET_SIGNAL_MASK on vfd (clearing SIGUSR1 from current mask); records fallback bit in info[144].
+  (def- setup-vcpu-sigmask ((vfd i64) (i i64) (info int)) -> bool (!io !ffi)
+    (let ((cur (ffi-alloc-buf 128))
+          (sm (ffi-alloc-buf 16)))
+      (if (or (= cur 0) (= sm 0))
+        (progn
+          (if (not (= cur 0)) (ffi-free-buf cur 128) nil)
+          (if (not (= sm 0)) (ffi-free-buf sm 16) nil)
+          nil)
+        (let ((merr (as-fx (c-sigmask 2 0 cur))))
+          (if (not (fx= merr 0))
+            (progn
+              (ffi-free-buf cur 128)
+              (ffi-free-buf sm 16)
+              (print-err (cat "kvm_smp_net: cannot query signal mask: " (err-str merr)))
+              nil)
+            (let* ((mask0 (u64-and (ffi-read-u64 cur 0) (u64-not 512)))
+                   (_ (ffi-memset sm 0 16))
+                   (_ (ffi-write-i32 sm 0 8))
+                   (_ (ffi-write-u64 sm 4 mask0))
+                   (rc (as-fx (c-ioctl-ptr vfd 1074048651 sm)))
+                   (err (if (not (fx= rc 0)) (get-errno) 0)))
+              (ffi-free-buf cur 128)
+              (ffi-free-buf sm 16)
+              (if (not (fx= rc 0))
+                (progn
+                  (print-err (cat "kvm_smp_net: vcpu " (str i) " KVM_SET_SIGNAL_MASK failed ("
+                                  (err-str err) "); falling back to SIG_UNBLOCK"))
+                  (ffi-write-i32 info 144 (fxor (ffi-read-i32 info 144) (fxshl 1 i))))
+                nil)
+              t))))))
+
+  ;; Create vCPUs 0..ncpu-1, mmap kvm_run pages, configure CPUID & signal mask, and store fds/ptrs in info.
   (def- create-vcpus ((kvm i64) (vmfd i64) (i i64) (ncpu i64) (msz i64) (mf i64) (info int)) -> bool (!io !ffi)
-    (if (fx>= i ncpu) t
+    (if (fx>= i ncpu)
+      t
       (let ((vfd (as-fx (c-ioctl-u64 vmfd 44609 i))))
         (if (fx< vfd 0)
           (progn (print-err (cat "kvm_smp_net: KVM_CREATE_VCPU: " (err-str (get-errno)))) nil)
@@ -135,12 +169,15 @@
             (if (mmap-failed-p run)
               (progn (print-err (cat "kvm_smp_net: mmap kvm_run: " (err-str (get-errno)))) nil)
               (let ((cerr (set-cpuid-loop kvm vfd i mf 256 0)))
-                (if (not (fx= cerr 0))
-                  (progn (print-err (cat "kvm_smp_net: vcpu setup: " (err-str cerr))) nil)
-                  (progn
-                    (ffi-write-u64 info (fx+ 40 (fx* i 8)) vfd)
-                    (ffi-write-u64 info (fx+ 72 (fx* i 8)) run)
-                    (create-vcpus kvm vmfd (fx+ i 1) ncpu msz mf info))))))))))
+                (cond
+                  ((not (fx= cerr 0))
+                   (progn (print-err (cat "kvm_smp_net: vcpu setup: " (err-str cerr))) nil))
+                  ((not (setup-vcpu-sigmask vfd i info)) nil)
+                  (t
+                   (progn
+                     (ffi-write-u64 info (fx+ 40 (fx* i 8)) vfd)
+                     (ffi-write-u64 info (fx+ 72 (fx* i 8)) run)
+                     (create-vcpus kvm vmfd (fx+ i 1) ncpu msz mf info)))))))))))
 
   ;; Open /dev/kvm, verify character device and KVM API 12 + IRQCHIP; returns #(kvm_fd rc).
   (def- open-kvm ((dev str)) -> (vec i64) (!io !ffi)

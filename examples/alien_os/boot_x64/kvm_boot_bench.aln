@@ -4,14 +4,9 @@
   (export run-bench-suite run-user-bench)
 
   (import kvm_boot_bench_fmt :as fmt)
+  (import kvm_boot_sys :as ksys)
   (import kvm_boot_vmm :as vmm)
   (import kvm_boot_warm :as warm)
-
-  (extern-c c-same-inode "kb_same_inode" ((a c-str) (b c-str)) -> i32)
-  (extern-c c-is-exec-reg "kb_is_exec_reg_file" ((p c-str)) -> i32)
-  (extern-c c-sched-affinity "kb_sched_affinity" ((is-set i32) (buf c-ptr) (sz u64)) -> i32)
-  (extern-c c-spawn-mode "kb_bench_spawn_mode" ((unshare c-str) (base c-str) (out-ns c-ptr)) -> i32)
-  (extern-c c-fork-mode "kb_bench_fork_mode" ((base c-str) (use-ns i32) (out-ns c-ptr)) -> i32)
 
   ;; True when CPU index c (0..1023) is set in a 128-byte Linux cpu_set_t buffer.
   (def- cpuset-isset ((buf int) (c i64)) -> bool !ffi
@@ -58,7 +53,7 @@
                (req (ffi-ptr-add buf 128))
                (_ (ffi-write-i32 out-fb 0 0))
                (rc
-                 (if (not (fx= (c-sched-affinity 0 avail 128) 0))
+                 (if (not (fx= (ksys/sched-getaffinity avail) 0))
                    (progn (print-err "kvm_boot: sched_getaffinity failed") -1)
                    (let ((all-pref (fill-pref-cpus avail req out-cpus 0 ncpus t)))
                      (cond
@@ -69,8 +64,8 @@
                         -2)
                        (t
                         (if (not all-pref) (ffi-write-i32 out-fb 0 1) nil)
-                        (if (and (fx= (c-sched-affinity 1 req 128) 0)
-                                 (fx= (c-sched-affinity 0 avail 128) 0)
+                        (if (and (fx= (ksys/sched-setaffinity req) 0)
+                                 (fx= (ksys/sched-getaffinity avail) 0)
                                  (cpuset-eq avail req 0))
                           0 -3)))))))
           (ffi-free-buf buf 256)
@@ -96,8 +91,8 @@
          (print-err (cat "kvm_boot: write json output '" path "' failed"))
          (xa-try (lambda () (sys-unlink tmp)))
          nil)
-        ((or (and (fx> (len g1) 0) (not (fx= (c-same-inode g1 path) 0)))
-             (and (fx> (len g2) 0) (not (fx= (c-same-inode g2 path) 0))))
+        ((or (and (fx> (len g1) 0) (ksys/same-inode-p g1 path))
+             (and (fx> (len g2) 0) (ksys/same-inode-p g2 path)))
          (print-err "kvm_boot: benchmark input and JSON destination must be distinct")
          (xa-try (lambda () (sys-unlink tmp)))
          nil)
@@ -113,9 +108,9 @@
   ;; Locate an executable unshare binary across standard system directories, or "".
   (def- find-unshare-bin () -> str !ffi
     (cond
-      ((not (fx= (c-is-exec-reg "/usr/bin/unshare") 0)) "/usr/bin/unshare")
-      ((not (fx= (c-is-exec-reg "/bin/unshare") 0)) "/bin/unshare")
-      ((not (fx= (c-is-exec-reg "/usr/local/bin/unshare") 0)) "/usr/local/bin/unshare")
+      ((ksys/is-exec-reg-p "/usr/bin/unshare") "/usr/bin/unshare")
+      ((ksys/is-exec-reg-p "/bin/unshare") "/bin/unshare")
+      ((ksys/is-exec-reg-p "/usr/local/bin/unshare") "/usr/local/bin/unshare")
       (t "")))
 
   ;; Scalar metadata and warmup skip flags for one boot+warm benchmark run.
@@ -150,7 +145,7 @@
   ;; Run optional unshare and clone namespace warmups, downgrading denied arms to skipped.
   (def- run-ns-warmup ((base str) (un-bin str) (sm SuiteMeta) (dbytes int) (scratch int)) -> (pair i64 SuiteMeta) (!io !ffi)
     (let* ((uok0 (SuiteMeta-un-ok sm))
-           (urc (if uok0 (c-spawn-mode un-bin base scratch) 0)))
+           (urc (if uok0 (ksys/bench-spawn-mode un-bin base scratch) 0)))
       (if (and uok0 (not (fx= urc 0)) (not (fx= urc 1)))
         (progn (print-err "kvm_boot: linux unshare CLI warmup failed") (cons 1 sm))
         (let* ((uok1 (and uok0 (fx= urc 0)))
@@ -159,7 +154,7 @@
                    (uok1 "")
                    (uok0 "unshare user/mount/pid unavailable")
                    (t (SuiteMeta-un-skip sm))))
-               (crc (c-fork-mode base 1 scratch)))
+               (crc (ksys/bench-fork-mode base 1 scratch)))
           (if (and (not (fx= crc 0)) (not (fx= crc 1)))
             (progn (print-err "kvm_boot: linux clone namespace warmup failed") (cons 1 sm))
             (let ((cok1 (fx= crc 0))
@@ -178,9 +173,9 @@
             ((not has-base)
              (cons 0 (make-SuiteMeta (SuiteMeta-un-ok sm) (SuiteMeta-un-skip sm)
                        (SuiteMeta-cl-ok sm) (SuiteMeta-cl-skip sm) dbytes 0 0 0)))
-            ((not (fx= (c-spawn-mode "" base scratch) 0))
+            ((not (fx= (ksys/bench-spawn-mode "" base scratch) 0))
              (print-err "kvm_boot: linux posix_spawn warmup failed") (cons 1 sm))
-            ((not (fx= (c-fork-mode base 0 scratch) 0))
+            ((not (fx= (ksys/bench-fork-mode base 0 scratch) 0))
              (print-err "kvm_boot: linux fork-exec warmup failed") (cons 1 sm))
             (t (run-ns-warmup base un-bin sm dbytes scratch)))))))
 
@@ -198,19 +193,19 @@
            (put-sample sbuf 2 r (ffi-read-u64 scratch 16))
            (cons 0 pool))))
       ((and (fx= arm 1) has-base)
-       (if (not (fx= (c-spawn-mode "" base scratch) 0))
+       (if (not (fx= (ksys/bench-spawn-mode "" base scratch) 0))
          (progn (print-err (cat "kvm_boot: linux posix_spawn failed at run " (str r))) (cons 1 pool))
          (progn (put-sample sbuf 9 r (ffi-read-u64 scratch 0)) (cons 0 pool))))
       ((and (fx= arm 2) has-base)
-       (if (not (fx= (c-fork-mode base 0 scratch) 0))
+       (if (not (fx= (ksys/bench-fork-mode base 0 scratch) 0))
          (progn (print-err (cat "kvm_boot: linux fork-exec failed at run " (str r))) (cons 1 pool))
          (progn (put-sample sbuf 10 r (ffi-read-u64 scratch 0)) (cons 0 pool))))
       ((and (fx= arm 3) has-base (SuiteMeta-un-ok sm))
-       (if (not (fx= (c-spawn-mode un-bin base scratch) 0))
+       (if (not (fx= (ksys/bench-spawn-mode un-bin base scratch) 0))
          (progn (print-err (cat "kvm_boot: linux unshare CLI failed at run " (str r))) (cons 1 pool))
          (progn (put-sample sbuf 11 r (ffi-read-u64 scratch 0)) (cons 0 pool))))
       ((and (fx= arm 4) has-base (SuiteMeta-cl-ok sm))
-       (if (not (fx= (c-fork-mode base 1 scratch) 0))
+       (if (not (fx= (ksys/bench-fork-mode base 1 scratch) 0))
          (progn (print-err (cat "kvm_boot: linux clone namespace failed at run " (str r))) (cons 1 pool))
          (progn (put-sample sbuf 12 r (ffi-read-u64 scratch 0)) (cons 0 pool))))
       ((and (fx>= arm 5) do-warm)
@@ -343,11 +338,11 @@
                         (do-cold bool) (do-warm bool)) -> i64 (!io !fs-ro !fs !try !ffi)
     (let ((has-base (fx> (len base) 0)))
       (cond
-        ((and do-warm (not (fx= (c-same-inode disk json-path) 0)))
+        ((and do-warm (ksys/same-inode-p disk json-path))
          (print-err "kvm_boot: warm benchmark disk and JSON destination must be distinct") 1)
-        ((not (fx= (c-same-inode kern json-path) 0))
+        ((ksys/same-inode-p kern json-path)
          (print-err "kvm_boot: benchmark kernel and JSON destination must be distinct") 1)
-        ((and has-base (fx= (c-is-exec-reg base) 0))
+        ((and has-base (not (ksys/is-exec-reg-p base)))
          (print-err (cat "kvm_boot: baseline '" base "' must be an executable regular file")) 1)
         (t
          (let* ((buf (ffi-alloc-buf 160))
@@ -382,9 +377,9 @@
   ;; Execute the 4-CPU pinned user-ELF benchmark (--bench-user / --bench-user-fallback).
   (def run-user-bench ((kvm-dev str) (kern str) (disk str) (json-path str) (allow-fb bool)) -> i64 (!io !fs-ro !fs !try !ffi)
     (cond
-      ((not (fx= (c-same-inode disk json-path) 0))
+      ((ksys/same-inode-p disk json-path)
        (print-err "kvm_boot: user benchmark disk and JSON destination must be distinct") 1)
-      ((not (fx= (c-same-inode kern json-path) 0))
+      ((ksys/same-inode-p kern json-path)
        (print-err "kvm_boot: user benchmark kernel and JSON destination must be distinct") 1)
       (t
        (let* ((buf (ffi-alloc-buf 544))

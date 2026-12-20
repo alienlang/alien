@@ -19,6 +19,8 @@
              (cnt i64 (load-u64 st 56))
              (dlen i64 (len data)))
         (if (or (u> cnt dlen) (u> llen 512)) (return -2))
+        (if (and (!= cnt 1) (or (!= reg 0) (u> cnt 16))) (return -3))
+        (if (or (= reg 5) (= reg 6)) (return -4))
         (if (and (!= cnt 1) (!= (bit-and lcr 128) 0)) (return -2))
         (while (< i cnt)
           (let* ((ch i64 (at data i))
@@ -71,8 +73,8 @@
         (put-u64! st 8 llen)
         (return (shl cnt 8))))
 
-    ;; Advance COM1 input read (count == 1) under com1.lock; st[40]=reg st[48]=size st[56]=now_ns.
-    ;; Returns 0=ok, 1=interactive idle (sleep 200us), -1=script EOF timeout (>3s).
+    ;; Advance COM1 input read under com1.lock; st[40]=reg st[48]=(count<<32)|size st[56]=now_ns.
+    ;; Returns 0=ok, 1=interactive idle (sleep 200us), -5=string input (count!=1), -1=script EOF timeout (>3s).
     (def vmm_aln_com1_in ((st (slice u8 mut)) (script (slice u8)) (data (slice u8 mut))) -> i64
       (if (< (len st) 64) (return -1))
       (let* ((lcr i64 (at st 0))
@@ -82,13 +84,16 @@
              (slen i64 (load-u64 st 24))
              (eof_ns i64 (load-u64 st 32))
              (reg i64 (load-u64 st 40))
-             (sz i64 (load-u64 st 48))
+             (sz_cnt i64 (load-u64 st 48))
+             (sz i64 (bit-and sz_cnt 4294967295))
+             (cnt i64 (shr sz_cnt 32))
              (now_ns i64 (load-u64 st 56))
              (dlab i64 (if (!= (bit-and lcr 128) 0) 1 0))
              (ready i64 (if (and (u< spos slen) (u< spos (len script))) 1 0))
              (v i64 0)
              (idle i64 0)
              (k i64 0))
+        (if (!= cnt 1) (return -5))
         (if (or (<= sz 0) (u> sz (len data))) (return -1))
         (if (and (= reg 0) (= dlab 0))
           (if (= ready 1)
