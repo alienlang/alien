@@ -767,20 +767,36 @@
 (def- xa-dwo-m-rel1 (sect-ord)
   (fxor (fxand sect-ord 16777215) 100663296))
 
-;; Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`,
-;; reading `xen_<fid>` strings from `data` (`'data`) or `rodata` (`'rodata`).
-(def xa-dwo-m-bundle-syms (defs data rodata lmap fidn names)
+;; True when Mach-O `__text` label `nm` starts a function for DWARF/EH (`ext-p = t` keeps exported symbols even if
+;; prefixed with `Lr0xa_mci_`, while non-exported local `Lr0xa_mci_*` branch islands are excluded).
+(def- xa-dwo-m-fn-lbl-p (nm ext-p)
+  (and (xa-dw-fn-label-p nm) (or ext-p (not (xa-dw-prefix-p nm "Lr0xa_mci_")))))
+
+;; Scan ObjBundle `defs` into `(vec lmap fidn names)`, treating `ext-p = t` entries as exported symbols.
+(def- xa-dwo-m-bundle-syms-ex (defs ext-p data rodata lmap fidn names)
   (if (null defs)
     (vec lmap fidn names)
     (let* ((d (car defs))
            (nm (xa-obj-sym-name d))
            (sec (xa-obj-sym-sec d))
            (off (xa-obj-sym-off d))
-           (lmap1 (if (and (eq sec 'text) (xa-dw-fn-label-p nm)) (put lmap off (cons nm (get lmap off))) lmap))
+           (lmap1 (if (and (eq sec 'text) (xa-dwo-m-fn-lbl-p nm ext-p)) (put lmap off (cons nm (get lmap off))) lmap))
            (buf (cond ((eq sec 'data) data) ((eq sec 'rodata) rodata) (t nil)))
            (fid (if (and (not (null buf)) (xa-dw-prefix-p nm "xen_")) (xa-dw-digits nm 4) nil))
            (fidn1 (if (and fid (fx< off (string-length buf))) (put fidn fid (xa-dwo-cstr-at buf off)) fidn)))
-      (xa-dwo-m-bundle-syms (cdr defs) data rodata lmap1 fidn1 (cons nm names)))))
+      (xa-dwo-m-bundle-syms-ex (cdr defs) ext-p data rodata lmap1 fidn1 (cons nm names)))))
+
+;; Build `(vec lmap fidn names)` from separated ObjBundle `locals` (excluding local `Lr0xa_mci_*` islands) and
+;; `globals` (keeping all exported function symbols).
+(def- xa-dwo-m-bundle-lg (locals globals fidn0)
+  (let ((r (xa-dwo-m-bundle-syms-ex locals nil "" "" (map) fidn0 nil)))
+    (xa-dwo-m-bundle-syms-ex globals t "" "" (at r 0) (at r 1) (at r 2))))
+
+;; Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`,
+;; reading `xen_<fid>` strings from `data` (`'data`) or `rodata` (`'rodata`). Passes `ext-p = t` so non-Mach-O callers
+;; (e.g. Win64 COFF, where Mach-O islands never exist) retain any export named `Lr0xa_mci_*`.
+(def xa-dwo-m-bundle-syms (defs data rodata lmap fidn names)
+  (xa-dwo-m-bundle-syms-ex defs t data rodata lmap fidn names))
 
 ;; Extract `fid -> source-name` by pairing pre-split `defs` (`locals` + `globals`, carrying `xen_<fid>` names)
 ;; 1-to-1 with emitted Mach-O `LC_SYMTAB` entries (carrying exact post-split `n_sect` and `n_value`).
@@ -807,11 +823,12 @@
     (let* ((s (car syms))
            (nm0 (at s 0))
            (nty (at s 1))
-           (nm (if (and (fx= (fxand nty 1) 1) (fx> (string-length nm0) 1) (fx= (char-code-at nm0 0) 95))
+           (ext-p (fx= (fxand nty 1) 1))
+           (nm (if (and ext-p (fx> (string-length nm0) 1) (fx= (char-code-at nm0 0) 95))
                  (substring nm0 1 (string-length nm0))
                  nm0)))
       (xa-dwo-m-symtab-lmap (cdr syms)
-        (if (and (fx= (at s 2) 1) (fx= (fxand nty 238) 14) (xa-dw-fn-label-p nm))
+        (if (and (fx= (at s 2) 1) (fx= (fxand nty 238) 14) (xa-dwo-m-fn-lbl-p nm ext-p))
           (put m (at s 4) (cons nm (get m (at s 4))))
           m)))))
 
@@ -1844,16 +1861,20 @@
 
 ;; Emit the Mach-O 64 header and load commands directly as flat byte strings (`hsz` bytes).
 (def xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz hsz)
-  (let* ((z8 (bytes-u64 0)) (z4 (bytes-u32 0))
+  (let* ((nsects (xa-list-len sects))
+         (cmd-sz (fx+ 200 (fx* nsects 80)))
+         (seg-sz (fx+ 72 (fx* nsects 80)))
+         (pad-sz (fx- hsz (fx+ 32 cmd-sz)))
+         (z8 (bytes-u64 0)) (z4 (bytes-u32 0))
          (head (bytes-concat (list (bytes-u32 4277009103) (bytes-u32 16777228) z4 (bytes-u32 1)
-                 (bytes-u32 4) (bytes-u32 (fx- hsz 40)) (bytes-u32 mh-flags) z4
-                 (bytes-u32 25) (bytes-u32 (fx- hsz 168)) (xa-obj-elf-zeros-str 16)
+                 (bytes-u32 4) (bytes-u32 cmd-sz) (bytes-u32 mh-flags) z4
+                 (bytes-u32 25) (bytes-u32 seg-sz) (xa-obj-elf-zeros-str 16)
                  z8 (bytes-u64 vmsize) (bytes-u64 hsz) (bytes-u64 filesize)
-                 (bytes-u32 7) (bytes-u32 7) (bytes-u32 (/ (fx- hsz 240) 80)) z4)))
+                 (bytes-u32 7) (bytes-u32 7) (bytes-u32 nsects) z4)))
          (sbytes (xa-dwo-m-sects-str sects nil))
          (symcmd (bytes-concat (list (bytes-u32 2) (bytes-u32 24) (bytes-u32 sym-off)
                    (bytes-u32 nsyms) (bytes-u32 str-off) (bytes-u32 str-sz)))))
-    (bytes-concat (list head sbytes lc-bver symcmd lc-dysym z8))))
+    (bytes-concat (list head sbytes lc-bver symcmd lc-dysym (xa-obj-elf-zeros-str pad-sz)))))
 
 ;; Encode 80-byte Mach-O `section_64` records as one flat string.
 (def- xa-dwo-m-sects-str (sects acc)
@@ -1873,7 +1894,10 @@
          (ro (at orig 14))
          (eh (if (fx> (len dw) 14) (at dw 14) ""))
          (has-eh (fx> (string-length eh) 0))
-         (hsz (fx+ 1120 (fx+ (if (null ro) 0 80) (fx+ (if (null leaf) 0 80) (if has-eh 80 0)))))
+         (text-al (at orig 15))
+         (data-al (if (fx> (len orig) 16) (at orig 16) 4))
+         (hsz0 (fx+ 1120 (fx+ (if (null ro) 0 80) (fx+ (if (null leaf) 0 80) (if has-eh 80 0)))))
+         (hsz (if (or (fx>= text-al 5) (fx>= data-al 5)) (xa-macho-align-up hsz0 32) hsz0))
          (lsz (if (null leaf) 0 (string-length leaf)))
          (text (at orig 3))
          (data (at orig 4))
@@ -1952,9 +1976,9 @@
          (nsyms (xa-list-len sym-list2))
          (str-off (fx+ sym-off (fx* nsyms 16)))
          (st-res (xa-macho-build-strtab sym-list2 1 (list (bytes-byte 0)) nil))
-         (sects (list (vec "__text" "__TEXT" 0 text-sz hsz (at orig 15) trel-off tn 2147484672)
+         (sects (list (vec "__text" "__TEXT" 0 text-sz hsz text-al trel-off tn 2147484672)
                       (if (null ro) nil (vec "__const" "__TEXT" ro-addr (string-length ro-bytes) ro-off 4 0 0 0))
-                      (vec "__data" "__DATA" data-addr data-sz data-off 4 drel-off dn 0)
+                      (vec "__data" "__DATA" data-addr data-sz data-off data-al drel-off dn 0)
                       (vec "__bss" "__DATA" new-bss-addr bss-sz 0 4 0 0 1)
                       (if (null leaf) nil (vec "__leaf" "__ALIEN" lf-addr lsz lf-off 2 0 0 33554432))
                       (vec "__debug_abbrev" "__DWARF" ab-addr (string-length ab) ab-off 0 0 0 33554432)
@@ -2064,7 +2088,7 @@
            (matoms (xa-dwo-m-atom-starts syms nil))
            (mrel (if (fx> n-trel 0) (xa-dwo-macho-text-rel-map b trel-off n-trel text (apply vec syms) 0 (map)) nil))
            (bs (if (or (vecp sym-info) (pairp sym-info))
-                 (xa-dwo-m-bundle-syms (append si-loc si-glob) "" "" (map) fidn0 nil)
+                 (xa-dwo-m-bundle-lg si-loc si-glob fidn0)
                  (vec (xa-dwo-m-add-pers-lmap mpairs (xa-dwo-m-symtab-lmap syms (map))) fidn0 nil)))
            (lmap (at bs 0))
            (alt-r (xa-dwo-m-drop-intra-alts text syms matoms mrel mpairs lmap))
@@ -2104,7 +2128,8 @@
            (orig (vec (xa-dwo-rd b 24 4) (substring b (fx+ 344 d) (fx+ 368 d)) (substring b (fx+ 392 d) (fx+ 472 d)) text data
                       bss-addr bss-sz tpad data-addr n-trel
                       (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) "")
-                      n-drel (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) "") leaf ro-rec (xa-dwo-rd b 156 4)))
+                      n-drel (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) "") leaf ro-rec
+                      (xa-dwo-rd b 156 4) (xa-dwo-rd b (fx+ 236 rd) 4)))
            (dw (vec ab-b (at dw0 0) (at dw0 2) (at dw0 4) (at dw0 6) (at fr0 0) (at dw0 8)
                     (xa-dwo-m-enc-rel (at dw0 1)) (xa-dwo-m-enc-rel (at dw0 3)) (xa-dwo-m-enc-rel (at dw0 5))
                     (xa-dwo-m-enc-rel (at dw0 7)) (xa-dwo-m-enc-rel frels) (xa-dwo-m-enc-rel (at dw0 9)) (at dw0 10) eh-m)))
@@ -2338,7 +2363,7 @@
            (lmap0 (if (or (vecp sym-info) (pairp sym-info))
                     (let* ((sl (if (vecp sym-info) (at sym-info 0) (car sym-info)))
                            (sg (if (vecp sym-info) (at sym-info 1) (cdr sym-info))))
-                      (xa-dwo-m-add-pers-lmap pers-pairs (at (xa-dwo-m-bundle-syms (append sl sg) "" "" (map) (map) nil) 0)))
+                      (xa-dwo-m-add-pers-lmap pers-pairs (at (xa-dwo-m-bundle-lg sl sg (map)) 0)))
                     (xa-dwo-m-add-pers-lmap pers-pairs (xa-dwo-m-symtab-lmap syms (map)))))
            (alt-r (xa-dwo-m-drop-intra-alts text syms matoms mrel pers-pairs lmap0))
            (lmap (at alt-r 0))
@@ -2348,7 +2373,10 @@
            (tpad (fx- (if (fx= rd 0) data-addr ro-addr) text-sz))
            (rpad (if (fx= rd 0) 0 (fx- data-addr (fx+ ro-addr ro-sz))))
            (nsects (fx+ 4 (fx+ (if (fx= rd 0) 0 1) (if (fx= ld 0) 0 1))))
-           (hsz (xa-macho-align-up (fx+ 232 (fx* nsects 80)) 16))
+           (text-al (xa-dwo-rd b 156 4))
+           (data-al (xa-dwo-rd b (fx+ 236 rd) 4))
+           (hsz0 (xa-macho-align-up (fx+ 232 (fx* nsects 80)) 16))
+           (hsz (if (or (fx>= text-al 5) (fx>= data-al 5)) (xa-macho-align-up hsz0 32) hsz0))
            (ro-off2 (fx+ hsz (fx+ text-sz tpad)))
            (data-off2 (fx+ ro-off2 (fx+ ro-sz rpad)))
            (eh-addr (xa-macho-align-up (fx+ data-addr data-sz) 8))
@@ -2376,9 +2404,9 @@
            (str-off2 (fx+ sym-off2 (fx* nsyms2 16)))
            (st-res (xa-macho-build-strtab sym-list 1 (list (bytes-byte 0)) nil))
            (sects (xa-be-leaf-drop-nils
-                    (list (vec "__text" "__TEXT" 0 text-sz hsz (xa-dwo-rd b 156 4) trel2 n-trel 2147484672)
+                    (list (vec "__text" "__TEXT" 0 text-sz hsz text-al trel2 n-trel 2147484672)
                           (if (fx= rd 0) nil (vec "__const" "__TEXT" ro-addr ro-sz ro-off2 4 0 0 0))
-                          (vec "__data" "__DATA" data-addr data-sz data-off2 4 drel2 n-drel 0)
+                          (vec "__data" "__DATA" data-addr data-sz data-off2 data-al drel2 n-drel 0)
                           (vec "__bss" "__DATA" new-bss-addr bss-sz 0 4 0 0 1)
                           (if (null leaf) nil (vec "__leaf" "__ALIEN" lf-addr lsz lf-off 2 0 0 33554432))
                           (vec "__eh_frame" "__TEXT" eh-addr eh-sz eh-off 3 0 0 1744830475))
