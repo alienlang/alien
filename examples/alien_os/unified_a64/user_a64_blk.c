@@ -3,25 +3,11 @@
  * authorization (files=3 only for R/W/Flush), and serves Region-3 block IPC requests. */
 #include "user_a64_rt.h"
 
-/* Pure fail-closed admission check for blk_drv IPC requests.
- * Returns CAP_ERR_OK if admitted, else CAP_ERR_PERM / CAP_ERR_RO / CAP_ERR_NOSYS. */
+extern int64_t aos_a64_blk_admit_request(int64_t src_dom, int64_t op, int64_t lba);
+
+/* Delegates fail-closed Region-3 LBA & caller admission to MIR-verified Typed Alien-S leaf. */
 uint32_t a64_blk_admit_request(uint32_t src_dom, uint16_t op, uint32_t lba) {
-  if (op == OP_BLK_PING) {
-    return (src_dom == A64_DOM_FILES || src_dom == A64_DOM_INIT) ? CAP_ERR_OK : CAP_ERR_PERM;
-  }
-  if (op == OP_BLK_FLUSH) {
-    return (src_dom == A64_DOM_FILES) ? CAP_ERR_OK : CAP_ERR_PERM;
-  }
-  if (op == OP_BLK_READ_4K || op == OP_BLK_WRITE_4K) {
-    if (src_dom != A64_DOM_FILES) {
-      return CAP_ERR_PERM;
-    }
-    if (lba < A64_REGION3_MIN_LBA || lba >= A64_REGION3_MAX_LBA) {
-      return CAP_ERR_RO;
-    }
-    return CAP_ERR_OK;
-  }
-  return CAP_ERR_NOSYS;
+  return (uint32_t)aos_a64_blk_admit_request((int64_t)src_dom, (int64_t)op, (int64_t)lba);
 }
 
 #ifndef A64_USER_UNIT_TEST

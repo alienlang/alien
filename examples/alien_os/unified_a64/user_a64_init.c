@@ -19,17 +19,12 @@ typedef enum {
   INIT_ACT_HALT_DEGRADED = 2
 } init_fault_action_t;
 
-/* Pure supervision policy: critical services (blk_drv, files) cannot be silently restarted without
- * re-verifying store/floor invariants; non-critical nic_drv may be respawned up to max_respawns. */
+extern int64_t aos_a64_init_fault_policy(int64_t fault_dom, int64_t nic_respawns, int64_t max_respawns);
+
+/* Delegates child fault supervision policy to MIR-verified Typed Alien-S leaf. */
 uint32_t a64_init_fault_policy(uint32_t fault_dom, uint32_t nic_respawns, uint32_t max_respawns) {
-  if (fault_dom == A64_DOM_BLK || fault_dom == A64_DOM_FILES) {
-    return (uint32_t)INIT_ACT_HALT_DEGRADED;
-  }
-  if (fault_dom == A64_DOM_NIC) {
-    return (nic_respawns < max_respawns) ? (uint32_t)INIT_ACT_RESPAWN
-                                         : (uint32_t)INIT_ACT_HALT_DEGRADED;
-  }
-  return (uint32_t)INIT_ACT_IGNORE;
+  return (uint32_t)aos_a64_init_fault_policy((int64_t)fault_dom, (int64_t)nic_respawns,
+                                             (int64_t)max_respawns);
 }
 
 #ifndef A64_USER_UNIT_TEST
