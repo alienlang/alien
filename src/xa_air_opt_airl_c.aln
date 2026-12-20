@@ -2559,20 +2559,21 @@
            (xa-air-opt-l-af-btbr-scan blks (fx+ b 1) nb blkidx ic ublk fdef valtbl
              (put dead (nth 1 r) t) (put mod-m b (nth 0 r)) (nth 2 r) (nth 3 r) t))))))
 
-(def- xa-air-opt-l-af-btbr-iter (fn left)
+;; Iterate 4A.3 bit-test/range branch fusion, reusing `fdef0` on the first pass and returning `(list fn fdef ic ub)`.
+(def- xa-air-opt-l-af-btbr-iter (fn left fdef0)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx<= left 0) (fx< nb 3))
-      fn
+      (list fn fdef0 nil nil)
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
              (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil))
              (ub (xa-air-opt-l-af-var-ublk blks 0 nb (map)))
-             (fdef (xa-air-opt-l-af-fdef-blks blks 0 nb (map)))
+             (fdef (if (null fdef0) (xa-air-opt-l-af-fdef-blks blks 0 nb (map)) fdef0))
              (r (xa-air-opt-l-af-btbr-scan blks 0 nb bi ic ub fdef vt (map) (map) 0 (map) nil)))
         (if (null (cdr r))
-          fn
+          (list fn fdef ic ub)
           (let* ((nblks (xa-air-opt-h-merge-blks blks 0 nb (car r) nil))
                  (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn-bi fn nblks bi)))))
-            (xa-air-opt-l-af-btbr-iter fn1 (fx- left 1))))))))
+            (xa-air-opt-l-af-btbr-iter fn1 (fx- left 1) nil)))))))
 
 ;; Match a block's final `br` as `(list scrut-var key-imm arm-ref next-ref cond-name)` for 4A.5, or nil.
 (def- xa-air-opt-l-af-eq-br (blk b fdef valtbl ublk single-inst-p)
@@ -2716,15 +2717,15 @@
                 ((and safe (fx>= na 5)) (list b (nth 0 eb) sarms dref nil))
                 (t (xa-air-opt-l-af-bsearch-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk))))))))))
 
-;; Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function.
-(def- xa-air-opt-l-af-bsearch-iter (fn (left i64))
+;; Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function, reusing cached `fdef0`/`ic0`/`ub0`.
+(def- xa-air-opt-l-af-bsearch-iter (fn (left i64) fdef0 ic0 ub0)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx<= left 0) (fx< nb 4))
       fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-             (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil))
-             (fdef (xa-air-opt-l-af-fdef-blks blks 0 nb (map)))
-             (ub (xa-air-opt-l-af-var-ublk blks 0 nb (map)))
+             (ic (if (null ic0) (xa-air-opt-l-dp-pred-counts-v blks nb bi nil) ic0))
+             (fdef (if (null fdef0) (xa-air-opt-l-af-fdef-blks blks 0 nb (map)) fdef0))
+             (ub (if (null ub0) (xa-air-opt-l-af-var-ublk blks 0 nb (map)) ub0))
              (hit (xa-air-opt-l-af-bsearch-scan blks 0 nb bi ic fdef vt ub)))
         (if (null hit)
           fn
@@ -2745,10 +2746,7 @@
                           base
                           (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-l-small-vec-push base 0 (vec-len base) nil)) (reverse (nth 2 bt))))))
                  (fn1 (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn fn all-b)))))
-            (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1))))))))
-
-;; Entry point for 4A.5 bitmask and binary-tree `l.eq` chain lowering.
-(def- xa-air-opt-l-af-bsearch-fn (fn) (xa-air-opt-l-af-bsearch-iter fn 8))
+            (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1) nil nil nil)))))))
 
 ;; Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 (def- xa-air-opt-l-af-sink-brcmp-blk (blk)
@@ -2804,8 +2802,9 @@
              (fn1 (if (nth 1 r1)
                     (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn (nth 0 r1) (xa-air-fn-blkidx fn)))
                     fn))
-             (fn2 (xa-air-opt-l-af-btbr-iter fn1 4))
-             (fn3 (xa-air-opt-l-af-bsearch-fn fn2))
+             (br (xa-air-opt-l-af-btbr-iter fn1 4 (if (eq fn1 fn) fdef nil)))
+             (fn2 (nth 0 br))
+             (fn3 (xa-air-opt-l-af-bsearch-iter fn2 8 (nth 1 br) (nth 2 br) (nth 3 br)))
              (fn4 (if (and (eq fn1 fn) (eq fn2 fn1) (eq fn3 fn2)) fn (xa-air-opt-l-fn-core fn3)))
              (b4 (xa-air-fn-blocks fn4))
              (sr (xa-air-opt-l-af-sink-blks b4 0 (vec-len b4) nil nil)))
