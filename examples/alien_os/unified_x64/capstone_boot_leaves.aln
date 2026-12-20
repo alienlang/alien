@@ -13,7 +13,7 @@
              (dp i64 (load-u16 req 68)) (pr i64 (load-u16 req 70)) (rsv i64 (load-u32 req 76)))
         (if (or (!= rsv 0) (u< sp 1) (u> sp 3) (!= odom 3) (= oid 0) (= mep 0)
                 (= rdom 0) (= rdom 3) (= dp 0) (= pr 0)
-                (u<= exp confirm_ms) (u> exp (+ confirm_ms 5000)))
+                (u<= exp confirm_ms) (u> (- exp confirm_ms) 5000))
           (return 0))
         (return 1)))
 
@@ -326,9 +326,9 @@
             (put-u64! out 0 144169422042648385)
             (let ((k i64 0)) (while (< k 32) (put! out (+ 8 k) (at keys k)) (set! k (+ k 1))))
             (return 0)))
-        (if (< (len keys) 64) (return -1))
+        (if (or (< idx 0) (>= idx 16) (< (len keys) 64) (< (len sbuf) 33)) (return -1))
         (let ((eo i64 (+ 1 (* idx 3405))))
-          (if (> (+ eo 32) (len sbuf)) (return -1))
+          (if (> eo (- (len sbuf) 32)) (return -1))
           (let ((ord i64 0))
             (if (> idx 0)
               (let ((po i64 (+ 1 (* (- idx 1) 3405))) (k i64 0) (cmp i64 0))
@@ -352,13 +352,14 @@
     ;; Unpacks one SysBundleRef row at offset ap inside aosu1[0..len(aosu1)) into out[0..40):
     ;; slen@0 aid_off@8 dig_off@16 boff@24 blen@32, and returns next ap offset (or -1 on OOB).
     (def kcap_leaf_next_bundle_row ((aosu1 (slice u8)) (ap i64) (out (slice u8 mut))) -> i64
-      (if (or (< ap 0) (> (+ ap 2) (len aosu1)) (< (len out) 40)) (return -1))
-      (let* ((sl i64 (load-u16 aosu1 ap)) (ao i64 (+ ap 2)) (do i64 (+ ao sl)) (nx i64 (+ do 48)))
-        (if (> nx (len aosu1)) (return -1))
-        (put-u64! out 0 sl) (put-u64! out 8 ao) (put-u64! out 16 do)
-        (put-u64! out 24 (load-u64 aosu1 (+ do 32)))
-        (put-u64! out 32 (load-u64 aosu1 (+ do 40)))
-        (return nx)))))
+      (if (or (< ap 0) (< (len aosu1) 2) (> ap (- (len aosu1) 2)) (< (len out) 40)) (return -1))
+      (let* ((sl i64 (load-u16 aosu1 ap)) (ao i64 (+ ap 2)))
+        (if (> (+ sl 48) (- (len aosu1) ao)) (return -1))
+        (let* ((do i64 (+ ao sl)) (nx i64 (+ do 48)))
+          (put-u64! out 0 sl) (put-u64! out 8 ao) (put-u64! out 16 do)
+          (put-u64! out 24 (load-u64 aosu1 (+ do 32)))
+          (put-u64! out 32 (load-u64 aosu1 (+ do 40)))
+          (return nx))))))
 
 ;; Full Ring-0 Stage-1 Boot & Cap32 Typed Alien-S leaf module (19 leaves).
 (def xa-cap-boot-mod-src ()

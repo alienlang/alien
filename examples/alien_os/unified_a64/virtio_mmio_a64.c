@@ -166,7 +166,7 @@ static int a64_virtio_v2_queue_init(uint64_t phys_base, uint64_t dma_pa, a64_kbl
   }
   ring->kernel_dma_pa = dma_pa;
   uint8_t *dma_kva = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(dma_pa);
-  int64_t rc = aos_a64_vio_v2_queue_init(mmio, A64_VIRTIO_STRIDE, dma_kva, 8192ULL,
+  int64_t rc = aos_a64_vio_v2_queue_init(mmio, A64_VIRTIO_STRIDE, dma_kva, 12288ULL,
                                          (uint8_t *)ring, sizeof(*ring));
   if (rc != 0LL) {
     (void)hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE);
@@ -190,7 +190,7 @@ static int a64_virtio_v2_xfer_raw(uint64_t phys_base, uint64_t dma_pa, a64_kblk_
   if (type == A64_VIO_BLK_T_OUT && len > 0U) {
     a64_vio_copy(dma_kva + 0x1000U, buf, len);
   }
-  int64_t rc = aos_a64_vio_v2_xfer(mmio, A64_VIRTIO_STRIDE, dma_kva, 8192ULL,
+  int64_t rc = aos_a64_vio_v2_xfer(mmio, A64_VIRTIO_STRIDE, dma_kva, 12288ULL,
                                    (uint8_t *)ring, sizeof(*ring));
   if (rc == 0LL && type == A64_VIO_BLK_T_IN && len > 0U) {
     a64_vio_copy(buf, dma_kva + 0x1000U, len);
@@ -392,7 +392,7 @@ int a64_virtio_stage1_handoff_blk(void) {
 #ifdef A64_HOST_TEST
   g_host_release_resets++;
 #else
-  (void)aos_a64_memzero_u64((uint8_t *)(uintptr_t)A64_PA_TO_KVA(A64_DMA_STAGE1_PA), 8192ULL);
+  (void)aos_a64_memzero_u64((uint8_t *)(uintptr_t)A64_PA_TO_KVA(A64_DMA_STAGE1_PA), 12288ULL);
 #endif
   g_kblk_rings[A64_VSLOT_RELEASE].ready = 0U;
   g_kblk_rings[A64_VSLOT_RELEASE].handed_off = 1U;

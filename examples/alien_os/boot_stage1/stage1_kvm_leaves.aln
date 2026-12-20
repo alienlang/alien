@@ -271,7 +271,7 @@
 (def xa-bpk-s1-guest-tpm-src ()
   '(;; Reads big-endian u32 from buf at byte offset off; returns -1 on out-of-bounds.
     (def s1_be32_at ((buf (slice u8)) (off i64)) -> i64
-      (if (or (< off 0) (> (+ off 4) (len buf))) (return -1))
+      (if (or (< off 0) (< (len buf) 4) (> off (- (len buf) 4))) (return -1))
       (return (bit-or (bit-or (shl (at buf off) 24) (shl (at buf (+ off 1)) 16))
                       (bit-or (shl (at buf (+ off 2)) 8) (at buf (+ off 3))))))
 
@@ -387,7 +387,7 @@
                 (set! acc (bit-or acc b)))
               (set! i (+ i 1)))
             (return (if (!= acc 0) 1 0)))))
-      (if (< rlen 62) (return 0))
+      (if (or (and (!= mode 2) (!= mode 3)) (< rlen 62)) (return 0))
       (let ((base i64 (- rlen 32)) (i i64 0) (diff i64 0))
         (while (< i 32)
           (let ((b i64 (at rsp (+ base i))))
@@ -439,6 +439,7 @@
 
     ;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
     (def s1_m5_k8_mut_neg ((win (slice u8)) (mut (slice u8 mut)) (kind i64)) -> i64
+      (if (or (< (len win) 128) (< (len mut) 128)) (return 0))
       (let ((i i64 0))
         (while (< i 128) (put! mut i (at win i)) (set! i (+ i 1))))
       (if (= kind 1) (progn (put! mut 6 0) (put! mut 7 0)))
@@ -583,24 +584,25 @@
             (set! i (+ i 1))))
         (let ((tot i64 (+ base_used sp)))
           (put-u64! h 48 tot)
-          (return (if (u<= tot 458752) 1 0)))))
+          (if (or (u> base_used 458752) (u> sp (- 458752 base_used))) (return 0))
+          (return 1))))
 
     ;; Aligns allocation request n to 16 B inside S1_ARENA [0x61000..0x81000), updates state[cur,peak],
     ;; zeroes allocated slice in arena, and returns byte offset (>= 0) or -1 on OOM.
     (def s1_arena_bump ((arena (slice u8 mut)) (st (slice u8 mut)) (n i64)) -> i64
-      (if (or (< (len arena) 131072) (< (len st) 16) (<= n 0)) (return -1))
+      (if (or (< (len arena) 131072) (< (len st) 16) (<= n 0) (> n 131072)) (return -1))
       (let* ((al i64 (bit-and (+ n 15) -16))
              (cur i64 (load-u64 st 0))
-             (pk i64 (load-u64 st 8))
-             (nxt i64 (+ cur al)))
-        (if (> nxt 131072) (return -1))
-        (put-u64! st 0 nxt)
-        (if (> nxt pk) (put-u64! st 8 nxt))
-        (let ((i i64 cur))
-          (while (< i nxt)
-            (put-u64! arena i 0)
-            (set! i (+ i 8))))
-        (return cur)))))
+             (pk i64 (load-u64 st 8)))
+        (if (or (< cur 0) (> cur 131072) (!= (bit-and cur 15) 0) (> al (- 131072 cur))) (return -1))
+        (let ((nxt i64 (+ cur al)))
+          (put-u64! st 0 nxt)
+          (if (> nxt pk) (put-u64! st 8 nxt))
+          (let ((i i64 cur))
+            (while (< i nxt)
+              (put-u64! arena i 0)
+              (set! i (+ i 8))))
+          (return cur))))))
 
 ;; Combines the 13 core K10 leaves with guest TPM/boot/handoff leaves for live KVM builds.
 (def xa-bpk-s1-all-src ()
