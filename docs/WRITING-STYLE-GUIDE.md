@@ -156,3 +156,5 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 - **Single owner:** Route all `README.md` content edits and new sections through the documentation owner (`alien docs`) so `README.md` maintains one cohesive voice and tight visual budget (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` marker refreshes).
 - **1-bullet cap per new addition:** Every new benchmark suite, language comparison, or feature highlight earns at most **1 concise bullet** in `README.md`, linking to `docs/benchmarks.md`, `bench/<suite>/README.md`, or the owning pillar guide for full details.
 - **Actively trim as you add:** Whenever adding a new highlight to `README.md`, condense older verbose bullets so overall length stays tight and scannable.
+
+- **No internal shorthand or jargon in public docs or charts:** Keep internal acronyms such as `soc` (`sweep-or-ceiling`) or `P0-SOC` out of public Markdown docs, changelogs, and SVG labels; use plain English (for example, `sweep-or-ceiling policy` or `Active WIP (optimization in progress)`). Hardware silicon `SoC` (System-on-Chip) is fine where applicable.
