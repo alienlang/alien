@@ -57,7 +57,7 @@
   (xa-asm (xa-r5x-st16 acc base 0 0) (shr-ri 0 16) (mov-mr8 base 2 0)))
 
 ;; Emit 3-byte VEX 3-operand memory instruction `opc reg, vvvv, [base + disp]` (handles all 16 GPRs including rsp/r8).
-(def- xa-r5x-vex-m (acc mmmmm l pp vvvv opc reg base disp)
+(def xa-r5x-vex-m (acc mmmmm l pp vvvv opc reg base disp)
   (let* ((r-inv (if (>= reg 8) 0 128))
          (b-inv (if (>= base 8) 0 32))
          (b1 (+ r-inv 64 b-inv mmmmm))
@@ -90,7 +90,7 @@
 
 ;; Emit 8-pair (16-pixel) fancy h2v2 (9:3:3:1) chroma upsample from [b0-1..b0+8] & [b1-1..b1+8] into 16x i16 in `ymm dst`.
 ;; Uses 4 loads + vpslldq/vpalignr to derive s_cur from s_prev/s_next (0 mid loads!), only xmm3..xmm7 scratch.
-(def- xa-r5x-up420-16 (acc dst b0 b1)
+(def xa-r5x-up420-16 (acc dst b0 b1)
   (let* ((a0 (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 b0 -1) 2 0 1 48 6 b1 -1))
          (a1 (xa-r5x-vexs a0 "1 0 0 3 253 7 3 -1;1 0 0 7 253 7 3 -1;1 0 0 7 253 3 6 -1"))
          (a4 (xa-r5x-vmem (xa-r5x-vmem a1 2 0 1 48 5 b0 1) 2 0 1 48 6 b1 1))
@@ -106,7 +106,7 @@
 ;; Emit 16-pixel 16-bit AVX2 IJG YCbCr->RGB24 body (ymm0=Y u16[16], ymm1=Cb u16[16], ymm2=Cr u16[16], rsi=dp; advances rsi+=48).
 ;; Constants: ymm8=128 (i16), ymm9=16384 (i32), ymm10=13173 (i16), ymm11=25297 (i16), ymm12=(-11277,-23401) (i16 pairs),
 ;; ymm13=rg0, ymm14=b0, [rsp+64]=rg1(32B), [rsp+96]=b1(32B). Exact bit-for-bit IJG parity!
-(def- xa-r5x-ijg-ycc16-rgb24 (acc)
+(def xa-r5x-ijg-ycc16-rgb24 (acc)
   (let* (;; dCb = Cb - 128, dCr = Cr - 128 (16x i16).
          (a0 (xa-r5x-vex (xa-r5x-vex acc 1 0 1 1 249 1 8 -1) 1 0 1 2 249 2 8 -1))
          ;; R (16x i16) = Y + dCr + vpmulhrsw(dCr, 13173) -> ymm3.
@@ -133,7 +133,7 @@
     (xa-r5x-vex (xa-r5x-vex a3 1 0 0 7 97 7 6 -1) 2 0 1 0 51 dst 7 -1)))
 
 ;; Emit simultaneous 256-bit AVX2 fancy 4:2:0 upsample for BOTH U (r1,r10 -> ymm1) and V (r12,r13 -> ymm2) in 1 pass!
-(def- xa-r5x-up420-uv16 (acc)
+(def xa-r5x-up420-uv16 (acc)
   (let* ((a0 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem acc 2 0 1 48 3 1 -1) 2 0 1 48 6 12 -1) 3 0 1 3 56 3 6 1))
          (a1 (xa-r5x-vex (xa-r5x-vmem (xa-r5x-vmem a0 2 0 1 48 4 10 -1) 2 0 1 48 6 13 -1) 3 0 1 4 56 4 6 1))
          (a2 (xa-r5x-vexs a1 "1 0 1 3 253 7 3 -1;1 0 1 7 253 7 3 -1;1 0 1 7 253 3 4 -1"))
@@ -234,9 +234,13 @@
                 (mov-rm 0 4 64) (add-ri 4 72) (vzeroupper) (jmp 29)))
          (vf7 (xa-r5x-vp8-fancy-onto v10))
          ;; --- flt 9 (bpp 3/4) & flt 10 (bpp 3/4/5/11/12/14/15): IJG YCbCr & VP8 Fancy -> RGB24/RGBA32 ---
-         (c0 (xa-asm vf7 (label "Lr5c_ycc")
-               ;; Defense-in-depth: require AVX2 (mode == 2 in low 4 bits of r11) and valid bpp before touching YMM.
-               (mov-rr 0 11) (and-ri 0 15) (cmp-ri 0 2) (jcc "ne" 28)
+         (c0 (xa-asm (xa-r5x-i420-wf-onto vf7) (label "Lr5c_ycc")
+               ;; Defense-in-depth: require AVX2 (mode == 2) or AVX-512BW (mode == 3) before touching YMM/ZMM.
+               (mov-rr 0 11) (and-ri 0 15) (cmp-ri 0 2) (jcc "b" 28) (cmp-ri 0 3) (jcc "a" 28)
+               (cmp-ri 7 10) (jcc "ne" "Lr5c_ycc_nw")
+               (test-ri 11 128) (jcc "ne" "Lr5c_i420_wf")
+               (label "Lr5c_ycc_nw")
+               (cmp-ri 0 2) (jcc "ne" 28)
                (cmp-ri 7 9) (jcc "ne" "Lr5c_ycc_chk")
                (cmp-ri 9 5) (jcc "e" "Lr5c_vp8_yuv")
                (label "Lr5c_ycc_chk")

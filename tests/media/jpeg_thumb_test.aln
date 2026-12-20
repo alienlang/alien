@@ -1129,9 +1129,13 @@
       (hex-str s (fx+ i 1) n (cat acc (cat (sub h (fxshr b 4) (fx+ (fxshr b 4) 1))
                                            (sub h (fxand b 15) (fx+ (fxand b 15) 1))))))))
 
-;; Tests Wave M1B progressive 4:2:0 scaled R5 streaming decode (1/2, 1/4, 1/8), max-pixels cap, and invalid bh0/qt guards.
+;; Tests Wave M1B progressive 4:2:0 full & scaled R5 streaming decode (1/1, 1/2, 1/4, 1/8), max-pixels cap, and invalid bh0/qt guards.
 (def- test-m1b-prog-scaled-r5 () -> i64 (!io)
-  (let ((p256 (fx-jpg-prog-256)) (p420 (fx-jpg-prog-420)))
+  (let* ((p256 (fx-jpg-prog-256)) (p420 (fx-jpg-prog-420))
+         (im1 (unwrap-ok (jpg/jpeg-decode-image p256) "jpg_prog_256 full"))
+         (px1 (img/image-bytes im1))
+         (dg1 (sha256 (bytes-from-tvec px1 0 (u8-vec-len px1)))))
+    (check (equal (hex-str dg1 0 8 "") "b64e29419da8cc75") "jpg_prog_256 full sha256 parity")
     (check-prog-r5-case p256 "jpg_prog_256" 2 "06e9c7f4035eef1f")
     (check-prog-r5-case p256 "jpg_prog_256" 4 "50ab21aac07f7135")
     (check-prog-r5-case p256 "jpg_prog_256" 8 "73cdb2b88dce614e")
