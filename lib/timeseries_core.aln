@@ -145,6 +145,29 @@
          (let* ((old (f64- (f64-vec-ref xs i) anchor)) (x (f64- (f64-vec-ref xs (fx+ i w)) anchor)))
            (roll-mean xs j w (fx+ step 1) anchor (f64+ mu (f64/ (f64- x old) wf)) wf next))))))
 
+  ;; Anchored prefix sum S[k] = sum_{j<k} (xs[base+j] - anchor) over k in [0, m] (zero hardware divisions).
+  (def- mean-prefix! ((xs f64-vec) (ps !f64-vec) (base i64) (j i64) (m i64) (anchor f64) (acc f64)) -> !f64-vec
+    (if (fx>= j m) ps
+      (let ((s (f64+ acc (f64- (f64-vec-ref xs (fx+ base j)) anchor))))
+        (mean-prefix! xs (f64-vec-set ps (fx+ j 1) s) base (fx+ j 1) m anchor s))))
+
+  ;; 8-wide %zmm window means out[base+j] = anchor + (ps[j+w] - ps[j]) / wf for j in [0, cnt).
+  (def- mean-blk-zmm! ((out !f64-vec) (ps &f64-vec) (base i64) (w i64) (j i64) (cnt i64)
+                       (anchor f64) (wf f64)) -> !f64-vec
+    (if (fx>= j cnt) out
+      (mean-blk-zmm!
+        (f64-vec-set out (fx+ base j) (f64+ anchor (f64/ (f64- (f64-vec-ref ps (fx+ j w)) (f64-vec-ref ps j)) wf)))
+        ps base w (fx+ j 1) cnt anchor wf)))
+
+  ;; Blocked anchored-prefix rolling mean driver (L1-hot blocks of size w, 8-wide %zmm exact division output pass).
+  (def- mean-blks! ((xs f64-vec) (ps !f64-vec) (out !f64-vec) (base i64) (count i64) (w i64) (wf f64)) -> f64-vec
+    (if (fx>= base count) out
+      (let* ((rem (fx- count base)) (cnt (if (fx< rem w) rem w))
+             (m (fx- (fx+ cnt w) 1)) (anchor (f64-vec-ref xs base))
+             ((ps1 !f64-vec) (mean-prefix! xs (f64-vec-set ps 0 0.0) base 0 m anchor 0.0))
+             ((o1 !f64-vec) (mean-blk-zmm! out ps1 base w 0 cnt anchor wf)))
+        (mean-blks! xs ps1 o1 (fx+ base cnt) count w wf))))
+
   ;; Returns one mean for each complete window (first output ends at w-1).
   (def ts-rolling-mean ((xs f64-vec) (w i64) (lim TsLimits)) -> (res/Result f64-vec str)
     (let ((n (f64-vec-len xs)))
@@ -152,8 +175,13 @@
         ((not (and (fx> w 0) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
          (res/Err "rolling: invalid sample, window, or work limit"))
         ((fx= w 1) (res/Ok xs))
-        (t (let* (((o !f64-vec) (seeds xs (f64-vec-make (fx+ (fx- n w) 1) 0.0) w (fx/ n w) 0))
-                  (v (roll-mean xs 0 w 1 (f64-vec-ref xs 0) (f64-vec-ref o 0) (f64 w) o)))
+        (t (let* ((count (fx+ (fx- n w) 1))
+                  (v0 (if (and (fx>= n 256) (fx>= w 8) (fx<= w 2048) (fx<= (fx* 2 w) (fx- (tslimits-max-elems lim) count)))
+                        (mean-blks! xs (f64-vec-make (fx* 2 w) 0.0) (f64-vec-make count 0.0) 0 count w (f64 w))
+                        (f64-vec-make 0 0.0)))
+                  (v (if (and (fx= (f64-vec-len v0) count) (num/finite-vector? v0)) v0
+                       (let (((o !f64-vec) (seeds xs (f64-vec-make count 0.0) w (fx/ n w) 0)))
+                         (roll-mean xs 0 w 1 (f64-vec-ref xs 0) (f64-vec-ref o 0) (f64 w) o)))))
              (if (num/finite-vector? v) (res/Ok v) (res/Err "rolling: numerical overflow")))))))
 
   ;; Builds a right-to-left stack of anchored Welford moments for one full block; j steps down by 2 to avoid multiply.
@@ -344,10 +372,54 @@
                (std-check-slow xs out w ddof lim (fx+ i 1) count n end))))
           (t (std-check-slow xs out w ddof lim (fx+ i 1) count n run-end))))))
 
+  ;; Builds anchored prefix sums ps[0..m] (sum of u) and pq[0..m] (sum of u^2) for u = xs[base+j] - anchor.
+  (def- std-prefix-u! ((xs f64-vec) (u !f64-vec) (base i64) (j i64) (m i64) (anchor f64)) -> !f64-vec
+    (if (fx>= j m) u (std-prefix-u! xs (f64-vec-set u j (f64- (f64-vec-ref xs (fx+ base j)) anchor)) base (fx+ j 1) m anchor)))
+
+  ;; Accumulates prefix sum ps[j+1] = ps[j] + u[j] and prefix sum of squares pq[j+1] = pq[j] + u[j]^2 (zero divisions).
+  (def- std-prefix-sq! ((u &f64-vec) (ps !f64-vec) (j i64) (m i64) (s f64) (q f64) (off i64)) -> !f64-vec
+    (if (fx>= j m) ps
+      (let* ((v (f64-vec-ref u j)) (s2 (f64+ s v)) (q2 (f64+ q (f64* v v))) (k (fx+ j 1)))
+        (std-prefix-sq! u (f64-vec-set (f64-vec-set ps k s2) (fx+ off k) q2) k m s2 q2 off))))
+
+  ;; 8-wide %zmm window M2 computation m2[j] = (pq[j+w] - pq[j]) - (ps[j+w] - ps[j])^2 * inv-w over j in [0, cnt).
+  (def- std-m2-zmm! ((m2 !f64-vec) (ps &f64-vec) (w i64) (off i64) (j i64) (cnt i64) (inv-w f64)) -> !f64-vec
+    (if (fx>= j cnt) m2
+      (let* ((jw (fx+ j w)) (ds (f64- (f64-vec-ref ps jw) (f64-vec-ref ps j)))
+             (dq (f64- (f64-vec-ref ps (fx+ off jw)) (f64-vec-ref ps (fx+ off j)))))
+        (std-m2-zmm! (f64-vec-set m2 j (f64- dq (f64* (f64* ds ds) inv-w))) ps w off (fx+ j 1) cnt inv-w))))
+
+  ;; 8-wide %zmm minimum of m2[0..cnt) to certify >= 1e-3 * qtot cancellation safety (45+ bits accuracy).
+  (def- std-m2-min ((m2 &f64-vec) (j i64) (cnt i64) (best f64)) -> f64
+    (if (fx>= j cnt) best
+      (let ((v (f64-vec-ref m2 j))) (std-m2-min m2 (fx+ j 1) cnt (if (f64< v best) v best)))))
+
+  ;; 8-wide %zmm sqrt pass writing out[base+j] = sqrt(m2[j] * inv-denom) over verified cancellation-free block.
+  (def- std-sqrt-zmm! ((out !f64-vec) (m2 &f64-vec) (base i64) (j i64) (cnt i64) (inv-d f64)) -> !f64-vec
+    (if (fx>= j cnt) out
+      (std-sqrt-zmm! (f64-vec-set out (fx+ base j) (f64sqrt (f64* (f64-vec-ref m2 j) inv-d))) m2 base (fx+ j 1) cnt inv-d)))
+
+  ;; Blocked 8-wide %zmm rolling std driver (256-window L1-hot blocks); returns empty vec to trigger exact Chan fallback
+  ;; whenever any block has cancellation (min m2 <= 1e-3 * Q_total) or extreme scale (Q_total >= 1e280 or non-finite).
+  (def- std-blks-fast! ((xs f64-vec) (u !f64-vec) (ps !f64-vec) (m2 !f64-vec) (out !f64-vec)
+                        (base i64) (count i64) (w i64) (off i64) (inv-w f64) (inv-d f64)) -> f64-vec
+    (if (fx>= base count) out
+      (let* ((rem (fx- count base)) (cnt (if (fx< rem 256) rem 256))
+             (m (fx- (fx+ cnt w) 1)) (anchor (f64-vec-ref xs base))
+             ((u1 !f64-vec) (std-prefix-u! xs u base 0 m anchor))
+             ((ps0 !f64-vec) (f64-vec-set (f64-vec-set ps 0 0.0) off 0.0))
+             ((ps1 !f64-vec) (std-prefix-sq! u1 ps0 0 m 0.0 0.0 off))
+             (qtot (f64-vec-ref ps1 (fx+ off m)))
+             ((m21 !f64-vec) (std-m2-zmm! m2 ps1 w off 0 cnt inv-w))
+             (mn (std-m2-min m21 0 cnt (f64-vec-ref m21 0))))
+        (if (and (f64= (f64- qtot qtot) 0.0) (f64< qtot 1e280) (f64> mn (f64* 1e-3 qtot)) (f64> mn 1e-260))
+          (let (((o1 !f64-vec) (std-sqrt-zmm! out m21 base 0 cnt inv-d)))
+            (std-blks-fast! xs u1 ps1 m21 o1 (fx+ base cnt) count w off inv-w inv-d))
+          (f64-vec-make 0 0.0)))))
+
   ;; Returns full-window standard deviations with bounded scratch and no subtraction of squared deviations. Runs the
-  ;; unscaled linear-time block pass first so typical data takes the unchanged path; when any window overflows or falls
-  ;; below 2^-480 on non-constant data, recomputes in linear time with per-window power-of-two scaled Chan moments so
-  ;; extreme outliers never crush ordinary windows and squared deviations neither overflow nor underflow to zero.
+  ;; 8-wide %zmm cancellation-certified block fast path for n >= 256 and w >= 8, falling back to exact Chan/Welford
+  ;; block moments and per-window power-of-two scaling on any cancellation, constant, or extreme-scale window.
   (def ts-rolling-std ((xs f64-vec) (w i64) (ddof i64) (lim TsLimits)) -> (res/Result f64-vec str)
     (let ((n (f64-vec-len xs)))
       (if (not (and (fx>= ddof 0) (fx> w ddof) (fx<= w n) (fx<= n (tslimits-max-work lim)) (series? xs lim)))
@@ -357,11 +429,24 @@
             ((fx= w 1) (res/Ok (f64-vec-make n 0.0)))
             ((not (fits? w 2 (fx- (tslimits-max-elems lim) count)))
              (res/Err "rolling: workspace exceeded"))
-            (t (let* ((v0 (std-block xs 0 w (f64 w) (f64 (fx- w ddof)) count (f64-vec-make (fx* w 2) 0.0)
-                            (f64-vec-make count 0.0)))
-                      (bad (std-bad-idx v0 0 count)))
-                 (if (fx= bad count) (res/Ok v0)
-                   (std-check-slow xs v0 w ddof lim bad count n 0)))))))))
+            (t
+             (let* ((off (fx+ 256 w))
+                    (fast
+                      (if (and (fx>= n 256) (fx>= w 8) (fx<= w 2048)
+                               (fx<= (fx+ (fx* 3 off) 256) (fx- (tslimits-max-elems lim) count)))
+                        (std-blks-fast! xs (f64-vec-make off 0.0) (f64-vec-make (fx* 2 off) 0.0)
+                          (f64-vec-make 256 0.0) (f64-vec-make count 0.0) 0 count w off
+                          (f64/ 1.0 (f64 w)) (f64/ 1.0 (f64 (fx- w ddof))))
+                        (f64-vec-make 0 0.0))))
+               (if (fx= (f64-vec-len fast) count)
+                 (let ((bad (std-bad-idx fast 0 count)))
+                   (if (fx= bad count) (res/Ok fast)
+                     (std-check-slow xs fast w ddof lim bad count n 0)))
+                 (let* ((v0 (std-block xs 0 w (f64 w) (f64 (fx- w ddof)) count (f64-vec-make (fx* w 2) 0.0)
+                              (f64-vec-make count 0.0)))
+                        (bad (std-bad-idx v0 0 count)))
+                   (if (fx= bad count) (res/Ok v0)
+                     (std-check-slow xs v0 w ddof lim bad count n 0)))))))))))
 
   ;; Updates the exponentially weighted population central moment without subtracting raw squares.
   (def- ew-loop ((xs f64-vec) (i i64) (alpha f64) (mu f64) (v f64) (variance? bool)

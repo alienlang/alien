@@ -22,10 +22,18 @@
     (if (fx= i (f64-vec-len x)) acc
       (mean-offset x s anchor (fx+ i 1) (f64+ acc (f64/ (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) acc) c)) (f64+ c 1.0))))
 
-  ;; Builds one centered vector shared by all lags.
-  (def- center ((x f64-vec) (s f64) (anchor f64) (mu f64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (f64-vec-len x)) out
-      (center x s anchor mu (fx+ i 1) (f64-vec-set out i (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) mu)))))
+  ;; Builds one centered vector shared by all lags (8-wide %zmm).
+  (def- center ((x f64-vec) (s f64) (anchor f64) (mu f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (center x s anchor mu (fx+ i 1) n (f64-vec-set out i (f64- (f64- (f64* s (f64-vec-ref x i)) anchor) mu)))))
+
+  ;; Fast anchored centering x[i] - anchor (when s == 1.0) into out via 8-wide %zmm.
+  (def- sub-anchor! ((x f64-vec) (anchor f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (sub-anchor! x anchor (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref x i) anchor)))))
+
+  ;; Subtracts scalar mu in place from out[0..n) via 8-wide %zmm, preserving uniqueness for zero-alloc rescaling fallback.
+  (def- sub-mu-mut! ((out !f64-vec) (mu f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (sub-mu-mut! (f64-vec-set out i (f64- (f64-vec-ref out i) mu)) mu (fx+ i 1) n)))
 
   ;; Sums the squared centered lanes in dot-lag order without materializing them (bit-identical to dot-lag at lag 0).
   (def- dev-sq ((x f64-vec) (s f64) (anchor f64) (mu f64) (i i64) (acc f64)) -> f64
@@ -46,60 +54,89 @@
 
   ;; Packs the centering of s x about anchor a (relative mean mu, sum of squares d), materializing lanes on request.
   (def- pack-centered ((x f64-vec) (s f64) (a f64) (mu f64) (d f64) (lanes? bool)) -> Centered
-    (make-centered s (f64/ (f64+ mu a) s) (if lanes? (center x s a mu 0 (f64-vec-make (f64-vec-len x) 0.0)) (f64-vec-make 0 0.0)) d))
+    (let ((n (f64-vec-len x)))
+      (make-centered s (f64/ (f64+ mu a) s) (if lanes? (center x s a mu 0 n (f64-vec-make n 0.0)) (f64-vec-make 0 0.0)) d)))
 
   ;; Centers x prescaled by the exact power of two s.
   (def- center-at ((x f64-vec) (s f64) (lanes? bool)) -> Centered
     (let* ((a (f64* s (f64-vec-ref x 0))) (mu (mean-offset x s a 1 0.0 2.0)))
       (pack-centered x s a mu (dev-sq x s a mu 0 0.0) lanes?)))
 
-  ;; Centers x at factor 1.0, or, when the sum of squares is below 2^-800 (products underflowed or lost precision) or not
-  ;; finite, prescaled by the power of two core/pow2-scale picks from the largest centered magnitude (from the largest
-  ;; |x| when centering itself overflowed, as for lanes near both -max and +max). Ratios such as the ACF are unchanged
-  ;; by the factor; typical data takes factor 1.0, and no path allocates more than the one n-lane vector.
+  ;; Centers x at factor 1.0 (using 8-wide %zmm sum + dot for large n >= 256 when lanes are requested), or rescales
+  ;; by an exact power of two reusing the already-allocated buffer in place when squares underflow or overflow.
   (def- centering ((x f64-vec) (lanes? bool)) -> Centered
-    (let* ((a (f64-vec-ref x 0)) (mu (mean-offset x 1.0 a 1 0.0 2.0)) (d (dev-sq x 1.0 a mu 0 0.0)))
-      (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241))) (pack-centered x 1.0 a mu d lanes?)
-        (let ((m (if (num/finite? mu) (dev-max x a mu 0 0.0) mu)))
-          (if (f64= m 0.0) (pack-centered x 1.0 a mu d nil)
-            (center-at x (core/pow2-scale (if (num/finite? m) m (core/max-mag x))) lanes?))))))
+    (let ((n (f64-vec-len x)) (a (f64-vec-ref x 0)))
+      (if (and lanes? (fx>= n 256))
+        (let* (((tmp !f64-vec) (sub-anchor! x a 0 n (f64-vec-make n 0.0)))
+               (sum (f64-vec-sum tmp)) (mu (f64/ sum (f64 n)))
+               ((tmp2 !f64-vec) (sub-mu-mut! tmp mu 0 n)) (d (f64-vec-dot tmp2 tmp2)))
+          (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241)))
+            (make-centered 1.0 (f64+ mu a) tmp2 d)
+            (let ((m (if (num/finite? mu) (dev-max x a mu 0 0.0) mu)))
+              (if (f64= m 0.0) (pack-centered x 1.0 a mu d nil)
+                (let* ((s (core/pow2-scale (if (num/finite? m) m (core/max-mag x))))
+                       (as (f64* s a)) (mus (mean-offset x s as 1 0.0 2.0)))
+                  (make-centered s (f64/ (f64+ mus as) s) (center x s as mus 0 n tmp2) (dev-sq x s as mus 0 0.0)))))))
+        (let* ((mu (mean-offset x 1.0 a 1 0.0 2.0)) (d (dev-sq x 1.0 a mu 0 0.0)))
+          (if (and (num/finite? d) (not (f64< d 1.499696813895631e-241))) (pack-centered x 1.0 a mu d lanes?)
+            (let ((m (if (num/finite? mu) (dev-max x a mu 0 0.0) mu)))
+              (if (f64= m 0.0) (pack-centered x 1.0 a mu d nil)
+                (center-at x (core/pow2-scale (if (num/finite? m) m (core/max-mag x))) lanes?))))))))
 
   ;; Uses the same summation order on every target, with no truncated-lag allocation.
   (def- dot-lag ((x f64-vec) (lag i64) (i i64) (end i64) (acc f64)) -> f64
     (if (fx= i end) acc
       (dot-lag x lag (fx+ i 1) end (f64+ acc (f64* (f64-vec-ref x i) (f64-vec-ref x (fx+ i lag)))))))
 
-  ;; Stores the eight lag sums of dot8 in lanes lag..lag + 7 of out (one call, so no sum stays live across a call).
-  (def- park8 ((out !f64-vec) (lag i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> !f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
-      lag a0) (fx+ lag 1) a1) (fx+ lag 2) a2) (fx+ lag 3) a3) (fx+ lag 4) a4) (fx+ lag 5) a5) (fx+ lag 6) a6) (fx+ lag 7) a7))
+  ;; 8-wide %zmm transposed 8-row lag accumulator: updates out[k] += sum_{r=0..7} v_r * x[i + r + k] in exact order.
+  (def- acf-row8! ((out !f64-vec) (x f64-vec) (i i64) (k i64) (hi i64)
+                   (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64)) -> !f64-vec
+    (if (fx>= k hi) out
+      (let* ((j (fx+ i k))
+             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out k) (f64* v0 (f64-vec-ref x j)))
+                                   (f64* v1 (f64-vec-ref x (fx+ j 1))))
+                             (f64* v2 (f64-vec-ref x (fx+ j 2))))
+                       (f64* v3 (f64-vec-ref x (fx+ j 3)))))
+             (s1 (f64+ (f64+ (f64+ (f64+ s0 (f64* v4 (f64-vec-ref x (fx+ j 4))))
+                                   (f64* v5 (f64-vec-ref x (fx+ j 5))))
+                             (f64* v6 (f64-vec-ref x (fx+ j 6))))
+                       (f64* v7 (f64-vec-ref x (fx+ j 7))))))
+        (acf-row8! (f64-vec-set out k s1) x i (fx+ k 1) hi v0 v1 v2 v3 v4 v5 v6 v7))))
 
-  ;; dot-lag for the eight lags lag..lag + 7 over the range they share, i in [i, end): eight independent chains in one
-  ;; pass, each summed in dot-lag's order, so the add latency overlaps. Parks the partial sums in out.
-  (def- dot8 ((x f64-vec) (out !f64-vec) (lag i64) (i i64) (end i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)
-              (a6 f64) (a7 f64)) -> !f64-vec
-    (if (fx>= i end) (park8 out lag a0 a1 a2 a3 a4 a5 a6 a7)
-      (let ((v (f64-vec-ref x i)) (j (fx+ i lag)))
-        (dot8 x out lag (fx+ i 1) end (f64+ a0 (f64* v (f64-vec-ref x j))) (f64+ a1 (f64* v (f64-vec-ref x (fx+ j 1))))
-          (f64+ a2 (f64* v (f64-vec-ref x (fx+ j 2)))) (f64+ a3 (f64* v (f64-vec-ref x (fx+ j 3))))
-          (f64+ a4 (f64* v (f64-vec-ref x (fx+ j 4)))) (f64+ a5 (f64* v (f64-vec-ref x (fx+ j 5))))
-          (f64+ a6 (f64* v (f64-vec-ref x (fx+ j 6)))) (f64+ a7 (f64* v (f64-vec-ref x (fx+ j 7))))))))
+  ;; Outer 8-row driver accumulating lags [1, hi) over i in [0, end8) in one L1-hot pass over out.
+  (def- acf-rows8! ((out !f64-vec) (x f64-vec) (i i64) (end8 i64) (hi i64)) -> !f64-vec
+    (if (fx>= i end8) out
+      (acf-rows8!
+        (acf-row8! out x i 1 hi (f64-vec-ref x i) (f64-vec-ref x (fx+ i 1)) (f64-vec-ref x (fx+ i 2))
+          (f64-vec-ref x (fx+ i 3)) (f64-vec-ref x (fx+ i 4)) (f64-vec-ref x (fx+ i 5))
+          (f64-vec-ref x (fx+ i 6)) (f64-vec-ref x (fx+ i 7)))
+        x (fx+ i 8) end8 hi)))
 
-  ;; Finishes lags [lag, stop) parked by dot8 up to end: each continues alone over its remaining terms, then divides.
-  (def- tails ((x f64-vec) (lag i64) (stop i64) (end i64) (denom f64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= lag stop) out
-      (let ((v (f64/ (dot-lag x lag end (fx- (f64-vec-len x) lag) (f64-vec-ref out lag)) denom)))
-        (tails x (fx+ lag 1) stop end denom (f64-vec-set out lag v)))))
+  ;; Finishes remaining tail samples [end8, n - lag) for each lag in [1, hi) and divides by lag-zero sum of squares.
+  (def- acf-finish! ((x f64-vec) (lag i64) (hi i64) (end8 i64) (denom f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= lag hi) out
+      (let ((v (f64/ (dot-lag x lag end8 (fx- (f64-vec-len x) lag) (f64-vec-ref out lag)) denom)))
+        (acf-finish! x (fx+ lag 1) hi end8 denom (f64-vec-set out lag v)))))
 
-  ;; Fills the biased ACF, using the full sample lag-zero denominator for every lag; eight lags share each pass.
+  ;; Fills the biased ACF using 8-wide %zmm transposed row accumulation for lag >= 8 and direct dot-lag for short lags.
   (def- acf-loop ((x f64-vec) (lag i64) (denom f64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx= lag (f64-vec-len out)) out)
-      ((fx<= (fx+ lag 8) (f64-vec-len out))
-       (let ((end (fx- (f64-vec-len x) (fx+ lag 7))))
-         (acf-loop x (fx+ lag 8) denom (tails x lag (fx+ lag 8) end denom (dot8 x out lag 0 end 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
-      (t (acf-loop x (fx+ lag 1) denom
-           (f64-vec-set out lag (f64/ (dot-lag x lag 0 (fx- (f64-vec-len x) lag) 0.0) denom))))))
+    (let* ((hi (f64-vec-len out))
+           (n (f64-vec-len x))
+           (max-lag (fx- hi 1))
+           (rem (fx- n max-lag)))
+      (cond
+        ((and (fx= lag 1) (fx>= max-lag 8) (fx>= rem 8))
+         (let* ((end8 (fxand rem -8))
+                ((z !f64-vec) (acf-zero! out 1 hi)))
+           (acf-finish! x 1 hi end8 denom (acf-rows8! z x 0 end8 hi))))
+        ((fx>= lag hi) out)
+        (t
+         (acf-loop x (fx+ lag 1) denom
+           (f64-vec-set out lag (f64/ (dot-lag x lag 0 (fx- n lag) 0.0) denom)))))))
+
+  ;; Zeroes lanes [k, hi) of out before accumulating ACF lags.
+  (def- acf-zero! ((out !f64-vec) (k i64) (hi i64)) -> !f64-vec
+    (if (fx>= k hi) out (acf-zero! (f64-vec-set out k 0.0) (fx+ k 1) hi)))
 
   ;; Validates work before allocating (n centered lanes plus lag + 1 outputs on every path) and retains the normalization
   ;; for AR innovations.
