@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **730th Verified Perf Merge (`#1076`, `e1644bd0a7`: ARM64 Media Codecs):** Accelerated `4K` `4:2:2`/`4:4:0`/`4:1:1` JPEG (`1.48x-1.78x` faster AArch64, `1.08x-1.12x #1` vs `libjpeg-turbo` x64), `Feed720_40f` GIF (`3.39x` `giflib`), and `12MP_Prog DRI` (`2.10x` x64 / `1.79x` A64) while cutting `app_media_full_a64 .text` `-4.38%` and `rss_jpeg_12mp` `-3.03%`.
 - **729th Verified Perf Merge (`#1075`, `b69d70ecb9`):** Swept `23/23 #1` across `automata` (`fst 40.3x` GCC), `multigrid` (`gmg2 20.0x` Clang), `cfd` (`cavity 11.1x` GCC), `dsp` (`fir 6.63x` GCC), and `json_web` (`hot_json -53.4% median_us`, `browser_web_wasm32 -3.37%`).
 - **`ml_mobile` `v.sdot`/`f32-round` (`e3006f3c31`), OS/XR Browser Pure-`.aln` (`41e015f635`) & macOS `chmod --` (`1b7feeab3b`):** Adopted unboxed `f32-round` and `v.sdot` unrolling in `ml_mobile` Q8_0 kernels, retired `-1,262` MJS LOC from `browser_demo.mjs` (`0 B` Wasm32 delta, OS/XR cumulative `-14,307` non-`.aln` LOC), and fixed BSD `chmod --` portability on macOS.
 - **[Pure-Alien `.aln -> PTX` GPU Architecture Design](ALIEN-PURE-ALN-GPU-DESIGN.md) (`103c7a7592`):** Approved v16 architecture defining 100% Pure-Alien `.aln -> PTX` GPU kernels and the `-1.33M` LOC `ext/ml/` retirement roadmap.
