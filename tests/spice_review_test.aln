@@ -483,6 +483,148 @@
          (fx= (i32-vec-len (nl/spicercm-perm (nl/spice-rcm-order c-oob-n lay-bad-field))) 0)
          (fx= (i32-vec-len (nl/spicercm-perm (nl/spice-rcm-order c-oob-n lay-bad))) 2))))
 
+;; Batched tridiagonal AC sweeps reject omega*L, omega*C, and pinned 1/(omega*L) overflows matching scalar MNA.
+(def- ac-tri-inductor-overflow () -> bool
+  (let ((l (nl/spice-default-limits)))
+    (and
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 1e300\nR2 n2 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c) (and (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 1 nil 2 0) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 10 nil 2 0) ((r/Err _) t) ((r/Ok _) nil)))))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 1e300\nL2 n2 n3 1\nR2 n3 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c) (and (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 1 nil 3 0) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 10 nil 3 0) ((r/Err _) t) ((r/Ok _) nil)))))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 1e100\nR2 n2 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c) (and (match (dc/spice-ac-sweep c l 1.0e209 2.0e209 1 nil 2 0) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (dc/spice-ac-sweep c l 1.0e209 2.0e209 10 nil 2 0) ((r/Err _) t) ((r/Ok _) nil)))))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nL1 in 0 1e300\nR1 in n1 1k\nR2 n1 n2 1k\nR3 n2 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c) (and (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 1 nil 2 0) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 10 nil 2 0) ((r/Err _) t) ((r/Ok _) nil)))))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nC1 in 0 1e300\nR1 in n1 1k\nR2 n1 n2 1k\nR3 n2 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c) (and (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 1 nil 2 0) ((r/Err _) t) ((r/Ok _) nil))
+                       (match (dc/spice-ac-sweep c l 1.0e18 1.0e19 10 nil 2 0) ((r/Err _) t) ((r/Ok _) nil)))))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nL1 in 0 1e-308\nR1 in n1 1k\nR2 n1 n2 1k\nR3 n2 0 1k\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c)
+         (and (match (dc/spice-ac-sweep c l 1.0e-3 1.0e-2 1 nil 2 0)
+                ((r/Err e) (equal e "spice: singular or ill-conditioned MNA matrix")) ((r/Ok _) nil))
+              (match (dc/spice-ac-sweep c l 1.0e-3 1.0e-2 10 nil 2 0)
+                ((r/Err e) (equal e "spice: singular or ill-conditioned MNA matrix")) ((r/Ok _) nil))))))))
+
+;; Checks every point of a batched tridiagonal AC sweep matches scalar MNA; comp? enforces componentwise Re/Im parity.
+(def- ac-tri-lanes-match? ((c nl/SpiceCircuit) (l nl/SpiceLimits) (pts (vec dc/SpiceAC))
+                           (pi int) (ni int) (i i64) (tol f64) (comp? bool)) -> bool
+  (if (fx>= i (len pts)) t
+    (let ((p (at pts i)))
+      (match (dc/spice-ac-sweep c l (dc/spiceac-hz p) (dc/spiceac-hz p) 1 nil pi ni)
+        ((r/Err _) nil)
+        ((r/Ok spts)
+         (let* ((q (at spts 0)) (sr (dc/spiceac-real q)) (si (dc/spiceac-imag q))
+                (ar (if (f64< sr 0.0) (f64- 0.0 sr) sr)) (ai (if (f64< si 0.0) (f64- 0.0 si) si))
+                (nm (f64+ ar ai))
+                (tr (f64+ 1.0e-30 (f64* tol (if comp? ar nm))))
+                (ti (f64+ 1.0e-30 (f64* tol (if comp? ai nm)))))
+           (and (near (dc/spiceac-real p) sr tr)
+                (near (dc/spiceac-imag p) si ti)
+                (ac-tri-lanes-match? c l pts pi ni (fx+ i 1) tol comp?))))))))
+
+;; Parses a linear circuit and verifies every point of an 8-point batched AC sweep matches scalar MNA.
+(def- ac-tri-sweep-ok? ((net str) (f0 f64) (f1 f64) (lg bool) (pnode str) (tol f64) (comp? bool) (pin-lane i64)) -> bool
+  (let ((l (nl/spice-default-limits)))
+    (match (nl/spice-parse-netlist net l)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let ((pi (r/option-unwrap-or (nl/spice-find-node c pnode) -1)))
+         (match (dc/spice-ac-sweep c l f0 f1 8 lg pi 0)
+           ((r/Err _) nil)
+           ((r/Ok pts)
+            (and (ac-tri-lanes-match? c l pts pi 0 0 tol comp?)
+                 (if (fx< pin-lane 0) t
+                   (let ((p (at pts pin-lane)))
+                     (match (dc/spice-ac-sweep c l (dc/spiceac-hz p) (dc/spiceac-hz p) 1 nil pi 0)
+                       ((r/Err _) nil)
+                       ((r/Ok spts)
+                        (let* ((q (at spts 0)) (sr (dc/spiceac-real q)) (si (dc/spiceac-imag q))
+                               (ar (if (f64< sr 0.0) (f64- 0.0 sr) sr)) (ai (if (f64< si 0.0) (f64- 0.0 si) si)))
+                          (and (near (dc/spiceac-real p) sr (f64+ 1.0e-30 (f64* 1.0e-12 ar)))
+                               (near (dc/spiceac-imag p) si (f64+ 1.0e-30 (f64* 1.0e-12 ai)))))))))))))))))
+
+;; Checks each listed lane stayed on the batched tridiagonal path (accurate yet distinct from scalar MNA).
+(def- ac-tri-kept-loop ((c nl/SpiceCircuit) (l nl/SpiceLimits) (pts (vec dc/SpiceAC))
+                        (pi int) (lanes (list i64)) (tol f64)) -> bool
+  (if (null lanes) t
+    (let ((p (at pts (car lanes))))
+      (match (dc/spice-ac-sweep c l (dc/spiceac-hz p) (dc/spiceac-hz p) 1 nil pi 0)
+        ((r/Err _) nil)
+        ((r/Ok spts)
+         (let* ((q (at spts 0)) (pr (dc/spiceac-real p)) (pi0 (dc/spiceac-imag p))
+                (sr (dc/spiceac-real q)) (si0 (dc/spiceac-imag q))
+                (nm (f64+ (if (f64< sr 0.0) (f64- 0.0 sr) sr) (if (f64< si0 0.0) (f64- 0.0 si0) si0)))
+                (tr (f64+ 1.0e-30 (f64* tol nm))))
+           (and (near pr sr tr) (near pi0 si0 tr)
+                (or (not (f64= pr sr)) (not (f64= pi0 si0)))
+                (ac-tri-kept-loop c l pts pi (cdr lanes) tol))))))))
+
+;; Verifies selected lanes stay on the batched tridiagonal path (accurate yet distinct from scalar MNA).
+(def- ac-tri-kept-lanes? ((net str) (f0 f64) (f1 f64) (cnt int) (lg bool) (pnode str) (lanes (list i64)) (tol f64)) -> bool
+  (let ((l (nl/spice-default-limits)))
+    (match (nl/spice-parse-netlist net l)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let ((pi (r/option-unwrap-or (nl/spice-find-node c pnode) -1)))
+         (match (dc/spice-ac-sweep c l f0 f1 cnt lg pi 0)
+           ((r/Err _) nil)
+           ((r/Ok pts) (ac-tri-kept-loop c l pts pi lanes tol))))))))
+
+;; Batched tridiagonal AC sweeps catch single-stage, cascaded multi-stage, middle-node, and late-lane Schur cancellation.
+(def- ac-tri-schur-cancellation () -> bool
+  (and
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nL1 n1 n2 1p\nR2 n2 0 1meg\n.end\n" 1.0 10.0 nil "n2" 1.0e-10 t -1)
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 100k\nL1 n1 n2 100n\nR2 n2 0 100k\n.end\n" 10.0 100.0 nil "n2" 1.0e-10 t -1)
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 100k\nC1 n1 n2 10u\nR2 n2 0 100k\n.end\n" 1.0e8 2.0e8 nil "n2" 1.0e-10 t -1)
+    ;; 2-stage ratio 1e-7 ladder pins the 1e6 cumulative Schur growth threshold.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 1.5915494309189535e-5\nR2 n2 0 1k\n.end\n" 1.0 8.0 nil "n2" 1.0e-10 t -1)
+    ;; 2-inductor cascaded ladder (sub-threshold per stage, cumulative cancellation across 2 stages).
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nL1 n1 n2 0.3u\nL2 n2 n3 0.1\nR2 n3 0 1meg\n.end\n" 1.0 8.0 nil "n3" 1.0e-10 t -1)
+    ;; 3-inductor stepped ladder (admittance ratio 1.2e-6 per stage).
+    (ac-tri-sweep-ok?
+      "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 2.7501974166279517e-16\nL2 n2 n3 2.291831180523293e-10\nL3 n3 n4 1.909859317102744e-4\nR2 n4 0 1k\n.end\n"
+      1.0 8.0 nil "n4" 1.0e-10 t -1)
+    ;; 4-inductor stepped ladder (admittance ratio 1e-4 per stage).
+    (ac-tri-sweep-ok?
+      "V1 in 0 0 AC 1 0\nR1 in n1 1k\nL1 n1 n2 1.5915494309189535e-14\nL2 n2 n3 1.5915494309189535e-10\nL3 n3 n4 1.5915494309189535e-6\nL4 n4 n5 1.5915494309189535e-2\nR2 n5 0 1k\n.end\n"
+      1.0 8.0 nil "n5" 1.0e-10 t -1)
+    ;; 3-free-node weakly-coupled middle-node cancellation verifies peak growth latches across later stages.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nL1 n1 n2 100n\nR2 n2 n3 1meg\nR3 n3 0 1\n.end\n" 1.0 8.0 nil "n2" 1.0e-10 t -1)
+    ;; Pure real Schur cancellation (predominantly real S0) matches scalar MNA error and real+L cascaded accuracy.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nR2 n1 n2 1m\nL2 n2 n3 1\nR3 n3 0 1meg\n.end\n" 1.0 8.0 nil "n3" 1.0e-10 t -1)
+    (let ((l (nl/spice-default-limits)))
+      (match (nl/spice-parse-netlist "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nR2 n1 n2 1n\nR3 n2 0 1meg\n.end\n" l)
+        ((r/Err _) nil)
+        ((r/Ok c)
+         (and (match (dc/spice-ac-sweep c l 1.0 8.0 1 nil 3 0)
+                ((r/Err e) (equal e "spice: singular or ill-conditioned MNA matrix")) ((r/Ok _) nil))
+              (match (dc/spice-ac-sweep c l 1.0 8.0 8 nil 3 0)
+                ((r/Err e) (equal e "spice: singular or ill-conditioned MNA matrix")) ((r/Ok _) nil))))))
+    ;; Log sweep whose even lanes 0..4 stay on tridiagonal while odd lane 5 triggers Schur fallback.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nC1 n1 n2 100p\nR2 n2 0 1meg\n.end\n" 1.0 1.0e14 t "n2" 1.0e-10 nil 5)
+    ;; Lane-0 growth (~2e6) pins the 1e6 threshold (vs 3e6) and lane-0 growth slot indexing.
+    (ac-tri-sweep-ok?
+      "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nL1 n1 n2 0.02914283829844207\nL2 n2 n3 92157.74650506282\nR2 n3 0 1meg\n.end\n"
+      1.0 8.0 nil "n1" 1.0e-10 t 0)
+    ;; Stage-0 small ratio + stage-1 ~6.6e5 ratio pins the leading 1 in 1 + |S|_1*(1+g)/|D_new|_1.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1k\nR2 n1 n2 10k\nL2 n2 n3 2.2e-4\nR3 n3 0 1k\n.end\n" 1.0 8.0 nil "n3" 1.0e-10 nil 0)
+    ;; Last-lane-only growth (~1.2e6 at lane 7, <1e6 at lanes 0..6) pins high-lane growth slot indexing.
+    (ac-tri-sweep-ok? "V1 in 0 0 AC 1 0\nR1 in n1 1k\nC1 n1 n2 48\nR2 n2 0 1k\n.end\n" 1.0 8.0 t "n2" 5.0e-10 nil 7)
+    ;; Purely reactive 300-point sweep (~2e5 growth) stays on tridiagonal across chunk 0 and chunk 1 (lanes 0 and 299).
+    (ac-tri-kept-lanes? "V1 in 0 0 AC 1 0\nC1 in n1 1u\nC2 n1 n2 0.4\nC3 n2 0 1u\n.end\n" 1.0 300.0 300 nil "n2" (list 0 299) 1.0e-10)
+    ;; Real-dominant diagonal (~2e5 growth, zero imag at stage 0) stays on tridiagonal rather than falling back on |Im(D)|.
+    (ac-tri-kept-lanes? "V1 in 0 0 AC 1 0\nR1 in n1 1meg\nR2 n1 n2 2.5\nR3 n2 n3 1meg\nL3 n3 0 1\n.end\n" 1.0 8.0 8 nil "n2" (list 0) 1.0e-10)))
+
 ;; Exercises the review's decimal grids, wide scales, roundoff poles, and waveform initial conditions.
 (def main () -> str
   (show (list
@@ -514,4 +656,6 @@
     (cons "fallback-chain-long" (fallback-chain-long))
     (cons "wave-isource-pack-bounds" (wave-isource-pack-bounds))
     (cons "m3-schur-codes-and-zrc-edges" (m3-schur-codes-and-zrc-edges))
-    (cons "forged-spice-structs-rejected" (forged-spice-structs-rejected))) "" t))
+    (cons "forged-spice-structs-rejected" (forged-spice-structs-rejected))
+    (cons "ac-tri-inductor-overflow" (ac-tri-inductor-overflow))
+    (cons "ac-tri-schur-cancellation" (ac-tri-schur-cancellation))) "" t))

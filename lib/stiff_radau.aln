@@ -1114,7 +1114,8 @@
                  (a0 (f64+ (f64-vec-ref ws 0) p0)) (a1 (f64+ (f64-vec-ref ws 1) p1)) (b0 (f64+ (f64-vec-ref ws 2) q0)) (d0 (f64+ (f64-vec-ref ws 3) r0c)) (b1 (f64+ (f64-vec-ref ws 4) q1)) (d1 (f64+ (f64-vec-ref ws 5) r1c))
                  (ok (f64+ (f64+ (f64+ (f64- a0 a0) (f64- a1 a1)) (f64+ (f64- b0 b0) (f64- d0 d0))) (f64+ (f64- b1 b1) (f64- d1 d1))))
                  (sz (cond ((and (rms-direct? s1) (rms-direct? s2) (rms-direct? s3)) (f64/ (f64sqrt (maxf s1 (maxf s2 s3))) sqn)) ((f64= ok 0.0) -2.0) (t -1.0))))
-            (put3 (put3 (put3 ws 0 a0 1 a1 2 b0) 3 d0 4 b1 5 d1) 12 sz 13 ok 14 0.0))))))
+            (if (f64= sz -2.0) (f64-vec-set ws 12 -4.0)
+              (put3 (put3 (put3 ws 0 a0 1 a1 2 b0) 3 d0 4 b1 5 d1) 12 sz 13 ok 14 0.0)))))))
   ;; Fast 2x2 real+complex autonomous k=1 register kernel (1 call, 0 ws[6..11] traffic, .lambda specialized!).
   (def- k1a2-id! ((y &f64-vec) (f0 &f64-vec) (ar &f64-vec) (ac &f64-vec) (piv &i32-vec) (ws !f64-vec) (h f64) (rtol f64) (atol f64) (sqn f64)) -> !f64-vec
     (let* ((sc0 (f64+ atol (f64* (absf (f64-vec-ref y 0)) rtol))) (sc1 (f64+ atol (f64* (absf (f64-vec-ref y 1)) rtol))))
@@ -1637,7 +1638,11 @@
         ((fx= n 2)
          (let (((w1 !f64-vec) (k1a2-id! y f0 ar ac piv ws z rt at sq)))
            (cond ((f64-ge (f64-vec-ref w1 12) -1.5) w1)
-                 ((f64> (f64-vec-ref w1 12) -3.5) (upd-fix-sentinel! w1 y 2 t rt at sq))
+                 ((f64> (f64-vec-ref w1 12) -3.5)
+                  (upd-fix-sentinel!
+                    (put3 (put3 w1 6 (f64-vec-ref w1 0) 7 (f64-vec-ref w1 1) 8 (f64-vec-ref w1 2))
+                      9 (f64-vec-ref w1 3) 10 (f64-vec-ref w1 4) 11 (f64-vec-ref w1 5))
+                    y 2 t rt at sq))
                  (t (radau-z-k1-auto! y f0 ar ac piv w1 2 z rt at sq)))))
         ((and (fx= n 6) (f64> at 1.0e-300) (f64< at 1.0e300))
          (let (((w1 !f64-vec) (uk1-6! (solve6-both! ar ac piv (rk1-6! ws f0 5 z)) y 5 rt at sq 0.0 0.0 0.0 0.0)))
