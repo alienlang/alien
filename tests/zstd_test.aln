@@ -5,6 +5,7 @@
 (import zstd_seq :as zs)
 (import compress_bytes :as b)
 (import compress_output :as co)
+(import compress_xxh :as xx)
 (import result :as res)
 
 ;; Converts a trusted lowercase hex fixture without importing another library package.
@@ -634,9 +635,80 @@
                   (match (z/decompress-dict f1025 d1025 131072 131072) ((res/Err _) t) (_ nil))))))
     (and ok-sol-plain ok-sol-dict ok-empty-msg ok-shrink ok-bhdr ok-dict-wlim ok-dict-16m ok-fmt-16m ok-multi-raw ok-cd28 ok-b1280 ok-w14-oow)))
 
+;; Verifies 3-way error parity across typed, stateless, and reusable DCtx decoders.
+(def- check-3way-err ((label str) (s str) (want str) (check-typed bool)) -> bool
+  (let* ((ok-ty (if (not check-typed) t
+                  (match (z/decompress-frame-budget s 67108864 8388608 4194304 1024)
+                    ((res/Err (z/ZstdCorrupt m)) (equal m want))
+                    (_ nil))))
+         (ok-st (match (z/decompress s) ((res/Err m) (equal m want)) (_ nil)))
+         ((d !u8-vec) (z/decompress-into-u8! (u8-vec-make 16 0) s))
+         (ok-dc (and (fx= (z/dctx-decoded-len d) -1) (equal (z/dctx-err d) want))))
+    (if (and ok-ty ok-st ok-dc) t (error (cat label ": error parity mismatch for " want)))))
+
+;; Sweeps xxh64-low-u8 parity against bytes-xxh64-low across 0..lim.
+(def- check-xxh-u8-sweep ((s str) (u u8-vec) (i i64) (lim i64)) -> bool
+  (cond
+    ((fx> i lim) t)
+    ((fx= (xx/xxh64-low-u8 u i) (xx/xxh64-low (sub s 0 i)))
+     (check-xxh-u8-sweep s u (fx+ i 1) lim))
+    (t (error (cat "xxh64-low-u8 mismatch at n=" (str i))))))
+
+;; Exercises reusable DCtx APIs, xxh64-low-u8, FSE-1416 builders & hostile bounds, and multi-frame error parity.
+(def- dctx-and-fse1416-regressions () -> bool
+  (let* ((h1a (hex "28b52ffd240505000000000000"))
+         (h1b (hex "28b52ffd240505000003000000"))
+         (h1c (hex "28b52ffd200a0c00000429000068656c6c6f"))
+         (h1d (hex "28b52ffd2005150000284129000068656c6c6f"))
+         (chk-hello (xx/xxh64-low "hello"))
+         (good1 (cat (hex "28b52ffd240529000068656c6c6f")
+                     (bytes-from-tvec (u8-vec-set-u32 (u8-vec-make 4 0) 0 chk-hello) 0 4)))
+         (skip8 (hex "502a4d1804000000deadbeef"))
+         (multi-zst (cat skip8 good1 skip8 good1))
+         (ok-errs (and (check-3way-err "lit-missing-0" h1a "zstd: missing literals header" t)
+                       (check-3way-err "lit-missing-03" h1b "zstd: missing literals header" t)
+                       (check-3way-err "lit-trunc-hdr" h1c "zstd: truncated literals header" t)
+                       (check-3way-err "lit-trunc-body" h1d "zstd: truncated literals" t)
+                       (check-3way-err "mf-trunc-magic" (cat good1 "X") "zstd: truncated frame magic" nil)
+                       (check-3way-err "mf-bad-magic" (cat good1 "JUNK") "zstd: invalid frame magic" nil)
+                       (check-3way-err "mf-res-desc" (cat good1 (hex "28b52ffd0800")) "zstd: reserved frame descriptor bit" nil)
+                       (check-3way-err "mf-res-blk" (cat good1 (hex "28b52ffd0000070000")) "zstd: reserved block type" nil)
+                       (check-3way-err "mf-f2-lit" (cat good1 h1c) "zstd: truncated literals header" nil)))
+         ((d0 !u8-vec) (z/decompress-into-u8! (u8-vec-make 8 0) multi-zst))
+         (n0 (z/dctx-decoded-len d0))
+         (err0 (z/dctx-err d0))
+         (got0 (if (fx<= n0 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n0 0) 0 d0 0 n0) 0 n0)))
+         ((dl !u8-vec) (z/decompress-range-into-u8! d0 multi-zst 0 (len multi-zst) 7 8388608))
+         (tiny (u8-vec-make 16 0))
+         (pat (mk-seq-bytes 0 260 73 19 (u8-vec-make 260 0)))
+         (upat (u8-vec-copy-str (u8-vec-make 260 0) 0 pat))
+         ((ft1 (!i64-vec 1416)) (zf/copy-default-into-1416 0 0 (i64-vec-make 1416 0)))
+         ((ft2 (!i64-vec 1416)) (zf/rle-into-1416 5 1 512 ft1))
+         ((ft-bad-qs (!i64-vec 1416)) (zf/fill-three-fse-1416 ft2 "ab" 2 2 0 -1 nil nil))
+         (e-qs (i64-vec-ref ft-bad-qs 1282))
+         ((ft-bad-md (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-qs "ab" 0 2 256 -1 nil nil))
+         (e-md (i64-vec-ref ft-bad-md 1282))
+         ((ft-bad-rle (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-md "a" 0 1 64 -1 nil nil))
+         (e-rle (i64-vec-ref ft-bad-rle 1282))
+         ((ft-bad-rep (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-rle "ab" 0 2 192 -1 nil nil))
+         (e-rep (i64-vec-ref ft-bad-rep 1282)))
+    (and ok-errs
+         (fx= n0 10) (equal err0 "") (equal got0 "hellohello")
+         (fx= (z/dctx-decoded-len dl) -1) (equal (z/dctx-err dl) "compression: output exceeds limit")
+         (fx= (z/dctx-decoded-len tiny) -1) (equal (z/dctx-err tiny) "zstd: invalid dctx buffer")
+         (check-xxh-u8-sweep pat upat 0 260)
+         (fx= (xx/xxh64-low-u8 upat -1) 0) (fx= (xx/xxh64-low-u8 upat 261) 0)
+         (fx> (i64-vec-ref ft-bad-rep 1) 0) (fx> (fxand (i64-vec-ref ft-bad-rep 512) 63) 0)
+         (fx= e-qs 14)
+         (fx= e-md 15)
+         (fx= e-rle 16)
+         (fx= e-rep 16)
+         (equal (zs/direct-u8-err-msg 35 "lim") "zstd: truncated literals header")
+         (equal (zs/direct-u8-err-msg 36 "lim") "zstd: truncated literals"))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1416-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

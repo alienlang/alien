@@ -399,12 +399,13 @@
   ;; 7-param single-stream X2 inner loop (sole caller u8-x2-one guards 0<=pos<=lim10<=out.len-42 and 64<=floor64<=cur<=s.len*8).
   (def- u8-x2-one-loop ((s str) (floor64 i64) (cur i64) (tab2 (i32-vec 2048))
                         (pos i64) (lim10 i64) (out !u8-vec)) -> !u8-vec
-    (if (and (fx<= pos lim10) (fx>= cur floor64))
-      (decode-lane-x2-4 s tab2 out cur pos c1 pos1 o1
-        (u8-x2-one-loop s floor64 c1 tab2 pos1 lim10 o1))
-      (let* ((u (u8-vec-len out))
-             ((o1 !u8-vec) (u8-vec-set-u32 out (fx- u 8) cur)))
-        (u8-vec-set-u32 o1 (fx- u 4) pos))))
+    (let ((flim (if (fx< floor64 57) 57 floor64)))
+      (if (and (fx<= pos lim10) (fx>= cur flim))
+        (decode-lane-x2-4 s tab2 out cur pos c1 pos1 o1
+          (u8-x2-one-loop s floor64 c1 tab2 pos1 lim10 o1))
+        (let* ((u (u8-vec-len out))
+               ((o1 !u8-vec) (u8-vec-set-u32 out (fx- u 8) cur)))
+          (u8-vec-set-u32 o1 (fx- u 4) pos)))))
 
   ;; Single-stream u64 2-symbol loop writing 4-8 bytes per reload directly into out !u8-vec (zero-BCE IPA inner loop).
   (def- u8-x2-one ((s str) (end i64) (floor64 i64) (cur i64) (tab2 (i32-vec 2048)) (depth i64) (mask i64)
@@ -423,10 +424,11 @@
   ;; Single-stream u64 1-symbol loop writing 4 bytes per reload directly into out !u8-vec (zero build-tab2, zero u64_to_val!).
   (def- u8-x1-one ((s str) (end i64) (floor64 i64) (cur i64) (tab i32-vec) (sh i64) (depth i64) (mask i64)
                    (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (if (and (fx<= pos (fx- limit 4)) (fx>= cur floor64))
-      (decode-lane-x1 s tab sh out cur pos c1 o1
-        (u8-x1-one s end floor64 c1 tab sh depth mask (fx+ pos 4) limit o1))
-      (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out)))
+    (let ((flim (if (fx< floor64 57) 57 floor64)))
+      (if (and (fx<= pos (fx- limit 4)) (fx>= cur flim))
+        (decode-lane-x1 s tab sh out cur pos c1 o1
+          (u8-x1-one s end floor64 c1 tab sh depth mask (fx+ pos 4) limit o1))
+        (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out))))
 
   ;; Ensures an affine literal scratch buffer has at least `need` bytes, reusing it in-place whenever large enough.
   (def- ensure-lit-buf ((buf !u8-vec) (need i64)) -> !u8-vec
@@ -497,12 +499,17 @@
   ;; Tail-recursive, zero-build-tab2 4-stream X1 Huffman decoder (16 bytes/iter via 4x u32 stores, 1 shared oa cursor).
   (def- quad4-x1 ((s str) (tab i32-vec) (sh i64) (left i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (olim i64) (out !u8-vec)) -> !u8-vec
-    (if (and (fx<= oa olim)
-             (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxshr ac64 30))
-             (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxshr de64 30)))
-      (decode-quad-x1-4 s tab sh out left ap cp dp ep oa ap1 cp1 dp1 ep1 o4
-        (quad4-x1 s tab sh left ac64 de64 ap1 cp1 dp1 ep1 (fx+ oa 4) olim o4))
-      (quad4-x1-exit out ap cp dp ep oa)))
+    (let* ((l1 (fxand ac64 1073741823)) (lim1 (if (fx< l1 57) 57 l1))
+           (l2 (fxshr ac64 30)) (lim2 (if (fx< l2 57) 57 l2))
+           (l3 (fxand de64 1073741823)) (lim3 (if (fx< l3 57) 57 l3))
+           (l4 (fxshr de64 30)) (lim4 (if (fx< l4 57) 57 l4)))
+      (if (and (fx<= oa olim)
+               (fx>= (fxor (fxor (fx- ap lim1) (fx- cp lim2))
+                           (fxor (fx- dp lim3) (fx- ep lim4)))
+                     0))
+        (decode-quad-x1-4 s tab sh out left ap cp dp ep oa ap1 cp1 dp1 ep1 o4
+          (quad4-x1 s tab sh left ac64 de64 ap1 cp1 dp1 ep1 (fx+ oa 4) olim o4))
+        (quad4-x1-exit out ap cp dp ep oa))))
 
   ;; Launches leaf quad4-x1 into reusable !u8-vec (+ 64 bytes slack/trailer) with 1-time dominating entry guards.
   (def- quad4-x1-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
@@ -535,12 +542,18 @@
   (def- quad4-x2 ((s str) (tab2 (i32-vec 2048)) (left i64) (last i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64) (out !u8-vec)) -> !u8-vec
     (let* ((sd (fx- se last)) (sc (fx- sd left)) (sa (fx- sc left))
+           (l1 (fxand ac64 1073741823)) (lim1 (if (fx< l1 57) 57 l1))
+           (l2 (fxshr ac64 30)) (lim2 (if (fx< l2 57) 57 l2))
+           (l3 (fxand de64 1073741823)) (lim3 (if (fx< l3 57) 57 l3))
+           (l4 (fxshr de64 30)) (lim4 (if (fx< l4 57) 57 l4))
            (oa (fxand oac 1048575)) (oc (fxand (fxshr oac 20) 1048575))
            (od (fxand ode 1048575)) (oe (fxand (fxshr ode 20) 1048575)))
-      (if (and (fx<= oa sa) (fx<= oc sc)
-               (fx<= od sd) (fx<= oe se)
-               (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxshr ac64 30))
-               (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxshr de64 30)))
+      (if (and (fx>= (fxor (fxor (fx- sa oa) (fx- sc oc))
+                           (fxor (fx- sd od) (fx- se oe)))
+                     0)
+               (fx>= (fxor (fxor (fx- ap lim1) (fx- cp lim2))
+                           (fxor (fx- dp lim3) (fx- ep lim4)))
+                     0))
         (decode-quad-x2-4p s tab2 out ap cp dp ep oa oc od oe ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 o4
           (quad4-x2 s tab2 left last se ac64 de64 ap1 cp1 dp1 ep1
                     (fxor oa1 (fxshl oc1 20)) (fxor od1 (fxshl oe1 20)) o4))
@@ -666,7 +679,7 @@
                        (if (or (fx< start 0) (fx= (huff-depth tree) 0))
                          (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
                          (let* ((cached (huff-tab2 tree))
-                                (want-x2 (and (null cached) (fx>= n 8192) (or (fx= fmt 0) (fx< r 134217720))))
+                                (want-x2 (and (null cached) (or (fx>= n 8192) (and (fx= kind 3) (fx>= n 512))) (or (fx= fmt 0) (fx< r 134217720))))
                                 (tree2 (if want-x2
                                          (make-huff (huff-depth tree) (huff-tab tree)
                                            (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0)))
