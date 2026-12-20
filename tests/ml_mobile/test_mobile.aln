@@ -22,6 +22,7 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "jni-shim" (list "examples/ml_mobile/android/ampk_jni.c"))
         (cons "jni-test" (list "tests/ml_mobile/ampk_jni_test.c"))
+        (cons "rt-jni" (list "tests/ml_mobile/rt_jni_test.aln"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
         (cons "bench-drv" (list "bench/ml_mobile/ampk_bench_driver.c"))
         (cons "apple-m" (list "ext/ml_mobile/ampk_apple.m"))
@@ -206,54 +207,174 @@
          (path (cat dir "/jni_vision.ampk")))
     (if (car r) (progn (write-file path (cdr r)) (cons t path)) r)))
 
-;; Build and run ampk_jni_test (text, plus Whisper + VAD speech and vision entry points) and the recording imageEmbed extent
-;; probe across clang, UBSan-trap, and gcc.
-(def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
+;; Check that every (aln-fn-name . expected-int) has exact form "(def- <name> () -> i64 <val>)" in text.
+(def- check-jni-aln-consts ((txt str) (xs (list (pair str i64)))) -> i64 (!io)
+  (if (null xs)
+    0
+    (let* ((nm (car (car xs)))
+           (v (cdr (car xs)))
+           (needle (cat "(def- " (cat nm (cat " () -> i64 " (cat (str v) ")"))))))
+      (fx+ (if (s/contains txt needle)
+             0
+             (progn (print-err (cat "[FAIL] mobile jni constants: rt_jni_test.aln missing " needle)) 1))
+           (check-jni-aln-consts txt (cdr xs))))))
+
+;; Pin C header constants in ext/ml_mobile/ampk.h and host FE_INVALID against tests/ml_mobile/rt_jni_test.aln.
+(def- check-jni-header-constants () -> i64 (!io !fs-ro)
+  (let* ((hdr (read-file "ext/ml_mobile/ampk.h"))
+         (aln (read-file (input-of "rt-jni")))
+         (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
+                     (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)
+                     (cons "AMPK_TOK_PARSE_SPECIAL" 1)))
+         (a-cs (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-unsup" 4)
+                     (cons "k-err-nonfinite" 5) (cons "k-w-copy" 0)
+                     (cons "k-tok-parse-special" 1) (cons "k-fe-invalid" 1)))
+         (rc (tc/check-header-constants "mobile jni C-headers" hdr c-cs nil))
+         (ra (check-jni-aln-consts aln a-cs)))
+    (if (and (fx= rc 0) (fx= ra 0))
+      (progn (print "[PASS] mobile jni constants: AMPK_OK/ARG/UNSUPPORTED/NONFINITE/WEIGHTS_COPY/TOK_PARSE_SPECIAL + FE_INVALID match rt_jni_test.aln") 0)
+      (progn (print-err "[FAIL] mobile jni constants: header drift vs rt_jni_test.aln") 1))))
+
+;; Build pure-Alien rt_jni_test.aln once to a host relocatable object; returns (status . obj-path).
+(def- build-rt-jni-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let ((tgt (tc/host-alien-target)))
+    (if (equal tgt "")
+      (cons (tc/skip "mobile jni shim: unsupported host target for Alien native object link") "")
+      (let* ((obj (cat dir "/rt_jni_test.o"))
+             (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
+                                   "--caps" "ffi,io" "--target" tgt
+                                   "--file" (input-of "rt-jni") "--out-obj" obj) "")))
+        (if (fx= (at r 0) 0)
+          (cons 0 obj)
+          (progn (print-err (cat "[FAIL] rt_jni_test.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
+
+;; Compile ampk_jni.c with cc/flags and link with rt_jni_test.o + libampk.a -> exec result vector.
+(def- link-jni-bin ((cc str) (flags (list str)) (shim-o str) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
+  (let ((c (sh/exec-cmd (cons cc (append flags (list "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                                     "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                                     "-c" (input-of "jni-shim") "-o" shim-o))) "")))
+    (if (not (fx= (at c 0) 0))
+      c
+      (sh/exec-cmd (cons cc (append flags (cons shim-o (cons rt-obj (cons liba
+                                           (append (tc/host-link-libs) (list "-lm" "-o" out-bin))))))) ""))))
+
+;; Check that a child process exited 0, produced no [FAIL] on stdout/stderr, no [SKIP] on stdout/stderr, and empty stderr.
+(def- jni-probe-ok-p ((r (vec any))) -> bool
+  (let ((out (at r 1)) (err (at r 2)))
+    (and (fx= (at r 0) 0)
+         (s/contains out "[PASS]")
+         (not (s/contains out "[FAIL]"))
+         (not (s/contains out "[SKIP]"))
+         (not (s/contains err "[FAIL]"))
+         (not (s/contains err "[SKIP]"))
+         (fx= (len (s/trim err)) 0))))
+
+;; Check that one rt_jni_test run exited 0 with all three [PASS] lines and clean stdout/stderr.
+(def- jni-run-ok-p ((r (vec any))) -> bool
+  (let ((out (at r 1)) (err (at r 2)))
+    (and (fx= (at r 0) 0)
+         (not (s/contains out "[FAIL]"))
+         (not (s/contains out "[SKIP]"))
+         (not (s/contains err "[FAIL]"))
+         (not (s/contains err "[SKIP]"))
+         (fx= (len (s/trim err)) 0)
+         (s/contains out "[PASS] ampk_jni:")
+         (s/contains out "[PASS] ampk_jni vision:")
+         (s/contains out "[PASS] ampk_jni speech:"))))
+
+;; Verify Valgrind Memcheck (0 errors, 0 bytes leaked) on BOTH rt_jni_test and jni_img_probe binaries.
+(def- check-jni-valgrind ((b-cl str) (b-img str) (uni-path str) (wp str) (vp str) (ip str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((is-mac (host-darwin-p))
+        (vg (sh/which "valgrind")))
     (cond
-      ((null cl) (print "[SKIP] mobile jni shim: clang not found") (cons 0 1))
-      (t (let* ((b-cl (cat dir "/jni_clang"))
-                (b-ub (cat dir "/jni_ubsan"))
-                (b-img (cat dir "/jni_img_probe"))
-                (b-gc (cat dir "/jni_gcc"))
-                ;; Copy fixture to a supplementary-Unicode (4-byte UTF-8 emoji) filename to verify standard UTF-8 JNI path!
-                (uni-path (cat dir (cat "/model_" (cat (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) ".ampk"))))
-                (_ (write-file uni-path (read-file model-path)))
-                (spf (build-speech-fixtures dir))
-                (wp (car (cdr spf))) (vp (cdr (cdr spf)))
-                (vif (build-vision-fixture dir)) (ip (cdr vif))
-                (c1 (sh/exec-cmd (list cl "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                       "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
-                                       liba "-pthread" "-lm" "-o" b-cl) ""))
-                (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
-                          ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
-                          ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp ip) ""))
-                          (t (vec 1 "" (at c1 2)))))
-                (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                       "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
-                                       (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-lm" "-o" b-ub) ""))
-                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
-                ;; Standalone recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
-                (ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
-                                       "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                       "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
-                                       "-pthread" "-lm" "-o" b-img) ""))
-                (ri (if (fx= (at ci 0) 0) (sh/exec-cmd (list b-img) "") (vec 1 "" (at ci 2))))
-                (c3 (if (null gc) (vec 0 "" "")
-                      (sh/exec-cmd (list gc "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
-                                         "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
-                                         liba "-pthread" "-lm" "-o" b-gc) "")))
-                (r3 (cond ((null gc) (vec 0 "" ""))
-                          ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp ip) ""))
-                          (t (vec 1 "" (at c3 2)))))
-                (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
-           (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ri 0) 0) (fx= (at r3 0) 0))
-             (progn (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/replace-all (s/trim (at r1 1)) "\n" " | "))))
-                    (print (s/trim (at ri 1)))
-                    (cons 0 sk))
-             (progn (print-err (cat "[FAIL] mobile jni shim: "
-                                    (cat (at r1 2) (cat " / " (cat (at r2 2) (cat " / " (cat (at ri 2) (cat " / " (at r3 2)))))))))
-                    (cons 1 sk))))))))
+      (is-mac (print "[SKIP] mobile jni valgrind: valgrind not supported on Darwin") (cons 0 1))
+      ((null vg) (print "[SKIP] mobile jni valgrind: valgrind not found") (cons 0 1))
+      (t (let* ((va (list vg "--leak-check=full" "--show-leak-kinds=all"
+                          "--errors-for-leak-kinds=all" "--error-exitcode=99"))
+                (r1 (sh/exec-cmd (append va (list b-cl uni-path wp vp ip)) ""))
+                (r2 (sh/exec-cmd (append va (list b-img)) ""))
+                (ok1 (and (fx= (at r1 0) 0) (not (s/contains (at r1 1) "[FAIL]")) (not (s/contains (at r1 2) "[FAIL]"))
+                          (s/contains (at r1 1) "[PASS] ampk_jni:") (s/contains (at r1 1) "[PASS] ampk_jni vision:")
+                          (s/contains (at r1 1) "[PASS] ampk_jni speech:")))
+                (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS]")
+                          (not (s/contains (at r2 1) "[FAIL]")) (not (s/contains (at r2 2) "[FAIL]")))))
+           (if (and ok1 ok2)
+             (progn (print "[PASS] mobile jni valgrind: rt_jni_test + jni_img_probe passed Memcheck (0 errors, 0 bytes leaked)") (cons 0 0))
+             (progn (print-err (cat "[FAIL] mobile jni valgrind: " (cat (at r1 2) (cat " | " (at r2 2))))) (cons 1 0))))))))
+
+;; Build and run standalone C recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
+(def- run-jni-img-probe ((cl str) (b-img str)) -> (vec any) (!io !fs-ro !exec)
+  (let ((ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
+                               "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                               "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
+                               "-pthread" "-lm" "-o" b-img) "")))
+    (if (fx= (at ci 0) 0) (sh/exec-cmd (list b-img) "") (vec 1 "" (at ci 2)))))
+
+;; Build and run pure-Alien rt_jni_test (text, Whisper, VAD, Vision) + standalone imageEmbed extent probe
+;; across clang, UBSan-trap, gcc, and Valgrind Memcheck.
+(def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc"))
+        (rc-h (check-jni-header-constants)))
+    (cond
+      ((not (fx= rc-h 0)) (cons 1 0))
+      ((null cl)
+       (print "[SKIP] mobile jni shim: clang not found")
+       (print "[SKIP] mobile jni valgrind: clang not found")
+       (cons 0 2))
+      (t (let* ((b-img (cat dir "/jni_img_probe"))
+                (ri (run-jni-img-probe cl b-img))
+                (ao (build-rt-jni-obj dir))
+                (r-ao (car ao)) (rt-obj (cdr ao)))
+           (cond
+             ((not (jni-probe-ok-p ri))
+              (print-err (cat "[FAIL] mobile jni imageEmbed probe: " (cat (at ri 1) (at ri 2))))
+              (cons 1 0))
+             ((fx> (tc/fails-of r-ao) 0) (cons 1 0))
+             ((fx= (len rt-obj) 0)
+              (print (s/trim (at ri 1)))
+              (print "[SKIP] mobile jni valgrind: unsupported host target")
+              (cons 0 (fx+ (tc/skips-of r-ao) 1)))
+             (t (let* ((b-cl (cat dir "/jni_clang"))
+                       (b-ub (cat dir "/jni_ubsan"))
+                       (b-gc (cat dir "/jni_gcc"))
+                       ;; Copy fixture to a supplementary-Unicode (4-byte UTF-8 emoji) filename to verify standard UTF-8 JNI path!
+                       (uni-path (cat dir (cat "/model_" (cat (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) ".ampk"))))
+                       (_ (write-file uni-path (read-file model-path)))
+                       (spf (build-speech-fixtures dir))
+                       (wp (car (cdr spf))) (vp (cdr (cdr spf)))
+                       (vif (build-vision-fixture dir)) (ip (cdr vif))
+                       (c1 (link-jni-bin cl (list "-Os") (cat dir "/jni_cl.o") rt-obj liba b-cl))
+                       (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
+                                 ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
+                                 ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp ip) ""))
+                                 (t (vec 1 "" (at c1 2)))))
+                       (r-u (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl) "") (vec 1 "" "build failed")))
+                       (r-ev (if (and (fx= (at c1 0) 0) (car spf))
+                               (sh/exec-cmd (list b-cl uni-path wp vp "") "")
+                               (vec 0 "" "skipped")))
+                       (c2 (link-jni-bin cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                                         (cat dir "/jni_ub.o") rt-obj liba b-ub))
+                       (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
+                       (c3 (if (null gc) (vec 0 "" "")
+                             (link-jni-bin gc (list "-Os") (cat dir "/jni_gc.o") rt-obj liba b-gc)))
+                       (r3 (cond ((null gc) (vec 0 "" ""))
+                                 ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp ip) ""))
+                                 (t (vec 1 "" (at c3 2)))))
+                       (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
+                  (if (and (jni-run-ok-p r1) (fx= (at r-u 0) 2) (fx= (at r-ev 0) 1)
+                           (jni-run-ok-p r2)
+                           (or (null gc) (jni-run-ok-p r3)))
+                    (let ((rv (check-jni-valgrind b-cl b-img uni-path wp vp ip)))
+                      (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/replace-all (s/trim (at r1 1)) "\n" " | "))))
+                      (print (s/trim (at ri 1)))
+                      (cons (car rv) (fx+ sk (cdr rv))))
+                    (progn (print-err (cat "[FAIL] mobile jni shim: r1="
+                                           (cat (str (at r1 0)) (cat " " (cat (at r1 2)
+                                                (cat " | usage=" (cat (str (at r-u 0))
+                                                (cat " | empty-vis=" (cat (str (at r-ev 0))
+                                                (cat " | r2=" (cat (str (at r2 0)) (cat " " (cat (at r2 2)
+                                                (cat " | r3=" (cat (str (at r3 0)) (cat " " (at r3 2)))))))))))))))))
+                           (cons 1 sk)))))))))))
 
 ;; Parse timing-adapter JSON output and validate Section 11.2 interval, pass-trace, chunks & token invariants.
 (def- check-bench-json ((txt str) (want-mode str) (want-sched str) (want-gen i64) (want-reset i64)
