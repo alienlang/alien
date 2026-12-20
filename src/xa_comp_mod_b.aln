@@ -2563,7 +2563,7 @@
          (xa-air-priv-bucket-gather (nth 0 sc) (nth 2 sc) (nth 1 sc) nil)))))
 
 ;; Build an O(1) map of AIR function names in `fns`.
-(def- xa-air-fn-name-set (fns acc)
+(def xa-air-fn-name-set (fns acc)
   (if (null fns) acc (xa-air-fn-name-set (cdr fns) (put acc (xa-air-fn-name (car fns)) t))))
 
 ;; Filter `names` keeping every name except those present in `pre-set` and absent from `post-set`.
@@ -2573,13 +2573,16 @@
       (xa-air-filter-shaken-ord (cdr names) pre-set post-set
         (if (and (has pre-set nm) (not (has post-set nm))) acc (cons nm acc))))))
 
-;; Update `cmod :funord` by dropping only definitions that existed in `pre-fns` and were shaken out of `post-fns`.
-(def xa-air-filter-shaken-funord (cmod pre-fns post-fns)
-  (let* ((pre-set (xa-air-fn-name-set pre-fns (map)))
-         (post-set (xa-air-fn-name-set post-fns (map)))
+;; Update `cmod :funord` using a precomputed `pre-set` map so callers do not pin `hmod` live across AIR-L compilation.
+(def xa-air-filter-shaken-funord-set (cmod pre-set post-fns)
+  (let* ((post-set (xa-air-fn-name-set post-fns (map)))
          (fo (xa-cmod-xcmfunord cmod))
          (nfo (xa-air-filter-shaken-ord fo pre-set post-set nil)))
     (if (fx= (xa-list-len nfo) (xa-list-len fo)) cmod (xa-cmod-upd cmod :funord nfo))))
+
+;; Update `cmod :funord` by dropping only definitions that existed in `pre-fns` and were shaken out of `post-fns`.
+(def xa-air-filter-shaken-funord (cmod pre-fns post-fns)
+  (xa-air-filter-shaken-funord-set cmod (xa-air-fn-name-set pre-fns (map)) post-fns))
 
 ;; Scan block instructions `insts[i..n)` tallying eligible direct call counts, per-caller counts, candidate-caller flags, non-inlinable refs, and loop/hot flags.
 (def- xa-air-priv-scan-insts (insts (i i64) (n i64) fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc orefs iloop hhot)
@@ -2730,13 +2733,13 @@
                  (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
                    admit cused cres t1 t2 t3))))))))))
 
-;; Priority-ordered O(C) single-pass budgeted private candidate selector returning `(list admit skip used skip-delta budget skip-callers caller-res)`.
-(def xa-air-priv-select (fns pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
+;; Priority-ordered O(C) single-pass budgeted private candidate selector walking candidate order `ord` while scanning calls in `fns`.
+(def xa-air-priv-select-ord (fns ord pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
   (let* ((sc (xa-air-priv-scan-fns fns pc (map) (map) (map) (map) (map) (map)))
          (cof (nth 5 sc))
          (base (xa-air-m4b-fns-insts fns 0))
          (budget (fx/ (fx* budget-pct (fx+ base rt-est)) 100))
-         (pt (xa-air-priv-partition fns pc (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 4 sc) cof
+         (pt (xa-air-priv-partition ord pc (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 4 sc) cof
                can-shk t1max t23max t23-leaf (map) (map) (map) nil nil nil))
          (g1 (xa-air-priv-greedy-loop (xa-air-priv-bucket-sort (nth 3 pt) cof (nth 1 pt))
                budget 0 0 (nth 0 pt) (map) (map) cof (nth 1 pt) (nth 2 pt)))
@@ -2745,6 +2748,10 @@
          (g3 (xa-air-priv-greedy-loop (xa-air-priv-bucket-sort (nth 5 pt) cof (nth 5 g2))
                budget (nth 0 g2) (nth 1 g2) (nth 2 g2) (nth 3 g2) (nth 4 g2) cof (nth 5 g2) (nth 6 g2))))
     (list (nth 2 g3) (nth 3 g3) (nth 0 g3) (nth 1 g3) budget (nth 4 g3) (nth 6 g3))))
+
+;; Priority-ordered O(C) single-pass budgeted private candidate selector returning `(list admit skip used skip-delta budget skip-callers caller-res)`.
+(def xa-air-priv-select (fns pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
+  (xa-air-priv-select-ord fns fns pc rt-est budget-pct t1max t23max can-shk t23-leaf))
 
 ;; Validate instructions `insts[i..n)` of a shared AIR-H private `def-` candidate (honoring `keep-frames`, unsafe ops, and unique facts).
 (def- xa-air-h-priv-safe-insts (insts (i i64) (n i64) cname vt kinds)
@@ -2818,7 +2825,7 @@
         nil))))
 
 ;; Index eligible `"mod-local"` private `def-` callees for shared cross-target AIR-H inlining (`os-p` admits `opt-size` Tier-1 only).
-(def- xa-air-h-priv-cands (fns kinds fmap (t1max i64) os-p acc)
+(def xa-air-h-priv-cands (fns kinds fmap (t1max i64) os-p acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (attrs (xa-air-fn-attrs fn)) (vt (xa-air-fn-valtbl fn))
            (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (rets (xa-air-fn-rets fn)) (blkidx (xa-air-fn-blkidx fn))
@@ -2840,8 +2847,39 @@
       (xa-air-h-priv-cands (cdr fns) kinds fmap t1max os-p
         (if new (put acc nm (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec new))) acc)))))
 
+;; Append cross-chunk candidate fns in `extra` absent from `seen` onto `acc` in deterministic order.
+(def- xa-air-priv-merge-ord (extra seen acc)
+  (if (null extra)
+    (reverse acc)
+    (let ((nm (xa-air-fn-name (car extra))))
+      (xa-air-priv-merge-ord (cdr extra) seen (if (has seen nm) acc (cons (car extra) acc))))))
+
+;; Chunk-worker budgeted private `def-` AIR-H inliner combining intra-chunk candidates with cross-chunk pure leaf
+;; candidates `mod-priv` (`(cons mod-pc mod-ord)`), running sequentially (`can-shk = nil`) with zero nested `pmap-vec`.
+(def xa-air-opt-h-inline-priv-chunk-on (funcs dk mod-priv on-p)
+  (let* ((base-pc (if (pairp mod-priv) (car mod-priv) (map)))
+         (pc0 (xa-air-h-priv-cands funcs dk (xa-air-l-build-fn-map funcs (map)) 60 nil base-pc)))
+    (if (fx= (map-len pc0) 0)
+      (xa-on-ret funcs nil on-p)
+      (let* ((ord (if (and (pairp mod-priv) (pairp (cdr mod-priv)))
+                    (xa-append-fast funcs (xa-air-priv-merge-ord (cdr mod-priv) (xa-air-fn-name-set funcs (map)) nil))
+                    funcs))
+             (sel (xa-air-priv-select-ord funcs ord pc0 6000 1 60 40 nil t))
+             (pc-admit (nth 0 sel))
+             (pc-skip (nth 1 sel))
+             (rr (cond
+                   ((fx= (map-len pc-admit) 0) (xa-on-ret funcs nil on-p))
+                   ((not on-p) (xa-air-m4b-inline-air-fns-res funcs pc-admit (map) (nth 6 sel) nil))
+                   (t (xa-air-m4b-inline-air-seq-on funcs pc-admit (map) (nth 6 sel) (map) 'airh-priv nil nil))))
+             (rw (xa-on-v rr on-p))
+             (ev0 (if (and on-p (fx> (map-len pc-admit) 0)) (xa-on-cat (list (xa-on-ev-snap 'airh-priv)) (xa-on-e rr on-p)) nil))
+             (ev1 (if (and on-p (fx> (map-len pc-skip) 0))
+                    (xa-on-private-guard-ev pc-skip (fx+ (nth 2 sel) (nth 3 sel)) (nth 4 sel) (nth 5 sel) ev0)
+                    ev0)))
+        (xa-on-ret rw ev1 on-p)))))
+
 ;; Shared cross-target (AArch64/Wasm32/obj) budgeted private `def-` AIR-H inliner with dead `mod-local` shaking and accurate guard notes.
-(def- xa-air-opt-h-inline-priv-fns-on (funcs dk priv-mode on-p)
+(def xa-air-opt-h-inline-priv-fns-on (funcs dk priv-mode on-p)
   (let* ((os-p (eq priv-mode 'os))
          (can-shk (or os-p (eq priv-mode 'o2-shk)))
          (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
