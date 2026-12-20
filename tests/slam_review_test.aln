@@ -1400,6 +1400,303 @@
                         ((r/Err _) t) ((r/Ok _) nil)))))
     (and ok-prng ok-dim ok-sub ok-ext ok-rej)))
 
+;; Copies ws[base..base+n) into a fresh f64-vec without consuming ws.
+(def- ws-read-slice ((ws &f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (ws-read-slice ws base (fx+ i 1) n (f64-vec-set out i (f64-vec-ref ws (fx+ base i))))))
+
+;; Copies src[0..n) into ws[base..base+n) in place.
+(def- ws-write-slice ((ws !f64-vec) (base i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) ws (ws-write-slice (f64-vec-set ws (fx+ base i) (f64-vec-ref src i)) base src (fx+ i 1) n)))
+
+;; Applies an ObserveFn in place to every packed sigma row ws[off..off+rows*n) for workspace parity tests.
+(def- ws-apply-motion-row ((ws !f64-vec) (off i64) (n i64) (fnx s/ObserveFn) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((base (fx+ off (fx* r n)))
+           (y (fnx (ws-read-slice ws base 0 n (f64-vec-make n 0.0)))))
+      (ws-apply-motion-row (ws-write-slice ws base y 0 n) off n fnx (fx+ r 1) rows))))
+
+;; Applies an ObserveFn from sigma rows ws[soff..] into obs rows ws[yoff..] for workspace parity tests.
+(def- ws-apply-obs-row ((ws !f64-vec) (soff i64) (yoff i64) (n i64) (d i64) (hfn s/ObserveFn) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((sb (fx+ soff (fx* r n))) (yb (fx+ yoff (fx* r d)))
+           (y (hfn (ws-read-slice ws sb 0 n (f64-vec-make n 0.0)))))
+      (ws-apply-obs-row (ws-write-slice ws yb y 0 d) soff yoff n d hfn (fx+ r 1) rows))))
+
+;; Copies observation z[0..d) into ws[zoff..zoff+d) in place.
+(def- ws-write-z ((ws !f64-vec) (zoff i64) (z f64-vec) (i i64) (d i64)) -> !f64-vec
+  (if (fx>= i d) ws (ws-write-z (f64-vec-set ws (fx+ zoff i) (f64-vec-ref z i)) zoff z (fx+ i 1) d)))
+
+;; Checks exact UkfState parity between two Gaussian states within absolute tolerance tol.
+(def- ukf-state-close? ((a s/UkfState) (b s/UkfState) (tol f64)) -> bool
+  (and (vec-close? (s/ukfstate-mean a) (s/ukfstate-mean b) 0 tol)
+       (vec-close? (s/ukfstate-cov a) (s/ukfstate-cov b) 0 tol)))
+
+;; Runs one workspace predict+update step and verifies parity against sequential ukf-predict + ukf-update.
+(def- ws-one-step-parity? ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (f1 s/ObserveFn) (q f64-vec)
+                           (h1 s/ObserveFn) (z f64-vec) (r0 f64-vec) (xa int) (za int) (tol f64)) -> bool
+  (let* ((n (f64-vec-len (s/ukfstate-mean st))) (d (f64-vec-len z))
+         ((ws !f64-vec) (s/ukf-ws-init o st mp q d r0 xa za))
+         (soff (s/ukf-ws-sigma-offset ws)) (yoff (s/ukf-ws-obs-offset ws))
+         (zoff (s/ukf-ws-z-offset ws)) (rows (s/ukf-ws-rows ws))
+         ((w1 !f64-vec) (ws-apply-motion-row ws soff n f1 0 rows))
+         ((w2 !f64-vec) (s/ukf-ws-predict-finish w1))
+         ((w3 !f64-vec) (ws-write-z w2 zoff z 0 d))
+         ((w4 !f64-vec) (ws-apply-obs-row w3 soff yoff n d h1 0 rows))
+         ((w5 !f64-vec) (s/ukf-ws-update-finish w4)))
+    (match (s/ukf-ws-state w5)
+      ((r/Err _) nil)
+      ((r/Ok fast)
+       (match (s/ukf-predict o st mp f1 q xa)
+         ((r/Err _) nil)
+         ((r/Ok pr)
+          (match (s/ukf-update o pr mp h1 z r0 xa za)
+            ((r/Err _) nil)
+            ((r/Ok ref) (ukf-state-close? fast (s/ukfupdate-state ref) tol)))))))))
+
+;; Runs multi-step 6x2 nonlinear UKF workspace loop vs sequential ukf-predict + ukf-update (with mid-run borrowed read).
+(def- ws-multistep-6x2-loop ((o s/SlamLimits) (ws !f64-vec) (ref s/UkfState) (mp s/MerweParams)
+                             (q f64-vec) (r0 f64-vec) (i i64) (steps i64)) -> bool
+  (if (fx>= i steps)
+    (match (s/ukf-ws-state ws) ((r/Err _) nil) ((r/Ok st) (ukf-state-close? st ref 1.0e-11)))
+    (let* ((mid-ok (if (fx= i 5)
+                     (match (s/ukf-ws-state ws) ((r/Err _) nil) ((r/Ok st) (ukf-state-close? st ref 1.0e-11)))
+                     t))
+           (soff (s/ukf-ws-sigma-offset ws)) (yoff (s/ukf-ws-obs-offset ws))
+           (zoff (s/ukf-ws-z-offset ws)) (rows (s/ukf-ws-rows ws))
+           (fi (f64 i))
+           (z (f64-vec-from-list (list (f64+ 2.2 (f64* 0.15 (m/sin fi))) (f64+ 8.9 (f64* 0.12 (m/cos fi))))))
+           ((w1 !f64-vec) (ws-apply-motion-row ws soff 6 ukf6-motion-one 0 rows))
+           ((w2 !f64-vec) (s/ukf-ws-predict-finish w1))
+           ((w3 !f64-vec) (ws-write-z w2 zoff z 0 2))
+           ((w4 !f64-vec) (ws-apply-obs-row w3 soff yoff 6 2 ukf6-obs2-one 0 rows))
+           ((w5 !f64-vec) (s/ukf-ws-update-finish w4)))
+      (if (not mid-ok) nil
+        (match (s/ukf-predict o ref mp ukf6-motion-one q -1)
+          ((r/Err _) nil)
+          ((r/Ok pr)
+           (match (s/ukf-update o pr mp ukf6-obs2-one z r0 -1 -1)
+             ((r/Err _) nil)
+             ((r/Ok u2) (ws-multistep-6x2-loop o w5 (s/ukfupdate-state u2) mp q r0 (fx+ i 1) steps)))))))))
+
+;; Builds a diagonal n*n covariance with constant diagonal d.
+(def- ws-diag-n ((n i64) (d f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (ws-diag-n n d (fx+ i 1) (f64-vec-set out (fx* i (fx+ n 1)) d))))
+
+;; Verifies UKF workspace parity across 1x1, 2x1, 3x2 angular, 6x2 multi-step, 6x3, 8x4, and multi-rate schedules.
+(def- ukf-ws-parity-regressions ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.7 2.0 0.0))
+         (x6 (f64-vec-from-list (list 0.1 -0.2 0.7 0.5 0.04 -0.03)))
+         (p6 (make-tridiag-6 0.12 0.025 0 (f64-vec-make 36 0.0)))
+         (q6 (make-tridiag-6 0.004 0.0005 0 (f64-vec-make 36 0.0)))
+         (r2 (f64-vec-from-list (list 0.01 0.002 0.002 0.015)))
+         (st6 (s/make-ukfstate x6 p6))
+         (ok-multi (ws-multistep-6x2-loop o (s/ukf-ws-init o st6 mp q6 2 r2 -1 -1) st6 mp q6 r2 0 10))
+         (id1 (lambda ((v f64-vec)) -> f64-vec v))
+         (ok-1x1 (ws-one-step-parity? o (s/make-ukfstate (f64-vec-make 1 0.5) (f64-vec-make 1 0.2)) mp
+                   (lambda ((v f64-vec)) -> f64-vec (f64-vec-make 1 (f64+ (at v 0) (f64* 0.1 (m/sin (at v 0))))))
+                   (f64-vec-make 1 0.01) id1 (f64-vec-make 1 0.6) (f64-vec-make 1 0.05) -1 -1 1.0e-12))
+         (ok-2x1 (ws-one-step-parity? o (s/make-ukfstate (f64-vec-from-list (list 0.4 -0.2))
+                                          (f64-vec-from-list (list 0.8 0.1 0.1 0.6))) mp
+                   (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (f64+ (at v 0) (f64* 0.3 (at v 1))) (at v 1))))
+                   (f64-vec-from-list (list 0.1 0.02 0.02 0.2))
+                   (lambda ((v f64-vec)) -> f64-vec (f64-vec-make 1 (f64+ (at v 0) (f64* 0.25 (at v 1)))))
+                   (f64-vec-make 1 0.7) (f64-vec-make 1 0.15) -1 -1 1.0e-12))
+         (ok-6x2-ang (ws-one-step-parity? o (s/make-ukfstate (f64-vec-from-list (list 0.1 -0.2 3.13 0.5 0.04 -0.03)) p6) mp
+                       id1 q6 ukf6-proj2-one (f64-vec-from-list (list -3.12 0.4)) r2 2 0 1.0e-11))
+         (ok-6x3 (ws-one-step-parity? o st6 mp ukf6-motion-one q6 ukf6-obs3-one
+                   (f64-vec-from-list (list 0.2 0.15 0.48))
+                   (f64-vec-from-list (list 0.02 0.001 0.0 0.001 0.03 0.002 0.0 0.002 0.04)) -1 -1 1.0e-11))
+         (x8 (f64-vec-from-list (list 0.1 -0.2 0.3 -0.4 0.5 -0.6 0.7 -0.8)))
+         (p8 (ws-diag-n 8 0.1 0 (f64-vec-make 64 0.0)))
+         (q8 (ws-diag-n 8 0.005 0 (f64-vec-make 64 0.0)))
+         (r4 (ws-diag-n 4 0.02 0 (f64-vec-make 16 0.0)))
+         (ok-8x4 (ws-one-step-parity? o (s/make-ukfstate x8 p8) mp id1 q8
+                   (lambda ((v f64-vec)) -> f64-vec
+                     (f64-vec-from-list (list (f64+ (at v 0) (at v 4)) (f64+ (at v 1) (at v 5))
+                                              (f64+ (at v 2) (at v 6)) (f64+ (at v 3) (at v 7)))))
+                   (f64-vec-from-list (list 0.55 -0.75 0.95 -1.15)) r4 -1 -1 1.0e-11))
+         ;; Multi-rate predict -> predict -> update and update -> update parity.
+         (z2 (f64-vec-from-list (list 2.4 9.1)))
+         (ok-mr
+           (let* (((w0 !f64-vec) (s/ukf-ws-init o st6 mp q6 2 r2 -1 -1))
+                  (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0))
+                  (zoff (s/ukf-ws-z-offset w0)) (rows (s/ukf-ws-rows w0))
+                  ((w1 !f64-vec) (s/ukf-ws-predict-finish (ws-apply-motion-row w0 soff 6 ukf6-motion-one 0 rows)))
+                  ((w2 !f64-vec) (s/ukf-ws-predict-finish (ws-apply-motion-row w1 soff 6 ukf6-motion-one 0 rows)))
+                  ((w3 !f64-vec) (s/ukf-ws-update-finish
+                                   (ws-apply-obs-row (ws-write-z w2 zoff z2 0 2) soff yoff 6 2 ukf6-obs2-one 0 rows)))
+                  ((w4 !f64-vec) (s/ukf-ws-update-finish
+                                   (ws-apply-obs-row (ws-write-z w3 zoff z2 0 2) soff yoff 6 2 ukf6-obs2-one 0 rows))))
+             (match (s/ukf-ws-state w4)
+               ((r/Err _) nil)
+               ((r/Ok fast)
+                (match (s/ukf-predict o st6 mp ukf6-motion-one q6 -1)
+                  ((r/Err _) nil)
+                  ((r/Ok p1)
+                   (match (s/ukf-predict o p1 mp ukf6-motion-one q6 -1)
+                     ((r/Err _) nil)
+                     ((r/Ok p2)
+                      (match (s/ukf-update o p2 mp ukf6-obs2-one z2 r2 -1 -1)
+                        ((r/Err _) nil)
+                        ((r/Ok u1)
+                         (match (s/ukf-update o (s/ukfupdate-state u1) mp ukf6-obs2-one z2 r2 -1 -1)
+                           ((r/Err _) nil)
+                           ((r/Ok u2) (ukf-state-close? fast (s/ukfupdate-state u2) 1.0e-11))))))))))))))
+    (and ok-multi ok-1x1 ok-2x1 ok-6x2-ang ok-6x3 ok-8x4 ok-mr)))
+
+;; Verifies UKF workspace extreme-scale, cov6 overflow, huge-wo, negative-wd cancellation, and cross-cov underflow fallbacks.
+(def- ukf-ws-scale-regressions ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.7 2.0 0.0)) (mp1 (s/make-merweparams 1.0 2.0 0.0))
+         (mp-zero (s/make-merweparams 1.0 0.0 0.0)) (mp-kap (s/make-merweparams 1.0 1.0e150 1.0e150))
+         (id1 (lambda ((v f64-vec)) -> f64-vec v))
+         (x0 (f64-vec-make 6 0.0)) (z0 (f64-vec-make 2 0.0))
+         (p1 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r1 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (p-hi (make-tridiag-6 1.0e200 0.0 0 (f64-vec-make 36 0.0)))
+         (r-hi (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0e200)))
+         (ok-hi (ws-one-step-parity? o (s/make-ukfstate x0 p-hi) mp id1 p-hi ukf6-proj2-one z0 r-hi -1 -1 1.0e-11))
+         (x-nz (f64-vec-from-list (list 1.0e150 -2.0e150 0.5e150 -0.3e150 0.4e150 -0.2e150)))
+         (z-nz (f64-vec-from-list (list 4.0e150 -6.0e150)))
+         (q-ov (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)))
+         (r-ov (f64-vec-from-list (list 1.0e305 0.0 0.0 1.0e305)))
+         (p-ov0 (f64-vec-set (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)) 0 1.5e307))
+         (p-ov5 (f64-vec-set (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)) 35 1.5e307))
+         (ok-ov0 (ws-one-step-parity? o (s/make-ukfstate x-nz p-ov0) mp1 id1 q-ov ukf6-proj2-one z-nz r-ov -1 -1 1.0e-11))
+         (ok-ov5 (ws-one-step-parity? o (s/make-ukfstate x-nz p-ov5) mp1 id1 q-ov ukf6-proj2-one z-nz r-ov -1 -1 1.0e-11))
+         (ok-wo (ws-one-step-parity? o (s/make-ukfstate x0 p1) mp-kap id1 p1 ukf6-proj2-one z0 r1 -1 -1 1.0e-11))
+         (ok-cancel
+           (let* (((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp-zero p1 2 r1 -1 -1))
+                  (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+                  ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                  (yref (obs2-cancel-loop 13 0 1.23456789e10 0.0 (f64-vec-make 26 0.0)))
+                  ((w2 !f64-vec) (ws-write-z (ws-write-z w1 yoff yref 0 26) zoff z0 0 2))
+                  ((w3 !f64-vec) (s/ukf-ws-update-finish w2)))
+             (match (s/ukf-ws-state w3)
+               ((r/Err _) nil)
+               ((r/Ok fast)
+                (match (s/ukf-step-batch o (s/make-ukfstate x0 p1) mp-zero ukf-id-batch p1
+                         (lambda ((_pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+                           (obs2-cancel-loop rows 0 1.23456789e10 0.0 (f64-vec-make (fx* rows 2) 0.0)))
+                         z0 r1 -1 -1)
+                  ((r/Err _) nil)
+                  ((r/Ok ref) (ukf-state-close? fast (s/ukfupdate-state ref) 1.0e-7)))))))
+         (ok-cx
+           (let* ((mp05 (s/make-merweparams 0.5 2.0 0.0)) (p-cx (diag6-pair 1.0e280 0 0 0.0))
+                  (r-cx (f64-vec-from-list (list 1.0e138 0.0 0.0 1.0e138)))
+                  (z-cx (f64-vec-from-list (list 1.0e219 0.0)))
+                  ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p-cx) mp05 p-cx 2 r-cx -1 -1))
+                  (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+                  ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                  ((w2 !f64-vec) (ws-write-z w1 zoff z-cx 0 2))
+                  ((w3 !f64-vec) (ws-apply-obs-row w2 soff yoff 6 2
+                                   (lambda ((v f64-vec)) -> f64-vec
+                                     (let ((a (at v 0)) (b (at v 1)))
+                                       (f64-vec-from-list
+                                         (list (cond ((f64> a 0.0) 1.0e-260) ((f64< a 0.0) -1.0e-260) (t 0.0))
+                                               (cond ((f64> b 0.0) 1.0e-260) ((f64< b 0.0) -1.0e-260) (t 0.0))))))
+                                   0 13))
+                  ((w4 !f64-vec) (s/ukf-ws-update-finish w3)))
+             (match (s/ukf-ws-state w4)
+               ((r/Err _) nil)
+               ((r/Ok fast)
+                (match (s/ukf-step-batch o (s/make-ukfstate x0 p-cx) mp05 ukf-id-batch p-cx tiny-sgn-obs-batch z-cx r-cx -1 -1)
+                  ((r/Err _) nil)
+                  ((r/Ok ref) (rel-close? (at (s/ukfstate-mean fast) 0) (at (s/ukfstate-mean (s/ukfupdate-state ref)) 0) 1.0e-12)))))))
+         (ok-negz (ws-one-step-parity? o (s/make-ukfstate (f64-vec-from-list (list 0.0 0.0 -0.0 0.0 0.0 0.0)) p1) mp
+                    (lambda ((v f64-vec)) -> f64-vec
+                      (let ((neg (if (f64< (f64/ 1.0 (at v 2)) 0.0) 1.0 0.0)))
+                        (f64-vec-set v 0 (f64+ (at v 0) neg))))
+                    (diag6-pair 0.01 0 0 0.0) ukf6-proj2-one (f64-vec-from-list (list 0.5 0.0)) r1 -1 -1 1.0e-9)))
+    (and ok-hi ok-ov0 ok-ov5 ok-wo ok-cancel ok-cx ok-negz)))
+
+;; Verifies UKF workspace fail-closed rejection on singular matrices, NaNs, sticky errors, and header tampering.
+(def- ukf-ws-failclosed-regressions ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.7 2.0 0.0))
+         (x0 (f64-vec-make 6 0.0)) (z0 (f64-vec-make 2 0.0))
+         (p1 (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r1 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (nan (f64/ 0.0 0.0))
+         (s1 (f64-vec-from-list (list 24.0 9.0 -8.0 2.0 4.0 15.0 9.0 37.0 -19.0 -9.0 8.0 0.0 -8.0 -19.0 27.0 16.0 -8.0 -2.0
+                                      2.0 -9.0 16.0 22.0 13.0 -11.0 4.0 8.0 -8.0 13.0 31.0 -22.0 15.0 0.0 -2.0 -11.0 -22.0 30.0)))
+         (ok-sing (let (((ws !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 s1) mp p1 2 r1 -1 -1)))
+                    (and (not (s/ukf-ws-ok? ws))
+                         (match (s/ukf-ws-state ws) ((r/Err msg) (equal msg "slam: invalid UKF covariance")) ((r/Ok _) nil)))))
+         (ok-lim (let (((ws !f64-vec) (s/ukf-ws-init (s/make-slamlimits 100 6 1 1 1 1) (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1)))
+                   (and (not (s/ukf-ws-ok? ws))
+                        (match (s/ukf-ws-state ws) ((r/Err msg) (equal msg "slam: invalid UKF step inputs, noise or limits")) ((r/Ok _) nil)))))
+         (ok-nan-s (let* (((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                          (soff (s/ukf-ws-sigma-offset w0))
+                          ((w1 !f64-vec) (s/ukf-ws-predict-finish (f64-vec-set w0 (fx+ soff 7) nan)))
+                          ((w2 !f64-vec) (s/ukf-ws-update-finish w1)))
+                     (and (not (s/ukf-ws-ok? w2))
+                          (match (s/ukf-ws-state w2) ((r/Err msg) (equal msg "slam: invalid transformed sigma point")) ((r/Ok _) nil)))))
+         (ok-nan-z (let* (((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                          (zoff (s/ukf-ws-z-offset w0))
+                          ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                          ((w2 !f64-vec) (s/ukf-ws-update-finish (f64-vec-set w1 zoff nan))))
+                     (match (s/ukf-ws-state w2) ((r/Err msg) (equal msg "slam: invalid UKF step inputs, noise or limits")) ((r/Ok _) nil))))
+         (ok-nan-y (let* (((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                          (yoff (s/ukf-ws-obs-offset w0))
+                          ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                          ((w2 !f64-vec) (s/ukf-ws-update-finish (f64-vec-set w1 (fx+ yoff 3) nan))))
+                     (match (s/ukf-ws-state w2) ((r/Err msg) (equal msg "slam: invalid transformed sigma point")) ((r/Ok _) nil))))
+         (ok-err7 (let* ((mp-s0 (s/make-merweparams 1.0 2.0 -2.0))
+                         (p-s0 (make-tridiag-6 3.273390607896142e150 0.0 0 (f64-vec-make 36 0.0)))
+                         (q-s0 (make-tridiag-6 1.0e-300 0.0 0 (f64-vec-make 36 0.0)))
+                         (r-s0 (f64-vec-from-list (list 1.0e-300 0.0 0.0 1.0e-300)))
+                         ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p-s0) mp-s0 q-s0 2 r-s0 -1 -1))
+                         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+                         ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                         ((w2 !f64-vec) (ws-write-z w1 zoff z0 0 2))
+                         ((w3 !f64-vec) (ws-apply-obs-row w2 soff yoff 6 2
+                                          (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (at v 0) (at v 0)))) 0 13))
+                         ((w4 !f64-vec) (s/ukf-ws-update-finish w3)))
+                    (match (s/ukf-ws-state w4) ((r/Err msg) (equal msg "slam: invalid UKF innovation covariance")) ((r/Ok _) nil))))
+         (ok-err8 (let* ((z-big (f64-vec-from-list (list 1.0e200 1.0e200)))
+                         ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+                         ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                         ((w2 !f64-vec) (ws-write-z w1 zoff z-big 0 2))
+                         ((w3 !f64-vec) (ws-apply-obs-row w2 soff yoff 6 2 ukf6-proj2-one 0 13))
+                         ((w4 !f64-vec) (s/ukf-ws-update-finish w3)))
+                    (match (s/ukf-ws-state w4) ((r/Err msg) (equal msg "slam: non-finite innovation")) ((r/Ok _) nil))))
+         (ok-err9 (let* ((mp-neg (s/make-merweparams 1.0 0.0 -5.5))
+                         (p-e (make-tridiag-6 1.0e150 0.0 0 (f64-vec-make 36 0.0)))
+                         (q-e (make-tridiag-6 1.0e149 0.0 0 (f64-vec-make 36 0.0)))
+                         (r-e (f64-vec-from-list (list 1.0e148 0.0 0.0 1.0e148)))
+                         (z-e (f64-vec-from-list (list 1.0e75 2.0e75)))
+                         ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p-e) mp-neg q-e 2 r-e -1 -1))
+                         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+                         ((w1 !f64-vec) (s/ukf-ws-predict-finish w0))
+                         ((w2 !f64-vec) (ws-write-z w1 zoff z-e 0 2))
+                         ((w3 !f64-vec) (ws-apply-obs-row w2 soff yoff 6 2
+                                          (lambda ((v f64-vec)) -> f64-vec
+                                            (let* ((a (at v 0)) (b (at v 1)) (q0v (f64* 6.0e-76 (f64* a a))))
+                                              (f64-vec-from-list (list (f64+ (f64+ a (f64* 0.5 b)) q0v) (f64+ b q0v)))))
+                                          0 13))
+                         ((w4 !f64-vec) (s/ukf-ws-update-finish w3)))
+                    (match (s/ukf-ws-state w4) ((r/Err msg) (equal msg "slam: invalid UKF posterior")) ((r/Ok _) nil))))
+         (ok-tamper
+           (let* (((e0 !f64-vec) (s/ukf-ws-predict-finish (f64-vec-make 0 0.0)))
+                  ((e1 !f64-vec) (s/ukf-ws-update-finish (f64-vec-make 10 0.0)))
+                  ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                  ((e2 !f64-vec) (s/ukf-ws-predict-finish (f64-vec-set w0 15 0.0)))
+                  ((w1 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                  ((e3 !f64-vec) (s/ukf-ws-update-finish (f64-vec-set w1 1 1.0e300)))
+                  ((w2 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                  ((e4 !f64-vec) (s/ukf-ws-predict-finish (f64-vec-set w2 5 -1.0)))
+                  ((w3 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p1) mp p1 2 r1 -1 -1))
+                  ((e5 !f64-vec) (s/ukf-ws-update-finish (f64-vec-set w3 11 99.0))))
+             (and (fx= (s/ukf-ws-sigma-offset e0) 0) (fx= (s/ukf-ws-obs-offset e1) 0)
+                  (fx= (s/ukf-ws-z-offset e2) 0) (fx= (s/ukf-ws-rows e3) 0)
+                  (match (s/ukf-ws-state e0) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                  (match (s/ukf-ws-state e1) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                  (match (s/ukf-ws-state e2) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                  (match (s/ukf-ws-state e3) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                  (match (s/ukf-ws-state e4) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))
+                  (match (s/ukf-ws-state e5) ((r/Err msg) (equal msg "slam: invalid UKF workspace")) ((r/Ok _) nil))))))
+    (and ok-sing ok-lim ok-nan-s ok-nan-z ok-nan-y ok-err7 ok-err8 ok-err9 ok-tamper)))
+
 ;; Verifies extreme-scale graph PCG, RMSE, PF covariance, RTS smoothing, and optimizer parity regressions.
 (def- scale-regressions ((o s/SlamLimits)) -> bool
   (and (extreme-graph-one o 1.0e-160) (extreme-graph-one o 1.0e-200) (extreme-graph-one o 1.0e-300)
@@ -1408,7 +1705,9 @@
        (extreme-rmse o 1.0e200) (extreme-rmse o 1.0e-200) (extreme-rmse o 1.0e-160)
        (extreme-pf-cov o) (extreme-rts o)
        (ekf-n16-regression o) (pf-2d-nonuniform-regression o) (graph-multidegree-regression o)
-       (ukf-batch-opt-regressions o) (pf-batch-opt-regressions o)))
+       (ukf-batch-opt-regressions o) (ukf-ws-parity-regressions o)
+       (ukf-ws-scale-regressions o) (ukf-ws-failclosed-regressions o)
+       (pf-batch-opt-regressions o)))
 
 ;; Reports each failing case independently to distinguish the original failure modes.
 (def- result-label ((pass bool)) -> str (if pass "PASS" "FAIL"))
