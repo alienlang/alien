@@ -1,9 +1,10 @@
 ;;; tests/ml_mobile/rt_speech_e2e.aln -- Pure-Alien hosted Whisper & Silero VAD v5 E2E/state harness.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked against
 ;;; libampk plus the minimal white-box bridge (`-DAMPK_SPEECH_WB_BRIDGE` in speech_harness.c) and optional
-;;; `alloc_interpose.c`. Replaces hosted `whisper-e2e`, `whisper-state`, and `vad-e2e` in speech_harness.c.
+;;; `alloc_interpose.c`. Replaces all hosted subcommands (`diff-ops`, `whisper-e2e`, `whisper-state`, `vad-e2e`).
 
 (import rt_ffi_common :as fc)
+(import rt_speech_diff :as sdiff)
 
 ;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
@@ -839,11 +840,13 @@
     (fc/xfree ca) (fc/xfree cm) (fc/xfree ct)
     ret))
 
-;; Native binary entrypoint: whisper-e2e | whisper-state | vad-e2e.
+;; Native binary entrypoint: diff-ops | whisper-e2e | whisper-state | vad-e2e.
 (def main () -> i64 (!io !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond
+      ((and (fx= ac 3) (equal (nth 1 av) "diff-ops"))
+       (sdiff/cmd-diff-ops (nth 2 av)))
       ((and (fx= ac 4) (equal (nth 1 av) "whisper-e2e"))
        (let ((th (parse-pos-int (nth 3 av))))
          (if (fx<= th 0)
@@ -857,4 +860,4 @@
          (if (or (fx<= st 0) (not (or (equal ca "0") (equal ca "1"))))
            (progn (print-err "usage: rt_speech_e2e vad-e2e <biased> <unbiased> <ovf> <steps> <0|1>") 2)
            (cmd-vad-e2e (nth 2 av) (nth 3 av) (nth 4 av) st (equal ca "1")))))
-      (t (progn (print-err "usage: rt_speech_e2e <whisper-e2e|whisper-state|vad-e2e> ...") 2)))))
+      (t (progn (print-err "usage: rt_speech_e2e <diff-ops|whisper-e2e|whisper-state|vad-e2e> ...") 2)))))
