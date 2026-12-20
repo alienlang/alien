@@ -1047,11 +1047,110 @@
     (if (null xs) (r/Ok (make-poly (apply vec acc)))
       (ok-let ((a (q/rat-make (car xs) lead))) (ints-monic-b (cdr xs) lead (cons a acc)))))
 
-  ;; The monic gcd including gcd(0, 0) = 0.
+  ;; ---------------------------------------------------------------------------
+  ;; Pure i64 Modular F_p[x] GCD Coprimality & CRT Resultant Engine (Crandall 2^28 - d)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 64 verified 28-bit Crandall primes p = 2^28 - d (d <= 1175) encoded as ASCII (p_{i-1}-p_i)/2 gaps from p0 = 268435399.
+  (def- prime-gaps () -> str "0@3<39;9?N67572469<<237515918642X873A313E54323CB2C2735B6:9N518Z4")
+
+  ;; Reduces any arbitrary signed integer x into [0, p) as an unboxed i64.
+  (def- int-mod-p ((x int) (p i64)) -> i64
+    (let* ((r (mod x p)) (ri (if (fixnump r) (fx+ r 0) 0)))
+      (if (fx< ri 0) (fx+ ri p) ri)))
+
+  ;; Zero-idiv, zero-f64 Crandall reduction (a * b) mod p for p = 2^28 - dm (dm <= 1175, a,b < p).
+  (def- crandall-mul ((a i64) (b i64) (p i64) (dm i64)) -> i64
+    (let* ((x (fx* a b))
+           (x1 (fx+ (fxand x 268435455) (fx* dm (fxshr x 28))))
+           (x2 (fx+ (fxand x1 268435455) (fx* dm (fxshr x1 28)))))
+      (if (fx>= x2 p) (fx- x2 p) x2)))
+
+  ;; Extended Euclidean modular inverse a^-1 mod p for 0 < a < p.
+  (def- fp-inv-loop ((r0 i64) (r1 i64) (t0 i64) (t1 i64) (p i64)) -> i64
+    (if (fx= r1 0) (if (fx< t0 0) (fx+ t0 p) t0)
+      (let ((q (fx/ r0 r1)))
+        (fp-inv-loop r1 (fx- r0 (fx* q r1)) t1 (fx- t0 (fx* q t1)) p))))
+
+  ;; Computes (base^exp) mod p via zero-idiv Crandall squaring.
+  (def- fp-pow ((base i64) (exp i64) (p i64) (dm i64) (acc i64)) -> i64
+    (cond
+      ((fx<= exp 0) acc)
+      ((fx= (fxand exp 1) 1) (fp-pow (crandall-mul base base p dm) (fxshr exp 1) p dm (crandall-mul acc base p dm)))
+      (t (fp-pow (crandall-mul base base p dm) (fxshr exp 1) p dm acc))))
+
+  ;; Reduces descending integer list xs into low-to-high (!vec i64) mod p.
+  (def- list-mod-p ((xs (list int)) (i i64) (p i64) (out (!vec i64))) -> (!vec i64)
+    (if (null xs) out (list-mod-p (cdr xs) (fx- i 1) p (put out i (int-mod-p (car xs) p)))))
+
+  ;; Subtracts q * b[0..db-1] from a[shift..shift+db-1] mod p in place with inline zero-idiv Crandall multiply.
+  (def- fp-sub-mul ((a (!vec i64)) (b (&vec i64)) (shift i64) (j i64) (db i64) (q i64) (p i64) (dm i64)) -> (!vec i64)
+    (if (fx>= j db) a
+      (let* ((idx (fx+ shift j))
+             (x (fx* q (vec-ref b j)))
+             (x1 (fx+ (fxand x 268435455) (fx* dm (fxshr x 28))))
+             (x2 (fx+ (fxand x1 268435455) (fx* dm (fxshr x1 28))))
+             (pr (if (fx>= x2 p) (fx- x2 p) x2))
+             (d (fx- (vec-ref a idx) pr)))
+        (fp-sub-mul (put a idx (if (fx< d 0) (fx+ d p) d)) b shift (fx+ j 1) db q p dm))))
+
+  ;; In-place F_p[x] Euclidean PRS computing (deg_gcd . res_mod_p) with zero inner idiv and zero BigInt allocs.
+  ;; Pass inv-lb = 0 on outer/swapped entry to compute lc(b)^-1 mod p once per outer reduction step.
+  (def- fp-rem-step ((a (!vec i64)) (da i64) (da0 i64) (b (!vec i64)) (db i64) (lb i64) (inv-lb i64)
+                     (p i64) (dm i64) (acc i64)) -> (pair i64 i64)
+    (cond
+      ((fx= inv-lb 0) (let ((l (vec-ref b db))) (fp-rem-step a da da b db l (fp-inv-loop p l 0 1 p) p dm acc)))
+      ((and (fx>= da 0) (fx= (vec-ref a da) 0)) (fp-rem-step a (fx- da 1) da0 b db lb inv-lb p dm acc))
+      ((fx< da db)
+       (if (fx< da 0) (cons db 0)
+         (let* ((sacc (if (and (fx= (fxand (fxand da0 db) 1) 1) (not (fx= acc 0))) (fx- p acc) acc))
+                (nacc (crandall-mul sacc (fp-pow lb (fx- da0 da) p dm 1) p dm)))
+           (if (fx= da 0)
+             (cons 0 (crandall-mul nacc (fp-pow (vec-ref a 0) db p dm 1) p dm))
+             (fp-rem-step b db db a da 0 0 p dm nacc)))))
+      (t (let* ((q (crandall-mul (vec-ref a da) inv-lb p dm))
+                ((a1 (!vec i64)) (put (fp-sub-mul a b (fx- da db) 0 db q p dm) da 0)))
+           (fp-rem-step a1 (fx- da 1) da0 b db lb inv-lb p dm acc)))))
+
+  ;; Unified Crandall 2^28-d modular loop: when need-bits == 0 tests coprimality (returns 1 if deg_gcd == 0, else nil);
+  ;; when need-bits > 0 reconstructs exact signed Res(a, b) via incremental CRT until bit-length(M) > need-bits.
+  (def- modular-prs-loop ((la (list int)) (lb (list int)) (m i64) (n i64) (s str) (i i64) (np i64) (cur i64)
+                          (need-bits i64) (val int) (mod-m int)) -> (? int)
+    (cond
+      ((and (fx> need-bits 0) (fx> (bit-length mod-m 0) need-bits))
+       (if (> (* 2 val) mod-m) (- val mod-m) val))
+      ((fx>= i np) nil)
+      (t (let ((p (fx- cur (fxshl (fx- (byte s i) 48) 1))))
+           (if (or (fx= (int-mod-p (car la) p) 0) (fx= (int-mod-p (car lb) p) 0))
+             (modular-prs-loop la lb m n s (fx+ i 1) np p need-bits val mod-m)
+             (let* ((dm (fx- 268435456 p))
+                    ((av (!vec i64)) (list-mod-p la m p (vec-make (fx+ m 1) 0)))
+                    ((bv (!vec i64)) (list-mod-p lb n p (vec-make (fx+ n 1) 0)))
+                    (gr (fp-rem-step av m m bv n 0 0 p dm 1)))
+               (if (fx= need-bits 0)
+                 (if (fx= (car gr) 0) 1 nil)
+                 (let ((ri (cdr gr)))
+                   (if (= mod-m 1)
+                     (modular-prs-loop la lb m n s (fx+ i 1) np p need-bits ri p)
+                     (let* ((vm (int-mod-p val p))
+                            (diff (let ((d (fx- ri vm))) (if (fx< d 0) (fx+ d p) d)))
+                            (inv-m (fp-inv-loop p (int-mod-p mod-m p) 0 1 p))
+                            (k (crandall-mul diff inv-m p dm)))
+                       (modular-prs-loop la lb m n s (fx+ i 1) np p need-bits (+ val (* mod-m k)) (* mod-m p))))))))))))
+
+  ;; The monic gcd including gcd(0, 0) = 0; uses O(d^2) unboxed F_p coprimality fast path before BigInt subresultant PRS.
   (def- gcd-checked-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Poly str)
     (let ((cap (vec-ref l 5)))
-      (ok-let ((xs (primitive-ints-b a cap)) (ys (primitive-ints-b b cap)) (g (bounded-subres-gcd xs ys cap)))
-        (if (null g) (r/Ok (pzero)) (ints-monic-b g (car g) nil)))))
+      (ok-let ((xs (primitive-ints-b a cap)) (ys (primitive-ints-b b cap)))
+        (cond
+          ((and (null xs) (null ys)) (r/Ok (pzero)))
+          ((null ys) (ints-monic-b xs (car xs) nil))
+          ((null xs) (ints-monic-b ys (car ys) nil))
+          ((or (null (cdr xs)) (null (cdr ys))) (r/Ok (poly-const (q/rat-one))))
+          ((not (null (modular-prs-loop xs ys (fx- (length xs) 1) (fx- (length ys) 1) (prime-gaps) 0 64 268435399 0 0 1)))
+           (r/Ok (poly-const (q/rat-one))))
+          (t (ok-let ((g (bounded-subres-gcd xs ys cap)))
+               (if (null g) (r/Ok (pzero)) (ints-monic-b g (car g) nil))))))))
 
   ;; Computes the monic gcd using bounded fraction-free subresultants.
   (def (cas-poly-gcd a b c) ((lim a) (x b) (y c)) -> (r/Result Poly str)
@@ -1168,12 +1267,6 @@
   (def- square-sum ((v (vec int)) (i i64) (acc int)) -> int
     (if (fx= i (len v)) acc (square-sum v (fx+ i 1) (+ acc (* (vec-ref v i) (vec-ref v i))))))
 
-  ;; Hadamard preflight: every Bareiss entry is a minor of the Sylvester matrix, so its square is at most
-  ;; Sa^n Sb^m (the product of squared row norms), and every product or difference the checked loop forms is at
-  ;; most twice that. A bit-length bound below the policy width proves that no checked operation can reject.
-  (def- hadamard-fits? ((a (vec int)) (b (vec int)) (n i64) (m i64) (bits i64)) -> bool
-    (fx<= (fx+ (fx+ (fx* n (bit-length (square-sum a 0 0) 0)) (fx* m (bit-length (square-sum b 0 0) 0))) 1) bits))
-
   ;; Exact zero test without a generic BigInt comparison: canonical integers in the fixnum range are fixnums.
   (def- zero-int? ((x int)) -> bool (and (fixnump x) (fx= x 0)))
 
@@ -1237,13 +1330,23 @@
                            (subres-res-loop la lb m n 1 1 nil))))
                (if (or (zero-int? res) (eq t0 1)) res (* t0 res))))))
 
-  ;; The Sylvester determinant: O(d^2) subresultant PRS when Hadamard preflight proves the result fits the policy
-  ;; ceiling, otherwise the checked Bareiss elimination with its exact error behavior.
-  (def- sylvester-det ((a (vec int)) (b (vec int)) (m i64) (n i64) (l Policy)) -> (r/Result int str)
+  ;; The Sylvester determinant: pure i64 modular CRT resultant (or subresultant PRS) when Hadamard preflight proves
+  ;; the result fits the policy ceiling, otherwise the checked Bareiss elimination with its exact error behavior.
+  (def- sylvester-det ((la (list int)) (lb (list int)) (m i64) (n i64) (l Policy)) -> (r/Result int str)
     (let ((k (fx+ m n)))
-      (cond ((fx= k 0) (r/Ok 1))
-            ((hadamard-fits? a b n m (vec-ref l 4)) (r/Ok (subres-resultant a b m n)))
-            (t (bareiss-b (syl-matrix-b a b n (fx- k 1) (fx- k 1) nil) 1 nil (vec-ref l 5))))))
+      (if (fx= k 0) (r/Ok 1)
+        (let* ((a (apply vec la)) (b (apply vec lb))
+               (hbits (fx+ (fx* n (bit-length (square-sum a 0 0) 0)) (fx* m (bit-length (square-sum b 0 0) 0))))
+               (nb (fx+ (fxshr hbits 1) 3)))
+          (if (fx<= (fx+ hbits 1) (vec-ref l 4))
+            (cond
+              ((fx= m 0) (r/Ok (ipow (car la) n)))
+              ((fx= n 0) (r/Ok (ipow (car lb) m)))
+              ((fx<= nb 1700)
+               (let ((mr (modular-prs-loop la lb m n (prime-gaps) 0 64 268435399 nb 0 1)))
+                 (r/Ok (if (null mr) (subres-resultant a b m n) mr))))
+              (t (r/Ok (subres-resultant a b m n))))
+            (bareiss-b (syl-matrix-b a b n (fx- k 1) (fx- k 1) nil) 1 nil (vec-ref l 5)))))))
 
   ;; Corrects the determinant for the positive denominator clearing of each input.
   (def- resultant-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Rat str)
@@ -1251,7 +1354,7 @@
       (cond ((or (fx< m 0) (fx< n 0)) (r/Ok (q/rat-zero)))
             ((fx> (fx+ m n) 96) (r/Err "cas: Sylvester matrix work limit"))
             (t (ok-let ((aa (integral-b a cap)) (bb (integral-b b cap))
-                        (d (sylvester-det (apply vec (cdr aa)) (apply vec (cdr bb)) m n l)))
+                        (d (sylvester-det (cdr aa) (cdr bb) m n l)))
                  (if (= d 0) (r/Ok (q/rat-zero))
                    (ok-let ((da (rat-power-b (q/rat-from-int (car aa)) n cap))
                             (db (rat-power-b (q/rat-from-int (car bb)) m cap))
@@ -1344,12 +1447,12 @@
                (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg sq) nil)) (ys (primitive-ints-b ds b)))
         (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))))))
 
-  ;; The signed PRS of p itself, after the same checked derivative and primitive parts the full path forms first.
+  ;; The signed PRS of p itself, computing the derivative once on the primitive integer representative.
   (def- direct-chain ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
     (let ((b (vec-ref l 5)))
-      (ok-let ((d (deriv-b p l (poly-deg p) nil)) (xs (primitive-ints-b p b)) (yd (primitive-ints-b d b))
+      (ok-let ((xs (primitive-ints-b p b))
                (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg p) nil)) (ys (primitive-ints-b ds b)))
-        (if (pairp yd) (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))) (r/Err "cas: zero derivative")))))
+        (if (pairp ys) (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))) (r/Err "cas: zero derivative")))))
 
   ;; The last member of a nonempty chain.
   (def- last-poly ((xs (list Poly))) -> Poly
