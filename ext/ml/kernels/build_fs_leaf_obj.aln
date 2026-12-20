@@ -1,0 +1,344 @@
+;;; ext/ml/kernels/build_fs_leaf_obj.aln -- Atomic, fail-closed builder for freestanding Typed Alien-S leaf objects.
+;;;
+;;; Compiles a freestanding Typed Alien-S `--quoted-def` module (`x86-64-none` or `aarch64-none`) into a
+;;; temporary object + MIR pair, unconditionally gates the MIR with `alien-ir-verify --strict-unpriv`
+;;; (failing closed and cleaning up on any error so a rejected `.o` is never published), verifies zero
+;;; relocations and zero undefined symbols in the emitted ELF64 object, and publishes either ELF64 (Linux)
+;;; or MH_OBJECT Mach-O 64 (Darwin, prefixing global C symbols with `_`) via checked atomic rename.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
+;;;     --src <file.aln> --quoted-def <def> --out <out.o> \
+;;;     [--alien <path>] [--verifier <path>] [--target <x86-64-none|aarch64-none>] [--format <auto|elf64|macho64>]
+
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Little-endian byte decoding / encoding helpers
+;; ---------------------------------------------------------------------------
+
+;; Reads an unsigned 16-bit little-endian integer from byte string b at offset off.
+(def- u16-le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Reads an unsigned 32-bit little-endian integer from byte string b at offset off.
+(def- u32-le ((b str) (off i64)) -> i64
+  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
+
+;; Reads a 64-bit little-endian integer from byte string b at offset off.
+(def- u64-le ((b str) (off i64)) -> i64
+  (fxor (u32-le b off) (fxshl (u32-le b (fx+ off 4)) 32)))
+
+;; Encodes the low 16 bits of v as a 2-byte little-endian string.
+(def- u16-le-s ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes the low 32 bits of v as a 4-byte little-endian string.
+(def- u32-le-s ((v i64)) -> str
+  (cat (u16-le-s (fxand v 65535)) (u16-le-s (fxand (fxshr v 16) 65535))))
+
+;; Encodes v as an 8-byte little-endian string.
+(def- u64-le-s ((v i64)) -> str
+  (cat (u32-le-s (fxand v 4294967295)) (u32-le-s (fxand (fxshr v 32) 4294967295))))
+
+;; Tail-recursively accumulates n zero bytes into a single byte string.
+(def- zeros-loop ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (zeros-loop (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Returns a byte string of n NUL bytes.
+(def- zeros-s ((n i64)) -> str
+  (zeros-loop n nil))
+
+;; Returns txt right-padded with NUL bytes to exact byte width (error if txt exceeds width).
+(def- fixed-str-s ((txt str) (width i64)) -> str
+  (let ((n (len txt)))
+    (if (fx> n width)
+      (error (cat "build_fs_leaf_obj: fixed string exceeds width: " txt))
+      (cat txt (zeros-s (fx- width n))))))
+
+;; Finds the index of the first NUL byte in b starting at off up to lim.
+(def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
+  (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
+
+;; Reads a NUL-terminated C string from b starting at off, bounded by lim.
+(def- read-cstr ((b str) (off i64) (lim i64)) -> str
+  (sub b off (read-cstr-end b off lim)))
+
+;; Rounds non-negative integer n up to a multiple of power-of-two alignment al.
+(def- align-up ((n i64) (al i64)) -> i64
+  (let ((rem (fxand n (fx- al 1))))
+    (if (fx= rem 0) n (fx+ n (fx- al rem)))))
+
+;; ---------------------------------------------------------------------------
+;; Verified ELF64 ET_REL audit & MH_OBJECT Mach-O 64 converter
+;; Enforces zero relocations, zero undefined symbols, and code-only (.text).
+;; ---------------------------------------------------------------------------
+
+;; Scans ELF64 section headers into a name->(idx type off sz entsize) map; rejects relocs and data sections.
+(def- elf-scan-shdrs ((b str) (shoff i64) (shent i64) (shnum i64) (shstr-off i64) (shstr-lim i64) (i i64) (acc (map str (list i64)))) -> (map str (list i64))
+  (if (fx>= i shnum)
+    acc
+    (let* ((p (fx+ shoff (fx* i shent)))
+           (sh-name (u32-le b p))
+           (sh-type (u32-le b (fx+ p 4)))
+           (sh-off (u64-le b (fx+ p 24)))
+           (sh-sz (u64-le b (fx+ p 32)))
+           (sh-ent (u64-le b (fx+ p 56)))
+           (nm (read-cstr b (fx+ shstr-off sh-name) shstr-lim))
+           (_chk (cond
+                   ((and (or (fx= sh-type 4) (fx= sh-type 9)) (fx> sh-sz 0))
+                    (error (cat "build_fs_leaf_obj: non-empty relocation section refused: " nm)))
+                   ((and (or (equal nm ".data") (equal nm ".rodata") (equal nm ".bss")) (fx> sh-sz 0))
+                    (error (cat "build_fs_leaf_obj: non-empty data/rodata/bss section refused: " nm)))
+                   (t t))))
+      (elf-scan-shdrs b shoff shent shnum shstr-off shstr-lim (fx+ i 1)
+                      (put acc nm (list i sh-type sh-off sh-sz sh-ent))))))
+
+;; Extracts global defined symbols in .text as (pair "_name" offset); rejects any undefined or non-.text global.
+(def- elf-scan-syms ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (str-off i64) (str-lim i64) (text-idx i64) (i i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx>= i sym-cnt)
+    (reverse acc)
+    (let* ((p (fx+ sym-off (fx* i sym-ent)))
+           (st-name (u32-le b p))
+           (st-info (byte b (fx+ p 4)))
+           (st-shndx (u16-le b (fx+ p 6)))
+           (st-val (u64-le b (fx+ p 8)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15))
+           (nm (if (fx> st-name 0) (read-cstr b (fx+ str-off st-name) str-lim) "")))
+      (cond
+        ((and (fx> i 0) (fx= st-shndx 0) (fx> (len nm) 0))
+         (error (cat "build_fs_leaf_obj: undefined symbol refused: " nm)))
+        ((and (fx= bind 1) (fx= st-shndx text-idx) (fx> (len nm) 0) (or (fx= stype 2) (fx= stype 0)))
+         (elf-scan-syms b sym-off sym-ent sym-cnt str-off str-lim text-idx (fx+ i 1)
+                        (cons (cons (cat "_" nm) st-val) acc)))
+        ((and (fx= bind 1) (not (fx= st-shndx text-idx)) (fx> (len nm) 0))
+         (error (cat "build_fs_leaf_obj: global symbol outside .text refused: " nm)))
+        (t (elf-scan-syms b sym-off sym-ent sym-cnt str-off str-lim text-idx (fx+ i 1) acc))))))
+
+;; Builds Mach-O nlist_64 table and 8-byte-aligned string table (leading NUL + NUL-terminated symbols).
+(def- macho-build-syms ((syms (list (pair str i64))) (str-acc (list str)) (str-pos i64) (nl-acc (list str))) -> (pair str str)
+  (if (null syms)
+    (let ((pad (fx- (align-up str-pos 8) str-pos)))
+      (cons (bytes-concat (reverse nl-acc))
+            (bytes-concat (reverse (if (fx> pad 0) (cons (zeros-s pad) str-acc) str-acc)))))
+    (let* ((sym (car syms))
+           (nm (car sym))
+           (val (cdr sym))
+           ;; nlist_64: n_strx(u32), n_type(u8)=0x0F (N_SECT|N_EXT), n_sect(u8)=1, n_desc(u16)=0, n_value(u64)
+           (nl (bytes-concat (list (u32-le-s str-pos) (bytes-byte 15) (bytes-byte 1) (u16-le-s 0) (u64-le-s val)))))
+      (macho-build-syms (cdr syms)
+                        (cons (bytes-byte 0) (cons nm str-acc))
+                        (fx+ str-pos (fx+ (len nm) 1))
+                        (cons nl nl-acc)))))
+
+;; Validates a freestanding ELF64 ET_REL leaf object (0 relocs, 0 undefs, .text only) and converts it to Mach-O 64.
+;; When emit-macho is nil, runs the exact same structural validation and returns "".
+(def- elf64-verify-or-macho64 ((elf-bytes str) (emit-macho bool)) -> str
+  (let* ((n (len elf-bytes))
+         (_h0 (if (or (fx< n 64)
+                      (not (fx= (byte elf-bytes 0) 127))
+                      (not (fx= (byte elf-bytes 1) 69))
+                      (not (fx= (byte elf-bytes 2) 76))
+                      (not (fx= (byte elf-bytes 3) 70))
+                      (not (fx= (byte elf-bytes 4) 2))
+                      (not (fx= (byte elf-bytes 5) 1)))
+                (error "build_fs_leaf_obj: expected little-endian ELF64 object")
+                t))
+         (e-type (u16-le elf-bytes 16))
+         (e-mach (u16-le elf-bytes 18))
+         (_et (if (fx= e-type 1) t (error "build_fs_leaf_obj: expected ET_REL ELF64 object")))
+         (cpu-type (cond
+                     ((fx= e-mach 183) 16777228) ;; CPU_TYPE_ARM64 (0x0100000C)
+                     ((fx= e-mach 62) 16777223)  ;; CPU_TYPE_X86_64 (0x01000007)
+                     (t (error (cat "build_fs_leaf_obj: unsupported ELF e_machine: " (str e-mach))))))
+         (cpu-sub (if (fx= e-mach 183) 0 3))
+         (shoff (u64-le elf-bytes 40))
+         (shent (u16-le elf-bytes 58))
+         (shnum (u16-le elf-bytes 60))
+         (shstrndx (u16-le elf-bytes 62))
+         (_shc (if (or (fx< shent 64) (fx<= shnum 0) (fx>= shstrndx shnum)
+                       (fx< shoff 64) (fx> (fx+ shoff (fx* shnum shent)) n))
+                 (error "build_fs_leaf_obj: malformed ELF64 section header table")
+                 t))
+         (shstr-hdr (fx+ shoff (fx* shstrndx shent)))
+         (shstr-off (u64-le elf-bytes (fx+ shstr-hdr 24)))
+         (shstr-sz (u64-le elf-bytes (fx+ shstr-hdr 32)))
+         (_shsc (if (or (fx< shstr-off 0) (fx< shstr-sz 0) (fx> (fx+ shstr-off shstr-sz) n))
+                  (error "build_fs_leaf_obj: malformed ELF64 shstrtab bounds")
+                  t))
+         (secs (elf-scan-shdrs elf-bytes shoff shent shnum shstr-off (fx+ shstr-off shstr-sz) 0 (map)))
+         (tsec (get secs ".text"))
+         (ssec (get secs ".symtab"))
+         (strsec (get secs ".strtab"))
+         (_sc (if (or (null tsec) (null ssec) (null strsec))
+                (error "build_fs_leaf_obj: ELF missing .text, .symtab, or .strtab")
+                t))
+         (text-idx (nth 0 tsec))
+         (text-off (nth 2 tsec))
+         (text-sz (nth 3 tsec))
+         (sym-off (nth 2 ssec))
+         (sym-sz (nth 3 ssec))
+         (sym-ent (nth 4 ssec))
+         (str-off (nth 2 strsec))
+         (str-sz (nth 3 strsec))
+         (_tc (if (or (fx<= text-sz 0) (fx< text-off 0) (fx> (fx+ text-off text-sz) n)
+                      (fx< sym-ent 24) (fx< sym-off 0) (fx> (fx+ sym-off sym-sz) n)
+                      (fx< str-off 0) (fx> (fx+ str-off str-sz) n))
+                (error "build_fs_leaf_obj: empty .text or invalid ELF64 section bounds")
+                t))
+         (syms (elf-scan-syms elf-bytes sym-off sym-ent (fx/ sym-sz sym-ent) str-off (fx+ str-off str-sz) text-idx 0 nil))
+         (nsyms (len syms))
+         (_nc (if (fx<= nsyms 0)
+                (error "build_fs_leaf_obj: no global .text symbols found")
+                t)))
+    (if (not emit-macho)
+      ""
+      (let* ((text-bytes (sub elf-bytes text-off (fx+ text-off text-sz)))
+             (sym-pair (macho-build-syms syms (list (bytes-byte 0)) 1 nil))
+             (nlists (car sym-pair))
+             (strtab (cdr sym-pair))
+             (strtab-sz (len strtab))
+             ;; Header (32) + LC_SEGMENT_64+section_64 (152) + LC_BUILD_VERSION (24) + LC_SYMTAB (24) + LC_DYSYMTAB (80) = 312.
+             ;; Pad 8 bytes so __TEXT,__text starts at 320 (32-byte aligned).
+             (sizeofcmds 280)
+             (hdr-pad 8)
+             (fileoff 320)
+             (sym-fileoff (align-up (fx+ fileoff text-sz) 8))
+             (sym-pad (fx- sym-fileoff (fx+ fileoff text-sz)))
+             (str-fileoff (fx+ sym-fileoff (fx* nsyms 16))))
+        (bytes-concat
+          (list
+            ;; mach_header_64 (32 bytes)
+            (u32-le-s 4277009103) (u32-le-s cpu-type) (u32-le-s cpu-sub) (u32-le-s 1)
+            (u32-le-s 4) (u32-le-s sizeofcmds) (u32-le-s 0) (u32-le-s 0)
+            ;; LC_SEGMENT_64 (72 bytes)
+            (u32-le-s 25) (u32-le-s 152) (zeros-s 16)
+            (u64-le-s 0) (u64-le-s text-sz) (u64-le-s fileoff) (u64-le-s text-sz)
+            (u32-le-s 7) (u32-le-s 7) (u32-le-s 1) (u32-le-s 0)
+            ;; section_64 (__TEXT,__text, 80 bytes)
+            (fixed-str-s "__text" 16) (fixed-str-s "__TEXT" 16)
+            (u64-le-s 0) (u64-le-s text-sz) (u32-le-s fileoff) (u32-le-s 5)
+            (u32-le-s 0) (u32-le-s 0) (u32-le-s 2147484672) (zeros-s 12)
+            ;; LC_BUILD_VERSION (24 bytes): PLATFORM_MACOS (1), minos 14.0.0
+            (u32-le-s 50) (u32-le-s 24) (u32-le-s 1) (u32-le-s 917504) (u32-le-s 0) (u32-le-s 0)
+            ;; LC_SYMTAB (24 bytes)
+            (u32-le-s 2) (u32-le-s 24) (u32-le-s sym-fileoff) (u32-le-s nsyms) (u32-le-s str-fileoff) (u32-le-s strtab-sz)
+            ;; LC_DYSYMTAB (80 bytes)
+            (u32-le-s 11) (u32-le-s 80) (u32-le-s 0) (u32-le-s 0) (u32-le-s 0) (u32-le-s nsyms)
+            (u32-le-s nsyms) (u32-le-s 0) (zeros-s 48)
+            ;; Payload: hdr pad, __text, sym pad, nlist_64 table, 8-byte-aligned strtab
+            (zeros-s hdr-pad) text-bytes (zeros-s sym-pad) nlists strtab))))))
+
+;; ---------------------------------------------------------------------------
+;; CLI parsing & atomic build/verify orchestration
+;; ---------------------------------------------------------------------------
+
+;; Parses CLI flags (--src, --quoted-def, --out, --alien, --verifier, --target/--fs-target, --format).
+(def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
+  (if (null av)
+    opts
+    (let ((k (car av)))
+      (cond
+        ((equal k "--") (parse-args (cdr av) opts))
+        ((null (cdr av))
+         (error (cat "build_fs_leaf_obj: missing value for option " k)))
+        (t
+         (let ((v (car (cdr av)))
+               (rest (cdr (cdr av))))
+           (cond
+             ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
+                  (equal k "--alien") (equal k "--verifier") (equal k "--fs-target")
+                  (equal k "--target") (equal k "--format"))
+              (parse-args rest (put opts (if (equal k "--fs-target") "--target" k) v)))
+             (t (error (cat "build_fs_leaf_obj: unknown option " k))))))))))
+
+;; Queries `uname <flag>`, returning trimmed stdout or fallback on error.
+(def- detect-uname ((flag str) (fallback str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "uname" flag) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) fallback)))
+
+;; Resolves a tool path from explicit override, repo-relative build binary, or PATH lookup.
+(def- resolve-tool ((override str) (rel str) (name str)) -> str (!fs-ro !exec)
+  (cond
+    ((fx> (len override) 0) override)
+    ((sh/exec-p rel) rel)
+    (t (let ((w (sh/which name)))
+         (if (stringp w) (str w) rel)))))
+
+;; Atomically renames src-path to dst-path, unlinking src-path and raising an error if rename fails.
+(def- publish-atomic! ((src-path str) (dst-path str)) -> i64 (!fs)
+  (if (sys-rename src-path dst-path)
+    0
+    (progn
+      (sys-unlink src-path)
+      (error (cat "build_fs_leaf_obj: atomic rename failed: " src-path " -> " dst-path)))))
+
+;; CLI entrypoint: compiles, runs --strict-unpriv, verifies ELF64 invariants, and atomically publishes output.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((opts (parse-args (cdr (sys-argv)) (map)))
+         (src (map-get-or opts "--src" ""))
+         (qdef (map-get-or opts "--quoted-def" ""))
+         (out (map-get-or opts "--out" ""))
+         (_chk (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
+                 (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>")
+                 t))
+         (alien (resolve-tool (map-get-or opts "--alien" "") "./build/alien" "alien"))
+         (verifier (resolve-tool (map-get-or opts "--verifier" "") "./build/alien-ir-verify" "alien-ir-verify"))
+         (_vchk (if (not (sh/exec-p verifier))
+                  (error (cat "build_fs_leaf_obj: required --strict-unpriv verifier not executable: " verifier))
+                  t))
+         (tgt-opt (map-get-or opts "--target" ""))
+         (arch (if (fx> (len tgt-opt) 0) "" (detect-uname "-m" "x86_64")))
+         (tgt
+           (cond
+             ((fx> (len tgt-opt) 0) tgt-opt)
+             ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-none")
+             (t "x86-64-none")))
+         (fmt-opt (map-get-or opts "--format" "auto"))
+         (os-nm (if (equal fmt-opt "auto") (detect-uname "-s" "Linux") ""))
+         (fmt (cond
+                ((equal fmt-opt "elf64") "elf64")
+                ((equal fmt-opt "macho64") "macho64")
+                ((equal fmt-opt "auto") (if (equal os-nm "Darwin") "macho64" "elf64"))
+                (t (error (cat "build_fs_leaf_obj: invalid --format: " fmt-opt)))))
+         (tok (s/bytes-to-hex (sys-random-bytes 8)))
+         (tmp-elf (cat out ".tmp." tok ".elf.o"))
+         (tmp-mir (cat out ".tmp." tok ".mir"))
+         (tmp-out (cat out ".tmp." tok ".out.o"))
+         (r1 (sh/exec-cmd (list alien "--target" tgt "-O2" "--file" src
+                                "--quoted-def" qdef "--trap-mode" "inline"
+                                "--out-obj" tmp-elf "--emit-mir" tmp-mir "--verify-ir") "")))
+    (if (not (fx= (at r1 0) 0))
+      (progn
+        (sys-unlink tmp-elf)
+        (sys-unlink tmp-mir)
+        (error (cat "build_fs_leaf_obj: compile failed:\n" (at r1 1) (at r1 2))))
+      (let ((r2 (sh/exec-cmd (list verifier "--target" tgt "--strict-unpriv" "--air-file" tmp-mir) "")))
+        (sys-unlink tmp-mir)
+        (if (not (fx= (at r2 0) 0))
+          (progn
+            (sys-unlink tmp-elf)
+            (error (cat "build_fs_leaf_obj: --strict-unpriv verification failed:\n" (at r2 1) (at r2 2))))
+          (let ((tr-elf (xa-try (lambda () -> str (read-file tmp-elf)))))
+            (if (not (eq (at tr-elf 0) 'ok))
+              (progn
+                (sys-unlink tmp-elf)
+                (error (cat "build_fs_leaf_obj: read failed: " (str (at tr-elf 1)))))
+              (let ((elf-data (at tr-elf 1)))
+                (if (equal fmt "elf64")
+                  (let ((tr-chk (xa-try (lambda () -> str (elf64-verify-or-macho64 elf-data nil)))))
+                    (if (not (eq (at tr-chk 0) 'ok))
+                      (progn
+                        (sys-unlink tmp-elf)
+                        (error (str (at tr-chk 1))))
+                      (publish-atomic! tmp-elf out)))
+                  (let* ((_u1 (sys-unlink tmp-elf))
+                         (macho-data (elf64-verify-or-macho64 elf-data t))
+                         (tr-w (xa-try (lambda () -> bool (write-file tmp-out macho-data)))))
+                    (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
+                      (progn
+                        (sys-unlink tmp-out)
+                        (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
+                      (publish-atomic! tmp-out out))))))))))))

@@ -17,6 +17,7 @@
  * ------------------------------------------------------------------------- */
 
 #include "rt_vulkan_ops.h"
+#define RT_SPV_EMIT_TEST_PROBES 1
 #include "rt_vulkan_spirv.h"
 
 #include <float.h>
@@ -1394,36 +1395,13 @@ static void verifier_mutations(void) {
  * kind 0: every lane stores out[0] (storage race); 1: barrier only for lanes < 5 (divergent barrier);
  * 2: lane rewrites shared[tid + 1] read by its neighbour with no barrier (workgroup race); 3: reads in[gid]. */
 static bool build_probe(int kind, RtSpvModule *out) {
-    RtSpvB *b = (RtSpvB *)calloc(1, sizeof(RtSpvB));
-    if (!b) return false;
-    rt_spv_begin(b);
-    uint32_t vin = rt_spv_ssbo(b, 0, 0), vout = rt_spv_ssbo(b, 1, 0);
-    uint32_t arr = rt_spv_wg_array(b, RT_SPV_WG);
-    rt_spv_push_block(b, 1, 0u);
-    rt_spv_fn_begin(b);
-    uint32_t u = b->t_u32, f = b->t_f32;
-    uint32_t tid = rt_spv_bi(b, 3, SpvBILocalInvocationId, 0u);
-    uint32_t gid = rt_spv_bi(b, 0, SpvBIGlobalInvocationId, 0u);
-    uint32_t x = rt_spv_ldf(b, vin, kind == 3 ? gid : rt_spv_cu(b, 0u));
-    if (kind == 0) rt_spv_stf(b, vout, rt_spv_cu(b, 0u), x);
-    if (kind == 1) {
-        RtSpvIf I;
-        rt_spv_if(b, &I, rt_spv_op2(b, SpvOpULessThan, b->t_bool, tid, rt_spv_cu(b, 5u)), false);
-        rt_spv_barrier(b);
-        rt_spv_endif(b, &I);
-    }
-    if (kind == 2) {
-        rt_spv_st(b, rt_spv_wg_ptr(b, arr, tid), x);
-        rt_spv_barrier(b);
-        uint32_t y = rt_spv_ld(b, f, rt_spv_wg_ptr(b, arr, tid));
-        uint32_t nb = rt_spv_op2(b, SpvOpBitwiseAnd, u, rt_spv_op2(b, SpvOpIAdd, u, tid, rt_spv_cu(b, 1u)), rt_spv_cu(b, 63u));
-        rt_spv_st(b, rt_spv_wg_ptr(b, arr, nb), y); /* neighbour slot rewritten with no barrier */
-        rt_spv_stf(b, vout, gid, y);
-    }
-    if (kind == 3) rt_spv_stf(b, vout, gid, x);
-    bool ok = rt_spv_finish(b, RT_SPV_WG, 1, out);
-    free(b);
-    return ok;
+#ifdef RT_SPV_HAVE_GENERATED
+    return rt_spv_emit_probe(kind, out);
+#else
+    (void)kind;
+    if (out) { out->words = NULL; out->nwords = 0; }
+    return false;
+#endif
 }
 
 /* The interpreter must flag storage races, divergent barriers, shared-memory races and OOB reads. */

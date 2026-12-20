@@ -170,102 +170,10 @@ static int32_t ffi_fp8_lt_ensure_engine(RtState *st, bool capturing, RtFp8LtEngi
  * Bit-exact OFP8 (E4M3FN & E5M2) codecs and scalar helpers for CPU reference
  * ------------------------------------------------------------------------- */
 
-/* Bit-exact match to _sw_e4m3_to_f32 in rt_cublaslt_fp8.h. */
-static inline float ffi_fp8_e4m3_to_f32(uint8_t b) {
-    uint32_t sign = ((uint32_t)b & 0x80u) << 24;
-    uint32_t mag = (uint32_t)b & 0x7fu;
-    uint32_t bits;
-    if (mag == 0u) {
-        bits = sign;
-    } else if (mag == 0x7fu) {
-        bits = 0x7fc00000u;
-    } else {
-        uint32_t e = mag >> 3;
-        uint32_t m = mag & 7u;
-        if (e == 0u) {
-            float sub = (float)m * 0x1p-9f;
-            memcpy(&bits, &sub, sizeof(bits));
-            bits |= sign;
-        } else {
-            bits = sign | ((e + 120u) << 23) | (m << 20);
-        }
-    }
-    float out;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
-/* Bit-exact match to _sw_e5m2_to_f32 in rt_cublaslt_fp8.h (top 8 bits of IEEE binary16). */
-static inline float ffi_fp8_e5m2_to_f32(uint8_t b) {
-    return rt_f16_to_f32((uint16_t)((uint32_t)b << 8));
-}
-
-/* Bit-exact match to _sw_f32_to_e4m3 and sm_89+ cvt.rn.satfinite.e4m3x2.f32. */
-static inline uint8_t ffi_fp8_f32_to_e4m3(float src) {
-    uint32_t t0;
-    memcpy(&t0, &src, sizeof(t0));
-    uint32_t sign = (t0 & 0x80000000u) >> 24;
-    uint32_t mag = t0 & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0x7fu; /* canonical NaN */
-    uint32_t exp = mag >> 23;
-    uint32_t frac = mag & 0x007fffffu;
-    uint32_t dst;
-    if (mag < 0x3c800000u) {
-        if (exp < 117u) {
-            dst = 0u;
-        } else {
-            uint32_t sig = frac | 0x00800000u;
-            uint32_t shift = 141u - exp; /* 21..24 */
-            dst = sig >> shift;
-            uint32_t rem = sig << (32u - shift);
-            if (rem > 0x80000000u || (rem == 0x80000000u && (dst & 1u))) dst++;
-        }
-    } else if (exp >= 136u) {
-        dst = 0x7eu;
-    } else {
-        dst = ((exp - 120u) << 3) | (frac >> 20);
-        uint32_t tail = (frac & 0x000fffffu) + (dst & 1u);
-        if (tail > 0x00080000u) dst++;
-    }
-    if (dst > 0x7eu) dst = 0x7eu;
-    return (uint8_t)(dst | sign);
-}
-
-/* Bit-exact match to _sw_f32_to_e5m2 and sm_89+ cvt.rn.satfinite.e5m2x2.f32. */
-static inline uint8_t ffi_fp8_f32_to_e5m2(float src) {
-    uint32_t t0;
-    memcpy(&t0, &src, sizeof(t0));
-    uint32_t sign = (t0 & 0x80000000u) >> 24;
-    uint32_t mag = t0 & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0x7fu; /* canonical NaN */
-    uint32_t exp = mag >> 23;
-    uint32_t frac = mag & 0x007fffffu;
-    uint32_t dst;
-    if (mag < 0x38800000u) {
-        if (exp < 110u) {
-            dst = 0u;
-        } else {
-            uint32_t sig = frac | 0x00800000u;
-            uint32_t shift = 134u - exp; /* 22..24 */
-            dst = sig >> shift;
-            uint32_t rem = sig << (32u - shift);
-            if (rem > 0x80000000u || (rem == 0x80000000u && (dst & 1u))) dst++;
-        }
-    } else if (exp >= 143u) {
-        dst = 0x7bu;
-    } else {
-        dst = ((exp - 112u) << 2) | (frac >> 21);
-        uint32_t tail = (frac & 0x001fffffu) + (dst & 1u);
-        if (tail > 0x00100000u) dst++;
-    }
-    if (dst > 0x7bu) dst = 0x7bu;
-    return (uint8_t)(dst | sign);
-}
-
 static inline float ffi_fp8_lt_load_elem(const void *ptr, int64_t idx, uint32_t dt) {
     switch (dt) {
-        case RT_FFI_FP8_DT_E4M3: return ffi_fp8_e4m3_to_f32(((const uint8_t *)ptr)[idx]);
-        case RT_FFI_FP8_DT_E5M2: return ffi_fp8_e5m2_to_f32(((const uint8_t *)ptr)[idx]);
+        case RT_FFI_FP8_DT_E4M3: return ffi_ofp8_e4m3_to_f32(((const uint8_t *)ptr)[idx]);
+        case RT_FFI_FP8_DT_E5M2: return rt_f16_to_f32((uint16_t)((uint32_t)((const uint8_t *)ptr)[idx] << 8));
         case RT_FFI_FP8_DT_BF16: return rt_bf16_to_f32(((const uint16_t *)ptr)[idx]);
         case RT_FFI_FP8_DT_FP16: return rt_f16_to_f32(((const uint16_t *)ptr)[idx]);
         case RT_FFI_FP8_DT_F32:  return ((const float *)ptr)[idx];
@@ -275,8 +183,8 @@ static inline float ffi_fp8_lt_load_elem(const void *ptr, int64_t idx, uint32_t 
 
 static inline void ffi_fp8_lt_store_elem(void *ptr, int64_t idx, uint32_t dt, float val, float sc_d) {
     switch (dt) {
-        case RT_FFI_FP8_DT_E4M3: ((uint8_t *)ptr)[idx] = ffi_fp8_f32_to_e4m3(val * sc_d); break;
-        case RT_FFI_FP8_DT_E5M2: ((uint8_t *)ptr)[idx] = ffi_fp8_f32_to_e5m2(val * sc_d); break;
+        case RT_FFI_FP8_DT_E4M3: ((uint8_t *)ptr)[idx] = ffi_swish_ln_f32_to_e4m3(val * sc_d); break;
+        case RT_FFI_FP8_DT_E5M2: ((uint8_t *)ptr)[idx] = ffi_swish_ln_f32_to_e5m2(val * sc_d); break;
         case RT_FFI_FP8_DT_BF16: ((uint16_t *)ptr)[idx] = rt_f32_to_bf16(val); break;
         case RT_FFI_FP8_DT_FP16: ((uint16_t *)ptr)[idx] = rt_f32_to_f16(val); break;
         case RT_FFI_FP8_DT_F32:  ((float *)ptr)[idx] = val; break;
@@ -297,7 +205,7 @@ static inline double ffi_fp8_lt_apply_act(double v, uint32_t epilogue) {
         double u = 0.7978845608028654 * (v + 0.044715 * v * v * v);
         return 0.5 * v * (1.0 + tanh(u));
     }
-    /* SILU: x / (1 + exp(-x)), IEEE-safe against -Inf * 0 = NaN. */
+    /* SILU: x * sigmoid(x), returning +0.0 for v < -88 (IEEE-safe against -Inf * 0 = NaN and -0.0). */
     if (v < -88.0) return 0.0;
     if (v >= 0.0) return v / (1.0 + exp(-v));
     double e = exp(v);
@@ -324,58 +232,6 @@ static inline int ffi_fp8_lt_expected_rt_dtype(uint32_t fp8_dt) {
     }
 }
 
-static int32_t ffi_fp8_lt_lookup_slot(RtState *st, uint64_t h, bool required,
-                                      const char *name, RtSlot **out_slot) {
-    *out_slot = NULL;
-    if (h == 0) {
-        if (required) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt missing required %s handle", name);
-        }
-        return RT_FFI_OK;
-    }
-    RtSlot *s = rt_lookup_handle(st, h);
-    if (s == NULL) {
-        return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE fp8_lt stale %s handle", name);
-    }
-    if (s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool || s->is_metal) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s rejects mmap, kv_pool, or Metal tensors", name);
-    }
-    if (s->is_cuda != st->is_cuda) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s backend mismatch", name);
-    }
-    size_t eb = rt_dtype_size(s->dtype);
-    if (eb == 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / eb ||
-        s->nbytes != (size_t)s->numel * eb || (!s->is_external && s->nbytes > s->alloc_bytes)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s has malformed tensor backing", name);
-    }
-    if (s->nbytes > 0) {
-        if (s->is_cuda) {
-            if (!s->dev_ptr || ((uint64_t)s->dev_ptr % eb) != 0 || s->nbytes > UINT64_MAX - (uint64_t)s->dev_ptr) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s misaligned or null CUDA buffer", name);
-            }
-        } else {
-            uintptr_t p = (uintptr_t)s->host_ptr;
-            if (!s->host_ptr || (p % eb) != 0 || s->nbytes > UINTPTR_MAX - p) {
-                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt %s misaligned or null host buffer", name);
-            }
-        }
-    }
-    *out_slot = s;
-    return RT_FFI_OK;
-}
-
-static bool ffi_fp8_lt_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b || a->nbytes == 0 || b->nbytes == 0) return false;
-    if (a->is_cuda) {
-        uint64_t a0 = (uint64_t)a->dev_ptr, a1 = a0 + a->nbytes;
-        uint64_t b0 = (uint64_t)b->dev_ptr, b1 = b0 + b->nbytes;
-        return a0 < b1 && b0 < a1;
-    }
-    uintptr_t a0 = (uintptr_t)a->host_ptr, a1 = a0 + a->nbytes;
-    uintptr_t b0 = (uintptr_t)b->host_ptr, b1 = b0 + b->nbytes;
-    return a0 < b1 && b0 < a1;
-}
-
 static bool ffi_fp8_lt_slots_identical_buffer(const RtSlot *a, const RtSlot *b) {
     if (!a || !b || a->nbytes != b->nbytes) return false;
     if (a->is_cuda) return a->dev_ptr == b->dev_ptr;
@@ -397,7 +253,7 @@ static int32_t ffi_fp8_lt_check_disjoint(RtSlot *const *slots, const uint64_t *h
                     continue; /* exact in-place residual D = alpha*AB + beta*D is supported */
                 }
             }
-            if (handles[i] == handles[j] || ffi_fp8_lt_slots_overlap(slots[i], slots[j])) {
+            if (handles[i] == handles[j] || ffi_common_slots_overlap(slots[i], slots[j])) {
                 return ffi_fail(RT_FFI_E_INVAL,
                                 "ERR_INVALID_ARG fp8_lt writable output overlaps another operand");
             }
@@ -406,21 +262,7 @@ static int32_t ffi_fp8_lt_check_disjoint(RtSlot *const *slots, const uint64_t *h
     return RT_FFI_OK;
 }
 
-static void ffi_fp8_lt_invalidate_writes(RtState *st, RtSlot *const *slots, const uint64_t *handles,
-                                         unsigned count, uint32_t write_mask) {
-    bool any_written = false;
-    bool any_external_cpu = false;
-    for (unsigned i = 0; i < count; ++i) {
-        if ((write_mask & (1u << i)) == 0u || !slots[i] || slots[i]->nbytes == 0) continue;
-        any_written = true;
-        if (!st->is_cuda) {
-            rt_wpack_invalidate_slot(st, handles[i], slots[i]->host_ptr);
-            if (slots[i]->is_external) any_external_cpu = true;
-        }
-    }
-    if (any_written) ht_dense_invalidate(st);
-    if (any_external_cpu) rt_wpack_release_state(st);
-}
+/* Reuses ffi_swish_ln_invalidate_writes from rt_ffi_swish_ln.h. */
 
 /* -------------------------------------------------------------------------
  * Exact Double-Precision CPU Reference Implementation
@@ -662,7 +504,7 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
                    (i == O_C && desc->beta != 0.0f) ||
                    (i == O_BIAS && has_bias) ||
                    ((i == O_SCA || i == O_SCB) && desc->scale_mode == RT_FFI_FP8_SCALE_ROWWISE);
-        rc = ffi_fp8_lt_lookup_slot(st, handles[i], req, names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], req, "fp8_lt", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
     }
 
@@ -763,7 +605,7 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
                                  slots[O_SCC], slots[O_SCD], slots[O_AMAX], slots[O_RAMAX],
                                  desc);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
-        ffi_fp8_lt_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
+        ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
         return ffi_leave(RT_FFI_OK);
     }
 
@@ -802,7 +644,7 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
     char ec[64] = {0};
     char eb[256] = {0};
     if (!rt_fp8_lt_gemm_ex_cap(st, eng, &gd, capturing, ec, eb, sizeof(eb))) {
-        ffi_fp8_lt_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
+        ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
         int32_t err_rc = RT_FFI_E_CUDA;
         if (st->poisoned) err_rc = RT_FFI_E_POISONED;
         else if (strcmp(ec, "ERR_CAPTURE") == 0) err_rc = RT_FFI_E_UNSUPPORTED;
@@ -813,7 +655,7 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
                                   eb[0] ? eb : "fp8_lt_gemm_ex failed"));
     }
 
-    ffi_fp8_lt_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
+    ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
     return ffi_leave(RT_FFI_OK);
 }
 

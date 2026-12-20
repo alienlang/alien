@@ -921,6 +921,8 @@ ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_l
 	rt_cuda_plan_ops_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
+ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
+ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC
@@ -937,6 +939,7 @@ ML_RT_SHARED := -shared
 ML_RT_PACK_PTX ?= 1
 ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
 ML_GEN_PTX ?= 1
+ML_GEN_SPIRV ?= 1
 ML_PTXZ_DIR := $(ML_RT_BUILD)/ptx_z
 ML_PTXZ_STAMP := $(ML_PTXZ_DIR)/.stamp
 ifeq ($(ML_HSOC_GEN_PTX),1)
@@ -950,6 +953,12 @@ ML_RT_FLAGS += -DALIEN_ML_HAVE_GENERATED_PTX
 ML_GEN_PTX_DEP := $(ML_GEN_PTX_STAMP) $(ML_GEN_PTX_HEADERS)
 else
 ML_GEN_PTX_DEP :=
+endif
+ifeq ($(ML_GEN_SPIRV),1)
+ML_RT_FLAGS += -DALIEN_ML_HAVE_GENERATED_SPIRV
+ML_GEN_SPIRV_DEP := $(ML_GEN_SPIRV_HEADER)
+else
+ML_GEN_SPIRV_DEP :=
 endif
 ifeq ($(ML_RT_PACK_PTX),1)
 ML_RT_SRC_DIR := $(ML_PTXZ_DIR)
@@ -1015,10 +1024,10 @@ test-ml-serve: build/alien
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
 	build/alien --acr -O2 --lib-dir lib --file tests/ml/alien_serve_e2e_test.aln --run main
 
-test-ml-train: build/alien-compiler build/alien build/alien-run
+test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	$(MAKE) -C ext/ml test-pinned-async-lt; \
-	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN_RUN="$$PWD/build/alien-run" test-pure-aln
+	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check: build/alien-run
@@ -1027,7 +1036,7 @@ ptx-check: build/alien-run
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
 	exit $$status
 
-test-ml-vulkan: build/alien-run
+test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
 
@@ -1035,7 +1044,7 @@ test-ml-vulkan: build/alien-run
 # or generated header BEFORE staging, writing, or consuming (never resolves symlinks through `cd -P`).
 ML_RT_BUILD_ABS := $(abspath $(ML_RT_BUILD))
 ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then echo "ERROR: symlinked source path refused: $$p" >&2; exit 1; fi; done; for _b in "$(ML_RT_BUILD)" "$(ML_PTXZ_DIR)"; do if [ "$${_b\#/}" != "$$_b" ]; then _acc=""; _rest="$${_b\#/}"; else _acc="."; _rest="$$_b"; fi; while [ -n "$$_rest" ]; do _seg="$${_rest%%/*}"; if [ "$$_seg" = "$$_rest" ]; then _rest=""; else _rest="$${_rest\#*/}"; fi; [ -z "$$_seg" ] && continue; if [ "$$_acc" = "." ]; then _acc="$$_seg"; else _acc="$$_acc/$$_seg"; fi; if [ -L "$$_acc" ]; then echo "ERROR: symlinked build path refused: $$_acc" >&2; exit 1; fi; done; done
-ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi
+ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
 ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
@@ -1054,7 +1063,7 @@ $(ML_GEN_PTX_STAMP): $(ML_KERNEL_ALN_SRCS) Makefile | build/alien build/alien-ru
 	mkdir -p "$(ML_RT_BUILD_ABS)"; \
 	d="$(ML_RT_BUILD_ABS)"; \
 	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
-		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"
+		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only ptx
 	@touch $@
 
 $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
@@ -1065,18 +1074,30 @@ $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
 		mkdir -p "$(ML_RT_BUILD_ABS)"; \
 		d="$(ML_RT_BUILD_ABS)"; \
 		$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
-			$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+			$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only ptx; \
 		touch $(ML_GEN_PTX_STAMP); \
 	fi
 
+# Emits Pure-Alien Vulkan SPIR-V 1.0 shader + opcode-LUT overlay independently of CUDA PTX overlays.
+$(ML_GEN_SPIRV_HEADER): $(ML_SPIRV_ALN_SRCS) Makefile | build/alien build/alien-run
+	@set -eu; \
+	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked generated SPIR-V header refused: $@" >&2; exit 1; fi; \
+	mkdir -p "$(ML_RT_BUILD_ABS)"; \
+	d="$(ML_RT_BUILD_ABS)"; \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only vulkan-spirv; \
+	touch "$@"
+
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
 # overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
-$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
+$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
 	@set -eu; $(ML_CHECK_STAGE_INPUTS_SH); mkdir -p $(ML_PTXZ_DIR); \
 	stage=$$(mktemp -d $(ML_RT_BUILD_ABS)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
 	cp $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m "$$stage"/; \
 	if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then cp $(ML_HSOC_PTX_C) "$$stage/rt_cuda_hopper_soc_ptx.c"; fi; \
 	if [ "$(ML_GEN_PTX)" = 1 ]; then cp $(ML_GEN_PTX_HEADERS) "$$stage"/; fi; \
+	if [ "$(ML_GEN_SPIRV)" = 1 ]; then cp $(ML_GEN_SPIRV_HEADER) "$$stage"/; fi; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o "$$stage/rt.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o "$$stage/lib.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o "$$stage/hsoc.i"; \
@@ -1091,18 +1112,18 @@ $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked pack-mode file refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
-	if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)" ]; then \
+	if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)" ]; then \
 		rm -f $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_PTXZ_STAMP); \
-		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)' > $@; \
+		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)' > $@; \
 	fi
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
@@ -1227,7 +1248,7 @@ games-site: build/alien-compiler build/alien build/alien-run
 ML_TEST_JOBS ?= 8
 PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU_BASE_REF)" ]; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --base-ref "$(PURE_ALN_GPU_BASE_REF)" $$_pg_flags; elif git cat-file -e origin/main:tools/scripts/ptx_retirement_manifest.sexp 2>/dev/null; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check $$_pg_flags; else echo "[SKIP] base freeze: origin/main lacks tools/scripts/ptx_retirement_manifest.sexp (using --allow-missing-base-manifest)"; build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --allow-missing-base-manifest $$_pg_flags; fi
 
-test-ml-cpu: build/alien-compiler build/alien build/alien-run
+test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
@@ -2689,10 +2710,31 @@ build/aln/aln_serve_engine: tools/aln/aln_serve_engine.aln $(ALN_TOOLS_COMPILER)
 	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" \
 		--link-exe "$@" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"
 
-$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS)
+ML_LEAF_ALIEN ?= build/alien
+ML_LEAF_VERIFIER ?= build/alien-ir-verify
+ML_LEAF_ALIEN_DEP := $(if $(findstring /,$(ML_LEAF_ALIEN)),$(ML_LEAF_ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ML_LEAF_ALIEN)" ] && [ -x "$$d/$(ML_LEAF_ALIEN)" ]; then printf '%s' "$$d/$(ML_LEAF_ALIEN)"; break; fi; done),$(ML_LEAF_ALIEN)))
+ML_LEAF_VERIFIER_DEP := $(if $(findstring /,$(ML_LEAF_VERIFIER)),$(ML_LEAF_VERIFIER),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ML_LEAF_VERIFIER)" ] && [ -x "$$d/$(ML_LEAF_VERIFIER)" ]; then printf '%s' "$$d/$(ML_LEAF_VERIFIER)"; break; fi; done),$(ML_LEAF_VERIFIER)))
+ML_RECSYS_LEAF_TOOL_KEY := $(ML_LEAF_ALIEN_DEP)|$(ML_LEAF_VERIFIER_DEP)
+ML_RECSYS_LEAF_TOOL_STAMP := $(ML_RT_BUILD)/.rt_recsys_e2e_leaves.tools
+
+.PHONY: ml-recsys-leaf-tools-force
+ml-recsys-leaf-tools-force:
+
+$(ML_RECSYS_LEAF_TOOL_STAMP): ml-recsys-leaf-tools-force
+	@set -eu; mkdir -p $(ML_RT_BUILD); \
+	cur=$$(cat "$@" 2>/dev/null || true); \
+	if [ "$$cur" != "$(ML_RECSYS_LEAF_TOOL_KEY)" ]; then printf '%s' "$(ML_RECSYS_LEAF_TOOL_KEY)" > "$@"; fi
+
+$(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(ML_RT_DIR)/rt_recsys_e2e_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln $(ML_LEAF_ALIEN_DEP) $(ML_LEAF_VERIFIER_DEP) $(ML_RECSYS_LEAF_TOOL_STAMP) | build/alien-run
+	@set -eu; mkdir -p $(ML_RT_BUILD); \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./build/alien-run --lib-dir lib $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
+	  --src "$<" --quoted-def xa-rs-e2e-leaves-src --out "$@" \
+	  --alien "$(ML_LEAF_ALIEN_DEP)" --verifier "$(ML_LEAF_VERIFIER_DEP)"
+
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_HEADERS)
 	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
 	@mkdir -p $(ML_RT_BUILD)
-	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" -lm -ldl -o "$@"
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o -lm -ldl -o "$@"
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/aln/test_aln_tools.aln build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"
@@ -2835,7 +2877,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
 # Verify AlienTrain-GPU Lean 4 arena, LoRA/GRPO, and exact byte-level planner parity proofs.
-verify-train: build/alien-compiler build/alien build/alien-run
+verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
@@ -2846,7 +2888,7 @@ verify-train: build/alien-compiler build/alien build/alien-run
 
 # Verify AlienVLM Init-only Lean 4 arena, geometry/bijection/M-RoPE/allocator proofs,
 # and live 3-way Lean <-> Pure-Alien <-> C11 conformance bridge (zero .sh scripts).
-verify-vlm: build/alien-compiler build/alien build/alien-run
+verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
@@ -2858,9 +2900,13 @@ verify-vlm: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib ext/ml/vlm/alien_vlm.aln; \
 	tmp_bin=$$(mktemp "$${TMPDIR:-/tmp}/vlm_c11_plan.XXXXXX"); \
 	tmp_obj=$$(mktemp "$${TMPDIR:-/tmp}/vlm_ffi.XXXXXX.o"); \
-	trap 'rm -f "$$tmp_bin" "$$tmp_obj"' EXIT; \
+	tmp_leaf=$$(mktemp "$${TMPDIR:-/tmp}/vlm_leaves.XXXXXX.o"); \
+	trap 'rm -f "$$tmp_bin" "$$tmp_obj" "$$tmp_leaf"' EXIT; \
+	./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
+	  --src ext/ml/vlm/vlm_arena_leaves.aln --quoted-def xa-vlm-arena-leaves-src \
+	  --out "$$tmp_leaf" --alien ./build/alien --verifier ./build/alien-ir-verify; \
 	if command -v "$(CC)" >/dev/null 2>&1; then \
-	  $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Iext/ml/vlm bench/verify/vlm/check_c11_plan.c -o "$$tmp_bin"; \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Iext/ml/vlm bench/verify/vlm/check_c11_plan.c "$$tmp_leaf" -o "$$tmp_bin"; \
 	  "$$tmp_bin"; \
 	else \
 	  echo "[SKIP] verify-vlm C11 conformance: $(CC) not found"; \
