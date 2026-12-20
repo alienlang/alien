@@ -269,6 +269,14 @@ int main(int argc, char **argv) {
 
   double a_samples[64], o_samples[64];
   for (int ai = 0; ai < 8; ai++) {
+#if defined(__x86_64__) && defined(__AVX__)
+    /* Clear dirty upper YMM/ZMM state (e.g. OpenSSL 3.5.9 AVX-512 ChaCha20) before independent algorithm families. */
+    __asm__ volatile("vzeroupper"
+                     :
+                     :
+                     : "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+                       "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15");
+#endif
     const AlgSpec *alg = &ALGS[ai];
     const EVP_CIPHER *ciph = (ai < 6) ? ciphers[ai] : NULL;
     for (int si = 0; si < 6; si++) {

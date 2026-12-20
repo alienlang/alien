@@ -2,15 +2,15 @@
   "meta": {
     "host_cpu": "AMD EPYC-Genoa Processor (x86_64)",
     "verified_tiers": "7=IFMA52, 3=BMI2+ADX, 1=SW (rt_modexp_hw_probe)",
-    "cpu_pin": 2,
+    "cpu_pin": 168,
     "rounds": 7,
     "openssl_version": "OpenSSL 3.5.9 29 Sep 2026",
     "digest_parity": "4/4 SHA-256 bit-exact across IFMA52, BMI2+ADX, SW, and OpenSSL"
   },
   "workloads": {
-    "modexp_1x1024": {"unit": "us/op", "alien_ifma52_us": 215.26, "alien_bmi2_adx_us": 417.04, "alien_sw_us": 1257.64, "openssl_fresh_us": 326.58, "openssl_precomp_us": 326.14, "speedup_vs_fresh": 1.52, "speedup_vs_precomp": 1.52},
-    "modexp_2x1024_crt": {"unit": "us/op", "alien_ifma52_us": 247.91, "alien_bmi2_adx_us": 828.46, "alien_sw_us": 2475.52, "openssl_fresh_us": 303.27, "openssl_precomp_us": 282.26, "speedup_vs_fresh": 1.22, "speedup_vs_precomp": 1.14},
-    "modexp_1x2048": {"unit": "us/op", "alien_ifma52_us": 838.57, "alien_bmi2_adx_us": 2845.85, "alien_sw_us": 10021.42, "openssl_fresh_us": 2309.11, "openssl_precomp_us": 2293.24, "speedup_vs_fresh": 2.75, "speedup_vs_precomp": 2.73},
-    "modexp_2x2048_crt": {"unit": "us/op", "alien_ifma52_us": 1648.96, "alien_bmi2_adx_us": 5248.94, "alien_sw_us": 20586.62, "openssl_fresh_us": 1829.78, "openssl_precomp_us": 1775.76, "speedup_vs_fresh": 1.11, "speedup_vs_precomp": 1.08}
+    "modexp_1x1024": {"unit": "us/op", "alien_ifma52_us": 213.61, "alien_bmi2_adx_us": 396.29, "alien_sw_us": 1204.44, "openssl_fresh_us": 305.64, "openssl_precomp_us": 305.87, "speedup_vs_fresh": 1.43, "speedup_vs_precomp": 1.43},
+    "modexp_2x1024_crt": {"unit": "us/op", "alien_ifma52_us": 244.19, "alien_bmi2_adx_us": 794.53, "alien_sw_us": 2405.35, "openssl_fresh_us": 274.18, "openssl_precomp_us": 269.66, "speedup_vs_fresh": 1.12, "speedup_vs_precomp": 1.10},
+    "modexp_1x2048": {"unit": "us/op", "alien_ifma52_us": 806.15, "alien_bmi2_adx_us": 2535.82, "alien_sw_us": 10077.08, "openssl_fresh_us": 2158.16, "openssl_precomp_us": 2178.57, "speedup_vs_fresh": 2.68, "speedup_vs_precomp": 2.70},
+    "modexp_2x2048_crt": {"unit": "us/op", "alien_ifma52_us": 1618.93, "alien_bmi2_adx_us": 5063.71, "alien_sw_us": 20069.11, "openssl_fresh_us": 1766.18, "openssl_precomp_us": 1721.78, "speedup_vs_fresh": 1.09, "speedup_vs_precomp": 1.06}
   }
 }
