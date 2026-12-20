@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-20, In Progress)
 
+- **[Pure-Alien `.aln -> PTX` Tier P1-B Batch 2A](ALIEN-P1B-PURE-ALN-DESIGN.md) (`36b97858cc`):** Swept **`29/29` (`100.0% WIN`)** on both H100 `sm_90` (up to `3.87x`) and A100 `sm_80` (up to `3.64x`) with `+0` non-`.aln` LOC, `size.lib_ml.loc -0.18%`, `1,048/1,048` zero-spill PTX across `ptxas 12.8 & 13.0`, and `0/0/0/0` `compute-sanitizer`.
+- **Stdlib Geomean Reaches `2.12x` Best Native (`9eaa3eb992`):** Lifted [`bench/stdlib_summary.json`](../bench/stdlib_summary.json) to **`2.12x`** vs `min(C, Rust, Go)` (**`2.26x`** C `-O3`, **`2.37x`** Rust `-O`, **`3.74x`** Go, **`7.71x`** Node V8, **`35.7x`** Python).
 - **730th Verified Perf Merge (`#1076`, `e1644bd0a7`: ARM64 Media Codecs):** Accelerated `4K` `4:2:2`/`4:4:0`/`4:1:1` JPEG (`1.48x-1.78x` faster AArch64, `1.08x-1.12x #1` vs `libjpeg-turbo` x64), `Feed720_40f` GIF (`3.39x` `giflib`), and `12MP_Prog DRI` (`2.10x` x64 / `1.79x` A64) while cutting `app_media_full_a64 .text` `-4.38%` and `rss_jpeg_12mp` `-3.03%`.
 - **729th Verified Perf Merge (`#1075`, `b69d70ecb9`):** Swept `23/23 #1` across `automata` (`fst 40.3x` GCC), `multigrid` (`gmg2 20.0x` Clang), `cfd` (`cavity 11.1x` GCC), `dsp` (`fir 6.63x` GCC), and `json_web` (`hot_json -53.4% median_us`, `browser_web_wasm32 -3.37%`).
 - **`ml_mobile` `v.sdot`/`f32-round` (`e3006f3c31`), OS/XR Browser Pure-`.aln` (`41e015f635`) & macOS `chmod --` (`1b7feeab3b`):** Adopted unboxed `f32-round` and `v.sdot` unrolling in `ml_mobile` Q8_0 kernels, retired `-1,262` MJS LOC from `browser_demo.mjs` (`0 B` Wasm32 delta, OS/XR cumulative `-14,307` non-`.aln` LOC), and fixed BSD `chmod --` portability on macOS.
