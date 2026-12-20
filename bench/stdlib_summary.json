@@ -1,76 +1,76 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.872,
+      "suite_geomean": 1.873,
       "suite_median": 1.76,
       "suites": 143,
-      "suites_faster": 136,
-      "workload_geomean": 1.831,
+      "suites_faster": 137,
+      "workload_geomean": 1.832,
       "workload_median": 1.588,
-      "workload_p25": 1.166,
+      "workload_p25": 1.168,
       "workload_p75": 2.554,
       "workloads": 498,
       "workloads_faster": 445
     },
     "c": {
-      "suite_geomean": 1.996,
+      "suite_geomean": 1.997,
       "suite_median": 1.897,
       "suites": 143,
-      "suites_faster": 138,
-      "workload_geomean": 1.946,
+      "suites_faster": 139,
+      "workload_geomean": 1.947,
       "workload_median": 1.685,
-      "workload_p25": 1.245,
+      "workload_p25": 1.247,
       "workload_p75": 2.67,
       "workloads": 485,
       "workloads_faster": 446
     },
     "go": {
-      "suite_geomean": 3.283,
+      "suite_geomean": 3.285,
       "suite_median": 3.055,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.272,
-      "workload_median": 2.99,
+      "workload_geomean": 3.274,
+      "workload_median": 3.013,
       "workload_p25": 1.974,
       "workload_p75": 5.116,
       "workloads": 477,
       "workloads_faster": 472
     },
     "node": {
-      "suite_geomean": 6.76,
+      "suite_geomean": 6.765,
       "suite_median": 6.722,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 6.924,
-      "workload_median": 6.294,
+      "workload_geomean": 6.929,
+      "workload_median": 6.346,
       "workload_p25": 3.7,
-      "workload_p75": 11.514,
+      "workload_p75": 11.625,
       "workloads": 460,
       "workloads_faster": 459
     },
     "python": {
-      "suite_geomean": 31.371,
+      "suite_geomean": 31.597,
       "suite_median": 28.082,
       "suites": 144,
-      "suites_faster": 142,
-      "workload_geomean": 26.409,
+      "suites_faster": 143,
+      "workload_geomean": 26.939,
       "workload_median": 30.115,
       "workload_p25": 7.665,
       "workload_p75": 92.529,
       "workloads": 494,
-      "workloads_faster": 480
+      "workloads_faster": 482
     },
     "rust": {
-      "suite_geomean": 2.102,
+      "suite_geomean": 2.103,
       "suite_median": 1.987,
       "suites": 125,
       "suites_faster": 121,
-      "workload_geomean": 2.067,
+      "workload_geomean": 2.068,
       "workload_median": 1.855,
       "workload_p25": 1.3,
       "workload_p75": 2.863,
       "workloads": 411,
-      "workloads_faster": 378
+      "workloads_faster": 379
     }
   },
   "library_baselines": {
@@ -129,7 +129,7 @@
       "workloads": 5
     },
     "arrow_ipc": {
-      "python": 0.615,
+      "python": 1.606,
       "workloads": 10
     },
     "astro_ephem": {
@@ -1129,12 +1129,12 @@
       "workloads": 3
     },
     "sparse_direct": {
-      "best_native": 0.985,
-      "c": 0.985,
-      "go": 2.099,
-      "node": 10.255,
-      "python": 2.795,
-      "rust": 1.216,
+      "best_native": 1.107,
+      "c": 1.107,
+      "go": 2.306,
+      "node": 11.349,
+      "python": 3.016,
+      "rust": 1.327,
       "workloads": 3
     },
     "spatial": {
