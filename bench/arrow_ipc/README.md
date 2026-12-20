@@ -14,19 +14,19 @@ ALIEN_PYTHON_BIN=/path/to/venv/bin/python3 \
 
 Optional overrides: `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/arrow_ipc/results.json`, 8-core pin `8-15`, 7 rounds x 5 iters, Python 3.12.15 / PyArrow 26.0.1, all 20 arms `med/min <= 1.111`, `6/10 #1`, `1.61x` [`1.606x`] geomean; exact row/schema parity verified in runner output, not serialized as a JSON field)
+## Latest Verified Results (`bench/arrow_ipc/results.json`, 8-core pin `144-151`, 7 rounds x 5 iters, Python 3.12.15 / PyArrow 26.0.1, all 10 Alien arms `med/min <= 1.077`, PyArrow `read in-memory (plain)` `1.250` & `full validation` `1.260` disclosed, `9/10 #1`, `2.17x` [`2.170x`] geomean; exact row/schema parity verified in runner output, not serialized as a JSON field)
 
-- **Read file (plain) (`#1`):** Alien **0.071 ms** (`2.3 MiB` RSS) vs PyArrow `0.30 ms` (`43.4 MiB` RSS, **4.2x faster**, `18.6x` lower RSS).
-- **Read in-memory bytes (plain) (`#1`):** Alien **0.039 ms** (`101.4 MiB` RSS) vs PyArrow `0.04 ms` (`141.9 MiB` RSS, **1.03x**).
-- **Read in-memory bytes + full validation (plain) (`#1`):** Alien **1.39 ms** (`102.1 MiB` RSS, strict RFC 3629 UTF-8 + hardware `popcnt` null counts) vs PyArrow `22.89 ms` (`141.9 MiB` RSS, **16.5x faster**).
-- **Read in-memory bytes (`ZSTD`) (`#1`):** Alien **24.38 ms** (`324.4 MiB` RSS) vs PyArrow `38.72 ms` (`236.8 MiB` RSS, **1.59x faster**).
-- **Write in-memory (plain) (`#1`):** Alien **10.24 ms** (`373.3 MiB` RSS) vs PyArrow `18.73 ms` (`365.6 MiB` RSS, **1.83x faster**).
-- **Write in-memory (`LZ4_FRAME`) (`#1`):** Alien **42.19 ms** (`330.2 MiB` RSS) vs PyArrow `97.76 ms` (`479.0 MiB` RSS, **2.32x faster**).
-- **Active WIP (optimization in progress, 4 remaining `> 3%` read lanes):**
-  - `read file via OSFile (plain)`: Alien `19.62 ms` (`118.5 MiB` RSS) vs PyArrow `18.36 ms` (`145.4 MiB` RSS, `+6.9%`).
-  - `read in-memory bytes (LZ4_FRAME)`: Alien `13.10 ms` (`350.5 MiB` RSS) vs PyArrow `11.18 ms` (`249.0 MiB` RSS, `+17.2%`).
-  - `read file (ZSTD)`: Alien `57.21 ms` (`281.6 MiB` RSS) vs PyArrow `42.03 ms` (`233.7 MiB` RSS, `+36.1%`).
-  - `read file (LZ4_FRAME)`: Alien `39.98 ms` (`291.2 MiB` RSS) vs PyArrow `16.15 ms` (`250.3 MiB` RSS, `+147.6%`).
+- **Read file (plain) (`#1`):** Alien **0.072 ms** (`2.4 MiB` RSS) vs PyArrow `0.400 ms` (`55.2 MiB` RSS, **5.56x faster**, `23.5x` lower RSS).
+- **Read in-memory bytes (plain) (`#1`):** Alien **0.042 ms** (`101.6 MiB` RSS) vs PyArrow `0.050 ms` (`155.0 MiB` RSS, **1.19x faster**).
+- **Read in-memory bytes + full validation (plain) (`#1`):** Alien **1.350 ms** (`102.2 MiB` RSS, strict RFC 3629 UTF-8 + hardware `popcnt` null counts) vs PyArrow `28.740 ms` (`155.0 MiB` RSS, **21.29x faster**).
+- **Read file (`LZ4_FRAME`) (`#1`):** Alien **24.990 ms** (`200.2 MiB` RSS) vs PyArrow `25.740 ms` (`255.8 MiB` RSS, **1.03x faster**).
+- **Read in-memory bytes (`LZ4_FRAME`) (`#1`):** Alien **11.050 ms** (`350.6 MiB` RSS) vs PyArrow `18.750 ms` (`257.5 MiB` RSS, **1.70x faster**).
+- **Read file (`ZSTD`) (`#1`):** Alien **35.840 ms** (`245.7 MiB` RSS) vs PyArrow `41.660 ms` (`243.8 MiB` RSS, **1.16x faster**).
+- **Read in-memory bytes (`ZSTD`) (`#1`):** Alien **22.750 ms** (`324.0 MiB` RSS) vs PyArrow `38.780 ms` (`244.5 MiB` RSS, **1.70x faster**).
+- **Write in-memory (plain) (`#1`):** Alien **9.490 ms** (`373.4 MiB` RSS) vs PyArrow `19.760 ms` (`370.4 MiB` RSS, **2.08x faster**).
+- **Write in-memory (`LZ4_FRAME`) (`#1`):** Alien **42.290 ms** (`330.3 MiB` RSS) vs PyArrow `101.990 ms` (`503.9 MiB` RSS, **2.41x faster**).
+- **Active WIP (optimization in progress, 1 remaining `> 3%` read lane):**
+  - `read file via OSFile (plain)`: Alien `18.250 ms` (`104.7 MiB` RSS) vs PyArrow `17.220 ms` (`155.0 MiB` RSS, `+6.0%`).
 
 ## Implementation Notes
 
