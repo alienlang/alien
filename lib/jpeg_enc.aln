@@ -383,16 +383,13 @@
                   ((nbuf !u8-vec) (u8-vec-copy (u8-vec-make ncap 0) 0 out 0 pos)))
              (u8-vec-set-u32 nbuf 4 ncap))))))
 
-  ;; Appends one raw (unstuffed) byte to out (inline fast path avoids ensure-cap! call on hot header writes).
+  ;; Appends one raw (unstuffed) byte to out.
   (def- put-raw! ((out !u8-vec) (b i64)) -> !u8-vec
-    (let ((pos (u8-vec-u32-at out 0)) (cap (u8-vec-u32-at out 4)))
-      (if (and (fx= (u8-vec-u32-at out 24) 0) (fx< pos cap))
-        (u8-vec-set-u32 (u8-vec-set out pos b) 0 (fx+ pos 1))
-        (let (((o1 !u8-vec) (ensure-cap! out 1)))
-          (if (not (fx= (u8-vec-u32-at o1 24) 0))
-            o1
-            (let ((p1 (u8-vec-u32-at o1 0)))
-              (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1))))))))
+    (let (((o1 !u8-vec) (ensure-cap! out 1)))
+      (if (not (fx= (u8-vec-u32-at o1 24) 0))
+        o1
+        (let ((p1 (u8-vec-u32-at o1 0)))
+          (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1))))))
 
   ;; Appends a big-endian 16-bit integer to out.
   (def- put-be16! ((out !u8-vec) (v i64)) -> !u8-vec
@@ -404,18 +401,13 @@
 
   ;; Appends one entropy-coded byte, inserting 0x00 immediately after any 0xFF byte.
   (def- put-ent-byte! ((out !u8-vec) (b i64)) -> !u8-vec
-    (let ((pos (u8-vec-u32-at out 0)) (cap (u8-vec-u32-at out 4)))
-      (if (and (fx= (u8-vec-u32-at out 24) 0) (fx<= (fx+ pos 2) cap))
-        (if (fx= b 255)
-          (u8-vec-set-u32 (u8-vec-set (u8-vec-set out pos 255) (fx+ pos 1) 0) 0 (fx+ pos 2))
-          (u8-vec-set-u32 (u8-vec-set out pos b) 0 (fx+ pos 1)))
-        (let (((o1 !u8-vec) (ensure-cap! out 2)))
-          (if (not (fx= (u8-vec-u32-at o1 24) 0))
-            o1
-            (let ((p1 (u8-vec-u32-at o1 0)))
-              (if (fx= b 255)
-                (u8-vec-set-u32 (u8-vec-set (u8-vec-set o1 p1 255) (fx+ p1 1) 0) 0 (fx+ p1 2))
-                (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1)))))))))
+    (let (((o1 !u8-vec) (ensure-cap! out 2)))
+      (if (not (fx= (u8-vec-u32-at o1 24) 0))
+        o1
+        (let ((p1 (u8-vec-u32-at o1 0)))
+          (if (fx= b 255)
+            (u8-vec-set-u32 (u8-vec-set (u8-vec-set o1 p1 255) (fx+ p1 1) 0) 0 (fx+ p1 2))
+            (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1)))))))
 
   ;; Stores (bb, bc) back into out[12..23] using 56-bit u56 store for bitbuf.
   (def- set-bb-bc! ((out !u8-vec) (bb i64) (bc i64)) -> !u8-vec
@@ -897,39 +889,35 @@
         (and (fx> cr 0) (fx> (vec-len chs) 0) (check-chunks chs 0 (vec-len chs) h cr row-b)))
       (fx= (u8-vec-len (img/image-bytes im)) (fx* h row-b))))
 
-  ;; Resolves standard Annex K Huffman tables for cfg (1-pass fast path).
-  (def- resolve-std-huff ((cfg EncCfg)) -> (res/Result HuffSet str)
-    (match (std-dc-luma)
+  ;; Builds one Huffman table: standard Annex K when off < 0 (tag -1..-4), or Pass-1 Annex K.2 optimal when off >= 0.
+  (def- get-huff-tbl ((hst i64-vec) (off i64) (is-ac bool)) -> (res/Result HuffTbl str)
+    (cond
+      ((fx>= off 0) (build-opt-huff hst off is-ac))
+      ((fx= off -1) (std-dc-luma))
+      ((fx= off -2) (std-ac-luma))
+      ((fx= off -3) (std-dc-chroma))
+      (t (std-ac-chroma))))
+
+  ;; Builds a 4-table HuffSet (luma-only duplicates when ncomp=1) from standard Annex K (off<0) or histogram offsets.
+  (def- build-opt-huff-4 ((cfg EncCfg) (hst i64-vec) (d0 i64) (a0 i64) (d1 i64) (a1 i64)) -> (res/Result HuffSet str)
+    (match (get-huff-tbl hst d0 nil)
       ((res/Err e) (je-err e))
       ((res/Ok dc0)
-       (match (std-ac-luma)
+       (match (get-huff-tbl hst a0 t)
          ((res/Err e) (je-err e))
          ((res/Ok ac0)
           (if (fx= (enccfg-ncomp cfg) 1)
             (res/Ok (make-huffset dc0 ac0 dc0 ac0))
-            (match (std-dc-chroma)
+            (match (get-huff-tbl hst d1 nil)
               ((res/Err e) (je-err e))
               ((res/Ok dc1)
-               (match (std-ac-chroma)
+               (match (get-huff-tbl hst a1 t)
                  ((res/Err e) (je-err e))
                  ((res/Ok ac1) (res/Ok (make-huffset dc0 ac0 dc1 ac1))))))))))))
 
-  ;; Builds 2-pass Annex K.2 optimized HuffSet from frequency vector hst at explicit DC/AC table offsets.
-  (def- build-opt-huff-4 ((cfg EncCfg) (hst i64-vec) (d0 i64) (a0 i64) (d1 i64) (a1 i64)) -> (res/Result HuffSet str)
-    (match (build-opt-huff hst d0 nil)
-      ((res/Err e) (je-err e))
-      ((res/Ok dc0)
-       (match (build-opt-huff hst a0 t)
-         ((res/Err e) (je-err e))
-         ((res/Ok ac0)
-          (if (fx= (enccfg-ncomp cfg) 1)
-            (res/Ok (make-huffset dc0 ac0 dc0 ac0))
-            (match (build-opt-huff hst d1 nil)
-              ((res/Err e) (je-err e))
-              ((res/Ok dc1)
-               (match (build-opt-huff hst a1 t)
-                 ((res/Err e) (je-err e))
-                 ((res/Ok ac1) (res/Ok (make-huffset dc0 ac0 dc1 ac1))))))))))))
+  ;; Resolves standard Annex K Huffman tables for cfg (1-pass fast path).
+  (def- resolve-std-huff ((cfg EncCfg)) -> (res/Result HuffSet str)
+    (build-opt-huff-4 cfg (i64-vec-make 0 0) -1 -2 -3 -4))
 
   ;; Builds 2-pass Annex K.2 optimized Huffman tables from Pass 1 frequency histogram hst.
   (def- build-opt-huff-set ((cfg EncCfg) (hst i64-vec)) -> (res/Result HuffSet str)
@@ -1264,41 +1252,35 @@
     (let ((emp (u8-vec-make 0 0)))
       (freeze-u8-enc (u8-vec-png-unfilter-row 12 0 (u8-vec-make 4096 0) 0 htab 0 emp 0 1024))))
 
+  ;; Ensures bounded free room in out before a flt=14 chunk without exceeding max-off.
+  (def- ensure-emit-room! ((out !u8-vec) (rem i64) (lo i64) (hi i64)) -> !u8-vec
+    (let* ((pos (u8-vec-u32-at out 0))
+           (n0 (fxshl rem 2))
+           (need (cond ((fx< n0 lo) lo) ((fx> n0 hi) hi) (t n0)))
+           (room (fx- (u8-vec-u32-at out 8) pos))
+           (want (if (fx< need room) need room)))
+      (if (fx> want 0) (ensure-cap! out want) out)))
+
   ;; Emits token slice toks[i..end) using R5 flt=14 HW emitter when available, falling back to SWAR emit-tok-chunk!.
   (def- emit-tok-range-r5! ((toks i32-vec) (i i64) (end i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
-    (cond
-      ((or (fx>= i end) (not (fx= (u8-vec-u32-at out 24) 0))) out)
-      (t
-       (let* ((rem (fx- end i))
-              (pos (u8-vec-u32-at out 0))
-              (cap (u8-vec-u32-at out 4))
-              (need
-                (let ((n0 (fxshl rem 2)))
-                  (cond
-                    ((fx< n0 2048) 2048)
-                    ((fx> n0 65536) 65536)
-                    (t n0))))
-              ((o1 !u8-vec)
-                (cond
-                  ((fx<= (fx+ pos 2048) cap) out)
-                  ((fx<= (fx+ pos need) (u8-vec-u32-at out 8)) (ensure-cap! out need))
-                  ((fx<= (fx+ pos 2048) (u8-vec-u32-at out 8)) (ensure-cap! out 2048))
-                  (t out))))
-         (if (and (fx= (u8-vec-u32-at o1 24) 0) (fx<= (fx+ (u8-vec-u32-at o1 0) 64) (u8-vec-u32-at o1 4)))
-           (let* (((o2 !u8-vec) (u8-vec-png-unfilter-row 14 0 o1 0 toks i hu8 0 rem))
-                  (done (u8-vec-u32-at o2 56)))
-             (cond
-               ((fx> done 0)
-                (emit-tok-range-r5! toks (fx+ i done) end htab hu8 o2))
-               ((fx>= (i32-vec-ref toks i) 67108864)
-                (emit-tok-range-r5! toks (fx+ i 1) end htab hu8 (emit-tok-safe! o2 htab (i32-vec-ref toks i))))
-               ((fx<= (fx+ (u8-vec-u32-at o2 0) 2048) (u8-vec-u32-at o2 4))
-                (let ((ce (if (fx< (fx+ i 256) end) (fx+ i 256) end))
-                      (p1 (u8-vec-u32-at o2 0)) (bb1 (u8-vec-u56-at o2 12)) (bc1 (u8-vec-u32-at o2 20)))
-                  (emit-tok-range-r5! toks ce end htab hu8 (emit-tok-chunk! toks i ce htab o2 p1 bb1 bc1))))
-               (t
-                (emit-tok-range-r5! toks (fx+ i 1) end htab hu8 (emit-tok-safe! o2 htab (i32-vec-ref toks i))))))
-           (emit-tok-range-r5! toks (fx+ i 1) end htab hu8 (emit-tok-safe! o1 htab (i32-vec-ref toks i))))))))
+    (if (or (fx>= i end) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (let* ((rem (fx- end i))
+             ((o1 !u8-vec) (if (fx<= (fx+ (u8-vec-u32-at out 0) 2048) (u8-vec-u32-at out 4))
+                             out
+                             (ensure-emit-room! out rem 2048 65536))))
+        (if (and (fx= (u8-vec-u32-at o1 24) 0) (fx<= (fx+ (u8-vec-u32-at o1 0) 64) (u8-vec-u32-at o1 4)))
+          (let* (((o2 !u8-vec) (u8-vec-png-unfilter-row 14 0 o1 0 toks i hu8 0 rem))
+                 (done (u8-vec-u32-at o2 56)))
+            (cond
+              ((fx> done 0) (emit-tok-range-r5! toks (fx+ i done) end htab hu8 o2))
+              ((and (fx< (i32-vec-ref toks i) 67108864)
+                    (fx<= (fx+ (u8-vec-u32-at o2 0) 2048) (u8-vec-u32-at o2 4)))
+               (let ((ce (if (fx< (fx+ i 256) end) (fx+ i 256) end))
+                     (p1 (u8-vec-u32-at o2 0)) (bb1 (u8-vec-u56-at o2 12)) (bc1 (u8-vec-u32-at o2 20)))
+                 (emit-tok-range-r5! toks ce end htab hu8 (emit-tok-chunk! toks i ce htab o2 p1 bb1 bc1))))
+              (t (emit-tok-range-r5! toks (fx+ i 1) end htab hu8 (emit-tok-safe! o2 htab (i32-vec-ref toks i))))))
+          (emit-tok-range-r5! toks (fx+ i 1) end htab hu8 (emit-tok-safe! o1 htab (i32-vec-ref toks i)))))))
 
   ;; Builds R5 flt=15 encoder table: 18432B when hu8 is 4096B (1-pass fast), or 6144B when hu8 is empty (2-pass opt).
   (def- build-r5-enc-tab ((cfg EncCfg) (hu8 u8-vec)) -> u8-vec
@@ -1329,30 +1311,35 @@
                      (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg) (enccfg-pad-w cfg)
                      (enccfg-dri cfg) (enccfg-max-out cfg) zz clut q0 q1 qp0 qp1))))
 
-  ;; Fallback encoder for partial edge or headroom-stopped MCU rows starting at start-mx, preserving DC predictors in out.
-  (def- encode-row-fallback! ((cfg EncCfg) (strip &u8-vec) (my i64) (start-mx i64) (htab i32-vec) (hu8 u8-vec)
-                              (out !u8-vec)) -> !u8-vec
-    (let* ((cfg1 (ensure-cat-lut cfg))
-           (mc (enccfg-mcu-cols cfg1))
+  ;; Tokenizes one fallback MCU row from start-mx using DC predictors stored in state[28..36].
+  (def- tok-row-fallback-ft ((cfg1 EncCfg) (strip &u8-vec) (my i64) (start-mx i64) (state &u8-vec)) -> i32-vec
+    (let* ((mc (enccfg-mcu-cols cfg1))
            (rem-mc (fx- mc start-mx))
            (est (if (fx> rem-mc 0) (fx* rem-mc 64) 64))
            (gidx (fx+ (fx* my mc) start-mx))
            (max-toks (fx+ 16 (fxshl (enccfg-max-out cfg1) 3)))
-           ((tb0 !i32-vec) (make-tok-buf est 0 (fx* mc (enccfg-mcu-rows cfg1)) max-toks))
-           ((tb1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tb0 3 (fx- (u8-vec-u32-at out 28) 2048))
-                                                     4 (fx- (u8-vec-u32-at out 32) 2048))
-                                        5 (fx- (u8-vec-u32-at out 36) 2048)))
-           ((tb2 !i32-vec) (if (eq (enccfg-sub cfg1) 'y420)
-                             (tok-row-y420! cfg1 strip my start-mx gidx (i64-vec-make 128 0) tb1)
-                             (tok-row-1x1! cfg1 strip start-mx gidx (i64-vec-make 128 0) tb1)))
-           (ft (freeze-i32-enc tb2))
+           ((b0 !i32-vec) (make-tok-buf est 0 (fx* mc (enccfg-mcu-rows cfg1)) max-toks))
+           ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set b0 3 (fx- (u8-vec-u32-at state 28) 2048))
+                                                    4 (fx- (u8-vec-u32-at state 32) 2048))
+                                       5 (fx- (u8-vec-u32-at state 36) 2048))))
+      (freeze-i32-enc (if (eq (enccfg-sub cfg1) 'y420)
+                        (tok-row-y420! cfg1 strip my start-mx gidx (i64-vec-make 128 0) b1)
+                        (tok-row-1x1! cfg1 strip start-mx gidx (i64-vec-make 128 0) b1)))))
+
+  ;; Writes updated DC predictors from frozen token buffer ft[3..5] back into state[28..36].
+  (def- sync-dc-from-ft! ((state !u8-vec) (ft i32-vec)) -> !u8-vec
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 state 28 (fx+ (i32-vec-ref ft 3) 2048))
+                                    32 (fx+ (i32-vec-ref ft 4) 2048))
+                    36 (fx+ (i32-vec-ref ft 5) 2048)))
+
+  ;; Fallback encoder for partial edge or headroom-stopped MCU rows starting at start-mx, preserving DC predictors in out.
+  (def- encode-row-fallback! ((cfg EncCfg) (strip &u8-vec) (my i64) (start-mx i64) (htab i32-vec) (hu8 u8-vec)
+                              (out !u8-vec)) -> !u8-vec
+    (let* ((ft (tok-row-fallback-ft (ensure-cat-lut cfg) strip my start-mx out))
            (err (i32-vec-ref ft 2)))
       (if (not (fx= err 0))
         (u8-vec-set-u32 out 24 err)
-        (let* (((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 out 28 (fx+ (i32-vec-ref ft 3) 2048))
-                                                             32 (fx+ (i32-vec-ref ft 4) 2048))
-                                             36 (fx+ (i32-vec-ref ft 5) 2048))))
-          (emit-tok-range-r5! ft 16 (i32-vec-ref ft 0) htab hu8 o1)))))
+        (emit-tok-range-r5! ft 16 (i32-vec-ref ft 0) htab hu8 (sync-dc-from-ft! out ft)))))
 
   ;; Borrow-safe wrapper around R5 flt=15 supporting whole-image multi-row batching (u8-vec source).
   (def- call-r5-enc-rows ((mode i64) (out !u8-vec) (pw i64) (s1 &u8-vec) (roff i64) (etab u8-vec) (nrows i64) (mc i64)) -> !u8-vec
@@ -1419,20 +1406,18 @@
                      (encode-fast-rows-r5! cfg1 (fx+ my1 1) mrows mode etab htab hu8 s1 o3)))))
               (let* (((sb0 !u8-vec) (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))
                      ((s1 !u8-vec) (prep-strip-any! cfg mode y0 sb0))
-                     (half-y420 (and (fx= mode 1) (fx>= (fx+ y0 8) (enccfg-h cfg)))))
-                (if has-rsv
-                  (let* (((o2 !u8-vec) (call-r5-enc-rows (if half-y420 14 mode) o1 pw s1 0 etab 0 mc))
-                         (done (u8-vec-u32-at o2 56)) (e2 (u8-vec-u32-at o2 24)))
-                    (cond
-                      ((not (fx= e2 0)) o2)
-                      ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o2))
-                      (t
-                       (let* ((cfg1 (ensure-cat-lut cfg))
-                              ((o3 !u8-vec) (encode-row-fallback! cfg1 s1 my done htab hu8 o2)))
-                         (encode-fast-rows-r5! cfg1 (fx+ my 1) mrows mode etab htab hu8 s1 o3)))))
-                  (let* ((cfg1 (ensure-cat-lut cfg))
-                         ((o3 !u8-vec) (encode-row-fallback! cfg1 s1 my 0 htab hu8 o1)))
-                    (encode-fast-rows-r5! cfg1 (fx+ my 1) mrows mode etab htab hu8 s1 o3))))))))))
+                     (half-y420 (and (fx= mode 1) (fx>= (fx+ y0 8) (enccfg-h cfg))))
+                     ((o2 !u8-vec) (if has-rsv
+                                     (call-r5-enc-rows (if half-y420 14 mode) o1 pw s1 0 etab 0 mc)
+                                     (u8-vec-set-u32 o1 56 0)))
+                     (done (u8-vec-u32-at o2 56)) (e2 (u8-vec-u32-at o2 24)))
+                (cond
+                  ((not (fx= e2 0)) o2)
+                  ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 s1 o2))
+                  (t
+                   (let* ((cfg1 (ensure-cat-lut cfg))
+                          ((o3 !u8-vec) (encode-row-fallback! cfg1 s1 my done htab hu8 o2)))
+                     (encode-fast-rows-r5! cfg1 (fx+ my 1) mrows mode etab htab hu8 s1 o3)))))))))))
 
   ;; Fast 1-pass R5 flt=15 encoder for standard Huffman (opt=nil, dri=0, Gray8, Y420, or Y444).
   (def- encode-fast-direct ((cfg EncCfg)) -> (res/Result str str)
@@ -1483,15 +1468,7 @@
 
   ;; Fallback Pass-1 tokenizer for bottom partial Y420 row (y0+8 >= h, matching libjpeg-turbo tok-dummy! byte-for-byte).
   (def- encode-opt-row-fallback! ((cfg EncCfg) (strip &u8-vec) (my i64) (cap-lim i64) (tb !u8-vec)) -> !u8-vec
-    (let* ((cfg1 (ensure-cat-lut cfg))
-           (mc (enccfg-mcu-cols cfg1))
-           (gidx (fx* my mc))
-           (max-toks (fx+ 16 (fxshl (enccfg-max-out cfg1) 3)))
-           ((b0 !i32-vec) (make-tok-buf (fx* mc 64) 0 (fx* mc (enccfg-mcu-rows cfg1)) max-toks))
-           ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set b0 3 (fx- (u8-vec-u32-at tb 28) 2048))
-                                                    4 (fx- (u8-vec-u32-at tb 32) 2048))
-                                       5 (fx- (u8-vec-u32-at tb 36) 2048)))
-           (ft (freeze-i32-enc (tok-row-y420! cfg1 strip my 0 gidx (i64-vec-make 128 0) b1)))
+    (let* ((ft (tok-row-fallback-ft (ensure-cat-lut cfg) strip my 0 tb))
            (err (i32-vec-ref ft 2)))
       (if (not (fx= err 0))
         (u8-vec-set-u32 tb 24 err)
@@ -1499,9 +1476,7 @@
                ((tb1 !u8-vec) (grow-tok-u8! tb (fxshl (fx- ntoks 16) 2) cap-lim)))
           (if (not (fx= (u8-vec-u32-at tb1 24) 0))
             tb1
-            (let (((tb2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tb1 28 (fx+ (i32-vec-ref ft 3) 2048))
-                                                                 32 (fx+ (i32-vec-ref ft 4) 2048))
-                                                 36 (fx+ (i32-vec-ref ft 5) 2048))))
+            (let (((tb2 !u8-vec) (sync-dc-from-ft! tb1 ft)))
               (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))))
 
   ;; Rejects guaranteed max-output-bytes overflow (every token emits >=1 bit -> pos-4160 > 32*max-out proves overflow),
@@ -1536,50 +1511,38 @@
              (need (fx+ 1600 (fx* mc (if (fx= mode 5) 1600 280))))
              (cl0 (fx+ tok-lim need))
              (cap-lim (if (fx> cl0 67108864) 67108864 cl0)))
-        (if zc
-          (let (((tb1 !u8-vec) (grow-tok-u8! tb need cap-lim)))
+        (if (and (not zc) (not (or (fx= mode 4) (fx< (fx+ y0 8) (enccfg-h cfg)))))
+          (let* ((cfg1 (ensure-cat-lut cfg))
+                 ((sb0 !u8-vec) (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg1) pw) strip))
+                 ((s1 !u8-vec) (prep-strip-any! cfg1 mode y0 sb0))
+                 ((tb1 !u8-vec) (encode-opt-row-fallback! cfg1 s1 my cap-lim tb)))
+            (encode-opt-rows-r5! cfg1 (fx+ my 1) mrows mode etab tok-lim s1
+                                 (opt-tb-budget! tb1 (fx+ my 1) mrows tok-lim cap-lim)))
+          (let* (((s1 !u8-vec) (if zc strip
+                                 (prep-strip-any! cfg mode y0
+                                                  (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))))
+                 ((tb1 !u8-vec) (grow-tok-u8! tb need cap-lim)))
             (if (not (fx= (u8-vec-u32-at tb1 24) 0))
               tb1
-              (let* ((r5m (if (fx= mode 4) 4 15))
-                     ((tb2 !u8-vec) (if has-rs
-                                      (call-r5-enc-rows-str r5m tb1 stride rs (fx* y0 stride) etab 0 mc)
-                                      (call-r5-enc-rows r5m tb1 stride (img/image-bytes im) (fx* y0 stride) etab 0 mc)))
+              (let* (((tb2 !u8-vec)
+                      (cond
+                        ((and zc has-rs) (call-r5-enc-rows-str (if (fx= mode 4) 4 15) tb1 stride rs (fx* y0 stride) etab 0 mc))
+                        (zc (call-r5-enc-rows (if (fx= mode 4) 4 15) tb1 stride (img/image-bytes im) (fx* y0 stride) etab 0 mc))
+                        (t (call-r5-enc-rows mode tb1 pw s1 0 etab 0 mc))))
                      (done (u8-vec-u32-at tb2 56)) (e2 (u8-vec-u32-at tb2 24)))
                 (cond
                   ((not (fx= e2 0)) tb2)
                   ((fx= done mc)
-                   (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab tok-lim strip
+                   (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab tok-lim s1
                                         (opt-tb-budget! tb2 (fx+ my 1) mrows tok-lim cap-lim)))
-                  (t (u8-vec-set-u32 tb2 24 3))))))
-          (let* ((full-row (or (fx= mode 4) (fx< (fx+ y0 8) (enccfg-h cfg))))
-                 ((sb0 !u8-vec) (if (fx= (u8-vec-len strip) 0) (fdct/make-strip-buf (enccfg-sub cfg) pw) strip))
-                 ((s1 !u8-vec) (prep-strip-any! cfg mode y0 sb0)))
-            (if (not full-row)
-              (let* ((cfg1 (ensure-cat-lut cfg))
-                     ((tb1 !u8-vec) (encode-opt-row-fallback! cfg1 s1 my cap-lim tb)))
-                (encode-opt-rows-r5! cfg1 (fx+ my 1) mrows mode etab tok-lim s1
-                                     (opt-tb-budget! tb1 (fx+ my 1) mrows tok-lim cap-lim)))
-              (let (((tb1 !u8-vec) (grow-tok-u8! tb need cap-lim)))
-                (if (not (fx= (u8-vec-u32-at tb1 24) 0))
-                  tb1
-                  (let* (((tb2 !u8-vec) (call-r5-enc-rows mode tb1 pw s1 0 etab 0 mc))
-                         (done (u8-vec-u32-at tb2 56)) (e2 (u8-vec-u32-at tb2 24)))
-                    (cond
-                      ((not (fx= e2 0)) tb2)
-                      ((fx= done mc)
-                       (encode-opt-rows-r5! cfg (fx+ my 1) mrows mode etab tok-lim s1
-                                            (opt-tb-budget! tb2 (fx+ my 1) mrows tok-lim cap-lim)))
-                      (t (u8-vec-set-u32 tb2 24 3))))))))))))
+                  (t (u8-vec-set-u32 tb2 24 3))))))))))
 
   ;; Emits ntok u32 tokens from u8-vec tb[4160..] directly via R5 flt=14 SWAR emitter in bounded chunks.
   (def- emit-tok-u8-r5! ((tb u8-vec) (tidx i64) (tend i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
     (if (or (fx>= tidx tend) (not (fx= (u8-vec-u32-at out 24) 0)))
       out
       (let* ((rem (fx- tend tidx))
-             (need (fx+ 64 (fxshl (if (fx< rem 4096) rem 4096) 2)))
-             (max-off (u8-vec-u32-at out 8)) (pos0 (u8-vec-u32-at out 0))
-             (want (let ((r (fx- max-off pos0))) (if (fx< need r) need r)))
-             ((o1 !u8-vec) (if (fx> want 0) (ensure-cap! out want) out)))
+             ((o1 !u8-vec) (ensure-emit-room! out rem 64 16448)))
         (if (not (fx= (u8-vec-u32-at o1 24) 0))
           o1
           (let* ((room (fx- (u8-vec-u32-at o1 4) (u8-vec-u32-at o1 0)))
