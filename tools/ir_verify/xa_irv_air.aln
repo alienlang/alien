@@ -940,7 +940,7 @@
     ("h.struct.get" 2 3 nil) ("h.vec.new" 0 -1 nil) ("h.vec.ref" 2 2 nil) ("h.vec.len" 1 1 nil) ("h.vec.set" 3 3 nil)
     ("h.vec.set.reuse" 3 3 nil) ("l.add" 2 2 nil) ("l.add.ovf" 2 2 nil) ("l.add.c" 2 2 nil) ("l.and" 2 2 nil)
     ("l.alloc" 2 2 nil) ("l.alloc.fill" 3 3 nil) ("l.addr" 1 1 nil) ("l.alloca" 1 1 t) ("l.bitcast" 1 2 nil)
-    ("l.bswap" 1 1 nil) ("l.cas" 5 5 nil) ("l.clz" 1 1 nil) ("l.ctz" 1 1 nil) ("l.cycles" 0 0 nil)
+    ("l.bswap" 1 1 nil) ("l.cas" 5 5 nil) ("l.clz" 1 1 nil) ("l.crc32c" 3 3 nil) ("l.ctz" 1 1 nil) ("l.cycles" 0 0 nil)
     ("l.clo.self" 0 0 nil) ("l.cpu.has" 1 1 nil) ("l.cvt.i64.f64" 1 1 nil) ("l.cvt.f64.i64" 1 1 nil) ("l.cvt.f32.f64" 1 1 nil)
     ("l.cvt.f64.f32" 1 1 nil) ("l.eq" 2 2 nil) ("l.fadd" 2 2 nil) ("l.fsub" 2 2 nil) ("l.fmul" 2 2 nil)
     ("l.fdiv" 2 2 nil) ("l.fsqrt" 1 1 nil) ("l.ffloor" 1 1 nil) ("l.fceil" 1 1 nil) ("l.ftrunc" 1 1 nil) ("l.fma" 3 3 nil) ("l.fmsub" 3 3 nil) ("l.fmin" 2 2 nil) ("l.fmax" 2 2 nil)
@@ -1032,7 +1032,7 @@
     "ffi-span-eq" "ffi-state-get" "ffi-state-set" "ffi-write-i32" "ffi-write-i64-dec" "ffi-write-leb128" "ffi-write-ptr" "ffi-write-u64" "ffi-write-zigzag" "ffi-write-zigzag-array" "ffi-write-zigzag-from"
     "ffi-null-ptr" "ffi-ptr-add" "ffi-ptr-null?" "ffi-read-bytes" "ffi-read-bytes-into!" "ffi-read-cstr" "ffi-read-f32" "ffi-read-f64" "ffi-read-f64-vec"
     "ffi-read-f64-vec-into!" "ffi-read-i32-vec" "ffi-read-i32-vec-into!" "ffi-read-i64" "ffi-read-i64-vec" "ffi-read-str" "ffi-read-u32-be" "ffi-read-u64-be" "ffi-read-u8" "ffi-write-bytes"
-    "ffi-write-f32" "ffi-write-f64" "ffi-write-f64-vec" "ffi-write-i32-vec" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-u32-be" "ffi-write-u64-be" "ffi-write-u16" "ffi-write-u8" "ffi-crc32" "ffi-crc32c" "ffi-xxh64" "ffi-find-byte" "ffi-zeroize!"
+    "ffi-write-f32" "ffi-write-f64" "ffi-write-f64-vec" "ffi-write-i32-vec" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-u32-be" "ffi-write-u64-be" "ffi-write-u16" "ffi-write-u8" "ffi-crc32" "ffi-crc32c" "ffi-crc32c-update" "ffi-xxh64" "ffi-find-byte" "ffi-zeroize!"
     "ffi-aes128-gcm-seal" "ffi-aes128-gcm-open" "ffi-aes128-gcm-open-noclobb"
     "ffi-aes256-gcm-seal" "ffi-aes256-gcm-open" "ffi-aes256-gcm-open-noclobb"
     "ffi-chacha20-poly1305-seal" "ffi-chacha20-poly1305-open" "ffi-chacha20-poly1305-open-noclobb"
@@ -1513,6 +1513,15 @@
         (a1 (xav-air-nth-opnd args 1))
         (a2 (xav-air-nth-opnd args 2)))
     (cond
+      ((equal op "l.crc32c")
+       (let ((mty (xav-air-lead-ty args)))
+         (cond
+           ((not (and (pairp dsts) (null (cdr dsts)) (equal d0 "i64"))) "l.crc32c must produce 1 i64 dst")
+           ((not (and (not (null mty)) (or (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "i64"))))
+            "l.crc32c expects (type i8|i16|i32|i64) crc val")
+           ((not (and (xav-air-raw-int-ty-p (xav-air-opnd-ty a1 val-ty)) (xav-air-raw-int-ty-p (xav-air-opnd-ty a2 val-ty))))
+            "l.crc32c crc and val operands must be raw integers")
+           (t nil))))
       ((equal op "l.select")
        (cond
          ((not (and (pairp dsts) (null (cdr dsts)))) "l.select requires exactly 1 destination")
@@ -2654,7 +2663,7 @@
 (def xav-rt-ffi-fx-ret-p ((tgt str)) -> bool
   (and (fx>= (len tgt) 12) (string-eq-at tgt 0 "rt_ffi_")
        (case (at tgt 7)
-         (99 (or (equal tgt "rt_ffi_copy_at") (equal tgt "rt_ffi_crc32") (equal tgt "rt_ffi_crc32c")))
+         (99 (or (equal tgt "rt_ffi_copy_at") (equal tgt "rt_ffi_crc32") (equal tgt "rt_ffi_crc32c") (equal tgt "rt_ffi_crc32c_update")))
          (102 (or (equal tgt "rt_ffi_find_byte") (equal tgt "rt_ffi_find_json_special")))
          (109 (or (equal tgt "rt_ffi_memcpy") (equal tgt "rt_ffi_memset")))
          (112 (or (equal tgt "rt_ffi_parse_f64_to") (equal tgt "rt_ffi_parse_i64_to")))

@@ -456,6 +456,7 @@
        (xa-be-x64-emit (list 34 2 32))
        (xa-be-x64-emit (list 25 0 2))
        (xa-be-x64-store-gpr d0-xloc 0)))
+    ((equal opstr "l.crc32c") (xa-be-x64-emit-crc32c d0-xloc args loc-map vmap fr data-map st))
     ((equal opstr "l.cpu.has")
      (let* ((a0 (if (pairp args) (car args) nil))
             (raw (if (and (not (null a0)) (stringp (xa-air-v-op-arg1 a0))) (string-downcase (xa-air-v-op-arg1 a0)) "")))

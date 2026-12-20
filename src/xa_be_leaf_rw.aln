@@ -49,11 +49,13 @@
          (br3 (if brp (cdr (cdr (cdr bigs0))) nil))
          (crc-ok (if (pairp br3) (car br3) nil))
          (f64s0 (if (and (pairp br3) (pairp (cdr br3))) (car (cdr br3)) nil))
-         (has-u64-big-p (and (pairp br3) (pairp (cdr br3)) (pairp (cdr (cdr br3)))))
+         (br5 (if (and (pairp br3) (pairp (cdr br3))) (cdr (cdr br3)) nil))
+         (has-u64-big-p (pairp br5))
+         (crc-hw (if (and has-u64-big-p (pairp (cdr br5))) (car (cdr br5)) nil))
          (bigs1 (if (mapp bigs) bigs (map)))
          (has-u64-big
            (cond
-             (has-u64-big-p (car (cdr (cdr br3))))
+             (has-u64-big-p (car br5))
              ((fx= (map-len bigs1) 0) nil)
              (t
               (map-fold (lambda (acc _k bv)
@@ -69,7 +71,7 @@
                (list "name" (xa-air-fn-name fn) "params" (xa-air-fn-params fn) "rets" (xa-air-fn-rets fn)
                  "eff" (xa-air-fn-effects fn) "caps" (xa-air-fn-caps fn) "attrs" (xa-air-fn-attrs fn)
                  "order" (car ob) "blk" (cdr ob) "tags" (xa-be-leaf-rw-init-tags (xa-air-fn-params fn) cps (map))
-                 "rp" (map) "nz" (map) "bigs" bigs1 "has-u64-big" has-u64-big "ro" ro1 "f64s" f64s1 "crc-ok" crc-ok
+                 "rp" (map) "nz" (map) "bigs" bigs1 "has-u64-big" has-u64-big "ro" ro1 "f64s" f64s1 "crc-ok" crc-ok "crc-hw" crc-hw
                  "has-alloca" nil "ro-err-blks" (map) "defm" (map) "pty" (map) "uc" (map) "useb" (map) "pc" (map) "preds" (map)
                  "cycm" nil "usm" nil "zseq" nil "znxt" 1 "shl-bad" nil
                  "tch" nil "wr-tch" nil "tch-stale" nil "r8e-ret-cnt" nil "r8e-sole" nil "dom-cache" nil "excl-cache" nil "forb-cache" nil
@@ -1849,7 +1851,7 @@
        (<= (+ (+ (xa-be-leaf-iv-hi ap) (xa-be-leaf-iv-hi ao)) (xa-be-leaf-iv-hi anv)) (- (xa-be-leaf-iv-smax) 8))))
 ;; Compact R17 template interpreter: `(d op . args)` defaults dst type to `"i64"` (use `b1`/`val`/`ptr`/`i8`/`i32`
 ;; shorthand opcodes `vb`/`fw`/`i2p`/`ld8`/`ld32`/`ld64`/`st8`/`st64`/`st64m`/`z64`/`t8`/`hc`/`crt`/`+`/`-`/`*`/`&`/`|`/`^`/`~`/`<<`/`>>`/`>>s`/`==`/`!=`/`<`/`<=`/`>`/`>=`/`u<`/`u<=`/`u>`/`u>=`/`ctz`/`neg`)
-;; so all 14 R17 templates fit in ~3.5 KiB total in `.data` with 0 B static cons `.bss`.
+;; so all 15 R17 templates fit in ~3.5 KiB total in `.data` with 0 B static cons `.bss`.
 (def- xa-be-leaf-rw-r17-eas (p env as acc)
   (if (null as) (reverse acc) (let ((a (car as))) (xa-be-leaf-rw-r17-eas p env (cdr as)
         (cons (cond ((numberp a) (xa-air-iop a)) ((stringp a) (xa-air-vop (cat p a)))
@@ -1868,7 +1870,8 @@
     ((neg) "l.neg") ((<<) "l.shl") ((>>) "l.shr") ((>>s) "l.sar") ((ctz) "l.ctz") ((z64) "l.zext") ((t8) "l.trunc")
     ((==) "l.eq") ((!=) "l.ne") ((<) "l.lt") ((<=) "l.le") ((>) "l.gt") ((>=) "l.ge")
     ((u<) "l.ult") ((u<=) "l.ule") ((u>) "l.ugt") ((u>=) "l.uge")
-    ((ld8 ld32 ld64) "l.loadx") ((st8 st64) "l.storex") ((st64m) "l.store") (else nil)))
+    ((ld8 ld16 ld32 ld64) "l.loadx") ((st8 st64) "l.storex") ((st64m) "l.store")
+    ((ch) "l.cpu.has") ((c8 c16 c32 c64) "l.crc32c") (else nil)))
 (def- xa-be-leaf-rw-r17-eis (p env ss acc)
   (if (null ss) (reverse acc) (let* ((s (car ss)) (d (nth 0 s)) (so (nth 1 s))) (if (eq so 'rol)
         (let* ((dn (cat p (str d))) (xv (car (xa-be-leaf-rw-r17-eas p env (list (nth 2 s)) nil))) (k (nth 3 s))
@@ -1877,15 +1880,15 @@
                (i2 (xa-be-leaf-rw-mk dn "i64" "l.or" (list (xa-air-vop (cat dn "a")) (xa-air-vop (cat dn "b"))))))
           (xa-be-leaf-rw-r17-eis p env (cdr ss) (cons i2 (cons i1 (cons i0 acc)))))
         (let* ((mop (xa-be-leaf-rw-r17-op so)) (op (if mop mop (str (nth 2 s)))) (ty (if (null mop) (str so)
-                     (case so ((fw hc crt) "val") ((i2p) "ptr") ((t8 ld8) "i8") ((ld32) "i32")
-                       ((== != < <= > >= u< u<= u> u>=) "b1") (else "i64"))))
+                     (case so ((fw hc crt) "val") ((i2p) "ptr") ((t8 ld8) "i8") ((ld16) "i16") ((ld32) "i32")
+                       ((ch == != < <= > >= u< u<= u> u>=) "b1") (else "i64"))))
                (eas0 (xa-be-leaf-rw-r17-eas p env (if mop (cdr (cdr s)) (cdr (cdr (cdr s)))) nil)) (eas (cond
-                   ((and (case so ((ld8 ld32 ld64) t) (else nil)) (fx= (xa-list-len eas0) 2))
+                   ((and (case so ((ld8 ld16 ld32 ld64) t) (else nil)) (fx= (xa-list-len eas0) 2))
                     (xa-append-fast eas0 '((imm-i 1) (imm-i 0))))
                    ((and (case so ((st8 st64) t) (else nil)) (fx= (xa-list-len eas0) 3))
                     (list (nth 0 eas0) (nth 1 eas0) '(imm-i 1) '(imm-i 0) (nth 2 eas0))) (t eas0)))
-               (as (case so ((z64 ld64 st64 st64m) (cons '(imm-type "i64") eas)) ((ld32) (cons '(imm-type "i32") eas))
-                     ((t8 ld8 st8) (cons '(imm-type "i8") eas)) (else eas)))) (xa-be-leaf-rw-r17-eis p env (cdr ss)
+               (as (case so ((z64 ld64 st64 st64m c64) (cons '(imm-type "i64") eas)) ((ld32 c32) (cons '(imm-type "i32") eas))
+                     ((ld16 c16) (cons '(imm-type "i16") eas)) ((t8 ld8 st8 c8) (cons '(imm-type "i8") eas)) (else eas)))) (xa-be-leaf-rw-r17-eis p env (cdr ss)
             (cons (cond ((null d) (xa-air-mk-i0 op as))
                         ((equal op "l.i64.to.ptr") (xa-air-mk-inst (list (list (cat p (str d)) "ptr")) op as nil nil '(("cap" "ffi"))))
                         (t (xa-be-leaf-rw-mk (cat p (str d)) ty op as))) acc)))))))
@@ -1917,18 +1920,48 @@
 ;; Parse a flat-string R17 template `(pre-tpl tm-tpl blks-tpl)` on demand (zero static cons/GC-root bloat in `.data`/`.bss`).
 (def- xa-be-leaf-rw-r17-p (s bp) (let ((xs (xa-std-parse-lisp s))) (list (nth 0 xs) (nth 1 xs) (nth 2 xs) bp)))
 
+;; Build R17 inline HW-first (`crc32q/l/w/b` on x86-64, `crc32cx/w/h/b` on AArch64, gated on `(l.cpu.has (sym crc32c))`
+;; with `.rodata` Castagnoli LUT fallback, or hardware-only with zero feature branch/fallback on statically CRC-enabled
+;; non-JIT Apple AArch64 targets) template for span-checked `rt_ffi_crc32c` (`upd-p = nil`) and `rt_ffi_crc32c_update` (`upd-p = t`).
+(def- xa-be-leaf-rw-r17-crc32c (ref an bn upd-p args avs pre)
+  (let* ((z0 (xa-be-leaf-iv-const 0)) (av-s (if upd-p (nth 0 avs) nil))
+         (av-p (nth (if upd-p 1 0) avs)) (av-n (nth (if upd-p 2 1) avs))
+         (sn (if upd-p (xa-be-leaf-rw-vname (nth 1 args)) nil))
+         (s-raw (and upd-p sn (equal (xa-be-leaf-rw-ty ref sn) "i64")
+                     (equal (get (get ref "tags") sn) "raw-u64-mod")))
+         (s-ok (or (not upd-p) s-raw (and (vecp av-s) (xa-be-leaf-iv-z av-s))))
+         (span-ok (xa-be-leaf-rw-r17-span-ok-p av-p z0 av-n))
+         (hi-ok (and span-ok s-ok (> (xa-be-leaf-iv-hi av-n) 2048)))
+         (tr (if hi-ok (xa-be-leaf-rw-touched-res ref) nil))
+         (r-pre (if (and hi-ok (not (has (cdr tr) bn))) (car (xa-be-leaf-rw-w2m (car tr))) nil))
+         (bp (and r-pre (xa-be-leaf-rw-r9g-pre-ok-p r-pre an bn pre))))
+    (if (not (and span-ok s-ok)) nil
+      (let* ((pa (if upd-p "a2" "a1")) (na-s (if upd-p "a3" "a2"))
+             (crc-hw (not (null (get ref "crc-hw"))))
+             (p-pre (cat "(pw vb " pa ")(pb >> pw 3)(pp i2p pb)"))
+             (n-pre (cat "(nw vb " na-s ")(nv >>s nw 3)"))
+             (s-pre (cond ((not upd-p) "(c0 + 4294967295 0)")
+                          (s-raw "(sm & a1 4294967295)(c0 ^ sm 4294967295)")
+                          (t "(sw vb a1)(sv >>s sw 3)(sm & sv 4294967295)(c0 ^ sm 4294967295)")))
+             (g-pre (cond
+                      ((and crc-hw bp) "(g u<= nv 64))(b g h8 (0 c0) _bl nil)(")
+                      (crc-hw ")(j h8 (0 c0))(")
+                      (bp "(g u<= nv 64))(b g ck nil _bl nil)(")
+                      (t ")(j ck nil)(")))
+             (hw-loop "(h8 (i c)((r - nv i)(g8 >= r 8))(b g8 b8 nil td (i c)))(b8 nil((w8 ld64 pp i)(c8v c64 c w8)(i8 + i 8))(j h8 (i8 c8v)))(td (it ct)((ez == it nv))(b ez d (ct) t4 (it ct)))(t4 (i4 c4)((rm - nv i4)(m4 & rm 4)(g4 != m4 0))(b g4 b4 nil t2 (i4 c4 rm)))(b4 nil((w4 ld32 pp i4)(c4v c32 c4 w4)(i4n + i4 4))(j t2 (i4n c4v rm)))(t2 (i2 c2 rm2)((m2 & rm2 2)(g2 != m2 0))(b g2 b2 nil t1 (i2 c2 rm2)))(b2 nil((w2 ld16 pp i2)(c2v c16 c2 w2)(i2n + i2 2))(j t1 (i2n c2v rm2)))(t1 (i1 c1 rm1)((m1 & rm1 1)(g1 != m1 0))(b g1 b1 nil d (c1)))(b1 nil((w1 ld8 pp i1)(c1v c8 c1 w1))(j d (c1v)))")
+             (hw-body (if crc-hw hw-loop (cat "(ck nil((hw ch (sym crc32c)))(b hw h8 (0 c0) sw0 nil))" hw-loop)))
+             (sw-body (if crc-hw ""
+                        "(sw0 nil((tb hc (dt __leaf_crc32c_t0)))(j sh (0 c0)))(sh (si sc)((lc < si nv))(b lc sb nil d (sc)))(sb nil((b8s ld8 pp si)(bz z64 b8s)(xr ^ sc bz)(ix & xr 255)(t3 ld32 tb ix 4 11)(tz z64 t3)(cs >> sc 8)(sc1 ^ cs tz)(si1 + si 1))(j sh (si1 sc1)))"))
+             (fin "(d (cf)((fx ^ cf 4294967295)(fa & fx 4294967295)(fs << fa 3)(f fw fs))(j _j (f))))"))
+        (xa-be-leaf-rw-r17-p (cat "(" p-pre n-pre s-pre g-pre hw-body sw-body fin) bp)))))
+
 ;; Single-engine R17 template expansion: `(pre-tpl tm-tpl blks-tpl bail-p)` -> 1 shared `fresh`/`eis`/`ebs`/`commit`.
 (def- xa-be-leaf-rw-r17-spec (ref an bn rs args avs pre)
   (let ((z0 (xa-be-leaf-iv-const 0)) (na (xa-list-len args))
         (pse "((pw vb a1)(pb >> pw 3)(pp i2p pb)(sw vb a2)(sv >>s sw 3)(ew vb a3)(ev >>s ew 3)")) (cond
-      ((and (equal rs "rt_ffi_crc32c") (fx= na 3) (xa-be-leaf-rw-r17-span-ok-p (nth 0 avs) z0 (nth 1 avs)))
-       (let* ((hi-ok (> (xa-be-leaf-iv-hi (nth 1 avs)) 2048)) (tr (if hi-ok (xa-be-leaf-rw-touched-res ref) nil))
-              (r-pre (if (and hi-ok (not (has (cdr tr) bn))) (car (xa-be-leaf-rw-w2m (car tr))) nil))
-              (bp (and r-pre (xa-be-leaf-rw-r9g-pre-ok-p r-pre an bn pre)))) (xa-be-leaf-rw-r17-p
-           (cat "((pw vb a1)(pb >> pw 3)(pp i2p pb)(nw vb a2)(nv >>s nw 3)(tb hc (dt __leaf_crc32c_t0))"
-                (if bp "(g u<= nv 32))(b g h (0 4294967295) _bl nil)" ")(j h (0 4294967295))")
-                "((h (i c)((lc < i nv))(b lc b nil d nil))(b nil((b8 ld8 pp i)(bz z64 b8)(xr ^ c bz)(ix & xr 255)(t3 ld32 tb ix 4 11)(tz z64 t3)(cs >> c 8)(c1 ^ cs tz)(i1 + i 1))(j h (i1 c1)))(d nil((fx ^ c 4294967295)(fa & fx 4294967295)(fs << fa 3)(f fw fs))(j _j (f))))")
-           bp))) ((and (equal rs "rt_ffi_find_byte") (fx= na 5) (xa-be-leaf-rw-r17-span-ok-p (nth 0 avs) z0 (nth 2 avs))
+      ((and (equal rs "rt_ffi_crc32c") (fx= na 3)) (xa-be-leaf-rw-r17-crc32c ref an bn nil args avs pre))
+      ((and (equal rs "rt_ffi_crc32c_update") (fx= na 4)) (xa-be-leaf-rw-r17-crc32c ref an bn t args avs pre))
+      ((and (equal rs "rt_ffi_find_byte") (fx= na 5) (xa-be-leaf-rw-r17-span-ok-p (nth 0 avs) z0 (nth 2 avs))
             (xa-be-leaf-rw-r17-fix-in-p (nth 1 avs) 0 (xa-be-leaf-iv-smax)) (xa-be-leaf-rw-r17-fix-in-p (nth 3 avs) 0 2040)
             (xa-be-leaf-rw-r17-le-dom-p ref an bn (nth 2 args) (nth 3 args))) (xa-be-leaf-rw-r17-p
          (cat pse "(bw vb a4)(bv >>s bw 3)(rp * bv km01)(l8 - ev 8))(j sh (sv))((sh (i)((c1 <= i l8))(b c1 sb nil th (i)))(sb nil((w ld64 pp i)(x ^ w rp)(x1 - x km01)(nx ~ x)(m0 & x1 nx)(m & m0 km80)(cm != m 0))(b cm ht nil sn nil))(ht nil((tz ctz m)(by >> tz 3)(fi + i by)(fs << fi 3)(f fw fs))(j _j (f)))(sn nil((i8 + i 8))(j sh (i8)))(th (ti)((c2 < ti ev))(b c2 tb nil ms nil))(tb nil((b8 ld8 pp ti)(bz z64 b8)(ce == bz bv))(b ce h2 nil tn nil))(h2 nil((ts << ti 3)(tw fw ts))(j _j (tw)))(tn nil((t1 + ti 1))(j th (t1)))(ms nil((m1 hc -1))(j _j (m1))))")
@@ -2048,22 +2081,23 @@
       (if (and tbi (xa-be-leaf-rw-single-entry-p ref tn pn slot) (xa-be-leaf-iv-dom-p idom tbi bi)) t
         (xa-be-leaf-rw-r17-le-walk ref cfg idom bi sk ek (cdr ns))))))
 
-;; True when runtime symbol `rs` is one of the 14 pure borrowed-slice FFI routines expanded by R17.
+;; True when runtime symbol `rs` is one of the 15 pure borrowed-slice FFI routines expanded by R17.
 (def xa-be-leaf-rw-r17-sym-p (rs)
   (and (stringp rs) (fx>= (len rs) 12) (string-eq-at rs 0 "rt_ffi_") (xa-set-has rs
-         " rt_ffi_crc32c rt_ffi_find_byte rt_ffi_memeq rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_xxh64 rt_ffi_skip_json_ws rt_ffi_find_json_special rt_ffi_span_eq rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ")))
+         " rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_memeq rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_xxh64 rt_ffi_skip_json_ws rt_ffi_find_json_special rt_ffi_span_eq rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ")))
 
 ;; (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`.
 (def xa-be-leaf-rw-r17 (ref dn)
   (let* ((d (xa-be-leaf-rw-def ref dn)) (bn (if (and d (not (eq (cdr d) 'param))) (car d) nil))
          (ci (if bn (cdr d) nil)) (rs (if ci (xa-be-leaf-rw-rt-sym ci) "")) (args (if ci (xa-air-inst-args ci) nil))
+         (crc-p (or (equal rs "rt_ffi_crc32c") (equal rs "rt_ffi_crc32c_update")))
          (cap-ok (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (let ((c (get ref "caps"))) (if (null c) 0 c)))))
-    (if (not (and cap-ok (xa-be-leaf-rw-r17-sym-p rs) (or (not (equal rs "rt_ffi_crc32c")) (get ref "crc-ok")))) 'fail
+    (if (not (and cap-ok (xa-be-leaf-rw-r17-sym-p rs) (or (not crc-p) (get ref "crc-ok")))) 'fail
       (let* ((ra (xa-be-leaf-rw-an ref)) (ref1 (car ra)) (an (cdr ra)) (b (xa-be-leaf-rw-blk ref1 bn))
              (sp (if (and b (not (eq an 'fail))) (xa-be-leaf-rw-r9g-split (xa-be-leaf-rb-insts b) ci nil) nil))
              (spec (if sp (xa-be-leaf-rw-r17-spec ref1 an bn rs args (xa-be-leaf-rw-r17-avs ref1 an bn (cdr args) nil) (car sp)) nil)))
         (if (null spec) 'fail (let* ((fr (xa-be-leaf-rw-fresh ref1 (cat dn "_r"))) (p (car fr))
-                 (r0 (if (equal rs "rt_ffi_crc32c") (let ((ro0 (get (cdr fr) "ro")))
+                 (r0 (if (and crc-p (not (get ref1 "crc-hw"))) (let ((ro0 (get (cdr fr) "ro")))
                          (put (cdr fr) "ro" (put (if (mapp ro0) ro0 (map)) "__leaf_crc32c_t0" '(i32v 256 nil))))
                        (cdr fr))) (env (xa-be-leaf-rw-r17-env '(a1 a2 a3 a4 a5) (cdr args) (map)))
                  (pre-is (xa-be-leaf-rw-r17-eis p env (nth 0 spec) nil))

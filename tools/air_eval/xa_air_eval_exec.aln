@@ -1309,11 +1309,28 @@
                   (xaire-int-wrap (+ acc x) (xaire-type-bits ety)))))))
       (xaire-simd-reduce-loop rop ety (cdr elems) nxt))))
 
+;; Compute one Castagnoli CRC-32C (`0x82F63B78`) step over `nbits` bits (`<= 32`) of fixnum `val` into `crc`.
+(def xaire-crc32c-step ((crc i64) (val i64) (nbits i64)) -> i64
+  (if (fx<= nbits 0)
+    (fxand crc 4294967295)
+    (let* ((bit (fxand (fxxor crc val) 1))
+           (nc (fxxor (fxshr (fxand crc 4294967295) 1) (if (fx= bit 1) 2197175160 0))))
+      (xaire-crc32c-step nc (fxshr val 1) (fx- nbits 1)))))
+
+;; Evaluate Castagnoli CRC-32C over `nb` bits (`8|16|32|64`) of arbitrary `int` `iv` into `ic`, splitting 64-bit values
+;; into two 32-bit fixnum steps so BigInt inputs (`>= 2^60` or negative) never trigger fixnum overflow.
+(def xaire-crc32c-eval (ic iv (nb i64)) -> i64
+  (let ((c0 (xaire-uwrap ic 32))
+        (u (xaire-uwrap iv nb)))
+    (if (fx= nb 64)
+      (xaire-crc32c-step (xaire-crc32c-step c0 (mod u 4294967296) 32) (/ u 4294967296) 32)
+      (xaire-crc32c-step c0 u nb))))
+
 ;; Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
-;; sse41, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+;; sse41, sse4.2, crc32c, lzcnt, tzcnt, popcnt, bmi1/2).
 (def xaire-cpu-has-p ((feat str)) -> bool
   (let ((f (string-downcase feat)))
-    (or (equal f "avx2") (equal f "fma") (equal f "avx2-fma") (equal f "sse2") (equal f "sse41") (equal f "sse4.2")
+    (or (equal f "avx2") (equal f "fma") (equal f "avx2-fma") (equal f "sse2") (equal f "sse41") (equal f "sse4.2") (equal f "crc32c")
         (equal f "lzcnt") (equal f "tzcnt") (equal f "popcnt") (equal f "bmi1")
         (equal f "bmi2"))))
 

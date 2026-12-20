@@ -2766,6 +2766,66 @@
          (acc (xaire-st-check "78.i32_shl3_sar3_268m" m-i32s "xa_main" nil 1000 nil 'done "-268435456" acc)))
     acc))
 
+;; Runs self-test group 32: 64-bit `l.crc32c` BigInt / negative inputs (`-1`, `>= 2^60`) and invalid `(type f64)` rejection.
+(def xaire-tests-32-crc32c ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m79a "(air-module t79a (attrs target-independent)
+                 (func xa_main () -> (i64 i64 i64)
+                   (block e ()
+                     (= (c1 i64) (l.crc32c (type i64) (i 0) (i -1)))
+                     (= (c2 i64) (l.crc32c (type i64) (i 0) (i 4050765991979987505)))
+                     (= (c3 i64) (l.crc32c (type i64) (i 4294967295) (i 4050765991979987505)))
+                     (= (c4 i64) (l.crc32c (type i8) c3 (i 57)))
+                     (= (c5 i64) (l.xor c4 (i 4294967295)))
+                     (ret c1 c2 c5))))")
+         (m79b "(air-module t79b (attrs target-independent)
+                 (func xa_main () -> (i64)
+                   (block e ()
+                     (= (c1 i64) (l.crc32c (type f64) (i 0) (i 1)))
+                     (ret c1))))")
+         (m79c "(air-module t79c (attrs target-independent)
+                 (func xa_main () -> (i64)
+                   (block e ()
+                     (= (c1 i64) (l.crc32c (i 64) (i 0) (i 1)))
+                     (ret c1))))")
+         (m79d "(air-module t79d (attrs target-independent)
+                 (func xa_main () -> (i64)
+                   (block e ()
+                     (= (c1 i64) (l.crc32c (type i8) (i 0) (i 1) (i 123)))
+                     (ret c1))))"))
+    (->> acc
+      (xaire-st-check "79a.l_crc32c_i64_neg1_and_bigint"
+        m79a
+        "xa_main"
+        nil
+        500
+        nil
+        'done
+        "(values 3293575501 3970904592 3808858755)")
+      (xaire-st-check "79b.l_crc32c_invalid_f64_type_traps"
+        m79b
+        "xa_main"
+        nil
+        500
+        nil
+        'trap
+        "type")
+      (xaire-st-check "79c.l_crc32c_non_imm_type_traps"
+        m79c
+        "xa_main"
+        nil
+        500
+        nil
+        'trap
+        "arity")
+      (xaire-st-check "79d.l_crc32c_extra_arg_traps"
+        m79d
+        "xa_main"
+        nil
+        500
+        nil
+        'trap
+        "arity"))))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2805,6 +2865,7 @@
     (xaire-tests-29e-host-load-traps)
     (xaire-tests-30-f32-snan)
     (xaire-tests-31-vselect)
+    (xaire-tests-32-crc32c)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
