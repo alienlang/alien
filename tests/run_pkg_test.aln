@@ -2792,13 +2792,18 @@
       (t (progn (print "[FAIL] unicode Python unicodedata cross-check -O2") (print (s/rstrip-nl out))
                 (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Section unicode: strict zero-capability compile, UCD 16.0.0 conformance on both targets, the Python cross-check
-;; and the native throughput and hostile-input gates.
-(def run-unicode ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section unicode: strict zero-capability compile, UCD 16.0.0 conformance on both targets, pure Wasm32
+;; --wasm-no-tail-call / --wasm-embedded UTF-8 stack-safety checks, the Python cross-check, and native scale gates.
+(def run-unicode ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "unicode compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/unicode.aln"
         "--bin" (sh/path-join tmp-dir "unicode_core")) nil nil)
+    (run-modes repo-dir alien "unicode_utf8 --strict-types --caps none" "tests/unicode_utf8_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "unicode_utf8" "tests/unicode_utf8_test.aln")
+    (run-pure-wasm32-opts repo-dir alien tmp-dir "unicode_utf8" "tests/unicode_utf8_test.aln"
+      (list "--wasm-embedded") " embedded" "_emb")
     (run-modes repo-dir alien "unicode --strict-types (UCD conformance and units)" "tests/unicode_test.aln"
       (list "--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (all-modes))
     (run-unicode-a64 repo-dir alien tmp-dir)

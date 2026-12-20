@@ -155,10 +155,13 @@
   ;; Fold ASCII only, for reserved PI targets and the UTF-8 encoding name.
   (def- lower ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; Compare a checked-length slice to a lowercase ASCII literal with hoisted length.
+  (def- ci-at-loop ((s str) (i i64) (word str) (k i64) (wn i64)) -> bool
+    (or (fx= k wn)
+      (and (fx= (lower (byte s (fx+ i k))) (byte word k)) (ci-at-loop s i word (fx+ k 1) wn))))
   ;; Compare a checked-length slice to a lowercase ASCII literal.
   (def- ci-at? ((s str) (i i64) (word str) (k i64)) -> bool
-    (or (fx= k (len word))
-      (and (fx= (lower (byte s (fx+ i k))) (byte word k)) (ci-at? s i word (fx+ k 1)))))
+    (ci-at-loop s i word k (len word)))
   ;; Read ASCII digits without letting arbitrary reference lengths grow an integer.
   (def- digit ((b i64) (radix i64)) -> i64
     (cond
@@ -229,26 +232,53 @@
   (defmacro swar8-u64 (c)
     `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to exact first byte offset 0..7 with zero BigInt boxing.
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) directly to exact first byte offset 0..7 via unboxed l.ctz.
   (defmacro swar8-hit (m)
-    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
-       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+    `(fxshr (i64-ctz ,m) 3))
 
-  ;; 8-byte untagged u64 SWAR + i64-ctz scanner for raw sections (comments/CDATA/PIs): power-of-2 stride 8, zero div-by-7!
+  ;; 8-byte u64 SWAR raw-section detector (< 32 or >= 128): zero iff all 8 bytes are clean; cross-lane borrows can
+  ;; flag higher lanes after an earlier match, so only the lowest flagged bit (via i64-ctz) is guaranteed exact.
+  (defmacro raw-bad-u64 (w)
+    `(let ((rb--w ,w)) (u64-and (u64-or rb--w (u64- rb--w (swar8-u64 32))) (swar8-u64 128))))
+
+  ;; 8-byte u64 SWAR XML text detector (< 32, >= 128, '<', '&', ']'): zero iff all 8 bytes are clean; cross-lane
+  ;; borrows can flag higher lanes after an earlier match, so only the lowest flagged bit (via i64-ctz) is exact.
+  (defmacro text-bad-u64 (w)
+    `(let* ((tb--w ,w)
+            (tb--a (u64-or tb--w (u64- tb--w (swar8-u64 32))))
+            (tb--b (u64-or tb--a (u64- (u64-xor tb--w (swar8-u64 60)) (swar8-u64 1))))
+            (tb--c (u64-or tb--b (u64- (u64-xor tb--w (swar8-u64 38)) (swar8-u64 1)))))
+       (u64-and (u64-or tb--c (u64- (u64-xor tb--w (swar8-u64 93)) (swar8-u64 1))) (swar8-u64 128))))
+
+  ;; 8-byte u64 SWAR XML attribute detector for quote byte q (34 or 39; < 32, >= 128, q, '&', '<'): zero iff all
+  ;; 8 bytes are clean; cross-lane borrows can flag higher lanes after a match, so only the lowest bit (i64-ctz) is exact.
+  (defmacro attr-bad-u64 (w q)
+    `(let* ((ab--w ,w)
+            (ab--a (u64-or ab--w (u64- ab--w (swar8-u64 32))))
+            (ab--b (u64-or ab--a (u64- (u64-xor ab--w (swar8-u64 ,q)) (swar8-u64 1))))
+            (ab--c (u64-or ab--b (u64- (u64-xor ab--w (swar8-u64 38)) (swar8-u64 1)))))
+       (u64-and (u64-or ab--c (u64- (u64-xor ab--w (swar8-u64 60)) (swar8-u64 1))) (swar8-u64 128))))
+
+  ;; 8-byte/16-byte bounded u64 SWAR scanner for raw sections (comments/CDATA/PIs): checks 8B first, 16B on sustained runs.
   (def- plain-end-raw ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w (bytes-u64-at s i))
-             (m (u64-and (u64-or w (u64- w (swar8-u64 32))) (swar8-u64 128))))
-        (if (u64= m (u64 0))
-          (plain-end-raw s (fx+ i 8) n)
-          (let* ((hit (fx+ i (swar8-hit m)))
-                 (b (byte s hit)))
-            (cond
-              ((fx= b 13) hit)
-              ((or (fx= b 9) (fx= b 10)) (plain-end-raw s (fx+ hit 1) n))
-              ((fx< b 128) -1)
-              (t (bind (cp size) (scalar s hit n b)
-                   (if (char? cp) (plain-end-raw s (fx+ hit size) n) -1)))))))
+      (let* ((m0 (raw-bad-u64 (bytes-u64-at s i)))
+             (hit (cond
+                    ((not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)))
+                    ((fx<= (fx+ i 16) n)
+                     (let ((m1 (raw-bad-u64 (bytes-u64-at s (fx+ i 8)))))
+                       (if (u64= m1 (u64 0)) -2 (fx+ (fx+ i 8) (swar8-hit m1)))))
+                    (t -3))))
+        (cond
+          ((fx= hit -2) (plain-end-raw s (fx+ i 16) n))
+          ((fx= hit -3) (plain-end-raw-tail s (fx+ i 8) n))
+          (t (let ((b (byte s hit)))
+               (cond
+                 ((fx= b 13) hit)
+                 ((or (fx= b 9) (fx= b 10)) (plain-end-raw s (fx+ hit 1) n))
+                 ((fx< b 128) -1)
+                 (t (bind (cp size) (scalar s hit n b)
+                      (if (char? cp) (plain-end-raw s (fx+ hit size) n) -1))))))))
       (plain-end-raw-tail s i n)))
 
   ;; Scalar tail for XML element text starting at i.
@@ -284,18 +314,19 @@
       ((6) (indentpool-i6 ind))
       (else (indentpool-i8 ind))))
 
-  ;; Skip a run of ASCII spaces (byte 32) starting at i, returning first non-space offset.
+  ;; Skip a run of ASCII spaces (byte 32) via bounded 8-byte u64 XOR + i64-ctz (1 load for 0..7 spaces, zero loads >= n).
   (def- skip-spaces ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 32)) (skip-spaces s (fx+ i 1) n) i))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((x (u64-xor (bytes-u64-at s i) (swar8-u64 32))))
+         (if (u64= x (u64 0)) (skip-spaces s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz x) 3)))))
+      ((and (fx< i n) (fx= (byte s i) 32)) (skip-spaces s (fx+ i 1) n))
+      (t i)))
 
-  ;; Scans 8 text bytes per iteration via zero-spill sequential untagged u64 SWAR (power-of-2 stride 8, zero div-by-7!).
+  ;; Scans 8 text bytes per iteration via bounded untagged u64 SWAR (checks 8B first, zero wasted 2nd load on short spans).
   (def- plain-end-text-loop ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w (bytes-u64-at s i))
-             (m0 (u64-or w (u64- w (swar8-u64 32))))
-             (m1 (u64-or m0 (u64- (u64-xor w (swar8-u64 60)) (swar8-u64 1))))
-             (m2 (u64-or m1 (u64- (u64-xor w (swar8-u64 38)) (swar8-u64 1))))
-             (m (u64-and (u64-or m2 (u64- (u64-xor w (swar8-u64 93)) (swar8-u64 1))) (swar8-u64 128))))
+      (let ((m (text-bad-u64 (bytes-u64-at s i))))
         (if (u64= m (u64 0))
           (plain-end-text-loop s (fx+ i 8) n)
           (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
@@ -325,15 +356,10 @@
           (t (bind (cp size) (scalar s i n b)
                (if (char? cp) (plain-end-attr-tail s (fx+ i size) n q) -1)))))))
 
-  ;; 8-byte untagged u64 SWAR scanner for quoted attribute values (4 params, power-of-2 stride 8, zero div-by-7!).
+  ;; Unified 8B bounded u64 SWAR scanner for quoted attribute values (q is 34 '"' or 39 '\''; LICM hoists swar8-u64 q).
   (def- plain-end-attr ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx<= (fx+ i 8) n)
-      (let* ((w (bytes-u64-at s i))
-             (mq (if (fx= q 34) (swar8-u64 34) (swar8-u64 39)))
-             (m0 (u64-or w (u64- w (swar8-u64 32))))
-             (m1 (u64-or m0 (u64- (u64-xor w mq) (swar8-u64 1))))
-             (m2 (u64-or m1 (u64- (u64-xor w (swar8-u64 38)) (swar8-u64 1))))
-             (m (u64-and (u64-or m2 (u64- (u64-xor w (swar8-u64 60)) (swar8-u64 1))) (swar8-u64 128))))
+      (let ((m (attr-bad-u64 (bytes-u64-at s i) q)))
         (if (u64= m (u64 0))
           (plain-end-attr s (fx+ i 8) n q)
           (let* ((hit (fx+ i (swar8-hit m))) (b (byte s hit)))
@@ -371,11 +397,35 @@
   ;; Returns the static 256-byte XML text-span classification table.
   (def- text-lut () -> str (make-text-lut))
 
-  ;; Frameless 1-byte RO-data LUT text scanner for short entity-separated text runs (zero SWAR setup, zero stack spills).
+  ;; Frameless 1-byte RO-data LUT text scanner for final < 8B tail.
   (def- scan-text-lut ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (fx= (byte lut (byte s i)) 0)) (scan-text-lut s (fx+ i 1) n lut) i))
 
-  ;; Scans XML text starting at i using frameless text-lut before falling back to plain-end-text-tail on LF/TAB/']'/non-ASCII.
+  ;; Bounded 8B->16B u64 SWAR XML text scanner (< 32, >= 128, '<', '&', ']' stop; checks 8B first, 16B on long runs, zero loads >= n).
+  (def- scan-text-swar ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 8) n)
+      (let ((m0 (text-bad-u64 (bytes-u64-at s i))))
+        (if (not (u64= m0 (u64 0)))
+          (fx+ i (swar8-hit m0))
+          (scan-text-swar16 s (fx+ i 8) n lut)))
+      (scan-text-lut s i n lut)))
+
+  ;; Sustained 16B (2x u64) SWAR XML text loop entered only after >= 8 clean bytes (zero wasted 2nd load on short tags).
+  (def- scan-text-swar16 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (cond
+      ((fx<= (fx+ i 16) n)
+       (let ((m0 (text-bad-u64 (bytes-u64-at s i)))
+             (m1 (text-bad-u64 (bytes-u64-at s (fx+ i 8)))))
+         (cond
+           ((u64= (u64-or m0 m1) (u64 0)) (scan-text-swar16 s (fx+ i 16) n lut))
+           ((not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)))
+           (t (fx+ (fx+ i 8) (swar8-hit m1))))))
+      ((fx<= (fx+ i 8) n)
+       (let ((m0 (text-bad-u64 (bytes-u64-at s i))))
+         (if (u64= m0 (u64 0)) (scan-text-lut s (fx+ i 8) n lut) (fx+ i (swar8-hit m0)))))
+      (t (scan-text-lut s i n lut))))
+
+  ;; Scans XML text starting at i using frameless text-lut (preserves PWF proof on read-text-rewritten) with tail fallback.
   (def- plain-end-text-short ((s str) (i i64) (n i64)) -> i64
     (let ((j (scan-text-lut s i n (text-lut))))
       (if (fx>= j n) n
@@ -561,12 +611,13 @@
 
   ;; Match the known opening name without allocating a second copy, fast-pathing zero-whitespace `</name>`.
   (def- close-end ((s str) (i i64) (n i64) (name str)) -> i64
-    (if (not (string-eq-at s i name)) -1
-      (let ((k (fx+ i (len name))))
-        (if (and (fx< k n) (fx= (byte s k) 62))
-          (fx+ k 1)
-          (let ((j (skip-s s k n)))
-            (if (and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1) -1))))))
+    (let ((tlen (len name)))
+      (if (or (fx> (fx+ i tlen) n) (not (slice-eq-fast? s i name tlen))) -1
+        (let ((k (fx+ i tlen)))
+          (if (and (fx< k n) (fx= (byte s k) 62))
+            (fx+ k 1)
+            (let ((j (skip-s s k n)))
+              (if (and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1) -1)))))))
 
   ;; Merge text across discarded nodes and converted CDATA to make the DOM round-trippable.
   (def- flush-text ((pending (list str)) (children (list XmlNode))) -> (list XmlNode)
@@ -1462,9 +1513,24 @@
   (def- same-eq? ((s str) (a i64) (b i64) (m i64)) -> bool
     (or (fx<= m 0) (and (fx= (byte s a) (byte s b)) (same-eq? s (fx+ a 1) (fx+ b 1) (fx- m 1)))))
 
-  ;; Matches closing tag `</cn>` directly via builtin string-eq-at.
+  ;; Zero-call inline slice equality for s[lo..lo+slen) against cached string of equal length slen (1..16 B via u64/u32/u16).
+  (def- slice-eq-fast? ((s str) (lo i64) (cached str) (slen i64)) -> bool
+    (cond
+      ((and (fx>= slen 4) (fx< slen 8))
+       (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0))
+            (fx= (bytes-u32-at s (fx- (fx+ lo slen) 4)) (bytes-u32-at cached (fx- slen 4)))))
+      ((and (fx>= slen 8) (fx<= slen 16))
+       (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
+            (u64= (bytes-u64-at s (fx- (fx+ lo slen) 8)) (bytes-u64-at cached (fx- slen 8)))))
+      ((fx= slen 2) (fx= (bytes-u16-at s lo) (bytes-u16-at cached 0)))
+      ((fx= slen 3) (and (fx= (bytes-u16-at s lo) (bytes-u16-at cached 0)) (fx= (byte s (fx+ lo 2)) (byte cached 2))))
+      ((fx= slen 1) (fx= (byte s lo) (byte cached 0)))
+      ((fx= slen 0) t)
+      (t (string-eq-at s lo cached))))
+
+  ;; Matches closing tag `</cn>` directly via inline slice-eq-fast?.
   (def- close-end-str ((s str) (i i64) (n i64) (cn str) (tlen i64)) -> i64
-    (if (or (fx> (fx+ i tlen) n) (not (string-eq-at s i cn))) -1
+    (if (or (fx> (fx+ i tlen) n) (not (slice-eq-fast? s i cn tlen))) -1
       (let ((k (fx+ i tlen)))
         (if (and (fx< k n) (fx= (byte s k) 62)) (fx+ k 1)
           (let ((j (skip-s s k n))) (if (and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1) -1))))))
@@ -1485,10 +1551,10 @@
     (let ((ln (fx- hi lo)))
       (if (fx<= ln 0) 0 (fxand (fx+ (fxshl (byte s lo) 3) (fx+ (byte s (fx- hi 1)) (fx+ (fxshl (byte s (fx+ lo (fxshr ln 1))) 1) ln))) 63))))
 
-  ;; 6-bit QName hash + builtin string-eq-at lookup on 64-slot table qv (single lean def- keeps Wasm32 compact).
+  ;; 6-bit QName hash + inline slice-eq-fast? lookup on 64-slot table qv (zero rt_b_string_eq_at call for 1..16 B tags).
   (def- qv-hit ((qv (vec (? QNVal))) (s str) (lo i64) (hi i64) (scope NsScope)) -> (? QNVal)
-    (let ((qv0 (at qv (qn-hash s lo hi))))
-      (if (and (not (null qv0)) (eq (qnval-scope qv0) scope) (fx= (len (qnval-raw qv0)) (fx- hi lo)) (string-eq-at s lo (qnval-raw qv0))) qv0 nil)))
+    (let ((qv0 (at qv (qn-hash s lo hi))) (slen (fx- hi lo)))
+      (if (and (not (null qv0)) (eq (qnval-scope qv0) scope) (fx= (len (qnval-raw qv0)) slen) (slice-eq-fast? s lo (qnval-raw qv0) slen)) qv0 nil)))
 
   ;; Shared 2-hit promotion check in seen map: returns 1 on 2nd matching sight, -1 if already promoted, 0 on first sight.
   (def- ca-seen ((seen (map i64 i64)) (s str) (k i64) (lo i64) (ln i64)) -> i64
@@ -1671,7 +1737,7 @@
               (if (fx< cl 0) (values 0 nil nil 0 0)
                 (let ((rw (XElem cn nil (list nd)))) (values 1 rw (make-xmlnselem cxnm nil nil rw) cl rem2))))
             (values 2 nil nil 0 0)))
-        (let ((pj (scan-text-lut s nx0 n (nsenv-tlut env))))
+        (let ((pj (scan-text-swar s nx0 n (nsenv-tlut env))))
           (cond
             ((and (fx< (fx+ pj 1) n) (fx= (byte s pj) 60) (fx= (byte s (fx+ pj 1)) 47))
              (let ((cl (close-end-str s (fx+ pj 2) n cn tlen)))

@@ -1,0 +1,72 @@
+;;; Pure zero-capability UTF-8 strict-slice, SWAR boundary, and Wasm32 --wasm-no-tail-call / --wasm-embedded
+;;; stack-safety regression suite for lib/unicode_utf8.aln (no !fs-ro required).
+
+(import unicode_utf8 :as u8)
+(import result :as res)
+
+;; Repeats string s count times by doubling.
+(def- rep ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    ((fx= (fxand n 1) 0) (rep (cat s s) (fxshr n 1)))
+    (t (cat s (rep (cat s s) (fxshr n 1))))))
+
+;; Verifies zero-alloc strict-slice valid-to and count-cps across 0..35B lengths with poison bytes right at hi < len(s).
+(def- utf8-slice-boundary-ok? ((k i64)) -> bool
+  (if (fx> k 35)
+    t
+    (let* ((pad (rep "a" k))
+           (ff (bytes-byte 255))
+           (s-asc (cat ff pad ff (bytes-byte 128) (bytes-byte 192) (bytes-byte 175)))
+           (hi (fx+ 1 k))
+           (u8-ok (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (s-u8 (cat ff pad u8-ok ff))
+           (hi-u8 (fx+ hi 9))
+           (s-trunc (cat ff pad (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+           (hi-trunc (fx+ hi 2))
+           (s-ctl (cat ff pad (bytes-byte 0) (bytes-byte 31) (bytes-byte 127) ff))
+           (hi-ctl (fx+ hi 3)))
+      (and (fx= (u8/valid-to s-asc 1 hi) hi)
+           (fx= (u8/count-cps s-asc 1 hi 0) k)
+           (fx= (u8/valid-to s-u8 1 hi-u8) hi-u8)
+           (fx= (u8/count-cps s-u8 1 hi-u8 0) (fx+ k 3))
+           (fx= (u8/valid-to s-trunc 1 hi-trunc) hi)
+           (fx= (u8/valid-to s-ctl 1 hi-ctl) hi-ctl)
+           (fx= (u8/count-cps s-ctl 1 hi-ctl 0) (fx+ k 3))
+           (utf8-slice-boundary-ok? (fx+ k 1))))))
+
+;; Verifies O(1) stack on alternating ASCII + non-ASCII strict sub-slices under --wasm-no-tail-call and --wasm-embedded.
+(def- utf8-slice-stack-ok? () -> bool
+  (let* ((e2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (s1 (cat (rep (cat (rep "a" 22) e2) 32768) (bytes-byte 255)))
+         (s2 (cat (rep (cat (rep "a" 16) e2) 32768) "zz"))
+         (hi2 (fx- (len s2) 1)))
+    (and (fx= (u8/valid-to s1 0 786432) 786432)
+         (fx= (u8/valid-to s1 0 (len s1)) 786432)
+         (fx= (u8/count-cps s1 0 786432 0) 753664)
+         (fx= (u8/valid-to s2 0 hi2) hi2)
+         (fx= (u8/count-cps s2 0 hi2 0) (fx+ (fx* 17 32768) 1)))))
+
+;; Verifies UTF-8 validation edge cases (overlongs, surrogates, >U+10FFFF) and exact U+FFFD sanitize replacement output.
+(def- utf8-codec-ok? () -> bool
+  (let* ((overlong (cat (bytes-byte 192) (bytes-byte 175)))
+         (surr (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+         (too-hi (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+         (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (bad (cat "ab" (bytes-byte 255) "cd" (bytes-byte 226) (bytes-byte 130) "ef"))
+         (want (cat "ab" fffd "cd" fffd "ef")))
+    (and (fx= (u8/valid-to overlong 0 2) 0)
+         (fx= (u8/valid-to surr 0 3) 0)
+         (fx= (u8/valid-to too-hi 0 4) 0)
+         (fx= (u8/bad-len bad 5 9) 2)
+         (match (u8/sanitize bad) ((res/Ok s) (equal s want)) (_ nil)))))
+
+;; Runs all pure UTF-8 strict-slice, stack-safety, and codec checks.
+(def main () -> str
+  (cond
+    ((not (utf8-slice-boundary-ok? 0)) "FAIL: utf8 strict-slice boundaries")
+    ((not (utf8-slice-stack-ok?)) "FAIL: utf8 alternating strict-slice stack safety")
+    ((not (utf8-codec-ok?)) "FAIL: utf8 codec and sanitize checks")
+    (t "ALL_TESTS_PASSED")))
