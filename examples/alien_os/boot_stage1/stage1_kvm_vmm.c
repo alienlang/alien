@@ -187,10 +187,17 @@ static int setup_long_mode(int vcpu_fd, uint64_t entry) {
 }
 
 int s1_vm_run_and_free(void *p, int kvm_fd, uint64_t entry, uint8_t *serial_out, uint32_t serial_cap,
-                       uint32_t *out_meta, double *out_us) {
-    out_meta[0] = 0; out_meta[1] = 0; out_meta[2] = 0; *out_us = 0.0;
+                       uint8_t *crb, uint32_t *out_meta, double *out_us) {
+    out_meta[0] = 0; out_meta[1] = 0; *out_us = 0.0;
     S1VmCtx *ctx = (S1VmCtx *)p;
-    if (!ctx) return -1;
+    if (!ctx || !crb) {
+        if (ctx) {
+            munmap(ctx->ram, GUEST_RAM_SIZE);
+            close(ctx->vm_fd);
+            free(ctx);
+        }
+        return -1;
+    }
     int vm_fd = ctx->vm_fd; uint8_t *ram = ctx->ram; free(ctx);
     struct kvm_userspace_memory_region reg = {.memory_size = GUEST_RAM_SIZE, .userspace_addr = (uint64_t)(uintptr_t)ram};
     if (ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, &reg) < 0) { munmap(ram, GUEST_RAM_SIZE); close(vm_fd); return -1; }
@@ -202,7 +209,7 @@ int s1_vm_run_and_free(void *p, int kvm_fd, uint64_t entry, uint8_t *serial_out,
         if (vcpu_fd >= 0) close(vcpu_fd);
         munmap(ram, GUEST_RAM_SIZE); close(vm_fd); return -1;
     }
-    uint8_t crb[CRB_SIZE] = {0}; uint32_t ser_len = 0; uint64_t t0 = mono_ns();
+    memset(crb, 0, CRB_SIZE); uint32_t ser_len = 0; uint64_t t0 = mono_ns();
     int halted = 0; g_timed_out = 0;
     struct sigaction sa = {.sa_handler = on_sigalrm}; sigaction(SIGALRM, &sa, NULL);
     struct itimerval itv = {{0, 100000}, {10, 0}}, ztv = {{0, 0}, {0, 0}}; setitimer(ITIMER_REAL, &itv, NULL);
@@ -241,9 +248,7 @@ int s1_vm_run_and_free(void *p, int kvm_fd, uint64_t entry, uint8_t *serial_out,
     }
     setitimer(ITIMER_REAL, &ztv, NULL);
     *out_us = (double)(mono_ns() - t0) / 1000.0;
-    int crb_zero = 1;
-    for (size_t i = CRB_DATA_OFF; i < CRB_SIZE; i++) if (crb[i] != 0u) { crb_zero = 0; break; }
-    out_meta[0] = (uint32_t)(halted && !g_timed_out); out_meta[1] = (uint32_t)crb_zero; out_meta[2] = ser_len;
+    out_meta[0] = (uint32_t)(halted && !g_timed_out); out_meta[1] = ser_len;
     munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, GUEST_RAM_SIZE); close(vm_fd);
     return 0;
 }

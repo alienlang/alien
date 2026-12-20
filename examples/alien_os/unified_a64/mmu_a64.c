@@ -7,6 +7,7 @@
 extern int64_t aos_a64_mmu_va_to_l3_idx(int64_t va);
 extern int64_t aos_a64_memzero_u64(uint8_t *buf, uint64_t len);
 extern int64_t aos_a64_cut1_transition(uint8_t *dom, uint64_t dlen, int64_t expected_gen);
+extern int64_t aos_a64_alloc_dom_gen(uint8_t *gnext, uint64_t glen);
 
 a64_dom_t g_doms[ST_ND];
 a64_percpu_t g_percpu[A64_MAX_CPUS];
@@ -264,9 +265,5 @@ int cut1_end_locked(uint32_t slot, uint64_t expected_gen) {
 
 /* Monotonic boot-wide 52-bit domain generation allocator (A64-R12-01); fails closed with AOS_ENOMEM. */
 int64_t a64_alloc_dom_gen(void) {
-  uint64_t cur = __atomic_fetch_add(&g_next_dom_gen, 1ULL, __ATOMIC_SEQ_CST);
-  if (cur == 0ULL || cur >= (1ULL << 52)) {
-    return AOS_ENOMEM;
-  }
-  return (int64_t)cur;
+  return aos_a64_alloc_dom_gen((uint8_t *)&g_next_dom_gen, sizeof(g_next_dom_gen));
 }
