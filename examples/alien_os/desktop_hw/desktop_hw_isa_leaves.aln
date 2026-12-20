@@ -1,0 +1,26 @@
+;;; examples/alien_os/desktop_hw/desktop_hw_isa_leaves.aln -- Privileged x86-64 ISA HAL leaves
+;;; for the bare-metal 1280x800 KVM desktop guest (COM1 port I/O, ACPI shutdown/halt).
+;;;
+;;; Compiled strictly separately via `build/alien --target x86-64-none --allow-priv-isa` and
+;;; dual-gated in build_desktop_hw.aln: PASS under `--allow-priv-isa` and REJECT under
+;;; `--strict-unpriv` without `--allow-priv-isa`, with 0 SSE/AVX/x87 in desktop_hw_guest.elf.
+
+;; Privileged x86-64 ISA leaf module source (2 leaves: COM1 port I/O, ACPI shutdown/halt).
+(def xa-dhw-isa-leaves-src ()
+  '(;; Write up to n bytes from buf[0..n) to COM1 serial port 0x3F8 (1016).
+    (def dhw_isa_com1_write ((buf (slice u8)) (n i64)) -> i64
+      (let* ((lim i64 (len buf))
+             (cnt i64 (if (< n lim) n lim))
+             (i i64 0))
+        (if (< cnt 0) (return 0))
+        (while (< i cnt)
+          (x64-out8! 1016 (at buf i))
+          (set! i (+ i 1)))
+        (return i)))
+
+    ;; Trigger clean VMM ACPI power-off via port 0x604 (1540) = 0x2000 (8192), then halt forever.
+    (def dhw_isa_shutdown () -> i64
+      (x64-out16! 1540 8192)
+      (while (= 1 1)
+        (x64-hlt))
+      (return 0))))

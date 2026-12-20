@@ -7,7 +7,10 @@
   (import kvm_smp_net_kvm :as kvm)
 
   (extern-c c-elf-validate-loads "ksn_elf_validate_loads" ((img c-ptr) (sz u64) (entry u64)) -> c-ptr)
-  (extern-c c-init-com1 "ksn_init_com1" ((buf c-ptr) (n u64) (interactive i32) (quiet i32)) -> i32)
+  (extern-c c-init-signals "ksn_init_signals" () -> i32)
+  (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
+  (extern-c c-signal "signal" ((sig i32) (fn u64)) -> u64)
+  (extern-c c-sigmask "pthread_sigmask" ((how i32) (set c-ptr) (oldset c-ptr)) -> i32)
 
   ;; Result of scanning PT_NOTE / program headers for Xen PVH entry.
   (struct NoteScan (err str) (found bool) (entry i64))
@@ -136,6 +139,35 @@
               (vec -1 0 0 0))
             (vec 0 img sz (cdr vr)))))))
 
+  ;; Configure SIGUSR1/SIGPIPE masks and populate COM1 script pointer, flags, and length directly.
+  (def- init-com1-pure ((ptr int) (slen i64) (inter i64) (quiet i64)) -> i64 (!io !ffi)
+    (if (not (fx= (as-fx (c-init-signals)) 0)) 1
+      (let ((kicks (ffi-alloc-buf 128))
+            (ptrs (ffi-alloc-buf 136)))
+        (if (or (= kicks 0) (= ptrs 0))
+          (progn
+            (if (not (= kicks 0)) (ffi-free-buf kicks 128) nil)
+            (if (not (= ptrs 0)) (ffi-free-buf ptrs 136) nil)
+            1)
+          (progn
+            (c-signal 13 1)
+            (ffi-memset kicks 0 128)
+            (ffi-write-u64 kicks 0 512)
+            (let ((merr (as-fx (c-sigmask 0 kicks 0))))
+              (ffi-free-buf kicks 128)
+              (if (not (fx= merr 0))
+                (progn (ffi-free-buf ptrs 136) (print-err "kvm_smp_net: pthread_sigmask failed") 1)
+                (progn
+                  (c-get-ptrs ptrs)
+                  (let ((st (ffi-read-u64 ptrs 16))
+                        (sp (ffi-read-u64 ptrs 24))
+                        (flags (fxor inter (fxshl quiet 1))))
+                    (ffi-free-buf ptrs 136)
+                    (ffi-write-u64 sp 0 ptr)
+                    (ffi-write-u64 st 0 (u64-shl (u64 flags) 56))
+                    (ffi-write-u64 st 24 slen)
+                    0)))))))))
+
   ;; Load script snapshot (regular file or inline text) or enable interactive COM1, then init signals/COM1.
   (def load-script ((script-path str) (has-sp bool) (script-text str) (has-st bool) (quiet bool)) -> i64 (!io !ffi)
     (let ((q (if quiet 1 0)))
@@ -147,7 +179,7 @@
                 (ec (as-fx (at rf 2))))
            (if (not (fx= ec 0))
              (progn (print-err (cat "kvm_smp_net: cannot read " script-path)) 1)
-             (as-fx (c-init-com1 ptr slen 0 q)))))
+             (init-com1-pure ptr slen 0 q))))
         (has-st
          (let* ((n (len script-text))
                 (buf (ffi-alloc-buf (fx+ n 1))))
@@ -155,8 +187,8 @@
              (progn
                (if (fx> n 0) (ffi-write-bytes buf n script-text) nil)
                (ffi-write-u8 buf n 0)
-               (as-fx (c-init-com1 buf n 0 q))))))
-        (t (as-fx (c-init-com1 0 0 1 q))))))
+               (init-com1-pure buf n 0 q)))))
+        (t (init-com1-pure 0 0 1 q)))))
 
   ;; Write Xen PVH v1 hvm_start_info (0x6000), 3-entry E820 memmap (0x6040), and cmdline (0x6100).
   (def write-pvh-start-info ((ram int) (cpus i64) (tsc-khz int)) -> bool !ffi

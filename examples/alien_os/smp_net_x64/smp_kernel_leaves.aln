@@ -331,8 +331,8 @@
           (set! c (+ c 1)))
         (return 0)))
 
-    ;; Classify trap frame f on CPU c, updating dirty_traps/dirty_faults; returns action 0..5.
-    ;; 0=spurious 1=timer 2=shoot 3=kick 4=dom_fault 5=kernel_trap.
+    ;; Classify trap frame f on CPU c, updating dirty_traps/dirty_faults/kicks and checking timer_on.
+    ;; 0=spurious 1=timer_active 2=shoot 3=kick_idle 4=dom_fault 5=kernel_trap 6=timer_idle 7=kick_active.
     (def sk_aln_trap_classify ((f (slice u8)) (pcs (slice u8 mut)) (c i64)) -> i64
       (if (or (< (len f) 176) (< c 0) (>= c 4) (< (len pcs) 768)) (return 5))
       (let* ((vec i64 (load-u64 f 120))
@@ -343,9 +343,13 @@
              (acdf i64 263168))
         (if (and (= user 1) (!= (bit-and rf acdf) 0))
           (put-u64! pcs (+ coff 152) (+ (load-u64 pcs (+ coff 152)) 1)))
-        (if (= vec 48) (return 1))
+        (if (= vec 48)
+          (return (if (!= (atomic-load-acq-u64 pcs (+ coff 40)) 0) 1 6)))
         (if (= vec 64) (return 2))
-        (if (= vec 65) (return 3))
+        (if (= vec 65)
+          (progn
+            (put-u64! pcs (+ coff 144) (+ (load-u64 pcs (+ coff 144)) 1))
+            (return (if (!= (atomic-load-acq-u64 pcs (+ coff 40)) 0) 7 3))))
         (if (= vec 255) (return 0))
         (if (and (= user 1) (u< vec 32) (!= (bit-and 2850043 (shl 1 vec)) 0))
           (progn
@@ -1223,7 +1227,154 @@
         (put-u64! pcs (+ off 64) ok)
         (return ok)))))
 
-;; Combined freestanding smp_kernel auxiliary + BSP control-plane leaf source list (59 leaves).
+;; Freestanding Typed Alien-S SMP atomic spinlock, exec_atomic, scheduler sync, AP command, and IPI leaves.
+(def xa-sk-sync-src ()
+  '(;; Non-spinning TTAS trylock (lock!=0: returns 1 if acquired, 0 if contended) or release (lock==0)
+    ;; on 64-bit atomic spinlock at ksync[off] (0=sched 8=print); callers spin with x86 PAUSE.
+    (def sk_aln_spin_op ((ksync (slice u8 mut)) (off i64) (lock i64)) -> i64
+      (if (or (< (len ksync) 64) (and (!= off 0) (!= off 8))) (return -1))
+      (if (!= lock 0)
+        (if (= (atomic-load-acq-u64 ksync off) 0)
+          (return (if (= (atomic-cas-u64! ksync off 0 1) 0) 1 0))
+          (return 0))
+        (progn
+          (atomic-store-rel-u64! ksync off 0)
+          (return 0))))
+
+    ;; Execute BSP atomic sub-ops 0..13 (ctx[408]=sub ctx[416]=a1 ctx[424]=a2), storing result in ctx[448].
+    (def sk_aln_exec_atomic ((ksync (slice u8 mut)) (aux (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (if (or (< (len ksync) 64) (< (len ctx) 456)) (return -1))
+      (let* ((sub i64 (load-u64 ctx 408))
+             (a1 i64 (load-u64 ctx 416))
+             (a2 i64 (load-u64 ctx 424))
+             (ret i64 0))
+        (if (u<= sub 5)
+          (progn
+            (if (or (u>= a1 4) (< (len aux) 768)) (return -1))
+            (let* ((off i64 (* a1 192)))
+              (if (= sub 0) (set! ret (atomic-load-acq-u64 aux (+ off 32)))
+                (if (= sub 1) (set! ret (atomic-load-acq-u64 aux (+ off 104)))
+                  (if (= sub 2) (set! ret (atomic-load-acq-u64 aux (+ off 48)))
+                    (if (= sub 3) (set! ret (atomic-load-acq-u64 aux (+ off 40)))
+                      (if (= sub 4) (set! ret (atomic-load-acq-u64 aux (+ off 72)))
+                        (atomic-store-rel-u64! aux (+ off 48) a2))))))))
+          (if (= sub 6) (set! ret (+ (atomic-xadd-u64! ksync 40 1) 1))
+            (if (= sub 7)
+              (progn
+                (put-u64! ksync 32 a1)
+                (atomic-store-rel-u64! ksync 24 (+ (bit-or (load-u64 ksync 24) 1) 2)))
+              (if (= sub 8) (set! ret (atomic-load-acq-u64 ksync 24))
+                (if (= sub 9)
+                  (progn
+                    (if (< (len aux) 6152) (return -1))
+                    (atomic-store-rel-u64! aux 6144 a1))
+                  (if (= sub 10) (put-u64! ksync 16 a1)
+                    (if (= sub 11) (set! ret (atomic-load-acq-u64 ksync 48))
+                      (if (= sub 12)
+                        (progn
+                          (if (or (u>= a1 16) (< (len aux) 528384)) (return -1))
+                          (set! ret (mmio-load-u64 aux (+ (shl a1 15) 16384))))
+                        (if (= sub 13)
+                          (let* ((i i64 0))
+                            (if (< (len aux) 384) (return -1))
+                            (while (< i 384) (put-u64! aux i 0) (set! i (+ i 8)))))))))))))
+        (put-u64! ctx 448 ret)
+        (return 0)))
+
+    ;; Record fault CR2 or check BSP scheduler deadline against val (caller holds sched_lock via PAUSE loop).
+    (def sk_aln_sched_pre ((ksync (slice u8 mut)) (st (slice u8 mut)) (c_fault i64) (val i64)) -> i64
+      (if (or (< (len ksync) 64) (< (len st) 8192)) (return -1))
+      (let* ((c i64 (bit-and c_fault 3))
+             (is_f i64 (bit-and (shr c_fault 2) 1)))
+        (if (!= is_f 0)
+          (put-u64! st (+ (+ 4096 (shl c 8)) 40) val)
+          (if (= c 0)
+            (let* ((dl i64 (load-u64 ksync 16)))
+              (if (and (!= dl 0) (u>= val dl))
+                (progn
+                  (put-u64! ksync 16 0)
+                  (atomic-store-rel-u64! st 6144 1))))))
+        (return 0)))
+
+    ;; Read next domain CR3 under sched_lock (or kpml4 when idle) and release sched_lock.
+    (def sk_aln_sched_unlock ((ksync (slice u8 mut)) (st (slice u8)) (next i64) (kpml4 i64)) -> i64
+      (if (or (< (len ksync) 64) (< (len st) 8192)) (return kpml4))
+      (let* ((cr3 i64 (if (and (>= next 0) (< next 16)) (load-u64 st (+ (shl next 8) 40)) kpml4)))
+        (atomic-store-rel-u64! ksync 0 0)
+        (return cr3)))
+
+    ;; Check whether CPU c should mask its LAPIC timer and stop (next==-1, ST_STOP!=0, timer_on!=0).
+    (def sk_aln_sched_stop_p ((st (slice u8)) (pcs (slice u8)) (c i64) (next i64)) -> i64
+      (if (or (< (len st) 8192) (< (len pcs) 768) (u>= c 4)) (return 0))
+      (if (and (= next -1) (!= (atomic-load-acq-u64 st 6144) 0)
+               (!= (atomic-load-acq-u64 pcs (+ (* c 192) 40)) 0))
+        (return 1)
+        (return 0)))
+
+    ;; Update per-CPU timer_on clear (bit 4), fault/tick counters, and release-store stopped (bit 3).
+    (def sk_aln_sched_done ((pcs (slice u8 mut)) (c_flags i64) (dt i64)) -> i64
+      (let* ((c i64 (bit-and c_flags 3))
+             (off i64 (* c 192)))
+        (if (< (len pcs) 768) (return -1))
+        (if (!= (bit-and c_flags 16) 0)
+          (progn (atomic-store-rel-u64! pcs (+ off 40) 0) (return 0)))
+        (if (!= (bit-and c_flags 4) 0)
+          (put-u64! pcs (+ off 136) (+ (load-u64 pcs (+ off 136)) 1))
+          (progn
+            (put-u64! pcs (+ off 112) (+ (load-u64 pcs (+ off 112)) dt))
+            (put-u64! pcs (+ off 120) (+ (load-u64 pcs (+ off 120)) 1))))
+        (if (!= (bit-and c_flags 8) 0) (atomic-store-rel-u64! pcs (+ off 48) 1))
+        (return 0)))
+
+    ;; Atomic AP/BSP timer & command state transitions (mode: 0=online 1=poll 2=timer+ack 3=bsp_timer).
+    (def sk_aln_ap_step ((ksync (slice u8 mut)) (pcs (slice u8 mut)) (apic i64) (mode i64)) -> i64
+      (if (or (< (len ksync) 64) (< (len pcs) 768) (u>= apic 4)) (return -1))
+      (let* ((off i64 (* apic 192)))
+        (if (= mode 0) (progn (atomic-store-rel-u64! pcs (+ off 32) 1) (return 0)))
+        (if (= mode 1)
+          (let* ((cmd i64 (atomic-load-acq-u64 ksync 24)))
+            (if (= cmd (load-u64 pcs (+ off 72))) (return 0))
+            (put-u64! pcs (+ off 168) cmd)
+            (let* ((sc i64 (load-u64 ksync 32)))
+              (if (and (!= (bit-and cmd 1) 0) (!= (bit-and (shr sc 32) (shl 1 apic)) 0))
+                (let* ((cnt i64 (bit-and sc 4294967295)))
+                  (return (if (= cnt 0) -1 cnt)))
+                (progn (atomic-store-rel-u64! pcs (+ off 72) cmd) (return 0))))))
+        (atomic-store-rel-u64! pcs (+ off 48) 0)
+        (atomic-store-rel-u64! pcs (+ off 40) 1)
+        (if (= mode 2) (atomic-store-rel-u64! pcs (+ off 72) (load-u64 pcs (+ off 168))))
+        (return 0)))
+
+    ;; Capture shootdown seq & va (acquire), increment percpu[c].shoot_ipis, stash va at off+176, return seq.
+    (def sk_aln_shoot_prep ((mbox (slice u8)) (pcs (slice u8 mut)) (c i64)) -> i64
+      (if (or (< (len mbox) 16) (< (len pcs) 768) (u>= c 4)) (return -1))
+      (let* ((seq i64 (atomic-load-acq-u64 mbox 0))
+             (va i64 (atomic-load-acq-u64 mbox 8))
+             (off i64 (* c 192)))
+        (put-u64! pcs (+ off 128) (+ (load-u64 pcs (+ off 128)) 1))
+        (put-u64! pcs (+ off 176) va)
+        (return seq)))
+
+    ;; Gate per-CPU protection snapshot generation (gen<0: acquire & check duplicate; gen>=0: release-publish).
+    (def sk_aln_prot_gate ((ksync (slice u8)) (pcs (slice u8 mut)) (c i64) (gen i64)) -> i64
+      (if (or (< (len ksync) 64) (< (len pcs) 768) (u>= c 4)) (return -1))
+      (let* ((off i64 (* c 192)))
+        (if (< gen 0)
+          (let* ((g i64 (atomic-load-acq-u64 ksync 40)))
+            (if (= g (load-u64 pcs (+ off 104))) (return -1) (return g)))
+          (progn (atomic-store-rel-u64! pcs (+ off 104) gen) (return 0)))))
+
+    ;; Unified per-CPU sync dispatcher: op = cmd & 3 (0=spin_trylock/unlock 1=ap_step 2=prot_gate),
+    ;; cpu = (cmd >> 4) & 3; for op==0, (cmd >> 4) & 1 selects lock (0=sched_lock, 1=print_lock).
+    (def sk_aln_sync_op ((ksync (slice u8 mut)) (pcs (slice u8 mut)) (cmd i64) (arg i64)) -> i64
+      (let* ((op i64 (bit-and cmd 3))
+             (c i64 (bit-and (shr cmd 4) 3)))
+        (if (= op 0) (return (call-leaf sk_aln_spin_op ksync (if (!= c 0) 8 0) arg)))
+        (if (= op 1) (return (call-leaf sk_aln_ap_step ksync pcs c arg)))
+        (if (= op 2) (return (call-leaf sk_aln_prot_gate ksync pcs c arg)))
+        (return -1)))))
+
+;; Combined freestanding smp_kernel auxiliary + BSP control-plane leaf source list (69 leaves).
 (def xa-sk-leaves-src ()
   (xa-sk-expand
     (append (xa-sk-fmt-src)
@@ -1238,12 +1389,15 @@
                                                                             (append (xa-sk-net-src)
                                                                                     (append (xa-sk-hw-src)
                                                                                             (append (xa-sk-hw2-src)
-                                                                                                    (xa-sk-ctrl-src)))))))))))))))
+                                                                                                    (append (xa-sk-sync-src)
+                                                                                                            (xa-sk-ctrl-src))))))))))))))))
 
 ;; Public exported ABI symbols of smp-kernel-leaves.o called from smp_kernel.c.
 (def xa-sk-exports ()
   '("sk_aln_init_idt" "sk_aln_init_cpu_tables" "sk_aln_lapic_op" "sk_aln_record_cpu_prot"
-    "sk_aln_trap_classify" "sk_aln_fmt_trap" "sk_aln_ctrl_step"))
+    "sk_aln_trap_classify" "sk_aln_fmt_trap" "sk_aln_ctrl_step"
+    "sk_aln_sync_op" "sk_aln_exec_atomic" "sk_aln_sched_pre" "sk_aln_sched_unlock"
+    "sk_aln_sched_stop_p" "sk_aln_sched_done" "sk_aln_shoot_prep"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits smp-kernel-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-sk (raw wrapper dump) !fs-rw

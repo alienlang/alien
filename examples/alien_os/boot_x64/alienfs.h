@@ -9,34 +9,28 @@
 #define ALIENFS_RECORDS 127u
 #define ALIENFS_DEFER_CMDLINE "alienfs.defer"
 
+struct kv_request;
+
 /* Single mounted volume; callers serialize access. Mount only reads the disk.
  * Fewer than 256 sectors returns -ENODEV without I/O. A zeroed region mounts
  * empty and is formatted on the first put. The same applies to a torn initial
  * format consistent with a partial sector write from zero, if the log is empty.
- * Unrecognized media fails closed; an unsuccessful mount clears the view. */
+ * Unrecognized media fails closed; an unsuccessful mount clears the view.
+ *
+ * Keys match [A-Za-z0-9._-]{1,32}. Values are 0..256 raw bytes. Mutations
+ * (SYS_FS_PUT, SYS_FS_DEL via alienfs_exec_req) return 0 after the sector write
+ * is durable, or negative errno. A failed write requires remount before another
+ * mutation. A full log returns -ENOSPC, even for replacement or deletion; no
+ * space is reclaimed.
+ *
+ * Reads (SYS_FS_GET, SYS_FS_LIST) inspect the last acknowledged in-memory view,
+ * returning byte count or negative errno (including -ENOENT for a missing key).
+ * SYS_FS_LIST pages complete key lines starting at cursor 0; next cursor 0 marks
+ * EOF. The cursor indexes the live view, not a snapshot; serialize mutations. */
+int alienfs_crc_selftest(void);
 int alienfs_mount(uint64_t sectors);
-
-/* Keys match [A-Za-z0-9._-]{1,32}. Values are 0..256 raw bytes (NULL for empty).
- * Mutations return 0 after the sector write is durable, or negative errno.
- * A failed write requires remount before another mutation. A full log returns
- * -ENOSPC, even for replacement or deletion; no space is reclaimed. */
-int alienfs_put(const char *key, size_t klen, const char *value, size_t vlen);
-int alienfs_del(const char *key, size_t klen);
-
-/* Read the last acknowledged in-memory view. Return byte count or negative
- * errno (including -ENOENT for a missing key). There is no NUL terminator.
- * List emits each live key verbatim followed by LF. If cap is too small,
- * return -ENOSPC without copying. out may be NULL only if cap is zero. */
-int alienfs_get(const char *key, size_t klen, char *out, size_t cap);
-int alienfs_list(char *out, size_t cap);
-
-/* Page through complete key lines. Start at cursor 0; next 0 marks EOF.
- * The cursor indexes the live view, not a snapshot; serialize against mutations. */
-int alienfs_list_from(uint64_t cursor, char *out, size_t cap, uint64_t *next);
-
-enum alienfs_recovery { ALIENFS_NOT_RECOVERED, ALIENFS_RECOVERED_TAIL, ALIENFS_RECOVERED_FORMAT };
-/* Reports what replay ignored. This persists after the next write repairs the sector. */
-int alienfs_recovered(void);
-int alienfs_write_failed(void);
+int alienfs_exec_req(unsigned op, struct kv_request *req);
+/* Low byte: write_failed (0/1); bits 8..15: recovery status (0=none, 1=tail, 2=format). */
+uint64_t alienfs_status_word(void);
 
 #endif

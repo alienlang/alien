@@ -1,0 +1,226 @@
+;;; examples/alien_os/desktop_hw/desktop_hw_hal_leaves.aln -- Freestanding --strict-unpriv
+;;; Typed Alien-S HAL leaves for the 1280x800 bare-metal KVM desktop guest: checked volatile
+;;; MMIO (LAPIC, TPM 2.0 CRB, VirtIO-Blk, allowlisted device pages), hardware fences, volatile
+;;; secure_zero, memory primitives, DOM0 canary, strip custody checks, and Ring-0 fault/syscall
+;;; bookkeeping.
+;;;
+;;; Compiled via `build/alien --target x86-64-none --verify-ir` (zero libc, zero heap,
+;;; zero SSE/AVX/x87, <= 6 SysV ABI register words) and verified with --strict-unpriv.
+
+;; Freestanding --strict-unpriv Typed Alien-S memory, LAPIC, and generic MMIO HAL leaves.
+(def xa-dhw-hal-core-src ()
+  '(;; Fill dst[0..len) with byte (c & 255); returns byte count filled.
+    (def dhw_hal_memset ((dst (slice u8 mut)) (c i64)) -> i64
+      (let* ((n i64 (len dst))
+             (b i64 (bit-and c 255))
+             (i i64 0))
+        (while (< i n)
+          (put! dst i b)
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Copy min(len dst, len src) bytes from src into dst; returns bytes copied.
+    (def dhw_hal_memcpy ((dst (slice u8 mut)) (src (slice u8))) -> i64
+      (let* ((dn i64 (len dst))
+             (sn i64 (len src))
+             (n i64 (if (< dn sn) dn sn))
+             (i i64 0))
+        (while (< i n)
+          (put! dst i (at src i))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Volatile byte-by-byte zeroing of dst[0..len) followed by a full hardware barrier.
+    (def dhw_hal_secure_zero ((dst (slice u8 mut))) -> i64
+      (let* ((n i64 (len dst))
+             (i i64 0))
+        (while (< i n)
+          (mmio-put-u8! dst i 0)
+          (set! i (+ i 1)))
+        (fence-seq)
+        (return n)))
+
+    ;; Initialize Local APIC MMIO page (4096 B): SVR, TPR=0, TDCR=3, masked LVT timer, TICR=0.
+    (def dhw_hal_lapic_init ((lapic (slice u8 mut))) -> i64
+      (if (< (len lapic) 4096) (return -1))
+      (mmio-put-u32! lapic 240 511)
+      (mmio-put-u32! lapic 128 0)
+      (mmio-put-u32! lapic 992 3)
+      (mmio-put-u32! lapic 800 65568)
+      (mmio-put-u32! lapic 896 0)
+      (fence-seq)
+      (return 0))
+
+    ;; Arm Local APIC one-shot preemption timer (vector 0x20) for ticks counts.
+    (def dhw_hal_lapic_arm_preempt ((lapic (slice u8 mut)) (ticks i64)) -> i64
+      (if (< (len lapic) 4096) (return -1))
+      (mmio-put-u32! lapic 240 511)
+      (mmio-put-u32! lapic 128 0)
+      (mmio-put-u32! lapic 992 3)
+      (mmio-put-u32! lapic 800 32)
+      (mmio-put-u32! lapic 896 (bit-and ticks 4294967295))
+      (fence-seq)
+      (return 0))
+
+    ;; Mask and zero LAPIC preemption timer, returning 1 if IRR vector 0x20 is pending else 0.
+    (def dhw_hal_lapic_disarm ((lapic (slice u8 mut))) -> i64
+      (if (< (len lapic) 4096) (return -1))
+      (mmio-put-u32! lapic 800 65568)
+      (mmio-put-u32! lapic 896 0)
+      (fence-seq)
+      (return (bit-and (mmio-load-u32 lapic 528) 1)))
+
+    ;; Return 1 iff 32-bit aligned addr falls inside an allowlisted Ring-0 MMIO 4 KiB page.
+    (def dhw_hal_mmio_page_ok ((addr i64)) -> i64
+      (if (!= (bit-and addr 3) 0) (return 0))
+      (let* ((pg i64 (bit-and addr -4096)))
+        (if (or (= pg 3489669120) (= pg 3489673216) (= pg 3489677312)
+                (= pg 3489681408) (= pg 4275306496) (= pg 4276092928))
+          (return 1)
+          (return 0))))
+
+    ;; Checked 32-bit volatile MMIO read at 4-byte aligned offset off inside a 4 KiB device page.
+    (def dhw_hal_mmio_r32 ((page (slice u8 mut)) (off i64)) -> i64
+      (if (or (< (len page) 4096) (< off 0) (> off 4092) (!= (bit-and off 3) 0)) (return -1))
+      (let* ((v i64 (mmio-load-u32 page off)))
+        (fence-acq)
+        (return v)))
+
+    ;; Checked 32-bit volatile MMIO write at 4-byte aligned offset off inside a 4 KiB device page.
+    (def dhw_hal_mmio_w32 ((page (slice u8 mut)) (off i64) (val i64)) -> i64
+      (if (or (< (len page) 4096) (< off 0) (> off 4092) (!= (bit-and off 3) 0)) (return -1))
+      (fence-rel)
+      (mmio-put-u32! page off (bit-and val 4294967295))
+      (return 0))))
+
+;; Freestanding --strict-unpriv Typed Alien-S VirtIO-Blk MMIO transport leaf.
+(def xa-dhw-hal-dev-src ()
+  '(;; Execute VirtIO-Blk MMIO sector read(0), write(1), or flush(2) using st[2048..2560) as 512B DMA buffer.
+    ;; op_meta packs: bits 0..7 = op (0/1/2), bits 8..39 = sector (u32), bits 40..63 = st byte offset.
+    (def dhw_hal_blk_io ((blk (slice u8 mut)) (st (slice u8 mut)) (op_meta i64) (dma_gpa i64)) -> i64
+      (if (or (< (len blk) 4096) (< (len st) 2560)) (return -1))
+      (let* ((op i64 (bit-and op_meta 255))
+             (sector i64 (bit-and (shr op_meta 8) 4294967295))
+             (st_off i64 (shr op_meta 40)))
+        (if (= op 2)
+          (progn
+            (fence-rel)
+            (mmio-put-u32! blk 28 3)
+            (fence-acq)
+            (if (= (mmio-load-u32 blk 32) 0) (return 0) (return -1))))
+        (if (or (and (!= op 0) (!= op 1)) (< st_off 0) (> st_off 1536)) (return -1))
+        (if (u<= (mmio-load-u32 blk 16) sector) (return -1))
+        (if (= op 1)
+          (let* ((i i64 0))
+            (while (< i 512)
+              (put-u64! st (+ 2048 i) (load-u64 st (+ st_off i)))
+              (set! i (+ i 8)))))
+        (fence-rel)
+        (mmio-put-u32! blk 20 sector)
+        (mmio-put-u32! blk 24 (bit-and dma_gpa 4294967295))
+        (mmio-put-u32! blk 28 (if (= op 0) 1 2))
+        (fence-acq)
+        (if (!= (mmio-load-u32 blk 32) 0) (return -1))
+        (if (= op 0)
+          (let* ((i i64 0))
+            (while (< i 512)
+              (put-u64! st (+ st_off i) (load-u64 st (+ 2048 i)))
+              (set! i (+ i 8)))))
+        (return 0)))))
+
+;; Freestanding --strict-unpriv Typed Alien-S Ring-0 custody, DOM0 canary, bootinfo, and fault/syscall leaves.
+(def xa-dhw-hal-r0-src ()
+  '(;; Read residual DOM0 surface/stack words via volatile MMIO, then poison both with 0xCAFEBABE.
+    (def dhw_hal_dom0_canary_rw ((surf (slice u8 mut)) (stk (slice u8 mut))) -> i64
+      (if (or (< (len surf) 4) (< (len stk) 4)) (return -1))
+      (let* ((rem i64 (bit-or (mmio-load-u32 surf 0) (mmio-load-u32 stk 0))))
+        (mmio-put-u32! surf 0 3405691582)
+        (mmio-put-u32! stk 0 3405691582)
+        (fence-seq)
+        (return rem)))
+
+    ;; Toggle bit 0 of framebuffer byte fb[off] via volatile MMIO for strip tamper verification.
+    (def dhw_hal_fb_tamper_flip ((fb (slice u8 mut)) (off i64)) -> i64
+      (if (or (< off 0) (>= off (len fb))) (return -1))
+      (mmio-put-u8! fb off (bit-xor (mmio-load-u8 fb off) 1))
+      (fence-seq)
+      (return 0))
+
+    ;; Return 1 iff [a_ptr, a_ptr+a_len) and [b_ptr, b_ptr+b_len) are non-empty, in 32 MiB RAM, and disjoint.
+    (def dhw_hal_disjoint ((a_ptr i64) (a_len i64) (b_ptr i64) (b_len i64)) -> i64
+      (if (or (= a_len 0) (= b_len 0)
+              (u> a_ptr 33554432) (u> a_len (- 33554432 a_ptr))
+              (u> b_ptr 33554432) (u> b_len (- 33554432 b_ptr)))
+        (return 0))
+      (if (or (u<= (+ a_ptr a_len) b_ptr) (u<= (+ b_ptr b_len) a_ptr)) (return 1) (return 0)))
+
+    ;; Validate FB, state slice st, and 760B font table are pairwise disjoint inside 32 MiB guest RAM.
+    (def dhw_hal_check_strip_slices ((st_pa i64) (st_len i64) (fn_pa i64)) -> i64
+      (if (= (call-leaf dhw_hal_disjoint 16777216 4096000 st_pa st_len) 0) (return 0))
+      (if (= (call-leaf dhw_hal_disjoint 16777216 4096000 fn_pa 760) 0) (return 0))
+      (return (call-leaf dhw_hal_disjoint st_pa st_len fn_pa 760)))
+
+    ;; Zero vm[0..1024) and load 24-byte BootInfo fields into DhwOrchVm.
+    (def dhw_hal_init_orch_vm ((vm (slice u8 mut)) (bi (slice u8))) -> i64
+      (if (or (< (len vm) 1024) (< (len bi) 24)) (return -1))
+      (let* ((i i64 0)
+             (qms i64 (load-u32 bi 8)))
+        (while (< i 1024)
+          (put-u64! vm i 0)
+          (set! i (+ i 8)))
+        (put-u64! vm 104 (load-u32 bi 0))
+        (put-u64! vm 64 (load-u32 bi 4))
+        (put-u64! vm 72 (if (!= qms 0) qms 400))
+        (put-u64! vm 80 (load-u32 bi 12))
+        (put-u64! vm 88 (load-u32 bi 16))
+        (put-u64! vm 96 (load-u32 bi 20))
+        (return 0)))
+
+    ;; Record Ring-0/Ring-3 fault into DhwRing3Ctx and pack serial telemetry vals[0..40).
+    ;; args[0..48): u64 {vec, cr2, err, rip, cs, rflags}. Returns 1=kernel panic (4 vals), 2=user fault (5 vals).
+    (def dhw_hal_record_fault ((ctx (slice u8 mut)) (args (slice u8)) (vals (slice u8 mut))) -> i64
+      (if (or (< (len ctx) 184) (< (len args) 48) (< (len vals) 40)) (return 0))
+      (let* ((vec i64 (load-u64 args 0))
+             (cr2 i64 (load-u64 args 8))
+             (err i64 (load-u64 args 16))
+             (rip i64 (load-u64 args 24))
+             (cs i64 (load-u64 args 32))
+             (rflags i64 (load-u64 args 40)))
+        (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
+        (if (!= (bit-and cs 3) 3)
+          (progn
+            (put-u64! vals 0 vec)
+            (put-u64! vals 8 (bit-and cr2 4294967295))
+            (put-u64! vals 16 err)
+            (put-u64! vals 24 (bit-and rip 4294967295))
+            (return 1)))
+        (put-u32! ctx 128 1)
+        (put-u32! ctx 132 (bit-and vec 4294967295))
+        (put-u64! ctx 136 cr2)
+        (put-u64! ctx 144 err)
+        (put-u64! ctx 152 rip)
+        (put-u64! vals 0 (load-u32 ctx 116))
+        (put-u64! vals 8 vec)
+        (put-u64! vals 16 (bit-and cr2 4294967295))
+        (put-u64! vals 24 err)
+        (put-u64! vals 32 (if (!= (bit-and err 4) 0) 1 0))
+        (return 2)))
+
+    ;; Record DF=1 violation if RFLAGS bit 10 is set upon Ring-3 return or syscall entry.
+    (def dhw_hal_check_df ((ctx (slice u8 mut)) (rflags i64)) -> i64
+      (if (< (len ctx) 184) (return -1))
+      (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
+      (return 0))
+
+    ;; Finalize INT 0x80 SYS_UI_COMMIT result (ok=1 -> set frame_seq, inc commit_count, rax=0; else reject).
+    (def dhw_hal_commit_post ((ctx (slice u8 mut)) (tf (slice u8 mut)) (ok i64) (next_seq i64)) -> i64
+      (if (or (< (len ctx) 184) (< (len tf) 160)) (return -1))
+      (if (= ok 1)
+        (progn
+          (put-u64! ctx 176 next_seq)
+          (put-u32! ctx 160 (bit-and (+ (load-u32 ctx 160) 1) 4294967295))
+          (put-u64! tf 112 0)
+          (return 0)))
+      (put-u32! ctx 164 (bit-and (+ (load-u32 ctx 164) 1) 4294967295))
+      (put-u64! tf 112 -1)
+      (return -1))))

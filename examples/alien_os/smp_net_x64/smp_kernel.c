@@ -1,8 +1,9 @@
 /* AlienOS SMP + VirtIO-Net guest kernel: razor-thin freestanding x86-64 hardware platform glue.
- * Retains only x86-64 assembly/MSR/CR0-4/LGDT/LIDT/LTR/INVLPG/CPUID/atomic/spinlock/IRQ primitives
- * and concurrent Ring-0 trap entry dispatch. All scheduling, VirtIO-Net, LAPIC/TLB/capability leaves
- * (net_emit.aln or net_c.c) and all BSP boot, W^X, shell, prot, sched, shootdown, witness, and
- * network control-plane logic (smp_kernel_leaves.aln + smp_kernel_ctrl.aln) run in Typed Alien-S. */
+ * Retains only x86-64 system-register/table/paging instructions (LGDT/LIDT/LTR/CR0-4/INVLPG/GS/
+ * pushfq/STI+HLT/INT2/rep insb) and twin-dispatched core-leaf glue. All scheduling, VirtIO-Net,
+ * LAPIC/TLB/capability leaves (net_emit.aln or net_c.c), COM1/ACPI/CPUID/MSR/RDTSC/panic HAL
+ * (smp_hal_isa.aln), and atomic spinlocks, sync/AP/scheduler helpers, and BSP control-plane logic
+ * (smp_kernel_leaves.aln + smp_kernel_ctrl.aln) run in Typed Alien-S. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,7 +38,7 @@ extern i64 cap_mint(void *caps, i64 cn, const void *objs, i64 on, i64 slot_obj, 
 extern i64 cap_check(const void *caps, i64 cn, const void *objs, i64 on, i64 slot, i64 req);
 extern const char smp_leaves_name[];
 
-/* ---- Freestanding Typed Alien-S kernel & BSP control-plane leaves (smp-kernel-leaves.o) ---- */
+/* ---- Freestanding Typed Alien-S unprivileged kernel leaves (smp-kernel-leaves.o) ---- */
 extern i64 sk_aln_init_idt(void *idt_buf, i64 in_len, const void *exc, i64 en, const void *misc, i64 mn);
 extern i64 sk_aln_init_cpu_tables(void *gdt_buf, i64 gn, void *tss_buf, i64 tn, const void *args, i64 an);
 extern i64 sk_aln_lapic_op(void *lapic, i64 ln, void *pcs, i64 pn, i64 c, i64 kpml4);
@@ -45,15 +46,21 @@ extern i64 sk_aln_record_cpu_prot(void *pcs, i64 pn, const void *regs, i64 rn, i
 extern i64 sk_aln_trap_classify(const void *f, i64 fn, void *pcs, i64 pn, i64 cpu);
 extern i64 sk_aln_fmt_trap(void *buf, i64 bn, const void *f, i64 fn, i64 cr2, i64 cpu);
 extern i64 sk_aln_ctrl_step(void *ctx, i64 cn, void *b0, i64 n0, void *b1, i64 n1);
+extern i64 sk_aln_sync_op(void *ksync, i64 kn, void *pcs, i64 pn, i64 cmd, i64 arg);
+extern i64 sk_aln_exec_atomic(void *ksync, i64 kn, void *aux, i64 an, void *ctx, i64 cn);
+extern i64 sk_aln_sched_pre(void *ksync, i64 kn, void *st_buf, i64 sn, i64 c_fault, i64 val);
+extern i64 sk_aln_sched_unlock(void *ksync, i64 kn, const void *st_buf, i64 sn, i64 next, i64 kpml4);
+extern i64 sk_aln_sched_stop_p(const void *st_buf, i64 sn, const void *pcs, i64 pn, i64 c, i64 next);
+extern i64 sk_aln_sched_done(void *pcs, i64 pn, i64 c_flags, i64 dt);
+extern i64 sk_aln_shoot_prep(const void *mb, i64 mn, void *pcs, i64 pn, i64 c);
 
-/* ---- Privileged D4a x86-64 ISA leaves (smp-isa.o) and assembly symbols ---- */
-extern i64 smp_in8(i64 port);
-extern i64 smp_in16(i64 port);
-extern i64 smp_out8(i64 port, i64 val);
-extern i64 smp_out16(i64 port, i64 val);
-extern i64 smp_rdtsc(void);
-extern i64 smp_rdmsr(i64 msr);
-extern i64 smp_wrmsr(i64 msr, i64 val);
+/* ---- Privileged x86-64 ISA HAL leaves (smp-hal-isa.o) and assembly symbols ---- */
+extern i64 hal_com1_status(void);
+extern i64 hal_com1_getc_now(void);
+extern _Noreturn void hal_poweroff(i64 failure);
+extern i64 hal_rdtsc(void);
+extern i64 hal_msr_op(i64 msr, i64 val);
+extern i64 hal_bsp_op(void *ctx, i64 cn);
 
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void), isr_6(void);
 extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void), isr_13(void);
@@ -79,6 +86,7 @@ extern u32 boot_info;
 #define UVA(sym) (U_CODE + (u64)((sym) - user_code_start))
 #define RFLAGS_DF (1ull << 10)
 #define RFLAGS_AC (1ull << 18)
+#define PANIC(s) panic(s)
 
 struct __attribute__((packed)) tss64 {
     u32 reserved0;
@@ -108,38 +116,45 @@ struct percpu {
     volatile u64 cr0, cr4, efer, prot_gen;
     u64 tick_cycles, ticks, shoot_ipis, faults, kicks, dirty_traps;
     u64 dirty_faults; /* Ring-3 domain faults whose saved RFLAGS had both AC and DF set */
+    u64 scratch[2];   /* [0]=pending AP cmd, [1]=captured shootdown VA */
 } __attribute__((aligned(64)));
 
 _Static_assert(ST_LEN == 8192 && ST_ND == 16 && ST_DOM(1) == 256 && ST_CPU(0) == 4096 &&
-               ST_CPU(1) == 4352 && P_CUR == 0 && P_LAST == 8 && P_TICKS == 16 && P_SWITCH == 24 &&
-               P_IDLE == 32 && MAX_CPUS == 4 && D_STATE == 0 && D_AFF == 4 && D_KIND == 12 &&
-               D_RUNS == 16 && D_PREEMPT == 24 && D_MIGR == 32 && D_CR3 == 40 && D_FVEC == 48 &&
-               D_FCPU == 52 && D_FCR2 == 56 && D_FRIP == 64 && D_FERR == 72 && D_CTX == 80 &&
-               CTX_BYTES == 176 && F_VEC == 15 && F_ERR == 16 && F_RIP == 17 && F_CS == 18 &&
-               F_RFLAGS == 19 && F_RSP == 20 && F_SS == 21 && NET_PT == 256 && NET_CAPS == 512 &&
-               NET_OBJS == 768 && NET_LEN == 274432 && G_NET == 25165824 && G_DOM_POOL == 16777216 &&
-               DOM_BYTES == 32768u && DOM_POOL_LEN == 528384 && SHARED_FRAME == 17301504ull &&
-               G_PVH_END == 28672ull && G_LAPIC == 4276092928ull && H_BASE == 0 && H_STOP == 64 &&
-               H_MAC == 40 && H_IP == 48 && C_RX == 128 && C_TX == 136 && C_ARP == 144 &&
-               C_ECHO == 152 && C_HTTP == 160 && C_RPC == 168 && C_DETH == 176 && C_DCSUM == 184 &&
-               C_DCAP == 192 && C_DOTHER == 200 && C_TXFULL == 208 && C_KICK == 216 && C_NOKICK == 224 &&
-               C_DPORT == 232 && SVC_ECHO == 1 && SVC_HTTP == 2 && SVC_RPC == 3 && USEL_DATA == 0x23 &&
-               USEL_CODE == 0x2b && KSEL_CODE == 0x18 && U_DATA == 0x40002000ull &&
-               U_SHARED == 0x40003000ull && DS_FREE == 0 && DS_RUNNABLE == 1 && DS_FAULTED == 3 &&
-               G_AP_TRAMP == 0x8000ull && VEC_TIMER == 48 && VEC_SHOOT == 64 && VEC_KICK == 65 &&
-               VEC_SPURIOUS == 255 && LVT_MASKED == 65536u && (LVT_MASKED | VEC_TIMER) == 65584u &&
-               MB_APIC == 16 && MB_OTHERS == 24,
+               ST_CPU(1) == 4352 && ST_STOP == 6144 && P_CUR == 0 && P_LAST == 8 && P_TICKS == 16 &&
+               P_SWITCH == 24 && P_IDLE == 32 && P_CR2 == 40 && MAX_CPUS == 4 && D_STATE == 0 &&
+               D_AFF == 4 && D_KIND == 12 && D_RUNS == 16 && D_PREEMPT == 24 && D_MIGR == 32 &&
+               D_CR3 == 40 && D_FVEC == 48 && D_FCPU == 52 && D_FCR2 == 56 && D_FRIP == 64 &&
+               D_FERR == 72 && D_CTX == 80 && CTX_BYTES == 176 && F_VEC == 15 && F_ERR == 16 &&
+               F_RIP == 17 && F_CS == 18 && F_RFLAGS == 19 && F_RSP == 20 && F_SS == 21 &&
+               NET_PT == 256 && NET_CAPS == 512 && NET_OBJS == 768 && NET_LEN == 274432 &&
+               G_NET == 25165824 && G_DOM_POOL == 16777216 && DOM_BYTES == 32768u &&
+               DOM_POOL_LEN == 528384 && SHARED_FRAME == 17301504ull && G_PVH_END == 28672ull &&
+               G_LAPIC == 4276092928ull && H_BASE == 0 && H_STOP == 64 && H_MAC == 40 && H_IP == 48 &&
+               C_RX == 128 && C_TX == 136 && C_ARP == 144 && C_ECHO == 152 && C_HTTP == 160 &&
+               C_RPC == 168 && C_DETH == 176 && C_DCSUM == 184 && C_DCAP == 192 && C_DOTHER == 200 &&
+               C_TXFULL == 208 && C_KICK == 216 && C_NOKICK == 224 && C_DPORT == 232 && SVC_ECHO == 1 &&
+               SVC_HTTP == 2 && SVC_RPC == 3 && USEL_DATA == 0x23 && USEL_CODE == 0x2b &&
+               KSEL_CODE == 0x18 && U_DATA == 0x40002000ull && U_SHARED == 0x40003000ull &&
+               DS_FREE == 0 && DS_RUNNABLE == 1 && DS_FAULTED == 3 && G_AP_TRAMP == 0x8000ull &&
+               VEC_TIMER == 48 && VEC_SHOOT == 64 && VEC_KICK == 65 && VEC_SPURIOUS == 255 &&
+               LVT_MASKED == 65536u && (LVT_MASKED | VEC_TIMER) == 65584u && MB_SEQ == 0 &&
+               MB_VA == 8 && MB_APIC == 16 && MB_OTHERS == 24,
                "smp_net.h constants must match sk_aln_* leaves");
 _Static_assert(sizeof(struct percpu) == 192 && MAX_CPUS * sizeof(struct percpu) == 768 &&
                offsetof(struct percpu, cpu) == 8 && offsetof(struct percpu, apic) == 16 &&
-               offsetof(struct percpu, cr3) == 24 && offsetof(struct percpu, gs_ok) == 56 &&
-               offsetof(struct percpu, prot_ok) == 64 && offsetof(struct percpu, cr0) == 80 &&
+               offsetof(struct percpu, cr3) == 24 && offsetof(struct percpu, online) == 32 &&
+               offsetof(struct percpu, timer_on) == 40 && offsetof(struct percpu, stopped) == 48 &&
+               offsetof(struct percpu, gs_ok) == 56 && offsetof(struct percpu, prot_ok) == 64 &&
+               offsetof(struct percpu, seen_cmd) == 72 && offsetof(struct percpu, cr0) == 80 &&
                offsetof(struct percpu, cr4) == 88 && offsetof(struct percpu, efer) == 96 &&
-               offsetof(struct percpu, tick_cycles) == 112 && offsetof(struct percpu, ticks) == 120 &&
-               offsetof(struct percpu, shoot_ipis) == 128 && offsetof(struct percpu, faults) == 136 &&
-               offsetof(struct percpu, dirty_traps) == 152 && offsetof(struct percpu, dirty_faults) == 160 &&
-               sizeof(struct tss64) == 104 && offsetof(struct tss64, rsp) == 4 &&
-               offsetof(struct tss64, ist) == 36 && offsetof(struct tss64, ist) + 2 * sizeof(u64) == 52 &&
+               offsetof(struct percpu, prot_gen) == 104 && offsetof(struct percpu, tick_cycles) == 112 &&
+               offsetof(struct percpu, ticks) == 120 && offsetof(struct percpu, shoot_ipis) == 128 &&
+               offsetof(struct percpu, faults) == 136 && offsetof(struct percpu, kicks) == 144 &&
+               offsetof(struct percpu, dirty_traps) == 152 &&
+               offsetof(struct percpu, dirty_faults) == 160 &&
+               offsetof(struct percpu, scratch) == 168 && sizeof(struct tss64) == 104 &&
+               offsetof(struct tss64, rsp) == 4 && offsetof(struct tss64, ist) == 36 &&
+               offsetof(struct tss64, ist) + 2 * sizeof(u64) == 52 &&
                offsetof(struct tss64, iomap) == 102 && sizeof(struct gate64) == 16 &&
                offsetof(struct hvm_start_info, magic) == 0 &&
                offsetof(struct hvm_start_info, cmdline_paddr) == 24 &&
@@ -155,14 +170,15 @@ static _Alignas(16) struct gate64 idt[256];
 static _Alignas(16) u8 rsp0_stacks[MAX_CPUS][16384], irq_stacks[MAX_CPUS][8192];
 static _Alignas(16) u8 df_stacks[MAX_CPUS][4096], nmi_stacks[MAX_CPUS][4096];
 static _Alignas(64) u8 st[ST_LEN], mbox[MBOX_LEN];
-static _Alignas(16) u8 mem_caps[8 * 32], mem_objs[8 * 16];
+static _Alignas(16) u8 kmem[384]; /* [0..256)=mem_caps, [256..384)=mem_objs */
+/* Atomic kernel sync block: [0]=sched_lock [1]=print_lock [2]=deadline [3]=cmd [4]=count [5]=prot_gen [6]=leaks [7]=cr4 */
+static _Alignas(64) u64 ksync[8];
 static char kout[4096], kline[256];
-static u64 kfull[512], kipi[512], kctx[136], cr4_prot_bits;
-static volatile u32 sched_lock, print_lock;
-static volatile u64 sched_deadline, sched_cmd, sched_count, prot_req_gen, flag_leaks;
+static u64 kfull[512], kipi[512], kctx[136];
 
-_Static_assert(sizeof kctx == 1088 && sizeof nmi_stacks[0] == 4096,
-               "kctx size and nmi_stacks stride must match smp_kernel_ctrl.aln");
+_Static_assert(sizeof kctx == 1088 && sizeof ksync == 64 && sizeof kmem == 384 &&
+               sizeof nmi_stacks[0] == 4096,
+               "kctx/ksync/kmem sizes and nmi_stacks stride must match smp_kernel_{ctrl,leaves}.aln");
 
 /* ---- Freestanding hardware primitives ---- */
 void *memset(void *dst, int byte, size_t len) {
@@ -175,13 +191,6 @@ void *memcpy(void *dst, const void *src, size_t len) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
     return dst;
 }
-static inline void out8(u16 port, u8 v) { (void)smp_out8((i64)port, (i64)v); }
-static inline void out16(u16 port, u16 v) { (void)smp_out16((i64)port, (i64)v); }
-static inline u8 in8(u16 port) { return (u8)smp_in8((i64)port); }
-static inline u16 in16(u16 port) { return (u16)smp_in16((i64)port); }
-static inline u64 rdtsc(void) { return (u64)smp_rdtsc(); }
-static inline u64 rdmsr(u32 msr) { return (u64)smp_rdmsr((i64)msr); }
-static inline void wrmsr(u32 msr, u64 v) { (void)smp_wrmsr((i64)msr, (i64)v); }
 static inline void pause(void) { __asm__ volatile("pause" ::: "memory"); }
 static inline u64 read_cr2(void) {
     u64 v;
@@ -189,7 +198,6 @@ static inline u64 read_cr2(void) {
     return v;
 }
 static inline void write_cr3(u64 v) { __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory"); }
-static inline void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
 static inline unsigned cpu_id(void) {
     u64 c;
     __asm__ volatile("mov %%gs:8, %0" : "=r"(c));
@@ -199,31 +207,35 @@ static inline unsigned cpu_id(void) {
 static inline void check_entry_flags(void) {
     u64 f;
     __asm__ volatile("pushfq; popq %0" : "=r"(f) : : "memory");
-    if (f & (RFLAGS_AC | RFLAGS_DF)) __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
+    if (f & (RFLAGS_AC | RFLAGS_DF)) __atomic_add_fetch(&ksync[6], 1, __ATOMIC_RELAXED);
 }
-static void spin_lock(volatile u32 *l) {
-    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE))
-        while (*l) pause();
+/* Non-spinning Alien-S TTAS trylock/release wrapped with x86 PAUSE for KVM PLE friendliness. */
+static void spin_lock(u64 lock_id) {
+    while (sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)(lock_id << 4), 1) != 1) pause();
 }
-static void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
-static u64 vread64(const u8 *p, u64 off) { return *(const volatile u64 *)(p + off); }
+static void spin_unlock(u64 lock_id) {
+    (void)sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)(lock_id << 4), 0);
+}
 
-/* ---- Polled COM1 and fatal halt ---- */
+/* ---- Polled COM1 (16-byte FIFO batched via rep outsb) and fatal halt ---- */
 static void uart_write(const char *s, size_t n) {
     while (n) {
         size_t c = n > 16 ? 16 : n;
         n -= c;
-        while (!(in8(0x3fd) & 0x20)) pause();
+        while (!(hal_com1_status() & 0x20)) pause();
         __asm__ volatile("rep outsb" : "+S"(s), "+c"(c) : "d"((u16)0x3f8) : "memory");
     }
 }
+static u8 uart_getc(void) {
+    while (!(hal_com1_status() & 0x01)) pause();
+    return (u8)hal_com1_getc_now();
+}
 static _Noreturn void poweroff(int failure) {
-    while (!(in8(0x3fd) & 0x40)) pause();
-    out16(G_SHUTDOWN_PORT, failure ? 0x2001 : 0x2000);
-    for (;;) __asm__ volatile("cli; hlt");
+    while (!(hal_com1_status() & 0x40)) pause();
+    hal_poweroff(failure ? 1 : 0);
 }
 static _Noreturn void panic(const char *why) {
-    spin_lock(&print_lock);
+    spin_lock(1);
     size_t n = 0;
     while (why[n]) ++n;
     uart_write("kernel panic: ", 14);
@@ -234,15 +246,16 @@ static _Noreturn void panic(const char *why) {
 
 /* ---- Per-CPU hardware initialization (BSP & APs) ---- */
 /* Read back live CR0, CR4 and IA32_EFER on the current CPU and publish the protection snapshot. */
-static void record_cpu_prot(struct percpu *p) {
-    u64 gen = __atomic_load_n(&prot_req_gen, __ATOMIC_ACQUIRE);
+static void record_cpu_prot(unsigned c) {
     /* A delayed or duplicate kick must not rewrite a snapshot after publishing its generation. */
-    if (__atomic_load_n(&p->prot_gen, __ATOMIC_RELAXED) == gen) return;
+    i64 gen = sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)((c << 4) | 2u), -1);
+    if (gen < 0) return;
     u64 cr0, cr3, cr4;
     __asm__ volatile("mov %%cr0, %0; mov %%cr3, %1; mov %%cr4, %2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
-    u64 pregs[7] = {cr0, cr4, rdmsr(0xc0000080u), cr3, cr4_prot_bits, (u64)(uintptr_t)kernel_pml4, kernel_pt0[0]};
-    (void)sk_aln_record_cpu_prot(percpu, sizeof percpu, pregs, sizeof pregs, (i64)p->cpu);
-    __atomic_store_n(&p->prot_gen, gen, __ATOMIC_RELEASE);
+    u64 pregs[7] = {cr0, cr4, (u64)hal_msr_op(0xc0000080u, -1), cr3, ksync[7],
+                    (u64)(uintptr_t)kernel_pml4, kernel_pt0[0]};
+    (void)sk_aln_record_cpu_prot(percpu, sizeof percpu, pregs, sizeof pregs, (i64)c);
+    (void)sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)((c << 4) | 2u), gen);
 }
 static void cpu_init(unsigned c) {
     struct percpu *p = &percpu[c];
@@ -253,7 +266,7 @@ static void cpu_init(unsigned c) {
                     (u64)(uintptr_t)(irq_stacks[c] + sizeof irq_stacks[c]),
                     (u64)(uintptr_t)(nmi_stacks[c] + sizeof nmi_stacks[c])};
     if (sk_aln_init_cpu_tables(gdt[c], sizeof gdt[c], &tss[c], sizeof tss[c], targs, sizeof targs) != 0)
-        panic("init cpu tables");
+        PANIC("init cpu tables");
     const struct table_ptr gdtr = {sizeof gdt[c] - 1, (u64)(uintptr_t)gdt[c]};
     const struct table_ptr idtr = {sizeof idt - 1, (u64)(uintptr_t)idt};
     __asm__ volatile("lgdt %0\n\t"
@@ -274,85 +287,69 @@ static void cpu_init(unsigned c) {
     u64 cr0, cr4;
     __asm__ volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
     cr0 |= 0x1000aull; /* WP | TS | MP */
-    cr4 |= cr4_prot_bits;
+    cr4 |= ksync[7];
     __asm__ volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
-    wrmsr(0xc0000101, (u64)(uintptr_t)p); /* IA32_GS_BASE */
-    wrmsr(0xc0000102, 0);                 /* IA32_KERNEL_GS_BASE: the Ring-3 GS base */
+    (void)hal_msr_op(0, (i64)(uintptr_t)p); /* IA32_GS_BASE=p, IA32_KERNEL_GS_BASE=0 */
     if (sk_aln_lapic_op(LAPIC, LAPIC_LEN, percpu, sizeof percpu, (i64)c, (i64)(uintptr_t)kernel_pml4) != 0)
-        panic("lapic_init");
+        PANIC("lapic_init");
     u64 self, idx;
     __asm__ volatile("mov %%gs:0, %0; mov %%gs:8, %1" : "=r"(self), "=r"(idx));
     p->gs_ok = self == (u64)(uintptr_t)p && idx == c;
 }
-static void start_timer(struct percpu *p, u64 count) {
+static void start_timer(unsigned c, u64 count, i64 mode) {
     /* The caller has interrupts disabled until both the timer and accounting are ready. */
     if (!count || count > 0xffffffffull || lapic_timer(LAPIC, LAPIC_LEN, LVT_PERIODIC | VEC_TIMER, (i64)count) != 0)
-        panic("cannot start LAPIC timer");
-    __atomic_store_n(&p->stopped, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&p->timer_on, 1, __ATOMIC_RELEASE);
+        PANIC("cannot start LAPIC timer");
+    (void)sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)((c << 4) | 1u), mode);
 }
 
 /* ---- Concurrent Ring-0 IRQ & trap handlers (BSP + APs) ---- */
 /* Mask the timer before EOI, then publish stopped with release ordering only after
  * CR3, EOI and per-CPU accounting updates have finished. */
 static void sched_step(u64 *f, int eoi, int is_fault, u64 vec) {
-    u64 t0 = is_fault ? 0 : rdtsc();
+    u64 t0 = is_fault ? 0 : (u64)hal_rdtsc();
     unsigned c = cpu_id();
-    struct percpu *p = &percpu[c];
     u64 cr2 = is_fault ? read_cr2() : 0;
-    spin_lock(&sched_lock);
-    if (is_fault) *(u64 *)(st + ST_CPU(c) + P_CR2) = cr2;
-    else if (c == 0 && sched_deadline && t0 >= sched_deadline) {
-        sched_deadline = 0;
-        __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
-    }
+    spin_lock(0);
+    (void)sk_aln_sched_pre(ksync, sizeof ksync, st, ST_LEN, (i64)(c | ((unsigned)is_fault << 2)),
+                           is_fault ? (i64)cr2 : (i64)t0);
     i64 next = is_fault ? sched_fault(st, ST_LEN, f, CTX_BYTES, c, (i64)vec)
                         : sched_tick(st, ST_LEN, f, CTX_BYTES, c);
-    u64 cr3 = next >= 0 ? *(const u64 *)(st + ST_DOM(next) + D_CR3) : (u64)(uintptr_t)kernel_pml4;
-    spin_unlock(&sched_lock);
-    if (next < -1) panic(is_fault ? "sched_fault rejected the fault" : "sched_tick rejected the scheduler table");
-    int stopping = 0;
-    if (next == -1 && __atomic_load_n((const u64 *)(st + ST_STOP), __ATOMIC_ACQUIRE) != 0 &&
-        __atomic_load_n(&p->timer_on, __ATOMIC_ACQUIRE)) {
+    u64 cr3 = (u64)sk_aln_sched_unlock(ksync, sizeof ksync, st, ST_LEN, next, (i64)(uintptr_t)kernel_pml4);
+    if (next < -1) PANIC("sched leaf rejected the scheduler table");
+    i64 stopping = sk_aln_sched_stop_p(st, ST_LEN, percpu, sizeof percpu, (i64)c, next);
+    if (stopping) {
         lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
-        __atomic_store_n(&p->timer_on, 0, __ATOMIC_RELEASE);
-        stopping = 1;
+        (void)sk_aln_sched_done(percpu, sizeof percpu, (i64)(c | 16u), 0);
     }
-    if (p->cr3 != cr3) {
+    if (percpu[c].cr3 != cr3) {
         write_cr3(cr3);
-        p->cr3 = cr3;
+        percpu[c].cr3 = cr3;
     }
     if (eoi) lapic_eoi(LAPIC, LAPIC_LEN);
-    if (is_fault) ++p->faults;
-    else {
-        p->tick_cycles += rdtsc() - t0;
-        ++p->ticks;
-    }
-    if (stopping) __atomic_store_n(&p->stopped, 1, __ATOMIC_RELEASE);
+    i64 dt = is_fault ? 0 : (i64)((u64)hal_rdtsc() - t0);
+    (void)sk_aln_sched_done(percpu, sizeof percpu, (i64)(c | ((unsigned)is_fault << 2) | ((unsigned)stopping << 3)), dt);
 }
 void trap_dispatch(u64 *f) {
     check_entry_flags();
     unsigned c = cpu_id();
     i64 act = sk_aln_trap_classify(f, CTX_BYTES, percpu, sizeof percpu, (i64)c);
-    if (act == 1) {
-        if (__atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE)) sched_step(f, 1, 0, 0);
-        else lapic_eoi(LAPIC, LAPIC_LEN); /* drop a tick latched before the LVT mask */
-    } else if (act == 2) {
+    if (act == 1) sched_step(f, 1, 0, 0);
+    else if (act == 6) lapic_eoi(LAPIC, LAPIC_LEN); /* drop a tick latched before the LVT mask */
+    else if (act == 2) {
         /* Shootdown IPI: capture the request sequence first (acquire), then its address, flush, and acknowledge
          * exactly that sequence, so an acknowledgement can never cover an address this CPU has not flushed. */
-        u64 seq = __atomic_load_n((const volatile u64 *)(mbox + MB_SEQ), __ATOMIC_ACQUIRE);
-        invlpg(__atomic_load_n((const volatile u64 *)(mbox + MB_VA), __ATOMIC_ACQUIRE));
-        ++percpu[c].shoot_ipis;
-        tlb_ack(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, c, (i64)seq);
-    } else if (act == 3) {
-        ++percpu[c].kicks;
-        record_cpu_prot(&percpu[c]);
+        i64 seq = sk_aln_shoot_prep(mbox, MBOX_LEN, percpu, sizeof percpu, (i64)c);
+        __asm__ volatile("invlpg (%0)" : : "r"(percpu[c].scratch[1]) : "memory");
+        tlb_ack(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, c, seq);
+    } else if (act == 3 || act == 7) {
+        record_cpu_prot(c);
         lapic_eoi(LAPIC, LAPIC_LEN);
-        if (__atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE)) sched_step(f, 0, 0, 0);
+        if (act == 7) sched_step(f, 0, 0, 0);
     } else if (act == 4) {
         sched_step(f, 0, 1, f[F_VEC]);
     } else if (act == 5) {
-        spin_lock(&print_lock);
+        spin_lock(1);
         i64 n = sk_aln_fmt_trap(kout, sizeof kout, f, CTX_BYTES, (i64)read_cr2(), (i64)c);
         if (n > 0) uart_write(kout, (size_t)n <= sizeof kout ? (size_t)n : sizeof kout);
         poweroff(1);
@@ -361,59 +358,29 @@ void trap_dispatch(u64 *f) {
 /* Idle loop of every AP: wakes on IPIs, starts its own LAPIC timer when the BSP posts a new command. */
 _Noreturn void ap_main(u64 apic) {
     check_entry_flags();
-    if (apic == 0 || apic >= MAX_CPUS) panic("AP APIC id out of range");
+    if (apic == 0 || apic >= MAX_CPUS) PANIC("AP APIC id out of range");
     cpu_init((unsigned)apic);
-    struct percpu *p = &percpu[apic];
-    __atomic_store_n(&p->online, 1, __ATOMIC_RELEASE);
+    (void)sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)((apic << 4) | 1u), 0);
     for (;;) {
         __asm__ volatile("sti; hlt; cli" ::: "memory");
-        u64 cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE); /* pairs with start_aps' release store */
-        if (cmd != p->seen_cmd) {
-            if ((cmd & 1) && ((sched_count >> 32) & (1ull << p->cpu))) start_timer(p, sched_count & 0xffffffffu);
-            __atomic_store_n(&p->seen_cmd, cmd, __ATOMIC_RELEASE);
-        }
+        i64 cnt = sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, (i64)((apic << 4) | 1u), 1);
+        if (cnt > 0) start_timer((unsigned)apic, (u64)cnt, 2);
+        else if (cnt < 0) PANIC("AP timer count out of range");
     }
 }
 
-/* ---- Thin BSP hardware-op executor driven by sk_aln_ctrl_step() in smp_kernel_ctrl.aln ---- */
-static i64 exec_atomic(u64 sub, u64 a1, u64 a2) {
-    if (sub <= 5) {
-        if (a1 >= MAX_CPUS) panic("exec_atomic cpu out of range");
-        if (sub == 0) return (i64)__atomic_load_n(&percpu[a1].online, __ATOMIC_ACQUIRE);
-        if (sub == 1) return (i64)__atomic_load_n(&percpu[a1].prot_gen, __ATOMIC_ACQUIRE);
-        if (sub == 2) return (i64)__atomic_load_n(&percpu[a1].stopped, __ATOMIC_ACQUIRE);
-        if (sub == 3) return (i64)__atomic_load_n(&percpu[a1].timer_on, __ATOMIC_ACQUIRE);
-        if (sub == 4) return (i64)__atomic_load_n(&percpu[a1].seen_cmd, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&percpu[a1].stopped, a2, __ATOMIC_RELAXED);
-        return 0;
-    }
-    if (sub == 6) return (i64)__atomic_add_fetch(&prot_req_gen, 1, __ATOMIC_RELEASE);
-    if (sub == 7) { sched_count = a1; __atomic_store_n(&sched_cmd, (sched_cmd | 1) + 2, __ATOMIC_RELEASE); return 0; }
-    if (sub == 8) return (i64)__atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE);
-    if (sub == 9) { __atomic_store_n((u64 *)(st + ST_STOP), a1, __ATOMIC_RELEASE); return 0; }
-    if (sub == 10) { sched_deadline = a1; return 0; }
-    if (sub == 11) return (i64)__atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
-    if (sub == 12) {
-        if (a1 >= ST_ND) panic("exec_atomic dom out of range");
-        return (i64)vread64(DOM_POOL + a1 * DOM_BYTES + 0x4000, 0);
-    }
-    if (sub == 13) { memset(mem_caps, 0, sizeof mem_caps); memset(mem_objs, 0, sizeof mem_objs); }
-    return 0;
-}
+/* ---- Thin BSP twin-leaf & system-instruction executor driven by sk_aln_ctrl_step() ---- */
 static i64 exec_core_leaf(u64 lid, u64 a1, u64 a2, u64 a3, u64 a4) {
-    u8 *objs = a1 ? NETP + NET_OBJS : mem_objs, *caps = a1 ? NETP + NET_CAPS : mem_caps;
+    u8 *objs = a1 ? NETP + NET_OBJS : kmem + 256, *caps = a1 ? NETP + NET_CAPS : kmem;
     if (lid == 0) return vnet_init(VNET, G_VNET_MMIO_SIZE, NETP, NET_LEN);
     if (lid == 1) return vnet_reset(VNET, G_VNET_MMIO_SIZE);
     if (lid == 2) return csum_fold(csum_add(NETP, 64, 60, 8, 0));
     if (lid == 3) return lapic_timer(LAPIC, LAPIC_LEN, (i64)a1, (i64)a2);
     if (lid == 4) return ipi_send(LAPIC, LAPIC_LEN, (i64)a1, (i64)a2);
-    if (lid == 5) {
-        if (a1 >= ST_ND) panic("exec_core_leaf dom out of range");
-        return tlb_map(DOM_POOL + a1 * DOM_BYTES + 0x3000, 4096, (i64)a2, (i64)a3);
-    }
-    if (lid == 6) {
-        if (a1 >= ST_ND) panic("exec_core_leaf dom out of range");
-        return tlb_unmap(DOM_POOL + a1 * DOM_BYTES + 0x3000, 4096, (i64)a2);
+    if (lid == 5 || lid == 6) {
+        if (a1 >= ST_ND) PANIC("exec_core_leaf dom out of range");
+        u8 *pt = DOM_POOL + a1 * DOM_BYTES + 0x3000;
+        return lid == 5 ? tlb_map(pt, 4096, (i64)a2, (i64)a3) : tlb_unmap(pt, 4096, (i64)a2);
     }
     if (lid == 7) return tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)a1, (i64)a2);
     if (lid == 8) return tlb_wait(mbox, MBOX_LEN, (i64)a1, (i64)a2, (i64)a3);
@@ -427,31 +394,21 @@ static i64 exec_core_leaf(u64 lid, u64 a1, u64 a2, u64 a3, u64 a4) {
 static i64 exec_net_poll_loop(void) {
     u64 busy = 0, frames = 0, batches = 0;
     for (;;) {
-        u64 t0 = rdtsc();
+        u64 t0 = (u64)hal_rdtsc();
         i64 n = net_poll(VNET, G_VNET_MMIO_SIZE, NETP, NET_LEN, 32);
         if (n > 0) {
-            busy += rdtsc() - t0;
+            busy += (u64)hal_rdtsc() - t0;
             frames += (u64)n;
             ++batches;
         }
         if (n < 0) return n;
-        if (vread64(NETP, H_STOP)) {
+        if (*(const volatile u64 *)(NETP + H_STOP)) {
             kctx[57] = busy;
             kctx[121] = frames;
             return (i64)batches;
         }
         if (n == 0) pause();
     }
-}
-static void exec_io_test(u64 which) {
-    while (!(in8(0x3fd) & 0x40)) pause();
-    u8 buf[4], *p = buf;
-    size_t n = 2;
-    if (which == 0) (void)in8(0x80);
-    else if (which == 1) (void)in16(0x3f8);
-    else if (which == 2) (void)in8(G_SHUTDOWN_PORT);
-    else if (which == 3) __asm__ volatile("rep insb" : "+D"(p), "+c"(n) : "d"((u16)0x3f8) : "memory");
-    else if (which == 4) out8(0x3fd, 0);
 }
 static _Noreturn void sk_run_bsp(void) {
     struct {
@@ -469,38 +426,33 @@ static _Noreturn void sk_run_bsp(void) {
     u64 b0 = 0, b1 = 0;
     for (;;) {
         if (sk_aln_ctrl_step(kctx, sizeof kctx, bufs[b0].p, bufs[b0].n, bufs[b1].p, bufs[b1].n) != 0)
-            panic("ctrl_step");
+            PANIC("ctrl_step");
         u64 op = kctx[48], a0 = kctx[51], a1 = kctx[52], a2 = kctx[53], a3 = kctx[54], a4 = kctx[55];
         b0 = kctx[49] < 17 ? kctx[49] : 0;
         b1 = kctx[50] < 17 ? kctx[50] : 0;
+        if (op == 20)
+            while (!(hal_com1_status() & 0x40)) pause();
+        i64 hrc = hal_bsp_op(kctx, sizeof kctx);
+        if (hrc == 1) continue;
+        if (hrc == 2) {
+            u8 buf[4], *p = buf;
+            size_t n = 2;
+            __asm__ volatile("rep insb" : "+D"(p), "+c"(n) : "d"((u16)0x3f8) : "memory");
+            kctx[56] = 0;
+            continue;
+        }
         i64 ret = 0;
-        if (op == 1) out8((u16)a0, (u8)a1);
-        else if (op == 2) {
-            i64 n = (i64)a0;
-            if (n > 0) uart_write(kout, (size_t)n <= sizeof kout ? (size_t)n : sizeof kout);
-        } else if (op == 3) {
-            while (!(in8(0x3fd) & 1)) pause();
-            ret = (i64)in8(0x3f8);
-        } else if (op == 4) poweroff((int)a0);
+        if (op == 2) uart_write(kout, a0 <= sizeof kout ? (size_t)a0 : sizeof kout);
+        else if (op == 3) ret = (i64)uart_getc();
+        else if (op == 4) poweroff((int)a0);
         else if (op == 5) {
-            spin_lock(&print_lock);
-            i64 n = (i64)a0;
-            if (n > 0) uart_write(kout, (size_t)n <= sizeof kout ? (size_t)n : sizeof kout);
+            spin_lock(1);
+            uart_write(kout, a0 <= sizeof kout ? (size_t)a0 : sizeof kout);
             poweroff(1);
-        } else if (op == 6) ret = (i64)rdtsc();
-        else if (op == 7) pause();
+        } else if (op == 7) pause();
         else if (op == 8) __asm__ volatile("sti; hlt; cli" ::: "memory");
-        else if (op == 9) {
-            u32 ml, a, b = 0, c = 0, d;
-            __asm__ volatile("cpuid" : "=a"(ml), "=b"(b), "=c"(c), "=d"(d) : "a"(0u));
-            b = c = 0;
-            if (ml >= 7) __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7u), "c"(0u));
-            kctx[90] = ml;
-            kctx[91] = b;
-            kctx[92] = c;
-            ret = (i64)rdmsr(0x1bu);
-        } else if (op == 10) {
-            cr4_prot_bits = a0;
+        else if (op == 10) {
+            ksync[7] = a0;
             u64 cr4;
             __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
             __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 & ~0x80ull) : "memory");
@@ -508,9 +460,9 @@ static _Noreturn void sk_run_bsp(void) {
             write_cr3((u64)(uintptr_t)kernel_pml4);
         } else if (op == 11) {
             cpu_init(0);
-            percpu[0].online = 1;
+            (void)sk_aln_sync_op(ksync, sizeof ksync, percpu, sizeof percpu, 1, 0);
         } else if (op == 12) {
-            record_cpu_prot(&percpu[0]);
+            record_cpu_prot(0);
             kctx[96] = kernel_pml4[0];
             kctx[70] = kernel_pdpt[0];
             kctx[71] = kernel_pdpt[3];
@@ -518,15 +470,18 @@ static _Noreturn void sk_run_bsp(void) {
             u64 cr4;
             __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
             ret = (i64)cr4;
-        } else if (op == 14) start_timer(&percpu[0], a0);
+        } else if (op == 14) start_timer(0, a0, 3);
         else if (op == 15) {
-            if (a0) spin_lock(&sched_lock);
-            else spin_unlock(&sched_lock);
-        } else if (op == 16) ret = exec_atomic(a0, a1, a2);
-        else if (op == 17) ret = exec_core_leaf(a0, a1, a2, a3, a4);
+            if (a0) spin_lock(0);
+            else spin_unlock(0);
+        } else if (op == 16) {
+            void *aux = a0 == 9 ? (void *)st : (a0 == 12 ? (void *)DOM_POOL : (a0 == 13 ? (void *)kmem : (void *)percpu));
+            i64 alen = a0 == 9 ? ST_LEN : (a0 == 12 ? DOM_POOL_LEN : (a0 == 13 ? (i64)sizeof kmem : (i64)sizeof percpu));
+            if (sk_aln_exec_atomic(ksync, sizeof ksync, aux, alen, kctx, sizeof kctx) != 0) PANIC("exec_atomic");
+            continue;
+        } else if (op == 17) ret = exec_core_leaf(a0, a1, a2, a3, a4);
         else if (op == 18) ret = exec_net_poll_loop();
         else if (op == 19) __asm__ volatile("int $2" ::: "memory");
-        else if (op == 20) exec_io_test(a0);
         kctx[56] = (u64)ret;
     }
 }
@@ -539,7 +494,7 @@ _Noreturn void kernel_main(void) {
                                           isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31};
     const u64 misc[5] = {(u64)(uintptr_t)isr_other, (u64)(uintptr_t)isr_48, (u64)(uintptr_t)isr_64,
                          (u64)(uintptr_t)isr_65, (u64)(uintptr_t)isr_255};
-    if (sk_aln_init_idt(idt, sizeof idt, exc, sizeof exc, misc, sizeof misc) != 0) panic("init IDT");
+    if (sk_aln_init_idt(idt, sizeof idt, exc, sizeof exc, misc, sizeof misc) != 0) PANIC("init IDT");
     u64 syms[24] = {(u64)(uintptr_t)__kernel_text_start, (u64)(uintptr_t)__kernel_text_end,
                     (u64)(uintptr_t)__kernel_ro_end,     (u64)(uintptr_t)__alien_leaves_vma,
                     (u64)(uintptr_t)__alien_leaves_end,  (u64)(uintptr_t)kernel_pt0,

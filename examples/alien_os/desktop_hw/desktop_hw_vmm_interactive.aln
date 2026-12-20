@@ -4,16 +4,10 @@
 
 (module desktop_hw_vmm_interactive
   (import desktop_hw_vmm_posix :as posix)
+  (import desktop_hw_vmm_snap :as snap)
   (import desktop_hw_vmm_mmio :as mmio)
   (export Ist ist-new ist-free ist-load-script interactive-poll! check-watchdog quit-requested?)
 
-  (extern-c c-snap-stat "dhw_snap_stat" ((ss c-ptr) (field i32)) -> u64)
-  (extern-c c-snap-submit "dhw_snap_submit"
-    ((ss c-ptr) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
-  (extern-c c-snap-poll "dhw_snap_poll_done"
-    ((ss c-ptr) (out-gen c-ptr) (out-name c-ptr) (cap u64)) -> i32)
-  (extern-c c-snap-stall "dhw_snap_set_stall" ((ss c-ptr) (kind i32) (ms i32)) -> i32)
-  (extern-c c-snap-active "dhw_snap_is_active" ((ss c-ptr)) -> i32)
   (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 
   ;; Typed Pure-Alien interactive state holding zero-GC raw buffers and streaming script buffer.
@@ -248,15 +242,15 @@
            (send-reply! m is st "(err bad_wait)\n")
            (progn (reg-set st 0 3) (reg-set st 8 (TokI64-val rt)) t))))
       ((equal line "WAIT_SNAP")
-       (if (not (fx= (c-snap-active is) 0)) (reg-set st 0 4) t))
+       (if (snap/snap-is-active? is) (reg-set st 0 4) t))
       ((equal line "WAIT_SNAP_POST_LOAD")
        (let ((pt (reg-get st 40)))
          (reg-set st 0 5)
-         (reg-set st 8 (if (fx> pt 0) pt (fx+ (as-fx (c-snap-stat is 1)) 1)))
+         (reg-set st 8 (if (fx> pt 0) pt (fx+ (snap/snap-stat is 1) 1)))
          t))
       ((equal line "STATUS")
        (send-reply! m is st
-         (cat "(ok status sak_gen=" (str (c-snap-stat is 0))
+         (cat "(ok status sak_gen=" (str (snap/snap-stat is 0))
               " locked_gen=" (str (mmio/mmio-is-get m 88))
               " flushes=" (str (mmio/mmio-gpu-get m 0))
               " dropped_flushes=" (str (mmio/mmio-gpu-get m 1))
@@ -265,19 +259,19 @@
               " route_drop=" (str (mmio/mmio-is-get m 120))
               " fifo=" (str (mmio/mmio-is-get m 8))
               " eintr=" (str (mmio/mmio-is-get m 200))
-              " snap_post_load_hits=" (str (c-snap-stat is 1)) ")\n")))
+              " snap_post_load_hits=" (str (snap/snap-stat is 1)) ")\n")))
       ((starts-with? line "SNAP ")
        (let ((nm (sub line 5 (len line))))
          (cond
            ((not (valid-snap-name? nm)) (send-reply! m is st "(err bad_snap_name)\n"))
-           ((= (c-snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
+           ((fx= (snap/snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
            ((or (not (fx= (mmio/mmio-is-get m 96) 0))
                 (fx= (mmio/mmio-gpu-have-scanout m) 0)
-                (not (fx= (mmio/mmio-gpu-sak-gen m) (as-fx (c-snap-stat is 0)))))
+                (not (fx= (mmio/mmio-gpu-sak-gen m) (snap/snap-stat is 0))))
             (send-reply! m is st "(err snap_pending_lock)\n"))
            (t
-            (let ((rc (c-snap-submit is (mmio/mmio-gpu-sak-gen m)
-                                     (mmio/mmio-gpu-scanout-rgb m) nm)))
+            (let ((rc (snap/snap-submit! is (mmio/mmio-gpu-sak-gen m)
+                                         (mmio/mmio-gpu-scanout-rgb m) nm)))
               (cond
                 ((fx= rc -1) (send-reply! m is st "(err no_snap_dir)\n"))
                 ((fx= rc -2) (send-reply! m is st "(err snap_pending_lock)\n"))
@@ -296,12 +290,12 @@
            ((or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line)))
                 (fx> (TokI64-val rm) 2000))
             (send-reply! m is st "(err bad_stall)\n"))
-           ((= (c-snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
+           ((fx= (snap/snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
            (t
             (let ((kd (cond ((equal (TokStr-val rk) "pre_linkat") 1)
                             ((equal (TokStr-val rk) "post_load") 2) (t 0))))
               (if (fx= kd 0) (send-reply! m is st "(err bad_stall)\n")
-                (progn (c-snap-stall is kd (TokI64-val rm)) (send-reply! m is st "(ok stalled)\n"))))))))
+                (progn (snap/snap-set-stall! is kd (TokI64-val rm)) (send-reply! m is st "(ok stalled)\n"))))))))
       ((equal line "QUIT")
        (reg-set st 0 0) (mmio/mmio-is-set! m 144 1) (send-reply! m is st "(ok quit)\n"))
       (t (send-reply! m is st "(err unknown_cmd)\n"))))
@@ -342,10 +336,10 @@
   (def- check-snap-completion ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let* ((gen-ptr (ffi-ptr-add (Ist-regs st) 56))
            (nbuf (Ist-nbuf st))
-           (res (c-snap-poll is gen-ptr nbuf 96)))
+           (res (snap/snap-poll-done! is gen-ptr nbuf 96)))
       (if (fx= res 0) t
         (let* ((jgen (fxor (ffi-read-u16 gen-ptr 0) (fxshl (ffi-read-u16 gen-ptr 2) 16)))
-               (cgen (as-fx (c-snap-stat is 0)))
+               (cgen (snap/snap-stat is 0))
                (nm0 (ffi-read-cstr nbuf 96))
                (nm (if (null nm0) "" nm0))
                (reply
@@ -353,7 +347,7 @@
                    ((and (fx= res 1) (fx= jgen cgen)) (cat "(ok snap " nm " " (str jgen) ")\n"))
                    ((fx= res 2) "(err snap_exists)\n")
                    ((or (fx= res 3) (and (fx= res 1) (not (fx= jgen cgen))))
-                    (progn (if (fx= res 1) (posix/unlink-at (as-fx (c-snap-stat is 3)) nm) nil)
+                    (progn (if (fx= res 1) (posix/unlink-at (snap/snap-stat is 3) nm) nil)
                            "(err snap_aborted_by_sak)\n"))
                    (t "(err snap_io)\n"))))
           (reg-set st 40 0)
@@ -385,7 +379,7 @@
                     (send-reply! m is st (cat "(ok route " (str ro) " " (str (mmio/mmio-is-get m 120)) ")\n")))
              t)))
         ((fx= wk 5)
-         (if (fx>= (as-fx (c-snap-stat is 1)) wt)
+         (if (fx>= (snap/snap-stat is 1) wt)
            (progn (reg-set st 0 0) (send-reply! m is st "(ok snap_post_load)\n"))
            t))
         (t t))))

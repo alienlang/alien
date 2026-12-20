@@ -2,16 +2,22 @@
 ;;; Unix-socket I/O helpers for desktop_hw_vmm (using 3 thin non-variadic C openat/stat shims).
 
 (module desktop_hw_vmm_posix
-  (export now-ns now-ns-into close-fd path-exists? open-dir validate-safe-dir
+  (export get-errno now-ns now-ns-into close-fd path-exists? open-dir open-kvm-dev validate-safe-dir
           read-reg-nofollow read-exact-nofollow blk-load-at atomic-write-at
-          write-ppm-p6 err-str unlink-at raise-sigalrm
+          write-ppm-p6 write-stdout-raw err-str unlink-at raise-sigalrm
           sock-accept! sock-read! sock-send-all! sock-bind-in-dir!)
 
   (extern-c c-openat-nv "dhw_openat_nv" ((dirfd i32) (path c-str) (kind i32) (err-out c-ptr)) -> i32)
   (extern-c c-fstat-info "dhw_fstat_info" ((fd i32) (sz-out c-ptr) (err-out c-ptr)) -> i32)
   (extern-c c-lstat-exists "dhw_lstat_exists" ((path c-str)) -> i32)
-  (extern-c c-bind-unix "dhw_bind_unix_in_dir" ((dfd i32) (base c-str)) -> i32)
-  (extern-c c-accept-peer "dhw_accept_peercred" ((lfd i32)) -> i32)
+  (extern-c c-socket "socket" ((dom i32) (ty i32) (proto i32)) -> i32)
+  (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (alen u32)) -> i32)
+  (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
+  (extern-c c-accept4 "accept4" ((fd i32) (addr c-ptr) (alen c-ptr) (flags i32)) -> i32)
+  (extern-c c-getsockopt "getsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len c-ptr)) -> i32)
+  (extern-c c-fchdir "fchdir" ((fd i32)) -> i32)
+  (extern-c c-umask "umask" ((mask u32)) -> u32)
+  (extern-c c-geteuid "geteuid" () -> u32)
   (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
@@ -27,7 +33,7 @@
   (extern-c c-raise "raise" ((sig i32)) -> i32)
 
   ;; Read thread-local POSIX errno via __errno_location.
-  (def- get-errno () -> i64 !ffi (ffi-read-i32 (c-errno-loc) 0))
+  (def get-errno () -> i64 !ffi (ffi-read-i32 (c-errno-loc) 0))
 
   ;; Convert POSIX errno integer into a non-null diagnostic string via strerror.
   (def err-str ((e i64)) -> str !ffi
@@ -71,6 +77,14 @@
       (ffi-free-buf eb 4)
       (if (fx< fd 0) (fx- 0 (if (fx> e 0) e 1)) fd)))
 
+  ;; Open KVM device node with O_RDWR|O_CLOEXEC (kind=5); returns (cons fd errno).
+  (def open-kvm-dev ((dev str)) -> (pair i64 i64) !ffi
+    (let* ((eb (ffi-alloc-buf 4))
+           (fd (c-openat-nv -1 dev 5 eb))
+           (e (ffi-read-i32 eb 0)))
+      (ffi-free-buf eb 4)
+      (cons fd e)))
+
   ;; Validate path is a real directory owned by current euid and not group/world-writable; returns fd or -1.
   (def validate-safe-dir ((path str)) -> i64 !ffi
     (if (fx= (len path) 0)
@@ -85,7 +99,28 @@
 
   ;; Bind and listen on an anchored AF_UNIX socket inside validated directory fd dfd; returns lfd or -1.
   (def sock-bind-in-dir! ((dfd i64) (base str)) -> i64 !ffi
-    (c-bind-unix dfd base))
+    (let ((blen (len base)))
+      (if (or (fx< dfd 0) (fx= blen 0) (fx>= blen 108))
+        -1
+        (let ((lfd (c-socket 1 526337 0)))
+          (if (fx< lfd 0)
+            -1
+            (let ((saved-cwd (open-dir ".")))
+              (if (or (fx< saved-cwd 0) (not (fx= (c-fchdir dfd) 0)))
+                (progn (close-fd saved-cwd) (close-fd lfd) -1)
+                (let* ((addr (ffi-alloc-buf 112))
+                       (_ (ffi-write-u16 addr 0 1))
+                       (_ (ffi-write-bytes (ffi-ptr-add addr 2) blen base))
+                       (_ (ffi-write-u8 addr (fx+ 2 blen) 0))
+                       (old-um (c-umask 127))
+                       (brc (c-bind lfd addr 110))
+                       (_ (c-umask old-um))
+                       (chc (c-fchdir saved-cwd)))
+                  (ffi-free-buf addr 112)
+                  (close-fd saved-cwd)
+                  (if (or (not (fx= brc 0)) (not (fx= chc 0)) (not (fx= (c-listen lfd 4) 0)))
+                    (progn (if (fx= brc 0) (c-unlinkat dfd base 0) 0) (close-fd lfd) -1)
+                    lfd)))))))))
 
   ;; Read exactly n bytes from fd into buf[off..n) retrying on EINTR; returns 0 or errno.
   (def- read-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> i64 !ffi
@@ -195,6 +230,10 @@
           (c-close fd)
           (fx= w2 0)))))
 
+  ;; Write n raw bytes from pointer buf directly to stdout (fd 1) retrying on EINTR.
+  (def write-stdout-raw ((buf int) (n i64)) -> bool !ffi
+    (fx= (write-all-loop 1 buf 0 n) 0))
+
   ;; Poll one fd for events mask with timeout ms; returns (cons poll-rc revents).
   (def- poll-one ((fd i64) (events i64) (timeout-ms i64)) -> (pair i64 i64) !ffi
     (let ((pfd (ffi-alloc-buf 8)))
@@ -213,7 +252,18 @@
       (let ((pr (poll-one lfd 1 0)))
         (if (or (fx<= (car pr) 0) (fx= (fxand (cdr pr) 1) 0))
           -1
-          (c-accept-peer lfd)))))
+          (let ((cfd (c-accept4 lfd 0 0 526336)))
+            (if (fx< cfd 0)
+              -1
+              (let* ((buf (ffi-alloc-buf 16))
+                     (_ (ffi-write-i32 buf 12 12))
+                     (rc (c-getsockopt cfd 1 17 buf (ffi-ptr-add buf 12)))
+                     (uid (ffi-read-u32 buf 4))
+                     (euid (c-geteuid)))
+                (ffi-free-buf buf 16)
+                (if (and (fx= rc 0) (fx= uid euid))
+                  cfd
+                  (progn (close-fd cfd) -1)))))))))
 
   ;; Nonblocking socket read into buf[0..cap); returns >0 bytes, 0 wouldblock, or -1 on EOF/error.
   (def sock-read! ((cfd i64) (buf int) (cap i64)) -> int !ffi

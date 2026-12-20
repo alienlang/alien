@@ -34,6 +34,8 @@
         "smp-isa.elf" "smp-isa.elf.map" "smp-isa.S" "smp-isa.x64.airdump" "smp-isa.o"
         "smp-kernel-leaves.elf" "smp-kernel-leaves.elf.map" "smp-kernel-leaves.S"
         "smp-kernel-leaves.x64.airdump" "smp-kernel-leaves.o"
+        "smp-hal-isa.elf" "smp-hal-isa.elf.map" "smp-hal-isa.S"
+        "smp-hal-isa.x64.airdump" "smp-hal-isa.o"
         "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.o"
         "smp_kernel.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
@@ -61,6 +63,7 @@
                                  (read-file (src "net_emit.aln")) "\n"
                                  (read-file (src "smp_kernel_ctrl.aln")) "\n"
                                  (read-file (src "smp_kernel_leaves.aln")) "\n"
+                                 (read-file (src "smp_hal_isa.aln")) "\n"
                                  (read-file (src "kvm_vmm_leaves.aln")) "\n")))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                        "--aln-file-arg" emit-src "--out-elf" exe)
@@ -73,6 +76,9 @@
          (emit-call exe "xa-sn-emit-sk" (list (cat work "/smp-kernel-leaves.elf")
                                               (cat work "/smp-kernel-leaves.S")
                                               (cat work "/smp-kernel-leaves.x64.airdump")))
+         (emit-call exe "xa-sn-emit-hal" (list (cat work "/smp-hal-isa.elf")
+                                               (cat work "/smp-hal-isa.S")
+                                               (cat work "/smp-hal-isa.x64.airdump")))
          (emit-call exe "xa-sn-emit-vmm" (list (cat work "/kvm-vmm-leaves.elf")
                                                (cat work "/kvm-vmm-leaves.S")
                                                (cat work "/kvm-vmm-leaves.x64.airdump"))))))
@@ -323,11 +329,15 @@
 
 ;; Links the same entry stubs and kernel glue against the Alien-S blob and against the C twin.
 (def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
-  (let ((lds (src "kernel.ld"))
-        (base (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"))
-        (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 59 "sk x86-64")))
-    (if (fx> (len sk-err) 0)
-      (progn (print-err (cat "FAIL: sk MIR gate: " sk-err)) nil)
+  (let* ((lds (src "kernel.ld"))
+         (base (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"))
+         (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 69 "sk x86-64"))
+         (hal-p (cat work "/smp-hal-isa.x64.airdump"))
+         (hal-err (if (fx> (len sk-err) 0) sk-err
+                    (let ((hp (verify-dump "build/alien-ir-verify" hal-p nil 8 "hal ISA x86-64")))
+                      (if (fx> (len hp) 0) hp (verify-isa-unpriv-reject "build/alien-ir-verify" hal-p))))))
+    (if (fx> (len hal-err) 0)
+      (progn (print-err (cat "FAIL: sk/hal MIR gate: " hal-err)) nil)
       (and (run-ok (append (list cc "-O2") (kflags) (list "-c" (src "smp_kernel.c") "-o" (cat work "/smp_kernel.o")))
                    120)
            (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
@@ -336,20 +346,23 @@
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-isa.o") (cat work "/smp-isa.S")) 120)
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-kernel-leaves.o")
                          (cat work "/smp-kernel-leaves.S")) 120)
+           (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-hal-isa.o") (cat work "/smp-hal-isa.S")) 120)
            (run-ok (append base (list "-T" lds "-o" (cat work "/smpnet-aos.elf") (cat work "/smp_entry.o")
                                       (cat work "/smp_kernel.o") (cat work "/smp-net-leaves.o")
-                                      (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")))
+                                      (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")
+                                      (cat work "/smp-hal-isa.o")))
                    120)
            (run-ok (append base (list "--defsym=__alien_leaves_vma=0x4000c0" "-T" lds "-o" (cat work "/smpnet-c.elf")
                                       (cat work "/smp_entry.o") (cat work "/smp_kernel.o") (cat work "/net_c.o")
-                                      (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")))
+                                      (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")
+                                      (cat work "/smp-hal-isa.o")))
                    120)))))
 
 ;; Host programs: the multi-vCPU Pure-Alien VMM + freestanding VMM leaves + thin C shims and Linux baselines.
 (def- build-host ((work str) (cc str) (as str)) -> bool (!fs-ro !io !exec)
   (let ((aln-o (cat work "/kvm_smp_net_aln.o"))
         (vmm-o (cat work "/kvm-vmm-leaves.o"))
-        (vmm-err (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.x64.airdump") t 6 "vmm x86-64")))
+        (vmm-err (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.x64.airdump") t 13 "vmm x86-64")))
     (if (fx> (len vmm-err) 0)
       (progn (print-err (cat "FAIL: vmm MIR gate: " vmm-err)) nil)
       (and (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
