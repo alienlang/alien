@@ -412,8 +412,18 @@ def main():
     else:
         raise SystemExit(f"ERROR: unsupported --device {args.device!r}")
     torch.manual_seed(0)
+    gpu_name = "cpu"
+    cc = "cpu"
+    cuda_ver = str(torch.version.cuda or "none")
+    if args.device == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        gpu_name = props.name
+        cc = f"sm_{props.major}{props.minor}"
     res = {
         "device": str(dev),
+        "gpu": gpu_name,
+        "compute_capability": cc,
+        "cuda_version": cuda_ver,
         "torch_version": torch.__version__.split("+")[0],
         "dlrm": run_dlrm_parity(args.workdir, dev),
         "hstu": run_hstu_parity(args.workdir, dev),
