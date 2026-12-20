@@ -2174,8 +2174,9 @@ typedef void (*RtWpEpiFn)(const void *ctx, int64_t m, int64_t c0, int64_t c1);
  * pages (MADV_HUGEPAGE; a no-op where THP is "never" or off Linux). Decode GEMVs stream every pack
  * once per token: on 4 KiB pages each page boundary stops the hardware streamer and costs a page
  * walk, which held M = 1 Q8_0 / BF16 decode about 35% below DRAM bandwidth on Genoa hosts whose THP
- * mode is "madvise". Only the page-aligned interior of packs of at least 4 MiB is advised, so small
- * buffers never split mappings; the hint changes placement only, never contents. */
+ * mode is "madvise". Only the page-aligned interior of buffers of at least 2 MiB (both weight packs
+ * and large rt_host_alloc blocks) is advised, so small buffers never split mappings; the hint
+ * changes placement only, never contents. */
 #define RT_WP_HUGE_MIN_BYTES ((size_t)2 << 20)
 static void rt_wp_hugepage_hint(void *p, size_t bytes) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)

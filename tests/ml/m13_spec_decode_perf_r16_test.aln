@@ -730,15 +730,53 @@
   (let* ((src (sh/path-join dir (cat "trap_fast_" tag ".c")))
          (out (sh/path-join dir (cat "rt_trap_fast_" tag)))
          (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
-                                  "#include <fenv.h>\n#include <immintrin.h>\nint feenableexcept(int);\n"
+                                  "#include <fenv.h>\n"
+                                  "#if defined(__x86_64__) || defined(__i386__)\n#include <immintrin.h>\n#endif\n"
+                                  "int feenableexcept(int);\n"
                                   "int main(int argc, char **argv) {\n"
-                                  "    if (getenv(\"ALIEN_TEST_FTZ_DAZ\")) _mm_setcsr(_mm_getcsr() | 0x8040u);\n"
+                                  "    if (getenv(\"ALIEN_TEST_FTZ_DAZ\")) {\n"
+                                  "#if defined(__x86_64__) || defined(__i386__)\n"
+                                  "        _mm_setcsr(_mm_getcsr() | 0x8040u);\n"
+                                  "#elif defined(__aarch64__)\n"
+                                  "        unsigned long long fpcr = 0;\n"
+                                  "        __asm__ __volatile__(\"mrs %0, fpcr\" : \"=r\"(fpcr));\n"
+                                  "        fpcr |= (1ULL << 24);\n"
+                                  "        __asm__ __volatile__(\"msr fpcr, %0\" :: \"r\"(fpcr));\n"
+                                  "#endif\n"
+                                  "    }\n"
                                   "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
                                   "    return rt_daemon_main(argc, argv);\n}\n")))
          (rc (sh/exec-cmd (list cc "-std=c11" opt "-march=native" "-ffp-contract=fast" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml")
                                 src "-o" out "-pthread" "-ldl" "-lm") "")))
     (if (fx= (at rc 0) 0) out (error (cat "trap-fast daemon build failed (" tag "): " (at rc 2))))))
+
+;; Builds M=4 x K=64 activations: two copies of [1.0f, 0x1p-30f, 30 zeroes] per row for FP64 fallback cancellation.
+(def- make-fp64-cancel-a4-loop ((v !f32-vec) (i i64)) -> !f32-vec
+  (if (fx>= i 256) v
+    (let* ((m32 (fxmod i 32))
+           (val (cond ((fx= m32 0) 1.0) ((fx= m32 1) 9.313225746154785e-10) (t 0.0)))
+           ((v2 !f32-vec) (put v i val)))
+      (make-fp64-cancel-a4-loop v2 (fx+ i 1)))))
+
+;; Regresses M=4, N=1, K=64 FP64-fallback exact cancellation (sc=+-0x1.000002p+48f, non-contracting FP64).
+(def- check-wpq4-fp64-cancel! ((ts rt/RtSession) (tag str) (do-pack bool)) -> bool (!io !fs !net !try)
+  (if (not do-pack) t
+    (let* ((a4 (let (((v !f32-vec) (f32-vec-make 256 0.0))) (make-fp64-cancel-a4-loop v 0)))
+           (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 281475010265088.0 -281475010265088.0)))
+           (qw (u8-vec-make 32 255))
+           (ha4 (assert-ok "fc ha4" (rt/rt-upload-f32 ts a4)))
+           (hqw (assert-ok "fc hqw" (rt/rt-upload-bytes ts 'u8 32 qw)))
+           (hsc (assert-ok "fc hsc" (rt/rt-upload-f32 ts sc)))
+           (wp (car (assert-ok "fc wp" (rt/rt-batch-run ts nil '(0)
+                      (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 64"))))))
+           (rp4 (car (assert-ok "fc rp4" (rt/rt-batch-run ts nil '(0)
+                      (list (cat "QGEMM q4_g32 h:" (str ha4) " h:" (str hqw) " h:" (str hsc) " 4 1 64"))))))
+           (vp4 (assert-ok "fc vp4" (rt/rt-download-f32 ts rp4))))
+      (assert-eq (cat tag " fp64-cancel packed row0 exact +0.0f") 0 (bc/f32-to-bits (at vp4 0)))
+      (assert-eq (cat tag " fp64-cancel packed row3 exact +0.0f") 0 (bc/f32-to-bits (at vp4 3)))
+      (free-all-hs! ts (list rp4 wp hsc hqw ha4))
+      t)))
 
 ;; Builds M=4 x K=64 near-cancellation activations: each row starts with 1.001e37f followed by 63 x 1e37f.
 (def- make-near-cancel-a4-loop ((v !f32-vec) (i i64)) -> !f32-vec
@@ -850,7 +888,10 @@
     ;; M=5, N=1, K=64 safe-scale exact cancellation (power-of-2 & non-power-of-2) -> exact +0.0f.
     (check-wpq4-safe-cancel! ts (cat tag " p2") 281474976710656.0 t do-pack)
     (check-wpq4-safe-cancel! ts (cat tag " np2") 281475010265088.0 nil do-pack)
-    ;; Unpacked VNNI draft prefill at K=640 (no resident pack, M=4) on zero projections with extreme A or SW.
+    ;; M=4, N=1, K=64 FP64-fallback non-contracting cancellation under Clang -ffp-contract=fast -> exact +0.0f.
+    (check-wpq4-fp64-cancel! ts tag do-pack)
+    ;; Unpacked VNNI/FP32 draft prefill at K=640 (no resident pack, M=4): gated on AVX-512 q4_g32 spec support,
+    ;; verifying exact baseline-KV parity under live FP traps for extreme A/SW, canceling 0xff gate, and 1e38/1e-38.
     (let* ((cfg (mdl/make-infermodelconfig 'llama 2 20 20 640 32 32 8 16 1.0e-5 10000.0 0 '(7) nil))
            (p0 (llama/llama-init-params (llama/make-llamaconfig 8 640 32 2 20 20 16 1.0e-5 10000.0 nil) 69))
            (o640 (ten/tensor-full '(640) 'f32 1.0))
@@ -858,16 +899,28 @@
                                   "model.layers.0.input_layernorm.weight" o640)
                              "model.layers.0.self_attn.o_proj.weight" (ten/tensor-full '(640 640) 'f32 0.0))
                         "model.layers.1.input_layernorm.weight" o640))
-           (p-ea (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e37)))
-           (p-es (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e5)))
-           (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
-                                        255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
-           (ks (run-compact-extreme-kv! ts cfg p-es p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e37)
-                                        255 (f32-vec-make 640 1.0e-5) 255 (f32-vec-make 640 1.0) nil))
-           (da (f32-max-diff ka ka 0 0.0))
-           (ds (f32-max-diff ks ks 0 0.0)))
-      (assert-true (cat tag " unpacked vnni K=640 extreme A finite") (f64= da 0.0))
-      (assert-true (cat tag " unpacked vnni K=640 extreme SW finite") (f64= ds 0.0)))
+           (p-ref (put p-base "model.layers.0.post_attention_layernorm.weight" o640))
+           (ref-opt (run-compact-extreme-kv-opt! ts cfg p-ref p0 '(1 2 3 4) 136 (f32-vec-make 640 0.0)
+                                                 255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) nil)))
+      (if (null ref-opt)
+        (print (cat "  [SKIP] " tag " unpacked K=640 q4_g32 spec: UNSUPPORTED on non-AVX-512 build"))
+        (let* ((kref (car ref-opt))
+               (p-ea (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e37)))
+               (p-es (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e5)))
+               (p-e38 (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e38)))
+               (gsc-alt (let (((v !f32-vec) (f32-vec-make 640 0.0))) (alt-f32-loop v 0 640 1.0e5 -1.0e5)))
+               (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
+                                            255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
+               (ks (run-compact-extreme-kv! ts cfg p-es p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e37)
+                                            255 (f32-vec-make 640 1.0e-5) 255 (f32-vec-make 640 1.0) nil))
+               (kc (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 255 gsc-alt
+                                            255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
+               (kt (run-compact-extreme-kv! ts cfg p-e38 p0 '(1 2 3 4) 255 (f32-vec-make 640 1.0e-38)
+                                            136 (f32-vec-make 640 1.0e-38) 255 (f32-vec-make 640 1.0) nil)))
+          (assert-true (cat tag " unpacked K=640 extreme A == ref") (f64= (f32-max-diff kref ka 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 extreme SW == ref") (f64= (f32-max-diff kref ks 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 extreme cancel 0xff == ref") (f64= (f32-max-diff kref kc 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 extreme 1e38/1e-38 == ref") (f64= (f32-max-diff kref kt 0 0.0) 0.0)))))
     ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
     (let* ((a4 (f32-vec-make 256 1.0e37))
            (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
@@ -1462,6 +1515,41 @@
 
 ;; Runs one 2-layer CPU_LLAMA_SPEC_RUN step (decode when prompt=nil, prefill otherwise) with custom L0 MLP scales,
 ;; returning Layer-1 K floats for packed (use-wp=t -> rt_ls_wpq4_panel_compact) or unpacked.
+;; Like run-compact-extreme-kv!, returning nil on ERR_UNSUPPORTED (non-AVX-512 build) and failing on other errors.
+(def- run-compact-extreme-kv-opt! ((s8 rt/RtSession) (cfg mdl/InferModelConfig) (p-draft (map str ten/Tensor))
+                                   (p-tgt (map str ten/Tensor)) (prompt (list i64)) (gb i64) (gsc f32-vec)
+                                   (ub i64) (usc f32-vec) (db i64) (dsc f32-vec)
+                                   (use-wp bool)) -> (list f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((d (mdl/infermodelconfig-d-model cfg)) (ff (mdl/infermodelconfig-d-ff cfg))
+         (ed (assert-ok "rcxo ed" (eng/infer-engine-init-live! s8 cfg p-draft 'q4_g32 4 8 nil)))
+         (et (assert-ok "rcxo et" (eng/infer-engine-init-live! s8 cfg p-tgt 'none 4 8 nil)))
+         (wd (car (eng/inferengine-weight-snaps ed))) (wt (car (eng/inferengine-weight-snaps et)))
+         (o1 (override-q4-weight! s8 (eng/weightsnapshot-weights wd) "model.layers.0.mlp.gate_proj.weight" ff d gb gsc))
+         (o2 (override-q4-weight! s8 (car o1) "model.layers.0.mlp.up_proj.weight" ff d ub usc))
+         (o3 (override-q4-weight! s8 (car o2) "model.layers.0.mlp.down_proj.weight" d ff db dsc))
+         (mw-ov (car o3))
+         (ex-hs (append (cdr o1) (append (cdr o2) (cdr o3))))
+         (pks (if use-wp (wpack-q4-layers! s8 mw-ov cfg 0 2 nil) nil))
+         (plen (len prompt))
+         (res (sf/spec-run-in-daemon! s8 mw-ov (eng/weightsnapshot-plan wd)
+                (eng/inferengine-k-pools ed) (eng/inferengine-v-pools ed) '(0 1) 8 0 prompt
+                (eng/weightsnapshot-weights wt) (eng/weightsnapshot-plan wt)
+                (eng/inferengine-k-pools et) (eng/inferengine-v-pools et) '(0 1) 8 plen nil 0 plen '(7) 1 3))
+         (out (cond
+                ((and (pairp res) (eq (car res) 'ok))
+                 (let ((_dr (assert-true "rcxo drafted > 0" (fx> (nth 2 (cdr res)) 0))))
+                   (list (assert-ok "rcxo dl k1" (rt/rt-download-f32 s8 (nth 1 (eng/inferengine-k-pools ed)))))))
+                ((and (pairp res) (eq (car res) 'fallback)) nil)
+                ((and (pairp res) (eq (car res) 'err) (stringp (cdr res))
+                      (or (strx/contains (cdr res) "UNSUPPORTED") (strx/contains (cdr res) "AVX-512")))
+                 nil)
+                (t (error (cat "rcxo spec run failed: " (format-sexp res)))))))
+    (free-all-hs! s8 pks)
+    (free-all-hs! s8 ex-hs)
+    (assert-ok "td" (eng/infer-engine-teardown! ed))
+    (assert-ok "td" (eng/infer-engine-teardown! et))
+    out))
+
 (def- run-compact-extreme-kv! ((s8 rt/RtSession) (cfg mdl/InferModelConfig) (p-draft (map str ten/Tensor))
                                (p-tgt (map str ten/Tensor)) (prompt (list i64)) (gb i64) (gsc f32-vec)
                                (ub i64) (usc f32-vec) (db i64) (dsc f32-vec)

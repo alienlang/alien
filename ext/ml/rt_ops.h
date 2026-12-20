@@ -10583,13 +10583,34 @@ static inline double rt_dot_q4_group_f64(const float *a, const uint8_t *w, int64
 }
 
 /* Retry an exceptional result from scratch, including cross-group cancellation. */
+/* Non-contracting scalar FP64 multiply so exact opposite-sign groups cancel to +0.0f under -ffp-contract=fast. */
+static inline double rt_f64_mul_nc(double a, double b) {
+    double p = a * b;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__("" : "+x"(p));
+#elif defined(__aarch64__)
+    __asm__("" : "+w"(p));
+#elif defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+g"(p));
+#endif
+    return p;
+}
+
+/* True when |x| == 0 or |x| in [2^-48, 2^48], so FP32 scale products and <= 65536 groups cannot overflow. */
+static inline bool rt_wpq4_scale_f32_safe(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u &= 0x7FFFFFFFu;
+    return u == 0u || (u >= 0x27800000u && u <= 0x57800000u);
+}
+
 static inline float rt_q4_finish_f32(float y, const float *a, const uint8_t *w, const float *s,
                                      int64_t ng, int64_t gsz) {
     if (isfinite(y)) return y;
     double acc = 0.0;
     int64_t half_g = gsz / 2;
     for (int64_t g = 0; g < ng; ++g) {
-        acc += rt_dot_q4_group_f64(a + g * gsz, w + g * half_g, gsz) * (double)s[g];
+        acc += rt_f64_mul_nc(rt_dot_q4_group_f64(a + g * gsz, w + g * half_g, gsz), (double)s[g]);
     }
     return (float)acc;
 }
