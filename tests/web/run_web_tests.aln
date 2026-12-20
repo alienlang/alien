@@ -77,6 +77,7 @@
         (pure-job root "webhook_pure_test" "0")
         (pure-job root "upload_test" "0")
         (aln-job root "upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
+        (aln-job root "am_web_ref_test" (list "--caps" "fs-ro,io") "main" "[PASS] am_web_ref_test:" nil 120)
         (pure-job root "html_perf_test" "42")
         (pure-job root "static_bundle_range_test" "0")
         (pure-job root "fuzz_w7_hostile_test" "1500")
@@ -146,6 +147,7 @@
 (def- full-jobs ((root str)) -> (list web-job)
   (list (pure-job root "fuzz_proto_huff_test" "42")
         (aln-job root "fuzz_smuggling_test" (list "--acr") "main" "42" nil 240)
+        (aln-job root "fuzz_http_diff_test" (list "--acr") "xa-cli-main" "[PASS] fuzz_http_diff:" nil 180)
         (aln-job root "dst_stress_20seed_test" (list "--acr") "main" "ALL DST 20-SEED STRESS TESTS PASSED (20 seeds)"
                  (list (cons "ALIEN_ACR_SIM_SEED" "1") (cons "DST_ROUNDS" "20")) 240)))
 
@@ -155,6 +157,7 @@
        "alien=$1; dir=$2; node=$3; sleep=$4\n"
        "\"$alien\" --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj \"$dir/client.wasm\"\n"
        "\"$alien\" --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf \"$dir/server\"\n"
+       "\"$alien\" --acr -O2 --lib-dir lib --file tests/web/wasm_rpc_e2e.aln --out-elf \"$dir/e2e\"\n"
        "pid=\n"
        "trap 'if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null || :; wait \"$pid\" 2>/dev/null || :; fi' EXIT\n"
        "trap 'exit 1' HUP INT TERM\n"
@@ -162,7 +165,7 @@
        "i=0\n"
        "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 200 ]; do\n"
        "  if [ -s \"$dir/ready\" ] && read -r tag port schema < \"$dir/ready\" && [ \"$tag\" = READY ]; then\n"
-       "    \"$node\" tests/web/wasm_rpc_e2e.mjs \"$dir/client.wasm\" \"http://127.0.0.1:$port\" \"$schema\"\n"
+       "    NODE_BIN=\"$node\" \"$dir/e2e\" \"$dir/client.wasm\" \"http://127.0.0.1:$port\" \"$schema\"\n"
        "    exit 0\n"
        "  fi\n"
        "  i=$((i + 1)); \"$sleep\" 0.05\n"
@@ -194,7 +197,10 @@
                 ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
                 ((not (fx= rc 0)) (cat "exit " (str rc)))
                 ((not (null (tk/fail-lines out))) "reported a failure")
-                ((not (passed-output-p (at r 2) marker)) (cat "missing success marker: " marker))
+                ((not (or (passed-output-p (at r 2) marker)
+                          (and (equal marker "[PASS] fuzz_http_diff:")
+                               (s/contains (at r 2) "[SKIP] fuzz_http_diff:"))))
+                 (cat "missing success marker: " marker))
                 (t ""))))
     (if (equal why "")
       (progn
@@ -229,7 +235,7 @@
   (sh/with-temp-dir "alien-web-rpc"
     (lambda ((dir str)) -> web-counts
       (run-job timeout
-        (vec (vec "wasm_rpc_e2e.mjs" "[PASS] wasm32-web live E2E")
+        (vec (vec "wasm_rpc_e2e.aln" "[PASS] wasm32-web live E2E")
              (list "/bin/sh" "-c" (wasm-rpc-command) "wasm-rpc" (sh/path-join root "build/alien") dir node sleep)
              nil root 180)
         counts))))
@@ -242,7 +248,7 @@
       ((null node)
        (print "[SKIP] slice_w_host_test.mjs: node not found")
        (print "[SKIP] browser_e2e_test.mjs: node not found")
-       (print "[SKIP] wasm_rpc_e2e.mjs: node not found")
+       (print "[SKIP] wasm_rpc_e2e.aln: node not found")
        (vec (at counts 0) (at counts 1) (fx+ (at counts 2) 3) (at counts 3)))
       ((not (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node)))
        (print "[FAIL] NODE_BIN must name an executable at an absolute path")
@@ -254,7 +260,7 @@
               (next (run-serial timeout jobs counts))
               (sleep (sh/which "sleep")))
          (if (null sleep)
-           (progn (print "[FAIL] wasm_rpc_e2e.mjs: sleep not found")
+           (progn (print "[FAIL] wasm_rpc_e2e.aln: sleep not found")
                   (vec (at next 0) (fx+ (at next 1) 1) (at next 2) (at next 3)))
            (run-wasm-rpc root timeout node sleep next)))))))
 

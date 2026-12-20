@@ -1,0 +1,1219 @@
+#!/usr/bin/env alien-run
+;;; examples/touch/alienpic_gen_assets.aln -- Deterministic AlienPic photo generator (640x480).
+;;; Renders all 6 alien-world PNG scenes using single-pass Bezier polyline signed-distance fields
+;;; and pure lib/png encoding (zero cc, zero zlib).
+
+(import result :as res)
+(import image :as img)
+(import png :as png)
+(import f32_math :as fm)
+(import sh :as sh)
+
+;; 2D similarity transform mapping 128x128 logo coordinates onto the 640x480 canvas.
+(struct Xform
+  (cx f64)
+  (cy f64)
+  (scale f64)
+  (tilt f64)
+  (cos-t f64)
+  (sin-t f64))
+
+;; Construct an Xform with precomputed cos/sin of tilt.
+(def- mk-xform ((cx f64) (cy f64) (scale f64) (tilt f64)) -> Xform
+  (make-xform cx cy scale tilt (fm/cosf tilt) (fm/sinf tilt)))
+
+;; Return canvas width in pixels.
+(def- img-w () -> i64 640)
+
+;; Return canvas height in pixels.
+(def- img-h () -> i64 480)
+
+;; Clamp f64 v into [lo, hi].
+(def- clampf ((v f64) (lo f64) (hi f64)) -> f64
+  (cond ((f64< v lo) lo) ((f64> v hi) hi) (t v)))
+
+;; Linearly interpolate between a and b by t.
+(def- lerpf ((a f64) (b f64) (t f64)) -> f64
+  (f64+ a (f64* (f64- b a) t)))
+
+;; Cubic Hermite smoothstep on [e0, e1].
+(def- smoothstep ((e0 f64) (e1 f64) (x f64)) -> f64
+  (let ((t (clampf (f64/ (f64- x e0) (f64- e1 e0)) 0.0 1.0)))
+    (f64* (f64* t t) (f64- 3.0 (f64* 2.0 t)))))
+
+;; Absolute value of f64 x.
+(def- absf ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Minimum of two f64 values.
+(def- minf ((a f64) (b f64)) -> f64
+  (if (f64< a b) a b))
+
+;; Maximum of two f64 values.
+(def- maxf ((a f64) (b f64)) -> f64
+  (if (f64> a b) a b))
+
+;; Clamp integer coordinate to [lo, hi].
+(def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Convert clamped channel intensity to 0..255 byte.
+(def- to-u8 ((v f64)) -> i64
+  (f64->int (clampf v 0.0 255.0)))
+
+;; Exact 32-bit unsigned multiplication without fixnum overflow.
+(def- mul-u32 ((a i64) (b i64)) -> i64
+  (let* ((ua (fxand a 4294967295))
+         (ub (fxand b 4294967295))
+         (lo (fx* (fxand ua 65535) ub))
+         (hi (fxshl (fxand (fx* (fxshr ua 16) ub) 65535) 16)))
+    (fxand (fx+ lo hi) 4294967295)))
+
+;; Deterministic 2D integer hash (Knuth/xxHash-style mix).
+(def- hash2 ((x i64) (y i64)) -> i64
+  (let* ((h0 (fxand (fx+ (mul-u32 x 374761393) (mul-u32 y 668265263)) 4294967295))
+         (h1 (mul-u32 (fxxor h0 (fxshr h0 13)) 1274126177)))
+    (fxxor h1 (fxshr h1 16))))
+
+;; Normalized [0, 1] hash sample for lattice point (x, y).
+(def- h01 ((x i64) (y i64)) -> f64
+  (f64/ (f64 (fxand (hash2 x y) 65535)) 65535.0))
+
+;; 2D value noise with cubic Hermite interpolation.
+(def- vnoise ((x f64) (y f64)) -> f64
+  (let* ((ix (f64->int (f64-floor x)))
+         (iy (f64->int (f64-floor y)))
+         (fx0 (f64- x (f64 ix)))
+         (fy0 (f64- y (f64 iy)))
+         (fx (f64* (f64* fx0 fx0) (f64- 3.0 (f64* 2.0 fx0))))
+         (fy (f64* (f64* fy0 fy0) (f64- 3.0 (f64* 2.0 fy0))))
+         (a (h01 ix iy))
+         (b (h01 (fx+ ix 1) iy))
+         (c (h01 ix (fx+ iy 1)))
+         (d (h01 (fx+ ix 1) (fx+ iy 1))))
+    (lerpf (lerpf a b fx) (lerpf c d fx) fy)))
+
+;; Accumulate fractional Brownian motion octaves.
+(def- fbm-loop ((x f64) (y f64) (i i64) (oct i64) (v f64) (amp f64) (freq f64)) -> f64
+  (if (fx>= i oct)
+    v
+    (fbm-loop x y (fx+ i 1) oct
+              (f64+ v (f64* amp (vnoise (f64* x freq) (f64* y freq))))
+              (f64* amp 0.5)
+              (f64* freq 2.03))))
+
+;; 2D fractional Brownian motion over oct octaves.
+(def- fbm ((x f64) (y f64) (oct i64)) -> f64
+  (fbm-loop x y 0 oct 0.0 0.5 1.0))
+
+;; Write RGB pixel unconditionally into the 640x480 framebuffer.
+(def- set-px ((buf !u8-vec) (x i64) (y i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (let ((off (fx* (fx+ (fx* y 640) x) 3)))
+    (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+
+;; Alpha-blend (r, g, b, a) over pixel (x, y) with bounds guard.
+(def- blend-px ((buf !u8-vec) (x i64) (y i64) (r f64) (g f64) (b f64) (a0 f64)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x 640) (fx< y 0) (fx>= y 480) (not (f64> a0 0.001)))
+    buf
+    (let* ((a (clampf a0 0.0 1.0))
+           (ia (f64- 1.0 a))
+           (off (fx* (fx+ (fx* y 640) x) 3))
+           (nr (to-u8 (f64+ (f64* (f64 (u8-vec-ref buf off)) ia) (f64* r a))))
+           (ng (to-u8 (f64+ (f64* (f64 (u8-vec-ref buf (fx+ off 1))) ia) (f64* g a))))
+           (nb (to-u8 (f64+ (f64* (f64 (u8-vec-ref buf (fx+ off 2))) ia) (f64* b a)))))
+      (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb))))
+
+;; Additively composite (r, g, b, a) onto pixel (x, y) with bounds guard.
+(def- add-px ((buf !u8-vec) (x i64) (y i64) (r f64) (g f64) (b f64) (a f64)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x 640) (fx< y 0) (fx>= y 480) (not (f64> a 0.001)))
+    buf
+    (let* ((off (fx* (fx+ (fx* y 640) x) 3))
+           (nr (to-u8 (f64+ (f64 (u8-vec-ref buf off)) (f64* r a))))
+           (ng (to-u8 (f64+ (f64 (u8-vec-ref buf (fx+ off 1))) (f64* g a))))
+           (nb (to-u8 (f64+ (f64 (u8-vec-ref buf (fx+ off 2))) (f64* b a)))))
+      (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb))))
+
+;; Compute parameter t in [0, 1] of closest point on segment (ax, ay)-(bx, by) to (px, py).
+(def- seg-t ((px f64) (py f64) (ax f64) (ay f64) (bx f64) (by f64)) -> f64
+  (let* ((vx (f64- bx ax))
+         (vy (f64- by ay))
+         (wx (f64- px ax))
+         (wy (f64- py ay))
+         (len2 (f64+ (f64* vx vx) (f64* vy vy))))
+    (if (f64> len2 1e-6)
+      (clampf (f64/ (f64+ (f64* wx vx) (f64* wy vy)) len2) 0.0 1.0)
+      0.0)))
+
+;; Euclidean distance from (px, py) to segment point at parameter t.
+(def- seg-d-at ((px f64) (py f64) (ax f64) (ay f64) (bx f64) (by f64) (t f64)) -> f64
+  (let ((dx (f64- px (f64+ ax (f64* t (f64- bx ax)))))
+        (dy (f64- py (f64+ ay (f64* t (f64- by ay))))))
+    (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
+
+;; Render one row of a glowing gradient capsule primitive.
+(def- capsule-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                   (rad f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+                   (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((px (f64+ (f64 x) 0.5))
+           (py (f64+ (f64 y) 0.5))
+           (t (seg-t px py x0 y0 x1 y1))
+           (d (seg-d-at px py x0 y0 x1 y1 t))
+           (cr (lerpf r0 r1 t))
+           (cg (lerpf g0 g1 t))
+           (cb (lerpf b0 b1 t))
+           ((buf1 !u8-vec) (if (and (f64> glow-rad 0.5) (f64< d (f64+ rad glow-rad)))
+                             (let ((ga (f64* (fm/powf (f64- 1.0 (smoothstep (f64* rad 0.7) (f64+ rad glow-rad) d)) 1.6) glow-a)))
+                               (add-px buf x y cr cg cb ga))
+                             buf))
+           ((buf2 !u8-vec) (if (f64< d (f64+ rad 1.2))
+                             (let ((a (f64- 1.0 (smoothstep (f64- rad 0.8) (f64+ rad 0.8) d))))
+                               (blend-px buf1 x y cr cg cb a))
+                             buf1)))
+      (capsule-row buf2 (fx+ x 1) ix1 y x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+
+;; Render all rows of a glowing gradient capsule primitive.
+(def- capsule-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64)
+                    (x0 f64) (y0 f64) (x1 f64) (y1 f64) (rad f64)
+                    (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+                    (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (capsule-row buf ix0 ix1 y x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
+      (capsule-rows next (fx+ y 1) iy1 ix0 ix1 x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+
+;; Draw a gradient capsule with optional additive outer glow.
+(def- draw-capsule ((buf !u8-vec) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (rad f64)
+                    (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+                    (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (let* ((pad (f64+ (f64+ rad glow-rad) 2.0))
+         (ix0 (clampi (f64->int (f64-floor (f64- (minf x0 x1) pad))) 0 639))
+         (ix1 (clampi (f64->int (f64-ceil (f64+ (maxf x0 x1) pad))) 0 639))
+         (iy0 (clampi (f64->int (f64-floor (f64- (minf y0 y1) pad))) 0 479))
+         (iy1 (clampi (f64->int (f64-ceil (f64+ (maxf y0 y1) pad))) 0 479)))
+    (capsule-rows buf iy0 iy1 ix0 ix1 x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
+
+;; Render one row of an antialiased filled disc.
+(def- disc-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64)
+                (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((d (fm/hypotf (f64- (f64+ (f64 x) 0.5) cx) (f64- (f64+ (f64 y) 0.5) cy)))
+           ((next !u8-vec) (if (f64< d (f64+ rad 1.5))
+                             (blend-px buf x y r g b
+                                       (f64* (f64- 1.0 (smoothstep (f64- rad 0.9) (f64+ rad 0.9) d)) alpha))
+                             buf)))
+      (disc-row next (fx+ x 1) ix1 y cx cy rad r g b alpha))))
+
+;; Render all rows of an antialiased filled disc.
+(def- disc-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64)
+                 (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (disc-row buf ix0 ix1 y cx cy rad r g b alpha)))
+      (disc-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r g b alpha))))
+
+;; Draw an antialiased filled disc centered at (cx, cy).
+(def- draw-disc ((buf !u8-vec) (cx f64) (cy f64) (rad f64)
+                 (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (let ((ix0 (clampi (f64->int (f64-floor (f64- (f64- cx rad) 2.0))) 0 639))
+        (ix1 (clampi (f64->int (f64-ceil (f64+ (f64+ cx rad) 2.0))) 0 639))
+        (iy0 (clampi (f64->int (f64-floor (f64- (f64- cy rad) 2.0))) 0 479))
+        (iy1 (clampi (f64->int (f64-ceil (f64+ (f64+ cy rad) 2.0))) 0 479)))
+    (disc-rows buf iy0 iy1 ix0 ix1 cx cy rad r g b alpha)))
+
+;; Render one row of a radial additive glow.
+(def- glow-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64)
+                (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((d (f64/ (fm/hypotf (f64- (f64+ (f64 x) 0.5) cx) (f64- (f64+ (f64 y) 0.5) cy)) rad))
+           ((next !u8-vec) (if (f64< d 1.0)
+                             (add-px buf x y r g b (f64* (fm/powf (f64- 1.0 d) 2.2) alpha))
+                             buf)))
+      (glow-row next (fx+ x 1) ix1 y cx cy rad r g b alpha))))
+
+;; Render all rows of a radial additive glow.
+(def- glow-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64)
+                 (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (glow-row buf ix0 ix1 y cx cy rad r g b alpha)))
+      (glow-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r g b alpha))))
+
+;; Draw a radial additive glow centered at (cx, cy).
+(def- draw-glow ((buf !u8-vec) (cx f64) (cy f64) (rad f64)
+                 (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
+  (let ((ix0 (clampi (f64->int (f64-floor (f64- cx rad))) 0 639))
+        (ix1 (clampi (f64->int (f64-ceil (f64+ cx rad))) 0 639))
+        (iy0 (clampi (f64->int (f64-floor (f64- cy rad))) 0 479))
+        (iy1 (clampi (f64->int (f64-ceil (f64+ cy rad))) 0 479)))
+    (glow-rows buf iy0 iy1 ix0 ix1 cx cy rad r g b alpha)))
+
+;; Transform logo X coordinate (sx, sy) into canvas X.
+(def- xform-x ((xf Xform) (sx f64) (sy f64)) -> f64
+  (let ((lx (f64* (f64- sx 64.0) (xform-scale xf)))
+        (ly (f64* (f64- sy 64.0) (xform-scale xf))))
+    (f64+ (xform-cx xf) (f64- (f64* lx (xform-cos-t xf)) (f64* ly (xform-sin-t xf))))))
+
+;; Transform logo Y coordinate (sx, sy) into canvas Y.
+(def- xform-y ((xf Xform) (sx f64) (sy f64)) -> f64
+  (let ((lx (f64* (f64- sx 64.0) (xform-scale xf)))
+        (ly (f64* (f64- sy 64.0) (xform-scale xf))))
+    (f64+ (xform-cy xf) (f64+ (f64* lx (xform-sin-t xf)) (f64* ly (xform-cos-t xf))))))
+
+;; Compute minimum distance and normalized arc parameter across polyline segments.
+(def- poly-min-dist ((xs f64-vec) (ys f64-vec) (i i64) (nseg i64) (px f64) (py f64)
+                     (best-d f64) (best-t f64)) -> (pair f64 f64)
+  (if (fx>= i nseg)
+    (cons best-d best-t)
+    (let* ((ax (f64-vec-ref xs i))
+           (ay (f64-vec-ref ys i))
+           (bx (f64-vec-ref xs (fx+ i 1)))
+           (by (f64-vec-ref ys (fx+ i 1)))
+           (lt (seg-t px py ax ay bx by))
+           (d (seg-d-at px py ax ay bx by lt)))
+      (if (f64< d best-d)
+        (poly-min-dist xs ys (fx+ i 1) nseg px py d (f64/ (f64+ (f64 i) lt) (f64 nseg)))
+        (poly-min-dist xs ys (fx+ i 1) nseg px py best-d best-t)))))
+
+;; Render one row of a single-pass polyline SDF stroke.
+(def- poly-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (xs f64-vec) (ys f64-vec) (nseg i64)
+                (pad f64) (rad f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+                (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((res (poly-min-dist xs ys 0 nseg (f64+ (f64 x) 0.5) (f64+ (f64 y) 0.5) 1e9 0.0))
+           (bd (car res))
+           (bt (cdr res))
+           ((next !u8-vec)
+             (if (f64> bd pad)
+               buf
+               (let* ((cr (lerpf r0 r1 bt))
+                      (cg (lerpf g0 g1 bt))
+                      (cb (lerpf b0 b1 bt))
+                      ((buf1 !u8-vec)
+                        (if (and (f64> glow-rad 0.5) (f64< bd (f64+ rad glow-rad)))
+                          (let ((ga (f64* (fm/powf (f64- 1.0 (smoothstep (f64* rad 0.8) (f64+ rad glow-rad) bd)) 1.8) glow-a)))
+                            (add-px buf x y cr cg cb ga))
+                          buf)))
+                 (if (f64< bd (f64+ rad 1.1))
+                   (blend-px buf1 x y cr cg cb (f64- 1.0 (smoothstep (f64- rad 0.7) (f64+ rad 0.7) bd)))
+                   buf1)))))
+      (poly-row next (fx+ x 1) ix1 y xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+
+;; Render all rows of a single-pass polyline SDF stroke.
+(def- poly-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (xs f64-vec) (ys f64-vec)
+                 (nseg i64) (pad f64) (rad f64) (r0 f64) (g0 f64) (b0 f64)
+                 (r1 f64) (g1 f64) (b1 f64) (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (poly-row buf ix0 ix1 y xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
+      (poly-rows next (fx+ y 1) iy1 ix0 ix1 xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+
+;; Compute bounding box of polyline points in (xlo, xhi, ylo, yhi).
+(def- poly-bbox ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (xlo f64) (xhi f64) (ylo f64) (yhi f64)) -> (vec f64)
+  (if (fx>= i n)
+    (vec xlo xhi ylo yhi)
+    (let ((vx (f64-vec-ref xs i))
+          (vy (f64-vec-ref ys i)))
+      (poly-bbox xs ys (fx+ i 1) n (minf xlo vx) (maxf xhi vx) (minf ylo vy) (maxf yhi vy)))))
+
+;; Draw a single-pass polyline signed-distance field stroke.
+(def- draw-polyline-sdf ((buf !u8-vec) (xs f64-vec) (ys f64-vec) (npts i64)
+                         (rad f64) (r0 f64) (g0 f64) (b0 f64)
+                         (r1 f64) (g1 f64) (b1 f64) (glow-rad f64) (glow-a f64)) -> !u8-vec
+  (let* ((bb (poly-bbox xs ys 1 npts (f64-vec-ref xs 0) (f64-vec-ref xs 0)
+                        (f64-vec-ref ys 0) (f64-vec-ref ys 0)))
+         (pad (f64+ (f64+ rad glow-rad) 2.0))
+         (ix0 (clampi (f64->int (f64-floor (f64- (at bb 0) pad))) 0 639))
+         (ix1 (clampi (f64->int (f64-ceil (f64+ (at bb 1) pad))) 0 639))
+         (iy0 (clampi (f64->int (f64-floor (f64- (at bb 2) pad))) 0 479))
+         (iy1 (clampi (f64->int (f64-ceil (f64+ (at bb 3) pad))) 0 479)))
+    (poly-rows buf iy0 iy1 ix0 ix1 xs ys (fx- npts 1) pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
+
+;; Sample cubic Bezier segment into !f64-vec arrays at offset base..base+24.
+(def- sample-cubic-x ((xf Xform) (xs !f64-vec) (i i64) (start i64) (base i64)
+                      (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> !f64-vec
+  (if (fx> i 24)
+    xs
+    (let* ((t (f64/ (f64 i) 24.0))
+           (u (f64- 1.0 t))
+           (u2 (f64* u u))
+           (t2 (f64* t t))
+           (sx (f64+ (f64+ (f64* (f64* u2 u) x0) (f64* (f64* (f64* 3.0 u2) t) x1))
+                     (f64+ (f64* (f64* (f64* 3.0 u) t2) x2) (f64* (f64* t2 t) x3))))
+           (sy (f64+ (f64+ (f64* (f64* u2 u) y0) (f64* (f64* (f64* 3.0 u2) t) y1))
+                     (f64+ (f64* (f64* (f64* 3.0 u) t2) y2) (f64* (f64* t2 t) y3)))))
+      (sample-cubic-x xf (f64-vec-set xs (fx+ base i) (xform-x xf sx sy))
+                      (fx+ i 1) start base x0 y0 x1 y1 x2 y2 x3 y3))))
+
+;; Sample cubic Bezier Y coordinates into !f64-vec arrays at offset base..base+24.
+(def- sample-cubic-y ((xf Xform) (ys !f64-vec) (i i64) (start i64) (base i64)
+                      (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> !f64-vec
+  (if (fx> i 24)
+    ys
+    (let* ((t (f64/ (f64 i) 24.0))
+           (u (f64- 1.0 t))
+           (u2 (f64* u u))
+           (t2 (f64* t t))
+           (sx (f64+ (f64+ (f64* (f64* u2 u) x0) (f64* (f64* (f64* 3.0 u2) t) x1))
+                     (f64+ (f64* (f64* (f64* 3.0 u) t2) x2) (f64* (f64* t2 t) x3))))
+           (sy (f64+ (f64+ (f64* (f64* u2 u) y0) (f64* (f64* (f64* 3.0 u2) t) y1))
+                     (f64+ (f64* (f64* (f64* 3.0 u) t2) y2) (f64* (f64* t2 t) y3)))))
+      (sample-cubic-y xf (f64-vec-set ys (fx+ base i) (xform-y xf sx sy))
+                      (fx+ i 1) start base x0 y0 x1 y1 x2 y2 x3 y3))))
+
+;; Render a 2-segment cubic SVG Bezier stroke via 49-point polyline SDF.
+(def- draw-2cubic-svg ((buf !u8-vec) (xf Xform)
+                       (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)
+                       (x4 f64) (y4 f64) (x5 f64) (y5 f64) (x6 f64) (y6 f64)
+                       (sw f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+                       (glow-r f64) (glow-a f64)) -> !u8-vec
+  (let* (((xs0 !f64-vec) (sample-cubic-x xf (f64-vec-make 49 0.0) 0 0 0 x0 y0 x1 y1 x2 y2 x3 y3))
+         (xs (sample-cubic-x xf xs0 1 1 24 x3 y3 x4 y4 x5 y5 x6 y6))
+         ((ys0 !f64-vec) (sample-cubic-y xf (f64-vec-make 49 0.0) 0 0 0 x0 y0 x1 y1 x2 y2 x3 y3))
+         (ys (sample-cubic-y xf ys0 1 1 24 x3 y3 x4 y4 x5 y5 x6 y6)))
+    (draw-polyline-sdf buf xs ys 49 (f64* (f64* sw (xform-scale xf)) 0.5)
+                       r0 g0 b0 r1 g1 b1 (f64* glow-r (xform-scale xf)) glow-a)))
+
+;; Sample quadratic Bezier X coordinates into 17-entry !f64-vec.
+(def- sample-quad-x ((xf Xform) (xs !f64-vec) (i i64)
+                     (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> !f64-vec
+  (if (fx> i 16)
+    xs
+    (let* ((t (f64/ (f64 i) 16.0))
+           (u (f64- 1.0 t))
+           (sx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* (f64* 2.0 u) t) x1)) (f64* (f64* t t) x2)))
+           (sy (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* (f64* 2.0 u) t) y1)) (f64* (f64* t t) y2))))
+      (sample-quad-x xf (f64-vec-set xs i (xform-x xf sx sy)) (fx+ i 1) x0 y0 x1 y1 x2 y2))))
+
+;; Sample quadratic Bezier Y coordinates into 17-entry !f64-vec.
+(def- sample-quad-y ((xf Xform) (ys !f64-vec) (i i64)
+                     (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> !f64-vec
+  (if (fx> i 16)
+    ys
+    (let* ((t (f64/ (f64 i) 16.0))
+           (u (f64- 1.0 t))
+           (sx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* (f64* 2.0 u) t) x1)) (f64* (f64* t t) x2)))
+           (sy (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* (f64* 2.0 u) t) y1)) (f64* (f64* t t) y2))))
+      (sample-quad-y xf (f64-vec-set ys i (xform-y xf sx sy)) (fx+ i 1) x0 y0 x1 y1 x2 y2))))
+
+;; Render a quadratic SVG Bezier stroke via 17-point polyline SDF.
+(def- draw-quad-svg ((buf !u8-vec) (xf Xform)
+                     (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)
+                     (sw f64) (r f64) (g f64) (b f64) (glow-r f64) (glow-a f64)) -> !u8-vec
+  (let ((xs (sample-quad-x xf (f64-vec-make 17 0.0) 0 x0 y0 x1 y1 x2 y2))
+        (ys (sample-quad-y xf (f64-vec-make 17 0.0) 0 x0 y0 x1 y1 x2 y2)))
+    (draw-polyline-sdf buf xs ys 17 (f64* (f64* sw (xform-scale xf)) 0.5)
+                       r g b r g b (f64* glow-r (xform-scale xf)) glow-a)))
+
+;; Render one row of the dark obsidian-teal alien head core.
+(def- head-core-row ((buf !u8-vec) (x i64) (px1 i64) (y i64) (cx f64) (cy f64)
+                     (s f64) (ct f64) (st f64)) -> !u8-vec
+  (if (fx> x px1)
+    buf
+    (let* ((lx (f64- (f64+ (f64 x) 0.5) cx))
+           (ly (f64- (f64+ (f64 y) 0.5) cy))
+           (sx (f64+ 64.0 (f64/ (f64- (f64* lx ct) (f64* ly st)) s)))
+           (sy (f64+ 64.0 (f64/ (f64+ (f64* lx st) (f64* ly ct)) s)))
+           ((next !u8-vec)
+             (if (or (f64< sy 12.0) (f64> sy 115.0))
+               buf
+               (let* ((ny (f64/ (f64- sy 55.0) 57.0))
+                      (half-w (if (f64< ny 0.0)
+                                (f64* 49.5 (f64sqrt (clampf (f64- 1.0 (f64* (f64* ny ny) 1.18)) 0.0 1.0)))
+                                (f64* 49.5 (fm/powf (clampf (f64- 1.0 (f64* ny 0.96)) 0.0 1.0) 0.64))))
+                      (dx (absf (f64- sx 64.0))))
+                 (if (f64< dx (f64+ half-w 1.4))
+                   (let* ((a (f64* (f64- 1.0 (smoothstep (f64- half-w 1.2) (f64+ half-w 1.2) dx)) 0.92))
+                          (dsx (f64- sx 48.0))
+                          (dsy (f64- sy 34.0))
+                          (sheen (f64* (fm/expf (f64/ (f64- 0.0 (f64+ (f64* dsx dsx) (f64* dsy dsy))) 650.0)) 0.35))
+                          (rim (smoothstep 0.65 1.0 (f64/ dx (f64+ half-w 0.5))))
+                          (r (f64+ (lerpf 8.0 18.0 rim) (f64* sheen 45.0)))
+                          (g (f64+ (lerpf 24.0 64.0 rim) (f64* sheen 110.0)))
+                          (b (f64+ (lerpf 36.0 76.0 rim) (f64* sheen 115.0))))
+                     (blend-px buf x y r g b a))
+                   buf)))))
+      (head-core-row next (fx+ x 1) px1 y cx cy s ct st))))
+
+;; Render all rows of the alien head core.
+(def- head-core-rows ((buf !u8-vec) (y i64) (py1 i64) (px0 i64) (px1 i64)
+                      (cx f64) (cy f64) (s f64) (ct f64) (st f64)) -> !u8-vec
+  (if (fx> y py1)
+    buf
+    (let (((next !u8-vec) (head-core-row buf px0 px1 y cx cy s ct st)))
+      (head-core-rows next (fx+ y 1) py1 px0 px1 cx cy s ct st))))
+
+;; Render one row of the pose-5 bubble helmet glass sphere.
+(def- helmet-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64) (hr f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((d (fm/hypotf (f64- (f64+ (f64 x) 0.5) cx) (f64- (f64+ (f64 y) 0.5) cy)))
+           (ad (absf (f64- d hr)))
+           ((next !u8-vec)
+             (cond
+               ((f64< ad 2.4) (blend-px buf x y 186.0 242.0 255.0 (f64* (f64- 1.0 (f64/ ad 2.4)) 0.72)))
+               ((f64< d hr) (add-px buf x y 140.0 235.0 255.0 (f64* (smoothstep (f64* hr 0.75) hr d) 0.14)))
+               (t buf))))
+      (helmet-row next (fx+ x 1) ix1 y cx cy hr))))
+
+;; Render all rows of the pose-5 bubble helmet.
+(def- helmet-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (hr f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (helmet-row buf ix0 ix1 y cx cy hr)))
+      (helmet-rows next (fx+ y 1) iy1 ix0 ix1 cx cy hr))))
+
+;; Draw alien body, skiff/legs, arms, torso, and held props.
+(def- draw-alien-body ((buf !u8-vec) (xf Xform) (s f64) (pose i64)
+                       (ar f64) (ag f64) (ab f64)) -> !u8-vec
+  (let* ((cx (xform-cx xf))
+         (cy (xform-cy xf))
+         (neck-x (xform-x xf 64.0 114.0))
+         (neck-y (xform-y xf 64.0 114.0))
+         (hip-x (xform-x xf 64.0 178.0))
+         (hip-y (xform-y xf 64.0 178.0))
+         ((b0 !u8-vec) (draw-glow buf cx (f64+ cy (f64* 6.0 s)) (f64* 96.0 s) 20.0 195.0 178.0 0.24))
+         ((b1 !u8-vec)
+           (if (fx= pose 4)
+             (let* ((sx0 (xform-x xf -10.0 176.0))
+                    (sy0 (xform-y xf -10.0 176.0))
+                    (sx1 (xform-x xf 138.0 166.0))
+                    (sy1 (xform-y xf 138.0 166.0))
+                    ((s0 !u8-vec) (draw-glow b0 (f64* (f64+ sx0 sx1) 0.5) (f64+ (f64* (f64+ sy0 sy1) 0.5) (f64* 16.0 s))
+                                             (f64* 80.0 s) 45.0 225.0 210.0 0.40))
+                    ((s1 !u8-vec) (draw-capsule s0 sx0 sy0 sx1 sy1 (f64* 13.0 s)
+                                                15.0 42.0 62.0 30.0 74.0 96.0 (f64* 4.0 s) 0.16)))
+               (draw-capsule s1 (f64+ sx0 (f64* 8.0 s)) (f64- sy0 (f64* 3.0 s))
+                             (f64- sx1 (f64* 8.0 s)) (f64- sy1 (f64* 3.0 s)) (f64* 4.5 s)
+                             45.0 212.0 191.0 153.0 246.0 228.0 (f64* 9.0 s) 0.35))
+             (let* ((lhx (xform-x xf 50.0 172.0)) (lhy (xform-y xf 50.0 172.0))
+                    (lfx (xform-x xf 42.0 226.0)) (lfy (xform-y xf 42.0 226.0))
+                    (rhx (xform-x xf 78.0 172.0)) (rhy (xform-y xf 78.0 172.0))
+                    (rfx (xform-x xf 86.0 226.0)) (rfy (xform-y xf 86.0 226.0))
+                    ((l0 !u8-vec) (draw-capsule b0 lhx lhy lfx lfy (f64* 10.5 s) 11.0 36.0 48.0 15.0 56.0 68.0 0.0 0.0))
+                    ((l1 !u8-vec) (draw-capsule l0 rhx rhy rfx rfy (f64* 10.5 s) 11.0 36.0 48.0 15.0 56.0 68.0 0.0 0.0))
+                    ((l2 !u8-vec) (draw-capsule l1 lhx lhy lfx lfy (f64* 3.0 s) 45.0 212.0 191.0 20.0 184.0 166.0 (f64* 3.0 s) 0.2)))
+               (draw-capsule l2 rhx rhy rfx rfy (f64* 3.0 s) 45.0 212.0 191.0 20.0 184.0 166.0 (f64* 3.0 s) 0.2))))
+         (lsx (xform-x xf 42.0 130.0)) (lsy (xform-y xf 42.0 130.0))
+         (rsx (xform-x xf 86.0 130.0)) (rsy (xform-y xf 86.0 130.0))
+         (lh-sx (cond ((or (fx= pose 0) (fx= pose 1)) 4.0) ((fx= pose 2) 14.0)
+                      ((or (fx= pose 3) (fx= pose 4)) 12.0) (t 4.0)))
+         (lh-sy (cond ((or (fx= pose 0) (fx= pose 1)) 86.0) ((fx= pose 2) 156.0)
+                      ((fx= pose 3) 146.0) ((fx= pose 4) 152.0) (t 102.0)))
+         (rh-sx (cond ((or (fx= pose 0) (fx= pose 1) (fx= pose 4)) 118.0) ((fx= pose 2) 124.0)
+                      ((fx= pose 3) 122.0) (t 124.0)))
+         (rh-sy (cond ((or (fx= pose 0) (fx= pose 1)) 146.0) ((fx= pose 2) 92.0)
+                      ((fx= pose 3) 86.0) ((fx= pose 4) 148.0) (t 102.0)))
+         (lhx (xform-x xf lh-sx lh-sy)) (lhy (xform-y xf lh-sx lh-sy))
+         (rhx (xform-x xf rh-sx rh-sy)) (rhy (xform-y xf rh-sx rh-sy))
+         ((b2 !u8-vec) (draw-capsule b1 lsx lsy lhx lhy (f64* 9.0 s) 14.0 48.0 62.0 20.0 184.0 166.0 (f64* 3.0 s) 0.16))
+         ((b3 !u8-vec) (draw-capsule b2 rsx rsy rhx rhy (f64* 9.0 s) 14.0 48.0 62.0 20.0 184.0 166.0 (f64* 3.0 s) 0.16))
+         ((b4 !u8-vec) (draw-disc b3 lhx lhy (f64* 8.0 s) 94.0 234.0 212.0 0.96))
+         ((b5 !u8-vec) (draw-disc b4 rhx rhy (f64* 8.0 s) 94.0 234.0 212.0 0.96))
+         ((b6 !u8-vec)
+           (cond
+             ((fx= pose 3)
+              (let (((p0 !u8-vec) (draw-glow b5 rhx (f64- rhy (f64* 12.0 s)) (f64* 42.0 s) ar ag ab 0.55)))
+                (draw-disc p0 rhx (f64- rhy (f64* 10.0 s)) (f64* 9.5 s) 255.0 250.0 235.0 0.96)))
+             ((fx= pose 1)
+              (let* (((p0 !u8-vec) (draw-capsule b5 (f64- rhx (f64* 10.0 s)) (f64- rhy (f64* 4.0 s))
+                                                 (f64+ rhx (f64* 14.0 s)) (f64- rhy (f64* 4.0 s)) (f64* 8.5 s)
+                                                 24.0 34.0 48.0 45.0 58.0 76.0 0.0 0.0))
+                     ((p1 !u8-vec) (draw-disc p0 (f64+ rhx (f64* 2.0 s)) (f64- rhy (f64* 4.0 s)) (f64* 5.5 s)
+                                              56.0 189.0 248.0 0.96)))
+                (draw-glow p1 (f64+ rhx (f64* 2.0 s)) (f64- rhy (f64* 4.0 s)) (f64* 16.0 s) 125.0 211.0 252.0 0.40)))
+             (t b5)))
+         ((b7 !u8-vec) (draw-capsule b6 neck-x (f64+ neck-y (f64* 12.0 s)) hip-x hip-y (f64* 23.5 s)
+                                     10.0 32.0 46.0 15.0 48.0 64.0 (f64* 3.0 s) 0.12))
+         ((b8 !u8-vec) (draw-capsule b7 neck-x (f64+ neck-y (f64* 14.0 s)) hip-x (f64- hip-y (f64* 4.0 s)) (f64* 18.5 s)
+                                     15.0 76.0 86.0 13.0 118.0 110.0 0.0 0.0))
+         ((b9 !u8-vec) (draw-capsule b8 (xform-x xf 42.0 120.0) (xform-y xf 42.0 120.0)
+                                     (xform-x xf 86.0 120.0) (xform-y xf 86.0 120.0) (f64* 7.0 s)
+                                     ar ag ab ar ag ab (f64* 4.0 s) 0.2))
+         (core-x (xform-x xf 64.0 145.0)) (core-y (xform-y xf 64.0 145.0))
+         ((b10 !u8-vec) (draw-glow b9 core-x core-y (f64* 16.0 s) 45.0 212.0 191.0 0.48)))
+    (draw-disc b10 core-x core-y (f64* 6.0 s) 153.0 246.0 228.0 0.98)))
+
+;; Draw full Alien character including head core, logo Bezier strokes, eyes, and optional helmet.
+(def- draw-alien-character ((buf !u8-vec) (cx f64) (cy f64) (size f64) (tilt f64) (pose i64)
+                            (ar f64) (ag f64) (ab f64)) -> !u8-vec
+  (let* ((s (f64/ size 128.0))
+         (xf (mk-xform cx cy s tilt))
+         ((b0 !u8-vec) (draw-alien-body buf xf s pose ar ag ab))
+         (rad-i (fx+ (f64->int (f64-ceil (f64* 66.0 s))) 2))
+         (px0 (clampi (fx- (f64->int (f64-floor cx)) rad-i) 0 639))
+         (px1 (clampi (fx+ (f64->int (f64-ceil cx)) rad-i) 0 639))
+         (py0 (clampi (fx- (f64->int (f64-floor cy)) rad-i) 0 479))
+         (py1 (clampi (fx+ (f64->int (f64-ceil cy)) rad-i) 0 479))
+         ((b1 !u8-vec) (head-core-rows b0 py0 py1 px0 px1 cx cy s (fm/cosf (f64- 0.0 tilt)) (fm/sinf (f64- 0.0 tilt))))
+         ((b2 !u8-vec) (draw-2cubic-svg b1 xf 56.0 14.0 28.0 14.0 14.0 28.0 14.0 52.0 14.0 81.0 30.0 103.0 56.0 114.0
+                                        6.8 45.0 212.0 191.0 15.0 138.0 128.0 7.5 0.34))
+         ((b3 !u8-vec) (draw-2cubic-svg b2 xf 72.0 14.0 100.0 14.0 114.0 28.0 114.0 52.0 114.0 81.0 98.0 103.0 72.0 114.0
+                                        6.8 45.0 212.0 191.0 15.0 138.0 128.0 7.5 0.34))
+         ((b4 !u8-vec) (draw-2cubic-svg b3 xf 51.0 26.0 33.0 26.0 25.0 36.0 25.0 52.0 25.0 75.0 36.0 93.0 51.0 102.0
+                                        4.6 94.0 234.0 212.0 20.0 184.0 166.0 5.5 0.28))
+         ((b5 !u8-vec) (draw-2cubic-svg b4 xf 77.0 26.0 95.0 26.0 103.0 36.0 103.0 52.0 103.0 75.0 92.0 93.0 77.0 102.0
+                                        4.6 94.0 234.0 212.0 20.0 184.0 166.0 5.5 0.28))
+         ((b6 !u8-vec) (draw-quad-svg b5 xf 37.0 53.0 47.0 49.0 55.0 58.0 4.4 45.0 212.0 191.0 5.0 0.35))
+         ((b7 !u8-vec) (draw-quad-svg b6 xf 35.0 58.5 45.0 62.0 55.0 66.5 4.4 153.0 246.0 228.0 6.5 0.45))
+         ((b8 !u8-vec) (draw-quad-svg b7 xf 36.0 66.0 43.0 74.0 52.0 73.0 4.4 45.0 212.0 191.0 5.0 0.35))
+         ((b9 !u8-vec) (draw-quad-svg b8 xf 91.0 53.0 81.0 49.0 73.0 58.0 4.4 45.0 212.0 191.0 5.0 0.35))
+         ((b10 !u8-vec) (draw-quad-svg b9 xf 93.0 58.5 83.0 62.0 73.0 66.5 4.4 153.0 246.0 228.0 6.5 0.45))
+         ((b11 !u8-vec) (draw-quad-svg b10 xf 92.0 66.0 85.0 74.0 76.0 73.0 4.4 45.0 212.0 191.0 5.0 0.35)))
+    (if (fx= pose 5)
+      (let* ((hr (f64* 68.0 s))
+             (ix0 (clampi (f64->int (f64- (f64- cx hr) 3.0)) 0 639))
+             (ix1 (clampi (f64->int (f64+ (f64+ cx hr) 3.0)) 0 639))
+             (iy0 (clampi (f64->int (f64- (f64- cy hr) 3.0)) 0 479))
+             (iy1 (clampi (f64->int (f64+ (f64+ cy hr) 3.0)) 0 479))
+             ((h0 !u8-vec) (helmet-rows b11 iy0 iy1 ix0 ix1 cx cy hr)))
+        (draw-disc h0 (f64- cx (f64* 28.0 s)) (f64- cy (f64* 34.0 s)) (f64* 10.0 s) 235.0 252.0 255.0 0.42))
+      b11)))
+
+;; Draw five illuminated porthole lights along a UFO hull.
+(def- draw-ufo-lights ((buf !u8-vec) (cx f64) (cy f64) (sc f64) (k i64)) -> !u8-vec
+  (if (fx> k 2)
+    buf
+    (let (((next !u8-vec) (draw-disc buf (f64+ cx (f64* (f64* (f64 k) 7.5) sc))
+                                     (f64+ cy (f64* 1.5 sc)) (f64* 2.0 sc) 94.0 234.0 212.0 0.95)))
+      (draw-ufo-lights next cx cy sc (fx+ k 1)))))
+
+;; Draw a glowing alien saucer UFO at (cx, cy) scaled by sc.
+(def- draw-ufo ((buf !u8-vec) (cx f64) (cy f64) (sc f64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (draw-glow buf cx (f64+ cy (f64* 5.0 sc)) (f64* 28.0 sc) 45.0 212.0 191.0 0.38))
+         ((b1 !u8-vec) (draw-capsule b0 (f64- cx (f64* 22.0 sc)) cy (f64+ cx (f64* 22.0 sc)) cy (f64* 6.5 sc)
+                                     71.0 85.0 105.0 148.0 163.0 184.0 (f64* 3.0 sc) 0.2))
+         ((b2 !u8-vec) (draw-disc b1 cx (f64- cy (f64* 5.0 sc)) (f64* 9.0 sc) 153.0 246.0 228.0 0.85)))
+    (draw-ufo-lights b2 cx cy sc -2)))
+
+;; Render one row of a gas-giant planet disc.
+(def- planet-body-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64) (rad f64)
+                       (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((dx (f64- (f64+ (f64 x) 0.5) cx))
+           (dy (f64- (f64+ (f64 y) 0.5) cy))
+           (d (fm/hypotf dx dy))
+           ((next !u8-vec)
+             (if (f64< d (f64+ rad 1.5))
+               (let* ((a (f64- 1.0 (smoothstep (f64- rad 1.0) (f64+ rad 1.0) d)))
+                      (nx (f64/ dx rad))
+                      (ny (f64/ dy rad))
+                      (band (f64+ 0.5 (f64* 0.5 (fm/sinf (f64+ (f64* ny 9.0)
+                                                               (f64* (fbm (f64+ (f64* nx 2.5) 3.0) (f64* ny 2.5) 3) 2.2))))))
+                      (lit (clampf (f64- (f64- 0.35 (f64* nx 0.55)) (f64* ny 0.35)) 0.08 1.0)))
+                 (blend-px buf x y (f64* (lerpf r0 r1 band) lit) (f64* (lerpf g0 g1 band) lit) (f64* (lerpf b0 b1 band) lit) a))
+               buf)))
+      (planet-body-row next (fx+ x 1) ix1 y cx cy rad r0 g0 b0 r1 g1 b1))))
+
+;; Render all rows of a gas-giant planet disc.
+(def- planet-body-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (rad f64)
+                        (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (planet-body-row buf ix0 ix1 y cx cy rad r0 g0 b0 r1 g1 b1)))
+      (planet-body-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r0 g0 b0 r1 g1 b1))))
+
+;; Render one row of planetary rings with back-side occlusion.
+(def- planet-ring-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64) (rad f64)
+                       (ct f64) (st f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((dx (f64- (f64+ (f64 x) 0.5) cx))
+           (dy (f64- (f64+ (f64 y) 0.5) cy))
+           (rx (f64+ (f64* dx ct) (f64* dy st)))
+           (uy (f64+ (f64* (f64- 0.0 dx) st) (f64* dy ct)))
+           (d (fm/hypotf rx (f64* uy 3.4)))
+           (pd (fm/hypotf dx dy))
+           ((next !u8-vec)
+             (if (and (f64> d (f64* rad 1.25)) (f64< d (f64* rad 2.15))
+                      (not (and (f64< pd (f64- rad 0.5)) (f64< uy 0.0))))
+               (let* ((ring-a (f64* (fm/sinf (f64* (f64/ (f64- d (f64* rad 1.25)) (f64* rad 0.9)) 3.14159)) 0.65))
+                      (stripe (f64+ 0.7 (f64* 0.3 (fm/sinf (f64* d 0.7))))))
+                 (blend-px buf x y (f64* 220.0 stripe) (f64* 235.0 stripe) (f64* 255.0 stripe) ring-a))
+               buf)))
+      (planet-ring-row next (fx+ x 1) ix1 y cx cy rad ct st))))
+
+;; Render all rows of planetary rings.
+(def- planet-ring-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (rad f64)
+                        (ct f64) (st f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (planet-ring-row buf ix0 ix1 y cx cy rad ct st)))
+      (planet-ring-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad ct st))))
+
+;; Draw a tilted ringed gas giant planet.
+(def- draw-ringed-planet ((buf !u8-vec) (cx f64) (cy f64) (rad f64) (tilt f64)
+                          (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)) -> !u8-vec
+  (let* ((bx0 (clampi (f64->int (f64- (f64- cx rad) 4.0)) 0 639))
+         (bx1 (clampi (f64->int (f64+ (f64+ cx rad) 4.0)) 0 639))
+         (by0 (clampi (f64->int (f64- (f64- cy rad) 4.0)) 0 479))
+         (by1 (clampi (f64->int (f64+ (f64+ cy rad) 4.0)) 0 479))
+         ((buf0 !u8-vec) (planet-body-rows buf by0 by1 bx0 bx1 cx cy rad r0 g0 b0 r1 g1 b1))
+         (rx0 (clampi (f64->int (f64- cx (f64* rad 2.4))) 0 639))
+         (rx1 (clampi (f64->int (f64+ cx (f64* rad 2.4))) 0 639))
+         (ry0 (clampi (f64->int (f64- cy (f64* rad 1.6))) 0 479))
+         (ry1 (clampi (f64->int (f64+ cy (f64* rad 1.6))) 0 479)))
+    (planet-ring-rows buf0 ry0 ry1 rx0 rx1 cx cy rad (fm/cosf tilt) (fm/sinf tilt))))
+
+;; Render sky and lagoon water rows for Photo 0 (Europa Nebula Lagoon).
+(def- photo0-bg-row ((buf !u8-vec) (x i64) (y i64) (fy f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (r0 (lerpf 8.0 22.0 fy))
+           (g0 (lerpf 14.0 34.0 fy))
+           (b0 (lerpf 42.0 74.0 fy)))
+      (if (f64< fy 0.64)
+        (let* ((aur (fm/sinf (f64+ (f64* fx 7.0) (f64* (fbm (f64* fx 3.2) (f64* fy 2.5) 3) 3.8))))
+               (bt (f64/ (f64- (f64- fy 0.25) (f64* 0.08 aur)) 0.14))
+               (band (fm/expf (f64- 0.0 (f64* bt bt))))
+               (st (if (f64> (h01 (fx* x 3) (fx* y 3)) 0.9965) (f64+ 160.0 (f64* 95.0 (h01 x y))) 0.0))
+               (r (f64+ (f64+ r0 (f64* band (f64+ 30.0 (f64* 95.0 (smoothstep 0.45 0.9 fx))))) st))
+               (g (f64+ (f64+ g0 (f64* band (f64- 205.0 (f64* 65.0 (smoothstep 0.55 1.0 fx))))) st))
+               (b (f64+ (f64+ b0 (f64* band (f64+ 195.0 (f64* 45.0 fx)))) st)))
+          (photo0-bg-row (set-px buf x y (to-u8 r) (to-u8 g) (to-u8 b)) (fx+ x 1) y fy))
+        (let* ((wy (f64/ (f64- fy 0.64) 0.36))
+               (rip (f64+ (f64* (fm/sinf (f64+ (f64* wy 55.0) (f64* (fbm (f64* fx 8.0) (f64* wy 5.0) 3) 4.5))) 0.5) 0.5))
+               (r (f64+ (lerpf 10.0 26.0 rip) (f64* 25.0 (smoothstep 0.5 1.0 fx))))
+               (g (f64* (lerpf 32.0 130.0 rip) (f64- 1.0 (f64* wy 0.35))))
+               (b (lerpf 66.0 175.0 rip)))
+          (photo0-bg-row (set-px buf x y (to-u8 r) (to-u8 g) (to-u8 b)) (fx+ x 1) y fy))))))
+
+;; Fill Photo 0 background across all 480 scanlines.
+(def- photo0-bg ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let (((next !u8-vec) (photo0-bg-row buf 0 y (f64/ (f64 y) 480.0))))
+      (photo0-bg next (fx+ y 1)))))
+
+;; Draw mountain column slice for Photo 0.
+(def- photo0-mtn-col ((buf !u8-vec) (x i64) (y i64) (y0 i64) (y1 i64)) -> !u8-vec
+  (if (fx> y y1)
+    buf
+    (let ((sh (clampf (f64/ (f64 (fx- y y0)) (f64 (fx+ (fx- y1 y0) 1))) 0.0 1.0)))
+      (photo0-mtn-col (set-px buf x y (f64->int (lerpf 22.0 10.0 sh))
+                              (f64->int (lerpf 56.0 20.0 sh))
+                              (f64->int (lerpf 86.0 38.0 sh)))
+                      x (fx+ y 1) y0 y1))))
+
+;; Draw foreground shoreline column slice for Photo 0.
+(def- photo0-shore-col ((buf !u8-vec) (x i64) (y i64) (ly i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let ((d (f64/ (f64 (fx- y ly)) (f64 (fx+ (fx- 480 ly) 1)))))
+      (photo0-shore-col (blend-px buf x y (lerpf 32.0 12.0 d) (lerpf 98.0 30.0 d) (lerpf 126.0 48.0 d) 0.96)
+                        x (fx+ y 1) ly))))
+
+;; Draw mountain ridge and shoreline across all columns for Photo 0.
+(def- photo0-terrain ((buf !u8-vec) (x i64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (pt (f64/ (f64- fx 0.75) 0.18))
+           (mh (f64- (f64- 0.64 (f64* 0.16 (fbm (f64+ (f64* fx 5.5) 1.2) 0.7 4)))
+                     (f64* 0.09 (fm/expf (f64- 0.0 (f64* pt pt))))))
+           (y0 (clampi (f64->int (f64* mh 480.0)) 0 479))
+           (y1 (f64->int (f64* 0.65 480.0)))
+           (ly (clampi (f64->int (f64* (f64+ 0.83 (f64* 0.04 (fm/sinf (f64* fx 6.0)))) 480.0)) 0 480))
+           ((b1 !u8-vec) (photo0-mtn-col buf x y0 y0 y1))
+           ((b2 !u8-vec) (photo0-shore-col b1 x ly ly)))
+      (photo0-terrain b2 (fx+ x 1)))))
+
+;; Render Photo 0: Europa Nebula Lagoon.
+(def- render-photo-0 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo0-bg buf 0))
+         ((b1 !u8-vec) (draw-ringed-planet b0 150.0 120.0 56.0 -0.32 90.0 165.0 235.0 180.0 115.0 245.0))
+         ((b2 !u8-vec) (draw-ufo b1 515.0 92.0 1.15))
+         ((b3 !u8-vec) (photo0-terrain b2 0))
+         ((b4 !u8-vec) (draw-alien-character b3 430.0 295.0 110.0 0.08 0 244.0 114.0 182.0)))
+    (draw-alien-character b4 308.0 250.0 152.0 -0.05 0 250.0 204.0 21.0)))
+
+;; Render one row of Photo 1 Martian sunset sky and clouds.
+(def- photo1-sky-row ((buf !u8-vec) (x i64) (y i64) (fy f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (r0 (if (f64< fy 0.45) (lerpf 48.0 224.0 (f64/ fy 0.45))
+                 (lerpf 224.0 255.0 (f64* (f64/ (f64- fy 0.45) 0.55) 0.7))))
+           (g0 (if (f64< fy 0.45) (lerpf 24.0 98.0 (f64/ fy 0.45))
+                 (lerpf 98.0 178.0 (f64* (f64/ (f64- fy 0.45) 0.55) 0.7))))
+           (b0 (if (f64< fy 0.45) (lerpf 88.0 92.0 (f64/ fy 0.45))
+                 (lerpf 92.0 86.0 (f64* (f64/ (f64- fy 0.45) 0.55) 0.7))))
+           (cl (fbm (f64+ (f64* fx 5.0) 2.0) (f64* fy 7.5) 3))
+           (ca (if (and (f64< fy 0.55) (f64> cl 0.52)) (f64* (smoothstep 0.52 0.78 cl) 0.42) 0.0)))
+      (photo1-sky-row
+        (set-px buf x y (to-u8 (lerpf r0 255.0 ca)) (to-u8 (lerpf g0 195.0 ca)) (to-u8 (lerpf b0 145.0 ca)))
+        (fx+ x 1) y fy))))
+
+;; Fill Photo 1 sky across all 480 scanlines.
+(def- photo1-sky ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let (((next !u8-vec) (photo1-sky-row buf 0 y (f64/ (f64 y) 480.0))))
+      (photo1-sky next (fx+ y 1)))))
+
+;; Fill one half-dome bio-habitat silhouette on the Martian ridge.
+(def- draw-dome-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (dx f64) (dy f64) (dr f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((d (fm/hypotf (f64/ (f64- (f64 x) dx) dr) (f64/ (f64- (f64 y) dy) dr)))
+           ((next !u8-vec) (if (f64< d 1.0) (blend-px buf x y 76.0 38.0 62.0 0.9) buf)))
+      (draw-dome-row next (fx+ x 1) ix1 y dx dy dr))))
+
+;; Fill all rows of a Martian bio-habitat dome and its teal interior glow.
+(def- draw-dome-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (dx f64) (dy f64) (dr f64)) -> !u8-vec
+  (if (fx> y iy1)
+    (draw-glow buf dx (f64- dy (f64* dr 0.45)) (f64* dr 0.9) 94.0 234.0 212.0 0.35)
+    (let (((next !u8-vec) (draw-dome-row buf ix0 ix1 y dx dy dr)))
+      (draw-dome-rows next (fx+ y 1) iy1 ix0 ix1 dx dy dr))))
+
+;; Draw one Martian bio-habitat dome centered at (dx, dy) with radius dr.
+(def- draw-dome ((buf !u8-vec) (dx f64) (dy f64) (dr f64)) -> !u8-vec
+  (draw-dome-rows buf (f64->int (f64- dy dr)) (f64->int dy)
+                  (f64->int (f64- dx dr)) (f64->int (f64+ dx dr)) dx dy dr))
+
+;; Render one row of the Martian sandstone arch.
+(def- photo1-arch-row ((buf !u8-vec) (x i64) (y i64) (ny f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((nx (f64/ (f64- (f64 x) 315.0) 260.0))
+           (rd (fm/hypotf nx (f64* ny 1.04)))
+           (n (f64* (f64- (fbm (f64* (f64 x) 0.018) (f64* (f64 y) 0.018) 3) 0.5) 0.11))
+           (e (f64+ rd n))
+           ((next !u8-vec)
+             (if (and (f64> e 0.72) (f64< e 1.12))
+               (let* ((aa (f64* (smoothstep 0.72 0.74 e) (f64- 1.0 (smoothstep 1.10 1.12 e))))
+                      (strata (f64+ 0.80 (f64* 0.20 (fm/sinf (f64+ (f64* (f64 y) 0.16)
+                                                                   (f64* (fbm (f64* (f64 x) 0.018) (f64* (f64 y) 0.018) 2) 3.0))))))
+                      (rim (smoothstep 0.86 0.73 e)))
+                 (blend-px buf x y (f64* (lerpf 135.0 228.0 rim) strata)
+                           (f64* (lerpf 44.0 104.0 rim) strata)
+                           (f64* (lerpf 40.0 62.0 rim) strata) aa))
+               buf)))
+      (photo1-arch-row next (fx+ x 1) y ny))))
+
+;; Render all rows of the Martian sandstone arch (y < 372).
+(def- photo1-arch ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 372)
+    buf
+    (let (((next !u8-vec) (photo1-arch-row buf 0 y (f64/ (f64- (f64 y) 322.0) 238.0))))
+      (photo1-arch next (fx+ y 1)))))
+
+;; Render Martian ground column from gy..479.
+(def- photo1-ground-col ((buf !u8-vec) (x i64) (fx f64) (y i64) (gy i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let* ((t (f64/ (f64 (fx- y gy)) (f64 (fx+ (fx- 480 gy) 1))))
+           (tx (f64+ 0.85 (f64* 0.15 (fbm (f64* fx 18.0) (f64* t 8.0) 3)))))
+      (photo1-ground-col
+        (set-px buf x y (to-u8 (f64* (lerpf 145.0 76.0 t) tx))
+                (to-u8 (f64* (lerpf 50.0 24.0 t) tx))
+                (to-u8 (f64* (lerpf 42.0 34.0 t) tx)))
+        x fx (fx+ y 1) gy))))
+
+;; Render Martian foreground ground across all columns.
+(def- photo1-ground ((buf !u8-vec) (x i64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (gy (clampi (f64->int (f64* (f64- (f64+ 0.74 (f64* 0.03 (fm/sinf (f64* fx 7.0))))
+                                             (f64* 0.03 (fbm (f64* fx 6.0) 1.0 3))) 480.0)) 0 480))
+           ((next !u8-vec) (photo1-ground-col buf x fx gy gy)))
+      (photo1-ground next (fx+ x 1)))))
+
+;; Render Photo 1: Crimson Arch, Mars Prime.
+(def- render-photo-1 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo1-sky buf 0))
+         ((b1 !u8-vec) (draw-glow b0 225.0 218.0 128.0 255.0 210.0 110.0 0.65))
+         ((b2 !u8-vec) (draw-disc b1 225.0 218.0 42.0 255.0 245.0 195.0 0.98))
+         ((b3 !u8-vec) (draw-glow b2 430.0 185.0 65.0 255.0 145.0 120.0 0.55))
+         ((b4 !u8-vec) (draw-disc b3 430.0 185.0 20.0 255.0 220.0 190.0 0.96))
+         ((b5 !u8-vec) (draw-dome b4 170.0 345.0 36.0))
+         ((b6 !u8-vec) (draw-dome b5 468.0 345.0 42.0))
+         ((b7 !u8-vec) (draw-dome b6 515.0 348.0 26.0))
+         ((b8 !u8-vec) (draw-ufo b7 130.0 102.0 1.05))
+         ((b9 !u8-vec) (photo1-arch b8 0))
+         ((b10 !u8-vec) (photo1-ground b9 0)))
+    (draw-alien-character b10 325.0 234.0 168.0 -0.04 1 251.0 146.0 60.0)))
+
+;; Fill a solid vertical gradient row for Photo 2.
+(def- fill-solid-row ((buf !u8-vec) (x i64) (y i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (fill-solid-row (set-px buf x y r g b) (fx+ x 1) y r g b)))
+
+;; Fill Photo 2 night-sky vertical gradient.
+(def- photo2-bg ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let* ((fy (f64/ (f64 y) 480.0))
+           ((next !u8-vec) (fill-solid-row buf 0 y (f64->int (lerpf 10.0 22.0 fy))
+                                           (f64->int (lerpf 10.0 16.0 fy))
+                                           (f64->int (lerpf 30.0 54.0 fy)))))
+      (photo2-bg next (fx+ y 1)))))
+
+;; Blend a solid axis-aligned rectangle onto the framebuffer.
+(def- blend-rect-row ((buf !u8-vec) (x i64) (x1 i64) (y i64) (r f64) (g f64) (b f64) (a f64)) -> !u8-vec
+  (if (fx>= x x1)
+    buf
+    (blend-rect-row (blend-px buf x y r g b a) (fx+ x 1) x1 y r g b a)))
+
+;; Blend all rows of an axis-aligned rectangle onto the framebuffer.
+(def- blend-rect ((buf !u8-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (r f64) (g f64) (b f64) (a f64)) -> !u8-vec
+  (if (fx>= y0 y1)
+    buf
+    (let (((next !u8-vec) (blend-rect-row buf x0 x1 y0 r g b a)))
+      (blend-rect next x0 (fx+ y0 1) x1 y1 r g b a))))
+
+;; Draw lit apartment windows across one horizontal row of a Photo 2 building.
+(def- photo2-win-row ((buf !u8-vec) (wx i64) (wx-end i64) (wy i64)) -> !u8-vec
+  (if (fx>= wx wx-end)
+    buf
+    (let (((next !u8-vec) (if (f64> (h01 wx wy) 0.42)
+                            (blend-rect buf wx wy (fx+ wx 8) (fx+ wy 10) 250.0 220.0 150.0 0.35)
+                            buf)))
+      (photo2-win-row next (fx+ wx 18) wx-end wy))))
+
+;; Draw all lit apartment window rows of a Photo 2 building.
+(def- photo2-win-rows ((buf !u8-vec) (bx i64) (bw i64) (wy i64) (wy-end i64)) -> !u8-vec
+  (if (fx>= wy wy-end)
+    buf
+    (let (((next !u8-vec) (photo2-win-row buf (fx+ bx 14) (fx- (fx+ bx bw) 14) wy)))
+      (photo2-win-rows next bx bw (fx+ wy 22) wy-end))))
+
+;; Draw one cyberpunk bazaar building with windows and neon signage.
+(def- photo2-building ((buf !u8-vec) (i i64) (bx i64) (by i64) (bw i64) (bh i64)) -> !u8-vec
+  (let* ((x1 (if (fx< (fx+ bx bw) 640) (fx+ bx bw) 640))
+         (y1 (if (fx< (fx+ by bh) 480) (fx+ by bh) 480))
+         (cr (f64 (fx+ 16 (fx* (fxmod i 2) 6))))
+         (cg (f64 (fx+ 18 (fx* (fxmod i 3) 5))))
+         (cb (f64 (fx+ 36 (fx* (fxmod i 2) 12))))
+         (even (fx= (fxmod i 2) 0))
+         (sr (if even 244.0 34.0))
+         (sg (if even 63.0 211.0))
+         (sb (if even 158.0 238.0))
+         ((b0 !u8-vec) (blend-rect buf bx by x1 y1 cr cg cb 0.97))
+         ((b1 !u8-vec) (photo2-win-rows b0 bx bw (fx+ by 110) (fx- (fx+ by bh) 20)))
+         ((b2 !u8-vec) (draw-glow b1 (f64+ (f64 bx) (f64* (f64 bw) 0.5)) (f64 (fx+ by 62)) 62.0 sr sg sb 0.38))
+         ((b3 !u8-vec) (draw-capsule b2 (f64 (fx+ bx 18)) (f64 (fx+ by 48)) (f64 (fx- (fx+ bx bw) 18)) (f64 (fx+ by 48))
+                                     7.0 sr sg sb sr sg sb 10.0 0.42)))
+    (draw-capsule b3 (f64 (fx+ bx 26)) (f64 (fx+ by 82)) (f64 (fx- (fx+ bx bw) 26)) (f64 (fx+ by 82))
+                  4.5 250.0 204.0 21.0 56.0 189.0 248.0 7.0 0.35)))
+
+;; Render one row of wet neon street reflections for Photo 2.
+(def- photo2-street-row ((buf !u8-vec) (x i64) (y i64) (t f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (rip (f64+ 0.65 (f64* 0.35 (fm/sinf (f64+ (f64* (f64 y) 0.35) (f64* (fbm (f64* fx 12.0) (f64* t 5.0) 2) 3.5))))))
+           (p1 (f64/ (f64- fx 0.18) 0.16))
+           (p2 (f64/ (f64- fx 0.82) 0.16))
+           (p3 (f64/ (f64- fx 0.5) 0.25))
+           (p4 (f64/ (f64- fx 0.82) 0.18))
+           (e1 (fm/expf (f64- 0.0 (f64* p1 p1))))
+           (e2 (fm/expf (f64- 0.0 (f64* p2 p2))))
+           (e3 (fm/expf (f64- 0.0 (f64* p3 p3))))
+           (e4 (fm/expf (f64- 0.0 (f64* p4 p4))))
+           (r (f64* (f64+ (f64+ 18.0 (f64* 145.0 e1)) (f64* 85.0 e2)) rip))
+           (g (f64* (f64+ (f64+ 24.0 (f64* 45.0 e1)) (f64* 165.0 e3)) rip))
+           (b (f64* (f64+ (f64+ 52.0 (f64* 125.0 e1)) (f64* 195.0 e4)) rip)))
+      (photo2-street-row (set-px buf x y (to-u8 r) (to-u8 g) (to-u8 b)) (fx+ x 1) y t))))
+
+;; Render all rows of wet neon street reflections (y = 345..479).
+(def- photo2-street ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let (((next !u8-vec) (photo2-street-row buf 0 y (f64/ (f64 (fx- y 345)) 135.0))))
+      (photo2-street next (fx+ y 1)))))
+
+;; Render Photo 2: Neon Bazaar, Kepler-186f.
+(def- render-photo-2 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo2-bg buf 0))
+         ((b1 !u8-vec) (photo2-building b0 0 0 30 130 330))
+         ((b2 !u8-vec) (photo2-building b1 1 110 75 105 285))
+         ((b3 !u8-vec) (photo2-building b2 2 205 110 80 245))
+         ((b4 !u8-vec) (photo2-building b3 3 365 95 90 260))
+         ((b5 !u8-vec) (photo2-building b4 4 445 55 100 300))
+         ((b6 !u8-vec) (photo2-building b5 5 530 20 110 340))
+         ((b7 !u8-vec) (photo2-street b6 345))
+         ((b8 !u8-vec) (draw-ufo b7 320.0 72.0 0.9)))
+    (draw-alien-character b8 318.0 252.0 162.0 0.05 2 244.0 63.0 158.0)))
+
+;; Render one row of Photo 3 crystal nebula sky.
+(def- photo3-bg-row ((buf !u8-vec) (x i64) (y i64) (fy f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (neb (fbm (f64* fx 3.5) (f64* fy 3.5) 3)))
+      (photo3-bg-row
+        (set-px buf x y
+                (to-u8 (f64+ (lerpf 14.0 34.0 fy) (f64* neb 40.0)))
+                (to-u8 (f64+ (lerpf 12.0 48.0 fy) (f64* neb 30.0)))
+                (to-u8 (f64+ (lerpf 48.0 86.0 fy) (f64* neb 55.0))))
+        (fx+ x 1) y fy))))
+
+;; Fill Photo 3 background across all 480 scanlines.
+(def- photo3-bg ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let (((next !u8-vec) (photo3-bg-row buf 0 y (f64/ (f64 y) 480.0))))
+      (photo3-bg next (fx+ y 1)))))
+
+;; Render one row of a bioluminescent mushroom cap.
+(def- mush-cap-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (mx f64) (my f64) (mr f64)
+                    (cr f64) (cg f64) (cb f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((dx (f64/ (f64- (f64 x) mx) mr))
+           (dy (f64/ (f64- (f64 y) (f64- my (f64* mr 0.42))) (f64* mr 0.68)))
+           ((next !u8-vec)
+             (if (and (f64< dy 0.0) (f64< (f64+ (f64* dx dx) (f64* dy dy)) 1.0))
+               (let ((rim (smoothstep 0.55 1.0 (fm/hypotf dx dy))))
+                 (blend-px buf x y (lerpf (f64* cr 0.55) cr rim) (lerpf (f64* cg 0.55) cg rim) (lerpf (f64* cb 0.65) cb rim) 0.95))
+               buf)))
+      (mush-cap-row next (fx+ x 1) ix1 y mx my mr cr cg cb))))
+
+;; Render all rows of a bioluminescent mushroom cap.
+(def- mush-cap-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (mx f64) (my f64) (mr f64)
+                     (cr f64) (cg f64) (cb f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (mush-cap-row buf ix0 ix1 y mx my mr cr cg cb)))
+      (mush-cap-rows next (fx+ y 1) iy1 ix0 ix1 mx my mr cr cg cb))))
+
+;; Draw one glowing Pandora mushroom (stem, halo, cap).
+(def- draw-mushroom ((buf !u8-vec) (mx f64) (my f64) (mr f64) (alt bool)) -> !u8-vec
+  (let* ((cr (if alt 232.0 56.0))
+         (cg (if alt 121.0 189.0))
+         (cb (if alt 249.0 248.0))
+         ((b0 !u8-vec) (draw-capsule buf mx (f64+ my 85.0) mx (f64- my (f64* mr 0.45)) (f64* mr 0.16)
+                                     45.0 40.0 88.0 95.0 115.0 175.0 4.0 0.2))
+         ((b1 !u8-vec) (draw-glow b0 mx (f64- my (f64* mr 0.55)) (f64* mr 1.45) cr cg cb 0.42)))
+    (mush-cap-rows b1 (f64->int (f64- my (f64* mr 1.15))) (f64->int (f64- my (f64* mr 0.35)))
+                   (f64->int (f64- mx mr)) (f64->int (f64+ mx mr)) mx my mr cr cg cb)))
+
+;; Blend Photo 3 mossy forest floor (y = 370..479).
+(def- photo3-floor ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let* ((t (f64/ (f64 (fx- y 370)) 110.0))
+           ((next !u8-vec) (blend-rect-row buf 0 640 y (lerpf 16.0 8.0 t) (lerpf 62.0 24.0 t) (lerpf 68.0 38.0 t) 0.92)))
+      (photo3-floor next (fx+ y 1)))))
+
+;; Draw 42 glowing forest fireflies for Photo 3.
+(def- photo3-fireflies ((buf !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 42)
+    buf
+    (let* ((fx (f64* (h01 (fx* i 17) 3) 640.0))
+           (fy (f64+ 60.0 (f64* (h01 (fx* i 17) 9) 350.0)))
+           ((b0 !u8-vec) (draw-glow buf fx fy 12.0 110.0 231.0 183.0 0.50))
+           ((b1 !u8-vec) (draw-disc b0 fx fy 2.2 236.0 253.0 245.0 0.95)))
+      (photo3-fireflies b1 (fx+ i 1)))))
+
+;; Render Photo 3: Crystal Forest, Pandora-9.
+(def- render-photo-3 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo3-bg buf 0))
+         ((b1 !u8-vec) (draw-glow b0 130.0 95.0 70.0 165.0 180.0 252.0 0.45))
+         ((b2 !u8-vec) (draw-disc b1 130.0 95.0 28.0 224.0 231.0 255.0 0.94))
+         ((b3 !u8-vec) (draw-disc b2 188.0 128.0 14.0 196.0 181.0 253.0 0.92))
+         ((b4 !u8-vec) (draw-mushroom b3 95.0 390.0 75.0 nil))
+         ((b5 !u8-vec) (draw-mushroom b4 530.0 380.0 88.0 t))
+         ((b6 !u8-vec) (draw-mushroom b5 185.0 420.0 52.0 t))
+         ((b7 !u8-vec) (draw-mushroom b6 445.0 430.0 48.0 nil))
+         ((b8 !u8-vec) (photo3-floor b7 370))
+         ((b9 !u8-vec) (photo3-fireflies b8 0)))
+    (draw-alien-character b9 310.0 246.0 158.0 -0.06 3 192.0 132.0 252.0)))
+
+;; Render one row of Photo 4 golden Titan sky and billowing clouds.
+(def- photo4-bg-row ((buf !u8-vec) (x i64) (y i64) (fy f64) (r0 f64) (g0 f64) (b0 f64)) -> !u8-vec
+  (cond
+    ((fx>= x 640) buf)
+    ((f64> fy 0.55)
+     (let* ((fx (f64/ (f64 x) 640.0))
+            (billow (smoothstep 0.32 0.78 (fbm (f64* fx 6.0) (f64* fy 5.0) 4)))
+            (r (lerpf r0 255.0 (f64* billow 0.55)))
+            (g (lerpf g0 218.0 (f64* billow 0.55)))
+            (b (lerpf b0 175.0 (f64* billow 0.45))))
+       (photo4-bg-row (set-px buf x y (to-u8 r) (to-u8 g) (to-u8 b)) (fx+ x 1) y fy r0 g0 b0)))
+    (t
+     (photo4-bg-row (set-px buf x y (to-u8 r0) (to-u8 g0) (to-u8 b0)) (fx+ x 1) y fy r0 g0 b0))))
+
+;; Fill Photo 4 background across all 480 scanlines.
+(def- photo4-bg ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let* ((fy (f64/ (f64 y) 480.0))
+           (r0 (lerpf 24.0 245.0 (fm/powf fy 0.85)))
+           (g0 (lerpf 36.0 170.0 (fm/powf fy 0.9)))
+           (b0 (lerpf 98.0 108.0 fy))
+           ((next !u8-vec) (photo4-bg-row buf 0 y fy r0 g0 b0)))
+      (photo4-bg next (fx+ y 1)))))
+
+;; Render one row of a floating diamond sky-citadel.
+(def- citadel-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (ix f64) (iy f64) (ir f64)) -> !u8-vec
+  (if (fx> x ix1)
+    buf
+    (let* ((dx (f64/ (absf (f64- (f64 x) ix)) ir))
+           (dy (if (f64< (f64 y) iy) (f64/ (f64- iy (f64 y)) (f64* ir 1.25))
+                 (f64/ (f64- (f64 y) iy) (f64* ir 0.85))))
+           ((next !u8-vec)
+             (if (f64< (f64+ dx dy) 1.0)
+               (let ((sh (if (f64< (f64 x) ix) 1.15 0.78)))
+                 (blend-px buf x y (f64* 76.0 sh) (f64* 98.0 sh) (f64* 128.0 sh) 0.96))
+               buf)))
+      (citadel-row next (fx+ x 1) ix1 y ix iy ir))))
+
+;; Render all rows of a floating diamond sky-citadel.
+(def- citadel-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (ix f64) (iy f64) (ir f64)) -> !u8-vec
+  (if (fx> y iy1)
+    buf
+    (let (((next !u8-vec) (citadel-row buf ix0 ix1 y ix iy ir)))
+      (citadel-rows next (fx+ y 1) iy1 ix0 ix1 ix iy ir))))
+
+;; Draw one floating diamond sky-citadel with anti-gravity ring and spire beacon.
+(def- draw-citadel ((buf !u8-vec) (ix f64) (iy f64) (ir f64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (draw-glow buf ix (f64+ iy (f64* ir 0.4)) (f64* ir 1.1) 45.0 212.0 191.0 0.35))
+         ((b1 !u8-vec) (citadel-rows b0 (f64->int (f64- iy (f64* ir 1.3))) (f64->int (f64+ iy (f64* ir 0.9)))
+                                     (f64->int (f64- ix ir)) (f64->int (f64+ ix ir)) ix iy ir))
+         ((b2 !u8-vec) (draw-capsule b1 (f64- ix (f64* ir 1.1)) iy (f64+ ix (f64* ir 1.1)) iy
+                                     3.8 94.0 234.0 212.0 186.0 250.0 242.0 8.0 0.45)))
+    (draw-disc b2 ix (f64- iy (f64* ir 1.25)) 5.5 153.0 246.0 228.0 0.95)))
+
+;; Render Photo 4: Cloud Citadel, Titan Sky.
+(def- render-photo-4 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo4-bg buf 0))
+         ((b1 !u8-vec) (draw-ringed-planet b0 505.0 112.0 48.0 0.25 245.0 190.0 120.0 195.0 120.0 80.0))
+         ((b2 !u8-vec) (draw-citadel b1 132.0 248.0 66.0))
+         ((b3 !u8-vec) (draw-citadel b2 516.0 276.0 54.0))
+         ((b4 !u8-vec) (draw-ufo b3 215.0 92.0 0.95)))
+    (draw-alien-character b4 318.0 226.0 150.0 0.10 4 250.0 204.0 21.0)))
+
+;; Recursively draw a glowing branching plasma coral.
+(def- draw-coral-branch ((buf !u8-vec) (x f64) (y f64) (angle f64) (clen f64) (rad f64)
+                         (depth i64) (r f64) (g f64) (b f64)) -> !u8-vec
+  (if (or (fx<= depth 0) (f64< clen 8.0))
+    buf
+    (let* ((nx (f64+ x (f64* (fm/cosf angle) clen)))
+           (ny (f64+ y (f64* (fm/sinf angle) clen)))
+           ((b0 !u8-vec) (draw-capsule buf x y nx ny rad r g b (f64* r 1.1) (f64* g 1.1) (f64* b 1.1) (f64* rad 1.4) 0.25))
+           ((b1 !u8-vec) (draw-coral-branch b0 nx ny (f64- angle 0.42) (f64* clen 0.70) (f64* rad 0.68) (fx- depth 1) r g b)))
+      (draw-coral-branch b1 nx ny (f64+ angle 0.38) (f64* clen 0.68) (f64* rad 0.68) (fx- depth 1) r g b))))
+
+;; Render one row of Photo 5 underwater sunbeams.
+(def- photo5-bg-row ((buf !u8-vec) (x i64) (y i64) (fy f64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (sv (maxf 0.0 (fm/sinf (f64- (f64* fx 14.0) (f64* fy 4.5)))))
+           (ray (f64* (f64* (fm/powf sv 4.0) (f64- 1.0 fy)) 0.45))
+           (r (f64+ (lerpf 16.0 6.0 fy) (f64* ray 70.0)))
+           (g (f64+ (lerpf 155.0 42.0 fy) (f64* ray 130.0)))
+           (b (f64+ (lerpf 210.0 96.0 fy) (f64* ray 110.0))))
+      (photo5-bg-row (set-px buf x y (to-u8 r) (to-u8 g) (to-u8 b)) (fx+ x 1) y fy))))
+
+;; Fill Photo 5 underwater background across all 480 scanlines.
+(def- photo5-bg ((buf !u8-vec) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (let (((next !u8-vec) (photo5-bg-row buf 0 y (f64/ (f64 y) 480.0))))
+      (photo5-bg next (fx+ y 1)))))
+
+;; Draw five tendrils hanging beneath a glowing plasma jellyfish.
+(def- draw-jelly-tendrils ((buf !u8-vec) (jx f64) (jy f64) (jr f64) (t i64)) -> !u8-vec
+  (if (fx> t 2)
+    buf
+    (let* ((ft (f64 t))
+           ((next !u8-vec) (draw-capsule buf (f64+ jx (f64* (f64* ft jr) 0.22)) (f64+ jy (f64* jr 0.4))
+                                         (f64+ (f64+ jx (f64* (f64* ft jr) 0.30)) (f64* (fm/sinf (f64* ft 1.7)) 8.0))
+                                         (f64+ jy (f64* jr 1.85))
+                                         2.2 244.0 114.0 182.0 167.0 139.0 250.0 4.0 0.28)))
+      (draw-jelly-tendrils next jx jy jr (fx+ t 1)))))
+
+;; Draw one bioluminescent plasma jellyfish.
+(def- draw-jelly ((buf !u8-vec) (jx f64) (jy f64) (jr f64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (draw-glow buf jx jy (f64* jr 1.9) 244.0 114.0 182.0 0.45))
+         ((b1 !u8-vec) (draw-disc b0 jx jy (f64* jr 0.65) 251.0 182.0 206.0 0.78)))
+    (draw-jelly-tendrils b1 jx jy jr -2)))
+
+;; Blend Photo 5 seabed column from cy..479.
+(def- photo5-bed-col ((buf !u8-vec) (x i64) (y i64)) -> !u8-vec
+  (if (fx>= y 480)
+    buf
+    (photo5-bed-col (blend-px buf x y 18.0 42.0 78.0 0.97) x (fx+ y 1))))
+
+;; Render Photo 5 seabed contour across all 640 columns.
+(def- photo5-bed ((buf !u8-vec) (x i64)) -> !u8-vec
+  (if (fx>= x 640)
+    buf
+    (let* ((fx (f64/ (f64 x) 640.0))
+           (cy (clampi (f64->int (f64* (f64- (f64+ 0.80 (f64* 0.05 (fm/sinf (f64* fx 9.0))))
+                                             (f64* 0.04 (fbm (f64* fx 10.0) 2.0 3))) 480.0)) 0 480))
+           ((next !u8-vec) (photo5-bed-col buf x cy)))
+      (photo5-bed next (fx+ x 1)))))
+
+;; Draw 24 rising reef bubbles for Photo 5.
+(def- photo5-bubbles ((buf !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 24)
+    buf
+    (let* ((bx (f64+ 40.0 (f64* (h01 (fx* i 11) 5) 560.0)))
+           (by (f64+ 30.0 (f64* (h01 (fx* i 11) 13) 380.0)))
+           (br (f64+ 3.0 (f64* (h01 i 7) 5.0)))
+           ((next !u8-vec) (draw-disc buf bx by br 210.0 248.0 255.0 0.55)))
+      (photo5-bubbles next (fx+ i 1)))))
+
+;; Render Photo 5: Plasma Reef, Gliese-581.
+(def- render-photo-5 ((buf !u8-vec)) -> !u8-vec
+  (let* (((b0 !u8-vec) (photo5-bg buf 0))
+         ((b1 !u8-vec) (draw-jelly b0 115.0 165.0 34.0))
+         ((b2 !u8-vec) (draw-jelly b1 525.0 145.0 40.0))
+         ((b3 !u8-vec) (draw-jelly b2 505.0 315.0 26.0))
+         ((b4 !u8-vec) (photo5-bed b3 0))
+         ((b5 !u8-vec) (draw-coral-branch b4 75.0 468.0 -1.48 58.0 7.5 3 244.0 114.0 182.0))
+         ((b6 !u8-vec) (draw-coral-branch b5 165.0 474.0 -1.65 46.0 6.0 3 45.0 212.0 191.0))
+         ((b7 !u8-vec) (draw-coral-branch b6 470.0 474.0 -1.42 48.0 6.0 3 251.0 146.0 60.0))
+         ((b8 !u8-vec) (draw-coral-branch b7 565.0 468.0 -1.68 62.0 7.5 3 167.0 139.0 250.0))
+         ((b9 !u8-vec) (photo5-bubbles b8 0)))
+    (draw-alien-character b9 318.0 232.0 152.0 -0.08 5 251.0 113.0 133.0)))
+
+;; Render photo idx (0..5) into a fresh 640x480 RGB u8-vec.
+(def- render-photo-by-idx ((idx i64)) -> u8-vec
+  (let (((buf !u8-vec) (u8-vec-make (fx* (fx* (img-w) (img-h)) 3) 0)))
+    (cond
+      ((fx= idx 0) (render-photo-0 buf))
+      ((fx= idx 1) (render-photo-1 buf))
+      ((fx= idx 2) (render-photo-2 buf))
+      ((fx= idx 3) (render-photo-3 buf))
+      ((fx= idx 4) (render-photo-4 buf))
+      (t (render-photo-5 buf)))))
+
+;; Encode rendered 640x480 RGB buffer and write PNG atomically to path.
+(def- save-photo ((dir str) (idx i64)) -> i64 (!fs !fs-ro !io !try)
+  (let* ((path (cat dir "/photo_" (str idx) ".png"))
+         (raw (render-photo-by-idx idx)))
+    (match (img/image-make (img-w) (img-h) 3 8 raw)
+      ((res/Err msg) (progn (print-err (cat "alienpic_gen_assets: " msg)) 1))
+      ((res/Ok im)
+       (match (png/png-encode-opts im 6 'sub)
+         ((res/Err msg) (progn (print-err (cat "alienpic_gen_assets: " msg)) 1))
+         ((res/Ok bytes)
+          (if (sh/write-atomic path bytes 420)
+            (progn (print (cat "[OK] generated " path)) 0)
+            (progn (print-err (cat "alienpic_gen_assets: failed to write " path)) 1))))))))
+
+;; Generate photo_0.png .. photo_5.png into dir.
+(def- gen-all ((dir str) (i i64)) -> i64 (!fs !fs-ro !io !try)
+  (if (fx>= i 6)
+    0
+    (let ((rc (save-photo dir i)))
+      (if (not (fx= rc 0)) rc (gen-all dir (fx+ i 1))))))
+
+;; CLI entry point: writes photo_0.png .. photo_5.png into argv[1] (default ".").
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (null args) "." (car args))))
+    (gen-all dir 0)))

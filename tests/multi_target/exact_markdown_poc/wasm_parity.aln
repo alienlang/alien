@@ -1,0 +1,199 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/exact_markdown_poc/wasm_parity.aln -- Pure-Alien Wasm32 parity verifier for exact_md_alien.wasm.
+;;; Reads corpus.jsonl and docs/*.md, drives the thin Node/Bun Wasm32 runner shim (wasm_parity_shim.mjs),
+;;; compares every corpus case and document byte-for-byte against Rust exact_markdown expected outputs,
+;;; classifies 4 MiB arena limits, probes allocator coalescing and invalid UTF-8 recovery, and gates exit status.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/multi_target/exact_markdown_poc/wasm_parity.aln <js-bin> <wasm> <exp-dir> <docs-dir> [expected-docs]
+
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Filter non-empty find output lines into basenames.
+(def- collect-basenames ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (let ((ln (s/trim (car xs))))
+      (collect-basenames (cdr xs) (if (fx> (len ln) 0) (cons (sh/basename ln) acc) acc)))))
+
+;; List sorted .md filenames directly inside docs-dir.
+(def- list-md-docs ((docs-dir str)) -> (list str) !exec
+  (let* ((r (sh/exec-cmd (list "find" docs-dir "-maxdepth" "1" "-type" "f" "-name" "*.md") ""))
+         (lines (s/split-lines (at r 1))))
+    (s/sort-strings (collect-basenames lines nil))))
+
+;; Parse non-empty JSONL lines from corpus.jsonl into a list of decoded JSON objects.
+(def- parse-corpus-lines ((lines (list str)) (acc (list any))) -> (list any) !io
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-corpus-lines (cdr lines) acc)
+        (let ((dec (j/decode ln)))
+          (if (eq (car dec) 'ok)
+            (parse-corpus-lines (cdr lines) (cons (cdr dec) acc))
+            (progn (print-err (cat "[FAIL] bad corpus.jsonl line: " (str (cdr dec)))) nil)))))))
+
+;; Encode optional reveal range (nil or 2-element vec) as JSON.
+(def- rev-json ((rev any)) -> str
+  (if (vecp rev)
+    (cat "[" (str (at rev 0)) "," (str (at rev 1)) "]")
+    "null"))
+
+;; Append corpus call commands into !strbuf.
+(def- push-corpus-cmds ((cs (list any)) (first bool) (sb !strbuf)) -> !strbuf
+  (if (null cs)
+    sb
+    (let* ((c (car cs))
+           (src (j/jget-str c "src" ""))
+           (rev (get-or c "rev" nil))
+           (cmd (cat "{\"op\":\"call\",\"src\":" (j/encode src) ",\"rev\":" (rev-json rev) "}"))
+           ((s1 !strbuf) (if first sb (strbuf-push-str! sb ","))))
+      (push-corpus-cmds (cdr cs) nil (strbuf-push-str! s1 cmd)))))
+
+;; Append document file call commands into !strbuf.
+(def- push-doc-cmds ((docs-dir str) (docs (list str)) (sb !strbuf)) -> !strbuf
+  (if (null docs)
+    sb
+    (let* ((p (sh/path-join docs-dir (car docs)))
+           (cmd (cat ",{\"op\":\"file\",\"path\":" (j/encode p) "}")))
+      (push-doc-cmds docs-dir (cdr docs) (strbuf-push-str! sb cmd)))))
+
+;; Build JSON command batch for wasm_parity_shim.mjs.
+(def- build-shim-cmds ((corpus (list any)) (docs-dir str) (docs (list str)) (gc-stress bool)) -> str
+  (let* ((rec (nth 2 corpus))
+         (rec-src (j/jget-str rec "src" ""))
+         (rec-rev (get-or rec "rev" nil))
+         ((sb0 !strbuf) (strbuf-new 4096))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 (if gc-stress "[{\"op\":\"gc\",\"on\":1}" "[")))
+         ((sb2 !strbuf) (push-corpus-cmds corpus (not gc-stress) sb1))
+         ((sb3 !strbuf) (if gc-stress (strbuf-push-str! sb2 ",{\"op\":\"gc\",\"on\":0}") sb2))
+         ((sb4 !strbuf) (push-doc-cmds docs-dir docs sb3))
+         ((sb5 !strbuf) (strbuf-push-str! sb4 ",{\"op\":\"coalesce\"}"))
+         ((sb6 !strbuf) (strbuf-push-str! sb5 (cat ",{\"op\":\"bad_utf8\",\"recSrc\":" (j/encode rec-src)
+                                                   ",\"recRev\":" (rev-json rec-rev) "}]"))))
+    (strbuf-to-str sb6)))
+
+;; Verify all corpus cases byte-for-byte, returning (pass . fail).
+(def- check-corpus ((cs (list any)) (res-v (vec any)) (idx i64) (pass i64) (fail i64)) -> (pair i64 i64) !io
+  (if (null cs)
+    (cons pass fail)
+    (let* ((c (car cs))
+           (name (j/jget-str c "name" ""))
+           (exp (j/jget-str c "exp" ""))
+           (r (at res-v idx)))
+      (if (j/jget-bool r "ok" nil)
+        (let ((act (j/jget-str r "out" "")))
+          (if (equal act exp)
+            (check-corpus (cdr cs) res-v (fx+ idx 1) (fx+ pass 1) fail)
+            (progn
+              (print-err (cat "[FAIL] corpus " name ": mismatch\n  expected: " exp "\n  actual:   " act))
+              (check-corpus (cdr cs) res-v (fx+ idx 1) pass (fx+ fail 1)))))
+        (progn
+          (print-err (cat "[FAIL] corpus " name ": " (j/jget-str r "err" "")))
+          (check-corpus (cdr cs) res-v (fx+ idx 1) pass (fx+ fail 1)))))))
+
+;; Verify all docs/*.md outputs byte-for-byte and classify 4 MiB arena limits.
+(def- check-docs ((docs (list str)) (docs-dir str) (exp-dir str) (res-v (vec any)) (idx i64)
+                  (pass i64) (fail i64) (limits (list str))) -> (vec any) (!io !fs-ro)
+  (if (null docs)
+    (vec pass fail (reverse limits))
+    (let* ((f (car docs))
+           (src-len (len (read-file (sh/path-join docs-dir f))))
+           (want (read-file (sh/path-join exp-dir (cat f ".json"))))
+           (r (at res-v idx)))
+      (if (j/jget-bool r "ok" nil)
+        (let ((act (j/jget-str r "out" "")))
+          (if (equal act want)
+            (check-docs (cdr docs) docs-dir exp-dir res-v (fx+ idx 1) (fx+ pass 1) fail limits)
+            (progn
+              (print-err (cat "[FAIL] doc " f ": mismatch (expected " (str (len want)) " B, got " (str (len act)) " B)"))
+              (check-docs (cdr docs) docs-dir exp-dir res-v (fx+ idx 1) pass (fx+ fail 1) limits))))
+        (let ((tot (fx+ src-len (len want))))
+          (if (and (j/jget-bool r "arena" nil) (fx> tot 4194304))
+            (check-docs (cdr docs) docs-dir exp-dir res-v (fx+ idx 1) pass fail
+                        (cons (cat f " (src=" (str src-len) " B + out=" (str (len want)) " B = " (str tot) " B > 4194304 B arena)") limits))
+            (progn
+              (print-err (cat "[FAIL] doc " f ": " (j/jget-str r "err" "")))
+              (check-docs (cdr docs) docs-dir exp-dir res-v (fx+ idx 1) pass (fx+ fail 1) limits))))))))
+
+;; Print list of tagged notice lines.
+(def- print-notices ((tag str) (xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat tag (car xs))) (print-notices tag (cdr xs)))))
+
+;; Run full Wasm32 exact_markdown parity check via thin Node/Bun shim.
+(def- run-parity ((js-bin str) (wasm-path str) (exp-dir str) (docs-dir str) (want-docs i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" "tests/multi_target/exact_markdown_poc/wasm_parity.aln"))
+         (shim (sh/path-join (sh/dirname script) "wasm_parity_shim.mjs"))
+         (corpus (parse-corpus-lines (s/split-lines (read-file (sh/path-join exp-dir "corpus.jsonl"))) nil))
+         (docs (list-md-docs docs-dir))
+         (gc-env (sh/getenv-or "EXACT_GC_STRESS" ""))
+         (gc-stress (fx> (len gc-env) 0)))
+    (if (null corpus)
+      (progn (print-err "[FAIL] corpus.jsonl is empty") 1)
+      (let* ((cmds (build-shim-cmds corpus docs-dir docs gc-stress))
+             (rr (sh/exec-cmd (list js-bin shim wasm-path) cmds)))
+        (if (not (fx= (at rr 0) 0))
+          (progn (print-err (cat "[FAIL] wasm_parity_shim exited " (str (at rr 0)) ": " (at rr 2))) 1)
+          (let ((dec (j/decode (at rr 1))))
+            (if (not (eq (car dec) 'ok))
+              (progn (print-err (cat "[FAIL] invalid shim JSON: " (str (cdr dec)))) 1)
+              (let* ((obj (cdr dec))
+                     (runtime (j/jget-str obj "runtime" js-bin))
+                     (invalid (j/jget-bool obj "invalid" nil))
+                     (missing (j/jget-bool obj "missing" nil))
+                     (res-v (j/jget-vec obj "results" (vec))))
+                (cond
+                  (invalid (progn (print-err (cat "[FAIL] WebAssembly.validate rejected " wasm-path)) 1))
+                  (missing (progn (print-err "[FAIL] missing exports (memory, alien_wasm_alloc, alien_wasm_free, exact_md_style_wire, alien_last_error)") 1))
+                  (t
+                   (let* ((c-off (if gc-stress 1 0))
+                          (c-res (check-corpus corpus res-v c-off 0 0))
+                          (c-pass (car c-res))
+                          (c-fail (cdr c-res))
+                          (gc-idx (fx+ c-off (len corpus)))
+                          (gc-fail (if (and gc-stress (fx= (j/jget-int (at res-v gc-idx) "count" 0) 0))
+                                     (progn (print-err "[FAIL] GC stress did not run") 1)
+                                     0))
+                          (d-off (if gc-stress (fx+ gc-idx 1) gc-idx))
+                          (d-res (check-docs docs docs-dir exp-dir res-v d-off 0 0 nil))
+                          (d-pass (at d-res 0))
+                          (d-fail (at d-res 1))
+                          (limits (at d-res 2))
+                          (coal-r (at res-v (fx+ d-off (len docs))))
+                          (issues (if (j/jget-bool coal-r "coalesced" t)
+                                    nil
+                                    (list "alien_wasm_free does not coalesce adjacent free blocks (alloc 1 MB + 2 MB, free both, alloc 3 MB -> 0)")))
+                          (utf8-r (at res-v (fx+ (fx+ d-off (len docs)) 1)))
+                          (rec-exp (j/jget-str (nth 2 corpus) "exp" ""))
+                          (u-fail1 (if (or (not (fx= (j/jget-int utf8-r "rc" -1) 0))
+                                           (equal (j/jget-str utf8-r "err" "") ""))
+                                     (progn (print-err (cat "[FAIL] invalid UTF-8 not rejected on wasm32: rc="
+                                                            (str (j/jget-int utf8-r "rc" -1)))) 1)
+                                     0))
+                          (rec-obj (get-or utf8-r "rec" nil))
+                          (u-fail2 (if (and (mapp rec-obj) (j/jget-bool rec-obj "ok" nil)
+                                            (equal (j/jget-str rec-obj "out" "") rec-exp))
+                                     0
+                                     (progn (print-err "[FAIL] wasm32 instance did not recover after a fail-closed call") 1)))
+                          (cnt-fail (if (and (fx>= want-docs 0) (not (fx= (len docs) want-docs)))
+                                      (progn (print-err (cat "[FAIL] expected " (str want-docs) " documents in " docs-dir
+                                                             ", found " (str (len docs)))) 1)
+                                      0))
+                          (fail (fx+ c-fail (fx+ gc-fail (fx+ d-fail (fx+ u-fail1 (fx+ u-fail2 cnt-fail)))))))
+                     (print-notices "[KNOWN_LIMIT] wasm32 4 MiB FFI exchange arena: " limits)
+                     (print-notices "[KNOWN_ISSUE] wasm32 backend: " issues)
+                     (print (cat "WASM_PARITY " runtime ": corpus=" (str c-pass) "/" (str (len corpus))
+                                 " docs=" (str d-pass) "/" (str (len docs))
+                                 " known_limit=" (str (len limits)) " known_issue=" (str (len issues))
+                                 " fail=" (str fail)))
+                     (if (or (fx> fail 0) (not (null limits)) (not (null issues))) 1 0))))))))))))
+
+;; CLI entry point: <js-bin> <wasm-path> <expected-dir> <docs-dir> [expected-docs].
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 4)
+      (progn (print-err "Usage: wasm_parity.aln <js-bin> <exact_md_alien.wasm> <expected-dir> <docs-dir> [expected-docs]") 2)
+      (let ((want (if (fx>= (len args) 5) (int (nth 4 args)) -1)))
+        (run-parity (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) want)))))

@@ -1,5 +1,5 @@
 ;;; tests/game/test_cross_isa_lockstep.aln -- Native x86-64/arm64 lockstep hash oracle
-;;; for Plasma Rift 2D and Hyperion 3D v2 (cross-checked bit-for-bit against Wasm32 in games_w10_studio_test.mjs).
+;;; for Plasma Rift 2D and Hyperion 3D v2 (cross-checked bit-for-bit against Wasm32 in tests/game/test_games_wasm_e2e.aln).
 
 (import result :as r)
 (import plasma_rift :as pr)
@@ -23,9 +23,14 @@
       (fnv1a-loop b (fx+ i 1) n m))))
 
 (def- hex-digit ((v i64)) -> str
-  (if (fx< v 10) (str v)
-    (cond ((fx= v 10) "a") ((fx= v 11) "b") ((fx= v 12) "c")
-          ((fx= v 13) "d") ((fx= v 14) "e") (t "f"))))
+  (cond
+    ((fx< v 10) (str v))
+    ((fx= v 10) "a")
+    ((fx= v 11) "b")
+    ((fx= v 12) "c")
+    ((fx= v 13) "d")
+    ((fx= v 14) "e")
+    (t "f")))
 
 (def- u32-hex ((h i64) (shift i64) (acc str)) -> str
   (if (fx< shift 0) acc

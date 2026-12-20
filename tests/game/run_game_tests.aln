@@ -2,7 +2,9 @@
 ;;; tests/game/run_game_tests.aln -- Consolidated AlienGames Wave 1 test runner (`make test-game`).
 ;;; 1. Compiles and runs pure (--caps none --strict-types -O2) suites in tests/game/*.aln.
 ;;; 2. Builds build/games-site via tools/scripts/build-games-site.aln (zero-import Wasm32).
-;;; 3. Runs headless Wasm32 E2E test suite tests/web/games_wasm_e2e_test.mjs under Node.
+;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln),
+;;;    AGMP auditor & 2000-case diff oracle (test_games_agmp_auditor.aln), and
+;;;    headless Wasm32 E2E suite (test_games_wasm_e2e.aln) + SIMD decoder suite.
 
 (import sh :as sh)
 (import str :as s)
@@ -67,6 +69,17 @@
           (cons t (has-skip-marker? out err)))
         (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil))))))
 
+;; Run one executable pure-Alien test script via build/alien-run --lib-dir lib, propagating [SKIP] lines.
+(def- run-aln-script ((alien-run str) (script str)) -> (pair bool bool) (!io !exec !try)
+  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" script) "")))
+    (if (fx= (at rr 0) 0)
+      (let ((out (s/trim (at rr 1)))
+            (err (s/trim (at rr 2))))
+        (if (fx> (len out) 0) (print out) 0)
+        (if (fx> (len err) 0) (print err) 0)
+        (cons t (has-skip-marker? out err)))
+      (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil)))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/abs-path "build/alien"))
          (alien-run (sh/abs-path "build/alien-run"))
@@ -97,23 +110,16 @@
       (print (cat "[FAIL] build-games-site:\n" (at rsite 1) (at rsite 2)))
       (print (s/trim (at rsite 1))))
     (let* ((node-bin (sh/which "node"))
-           (r5 (run-node-suite node-bin "tests/web/games_wasm_e2e_test.mjs" t))
-           (r6 (run-node-suite node-bin "tests/web/games_w2_hotreload_test.mjs" t))
-           (r7 (run-node-suite node-bin "tests/web/games_w3_nebula_test.mjs" t))
-           (r8 (run-node-suite node-bin "tests/web/games_w4_swarm_test.mjs" t))
-           (r9 (run-node-suite node-bin "tests/web/games_w5_kepler_test.mjs" t))
-           (r10 (run-node-suite node-bin "tests/web/games_w6_remote_test.mjs" t))
-           (r11 (run-node-suite node-bin "tests/web/games_w7_titan_test.mjs" t))
-           (r12 (run-node-suite node-bin "tests/web/games_w8_flagship_test.mjs" t))
-           (r13 (run-node-suite node-bin "tests/web/games_w9_rollback_lab_test.mjs" t))
-           (r14 (run-node-suite node-bin "tests/web/games_w10_studio_test.mjs" t))
+           (r5 (run-aln-script alien-run "tests/game/test_games_web_static.aln"))
+           (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
+           (r7 (run-aln-script alien-run "tests/game/test_games_wasm_e2e.aln"))
            (r15 (run-node-suite node-bin "tests/web/games_v10_wasm_simd_test.mjs" t))
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r8) (cdr r9) (cdr r10) (cdr r11) (cdr r12) (cdr r13) (cdr r14) (cdr r15))))
+           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15))))
       (if (and ok1 ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r6) (car r7) (car r8) (car r9) (car r10) (car r11) (car r12) (car r13) (car r14) (car r15))
+               (car r5) (car r6) (car r7) (car r15))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
         1))))
