@@ -517,24 +517,35 @@
       (cons (list (mksym "mvc_o" (str i)) `(bytes-u32-at ,s (fx+ ,p ,(+ 16 (* 4 i)))))
             (gen-packed-offs (cdr cols) s p (+ i 1)))))
 
-  ;; Single-column inline validation expression for column i at bound offset o inside [hdr, end).
-  (def- gen-packed-col-ok (ty s o hdr end)
-    (cond
-      ((eq ty 'i64)
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
-             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
-      ((eq ty 'str)
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3)
-             (fx<= (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1))) ,end)))
-      (t
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
-
-  ;; Conjunction of inline validation checks for all columns of a packed row.
-  (def- gen-packed-checks (cols s hdr end i)
+  ;; Emit inline contiguous-offset, bounds, tag, fixnum-range, and bool validation expressions without offset wrap.
+  (def- gen-packed-checks-loop (cols s exp end use-len i acc)
     (if (null cols)
-      nil
-      (cons (gen-packed-col-ok (col-type (car cols)) s (mksym "mvc_o" (str i)) hdr end)
-            (gen-packed-checks (cdr cols) s hdr end (+ i 1)))))
+      (reverse (cons `(fx= ,exp ,end) acc))
+      (let* ((ty (col-type (car cols)))
+             (o (mksym "mvc_o" (str i)))
+             (chk (cond
+                    ((eq ty 'i64)
+                     `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 9)) (fx= (byte ,s ,o) 1)
+                           (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+                    ((eq ty 'str)
+                     (if use-len
+                       (let ((lsym (mksym "mvc_l" (str i))))
+                         `(and (fx= ,o ,exp) (fx>= ,lsym 0) (fx= (byte ,s ,o) 3) (fx<= ,lsym (fx- (fx- ,end ,o) 5))))
+                       `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 5)) (fx= (byte ,s ,o) 3)
+                             (fx<= (bytes-u32-at ,s (fx+ ,o 1)) (fx- (fx- ,end ,o) 5)))))
+                    (t `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 2)) (fx= (byte ,s ,o) 4)
+                             (fx<= (byte ,s (fx+ ,o 1)) 1)))))
+             (nxt (cond
+                    ((eq ty 'i64) `(fx+ ,o 9))
+                    ((eq ty 'str)
+                     (if use-len `(fx+ ,o (fx+ 5 ,(mksym "mvc_l" (str i))))
+                       `(fx+ ,o (fx+ 5 (bytes-u32-at ,s (fx+ ,o 1))))))
+                    (t `(fx+ ,o 2)))))
+        (gen-packed-checks-loop (cdr cols) s nxt end use-len (+ i 1) (cons chk acc)))))
+
+  ;; Conjunction of strict contiguous inline validation checks for all columns of a packed row.
+  (def- gen-packed-checks (cols s hdr end i)
+    (gen-packed-checks-loop cols s hdr end nil i nil))
 
   ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
@@ -738,33 +749,19 @@
          (json-binds n (cdr cols) x (+ i 1) nil is-str
            (cons (list (list (mksym "mvc_sb" (str (+ i 1))) '!strbuf) (list w prev prefix (acc-call n c x))) acc))))))
 
-  ;; Generate length bindings ((mvc_l<i> (bytes-u32-at s (fx+ mvc_o<i> 1))) ...) for str columns inside validated range.
+  ;; Generate length bindings ((mvc_l<i> (bytes-u32-at s (fx+ mvc_o<i> 1))) ...) for str columns without offset wrap.
   (def- gen-packed-str-lens (cols s i)
     (if (null cols)
       nil
       (let ((rest (gen-packed-str-lens (cdr cols) s (+ i 1))))
         (if (eq (col-type (car cols)) 'str)
           (let ((o (mksym "mvc_o" (str i))))
-            (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o mvc_hdr) (fx<= (fx+ ,o 5) mvc_end)) (bytes-u32-at ,s (fx+ ,o 1)) 0)) rest))
+            (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o 0) (fx<= ,o (fx- mvc_end 5))) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
           rest))))
 
-  ;; Single-column inline validation expression using pre-bound mvc_l<i> for str columns.
-  (def- gen-packed-col-ok-fast (ty s o lsym hdr end)
-    (cond
-      ((eq ty 'i64)
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
-             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
-      ((eq ty 'str)
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3) (fx<= (fx+ (fx+ ,o 5) ,lsym) ,end)))
-      (t
-       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
-
-  ;; Conjunction of inline validation checks using pre-bound mvc_l<i> for str columns.
+  ;; Conjunction of strict contiguous inline validation checks using pre-bound mvc_l<i> for str columns.
   (def- gen-packed-checks-fast (cols s hdr end i)
-    (if (null cols)
-      nil
-      (cons (gen-packed-col-ok-fast (col-type (car cols)) s (mksym "mvc_o" (str i)) (mksym "mvc_l" (str i)) hdr end)
-            (gen-packed-checks-fast (cdr cols) s hdr end (+ i 1)))))
+    (gen-packed-checks-loop cols s hdr end t i nil))
 
   ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
   ;; When row-first-sym is non-nil, the first exposed column conditionally emits "{" (first row) or ",{" (subsequent rows).
@@ -907,7 +904,8 @@
                     (pbody (if (= pcnt 0)
                              '(strbuf-push-str! mvc_sb0 "{}")
                              `(let* ,(car pjb) ,(json-close-expr pcnt plast-str)))))
-               `(if (or (fx< mvc_p 0) (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols))))) (fx> mvc_end (len mvc_s))
+               `(if (or (fx< mvc_p 0) (fx< mvc_end 0) (fx> mvc_end (len mvc_s))
+                        (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                         (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
                         (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
                   mvc_sb0
@@ -941,7 +939,7 @@
                        (result/Err (mvc.core/RepoErrInternal "bad rows"))
                        (,(mksym "packed->" n "-rows-json!") mvc_sb0 mvc_ns 9 (bytes-u32-at mvc_ns 5) mvc_first (cdr mvc_rest))))))
                 (result/Err (mvc.core/RepoErrInternal "trailing packed row bytes")))
-              (let ((mvc_end (if (or (fx< mvc_p 0) (fx> (fx+ mvc_p 16) mvc_slen)) -1
+              (let ((mvc_end (if (or (fx< mvc_p 0) (fx> mvc_p (fx- mvc_slen 16))) -1
                                (let ((mvc_e0 (bytes-u32-at mvc_s (fx+ mvc_p 12))))
                                  (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
                 (if (fx< mvc_end 0)
@@ -960,7 +958,7 @@
                             (rexact-rem (if (= rcnt 0) `(fx- mvc_rem ,rclose-len)
                                           `(let ((mvc_r1 ,(packed-json-exact-rem-expr cols 'mvc_s 0 t nil 'mvc_first 'mvc_rem)))
                                              (if (fx< mvc_r1 0) -1 (fx- mvc_r1 ,rclose-len))))))
-                       `(if (or (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                       `(if (or (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
                                 (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
                                 (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
                           (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
