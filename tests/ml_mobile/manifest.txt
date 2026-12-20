@@ -16,6 +16,8 @@ tests/ml_mobile/dispatch_test.c builds,size
 tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/fenv_hostile.h kernels,builds,w7_kernels,size
 tests/ml_mobile/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
+tests/ml_mobile/mlm_a64_slab.h runtime,speech,vision,size
+tests/ml_mobile/mlm_mini_env.h speech,vision,size
 tests/ml_mobile/harness_hosted.c kernels,builds,format,plan,tokenizer,w7_kernels,size
 tests/ml_mobile/nolibc_start.c kernels,builds,format,plan,runtime,tokenizer,speech,vision,w7_kernels,size
 tests/ml_mobile/test_format.aln format,fmt,size

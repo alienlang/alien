@@ -2,36 +2,8 @@
  * nolibc_start.c on AArch64 under qemu-aarch64). Validates a synthetic AMPK package, executes
  * prefill(68) + 3 decodes + reset(0) + 68*append on the requested CPU tier (scalar/neon/dotprod),
  * checks layout-1 Q4_0 and Q8_0 kernels against scalar, and prints the exact XXH64 logits digest. */
-#include "ampk.h"
-#include "ampk_kernels.h"
-#include "ampk_math.h"
-#include "ampk_rt_internal.h"
-#include "harness_io.h"
-
-/* Static 3 MiB BSS slab for freestanding AArch64 execution (no mmap/malloc needed). */
-static uint8_t g_slab[3u * 1024u * 1024u + 65536u];
-
-static void put_hex64(uint64_t v) {
-    static const char hx[] = "0123456789abcdef";
-    char s[17];
-    for (int i = 15; i >= 0; i--) {
-        s[i] = hx[v & 15u];
-        v >>= 4;
-    }
-    s[16] = '\0';
-    hx_puts(1, s);
-}
-
-static void put_i32(int32_t v) {
-    char buf[16], out[16];
-    if (v < 0) { hx_puts(1, "-"); v = -v; }
-    int n = 0;
-    uint32_t u = (uint32_t)v;
-    do { buf[n++] = (char)('0' + (u % 10u)); u /= 10u; } while (u > 0u);
-    for (int i = 0; i < n; i++) out[i] = buf[n - 1 - i];
-    out[n] = '\0';
-    hx_puts(1, out);
-}
+#define MLM_A64_SLAB_BYTES (3u * 1024u * 1024u)
+#include "mlm_a64_slab.h"
 
 static uint64_t hash_f32_bits(const float *p, int32_t n) {
     ampk_xxh64_state st;
@@ -125,67 +97,9 @@ int hx_main(int argc, char **argv) {
     tier_chk_ctx tcc = {tier};
     if (ampk_fenv_call(check_tier_fenv_wrap, &tcc) != AMPK_OK) { hx_puts(2, "[FAIL] layout1/f16_4x3 tier mismatch\n"); return 1; }
 
-    char *raw_buf = NULL;
-    long raw_n = hx_read_file(argv[1], &raw_buf);
-    if (raw_n < (long)AMPK_PREFIX_BYTES || !raw_buf) { hx_puts(2, "[FAIL] read pkg\n"); return 1; }
-    size_t fsz = (size_t)raw_n;
-    const uint8_t *pkg = (const uint8_t *)raw_buf;
-
-    ampk_prefix_info pi;
-    ampk_diag diag;
-    if (ampk_validate_prefix(pkg, fsz, 0, &pi, &diag) != AMPK_OK) { hx_puts(2, "[FAIL] prefix\n"); return 1; }
-
-    ampk_open_opts opts;
-    AMPK_MEMSET(&opts, 0, sizeof(opts));
-    opts.threads = 1u;
-    uint64_t r0_struct = (sizeof(ampk_model) + 63u) & ~(uint64_t)63u;
-    ampk_layout lay;
+    ampk_model *m = a64_open_pkg(argv[1], tier);
+    if (!m) { hx_puts(2, "[FAIL] a64 open\n"); return 1; }
     ampk_err err = {0, NULL};
-    if (ampk_compute_layout(&pi, &opts, r0_struct, AMPK_MIN_WORKER_STACK, &lay, NULL, &err) != AMPK_OK) {
-        hx_puts(2, "[FAIL] layout\n"); return 1;
-    }
-    if (lay.slab_size > 3u * 1024u * 1024u) { hx_puts(2, "[FAIL] slab > 3 MiB\n"); return 1; }
-
-    uintptr_t p = (uintptr_t)g_slab;
-    uint8_t *slab = (uint8_t *)((p + 65535u) & ~(uintptr_t)65535u);
-    AMPK_MEMSET(slab, 0, (size_t)lay.slab_size);
-    ampk_model *m = (ampk_model *)(void *)slab;
-    uint8_t *r1 = slab + lay.r1_off;
-    m->slab_base = slab;
-    m->slab_size = lay.slab_size;
-    m->eff_ctx = lay.eff_ctx;
-    m->eff_threads = 1u;
-    m->lay = lay;
-    m->pi = pi;
-    m->tier = tier;
-    m->r2_static = slab + lay.r2_off;
-    m->r3_kv = slab + lay.r3_off;
-    m->r4_scratch = slab + lay.r4_off;
-
-    const ampk_section *sm = &pi.sec[0];
-    const ampk_section *st = &pi.sec[pi.idx[AMPK_SEC_TENSORS]];
-    const ampk_section *sp = &pi.sec[pi.idx[AMPK_SEC_PLAN]];
-    const ampk_section *smp = &pi.sec[pi.idx[AMPK_SEC_MEMPLAN]];
-    const ampk_section *sw = &pi.sec[pi.idx[AMPK_SEC_WEIGHTS]];
-    AMPK_MEMCPY(r1 + lay.meta_off, pkg + sm->offset, (size_t)sm->size);
-    AMPK_MEMCPY(r1 + lay.tensors_off, pkg + st->offset, (size_t)st->size);
-    AMPK_MEMCPY(r1 + lay.plan_off, pkg + sp->offset, (size_t)sp->size);
-    AMPK_MEMCPY(r1 + lay.memplan_off, pkg + smp->offset, (size_t)smp->size);
-    AMPK_MEMCPY(slab + lay.r5_off, pkg + sw->offset, (size_t)sw->size);
-    m->pi.meta = r1 + lay.meta_off;
-    m->meta_sec = r1 + lay.meta_off;
-    m->tensors_sec = r1 + lay.tensors_off;
-    m->plan_sec = r1 + lay.plan_off;
-    m->memplan_sec = r1 + lay.memplan_off;
-    m->weights_base = slab + lay.r5_off;
-    m->weights_size = sw->size;
-
-    if (ampk_validate_tensors(m->tensors_sec, st->size, &m->pi, &diag) != AMPK_OK) { hx_puts(2, "[FAIL] tensors\n"); return 1; }
-    if (ampk_validate_plan_full(m->plan_sec, sp->size, m->memplan_sec, smp->size, m->tensors_sec, st->size,
-                                &m->pi, r1 + lay.plan_work_off, (size_t)lay.plan_work_size, &diag) != AMPK_OK) {
-        hx_puts(2, "[FAIL] plan\n"); return 1;
-    }
-    if (ampk_init_roles(m, &err) != AMPK_OK) { hx_puts(2, "[FAIL] roles\n"); return 1; }
 
     int32_t toks[68];
     for (int i = 0; i < 68; i++) toks[i] = (i * 17 + 3) % 256;
@@ -213,9 +127,9 @@ int hx_main(int argc, char **argv) {
     if (h_pre != h_app || h_kv != h_kv_app) { hx_puts(2, "[FAIL] prefill!=append\n"); return 1; }
 
     hx_puts(1, "[PASS] a64-e2e "); hx_puts(1, argv[2]);
-    hx_puts(1, " hash="); put_hex64(h_pre);
-    hx_puts(1, " kv="); put_hex64(h_kv);
-    hx_puts(1, " dec="); put_i32(d[0]); hx_puts(1, ","); put_i32(d[1]); hx_puts(1, ","); put_i32(d[2]);
-    hx_puts(1, " after="); put_hex64(h_after); hx_puts(1, "\n");
+    hx_puts(1, " hash="); a64_hex64(h_pre);
+    hx_puts(1, " kv="); a64_hex64(h_kv);
+    hx_puts(1, " dec="); a64_i32(d[0]); hx_puts(1, ","); a64_i32(d[1]); hx_puts(1, ","); a64_i32(d[2]);
+    hx_puts(1, " after="); a64_hex64(h_after); hx_puts(1, "\n");
     return 0;
 }
