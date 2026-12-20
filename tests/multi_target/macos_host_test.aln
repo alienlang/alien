@@ -228,9 +228,14 @@
        "    (print (cat \"MACOS_ACR_OK:\" (str r)))\n"
        "    0))\n"))
 
-;; Verify `xa-compile-air-a64-to-elf-eval` builds `alien-eval` as a static AArch64 ELF64 (and runs under qemu-aarch64)
-;; while `xa-compile-air-a64-to-elf-packed` still rejects `__xa_recv_stash_take`.
-(def- mh-check-a64-eval ((tmp str) (eval-src str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+;; True on a native Linux AArch64 host (`uname -sm` is "Linux aarch64").
+(def- mh-linux-a64-host-p () -> bool !exec
+  (let ((r (mh-run (list "uname" "-sm"))))
+    (and (fx= (nth 0 r) 0) (mh-has-p (nth 1 r) "Linux aarch64"))))
+
+;; Verify `xa-compile-air-a64-to-elf-eval` builds `alien-eval` as a static AArch64 ELF64 (and runs on Linux natively
+;; or under qemu-aarch64) while `xa-compile-air-a64-to-elf-packed` still rejects `__xa_recv_stash_take`.
+(def- mh-check-a64-eval ((tmp str) (eval-src str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
   (let* ((e1 (cat tmp "/eval_a64"))
          (e2 (cat tmp "/eval_a64_rej"))
          (r1 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-eval"
@@ -240,13 +245,23 @@
          (st1 (mh-check st0 "xa-compile-air-a64-to-elf-eval builds alien-eval (actor stash ops) as AArch64 ELF64"
                 (and (fx= (nth 0 r1) 0) (mh-nonempty-p e1) (equal (mh-magic e1) "7f454c46"))))
          (st2 (mh-check st1 "xa-compile-air-a64-to-elf-packed still rejects __xa_recv_stash_take"
-                (and (not (fx= (nth 0 r2) 0)) (mh-has-p (cat (nth 1 r2) (nth 2 r2)) "__xa_recv_stash_take"))))
-         (q (sh/which "qemu-aarch64")))
-    (if (null q)
-      (mh-skip st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
-      (let ((rq (mh-run (list q e1 "--eval" "(+ 19 23)"))))
-        (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
-          (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))))
+                (and (not (fx= (nth 0 r2) 0)) (mh-has-p (cat (nth 1 r2) (nth 2 r2)) "__xa_recv_stash_take")))))
+    ;; Linux ELF64 user-mode execution (`qemu-aarch64` or native Linux aarch64) is unavailable on macOS;
+    ;; do not count it as a Darwin SKIP under `--no-skip`.
+    (cond
+      (macos
+       (progn (print "  [N/A] AArch64 ELF64 alien-eval live run: Linux-only (Darwin host)") st2))
+      ((mh-linux-a64-host-p)
+       (let ((rq (mh-run (list e1 "--eval" "(+ 19 23)"))))
+         (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 natively on Linux aarch64"
+           (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))
+      (t
+       (let ((q (sh/which "qemu-aarch64")))
+         (if (null q)
+           (mh-skip st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
+           (let ((rq (mh-run (list q e1 "--eval" "(+ 19 23)"))))
+             (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
+               (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n"))))))))))
 
 ;; Host-independent checks: dispatcher coverage, --eval-host, Darwin Makefile recipes, link argv, Linux defaults.
 (def mh-common ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
@@ -267,7 +282,7 @@
                 (and (fx= (nth 0 r-eh) 0) (mh-nonempty-p eobj) (equal (mh-magic eobj) "cffaedfe"))))
          (st3 (mh-check st2 "xa-compile-air-obj-cli without --eval-host still rejects the stash ops"
                 (not (fx= (nth 0 r-en) 0))))
-         (st3b (mh-check-a64-eval tmp eval-src st3))
+         (st3b (mh-check-a64-eval tmp eval-src st3 macos))
          (mk-d (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Darwin" "HOST_ARCH=arm64"
                              "BOOTSTRAP_BIN=build/alien-compiler")))
          (mk-l (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Linux" "HOST_ARCH=x86_64"

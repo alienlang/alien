@@ -835,7 +835,7 @@ test-quick: build/alien-compiler $(SELFTEST_COMPILER_DEP) tools
 ifdef DARWIN_HOST
 # On a macOS Apple Silicon host: the native host checks, then the Apple Phase 2B suite with --no-skip against the real
 # SDK (SDKROOT defaults to `xcrun --show-sdk-path`).
-test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test build/xa_eval_all.aln
+test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-test build/alien-ir-verify build/alien-air-eval build/xa_eval_all.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); if [ -z "$${SDKROOT:-}" ]; then SDKROOT=$$(xcrun --show-sdk-path 2>/dev/null || true); export SDKROOT; fi; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
@@ -847,7 +847,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/embedded_maturity_security_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/freestanding_lib_and_air_opt_test.aln
+	@printf '[N/A] freestanding_lib_and_air_opt_test.aln: Linux-only (requires build/alien-compiler-selftest and x86-64 ELF host)\n'
 
 # Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison, so the full alien-test
 # run (which includes Phase 0) passes --skip-bootstrap.

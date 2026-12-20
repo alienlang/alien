@@ -2245,7 +2245,7 @@
          (dd (p2b-llvm-tool (list "llvm-dwarfdump" "llvm-dwarfdump-19" "llvm-dwarfdump-18" "llvm-dwarfdump-17")
                (list "dwarfdump") macos))
          (sta0 (p2b-audit tmp stw alien comp od nm dd))
-         (sta (p2b-fused-a64-obj-check tmp sta0 comp nm od)))
+         (sta (p2b-fused-a64-obj-check tmp sta0 comp nm od macos)))
     (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))
     (cond
@@ -2295,8 +2295,9 @@
 
 ;; Verify the >= 2048-def fused parallel AArch64 object path (`xa-be-a64-obj-try-fused`): cross-chunk calls across all 8
 ;; chunks, static quote, structural fused-vs-legacy layout proof on BOTH Darwin Mach-O and Linux ELF, Darwin Mach-O
-;; determinism/zero-svc/BRANCH26/PAGE21/zero-.Lxa_, and live qemu-aarch64 parity against the legacy -O0 path.
-(def- p2b-fused-a64-obj-check (tmp st comp nm od) (!io !fs !exec)
+;; determinism/zero-svc/BRANCH26/PAGE21/zero-.Lxa_, and live parity against the legacy -O0 path (native Mach-O on
+;; macOS arm64, or ELF under qemu-aarch64 on Linux).
+(def- p2b-fused-a64-obj-check (tmp st comp nm od macos) (!io !fs !exec)
   (let* ((src (cat tmp "/fused_2056.aln"))
          (dar1 (cat tmp "/fused_dar1.o"))
          (dar2 (cat tmp "/fused_dar2.o"))
@@ -2346,34 +2347,53 @@
          (clang (p2b-tool (list "clang")))
          (lld (p2b-tool (list "ld.lld")))
          (qemu (p2b-tool (list "qemu-aarch64"))))
-    (if (not (and (p2b-file-p clang) (p2b-file-p lld) (p2b-file-p qemu)))
-      (p2b-skip st1 "fused AArch64 -O2 .o live qemu-aarch64 parity vs legacy -O0 .o" "clang/ld.lld/qemu-aarch64")
-      (let* ((crt-c (cat tmp "/fused_crt0.c"))
-             (crt-o (cat tmp "/fused_crt0.o"))
-             (bin-f (cat tmp "/fused_bin_o2"))
-             (bin-0 (cat tmp "/fused_bin_o0"))
-             (_wc (write-file crt-c
-                    (cat "#include <stdint.h>\n#include <stddef.h>\nextern int main(int,char**,char**);\n"
-                         "__attribute__((naked)) void _start(void){__asm__ volatile(\"ldr x0,[sp]\\nadd x1,sp,#8\\nadd x2,x1,x0,lsl #3\\nadd x2,x2,#8\\nbl main\\nmov x8,#94\\nsvc #0\\n\");}\n"
-                         "unsigned long getauxval(unsigned long t){(void)t;return 0;} char *getenv(const char *n){(void)n;return 0;}\n"
-                         "int clock_gettime(int i,void *ts){(void)i;((uint64_t*)ts)[0]=0;((uint64_t*)ts)[1]=0;return 0;}\n"
-                         "int pthread_attr_init(void*a){(void)a;return 0;} int pthread_attr_destroy(void*a){(void)a;return 0;}\n"
-                         "int pthread_attr_setstack(void*a,void*b,size_t s){(void)a;(void)b;(void)s;return 0;}\n"
-                         "int pthread_attr_getstack(const void*a,void**b,size_t*s){(void)a;*b=0;*s=0;return -1;}\n"
-                         "int pthread_getattr_np(unsigned long t,void*a){(void)t;(void)a;return -1;}\n"
-                         "int pthread_create(void*t,const void*a,void*(*f)(void*),void*g){(void)t;(void)a;(void)f;(void)g;return -1;}\n"
-                         "unsigned long pthread_self(void){return 1;} void*pthread_getspecific(unsigned k){(void)k;return 0;}\n"
-                         "int pthread_setspecific(unsigned k,const void*v){(void)k;(void)v;return 0;}\n"
-                         "int pthread_tryjoin_np(unsigned long t,void**r){(void)t;(void)r;return -1;}\n")))
-             (rc (if b-ok (p2b-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" crt-c "-o" crt-o)) (list 1 "" "")))
-             (rlf (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-f crt-o elf-f)) (list 1 "" "")))
-             (rl0 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-0 crt-o elf-0)) (list 1 "" "")))
-             (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list qemu bin-f)) (list 1 "" "")))
-             (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list qemu bin-0)) (list 1 "" ""))))
-        (p2b-check st1 "fused AArch64 -O2 .o matches legacy -O0 .o live under qemu-aarch64 (FUSED_OK:100)"
-          (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
-               (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
-               (equal (nth 1 ef) (nth 1 e0))))))))
+    (cond
+      (macos
+       (let ((dar-cc (if (p2b-file-p "/usr/bin/clang") "/usr/bin/clang" clang)))
+         (if (not (p2b-file-p dar-cc))
+           (p2b-skip st1 "fused AArch64 -O2 Mach-O live parity vs legacy -O0 Mach-O" "clang")
+           (let* ((sdk (sh/getenv "SDKROOT"))
+                  (sdk-args (if (and (stringp sdk) (fx> (len sdk) 0)) (list "-isysroot" sdk) nil))
+                  (bin-f (cat tmp "/fused_dar_o2"))
+                  (bin-0 (cat tmp "/fused_dar_o0"))
+                  (rlf (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list dar1 "-o" bin-f "-lpthread" "-lm"))) (list 1 "" "build failed")))
+                  (rl0 (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list dar0 "-o" bin-0 "-lpthread" "-lm"))) (list 1 "" "build failed")))
+                  (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list bin-f)) rlf))
+                  (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list bin-0)) rl0)))
+             (if (and (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)) nil (print-err (cat (nth 2 ef) (nth 2 e0))))
+             (p2b-check st1 "fused AArch64 -O2 Mach-O matches legacy -O0 Mach-O live natively on macOS arm64 (FUSED_OK:100)"
+               (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
+                    (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
+                    (equal (nth 1 ef) (nth 1 e0))))))))
+      ((not (and (p2b-file-p clang) (p2b-file-p lld) (p2b-file-p qemu)))
+       (p2b-skip st1 "fused AArch64 -O2 .o live qemu-aarch64 parity vs legacy -O0 .o" "clang/ld.lld/qemu-aarch64"))
+      (t
+       (let* ((crt-c (cat tmp "/fused_crt0.c"))
+              (crt-o (cat tmp "/fused_crt0.o"))
+              (bin-f (cat tmp "/fused_bin_o2"))
+              (bin-0 (cat tmp "/fused_bin_o0"))
+              (_wc (write-file crt-c
+                     (cat "#include <stdint.h>\n#include <stddef.h>\nextern int main(int,char**,char**);\n"
+                          "__attribute__((naked)) void _start(void){__asm__ volatile(\"ldr x0,[sp]\\nadd x1,sp,#8\\nadd x2,x1,x0,lsl #3\\nadd x2,x2,#8\\nbl main\\nmov x8,#94\\nsvc #0\\n\");}\n"
+                          "unsigned long getauxval(unsigned long t){(void)t;return 0;} char *getenv(const char *n){(void)n;return 0;}\n"
+                          "int clock_gettime(int i,void *ts){(void)i;((uint64_t*)ts)[0]=0;((uint64_t*)ts)[1]=0;return 0;}\n"
+                          "int pthread_attr_init(void*a){(void)a;return 0;} int pthread_attr_destroy(void*a){(void)a;return 0;}\n"
+                          "int pthread_attr_setstack(void*a,void*b,size_t s){(void)a;(void)b;(void)s;return 0;}\n"
+                          "int pthread_attr_getstack(const void*a,void**b,size_t*s){(void)a;*b=0;*s=0;return -1;}\n"
+                          "int pthread_getattr_np(unsigned long t,void*a){(void)t;(void)a;return -1;}\n"
+                          "int pthread_create(void*t,const void*a,void*(*f)(void*),void*g){(void)t;(void)a;(void)f;(void)g;return -1;}\n"
+                          "unsigned long pthread_self(void){return 1;} void*pthread_getspecific(unsigned k){(void)k;return 0;}\n"
+                          "int pthread_setspecific(unsigned k,const void*v){(void)k;(void)v;return 0;}\n"
+                          "int pthread_tryjoin_np(unsigned long t,void**r){(void)t;(void)r;return -1;}\n")))
+              (rc (if b-ok (p2b-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" crt-c "-o" crt-o)) (list 1 "" "")))
+              (rlf (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-f crt-o elf-f)) (list 1 "" "")))
+              (rl0 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin-0 crt-o elf-0)) (list 1 "" "")))
+              (ef (if (fx= (nth 0 rlf) 0) (p2b-run (list qemu bin-f)) (list 1 "" "")))
+              (e0 (if (fx= (nth 0 rl0) 0) (p2b-run (list qemu bin-0)) (list 1 "" ""))))
+         (p2b-check st1 "fused AArch64 -O2 .o matches legacy -O0 .o live under qemu-aarch64 (FUSED_OK:100)"
+           (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
+                (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
+                (equal (nth 1 ef) (nth 1 e0)))))))))
 
 ;; Entry point: run the suite in a private temp directory (kept when ALIEN_KEEP_TMP is set) and exit non-zero on failure.
 (def xa-cli-main () (!io !fs !exec)
