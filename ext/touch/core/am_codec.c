@@ -1098,6 +1098,63 @@ static int sd_begin(SdWalk *w, AmExecCtx *ctx, const uint8_t *desc, uint32_t des
     return sd_index(w);
 }
 
+#ifndef ALIEN_TOUCH_RELEASE
+static bool sd_skip_name_checked(const uint8_t *d, uint32_t len, uint32_t *pos) {
+    if (len - *pos < 2U) return false;
+    uint16_t nl = am_rd_u16(d + *pos);
+    if (len - *pos - 2U < nl) return false;
+    *pos += 2U + (uint32_t)nl;
+    return true;
+}
+
+/* Bounded offset-only index walk for already-validated dev slot descriptors. */
+int am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
+                uint32_t **out_types, uint32_t *out_type_count) {
+    if (ctx == NULL || ctx->arena == NULL || desc == NULL ||
+        out_types == NULL || out_type_count == NULL) return AM_ERR_INVALID;
+    if (desc_len < 3U || desc_len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
+    uint32_t pos = 2U;
+    uint16_t tc = am_rd_u16(desc);
+    if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
+    uint32_t *types = NULL;
+    if (tc != 0U) {
+        types = (uint32_t *)am_arena_alloc_raw(ctx->arena, 4U * (size_t)tc);
+        if (types == NULL) return AM_ERR_OOM;
+    }
+    for (uint32_t i = 0; i < tc; ++i) {
+        if (pos >= desc_len) return AM_ERR_VERIFY;
+        types[i] = pos;
+        uint8_t k = desc[pos++];
+        if (!sd_skip_name_checked(desc, desc_len, &pos)) return AM_ERR_VERIFY;
+        if (desc_len - pos < 2U) return AM_ERR_VERIFY;
+        uint16_t cnt = am_rd_u16(desc + pos);
+        pos += 2U;
+        if (k == SD_STRUCT) {
+            for (uint32_t j = 0; j < cnt; ++j) {
+                if (!sd_skip_name_checked(desc, desc_len, &pos)) return AM_ERR_VERIFY;
+                if (sd_texpr(desc, desc_len, &pos, tc, 1U) != AM_OK) return AM_ERR_VERIFY;
+            }
+        } else if (k == SD_ADT) {
+            for (uint32_t c = 0; c < cnt; ++c) {
+                if (!sd_skip_name_checked(desc, desc_len, &pos)) return AM_ERR_VERIFY;
+                if (desc_len - pos < 2U) return AM_ERR_VERIFY;
+                uint16_t fc = am_rd_u16(desc + pos);
+                pos += 2U;
+                for (uint32_t x = 0; x < fc; ++x) {
+                    if (sd_texpr(desc, desc_len, &pos, tc, 1U) != AM_OK) return AM_ERR_VERIFY;
+                }
+            }
+        } else {
+            return AM_ERR_VERIFY;
+        }
+    }
+    if (pos >= desc_len) return AM_ERR_VERIFY;
+    *out_types = types;
+    *out_type_count = tc;
+    return (int)pos;
+}
+#endif
+
 int am_state_conforms(AmExecCtx *ctx, AmVal v, const uint8_t *desc, uint32_t desc_len) {
     if (ctx == NULL || ctx->arena == NULL) return AM_ERR_INVALID;
     SdWalk w;

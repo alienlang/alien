@@ -3333,6 +3333,14 @@ static int counter_tap(AmApp *app) {
     return step_commit(app, &e);
 }
 
+static bool test_verify_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
+                                 const uint8_t nonce_h[16], const uint8_t nonce_c[16],
+                                 uint64_t reload_seq, int32_t status, const uint8_t mac[32]) {
+    uint8_t want[32];
+    am_reload_host_mac(key, nonce_h, nonce_c, reload_seq, status, want);
+    return am_ct_memeq(want, mac, 32);
+}
+
 static void test_hot_reload(void) {
     size_t l1, l2, l3, l4;
     uint8_t *v1 = app_counter(&l1, 0), *v2 = app_counter(&l2, 1), *v3 = app_counter(&l3, 2);
@@ -3373,9 +3381,9 @@ static void test_hot_reload(void) {
     ev_viewport(&vp, 16, 1600, 1600, 2);
     int rc = am_app_hot_reload_authenticated(app, &auth, req, rl, vp.buf, vp.len, &pe, &me, hmac);
     CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
-    CHECK(am_reload_verify_host_mac(key, nh, nc, 1, rc, hmac));
-    CHECK(!am_reload_verify_host_mac(key, nh, nc, 1, AM_OK, hmac));
-    CHECK(!am_reload_verify_host_mac(key, nh, nc, 2, rc, hmac));
+    CHECK(test_verify_host_mac(key, nh, nc, 1, rc, hmac));
+    CHECK(!test_verify_host_mac(key, nh, nc, 1, AM_OK, hmac));
+    CHECK(!test_verify_host_mac(key, nh, nc, 2, rc, hmac));
     CHECK_EQ(pe.code_epoch, ce + 1);
     CHECK_EQ(pe.measure_env_gen, 2);
     REQUIRE(parse_patch(&pe, &g_patch) == AM_OK);
@@ -3453,7 +3461,7 @@ static void test_hot_reload(void) {
     am_reload_challenge(&auth, nh2);
     rc = am_app_hot_reload_authenticated(app, &auth, req, rl, NULL, 0, &pe, &me, hmac);
     CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
-    CHECK(am_reload_verify_host_mac(key, nh2, nc, 2, rc, hmac));
+    CHECK(test_verify_host_mac(key, nh2, nc, 2, rc, hmac));
     /* abort first: nothing published, old code keeps running */
     REQUIRE(am_app_abort(app, pe.pending_token, AM_ABORT_VALIDATION) == AM_OK);
     CHECK_EQ(am_app_committed_code_epoch(app), ce2);

@@ -859,6 +859,33 @@ static inline void vn_zero_padding(AmVNodeObj *vn) {
     }
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline void vn_init_fields(AmVNodeObj *vn, uint8_t k, int64_t key, uint32_t cn,
+                                  const VnParsedMeta *m, AmPropEntry *props, AmBindEntry *binds,
+                                  AmVal *children) {
+    vn->kind = k;
+    vn->prop_count = (uint8_t)m->np;
+    vn->bind_count = (uint8_t)m->nb;
+    vn->flags = m->vflags;
+    vn->child_count = cn;
+    vn->key = key;
+    vn->field_id = m->field_id;
+    vn->list_id = m->list_id;
+    vn->lazy_total_items = m->total;
+    vn->lazy_item_h_q4 = m->item_h;
+    vn->lazy_base_overscan = m->bov;
+    vn->lazy_max_overscan = m->mov;
+    vn->scroll_target_y_q4 = m->jtarget;
+    vn->scroll_jump_seq = m->jseq;
+    vn->_pad1 = 0;
+    vn_zero_padding(vn);
+    vn->props = props;
+    vn->binds = binds;
+    vn->children = children;
+}
+
 /* Cold path for a NULL or full arena, kept out-of-line so hot am_rt_mk_vnode avoids a 1.5 KiB stack
  * frame. It validates into stack scratch first (INVALID > OOM precedence) and never clears a prior
  * sticky ctx->trap: OOM is raised only once the node is known not to fit. */
@@ -887,25 +914,8 @@ static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, AmArena *fa, uintptr_t s0_base, s
     AmBindEntry *binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
     for (uint32_t i = 0; i < m.np; ++i) props[i] = oom_props[i];
     for (uint32_t i = 0; i < m.nb; ++i) binds[i] = oom_binds[i];
-    vn->kind = k;
-    vn->prop_count = (uint8_t)m.np;
-    vn->bind_count = (uint8_t)m.nb;
-    vn->flags = m.vflags;
-    vn->child_count = cn;
-    vn->key = key;
-    vn->field_id = m.field_id;
-    vn->list_id = m.list_id;
-    vn->lazy_total_items = m.total;
-    vn->lazy_item_h_q4 = m.item_h;
-    vn->lazy_base_overscan = m.bov;
-    vn->lazy_max_overscan = m.mov;
-    vn->scroll_target_y_q4 = m.jtarget;
-    vn->scroll_jump_seq = m.jseq;
-    vn->_pad1 = 0;
-    vn_zero_padding(vn);
-    vn->props = props;
-    vn->binds = binds;
-    vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
+    vn_init_fields(vn, k, key, cn, &m, props, binds,
+                   (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds));
     for (uint32_t i = 0; i < cn; ++i) vn->children[i] = cv[i];
     rt_ok(err);
     return am_val_make_ptr(h, AM_TAG_VNODE);
@@ -992,25 +1002,8 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     h->flags = 0;
     h->payload_len = (uint32_t)exact_payload;
     fa->used = saved_used + 8U + exact_payload;
-    vn->kind = k;
-    vn->prop_count = (uint8_t)m.np;
-    vn->bind_count = (uint8_t)m.nb;
-    vn->flags = m.vflags;
-    vn->child_count = cn;
-    vn->key = key;
-    vn->field_id = m.field_id;
-    vn->list_id = m.list_id;
-    vn->lazy_total_items = m.total;
-    vn->lazy_item_h_q4 = m.item_h;
-    vn->lazy_base_overscan = m.bov;
-    vn->lazy_max_overscan = m.mov;
-    vn->scroll_target_y_q4 = m.jtarget;
-    vn->scroll_jump_seq = m.jseq;
-    vn->_pad1 = 0;
-    vn_zero_padding(vn);
-    vn->props = props;
-    vn->binds = binds;
-    vn->children = (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds);
+    vn_init_fields(vn, k, key, cn, &m, props, binds,
+                   (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds));
     if (cn != 0U) am_memcpy(vn->children, cv, 8U * (size_t)cn);
     rt_ok(err);
     return am_val_make_ptr(h, AM_TAG_VNODE);

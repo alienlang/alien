@@ -6,7 +6,6 @@ const q4=(v,m=QN)=>v>=m&&v<=QX;
 export const cl=(v,a,b)=>(v>a?(v<b?v:b):a),nf=(v)=>(v-v===0?+v:0);
 const isI32=(v)=>typeof v==="number"&&(v|0)===v,fin=(v)=>M.round(nf(v));
 export const viewCount=AM.amProfileViewCount;
-export const propIsI32=AM.amProfilePropI32Admitted;
 export const propIsStr=AM.amProfilePropStrAdmitted;
 export const evAdmitted=AM.amProfileEventAdmitted;
 export const effAdmitted=AM.amProfileEffectAdmitted;
