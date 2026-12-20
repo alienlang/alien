@@ -170,56 +170,38 @@
                    (i64-vec-ref geom (fx+ b 2)) (i64-vec-ref geom (fx+ b 3))
                    (i64-vec-ref geom (fx+ b 4)) (i64-vec-ref ybases ci) x y)))
 
-  ;; Converts one general 3-component (YCbCr or raw RGB) scanline y with per-component row bases ybases[0..2].
-  (def- row-3comp-sb ((sb !strbuf) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
-                      (tabs YccTabs) (is-rgb bool) (w i64) (y i64) (x i64)) -> !strbuf
-    (if (fx>= x w)
-      sb
-      (let* ((c0 (upsample-comp planes geom ybases 0 x y))
-             (c1 (upsample-comp planes geom ybases 1 x y))
-             (c2 (upsample-comp planes geom ybases 2 x y)))
-        (if is-rgb
-          (let* (((s1 !strbuf) (strbuf-push-byte! sb c0))
-                 ((s2 !strbuf) (strbuf-push-byte! s1 c1)))
-            (row-3comp-sb (strbuf-push-byte! s2 c2) planes geom ybases tabs t w y (fx+ x 1)))
-          (row-3comp-sb (push-ycc1 sb c0 c1 c2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))
-                        planes geom ybases tabs nil w y (fx+ x 1))))))
-
-  ;; Converts one 4-component scanline y: mode 5 = Adobe inverted CMYK, mode 6 = Adobe YCCK, mode 8 = raw non-Adobe CMYK.
-  (def- row-4comp-sb ((sb !strbuf) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
-                      (tabs YccTabs) (mode i64) (w i64) (y i64) (x i64)) -> !strbuf
+  ;; Converts one fallback scanline y into affine strbuf: modes 1/2/3/7=YCbCr, 4=RGB, 5=Adobe CMYK, 6=YCCK, 8=raw CMYK.
+  (def- row-slow-sb ((sb !strbuf) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
+                     (tabs YccTabs) (mode i64) (w i64) (y i64) (x i64)) -> !strbuf
     (if (fx>= x w)
       sb
       (let* ((s0 (upsample-comp planes geom ybases 0 x y))
              (s1 (upsample-comp planes geom ybases 1 x y))
-             (s2 (upsample-comp planes geom ybases 2 x y))
-             (s3 (upsample-comp planes geom ybases 3 x y)))
+             (s2 (upsample-comp planes geom ybases 2 x y)))
         (cond
+          ((fx= mode 4)
+           (let* (((b1 !strbuf) (strbuf-push-byte! sb s0)) ((b2 !strbuf) (strbuf-push-byte! b1 s1)))
+             (row-slow-sb (strbuf-push-byte! b2 s2) planes geom ybases tabs 4 w y (fx+ x 1))))
           ((fx= mode 6)
-           (let (((b3 !strbuf) (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))))
-             (row-4comp-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 6 w y (fx+ x 1))))
-          ((fx= mode 5)
-           (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx- 255 s0)))
-                  ((b2 !strbuf) (strbuf-push-byte! b1 (fx- 255 s1)))
-                  ((b3 !strbuf) (strbuf-push-byte! b2 (fx- 255 s2))))
-             (row-4comp-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 5 w y (fx+ x 1))))
-          (t
-           (let* (((b1 !strbuf) (strbuf-push-byte! sb s0))
-                  ((b2 !strbuf) (strbuf-push-byte! b1 s1))
-                  ((b3 !strbuf) (strbuf-push-byte! b2 s2)))
-             (row-4comp-sb (strbuf-push-byte! b3 s3) planes geom ybases tabs 8 w y (fx+ x 1))))))))
+           (let* ((s3 (upsample-comp planes geom ybases 3 x y))
+                  ((b3 !strbuf) (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))))
+             (row-slow-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 6 w y (fx+ x 1))))
+          ((or (fx= mode 5) (fx= mode 8))
+           (let* ((s3 (upsample-comp planes geom ybases 3 x y)) (inv (fx= mode 5))
+                  ((b1 !strbuf) (strbuf-push-byte! sb (if inv (fx- 255 s0) s0)))
+                  ((b2 !strbuf) (strbuf-push-byte! b1 (if inv (fx- 255 s1) s1)))
+                  ((b3 !strbuf) (strbuf-push-byte! b2 (if inv (fx- 255 s2) s2))))
+             (row-slow-sb (strbuf-push-byte! b3 (if inv (fx- 255 s3) s3)) planes geom ybases tabs mode w y (fx+ x 1))))
+          (t (row-slow-sb (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))
+                          planes geom ybases tabs mode w y (fx+ x 1)))))))
 
   ;; Renders fallback/general color modes (scalar YCbCr 1/2/3/7, RGB 4, Adobe CMYK 5, Adobe YCCK 6, raw CMYK 8) into affine strbuf.
   (def- render-slow-sb-loop ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                              (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (if (fx>= y ye)
       (strbuf-to-str sb)
-      (let (((s1 !strbuf)
-             (cond
-               ((fx= mode 4) (row-3comp-sb sb planes geom ybases tabs t w y 0))
-               ((or (fx= mode 5) (fx= mode 6) (fx= mode 8)) (row-4comp-sb sb planes geom ybases tabs mode w y 0))
-               (t (row-3comp-sb sb planes geom ybases tabs nil w y 0)))))
-        (render-slow-sb-loop planes geom ybases tabs mode w (fx+ y 1) ye s1))))
+      (render-slow-sb-loop planes geom ybases tabs mode w (fx+ y 1) ye
+                           (row-slow-sb sb planes geom ybases tabs mode w y 0))))
 
   ;; Concatenates string strips into one contiguous u8-vec using native u8-vec-copy-str (memcpy speed).
   (def concat-str-strips ((dst !u8-vec) (strips (vec str)) (i i64) (n i64) (off i64)) -> u8-vec
@@ -397,18 +379,15 @@
       (dispatch-fast-u8 p0 (if has3 (vec-ref planes 1) p0) (if has3 (vec-ref planes 2) p0)
                         geom ybases mode w drow y0 y1 (u8-vec-make nb 0))))
 
-  ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates Gray8/R5 SIMD modes to u8-vec kernels).
+  ;; Renders rows [y .. ye) from packed i32-vec planes into str (delegates to render-color-strip-u8).
   ;; Modes: 0=gray, 1=ycc444, 2=ycc420, 3=ycc-gen, 4=rgb, 5=cmyk-adobe, 6=ycck, 7=ycc422, 8=cmyk-raw.
   (def render-color-strip-window ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                                   (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
     (if (fx>= y ye)
       (strbuf-to-str sb)
-      (let ((drow (if (fx= mode 0) w (fx* w 3))))
-        (if (color-strip-fast? planes geom ybases mode w drow y ye)
-          (let* ((nb (fx* (fx- ye y) drow))
-                 (uv (run-fast-color-strip planes geom ybases mode w drow y ye nb)))
-            (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 nb))))
-          (render-slow-sb-loop planes geom ybases tabs mode w y ye sb)))))
+      (let* ((drow (cond ((fx= mode 0) w) ((or (fx= mode 5) (fx= mode 6) (fx= mode 8)) (fx* w 4)) (t (fx* w 3))))
+             (uv (render-color-strip-u8 planes geom ybases tabs mode w drow y ye)))
+        (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 (u8-vec-len uv)))))))
 
   ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray and R5 SIMD 4:4:4/4:2:0/4:2:2).
   (def render-color-strip-u8 ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
@@ -651,9 +630,22 @@
   (def- init-r5-cur ((st-off i64) (pos i64)) -> !u8-vec
     (put-s64-le! (u8-vec-make (fx+ st-off 64) 0) st-off pos))
 
+  ;; SIMD scans data[pos..end) for the next non-stuffed marker, returning p_after if it equals want (0xD0..0xD7), else -1.
+  ;; Pass pff>=0 while skipping repeated 0xFF fill bytes; pass pff=-1 to start a fresh SIMD search from pos.
+  (def- find-rst-r5 ((data str) (pos i64) (end i64) (want i64) (pff i64)) -> i64
+    (if (fx>= pff 0)
+      (cond
+        ((fx>= pff end) -1)
+        ((fx= (byte data pff) 255) (find-rst-r5 data pos end want (fx+ pff 1)))
+        ((fx= (byte data pff) 0) (find-rst-r5 data (fx+ pff 1) end want -1))
+        ((fx= (byte data pff) want) (fx+ pff 1))
+        (t -1))
+      (let ((ff (bytes-find-byte data pos 255)))
+        (if (or (fx< ff 0) (fx>= (fx+ ff 1) end)) -1 (find-rst-r5 data pos end want (fx+ ff 1))))))
+
   ;; Zero-alloc streaming MCU-row loop: reuses ONE 46 KiB cur-s + ONE 3.8 KiB prev-seam + ONE 3.8 KiB cpack across all rows.
-  ;; Bit-reader/DC state stays in-place in cur-s[st-off..st-off+48) across rows (zero per-row unpack/repack).
-  (def- jdec-420-r5-rows ((cfg JdecR5Cfg) (my i64)
+  ;; Bit-reader/DC state stays in-place in cur-s[st-off..st-off+48) across rows; dri-info=(rows_per_rst<<3)|ridx (0 if DRI=0).
+  (def- jdec-420-r5-rows ((cfg JdecR5Cfg) (my i64) (dri-info i64)
                           (prev-seam !u8-vec) (cur-s !u8-vec) (cpack !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
     (let ((mrows (jdecr5cfg-mrows cfg)))
       (if (fx>= my mrows)
@@ -679,8 +671,17 @@
                    (rend (if (fx< (fx+ my 1) mrows) (imin 15 rem-y) (imin 16 rem-y)))
                    ((cp2 !u8-vec) (if (and (fx> my 0) (fx> rend 1)) (pack-cur0-cpack! cp1 pw cw cw-img prev-seam s6) cp1))
                    ((d2 !u8-vec) (render-420-cur-rows! d1 prev-seam s6 my 0 rend w h pw cw ch cp2))
-                   ((ps1 !u8-vec) (if (fx< (fx+ my 1) mrows) (save-420-seam! prev-seam s6 pw cw) prev-seam)))
-              (jdec-420-r5-rows cfg (fx+ my 1) ps1 s6 cp2 d2)))))))
+                   ((ps1 !u8-vec) (if (fx< (fx+ my 1) mrows) (save-420-seam! prev-seam s6 pw cw) prev-seam))
+                   (nmy (fx+ my 1))
+                   (do-rst (and (fx> dri-info 0) (fx< nmy mrows) (fx= (fxmod nmy (fxshr dri-info 3)) 0))))
+              (if do-rst
+                (let* ((ridx (fxand dri-info 7))
+                       (p-next (find-rst-r5 (jdecr5cfg-data cfg) (get-s64-le s6 st-off) (jdecr5cfg-end cfg) (fx+ 208 ridx) -1)))
+                  (if (fx< p-next 0)
+                    (jc-err "")
+                    (let (((r1 !u8-vec) (put-s64-le! (u8-vec-fill s6 (fx+ st-off 8) 40 0) st-off p-next)))
+                      (jdec-420-r5-rows cfg nmy (fxor (fxand dri-info -8) (fxand (fx+ ridx 1) 7)) ps1 r1 cp2 d2))))
+                (jdec-420-r5-rows cfg nmy dri-info ps1 s6 cp2 d2))))))))
 
   ;; Returns true when all 64 quantizers fit signed 16-bit (1 <= q <= 32767; excludes 16-bit DQT >= 32768).
   (def- qtab-s16-ok? ((qt i64-vec) (i i64)) -> bool
@@ -700,8 +701,8 @@
          (fx>= (i64-vec-len qy) 64) (fx>= (i64-vec-len qc) 64)
          (qtab-s16-ok? qy 0) (qtab-s16-ok? qc 0)))
 
-  ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder returning (Ok (cons rgb eoi-cost)) for budget debit.
-  (def decode-420-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64)
+  ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder with optional row-aligned DRI (dri==0 or dri%mc==0).
+  (def decode-420-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
     (if (not (r5-ycc-tabs-ok? data pos end w h 32 16 dc0 ac0 dc1 ac1 qy qc))
@@ -713,12 +714,14 @@
              (ch (fxshr (fx+ h 1) 1))
              (st-off (fx* pw 24)))
         (if (or (fx< cw (fxshr (fx+ w 1) 1))
-                (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes)))
+                (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes))
+                (and (fx> dri 0) (not (fx= (fxmod dri mc) 0))))
           (jc-err "")
           (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
-                 (cfg (make-jdecr5cfg data end w h pw cw ch mc mrows st-off tab)))
+                 (cfg (make-jdecr5cfg data end w h pw cw ch mc mrows st-off tab))
+                 (dri-info (if (fx> dri 0) (fxshl (fx/ dri mc) 3) 0)))
             (r5-direct-cost
-              (jdec-420-r5-rows cfg 0
+              (jdec-420-r5-rows cfg 0 dri-info
                                 (u8-vec-make (fx+ pw (fxshl cw 1)) 0)
                                 (init-r5-cur st-off pos)
                                 (u8-vec-make (fxshl cw 2) 0)
@@ -730,7 +733,7 @@
   (def decode-420-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64)
                              (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                              (qy i64-vec) (qc i64-vec)) -> (res/Result u8-vec str)
-    (match (decode-420-r5-direct-work data pos end w h dc0 ac0 dc1 ac1 qy qc)
+    (match (decode-420-r5-direct-work data pos end w h 0 dc0 ac0 dc1 ac1 qy qc)
       ((res/Err e) (jc-err e))
       ((res/Ok pr) (res/Ok (car pr)))))
 
@@ -752,7 +755,14 @@
                  ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst doff cur-s yoff cp2 0 sw)))
             (render-420-scaled-rows! cfg mode ms my (fx+ r 1) rend cur-s cp2 d1))))))
 
-  ;; Zero-alloc streaming scaled 4:2:0 / 4:4:4 MCU-row loop (modes 1..4, 7..9; reuses ONE L1-hot strip + ONE row scratch cp0).
+  ;; Copies rows r..rend-1 of an 8-row Gray8 strip into dst (single bulk copy when pw == w!).
+  (def- copy-gray-rows! ((dst !u8-vec) (cur-s &u8-vec) (y0 i64) (r i64) (rend i64) (w i64) (pw i64)) -> !u8-vec
+    (cond
+      ((fx>= r rend) dst)
+      ((and (fx= r 0) (fx= pw w)) (u8-vec-copy dst (fx* y0 w) cur-s 0 (fx* rend w)))
+      (t (copy-gray-rows! (u8-vec-copy dst (fx* (fx+ y0 r) w) cur-s (fx* r pw) w) cur-s y0 (fx+ r 1) rend w pw))))
+
+  ;; Zero-alloc streaming MCU-row loop for modes 1..3 (4:2:0 scaled), 4/7..9 (4:4:4), 5 (4:2:2), and 6 (Gray8).
   (def- jdec-420-scaled-r5-rows ((cfg JdecR5Cfg) (mode i64) (ms i64) (my i64)
                                  (cur-s !u8-vec) (cp0 !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
     (let ((mrows (jdecr5cfg-mrows cfg)))
@@ -766,161 +776,78 @@
                (stat (get-s64-le s6 (fx+ st-off 56))))
           (if (or (not (fx= done mc)) (not (fx= stat 0)))
             (jc-err "")
-            (let* (((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* (fx* sw sh) 3) 0) dst))
-                   (rend (imin ms (fx- sh (fx* my ms)))))
-              (render-420-scaled-rows! cfg mode ms my 0 rend s6 cp0 d0)))))))
+            (let* (((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* (fx* sw sh) (if (fx= mode 6) 1 3)) 0) dst))
+                   (y0 (fx* my ms)) (rend (imin ms (fx- sh y0))))
+              (cond
+                ((fx= mode 5)
+                 (let* ((roff (fxor (fxshl rend 8) (fxor 131072 (fxshl pw 24))))
+                        ((d1 !u8-vec) (u8-vec-png-unfilter-row 10 11 d0 (fx* y0 (fx* sw 3)) s6 roff cp0 (jdecr5cfg-cw cfg) sw)))
+                   (jdec-420-scaled-r5-rows cfg 5 8 (fx+ my 1) s6 cp0 d1)))
+                ((fx= mode 6)
+                 (let (((d1 !u8-vec) (copy-gray-rows! d0 s6 y0 0 rend sw pw)))
+                   (jdec-420-scaled-r5-rows cfg 6 8 (fx+ my 1) s6 cp0 d1)))
+                (t (render-420-scaled-rows! cfg mode ms my 0 rend s6 cp0 d0)))))))))
 
   ;; Direct single-pass streaming Baseline 4:4:4 YCbCr->RGB24 decoder (flt=16 mode=4 + flt=9 bpp=3; zero full-frame planes).
   (def decode-444-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (if (not (r5-ycc-tabs-ok? data pos end w h 8 8 dc0 ac0 dc1 ac1 qy qc))
-      (jc-err "")
-      (let* ((mc (fxshr (fx+ w 7) 3))
-             (mrows (fxshr (fx+ h 7) 3))
-             (pw (fxshl mc 3))
-             (st-off (fx* pw 24))
-             (out-b (fx* (fx* w h) 3))
-             (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-        (if (fx> out-b lim-b)
-          (jc-err "")
-          (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
-                 (cfg (make-jdecr5cfg data end w h pw pw h mc mrows st-off tab)))
-            (r5-direct-cost
-              (jdec-420-scaled-r5-rows cfg 4 8 0 (init-r5-cur st-off pos)
-                                       (u8-vec-make (if (fx= pw w) 0 (fxshl w 1)) 0)
-                                       (u8-vec-make 0 0))
-              pos))))))
-
-  ;; Zero-alloc streaming Baseline 4:2:2 MCU-row loop (flt=16 mode=5 + single-call 8-row flt=10 bpp=11 is_422=1!).
-  (def- jdec-422-r5-rows ((cfg JdecR5Cfg) (my i64)
-                          (cur-s !u8-vec) (dum &u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
-    (let ((mrows (jdecr5cfg-mrows cfg)))
-      (if (fx>= my mrows)
-        (r5-finish-eoi cfg cur-s dst)
-        (let* ((st-off (jdecr5cfg-st-off cfg)) (pw (jdecr5cfg-pw cfg)) (cw (jdecr5cfg-cw cfg))
-               (w (jdecr5cfg-w cfg)) (h (jdecr5cfg-h cfg)) (mc (jdecr5cfg-mc cfg))
-               ((s6 !u8-vec) (u8-vec-png-unfilter-row 16 5 cur-s pw (jdecr5cfg-data cfg)
-                                                      (jdecr5cfg-end cfg) (jdecr5cfg-tab cfg) st-off mc))
-               (done (get-s64-le s6 (fx+ st-off 48)))
-               (stat (get-s64-le s6 (fx+ st-off 56))))
-          (if (or (not (fx= done mc)) (not (fx= stat 0)))
-            (jc-err "")
-            (let* (((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* (fx* w h) 3) 0) dst))
-                   (y0 (fxshl my 3))
-                   (rend (imin 8 (fx- h y0)))
-                   ;; Bit 17 = is_422: exact 16px/iter AVX2 & NEON h2v1 fancy upsampling + YCbCr->RGB24 in ONE call!
-                   (roff (fxor (fxshl rend 8) (fxor 131072 (fxshl pw 24))))
-                   ((d1 !u8-vec) (u8-vec-png-unfilter-row 10 11 d0 (fx* y0 (fx* w 3)) s6 roff dum cw w)))
-              (jdec-422-r5-rows cfg (fx+ my 1) s6 dum d1)))))))
+    (decode-r5-direct-core 4 data pos end w h 1 max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming Baseline 4:2:2 YCbCr->RGB24 decoder (flt=16 mode=5 + flt=10 bpp=11 is_422=1).
   (def decode-422-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (if (not (r5-ycc-tabs-ok? data pos end w h 32 8 dc0 ac0 dc1 ac1 qy qc))
-      (jc-err "")
-      (let* ((mc (fxshr (fx+ w 15) 4))
-             (mrows (fxshr (fx+ h 7) 3))
-             (pw (fxshl mc 4))
-             (cw (fxshr pw 1))
-             (st-off (fx* pw 16))
-             (out-b (fx* (fx* w h) 3))
-             (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-        (if (or (fx< cw (fxshr (fx+ w 1) 1)) (fx> out-b lim-b))
-          (jc-err "")
-          (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
-                 (cfg (make-jdecr5cfg data end w h pw cw h mc mrows st-off tab))
-                 (dum (ops/freeze-u8-local (u8-vec-make 0 0))))
-            (r5-direct-cost
-              (jdec-422-r5-rows cfg 0 (init-r5-cur st-off pos) dum (u8-vec-make 0 0))
-              pos))))))
-
-  ;; Copies rows r..rend-1 of an 8-row Gray8 strip into dst (single bulk copy when pw == w!).
-  (def- copy-gray-rows! ((dst !u8-vec) (cur-s &u8-vec) (y0 i64) (r i64) (rend i64) (w i64) (pw i64)) -> !u8-vec
-    (cond
-      ((fx>= r rend) dst)
-      ((and (fx= r 0) (fx= pw w)) (u8-vec-copy dst (fx* y0 w) cur-s 0 (fx* rend w)))
-      (t (copy-gray-rows! (u8-vec-copy dst (fx* (fx+ y0 r) w) cur-s (fx* r pw) w) cur-s y0 (fx+ r 1) rend w pw))))
-
-  ;; Zero-alloc streaming Baseline Grayscale MCU-row loop (flt=16 mode=6; zero color conversion!).
-  (def- jdec-gray-r5-rows ((cfg JdecR5Cfg) (my i64) (cur-s !u8-vec) (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
-    (let ((mrows (jdecr5cfg-mrows cfg)))
-      (if (fx>= my mrows)
-        (r5-finish-eoi cfg cur-s dst)
-        (let* ((st-off (jdecr5cfg-st-off cfg)) (pw (jdecr5cfg-pw cfg))
-               (w (jdecr5cfg-w cfg)) (h (jdecr5cfg-h cfg)) (mc (jdecr5cfg-mc cfg))
-               ((s6 !u8-vec) (u8-vec-png-unfilter-row 16 6 cur-s pw (jdecr5cfg-data cfg)
-                                                      (jdecr5cfg-end cfg) (jdecr5cfg-tab cfg) st-off mc))
-               (done (get-s64-le s6 (fx+ st-off 48)))
-               (stat (get-s64-le s6 (fx+ st-off 56))))
-          (if (or (not (fx= done mc)) (not (fx= stat 0)))
-            (jc-err "")
-            (let* (((d0 !u8-vec) (if (fx= my 0) (u8-vec-make (fx* w h) 0) dst))
-                   (y0 (fxshl my 3))
-                   (rend (imin 8 (fx- h y0)))
-                   ((d1 !u8-vec) (copy-gray-rows! d0 s6 y0 0 rend w pw)))
-              (jdec-gray-r5-rows cfg (fx+ my 1) s6 d1)))))))
+    (decode-r5-direct-core 5 data pos end w h 1 max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming Baseline Grayscale decoder (flt=16 mode=6; zero intermediate i32 plane).
   (def decode-gray-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
                                    (dc0 i64-vec) (ac0 i64-vec) (qy i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (if (not (r5-ycc-tabs-ok? data pos end w h 8 8 dc0 ac0 dc0 ac0 qy qy))
-      (jc-err "")
-      (let* ((mc (fxshr (fx+ w 7) 3))
-             (mrows (fxshr (fx+ h 7) 3))
-             (pw (fxshl mc 3))
-             (st-off (fx* pw 8))
-             (out-b (fx* w h))
-             (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-        (if (fx> out-b lim-b)
-          (jc-err "")
-          (let* ((tab (build-jdec-r5-tab dc0 ac0 dc0 ac0 qy qy))
-                 (cfg (make-jdecr5cfg data end w h pw pw h mc mrows st-off tab)))
-            (r5-direct-cost
-              (jdec-gray-r5-rows cfg 0 (init-r5-cur st-off pos) (u8-vec-make 0 0))
-              pos))))))
+    (decode-r5-direct-core 6 data pos end w h 1 max-bytes dc0 ac0 dc0 ac0 qy qy))
 
-  ;; Shared core for single-pass streaming scaled Baseline 4:2:0 (modes 1..3) and 4:4:4 (modes 7..9) YCbCr->RGB24 decode.
-  ;; Enforces max-bytes before allocating and returns (Ok (cons rgb eoi-cost)), or (Err "") to fall back to scalar path.
-  (def- decode-scaled-r5-direct-core ((is444? bool) (data str) (pos i64) (end i64) (w i64) (h i64) (scale i64)
-                                      (max-bytes i64) (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
-                                      (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (let* ((sidx (cond ((fx= scale 2) 1) ((fx= scale 4) 2) ((fx= scale 8) 3) (t 0)))
-           (min-wh (if is444? 1 16)))
-      (if (or (fx= sidx 0) (not (r5-ycc-tabs-ok? data pos end w h min-wh min-wh dc0 ac0 dc1 ac1 qy qc)))
+  ;; Unified single-pass streaming R5 flt=16 core: kind 0=4:2:0 scaled, 4=4:4:4 (scale 1/2/4/8), 5=4:2:2, 6=Gray8.
+  ;; Enforces max-bytes before allocating and returns (Ok (cons pixels eoi-cost)), or (Err "") to fall back to scalar path.
+  (def- decode-r5-direct-core ((kind i64) (data str) (pos i64) (end i64) (w i64) (h i64) (scale i64)
+                               (max-bytes i64) (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                               (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
+    (let* ((sidx (cond ((and (fx> kind 0) (fx= scale 1)) 0) ((fx= scale 2) 1) ((fx= scale 4) 2) ((fx= scale 8) 3) (t -1)))
+           (min-w (cond ((fx= kind 5) 32) ((fx= kind 0) 16) ((fx= scale 1) 8) (t 1)))
+           (min-h (cond ((fx= kind 0) 16) ((fx= scale 1) 8) (t 1))))
+      (if (or (fx< sidx 0) (not (r5-ycc-tabs-ok? data pos end w h min-w min-h dc0 ac0 dc1 ac1 qy qc)))
         (jc-err "")
-        (let* ((mode (if is444? (fx+ sidx 6) sidx))
-               (ms (fxshr (if is444? 8 16) sidx))
-               (mc (if is444? (fxshr (fx+ w 7) 3) (fxshr (fx+ w 15) 4)))
-               (mrows (if is444? (fxshr (fx+ h 7) 3) (fxshr (fx+ h 15) 4)))
+        (let* ((mode (cond ((fx= kind 0) sidx) ((fx= sidx 0) kind) (t (fx+ sidx 6))))
+               (ms (fxshr (if (fx= kind 0) 16 8) sidx))
+               (mc (if (or (fx= kind 0) (fx= kind 5)) (fxshr (fx+ w 15) 4) (fxshr (fx+ w 7) 3)))
+               (mrows (if (fx= kind 0) (fxshr (fx+ h 15) 4) (fxshr (fx+ h 7) 3)))
                (sw (fx/ (fx+ w (fx- scale 1)) scale))
                (sh (fx/ (fx+ h (fx- scale 1)) scale))
-               (pw (fx* mc ms))
-               (st-off (fxand (fx+ (fx* pw (fx* 3 ms)) 7) -8))
-               (out-b (fx* (fx* sw sh) 3))
+               (pw (fx* mc (if (fx= kind 5) 16 ms)))
+               (cw (if (fx= kind 5) (fxshr pw 1) pw))
+               (st-off (cond ((fx= kind 5) (fx* pw 16)) ((fx= kind 6) (fx* pw 8))
+                             (t (fxand (fx+ (fx* pw (fx* 3 ms)) 7) -8))))
+               (out-b (fx* (fx* sw sh) (if (fx= kind 6) 1 3)))
                (lim-b (imin max-bytes (ops/max-u8-vec-bytes))))
-          (if (or (fx< sw 1) (fx> sw pw) (fx< sh 1) (fx> out-b lim-b))
+          (if (or (fx< sw 1) (fx> sw pw) (fx< sh 1) (fx> out-b lim-b)
+                  (and (fx= kind 5) (fx< cw (fxshr (fx+ w 1) 1))))
             (jc-err "")
             (let* ((tab (build-jdec-r5-tab dc0 ac0 dc1 ac1 qy qc))
-                   (cfg (make-jdecr5cfg data end sw sh pw pw sh mc mrows st-off tab)))
+                   (cfg (make-jdecr5cfg data end sw sh pw cw sh mc mrows st-off tab))
+                   (cp-sz (if (or (fx= kind 5) (fx= kind 6) (fx= pw sw)) 0 (fxshl sw 1))))
               (r5-direct-cost
-                (jdec-420-scaled-r5-rows cfg mode ms 0 (init-r5-cur st-off pos)
-                                         (u8-vec-make (if (fx= pw sw) 0 (fxshl sw 1)) 0)
-                                         (u8-vec-make 0 0))
+                (jdec-420-scaled-r5-rows cfg mode ms 0 (init-r5-cur st-off pos) (u8-vec-make cp-sz 0) (u8-vec-make 0 0))
                 pos)))))))
 
   ;; Direct single-pass streaming scaled Baseline 4:2:0 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
   (def decode-420-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
                                     (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                     (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (decode-scaled-r5-direct-core nil data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (decode-r5-direct-core 0 data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming scaled Baseline 4:4:4 YCbCr->RGB24 decoder (scale in {2, 4, 8}, zero full-frame planes).
   (def decode-444-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
                                     (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                     (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (decode-scaled-r5-direct-core t data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (decode-r5-direct-core 4 data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 20: R5 flt=19 Progressive JPEG AC First/Refine + Batched Strip AVX2 IDCT
@@ -934,41 +861,38 @@
              (v (if (fx= e 0) 0 (fxor (fxshl (fxshr e 5) 6) (fxand e 31)))))
         (pack-jh-unfused! tab (fx+ i 1) (u8-vec-set-u32 dst (fxshl i 2) v)))))
 
-  ;; Builds 4608-byte R5 flt=19 progressive AC Huffman table [10b fast(4096B) | slow(512B)].
-  (def- build-prog-ac-tab ((ac i64-vec)) -> u8-vec
-    (let (((t0 !u8-vec) (pack-jh-unfused! ac 0 (u8-vec-make 4608 0))))
-      (ops/freeze-u8-local (pack-jh-slow! ac 4096 t0))))
+  ;; Loops progressive AC restart intervals [blk0..min(nblks,blk0+dri)) through R5 flt=19 mode=0/1 with SIMD RST sync.
+  (def- prog-ac-r5-dri-loop! ((data str) (end i64) (pos i64) (htab u8-vec) (mode i64) (prm i64)
+                              (blk0 i64) (nblks i64) (dri i64) (ridx i64) (st-off i64) (coef !u8-vec)) -> !u8-vec
+    (let* ((bend (if (and (fx> dri 0) (fx< (fx+ blk0 dri) nblks)) (fx+ blk0 dri) nblks))
+           ((c1 !u8-vec) (put-s64-le! (put-s64-le! (u8-vec-fill coef st-off 64 0) st-off pos) (fx+ st-off 24) blk0))
+           ((c2 !u8-vec) (put-s64-le! (put-s64-le! c1 (fx+ st-off 32) bend) (fx+ st-off 48) prm))
+           ((c4 !u8-vec) (u8-vec-png-unfilter-row 19 mode c2 st-off data end htab 0 0)))
+      (cond
+        ((not (fx= (get-s64-le c4 (fx+ st-off 56)) 1)) c4)
+        ((fx>= bend nblks) c4)
+        (t (let ((p-next (find-rst-r5 data (get-s64-le c4 st-off) end (fx+ 208 ridx) -1)))
+             (if (fx< p-next 0)
+               (put-s64-le! c4 (fx+ st-off 56) 0)
+               (prog-ac-r5-dri-loop! data end p-next htab mode prm bend nblks dri (fxand (fx+ ridx 1) 7) st-off c4)))))))
 
-  ;; Runs one progressive AC First (ah==0) or AC Refine (ah>0) scan in place on coef !u8-vec via R5 flt=19.
-  ;; State stored at coef[st_off..st_off+63]: status at coef[st_off+56] (1=OK, 0=HW off, 2=rollback).
+  ;; Runs one progressive AC First (ah==0) or AC Refine (ah>0) scan with DRI>=0 in place on coef !u8-vec via R5 flt=19.
   (def prog-ac-r5-scan ((data str) (end i64) (pos i64) (ac i64-vec)
-                        (ss i64) (se i64) (ah i64) (al i64)
+                        (ss i64) (se i64) (ah i64) (al i64) (dri i64)
                         (bw i64) (cbw i64) (nblks i64) (st-off i64) (coef !u8-vec)) -> !u8-vec
-    (let* ((htab (build-prog-ac-tab ac))
+    (let* ((htab (ops/freeze-u8-local (pack-jh-slow! ac 4096 (pack-jh-unfused! ac 0 (u8-vec-make 4608 0)))))
            (prm (fxor ss (fxor (fxshl se 8) (fxor (fxshl al 16) (fxor (fxshl bw 24) (fxshl cbw 40))))))
-           (mode (if (fx> ah 0) 1 0))
-           ((c1 !u8-vec) (put-s64-le! coef st-off pos))
-           ((c2 !u8-vec) (put-s64-le! c1 (fx+ st-off 8) 0))
-           ((c3 !u8-vec) (put-s64-le! c2 (fx+ st-off 16) 0))
-           ((c4 !u8-vec) (put-s64-le! c3 (fx+ st-off 24) 0))
-           ((c5 !u8-vec) (put-s64-le! c4 (fx+ st-off 32) nblks))
-           ((c6 !u8-vec) (put-s64-le! c5 (fx+ st-off 40) 0))
-           ((c7 !u8-vec) (put-s64-le! c6 (fx+ st-off 48) prm))
-           ((c8 !u8-vec) (put-s64-le! c7 (fx+ st-off 56) 0)))
-      (u8-vec-png-unfilter-row 19 mode c8 st-off data end htab 0 0)))
-
-  ;; Builds 9216-byte R5 flt=19 mode=3 DC table [t0_fused(4096) | t1_fused(4096) | t0_slow(512) | t1_slow(512)].
-  (def- build-prog-dc-tab ((dc0 i64-vec) (dc1 i64-vec)) -> u8-vec
-    (let* (((t0 !u8-vec) (pack-jh-fused! dc0 0 0 (u8-vec-make 9216 0)))
-           ((t1 !u8-vec) (pack-jh-fused! dc1 0 4096 t0))
-           ((t2 !u8-vec) (pack-jh-slow! dc0 8192 t1)))
-      (ops/freeze-u8-local (pack-jh-slow! dc1 8704 t2))))
+           (mode (if (fx> ah 0) 1 0)))
+      (prog-ac-r5-dri-loop! data end pos htab mode prm 0 nblks dri 0 st-off coef)))
 
   ;; Executes R5 flt=19 mode=3 Progressive 4:2:0 interleaved DC First (ah==0) or DC Refine (ah>0) into dc_buf.
   (def prog-dc-r5-scan ((data str) (end i64) (pos i64) (dc0 i64-vec) (dc1 i64-vec)
                         (td0 i64) (td1 i64) (td2 i64) (ah i64) (al i64)
                         (mc i64) (mrows i64) (bw0 i64) (bw1 i64) (n0 i64) (n1 i64) (n2 i64)) -> u8-vec
-    (let* ((htab (build-prog-dc-tab dc0 dc1))
+    (let* (((t0 !u8-vec) (pack-jh-fused! dc0 0 0 (u8-vec-make 9216 0)))
+           ((t1 !u8-vec) (pack-jh-fused! dc1 0 4096 t0))
+           ((t2 !u8-vec) (pack-jh-slow! dc0 8192 t1))
+           (htab (ops/freeze-u8-local (pack-jh-slow! dc1 8704 t2)))
            (off1 (fxshl n0 1)) (off2 (fx+ off1 (fxshl n1 1)))
            (st-off (fx+ off2 (fxshl n2 1)))
            (gm (fxor mc (fxor (fxshl mrows 16) (fxor (fxshl bw0 32) (fxshl bw1 48)))))
@@ -1226,13 +1150,12 @@
     (if (or (fx< nblks 1) (fx> nblks 16777216) (fx< dri 0) (fx> dri 65535)) (values -1 0)
       (prog-skip-ac-loop data n pos dri 0 nil rw (if (fx> dri 0) (fx/ (fx- nblks 1) dri) 0))))
 
-  ;; Stores first-pass or refinement DC values into either 2-byte compact (sh=1) or 128-byte full (sh=7) block planes.
+  ;; Stores first-pass or refinement DC values into 2-byte (sh=1) or 128-byte (sh=7) blocks via u16 loads/stores.
   (def- prog-scatter-dc-loop! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (sh i64)) -> !u8-vec
     (if (fx>= i n) coef
       (let* ((o (fxshl i sh)) (dv (i32-vec-ref dc i))
-             (v (fxand (if refine (fxor (fxor (u8-vec-ref coef o) (fxshl (u8-vec-ref coef (fx+ o 1)) 8)) dv) dv) 65535))
-             ((c1 !u8-vec) (u8-vec-set coef o (fxand v 255))))
-        (prog-scatter-dc-loop! dc (u8-vec-set c1 (fx+ o 1) (fxshr v 8)) (fx+ i 1) n refine sh))))
+             (v (fxand (if refine (fxor (u8-vec-u16-at coef o) dv) dv) 65535)))
+        (prog-scatter-dc-loop! dc (u8-vec-set-u16 coef o v) (fx+ i 1) n refine sh))))
 
   ;; Rejects invalid scatter ranges without mutation; valid calls preserve exact signed DC and OR refinement.
   (def prog-scatter-dc! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (stride i64)) -> !u8-vec
@@ -1240,20 +1163,23 @@
       (if (or (fx= sh 0) (fx< i 0) (fx< n i) (fx> n (len dc)) (fx> n (fxshr (len coef) sh))) coef
         (prog-scatter-dc-loop! dc coef i n refine sh))))
 
-  ;; Transfers native DC output into compact planes without allocating 64-coefficient blocks.
+  ;; Transfers native DC output into compact planes via u16 loads/stores (bulk u8-vec-copy when non-refine).
   (def- prog-copy-dc-loop! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
     (if (fx>= i n) coef
-      (let* ((o (fxshl i 1)) (so (fx+ src o))
-             (v (fxor (u8-vec-ref dc so) (fxshl (u8-vec-ref dc (fx+ so 1)) 8)))
-             (nv (if refine (fxor v (fxor (u8-vec-ref coef o) (fxshl (u8-vec-ref coef (fx+ o 1)) 8))) v))
-             ((c1 !u8-vec) (u8-vec-set coef o (fxand nv 255))))
-        (prog-copy-dc-loop! (u8-vec-set c1 (fx+ o 1) (fxshr nv 8)) dc src (fx+ i 1) n refine))))
+      (let* ((o (fxshl i 1))
+             (v (u8-vec-u16-at dc (fx+ src o)))
+             (nv (if refine (fxor v (u8-vec-u16-at coef o)) v)))
+        (prog-copy-dc-loop! (u8-vec-set-u16 coef o nv) dc src (fx+ i 1) n refine))))
 
   ;; Bounds-checks compact native DC transfers before mutation, including offsets and partial trailing lanes.
   (def prog-copy-dc! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
-    (if (or (fx< i 0) (fx< n i) (fx< src 0) (fx> src (len dc))
-            (fx> n (fxshr (fx- (len dc) src) 1)) (fx> n (fxshr (len coef) 1))) coef
-      (prog-copy-dc-loop! coef dc src i n refine)))
+    (cond
+      ((or (fx< i 0) (fx< n i) (fx< src 0) (fx> src (len dc))
+           (fx> n (fxshr (fx- (len dc) src) 1)) (fx> n (fxshr (len coef) 1)))
+       coef)
+      ((and (not refine) (fx< i n))
+       (u8-vec-copy coef (fxshl i 1) dc (fx+ src (fxshl i 1)) (fxshl (fx- n i) 1)))
+      (t (prog-copy-dc-loop! coef dc src i n refine))))
 
   ;; Expands a compact DC row using the exact signed mode-8 IJG formula, including signed quantization wrap.
   (def- prog-dc-row! ((dst !u8-vec) (off i64) (c &u8-vec) (base i64) (q i64) (x i64) (n i64)) -> !u8-vec

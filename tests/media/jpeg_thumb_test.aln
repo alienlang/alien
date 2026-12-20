@@ -1545,7 +1545,7 @@
     (check-ac-u8-reject (mk-ac-u8-ctx d 1 3 1 i1 t0 o4 o4 o4 0 1 63 0 0 tabs) 2 192 "ac-u8 end<pos")
     (check-ac-u8-reject (mk-ac-u8-ctx d 99 3 1 i1 t0 o4 o4 o4 0 1 63 0 0 tabs) 0 192 "ac-u8 end>len")
     (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 2 i1 t0 o4 o4 o4 0 1 63 0 0 tabs) 0 192 "ac-u8 ns=2")
-    (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 1 i1 t0 o4 o4 o4 1 1 63 0 0 tabs) 0 192 "ac-u8 dri=1")
+    (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 1 i1 t0 o4 o4 o4 -1 1 63 0 0 tabs) 0 192 "ac-u8 dri=-1")
     (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 1 i1 t0 o4 o4 o4 0 0 63 0 0 tabs) 0 192 "ac-u8 ss=0")
     (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 1 i1 t0 o4 o4 o4 0 1 64 0 0 tabs) 0 192 "ac-u8 se=64")
     (check-ac-u8-reject (mk-ac-u8-ctx d 4 3 1 i1 t0 o4 o4 o4 0 10 5 0 0 tabs) 0 192 "ac-u8 ss>se")
