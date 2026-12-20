@@ -57,7 +57,7 @@
            (hc (or (eq mode 'hc2) (eq mode 'hc3))))
       (if (not (and (fx> df 0) (c/econ-cov-inputs? n k (if hc 'hc0 mode) lag ids other lim)))
         (r/Err "econ: invalid covariance inputs or no residual degrees of freedom")
-        (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-peak xc n k peak lim))
+        (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-fast xc n k peak lim))
                                      (ri (d/mat-inv (m/make-matrix k k (e/econqr-r q))))
                                      (rhs (qt-vec (e/econqr-q q) y))
                                      (beta (m/mat-vec-mul ri rhs))
@@ -111,38 +111,11 @@
       (let ((ci (i64-vec-ref c i)))
         (counts->f64 (f64-vec-set out i (if (fixnump ci) (f64 (fx+ ci 0)) 0.0)) c (fx+ i 1) n))))
 
-  ;; Accumulate group sums using compact i32 codes (halves index bandwidth, zero rt_b_i64_vec_ref, param 0 = !f64-vec).
-  (def- group-sums32 ((v !f64-vec) (x &f64-vec) (c i32-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (let ((j (i32-vec-ref c i)))
-        (group-sums32 (f64-vec-set v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i))) x c (fx+ i 1) n))))
-
-  ;; Accumulate group sums for partitions exceeding the i32-code bin limit (param 0 = !f64-vec).
+  ;; Accumulate group sums for general unbalanced partitions (param 0 = !f64-vec).
   (def- group-sums ((v !f64-vec) (x &f64-vec) (g i64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
       (let ((j (i64-vec-ref g i)))
         (group-sums (f64-vec-set v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i))) x g (fx+ i 1) n))))
-
-  ;; Group sums of x[i..n) over i32 codes in observation order with the open run's bin held in an XMM register.
-  (def- run-sums32 ((sums !f64-vec) (x &f64-vec) (c i32-vec) (i i64) (n i64) (cur i64) (acc f64)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set sums cur acc)
-      (let ((k (i32-vec-ref c i)) (v (f64-vec-ref x i)))
-        (if (fx= k cur) (run-sums32 sums x c (fx+ i 1) n cur (f64+ acc v))
-          (let* (((s !f64-vec) (f64-vec-set sums cur acc)) (na (f64+ (f64-vec-ref s k) v)))
-            (run-sums32 s x c (fx+ i 1) n k na))))))
-
-  ;; Group sums of x[i..n) over i64 labels when i32 codes are absent (param 0 = !f64-vec).
-  (def- run-sums ((sums !f64-vec) (x &f64-vec) (lb i64-vec) (i i64) (n i64) (cur i64) (acc f64)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set sums cur acc)
-      (let ((c (i64-vec-ref lb i)) (v (f64-vec-ref x i)))
-        (if (fx= c cur) (run-sums sums x lb (fx+ i 1) n cur (f64+ acc v))
-          (let* (((s !f64-vec) (f64-vec-set sums cur acc)) (na (f64+ (f64-vec-ref s c) v)))
-            (run-sums s x lb (fx+ i 1) n c na))))))
-
-  ;; Number of maximal runs of equal labels in g[i..), counting from the label prev before i.
-  (def- label-runs ((g i64-vec) (i i64) (prev i64) (runs i64)) -> i64
-    (if (fx>= i (len g)) runs
-      (let ((c (i64-vec-ref g i))) (label-runs g (fx+ i 1) c (if (fx= c prev) runs (fx+ runs 1))))))
 
   ;; Divides sums[0..g-1] in place by precomputed counts-f64, storing peak |mean| in sums[g] (and NaN if non-finite).
   (def- means-in! ((sums !f64-vec) (cf f64-vec) (i i64) (g i64) (peak f64) (ok bool)) -> !f64-vec
@@ -152,69 +125,30 @@
              (fin (f64= (f64- z z) 0.0)))
         (means-in! (f64-vec-set sums i z) cf (fx+ i 1) g (if (f64> a peak) a peak) (and ok fin)))))
 
-  ;; First-pass projection writing x[i] - mu[c[i]] using compact i32 codes (param 0 = !f64-vec).
-  (def- subtract-means32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (subtract-means32 (f64-vec-set v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i32-vec-ref c i)))) c mu x (fx+ i 1) n)))
-
-  ;; First-pass projection writing x[i] - mu[g[i]] when i32 codes are absent (param 0 = !f64-vec).
+  ;; First-pass projection writing x[i] - mu[g[i]] (param 0 = !f64-vec).
   (def- subtract-means ((v !f64-vec) (g i64-vec) (mu &f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
       (subtract-means (f64-vec-set v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i64-vec-ref g i)))) g mu x (fx+ i 1) n)))
 
-  ;; In-place projection using compact i32 codes (halves index bandwidth, zero rt_b_i64_vec_ref, param 0 = !f64-vec).
-  (def- subtract-own32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (subtract-own32 (f64-vec-set v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i32-vec-ref c i)))) c mu (fx+ i 1) n)))
-
-  ;; Run-aware in-place projection over i32 codes holding mu[cur] in an XMM register across runs of equal labels.
-  (def- subtract-runs32 ((v !f64-vec) (c i32-vec) (mu &f64-vec) (i i64) (n i64) (cur i64) (m f64)) -> !f64-vec
-    (if (fx>= i n) v
-      (let ((k (i32-vec-ref c i)))
-        (if (fx= k cur)
-          (subtract-runs32 (f64-vec-set v i (f64- (f64-vec-ref v i) m)) c mu (fx+ i 1) n cur m)
-          (let ((nm (f64-vec-ref mu k)))
-            (subtract-runs32 (f64-vec-set v i (f64- (f64-vec-ref v i) nm)) c mu (fx+ i 1) n k nm))))))
-
-  ;; In-place projection over i64 labels when i32 codes are absent (param 0 = !f64-vec).
+  ;; In-place projection over i64 labels (param 0 = !f64-vec).
   (def- subtract-own ((v !f64-vec) (g i64-vec) (mu &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
       (subtract-own (f64-vec-set v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i64-vec-ref g i)))) g mu (fx+ i 1) n)))
 
-  ;; Store each compressed dimension, its f64 counts, 32-bit codes, and run count.
-  (struct Partition (labels i64-vec) (counts f64-vec) (codes i32-vec) (runs i64))
+  ;; Store each compressed dimension and its f64 counts.
+  (struct Partition (labels i64-vec) (counts f64-vec))
 
-  ;; Copy compressed labels into 32-bit lanes.
-  (def- codes32 ((out !i32-vec) (g i64-vec) (i i64) (n i64)) -> i32-vec
-    (if (fx>= i n) out (codes32 (i32-vec-set out i (i64-vec-ref g i)) g (fx+ i 1) n)))
-
-  ;; Build a partition from compressed labels with precomputed f64 counts (zero rt_b_f64 per projection).
+  ;; Build a partition from compressed labels with precomputed f64 counts.
   (def- partition ((g i64-vec) (ng i64)) -> Partition
-    (let ((n (len g)) (cnt (counts g 0 (i64-vec-make ng 0))))
-      (make-partition g (counts->f64 (f64-vec-make ng 0.0) cnt 0 ng)
-        (if (fx<= ng 1048576) (codes32 (i32-vec-make n 0) g 0 n) (i32-vec-make 0 0)) (label-runs g 0 -1 0))))
+    (let ((cnt (counts g 0 (i64-vec-make ng 0))))
+      (make-partition g (counts->f64 (f64-vec-make ng 0.0) cnt 0 ng))))
 
   ;; Computes group means of borrowed x in place inside reusable scratch buf (length g+1; buf[g] holds peak or NaN).
   (def- group-means-into! ((buf !f64-vec) (x &f64-vec) (p Partition) (n i64)) -> !f64-vec
-    (let* ((cf (partition-counts p)) (g (len cf)) (codes (partition-codes p)) (lb (partition-labels p))
-           (has32 (fx> (len codes) 0)) (run-p (and (fx> n 0) (fx<= (fxshl (partition-runs p) 2) n)))
+    (let* ((cf (partition-counts p)) (g (len cf))
            ((z !f64-vec) (zero-f64! buf 0 g))
-           ((s !f64-vec)
-            (cond
-              ((and run-p has32) (run-sums32 z x codes 0 n (i32-vec-ref codes 0) 0.0))
-              (run-p (run-sums z x lb 0 n (i64-vec-ref lb 0) 0.0))
-              (has32 (group-sums32 z x codes 0 n))
-              (t (group-sums z x lb 0 n)))))
+           ((s !f64-vec) (group-sums z x (partition-labels p) 0 n)))
       (means-in! s cf 0 g 0.0 t)))
-
-  ;; Subtracts group means mu from owned v in place, picking run-aware or i32-code fast paths.
-  (def- subtract-part-own! ((v !f64-vec) (mu &f64-vec) (p Partition) (n i64)) -> !f64-vec
-    (let ((codes (partition-codes p)))
-      (if (fx> (len codes) 0)
-        (if (and (fx> n 0) (fx<= (fxshl (partition-runs p) 2) n))
-          (let ((c0 (i32-vec-ref codes 0))) (subtract-runs32 v codes mu 0 n c0 (f64-vec-ref mu c0)))
-          (subtract-own32 v codes mu 0 n))
-        (subtract-own v (partition-labels p) mu 0 n))))
 
   ;; Zero-allocation alternating projection loop reusing scratch buffers sa (ga+1) and sb (gb+1).
   (def- within-loop ((v !f64-vec) (sa !f64-vec) (sb !f64-vec) (a Partition) (b Partition)
@@ -222,10 +156,10 @@
     (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
       (let* (((sa1 !f64-vec) (group-means-into! sa v a n))
              (pa (f64-vec-ref sa1 ga))
-             ((ax !f64-vec) (subtract-part-own! v sa1 a n))
+             ((ax !f64-vec) (subtract-own v (partition-labels a) sa1 0 n))
              ((sb1 !f64-vec) (group-means-into! sb ax b n))
              (pb (f64-vec-ref sb1 gb))
-             ((bx !f64-vec) (subtract-part-own! ax sb1 b n)))
+             ((bx !f64-vec) (subtract-own ax (partition-labels b) sb1 0 n)))
         (cond
           ((not (and (f64= (f64- pa pa) 0.0) (f64= (f64- pb pb) 0.0)))
            (r/Err "econ: group projection overflow"))
@@ -237,32 +171,87 @@
     (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
       (let* ((n (len x)) (ga (len (partition-counts a))) (gb (len (partition-counts b)))
              ((sa !f64-vec) (group-means-into! (f64-vec-make (fx+ ga 1) 0.0) x a n))
-             (pa (f64-vec-ref sa ga)) (ac (partition-codes a))
-             ((ax !f64-vec)
-              (if (fx> (len ac) 0) (subtract-means32 (f64-vec-make n 0.0) ac sa x 0 n)
-                (subtract-means (f64-vec-make n 0.0) (partition-labels a) sa x 0 n)))
+             (pa (f64-vec-ref sa ga))
+             ((ax !f64-vec) (subtract-means (f64-vec-make n 0.0) (partition-labels a) sa x 0 n))
              ((sb !f64-vec) (group-means-into! (f64-vec-make (fx+ gb 1) 0.0) ax b n))
              (pb (f64-vec-ref sb gb))
-             ((bx !f64-vec) (subtract-part-own! ax sb b n)))
+             ((bx !f64-vec) (subtract-own ax (partition-labels b) sb 0 n)))
         (cond
           ((not (and (f64= (f64- pa pa) 0.0) (f64= (f64- pb pb) 0.0)))
            (r/Err "econ: group projection overflow"))
           ((and (not (f64> pa tol)) (not (f64> pb tol))) (r/Ok bx))
           (t (within-loop bx sa sb a b tol (fx- steps 1) n ga gb))))))
 
-  ;; Center every design column independently so convergence is unit invariant. Also returns the largest
-  ;; magnitude over the projected columns, which the QR prescaling test needs.
-  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64))
-    -> (r/Result (pair (vec f64-vec) f64) str)
+  ;; Checks whether compressed unit labels a[i] == i / nt and time labels b[i] == i mod nt (exact balanced grid).
+  (def- regular-grid? ((a i64-vec) (b i64-vec) (nt i64) (u i64) (t0 i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx= (i64-vec-ref a i) u) (fx= (i64-vec-ref b i) t0))
+       (let ((t1 (fx+ t0 1)))
+         (if (fx= t1 nt) (regular-grid? a b nt (fx+ u 1) 0 (fx+ i 1) n)
+           (regular-grid? a b nt u t1 (fx+ i 1) n))))
+      (t nil)))
+
+  ;; 8-wide %zmm slice sum sum_{k=lo..hi-1} x[k] for one balanced-grid unit row.
+  (def- sum-range-zmm ((x &f64-vec) (k i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= k hi) acc (sum-range-zmm x (fx+ k 1) hi (f64+ acc (f64-vec-ref x k)))))
+
+  ;; 8-wide %zmm row accumulation col[t] += x[base + t] over t in [0..nt) for balanced-grid time sums.
+  (def- add-row-zmm! ((col !f64-vec) (x f64-vec) (base i64) (t0 i64) (nt i64)) -> !f64-vec
+    (if (fx>= t0 nt) col
+      (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64-vec-ref x (fx+ base t0))))
+        x base (fx+ t0 1) nt)))
+
+  ;; Accumulates unit means (rmu[u]) and time sums (csum[0..nt)) across all nu balanced-grid rows in 8-wide %zmm.
+  (def- grid-accum! ((x f64-vec) (rmu !f64-vec) (csum !f64-vec) (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64))
+      -> (pair f64-vec f64-vec)
+    (if (fx>= u nu) (cons rmu csum)
+      (let* ((s (sum-range-zmm x base (fx+ base nt) 0.0))
+             ((r1 !f64-vec) (f64-vec-set rmu u (f64* s inv-nt)))
+             ((c1 !f64-vec) (add-row-zmm! csum x base 0 nt)))
+        (grid-accum! x r1 c1 (fx+ u 1) nu nt inv-nt (fx+ base nt)))))
+
+  ;; Centers time means cmu[t] = csum[t] * inv-nu - grand (runs once on tiny nt, scalar keeps Wasm32 compact).
+  (def- center-cmu! ((cmu !f64-vec) (csum f64-vec) (t0 i64) (nt i64) (inv-nu f64) (grand f64)) -> f64-vec
+    (if (fx= t0 nt) cmu
+      (center-cmu! (f64-vec-set cmu t0 (f64- (f64* (f64-vec-ref csum t0) inv-nu) grand)) csum (fx+ t0 1) nt inv-nu grand)))
+
+  ;; 8-wide %zmm balanced-grid two-way subtract: out[base + t] = (x[base + t] - ru) - cmu[t].
+  (def- grid-sub-row! ((out !f64-vec) (x f64-vec) (cmu f64-vec) (base i64) (t0 i64) (nt i64) (ru f64)) -> !f64-vec
+    (if (fx>= t0 nt) out
+      (grid-sub-row! (f64-vec-set out (fx+ base t0) (f64- (f64- (f64-vec-ref x (fx+ base t0)) ru) (f64-vec-ref cmu t0)))
+        x cmu base (fx+ t0 1) nt ru)))
+
+  ;; Applies grid-sub-row! over all nu rows in one 8-wide %zmm pass.
+  (def- grid-sub-all! ((out !f64-vec) (x f64-vec) (rmu f64-vec) (cmu f64-vec) (u i64) (nu i64) (nt i64) (base i64))
+      -> f64-vec
+    (if (fx>= u nu) out
+      (grid-sub-all! (grid-sub-row! out x cmu base 0 nt (f64-vec-ref rmu u))
+        x rmu cmu (fx+ u 1) nu nt (fx+ base nt))))
+
+  ;; Exact one-shot two-way within projection on a verified regular balanced grid (P_a P_b = P_b P_a = P_grand).
+  (def- within-grid ((x f64-vec) (nu i64) (nt i64)) -> (r/Result f64-vec str)
+    (let* ((n (fx* nu nt)) (inv-nt (f64/ 1.0 (f64 nt))) (inv-nu (f64/ 1.0 (f64 nu)))
+           (rc (grid-accum! x (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
+           (rmu (car rc)) (csum (cdr rc))
+           (grand (f64* (sum-range-zmm rmu 0 nu 0.0) inv-nu))
+           (cmu (center-cmu! (f64-vec-make nt 0.0) csum 0 nt inv-nu grand))
+           (out (grid-sub-all! (f64-vec-make n 0.0) x rmu cmu 0 nu nt 0)))
+      (if (and (f64= (f64- grand grand) 0.0) (m/f64-vec-all-finite-p out)) (r/Ok out)
+        (r/Err "econ: group projection overflow"))))
+
+  ;; Center every design column independently (using 1-shot %zmm within-grid on regular balanced panels).
+  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64)
+                     (grid bool) (nu i64) (nt i64)) -> (r/Result (pair (vec f64-vec) f64) str)
     (if (fx= j k) (r/Ok (cons cols peak))
       (let* ((x (at cols j)) (s (e/econ-max-abs x)))
-        (match (within x a b (f64* s 2.0e-15) steps)
+        (match (if grid (within-grid x nu nt) (within x a b (f64* s 2.0e-15) steps))
           ((r/Err err) (r/Err err))
           ((r/Ok w)
            (let ((wm (e/econ-max-abs w)))
              (if (not (f64> wm (f64* s 2.0e-13)))
                (r/Err "econ: regressor absorbed by the fixed effects")
-               (within-cols (put cols j w) (fx+ j 1) k a b steps (if (f64> wm peak) wm peak)))))))))
+               (within-cols (put cols j w) (fx+ j 1) k a b steps (if (f64> wm peak) wm peak) grid nu nt))))))))
 
   ;; Fit on projected rows but use the degrees of freedom of the full dummy regression.
   (def- (fit-within a) ((x f64-vec) (y f64-vec) (k i64) (unit i64-vec) (time i64-vec) (mode sym)
@@ -272,10 +261,13 @@
         (r/Err "econ: fixed-effect graph exceeds workspace limit")
         (let ((rank (absorbed-rank (car ue) (car te) nu 0 0 (i64-vec-make (fx+ nu nt) -1))))
           (if (fx<= n (fx+ k rank)) (r/Err "econ: no within residual degrees of freedom")
-            (let* ((a (partition (car ue) nu)) (b (partition (car te) nt)) (z (e/econ-max-abs y)))
+            (let* ((grid (and (fx>= nt 8) (fx= (fx* nu nt) n) (regular-grid? (car ue) (car te) nt 0 0 0 n)))
+                   (a (if grid (make-partition (car ue) (f64-vec-make 0 0.0)) (partition (car ue) nu)))
+                   (b (if grid (make-partition (car te) (f64-vec-make 0 0.0)) (partition (car te) nt)))
+                   (z (e/econ-max-abs y)))
               (mac/let-result (r/Ok r/Err)
-                ((yc (within y a b (f64* z 2.0e-15) steps))
-                 (xc (within-cols (e/econ-cols x n k) 0 k a b steps 0.0)))
+                ((yc (if grid (within-grid y nu nt) (within y a b (f64* z 2.0e-15) steps)))
+                 (xc (within-cols (e/econ-cols x n k) 0 k a b steps 0.0 grid nu nt)))
                 (fit (car xc) yc k rank mode 0 unit time (cdr xc) lim))))))))
 
   ;; Absorb unit and time effects on balanced, unbalanced or disconnected incidence graphs. A NaN or infinite lane of
