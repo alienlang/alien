@@ -1,0 +1,2222 @@
+;;; tools/ir_verify/xa_irv_validators.aln -- Native Pure-Alien H2 Translation Validators
+;;;   1. `--check-alloc`: Standalone Relocation-Aware Rideau-Leroy Register Allocation Validator
+;;;      (3-tier register classification, global P1 `.derived` provenance + backward liveness,
+;;;       universal `.tcSlot` write boundary, Kildall synthesizer + fail-closed verifier).
+;;;   2. `--check-reshape`: Same-IR Origin-Map + Stuttering-Rank CFG Reshaping Validator
+;;;      (shared `dataEnv`, typed callable interfaces, pure hash-consed `SymDag` vs ordered
+;;;       stateful `occProj(k, j)`, unified non-vacuous `.stay`/`.step` edge judgment).
+;;;
+;;; Strictly pure-by-default (`ZERO defvar, ZERO setq, ZERO while`, every fn <= 150 LOC).
+;;; Clean-room architecture inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0) and Rideau & Leroy (CC 2010).
+
+;;; ============================================================================
+;;; Section A: Shared S-Expression, List, Set & Map Helpers (`xav-v-*`)
+;;; ============================================================================
+
+;; Return `(ok . msg)` failure pair.
+(def- xav-v-fail ((msg str)) -> (pair bool str) (cons nil msg))
+
+;; Return `(t . msg)` success pair.
+(def- xav-v-ok ((msg str)) -> (pair bool str) (cons t msg))
+
+;; Find tagged sublist `(tag ...)` inside an S-expression body list, or nil.
+(def- xav-v-find-tag ((forms list) (tag sym))
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) tag)) (car forms))
+    (t (xav-v-find-tag (cdr forms) tag))))
+
+;; Reject malformed or duplicate section keys `(tag ...)` (GPT-B R5-1).
+(def- xav-v-check-dup-secs ((forms list) (seen map)) -> (pair bool str)
+  (if (null forms) (xav-v-ok "ok")
+    (let ((f (car forms)))
+      (cond
+        ((or (not (pairp f)) (not (symbolp (car f)))) (xav-v-fail (cat "R5-1: malformed section: " (str f))))
+        ((has seen (car f)) (xav-v-fail (cat "R5-1: duplicate section: (" (str (car f)) " ...)")))
+        (t (xav-v-check-dup-secs (cdr forms) (put seen (car f) t)))))))
+
+;; True when integer `x` appears in list `xs`.
+(def- xav-v-int-mem-p ((x i64) (xs list)) -> bool
+  (cond ((null xs) nil) ((and (fixnump (car xs)) (fx= x (car xs))) t) (t (xav-v-int-mem-p x (cdr xs)))))
+
+;; True when `equal` element `x` appears in list `xs`.
+(def- xav-v-mem-p (x (xs list)) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (xav-v-mem-p x (cdr xs)))))
+
+;; True when all elements of `xs` are distinct under `equal`.
+(def- xav-v-distinct-p ((xs list) (seen map)) -> bool
+  (cond
+    ((null xs) t)
+    ((has seen (car xs)) nil)
+    (t (xav-v-distinct-p (cdr xs) (put seen (car xs) t)))))
+
+;; Extract block IDs `(cadr blk)` from a list of `(block bid ...)` forms.
+(def- xav-v-blk-ids ((blks list)) -> list
+  (if (null blks) nil (cons (cadr (car blks)) (xav-v-blk-ids (cdr blks)))))
+
+;; True when every key in `ks` exists in map `m`.
+(def- xav-v-all-in-map-p ((ks list) (m map)) -> bool
+  (cond ((null ks) t) ((has m (car ks)) (xav-v-all-in-map-p (cdr ks) m)) (t nil)))
+
+;; Index per-function witness entries `((fname ...body) ...)` into a map once in O(F) (Gemini F6).
+(def- xav-v-index-wits ((wits list) (acc map)) -> (pair bool any)
+  (if (null wits) (cons t acc)
+    (let ((w (car wits)))
+      (cond ((not (pairp w)) (cons nil "malformed witness entry"))
+            ((has acc (car w)) (cons nil (cat "duplicate witness entry for function " (str (car w)))))
+            (t (xav-v-index-wits (cdr wits) (put acc (car w) (cdr w))))))))
+
+;; Convert association list of `(k v)` pairs into a map.
+(def- xav-v-pairs-to-map ((ps list) (acc map)) -> map
+  (if (null ps) acc
+    (let ((p (car ps)))
+      (xav-v-pairs-to-map (cdr ps) (if (and (pairp p) (pairp (cdr p))) (put acc (car p) (cadr p)) acc)))))
+
+;; Read and parse one S-expression file safely.
+(def- xav-v-read-sexp ((path str)) -> (pair bool any) (!fs-ro !try)
+  (if (not (xav-file-exists-p path))
+    (cons nil (cat "file not found: " path))
+    (let ((rf (xa-try (lambda () -> str (read-file path)))))
+      (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
+        (cons nil (cat "read error in " path ": " (str (at rf 1))))
+        (let ((pr (try-parse-lisp (at rf 1))))
+          (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+            (cons nil (cat "parse error in " path ": " (str (at pr 1))))
+            (let ((forms (at pr 1)))
+              (if (and (pairp forms) (null (cdr forms)))
+                (cons t (car forms))
+                (cons nil (cat "expected exactly 1 top-level form in " path))))))))))
+
+;;; ============================================================================
+;;; Section B: H2-A Standalone Rideau-Leroy Register Allocation Validator
+;;; ============================================================================
+
+;; Fixed kernel TargetAbiGc constants for x86-64 and AArch64 (Section 3.1.2).
+(def- xav-alloc-abi ((arch sym))
+  (cond
+    ((eq arch 'x64)
+     (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+       "arch" 'x64) "sp" 4) "fp" 5) "lr" nil) "tc" nil) "heap" '(12 13))
+       "alloc" '(0 1 2 3 6 7 8 9 10 14 15)) "scratch" '(11)) "args" '(7 6 2 1 8 9))
+       "rets" '(0 2 1 8)) "roots" '(3 14 15)) "nonroot-cs" '()) "max-ret-normal" 8)
+       "max-ret-raw" 4))
+    ((eq arch 'a64)
+     (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+       "arch" 'a64) "sp" 31) "fp" 29) "lr" 30) "tc" 28) "heap" '(26 27))
+       "alloc" '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 19 20 21 22 23 24 25))
+       "scratch" '(16 17)) "args" '(0 1 2 3 4 5 6 7)) "rets" '(0 1 2 3 4 5 6 7))
+       "roots" '(19 20 21 22)) "nonroot-cs" '(23 24 25)) "max-ret-normal" 12)
+       "max-ret-raw" 8))
+    (t nil)))
+
+;; Universal closed `.tcSlot` write boundary (4 MV-roots + 1024 extra-arg words, AM20a/AM20b).
+(def- xav-alloc-tc-slot-ok-p ((off i64)) -> bool
+  (or (fx= off 232) (fx= off 240) (fx= off 248) (fx= off 256)
+      (and (fx>= off 512) (fx< off 8704) (fx= (fxand off 7) 0))))
+
+;; GC-safe immediate predicate matching `src/xa_be_x64_term.aln:1264`: tag-0 fixnum or `nil = 7`.
+(def- xav-alloc-safe-imm-p ((c i64)) -> bool
+  (or (fx= (fxand c 7) 0) (fx= c 7)))
+
+;; True iff physical location `loc` is a scratch register (`r11` on x64, `x16`/`x17` on a64).
+(def- xav-alloc-is-scratch-p ((abi map) loc) -> bool
+  (and (pairp loc) (eq (car loc) 'reg) (fixnump (cadr loc))
+       (xav-v-int-mem-p (cadr loc) (get abi "scratch"))))
+
+;; True iff physical location `loc` is a frame-bound slot `(gc k)` or `(raw k)` (Claude C3).
+(def- xav-alloc-is-frame-slot-p (loc) -> bool
+  (and (pairp loc) (or (eq (car loc) 'gc) (eq (car loc) 'raw))))
+
+;; Kill ALL frame-bound `(gc _)` and `(raw _)` equations from `eqs` on `prologue`/`epilogue` (Claude C3).
+(def- xav-alloc-kill-frame-eqs (eqs (lks list))
+  (if (null lks) eqs
+    (let ((lk (car lks)))
+      (xav-alloc-kill-frame-eqs
+        (if (or (and (fx>= (len lk) 3) (equal (sub lk 0 3) "gc:"))
+                (and (fx>= (len lk) 4) (equal (sub lk 0 4) "raw:")))
+          (xav-eq-kill-loc eqs lk) eqs)
+        (cdr lks)))))
+
+;; `pairedDestOk(loc)` (Section 3.1.2 + Claude C3): excludes scratchRegs, enforces closed `.tcSlot`, `maxGc`, & `framed`.
+(def- xav-alloc-paired-dest-ok-p ((abi map) (max-gc i64) (nhr-p bool) (q12 i64) (q13 i64) (framed bool) loc) -> bool
+  (cond
+    ((not (pairp loc)) nil)
+    ((and (eq (car loc) 'reg) (fixnump (cadr loc)))
+     (let* ((r (cadr loc)) (hp (get abi "heap")) (h0 (car hp)) (h1 (cadr hp)))
+       (or (xav-v-int-mem-p r (get abi "alloc"))
+           (and nhr-p (or (and (fx= r h0) (fx> q12 0)) (and (fx= r h1) (fx> q13 0)))))))
+    ((and (eq (car loc) 'gc) (fixnump (cadr loc))) (and framed (fx>= (cadr loc) 0) (fx< (cadr loc) max-gc)))
+    ((and (eq (car loc) 'raw) (fixnump (cadr loc))) (and framed (fx>= (cadr loc) 0)))
+    ((and (eq (car loc) 'tc) (fixnump (cadr loc))) (xav-alloc-tc-slot-ok-p (cadr loc)))
+    (t nil)))
+
+;; `editDestOk(loc)` (Section 3.1.2): extends `pairedDestOk` strictly by admitting `abi.scratchRegs` for unpaired edits.
+(def- xav-alloc-edit-dest-ok-p ((abi map) (max-gc i64) (nhr-p bool) (q12 i64) (q13 i64) (framed bool) loc) -> bool
+  (or (xav-alloc-paired-dest-ok-p abi max-gc nhr-p q12 q13 framed loc)
+      (xav-alloc-is-scratch-p abi loc)))
+
+;; Canonical string key for any `PhysLoc`.
+(def- xav-alloc-loc-key (loc) -> str
+  (cond
+    ((eq loc 'fp-save) "fp-save")
+    ((eq loc 'lr-save) "lr-save")
+    ((and (pairp loc) (fixnump (cadr loc))) (cat (str (car loc)) ":" (str (cadr loc))))
+    (t "bad")))
+
+;; Map a GC-traced location to its flat slot-table index in `[0, M_slots)` or `-1` if untraced.
+(def- xav-alloc-traced-idx ((abi map) (max-gc i64) (ex-max i64) loc) -> i64
+  (let* ((roots (get abi "roots"))
+         (nr (xav-list-len roots)))
+    (cond
+      ((not (pairp loc)) -1)
+      ((and (eq (car loc) 'gc) (fixnump (cadr loc)))
+       (let ((k (cadr loc))) (if (and (fx>= k 0) (fx< k max-gc)) k -1)))
+      ((and (eq (car loc) 'reg) (fixnump (cadr loc)))
+       (let* ((r (cadr loc))
+              (pos (xav-alloc-idx-in-list r roots 0)))
+         (if (fx>= pos 0) (fx+ max-gc pos) -1)))
+      ((and (eq (car loc) 'tc) (fixnump (cadr loc)))
+       (let ((off (cadr loc)))
+         (cond
+           ((and (fx>= off 232) (fx< off 264) (fx= (fxand off 7) 0))
+            (fx+ (fx+ max-gc nr) (fxshr (fx- off 232) 3)))
+           ((and (fx>= off 512) (fx< off (fx+ 512 (fxshl ex-max 3))) (fx= (fxand off 7) 0))
+            (fx+ (fx+ (fx+ max-gc nr) 4) (fxshr (fx- off 512) 3)))
+           (t -1))))
+      (t -1))))
+
+;; Helper finding index of integer `x` in `xs`, or `-1`.
+(def- xav-alloc-idx-in-list ((x i64) (xs list) (i i64)) -> i64
+  (cond ((null xs) -1) ((fx= x (car xs)) i) (t (xav-alloc-idx-in-list x (cdr xs) (fx+ i 1)))))
+
+;; Deterministically construct the complete entry `slotState` map over `[0, M_slots)` (kills AM22).
+(def- xav-alloc-derive-entry-slots ((abi map) (max-gc i64) (ex-max i64) (params list)) -> map
+  (let* ((nr (xav-list-len (get abi "roots"))) (nargs (xav-list-len (get abi "args")))
+         (ex-base (fx+ (fx+ max-gc nr) 4))
+         (m1 (xav-alloc-set-range (map) 0 max-gc 0))
+         (m2 (xav-alloc-set-range m1 max-gc (fx+ max-gc nr) 1))
+         (m3 (xav-alloc-set-range m2 (fx+ max-gc nr) ex-base 1))
+         (m4 (xav-alloc-set-range m3 ex-base (fx+ ex-base ex-max) 0)))
+    (xav-alloc-mark-overflow-params m4 ex-base (xav-alloc-drop params nargs) 0)))
+
+(def- xav-alloc-set-range ((m map) (lo i64) (hi i64) (v i64)) -> map
+  (if (fx>= lo hi) m (xav-alloc-set-range (put m lo v) (fx+ lo 1) hi v)))
+
+(def- xav-alloc-drop ((xs list) (n i64)) -> list
+  (if (or (fx<= n 0) (null xs)) xs (xav-alloc-drop (cdr xs) (fx- n 1))))
+
+(def- xav-alloc-mark-overflow-params ((m map) (base i64) (ov list) (i i64)) -> map
+  (if (null ov) m
+    (let* ((p (car ov)) (rk (if (and (pairp p) (pairp (cdr p))) (cadr p) 'val)))
+      (xav-alloc-mark-overflow-params (put m (fx+ base i) (if (eq rk 'val) 1 2)) base (cdr ov) (fx+ i 1)))))
+
+;; Dual-indexed EqSet (`(cons byVar byLoc)`).
+(def- xav-eq-empty () (cons (map) (map)))
+
+(def- xav-eq-has-p (eqs v (lk str)) -> bool
+  (let ((lm (get (car eqs) v))) (and (not (null lm)) (has lm lk))))
+
+(def- xav-eq-add (eqs v (lk str))
+  (let* ((bv (car eqs)) (bl (cdr eqs)) (lm (or (get bv v) (map))) (vm (or (get bl lk) (map))))
+    (cons (put bv v (put lm lk t)) (put bl lk (put vm v t)))))
+
+(def- xav-eq-erase-pair (eqs v (lk str))
+  (let* ((bv (car eqs))
+         (bl (cdr eqs))
+         (lm (get bv v))
+         (lm2 (if (null lm) nil (del lm lk)))
+         (bv2
+           (cond
+             ((null lm) bv)
+             ((fx= (len lm2) 0) (del bv v))
+             (t (put bv v lm2))))
+         (vm (get bl lk))
+         (vm2 (if (null vm) nil (del vm v)))
+         (bl2
+           (cond
+             ((null vm) bl)
+             ((fx= (len vm2) 0) (del bl lk))
+             (t (put bl lk vm2)))))
+    (cons bv2 bl2)))
+
+(def- xav-eq-kill-var (eqs v)
+  (let ((lm (get (car eqs) v))) (if (null lm) eqs (xav-eq-kill-var-loop eqs v (map-keys lm)))))
+
+(def- xav-eq-kill-var-loop (eqs v (lks list))
+  (if (null lks) eqs (xav-eq-kill-var-loop (xav-eq-erase-pair eqs v (car lks)) v (cdr lks))))
+
+(def- xav-eq-kill-loc (eqs (lk str))
+  (let ((vm (get (cdr eqs) lk))) (if (null vm) eqs (xav-eq-kill-loc-loop eqs lk (map-keys vm)))))
+
+(def- xav-eq-kill-loc-loop (eqs (lk str) (vs list))
+  (if (null vs) eqs (xav-eq-kill-loc-loop (xav-eq-erase-pair eqs (car vs) lk) lk (cdr vs))))
+
+(def- xav-eq-kill-scratch (eqs (regs list))
+  (if (null regs) eqs (xav-eq-kill-scratch (xav-eq-kill-loc eqs (cat "reg:" (str (car regs)))) (cdr regs))))
+
+(def- xav-eq-vars-at (eqs (lk str)) -> list
+  (let ((vm (get (cdr eqs) lk))) (if (null vm) nil (map-keys vm))))
+
+(def- xav-eq-locs-of (eqs v) -> list
+  (let ((lm (get (car eqs) v))) (if (null lm) nil (map-keys lm))))
+
+;; Bounded deduplicated `!vec` ring-buffer worklist (`q[0]=hd, q[1]=tl, q[2]=cnt, q[3]=in-q, q[4..]=ring`, GPT-B M2).
+(def- xav-wl-enq ((q (!vec any)) bid (cap i64)) -> (!vec any)
+  (let ((in-q (at q 3)) (cnt (at q 2)) (tl (at q 1)))
+    (if (or (has in-q bid) (fx>= cnt cap)) q
+      (let* (((q1 (!vec any)) (put q (fx+ 4 tl) bid))
+             ((q2 (!vec any)) (put q1 1 (fxmod (fx+ tl 1) cap)))
+             ((q3 (!vec any)) (put q2 2 (fx+ cnt 1))))
+        (put q3 3 (put in-q bid t))))))
+
+(def- xav-wl-enq-list ((q (!vec any)) (bids list) (cap i64)) -> (!vec any)
+  (if (null bids) q (xav-wl-enq-list (xav-wl-enq q (car bids) cap) (cdr bids) cap)))
+
+(def- xav-wl-init ((bids list) (cap i64)) -> (!vec any)
+  (let* (((q0 (!vec any)) (vec-make (fx+ cap 4) nil))
+         ((q1 (!vec any)) (put q0 0 0)) ((q2 (!vec any)) (put q1 1 0))
+         ((q3 (!vec any)) (put q2 2 0)) ((q4 (!vec any)) (put q3 3 (map))))
+    (xav-wl-enq-list q4 bids cap)))
+
+;; Build `var -> list of bids reading var` adjacency index in one linear O(I) pass (GPT-B M2).
+(def- xav-alloc-add-vuses ((vs list) bid (acc map)) -> map
+  (if (null vs) acc
+    (let* ((v (car vs)) (cur (or (get acc v) nil)))
+      (xav-alloc-add-vuses (cdr vs) bid
+        (if (and (pairp cur) (equal (car cur) bid)) acc (put acc v (cons bid cur)))))))
+
+(def- xav-alloc-insts-vuses ((insts list) bid (acc map)) -> map
+  (if (null insts) acc
+    (xav-alloc-insts-vuses (cdr insts) bid (xav-alloc-add-vuses (xav-alloc-vinst-uses (car insts)) bid acc))))
+
+(def- xav-alloc-build-vuses ((blks list) (acc map)) -> map
+  (if (null blks) acc
+    (let* ((blk (car blks)) (bid (cadr blk))
+           (a1 (xav-alloc-insts-vuses (nth 3 blk) bid acc)))
+      (xav-alloc-build-vuses (cdr blks) (xav-alloc-add-vuses (xav-alloc-vterm-uses (nth 4 blk)) bid a1)))))
+
+(def- xav-alloc-dset-mark ((dset map) v (added list))
+  (if (has dset v) (cons dset added) (cons (put dset v t) (cons v added))))
+
+(def- xav-alloc-enq-var-users ((q (!vec any)) (vs list) (vuses map) (cap i64)) -> (!vec any)
+  (if (null vs) q
+    (xav-alloc-enq-var-users (xav-wl-enq-list q (or (get vuses (car vs)) nil) cap) (cdr vs) vuses cap)))
+
+;; Global P1 `.derived` provenance via bounded deduplicated worklist in O(I + E) (GPT-B M2).
+(def- xav-alloc-compute-derived ((blks list) (bmap map)) -> (pair bool any)
+  (let* ((nb (xav-list-len blks)) (cap (fx+ nb 4))
+         (vuses (xav-alloc-build-vuses blks (map)))
+         ((q0 (!vec any)) (xav-wl-init (xav-v-blk-ids blks) cap)))
+    (xav-alloc-derived-wl bmap vuses q0 cap (map) (fx+ (fx* 64 nb) 1024))))
+
+(def- xav-alloc-derived-wl ((bmap map) (vuses map) (q (!vec any)) (cap i64) (dset map) (fuel i64)) -> (pair bool any)
+  (let ((cnt (at q 2)))
+    (cond
+      ((fx<= cnt 0) (cons t dset))
+      ((fx<= fuel 0) (cons nil "AIR P1: derived-pointer fixed-point failed to converge"))
+      (t
+       (let* ((hd (at q 0)) (in-q (at q 3)) (bid (at q (fx+ 4 hd)))
+              ((q1 (!vec any)) (put q 0 (fxmod (fx+ hd 1) cap)))
+              ((q2 (!vec any)) (put q1 2 (fx- cnt 1)))
+              ((q3 (!vec any)) (put q2 3 (del in-q bid)))
+              (blk (get bmap bid))
+              (r1 (xav-alloc-derived-scan-insts (nth 3 blk) dset nil)))
+         (if (null (car r1)) r1
+           (let ((r2 (xav-alloc-derived-scan-term (nth 4 blk) bmap (car (cdr r1)) (cdr (cdr r1)))))
+             (if (null (car r2)) r2
+               (let* ((d2 (car (cdr r2))) (added (cdr (cdr r2)))
+                      ((q4 (!vec any)) (xav-alloc-enq-var-users q3 added vuses cap)))
+                 (xav-alloc-derived-wl bmap vuses q4 cap d2 (fx- fuel 1)))))))))))
+
+;; Scan vreg instructions for `.derived` seeds, propagation, forbidden `l.i64.to.ptr`, and escapes.
+(def- xav-alloc-derived-scan-insts ((insts list) (dset map) (added list)) -> (pair bool any)
+  (if (null insts)
+    (cons t (cons dset added))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (cond
+        ((or (eq op 'l.addr) (eq op 'l.alloc) (eq op 'l.alloc.fill))
+         (let ((m (xav-alloc-dset-mark dset (cadr ins) added)))
+           (xav-alloc-derived-scan-insts (cdr insts) (car m) (cdr m))))
+        ((eq op 'l.ptr.to.i64)
+         (let ((m (if (has dset (nth 2 ins)) (xav-alloc-dset-mark dset (cadr ins) added) (cons dset added))))
+           (xav-alloc-derived-scan-insts (cdr insts) (car m) (cdr m))))
+        ((eq op 'l.val.bits)
+         (let ((m (if (nth 3 ins) (cons dset added) (xav-alloc-dset-mark dset (cadr ins) added))))
+           (xav-alloc-derived-scan-insts (cdr insts) (car m) (cdr m))))
+        ((eq op 'l.i64.to.ptr)
+         (cons nil "AIR P1: l.i64.to.ptr from unverified raw value rejected fail-closed"))
+        ((eq op 'op)
+         (let ((subop (cadr ins))
+               (dst (nth 2 ins))
+               (args (nth 3 ins)))
+           (cond
+             ((not (xav-alloc-any-in-set-p args dset))
+              (xav-alloc-derived-scan-insts (cdr insts) dset added))
+             ((or (eq subop 'copy) (eq subop 'add) (eq subop 'sub) (eq subop 'select))
+              (let ((m (xav-alloc-dset-mark dset dst added)))
+                (xav-alloc-derived-scan-insts (cdr insts) (car m) (cdr m))))
+             ((or (eq subop 'load) (eq subop 'load-val))
+              (xav-alloc-derived-scan-insts (cdr insts) dset added))
+             ((eq subop 'store) (cons nil "AIR P1: derived pointer escape into memory store"))
+             (t (cons nil (cat "AIR P1: unsupported op consuming derived pointer: " (str subop)))))))
+        ((eq op 'call)
+         (if (xav-alloc-any-in-set-p (nth 4 ins) dset)
+           (cons nil "AIR P1: derived pointer escape into call argument")
+           (xav-alloc-derived-scan-insts (cdr insts) dset added)))
+        (t (xav-alloc-derived-scan-insts (cdr insts) dset added))))))
+
+(def- xav-alloc-any-in-set-p ((vs list) (s map)) -> bool
+  (cond ((null vs) nil) ((has s (car vs)) t) (t (xav-alloc-any-in-set-p (cdr vs) s))))
+
+;; Propagate `.derived` across CFG edge arguments and reject escapes in ret/tailcall/trap.
+(def- xav-alloc-derived-scan-term (term (bmap map) (dset map) (added list)) -> (pair bool any)
+  (let ((op (car term)))
+    (cond
+      ((eq op 'ret)
+       (if (xav-alloc-any-in-set-p (cdr term) dset) (cons nil "AIR P1: derived pointer escape in ret") (cons t (cons dset added))))
+      ((eq op 'tailcall)
+       (if (xav-alloc-any-in-set-p (nth 2 term) dset) (cons nil "AIR P1: derived pointer escape in tailcall") (cons t (cons dset added))))
+      ((eq op 'trap)
+       (if (and (pairp (cddr term)) (has dset (nth 2 term))) (cons nil "AIR P1: derived pointer escape in trap payload") (cons t (cons dset added))))
+      ((eq op 'jmp) (xav-alloc-derived-edge (get bmap (cadr term)) (cddr term) dset added))
+      ((eq op 'br)
+       (let ((r1 (xav-alloc-derived-edge (get bmap (nth 2 term)) (nth 3 term) dset added)))
+         (if (null (car r1)) r1
+           (xav-alloc-derived-edge (get bmap (nth 4 term)) (nth 5 term) (car (cdr r1)) (cdr (cdr r1))))))
+      (t (cons t (cons dset added))))))
+
+(def- xav-alloc-derived-edge (tgt-blk (args list) (dset map) (added list)) -> (pair bool any)
+  (if (null tgt-blk) (cons t (cons dset added)) (xav-alloc-derived-bind-params (nth 2 tgt-blk) args dset added)))
+
+(def- xav-alloc-derived-bind-params ((params list) (args list) (dset map) (added list)) -> (pair bool any)
+  (if (or (null params) (null args)) (cons t (cons dset added))
+    (let ((m (if (has dset (car args)) (xav-alloc-dset-mark dset (car params) added) (cons dset added))))
+      (xav-alloc-derived-bind-params (cdr params) (cdr args) (car m) (cdr m)))))
+
+;; Collect variables used by a vreg instruction or terminator (for backward `.derived` liveness).
+(def- xav-alloc-vinst-uses (ins) -> list
+  (let ((op (car ins)))
+    (cond
+      ((or (eq op 'const) (eq op 'alloc-fast)) nil)
+      ((or (eq op 'l.addr) (eq op 'l.alloc) (eq op 'l.alloc.fill) (eq op 'l.ptr.to.i64) (eq op 'l.val.bits)) (list (nth 2 ins)))
+      ((eq op 'op) (nth 3 ins))
+      ((eq op 'call) (nth 4 ins))
+      (t nil))))
+
+(def- xav-alloc-vinst-defs (ins) -> list
+  (let ((op (car ins)))
+    (cond
+      ((or (eq op 'const) (eq op 'alloc-fast) (eq op 'l.addr) (eq op 'l.alloc)
+           (eq op 'l.alloc.fill) (eq op 'l.ptr.to.i64) (eq op 'l.val.bits)) (list (cadr ins)))
+      ((eq op 'op) (list (nth 2 ins)))
+      ((eq op 'call) (nth 3 ins))
+      (t nil))))
+
+(def- xav-alloc-vterm-uses (term) -> list
+  (let ((op (car term)))
+    (cond
+      ((eq op 'jmp) (cddr term))
+      ((eq op 'br) (cons (cadr term) (append (nth 3 term) (nth 5 term))))
+      ((eq op 'ret) (cdr term))
+      ((eq op 'tailcall) (nth 2 term))
+      ((eq op 'trap) (if (pairp (cddr term)) (list (nth 2 term)) nil))
+      (t nil))))
+
+;; Build predecessor adjacency map over all blocks in `blks` in O(V + E).
+(def- xav-alloc-build-all-preds ((blks list) (acc map)) -> map
+  (if (null blks) acc
+    (let ((u (cadr (car blks))))
+      (xav-alloc-build-all-preds (cdr blks) (xav-alloc-add-all-preds u (xav-alloc-vblk-succs (car blks)) acc)))))
+
+(def- xav-alloc-add-all-preds (u (succs list) (acc map)) -> map
+  (if (null succs) acc
+    (let ((w (car succs))) (xav-alloc-add-all-preds u (cdr succs) (put acc w (cons u (or (get acc w) nil)))))))
+
+;; Backward `.derived` liveness via sparse delta `(bid . var)` worklist (GPT-B R4-3):
+;; each `(edge, live-fact)` is checked at most once -> O(|I| + |E| + |live-facts|), zero set re-enumeration.
+(def- xav-alloc-derived-liveness ((blks list) (bmap map) (dset map)) -> (pair bool any)
+  (if (fx= (len dset) 0) (cons t (map))
+    (let* ((preds (xav-alloc-build-all-preds blks (map)))
+           (seed (xav-alloc-dlive-seed-blks blks dset (map) (map) nil)))
+      (cons t (xav-alloc-dlive-delta-wl preds (at seed 0) (at seed 1) (at seed 2))))))
+
+(def- xav-alloc-blk-ddefs ((vs list) (dset map) (acc map)) -> map
+  (if (null vs) acc (xav-alloc-blk-ddefs (cdr vs) dset (if (has dset (car vs)) (put acc (car vs) t) acc))))
+
+(def- xav-alloc-insts-ddefs ((insts list) (dset map) (acc map)) -> map
+  (if (null insts) acc
+    (xav-alloc-insts-ddefs (cdr insts) dset (xav-alloc-blk-ddefs (xav-alloc-vinst-defs (car insts)) dset acc))))
+
+(def- xav-alloc-push-wl (bid (vs list) (wl list)) -> list
+  (if (null vs) wl (xav-alloc-push-wl bid (cdr vs) (cons (cons bid (car vs)) wl))))
+
+(def- xav-alloc-dlive-seed-blks ((blks list) (dset map) (dmap map) (lin map) (wl list))
+  (if (null blks) (vec dmap lin wl)
+    (let* ((blk (car blks)) (bid (cadr blk)) (ps (nth 2 blk)) (insts (nth 3 blk)) (term (nth 4 blk))
+           (defs (xav-alloc-insts-ddefs insts dset (xav-alloc-blk-ddefs ps dset (map))))
+           (u0 (xav-alloc-add-derived-uses (xav-alloc-vterm-uses term) dset (map)))
+           (use (xav-alloc-del-vars ps (xav-alloc-dlive-insts (reverse insts) dset u0)))
+           (uks (map-keys use)))
+      (xav-alloc-dlive-seed-blks (cdr blks) dset (put dmap bid defs)
+        (if (null uks) lin (put lin bid use)) (xav-alloc-push-wl bid uks wl)))))
+
+(def- xav-alloc-dlive-prop-preds ((ps list) v (dmap map) (lin map) (wl list))
+  (if (null ps) (cons lin wl)
+    (let* ((p (car ps)) (pdefs (get dmap p)))
+      (if (and (not (null pdefs)) (has pdefs v))
+        (xav-alloc-dlive-prop-preds (cdr ps) v dmap lin wl)
+        (let ((plin (get lin p)))
+          (if (and (not (null plin)) (has plin v))
+            (xav-alloc-dlive-prop-preds (cdr ps) v dmap lin wl)
+            (xav-alloc-dlive-prop-preds (cdr ps) v dmap
+              (put lin p (put (if (null plin) (map) plin) v t)) (cons (cons p v) wl))))))))
+
+(def- xav-alloc-dlive-delta-wl ((preds map) (dmap map) (lin map) (wl list)) -> map
+  (if (null wl) lin
+    (let* ((item (car wl)) (b (car item)) (v (cdr item))
+           (r (xav-alloc-dlive-prop-preds (or (get preds b) nil) v dmap lin (cdr wl))))
+      (xav-alloc-dlive-delta-wl preds dmap (car r) (cdr r)))))
+
+(def- xav-alloc-dlive-term-out (term (live-in map)) -> map
+  (let ((op (car term)))
+    (cond
+      ((eq op 'jmp) (or (get live-in (cadr term)) (map)))
+      ((eq op 'br)
+       (let ((tb (nth 2 term)) (fb (nth 4 term)))
+         (if (equal tb fb) (or (get live-in tb) (map))
+           (xav-alloc-map-union (or (get live-in tb) (map)) (or (get live-in fb) (map))))))
+      (t (map)))))
+
+(def- xav-alloc-map-union ((a map) (b map)) -> map (xav-alloc-map-union-keys a (map-keys b)))
+
+(def- xav-alloc-map-union-keys ((a map) (ks list)) -> map
+  (if (null ks) a (xav-alloc-map-union-keys (put a (car ks) t) (cdr ks))))
+
+(def- xav-alloc-add-derived-uses ((vs list) (dset map) (acc map)) -> map
+  (if (null vs) acc (xav-alloc-add-derived-uses (cdr vs) dset (if (has dset (car vs)) (put acc (car vs) t) acc))))
+
+(def- xav-alloc-del-vars ((vs list) (acc map)) -> map
+  (if (null vs) acc (xav-alloc-del-vars (cdr vs) (del acc (car vs)))))
+
+(def- xav-alloc-dlive-insts ((rinsts list) (dset map) (live map)) -> map
+  (if (null rinsts) live
+    (let* ((ins (car rinsts)) (l1 (xav-alloc-del-vars (xav-alloc-vinst-defs ins) live)))
+      (xav-alloc-dlive-insts (cdr rinsts) dset (xav-alloc-add-derived-uses (xav-alloc-vinst-uses ins) dset l1)))))
+
+;; Precompute per-instruction suffix `.derived`-live sets in ONE linear O(I_blk) backward pass.
+(def- xav-alloc-suffix-derived-live ((vinsts list) (vterm any) (dset map) (live-in map)) -> list
+  (let* ((out0 (xav-alloc-dlive-term-out vterm live-in))
+         (out1 (xav-alloc-add-derived-uses (xav-alloc-vterm-uses vterm) dset out0)))
+    (xav-alloc-suffix-dlive-loop (reverse vinsts) dset out1 nil)))
+
+(def- xav-alloc-suffix-dlive-loop ((rinsts list) (dset map) (live map) (acc list)) -> list
+  (if (null rinsts) acc
+    (let* ((ins (car rinsts)) (l1 (xav-alloc-del-vars (xav-alloc-vinst-defs ins) live)))
+      (xav-alloc-suffix-dlive-loop (cdr rinsts) dset (xav-alloc-add-derived-uses (xav-alloc-vinst-uses ins) dset l1) (cons live acc)))))
+
+;; Validate NHR save-slot pair `(q12, q13)`: each 0 or in 2..6, at least one > 0, and non-aliasing.
+(def- xav-alloc-nhr-slots-ok-p ((q12 i64) (q13 i64)) -> bool
+  (and (or (fx= q12 0) (and (fx>= q12 2) (fx<= q12 6)))
+       (or (fx= q13 0) (and (fx>= q13 2) (fx<= q13 6)))
+       (or (fx> q12 0) (fx> q13 0))
+       (or (fx= q12 0) (fx= q13 0) (not (fx= q12 q13)))))
+
+;; Check bidirectional leaf-only `nhrMode` header validity (`0x5A5A5A00 | (q12 << 4) | q13`, AM19).
+(def- xav-alloc-nhr-hdr-ok-p ((hdr i64) (q12 i64) (q13 i64)) -> bool
+  (and (xav-alloc-nhr-slots-ok-p q12 q13)
+       (fx= hdr (fxor 1515870720 (fxor (fxshl q12 4) q13)))))
+
+;; Build entry EqSet `E0` from function parameters & ghost callee-saved registers.
+(def- xav-alloc-entry-eqs ((abi map) (params list))
+  (let* ((args (get abi "args"))
+         (e1 (xav-alloc-bind-entry-params (xav-eq-empty) params args 0))
+         (ghosts (append (get abi "roots")
+                   (append (get abi "nonroot-cs")
+                     (cons (get abi "fp") (if (null (get abi "lr")) nil (list (get abi "lr"))))))))
+    (xav-alloc-bind-ghosts e1 ghosts)))
+
+(def- xav-alloc-bind-entry-params (eqs (params list) (arg-regs list) (idx i64))
+  (if (null params)
+    eqs
+    (let* ((v (car (car params)))
+           (nargs (xav-list-len arg-regs))
+           (lk (if (fx< idx nargs)
+                 (cat "reg:" (str (nth idx arg-regs)))
+                 (cat "tc:" (str (fx+ 512 (fxshl (fx- idx nargs) 3)))))))
+      (xav-alloc-bind-entry-params (xav-eq-add eqs v lk) (cdr params) arg-regs (fx+ idx 1)))))
+
+(def- xav-alloc-bind-ghosts (eqs (regs list))
+  (if (null regs)
+    eqs
+    (let ((r (car regs)))
+      (xav-alloc-bind-ghosts (xav-eq-add eqs (list 'ghost r) (cat "reg:" (str r))) (cdr regs)))))
+
+;; Successor block IDs of one vreg block (deduplicates `br` when t == f).
+(def- xav-alloc-vblk-succs (blk) -> list
+  (if (null blk) nil
+    (let* ((term (nth 4 blk)) (op (car term)))
+      (cond
+        ((eq op 'jmp) (list (cadr term)))
+        ((eq op 'br) (let ((tb (nth 2 term)) (fb (nth 4 term))) (if (equal tb fb) (list tb) (list tb fb))))
+        (t nil)))))
+
+;; Explicit-stack O(V+E) iterative DFS producing Reverse Postorder (RPO) of reachable vreg blocks.
+(def- xav-alloc-dfs-rpo (entry (vmap map)) -> list
+  (let ((eb (get vmap entry)))
+    (if (null eb)
+      nil
+      (xav-alloc-dfs-loop vmap (put (map) entry t) (list (cons entry (xav-alloc-vblk-succs eb))) nil))))
+
+(def- xav-alloc-dfs-loop ((vmap map) (vis map) (stk list) (rpo list)) -> list
+  (if (null stk)
+    rpo
+    (let* ((top (car stk)) (u (car top)) (rem (cdr top)))
+      (if (null rem)
+        (xav-alloc-dfs-loop vmap vis (cdr stk) (cons u rpo))
+        (let* ((w (car rem))
+               (stk1 (cons (cons u (cdr rem)) (cdr stk))))
+          (if (or (has vis w) (null (get vmap w)))
+            (xav-alloc-dfs-loop vmap vis stk1 rpo)
+            (xav-alloc-dfs-loop vmap (put vis w t)
+              (cons (cons w (xav-alloc-vblk-succs (get vmap w))) stk1) rpo)))))))
+
+(def- xav-alloc-rpo-index ((rpo list) (i i64) (acc map)) -> map
+  (if (null rpo) acc (xav-alloc-rpo-index (cdr rpo) (fx+ i 1) (put acc (car rpo) i))))
+
+;; Build predecessor map restricted to reachable blocks in `rpo-num`.
+(def- xav-alloc-build-rpo-preds ((rpo list) (vmap map) (rpo-num map) (acc map)) -> map
+  (if (null rpo)
+    acc
+    (let ((u (car rpo)))
+      (xav-alloc-build-rpo-preds (cdr rpo) vmap rpo-num
+        (xav-alloc-add-pred-edges u (xav-alloc-vblk-succs (get vmap u)) rpo-num acc)))))
+
+(def- xav-alloc-add-pred-edges (u (succs list) (rpo-num map) (acc map)) -> map
+  (if (null succs)
+    acc
+    (let ((w (car succs)))
+      (xav-alloc-add-pred-edges u (cdr succs) rpo-num
+        (if (has rpo-num w) (put acc w (cons u (or (get acc w) nil))) acc)))))
+
+;; Cooper-Harvey-Kennedy immediate dominators + linear DFS Euler tour `(tin . tout)` for O(1) dominance (GPT-B M2).
+(def- xav-alloc-compute-doms ((blks list) (vmap map)) -> (pair bool any)
+  (let* ((entry (cadr (car blks)))
+         (rpo (xav-alloc-dfs-rpo entry vmap))
+         (rpo-num (xav-alloc-rpo-index rpo 0 (map)))
+         (preds (xav-alloc-build-rpo-preds rpo vmap rpo-num (map)))
+         (idom0 (put (map) entry entry))
+         (nb (xav-list-len rpo))
+         (res (xav-alloc-chk-fp (cdr rpo) preds rpo-num idom0 (fx+ nb 4) (fx+ (fx* 4 nb) 16))))
+    (if (null (car res)) res
+      (let ((ch (xav-alloc-dom-children (cdr rpo) (cdr res) (map))))
+        (cons t (xav-alloc-euler-loop ch (list (cons entry (or (get ch entry) nil))) 1 (put (map) entry 0) (map)))))))
+
+(def- xav-alloc-dom-children ((bs list) (idom map) (acc map)) -> map
+  (if (null bs) acc
+    (let* ((b (car bs)) (p (get idom b)))
+      (xav-alloc-dom-children (cdr bs) idom
+        (if (and (not (null p)) (not (equal p b))) (put acc p (cons b (or (get acc p) nil))) acc)))))
+
+(def- xav-alloc-euler-loop ((ch map) (stk list) (t0 i64) (tin map) (tout map))
+  (if (null stk) (cons tin tout)
+    (let* ((top (car stk)) (u (car top)) (rem (cdr top)))
+      (if (null rem)
+        (xav-alloc-euler-loop ch (cdr stk) (fx+ t0 1) tin (put tout u t0))
+        (let ((c (car rem)))
+          (xav-alloc-euler-loop ch (cons (cons c (or (get ch c) nil)) (cons (cons u (cdr rem)) (cdr stk)))
+            (fx+ t0 1) (put tin c t0) tout))))))
+
+(def- xav-alloc-chk-fp ((rpo-rest list) (preds map) (rpo-num map) (idom map) (ifuel i64) (fuel i64)) -> (pair bool any)
+  (if (fx<= fuel 0)
+    (cons nil "CHK immediate dominator fixed-point failed to converge")
+    (let ((r (xav-alloc-chk-pass rpo-rest preds rpo-num idom ifuel nil)))
+      (if (cdr r) (xav-alloc-chk-fp rpo-rest preds rpo-num (car r) ifuel (fx- fuel 1)) (cons t (car r))))))
+
+(def- xav-alloc-chk-pass ((bs list) (preds map) (rpo-num map) (idom map) (ifuel i64) (chg bool)) -> (pair map bool)
+  (if (null bs) (cons idom chg)
+    (let* ((b (car bs)) (new-id (xav-alloc-chk-preds-idom (or (get preds b) nil) idom rpo-num nil ifuel)))
+      (if (and (not (null new-id)) (or (not (has idom b)) (not (equal (get idom b) new-id))))
+        (xav-alloc-chk-pass (cdr bs) preds rpo-num (put idom b new-id) ifuel t)
+        (xav-alloc-chk-pass (cdr bs) preds rpo-num idom ifuel chg)))))
+
+(def- xav-alloc-chk-preds-idom ((ps list) (idom map) (rpo-num map) acc (ifuel i64))
+  (if (null ps) acc
+    (let ((p (car ps)))
+      (if (not (has idom p))
+        (xav-alloc-chk-preds-idom (cdr ps) idom rpo-num acc ifuel)
+        (xav-alloc-chk-preds-idom (cdr ps) idom rpo-num
+          (if (null acc) p (xav-alloc-chk-intersect acc p idom rpo-num ifuel)) ifuel)))))
+
+(def- xav-alloc-chk-intersect (b1 b2 (idom map) (rpo-num map) (fuel i64))
+  (cond
+    ((or (equal b1 b2) (fx<= fuel 0)) b1)
+    ((fx> (get rpo-num b1) (get rpo-num b2)) (xav-alloc-chk-intersect (get idom b1) b2 idom rpo-num (fx- fuel 1)))
+    (t (xav-alloc-chk-intersect b1 (get idom b2) idom rpo-num (fx- fuel 1)))))
+
+;; Strictly O(1) dominance query via Euler-tour `(tin . tout)` timestamps (GPT-B M2).
+(def- xav-alloc-dom-p (def-b cur-b doms) -> bool
+  (let ((tin (car doms)) (tout (cdr doms)))
+    (and (has tin def-b) (has tin cur-b)
+         (fx<= (get tin def-b) (get tin cur-b))
+         (fx<= (get tout cur-b) (get tout def-b)))))
+
+;; Collect unique scalar `(const v c)` definitions as `v -> #(def-vbid val)`, poisoning `v -> 'ambig`
+;; on ANY non-const definition (function param, block param, op, call, alloc, l.*, or duplicate const).
+(def- xav-alloc-collect-consts ((params list) (blks list)) -> map
+  (let ((acc0 (xav-alloc-poison-vars (xav-alloc-param-names params) (map))))
+    (xav-alloc-collect-consts-blks blks acc0)))
+
+(def- xav-alloc-poison-vars ((vs list) (acc map)) -> map
+  (if (null vs) acc (xav-alloc-poison-vars (cdr vs) (put acc (car vs) 'ambig))))
+
+(def- xav-alloc-collect-consts-blks ((blks list) (acc map)) -> map
+  (if (null blks)
+    acc
+    (let* ((blk (car blks)) (bid (cadr blk))
+           (a1 (xav-alloc-poison-vars (nth 2 blk) acc)))
+      (xav-alloc-collect-consts-blks (cdr blks) (xav-alloc-collect-consts-insts bid (nth 3 blk) a1)))))
+
+(def- xav-alloc-collect-consts-insts (bid (insts list) (acc map)) -> map
+  (if (null insts)
+    acc
+    (let* ((ins (car insts)) (op (car ins)))
+      (if (eq op 'const)
+        (let ((v (cadr ins)) (c (nth 2 ins)))
+          (xav-alloc-collect-consts-insts bid (cdr insts)
+            (if (has acc v) (put acc v 'ambig) (put acc v (vec bid c)))))
+        (xav-alloc-collect-consts-insts bid (cdr insts)
+          (xav-alloc-poison-vars (xav-alloc-vinst-defs ins) acc))))))
+
+;; Collect strict variable representation map (`var -> 'val | 'raw | 'derived`; NEVER defaults unknown to 'val!).
+(def- xav-alloc-build-rep-map ((params list) (blks list) (bmap map) (dset map) (sigs map)) -> (pair bool any)
+  (let* ((m1 (xav-alloc-params-rep params (map)))
+         (m2 (xav-alloc-mark-derived-reps (map-keys dset) m1))
+         (max-r (fx+ (fx* 4 (xav-list-len blks)) 16)))
+    (xav-alloc-rep-fp blks bmap sigs m2 max-r)))
+
+(def- xav-alloc-rep-fp ((blks list) (bmap map) (sigs map) (rmap map) (fuel i64)) -> (pair bool any)
+  (if (fx<= fuel 0)
+    (cons nil "variable representation fixed-point failed to converge")
+    (let ((r (xav-alloc-rep-scan-blks blks bmap sigs rmap nil)))
+      (cond
+        ((null (car r)) r)
+        ((cdr (cdr r))
+         (xav-alloc-rep-fp blks bmap sigs (car (cdr r)) (fx- fuel 1)))
+        (t (cons t (car (cdr r))))))))
+
+(def- xav-alloc-rep-scan-blks ((blks list) (bmap map) (sigs map) (rmap map) (chg bool)) -> (pair bool any)
+  (if (null blks)
+    (cons t (cons rmap chg))
+    (let* ((blk (car blks))
+           (r1 (xav-alloc-rep-scan-insts (nth 3 blk) sigs rmap chg)))
+      (if (null (car r1))
+        r1
+        (let ((r2 (xav-alloc-rep-scan-term (nth 4 blk) bmap (car (cdr r1)) (cdr (cdr r1)))))
+          (if (null (car r2))
+            r2
+            (xav-alloc-rep-scan-blks (cdr blks) bmap sigs (car (cdr r2)) (cdr (cdr r2)))))))))
+
+(def- xav-alloc-rep-put ((rmap map) v (rk sym) (chg bool)) -> (pair bool any)
+  (if (has rmap v)
+    (cond
+      ((eq (get rmap v) rk) (cons t (cons rmap chg)))
+      ((eq (get rmap v) 'derived) (cons t (cons rmap chg)))
+      (t (cons nil (cat "conflicting representation for variable " (str v)))))
+    (cons t (cons (put rmap v rk) t))))
+
+;; Closed `--check-alloc` pure/load op arity table (`-1` rejects unknown/store ops, Claude M-2).
+(def- xav-alloc-op-arity ((subop sym)) -> i64
+  (cond
+    ((xav-v-mem-p subop '(copy neg not tag box load load-val)) 1)
+    ((xav-v-mem-p subop '(add sub mul div rem xor and or shl shr sar
+                          cmp cmp-eq cmp-ne cmp-lt cmp-le cmp-gt cmp-ge)) 2)
+    ((eq subop 'select) 3)
+    (t -1)))
+
+(def- xav-alloc-op-result-rep ((subop sym) (args list) (rmap map)) -> sym
+  (cond
+    ((or (eq subop 'tag) (eq subop 'box) (eq subop 'load-val)) 'val)
+    ((eq subop 'copy) (if (and (pairp args) (has rmap (car args))) (get rmap (car args)) 'unknown))
+    ((eq subop 'select)
+     (let* ((a1 (if (fx= (xav-list-len args) 3) (nth 1 args) nil))
+            (a2 (if (fx= (xav-list-len args) 3) (nth 2 args) nil))
+            (r1 (if (and (not (null a1)) (has rmap a1)) (get rmap a1) 'unknown))
+            (r2 (if (and (not (null a2)) (has rmap a2)) (get rmap a2) 'unknown)))
+       (cond ((or (eq r1 'derived) (eq r2 'derived)) 'derived)
+             ((and (eq r1 'val) (eq r2 'val)) 'val)
+             ((or (eq r1 'raw) (eq r2 'raw)) 'raw)
+             (t 'unknown))))
+    ((xav-v-mem-p subop '(add sub mul div rem xor and or shl shr sar neg not load
+                          cmp cmp-eq cmp-ne cmp-lt cmp-le cmp-gt cmp-ge)) 'raw)
+    (t 'unknown)))
+
+(def- xav-alloc-rep-scan-insts ((insts list) (sigs map) (rmap map) (chg bool)) -> (pair bool any)
+  (if (null insts) (cons t (cons rmap chg))
+    (let* ((ins (car insts)) (op (car ins)))
+      (cond
+        ((eq op 'const)
+         (let ((r (xav-alloc-rep-put rmap (cadr ins) 'raw chg)))
+           (if (null (car r)) r (xav-alloc-rep-scan-insts (cdr insts) sigs (car (cdr r)) (cdr (cdr r))))))
+        ((eq op 'alloc-fast)
+         (let ((r (xav-alloc-rep-put rmap (cadr ins) 'val chg)))
+           (if (null (car r)) r (xav-alloc-rep-scan-insts (cdr insts) sigs (car (cdr r)) (cdr (cdr r))))))
+        ((and (eq op 'l.val.bits) (nth 3 ins))
+         (let ((r (xav-alloc-rep-put rmap (cadr ins) 'raw chg)))
+           (if (null (car r)) r (xav-alloc-rep-scan-insts (cdr insts) sigs (car (cdr r)) (cdr (cdr r))))))
+        ((eq op 'op)
+         (let* ((subop (cadr ins)) (dst (nth 2 ins)) (args (nth 3 ins))
+                (ea (xav-alloc-op-arity subop)))
+           (cond
+             ((fx< ea 0) (cons nil (cat "M2: unknown or forbidden alloc op: " (str subop))))
+             ((or (not (or (null args) (pairp args))) (not (fx= (xav-list-len args) ea)))
+              (cons nil (cat "M2: bad arity on alloc op " (str subop) " (expected " (str ea) ")")))
+             (t
+              (let ((rk (xav-alloc-op-result-rep subop args rmap)))
+                (if (eq rk 'unknown)
+                  (xav-alloc-rep-scan-insts (cdr insts) sigs rmap chg)
+                  (let ((r (xav-alloc-rep-put rmap dst rk chg)))
+                    (if (null (car r)) r (xav-alloc-rep-scan-insts (cdr insts) sigs (car (cdr r)) (cdr (cdr r)))))))))))
+        ((eq op 'call)
+         (let* ((callee (cadr ins)) (rets (nth 3 ins))
+                (sig (get sigs callee))
+                (rreps (if (null sig) nil (get sig "rets"))))
+           (cond
+             ((null sig) (cons nil (cat "C3: unknown call target lacks signature/return reps: " (str callee))))
+             ((not (fx= (xav-list-len rets) (xav-list-len rreps)))
+              (cons nil (cat "C3: call return rep count mismatch for " (str callee))))
+             (t
+              (let ((r (xav-alloc-rep-bind-call-rets rets rreps rmap chg)))
+                (if (null (car r)) r (xav-alloc-rep-scan-insts (cdr insts) sigs (car (cdr r)) (cdr (cdr r)))))))))
+        (t (xav-alloc-rep-scan-insts (cdr insts) sigs rmap chg))))))
+
+(def- xav-alloc-rep-bind-call-rets ((rets list) (rreps list) (rmap map) (chg bool)) -> (pair bool any)
+  (cond
+    ((and (null rets) (null rreps)) (cons t (cons rmap chg)))
+    ((or (null rets) (null rreps)) (cons nil "C3: call return rep arity mismatch"))
+    (t
+     (let ((rk (car rreps)))
+       (if (not (or (eq rk 'val) (eq rk 'raw)))
+         (cons nil (cat "C3: invalid call return rep: " (str rk)))
+         (let ((r (xav-alloc-rep-put rmap (car rets) rk chg)))
+           (if (null (car r)) r
+             (xav-alloc-rep-bind-call-rets (cdr rets) (cdr rreps) (car (cdr r)) (cdr (cdr r))))))))))
+
+(def- xav-alloc-rep-scan-term (term (bmap map) (rmap map) (chg bool)) -> (pair bool any)
+  (let ((op (car term)))
+    (cond
+      ((eq op 'jmp) (xav-alloc-rep-edge (get bmap (cadr term)) (cddr term) rmap chg))
+      ((eq op 'br)
+       (let ((r1 (xav-alloc-rep-edge (get bmap (nth 2 term)) (nth 3 term) rmap chg)))
+         (if (null (car r1)) r1
+           (xav-alloc-rep-edge (get bmap (nth 4 term)) (nth 5 term) (car (cdr r1)) (cdr (cdr r1))))))
+      (t (cons t (cons rmap chg))))))
+
+(def- xav-alloc-rep-edge (tgt-blk (args list) (rmap map) (chg bool)) -> (pair bool any)
+  (if (null tgt-blk) (cons t (cons rmap chg)) (xav-alloc-rep-bind-params (nth 2 tgt-blk) args rmap chg)))
+
+(def- xav-alloc-rep-bind-params ((params list) (args list) (rmap map) (chg bool)) -> (pair bool any)
+  (if (or (null params) (null args)) (cons t (cons rmap chg))
+    (let ((p (car params)) (a (car args)))
+      (if (has rmap a)
+        (let ((r (xav-alloc-rep-put rmap p (get rmap a) chg)))
+          (if (null (car r)) r (xav-alloc-rep-bind-params (cdr params) (cdr args) (car (cdr r)) (cdr (cdr r)))))
+        (xav-alloc-rep-bind-params (cdr params) (cdr args) rmap chg)))))
+
+(def- xav-alloc-params-rep ((params list) (acc map)) -> map
+  (if (null params) acc (xav-alloc-params-rep (cdr params) (put acc (car (car params)) (cadr (car params))))))
+
+(def- xav-alloc-mark-derived-reps ((ks list) (acc map)) -> map
+  (if (null ks) acc (xav-alloc-mark-derived-reps (cdr ks) (put acc (car ks) 'derived))))
+
+;; Check variable representation: ghost rootRegs are `.val`, other ghosts `.raw`; UNKNOWN vars NEVER default to `.val`!
+(def- xav-alloc-var-rep ((abi map) (rmap map) v) -> sym
+  (cond
+    ((and (pairp v) (eq (car v) 'ghost)) (if (xav-v-int-mem-p (cadr v) (get abi "roots")) 'val 'raw))
+    ((has rmap v) (get rmap v))
+    (t 'unknown)))
+
+(def- xav-alloc-all-val-p ((abi map) (rmap map) (vs list)) -> bool
+  (cond ((null vs) t) ((eq (xav-alloc-var-rep abi rmap (car vs)) 'val) (xav-alloc-all-val-p abi rmap (cdr vs))) (t nil)))
+
+;; Check all 4 user-writable root regions are `.valSafe` (1) at a collecting safepoint (AM4/AM5/AM8a/AM8b/AM8c/C4).
+(def- xav-alloc-check-safepoint-roots ((abi map) (max-gc i64) (ex-max i64) (slots map) (cur-gc i64) (cur-ex i64) (framed bool)) -> (pair bool str)
+  (let* ((nr (xav-list-len (get abi "roots"))) (mv-base (fx+ max-gc nr)) (ex-base (fx+ mv-base 4)))
+    (cond
+      ((and (fx> cur-gc 0) (not framed)) (xav-v-fail "C4: collecting safepoint with curGcCount > 0 requires live allocated frame (framed=t)"))
+      ((or (fx< cur-gc 0) (fx>= cur-gc 65536) (fx> cur-gc max-gc)) (xav-v-fail "curGcCount out of collector bounds"))
+      ((or (fx< cur-ex 0) (fx> cur-ex 1024) (fx> cur-ex ex-max)) (xav-v-fail "curExtraArgc out of bounds"))
+      ((not (xav-alloc-range-all-valsafe-p slots 0 cur-gc)) (xav-v-fail "collecting safepoint: uninitialized or raw word in counted gcSlot"))
+      ((not (xav-alloc-range-all-valsafe-p slots max-gc mv-base)) (xav-v-fail "collecting safepoint: raw or uninitialized word in rootReg"))
+      ((not (xav-alloc-range-all-valsafe-p slots mv-base ex-base)) (xav-v-fail "collecting safepoint: raw or uninitialized word in TC MV-root [232..256]"))
+      ((not (xav-alloc-range-all-valsafe-p slots ex-base (fx+ ex-base cur-ex))) (xav-v-fail "collecting safepoint: raw or uninitialized word in active TC extra-arg"))
+      (t (xav-v-ok "ok")))))
+
+(def- xav-alloc-range-all-valsafe-p ((slots map) (lo i64) (hi i64)) -> bool
+  (cond ((fx>= lo hi) t) ((fx= (or (get slots lo) 0) 1) (xav-alloc-range-all-valsafe-p slots (fx+ lo 1) hi)) (t nil)))
+
+;; Check R4: every `ghostCallee(r)` for `r in abi.roots` has >= 1 equation in a scanned GC-traced location.
+(def- xav-alloc-check-r4 ((abi map) (cur-gc i64) eqs (roots list)) -> bool
+  (cond
+    ((null roots) t)
+    ((xav-alloc-any-scanned-loc-p abi cur-gc (xav-eq-locs-of eqs (list 'ghost (car roots))))
+     (xav-alloc-check-r4 abi cur-gc eqs (cdr roots)))
+    (t nil)))
+
+(def- xav-alloc-any-scanned-loc-p ((abi map) (cur-gc i64) (lks list)) -> bool
+  (if (null lks) nil
+    (let ((lk (car lks)))
+      (if (or (xav-alloc-lk-is-root-reg-p abi lk) (xav-alloc-lk-is-scanned-gc-p cur-gc lk)) t
+        (xav-alloc-any-scanned-loc-p abi cur-gc (cdr lks))))))
+
+(def- xav-alloc-lk-is-root-reg-p ((abi map) (lk str)) -> bool (xav-alloc-any-reg-lk-p (get abi "roots") lk))
+
+(def- xav-alloc-any-reg-lk-p ((regs list) (lk str)) -> bool
+  (cond ((null regs) nil) ((equal lk (cat "reg:" (str (car regs)))) t) (t (xav-alloc-any-reg-lk-p (cdr regs) lk))))
+
+(def- xav-alloc-lk-is-scanned-gc-p ((cur-gc i64) (lk str)) -> bool
+  (and (fx>= (len lk) 4) (equal (sub lk 0 3) "gc:")
+       (let ((k (xav-parse-dec-nonneg (sub lk 3 (len lk)) 0 0))) (and (fx>= k 0) (fx< k cur-gc)))))
+
+(def- xav-parse-dec-nonneg ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) (if (fx= i 0) -1 acc)
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (xav-parse-dec-nonneg s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) -1))))
+
+;; Check borrowed NHR register write guard & protect saved NHR frame slots `(raw q12)` / `(raw q13)` while saved.
+(def- xav-alloc-nhr-dest-guard-p ((abi map) (nhr-p bool) (q12 i64) (q13 i64) nhr-saved dst) -> bool
+  (cond
+    ((not nhr-p) t)
+    ((and (pairp dst) (eq (car dst) 'reg))
+     (let* ((r (cadr dst)) (hp (get abi "heap")) (h0 (car hp)) (h1 (cadr hp)))
+       (cond ((and (fx> q12 0) (fx= r h0)) (eq nhr-saved 'saved))
+             ((and (fx> q13 0) (fx= r h1)) (eq nhr-saved 'saved)) (t t))))
+    ((and (pairp dst) (eq (car dst) 'raw) (eq nhr-saved 'saved))
+     (let ((k (cadr dst))) (and (or (fx= q12 0) (not (fx= k q12))) (or (fx= q13 0) (not (fx= k q13))))))
+    (t t)))
+
+(def- xav-alloc-cmp-pred ((subop sym)) -> any
+  (cond ((or (eq subop 'cmp) (eq subop 'cmp-ne)) 'ne) ((eq subop 'cmp-eq) 'eq) ((eq subop 'cmp-lt) 'lt)
+        ((eq subop 'cmp-le) 'le) ((eq subop 'cmp-gt) 'gt) ((eq subop 'cmp-ge) 'ge) (t nil)))
+
+(def- xav-alloc-flag-after-def (flag v)
+  (if (and (vecp flag) (or (equal (at flag 0) v) (equal (at flag 2) v) (equal (at flag 3) v))) nil flag))
+
+;; Check whether `flag` stays valid after edge phi rebinding `pmap`.
+(def- xav-alloc-flag-after-phi (flag (pmap map))
+  (cond
+    ((null flag) nil)
+    ((vecp flag)
+     (if (or (has pmap (at flag 0)) (has pmap (at flag 2)) (has pmap (at flag 3))) nil flag))
+    ((pairp flag)
+     (if (or (has pmap (car flag)) (has pmap (cdr flag))) nil flag))
+    (t flag)))
+
+;; Step one unpaired allocation edit on state:
+;; `#(0:eqs 1:slots 2:flag 3:cur-gc 4:cur-ex 5:mv-cnt 6:mv-mrk 7:framed 8:hp-adv 9:nhr-saved 10:was-framed 11:seen-defs)`.
+(def- xav-alloc-step-edit ((ctx map) cur-vbid st pins) -> (pair bool any)
+  (let* ((abi (get ctx "abi")) (max-gc (get ctx "max-gc")) (ex-max (get ctx "ex-max"))
+         (nhr-p (get ctx "nhr-p")) (q12 (get ctx "q12")) (q13 (get ctx "q13"))
+         (rmap (get ctx "rmap")) (consts (get ctx "consts")) (doms (get ctx "doms"))
+         (eqs (at st 0)) (slots (at st 1)) (flag (at st 2))
+         (cur-gc (at st 3)) (cur-ex (at st 4)) (mv-cnt (at st 5)) (mv-mrk (at st 6))
+         (framed (at st 7)) (hp-adv (at st 8)) (nhr-saved (at st 9))
+         (was-fr (at st 10)) (seen (at st 11))
+         (op (car pins)))
+    (cond
+      ((eq op 'mov)
+       (let* ((dst (cadr pins)) (src (nth 2 pins))
+              (dlk (xav-alloc-loc-key dst)) (slk (xav-alloc-loc-key src))
+              (srcs (xav-eq-vars-at eqs slk)))
+         (cond
+           ((and (or (xav-alloc-is-frame-slot-p dst) (xav-alloc-is-frame-slot-p src)) (not framed))
+            (cons nil "C3: frame slot access requires live allocated frame (prologue)"))
+           ((not (xav-alloc-edit-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil (cat "AM20a/AM21: forbidden edit destination " dlk)))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           ((null srcs) (cons nil (cat "edit mov from untracked location " slk)))
+           ((equal dlk slk) (cons t st))
+           (t
+            (let* ((tidx (xav-alloc-traced-idx abi max-gc ex-max dst))
+                   (all-val (xav-alloc-all-val-p abi rmap srcs))
+                   (eq2 (xav-alloc-add-vars-to-loc (xav-eq-kill-loc eqs dlk) srcs dlk))
+                   (sl2 (if (fx>= tidx 0) (put slots tidx (if all-val 1 2)) slots)))
+              (cons t (vec eq2 sl2 flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen)))))))
+      ((eq op 'init-gc-imm)
+       (let* ((dst (cadr pins)) (c (nth 2 pins)) (dlk (xav-alloc-loc-key dst)))
+         (cond
+           ((and (xav-alloc-is-frame-slot-p dst) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-edit-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil (cat "AM20a: forbidden init-gc-imm destination " dlk)))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           (t
+            (let* ((tidx (xav-alloc-traced-idx abi max-gc ex-max dst))
+                   (sl2 (if (fx>= tidx 0) (put slots tidx (if (xav-alloc-safe-imm-p c) 1 2)) slots)))
+              (cons t (vec (xav-eq-kill-loc eqs dlk) sl2 flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen)))))))
+      ((eq op 'remat)
+       (let* ((v (cadr pins)) (dst (nth 2 pins)) (c (nth 3 pins)) (dlk (xav-alloc-loc-key dst))
+              (entry (get consts v))
+              (dom-ok (and (vecp entry)
+                           (let ((def-b (at entry 0)))
+                             (if (equal def-b cur-vbid) (has seen v) (xav-alloc-dom-p def-b cur-vbid doms))))))
+         (cond
+           ((and (xav-alloc-is-frame-slot-p dst) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-edit-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil (cat "AM20a/AM21: forbidden remat destination " dlk)))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           ((or (null entry) (eq entry 'ambig) (not (vecp entry)) (not (equal (at entry 1) c)) (not dom-ok))
+            (cons nil (cat "AM6a/AM6b: invalid or non-dominating scalar rematerialization for " (str v))))
+           (t
+            (let* ((tidx (xav-alloc-traced-idx abi max-gc ex-max dst))
+                   (eq1 (xav-eq-add (xav-eq-kill-loc eqs dlk) v dlk))
+                   (sl2 (if (fx>= tidx 0) (put slots tidx (if (xav-alloc-safe-imm-p c) 1 2)) slots)))
+              (cons t (vec eq1 sl2 flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen)))))))
+      ((eq op 'partial-write)
+       (let* ((dst (cadr pins)) (dlk (xav-alloc-loc-key dst)) (tidx (xav-alloc-traced-idx abi max-gc ex-max dst)))
+         (cond
+           ((and (xav-alloc-is-frame-slot-p dst) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-edit-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil (cat "forbidden partial-write destination " dlk)))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           (t (cons t (vec (xav-eq-kill-loc eqs dlk) (if (fx>= tidx 0) (put slots tidx 2) slots)
+                           flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen))))))
+      (t (xav-alloc-step-edit-ctrl ctx st pins)))))
+
+;; Dedicated checked state transitions (`clobber-flags`, `prologue`, `epilogue`, `set-*`, `nhr-*`, Claude C3 & Gemini F3).
+(def- xav-alloc-step-edit-ctrl ((ctx map) st pins) -> (pair bool any)
+  (let* ((abi (get ctx "abi")) (max-gc (get ctx "max-gc")) (ex-max (get ctx "ex-max"))
+         (variant (get ctx "variant")) (nhr-p (get ctx "nhr-p")) (q12 (get ctx "q12")) (q13 (get ctx "q13"))
+         (eqs (at st 0)) (slots (at st 1)) (flag (at st 2))
+         (cur-gc (at st 3)) (cur-ex (at st 4)) (mv-cnt (at st 5)) (mv-mrk (at st 6))
+         (framed (at st 7)) (hp-adv (at st 8)) (nhr-saved (at st 9))
+         (was-fr (at st 10)) (seen (at st 11)) (op (car pins)))
+    (cond
+      ((eq op 'clobber-flags)
+       (cons t (vec eqs slots nil cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen)))
+      ((eq op 'prologue)
+       (let* ((fp (get abi "fp")) (lr (get abi "lr"))
+              (ok-fp (xav-eq-has-p eqs (list 'ghost fp) (cat "reg:" (str fp))))
+              (ok-lr (or (null lr) (xav-eq-has-p eqs (list 'ghost lr) (cat "reg:" (str lr))))))
+         (cond
+           (framed (cons nil "prologue forbidden when function is already framed"))
+           ((not ok-fp) (cons nil "prologue requires intact caller fp ghost"))
+           ((not ok-lr) (cons nil "prologue requires intact caller lr ghost"))
+           (t
+            (let* ((e0 (xav-alloc-kill-frame-eqs eqs (map-keys (cdr eqs))))
+                   (sl0 (xav-alloc-set-range slots 0 max-gc 0))
+                   (e1 (xav-eq-add e0 (list 'ghost fp) "fp-save"))
+                   (e2 (if (null lr) e1 (xav-eq-add e1 (list 'ghost lr) "lr-save"))))
+              (cons t (vec e2 sl0 flag 0 cur-ex mv-cnt mv-mrk t hp-adv nhr-saved t seen)))))))
+      ((eq op 'epilogue)
+       (let* ((fp (get abi "fp")) (lr (get abi "lr"))
+              (ok-fp (xav-eq-has-p eqs (list 'ghost fp) "fp-save"))
+              (ok-lr (or (null lr) (xav-eq-has-p eqs (list 'ghost lr) "lr-save"))))
+         (cond
+           ((eq nhr-saved 'saved) (cons nil "AM19: epilogue forbidden before nhr-restore"))
+           ((and framed ok-fp ok-lr)
+            (let* ((e0 (xav-alloc-kill-frame-eqs eqs (map-keys (cdr eqs))))
+                   (sl0 (xav-alloc-set-range slots 0 max-gc 0))
+                   (e1 (xav-eq-add (xav-eq-kill-loc e0 (cat "reg:" (str fp))) (list 'ghost fp) (cat "reg:" (str fp))))
+                   (e2 (if (null lr) e1 (xav-eq-add (xav-eq-kill-loc e1 (cat "reg:" (str lr))) (list 'ghost lr) (cat "reg:" (str lr))))))
+              (cons t (vec e2 sl0 flag 0 cur-ex mv-cnt mv-mrk nil hp-adv nhr-saved was-fr seen))))
+           (t (cons nil "epilogue without balanced prologue / saved fp/lr")))))
+      ((eq op 'set-gc-hdr)
+       (let ((n (cadr pins)))
+         (cond
+           (nhr-p (cons nil "F3: set-gc-hdr forbidden in leaf-only nhrMode function"))
+           ((or (fx< n 0) (fx>= n 65536) (fx> n max-gc)) (cons nil "set-gc-hdr out of [0, maxGcSlots]"))
+           ((not framed) (cons nil "C4: set-gc-hdr requires live allocated frame (prologue)"))
+           (t (cons t (vec eqs slots flag n cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen))))))
+      ((eq op 'set-extra-argc)
+       (let ((k (cadr pins)))
+         (if (and (fx>= k 0) (fx<= k 1024) (fx<= k ex-max))
+           (cons t (vec eqs slots flag cur-gc k mv-cnt mv-mrk framed hp-adv nhr-saved was-fr seen))
+           (cons nil "set-extra-argc out of [0, 1024]"))))
+      ((eq op 'set-mv-count)
+       (if (not (eq variant 'normalTc))
+         (cons nil "H1: set-mv-count (TC+216) forbidden in rawMv variant")
+         (cons t (vec eqs slots flag cur-gc cur-ex (cadr pins) mv-mrk framed hp-adv nhr-saved was-fr seen))))
+      ((eq op 'set-mv-marker)
+       (if (not (eq variant 'normalTc))
+         (cons nil "H1: set-mv-marker (TC+224) forbidden in rawMv variant")
+         (cons t (vec eqs slots flag cur-gc cur-ex mv-cnt (cadr pins) framed hp-adv nhr-saved was-fr seen))))
+      ((eq op 'nhr-init)
+       (let ((hdr (cadr pins)) (qi12 (nth 2 pins)) (qi13 (nth 3 pins)))
+         (cond
+           ((not (eq (get abi "arch") 'x64)) (cons nil "F3: nhr-init is x64-only"))
+           ((not framed) (cons nil "C5: nhr-init requires live allocated frame (prologue)"))
+           ((and nhr-p (null nhr-saved) (fx= qi12 q12) (fx= qi13 q13) (xav-alloc-nhr-hdr-ok-p hdr qi12 qi13))
+            (let* ((e1 (if (fx> qi12 0) (xav-eq-kill-loc eqs (cat "raw:" (str qi12))) eqs))
+                   (e2 (if (fx> qi13 0) (xav-eq-kill-loc e1 (cat "raw:" (str qi13))) e1)))
+              (cons t (vec e2 slots flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv 'saved was-fr seen))))
+           (t (cons nil "AM19: invalid or mismatched nhr-init header/save-slots/state")))))
+      ((eq op 'nhr-restore)
+       (let* ((qr12 (cadr pins)) (qr13 (nth 2 pins)) (hp (get abi "heap")) (h0 (car hp)) (h1 (cadr hp)))
+         (cond
+           ((not (eq (get abi "arch") 'x64)) (cons nil "F3: nhr-restore is x64-only"))
+           ((not framed) (cons nil "C5: nhr-restore requires live allocated frame (before epilogue)"))
+           ((and nhr-p (eq nhr-saved 'saved) (fx= qr12 q12) (fx= qr13 q13) (xav-alloc-nhr-slots-ok-p qr12 qr13))
+            (let* ((e1 (if (fx> qr12 0) (xav-eq-kill-loc eqs (cat "reg:" (str h0))) eqs))
+                   (e2 (if (fx> qr13 0) (xav-eq-kill-loc e1 (cat "reg:" (str h1))) e1)))
+              (cons t (vec e2 slots flag cur-gc cur-ex mv-cnt mv-mrk framed hp-adv 'restored was-fr seen))))
+           (t (cons nil "AM19: nhr-restore without matching nhr-init or invalid save slots")))))
+      (t (cons nil (cat "unknown unpaired edit: " (str op)))))))
+
+(def- xav-alloc-add-vars-to-loc (eqs (vs list) (lk str))
+  (if (null vs) eqs (xav-alloc-add-vars-to-loc (xav-eq-add eqs (car vs) lk) (cdr vs) lk)))
+
+;; True when `pins` is an unpaired edit or dedicated transition (not a `p.*` paired instruction).
+(def- xav-alloc-unpaired-p (pins) -> bool
+  (and (pairp pins)
+       (xav-v-mem-p (car pins)
+         '(mov init-gc-imm remat partial-write clobber-flags
+           prologue epilogue set-gc-hdr set-extra-argc set-mv-count set-mv-marker
+           nhr-init nhr-restore))))
+
+;; Apply a sequence of unpaired edits (used on CFG edges and between paired instructions).
+(def- xav-alloc-step-edits ((ctx map) cur-vbid st (edits list)) -> (pair bool any)
+  (if (null edits) (cons t st)
+    (let ((r (xav-alloc-step-edit ctx cur-vbid st (car edits))))
+      (if (null (car r)) r (xav-alloc-step-edits ctx cur-vbid (cdr r) (cdr edits))))))
+
+;; Check pre-state operand equations (`v_i` in `loc_i`, not scratch AM21b, framed for frame slots Claude C3).
+(def- xav-alloc-check-operands ((abi map) (framed bool) eqs (vs list) (locs list)) -> (pair bool str)
+  (cond
+    ((and (null vs) (null locs)) (xav-v-ok "ok"))
+    ((or (null vs) (null locs)) (xav-v-fail "operand arity mismatch"))
+    ((and (xav-alloc-is-frame-slot-p (car locs)) (not framed))
+     (xav-v-fail "C3: frame slot read requires live allocated frame (prologue)"))
+    ((xav-alloc-is-scratch-p abi (car locs))
+     (xav-v-fail "AM21b: paired instruction operand cannot read scratch register"))
+    ((not (xav-eq-has-p eqs (car vs) (xav-alloc-loc-key (car locs))))
+     (xav-v-fail (cat "missing operand equation (" (str (car vs)) ", " (xav-alloc-loc-key (car locs)) ")")))
+    (t (xav-alloc-check-operands abi framed eqs (cdr vs) (cdr locs)))))
+
+;; Apply across-call TC clobbering, unscanned gcSlot `.unknown` invalidation (AM18), caller-saved & lr kills.
+(def- xav-alloc-call-post-state ((ctx map) st (may-coll bool) (rets list) (ret-locs list)) -> (pair bool any)
+  (let* ((abi (get ctx "abi"))
+         (max-gc (get ctx "max-gc"))
+         (ex-max (get ctx "ex-max"))
+         (rmap (get ctx "rmap"))
+         (roots (get abi "roots"))
+         (nr (xav-list-len roots))
+         (mv-base (fx+ max-gc nr))
+         (ex-base (fx+ mv-base 4))
+         (eqs (at st 0)) (slots (at st 1)) (cur-gc (at st 3))
+         (framed (at st 7)) (nhr-saved (at st 9)) (was-fr (at st 10)) (seen (at st 11))
+         ;; Kill ALL 4 TC MV-root slots `[232..256]` and ALL 1024 TC extra-arg slots `[512..]` (AM14, AM17a)
+         (e1 (xav-alloc-kill-tc-bank eqs 232 4))
+         (e2 (xav-alloc-kill-tc-bank e1 512 ex-max))
+         ;; Kill caller-saved registers + lrReg (`x30` on a64) + scratchRegs
+         (e3 (xav-alloc-kill-caller-saved abi e2))
+         ;; If collecting: kill `.val` in rawSlot / nonRootCalleeSaved / unscanned gcSlot >= cur-gc, and kill all `.derived`
+         (e4 (if may-coll (xav-alloc-kill-on-gc abi rmap cur-gc e3) e3))
+         ;; Reset extra-arg slots to `.unknown` (0); on collecting call also invalidate unscanned `gcSlot >= cur-gc` (AM18)
+         (sl1 (xav-alloc-set-range slots ex-base (fx+ ex-base ex-max) 0))
+         (sl2 (if may-coll (xav-alloc-set-range sl1 cur-gc max-gc 0) sl1))
+         ;; Bind return lanes strictly to `abi.rets[j]` for `j < |rets|` and `tc:(232 + 8*(j-|rets|))` for overflow
+         (r-bind (xav-alloc-bind-call-rets abi max-gc ex-max rmap e4 sl2 rets ret-locs 0)))
+    (if (null (car r-bind))
+      r-bind
+      (let ((e5 (car (cdr r-bind))) (sl3 (cdr (cdr r-bind)))
+            (seen2 (xav-alloc-mark-seen rets seen)))
+        (cons t (vec e5 sl3 nil cur-gc 0 nil nil framed t nhr-saved was-fr seen2))))))
+
+(def- xav-alloc-mark-seen ((vs list) (seen map)) -> map
+  (if (null vs) seen (xav-alloc-mark-seen (cdr vs) (put seen (car vs) t))))
+
+(def- xav-alloc-kill-tc-bank (eqs (base i64) (cnt i64))
+  (if (fx<= cnt 0)
+    eqs
+    (xav-alloc-kill-tc-bank (xav-eq-kill-loc eqs (cat "tc:" (str base))) (fx+ base 8) (fx- cnt 1))))
+
+(def- xav-alloc-kill-caller-saved ((abi map) eqs)
+  (let* ((keep (append (get abi "roots")
+                 (append (get abi "nonroot-cs")
+                   (append (get abi "heap") (list (get abi "sp") (get abi "fp"))))))
+         (lks (map-keys (cdr eqs))))
+    (xav-alloc-kill-cs-loop keep eqs lks)))
+
+(def- xav-alloc-kill-cs-loop ((keep list) eqs (lks list))
+  (if (null lks)
+    eqs
+    (let ((lk (car lks)))
+      (if (and (fx>= (len lk) 5) (equal (sub lk 0 4) "reg:")
+               (not (xav-v-int-mem-p (xav-parse-dec-nonneg (sub lk 4 (len lk)) 0 0) keep)))
+        (xav-alloc-kill-cs-loop keep (xav-eq-kill-loc eqs lk) (cdr lks))
+        (xav-alloc-kill-cs-loop keep eqs (cdr lks))))))
+
+(def- xav-alloc-kill-on-gc ((abi map) (rmap map) (cur-gc i64) eqs)
+  (xav-alloc-kill-gc-vars abi rmap cur-gc eqs (map-keys (car eqs))))
+
+(def- xav-alloc-kill-gc-vars ((abi map) (rmap map) (cur-gc i64) eqs (vs list))
+  (if (null vs)
+    eqs
+    (let* ((v (car vs))
+           (rk (xav-alloc-var-rep abi rmap v)))
+      (cond
+        ((eq rk 'derived) (xav-alloc-kill-gc-vars abi rmap cur-gc (xav-eq-kill-var eqs v) (cdr vs)))
+        ((eq rk 'val)
+         (xav-alloc-kill-gc-vars abi rmap cur-gc
+           (xav-alloc-kill-untraced-locs abi cur-gc eqs v (xav-eq-locs-of eqs v)) (cdr vs)))
+        (t (xav-alloc-kill-gc-vars abi rmap cur-gc eqs (cdr vs)))))))
+
+(def- xav-alloc-kill-untraced-locs ((abi map) (cur-gc i64) eqs v (lks list))
+  (if (null lks)
+    eqs
+    (let ((lk (car lks)))
+      (if (or (xav-alloc-lk-is-root-reg-p abi lk) (xav-alloc-lk-is-scanned-gc-p cur-gc lk))
+        (xav-alloc-kill-untraced-locs abi cur-gc eqs v (cdr lks))
+        (xav-alloc-kill-untraced-locs abi cur-gc (xav-eq-erase-pair eqs v lk) v (cdr lks))))))
+
+(def- xav-alloc-bind-call-rets ((abi map) (max-gc i64) (ex-max i64) (rmap map) eqs (slots map) (rets list) (rlocs list) (j i64)) -> (pair bool any)
+  (cond
+    ((and (null rets) (null rlocs)) (cons t (cons eqs slots)))
+    ((or (null rets) (null rlocs)) (cons nil "call return arity mismatch"))
+    (t
+     (let* ((v (car rets)) (loc (car rlocs))
+            (ret-regs (get abi "rets")) (nrr (xav-list-len ret-regs))
+            (exp-lk (if (fx< j nrr)
+                      (cat "reg:" (str (nth j ret-regs)))
+                      (cat "tc:" (str (fx+ 232 (fxshl (fx- j nrr) 3))))))
+            (got-lk (xav-alloc-loc-key loc))
+            (vr (xav-alloc-var-rep abi rmap v)))
+       (cond
+         ((not (equal got-lk exp-lk)) (cons nil (cat "call return lane " (str j) " expected " exp-lk " got " got-lk)))
+         ((and (fx>= j nrr) (not (eq vr 'val)))
+          (cons nil (cat "F4: overflow call return lane " (str j) " in TC MV-root requires val rep")))
+         (t
+          (let* ((e1 (xav-eq-add (xav-eq-kill-loc (xav-eq-kill-var eqs v) got-lk) v got-lk))
+                 (tidx (xav-alloc-traced-idx abi max-gc ex-max loc))
+                 (sl1 (if (fx>= tidx 0) (put slots tidx (if (eq vr 'val) 1 2)) slots)))
+            (xav-alloc-bind-call-rets abi max-gc ex-max rmap e1 sl1 (cdr rets) (cdr rlocs) (fx+ j 1)))))))))
+
+;; Step one paired `(vinst, pinst)` instruction (pre-state reads BEFORE post-state kills, AM1..AM21b, C3, F3).
+(def- xav-alloc-step-paired ((ctx map) st vins pins (live-after map)) -> (pair bool any)
+  (let* ((abi (get ctx "abi")) (max-gc (get ctx "max-gc")) (ex-max (get ctx "ex-max"))
+         (nhr-p (get ctx "nhr-p")) (q12 (get ctx "q12")) (q13 (get ctx "q13")) (rmap (get ctx "rmap"))
+         (eqs (at st 0)) (slots (at st 1)) (flag (at st 2))
+         (cur-gc (at st 3)) (cur-ex (at st 4)) (mv-cnt (at st 5)) (mv-mrk (at st 6))
+         (framed (at st 7)) (hp-adv (at st 8)) (nhr-saved (at st 9)) (was-fr (at st 10)) (seen (at st 11))
+         (vop (car vins)) (pop (car pins)))
+    (cond
+      ((and (eq vop 'const) (eq pop 'p.const))
+       (let* ((v (cadr vins)) (c (nth 2 vins)) (dst (cadr pins)) (pc (nth 2 pins)))
+         (cond
+           ((not (equal c pc)) (cons nil "const immediate mismatch"))
+           ((and (xav-alloc-is-frame-slot-p dst) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-paired-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil (cat "AM20b/AM21b: forbidden paired dest " (xav-alloc-loc-key dst))))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           (t
+            (let* ((dlk (xav-alloc-loc-key dst))
+                   (e1 (xav-eq-add (xav-eq-kill-scratch (xav-eq-kill-loc (xav-eq-kill-var eqs v) dlk) (get abi "scratch")) v dlk))
+                   (tidx (xav-alloc-traced-idx abi max-gc ex-max dst))
+                   (sl1 (if (fx>= tidx 0) (put slots tidx (if (xav-alloc-safe-imm-p c) 1 2)) slots)))
+              (cons t (vec e1 sl1 (xav-alloc-flag-after-def flag v) cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr (put seen v t))))))))
+      ((and (eq vop 'alloc-fast) (eq pop 'p.alloc-fast))
+       (let* ((v (cadr vins)) (sz (nth 2 vins)) (dst (cadr pins)) (psz (nth 2 pins)))
+         (cond
+           (nhr-p (cons nil "F3: alloc-fast forbidden in leaf-only nhrMode function"))
+           ((not (equal sz psz)) (cons nil "alloc-fast size mismatch"))
+           ((and (xav-alloc-is-frame-slot-p dst) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-paired-dest-ok-p abi max-gc nhr-p q12 q13 framed dst))
+            (cons nil "AM20b/AM21b: forbidden alloc-fast destination"))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dst))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           (t
+            (let* ((dlk (xav-alloc-loc-key dst))
+                   (e1 (xav-eq-add (xav-eq-kill-scratch (xav-eq-kill-loc (xav-eq-kill-var eqs v) dlk) (get abi "scratch")) v dlk))
+                   (tidx (xav-alloc-traced-idx abi max-gc ex-max dst))
+                   (sl1 (if (fx>= tidx 0) (put slots tidx 1) slots)))
+              (cons t (vec e1 sl1 nil cur-gc cur-ex mv-cnt mv-mrk framed t nhr-saved was-fr (put seen v t))))))))
+      ((and (eq vop 'op) (eq pop 'p.op))
+       (let* ((subv (cadr vins)) (dstv (nth 2 vins)) (argv (nth 3 vins))
+              (subp (cadr pins)) (dstp (nth 2 pins)) (argp (nth 3 pins))
+              (ea (xav-alloc-op-arity subv)))
+         (cond
+           ((not (eq subv subp)) (cons nil (cat "AM10: semantic opcode mismatch " (str subv) " vs " (str subp))))
+           ((fx< ea 0) (cons nil (cat "M2: unknown or forbidden alloc op: " (str subv))))
+           ((or (not (or (null argv) (pairp argv))) (not (fx= (xav-list-len argv) ea)))
+            (cons nil (cat "M2: bad arity on alloc op " (str subv) " (expected " (str ea) ")")))
+           ((and (xav-alloc-is-frame-slot-p dstp) (not framed))
+            (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+           ((not (xav-alloc-paired-dest-ok-p abi max-gc nhr-p q12 q13 framed dstp))
+            (cons nil (cat "AM20b/AM21b: forbidden paired op destination " (xav-alloc-loc-key dstp))))
+           ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dstp))
+            (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+           (t
+            (let ((op-ok (xav-alloc-check-operands abi framed eqs argv argp)))
+              (if (null (car op-ok)) op-ok
+                (let* ((dlk (xav-alloc-loc-key dstp))
+                       (e1 (xav-eq-add (xav-eq-kill-scratch (xav-eq-kill-loc (xav-eq-kill-var eqs dstv) dlk) (get abi "scratch")) dstv dlk))
+                       (tidx (xav-alloc-traced-idx abi max-gc ex-max dstp))
+                       (sl1 (if (fx>= tidx 0) (put slots tidx (if (eq (xav-alloc-var-rep abi rmap dstv) 'val) 1 2)) slots))
+                       (cpred (xav-alloc-cmp-pred subv))
+                       (fl1 (cond ((not (null cpred)) (vec dstv cpred (car argv) (cadr argv)))
+                                  ((eq subv 'copy) (xav-alloc-flag-after-def flag dstv))
+                                  (t nil))))
+                  (cons t (vec e1 sl1 fl1 cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr (put seen dstv t))))))))))
+      ((and (xav-v-mem-p vop '(l.addr l.alloc l.alloc.fill l.ptr.to.i64 l.val.bits))
+            (eq pop (sym (cat "p." (str vop)))))
+       (xav-alloc-step-paired-prim ctx st vins pins live-after))
+      ((and (eq vop 'call) (eq pop 'p.call))
+       (xav-alloc-step-paired-call ctx st vins pins live-after))
+      (t (cons nil (cat "paired instruction mismatch: " (str vop) " vs " (str pop)))))))
+
+;; Step paired low-level primitive (`l.addr`, `l.alloc`, `l.alloc.fill`, `l.ptr.to.i64`, `l.val.bits`).
+(def- xav-alloc-step-paired-prim ((ctx map) st vins pins (live-after map)) -> (pair bool any)
+  (let* ((abi (get ctx "abi"))
+         (max-gc (get ctx "max-gc"))
+         (ex-max (get ctx "ex-max"))
+         (nhr-p (get ctx "nhr-p"))
+         (q12 (get ctx "q12"))
+         (q13 (get ctx "q13"))
+         (rmap (get ctx "rmap"))
+         (eqs (at st 0))
+         (slots (at st 1))
+         (cur-gc (at st 3))
+         (cur-ex (at st 4))
+         (mv-cnt (at st 5))
+         (mv-mrk (at st 6))
+         (framed (at st 7))
+         (hp-adv (at st 8))
+         (nhr-saved (at st 9))
+         (was-fr (at st 10))
+         (seen (at st 11))
+         (vop (car vins))
+         (dstv (cadr vins))
+         (srcv (nth 2 vins))
+         (dstp (cadr pins))
+         (srcp (nth 2 pins))
+         (is-alloc (or (eq vop 'l.alloc) (eq vop 'l.alloc.fill))))
+    (cond
+      ((and is-alloc nhr-p) (cons nil "AM19: collecting l.alloc forbidden in leaf-only nhrMode function"))
+      ((and (xav-alloc-is-frame-slot-p dstp) (not framed))
+       (cons nil "C3: frame slot write requires live allocated frame (prologue)"))
+      ((not (xav-alloc-paired-dest-ok-p abi max-gc nhr-p q12 q13 framed dstp))
+       (cons nil "AM20b/AM21b: forbidden paired primitive destination"))
+      ((not (xav-alloc-nhr-dest-guard-p abi nhr-p q12 q13 nhr-saved dstp))
+       (cons nil "AM19: borrowed NHR register or save-slot write outside saved window"))
+      (t
+       (let ((op-ok (xav-alloc-check-operands abi framed eqs (list srcv) (list srcp))))
+         (cond
+           ((null (car op-ok)) op-ok)
+           ((not is-alloc)
+            (let* ((dlk (xav-alloc-loc-key dstp))
+                   (e1 (xav-eq-add (xav-eq-kill-scratch (xav-eq-kill-loc (xav-eq-kill-var eqs dstv) dlk) (get abi "scratch")) dstv dlk))
+                   (tidx (xav-alloc-traced-idx abi max-gc ex-max dstp))
+                   (sl1 (if (fx>= tidx 0) (put slots tidx (if (eq (xav-alloc-var-rep abi rmap dstv) 'val) 1 2)) slots)))
+              (cons t (vec e1 sl1 nil cur-gc cur-ex mv-cnt mv-mrk framed hp-adv nhr-saved was-fr (put seen dstv t)))))
+           (t
+            (let* ((sp-ok (xav-alloc-check-safepoint-roots abi max-gc ex-max slots cur-gc cur-ex framed))
+                   (r4-ok (xav-alloc-check-r4 abi cur-gc eqs (get abi "roots")))
+                   (live-thru (xav-alloc-del-vars (list dstv) live-after)))
+              (cond
+                ((null (car sp-ok)) sp-ok)
+                ((not r4-ok) (cons nil "R4: callee-saved rootReg ghost not in scanned GC location at l.alloc"))
+                ((fx> (len live-thru) 0)
+                 (cons nil (cat "AM15: AIR P1 derived variable live across l.alloc: " (str (car (map-keys live-thru))))))
+                (t
+                 (let* ((dlk (xav-alloc-loc-key dstp))
+                        (e0 (xav-alloc-kill-on-gc abi rmap cur-gc eqs))
+                        (e1 (xav-eq-add (xav-eq-kill-scratch (xav-eq-kill-loc (xav-eq-kill-var e0 dstv) dlk) (get abi "scratch")) dstv dlk))
+                        (sl0 (xav-alloc-set-range slots cur-gc max-gc 0))
+                        (tidx (xav-alloc-traced-idx abi max-gc ex-max dstp))
+                        (sl1 (if (fx>= tidx 0) (put sl0 tidx (if (eq (xav-alloc-var-rep abi rmap dstv) 'val) 1 2)) sl0)))
+                   (cons t (vec e1 sl1 nil cur-gc cur-ex mv-cnt mv-mrk framed t nhr-saved was-fr (put seen dstv t))))))))))))))
+
+;; Verify per-argument rep against required callee `paramReps` (Gemini F-R4-2 + Claude R5 MEDIUM-1).
+(def- xav-alloc-check-arg-reps ((abi map) (rmap map) (argsv list) preps (i i64)) -> (pair bool str)
+  (cond
+    ((eq preps 'none) (xav-v-fail "R5-M1: missing typed callee paramReps"))
+    ((and (null argsv) (null preps)) (xav-v-ok "ok"))
+    ((or (null argsv) (null preps)) (xav-v-fail "F-R4-2: argument count disagrees with callee paramReps"))
+    ((not (eq (xav-alloc-var-rep abi rmap (car argsv)) (car preps)))
+     (xav-v-fail (cat "F-R4-2: arg " (str i) " rep " (str (xav-alloc-var-rep abi rmap (car argsv)))
+                      " disagrees with callee paramRep " (str (car preps)))))
+    (t (xav-alloc-check-arg-reps abi rmap (cdr argsv) (cdr preps) (fx+ i 1)))))
+
+;; Verify every `.val` overflow arg slot `ex-base + i` is `.valSafe` (`1`) on tailcall/call (Gemini F-R4-2).
+(def- xav-alloc-check-ov-slots ((abi map) (rmap map) (slots map) (ex-base i64) (ov-args list) ov-preps (i i64)) -> (pair bool str)
+  (if (null ov-args) (xav-v-ok "ok")
+    (let* ((exp-r (if (and (pairp ov-preps) (not (eq ov-preps 'none))) (car ov-preps) (xav-alloc-var-rep abi rmap (car ov-args))))
+           (nxt-p (if (and (pairp ov-preps) (not (eq ov-preps 'none))) (cdr ov-preps) 'none)))
+      (if (and (eq exp-r 'val) (not (fx= (or (get slots (fx+ ex-base i)) 0) 1)))
+        (xav-v-fail (cat "F-R4-2: overflow .val arg slot " (str i) " is not .valSafe"))
+        (xav-alloc-check-ov-slots abi rmap slots ex-base (cdr ov-args) nxt-p (fx+ i 1))))))
+
+;; Step paired `call` / `p.call` with module-derived `mayCollect` (M1), callee admitted variant & ret cap (F4), paramReps (F-R4-2).
+(def- xav-alloc-step-paired-call ((ctx map) st vins pins (live-after map)) -> (pair bool any)
+  (let* ((abi (get ctx "abi"))
+         (max-gc (get ctx "max-gc"))
+         (ex-max (get ctx "ex-max"))
+         (nhr-p (get ctx "nhr-p"))
+         (sigs (get ctx "sigs"))
+         (rmap (get ctx "rmap"))
+         (eqs (at st 0))
+         (slots (at st 1))
+         (cur-gc (at st 3))
+         (cur-ex (at st 4))
+         (framed (at st 7))
+         (nr (xav-list-len (get abi "roots")))
+         (mv-base (fx+ max-gc nr))
+         (calleev (cadr vins))
+         (mcv (nth 2 vins))
+         (retsv (nth 3 vins))
+         (argsv (nth 4 vins))
+         (calleep (cadr pins))
+         (mcp (nth 2 pins))
+         (retsp (nth 3 pins))
+         (argsp (nth 4 pins))
+         (sig (get sigs calleev))
+         (cvar (if (null sig) nil (get sig "variant")))
+         (exp-mc (if (null sig) t (get sig "collect")))
+         (max-r (if (eq cvar 'normalTc) (get abi "max-ret-normal") (get abi "max-ret-raw")))
+         (nargs (xav-list-len (get abi "args")))
+         (need-ex (if (fx> (xav-list-len argsv) nargs) (fx- (xav-list-len argsv) nargs) 0)))
+    (cond
+      (nhr-p (cons nil "AM19: call forbidden in leaf-only nhrMode function"))
+      ((not (equal calleev calleep)) (cons nil "call callee mismatch"))
+      ((or (null sig) (not (or (eq cvar 'normalTc) (eq cvar 'rawMv))))
+       (cons nil (cat "F4: call requires known callee with admitted variant (normalTc or rawMv): " (str calleev))))
+      ((or (not (equal mcv mcp)) (not (equal mcv exp-mc)))
+       (cons nil "M1: call mayCollect must match trusted callee signature (unknown callees default collecting)"))
+      ((not (xav-v-distinct-p retsv (map))) (cons nil "call return variables must be distinct"))
+      ((fx> (xav-list-len retsv) max-r) (cons nil "F4: call return arity exceeds callee ABI cap"))
+      ((and (not (null (get sig "arity"))) (not (fx= (xav-list-len argsv) (get sig "arity"))))
+       (cons nil "call argument arity disagrees with callee signature"))
+      ((not (fx= cur-ex need-ex))
+       (cons nil (cat "call extra-argc mismatch: have " (str cur-ex) " need " (str need-ex))))
+      (t
+       (let ((ar-ok (xav-alloc-check-arg-reps abi rmap argsv (get sig "params") 0)))
+         (if (null (car ar-ok))
+           ar-ok
+           (let ((op-ok (xav-alloc-check-call-args abi eqs argsv argsp 0)))
+             (cond
+               ((null (car op-ok)) op-ok)
+               ((not exp-mc)
+                (if (not (xav-alloc-range-all-valsafe-p slots mv-base (fx+ mv-base 4)))
+                  (cons nil "non-collecting call requires all 4 TC MV-root slots [232..256] .valSafe")
+                  (xav-alloc-call-post-state ctx st nil retsv retsp)))
+               (t
+                (let* ((sp-ok (xav-alloc-check-safepoint-roots abi max-gc ex-max slots cur-gc cur-ex framed))
+                       (r4-ok (xav-alloc-check-r4 abi cur-gc eqs (get abi "roots")))
+                       (live-thru (xav-alloc-del-vars retsv live-after)))
+                  (cond
+                    ((null (car sp-ok)) sp-ok)
+                    ((not r4-ok) (cons nil "R4: callee-saved rootReg ghost not in scanned GC location"))
+                    ((fx> (len live-thru) 0)
+                     (cons nil (cat "AM15: AIR P1 derived variable live across collecting call: " (str (car (map-keys live-thru))))))
+                    (t (xav-alloc-call-post-state ctx st t retsv retsp)))))))))))))
+
+(def- xav-alloc-check-call-args ((abi map) eqs (argsv list) (argsp list) (i i64)) -> (pair bool str)
+  (cond
+    ((and (null argsv) (null argsp)) (xav-v-ok "ok"))
+    ((or (null argsv) (null argsp)) (xav-v-fail "call argument arity mismatch"))
+    (t
+     (let* ((arg-regs (get abi "args"))
+            (nargs (xav-list-len arg-regs))
+            (exp-lk (if (fx< i nargs)
+                      (cat "reg:" (str (nth i arg-regs)))
+                      (cat "tc:" (str (fx+ 512 (fxshl (fx- i nargs) 3))))))
+            (got-lk (xav-alloc-loc-key (car argsp))))
+       (cond
+         ((not (equal got-lk exp-lk))
+          (xav-v-fail (cat "call arg " (str i) " expected " exp-lk " got " got-lk)))
+         ((not (xav-eq-has-p eqs (car argsv) got-lk))
+          (xav-v-fail (cat "call arg " (str i) " missing equation for " (str (car argsv)))))
+         (t
+          (xav-alloc-check-call-args abi eqs (cdr argsv) (cdr argsp) (fx+ i 1))))))))
+
+(def- xav-alloc-has-safepoint-p ((vinsts list)) -> bool
+  (cond ((null vinsts) nil)
+        ((let ((op (car (car vinsts)))) (or (eq op 'call) (eq op 'l.alloc) (eq op 'l.alloc.fill))) t)
+        (t (xav-alloc-has-safepoint-p (cdr vinsts)))))
+
+;; Step lockstep alignment of one block's `vinsts` against `pinsts` with precomputed O(I_blk) suffix `.derived` liveness.
+(def- xav-alloc-step-block-body ((ctx map) cur-vbid st (vinsts list) (pinsts list) vterm) -> (pair bool any)
+  (let ((suf (if (and (fx> (len (get ctx "dset")) 0) (xav-alloc-has-safepoint-p vinsts))
+               (xav-alloc-suffix-derived-live vinsts vterm (get ctx "dset") (get ctx "dlive")) nil)))
+    (xav-alloc-step-body-loop ctx cur-vbid st vinsts suf pinsts (map))))
+
+(def- xav-alloc-step-body-loop ((ctx map) cur-vbid st (vinsts list) (suf list) (pinsts list) (empty map)) -> (pair bool any)
+  (cond
+    ((and (null vinsts) (null pinsts)) (cons t st))
+    ((and (pairp pinsts) (xav-alloc-unpaired-p (car pinsts)))
+     (let ((r (xav-alloc-step-edit ctx cur-vbid st (car pinsts))))
+       (if (null (car r)) r (xav-alloc-step-body-loop ctx cur-vbid (cdr r) vinsts suf (cdr pinsts) empty))))
+    ((and (pairp vinsts) (pairp pinsts))
+     (let ((r (xav-alloc-step-paired ctx st (car vinsts) (car pinsts) (if (pairp suf) (car suf) empty))))
+       (if (null (car r)) r (xav-alloc-step-body-loop ctx cur-vbid (cdr r) (cdr vinsts) (if (pairp suf) (cdr suf) nil) (cdr pinsts) empty))))
+    (t (cons nil "lockstep alignment mismatch between vreg and phys block bodies"))))
+
+;; Check direct in-place demanded-equation edge entailment (`AM13`), real physical target (`C2`),
+;; exact target `blkMap(tgt-pbid) == exp-vbid` (`C3/C4`), SlotKind entailment, and exact non-lattice agreement.
+(def- xav-alloc-check-edge ((ctx map) cur-vbid st exp-vbid (v-args list) (tgt-pbid any) (edge-edits list)) -> (pair bool str)
+  (if (not (has (get ctx "pblk-map") tgt-pbid))
+    (xav-v-fail (cat "C2: edge target pbid not in physical CFG: " (str tgt-pbid)))
+    (let* ((r1 (xav-alloc-step-edits ctx cur-vbid st edge-edits)))
+      (if (null (car r1))
+        (xav-v-fail (cdr r1))
+        (let* ((st1 (cdr r1))
+               (abi (get ctx "abi"))
+               (eqs (xav-eq-kill-scratch (at st1 0) (get abi "scratch")))
+               (slots (at st1 1)) (flag (at st1 2))
+               (cur-gc (at st1 3)) (cur-ex (at st1 4))
+               (framed (at st1 7)) (nhr-saved (at st1 9)) (was-fr (at st1 10))
+               (wit-blks (get ctx "wit-blks"))
+               (tgt-w (get wit-blks tgt-pbid))
+               (vmap (get ctx "vmap"))
+               (bmap-p (get ctx "bmap-p"))
+               (tgt-vbid (get bmap-p tgt-pbid))
+               (tgt-vblk (get vmap tgt-vbid)))
+          (if (or (null tgt-w) (null tgt-vblk))
+            (xav-v-fail (cat "missing witness or vreg block for edge target " (str tgt-pbid)))
+            (let* ((tgt-params (nth 2 tgt-vblk))
+                   (param-map (xav-alloc-param-arg-map tgt-params v-args (map)))
+                   (req-eqs (get tgt-w "eqs"))
+                   (req-slots (get tgt-w "slots"))
+                   (req-flag (get tgt-w "flag"))
+                   (req-gc (get tgt-w "gc"))
+                   (req-ex (get tgt-w "ex"))
+                   (req-fr (get tgt-w "framed"))
+                   (req-wfr (get tgt-w "was-framed"))
+                   (req-nhr (get tgt-w "nhr-saved"))
+                   (flag-post (xav-alloc-flag-after-phi flag param-map)))
+              (cond
+                ((not (equal tgt-vbid exp-vbid))
+                 (xav-v-fail (cat "C3/C4: edge target mismatch: phys " (str tgt-pbid) " maps to " (str tgt-vbid) " expected " (str exp-vbid))))
+                ((not (fx= (xav-list-len tgt-params) (xav-list-len v-args)))
+                 (xav-v-fail "edge phi arity mismatch"))
+                ((not (fx= cur-gc req-gc)) (xav-v-fail "edge curGcCount disagreement"))
+                ((not (fx= cur-ex req-ex)) (xav-v-fail "edge curExtraArgc disagreement"))
+                ((not (equal framed req-fr)) (xav-v-fail "edge framed state disagreement"))
+                ((not (equal was-fr req-wfr)) (xav-v-fail "edge was-framed state disagreement"))
+                ((not (equal nhr-saved req-nhr)) (xav-v-fail "edge nhr-saved state disagreement"))
+                ((and (not (null req-flag)) (not (equal flag-post req-flag)))
+                 (xav-v-fail "AM7b: edge flagEq mismatch or invalidated by phi rebinding"))
+                ((not (xav-alloc-demanded-eqs-ok-p eqs param-map req-eqs))
+                 (xav-v-fail "AM6c/AM13: edge failed direct demanded-equation entailment"))
+                ((not (xav-alloc-slots-le-p req-slots slots (map-keys req-slots)))
+                 (xav-v-fail "AM8a: edge failed SlotKind entailment"))
+                (t (xav-v-ok "ok"))))))))))
+
+(def- xav-alloc-param-arg-map ((params list) (args list) (acc map)) -> map
+  (if (or (null params) (null args)) acc (xav-alloc-param-arg-map (cdr params) (cdr args) (put acc (car params) (car args)))))
+
+(def- xav-alloc-demanded-eqs-ok-p (eqs (pmap map) (req list)) -> bool
+  (if (null req) t
+    (let* ((e (car req)) (vt (car e)) (vsrc (if (has pmap vt) (get pmap vt) vt)))
+      (if (xav-eq-has-p eqs vsrc (cdr e)) (xav-alloc-demanded-eqs-ok-p eqs pmap (cdr req)) nil))))
+
+(def- xav-alloc-slots-le-p ((req map) (have map) (ks list)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (rk (or (get req k) 0)) (hk (or (get have k) 0)))
+      (if (or (fx= rk 0) (fx= rk hk)) (xav-alloc-slots-le-p req have (cdr ks)) nil))))
+
+;; Check callee-saved ghost register restoration on `ret`/`tailcall` (AM3a/AM3b) & leaf `nhrMode`.
+(def- xav-alloc-check-ghost-restore ((abi map) (nhr-p bool) nhr-saved eqs) -> (pair bool str)
+  (let ((ghosts (append (get abi "roots")
+                  (append (get abi "nonroot-cs")
+                    (cons (get abi "fp") (if (null (get abi "lr")) nil (list (get abi "lr"))))))))
+    (cond
+      ((and nhr-p (not (eq nhr-saved 'restored)))
+       (xav-v-fail "AM19: leaf nhrMode function must restore borrowed r12/r13 before exit"))
+      ((not (xav-alloc-ghosts-in-place-p eqs ghosts))
+       (xav-v-fail "AM3a/AM3b: callee-saved / fp / lr register not restored before exit"))
+      (t (xav-v-ok "ok")))))
+
+(def- xav-alloc-ghosts-in-place-p (eqs (regs list)) -> bool
+  (if (null regs) t
+    (let ((r (car regs)))
+      (if (xav-eq-has-p eqs (list 'ghost r) (cat "reg:" (str r))) (xav-alloc-ghosts-in-place-p eqs (cdr regs)) nil))))
+
+;; Check per-lane `ret` variable representations strictly match declared `(rets ...)` (Gemini F2).
+(def- xav-alloc-check-ret-reps ((abi map) (rmap map) (vals list) (exp list)) -> bool
+  (cond
+    ((and (null vals) (null exp)) t)
+    ((or (null vals) (null exp)) nil)
+    ((eq (xav-alloc-var-rep abi rmap (car vals)) (car exp))
+     (xav-alloc-check-ret-reps abi rmap (cdr vals) (cdr exp)))
+    (t nil)))
+
+;; Check terminator (`jmp`, `br`, `ret`, `tailcall`, `trap`) and physical stuttering rank (AM12, F2, F4, C3).
+(def- xav-alloc-check-term ((ctx map) pbid cur-vbid st vterm pterm) -> (pair bool str)
+  (let* ((abi (get ctx "abi")) (variant (get ctx "variant")) (max-gc (get ctx "max-gc"))
+         (nhr-p (get ctx "nhr-p")) (sigs (get ctx "sigs"))
+         (rmap (get ctx "rmap")) (exp-rets (get ctx "exp-rets"))
+         (nr (xav-list-len (get abi "roots"))) (mv-base (fx+ max-gc nr))
+         (eqs (xav-eq-kill-scratch (at st 0) (get abi "scratch")))
+         (slots (at st 1)) (flag (at st 2)) (cur-ex (at st 4))
+         (mv-cnt (at st 5)) (mv-mrk (at st 6)) (framed (at st 7))
+         (nhr-saved (at st 9)) (was-fr (at st 10))
+         (vop (car vterm)) (pop (car pterm)))
+    (cond
+      ((and (eq pop 'p.stutter) (eq (get (get ctx "bmap-p") (cadr pterm)) cur-vbid))
+       (let* ((ranks (get ctx "ranks"))
+              (r-cur (or (get ranks pbid) 0)) (r-nxt (or (get ranks (cadr pterm)) 0)))
+         (if (fx< r-nxt r-cur)
+           (xav-alloc-check-edge ctx cur-vbid st cur-vbid (nth 2 (get (get ctx "vmap") cur-vbid)) (cadr pterm) (nth 2 pterm))
+           (xav-v-fail "AM12: physical stuttering cycle with non-decreasing physRank"))))
+      ((and (eq vop 'jmp) (eq pop 'p.jmp))
+       (xav-alloc-check-edge ctx cur-vbid st (cadr vterm) (cddr vterm) (cadr pterm) (nth 2 pterm)))
+      ((and (eq vop 'br) (eq pop 'p.br))
+       (let ((vcond (cadr vterm)) (pcond (cadr pterm)))
+         (cond
+           ((null flag) (xav-v-fail "AM7a: p.br requires intact flagEq (clobbered between cmp and jcc)"))
+           ((or (not (vecp flag)) (not (equal (at flag 0) vcond)) (not (eq pcond (at flag 1))))
+            (xav-v-fail "C3/C4: p.br condition code or operand disagrees with intact vreg cmp"))
+           (t
+            (let ((rt (xav-alloc-check-edge ctx cur-vbid st (nth 2 vterm) (nth 3 vterm) (nth 2 pterm) (nth 3 pterm))))
+              (if (or (null (car rt))
+                      (and (equal (nth 2 vterm) (nth 4 vterm)) (equal (nth 3 vterm) (nth 5 vterm))
+                           (equal (nth 2 pterm) (nth 4 pterm)) (equal (nth 3 pterm) (nth 5 pterm))))
+                rt
+                (xav-alloc-check-edge ctx cur-vbid st (nth 4 vterm) (nth 5 vterm) (nth 4 pterm) (nth 5 pterm))))))))
+      ((and (eq vop 'ret) (eq pop 'p.ret))
+       (let* ((vals (cdr vterm)) (vlocs (cdr pterm)) (nvals (xav-list-len vals))
+              (max-r (if (eq variant 'normalTc) (get abi "max-ret-normal") (get abi "max-ret-raw")))
+              (gr (xav-alloc-check-ghost-restore abi nhr-p nhr-saved eqs))
+              (mv-safe (xav-alloc-range-all-valsafe-p slots mv-base (fx+ mv-base 4))))
+         (cond
+           (framed (xav-v-fail "H3/H7: p.ret forbidden while function frame is still open (missing epilogue)"))
+           ((null (car gr)) gr)
+           ((not (fx= cur-ex 0)) (xav-v-fail "AM17b: ret requires curExtraArgc == 0"))
+           ((not mv-safe) (xav-v-fail "AM17c: ret requires all 4 TC MV-root slots [232..256] .valSafe"))
+           ((fx> nvals max-r) (xav-v-fail "ret arity exceeds static ABI return cap"))
+           ((not (fx= nvals (xav-list-len exp-rets)))
+            (xav-v-fail "F2: ret arity disagrees with declared (rets ...)"))
+           ((not (xav-alloc-check-ret-reps abi rmap vals exp-rets))
+            (xav-v-fail "F2: ret variable representation disagrees with declared (rets ...)"))
+           ((and (eq variant 'normalTc) (fx<= nvals 1) (not (equal mv-mrk 0)))
+            (xav-v-fail "AM16a: normalTc single-value return must clear [tc + 224] := 0"))
+           ((and (eq variant 'normalTc) (fx>= nvals 2)
+                 (or (not (equal mv-cnt nvals)) (not (equal mv-mrk (if was-fr 'caller-fp 'live-fp)))))
+            (xav-v-fail "AM16b: normalTc multi-value return missing/wrong [tc + 216] count or [tc + 224] frame marker"))
+           (t (xav-alloc-check-ret-vals abi rmap eqs vals vlocs 0)))))
+      ((and (eq vop 'tailcall) (eq pop 'p.tailcall))
+       (let* ((gr (xav-alloc-check-ghost-restore abi nhr-p nhr-saved eqs))
+              (mv-safe (xav-alloc-range-all-valsafe-p slots mv-base (fx+ mv-base 4)))
+              (sig (get sigs (cadr vterm))) (nargs (xav-list-len (get abi "args")))
+              (targs (nth 2 vterm)) (tc-argc (xav-list-len targs))
+              (need-ex (if (fx> tc-argc nargs) (fx- tc-argc nargs) 0))
+              (preps (if (null sig) 'none (get sig "params"))))
+         (cond
+           (nhr-p (xav-v-fail "AM19: tailcall forbidden in leaf-only nhrMode function"))
+           (framed (xav-v-fail "H3/H7: p.tailcall forbidden while function frame is still open (missing epilogue)"))
+           ((null (car gr)) gr)
+           ((not (equal (cadr vterm) (cadr pterm))) (xav-v-fail "tailcall callee mismatch"))
+           ((or (null sig) (null (get sig "variant")))
+            (xav-v-fail "H1: tailcall requires known callee signature with explicit abiVariant"))
+           ((not (eq (get sig "variant") variant))
+            (xav-v-fail "H2: tailcall callee abiVariant disagrees with caller abiVariant"))
+           ((not (equal (get sig "rets") exp-rets))
+            (xav-v-fail "F2: tailcall callee (rets ...) disagrees with caller (rets ...)"))
+           ((or (null (get sig "arity")) (not (fx= tc-argc (get sig "arity"))))
+            (xav-v-fail "H1: tailcall argument arity disagrees with callee signature"))
+           ((not mv-safe) (xav-v-fail "tailcall requires all 4 TC MV-root slots .valSafe"))
+           ((not (fx= cur-ex need-ex)) (xav-v-fail "tailcall extra-argc mismatch"))
+           (t
+            (let ((ar-ok (xav-alloc-check-arg-reps abi rmap targs preps 0)))
+              (if (null (car ar-ok)) ar-ok
+                (let ((ov-ok (xav-alloc-check-ov-slots abi rmap slots (fx+ mv-base 4)
+                               (xav-alloc-drop targs nargs) (if (eq preps 'none) 'none (xav-alloc-drop preps nargs)) 0)))
+                  (if (null (car ov-ok)) ov-ok
+                    (xav-alloc-check-call-args abi eqs targs (nth 2 pterm) 0)))))))))
+      ((and (eq vop 'trap) (eq pop 'p.trap))
+       (cond
+         (nhr-p (xav-v-fail "AM19: trap forbidden in leaf-only nhrMode function"))
+         ((not (equal (cadr vterm) (cadr pterm))) (xav-v-fail "trap kind mismatch"))
+         ((and (pairp (cddr vterm)) (pairp (cddr pterm)))
+          (xav-alloc-check-operands abi framed eqs (list (nth 2 vterm)) (list (nth 2 pterm))))
+         ((and (null (cddr vterm)) (null (cddr pterm))) (xav-v-ok "ok"))
+         (t (xav-v-fail "trap payload presence mismatch"))))
+      (t (xav-v-fail (cat "terminator mismatch: " (str vop) " vs " (str pop)))))))
+
+(def- xav-alloc-check-ret-vals ((abi map) (rmap map) eqs (vals list) (locs list) (j i64)) -> (pair bool str)
+  (cond
+    ((and (null vals) (null locs)) (xav-v-ok "ok"))
+    ((or (null vals) (null locs)) (xav-v-fail "ret arity mismatch"))
+    (t
+     (let* ((ret-regs (get abi "rets")) (nrr (xav-list-len ret-regs))
+            (exp-lk (if (fx< j nrr)
+                      (cat "reg:" (str (nth j ret-regs)))
+                      (cat "tc:" (str (fx+ 232 (fxshl (fx- j nrr) 3))))))
+            (got-lk (xav-alloc-loc-key (car locs))))
+       (cond
+         ((not (equal got-lk exp-lk)) (xav-v-fail (cat "ret lane " (str j) " expected " exp-lk " got " got-lk)))
+         ((and (fx>= j nrr) (not (eq (xav-alloc-var-rep abi rmap (car vals)) 'val)))
+          (xav-v-fail (cat "F4: overflow ret lane " (str j) " in TC MV-root requires val rep")))
+         ((not (xav-eq-has-p eqs (car vals) got-lk))
+          (xav-v-fail (cat "ret lane " (str j) " missing equation for " (str (car vals)))))
+         (t (xav-alloc-check-ret-vals abi rmap eqs (cdr vals) (cdr locs) (fx+ j 1))))))))
+
+(def- xav-alloc-wit-slots-in-bounds-p ((sls list) (m-slots i64)) -> bool
+  (if (null sls) t
+    (let ((k (car (car sls))) (v (cadr (car sls))))
+      (if (and (fx>= k 0) (fx< k m-slots) (fx>= v 0) (fx<= v 2))
+        (xav-alloc-wit-slots-in-bounds-p (cdr sls) m-slots) nil))))
+
+;; Parse witness entry for one physical block with upfront bounds & scratch checks (AM21b, M2/M4).
+(def- xav-alloc-parse-wit-blk ((abi map) (max-gc i64) (ex-max i64) wb) -> (pair bool any)
+  (let* ((pbid (car wb))
+         (vbid (cadr (xav-v-find-tag (cdr wb) 'vbid)))
+         (rank (let ((r (xav-v-find-tag (cdr wb) 'rank))) (if (null r) 0 (cadr r))))
+         (gc   (let ((g (xav-v-find-tag (cdr wb) 'gc))) (if (null g) 0 (cadr g))))
+         (ex   (let ((e (xav-v-find-tag (cdr wb) 'ex))) (if (null e) 0 (cadr e))))
+         (fr   (let ((f (xav-v-find-tag (cdr wb) 'framed))) (if (null f) nil (cadr f))))
+         (wfr  (let ((w (xav-v-find-tag (cdr wb) 'was-framed))) (if (null w) fr (cadr w))))
+         (nhrs (let ((n (xav-v-find-tag (cdr wb) 'nhr-saved))) (if (null n) nil (cadr n))))
+         (flg  (let ((f (xav-v-find-tag (cdr wb) 'flag))) (if (null f) nil (cadr f))))
+         (eqs-raw (let ((q (xav-v-find-tag (cdr wb) 'eqs))) (if (null q) nil (cdr q))))
+         (sls-raw (let ((s (xav-v-find-tag (cdr wb) 'slots))) (if (null s) nil (cdr s))))
+         (m-slots (fx+ (fx+ (fx+ max-gc (xav-list-len (get abi "roots"))) 4) ex-max)))
+    (cond
+      ((xav-alloc-eqs-mention-scratch-p abi eqs-raw) (cons nil (cat "AM21b: witness entryEqs[" (str pbid) "] mentions scratch register")))
+      ((and (not fr) (or (fx> gc 0) (xav-alloc-eqs-mention-frame-p eqs-raw)))
+       (cons nil (cat "C3: unframed witness block cannot hold gc/raw eqs or gc > 0 in " (str pbid))))
+      ((or (fx< gc 0) (fx>= gc 65536) (fx> gc max-gc)) (cons nil (cat "witness curGcCount out of bounds in " (str pbid))))
+      ((or (fx< ex 0) (fx> ex 1024) (fx> ex ex-max)) (cons nil (cat "witness curExtraArgc out of bounds in " (str pbid))))
+      ((not (xav-alloc-wit-slots-in-bounds-p sls-raw m-slots)) (cons nil (cat "witness slot index/kind out of domain in " (str pbid))))
+      (t
+       (let ((wm (put (put (put (put (put (put (put (put (put (put (map)
+                   "vbid" vbid) "rank" rank) "gc" gc) "ex" ex) "flag" flg)
+                   "eqs" (xav-alloc-convert-eq-list eqs-raw)) "slots" (xav-v-pairs-to-map sls-raw (map)))
+                   "framed" fr) "was-framed" wfr) "nhr-saved" nhrs)))
+         (cons t (cons pbid wm)))))))
+
+(def- xav-alloc-eqs-mention-scratch-p ((abi map) (eqs-raw list)) -> bool
+  (cond ((null eqs-raw) nil) ((xav-alloc-is-scratch-p abi (cadr (car eqs-raw))) t) (t (xav-alloc-eqs-mention-scratch-p abi (cdr eqs-raw)))))
+
+(def- xav-alloc-eqs-mention-frame-p ((eqs-raw list)) -> bool
+  (cond ((null eqs-raw) nil) ((xav-alloc-is-frame-slot-p (cadr (car eqs-raw))) t) (t (xav-alloc-eqs-mention-frame-p (cdr eqs-raw)))))
+
+(def- xav-alloc-convert-eq-list ((eqs-raw list)) -> list
+  (if (null eqs-raw) nil (cons (cons (car (car eqs-raw)) (xav-alloc-loc-key (cadr (car eqs-raw)))) (xav-alloc-convert-eq-list (cdr eqs-raw)))))
+
+;; Check entry witness `b0` against mandatory ABI base case (`E0`, entry vbid `v0`, derived complete `slotState` killing AM22).
+(def- xav-alloc-check-entry-wit ((abi map) (max-gc i64) (ex-max i64) (params list) v0 entry-w) -> (pair bool str)
+  (let* ((e0 (xav-alloc-entry-eqs abi params))
+         (exp-slots (xav-alloc-derive-entry-slots abi max-gc ex-max params))
+         (nargs (xav-list-len (get abi "args")))
+         (exp-ex (if (fx> (xav-list-len params) nargs) (fx- (xav-list-len params) nargs) 0))
+         (m-slots (fx+ (fx+ (fx+ max-gc (xav-list-len (get abi "roots"))) 4) ex-max)))
+    (cond
+      ((not (equal (get entry-w "vbid") v0)) (xav-v-fail (cat "C1: physical entry witness vbid " (str (get entry-w "vbid")) " must equal declared source entry " (str v0))))
+      ((not (fx= (get entry-w "gc") 0)) (xav-v-fail "entry curGcCount must be 0"))
+      ((not (fx= (get entry-w "ex") exp-ex)) (xav-v-fail "entry curExtraArgc mismatch"))
+      ((not (null (get entry-w "flag"))) (xav-v-fail "entry flagEq must be nil"))
+      ((or (get entry-w "framed") (get entry-w "was-framed")) (xav-v-fail "entry framed must be nil"))
+      ((not (null (get entry-w "nhr-saved"))) (xav-v-fail "entry nhr-saved must be nil"))
+      ((not (xav-alloc-eqs-subset-p (get entry-w "eqs") e0)) (xav-v-fail "AM11: forged entryEqs not subset of ABI E0"))
+      ((not (xav-alloc-slots-exact-p (get entry-w "slots") exp-slots 0 m-slots)) (xav-v-fail "AM22: forged entry SlotTree disagrees with ABI-derived entry state"))
+      (t (xav-v-ok "ok")))))
+
+(def- xav-alloc-eqs-subset-p ((eq-pairs list) e0) -> bool
+  (cond
+    ((null eq-pairs) t)
+    ((xav-eq-has-p e0 (car (car eq-pairs)) (cdr (car eq-pairs)))
+     (xav-alloc-eqs-subset-p (cdr eq-pairs) e0))
+    (t nil)))
+
+(def- xav-alloc-slots-exact-p ((got map) (exp map) (i i64) (hi i64)) -> bool
+  (cond
+    ((fx>= i hi) t)
+    ((fx= (or (get got i) 0) (or (get exp i) 0))
+     (xav-alloc-slots-exact-p got exp (fx+ i 1) hi))
+    (t nil)))
+
+(def- xav-alloc-meet-slots ((s1 map) (s2 map) (m-slots i64)) -> (pair map bool)
+  (xav-alloc-meet-slots-loop s1 s2 0 m-slots (map) nil))
+
+(def- xav-alloc-meet-slots-loop ((s1 map) (s2 map) (i i64) (hi i64) (acc map) (chg bool)) -> (pair map bool)
+  (if (fx>= i hi) (cons acc chg)
+    (let* ((k1 (or (get s1 i) 0)) (k2 (or (get s2 i) 0)) (mk (if (fx= k1 k2) k1 0)))
+      (xav-alloc-meet-slots-loop s1 s2 (fx+ i 1) hi (put acc i mk) (or chg (not (fx= mk k1)))))))
+
+(def- xav-alloc-eq-pairs-inter ((ps list) e2 (acc list)) -> list
+  (if (null ps) acc
+    (let ((p (car ps)))
+      (xav-alloc-eq-pairs-inter (cdr ps) e2 (if (xav-eq-has-p e2 (car p) (cdr p)) (cons p acc) acc)))))
+
+(def- xav-alloc-synth-edge-eqs (eqs (tgt-params list) (v-args list))
+  (xav-alloc-synth-bind-phi (xav-alloc-kill-vars-list eqs tgt-params) eqs tgt-params v-args))
+
+(def- xav-alloc-kill-vars-list (eqs (vs list))
+  (if (null vs) eqs (xav-alloc-kill-vars-list (xav-eq-kill-var eqs (car vs)) (cdr vs))))
+
+(def- xav-alloc-synth-bind-phi (e-dst e-src (params list) (args list))
+  (if (or (null params) (null args))
+    e-dst
+    (let* ((p (car params)) (a (car args))
+           (lks (xav-eq-locs-of e-src a)))
+      (xav-alloc-synth-bind-phi (xav-alloc-add-var-to-locs e-dst p lks) e-src (cdr params) (cdr args)))))
+
+(def- xav-alloc-add-var-to-locs (eqs v (lks list))
+  (if (null lks) eqs (xav-alloc-add-var-to-locs (xav-eq-add eqs v (car lks)) v (cdr lks))))
+
+;; Enqueue `pbid` into bounded deduplicated `!vec` ring buffer `ks` (`cap = N + 8`).
+;; Layout: `ks[0]=wits, ks[1]=hd, ks[2]=tl, ks[3]=cnt, ks[4]=in-q, ks[5]=err, ks[6..6+cap-1]=ring`.
+(def- xav-alloc-kildall-enq ((ks (!vec any)) pbid (cap i64)) -> (!vec any)
+  (let ((in-q (at ks 4)) (cnt (at ks 3)) (tl (at ks 2)))
+    (cond
+      ((has in-q pbid) ks)
+      ((fx>= cnt cap) (put ks 5 "Kildall ring buffer overflow"))
+      (t
+       (let* (((ks1 (!vec any)) (put ks (fx+ 6 tl) pbid))
+              ((ks2 (!vec any)) (put ks1 2 (fxmod (fx+ tl 1) cap)))
+              ((ks3 (!vec any)) (put ks2 3 (fx+ cnt 1))))
+         (put ks3 4 (put in-q pbid t)))))))
+
+;; Multi-block forward Kildall fixed-point witness synthesizer using bounded O(N) deduplicated ring buffer (`cap = N + 8`).
+(def- xav-alloc-synth-fn-wit ((ctx map) (params list) v0 (pblks list)) -> (pair bool any)
+  (let* ((abi (get ctx "abi")) (max-gc (get ctx "max-gc")) (ex-max (get ctx "ex-max"))
+         (e0 (xav-alloc-entry-eqs abi params))
+         (exp-slots (xav-alloc-derive-entry-slots abi max-gc ex-max params))
+         (nargs (xav-list-len (get abi "args")))
+         (exp-ex (if (fx> (xav-list-len params) nargs) (fx- (xav-list-len params) nargs) 0))
+         (p0 (cadr (car pblks)))
+         (w0 (put (put (put (put (put (put (put (put (put (put (map)
+               "vbid" v0) "rank" 0) "gc" 0) "ex" exp-ex) "flag" nil)
+               "eqs" (xav-alloc-eqset-to-pairs e0)) "slots" exp-slots)
+               "framed" nil) "was-framed" nil) "nhr-saved" nil))
+         (pmap (get ctx "pblk-map"))
+         (nb (xav-list-len pblks))
+         (cap (fx+ nb 8))
+         (max-steps (fx+ (fx* 64 nb) 128))
+         ((ks0 (!vec any)) (vec-make (fx+ cap 6) nil))
+         ((ks1 (!vec any)) (put ks0 0 (put (map) p0 w0)))
+         ((ks2 (!vec any)) (put ks1 1 0))
+         ((ks3 (!vec any)) (put ks2 2 1))
+         ((ks4 (!vec any)) (put ks3 3 1))
+         ((ks5 (!vec any)) (put ks4 4 (put (map) p0 t)))
+         ((ks6 (!vec any)) (put ks5 6 p0))
+         ((ksf (!vec any)) (xav-alloc-kildall-loop ctx pmap ks6 cap max-steps))
+         (err (at ksf 5))
+         (wits (at ksf 0)))
+    (if (null err) (cons t wits) (cons nil err))))
+
+(def- xav-alloc-kildall-loop ((ctx map) (pmap map) (ks (!vec any)) (cap i64) (fuel i64)) -> (!vec any)
+  (let ((cnt (at ks 3)) (err (at ks 5)))
+    (cond
+      ((not (null err)) ks)
+      ((fx<= cnt 0) ks)
+      ((fx<= fuel 0) (put ks 5 "Kildall witness synthesis failed to converge"))
+      (t
+       (let* ((hd (at ks 1))
+              (in-q (at ks 4))
+              (wits (at ks 0))
+              (pbid (at ks (fx+ 6 hd)))
+              ((ks1 (!vec any)) (put ks 1 (fxmod (fx+ hd 1) cap)))
+              ((ks2 (!vec any)) (put ks1 3 (fx- cnt 1)))
+              ((ks3 (!vec any)) (put ks2 4 (del in-q pbid)))
+              (pblk (get pmap pbid))
+              (w (get wits pbid))
+              (vbid (if (null w) nil (get w "vbid")))
+              (vblk (if (null vbid) nil (get (get ctx "vmap") vbid))))
+         (if (or (null pblk) (null w) (null vblk))
+           (put ks3 5 (cat "Kildall synthesis missing block " (str pbid)))
+           (let* ((pinsts (nth 2 pblk)) (pterm (nth 3 pblk))
+                  (vinsts (if (eq (car pterm) 'p.stutter) nil (nth 3 vblk)))
+                  (vterm (nth 4 vblk))
+                  (st0 (vec (xav-alloc-pairs-to-eqset (get w "eqs") (xav-eq-empty))
+                            (get w "slots") (get w "flag") (get w "gc") (get w "ex")
+                            nil nil (get w "framed") nil (get w "nhr-saved") (get w "was-framed") (map)))
+                  (rb (xav-alloc-step-block-body ctx vbid st0 vinsts pinsts vterm)))
+             (if (null (car rb))
+               (xav-alloc-kildall-loop ctx pmap ks3 cap (fx- fuel 1))
+               (let (((ks4 (!vec any)) (xav-alloc-kildall-term ctx vbid (cdr rb) vterm pterm ks3 cap)))
+                 (xav-alloc-kildall-loop ctx pmap ks4 cap (fx- fuel 1)))))))))))
+
+(def- xav-alloc-kildall-term ((ctx map) cur-vbid st vterm pterm (ks (!vec any)) (cap i64)) -> (!vec any)
+  (let ((vop (car vterm)) (pop (car pterm)))
+    (cond
+      ((and (eq vop 'jmp) (eq pop 'p.jmp))
+       (xav-alloc-kildall-prop ctx cur-vbid st (cadr vterm) (cddr vterm) (cadr pterm) (nth 2 pterm) ks cap))
+      ((and (eq vop 'br) (eq pop 'p.br))
+       (let (((ks1 (!vec any))
+              (xav-alloc-kildall-prop ctx cur-vbid st (nth 2 vterm) (nth 3 vterm) (nth 2 pterm) (nth 3 pterm) ks cap)))
+         (if (or (not (null (at ks1 5)))
+                 (and (equal (nth 2 vterm) (nth 4 vterm)) (equal (nth 3 vterm) (nth 5 vterm))
+                      (equal (nth 2 pterm) (nth 4 pterm)) (equal (nth 3 pterm) (nth 5 pterm))))
+           ks1
+           (xav-alloc-kildall-prop ctx cur-vbid st (nth 4 vterm) (nth 5 vterm) (nth 4 pterm) (nth 5 pterm) ks1 cap))))
+      (t ks))))
+
+(def- xav-alloc-kildall-prop ((ctx map) cur-vbid st tgt-vbid (v-args list) tgt-pbid (edits list) (ks (!vec any)) (cap i64)) -> (!vec any)
+  (let ((r1 (xav-alloc-step-edits ctx cur-vbid st edits)))
+    (if (null (car r1))
+      ks
+      (let* ((st1 (cdr r1))
+             (wits (at ks 0))
+             (abi (get ctx "abi"))
+             (max-gc (get ctx "max-gc"))
+             (ex-max (get ctx "ex-max"))
+             (m-slots (fx+ (fx+ (fx+ max-gc (xav-list-len (get abi "roots"))) 4) ex-max))
+             (tgt-vblk (get (get ctx "vmap") tgt-vbid))
+             (tgt-params (if (null tgt-vblk) nil (nth 2 tgt-vblk)))
+             (pmap (xav-alloc-param-arg-map tgt-params v-args (map)))
+             (eq1 (xav-alloc-synth-edge-eqs (xav-eq-kill-scratch (at st1 0) (get abi "scratch")) tgt-params v-args))
+             (sl1 (at st1 1))
+             (fl1 (xav-alloc-flag-after-phi (at st1 2) pmap))
+             (gc1 (at st1 3))
+             (ex1 (at st1 4))
+             (fr1 (at st1 7))
+             (nhr1 (at st1 9))
+             (wfr1 (at st1 10))
+             (old-w (get wits tgt-pbid)))
+        (cond
+          ((null old-w)
+           (let* ((nw (put (put (put (put (put (put (put (put (put (put (map)
+                        "vbid" tgt-vbid) "rank" 0) "gc" gc1) "ex" ex1) "flag" fl1)
+                        "eqs" (xav-alloc-eqset-to-pairs eq1)) "slots" sl1)
+                        "framed" fr1) "was-framed" wfr1) "nhr-saved" nhr1))
+                  ((ks1 (!vec any)) (put ks 0 (put wits tgt-pbid nw))))
+             (xav-alloc-kildall-enq ks1 tgt-pbid cap)))
+          ((or (not (equal (get old-w "vbid") tgt-vbid))
+               (not (fx= (get old-w "gc") gc1)) (not (fx= (get old-w "ex") ex1))
+               (not (equal (get old-w "framed") fr1)) (not (equal (get old-w "was-framed") wfr1))
+               (not (equal (get old-w "nhr-saved") nhr1)))
+           (put ks 5 (cat "Kildall join non-lattice disagreement at " (str tgt-pbid))))
+          (t
+           (let* ((old-eqs (get old-w "eqs"))
+                  (new-eqs (xav-alloc-eq-pairs-inter old-eqs eq1 nil))
+                  (eq-chg (not (fx= (xav-list-len new-eqs) (xav-list-len old-eqs))))
+                  (ms (xav-alloc-meet-slots (get old-w "slots") sl1 m-slots))
+                  (old-fl (get old-w "flag"))
+                  (new-fl (if (equal old-fl fl1) old-fl nil))
+                  (fl-chg (not (equal old-fl new-fl))))
+             (if (or eq-chg (cdr ms) fl-chg)
+               (let* ((nw (put (put (put old-w "eqs" new-eqs) "slots" (car ms)) "flag" new-fl))
+                      ((ks1 (!vec any)) (put ks 0 (put wits tgt-pbid nw))))
+                 (xav-alloc-kildall-enq ks1 tgt-pbid cap))
+               ks))))))))
+
+(def- xav-alloc-eqset-to-pairs (eqs) -> list
+  (xav-alloc-eqset-vloop (car eqs) (map-keys (car eqs)) nil))
+
+(def- xav-alloc-eqset-vloop ((bv map) (vs list) (acc list)) -> list
+  (if (null vs)
+    acc
+    (xav-alloc-eqset-vloop bv (cdr vs)
+      (xav-alloc-eqset-lloop (car vs) (map-keys (get bv (car vs))) acc))))
+
+(def- xav-alloc-eqset-lloop (v (lks list) (acc list)) -> list
+  (if (null lks) acc (xav-alloc-eqset-lloop v (cdr lks) (cons (cons v (car lks)) acc))))
+
+;; Verify one `(vfn, pfn)` pair against `abi`, module `sigs`, and optional witness `fn-wit`.
+(def- xav-check-alloc-fn ((abi map) (sigs map) vfn pfn fn-wit) -> (pair bool str)
+  (let* ((fname (cadr vfn)) (pname (cadr pfn))
+         (var-f (xav-v-find-tag (cddr vfn) 'variant))
+         (pvar-f (xav-v-find-tag (cddr pfn) 'variant))
+         (variant (if (null var-f) 'normalTc (cadr var-f)))
+         (nhr-f (xav-v-find-tag (cddr vfn) 'nhr))
+         (nhr-p (and (not (null nhr-f)) (cadr nhr-f)))
+         (q12 (if (and nhr-p (pairp (cdr (cddr nhr-f)))) (nth 3 nhr-f) 0))
+         (q13 (if (and nhr-p (pairp (cddr (cddr nhr-f)))) (nth 4 nhr-f) 0))
+         (max-gc (let ((g (xav-v-find-tag (cddr vfn) 'max-gc))) (if (null g) 0 (cadr g))))
+         (ex-max (let ((e (xav-v-find-tag (cddr vfn) 'ex-max))) (if (null e) 8 (cadr e))))
+         (params (let ((p (xav-v-find-tag (cddr vfn) 'params))) (if (null p) nil (cdr p))))
+         (vblks-f (xav-v-find-tag (cddr vfn) 'blocks))
+         (pblks-f (xav-v-find-tag (cddr pfn) 'blocks))
+         (vblks (if (null vblks-f) nil (cdr vblks-f)))
+         (pblks (if (null pblks-f) nil (cdr pblks-f))))
+    (cond
+      ((not (equal fname pname)) (xav-v-fail "vreg/phys function name mismatch"))
+      ((and (not (null pvar-f)) (not (eq (cadr pvar-f) variant))) (xav-v-fail "vreg/phys abiVariant mismatch"))
+      ((not (or (eq variant 'normalTc) (eq variant 'rawMv)))
+       (xav-v-fail (cat (str fname) ": unsupported abiVariant (noTc rejected fail-closed)")))
+      ((and nhr-p (not (eq (get abi "arch") 'x64)))
+       (xav-v-fail (cat (str fname) ": F3: nhrMode is x64-only")))
+      ((not (xav-v-distinct-p (xav-alloc-param-names params) (map)))
+       (xav-v-fail (cat (str fname) ": duplicate function parameter names")))
+      ((or (not (pairp vblks)) (not (pairp pblks)))
+       (xav-v-fail (cat (str fname) ": C1: vreg and phys functions must have non-empty blocks")))
+      ((or (not (xav-v-distinct-p (xav-v-blk-ids vblks) (map)))
+           (not (xav-v-distinct-p (xav-v-blk-ids pblks) (map))))
+       (xav-v-fail (cat (str fname) ": C1/M1: duplicate block IDs in vreg or phys CFG")))
+      ((not (xav-rsh-blks-params-distinct-p vblks))
+       (xav-v-fail (cat (str fname) ": F5: duplicate vreg block parameter names")))
+      (t
+       (let* ((vmap (xav-alloc-index-blks vblks (map)))
+              (pblk-map (xav-alloc-index-blks pblks (map)))
+              (dres (xav-alloc-compute-derived vblks vmap))
+              (dom-res (xav-alloc-compute-doms vblks vmap)))
+         (cond
+           ((null (car dres)) (xav-v-fail (cdr dres)))
+           ((null (car dom-res)) (xav-v-fail (cdr dom-res)))
+           (t
+            (let* ((dset (cdr dres)) (doms (cdr dom-res))
+                   (dl-res (xav-alloc-derived-liveness vblks vmap dset))
+                   (rm-res (xav-alloc-build-rep-map params vblks vmap dset sigs)))
+              (cond
+                ((null (car dl-res)) (xav-v-fail (cdr dl-res)))
+                ((null (car rm-res)) (xav-v-fail (cdr rm-res)))
+                (t
+                 (let* ((dlive (cdr dl-res)) (rmap (cdr rm-res))
+                        (consts (xav-alloc-collect-consts params vblks))
+                        (v0 (cadr (car vblks)))
+                        (exp-rets (get (get sigs fname) "rets"))
+                        (ctx0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                                "abi" abi) "variant" variant) "max-gc" max-gc) "ex-max" ex-max)
+                                "nhr-p" nhr-p) "q12" q12) "q13" q13) "rmap" rmap) "dset" dset)
+                                "dlive" dlive) "consts" consts) "doms" doms) "vmap" vmap)
+                                "pblk-map" pblk-map) "sigs" sigs) "exp-rets" exp-rets))
+                        (pw-res (if (null fn-wit)
+                                  (xav-alloc-synth-fn-wit ctx0 params v0 pblks)
+                                  (xav-alloc-parse-wit-blks abi max-gc ex-max fn-wit (map)))))
+                   (if (null (car pw-res))
+                     (xav-v-fail (cdr pw-res))
+                     (let* ((wit-blks (cdr pw-res))
+                            (bmap-p (xav-alloc-build-bmap-p wit-blks (map-keys wit-blks) (map)))
+                            (ranks (xav-alloc-build-ranks wit-blks (map-keys wit-blks) (map)))
+                            (p0 (cadr (car pblks)))
+                            (entry-w (get wit-blks p0))
+                            (ctx (put (put (put ctx0 "wit-blks" wit-blks) "bmap-p" bmap-p) "ranks" ranks)))
+                       (cond
+                         ((not (xav-v-all-in-map-p (map-keys wit-blks) pblk-map))
+                          (xav-v-fail "C2: orphan witness block not present in physical CFG"))
+                         ((null entry-w) (xav-v-fail "missing entry block witness"))
+                         (t
+                          (let ((ew-ok (xav-alloc-check-entry-wit abi max-gc ex-max params v0 entry-w)))
+                            (if (null (car ew-ok))
+                              ew-ok
+                              (xav-alloc-verify-pblks ctx pblks))))))))))))))))))
+
+(def- xav-alloc-param-names ((params list)) -> list
+  (if (null params) nil (cons (car (car params)) (xav-alloc-param-names (cdr params)))))
+
+(def- xav-alloc-index-blks ((blks list) (acc map)) -> map
+  (if (null blks) acc (xav-alloc-index-blks (cdr blks) (put acc (cadr (car blks)) (car blks)))))
+
+(def- xav-alloc-parse-wit-blks ((abi map) (max-gc i64) (ex-max i64) (wbs list) (acc map)) -> (pair bool any)
+  (if (null wbs)
+    (cons t acc)
+    (let ((r (xav-alloc-parse-wit-blk abi max-gc ex-max (car wbs))))
+      (if (null (car r))
+        r
+        (let ((pbid (car (cdr r))))
+          (if (has acc pbid)
+            (cons nil (cat "duplicate witness entry for pblk " (str pbid)))
+            (xav-alloc-parse-wit-blks abi max-gc ex-max (cdr wbs) (put acc pbid (cdr (cdr r))))))))))
+
+(def- xav-alloc-build-bmap-p ((wit-blks map) (ks list) (acc map)) -> map
+  (if (null ks) acc (xav-alloc-build-bmap-p wit-blks (cdr ks) (put acc (car ks) (get (get wit-blks (car ks)) "vbid")))))
+
+(def- xav-alloc-build-ranks ((wit-blks map) (ks list) (acc map)) -> map
+  (if (null ks) acc (xav-alloc-build-ranks wit-blks (cdr ks) (put acc (car ks) (get (get wit-blks (car ks)) "rank")))))
+
+;; Build `EqSet` from list of `(var . locKey)` pairs.
+(def- xav-alloc-pairs-to-eqset ((ps list) eqs)
+  (if (null ps) eqs (xav-alloc-pairs-to-eqset (cdr ps) (xav-eq-add eqs (car (car ps)) (cdr (car ps))))))
+
+;; Verify every physical block in `pblks`.
+(def- xav-alloc-verify-pblks ((ctx map) (pblks list)) -> (pair bool str)
+  (if (null pblks)
+    (xav-v-ok "ok")
+    (let* ((pblk (car pblks))
+           (pbid (cadr pblk))
+           (pinsts (nth 2 pblk))
+           (pterm (nth 3 pblk))
+           (w (get (get ctx "wit-blks") pbid))
+           (cur-vbid (if (null w) nil (get w "vbid")))
+           (vblk (if (null cur-vbid) nil (get (get ctx "vmap") cur-vbid))))
+      (if (or (null w) (null vblk))
+        (xav-v-fail (cat "missing witness or vreg block for pblk " (str pbid)))
+        (let* ((st0 (vec (xav-alloc-pairs-to-eqset (get w "eqs") (xav-eq-empty))
+                         (get w "slots") (get w "flag") (get w "gc") (get w "ex")
+                         nil nil (get w "framed") nil (get w "nhr-saved") (get w "was-framed") (map)))
+               (vinsts (if (eq (car pterm) 'p.stutter) nil (nth 3 vblk)))
+               (vterm (nth 4 vblk))
+               (rb (xav-alloc-step-block-body ctx cur-vbid st0 vinsts pinsts vterm)))
+          (if (null (car rb))
+            (xav-v-fail (cat "pblk " (str pbid) ": " (str (cdr rb))))
+            (let ((rt (xav-alloc-check-term ctx pbid cur-vbid (cdr rb) vterm pterm)))
+              (if (null (car rt))
+                (xav-v-fail (cat "pblk " (str pbid) ": " (cdr rt)))
+                (xav-alloc-verify-pblks ctx (cdr pblks))))))))))
+
+;; Validate a return-rep list contains strictly `'val` or `'raw`.
+(def- xav-alloc-reps-valid-p ((rs list)) -> bool
+  (cond ((null rs) t)
+        ((or (eq (car rs) 'val) (eq (car rs) 'raw)) (xav-alloc-reps-valid-p (cdr rs)))
+        (t nil)))
+
+(def- xav-alloc-meet-ret-reps ((a list) (b list)) -> list
+  (if (or (null a) (null b)) nil
+    (cons (if (and (eq (car a) 'val) (eq (car b) 'val)) 'val 'raw) (xav-alloc-meet-ret-reps (cdr a) (cdr b)))))
+
+(def- xav-alloc-vars-to-ret-reps ((vs list) (rmap map)) -> list
+  (if (null vs) nil
+    (cons (if (eq (get rmap (car vs)) 'val) 'val 'raw) (xav-alloc-vars-to-ret-reps (cdr vs) rmap))))
+
+(def- xav-alloc-infer-rets-from-blks ((blks list) (rmap map) (sigs map) acc) -> list
+  (if (null blks) (or acc nil)
+    (let* ((term (nth 4 (car blks))) (op (car term)))
+      (xav-alloc-infer-rets-from-blks (cdr blks) rmap sigs
+        (cond
+          ((eq op 'ret)
+           (let ((rs (xav-alloc-vars-to-ret-reps (cdr term) rmap)))
+             (if (null acc) rs (xav-alloc-meet-ret-reps acc rs))))
+          ((and (eq op 'tailcall) (has sigs (cadr term)))
+           (let ((rs (get (get sigs (cadr term)) "rets")))
+             (if (null acc) rs (xav-alloc-meet-ret-reps acc rs))))
+          (t acc))))))
+
+;; Extract declared `(rets ...)` / `(ret-reps ...)` or infer from `rmap` + `known-sigs` (unproved -> `'raw`, NEVER `'val`).
+(def- xav-alloc-vfn-ret-reps (vf (known-sigs map)) -> (pair bool any)
+  (let ((rr-f (or (xav-v-find-tag (cddr vf) 'ret-reps) (xav-v-find-tag (cddr vf) 'rets))))
+    (if (not (null rr-f))
+      (let ((rs (if (and (pairp (cdr rr-f)) (null (cddr rr-f)) (or (null (cadr rr-f)) (pairp (cadr rr-f)))) (cadr rr-f) (cdr rr-f))))
+        (if (xav-alloc-reps-valid-p rs) (cons t rs)
+          (cons nil (cat "C3: invalid explicit return rep on function " (str (cadr vf))))))
+      (let* ((params (let ((p (xav-v-find-tag (cddr vf) 'params))) (if (null p) nil (cdr p))))
+             (bf (xav-v-find-tag (cddr vf) 'blocks))
+             (vblks (if (null bf) nil (cdr bf)))
+             (vmap (xav-alloc-index-blks vblks (map)))
+             (rm-r (if (pairp vblks) (xav-alloc-build-rep-map params vblks vmap (map) known-sigs) (cons t (map))))
+             (rmf (if (car rm-r) (cdr rm-r) (xav-alloc-params-rep params (map)))))
+        (cons t (xav-alloc-infer-rets-from-blks vblks rmf known-sigs nil))))))
+
+(def- xav-alloc-collect-iset ((vfns list) (iset map)) -> (pair bool any)
+  (if (null vfns) (cons t iset)
+    (let ((nm (cadr (car vfns))))
+      (if (has iset nm) (cons nil (cat "duplicate module function definition: " (str nm)))
+        (xav-alloc-collect-iset (cdr vfns) (put iset nm t))))))
+
+;; Register external `(sigs ...)` (rejecting overrides, duplicates, bad variants F4) then internal `vfns` (2-pass ret inference).
+(def- xav-alloc-build-sigs ((vfns list) (raw-sigs list)) -> (pair bool any)
+  (let ((ri (xav-alloc-collect-iset vfns (map))))
+    (if (null (car ri)) ri
+      (let ((re (xav-alloc-parse-raw-sigs raw-sigs (map) (cdr ri) (map))))
+        (if (null (car re)) re
+          (let ((r1 (xav-alloc-reg-vfn-sigs vfns (cdr re))))
+            (if (null (car r1)) r1
+              (xav-alloc-reg-vfn-sigs vfns (cdr r1)))))))))
+
+;; Extract validated `'val`/`'raw` param-rep list from `(params ...)` (supports `(x val)` pairs or bare reps, Gemini F-R4-2).
+(def- xav-alloc-extract-preps ((ps list) (acc list)) -> (pair bool any)
+  (if (null ps) (cons t (reverse acc))
+    (let* ((e (car ps))
+           (rk (cond ((and (pairp e) (pairp (cdr e)) (null (cddr e))) (cadr e))
+                     ((or (eq e 'val) (eq e 'raw)) e) (t nil))))
+      (if (or (eq rk 'val) (eq rk 'raw))
+        (xav-alloc-extract-preps (cdr ps) (cons rk acc))
+        (cons nil (cat "F-R4-2: invalid parameter rep in signature: " (str e)))))))
+
+(def- xav-alloc-reg-vfn-sigs ((vfns list) (acc map)) -> (pair bool any)
+  (if (null vfns) (cons t acc)
+    (let* ((vf (car vfns)) (nm (cadr vf))
+           (var-f (xav-v-find-tag (cddr vf) 'variant))
+           (v (if (null var-f) 'normalTc (cadr var-f)))
+           (ps (let ((p (xav-v-find-tag (cddr vf) 'params))) (if (null p) nil (cdr p))))
+           (pr (xav-alloc-extract-preps ps nil))
+           (rr (if (car pr) (xav-alloc-vfn-ret-reps vf acc) pr)))
+      (if (null (car rr)) rr
+        (let ((sm (put (put (put (put (put (map) "variant" v) "collect" t)
+                       "arity" (xav-list-len ps)) "params" (cdr pr)) "rets" (cdr rr))))
+          (xav-alloc-reg-vfn-sigs (cdr vfns) (put acc nm sm)))))))
+
+(def- xav-alloc-parse-raw-sigs ((rs list) (acc map) (iset map) (seen map)) -> (pair bool any)
+  (if (null rs)
+    (cons t acc)
+    (let* ((e (car rs))
+           (nm (car e))
+           (fs (cdr e))
+           (ds (xav-v-check-dup-secs fs (map)))
+           (vf (xav-v-find-tag fs 'variant))
+           (v (if (null vf) nil (cadr vf)))
+           (cf (xav-v-find-tag fs 'collect))
+           (af (xav-v-find-tag fs 'arity))
+           (pf (xav-v-find-tag fs 'params))
+           (rf (xav-v-find-tag fs 'rets))
+           (rets (if (null rf) nil (cadr rf)))
+           (raw-p
+             (cond
+               ((null pf) nil)
+               ((and (pairp (cdr pf)) (null (cddr pf)) (or (null (cadr pf)) (pairp (cadr pf)))
+                     (not (and (pairp (cadr pf)) (pairp (cdr (cadr pf))) (null (cddr (cadr pf)))
+                               (or (eq (cadr (cadr pf)) 'val) (eq (cadr (cadr pf)) 'raw))
+                               (not (or (eq (car (cadr pf)) 'val) (eq (car (cadr pf)) 'raw))))))
+                (cadr pf))
+               (t (cdr pf))))
+           (pr (if (null pf) (cons nil (cat "R5-M1: sigs entry requires explicit typed (params ...) for " (str nm)))
+                 (xav-alloc-extract-preps raw-p nil)))
+           (ar (if (car pr) (xav-list-len (cdr pr)) 0)))
+      (cond
+        ((null (car ds)) ds)
+        ((has iset nm) (cons nil (cat "C3: sigs entry cannot override module-defined function: " (str nm))))
+        ((has seen nm) (cons nil (cat "duplicate sigs entry for external function: " (str nm))))
+        ((not (or (eq v 'normalTc) (eq v 'rawMv)))
+         (cons nil (cat "F4: sigs entry requires admitted variant (normalTc or rawMv) for " (str nm))))
+        ((null (car pr)) pr)
+        ((and (not (null af)) (not (and (pairp (cdr af)) (fixnump (cadr af)) (fx= (cadr af) ar))))
+         (cons nil (cat "F-R4-2: sigs arity disagrees with params length for " (str nm))))
+        ((not (xav-alloc-reps-valid-p rets))
+         (cons nil (cat "C3: invalid return rep in sigs entry for " (str nm))))
+        (t
+         (let ((sm (put (put (put (put (put (map) "variant" v) "collect" (if (null cf) t (cadr cf)))
+                        "arity" ar) "params" (cdr pr)) "rets" rets)))
+           (xav-alloc-parse-raw-sigs (cdr rs) (put acc nm sm) iset (put seen nm t))))))))
+
+;; Map CLI `--arch` string to canonical alloc ABI symbol (`'x64` or `'a64`), or nil (Claude R5 LOW-1).
+(def- xav-alloc-req-abi-sym ((s str))
+  (cond ((or (equal s "x86-64") (equal s "x86_64") (equal s "x64")) 'x64)
+        ((or (equal s "aarch64") (equal s "arm64") (equal s "a64")) 'a64) (t nil)))
+
+;; Top-level `--check-alloc` pair-form verifier with optional `--arch` cross-check (GPT-B R5-1 + Claude R5 LOW-1).
+(def xav-check-alloc-pair-form-arch (form req-arch) -> (pair bool str)
+  (cond
+    ((and (pairp form) (eq (car form) 'tv-error)) (xav-v-fail (str (cadr form))))
+    ((not (and (pairp form) (eq (car form) 'tv-alloc-pair-v1))) (xav-v-fail "expected (tv-alloc-pair-v1 ...)"))
+    (t
+     (let* ((body (cdr form)) (ds (xav-v-check-dup-secs body (map)))
+            (abi-f (xav-v-find-tag body 'abi))
+            (abi-sym (if (and (pairp abi-f) (pairp (cdr abi-f))) (cadr abi-f) nil))
+            (abi (if (null abi-sym) nil (xav-alloc-abi abi-sym)))
+            (req-sym (if (null req-arch) nil (xav-alloc-req-abi-sym (str req-arch))))
+            (sigs-f (xav-v-find-tag body 'sigs)) (vreg-f (xav-v-find-tag body 'vreg))
+            (phys-f (xav-v-find-tag body 'phys)) (wit-f (xav-v-find-tag body 'wit)))
+       (cond
+         ((null (car ds)) ds)
+         ((null abi) (xav-v-fail "unknown or missing TargetAbiGc (expected x64 or a64)"))
+         ((and (not (null req-arch)) (not (eq abi-sym req-sym)))
+          (xav-v-fail (cat "R5-L1: --arch " (str req-arch) " conflicts with pair (abi " (str abi-sym) ")")))
+         ((or (null vreg-f) (null phys-f)) (xav-v-fail "missing (vreg ...) or (phys ...)"))
+         (t
+          (let* ((vfns (cdr vreg-f)) (pfns (cdr phys-f))
+                 (wmap-r (xav-v-index-wits (if (null wit-f) nil (cdr wit-f)) (map)))
+                 (sigs-r (xav-alloc-build-sigs vfns (if (null sigs-f) nil (cdr sigs-f)))))
+            (cond
+              ((null (car wmap-r)) (xav-v-fail (cdr wmap-r)))
+              ((null (car sigs-r)) (xav-v-fail (cdr sigs-r)))
+              ((not (fx= (xav-list-len vfns) (xav-list-len pfns)))
+               (xav-v-fail "vreg/phys function count mismatch"))
+              (t (xav-check-alloc-fn-loop abi (cdr sigs-r) vfns pfns (cdr wmap-r)))))))))))
+
+(def xav-check-alloc-pair-form (form) -> (pair bool str) (xav-check-alloc-pair-form-arch form nil))
+
+(def- xav-check-alloc-fn-loop ((abi map) (sigs map) (vfns list) (pfns list) (wmap map)) -> (pair bool str)
+  (if (null vfns) (xav-v-ok "check-alloc PASS")
+    (let* ((vf (car vfns)) (pf (car pfns))
+           (r (xav-check-alloc-fn abi sigs vf pf (get wmap (cadr vf)))))
+      (if (null (car r)) r (xav-check-alloc-fn-loop abi sigs (cdr vfns) (cdr pfns) wmap)))))
+
+;; File wrapper for `--check-alloc <pair-file>` (with optional explicit `--arch` check).
+(def xav-check-alloc-pair-file-arch ((path str) req-arch) -> (pair bool str) (!fs-ro !try)
+  (let ((rd (xav-v-read-sexp path)))
+    (if (null (car rd)) (xav-v-fail (str (cdr rd))) (xav-check-alloc-pair-form-arch (cdr rd) req-arch))))
+(def xav-check-alloc-pair-file ((path str)) -> (pair bool str) (!fs-ro !try)
+  (xav-check-alloc-pair-file-arch path nil))
