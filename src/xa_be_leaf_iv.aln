@@ -665,9 +665,21 @@
            (ok (and vop (equal (xa-be-leaf-iv-oty cfg vop) "i64")))
            (root (if ok (let ((vn (nth 1 vop))) (if (has m vn) (get m vn) vop)) nil)))
       (xa-be-leaf-iv-build-sh3-m8 cfg (cdr s3s) (if root (put m nm root) m)))))
-;; Build sparse `sh3` map covering both `i64` constant shifts (`0 <= k <= 63`) and `-2^k` alignment masks.
+;; Follow direct `sh3` map `m` up to `rem` extra hops to resolve chained constant shifts to their root `(var x)`.
+(def- xa-be-leaf-iv-sh3-root (m vop (rem i64))
+  (let ((vn (nth 1 vop)))
+    (if (or (fx<= rem 0) (not (has m vn))) vop (xa-be-leaf-iv-sh3-root m (get m vn) (fx- rem 1)))))
+;; Collapse constant-shift chains in `m0` (`s3s`) up to 4 total shifts (1 initial edge + 3 extra hops) to their root.
+(def- xa-be-leaf-iv-build-sh3-ch (s3s m0 m)
+  (if (null s3s)
+    m
+    (let ((nm (car s3s)))
+      (xa-be-leaf-iv-build-sh3-ch (cdr s3s) m0
+        (if (has m0 nm) (put m nm (xa-be-leaf-iv-sh3-root m0 (get m0 nm) 3)) m)))))
+;; Build sparse `sh3` map covering constant shifts (`0 <= k <= 63`, chained up to 4 total shifts) and `-2^k` alignment masks.
 (def- xa-be-leaf-iv-build-sh3 (cfg s3s m)
-  (xa-be-leaf-iv-build-sh3-m8 cfg s3s (xa-be-leaf-iv-build-sh3-sh cfg s3s m)))
+  (let ((m0 (xa-be-leaf-iv-build-sh3-sh cfg s3s m)))
+    (xa-be-leaf-iv-build-sh3-m8 cfg s3s (xa-be-leaf-iv-build-sh3-ch s3s m0 m0))))
 ;; Build sparse `addk` map (`dst -> (base-var . offset)`) for `i64` `l.add|l.sub|l.add.ovf|l.sub.ovf (var, imm)` once per CFG.
 (def- xa-be-leaf-iv-build-addk (cfg aks m)
   (if (null aks) m
@@ -953,23 +965,47 @@
 ;; Stored base AV of key k (top when not yet computed).
 (def xa-be-leaf-iv-base (st k) (let ((vals (get st "vals"))) (if (has vals k) (get vals k) (xa-be-leaf-iv-top))))
 
-;; Re-evaluate a hoisted constant shift or `-2^k` alignment mask (over a constant shift) `nm` given refined root AV `xv`.
+;; Collect hoisted shift / `-2^k` mask chain from `nm` back to `root-nm` in root-to-leaf order (tail-recursive, bounded by `rem`).
+(def- xa-be-leaf-iv-sh3-chain (cfg nm root-nm (rem i64) acc)
+  (if (fx<= rem 0)
+    nil
+    (let* ((ins (xa-be-leaf-iv-def cfg nm))
+           (op (str (xa-air-inst-op ins)))
+           (as (xa-air-inst-args ins))
+           (vop (if (equal op "l.and")
+                  (if (and (pairp (car as)) (eq (car (car as)) 'var)) (car as) (nth 1 as))
+                  (car as)))
+           (vn (nth 1 vop))
+           (acc1 (cons ins acc)))
+      (if (equal vn root-nm) acc1 (xa-be-leaf-iv-sh3-chain cfg vn root-nm (fx- rem 1) acc1)))))
+
+;; Apply collected root-to-leaf shift / `-2^k` mask instructions `ins-ls` to refined root AV `av` (tail-recursive).
+(def- xa-be-leaf-iv-sh3-apply (ins-ls av)
+  (if (null ins-ls)
+    av
+    (let* ((ins (car ins-ls))
+           (op (str (xa-air-inst-op ins)))
+           (as (xa-air-inst-args ins))
+           (av1 (if (equal op "l.and")
+                  (let ((mop (if (and (pairp (car as)) (eq (car (car as)) 'var)) (nth 1 as) (car as))))
+                    (xa-be-leaf-iv-maskp av (xa-be-leaf-iv-negp2-op mop)))
+                  (xa-be-leaf-iv-shift op av (nth 1 as)))))
+      (xa-be-leaf-iv-sh3-apply (cdr ins-ls) av1))))
+
+;; Re-evaluate a hoisted constant shift chain (<= 4 shifts) or `-2^k` alignment mask `nm` given refined root AV `xv`.
 (def- xa-be-leaf-iv-sh3-reeval (cfg nm xv)
-  (let* ((ins (xa-be-leaf-iv-def cfg nm))
+  (let* ((root-nm (nth 1 (get (get cfg "sh3") nm)))
+         (ins (xa-be-leaf-iv-def cfg nm))
          (op (str (xa-air-inst-op ins)))
-         (as (xa-air-inst-args ins)))
-    (if (equal op "l.and")
-      (let* ((v0 (and (pairp (car as)) (eq (car (car as)) 'var)))
-             (vop (if v0 (car as) (nth 1 as)))
-             (mop (if v0 (nth 1 as) (car as)))
-             (vn (nth 1 vop))
-             (root (get (get cfg "sh3") nm))
-             (yv (if (equal vn (nth 1 root))
-                   xv
-                   (let ((sins (xa-be-leaf-iv-def cfg vn)))
-                     (xa-be-leaf-iv-shift (str (xa-air-inst-op sins)) xv (nth 1 (xa-air-inst-args sins)))))))
-        (xa-be-leaf-iv-maskp yv (xa-be-leaf-iv-negp2-op mop)))
-      (xa-be-leaf-iv-shift op xv (nth 1 as)))))
+         (as (xa-air-inst-args ins))
+         (is-and (equal op "l.and"))
+         (vop (if is-and (if (and (pairp (car as)) (eq (car (car as)) 'var)) (car as) (nth 1 as)) (car as))))
+    (if (equal (nth 1 vop) root-nm)
+      (if is-and
+        (xa-be-leaf-iv-maskp xv (xa-be-leaf-iv-negp2-op (if (eq vop (car as)) (nth 1 as) (car as))))
+        (xa-be-leaf-iv-shift op xv (nth 1 as)))
+      (let ((chain (xa-be-leaf-iv-sh3-chain cfg nm root-nm 5 nil)))
+        (if (null chain) (xa-be-leaf-iv-top) (xa-be-leaf-iv-sh3-apply chain xv))))))
 
 ;; AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 (def- xa-be-leaf-iv-var-av-env (st env nm)
