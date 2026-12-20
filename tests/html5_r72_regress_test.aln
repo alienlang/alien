@@ -13,6 +13,7 @@
 
 (import result :as res)
 (import html5 :as h)
+(import html5_dom :as d)
 (import html5_tok :as tok)
 (import html5_sanitize :as sz)
 
@@ -246,7 +247,9 @@
 (def- r74-2 ((fails (list str))) -> (list str) (!io !try)
   (let* ((lim (h/html-limits 67108864 512 2000000 4096 67108864)) (k 64)
          (h0 (match (h/html-parse-opts (arena-doc k 0 0 nil) lim) ((res/Ok d) (i64-vec-ref (h/html-doc-mem d) 0)) ((res/Err _) 0)))
-         (room (fx- (fx- 33554432 28000) h0)) (cyc (fx/ room 12334)) (nbr (fx/ (fx- room (fx* cyc 12334)) 3))
+         (h1 (match (h/html-parse-opts (arena-doc k 1 0 nil) lim) ((res/Ok d) (i64-vec-ref (h/html-doc-mem d) 0)) ((res/Err _) 0)))
+         (wpc (fx- h1 h0))
+         (room (fx- (fx- 33554432 28000) h0)) (cyc (fx/ room wpc)) (nbr (fx/ (fx- room (fx* cyc wpc)) 3))
          (base (arena-doc k cyc nbr nil)) (bomb (arena-doc k cyc nbr t)))
     (rel-probe "R74-2 failed view allocation stops Noah's Ark" (lambda () -> str (pstat (h/html-parse-opts base lim))) "OK"
       (lambda () -> str (pstat (h/html-parse-opts bomb lim))) "html5: document exceeds the arena memory limit" 2 1000 fails)))
@@ -420,10 +423,229 @@
                                       (let ((ord (h/html-doc-order-raw d)) (olen (h/html-doc-order-len d)))
                                         (if (fx>= olen 3) (at ord (fx- olen 2)) -1)))))))
                    (and (fx= (cls-last "<!DOCTYPE html><html><head></head><body><br id=\"\"></body>") want)
-                        (fx= (cls-last "<!DOCTYPE html><html><head></head><body id=\"\"></body>") want))))))))))
+                        (fx= (cls-last "<!DOCTYPE html><html><head></head><body id=\"\"></body>") want)))
+                 ;; 8-word node layout + fp-bail/fp-reset-tree/promote-text + SVG foreignObject integration flag (bit 256)
+                 (equal (ser (h/html-parse "<!DOCTYPE html><html><head><title>A &amp; B</title></head><body><p class=\"x\">t1</p><!-- c --><b><i>a</b>c</i><svg><foreignObject><p class=\"fo\">z</p></foreignObject></svg></body></html>"))
+                        "<!DOCTYPE html><html><head><title>A &amp; B</title></head><body><p class=\"x\">t1</p><!-- c --><b><i>a</i></b><i>c</i><svg><foreignObject><p class=\"fo\">z</p></foreignObject></svg></body></html>")
+                 ;; fast-dec-w7 & decode-u8-lt-loop edge cases: NUL, leading zeros, Win-1252 128/159, 8217, surrogates, >10FFFF, hex astral
+                 (let ((euro (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 172))))
+                       (ydier (cat (bytes-byte 197) (bytes-byte 184)))
+                       (maxcp (cat (bytes-byte 244) (cat (bytes-byte 143) (cat (bytes-byte 191) (bytes-byte 191)))))
+                       (ellip (cat (bytes-byte 226) (cat (bytes-byte 128) (bytes-byte 166)))))
+                   (equal (ser (h/html-parse "<!DOCTYPE html><html><head></head><body><p>&#0; &#00000; &#128; &#159; &#8217; &#55296; &#1114111; &#1114112; &#x1F600; &hellip;</p></body></html>"))
+                          (cat "<!DOCTYPE html><html><head></head><body><p>" fffd " " fffd " " euro " " ydier " " rsq " " fffd " " maxcp " " fffd " " grin " " ellip "</p></body></html>")))
+                 ;; fp-class-probe-fast! register-only `>` across 0..13B classes + direct-p u64 fp-attrs-clean multi-attr & entity attrs
+                 (equal (ser (h/html-parse "<!DOCTYPE html><html><head></head><body><div class=\"\"></div><div class=\"a\">1</div><div class=\"abcdef\">2</div><div class=\"abcdefg\">3</div><div class=\"abcdefghijklm\">4</div><img src=\"/a?x=1&amp;y=2\" alt=\"hi\" class=\"thumb\" width=\"64\" height=\"64\" title=\"t\" style=\"color:red\" onerror=\"e()\" id=\"i1\"></body></html>"))
+                        "<!DOCTYPE html><html><head></head><body><div class=\"\"></div><div class=\"a\">1</div><div class=\"abcdef\">2</div><div class=\"abcdefg\">3</div><div class=\"abcdefghijklm\">4</div><img src=\"/a?x=1&amp;y=2\" alt=\"hi\" class=\"thumb\" width=\"64\" height=\"64\" title=\"t\" style=\"color:red\" onerror=\"e()\" id=\"i1\"></body></html>")
+                 ;; Zero-copy fp-freeze-pool at 16,368 B, 16,384 B, 16,400 B, and >64 KiB (80,008 B) with post-GC retention + UTF-8 bridge
+                 (let* ((mk-pool-doc (lambda ((k i64)) -> str
+                                       (cat "<!DOCTYPE html><html><head></head><body><p>" (rep "x&amp;y&mdash;z " k) "</p></body></html>")))
+                        (mk-pool-want (lambda ((k i64)) -> str
+                                        (cat "<!DOCTYPE html><html><head></head><body><p>" (rep (cat "x&amp;y" emdash "z ") k) "</p></body></html>")))
+                        (p1 (h/html-parse (mk-pool-doc 2045)))
+                        (p2 (h/html-parse (mk-pool-doc 2047)))
+                        (p3 (h/html-parse (mk-pool-doc 2049)))
+                        (p4 (h/html-parse (mk-pool-doc 10000)))
+                        (_churn (gc-churn 64 0))
+                        (chk-pool (lambda ((r (res/Result h/HtmlDoc str)) (k i64) (plen i64)) -> bool
+                                    (match r
+                                      ((res/Err _) nil)
+                                      ((res/Ok doc)
+                                       (let ((st (h/html-doc-strs doc)))
+                                         (and (fx>= (pvec-len st) 3)
+                                              (fx= (len (pvec-ref st 2)) plen)
+                                              (equal (out-of (h/html-serialize doc)) (mk-pool-want k))))))))
+                        (eac (cat (bytes-byte 195) (bytes-byte 169)))
+                        (nichi (cat (bytes-byte 230) (cat (bytes-byte 151) (bytes-byte 165)))))
+                   (and (chk-pool p1 2045 16368)
+                        (chk-pool p2 2047 16384)
+                        (chk-pool p3 2049 16400)
+                        (chk-pool p4 10000 80008)
+                        (equal (ser (h/html-parse (cat "<!DOCTYPE html><html><head></head><body><p>ab" eac "cd" (bytes-byte 255) "ef" nichi "</p></body></html>")))
+                               (cat "<!DOCTYPE html><html><head></head><body><p>ab" eac "cd" fffd "ef" nichi "</p></body></html>")))))))))))
+
+;; Allocates temporary buffers to force GC cycles (verifies post-GC retention of frozen pools under GC64K).
+(def- gc-churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((b (u8-vec-make 16384 (fxand n 255))))
+      (gc-churn (fx- n 1) (fx+ acc (u8-vec-ref b 0))))))
+
+;; Maps 5-bit integer d in [0, 31] to lowercase alphanumeric ASCII ('0'..'9', 'a'..'v').
+(def- b32-ch ((d i64)) -> i64
+  (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))
+
+;; Fills dst[0..8*n) with n distinct valid 8-byte HTML end tags `</c0c1c2c3c4>`.
+(def- fill-end-tags ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (let* ((c0 (fx+ 97 (fxand (fxshr i 20) 3)))
+           (c1 (b32-ch (fxand (fxshr i 15) 31)))
+           (c2 (b32-ch (fxand (fxshr i 10) 31)))
+           (c3 (b32-ch (fxand (fxshr i 5) 31)))
+           (c4 (b32-ch (fxand i 31)))
+           (w0 (fxor 60 (fxor (fxshl 47 8) (fxor (fxshl c0 16) (fxshl c1 24)))))
+           (w1 (fxor c2 (fxor (fxshl c3 8) (fxor (fxshl c4 16) (fxshl 62 24)))))
+           (p (fxshl i 3)))
+      (fill-end-tags (u8-vec-set-u32 (u8-vec-set-u32 dst p w0) (fx+ p 4) w1) (fx+ i 1) n))))
+
+;; Fills dst[0..8*n) with n distinct valid 8-byte HTML start tags `<c0c1c2c3c4> ` (c0 in 'x'..'z', never known tags).
+(def- fill-start-tags ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (let* ((c0 (fx+ 120 (fxand (fxshr i 20) 3)))
+           (c1 (b32-ch (fxand (fxshr i 15) 31)))
+           (c2 (b32-ch (fxand (fxshr i 10) 31)))
+           (c3 (b32-ch (fxand (fxshr i 5) 31)))
+           (c4 (b32-ch (fxand i 31)))
+           (w0 (fxor 60 (fxor (fxshl c0 8) (fxor (fxshl c1 16) (fxshl c2 24)))))
+           (w1 (fxor c3 (fxor (fxshl c4 8) (fxor (fxshl 62 16) (fxshl 32 24)))))
+           (p (fxshl i 3)))
+      (fill-start-tags (u8-vec-set-u32 (u8-vec-set-u32 dst p w0) (fx+ p 4) w1) (fx+ i 1) n))))
+
+;; Round-2 audit regressions: 21-bit tag packing separation & bounds, >=16 MiB leading-zero numeric entities, and
+;; 65,536-deep fast-path stack bailout parity.
+(def- r2-audit-regress ((fails (list str))) -> (list str) (!io !try)
+  (->> fails
+    (probe "R2-C1a 2,097,151 duplicate uppercase attrs preserve custom tag & keep strs bounded" 30000
+      (lambda () -> bool
+        (let ((src (cat "<div " (rep "A " 2097151) "><benign>hi</benign></div>")))
+          (match (h/html-parse src)
+            ((res/Err _) nil)
+            ((res/Ok doc)
+             (let* ((elems (h/html-elements doc))
+                    (last-e (if (null elems) -1 (car (reverse elems)))))
+               (and (equal (h/html-tag-name doc last-e) "benign")
+                    (equal (out-of (h/html-serialize doc)) "<html><head></head><body><div a=\"\"><benign>hi</benign></div></body></html>")
+                    (fx<= (pvec-len (h/html-doc-strs doc)) 4)
+                    (fx= (pvec-len (h/html-doc-ctags doc)) 1))))))))
+    (probe "R2-C1b html-sanitize with 2,093,055 duplicate uppercase attrs and custom-tag allowlist" 30000
+      (lambda () -> bool
+        (let* ((src (cat "<p " (rep "A " 2093055) "><evil href=\"javascript:alert(1)\">hi</evil></p>"))
+               (ao (sz/sanitize-opts (list "p" "x-card") (list "title") (list "http" "https") nil))
+               (csrc "<p>&amp; &mdash; &lt;</p><x-card>ok</x-card>")
+               (want (cat "<p>&amp; " (cat (bytes-byte 226) (cat (bytes-byte 128) (bytes-byte 148))) " &lt;</p><x-card>ok</x-card>"))
+               (doc-r (h/html-parse-fragment-opts csrc "body" (h/html-default-limits))))
+          (and (equal (out-of (sz/html-sanitize src)) "<p>hi</p>")
+               (equal (out-of (sz/html-sanitize-opts csrc ao)) want)
+               (match doc-r ((res/Err _) nil) ((res/Ok d) (equal (out-of (sz/html-sanitize-doc d ao)) want)))))))
+    (probe "R2-C1c 2^21+1 distinct unmatched end tags preserve subsequent custom tag with zero aliasing" 30000
+      (lambda () -> bool
+        (let* ((n 2097153)
+               (ends (bytes-from-tvec (fill-end-tags (u8-vec-make (fxshl n 3) 0) 0 n) 0 (fxshl n 3)))
+               (doc1 (h/html-parse (cat ends "<qqqqqq>x</qqqqqq>")))
+               (ends2 (bytes-from-tvec (fill-end-tags (u8-vec-make (fxshl 16384 3) 0) 0 16384) 0 (fxshl 16384 3)))
+               (doc2 (h/html-parse (cat "<outer>" ends2 "<qqqqqq>x</qqqqqq></outer>"))))
+          (and (match doc1
+                 ((res/Err _) nil)
+                 ((res/Ok d1)
+                  (and (equal (out-of (h/html-serialize d1)) "<html><head></head><body><qqqqqq>x</qqqqqq></body></html>")
+                       (fx= (pvec-len (h/html-doc-ctags d1)) 1))))
+               (match doc2
+                 ((res/Err _) nil)
+                 ((res/Ok d2)
+                  (and (equal (out-of (h/html-serialize d2)) "<html><head></head><body><outer><qqqqqq>x</qqqqqq></outer></body></html>")
+                       (fx= (pvec-len (h/html-doc-ctags d2)) 2))))))))
+    (probe "R2-C1d defensive 21-bit tag bounds in html5_dom node-new, insert-element, and nd-set" 10000
+      (lambda () -> bool
+        (let* (((m0 !i64-vec) (d/mem-new 128 64 100 16 1048576))
+               ((m1 !i64-vec) (d/node-new m0 1 0 2097152))
+               (e1 (d/reg m1 err)) (t1 (d/reg m1 tmp0))
+               ((m2 !i64-vec) (d/node-new (d/set-reg m1 err 0) 1 0 -1))
+               (e2 (d/reg m2 err))
+               ((m3 !i64-vec) (d/insert-element (d/set-reg m2 err 0) "" (pvec-empty) 2097152 0 nil))
+               (e3 (d/reg m3 err))
+               ((m4 !i64-vec) (d/node-new (d/set-reg m3 err 0) 1 0 4096))
+               (id4 (d/reg m4 tmp0))
+               ((m5 !i64-vec) (d/nd-set m4 id4 tag 2097152))
+               (e5 (d/reg m5 err)) (tg5 (d/nd-tag m5 id4)))
+          (and (fx= e1 6) (fx= t1 48) (fx= e2 6) (fx= e3 6) (fx= e5 6) (fx= tg5 4096)))))
+    (probe "R2-C1e 2,093,057 distinct custom start tags inside frameset fail closed at 21-bit ceiling" 60000
+      (lambda () -> bool
+        (let* ((n 2093057)
+               (tags (bytes-from-tvec (fill-start-tags (u8-vec-make (fxshl n 3) 0) 0 n) 0 (fxshl n 3)))
+               (src (cat "<html><frameset>" tags "</frameset></html>")))
+          (equal (pstat (h/html-parse src)) "html5: document exceeds max custom tags"))))
+    (probe "R2-H1 16.8 MiB leading-zero decimal and hex numeric entities decode to A without raise" 30000
+      (lambda () -> bool
+        (let* ((z16m (bytes-from-tvec (u8-vec-make 16777216 48) 0 16777216))
+               (dec-doc (cat "<!DOCTYPE html><html><head></head><body><p>&#" z16m "65;</p></body></html>"))
+               (hex-doc (cat "<!DOCTYPE html><html><head></head><body><p>&#x" z16m "41;</p></body></html>"))
+               (att-doc (cat "<!DOCTYPE html><html><head></head><body><p title=\"&#" z16m "65;\">x</p></body></html>")))
+          (and (equal (ser (h/html-parse dec-doc)) "<!DOCTYPE html><html><head></head><body><p>A</p></body></html>")
+               (equal (ser (h/html-parse hex-doc)) "<!DOCTYPE html><html><head></head><body><p>A</p></body></html>")
+               (equal (ser (h/html-parse att-doc)) "<!DOCTYPE html><html><head></head><body><p title=\"A\">x</p></body></html>")))))
+    (probe "R2-H2 fast-path 16-bit sp depth clamp at 65,535 matches slow path for 65,536 nested divs" 30000
+      (lambda () -> bool
+        (let* ((lim (h/html-limits 67108864 70000 2000000 256 67108864))
+               (body (cat (rep "<div>" 65536) "HELLO" (rep "</div>" 65536)))
+               (fast-r (h/html-parse-opts (cat "<!DOCTYPE html><html><head></head><body>" body "</body></html>") lim))
+               (slow-r (h/html-parse-opts (cat " <!DOCTYPE html><html><head></head><body>" body "</body></html>") lim)))
+          (and (match fast-r
+                 ((res/Err _) nil)
+                 ((res/Ok df) (equal (h/html-text-content df (h/html-document df)) "HELLO")))
+               (match slow-r
+                 ((res/Err _) nil)
+                 ((res/Ok ds) (equal (h/html-text-content ds (h/html-document ds)) "HELLO")))
+               (equal (ser fast-r) (ser slow-r))))))))
+
+;; Times one html-parse-opts call (parse-only clock) and returns (cons elapsed-ns (Result str str)) with strict Ok serialization.
+(def- parse-ser-timed ((src str) (lim h/HtmlLimits)) -> (pair i64 (res/Result str str)) (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (tr (xa-try (lambda () -> (res/Result h/HtmlDoc str) (h/html-parse-opts src lim))))
+         (dt (fx- (sys-time-ns) t0)))
+    (cons dt
+          (if (eq (at tr 0) 'ok)
+            (match (at tr 1)
+              ((res/Err e) (res/Err e))
+              ((res/Ok d)
+               (let ((sr (xa-try (lambda () -> (res/Result str str) (h/html-serialize d)))))
+                 (if (eq (at sr 0) 'ok) (at sr 1) (res/Err (cat "RAISE:" (str (at sr 1))))))))
+            (res/Err (cat "RAISE:" (str (at tr 1))))))))
+
+;; Round-3 Big-O regression: 16k deep non-special and foreign stacks + 16k unseen end tags must parse Ok, serialize
+;; identically to same-depth controls, stay within 25x of same-depth control latency, and finish under 15 s total.
+(def- r3-unseen-end-regress ((fails (list str))) -> (list str) (!io !try)
+  (let* ((lim (h/html-limits 67108864 20000 2000000 256 67108864))
+         (n 16000)
+         (ends (bytes-from-tvec (fill-end-tags (u8-vec-make (fxshl n 3) 0) 0 n) 0 (fxshl n 3)))
+         (op (rep "<span>" n)) (cl (rep "</span>" n))
+         (fop (rep "<g>" n)) (fcl (rep "</g>" n))
+         (s-fast (cat "<!DOCTYPE html><html><head></head><body>" op ends "OK" cl "</body></html>"))
+         (s-slow (cat " <!DOCTYPE html><html><head></head><body>" op ends "OK" cl "</body></html>"))
+         (s-ref (cat "<!DOCTYPE html><html><head></head><body>" op "OK" cl "</body></html>"))
+         (s-for (cat "<!DOCTYPE html><html><head></head><body><svg>" fop ends "OK" fcl "</svg></body></html>"))
+         (s-fref (cat "<!DOCTYPE html><html><head></head><body><svg>" fop "OK" fcl "</svg></body></html>"))
+         (t0 (sys-time-ns))
+         (p-ref (parse-ser-timed s-ref lim))
+         (p-fast (parse-ser-timed s-fast lim))
+         (p-slow (parse-ser-timed s-slow lim))
+         (p-fref (parse-ser-timed s-fref lim))
+         (p-for (parse-ser-timed s-for lim))
+         (tot-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (ref-cap (fx* 25 (if (fx> (car p-ref) 5000000) (car p-ref) 5000000)))
+         (fref-cap (fx* 25 (if (fx> (car p-fref) 5000000) (car p-fref) 5000000)))
+         (ok (and (fx<= tot-ms 15000)
+                  (fx<= (car p-fast) ref-cap)
+                  (fx<= (car p-slow) ref-cap)
+                  (fx<= (car p-for) fref-cap)
+                  (match (cdr p-ref)
+                    ((res/Err _) nil)
+                    ((res/Ok sref)
+                     (and (match (cdr p-fast) ((res/Ok s) (equal s sref)) ((res/Err _) nil))
+                          (match (cdr p-slow) ((res/Ok s) (equal s sref)) ((res/Err _) nil)))))
+                  (match (cdr p-fref)
+                    ((res/Err _) nil)
+                    ((res/Ok sfref)
+                     (match (cdr p-for) ((res/Ok s) (equal s sfref)) ((res/Err _) nil)))))))
+    (if ok fails
+      (cons (cat "R3-H1 unseen end-tag scaling/parity failed (tot=" (str tot-ms)
+                 "ms ref=" (str (fx/ (car p-ref) 1000000))
+                 "ms fast=" (str (fx/ (car p-fast) 1000000))
+                 "ms slow=" (str (fx/ (car p-slow) 1000000))
+                 "ms fref=" (str (fx/ (car p-fref) 1000000))
+                 "ms for=" (str (fx/ (car p-for) 1000000)) "ms)")
+            fails))))
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str (!io !try)
-  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress) (fastpath-regress)))))
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress) (fastpath-regress) (r2-audit-regress) (r3-unseen-end-regress)))))
     (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
       (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

@@ -378,10 +378,10 @@
       ((br) (start-void m s strs (tg/tag br) nil t t))
       (else (body-any-end m t0))))
 
-  ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack fast path, else walks down until matching tag or special element.
+  ;; Any other end tag (13.2.6.4.7): O(1) top-of-stack and unseen-tag (t0 < 0) fast paths, else walks down until matching tag or special element.
   (def- body-any-end ((m !i64-vec) (t0 i64)) -> !i64-vec
     (let ((sp (d/reg m sp)))
-      (if (fx<= sp 0) m
+      (if (or (fx<= sp 0) (fx< t0 0)) m
         (let ((cur (at m (fx+ (d/reg m stack) (fx- sp 1)))))
           (if (d/is-tag? m cur t0)
             (if (fx= t0 (tg/tag p)) (d/pop-open m) (pop-top-nonp m cur sp))

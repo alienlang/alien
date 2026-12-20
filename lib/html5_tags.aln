@@ -452,8 +452,8 @@
           ("xchannelselector" . "xChannelSelector") ("ychannelselector" . "yChannelSelector")
           ("zoomandpan" . "zoomAndPan")))))
 
-  ;; Validates and plans a start tag in full-document fast-path; returns packed (kind << 24) | (new-mode << 16) | new-flags
-  ;; where kind: 0 bail, 1 push, 2 void, 4 raw/rcdata, 5 head-push, 6 form-push.
+  ;; Validates and plans a start tag in full-document fast-path; returns packed (leaf-ok<<27) | (kind<<24) | (new-mode<<16) | new-flags
+  ;; where kind: 0 bail, 1 push, 2 void, 4 raw/rcdata, 5 head-push, 6 form-push; leaf-ok=1 enables inline leaf-text scan.
   (def html-fp-start-plan ((mode i64) (flags i64) (cat i64) (cur-cat i64)) -> i64
     (let ((p-op (fxand flags 2)) (li-op (fxand flags 4)) (a-op (fxand flags 8))
           (btn-op (fxand flags 16)) (fm-op (fxand flags 32)) (fdepth (fxand (fxshr flags 6) 3)))
@@ -461,19 +461,19 @@
         ((fx= cat 0) 0)
         ((or (fx= mode 6) (fx= mode 14))
          (cond
-           ((fx= cat 1) (fxor (fxshl 1 24) (fxor (fxshl mode 16) flags)))
-           ((fx= cat 2) (if (fx= p-op 0) (fxor (fxshl 1 24) (fxor (fxshl mode 16) flags)) 0))
-           ((fx= cat 3) (if (fx= p-op 0) (fxor (fxshl 1 24) (fxor (fxshl mode 16) (fxor flags 2))) 0))
-           ((fx= cat 4) (if (and (fx= p-op 0) (not (fx= cur-cat 4))) (fxor (fxshl 1 24) (fxor (fxshl mode 16) flags)) 0))
-           ((fx= cat 5) (if (and (fx= p-op 0) (fx= li-op 0)) (fxor (fxshl 1 24) (fxor (fxshl mode 16) (fxor (fxand flags -2) 4))) 0))
-           ((fx= cat 6) (if (fx< fdepth 3) (fxor (fxshl 1 24) (fxor (fxshl mode 16) (fx+ flags 64))) 0))
-           ((fx= cat 7) (if (and (fx= a-op 0) (fx< fdepth 3)) (fxor (fxshl 1 24) (fxor (fxshl mode 16) (fx+ (fxor flags 8) 64))) 0))
+           ((fx= cat 1) (fxor 150994944 (fxor (fxshl mode 16) flags)))
+           ((fx= cat 2) (if (fx= p-op 0) (fxor 150994944 (fxor (fxshl mode 16) flags)) 0))
+           ((fx= cat 3) (if (fx= p-op 0) (fxor 150994944 (fxor (fxshl mode 16) (fxor flags 2))) 0))
+           ((fx= cat 4) (if (and (fx= p-op 0) (not (fx= cur-cat 4))) (fxor 150994944 (fxor (fxshl mode 16) flags)) 0))
+           ((fx= cat 5) (if (and (fx= p-op 0) (fx= li-op 0)) (fxor 150994944 (fxor (fxshl mode 16) (fxor (fxand flags -2) 4))) 0))
+           ((fx= cat 6) (if (fx< fdepth 3) (fxor 150994944 (fxor (fxshl mode 16) (fx+ flags 64))) 0))
+           ((fx= cat 7) (if (and (fx= a-op 0) (fx< fdepth 3)) (fxor 150994944 (fxor (fxshl mode 16) (fx+ (fxor flags 8) 64))) 0))
            ((fx= cat 8) (fxor (fxshl 2 24) (fxor (fxshl mode 16) (fxand flags -2))))
            ((fx= cat 9) (if (fx= p-op 0) (fxor (fxshl 2 24) (fxor (fxshl mode 16) (fxand flags -2))) 0))
            ((fx= cat 10) (if (fx= (fxand flags 1) 0) (fxor (fxshl 2 24) (fxor (fxshl mode 16) flags)) 0))
            ((fx= cat 11) (fxor (fxshl 2 24) (fxor (fxshl mode 16) flags)))
            ((fx= cat 12) (if (and (fx= p-op 0) (fx= fm-op 0)) (fxor (fxshl 6 24) (fxor (fxshl mode 16) (fxor flags 32))) 0))
-           ((fx= cat 13) (if (fx= btn-op 0) (fxor (fxshl 1 24) (fxor (fxshl mode 16) (fxor (fxand flags -2) 16))) 0))
+           ((fx= cat 13) (if (fx= btn-op 0) (fxor 150994944 (fxor (fxshl mode 16) (fxor (fxand flags -2) 16))) 0))
            ((fx= cat 14)
             (if (and (fx= mode 6) (fx= p-op 0))
               (fxor (fxshl 1 24) (fxor (fxshl 8 16) (fxor (fxshl (fxand flags 222) 8) (fxand flags 32)))) 0))
@@ -483,7 +483,7 @@
            (t 0)))
         ((and (fx= mode 8) (fx= cat 23)) (fxor (fxshl 1 24) (fxor (fxshl 12 16) flags)))
         ((and (fx= mode 12) (fx= cat 24)) (fxor (fxshl 1 24) (fxor (fxshl 13 16) flags)))
-        ((and (fx= mode 13) (fx= cat 25)) (fxor (fxshl 1 24) (fxor (fxshl 14 16) (fxand flags 65313))))
+        ((and (fx= mode 13) (fx= cat 25)) (fxor 150994944 (fxor (fxshl 14 16) (fxand flags 65313))))
         ((and (fx= mode 1) (fx= cat 20)) (fxor (fxshl 1 24) (fxor (fxshl 2 16) flags)))
         ((and (fx= mode 2) (fx= cat 21)) (fxor (fxshl 5 24) (fxor (fxshl 3 16) flags)))
         ((and (fx= mode 3) (fx= cat 16)) (fxor (fxshl 2 24) (fxor (fxshl 3 16) flags)))
