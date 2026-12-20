@@ -1,0 +1,508 @@
+;;; Pure-Alien CAPSTONE-VTPM-V1 command handlers for Startup, Capability, RNG, Sessions,
+;;; Policies, Objects (CreatePrimary/Create/Load/ReadPublic/Unseal/EvictControl), and PCRs.
+
+(module kvm_unified_tpm_ops
+  (export CmdRes make-CmdRes CmdRes-rsp CmdRes-dev CmdRes-nv CmdRes-mutated
+          cmd-err cmd-ok
+          cmd-startup cmd-get-capability cmd-get-random cmd-start-auth-session cmd-flush-context
+          cmd-policy-pcr cmd-policy-secret cmd-policy-authvalue cmd-policy-commandcode
+          cmd-policy-or cmd-policy-get-digest
+          cmd-create-primary cmd-create cmd-load cmd-read-public cmd-unseal cmd-evict-control
+          cmd-pcr-extend cmd-pcr-read)
+
+  (import kvm_unified_tpm_state :as st)
+
+  ;; Uniform command execution result carrying response bytes, updated state, and NV mutation flag.
+  (struct CmdRes (rsp str) (dev st/TpmDev) (nv st/TpmNvState) (mutated bool))
+
+  ;; Result of parsing TPML_DIGEST list in PolicyOR.
+  (struct OrRes (ok bool) (matched bool) (digests str))
+
+  ;; Result of applying PCR_Extend digests.
+  (struct ExtRes (ok bool) (pcr str) (rc i64))
+
+  ;; Construct an error CmdRes with unchanged dev and nv state.
+  (def cmd-err ((dev st/TpmDev) (nv st/TpmNvState) (rc i64)) -> CmdRes
+    (make-CmdRes (st/build-err rc) dev nv nil))
+
+  ;; Construct a success CmdRes via st/build-rsp (updating session nonce/HMAC if needed).
+  (def cmd-ok ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth)
+               (handles str) (params str) (mut bool)) -> CmdRes !ffi
+    (let ((r (st/build-rsp dev cc auth handles params)))
+      (make-CmdRes (st/RspRes-rsp r) (st/RspRes-dev r) nv mut)))
+
+  ;; Collect matching persistent object handles >= prop (up to cap) for GetCapability.
+  (def- cap-persist-handles ((objs (vec st/TpmObj)) (prop i64) (cap i64) (i i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i 8) (fx>= (length acc) cap)) (reverse acc)
+      (let ((o (at objs i)))
+        (cap-persist-handles objs prop cap (fx+ i 1)
+          (if (and (st/TpmObj-used o) (fx>= (st/TpmObj-handle o) prop))
+            (cons (st/wr32 (st/TpmObj-handle o)) acc) acc)))))
+
+  ;; Collect matching NV handles >= prop (up to cap) for GetCapability.
+  (def- cap-nv-handles ((nvs (vec st/TpmNv)) (prop i64) (cap i64) (i i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i 16) (fx>= (length acc) cap)) (reverse acc)
+      (let ((n (at nvs i)))
+        (cap-nv-handles nvs prop cap (fx+ i 1)
+          (if (and (st/TpmNv-used n) (fx>= (st/TpmNv-handle n) prop))
+            (cons (st/wr32 (st/TpmNv-handle n)) acc) acc)))))
+
+  ;; Handle TPM2_Startup (reject duplicate Startup and SU_STATE; reset volatile PCRs/sessions/objs).
+  (def cmd-startup ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (cond
+      ((fx< (len params) 2) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+      ((st/TpmDev-started dev) (cmd-err dev nv (st/RC-INITIALIZE)))
+      (t
+       (let ((su (st/be16 params 0)))
+         (cond
+           ((fx= su 1) (cmd-err dev nv (st/RC-INITIALIZE)))
+           ((not (fx= su 0)) (cmd-err dev nv (st/RC-VALUE)))
+           (t
+            (let ((dev1 (st/TpmDev-with-started
+                          (st/TpmDev-with-pcr-update-ctr
+                            (st/TpmDev-with-sessions
+                              (st/TpmDev-with-trans-objs
+                                (st/TpmDev-with-pcrs dev (st/empty-pcrs))
+                                (vec-make 8 (st/empty-obj)))
+                              (vec-make 8 (st/empty-sess)))
+                            1)
+                          t)))
+              (cmd-ok dev1 nv cc auth "" "" nil))))))))
+
+  ;; Handle TPM2_GetCapability (TPM_CAP_HANDLES for 0x81/0x01 or property stub).
+  (def cmd-get-capability ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (if (fx< (len params) 12)
+      (cmd-err dev nv (st/RC-COMMAND-SIZE))
+      (let* ((cap (st/be32 params 0))
+             (prop (st/be32 params 4))
+             (cnt (st/be32 params 8))
+             (lim (if (fx> cnt 32) 32 cnt))
+             (body
+               (if (fx= cap 1)
+                 (let* ((ht (fxshr prop 24))
+                        (hs (cond
+                              ((fx= ht 129) (cap-persist-handles (st/TpmNvState-persist-objs nv) prop lim 0 nil))
+                              ((fx= ht 1) (cap-nv-handles (st/TpmNvState-nvs nv) prop lim 0 nil))
+                              (t nil))))
+                   (cat (bytes-byte 0) (st/wr32 cap) (st/wr32 (length hs)) (bytes-concat hs)))
+                 (cat (bytes-byte 0) (st/wr32 cap) (st/wr32 1) (st/wr32 prop) (st/wr32 0)))))
+        (cmd-ok dev nv cc auth "" body nil))))
+
+  ;; Handle TPM2_GetRandom (clamped to 64 bytes).
+  (def cmd-get-random ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (if (fx< (len params) 2)
+      (cmd-err dev nv (st/RC-COMMAND-SIZE))
+      (let* ((req0 (st/be16 params 0))
+             (req (if (fx> req0 64) 64 req0))
+             (rr (st/tpm-get-random dev req)))
+        (if (not (st/RngRes-ok rr))
+          (cmd-err dev nv (st/RC-FAILURE))
+          (cmd-ok (st/RngRes-dev rr) nv cc auth "" (cat (st/wr16 req) (st/RngRes-bytes rr)) nil)))))
+
+  ;; Pad a short caller nonce with trailing zero bytes to 32 bytes.
+  (def- pad32 ((s str)) -> str
+    (let ((n (len s)))
+      (if (fx>= n 32) (sub s 0 32) (cat s (st/zeros-str (fx- 32 n))))))
+
+  ;; Handle TPM2_StartAuthSession (HMAC or Policy session allocation with fresh 32B nonceTPM).
+  (def cmd-start-auth-session ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth) (params str))
+    -> CmdRes !ffi
+    (let ((plen (len params)))
+      (if (fx< plen 6)
+        (cmd-err dev nv (st/RC-COMMAND-SIZE))
+        (let ((nc-len (st/be16 params 0)))
+          (if (or (fx> nc-len 32) (fx> (fx+ 2 (fx+ nc-len 2)) plen))
+            (cmd-err dev nv (st/RC-SIZE))
+            (let* ((nc (sub params 2 (fx+ 2 nc-len)))
+                   (p1 (fx+ 2 nc-len))
+                   (salt-len (st/be16 params p1))
+                   (p2 (fx+ p1 (fx+ 2 salt-len))))
+              (if (fx> (fx+ p2 1) plen)
+                (cmd-err dev nv (st/RC-SIZE))
+                (let ((stype (byte params p2)))
+                  (if (and (not (fx= stype (st/SE-HMAC))) (not (fx= stype (st/SE-POLICY))))
+                    (cmd-err dev nv (st/RC-VALUE))
+                    (let ((slot (st/find-free-sess (st/TpmDev-sessions dev) 0)))
+                      (if (fx< slot 0)
+                        (cmd-err dev nv (st/RC-MEMORY))
+                        (let ((rr (st/tpm-get-random dev 32)))
+                          (if (not (st/RngRes-ok rr))
+                            (cmd-err dev nv (st/RC-FAILURE))
+                            (let* ((nt (st/RngRes-bytes rr))
+                                   (dev1 (st/RngRes-dev rr))
+                                   (sh (fx+ (if (fx= stype (st/SE-HMAC)) 33554432 50331648) slot))
+                                   (s (st/make-TpmSess t sh stype nt (pad32 nc) (st/zeros-str 32)
+                                                       0 nil nil nil 0 (st/zeros-str 3) (st/zeros-str 32)))
+                                   (dev2 (st/TpmDev-with-sessions dev1
+                                           (st/set-sess (st/TpmDev-sessions dev1) slot s))))
+                              (cmd-ok dev2 nv cc auth (st/wr32 sh) (cat (st/wr16 32) nt) nil)))))))))))))))
+
+  ;; Handle TPM2_FlushContext for a session or 0x80 transient object handle.
+  (def cmd-flush-context ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (params str)) -> CmdRes !ffi
+    (if (fx< (len params) 4)
+      (cmd-err dev nv (st/RC-COMMAND-SIZE))
+      (let* ((fh (st/be32 params 0))
+             (si (st/find-sess-slot dev fh))
+             (no-auth (st/make-TpmAuth nil -1 0)))
+        (cond
+          ((fx>= si 0)
+           (cmd-ok (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si (st/empty-sess)))
+                   nv cc no-auth "" "" nil))
+          ((fx= (fxshr fh 24) 128)
+           (let* ((f (st/find-obj-slot dev nv fh)) (oi (st/ObjSlot-idx f)))
+             (if (fx>= oi 0)
+               (cmd-ok (st/TpmDev-with-trans-objs dev (st/set-obj (st/TpmDev-trans-objs dev) oi (st/empty-obj)))
+                       nv cc no-auth "" "" nil)
+               (cmd-err dev nv (st/RC-HANDLE)))))
+          (t (cmd-err dev nv (st/RC-HANDLE)))))))
+
+  ;; Concatenate selected PCR digests (0..23) using 3-byte bitmap starting at mask-off in s.
+  (def- concat-selected-pcrs ((pcrs (vec str)) (s str) (mask-off i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i 24) (bytes-concat (reverse acc))
+      (let* ((b (byte s (fx+ mask-off (fxshr i 3))))
+             (hit (not (fx= (fxand b (fxshl 1 (fxand i 7))) 0))))
+        (concat-selected-pcrs pcrs s mask-off (fx+ i 1) (if hit (cons (at pcrs i) acc) acc)))))
+
+  ;; Handle TPM2_PolicyPCR (verify optional expected digest, snapshot PCR state, extend policyDigest).
+  (def cmd-policy-pcr ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                       (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h0))
+          (plen (len params)))
+      (cond
+        ((or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+         (cmd-err dev nv (st/RC-HANDLE)))
+        ((fx< plen 6) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+        (t
+         (let ((dlen (st/be16 params 0)))
+           (if (fx> (fx+ 2 (fx+ dlen 4)) plen)
+             (cmd-err dev nv (st/RC-SIZE))
+             (let* ((exp-dig (sub params 2 (fx+ 2 dlen)))
+                    (sel-off (fx+ 2 dlen))
+                    (sel-len (fx- plen sel-off))
+                    (sel-cnt (st/be32 params sel-off)))
+               (if (or (not (fx= sel-cnt 1)) (fx< sel-len 10))
+                 (cmd-err dev nv (st/RC-VALUE))
+                 (let ((bmsz (byte params (fx+ sel-off 6))))
+                   (if (or (fx< bmsz 3) (fx< sel-len (fx+ 7 bmsz)))
+                     (cmd-err dev nv (st/RC-VALUE))
+                     (let ((cur-dig (sha256 (concat-selected-pcrs (st/TpmDev-pcrs dev) params (fx+ sel-off 7) 0 nil))))
+                       (if (and (fx> dlen 0) (or (not (fx= dlen 32)) (not (st/ct-eq-bytes cur-dig exp-dig))))
+                         (cmd-err dev nv (st/RC-VALUE))
+                         (let* ((ps0 (at (st/TpmDev-sessions dev) si))
+                                (sel-bytes (sub params sel-off plen))
+                                (ndig (sha256 (cat (st/TpmSess-policy-digest ps0) (st/wr32 cc) sel-bytes cur-dig)))
+                                (ps1 (st/TpmSess-with-policy-digest
+                                       (st/TpmSess-with-pcr-dig-snap
+                                         (st/TpmSess-with-pcr-sel-mask
+                                           (st/TpmSess-with-pcr-update-ctr-snap
+                                             (st/TpmSess-with-pcr-checked ps0 t)
+                                             (st/TpmDev-pcr-update-ctr dev))
+                                           (sub params (fx+ sel-off 7) (fx+ sel-off 10)))
+                                         cur-dig)
+                                       ndig))
+                                (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si ps1))))
+                           (cmd-ok dev1 nv cc auth "" "" nil))))))))))))))
+
+  ;; Handle TPM2_PolicySecret (extend policyDigest with CC + authHandle Name, return null ticket).
+  (def cmd-policy-secret ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                          (auth st/TpmAuth)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h1)))
+      (if (or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+        (cmd-err dev nv (st/RC-HANDLE))
+        (let* ((ps0 (at (st/TpmDev-sessions dev) si))
+               (ndig (sha256 (cat (st/TpmSess-policy-digest ps0) (st/wr32 cc) (st/handle-name dev nv h0))))
+               (ps1 (st/TpmSess-with-policy-digest ps0 ndig))
+               (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si ps1)))
+               (out (cat (st/wr16 0) (st/wr16 32803) (st/wr32 (st/RH-NULL)) (st/wr16 0))))
+          (cmd-ok dev1 nv cc auth "" out nil)))))
+
+  ;; Handle TPM2_PolicyAuthValue.
+  (def cmd-policy-authvalue ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (auth st/TpmAuth)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h0)))
+      (if (or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+        (cmd-err dev nv (st/RC-HANDLE))
+        (let* ((ps0 (at (st/TpmDev-sessions dev) si))
+               (ndig (sha256 (cat (st/TpmSess-policy-digest ps0) (st/wr32 cc))))
+               (ps1 (st/TpmSess-with-policy-digest (st/TpmSess-with-policy-auth-value ps0 t) ndig))
+               (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si ps1))))
+          (cmd-ok dev1 nv cc auth "" "" nil)))))
+
+  ;; Handle TPM2_PolicyCommandCode.
+  (def cmd-policy-commandcode ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                               (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h0)))
+      (cond
+        ((or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+         (cmd-err dev nv (st/RC-HANDLE)))
+        ((fx< (len params) 4) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+        (t
+         (let* ((code (st/be32 params 0))
+                (ps0 (at (st/TpmDev-sessions dev) si))
+                (ndig (sha256 (cat (st/TpmSess-policy-digest ps0) (st/wr32 cc) (st/wr32 code))))
+                (ps1 (st/TpmSess-with-policy-digest
+                       (st/TpmSess-with-policy-cc-set (st/TpmSess-with-policy-cc ps0 code) t)
+                       ndig))
+                (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si ps1))))
+           (cmd-ok dev1 nv cc auth "" "" nil))))))
+
+  ;; Parse TPML_DIGEST list for PolicyOR; returns OrRes.
+  (def- parse-or-digests ((params str) (p i64) (plen i64) (rem i64) (cur-dig str)
+                          (matched bool) (acc (list str))) -> OrRes
+    (cond
+      ((fx<= rem 0) (make-OrRes t matched (bytes-concat (reverse acc))))
+      ((fx> (fx+ p 2) plen) (make-OrRes nil nil ""))
+      (t
+       (let ((dl (st/be16 params p)))
+         (if (fx> (fx+ p (fx+ 2 dl)) plen) (make-OrRes nil nil "")
+           (let* ((d (sub params (fx+ p 2) (fx+ p (fx+ 2 dl))))
+                  (m (or matched (and (fx= dl 32) (st/ct-eq-bytes d cur-dig)))))
+             (parse-or-digests params (fx+ p (fx+ 2 dl)) plen (fx- rem 1) cur-dig m (cons d acc))))))))
+
+  ;; Handle TPM2_PolicyOR.
+  (def cmd-policy-or ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                      (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h0))
+          (plen (len params)))
+      (cond
+        ((or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+         (cmd-err dev nv (st/RC-HANDLE)))
+        ((fx< plen 4) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+        (t
+         (let* ((ps0 (at (st/TpmDev-sessions dev) si))
+                (cnt (st/be32 params 0))
+                (pr (parse-or-digests params 4 plen cnt (st/TpmSess-policy-digest ps0) nil nil)))
+           (cond
+             ((not (OrRes-ok pr)) (cmd-err dev nv (st/RC-SIZE)))
+             ((not (OrRes-matched pr)) (cmd-err dev nv (st/RC-VALUE)))
+             (t
+              (let* ((ndig (sha256 (cat (st/zeros-str 32) (st/wr32 cc) (OrRes-digests pr))))
+                     (ps1 (st/TpmSess-with-policy-digest ps0 ndig))
+                     (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si ps1))))
+                (cmd-ok dev1 nv cc auth "" "" nil)))))))))
+
+  ;; Handle TPM2_PolicyGetDigest.
+  (def cmd-policy-get-digest ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (auth st/TpmAuth)) -> CmdRes !ffi
+    (let ((si (st/find-sess-slot dev h0)))
+      (if (or (fx< si 0) (not (fx= (st/TpmSess-sess-type (at (st/TpmDev-sessions dev) si)) (st/SE-POLICY))))
+        (cmd-err dev nv (st/RC-HANDLE))
+        (cmd-ok dev nv cc auth "" (cat (st/wr16 32) (st/TpmSess-policy-digest (at (st/TpmDev-sessions dev) si))) nil))))
+
+  ;; Construct a TpmObj from parsed pub_area and sensitive bytes.
+  (def- make-loaded-obj ((handle i64) (parent i64) (pub str) (sens str)) -> st/TpmObj
+    (let* ((alg (st/be16 pub 0))
+           (nalg (st/be16 pub 2))
+           (attrs (st/be32 pub 4))
+           (pol-len (st/be16 pub 8))
+           (pol (if (and (fx<= pol-len 32) (fx<= (fx+ 10 pol-len) (len pub)))
+                  (sub pub 10 (fx+ 10 pol-len)) "")))
+      (st/make-TpmObj t handle parent alg nalg attrs pol pub (st/compute-obj-name pub) sens)))
+
+  ;; Handle TPM2_CreatePrimary.
+  (def cmd-create-primary ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                           (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((plen (len params)))
+      (if (fx< plen 2) (cmd-err dev nv (st/RC-SIZE))
+        (let ((slen (st/be16 params 0)))
+          (if (fx> (fx+ 2 (fx+ slen 2)) plen) (cmd-err dev nv (st/RC-SIZE))
+            (let* ((p1 (fx+ 2 slen))
+                   (publen (st/be16 params p1))
+                   (p2 (fx+ p1 2)))
+              (if (or (fx< publen 12) (fx> publen 256) (fx> (fx+ p2 publen) plen))
+                (cmd-err dev nv (st/RC-SIZE))
+                (let ((slot (st/find-free-obj (st/TpmDev-trans-objs dev) 0)))
+                  (if (fx< slot 0) (cmd-err dev nv (st/RC-MEMORY))
+                    (let* ((pub (sub params p2 (fx+ p2 publen)))
+                           (oh (fx+ 2147483648 slot))
+                           (o (make-loaded-obj oh h0 pub ""))
+                           (dev1 (st/TpmDev-with-trans-objs dev (st/set-obj (st/TpmDev-trans-objs dev) slot o)))
+                           (out (cat (st/wr16 publen) pub (st/wr16 0) (st/wr16 32) (st/zeros-str 32)
+                                     (st/wr16 32801) (st/wr32 h0) (st/wr16 0) (st/wr16 34) (st/TpmObj-name o))))
+                      (cmd-ok dev1 nv cc auth (st/wr32 oh) out nil)))))))))))
+
+  ;; Extract sensitive data from TPMS_SENSITIVE_CREATE (userAuth 2B || data 2B).
+  (def- extract-sens-data ((sp str)) -> str
+    (let ((n (len sp)))
+      (if (fx< n 4) ""
+        (let ((ual (st/be16 sp 0)))
+          (if (fx> (fx+ 2 (fx+ ual 2)) n) ""
+            (let ((dl (st/be16 sp (fx+ 2 ual))))
+              (if (or (fx> dl 128) (fx> (fx+ 4 (fx+ ual dl)) n)) ""
+                (sub sp (fx+ 4 ual) (fx+ 4 (fx+ ual dl))))))))))
+
+  ;; Handle TPM2_Create (wrap secret in "VPRV" || u16(len) || data).
+  (def cmd-create ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                   (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((pf (st/find-obj-slot dev nv h0))
+          (plen (len params)))
+      (cond
+        ((fx< (st/ObjSlot-idx pf) 0) (cmd-err dev nv (st/RC-HANDLE)))
+        ((fx< plen 2) (cmd-err dev nv (st/RC-SIZE)))
+        (t
+         (let ((slen (st/be16 params 0)))
+           (if (fx> (fx+ 2 (fx+ slen 2)) plen) (cmd-err dev nv (st/RC-SIZE))
+             (let* ((sec (extract-sens-data (sub params 2 (fx+ 2 slen))))
+                    (p1 (fx+ 2 slen))
+                    (publen (st/be16 params p1))
+                    (p2 (fx+ p1 2)))
+               (if (or (fx< publen 12) (fx> publen 256) (fx> (fx+ p2 publen) plen))
+                 (cmd-err dev nv (st/RC-SIZE))
+                 (let* ((pub (sub params p2 (fx+ p2 publen)))
+                        (priv (cat "VPRV" (st/wr16 (len sec)) sec))
+                        (out (cat (st/wr16 (len priv)) priv (st/wr16 publen) pub
+                                  (st/wr16 0) (st/wr16 32) (st/zeros-str 32)
+                                  (st/wr16 32801) (st/wr32 (st/RH-OWNER)) (st/wr16 0))))
+                   (cmd-ok dev nv cc auth "" out nil))))))))))
+
+  ;; Handle TPM2_Load (unwrap "VPRV" private blob into a transient 0x80xxxxxx object slot).
+  (def cmd-load ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                 (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((pf (st/find-obj-slot dev nv h0))
+          (plen (len params)))
+      (cond
+        ((fx< (st/ObjSlot-idx pf) 0) (cmd-err dev nv (st/RC-HANDLE)))
+        ((fx< plen 2) (cmd-err dev nv (st/RC-SIZE)))
+        (t
+         (let ((privlen (st/be16 params 0)))
+           (if (or (fx< privlen 6) (fx> (fx+ 2 (fx+ privlen 2)) plen))
+             (cmd-err dev nv (st/RC-SIZE))
+             (let ((priv (sub params 2 (fx+ 2 privlen))))
+               (if (not (equal (sub priv 0 4) "VPRV"))
+                 (cmd-err dev nv (st/RC-VALUE))
+                 (let ((seclen (st/be16 priv 4)))
+                   (if (or (fx> seclen 128) (not (fx= (fx+ 6 seclen) privlen)))
+                     (cmd-err dev nv (st/RC-VALUE))
+                     (let* ((p1 (fx+ 2 privlen))
+                            (publen (st/be16 params p1))
+                            (p2 (fx+ p1 2)))
+                       (if (or (fx< publen 12) (fx> publen 256) (fx> (fx+ p2 publen) plen))
+                         (cmd-err dev nv (st/RC-SIZE))
+                         (let ((slot (st/find-free-obj (st/TpmDev-trans-objs dev) 0)))
+                           (if (fx< slot 0) (cmd-err dev nv (st/RC-MEMORY))
+                             (let* ((pub (sub params p2 (fx+ p2 publen)))
+                                    (oh (fx+ 2147483648 slot))
+                                    (o (make-loaded-obj oh h0 pub (sub priv 6 privlen)))
+                                    (dev1 (st/TpmDev-with-trans-objs dev
+                                            (st/set-obj (st/TpmDev-trans-objs dev) slot o))))
+                               (cmd-ok dev1 nv cc auth (st/wr32 oh)
+                                       (cat (st/wr16 34) (st/TpmObj-name o)) nil))))))))))))))))
+
+  ;; Handle TPM2_ReadPublic.
+  (def cmd-read-public ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (auth st/TpmAuth)) -> CmdRes !ffi
+    (let* ((f (st/find-obj-slot dev nv h0)) (idx (st/ObjSlot-idx f)))
+      (if (fx< idx 0)
+        (cmd-err dev nv (st/RC-HANDLE-1))
+        (let* ((o (at (if (st/ObjSlot-persist f) (st/TpmNvState-persist-objs nv) (st/TpmDev-trans-objs dev)) idx))
+               (pub (st/TpmObj-pub-area o))
+               (nm (st/TpmObj-name o))
+               (out (cat (st/wr16 (len pub)) pub (st/wr16 34) nm (st/wr16 34) nm)))
+          (cmd-ok dev nv cc auth "" out nil)))))
+
+  ;; Handle TPM2_Unseal with full PolicyPCR freshness, PolicyCommandCode, and policyDigest checks.
+  (def cmd-unseal ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (auth st/TpmAuth)) -> CmdRes !ffi
+    (let* ((f (st/find-obj-slot dev nv h0)) (idx (st/ObjSlot-idx f)))
+      (if (fx< idx 0)
+        (cmd-err dev nv (st/RC-HANDLE-1))
+        (let* ((o (at (if (st/ObjSlot-persist f) (st/TpmNvState-persist-objs nv) (st/TpmDev-trans-objs dev)) idx))
+               (pol (st/TpmObj-auth-policy o))
+               (sidx (st/TpmAuth-sess-idx auth)))
+          (if (fx> (len pol) 0)
+            (if (fx< sidx 0)
+              (cmd-err dev nv (st/RC-POLICY-FAIL))
+              (let ((s (at (st/TpmDev-sessions dev) sidx)))
+                (cond
+                  ((not (fx= (st/TpmSess-sess-type s) (st/SE-POLICY))) (cmd-err dev nv (st/RC-POLICY-FAIL)))
+                  ((and (st/TpmSess-policy-cc-set s) (not (fx= (st/TpmSess-policy-cc s) cc)))
+                   (cmd-err dev nv (st/RC-POLICY-CC)))
+                  ((not (st/check-policy-pcr dev s)) (cmd-err dev nv (st/RC-PCR-CHANGED)))
+                  ((or (not (fx= (len pol) 32)) (not (st/ct-eq-bytes (st/TpmSess-policy-digest s) pol)))
+                   (cmd-err dev nv (st/RC-POLICY-FAIL)))
+                  (t (cmd-ok dev nv cc auth "" (cat (st/wr16 (len (st/TpmObj-sens-data o)))
+                                                    (st/TpmObj-sens-data o)) nil)))))
+            (cmd-ok dev nv cc auth "" (cat (st/wr16 (len (st/TpmObj-sens-data o)))
+                                           (st/TpmObj-sens-data o)) nil))))))
+
+  ;; Handle TPM2_EvictControl (persist 0x80->0x81 or evict 0x81 with owner session + handle checks).
+  (def cmd-evict-control ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                          (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (cond
+      ((fx< (len params) 4) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+      ((not (fx= h0 (st/RH-OWNER))) (cmd-err dev nv (st/RC-HANDLE)))
+      ((not (st/TpmAuth-has-sess auth)) (cmd-err dev nv (st/RC-NV-AUTHORIZATION)))
+      (t
+       (let ((pers-h (st/be32 params 0)))
+         (cond
+           ((not (fx= (fxshr pers-h 24) 129)) (cmd-err dev nv (st/RC-HANDLE)))
+           ((fx= (fxshr h1 24) 129)
+            (if (not (fx= pers-h h1))
+              (cmd-err dev nv (st/RC-HANDLE))
+              (let* ((f (st/find-obj-slot dev nv h1)) (idx (st/ObjSlot-idx f)))
+                (if (fx< idx 0) (cmd-err dev nv (st/RC-HANDLE))
+                  (let ((nv1 (st/TpmNvState-with-persist-objs nv
+                               (st/set-obj (st/TpmNvState-persist-objs nv) idx (st/empty-obj)))))
+                    (cmd-ok dev nv1 cc auth "" "" t))))))
+           (t
+            (let* ((f (st/find-obj-slot dev nv h1)) (ti (st/ObjSlot-idx f)))
+              (cond
+                ((fx< ti 0) (cmd-err dev nv (st/RC-HANDLE)))
+                ((fx>= (st/ObjSlot-idx (st/find-obj-slot dev nv pers-h)) 0) (cmd-err dev nv (st/RC-NV-DEFINED)))
+                (t
+                 (let ((slot (st/find-free-obj (st/TpmNvState-persist-objs nv) 0)))
+                   (if (fx< slot 0) (cmd-err dev nv (st/RC-MEMORY))
+                     (let* ((to (at (st/TpmDev-trans-objs dev) ti))
+                            (po (st/TpmObj-with-handle to pers-h))
+                            (nv1 (st/TpmNvState-with-persist-objs nv
+                                   (st/set-obj (st/TpmNvState-persist-objs nv) slot po))))
+                       (cmd-ok dev nv1 cc auth "" "" t)))))))))))))
+
+  ;; Extend one PCR across cnt SHA-256 digests in params; returns ExtRes.
+  (def- extend-pcr-loop ((params str) (p i64) (plen i64) (rem i64) (cur str)) -> ExtRes
+    (cond
+      ((fx<= rem 0) (make-ExtRes t cur 0))
+      ((fx> (fx+ p 2) plen) (make-ExtRes nil cur (st/RC-SIZE)))
+      (t
+       (let ((alg (st/be16 params p)))
+         (if (or (not (fx= alg (st/ALG-SHA256))) (fx> (fx+ p 34) plen))
+           (make-ExtRes nil cur (st/RC-VALUE))
+           (extend-pcr-loop params (fx+ p 34) plen (fx- rem 1)
+                            (sha256 (cat cur (sub params (fx+ p 2) (fx+ p 34))))))))))
+
+  ;; Handle TPM2_PCR_Extend.
+  (def cmd-pcr-extend ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                       (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (cond
+      ((fx>= h0 24) (cmd-err dev nv (st/RC-HANDLE)))
+      ((fx< (len params) 4) (cmd-err dev nv (st/RC-COMMAND-SIZE)))
+      (t
+       (let* ((cnt (st/be32 params 0))
+              (r (extend-pcr-loop params 4 (len params) cnt (at (st/TpmDev-pcrs dev) h0))))
+         (if (not (ExtRes-ok r))
+           (cmd-err dev nv (ExtRes-rc r))
+           (let ((dev1 (st/TpmDev-with-pcr-update-ctr
+                         (st/TpmDev-with-pcrs dev (st/set-pcr (st/TpmDev-pcrs dev) h0 (ExtRes-pcr r)))
+                         (if (fx> cnt 0) (fx+ (st/TpmDev-pcr-update-ctr dev) 1)
+                           (st/TpmDev-pcr-update-ctr dev)))))
+             (cmd-ok dev1 nv cc auth "" "" nil)))))))
+
+  ;; Collect selected PCR 2B digests for TPM2_PCR_Read; returns (cons count bytes).
+  (def- read-pcrs-loop ((pcrs (vec str)) (params str) (i i64) (cnt i64) (acc (list str))) -> (pair i64 str)
+    (if (fx>= i 24) (cons cnt (bytes-concat (reverse acc)))
+      (let* ((b (byte params (fx+ 7 (fxshr i 3))))
+             (hit (not (fx= (fxand b (fxshl 1 (fxand i 7))) 0))))
+        (read-pcrs-loop pcrs params (fx+ i 1)
+                        (if hit (fx+ cnt 1) cnt)
+                        (if hit (cons (cat (st/wr16 32) (at pcrs i)) acc) acc)))))
+
+  ;; Handle TPM2_PCR_Read.
+  (def cmd-pcr-read ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (auth st/TpmAuth) (params str)) -> CmdRes !ffi
+    (let ((plen (len params)))
+      (if (fx< plen 10) (cmd-err dev nv (st/RC-COMMAND-SIZE))
+        (let ((sel-cnt (st/be32 params 0))
+              (bmsz (byte params 6)))
+          (if (or (not (fx= sel-cnt 1)) (fx< bmsz 3) (fx> bmsz 4) (fx< plen (fx+ 7 bmsz)))
+            (cmd-err dev nv (st/RC-VALUE))
+            (let* ((pr (read-pcrs-loop (st/TpmDev-pcrs dev) params 0 0 nil))
+                   (out (cat (st/wr32 (st/TpmDev-pcr-update-ctr dev))
+                             (sub params 0 (fx+ 7 bmsz))
+                             (st/wr32 (car pr))
+                             (cdr pr))))
+              (cmd-ok dev nv cc auth "" out nil))))))))

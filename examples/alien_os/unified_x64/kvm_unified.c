@@ -1,21 +1,8 @@
-/* kvm_unified: rootless multi-vCPU /dev/kvm VMM for the AlienOS unified kernel (Linux + C11 only).
- *
- * Machine: 64 MiB of RAM, 1..4 vCPUs (one host thread each) on the in-kernel irqchip (KVM_CREATE_IRQCHIP: LAPICs,
- * IOAPIC, PIC), so the guest's INIT-SIPI-SIPI, LAPIC timers, IPIs and IOAPIC routing are all delivered by KVM.
- * The BSP enters through Xen PVH (flat 32-bit protected mode, EBX = hvm_start_info with "cpus=N tsc_khz=K").
- * Devices: polled COM1 (scripted or interactive), shutdown on port 0x604, a virtio-mmio v2 block device at
- * 0xd0001000 backed by --disk (GSI 16) and a virtio-mmio v2 network device at 0xd0000000 on a Unix socketpair
- * (GSI 17) whose host end optionally echoes every frame (--net-echo). Both devices may only touch the DMA
- * aperture [G_DMA, G_DMA + G_DMA_LEN) and complete requests by raising KVM_IRQ_LINE.
- *
- * Usage: kvm_unified --kernel ELF [--cpus N] [--disk FILE] [--net-echo] [--pin C0,C1,..]
- *                    [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]
- *                    [--scanout-ppm FILE] [--input-event T:C:V] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]
- * Exit 0 after a clean guest poweroff, 1 on any failure (ELF, disk, and script are O_NONBLOCK regular files
- * validated before the KVM device opens), 2 with Usage: on bad/repeated/conflicting options, 77 when the KVM
- * device is missing, denied, or not a KVM device. */
+/* kvm_unified: thin C-ABI KVM/VirtIO/CRB runtime shims for the AlienOS unified kernel VMM.
+ * CLI parsing, ELF64/PVH validation, CAPSTONE-VTPM-V1 command execution, host VirtIO-Net
+ * L2-echo/UDP-peer wire handling, and main event-loop orchestration live in Pure Alien
+ * (kvm_unified_{main,cli,elf,wire,tpm,tpm_ops,tpm_state}.aln). */
 #define _GNU_SOURCE
-#include <elf.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -24,6 +11,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -53,14 +41,11 @@ typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms, mask_smap, mask_umip;
     int capstone, inject_blk_stall_ms, inject_stale_blk_worker;
     int input_delay_ms, tab_delay_ms, inject_gpu_stall_ms, inject_inp_overflow;
-    int net_udp_peer, net_peer_silent, inject_net_tx_hold;
-    uint8_t udp_peer_ip[4];
-    uint16_t udp_peer_port;
-    const char *kernel, *disk, *script_path, *script_text, *scanout_ppm, *kvm_dev;
-    const char *floor_file, *capstone_test;
-    const char *tpm_file, *tpm_seed;
-    int inject_tpm_timeout, inject_tpm_tamper, inject_tpm_dirsync_fail, inject_tpm_stall_ms;
-    int afs_sector_model;
+    int net_udp_peer, inject_net_tx_hold, afs_sector_model;
+    uint64_t capstone_test_id;
+    char kernel_buf[PATH_MAX], disk_buf[PATH_MAX], ppm_buf[PATH_MAX];
+    char kvm_dev_buf[PATH_MAX], floor_buf[PATH_MAX], captest_buf[64];
+    const char *kernel, *disk, *scanout_ppm, *kvm_dev, *floor_file, *capstone_test;
     InpEv inp_evs[MAX_INP_EVENTS];
     int inp_ev_cnt;
 } Opts;
@@ -81,14 +66,14 @@ typedef struct {
     size_t line_len;
 } Com1;
 typedef struct {
-    int kvm, vm, ncpu;
+    int kvm, vm, ncpu, stop_evt_fd, host_net_fd;
     int vcpu[MAX_CPUS];
     struct kvm_run *run[MAX_CPUS];
     size_t run_size;
-    pthread_t thread[MAX_CPUS];
+    pthread_t thread[MAX_CPUS], bt, rt, ct;
     pthread_barrier_t start;
     uint8_t *ram;
-    uint64_t tsc_khz;
+    uint64_t tsc_khz, start_ns;
     atomic_int stop, stop_ready, exit_code;
     char why[256];
 } Vm;
@@ -154,75 +139,12 @@ static Net net;
 static Gpu gpu;
 static Inp inp;
 static FloorDev floor_dev;
-static atomic_ullong echoed, udp_peer_rx;
 static atomic_int stall_injected, stale_worker_injected, gpu_stall_injected, net_tx_hold_injected, net_gpa_checked;
 static uint64_t kimg_size;
 static uint8_t kimg_sha256[32];
 static uint64_t vm_main_start_ns;
 
-/* ---- Self-contained SHA-256 & CRC32C (zero external dependencies) ---- */
-static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
-
-static void sha256_block(uint32_t st[8], const uint8_t blk64[64]) {
-    static const uint32_t k[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i)
-        w[i] = ((uint32_t)blk64[4 * i] << 24) | ((uint32_t)blk64[4 * i + 1] << 16) |
-               ((uint32_t)blk64[4 * i + 2] << 8) | (uint32_t)blk64[4 * i + 3];
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + k[i] + w[i];
-        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
-    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
-}
-
-static void sha256_buf(const uint8_t *data, size_t len, uint8_t out[32]) {
-    uint32_t st[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-    size_t pos = 0;
-    while (len - pos >= 64) {
-        sha256_block(st, data + pos);
-        pos += 64;
-    }
-    uint8_t tail[128];
-    memset(tail, 0, sizeof tail);
-    size_t rem = len - pos;
-    if (rem) memcpy(tail, data + pos, rem);
-    tail[rem] = 0x80u;
-    size_t total = rem < 56 ? 64 : 128;
-    uint64_t bits = (uint64_t)len * 8ull;
-    for (int i = 0; i < 8; ++i) tail[total - 8 + (size_t)i] = (uint8_t)(bits >> (56 - 8 * i));
-    sha256_block(st, tail);
-    if (total == 128) sha256_block(st, tail + 64);
-    for (int i = 0; i < 8; ++i) {
-        out[4 * i] = (uint8_t)(st[i] >> 24);
-        out[4 * i + 1] = (uint8_t)(st[i] >> 16);
-        out[4 * i + 2] = (uint8_t)(st[i] >> 8);
-        out[4 * i + 3] = (uint8_t)st[i];
-    }
-}
-
+/* Castagnoli CRC32C for FloorPort MMIO atomic advance. */
 static uint32_t crc32c_buf(const uint8_t *data, size_t len) {
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < len; ++i) {
@@ -230,72 +152,6 @@ static uint32_t crc32c_buf(const uint8_t *data, size_t len) {
         for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
     }
     return ~crc;
-}
-
-static uint64_t capstone_test_id(const char *name) {
-    if (!name || !name[0]) return 0;
-    if (!strcmp(name, "pos") || !strcmp(name, "wave1-pos")) return 1;
-    if (!strcmp(name, "v21_w2_100")) return 2100;
-    if (!strcmp(name, "v21_w2_101")) return 2101;
-    if (!strcmp(name, "v21_w2_102")) return 2102;
-    if (!strcmp(name, "v21_w2_103")) return 2103;
-    if (!strcmp(name, "v21_w2_104")) return 2104;
-    if (!strcmp(name, "v21_w2_105")) return 2105;
-    if (!strcmp(name, "v21_pq_reject")) return 2106;
-    if (!strcmp(name, "v21_b4_ring3")) return 2107;
-    if (!strcmp(name, "neg1")) return 101;
-    if (!strcmp(name, "neg2")) return 102;
-    if (!strcmp(name, "neg3")) return 103;
-    if (!strcmp(name, "neg3b_lock")) return 132;
-    if (!strcmp(name, "neg3c")) return 133;
-    if (!strcmp(name, "neg3c_w2")) return 134;
-    if (!strcmp(name, "neg4")) return 104;
-    if (!strcmp(name, "neg4_gpu")) return 141;
-    if (!strcmp(name, "neg4_gpu_stall")) return 142;
-    if (!strcmp(name, "neg5")) return 105;
-    if (!strcmp(name, "neg5_cap32")) return 151;
-    if (!strcmp(name, "neg5_consent")) return 152;
-    if (!strcmp(name, "neg5_nogesture")) return 153;
-    if (!strcmp(name, "neg5c_net")) return 154;
-    if (!strcmp(name, "neg6")) return 106;
-    if (!strcmp(name, "neg6_ssrf")) return 161;
-    if (!strcmp(name, "neg6_cls2")) return 162;
-    if (!strcmp(name, "neg7")) return 107;
-    if (!strcmp(name, "neg7d")) return 174;
-    if (!strcmp(name, "neg7d_ipc")) return 175;
-    if (!strcmp(name, "neg7d_mc")) return 176;
-    if (!strcmp(name, "neg7_net")) return 177;
-    if (!strcmp(name, "neg7_silent")) return 178;
-    if (!strcmp(name, "neg7_txhold")) return 179;
-    if (!strcmp(name, "neg8")) return 108;
-    if (!strcmp(name, "neg8_blk")) return 181;
-    if (!strcmp(name, "neg8_stale")) return 182;
-    if (!strcmp(name, "neg8_stall")) return 183;
-    if (!strcmp(name, "neg8_nic")) return 184;
-    if (!strcmp(name, "neg9")) return 109;
-    if (!strcmp(name, "neg9_smp")) return 191;
-    if (!strcmp(name, "bench_b3")) return 192;
-    if (!strcmp(name, "afs_ops")) return 193;
-    if (!strcmp(name, "afs_cut")) return 194;
-    if (!strcmp(name, "afs_compact")) return 195;
-    if (!strcmp(name, "afs_reboot")) return 196;
-    if (!strcmp(name, "afs_sector")) return 197;
-    if (!strcmp(name, "afs_sector2")) return 198;
-    if (!strcmp(name, "afs_auth")) return 199;
-    if (!strcmp(name, "afs_picker")) return 200;
-    if (!strcmp(name, "afs_picker_live")) return 207;
-    if (!strcmp(name, "afs_pcut_a")) return 208;
-    if (!strcmp(name, "afs_pcut_b")) return 209;
-    if (!strcmp(name, "afs_pcut_rec")) return 210;
-    if (!strcmp(name, "afs_pcut_verify")) return 211;
-    if (!strcmp(name, "afs_cut1_smp")) return 212;
-    if (!strcmp(name, "neg10a_spike")) return 201;
-    if (!strcmp(name, "neg10a_crb")) return 202;
-    if (!strcmp(name, "neg10a_pcr12")) return 203;
-    if (!strcmp(name, "neg10a_pcr13")) return 204;
-    if (!strcmp(name, "neg10a_lattice")) return 205;
-    if (!strcmp(name, "neg10a_wire26")) return 206;
-    return 0;
 }
 
 static void on_kick(int sig) { (void)sig; }
@@ -313,6 +169,11 @@ static void vm_finish(int code, const char *why) {
     for (int i = 0; i < vm.ncpu; ++i)
         if (vm.thread[i]) pthread_kill(vm.thread[i], SIGUSR1);
     atomic_store_explicit(&vm.stop_ready, 1, memory_order_release);
+    if (vm.stop_evt_fd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(vm.stop_evt_fd, &one, sizeof one);
+        (void)wr;
+    }
 }
 static void pin_self(int cpu) {
     if (cpu < 0) return;
@@ -325,19 +186,11 @@ static void pin_self(int cpu) {
     }
 }
 
-/* ---- ELF64 loader: PT_LOAD by physical address, W^X and overlap checks, PVH entry from the Xen note ----
- * The image is read once into a host malloc buffer (O_NONBLOCK regular-file check, no mmap that concurrent
- * truncation could SIGBUS) and validated completely before /dev/kvm is opened; elf_copy runs only after KVM
- * allocates guest RAM. */
+/* ---- Pre-validated ELF64 image buffer staged by Pure-Alien kvm_unified_elf.aln ---- */
 #define ELF_MAX_PHDRS 64
-#define ELF_MAX_BYTES (G_RAM_SIZE + 0x100000ull)
-#define XEN_ELFNOTE_PHYS32_ENTRY 18u
-
 typedef struct {
-    uint64_t lo, hi, file_hi, pg_lo, pg_hi, off;
-    uint32_t flags;
+    uint64_t lo, file_hi, off;
 } ElfSpan;
-
 typedef struct {
     uint8_t *img;
     uint64_t size, entry;
@@ -347,132 +200,56 @@ typedef struct {
 
 static ElfImage kimg;
 
-static const char *elf_read(const char *path, ElfImage *k) {
+int ku_read_reg_file(const char *path, uint64_t min_sz, uint64_t max_sz, void **out_ptr, int64_t *out_len) {
+    *out_ptr = NULL;
+    *out_len = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) return -1;
     struct stat st;
-    if (fd < 0) return "cannot open the kernel image";
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
-        (uint64_t)st.st_size > ELF_MAX_BYTES) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size < min_sz || (uint64_t)st.st_size > max_sz) {
         close(fd);
-        return "kernel image is not a regular file of a plausible size";
+        return -2;
     }
-    k->size = (uint64_t)st.st_size;
-    k->img = malloc((size_t)k->size);
-    size_t done = 0;
-    while (k->img && done < k->size) {
-        ssize_t n = read(fd, k->img + done, (size_t)k->size - done);
+    size_t want = (size_t)st.st_size, done = 0;
+    uint8_t *buf = malloc(want + 1);
+    while (buf && done < want) {
+        ssize_t n = read(fd, buf + done, want - done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         done += (size_t)n;
     }
     close(fd);
-    return k->img && done == k->size ? NULL : "short read of the kernel image";
-}
-static const char *elf_scan_notes(ElfImage *k, uint64_t off, uint64_t n, uint64_t al, int *found) {
-    const uint8_t *img = k->img;
-    uint64_t end = off + n;
-    for (uint64_t p = off; p < end;) {
-        if (end - p < 12) return "truncated ELF note header";
-        uint32_t nsz, dsz, type;
-        memcpy(&nsz, img + p, 4);
-        memcpy(&dsz, img + p + 4, 4);
-        memcpy(&type, img + p + 8, 4);
-        uint64_t name = p + 12, nspan = ((uint64_t)nsz + al - 1) & ~(al - 1);
-        uint64_t dspan = ((uint64_t)dsz + al - 1) & ~(al - 1);
-        if (nspan > end - name || dspan > end - name - nspan) return "truncated ELF note payload";
-        uint64_t desc = name + nspan;
-        if (nsz == 4 && !memcmp(img + name, "Xen", 4) && type == XEN_ELFNOTE_PHYS32_ENTRY) {
-            uint32_t e;
-            if (dsz != sizeof e) return "invalid PVH entry size";
-            memcpy(&e, img + desc, sizeof e);
-            if (*found && k->entry != e) return "conflicting PVH entries";
-            k->entry = e;
-            *found = 1;
-        }
-        p = desc + dspan;
+    if (!buf || done != want) {
+        free(buf);
+        return -3;
     }
-    return NULL;
+    buf[want] = 0;
+    *out_ptr = buf;
+    *out_len = (int64_t)want;
+    return 0;
 }
-static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, int nspans, ElfSpan *s) {
-    memset(s, 0, sizeof *s);
-    if (ph->p_filesz > ph->p_memsz) return "PT_LOAD filesz > memsz";
-    if (ph->p_flags & ~(uint32_t)(PF_R | PF_W | PF_X)) return "PT_LOAD has unsupported p_flags bits";
-    if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) return "W+X PT_LOAD segment";
-    if (!ph->p_memsz) return NULL;
-    if (!(ph->p_flags & PF_R)) return "PT_LOAD without PF_R";
-    if (ph->p_align < 0x1000ull || (ph->p_align & (ph->p_align - 1)))
-        return "PT_LOAD p_align is not a power of two >= 4096";
-    if ((ph->p_offset ^ ph->p_vaddr) & (ph->p_align - 1))
-        return "PT_LOAD p_offset not congruent to p_vaddr modulo p_align";
-    uint64_t a = ph->p_paddr;
-    if (a < 0x1000ull) return "PT_LOAD below page 0x1000";
-    if (ph->p_vaddr != a) return "PT_LOAD not identity-linked (p_vaddr != p_paddr)";
-    if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a) return "PT_LOAD out of guest RAM";
-    uint64_t end = a + ph->p_memsz;
-    if (a < G_PVH_END && end > G_PVH_INFO) return "PT_LOAD overlaps the PVH start_info page";
-    if (a < G_DMA + G_DMA_LEN && end > G_DMA) return "PT_LOAD overlaps the virtio DMA region";
-    if (end > G_POOL) return "PT_LOAD beyond the kernel image window (domain pool)";
-    s->lo = a;
-    s->hi = end;
-    s->file_hi = a + ph->p_filesz;
-    s->pg_lo = a & ~0xfffull;
-    s->pg_hi = (end + 0xfffull) & ~0xfffull;
-    s->off = ph->p_offset;
-    s->flags = ph->p_flags;
-    for (int j = 0; j < nspans; ++j) {
-        if (s->lo < spans[j].hi && spans[j].lo < s->hi) return "overlapping PT_LOAD segments";
-        if (s->pg_lo < spans[j].pg_hi && spans[j].pg_lo < s->pg_hi && ((s->flags ^ spans[j].flags) & (PF_W | PF_X)))
-            return "PT_LOAD segments with different W/X permissions share a 4 KiB page";
+void ku_free_buf(void *p) { free(p); }
+void ku_kimg_reset(void) {
+    free(kimg.img);
+    memset(&kimg, 0, sizeof kimg);
+}
+void ku_kimg_set(void *img, uint64_t size, uint64_t entry) {
+    kimg.img = (uint8_t *)img;
+    kimg.size = size;
+    kimg.entry = entry;
+    kimg.nspans = 0;
+}
+void ku_kimg_add_span(uint64_t lo, uint64_t file_hi, uint64_t off) {
+    if (kimg.nspans < ELF_MAX_PHDRS) {
+        kimg.spans[kimg.nspans].lo = lo;
+        kimg.spans[kimg.nspans].file_hi = file_hi;
+        kimg.spans[kimg.nspans].off = off;
+        ++kimg.nspans;
     }
-    return NULL;
 }
-static const char *elf_validate(ElfImage *k) {
-    Elf64_Ehdr eh;
-    memcpy(&eh, k->img, sizeof eh);
-    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
-        eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT || eh.e_version != EV_CURRENT ||
-        eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 || eh.e_ehsize != sizeof(Elf64_Ehdr) ||
-        eh.e_phentsize != sizeof(Elf64_Phdr))
-        return "invalid ELF64 header (want ELF64 LSB x86-64 ET_EXEC)";
-    if (eh.e_phnum == 0 || eh.e_phnum > ELF_MAX_PHDRS) return "bad program header count";
-    if (eh.e_phoff < sizeof eh || eh.e_phoff > k->size ||
-        (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr) > k->size - eh.e_phoff)
-        return "program header table out of bounds";
-    int found = 0;
-    k->entry = 0;
-    k->nspans = 0;
-    for (int i = 0; i < eh.e_phnum; ++i) {
-        Elf64_Phdr ph;
-        memcpy(&ph, k->img + eh.e_phoff + (uint64_t)i * sizeof ph, sizeof ph);
-        if (ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset) return "phdr file span out of bounds";
-        if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS)
-            return "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS";
-        const char *bad = ph.p_type == PT_GNU_STACK && (ph.p_flags & PF_X) ? "executable PT_GNU_STACK" : NULL;
-        if (ph.p_type == PT_NOTE) bad = elf_scan_notes(k, ph.p_offset, ph.p_filesz, ph.p_align == 8 ? 8 : 4, &found);
-        else if (ph.p_type == PT_LOAD) {
-            ElfSpan s;
-            bad = elf_check_load(&ph, k->spans, k->nspans, &s);
-            if (!bad && s.hi > s.lo) k->spans[k->nspans++] = s;
-        }
-        if (bad) return bad;
-    }
-    if (!found) return "missing PVH entry note";
-    if (!k->nspans) return "no loadable PT_LOAD segment";
-    if (eh.e_entry != k->entry) return "e_entry does not match the PVH entry note";
-    for (int j = 0; j < k->nspans; ++j)
-        if ((k->spans[j].flags & PF_X) && k->entry >= k->spans[j].lo && k->entry < k->spans[j].file_hi) return NULL;
-    return "PVH entry not executable";
-}
-static int elf_prepare(const char *path, ElfImage *k) {
-    const char *bad = elf_read(path, k);
-    if (!bad) bad = elf_validate(k);
-    if (!bad) return 0;
-    fprintf(stderr, "kvm_unified: bad ELF: %s\n", bad);
-    fprintf(stderr, "kvm_unified: cannot load PVH ELF kernel %s\n", path);
-    free(k->img);
-    k->img = NULL;
-    return -1;
-}
+void ku_kimg_set_sha256(const uint8_t *sha) { memcpy(kimg_sha256, sha, 32); }
+
 static void elf_copy(ElfImage *k, uint8_t *ram) {
     for (int j = 0; j < k->nspans; ++j)
         if (k->spans[j].file_hi > k->spans[j].lo)
@@ -509,7 +286,7 @@ static void write_start_info(int cpus) {
                    (g_vtpm.present ? G_BOOT_INFO_FLAG_TPM : (floor_dev.present ? G_BOOT_INFO_FLAG_FLOOR : 0u));
         bi.kernel_size = kimg_size;
         memcpy(bi.kernel_sha256, kimg_sha256, 32);
-        bi.test_mode = capstone_test_id(opt.capstone_test);
+        bi.test_mode = opt.capstone_test_id;
         bi.floor_init_svn = floor_dev.present ? (uint64_t)floor_dev.cur_svn : 0ull;
         memcpy(vm.ram + G_BOOT_INFO, &bi, sizeof bi);
     }
@@ -993,121 +770,6 @@ static void *net_rx_thread(void *arg) {
             net_deliver(&net);
         }
         pthread_mutex_unlock(&net.dev.lock);
-    }
-    return NULL;
-}
-static uint16_t inet_csum_fold(uint32_t sum) {
-    while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
-    return (uint16_t)(~sum & 0xffffu);
-}
-static uint16_t ipv4_hdr_csum(const uint8_t *hdr) {
-    uint32_t sum = 0;
-    for (size_t i = 0; i < 20; i += 2) sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
-    return inet_csum_fold(sum);
-}
-static uint16_t udp_v4_csum(const uint8_t src_ip[4], const uint8_t dst_ip[4], const uint8_t *udp, size_t ulen) {
-    uint32_t sum = 0;
-    sum += ((uint32_t)src_ip[0] << 8) | src_ip[1];
-    sum += ((uint32_t)src_ip[2] << 8) | src_ip[3];
-    sum += ((uint32_t)dst_ip[0] << 8) | dst_ip[1];
-    sum += ((uint32_t)dst_ip[2] << 8) | dst_ip[3];
-    sum += 17u + (uint32_t)ulen;
-    for (size_t i = 0; i + 1 < ulen; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
-    if (ulen & 1u) sum += (uint32_t)udp[ulen - 1] << 8;
-    uint16_t c = inet_csum_fold(sum);
-    return c == 0 ? 0xffffu : c;
-}
-static int udp_v4_csum_valid(const uint8_t src_ip[4], const uint8_t dst_ip[4], const uint8_t *udp, size_t ulen) {
-    uint16_t rx_csum = (uint16_t)(((uint16_t)udp[6] << 8) | udp[7]);
-    if (rx_csum == 0) return 1;
-    uint32_t sum = 0;
-    sum += ((uint32_t)src_ip[0] << 8) | src_ip[1];
-    sum += ((uint32_t)src_ip[2] << 8) | src_ip[3];
-    sum += ((uint32_t)dst_ip[0] << 8) | dst_ip[1];
-    sum += ((uint32_t)dst_ip[2] << 8) | dst_ip[3];
-    sum += 17u + (uint32_t)ulen;
-    for (size_t i = 0; i + 1 < ulen; i += 2) sum += ((uint32_t)udp[i] << 8) | udp[i + 1];
-    if (ulen & 1u) sum += (uint32_t)udp[ulen - 1] << 8;
-    return inet_csum_fold(sum) == 0;
-}
-/* Deterministic static-MAC (02:41:4f:53:00:01) IPv4+UDP responder for CAPSTONE-KVM-V1 Deviation D3. */
-static void handle_udp_peer_frame(int fd, const uint8_t *f, size_t len) {
-    static const uint8_t peer_mac[6] = {0x02, 0x41, 0x4f, 0x53, 0x00, 0x01};
-    if (len < 14 + 20 + 8 + 16 || len > 2048) return;
-    if (memcmp(f, peer_mac, 6) != 0 || f[12] != 0x08 || f[13] != 0x00) return;
-    const uint8_t *ip = f + 14;
-    if (ip[0] != 0x45 || ip[9] != 17) return;
-    if ((ip[6] & 0x3fu) | ip[7]) return;
-    size_t ip_len = ((size_t)ip[2] << 8) | ip[3];
-    if (ip_len < 20 + 8 + 16 || ip_len > 20 + 8 + 1400 || 14 + ip_len > len) return;
-    if (ipv4_hdr_csum(ip) != 0 || memcmp(ip + 16, opt.udp_peer_ip, 4) != 0) return;
-    const uint8_t *udp = ip + 20;
-    uint16_t src_port = (uint16_t)(((uint16_t)udp[0] << 8) | udp[1]);
-    uint16_t dst_port = (uint16_t)(((uint16_t)udp[2] << 8) | udp[3]);
-    size_t udp_len = ((size_t)udp[4] << 8) | udp[5];
-    if (dst_port != opt.udp_peer_port || udp_len < 8 + 16 || udp_len > 8 + 1400 || udp_len != ip_len - 20) return;
-    if (!udp_v4_csum_valid(ip + 12, ip + 16, udp, udp_len)) return;
-    const uint8_t *up = udp + 8;
-    size_t ulen = udp_len - 8;
-    if (memcmp(up, "AOSREQ1\0", 8) != 0) return;
-    uint64_t seq = atomic_fetch_add(&udp_peer_rx, 1) + 1;
-    if (opt.net_peer_silent) return;
-    uint8_t digest[32];
-    sha256_buf(up + 16, ulen - 16, digest);
-    uint8_t rep[14 + 20 + 8 + 48];
-    memset(rep, 0, sizeof rep);
-    memcpy(rep, f + 6, 6);
-    memcpy(rep + 6, peer_mac, 6);
-    rep[12] = 0x08;
-    rep[13] = 0x00;
-    uint8_t *rip = rep + 14;
-    rip[0] = 0x45;
-    rip[2] = 0;
-    rip[3] = 20 + 8 + 48;
-    rip[4] = (uint8_t)((seq >> 8) & 0xffu);
-    rip[5] = (uint8_t)(seq & 0xffu);
-    rip[6] = 0x40;
-    rip[8] = 64;
-    rip[9] = 17;
-    memcpy(rip + 12, opt.udp_peer_ip, 4);
-    memcpy(rip + 16, ip + 12, 4);
-    uint16_t ics = ipv4_hdr_csum(rip);
-    rip[10] = (uint8_t)(ics >> 8);
-    rip[11] = (uint8_t)(ics & 0xffu);
-    uint8_t *rudp = rip + 20;
-    rudp[0] = (uint8_t)(opt.udp_peer_port >> 8);
-    rudp[1] = (uint8_t)(opt.udp_peer_port & 0xffu);
-    rudp[2] = (uint8_t)(src_port >> 8);
-    rudp[3] = (uint8_t)(src_port & 0xffu);
-    rudp[4] = 0;
-    rudp[5] = 8 + 48;
-    uint8_t *rup = rudp + 8;
-    memcpy(rup, "AOSRCPT1", 8);
-    memcpy(rup + 8, up + 8, 8);
-    memcpy(rup + 16, digest, 32);
-    uint16_t ucs = udp_v4_csum(opt.udp_peer_ip, ip + 12, rudp, 8 + 48);
-    rudp[6] = (uint8_t)(ucs >> 8);
-    rudp[7] = (uint8_t)(ucs & 0xffu);
-    if (send(fd, rep, sizeof rep, MSG_DONTWAIT) == (ssize_t)sizeof rep) atomic_fetch_add(&echoed, 1);
-}
-/* Host end of the wire: static-MAC UDP responder (--net-udp-peer) or L2 echo (--net-echo). */
-static void *echo_thread(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    while (!atomic_load(&vm.stop)) {
-        struct pollfd p = {fd, POLLIN, 0};
-        if (poll(&p, 1, 20) <= 0) continue;
-        uint8_t f[2048], t[6];
-        ssize_t r = recv(fd, f, sizeof f, MSG_DONTWAIT);
-        if (r < 14) continue;
-        if (opt.net_udp_peer) {
-            handle_udp_peer_frame(fd, f, (size_t)r);
-            continue;
-        }
-        if (!opt.net_echo) continue;
-        memcpy(t, f, 6);
-        memcpy(f, f + 6, 6);
-        memcpy(f + 6, t, 6);
-        if (send(fd, f, (size_t)r, MSG_DONTWAIT) == r) atomic_fetch_add(&echoed, 1);
     }
     return NULL;
 }
@@ -1884,8 +1546,8 @@ typedef struct {
     int err;
 } VmPrepRes;
 
-/* Overlaps guest RAM allocation (2 MiB THP-aligned), kernel SHA-256, ELF copy, and KVM_GET_SUPPORTED_CPUID
- * with KVM_CREATE_VM / IRQCHIP / vCPU creation; joined before main touches vm.ram, kimg_sha256, or cached_cpuid. */
+/* Overlaps guest RAM allocation (2 MiB THP-aligned), ELF copy, and KVM_GET_SUPPORTED_CPUID
+ * with KVM_CREATE_VM / IRQCHIP / vCPU creation; joined before main touches vm.ram or cached_cpuid. */
 static void *vm_prep_thread(void *arg) {
     VmPrepRes *res = (VmPrepRes *)arg;
     res->rc = 0;
@@ -1907,8 +1569,7 @@ static void *vm_prep_thread(void *arg) {
 #ifdef MADV_HUGEPAGE
     (void)madvise(vm.ram, G_RAM_SIZE, MADV_HUGEPAGE);
 #endif
-    if (opt.capstone) sha256_buf(kimg.img, (size_t)kimg.size, kimg_sha256);
-    elf_copy(&kimg, vm.ram); /* validated by elf_prepare before the KVM device opened */
+    elf_copy(&kimg, vm.ram); /* validated by kvm_unified_elf.aln before /dev/kvm opened */
     if (fetch_supported_cpuid() != 0) {
         res->rc = -2;
         res->err = errno;
@@ -2002,237 +1663,109 @@ static int vm_create(void) {
     return 0;
 }
 
-static void usage(void);
-/* Strict decimal integer in [lo, hi]: ASCII digits only (no sign, whitespace, or leading zero). */
-static uint64_t opt_u64(const char *s, uint64_t lo, uint64_t hi) {
-    uint64_t v = 0;
-    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1])) usage();
-    for (const char *p = s; *p; ++p) {
-        if (*p < '0' || *p > '9') usage();
-        uint64_t d = (uint64_t)(*p - '0');
-        if (d > hi || v > (hi - d) / 10ull) usage();
-        v = v * 10ull + d;
-    }
-    if (v < lo || v > hi) usage();
-    return v;
+/* ---- Thin C-ABI shims invoked from Pure-Alien kvm_unified_main.aln ---- */
+void ku_init_early(void) {
+    vm_main_start_ns = now_ns();
+    vm.stop_evt_fd = -1;
+    vm.host_net_fd = -1;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_kick;
+    sigaction(SIGUSR1, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    sigset_t kicks;
+    sigemptyset(&kicks);
+    sigaddset(&kicks, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &kicks, NULL);
+    pthread_mutex_init(&com1.lock, NULL);
 }
-static int opt_int(const char *s, long lo, long hi) { return (int)opt_u64(s, (uint64_t)lo, (uint64_t)hi); }
-static const char *opt_path(const char *s) {
-    if (!s[0] || !strncmp(s, "--", 2)) usage();
-    return s;
-}
-static void opt_flag(int *flag) {
-    if (*flag) usage();
-    *flag = 1;
-}
-static void parse_pins(const char *s) {
-    char buf[64];
-    if (strlen(s) >= sizeof buf) usage();
-    strcpy(buf, s);
-    int n = 0;
-    for (char *save = NULL, *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        if (n >= MAX_CPUS) usage();
-        opt.pin[n++] = opt_int(tok, 0, CPU_SETSIZE - 1);
-    }
-    if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
-}
-static void parse_input_event(const char *s) {
-    if (opt.inp_ev_cnt >= MAX_INP_EVENTS) usage();
-    const char *c1 = strchr(s, ':');
-    if (!c1) usage();
-    const char *c2 = strchr(c1 + 1, ':');
-    if (!c2 || strchr(c2 + 1, ':')) usage();
-    char b0[16], b1[16];
-    size_t l0 = (size_t)(c1 - s), l1 = (size_t)(c2 - (c1 + 1));
-    if (l0 == 0 || l0 >= sizeof b0 || l1 == 0 || l1 >= sizeof b1) usage();
-    memcpy(b0, s, l0);
-    b0[l0] = 0;
-    memcpy(b1, c1 + 1, l1);
-    b1[l1] = 0;
-    InpEv *ev = &opt.inp_evs[opt.inp_ev_cnt++];
-    ev->type = (uint16_t)opt_u64(b0, 0, 65535ull);
-    ev->code = (uint16_t)opt_u64(b1, 0, 65535ull);
-    ev->val = (uint32_t)opt_u64(c2 + 1, 0, 4294967295ull);
-}
-/* Snapshots a bounded (16 MiB) regular script file completely; O_NONBLOCK avoids blocking on a FIFO. */
-static char *read_text(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    struct stat st;
-    if (fd < 0) return NULL;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (off_t)(16u << 20)) {
-        close(fd);
-        return NULL;
-    }
-    size_t want = (size_t)st.st_size, done = 0;
-    char *buf = malloc(want + 1);
-    while (buf && done < want) {
-        ssize_t n = read(fd, buf + done, want - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += (size_t)n;
-    }
-    close(fd);
-    if (!buf || done != want) {
-        free(buf);
-        return NULL;
-    }
-    buf[want] = 0;
-    *len = want;
-    return buf;
-}
-static void parse_udp_peer(const char *s) {
-    const char *p = s;
-    for (int i = 0; i < 4; ++i) {
-        if (*p < '0' || *p > '9') usage();
-        if (*p == '0' && p[1] >= '0' && p[1] <= '9') usage();
-        unsigned v = 0;
-        while (*p >= '0' && *p <= '9') {
-            v = v * 10u + (unsigned)(*p++ - '0');
-            if (v > 255u) usage();
-        }
-        opt.udp_peer_ip[i] = (uint8_t)v;
-        if (i < 3) {
-            if (*p++ != '.') usage();
-        } else {
-            if (*p++ != ':') usage();
-        }
-    }
-    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9')) usage();
-    unsigned port = 0;
-    while (*p >= '0' && *p <= '9') {
-        port = port * 10u + (unsigned)(*p++ - '0');
-        if (port > 65535u) usage();
-    }
-    if (*p != '\0' || port < 1u) usage();
-    opt.udp_peer_port = (uint16_t)port;
-    opt.net_udp_peer = 1;
-}
-static void usage(void) {
-    fprintf(stderr,
-            "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
-            "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
-            "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--tab-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
-            "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
-            "       [--net-udp-peer IP:PORT] [--net-peer-silent] [--inject-net-tx-hold]\n"
-            "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
-            "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n"
-            "       [--tpm-file PATH] [--tpm-seed HEX64] [--inject-tpm-timeout] [--inject-tpm-tamper]\n"
-            "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS] [--afs-sector-model]\n");
-    exit(2);
-}
-static int parse_hex32(const char *s, uint8_t out[32]) {
-    if (!s || strlen(s) != 64) return -1;
-    for (int i = 0; i < 32; i++) {
-        unsigned hi = 0, lo = 0;
-        char c0 = s[i * 2], c1 = s[i * 2 + 1];
-        if (c0 >= '0' && c0 <= '9') hi = (unsigned)(c0 - '0');
-        else if (c0 >= 'a' && c0 <= 'f') hi = (unsigned)(c0 - 'a' + 10);
-        else if (c0 >= 'A' && c0 <= 'F') hi = (unsigned)(c0 - 'A' + 10);
-        else return -1;
-        if (c1 >= '0' && c1 <= '9') lo = (unsigned)(c1 - '0');
-        else if (c1 >= 'a' && c1 <= 'f') lo = (unsigned)(c1 - 'a' + 10);
-        else if (c1 >= 'A' && c1 <= 'F') lo = (unsigned)(c1 - 'A' + 10);
-        else return -1;
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return 0;
-}
-static void parse_args(int argc, char **argv) {
-    enum {
-        S_KERNEL, S_CPUS, S_DISK, S_SCRIPT, S_TEXT, S_TIMEOUT, S_DELAY, S_PPM, S_INP, S_INPDELAY, S_TABDELAY, S_PIN, S_KVM,
-        S_FLOOR, S_CAPTEST, S_STALL, S_GPUSTALL, S_UDPPEER, S_TPMFILE, S_TPMSEED, S_TPMSTALL, S_N
-    };
-    int seen[S_N] = {0};
+int ku_cpu_setsize(void) { return CPU_SETSIZE; }
+void ku_opts_init(void) {
+    memset(&opt, 0, sizeof opt);
     opt.cpus = 1;
     opt.timeout = 120;
     opt.tab_delay_ms = -1;
-    opt.kvm_dev = "/dev/kvm";
+    snprintf(opt.kvm_dev_buf, sizeof opt.kvm_dev_buf, "/dev/kvm");
+    opt.kvm_dev = opt.kvm_dev_buf;
     for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = -1;
-    for (int i = 1; i < argc; ++i) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        int slot = !strcmp(a, "--kernel") ? S_KERNEL : !strcmp(a, "--cpus") ? S_CPUS : !strcmp(a, "--disk") ? S_DISK
-                   : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
-                   : !strcmp(a, "--timeout") ? S_TIMEOUT : !strcmp(a, "--blk-delay-ms") ? S_DELAY
-                   : !strcmp(a, "--scanout-ppm") ? S_PPM : !strcmp(a, "--input-event") ? S_INP
-                   : !strcmp(a, "--input-delay-ms") ? S_INPDELAY
-                   : !strcmp(a, "--tab-delay-ms") ? S_TABDELAY
-                   : !strcmp(a, "--pin") ? S_PIN : !strcmp(a, "--kvm-dev") ? S_KVM
-                   : !strcmp(a, "--floor-file") ? S_FLOOR : !strcmp(a, "--capstone-test") ? S_CAPTEST
-                   : !strcmp(a, "--inject-blk-stall-ms") ? S_STALL
-                   : !strcmp(a, "--inject-gpu-stall-ms") ? S_GPUSTALL
-                   : !strcmp(a, "--net-udp-peer") ? S_UDPPEER
-                   : !strcmp(a, "--tpm-file") ? S_TPMFILE
-                   : !strcmp(a, "--tpm-seed") ? S_TPMSEED
-                   : !strcmp(a, "--inject-tpm-stall-ms") ? S_TPMSTALL : -1;
-        if (!strcmp(a, "--net-echo")) opt_flag(&opt.net_echo);
-        else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
-        else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
-        else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
-        else if (!strcmp(a, "--capstone")) opt_flag(&opt.capstone);
-        else if (!strcmp(a, "--inject-stale-blk-worker")) opt_flag(&opt.inject_stale_blk_worker);
-        else if (!strcmp(a, "--inject-inp-overflow")) opt_flag(&opt.inject_inp_overflow);
-        else if (!strcmp(a, "--net-peer-silent")) opt_flag(&opt.net_peer_silent);
-        else if (!strcmp(a, "--inject-net-tx-hold")) opt_flag(&opt.inject_net_tx_hold);
-        else if (!strcmp(a, "--inject-tpm-timeout")) opt_flag(&opt.inject_tpm_timeout);
-        else if (!strcmp(a, "--inject-pq-reject")) opt.capstone_test = "v21_pq_reject";
-        else if (!strcmp(a, "--inject-tpm-tamper")) opt_flag(&opt.inject_tpm_tamper);
-        else if (!strcmp(a, "--inject-tpm-dirsync-fail")) opt_flag(&opt.inject_tpm_dirsync_fail);
-        else if (!strcmp(a, "--afs-sector-model")) opt_flag(&opt.afs_sector_model);
-        else if (slot < 0 || !v || (slot != S_INP && seen[slot]++)) usage();
-        else {
-            ++i;
-            switch (slot) {
-            case S_KERNEL: opt.kernel = opt_path(v); break;
-            case S_CPUS: opt.cpus = opt_int(v, 1, MAX_CPUS); break;
-            case S_DISK: opt.disk = opt_path(v); break;
-            case S_SCRIPT: opt.script_path = opt_path(v); break;
-            case S_TEXT: opt.script_text = v; break;
-            case S_TIMEOUT: opt.timeout = opt_int(v, 1, 3600); break;
-            case S_DELAY: opt.blk_delay_ms = opt_int(v, 0, 5000); break;
-            case S_PPM: opt.scanout_ppm = opt_path(v); break;
-            case S_INP: parse_input_event(v); break;
-            case S_INPDELAY: opt.input_delay_ms = opt_int(v, 0, 5000); break;
-            case S_TABDELAY: opt.tab_delay_ms = opt_int(v, 0, 5000); break;
-            case S_PIN: parse_pins(v); break;
-            case S_FLOOR: opt.floor_file = opt_path(v); break;
-            case S_CAPTEST: opt.capstone_test = opt_path(v); break;
-            case S_STALL: opt.inject_blk_stall_ms = opt_int(v, 0, 5000); break;
-            case S_GPUSTALL: opt.inject_gpu_stall_ms = opt_int(v, 0, 5000); break;
-            case S_UDPPEER: parse_udp_peer(v); break;
-            case S_TPMFILE: opt.tpm_file = opt_path(v); break;
-            case S_TPMSEED: opt.tpm_seed = v; break;
-            case S_TPMSTALL: opt.inject_tpm_stall_ms = opt_int(v, 0, 5000); break;
-            default: opt.kvm_dev = opt_path(v); break;
-            }
-        }
+}
+int ku_opts_set_str(int field, const char *s) {
+    if (!s) return -1;
+    char *dst = NULL;
+    size_t cap = 0;
+    const char **ptr = NULL;
+    switch (field) {
+    case 0: dst = opt.kernel_buf; cap = sizeof opt.kernel_buf; ptr = &opt.kernel; break;
+    case 1: dst = opt.disk_buf; cap = sizeof opt.disk_buf; ptr = &opt.disk; break;
+    case 2: dst = opt.ppm_buf; cap = sizeof opt.ppm_buf; ptr = &opt.scanout_ppm; break;
+    case 3: dst = opt.kvm_dev_buf; cap = sizeof opt.kvm_dev_buf; ptr = &opt.kvm_dev; break;
+    case 4: dst = opt.floor_buf; cap = sizeof opt.floor_buf; ptr = &opt.floor_file; break;
+    case 5: dst = opt.captest_buf; cap = sizeof opt.captest_buf; ptr = &opt.capstone_test; break;
+    default: return -1;
     }
-    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]) ||
-        (opt.net_echo && opt.net_udp_peer))
-        usage();
-    if (!opt.capstone &&
-        (seen[S_STALL] || opt.inject_stale_blk_worker || opt.capstone_test || seen[S_INPDELAY] || seen[S_TABDELAY] ||
-         seen[S_GPUSTALL] || opt.inject_inp_overflow || opt.inp_ev_cnt > 1 ||
-         seen[S_UDPPEER] || opt.net_peer_silent || opt.inject_net_tx_hold ||
-         seen[S_TPMFILE] || seen[S_TPMSEED] || opt.inject_tpm_timeout || opt.inject_tpm_tamper ||
-         opt.inject_tpm_dirsync_fail || seen[S_TPMSTALL]))
-        usage();
-    if (opt.afs_sector_model && !opt.capstone_test) usage(); /* test-only cut model */
-    if (opt.tpm_seed) {
-        uint8_t tmp_seed[32];
-        if (!opt.tpm_file || parse_hex32(opt.tpm_seed, tmp_seed) != 0) usage();
+    int n = snprintf(dst, cap, "%s", s);
+    if (n < 0 || (size_t)n >= cap) {
+        dst[0] = '\0';
+        return -1;
     }
-    if (opt.capstone_test) {
-        size_t n = strlen(opt.capstone_test);
-        if (n == 0 || n >= 64) usage();
-        for (size_t i = 0; i < n; ++i) {
-            char c = opt.capstone_test[i];
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) usage();
-        }
-        if (capstone_test_id(opt.capstone_test) == 0) usage();
+    *ptr = dst;
+    return 0;
+}
+void ku_opts_set_int(int field, int v) {
+    switch (field) {
+    case 0: opt.cpus = v; break;
+    case 1: opt.net_echo = v; break;
+    case 2: opt.timeout = v; break;
+    case 3: opt.quiet = v; com1.quiet = v; break;
+    case 4: opt.blk_delay_ms = v; break;
+    case 5: opt.mask_smap = v; break;
+    case 6: opt.mask_umip = v; break;
+    case 7: opt.capstone = v; break;
+    case 8: opt.capstone_test_id = (uint64_t)v; break;
+    case 9: opt.inject_blk_stall_ms = v; break;
+    case 10: opt.inject_stale_blk_worker = v; break;
+    case 11: opt.input_delay_ms = v; break;
+    case 12: opt.tab_delay_ms = v; break;
+    case 13: opt.inject_gpu_stall_ms = v; break;
+    case 14: opt.inject_inp_overflow = v; break;
+    case 15: opt.net_udp_peer = v; break;
+    case 16: opt.inject_net_tx_hold = v; break;
+    case 17: opt.afs_sector_model = v; break;
+    default: break;
     }
 }
+void ku_opts_set_pin(int idx, int cpu) {
+    if (idx >= 0 && idx < MAX_CPUS) opt.pin[idx] = cpu;
+}
+void ku_opts_add_inp_ev(int ty, int co, uint32_t va) {
+    if (opt.inp_ev_cnt < MAX_INP_EVENTS) {
+        InpEv *ev = &opt.inp_evs[opt.inp_ev_cnt++];
+        ev->type = (uint16_t)ty;
+        ev->code = (uint16_t)co;
+        ev->val = va;
+    }
+}
+int ku_load_script_file(const char *path) {
+    void *ptr = NULL;
+    int64_t n = 0;
+    if (ku_read_reg_file(path, 0, 16u << 20, &ptr, &n) != 0) return -1;
+    com1.script = (char *)ptr;
+    com1.script_len = (size_t)n;
+    return 0;
+}
+int ku_set_script_text(const char *txt) {
+    com1.script_len = strlen(txt);
+    com1.script = malloc(com1.script_len + 1);
+    if (!com1.script) return -1;
+    memcpy(com1.script, txt, com1.script_len + 1);
+    return 0;
+}
+void ku_set_interactive(void) { com1.interactive = 1; }
+int ku_floor_prepare(void) { return floor_prepare(); }
+
 /* Opens and validates --disk as a regular file (>= 512 bytes) before /dev/kvm is opened; O_NONBLOCK avoids FIFO hang. */
-static int disk_prepare(void) {
+int ku_disk_prepare(void) {
     blk.fd = -1;
     if (!opt.disk) return 0;
     blk.fd = open(opt.disk, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
@@ -2256,6 +1789,7 @@ static int devices_create(int sv[2]) {
     }
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) != 0) return perror("socketpair"), -1;
     net.fd = sv[0];
+    vm.host_net_fd = sv[1];
     vdev_setup(&net.dev, "virtio-net", 1, 2, GSI_NET, G_DMA_NET_LO, G_DMA_NET_HI, VD_FEATURES);
     static const uint8_t mac[6] = {GUEST_MAC_BYTES};
     memcpy(net.dev.config, mac, 6);
@@ -2278,83 +1812,81 @@ static int devices_create(int sv[2]) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    vm_main_start_ns = now_ns();
-    parse_args(argc, argv);
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_kick;
-    sigaction(SIGUSR1, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
-    sigset_t kicks;
-    sigemptyset(&kicks);
-    sigaddset(&kicks, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &kicks, NULL);
-    pthread_mutex_init(&com1.lock, NULL);
-    com1.quiet = opt.quiet;
-    if (opt.script_path) {
-        if (!(com1.script = read_text(opt.script_path, &com1.script_len)))
-            return fprintf(stderr, "kvm_unified: cannot read %s\n", opt.script_path), 1;
-    } else if (opt.script_text) {
-        com1.script_len = strlen(opt.script_text);
-        if (!(com1.script = malloc(com1.script_len + 1))) return 1;
-        memcpy(com1.script, opt.script_text, com1.script_len);
-    } else com1.interactive = 1;
-    if (elf_prepare(opt.kernel, &kimg) != 0) return 1;
-    if (disk_prepare() != 0) return 1;
-    if (floor_prepare() != 0) return 1;
-    if (opt.tpm_file) {
-        /* M1: Configure seed and inject flags BEFORE vtpm_init spawns the worker thread. */
-        memset(&g_vtpm, 0, sizeof g_vtpm);
-        if (opt.tpm_seed) {
-            parse_hex32(opt.tpm_seed, g_vtpm.seed);
-            g_vtpm.has_seed = 1;
-        }
-        g_vtpm.inject_timeout = opt.inject_tpm_timeout;
-        g_vtpm.inject_tamper = opt.inject_tpm_tamper;
-        g_vtpm.inject_dirsync_fail = opt.inject_tpm_dirsync_fail;
-        g_vtpm.inject_stall_ms = opt.inject_tpm_stall_ms;
-        if (vtpm_init(&g_vtpm, opt.tpm_file) != 0) {
-            fprintf(stderr, "kvm_unified: failed to init vTPM %s\n", opt.tpm_file);
-            return 1;
-        }
-    }
+int ku_vm_start(void) {
+    vm.stop_evt_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     int rc = vm_create(), sv[2];
     if (rc) return rc;
     if (devices_create(sv) != 0) return 1;
-    pthread_t bt = 0, rt, et, ct = 0;
-    if ((opt.disk && pthread_create(&bt, NULL, blk_thread, NULL) != 0) ||
-        pthread_create(&rt, NULL, net_rx_thread, NULL) != 0 ||
-        pthread_create(&et, NULL, echo_thread, (void *)(intptr_t)sv[1]) != 0 ||
-        (opt.capstone && pthread_create(&ct, NULL, capstone_timer_thread, NULL) != 0))
+    if ((opt.disk && pthread_create(&vm.bt, NULL, blk_thread, NULL) != 0) ||
+        pthread_create(&vm.rt, NULL, net_rx_thread, NULL) != 0 ||
+        (opt.capstone && pthread_create(&vm.ct, NULL, capstone_timer_thread, NULL) != 0))
         return perror("pthread_create"), 1;
     if (pthread_barrier_init(&vm.start, NULL, (unsigned)vm.ncpu + 1) != 0) return perror("pthread_barrier_init"), 1;
     for (int i = 0; i < vm.ncpu; ++i)
         if (pthread_create(&vm.thread[i], NULL, vcpu_main, (void *)(intptr_t)i) != 0) return perror("vcpu thread"), 1;
-    uint64_t t0 = now_ns();
+    vm.start_ns = now_ns();
     pthread_barrier_wait(&vm.start);
-    while (!atomic_load_explicit(&vm.stop_ready, memory_order_acquire)) {
-        usleep(2000);
-        if (atomic_load(&blk.dev.broken)) vm_finish(1, blk.dev.err);
-        if (atomic_load(&net.dev.broken)) vm_finish(1, net.dev.err);
-        if (atomic_load(&gpu.dev.broken)) vm_finish(1, gpu.dev.err);
-        if (atomic_load(&inp.dev.broken)) vm_finish(1, inp.dev.err);
-        if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
+    return 0;
+}
+uint64_t ku_now_ns(void) { return now_ns(); }
+int64_t ku_net_host_recv(void *buf, uint64_t cap) {
+    if (vm.host_net_fd < 0) return -1;
+    return (int64_t)recv(vm.host_net_fd, buf, (size_t)cap, MSG_DONTWAIT);
+}
+int ku_net_host_send(const void *buf, uint64_t n) {
+    if (vm.host_net_fd < 0) return -1;
+    return send(vm.host_net_fd, buf, (size_t)n, MSG_DONTWAIT) == (ssize_t)n ? 0 : -1;
+}
+int ku_check_watchdog(void) {
+    if (atomic_load(&blk.dev.broken)) vm_finish(1, blk.dev.err);
+    if (atomic_load(&net.dev.broken)) vm_finish(1, net.dev.err);
+    if (atomic_load(&gpu.dev.broken)) vm_finish(1, gpu.dev.err);
+    if (atomic_load(&inp.dev.broken)) vm_finish(1, inp.dev.err);
+    if (now_ns() - vm.start_ns > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
+    return atomic_load_explicit(&vm.stop_ready, memory_order_acquire) ? 1 : 0;
+}
+void ku_main_wait(int spin) {
+    if (spin) {
+        uint64_t dl = now_ns() + 250000ull;
+        while (!atomic_load_explicit(&vm.stop_ready, memory_order_acquire) &&
+               !(g_vtpm.present && __atomic_load_n(&g_vtpm.req_pending, __ATOMIC_ACQUIRE))) {
+            for (int k = 0; k < 32; ++k) __asm__ volatile("pause");
+            if (now_ns() >= dl) break;
+        }
+        if (atomic_load_explicit(&vm.stop_ready, memory_order_acquire) ||
+            (g_vtpm.present && __atomic_load_n(&g_vtpm.req_pending, __ATOMIC_ACQUIRE)))
+            return;
     }
+    struct pollfd pfds[3];
+    nfds_t nf = 0;
+    int stop_i = -1, tpm_i = -1;
+    if (vm.stop_evt_fd >= 0) { stop_i = (int)nf; pfds[nf++] = (struct pollfd){vm.stop_evt_fd, POLLIN, 0}; }
+    if (vm.host_net_fd >= 0) pfds[nf++] = (struct pollfd){vm.host_net_fd, POLLIN, 0};
+    if (g_vtpm.present && g_vtpm.evt_fd >= 0) {
+        tpm_i = (int)nf;
+        pfds[nf++] = (struct pollfd){g_vtpm.evt_fd, POLLIN, 0};
+    }
+    if (nf > 0 && poll(pfds, nf, 2) > 0) {
+        uint64_t tmp;
+        if (stop_i >= 0 && (pfds[stop_i].revents & POLLIN)) { ssize_t r = read(vm.stop_evt_fd, &tmp, 8); (void)r; }
+        if (tpm_i >= 0 && (pfds[tpm_i].revents & POLLIN)) { ssize_t r = read(g_vtpm.evt_fd, &tmp, 8); (void)r; }
+    }
+}
+int ku_vm_finish_and_join(uint64_t echoed_cnt, uint64_t udp_rx_cnt) {
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
     if (!strcmp(vm.why, "timeout"))
         for (int i = 0; i < vm.ncpu; ++i) dump_vcpu(i, "at timeout");
-    if (bt) {
+    if (vm.bt) {
         pthread_mutex_lock(&blk.dev.lock);
         pthread_cond_signal(&blk.cond);
         pthread_cond_broadcast(&blk.dev.drain_cond);
         pthread_mutex_unlock(&blk.dev.lock);
-        pthread_join(bt, NULL);
+        pthread_join(vm.bt, NULL);
     }
-    if (ct) pthread_join(ct, NULL);
-    pthread_join(rt, NULL);
-    pthread_join(et, NULL);
+    if (vm.ct) pthread_join(vm.ct, NULL);
+    pthread_join(vm.rt, NULL);
+    if (vm.stop_evt_fd >= 0) { close(vm.stop_evt_fd); vm.stop_evt_fd = -1; }
+    if (vm.host_net_fd >= 0) { close(vm.host_net_fd); vm.host_net_fd = -1; }
     pthread_mutex_lock(&com1.lock);
     com1_flush_locked(0);
     pthread_mutex_unlock(&com1.lock);
@@ -2362,18 +1894,16 @@ int main(int argc, char **argv) {
     if (opt.net_udp_peer)
         fprintf(stderr,
                 "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64
-                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu udp_rx=%llu vnet_gpa_ok=%d)\n",
+                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%" PRIu64 " udp_rx=%" PRIu64 " vnet_gpa_ok=%d)\n",
                 vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
-                (unsigned long long)atomic_load(&echoed), (unsigned long long)atomic_load(&udp_peer_rx),
-                atomic_load(&net_gpa_checked));
+                echoed_cnt, udp_rx_cnt, atomic_load(&net_gpa_checked));
     else
         fprintf(stderr,
                 "kvm_unified: %s (exit %d; blk_reqs=%" PRIu64 " blk_irqs=%" PRIu64 " net_tx=%" PRIu64
-                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%llu)\n",
-                vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs,
-                (unsigned long long)atomic_load(&echoed));
+                " net_rx=%" PRIu64 " net_irqs=%" PRIu64 " echoed=%" PRIu64 ")\n",
+                vm.why, code, blk.dev.requests, blk.dev.irqs, net.tx, net.rx, net.dev.irqs, echoed_cnt);
     if (opt.capstone && gpu.b1_logged)
         fprintf(stderr, "cap_b1_wall_us=%" PRIu64 "\n", (uint64_t)(gpu.b1_wall_ns / 1000u));
-    vtpm_shutdown(&g_vtpm);
+    ku_vtpm_shutdown();
     return code;
 }
