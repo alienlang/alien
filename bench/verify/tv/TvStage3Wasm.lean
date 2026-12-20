@@ -3261,6 +3261,8 @@ def stripNoEhOvfChecks (arity : Nat) (kloc? : Option Nat) : Nat → Nat → List
 
 def stripNoEhTagInplace : Nat → Nat → List WasmInst → Option (List WasmInst)
   | _, 0, rest => some rest
+  | k, 1, .localGet p1 :: .i64Const 3 :: .arithOp 0x86 :: .localTee p2 :: rest =>
+      if p1 == k && p2 == k then some (.localGet p2 :: rest) else none
   | k, n + 1, .localGet p1 :: .i64Const 3 :: .arithOp 0x86 :: .localSet p2 :: rest =>
       if p1 == k && p2 == k then stripNoEhTagInplace (k + 1) n rest else none
   | _, _ + 1, _ => none
@@ -3279,6 +3281,7 @@ def stripNoEhOrParams2 : Nat → Nat → List WasmInst → Option (List WasmInst
   | _, _, _ => none
 
 def stripNoEhOvfChecks2Loop (kl : Nat) : Nat → Nat → List WasmInst → Option (List WasmInst)
+  | _, 0, .i64Const 61 :: .arithOp 0x88 :: .arithOp 0xa7 :: rest => some rest
   | _, 0, .i64Const 61 :: .arithOp 0x88 :: .arithOp 0x50 :: .arithOp 0x45 :: rest => some rest
   | 0, n + 1, .localGet 0 :: .localGet k1 :: .arithOp 0x7c :: rest =>
       if k1 == kl then stripNoEhOvfChecks2Loop kl 1 n rest else none
@@ -3289,9 +3292,14 @@ def stripNoEhOvfChecks2Loop (kl : Nat) : Nat → Nat → List WasmInst → Optio
 def stripNoEhOvfChecks2 (arity : Nat) (ins : List WasmInst) : Option (Option Nat × List WasmInst) :=
   match arity, ins with
   | 1, .localGet 0 :: .i64Const 1 :: .i64Const 60 :: .arithOp 0x86 :: .arithOp 0x7c ::
+       .i64Const 61 :: .arithOp 0x88 :: .arithOp 0xa7 :: rest => some (none, rest)
+  | 1, .localGet 0 :: .i64Const 1 :: .i64Const 60 :: .arithOp 0x86 :: .arithOp 0x7c ::
        .i64Const 61 :: .arithOp 0x88 :: .arithOp 0x50 :: .arithOp 0x45 :: rest => some (none, rest)
   | n + 2, .i64Const 1 :: .i64Const 60 :: .arithOp 0x86 :: .localSet kl :: rest =>
       if kl ≥ arity then (stripNoEhOvfChecks2Loop kl 0 (n + 2) rest).map (fun r => (some kl, r)) else none
+  | n + 2, .i64Const 1 :: .i64Const 60 :: .arithOp 0x86 :: .localTee kl ::
+           .localGet 0 :: .arithOp 0x7c :: rest =>
+      if kl ≥ arity then (stripNoEhOvfChecks2Loop kl 1 (n + 1) rest).map (fun r => (some kl, r)) else none
   | _, _ => none
 
 def stripNoEhInlinedLeafBody? (g : GlobalRoleMap) (arity : Nat) (ins : List WasmInst) : Option (Option Nat × List WasmInst) :=
@@ -3352,7 +3360,7 @@ def checkInlinedLeafPureSingleExit : Nat → List WasmInst → Bool
       | .memLoad _ _ _ | .memStore _ _ _ | .memSize | .memGrow | .memCopy | .memFill
       | .globalGet _ | .globalSet _
       | .tryOp _ | .catchOp _ | .catchAll | .throwOp _ | .rethrowOp _ | .delegateOp _
-      | .tableOp _ => false
+      | .tableOp _ _ _ => false
       | _ => checkInlinedLeafPureSingleExit depth rest
 
 /-- Exact `SymTree` verification of a `--wasm-no-eh --lib` inlined leaf export wrapper directly against `fL : AirFn`!
@@ -3374,7 +3382,7 @@ def checkWasmInlinedLeafExport (typesArr : Array WasmFuncType) (funcTypesArr : A
           let locSym0 := match kl? with | some kl => baseLocs.erase kl | none => baseLocs
           match symExecAirTree optMod fL [] [] 32 (initSymMap fL.params) low3Facts 0 bL0.insts bL0.term,
                 symExecWasmTree typesArr funcTypesArr w2a stubMap g.gShSp none 32 []
-                  locSym0 0 [] 0 innerInsts [] with
+                  locSym0 0 low3Facts 0 innerInsts [] with
           | some tL, some tW => symTreeEq tL tW
           | _, _ => false
       | none => false
@@ -4827,7 +4835,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
       | returnOp | call _ | callIndirect _ _ | returnCall _ | returnCallIndirect _ _ | selectTyped _
       | globalGet _ | globalSet _ | memLoad _ _ _ | memStore _ _ _ | memSize | memGrow
       | memCopy | memFill | f32Const | f64Const | simdOp _ | tryOp _ | catchOp _
-      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ =>
+      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ =>
           cases h
 
 private theorem mergeWasmStk_sound (slots effEnv : Nat → Option Int64) (nextEff : Nat)
@@ -5344,7 +5352,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
       | returnOp | callIndirect _ _ | returnCall _ | returnCallIndirect _ _ | selectTyped _
       | globalGet _ | globalSet _ | memStore _ _ _ | memSize | memGrow
       | memCopy | memFill | f32Const | f64Const | simdOp _ | tryOp _ | catchOp _
-      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ =>
+      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ =>
           cases h
 
 private theorem findWasmRoJoin_sound (bt : ByteTree) (idx : WasmModuleIndex)
@@ -7955,7 +7963,7 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                       | some tL =>
                                           cases hWasmT : symExecWasmTree idx.types.toArray idx.funcTypes.toArray
                                               (buildWasmToAirMap m.userFnMap) (buildStubMap m.stubRoles.reverse) g.gShSp none 32 []
-                                              locSym0 0 [] 0 innerInsts [] with
+                                              locSym0 0 low3Facts 0 innerInsts [] with
                                           | none => simp [low3Facts, locSym0] at hAirT hWasmT; simp [hAirT, hWasmT] at hSym
                                           | some tW =>
                                               simp only [low3Facts, locSym0] at hAirT hWasmT
@@ -7996,11 +8004,11 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                                   hLow3Hold hLow3Fr hAirT).1
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
                                                 have hWasmS := symExecWasmTree_sound bt idx m.stubRoles g.gShSp m.userFnMap 32 none []
-                                                  locSym0 0 [] 0 innerInsts [] tL
+                                                  locSym0 0 low3Facts 0 innerInsts [] tL
                                                   (fun i => args[i]?) (fun _ => none) []
                                                   { stack := [], locals := initInlinedLocals args body.localTypes.length kl? initKl, shSpDelta := 0, ast := ast }
                                                   trivial hLocInit rfl trivial (fun _ h => by cases h) (initInlinedSymLocals_fresh _ _ kl?)
-                                                  (fun _ h => by cases h) (fun _ h => by cases h) hWasmT
+                                                  hLow3Hold hLow3Fr hWasmT
                                                   (evalAirFn optMod) (fun _ _ _ _ => .timeout) (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => by cases h)
                                                 constructor
                                                 · rintro ⟨f1, hf1⟩

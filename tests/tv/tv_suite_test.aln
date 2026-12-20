@@ -241,6 +241,38 @@
 (def- push-bytes ((sb any) (bs (list i64))) -> str
   (if (null bs) (strbuf-to-str sb) (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
 
+(def- test-cli-collision-and-dup-flags ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !exec !try)
+  (and
+    (expect-rc "disallowed --no-typecheck -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--no-typecheck" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed --profile -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--profile" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed -g -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-g" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed -O0 -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-O0" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed --freestanding -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--freestanding" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed --wasm-embedded -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--wasm-embedded" "--file" p-aln "--out-obj" no-out))
+    (expect-rc "disallowed --caps fs -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--caps" "fs" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "disallowed native --lib -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "duplicate --out-elf + --bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--bin" (cat no-out "2")))
+    (expect-rc "--tv-emit-cert without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-emit-cert" (sh/path-join tdir "c_no") "--file" p-aln "--out-elf" no-out))
+    (expect-rc "--tv-no-cache without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-no-cache" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "exact collision out==cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "col") "--tv-emit-cert" (sh/path-join tdir "col")))
+    (expect-rc "ancestor collision cert/bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "cd/bin") "--tv-emit-cert" (sh/path-join tdir "cd")))
+    (expect-rc-sub "trailing /. collision cert/. vs cert/bin -> exit 2" 2 "collide"
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "cd2/bin") "--tv-emit-cert" (sh/path-join tdir "cd2/.")))
+    (expect-rc "duplicate --verify-compile-stage -> exit 2" 2
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--verify-compile-stage" "1" "--verify-compile-stage" "all" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "duplicate --tv-emit-cert -> exit 2" 2
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-emit-cert" (sh/path-join tdir "dc1") "--tv-emit-cert" (sh/path-join tdir "dc2") "--file" p-aln "--out-elf" no-out))
+    (expect-rc "duplicate --tv-timeout -> exit 2" 2
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-timeout" "10" "--tv-timeout" "20" "--file" p-aln "--out-elf" no-out))
+    (expect-rc "duplicate --tv-lean -> exit 2" 2
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out))
+    (expect-rc-sub "duplicate --tv-lean-sha256 -> exit 2" 2 "duplicate"
+      (list "build/alien" "--verify-compile" "--tv-lean" lean-bin
+            "--tv-lean-sha256" "0000000000000000000000000000000000000000000000000000000000000000"
+            "--tv-lean-sha256" "1111111111111111111111111111111111111111111111111111111111111111"
+            "--file" p-aln "--out-elf" no-out))
+    (expect-rc "pre-existing --tv-emit-cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--tv-emit-cert" (sh/path-join tdir "cert_x64")))))
+
 (def- check-cert-bundle-files ((cdir str) (wasm-p bool)) -> bool (!io !fs-ro !try)
   (let ((ok (and (sh/file-p (sh/path-join cdir "TvCert.lean"))
                  (sh/file-p (sh/path-join cdir "tv_hmod_src.sexp"))
@@ -309,20 +341,7 @@
       (test-round3-regressions tdir lean-bin p-aln no-out)
 
       ;; 5. CLI allowlist & path collision checks (exit 2, zero output)
-      (expect-rc "disallowed --no-typecheck -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--no-typecheck" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed --profile -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--profile" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed -g -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-g" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed -O0 -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-O0" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed --freestanding -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--freestanding" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed --wasm-embedded -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--wasm-embedded" "--file" p-aln "--out-obj" no-out))
-      (expect-rc "disallowed --caps fs -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--caps" "fs" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "disallowed native --lib -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "duplicate --out-elf + --bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--bin" (cat no-out "2")))
-      (expect-rc "--tv-emit-cert without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-emit-cert" (sh/path-join tdir "c_no") "--file" p-aln "--out-elf" no-out))
-      (expect-rc "--tv-no-cache without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-no-cache" "--file" p-aln "--out-elf" no-out))
-      (expect-rc "exact collision out==cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "col") "--tv-emit-cert" (sh/path-join tdir "col")))
-      (expect-rc "ancestor collision cert/bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "cd/bin") "--tv-emit-cert" (sh/path-join tdir "cd")))
-      (expect-rc "pre-existing --tv-emit-cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--tv-emit-cert" (sh/path-join tdir "cert_x64")))
+      (test-cli-collision-and-dup-flags tdir lean-bin p-aln no-out)
 
       ;; 6. Symlink output rejection (exit 2)
       (let* ((sym (sh/path-join tdir "sym_out")) (_ln (sh/exec-cmd (list "ln" "-s" "/tmp/nonexistent_tv_tgt" sym) "")))

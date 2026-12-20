@@ -805,6 +805,366 @@
                   (error (cat "R9-PC-M6 renamed export check failed: " (at rr1 2) (at rr2 2))))))
     t))
 
+;; Lean Part 3: Wasm32 structural & type validator negative + positive controls (`TvWasmDecode.validateWasmModuleFull`).
+(def- lean-wasm-validator-negatives () -> str
+  (cat
+    "-- Wasm32 validator soundness negatives (every one rejected by WebAssembly.validate!)\n"
+    "theorem kill_wv_rethrow_no_catch : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 10,6,1,4,0, 9,0, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_delegate_after_catch : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 13,3,1,0,0, 10,10,1,8,0, 6,64, 7,0, 24,0, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_double_catch_all : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 10,9,1,7,0, 6,64, 25, 25, 11, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_catch_after_catch_all : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 13,3,1,0,0, 10,10,1,8,0, 6,64, 25, 7,0, 11, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_tag_nonempty_ret : let b := [0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 13,3,1,0,0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_data_no_memory : let b := [0,97,115,109,1,0,0,0, 11,6,1,0, 65,0,11, 0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_elem_no_table : let b := [0,97,115,109,1,0,0,0, 9,6,1,0, 65,0,11, 0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_malformed_custom : let b := [0,97,115,109,1,0,0,0, 0,1,99]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_select_funcref : let b := [0,97,115,109,1,0,0,0, 1,7,1,96,2,112,112,1,112, 3,2,1,0, 10,11,1,9,0, 32,0,32,1,65,1,27,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_load_no_mem : let b := [0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0, 10,9,1,7,0, 65,0,40,2,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_table_get_999 : let b := [0,97,115,109,1,0,0,0, 1,5,1,96,0,1,112, 3,2,1,0, 10,9,1,7,0, 65,0,37,231,7,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "-- Matched Wasm32 validator positive controls\n"
+    "theorem pos_wv_rethrow_in_catch : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 13,3,1,0,0, 10,11,1,9,0, 6,64, 7,0, 9,0, 11, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_delegate_try : let b := [0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,2,1,0, 10,8,1,6,0, 6,64, 24,0, 11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_valid_custom : let b := [0,97,115,109,1,0,0,0, 0,3,1,97,0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_select_typed_funcref : let b := [0,97,115,109,1,0,0,0, 1,7,1,96,2,112,112,1,112, 3,2,1,0, 10,13,1,11,0, 32,0,32,1,65,1,28,1,112,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_table_get_0 : let b := [0,97,115,109,1,0,0,0, 1,5,1,96,0,1,112, 3,2,1,0, 4,4,1,112,0,1, 10,8,1,6,0, 65,0,37,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "-- M2/L1/L3 memory presence, table/elem indices, memory export, multi-byte negative blocktypes, and externref select\n"
+    "theorem kill_wv_store_no_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,11,1,9,0,65,0,65,0,54,2,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_store_with_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,11,1,9,0,65,0,65,0,54,2,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_mem_size_no_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,6,1,4,0,63,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_mem_size_with_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,5,3,1,0,1,10,6,1,4,0,63,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_mem_grow_no_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,8,1,6,0,65,1,64,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_mem_grow_with_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,5,3,1,0,1,10,8,1,6,0,65,1,64,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_mem_copy_no_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,14,1,12,0,65,0,65,0,65,0,252,10,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_mem_copy_with_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,14,1,12,0,65,0,65,0,65,0,252,10,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_mem_fill_no_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,13,1,11,0,65,0,65,0,65,0,252,11,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_mem_fill_with_mem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,5,3,1,0,1,10,13,1,11,0,65,0,65,0,65,0,252,11,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_simd_load_no_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,0,4,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_simd_load_with_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,5,3,1,0,1,10,10,1,8,0,65,0,253,0,4,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_simd_store_no_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,1,123,0,3,2,1,0,10,12,1,10,0,65,0,32,0,253,11,4,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_simd_store_with_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,1,123,0,3,2,1,0,5,3,1,0,1,10,12,1,10,0,65,0,32,0,253,11,4,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_simd_lane_no_mem : let b := [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,10,13,1,11,0,65,0,32,0,253,84,0,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_simd_lane_with_mem : let b := [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,5,3,1,0,1,10,13,1,11,0,65,0,32,0,253,84,0,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_simd_zero_no_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,93,3,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_simd_zero_with_mem : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,5,3,1,0,1,10,10,1,8,0,65,0,253,93,3,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_table_init_no_elem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,12,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_table_init_bad_tbl : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,14,1,12,0,65,0,65,0,65,0,252,12,0,1,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_table_init_ok : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,14,1,12,0,65,0,65,0,65,0,252,12,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_table_copy_bad_dst : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,1,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_table_copy_bad_src : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,0,1,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_table_copy_ok : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,10,14,1,12,0,65,0,65,0,65,0,252,14,0,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_elem_drop_no_elem : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,7,1,5,0,252,13,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_elem_drop_ok : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,4,4,1,112,0,1,9,7,1,0,65,0,11,1,0,10,7,1,5,0,252,13,0,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_export_mem_no_mem : let b := [0,97,115,109,1,0,0,0,7,5,1,1,109,2,0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_export_mem_oob : let b := [0,97,115,109,1,0,0,0,5,3,1,0,1,7,5,1,1,109,2,1]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_export_mem_0pages : let b := [0,97,115,109,1,0,0,0,5,3,1,0,0,7,5,1,1,109,2,0]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_block_5b_i32 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,13,1,11,0,2,255,255,255,255,127,65,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_block_2b_i32 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,10,1,8,0,2,255,127,65,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_loop_5b_i64 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,126,3,2,1,0,10,13,1,11,0,3,254,255,255,255,127,66,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_if_5b_f32 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,125,3,2,1,0,10,24,1,22,0,65,1,4,253,255,255,255,127,67,0,0,0,0,5,67,0,0,0,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_try_5b_f64 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,124,3,2,1,0,10,30,1,28,0,6,252,255,255,255,127,68,0,0,0,0,0,0,0,0,25,68,0,0,0,0,0,0,0,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_block_5b_v128 : let b := [0,97,115,109,1,0,0,0,1,6,1,96,1,123,1,123,3,2,1,0,10,13,1,11,0,2,251,255,255,255,127,32,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_block_1b_i32 : let b := [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,9,1,7,0,2,127,65,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_block_1b_void : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,7,1,5,0,2,64,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem pos_wv_block_2b_type0 : let b := [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,8,1,6,0,2,128,0,11,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"
+    "theorem kill_wv_select_externref : let b := [0,97,115,109,1,0,0,0,1,7,1,96,2,111,111,1,111,3,2,1,0,10,11,1,9,0,32,0,32,1,65,1,27,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem kill_wv_select_externref_unr : let b := [0,97,115,109,1,0,0,0,1,6,1,96,1,111,1,111,3,2,1,0,10,10,1,8,0,0,32,0,65,1,27,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = false := by decide\n"
+    "theorem pos_wv_select_typed_externref : let b := [0,97,115,109,1,0,0,0,1,7,1,96,2,111,111,1,111,3,2,1,0,10,13,1,11,0,32,0,32,1,65,1,28,1,111,11]; validateWasmModuleFull (ByteTree.ofByteList b) b.length = true := by decide\n"))
+
+(def- bytes-of-i64s ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (bytes-of-i64s (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+(def- check-wasm-bin-case ((alien-tv str) (dir str) (nm str) (bs (list i64)) (want-rc i64)) -> bool (!io !fs !exec !try)
+  (let* ((wp (sh/path-join dir (cat nm ".wasm")))
+         (_w (write-file wp (bytes-of-i64s bs (strbuf-new (length bs)))))
+         (r (sh/exec-cmd (list alien-tv "--check-wasm-bin" wp) "")))
+    (if (fx= (at r 0) want-rc)
+      (progn (print (cat (if (fx= want-rc 1) "[KILL wv-" "[POS wv-") nm "] --check-wasm-bin rc=" (str want-rc))) t)
+      (error (cat "wv case " nm " expected rc=" (str want-rc) " got " (str (at r 0)) ": " (at r 2))))))
+
+(def- run-wasm-bin-validator-regressions ((root str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (wd (sh/path-join td "wv_reg"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" wd) "")))
+    (and
+      (check-wasm-bin-case alien-tv wd "rethrow_no_catch" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 6 1 4 0 9 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "delegate_after_catch" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 13 3 1 0 0 10 10 1 8 0 6 64 7 0 24 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "double_catch_all" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 9 1 7 0 6 64 25 25 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "catch_after_catch_all" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 13 3 1 0 0 10 10 1 8 0 6 64 25 7 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "tag_nonempty_ret" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 13 3 1 0 0) 1)
+      (check-wasm-bin-case alien-tv wd "data_no_memory" (list 0 97 115 109 1 0 0 0 11 6 1 0 65 0 11 0) 1)
+      (check-wasm-bin-case alien-tv wd "elem_no_table" (list 0 97 115 109 1 0 0 0 9 6 1 0 65 0 11 0) 1)
+      (check-wasm-bin-case alien-tv wd "malformed_custom" (list 0 97 115 109 1 0 0 0 0 1 99) 1)
+      (check-wasm-bin-case alien-tv wd "select_funcref" (list 0 97 115 109 1 0 0 0 1 7 1 96 2 112 112 1 112 3 2 1 0 10 11 1 9 0 32 0 32 1 65 1 27 11) 1)
+      (check-wasm-bin-case alien-tv wd "load_no_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 9 1 7 0 65 0 40 2 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "data_5b_neg_sleb" (list 0 97 115 109 1 0 0 0 5 3 1 0 1 11 10 1 0 65 255 255 255 255 127 11 0) 1)
+      (check-wasm-bin-case alien-tv wd "rethrow_in_catch" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 13 3 1 0 0 10 11 1 9 0 6 64 7 0 9 0 11 11) 0)
+      (check-wasm-bin-case alien-tv wd "delegate_try" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 8 1 6 0 6 64 24 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "valid_custom" (list 0 97 115 109 1 0 0 0 0 3 1 97 0) 0)
+      (check-wasm-bin-case alien-tv wd "select_typed_funcref" (list 0 97 115 109 1 0 0 0 1 7 1 96 2 112 112 1 112 3 2 1 0 10 13 1 11 0 32 0 32 1 65 1 28 1 112 11) 0)
+      (check-wasm-bin-case alien-tv wd "code_5b_neg_i32" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 10 1 8 0 65 255 255 255 255 127 11) 0)
+      (check-wasm-bin-case alien-tv wd "store_no_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 11 1 9 0 65 0 65 0 54 2 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "store_with_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 5 3 1 0 1 10 11 1 9 0 65 0 65 0 54 2 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "mem_size_no_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 6 1 4 0 63 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "mem_size_with_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 5 3 1 0 1 10 6 1 4 0 63 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "mem_grow_no_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 8 1 6 0 65 1 64 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "mem_grow_with_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 5 3 1 0 1 10 8 1 6 0 65 1 64 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "mem_copy_no_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 14 1 12 0 65 0 65 0 65 0 252 10 0 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "mem_copy_with_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 5 3 1 0 1 10 14 1 12 0 65 0 65 0 65 0 252 10 0 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "mem_fill_no_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 13 1 11 0 65 0 65 0 65 0 252 11 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "mem_fill_with_mem" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 5 3 1 0 1 10 13 1 11 0 65 0 65 0 65 0 252 11 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "simd_load_no_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 123 3 2 1 0 10 10 1 8 0 65 0 253 0 4 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "simd_load_with_mem" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 123 3 2 1 0 5 3 1 0 1 10 10 1 8 0 65 0 253 0 4 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "simd_lane_no_mem" (list 0 97 115 109 1 0 0 0 1 6 1 96 1 123 1 123 3 2 1 0 10 13 1 11 0 65 0 32 0 253 84 0 0 0 11) 1)
+      (check-wasm-bin-case alien-tv wd "simd_lane_with_mem" (list 0 97 115 109 1 0 0 0 1 6 1 96 1 123 1 123 3 2 1 0 5 3 1 0 1 10 13 1 11 0 65 0 32 0 253 84 0 0 0 11) 0)
+      (check-wasm-bin-case alien-tv wd "export_mem_no_mem" (list 0 97 115 109 1 0 0 0 7 5 1 1 109 2 0) 1)
+      (check-wasm-bin-case alien-tv wd "export_mem_oob" (list 0 97 115 109 1 0 0 0 5 3 1 0 1 7 5 1 1 109 2 1) 1)
+      (check-wasm-bin-case alien-tv wd "export_mem_0pages" (list 0 97 115 109 1 0 0 0 5 3 1 0 0 7 5 1 1 109 2 0) 0)
+      (check-wasm-bin-case alien-tv wd "block_5b_i32" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 13 1 11 0 2 255 255 255 255 127 65 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "block_2b_i32" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 10 1 8 0 2 255 127 65 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "loop_5b_i64" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 126 3 2 1 0 10 13 1 11 0 3 254 255 255 255 127 66 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "if_5b_f32" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 125 3 2 1 0 10 24 1 22 0 65 1 4 253 255 255 255 127 67 0 0 0 0 5 67 0 0 0 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "try_5b_f64" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 124 3 2 1 0 10 30 1 28 0 6 252 255 255 255 127 68 0 0 0 0 0 0 0 0 25 68 0 0 0 0 0 0 0 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "block_5b_v128" (list 0 97 115 109 1 0 0 0 1 6 1 96 1 123 1 123 3 2 1 0 10 13 1 11 0 2 251 255 255 255 127 32 0 11 11) 1)
+      (check-wasm-bin-case alien-tv wd "block_1b_i32" (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 10 9 1 7 0 2 127 65 0 11 11) 0)
+      (check-wasm-bin-case alien-tv wd "block_1b_void" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 7 1 5 0 2 64 11 11) 0)
+      (check-wasm-bin-case alien-tv wd "block_2b_type0" (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 10 8 1 6 0 2 128 0 11 11) 0)
+      (check-wasm-bin-case alien-tv wd "select_externref" (list 0 97 115 109 1 0 0 0 1 7 1 96 2 111 111 1 111 3 2 1 0 10 11 1 9 0 32 0 32 1 65 1 27 11) 1)
+      (check-wasm-bin-case alien-tv wd "select_externref_unr" (list 0 97 115 109 1 0 0 0 1 6 1 96 1 111 1 111 3 2 1 0 10 10 1 8 0 0 32 0 65 1 27 11) 1)
+      (check-wasm-bin-case alien-tv wd "select_typed_externref" (list 0 97 115 109 1 0 0 0 1 7 1 96 2 111 111 1 111 3 2 1 0 10 13 1 11 0 32 0 32 1 65 1 28 1 111 11) 0))))
+
+(def- run-binder-soundness-regressions ((root str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-tv (sh/path-join root "build/alien-tv"))
+         (sd (sh/path-join td "bind_snd"))
+         (bd1 (sh/path-join sd "bd1")) (bd2 (sh/path-join sd "bd2"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" bd1 bd2) ""))
+         ;; 1. Omitted user functions in tv_x64_user.s + empty/truncated udata string bypass
+         (src1 (sh/path-join sd "str_two.aln")) (elf1 (sh/path-join sd "str_two.elf"))
+         (_w1 (write-file src1 "(def f1 ((i i64)) -> i64 (byte \"tv-snd-secret-str\" i))\n(def f2 ((x i64)) -> i64 (fx+ x 2))\n(def main () -> i64 (fx+ (f1 0) (f2 1)))\n"))
+         (rc1 (sh/exec-cmd (list alien "--verify-ir" "--verify-ir-tv-dir" bd1 "-O1" "--file" src1 "--out-elf" elf1) ""))
+         (_ok1 (if (fx= (at rc1 0) 0) t (error "binder soundness compile1 failed")))
+         (rt1 (sh/path-join bd1 "tv_x64_rt_air.sexp")) (img1 (sh/path-join bd1 "tv_x64_img.sexp"))
+         (dat1 (sh/path-join bd1 "tv_x64_data.sexp")) (gas1 (sh/path-join bd1 "tv_x64_user.s"))
+         (met1 (sh/path-join bd1 "tv_meta.sexp"))
+         (rpos1 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas1 met1) ""))
+         (_cpos1 (if (fx= (at rpos1 0) 0) (print "[POS bind-snd] baseline 2-fn+str ELF passed --check-x64-bind") (error "bind-snd pos1 failed")))
+         (gtxt (read-file gas1)) (i2 (s/index-of gtxt "\nxfn_2:"))
+         (gas-tr (sh/path-join sd "gas_trunc.s"))
+         (_wgtr (write-file gas-tr (if (fx> i2 0) (sub gtxt 0 (fx+ i2 1)) (error "missing xfn_2 in gas"))))
+         (rgtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat1 gas-tr met1) ""))
+         (_cgtr (if (fx= (at rgtr 0) 1) (print "[KILL gas-omit-fn] truncated tv_x64_user.s missing xfn_2.. rejected exit 1") (error "gas-omit-fn escaped!")))
+         ;; Tamper ELF string bytes + empty udata () AND truncated xstr udata
+         (eb1 (read-file elf1)) (so1 (s/index-of eb1 "tv-snd-secret-str"))
+         (elf1-t (sh/path-join sd "str_two_t.elf"))
+         (_we1t (write-file elf1-t (flip-byte-at eb1 so1)))
+         (dat-emp (sh/path-join sd "dat_empty.sexp"))
+         (_wde (write-file dat-emp "(tv-x64-data-v1 (udata ()) (rtdata ()))\n"))
+         (rde (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-emp gas1 met1) ""))
+         (_cde (if (fx= (at rde 0) 1) (print "[KILL udata-empty-bypass] tampered ELF string + empty udata rejected exit 1") (error "udata-empty-bypass escaped!")))
+         (dtxt (read-file dat1)) (ds-pos (s/index-of dtxt "\"tv-snd-secret-str\""))
+         (d-pre (sub dtxt 0 ds-pos)) (d-xstr (s/last-index-of d-pre "(0 \"xstr_"))
+         (d-tail (sub dtxt ds-pos (len dtxt))) (d-nxt (s/index-of d-tail "(0 \""))
+         (dat-tr (sh/path-join sd "dat_trunc.sexp"))
+         (_wdtr (write-file dat-tr (cat (sub dtxt 0 d-xstr) (sub d-pre d-xstr (fx+ d-xstr 13)) " (46 10256) " (sub d-tail d-nxt (len d-tail)))))
+         (rdtr (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-tr gas1 met1) ""))
+         (_cdtr (if (fx= (at rdtr 0) 1) (print "[KILL udata-xstr-trunc] tampered ELF string + truncated xstr udata rejected exit 1") (error "udata-xstr-trunc escaped!")))
+         ;; 2. 61-bit fixnum wrap in bt-fused-p: 2-bit mask (1<<61)|(1<<35) vs 1-bit bt rdi, 35
+         (src2 (sh/path-join sd "bt_wrap.aln")) (elf2 (sh/path-join sd "bt_wrap.elf"))
+         (_w2 (write-file src2 "(def g1 ((x i64)) -> i64 (fx+ x 11))\n(def g2 ((x i64)) -> i64 (fx+ x 22))\n(def f ((x i64)) -> i64 (if (fx= (fxand x 4294967296) 0) (g1 x) (g2 x)))\n(def main () -> i64 (f 0))\n"))
+         (rc2 (sh/exec-cmd (list alien "--verify-ir" "--verify-ir-tv-dir" bd2 "-O1" "--file" src2 "--out-elf" elf2) ""))
+         (_ok2 (if (fx= (at rc2 0) 0) t (error "bt_wrap compile failed")))
+         (rt2 (sh/path-join bd2 "tv_x64_rt_air.sexp")) (img2 (sh/path-join bd2 "tv_x64_img.sexp"))
+         (dat2 (sh/path-join bd2 "tv_x64_data.sexp")) (gas2 (sh/path-join bd2 "tv_x64_user.s"))
+         (met2 (sh/path-join bd2 "tv_meta.sexp"))
+         (rpos2 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 gas2 met2) ""))
+         (_cpos2 (if (fx= (at rpos2 0) 0) (print "[POS bt-fusion] unmodified Wave-2C bt binary passed --check-x64-bind") (error "bt-fusion pos failed")))
+         (g2-bad (sh/path-join sd "bt_bad.s"))
+         (_wg2b (write-file g2-bad (s/replace-all (read-file gas2) "mov r11, 34359738368" "mov r11, 2305843043573432320")))
+         (rg2b (sh/exec-cmd (list alien-tv "--check-x64-bind" elf2 rt2 img2 dat2 g2-bad met2) ""))
+         (_cg2b (if (fx= (at rg2b 0) 1) (print "[KILL bt-61bit-wrap] 2-bit mask 0x2000000800000000 vs 1-bit bt rejected exit 1") (error "bt-61bit-wrap escaped!")))
+         ;; 3. Crafted ELF64 header with huge e_phoff = u64_max -> clean exit 1, zero LispError crash!
+         (bad-elf (sh/path-join sd "huge_phoff.elf"))
+         (bs (bytes-of-i64s
+               (list 127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0 2 0 62 0 1 0 0 0 0 0 0 0 0 0 0 0
+                     255 255 255 255 255 255 255 255 0 0 0 0 0 0 0 0 0 0 0 0 64 0 56 0 1 0 0 0 0 0 0 0)
+               (strbuf-new 64)))
+         (_wbe (write-file bad-elf bs))
+         (rbe (sh/exec-cmd (list alien-tv "--check-x64-bind" bad-elf rt1 img1 dat1 gas1 met1) ""))
+         (_cbe (if (and (fx= (at rbe 0) 1) (fx< (s/index-of (at rbe 2) "LispError") 0))
+                 (print "[KILL elf-phoff-overflow] huge e_phoff rejected cleanly exit 1 without LispError")
+                 (error (cat "elf-phoff-overflow crashed or escaped: rc=" (str (at rbe 0)) " err=" (at rbe 2))))))
+    (run-binder-udata-btbl3-regressions alien-tv sd elf1 elf1-t rt1 img1 dat1 gas1 met1)))
+
+;; Helper for L2 (udata repeated-label sum bypass) & L3 (BTBL3 xa_bt_top_bar presence/VA check).
+(def- run-binder-udata-btbl3-regressions ((alien-tv str) (sd str) (elf1 str) (elf1-t str)
+                                          (rt1 str) (img1 str) (dat1 str) (gas1 str) (met1 str)) -> bool (!io !fs !exec !try)
+  (let* ((dtxt (read-file dat1))
+         (ds-pos (s/index-of dtxt "\"tv-snd-secret-str\""))
+         (d-pre (sub dtxt 0 ds-pos))
+         (d-xstr (s/last-index-of d-pre "(0 \"xstr_"))
+         (d-tail (sub dtxt ds-pos (len dtxt)))
+         (d-nxt (s/index-of d-tail "(0 \""))
+         (lbl-tail (sub d-pre d-xstr (len d-pre)))
+         (lbl-end (s/index-of lbl-tail ")"))
+         (lbl-form (sub lbl-tail 0 (fx+ lbl-end 1)))
+         (hdr16 (cat lbl-form " (46 10256) (46 17) "))
+         (orig-entry (cat (sub d-pre d-xstr (len d-pre)) (sub d-tail 0 d-nxt)))
+         ;; L2 attack 1: 3x repeated 16B header + tampered ELF string payload (old sum gave 48 B >= 34 B!)
+         (dat-dup3 (sh/path-join sd "dat_dup3.sexp"))
+         (_wd3 (write-file dat-dup3 (cat (sub dtxt 0 d-xstr) hdr16 hdr16 hdr16 (sub d-tail d-nxt (len d-tail)))))
+         (rd3 (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-t rt1 img1 dat-dup3 gas1 met1) ""))
+         (_cd3 (if (fx= (at rd3 0) 1)
+                 (print "[KILL udata-dup-sum-bypass] 3x 16B xstr header + tampered ELF payload rejected exit 1")
+                 (error (cat "udata-dup-sum-bypass escaped: " (at rd3 1) (at rd3 2)))))
+         ;; L2 attack 2: duplicate valid label on untampered ELF (pins duplicate-label guard independently)
+         (dat-dupv (sh/path-join sd "dat_dupv.sexp"))
+         (_wdv (write-file dat-dupv (cat (sub dtxt 0 d-xstr) orig-entry orig-entry (sub d-tail d-nxt (len d-tail)))))
+         (rdv (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1 rt1 img1 dat-dupv gas1 met1) ""))
+         (_cdv (if (fx= (at rdv 0) 1)
+                 (print "[KILL udata-dup-label] duplicate static data label rejected exit 1")
+                 (error (cat "udata-dup-label escaped: " (at rdv 1) (at rdv 2)))))
+         ;; L3 BTBL3 xa_bt_top_bar: rewrite first BTBL3 entry from `(47 "xen_1" rel32)` to `(46 1 u32)`
+         (eb1 (read-file elf1))
+         (bt-mag (bytes-of-i64s (list 68 65 84 66 0 0 0 0) (strbuf-new 8)))
+         (bt-off (s/index-of eb1 bt-mag))
+         (_btchk (if (fx< bt-off 0) (error "missing BTBL3 sentinel in str_two.elf") t))
+         (e0-off (fx+ bt-off 16))
+         (elf1-bt (sh/path-join sd "str_two_bt.elf"))
+         (u32-1 (bytes-of-i64s (list 1 0 0 0) (strbuf-new 4)))
+         (_webt (write-file elf1-bt (cat (sub eb1 0 e0-off) u32-1 (sub eb1 (fx+ e0-off 4) (len eb1)))))
+         (bt-dpos (s/index-of dtxt "(46 1112817988)"))
+         (d-bt-tail (sub dtxt bt-dpos (len dtxt)))
+         (x1-rel "(47 \"xen_1\" rel32)")
+         (x1-pos (s/index-of d-bt-tail x1-rel))
+         (_dxchk (if (fx< x1-pos 0) (error "missing xen_1 rel32 in BTBL3 udata") t))
+         (dat-bt (sh/path-join sd "dat_bt.sexp"))
+         (_wdbt (write-file dat-bt
+                  (cat (sub dtxt 0 bt-dpos) (sub d-bt-tail 0 x1-pos) "(46 1 u32)"
+                       (sub d-bt-tail (fx+ x1-pos (len x1-rel)) (len d-bt-tail)))))
+         (rbt-miss (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img1 dat-bt gas1 met1) ""))
+         (_cbt-miss (if (fx= (at rbt-miss 0) 1)
+                      (print "[KILL btbl3-topbar-missing] BTBL3 nr=1 entry without xa_bt_top_bar in symtab rejected exit 1")
+                      (error (cat "btbl3-topbar-missing escaped: " (at rbt-miss 1) (at rbt-miss 2)))))
+         ;; Extract xfn_1 and xfn_2 VAs from img1 to test both wrong-VA negative and exact-VA positive
+         (itxt (read-file img1))
+         (k1 "(\"xfn_1\" ") (p1 (s/index-of itxt k1)) (p1e (s/index-of (sub itxt p1 (len itxt)) ")"))
+         (va1 (sub itxt (fx+ p1 (len k1)) (fx+ p1 p1e)))
+         (k2 "(\"xfn_2\" ") (p2 (s/index-of itxt k2)) (p2e (s/index-of (sub itxt p2 (len itxt)) ")"))
+         (va2 (sub itxt (fx+ p2 (len k2)) (fx+ p2 p2e)))
+         (img-bt-bad (sh/path-join sd "img_bt_bad.sexp"))
+         (img-bt-ok (sh/path-join sd "img_bt_ok.sexp"))
+         (_wibb (write-file img-bt-bad (s/replace-all itxt "(symtab " (cat "(symtab (\"xa_bt_top_bar\" " va2 ") "))))
+         (_wibo (write-file img-bt-ok (s/replace-all itxt "(symtab " (cat "(symtab (\"xa_bt_top_bar\" " va1 ") "))))
+         (rbt-bad (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-bad dat-bt gas1 met1) ""))
+         (_cbt-bad (if (fx= (at rbt-bad 0) 1)
+                     (print "[KILL btbl3-topbar-va] BTBL3 nr=1 entry with wrong xa_bt_top_bar VA rejected exit 1")
+                     (error (cat "btbl3-topbar-va escaped: " (at rbt-bad 1) (at rbt-bad 2)))))
+         (rbt-ok (sh/exec-cmd (list alien-tv "--check-x64-bind" elf1-bt rt1 img-bt-ok dat-bt gas1 met1) ""))
+         (_cbt-ok (if (fx= (at rbt-ok 0) 0)
+                    (print "[POS btbl3-topbar-va] BTBL3 nr=1 entry with matching xa_bt_top_bar VA accepted exit 0")
+                    (error (cat "btbl3-topbar-va pos failed: " (at rbt-ok 1) (at rbt-ok 2))))))
+    t))
+
+(def- run-conv-and-noeh-regressions ((root str) (td str) (lean-bin str) (olean-d str)) -> bool (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (alien-run (sh/path-join root "build/alien-run"))
+         (node (sh/which "node"))
+         (cd (sh/path-join td "conv_snd"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" cd) ""))
+         (_cps (write-file (sh/path-join cd "tv_snap_conv.aln") (read-file (sh/path-join root "tools/tv/tv_snap_conv.aln"))))
+         (cv-p (sh/path-join cd "check_conv_snd.aln"))
+         (_wcv (write-file cv-p
+                 (cat "(import tv_snap_conv :as sc)\n(import sh :as sh)\n(import str :as s)\n"
+                      "(def- must-rej ((lbl str) (r any)) -> nil (!io) (if (not (car r)) (print (cat \"[KILL \" lbl \"] \" (cdr r))) (error (cat lbl \" escaped!\"))))\n"
+                      "(def- must-ok ((lbl str) (r any)) -> nil (!io) (if (car r) (print (cat \"[POS \" lbl \"] emitted\")) (error (cat lbl \" unexpectedly rejected: \" (cdr r)))))\n"
+                      "(def xa-cli-main () -> i64 (!io !fs !exec !try)\n"
+                      "  (let* ((lean \"" lean-bin "\") (od \"" olean-d "\") (cd \"" cd "\")\n"
+                      "         (air40 '(air-module \"m\" (func f ((p i64) (i i64)) (block b0 ((p i64) (i i64)) (= (v i8) (l.loadx (type i8) p i (i 1) (i 16))) (= (z i64) (l.zext (type i64) v)) (ret z)))))\n"
+                      "         (air44 '(air-module \"m\" (func f ((p i64) (i i64)) (block b0 ((p i64) (i i64)) (= (v i64) (l.loadx (type i64) p i (i 8) (i 16))) (ret v)))))\n"
+                      "         (air44-bad '(air-module \"m\" (func f ((p i64) (i i64)) (block b0 ((p i64) (i i64)) (= (v i64) (l.loadx (type i64) p i (i 1) (i 16))) (ret v)))))\n"
+                      "         (air0 '(air-module \"m\" (func f () (block b0 () (= (r i64) (l.const (i 0))) (ret r)))))\n"
+                      "         (air-bad-ld '(air-module \"m\" (func f ((p i64)) (block b0 ((p i64)) (= (r i64) (l.load (type f64) p (i 0))) (ret r)))))\n"
+                      "         (air-bad-st '(air-module \"m\" (func f ((p i64) (v i64)) (block b0 ((p i64) (v i64)) (= (u i64) (l.store (type f64) p (i 0) v)) (ret u)))))\n"
+                      "         (air-bad-lx '(air-module \"m\" (func f ((p i64) (i i64)) (block b0 ((p i64) (i i64)) (= (v i64) (l.loadx (type f64) p i (i 8) (i 0))) (ret v)))))\n"
+                      "         (m '(tv-meta-v1 (fn-lbl-map (\"f\" \"xfn_1\"))))\n"
+                      "         (a64-try (lambda (ins) (sc/emit-native-lean-cert \"aarch64\" air0 air0 m (list 'xa-air-a64-mir-dump 0 0 0 (list (list \"xfn_1\" 0 0 0 (list '(lbl \"xfn_1\") ins '(ret))))) \"h\" \"l\" \"a\")))\n"
+                      "         (r40 (sc/emit-native-lean-cert \"x86-64\" air40 air40 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (40 0 7 6 16) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "         (r44 (sc/emit-native-lean-cert \"x86-64\" air44 air44 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (44 0 7 6 16) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "         (rfpx (sc/emit-native-lean-cert \"x86-64\" air0 air0 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 0 0 0 ((0 \"xfn_1\") (18 5) (1 5 4) (14 0 5 -1) (19 5) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "         (rfpa (sc/emit-native-lean-cert \"aarch64\" air0 air0 m '(xa-air-a64-mir-dump 0 0 0 ((\"xfn_1\" 0 0 0 ((lbl \"xfn_1\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (add-i 0 29 1) (ldp-post 29 30 31 2) (ret))))) \"h\" \"l\" \"a\")))\n"
+                      "    (if (not (and (car r40) (car r44) (car rfpx) (car rfpa))) (error \"expected certs did not emit\") nil)\n"
+                      "    (write-file (cat cd \"/ok40.lean\") (cdr r40)) (write-file (cat cd \"/ok44.lean\") (cdr r44))\n"
+                      "    (let* ((sx (cdr rfpx)) (ix (s/index-of sx \"theorem tv_stage1_ok\"))\n"
+                      "           (sa (cdr rfpa)) (ia (s/index-of sa \"theorem tv_stage1_ok\")))\n"
+                      "      (write-file (cat cd \"/fpx.lean\") (cat (sub sx 0 ix) \"theorem fp_x64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree x64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 b.insts b.term | [] => some (.ret [])) = none := by decide\\n\"))\n"
+                      "      (write-file (cat cd \"/fpa.lean\") (cat (sub sa 0 ia) \"theorem fp_a64_clob : (match tv_mir_fn_0.blks with | b :: _ => symExecMirTree a64Abi tv_mir_fn_0 [] 32 (initMirEntrySymMap tv_mir_fn_0.savedCalleeRegs tv_mir_fn_0.paramRegs) .empty none [] 0 b.insts b.term | [] => some (.ret [])) = none := by decide\\n\")))\n"
+                      "    (if (not (and (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/ok40.lean\")) \"\") 0) 0)\n"
+                      "                  (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/ok44.lean\")) \"\") 0) 0)))\n"
+                      "      (error \"real 5-elem op 40/44 failed Lean\") (print \"[POS op40/op44] real 5-elem x86-64 op 40 (scale=1) & op 44 (scale=8) certified\"))\n"
+                      "    (if (not (and (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/fpx.lean\")) \"\") 0) 0)\n"
+                      "                  (fx= (at (sh/exec-cmd (list \"/usr/bin/env\" (cat \"LEAN_PATH=\" od) lean \"-DwarningAsError=true\" (cat cd \"/fpa.lean\")) \"\") 0) 0)))\n"
+                      "      (error \"fp integer read did not return none in symExecMirTree!\") (print \"[KILL fp-clobber] mov rbp,rsp / mov x29,sp integer reads yield none in symExecMirTree\"))\n"
+                      "    (must-rej \"op40-6elem-forged\" (sc/emit-native-lean-cert \"x86-64\" air40 air40 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (40 0 7 6 1 16) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"op44-6elem-forged\" (sc/emit-native-lean-cert \"x86-64\" air44-bad air44-bad m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (44 0 7 6 1 16) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"op148-sh4\" (sc/emit-native-lean-cert \"x86-64\" air0 air0 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 0 0 0 ((0 \"xfn_1\") (148 0 7 6 4 0) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"op148-sh-neg\" (sc/emit-native-lean-cert \"x86-64\" air0 air0 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 0 0 0 ((0 \"xfn_1\") (148 0 7 6 -1 0) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-ok \"op148-sh3\" (sc/emit-native-lean-cert \"x86-64\" air0 air0 m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 0 0 0 ((0 \"xfn_1\") (148 0 7 6 3 0) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"a64-shiftr-neg\" (a64-try '(add-r-lsl 0 0 1 -1)))\n"
+                      "    (must-rej \"a64-shiftr-64\" (a64-try '(add-r-lsl 0 0 1 64)))\n"
+                      "    (must-ok \"a64-shiftr-63\" (a64-try '(add-r-lsl 0 0 1 63)))\n"
+                      "    (must-rej \"a64-bm-immr-neg\" (a64-try '(and-bm 0 0 -1 0)))\n"
+                      "    (must-rej \"a64-bm-immr-64\" (a64-try '(and-bm 0 0 64 0)))\n"
+                      "    (must-rej \"a64-bm-imms-neg\" (a64-try '(and-bm 0 0 0 -1)))\n"
+                      "    (must-rej \"a64-bm-imms63\" (a64-try '(and-bm 0 0 0 63)))\n"
+                      "    (must-rej \"a64-tstbm-imms63\" (a64-try '(tst-bm 0 0 63)))\n"
+                      "    (must-ok \"a64-bm-ok\" (a64-try '(and-bm 0 0 63 62)))\n"
+                      "    (must-ok \"a64-tstbm-ok\" (a64-try '(tst-bm 0 0 62)))\n"
+                      "    (must-rej \"a64-cmpi-neg\" (a64-try '(cmp-i 0 -1)))\n"
+                      "    (must-rej \"a64-cmpi-4096\" (a64-try '(cmp-i 0 4096)))\n"
+                      "    (must-ok \"a64-cmpi-4095\" (a64-try '(cmp-i 0 4095)))\n"
+                      "    (must-rej \"a64-sbfm-neg\" (a64-try '(sbfm 0 0 -1 63)))\n"
+                      "    (must-rej \"a64-sbfm-64\" (a64-try '(sbfm 0 0 64 63)))\n"
+                      "    (must-ok \"a64-sbfm-ok\" (a64-try '(sbfm 0 0 3 63)))\n"
+                      "    (must-rej \"a64-ubfm-immr-neg\" (a64-try '(ubfm 0 0 -1 63)))\n"
+                      "    (must-rej \"a64-ubfm-immr-64\" (a64-try '(ubfm 0 0 64 63)))\n"
+                      "    (must-rej \"a64-ubfm-imms-neg\" (a64-try '(ubfm 0 0 0 -1)))\n"
+                      "    (must-rej \"a64-ubfm-imms-64\" (a64-try '(ubfm 0 0 65 64)))\n"
+                      "    (must-ok \"a64-ubfm-shr\" (a64-try '(ubfm 0 0 0 63)))\n"
+                      "    (must-ok \"a64-ubfm-shl\" (a64-try '(ubfm 0 0 61 60)))\n"
+                      "    (must-rej \"a64-movz-imm-neg\" (a64-try '(movz 0 -1 0)))\n"
+                      "    (must-rej \"a64-movz-imm-65536\" (a64-try '(movz 0 65536 0)))\n"
+                      "    (must-rej \"a64-movz-hw-neg\" (a64-try '(movz 0 1 -1)))\n"
+                      "    (must-rej \"a64-movz-hw4\" (a64-try '(movz 0 1 4)))\n"
+                      "    (must-ok \"a64-movz-ok\" (a64-try '(movz 0 65535 3)))\n"
+                      "    (must-rej \"a64-addi-neg\" (a64-try '(add-i 0 0 -1)))\n"
+                      "    (must-rej \"a64-addi-4096\" (a64-try '(add-i 0 0 4096)))\n"
+                      "    (must-ok \"a64-addi-4095\" (a64-try '(add-i 0 0 4095)))\n"
+                      "    (must-rej \"a64-tbz-neg\" (a64-try '(tbz 0 -1 \"xfn_1\")))\n"
+                      "    (must-rej \"a64-tbz-bit64\" (a64-try '(tbz 0 64 \"xfn_1\")))\n"
+                      "    (must-ok \"a64-tbz-63\" (a64-try '(tbz 0 63 \"xfn_1\")))\n"
+                      "    (must-rej \"air-load-f64\" (sc/emit-native-lean-cert \"x86-64\" air-bad-ld air-bad-ld m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (2 0 7 0) (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"air-store-f64\" (sc/emit-native-lean-cert \"x86-64\" air-bad-st air-bad-st m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    (must-rej \"air-loadx-f64\" (sc/emit-native-lean-cert \"x86-64\" air-bad-lx air-bad-lx m '(xa-mir-dump 0 0 0 ((\"xfn_1\" 2 0 0 ((0 \"xfn_1\") (21))))) \"h\" \"l\" \"a\"))\n"
+                      "    0))\n")))
+         (rcv (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join root "lib") cv-p) ""))
+         (_ccv (if (fx= (at rcv 0) 0) (print (s/trim (at rcv 1))) (error (cat "conv soundness test failed: " (at rcv 2) (at rcv 1)))))
+         ;; 1-arg & 2-arg --wasm-no-eh --lib -O2 inlined leaves (local.tee + 0xa7 + low3Facts!)
+         (p-a12 (sh/path-join cd "noeh_a12.aln")) (w-a12 (sh/path-join cd "noeh_a12.wasm"))
+         (_wa12 (write-file p-a12
+                  (cat "(def calc ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n"
+                       "(def addmul ((a i64) (b i64)) -> i64 (fx+ (fx* a 3) b))\n"
+                       "(export-c \"calc\" calc ((x i64)) -> i64)\n"
+                       "(export-c \"addmul\" addmul ((a i64) (b i64)) -> i64)\n")))
+         (ra12 (sh/exec-cmd (list alien-tv "--verify-compile" "-O2" "--caps" "none" "--strict-types" "--target" "wasm32"
+                                  "--wasm-no-eh" "--lib" "--file" p-a12 "--out-obj" w-a12 "--tv-lean" lean-bin) ""))
+         (_ca12 (if (fx= (at ra12 0) 0) t (error (cat "noeh 1/2-arg leaf failed: " (at ra12 2) (at ra12 1)))))
+         (rn12 (sh/exec-cmd (list node "-e"
+                 (cat "const fs=require('fs');const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('" w-a12 "'))).exports;"
+                      "if(e.calc(10n)!==37n||e.calc(-5n)!==-8n||e.addmul(10n,4n)!==34n||e.addmul(-3n,2n)!==-7n)process.exit(1);console.log('NOEH12_OK');")) ""))
+         (_cn12 (if (and (fx= (at rn12 0) 0) (fx>= (s/index-of (at rn12 1) "NOEH12_OK") 0))
+                  (print "[POS noeh-inlined-1-2arg] 1-arg (local.tee) & 2-arg (local.tee kl) --wasm-no-eh --lib -O2 leaves certified & Node-verified")
+                  (error (cat "noeh 1/2-arg node check failed: " (at rn12 2))))))
+    t))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((root (detect-root)) (lean-bin (find-lean-436)) (td (sh/mktemp-dir "alien_tv_neg51")))
     (cond
@@ -813,17 +1173,20 @@
       (t
        (let* ((od (find-or-build-oleans root td lean-bin))
               (lean-p (sh/path-join td "TvNegGate51.lean"))
-              (_wl (write-file lean-p (cat (lean-gate-a-part1) (lean-gate-a-part2))))
+              (_wl (write-file lean-p (cat (lean-gate-a-part1) (lean-gate-a-part2) (lean-wasm-validator-negatives))))
               (rl (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" od) lean-bin "-DwarningAsError=true" lean-p) ""))
               (ok1 (if (fx= (at rl 0) 0)
-                     (progn (print "[PASS Gate A Lean] 45 Lean catalog mutants + 3 R3 exploits + 6 metadata controls + matched positives verified!") t)
+                     (progn (print "[PASS Gate A Lean] 45 Lean catalog mutants + 3 R3 exploits + 6 metadata controls + 11 Wasm validator negatives + matched positives verified!") t)
                      (progn (print-err (cat "[FAIL Gate A Lean]\n" (at rl 2) (at rl 1))) nil)))
               (ok2 (if ok1 (run-binder-and-cli-negatives root td lean-bin od) nil))
               (ok3 (if ok2 (run-gate-b root td lean-bin) nil))
               (ok4 (if ok3 (run-round7-regressions root td lean-bin od) nil))
               (ok5 (if ok4 (run-round8-regressions root td lean-bin) nil))
-              (ok6 (if ok5 (run-round9-regressions root td lean-bin) nil)))
+              (ok6 (if ok5 (run-round9-regressions root td lean-bin) nil))
+              (ok7 (if ok6 (run-wasm-bin-validator-regressions root td) nil))
+              (ok8 (if ok7 (run-binder-soundness-regressions root td) nil))
+              (ok9 (if ok8 (run-conv-and-noeh-regressions root td lean-bin od) nil)))
          (sh/rm-rf td)
-         (if (and ok1 ok2 ok3 ok4 ok5 ok6)
-           (progn (print "[TV NEGATIVES PASS] Gate A: 51/51 frozen catalog mutants + Round 3-9 exploits KILLED (100.0%); Gate B: positive + 4/4 type-preserving runtime-premise mutations PASSED!") 0)
+         (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)
+           (progn (print "[TV NEGATIVES PASS] Gate A: 51/51 frozen catalog mutants + all soundness/validator/binder/converter regressions KILLED (100.0%); Gate B: positive + 4/4 type-preserving runtime-premise mutations PASSED!") 0)
            1))))))
