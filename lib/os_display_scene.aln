@@ -546,30 +546,61 @@
               (res/Ok (bump-descendants d1 (os-display-children d1 sid) 0)))
             (res/Err (err "ERR_ARG" "only windows minimize")))))))
 
-  ;; Live surface ids from bottom to top: by layer, then stacking index (children above their parent).
-  (def os-display-stack-order ((d UiDisplay)) -> (list i64)
-    (sort-ids (uidisplay-surfaces d) (map-keys (uidisplay-surfaces d))))
-
-  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
-  (def- rev-prepend-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-prepend-i64 (cdr rev) (cons (car rev) tail))))
-
-  ;; Tail-recursive insertion of id k into sorted list xs in O(1) stack.
-  (def- insert-id-loop ((m (map i64 Surface)) (k i64) (xs (list i64)) (pre (list i64))) -> (list i64)
-    (cond
-      ((null xs) (rev-prepend-i64 pre (list k)))
-      ((below-p m k (car xs)) (rev-prepend-i64 pre (cons k xs)))
-      (t (insert-id-loop m k (cdr xs) (cons (car xs) pre)))))
-
-  ;; Tail-recursive insertion sort loop behind sort-ids (O(1) stack).
-  (def- sort-ids-loop ((m (map i64 Surface)) (ks (list i64)) (acc (list i64))) -> (list i64)
+  ;; Build 4-element precomputed sort keys [sid, (layer << 2) | rank, ridx, sidx] without closures.
+  (def- build-keys-loop ((m (map i64 Surface)) (ks (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
     (if (null ks)
       acc
-      (sort-ids-loop m (cdr ks) (insert-id-loop m (car ks) acc nil))))
+      (let* ((sid (car ks)) (s (get m sid)) (pid (surface-parent-id s))
+             (ridx (if (fx= pid 0) (surface-stack-index s) (root-index m s 0)))
+             (rank (cond ((fx= pid 0) 0) ((fx= (surface-kind s) (ui/KIND-MEDIA-PROTECTED)) 2) (t 1))))
+        (build-keys-loop m (cdr ks) (cons (vec sid (fxor (fxshl (surface-layer s) 2) rank) ridx (surface-stack-index s)) acc)))))
 
-  ;; Insertion sort of ids by (layer, stacking key), where a child sorts by its root window's index then its own.
-  (def- sort-ids ((m (map i64 Surface)) (ks (list i64))) -> (list i64)
-    (sort-ids-loop m ks nil))
+  ;; Live surface ids from bottom to top: by layer, then stacking index (children above their parent).
+  ;; Precomputes 4-element keys in one pass and sorts in O(N log N) with zero closures and zero HAMT lookups during sort.
+  (def os-display-stack-order ((d UiDisplay)) -> (list i64)
+    (let* ((m (uidisplay-surfaces d)) (ks (build-keys-loop m (map-keys m) nil)))
+      (extract-sids (msort-keys ks (len ks)) nil)))
+
+  ;; True when precomputed surface key a draws strictly below b (matches below-p total order exactly).
+  (def- key-below-p ((a (vec i64)) (b (vec i64))) -> bool
+    (let* ((lra (vec-ref a 1)) (lrb (vec-ref b 1)) (la (fxshr lra 2)) (lb (fxshr lrb 2)))
+      (if (not (fx= la lb))
+        (fx< la lb)
+        (let ((ra (vec-ref a 2)) (rb (vec-ref b 2)))
+          (if (not (fx= ra rb))
+            (fx< ra rb)
+            (let ((ka (fxand lra 3)) (kb (fxand lrb 3)))
+              (cond ((fx= ka 0) t)
+                    ((fx= kb 0) nil)
+                    ((not (fx= ka kb)) (fx< ka kb))
+                    (t (fx< (vec-ref a 3) (vec-ref b 3))))))))))
+
+  ;; Reverse-prepend precomputed key list rev onto tail in O(1) stack.
+  (def- rev-prepend-keys ((rev (list (vec i64))) (tail (list (vec i64)))) -> (list (vec i64))
+    (if (null rev) tail (rev-prepend-keys (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two sorted key lists ascending in O(N) time and O(1) stack.
+  (def- merge-keys ((a (list (vec i64))) (b (list (vec i64))) (acc (list (vec i64)))) -> (list (vec i64))
+    (cond
+      ((null a) (rev-prepend-keys acc b))
+      ((null b) (rev-prepend-keys acc a))
+      ((key-below-p (car b) (car a)) (merge-keys a (cdr b) (cons (car b) acc)))
+      (t (merge-keys (cdr a) b (cons (car a) acc)))))
+
+  ;; Split key list xs after k items returning (first-k-rev . rest) in O(k) time and O(1) stack.
+  (def- split-keys ((xs (list (vec i64))) (k i64) (acc (list (vec i64)))) -> (pair (list (vec i64)) (list (vec i64)))
+    (if (or (fx<= k 0) (null xs)) (cons acc xs) (split-keys (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; O(N log N) merge sort of precomputed surface keys (N <= 64, recursion depth <= 6).
+  (def- msort-keys ((xs (list (vec i64))) (n i64)) -> (list (vec i64))
+    (if (fx<= n 1)
+      xs
+      (let* ((half (fxshr n 1)) (sp (split-keys xs half nil)))
+        (merge-keys (msort-keys (car sp) half) (msort-keys (cdr sp) (fx- n half)) nil))))
+
+  ;; Extract sorted surface-ids from key list ks into bottom-to-top order in O(N) time and O(1) stack.
+  (def- extract-sids ((ks (list (vec i64))) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc) (extract-sids (cdr ks) (cons (vec-ref (car ks) 0) acc))))
 
   ;; The stacking index of the root window above s (s's own when it has no parent).
   (def- root-index ((m (map i64 Surface)) (s Surface) (steps i64)) -> i64
@@ -582,19 +613,6 @@
     (if (or (fx= (surface-parent-id s) 0) (fx> steps 8) (not (has m (surface-parent-id s))))
       (surface-owner-dom s)
       (root-owner m (get m (surface-parent-id s)) (fx+ steps 1))))
-
-  ;; True when surface a draws below surface b: by layer, then root window index; a window below its children;
-  ;; children in creation order except that a MEDIA-PROTECTED preview is topmost inside its host window.
-  (def- below-p ((m (map i64 Surface)) (a i64) (b i64)) -> bool
-    (let* ((sa (get m a)) (sb (get m b)) (ra (root-index m sa 0)) (rb (root-index m sb 0))
-           (pa (fx= (surface-kind sa) (ui/KIND-MEDIA-PROTECTED))) (pb (fx= (surface-kind sb) (ui/KIND-MEDIA-PROTECTED))))
-      (cond
-        ((not (fx= (surface-layer sa) (surface-layer sb))) (fx< (surface-layer sa) (surface-layer sb)))
-        ((not (fx= ra rb)) (fx< ra rb))
-        ((fx= (surface-parent-id sa) 0) t)
-        ((fx= (surface-parent-id sb) 0) nil)
-        ((not (eq pa pb)) pb)
-        (t (fx< (surface-stack-index sa) (surface-stack-index sb))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Destruction and display death
