@@ -1925,7 +1925,7 @@
               (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) 0)
               (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1))))) 1))))))))
 
-;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
+;; Builds zero-import Wasm32 SDK modules and runs tests/media/web_sdk_suite.aln on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
 (def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((dist (sh/path-join tmp "web_sdk_dist")) (_ (sh/mkdir-p dist))
@@ -1938,7 +1938,7 @@
         (cond
           ((not (= (+ f-sz f-reach) 0)) (list (+ f-sz f-reach) 0))
           ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
-           (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
+           (progn (print "[SKIP] web sdk web_sdk_suite.aln: no node/bun runtime found (build-only verified)") (list 0 0)))
           (t
            (let* ((has-node (equal (car node-st) "ok")) (has-bun (equal (car bun-st) "ok"))
                   (synth (sh/path-join tmp "web_sdk_synth")) (_ (sh/mkdir-p synth))
@@ -1947,8 +1947,9 @@
                   (run1 (lambda ((eng (pair str str)) (nm str))
                           (if (not (equal (car eng) "ok"))
                             (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
-                            (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist synth) "")))
-                              (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
+                            (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/media/web_sdk_suite.aln" "--engine" (cdr eng) dist synth) "")))
+                              (if (and (= (at r 0) 0) (s/contains (at r 1) "AMM_WEB_SDK_ALL_OK")) 0
+                                (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
                   (f-e2e (run-studio-e2e-check alien tmp node-st bun-st))
                   (f (if (not (= f-es 0)) f-es (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e)))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
