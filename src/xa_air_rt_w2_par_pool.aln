@@ -14,13 +14,16 @@
 (def- xa-air-rt-w2p-pool-g-5 ()
   '(
     (parse-s "rt_w2p_count_allowed_cpus" nil (i64) (attrs noguard)
-      "(routine\"rt_w2p_count_allowed_cpus\"()->(i64)(attrs noguard)($x9(fd(sys openat -100(val->i64(data
-  \"rt_d_w2p_thread_status\"))0 0))($x14(< fd 0)0)(let*((buf ptr(alloca 4096))($x2 nr(sys read fd(ptr->i64
-  buf)4096)i 0))(sys-void close fd)(while(<=(+ i 13)nr)(let((p ptr(ptr+ buf i)))(if(and(==(load i64 p 0)
-  7812726516167831619)(==($x29 p 8)1684371311)(==($x5 p 12)58))(let((cnt i64 0))($x23 i 13)(while(< i nr)(
-  $x8(c($x5 buf i)lc(or c 32))($x14(== c 10)cnt)(if(and(>= c 48)(<= c 57))($x23 cnt(popcnt(- c 48)))(if(and(
-  >= lc 97)(<= lc 102))($x23 cnt(popcnt(- lc 87)))($x14(and(!= c 44)(!= c 9)(!= c 32))0)))($x23 i 1)))(ret 0
-  ))))(while(and(< i nr)(!=($x5 buf i)10))($x23 i 1))($x23 i 1))(ret 0))))")
+      "(routine\"rt_w2p_count_allowed_cpus\"()->(i64)(attrs noguard)(impl(linux-kernel(let*((abuf ptr(alloca 256
+  ))(arc0 i64(sys sched_getaffinity 0 256(ptr->i64 abuf))))(if(> arc0 0)(let((arc i64(if(u> arc0 256)256
+  arc0))(acnt i64 0)(ai i64 0))(while(<=(+ ai 8)arc)($x23 acnt(popcnt(load i64 abuf ai)))($x23 ai 8))(while(
+  < ai arc)($x23 acnt(popcnt($x5 abuf ai)))($x23 ai 1))(if(> acnt 0)(ret acnt))))))(portable(progn)))($x9(fd(
+  sys openat -100(val->i64(data\"rt_d_w2p_thread_status\"))0 0))($x14(< fd 0)0)(let*((buf ptr(alloca 4096))(
+  $x2 nr(sys read fd(ptr->i64 buf)4096)i 0))(sys-void close fd)(while(<=(+ i 13)nr)(let((p ptr(ptr+ buf i)))
+  (if(and(==(load i64 p 0)7812726516167831619)(==($x29 p 8)1684371311)(==($x5 p 12)58))(let((cnt i64 0))(
+  $x23 i 13)(while(< i nr)($x8(c($x5 buf i)lc(or c 32))($x14(== c 10)cnt)(if(and(>= c 48)(<= c 57))($x23 cnt
+  (popcnt(- c 48)))(if(and(>= lc 97)(<= lc 102))($x23 cnt(popcnt(- lc 87)))($x14(and(!= c 44)(!= c 9)(!= c
+  32))0)))($x23 i 1)))(ret 0))))(while(and(< i nr)(!=($x5 buf i)10))($x23 i 1))($x23 i 1))(ret 0))))")
     (parse-s "rt_w2p_count_online_cpus" nil (i64) (attrs noguard)
       "(routine\"rt_w2p_count_online_cpus\"nil i64($x9(fd(sys openat -100(val->i64(data
   \"rt_d_w2p_cpu_online\"))0 0))($x14(< fd 0)4)(let*((buf ptr(alloca 128))(nr i64(sys read fd(ptr->i64 buf)

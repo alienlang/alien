@@ -1134,48 +1134,6 @@
                  (xa-be-x64-emit (list 168 dx b)))))
       (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp0 s3))))
 
-;; Register-resident 16-byte `v.broadcast` for i8, i32, i64, f32, and f64 using baseline SSE2 instructions.
-(def xa-be-x64-v-fast-broadcast-16 (ety src-op dx loc-map vmap fr st)
-  (let ((tag (xa-air-v-op-tag src-op)))
-    (cond
-      ((equal ety "i8")
-       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
-         (if (and (fx< sg 0) (not (eq tag 'var)))
-           nil
-           (->> (if (fx>= sg 0) (xa-be-x64-emit (list 1 11 sg) st) (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil nil st))
-             (xa-be-x64-emit '(31 11 255))
-             (xa-be-x64-emit '(77 11 11 16843009))
-             (xa-be-x64-emit (list 79 dx 11))
-             (xa-be-x64-emit (list 155 dx dx 0))))))
-      ((or (equal ety "i32") (equal ety "i64"))
-       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)) (shuf (if (equal ety "i32") 0 68)))
-         (cond
-           ((fx>= sg 0) (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 155 dx dx shuf))))
-           ((or (eq tag 'var) (eq tag 'imm-i))
-            (->> st
-              (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil nil)
-              (xa-be-x64-emit (list 79 dx 11))
-              (xa-be-x64-emit (list 155 dx dx shuf))))
-           (t nil))))
-      ((equal ety "f64")
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (cond
-           ((fx>= sx 0)
-            (if (fx= sx dx)
-              (xa-be-x64-emit (list 101 dx dx) st)
-              (->> st (xa-be-x64-emit (list 152 dx sx)) (xa-be-x64-emit (list 101 dx dx)))))
-           ((eq tag 'var)
-            (->> st (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil) (xa-be-x64-emit (list 101 dx dx))))
-           (t nil))))
-      ((equal ety "f32")
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (cond
-           ((fx>= sx 0) (xa-be-x64-emit (list 155 dx sx 0) st))
-           ((eq tag 'var)
-            (->> st (xa-be-x64-load-op-xmm-typed src-op "f32" dx loc-map vmap fr nil) (xa-be-x64-emit (list 155 dx dx 0))))
-           (t nil))))
-      (t nil))))
-
 ;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
 ;; narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
 ;; is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.
@@ -2392,22 +2350,30 @@
     (cons (at r 0) (xa-append-fast (reverse (at r 1)) (cons alloc (xa-append-fast (reverse (at r 2)) (list ld)))))))
 
 ;; Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
-(def- xa-be-x64-fpx-rewrite (is fn blk flags n rev out)
+(def- xa-be-x64-fpx-rewrite (is fn blk (orig-id i64) (pos i64) (srem i64) use-m flags n rev out)
   (if (null is)
     (vec n (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
                    (xa-air-list-to-vec (reverse rev)) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) out))
     (let* ((ins (car is)) (op (xa-air-inst-op ins)) (w (xa-be-x64-fpx-width ins))
-           (marker (xa-be-x64-fpx-marker op w)))
+           (marker (xa-be-x64-fpx-marker op w))
+           (npos (if (fx> srem 0) pos (fx+ pos 1)))
+           (nsrem (if (fx> srem 0) (fx- srem 1) 0)))
       (cond
         (marker
-         (let ((r (xa-be-x64-fpx-split ins marker fn n blk rev out
-                    (at flags (cond ((equal marker "f16c") 1) ((equal marker "sse41") 2) (t 0))))))
-           (xa-be-x64-fpx-rewrite (cdr is) fn (at r 0) flags (at r 1) nil (at r 2))))
+         (let* ((feat (at flags (cond ((equal marker "f16c") 1) ((equal marker "sse41") 2) (t 0))))
+                (cr (if (and (equal marker "fma3") (fx= w 0) (fx= srem 0))
+                      (xa-be-x64-fpx-try-coalesce is fn blk orig-id pos use-m rev out feat n)
+                      nil)))
+           (if (not (null cr))
+             (xa-be-x64-fpx-rewrite (at cr 3) fn (at cr 0) orig-id (fx+ pos (at cr 4)) 0 use-m flags (at cr 1) nil (at cr 2))
+             (let ((r (xa-be-x64-fpx-split ins marker fn n blk rev out feat)))
+               (xa-be-x64-fpx-rewrite (cdr is) fn (at r 0) orig-id npos nsrem use-m flags (at r 1) nil (at r 2))))))
         ((and (fx> w 0) (fx< w 16))
          (let ((r (xa-be-x64-fpx-scalarize ins fn n)))
-           (xa-be-x64-fpx-rewrite (xa-append-fast (cdr r) (cdr is)) fn blk flags (car r) rev out)))
+           (xa-be-x64-fpx-rewrite (xa-append-fast (cdr r) (cdr is)) fn blk orig-id npos
+             (fx+ nsrem (xa-list-len (cdr r))) use-m flags (car r) rev out)))
         ((and (fx> w 0) (not (fx= w 32)) (not (fx= w 64))) (error "x64 FP FMA vector width is not representable"))
-        (t (xa-be-x64-fpx-rewrite (cdr is) fn blk flags n (cons ins rev) out))))))
+        (t (xa-be-x64-fpx-rewrite (cdr is) fn blk orig-id npos nsrem use-m flags n (cons ins rev) out))))))
 
 ;; Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
 (def- xa-be-x64-fpx-defs (bs b i defs mask)
@@ -2666,14 +2632,14 @@
     (xa-be-x64-fpx-fix-batches (cdr cur) prev (cons (car (xa-air-opt-l-coalesce-blk (car cur))) acc))))
 
 ;; Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
-(def- xa-be-x64-fpx-rewrite-blocks (bs b fn flags n rev)
+(def- xa-be-x64-fpx-rewrite-blocks (bs b fn use-m flags n rev)
   (if (fx>= b (xa-air-v-nblks bs)) (xa-air-list-to-vec (reverse rev))
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk flags n nil rev))
+           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk b 0 0 use-m flags n nil rev))
            (rev1 (at r 1))
            (rev2 (if (and (pairp rev1) (not (eq (cdr rev1) rev)) (xa-air-opt-l-has-batch-attr-p is 0 (vec-len is)))
                    (xa-be-x64-fpx-fix-batches rev1 rev nil) rev1)))
-      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn flags (at r 0) rev2))))
+      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn use-m flags (at r 0) rev2))))
 
 ;; Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 (def- xa-be-x64-fpx-read (dst feature)
@@ -2787,7 +2753,10 @@
                         (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                         (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
         (if (fx= mask 0) marked
-          (xa-air-opt-rebuild-fn marked (xa-be-x64-fpx-rewrite-blocks bs 0 fn (vec "avx2-fma" "f16c" "sse41") 1 nil)))))))
+          (let ((use-m (if (xa-be-x64-fpxc-has-2fma-p bs 0 (xa-air-v-nblks bs))
+                         (xa-be-x64-fpxc-use-blks bs 0 (xa-air-v-nblks bs) (map)) nil)))
+            (xa-air-opt-rebuild-fn marked
+              (xa-be-x64-fpx-rewrite-blocks bs 0 fn use-m (vec "avx2-fma" "f16c" "sse41") 1 nil))))))))
 
 ;; Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 ;; context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
