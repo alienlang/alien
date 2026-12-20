@@ -5,14 +5,6 @@
 #include "user_a64_rt.h"
 
 /* Compiled MIR-verified --strict-unpriv Typed Alien-S EL0 Files leaves (a64_os_user_leaves.aln). */
-extern int64_t aos_a64_files_path_valid(const uint8_t *path, uint64_t len);
-extern int64_t aos_a64_files_space_op_admit(int64_t src_dom, int64_t space_id, int64_t op);
-extern int64_t aos_a64_files_udp_export_admit(int64_t src_dom, int64_t dst_ipv4_be,
-                                              int64_t dst_port, int64_t payload_len);
-extern int64_t aos_a64_files_ifc_admit(const uint8_t *args, uint64_t alen, uint8_t *out, uint64_t olen);
-extern int64_t aos_a64_files_aoskblk1_check(const uint8_t *sec, uint64_t slen,
-                                            int64_t active_fgen, int64_t req_exact,
-                                            uint8_t *out, uint64_t olen);
 extern int64_t aos_a64_files_state_init(uint8_t *st, uint64_t slen);
 extern int64_t aos_a64_files_handle_ctl(uint8_t *st, uint64_t slen,
                                         const uint8_t *sec, uint64_t seclen,
@@ -22,6 +14,8 @@ extern int64_t aos_a64_files_req_pre(uint8_t *st, uint64_t slen,
 extern int64_t aos_a64_files_req_post(uint8_t *st, uint64_t slen,
                                       uint8_t *io_sec, uint64_t iolen,
                                       int64_t src_dom, int64_t io_ok);
+extern int64_t aos_a64_files_check_blk_rep(int64_t src_word, int64_t rep, int64_t want_op,
+                                           int64_t use_move, int64_t va_eq);
 
 typedef struct {
   uint32_t valid;
@@ -81,114 +75,23 @@ static inline uint8_t *files_io_sec_ptr(void) {
   return g_fs_io_sec_backing;
 }
 #else
-/* On bare-metal EL0, the 4 KiB sector I/O page lives in the kernel-mapped EL0 heap window
- * [A64_U_HEAP_LO, A64_U_HEAP_HI) so SYS_IPC_SEND_MOVE(A64_IPC_F_MOVE_PAGE) moves it cleanly. */
+/* On bare-metal EL0, the 4 KiB sector I/O page lives in [A64_U_HEAP_LO, A64_U_HEAP_HI). */
 static inline uint8_t *files_io_sec_ptr(void) {
   return (uint8_t *)(uintptr_t)A64_U_HEAP_LO;
 }
 #endif
-
-int a64_files_path_valid(const uint8_t *path, uint32_t len) {
-  if (path == NULL) {
-    return 0;
-  }
-  return (int)aos_a64_files_path_valid(path, (uint64_t)len);
-}
-
-uint32_t a64_files_space_op_admit(uint32_t src_dom, uint32_t space_id, uint16_t op) {
-  return (uint32_t)aos_a64_files_space_op_admit((int64_t)src_dom, (int64_t)space_id, (int64_t)op);
-}
-
-uint32_t a64_files_udp_export_admit(uint32_t src_dom, uint32_t dst_ipv4_be,
-                                    uint16_t dst_port, uint32_t payload_len) {
-  return (uint32_t)aos_a64_files_udp_export_admit((int64_t)src_dom, (int64_t)dst_ipv4_be,
-                                                  (int64_t)dst_port, (int64_t)payload_len);
-}
-
-uint32_t a64_files_ifc_admit(uint16_t op, uint32_t conf_cls, uint32_t dom_hwm,
-                             uint32_t dom_sinks_ceil, uint32_t req_sinks,
-                             uint32_t store_fenced, uint32_t bitmap_ready,
-                             uint32_t *out_hwm, uint32_t *out_sinks) {
-  uint32_t args[8] = {
-    (uint32_t)op, conf_cls, dom_hwm, dom_sinks_ceil, req_sinks, store_fenced, bitmap_ready, 0U
-  };
-  uint32_t out[2] = {0U, 0U};
-  uint32_t err = (uint32_t)aos_a64_files_ifc_admit((const uint8_t *)args, sizeof(args),
-                                                   (uint8_t *)out, sizeof(out));
-  if (err == CAP_ERR_OK) {
-    if (out_hwm != NULL) {
-      *out_hwm = out[0];
-    }
-    if (out_sinks != NULL) {
-      *out_sinks = out[1];
-    }
-  }
-  return err;
-}
-
-uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
-                                  uint64_t active_fresh_gen, uint32_t require_exact_fresh,
-                                  uint32_t *out_plen, uint64_t *out_fgen,
-                                  uint64_t *out_bgen, uint32_t *out_bseq, uint32_t *out_wctr) {
-  if (sec == NULL) {
-    return CAP_ERR_ARG;
-  }
-  uint64_t out[5] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
-  uint32_t err = (uint32_t)aos_a64_files_aoskblk1_check(sec, (uint64_t)sec_len,
-                                                        (int64_t)active_fresh_gen,
-                                                        (int64_t)require_exact_fresh,
-                                                        (uint8_t *)out, sizeof(out));
-  if (err == CAP_ERR_OK) {
-    if (out_plen != NULL) {
-      *out_plen = (uint32_t)out[0];
-    }
-    if (out_fgen != NULL) {
-      *out_fgen = out[1];
-    }
-    if (out_bgen != NULL) {
-      *out_bgen = out[2];
-    }
-    if (out_bseq != NULL) {
-      *out_bseq = (uint32_t)out[3];
-    }
-    if (out_wctr != NULL) {
-      *out_wctr = (uint32_t)out[4];
-    }
-  }
-  return err;
-}
 
 void a64_files_state_init(void) {
   (void)aos_a64_files_state_init((uint8_t *)&g_fs, sizeof(g_fs));
   u_memset(files_io_sec_ptr(), 0, A64_AOSKBLK1_SECTOR_BYTES);
 }
 
-uint32_t a64_files_get_dom_hwm(uint32_t dom_id) {
-  return (dom_id < A64_FILES_MAX_DOMS) ? g_fs.dom_hwm[dom_id] : 0U;
-}
-
-uint32_t a64_files_get_dom_eff_sinks(uint32_t dom_id) {
-  return (dom_id < A64_FILES_MAX_DOMS) ? g_fs.dom_eff_sinks[dom_id] : 0U;
-}
-
-uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id) {
-  return (dom_id < A64_FILES_MAX_DOMS) ? g_fs.dom_last_sinks[dom_id] : 0U;
+uint8_t *a64_files_state_ptr(void) {
+  return (uint8_t *)&g_fs;
 }
 
 uint8_t *a64_files_io_sec_buf(void) {
   return files_io_sec_ptr();
-}
-
-uint32_t a64_files_get_io_sec_mapped(void) {
-  return g_fs.io_sec_mapped;
-}
-
-uint32_t a64_files_get_store_fenced(void) {
-  return g_fs.store_fenced;
-}
-
-uint32_t a64_files_get_mounted(void) {
-  return g_fs.mounted;
 }
 
 static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_buf, uint32_t io_len) {
@@ -230,13 +133,9 @@ static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_bu
   } else if (rx_page_va != 0ULL) {
     (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
   }
-  uint64_t urep = (uint64_t)rep;
-  if (src_word == 0ULL || A64_IPC_SRC_DOM(src_word) != A64_DOM_BLK ||
-      A64_IPC_SRC_GEN(src_word) == 0ULL || (urep & A64_IPC_MSG_IS_REPLY) == 0ULL ||
-      a64_ipc_msg_op(urep) != blk_op || a64_ipc_rep_err(urep) != CAP_ERR_OK) {
-    return -1;
-  }
-  return (use_page_move && rx_page_va != win_va) ? -1 : 0;
+  return (aos_a64_files_check_blk_rep((int64_t)src_word, rep, (int64_t)blk_op,
+                                      (int64_t)use_page_move,
+                                      (int64_t)(rx_page_va == win_va)) == 1LL) ? 0 : -1;
 }
 
 /* Live Files IPC request dispatcher: pure policy, IFC, and AOSKBLK1 transitions run in
@@ -301,8 +200,6 @@ int main(void) {
   }
   a64_files_state_init();
   uint8_t *io_sec = files_io_sec_ptr();
-
-  /* 1. Ping blk_drv & read Region-3 superblock mirrors (LBA 1026/1027) + read SpaceEpoch. */
   if (files_blk_roundtrip_sec(OP_BLK_PING, 1U, NULL, 0U) != 0 ||
       files_blk_roundtrip_sec(OP_BLK_READ_4K, A64_REGION3_MIN_LBA,
                               io_sec, A64_AOSKBLK1_SECTOR_BYTES) != 0 ||
@@ -313,14 +210,9 @@ int main(void) {
   if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_READ, 0ULL, 0ULL) != A64_OK) {
     return 12;
   }
-
-  /* 2. Publish readiness once Region-3 probes & SpaceEpoch check succeed.
-   * Store remains fenced/unmounted until privileged KERNEL OP_FS_CTL_MOUNT_SEAL succeeds. */
   if (u_sys_svc_ready() <= 0LL) {
     return 13;
   }
-
-  /* 3. Fail-closed AlienFS & AOSN1-A64 IPC dispatch loop routed strictly through a64_files_handle_req. */
   for (;;) {
     uint64_t src_word = 0ULL;
     uint64_t rx_page_va = 0ULL;

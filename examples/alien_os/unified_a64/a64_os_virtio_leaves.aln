@@ -140,23 +140,6 @@
     (return 0))
   (return 1))
 
-;; Validates kernel block xfer arguments and quarantine/handoff state; args[64] = 8 x u64:
-;; (slot_idx, type, len, topo_ok, mmio_base, slot_quar, s1_quar, handed_off). Returns 0 or negative errno.
-(def aos_a64_vio_blk_xfer_admit ((args (slice u8))) -> i64
-  (if (< (len args) 64) (return -1))
-  (let ((slot i64 (load-u64 args 0))
-        (rtype i64 (load-u64 args 8))
-        (rlen i64 (load-u64 args 16)))
-    (if (and (!= slot 0) (!= slot 2)) (return -1))
-    (if (or (< rlen 0) (> rlen 8192)
-            (and (!= rtype 4) (or (= rlen 0) (!= (bit-and rlen 511) 0))))
-      (return -1))
-    (if (or (= (load-u64 args 24) 0) (= (load-u64 args 32) 0) (!= (load-u64 args 40) 0))
-      (return -116))
-    (if (and (= slot 0) (!= (load-u64 args 48) 0)) (return -116))
-    (if (and (= slot 0) (!= (load-u64 args 56) 0)) (return -1))
-    (return 0)))
-
 ;; Routes SYS_BLK_IO op (1..5 -> blk/40, 7..8 -> net/46) and validates caller_slot/dom_id/gen.
 ;; Returns packed (vslot_idx | (want_dom_id << 8)) on pass, or negative AOS_* errno.
 (def aos_a64_vio_sys_route_op ((cslot i64) (cdom i64) (cgen i64) (op i64)) -> i64
@@ -185,3 +168,153 @@
       (if (!= (bit-and a2 4095) 0) (return -22))
       (if (or (< a2 5242880) (>= a2 6287360)) (return -14))))
   (return 0))
+
+;; Clears VirtIO slot bindings (full_reset=0) or full mock state (full_reset=1) across 3 slots & rings.
+(def aos_a64_vio_clear_state ((vslots (slice u8 mut)) (rings (slice u8 mut)) (full_reset i64)) -> i64
+  (if (or (< (len vslots) 144) (< (len rings) 72)) (return -1))
+  (let ((i i64 0))
+    (while (< i 3)
+      (let ((vb i64 (* i 48)) (rb i64 (* i 24)))
+        (put-u64! vslots vb 0)
+        (put-u32! vslots (+ vb 8) 0)
+        (put-u32! rings rb 0)
+        (if (!= full_reset 0)
+          (progn
+            (put-u32! vslots (+ vb 16) (if (= i 2) 4294967295 4294967294))
+            (put-u32! vslots (+ vb 20) 0)
+            (put-u64! vslots (+ vb 24) 0)
+            (put-u32! rings (+ rb 4) 0)
+            (put-u16! rings (+ rb 8) 0)
+            (put-u16! rings (+ rb 10) 0))))
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Records one probed VirtIO-MMIO block candidate (dev=2) into cands[4 x 16 B]; returns updated cand_cnt.
+(def aos_a64_vio_record_blk_cand ((cands (slice u8 mut)) (cnt i64) (base i64) (intid i64)) -> i64
+  (if (or (< (len cands) 64) (< cnt 0) (>= cnt 4)) (return cnt))
+  (let ((off i64 (* cnt 16)))
+    (put-u64! cands off base)
+    (put-u32! cands (+ off 8) intid)
+    (put-u32! cands (+ off 12) 0)
+    (return (+ cnt 1))))
+
+;; Checks/commits VirtIO block role binding (commit=0 validates & returns intid; commit=1 writes vslots+cands).
+(def aos_a64_vio_bind_role_step ((vslots (slice u8 mut)) (cands (slice u8 mut)) (meta (slice u8))) -> i64
+  (if (or (< (len vslots) 144) (< (len cands) 64) (< (len meta) 32)) (return -1))
+  (let* ((cidx i64 (load-u64 meta 0))
+         (ccnt i64 (load-u64 meta 8))
+         (role i64 (load-u64 meta 16))
+         (commit i64 (load-u64 meta 24)))
+    (if (or (< cidx 0) (>= cidx ccnt) (>= cidx 4)) (return -1))
+    (let ((coff i64 (* cidx 16)))
+      (if (!= (load-u32 cands (+ coff 12)) 0) (return -1))
+      (if (or (< role 0) (>= role 3)) (return -3))
+      (let ((voff i64 (* role 48)))
+        (if (!= (load-u64 vslots voff) 0) (return -3))
+        (if (= commit 0) (return (load-u32 cands (+ coff 8))))
+        (put-u64! vslots voff (load-u64 cands coff))
+        (put-u32! vslots (+ voff 8) (load-u32 cands (+ coff 8)))
+        (put-u32! cands (+ coff 12) 1)
+        (return 0)))))
+
+;; Checks live caller domain ownership against bound VirtIO slot under lock; returns 1 ok, 0 stale.
+(def aos_a64_vio_dom_owner_ok ((dom (slice u8)) (vslot (slice u8)) (args (slice u8))) -> i64
+  (if (or (< (len dom) 1304) (< (len vslot) 48) (< (len args) 24)) (return 0))
+  (let* ((cslot i64 (load-u64 args 0))
+         (wdom i64 (load-u64 args 8))
+         (cgen i64 (load-u64 args 16))
+         (used i64 (load-u32 dom 0))
+         (st i64 (load-u32 dom 4))
+         (did i64 (load-u32 dom 8))
+         (dgen i64 (load-u64 dom 48))
+         (oslot i64 (load-u32 vslot 16))
+         (ogen i64 (load-u64 vslot 24)))
+    (if (and (!= used 0) (>= st 1) (<= st 3) (= did wdom) (= dgen cgen)
+             (= oslot cslot) (= ogen cgen))
+      (return 1))
+    (return 0)))
+
+;; Finishes 4 KiB SYS_BLK_IO bounce transfer: copies bounce -> dst when rc == 0 (AOS_OK), else zeroes dst (-5 AOS_EIO).
+(def aos_a64_vio_finish_bounce ((dst (slice u8 mut)) (bounce (slice u8)) (rc i64)) -> i64
+  (if (or (< (len dst) 4096) (< (len bounce) 4096)) (return -5))
+  (let ((i i64 0))
+    (if (= rc 0)
+      (progn
+        (while (< i 4096)
+          (put-u64! dst i (load-u64 bounce i))
+          (set! i (+ i 8)))
+        (return 0))
+      (progn
+        (while (< i 4096)
+          (put-u64! dst i 0)
+          (set! i (+ i 8)))
+        (return -5)))))
+
+;; Direct kernel block xfer admission reading vslots[3 x 48 B] and rings[3 x 24 B].
+;; args[40] = (slot_idx, type, len, topo_ok, s1_quar); returns 0 or negative errno.
+(def aos_a64_vio_blk_xfer_check ((vslots (slice u8)) (rings (slice u8)) (args (slice u8))) -> i64
+  (if (or (< (len vslots) 144) (< (len rings) 72) (< (len args) 40)) (return -1))
+  (let ((slot i64 (load-u64 args 0))
+        (rtype i64 (load-u64 args 8))
+        (rlen i64 (load-u64 args 16))
+        (topo i64 (load-u64 args 24))
+        (s1q i64 (load-u64 args 32)))
+    (if (and (!= slot 0) (!= slot 2)) (return -1))
+    (if (or (< rlen 0) (> rlen 8192)
+            (and (!= rtype 4) (or (= rlen 0) (!= (bit-and rlen 511) 0))))
+      (return -1))
+    (let ((vb i64 (* slot 48)) (rb i64 (* slot 24)))
+      (if (or (= topo 0) (= (load-u64 vslots vb) 0) (!= (load-u32 vslots (+ vb 20)) 0))
+        (return -116))
+      (if (and (= slot 0) (!= s1q 0)) (return -116))
+      (if (and (= slot 0) (!= (load-u32 rings (+ rb 4)) 0)) (return -1))
+      (return 0))))
+
+;; SYS_BLK_IO pre-I/O pin under lock: verifies caller/owner/PTE and increments move_inflight_cnt (op==2).
+;; io[56] in=(cslot,wdom,cgen,oslot,ogen,op,va), out[0]=dst_pa. Returns 0 ok or negative errno.
+(def aos_a64_vio_sys_pre ((dom (slice u8 mut)) (l3 (slice u8)) (io (slice u8 mut))) -> i64
+  (if (or (< (len dom) 1304) (< (len l3) 4096) (< (len io) 56)) (return -116))
+  (let* ((cslot i64 (load-u64 io 0))
+         (wdom i64 (load-u64 io 8))
+         (cgen i64 (load-u64 io 16))
+         (oslot i64 (load-u64 io 24))
+         (ogen i64 (load-u64 io 32))
+         (op i64 (load-u64 io 40))
+         (va i64 (load-u64 io 48))
+         (used i64 (load-u32 dom 0))
+         (st i64 (load-u32 dom 4)))
+    (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 dom 8) wdom)
+            (!= (load-u64 dom 48) cgen) (!= oslot cslot) (!= ogen cgen))
+      (return -116))
+    (let* ((pte i64 (load-u64 l3 (* (shr (- va 4194304) 12) 8)))
+           (cls i64 (if (= pte 36028797018963968) -2 (if (= (bit-and pte 3) 3) 1 0)))
+           (prc i64 (call-leaf aos_a64_check_el0_rw_pte pte cls 0)))
+      (if (or (!= prc 0) (= op 3)) (return prc))
+      (let ((inf i64 (load-u32 dom 24)))
+        (if (= inf 4294967295) (return -16))
+        (put-u32! dom 24 (+ inf 1))
+        (put-u64! io 0 (bit-and pte 281474976706560))
+        (return 0)))))
+
+;; SYS_BLK_IO post-I/O unpin & recheck under lock: decrements move_inflight_cnt, validates owner + PTE==dst_pa.
+;; io[64] = (cslot,wdom,cgen,oslot,ogen,va,dst_pa,aborted); returns 1 ok to finish bounce, 0 stale.
+(def aos_a64_vio_sys_post ((dom (slice u8 mut)) (l3 (slice u8)) (io (slice u8))) -> i64
+  (if (or (< (len dom) 1304) (< (len io) 64)) (return 0))
+  (let ((inf i64 (load-u32 dom 24)))
+    (if (> inf 0) (put-u32! dom 24 (- inf 1))))
+  (if (or (!= (load-u64 io 56) 0) (< (len l3) 4096)) (return 0))
+  (let* ((cslot i64 (load-u64 io 0))
+         (wdom i64 (load-u64 io 8))
+         (cgen i64 (load-u64 io 16))
+         (oslot i64 (load-u64 io 24))
+         (ogen i64 (load-u64 io 32))
+         (va i64 (load-u64 io 40))
+         (dpa i64 (load-u64 io 48))
+         (used i64 (load-u32 dom 0))
+         (st i64 (load-u32 dom 4)))
+    (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 dom 8) wdom)
+            (!= (load-u64 dom 48) cgen) (!= oslot cslot) (!= ogen cgen))
+      (return 0))
+    (let* ((pte i64 (load-u64 l3 (* (shr (- va 4194304) 12) 8)))
+           (cls i64 (if (= pte 36028797018963968) -2 (if (= (bit-and pte 3) 3) 1 0))))
+      (return (if (= (call-leaf aos_a64_check_el0_rw_pte pte cls dpa) 0) 1 0)))))
