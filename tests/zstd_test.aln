@@ -654,8 +654,8 @@
      (check-xxh-u8-sweep s u (fx+ i 1) lim))
     (t (error (cat "xxh64-low-u8 mismatch at n=" (str i))))))
 
-;; Exercises reusable DCtx APIs, xxh64-low-u8, FSE-1416 builders & hostile bounds, and multi-frame error parity.
-(def- dctx-and-fse1416-regressions () -> bool
+;; Exercises reusable DCtx APIs, xxh64-low-u8, FSE-1280 builders, and literal/multi-frame error parity.
+(def- dctx-and-fse1280-regressions () -> bool
   (let* ((h1a (hex "28b52ffd240505000000000000"))
          (h1b (hex "28b52ffd240505000003000000"))
          (h1c (hex "28b52ffd200a0c00000429000068656c6c6f"))
@@ -682,33 +682,20 @@
          (tiny (u8-vec-make 16 0))
          (pat (mk-seq-bytes 0 260 73 19 (u8-vec-make 260 0)))
          (upat (u8-vec-copy-str (u8-vec-make 260 0) 0 pat))
-         ((ft1 (!i64-vec 1416)) (zf/copy-default-into-1416 0 0 (i64-vec-make 1416 0)))
-         ((ft2 (!i64-vec 1416)) (zf/rle-into-1416 5 1 512 ft1))
-         ((ft-bad-qs (!i64-vec 1416)) (zf/fill-three-fse-1416 ft2 "ab" 2 2 0 -1 nil nil))
-         (e-qs (i64-vec-ref ft-bad-qs 1282))
-         ((ft-bad-md (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-qs "ab" 0 2 256 -1 nil nil))
-         (e-md (i64-vec-ref ft-bad-md 1282))
-         ((ft-bad-rle (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-md "a" 0 1 64 -1 nil nil))
-         (e-rle (i64-vec-ref ft-bad-rle 1282))
-         ((ft-bad-rep (!i64-vec 1416)) (zf/fill-three-fse-1416 ft-bad-rle "ab" 0 2 192 -1 nil nil))
-         (e-rep (i64-vec-ref ft-bad-rep 1282)))
+         ((ft1 (!i64-vec 1280)) (zf/copy-default-into-1280 0 0 (i64-vec-make 1280 0))))
     (and ok-errs
          (fx= n0 10) (equal err0 "") (equal got0 "hellohello")
          (fx= (z/dctx-decoded-len dl) -1) (equal (z/dctx-err dl) "compression: output exceeds limit")
          (fx= (z/dctx-decoded-len tiny) -1) (equal (z/dctx-err tiny) "zstd: invalid dctx buffer")
          (check-xxh-u8-sweep pat upat 0 260)
          (fx= (xx/xxh64-low-u8 upat -1) 0) (fx= (xx/xxh64-low-u8 upat 261) 0)
-         (fx> (i64-vec-ref ft-bad-rep 1) 0) (fx> (fxand (i64-vec-ref ft-bad-rep 512) 63) 0)
-         (fx= e-qs 14)
-         (fx= e-md 15)
-         (fx= e-rle 16)
-         (fx= e-rep 16)
+         (fx> (i64-vec-ref ft1 1) 0)
          (equal (zs/direct-u8-err-msg 35 "lim") "zstd: truncated literals header")
          (equal (zs/direct-u8-err-msg 36 "lim") "zstd: truncated literals"))))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1416-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

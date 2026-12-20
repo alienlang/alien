@@ -293,25 +293,22 @@ structure ZstdDictionary where
   content_start : Int
   content_u8 : List Int
   entropy : ZstdSeqEntropy
-  fse_1416 : AVal
   deriving Repr, DecidableEq
 
-@[simp] def zstd_make_dictionary (__xal_var_dict_45_id : AVal) (__xal_var_content : AVal) (__xal_var_content_45_start : AVal) (__xal_var_content_45_u8 : AVal) (__xal_var_entropy : AVal) (__xal_var_fse_45_1416 : AVal) : AVal := (aGuard (aIn61 __xal_var_dict_45_id) (aGuardTy (aIsStr __xal_var_content) __xal_var_content (aGuard (aIn61 __xal_var_content_45_start) (aGuardTy (aIsU8Vec __xal_var_content_45_u8) __xal_var_content_45_u8 (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_var_entropy) __xal_var_entropy (aGuardTy (aIsOpt (aIsI64VecLen 1416) __xal_var_fse_45_1416) __xal_var_fse_45_1416 (AVal.vec [AVal.sym "__struct_zstd/dictionary", __xal_var_dict_45_id, __xal_var_content, __xal_var_content_45_start, __xal_var_content_45_u8, __xal_var_entropy, __xal_var_fse_45_1416])))))))
+@[simp] def zstd_make_dictionary (__xal_var_dict_45_id : AVal) (__xal_var_content : AVal) (__xal_var_content_45_start : AVal) (__xal_var_content_45_u8 : AVal) (__xal_var_entropy : AVal) : AVal := (aGuard (aIn61 __xal_var_dict_45_id) (aGuardTy (aIsStr __xal_var_content) __xal_var_content (aGuard (aIn61 __xal_var_content_45_start) (aGuardTy (aIsU8Vec __xal_var_content_45_u8) __xal_var_content_45_u8 (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_var_entropy) __xal_var_entropy (AVal.vec [AVal.sym "__struct_zstd/dictionary", __xal_var_dict_45_id, __xal_var_content, __xal_var_content_45_start, __xal_var_content_45_u8, __xal_var_entropy]))))))
 @[simp] def zstd_dictionary_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_zstd/dictionary", _, _, _, _, _, _] => aTrue
+  | AVal.vec [AVal.sym "__struct_zstd/dictionary", _, _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def zstd_dictionary_dict_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aRet61 (aVecRef v (AVal.int 1)))
-@[simp] def zstd_dictionary_with_dict_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def zstd_dictionary_content (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_content (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
-@[simp] def zstd_dictionary_content_start (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aRet61 (aVecRef v (AVal.int 3)))
-@[simp] def zstd_dictionary_with_content_start (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
-@[simp] def zstd_dictionary_content_u8 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsU8Vec __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_content_u8 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuardTy (aIsU8Vec nv) nv (aVecSet v (AVal.int 4) nv))
-@[simp] def zstd_dictionary_entropy (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (let __xal_ret := (aVecRef v (AVal.int 5)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_entropy (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) nv) nv (aVecSet v (AVal.int 5) nv))
-@[simp] def zstd_dictionary_fse_1416 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 6) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (let __xal_ret := (aVecRef v (AVal.int 6)); (aGuardTy (aIsOpt (aIsI64VecLen 1416) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_fse_1416 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 6) v) v (aGuardTy (aIsOpt (aIsI64VecLen 1416) nv) nv (aVecSet v (AVal.int 6) nv))
+@[simp] def zstd_dictionary_dict_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aRet61 (aVecRef v (AVal.int 1)))
+@[simp] def zstd_dictionary_with_dict_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
+@[simp] def zstd_dictionary_content (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_content (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
+@[simp] def zstd_dictionary_content_start (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aRet61 (aVecRef v (AVal.int 3)))
+@[simp] def zstd_dictionary_with_content_start (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_dictionary_content_u8 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsU8Vec __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_content_u8 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy (aIsU8Vec nv) nv (aVecSet v (AVal.int 4) nv))
+@[simp] def zstd_dictionary_entropy (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 5)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_entropy (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) nv) nv (aVecSet v (AVal.int 5) nv))
 
 structure ZstdHeader where
   window : Int

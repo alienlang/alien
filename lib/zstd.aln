@@ -19,9 +19,8 @@
   (def xxh64 ((s str)) -> int (xx/xxh64 s))
 
   ;; Out-of-band dictionary content (starting at content-start, zero-sub for >16 MiB formatted dicts),
-  ;; 64B-padded u8-vec for inline SIMD cross-dict copies, starting entropy, and pre-packed 1416-slot FSE table.
-  (struct Dictionary (dict-id i64) (content str) (content-start i64) (content-u8 u8-vec)
-    (entropy seq/Entropy) (fse-1416 (? (i64-vec 1416))))
+  ;; 64B-padded u8-vec for inline SIMD cross-dict copies, and starting entropy.
+  (struct Dictionary (dict-id i64) (content str) (content-start i64) (content-u8 u8-vec) (entropy seq/Entropy))
 
   ;; Validates dictionary repeat offsets against the actual dictionary content.
   (def- dictionary-tail ((s str) (p i64) (tree h/Huff) (of f/Fse) (ml f/Fse) (ll f/Fse)) -> (res/Result Dictionary str)
@@ -33,11 +32,10 @@
           (let* ((du8 (seq/pad-dict-range s start n))
                  (padded (fx> (u8-vec-len du8) 0))
                  (content (if padded "" s))
-                 (cstart (if padded 0 start))
-                 (lt (f/fse-tab ll)) (ot (f/fse-tab of)) (mt (f/fse-tab ml)))
+                 (cstart (if padded 0 start)))
             (res/Ok (make-dictionary id content cstart du8
-                      (seq/make-entropy (h/warm-huff tree) ll of ml a c d (seq/pack-fse-1280 lt ot mt))
-                      (seq/pack-fse-1416 lt ot mt))))))))
+                      (seq/make-entropy (h/warm-huff tree) ll of ml a c d
+                        (seq/pack-fse-1280 (f/fse-tab ll) (f/fse-tab of) (f/fse-tab ml))))))))))
 
   ;; Parses entropy tables in formatted dictionary wire order (Huffman, OF, ML, LL).
   (def- formatted-dictionary ((s str)) -> (res/Result Dictionary str)
@@ -56,14 +54,14 @@
   ;; `eager-pad` pre-pads raw dictionaries <= 16 MiB into `content-u8` once (for `prepare-dict` reuse);
   ;; one-shot `decompress-dict` keeps raw dictionaries zero-copy in `content` with no padding.
   (def- dict-of ((s str) (eager-pad bool)) -> (res/Result Dictionary str)
-    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) nil)))
+    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
           ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
           ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
           (eager-pad
            (let* ((du8 (seq/pad-dict-range s 0 (len s)))
                   (content (if (fx> (u8-vec-len du8) 0) "" s)))
-             (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy) nil))))
-          (t (res/Ok (make-dictionary 0 s 0 (u8-vec-make 0 0) (seq/empty-entropy) nil)))))
+             (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
+          (t (res/Ok (make-dictionary 0 s 0 (u8-vec-make 0 0) (seq/empty-entropy))))))
 
   ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
   ;; block-max is 131072 for single-segment frames (RFC 8878 compressed block bound) else min(window, 131072).
@@ -218,7 +216,7 @@
         (if (fx< q 0) -1 (skip-leading-skippables s q send)))
       p))
 
-  ;; Joins remaining frames after the first non-empty decoded frame first (allocating strbuf only on 2+ frames).
+  ;; Joins remaining frames after the first non-empty decoded frame `first` (allocating `strbuf` only on 2+ frames).
   (def- frames-start ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)) -> (res/Result str str)
     (let ((p0 (skip-leading-skippables s p send)))
       (cond
@@ -254,7 +252,7 @@
       (t (let ((cap (b/clamp-output output-limit))
                (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
            (frames-start s end start cap win (b/limit-message cap)
-                         (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) nil) 4194304)))))
+                         (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy)) 4194304)))))
 
   ;; Decode only one non-skippable, dictionary-free frame. Do not call inside with-arena.
   (def decompress-frame-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64))
@@ -265,7 +263,7 @@
           (t (let ((limit (b/clamp-output cap))
                    (win (if (fx< window 0) 0 (b/min-size window 134217728)))
                    (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621))))
-               (match (frame s 4 limit win (b/limit-message limit) (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) nil)
+               (match (frame s 4 limit win (b/limit-message limit) (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))
                         seqs (if (fx< empty-blocks 0) 0 empty-blocks))
                  ((out/BDecoded bytes end) (if (fx= end (len s)) (res/Ok bytes) (res/Err (ZstdTrailing))))
                  ((out/BInvalid err) (res/Err (ZstdCorrupt err)))
@@ -367,12 +365,12 @@
       (t (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
            (frames-start s end start cap win (b/limit-message cap) dict 4194304)))))
 
-  ;; Allocates a reusable linear !u8-vec decompression buffer (ZSTD_DCtx + output buffer parity) with 128B wildcopy slack.
+  ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + output buffer parity) with 128B wildcopy slack.
   (def make-dctx ((cap-hint i64)) -> !u8-vec
     (let ((c (if (fx< cap-hint 64) 64 (b/min-size cap-hint 67108864))))
       (u8-vec-make (fx+ c 128) 0)))
 
-  ;; Stamps (no, err-code, cap-flag) into dst's trailer ([u-12..u)), growing tiny buffers to >= 128B first.
+  ;; Stamps `(no, err-code, cap-flag)` into `dst`'s trailer (`[u-12..u)`), growing tiny buffers to >= 128B first.
   (def- dctx-stamp ((dst !u8-vec) (no i64) (err i64) (cap-flag i64)) -> !u8-vec
     (let* (((d0 !u8-vec) (if (fx< (u8-vec-len dst) 128) (u8-vec-make 128 0) dst))
            (u (u8-vec-len d0))
@@ -380,13 +378,13 @@
            ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 8) err)))
       (u8-vec-set-u32 d2 (fx- u 4) cap-flag)))
 
-  ;; Returns decoded byte count [0..67108864] in dst after decompress-*-into-u8!, or -1 on error.
+  ;; Returns decoded byte count `[0..67108864]` in `dst` after `decompress-*-into-u8!`, or `-1` on error.
   (def dctx-decoded-len ((dst &u8-vec)) -> i64
     (let ((u (u8-vec-len dst)))
       (if (or (fx< u 128) (not (fx= (u8-vec-u32-at dst (fx- u 8)) 0))) -1
         (u8-vec-u32-at dst (fx- u 12)))))
 
-  ;; Returns "" when dst succeeded, or the exact RFC 8878 diagnostic message on failure.
+  ;; Returns `""` when `dst` succeeded, or the exact RFC 8878 diagnostic message on failure.
   (def dctx-err ((dst &u8-vec)) -> str
     (let ((u (u8-vec-len dst)))
       (if (fx< u 128) "zstd: invalid dctx buffer"
@@ -411,7 +409,7 @@
             ((37) "zstd: unexpected resource refusal")
             (else (seq/direct-u8-err-msg ec hmsg)))))))
 
-  ;; Maps any RFC 8878 diagnostic string from frames-start to its lossless dctx-err code (1..38).
+  ;; Maps any RFC 8878 diagnostic string from `frames-start` to its lossless `dctx-err` code (`1..38`).
   (def- dctx-err-code ((e str) (lim-msg str)) -> i64
     (cond
       ((equal e lim-msg) 4)
@@ -451,7 +449,7 @@
       ((equal e "zstd: unexpected resource refusal") 37)
       (t 38)))
 
-  ;; Appends decoded suffix frames s[after..send) onto dst[0..no) without re-decoding or re-hashing Frame 1.
+  ;; Appends decoded suffix frames `s[after..send)` onto `dst[0..no)` without re-decoding or re-hashing Frame 1.
   (def- dctx-append-multi ((dst !u8-vec) (no i64) (res (res/Result str str)) (lim-msg str) (cap-flag i64)) -> !u8-vec
     (match res
       ((res/Err e) (dctx-stamp dst 0 (dctx-err-code e lim-msg) cap-flag))
@@ -467,10 +465,9 @@
                   ((d1 !u8-vec) (u8-vec-copy-str d0 no tail)))
              (dctx-stamp d1 tot 0 cap-flag)))))))
 
-  ;; Zero-alloc reusable-buffer range decoder (ZSTD_decompressDCtx / ZSTD_decompress_usingDDict parity).
+  ;; Zero-alloc reusable-buffer range decoder (`ZSTD_decompressDCtx` / `ZSTD_decompress_usingDDict` parity).
   (def- dctx-decode-in! ((dst !u8-vec) (s str) (start i64) (send i64)
-                         (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec)
-                         (entropy seq/Entropy) (dpk1416 (? (i64-vec 1416)))
+                         (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy seq/Entropy)
                          (output-limit i64) (window-limit i64)) -> !u8-vec
     (let* ((cap (b/clamp-output output-limit))
            (cf (if (fx= cap 67108864) 1 0))
@@ -508,7 +505,7 @@
                                            (hint (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
                                            ((o1 !u8-vec) (seq/expand-frame-into-u8! dst s send content cstart content-u8
                                                                                     win (block-max-for-frame one win) hcap hmsg
-                                                                                    end entropy dpk1416 hint 4194304))
+                                                                                    end entropy hint 4194304))
                                            (u (u8-vec-len o1))
                                            (next (u8-vec-u56-at o1 (fx- u 20)))
                                            (no (u8-vec-u32-at o1 (fx- u 12)))
@@ -528,23 +525,23 @@
                                                    (t (let ((lim-msg (b/limit-message cap)))
                                                         (dctx-append-multi o1 no
                                                           (frames-start s send after (fx- cap no) win-cap lim-msg
-                                                            (make-dictionary dict-id content cstart content-u8 entropy dpk1416) 4194304)
+                                                            (make-dictionary dict-id content cstart content-u8 entropy) 4194304)
                                                           lim-msg cf)))))))))))))))))))))))))
 
-  ;; Decompresses s[start..end) with a prepared Dictionary directly into reusable dst !u8-vec ([0..dctx-decoded-len)).
+  ;; Decompresses `s[start..end)` with a prepared `Dictionary` directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-prepared-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
                                            (dict Dictionary) (output-limit i64) (window-limit i64)) -> !u8-vec
     (dctx-decode-in! dst s start end
                      (dictionary-dict-id dict) (dictionary-content dict) (dictionary-content-start dict)
-                     (dictionary-content-u8 dict) (dictionary-entropy dict) (dictionary-fse-1416 dict)
+                     (dictionary-content-u8 dict) (dictionary-entropy dict)
                      output-limit window-limit))
 
-  ;; Decompresses s[start..end) without a dictionary directly into reusable dst !u8-vec ([0..dctx-decoded-len)).
+  ;; Decompresses `s[start..end)` without a dictionary directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
                                   (output-limit i64) (window-limit i64)) -> !u8-vec
-    (dctx-decode-in! dst s start end 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) nil output-limit window-limit))
+    (dctx-decode-in! dst s start end 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy) output-limit window-limit))
 
-  ;; Decompresses s directly into reusable dst !u8-vec under the default 64 MiB output / 8 MiB window caps.
+  ;; Decompresses `s` directly into reusable `dst !u8-vec` under the default 64 MiB output / 8 MiB window caps.
   (def decompress-into-u8! ((dst !u8-vec) (s str)) -> !u8-vec
     (decompress-range-into-u8! dst s 0 (len s) 67108864 8388608))
 
