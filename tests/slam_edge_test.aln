@@ -59,6 +59,11 @@
       (12 (err? (s/ukf-update o u p identity-f v v -1 bad)))
       (13 (err? (s/rts-smooth o (vec e e) (vec (s/make-rtslink (s/make-ekfstate v z) v)) -1)))
       (14 (err? (s/rts-smooth o (vec e) (vec) bad)))
+      (15 (and (err? (s/ekf-predict o (s/make-ekfstate (f64-vec-make 2 1.0) v) identity-f v v))
+               (let (((ws !f64-vec) (s/ukf-ws-init o u p v bad v -1 -1)))
+                 (and (not (s/ukf-ws-ok? ws)) (err? (s/ukf-ws-state (s/ukf-ws-predict-finish ws)))))
+               (let (((ws2 !f64-vec) (s/ukf-ws-init o u p v 1 v bad -1)))
+                 (and (not (s/ukf-ws-ok? ws2)) (err? (s/ukf-ws-state (s/ukf-ws-update-finish ws2)))))))
       (t (err? (s/ekf-predict o (s/make-ekfstate (f64-vec-make 2 1.0) v) identity-f v v))))))
 
 ;; Exercises packed particle dimensions, zero mass, callbacks and extremes of normalization.
