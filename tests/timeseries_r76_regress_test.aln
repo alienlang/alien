@@ -260,9 +260,91 @@
          (rstd-err? (list 1.0 inf 3.0) 2 0 "rolling: invalid sample, window, ddof, or work limit")
          (rstd-err? (list 1.0 (f64- 0.0 inf) 3.0) 2 0 "rolling: invalid sample, window, ddof, or work limit"))))
 
+;; Populate a spike series with xs[0]=0, xs[1]=1e16, xs[2..n-1]=1.0.
+(def- fill-mean-spike ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-mean-spike (f64-vec-set v i (cond ((fx= i 0) 0.0) ((fx= i 1) 1.0e16) (t 1.0))) (fx+ i 1) n)))
+
+;; Populate a constant-offset series 1e15 + (i mod 4).
+(def- fill-mean-offset ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-mean-offset (f64-vec-set v i (f64+ 1.0e15 (f64 (fxmod i 4)))) (fx+ i 1) n)))
+
+;; Populate a 128-sample period-8 series whose symmetric taps reach 1.05e308 + 1.05e308 = +Inf before kernel scaling.
+(def- fill-stl-extreme ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((cyc (fx/ i 8)) (ph (fxmod i 8))
+           (val (cond ((not (fx= ph 0)) 0.0)
+                      ((or (fx= cyc 4) (fx= cyc 10)) 1.05e308)
+                      ((or (fx= cyc 5) (fx= cyc 6) (fx= cyc 8) (fx= cyc 9)) 0.45e308)
+                      ((fx= cyc 7) 0.0)
+                      (t 0.95e308))))
+      (fill-stl-extreme (f64-vec-set v i val) (fx+ i 1) n))))
+
+;; Populate a non-constant, non-offset periodic series 1 + (i mod 7).
+(def- fill-mean-mod7 ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-mean-mod7 (f64-vec-set v i (f64 (fx+ 1 (fxmod i 7)))) (fx+ i 1) n)))
+
+;; Direct reference window sum xs[j..j+w) / w.
+(def- direct-win-sum ((xs f64-vec) (i i64) (end i64) (acc f64)) -> f64
+  (if (fx>= i end) acc (direct-win-sum xs (fx+ i 1) end (f64+ acc (f64-vec-ref xs i)))))
+
+;; Verify every complete window mean matches a direct reference sum within 1e-13.
+(def- check-mean-direct ((xs f64-vec) (out f64-vec) (j i64) (cnt i64) (w i64) (wf f64)) -> bool
+  (if (fx>= j cnt) t
+    (and (f64< (mag (f64- (f64-vec-ref out j) (f64/ (direct-win-sum xs j (fx+ j w) 0.0) wf))) 1e-13)
+         (check-mean-direct xs out (fx+ j 1) cnt w wf))))
+
+;; Verify ts-rolling-mean on 1 + (i mod 7) of length n with window w matches direct sums across every window.
+(def- mean-mod7-ok? ((n i64) (w i64) (lim ts/TsLimits)) -> bool
+  (let ((xs (fill-mean-mod7 (f64-vec-make n 0.0) 0 n)))
+    (match (ts/ts-rolling-mean xs w lim)
+      ((res/Err _) nil)
+      ((res/Ok out) (check-mean-direct xs out 0 (fx+ (fx- n w) 1) w (f64 w))))))
+
+;; Verify spike series [0, 1e16, 1, ...] leaves every clean window [2..count-1] equal to 1.0.
+(def- mean-spike-clean? ((n i64) (w i64) (lim ts/TsLimits)) -> bool
+  (let ((xs (fill-mean-spike (f64-vec-make n 0.0) 0 n)))
+    (match (ts/ts-rolling-mean xs w lim)
+      ((res/Err _) nil)
+      ((res/Ok out)
+       (let ((last (fx- (fx- n w) 0)))
+         (and (f64= (f64-vec-ref out 2) 1.0)
+              (f64= (f64-vec-ref out (fx/ (fx+ 2 last) 2)) 1.0)
+              (f64= (f64-vec-ref out last) 1.0)))))))
+
+;; Blocked rolling mean must never cancel clean windows behind an earlier spike across all n/w, preserve non-constant
+;; window sums exactly, and STL symmetric FIR must fall back on 1e308 overflow.
+(def- rolling-mean-and-stl-ok? () -> bool
+  (let* ((lim (ts/ts-default-limits))
+         (xoff (fill-mean-offset (f64-vec-make 256 0.0) 0 256))
+         (xstl (fill-stl-extreme (f64-vec-make 128 0.0) 0 128))
+         (xs0 (f64-vec-set (f64-vec-make 256 1.0) 0 1.0e16))
+         (m-sp (and (mean-spike-clean? 2048 512 lim)
+                    (mean-spike-clean? 256 16 lim)
+                    (mean-spike-clean? 255 16 lim)
+                    (mean-spike-clean? 64 7 lim)
+                    (mean-spike-clean? 4100 2049 lim)))
+         (m2b (match (ts/ts-rolling-mean xs0 16 lim)
+                ((res/Err _) nil)
+                ((res/Ok out) (and (f64= (f64-vec-ref out 1) 1.0) (f64= (f64-vec-ref out 15) 1.0)))))
+         (m3 (match (ts/ts-rolling-mean xoff 16 lim)
+               ((res/Err _) nil)
+               ((res/Ok out) (and (f64< (mag (f64- (f64-vec-ref out 0) 1.0000000000000015e15)) 1e-6)
+                                  (f64< (mag (f64- (f64-vec-ref out 240) 1.0000000000000015e15)) 1e-6)))))
+         (m-dir (and (mean-mod7-ok? 300 8 lim) (mean-mod7-ok? 300 16 lim) (mean-mod7-ok? 300 64 lim)
+                     (mean-mod7-ok? 50 7 lim) (mean-mod7-ok? 20 2 lim)))
+         (stl-ok (match (ts/ts-stl-decompose xstl 8 7 7 0 lim)
+                   ((res/Err _) nil)
+                   ((res/Ok d) (let ((t56 (f64-vec-ref (ts/decomposition-trend d) 56))
+                                     (s56 (f64-vec-ref (ts/decomposition-seasonal d) 56)))
+                                 (and (f64= (f64- t56 t56) 0.0) (f64= (f64- s56 s56) 0.0)))))))
+    (and m-sp m2b m3 m-dir stl-ok)))
+
 ;; Emits the marker only when every group holds.
 (def main () -> str
-  (let ((r (list (ets-ok?) (rstd-ok?) (rstd-mixed-ok?) (pelt-ok?) (budget-ok?) (extremes-ok?))))
-    (if (equal r (list t t t t t t))
-      "TIMESERIES_R76_OK ETS RSTD RSTD_MIXED PELT BUDGET EXTREMES ALL_TESTS_PASSED"
+  (let ((r (list (ets-ok?) (rstd-ok?) (rstd-mixed-ok?) (pelt-ok?) (budget-ok?) (extremes-ok?) (rolling-mean-and-stl-ok?))))
+    (if (equal r (list t t t t t t t))
+      "TIMESERIES_R76_OK ETS RSTD RSTD_MIXED PELT BUDGET EXTREMES ROLLING_STL ALL_TESTS_PASSED"
       (error (cat "time-series R76 regression " (format-sexp r))))))

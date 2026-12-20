@@ -128,26 +128,45 @@
       (f64-vec-make 0 0.0)
       (cross-dot-loop! cols cols (f64-vec-make 0 0.0) nil n k k t 0 0 (at cols 0) (f64-vec-make (fx* k k) 0.0))))
 
-  ;; Builds k scaled columns w * cols[j] only when extreme weights would overflow/underflow w^2.
+  ;; Builds k scaled columns w * cols[j] using SIMD f64-vec-mul without squaring w.
   (def- scale-cols-w ((cols (vec f64-vec)) (w &f64-vec) (j i64) (k i64) (out (list f64-vec))) -> (vec f64-vec)
     (if (fx>= j k) (apply vec (reverse out))
       (scale-cols-w cols w (fx+ j 1) k (cons (f64-vec-mul (at cols j) w) out))))
 
-  ;; Checks largest |w[i]| on borrowed w without allocating (returns NaN if nonfinite).
-  (def- borrowed-max-abs ((w &f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n) best
-      (let* ((x (f64-vec-ref w i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (if (f64= (f64- ax ax) 0.0) (borrowed-max-abs w (fx+ i 1) n (if (f64> ax best) ax best)) ax))))
+  ;; 8-wide %zmm minimum reduction over w[i..n).
+  (def- w-min-zmm ((w &f64-vec) (i i64) (n i64) (mn f64)) -> f64
+    (if (fx>= i n) mn (let ((x (f64-vec-ref w i))) (w-min-zmm w (fx+ i 1) n (if (f64< x mn) x mn)))))
 
-  ;; Checked weighted Gram (diag(w) X)^T (diag(w) X) over k n-lane columns borrowing w with fast w^2 SIMD dot path.
+  ;; 8-wide %zmm maximum reduction over w[i..n).
+  (def- w-max-zmm ((w &f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx (let ((x (f64-vec-ref w i))) (w-max-zmm w (fx+ i 1) n (if (f64> x mx) x mx)))))
+
+  ;; Scalar fallback check allowing signed or zero weights while ensuring every nonzero |w[i]| lies in (1e-40, 1e40).
+  (def- borrowed-w-tame-slow? ((w &f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((x (f64-vec-ref w i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (or (f64= ax 0.0) (and (f64> ax 1.0e-40) (f64< ax 1.0e40)))
+          (borrowed-w-tame-slow? w (fx+ i 1) n)
+          nil))))
+
+  ;; Fast 8-wide %zmm certification for positive tame weights (logit/WLS), falling back to signed/zero scan otherwise.
+  (def- borrowed-w-tame? ((w &f64-vec) (n i64)) -> bool
+    (let ((s (f64-vec-sum w)))
+      (if (and (f64= (f64- s s) 0.0) (fx> n 0))
+        (let ((mn (w-min-zmm w 0 n (f64-vec-ref w 0))) (mx (w-max-zmm w 0 n (f64-vec-ref w 0))))
+          (if (and (f64> mn 1.0e-40) (f64< mx 1.0e40)) t (borrowed-w-tame-slow? w 0 n)))
+        (borrowed-w-tame-slow? w 0 n))))
+
+  ;; Checked weighted Gram (diag(w) X)^T (diag(w) X) over k n-lane columns borrowing w; uses exact w * cols[j]
+  ;; when k <= 2 or any nonzero |w[i]| falls outside (1e-40, 1e40) to prevent w^2 underflow/overflow.
   (def econ-wgram-cols ((cols (vec f64-vec)) (w &f64-vec) (n i64) (k i64)) -> f64-vec
-    (if (not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (fx= (len w) n) (cols-exact-n? cols n 0 k)))
-      (f64-vec-make 0 0.0)
-      (let ((wmax (borrowed-max-abs w 0 n 0.0)))
-        (if (and (f64= (f64- wmax wmax) 0.0) (f64< wmax 1.0e130) (f64> wmax 1.0e-130))
-          (let ((w2 (f64-vec-mul w w)))
-            (cross-dot-loop! cols cols w2 t n k k t 0 0 (f64-vec-mul (at cols 0) w2) (f64-vec-make (fx* k k) 0.0)))
-          (econ-gram-cols (scale-cols-w cols w 0 k nil) n k)))))
+    (cond
+      ((not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (fx= (len w) n) (cols-exact-n? cols n 0 k)))
+       (f64-vec-make 0 0.0))
+      ((and (fx>= k 3) (borrowed-w-tame? w n))
+       (let ((w2 (f64-vec-mul w w)))
+         (cross-dot-loop! cols cols w2 t n k k t 0 0 (f64-vec-mul (at cols 0) w2) (f64-vec-make (fx* k k) 0.0))))
+      (t (econ-gram-cols (scale-cols-w cols w 0 k nil) n k))))
 
   ;; Checked cross Gram A^T B (row-major l by k) over n-lane column-split A and B.
   (def econ-cross-dots ((a (vec f64-vec)) (b (vec f64-vec)) (n i64) (l i64) (k i64)) -> f64-vec
