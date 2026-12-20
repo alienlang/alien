@@ -223,26 +223,21 @@ static void test_mountinfo_class(void) {
         "37 1 8:16 / /f2ckptc rw - f2fs /dev/sda16 rw,fsync_mode=posix,checkpoint=disablx:0\n"
         "38 1 8:17 / /f2ckptm rw - f2fs /dev/sda17 rw,fsync_mode=posix,checkpoint=disabl:0\n"
         "39 1 8:18 / /f2ckpte rw - f2fs /dev/sda18 rw,fsync_mode=posix,checkpoint=disable:\n";
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 1) == ADM_DUR_CLASS_POWER, "ext4 default power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 2) == ADM_DUR_CLASS_TERM, "ext4 nobarrier term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 3) == ADM_DUR_CLASS_TERM, "ext4 barrier=0 term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 4) == ADM_DUR_CLASS_POWER, "f2fs posix power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 5) == ADM_DUR_CLASS_POWER, "f2fs strict power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 6) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 7) == ADM_DUR_CLASS_TERM, "f2fs nobarrier term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 0, 42) == ADM_DUR_CLASS_TERM, "tmpfs term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 99, 99) == ADM_DUR_CLASS_TERM, "unknown dev term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 8) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:0 term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 9) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:10% term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 10) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:1024 term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 11) == ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable:0 term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 12) == ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable term");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 13) == ADM_DUR_CLASS_POWER, "f2fs non-colon checkpoint=disabled power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 14) == ADM_DUR_CLASS_POWER, "f2fs xcheckpoint=disable:0 power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 15) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablf power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 16) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablx:0 power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 17) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disabl:0 power");
-    CHECK(adm_store_parse_mountinfo_class(mi, 8, 18) == ADM_DUR_CLASS_TERM, "f2fs empty-arg checkpoint=disable: term");
+    static const struct { unsigned long maj, min; uint8_t want; const char *lbl; } mi_cases[] = {
+        {8, 1, ADM_DUR_CLASS_POWER, "ext4 default power"}, {8, 2, ADM_DUR_CLASS_TERM, "ext4 nobarrier term"},
+        {8, 3, ADM_DUR_CLASS_TERM, "ext4 barrier=0 term"}, {8, 4, ADM_DUR_CLASS_POWER, "f2fs posix power"},
+        {8, 5, ADM_DUR_CLASS_POWER, "f2fs strict power"}, {8, 6, ADM_DUR_CLASS_TERM, "f2fs ckpt=disable term"},
+        {8, 7, ADM_DUR_CLASS_TERM, "f2fs nobarrier term"}, {0, 42, ADM_DUR_CLASS_TERM, "tmpfs term"},
+        {99, 99, ADM_DUR_CLASS_TERM, "unknown dev term"}, {8, 8, ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:0 term"},
+        {8, 9, ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:10% term"}, {8, 10, ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:1024 term"},
+        {8, 11, ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable:0 term"}, {8, 12, ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable term"},
+        {8, 13, ADM_DUR_CLASS_POWER, "f2fs non-colon checkpoint=disabled power"}, {8, 14, ADM_DUR_CLASS_POWER, "f2fs xcheckpoint=disable:0 power"},
+        {8, 15, ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablf power"}, {8, 16, ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablx:0 power"},
+        {8, 17, ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disabl:0 power"}, {8, 18, ADM_DUR_CLASS_TERM, "f2fs empty-arg checkpoint=disable: term"}
+    };
+    for (size_t i = 0; i < sizeof(mi_cases) / sizeof(mi_cases[0]); i++) {
+        CHECK(adm_store_parse_mountinfo_class(mi, mi_cases[i].maj, mi_cases[i].min) == mi_cases[i].want, mi_cases[i].lbl);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -1810,122 +1805,51 @@ static void test_store_mountinfo_and_guard_regressions(const char *tmpdir) {
 
 #if defined(__linux__)
         /* 64 KiB read-cap fail-closed check through adm_store_detect_class + override_mountinfo. */
-        char mr[512], mi_ok[600], mi_65535_ok[600], mi_65535_nl_plus[600], mi_cap[600], mi_big[600];
+        char mr[512], mi_p[5][600];
         snprintf(mr, sizeof(mr), "%s/mi_cap_root", tmpdir);
         CHECK(mkdir(mr, 0700) == 0, "b13: mkdir mi_cap_root");
         struct stat dst;
         CHECK(stat(mr, &dst) == 0, "b13: stat mi_cap_root");
-        unsigned long dmaj = (unsigned long)major(dst.st_dev);
-        unsigned long dmin = (unsigned long)minor(dst.st_dev);
-        unsigned long omaj = dmaj + 90u;
-
-        snprintf(mi_ok, sizeof(mi_ok), "%s/mi_ok.txt", mr);
-        snprintf(mi_65535_ok, sizeof(mi_65535_ok), "%s/mi_65535_ok.txt", mr);
-        snprintf(mi_65535_nl_plus, sizeof(mi_65535_nl_plus), "%s/mi_65535_nl_plus.txt", mr);
-        snprintf(mi_cap, sizeof(mi_cap), "%s/mi_cap.txt", mr);
-        snprintf(mi_big, sizeof(mi_big), "%s/mi_big.txt", mr);
-
-        char valid_line[160];
+        unsigned long dmaj = (unsigned long)major(dst.st_dev), dmin = (unsigned long)minor(dst.st_dev), omaj = dmaj + 90u;
+        char valid_line[160], bad_tail[160], pad_line[128];
         int vlen = snprintf(valid_line, sizeof(valid_line), "10 1 %lu:%lu / / rw - ext4 /dev/d0 rw\n", dmaj, dmin);
-        CHECK(vlen > 0, "b13: format valid mountinfo line");
-
-        FILE *fok = fopen(mi_ok, "wb");
-        CHECK(fok != NULL && fwrite(valid_line, 1u, (size_t)vlen, fok) == (size_t)vlen, "b13: write mi_ok");
-        if (fok != NULL) fclose(fok);
-
-        /* Exact 65535-byte valid file (positive control at cap-1 boundary) ending cleanly on '\n'. */
-        FILE *f65535 = fopen(mi_65535_ok, "wb");
-        CHECK(f65535 != NULL, "b13: open mi_65535_ok");
-        if (f65535 != NULL) {
-            fwrite(valid_line, 1u, (size_t)vlen, f65535);
-            size_t written = (size_t)vlen;
-            char pad_line[128];
-            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
-            while (written + (size_t)plen_p < 65535u) {
-                fwrite(pad_line, 1u, (size_t)plen_p, f65535);
-                written += (size_t)plen_p;
-            }
-            size_t rem = 65535u - written;
-            if (rem > 1u) {
-                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', f65535);
-            }
-            if (rem > 0u) fputc('\n', f65535);
-            fclose(f65535);
-        }
-        struct stat st65535;
-        CHECK(stat(mi_65535_ok, &st65535) == 0 && st65535.st_size == 65535, "b13: mi_65535_ok is exact 65535 bytes");
-
-        /* >64 KiB file whose first 65535 bytes end cleanly on '\n', followed by a degraded entry at byte 65535. */
-        FILE *f65535p = fopen(mi_65535_nl_plus, "wb");
-        CHECK(f65535p != NULL, "b13: open mi_65535_nl_plus");
-        if (f65535p != NULL) {
-            fwrite(valid_line, 1u, (size_t)vlen, f65535p);
-            size_t written = (size_t)vlen;
-            char pad_line[128];
-            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
-            while (written + (size_t)plen_p < 65535u) {
-                fwrite(pad_line, 1u, (size_t)plen_p, f65535p);
-                written += (size_t)plen_p;
-            }
-            size_t rem = 65535u - written;
-            if (rem > 1u) {
-                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', f65535p);
-            }
-            if (rem > 0u) fputc('\n', f65535p);
-            fprintf(f65535p, "11 1 %lu:%lu / /mnt rw,nobarrier - ext4 /dev/d0 rw,nobarrier\n", dmaj, dmin);
-            fclose(f65535p);
-        }
-
-        /* Exact 65536-byte file: valid line + non-matching padding lines reaching exactly 65536 bytes. */
-        FILE *fcap = fopen(mi_cap, "wb");
-        CHECK(fcap != NULL, "b13: open mi_cap");
-        if (fcap != NULL) {
-            fwrite(valid_line, 1u, (size_t)vlen, fcap);
-            size_t written = (size_t)vlen;
-            char pad_line[128];
-            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
-            while (written + (size_t)plen_p < 65536u) {
-                fwrite(pad_line, 1u, (size_t)plen_p, fcap);
-                written += (size_t)plen_p;
-            }
-            size_t rem = 65536u - written;
-            if (rem > 1u) {
-                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', fcap);
-            }
-            if (rem > 0u) fputc('\n', fcap);
-            fclose(fcap);
-        }
-
-        /* >64 KiB file with degraded matching entry after the 64 KiB boundary. */
-        FILE *fbig = fopen(mi_big, "wb");
-        CHECK(fbig != NULL, "b13: open mi_big");
-        if (fbig != NULL) {
-            fwrite(valid_line, 1u, (size_t)vlen, fbig);
-            size_t written = (size_t)vlen;
-            char pad_line[128];
-            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
-            while (written < 66000u) {
-                fwrite(pad_line, 1u, (size_t)plen_p, fbig);
-                written += (size_t)plen_p;
-            }
-            fprintf(fbig, "11 1 %lu:%lu / /mnt rw,nobarrier - ext4 /dev/d0 rw,nobarrier\n", dmaj, dmin);
-            fclose(fbig);
-        }
-
+        snprintf(bad_tail, sizeof(bad_tail), "11 1 %lu:%lu / /mnt rw,nobarrier - ext4 /dev/d0 rw,nobarrier\n", dmaj, dmin);
+        int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
+        CHECK(vlen > 0 && plen_p > 0, "b13: format mountinfo lines");
+        const struct { const char *fn; size_t pad_to; const char *tail; uint8_t want; const char *lbl; } mi_files[5] = {
+            {"mi_ok.txt", 0u, NULL, ADM_DUR_CLASS_POWER, "b13: detect_class valid mountinfo -> POWER"},
+            {"mi_65535_ok.txt", 65535u, NULL, ADM_DUR_CLASS_POWER, "b13: detect_class exact 65535B valid -> POWER"},
+            {"mi_65535_nl_plus.txt", 65535u, bad_tail, ADM_DUR_CLASS_TERM, "b13: detect_class 65535B+degraded fails closed"},
+            {"mi_cap.txt", 65536u, NULL, ADM_DUR_CLASS_TERM, "b13: detect_class exact 65536B fails closed"},
+            {"mi_big.txt", 66000u, bad_tail, ADM_DUR_CLASS_TERM, "b13: detect_class >64 KiB fails closed"}
+        };
         AdmStore mst_c;
         CHECK(adm_store_init(&mst_c, mr, tmpdir) == ADM_OK, "b13: init mi_cap store");
-        mst_c.faults.override_mountinfo = mi_ok;
-        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_POWER, "b13: detect_class valid mountinfo -> POWER");
-        mst_c.faults.override_mountinfo = mi_65535_ok;
-        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_POWER,
-              "b13: detect_class exact 65535B valid mountinfo -> POWER");
-        mst_c.faults.override_mountinfo = mi_65535_nl_plus;
-        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM,
-              "b13: detect_class 65535B newline prefix + degraded entry fails closed");
-        mst_c.faults.override_mountinfo = mi_cap;
-        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM, "b13: detect_class exact 65536B mountinfo fails closed");
-        mst_c.faults.override_mountinfo = mi_big;
-        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM, "b13: detect_class >64 KiB mountinfo fails closed");
+        for (int fi = 0; fi < 5; fi++) {
+            snprintf(mi_p[fi], sizeof(mi_p[fi]), "%s/%s", mr, mi_files[fi].fn);
+            FILE *fp = fopen(mi_p[fi], "wb");
+            CHECK(fp != NULL, "b13: open mi fixture");
+            if (fp != NULL) {
+                fwrite(valid_line, 1u, (size_t)vlen, fp);
+                size_t wr = (size_t)vlen;
+                while (mi_files[fi].pad_to > 0u && wr + (size_t)plen_p < mi_files[fi].pad_to) {
+                    fwrite(pad_line, 1u, (size_t)plen_p, fp);
+                    wr += (size_t)plen_p;
+                }
+                if (mi_files[fi].pad_to > 0u && wr < mi_files[fi].pad_to) {
+                    for (size_t k = 0u; k + 1u < mi_files[fi].pad_to - wr; k++) fputc('#', fp);
+                    fputc('\n', fp);
+                }
+                if (mi_files[fi].tail != NULL) fputs(mi_files[fi].tail, fp);
+                fclose(fp);
+            }
+            if (fi == 1) {
+                struct stat st65535;
+                CHECK(stat(mi_p[1], &st65535) == 0 && st65535.st_size == 65535, "b13: mi_65535_ok is exact 65535 bytes");
+            }
+            mst_c.faults.override_mountinfo = mi_p[fi];
+            CHECK(adm_store_detect_class(&mst_c) == mi_files[fi].want, mi_files[fi].lbl);
+        }
         adm_store_destroy(&mst_c);
 #endif
     }
@@ -2074,6 +1998,79 @@ static void test_store_mountinfo_and_guard_regressions(const char *tmpdir) {
     }
 }
 
+static void test_wave2a_pure_aln_exports(void) {
+    /* Pure-Alien Wave 2A C-ABI fail-closed, 34B OP_MAINTAIN, CRLF/NUL, ADRS bounds & vec-meta extrema checks. */
+    const char mi_nul[37] = "10 1 8:1 / / rw - ext4 /dev/sda rw\0\n";
+    CHECK(adm_hc_parse_mountinfo_class(NULL, 0u, 8u, 1u) == ADM_DUR_CLASS_TERM &&
+          adm_hc_parse_mountinfo_class("10 1 0:0 / / rw - ext4 /dev/sda rw\n", 35u, 0u, 0u) == ADM_DUR_CLASS_POWER &&
+          adm_hc_parse_mountinfo_class("10 1 08:1 / / rw - ext4 /dev/sda rw\n", 36u, 8u, 1u) == ADM_DUR_CLASS_TERM &&
+          adm_hc_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda rw\r\n", 36u, 8u, 1u) == ADM_DUR_CLASS_TERM &&
+          adm_hc_parse_mountinfo_class(mi_nul, 36u, 8u, 1u) == ADM_DUR_CLASS_TERM, "w2a: mountinfo NULL/0:0/08:1/CRLF/NUL");
+    adm_store_quar_mark(NULL, NULL, "a", "0000000000000001");
+    CHECK(adm_store_quar_has(NULL, false, "a", "0000000000000001"), "w2a: quar_has NULL tab fails closed");
+    CHECK(adm_hc_classify_edition_state(true, true, 1, 1, 4096, true, 1, 1, 4096, false) == ADM_ED_UNREADABLE_META &&
+          adm_hc_classify_edition_state(false, true, 1, 1, 4096, true, 1, 1, 4096, false) == ADM_ED_STABLE &&
+          adm_hc_classify_edition_state(false, true, 1, 1, 4096, true, 2, 1, 4096, false) == ADM_ED_CORRUPT &&
+          adm_hc_classify_edition_state(false, true, 1, 1, 4096, false, 0, 0, 0, false) == ADM_ED_UNSTABLE &&
+          adm_hc_classify_edition_state(false, false, 0, 0, 0, false, 0, 0, 0, false) == ADM_ED_GARBAGE, "w2a: classify states");
+    CHECK(adm_hc_parse_seq_name(0, NULL) == 0u && adm_hc_parse_seq_name(0, "log-42.adml") == 42u &&
+          adm_hc_parse_seq_name(1, "seg-7-0.adms") == 7u && adm_hc_parse_seq_name(1, "seg-07-0.adms") == 0u &&
+          adm_hc_parse_seq_name(1, "seg-7-1.adms") == 0u, "w2a: seq name parsers");
+    CHECK(adm_hc_map_err(0, 0) == ADM_OK && adm_hc_map_err(0, 110) == ADM_ERR_QUOTA_FULL &&
+          adm_hc_map_err(0, 99999) == ADM_ERR_CORRUPT && adm_hc_map_err(1, 703) == ADM_ERR_BAD_ARG &&
+          adm_hc_map_err(1, 705) == ADM_ERR_CAPACITY_EXCEEDED && adm_hc_map_err(1, 706) == ADM_ERR_CORRUPT &&
+          adm_hc_map_abi_err(ADM_ABI_ERR_SPAN) == ADM_ERR_BAD_ARG && adm_hc_map_abi_err(ADM_ABI_ERR_POISONED) == ADM_ERR_POISONED &&
+          adm_hc_map_abi_err(-9999) == ADM_ERR_IO && adm_hc_map_err(3, -19) == ADM_ERR_WRONG_KEY &&
+          adm_hc_map_err(3, -20) == ADM_ERR_AUTH_FAILED && adm_hc_map_err(3, -104) == ADM_ERR_CAPACITY_EXCEEDED, "w2a: err maps");
+    CHECK(adm_hc_seal_validate_key_cfg(true, 32u, true, 32u, 0u, false, 0u, 0u) == ADM_OK &&
+          adm_hc_seal_validate_key_cfg(true, 32u, true, 32u, 0u, true, 32u, 0u) == ADM_ERR_BAD_ARG &&
+          adm_hc_seal_inspect(0, NULL, 65536u) == 0 && adm_hc_seal_inspect(1, NULL, 16u) == 0, "w2a: seal cfg/inspect");
+    uint8_t mv_bad[5] = {7u, 99u, 0u, 0u, 0u}, mv_ok[6] = {7u, 1u, 0u, 0u, 0u, 2u};
+    uint32_t out_st = 99u;
+    CHECK(adm_hc_mv_skip(NULL, 10u, 0u) == -1 && adm_hc_mv_skip(mv_bad, 5u, 0u) == -1 &&
+          adm_hc_mv_skip(mv_ok, 6u, 0u) == 6 && adm_hc_admq_policy(0, NULL, 0u, 0u, NULL) == -1 &&
+          adm_hc_admr_header(mv_ok, 6u, 0u, &out_st) == 0, "w2a: mv_skip & admq/admr null/short");
+    const int64_t acts[4] = {1, 3, 20, 10};
+    const int32_t masks[4] = {9, 8, 14, 12};
+    for (int ai = 0; ai < 4; ai++) {
+        uint8_t f34[34] = {0};
+        adm_put_le32(f34, 0x514D4441u); adm_put_le32(f34 + 4, 1u); adm_put_le32(f34 + 8, 34u); adm_put_le32(f34 + 12, 70u);
+        f34[16] = 7u; adm_put_le32(f34 + 17, 1u); f34[21] = 3u; adm_put_le64(f34 + 22, (uint64_t)acts[ai]);
+        uint32_t fcrc = adm_crc32c(f34, 30u), rop = 0u; adm_put_le32(f34 + 30, fcrc);
+        CHECK(adm_hc_admq_policy(3, f34, 34u, fcrc, &rop) == masks[ai] && rop == 70u, "w2a: 34B OP_MAINTAIN policy");
+    }
+    uint8_t admr21[21] = {0};
+    adm_put_le32(admr21, 0x524D4441u); adm_put_le32(admr21 + 4, 1u); adm_put_le32(admr21 + 8, 21u); adm_put_le32(admr21 + 12, 110u);
+    uint32_t rcrc = adm_crc32c(admr21, 17u); adm_put_le32(admr21 + 17, rcrc);
+    CHECK(adm_hc_admr_header(admr21, 21u, rcrc, &out_st) == 1 && out_st == 110u &&
+          adm_hc_admr_header(admr21, 21u, rcrc ^ 1u, &out_st) == 0, "w2a: admr_header valid & bad-CRC");
+    uint64_t sl = 0u, dst_neg[6] = {(uint64_t)(int64_t)-5, 64u, 0u, 0u, 0u, 0u};
+    uint32_t sc = 0u, prev_o = 100u; int64_t prev_pk = 0;
+    uint8_t de0[24] = {0}, pks[16], offs[8], vmeta[64], vexp[41];
+    adm_put_le32(de0 + 12, 64u); adm_put_le32(de0 + 16, 64u); adm_put_le32(de0 + 20, 68u);
+    adm_put_le64(pks, 10u); adm_put_le64(pks + 8, 20u); adm_put_le32(offs, 100u); adm_put_le32(offs + 4, 120u);
+    CHECK(adm_hc_find_manifest_seg_meta(NULL, 65536u, "seg-1-0.adms", &sl, &sc) == 0 &&
+          adm_hc_verify_adrs_step(0, NULL, 24u, NULL, 64u, 8u, 0u, 0u, &sl) == 0 &&
+          adm_hc_verify_adrs_step(1, de0, 24u, NULL, 68u, 0u, 0u, 0u, dst_neg) == 0 &&
+          adm_hc_verify_adrs_step(1, de0, 23u, NULL, 68u, 0u, 0u, 0u, dst_neg) == 0 &&
+          adm_hc_verify_adrs_step(2, pks, 15u, NULL, 0u, 2u, 0u, 0u, &prev_pk) == 0 &&
+          adm_hc_verify_adrs_step(2, pks, 16u, NULL, 0u, 2u, 0u, 0u, &prev_pk) == 1 && prev_pk == 20, "w2a: adrs step bounds/pk1");
+    adm_put_le64(pks, 20u);
+    CHECK(adm_hc_verify_adrs_step(2, pks, 8u, NULL, 0u, 1u, 1u, 0u, &prev_pk) == 0 &&
+          adm_hc_verify_adrs_step(3, offs, 7u, NULL, 100u, 2u, 150u, 1u, &prev_o) == 0 &&
+          adm_hc_verify_adrs_step(3, offs, 8u, NULL, 160u, 2u, 150u, 1u, &prev_o) == 0 &&
+          adm_hc_verify_adrs_step(3, offs, 8u, NULL, 100u, 2u, 150u, 1u, &prev_o) == 1 && prev_o == 120u, "w2a: adrs dup-pk/offs1");
+    adm_put_le32(offs, 119u);
+    CHECK(adm_hc_verify_adrs_step(3, offs, 4u, NULL, 100u, 1u, 150u, 0u, &prev_o) == 0 &&
+          adm_hc_verify_sealed_inner_v1(NULL, 84u, 2, 84u, 0u) == 0, "w2a: adrs decr-offs & sealed NULL");
+    memset(vmeta, 0xAA, sizeof(vmeta));
+    adm_put_le64(vexp, UINT64_MAX); adm_put_le64(vexp + 8, (uint64_t)INT64_MIN); adm_put_le64(vexp + 16, (uint64_t)INT64_MAX);
+    adm_put_le64(vexp + 24, UINT64_MAX); adm_put_le32(vexp + 32, UINT32_MAX); memcpy(vexp + 36, "imp-a", 5u);
+    CHECK(adm_hc_encode_vec_meta(vmeta, 41u, UINT64_MAX, INT64_MIN, INT64_MAX, UINT64_MAX, UINT32_MAX, "imp-a") == 41u &&
+          memcmp(vmeta, vexp, 41u) == 0 && vmeta[41] == 0xAAu &&
+          adm_hc_encode_vec_meta(vmeta, 40u, 7u, 2, 1, 1024u, 3u, "imp-a") == 0u, "w2a: vec_meta extrema exact bytes");
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -2093,6 +2090,7 @@ int main(void) {
     test_fifo_nonblocking_rejection(tmpdir);
     test_store_boundary_and_recovery_regressions(tmpdir);
     test_store_mountinfo_and_guard_regressions(tmpdir);
+    test_wave2a_pure_aln_exports();
     rm_rf_dir(tmpdir);
 
     if (g_fails != 0) {
