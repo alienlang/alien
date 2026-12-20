@@ -876,6 +876,60 @@
     (free-all-hs! ts (list ru4 hsc hqw ha4))
     t))
 
+;; Regresses M=1, N=1, K=96 exact single-rounding (1 + 2^-24 + 2^-54 -> 0x3f800001) on unpacked & packed paths.
+(def- check-wpq4-single-round! ((ts rt/RtSession) (tag str) (do-pack bool)) -> bool (!io !fs !net !try)
+  (let* ((a1 (let* (((v0 !f32-vec) (f32-vec-make 96 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0))
+                    ((v2 !f32-vec) (put v1 32 1.0))
+                    ((v3 !f32-vec) (put v2 64 1.0)))
+               v3))
+         (qw (let* (((w0 !u8-vec) (u8-vec-make 48 136))
+                    ((w1 !u8-vec) (put w0 0 137))
+                    ((w2 !u8-vec) (put w1 16 137))
+                    ((w3 !u8-vec) (put w2 32 137)))
+               w3))
+         (sc (f32-vec-from-list '(1.0 5.960464477539063e-8 5.551115123125783e-17)))
+         (ha (assert-ok "sr ha" (rt/rt-upload-f32 ts a1)))
+         (hqw (assert-ok "sr hqw" (rt/rt-upload-bytes ts 'u8 48 qw)))
+         (hsc (assert-ok "sr hsc" (rt/rt-upload-f32 ts sc)))
+         (op (cat "QGEMM q4_g32 h:" (str ha) " h:" (str hqw) " h:" (str hsc) " 1 1 96"))
+         (ru (car (assert-ok "sr ru" (rt/rt-batch-run ts nil '(0) (list op)))))
+         (vu (assert-ok "sr vu" (rt/rt-download-f32 ts ru))))
+    (assert-eq (cat tag " single-round unpacked 0x3f800001") 1065353217 (bc/f32-to-bits (at vu 0)))
+    (if do-pack
+      (let* ((wp (car (assert-ok "sr wp" (rt/rt-batch-run ts nil '(0)
+                        (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 96"))))))
+             (rp (car (assert-ok "sr rp" (rt/rt-batch-run ts nil '(0) (list op)))))
+             (vp (assert-ok "sr vp" (rt/rt-download-f32 ts rp))))
+        (assert-eq (cat tag " single-round packed 0x3f800001") 1065353217 (bc/f32-to-bits (at vp 0)))
+        (free-all-hs! ts (list rp wp)))
+      t)
+    (free-all-hs! ts (list ru hsc hqw ha))
+    t))
+
+;; Regresses M=1, N=1, K=32 subnormal activation (2^-149, q=+1, sc=2^127) -> exact normal 2^-17 under FTZ+DAZ.
+(def- check-ftz-subnormal-exact! ((ts rt/RtSession) (tag str) (do-pack bool)) -> bool (!io !fs !net !try)
+  (let* ((a1 (f32-vec-make 32 1.401298464324817e-45))
+         (qw (u8-vec-make 16 153))
+         (sc (f32-vec-from-list '(1.7014118346046923e38)))
+         (ha (assert-ok "ds ha" (rt/rt-upload-f32 ts a1)))
+         (hqw (assert-ok "ds hqw" (rt/rt-upload-bytes ts 'u8 16 qw)))
+         (hsc (assert-ok "ds hsc" (rt/rt-upload-f32 ts sc)))
+         (op (cat "QGEMM q4_g32 h:" (str ha) " h:" (str hqw) " h:" (str hsc) " 1 1 32"))
+         (ru (car (assert-ok "ds ru" (rt/rt-batch-run ts nil '(0) (list op)))))
+         (vu (assert-ok "ds vu" (rt/rt-download-f32 ts ru))))
+    (assert-eq (cat tag " daz-subnormal unpacked 2^-17") 922746880 (bc/f32-to-bits (at vu 0)))
+    (if do-pack
+      (let* ((wp (car (assert-ok "ds wp" (rt/rt-batch-run ts nil '(0)
+                        (list (cat "CPU_WPACK q4_g32 h:" (str hqw) " h:" (str hsc) " 1 32"))))))
+             (rp (car (assert-ok "ds rp" (rt/rt-batch-run ts nil '(0) (list op)))))
+             (vp (assert-ok "ds vp" (rt/rt-download-f32 ts rp))))
+        (assert-eq (cat tag " daz-subnormal packed 2^-17") 922746880 (bc/f32-to-bits (at vp 0)))
+        (free-all-hs! ts (list rp wp)))
+      t)
+    (free-all-hs! ts (list ru hsc hqw ha))
+    t))
+
 ;; Exercises unpacked and packed q4_g32 extreme scales and near-cancellation under live FP traps.
 (def- check-fpe-wpq4-cases! ((ts rt/RtSession) (tag str)) -> bool (!io !fs !fs-ro !net !try)
   (let ((do-pack (probe-wpack-supported! ts "q4_g32")))
@@ -885,14 +939,17 @@
     (check-fpe-wpq4-k32! ts (cat tag " 1e-39*1e37") 1.0e-39 1.0e37 255 2.2 2.3 nil do-pack)
     ;; M=4, N=1, K=64, a=[1.001e37f, 1e37f x 63], qw=0xff, sc=[+1,-1] -> exact FP64 0x7957b380, zero SIGFPE.
     (check-wpq4-near-cancel! ts tag do-pack)
-    ;; M=5, N=1, K=64 safe-scale exact cancellation (power-of-2 & non-power-of-2) -> exact +0.0f.
+    ;; M=5, N=1, K=64 safe-scale exact cancellation (power-of-2, non-power-of-2, and in-range 2^47) -> exact +0.0f.
     (check-wpq4-safe-cancel! ts (cat tag " p2") 281474976710656.0 t do-pack)
-    (check-wpq4-safe-cancel! ts (cat tag " np2") 281475010265088.0 nil do-pack)
+    (check-wpq4-safe-cancel! ts (cat tag " np2") 281475010265088.0 t do-pack)
+    (check-wpq4-safe-cancel! ts (cat tag " inrange") 140737505132544.0 t do-pack)
     ;; M=4, N=1, K=64 FP64-fallback non-contracting cancellation under Clang -ffp-contract=fast -> exact +0.0f.
     (check-wpq4-fp64-cancel! ts tag do-pack)
-    ;; Unpacked VNNI/FP32 draft prefill at K=640 (no resident pack, M=4): gated strictly on
-    ;; INFO cpu_avx512=1 (never swallowing unexpected runtime fallback on AVX-512), verifying exact
-    ;; baseline-KV parity under live FP traps for extreme A/SW, canceling 0xff gates, and 1e38/1e-38.
+    ;; Exact single-rounded binary32 tie (1 + 2^-24 + 2^-54 -> 0x3f800001) on unpacked & packed paths.
+    (check-wpq4-single-round! ts tag do-pack)
+    ;; Unpacked & packed VNNI/FP32 draft prefill at K=640: gated strictly on INFO cpu_avx512=1,
+    ;; verifying exact baseline-KV parity under live FP traps for extreme A/SW, canceling 0xff gates,
+    ;; 1e38/1e-38, and 4-term exact cancellations (57-bit and 2^100/2^40) on both unpacked and packed paths.
     (let* ((info (assert-ok (cat tag " info") (rt/rt-info ts)))
            (has-a512 (equal (map-get-or info "cpu_avx512" "0") "1")))
       (if (not has-a512)
@@ -912,6 +969,8 @@
                (p-e38 (put p-base "model.layers.0.post_attention_layernorm.weight" (ten/tensor-full '(640) 'f32 1.0e38)))
                (p-p53 (put p-base "model.layers.0.post_attention_layernorm.weight"
                            (ten/tensor-full '(640) 'f32 9007199254740992.0)))
+               (p-p100 (put p-base "model.layers.0.post_attention_layernorm.weight"
+                            (ten/tensor-full '(640) 'f32 1.2676506002282294e30)))
                (gsc-alt (let (((v !f32-vec) (f32-vec-make 640 0.0))) (alt-f32-loop v 0 640 1.0e5 -1.0e5)))
                (gsc-g0g4 (let (((v !f32-vec) (f32-vec-make 640 0.0)))
                            (g0g4-cancel-scales-loop v 0 32 20 140737505132544.0 -140737505132544.0 0.0)))
@@ -920,6 +979,9 @@
                (gsc-4term (let (((v !f32-vec) (f32-vec-make 640 0.0)))
                             (cancel4-scales-loop v 0 32 20 140737488355328.0 -0.0009765625
                                                  -140737488355328.0 0.0009765625)))
+               (gsc-4p100 (let (((v !f32-vec) (f32-vec-make 640 0.0)))
+                            (cancel4-scales-loop v 0 32 20 1.2676506002282294e30 -1099511627776.0
+                                                 -1.2676506002282294e30 1099511627776.0)))
                (usc-p47 (f32-vec-make 640 140737488355328.0))
                (ka (run-compact-extreme-kv! ts cfg p-ea p0 '(1 2 3 4) 136 (f32-vec-make 640 1.0e5)
                                             255 (f32-vec-make 640 1.0e-37) 255 (f32-vec-make 640 1.0) nil))
@@ -934,14 +996,27 @@
                (ksg3 (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-3term
                                               255 usc-p47 255 (f32-vec-make 640 1.0) nil))
                (ksg4 (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-4term
-                                              255 usc-p47 255 (f32-vec-make 640 1.0) nil)))
+                                              255 usc-p47 255 (f32-vec-make 640 1.0) nil))
+               (ksg4-100u (run-compact-extreme-kv! ts cfg p-p100 p0 '(1 2 3 4) 255 gsc-4p100
+                                                   255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) nil)))
           (assert-true (cat tag " unpacked K=640 extreme A == ref") (f64= (f32-max-diff kref ka 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme SW == ref") (f64= (f32-max-diff kref ks 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme cancel 0xff == ref") (f64= (f32-max-diff kref kc 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 extreme 1e38/1e-38 == ref") (f64= (f32-max-diff kref kt 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 SwiGLU g0+g4 cancel == ref") (f64= (f32-max-diff kref ksg 0 0.0) 0.0))
           (assert-true (cat tag " unpacked K=640 SwiGLU 3-term cancel == ref") (f64= (f32-max-diff kref ksg3 0 0.0) 0.0))
-          (assert-true (cat tag " unpacked K=640 SwiGLU 4-term 57b cancel == ref") (f64= (f32-max-diff kref ksg4 0 0.0) 0.0)))))
+          (assert-true (cat tag " unpacked K=640 SwiGLU 4-term 57b cancel == ref") (f64= (f32-max-diff kref ksg4 0 0.0) 0.0))
+          (assert-true (cat tag " unpacked K=640 SwiGLU 4-term 2^100 cancel == ref") (f64= (f32-max-diff kref ksg4-100u 0 0.0) 0.0))
+          (if do-pack
+            (let* ((kref-p (run-compact-extreme-kv! ts cfg p-ref p0 '(1 2 3 4) 136 (f32-vec-make 640 0.0)
+                                                    255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) t))
+                   (ksg4-p (run-compact-extreme-kv! ts cfg p-p53 p0 '(1 2 3 4) 255 gsc-4term
+                                                    255 usc-p47 255 (f32-vec-make 640 1.0) t))
+                   (ksg4-100p (run-compact-extreme-kv! ts cfg p-p100 p0 '(1 2 3 4) 255 gsc-4p100
+                                                       255 (f32-vec-make 640 1.0) 255 (f32-vec-make 640 1.0) t)))
+              (assert-true (cat tag " packed K=640 SwiGLU 4-term 57b cancel == ref") (f64= (f32-max-diff kref-p ksg4-p 0 0.0) 0.0))
+              (assert-true (cat tag " packed K=640 SwiGLU 4-term 2^100 cancel == ref") (f64= (f32-max-diff kref-p ksg4-100p 0 0.0) 0.0)))
+            t))))
     ;; M=4, N=1, K=64, a=1e37f, qw=0xff, sc=[+1,-1] -> exact +0.0f, zero SIGFPE.
     (let* ((a4 (f32-vec-make 256 1.0e37))
            (sc (let (((v !f32-vec) (f32-vec-make 2 0.0))) (alt-f32-loop v 0 2 1.0 -1.0)))
@@ -1017,11 +1092,12 @@
     ;; R5/R6 wpq4 extreme-scale, safe/near-cancellation, and K=640 unpacked VNNI FP-trap safety.
     (check-fpe-wpq4-cases! ts tag)
     (assert-handles! (cat "trap-fast " tag) ts 0)
-    ;; R6 FTZ+DAZ subnormal activation quantizer trap safety (M=4, N=1, K=32, a=0x1p-126f, qw=0xff, sc=1.0f).
+    ;; R6/R10 FTZ+DAZ subnormal activation quantizer & exact DAZ-safe subnormal operand regressions.
     (let* ((wftz (make-rt-wrap-ftz! tmp (cat "ftz_" tag ".sh") bin))
            (tf (assert-ok "start ftz" (rt/rt-start wftz "cpu")))
            (do-p (probe-wpack-supported! tf "q4_g32"))
-           (_c (check-fpe-wpq4-k32! tf (cat tag " ftz-daz") 1.1754943508222875e-38 1.0 255 1.0e-37 1.0e-35 nil do-p)))
+           (_c (check-fpe-wpq4-k32! tf (cat tag " ftz-daz") 1.1754943508222875e-38 1.0 255 1.0e-37 1.0e-35 nil do-p))
+           (_s (check-ftz-subnormal-exact! tf (cat tag " ftz-daz") do-p)))
       (assert-handles! (cat "ftz-daz " tag) tf 0)
       (assert-ok "stop ftz" (rt/rt-stop tf)))
     ;; Control: sqrt(-1) must kill the trapping daemon, proving FE_INVALID traps were live.
