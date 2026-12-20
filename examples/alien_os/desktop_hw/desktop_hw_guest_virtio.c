@@ -6,14 +6,6 @@ static uint8_t g_tpm_cmd[512];
 static uint8_t g_tpm_rsp[512];
 static int g_tpm_ready = 0;
 
-static uint32_t rd_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static uint64_t rd_be64(const uint8_t *p) {
-    return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
-}
-
 static int tpm_crb_prepare(void) {
     mmio_w32(DHW_TPM_CRB_BASE + DHW_TPM_LOC_CTRL_0, 1u);
     if ((mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_LOC_STATE_0) & 2u) == 0u) return -1;
@@ -29,11 +21,11 @@ static uint32_t tpm_crb_transact(const uint8_t *cmd, uint32_t cmd_len, uint8_t *
 
     uint32_t words = (cmd_len + 3u) / 4u;
     for (uint32_t i = 0; i < words; ++i) {
-        uint32_t w = 0u;
         uint32_t off = i * 4u;
-        for (uint32_t b = 0; b < 4u && off + b < cmd_len; ++b) {
-            w |= ((uint32_t)cmd[off + b] << (b * 8u));
-        }
+        uint32_t rem = cmd_len - off;
+        uint32_t n = (rem < 4u) ? rem : 4u;
+        uint32_t w = 0u;
+        memcpy(&w, cmd + off, n);
         mmio_w32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_DATA_BUF + off, w);
     }
 
@@ -43,30 +35,25 @@ static uint32_t tpm_crb_transact(const uint8_t *cmd, uint32_t cmd_len, uint8_t *
     }
     if ((mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_CTRL_START_0) & 1u) != 0u) return DHW_TPM_RC_FAILURE;
 
-    uint8_t hdr[12];
     for (uint32_t i = 0; i < 3u; ++i) {
         uint32_t w = mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_DATA_BUF + i * 4u);
-        hdr[i * 4u + 0] = (uint8_t)(w & 0xFFu);
-        hdr[i * 4u + 1] = (uint8_t)((w >> 8) & 0xFFu);
-        hdr[i * 4u + 2] = (uint8_t)((w >> 16) & 0xFFu);
-        hdr[i * 4u + 3] = (uint8_t)((w >> 24) & 0xFFu);
+        memcpy(rsp + i * 4u, &w, 4u);
     }
-    uint32_t rlen = rd_be32(hdr + 2);
-    if (rlen < 10u || rlen > sizeof(g_tpm_rsp)) return DHW_TPM_RC_FAILURE;
-    uint32_t first = (rlen < 12u) ? rlen : 12u;
-    memcpy(rsp, hdr, first);
+    uint64_t info[2] = {0, 0};
+    if (dhw_aln_tpm_rsp_hdr(rsp, 12u, (uint8_t *)info, sizeof info) != 0) return DHW_TPM_RC_FAILURE;
+    uint32_t rlen = (uint32_t)info[0];
     uint32_t rwords = (rlen + 3u) / 4u;
     for (uint32_t i = 3u; i < rwords; ++i) {
-        uint32_t w = mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_DATA_BUF + i * 4u);
         uint32_t off = i * 4u;
-        for (uint32_t b = 0; b < 4u && off + b < rlen; ++b) {
-            rsp[off + b] = (uint8_t)((w >> (b * 8u)) & 0xFFu);
-        }
+        uint32_t rem = rlen - off;
+        uint32_t n = (rem < 4u) ? rem : 4u;
+        uint32_t w = mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_DATA_BUF + off);
+        memcpy(rsp + off, &w, n);
     }
     uint32_t sw = ((cmd_len > rlen ? cmd_len : rlen) + 3u) / 4u;
     for (uint32_t i = 0; i < sw; ++i) mmio_w32(DHW_TPM_CRB_BASE + DHW_TPM_CRB_DATA_BUF + i * 4u, 0u);
     *rlen_out = rlen;
-    return rd_be32(rsp + 6);
+    return (uint32_t)info[1];
 }
 
 static uint32_t tpm_run_cmd(int64_t kind_meta, uint32_t handle, const uint8_t *data, size_t dlen, uint32_t *rlen_out) {
@@ -106,11 +93,10 @@ static uint32_t tpm_nv_read_bytes(uint32_t handle, uint8_t *out, uint16_t len) {
 }
 
 uint32_t tpm_nv_read_u64(uint32_t handle, uint64_t *val_out) {
-    uint8_t buf[8];
-    uint32_t rc = tpm_nv_read_bytes(handle, buf, 8u);
+    uint32_t rlen = 0;
+    uint32_t rc = tpm_run_cmd(4 | (8ll << 8), handle, NULL, 0u, &rlen);
     if (rc != DHW_TPM_RC_SUCCESS) return rc;
-    *val_out = rd_be64(buf);
-    return DHW_TPM_RC_SUCCESS;
+    return (uint32_t)dhw_aln_tpm_parse_read_u64(g_tpm_rsp, sizeof(g_tpm_rsp), (uint8_t *)val_out, 8u, (int64_t)rlen);
 }
 
 static uint32_t tpm_nv_write_bytes(uint32_t handle, const uint8_t *data, uint16_t len) {
@@ -119,9 +105,8 @@ static uint32_t tpm_nv_write_bytes(uint32_t handle, const uint8_t *data, uint16_
 }
 
 uint32_t tpm_nv_try_write_u64(uint32_t handle, uint64_t forged_val) {
-    uint8_t buf[8];
-    for (int i = 0; i < 8; ++i) buf[i] = (uint8_t)(forged_val >> (56 - i * 8));
-    return tpm_nv_write_bytes(handle, buf, 8u);
+    uint32_t r = 0;
+    return tpm_run_cmd(6, handle, (const uint8_t *)&forged_val, sizeof(forged_val), &r);
 }
 
 int tpm_nv_ensure_wctr(uint64_t *val_out) {
@@ -179,8 +164,12 @@ int execute_guest_lock_barrier(uint32_t *wctr_before_out, uint32_t *wctr_after_o
                   dhw_aln_dag_acquire_ok(1, 0, 3) == 1 &&
                   dhw_aln_dag_acquire_ok(3, 0, 7) == 1 &&
                   dhw_aln_dag_acquire_ok(7, 0, 1) == 0);
-    int64_t bargs[13] = {1, 1, 1, 1, 1, 1, 100, 5000, 1, 0, 0, 2, 2};
-    int burn_ok = (dhw_aln_burn_allowed((const uint8_t *)bargs, sizeof(bargs)) == 1);
+    int64_t bargs[13];
+    memset(bargs, 0, sizeof bargs);
+    uint64_t prep_args[11] = {0};
+    int burn_ok = (dhw_aln_lock_barrier_eval((const uint8_t *)prep_args, sizeof prep_args,
+                                             (uint8_t *)bargs, sizeof bargs) == 0 &&
+                   dhw_aln_burn_allowed((const uint8_t *)bargs, sizeof(bargs)) == 1);
 
     /* 1. Real TPM 2.0 CRB monotonic NV counter advance & direct NV_Write rollback rejection. */
     uint64_t tw0 = 0, tw1 = 0;
@@ -213,7 +202,7 @@ int execute_guest_lock_barrier(uint32_t *wctr_before_out, uint32_t *wctr_after_o
 
     /* 3. Blank 100% of [0, 1280) x [40, 800) and latch LOCKED TCB strip. */
     uint64_t blanked = blank_app_region_100pct();
-    draw_tcb_strip(1, "Secure: Unlock", "AlienOS Display for AlienOS Display", idle_slots, "12:01");
+    draw_tcb_strip_preset(DHW_STRIP_LOCKED_1201);
     mmio_w32(DHW_KS_MMIO_BASE + DHW_KS_REG_LOCK_ACK, w1);
     gpu_commit(DHW_TAG_LOCKED_C);
 
@@ -221,10 +210,10 @@ int execute_guest_lock_barrier(uint32_t *wctr_before_out, uint32_t *wctr_after_o
     *rb_rejects_out = rb;
     *blanked_out = blanked;
 
-    return (tpm_ok && wr_rej &&
-            st_eq == DHW_KS_ERR_ROLLBACK && st_lt == DHW_KS_ERR_ROLLBACK &&
-            st_ok == DHW_KS_OK && w1 == w0 + 1u && rb >= 2u &&
-            blanked == (uint64_t)DHW_APP_PIXELS && count_app_nonblack() == 0ull);
+    uint64_t ev_args[11] = {1u, (uint64_t)tpm_ok, (uint64_t)wr_rej, st_eq, st_lt, st_ok,
+                            w0, w1, rb, blanked, count_app_nonblack()};
+    return (int)dhw_aln_lock_barrier_eval((const uint8_t *)ev_args, sizeof ev_args,
+                                          (uint8_t *)bargs, sizeof bargs);
 }
 
 /* ---- Ring-0 VirtIO-Blk MMIO Driver & SHA-256 + TPM NV Epoch Persistence ---- */
@@ -316,21 +305,8 @@ static int blk_verify_slot(uint32_t slot, uint64_t tpm_wctr, const uint8_t tpm_d
         blk_read_sector(man_out->payload_sector + 1u, read_buf + DHW_BLK_SECTOR_SIZE) != 0) {
         return DHW_BLK_VFY_IO_ERR;
     }
-
-    uint8_t got_pay_sha[32];
-    sha256_bytes(read_buf, DHW_BLK_STILL_BYTES, got_pay_sha);
-    if (dhw_aln_ct_memeq(got_pay_sha, 32ull, man_out->payload_sha256, 32ull) != 1) {
-        return DHW_BLK_VFY_TAMPER;
-    }
-
-    uint8_t expect_buf[DHW_BLK_STILL_BYTES];
-    if (dhw_aln_fill_still(expect_buf, DHW_BLK_STILL_BYTES) != (int64_t)DHW_BLK_STILL_BYTES) {
-        return DHW_BLK_VFY_IO_ERR;
-    }
-    if (dhw_aln_ct_memeq(read_buf, DHW_BLK_STILL_BYTES, expect_buf, DHW_BLK_STILL_BYTES) != 1) {
-        return DHW_BLK_VFY_TAMPER;
-    }
-    return DHW_BLK_VFY_OK;
+    return (int)dhw_aln_blk_verify_payload(read_buf, sizeof read_buf,
+                                           man_out->payload_sha256, 32u, scr, sizeof scr);
 }
 
 int blk_verify_persisted_still(uint64_t *nv_epoch_out, uint64_t *tpm_epoch_out, uint32_t *payload_len_out) {

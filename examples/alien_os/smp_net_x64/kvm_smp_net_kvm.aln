@@ -1,0 +1,261 @@
+;;; Pure-Alien regular-file snapshot reader and /dev/kvm VM/vCPU/CPUID/BSP-regs builder
+;;; for kvm_smp_net (main thread only, before vCPU pthreads launch).
+
+(module kvm_smp_net_kvm
+  (export read-reg-file setup-vm)
+
+  (import kvm_smp_net_cli :as cli)
+
+  (extern-c c-open "ksn_open2" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-ioctl-u64 "ksn_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i64)
+  (extern-c c-ioctl-ptr "ksn_ioctl_ptr" ((fd i32) (req u64) (arg c-ptr)) -> i64)
+  (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
+  (extern-c c-patch-cpuid "vmm_aln_patch_cpuid"
+    ((ents c-ptr) (en i64) (nent i64) (id i64) (mf i64)) -> i64)
+  (extern-c c-bsp-regs "vmm_aln_bsp_regs" ((sr c-ptr) (sn i64) (r c-ptr) (rn i64) (entry i64)) -> i64)
+  (extern-c c-attach-vm "ksn_attach_vm" ((info c-ptr) (elf-img c-ptr)) -> i32)
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read current thread errno via glibc __errno_location().
+  (def- get-errno () -> i64 !ffi
+    (as-fx (ffi-read-i32 (c-errno-loc) 0)))
+
+  ;; Format errno via C strerror(err) on the main thread before pthreads launch.
+  (def- err-str ((err i64)) -> str !ffi
+    (let ((p (c-strerror err)))
+      (if (= p 0)
+        (cat "errno=" (str err))
+        (let ((s (ffi-read-cstr p 256)))
+          (if (stringp s) s (cat "errno=" (str err)))))))
+
+  ;; Print a prefixed diagnostic with current strerror(errno) and return failure vector #(1 0 0).
+  (def- fail-errno ((what str)) -> (vec int) (!io !ffi)
+    (let ((e (get-errno)))
+      (print-err (cat "kvm_smp_net: " what ": " (err-str e)))
+      (vec 1 0 0)))
+
+  ;; True when mmap returned NULL or MAP_FAILED ((void *)-1).
+  (def- mmap-failed-p ((p int)) -> bool
+    (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+  ;; Read exact remaining bytes from fd into buf[done..want), retrying on EINTR.
+  (def- read-all-loop ((fd i64) (buf int) (done i64) (want i64)) -> bool !ffi
+    (if (fx>= done want) t
+      (let ((n (as-fx (c-read fd (ffi-ptr-add buf done) (fx- want done)))))
+        (cond
+          ((fx> n 0) (read-all-loop fd buf (fx+ done n) want))
+          ((and (fx< n 0) (fx= (get-errno) 4)) (read-all-loop fd buf done want))
+          (t nil)))))
+
+  ;; O_NONBLOCK regular-file snapshot reader; returns #(ptr size err_code) where err_code is 0 on ok,
+  ;; 1 on open failure, 2 on non-regular/bad-size stat, 3 on allocation or short read.
+  (def read-reg-file ((path str) (min-sz i64) (max-sz i64)) -> (vec int) !ffi
+    (let ((fd (c-open path 526336)))
+      (if (fx< fd 0)
+        (vec 0 0 1)
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close fd) (vec 0 0 3))
+            (let* ((rc (c-fstat fd st))
+                   (mode (ffi-read-u32 st 24))
+                   (sz-u (ffi-read-i64 st 48))
+                   (_ (ffi-free-buf st 144)))
+              (if (or (not (fx= rc 0)) (not (fx= (fxand mode 61440) 32768))
+                      (not (fixnump sz-u)) (fx< sz-u min-sz) (fx> sz-u max-sz))
+                (progn (c-close fd) (vec 0 0 2))
+                (let* ((want (as-fx sz-u))
+                       (buf (ffi-alloc-buf (fx+ want 1))))
+                  (if (= buf 0)
+                    (progn (c-close fd) (vec 0 0 3))
+                    (let ((ok (read-all-loop fd buf 0 want)))
+                      (c-close fd)
+                      (if ok
+                        (progn (ffi-write-u8 buf want 0) (vec buf want 0))
+                        (progn (ffi-free-buf buf (fx+ want 1)) (vec 0 0 3)))))))))))))
+
+  ;; Query supported CPUID (doubling nent on E2BIG), patch APIC id + SMAP/UMIP masks, and set on vcpu.
+  ;; Returns 0 on success or the captured errno (>0, or -1 if unrecoverable).
+  (def- set-cpuid-loop ((kvm i64) (vcpu i64) (id i64) (mf i64) (nent i64) (attempt i64)) -> i64 !ffi
+    (if (fx>= attempt 4) 7
+      (let* ((bytes (fx+ 8 (fx* nent 40)))
+             (buf (ffi-alloc-buf bytes)))
+        (if (= buf 0) 12
+          (progn
+            (ffi-memset buf 0 bytes)
+            (ffi-write-i32 buf 0 nent)
+            (if (fx= (as-fx (c-ioctl-ptr kvm 3221794309 buf)) 0)
+              (let* ((got (ffi-read-u32 buf 0))
+                     (prc (as-fx (c-patch-cpuid (ffi-ptr-add buf 8) (fx* got 40) got id mf)))
+                     (err (cond
+                            ((not (fx= prc 0)) 22)
+                            ((not (fx= (as-fx (c-ioctl-ptr vcpu 1074310800 buf)) 0)) (get-errno))
+                            (t 0))))
+                (ffi-free-buf buf bytes)
+                err)
+              (let ((err (get-errno)))
+                (ffi-free-buf buf bytes)
+                (if (fx= err 7)
+                  (set-cpuid-loop kvm vcpu id mf (fx* nent 2) (fx+ attempt 1))
+                  err))))))))
+
+  ;; Initialize BSP flat 32-bit PVH segment registers and entry RIP/RBX/RFLAGS via vmm_aln_bsp_regs.
+  ;; Returns 0 on success or the captured errno.
+  (def- init-bsp-regs ((vcpu0 i64) (entry i64)) -> i64 !ffi
+    (let ((sr (ffi-alloc-buf 312))
+          (rg (ffi-alloc-buf 144)))
+      (if (or (= sr 0) (= rg 0))
+        (progn
+          (if (not (= sr 0)) (ffi-free-buf sr 312) nil)
+          (if (not (= rg 0)) (ffi-free-buf rg 144) nil)
+          12)
+        (let ((err (cond
+                     ((not (fx= (as-fx (c-ioctl-ptr vcpu0 2167975555 sr)) 0)) (get-errno))
+                     ((not (fx= (as-fx (c-bsp-regs sr 312 rg 144 entry)) 0)) 22)
+                     ((not (fx= (as-fx (c-ioctl-ptr vcpu0 1094233732 sr)) 0)) (get-errno))
+                     ((not (fx= (as-fx (c-ioctl-ptr vcpu0 1083223682 rg)) 0)) (get-errno))
+                     (t 0))))
+          (ffi-free-buf sr 312)
+          (ffi-free-buf rg 144)
+          err))))
+
+  ;; Create vCPUs 0..ncpu-1, mmap kvm_run pages, configure CPUID, and store fds/ptrs in info[40..104).
+  (def- create-vcpus ((kvm i64) (vmfd i64) (i i64) (ncpu i64) (msz i64) (mf i64) (info int)) -> bool (!io !ffi)
+    (if (fx>= i ncpu) t
+      (let ((vfd (as-fx (c-ioctl-u64 vmfd 44609 i))))
+        (if (fx< vfd 0)
+          (progn (print-err (cat "kvm_smp_net: KVM_CREATE_VCPU: " (err-str (get-errno)))) nil)
+          (let ((run (c-mmap 0 msz 3 1 vfd 0)))
+            (if (mmap-failed-p run)
+              (progn (print-err (cat "kvm_smp_net: mmap kvm_run: " (err-str (get-errno)))) nil)
+              (let ((cerr (set-cpuid-loop kvm vfd i mf 256 0)))
+                (if (not (fx= cerr 0))
+                  (progn (print-err (cat "kvm_smp_net: vcpu setup: " (err-str cerr))) nil)
+                  (progn
+                    (ffi-write-u64 info (fx+ 40 (fx* i 8)) vfd)
+                    (ffi-write-u64 info (fx+ 72 (fx* i 8)) run)
+                    (create-vcpus kvm vmfd (fx+ i 1) ncpu msz mf info))))))))))
+
+  ;; Open /dev/kvm, verify character device and KVM API 12 + IRQCHIP; returns #(kvm_fd rc).
+  (def- open-kvm ((dev str)) -> (vec i64) (!io !ffi)
+    (let ((fd (c-open dev 526594)))
+      (if (fx< fd 0)
+        (let ((err (get-errno)))
+          (if (or (fx= err 1) (fx= err 2) (fx= err 6) (fx= err 13)
+                  (fx= err 19) (fx= err 20) (fx= err 21))
+            (progn (print-err (cat "[SKIP] kvm_smp_net: " dev " unavailable: " (err-str err))) (vec -1 77))
+            (progn (print-err (cat "kvm_smp_net: open " dev ": " (err-str err))) (vec -1 1))))
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close fd) (vec -1 1))
+            (let* ((rc (c-fstat fd st))
+                   (mode (ffi-read-u32 st 24))
+                   (_ (ffi-free-buf st 144)))
+              (if (or (not (fx= rc 0)) (not (fx= (fxand mode 61440) 8192)))
+                (progn (c-close fd) (print-err (cat "[SKIP] kvm_smp_net: " dev " is not a character device")) (vec -1 77))
+                (let ((api (as-fx (c-ioctl-u64 fd 44544 0))))
+                  (cond
+                    ((and (fx< api 0) (let ((e (get-errno))) (or (fx= e 25) (fx= e 22))))
+                     (let ((e (get-errno)))
+                       (c-close fd)
+                       (print-err (cat "[SKIP] kvm_smp_net: " dev " is not a KVM device: " (err-str e)))
+                       (vec -1 77)))
+                    ((or (not (fx= api 12)) (fx<= (as-fx (c-ioctl-u64 fd 44547 0)) 0))
+                     (c-close fd)
+                     (print-err "kvm_smp_net: KVM API 12 with KVM_CAP_IRQCHIP required")
+                     (vec -1 1))
+                    (t (vec fd 0)))))))))))
+
+  ;; Register guest RAM memory slot and create in-kernel IRQCHIP; returns 0 on success or 1 on error.
+  (def- setup-vm-mem ((vmfd i64) (ram int)) -> i64 (!io !ffi)
+    (let ((mreg (ffi-alloc-buf 32)))
+      (if (= mreg 0)
+        (progn (print-err "kvm_smp_net: cannot allocate memory region struct") 1)
+        (progn
+          (ffi-write-i32 mreg 0 0)
+          (ffi-write-i32 mreg 4 0)
+          (ffi-write-u64 mreg 8 0)
+          (ffi-write-u64 mreg 16 67108864)
+          (ffi-write-u64 mreg 24 ram)
+          (let* ((rc (as-fx (c-ioctl-ptr vmfd 1075883590 mreg)))
+                 (err (if (not (fx= rc 0)) (get-errno) 0)))
+            (ffi-free-buf mreg 32)
+            (cond
+              ((not (fx= rc 0))
+               (progn (print-err (cat "kvm_smp_net: KVM_SET_USER_MEMORY_REGION: " (err-str err))) 1))
+              ((not (fx= (as-fx (c-ioctl-u64 vmfd 44640 0)) 0))
+               (progn (print-err (cat "kvm_smp_net: KVM_CREATE_IRQCHIP: " (err-str (get-errno)))) 1))
+              (t 0)))))))
+
+  ;; Create vCPUs, query TSC, set BSP PVH regs, attach C Vm struct, and copy ELF spans; returns #(rc ram khz).
+  (def- setup-vm-vcpus ((c cli/SmpCfg) (kvm i64) (vmfd i64) (ram int) (msz i64)
+                        (elf-img int) (entry i64)) -> (vec int) (!io !ffi)
+    (let ((info (ffi-alloc-buf 184)))
+      (if (= info 0) (vec 1 0 0)
+        (let* ((mf (fx+ (if (cli/SmpCfg-mask-smap c) 1 0) (if (cli/SmpCfg-mask-umip c) 2 0)))
+               (ncpu (cli/SmpCfg-cpus c)))
+          (ffi-memset info 0 184)
+          (if (not (create-vcpus kvm vmfd 0 ncpu msz mf info))
+            (progn (ffi-free-buf info 184) (vec 1 0 0))
+            (let* ((v0 (as-fx (ffi-read-u64 info 40)))
+                   (khz (as-fx (c-ioctl-u64 v0 44707 0))))
+              (if (fx<= khz 0)
+                (progn
+                  (ffi-free-buf info 184)
+                  (print-err "kvm_smp_net: KVM_GET_TSC_KHZ failed")
+                  (vec 1 0 0))
+                (let ((berr (init-bsp-regs v0 entry)))
+                  (if (not (fx= berr 0))
+                    (progn
+                      (ffi-free-buf info 184)
+                      (print-err (cat "kvm_smp_net: BSP registers: " (err-str berr)))
+                      (vec 1 0 0))
+                    (progn
+                      (ffi-write-u64 info 0 kvm)
+                      (ffi-write-u64 info 8 vmfd)
+                      (ffi-write-u64 info 16 ncpu)
+                      (ffi-write-u64 info 24 msz)
+                      (ffi-write-u64 info 32 ram)
+                      (ffi-write-u64 info 104 khz)
+                      (ffi-write-i32 info 112 (cli/SmpCfg-pin0 c))
+                      (ffi-write-i32 info 116 (cli/SmpCfg-pin1 c))
+                      (ffi-write-i32 info 120 (cli/SmpCfg-pin2 c))
+                      (ffi-write-i32 info 124 (cli/SmpCfg-pin3 c))
+                      (ffi-write-i32 info 128 (cli/SmpCfg-dev-cpu c))
+                      (ffi-write-i32 info 132 (cli/SmpCfg-wire-cpu c))
+                      (ffi-write-i32 info 136 (if (cli/SmpCfg-poll-mode c) 1 0))
+                      (ffi-write-i32 info 140 (cli/SmpCfg-timeout c))
+                      (let ((arc (as-fx (c-attach-vm info elf-img))))
+                        (ffi-free-buf info 184)
+                        (if (not (fx= arc 0))
+                          (progn (print-err "kvm_smp_net: ksn_attach_vm: invalid vCPU count") (vec 1 0 0))
+                          (vec 0 ram khz)))))))))))))
+
+  ;; Build VM, guest RAM, IRQCHIP, vCPUs, CPUID, BSP regs, attach to C Vm struct, and copy ELF spans.
+  ;; Returns #(rc ram tsc_khz).
+  (def setup-vm ((c cli/SmpCfg) (elf-img int) (entry i64)) -> (vec int) (!io !ffi)
+    (let ((okv (open-kvm (cli/SmpCfg-kvm-dev c))))
+      (if (not (fx= (at okv 1) 0))
+        (vec (at okv 1) 0 0)
+        (let* ((kvm (at okv 0))
+               (vmfd (as-fx (c-ioctl-u64 kvm 44545 0))))
+          (cond
+            ((fx< vmfd 0) (fail-errno "KVM_CREATE_VM"))
+            ((not (fx= (as-fx (c-ioctl-u64 vmfd 44615 4294692864)) 0)) (fail-errno "KVM_SET_TSS_ADDR"))
+            (t
+             (let ((ram (c-mmap 0 67108864 3 16418 -1 0)))
+               (cond
+                 ((mmap-failed-p ram) (fail-errno "mmap guest RAM"))
+                 ((not (fx= (setup-vm-mem vmfd ram) 0)) (vec 1 0 0))
+                 (t
+                  (let ((msz (as-fx (c-ioctl-u64 kvm 44548 0))))
+                    (cond
+                      ((fx< msz 0) (fail-errno "KVM_GET_VCPU_MMAP_SIZE"))
+                      ((fx< msz 2352) (print-err "kvm_smp_net: short vCPU mapping") (vec 1 0 0))
+                      (t (setup-vm-vcpus c kvm vmfd ram msz elf-img entry))))))))))))))

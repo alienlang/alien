@@ -28,35 +28,14 @@ void serial_puts(const char *s) {
     while (*s) serial_putc(*s++);
 }
 
-void serial_put_u64(uint64_t v) {
-    char buf[24];
-    int n = 0;
-    if (v == 0) {
-        serial_putc('0');
-        return;
-    }
-    while (v > 0 && n < 24) {
-        buf[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    }
-    while (n > 0) serial_putc(buf[--n]);
-}
-
-void serial_put_i64(int64_t v) {
-    if (v < 0) {
-        serial_putc('-');
-        serial_put_u64((uint64_t)(-(v + 1)) + 1ull);
-    } else {
-        serial_put_u64((uint64_t)v);
-    }
-}
-
-void serial_put_hex32(uint32_t v) {
-    static const char hex[16] = "0123456789ABCDEF";
-    serial_puts("0x");
-    for (int i = 7; i >= 0; --i) {
-        serial_putc(hex[(v >> (i * 4)) & 0xFu]);
-    }
+void serial_emit_fmt(int bank, int64_t kind, const uint64_t *vals, size_t nvals) {
+    uint8_t buf[768];
+    const uint8_t *vp = (const uint8_t *)vals;
+    uint64_t vl = (uint64_t)nvals * 8ull;
+    int64_t n = (bank == 0) ? dhw_aln_fmt_core(buf, sizeof buf, vp, vl, kind)
+              : (bank == 1) ? dhw_aln_fmt_ef(buf, sizeof buf, vp, vl, kind)
+                            : dhw_aln_fmt_gh(buf, sizeof buf, vp, vl, kind);
+    for (int64_t i = 0; i < n && i < (int64_t)sizeof(buf); ++i) serial_putc((char)buf[i]);
 }
 
 /* ---- Hardware Ring-0 / Ring-3 Isolation Tables ---- */
@@ -127,11 +106,16 @@ _Static_assert(sizeof(DhwKernPts) == 94208u && offsetof(DhwKernPts, pt_vmmio) ==
                offsetof(DhwTss64, iomap_base) == 102u && sizeof(DhwIdtEntry) == 16u &&
                DHW_RAM_SIZE == 33554432u && DHW_APP_STACK_VA == 0x00500000u &&
                DHW_APP_STACK_SIZE == 0x00010000u && DHW_APP_SURF_VA == 0x00600000u &&
-               DHW_APP_SURF_SIZE == 0x00400000u && DHW_GPU_MMIO_BASE == 0xD0002000u &&
+               DHW_APP_SURF_SIZE == 0x00400000u && DHW_MAX_DOM_SLOTS == 2u &&
+               DHW_DOM0_STACK_GPA == 5242880ull && DHW_DOM0_SURF_GPA == 6291456ull &&
+               DHW_DOM1_STACK_GPA == 10551296ull && DHW_DOM1_SURF_GPA == 11534336ull &&
+               DHW_FB_GPA == 16777216ull && DHW_FB_BYTES == 4096000u &&
+               DHW_GPU_MMIO_BASE == 0xD0002000u && DHW_INP_MMIO_BASE == 0xD0003000u &&
+               DHW_KS_MMIO_BASE == 0xD0004000u && DHW_BLK_MMIO_BASE == 0xD0005000u &&
                DHW_TPM_CRB_BASE == 0xFED40000u && DHW_LAPIC_BASE == 0xFEE00000u &&
                DHW_VEC_PREEMPT == 32u && DHW_VEC_SPURIOUS == 255u &&
                DHW_SCREEN_W == 1280u && DHW_SCREEN_H == 800u && DHW_STRIP_H == 40u,
-               "page-table, GDT/TSS/IDT, and MMIO/layout constants must match desktop_hw_guest_leaves.aln");
+               "page-table, GDT/TSS/IDT, domain GPA, and MMIO/layout constants must match desktop_hw_guest_leaves.aln");
 
 static DhwKernPts k_pts __attribute__((aligned(4096)));
 static DhwUserPts u_pts[DHW_MAX_DOM_SLOTS] __attribute__((aligned(4096)));
@@ -230,15 +214,8 @@ int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len) {
 void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip, uint64_t cs) {
     if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
     if ((cs & 3ull) != 3ull) {
-        serial_puts("DESKTOP_HW_KERNEL_PANIC vec=");
-        serial_put_u64(vec);
-        serial_puts(" cr2=");
-        serial_put_hex32((uint32_t)cr2);
-        serial_puts(" err=");
-        serial_put_u64(err);
-        serial_puts(" rip=");
-        serial_put_hex32((uint32_t)rip);
-        serial_puts("\n");
+        uint64_t pv[4] = {vec, (uint32_t)cr2, err, (uint32_t)rip};
+        serial_emit_fmt(0, 1, pv, 4u);
         outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
         for (;;) __asm__ volatile("hlt");
     }
@@ -249,17 +226,8 @@ void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip,
     g_r3_ctx.fault_err = err;
     g_r3_ctx.fault_rip = rip;
 
-    serial_puts("DESKTOP_HW_APP_FAULT dom=");
-    serial_put_u64(g_r3_ctx.active_dom);
-    serial_puts(" vec=");
-    serial_put_u64(vec);
-    serial_puts(" cr2=");
-    serial_put_hex32((uint32_t)cr2);
-    serial_puts(" err=");
-    serial_put_u64(err);
-    serial_puts(" pf_user=");
-    serial_put_u64((err & DHW_PF_USER) ? 1u : 0u);
-    serial_puts(" action=quarantine_app\n");
+    uint64_t fv[5] = {g_r3_ctx.active_dom, vec, (uint32_t)cr2, err, (err & DHW_PF_USER) ? 1ull : 0ull};
+    serial_emit_fmt(0, 2, fv, 5u);
 
     dhw_return_to_ring0(&g_r3_ctx, -1);
 }
@@ -271,66 +239,24 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
         return;
     }
     if (tf->rax == DHW_SYS_UI_COMMIT) {
-        uint64_t dst_x = tf->rdi;
-        uint64_t dst_y = tf->rsi;
-        uint64_t w = tf->rdx;
-        uint64_t h = tf->r10;
-        uint64_t fbytes = (w <= DHW_SCREEN_W && h <= DHW_SCREEN_H) ? (w * h * 4ull) : 0ull;
-        uint64_t next_seq = g_r3_ctx.frame_seq + 1ull;
-
-        /* Gate every Ring-3 UI commit through the REAL compiled Alien Root 6 + Root 5 decision kernel! */
-        int64_t cargs[29] = {
-            1, 0, 1,                                         /* cap_active, tgt_dead, anc_alive */
-            1, 1,                                            /* cap_boot, live_boot */
-            (int64_t)g_r3_ctx.active_dom, (int64_t)g_r3_ctx.active_dom,
-            1, 1, 1, 1, 1, 1,                                /* gen, tgt_ep, slot_ep */
-            1, 1,                                            /* cap_kind=SURFACE(1), rights=COMMIT(1) */
-            0, 1, 3,                                         /* kind=WINDOW(0), layer=APP(1), holder=APP(3) */
-            (int64_t)next_seq, (int64_t)g_r3_ctx.frame_seq,  /* frame_seq, last_seq */
-            (int64_t)fbytes, (int64_t)DHW_APP_SURF_SIZE,     /* frame_bytes, max_frame_bytes */
-            2, 0, 0, 2,                                      /* cap_sinks=UI(2), hwm, fhwm, dom_sinks_ceil=2 */
-            (int64_t)g_r3_ctx.commit_blocked,                /* quarantined (1 when locked/overlay) */
-            1, 0                                             /* now_ms, lease_exp=0 (boot-long) */
-        };
-        int64_t aln_ok = dhw_aln_commit_check((const uint8_t *)cargs, sizeof(cargs));
-        int64_t lay_ok = dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked);
-
-        /* Enforce Alien Root 6/5 decision + TCB strip exclusion + per-domain clip rectangle. */
-        uint64_t rargs[10] = {
-            g_r3_ctx.app_surf_gpa, g_r3_ctx.clip_x, g_r3_ctx.clip_y, g_r3_ctx.clip_w, g_r3_ctx.clip_h,
-            dst_x, dst_y, w, h, fbytes
-        };
-        if (aln_ok != 1 || lay_ok != 1 ||
-            dhw_aln_check_commit_rect((const uint8_t *)rargs, sizeof rargs) != 1) {
+        uint8_t prep[312] __attribute__((aligned(8)));
+        uint64_t bargs_pa = (uint64_t)(uintptr_t)(prep + 232);
+        memcpy(prep, &bargs_pa, 8u);
+        int64_t pok = dhw_aln_prep_ui_commit((const uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                             (const uint8_t *)tf, sizeof *tf, prep, sizeof prep);
+        if (pok != 1 ||
+            !dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+            dhw_aln_commit_check(prep, 232u) != 1 ||
+            dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked) != 1 ||
+            dhw_aln_app_blit((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                             (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
+                             prep + 232, 72u) < 0) {
             ++g_r3_ctx.commit_rejects;
             tf->rax = (uint64_t)-1;
             return;
         }
-        int64_t bargs[9] = {
-            (int64_t)dst_x, (int64_t)dst_y, (int64_t)w, (int64_t)h,
-            (int64_t)(w * 4ull),
-            (int64_t)g_r3_ctx.clip_x, (int64_t)g_r3_ctx.clip_y,
-            (int64_t)(g_r3_ctx.clip_x + g_r3_ctx.clip_w),
-            (int64_t)(g_r3_ctx.clip_y + g_r3_ctx.clip_h)
-        };
-        uint64_t bargs_pa = (uint64_t)(uintptr_t)bargs;
-        if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
-            !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE) ||
-            !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, bargs_pa, sizeof(bargs)) ||
-            !dhw_ring0_slices_disjoint(g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE, bargs_pa, sizeof(bargs))) {
-            ++g_r3_ctx.commit_rejects;
-            tf->rax = (uint64_t)-1;
-            return;
-        }
-        int64_t blitted = dhw_aln_app_blit(
-            (uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
-            (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
-            (const uint8_t *)bargs, sizeof(bargs));
-        if (blitted < 0) {
-            ++g_r3_ctx.commit_rejects;
-            tf->rax = (uint64_t)-1;
-            return;
-        }
+        uint64_t next_seq = 0;
+        memcpy(&next_seq, prep + 304, 8u);
         g_r3_ctx.frame_seq = next_seq;
         ++g_r3_ctx.commit_count;
         tf->rax = 0ull;
@@ -344,46 +270,19 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
     tf->rax = (uint64_t)-1;
 }
 
-static int dom_to_slot(uint32_t dom_id) {
-    if (dom_id == 6u) return 0;
-    if (dom_id == 4u) return 1;
-    return -1;
-}
-
 int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
                         uint32_t commit_blocked, uint32_t preempt_ticks) {
-    int slot = dom_to_slot(dom_id);
-    if (slot < 0) return -1;
-
-    uint64_t stack_pa = k_dom_stack_gpa[slot];
-    uint64_t surf_pa = k_dom_surf_gpa[slot];
+    uint64_t cargs[4] = {dom_id, (uint64_t)(uintptr_t)u_pts[0].pml4,
+                         (uint64_t)(uintptr_t)u_pts[1].pml4, commit_blocked};
+    if (dhw_aln_init_r3_ctx((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                            (const uint8_t *)cargs, sizeof cargs) < 0) {
+        return -1;
+    }
+    uint64_t stack_pa = g_r3_ctx.app_stack_gpa;
+    uint64_t surf_pa = g_r3_ctx.app_surf_gpa;
     secure_zero((void *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
     secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
     *(uint64_t *)(uintptr_t)(stack_pa + DHW_APP_STACK_SIZE - 8ull) = (uint64_t)(uintptr_t)ring3_exit_trampoline;
-
-    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pts[slot].pml4;
-    g_r3_ctx.app_surf_gpa = surf_pa;
-    g_r3_ctx.app_stack_gpa = stack_pa;
-    g_r3_ctx.active_dom = dom_id;
-    g_r3_ctx.active_slot = (uint32_t)slot;
-    g_r3_ctx.commit_blocked = commit_blocked ? 1u : 0u;
-    if (slot == 0) {
-        g_r3_ctx.clip_x = 80u;  g_r3_ctx.clip_y = 120u;
-        g_r3_ctx.clip_w = 460u; g_r3_ctx.clip_h = 320u;
-    } else {
-        g_r3_ctx.clip_x = 600u; g_r3_ctx.clip_y = 158u;
-        g_r3_ctx.clip_w = 580u; g_r3_ctx.clip_h = 460u;
-    }
-    g_r3_ctx.exited_clean = 0u;
-    g_r3_ctx.faulted = 0u;
-    g_r3_ctx.fault_vec = 0u;
-    g_r3_ctx.fault_cr2 = 0ull;
-    g_r3_ctx.fault_err = 0ull;
-    g_r3_ctx.fault_rip = 0ull;
-    g_r3_ctx.commit_count = 0u;
-    g_r3_ctx.commit_rejects = 0u;
-    g_r3_ctx.app_exit_code = 0u;
-    g_r3_ctx.r0_df_nonzero = 0u;
 
     lapic_arm_preempt(preempt_ticks);
     uint64_t user_rsp = DHW_APP_STACK_VA + DHW_APP_STACK_SIZE - 8ull;
@@ -408,22 +307,24 @@ void guest_main(void) {
         serial_puts("DESKTOP_HW_ERR bad_bootinfo_magic\n");
         return;
     }
-    if (mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_MAGIC) != DHW_VIRTIO_MAGIC ||
-        mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_DEVICE_ID) != DHW_VIRTIO_DEV_GPU ||
-        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_MAGIC) != DHW_VIRTIO_MAGIC ||
-        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_DEVICE_ID) != DHW_VIRTIO_DEV_INPUT ||
-        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_MAGIC) != DHW_VIRTIO_MAGIC ||
-        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_DEVICE_ID) != DHW_VIRTIO_DEV_BLK ||
-        mmio_r32(DHW_KS_MMIO_BASE + DHW_KS_REG_MAGIC) != DHW_KS_MAGIC ||
-        (mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_LOC_STATE_0) & 0x81u) != 0x81u) {
+    uint32_t probe[8] = {
+        mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_MAGIC),
+        mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_DEVICE_ID),
+        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_MAGIC),
+        mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_DEVICE_ID),
+        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_MAGIC),
+        mmio_r32(DHW_BLK_MMIO_BASE + DHW_BLK_REG_DEVICE_ID),
+        mmio_r32(DHW_KS_MMIO_BASE + DHW_KS_REG_MAGIC),
+        mmio_r32(DHW_TPM_CRB_BASE + DHW_TPM_LOC_STATE_0)
+    };
+    if (dhw_aln_check_dev_probe((const uint8_t *)probe, sizeof probe) != 1) {
         serial_puts("DESKTOP_HW_ERR device_probe_failed\n");
         return;
     }
 
     mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FB_GPA, (uint32_t)DHW_FB_GPA);
-    serial_puts("DESKTOP_HW_BOOT mode=1280x800 scenario=");
-    serial_put_u64(bi->scenario);
-    serial_puts("\n");
+    uint64_t bv[1] = {bi->scenario};
+    serial_emit_fmt(0, 0, bv, 1u);
 
     uint32_t qms = bi->quiet_window_ms ? bi->quiet_window_ms : 400u;
     switch (bi->scenario) {

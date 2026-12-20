@@ -9,24 +9,26 @@
 
   (extern-c c-wire-pin "ksn_wire_pin" () -> void)
   (extern-c c-wire-wait "ksn_wire_wait_ready" ((ph i32)) -> i32)
-  (extern-c c-wire-send "ksn_wire_send" ((buf c-ptr) (n u64)) -> i32)
-  (extern-c c-wire-recv "ksn_wire_recv" ((buf c-ptr) (cap u64) (ms i32)) -> i64)
-  (extern-c c-wire-digest "ksn_wire_digest" () -> u64)
-  (extern-c c-now-ns "ksn_now_ns" () -> u64)
+  (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (ms i32)) -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-fnv1a "vmm_aln_fnv1a" ((buf c-ptr) (blen i64) (n i64) (h u64)) -> u64)
   (extern-c c-print-line "ksn_stdout_print_line" ((s c-str)) -> void)
-  (extern-c c-memcmp "ksn_memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-memcmp "vmm_aln_memcmp" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (n i64)) -> i64)
 
   ;; Summary returned to kvm_smp_net_main after all wire phases complete or abort.
   (struct WireRes (done i64) (total i64) (failures i64) (last-err str))
 
   ;; Mutable scratch buffers and counters (regs layout: [0]=ip_id [8]=rpc_id [16]=checks
-  ;; [24]=failures [32]=digest [40]=rpc_res [48]=rpc_tlen).
+  ;; [24]=failures [32]=digest [40]=rpc_res [48]=rpc_tlen [56]=wire_fd [64..80)=timespec [80..88)=pollfd).
   (struct WireCtx
     (regs int) (tx int) (rx int) (pl int) (req int) (tmp int) (tag int) (err-buf int))
 
   ;; Allocate scratch buffers for the wire client and initialize FNV-1a offset basis and RPC id.
-  (def- ctx-new () -> WireCtx !ffi
-    (let ((regs (ffi-alloc-buf 64))
+  (def- ctx-new ((wfd i64)) -> WireCtx !ffi
+    (let ((regs (ffi-alloc-buf 96))
           (tx (ffi-alloc-buf 1600))
           (rx (ffi-alloc-buf 2048))
           (pl (ffi-alloc-buf 1504))
@@ -41,6 +43,7 @@
       (ffi-write-u64 regs 32 14695981039346656037)
       (ffi-write-u64 regs 40 0)
       (ffi-write-i64 regs 48 0)
+      (ffi-write-i64 regs 56 wfd)
       (ffi-write-bytes tag 12 "drop-witness")
       (ffi-write-u8 tag 12 0)
       (ffi-write-u8 eb 0 0)
@@ -48,7 +51,7 @@
 
   ;; Release all foreign scratch buffers allocated by ctx-new.
   (def- ctx-free ((w WireCtx)) -> bool !ffi
-    (ffi-free-buf (WireCtx-regs w) 64)
+    (ffi-free-buf (WireCtx-regs w) 96)
     (ffi-free-buf (WireCtx-tx w) 1600)
     (ffi-free-buf (WireCtx-rx w) 2048)
     (ffi-free-buf (WireCtx-pl w) 1504)
@@ -85,14 +88,49 @@
   (def- w-check ((w WireCtx) (ok bool) (what str)) -> bool (!io !ffi)
     (if ok t (progn (w-fail w what) nil)))
 
+  ;; Read monotonic clock in nanoseconds using WireCtx's preallocated timespec slot.
+  (def- w-now-ns ((w WireCtx)) -> int !ffi
+    (let ((ts (ffi-ptr-add (WireCtx-regs w) 64)))
+      (c-clock-gettime 1 ts)
+      (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8))))
+
+  ;; Retry send on EINTR until complete or fatal error.
+  (def- send-eintr ((fd i64) (f int) (n i64)) -> i64 !ffi
+    (let ((r (as-fx (c-send fd f n 0))))
+      (if (and (fx< r 0) (fx= (as-fx (ffi-read-i32 (c-errno-loc) 0)) 4))
+        (send-eintr fd f n) r)))
+
+  ;; Retry poll on EINTR until ready, timeout, or fatal error.
+  (def- poll-eintr ((pfd int) (ms i64)) -> i64 !ffi
+    (let ((rc (as-fx (c-poll pfd 1 ms))))
+      (if (and (fx< rc 0) (fx= (as-fx (ffi-read-i32 (c-errno-loc) 0)) 4))
+        (poll-eintr pfd ms) rc)))
+
+  ;; Retry recv on EINTR until frame arrives or fatal error.
+  (def- recv-eintr ((fd i64) (buf int) (cap i64)) -> i64 !ffi
+    (let ((n (as-fx (c-recv fd buf cap 0))))
+      (if (and (fx< n 0) (fx= (as-fx (ffi-read-i32 (c-errno-loc) 0)) 4))
+        (recv-eintr fd buf cap) n)))
+
   ;; Send frame f[0..n) over wire socketpair; records failure and returns nil on error.
   (def- w-send ((w WireCtx) (f int) (n i64)) -> bool (!io !ffi)
-    (if (fx= (c-wire-send f n) 0) t (progn (w-fail w "send on the wire socket") nil)))
+    (let ((fd (as-fx (ffi-read-i64 (WireCtx-regs w) 56))))
+      (if (fx= (send-eintr fd f n) n) t (progn (w-fail w "send on the wire socket") nil))))
 
-  ;; Receive one frame within ms milliseconds (FNV-1a digest folded in C shim); -1 on timeout/error.
+  ;; Receive one frame within ms milliseconds and fold FNV-1a digest via freestanding leaf; -1 on timeout/error.
   (def- w-recv ((w WireCtx) (ms i64)) -> i64 !ffi
-    (let ((n (as-fx (c-wire-recv (WireCtx-rx w) 2048 ms))))
-      (if (fx<= n 0) -1 n)))
+    (let* ((regs (WireCtx-regs w))
+           (fd (as-fx (ffi-read-i64 regs 56)))
+           (pfd (ffi-ptr-add regs 80)))
+      (ffi-write-i32 pfd 0 fd)
+      (ffi-write-u16 pfd 4 1)
+      (ffi-write-u16 pfd 6 0)
+      (if (fx<= (poll-eintr pfd ms) 0) -1
+        (let ((n (recv-eintr fd (WireCtx-rx w) 2048)))
+          (if (fx<= n 0) -1
+            (progn
+              (ffi-write-u64 regs 32 (c-fnv1a (WireCtx-rx w) 2048 n (ffi-read-u64 regs 32)))
+              n))))))
 
   ;; Send one UDP request to dport and validate reply; returns payload length >= 0 (at rx+42) or -1.
   (def- w-udp-rt ((w WireCtx) (dport i64) (pl int) (n i64) (flags i64)) -> i64 (!io !ffi)
@@ -106,7 +144,7 @@
   ;; Send UDP echo request with payload pl[0..n) and verify exact byte-for-byte reply.
   (def- w-echo-ok ((w WireCtx) (pl int) (n i64) (flags i64)) -> bool (!io !ffi)
     (let ((rl (w-udp-rt w 7 pl n flags)))
-      (and (fx= rl n) (or (fx= n 0) (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) pl n) 0)))))
+      (and (fx= rl n) (or (fx= n 0) (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) n pl n n) 0)))))
 
   ;; Verify guest drops frame f[0..n) by following immediately with a 13-byte NUL-terminated echo witness.
   (def- w-expect-drop ((w WireCtx) (f int) (n i64) (what str)) -> bool (!io !ffi)
@@ -147,7 +185,7 @@
           (t
            (progn
              (ffi-write-bytes (WireCtx-tmp w) wlen want-s)
-             (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) (WireCtx-tmp w) wlen) 0)))))))
+             (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) wlen (WireCtx-tmp w) wlen wlen) 0)))))))
 
   ;; Send RPC_STOP to end the current guest wire phase.
   (def- w-stop ((w WireCtx)) -> bool (!io !ffi)
@@ -310,7 +348,7 @@
       (ffi-write-bytes pl 8 "payload!")
       (w-check w (and (w-rpc-rt w 4 0 0 pl 8 0)
                       (fx= (as-fx (ffi-read-i64 regs 48)) 8)
-                      (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 70) pl 8) 0))
+                      (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 70) 8 pl 8 8) 0))
         "rpc echo")
       (w-check w (w-rpc-rt w 9 0 0 0 0 1) "rpc unknown op")
       (let ((rn (fr/w-rpc req 1 1 1 1 0 0)) (df (WireCtx-tmp w)))
@@ -342,7 +380,7 @@
       (w-stop w)
       (let* ((fails (fx- (get-failures w) before))
              (checks (as-fx (ffi-read-i64 regs 16)))
-             (dig (fr/fmt-hex16 (c-wire-digest))))
+             (dig (fr/fmt-hex16 (ffi-read-u64 (WireCtx-regs w) 32))))
         (c-print-line
           (cat "WIRE phase=" name " result=" (if (fx= fails 0) "ok" "fail")
                " checks=" (str checks) " failures=" (str fails) " digest=" dig)))
@@ -375,11 +413,11 @@
                          (i i64) (iters i64) (sum int) (acc (list int))) -> (pair bool (pair int (list int))) (!io !ffi)
     (if (fx>= i iters)
       (cons t (cons sum acc))
-      (let ((t0 (c-now-ns)))
+      (let ((t0 (w-now-ns w)))
         (if (not (w-send w f flen))
           (cons nil (cons sum acc))
           (let* ((r (w-recv w 2000))
-                 (dt (- (c-now-ns) t0))
+                 (dt (- (w-now-ns w) t0))
                  (rl (if (fx> r 0) (progn (inc-checks w) (fr/w-check-udp (WireCtx-rx w) r port 40000)) -1)))
             (if (not (fx= rl want))
               (progn (w-fail w "bench reply") (cons nil (cons sum acc)))
@@ -427,9 +465,9 @@
            (f (WireCtx-tx w))
            (_ (ffi-memset pl 0 64))
            (flen (fr/w-udp-frame (WireCtx-regs w) f 40000 7 pl 64 0))
-           (t0 (c-now-ns)))
+           (t0 (w-now-ns w)))
       (if (tput-loop w f flen 0 0 total win)
-        (let* ((dt (- (c-now-ns) t0))
+        (let* ((dt (- (w-now-ns w) t0))
                (den (if (= dt 0) 1 dt))
                (pps (/ (* total 1000000000) den)))
           (c-print-line
@@ -479,13 +517,13 @@
          (run-phases-loop w (fx+ ph 1) total bench-iters (if (pairp names) (cdr names) nil))))))
 
   ;; Execute the Pure-Alien wire client (0 phases if neither --net-test nor --bench-net).
-  (def run-wire-client ((net-test bool) (bench-iters i64)) -> WireRes (!io !ffi)
+  (def run-wire-client ((wire-fd i64) (net-test bool) (bench-iters i64)) -> WireRes (!io !ffi)
     (let ((total (cond ((fx> bench-iters 0) 1) (net-test 3) (t 0))))
       (if (fx= total 0)
         (make-WireRes 0 0 0 "")
         (progn
           (c-wire-pin)
-          (let* ((w (ctx-new))
+          (let* ((w (ctx-new wire-fd))
                  (names (if net-test (list "basic" "revoked" "granted") nil))
                  (done (run-phases-loop w 0 total bench-iters names))
                  (fails (get-failures w))

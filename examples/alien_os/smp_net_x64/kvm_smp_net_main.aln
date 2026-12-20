@@ -1,34 +1,14 @@
 ;;; Pure-Alien entry point for kvm_smp_net: parses strict CLI options, loads script and
-;;; validates ELF64 PVH kernel pre-/dev/kvm, writes PVH start_info, launches multi-vCPU/VirtIO-Net
-;;; threads, runs the 405-check wire client on the main thread, and reports final status.
+;;; validates ELF64 PVH kernel pre-/dev/kvm, creates KVM VM/vCPUs/CPUID/BSP regs, writes PVH
+;;; start_info, launches multi-vCPU/VirtIO-Net threads, runs wire client, and reports status.
 
 (import kvm_smp_net_cli :as cli)
+(import kvm_smp_net_kvm :as kvm)
 (import kvm_smp_net_vmm :as vmm)
 (import kvm_smp_net_wire :as wire)
 
-(extern-c c-load-script "ksn_load_script"
-  ((script-path c-str) (has-sp i32) (script-text c-str) (has-st i32) (quiet i32)) -> i32)
-(extern-c c-setup-vm "ksn_setup_vm" ((cfg-i32 c-ptr) (kvm-dev c-str) (out-ram-tsc c-ptr)) -> i32)
 (extern-c c-launch-threads "ksn_launch_threads" () -> i32)
 (extern-c c-join-vm "ksn_join_vm" ((out-stats c-ptr) (why-buf c-ptr) (vnet-err-buf c-ptr)) -> i32)
-
-;; Pack 14 integer fields of validated SmpCfg into a 56-byte i32 foreign buffer.
-(def- pack-cfg-i32 ((c cli/SmpCfg) (buf int)) -> bool !ffi
-  (ffi-write-i32 buf 0 (cli/SmpCfg-cpus c))
-  (ffi-write-i32 buf 4 (cli/SmpCfg-pin0 c))
-  (ffi-write-i32 buf 8 (cli/SmpCfg-pin1 c))
-  (ffi-write-i32 buf 12 (cli/SmpCfg-pin2 c))
-  (ffi-write-i32 buf 16 (cli/SmpCfg-pin3 c))
-  (ffi-write-i32 buf 20 (cli/SmpCfg-dev-cpu c))
-  (ffi-write-i32 buf 24 (cli/SmpCfg-wire-cpu c))
-  (ffi-write-i32 buf 28 (if (cli/SmpCfg-net-test c) 1 0))
-  (ffi-write-i32 buf 32 (cli/SmpCfg-bench-iters c))
-  (ffi-write-i32 buf 36 (if (cli/SmpCfg-poll-mode c) 1 0))
-  (ffi-write-i32 buf 40 (cli/SmpCfg-timeout c))
-  (ffi-write-i32 buf 44 (if (cli/SmpCfg-quiet c) 1 0))
-  (ffi-write-i32 buf 48 (if (cli/SmpCfg-mask-smap c) 1 0))
-  (ffi-write-i32 buf 52 (if (cli/SmpCfg-mask-umip c) 1 0))
-  t)
 
 ;; Join VM threads and report the final kvm_smp_net verdict via Pure-Alien formatter.
 (def- finish-and-report ((wr wire/WireRes)) -> i64 (!io !ffi)
@@ -59,6 +39,9 @@
           (wire/WireRes-failures wr) (wire/WireRes-last-err wr)
           tx rx drops notifies)))))
 
+;; Convert int to fixnum i64 safely.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
 ;; Main entry point for kvm_smp_net.
 (def main () -> i64 (!io !ffi)
   (let* ((argv (sys-argv))
@@ -66,31 +49,24 @@
          (cfg (cli/parse-smp-args args)))
     (if (not (cli/SmpCfg-ok cfg))
       (progn (cli/print-usage) 2)
-      (let* ((sp-ok (if (cli/SmpCfg-has-script-path cfg) 1 0))
-             (st-ok (if (cli/SmpCfg-has-script-text cfg) 1 0))
-             (s-rc (c-load-script (cli/SmpCfg-script-path cfg) sp-ok
-                     (cli/SmpCfg-script-text cfg) st-ok (if (cli/SmpCfg-quiet cfg) 1 0))))
-        (cond
-          ((not (fx= s-rc 0)) 1)
-          ((not (fx= (vmm/prepare-elf (cli/SmpCfg-kernel cfg)) 0)) 1)
-          (t
-           (let ((cbuf (ffi-alloc-buf 72)))
-             (if (= cbuf 0)
-               1
-               (progn
-                 (pack-cfg-i32 cfg cbuf)
-                 (let* ((out-rt (ffi-ptr-add cbuf 56))
-                        (rc (c-setup-vm cbuf (cli/SmpCfg-kvm-dev cfg) out-rt)))
-                   (if (not (fx= rc 0))
-                     (progn (ffi-free-buf cbuf 72) rc)
-                     (let* ((ram (ffi-read-u64 out-rt 0))
-                            (tsc (ffi-read-u64 out-rt 8))
-                            (_ (ffi-free-buf cbuf 72))
-                            (_ (vmm/write-pvh-start-info ram (cli/SmpCfg-cpus cfg) tsc))
-                            (lrc (c-launch-threads)))
-                       (if (not (fx= lrc 0))
-                         lrc
-                         (let ((wr (wire/run-wire-client
-                                     (cli/SmpCfg-net-test cfg)
-                                     (cli/SmpCfg-bench-iters cfg))))
-                           (finish-and-report wr)))))))))))))))
+      (let ((s-rc (vmm/load-script (cli/SmpCfg-script-path cfg) (cli/SmpCfg-has-script-path cfg)
+                    (cli/SmpCfg-script-text cfg) (cli/SmpCfg-has-script-text cfg) (cli/SmpCfg-quiet cfg))))
+        (if (not (fx= s-rc 0)) 1
+          (let* ((ep (vmm/prepare-elf (cli/SmpCfg-kernel cfg)))
+                 (eok (as-fx (at ep 0))))
+            (if (not (fx= eok 0)) 1
+              (let* ((img (at ep 1))
+                     (sz (as-fx (at ep 2)))
+                     (entry (as-fx (at ep 3)))
+                     (sv (kvm/setup-vm cfg img entry))
+                     (_ (ffi-free-buf img (fx+ sz 1)))
+                     (rc (as-fx (at sv 0))))
+                (if (not (fx= rc 0)) rc
+                  (progn
+                    (vmm/write-pvh-start-info (at sv 1) (cli/SmpCfg-cpus cfg) (at sv 2))
+                    (let ((wfd (c-launch-threads)))
+                      (if (fx< wfd 0) 1
+                        (finish-and-report
+                          (wire/run-wire-client wfd
+                            (cli/SmpCfg-net-test cfg)
+                            (cli/SmpCfg-bench-iters cfg)))))))))))))))

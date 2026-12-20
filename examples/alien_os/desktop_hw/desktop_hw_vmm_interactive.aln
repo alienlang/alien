@@ -7,17 +7,11 @@
   (import desktop_hw_vmm_mmio :as mmio)
   (export Ist ist-new ist-free ist-load-script interactive-poll! check-watchdog quit-requested?)
 
-  (extern-c c-send-reply "dhw_send_reply" ((is c-ptr) (msg c-str)) -> i32)
   (extern-c c-sock-accept "dhw_sock_accept" ((is c-ptr)) -> i32)
   (extern-c c-sock-read "dhw_sock_read" ((is c-ptr) (buf c-ptr) (cap u64)) -> i64)
-  (extern-c c-fifo-enq "dhw_fifo_enqueue"
-    ((is c-ptr) (ty u32) (code u32) (val u32) (ms u32) (seq-out c-ptr)) -> i32)
-  (extern-c c-is-get "dhw_is_get" ((is c-ptr) (field i32)) -> u64)
-  (extern-c c-is-set "dhw_is_set" ((is c-ptr) (field i32) (val u64)) -> void)
-  (extern-c c-trigger-sak "interactive_trigger_sak" ((is c-ptr)) -> void)
-  (extern-c c-check-wd "interactive_check_watchdog" ((is c-ptr)) -> i32)
+  (extern-c c-is-stat "dhw_is_stat" ((is c-ptr) (field i32)) -> u64)
   (extern-c c-snap-submit "dhw_snap_submit"
-    ((is c-ptr) (have i32) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
+    ((is c-ptr) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
   (extern-c c-snap-poll "dhw_snap_poll_done"
     ((is c-ptr) (out-gen c-ptr) (out-name c-ptr) (cap u64)) -> i32)
   (extern-c c-snap-stall "dhw_snap_set_stall" ((is c-ptr) (kind i32) (ms i32)) -> i32)
@@ -67,14 +61,14 @@
     t)
 
   ;; Send reply to connected socket or stdout in script mode; reset client state on write error.
-  (def- send-reply! ((is int) (st Ist) (msg str)) -> bool !ffi
-    (if (not (fx= (c-send-reply is msg) 0)) (reset-client-state st t) t))
+  (def- send-reply! ((m mmio/MmioSt) (is int) (st Ist) (msg str)) -> bool (!io !ffi)
+    (if (not (mmio/mmio-send-reply! m is msg)) (reset-client-state st t) t))
 
-  ;; Check lock watchdog via C boundary shim; returns -1 on timeout else 0.
-  (def check-watchdog ((is int)) -> i64 !ffi (c-check-wd is))
+  ;; Check lock watchdog via Pure-Alien MMIO state; returns -1 on timeout else 0.
+  (def check-watchdog ((m mmio/MmioSt) (is int)) -> i64 (!io !ffi) (mmio/mmio-check-watchdog! m is))
 
   ;; Return true when QUIT or watchdog requested VMM exit.
-  (def quit-requested? ((is int)) -> bool !ffi (not (= (c-is-get is 10) 0)))
+  (def quit-requested? ((m mmio/MmioSt)) -> bool !ffi (not (fx= (mmio/mmio-is-get m 144) 0)))
 
   ;; Trim trailing CR (13) and space (32) from raw buffer buf[lo..hi).
   (def- trim-end-raw ((buf int) (lo i64) (hi i64)) -> i64 !ffi
@@ -172,16 +166,8 @@
   (def- starts-with? ((s str) (pfx str)) -> bool
     (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
 
-  ;; Enqueue one event into C InteractiveState FIFO; returns seq (>= 1) or -1 on full.
-  (def- fifo-enq! ((is int) (st Ist) (ty i64) (code i64) (val i64) (ms i64)) -> i64 !ffi
-    (let* ((seq-ptr (ffi-ptr-add (Ist-regs st) 48))
-           (rc (c-fifo-enq is ty (fxand code 4294967295) (fxand val 4294967295) ms seq-ptr)))
-      (if (fx= rc 0)
-        (fxor (ffi-read-u16 seq-ptr 0) (fxshl (ffi-read-u16 seq-ptr 2) 16))
-        -1)))
-
   ;; Handle PTR x y btn down ms command.
-  (def- cmd-ptr ((is int) (st Ist) (line str)) -> bool !ffi
+  (def- cmd-ptr ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool (!io !ffi)
     (let* ((rx (tok-i32 line 4))
            (ry (if (TokI64-ok rx) (tok-i32 line (TokI64-next rx)) (make-TokI64 nil 0 0)))
            (rb (if (TokI64-ok ry) (tok-u32 line (TokI64-next ry)) (make-TokI64 nil 0 0)))
@@ -189,22 +175,22 @@
            (rm (if (TokI64-ok rd) (tok-u32 line (TokI64-next rd)) (make-TokI64 nil 0 0))))
       (if (or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line)))
               (fx> (TokI64-val rd) 1) (fx> (TokI64-val rb) 255))
-        (send-reply! is st "(err bad_ptr)\n")
+        (send-reply! m is st "(err bad_ptr)\n")
         (let ((x (TokI64-val rx)) (y (TokI64-val ry)) (btn (TokI64-val rb))
               (dn (TokI64-val rd)) (ms (TokI64-val rm)))
           (if (fx> btn 0)
-            (let ((flen (as-fx (c-is-get is 0))) (nseq (as-fx (c-is-get is 1))))
+            (let ((flen (mmio/mmio-is-get m 8)) (nseq (mmio/mmio-is-get m 16)))
               (if (or (fx> (fx+ flen 2) 64) (fx>= nseq 2147483645))
-                (send-reply! is st "(err fifo_full)\n")
-                (let* ((s1 (fifo-enq! is st 3 x y ms))
-                       (pa (not (= (c-is-get is 2) 0)))
+                (send-reply! m is st "(err fifo_full)\n")
+                (let* ((s1 (mmio/mmio-fifo-enq! m is 3 x y ms))
+                       (pa (not (fx= (mmio/mmio-is-get m 80) 0)))
                        (bcode (fxor btn (if pa 256 0)))
-                       (s2 (if (fx< s1 0) -1 (fifo-enq! is st 4 bcode dn ms))))
-                  (if (fx< s2 0) (send-reply! is st "(err fifo_full)\n")
-                    (send-reply! is st (cat "(ok ev " (str s2) ")\n"))))))
-            (let ((s1 (fifo-enq! is st 3 x y ms)))
-              (if (fx< s1 0) (send-reply! is st "(err fifo_full)\n")
-                (send-reply! is st (cat "(ok ev " (str s1) ")\n")))))))))
+                       (s2 (if (fx< s1 0) -1 (mmio/mmio-fifo-enq! m is 4 bcode dn ms))))
+                  (if (fx< s2 0) (send-reply! m is st "(err fifo_full)\n")
+                    (send-reply! m is st (cat "(ok ev " (str s2) ")\n"))))))
+            (let ((s1 (mmio/mmio-fifo-enq! m is 3 x y ms)))
+              (if (fx< s1 0) (send-reply! m is st "(err fifo_full)\n")
+                (send-reply! m is st (cat "(ok ev " (str s1) ")\n")))))))))
 
   ;; Find last space index in line[lo..i], or -1 if absent.
   (def- rfind-space ((s str) (i i64) (lo i64)) -> i64
@@ -214,150 +200,155 @@
       (t (rfind-space s (fx- i 1) lo))))
 
   ;; Enqueue PASS character bytes and trailing Enter event.
-  (def- enq-pass-chars ((is int) (st Ist) (line str) (i i64) (hi i64) (ms i64)) -> i64 !ffi
+  (def- enq-pass-chars ((m mmio/MmioSt) (is int) (line str) (i i64) (hi i64) (ms i64)) -> i64 !ffi
     (cond
-      ((fx>= i hi) (fifo-enq! is st 1 28 1 (fx+ ms 10)))
-      ((fx< (fifo-enq! is st 2 (byte line i) 1 ms) 0) -1)
-      (t (enq-pass-chars is st line (fx+ i 1) hi ms))))
+      ((fx>= i hi) (mmio/mmio-fifo-enq! m is 1 28 1 (fx+ ms 10)))
+      ((fx< (mmio/mmio-fifo-enq! m is 2 (byte line i) 1 ms) 0) -1)
+      (t (enq-pass-chars m is line (fx+ i 1) hi ms))))
 
   ;; Handle PASS <secret> <ms> command.
-  (def- cmd-pass ((is int) (st Ist) (line str)) -> bool !ffi
+  (def- cmd-pass ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool (!io !ffi)
     (let ((sp (rfind-space line (fx- (len line) 1) 5)))
       (if (fx<= sp 5)
-        (send-reply! is st "(err bad_pass)\n")
+        (send-reply! m is st "(err bad_pass)\n")
         (let ((rm (tok-u32 line (fx+ sp 1))))
           (if (or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line)))
                   (fx> (TokI64-val rm) 4294967285))
-            (send-reply! is st "(err bad_pass)\n")
+            (send-reply! m is st "(err bad_pass)\n")
             (let ((plen (fx- sp 5))
-                  (flen (as-fx (c-is-get is 0)))
-                  (nseq (as-fx (c-is-get is 1)))
+                  (flen (mmio/mmio-is-get m 8))
+                  (nseq (mmio/mmio-is-get m 16))
                   (ms (TokI64-val rm)))
               (if (or (fx= plen 0) (fx> (fx+ plen 1) (fx- 64 flen))
                       (fx> nseq (fx- 2147483646 (fx+ plen 1))))
-                (send-reply! is st "(err fifo_full)\n")
-                (let ((seq (enq-pass-chars is st line 5 sp ms)))
-                  (if (fx< seq 0) (send-reply! is st "(err fifo_full)\n")
-                    (send-reply! is st (cat "(ok ev " (str seq) ")\n")))))))))))
+                (send-reply! m is st "(err fifo_full)\n")
+                (let ((seq (enq-pass-chars m is line 5 sp ms)))
+                  (if (fx< seq 0) (send-reply! m is st "(err fifo_full)\n")
+                    (send-reply! m is st (cat "(ok ev " (str seq) ")\n")))))))))))
 
   ;; Handle SNAP, ARM_SAK, STALL_SNAP, STATUS, and WAIT_* commands.
-  (def- cmd-ctrl ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
+  (def- cmd-ctrl ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool (!io !ffi)
     (cond
       ((equal line "SAK")
-       (c-trigger-sak is)
-       (let ((wk (reg-get st 0)))
-         (if (or (fx= wk 1) (fx= wk 3) (fx= wk 4) (fx= wk 5)) (reg-set st 0 0) nil))
-       (send-reply! is st (cat "(accepted sak " (str (c-is-get is 3)) ")\n")))
+       (let ((sgen (mmio/mmio-trigger-sak! m is))
+             (wk (reg-get st 0)))
+         (if (or (fx= wk 1) (fx= wk 3) (fx= wk 4) (fx= wk 5)) (reg-set st 0 0) nil)
+         (send-reply! m is st (cat "(accepted sak " (str sgen) ")\n"))))
       ((starts-with? line "WAIT_FLUSH ")
        (let ((rt (tok-u32 line 11)))
          (if (or (not (TokI64-ok rt)) (not (fx= (TokI64-next rt) (len line))))
-           (send-reply! is st "(err bad_wait)\n")
+           (send-reply! m is st "(err bad_wait)\n")
            (progn (reg-set st 0 1) (reg-set st 8 (TokI64-val rt))
                   (reg-set st 16 (mmio/mmio-gpu-get m 0)) t))))
       ((starts-with? line "WAIT_LOCK ")
        (let ((rt (tok-u32 line 10)))
          (if (or (not (TokI64-ok rt)) (not (fx= (TokI64-next rt) (len line))))
-           (send-reply! is st "(err bad_wait)\n")
+           (send-reply! m is st "(err bad_wait)\n")
            (progn (reg-set st 0 2) (reg-set st 8 (TokI64-val rt)) t))))
       ((starts-with? line "WAIT_ROUTE ")
        (let ((rt (tok-u32 line 11)))
          (if (or (not (TokI64-ok rt)) (not (fx= (TokI64-next rt) (len line))))
-           (send-reply! is st "(err bad_wait)\n")
+           (send-reply! m is st "(err bad_wait)\n")
            (progn (reg-set st 0 3) (reg-set st 8 (TokI64-val rt)) t))))
       ((equal line "WAIT_SNAP")
        (if (not (fx= (c-snap-active is) 0)) (reg-set st 0 4) t))
       ((equal line "WAIT_SNAP_POST_LOAD")
        (let ((pt (reg-get st 40)))
          (reg-set st 0 5)
-         (reg-set st 8 (if (fx> pt 0) pt (fx+ (as-fx (c-is-get is 8)) 1)))
+         (reg-set st 8 (if (fx> pt 0) pt (fx+ (as-fx (c-is-stat is 2)) 1)))
          t))
       ((equal line "STATUS")
-       (send-reply! is st
-         (cat "(ok status sak_gen=" (str (c-is-get is 3))
-              " locked_gen=" (str (c-is-get is 4))
+       (send-reply! m is st
+         (cat "(ok status sak_gen=" (str (c-is-stat is 0))
+              " locked_gen=" (str (mmio/mmio-is-get m 88))
               " flushes=" (str (mmio/mmio-gpu-get m 0))
               " dropped_flushes=" (str (mmio/mmio-gpu-get m 1))
               " last_ev_seq=" (str (mmio/mmio-gpu-get m 2))
-              " route_ok=" (str (c-is-get is 5))
-              " route_drop=" (str (c-is-get is 6))
-              " fifo=" (str (c-is-get is 0))
-              " eintr=" (str (c-is-get is 7))
-              " snap_post_load_hits=" (str (c-is-get is 8)) ")\n")))
+              " route_ok=" (str (mmio/mmio-is-get m 112))
+              " route_drop=" (str (mmio/mmio-is-get m 120))
+              " fifo=" (str (mmio/mmio-is-get m 8))
+              " eintr=" (str (c-is-stat is 1))
+              " snap_post_load_hits=" (str (c-is-stat is 2)) ")\n")))
       ((starts-with? line "SNAP ")
        (let ((nm (sub line 5 (len line))))
-         (if (not (valid-snap-name? nm))
-           (send-reply! is st "(err bad_snap_name)\n")
-           (let ((rc (c-snap-submit is (mmio/mmio-gpu-have-scanout m)
-                                    (mmio/mmio-gpu-sak-gen m)
-                                    (mmio/mmio-gpu-scanout-rgb m) nm)))
-             (cond
-               ((fx= rc -1) (send-reply! is st "(err no_snap_dir)\n"))
-               ((fx= rc -2) (send-reply! is st "(err snap_pending_lock)\n"))
-               ((fx= rc -3) (send-reply! is st "(err snap_busy)\n"))
-               (t (reg-set st 40 rc)))))))
+         (cond
+           ((not (valid-snap-name? nm)) (send-reply! m is st "(err bad_snap_name)\n"))
+           ((= (c-is-stat is 4) 0) (send-reply! m is st "(err no_snap_dir)\n"))
+           ((or (not (fx= (mmio/mmio-is-get m 96) 0))
+                (fx= (mmio/mmio-gpu-have-scanout m) 0)
+                (not (fx= (mmio/mmio-gpu-sak-gen m) (as-fx (c-is-stat is 0)))))
+            (send-reply! m is st "(err snap_pending_lock)\n"))
+           (t
+            (let ((rc (c-snap-submit is (mmio/mmio-gpu-sak-gen m)
+                                     (mmio/mmio-gpu-scanout-rgb m) nm)))
+              (cond
+                ((fx= rc -1) (send-reply! m is st "(err no_snap_dir)\n"))
+                ((fx= rc -2) (send-reply! m is st "(err snap_pending_lock)\n"))
+                ((fx= rc -3) (send-reply! m is st "(err snap_busy)\n"))
+                (t (reg-set st 40 rc))))))))
       ((starts-with? line "ARM_SAK ")
        (let* ((hk (sub line 8 (len line)))
               (code (cond ((equal hk "after_claim") 1) ((equal hk "after_fields") 2)
                           ((equal hk "before_flush") 3) ((equal hk "before_route_commit") 4) (t 0))))
-         (if (fx= code 0) (send-reply! is st "(err bad_hook)\n")
-           (progn (c-is-set is 15 code) (send-reply! is st "(ok armed)\n")))))
+         (if (fx= code 0) (send-reply! m is st "(err bad_hook)\n")
+           (progn (mmio/mmio-is-set! m 128 code) (send-reply! m is st "(ok armed)\n")))))
       ((starts-with? line "STALL_SNAP ")
        (let* ((rk (tok-word line 11))
               (rm (if (TokStr-ok rk) (tok-u32 line (TokStr-next rk)) (make-TokI64 nil 0 0))))
          (cond
            ((or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line)))
                 (fx> (TokI64-val rm) 2000))
-            (send-reply! is st "(err bad_stall)\n"))
-           ((= (c-is-get is 11) 0) (send-reply! is st "(err no_snap_dir)\n"))
+            (send-reply! m is st "(err bad_stall)\n"))
+           ((= (c-is-stat is 4) 0) (send-reply! m is st "(err no_snap_dir)\n"))
            (t
             (let ((kd (cond ((equal (TokStr-val rk) "pre_linkat") 1)
                             ((equal (TokStr-val rk) "post_load") 2) (t 0))))
-              (if (fx= kd 0) (send-reply! is st "(err bad_stall)\n")
-                (progn (c-snap-stall is kd (TokI64-val rm)) (send-reply! is st "(ok stalled)\n"))))))))
+              (if (fx= kd 0) (send-reply! m is st "(err bad_stall)\n")
+                (progn (c-snap-stall is kd (TokI64-val rm)) (send-reply! m is st "(ok stalled)\n"))))))))
       ((equal line "QUIT")
-       (reg-set st 0 0) (c-is-set is 10 1) (send-reply! is st "(ok quit)\n"))
-      (t (send-reply! is st "(err unknown_cmd)\n"))))
+       (reg-set st 0 0) (mmio/mmio-is-set! m 144 1) (send-reply! m is st "(ok quit)\n"))
+      (t (send-reply! m is st "(err unknown_cmd)\n"))))
 
   ;; Dispatch one normalized interactive protocol command line.
-  (def- handle-command-line ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
+  (def- handle-command-line ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool (!io !ffi)
     (cond
-      ((starts-with? line "PTR ") (cmd-ptr is st line))
+      ((starts-with? line "PTR ") (cmd-ptr is m st line))
       ((starts-with? line "MOVE ")
        (let* ((rx (tok-i32 line 5))
               (ry (if (TokI64-ok rx) (tok-i32 line (TokI64-next rx)) (make-TokI64 nil 0 0)))
               (rm (if (TokI64-ok ry) (tok-u32 line (TokI64-next ry)) (make-TokI64 nil 0 0))))
          (if (or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line))))
-           (send-reply! is st "(err bad_move)\n")
-           (let ((s1 (fifo-enq! is st 3 (TokI64-val rx) (TokI64-val ry) (TokI64-val rm))))
-             (if (fx< s1 0) (send-reply! is st "(err fifo_full)\n")
-               (send-reply! is st (cat "(ok ev " (str s1) ")\n")))))))
+           (send-reply! m is st "(err bad_move)\n")
+           (let ((s1 (mmio/mmio-fifo-enq! m is 3 (TokI64-val rx) (TokI64-val ry) (TokI64-val rm))))
+             (if (fx< s1 0) (send-reply! m is st "(err fifo_full)\n")
+               (send-reply! m is st (cat "(ok ev " (str s1) ")\n")))))))
       ((starts-with? line "NOOP ")
        (let ((rm (tok-u32 line 5)))
          (if (or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line))))
-           (send-reply! is st "(err bad_noop)\n")
-           (let ((s1 (fifo-enq! is st 1 0 0 (TokI64-val rm))))
-             (if (fx< s1 0) (send-reply! is st "(err fifo_full)\n")
-               (send-reply! is st (cat "(ok ev " (str s1) ")\n")))))))
+           (send-reply! m is st "(err bad_noop)\n")
+           (let ((s1 (mmio/mmio-fifo-enq! m is 1 0 0 (TokI64-val rm))))
+             (if (fx< s1 0) (send-reply! m is st "(err fifo_full)\n")
+               (send-reply! m is st (cat "(ok ev " (str s1) ")\n")))))))
       ((starts-with? line "ROUTE_ONLY ")
        (let ((rm (tok-u32 line 11)))
          (if (or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line))))
-           (send-reply! is st "(err bad_route)\n")
-           (let ((s1 (fifo-enq! is st 1 18 0 (TokI64-val rm))))
-             (if (fx< s1 0) (send-reply! is st "(err fifo_full)\n")
-               (send-reply! is st (cat "(ok ev " (str s1) ")\n")))))))
+           (send-reply! m is st "(err bad_route)\n")
+           (let ((s1 (mmio/mmio-fifo-enq! m is 1 18 0 (TokI64-val rm))))
+             (if (fx< s1 0) (send-reply! m is st "(err fifo_full)\n")
+               (send-reply! m is st (cat "(ok ev " (str s1) ")\n")))))))
       ((equal line "TIMER_REDRAW")
-       (c-is-set is 16 1) (send-reply! is st "(ok timer_redraw)\n"))
-      ((starts-with? line "PASS ") (cmd-pass is st line))
+       (mmio/mmio-is-set! m 136 1) (send-reply! m is st "(ok timer_redraw)\n"))
+      ((starts-with? line "PASS ") (cmd-pass is m st line))
       (t (cmd-ctrl is m st line))))
 
   ;; Poll off-loop SNAP completion and emit reply (unlinking any SAK-raced output).
-  (def- check-snap-completion ((is int) (st Ist)) -> bool !ffi
+  (def- check-snap-completion ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let* ((gen-ptr (ffi-ptr-add (Ist-regs st) 56))
            (nbuf (Ist-nbuf st))
            (res (c-snap-poll is gen-ptr nbuf 96)))
       (if (fx= res 0) t
         (let* ((jgen (fxor (ffi-read-u16 gen-ptr 0) (fxshl (ffi-read-u16 gen-ptr 2) 16)))
-               (cgen (as-fx (c-is-get is 3)))
+               (cgen (as-fx (c-is-stat is 0)))
                (nm0 (ffi-read-cstr nbuf 96))
                (nm (if (null nm0) "" nm0))
                (reply
@@ -369,10 +360,10 @@
                    (t "(err snap_io)\n"))))
           (reg-set st 40 0)
           (if (fx= (reg-get st 0) 4) (reg-set st 0 0) nil)
-          (send-reply! is st reply)))))
+          (send-reply! m is st reply)))))
 
   ;; Check and discharge satisfied pending client WAIT_* barriers.
-  (def- check-pending-wait ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
+  (def- check-pending-wait ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let ((wk (reg-get st 0)) (wt (reg-get st 8)))
       (cond
         ((fx= wk 1)
@@ -380,35 +371,35 @@
                (seq (mmio/mmio-gpu-get m 2)))
            (if (if (fx= wt 0) (fx> fl (reg-get st 16)) (fx>= seq wt))
              (progn (reg-set st 0 0)
-                    (send-reply! is st
+                    (send-reply! m is st
                       (cat "(ok flush " (str fl) " " (str seq) " " (str (mmio/mmio-gpu-get m 3)) ")\n")))
              t)))
         ((fx= wk 2)
-         (let ((lg (as-fx (c-is-get is 4))))
+         (let ((lg (mmio/mmio-is-get m 88)))
            (if (fx>= lg wt)
              (progn (reg-set st 0 0)
-                    (send-reply! is st (cat "(ok locked " (str lg) " " (str (mmio/mmio-gpu-get m 3)) ")\n")))
+                    (send-reply! m is st (cat "(ok locked " (str lg) " " (str (mmio/mmio-gpu-get m 3)) ")\n")))
              t)))
         ((fx= wk 3)
-         (let ((ro (as-fx (c-is-get is 5))))
+         (let ((ro (mmio/mmio-is-get m 112)))
            (if (fx>= ro wt)
              (progn (reg-set st 0 0)
-                    (send-reply! is st (cat "(ok route " (str ro) " " (str (c-is-get is 6)) ")\n")))
+                    (send-reply! m is st (cat "(ok route " (str ro) " " (str (mmio/mmio-is-get m 120)) ")\n")))
              t)))
         ((fx= wk 5)
-         (if (fx>= (as-fx (c-is-get is 8)) wt)
-           (progn (reg-set st 0 0) (send-reply! is st "(ok snap_post_load)\n"))
+         (if (fx>= (as-fx (c-is-stat is 2)) wt)
+           (progn (reg-set st 0 0) (send-reply! m is st "(ok snap_post_load)\n"))
            t))
         (t t))))
 
   ;; Fast-track priority SAK/QUIT immediately or append line (<= 511B) to 64-slot 514B-stride ring.
-  (def- enqueue-or-dispatch ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool !ffi
+  (def- enqueue-or-dispatch ((is int) (m mmio/MmioSt) (st Ist) (line str)) -> bool (!io !ffi)
     (if (or (equal line "SAK") (equal line "QUIT"))
       (progn (handle-command-line is m st line) (check-pending-wait is m st))
       (let ((plen (reg-get st 72)) (llen (len line)))
         (cond
-          ((fx> llen 511) (send-reply! is st "(err line_too_long)\n"))
-          ((fx>= plen 64) (send-reply! is st "(err queue_full)\n"))
+          ((fx> llen 511) (send-reply! m is st "(err line_too_long)\n"))
+          ((fx>= plen 64) (send-reply! m is st "(err queue_full)\n"))
           (t
            (let* ((idx (mod (fx+ (reg-get st 64) plen) 64))
                   (slot (ffi-ptr-add (Ist-pbuf st) (fx* idx 514))))
@@ -423,16 +414,16 @@
       (reg-set st 24 rem)))
 
   ;; Extract and dispatch complete framed lines from rx-buf with NUL and >511 rejection.
-  (def- drain-rx-lines ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
+  (def- drain-rx-lines ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let ((rx-len (reg-get st 24)) (rx (Ist-rx st)))
-      (if (or (= (c-is-get is 9) 0) (fx<= rx-len 0)) t
+      (if (or (= (c-is-stat is 3) 0) (fx<= rx-len 0)) t
         (let ((nl (scan-byte-raw rx 0 rx-len 10)))
           (if (fx>= nl rx-len)
             (if (fx>= rx-len 4095)
               (let ((was-disc (not (fx= (reg-get st 32) 0))))
                 (reg-set st 24 0)
                 (reg-set st 32 1)
-                (if (not was-disc) (send-reply! is st "(err line_too_long)\n") t))
+                (if (not was-disc) (send-reply! m is st "(err line_too_long)\n") t))
               t)
             (let ((disc (not (fx= (reg-get st 32) 0))))
               (cond
@@ -441,24 +432,24 @@
                  (drain-rx-lines is m st))
                 ((fx< (scan-byte-raw rx 0 nl 0) nl)
                  (shift-rx rx rx-len (fx+ nl 1) st)
-                 (send-reply! is st "(err bad_cmd)\n")
+                 (send-reply! m is st "(err bad_cmd)\n")
                  (drain-rx-lines is m st))
                 ((fx>= nl 512)
                  (shift-rx rx rx-len (fx+ nl 1) st)
-                 (send-reply! is st "(err line_too_long)\n")
+                 (send-reply! m is st "(err line_too_long)\n")
                  (drain-rx-lines is m st))
                 (t
                  (let* ((clen (trim-end-raw rx 0 nl))
                         (line (if (fx> clen 0) (ffi-read-str rx clen) "")))
                    (shift-rx rx rx-len (fx+ nl 1) st)
                    (if (fx> clen 0) (enqueue-or-dispatch is m st line) nil)
-                   (if (not (quit-requested? is)) (drain-rx-lines is m st) t))))))))))
+                   (if (not (quit-requested? m)) (drain-rx-lines is m st) t))))))))))
 
   ;; Drain queued non-priority client lines whenever not waiting or quitting.
-  (def- drain-pending-q ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
+  (def- drain-pending-q ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let ((plen (reg-get st 72)))
-      (if (or (= (c-is-get is 9) 0) (not (fx= (reg-get st 0) 0))
-              (quit-requested? is) (fx<= plen 0))
+      (if (or (= (c-is-stat is 3) 0) (not (fx= (reg-get st 0) 0))
+              (quit-requested? m) (fx<= plen 0))
         t
         (let* ((hd (reg-get st 64))
                (slot (ffi-ptr-add (Ist-pbuf st) (fx* hd 514)))
@@ -471,13 +462,13 @@
           (drain-pending-q is m st)))))
 
   ;; Stream preloaded --input-script lines in O(n) total time whenever not waiting or quitting.
-  (def- drain-script ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
+  (def- drain-script ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let* ((sbuf (Ist-sbuf st))
            (slen (Ist-slen st))
            (sbox (Ist-sbox st))
            (pos (as-fx (ffi-read-i64 sbox 0))))
       (if (or (= sbuf 0) (not (fx= (reg-get st 0) 0))
-              (quit-requested? is) (fx>= pos slen))
+              (quit-requested? m) (fx>= pos slen))
         t
         (let* ((nl (scan-byte-raw sbuf pos slen 10))
                (ehi (trim-end-raw sbuf pos nl))
@@ -492,11 +483,11 @@
           (drain-script is m st)))))
 
   ;; Execute one nonblocking interactive poll cycle (SNAP completion, waits, socket I/O, script).
-  (def interactive-poll! ((is int) (m mmio/MmioSt) (st Ist)) -> bool !ffi
-    (check-snap-completion is st)
+  (def interactive-poll! ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
+    (check-snap-completion is m st)
     (check-pending-wait is m st)
     (if (fx= (c-sock-accept is) 1) (reset-client-state st nil) nil)
-    (if (not (= (c-is-get is 9) 0))
+    (if (not (= (c-is-stat is 3) 0))
       (let* ((rx-len (reg-get st 24))
              (avail (fx- 4095 rx-len))
              (r (c-sock-read is (ffi-ptr-add (Ist-rx st) rx-len) avail)))

@@ -38,21 +38,22 @@ struct user_regs {
     uint64_t rax, rbx, rdx, rsi, rdi, rbp, r8, r9, r10, r12, r13, r14, r15, rip, flags, rsp;
 };
 extern void os_enter_user(struct user_regs *r);
-_Static_assert(sizeof(struct user_regs) == 128 && offsetof(struct user_regs, rip) == 104 &&
-               offsetof(struct user_regs, rsp) == 120, "assembly syscall/spill layout");
+_Static_assert(sizeof(struct user_regs) == 128 && offsetof(struct user_regs, rax) == 0 &&
+               offsetof(struct user_regs, rdx) == 16 && offsetof(struct user_regs, rsi) == 24 &&
+               offsetof(struct user_regs, rdi) == 32 && offsetof(struct user_regs, rip) == 104 &&
+               offsetof(struct user_regs, flags) == 112 && offsetof(struct user_regs, rsp) == 120,
+               "assembly syscall/spill layout");
 
 struct entry_data { uintptr_t kernel_sp, user_sp; };
 _Static_assert(offsetof(struct entry_data, user_sp) == 8, "SWAPGS entry layout");
 struct cap { uint64_t handle, parent, generation; unsigned rights, target; };
-enum state { UNUSED, READY, WAITING, EXITED, FAULTED };
+enum state { UNUSED = 0, READY = 1, WAITING = 2, EXITED = 3, FAULTED = 4 };
 struct process {
     struct entry_data entry;
     struct user_regs regs;
     struct cap caps[NCAP];
-    uint64_t generation, next_handle, message;
-    uint64_t y, moves;
-    int full, status, quiet_fault;
-    enum state state;
+    uint64_t generation, next_handle, message, y, moves;
+    int64_t state, status, full, quiet_fault;
     const char *name;
 };
 struct image { const uint8_t *start, *end; const char *name; };
@@ -86,28 +87,55 @@ void os_note_dirty_trap(uint64_t saved_rflags) {
 extern int64_t boot_rdmsr(int64_t msr);
 extern int64_t boot_wrmsr(int64_t msr, int64_t val);
 extern int64_t ud_aln_elf_plan(const uint8_t *elf, uint64_t n, uint8_t *out, uint64_t out_n);
-extern int64_t ud_aln_mutate_elf(uint8_t *buf, uint64_t n, int64_t fault, int64_t phoff, int64_t size);
-extern int64_t ud_aln_cap_find(const uint8_t *caps, uint64_t n, int64_t h);
-extern int64_t ud_aln_cap_revoke(uint8_t *caps, uint64_t n, int64_t parent_h, int64_t target_h);
 extern int64_t ud_aln_kv_reply_ok(const uint8_t *req, uint64_t rn, const uint8_t *rep, uint64_t pn, int64_t op);
 extern int64_t ud_aln_protect_kernel(uint8_t *kpt, uint64_t kn, uint8_t *pd_mmio, uint64_t mn,
                                      const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_kernel_mappings_ok(const uint8_t *kpt, uint64_t kn, const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_verify_kv_bounds(uint8_t *req, uint64_t rn, uint8_t *rep, uint64_t pn);
 extern int64_t ud_aln_new_tables(uint8_t *tbl, uint64_t tn, const uint8_t *args, uint64_t an);
-extern int64_t ud_aln_cap_mint(uint8_t *caps, uint64_t cn, const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_user_span(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
                                 const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_rx_alias_ok(const uint8_t *pt, uint64_t pn, const uint8_t *kpt, uint64_t kn);
 extern int64_t ud_aln_reject_wx(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
                                 uint8_t *pbuf, uint64_t pn);
-extern int64_t ud_aln_valid_return(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
-                                   const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_alloc_page(uint8_t *pt, uint64_t pn, uint8_t *owners, uint64_t on,
                                  const uint8_t *args, uint64_t an);
 extern int64_t ud_aln_service_clean(const uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on);
+extern int64_t ud_aln_enqueue(uint8_t *procs, uint64_t pn, int64_t tgt, int64_t val);
+extern int64_t ud_aln_grant_peer(uint8_t *procs, uint64_t pn, int64_t pid, int64_t peer);
+extern int64_t ud_aln_perform(uint8_t *procs, uint64_t pn, uint8_t *regs, uint64_t rn, int64_t pid);
+extern int64_t ud_aln_init_proc(uint8_t *procs, uint64_t pn, const uint8_t *args, uint64_t an, int64_t pid);
+extern int64_t ud_aln_load_plan_alloc(uint8_t *pt, uint64_t pn, uint8_t *owners, uint64_t on,
+                                      uint8_t *pbuf, uint64_t pbn);
+extern int64_t ud_aln_load_copy_pages(uint8_t *pages, uint64_t pgn, const uint8_t *elf, uint64_t en,
+                                      const uint8_t *pbuf, uint64_t pbn);
+extern int64_t ud_aln_retire_trap(uint8_t *procs, uint64_t pn, const uint8_t *tables, uint64_t tn,
+                                  uint8_t *args, uint64_t an);
+extern int64_t ud_aln_move_page(uint8_t *tables, uint64_t tn, uint8_t *owners, uint64_t on,
+                                const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_verify_elf_rejections(const uint8_t *elf, uint64_t en, uint8_t *copy, uint64_t cn,
+                                            uint8_t *pbuf, uint64_t pn);
+extern int64_t ud_aln_verify_rx_guards(uint8_t *pt, uint64_t pn, const uint8_t *owners, uint64_t on,
+                                       uint8_t *args, uint64_t an);
+extern int64_t ud_aln_verify_move_bounds(uint8_t *tables, uint64_t tn, uint8_t *owners, uint64_t on,
+                                         uint8_t *args, uint64_t an);
+extern int64_t ud_aln_verify_arch_regs(const uint8_t *vals, uint64_t vn);
+extern int64_t ud_aln_pair_ok(const uint8_t *procs, uint64_t pn, int64_t left, int64_t demo);
+extern int64_t ud_aln_fmt_arch(uint8_t *out, uint64_t cap, const uint8_t *vals, uint64_t vn);
+extern int64_t ud_aln_fmt_trap(uint8_t *out, uint64_t cap, const uint8_t *name, uint64_t nlen,
+                               const uint8_t *args, uint64_t an);
+extern int64_t ud_aln_classify_cmd(const uint8_t *cmd, uint64_t len, int64_t has_args);
+extern int64_t ud_aln_classify_rogue(const uint8_t *arg, uint64_t len);
 
-_Static_assert(sizeof(struct cap) == 32 && offsetof(struct cap, handle) == 0 &&
+_Static_assert(sizeof(struct process) == 480 && sizeof(proc) == 1920 &&
+               offsetof(struct process, regs) == 16 && offsetof(struct process, caps) == 144 &&
+               offsetof(struct process, generation) == 400 && offsetof(struct process, next_handle) == 408 &&
+               offsetof(struct process, message) == 416 && offsetof(struct process, y) == 424 &&
+               offsetof(struct process, moves) == 432 && offsetof(struct process, state) == 440 &&
+               offsetof(struct process, status) == 448 && offsetof(struct process, full) == 456 &&
+               offsetof(struct process, quiet_fault) == 464 && offsetof(struct process, name) == 472 &&
+               sizeof(pages) == 262144 && sizeof(table) == 65536 &&
+               sizeof(struct cap) == 32 && offsetof(struct cap, handle) == 0 &&
                offsetof(struct cap, parent) == 8 && offsetof(struct cap, generation) == 16 &&
                offsetof(struct cap, rights) == 24 && offsetof(struct cap, target) == 28 &&
                sizeof(struct kv_request) >= 32 &&
@@ -115,9 +143,10 @@ _Static_assert(sizeof(struct cap) == 32 && offsetof(struct cap, handle) == 0 &&
                offsetof(struct kv_request, cursor) == 16 && offsetof(struct kv_request, result) == 24 &&
                SYS_FS_PUT == 7 && SYS_FS_GET == 8 && SYS_FS_LIST == 9 && SYS_FS_DEL == 12 &&
                USER_KEY_BYTES == 32 && USER_VALUE_BYTES == 256 && ALIENFS_RECORDS == 127 &&
-               USER_BASE == 0x40000000u && USER_STACK == 0x4001f000u && USER_TOP == 0x40020000u &&
-               NFRAME == 64u && RAM_PAGES == 2048u,
-               "struct cap, kv_request, and syscall/VM ABI must match ud_aln_* leaves");
+               ROGUE_KERNEL == 6 && ROGUE_UMIP == 17 && USER_BENCH_STEPS == 256u &&
+               USER_BASE == 0x40000000u && USER_MOVE == 0x40010000u &&
+               USER_STACK == 0x4001f000u && USER_TOP == 0x40020000u && NFRAME == 64u && RAM_PAGES == 2048u,
+               "struct process, cap, kv_request, and VM ABI must match ud_aln_* leaves");
 
 static inline void cr3(uint64_t value) { __asm__ volatile("mov %0,%%cr3" :: "r"(value) : "memory"); }
 static inline void invlpg(uint64_t va) { __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); }
@@ -125,8 +154,13 @@ static void wrmsr(uint32_t n, uint64_t value) { (void)boot_wrmsr((int64_t)n, (in
 static uint64_t rdmsr(uint32_t n) { return (uint64_t)boot_rdmsr((int64_t)n); }
 static unsigned id(const struct process *p) { return (unsigned)(p - proc); }
 static int alive(const struct process *p) { return p->state == READY || p->state == WAITING; }
-static size_t page_ix(uint64_t va) { return (va - USER_BASE) / PAGE; }
-static uint64_t *pte(const struct process *p, uint64_t va) { return &table[id(p)][3][page_ix(va)]; }
+static uint64_t *pte(const struct process *p, uint64_t va) { return &table[id(p)][3][(va - USER_BASE) / PAGE]; }
+
+static size_t cstrlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
 
 /* Demote bootstrap huge pages to supervisor RX, RO/NX, or RW/NX. Leave page zero unmapped. */
 static void protect_kernel(void) {
@@ -221,6 +255,7 @@ static void *alloc_page(struct process *p, uint64_t va, uint64_t flags) {
     memset(pages[idx], 0, PAGE);
     return pages[idx];
 }
+
 static void release_pages(struct process *p) {
     memset(table[id(p)][3], 0, PAGE);
     if (pcid) {
@@ -235,149 +270,62 @@ static void release_pages(struct process *p) {
     }
 }
 
-struct ehdr {
-    uint8_t ident[16];
-    uint16_t type, machine;
-    uint32_t version;
-    uint64_t entry, phoff, shoff;
-    uint32_t flags;
-    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
-};
-struct phdr { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; };
-_Static_assert(sizeof(struct ehdr) == 64 && sizeof(struct phdr) == 56, "ELF64 LE layouts");
-
-/* Parse all headers and the entry point in freestanding Typed Alien-S before creating an address space. */
-static int elf_plan(const uint8_t *elf, size_t n, struct ehdr *h, struct phdr plan[16]) {
-    uint8_t buf[sizeof(*h) + 16 * sizeof(*plan)];
-    int rc = (int)ud_aln_elf_plan(elf, n, buf, sizeof buf);
-    if (rc == 0) {
-        memcpy(h, buf, sizeof(*h));
-        memcpy(plan, buf + sizeof(*h), (size_t)h->phnum * sizeof(*plan));
-    }
-    return rc;
-}
-
-static int load_segment(struct process *p, const uint8_t *elf, const struct phdr *s) {
-    if (!s->memsz) return 1;
-    size_t copied = 0;
-    uint64_t base = s->va & ~(uint64_t)(PAGE - 1), off = s->va & (PAGE - 1);
-    uint64_t flags = (s->flags & 1 ? 0 : NX) | (s->flags & 2 ? WRITE : 0);
-    for (; base < s->va + s->memsz; base += PAGE, off = 0) {
-        uint8_t *dst = alloc_page(p, base, flags | NX);
-        if (!dst) return 0;
-        size_t take = s->filesz - copied;
-        if (take > PAGE - off) take = PAGE - off;
-        if (take) memcpy(dst + off, elf + s->off + copied, take);
-        if (s->flags & 1) {
-            kernel_alias_write((uintptr_t)dst, 0);
-            *pte(p, base) &= ~NX;
-        }
-        copied += take;
-    }
-    return 1;
-}
-
 static int load(struct process *p, const struct image *image, unsigned roles, uint64_t arg) {
-    struct ehdr h;
-    struct phdr plan[16];
-    if (alive(p) || p->generation == UINT64_MAX ||
-        elf_plan(image->start, (uintptr_t)image->end - (uintptr_t)image->start, &h, plan)) return 0;
-    uint64_t generation = p->generation + 1;
-    memset(p, 0, sizeof(*p));
-    p->generation = generation;
-    p->name = image->name;
-    p->entry.kernel_sp = (uintptr_t)stacks[id(p)] + sizeof(stacks[0]);
-    p->caps[0] = (struct cap){0, 0, generation, roles | CAP_RUN, id(p)};
-    p->next_handle = 2;
+    uint8_t pbuf[2048];
+    size_t elen = (uintptr_t)image->end - (uintptr_t)image->start;
+    if (alive(p) || p->generation == UINT64_MAX || ud_aln_elf_plan(image->start, elen, pbuf, 960) != 0)
+        return 0;
     new_tables(p);
-    for (unsigned i = 0; i < h.phnum; ++i) {
-        if (!load_segment(p, image->start, &plan[i])) goto fail;
+    uint64_t meta[2] = {(uintptr_t)pages, id(p) + 1u};
+    memcpy(pbuf + 960, meta, sizeof meta);
+    int64_t nd = ud_aln_load_plan_alloc((uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                        owners, sizeof owners, pbuf, sizeof pbuf);
+    if (nd < 0 || ud_aln_load_copy_pages((uint8_t *)pages, sizeof pages, image->start, elen, pbuf, sizeof pbuf) != 0) {
+        release_pages(p);
+        return 0;
     }
-    if (!alloc_page(p, USER_STACK, WRITE | NX)) goto fail;
-    p->regs = (struct user_regs){.rip = h.entry, .rsp = USER_TOP, .flags = 2, .rdi = arg};
-    p->state = READY;
+    for (int64_t d = 0; d < nd; ++d) {
+        uint64_t desc[3];
+        memcpy(desc, pbuf + 1024 + (size_t)d * 24, sizeof desc);
+        if ((desc[0] >> 40) & 1u) {
+            kernel_alias_write((uintptr_t)pages[desc[0] & 255u], 0);
+            *pte(p, desc[2]) &= ~NX;
+        }
+    }
+    uint64_t entry = 0;
+    memcpy(&entry, pbuf + 976, sizeof entry);
+    uint64_t pargs[5] = {(uintptr_t)stacks[id(p)] + sizeof(stacks[0]), roles, entry, arg, (uintptr_t)image->name};
+    ud_aln_init_proc((uint8_t *)proc, sizeof proc, (const uint8_t *)pargs, sizeof pargs, id(p));
     return 1;
-fail:
-    release_pages(p);
-    return 0;
-}
-
-/* A user leaf may address only a private frame currently owned by this process. */
-static int frame_owned(struct process const *p, uintptr_t pa) {
-    uintptr_t offset = pa - (uintptr_t)pages;
-    return offset < sizeof(pages) && owners[offset / PAGE] == id(p) + 1;
 }
 
 /* Check a complete one-page user span before doing any I/O, then use its supervisor alias. */
 static void *user_span(const struct process *p, uint64_t va, size_t n, uint64_t required) {
+    if (va < USER_BASE || va >= USER_TOP || n > PAGE - (va & (PAGE - 1))) return NULL;
     uint64_t args[5] = {va, n, required, (uintptr_t)pages, id(p) + 1u};
     int64_t pa = ud_aln_user_span((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
                                   owners, sizeof owners, (const uint8_t *)args, sizeof args);
     return pa ? (void *)(uintptr_t)pa : NULL;
 }
 
-static struct cap *find_cap(struct process *p, uint64_t h) {
-    int64_t idx = ud_aln_cap_find((const uint8_t *)p->caps, sizeof p->caps, (int64_t)h);
-    return (idx >= 0) ? &p->caps[idx] : NULL;
-}
-static struct cap *authorize(struct process *p, uint64_t handle, unsigned right) {
-    struct cap *c = find_cap(p, handle);
-    if (!c || !(c->rights & right)) return NULL;
-    struct process *target = &proc[c->target];
-    return alive(target) && c->generation == target->generation ? c : NULL;
-}
-static int authorize_local(struct process *p, uint64_t handle, unsigned right) {
-    struct cap *c = authorize(p, handle, right);
-    return c && c->target == id(p);
-}
-static void grant_peer(struct process *p, struct process *peer) {
-    p->caps[1] = (struct cap){1, 1, peer->generation, CAP_MOVE | CAP_SEND | CAP_GRANT, id(peer)};
-}
-static int64_t mint(struct process *p, uint64_t parent, uint64_t rights) {
-    struct cap *c = authorize(p, parent, CAP_GRANT);
-    if (!c) return -13;
-    uint64_t args[6] = {parent, c->rights, c->generation, c->target, rights, p->next_handle};
-    int64_t h = ud_aln_cap_mint((uint8_t *)p->caps, sizeof p->caps, (const uint8_t *)args, sizeof args);
-    if (h >= 0) ++p->next_handle;
-    return h;
-}
-
-/* Mark descendants before erasing the lineage via freestanding Typed Alien-S leaf. */
-static int64_t revoke(struct process *p, uint64_t parent, uint64_t handle) {
-    if (!authorize(p, parent, CAP_GRANT)) return -13;
-    return ud_aln_cap_revoke((uint8_t *)p->caps, sizeof p->caps, (int64_t)parent, (int64_t)handle);
-}
-
-/* Deliver directly to a receiver blocked in RECV, or queue one bounded word. */
-static int enqueue(struct process *p, uint64_t value) {
-    if (value > INT64_MAX) return -22;
-    if (p->state == WAITING) {
-        p->regs.rax = value;
-        p->state = READY;
-    } else {
-        if (p->full) return -11;
-        p->message = value;
-        p->full = 1;
-    }
-    return 0;
+/* SYSRET faults in Ring 0 on some CPUs if RCX is noncanonical. The allowed RIP
+ * and RSP windows are strictly canonical and require the matching PTE permissions. */
+static int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
+    return user_span(p, rip, 1, 0) && !(*pte(p, rip) & (NX | WRITE)) &&
+           rsp > USER_STACK && rsp <= USER_TOP && user_span(p, rsp - 1, 1, WRITE);
 }
 
 /* The source is the only current CR3 on this vCPU. Revoke it before publishing the target. */
-static int64_t move_page(struct process *src, const struct cap *c, uint64_t from, uint64_t to) {
-    if (from != USER_MOVE || to != USER_MOVE || c->target == id(src)) return -22;
-    struct process *dst = &proc[c->target];
-    uint64_t *in = pte(src, from), *out = pte(dst, to), old = *in;
-    const uint64_t need = PRESENT | WRITE | USER | NX;
-    if (old == MOVED) return -116;
-    if ((old & need) != need || (*out != 0 && *out != MOVED)) return -22;
-    uintptr_t pa = old & ADDR;
-    if (!frame_owned(src, pa)) os_panic("move ownership");
-    *in = MOVED;
-    invlpg(from);
-    owners[(pa - (uintptr_t)pages) / PAGE] = (uint8_t)(id(dst) + 1);
-    *out = pa | need;
-    ++src->moves;
-    return 0;
+static int64_t move_page_checked(struct process *src, unsigned dst_id, uint64_t from, uint64_t to) {
+    uint64_t args[5] = {from, to, id(src), dst_id, (uintptr_t)pages};
+    int64_t rc = ud_aln_move_page((uint8_t *)table, sizeof table, owners, sizeof owners,
+                                  (const uint8_t *)args, sizeof args);
+    if (rc == -999) os_panic("move ownership");
+    if (rc == 0) {
+        invlpg(from);
+        ++src->moves;
+    }
+    return rc;
 }
 
 static int64_t fs_call(struct process *p, uint64_t op, uint64_t addr) {
@@ -405,53 +353,6 @@ static int64_t fs_call(struct process *p, uint64_t op, uint64_t addr) {
     return n;
 }
 
-static int64_t perform(struct process *p, const struct user_regs *r) {
-    uint64_t op = r->rax, handle = r->rdi;
-    struct cap *c;
-    switch (op) {
-    case SYS_CONSOLE_WRITE: {
-        if (!authorize_local(p, handle, CAP_CONSOLE)) return -13;
-        const void *buf = user_span(p, r->rsi, r->rdx, 0);
-        if (!buf || r->rdx > USER_VALUE_BYTES) return -14;
-        os_write(buf, r->rdx);
-        return (int64_t)r->rdx;
-    }
-    case SYS_CAP_SEND:
-        c = authorize(p, handle, CAP_SEND);
-        return c ? enqueue(&proc[c->target], r->rsi) : -13;
-    case SYS_CAP_RECV:
-        if (!authorize_local(p, handle, CAP_RECV)) return -13;
-        if (p->full) { p->full = 0; return (int64_t)p->message; }
-        p->state = WAITING;
-        return 0;
-    case SYS_CAP_MINT: return mint(p, handle, r->rsi);
-    case SYS_CAP_REVOKE: return revoke(p, handle, r->rsi);
-    case SYS_MOVE_PAGE:
-        c = authorize(p, handle, CAP_MOVE);
-        return c ? move_page(p, c, r->rsi, r->rdx) : -13;
-    case SYS_FS_PUT: case SYS_FS_GET: case SYS_FS_LIST: case SYS_FS_DEL:
-        return authorize_local(p, handle, CAP_FS) ? fs_call(p, op, r->rsi) : -13;
-    case SYS_YIELD:
-        if (!authorize_local(p, handle, CAP_RUN)) return -13;
-        ++p->y;
-        return 0;
-    case SYS_EXIT:
-        if (!authorize_local(p, handle, CAP_RUN)) return -13;
-        p->status = (uint8_t)r->rsi;
-        p->state = EXITED;
-        return 0;
-    default: return -38;
-    }
-}
-
-/* SYSRET faults in Ring 0 on some CPUs if RCX is noncanonical. The allowed RIP
- * and RSP windows are strictly canonical and require the matching PTE permissions. */
-static int valid_return(const struct process *p, uint64_t rip, uint64_t rsp) {
-    uint64_t args[4] = {rip, rsp, (uintptr_t)pages, id(p) + 1u};
-    return ud_aln_valid_return((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
-                               owners, sizeof owners, (const uint8_t *)args, sizeof args) == 1;
-}
-
 int os_user_syscall(struct user_regs *r) {
     if (!os_supervisor_flags_ok()) {
         os_note_entry_flag_leak();
@@ -468,7 +369,20 @@ int os_user_syscall(struct user_regs *r) {
     }
     uint64_t op = r->rax;
     r->flags = (r->flags & USER_FLAGS) | 2;
-    r->rax = (uint64_t)perform(p, r);
+    int64_t act = ud_aln_perform((uint8_t *)proc, sizeof proc, (uint8_t *)r, sizeof *r, (int64_t)id(p));
+    if (act == 1) {
+        const void *buf = user_span(p, r->rsi, r->rdx, 0);
+        if (!buf || r->rdx > USER_VALUE_BYTES) {
+            r->rax = (uint64_t)(int64_t)-14;
+        } else {
+            os_write(buf, r->rdx);
+            r->rax = r->rdx;
+        }
+    } else if (act == 2) {
+        r->rax = (uint64_t)move_page_checked(p, (unsigned)r->rax, r->rsi, r->rdx);
+    } else if (act == 3) {
+        r->rax = (uint64_t)fs_call(p, op, r->rsi);
+    }
     if (p->state != READY || (op == SYS_YIELD && !r->rax)) {
         p->regs = *r;
         return 1;
@@ -478,23 +392,29 @@ int os_user_syscall(struct user_regs *r) {
 
 /* Only a confirmed user-origin trap may take the no-SWAPGS retirement path. */
 static void retire_trap(struct process *p, uint64_t vector, uint64_t error, uintptr_t addr) {
-    p->state = FAULTED;
-    int moved = vector == 14 && (error & 29) == 4 && addr >= USER_MOVE && addr < USER_MOVE + PAGE &&
-                *pte(p, addr) == MOVED;
-    p->status = moved ? -116 : (int)vector;
-    if (p->quiet_fault) return;
-    os_print("elf fault "); os_print(p->name);
-    if (vector == 14) {
-        os_print(moved ? " #PF ERR_MOVED" : " #PF");
-        os_print(" error="); os_number(error); os_print(" addr="); os_number(addr);
-    } else { os_print(" vector="); os_number(vector); }
-    os_print("\n");
+    uint64_t args[4] = {id(p), vector, error, (uint64_t)addr};
+    if (ud_aln_retire_trap((uint8_t *)proc, sizeof proc, (const uint8_t *)table, sizeof table,
+                           (uint8_t *)args, sizeof args) != 1) return;
+    uint8_t line[128];
+    int64_t n = ud_aln_fmt_trap(line, sizeof line, (const uint8_t *)p->name, cstrlen(p->name),
+                                (const uint8_t *)args, sizeof args);
+    if (n > 0) {
+        os_write((const char *)line, (size_t)n);
+    } else {
+        os_print("elf fault ");
+        os_print(p->name);
+        os_print(" vector=");
+        os_number(vector);
+        os_print("\n");
+    }
 }
+
 int os_user_fault(uint64_t vector, uint64_t error, uintptr_t addr, uint64_t cs) {
     if ((cs & 3) != 3 || !running) return 0;
     retire_trap(running, vector, error, addr);
     return 1;
 }
+
 int os_user_debug_entry_fault(void) {
     /* Exact Ring-0 pre-SWAPGS RIP, verified by kernel_fault. There is no return to this user. */
     if (!running) os_panic("debug boundary outside user dispatch");
@@ -540,52 +460,39 @@ static int run_service(void) {
     drop(&proc[0]);
     return 0;
 }
+
 static int start_service(uint64_t role) {
     if (proc[0].state == WAITING) return 1;
     return load(&proc[0], &kv, CAP_CONSOLE | CAP_RECV | CAP_FS, role) && run_service();
 }
+
 int os_kv_start(void) { return start_service(0); }
-static int kv_lengths_ok(const struct kv_request *r) {
-    return r->key_len <= USER_KEY_BYTES && r->value_len <= USER_VALUE_BYTES;
-}
 
 /* Check a fixed-size snapshot before publishing any untrusted reply to the shell. */
-static int kv_reply_ok(unsigned op, const struct kv_request *req, const struct kv_request *reply) {
-    return ud_aln_kv_reply_ok((const uint8_t *)req, sizeof *req,
-                              (const uint8_t *)reply, sizeof *reply, (int64_t)op) == 1;
-}
-
 int os_kv_call(unsigned op, struct kv_request *r) {
-    if (proc[0].state != WAITING || !kv_lengths_ok(r)) return 0;
+    if (proc[0].state != WAITING || r->key_len > USER_KEY_BYTES || r->value_len > USER_VALUE_BYTES) return 0;
     void *box = user_span(&proc[0], USER_PRIVATE, sizeof(*r), WRITE);
     if (!box) return 0;
     memcpy(box, r, sizeof(*r));
-    if (enqueue(&proc[0], op) || !run_service()) return 0;
+    if (ud_aln_enqueue((uint8_t *)proc, sizeof proc, 0, op) || !run_service()) return 0;
     struct kv_request reply;
     memcpy(&reply, box, sizeof(reply));
-    if (kv_reply_ok(op, r, &reply)) { *r = reply; return 1; }
+    if (ud_aln_kv_reply_ok((const uint8_t *)r, sizeof *r, (const uint8_t *)&reply, sizeof reply, op) == 1) {
+        *r = reply;
+        return 1;
+    }
     drop(&proc[0]);
     return 0;
-}
-
-static int equal(const char *a, const char *b) {
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a == *b;
 }
 
 /* Run two independent address spaces, then check exact transitions and work counts. */
 static int pair(unsigned left, unsigned right, int demo) {
     struct process *a = &proc[1], *b = &proc[2];
     if (!load(a, &mover, CAP_RECV, left) || !load(b, &mover, CAP_RECV, right)) goto fail;
-    grant_peer(a, b);
-    grant_peer(b, a);
+    ud_aln_grant_peer((uint8_t *)proc, sizeof proc, 1, 2);
+    ud_aln_grant_peer((uint8_t *)proc, sizeof proc, 2, 1);
     if (left != BENCH_SYS && !alloc_page(a, USER_MOVE, WRITE | NX)) goto fail;
-    if (!schedule()) goto fail;
-    if (demo && a->state == FAULTED && a->status == -116 && a->moves == 1 &&
-        b->state == EXITED && b->status == 0) return 1;
-    if (!demo && a->state == EXITED && b->state == EXITED && !a->status && !b->status &&
-        a->y == USER_BENCH_STEPS && b->y == USER_BENCH_STEPS &&
-        a->moves == (left == BENCH_SYS ? 0 : USER_BENCH_STEPS) && a->moves == b->moves) return 1;
+    if (schedule() && ud_aln_pair_ok((const uint8_t *)proc, sizeof proc, left, demo) == 1) return 1;
 fail:
     drop(a);
     drop(b);
@@ -593,97 +500,58 @@ fail:
 }
 
 static int reject_wx(void) {
-    uint8_t pbuf[sizeof(struct ehdr) + 16 * sizeof(struct phdr)];
-    size_t n = (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue;
-    return ud_aln_reject_wx(elf_rogue, n, elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
-}
-
-enum elf_fault {
-    MEM_WRAP, FILE_GT_MEM, FILE_OVERRUN, OFF_WRAP, PHOFF_WRAP, LOAD_OVERLAP, SAME_PAGE_OVERLAP,
-    VA_ZERO, SUPERVISOR_VA, VA_NONCANON, UPPER_VA, VA_STRADDLE, NO_READ_PERM,
-    ENTRY_DATA, ENTRY_OUTSIDE, ENTRY_NONCANON
-};
-
-/* Mutate one checked ELF field at a time via freestanding Alien leaf and exercise elf_plan. */
-static int reject_elf_case(enum elf_fault fault) {
-    uint8_t *copy = elf_test_copy;
-    size_t size = (uintptr_t)elf_kv_end - (uintptr_t)elf_kv;
-    struct ehdr h;
-    struct phdr plan[16];
-    if (size > sizeof(elf_test_copy) || elf_plan(elf_kv, size, &h, plan) || h.phnum < 2 || !(plan[0].flags & 1)) return 0;
-    memcpy(copy, elf_kv, size);
-    if (ud_aln_mutate_elf(copy, size, (int64_t)fault, (int64_t)h.phoff, (int64_t)size) != 0) return 0;
-    return elf_plan(copy, size, &h, plan) == -1;
-}
-
-static int verify_elf_rejections(void) {
-    for (enum elf_fault f = MEM_WRAP; f <= ENTRY_NONCANON; ++f) if (!reject_elf_case(f)) return 0;
-    return 1;
+    uint8_t pbuf[960];
+    return ud_aln_reject_wx(elf_rogue, (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue,
+                            elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
 }
 
 /* Exercise alias permissions without ever running the test process. */
 static int verify_rx_alias(void) {
     struct process *p = &proc[3];
     if (!load(p, &rogue, 0, ROGUE_KERNEL)) return 0;
-    int64_t rxc = ud_aln_rx_alias_ok((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
-                                     (const uint8_t *)kernel_pt, sizeof kernel_pt);
-    int valid = (rxc > 0), count = (rxc > 0) ? (int)rxc : 0;
+    uint64_t args[5] = {(uintptr_t)pages, id(p) + 1u, 0, 0, 0};
+    int valid = ud_aln_rx_alias_ok((const uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                   (const uint8_t *)kernel_pt, sizeof kernel_pt) > 0;
     /* Exercise the same guard assembly relies on, without executing an invalid return. */
-    valid &= valid_return(p, p->regs.rip, USER_TOP) && !valid_return(p, USER_STACK, USER_TOP) &&
-             !valid_return(p, p->regs.rip, USER_STACK) && !valid_return(p, p->regs.rip, USER_TOP + 1) &&
+    valid &= valid_return(p, p->regs.rip, USER_TOP) &&
+             !valid_return(p, USER_STACK, USER_TOP) &&
+             !valid_return(p, p->regs.rip, USER_STACK) &&
+             !valid_return(p, p->regs.rip, USER_TOP + 1) &&
              !valid_return(p, UINT64_C(0x800000000000), USER_TOP) &&
              !valid_return(p, p->regs.rip, UINT64_C(0x800000000000));
     /* Synthetic PA 0, kernel RAM, and unowned pool aliases must all fail ownership checks. */
-    uint64_t *slot = pte(p, USER_MOVE);
-    valid &= (*slot == 0) && !frame_owned(p, 0) && !frame_owned(p, 0x100000);
-    *slot = PRESENT | USER | WRITE | NX;
-    valid &= !user_span(p, USER_MOVE, 1, 0) && !user_span(p, USER_MOVE, 1, WRITE);
-    *slot = UINT64_C(0x100000) | PRESENT | USER | WRITE | NX;
-    valid &= !user_span(p, USER_MOVE, 1, 0);
-    for (unsigned i = 0; i < NFRAME; ++i) {
-        if (owners[i] == id(p) + 1) continue;
-        *slot = (uintptr_t)pages[i] | PRESENT | USER | WRITE | NX;
-        valid &= !user_span(p, USER_MOVE, 1, 0);
-        break;
-    }
-    *slot = 0;
+    valid &= ud_aln_verify_rx_guards((uint8_t *)table[id(p)][3], sizeof(table[0][3]),
+                                     owners, sizeof owners, (uint8_t *)args, sizeof args) == 1;
     drop(p);
-    return count && valid;
+    return valid;
 }
 
-static int service_budget_ok(void) {
-    if (alive(&proc[0])) return 0;
-    if (start_service(KV_TEST_BUDGET) || proc[0].state != EXITED || proc[0].y != USER_SCHED_ROUNDS) return 0;
-    return ud_aln_service_clean((const uint8_t *)table[0][3], sizeof(table[0][3]), owners, sizeof owners) == 1;
+static int verify_elf_rejections(void) {
+    uint8_t pbuf[960];
+    return ud_aln_verify_elf_rejections(elf_kv, (uintptr_t)elf_kv_end - (uintptr_t)elf_kv,
+                                        elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf) == 1;
 }
 
 static int verify_kv_bounds(void) {
     uint8_t req[32], rep[32];
-    return service_budget_ok() && ud_aln_verify_kv_bounds(req, sizeof req, rep, sizeof rep) == 1;
-}
-
-static int kernel_mappings_ok(void) {
-    /* Executable user frames have a read-only supervisor alias inside the pool. */
-    uintptr_t pool = (uintptr_t)pages;
-    uint64_t args[8] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
-                        (uintptr_t)__kernel_ro_end, pool, pool + sizeof(pages), (uintptr_t)__bss_end,
-                        (uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end};
-    return ud_aln_kernel_mappings_ok((const uint8_t *)kernel_pt, sizeof kernel_pt,
-                                     (const uint8_t *)args, sizeof args) == 1;
+    if (alive(&proc[0]) || start_service(KV_TEST_BUDGET) ||
+        proc[0].state != EXITED || proc[0].y != USER_SCHED_ROUNDS) return 0;
+    return ud_aln_service_clean((const uint8_t *)table[0][3], sizeof(table[0][3]), owners, sizeof owners) == 1 &&
+           ud_aln_verify_kv_bounds(req, sizeof req, rep, sizeof rep) == 1;
 }
 
 /* Run context-switch, live Ring-3 AC/DF, and UMIP witnesses, then read back privileged state. */
 static int verify_arch(void) {
     struct process *a = &proc[1], *b = &proc[2], *rf = &proc[3];
     if (!load(a, &mover, 0, SEGMENT_SET) || !load(b, &mover, 0, SEGMENT_CHECK) || !schedule()) {
-        drop(a); drop(b); return 0;
+        drop(a);
+        drop(b);
+        return 0;
     }
     uint64_t dirty_before = dirty_traps;
     dirty_flag_bits = 0;
-    if (!load(rf, &rogue, 0, ROGUE_FLAGS) || !schedule() ||
-        rf->state != FAULTED || rf->status != 6 ||
-        dirty_traps - dirty_before != 3u ||
-        dirty_flag_bits != ((UINT64_C(1) << 10) | (UINT64_C(1) << 18)) ||
+    if (!load(rf, &rogue, 0, ROGUE_FLAGS) || !schedule() || rf->state != FAULTED || rf->status != 6 ||
+        dirty_traps - dirty_before != 3u || dirty_flag_bits != ((UINT64_C(1) << 10) | (UINT64_C(1) << 18)) ||
         flag_leaks != 0u) {
         drop(rf);
         os_print("elf-arch: AC/DF flag-leak witness failed\n");
@@ -708,28 +576,41 @@ static int verify_arch(void) {
     __asm__ volatile("mov %%ds,%0; mov %%es,%1; mov %%ss,%2; mov %%fs,%3; mov %%gs,%4"
                      : "=r"(ds), "=r"(es), "=r"(ss), "=r"(fs), "=r"(gs));
     __asm__ volatile("mov %%cr0,%0; mov %%cr4,%1" : "=r"(cr0), "=r"(cr4));
-    if (!os_debug_gate_ok()) { os_print("elf-arch: unexpected TSS or IDT\n"); return 0; }
-    if (!kernel_mappings_ok()) { os_print("elf-arch: unexpected kernel mappings\n"); return 0; }
-    if ((cr4 & (CR4_UMIP | CR4_PCIDE | CR4_SMEP | CR4_SMAP)) != cr4_protection) {
-        os_print("elf-arch: unexpected CR4 protection\n"); return 0;
+    if (!os_debug_gate_ok()) {
+        os_print("elf-arch: unexpected TSS or IDT\n");
+        return 0;
     }
-    return a->state == EXITED && b->state == EXITED && !a->status && !b->status && a->y == 1 &&
-           ds == 0x10 && es == 0x10 && ss == 0x10 && !fs && !gs && (cr0 & 0x1000a) == 0x1000a && (rdmsr(0xc0000080) & 0x801) == 0x801 &&
-           !rdmsr(0xc0000100) && !rdmsr(0xc0000101) && !rdmsr(0xc0000102) &&
-           (!amd_syscall || !rdmsr(0xc0000083)) &&
-           (!sep || (!rdmsr(0x174) && !rdmsr(0x175) && !rdmsr(0x176)));
+    /* Executable user frames have a read-only supervisor alias inside the pool. */
+    uint64_t kargs[8] = {(uintptr_t)__kernel_text_start, (uintptr_t)__kernel_text_end,
+                         (uintptr_t)__kernel_ro_end, (uintptr_t)pages, (uintptr_t)pages + sizeof(pages),
+                         (uintptr_t)__bss_end, (uintptr_t)__alien_leaves_vma, (uintptr_t)__alien_leaves_end};
+    if (ud_aln_kernel_mappings_ok((const uint8_t *)kernel_pt, sizeof kernel_pt,
+                                  (const uint8_t *)kargs, sizeof kargs) != 1) {
+        os_print("elf-arch: unexpected kernel mappings\n");
+        return 0;
+    }
+    uint64_t regs[18] = {ds, es, ss, fs, gs, cr0, cr4, cr4_protection, rdmsr(0xc0000080),
+                         rdmsr(0xc0000100), rdmsr(0xc0000101), rdmsr(0xc0000102),
+                         amd_syscall ? rdmsr(0xc0000083) : 0, sep ? rdmsr(0x174) : 0,
+                         sep ? rdmsr(0x175) : 0, sep ? rdmsr(0x176) : 0,
+                         (uint64_t)amd_syscall, (uint64_t)sep};
+    int64_t rrc = ud_aln_verify_arch_regs((const uint8_t *)regs, sizeof regs);
+    if (rrc == 2) {
+        os_print("elf-arch: unexpected CR4 protection\n");
+        return 0;
+    }
+    return rrc == 1 && a->state == EXITED && b->state == EXITED && !a->status && !b->status && a->y == 1;
 }
 
 static void rogue_command(const char *arg) {
-    unsigned test = equal(arg, "kernel") ? ROGUE_KERNEL : equal(arg, "sibling") ? ROGUE_SIBLING :
-                    equal(arg, "wx") ? ROGUE_RX_WRITE : equal(arg, "nx") ? ROGUE_NX :
-                    equal(arg, "divide") ? ROGUE_DIVIDE : equal(arg, "flags") ? ROGUE_FLAGS :
-                    equal(arg, "umip") ? ROGUE_UMIP : 0;
+    unsigned test = (unsigned)ud_aln_classify_rogue((const uint8_t *)arg, cstrlen(arg));
     if (!test || (test == ROGUE_SIBLING && proc[0].state != WAITING)) {
-        os_print("error: elf-rogue <kernel|sibling|wx|nx|divide|flags|umip> (sibling requires kv-svc)\n"); return;
+        os_print("error: elf-rogue <kernel|sibling|wx|nx|divide|flags|umip> (sibling requires kv-svc)\n");
+        return;
     }
     if (test == ROGUE_UMIP && !(cr4_protection & CR4_UMIP)) {
-        os_print("umip=off\n"); return;
+        os_print("umip=off\n");
+        return;
     }
     struct process *p = &proc[3];
     int want = test == ROGUE_DIVIDE ? 0 : test == ROGUE_FLAGS ? 6 : test == ROGUE_UMIP ? 13 : 14;
@@ -738,84 +619,78 @@ static void rogue_command(const char *arg) {
     os_print("error: unexpected rogue result\n");
 }
 
-/* Exercise move_page rejection paths without running the test processes: unowned page,
- * self-move, occupied destination, valid transfer, double-move (-116), and post-move span check. */
-static int verify_move_boundaries(void) {
-    struct process *a = &proc[1], *b = &proc[2];
-    if (alive(a) || alive(b)) return 0;
-    if (!load(a, &mover, 0, DEMO_SEND) || !load(b, &mover, 0, DEMO_RECV)) {
-        drop(a); drop(b); return 0;
+/* Give the test only the local rights its invalid-buffer calls must pass before validation. */
+static int verify_user_pointers(void) {
+    struct process *p = &proc[3], *a = &proc[1], *b = &proc[2];
+    if (proc[0].state != WAITING || !user_span(&proc[0], USER_PRIVATE, 1, WRITE)) return 0;
+    if (!load(p, &rogue, CAP_CONSOLE | CAP_FS, ROGUE_POINTERS) || user_span(p, USER_PRIVATE, 1, 0) ||
+        !schedule() || p->state != EXITED || p->status) {
+        drop(p);
+        return 0;
     }
-    grant_peer(a, b);
-    struct cap self_cap = {.handle = 9, .generation = a->generation, .rights = CAP_MOVE, .target = id(a)};
-    int ok = move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -22; /* Source unmapped/unowned. */
-    if (ok && alloc_page(a, USER_MOVE, WRITE | NX) && alloc_page(b, USER_MOVE, WRITE | NX)) {
-        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -22; /* Occupied destination rejected. */
-        ok &= move_page(a, &a->caps[1], USER_STACK, USER_MOVE) == -22;
-        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_STACK) == -22;
-    } else ok = 0;
-    /* Free b's page at USER_MOVE and verify valid move, double-move (-116), self-move (-22 on MOVED), and spans. */
-    if (ok) {
-        uintptr_t bpa = *pte(b, USER_MOVE) & ADDR;
-        *pte(b, USER_MOVE) = 0;
-        owners[(bpa - (uintptr_t)pages) / PAGE] = 0;
-        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == 0;
-        ok &= move_page(a, &a->caps[1], USER_MOVE, USER_MOVE) == -116;
-        /* With *in == MOVED, peer move returns -116 while self-move must still reject with -22. */
-        ok &= move_page(a, &self_cap, USER_MOVE, USER_MOVE) == -22;
-        ok &= !user_span(a, USER_MOVE, 1, 0) && user_span(b, USER_MOVE, 1, WRITE) != NULL;
+    if (alive(a) || alive(b) || !load(a, &mover, 0, DEMO_SEND) || !load(b, &mover, 0, DEMO_RECV)) {
+        drop(a);
+        drop(b);
+        return 0;
     }
+    uint64_t margs[5] = {(uintptr_t)pages, 0, 0, 0, 0};
+    int ok = ud_aln_verify_move_bounds((uint8_t *)table, sizeof table, owners, sizeof owners,
+                                       (uint8_t *)margs, sizeof margs) == 1;
     drop(a);
     drop(b);
     return ok;
 }
 
-/* Give the test only the local rights its invalid-buffer calls must pass before validation. */
-static int verify_user_pointers(void) {
-    struct process *p = &proc[3];
-    if (proc[0].state != WAITING || !user_span(&proc[0], USER_PRIVATE, 1, WRITE)) return 0;
-    if (load(p, &rogue, CAP_CONSOLE | CAP_FS, ROGUE_POINTERS) &&
-        !user_span(p, USER_PRIVATE, 1, 0) && schedule() && p->state == EXITED && !p->status &&
-        verify_move_boundaries()) return 1;
-    drop(p);
-    return 0;
-}
-
 int os_user_command(const char *cmd, char *args) {
-    if (equal(cmd, "elf-rogue")) rogue_command(args);
-    else if (*args) return 0;
-    else if (equal(cmd, "elf-start")) os_print(os_kv_start() ? "elf-start ok\n" : "error: elf-start failed\n");
-    else if (equal(cmd, "elf-ps"))
+    int64_t idc = ud_aln_classify_cmd((const uint8_t *)cmd, cstrlen(cmd), *args != 0);
+    switch (idc) {
+    case 1:
+        rogue_command(args);
+        return 1;
+    case 2:
+        os_print(os_kv_start() ? "elf-start ok\n" : "error: elf-start failed\n");
+        return 1;
+    case 3:
         os_print(proc[0].state == WAITING ? "elf kv-svc waiting\n" : "elf kv-svc inactive\n");
-    else if (equal(cmd, "elf-pcid")) os_print(pcid ? "pcid=on\n" : "pcid=off\n");
-    else if (equal(cmd, "elf-wx")) os_print(reject_wx() && verify_rx_alias() ?
-                                          "elf rejected PF_W|PF_X\n" : "error: W^X regression\n");
-    else if (equal(cmd, "elf-invalid")) os_print(verify_elf_rejections() ?
-                                               "elf-invalid ok\n" : "error: malformed ELF accepted\n");
-    else if (equal(cmd, "elf-pointer-check")) os_print(verify_user_pointers() ?
-                                       "elf-pointer-check ok\n" : "error: syscall pointer guard regression\n");
-    else if (equal(cmd, "elf-arch")) {
+        return 1;
+    case 4:
+        os_print(pcid ? "pcid=on\n" : "pcid=off\n");
+        return 1;
+    case 5:
+        os_print(reject_wx() && verify_rx_alias() ? "elf rejected PF_W|PF_X\n" : "error: W^X regression\n");
+        return 1;
+    case 6:
+        os_print(verify_elf_rejections() ? "elf-invalid ok\n" : "error: malformed ELF accepted\n");
+        return 1;
+    case 7:
+        os_print(verify_user_pointers() ? "elf-pointer-check ok\n" : "error: syscall pointer guard regression\n");
+        return 1;
+    case 8:
         if (verify_arch()) {
-            os_print("elf-arch ok dirty_traps="); os_number(dirty_traps);
-            os_print(" flag_leaks="); os_number(flag_leaks);
-            os_print(" smep="); os_number((cr4_protection & CR4_SMEP) != 0u);
-            os_print(" smap="); os_number((cr4_protection & CR4_SMAP) != 0u);
-            os_print(" umip="); os_number((cr4_protection & CR4_UMIP) != 0u);
-            os_print(" umip_vec="); os_number(umip_vec); os_print("\n");
+            uint8_t out[128];
+            uint64_t vals[6] = {dirty_traps, flag_leaks, (cr4_protection & CR4_SMEP) != 0u,
+                                (cr4_protection & CR4_SMAP) != 0u, (cr4_protection & CR4_UMIP) != 0u, umip_vec};
+            int64_t n = ud_aln_fmt_arch(out, sizeof out, (const uint8_t *)vals, sizeof vals);
+            if (n > 0) os_write((const char *)out, (size_t)n);
         } else {
             os_print("error: invalid ELF arch state\n");
         }
-    }
-    else if (equal(cmd, "elf-kv-bounds")) os_print(verify_kv_bounds() ?
-                                                   "elf-kv-bounds ok\n" : "error: invalid KV bounds\n");
-    else if (equal(cmd, "elf-move") || equal(cmd, "elf-move-write")) {
-        unsigned role = equal(cmd, "elf-move") ? DEMO_SEND : DEMO_SEND_WRITE;
-        os_print(pair(role, DEMO_RECV, 1) ? "elf-move ok: receiver verified page\n" : "error: elf-move failed\n");
-    }
-    else if (equal(cmd, "elf-bench-sys"))
+        return 1;
+    case 9:
+        os_print(verify_kv_bounds() ? "elf-kv-bounds ok\n" : "error: invalid KV bounds\n");
+        return 1;
+    case 10:
+    case 11:
+        os_print(pair(idc == 10 ? DEMO_SEND : DEMO_SEND_WRITE, DEMO_RECV, 1) ?
+                 "elf-move ok: receiver verified page\n" : "error: elf-move failed\n");
+        return 1;
+    case 12:
         os_print(pair(BENCH_SYS, BENCH_SYS, 0) ? "elf-bench-sys ok\n" : "error: elf-bench-sys failed\n");
-    else if (equal(cmd, "elf-bench-move"))
+        return 1;
+    case 13:
         os_print(pair(BENCH_SEND, BENCH_RECV, 0) ? "elf-bench-move ok\n" : "error: elf-bench-move failed\n");
-    else return 0;
-    return 1;
+        return 1;
+    default:
+        return 0;
+    }
 }

@@ -48,8 +48,8 @@
                             (is int) (ram int) (t0-ns int) (st inter/Ist)) -> i64 (!io !ffi)
   (inter/interactive-poll! is m st)
   (cond
-    ((not (fx= (inter/check-watchdog is) 0)) 1)
-    ((inter/quit-requested? is) 0)
+    ((not (fx= (inter/check-watchdog m is) 0)) 1)
+    ((inter/quit-requested? m) 0)
     (t
      (let ((s (cli/vmm-step ctx)))
        (cond
@@ -119,6 +119,7 @@
                                    (fx> (len (cli/ParseSt-uppm parsed)) 0))))
              (mmio/mmio-set-wctr! m (cdr flr-res))
              (mmio/mmio-set-quiet! m is-int)
+             (mmio/mmio-init-interactive! m is-int has-scr (fx= (fxand fm 512) 0))
              (let ((rc (if (load-scripted-evs! m (cli/ParseSt-evs parsed))
                          (run-started-vmm ctx entry parsed m b tst is-int has-scr)
                          1)))
