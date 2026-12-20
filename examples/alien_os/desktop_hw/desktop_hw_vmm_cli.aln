@@ -5,18 +5,7 @@
   (export ParseSt make-ParseSt ParseSt-ok ParseSt-kern ParseSt-flags ParseSt-scr
           ParseSt-flr ParseSt-tnv ParseSt-tanc ParseSt-blk ParseSt-sppm ParseSt-lppm
           ParseSt-uppm ParseSt-evs ParseSt-binfo ParseSt-extra
-          ctx-new vmm-open-kvm vmm-ram-ptr vmm-ss-ptr vmm-mmio-reply
-          vmm-start vmm-step vmm-finish-and-free
           parse-vmm-args init-guest-ram! load-elf64-into-ram print-usage)
-
-  (extern-c c-ctx-new "dhw_ctx_new" () -> c-ptr)
-  (extern-c c-open-kvm "dhw_vmm_open_kvm" ((ctx c-ptr) (dev c-str)) -> i32)
-  (extern-c c-ram-ptr "dhw_vmm_ram_ptr" ((ctx c-ptr)) -> c-ptr)
-  (extern-c c-ss-ptr "dhw_vmm_ss_ptr" ((ctx c-ptr)) -> c-ptr)
-  (extern-c c-mmio-reply "dhw_mmio_reply" ((ctx c-ptr) (val u32)) -> void)
-  (extern-c c-vmm-start "dhw_vmm_start" ((ctx c-ptr) (entry u64) (inter i32) (snap-dir c-str)) -> i32)
-  (extern-c c-vmm-step "dhw_vmm_step" ((ctx c-ptr) (mmio-out c-ptr)) -> i32)
-  (extern-c c-vmm-finish "dhw_vmm_finish_and_free" ((ctx c-ptr) (rc i32)) -> i32)
 
   ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint
   ;; 128=kern 256=has-scr 512=ptr-auth-off 1024=has-sock 2048=has-snap 4096=test-eintr).
@@ -25,24 +14,6 @@
   (struct ParseSt (ok bool) (kern str) (flags i64) (scr str) (flr str) (tnv str) (tanc str)
           (blk str) (sppm str) (lppm str) (uppm str) (ev-cnt i64) (evs (list (vec i64)))
           (binfo (vec i64)) (extra (vec str)))
-
-  ;; Allocate a fresh C VMM context.
-  (def ctx-new () -> int !ffi (c-ctx-new))
-  ;; Open /dev/kvm (or custom dev), create VM + IRQCHIP, and map guest RAM (returns 0, 77, or 1).
-  (def vmm-open-kvm ((ctx int) (dev str)) -> i64 !ffi (c-open-kvm ctx dev))
-  ;; Return guest RAM base pointer.
-  (def vmm-ram-ptr ((ctx int)) -> int !ffi (c-ram-ptr ctx))
-  ;; Return SnapState pointer.
-  (def vmm-ss-ptr ((ctx int)) -> int !ffi (c-ss-ptr ctx))
-  ;; Write the 32-bit read reply into kvm_run->mmio.data.
-  (def vmm-mmio-reply ((ctx int) (val i64)) -> bool !ffi (c-mmio-reply ctx val) t)
-  ;; Finalize vCPU long mode, interactive signal/timer setup, and optional SNAP worker thread.
-  (def vmm-start ((ctx int) (entry int) (inter bool) (snap-dir str)) -> i64 !ffi
-    (c-vmm-start ctx entry (if inter 1 0) snap-dir))
-  ;; Run one KVM_RUN iteration (0=continue, 1=shutdown, 2=eintr, 4=mmio in mmio-out[0..24), -1=error).
-  (def vmm-step ((ctx int) (mmio-out int)) -> i64 !ffi (c-vmm-step ctx mmio-out))
-  ;; Clean up KVM fds and free ctx, returning final exit code.
-  (def vmm-finish-and-free ((ctx int) (rc i64)) -> i64 !ffi (c-vmm-finish ctx rc))
 
   ;; Print CLI usage line to stderr matching desktop_hw_vmm.c.
   (def print-usage () -> bool !io

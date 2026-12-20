@@ -1,41 +1,22 @@
 /* examples/alien_os/desktop_hw/desktop_hw_guest.c -- Bare-metal Ring-0 kernel, CR3/GDT/IDT/LAPIC & INT 0x80 */
 #include "desktop_hw_guest_internal.h"
 
-/* Minimal freestanding memory primitives for -nostdlib builds. */
+/* Freestanding -nostdlib memory primitives backed by Typed Alien-S HAL leaves. */
 void *memset(void *dst, int c, size_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)c;
+    (void)dhw_hal_memset((uint8_t *)dst, (int64_t)n, (int64_t)c);
     return dst;
 }
 
 void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    (void)dhw_hal_memcpy((uint8_t *)dst, (int64_t)n, (const uint8_t *)src, (int64_t)n);
     return dst;
-}
-
-void secure_zero(void *buf, size_t n) {
-    volatile unsigned char *p = (volatile unsigned char *)buf;
-    for (size_t i = 0; i < n; ++i) p[i] = 0u;
-}
-
-void serial_putc(char c) {
-    outb(DHW_COM1_PORT, (uint8_t)c);
-}
-
-void serial_puts(const char *s) {
-    while (*s) serial_putc(*s++);
 }
 
 void serial_emit_fmt(int bank, int64_t kind, const uint64_t *vals, size_t nvals) {
     uint8_t buf[768];
-    const uint8_t *vp = (const uint8_t *)vals;
-    uint64_t vl = (uint64_t)nvals * 8ull;
-    int64_t n = (bank == 0) ? dhw_aln_fmt_core(buf, sizeof buf, vp, vl, kind)
-              : (bank == 1) ? dhw_aln_fmt_ef(buf, sizeof buf, vp, vl, kind)
-                            : dhw_aln_fmt_gh(buf, sizeof buf, vp, vl, kind);
-    for (int64_t i = 0; i < n && i < (int64_t)sizeof(buf); ++i) serial_putc((char)buf[i]);
+    int64_t n = dhw_aln_fmt_msg(buf, sizeof buf, (const uint8_t *)vals, (uint64_t)nvals * 8ull,
+                                ((int64_t)bank << 8) | (kind & 255));
+    if (n > 0) (void)dhw_isa_com1_write(buf, (int64_t)sizeof(buf), n);
 }
 
 /* ---- Hardware Ring-0 / Ring-3 Isolation Tables ---- */
@@ -119,67 +100,21 @@ _Static_assert(sizeof(DhwKernPts) == 94208u && offsetof(DhwKernPts, pt_vmmio) ==
 
 static DhwKernPts k_pts __attribute__((aligned(4096)));
 static DhwUserPts u_pts[DHW_MAX_DOM_SLOTS] __attribute__((aligned(4096)));
-
-static const uint64_t k_dom_stack_gpa[DHW_MAX_DOM_SLOTS] = {
-    DHW_DOM0_STACK_GPA,
-    DHW_DOM1_STACK_GPA
-};
-static const uint64_t k_dom_surf_gpa[DHW_MAX_DOM_SLOTS] = {
-    DHW_DOM0_SURF_GPA,
-    DHW_DOM1_SURF_GPA
-};
-
-static void lapic_init(void) {
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_SVR, 0x100u | DHW_VEC_SPURIOUS);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TPR, 0u);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TDCR, 0x3u);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, 0x00010000u | DHW_VEC_PREEMPT);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, 0u);
-}
-
-static void lapic_arm_preempt(uint32_t ticks) {
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_SVR, 0x100u | DHW_VEC_SPURIOUS);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TPR, 0u);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TDCR, 0x3u);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, DHW_VEC_PREEMPT);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, ticks);
-}
-
-static void lapic_disarm_and_drain(void) {
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, 0x00010000u | DHW_VEC_PREEMPT);
-    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, 0u);
-    if ((mmio_r32(DHW_LAPIC_BASE + DHW_LAPIC_IRR_VEC32) & 1u) != 0u) {
-        __asm__ volatile("sti\n\tnop\n\tcli" : : : "memory");
-    }
-}
-
-static void init_user_pt_slot(uint32_t slot) {
-    uint64_t args[5] = {(uint64_t)(uintptr_t)&u_pts[slot], (uint64_t)(uintptr_t)__user_text_start,
-                        (uint64_t)(uintptr_t)__user_text_end, k_dom_stack_gpa[slot], k_dom_surf_gpa[slot]};
-    if (dhw_aln_init_user_pt((uint8_t *)&u_pts[slot], sizeof u_pts[slot],
-                             (const uint8_t *)args, sizeof args) != 0) {
-        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
-        for (;;) __asm__ volatile("hlt");
-    }
-}
+static const uint64_t k_dom_stack_gpa[DHW_MAX_DOM_SLOTS] = {DHW_DOM0_STACK_GPA, DHW_DOM1_STACK_GPA};
+static const uint64_t k_dom_surf_gpa[DHW_MAX_DOM_SLOTS] = {DHW_DOM0_SURF_GPA, DHW_DOM1_SURF_GPA};
 
 static void init_hw_isolation(void) {
     uint64_t iargs[8] = {
-        (uint64_t)(uintptr_t)isr_unhandled_stub,
-        (uint64_t)(uintptr_t)isr_unhandled_err_stub,
-        (uint64_t)(uintptr_t)isr_ss_stub,
-        (uint64_t)(uintptr_t)isr_gp_stub,
-        (uint64_t)(uintptr_t)isr_pf_stub,
-        (uint64_t)(uintptr_t)isr_timer_stub,
-        (uint64_t)(uintptr_t)isr_spurious_stub,
-        (uint64_t)(uintptr_t)isr_syscall_stub
+        (uint64_t)(uintptr_t)isr_unhandled_stub, (uint64_t)(uintptr_t)isr_unhandled_err_stub,
+        (uint64_t)(uintptr_t)isr_ss_stub, (uint64_t)(uintptr_t)isr_gp_stub,
+        (uint64_t)(uintptr_t)isr_pf_stub, (uint64_t)(uintptr_t)isr_timer_stub,
+        (uint64_t)(uintptr_t)isr_spurious_stub, (uint64_t)(uintptr_t)isr_syscall_stub
     };
     if (dhw_aln_init_gdt_tss((uint8_t *)g_gdt, sizeof g_gdt, (uint8_t *)&g_tss, sizeof g_tss,
                              (int64_t)(uintptr_t)&g_tss,
                              (int64_t)(uintptr_t)(g_r0_trap_stack + sizeof(g_r0_trap_stack))) != 0 ||
         dhw_aln_init_idt((uint8_t *)g_idt, sizeof g_idt, (const uint8_t *)iargs, sizeof iargs) != 0) {
-        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
-        for (;;) __asm__ volatile("hlt");
+        (void)dhw_isa_shutdown();
     }
     DhwDescPtr gdtr = {(uint16_t)(sizeof(g_gdt) - 1u), (uint64_t)(uintptr_t)g_gdt};
     dhw_load_gdt_and_tss(&gdtr, 0x28u);
@@ -187,53 +122,38 @@ static void init_hw_isolation(void) {
     dhw_load_idt(&idtr);
 
     if (dhw_aln_init_kern_pt((uint8_t *)&k_pts, sizeof k_pts, (int64_t)(uintptr_t)&k_pts) != 0) {
-        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
-        for (;;) __asm__ volatile("hlt");
+        (void)dhw_isa_shutdown();
     }
     for (uint32_t slot = 0; slot < DHW_MAX_DOM_SLOTS; ++slot) {
-        init_user_pt_slot(slot);
+        uint64_t args[5] = {(uint64_t)(uintptr_t)&u_pts[slot], (uint64_t)(uintptr_t)__user_text_start,
+                            (uint64_t)(uintptr_t)__user_text_end, k_dom_stack_gpa[slot], k_dom_surf_gpa[slot]};
+        if (dhw_aln_init_user_pt((uint8_t *)&u_pts[slot], sizeof u_pts[slot],
+                                 (const uint8_t *)args, sizeof args) != 0) {
+            (void)dhw_isa_shutdown();
+        }
     }
 
     memset(&g_r3_ctx, 0, sizeof g_r3_ctx);
     g_r3_ctx.kernel_cr3 = (uint64_t)(uintptr_t)k_pts.pml4;
     g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pts[0].pml4;
     dhw_write_cr3(g_r3_ctx.kernel_cr3);
-    lapic_init();
-}
-
-/* ---- Ring-0 Non-Aliasing & Scanout Custody Guards ---- */
-int dhw_ring0_slices_disjoint(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len) {
-    return (int)dhw_aln_slices_disjoint((int64_t)a_ptr, (int64_t)a_len, (int64_t)b_ptr, (int64_t)b_len);
-}
-
-int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len) {
-    return (fb_ptr == DHW_FB_GPA && fb_len == (uint64_t)DHW_FB_BYTES) ? 1 : 0;
+    (void)dhw_hal_lapic_init((uint8_t *)(uintptr_t)DHW_LAPIC_BASE, 4096);
 }
 
 /* ---- Ring-0 Exception & Syscall (INT 0x80) Handlers ---- */
 void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip, uint64_t cs) {
-    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
-    if ((cs & 3ull) != 3ull) {
-        uint64_t pv[4] = {vec, (uint32_t)cr2, err, (uint32_t)rip};
-        serial_emit_fmt(0, 1, pv, 4u);
-        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
-        for (;;) __asm__ volatile("hlt");
-    }
-
-    g_r3_ctx.faulted = 1u;
-    g_r3_ctx.fault_vec = (uint32_t)vec;
-    g_r3_ctx.fault_cr2 = cr2;
-    g_r3_ctx.fault_err = err;
-    g_r3_ctx.fault_rip = rip;
-
-    uint64_t fv[5] = {g_r3_ctx.active_dom, vec, (uint32_t)cr2, err, (err & DHW_PF_USER) ? 1ull : 0ull};
-    serial_emit_fmt(0, 2, fv, 5u);
-
+    uint64_t fargs[6] = {vec, cr2, err, rip, cs, read_rflags()};
+    uint64_t vals[5];
+    int64_t kind = dhw_hal_record_fault((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                        (const uint8_t *)fargs, sizeof fargs,
+                                        (uint8_t *)vals, sizeof vals);
+    serial_emit_fmt(0, kind, vals, (kind == 1) ? 4u : 5u);
+    if (kind == 1) (void)dhw_isa_shutdown();
     dhw_return_to_ring0(&g_r3_ctx, -1);
 }
 
 void ring0_syscall_dispatch(DhwTrapFrame *tf) {
-    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
+    (void)dhw_hal_check_df((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx, (int64_t)read_rflags());
     if ((tf->cs & 3ull) != 3ull) {
         tf->rax = (uint64_t)-1;
         return;
@@ -242,24 +162,19 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
         uint8_t prep[312] __attribute__((aligned(8)));
         uint64_t bargs_pa = (uint64_t)(uintptr_t)(prep + 232);
         memcpy(prep, &bargs_pa, 8u);
-        int64_t pok = dhw_aln_prep_ui_commit((const uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
-                                             (const uint8_t *)tf, sizeof *tf, prep, sizeof prep);
-        if (pok != 1 ||
-            !dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
-            dhw_aln_commit_check(prep, 232u) != 1 ||
-            dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked) != 1 ||
-            dhw_aln_app_blit((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
-                             (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
-                             prep + 232, 72u) < 0) {
-            ++g_r3_ctx.commit_rejects;
-            tf->rax = (uint64_t)-1;
-            return;
-        }
+        int64_t ok = (dhw_aln_prep_ui_commit((const uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                             (const uint8_t *)tf, sizeof *tf, prep, sizeof prep) == 1 &&
+                      dhw_aln_commit_check(prep, 232u) == 1 &&
+                      dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked) == 1 &&
+                      dhw_aln_app_blit((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                       (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
+                                       prep + 232, 72u) >= 0)
+                         ? 1
+                         : 0;
         uint64_t next_seq = 0;
         memcpy(&next_seq, prep + 304, 8u);
-        g_r3_ctx.frame_seq = next_seq;
-        ++g_r3_ctx.commit_count;
-        tf->rax = 0ull;
+        (void)dhw_hal_commit_post((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                  (uint8_t *)tf, sizeof *tf, ok, (int64_t)next_seq);
         return;
     }
     if (tf->rax == DHW_SYS_APP_EXIT) {
@@ -280,18 +195,19 @@ int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t ar
     }
     uint64_t stack_pa = g_r3_ctx.app_stack_gpa;
     uint64_t surf_pa = g_r3_ctx.app_surf_gpa;
-    secure_zero((void *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
-    secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
+    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
+    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
     *(uint64_t *)(uintptr_t)(stack_pa + DHW_APP_STACK_SIZE - 8ull) = (uint64_t)(uintptr_t)ring3_exit_trampoline;
 
-    lapic_arm_preempt(preempt_ticks);
-    uint64_t user_rsp = DHW_APP_STACK_VA + DHW_APP_STACK_SIZE - 8ull;
-    int rc = dhw_enter_ring3(&g_r3_ctx, (uint64_t)(uintptr_t)entry_fn, user_rsp, arg0);
-    lapic_disarm_and_drain();
-    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
-
-    secure_zero((void *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
-    secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
+    (void)dhw_hal_lapic_arm_preempt((uint8_t *)(uintptr_t)DHW_LAPIC_BASE, 4096, (int64_t)preempt_ticks);
+    int rc = dhw_enter_ring3(&g_r3_ctx, (uint64_t)(uintptr_t)entry_fn,
+                             DHW_APP_STACK_VA + DHW_APP_STACK_SIZE - 8ull, arg0);
+    if (dhw_hal_lapic_disarm((uint8_t *)(uintptr_t)DHW_LAPIC_BASE, 4096) != 0) {
+        __asm__ volatile("sti\n\tnop\n\tcli" : : : "memory");
+    }
+    (void)dhw_hal_check_df((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx, (int64_t)read_rflags());
+    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
+    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
     return rc;
 }
 

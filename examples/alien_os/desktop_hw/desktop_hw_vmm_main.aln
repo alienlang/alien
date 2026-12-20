@@ -3,6 +3,7 @@
 ;;; VirtIO-Input, VirtIO-Blk, FloorPort, and vTPM 2.0 CRB MMIO devices, and orchestrates KVM.
 
 (import desktop_hw_vmm_posix :as posix)
+(import desktop_hw_vmm_kvm :as kvm)
 (import desktop_hw_vmm_cli :as cli)
 (import desktop_hw_vmm_blk :as blk)
 (import desktop_hw_vmm_mmio :as mmio)
@@ -28,7 +29,7 @@
     (if (not (fx= (car res) 0))
       nil
       (progn
-        (if (not is-wr) (cli/vmm-mmio-reply ctx (cdr res)) nil)
+        (if (not is-wr) (kvm/vmm-mmio-reply ctx (cdr res)) nil)
         t))))
 
 ;; Run non-interactive KVM loop, servicing Pure-Alien MMIO exits directly.
@@ -37,7 +38,7 @@
                                (mbuf int) (tsbuf int)) -> i64 (!io !ffi)
   (if (> (posix/now-ns-into tsbuf) deadline)
     (progn (print-err (cat "desktop_hw_vmm: guest timeout after " (str tsec) " s")) 1)
-    (let ((s (cli/vmm-step ctx mbuf)))
+    (let ((s (kvm/vmm-step ctx mbuf)))
       (cond
         ((or (fx= s 0) (fx= s 2))
          (run-noninteractive-loop ctx m b tst ss ram t0-ns deadline tsec mbuf tsbuf))
@@ -60,7 +61,7 @@
      (progn (print-err (cat "desktop_hw_vmm: guest timeout after " (str tsec) " s")) 1))
     (t
      (if arm-eintr (posix/raise-sigalrm) nil)
-     (let ((s (cli/vmm-step ctx mbuf)))
+     (let ((s (kvm/vmm-step ctx mbuf)))
        (cond
          ((fx= s 0)
           (run-interactive-loop ctx m b tst ss ram t0-ns deadline tsec mbuf tsbuf st nil))
@@ -86,8 +87,8 @@
          (sock-base (at ex 2))
          (snap-dir (at ex 3))
          (tsec (at (cli/ParseSt-binfo parsed) 5))
-         (ss (cli/vmm-ss-ptr ctx))
-         (ram (cli/vmm-ram-ptr ctx))
+         (ss (kvm/vmm-ss-ptr ctx))
+         (ram (kvm/vmm-ram-ptr ctx))
          (mbuf (ffi-alloc-buf 40))
          (tsbuf (ffi-ptr-add mbuf 24))
          (_ (cli/init-guest-ram! ram (cli/ParseSt-binfo parsed)))
@@ -106,7 +107,7 @@
                    (inter/ist-free st0)
                    (print-err (cat "desktop_hw_vmm: cannot load --input-script " script-path))
                    1)
-                  ((not (fx= (cli/vmm-start ctx entry t (if has-snap snap-dir "")) 0))
+                  ((not (fx= (kvm/vmm-start ctx entry t (if has-snap snap-dir "")) 0))
                    (inter/ist-free (cdr loaded))
                    1)
                   ((and has-sock (not (mmio/mmio-sock-init! m sock-dir sock-base)))
@@ -120,7 +121,7 @@
                      (mmio/mmio-sock-cleanup! m sock-base)
                      (inter/ist-free st)
                      r)))))
-             ((not (fx= (cli/vmm-start ctx entry nil "") 0)) 1)
+             ((not (fx= (kvm/vmm-start ctx entry nil "") 0)) 1)
              (t
               (let* ((t0 (posix/now-ns-into tsbuf))
                      (dl (+ t0 (* tsec 1000000000))))
@@ -171,11 +172,11 @@
   (let ((parsed (cli/parse-vmm-args (cdr (sys-argv)))))
     (if (not (cli/ParseSt-ok parsed))
       (progn (cli/print-usage) 2)
-      (let* ((ctx (cli/ctx-new))
-             (krc (cli/vmm-open-kvm ctx (at (cli/ParseSt-extra parsed) 0))))
+      (let* ((ctx (kvm/ctx-new))
+             (krc (kvm/vmm-open-kvm ctx (at (cli/ParseSt-extra parsed) 0))))
         (if (not (fx= krc 0))
-          (cli/vmm-finish-and-free ctx krc)
-          (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (cli/vmm-ram-ptr ctx))))
+          (kvm/vmm-finish-and-free ctx krc)
+          (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (kvm/vmm-ram-ptr ctx))))
             (if (< entry 0)
-              (cli/vmm-finish-and-free ctx 1)
-              (cli/vmm-finish-and-free ctx (start-and-run-vmm ctx entry parsed)))))))))
+              (kvm/vmm-finish-and-free ctx 1)
+              (kvm/vmm-finish-and-free ctx (start-and-run-vmm ctx entry parsed)))))))))

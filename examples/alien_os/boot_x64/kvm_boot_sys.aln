@@ -4,7 +4,8 @@
 
 (module kvm_boot_sys
   (export
-    err-str kvm-open-checked vm-destroy vm-create-mode kvm-ioctl poll-stdin
+    err-str errno-val install-stop-sig sigtimedwait-usr1
+    kvm-open-checked vm-destroy vm-create-mode kvm-ioctl poll-stdin
     same-inode-p is-exec-reg-p open-reg-file arm-watchdog tty-enter tty-restore
     warm-pread-disk warm-capture-ram unmap-guest-ram bench-spawn-mode bench-fork-mode
     close-fd clear-alarm sched-getaffinity sched-setaffinity)
@@ -16,10 +17,12 @@
   (extern-c c-open2 "kb_open2" ((path c-str) (flags i32)) -> i32)
   (extern-c c-ioctl "kb_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
   (extern-c c-fcntl-setfd "kb_fcntl_setfd" ((fd i32) (val i32)) -> i32)
-  (extern-c c-stat-info "kb_stat_info" ((path c-str) (fd i32) (out4 c-ptr)) -> i32)
+  (extern-c c-stat "stat" ((path c-str) (st c-ptr)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-get-stop-run "kb_get_stop_run" () -> u64)
   (extern-c c-set-stop-run "kb_set_stop_run" ((run c-ptr)) -> void)
-  (extern-c c-unmap-stop-run "kb_unmap_stop_run" ((run c-ptr) (sz u64)) -> void)
-  (extern-c c-install-stop-sig "kb_install_stop_sig" ((sig i32) (unblock i32)) -> i32)
+  (extern-c c-install-stop-sig "kb_install_stop_sig" ((sig i32)) -> i32)
+  (extern-c c-sigtimedwait "sigtimedwait" ((set c-ptr) (info c-ptr) (ts c-ptr)) -> i32)
   (extern-c c-vm-prep-elf "kb_vm_prep_elf" ((kern c-str) (slot i32) (hybrid i32) (out-entry c-ptr)) -> i32)
   (extern-c c-vm-bind-ram "kb_vm_bind_ram_vblk" ((vm c-ptr) (slot i32) (hybrid i32) (ro i32)) -> i32)
   (extern-c c-vm-free-elf "kb_vm_free_elf" ((slot i32)) -> void)
@@ -52,6 +55,70 @@
   (extern-c c-fa-destroy "posix_spawn_file_actions_destroy" ((fa c-ptr)) -> i32)
   (extern-c c-pspawn "posix_spawn"
     ((pid c-ptr) (path c-str) (fa c-ptr) (attr c-ptr) (argv c-ptr) (envp c-ptr)) -> i32)
+
+  ;; Read current thread POSIX errno value.
+  (def errno-val () -> i64 !ffi (c-errno))
+
+  ;; Install async stop-signal handler and optionally block (<0) or unblock (>0) sig via sigprocmask.
+  (def install-stop-sig ((sig i64) (mask-op i64)) -> i64 !ffi
+    (cond
+      ((not (fx= (c-install-stop-sig sig) 0)) -1)
+      ((fx= mask-op 0) 0)
+      (t
+       (let ((m (ffi-alloc-buf 128)))
+         (if (= m 0)
+           -1
+           (let* ((_ (ffi-write-i32 m 0 (fxshl 1 (fx- sig 1))))
+                  (rc (c-sigprocmask (if (fx> mask-op 0) 1 0) m 0)))
+             (ffi-free-buf m 128)
+             (if (fx= rc 0) 0 -1)))))))
+
+  ;; Non-blocking check for a pending blocked SIGUSR1 (bit 9 = 512) using caller scratch buf[144].
+  (def sigtimedwait-usr1 ((buf int)) -> i64 !ffi
+    (ffi-memset buf 0 144)
+    (ffi-write-i32 buf 0 512)
+    (c-sigtimedwait buf 0 (ffi-ptr-add buf 128)))
+
+  ;; Query Linux x86-64 stat/fstat into out4[32] = {st_dev, st_ino, st_mode, st_size}; 0 on ok, -1 on err.
+  (def- stat-info ((path str) (fd i64) (out4 int)) -> i64 !ffi
+    (let ((st (ffi-alloc-buf 144)))
+      (if (= st 0)
+        -1
+        (let* ((rc (if (fx>= fd 0) (c-fstat fd st) (c-stat path st)))
+               (dev (if (fx= rc 0) (ffi-read-u64 st 0) 0))
+               (ino (if (fx= rc 0) (ffi-read-u64 st 8) 0))
+               (mode (if (fx= rc 0) (ffi-read-u32 st 24) 0))
+               (sz (if (fx= rc 0) (ffi-read-u64 st 48) 0))
+               (_ (ffi-free-buf st 144)))
+          (if (or (not (fx= rc 0)) (>= sz 9223372036854775808))
+            -1
+            (progn
+              (ffi-write-u64 out4 0 dev)
+              (ffi-write-u64 out4 8 ino)
+              (ffi-write-u64 out4 16 mode)
+              (ffi-write-u64 out4 24 sz)
+              0))))))
+
+  ;; Disarm g_stop_run under a stop-signal mask before unmapping kvm_run so handlers never dangle.
+  (def- unmap-stop-run ((run int) (sz int)) -> bool !ffi
+    (if (not (= (c-get-stop-run) run))
+      (progn (c-munmap run sz) t)
+      (let ((buf (ffi-alloc-buf 256)))
+        (c-alarm 0)
+        (if (= buf 0)
+          (progn
+            (c-set-stop-run 0)
+            (c-munmap run sz)
+            t)
+          (let* ((sset buf)
+                 (prev (ffi-ptr-add buf 128))
+                 (_ (ffi-write-i32 sset 0 25090))
+                 (blk (fx= (c-sigprocmask 0 sset prev) 0)))
+            (c-set-stop-run 0)
+            (c-munmap run sz)
+            (if blk (c-sigprocmask 2 prev 0) nil)
+            (ffi-free-buf buf 256)
+            t)))))
 
   ;; Close a POSIX file descriptor.
   (def close-fd ((fd i64)) -> i64 !ffi (c-close fd))
@@ -92,7 +159,7 @@
             (progn (print-err (cat "[SKIP] kvm_boot: " kvm-dev " unavailable: " (err-str e))) -77)
             (progn (print-err (cat "kvm_boot: open " kvm-dev ": " (err-str e))) -1)))
         (let* ((st (ffi-alloc-buf 32))
-               (sr (if (= st 0) -1 (c-stat-info "" fd st)))
+               (sr (if (= st 0) -1 (stat-info "" fd st)))
                (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
                (_ (if (not (= st 0)) (ffi-free-buf st 32) nil)))
           (if (or (not (fx= sr 0)) (not (= (fxand (if (fixnump mode) mode 0) 61440) 8192)))
@@ -150,7 +217,7 @@
           (vm-fd (vm-fd-at vm 4))
           (kvm-fd (vm-fd-at vm 0))
           (disk-fd (vm-fd-at vm 12)))
-      (if (not (mmap-failed-p run)) (c-unmap-stop-run run msz) nil)
+      (if (not (mmap-failed-p run)) (unmap-stop-run run msz) nil)
       (if (fx>= vcpu-fd 0) (c-close vcpu-fd) nil)
       (if (not (mmap-failed-p ram)) (c-munmap ram 8388608) nil)
       (if (fx>= vm-fd 0) (c-close vm-fd) nil)
@@ -272,6 +339,7 @@
                       (rc (if (fx= (c-ioctl vcpu-fd 1080602275 cap) 0) 0 -1)))
                  (ffi-free-buf cap 104)
                  rc)))))
+        ((fx= op 10) (c-ioctl vcpu-fd 44672 0))
         (t -1))))
 
   ;; Retry poll(2) across EINTR while checking async stop signals.
@@ -321,8 +389,8 @@
           nil
           (let* ((sa buf)
                  (sb (ffi-ptr-add buf 32))
-                 (ok (and (fx= (c-stat-info a -1 sa) 0)
-                          (fx= (c-stat-info b -1 sb) 0)
+                 (ok (and (fx= (stat-info a -1 sa) 0)
+                          (fx= (stat-info b -1 sb) 0)
                           (= (ffi-read-u64 sa 0) (ffi-read-u64 sb 0))
                           (= (ffi-read-u64 sa 8) (ffi-read-u64 sb 8)))))
             (ffi-free-buf buf 64)
@@ -333,7 +401,7 @@
     (let ((st (ffi-alloc-buf 32)))
       (if (= st 0)
         nil
-        (let* ((sr (c-stat-info path -1 st))
+        (let* ((sr (stat-info path -1 st))
                (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
                (_ (ffi-free-buf st 32)))
           (and (fx= sr 0)
@@ -346,7 +414,7 @@
       (if (fx< fd 0)
         (progn (print-err (cat "kvm_boot: open script '" path "': " (err-str (c-errno)))) -1)
         (let* ((st (ffi-alloc-buf 32))
-               (sr (if (= st 0) -1 (c-stat-info "" fd st)))
+               (sr (if (= st 0) -1 (stat-info "" fd st)))
                (mode (if (fx= sr 0) (ffi-read-u64 st 16) 0))
                (sz (if (fx= sr 0) (ffi-read-u64 st 24) 0))
                (_ (if (not (= st 0)) (ffi-free-buf st 32) nil)))
@@ -360,7 +428,7 @@
 
   ;; Arm the SIGALRM script watchdog for secs seconds.
   (def arm-watchdog ((secs i64)) -> i64 (!io !ffi)
-    (if (not (fx= (c-install-stop-sig 14 1) 0))
+    (if (not (fx= (install-stop-sig 14 1) 0))
       (progn (print-err (cat "kvm_boot: cannot arm the script watchdog: " (err-str (c-errno)))) -1)
       (progn (c-alarm secs) 0)))
 
@@ -382,8 +450,8 @@
                       (let ((ok (fx= (c-tcsetattr 0 0 raw) 0)))
                         (ffi-free-buf raw 64)
                         (if ok 1 0))))))))
-        (if (or (not (fx= (c-install-stop-sig 2 0) 0))
-                (not (fx= (c-install-stop-sig 15 0) 0)))
+        (if (or (not (fx= (install-stop-sig 2 0) 0))
+                (not (fx= (install-stop-sig 15 0) 0)))
           (progn
             (print-err (cat "kvm_boot: sigaction SIGINT/SIGTERM: " (err-str (c-errno))))
             (if (not (fx= saved 0)) (c-tcsetattr 0 0 orig-tio) nil)
@@ -411,7 +479,7 @@
           (st (ffi-alloc-buf 32)))
       (if (or (fx< fd 0) (= st 0))
         (progn (if (not (= st 0)) (ffi-free-buf st 32) nil) -1)
-        (let* ((sr (c-stat-info "" fd st))
+        (let* ((sr (stat-info "" fd st))
                (sz (if (fx= sr 0) (ffi-read-u64 st 24) -1))
                (_ (ffi-free-buf st 32)))
           (if (or (not (fx= sr 0)) (not (= sz len))) -1 (pread-loop fd buf 0 len 0))))))

@@ -1,0 +1,19 @@
+;;; examples/alien_os/desktop_hw/desktop_hw_vmm_atomics.aln -- Freestanding --strict-unpriv
+;;; Typed Alien-S 64-bit checked atomic slice leaves linked into the Linux /dev/kvm VMM
+;;; (desktop_hw_vmm) for race-free main-thread <-> SNAP-pthread atomic coordination
+;;; (active_sak_gen, snap_post_load_hits, snap_stop).
+
+;; Freestanding --strict-unpriv 64-bit atomic slice operations (3 leaves).
+(def xa-dhw-vmm-atomics-src ()
+  '(;; Acquire 64-bit atomic load at 8-byte aligned byte offset off inside buf.
+    (def dhw_vmm_atomic_load_acq ((buf (slice u8)) (off i64)) -> i64
+      (return (atomic-load-acq-u64 buf off)))
+
+    ;; Release 64-bit atomic store of val at 8-byte aligned byte offset off inside buf.
+    (def dhw_vmm_atomic_store_rel ((buf (slice u8 mut)) (off i64) (val i64)) -> i64
+      (atomic-store-rel-u64! buf off val)
+      (return 0))
+
+    ;; Seq-cst 64-bit atomic fetch-add of delta at 8-byte aligned byte offset off; returns prior value.
+    (def dhw_vmm_atomic_xadd ((buf (slice u8 mut)) (off i64) (delta i64)) -> i64
+      (return (atomic-xadd-u64! buf off delta)))))
