@@ -1317,16 +1317,19 @@
      (keep-wall-entries (cdr xs) pfx bad-m (cons (car xs) acc)))
     (t (keep-wall-entries (cdr xs) pfx bad-m acc))))
 
-;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, and pc_lib_os_rss_solo.
+;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, and tools_loc_scope.
 (def- enrich-provenance ((prov0 any) (st any)) -> any
   (let* ((s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
          (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
          (prov2 (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
                   (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples"))))
-                  prov1)))
-    (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb")
-      (put prov2 "pc_lib_os_rss_solo" t)
-      prov2)))
+                  prov1))
+         (prov3 (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb")
+                  (put prov2 "pc_lib_os_rss_solo" t)
+                  prov2)))
+    (if (has (get st "samples") "size.tools.loc")
+      (put prov3 "tools_loc_scope" "multi-lang")
+      prov3)))
 
 ;; Prints summary, writes JSON v2 report with provenance (when not already written), and returns exit status.
 (def- finish ((cfg any) (b any) (o any) (st any) (rows (list any)) (t0 i64) (exp-n i64)
