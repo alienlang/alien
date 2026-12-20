@@ -29,6 +29,7 @@
     stageresult-dropped-pks
     CkptStartResult ckptstartresult-engine ckptstartresult-seg-name ckptstartresult-seg-bytes
     ckptstartresult-target-slot ckptstartresult-manifest-gen ckptstartresult-manifest-bytes
+    ckptstartresult-new-log-name ckptstartresult-new-log-header
     RotateStartResult rotatestartresult-engine rotatestartresult-log-name rotatestartresult-log-header
     rotatestartresult-target-slot rotatestartresult-manifest-gen rotatestartresult-manifest-bytes
     ManifestPubResult manifestpubresult-engine manifestpubresult-obsolete-files
@@ -39,7 +40,7 @@
     eng-stage-write eng-stage-write-drops-vcache eng-stage-write-parts-vcache eng-stage-write-nofb-vcache
     eng-stage-custom-frame eng-stage-custom-frame-vcache eng-stage-custom-frame-drops-vcache
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
-    eng-rotate-start eng-ckpt-start eng-ckpt-start-v2-vcache eng-ckpt-seg-written eng-ckpt-abandon
+    eng-rotate-start eng-ckpt-start eng-ckpt-start-v2-vcache eng-ckpt-start-v2-vcache-rot eng-ckpt-seg-written eng-ckpt-abandon
     eng-on-manifest-published eng-on-manifest-published-rebase eng-validate-ckpt-row-view
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
     eng-migrate-add-nullable-col eng-load-row-segment
@@ -156,7 +157,8 @@
     (PubCkpt (gen i64) (target-slot i64) (ckpt-id i64) (seg-name str) (seg-bytes i64) (seg-written bool)
       (new-cut i64) (ckpt-schema-fp str) (ckpt-schema-ver i64) (new-logs (list sg/LogEntry))
       (new-segs (list sg/SegEntry)) (new-log-sizes (map i64 i64)) (obs-files (list str)) (obs-seg-bytes i64)
-      (obs-log-bytes i64) (retain-closed-bytes i64) (pinned-snap-bytes i64) (seg-fmt i64))
+      (obs-log-bytes i64) (retain-closed-bytes i64) (pinned-snap-bytes i64) (seg-fmt i64)
+      (cut-log-seq i64) (cut-log-salt str))
     (PubRotate (gen i64) (target-slot i64) (new-seq i64) (new-salt str) (new-log-name str)
       (new-logs (list sg/LogEntry)) (new-log-sizes (map i64 i64)) (closed-log-bytes i64)))
 
@@ -243,7 +245,8 @@
   ;; Output of `eng-stage-write` and `eng-migrate-add-nullable-col`.
   (struct StageResult (engine Engine) (lsn i64) (frame-bytes str) (flush-before-publish bool) (dropped-pks (list (pair i64 i64))))
   ;; Output of `eng-ckpt-start` (shell writes seg-bytes, calls eng-ckpt-seg-written, writes manifest, acks gen).
-  (struct CkptStartResult (engine Engine) (seg-name str) (seg-bytes str) (target-slot i64) (manifest-gen i64) (manifest-bytes str))
+  (struct CkptStartResult (engine Engine) (seg-name str) (seg-bytes str) (target-slot i64) (manifest-gen i64)
+    (manifest-bytes str) (new-log-name str) (new-log-header str))
   ;; Output of `eng-rotate-start` (shell writes log-header, writes manifest, calls eng-on-manifest-published).
   (struct RotateStartResult (engine Engine) (log-name str) (log-header str) (target-slot i64) (manifest-gen i64) (manifest-bytes str))
   ;; Output of `eng-on-manifest-published` (obsolete files now safe to delete on disk).
@@ -310,7 +313,7 @@
         (if (fx< nxt 0) -1 (sum-staged-retained (cdr xs) nxt)))))
   ;; Pending checkpoint heap charges: returns (pinned-snap-bytes . encode-transient-bytes); both release on write.
   (def- pending-ckpt-heap ((pp PendingPub)) -> (pair i64 i64)
-    (match pp ((PubCkpt _ _ _ _ sb written _ _ _ _ _ _ _ _ _ _ pinned _) (if written (cons 0 0) (cons pinned sb))) (_ (cons 0 0))))
+    (match pp ((PubCkpt _ _ _ _ sb written _ _ _ _ _ _ _ _ _ _ pinned _ _ _) (if written (cons 0 0) (cons pinned sb))) (_ (cons 0 0))))
 
   ;; Construct updated HeapLedger with explicit extra retained snapshot bytes (e.g. unconfirmed RO replay dur-snap)
   ;; and verify `heap-used + extra-peak <= budget - gc-headroom`.
@@ -774,8 +777,9 @@
   ;; Fold max ckpt-est over staged entries (100% tail-recursive).
   (def- max-ckpt-staged ((xs (list StagedEntry)) (acc i64)) -> i64
     (if (null xs) acc (let ((c (stagedentry-ckpt-est (car xs)))) (max-ckpt-staged (cdr xs) (if (fx> c acc) c acc)))))
-  ;; True iff pending-pub is a pending log rotation (blocks staging writes until new log manifest publishes).
-  (def- pub-rotate-pending-p ((pp PendingPub)) -> bool (match pp ((PubRotate _ _ _ _ _ _ _ _) t) (_ nil)))
+  ;; True iff pending-pub rotates the active log (PubRotate or PubCkpt with cut-log-seq > 0; blocks staging writes).
+  (def- pub-rotate-pending-p ((pp PendingPub)) -> bool
+    (match pp ((PubRotate _ _ _ _ _ _ _ _) t) ((PubCkpt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ cseq _) (fx> cseq 0)) (_ nil)))
 
   ;; Shared frame-staging core enforcing staging/normal-window, heap, and storage-reserve admission (non-acyclic).
   (def- stage-frame-ready-len ((eng Engine) (next-snap DbSnap) (rep-bytes i64) (drops (list (pair i64 i64)))
@@ -1206,130 +1210,123 @@
                (vv/make-vblkresult (vv/vblkresult-vcache rs) d1 (vv/vblkresult-corrupt-id rs) (res/Err (map-codec-err e))))
               ((res/Ok _) (sweep-tbls-ckpt-vc (cdr tids) tbls (vv/vblkresult-vcache rs) d1))))))))
 
-  ;; Private worker for eng-ckpt-start-v2-vcache (closed-world non-acyclic worker preventing duplicate specialization).
-  (def- ckpt-v2-w ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
+  ;; Private worker for eng-ckpt-start-v2-vcache (optional rot-seq/rot-salt atomically cuts over covered active WAL).
+  (def- ckpt-v2-w ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str))
       -> (vv/VblkResult (res/Result CkptStartResult EngErr))
-    (let ((vc0 (engine-vcache eng))
-          (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override)))
+    (let* ((vc0 (engine-vcache eng)) (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override))
+           (rot-bad (and (fx> rot-seq 0)
+                         (or (fx<= rot-seq (engine-last-log-seq eng)) (not (dbt/db-u60-valid-p rot-seq))
+                             (not (fx= (len rot-salt) 8)) (rc/salt-in-logs-p (engine-listed-logs eng) rot-salt)))))
       (cond
-        ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override))
+        ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt))
         ((engine-poisoned eng) (eng-vblk-err vc0 nil nil (EngPoisoned)))
         ((engine-read-only eng) (eng-vblk-err vc0 nil nil (EngReadOnly)))
-        ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t))
-             (ad/storageledger-ckpt-active (engine-storage-ledger eng)))
+        ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (ad/storageledger-ckpt-active (engine-storage-ledger eng)))
          (eng-vblk-err vc0 nil nil (EngInvalidState)))
         ((or (fx<= ckpt-id (engine-last-ckpt-id eng)) (not (dbt/db-u60-valid-p ckpt-id)) (fx< free-bytes 0)
-             (and (not (fx= eff-fmt 1)) (not (fx= eff-fmt 2))))
-         (eng-vblk-err vc0 nil nil (EngBadArg)))
+             (and (not (fx= eff-fmt 1)) (not (fx= eff-fmt 2))) rot-bad) (eng-vblk-err vc0 nil nil (EngBadArg)))
         ((fx>= (engine-manifest-gen eng) (dbt/DB-U60-MAX)) (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded)))
         (t
          (let* ((dsnap (engine-dur-snap eng)) (cut (engine-durable-frontier eng))
+                (eff-rot (if (and (fx> rot-seq 0) (fx= cut (engine-published-lsn eng)) (null (engine-staged eng))
+                                  (null (engine-pub-unflushed eng)) (fx< cut (dbt/DB-U60-MAX))
+                                  (fx> (ad/storageledger-active-log-bytes (engine-storage-ledger eng)) (lg/ADML-HEADER-BYTES)))
+                           rot-seq 0))
                 (est0 (snap-ckpt-est-for-fmt dsnap eff-fmt))
+                (est-w (if (or (fx< est0 0) (fx<= eff-rot 0)) est0 (cd/add-u60 est0 (lg/ADML-HEADER-BYTES))))
                 (pinned0 (if (fx= cut (engine-published-lsn eng)) 0 (dbsnap-total-live-bytes dsnap)))
                 (pre-pk (if (fx< est0 0) -1 (cd/add-u60 pinned0 est0)))
                 (tids (map-keys (dbsnap-tables dsnap))) (srcs (build-ckpt-srcs tids (dbsnap-tables dsnap) nil)))
-           (if (or (fx< est0 0) (fx< pre-pk 0))
-             (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded))
-             (bind (new-logs0 _ol0 _olb0 _rc0 _nlsz0)
-                   (rc/split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng) nil nil 0 0 (map))
-               (if (fx> (len new-logs0) (ad/ADMIT-MAX-OP-LOGS))
+           (if (or (fx< est-w 0) (fx< pre-pk 0)) (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded))
+             (bind (new-logs0 _ol0 _olb0 _rc0 _nlsz0 _nln0 _nlh0)
+                   (rc/split-logs-for-ckpt (engine-listed-logs eng) cut (engine-log-sizes eng) eff-rot rot-salt)
+               (if (or (null new-logs0) (fx> (len new-logs0) (ad/ADMIT-MAX-OP-LOGS)))
                  (eng-vblk-err vc0 nil nil (EngAdmitMaintenanceRequired))
                  (match (check-and-build-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                               (engine-pub-unflushed eng) (engine-staged eng) (PubNone) pre-pk)
                    ((res/Err e) (eng-vblk-err vc0 nil nil e))
                    ((res/Ok _)
-                    (match (ad/admit-start-ckpt (engine-storage-ledger eng) free-bytes est0
-                                                (fx+ (len (engine-listed-segs eng)) 1))
+                    (match (ad/admit-start-ckpt (engine-storage-ledger eng) free-bytes est-w (fx+ (len (engine-listed-segs eng)) 1))
                       ((res/Err e) (eng-vblk-err vc0 nil nil (map-admit-err e)))
                       ((res/Ok _)
                        (let ((sw (sweep-tbls-ckpt-vc tids (dbsnap-tables dsnap) vc0 nil)))
                          (match (vv/vblkresult-val sw)
-                           ((res/Err e)
-                            (eng-vblk-err (vv/vblkresult-vcache sw) (vv/vblkresult-dirty sw)
-                                          (vv/vblkresult-corrupt-id sw) e))
+                           ((res/Err e) (eng-vblk-err (vv/vblkresult-vcache sw) (vv/vblkresult-dirty sw) (vv/vblkresult-corrupt-id sw) e))
                            ((res/Ok _)
                             (let* ((vc1 (vv/vblkresult-vcache sw)) (d1 (vv/vblkresult-dirty sw))
-                                   (rm (rsv/row-seg-encode-adms-ckpt-vcache
-                                         (dbsnap-schema-bytes dsnap) srcs (dbsnap-schema-fp dsnap)
-                                         (dbsnap-schema-version dsnap) cut ckpt-id eff-fmt vc1))
+                                   (rm (rsv/row-seg-encode-adms-ckpt-vcache (dbsnap-schema-bytes dsnap) srcs
+                                         (dbsnap-schema-fp dsnap) (dbsnap-schema-version dsnap) cut ckpt-id eff-fmt vc1))
                                    (d2 (or d1 (vv/vblkresult-dirty rm))))
                               (match (vv/vblkresult-val rm)
-                                ((res/Err e)
-                                 (eng-vblk-err (vv/vblkresult-vcache rm) d2 (vv/vblkresult-corrupt-id rm)
-                                               (map-codec-err e)))
+                                ((res/Err e) (eng-vblk-err (vv/vblkresult-vcache rm) d2 (vv/vblkresult-corrupt-id rm) (map-codec-err e)))
                                 ((res/Ok seg-b)
                                  (let ((vc2 (vv/vblkresult-vcache rm)))
                                    (vv/make-vblkresult vc2 d2 nil
-                                     (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2)))))))))))))))))))))
+                                     (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2 eff-rot rot-salt)))))))))))))))))))))
   ;; Phase 1 of checkpoint threading VblkResult (partial vcache + exact corrupt-id on sweep/merge failure).
-  (def eng-ckpt-start-v2-vcache ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
+  (def eng-ckpt-start-v2-vcache ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64)) -> (vv/VblkResult (res/Result CkptStartResult EngErr))
+    (ckpt-v2-w eng ckpt-id free-bytes fmt-override 0 ""))
+  ;; Phase 1 of checkpoint with optional atomic active-log cutover (reclaims covered active WAL in 1 manifest write).
+  (def eng-ckpt-start-v2-vcache-rot ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str))
       -> (vv/VblkResult (res/Result CkptStartResult EngErr))
-    (ckpt-v2-w eng ckpt-id free-bytes fmt-override))
-
-  ;; Phase 1 of checkpoint with optional explicit seg-format override (0 = use Engine.seg-format, 1 = v1, 2 = v2).
-  (def- eng-ckpt-start-v2 ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64))
-      -> (res/Result CkptStartResult EngErr)
-    (vv/vblkresult-val (ckpt-v2-w eng ckpt-id free-bytes fmt-override)))
-
+    (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt))
   ;; Finalize eng-ckpt-start-v2 after segment encoding (non-acyclic: keeps 1 copy at -O2).
   (def- finish-ckpt-start ((eng Engine) (dsnap DbSnap) (cut i64) (ckpt-id i64) (free-bytes i64) (eff-fmt i64)
-                           (seg-b str) (vc vv/VerifiedCache)) -> (res/Result CkptStartResult EngErr)
-    (if (fx< (len seg-b) 0)
-      (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc)
-      (let* ((sbytes (len seg-b))
-             (scrc (bytes-u32-at seg-b (fx- sbytes (sg/ADMS-TRAILER-BYTES))))
+                           (seg-b str) (vc vv/VerifiedCache) (eff-rot i64) (rot-salt str)) -> (res/Result CkptStartResult EngErr)
+    (if (fx< (len seg-b) 0) (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc eff-rot rot-salt)
+      (let* ((sbytes (len seg-b)) (scrc (bytes-u32-at seg-b (fx- sbytes (sg/ADMS-TRAILER-BYTES))))
              (sname (sl/dbm-cat3 "seg-" (cd/u60-to-dec ckpt-id) "-0.adms"))
              (new-se (sg/make-segentry (sg/SEG-KIND-ROWS) sname sbytes scrc cut 0 0)))
         (bind (gen-segs obs-segs obs-seg-bytes) (rc/split-replaced-segs (engine-listed-segs eng) nil nil 0)
           (let* ((new-segs (rc/append-seg-end gen-segs new-se nil))
                  (new-vers (sg/seg-vers-update-for-segs new-segs (engine-listed-seg-vers eng) sname eff-fmt))
                  (new-ff (sg/compute-feat-flags new-segs new-vers)))
-            (bind (new-logs obs-logs obs-log-bytes ret-closed new-lsz)
-                  (rc/split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng) nil nil 0 0 (map))
-              (if (fx> (len new-logs) (ad/ADMIT-MAX-OP-LOGS))
-                (eng-err (EngAdmitMaintenanceRequired))
+            (bind (new-logs obs-logs obs-log-bytes ret-closed new-lsz nln nlh)
+                  (rc/split-logs-for-ckpt (engine-listed-logs eng) cut (engine-log-sizes eng) eff-rot rot-salt)
+              (if (or (null new-logs) (fx> (len new-logs) (ad/ADMIT-MAX-OP-LOGS))) (eng-err (EngAdmitMaintenanceRequired))
                 (let* ((new-gen (fx+ (engine-manifest-gen eng) 1)) (tgt-slot (fx- 1 (engine-selected-slot eng)))
                        (obs-all (rc/append-str-lists obs-segs obs-logs))
-                       (pinned (if (fx= cut (engine-published-lsn eng))
-                                 0
+                       (pinned (if (fx= cut (engine-published-lsn eng)) 0
                                  (let ((dt (dbsnap-tables dsnap))) (sum-tables-heap-live (map-keys dt) dt nil 0))))
                        (cfp (dbsnap-schema-fp dsnap)) (cver (dbsnap-schema-version dsnap))
+                       (aseq (if (fx> eff-rot 0) eff-rot (engine-active-log-seq eng)))
+                       (asalt (if (fx> eff-rot 0) rot-salt "")) (lseq (if (fx> eff-rot 0) eff-rot (engine-last-log-seq eng)))
+                       (eff-fb (if (fx> eff-rot 0)
+                                 (if (fx>= free-bytes (lg/ADML-HEADER-BYTES)) (fx- free-bytes (lg/ADML-HEADER-BYTES)) -1)
+                                 free-bytes))
                        (pp (PubCkpt new-gen tgt-slot ckpt-id sname sbytes nil cut cfp cver new-logs new-segs
-                                    new-lsz obs-all obs-seg-bytes obs-log-bytes ret-closed pinned eff-fmt))
+                                    new-lsz obs-all obs-seg-bytes obs-log-bytes ret-closed pinned eff-fmt eff-rot asalt))
                        (m (sg/make-manifest-feat new-gen (engine-dur-mode eng) (engine-dur-class eng)
-                                                 (engine-heap-budget eng) cfp cver cut cut
-                                                 (engine-active-log-seq eng) nil new-segs new-logs new-ff)))
-                  (match (sg/admn-encode m)
-                    ((res/Err _) (eng-err (EngInvariantErr)))
+                                                 (engine-heap-budget eng) cfp cver cut cut aseq nil new-segs new-logs new-ff)))
+                  (match (sg/admn-encode m) ((res/Err _) (eng-err (EngInvariantErr)))
                     ((res/Ok mb)
                      (match (check-and-build-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                                   (engine-pub-unflushed eng) (engine-staged eng) pp 0)
                        ((res/Err e) (eng-err e))
                        ((res/Ok hl1)
-                        (match (ad/admit-start-ckpt (engine-storage-ledger eng) free-bytes sbytes (len new-segs))
-                          ((res/Err e) (eng-err (map-admit-err e)))
-                          ((res/Ok sl1)
-                           (match (ad/ledger-dispatch-ckpt-step sl1 sbytes)
-                             ((res/Err e) (eng-err (map-admit-err e)))
-                             ((res/Ok sl2)
-                              (let ((eng1 (eng-with-pp-meta eng ckpt-id (engine-last-log-seq eng) pp sl2 hl1
-                                                            (vv/eng-v2-with-vcache (engine-v2 eng) vc))))
-                                (res/Ok (make-ckptstartresult eng1 sname seg-b tgt-slot new-gen mb)))))))))))))))))))
-
+                        (if (fx< eff-fb 0) (eng-err (EngAdmitStorageFull))
+                          (match (ad/admit-start-ckpt (engine-storage-ledger eng) eff-fb sbytes (len new-segs))
+                            ((res/Err e) (eng-err (map-admit-err e)))
+                            ((res/Ok sl1)
+                             (match (ad/ledger-dispatch-ckpt-step sl1 sbytes) ((res/Err e) (eng-err (map-admit-err e)))
+                               ((res/Ok sl2)
+                                (res/Ok (make-ckptstartresult (eng-with-pp-meta eng ckpt-id lseq pp sl2 hl1
+                                                                (vv/eng-v2-with-vcache (engine-v2 eng) vc))
+                                                              sname seg-b tgt-slot new-gen mb nln nlh)))))))))))))))))))
   ;; Phase 1 of checkpoint using Engine.seg-format (backwards-compatible 3-arg entrypoint).
   (def eng-ckpt-start ((eng Engine) (ckpt-id i64) (free-bytes i64)) -> (res/Result CkptStartResult EngErr)
-    (eng-ckpt-start-v2 eng ckpt-id free-bytes 0))
+    (vv/vblkresult-val (ckpt-v2-w eng ckpt-id free-bytes 0 0 "")))
 
   ;; Phase 2 of checkpoint: shell reports the checkpoint segment file settled on disk.
   (def eng-ckpt-seg-written ((eng Engine)) -> (res/Result Engine EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt gen ts cid sn sb written cut cfp cver nlogs nsegs nlsz obs osb olb ret pin sfmt)
+        ((PubCkpt gen ts cid sn sb written cut cfp cver nlogs nsegs nlsz obs osb olb ret pin sfmt cseq csalt)
          (if written (eng-err (EngInvalidState))
            (match (ad/ledger-ckpt-step-done (engine-storage-ledger eng) sb)
              ((res/Err e) (eng-err (map-admit-err e)))
              ((res/Ok sl1)
-              (let* ((pp1 (PubCkpt gen ts cid sn sb t cut cfp cver nlogs nsegs nlsz obs osb olb ret pin sfmt))
+              (let* ((pp1 (PubCkpt gen ts cid sn sb t cut cfp cver nlogs nsegs nlsz obs osb olb ret pin sfmt cseq csalt))
                      (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                           (engine-pub-unflushed eng) (engine-staged eng) pp1)))
                 (res/Ok (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) pp1 sl1 hl1)))))))
@@ -1339,14 +1336,16 @@
   (def eng-ckpt-abandon ((eng Engine)) -> (res/Result ManifestFailResult EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt _ _ _ sn _ written _ _ _ _ _ _ _ _ _ _ _ _)
+        ((PubCkpt _ _ _ sn _ written _ _ _ _ _ _ _ _ _ _ _ _ cseq _)
          (match (ad/ledger-abandon-ckpt (engine-storage-ledger eng))
            ((res/Err e) (eng-err (map-admit-err e)))
            ((res/Ok sl1)
             (let* ((hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
                                         (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
-                   (eng1 (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) (PubNone) sl1 hl1)))
-              (res/Ok (make-manifestfailresult eng1 (if written (list sn) nil)))))))
+                   (eng1 (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) (PubNone) sl1 hl1))
+                   (obs0 (if (fx> cseq 0) (list (sl/dbm-cat3 "log-" (cd/u60-to-dec cseq) ".adml")) nil))
+                   (obs1 (if written (cons sn obs0) obs0)))
+              (res/Ok (make-manifestfailresult eng1 obs1))))))
         (_ (eng-err (EngInvalidState))))))
 
   ;; True iff any table in tbls holds a host-mapped RowSegView (100% tail-recursive).
@@ -1375,7 +1374,7 @@
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt)
+        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt _ _)
          (let ((se (rc/find-seg-by-name nsegs sn)))
            (cond
              ((or (not (equal nm sn)) (null se)) (res/Err (EngBadArg)))
@@ -1424,24 +1423,31 @@
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       (t (match (engine-pending-pub eng)
            ((PubNone) (eng-err (EngInvalidState)))
-           ((PubCkpt pgen ts _ sn sb written cut cfp cver nlogs nsegs nlsz obs osb olb ret _ sfmt)
+           ((PubCkpt pgen ts _ sn sb written cut cfp cver nlogs nsegs nlsz obs osb olb ret _ sfmt cseq csalt)
             (cond
               ((not (fx= gen pgen)) (eng-err (EngBadArg)))
               ((not written) (eng-err (EngInvalidState)))
-              (t (match (ad/ledger-complete-ckpt (engine-storage-ledger eng) (len nlogs) (len nsegs) (fx+ osb olb) ret sb)
-                   ((res/Err e) (eng-err (map-admit-err e)))
-                   ((res/Ok sl1)
-                    (let* ((aseq (engine-active-log-seq eng)) (nlsz1 (put nlsz aseq (get-or (engine-log-sizes eng) aseq 0)))
-                           (next-flsn (if (fx>= cut (engine-rebuild-fence-lsn eng)) 0 (engine-rebuild-fence-lsn eng)))
-                           (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
-                                                (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
-                           (new-vers (sg/seg-vers-update-for-segs nsegs (engine-listed-seg-vers eng) sn sfmt))
-                           (v2n (vv/eng-v2-with-manifest-vers (engine-v2 eng) (sg/compute-feat-flags nsegs new-vers) new-vers))
-                           (eng1 (eng-upd-lay eng next-flsn cut cfp cver pgen ts (engine-last-ckpt-id eng)
-                                              (engine-last-log-seq eng) (PubNone) (engine-pub-snap eng)
-                                              (engine-dur-snap eng) (engine-staged-head-snap eng) aseq
-                                              (engine-active-log-salt eng) nlogs nsegs nlsz1 sl1 hl1 v2n)))
-                      (res/Ok (make-manifestpubresult eng1 obs))))))))
+              ((and (fx> cseq 0) (or (not (fx= (engine-published-lsn eng) cut)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))))
+               (eng-err (EngInvariantErr)))
+              (t (let* ((new-ab (if (fx> cseq 0) (lg/ADML-HEADER-BYTES)
+                                  (ad/storageledger-active-log-bytes (engine-storage-ledger eng)))))
+                   (match (ad/ledger-complete-ckpt-with-log (engine-storage-ledger eng) (len nlogs) (len nsegs)
+                                                            (fx+ osb olb) ret sb new-ab)
+                     ((res/Err e) (eng-err (map-admit-err e)))
+                     ((res/Ok sl1)
+                      (let* ((aseq (if (fx> cseq 0) cseq (engine-active-log-seq eng)))
+                             (asalt (if (fx> cseq 0) csalt (engine-active-log-salt eng)))
+                             (nlsz1 (if (fx> cseq 0) nlsz (put nlsz aseq (get-or (engine-log-sizes eng) aseq 0))))
+                             (next-flsn (if (fx>= cut (engine-rebuild-fence-lsn eng)) 0 (engine-rebuild-fence-lsn eng)))
+                             (hl1 (recompute-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
+                                                  (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
+                             (new-vers (sg/seg-vers-update-for-segs nsegs (engine-listed-seg-vers eng) sn sfmt))
+                             (v2n (vv/eng-v2-with-manifest-vers (engine-v2 eng) (sg/compute-feat-flags nsegs new-vers) new-vers))
+                             (eng1 (eng-upd-lay eng next-flsn cut cfp cver pgen ts (engine-last-ckpt-id eng)
+                                                (engine-last-log-seq eng) (PubNone) (engine-pub-snap eng)
+                                                (engine-dur-snap eng) (engine-staged-head-snap eng) aseq
+                                                asalt nlogs nsegs nlsz1 sl1 hl1 v2n)))
+                        (res/Ok (make-manifestpubresult eng1 obs)))))))))
            ((PubRotate pgen ts nseq nsalt _ nlogs nlsz closed-b)
             (if (not (fx= gen pgen)) (eng-err (EngBadArg))
               (match (ad/ledger-rotate (engine-storage-ledger eng) (lg/ADML-HEADER-BYTES) closed-b)
@@ -1459,7 +1465,7 @@
   (def eng-on-manifest-failed ((eng Engine) (gen i64)) -> (res/Result ManifestFailResult EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
       (let ((pgen (match (engine-pending-pub eng)
-                    ((PubNone) -1) ((PubCkpt g _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) g) ((PubRotate g _ _ _ _ _ _ _) g))))
+                    ((PubNone) -1) ((PubCkpt g _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) g) ((PubRotate g _ _ _ _ _ _ _) g))))
         (cond
           ((fx< pgen 0) (eng-err (EngInvalidState)))
           ((not (fx= gen pgen)) (eng-err (EngBadArg)))
