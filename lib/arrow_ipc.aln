@@ -14,7 +14,7 @@
           File open-file open-file-limited file-schema file-meta file-version file-batch-count file-dictionary-count
           file-batch file-batch-limited file-table file-table-structural
           read-ipc read-ipc-limited read-ipc-structural read-ipc-structural-limited
-          validate-table validate-table-full file? stream-schema-only
+          validate-table validate-table-full validate-dict-chunks file? stream-schema-only
           valid? null-count int-at uint-at float-at float-bits bool-at bytes-at bytes-span decimal-at list-span
           child dict-index dict-value float-column)
 
@@ -411,7 +411,7 @@
                      (let ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev cs tot vf)))))
                        (if (fx= start (len cs))
                          (r/Ok (cons rest seen1))
-                         (r/Ok (cons (cons (TCChunks vf cs start nd) rest) seen1)))))))))))
+                         (r/Ok (cons (cons (TCChunks vf cs start (fx- nd 1)) rest) seen1)))))))))))
 
   ;; Iteratively validates queued schema/array/dict-chunk work items in O(1) stack.
   (def- tbl-check-loop ((stk (list TblCheckWork)) (utf8-full? bool) (seen (map int rd/DictSeen)))
@@ -432,15 +432,51 @@
                (ok-let ((nxt (tbl-check-one vf (at cs i) (fx+ depth 1) t utf8-full? t1 seen)))
                  (tbl-check-loop (car nxt) utf8-full? (cdr nxt))))))))))
 
-  ;; Validates every batch against schema sc (column count, field types, batch/column lengths, and deduplicated dict chunks).
+  ;; True when flds is the identity permutation [0, 1, ..., len(flds) - 1] (zero-alloc fast path).
+  (def- tbl-fields-identity? ((flds (vec i64)) (i i64)) -> bool
+    (or (fx>= i (len flds))
+        (let ((fi (at flds i)))
+          (and (fixnump fi) (fx= fi i) (tbl-fields-identity? flds (fx+ i 1))))))
+
+  ;; True when every field index in flds is a fixnum, distinct, and in [0, nf).
+  (def- tbl-fields-ok? ((flds (vec i64)) (i i64) (nf i64) (seen (map i64 bool))) -> bool
+    (if (fx>= i (len flds))
+      t
+      (let ((fi (at flds i)))
+        (if (or (not (fixnump fi)) (fx< fi 0) (fx>= fi nf) (has seen fi))
+          nil
+          (tbl-fields-ok? flds (fx+ i 1) nf (put seen fi t))))))
+
+  ;; Reorders schema fields fs according to validated batch field indices flds so cols[i] matches fs[flds[i]].
+  (def- tbl-fields-select ((fs (vec m/Field)) (flds (vec i64)) (i i64) (acc (list m/Field))) -> (vec m/Field)
+    (if (fx>= i (len flds))
+      (apply vec (reverse acc))
+      (tbl-fields-select fs flds (fx+ i 1) (cons (at fs (at flds i)) acc))))
+
+  ;; Validates dictionary chunks cs[start..len) against value field vf at nesting depth d, threading DictSeen cache
+  ;; seen in O(1) stack so nested dictionaries validate in O(C) rather than O(C^2).
+  (def validate-dict-chunks ((vf m/Field) (cs (vec m/Array)) (start i64) (depth i64)
+                             (seen (map int rd/DictSeen))) -> (r/Result (map int rd/DictSeen) str)
+    (cond
+      ((or (fx< start 0) (fx< depth 0)) (r/Err "arrow: invalid dictionary validation range"))
+      ((fx>= start (len cs)) (r/Ok seen))
+      (t (tbl-check-loop (list (TCChunks vf cs start depth)) nil seen))))
+
+  ;; Validates every batch against schema sc (column count, distinct field indices in [0, nf), schema field match per
+  ;; flds[i], batch/column lengths, and deduplicated dict chunks).
   (def- validate-batch-trees ((sc m/Schema) (bs (list m/Batch)) (utf8-full? bool)
                               (seen (map int rd/DictSeen))) -> (r/Result bool str)
     (if (null bs) (r/Ok t)
-      (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (m/batch-columns b)) (n (m/batch-length b)))
-        (cond ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
+      (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (m/batch-columns b))
+             (flds (m/batch-fields b)) (n (m/batch-length b)) (nf (len fs))
+             (id? (and (fx= (len flds) nf) (tbl-fields-identity? flds 0))))
+        (cond ((not (fx= (len cs) nf)) (r/Err "arrow: batch column count does not match the schema"))
+              ((and (not id?) (or (not (fx= (len flds) nf)) (not (tbl-fields-ok? flds 0 nf (map)))))
+               (r/Err "arrow: batch field indices do not match the schema"))
               ((or (fx< n 0) (not (tbl-lengths-ok? cs 0 n))) (r/Err "arrow: column length differs from the batch length"))
-              (t (ok-let ((seen1 (tbl-check-loop (list (TCKids fs cs 0 0 nil)) utf8-full? seen)))
-                   (validate-batch-trees sc (cdr bs) utf8-full? seen1)))))))
+              (t (let ((efs (if id? fs (tbl-fields-select fs flds 0 nil))))
+                   (ok-let ((seen1 (tbl-check-loop (list (TCKids efs cs 0 0 nil)) utf8-full? seen)))
+                     (validate-batch-trees sc (cdr bs) utf8-full? seen1))))))))
 
   ;; Runs full validation (schema validity, schema match, batch/column lengths, structural invariants, deduplicated
   ;; dictionary chunks, monotonic offsets, and dictionary index bounds) over every batch of a Table.
