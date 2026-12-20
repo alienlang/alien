@@ -142,6 +142,34 @@ struct consent_bind {
     u8 photo_cid[32];
 };
 
+_Static_assert(sizeof(struct consent_ticket) == 160, "consent_ticket ABI mismatch with capstone_boot_leaves.aln");
+_Static_assert(sizeof(struct consent_bind) == 112, "consent_bind ABI mismatch with capstone_boot_leaves.aln");
+_Static_assert(CONSENT_TICKET_CAP == 16, "CONSENT_TICKET_CAP ABI mismatch with capstone_boot_leaves.aln");
+_Static_assert(U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull &&
+                   G_BOOT_INFO_FLAG_CAPSTONE == 1u && G_BOOT_INFO_FLAG_TPM == 4u,
+               "Boot/heap constants ABI mismatch with capstone_boot_leaves.aln");
+
+/* Freestanding Typed Alien-S Stage-1 Boot & Cap32 leaves (capstone_boot_leaves.aln). */
+extern i64 kcap_leaf_cticket_req_ok(const u8 *req, i64 rlen, i64 confirm_ms);
+extern i64 kcap_leaf_cticket_alloc(u8 *tbl, i64 tlen, i64 confirm_ms);
+extern i64 kcap_leaf_cticket_fill(u8 *tk, i64 tlen, const u8 *req, i64 rlen, const u8 *meta, i64 mlen);
+extern i64 kcap_leaf_cap32_find_free(const u8 *tbl, i64 tlen, const u8 *binds, i64 blen, i64 now_ms);
+extern i64 kcap_leaf_fill_consent_bind(u8 *cb, i64 clen, const u8 *tk, i64 tlen);
+extern i64 kcap_leaf_fill_egress_snap(u8 *snap, i64 slen, i64 eg_ep, i64 ev_m);
+extern i64 kcap_leaf_build_mint_args(const u8 *tk, i64 tlen, const u8 *req, i64 rlen, u8 *out, i64 olen);
+extern i64 kcap_leaf_select_aosc(const u8 *buf, i64 blen, i64 v0, i64 v1);
+extern i64 kcap_leaf_check_sigblock(const u8 *sig, i64 slen, i64 n2);
+extern i64 kcap_leaf_parse_aosu1_hdr(const u8 *buf, i64 blen, i64 n1, u8 *out, i64 olen);
+extern i64 kcap_leaf_precheck_bundles(const u8 *buf, i64 blen, const u8 *p, i64 plen);
+extern i64 kcap_leaf_build_ba_args(const u8 *uh, i64 ulen, const u8 *p, i64 plen, u8 *out, i64 olen);
+extern i64 kcap_leaf_match_policy_mode(const u8 *a, i64 alen, const u8 *d, i64 dlen);
+extern i64 kcap_leaf_check_boot_info(const u8 *bi, i64 blen, i64 req_tpm);
+extern i64 kcap_leaf_check_gpu_commit(i64 band, i64 xy, i64 wh, i64 buf_va);
+extern i64 kcap_leaf_calc_b1_us(const u8 *ns, i64 nlen, u8 *out, i64 olen);
+extern i64 kcap_leaf_slot_prefetch_plan(const u8 *sec0, i64 slen, const u8 *caps, i64 clen, u8 *out, i64 olen);
+extern i64 kcap_leaf_sig_classify(const u8 *sbuf, i64 slen, const u8 *keys, i64 klen, u8 *out, i64 olen);
+extern i64 kcap_leaf_next_bundle_row(const u8 *aosu1, i64 alen, i64 ap, u8 *out, i64 olen);
+
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
 extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
 extern u64 g_boot_id, g_next_reply_tok, g_live_egress_epoch;

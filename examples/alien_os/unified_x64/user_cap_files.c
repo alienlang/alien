@@ -42,60 +42,44 @@ static u8 g_rep[4096];
 /* ---- Replay driver ---- */
 static int replay_segment(u64 cur, u64 end, u64 *prev_seq, u64 *ckpt_pi, u64 *ckpt_pt, u64 *ckpt_id, size_t *ckpt_len,
                           int *ckpt_done) {
+    u64 rst[8] = {*prev_seq, *ckpt_pi, *ckpt_pt, *ckpt_id, (u64)*ckpt_len, (u64)*ckpt_done, g_ckpt_seq, 0};
     while (cur < end) {
         if (cur + 32ull > end || !log_read_bytes(cur, G_FRAME, 28)) return 0;
         u32 plen = u_g32(G_FRAME, 24);
         if (plen > g_max_rec_payload || cur + 32ull + plen > end) return 0;
         if (!log_read_bytes(cur, G_FRAME, 32u + plen)) return 0;
         if (afs_frame_check(G_FRAME, 32 + plen, g_max_rec_payload) != (i64)(32 + plen)) return 0;
-        u8 rt = G_FRAME[5];
-        u16 fl = u_g16(G_FRAME, 6);
-        u64 seq = u_g64(G_FRAME, 8), sid = u_g64(G_FRAME, 16);
+        rst[7] = plen;
+        i64 kind = uapp_leaf_files_replay_check(G_FRAME, (i64)(32u + plen), (u8 *)rst, sizeof rst, G_CKPT, AFS_CKPT_MAX);
+        if (kind < 0) return 0;
         const u8 *pl = G_FRAME + 28;
-        if (fl & 1u) return 0; /* encrypted records are not part of this plaintext profile */
-        if (rt != 0) {
-            if (g_ckpt_seq == 0 && *prev_seq == 0 && seq != 1) return 0;
-            if (*prev_seq > 0 && seq != *prev_seq + 1) return 0;
-            if (seq == 0 || (*ckpt_pi > 0 && rt != 4)) return 0;
-            if (rt != 4 && rt != 1 && sid < 1) return 0;
-            if (rt == 1) {
-                i64 bl = afs_blob_check(pl, plen);
-                u8 got[32];
-                if (bl < 0) return 0;
-                aosb1_leaf_cid(pl + 37, (size_t)bl, got);
-                if (!u_memeq(got, pl, 32) || !blob_index(pl, cur + 65u, (u32)bl)) return 0;
-            } else if (rt == 4) {
-                if (*ckpt_done || g_ckpt_seq == 0 || seq > g_ckpt_seq || plen < 16u) return 0;
-                u64 id = u_g64(pl, 0);
-                u32 pi = u_g32(pl, 8), pt = u_g32(pl, 12);
-                if (pt < 1 || pi >= pt || pi != *ckpt_pi || (*ckpt_pi > 0 && (id != *ckpt_id || pt != *ckpt_pt)))
-                    return 0;
-                if (((fl & 2u) != 0) != (pi + 1 == pt) || *ckpt_len + (plen - 16u) > AFS_CKPT_MAX) return 0;
-                u_memcpy(G_CKPT + *ckpt_len, pl + 16, plen - 16u);
-                *ckpt_len += plen - 16u;
-                *ckpt_id = id;
-                *ckpt_pt = pt;
-                *ckpt_pi = pi + 1;
-                if (pi + 1 == pt) {
-                    if (seq != g_ckpt_seq || !apply_checkpoint(G_CKPT, *ckpt_len)) return 0;
-                    *ckpt_done = 1;
-                    *ckpt_pi = 0;
-                }
-            } else if (seq <= g_ckpt_seq) {
-                return 0;
-            } else if (rt == 5) {
-                if (!apply_space_create(sid, pl, plen)) return 0;
-            } else if (rt == 2) {
-                if (!apply_commit(sid, pl, plen, cur)) return 0;
-            } else if (rt == 6) {
-                if (!apply_snap_op(sid, pl, plen)) return 0;
-            } else {
-                return 0;
-            }
-            *prev_seq = seq;
+        u64 seq = u_g64(G_FRAME, 8);
+        u64 sid = u_g64(G_FRAME, 16);
+        if (kind == 1) {
+            i64 bl = afs_blob_check(pl, plen);
+            u8 got[32];
+            if (bl < 0) return 0;
+            aosb1_leaf_cid(pl + 37, (size_t)bl, got);
+            if (!u_memeq(got, pl, 32) || !blob_index(pl, cur + 65u, (u32)bl)) return 0;
+        } else if (kind == 41) {
+            if (!apply_checkpoint(G_CKPT, (size_t)rst[4])) return 0;
+            rst[5] = 1;
+        } else if (kind == 5) {
+            if (!apply_space_create(sid, pl, plen)) return 0;
+        } else if (kind == 2) {
+            if (!apply_commit(sid, pl, plen, cur)) return 0;
+        } else if (kind == 6) {
+            if (!apply_snap_op(sid, pl, plen)) return 0;
         }
+        if (kind != 0) rst[0] = seq;
         cur += 32ull + plen;
     }
+    *prev_seq = rst[0];
+    *ckpt_pi = rst[1];
+    *ckpt_pt = rst[2];
+    *ckpt_id = rst[3];
+    *ckpt_len = (size_t)rst[4];
+    *ckpt_done = (int)rst[5];
     return 1;
 }
 
@@ -112,17 +96,30 @@ static int rebuild_sp3_index(void) {
 }
 
 /* Effective object policy: ObjectMeta tightened by the retained PolicyFloor (also for historical entries). */
-static void eff_policy(u64 sid, const u8 *meta, u64 *cls, u64 *sinks, u64 *fgn, u64 *pep) {
-    *cls = meta[OM_CLS];
-    *sinks = meta[OM_SINKS];
-    *fgn = meta[OM_FOREIGN];
-    *pep = u_g64(meta, OM_PEP);
+_Static_assert(OM_OID == 0u && OM_CID == 8u && OM_TYPE == 40u && OM_CLS == 42u && OM_SEALED == 43u &&
+                   OM_SINKS == 44u && OM_FOREIGN == 45u && OM_PEP == 46u && OM_OWNER == 54u && OM_SIZE == 62u,
+               "ObjectMeta offsets ABI mismatch with capstone_uapp_leaves.aln");
+static i64 eval_eff_policy(u64 sid, const u8 *meta, u32 caller, const struct cap_fs_grant_row *g, u64 req, u64 mode,
+                           u64 out[13]) {
     struct afs_floor *f = floor_get(sid, u_g64(meta, OM_OID));
-    if (f) {
-        if (f->cls > *cls) *cls = f->cls;
-        *sinks &= f->sinks;
-        if (f->foreign) *fgn = 1;
-        if (f->pep > *pep) *pep = f->pep;
+    u64 fp[13] = {
+        f ? 1ull : 0ull, f ? f->cls : 0ull, f ? f->sinks : 0ull, f ? f->foreign : 0ull, f ? f->pep : 0ull,
+        caller, g ? g->op_mask : 0ull, req, g ? g->sink_mask : 0ull, g ? g->type_mask : 0ull,
+        g ? g->max_cls : 0ull, g ? g->flags : 0ull, mode
+    };
+    return uapp_leaf_files_eff_policy(meta, 88, (const u8 *)fp, sizeof fp, (u8 *)out, 104);
+}
+_Static_assert(AFS_CKPT_MAX == 32768u, "AFS_CKPT_MAX ABI mismatch with capstone_uapp_leaves.aln");
+static void eff_policy(u64 sid, const u8 *meta, u64 *cls, u64 *sinks, u64 *fgn, u64 *pep) {
+    u64 out[13];
+    u_memset(out, 0, sizeof out);
+    if (eval_eff_policy(sid, meta, 0, 0, 0, 2, out) >= 0) {
+        *cls = out[0];
+        *sinks = out[1];
+        *fgn = out[2];
+        *pep = out[3];
+    } else {
+        *cls = *sinks = *fgn = *pep = 0;
     }
 }
 
@@ -157,9 +154,12 @@ static int verify_sealed_manifest(void) {
     for (u32 r = 0; r < CAP_FS_SEALED_LEN; ++r) {
         const struct cap_fs_sealed_row *b = &CAP_FS_SEALED[r];
         struct afs_obj *o = obj_by_label(b->space_id, (const u8 *)b->label, (u16)b->label_len);
-        if (!o || !o->meta[OM_SEALED] || u_g16(o->meta, OM_TYPE) != b->type_bit || o->meta[OM_CLS] != b->conf_cls ||
-            u_g64(o->meta, OM_SIZE) != b->size || !u_memeq(o->meta + OM_CID, b->cid, 32))
-            return 0;
+        u8 row[48];
+        u_p32(row, 0, b->type_bit);
+        u_p32(row, 4, b->conf_cls);
+        u_p64(row, 8, b->size);
+        u_memcpy(row + 16, b->cid, 32);
+        if (!o || uapp_leaf_files_check_sealed(o->meta, 70, row, sizeof row) != 1) return 0;
         s1 += b->space_id == 1 ? 1u : 0u;
     }
     return space_obj_count(1) == s1;
@@ -175,23 +175,25 @@ static int verify_policy_view(void) {
     static const u32 max_live[4] = {0, 16, 120, 64};
     static const u64 max_ext[4] = {0, AFS_READ_MAX, AFS_SP2_READ_MAX, AFS_SP3_WRITE_MAX};
     struct afs_policy_info *pi = (struct afs_policy_info *)(uintptr_t)(U_HEAP + 1536);
-    u8 h[32];
-    if (sys3(SYS_CAP32_OP, CAP32_OP_POLICY_INFO, U_HEAP + 1536, 0) != 0 || pi->version != 1 ||
-        pi->grants != CAP_FS_GRANTS_LEN || !u_memeq(pi->aosp1, CAP_DIGEST_AOSP1, 32) ||
-        !u_memeq(pi->aosbs1, CAP_DIGEST_AOSBS1, 32))
+    u8 digs[68], hashes[64];
+    u_p32(digs, 0, CAP_FS_GRANTS_LEN);
+    u_memcpy(digs + 4, CAP_DIGEST_AOSP1, 32);
+    u_memcpy(digs + 36, CAP_DIGEST_AOSBS1, 32);
+    fs_sha256(CAP_AOSP1_BYTES, sizeof CAP_AOSP1_BYTES, hashes);
+    fs_sha256(CAP_AOSBS1_BYTES, sizeof CAP_AOSBS1_BYTES, hashes + 32);
+    if (sys3(SYS_CAP32_OP, CAP32_OP_POLICY_INFO, U_HEAP + 1536, 0) != 0 ||
+        uapp_leaf_files_check_policy_hdr((const u8 *)pi, sizeof *pi, digs, sizeof digs, hashes, sizeof hashes) != 1 ||
+        !cap_fs_aosp1_view_ok() || !cap_fs_aosbs1_view_ok())
         return 0;
-    fs_sha256(CAP_AOSP1_BYTES, sizeof CAP_AOSP1_BYTES, h);
-    if (!u_memeq(h, CAP_DIGEST_AOSP1, 32)) return 0;
-    fs_sha256(CAP_AOSBS1_BYTES, sizeof CAP_AOSBS1_BYTES, h);
-    if (!u_memeq(h, CAP_DIGEST_AOSBS1, 32) || !cap_fs_aosp1_view_ok() || !cap_fs_aosbs1_view_ok()) return 0;
     for (u32 r = 0; r < CAP_FS_SPACES_LEN; ++r) {
         const struct cap_fs_space_row *row = &CAP_FS_SPACES[r];
         if (row->space_id < 1 || row->space_id > 3) return 0;
         const struct afs_space *sp = &S->sp[row->space_id];
-        if (!sp->present || sp->owner != row->owner_dom || sp->min_cls != row->min_cls ||
-            sp->max_bytes != row->max_bytes || sp->max_snap_bytes != row->max_snap_bytes ||
-            sp->max_objs != row->max_objs || sp->max_ckpt != row->max_ckpt_bytes || sp->max_snaps != AFS_MAX_SNAPS)
-            return 0;
+        u64 sp_v[8] = {sp->present, sp->owner, sp->min_cls, sp->max_bytes,
+                       sp->max_snap_bytes, sp->max_objs, sp->max_ckpt, sp->max_snaps};
+        u64 rw_v[8] = {1, row->owner_dom, row->min_cls, row->max_bytes,
+                       row->max_snap_bytes, row->max_objs, row->max_ckpt_bytes, AFS_MAX_SNAPS};
+        if (uapp_leaf_files_check_space((const u8 *)sp_v, sizeof sp_v, (const u8 *)rw_v, sizeof rw_v) != 1) return 0;
     }
     if (!verify_sealed_manifest()) return 0;
     for (u64 sid = 1; sid <= 3; ++sid) {
@@ -212,21 +214,21 @@ static int verify_policy_view(void) {
 
 static int mount_region3(u8 sb[100], int *repair_blk, int *same_gen) {
     int row = scan_superblocks(sb, repair_blk, same_gen);
-    if (row == 0) return 0;
-    g_sb_flags = u_g16(sb, 6);
-    g_sb_seq = u_g64(sb, 8);
-    g_durable_seq = u_g64(sb, 16);
-    g_ckpt_seq = u_g64(sb, 24);
-    g_log_start = u_g64(sb, 32);
-    g_ring_cap = u_g64(sb, 40);
-    g_ring_head = u_g64(sb, 48);
-    g_ring_tail = u_g64(sb, 56);
-    g_erase_blk = u_g32(sb, 64);
-    g_key_epoch = u_g32(sb, 68);
-    u_memcpy(g_store_uuid, sb + 72, 16);
-    g_max_rec_payload = u_g32(sb, 88);
-    g_prog_unit = u_g32(sb, 92);
-    if ((g_sb_flags & 6u) != 0) return 0; /* encrypted-store or emergency-quarantine flag */
+    u8 sbo[96];
+    if (row == 0 || uapp_leaf_files_parse_sb(sb, 100, sbo, sizeof sbo) != 1) return 0;
+    g_sb_seq = u_g64(sbo, 0);
+    g_durable_seq = u_g64(sbo, 8);
+    g_ckpt_seq = u_g64(sbo, 16);
+    g_log_start = u_g64(sbo, 24);
+    g_ring_cap = u_g64(sbo, 32);
+    g_ring_head = u_g64(sbo, 40);
+    g_ring_tail = u_g64(sbo, 48);
+    g_sb_flags = (u16)u_g32(sbo, 56);
+    g_erase_blk = u_g32(sbo, 60);
+    g_key_epoch = u_g32(sbo, 64);
+    g_max_rec_payload = u_g32(sbo, 68);
+    g_prog_unit = u_g32(sbo, 72);
+    u_memcpy(g_store_uuid, sbo + 76, 16);
     for (u32 kb = 2; kb <= 3; ++kb) {
         if (!blk_read_4k(kb, g_blk_buf)) return 0;
         if (u_memeq(g_blk_buf, "AOSK", 4)) {
@@ -284,20 +286,8 @@ static i64 send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u16
                           u64 desc) {
     u64 rep_va = U_HEAP + 12288ull;
     if (sys2(SYS_MEM_ALLOC_PAGES, rep_va, 1) != 1) return AOS_ENOMEM;
-    struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
-    struct cap_ipc_env *env = (struct cap_ipc_env *)(uintptr_t)rep_va;
-    u_memset((void *)(uintptr_t)rep_va, 0, 4096);
-    env->magic = CAP_IPC_MAGIC_LE;
-    env->version = 1;
-    env->opcode = op;
-    env->err_code = err;
-    env->src_dom_id = (u32)id->dom_id;
-    env->src_dom_gen = id->dom_gen;
-    env->arg0 = outcome;
-    env->arg1 = err == 0 ? diag : 0;
-    env->arg3 = op_id;
-    if (err == 0 && plen > 0 && pl) u_memcpy((u8 *)(uintptr_t)(rep_va + 72), pl, plen);
-    u64 msg = cap_msg_rep_env(op, err, err == 0 ? plen : 0u, (u16)(op_id & 0x3fffu));
+    u64 msg = uapp_fill_ipc_env(rep_va, (const struct dom_ident_out *)(uintptr_t)U_HEAP, op, err, 1, 0, outcome,
+                                err == 0 ? diag : 0, op_id, pl, plen);
     i64 sr = cap_sys_send_desc(0, msg, rep_va, rtok, err == 0 ? desc : 0);
     (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
     return sr;
@@ -332,11 +322,8 @@ static int grant_has(const struct cap_fs_grant_row *g, u32 ops) { return g && (g
 
 static int obj_visible(u32 caller, const struct cap_fs_grant_row *g, u64 sid, const u8 *meta, u64 req) {
     if (!g) return 0;
-    u64 cls, sinks, fgn, pep;
-    eff_policy(sid, meta, &cls, &sinks, &fgn, &pep);
-    u64 a[13] = {
-        caller,       u_g64(meta, OM_OWNER), cls,        meta[OM_SEALED], g->op_mask,         req, g->sink_mask, sinks,
-        g->type_mask, u_g16(meta, OM_TYPE),  g->max_cls, g->flags,        u_g64(meta, OM_OID)};
+    u64 a[13];
+    if (eval_eff_policy(sid, meta, caller, g, req, 0, a) != 0) return 0;
     return afs_visible((const u8 *)a, sizeof a) == 1;
 }
 
@@ -380,10 +367,9 @@ static int mutate_ok(const struct req *r, const struct cap_fs_grant_row *g, u64 
 /* Scope test of a mutation target (type, class ceiling, owner scope of classes >= 2): outside it the object is
  * reported missing, never disclosed. */
 static int in_scope(u32 caller, const struct cap_fs_grant_row *g, u64 sid, const u8 *meta) {
-    u64 cls, sinks, fgn, pep;
-    eff_policy(sid, meta, &cls, &sinks, &fgn, &pep);
-    u16 ty = u_g16(meta, OM_TYPE);
-    return g && (g->type_mask & ty) == ty && cls <= g->max_cls && (cls < 2 || u_g64(meta, OM_OWNER) == caller);
+    if (!g) return 0;
+    u64 out[13];
+    return eval_eff_policy(sid, meta, caller, g, 0, 1, out) == 1;
 }
 
 /* Counts entries of Space sid visible to the caller's grant and folds their effective policies into f. */
@@ -404,31 +390,19 @@ static u8 *g_commit_pl;
 /* Encodes the 2:COMMIT payload for Space 3 after the candidate is applied to S (op: PUT meta or DEL oid). */
 static u32 enc_commit(const u8 *put_meta, u16 put_len, u64 del_oid) {
     struct afs_space *sp = &S->sp[3];
-    u8 *o = g_commit_pl;
-    size_t p = 0;
-    u_p64(o, 0, sp->gen);
-    u_memcpy(o + 8, sp->prev_root, 32);
-    u_memcpy(o + 40, sp->root, 32);
-    u_p64(o, 72, sp->next_oid);
-    u_p64(o, 80, sp->obj_epoch);
-    o[88] = sp->min_cls;
-    o[89] = 0;
-    u_p64(o, 90, sp->soq);
-    u_p32(o, 98, 1u);
-    p = 102;
-    if (put_meta) {
-        o[p++] = 1;
-        u_memcpy(o + p, put_meta, put_len);
-        p += put_len;
-        o[p++] = 0; /* blob-backed (has_inline = 0) */
-    } else {
-        o[p++] = 2;
-        u_p64(o, p, del_oid);
-        p += 8;
-    }
-    u_p32(o, p, 0u);
-    u_p32(o, p + 4, 0u);
-    return (u32)(p + 8);
+    u8 sbuf[112];
+    u_memset(sbuf, 0, sizeof sbuf);
+    u_p64(sbuf, 0, sp->gen);
+    u_memcpy(sbuf + 8, sp->prev_root, 32);
+    u_memcpy(sbuf + 40, sp->root, 32);
+    u_p64(sbuf, 72, sp->next_oid);
+    u_p64(sbuf, 80, sp->obj_epoch);
+    sbuf[88] = sp->min_cls;
+    u_p64(sbuf, 96, sp->soq);
+    u_p64(sbuf, 104, del_oid);
+    i64 r = uapp_leaf_files_enc_commit(g_commit_pl, 4096, sbuf, sizeof sbuf,
+                                       put_meta ? put_meta : sbuf, put_meta ? (i64)put_len : 0);
+    return r < 0 ? 0u : (u32)r;
 }
 
 /* Advances Space-3 gen/root after the candidate entries are in S. */
@@ -453,22 +427,23 @@ static void refuse_clean(const struct req *r, u16 err) {
  * the ticket. */
 static i64 reserve_plan(const struct req *r, const u8 *pmeta, u16 rlen, const u8 *rep) {
     struct afs_mut_plan *p = (struct afs_mut_plan *)(uintptr_t)(U_HEAP + 3072);
-    u_memset(p, 0, sizeof *p);
-    if (rlen > sizeof p->rep) return AOS_EINVAL;
-    p->rtok = r->rtok;
-    p->base_store_gen = g_sb_seq;
-    p->grant_ver = (u32)r->prov.grant_ver;
-    p->opcode = r->op;
+    u8 m[128];
+    u_memset(m, 0, sizeof m);
+    u_p64(m, 0, r->rtok);
+    u_p64(m, 8, g_sb_seq);
+    u_p32(m, 16, (u32)r->prov.grant_ver);
+    u_p16(m, 20, r->op);
     if (pmeta) {
-        p->new_cls = pmeta[OM_CLS];
-        p->new_fgn = pmeta[OM_FOREIGN];
-        p->new_sinks = pmeta[OM_SINKS];
+        m[22] = pmeta[OM_CLS];
+        m[23] = pmeta[OM_FOREIGN];
+        m[24] = pmeta[OM_SINKS];
     }
-    p->rep_len = rlen;
-    if (rlen) u_memcpy(p->rep, rep, rlen);
-    fs_sha256(r->pl, r->plen, p->req_digest);
-    u_memcpy(p->base_root, B->sp[3].root, 32);
-    u_memcpy(p->new_root, S->sp[3].root, 32);
+    u_p16(m, 26, rlen);
+    u_memcpy(m + 32, B->sp[3].root, 32);
+    u_memcpy(m + 64, S->sp[3].root, 32);
+    fs_sha256(r->pl, r->plen, m + 96);
+    if (uapp_leaf_files_pack_mut_plan((u8 *)p, sizeof *p, m, sizeof m, rep ? rep : m, (i64)rlen) != 0)
+        return AOS_EINVAL;
     return sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_PLAN, 3ull, U_HEAP + 3072);
 }
 
@@ -617,8 +592,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     if (sys2(SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) return 1;
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
-    for (u32 i = 0; i < id->dep_count && i < 4; ++i)
-        if (id->deps[i].dep_dom_id == DOM_BLK_DRV) g_blk_gen = id->deps[i].dep_dom_gen;
+    g_blk_gen = (u64)uapp_leaf_ident_check((const u8 *)id, sizeof *id, DOM_BLK_DRV, 2);
     if (g_blk_gen == 0) return 2;
     if (!alloc_heap()) return 6;
 
