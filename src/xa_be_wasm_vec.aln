@@ -1648,12 +1648,16 @@
       ((equal s "i32") (xa-be-wasm-asm acc (lget i) (op 172) (i64 3) (op 134)))
       ((or (equal s "u32") (equal s "c-ptr")) (xa-be-wasm-asm acc (lget i) (op 173) (i64 3) (op 134)))
       (t (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get i acc))))))
-;; Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
-(def- xa-be-wasm-mcu-exp-params (ps i mc acc)
+;; Directly marshal scalar/`c-ptr`/unboxed-`f64` export-c params `i..` onto the Wasm operand stack (no shadow-stack frame).
+(def- xa-be-wasm-mcu-exp-params (ps avts i mc acc)
   (if (null ps)
     acc
-    (xa-be-wasm-mcu-exp-params (cdr ps) (fx+ i 1) mc
-      (xa-be-wasm-mcu-ffi-in-fast i (cdr (car ps)) mc acc))))
+    (let* ((ty (cdr (car ps))) (s (str ty)) (uf (and (pairp avts) (equal (car avts) "f64")))
+           (a1 (cond
+                 ((and uf (equal s "f64")) (xa-obj-wasm-local-get i acc))
+                 ((and uf (equal s "f32")) (cons 187 (xa-obj-wasm-local-get i acc)))
+                 (t (xa-be-wasm-mcu-ffi-in-fast i ty mc acc)))))
+      (xa-be-wasm-mcu-exp-params (cdr ps) (if (pairp avts) (cdr avts) nil) (fx+ i 1) mc a1))))
 ;; Inline fixnum return unboxing for MCU exports (`i64`/`int` via `fixret-p`, plus `-O2` inline `i32`/`u32`/`bool`/`void`).
 (def- xa-be-wasm-mcu-ffi-out-fast (ret rloc tb fixret-p o2-p mc acc)
   (let ((s (str ret)))
@@ -1684,7 +1688,7 @@
              (need2 (and o2-p (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr"))))
              (need1 (and (not fixret-p) (or (equal rs "i64") (equal rs "int"))))
              (locs (cond (need2 (list 126 126)) (need1 (list 126)) (t nil)))
-             (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps 0 mc nil)))
+             (call0 (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-mcu-exp-params ps (nth 1 info) 0 mc nil)))
              (call (cond
                      ((null irvt) (xa-obj-wasm-i64-const 7 call0))
                      (rf64 (if (equal rs "f32") (cons 182 (xa-be-wasm-call-legacy info call0)) (xa-be-wasm-call-legacy info call0)))

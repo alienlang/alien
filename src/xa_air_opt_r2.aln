@@ -160,7 +160,7 @@
                   (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                   (xa-air-term-src tm) (xa-air-term-attrs tm)))))
       (xa-air-r2us-clone-rest blocks (fx+ b 1) nb vren bset-n sfx pop pvar pval
-        (cons (xa-air-mk-blk -1 bn nps nis ntm (xa-air-blk-attrs blk)) acc)))))
+        (cons (xa-air-mk-blk -1 bn nps nis ntm (xa-air-r2u-ren-battrs (xa-air-blk-attrs blk) bset-n sfx nil)) acc)))))
 (def- xa-air-r2us-fold-false ((blocks vec) (b i64) (nb i64) pop pvar (pval i64) acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blocks b))

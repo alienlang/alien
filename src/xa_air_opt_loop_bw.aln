@@ -340,8 +340,13 @@
     (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump") (fx= (xa-list-len as) 1))
       (xa-air-opt-bw-rid (nth 0 as) cx)
       nil)))
-;; True when block `b` carries no attribute.
-(def- xa-air-opt-bw-bare-p ((b i64) cx) (null (xa-air-blk-attrs (xa-air-opt-bw-blk b cx))))
+;; True when attribute list `as` carries no blocking attribute (only `"ffi-fast-..."` markers, plus `"cold"` when `cold-p`).
+(def- xa-air-opt-bw-attrs-ok-p (as cold-p)
+  (if (null as) t
+    (and (or (and cold-p (equal (str (car as)) "cold")) (and (stringp (car as)) (fx> (len (car as)) 9) (string-eq-at (car as) 0 "ffi-fast-")))
+         (xa-air-opt-bw-attrs-ok-p (cdr as) cold-p))))
+;; True when block `b` carries no blocking attribute.
+(def- xa-air-opt-bw-bare-p ((b i64) cx) (xa-air-opt-bw-attrs-ok-p (xa-air-blk-attrs (xa-air-opt-bw-blk b cx)) nil))
 ;; Join of the two non-cold arms `x`, `y` of the branch ending block `b`: a diamond whose arms, each entered only from
 ;; `b`, jump to one block J, or a triangle whose arm entered only from `b` jumps to the other arm J. J is neither `b`
 ;; nor `h`, has no attribute and no non-cold predecessor but the diamond's. Nil otherwise.
@@ -579,9 +584,8 @@
       (if (or (equal op "h.case") (string-eq-at op 0 "h.catch") (string-eq-at op 0 "h.arena"))
         nil
         (xa-air-opt-bw-plain-insts-p insts (fx+ i 1))))))
-;; True when attribute list `as` holds only `cold`.
-(def- xa-air-opt-bw-cold-only-p (as)
-  (cond ((null as) t) ((equal (str (car as)) "cold") (xa-air-opt-bw-cold-only-p (cdr as))) (t nil)))
+;; True when attribute list `as` holds only `cold` (or `"ffi-fast-..."` markers).
+(def- xa-air-opt-bw-cold-only-p (as) (xa-air-opt-bw-attrs-ok-p as t))
 ;; True when each region block of `bs` has no attribute but `cold`, does not end in a `switch` and holds no catch,
 ;; case or arena instruction.
 (def- xa-air-opt-bw-region-ok-p (bs cx)

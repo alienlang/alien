@@ -2423,7 +2423,7 @@
               (s0 (if (fx>= sg 0) st (xa-be-a64-load-op-gpr src-op 16 loc-map vmap fr nil data-map st))))
          (->> s0 (xa-be-a64-e3 'fmov-sx rd rs) (xa-be-a64-store-fpr d0-xloc rd fr))))
       ((and (equal dty "f64") (xa-be-a64-f64-imm-to-fpr-p d0-xloc src-op))
-       (xa-be-a64-emit-f64-imm-to-fpr d0-xloc src-op st))
+       (xa-be-a64-emit-f64-imm-to-fpr d0-xloc src-op data-map st))
       ((and (equal dty "i32") (equal sty "f32"))
        (let* ((dg (xa-be-x64-op-gpr-id d0-xloc))
               (rd (if (fx>= dg 0) dg 16))

@@ -291,20 +291,26 @@
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
-;; Compile x86-64 user functions with optional backend IR checks.
-(def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
+;; Compile x86-64 user functions with optional backend IR checks and `use-nhr` control.
+(def xa-obj-x64-compile-fns-td-ir-opts (funcs fn-lbl-map data-map cmod ra-tgt td check-p use-nhr acc)
   (let* ((flm (xa-be-x64-fpx-label-map fn-lbl-map))
          (tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs flm))
          (qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
     (xa-obj-x64-compile-fns-td-loop tfuncs flm data-map cmod ra-tgt td check-p
       (xa-be-x64-compute-sv-lbls tfuncs flm)
-      (xa-be-x64-compute-nogc-fns tfuncs) (xa-be-x64-mk-nhr-ctx tfuncs ra-tgt) nil qs-p acc)))
+      (xa-be-x64-compute-nogc-fns tfuncs) (if use-nhr (xa-be-x64-mk-nhr-ctx tfuncs ra-tgt) nil) nil qs-p acc)))
+;; Compile x86-64 user functions with optional backend IR checks.
+(def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
+  (xa-obj-x64-compile-fns-td-ir-opts funcs fn-lbl-map data-map cmod ra-tgt td check-p t acc))
 ;; Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
-(def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
+(def xa-obj-x64-compile-rt-td-opts (funcs fn-lbl-map data-map cmod ra-tgt td use-nhr)
   (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td nil
     (xa-be-x64-compute-sv-lbls funcs fn-lbl-map)
-    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt)
+    (xa-be-x64-compute-nogc-fns funcs) (if use-nhr (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil)
     (xa-be-x64-fpx-user-table) nil nil))
+;; Runtime object bodies with default `no-heap-regs` enabled.
+(def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
+  (xa-obj-x64-compile-rt-td-opts funcs fn-lbl-map data-map cmod ra-tgt td t))
 ;; Flatten a list of IR instruction lists into one forward IR list tail-recursively.
 (def xa-obj-flatten-irs-rev (irs acc)
   (if (null irs)
@@ -1244,6 +1250,15 @@
   (if (and lib-p (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
     (xa-be-x64-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))
     'off))
+;; Prepare `lmod` for native `--lib` (freestanding `c-ptr`/FFI leaf or standard zero-GC leaf), returning `(list lmod1 nogc-lib-p fsc-p has-pa)`.
+(def- xa-obj-prep-lib-lmod (lmod1a lmod cmod0 top-fn exps exts cbs bclo-pre tgt-desc data-map isa lib-p uses-jit-p shake-p)
+  (let* ((fs-p (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")))
+         (fsc-p (and fs-p (xa-fsc-need-p exps lmod1a))))
+    (cond
+      (fsc-p (let ((r (xa-fsc-prep-mod lmod1a cmod0 top-fn exps exts cbs bclo-pre data-map isa))) (list (car r) nil t (cdr r))))
+      (shake-p (let ((r (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map isa)))
+                 (list (car r) (cdr r) nil nil)))
+      (t (list lmod1a nil nil nil)))))
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
@@ -1260,24 +1275,29 @@
          (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p) (not coff-p)
                        (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
-         (lmod1a (if shake-p (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) (nth 0 shk-pr)))
-         (ng-pr (if shake-p (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map "x86-64") (cons lmod1a nil)))
-         (lmod1 (car ng-pr))
-         (nogc-lib-p (cdr ng-pr))
+         (fs-p (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")))
+         (lmod1a (if (and shake-p (not fs-p)) (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) (nth 0 shk-pr)))
+         (lp (xa-obj-prep-lib-lmod lmod1a lmod cmod0 top-fn exps exts cbs bclo-pre tgt-desc data-map "x86-64" lib-p uses-jit-p shake-p))
+         (lmod1 (nth 0 lp)) (nogc-lib-p (nth 1 lp)) (fsc-p (nth 2 lp)) (fsc-pa (nth 3 lp))
          (kept-fns (nth 1 shk-pr))
          (kept-flbls (nth 2 shk-pr))
          (bclo-refs0 (if shake-p (xa-air-rt-collect-bclo-refs lmod1 cmod0) bclo-pre))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (fn-lbl-map-c (if (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")
-                               (and (not (null tgt-desc)) (xa-tgt-freestanding-p tgt-desc)))
+         (fn-lbl-map-c (if (or fs-p (and (not (null tgt-desc)) (xa-tgt-freestanding-p tgt-desc)))
                          (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map))
-         (ur (xa-obj-x64-compile-fns-td-ir (xa-air-mod-funcs lmod1) fn-lbl-map-c data-map cmod0 ra-tgt tgt-desc check-p nil))
+         (td-u (if (and fs-p tc-r15-p) (xa-tgt-lookup "x86-64-linux") tgt-desc))
+         (fsc-has-pa (and fsc-p (mapp fsc-pa) (fx> (map-len fsc-pa) 0)))
+         (ur (xa-obj-x64-compile-fns-td-ir-opts (xa-air-mod-funcs lmod1) fn-lbl-map-c data-map cmod0 ra-tgt td-u check-p (not fsc-has-pa) nil))
          (cmod2 (car ur))
          (u-irs (cdr ur)))
-    (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
-      (let ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))))
-        (xa-on-ret (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
-          (if on-p (xa-on-cmod-get-ev cmod2) nil) on-p))
+    (if fs-p
+      (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+             (res (xa-on-ret
+                    (if fsc-p
+                      (xa-fsc-emit-x64 lmod1 cmod0 cmod2 exps tgt-desc fn-lbl-map u-irs fsc-pa (xa-cmod-o2-strict-p cmod0) kept-fns kept-flbls)
+                      (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs))
+                    (if on-p (xa-on-cmod-get-ev cmod2) nil) on-p)))
+        (if fsc-p (cons 'fsc-nolife res) res))
       (let* ((exp-pr (xa-obj-x64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs
                        (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                            (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))) cmod2))
@@ -1464,17 +1484,22 @@
          (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p)
                        (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
-         (ng-pr (if shake-p (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) exps exts cbs bclo-pre tgt-desc data-map "aarch64") (cons (nth 0 shk-pr) nil)))
-         (lmod1 (car ng-pr)) (nogc-lib-p (cdr ng-pr))
+         (fs-p (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")))
+         (lp (xa-obj-prep-lib-lmod (if (and shake-p (not fs-p)) (xa-lrt-prep-arena-f64-mod (nth 0 shk-pr) exps) (nth 0 shk-pr))
+               lmod cmod0 top-fn exps exts cbs bclo-pre tgt-desc data-map "aarch64" lib-p uses-jit-p shake-p))
+         (lmod1 (nth 0 lp)) (nogc-lib-p (nth 1 lp)) (fsc-p (nth 2 lp)) (fsc-pa (nth 3 lp))
          (kept-fns (nth 1 shk-pr)) (kept-flbls (nth 2 shk-pr))
          (bclo-refs0 (if shake-p (xa-air-rt-collect-bclo-refs lmod1 cmod0) bclo-pre))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (ra-tgt (xa-air-ra-target-a64))
+         (fsc-has-pa (and fsc-p (mapp fsc-pa) (fx> (map-len fsc-pa) 0)))
          (ur (xa-obj-a64-compile-fns-nhr (xa-air-mod-funcs lmod1) fn-lbl-map data-map cmod0 ra-tgt
-               (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod1) cmod0) check-p nil))
+               (if fsc-has-pa nil (xa-be-a64-user-nhr-fns (xa-air-mod-funcs lmod1) cmod0)) check-p nil))
          (cmod2 (car ur)) (u-irs (cdr ur)))
-    (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
-      (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs)
+    (if fs-p
+      (if fsc-p
+        (cons 'fsc-nolife (xa-fsc-build-a64-ir lmod1 cmod0 cmod2 exps fn-lbl-map tgt-desc u-irs fsc-pa (xa-cmod-o2-strict-p cmod0) kept-fns kept-flbls))
+        (xa-obj-build-a64-freestanding-ir lmod1 cmod0 top-fn exps exts cbs lib-pfx fn-lbl-map u-irs))
       (let* ((skip-leaf (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                             (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))))
              (exp-pr (xa-obj-a64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod0 cmod2))
@@ -1618,7 +1643,9 @@
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
-         (ir (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
+         (ir0 (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
+         (fsc-nl (and (pairp ir0) (eq (car ir0) 'fsc-nolife)))
+         (ir (if fsc-nl (cdr ir0) ir0))
          (be-ev (if on-p (xa-on-cmod-get-ev (nth 0 ir)) nil))
          (dctx (nth 5 ir))
          (bundle (xa-obj-a64-build-bundle ir lib-p lib-pfx minos sdk exts tgt-desc))
@@ -1644,8 +1671,9 @@
                      (ep (xa-obj-elf-emit-gc-pair (car sp)))
                      (tt (xa-cmod-typtbl cmod0))
                      (extra (xa-dwo-shift-extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp))) (cdr ep))))
-                (xa-dwarf-obj-add-ext (car ep) dbg extra))))))
-    (xa-on-ret bytes be-ev on-p)))
+                (xa-dwarf-obj-add-ext (car ep) dbg extra)))))
+         (res (xa-on-ret bytes be-ev on-p)))
+    (if fsc-nl (cons 'fsc-nolife res) res)))
 ;; Find the last '/' index in path string s, or -1 if none.
 (def xa-obj-last-slash-loop (s i last)
   (if (fx>= i (len s))
@@ -2461,9 +2489,10 @@
                    ((not (null adbg)) (xa-obj-leaf-twin-td (xa-append-fast td0b (list adbg)) opts))
                    (t (xa-obj-leaf-twin-td td0b opts))))
          (_fchk (if (or (not fs-p)
-                        (and lib-p (null wo) (or (equal tname "x86-64-linux") (equal tname "aarch64-linux"))))
+                        (and lib-p (null wo) (not (xa-tgt-wasm-p td0)) (not (xa-tgt-coff-p td0))
+                             (not (xa-tgt-freestanding-p td0)) (or (xa-tgt-x64-p td0) (xa-tgt-a64-p td0))))
                   t
-                  (error (cat "Target error: --freestanding requires --lib on x86-64-linux or aarch64-linux, got "
+                  (error (cat "Target error: --freestanding requires --lib on a native ELF64 or Mach-O64 target, got "
                               (str tname)))))
          (lib-pfx (get opts "lib-prefix"))
          (hdr0 (get opts "emit-header"))
@@ -2843,3 +2872,108 @@
            (if (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits chk))
              txt
              (xa-mpm-reject "module-preserving expansion differs from the flattened reference expansion"))))))))
+
+;; Record directed dependency edge `k -> dst` in adjacency map `g`.
+(def xa-fsc-cp-add-edge (g k dst) (put g k (cons dst (get g k))))
+
+;; Add reverse call-arg ban edges between `(fnm, vn)` and `(gnm, tp)` when both are in `um`.
+(def- xa-fsc-cp-rev-call-args (cargs tps fnm gnm vm im gvm rev)
+  (if (or (null cargs) (null tps)) rev
+    (let* ((tp (xa-air-v-param-name (car tps))) (vn (xa-fsc-vnm (car cargs)))
+           (r1 (if (and (has gvm tp) (stringp vn) (has vm vn))
+                 (let ((r0 (xa-fsc-cp-e1 rev gnm tp fnm vn))) (if (has im vn) r0 (xa-fsc-cp-e1 r0 fnm vn gnm tp))) rev)))
+      (xa-fsc-cp-rev-call-args (cdr cargs) (cdr tps) fnm gnm vm im gvm r1))))
+
+;; Add reverse block-param ban edges for `jump`/`br`/`switch` operand list `ops`.
+(def- xa-fsc-cp-rev-term-refs (ops fnm vm im bpsm rev)
+  (if (null ops) rev
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'blk-ref)
+         (xa-fsc-cp-rev-term-refs (cdr ops) fnm vm im bpsm
+           (xa-fsc-cp-rev-call-args (nth 2 op) (get bpsm (str (xa-air-v-op-arg1 op))) fnm fnm vm im vm rev)))
+        ((eq tg 'sw-arm) (xa-fsc-cp-rev-term-refs (cons (nth 2 op) (cdr ops)) fnm vm im bpsm rev))
+        (t (xa-fsc-cp-rev-term-refs (cdr ops) fnm vm im bpsm rev))))))
+
+;; Scan pruned blocks `blks[b..nb)` recording exact reverse ban-propagation edges into `rev`.
+(def- xa-fsc-cp-rev-fn ((blks vec) (b i64) (i i64) (nb i64) fnm can-box vm im bpsm pfmap um void-exps rev)
+  (if (fx>= b nb) rev
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+      (if (fx>= i ni)
+        (let* ((tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+               (ta (if (null tm) nil (xa-air-term-args tm)))
+               (r1 (cond
+                     ((null tm) rev)
+                     ((and (equal top "ret") (pairp ta) (has vm "__ret"))
+                      (let ((vn (xa-fsc-vnm (car ta))))
+                        (if (not (and (stringp vn) (has vm vn))) rev
+                          (let ((ra (if (has im vn) rev (xa-fsc-cp-e1 rev fnm vn fnm "__ret"))))
+                            (if (and (not (has void-exps fnm))
+                                     (or (not can-box) (not (null (xa-air-v-get-attr (xa-air-term-attrs tm) "ret-guard")))))
+                              (xa-fsc-cp-e1 ra fnm "__ret" fnm vn) ra)))))
+                     ((xa-fsc-tc-p top)
+                      (let* ((g (xa-air-v-callee-name ta)) (gfn (if (stringp g) (get pfmap g) nil))
+                             (gvm (xa-fsc-cp-um-get um g)))
+                        (if (null gfn) rev
+                          (let* ((ra (if (and (has vm "__ret") (has gvm "__ret"))
+                                       (let ((r0 (xa-fsc-cp-e1 rev g "__ret" fnm "__ret")))
+                                         (if (or (not (null (xa-air-v-get-attr (xa-air-term-attrs tm) "ret-guard")))
+                                                 (and (not can-box) (not (has void-exps fnm))))
+                                           (xa-fsc-cp-e1 r0 fnm "__ret" g "__ret") r0)) rev)))
+                            (xa-fsc-cp-rev-call-args (cdr ta) (xa-air-fn-params gfn) fnm g vm im gvm ra)))))
+                     ((or (equal top "jump") (equal top "br") (equal top "switch"))
+                      (xa-fsc-cp-rev-term-refs ta fnm vm im bpsm rev))
+                     (t rev))))
+          (xa-fsc-cp-rev-fn blks (fx+ b 1) 0 nb fnm can-box vm im bpsm pfmap um void-exps r1))
+        (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+               (du (and (stringp d) (has vm d)))
+               (r1 (cond
+                     ((and du (xa-fsc-ref-p op) (pairp as))
+                      (let ((vn (xa-fsc-vnm (car as))))
+                        (if (and (stringp vn) (has vm vn)) (xa-fsc-cp-e1 (xa-fsc-cp-e1 rev fnm d fnm vn) fnm vn fnm d) rev)))
+                     ((and du (equal op "l.select") (fx= (xa-list-len as) 3))
+                      (xa-fsc-cp-rev-sel-arm (nth 2 as) fnm d vm im (xa-fsc-cp-rev-sel-arm (nth 1 as) fnm d vm im rev)))
+                     ((equal op "call.rt")
+                      (let ((rtn (xa-air-v-callee-name as)))
+                        (cond
+                          ((and (equal rtn "rt_ffi_ptr_add") du (pairp (cdr as)))
+                           (let ((v1 (xa-fsc-vnm (nth 1 as)))) (if (and (stringp v1) (has vm v1)) (xa-fsc-cp-e1 rev fnm d fnm v1) rev)))
+                          ((and (stringp rtn) (xa-set-has rtn " rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_u64_be "))
+                           (let ((v0 (xa-fsc-vnm (xa-nth-safe 1 as))) (v2 (xa-fsc-vnm (xa-nth-safe 3 as))))
+                             (if (and (stringp v0) (stringp v2) (has vm v0) (has vm v2) (not (equal v0 v2)))
+                               (xa-fsc-cp-e1 rev fnm v0 fnm v2) rev)))
+                          (t rev))))
+                     ((xa-fsc-call-p op)
+                      (let* ((g (xa-air-v-callee-name as)) (gfn (if (stringp g) (get pfmap g) nil))
+                             (gvm (xa-fsc-cp-um-get um g)))
+                        (if (null gfn) rev
+                          (let ((ra (if (and du (has gvm "__ret"))
+                                      (let ((r0 (xa-fsc-cp-e1 rev g "__ret" fnm d)))
+                                        (if (or (not can-box) (pairp (xa-air-inst-facts ins)))
+                                          (xa-fsc-cp-e1 r0 fnm d g "__ret") r0)) rev)))
+                            (xa-fsc-cp-rev-call-args (cdr as) (xa-air-fn-params gfn) fnm g vm im gvm ra)))))
+                     (t rev))))
+          (xa-fsc-cp-rev-fn blks b (fx+ i 1) nb fnm can-box vm im bpsm pfmap um void-exps r1))))))
+
+;; Build reverse ban-propagation graph `rev` across all pruned functions in `pfmap` in ONE `O(I)` pass.
+(def xa-fsc-cp-rev-graph (fns info-m pfmap um void-exps rev)
+  (if (null fns)
+    rev
+    (let* ((nm (xa-air-fn-name (car fns)))
+           (vm (get um nm))
+           (inf (get info-m nm)))
+      (if (or (null inf) (null vm) (fx= (map-len vm) 0))
+        (xa-fsc-cp-rev-graph (cdr fns) info-m pfmap um void-exps rev)
+        (let* ((pfn (get pfmap nm))
+               (blks (xa-air-fn-blocks pfn))
+               (nb (vec-len blks))
+               (im (nth 1 inf))
+               (pajm (nth 4 inf))
+               (bpsm (xa-fsc-cp-raw-bpsm blks 0 nb (map)))
+               (can-box (fx= (fxand (xa-air-fn-effects pfn) 127) 127)))
+          (->> pajm
+            (map-fold
+              (lambda (r ffr pv) (if (and (has vm pv) (has vm ffr)) (xa-fsc-cp-e1 r nm pv nm ffr) r))
+              rev)
+            (xa-fsc-cp-rev-fn blks 0 0 nb nm can-box vm im bpsm pfmap um void-exps)
+            (xa-fsc-cp-rev-graph (cdr fns) info-m pfmap um void-exps)))))))

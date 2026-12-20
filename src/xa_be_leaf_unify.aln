@@ -2547,10 +2547,12 @@
 (def- xa-be-leaf-ub-tag-list-acc (fps m acc)
   (if (null fps) (reverse acc) (xa-be-leaf-ub-tag-list-acc (cdr fps) m (cons (get m (xa-air-v-param-name (car fps))) acc))))
 
-;; Backend entry: the unified clone `(lfn . tags)` (tags in C parameter order) of export fn, or nil. These f64 entries
-;; compile one clone with no machine-level variant choice, so they use the base untagging variant.
-(def xa-be-leaf-unbox-air-tags (fn params ret-ty)
-  (let ((r (xa-be-leaf-unify-data-opt fn params ret-ty nil 'base)))
+;; Backend entry with optional acyclic helper splicing from `fn-map`: returns `(lfn . tags)` in C param order, or nil.
+;; These f64 entries compile one clone with no machine-level variant choice, so they use the base untagging variant.
+(def xa-be-leaf-unbox-air-tags-mod (fn fn-map params ret-ty)
+  (let ((r (if (and (not (null fn-map)) (xa-be-leaf-fn-has-calls-p fn))
+             (xa-be-leaf-unify-mod-data-opt fn fn-map params ret-ty nil 'base)
+             (xa-be-leaf-unify-data-opt fn params ret-ty nil 'base))))
     (if (null r) nil (cons (nth 0 r) (xa-be-leaf-ub-tag-list (xa-air-fn-params fn) (nth 3 r))))))
 
 ;; Unified AIR-L leaf pipeline with optional Wave 4A-2 helper splicing (Section 3.1 Step 2) and module static data:

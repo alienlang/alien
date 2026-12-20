@@ -2251,7 +2251,7 @@
                 (xa-air-mk-term (xa-air-term-op tm)
                   (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                   (xa-air-term-src tm) (xa-air-term-attrs tm)))))
-    (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm nat)))
+    (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm (xa-air-r2u-ren-battrs nat bset-n sfx nil))))
 ;; Emit `z = l.zext i64 cvar; ok = l.and acc-ok z`, returning `(list okn next-id new-acc-is)`.
 (def xa-air-r8-emit-zand (cvar acc-ok (id i64) vt acc-is)
   (let* ((fz (xa-air-opt-fresh-var "_cd_z" id vt)) (zn (car fz))

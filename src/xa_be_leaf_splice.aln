@@ -14,9 +14,12 @@
 ;;; 1. Call-Site Inspection and Index-to-Function-Map Builder
 ;;; ============================================================================
 
-;; Build `air-fn-name -> air-fn` map from a backend leaf index `idx` (`flbl -> (air-fn . mir-ir)`).
+;; Build `air-fn-name -> air-fn` map from a backend leaf index `idx` (`flbl -> (air-fn . mir-ir)`), reusing any cached `'xa-leaf-fn-map`.
 (def xa-be-leaf-idx-fn-map (idx)
-  (if (null idx) (map) (xa-be-leaf-idx-fn-map-ks idx (map-keys idx) (map))))
+  (cond
+    ((null idx) (map))
+    ((has idx 'xa-leaf-fn-map) (get idx 'xa-leaf-fn-map))
+    (t (xa-be-leaf-idx-fn-map-ks idx (map-keys idx) (map)))))
 (def- xa-be-leaf-idx-fn-map-ks (idx ks acc)
   (if (null ks)
     acc
