@@ -120,13 +120,9 @@ k_h100_fused_qkv_rope_bwd_bf16(const __nv_bfloat16 *__restrict__ qkv,
             }
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                float nx0 = x0[j] * rstd, nx1 = x1[j] * rstd;
-                if (valid) {
-                    dw0[j] += dy0[j] * nx0;
-                    dw1[j] += dy1[j] * nx1;
-                }
                 float w0 = sm_w[c0 + j], w1 = sm_w[c1 + j];
-                if (fabsf(dy0[j]) > 1.0e16f || fabsf(dy1[j]) > 1.0e16f ||
+                if (!isfinite(dy0[j]) || !isfinite(dy1[j]) ||
+                    fabsf(dy0[j]) > 1.0e16f || fabsf(dy1[j]) > 1.0e16f ||
                     fabsf(w0) > 1.0e16f || fabsf(w1) > 1.0e16f ||
                     fabsf(dy0[j] * w0) > 1.0e16f || fabsf(dy1[j] * w1) > 1.0e16f) {
                     lane_f64 = true;
@@ -134,14 +130,24 @@ k_h100_fused_qkv_rope_bwd_bf16(const __nv_bfloat16 *__restrict__ qkv,
             }
             /* Warp-uniform dispatch before forming dy*w or issuing shuffles: 100% compliant with 0xFFFFFFFFu mask! */
             if (__any_sync(0xFFFFFFFFu, lane_f64)) {
-                double dot_d = 0.0;
-                double rstd_d = (double)rstd;
-                double u0d[8], u1d[8];
+                double dot_d = 0.0, rstd_d = (double)rstd, u0d[8], u1d[8];
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    u0d[j] = (double)dy0[j] * (double)sm_w[c0 + j];
-                    u1d[j] = (double)dy1[j] * (double)sm_w[c1 + j];
-                    dot_d += u0d[j] * ((double)x0[j] * rstd_d) + u1d[j] * ((double)x1[j] * rstd_d);
+                for (int j = 0; j < 4; ++j) {
+                    float2 a = __bfloat1622float2(gp0[j]), b = __bfloat1622float2(gp1[j]);
+                    int k0 = 2 * j, k1 = k0 + 1;
+                    double d0a =  (double)a.x * (double)cv[k0] + (double)b.x * (double)sv[k0];
+                    double d0b =  (double)a.y * (double)cv[k1] + (double)b.y * (double)sv[k1];
+                    double d1a = -(double)a.x * (double)sv[k0] + (double)b.x * (double)cv[k0];
+                    double d1b = -(double)a.y * (double)sv[k1] + (double)b.y * (double)cv[k1];
+                    double n0a = (double)x0[k0] * rstd_d, n0b = (double)x0[k1] * rstd_d;
+                    double n1a = (double)x1[k0] * rstd_d, n1b = (double)x1[k1] * rstd_d;
+                    if (valid) {
+                        dw0[k0] += (float)(d0a * n0a); dw0[k1] += (float)(d0b * n0b);
+                        dw1[k0] += (float)(d1a * n1a); dw1[k1] += (float)(d1b * n1b);
+                    }
+                    u0d[k0] = d0a * (double)sm_w[c0 + k0]; u0d[k1] = d0b * (double)sm_w[c0 + k1];
+                    u1d[k0] = d1a * (double)sm_w[c1 + k0]; u1d[k1] = d1b * (double)sm_w[c1 + k1];
+                    dot_d += u0d[k0] * n0a + u0d[k1] * n0b + u1d[k0] * n1a + u1d[k1] * n1b;
                 }
                 #pragma unroll
                 for (int off = TPH / 2; off > 0; off >>= 1) {
@@ -160,9 +166,11 @@ k_h100_fused_qkv_rope_bwd_bf16(const __nv_bfloat16 *__restrict__ qkv,
                 float dot = 0.0f, u0[8], u1[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
+                    float nx0 = x0[j] * rstd, nx1 = x1[j] * rstd;
+                    if (valid) { dw0[j] += dy0[j] * nx0; dw1[j] += dy1[j] * nx1; }
                     u0[j] = dy0[j] * sm_w[c0 + j];
                     u1[j] = dy1[j] * sm_w[c1 + j];
-                    dot += u0[j] * (x0[j] * rstd) + u1[j] * (x1[j] * rstd);
+                    dot += u0[j] * nx0 + u1[j] * nx1;
                 }
                 #pragma unroll
                 for (int off = TPH / 2; off > 0; off >>= 1)
@@ -255,6 +263,7 @@ static inline int64_t h100_qkv_rope_bwd_tree_scratch_rows(int64_t n_rows) {
     return extra;
 }
 
+#ifndef ALIEN_H100_CPU_EMUL_TU
 static inline cudaError_t h100_run_dw_tree_reduce(const float *src, float *scratch,
                                                   __nv_bfloat16 *dst_bf16,
                                                   int64_t n_rows, int D, cudaStream_t stream) {
@@ -315,5 +324,6 @@ static inline cudaError_t h100_launch_qkv_rope_bwd(
     }
     return err;
 }
+#endif
 
 #endif /* ALIEN_ML_H100_FUSED_QKV_ROPE_BWD_CUH */
