@@ -2575,15 +2575,116 @@
                    (equal (xa-air-term-op (xa-air-opt-gvn-term term0 av3 tests)) "jump")))
          (ok4 (and (fx= (vec-len av4) 5) (vec-ref av4 4)
                    (equal (xa-air-term-op (xa-air-opt-gvn-term term0 av4 tests)) "jump")))
-         (ok5 (and (fx= (vec-len av5a) 5) (null (vec-ref av5a 4))
-                   (fx= (vec-len av5b) 5) (vec-ref av5b 4)
-                   (fx= (vec-len av5c) 5) (vec-ref av5c 4)
+         (ok5 (and (fx= (vec-len av5a) 7) (null (vec-ref av5a 4))
+                   (fx= (vec-len av5b) 7) (vec-ref av5b 4)
+                   (fx= (vec-len av5c) 7) (vec-ref av5c 4)
                    (equal (xa-air-term-op (xa-air-opt-gvn-term term0 av5c tests)) "jump")))
-         (oke (and (fx= (vec-len av5e) 5) (null (vec-ref av5e 4)))))
+         (oke (and (fx= (vec-len av5e) 7) (null (vec-ref av5e 4)))))
     (list (xa-air-opt-licm-st-check ok3 "gvn-av-put-legacy-3slot-has-pred")
           (xa-air-opt-licm-st-check ok4 "gvn-av-put-legacy-4slot-has-pred")
           (xa-air-opt-licm-st-check ok5 "gvn-av-put-5slot-has-pred")
           (xa-air-opt-licm-st-check oke "gvn-av-put-empty-key-has-pred"))))
+
+;; Build a nested `(fx+ (f x) ...)` expression with `n` monomorphic calls to local lambda `f` for memoization tests.
+(def- xa-air-opt-w2-mk-lam-calls ((n i64) acc)
+  (if (fx<= n 0) acc (xa-air-opt-w2-mk-lam-calls (fx- n 1) (list 'fx+ '(f x) acc))))
+
+;; Repeat string `s` by doubling `k` times for low-fuel `bytes-concat` selftest.
+(def- xa-air-opt-w2-dup-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (xa-air-opt-w2-dup-str (cat s s) (fx- k 1))))
+
+;; Build `nd` `blk-ref` operands targeting `s0..s_{nd-1}` for the R1W guard-flow chain test.
+(def- xa-air-opt-w2-gf-succs ((j i64) (nd i64) acc)
+  (if (fx>= j nd) acc (xa-air-opt-w2-gf-succs (fx+ j 1) nd (cons (list 'blk-ref (cat "s" (str j)) nil) acc))))
+
+;; Build blocks, `blkidx`, and `guards` for the `ng`-guard shrinking-merge CFG:
+;; `g0..g_{ng}` chain (`g_i -> d_i` pushed first, `g_i -> g_{i+1}` pushed second), `g_{ng} -> m`,
+;; deferred bypasses `d_i -> m`, and `m -> s0..s_{nd-1}` (with edge `m -> s0` re-asserting `"v0"`).
+;; Under LIFO traversal `m` and `s0..s_{nd-1}` first inherit all `ng` facts from `g_{ng}`, then
+;; each deferred `d_i` strips facts one-by-one so per-fact deletion propagation and `gen-p` both fire.
+(def- xa-air-opt-w2-gf-build ((i i64) (nb i64) (ng i64) (m-id i64) succs bs bi gs)
+  (if (fx>= i nb)
+    (vec (xa-air-list-to-vec (reverse bs)) bi (xa-air-list-to-vec (reverse gs)))
+    (let* ((d-end (fx+ ng ng))
+           (nm (cond ((fx<= i ng) (cat "g" (str i)))
+                     ((fx<= i d-end) (cat "d" (str (fx- i (fx+ ng 1)))))
+                     ((fx= i m-id) "m")
+                     (t (cat "s" (str (fx- i (fx+ m-id 1)))))))
+           (tm (cond
+                 ((fx< i ng)
+                  (xa-air-mk-term "br"
+                    (list '(var "c") (list 'blk-ref (cat "d" (str i)) nil) (list 'blk-ref (cat "g" (str (fx+ i 1))) nil))
+                    nil nil))
+                 ((fx= i ng) (xa-air-mk-term "jump" (list (list 'blk-ref "m" nil)) nil nil))
+                 ((fx<= i d-end) (xa-air-mk-term "jump" (list (list 'blk-ref "m" nil)) nil nil))
+                 ((fx= i m-id) (xa-air-mk-term "switch" (cons '(var "x") succs) nil nil))
+                 (t (xa-air-mk-term "ret" nil nil nil))))
+           (g (cond ((fx< i ng) (cons (fx+ i 1) (list (cat "v" (str i)))))
+                    ((fx= i m-id) (cons (fx+ m-id 1) (list "v0")))
+                    (t nil))))
+      (xa-air-opt-w2-gf-build (fx+ i 1) nb ng m-id succs
+        (cons (xa-air-mk-blk i nm nil (vec) tm nil) bs) (put bi nm i) (cons g gs)))))
+
+;; Test `xa-be-x64-r1w-guard-flow` exact greatest-fixpoint & O(E*G) deletion propagation on a `ng`-guard
+;; shrinking merge routed through deferred bypasses `d_0..d_{ng-1}` so `m` and `s0..s_{nd-1}` first
+;; receive all `ng` facts, then lose them one by one while edge `m -> s0` preserves `"v0"` via `gen-p`.
+(def- xa-air-opt-w2-gf-chain-ok ((ng i64) (nd i64)) -> bool
+  (let* ((m-id (fx+ (fx+ ng ng) 1))
+         (nb (fx+ (fx+ m-id 1) nd))
+         (b (xa-air-opt-w2-gf-build 0 nb ng m-id (xa-air-opt-w2-gf-succs 0 nd nil) nil (map) nil))
+         (gin (xa-be-x64-r1w-guard-flow (vec-ref b 0) nb (vec-ref b 1) (vec-ref b 2)))
+         (gm (get gin m-id))
+         (gn (get gin ng))
+         (gs0 (get gin (fx+ m-id 1)))
+         (gs1 (get gin (fx+ m-id 2))))
+    (and (not (null gm)) (fx= (map-len gm) 0)
+         (not (null gs0)) (fx= (map-len gs0) 1) (has gs0 "v0")
+         (not (null gs1)) (fx= (map-len gs1) 0)
+         (not (null gn)) (fx= (map-len gn) ng)
+         (has gn "v0") (has gn (cat "v" (str (fx- ng 1)))))))
+
+;; Direct evaluator-route, bytes-concat fuel, O(1) GVN store-projection, and O(E*G) R1W guard-flow checks for Wave 2.
+(def- xa-air-opt-w2-fev-gvn-checks ()
+  (let* ((m-big '(defmacro m-big ()
+                   (let* ((p512m1 13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084095)
+                          (prod (* p512m1 p512m1)) (q (/ prod p512m1))
+                          (p1 (cons 1 "x")) (p2 (cons 2 "y")) (p3 (if (= (car p1) 1) p1 p2)))
+                     (if (and (= q p512m1) (= (car p3) 1) (equal (cdr p3) "x")
+                              (> (len (format-sexp (list 'k q "a|b"))) 160)) 42 0))))
+         (m-ovf '(defmacro m-ovf ()
+                   (/ -179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216 -1)))
+         (h-150 (list 'def- 'h150 '((x i64)) '-> 'i64
+                  (list 'let '((f (lambda (a) (fx+ a 1)))) (xa-air-opt-w2-mk-lam-calls 150 0))))
+         (m-150 '(defmacro m-150 (k) (h150 k)))
+         (m-bcat '(defmacro m-bcat (s) (bytes-concat (list s s))))
+         (fenv1 (xa-fev-build-env (list m-big m-ovf m-150 m-bcat) (list h-150) (list h-150 m-big m-ovf m-150 m-bcat)))
+         (r-big (if (null fenv1) nil (xa-fev-call-macro "m-big" nil 1 fenv1 500000 4000000)))
+         (r-150 (if (null fenv1) nil (xa-fev-call-macro "m-150" '(0) 2 fenv1 500000 4000000)))
+         (r-ovf (if (null fenv1) nil (xa-fev-call-macro "m-ovf" nil 3 fenv1 500000 4000000)))
+         (s4k (xa-air-opt-w2-dup-str "abcd" 10))
+         (r-bc-lo (if (null fenv1) t (xa-fev-call-macro "m-bcat" (list s4k) 4 fenv1 200 4000000)))
+         (r-bc-hi (if (null fenv1) nil (xa-fev-call-macro "m-bcat" (list s4k) 5 fenv1 5000 4000000)))
+         (ok-big (and (pairp r-big) (car r-big) (equal (nth 1 r-big) 42)))
+         (ok-150 (and (pairp r-150) (car r-150) (equal (nth 1 r-150) 150)))
+         (ok-ovf (null r-ovf))
+         (ok-bcat (and (null r-bc-lo) (pairp r-bc-hi) (car r-bc-hi) (fx= (len (nth 1 r-bc-hi)) 8192)))
+         (ok-gf (xa-air-opt-w2-gf-chain-ok 32 32))
+         (vt (put (map) "v0" (list "v0" "val" nil nil nil)))
+         (av0 (xa-air-opt-gvn-av-put (xa-air-opt-gvn-av-empty) "#add:x,y" (list "a0" "i64" nil)))
+         (av1 (xa-air-opt-gvn-av-put av0 "l.load:var:-5:i64:v0" (list "h0" "i64" nil)))
+         (av2 (xa-air-opt-gvn-av-put av1 "l.load:var:16:i64:v0" (list "e0" "i64" nil)))
+         (st-ve (xa-air-opt-gvn-filter-store av2 "l.store" (list '(imm-type "i64") '(var "v0") '(imm-i 16) '(var "a0")) vt))
+         (st-gen (xa-air-opt-gvn-filter-store av2 "l.store" (list '(imm-type "i64") '(var "v0") '(imm-i 0) '(var "a0")) vt))
+         (ok-gvn (and (has (vec-ref st-ve 0) "#add:x,y") (has (vec-ref st-ve 0) "l.load:var:-5:i64:v0")
+                      (not (has (vec-ref st-ve 0) "l.load:var:16:i64:v0"))
+                      (has (vec-ref st-gen 0) "#add:x,y") (not (has (vec-ref st-gen 0) "l.load:var:-5:i64:v0"))
+                      (not (has (vec-ref st-gen 0) "l.load:var:16:i64:v0")))))
+    (list (xa-air-opt-licm-st-check ok-big "w2-fev-fast-path-big-pair")
+          (xa-air-opt-licm-st-check ok-150 "w2-fev-lam-memo-150")
+          (xa-air-opt-licm-st-check ok-ovf "w2-fev-div-ovf-fallback")
+          (xa-air-opt-licm-st-check ok-bcat "w2-fev-bcat-fuel-charge")
+          (xa-air-opt-licm-st-check ok-gf "w2-r1w-gf-del-wl")
+          (xa-air-opt-licm-st-check ok-gvn "w2-gvn-o1-store-proj"))))
 
 ;; Direct unit and mutant-pin selftest suite for Big-O compiler helpers (wired into `xa-air-opt-selftest`).
 (def xa-air-opt-bigo-helpers-selftest ()
@@ -2591,7 +2692,8 @@
     (append (xa-air-opt-bigo-licm-pwf-checks)
       (append (xa-air-opt-bigo-r4-ra-checks)
         (append (xa-air-opt-bigo-order-checks)
-          (append (xa-air-opt-bigo-brs-checks) (xa-air-opt-gvn-legacy-av-checks)))))
+          (append (xa-air-opt-bigo-brs-checks)
+            (append (xa-air-opt-gvn-legacy-av-checks) (xa-air-opt-w2-fev-gvn-checks))))))
     nil))
 
 ;; Handler-free `h.case` arm entering a join reachable via normal edges: R3 pred-st-fwd must NOT rewrite the join

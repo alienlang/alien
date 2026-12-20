@@ -529,12 +529,13 @@
                (xa-air-opt-rebuild-bi blocks (fx+ b 1) nb is 0 (vec-len is)
                  (xa-air-opt-rb-bp-m bps b vid valtbl) (car ov) (cdr ov))))))))))
 
-;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx after IR rewrites.
+;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx (reusing `blkidx` when unchanged).
 (def xa-air-opt-rebuild-fn (fn blocks)
-  (let* ((nb (vec-len blocks)) (rb (xa-air-opt-rb-renum-blks blocks 0 nb nil (map) nil))
+  (let* ((nb (vec-len blocks)) (oblks (xa-air-fn-blocks fn)) (obi (xa-air-fn-blkidx fn))
+         (rb (if (and (not (eq oblks blocks)) (mapp obi) (fx= (map-len obi) nb) (vecp oblks) (fx= (vec-len oblks) nb) (xa-air-opt-same-blkidx-p oblks blocks obi 0 nb))
+               (cons blocks obi) (xa-air-opt-rb-renum-blks blocks 0 nb nil (map) nil)))
          (nblks (car rb)) (vr (xa-air-opt-rebuild-bi nblks 0 nb (vec) 0 0 (map) nil 0)))
-    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-      (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (nth 0 vr) (nth 1 vr) (cdr rb) (xa-air-fn-attrs fn))))
+    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (nth 0 vr) (nth 1 vr) (cdr rb) (xa-air-fn-attrs fn))))
 
 ;; The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
 ;; `(valtbl valord)`, or nil as soon as a block's id differs from its index.
