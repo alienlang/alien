@@ -286,6 +286,12 @@
          (o-on (sz/sanitize-opts (list "a" "p" "img" "pre" "x-card") (list "href" "src" "onclick" "ONERROR" "class")
                                  (list "https") nil)))
     (->> fails
+      (probe "fastpath entity leaf button inside open p preserves p-op flag"
+        (lambda () -> bool
+          (let ((s1 (ok-str (h/html-serialize (doc-of (h/html-parse "<!DOCTYPE html><html><head></head><body><p><button>a&amp;b</button><div>x</div></p></body></html>")))))
+                (s2 (ok-str (h/html-serialize (doc-of (h/html-parse "<!DOCTYPE html><html><head></head><body><p><button>a&amp;b</button><p>y</p></body></html>"))))))
+            (and (equal s1 "<!DOCTYPE html><html><head></head><body><p><button>a&amp;b</button></p><div>x</div><p></p></body></html>")
+                 (equal s2 "<!DOCTYPE html><html><head></head><body><p><button>a&amp;b</button></p><p>y</p></body></html>")))))
       (probe "clean->slow attr dedup + entity decode"
         (lambda () -> bool
           (let ((ser (ok-str (h/html-serialize d-dup))))
