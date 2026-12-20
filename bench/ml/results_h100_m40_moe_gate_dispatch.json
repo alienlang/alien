@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "suite": "h100_m40_moe_gate_dispatch",
+  "provenance": {
+    "code_commit": "c8cbf098c0bd",
+    "dirty_tree": false,
+    "source_tree_sha256": "4ec540b99c2e2af8e5aa148ee05904987539faf15ad5a59441ccd137aaa9966b",
+    "script_sha256": "f60848977a998310ee59338e7880d8d88636d1eb242a898acc4413aace2f0b11",
+    "lib1_sha256": "57420a5401d00a014973938cfb3bf1076c6a38fa066d8942bb962c826552c872",
+    "lib2_sha256": "f824ef4b2475c3a6823e1295edde2833745587f8094c68b07f5847abfeddc84d",
+    "sanity_bin_sha256": "95a8c3e61631675ec497f1808b5844c1994802d050d9f52dd83710341286e345",
+    "build_flags": "-O3 -std=c++17 -arch=sm_90a -lineinfo",
+    "nvcc_version": "release 12.8, V12.8.93",
+    "gpu": "NVIDIA H100",
+    "compute_capability": "9.0",
+    "python_version": "3.14.10",
+    "torch_version": "2.17.0a0",
+    "torch_cuda_version": "13.3.0",
+    "triton_version": "3.10.0",
+    "version_note": "stripped internal build suffix after '+' for Pure-OSS hygiene",
+    "selected_suites": [
+      "1",
+      "2",
+      "3"
+    ],
+    "torch_compile_enabled": true,
+    "rng_policy": "per-suite deterministic seed (42 + suite_id), invariant to --suites split",
+    "source_tree_hash_recipe": "sha256 over sorted(ext/ml/hopper/*) encoded as path\\0bytes\\0",
+    "classification_statistic": "median_ms",
+    "tie_band": [
+      0.98,
+      1.02
+    ],
+    "timing_protocol": "interleaved counterbalanced A-B-B-A CUDA Graph with 256 MiB L2 eviction once per inner-replay sample group (per-suite inner_replays_per_evict recorded in each entry)"
+  },
+  "summary_vs_pt_cg": {
+    "win": 4,
+    "tie": 0,
+    "loss": 0
+  },
+  "summary_vs_pt_compile_cg": {
+    "win": 4,
+    "tie": 0,
+    "loss": 0
+  },
+  "shapes": [
+    {
+      "name": "Mixtral_N4096_D4096_E8_K2",
+      "N": 4096,
+      "D": 4096,
+      "E": 8,
+      "K": 2,
+      "alien_us": 121.99,
+      "alien_p95_us": 122.5,
+      "pt_cg_us": 625.53,
+      "pt_cg_p95_us": 626.33,
+      "speedup_vs_pt_cg": 5.128,
+      "classification_vs_pt_cg": "win",
+      "alien_paired_compile_us": 121.15,
+      "pt_compile_cg_us": 164.98,
+      "speedup_vs_pt_compile_cg": 1.362,
+      "classification_vs_pt_compile_cg": "win",
+      "inner_replays_per_evict": 4,
+      "parity": {
+        "cos": 1.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "name": "RecSys_N4096_D1024_E16_K2",
+      "N": 4096,
+      "D": 1024,
+      "E": 16,
+      "K": 2,
+      "alien_us": 42.48,
+      "alien_p95_us": 43.04,
+      "pt_cg_us": 236.32,
+      "pt_cg_p95_us": 236.74,
+      "speedup_vs_pt_cg": 5.562,
+      "classification_vs_pt_cg": "win",
+      "alien_paired_compile_us": 41.88,
+      "pt_compile_cg_us": 79.34,
+      "speedup_vs_pt_compile_cg": 1.894,
+      "classification_vs_pt_compile_cg": "win",
+      "inner_replays_per_evict": 4,
+      "parity": {
+        "cos": 1.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "name": "QwenMoE_N4096_D2048_E64_K4",
+      "N": 4096,
+      "D": 2048,
+      "E": 64,
+      "K": 4,
+      "alien_us": 113.18,
+      "alien_p95_us": 113.41,
+      "pt_cg_us": 585.47,
+      "pt_cg_p95_us": 586.22,
+      "speedup_vs_pt_cg": 5.173,
+      "classification_vs_pt_cg": "win",
+      "alien_paired_compile_us": 112.15,
+      "pt_compile_cg_us": 155.28,
+      "speedup_vs_pt_compile_cg": 1.385,
+      "classification_vs_pt_compile_cg": "win",
+      "inner_replays_per_evict": 4,
+      "parity": {
+        "cos": 1.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "name": "DeepSeek_N4096_D7168_E128_K8",
+      "N": 4096,
+      "D": 7168,
+      "E": 128,
+      "K": 8,
+      "alien_us": 563.71,
+      "alien_p95_us": 564.89,
+      "pt_cg_us": 3151.84,
+      "pt_cg_p95_us": 3153.62,
+      "speedup_vs_pt_cg": 5.591,
+      "classification_vs_pt_cg": "win",
+      "alien_paired_compile_us": 562.54,
+      "pt_compile_cg_us": 920.67,
+      "speedup_vs_pt_compile_cg": 1.637,
+      "classification_vs_pt_compile_cg": "win",
+      "inner_replays_per_evict": 4,
+      "parity": {
+        "cos": 1.0,
+        "rel_l2": 0.0,
+        "max_abs": 0.0
+      }
+    }
+  ]
+}

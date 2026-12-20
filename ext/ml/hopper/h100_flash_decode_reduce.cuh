@@ -178,13 +178,16 @@ __device__ __noinline__ float h100_exact_qk_dot_q8_f64(
 
 template <bool IS_FP16>
 __device__ __forceinline__ uint32_t h100_pack2_from_f32(float a, float b) {
-    if constexpr (IS_FP16) {
-        __half2 h = __floats2half2_rn(a, b);
-        return *reinterpret_cast<const uint32_t *>(&h);
-    } else {
-        __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
-        return *reinterpret_cast<const uint32_t *>(&v);
-    }
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
+    uint32_t out;
+    if constexpr (IS_FP16) asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    else asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    if constexpr (IS_FP16) { __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<const uint32_t *>(&h); }
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t *>(&v);
+#endif
 }
 
 template <bool IS_FP16>
