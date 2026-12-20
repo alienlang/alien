@@ -2245,7 +2245,9 @@
          (dd (p2b-llvm-tool (list "llvm-dwarfdump" "llvm-dwarfdump-19" "llvm-dwarfdump-18" "llvm-dwarfdump-17")
                (list "dwarfdump") macos))
          (sta0 (p2b-audit tmp stw alien comp od nm dd))
-         (sta (p2b-fused-a64-obj-check tmp sta0 comp nm od macos)))
+         (sta1 (p2b-fused-a64-obj-check tmp sta0 comp nm od macos))
+         (sta2 (p2b-fused-a64-o2-4k-obj-check tmp sta1 comp nm od macos))
+         (sta (p2b-fused-a64-o2-4k-priv-check tmp sta2 comp nm od macos)))
     (print (cat "=== phase2b_apple_test: PASS=" (str (nth 0 sta)) " FAIL=" (str (nth 1 sta))
                 " SKIP=" (str (nth 2 sta)) " ==="))
     (cond
@@ -2305,8 +2307,8 @@
          (elf-f (cat tmp "/fused_a64_o1.o"))
          (elf-0 (cat tmp "/fused_a64_o0.o"))
          (_w (write-file src (p2b-fused-src-loop 0 2056 nil)))
-         ;; Since 2dd8fbfa61 moved -O2 AArch64 objects onto whole-module private def- inlining, the 8-way fused
-         ;; parallel object path (`xa-be-a64-obj-try-fused`) engages at default -O1 (`(null o2-real)`).
+         ;; At default -O1 (`(null o2-real)`), the 8-way fused parallel path (`xa-be-a64-obj-try-fused`) engages at
+         ;; `>= 2048` defs; at `-O2`, `< 4096` stays whole-module (private `def-` inlining) and `>= 4096` streams fused.
          (r1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "--file" src "--out-obj" dar1)))
          (r2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "--file" src "--out-obj" dar2)))
          (r20 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O0" "--file" src "--out-obj" dar0)))
@@ -2396,6 +2398,195 @@
            (and b-ok (fx= (nth 0 ef) 0) (fx= (nth 0 e0) 0)
                 (equal (s/trim (nth 1 ef)) "FUSED_OK:100")
                 (equal (nth 1 ef) (nth 1 e0)))))))))
+
+;; Pin the exact `-O2` 4095/4096-def object-path threshold (`xa-be-a64-obj-try-fused-on`) across BOTH Darwin Mach-O
+;; and Linux AArch64 ELF `.o`: 4095 defs `-O2` and 4096 defs `-Os` stay whole-module (`user < init`), while 4096 defs
+;; `-O2` engages 8-way fused streaming (`init < user`) and is bit-for-bit deterministic across two builds on both formats.
+;; Note: Darwin Mach-O distinguishes fused vs whole-module via `_main` `bl` relocations at 0xc4 (`xa_init_program`)
+;; and 0xcc (`xa-cli-main`), matching `p2b-fused-a64-obj-check`.
+(def- p2b-fused-a64-o2-4k-obj-check (tmp st comp nm od macos) (!io !fs !exec)
+  (let* ((s4095 (cat tmp "/o2_4095.aln"))
+         (s4096 (cat tmp "/o2_4096.aln"))
+         (d5 (cat tmp "/o2_dar_4095.o"))
+         (d6a (cat tmp "/o2_dar_4096_a.o"))
+         (d6b (cat tmp "/o2_dar_4096_b.o"))
+         (e5 (cat tmp "/o2_elf_4095.o"))
+         (e6a (cat tmp "/o2_elf_4096_a.o"))
+         (e6b (cat tmp "/o2_elf_4096_b.o"))
+         (e6s (cat tmp "/os_elf_4096.o"))
+         ;; `p2b-fused-src-loop 0 k` emits `k` `pf_i` defs + 1 `xa-cli-main` = `k+1` top-level forms & `n-f0 = k+1`.
+         (_w1 (write-file s4095 (p2b-fused-src-loop 0 4094 nil)))
+         (_w2 (write-file s4096 (p2b-fused-src-loop 0 4095 nil)))
+         (r1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" s4095 "--out-obj" d5)))
+         (r2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" s4096 "--out-obj" d6a)))
+         (r3 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" s4096 "--out-obj" d6b)))
+         (r4 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" s4095 "--out-obj" e5)))
+         (r5 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" s4096 "--out-obj" e6a)))
+         (r6 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" s4096 "--out-obj" e6b)))
+         (r7 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-Os" "--file" s4096 "--out-obj" e6s)))
+         (b-ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0)
+                    (fx= (nth 0 r4) 0) (fx= (nth 0 r5) 0) (fx= (nth 0 r6) 0) (fx= (nth 0 r7) 0)
+                    (p2b-file-p d5) (p2b-file-p d6a) (p2b-file-p d6b)
+                    (p2b-file-p e5) (p2b-file-p e6a) (p2b-file-p e6b) (p2b-file-p e6s)))
+         (st0 (p2b-check st "fused AArch64 -O2 (4096 defs) Mach-O and ELF .o builds succeed and are bit-for-bit deterministic"
+                (and b-ok (equal (read-file d6a) (read-file d6b)) (equal (read-file e6a) (read-file e6b)))))
+         (st1 (if (or (not (p2b-file-p nm)) (not (p2b-file-p od)))
+                (p2b-skip st0 "AArch64 -O2 4095/4096-def and -Os object boundary layout check" "llvm-nm/llvm-objdump")
+                (let* ((nm-e6 (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" e6a)))) nil))
+                       (nm-e5 (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" e5)))) nil))
+                       (nm-es (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" e6s)))) nil))
+                       (nm-d6 (if b-ok (s/split-lines (nth 1 (p2b-run (list nm d6a)))) nil))
+                       (nm-d5 (if b-ok (s/split-lines (nth 1 (p2b-run (list nm d5)))) nil))
+                       (od-d6 (if b-ok (s/split-lines (nth 1 (p2b-run (list od "-r" d6a)))) nil))
+                       (od-d5 (if b-ok (s/split-lines (nth 1 (p2b-run (list od "-r" d5)))) nil))
+                       (ie6 (p2b-nm-sym-off nm-e6 "xa_init_program"))
+                       (ue6 (p2b-nm-sym-off nm-e6 "xfn_1"))
+                       (ie5 (p2b-nm-sym-off nm-e5 "xa_init_program"))
+                       (ue5 (p2b-nm-sym-off nm-e5 "xfn_1"))
+                       (ies (p2b-nm-sym-off nm-es "xa_init_program"))
+                       (ues (p2b-nm-sym-off nm-es "xfn_1"))
+                       (id6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000c4")))
+                       (ud6 (p2b-nm-sym-off nm-d6 (p2b-od-b26-tgt od-d6 "00000000000000cc")))
+                       (id5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000c4")))
+                       (ud5 (p2b-nm-sym-off nm-d5 (p2b-od-b26-tgt od-d5 "00000000000000cc"))))
+                  (p2b-check st0 "AArch64 -O2 exact object cutoff: 4096 -O2 fused (init<user) vs 4095 -O2 & 4096 -Os whole-module (user<init)"
+                    (and b-ok (fx>= ie6 0) (fx>= ue6 0) (fx< ie6 ue6)
+                         (fx>= ie5 0) (fx>= ue5 0) (fx< ue5 ie5)
+                         (fx>= ies 0) (fx>= ues 0) (fx< ues ies)
+                         (fx>= id6 0) (fx>= ud6 0) (fx< id6 ud6)
+                         (fx>= id5 0) (fx>= ud5 0) (fx< ud5 id5)))))))
+    (if (not macos)
+      st1
+      (let ((dar-cc (if (p2b-file-p "/usr/bin/clang") "/usr/bin/clang" (p2b-tool (list "clang")))))
+        (if (not (p2b-file-p dar-cc))
+          (p2b-skip st1 "AArch64 -O2 4096-def fused Mach-O live parity on macOS arm64" "clang")
+          (let* ((sdk (sh/getenv "SDKROOT"))
+                 (sdk-args (if (and (stringp sdk) (fx> (len sdk) 0)) (list "-isysroot" sdk) nil))
+                 (b6 (cat tmp "/dar_4096_o2_live"))
+                 (b5 (cat tmp "/dar_4095_o2_live"))
+                 (rl6 (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list d6a "-o" b6 "-lpthread" "-lm"))) (list 1 "" "build failed")))
+                 (rl5 (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list d5 "-o" b5 "-lpthread" "-lm"))) (list 1 "" "build failed")))
+                 (e6 (if (fx= (nth 0 rl6) 0) (p2b-run (list b6)) rl6))
+                 (e5 (if (fx= (nth 0 rl5) 0) (p2b-run (list b5)) rl5)))
+            (p2b-check st1 "AArch64 -O2 4096-def fused Mach-O matches 4095-def whole-module Mach-O live on macOS arm64 (FUSED_OK:100)"
+              (and b-ok (fx= (nth 0 e6) 0) (fx= (nth 0 e5) 0)
+                   (equal (s/trim (nth 1 e6)) "FUSED_OK:100")
+                   (equal (nth 1 e6) (nth 1 e5))))))))))
+
+;; Slice objdump `-d -r` output starting at `<fn>:` (to end-of-body `\n\n` or EOF) so earlier functions' relocations never pollute the check.
+(def- p2b-dis-fn-body ((dis str) (fn str)) -> str
+  (let ((p (string-find dis (cat "<" fn ">:") 0)))
+    (if (fx< p 0)
+      ""
+      (let ((e (string-find dis "\n\n" p)))
+        (sub dis p (if (fx< e 0) (len dis) e))))))
+
+;; True when relocation-aware objdump (`-d -r`) function body `body` contains a branch/call targeting `sym` (direct
+;; `<sym>` or a branch relocation such as `R_AARCH64_CALL26` / `ARM64_RELOC_BRANCH26` naming exact `sym`).
+(def- p2b-dis-calls-sym-p ((body str) (sym str)) -> bool
+  (let ((b (cat body "\n")))
+    (or (p2b-has-p b (cat "<" sym ">"))
+        (p2b-has-p b (cat "CALL26\t" sym "\n"))
+        (p2b-has-p b (cat "CALL26 " sym "\n"))
+        (p2b-has-p b (cat "BRANCH26\t" sym "\n"))
+        (p2b-has-p b (cat "BRANCH26 " sym "\n")))))
+
+;; Pin cross-chunk budgeted private `def-` eligibility on a 4100-def fused `-O2` AArch64 object (each chunk runs
+;; deterministic 1% AIR-H budgeted selection over its home-chunk candidates plus module-wide pure `def-` leaves):
+;; `step-priv-a` (`xfn_1`, chunk 0) and `step-priv-b` (`xfn_4098`, chunk 7) both compete inside `hot-call` (`xfn_4099`,
+;; chunk 7). Under `-O2`, both calls are inlined (`-d -r` has 0 call/reloc to `xfn_1` and `xfn_4098`) while both callees
+;; stay unshaken; under `-O1` (uninlined negative control), `-d -r` MUST detect both retained calls.
+(def- p2b-fused-a64-o2-4k-priv-check (tmp st comp nm od macos) (!io !fs !exec)
+  (let* ((src (cat tmp "/o2_4100_xchunk_priv.aln"))
+         (obj-e2 (cat tmp "/o2_4100_priv_elf_o2.o"))
+         (obj-e1 (cat tmp "/o2_4100_priv_elf_o1.o"))
+         (obj-d2 (cat tmp "/o2_4100_priv_dar_o2.o"))
+         (priv-head
+           (cat "(def- step-priv-a ((n i64) (acc i64)) -> i64\n"
+                "  (let* ((a (fx+ (fx* n 3) 5)) (b (fx+ (fx* a 5) (fxand n 7)))\n"
+                "         (c (fx+ (fx* b 7) (fxand a 15))) (d (fx+ (fx* c 11) (fxand b 31))))\n"
+                "    (fx+ acc (fxand d 255))))\n"))
+         (priv-tail
+           (cat "(def- step-priv-b ((n i64) (acc i64)) -> i64\n"
+                "  (let* ((a (fx+ (fx* n 5) 3)) (b (fx+ (fx* a 3) (fxand n 15)))\n"
+                "         (c (fx+ (fx* b 7) (fxand a 7))))\n"
+                "    (fx+ acc (fxand c 127))))\n"
+                "(def hot-call ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (hot-call (fx- n 1) (step-priv-b n (step-priv-a n acc)))))\n"
+                "(def xa-cli-main () -> i64 !io (progn (print (cat \"PRIV_FUSED_OK:\" (str (fx+ (pf_0 0) (hot-call 100 0))))) 0))\n"))
+         (mid (let* ((s0 (p2b-fused-src-loop 0 4096 nil))
+                     (p (string-find s0 "(def xa-cli-main" 0)))
+                (if (fx> p 0) (sub s0 0 p) s0)))
+         (_w (write-file src (cat priv-head mid priv-tail)))
+         (re2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--file" src "--out-obj" obj-e2)))
+         (re1 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O1" "--file" src "--out-obj" obj-e1)))
+         (rd2 (p2b-run (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--file" src "--out-obj" obj-d2)))
+         (b-ok (and (fx= (nth 0 re2) 0) (fx= (nth 0 re1) 0) (fx= (nth 0 rd2) 0)
+                    (p2b-file-p obj-e2) (p2b-file-p obj-e1) (p2b-file-p obj-d2)))
+         ;; Unconditional build assertion so a compiler failure is never masked by optional-tool [SKIP] branches.
+         (st-b (p2b-check st "fused AArch64 -O2/-O1 4100-def cross-chunk private def- object builds succeed" b-ok))
+         (st0 (if (or (not (p2b-file-p nm)) (not (p2b-file-p od)))
+                (p2b-skip st-b "fused AArch64 -O2 cross-chunk private def- inlining audit" "llvm-nm/llvm-objdump")
+                (let* ((nm-ls (if b-ok (s/split-lines (nth 1 (p2b-run (list nm "-n" obj-e2)))) nil))
+                       (ie (p2b-nm-sym-off nm-ls "xa_init_program"))
+                       (u1 (p2b-nm-sym-off nm-ls "xfn_1"))
+                       (sb (p2b-nm-sym-off nm-ls "xfn_4098"))
+                       (hc (p2b-nm-sym-off nm-ls "xfn_4099"))
+                       (dis-o2 (if b-ok (p2b-dis-fn-body (nth 1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" "--disassemble=xfn_4099" obj-e2))) "xfn_4099") ""))
+                       (dis-o1 (if b-ok (p2b-dis-fn-body (nth 1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" "--disassemble=xfn_4099" obj-e1))) "xfn_4099") "")))
+                  (p2b-check st-b "fused AArch64 -O2 (4100 defs) inlines both cross-chunk xfn_1 (chunk 0) & home-chunk xfn_4098 (chunk 7) into xfn_4099 (-d -r 0 call/reloc; -O1 neg control detects both)"
+                    (and b-ok (fx>= ie 0) (fx>= u1 0) (fx< ie u1) (fx>= sb 0) (fx>= hc 0)
+                         (p2b-has-p dis-o2 "<xfn_4099>:")
+                         (not (p2b-dis-calls-sym-p dis-o2 "xfn_1"))
+                         (not (p2b-dis-calls-sym-p dis-o2 "xfn_4098"))
+                         (p2b-has-p dis-o1 "<xfn_4099>:")
+                         (p2b-dis-calls-sym-p dis-o1 "xfn_1")
+                         (p2b-dis-calls-sym-p dis-o1 "xfn_4098"))))))
+         (clang (p2b-tool (list "clang")))
+         (lld (p2b-tool (list "ld.lld")))
+         (qemu (p2b-tool (list "qemu-aarch64"))))
+    (cond
+      (macos
+       (let ((dar-cc (if (p2b-file-p "/usr/bin/clang") "/usr/bin/clang" clang)))
+         (if (not (p2b-file-p dar-cc))
+           (p2b-skip st0 "fused AArch64 -O2 4100-def cross-chunk private def- Mach-O live execution" "clang")
+           (let* ((sdk (sh/getenv "SDKROOT"))
+                  (sdk-args (if (and (stringp sdk) (fx> (len sdk) 0)) (list "-isysroot" sdk) nil))
+                  (bin (cat tmp "/o2_4100_priv_dar"))
+                  (rl (if b-ok (p2b-run (append (list dar-cc "-arch" "arm64" "-mmacosx-version-min=14.0") sdk-args (list obj-d2 "-o" bin "-lpthread" "-lm"))) (list 1 "" "build failed")))
+                  (ex (if (fx= (nth 0 rl) 0) (p2b-run (list bin)) rl)))
+             (p2b-check st0 "fused AArch64 -O2 4100-def cross-chunk private def- Mach-O runs natively on macOS arm64 (PRIV_FUSED_OK:19104)"
+               (and b-ok (fx= (nth 0 ex) 0) (equal (s/trim (nth 1 ex)) "PRIV_FUSED_OK:19104")))))))
+      ((not (and (p2b-file-p clang) (p2b-file-p lld) (p2b-file-p qemu)))
+       (p2b-skip st0 "fused AArch64 -O2 4100-def cross-chunk private def- ELF .o live qemu-aarch64 execution" "clang/ld.lld/qemu-aarch64"))
+      (t
+       (let* ((crt-c (cat tmp "/priv_crt0.c"))
+              (crt-o (cat tmp "/priv_crt0.o"))
+              (bin2 (cat tmp "/o2_4100_priv_elf_o2"))
+              (bin1 (cat tmp "/o2_4100_priv_elf_o1"))
+              ;; Minimal freestanding crt0 for single-threaded qemu-aarch64 smoke execution (pthread_create returns -1;
+              ;; this fixture spawns no threads and runtime falls back cleanly when single-threaded).
+              (_wc (write-file crt-c
+                     (cat "#include <stdint.h>\n#include <stddef.h>\nextern int main(int,char**,char**);\n"
+                          "__attribute__((naked)) void _start(void){__asm__ volatile(\"ldr x0,[sp]\\nadd x1,sp,#8\\nadd x2,x1,x0,lsl #3\\nadd x2,x2,#8\\nbl main\\nmov x8,#94\\nsvc #0\\n\");}\n"
+                          "unsigned long getauxval(unsigned long t){(void)t;return 0;} char *getenv(const char *n){(void)n;return 0;}\n"
+                          "int clock_gettime(int i,void *ts){(void)i;((uint64_t*)ts)[0]=0;((uint64_t*)ts)[1]=0;return 0;}\n"
+                          "int pthread_attr_init(void*a){(void)a;return 0;} int pthread_attr_destroy(void*a){(void)a;return 0;}\n"
+                          "int pthread_attr_setstack(void*a,void*b,size_t s){(void)a;(void)b;(void)s;return 0;}\n"
+                          "int pthread_attr_getstack(const void*a,void**b,size_t*s){(void)a;*b=0;*s=0;return -1;}\n"
+                          "int pthread_getattr_np(unsigned long t,void*a){(void)t;(void)a;return -1;}\n"
+                          "int pthread_create(void*t,const void*a,void*(*f)(void*),void*g){(void)t;(void)a;(void)f;(void)g;return -1;}\n"
+                          "unsigned long pthread_self(void){return 1;} void*pthread_getspecific(unsigned k){(void)k;return 0;}\n"
+                          "int pthread_setspecific(unsigned k,const void*v){(void)k;(void)v;return 0;}\n"
+                          "int pthread_tryjoin_np(unsigned long t,void**r){(void)t;(void)r;return -1;}\n")))
+              (rc (if b-ok (p2b-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" crt-c "-o" crt-o)) (list 1 "" "")))
+              (rl2 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin2 crt-o obj-e2)) (list 1 "" "")))
+              (rl1 (if (fx= (nth 0 rc) 0) (p2b-run (list lld "-static" "-o" bin1 crt-o obj-e1)) (list 1 "" "")))
+              (ex2 (if (fx= (nth 0 rl2) 0) (p2b-run (list qemu bin2)) (list 1 "" "")))
+              (ex1 (if (fx= (nth 0 rl1) 0) (p2b-run (list qemu bin1)) (list 1 "" ""))))
+         (p2b-check st0 "fused AArch64 -O2 & -O1 4100-def cross-chunk private def- ELF .o match live under qemu-aarch64 (PRIV_FUSED_OK:19104)"
+           (and b-ok (fx= (nth 0 ex2) 0) (fx= (nth 0 ex1) 0)
+                (equal (s/trim (nth 1 ex2)) "PRIV_FUSED_OK:19104")
+                (equal (nth 1 ex2) (nth 1 ex1)))))))))
 
 ;; Entry point: run the suite in a private temp directory (kept when ALIEN_KEEP_TMP is set) and exit non-zero on failure.
 (def xa-cli-main () (!io !fs !exec)
