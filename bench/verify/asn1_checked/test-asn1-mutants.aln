@@ -1,0 +1,387 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked ASN.1 DER Codec Lean 4.36.0 proof suite.
+;;; Reads bench/verify/asn1_checked/asn1_roots.txt, positive-control checks unmutated
+;;; Asn1CheckedProof.lean first, then injects 41 strictly non-equivalent planted faults directly
+;;; into temp copies of lib/asn1_checked.aln, re-extracts Asn1CheckedExtracted via build/alien +
+;;; build/alien-lean, verifies every mutated extraction compiles cleanly, and asserts Lean
+;;; rejects the SPECIFIC pinned target theorem in bench/verify/asn1_checked/Asn1CheckedProof.lean
+;;; with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/asn1_checked/asn1_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to 1..16.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
+
+;; Parse optional `--jobs <N>` CLI argument, falling back to `ASN1_MUTANT_JOBS` env var or 12.
+(def- parse-jobs-arg ((args (list str))) -> i64 !exec
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv-or "ASN1_MUTANT_JOBS" "")))
+       (if (fx> (len ev) 0) (clamp-jobs (int ev)) 12)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated Asn1CheckedExtracted.olean and verify Asn1CheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "Asn1CheckedExtracted.olean")
+                                  "bench/verify/asn1_checked/Asn1CheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated Asn1CheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog: 41 strictly non-equivalent planted faults across lib/asn1_checked.aln.
+(def- asn1-mutants () -> (list (list str))
+  (list
+    (list "A01_pc_allow_tag0" "asn1_checked.aln" "asn1_universal_pc_ok_exact"
+          "((= tag 0) nil)"
+          "((= tag 0) t)")
+    (list "A02_pc_cons_allow_prim" "asn1_checked.aln" "asn1_universal_pc_ok_exact"
+          "((or (= tag 8) (= tag 11) (= tag 16) (= tag 17) (= tag 29)) (if pc t nil))"
+          "((or (= tag 8) (= tag 11) (= tag 16) (= tag 17) (= tag 29)) t)")
+    (list "A03_pc_prim_allow_cons" "asn1_checked.aln" "asn1_universal_pc_ok_exact"
+          "(t (if pc nil t))))"
+          "(t t)))")
+    (list "A04_tag_high_lead_80" "asn1_checked.aln" "asn1_scan_tag_high_form_minimal_and_bounds"
+          "((= b1 128) -4)"
+          "((= b1 128) (+ pos 1))")
+    (list "A05_tag_high_lt31" "asn1_checked.aln" "asn1_scan_tag_high_form_minimal_and_bounds"
+          "(if (and (>= b1 31) (asn1-universal-pc-ok? cls b1 pc)) (+ pos 1) -4))"
+          "(if (and (>= b1 30) (asn1-universal-pc-ok? cls b1 pc)) (+ pos 1) -4))")
+    (list "A06_len_size_128" "asn1_checked.aln" "asn1_len_size_exact"
+          "((< n 128) 1)"
+          "((<= n 128) 1)")
+    (list "A07_len_indef_80" "asn1_checked.aln" "asn1_scan_len_rejects_non_der"
+          "((or (= b0 128) (= b0 255)) -5)"
+          "((= b0 255) -5)")
+    (list "A08_len_lead_zero" "asn1_checked.aln" "asn1_scan_len_rejects_non_der"
+          "((= f0 0) -5)"
+          "((= f0 256) -5)")
+    (list "A09_len_4byte_msb" "asn1_checked.aln" "asn1_scan_len_rejects_non_der"
+          "((and (= k 4) (>= f0 128)) -5)"
+          "((and (= k 4) (>= f0 256)) -5)")
+    (list "A10_len_nonmin_lt128" "asn1_checked.aln" "asn1_scan_len_rejects_non_der"
+          "((< v 128) -5)"
+          "((< v 127) -5)")
+    (list "A11_len_short_overrun" "asn1_checked.aln" "asn1_scan_len_short_form_exact"
+          "(if (> b0 (- end nx)) -3 nx))"
+          "(if (> b0 (+ 1 (- end nx))) -3 nx))")
+    (list "A12_bool_allow_01" "asn1_checked.aln" "asn1_bool_valid_exact"
+          "(or (= b 0) (= b 255)))))"
+          "(or (= b 0) (= b 1) (= b 255)))))")
+    (list "A13_null_allow_len1" "asn1_checked.aln" "asn1_null_valid_exact"
+          "(and (= n 0) (check-span (u8-vec-len buf) pos 0)))"
+          "(and (<= n 1) (check-span (u8-vec-len buf) pos 0)))")
+    (list "A14_int_lead_00" "asn1_checked.aln" "asn1_int_valid_exact"
+          "(and (not (and (= b0 0) (< b1 128)))"
+          "(and (not (and (= b0 0) (< b1 127)))")
+    (list "A15_int_lead_ff" "asn1_checked.aln" "asn1_int_valid_exact"
+          "(not (and (= b0 255) (>= b1 128))))))))"
+          "(not (and (= b0 255) (>= b1 129))))))))")
+    (list "A16_bitstr_unused_8" "asn1_checked.aln" "asn1_bitstring_valid_exact"
+          "((> unused 7) nil)"
+          "((> unused 8) nil)")
+    (list "A17_bitstr_len1_unused" "asn1_checked.aln" "asn1_bitstring_valid_exact"
+          "((= n 1) (= unused 0))"
+          "((= n 1) t)")
+    (list "A18_bitstr_trailing_bit" "asn1_checked.aln" "asn1_bitstring_valid_exact"
+          "((= unused 3) (= (mod last 8) 0))"
+          "((= unused 3) (= (mod last 4) 0))")
+    (list "A19_oid_lead_80" "asn1_checked.aln" "asn1_oid_valid_sound"
+          "((and (= arc-len 0) (= b 128)) nil)"
+          "((and (= arc-len 0) (= b 256)) nil)")
+    (list "A20_oid_unterm" "asn1_checked.aln" "asn1_oid_valid_sound"
+          "((>= (+ pos 1) end) nil)"
+          "((>= (+ pos 1) end) t)")
+    (list "A21_utf8_overlong_c0" "asn1_checked.aln" "asn1_utf8_valid_iff_rfc3629"
+          "((and (>= b0 194) (<= b0 223))"
+          "((and (>= b0 192) (<= b0 223))")
+    (list "A22_utf8_surrogate_ed" "asn1_checked.aln" "asn1_utf8_valid_iff_rfc3629"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 159)))"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 191)))")
+    (list "A23_printable_allow_at" "asn1_checked.aln" "asn1_printable_char_exact"
+          "(= b 45) (= b 46) (= b 47) (= b 58) (= b 61) (= b 63)))"
+          "(= b 45) (= b 46) (= b 47) (= b 58) (= b 61) (= b 63) (= b 64)))")
+    (list "A24_ia5_allow_80" "asn1_checked.aln" "asn1_ia5_valid_exact"
+          "((> (get-u8 buf pos) 127) nil)"
+          "((> (get-u8 buf pos) 128) nil)")
+    (list "A25_leap_year_100" "asn1_checked.aln" "asn1_days_in_month_exact"
+          "(if (or (and (= (mod year 4) 0) (not (= (mod year 100) 0))) (= (mod year 400) 0)) 29 28))"
+          "(if (= (mod year 4) 0) 29 28))")
+    (list "A26_utctime_z_check" "asn1_checked.aln" "asn1_utctime_valid_exact"
+          "((not (= (get-u8 buf (+ pos 12)) 90)) nil)"
+          "((not (= (get-u8 buf (+ pos 12)) 90)) t)")
+    (list "A27_gentime_trailing_0" "asn1_checked.aln" "asn1_gentime_valid_exact"
+          "((= (get-u8 buf (+ pos (- n 2))) 48) nil)"
+          "((= (get-u8 buf (+ pos (- n 2))) 256) nil)")
+    (list "A28_slice_le_order" "asn1_checked.aln" "asn1_slice_le_iff"
+          "((> ba bb) nil)"
+          "((> ba bb) t)")
+    (list "A29_walk_max_depth" "asn1_checked.aln" "asn1_walk_step_rejects_items_depth_set_and_prim"
+          "((>= depth max-depth) (st-ret st1 -9))"
+          "((> depth max-depth) (st-ret st1 -9))")
+    (list "A30_walk_set_bypass" "asn1_checked.aln" "asn1_walk_step_rejects_items_depth_set_and_prim"
+          "(if (not (set-order-ok? buf st base pos elem-end))"
+          "(if nil")
+    (list "A31_validate_empty_stack" "asn1_checked.aln" "asn1_validate_bounds_and_guards"
+          "(if (or (< need 1) (< (i64-vec-len st) 1) (< (i64-vec-len st) need))"
+          "(if (< need 1)")
+    (list "A32_valid_trailing_bytes" "asn1_checked.aln" "asn1_validate_bounds_and_guards"
+          "(and (>= res 0) (= res (+ off n))))))"
+          "(>= res 0))))")
+    (list "A33_encode_bool_01" "asn1_checked.aln" "asn1_encode_bool_roundtrip"
+          "(put-u8 o1 (+ wp 2) (if v 255 0)))))"
+          "(put-u8 o1 (+ wp 2) (if v 1 0)))))")
+    (list "A34_encode_i64_tag" "asn1_checked.aln" "asn1_encode_i64_roundtrip"
+          "((o0 !u8-vec) (put-u8 out wp 2))"
+          "((o0 !u8-vec) (put-u8 out wp 4))")
+    (list "A35_parse_2d_nondigit_zero" "asn1_checked.aln" "asn1_parse_2d_exact"
+          "(if (and (digit? a) (digit? b)) (+ (* (- a 48) 10) (- b 48)) -1)))"
+          "(if (and (digit? a) (digit? b)) (+ (* (- a 48) 10) (- b 48)) 0)))")
+    (list "A36_set_record_elem_noop" "asn1_checked.aln" "asn1_set_record_elem_exact"
+          "(st-set (st-set st (+ base 2) pos) (+ base 3) elem-end)"
+          "st")
+    (list "A37_pc_allow_reserved15_high" "asn1_checked.aln" "asn1_universal_pc_ok_exact"
+          "((or (< tag 0) (= tag 15) (> tag 30)) nil)"
+          "((< tag 0) nil)")
+    (list "A38_prim_drop_enumerated" "asn1_checked.aln" "asn1_prim_content_valid_exact"
+          "((= tag 10) (asn1-int-valid? buf pos n))"
+          "((= tag 10) t)")
+    (list "A39_walk_drop_nested_strict_set" "asn1_checked.aln" "asn1_walk_loop_der_tree_sound"
+          "((st2 !i64-vec) (push-child-frame st1 depth elem-end strict-set cls tag)))"
+          "((st2 !i64-vec) (push-child-frame st1 depth elem-end nil cls tag)))")
+    (list "A40_walk_skip_child_descent" "asn1_checked.aln" "asn1_walk_loop_der_tree_sound"
+          "(let (((st2 !i64-vec) (push-child-frame st1 depth elem-end strict-set cls tag)))\n                            (st-cont st2 vpos (+ depth 1) (- rem-items 1)))"
+          "(st-cont st1 elem-end depth (- rem-items 1))")
+    (list "A41_prim_drop_relative_oid" "asn1_checked.aln" "asn1_prim_content_valid_exact"
+          "((= tag 13) (asn1-oid-valid? buf pos n))"
+          "((= tag 13) t)")))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "result.aln" "asn1_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "asn1_checked.aln"))
+           (expanded (sh/path-join mdir "Asn1CheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "Asn1CheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "Asn1CheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "Asn1CheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (asn1-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "asn1-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated Asn1CheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/asn1_checked/asn1_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "Asn1CheckedExtracted") ""))
+         (proof-file "bench/verify/asn1_checked/Asn1CheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] asn1 mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] asn1 mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] asn1 mutants: missing Asn1CheckedExtracted in asn1_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] asn1 mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (asn1-mutants))) "/" (str (length (asn1-mutants)))
+                              " target-pinned real-production ASN.1 mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))

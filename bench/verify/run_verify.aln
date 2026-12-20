@@ -3643,6 +3643,12 @@
     (vec "WsCheckedExtracted" 'extracted "bench/verify/ws_checked/WsCheckedExtracted.lean"
          "lib/ws_checked.aln"
          "@manifest:bench/verify/ws_checked/ws_roots.txt")
+    (vec "Asn1CheckedExtracted" 'extracted "bench/verify/asn1_checked/Asn1CheckedExtracted.lean"
+         "lib/asn1_checked.aln"
+         "@manifest:bench/verify/asn1_checked/asn1_roots.txt")
+    (vec "QuicCheckedExtracted" 'extracted "bench/verify/quic_checked/QuicCheckedExtracted.lean"
+         "lib/quic_checked.aln"
+         "@manifest:bench/verify/quic_checked/quic_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10473,6 +10479,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict ws_checked Init-only allowlist")))
          ((null (member "WsCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import WsCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "Asn1CheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Asn1CheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict asn1_checked Init-only allowlist")))
+         ((null (member "Asn1CheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import Asn1CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "QuicCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "QuicCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict quic_checked Init-only allowlist")))
+         ((null (member "QuicCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import QuicCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))

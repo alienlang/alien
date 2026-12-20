@@ -1,0 +1,198 @@
+;;; tests/quic_checked_test.aln -- Compact table-driven conformance, hostile-QUIC, 62-bit limb,
+;;; fail-closed API, and encoder-roundtrip suite for lib/quic_checked.aln (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import quic_checked :as qc)
+(import result :as res)
+
+;; Build `u8-vec` from a list of byte integers.
+(def- u8-fill ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-fill (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Construct a `u8-vec` from a list of byte values.
+(def- bv ((xs (list i64))) -> u8-vec
+  (u8-fill (u8-vec-make (length xs) 0) xs 0))
+
+;; Check `(hi, lo)` varint encode -> decode roundtrip in strict-minimal mode.
+(def- check-vi-pairs ((xs (list (pair i64 i64)))) -> bool
+  (if (null xs)
+    t
+    (let* ((hi (car (car xs)))
+           (lo (cdr (car xs)))
+           (sz (qc/quic-varint-size-u62 hi lo))
+           (buf (qc/quic-encode-varint-u62 (u8-vec-make 16 0) 2 hi lo))
+           (r (qc/quic-scan-varint buf 2 16 t)))
+      (if (and (fx> sz 0) (fx= (qc/quicvarintres-err r) 0)
+               (fx= (qc/quicvarintres-hi r) hi) (fx= (qc/quicvarintres-lo r) lo)
+               (fx= (qc/quicvarintres-next r) (fx+ 2 sz)))
+        (check-vi-pairs (cdr xs))
+        nil))))
+
+;; Test 1: 62-bit varint limbs, strict-minimal rejection, and truncation.
+(def- test-varints () -> bool
+  (let* ((nm2 (qc/quic-scan-varint (bv (list 64 63)) 0 2 t))
+         (nm2-ok (qc/quic-scan-varint (bv (list 64 63)) 0 2 nil))
+         (nm4 (qc/quic-scan-varint (bv (list 128 0 63 255)) 0 4 t))
+         (nm8 (qc/quic-scan-varint (bv (list 192 0 0 0 63 255 255 255)) 0 8 t))
+         (tr8 (qc/quic-scan-varint (bv (list 192 0 0 0 0 0 0)) 0 7 nil)))
+    (and (check-vi-pairs
+           (list (cons 0 0) (cons 0 63) (cons 0 64) (cons 0 16383) (cons 0 16384)
+                 (cons 0 1073741823) (cons 0 1073741824) (cons 0 4294967295)
+                 (cons 1 0) (cons 268435456 0) (cons 1073741823 4294967295)))
+         (fx= (qc/quic-varint-size-u62 1073741824 0) 0)
+         (fx= (qc/quicvarintres-err nm2) -3) (fx= (qc/quicvarintres-err nm2-ok) 0)
+         (fx= (qc/quicvarintres-err nm4) -3) (fx= (qc/quicvarintres-err nm8) -3)
+         (fx= (qc/quicvarintres-err tr8) -2))))
+
+;; Test 2: RFC 9000 & RFC 9369 Long/Short packet headers (VN, Initial, 0-RTT, Handshake, Retry, Short).
+(def- test-headers () -> bool
+  (let* ((vn (bv (list 128 0 0 0 0 1 170 1 187 0 0 0 1)))
+         (vn-bad (bv (list 128 0 0 0 0 0 0 1 2 3)))
+         (init-v1 (bv (list 192 0 0 0 1 1 10 1 20 2 99 100 3 1 2 3)))
+         (init-v2 (bv (list 208 107 51 67 207 0 0 0 2 7 8)))
+         (hs-v1 (bv (list 224 0 0 0 1 0 0 2 1 2)))
+         (retry-ok (bv (list 240 0 0 0 1 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)))
+         (retry-bad (bv (list 240 0 0 0 1 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))
+         (retry-z1 (bv (list 240 0 0 0 1 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+         (retry-z2 (bv (list 192 107 51 67 207 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)))
+         (init-zlen (bv (list 192 0 0 0 1 0 0 0 0)))
+         (hs-zlen (bv (list 224 0 0 0 1 0 0 0)))
+         (bad-ver (bv (list 192 0 0 0 2 0 0 0 1 0)))
+         (bad-fix (bv (list 128 0 0 0 1 0 0 0)))
+         (bad-cid (bv (list 192 0 0 0 1 21 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (r-vn (qc/quic-validate-long-hdr vn 0 13))
+         (r-vnb (qc/quic-validate-long-hdr vn-bad 0 10))
+         (r-i1 (qc/quic-validate-long-hdr init-v1 0 16))
+         (r-i2 (qc/quic-validate-long-hdr init-v2 0 11))
+         (r-hs (qc/quic-validate-long-hdr hs-v1 0 10))
+         (r-rt (qc/quic-validate-long-hdr retry-ok 0 24))
+         (r-rtb (qc/quic-validate-long-hdr retry-bad 0 22))
+         (r-rz1 (qc/quic-validate-long-hdr retry-z1 0 23))
+         (r-rz2 (qc/quic-validate-long-hdr retry-z2 0 23))
+         (r-iz (qc/quic-validate-long-hdr init-zlen 0 9))
+         (r-hz (qc/quic-validate-long-hdr hs-zlen 0 8))
+         (r-bv (qc/quic-validate-long-hdr bad-ver 0 10))
+         (r-fx (qc/quic-validate-long-hdr bad-fix 0 8))
+         (r-cd (qc/quic-validate-long-hdr bad-cid 0 28)))
+    (and (fx= (qc/quiclonghdrres-err r-vn) 0) (fx= (qc/quiclonghdrres-pkt-type r-vn) 4)
+         (fx= (qc/quiclonghdrres-err r-vnb) -2)
+         (fx= (qc/quiclonghdrres-err r-i1) 0) (fx= (qc/quiclonghdrres-pkt-type r-i1) 0)
+         (fx= (qc/quiclonghdrres-token-len r-i1) 2) (fx= (qc/quiclonghdrres-payload-len r-i1) 3)
+         (fx= (qc/quiclonghdrres-err r-i2) 0) (fx= (qc/quiclonghdrres-pkt-type r-i2) 0)
+         (fx= (qc/quiclonghdrres-err r-hs) 0) (fx= (qc/quiclonghdrres-pkt-type r-hs) 2)
+         (fx= (qc/quiclonghdrres-err r-rt) 0) (fx= (qc/quiclonghdrres-pkt-type r-rt) 3)
+         (fx= (qc/quiclonghdrres-token-len r-rt) 1) (fx= (qc/quiclonghdrres-payload-len r-rt) 16)
+         (fx= (qc/quiclonghdrres-err r-rtb) -2) (fx= (qc/quiclonghdrres-err r-rz1) -2)
+         (fx= (qc/quiclonghdrres-err r-rz2) -2) (fx= (qc/quiclonghdrres-err r-iz) -2)
+         (fx= (qc/quiclonghdrres-err r-hz) -2) (fx= (qc/quiclonghdrres-err r-bv) -14)
+         (fx= (qc/quiclonghdrres-err r-fx) -5)
+         (fx= (qc/quiclonghdrres-err r-cd) -6)
+         (fx= (qc/quic-validate-short-hdr (bv (list 64 1 2 3 4)) 0 5 3) 4)
+         (fx= (qc/quic-validate-short-hdr (bv (list 192 1 2)) 0 3 1) -4)
+         (fx= (qc/quic-validate-short-hdr (bv (list 0 1 2)) 0 3 1) -5)
+         (fx= (qc/quic-validate-short-hdr (bv (list 64 1 2)) 0 3 21) -6))))
+
+;; Check list of `(bytes . expected-valid)` frame streams against `quic-valid?`.
+(def- check-frame-cases ((xs (list (pair (list i64) bool)))) -> bool
+  (if (null xs)
+    t
+    (let* ((b (bv (car (car xs))))
+           (got (qc/quic-valid? b 0 (u8-vec-len b) 64)))
+      (if (eq got (cdr (car xs))) (check-frame-cases (cdr xs)) nil))))
+
+;; Test 3: Decrypted RFC 9000 frame stream validation (0x00..0x1E + 62-bit ACK/CRYPTO/STREAM/MAX_STREAMS/NEW_CID).
+(def- test-frames () -> bool
+  (and (check-frame-cases
+         (list (cons (list 0 1 30) t)
+               ;; ACK: largest=10, delay=0, count=1, first=2 (->small=8), gap=1 (->new_lg=5), rlen=5 (->small=0)
+               (cons (list 2 10 0 1 2 1 5) t)
+               ;; ACK_ECN valid
+               (cons (list 3 5 0 0 5 1 2 3) t)
+               ;; ACK underflow: first > largest; gap+2 > smallest; rlen > new_largest; multi-range underflow
+               (cons (list 2 5 0 0 6) nil)
+               (cons (list 2 5 0 1 4 0 0) nil)
+               (cons (list 2 5 0 1 2 0 2) nil)
+               (cons (list 2 10 0 2 0 0 8 0 0) nil)
+               ;; Non-minimal Frame Types rejected unconditionally (§12.4/§16); legal non-minimal body varint ok
+               (cons (list 64 1) nil)
+               (cons (list 128 0 0 0) nil)
+               (cons (list 64 6 0 0) nil)
+               (cons (list 192 0 0 0 0 0 0 30) nil)
+               (cons (list 16 64 1) t)
+               ;; RESET_STREAM ok & truncated (2 varints), STOP_SENDING, CRYPTO ok & 62-bit overflow
+               (cons (list 4 1 0 10 5 1 0) t)
+               (cons (list 4 0 0) nil)
+               (cons (list 6 0 2 65 66) t)
+               (cons (list 6 255 255 255 255 255 255 255 255 1 65) nil)
+               ;; NEW_TOKEN ok vs len=0
+               (cons (list 7 2 9 10) t) (cons (list 7 0) nil)
+               ;; STREAM: LEN=0 consumes rest; OFF+LEN+FIN ok; 62-bit overflow rejected
+               (cons (list 8 4 1 2 3) t)
+               (cons (list 15 4 0 2 65 66) t)
+               (cons (list 14 4 255 255 255 255 255 255 255 255 1 65) nil)
+               ;; MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS 2^60 ok vs 2^60+1 rejected
+               (cons (list 16 10 17 4 10 20 10 21 4 10 25 1) t)
+               (cons (list 18 208 0 0 0 0 0 0 0) t)
+               (cons (list 18 208 0 0 0 0 0 0 1) nil)
+               (cons (list 22 208 0 0 0 0 0 0 1) nil)
+               ;; NEW_CONNECTION_ID: valid, retire>seq rejected, cid=0 rejected
+               (cons (list 24 2 2 1 99 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) t)
+               (cons (list 24 1 2 1 99 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) nil)
+               (cons (list 24 1 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) nil)
+               ;; PATH_CHALLENGE/RESPONSE 8B vs 7B, CONNECTION_CLOSE UTF-8 ok vs bad, unknown 0x1F
+               (cons (list 26 1 2 3 4 5 6 7 8 27 1 2 3 4 5 6 7 8) t)
+               (cons (list 26 1 2 3 4 5 6 7) nil)
+               (cons (list 28 0 6 2 111 107 29 0 0) t)
+               (cons (list 28 0 6 2 192 128) nil)
+               (cons (list 29 0 1 255) nil)
+               (cons (list 31) nil)))
+       ;; Legal non-minimal body varint (`MAX_DATA` 10 40 01) rejected only under strict-minimal=t
+       (not (qc/quic-valid-frames? (bv (list 16 64 1)) 0 3 16 t t t))
+       ;; App CONNECTION_CLOSE non-UTF-8 returns -12 with check-utf8=t, ok with check-utf8=nil
+       (fx= (qc/quic-validate-frames (bv (list 29 0 1 255)) 0 4 16 t nil t) -12)
+       (qc/quic-valid-frames? (bv (list 29 0 1 255)) 0 4 16 t nil nil)
+       ;; 62-bit limb borrow in ACK: largest = 2^32 (hi=1, lo=0), first = 1 -> smallest = 2^32 - 1 (hi=0, lo=2^32-1)
+       (qc/quic-valid? (bv (list 2 192 0 0 1 0 0 0 0 0 1 1 0 1)) 0 14 16)
+       ;; Empty payload rejected when require-nonempty=t, accepted when nil; frame budget cap
+       (not (qc/quic-valid-frames? (bv (list 1)) 0 0 16 t nil t))
+       (qc/quic-valid-frames? (bv (list 1)) 0 0 16 nil nil t)
+       (fx= (qc/quic-validate-frames (bv (list 1 1 1)) 0 3 2 t nil t) -15)))
+
+;; Test 4: Fail-closed API negative-bounds, canonical frame encoders, and checked Result wrappers.
+(def- test-failclosed-and-encoders () -> bool
+  (let* ((p (bv (list 1)))
+         (pad (qc/quic-encode-padding (u8-vec-make 6 9) 1 4))
+         (png (qc/quic-encode-ping (u8-vec-make 4 9) 1))
+         (csz (qc/quic-crypto-hdr-size 0 100 0 2))
+         (cb0 (qc/quic-encode-crypto-hdr (u8-vec-make 16 0) 0 0 100 0 2))
+         (ssz (qc/quic-stream-hdr-size t t 0 4 0 1000 0 3))
+         (sb0 (qc/quic-encode-stream-hdr (u8-vec-make 24 0) 0 t t t 0 4 0 1000 0 3))
+         (vi-ok (qc/quic-encode-varint-u62-checked 1073741823 4294967295))
+         (vi-bad (qc/quic-encode-varint-u62-checked 1073741824 0))
+         (cr-ok (qc/quic-encode-crypto-hdr-checked 0 100 0 2))
+         (cr-bad (qc/quic-encode-crypto-hdr-checked 1073741823 4294967295 0 1))
+         (st-ok (qc/quic-encode-stream-hdr-checked t t t 0 4 0 1000 0 3))
+         (st-bad (qc/quic-encode-stream-hdr-checked t t t 0 1 1073741823 4294967295 0 1)))
+    (and (not (qc/quic-valid? p 0 -1 16))
+         (not (qc/quic-valid? p -1 0 16))
+         (not (qc/quic-valid? p 0 0 16))
+         (not (qc/quic-valid-frames? p 0 -1 16 nil nil t))
+         (not (qc/quic-valid-frames? p -1 0 16 nil nil t))
+         (qc/quic-valid? pad 1 4 16) (qc/quic-valid? png 1 1 16)
+         (qc/quic-valid? cb0 0 (fx+ csz 2) 16)
+         (qc/quic-valid? sb0 0 (fx+ ssz 3) 16)
+         (res/ok-p vi-ok) (res/err-p vi-bad)
+         (res/ok-p cr-ok) (res/err-p cr-bad)
+         (res/ok-p st-ok) (res/err-p st-bad)
+         (fx= (qc/quic-crypto-hdr-size 1073741823 4294967295 0 1) 0)
+         (fx= (qc/quic-stream-hdr-size t t 0 1 1073741823 4294967295 0 1) 0))))
+
+;; Entry point returning the pass marker under `--caps none`.
+(def main () -> str
+  (cond
+    ((not (test-varints)) (error "quic_checked_test: varints failed"))
+    ((not (test-headers)) (error "quic_checked_test: headers failed"))
+    ((not (test-frames)) (error "quic_checked_test: frames failed"))
+    ((not (test-failclosed-and-encoders)) (error "quic_checked_test: failclosed/encoders failed"))
+    (t "QUIC_CHECKED_OK ALL_TESTS_PASSED")))
