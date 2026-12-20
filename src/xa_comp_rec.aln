@@ -2486,7 +2486,7 @@
     ((null fns) (xa-on-ret (reverse acc) ev on-p))
     (t (let ((r (xa-air-opt-l-fn-post-ro-on (car fns) ro-fns on-p)))
          (xa-air-ptw-post-fns-ro-core (cdr fns) ro-fns (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p)))))
-;; Post-PTW module optimization driver with optional opt-notes (`on-p`).
+;; Post-PTW module optimization driver with optional opt-notes `on-p`.
 (def xa-air-ptw-post-fns-data-on (fns mod-data on-p)
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
          (o2-p (xa-air-any-o2-non-size-p fns0))
@@ -2759,18 +2759,24 @@
     (let* ((e (car ent-list)) (eb (nth 0 e)) (ed (nth 2 e)) (es (nth 3 e))
            (keep (and (fx>= ed 0) (equal eb base) (or (fx>= ed (fx+ d sz)) (fx>= d (fx+ ed es))))))
       (xa-air-r2m-kill (cdr ent-list) base d sz (if keep (cons e acc) acc)))))
-;; Transitively chase `sub-m` with cycle detection (fail-closed -> nil).
-(def- xa-air-r2m-chase (op sm seen (fuel i64))
-  (cond ((not (eq (xa-air-v-op-tag op) 'var)) op)
+;; Transitively chase `sub-m` with path compression & cycle detection (O(N) amortized, fail-closed -> nil).
+(def- xa-air-r2m-bind-path (path v acc)
+  (if (null path) acc (xa-air-r2m-bind-path (cdr path) v (put acc (car path) v))))
+(def- xa-air-r2m-chase (op sm seen path (fuel i64) acc)
+  (cond ((not (eq (xa-air-v-op-tag op) 'var)) (cons op (xa-air-r2m-bind-path path op acc)))
         ((fx<= fuel 0) nil)
         (t (let ((vn (xa-air-v-op-arg1 op)))
-             (if (has seen vn) nil
-               (let ((nx (get sm vn))) (if (null nx) op (xa-air-r2m-chase nx sm (put seen vn t) (fx- fuel 1)))))))))
-
+             (cond ((has acc vn) (let ((v (get acc vn))) (cons v (xa-air-r2m-bind-path path v acc))))
+                   ((has seen vn) nil)
+                   (t (let ((nx (get sm vn)))
+                        (if (null nx) (cons op (xa-air-r2m-bind-path path op acc))
+                          (xa-air-r2m-chase nx sm (put seen vn t) (cons vn path) (fx- fuel 1) acc)))))))))
 (def xa-air-r2m-flatten (ks sm (lim i64) acc)
   (if (null ks) acc
-    (let ((v (xa-air-r2m-chase (get sm (car ks)) sm (put (map) (car ks) t) lim)))
-      (if (null v) nil (xa-air-r2m-flatten (cdr ks) sm lim (put acc (car ks) v))))))
+    (let ((k (car ks)))
+      (if (has acc k) (xa-air-r2m-flatten (cdr ks) sm lim acc)
+        (let ((r (xa-air-r2m-chase (get sm k) sm (put (map) k t) (list k) lim acc)))
+          (if (null r) nil (xa-air-r2m-flatten (cdr ks) sm lim (cdr r))))))))
 
 (def xa-air-r2m-find (ent-list base ty (d i64))
   (cond ((null ent-list) nil)

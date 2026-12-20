@@ -521,18 +521,19 @@
 ;;;       non-call ops, plus `nogc` calls in `no-tc` functions).
 ;; Counts incoming edges into `!map` `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
 (def xa-air-opt-l-dp-count-ops (args blkidx (pm !map)) -> !map
-  (if (not (pairp args)) pm (let* ((o (car args)) (tag (xa-air-v-op-tag o))
-           (bref (if (eq tag 'sw-arm) (xa-air-v-op-arg2 o) o))
-           (tname (if (and (pairp bref) (eq (xa-air-v-op-tag bref) 'blk-ref)) (xa-air-v-op-arg1 bref) nil))
-           (tid (if (null tname) nil (get blkidx tname)))) (xa-air-opt-l-dp-count-ops (cdr args) blkidx
+  (if (not (pairp args)) pm
+    (let* ((o (car args)) (bref (if (and (pairp o) (eq (car o) 'sw-arm)) (xa-air-v-op-arg2 o) o))
+           (tname (if (and (pairp bref) (eq (car bref) 'blk-ref) (pairp (cdr bref))) (cadr bref) nil))
+           (tid (if (null tname) nil (get blkidx tname))))
+      (xa-air-opt-l-dp-count-ops (cdr args) blkidx
         (if (null tid) pm (let ((c (get pm tid))) (put pm tid (fx+ (if (null c) 0 c) 1))))))))
 ;; Scans instructions i..n-1 of a block to count abnormal edges (`h.case`/`h.catch.enter`) into `!map` `pm`.
 (def- xa-air-opt-l-dp-count-insts ((insts vec) (i i64) (n i64) blkidx (pm !map)) -> !map
-  (if (fx>= i n) pm (let* ((ins (vec-ref insts i)) (ivp (vecp ins))
-                           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
-                           (hit (or (eq op0 'h.case) (eq op0 'h.catch.enter)
-                                    (and (stringp op0) (fx>= (len op0) 6) (fx= (char-code-at op0 0) 104)
-                                         (or (equal op0 "h.case") (equal op0 "h.catch.enter"))))))
+  (if (fx>= i n) pm
+    (let* ((ins (vec-ref insts i)) (ivp (vecp ins)) (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (hit (if (stringp op0)
+                  (and (fx>= (len op0) 6) (fx= (byte op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+                  (or (eq op0 'h.case) (eq op0 'h.catch.enter)))))
       (xa-air-opt-l-dp-count-insts insts (fx+ i 1) n blkidx
         (if hit (xa-air-opt-l-dp-count-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) blkidx pm) pm)))))
 ;; Private inner terminator-only predecessor counter (zero per-block guards).
@@ -2976,21 +2977,11 @@
             (if (or (fx< j 0) (fx>= j (xa-list-len args))) nil
               (xa-air-ipa-chain-uniq-p (nth j args) vt blocks inc1 uc (fx- fuel 1)))))
          ((or (equal dop "h.check") (equal dop "h.refine"))
-          (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
-                 (args (if (null ins) nil (xa-air-inst-args ins)))
-                 (src (if (equal dop "h.check") (nth 1 args) (car args))))
+          (let* ((ins (xa-air-ipa-def-inst nm vt blocks)) (args (if (null ins) nil (xa-air-inst-args ins))) (src (if (equal dop "h.check") (nth 1 args) (car args))))
             (if (null src) nil (xa-air-ipa-chain-uniq-p src vt blocks inc1 uc (fx- fuel 1)))))
          ((equal dop "call.rt")
-          (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
-                 (args (if (null ins) nil (xa-air-inst-args ins))))
-            (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                      (or (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")
-                          (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64_i64"))))))
+          (let* ((ins (xa-air-ipa-def-inst nm vt blocks)) (args (if (null ins) nil (xa-air-inst-args ins))))
+            (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym) (or (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64") (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64_i64"))))))
          (t t))))))
-
 ;; Classifies a freshly allocated `f64` box operand as `'fresh` only when its entire use chain is single-use, else `'f64`.
-(def xa-air-ipa-fresh-cls (op ctx)
-  (let ((uc (nth 4 ctx)))
-    (if (or (null uc) (xa-air-ipa-chain-uniq-p op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) uc 16))
-      'fresh
-      'f64)))
+(def xa-air-ipa-fresh-cls (op ctx) (let ((uc (nth 4 ctx))) (if (or (null uc) (xa-air-ipa-chain-uniq-p op (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) uc 16)) 'fresh 'f64)))

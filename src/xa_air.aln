@@ -2671,15 +2671,38 @@
 (def- xa-air-opt-dp-pcv-loop ((blocks vec) (b i64) (nb i64) (is vec) (i i64) (ni i64) blkidx has-hnd (pv !i64-vec)) -> !i64-vec
   (cond
     ((fx< i ni)
-     (let* ((ins (vec-ref is i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
+     (let* ((ins (vec-ref is i)) (op0 (vec-ref ins 2))
+            (hit (if (stringp op0)
+                   (and (fx>= (len op0) 6) (fx= (byte op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+                   (or (eq op0 'h.case) (eq op0 'h.catch.enter)))))
        (xa-air-opt-dp-pcv-loop blocks b nb is (fx+ i 1) ni blkidx has-hnd
-         (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
-           (xa-air-opt-l-fd-incnt-ops-v (vec-ref ins 3) blkidx pv) pv))))
+         (if hit (xa-air-opt-l-fd-incnt-ops-v (vec-ref ins 3) blkidx pv) pv))))
     ((fx>= b nb) pv)
     (t (let* ((blk (vec-ref blocks b)) (nis (vec-ref blk 4)) (tm (vec-ref blk 5))
-              ((pv0 !i64-vec) (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))) (i64-vec-set pv b 2) pv))
+              ((pv0 !i64-vec) (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))) (i64-vec-set pv b (fx+ (i64-vec-ref pv b) 2)) pv))
               ((pv1 !i64-vec) (if (null tm) pv0 (xa-air-opt-l-fd-incnt-ops-v (vec-ref tm 2) blkidx pv0))))
          (xa-air-opt-dp-pcv-loop blocks (fx+ b 1) nb nis 0 (vec-len nis) blkidx has-hnd pv1)))))
+;; Single-pass dense `pc` (`!i64-vec` / map) + instruction-target map `it` (`h.case`/`h.catch.enter`).
+(def- xa-air-opt-dp-pcit-loop ((blocks vec) (b i64) (nb i64) (is vec) (i i64) (ni i64) blkidx has-hnd (pv !i64-vec) it)
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref is i)) (op0 (vec-ref ins 2))
+            (hit (if (stringp op0)
+                   (and (fx>= (len op0) 6) (fx= (byte op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+                   (or (eq op0 'h.case) (eq op0 'h.catch.enter)))))
+       (if hit
+         (let ((as (vec-ref ins 3)))
+           (xa-air-opt-dp-pcit-loop blocks b nb is (fx+ i 1) ni blkidx has-hnd (xa-air-opt-l-fd-incnt-ops-v as blkidx pv) (xa-air-dbp-inst-tgts-ops as it)))
+         (xa-air-opt-dp-pcit-loop blocks b nb is (fx+ i 1) ni blkidx has-hnd pv it))))
+    ((fx>= b nb) (cons pv it))
+    (t (let* ((blk (vec-ref blocks b)) (nis (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((pv0 !i64-vec) (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))) (i64-vec-set pv b (fx+ (i64-vec-ref pv b) 2)) pv))
+              ((pv1 !i64-vec) (if (null tm) pv0 (xa-air-opt-l-fd-incnt-ops-v (vec-ref tm 2) blkidx pv0))))
+         (xa-air-opt-dp-pcit-loop blocks (fx+ b 1) nb nis 0 (vec-len nis) blkidx has-hnd pv1 it)))))
+(def xa-air-opt-l-dp-pc-it-v ((blocks vec) (nb i64) blkidx has-hnd)
+  (if (fx> nb (xa-air-opt-dense-cap))
+    (cons (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)) (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+    (xa-air-opt-dp-pcit-loop blocks 0 nb (vec) 0 0 blkidx has-hnd (i64-vec-make nb 0) (map))))
 ;; Compute incoming CFG edge counts as dense `!i64-vec` up to `dense-cap`, else HAMT map fallback.
 (def xa-air-opt-l-dp-pred-counts-v ((blocks vec) (nb i64) blkidx has-hnd)
   (if (fx> nb (xa-air-opt-dense-cap)) (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map))
