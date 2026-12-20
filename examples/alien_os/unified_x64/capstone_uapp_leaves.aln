@@ -1,0 +1,430 @@
+;;; AlienOS Capstone Ring-3 Service Utility freestanding Typed Alien-S leaves (capstone_uapp_leaves.aln).
+;;; Emitted into .text.alien_uapp and linked into cap_init.elf, cap_alienpic.elf, cap_display.elf, and cap_files.elf.
+;;; Pure Typed Alien-S (no heap, no FP/SIMD/x87, <= 6 flattened ABI words, empty constant pool) passing
+;;; build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64 and exact RX-byte audited in CAPSTONE-AUX-GATE.
+
+;; Shared Ring-3 IPC envelope builder, SYS_DOM_IDENT dep queries, Keystore/FS request builders, and read verifier.
+(def xa-uapp-core-src ()
+  '(;; Builds 4096-B cap_ipc_env page + payload copy and returns encoded IPC msg word (req or rep).
+    ;; hdr[0..56): op(2)@0 err(2)@2 is_rep(2)@4 rsv(2)@6 sdom(4)@8 rsv(4)@12 sgen(8)@16 cap32(8)@24 arg0(8)@32 arg1(8)@40 arg3(8)@48.
+    (def uapp_leaf_build_ipc_env ((pg (slice u8 mut)) (pl (slice u8)) (hdr (slice u8))) -> i64
+      (let ((plen i64 (len pl)))
+        (if (or (< (len pg) 4096) (< (len hdr) 56) (> plen 4024)) (return -1))
+        (let ((z i64 0)) (while (< z 4096) (put-u64! pg z 0) (set! z (+ z 8))))
+        (let* ((op i64 (load-u16 hdr 0)) (err i64 (load-u16 hdr 2))
+               (is_rep i64 (load-u16 hdr 4)) (op_id i64 (load-u64 hdr 48))
+               (rtag i64 (bit-and op_id 16383))
+               (elen i64 (if (and (!= is_rep 0) (!= err 0)) 0 plen)))
+          (put-u64! pg 0 3549769206890450753)
+          (put-u16! pg 8 1) (put-u16! pg 10 op) (put-u16! pg 12 err)
+          (put-u32! pg 16 (load-u32 hdr 8)) (put-u64! pg 24 (load-u64 hdr 16))
+          (put-u64! pg 32 (load-u64 hdr 24)) (put-u64! pg 40 (load-u64 hdr 32))
+          (put-u64! pg 48 (if (or (= is_rep 0) (= err 0)) (load-u64 hdr 40) 0))
+          (put-u64! pg 64 op_id)
+          (if (> elen 0)
+            (let ((i i64 0)) (while (< i elen) (put! pg (+ 72 i) (at pl i)) (set! i (+ i 1)))))
+          (return (bit-or op (bit-or (shl (if (!= is_rep 0) err 0) 16)
+                                     (bit-or (shl elen 32)
+                                             (bit-or (shl rtag 48)
+                                                     (if (!= is_rep 0) (shl 1 62) 0)))))))))
+
+    ;; Queries struct dom_ident_out (136 B): mode=0 has_dom(1/0), mode=1 dom_ready(1/0), mode=2 dep_dom_gen(0 if absent).
+    (def uapp_leaf_ident_check ((id (slice u8)) (target_dom i64) (mode i64)) -> i64
+      (if (< (len id) 136) (return 0))
+      (let* ((n0 i64 (load-u32 id 32)) (n i64 (if (> n0 4) 4 n0)) (i i64 0))
+        (while (< i n)
+          (let ((o i64 (+ 40 (* i 24))))
+            (if (= (load-u32 id o) target_dom)
+              (progn
+                (if (= mode 0) (return 1))
+                (if (= mode 1) (return (if (u> (load-u64 id (+ o 16)) 0) 1 0)))
+                (return (load-u64 id (+ o 8))))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Builds 32-byte KS_OP_CAP_MINT REGION3 request for DOM_FILES into mb[0..32).
+    (def uapp_leaf_build_ks_mint_r3 ((mb (slice u8 mut))) -> i64
+      (if (< (len mb) 32) (return -1))
+      (put-u64! mb 0 0) (put-u64! mb 8 0) (put-u64! mb 16 0) (put-u64! mb 24 0)
+      (put-u32! mb 0 3) (put-u32! mb 4 16352)
+      ;; "AOSKREGION3\0\0\0\0\1"
+      (put-u64! mb 16 5280265307868581697)
+      (put! mb 24 79) (put! mb 25 78) (put! mb 26 51) (put! mb 31 1)
+      (return 0))
+
+    ;; Builds OP_FS_STAT / OP_FS_READ payload into pl[0..12+nlen) for space sid and name; returns 12+nlen.
+    (def uapp_leaf_build_fs_name_req ((pl (slice u8 mut)) (name (slice u8)) (sid i64)) -> i64
+      (let ((n i64 (len name)))
+        (if (< (len pl) (+ 12 n)) (return -1))
+        (put-u64! pl 0 sid) (put-u16! pl 8 n) (put-u16! pl 10 0)
+        (let ((i i64 0)) (while (< i n) (put! pl (+ 12 i) (at name i)) (set! i (+ i 1))))
+        (return (+ 12 n))))
+
+    ;; Verifies OP_FS_READ reply page pg[72..76+len) matches expected bytes `want`; returns 1 match, 0 mismatch.
+    (def uapp_leaf_check_fs_read_rep ((pg (slice u8)) (want (slice u8))) -> i64
+      (let ((n i64 (len want)))
+        (if (or (< (len pg) (+ 76 n)) (!= (load-u16 pg 72) n)) (return 0))
+        (let ((i i64 0))
+          (while (< i n)
+            (if (!= (at pg (+ 76 i)) (at want i)) (return 0))
+            (set! i (+ i 1)))
+          (return 1))))))
+
+;; AlienPic display-list, consent/net/export request builders, and AOSRCPT1 receipt validator.
+(def xa-uapp-pic-src ()
+  '(;; Builds 40-byte AlienPic 3-rect display list (green=0 teal-sky/ocean, green=1 bright green success bar).
+    (def uapp_leaf_build_pic_dl ((dl (slice u8 mut)) (green i64)) -> i64
+      (if (< (len dl) 40) (return -1))
+      (put-u16! dl 0 3) (put-u16! dl 2 0)
+      (put-u16! dl 4 0) (put-u16! dl 6 0) (put-u16! dl 8 320) (put-u16! dl 10 168) (put-u32! dl 12 4279263360)
+      (put-u16! dl 16 40) (put-u16! dl 18 24) (put-u16! dl 20 240) (put-u16! dl 22 96) (put-u32! dl 24 4294947584)
+      (put-u16! dl 28 0) (put-u16! dl 30 128) (put-u16! dl 32 320) (put-u16! dl 34 40)
+      (put-u32! dl 36 (if (!= green 0) 4278249078 4278209856))
+      (return 40))
+
+    ;; Builds 20-byte OP_UI_CONSENT_REQ payload (gtok, sink=16, 10.42.0.1:4242 UDP).
+    (def uapp_leaf_build_pic_consent_req ((creq (slice u8 mut)) (gtok i64)) -> i64
+      (if (< (len creq) 20) (return -1))
+      (put-u64! creq 0 gtok) (put-u32! creq 8 16) (put-u32! creq 12 170524673)
+      (put-u16! creq 16 4242) (put-u16! creq 18 17)
+      (return 20))
+
+    ;; Builds 16-byte OP_NET_CONSENT_UDP_SEND payload (cap32_h, 10.42.0.1:4242, 0).
+    (def uapp_leaf_build_pic_net_req ((nreq (slice u8 mut)) (cap32_h i64)) -> i64
+      (if (< (len nreq) 16) (return -1))
+      (put-u64! nreq 0 cap32_h) (put-u32! nreq 8 170524673) (put-u16! nreq 12 4242) (put-u16! nreq 14 0)
+      (return 16))
+
+    ;; Validates Wave-3 AOSRCPT1 receipt reply page against rep_msg; returns 48 if valid else 0.
+    (def uapp_leaf_check_pic_rcpt ((pg (slice u8)) (rep_msg i64)) -> i64
+      (if (< (len pg) 124) (return 0))
+      (let* ((rplen i64 (bit-and (shr rep_msg 32) 65535))
+             (rlen i64 (load-u16 pg 72))
+             (arg1 i64 (load-u64 pg 48))
+             (arg3 i64 (load-u64 pg 64)))
+        (if (or (< rplen 52) (!= rlen 48) (!= (load-u64 pg 76) 3554554255976386369)
+                (= arg1 0) (!= (load-u64 pg 84) arg1) (!= arg3 204))
+          (return 0))
+        (let ((i i64 0) (nz i64 0))
+          (while (< i 32) (set! nz (bit-or nz (at pg (+ 92 i)))) (set! i (+ i 1)))
+          (return (if (!= nz 0) 48 0)))))
+
+    ;; Builds OP_FS_CREATE payload for AlienPic export log ("export.log" or "export<seq>.log" + body); returns plen.
+    (def uapp_leaf_build_pic_export_req ((pl (slice u8 mut)) (seq i64)) -> i64
+      (if (or (< (len pl) 58) (< seq 1) (> seq 16)) (return -1))
+      (put-u64! pl 0 3) (put-u32! pl 8 1) (put-u32! pl 12 23) (put-u16! pl 18 22)
+      ;; "export"
+      (put! pl 20 101) (put! pl 21 120) (put! pl 22 112) (put! pl 23 111) (put! pl 24 114) (put! pl 25 116)
+      (let ((p i64 26))
+        (if (>= seq 2)
+          (progn
+            (if (>= seq 10) (progn (put! pl p 49) (set! p (+ p 1)) (put! pl p (+ 48 (- seq 10))) (set! p (+ p 1)))
+              (progn (put! pl p (+ 48 seq)) (set! p (+ p 1))))))
+        ;; ".log"
+        (put! pl p 46) (put! pl (+ p 1) 108) (put! pl (+ p 2) 111) (put! pl (+ p 3) 103)
+        (let ((nlen i64 (- (+ p 4) 20)) (bo i64 (+ p 4)))
+          (put-u16! pl 16 nlen)
+          ;; "capstone-w3-export-ok\n" (22 B)
+          (put-u64! pl bo 7308901791212527971)
+          (put-u64! pl (+ bo 8) 8030050511546971949)
+          (put-u32! pl (+ bo 16) 1865249906)
+          (put-u16! pl (+ bo 20) 2667)
+          (return (+ (+ 20 nlen) 22)))))))
+
+;; Files 2:COMMIT encoder, AOSB superblock unpacker, and Display ticket/gesture helpers.
+(def xa-uapp-fs-disp-src ()
+  '(;; Encodes Space-3 2:COMMIT payload into o from sp[0..112) and optional put_meta pm (empty => DEL). Returns len.
+    ;; sp: gen@0 prev_root@8 root@40 next_oid@72 obj_epoch@80 min_cls@88 soq@96 del_oid@104.
+    (def uapp_leaf_files_enc_commit ((o (slice u8 mut)) (sp (slice u8)) (pm (slice u8))) -> i64
+      (let ((plen i64 (len pm)))
+        (if (or (< (len sp) 112) (< (len o) (+ 120 plen))) (return -1))
+        (put-u64! o 0 (load-u64 sp 0))
+        (let ((i i64 0)) (while (< i 64) (put! o (+ 8 i) (at sp (+ 8 i))) (set! i (+ i 1))))
+        (put-u64! o 72 (load-u64 sp 72)) (put-u64! o 80 (load-u64 sp 80))
+        (put! o 88 (at sp 88)) (put! o 89 0)
+        (put-u64! o 90 (load-u64 sp 96)) (put-u32! o 98 1)
+        (let ((p i64 102))
+          (if (> plen 0)
+            (let ((i i64 0))
+              (put! o p 1) (set! p (+ p 1))
+              (while (< i plen) (put! o (+ p i) (at pm i)) (set! i (+ i 1)))
+              (set! p (+ p plen))
+              (put! o p 0) (set! p (+ p 1)))
+            (progn
+              (put! o p 2) (set! p (+ p 1))
+              (put-u64! o p (load-u64 sp 104)) (set! p (+ p 8))))
+          (put-u32! o p 0) (put-u32! o (+ p 4) 0)
+          (return (+ p 8)))))
+
+    ;; Validates and unpacks 100-B AOSB superblock into out[0..96); returns 1 ok, 0 invalid (flags & 6 != 0).
+    ;; out: sb_seq@0 dur@8 ckpt@16 lstart@24 rcap@32 rhead@40 rtail@48 flags@56 erase@60 kep@64 mrec@68 punit@72 uuid@76..92.
+    (def uapp_leaf_files_parse_sb ((sb (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len sb) 100) (< (len out) 96)) (return 0))
+      (let ((fl i64 (load-u16 sb 6)))
+        (if (!= (bit-and fl 6) 0) (return 0))
+        (put-u64! out 0 (load-u64 sb 8))   (put-u64! out 8 (load-u64 sb 16))
+        (put-u64! out 16 (load-u64 sb 24)) (put-u64! out 24 (load-u64 sb 32))
+        (put-u64! out 32 (load-u64 sb 40)) (put-u64! out 40 (load-u64 sb 48))
+        (put-u64! out 48 (load-u64 sb 56)) (put-u32! out 56 fl)
+        (put-u32! out 60 (load-u32 sb 64)) (put-u32! out 64 (load-u32 sb 68))
+        (put-u32! out 68 (load-u32 sb 88)) (put-u32! out 72 (load-u32 sb 92))
+        (let ((i i64 0)) (while (< i 16) (put! out (+ 76 i) (at sb (+ 72 i))) (set! i (+ i 1))))
+        (return 1)))
+
+    ;; Builds BOTH consent_ticket_req (120 B) and cap32_mint_req (96 B) in Display from p[0..112):
+    ;; p: src_dom(4)@0 mep(4)@4 sgen(8)@8 oid(8)@16 over(8)@24 exp(8)@32 eg_ep(8)@40 pk_ep(8)@48
+    ;;    sink(4)@56 dip(4)@60 dp(2)@64 proto(2)@66 ev_m(4)@68 tid(8)@72 cid(32)@80..112.
+    (def uapp_leaf_disp_build_ticket ((treq (slice u8 mut)) (nreq (slice u8 mut)) (p (slice u8))) -> i64
+      (if (or (< (len treq) 120) (< (len nreq) 96) (< (len p) 112)) (return -1))
+      (let ((z i64 0)) (while (< z 120) (put-u64! treq z 0) (set! z (+ z 8))))
+      (let ((z i64 0)) (while (< z 96) (put-u64! nreq z 0) (set! z (+ z 8))))
+      (put-u32! treq 0 (load-u32 p 0))   (put-u32! treq 4 3)
+      (put-u64! treq 8 (load-u64 p 8))   (put-u64! treq 16 2)
+      (put-u64! treq 24 (load-u64 p 16)) (put-u64! treq 32 (load-u64 p 24))
+      (put-u64! treq 40 (load-u64 p 32)) (put-u64! treq 48 (load-u64 p 40))
+      (put-u32! treq 56 (load-u32 p 4))  (put-u32! treq 60 (load-u32 p 56))
+      (put-u32! treq 64 (load-u32 p 60)) (put-u16! treq 68 (load-u16 p 64))
+      (put-u16! treq 70 (load-u16 p 66)) (put-u32! treq 72 (load-u32 p 68))
+      (put-u64! treq 80 (load-u64 p 48))
+      (put-u64! nreq 0 (load-u64 p 72))  (put-u32! nreq 8 (load-u32 p 0))
+      (put-u32! nreq 12 (load-u32 p 4))  (put-u64! nreq 16 (load-u64 p 8))
+      (put-u64! nreq 24 2)               (put-u64! nreq 32 (load-u64 p 16))
+      (put-u64! nreq 40 (load-u64 p 24)) (put-u64! nreq 48 (load-u64 p 32))
+      (put-u32! nreq 56 (load-u32 p 56)) (put-u32! nreq 60 (load-u32 p 60))
+      (let ((i i64 0))
+        (while (< i 32)
+          (let ((b i64 (at p (+ 80 i)))) (put! treq (+ 88 i) b) (put! nreq (+ 64 i) b))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Validates Display gesture token/TTL against DispInpState(88 B) and p[0..48):
+    ;; p: check_tok(8)@0 gtok(8)@8 src_dom(8)@16 focus_dom(8)@24 sgen(8)@32 now_ms(8)@40. Returns 1 valid, 0 invalid.
+    (def uapp_leaf_disp_gesture_valid ((inp (slice u8)) (p (slice u8))) -> i64
+      (if (or (< (len inp) 88) (< (len p) 48)) (return 0))
+      (let* ((ctok i64 (load-u64 p 0)) (gtok i64 (load-u64 p 8)) (sdom i64 (load-u64 p 16))
+             (fdom i64 (load-u64 p 24)) (sgen i64 (load-u64 p 32)) (now i64 (load-u64 p 40))
+             (ovf i64 (load-u64 inp 32)) (fgen i64 (load-u64 inp 48))
+             (itok i64 (load-u64 inp 56)) (tms i64 (load-u64 inp 64))
+             (dgen i64 (load-u64 inp 72)) (rdy i64 (load-u32 inp 80)))
+        (if (or (= rdy 0) (!= sdom fdom) (!= fgen sgen) (!= dgen sgen)
+                (u< now tms) (u> (- now tms) 5000) (!= ovf 0))
+          (return 0))
+        (if (and (!= ctok 0) (or (= gtok 0) (!= gtok itok))) (return 0))
+        (return 1)))))
+
+;; Ring-3 Files replay/policy, Init create-request, and Display consent state-machine leaves (4 leaves).
+(def xa-uapp-extra-src ()
+  '(;; Encodes OP_FS_CREATE request payload (space=3, cls=1, sinks=31) into out with explicit bounds check.
+    ;; Returns total payload byte length (20 + nlen + dlen) or -1 on overflow.
+    (def uapp_leaf_init_build_create_req ((out (slice u8 mut)) (name (slice u8)) (data (slice u8))) -> i64
+      (let* ((nl i64 (len name)) (dl i64 (len data)) (tot i64 (+ (+ 20 nl) dl)))
+        (if (or (> nl 65535) (> dl 65535) (> tot (len out))) (return -1))
+        (put-u64! out 0 3) (put-u32! out 8 1) (put-u32! out 12 31)
+        (put-u16! out 16 nl) (put-u16! out 18 dl)
+        (let ((i i64 0)) (while (< i nl) (put! out (+ 20 i) (at name i)) (set! i (+ i 1))))
+        (let ((i i64 0)) (while (< i dl) (put! out (+ (+ 20 nl) i) (at data i)) (set! i (+ i 1))))
+        (return tot)))
+
+    ;; Validates one replayed Files log record header and appends checkpoint fragments into ckpt[0..32768).
+    ;; st[0..64): prev_seq@0 ckpt_pi@8 ckpt_pt@16 ckpt_id@24 ckpt_len@32 ckpt_done@40 g_ckpt_seq@48 plen@56.
+    ;; Returns 0 (pad/nop), 1 (blob), 2 (commit), 5 (space_create), 6 (snap_op), 40 (ckpt partial), 41 (ckpt ready), or -1.
+    (def uapp_leaf_files_replay_check ((frame (slice u8)) (st (slice u8 mut)) (ckpt (slice u8 mut))) -> i64
+      (if (or (< (len frame) 28) (< (len st) 64) (< (len ckpt) 32768)) (return -1))
+      (let* ((rt i64 (at frame 5)) (fl i64 (load-u16 frame 6))
+             (seq i64 (load-u64 frame 8)) (sid i64 (load-u64 frame 16))
+             (prev i64 (load-u64 st 0)) (cpi i64 (load-u64 st 8)) (cpt i64 (load-u64 st 16))
+             (cid i64 (load-u64 st 24)) (clen i64 (load-u64 st 32)) (cdone i64 (load-u64 st 40))
+             (gck i64 (load-u64 st 48)) (plen i64 (load-u64 st 56)))
+        (if (!= (bit-and fl 1) 0) (return -1))
+        (if (= rt 0) (return 0))
+        (if (and (= gck 0) (= prev 0) (!= seq 1)) (return -1))
+        (if (and (u> prev 0) (!= seq (+ prev 1))) (return -1))
+        (if (or (= seq 0) (and (u> cpi 0) (!= rt 4))) (return -1))
+        (if (and (!= rt 4) (!= rt 1) (= sid 0)) (return -1))
+        (if (= rt 1) (return 1))
+        (if (= rt 4)
+          (progn
+            (if (or (!= cdone 0) (= gck 0) (u> seq gck) (u< plen 16) (> (+ 28 plen) (len frame))) (return -1))
+            (let* ((id i64 (load-u64 frame 28)) (pi i64 (load-u32 frame 36)) (pt i64 (load-u32 frame 40))
+                   (frag i64 (- plen 16)) (last-p i64 (if (= (+ pi 1) pt) 1 0))
+                   (fl-last i64 (if (!= (bit-and fl 2) 0) 1 0)))
+              (if (or (= pt 0) (u>= pi pt) (!= pi cpi)
+                      (and (u> cpi 0) (or (!= id cid) (!= pt cpt)))
+                      (!= fl-last last-p) (u> (+ clen frag) 32768))
+                (return -1))
+              (let ((i i64 0))
+                (while (< i frag) (put! ckpt (+ clen i) (at frame (+ 44 i))) (set! i (+ i 1))))
+              (put-u64! st 32 (+ clen frag)) (put-u64! st 24 id) (put-u64! st 16 pt)
+              (if (= last-p 1)
+                (progn
+                  (if (!= seq gck) (return -1))
+                  (put-u64! st 8 0)
+                  (return 41))
+                (progn (put-u64! st 8 (+ pi 1)) (return 40))))))
+        (if (u<= seq gck) (return -1))
+        (if (or (= rt 5) (= rt 2) (= rt 6)) (return rt))
+        (return -1)))
+
+    ;; Computes Files effective policy (meta tightened by optional PolicyFloor) and evaluates visibility/scope.
+    ;; fp[0..104): has_flr@0 f_cls@8 f_sinks@16 f_fgn@24 f_pep@32 caller@40 g_op@48 req@56 g_sinks@64 g_ty@72 g_mcls@80 g_fl@88 mode@96.
+    ;; mode=0: packs 13-u64 afs_visible args in out[0..104); mode=1: returns in_scope (0/1); mode=2: writes cls/sinks/fgn/pep in out[0..32).
+    (def uapp_leaf_files_eff_policy ((meta (slice u8)) (fp (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len meta) 70) (< (len fp) 104) (< (len out) 104)) (return -1))
+      (let ((cls i64 (at meta 42)) (sinks i64 (at meta 44)) (fgn i64 (at meta 45))
+            (pep i64 (load-u64 meta 46)) (mode i64 (load-u64 fp 96)))
+        (if (!= (load-u64 fp 0) 0)
+          (let ((fc i64 (load-u64 fp 8)) (fs i64 (load-u64 fp 16))
+                (ff i64 (load-u64 fp 24)) (fpe i64 (load-u64 fp 32)))
+            (if (u> fc cls) (set! cls fc))
+            (set! sinks (bit-and sinks fs))
+            (if (!= ff 0) (set! fgn 1))
+            (if (u> fpe pep) (set! pep fpe))))
+        (if (= mode 2)
+          (progn (put-u64! out 0 cls) (put-u64! out 8 sinks) (put-u64! out 16 fgn) (put-u64! out 24 pep) (return 0)))
+        (let ((owner i64 (load-u64 meta 54)) (ty i64 (load-u16 meta 40))
+              (caller i64 (load-u64 fp 40)) (gty i64 (load-u64 fp 72)) (gmcls i64 (load-u64 fp 80)))
+          (if (= mode 1)
+            (return (if (and (= (bit-and gty ty) ty) (u<= cls gmcls) (or (< cls 2) (= owner caller))) 1 0)))
+          (put-u64! out 0 caller) (put-u64! out 8 owner) (put-u64! out 16 cls)
+          (put-u64! out 24 (at meta 43)) (put-u64! out 32 (load-u64 fp 48)) (put-u64! out 40 (load-u64 fp 56))
+          (put-u64! out 48 (load-u64 fp 64)) (put-u64! out 56 sinks) (put-u64! out 64 gty)
+          (put-u64! out 72 ty) (put-u64! out 80 gmcls) (put-u64! out 88 (load-u64 fp 88))
+          (put-u64! out 96 (load-u64 meta 0))
+          (return 0))))
+
+    ;; Steps Display consent Tab (phase=0) and Enter 400ms quiet-window (phase=1) confirmation state machine.
+    ;; ev[0..32): cap_inp_event (type@0 code@2 val@4 t_us@8 in_seq@16 ovf@24);
+    ;; st[0..56): phase@0 all_up@8 tab_pressed@16 presented_us2@24 last_nonenter_us@32 presented_seq2@40 inp_ovf@48.
+    ;; Returns 0=continue, 1=confirmed, -1=reject.
+    (def uapp_leaf_disp_step_consent ((ev (slice u8)) (st (slice u8 mut))) -> i64
+      (if (or (< (len ev) 32) (< (len st) 56)) (return -1))
+      (let* ((ty i64 (load-u16 ev 0)) (cd i64 (load-u16 ev 2)) (val i64 (load-u32 ev 4))
+             (tus i64 (load-u64 ev 8)) (iseq i64 (load-u64 ev 16))
+             (ph i64 (load-u64 st 0)) (aup i64 (load-u64 st 8)) (tp i64 (load-u64 st 16))
+             (pus i64 (load-u64 st 24)) (lnu i64 (load-u64 st 32)) (pseq i64 (load-u64 st 40))
+             (ovf i64 (load-u64 st 48)))
+        (if (or (!= ovf 0) (and (= ty 1) (= cd 1))) (return -1))
+        (if (= ph 0)
+          (progn
+            (if (and (= ty 1) (= cd 28) (= val 1)) (return -1))
+            (if (and (= ty 1) (= cd 15))
+              (if (= val 1) (put-u64! st 16 1)
+                (if (and (= val 0) (!= tp 0) (!= aup 0)) (return 1))))
+            (return 0)))
+        (if (and (= ty 1) (= cd 28) (= val 1))
+          (let ((qbase i64 (if (u> pus lnu) pus lnu)))
+            (if (or (= aup 0) (u<= iseq pseq) (u< tus (+ qbase 400000)) (!= ovf 0)) (return -1))
+            (return 1)))
+        (if (u> tus lnu) (put-u64! st 32 tus))
+        (return 0)))))
+
+;; Ring-3 Files policy-header/mut-plan/sealed/space and Display consent/picker/env leaves (8 leaves).
+(def xa-uapp-fs-disp2-src ()
+  '(;; Verifies afs_policy_info pi[0..72) against expected digests digs[0..68) (grants_len@0 aosp1@4 aosbs1@36)
+    ;; and live SHA-256 hashes hashes[0..64) (h_aosp1@0 h_aosbs1@32); returns 1 ok, 0 invalid.
+    (def uapp_leaf_files_check_policy_hdr ((pi (slice u8)) (digs (slice u8)) (hashes (slice u8))) -> i64
+      (if (or (< (len pi) 72) (< (len digs) 68) (< (len hashes) 64)) (return 0))
+      (if (or (!= (load-u32 pi 0) 1) (!= (load-u32 pi 4) (load-u32 digs 0))) (return 0))
+      (let ((i i64 0))
+        (while (< i 64)
+          (let ((d i64 (at digs (+ 4 i))))
+            (if (or (!= (at pi (+ 8 i)) d) (!= (at hashes i) d)) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Packs 176-B struct afs_mut_plan into plan[0..176) from meta[0..128) and rep[0..rlen).
+    ;; meta: rtok@0 bgen@8 gver@16 op@20 cls@22 fgn@23 sinks@24 rlen@26 base_root@32 new_root@64 req_dig@96.
+    (def uapp_leaf_files_pack_mut_plan ((plan (slice u8 mut)) (meta (slice u8)) (rep (slice u8))) -> i64
+      (if (or (< (len plan) 176) (< (len meta) 128)) (return -1))
+      (let ((rlen i64 (load-u16 meta 26)))
+        (if (or (> rlen 48) (> rlen (len rep))) (return -1))
+        (let ((z i64 0)) (while (< z 176) (put-u64! plan z 0) (set! z (+ z 8))))
+        (put-u64! plan 0 (load-u64 meta 0))
+        (put-u64! plan 8 (load-u64 meta 8))
+        (put-u32! plan 16 (load-u32 meta 16))
+        (put-u16! plan 20 (load-u16 meta 20))
+        (put! plan 22 (at meta 22)) (put! plan 23 (at meta 23)) (put! plan 24 (at meta 24))
+        (put-u16! plan 26 rlen)
+        (let ((i i64 0))
+          (while (< i 32)
+            (put! plan (+ 32 i) (at meta (+ 96 i)))
+            (put! plan (+ 64 i) (at meta (+ 32 i)))
+            (put! plan (+ 96 i) (at meta (+ 64 i)))
+            (set! i (+ i 1))))
+        (let ((i i64 0)) (while (< i rlen) (put! plan (+ 128 i) (at rep i)) (set! i (+ i 1))))
+        (return 0)))
+
+    ;; Validates 20-B OP_UI_CONSENT_REQ payload pl[0..20) against 32-B struct egress_snapshot eg[0..32).
+    ;; Returns 1 if sink==16 and dest_ip/dest_port/proto all match eg, 0 otherwise.
+    (def uapp_leaf_disp_check_consent ((pl (slice u8)) (eg (slice u8))) -> i64
+      (if (or (< (len pl) 20) (< (len eg) 32)) (return 0))
+      (return (if (and (= (load-u32 pl 8) 16)
+                       (= (load-u32 pl 12) (load-u32 eg 8))
+                       (= (load-u16 pl 16) (load-u16 eg 12))
+                       (= (load-u16 pl 18) (load-u16 eg 14))) 1 0)))
+
+    ;; Extracts first picker row from OP_FS_PICKER_LIST reply payload ppl[0..116) into 88-B struct picker_pick pk.
+    (def uapp_leaf_disp_extract_pick ((ppl (slice u8)) (pk (slice u8 mut))) -> i64
+      (if (or (< (len ppl) 116) (< (len pk) 88)) (return -1))
+      (put-u64! pk 8 (load-u64 ppl 24))
+      (put-u64! pk 16 (load-u64 ppl 32))
+      (put-u32! pk 24 (load-u32 ppl 52))
+      (let ((ll i64 (load-u16 ppl 56)) (i i64 0))
+        (let ((cl i64 (if (< ll 23) ll 23)))
+          (while (< i 32) (put! pk (+ 32 i) (at ppl (+ 60 i))) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i cl) (put! pk (+ 64 i) (at ppl (+ 92 i))) (set! i (+ i 1)))
+          (put! pk (+ 64 cl) 0)
+          (return 0))))
+
+    ;; Extracts (arg1, oid, size) from a 4096-B OP_FS_STAT reply page into out[0..24); returns 0 ok or -1.
+    (def uapp_leaf_init_parse_stat_rep ((pg (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 88) (< (len out) 24)) (return -1))
+      (put-u64! out 0 (load-u64 pg 48))
+      (put-u64! out 8 (load-u64 pg 72))
+      (put-u64! out 16 (load-u64 pg 80))
+      (return 0))
+
+    ;; Validates one AOSBS1 sealed manifest row against ObjectMeta meta[0..70) and row[0..48)
+    ;; (type_bit@0 conf_cls@4 size@8 cid[32]@16); returns 1 match, 0 mismatch.
+    (def uapp_leaf_files_check_sealed ((meta (slice u8)) (row (slice u8))) -> i64
+      (if (or (< (len meta) 70) (< (len row) 48)) (return 0))
+      (if (or (= (at meta 43) 0) (!= (load-u16 meta 40) (load-u32 row 0))
+              (!= (at meta 42) (load-u32 row 4)) (!= (load-u64 meta 62) (load-u64 row 8)))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i 32)
+          (if (!= (at meta (+ 8 i)) (at row (+ 16 i))) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Validates one mounted afs_space tuple sp[0..64) against SpacePolicy row[0..64)
+    ;; (present, owner, min_cls, max_bytes, max_snap_bytes, max_objs, max_ckpt, max_snaps); returns 1 ok, 0 mismatch.
+    (def uapp_leaf_files_check_space ((sp (slice u8)) (row (slice u8))) -> i64
+      (if (or (< (len sp) 64) (< (len row) 64)) (return 0))
+      (if (or (= (load-u64 sp 0) 0) (!= (load-u64 sp 8) (load-u64 row 8))
+              (!= (load-u64 sp 16) (load-u64 row 16)) (!= (load-u64 sp 24) (load-u64 row 24))
+              (!= (load-u64 sp 32) (load-u64 row 32)) (!= (load-u64 sp 40) (load-u64 row 40))
+              (!= (load-u64 sp 48) (load-u64 row 48)) (!= (load-u64 sp 56) (load-u64 row 56)))
+        (return 0))
+      (return 1))
+
+    ;; Validates Ring-3 Display IPC request envelope pg[0..72) for expected opcode op and payload length plen.
+    ;; Returns 1 if magic=="AOSCIPC1", version==1, opcode==op, and plen<=4024, 0 otherwise.
+    (def uapp_leaf_disp_check_env ((pg (slice u8)) (op i64) (plen i64)) -> i64
+      (if (or (< (len pg) 72) (u> plen 4024)) (return 0))
+      (return (if (and (= (load-u64 pg 0) 3549769206890450753)
+                       (= (load-u16 pg 8) 1)
+                       (= (load-u16 pg 10) op)) 1 0)))))
+
+;; Full Ring-3 Service Utility Typed Alien-S leaf module (26 leaves).
+(def xa-uapp-mod-src ()
+  (append (xa-uapp-core-src) (xa-uapp-pic-src) (xa-uapp-fs-disp-src) (xa-uapp-extra-src) (xa-uapp-fs-disp2-src)))
+
+;; Emits the Ring-3 Service Utility leaf blob (.text.alien_uapp) and x86-64 MIR dump.
+(def xa-uapp-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-uapp-mod-src)) "capstone_uapp_leaves" ".text.alien_uapp" raw wrapper dump))
+
+;; Emits the Ring-3 Service Utility AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-uapp-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-uapp-mod-src)) out))

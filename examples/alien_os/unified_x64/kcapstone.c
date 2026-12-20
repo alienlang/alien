@@ -236,13 +236,13 @@ i64 cap_tlb_shoot_sync(u32 mask, u64 va) {
     return tw;
 }
 
-static int mem_lt(const u8 *a, const u8 *b, u64 n) {
-    for (u64 i = 0; i < n; ++i) {
-        if (a[i] < b[i]) return 1;
-        if (a[i] > b[i]) return 0;
-    }
-    return 0;
-}
+/* Lexicographic key-ID ordering moved to kcap_leaf_sig_classify (capstone_boot_leaves.aln);
+ * this 7-line block retains the exact line offsets of the documented anchors at L366, L861, L2117, and L2553.
+ *
+ * (Previously: static int mem_lt(const u8 *a, const u8 *b, u64 n))
+ *
+ *
+ */
 
 static int str_eq_len(const char *s, const u8 *b, u64 n) {
     u64 i = 0;
@@ -253,11 +253,11 @@ static int str_eq_len(const char *s, const u8 *b, u64 n) {
     return i == n && s[i] == 0;
 }
 
-static int is_zero32(const u8 *p) {
-    u8 acc = 0;
-    for (unsigned i = 0; i < 32; ++i) acc |= p[i];
-    return acc == 0;
-}
+/* All-zero 32-byte digest checks moved to freestanding Typed Alien-S leaves (capstone_boot_leaves.aln);
+ * this 5-line comment retains the exact line offsets of the documented anchors at L366, L861, L2117, and L2553.
+ *
+ * (Previously: static int is_zero32(const u8 *p))
+ */
 
 static u16 rd_u16(const u8 *p, u64 off) { return (u16)(p[off] | ((u16)p[off + 1] << 8)); }
 u16 cap_rd_u16(const u8 *p, u64 off) { return rd_u16(p, off); }
@@ -2559,12 +2559,9 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         if (arg < U_HEAP || arg >= U_HEAP_END || sizeof(struct consent_ticket_req) > U_HEAP_END - arg) return AOS_EINVAL;
         struct consent_ticket_req req;
         if (!dom_copy_from_user(d, &req, arg, sizeof req)) return AOS_EFAULT;
-        if (req.reserved != 0 || req.space_id < 1 || req.space_id > 3 || req.owner_dom_id != DOM_FILES ||
-            req.obj_id == 0 || req.obj_meta_epoch == 0 || req.req_dom_id == 0 || req.req_dom_id == DOM_FILES ||
-            req.dest_port == 0 || req.proto == 0)
-            return AOS_EINVAL;
         u64 confirm_ms = clock_ns() / 1000000ull;
-        if (req.expiry_ms <= confirm_ms || req.expiry_ms > confirm_ms + 5000ull) return AOS_EINVAL;
+        _Static_assert(DOM_FILES == 3u, "DOM_FILES ABI mismatch with capstone_boot_leaves.aln");
+        if (kcap_leaf_cticket_req_ok((const u8 *)&req, sizeof req, (i64)confirm_ms) != 1) return AOS_EINVAL;
 
         u64 prf = spin_lock_irqsave(&permit_lock);
         /* The store halt joins the Space epochs at this final gate, serialized with Cut 1 (sched_lock) while
@@ -2585,22 +2582,7 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ESTALE;
         }
-        int free_i = -1;
-        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
-            if (g_consent_tickets[i].state == CTICKET_FREE) {
-                free_i = (int)i;
-                break;
-            }
-        }
-        if (free_i < 0) {
-            for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
-                if (g_consent_tickets[i].state != CTICKET_ARMED || confirm_ms > g_consent_tickets[i].expiry_ms) {
-                    g_consent_tickets[i].state = CTICKET_FREE;
-                    free_i = (int)i;
-                    break;
-                }
-            }
-        }
+        int free_i = (int)kcap_leaf_cticket_alloc((u8 *)g_consent_tickets, sizeof g_consent_tickets, (i64)confirm_ms);
         if (free_i < 0) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
@@ -2615,32 +2597,14 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_EAGAIN;
         }
-        struct consent_ticket *tk = &g_consent_tickets[free_i];
-        memset(tk, 0, sizeof *tk);
-        tk->state = CTICKET_ARMED;
-        tk->cancelled = 0;
-        tk->ticket_id = ++g_next_consent_tid;
-        tk->boot_id = g_boot_id;
-        tk->req_dom_id = req.req_dom_id;
-        tk->owner_dom_id = req.owner_dom_id;
-        tk->req_dom_gen = req.req_dom_gen;
-        tk->owner_dom_gen = doms[oslot].dom_gen;
-        tk->display_dom_gen = doms[d].dom_gen;
-        tk->space_id = req.space_id;
-        tk->obj_id = req.obj_id;
-        tk->obj_ver = req.obj_ver;
-        tk->expiry_ms = req.expiry_ms;
-        tk->confirm_ms = confirm_ms;
-        tk->presented_egress_epoch = req.presented_egress_epoch;
-        tk->picker_space_epoch = req.picker_space_epoch;
-        tk->obj_meta_epoch = req.obj_meta_epoch;
-        tk->sink = req.sink;
-        tk->dest_ip = req.dest_ip;
-        tk->dest_port = req.dest_port;
-        tk->proto = req.proto;
-        tk->ev_m_gen = req.ev_m_gen;
-        memcpy(tk->photo_cid, req.photo_cid, 32);
-        u64 tid = tk->ticket_id;
+        u64 tid = ++g_next_consent_tid;
+        u64 tmeta[5] = { tid, g_boot_id, doms[oslot].dom_gen, doms[d].dom_gen, confirm_ms };
+        if (kcap_leaf_cticket_fill((u8 *)&g_consent_tickets[free_i], sizeof g_consent_tickets[free_i],
+                                   (const u8 *)&req, sizeof req, (const u8 *)tmeta, sizeof tmeta) != 0) {
+            spin_unlock_irqrestore(&sched_lock, srf);
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EINVAL;
+        }
         spin_unlock_irqrestore(&sched_lock, srf);
         spin_unlock_irqrestore(&permit_lock, prf);
         return (i64)tid;
@@ -2675,48 +2639,26 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         u64 now_ms = clock_ns() / 1000000ull;
         int rslot = find_live_slot_by_dom_id(tk->req_dom_id);
         int dslot = find_live_slot_by_dom_id(DOM_DISPLAY);
-        int bound_match = (req.dst_dom_id == tk->req_dom_id && req.dst_dom_gen == tk->req_dom_gen &&
-                           req.space_id == tk->space_id && req.obj_id == tk->obj_id && req.obj_ver == tk->obj_ver &&
-                           req.expiry_ms == tk->expiry_ms && req.sink == tk->sink && req.dest_ip == tk->dest_ip &&
-                           mem_eq(req.photo_cid, tk->photo_cid, 32));
         u64 mint_args[36];
         mint_args[0] = caller_id;
-        mint_args[1] = tk->owner_dom_id;
-        mint_args[2] = tk->req_dom_id;
-        mint_args[3] = 1ull; /* PHOTO-PICK */
-        mint_args[4] = 3ull; /* CONFIRMED */
-        mint_args[5] = 1ull; /* ALLOW */
-        mint_args[6] = rslot >= 0 ? 1ull : 0ull;
-        mint_args[7] = tk->req_dom_gen;
-        mint_args[8] = rslot >= 0 ? doms[rslot].dom_gen : 0ull;
-        mint_args[9] = tk->boot_id;
-        mint_args[10] = g_boot_id;
-        mint_args[11] = tk->owner_dom_gen;
-        mint_args[12] = doms[d].dom_gen;
-        mint_args[13] = rslot >= 0 ? 1ull : 0ull;
-        mint_args[14] = tk->obj_id;
-        mint_args[15] = (u64)bound_match;
-        mint_args[16] = (tk->space_id == 2 && tk->obj_id >= 1) ? 1ull : 0ull;
-        mint_args[17] = now_ms;
-        mint_args[18] = tk->expiry_ms;
-        mint_args[19] = tk->confirm_ms;
-        mint_args[20] = 5000ull;
-        mint_args[21] = 1ull;
-        mint_args[22] = 0ull;
-        mint_args[23] = capstone_display_quarantined() ? 1ull : 0ull;
-        mint_args[24] = tk->state == CTICKET_ARMED ? 1ull : 0ull;
-        mint_args[25] = tk->cancelled ? 1ull : 0ull;
-        mint_args[26] = tk->display_dom_gen;
-        mint_args[27] = dslot >= 0 ? doms[dslot].dom_gen : 0ull;
-        mint_args[28] = tk->ev_m_gen;
-        mint_args[29] = g_ev_m_gen;
-        mint_args[30] = tk->presented_egress_epoch;
-        mint_args[31] = g_live_egress_epoch;
-        mint_args[32] = tk->picker_space_epoch;
-        mint_args[33] = g_space_epoch[tk->space_id];
-        mint_args[34] = tk->obj_meta_epoch;
-        mint_args[35] = req.obj_meta_epoch;
+        mint_args[1] = rslot >= 0 ? 1ull : 0ull;
+        mint_args[2] = rslot >= 0 ? doms[rslot].dom_gen : 0ull;
+        mint_args[3] = g_boot_id;
+        mint_args[4] = doms[d].dom_gen;
+        mint_args[5] = now_ms;
+        mint_args[6] = capstone_display_quarantined() ? 1ull : 0ull;
+        mint_args[7] = dslot >= 0 ? 1ull : 0ull;
+        mint_args[8] = dslot >= 0 ? doms[dslot].dom_gen : 0ull;
+        mint_args[9] = g_ev_m_gen;
+        mint_args[10] = g_live_egress_epoch;
+        mint_args[11] = g_space_epoch[tk->space_id];
+        if (kcap_leaf_build_mint_args((const u8 *)tk, sizeof *tk, (const u8 *)&req, sizeof req,
+                                      (u8 *)mint_args, sizeof mint_args) != 0) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EPERM;
+        }
 
+        /* Authoritative binding pre-check BEFORE allocating/minting any Cap32 slot (zero slot leak). */
         if (capstone_consent_mint_admit(mint_args, sizeof mint_args) != 1) {
             i64 err = AOS_EPERM;
             if (tk->state != CTICKET_ARMED || tk->cancelled || now_ms > tk->expiry_ms) err = AOS_EREVOKED;
@@ -2728,48 +2670,23 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return err;
         }
-
-        /* Authoritative binding pre-check BEFORE allocating/minting any Cap32 slot (zero slot leak). */
+        /* Authoritative binding: validate dest_port, proto, ev_m_gen, and picker_space_epoch BEFORE mutating state. */
         if (tk->dest_port == 0 || tk->proto == 0 || tk->ev_m_gen != g_ev_m_gen ||
             tk->picker_space_epoch != g_space_epoch[tk->space_id]) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ESTALE;
         }
-
-        /* Select free non-saturated Cap32 slot BEFORE mutating ticket state (all-or-nothing publication).
-         * Reclaim any expired unused Cap32 handles under PermitLock before returning AOS_ENOMEM. */
-        int free_slot = -1;
-        for (unsigned s = 0; s < 32; ++s) {
-            u16 fl = rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull);
-            u32 se = g32(g_cap32_tbl, (u64)s * 32ull + 20ull);
-            if ((fl & CAP32_FLAG_LIVE) == 0 && se < 2147483646u) {
-                free_slot = (int)s;
-                break;
-            }
-        }
-        if (free_slot < 0) {
-            for (unsigned s = 0; s < 32; ++s) {
-                u16 fl = rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull);
-                u32 se = g32(g_cap32_tbl, (u64)s * 32ull + 20ull);
-                if ((fl & CAP32_FLAG_LIVE) != 0 && g_consent_bind[s].active && now_ms > g_consent_bind[s].expiry_ms &&
-                    se < 2147483645u) {
-                    (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)s);
-                    memset(&g_consent_bind[s], 0, sizeof g_consent_bind[s]);
-                    free_slot = (int)s;
-                    break;
-                }
-            }
-        }
-        if (free_slot < 0) {
+        /* Select free non-saturated Cap32 slot BEFORE mutating ticket state (all-or-nothing publication). */
+        i64 fs_res = kcap_leaf_cap32_find_free(g_cap32_tbl, CAP32_LEN, (const u8 *)g_consent_bind,
+                                               sizeof g_consent_bind, (i64)now_ms);
+        if (fs_res < 0) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
         }
-        /* Authoritative binding: validate dest_port, proto, ev_m_gen, and picker_space_epoch BEFORE mutating
-         * g_cap32_tbl so a stale/invalid ticket never leaks a live Cap32 slot. */
-        if (tk->dest_port == 0 || tk->proto == 0 || tk->ev_m_gen != g_ev_m_gen ||
-            tk->picker_space_epoch != g_space_epoch[tk->space_id]) {
-            spin_unlock_irqrestore(&permit_lock, prf);
-            return AOS_ESTALE;
+        int free_slot = (int)(fs_res & 255);
+        if (fs_res & 256) {
+            (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)free_slot);
+            memset(&g_consent_bind[free_slot], 0, sizeof g_consent_bind[free_slot]);
         }
 #ifdef CAPSTONE_W1_TESTS
         afs_test_cut1_pause_wait();
@@ -2789,24 +2706,15 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
             spin_unlock_irqrestore(&permit_lock, prf);
             return AOS_ENOMEM;
         }
+        if (kcap_leaf_fill_consent_bind((u8 *)&g_consent_bind[free_slot], sizeof g_consent_bind[free_slot],
+                                        (const u8 *)tk, sizeof *tk) != 0) {
+            (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)free_slot);
+            memset(&g_consent_bind[free_slot], 0, sizeof g_consent_bind[free_slot]);
+            spin_unlock_irqrestore(&sched_lock, srf);
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EINVAL;
+        }
         tk->state = CTICKET_PUBLISHED;
-        struct consent_bind *cb = &g_consent_bind[free_slot];
-        memset(cb, 0, sizeof *cb);
-        cb->active = 1;
-        cb->dst_dom_id = tk->req_dom_id;
-        cb->dst_dom_gen = tk->req_dom_gen;
-        cb->space_id = tk->space_id;
-        cb->obj_id = tk->obj_id;
-        cb->obj_ver = tk->obj_ver;
-        cb->obj_meta_epoch = tk->obj_meta_epoch;
-        cb->expiry_ms = tk->expiry_ms;
-        cb->presented_egress_epoch = tk->presented_egress_epoch;
-        cb->picker_space_epoch = tk->picker_space_epoch;
-        cb->sink = tk->sink;
-        cb->dest_ip = tk->dest_ip;
-        cb->dest_port = tk->dest_port;
-        cb->proto = tk->proto;
-        memcpy(cb->photo_cid, tk->photo_cid, 32);
         spin_unlock_irqrestore(&sched_lock, srf);
         spin_unlock_irqrestore(&permit_lock, prf);
         return h;
@@ -2834,17 +2742,10 @@ static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
         if (caller_id != DOM_DISPLAY) return AOS_EPERM;
         if (arg < U_HEAP || arg >= U_HEAP_END || sizeof(struct egress_snapshot) > U_HEAP_END - arg) return AOS_EINVAL;
         struct egress_snapshot snap;
-        memset(&snap, 0, sizeof snap);
         u64 prf = spin_lock_irqsave(&permit_lock);
-        snap.egress_epoch = g_live_egress_epoch;
-        snap.dest_ip = 0x0a2a0001u; /* 10.42.0.1 */
-        snap.dest_port = 4242u;
-        snap.proto = 17u; /* UDP */
-        snap.zone_mask = 2u; /* LAN */
-        snap.max_req_bytes = 1400u;
-        snap.flags = 1u;
-        snap.ev_m_gen = g_ev_m_gen;
+        i64 s_rc = kcap_leaf_fill_egress_snap((u8 *)&snap, sizeof snap, (i64)g_live_egress_epoch, (i64)g_ev_m_gen);
         spin_unlock_irqrestore(&permit_lock, prf);
+        if (s_rc != 0) return AOS_EINVAL;
         return dom_copy_to_user(d, arg, &snap, sizeof snap) ? 0 : AOS_EFAULT;
     }
 
@@ -2868,18 +2769,15 @@ static i64 sys_gpu_commit(unsigned d, u64 gpu_cap, u64 band, u64 rect_xy, u64 re
     if (band == 1 && doms[d].dom_id != DOM_DISPLAY) return AOS_EPERM;
     if (cap_obj_permit(d, gpu_cap, need) != (i64)OBJ_GPU) return AOS_EPERM;
     if (capstone_display_quarantined()) return AOS_EIO;
-    if ((rect_xy >> 32) != 0 || (rect_wh >> 32) != 0) return AOS_EINVAL;
-
+    i64 lim = (i64)VGPU_W | ((i64)(band == 0 ? VGPU_CLIENT_H : VGPU_OVL_H) << 16);
+    if (vgpu_rect_safe((i64)rect_xy, (i64)rect_wh, lim) != 1) return AOS_EINVAL;
+    i64 tot_i = kcap_leaf_check_gpu_commit((i64)band, (i64)rect_xy, (i64)rect_wh, (i64)buf_va);
+    if (tot_i <= 0) return AOS_EINVAL;
+    u64 total_bytes = (u64)tot_i;
     u32 rx = (u32)(rect_xy & 0xffffu);
     u32 ry = (u32)((rect_xy >> 16) & 0xffffu);
     u32 rw = (u32)(rect_wh & 0xffffu);
     u32 rh = (u32)((rect_wh >> 16) & 0xffffu);
-    i64 lim = (i64)VGPU_W | ((i64)(band == 0 ? VGPU_CLIENT_H : VGPU_OVL_H) << 16);
-    if (vgpu_rect_safe((i64)rect_xy, (i64)rect_wh, lim) != 1) return AOS_EINVAL;
-
-    u64 total_bytes = (u64)rw * (u64)rh * 4ull;
-    if (total_bytes == 0 || buf_va < U_HEAP || buf_va >= U_HEAP_END || total_bytes > U_HEAP_END - buf_va)
-        return AOS_EINVAL;
 
     /* Pre-validate every user page in [buf_va, buf_va + total_bytes) before acquiring GpuLock. */
     u64 pg_lo = buf_va & ~(PG - 1);
@@ -2894,17 +2792,14 @@ static i64 sys_gpu_commit(unsigned d, u64 gpu_cap, u64 band, u64 rect_xy, u64 re
             __atomic_store_n(&g_b1_seen_client, 1, __ATOMIC_RELEASE);
         } else if (band == 1 && __atomic_load_n(&g_b1_seen_client, __ATOMIC_ACQUIRE) &&
                    !__atomic_exchange_n(&g_b1_logged, 1, __ATOMIC_ACQ_REL)) {
-            u64 flush_ns = clock_ns();
-            u64 sp_end = __atomic_load_n(&g_b1_spawn_done_ns, __ATOMIC_ACQUIRE);
-            g_b1_s1_us = (g_b1_stage1_done_ns > g_b1_boot_ns)
-                             ? (i64)((g_b1_stage1_done_ns - g_b1_boot_ns) / 1000ull)
-                             : -1;
-            g_b1_sp_us = (sp_end > g_b1_stage1_done_ns)
-                             ? (i64)((sp_end - g_b1_stage1_done_ns) / 1000ull)
-                             : -1;
-            g_b1_ff_us = (flush_ns > g_b1_boot_ns)
-                             ? (i64)((flush_ns - g_b1_boot_ns) / 1000ull)
-                             : -1;
+            u64 ns[4] = {g_b1_boot_ns, g_b1_stage1_done_ns,
+                         __atomic_load_n(&g_b1_spawn_done_ns, __ATOMIC_ACQUIRE), clock_ns()};
+            i64 us[3];
+            if (kcap_leaf_calc_b1_us((const u8 *)ns, sizeof ns, (u8 *)us, sizeof us) == 0) {
+                g_b1_s1_us = us[0];
+                g_b1_sp_us = us[1];
+                g_b1_ff_us = us[2];
+            }
         }
     }
     return cr;
@@ -3221,12 +3116,13 @@ _Noreturn void capstone_boot_stage1(void) {
 #endif
     /* 1. Verify G_BOOT_INFO & G_FLOOR_MMIO. */
     const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
-    static const u8 bi_magic[8] = {'A', 'O', 'S', 'B', 'I', '1', 0, 0};
-    if (!mem_eq(bi->magic, bi_magic, 8) || bi->version != 1 || !(bi->flags & G_BOOT_INFO_FLAG_CAPSTONE))
-        boot_err("ERR_CORRUPT", "boot_info");
 #if defined(CAPSTONE_V21_REQUIRE_TPM) && CAPSTONE_V21_REQUIRE_TPM
-    if (!(bi->flags & G_BOOT_INFO_FLAG_TPM)) boot_err("ERR_TPM_FAULT", "tpm_required");
+    i64 bi_rc = kcap_leaf_check_boot_info((const u8 *)bi, sizeof *bi, 1);
+#else
+    i64 bi_rc = kcap_leaf_check_boot_info((const u8 *)bi, sizeof *bi, 0);
 #endif
+    if (bi_rc == -1) boot_err("ERR_CORRUPT", "boot_info");
+    if (bi_rc == -2) boot_err("ERR_TPM_FAULT", "tpm_required");
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
         g_floor_svn = 0;
 #ifdef CAPSTONE_W1_TESTS
@@ -3248,14 +3144,9 @@ _Noreturn void capstone_boot_stage1(void) {
     memcpy(cap_aosc_buf, pa_ptr(G_DMA_STAGE), 8192);
     i64 v0 = cap_aosc_valid(cap_aosc_buf, 128);
     i64 v1 = cap_aosc_valid(cap_aosc_buf + 4096, 128);
-    const u8 *aosc = 0;
-    if (v0 == 0 && v1 == 0) {
-        u64 s0 = g64(cap_aosc_buf, 8), s1 = g64(cap_aosc_buf + 4096, 8);
-        if (s0 == s1 && !mem_eq(cap_aosc_buf, cap_aosc_buf + 4096, 128)) boot_err("ERR_CORRUPT", "aosc_conflict");
-        aosc = s1 > s0 ? (cap_aosc_buf + 4096) : cap_aosc_buf;
-    } else if (v0 == 0) aosc = cap_aosc_buf;
-    else if (v1 == 0) aosc = cap_aosc_buf + 4096;
-    else boot_err("ERR_CORRUPT", "aosc_invalid");
+    i64 msel = kcap_leaf_select_aosc(cap_aosc_buf, 8192, v0, v1);
+    if (msel < 0) boot_err("ERR_CORRUPT", msel == -1 ? "aosc_conflict" : "aosc_invalid");
+    const u8 *aosc = msel ? (cap_aosc_buf + 4096) : cap_aosc_buf;
     i64 active_slot = cap_aosc_check(aosc, 128);
     if (active_slot < 0) boot_err("ERR_CORRUPT", "aosc_not_bootable");
     if (active_slot != 0) boot_err("ERR_CORRUPT", "aosc_slot_b_unsupported");
@@ -3266,30 +3157,21 @@ _Noreturn void capstone_boot_stage1(void) {
     u8 sec0[512];
     if (blk_kernel_read_timeout(CAP_SLOT_A_SECTOR, 512, 500) != 0) boot_err("ERR_DEV_FAULT", "slot_hdr_read");
     memcpy(sec0, pa_ptr(G_DMA_STAGE), 512);
-    u32 n1 = g32(sec0, 8);
-    u8 frame20[20];
-    memcpy(frame20, sec0, 8);
-    p32(frame20, 8, n1);
-    p32(frame20, 12, 0);
-    p32(frame20, 16, 0);
-    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n1 == 0 || n1 > 65536)
+    u64 sp_caps[2] = {CAP_SLOT_A_CAP, sizeof cap_verify_buf};
+    u8 sp_out[64];
+    if (kcap_leaf_slot_prefetch_plan(sec0, sizeof sec0, (const u8 *)sp_caps, sizeof sp_caps, sp_out, sizeof sp_out) != 0)
         boot_err("ERR_CORRUPT", "slot_frame");
+    u8 *frame20 = sp_out;
+    u32 n1 = (u32)g64(sp_out, 24);
+    u64 from_sec0 = g64(sp_out, 32), rem1 = g64(sp_out, 40), rd_off = g64(sp_out, 48), fetch_len = g64(sp_out, 56);
+    if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0) boot_err("ERR_CORRUPT", "slot_frame");
 
     /* Reuse sec0[12..512) and coalesce remainder of AOSU1_wire + u32(n2) + typical 1-sig SigBlock + u32(n3)
      * into ONE bounded non-DMA read strictly within [0, CAP_SLOT_A_CAP) (only after n1 passed frame check!). */
-    u64 want1 = (u64)n1 + 4ull;
-    u64 from_sec0 = want1 < 500ull ? want1 : 500ull;
     memcpy(cap_aosu1_buf, sec0 + 12, from_sec0);
-    u64 rem1 = want1 - from_sec0;
     u64 sig_pref = 0;
     if (rem1 > 0) {
-        u64 rd_off = 12ull + from_sec0;
-        u64 slot_rem = CAP_SLOT_A_CAP - rd_off;
-        u64 fetch_len = rem1 + 3410ull; /* 1-entry SigBlock (3406 B) + u32(n3) (4 B) */
-        if (fetch_len > slot_rem) fetch_len = slot_rem;
-        if (fetch_len > sizeof cap_verify_buf) fetch_len = sizeof cap_verify_buf;
-        if (fetch_len < rem1 || !blk_read_slot_bytes(rd_off, fetch_len, cap_verify_buf))
-            boot_err("ERR_CORRUPT", "aosu1_read");
+        if (!blk_read_slot_bytes(rd_off, fetch_len, cap_verify_buf)) boot_err("ERR_CORRUPT", "aosu1_read");
         memcpy(cap_aosu1_buf + from_sec0, cap_verify_buf, rem1);
         sig_pref = fetch_len - rem1;
     } else {
@@ -3318,25 +3200,20 @@ _Noreturn void capstone_boot_stage1(void) {
     if (cap_sha256(cap_aosu1_buf, (i64)n1, aosu1_hash, 32, cap_scratch, 512) != 0) boot_err("ERR_CORRUPT", "sha256");
     if (!mem_eq(aosu1_hash, aosc_release_a, 32)) boot_err("ERR_CORRUPT", "release_digest");
 
-    u8 sig_cnt = cap_sig_buf[0];
-    if (sig_cnt < 1 || sig_cnt > 16 || (u64)n2 != 1ull + 3405ull * (u64)sig_cnt)
-        boot_err("ERR_CORRUPT", "sigblock_frame");
-    for (unsigned i = 1; i < sig_cnt; ++i) {
-        const u8 *prev = cap_sig_buf + 1 + (u64)(i - 1) * 3405ull;
-        const u8 *cur = cap_sig_buf + 1 + (u64)i * 3405ull;
-        if (!mem_lt(prev, cur, 32)) boot_err("ERR_CORRUPT", "sigblock_order");
-    }
+    i64 sc_rc = kcap_leaf_check_sigblock(cap_sig_buf, sizeof cap_sig_buf, (i64)n2);
+    if (sc_rc < 0) boot_err("ERR_CORRUPT", sc_rc == -1 ? "sigblock_frame" : "sigblock_order");
+    u8 sig_cnt = (u8)sc_rc;
 
-    u8 stmt[40];
-    memcpy(stmt, "AOSTS1\0", 7);
-    stmt[7] = 2u; /* BPK_KIND_RELEASE */
-    memcpy(stmt + 8, aosu1_hash, 32);
+    u8 stmt[48], sig_keys[64];
+    p64(stmt, 0, (u64)-1);
+    if (kcap_leaf_sig_classify(cap_sig_buf, sizeof cap_sig_buf, aosu1_hash, 32, stmt, sizeof stmt) != 0)
+        boot_err("ERR_CORRUPT", "sigblock_frame");
+    memcpy(sig_keys, CAP_AOST1_KEY_ID, 32);
+    memcpy(sig_keys + 32, CAP_AOST1_PLAT_KEY_ID, 32);
     u64 sig_entries_5x[16 * 5];
     memset(sig_entries_5x, 0, sizeof sig_entries_5x);
-    u64 n_valid = 0;
-    int ed_fail = 0;
-    int pq_fail = 0;
-    u64 prev_ord = 0;
+    u64 n_valid = 0, prev_ord = 0;
+    int ed_fail = 0, pq_fail = 0;
 #if CAP_PQ_STAGE1_ACTIVE
     g_pq_verify_cycles = 0;
     g_pq_verify_count = 0;
@@ -3346,21 +3223,13 @@ _Noreturn void capstone_boot_stage1(void) {
 #endif
     for (unsigned i = 0; i < sig_cnt; ++i) {
         const u8 *ent = cap_sig_buf + 1 + (u64)i * 3405ull;
-        u64 ord_id = 0;
-        if (i > 0) {
-            const u8 *prev = cap_sig_buf + 1 + (u64)(i - 1) * 3405ull;
-            if (mem_lt(prev, ent, 32)) ord_id = prev_ord + 1ull;
-            else if (mem_eq(prev, ent, 32)) ord_id = prev_ord;
-            else ord_id = 0ull;
-        }
+        u64 sc_io[6] = {i, prev_ord, 0, 0, 0, 0};
+        if (kcap_leaf_sig_classify(cap_sig_buf, sizeof cap_sig_buf, sig_keys, sizeof sig_keys,
+                                   (u8 *)sc_io, sizeof sc_io) != 0)
+            boot_err("ERR_CORRUPT", "sigblock_frame");
+        u64 ord_id = sc_io[0], is_known = sc_io[1], is_rel = sc_io[2], ed_ok = 0ull, pq_ok = 0ull;
         prev_ord = ord_id;
-        int is_rel_key = mem_eq(ent, CAP_AOST1_KEY_ID, 32);
-        int is_plat_key = mem_eq(ent, CAP_AOST1_PLAT_KEY_ID, 32);
-        u64 is_known = (is_rel_key || is_plat_key) ? 1ull : 0ull;
-        u64 is_rel = is_rel_key ? 1ull : 0ull;
-        u64 ed_ok = 0ull;
-        u64 pq_ok = 0ull;
-        if (is_rel_key) {
+        if (is_rel) {
             u8 pksig[96];
             memcpy(pksig, CAP_AOST1_ED_PK, 32);
             memcpy(pksig + 32, ent + 32, 64);
@@ -3403,28 +3272,13 @@ _Noreturn void capstone_boot_stage1(void) {
     (void)cap_rdtsc_ser;
 
     /* 5. Parse & validate signed AOSU1_wire + Root 3 cap_ba_release_admit + kernel_cid + 6 policy digests. */
-    if (n1 < 389 || mem_eq(cap_aosu1_buf, (const u8 *)"AOSU1\0", 6) == 0 || rd_u16(cap_aosu1_buf, 6) != 1)
-        boot_err("ERR_CORRUPT", "aosu1_hdr");
-    u8 rel_kind = cap_aosu1_buf[8];
-    u8 rel_tier = cap_aosu1_buf[9];
-    u32 rel_epoch = g32(cap_aosu1_buf, 10);
-    u32 rel_class = g32(cap_aosu1_buf, 14);
-    u32 rel_svn = g32(cap_aosu1_buf, 26);
-    u32 rel_min_s1 = g32(cap_aosu1_buf, 30);
-    const u8 *kernel_cid = cap_aosu1_buf + 51;
-    u64 kernel_sz = g64(cap_aosu1_buf, 83);
-    const u8 *init_cid = cap_aosu1_buf + 91;
-    u64 init_sz = g64(cap_aosu1_buf, 123);
-    const u8 *d_aosp1 = cap_aosu1_buf + 131;
-    const u8 *d_aosbs1 = cap_aosu1_buf + 163;
-    const u8 *d_aosn1 = cap_aosu1_buf + 195;
-    const u8 *d_aosi1 = cap_aosu1_buf + 227;
-    const u8 *d_aosd1 = cap_aosu1_buf + 259;
-    const u8 *d_aosh1 = cap_aosu1_buf + 291;
-    const u8 *d_tpkg = cap_aosu1_buf + 323;
-    const u8 *d_nrec = cap_aosu1_buf + 355;
-
-    if (!is_zero32(d_tpkg) || !is_zero32(d_nrec)) boot_err("ERR_CORRUPT", "non_rotation");
+    u64 uh[9];
+    i64 uhr = kcap_leaf_parse_aosu1_hdr(cap_aosu1_buf, sizeof cap_aosu1_buf, (i64)n1, (u8 *)uh, sizeof uh);
+    if (uhr < 0) boot_err("ERR_CORRUPT", uhr == -1 ? "aosu1_hdr" : "non_rotation");
+    u32 rel_svn = (u32)uh[4];
+    u64 kernel_sz = uh[6], init_sz = uh[7];
+    u16 app_cnt = (u16)uh[8];
+    const u8 *init_cid = cap_aosu1_buf + 91, *d_aosp1 = cap_aosu1_buf + 131, *d_aosbs1 = cap_aosu1_buf + 163;
 
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) {
 #ifdef CAPSTONE_W1_TESTS
@@ -3456,47 +3310,33 @@ _Noreturn void capstone_boot_stage1(void) {
         print("\n");
         boot_err("ERR_ROLLBACK", "svn_below_floor");
     }
-    u64 ba_args[18] = {
-        n_valid, CAP_THR_RELEASE, 0, 0, 0,
-        rel_kind, 1, rel_epoch, CAP_TRUST_EPOCH,
-        rel_svn, g_floor_svn, 4294967295ull,
-        rel_class, CAP_DEVICE_CLASS, rel_tier, CAP_TIER,
-        rel_min_s1, 1
-    };
-    if (cap_ba_release_admit(ba_args, sizeof ba_args) != 1) boot_err("ERR_CORRUPT", "release_admit");
-    if (!mem_eq(kernel_cid, bi->kernel_sha256, 32)) boot_err("ERR_CORRUPT", "kernel_cid");
-    if (!mem_eq(d_aosp1, CAP_DIGEST_AOSP1, 32) || !mem_eq(d_aosbs1, CAP_DIGEST_AOSBS1, 32) ||
-        !mem_eq(d_aosd1, CAP_DIGEST_AOSD1, 32) || !mem_eq(d_aosh1, CAP_DIGEST_AOSH1, 32))
-        boot_err("ERR_CORRUPT", "policy_digest");
+    u64 ba_p[6] = { n_valid, CAP_THR_RELEASE, CAP_TRUST_EPOCH, g_floor_svn, CAP_DEVICE_CLASS, CAP_TIER };
+    u64 ba_args[18];
+    if (kcap_leaf_build_ba_args((const u8 *)uh, sizeof uh, (const u8 *)ba_p, sizeof ba_p,
+                                (u8 *)ba_args, sizeof ba_args) != 0 ||
+        cap_ba_release_admit(ba_args, sizeof ba_args) != 1)
+        boot_err("ERR_CORRUPT", "release_admit");
+    u8 pdigs[12 * 32];
+    memcpy(pdigs + 0, bi->kernel_sha256, 32);
+    memcpy(pdigs + 32, CAP_DIGEST_AOSP1, 32);
+    memcpy(pdigs + 64, CAP_DIGEST_AOSBS1, 32);
+    memcpy(pdigs + 96, CAP_DIGEST_AOSD1, 32);
+    memcpy(pdigs + 128, CAP_DIGEST_AOSH1, 32);
+    memcpy(pdigs + 160, CAP_DIGEST_AOSN1, 32);
+    memcpy(pdigs + 192, CAP_DIGEST_AOSN1_NEG, 32);
+    memcpy(pdigs + 224, CAP_DIGEST_AOSI1, 32);
+    memcpy(pdigs + 256, CAP_DIGEST_AOSI1_NEG, 32);
+    memcpy(pdigs + 288, CAP_DIGEST_AOSI1_W1, 32);
+    memcpy(pdigs + 320, CAP_DIGEST_AOSI1_MC, 32);
+    memcpy(pdigs + 352, CAP_DIGEST_AOSI1_W2, 32);
+    i64 pmode = kcap_leaf_match_policy_mode(cap_aosu1_buf, sizeof cap_aosu1_buf, pdigs, sizeof pdigs);
+    if (pmode == -1 || pmode == -2) boot_err("ERR_CORRUPT", pmode == -1 ? "kernel_cid" : "policy_digest");
     afs_boot_verify_policy(d_aosp1, d_aosbs1);
-    if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1, 32) && mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32)) {
-        g_multi_caller = 0;
-        g_wave2_mode = 1;
-        g_wave3_mode = 1;
-        g_neg_probe_mode = 0;
-    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_NEG, 32) && mem_eq(d_aosn1, CAP_DIGEST_AOSN1_NEG, 32)) {
-        g_multi_caller = 0;
-        g_wave2_mode = 1;
-        g_wave3_mode = 1;
-        g_neg_probe_mode = 1;
-    } else if (mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32)) {
-        g_wave3_mode = 0;
-        g_neg_probe_mode = 0;
-        if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W1, 32)) {
-            g_multi_caller = 0;
-            g_wave2_mode = 0;
-        } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_MC, 32)) {
-            g_multi_caller = 1;
-            g_wave2_mode = 0;
-        } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W2, 32)) {
-            g_multi_caller = 0;
-            g_wave2_mode = 1;
-        } else {
-            boot_err("ERR_CORRUPT", "policy_digest_aosi1");
-        }
-    } else {
-        boot_err("ERR_CORRUPT", "policy_digest");
-    }
+    if (pmode < 0) boot_err("ERR_CORRUPT", "policy_digest_aosi1");
+    g_multi_caller = (int)(pmode & 1);
+    g_wave2_mode = (int)((pmode >> 1) & 1);
+    g_wave3_mode = (int)((pmode >> 2) & 1);
+    g_neg_probe_mode = (int)((pmode >> 3) & 1);
 
     u64 region_len = CAP_SLOT_A_CAP - (u64)payload_base;
     if (kernel_sz == 0 || init_sz == 0 || init_sz > CAP_MAX_ELF_BYTES || kernel_sz > region_len ||
@@ -3505,28 +3345,13 @@ _Noreturn void capstone_boot_stage1(void) {
 
     /* 6 & 7. Pre-validate SysBundleRefs & tail in non-DMA AOSU1_wire, then coalesce init + all bundles into
      * ONE bounded non-DMA transfer when total payload fits in cap_verify_buf (zero DMA verification). */
-    u16 app_cnt = rd_u16(cap_aosu1_buf, 387);
-    u64 pre_ap = 389;
-    u64 pre_expect_off = kernel_sz + init_sz;
-    for (u16 i = 0; i < app_cnt; ++i) {
-        if (pre_ap + 2 > n1) boot_err("ERR_CORRUPT", "app_row");
-        u16 slen = rd_u16(cap_aosu1_buf, pre_ap);
-        pre_ap += 2;
-        if (slen == 0 || slen > 96 || pre_ap + slen + 48 > n1) boot_err("ERR_CORRUPT", "app_row");
-        pre_ap += slen;
-        u64 boff = g64(cap_aosu1_buf, pre_ap + 32);
-        u64 blen = g64(cap_aosu1_buf, pre_ap + 40);
-        pre_ap += 48;
-        if (boff != pre_expect_off || blen < 4 || boff > region_len || blen > region_len - boff)
-            boot_err("ERR_CORRUPT", "bundle_bounds");
-        if (blen > sizeof cap_verify_buf) boot_err("ERR_CORRUPT", "bundle_too_big");
-        pre_expect_off += blen;
+    u64 bp[5] = { n1, kernel_sz, init_sz, region_len, sizeof cap_verify_buf };
+    i64 tp_rc = kcap_leaf_precheck_bundles(cap_aosu1_buf, sizeof cap_aosu1_buf, (const u8 *)bp, sizeof bp);
+    if (tp_rc < 0) {
+        static const char *const br[5] = {"app_row", "bundle_bounds", "bundle_too_big", "aosu1_tail", "aosu1_trailing"};
+        boot_err("ERR_CORRUPT", br[(-tp_rc - 1) < 5 ? (-tp_rc - 1) : 0]);
     }
-    if (pre_ap + 2 > n1) boot_err("ERR_CORRUPT", "aosu1_tail");
-    u16 pre_vlen = rd_u16(cap_aosu1_buf, pre_ap);
-    if (pre_ap + 2 + pre_vlen != n1) boot_err("ERR_CORRUPT", "aosu1_trailing");
-
-    u64 total_payload = pre_expect_off - kernel_sz;
+    u64 total_payload = (u64)tp_rc;
     int batched = (total_payload <= sizeof cap_verify_buf);
     if (batched) {
         if (!blk_read_slot_bytes((u64)payload_base + kernel_sz, total_payload, cap_verify_buf))
@@ -3543,26 +3368,21 @@ _Noreturn void capstone_boot_stage1(void) {
     if (!store_snapshot(DOM_INIT, cap_verify_buf, init_sz)) boot_err("ERR_LIMIT", "init_snap");
 
     /* 7. Verify every bundle AOSA1 + AOSB1 Merkle + ELF budget from non-DMA copy, store snapshots. */
-    u64 ap = 389;
-    u64 expect_off = kernel_sz + init_sz;
+    i64 ap = 389;
     u64 seen_dom_mask = 0;
     for (u16 i = 0; i < app_cnt; ++i) {
-        u16 slen = rd_u16(cap_aosu1_buf, ap);
-        ap += 2;
-        const u8 *aid = cap_aosu1_buf + ap;
-        ap += slen;
-        const u8 *aosa1_dig = cap_aosu1_buf + ap;
-        u64 boff = g64(cap_aosu1_buf, ap + 32);
-        u64 blen = g64(cap_aosu1_buf, ap + 40);
-        ap += 48;
-        expect_off += blen;
+        u64 br[5];
+        ap = kcap_leaf_next_bundle_row(cap_aosu1_buf, sizeof cap_aosu1_buf, ap, (u8 *)br, sizeof br);
+        if (ap < 0) boot_err("ERR_CORRUPT", "app_row");
+        u16 slen = (u16)br[0];
+        const u8 *aid = cap_aosu1_buf + br[1], *aosa1_dig = cap_aosu1_buf + br[2];
+        u64 boff = br[3], blen = br[4];
 
         const u8 *bbuf = cap_verify_buf;
         if (batched) {
             bbuf = cap_verify_buf + (boff - kernel_sz);
-        } else {
-            if (!blk_read_slot_bytes((u64)payload_base + boff, blen, cap_verify_buf))
-                boot_err("ERR_CORRUPT", "bundle_read");
+        } else if (!blk_read_slot_bytes((u64)payload_base + boff, blen, cap_verify_buf)) {
+            boot_err("ERR_CORRUPT", "bundle_read");
         }
         u32 aosa1_len = g32(bbuf, 0);
         if (aosa1_len == 0 || aosa1_len > 4096 || 4ull + aosa1_len > blen) boot_err("ERR_CORRUPT", "aosa1_bounds");
@@ -3589,7 +3409,6 @@ _Noreturn void capstone_boot_stage1(void) {
         if (!elf_verify_budget(ent_elf, ent_sz)) boot_err("ERR_CORRUPT", "bundle_elf");
         if (!store_snapshot(sd->dom_id, ent_elf, ent_sz)) boot_err("ERR_LIMIT", "bundle_snap");
     }
-    (void)expect_off;
 
     /* 8. Clean VirtIO-Blk handoff: preload Region-3 A/B slots in TPM mode BEFORE resetting device! */
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) kkeystore_stage1_preload_r3();

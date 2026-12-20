@@ -19,16 +19,17 @@ static char *word(char **rest) {
     *rest = e;
     return s;
 }
+static i64 cstr_len_z(const char *s) {
+    i64 n = 0;
+    while (s[n]) ++n;
+    return n + 1;
+}
 static u64 arg(char **rest, u64 dflt) {
     char *w = word(rest);
-    if (!*w) return dflt;
-    u64 v = 0;
-    for (; *w >= '0' && *w <= '9'; ++w) v = v * 10 + (u64)(*w - '0');
-    return *w ? ~0ull : v;
+    return (u64)kcore_leaf_parse_u64_dec((const u8 *)w, cstr_len_z(w), (i64)dflt);
 }
 static int eq(const char *a, const char *b) {
-    while (*a && *a == *b) ++a, ++b;
-    return *a == *b;
+    return kcore_leaf_str_eq((const u8 *)a, cstr_len_z(a), (const u8 *)b, cstr_len_z(b)) == 1;
 }
 static u64 *ctrl(unsigned d, unsigned i) {
     u64 *w = dom_user_word(d, U_CTRL + 8ull * i);
@@ -124,12 +125,7 @@ static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
 
 /* ---- Cross-vCPU TLB shootdown on capability revocation (one probe domain pinned to each AP) ---- */
 static void sort_u64(u64 *a, unsigned n) {
-    for (unsigned i = 1; i < n; ++i)
-        for (unsigned j = i; j > 0 && a[j - 1] > a[j]; --j) {
-            u64 t = a[j];
-            a[j] = a[j - 1];
-            a[j - 1] = t;
-        }
+    (void)kcore_leaf_sort_u64((u8 *)a, (i64)(n * sizeof(u64)), (i64)n);
 }
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
