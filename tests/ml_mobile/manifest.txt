@@ -38,6 +38,9 @@ tests/ml_mobile/msl_ftz_emu.cpp metal_emu
 tests/ml_mobile/msl_mxcsr_smoke.cpp metal_emu
 tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/metal_host_test.c metal_host,size
+tests/ml_mobile/rt_metal_host_abi.aln metal_host,fmt,size
+tests/ml_mobile/rt_metal_host_tests.aln metal_host,fmt,size
+tests/ml_mobile/rt_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
 tests/ml_mobile/speech_harness.c speech,size
 tests/ml_mobile/test_vision.aln vision,fmt,size
@@ -51,7 +54,7 @@ tests/ml_mobile/vision_harness.c vision,size
 tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_pillow_goldens.txt vision
-tests/ml_mobile/rt_ffi_common.aln runtime,packer,fmt,size
+tests/ml_mobile/rt_ffi_common.aln runtime,packer,metal_host,fmt,size
 tests/ml_mobile/rt_ffi_e2e.aln runtime,packer,speech,vision,fmt,size
 tests/ml_mobile/rt_kernel_unit.aln runtime,fmt,size
 tests/ml_mobile/rt_runtime_alien.aln runtime,packer,fmt,size
