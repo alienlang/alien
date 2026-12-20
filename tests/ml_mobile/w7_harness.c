@@ -152,25 +152,25 @@ static long report_u32_diff(const char *label, uint32_t got, uint32_t want) {
     return 1;
 }
 
+static long check_f32_eq(const char *label, const float *got, const float *want, size_t m) {
+    for (size_t r = 0; r < m; r++) {
+        if (memcmp(&got[r], &want[r], sizeof(float)) != 0)
+            return report_u32_diff(label, ampk_f32_bits(got[r]), ampk_f32_bits(want[r]));
+    }
+    return 0;
+}
+
 /* Check all three single-row Alien variants against C11 ref_fn (and optional RNE want_bits) via memcmp. */
 static long check_dot_row(const char *label, ampk_dot_qa8_fn ref_fn, const uint8_t *w, const uint8_t *a,
                           size_t nb, int check_want, uint32_t want_bits, long *checks) {
     long fails = 0;
     float want = ref_fn(w, a, nb);
-    float g_copy = alien_q8_0_dot_row(w, a, (int64_t)nb);
-    float g_nc = alien_q8_0_dot_row_nocopy(w, a, (int64_t)nb);
-    float g_i32 = alien_q8_0_dot_row_i32(w, a, (int64_t)nb);
+    float gs[3] = {alien_q8_0_dot_row(w, a, (int64_t)nb), alien_q8_0_dot_row_nocopy(w, a, (int64_t)nb),
+                   alien_q8_0_dot_row_i32(w, a, (int64_t)nb)};
     *checks += 3;
-    if (check_want) {
-        (*checks)++;
-        if (ampk_f32_bits(want) != want_bits) fails += report_u32_diff(label, ampk_f32_bits(want), want_bits);
-    }
-    if (memcmp(&g_copy, &want, sizeof(float)) != 0)
-        fails += report_u32_diff(label, ampk_f32_bits(g_copy), ampk_f32_bits(want));
-    if (memcmp(&g_nc, &want, sizeof(float)) != 0)
-        fails += report_u32_diff(label, ampk_f32_bits(g_nc), ampk_f32_bits(want));
-    if (memcmp(&g_i32, &want, sizeof(float)) != 0)
-        fails += report_u32_diff(label, ampk_f32_bits(g_i32), ampk_f32_bits(want));
+    if (check_want && (++(*checks), ampk_f32_bits(want) != want_bits))
+        fails += report_u32_diff(label, ampk_f32_bits(want), want_bits);
+    for (int k = 0; k < 3; k++) fails += check_f32_eq(label, &gs[k], &want, 1u);
     return fails;
 }
 
@@ -195,18 +195,8 @@ static long check_gemv(const char *label, ampk_dot_qa8_fn ref_fn, const uint8_t 
         hx_puts(2, ": non-zero gemv status\n");
         return 1;
     }
-    for (size_t r = 0; r < m; r++) {
-        if (memcmp(&g_out_a[r], &g_out_c[r], sizeof(float)) != 0) {
-            fails += report_u32_diff(label, ampk_f32_bits(g_out_a[r]), ampk_f32_bits(g_out_c[r]));
-            break;
-        }
-    }
-    for (size_t r = 0; r < m; r++) {
-        if (memcmp(&g_out_nc[r], &g_out_c[r], sizeof(float)) != 0) {
-            fails += report_u32_diff(label, ampk_f32_bits(g_out_nc[r]), ampk_f32_bits(g_out_c[r]));
-            break;
-        }
-    }
+    fails += check_f32_eq(label, g_out_a, g_out_c, m);
+    fails += check_f32_eq(label, g_out_nc, g_out_c, m);
     return fails;
 }
 
@@ -781,7 +771,19 @@ static int run_benchmarks(const ampk_tier *tier, const char *bench_bin_path) {
     for (size_t r = 0; bench_oracle_ok && r < m; r++) {
         if (ampk_f32_bits(g_out_c[r]) != g_bench_want[r]) bench_oracle_ok = 0;
     }
-    if (!bench_oracle_ok || memcmp(&r_u8, &ref_sum, 8) != 0 || memcmp(&r_i32, &ref_sum_i32, 8) != 0 ||
+    /* Zero-width no-copy GEMV (+0.0f for m=3, sentinel [3] intact) and m=3 wrap across modes 0/1/2. */
+    float zbuf[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    int z0_ok = alien_q8_0_gemv_nocopy(w, a, 3, 0, zbuf) == 0 && !ampk_f32_bits(zbuf[0]) && !ampk_f32_bits(zbuf[1]) &&
+                !ampk_f32_bits(zbuf[2]) && ampk_f32_bits(zbuf[3]) == ampk_f32_bits(-1.0f);
+    double ref_w3 = 0.0;
+    for (size_t i = 0; i < 7u; i++) ref_w3 += (double)g_out_c[i % 3u];
+    int wrap3_ok = 1;
+    for (int64_t md = 0; md < 3; md++) {
+        double rw = alien_q8_0_bench_resident(w, a, 3, (int64_t)nb, 7, md);
+        if (memcmp(&rw, &ref_w3, 8) != 0) wrap3_ok = 0;
+    }
+    if (!bench_oracle_ok || !z0_ok || !wrap3_ok || memcmp(&r_u8, &ref_sum, 8) != 0 ||
+        memcmp(&r_i32, &ref_sum_i32, 8) != 0 ||
         memcmp(&r_e2e, &ref_sum, 8) != 0 || memcmp(&r_nc, &ref_sum, 8) != 0 ||
         memcmp(g_out_res, g_out_c, m * 4u) != 0 ||
         memcmp(g_out_a, g_out_c, m * 4u) != 0 || memcmp(g_out_nc, g_out_c, m * 4u) != 0) {

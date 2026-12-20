@@ -9,49 +9,21 @@
 
 import fs from 'node:fs';
 
-const f32Buf = new ArrayBuffer(4);
-const f32View = new Float32Array(f32Buf);
-const u32View = new Uint32Array(f32Buf);
-
-function f32Bits(x) {
-  f32View[0] = Math.fround(x);
-  return u32View[0] >>> 0;
-}
-
-function bitsToF32(u) {
-  u32View[0] = u >>> 0;
-  return f32View[0];
-}
-
-function isF32NaN(x) {
-  const u = f32Bits(x);
-  return ((u & 0x7f800000) === 0x7f800000) && ((u & 0x007fffff) !== 0);
-}
-
-function parseDec(s) {
-  if (!/^\d+$/.test(s)) throw new Error(`malformed decimal integer: ${s}`);
-  return Number(s);
-}
-
-function parseHex32(s) {
-  if (!/^[0-9a-fA-F]{8}$/.test(s)) throw new Error(`malformed 8-digit hex u32: ${s}`);
-  return parseInt(s, 16) >>> 0;
-}
-
+const f32Buf = new ArrayBuffer(4), f32View = new Float32Array(f32Buf), u32View = new Uint32Array(f32Buf);
+const f32Bits = x => { f32View[0] = Math.fround(x); return u32View[0] >>> 0; };
+const bitsToF32 = u => { u32View[0] = u >>> 0; return f32View[0]; };
+const isF32NaN = x => { const u = f32Bits(x); return ((u & 0x7f800000) === 0x7f800000) && ((u & 0x007fffff) !== 0); };
+const put = (e, p, b) => new Uint8Array(e.memory.buffer, p, b.length).set(b);
+const hrNs = () => process.hrtime.bigint();
+const parseDec = s => { if (!/^\d+$/.test(s)) throw new Error(`malformed decimal integer: ${s}`); return Number(s); };
+const parseHex32 = s => { if (!/^[0-9a-fA-F]{8}$/.test(s)) throw new Error(`malformed 8-digit hex u32: ${s}`); return parseInt(s, 16) >>> 0; };
 function hexToBytes(hex, expectLen) {
-  if (hex.length !== expectLen * 2 || !/^[0-9a-fA-F]*$/.test(hex)) {
-    throw new Error(`bad hex payload len=${hex.length} want=${expectLen * 2}`);
-  }
+  if (hex.length !== expectLen * 2 || !/^[0-9a-fA-F]*$/.test(hex)) throw new Error(`bad hex payload len=${hex.length} want=${expectLen * 2}`);
   const out = new Uint8Array(expectLen);
   for (let i = 0; i < expectLen; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return out;
 }
-
-function hrNs() { return process.hrtime.bigint(); }
-
-function reportBench(name, ns, iters) {
-  console.log(`[BENCH] ${name}=${Number(ns / BigInt(iters))} ns/op (total=${ns} ns, iters=${iters})`);
-}
+const reportBench = (name, ns, iters) => console.log(`[BENCH] ${name}=${Number(ns / BigInt(iters))} ns/op (total=${ns} ns, iters=${iters})`);
 
 const [alienPath, c11Path, vecPath, extraPath, benchBinPath] = process.argv.slice(2);
 if (!alienPath || !c11Path || !vecPath || !extraPath || !benchBinPath) {
@@ -100,11 +72,9 @@ if (wPtr === 0 || aPtr === 0 || outPtr === 0) {
 let checks = 0, fails = 0;
 
 function checkRow(label, w, a, nb, wantBits) {
-  new Uint8Array(ae.memory.buffer, wPtr, w.length).set(w);
-  new Uint8Array(ae.memory.buffer, aPtr, a.length).set(a);
+  put(ae, wPtr, w); put(ae, aPtr, a);
   if (c11e) {
-    new Uint8Array(c11e.memory.buffer, c11WPtr, w.length).set(w);
-    new Uint8Array(c11e.memory.buffer, c11APtr, a.length).set(a);
+    put(c11e, c11WPtr, w); put(c11e, c11APtr, a);
     const c11Bits = f32Bits(c11e.ampk_dot_q8_0_a8_32_wasm(c11WPtr, c11APtr, nb));
     checks++; c11Checks++;
     if (c11Bits !== wantBits) {
@@ -127,11 +97,9 @@ function checkRow(label, w, a, nb, wantBits) {
 }
 
 function checkNan(label, w, a, nb) {
-  new Uint8Array(ae.memory.buffer, wPtr, w.length).set(w);
-  new Uint8Array(ae.memory.buffer, aPtr, a.length).set(a);
+  put(ae, wPtr, w); put(ae, aPtr, a);
   if (c11e) {
-    new Uint8Array(c11e.memory.buffer, c11WPtr, w.length).set(w);
-    new Uint8Array(c11e.memory.buffer, c11APtr, a.length).set(a);
+    put(c11e, c11WPtr, w); put(c11e, c11APtr, a);
     checks++; c11Checks++;
     if (!isF32NaN(c11e.ampk_dot_q8_0_a8_32_wasm(c11WPtr, c11APtr, nb))) {
       console.error(`[FAIL] ${label} c11 expected NaN`); fails++;
@@ -146,8 +114,7 @@ function checkNan(label, w, a, nb) {
 }
 
 function checkGemv(label, w, a, m, nb, wantBits) {
-  new Uint8Array(ae.memory.buffer, wPtr, w.length).set(w);
-  new Uint8Array(ae.memory.buffer, aPtr, a.length).set(a);
+  put(ae, wPtr, w); put(ae, aPtr, a);
   for (const [nm, fn] of [['gemv', ae.alien_q8_0_gemv], ['gemv_nocopy', ae.alien_q8_0_gemv_nocopy]]) {
     const rc = fn(wPtr, aPtr, BigInt(m), BigInt(nb), outPtr);
     if (rc !== 0n) { console.error(`[FAIL] ${label} (${nm}): rc=${rc}`); fails++; continue; }
@@ -369,6 +336,26 @@ reportBench('wasm_alien_e2e_copy_gemv_64x2048', hrNs() - t0, gemvIters);
 
 if (ru8 !== wantSum || ri32 !== wantSumI32 || re2e !== wantSum || rnc !== wantSum) {
   console.error('[FAIL] wasm benchmark dot sum diverged from reference'); fails++;
+}
+
+// Zero-width no-copy GEMV (+0.0f for m=3, sentinel [3] intact), m=3 wrap (modes 0/1/2), and O(1) memory stability.
+const zOut = new Uint32Array(ae.memory.buffer, outPtr, 4);
+zOut.fill(0xbf800000);
+checks += 3;
+if (ae.alien_q8_0_gemv_nocopy(wPtr, aPtr, 3n, 0n, outPtr) !== 0n || zOut[0] || zOut[1] || zOut[2] || zOut[3] !== 0xbf800000) {
+  console.error(`[FAIL] wasm zero-width gemv_nocopy mismatch: words=${Array.from(zOut)}`); fails++;
+}
+put(ae, wPtr, bw); put(ae, aPtr, ba);
+let wantWrap3 = 0.0;
+for (let i = 0; i < 7; i++) wantWrap3 += rowVals[i % 3];
+for (const md of [0n, 1n, 2n]) {
+  const rw = ae.alien_q8_0_bench_resident(wPtr, aPtr, 3n, BigInt(benchNb), 7n, md);
+  if (rw !== wantWrap3) { console.error(`[FAIL] wasm bench_resident m=3 mode=${md} want=${wantWrap3} got=${rw}`); fails++; }
+}
+const memBeforeStress = ae.memory.buffer.byteLength;
+for (const md of [0n, 1n, 2n]) ae.alien_q8_0_bench_resident(wPtr, aPtr, 3n, 1n, 2000n, md);
+if (ae.memory.buffer.byteLength !== memBeforeStress) {
+  console.error(`[FAIL] wasm memory grew during resident modes 0/1/2: ${memBeforeStress} -> ${ae.memory.buffer.byteLength}`); fails++;
 }
 
 ae.alien_wasm_free(outPtr); ae.alien_wasm_free(aPtr); ae.alien_wasm_free(wPtr);
