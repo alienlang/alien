@@ -369,14 +369,15 @@
            (mem-diff? (b-trace a) (b-trace c) 4096)) "leaf results")
       (t "")))
 
-  ;; Parse unsigned decimal integer starting at idx in s, or -1 if no digits.
+  ;; Parse unsigned decimal u64 starting at idx in s, or -1 if no digits or > UINT64_MAX.
   (def- scan-u64 ((s str) (idx i64) (acc int) (any bool)) -> int
     (if (fx>= idx (len s))
       (if any acc -1)
       (let ((c (byte s idx)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
-           (scan-u64 s (fx+ idx 1) (+ (* acc 10) (fx- c 48)) t))
+           (let ((nv (+ (* acc 10) (fx- c 48))))
+             (if (> nv (u64-max)) -1 (scan-u64 s (fx+ idx 1) nv t))))
           (any acc)
           (t -1)))))
 
@@ -402,17 +403,20 @@
                      (parse-sym-offs wrap (cdr names) (fx+ i 1) offs))))))))
 
   ;; Parse smp-net-leaves.S and map smp-net-leaves.elf executable through the C boundary shim.
-  (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi)
-    (let* ((wrap (read-file wrap-path))
-           (inc (string-find wrap ".incbin \"" 0))
-           (comma (if (fx< inc 0) -1 (string-find wrap "\"," inc)))
-           (base-off (if (fx< comma 0) -1 (scan-u64 wrap (fx+ comma 2) 0 nil))))
-      (if (< base-off 0) nil
-        (let* ((offs (ffi-alloc-buf 168))
-               (ok (and (parse-sym-offs wrap (leaf-names) 0 offs)
-                        (fx= (c-map-aos elf base-off offs 21) 0))))
-          (ffi-free-buf offs 168)
-          ok))))
+  (def map-aos-wrapper ((elf str) (wrap-path str)) -> bool (!fs-ro !io !ffi !try)
+    (let ((rr (xa-try (lambda () (read-file wrap-path)))))
+      (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+        nil
+        (let* (((wrap str) (at rr 1))
+               (inc (string-find wrap ".incbin \"" 0))
+               (comma (if (fx< inc 0) -1 (string-find wrap "\"," inc)))
+               (base-off (if (fx< comma 0) -1 (scan-u64 wrap (fx+ comma 2) 0 nil))))
+          (if (< base-off 0) nil
+            (let* ((offs (ffi-alloc-buf 168))
+                   (ok (and (parse-sym-offs wrap (leaf-names) 0 offs)
+                            (fx= (c-map-aos elf base-off offs 21) 0))))
+              (ffi-free-buf offs 168)
+              ok))))))
 
   ;; Initialize guest-private net region rings and service capabilities identically to net_setup().
   (def- net-setup-rings ((n int) (base i64) (i i64)) -> bool !ffi

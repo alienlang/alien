@@ -18,9 +18,9 @@
          (t (run-interactive-loop ctx is gpu st)))))))
 
 ;; Load optional --input-script before starting KVM/deadline, then run interactive loop.
-(def- run-interactive-vmm ((ctx int) (entry int) (script-path str)) -> i64 (!io !ffi)
+(def- run-interactive-vmm ((ctx int) (entry int) (has-scr bool) (script-path str)) -> i64 (!io !ffi)
   (let* ((st0 (inter/ist-new))
-         (loaded (if (fx> (len script-path) 0)
+         (loaded (if has-scr
                    (inter/ist-load-script st0 script-path)
                    (cons t st0))))
     (if (not (car loaded))
@@ -47,10 +47,11 @@
           (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (cli/vmm-ram-ptr ctx))))
             (if (< entry 0)
               (cli/vmm-finish-and-free ctx 1)
-              (let ((is-int (not (fx= (fxand (cli/ParseSt-flags parsed) 64) 0))))
+              (let ((is-int (not (fx= (fxand (cli/ParseSt-flags parsed) 64) 0)))
+                    (has-scr (not (fx= (fxand (cli/ParseSt-flags parsed) 256) 0))))
                 (cli/vmm-finish-and-free ctx
                   (if is-int
-                    (run-interactive-vmm ctx entry (cli/ParseSt-scr parsed))
+                    (run-interactive-vmm ctx entry has-scr (cli/ParseSt-scr parsed))
                     (if (not (fx= (cli/vmm-start ctx entry) 0))
                       1
                       (cli/vmm-run-noninteractive ctx))))))))))))

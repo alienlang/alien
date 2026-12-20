@@ -578,9 +578,40 @@
 (def- leaf-security-name () -> str
   "leaf security parity: S1 epochs/caps, short slices, corrupt rings, traps, fuzz (Alien-S + hardened C)")
 
+;; Verify leaf_security_test fails closed cleanly on missing wrapper, >=2^64 wrapper offsets, and overflowing FUZZ_ITERS.
+(def- check-leaf-sec-cli-guards ((work str) (bin str)) -> str (!fs-ro !fs !exec)
+  (let* ((elf (cat work "/smp-net-leaves.elf"))
+         (wrp (cat work "/smp-net-leaves.S"))
+         (raw (read-file wrp))
+         (w-base (cat work "/lsec_ovf_base.S"))
+         (w-sym (cat work "/lsec_ovf_sym.S"))
+         (inc (string-find raw ".incbin \"" 0))
+         (ic (if (fx>= inc 0) (string-find raw "\"," inc) -1))
+         (pc (string-find raw ".set pte_encode, smp_net_leaves+" 0))
+         (_ (write-file w-base (if (fx>= ic 0) (cat (sub raw 0 (fx+ ic 2)) "18446744073709551616" (sub raw (fx+ ic 2) (len raw))) raw)))
+         (_ (write-file w-sym (if (fx>= pc 0) (cat (sub raw 0 (fx+ pc 32)) "18446744073709551616" (sub raw (fx+ pc 32) (len raw))) raw)))
+         (r-miss (sh/exec-timeout 15 nil (list bin elf (cat work "/missing_wrap.S") "0") nil))
+         (r-base (sh/exec-timeout 15 nil (list bin elf w-base "0") nil))
+         (r-sym (sh/exec-timeout 15 nil (list bin elf w-sym "0") nil))
+         (r-it (sh/exec-timeout 15 nil (list bin elf wrp "500000000000000000") nil)))
+    (cond
+      ((or (not (fx= (at r-miss 0) 1)) (s/contains (at r-miss 2) "LispError")
+           (not (s/contains (at r-miss 2) "cannot map the Alien-S leaves")))
+       (cat "missing wrapper: rc=" (str (at r-miss 0)) " " (s/trim (at r-miss 2))))
+      ((or (not (fx= (at r-base 0) 1)) (s/contains (at r-base 2) "LispError")
+           (not (s/contains (at r-base 2) "cannot map the Alien-S leaves")))
+       (cat "u64-ovf base: rc=" (str (at r-base 0)) " " (s/trim (at r-base 2))))
+      ((or (not (fx= (at r-sym 0) 1)) (s/contains (at r-sym 2) "LispError")
+           (not (s/contains (at r-sym 2) "bad offset for pte_encode")))
+       (cat "u64-ovf sym: rc=" (str (at r-sym 0)) " " (s/trim (at r-sym 2))))
+      ((or (not (fx= (at r-it 0) 2)) (s/contains (at r-it 2) "LispError")
+           (not (s/contains (at r-it 2) "invalid FUZZ_ITERS")))
+       (cat "iters ovf: rc=" (str (at r-it 0)) " " (s/trim (at r-it 2))))
+      (t ""))))
+
 ;; Compiles leaf_security_test.aln + leaf_security_shim.c against the C twin and runs it on both twins (no KVM needed):
 ;; every hostile input must give the expected result and byte-identical memory in both, or trap in both.
-(def- check-leaf-security ((work str)) -> sym (!fs-ro !exec !io)
+(def- check-leaf-security ((work str)) -> sym (!fs-ro !fs !exec !io)
   (let ((cc (sh/which "cc"))
         (src "examples/alien_os/smp_net_x64/leaf_security_test.aln")
         (shim "examples/alien_os/smp_net_x64/leaf_security_shim.c"))
@@ -608,9 +639,13 @@
            (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
            (let* ((r (sh/exec-timeout 120 nil
                        (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil))
-                  (line (line-with (at r 1) "LEAF-SECURITY PASS")))
-             (report (and (fx= (at r 0) 0) (fx> (len line) 0)) (leaf-security-name)
-                     (if (fx= (at r 0) 0) line (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))))))))))
+                  (line (line-with (at r 1) "LEAF-SECURITY PASS"))
+                  (cli-err (if (and (fx= (at r 0) 0) (fx> (len line) 0)) (check-leaf-sec-cli-guards work bin) "")))
+             (report (and (fx= (at r 0) 0) (fx> (len line) 0) (fx= (len cli-err) 0)) (leaf-security-name)
+                     (cond
+                       ((not (fx= (at r 0) 0)) (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))
+                       ((fx> (len cli-err) 0) cli-err)
+                       (t line))))))))))
 
 ;; Runs kvm_smp_net on one malformed kernel path with --kvm-dev pointing at a missing device: exit 1 (never 77)
 ;; proves the loader rejected the image before any KVM device was opened. "" or what happened instead.

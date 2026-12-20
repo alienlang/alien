@@ -938,6 +938,22 @@
          (has-sub (at run 1) "(ok quit)")
          (not (sh/exists-p sock)))))
 
+;; Verify --input-script "" and --input-script <good> --input-script "" fail closed instead of booting without a script.
+(def- test-empty-input-script-guards ((work str) (good-scr str)) -> bool (!io !fs-ro !exec)
+  (let* ((vmm (cat work "/desktop_hw_vmm"))
+         (gst (cat work "/desktop_hw_guest.elf"))
+         (r1 (sh/exec-timeout 15 nil
+               (list vmm "--kernel" gst "--scenario" "a" "--input-script" "" "--timeout" "5") ""))
+         (r2 (sh/exec-timeout 15 nil
+               (list vmm "--kernel" gst "--scenario" "a" "--input-script" good-scr "--input-script" "" "--timeout" "5")
+               ""))
+         (r3 (sh/exec-timeout 15 nil
+               (list vmm "--kernel" gst "--scenario" "a" "--input-script" (cat work "/missing_g12.scr") "--timeout" "5")
+               "")))
+    (and (fx= (at r1 0) 1) (has-sub (at r1 2) "cannot load --input-script")
+         (fx= (at r2 0) 1) (has-sub (at r2 2) "cannot load --input-script")
+         (fx= (at r3 0) 1) (has-sub (at r3 2) "cannot load --input-script"))))
+
 ;; Group 12: Interactive KVM fixture (pointer/launcher/SAK/unlock/true-timer-redraw/2nd-SAK, EINTR>=1, SIGUSR1 mask, Unix sock).
 (def- test-group12-interactive-fixture ((work str)) -> sym (!io !fs-ro !fs !exec)
   (let* ((scr (cat work "/g12.script"))
@@ -970,11 +986,13 @@
                       (has-sub out "dropped_flushes=0")
                       (has-sub out "eintr=")
                       (not (has-sub out "eintr=0"))))
+         (empty-ok (test-empty-input-script-guards work scr))
          (sock-ok (test-interactive-unix-sock work))
-         (ok (and scr-ok sock-ok)))
+         (ok (and scr-ok empty-ok sock-ok)))
     (report ok "Group 12 (Interactive KVM Fixture): ptr/launcher/unlock/timer(ev_seq=0)/2nd-SAK, EINTR>=1, SIGUSR1 & SO_PEERCRED"
-            (if ok "script=OK eintr>=1 timer_ev0=OK lock2=OK sigusr1_mask=OK no_preunlink=OK unix_sock=OK"
-              (cat "scr_ok=" (str scr-ok) " sock_ok=" (str sock-ok) " rc=" (str (at r 0)) " " (s/trim out))))))
+            (if ok "script=OK empty_scr=REJ eintr>=1 timer_ev0=OK lock2=OK sigusr1_mask=OK no_preunlink=OK unix_sock=OK"
+              (cat "scr_ok=" (str scr-ok) " empty_ok=" (str empty-ok) " sock_ok=" (str sock-ok)
+                   " rc=" (str (at r 0)) " " (s/trim out))))))
 
 ;; Test Opus M3: repeated SAKs every 250ms against --spin-on-sak MUST NOT push back the 500ms watchdog deadline.
 (def- test-repeated-sak-watchdog ((work str)) -> bool (!fs-ro !fs !exec)
