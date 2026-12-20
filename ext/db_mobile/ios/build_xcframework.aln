@@ -1,0 +1,342 @@
+#!/usr/bin/env alien-run
+;;; ext/db_mobile/ios/build_xcframework.aln -- Build AlienDBMobileCore.xcframework (arm64 iOS + iOS simulator + macOS).
+;;; Prints [SKIP] and exits 0 when run off macOS, when Xcode tools are absent, or when adm_core.h is not yet present.
+;;; Usage: ./ext/db_mobile/ios/build_xcframework.aln [--profile local|core|search|full] [--with-seal] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the Apple XCFramework builder.
+(def- build-options ()
+  (list (list "profile" 'str nil "core" "Profile to build (local|core|search|full)")
+        (list "minos" 'str nil "17.0" "Minimum iOS deployment version")
+        (list "macos-min" 'str nil "14.0" "Minimum macOS deployment version")
+        (list "out" 'str nil nil "Output path ending in <Name>.xcframework")
+        (list "with-seal" 'flag nil nil "Link opt-in ADME v1 sealing object (ADM_HAS_SEAL)")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; True iff an xa-try result vector succeeded (#(ok val)) with a non-nil return payload.
+(def- try-ok-val-p ((r any)) -> bool
+  (and (vecp r) (fx> (len r) 1) (eq (at r 0) 'ok) (not (null (at r 1)))))
+
+;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Check whether s is a valid AlienDB Mobile profile name.
+(def- valid-profile-p ((s0 str)) -> bool
+  (or (equal s0 "local") (equal s0 "core") (equal s0 "search") (equal s0 "full")))
+
+;; Check whether s[i..n) matches ^[0-9]+(\.[0-9]+)?$.
+(def- version-loop ((s0 str) (i i64) (n i64) (seen-dot bool) (digits-in-part i64)) -> bool
+  (if (fx>= i n)
+    (fx>= digits-in-part 1)
+    (let ((c (char-code-at s0 i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (version-loop s0 (fx+ i 1) n seen-dot (fx+ digits-in-part 1)))
+        ((and (fx= c 46) (not seen-dot) (fx>= digits-in-part 1))
+         (version-loop s0 (fx+ i 1) n t 0))
+        (t nil)))))
+
+;; Check whether s is a numeric deployment version string such as "17.0".
+(def- valid-version-p ((s0 str)) -> bool
+  (and (fx>= (len s0) 1) (version-loop s0 0 (len s0) nil 0)))
+
+;; Check whether s[i..n) contains only [A-Za-z0-9._-].
+(def- xcf-ident-loop ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s0 i)))
+      (if (or (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57))
+              (fx= c 46) (fx= c 95) (fx= c 45))
+        (xcf-ident-loop s0 (fx+ i 1) n)
+        nil))))
+
+;; Scan backward to find the end index excluding trailing '/' bytes (keeping root "/").
+(def- trim-slash-end ((p str) (end i64)) -> i64
+  (if (and (fx> end 1) (fx= (char-code-at p (fx- end 1)) 47))
+    (trim-slash-end p (fx- end 1))
+    end))
+
+;; Strip trailing '/' characters from a path in O(n) unless it is root "/".
+(def- strip-trailing-slash ((p str)) -> str
+  (let* ((n (len p))
+         (end (trim-slash-end p n)))
+    (if (fx= end n) p (sub p 0 end))))
+
+;; Validate --out path: ends in <valid-name>.xcframework and is not "/", ".", "..", or bare ".xcframework".
+(def- valid-out-xcf-p ((out str)) -> bool
+  (if (or (equal out "") (equal out "/") (equal out ".") (equal out ".."))
+    nil
+    (let ((base (sh/basename out)))
+      (and (s/ends-with base ".xcframework")
+           (not (equal base ".xcframework"))
+           (xcf-ident-loop base 0 (len base))))))
+
+;; Return trimmed stdout of a command, or empty string on failure.
+(def- cmd-out ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Run a required xcrun query, returning the trimmed non-empty path or nil after reporting stderr.
+(def- xcrun-query ((label str) (argv (list str))) -> (? str) (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (let ((v (s/trim (at r 1))))
+        (if (fx> (len v) 0)
+          v
+          (progn (print-err (cat "[FAIL] build_xcframework: " label ": empty xcrun output")) nil)))
+      (progn
+        (print-err (cat "[FAIL] build_xcframework: " label ": " (cat (at r 1) (at r 2))))
+        nil))))
+
+;; Run a build command, reporting stderr on failure.
+(def- run-step ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn
+        (print-err (cat "[FAIL] build_xcframework: " label ": " (cat (at r 1) (at r 2))))
+        1))))
+
+;; Return the first missing required Apple toolchain binary, or nil when all are on PATH.
+(def- find-missing-tool ((tools (list str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((null tools) nil)
+    ((null (sh/which (car tools))) (car tools))
+    (t (find-missing-tool (cdr tools)))))
+
+;; Build one Apple Mach-O arm64 slice (profile engine + host codec + optional seal + C/ObjC core -> static .a).
+(def- build-slice ((root str) (wd str) (profile str) (with-seal bool) (slice-name str)
+                   (alien-target str) (apple-sdk str) (slice-minos str) (min-flag str)) -> i64
+      (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (core-dir (sh/path-join root "ext/db_mobile/core"))
+         (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+         (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
+         (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (sdir (sh/path-join wd slice-name))
+         (_mk (sh/mkdir-p sdir))
+         (eng-obj (sh/path-join sdir "adm_engine.o"))
+         (hc-obj (sh/path-join sdir "adm_host_codec.o"))
+         (seal-obj (sh/path-join sdir "adm_seal.o"))
+         (crc-obj (sh/path-join sdir "adm_crc32c_simd.o"))
+         (sp-obj (sh/path-join sdir "adm_store_posix.o"))
+         (core-obj (sh/path-join sdir "adm_core.o"))
+         (hooks-obj (sh/path-join sdir "adm_apple_hooks.o"))
+         (lib-a (sh/path-join sdir "libaliendb_mobile.a"))
+         (r1 (run-step (cat "compile engine " slice-name)
+               (list alien-bin "--target" alien-target "--minos" slice-minos
+                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-dir" lib-dir
+                     "--file" entry-aln "--out-obj" eng-obj)))
+         (r2 (if (fx= r1 0)
+               (run-step (cat "compile host_codec_native " slice-name)
+                 (list alien-bin "--target" alien-target "--minos" slice-minos
+                       "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                       "--lib-dir" lib-dir "--file" hc-aln "--out-obj" hc-obj))
+               r1))
+         (r3 (if (and (fx= r2 0) with-seal)
+               (if (not (sh/file-p seal-aln))
+                 (progn (print-err (cat "[FAIL] build_xcframework: missing seal entry module " seal-aln)) 1)
+                 (run-step (cat "compile profile_seal_native " slice-name)
+                   (list alien-bin "--target" alien-target "--minos" slice-minos
+                         "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_seal_"
+                         "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
+               r2)))
+    (if (not (fx= r3 0))
+      r3
+      (let* ((cc-bin (xcrun-query (cat "find clang " slice-name) (list "xcrun" "--sdk" apple-sdk "--find" "clang")))
+             (sdk-path (if (null cc-bin)
+                         nil
+                         (xcrun-query (cat "show-sdk-path " slice-name)
+                                      (list "xcrun" "--sdk" apple-sdk "--show-sdk-path")))))
+        (if (or (null cc-bin) (null sdk-path))
+          1
+          (let* ((base-cf (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-arch" "arm64"
+                                "-isysroot" sdk-path min-flag (cat "-I" core-dir)))
+                 (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
+                 (r4 (run-step (cat "compile adm_crc32c_simd.c " slice-name)
+                       (append cflags (list "-c" (sh/path-join core-dir "adm_crc32c_simd.c") "-o" crc-obj))))
+                 (r5 (if (fx= r4 0)
+                       (run-step (cat "compile adm_store_posix.c " slice-name)
+                         (append cflags (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-obj)))
+                       r4))
+                 (r6 (if (fx= r5 0)
+                       (run-step (cat "compile adm_core.c " slice-name)
+                         (append cflags (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core-obj)))
+                       r5))
+                 (r7 (if (fx= r6 0)
+                       (run-step (cat "compile adm_apple_hooks.m " slice-name)
+                         (append cflags (list "-fobjc-arc" "-c" (sh/path-join core-dir "adm_apple_hooks.m")
+                                              "-o" hooks-obj)))
+                       r6))
+                 (extra (if with-seal (list seal-obj) nil)))
+            (if (not (fx= r7 0))
+              r7
+              (run-step (cat "libtool " slice-name)
+                (append (list "libtool" "-static" "-o" lib-a eng-obj hc-obj)
+                        (append extra (list crc-obj sp-obj core-obj hooks-obj)))))))))))
+
+;; Stage public headers and module.modulemap into hdr-dir; return t on success.
+(def- stage-xcf-headers ((core-dir str) (hdr-dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((_mk (sh/mkdir-p hdr-dir))
+         (c1 (sh/cp-file (sh/path-join core-dir "adm_types.h") (sh/path-join hdr-dir "adm_types.h")))
+         (c2 (if c1 (sh/cp-file (sh/path-join core-dir "adm_store.h") (sh/path-join hdr-dir "adm_store.h")) nil))
+         (c3 (if c2 (sh/cp-file (sh/path-join core-dir "adm_core.h") (sh/path-join hdr-dir "adm_core.h")) nil)))
+    (if (not c3)
+      (progn (print-err (cat "[FAIL] build_xcframework: failed to copy public headers from " core-dir)) nil)
+      (progn
+        (write-file (sh/path-join hdr-dir "module.modulemap")
+                    (cat "module AlienDBMobileCore {\n"
+                         "    header \"adm_types.h\"\n"
+                         "    header \"adm_store.h\"\n"
+                         "    header \"adm_core.h\"\n"
+                         "    export *\n"
+                         "}\n"))
+        t))))
+
+;; Build all 3 arm64 Apple slices and package them into an XCFramework atomically.
+(def- build-xcf-in-workdir ((root str) (wd str) (profile str) (with-seal bool)
+                            (minos str) (macos-min str) (out-xcf str)) -> i64
+      (!io !fs !fs-ro !exec !try)
+  (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (s1 (build-slice root wd profile with-seal "ios-arm64" "aarch64-apple-ios" "iphoneos"
+                          minos (cat "-miphoneos-version-min=" minos)))
+         (s2 (if (fx= s1 0)
+               (build-slice root wd profile with-seal "ios-arm64-sim" "aarch64-apple-ios-sim"
+                            "iphonesimulator" minos (cat "-mios-simulator-version-min=" minos))
+               s1))
+         (s3 (if (fx= s2 0)
+               (build-slice root wd profile with-seal "macos-arm64" "aarch64-apple-darwin" "macosx"
+                            macos-min (cat "-mmacosx-version-min=" macos-min))
+               s2)))
+    (if (not (fx= s3 0))
+      s3
+      (let ((hdr-dir (sh/path-join wd "headers"))
+            (out-parent (sh/dirname out-xcf))
+            (out-base (sh/basename out-xcf)))
+        (if (not (stage-xcf-headers core-dir hdr-dir))
+          1
+          (progn
+            (sh/mkdir-p out-parent)
+            (if (and (sh/exists-p out-xcf)
+                     (or (not (sh/dir-p out-xcf))
+                         (not (sh/file-p (sh/path-join out-xcf "Info.plist")))))
+              (progn
+                (print-err (cat "build_xcframework: refusing to replace non-xcframework path '" out-xcf "'"))
+                1)
+              (let* ((tmp-xcf (sh/path-join out-parent (cat "." out-base ".tmp." (sh/rand-hex 6))))
+                     (_rm0 (sh/rm-rf tmp-xcf))
+                     (rx (run-step "xcodebuild -create-xcframework"
+                           (list "xcodebuild" "-create-xcframework"
+                                 "-library" (sh/path-join wd "ios-arm64/libaliendb_mobile.a") "-headers" hdr-dir
+                                 "-library" (sh/path-join wd "ios-arm64-sim/libaliendb_mobile.a") "-headers" hdr-dir
+                                 "-library" (sh/path-join wd "macos-arm64/libaliendb_mobile.a") "-headers" hdr-dir
+                                 "-output" tmp-xcf))))
+                (if (not (fx= rx 0))
+                  (progn (sh/rm-rf tmp-xcf) rx)
+                  (progn
+                    (if (and (sh/dir-p out-xcf) (sh/file-p (sh/path-join out-xcf "Info.plist")))
+                      (sh/rm-rf out-xcf)
+                      nil)
+                    (let ((rn (xa-try (lambda () (sys-rename tmp-xcf out-xcf)))))
+                      (if (try-ok-val-p rn)
+                        (progn
+                          (print (cat "[PASS] built " out-xcf " (profile=" profile ", seal="
+                                      (if with-seal "1" "0") ", minos=" minos ")"))
+                          0)
+                        (progn
+                          (sh/rm-rf tmp-xcf)
+                          (print-err (cat "[FAIL] build_xcframework: rename failed for " out-xcf))
+                          1)))))))))))))
+
+;; CLI entrypoint: validate flags, preflight Darwin/Xcode tools, and build AlienDBMobileCore.xcframework.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (build-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cat "build_xcframework: " (cdr parsed))) 2)
+      (let* ((opts (cdr parsed))
+             (pos (get opts "_pos"))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "build_xcframework.aln"
+                                    "Build AlienDBMobileCore.xcframework (arm64 iOS + iOS simulator + macOS)"
+                                    specs))
+           0)
+          ((not (null pos))
+           (print-err (cat "build_xcframework: unexpected positional argument '" (car pos) "'"))
+           2)
+          ((null root)
+           (print-err "[FAIL] build_xcframework: run from the Alien checkout") 1)
+          (t
+           (let* ((profile (or (get opts "profile") "core"))
+                  (minos (or (get opts "minos") "17.0"))
+                  (macos-min (or (get opts "macos-min") "14.0"))
+                  (raw-out (get opts "out"))
+                  (out-xcf (strip-trailing-slash
+                             (if (null raw-out)
+                               (sh/path-join root "ext/db_mobile/ios/build/AlienDBMobileCore.xcframework")
+                               raw-out)))
+                  (with-seal (not (null (get opts "with-seal")))))
+             (cond
+               ((not (valid-profile-p profile))
+                (print-err (cat "build_xcframework: invalid --profile '" profile
+                                "' (expected local|core|search|full)"))
+                2)
+               ((not (valid-version-p minos))
+                (print-err (cat "build_xcframework: invalid --minos '" minos
+                                "' (expected numeric version such as 17.0)"))
+                2)
+               ((not (valid-version-p macos-min))
+                (print-err (cat "build_xcframework: invalid --macos-min '" macos-min
+                                "' (expected numeric version such as 14.0)"))
+                2)
+               ((not (valid-out-xcf-p out-xcf))
+                (print-err (cat "build_xcframework: --out must end with <name>.xcframework (got '"
+                                out-xcf "')"))
+                2)
+               (t
+                (let* ((host-os (cmd-out (list "uname" "-s")))
+                       (missing-tool (if (equal host-os "Darwin")
+                                       (find-missing-tool (list "xcodebuild" "xcrun" "libtool"))
+                                       nil))
+                       (core-dir (sh/path-join root "ext/db_mobile/core"))
+                       (alien-bin (sh/path-join root "build/alien"))
+                       (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
+                       (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln")))
+                  (cond
+                    ((not (equal host-os "Darwin"))
+                     (print (cat "[SKIP] build_xcframework: macOS host required (detected " host-os ")"))
+                     0)
+                    ((not (null missing-tool))
+                     (print (cat "[SKIP] build_xcframework: " missing-tool " not found"))
+                     0)
+                    ((not (sh/file-p (sh/path-join core-dir "adm_core.h")))
+                     (print (cat "[SKIP] build_xcframework: " core-dir "/adm_core.h not present yet"))
+                     0)
+                    ((not (sh/exec-p alien-bin))
+                     (print-err (cat "[FAIL] build_xcframework: " alien-bin " not found (run make build first)"))
+                     1)
+                    ((not (sh/file-p entry-aln))
+                     (print-err (cat "[FAIL] build_xcframework: missing entry module " entry-aln))
+                     1)
+                    ((not (sh/file-p hc-aln))
+                     (print-err (cat "[FAIL] build_xcframework: missing host codec module " hc-aln))
+                     1)
+                    (t
+                     (sh/with-temp-dir "adm-xcf"
+                       (lambda ((wd str))
+                         (build-xcf-in-workdir root wd profile with-seal minos macos-min out-xcf)))))))))))))))
