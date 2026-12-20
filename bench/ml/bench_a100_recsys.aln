@@ -697,10 +697,12 @@
 ;; Starts CUDA daemon with CUDA-Graph plan capture and TF32 disabled.
 (def- start-cuda! ((rt-bin str) (dir str)) -> rt/RtSession (!io !fs !fs-ro !net !exec !try)
   (let* ((wrap (sh/path-join dir "rt_cg.sh"))
-         (_w (write-file wrap (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_TF32=0\nexec '"
+         (_w (write-file wrap (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_PLAN_CG_PATCH=1\nexport ALIEN_ML_LT_TUNE_MIN_HITS=1\nexport ALIEN_ML_TF32=0\nexec '"
                                    (s/replace-all rt-bin "'" "'\"'\"'") "' \"$@\"\n")))
-         (_c (sh/exec-cmd (list "chmod" "+x" wrap) "")))
-    (ok "start-cuda" (rt/rt-start wrap "cuda"))))
+         (_c (sh/exec-cmd (list "chmod" "+x" wrap) ""))
+         (sess (ok "start-cuda" (rt/rt-start wrap "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess)))
+    sess))
 
 ;; True when fam is one of the 6 supported benchmark family names.
 (def- valid-fam-p ((fam str)) -> bool
@@ -756,7 +758,10 @@
              (out (flag-or argv "--out" ""))
              (_mp (if (not (equal pdir "")) (sh/exec-cmd (list "mkdir" "-p" pdir) "") nil))
              (dir (sh/mktemp-dir "bench-a100-recsys"))
-             (rt-bin (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+             (env-rt (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+             (rt-bin (if (and (fx> (len env-rt) 0) (sh/file-p env-rt))
+                       env-rt
+                       (ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
              (sess (start-cuda! rt-bin dir))
              (r (xa-try
                   (lambda ()
