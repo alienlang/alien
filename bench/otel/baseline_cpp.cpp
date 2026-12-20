@@ -477,7 +477,7 @@ static int cmd_w2b(int argc, char** argv) {
 // W3a-1T, W3a-8T, W3b-sat
 // ---------------------------------------------------------------------------
 
-static int cmd_w3a(const char* label, int n_prods, int64_t total) {
+static int cmd_w3a(const char* label, int n_prods, int64_t total, int64_t pace_ns = 0) {
   int64_t per_prod = total / n_prods;
   int64_t actual_total = per_prod * n_prods;
   // Equal <= 16 MiB total ring byte budget across shards (192 B/slot -> 65536 total slots = 12.58 MiB <= 16 MiB;
@@ -503,7 +503,12 @@ static int cmd_w3a(const char* label, int n_prods, int64_t total) {
       ready.fetch_add(1, std::memory_order_release);
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
       int64_t base = static_cast<int64_t>(p) * per_prod;
+      int64_t pt0 = (pace_ns > 0) ? mono_ns() : 0;
       for (int64_t i = 0; i < per_prod; ++i) {
+        if (pace_ns > 0 && (i & 63) == 0 && i > 0) {
+          int64_t dl = pt0 + i * pace_ns;
+          while (mono_ns() < dl) {}
+        }
         // Non-blocking drop-on-full producer semantics matching Alien & Go (no ring-full spin-wait).
         SpanGuard sg("w3.span", 7, 1, true, base + i);
       }
@@ -1590,8 +1595,8 @@ int main(int argc, char** argv) {
 #if !defined(OTEL_UNINST) && !defined(OTEL_DISABLED)
   if (cmd == "w2a") return cmd_w2a(argc, argv);
   if (cmd == "w2b") return cmd_w2b(argc, argv);
-  if (cmd == "w3a_1t") return cmd_w3a("w3a_1t", 1, (argc > 2) ? std::strtoll(argv[2], nullptr, 10) : 1000000LL);
-  if (cmd == "w3a_8t") return cmd_w3a("w3a_8t", 8, (argc > 2) ? std::strtoll(argv[2], nullptr, 10) : 1000000LL);
+  if (cmd == "w3a_1t") return cmd_w3a("w3a_1t", 1, (argc > 2) ? std::strtoll(argv[2], nullptr, 10) : 1000000LL, (argc > 3) ? std::strtoll(argv[3], nullptr, 10) : 0LL);
+  if (cmd == "w3a_8t") return cmd_w3a("w3a_8t", 8, (argc > 2) ? std::strtoll(argv[2], nullptr, 10) : 1000000LL, (argc > 3) ? std::strtoll(argv[3], nullptr, 10) : 0LL);
   if (cmd == "w3b_sat") return cmd_w3b_sat(argc, argv);
   if (cmd == "w4") return cmd_w4(argc, argv);
   if (cmd == "w5") return cmd_w5(argc, argv);
