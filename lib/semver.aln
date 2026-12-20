@@ -26,8 +26,26 @@
                         (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
       (go go bnds)))
 
-  ;; A parsed version; build metadata is kept for formatting but never affects precedence.
-  (struct SemVer (major SemVerComp) (minor SemVerComp) (patch SemVerComp) (pre (list str)) (build (list str)))
+  ;; A parsed version; packed holds (major<<39)|(minor<<20)|(patch<<1)|no-pre when <524288 (-1 uses big triple).
+  (struct SemVer (packed i64) (pre (list str)) (build (list str)) (big (? (vec SemVerComp))))
+
+  ;; Returns the major numeric component of v.
+  (def semver-major ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxshr k 39)
+        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 0))))))
+
+  ;; Returns the minor numeric component of v.
+  (def semver-minor ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxand (fxshr k 20) 524287)
+        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 1))))))
+
+  ;; Returns the patch numeric component of v.
+  (def semver-patch ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxand (fxshr k 1) 524287)
+        (let ((b (semver-big v))) (if (null b) 0 (vec-ref b 2))))))
 
   ;; One end of a precedence interval: unbounded, inclusive or exclusive.
   (data Bound (Unb) (Incl (v SemVer)) (Excl (v SemVer)))
@@ -179,19 +197,26 @@
       (bad-part i "semver: leading v is not allowed")
       (part-step s i n aw 0 0 0 0 0 nil)))
 
+  ;; Constructs a compact 4-field SemVer, packing components < 524288 into one fixnum and spilling huge ones to big.
+  (def- mk-semver ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str)) (bld (list str))) -> SemVer
+    (if (and (fx< ma 524288) (fx< mi 524288) (fx< pa 524288))
+      (make-semver (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if (null pre) 1 0)))) pre bld nil)
+      (make-semver -1 pre bld (vec ma mi pa))))
+
   ;; Release version with optional pre-release and no build metadata.
-  (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer (make-semver ma mi pa pre nil))
+  (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer
+    (mk-semver ma mi pa pre nil))
 
   ;; Parses optional +build and checks EOF after major.minor.patch[-pre].
   (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pre (list str))) -> (r/Result SemVer str)
     (cond
-      ((fx= i n) (r/Ok (make-semver ma mi pa pre nil)))
+      ((fx= i n) (r/Ok (mk-semver ma mi pa pre nil)))
       ((fx= (byte s i) 43)
        (bind (bld i2 err) (scan-ids-v s (fx+ i 1) n nil nil)
          (cond
            ((fx> (len err) 0) (r/Err err))
            ((fx< i2 n) (r/Err (cat "semver: unexpected character at offset " (str i2))))
-           (t (r/Ok (make-semver ma mi pa pre bld))))))
+           (t (r/Ok (mk-semver ma mi pa pre bld))))))
       (t (r/Err (cat "semver: unexpected character at offset " (str i))))))
 
   ;; Parses optional -pre and +build after major.minor.patch with zero temporary struct allocations.
@@ -266,7 +291,7 @@
                                (let ((i3 (fxand r3 511))
                                      (ma (fxshr r1 9)) (mi (fxshr r2 9)) (pa (fxshr r3 9)))
                                  (if (fx= i3 n)
-                                   (r/Ok (make-semver ma mi pa nil nil))
+                                   (r/Ok (mk-semver ma mi pa nil nil))
                                    (finish-strict-ver s i3 n ma mi pa)))))))))))))))))
 
   ;; True for valid SemVer 2.0.0 text.
@@ -387,21 +412,25 @@
       ((null b) 1)
       (t (let ((c (cmp-ident (car a) (car b)))) (if (fx= c 0) (cmp-pre-list (cdr a) (cdr b)) c)))))
 
-  ;; Compares major.minor.patch only.
+  ;; Compares major.minor.patch only (1 compare when both packed keys are valid).
   (def- cmp-tuple ((a SemVer) (b SemVer)) -> i64
-    (let ((ma (semver-major a)) (mb (semver-major b)))
-      (cond
-        ((fx< ma mb) -1)
-        ((fx> ma mb) 1)
-        (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
-             (cond
-               ((fx< mia mib) -1)
-               ((fx> mia mib) 1)
-               (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
-                    (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))))))
+    (let ((ka (semver-packed a)) (kb (semver-packed b)))
+      (if (and (fx>= ka 0) (fx>= kb 0))
+        (let ((ta (fxshr ka 1)) (tb (fxshr kb 1)))
+          (cond ((fx< ta tb) -1) ((fx> ta tb) 1) (t 0)))
+        (let ((ma (semver-major a)) (mb (semver-major b)))
+          (cond
+            ((fx< ma mb) -1)
+            ((fx> ma mb) 1)
+            (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
+                 (cond
+                   ((fx< mia mib) -1)
+                   ((fx> mia mib) 1)
+                   (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
+                        (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))))))))
 
-  ;; SemVer 2.0.0 precedence as -1, 0 or 1; a release follows its pre-releases and build metadata is ignored.
-  (def semver-cmp ((a SemVer) (b SemVer)) -> i64
+  ;; Slow-path SemVer precedence comparison for components >= 524288.
+  (def- semver-cmp-slow ((a SemVer) (b SemVer)) -> i64
     (let ((ma (semver-major a)) (mb (semver-major b)))
       (cond
         ((fx< ma mb) -1)
@@ -419,6 +448,16 @@
                              ((null pra) (if (null prb) 0 1))
                              ((null prb) -1)
                              (t (cmp-pre-list pra prb))))))))))))))
+
+  ;; SemVer 2.0.0 precedence as -1, 0 or 1; packed 58-bit key resolves major.minor.patch+release in one compare.
+  (def semver-cmp ((a SemVer) (b SemVer)) -> i64
+    (let ((ka (semver-packed a)) (kb (semver-packed b)))
+      (cond
+        ((or (fx< ka 0) (fx< kb 0)) (semver-cmp-slow a b))
+        ((fx< ka kb) -1)
+        ((fx> ka kb) 1)
+        ((not (fx= (fxand ka 1) 0)) 0)
+        (t (cmp-pre-list (semver-pre a) (semver-pre b))))))
 
   ;; Equal precedence (build metadata ignored).
   (def semver-eq? ((a SemVer) (b SemVer)) -> bool (fx= (semver-cmp a b) 0))
