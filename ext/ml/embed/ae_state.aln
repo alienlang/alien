@@ -1,0 +1,775 @@
+;;; ext/ml/embed/ae_state.aln -- Pure-Alien AeEngine state, presets, arena planner, and RoPE builders.
+;;;
+;;; Retires ext/ml/embed/ae_engine_state.cuh (331 LOC) and preset/arena helpers from ae_engine_loader.cuh.
+
+(module ae_state
+  (import ae_cuda_ffi :as cu)
+  (import ae_gemm :as gm)
+  (export AE_ENG_BYTES CFG_BYTES OPTS_BYTES SLOT_BYTES LM_LAYER_BYTES VIT_LAYER_BYTES MERGER_BYTES MAP_HEAD_BYTES
+          ENG_CFG ENG_OPTS ENG_BLAS ENG_MU ENG_LOADED ENG_READY ENG_SYNTH ENG_POISON
+          ENG_SH2D ENG_SCMP ENG_SD2H
+          ENG_TOK_EMB ENG_POS_EMB ENG_TYPE_EMB ENG_EMB_LNW ENG_EMB_LNB ENG_FINAL_NORM ENG_LM_ARR
+          ENG_VP_W ENG_VP_B ENG_VPOS ENG_VPLN_W ENG_VPLN_B ENG_VIT_ARR ENG_VMAIN_MRG ENG_VDS_MRG ENG_VMAP_HEAD
+          ENG_COS ENG_SIN ENG_VROPE_ARR ENG_VROPE_N ENG_VROPE_CAP ENG_VCOS2D ENG_VSIN2D
+          ENG_AVIS ENG_AVIS_B ENG_DVIS ENG_DDS0 ENG_DDS1 ENG_DDS2
+          ENG_AWORK ENG_AWORK_B
+          ENG_DX ENG_DNORM ENG_DQKV ENG_DQ ENG_DK ENG_DV ENG_DAO ENG_DPROJ ENG_DGU ENG_DFFN
+          ENG_DI8 ENG_DSC ENG_DI32
+          ENG_AWORK_IT ENG_ANT ENG_PCHK ENG_PSCO ENG_PNC ENG_PPART ENG_MAX_AT ENG_MAX_PC
+          ENG_DVP ENG_DVX ENG_DVN ENG_DVQKV ENG_DVQ ENG_DVK ENG_DVV ENG_DVOP ENG_DVO ENG_DVFC1
+          ENG_DVMQ ENG_DVMK ENG_DVMV ENG_DVMO ENG_DVMLN ENG_DVMFC1 ENG_DVMRG ENG_DVCU ENG_DVNI
+          ENG_WBYTES ENG_WBYTES_BASE ENG_STG_DEV ENG_STG_HOST ENG_SLOTS ENG_CU_DEV ENG_CTX ENG_VROPE_BYTES VROPE_MAX_BYTES
+          SL_STATE SL_TOUCHED SL_FENCES SL_NSEQS SL_NTOKS SL_BTOKS SL_UGRAPH SL_GEN
+          SL_HTOK SL_HCU SL_HPOS SL_HP3D SL_HVIS SL_HOD SL_HNS SL_HRGB SL_HIMD SL_HOUT SL_HST
+          SL_DTOK SL_DCU SL_DPOS SL_DP3D SL_DVIS SL_DOD SL_DNS SL_DRGB SL_DOUT SL_DST
+          SL_EV_HS SL_EV_HD SL_EV_CD SL_EV_DD SL_LMG SL_VITG
+          ae-slot-ptr ae-lm-layer-ptr ae-vit-layer-ptr ae-ds-merger-ptr
+          ae-lm-bucket-at ae-img-bucket-at ae-pick-lm-bucket-impl ae-lm-bucket-idx ae-img-bucket-idx
+          ae-init-qwen3-06b ae-init-qwen3-4b ae-init-roberta ae-init-siglip2 ae-init-qwen3-vl ae-init-opts-default
+          ae-alloc-bf16 ae-alloc-arenas-and-slots ae-build-rope-tables ae-ensure-vit-rope-2d
+          ae-free-vrope-cache ae-free-host-tables ae-free-weights)
+
+  (def CFG_BYTES () -> i64 208)
+  (def OPTS_BYTES () -> i64 48)
+  (def SLOT_BYTES () -> i64 512)
+  (def LM_LAYER_BYTES () -> i64 176)
+  (def VIT_LAYER_BYTES () -> i64 96)
+  (def MERGER_BYTES () -> i64 48)
+  (def MAP_HEAD_BYTES () -> i64 120)
+  (def VROPE_INIT_CAP () -> i64 128)
+  (def VROPE_MAX_BYTES () -> i64 67108864)
+
+  ;; AeEngine flat layout (4096 bytes)
+  (def AE_ENG_BYTES () -> i64 4096)
+  (def ENG_CFG () -> i64 0) ;; 208 B (0..207)
+  (def ENG_OPTS () -> i64 208) ;; 48 B  (208..255)
+  (def ENG_BLAS () -> i64 256) ;; 64 B  (256..319)
+  (def ENG_MU () -> i64 320) ;; 40 B  (320..359)
+  (def ENG_LOADED () -> i64 360) ;; i32
+  (def ENG_READY () -> i64 364) ;; i32
+  (def ENG_SYNTH () -> i64 368) ;; i32
+  (def ENG_POISON () -> i64 372) ;; i32
+  (def ENG_SH2D () -> i64 376) ;; u64
+  (def ENG_SCMP () -> i64 384)
+  (def ENG_SD2H () -> i64 392)
+  ;; LM weights
+  (def ENG_TOK_EMB () -> i64 400)
+  (def ENG_POS_EMB () -> i64 408)
+  (def ENG_TYPE_EMB () -> i64 416)
+  (def ENG_EMB_LNW () -> i64 424)
+  (def ENG_EMB_LNB () -> i64 432)
+  (def ENG_FINAL_NORM () -> i64 440)
+  (def ENG_LM_ARR () -> i64 448)
+  ;; Vision weights
+  (def ENG_VP_W () -> i64 456)
+  (def ENG_VP_B () -> i64 464)
+  (def ENG_VPOS () -> i64 472)
+  (def ENG_VPLN_W () -> i64 480)
+  (def ENG_VPLN_B () -> i64 488)
+  (def ENG_VIT_ARR () -> i64 496)
+  (def ENG_VMAIN_MRG () -> i64 504) ;; 48 B (504..551)
+  (def ENG_VDS_MRG () -> i64 552) ;; 3 * 48 = 144 B (552..695)
+  (def ENG_VMAP_HEAD () -> i64 696) ;; 120 B (696..815)
+  ;; RoPE tables
+  (def ENG_COS () -> i64 816)
+  (def ENG_SIN () -> i64 824)
+  (def ENG_VROPE_ARR () -> i64 832)
+  (def ENG_VROPE_N () -> i64 840)
+  (def ENG_VCOS2D () -> i64 848)
+  (def ENG_VSIN2D () -> i64 856)
+  ;; Arenas
+  (def ENG_AVIS () -> i64 864)
+  (def ENG_AVIS_B () -> i64 872)
+  (def ENG_DVIS () -> i64 880)
+  (def ENG_DDS0 () -> i64 888)
+  (def ENG_DDS1 () -> i64 896)
+  (def ENG_DDS2 () -> i64 904)
+  (def ENG_AWORK () -> i64 912)
+  (def ENG_AWORK_B () -> i64 920)
+  ;; LM transient pointers
+  (def ENG_DX () -> i64 928)
+  (def ENG_DNORM () -> i64 936)
+  (def ENG_DQKV () -> i64 944)
+  (def ENG_DQ () -> i64 952)
+  (def ENG_DK () -> i64 960)
+  (def ENG_DV () -> i64 968)
+  (def ENG_DAO () -> i64 976)
+  (def ENG_DPROJ () -> i64 984)
+  (def ENG_DGU () -> i64 992)
+  (def ENG_DFFN () -> i64 1000)
+  (def ENG_DI8 () -> i64 1008)
+  (def ENG_DSC () -> i64 1016)
+  (def ENG_DI32 () -> i64 1024)
+  ;; Sched & pool pointers
+  (def ENG_AWORK_IT () -> i64 1032)
+  (def ENG_ANT () -> i64 1040)
+  (def ENG_PCHK () -> i64 1048)
+  (def ENG_PSCO () -> i64 1056)
+  (def ENG_PNC () -> i64 1064)
+  (def ENG_PPART () -> i64 1072)
+  (def ENG_MAX_AT () -> i64 1080)
+  (def ENG_MAX_PC () -> i64 1088)
+  ;; Vision transient pointers
+  (def ENG_DVP () -> i64 1096)
+  (def ENG_DVX () -> i64 1104)
+  (def ENG_DVN () -> i64 1112)
+  (def ENG_DVQKV () -> i64 1120)
+  (def ENG_DVQ () -> i64 1128)
+  (def ENG_DVK () -> i64 1136)
+  (def ENG_DVV () -> i64 1144)
+  (def ENG_DVOP () -> i64 1152)
+  (def ENG_DVO () -> i64 1160)
+  (def ENG_DVFC1 () -> i64 1168)
+  (def ENG_DVMQ () -> i64 1176)
+  (def ENG_DVMK () -> i64 1184)
+  (def ENG_DVMV () -> i64 1192)
+  (def ENG_DVMO () -> i64 1200)
+  (def ENG_DVMLN () -> i64 1208)
+  (def ENG_DVMFC1 () -> i64 1216)
+  (def ENG_DVMRG () -> i64 1224)
+  (def ENG_DVCU () -> i64 1232)
+  (def ENG_DVNI () -> i64 1240)
+  ;; Accounting
+  (def ENG_WBYTES () -> i64 1248)
+  (def ENG_STG_DEV () -> i64 1256)
+  (def ENG_STG_HOST () -> i64 1264)
+  ;; 3 inline slots (3 * 512 = 1536 B: 1280..2815)
+  (def ENG_SLOTS () -> i64 1280)
+  ;; Context ownership & growable RoPE hash cache metadata (2816..2847)
+  (def ENG_CU_DEV () -> i64 2816) ;; i32
+  (def ENG_CTX () -> i64 2824) ;; u64
+  (def ENG_VROPE_CAP () -> i64 2832) ;; i64
+  (def ENG_WBYTES_BASE () -> i64 2840) ;; i64
+  (def ENG_VROPE_BYTES () -> i64 2848) ;; i64
+
+  ;; AeSlotData offsets (512 bytes)
+  (def SL_STATE () -> i64 0)
+  (def SL_TOUCHED () -> i64 4)
+  (def SL_FENCES () -> i64 8)
+  (def SL_NSEQS () -> i64 12)
+  (def SL_NTOKS () -> i64 16)
+  (def SL_BTOKS () -> i64 20)
+  (def SL_UGRAPH () -> i64 24)
+  (def SL_GEN () -> i64 32)
+  (def SL_HTOK () -> i64 40)
+  (def SL_HCU () -> i64 48)
+  (def SL_HPOS () -> i64 56)
+  (def SL_HP3D () -> i64 64)
+  (def SL_HVIS () -> i64 72)
+  (def SL_HOD () -> i64 80)
+  (def SL_HNS () -> i64 88)
+  (def SL_HRGB () -> i64 96)
+  (def SL_HIMD () -> i64 104)
+  (def SL_HOUT () -> i64 112)
+  (def SL_HST () -> i64 120)
+  (def SL_DTOK () -> i64 128)
+  (def SL_DCU () -> i64 136)
+  (def SL_DPOS () -> i64 144)
+  (def SL_DP3D () -> i64 152)
+  (def SL_DVIS () -> i64 160)
+  (def SL_DOD () -> i64 168)
+  (def SL_DNS () -> i64 176)
+  (def SL_DRGB () -> i64 184)
+  (def SL_DOUT () -> i64 192)
+  (def SL_DST () -> i64 200)
+  (def SL_EV_HS () -> i64 208)
+  (def SL_EV_HD () -> i64 216)
+  (def SL_EV_CD () -> i64 224)
+  (def SL_EV_DD () -> i64 232)
+  (def SL_LMG () -> i64 240) ;; 16 * 8 = 128 B
+  (def SL_VITG () -> i64 368) ;; 6 * 8 = 48 B
+
+  (def ae-slot-ptr ((eng int) (sid i64)) -> int (+ (+ eng (ENG_SLOTS)) (fx* sid (SLOT_BYTES))))
+  (def ae-lm-layer-ptr ((eng int) (l i64)) -> int !ffi (+ (ffi-read-u64 eng (ENG_LM_ARR)) (fx* l (LM_LAYER_BYTES))))
+  (def ae-vit-layer-ptr ((eng int) (l i64)) -> int !ffi (+ (ffi-read-u64 eng (ENG_VIT_ARR)) (fx* l (VIT_LAYER_BYTES))))
+  (def ae-ds-merger-ptr ((eng int) (k i64)) -> int (+ (+ eng (ENG_VDS_MRG)) (fx* k (MERGER_BYTES))))
+
+  ;; Bucket tables matching AE_LM_BUCKETS[16] and AE_IMG_BUCKETS[6].
+  (def ae-lm-bucket-at ((i i64)) -> i64
+    (cond ((fx= i 0) 64) ((fx= i 1) 128) ((fx= i 2) 192) ((fx= i 3) 256)
+          ((fx= i 4) 384) ((fx= i 5) 512) ((fx= i 6) 768) ((fx= i 7) 1024)
+          ((fx= i 8) 1536) ((fx= i 9) 2048) ((fx= i 10) 3072) ((fx= i 11) 4096)
+          ((fx= i 12) 6144) ((fx= i 13) 8192) ((fx= i 14) 12288) ((fx= i 15) 16384)
+          (t 0)))
+
+  (def ae-img-bucket-at ((i i64)) -> i64
+    (cond ((fx= i 0) 1) ((fx= i 1) 2) ((fx= i 2) 4) ((fx= i 3) 8) ((fx= i 4) 16) ((fx= i 5) 32) (t 0)))
+
+  (def- lm-bidx-loop ((n i64) (i i64)) -> i64
+    (cond
+      ((fx>= i 16) -1)
+      ((fx>= (ae-lm-bucket-at i) n) i)
+      (t (lm-bidx-loop n (fx+ i 1)))))
+
+  (def ae-lm-bucket-idx ((n i64)) -> i64 (lm-bidx-loop n 0))
+
+  (def ae-pick-lm-bucket-impl ((n i64)) -> i64
+    (let ((bi (ae-lm-bucket-idx n))) (if (fx< bi 0) 0 (ae-lm-bucket-at bi))))
+
+  (def- img-bidx-loop ((n i64) (i i64)) -> i64
+    (cond
+      ((fx>= i 6) -1)
+      ((fx>= (ae-img-bucket-at i) n) i)
+      (t (img-bidx-loop n (fx+ i 1)))))
+
+  (def ae-img-bucket-idx ((n i64)) -> i64 (img-bidx-loop n 0))
+
+  ;; Preset config initializers (exact byte offsets matching alien_embed_cuda.h).
+  (def ae-init-qwen3-06b ((c int)) -> i64 !ffi
+    (if (= c 0)
+      0
+      (progn
+        (cu/c-memset c 0 (CFG_BYTES))
+        (ffi-write-i32 c 0 (CFG_BYTES)) (ffi-write-i32 c 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 c 8 (cu/AE_PROFILE_QWEN3_EMBED)) (ffi-write-i32 c 12 (cu/AE_POOL_LAST))
+        (ffi-write-i32 c 16 (cu/AE_PREC_BF16)) (ffi-write-i32 c 20 1) (ffi-write-i32 c 24 1)
+        (ffi-write-i32 c 28 0) (ffi-write-i32 c 32 1) (ffi-write-i32 c 36 1)
+        (ffi-write-i32 c 40 28) (ffi-write-i32 c 44 1024) (ffi-write-i32 c 48 16)
+        (ffi-write-i32 c 52 8) (ffi-write-i32 c 56 128) (ffi-write-i32 c 60 3072)
+        (ffi-write-i32 c 64 151669) (ffi-write-i32 c 68 8192)
+        (ffi-write-i32 c 72 151643) (ffi-write-i32 c 76 151643)
+        (ffi-write-f32 c 88 1.0e-6) (ffi-write-f32 c 92 1000000.0)
+        (ffi-write-i32 c 176 1024) (ffi-write-i32 c 180 32)
+        0)))
+
+  (def ae-init-qwen3-4b ((c int)) -> i64 !ffi
+    (if (= c 0)
+      0
+      (progn
+        (ae-init-qwen3-06b c)
+        (ffi-write-i32 c 32 0) (ffi-write-i32 c 40 36) (ffi-write-i32 c 44 2560)
+        (ffi-write-i32 c 48 32) (ffi-write-i32 c 52 8) (ffi-write-i32 c 56 128)
+        (ffi-write-i32 c 60 9728) (ffi-write-i32 c 176 2560)
+        0)))
+
+  (def ae-init-roberta ((c int)) -> i64 !ffi
+    (if (= c 0)
+      0
+      (progn
+        (cu/c-memset c 0 (CFG_BYTES))
+        (ffi-write-i32 c 0 (CFG_BYTES)) (ffi-write-i32 c 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 c 8 (cu/AE_PROFILE_ROBERTA_EMBED)) (ffi-write-i32 c 12 (cu/AE_POOL_MEAN))
+        (ffi-write-i32 c 16 (cu/AE_PREC_BF16)) (ffi-write-i32 c 20 0) (ffi-write-i32 c 24 0)
+        (ffi-write-i32 c 28 1) (ffi-write-i32 c 36 1)
+        (ffi-write-i32 c 40 24) (ffi-write-i32 c 44 1024) (ffi-write-i32 c 48 16)
+        (ffi-write-i32 c 52 16) (ffi-write-i32 c 56 64) (ffi-write-i32 c 60 4096)
+        (ffi-write-i32 c 64 50265) (ffi-write-i32 c 68 512)
+        (ffi-write-i32 c 72 1) (ffi-write-i32 c 76 2) (ffi-write-i32 c 80 514)
+        (ffi-write-f32 c 88 1.0e-5) (ffi-write-i32 c 176 1024) (ffi-write-i32 c 180 1024)
+        0)))
+
+  (def ae-init-siglip2 ((c int)) -> i64 !ffi
+    (if (= c 0)
+      0
+      (progn
+        (cu/c-memset c 0 (CFG_BYTES))
+        (ffi-write-i32 c 0 (CFG_BYTES)) (ffi-write-i32 c 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 c 8 (cu/AE_PROFILE_SIGLIP2_VIT)) (ffi-write-i32 c 12 (cu/AE_POOL_SIGLIP_MAP))
+        (ffi-write-i32 c 16 (cu/AE_PREC_BF16)) (ffi-write-i32 c 20 0) (ffi-write-i32 c 36 1)
+        (ffi-write-f32 c 88 1.0e-6)
+        (ffi-write-i32 c 96 27) (ffi-write-i32 c 100 1152) (ffi-write-i32 c 104 4304)
+        (ffi-write-i32 c 108 16) (ffi-write-i32 c 112 72) (ffi-write-i32 c 116 80)
+        (ffi-write-i32 c 120 14) (ffi-write-i32 c 124 1) (ffi-write-i32 c 128 1) (ffi-write-i32 c 132 27)
+        (ffi-write-i32 c 176 1152) (ffi-write-i32 c 180 1152)
+        (ffi-write-f32 c 184 0.5) (ffi-write-f32 c 188 0.5) (ffi-write-f32 c 192 0.5)
+        (ffi-write-f32 c 196 0.5) (ffi-write-f32 c 200 0.5) (ffi-write-f32 c 204 0.5)
+        0)))
+
+  (def ae-init-qwen3-vl ((c int)) -> i64 !ffi
+    (if (= c 0)
+      0
+      (progn
+        (cu/c-memset c 0 (CFG_BYTES))
+        (ffi-write-i32 c 0 (CFG_BYTES)) (ffi-write-i32 c 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 c 8 (cu/AE_PROFILE_QWEN3_VL_EMBED)) (ffi-write-i32 c 12 (cu/AE_POOL_LAST))
+        (ffi-write-i32 c 16 (cu/AE_PREC_BF16)) (ffi-write-i32 c 20 1) (ffi-write-i32 c 24 1) (ffi-write-i32 c 36 1)
+        (ffi-write-i32 c 40 36) (ffi-write-i32 c 44 4096) (ffi-write-i32 c 48 32)
+        (ffi-write-i32 c 52 8) (ffi-write-i32 c 56 128) (ffi-write-i32 c 60 12288)
+        (ffi-write-i32 c 64 151936) (ffi-write-i32 c 68 8704)
+        (ffi-write-i32 c 72 151643) (ffi-write-i32 c 76 151645)
+        (ffi-write-f32 c 88 1.0e-6) (ffi-write-f32 c 92 5000000.0)
+        (ffi-write-i32 c 96 27) (ffi-write-i32 c 100 1152) (ffi-write-i32 c 104 4304)
+        (ffi-write-i32 c 108 16) (ffi-write-i32 c 112 72) (ffi-write-i32 c 116 80)
+        (ffi-write-i32 c 120 16) (ffi-write-i32 c 124 2) (ffi-write-i32 c 128 2) (ffi-write-i32 c 132 48)
+        (ffi-write-i32 c 136 151655) (ffi-write-i32 c 140 151652) (ffi-write-i32 c 144 151653)
+        (ffi-write-i32 c 148 8) (ffi-write-i32 c 152 16) (ffi-write-i32 c 156 24) (ffi-write-i32 c 160 3)
+        (ffi-write-i32 c 164 24) (ffi-write-i32 c 168 20) (ffi-write-i32 c 172 20)
+        (ffi-write-i32 c 176 4096) (ffi-write-i32 c 180 64)
+        (ffi-write-f32 c 184 0.5) (ffi-write-f32 c 188 0.5) (ffi-write-f32 c 192 0.5)
+        (ffi-write-f32 c 196 0.5) (ffi-write-f32 c 200 0.5) (ffi-write-f32 c 204 0.5)
+        0)))
+
+  (def ae-init-opts-default ((o int)) -> i64 !ffi
+    (if (= o 0)
+      0
+      (progn
+        (cu/c-memset o 0 (OPTS_BYTES))
+        (ffi-write-i32 o 0 (OPTS_BYTES)) (ffi-write-i32 o 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 o 8 0) (ffi-write-i32 o 12 0)
+        (ffi-write-i32 o 16 16384) (ffi-write-i32 o 20 256) (ffi-write-i32 o 24 32)
+        (ffi-write-i32 o 28 41472) (ffi-write-i32 o 32 10368)
+        (ffi-write-u64 o 40 (fx* 32 (fx* 576 (fx* 576 3))))
+        0)))
+
+  ;; Allocates numel BF16 device elements and updates eng->weights_bytes.
+  (def ae-alloc-bf16 ((eng int) (numel i64)) -> int !ffi
+    (let* ((nb (fx* numel 2))
+           (p (cu/cu-alloc nb)))
+      (if (not (= p 0))
+        (ffi-write-i64 eng (ENG_WBYTES) (fx+ (ffi-read-i64 eng (ENG_WBYTES)) nb)))
+      p))
+
+  ;; Allocates 3 ping-pong slots (pinned host + private device buffers + 4 events each).
+  (def- alloc-slots-loop ((eng int) (s i64) (sz-tok i64) (sz-cu i64) (sz-p3 i64)
+                          (sz-od i64) (sz-out i64) (sz-st i64) (sz-rgb int) (sz-imd i64) (err int)) -> i64 !ffi
+    (if (fx>= s (cu/AE_NUM_SLOTS))
+      (cu/AE_OK)
+      (let* ((sl (ae-slot-ptr eng s))
+             (ht (cu/cu-alloc-host sz-tok)) (hc (cu/cu-alloc-host sz-cu))
+             (hp (cu/cu-alloc-host sz-tok)) (hp3 (cu/cu-alloc-host sz-p3))
+             (hv (cu/cu-alloc-host sz-tok)) (hod (cu/cu-alloc-host sz-od))
+             (hns (cu/cu-alloc-host 4)) (hrgb (cu/cu-alloc-host sz-rgb))
+             (himd (cu/cu-alloc-host sz-imd)) (ho (cu/cu-alloc-host sz-out))
+             (hst (cu/cu-alloc-host sz-st)))
+        (ffi-write-u64 sl (SL_HTOK) ht) (ffi-write-u64 sl (SL_HCU) hc) (ffi-write-u64 sl (SL_HPOS) hp)
+        (ffi-write-u64 sl (SL_HP3D) hp3) (ffi-write-u64 sl (SL_HVIS) hv) (ffi-write-u64 sl (SL_HOD) hod)
+        (ffi-write-u64 sl (SL_HNS) hns) (ffi-write-u64 sl (SL_HRGB) hrgb) (ffi-write-u64 sl (SL_HIMD) himd)
+        (ffi-write-u64 sl (SL_HOUT) ho) (ffi-write-u64 sl (SL_HST) hst)
+        (if (or (= ht 0) (= hc 0) (= hp 0) (= hp3 0) (= hv 0) (= hod 0) (= hns 0) (= hrgb 0) (= himd 0) (= ho 0) (= hst 0))
+          (progn (cu/ae-set-err err (cu/AE_ERR_OOM) "OOM allocating pinned host slot") (cu/AE_ERR_OOM))
+          (let* ((dt (cu/cu-alloc sz-tok)) (dc (cu/cu-alloc sz-cu))
+                 (dp (cu/cu-alloc sz-tok)) (dp3 (cu/cu-alloc sz-p3))
+                 (dv (cu/cu-alloc sz-tok)) (dod (cu/cu-alloc sz-od))
+                 (dns (cu/cu-alloc 4)) (drgb (cu/cu-alloc sz-rgb))
+                 (do (cu/cu-alloc sz-out)) (dst (cu/cu-alloc sz-st)))
+            (ffi-write-u64 sl (SL_DTOK) dt) (ffi-write-u64 sl (SL_DCU) dc) (ffi-write-u64 sl (SL_DPOS) dp)
+            (ffi-write-u64 sl (SL_DP3D) dp3) (ffi-write-u64 sl (SL_DVIS) dv) (ffi-write-u64 sl (SL_DOD) dod)
+            (ffi-write-u64 sl (SL_DNS) dns) (ffi-write-u64 sl (SL_DRGB) drgb) (ffi-write-u64 sl (SL_DOUT) do)
+            (ffi-write-u64 sl (SL_DST) dst)
+            (if (or (= dt 0) (= dc 0) (= dp 0) (= dp3 0) (= dv 0) (= dod 0) (= dns 0) (= drgb 0) (= do 0) (= dst 0))
+              (progn (cu/ae-set-err err (cu/AE_ERR_OOM) "OOM allocating device slot") (cu/AE_ERR_OOM))
+              (let ((e0 (cu/cu-ev-new)) (e1 (cu/cu-ev-new)) (e2 (cu/cu-ev-new)) (e3 (cu/cu-ev-new)))
+                (ffi-write-u64 sl (SL_EV_HS) e0) (ffi-write-u64 sl (SL_EV_HD) e1)
+                (ffi-write-u64 sl (SL_EV_CD) e2) (ffi-write-u64 sl (SL_EV_DD) e3)
+                (if (or (= e0 0) (= e1 0) (= e2 0) (= e3 0))
+                  (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "cuEventCreate failed for slot") (cu/AE_ERR_CUDA))
+                  (let ((sh-add (+ (+ (fx* sz-tok 3) (fx+ sz-cu (fx+ sz-p3 (fx+ sz-od (fx+ 4 (fx+ sz-imd (fx+ sz-out sz-st))))))) sz-rgb))
+                        (sd-add (+ (+ (fx* sz-tok 3) (fx+ sz-cu (fx+ sz-p3 (fx+ sz-od (fx+ 4 (fx+ sz-out sz-st)))))) sz-rgb)))
+                    (ffi-write-i64 eng (ENG_STG_HOST) (+ (ffi-read-i64 eng (ENG_STG_HOST)) sh-add))
+                    (ffi-write-i64 eng (ENG_STG_DEV) (+ (ffi-read-i64 eng (ENG_STG_DEV)) sd-add))
+                    (alloc-slots-loop eng (fx+ s 1) sz-tok sz-cu sz-p3 sz-od sz-out sz-st sz-rgb sz-imd err))))))))))
+
+  ;; Non-aliasing arena planner + 3-slot allocator (strictly zero KV-cache bytes!).
+  (def ae-alloc-arenas-and-slots ((eng int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (ENG_CFG))) (o (+ eng (ENG_OPTS)))
+           (prof (ffi-read-i32 c 8)) (prec (ffi-read-i32 c 16))
+           (has-lm (not (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT))))
+           (has-vit (or (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)) (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))))
+           (mt (ffi-read-i32 o 16)) (ms (ffi-read-i32 o 20)) (mi (ffi-read-i32 o 24))
+           (mrp (ffi-read-i32 o 28)) (mvt (ffi-read-i32 o 32)) (rgb-cap (ffi-read-u64 o 40))
+           (D (ffi-read-i32 c 44)) (out-max (ffi-read-i32 c 176)))
+      ;; 1. Vision-to-LM output arena (Qwen3-VL)
+      (if (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))
+        (let* ((one (cu/ae-align256 (fx* (fx* mvt D) 2)))
+               (tot (fx* 4 one))
+               (p (cu/cu-alloc tot)))
+          (if (= p 0)
+            (progn (cu/ae-set-err err (cu/AE_ERR_OOM) "OOM allocating d_arena_vis_out") (cu/AE_ERR_OOM))
+            (progn
+              (ffi-write-u64 eng (ENG_AVIS) p) (ffi-write-u64 eng (ENG_AVIS_B) tot)
+              (ffi-write-u64 eng (ENG_DVIS) p)
+              (ffi-write-u64 eng (ENG_DDS0) (+ p one))
+              (ffi-write-u64 eng (ENG_DDS1) (+ p (fx* 2 one)))
+              (ffi-write-u64 eng (ENG_DDS2) (+ p (fx* 3 one)))
+              0)))
+        0)
+      (if (and (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (= (ffi-read-u64 eng (ENG_AVIS)) 0))
+        (cu/AE_ERR_OOM)
+        ;; 2. Compute LM & ViT transient layouts
+        (let* ((HqD (fx* (ffi-read-i32 c 48) (ffi-read-i32 c 56)))
+               (HkvD (fx* (ffi-read-i32 c 52) (ffi-read-i32 c 56)))
+               (Dqkv (fx+ HqD (fx* 2 HkvD)))
+               (FFN (ffi-read-i32 c 60))
+               (gu-cols (if (fx= prof (cu/AE_PROFILE_ROBERTA_EMBED)) FFN (fx* 2 FFN)))
+               (off-x 0)
+               (off-norm (if has-lm (cu/ae-align256 (fx* (fx* mt D) 2)) 0))
+               (off-ao (if has-lm (fx+ off-norm (cu/ae-align256 (fx* (fx* mt D) 2))) 0))
+               (sub-lm (if has-lm (fx+ off-ao (cu/ae-align256 (fx* (fx* mt HqD) 2))) 0))
+               (off-qkv sub-lm)
+               (off-q (fx+ off-qkv (cu/ae-align256 (fx* (fx* mt Dqkv) 2))))
+               (off-k (fx+ off-q (cu/ae-align256 (fx* (fx* mt HqD) 2))))
+               (off-v (fx+ off-k (cu/ae-align256 (fx* (fx* mt HkvD) 2))))
+               (off-proj-a (fx+ off-v (cu/ae-align256 (fx* (fx* mt HkvD) 2))))
+               (a-end (if has-lm (fx+ off-proj-a (cu/ae-align256 (fx* (fx* mt D) 2))) 0))
+               (off-gu sub-lm)
+               (off-ffn (fx+ off-gu (cu/ae-align256 (fx* (fx* mt gu-cols) 2))))
+               (off-proj-m (fx+ off-ffn (cu/ae-align256 (fx* (fx* mt FFN) 2))))
+               (m-end (if has-lm (fx+ off-proj-m (cu/ae-align256 (fx* (fx* mt D) 2))) 0))
+               (off-proj (if (fx> off-proj-m off-proj-a) off-proj-m off-proj-a))
+               (lm-p0 (if (fx> a-end m-end) a-end m-end))
+               (max-k0 (if (fx> D FFN) D FFN))
+               (max-k (if (fx> HqD max-k0) HqD max-k0))
+               (max-n0 (if (fx> Dqkv gu-cols) Dqkv gu-cols))
+               (max-n (if (fx> D max-n0) D max-n0))
+               (off-i8 lm-p0)
+               (off-sc (fx+ off-i8 (cu/ae-align256 (fx* mt max-k))))
+               (off-i32 (fx+ off-sc (cu/ae-align256 (fx* mt 4))))
+               (lm-peak (if (and has-lm (fx= prec (cu/AE_PREC_W8A8)))
+                          (fx+ off-i32 (cu/ae-align256 (fx* (fx* mt max-n) 4)))
+                          lm-p0))
+               ;; ViT offsets
+               (Dv (ffi-read-i32 c 100)) (FFNv (ffi-read-i32 c 104)) (Hv (ffi-read-i32 c 108))
+               (Dhp (ffi-read-i32 c 116)) (vp (ffi-read-i32 c 120)) (vtp (ffi-read-i32 c 124))
+               (pin (fx* 3 (fx* vtp (fx* vp vp))))
+               (ov-x 0)
+               (ov-norm (if has-vit (cu/ae-align256 (fx* (fx* mrp Dv) 2)) 0))
+               (vsub (if has-vit (fx+ ov-norm (cu/ae-align256 (fx* (fx* mrp Dv) 2))) 0))
+               (ov-qkv vsub)
+               (ov-q (fx+ ov-qkv (cu/ae-align256 (fx* (fx* mrp (fx* 3 Dv)) 2))))
+               (ov-k (fx+ ov-q (cu/ae-align256 (fx* (fx* mrp (fx* Hv Dhp)) 2))))
+               (ov-v (fx+ ov-k (cu/ae-align256 (fx* (fx* mrp (fx* Hv Dhp)) 2))))
+               (ov-op (fx+ ov-v (cu/ae-align256 (fx* (fx* mrp (fx* Hv Dhp)) 2))))
+               (ov-o (fx+ ov-op (cu/ae-align256 (fx* (fx* mrp (fx* Hv Dhp)) 2))))
+               (va-end (if has-vit (fx+ ov-o (cu/ae-align256 (fx* (fx* mrp Dv) 2))) 0))
+               (ov-fc1 vsub)
+               (vm-end (if has-vit (fx+ vsub (cu/ae-align256 (fx* (fx* mrp FFNv) 2))) 0))
+               (vp-end (if has-vit (fx+ vsub (cu/ae-align256 (fx* (fx* mrp pin) 2))) 0))
+               (ov-mq vsub)
+               (ov-mk (fx+ ov-mq (cu/ae-align256 (fx* Dv 2))))
+               (ov-mv (fx+ ov-mk (cu/ae-align256 (fx* (fx* mrp Dv) 2))))
+               (ov-mo (fx+ ov-mv (cu/ae-align256 (fx* (fx* mrp Dv) 2))))
+               (ov-mln (fx+ ov-mo (cu/ae-align256 (fx* (fx* mi Dv) 2))))
+               (ov-mfc1 (fx+ ov-mln (cu/ae-align256 (fx* (fx* mi Dv) 2))))
+               (vh-end (if has-vit (fx+ ov-mfc1 (cu/ae-align256 (fx* (fx* mi FFNv) 2))) 0))
+               (vmg-end (if has-vit (fx+ vsub (fx* 2 (cu/ae-align256 (fx* (fx* mvt (fx* 4 Dv)) 2)))) 0))
+               (vp1 (if (fx> va-end vm-end) va-end vm-end))
+               (vp2 (if (fx> vp1 vp-end) vp1 vp-end))
+               (vp3 (if (fx> vp2 vh-end) vp2 vh-end))
+               (vit-peak (if (fx> vp3 vmg-end) vp3 vmg-end))
+               (wbody (if (fx> lm-peak vit-peak) lm-peak vit-peak))
+               (max-ts (if (and has-vit (fx> mrp mt)) mrp mt))
+               (max-at (fx+ (fx/ (fx+ max-ts 63) 64) (fx+ ms (fx+ mi 16))))
+               (max-pc (fx+ (fx/ (fx+ mt 511) 512) (fx+ ms 16)))
+               (off-aw wbody)
+               (off-ant (fx+ off-aw (cu/ae-align256 (fx* max-at 16))))
+               (off-pc (fx+ off-ant (cu/ae-align256 4)))
+               (off-sco (fx+ off-pc (cu/ae-align256 (fx* max-pc 12))))
+               (off-pnc (fx+ off-sco (cu/ae-align256 (fx* (fx+ ms 1) 4))))
+               (off-pp (fx+ off-pnc (cu/ae-align256 4)))
+               (off-vcu (fx+ off-pp (cu/ae-align256 (fx* (fx* max-pc out-max) 4))))
+               (off-vni (fx+ off-vcu (cu/ae-align256 (fx* (fx+ mi 1) 4))))
+               (work-tot (fx+ off-vni (cu/ae-align256 4)))
+               (wb (cu/cu-alloc work-tot)))
+          (if (= wb 0)
+            (progn (cu/ae-set-err err (cu/AE_ERR_OOM) "OOM allocating d_arena_work") (cu/AE_ERR_OOM))
+            (progn
+              (ffi-write-u64 eng (ENG_AWORK) wb) (ffi-write-u64 eng (ENG_AWORK_B) work-tot)
+              (ffi-write-i64 eng (ENG_MAX_AT) max-at) (ffi-write-i64 eng (ENG_MAX_PC) max-pc)
+              (if has-lm
+                (progn
+                  (ffi-write-u64 eng (ENG_DX) (+ wb off-x)) (ffi-write-u64 eng (ENG_DNORM) (+ wb off-norm))
+                  (ffi-write-u64 eng (ENG_DQKV) (+ wb off-qkv)) (ffi-write-u64 eng (ENG_DQ) (+ wb off-q))
+                  (ffi-write-u64 eng (ENG_DK) (+ wb off-k)) (ffi-write-u64 eng (ENG_DV) (+ wb off-v))
+                  (ffi-write-u64 eng (ENG_DAO) (+ wb off-ao)) (ffi-write-u64 eng (ENG_DPROJ) (+ wb off-proj))
+                  (ffi-write-u64 eng (ENG_DGU) (+ wb off-gu)) (ffi-write-u64 eng (ENG_DFFN) (+ wb off-ffn))
+                  (if (fx= prec (cu/AE_PREC_W8A8))
+                    (progn
+                      (ffi-write-u64 eng (ENG_DI8) (+ wb off-i8))
+                      (ffi-write-u64 eng (ENG_DSC) (+ wb off-sc))
+                      (ffi-write-u64 eng (ENG_DI32) (+ wb off-i32))))))
+              (if has-vit
+                (progn
+                  (ffi-write-u64 eng (ENG_DVP) (+ wb vsub)) (ffi-write-u64 eng (ENG_DVX) (+ wb ov-x))
+                  (ffi-write-u64 eng (ENG_DVN) (+ wb ov-norm)) (ffi-write-u64 eng (ENG_DVQKV) (+ wb ov-qkv))
+                  (ffi-write-u64 eng (ENG_DVQ) (+ wb ov-q)) (ffi-write-u64 eng (ENG_DVK) (+ wb ov-k))
+                  (ffi-write-u64 eng (ENG_DVV) (+ wb ov-v)) (ffi-write-u64 eng (ENG_DVOP) (+ wb ov-op))
+                  (ffi-write-u64 eng (ENG_DVO) (+ wb ov-o)) (ffi-write-u64 eng (ENG_DVFC1) (+ wb ov-fc1))
+                  (ffi-write-u64 eng (ENG_DVMQ) (+ wb ov-mq)) (ffi-write-u64 eng (ENG_DVMK) (+ wb ov-mk))
+                  (ffi-write-u64 eng (ENG_DVMV) (+ wb ov-mv)) (ffi-write-u64 eng (ENG_DVMO) (+ wb ov-mo))
+                  (ffi-write-u64 eng (ENG_DVMLN) (+ wb ov-mln)) (ffi-write-u64 eng (ENG_DVMFC1) (+ wb ov-mfc1))
+                  (ffi-write-u64 eng (ENG_DVMRG) (+ wb vsub))))
+              (ffi-write-u64 eng (ENG_AWORK_IT) (+ wb off-aw)) (ffi-write-u64 eng (ENG_ANT) (+ wb off-ant))
+              (ffi-write-u64 eng (ENG_PCHK) (+ wb off-pc)) (ffi-write-u64 eng (ENG_PSCO) (+ wb off-sco))
+              (ffi-write-u64 eng (ENG_PNC) (+ wb off-pnc)) (ffi-write-u64 eng (ENG_PPART) (+ wb off-pp))
+              (ffi-write-u64 eng (ENG_DVCU) (+ wb off-vcu)) (ffi-write-u64 eng (ENG_DVNI) (+ wb off-vni))
+              (alloc-slots-loop eng 0 (fx* mt 4) (fx* (fx+ ms 1) 4) (fx* mt 12) (fx* ms 4)
+                                (fx* (fx* ms out-max) 4) ms (if has-vit rgb-cap 4096)
+                                (fx* (if (fx> mi 0) mi 1) 24) err)))))))
+
+  ;; Populates 1D RoPE cos/sin host buffers for one frequency index d across all p in [0, max-ctx).
+  (def- rope1d-pos-loop ((hc int) (hs int) (half i64) (d i64) (invf f64) (p i64) (mctx i64)) -> i64 !ffi
+    (if (fx>= p mctx)
+      0
+      (let ((ang (* (f64 p) invf))
+            (off (fx* (fx+ (fx* p half) d) 4)))
+        (ffi-write-f32 hc off (cu/c-cos ang))
+        (ffi-write-f32 hs off (cu/c-sin ang))
+        (rope1d-pos-loop hc hs half d invf (fx+ p 1) mctx))))
+
+  (def- rope1d-dim-loop ((hc int) (hs int) (half i64) (mctx i64) (theta f64) (d i64)) -> i64 !ffi
+    (if (fx>= d half)
+      0
+      (let ((invf (/ 1.0 (cu/c-pow theta (/ (* 2.0 (f64 d)) (f64 (fx* 2 half)))))))
+        (rope1d-pos-loop hc hs half d invf 0 mctx)
+        (rope1d-dim-loop hc hs half mctx theta (fx+ d 1)))))
+
+  ;; Builds exact FP64 -> FP32 1D RoPE cos/sin tables [max_ctx, Dh/2].
+  (def ae-build-rope-tables ((eng int)) -> i64 !ffi
+    (let* ((c (+ eng (ENG_CFG)))
+           (mctx (ffi-read-i32 c 68))
+           (half (fx/ (ffi-read-i32 c 56) 2)))
+      (if (or (fx<= half 0) (fx<= mctx 0))
+        (cu/AE_OK)
+        (let* ((nb (fx* (fx* mctx half) 4))
+               (hc (ffi-alloc-buf nb))
+               (hs (ffi-alloc-buf nb))
+               (theta (ffi-read-f32 c 92)))
+          (rope1d-dim-loop hc hs half mctx theta 0)
+          (let ((dc (cu/cu-alloc nb))
+                (ds (cu/cu-alloc nb)))
+            (if (or (= dc 0) (= ds 0))
+              (progn (cu/cu-free dc) (cu/cu-free ds) (ffi-free-buf hc nb) (ffi-free-buf hs nb) (cu/AE_ERR_OOM))
+              (let ((r1 (cu/cu-htod dc hc nb)) (r2 (cu/cu-htod ds hs nb)))
+                (ffi-free-buf hc nb) (ffi-free-buf hs nb)
+                (if (or (not (fx= r1 0)) (not (fx= r2 0)))
+                  (progn (cu/cu-free dc) (cu/cu-free ds) (cu/AE_ERR_CUDA))
+                  (progn
+                    (ffi-write-u64 eng (ENG_COS) dc) (ffi-write-u64 eng (ENG_SIN) ds)
+                    (let ((wb1 (fx+ (ffi-read-i64 eng (ENG_WBYTES)) (fx* 2 nb))))
+                      (ffi-write-i64 eng (ENG_WBYTES) wb1)
+                      (ffi-write-i64 eng (ENG_WBYTES_BASE) wb1))
+                    (cu/AE_OK))))))))))
+
+  ;; Computes 31-bit hash for 2D ViT RoPE grid key (gh, gw).
+  (def- vrope-hash ((gh i64) (gw i64)) -> i64
+    (let ((h (fxxor (fx* gh 2654435761) (fx* gw 2246822519))))
+      (fxand (fxxor h (fxshr h 16)) 2147483647)))
+
+  ;; Probes open-addressed 2D ViT RoPE hash table (slot layout 24 B: +0 key i64 [0=empty], +8 d_cos, +16 d_sin).
+  (def- probe-vrope ((arr int) (mask i64) (idx i64) (key i64)) -> int !ffi
+    (let* ((e (+ arr (fx* idx 24)))
+           (ek (ffi-read-i64 e 0)))
+      (if (or (fx= ek 0) (fx= ek key))
+        e
+        (probe-vrope arr mask (fxand (fx+ idx 1) mask) key))))
+
+  ;; Rehashes all occupied 2D ViT RoPE entries from old-arr[0..old-cap-1] into new-arr[0..new-cap-1].
+  (def- rehash-vrope-loop ((old-arr int) (i i64) (old-cap i64) (new-arr int) (new-mask i64)) -> i64 !ffi
+    (if (fx>= i old-cap)
+      0
+      (let* ((e (+ old-arr (fx* i 24)))
+             (ek (ffi-read-i64 e 0)))
+        (if (not (fx= ek 0))
+          (let* ((gh (fxshr ek 32))
+                 (gw (fxand ek 4294967295))
+                 (dst (probe-vrope new-arr new-mask (fxand (vrope-hash gh gw) new-mask) ek)))
+            (ffi-write-i64 dst 0 ek)
+            (ffi-write-u64 dst 8 (ffi-read-u64 e 8))
+            (ffi-write-u64 dst 16 (ffi-read-u64 e 16))))
+        (rehash-vrope-loop old-arr (fx+ i 1) old-cap new-arr new-mask))))
+
+  ;; Ensures growable 2D ViT RoPE hash table exists and has load factor <= 0.5; returns active table ptr or 0.
+  (def- ensure-vrope-table ((eng int)) -> int !ffi
+    (let ((arr (ffi-read-u64 eng (ENG_VROPE_ARR)))
+          (n (ffi-read-i64 eng (ENG_VROPE_N)))
+          (cap (ffi-read-i64 eng (ENG_VROPE_CAP))))
+      (cond
+        ((= arr 0)
+         (let ((a (cu/c-calloc (VROPE_INIT_CAP) 24)))
+           (if (= a 0)
+             0
+             (progn
+               (ffi-write-u64 eng (ENG_VROPE_ARR) a)
+               (ffi-write-i64 eng (ENG_VROPE_CAP) (VROPE_INIT_CAP))
+               a))))
+        ((fx< (fx* (fx+ n 1) 2) cap) arr)
+        (t
+         (let* ((ncap (fx* cap 2))
+                (narr (cu/c-calloc ncap 24)))
+           (if (= narr 0)
+             0
+             (progn
+               (rehash-vrope-loop arr 0 cap narr (fx- ncap 1))
+               (cu/c-free arr)
+               (ffi-write-u64 eng (ENG_VROPE_ARR) narr)
+               (ffi-write-i64 eng (ENG_VROPE_CAP) ncap)
+               narr)))))))
+
+  ;; Frees every cached 2D ViT RoPE device table in the growable hash table.
+  ;; Retains ownership and exact byte accounting for any entry whose cuMemFree fails.
+  (def- free-vrope-loop ((arr int) (i i64) (cap i64) (half i64) (rem-n i64) (rem-b i64) (any-err bool)) -> (list i64) !ffi
+    (if (fx>= i cap)
+      (list rem-n rem-b (if any-err 1 0))
+      (let* ((e (+ arr (fx* i 24)))
+             (ek (ffi-read-i64 e 0)))
+        (if (fx= ek 0)
+          (free-vrope-loop arr (fx+ i 1) cap half rem-n rem-b any-err)
+          (let* ((gh (fxshr ek 32))
+                 (gw (fxand ek 4294967295))
+                 (nb (fx* (fx* (fx* gh gw) half) 4))
+                 (dc (ffi-read-u64 e 8))
+                 (ds (ffi-read-u64 e 16))
+                 (rc1 (if (= dc 0) 0 (cu/cu-free dc)))
+                 (rc2 (if (= ds 0) 0 (cu/cu-free ds))))
+            (if (fx= rc1 0) (ffi-write-u64 e 8 0))
+            (if (fx= rc2 0) (ffi-write-u64 e 16 0))
+            (let ((dc1 (ffi-read-u64 e 8)) (ds1 (ffi-read-u64 e 16)))
+              (if (and (= dc1 0) (= ds1 0))
+                (free-vrope-loop arr (fx+ i 1) cap half rem-n rem-b any-err)
+                (let ((eb (fx+ (if (= dc1 0) 0 nb) (if (= ds1 0) 0 nb))))
+                  (free-vrope-loop arr (fx+ i 1) cap half (fx+ rem-n 1) (fx+ rem-b eb) t)))))))))
+
+  ;; Destroys the engine's 2D ViT RoPE cache; fails closed and retains unfreed entries if cuMemFree fails.
+  (def ae-free-vrope-cache ((eng int)) -> i64 !ffi
+    (let ((arr (ffi-read-u64 eng (ENG_VROPE_ARR)))
+          (cap (ffi-read-i64 eng (ENG_VROPE_CAP))))
+      (if (= arr 0)
+        (cu/AE_OK)
+        (let* ((half (fx/ (ffi-read-i32 (+ eng (ENG_CFG)) 112) 2))
+               (st (free-vrope-loop arr 0 cap half 0 0 nil))
+               (rem-n (at st 0))
+               (rem-b (at st 1))
+               (failed (not (fx= (at st 2) 0))))
+          (if failed
+            (progn
+              (ffi-write-i64 eng (ENG_VROPE_N) rem-n)
+              (ffi-write-i64 eng (ENG_VROPE_BYTES) rem-b)
+              (ffi-write-i32 eng (ENG_POISON) 1)
+              (cu/AE_ERR_CUDA))
+            (progn
+              (cu/c-free arr)
+              (ffi-write-u64 eng (ENG_VROPE_ARR) 0)
+              (ffi-write-i64 eng (ENG_VROPE_N) 0)
+              (ffi-write-i64 eng (ENG_VROPE_CAP) 0)
+              (ffi-write-i64 eng (ENG_VROPE_BYTES) 0)
+              (cu/AE_OK)))))))
+
+  ;; Frees host-side calloc'd tables without touching CUDA (safe when context push fails during destroy).
+  (def ae-free-host-tables ((eng int)) -> i64 !ffi
+    (let ((vr (ffi-read-u64 eng (ENG_VROPE_ARR)))
+          (lm (ffi-read-u64 eng (ENG_LM_ARR)))
+          (vit (ffi-read-u64 eng (ENG_VIT_ARR)))
+          (pl (ffi-read-u64 (+ eng (ENG_BLAS)) (gm/BLAS_OFF_PLANS))))
+      (if (not (= vr 0)) (progn (cu/c-free vr) (ffi-write-u64 eng (ENG_VROPE_ARR) 0)))
+      (if (not (= lm 0)) (progn (cu/c-free lm) (ffi-write-u64 eng (ENG_LM_ARR) 0)))
+      (if (not (= vit 0)) (progn (cu/c-free vit) (ffi-write-u64 eng (ENG_VIT_ARR) 0)))
+      (if (not (= pl 0)) (progn (cu/c-free pl) (ffi-write-u64 (+ eng (ENG_BLAS)) (gm/BLAS_OFF_PLANS) 0)))
+      0))
+
+  (def- vrope-d-loop ((hc int) (hs int) (base-off i64) (r i64) (col i64) (half i64) (qtr i64) (d i64)) -> i64 !ffi
+    (if (fx>= d qtr)
+      0
+      (let* ((invf (/ 1.0 (cu/c-pow 10000.0 (/ (* 2.0 (f64 d)) (f64 half)))))
+             (ar (* (f64 r) invf)) (ac (* (f64 col) invf))
+             (o1 (fx* (fx+ base-off d) 4))
+             (o2 (fx* (fx+ base-off (fx+ qtr d)) 4)))
+        (ffi-write-f32 hc o1 (cu/c-cos ar)) (ffi-write-f32 hs o1 (cu/c-sin ar))
+        (ffi-write-f32 hc o2 (cu/c-cos ac)) (ffi-write-f32 hs o2 (cu/c-sin ac))
+        (vrope-d-loop hc hs base-off r col half qtr (fx+ d 1)))))
+
+  (def- vrope-p-loop ((hc int) (hs int) (mgw i64) (half i64) (qtr i64) (p i64) (nv i64)) -> i64 !ffi
+    (if (fx>= p nv)
+      0
+      (let* ((mi (fxshr p 2)) (sub (fxand p 3))
+             (r (fx+ (fx* (fx/ mi mgw) 2) (fxshr sub 1)))
+             (col (fx+ (fx* (fxmod mi mgw) 2) (fxand sub 1))))
+        (vrope-d-loop hc hs (fx* p half) r col half qtr 0)
+        (vrope-p-loop hc hs mgw half qtr (fx+ p 1) nv))))
+
+  ;; Builds or retrieves cached Qwen3-VL 2D Vision RoPE tables for (gh, gw) in O(1) growable hash cache.
+  (def ae-ensure-vit-rope-2d ((eng int) (gh i64) (gw i64)) -> i64 !ffi
+    (if (not (fx= (ffi-read-i32 eng (ENG_POISON)) 0))
+      (cu/AE_ERR_ENGINE_POISONED)
+      (let* ((key (fxor (fxshl gh 32) gw))
+           (arr0 (ffi-read-u64 eng (ENG_VROPE_ARR)))
+           (cap0 (ffi-read-i64 eng (ENG_VROPE_CAP)))
+           (hit (if (or (= arr0 0) (fx<= cap0 0))
+                  0
+                  (let* ((mask0 (fx- cap0 1))
+                         (e (probe-vrope arr0 mask0 (fxand (vrope-hash gh gw) mask0) key)))
+                    (if (and (= (ffi-read-u64 e 0) key) (not (= (ffi-read-u64 e 8) 0)) (not (= (ffi-read-u64 e 16) 0))) e 0)))))
+      (if (not (= hit 0))
+        (progn
+          (ffi-write-u64 eng (ENG_VCOS2D) (ffi-read-u64 hit 8))
+          (ffi-write-u64 eng (ENG_VSIN2D) (ffi-read-u64 hit 16))
+          (cu/AE_OK))
+        (let* ((nv (fx* gh gw))
+               (half (fx/ (ffi-read-i32 (+ eng (ENG_CFG)) 112) 2))
+               (qtr (fx/ half 2))
+               (nb (fx* (fx* nv half) 4))
+               (cur-b (ffi-read-i64 eng (ENG_VROPE_BYTES)))
+               (ev-rc
+                 (if (and (fx> cur-b 0) (> (+ cur-b (fx* nb 2)) (VROPE_MAX_BYTES)))
+                   (let ((scmp (ffi-read-u64 eng (ENG_SCMP))))
+                     (if (or (= scmp 0) (not (fx= (cu/cu-stream-sync scmp) 0)))
+                       (cu/AE_ERR_CUDA)
+                       (ae-free-vrope-cache eng)))
+                   (cu/AE_OK))))
+          (if (not (fx= ev-rc (cu/AE_OK)))
+            ev-rc
+            (let ((arr1 (ensure-vrope-table eng)))
+              (if (= arr1 0)
+                (cu/AE_ERR_OOM)
+                (let* ((cap1 (ffi-read-i64 eng (ENG_VROPE_CAP)))
+                       (mask1 (fx- cap1 1))
+                       (hc (ffi-alloc-buf nb))
+                       (hs (ffi-alloc-buf nb)))
+                  (vrope-p-loop hc hs (fx/ gw 2) half qtr 0 nv)
+                  (let ((dc (cu/cu-alloc nb)) (ds (cu/cu-alloc nb)))
+                    (if (or (= dc 0) (= ds 0))
+                      (progn (cu/cu-free dc) (cu/cu-free ds) (ffi-free-buf hc nb) (ffi-free-buf hs nb) (cu/AE_ERR_OOM))
+                      (let ((r1 (cu/cu-htod dc hc nb)) (r2 (cu/cu-htod ds hs nb))
+                            (r3 (cu/cu-default-stream-sync)))
+                        (ffi-free-buf hc nb) (ffi-free-buf hs nb)
+                        (if (or (not (fx= r1 0)) (not (fx= r2 0)) (not (fx= r3 0)))
+                          (progn (cu/cu-free dc) (cu/cu-free ds) (cu/AE_ERR_CUDA))
+                          (let ((ent (probe-vrope arr1 mask1 (fxand (vrope-hash gh gw) mask1) key)))
+                            (if (and (= (ffi-read-u64 ent 0) key)
+                                     (or (not (= (ffi-read-u64 ent 8) 0)) (not (= (ffi-read-u64 ent 16) 0))))
+                              (progn (cu/cu-free dc) (cu/cu-free ds) (cu/AE_ERR_CUDA))
+                              (progn
+                                (ffi-write-u64 ent 0 key) (ffi-write-u64 ent 8 dc) (ffi-write-u64 ent 16 ds)
+                                (ffi-write-i64 eng (ENG_VROPE_N) (fx+ (ffi-read-i64 eng (ENG_VROPE_N)) 1))
+                                (ffi-write-i64 eng (ENG_VROPE_BYTES) (fx+ (ffi-read-i64 eng (ENG_VROPE_BYTES)) (fx* nb 2)))
+                                (ffi-write-u64 eng (ENG_VCOS2D) dc) (ffi-write-u64 eng (ENG_VSIN2D) ds)
+                                (cu/AE_OK)))))))))))))))))
+
+  ;; Frees n consecutive u64 device pointers starting at ptr+off and zeros them.
+  (def- free-dptrs ((ptr int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((p (ffi-read-u64 ptr (fx* i 8))))
+        (if (not (= p 0)) (progn (cu/cu-free p) (ffi-write-u64 ptr (fx* i 8) 0)))
+        (free-dptrs ptr (fx+ i 1) n))))
+
+  ;; Frees all model weights so a failed load can be retried cleanly.
+  (def ae-free-weights ((eng int)) -> i64 !ffi
+    (if (= eng 0)
+      0
+      (let ((nl (ffi-read-i32 (+ eng (ENG_CFG)) 40))
+            (vd (ffi-read-i32 (+ eng (ENG_CFG)) 96))
+            (lm (ffi-read-u64 eng (ENG_LM_ARR)))
+            (vit (ffi-read-u64 eng (ENG_VIT_ARR))))
+        (free-dptrs (+ eng (ENG_TOK_EMB)) 0 6)
+        (if (not (= lm 0))
+          (progn
+            (free-dptrs lm 0 (fx* nl 22))
+            (cu/c-free lm)
+            (ffi-write-u64 eng (ENG_LM_ARR) 0)))
+        (free-dptrs (+ eng (ENG_VP_W)) 0 5)
+        (free-dptrs (+ eng (ENG_VMAIN_MRG)) 0 6)
+        (free-dptrs (+ eng (ENG_VDS_MRG)) 0 18)
+        (if (not (= vit 0))
+          (progn
+            (free-dptrs vit 0 (fx* vd 12))
+            (cu/c-free vit)
+            (ffi-write-u64 eng (ENG_VIT_ARR) 0)))
+        ;; Note: w_q/w_k/w_v share one allocation rooted at w_q (+8), b_q/b_k/b_v at b_q (+16)
+        (let ((mh (+ eng (ENG_VMAP_HEAD))))
+          (cu/cu-free (ffi-read-u64 mh 0))
+          (cu/cu-free (ffi-read-u64 mh 8))
+          (cu/cu-free (ffi-read-u64 mh 16))
+          (free-dptrs (+ mh 56) 0 8)
+          (cu/c-memset mh 0 (MAP_HEAD_BYTES)))
+        (ffi-write-u64 eng (ENG_WBYTES) (ffi-read-u64 eng (ENG_WBYTES_BASE)))
+        0))))
