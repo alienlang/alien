@@ -1181,27 +1181,37 @@ static void test_guard_vec_delete_and_ancestry(const char *tmpdir) {
     AdmStore st32, st33;
     CHECK(adm_store_init(&st32, root32, cdir) == ADM_OK, "b13: init 32-level root");
     st32.faults.override_class = ADM_DUR_CLASS_TERM;
-    CHECK(adm_store_create_edition(&st32, "ok32", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_OK,
-          "b13: 32-level ancestry climb reaches container and succeeds");
-    CHECK(st32.ancestry_flushed_class == ADM_DUR_CLASS_TERM, "b13: 32-level marks ancestry flushed");
+    CHECK(adm_store_create_edition(&st32, "ok32", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_OK &&
+          st32.ancestry_flushed_class == ADM_DUR_CLASS_TERM, "b13: 32-level ancestry climb");
+    AdmStoreHandle h2;
+    CHECK(adm_store_open_edition(&st32, "ok32", &oo, &h2) == ADM_OK, "w5a: open ok32");
+    size_t lcnt = 99u; h2.cached_eng_valid = true; h2.cached_eng_cnt = 0u;
+    CHECK(adm_store_handle_list_engine_files(&h2, NULL, 0u, &lcnt) == ADM_OK && lcnt == 0u, "w5a: empty-cache list NULL cap=0");
+    uint8_t wh[64], wf[16], rb[80]; memset(wh, 0x5A, sizeof(wh)); memset(wf, 0xA5, sizeof(wf));
+    size_t got = 0u; uint64_t lsz = 0u;
+    CHECK(adm_store_handle_write_file(&h2, "log-2.adml", 0u, wh, sizeof(wh), true) == ADM_OK &&
+          adm_store_handle_append_log(&h2, 2u, 1u, wf, sizeof(wf)) == ADM_OK &&
+          adm_store_handle_file_size(&h2, "log-2.adml", &lsz) == ADM_OK && lsz == 80u &&
+          adm_store_handle_read_file(&h2, "log-2.adml", 0u, rb, 80u, &got) == ADM_OK && got == 80u &&
+          memcmp(rb, wh, 64u) == 0 && memcmp(rb + 64u, wf, 16u) == 0, "w5a: WAL rotate append preserves header");
+    CHECK(mkdirat(h2.ed_fd, "seg-999-0.adms", 0700) == 0 &&
+          adm_store_handle_write_file(&h2, "seg-999-0.adms", 0u, wf, 4u, false) == ADM_ERR_PERSIST_FAILED &&
+          adm_store_handle_read_file(&h2, "seg-999-0.adms", 0u, rb, 4u, &got) == ADM_ERR_CORRUPT, "w5a: cache_get_fd EISDIR");
+    (void)unlinkat(h2.ed_fd, "seg-999-0.adms", AT_REMOVEDIR); adm_store_handle_close(&h2);
     CHECK(adm_store_destroy_name(&st32, "ok32") == ADM_OK, "b13: destroy ok32");
     adm_store_destroy(&st32);
 
     CHECK(adm_store_init(&st33, root33, cdir) == ADM_OK, "b13: init 33-level root");
     st33.faults.override_class = ADM_DUR_CLASS_TERM;
-    CHECK(adm_store_create_edition(&st33, "deep33a", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED,
-          "b13: 33-level ancestry climb hits cap and fails closed with PERSIST_FAILED");
-    CHECK(st33.ancestry_flushed_class == 0u, "b13: 33-level failure does not mark ancestry flushed");
-    CHECK(adm_store_create_edition(&st33, "deep33b", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED,
-          "b13: second 33-level create still fails closed");
-    CHECK(st33.ancestry_flushed_class == 0u, "b13: ancestry_flushed_class remains 0");
+    CHECK(adm_store_create_edition(&st33, "deep33a", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED &&
+          st33.ancestry_flushed_class == 0u &&
+          adm_store_create_edition(&st33, "deep33b", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED &&
+          st33.ancestry_flushed_class == 0u, "b13: 33-level ancestry cap fails closed");
     adm_store_destroy(&st33); free(slot);
 }
 
 static void test_store_mountinfo_and_guard_regressions(const char *tmpdir) {
-    test_guard_manifest_hardlinks(tmpdir);
-    test_guard_mountinfo_caps(tmpdir);
-    test_guard_vec_delete_and_ancestry(tmpdir);
+    test_guard_manifest_hardlinks(tmpdir); test_guard_mountinfo_caps(tmpdir); test_guard_vec_delete_and_ancestry(tmpdir);
 }
 
 static void test_wave2a_pure_aln_exports(void) {
@@ -1279,30 +1289,15 @@ static void test_wave2a_pure_aln_exports(void) {
 
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
-    if (mkdtemp(tmpdir) == NULL) {
-        fprintf(stderr, "[FAIL] mkdtemp failed\n");
-        return 1;
-    }
-    test_codecs();
-    test_mountinfo_class();
-    test_six_edition_states(tmpdir);
-    test_lifecycle_and_quarantines(tmpdir);
-    test_none_symlinks_overflow(tmpdir);
-    test_oversized_manifest_and_dir_binding(tmpdir);
-    test_stable_evidence_and_unreadable_adme_log(tmpdir);
-    test_448_segments_lru(tmpdir);
-    test_storage_hardening_regressions(tmpdir);
-    test_admission_trap_and_bridge(tmpdir);
-    test_fifo_nonblocking_rejection(tmpdir);
-    test_store_boundary_and_recovery_regressions(tmpdir);
-    test_store_mountinfo_and_guard_regressions(tmpdir);
-    test_wave2a_pure_aln_exports();
-    rm_rf_dir(tmpdir);
-
-    if (g_fails != 0) {
-        fprintf(stderr, "[FAIL] c_store_conformance_test: %d/%d checks failed\n", g_fails, g_checks);
-        return 1;
-    }
+    if (mkdtemp(tmpdir) == NULL) { fprintf(stderr, "[FAIL] mkdtemp failed\n"); return 1; }
+    test_codecs(); test_mountinfo_class(); test_six_edition_states(tmpdir);
+    test_lifecycle_and_quarantines(tmpdir); test_none_symlinks_overflow(tmpdir);
+    test_oversized_manifest_and_dir_binding(tmpdir); test_stable_evidence_and_unreadable_adme_log(tmpdir);
+    test_448_segments_lru(tmpdir); test_storage_hardening_regressions(tmpdir);
+    test_admission_trap_and_bridge(tmpdir); test_fifo_nonblocking_rejection(tmpdir);
+    test_store_boundary_and_recovery_regressions(tmpdir); test_store_mountinfo_and_guard_regressions(tmpdir);
+    test_wave2a_pure_aln_exports(); rm_rf_dir(tmpdir);
+    if (g_fails != 0) { fprintf(stderr, "[FAIL] c_store_conformance_test: %d/%d checks failed\n", g_fails, g_checks); return 1; }
     printf("[PASS] c_store_conformance_test (%d checks, 0 failures)\n", g_checks);
     return 0;
 }
