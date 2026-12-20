@@ -1,61 +1,49 @@
 // examples/alien_browser/web/browser_wasm_host.mjs
 // Zero-import Wasm32 bridge (AlienWasm), 4-tier module validators, and 64 MiB imgdec sandbox callers.
 
-const TE = new TextEncoder(), TD = new TextDecoder();
-const SLOTS = ["frame", "json", "pcm", "imgScratch"];
-
+const TE = new TextEncoder(), TD = new TextDecoder(), SLOTS = ["frame", "json", "pcm", "imgScratch"];
 class Ptr { constructor(v) { this.v = v; } }
 const toWasmArg = (x) => (x instanceof Ptr ? x.v : typeof x === "bigint" ? x : BigInt(Math.trunc(Number(x) || 0)));
 
 export class AlienWasm {
   constructor(exports) {
-    this.e = exports;
-    this.resetGen = 0;
-    this.onFatal = this.img = null;
+    this.e = exports; this.resetGen = 0; this.onFatal = this.img = null;
     for (const k of SLOTS) this[k] = { ptr: 0, cap: 0 };
   }
-
   memoryBytes() { return this.e.memory.buffer.byteLength; }
-
+  _alloc(cap, throwErr) {
+    let ptr = 0;
+    try { ptr = this.e.alien_wasm_alloc(cap); } catch (err) { this.recover(String(err)); if (throwErr) throw new Error("alien_wasm_alloc failed"); return 0; }
+    if (!ptr) { this.recover("out of memory"); if (throwErr) throw new Error("alien_wasm_alloc failed"); }
+    return ptr;
+  }
   ensure(slot, need) {
     if (slot.cap >= need && slot.ptr) return slot;
     if (slot.ptr) { try { this.e.alien_wasm_free(slot.ptr, slot.cap); } catch {} }
     slot.ptr = slot.cap = 0;
-    const cap = Math.max(need, 65536);
-    let ptr = 0;
-    try { ptr = this.e.alien_wasm_alloc(cap); } catch (err) { this.recover(String(err)); return slot; }
-    if (!ptr) { this.recover("out of memory"); return slot; }
-    slot.ptr = ptr; slot.cap = cap;
+    const cap = Math.max(need, 65536), ptr = this._alloc(cap, false);
+    if (ptr) { slot.ptr = ptr; slot.cap = cap; }
     return slot;
   }
-
   put(bytes) {
-    const n = bytes.length, alloc = Math.max(1, n);
-    let ptr = 0;
-    try { ptr = this.e.alien_wasm_alloc(alloc); } catch (err) { this.recover(String(err)); throw new Error("alien_wasm_alloc failed"); }
-    if (!ptr) { this.recover("out of memory"); throw new Error("alien_wasm_alloc failed"); }
+    const n = bytes.length, alloc = Math.max(1, n), ptr = this._alloc(alloc, true);
     if (n) new Uint8Array(this.e.memory.buffer, ptr, n).set(bytes);
     return [ptr, n, alloc];
   }
-
   free(a) { if (a?.[0]) { try { this.e.alien_wasm_free(a[0], a[2]); } catch {} } }
-
   lastError() {
     const raw = Number(this.e.alien_last_error ? this.e.alien_last_error() : 0);
     if (!Number.isFinite(raw) || raw === 0) return "";
     const base = raw >>> 0, buf = this.e.memory.buffer;
     if (base >= buf.byteLength) return "";
     const u = new Uint8Array(buf, base, Math.min(4096, buf.byteLength - base));
-    let n = 0;
-    while (n < u.length && u[n]) n++;
+    let n = 0; while (n < u.length && u[n]) n++;
     return TD.decode(u.subarray(0, n));
   }
-
   _invoke(fn, big, slot) {
     try { return { ok: true, n: Number(fn(...big, slot.ptr, BigInt(slot.cap))) }; }
     catch (err) { this.recover(String(err)); return { ok: false, error: String(err) }; }
   }
-
   call(fnName, args, slot, minCap, retryOnResize, maxResize = 67108864, checkZeroErr = true) {
     const fn = this.e[fnName];
     if (!fn) throw new Error(`missing export ${fnName}`);
@@ -75,13 +63,9 @@ export class AlienWasm {
       if (!r.ok) return { n: -1, error: r.error };
       n = r.n;
     }
-    if (checkZeroErr && n === 0) {
-      const msg = this.lastError();
-      if (msg) { this.recover(msg); return { n: -1, error: msg }; }
-    }
+    if (checkZeroErr && n === 0) { const msg = this.lastError(); if (msg) { this.recover(msg); return { n: -1, error: msg }; } }
     return { n };
   }
-
   recover(msg) {
     console.warn("[alien_browser.wasm]", msg);
     this.img = null;
@@ -92,28 +76,26 @@ export class AlienWasm {
     }
     if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
   }
-
+  _view(slot, n) {
+    if (n < 0 || n > slot.cap) return null;
+    const base = slot.ptr >>> 0, buf = this.e.memory.buffer;
+    return base + n <= buf.byteLength ? new Uint8Array(buf, base, n) : null;
+  }
   callRawBytes(fnName, args, slot, needCap, maxResizeCap = 0) {
     if (!this.e[fnName]) return null;
     const r = this.call(fnName, args, slot, Math.max(1024, needCap), maxResizeCap > 0, maxResizeCap, false);
-    if (r.n < 0 || r.n > slot.cap) return null;
-    const base = slot.ptr >>> 0, buf = this.e.memory.buffer;
-    return base + r.n <= buf.byteLength ? new Uint8Array(buf, base, r.n).slice() : null;
+    const v = this._view(slot, r.n);
+    return v ? v.slice() : null;
   }
-
   callText(fnName, args, minCap = 65536, maxResizeCap = 4194304) {
     const raw = this.callRawBytes(fnName, args, this.json, minCap, maxResizeCap);
     return raw ? TD.decode(raw) : null;
   }
-
   callJson(fnName, args, retry = true) {
-    const r = this.call(fnName, args, this.json, 262144, retry);
-    if (r.n < 0 || r.n > this.json.cap) return null;
-    const base = this.json.ptr >>> 0, buf = this.e.memory.buffer;
-    if (base + r.n > buf.byteLength) return null;
-    try { return JSON.parse(TD.decode(new Uint8Array(buf, base, r.n))); } catch { return null; }
+    const r = this.call(fnName, args, this.json, 262144, retry), v = this._view(this.json, r.n);
+    if (!v) return null;
+    try { return JSON.parse(TD.decode(v)); } catch { return null; }
   }
-
   withStrings(strs, fn) {
     const allocs = [];
     try {
@@ -121,23 +103,24 @@ export class AlienWasm {
       return fn(...allocs.map((a) => [new Ptr(a[0]), BigInt(a[1])]));
     } finally { for (let i = allocs.length - 1; i >= 0; i--) this.free(allocs[i]); }
   }
-
+  callStrJson(fn, strs, extra = [], retry = true) { return this.withStrings(strs, (...p) => this.callJson(fn, [...p.flat(), ...extra], retry)); }
+  callStrText(fn, strs, extra = [], min = 65536, max = 4194304) { return this.withStrings(strs, (...p) => this.callText(fn, [...p.flat(), ...extra], min, max)); }
+  callStrRaw(fn, strs, extra = [], slot = this.json, min = 4096, max = 0) { return this.withStrings(strs, (...p) => this.callRawBytes(fn, [...p.flat(), ...extra], slot, min, max)); }
+  callStrRc(fn, strs, extra = []) { return this.withStrings(strs, (...p) => Number(this.e[fn](...[...p.flat(), ...extra].map(toWasmArg)))); }
   frameView(len) { return new Uint8ClampedArray(this.e.memory.buffer, this.frame.ptr, len); }
-
   frameImage(w, h) {
     const c = this.img, buf = this.e.memory.buffer;
     if (c && c.buf === buf && c.ptr === this.frame.ptr && c.w === w && c.h === h) return c.data;
-    const data = new ImageData(new Uint8ClampedArray(buf, this.frame.ptr, w * h * 4), w, h);
-    this.img = { buf, ptr: this.frame.ptr, w, h, data };
-    return data;
+    return (this.img = { buf, ptr: this.frame.ptr, w, h, data: new ImageData(new Uint8ClampedArray(buf, this.frame.ptr, w * h * 4), w, h) }).data;
   }
 }
 
 export const REQUIRED_WEB_EXPORTS = ["alien_wasm_alloc", "alien_wasm_free", "browser_render_web_rgba", "browser_web_status_json", "browser_web_put_image_rgba"];
 export const REQUIRED_WEB_V18_EXPORTS = [...REQUIRED_WEB_EXPORTS, "browser_web_prepare_commit_frame", "browser_web_finalize_commit_frame", "browser_web_abort_frame"];
 export const REQUIRED_MEDIA_EXPORTS = [
-  "alien_wasm_alloc", "alien_wasm_free", "browser_media_load_pdf_json", "browser_media_decode_audio_json",
-  "browser_media_decode_audio_pcm", "browser_media_decode_image_rgba", "browser_media_decode_data_uri_rgba",
+  "alien_wasm_alloc", "alien_wasm_free", "browser_media_load_pdf_json",
+  "browser_media_decode_audio_json", "browser_media_decode_audio_pcm",
+  "browser_media_decode_image_rgba", "browser_media_decode_data_uri_rgba",
 ];
 export const REQUIRED_JS_EXPORTS = ["alien_wasm_alloc", "alien_wasm_free", "browser_js_version", "browser_js_exec_page_json", "browser_js_eval_repl_json"];
 
@@ -151,14 +134,12 @@ export async function tryCompileAndValidateWebWasm(buf, requiredExports = REQUIR
     return { mod, inst: await WebAssembly.instantiate(mod, {}) };
   } catch { return null; }
 }
-
 export const tryCompileAndValidateMediaWasm = (buf) => tryCompileAndValidateWebWasm(buf, REQUIRED_MEDIA_EXPORTS);
 export const tryCompileAndValidateJsWasm = (buf) => tryCompileAndValidateWebWasm(buf, REQUIRED_JS_EXPORTS);
 
 export function putImageRgbaOnWasm(w, url, width, height, rgbaBytes) {
   if (!w?.e?.browser_web_put_image_rgba || !width || !height || rgbaBytes?.length !== width * height * 4) return -1;
-  return w.withStrings([url, rgbaBytes], (u, r) =>
-    Number(w.e.browser_web_put_image_rgba(u[0].v, u[1], BigInt(width), BigInt(height), r[0].v, r[1])));
+  return w.withStrings([url, rgbaBytes], (u, r) => Number(w.e.browser_web_put_image_rgba(u[0].v, u[1], BigInt(width), BigInt(height), r[0].v, r[1])));
 }
 
 export const isInlineMediaDataUri = (item) =>
@@ -168,19 +149,16 @@ function decodeImageViaWasm(w, prefix, maxDim, bytes, isDataUri) {
   const fnName = `${prefix}${isDataUri ? "decode_data_uri_rgba" : "decode_image_rgba"}`;
   if (!w?.e?.[fnName]) return null;
   w.imgScratch ||= { ptr: 0, cap: 0 };
-  const raw = w.withStrings([bytes], (b) =>
-    w.callRawBytes(fnName, isDataUri ? [...b] : [...b, BigInt(maxDim)], w.imgScratch, 262144, 16777280));
+  const raw = w.callStrRaw(fnName, [bytes], isDataUri ? [] : [BigInt(maxDim)], w.imgScratch, 262144, 16777280);
   if (!raw || raw.length < 12) return null;
   const dv = new DataView(raw.buffer, raw.byteOffset, 8), iw = dv.getUint32(0, true), ih = dv.getUint32(4, true), need = iw * ih * 4;
-  return iw >= 1 && ih >= 1 && iw <= maxDim && ih <= maxDim && iw * ih <= 4194304 && raw.length === 8 + need
-    ? { w: iw, h: ih, rgba: raw.subarray(8, 8 + need) } : null;
+  return iw >= 1 && ih >= 1 && iw <= maxDim && ih <= maxDim && iw * ih <= 4194304 && raw.length === 8 + need ? { w: iw, h: ih, rgba: raw.subarray(8, 8 + need) } : null;
 }
 
 export const decodeImageViaImgdecWasm = (iw, bytes, isDataUri) => decodeImageViaWasm(iw, "browser_imgdec_", 2048, bytes, isDataUri);
 export const decodeImageViaMediaWasm = (mw, bytes, isDataUri) => decodeImageViaWasm(mw, "browser_media_", 4096, bytes, isDataUri);
-
 export function extractInlineMediaViaImgdecWasm(iw, htmlStr, maxItems = 24) {
   if (!iw?.e?.browser_imgdec_inline_media_json || typeof htmlStr !== "string" || !htmlStr) return [];
-  const res = iw.withStrings([htmlStr], (h) => iw.callJson("browser_imgdec_inline_media_json", [...h, BigInt(maxItems)]));
+  const res = iw.callStrJson("browser_imgdec_inline_media_json", [htmlStr], [BigInt(maxItems)]);
   return Array.isArray(res) ? res.slice(0, maxItems) : [];
 }
