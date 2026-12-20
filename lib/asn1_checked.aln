@@ -1,0 +1,791 @@
+;;; Pure, checked ITU-T X.690 ASN.1 DER wire validator and canonical encoders
+;;; (`--caps none --strict-types`).
+;;; Bounded iterative validation on `u8-vec` (`O(1)` call stack on Wasm32 `--wasm-no-tail-call`):
+;;; - Zero-alloc validation: `asn1-validate-into` and `asn1-validate-with-stack` reuse a
+;;;   caller-owned affine `!i64-vec` stack; `asn1-validate` and `asn1-valid?` allocate one
+;;;   stack vector (`4 + 4 * max-depth` slots) per call.
+;;; - Strict SET OF mode: when `strict-set` is true, universal `SET` (tag 17) children must
+;;;   appear in non-decreasing lexicographical raw-TLV byte order (ITU-T X.690 §11.6).
+;;; - Complexity: `O(n)` without `strict-set`; `O(n * depth)` (`depth <= 128`) with nested
+;;;   `strict-set` due to raw-TLV slice comparisons at each active SET level.
+;;; - Strict DER X.509 profile limits: 28-bit tag numbers, 31-bit definite minimal lengths
+;;;   (`0..2^31-1`), 9-byte base-128 OID/RELATIVE-OID arcs, and universal tags `1..30`
+;;;   excluding reserved tag `15` (universal tags `0` and `> 30` fail closed).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module asn1_checked
+  (import result :as res)
+  (export Asn1TagRes asn1tagres-p asn1tagres-cls asn1tagres-constructed asn1tagres-tag
+          asn1tagres-next asn1tagres-err
+          Asn1LenRes asn1lenres-p asn1lenres-length asn1lenres-next asn1lenres-err
+          asn1-universal-pc-ok? asn1-scan-tag asn1-scan-len
+          asn1-bool-valid? asn1-int-valid? asn1-bitstring-valid? asn1-null-valid?
+          asn1-oid-valid? asn1-utf8-valid? asn1-printable-char? asn1-printable-valid?
+          asn1-ia5-valid? asn1-days-in-month asn1-utctime-valid? asn1-gentime-valid?
+          asn1-prim-content-valid? asn1-slice-le?
+          asn1-stack-len asn1-validate-into asn1-validate-with-stack asn1-validate asn1-valid?
+          asn1-len-size asn1-encode-len asn1-encode-tlv-hdr asn1-encode-bool
+          asn1-encode-null asn1-i64-content-len asn1-i64-wire-size asn1-encode-i64
+          asn1-encode-len-checked asn1-encode-tlv-hdr-checked asn1-encode-bool-checked
+          asn1-encode-null-checked asn1-encode-i64-checked)
+
+  ;; Decoded ITU-T X.690 DER tag header (`err = 0` valid; `-1` bad bounds, `-2` truncated, `-4` invalid tag/PC).
+  (data Asn1TagRes
+    (Asn1TagRes (cls i64) (constructed bool) (tag i64) (next i64) (err i64)))
+
+  ;; Decoded ITU-T X.690 DER definite length (`err = 0` valid; `-1` bad bounds, `-2` truncated, `-3` len > rem, `-5` non-DER length).
+  (data Asn1LenRes
+    (Asn1LenRes (length i64) (next i64) (err i64)))
+
+  ;; ==========================================================================
+  ;; 1. Overflow-Free Span & Byte/Stack Access Helpers
+  ;; ==========================================================================
+
+  ;; True when `[pos, pos + k)` lies strictly within `[0, n]` without integer overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe slot load from `!i64-vec` stack preserving static bounds for Lean extraction.
+  (def- st-get ((st &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len st))) (i64-vec-ref st i) 0))
+
+  ;; Safe slot store into affine `!i64-vec` stack preserving static bounds for Lean extraction.
+  (def- st-set ((st !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len st))) (i64-vec-set st i v) st))
+
+  ;; Write result code `res` into slot 0 of affine `!i64-vec` stack when non-empty.
+  (def- st-ret ((st !i64-vec) (res i64)) -> !i64-vec
+    (if (> (i64-vec-len st) 0) (st-set st 0 res) st))
+
+  ;; ==========================================================================
+  ;; 2. ITU-T X.690 DER Tag & Definite Minimal Length Scanners
+  ;; ==========================================================================
+
+  ;; True when class/tag/constructed bit obeys ITU-T X.690 §10.2 & X.680 Table 1 universal rules
+  ;; (strict DER X.509 profile: universal tags 1..30 excluding reserved 15; tags 0 and > 30 fail closed).
+  (def asn1-universal-pc-ok? ((cls i64) (tag i64) (pc bool)) -> bool
+    (cond
+      ((not (= cls 0)) t)
+      ((= tag 0) nil)
+      ((or (< tag 0) (= tag 15) (> tag 30)) nil)
+      ((or (= tag 8) (= tag 11) (= tag 16) (= tag 17) (= tag 29)) (if pc t nil))
+      (t (if pc nil t))))
+
+  ;; Scan 1..4 high-tag-number octets starting at `buf[pos..end)`, enforcing minimal form and max tag 2^28 - 1.
+  (def- scan-high-tag-next ((buf u8-vec) (pos i64) (end i64) (cls i64) (pc bool)) -> i64
+    (if (>= pos end)
+      -2
+      (let ((b1 (get-u8 buf pos)))
+        (cond
+          ((= b1 128) -4)
+          ((< b1 128)
+           (if (and (>= b1 31) (asn1-universal-pc-ok? cls b1 pc)) (+ pos 1) -4))
+          ((>= (+ pos 1) end) -2)
+          (t
+           (let ((b2 (get-u8 buf (+ pos 1)))
+                 (a1 (- b1 128)))
+             (cond
+               ((< b2 128)
+                (if (asn1-universal-pc-ok? cls (+ (* a1 128) b2) pc) (+ pos 2) -4))
+               ((>= (+ pos 2) end) -2)
+               (t
+                (let ((b3 (get-u8 buf (+ pos 2)))
+                      (a2 (+ (* a1 128) (- b2 128))))
+                  (cond
+                    ((< b3 128)
+                     (if (asn1-universal-pc-ok? cls (+ (* a2 128) b3) pc) (+ pos 3) -4))
+                    ((>= (+ pos 3) end) -2)
+                    (t
+                     (let ((b4 (get-u8 buf (+ pos 3)))
+                           (a3 (+ (* a2 128) (- b3 128))))
+                       (if (and (< b4 128) (asn1-universal-pc-ok? cls (+ (* a3 128) b4) pc))
+                         (+ pos 4)
+                         -4)))))))))))))
+
+  ;; Decode 1..4 high-tag-number octets starting at `buf[pos..end)`.
+  (def- scan-high-tag-val ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (if (>= pos end)
+      0
+      (let ((b1 (get-u8 buf pos)))
+        (if (< b1 128)
+          b1
+          (let ((a1 (- b1 128))
+                (b2 (get-u8 buf (+ pos 1))))
+            (if (< b2 128)
+              (+ (* a1 128) b2)
+              (let ((a2 (+ (* a1 128) (- b2 128)))
+                    (b3 (get-u8 buf (+ pos 2))))
+                (if (< b3 128)
+                  (+ (* a2 128) b3)
+                  (+ (* (+ (* a2 128) (- b3 128)) 128) (get-u8 buf (+ pos 3)))))))))))
+
+  ;; Zero-alloc DER tag scanner returning exact next offset (`>= 0`) or error (`-1/-2/-4`).
+  (def- scan-tag-next ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) -1)
+      ((= pos end) -2)
+      (t
+       (let* ((b0 (get-u8 buf pos))
+              (cls (/ b0 64))
+              (pc (= (mod (/ b0 32) 2) 1))
+              (low (mod b0 32)))
+         (if (< low 31)
+           (if (asn1-universal-pc-ok? cls low pc) (+ pos 1) -4)
+           (scan-high-tag-next buf (+ pos 1) end cls pc))))))
+
+  ;; Decode tag number of a validated DER tag at `buf[pos..end)`.
+  (def- scan-tag-val ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (let ((low (mod (get-u8 buf pos) 32)))
+      (if (< low 31) low (scan-high-tag-val buf (+ pos 1) end))))
+
+  ;; Scan an ITU-T X.690 DER tag at `buf[pos..end)`, rejecting non-minimal/truncated/bad-PC tags.
+  (def asn1-scan-tag ((buf u8-vec) (pos i64) (end i64)) -> Asn1TagRes
+    (let ((nx (scan-tag-next buf pos end)))
+      (if (< nx 0)
+        (Asn1TagRes 0 nil 0 -1 nx)
+        (let ((b0 (get-u8 buf pos)))
+          (Asn1TagRes (/ b0 64) (= (mod (/ b0 32) 2) 1) (scan-tag-val buf pos end) nx 0)))))
+
+  ;; Decode the integer value of a validated DER definite minimal length starting at `buf[pos]`.
+  (def- scan-len-val ((buf u8-vec) (pos i64)) -> i64
+    (let ((b0 (get-u8 buf pos)))
+      (if (< b0 128)
+        b0
+        (let ((k (- b0 128))
+              (f0 (get-u8 buf (+ pos 1))))
+          (cond
+            ((= k 1) f0)
+            ((= k 2) (+ (* f0 256) (get-u8 buf (+ pos 2))))
+            ((= k 3) (+ (+ (* f0 65536) (* (get-u8 buf (+ pos 2)) 256))
+                        (get-u8 buf (+ pos 3))))
+            (t (+ (+ (+ (* f0 16777216) (* (get-u8 buf (+ pos 2)) 65536))
+                     (* (get-u8 buf (+ pos 3)) 256))
+                  (get-u8 buf (+ pos 4)))))))))
+
+  ;; Zero-alloc DER definite minimal length scanner returning exact content start (`>= 0`) or error (`-1/-2/-3/-5`).
+  (def- scan-len-next ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) -1)
+      ((= pos end) -2)
+      (t
+       (let ((b0 (get-u8 buf pos)))
+         (cond
+           ((< b0 128)
+            (let ((nx (+ pos 1)))
+              (if (> b0 (- end nx)) -3 nx)))
+           ((or (= b0 128) (= b0 255)) -5)
+           (t
+            (let ((k (- b0 128)))
+              (cond
+                ((> k 4) -5)
+                ((< (- end (+ pos 1)) k) -2)
+                (t
+                 (let ((f0 (get-u8 buf (+ pos 1))))
+                   (cond
+                     ((= f0 0) -5)
+                     ((and (= k 4) (>= f0 128)) -5)
+                     (t
+                      (let ((v (scan-len-val buf pos))
+                            (nx (+ (+ pos 1) k)))
+                        (cond
+                          ((< v 128) -5)
+                          ((> v (- end nx)) -3)
+                          (t nx)))))))))))))))
+
+  ;; Scan a DER definite minimal length at `buf[pos..end)`, rejecting indefinite, >4B, non-minimal, and len > rem.
+  (def asn1-scan-len ((buf u8-vec) (pos i64) (end i64)) -> Asn1LenRes
+    (let ((nx (scan-len-next buf pos end)))
+      (if (< nx 0)
+        (Asn1LenRes 0 -1 nx)
+        (Asn1LenRes (scan-len-val buf pos) nx 0))))
+
+  ;; ==========================================================================
+  ;; 3. Universal Primitive Content Validators (Strict ITU-T X.690 DER)
+  ;; ==========================================================================
+
+  ;; Validate DER BOOLEAN content: length 1 and byte strictly 0x00 or 0xFF.
+  (def asn1-bool-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (or (not (= n 1)) (not (check-span (u8-vec-len buf) pos 1)))
+      nil
+      (let ((b (get-u8 buf pos)))
+        (or (= b 0) (= b 255)))))
+
+  ;; Validate DER INTEGER content: length >= 1 and minimal two's-complement representation.
+  (def asn1-int-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((or (< n 1) (not (check-span (u8-vec-len buf) pos n))) nil)
+      ((= n 1) t)
+      (t
+       (let ((b0 (get-u8 buf pos))
+             (b1 (get-u8 buf (+ pos 1))))
+         (and (not (and (= b0 0) (< b1 128)))
+              (not (and (= b0 255) (>= b1 128))))))))
+
+  ;; Validate DER BIT STRING content: unused count in 0..7, unused=0 if len=1, and zero trailing bits.
+  (def asn1-bitstring-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (or (< n 1) (not (check-span (u8-vec-len buf) pos n)))
+      nil
+      (let ((unused (get-u8 buf pos)))
+        (cond
+          ((> unused 7) nil)
+          ((= n 1) (= unused 0))
+          ((= unused 0) t)
+          (t
+           (let ((last (get-u8 buf (+ pos (- n 1)))))
+             (cond
+               ((= unused 1) (= (mod last 2) 0))
+               ((= unused 2) (= (mod last 4) 0))
+               ((= unused 3) (= (mod last 8) 0))
+               ((= unused 4) (= (mod last 16) 0))
+               ((= unused 5) (= (mod last 32) 0))
+               ((= unused 6) (= (mod last 64) 0))
+               (t (= (mod last 128) 0)))))))))
+
+  ;; Validate DER NULL content: length strictly 0 within valid span.
+  (def asn1-null-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (and (= n 0) (check-span (u8-vec-len buf) pos 0)))
+
+  ;; Scan OID base-128 arcs in `buf[pos..end)`, rejecting leading 0x80, >9B arcs, and unterminated arcs.
+  (def- oid-valid-loop ((buf u8-vec) (pos i64) (end i64) (arc-len i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) (= arc-len 0))
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((and (= arc-len 0) (= b 128)) nil)
+           ((< b 128) (oid-valid-loop buf (+ pos 1) end 0 (- rem 1)))
+           ((>= arc-len 8) nil)
+           ((>= (+ pos 1) end) nil)
+           (t (oid-valid-loop buf (+ pos 1) end (+ arc-len 1) (- rem 1))))))))
+
+  ;; Validate DER OBJECT IDENTIFIER content: length >= 1, minimal base-128 arcs <= 9 bytes, terminated.
+  (def asn1-oid-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (or (< n 1) (not (check-span (u8-vec-len buf) pos n)))
+      nil
+      (oid-valid-loop buf pos (+ pos n) 0 n)))
+
+  ;; True when byte `b` is a valid RFC 3629 UTF-8 continuation byte (`0x80..0xBF`).
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (>= b 128) (<= b 191)))
+
+  ;; Validate one RFC 3629 UTF-8 code point at `buf[pos..end)`, returning width `1..4` or `0` on error.
+  (def- utf8-step ((buf u8-vec) (pos i64) (end i64)) -> i64
+    (let ((b0 (get-u8 buf pos)))
+      (cond
+        ((and (>= b0 0) (<= b0 127)) 1)
+        ((and (>= b0 194) (<= b0 223))
+         (if (and (<= (+ pos 2) end) (utf8-cont? (get-u8 buf (+ pos 1)))) 2 0))
+        ((= b0 224)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 160) (<= b1 191)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((or (and (>= b0 225) (<= b0 236)) (and (>= b0 238) (<= b0 239)))
+         (if (and (<= (+ pos 3) end)
+                  (utf8-cont? (get-u8 buf (+ pos 1)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((= b0 237)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 159)))
+                  (utf8-cont? (get-u8 buf (+ pos 2))))
+           3 0))
+        ((= b0 240)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 144) (<= b1 191)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        ((and (>= b0 241) (<= b0 243))
+         (if (and (<= (+ pos 4) end)
+                  (utf8-cont? (get-u8 buf (+ pos 1)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        ((= b0 244)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 143)))
+                  (utf8-cont? (get-u8 buf (+ pos 2)))
+                  (utf8-cont? (get-u8 buf (+ pos 3))))
+           4 0))
+        (t 0))))
+
+  ;; Validate `buf[pos..end)` as strict RFC 3629 UTF-8.
+  (def- utf8-valid-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((or (< pos 0) (> pos end) (>= pos (u8-vec-len buf))) nil)
+      (t
+       (let ((step (utf8-step buf pos end)))
+         (if (<= step 0) nil (utf8-valid-loop buf (+ pos step) end (- rem 1)))))))
+
+  ;; Validate DER UTF8String content against strict RFC 3629 UTF-8.
+  (def asn1-utf8-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (not (check-span (u8-vec-len buf) pos n))
+      nil
+      (utf8-valid-loop buf pos (+ pos n) n)))
+
+  ;; True when byte `b` is in the strict ITU-T X.680 Table 10 PrintableString alphabet.
+  (def asn1-printable-char? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (and (>= b 48) (<= b 57))
+        (= b 32) (= b 39) (= b 40) (= b 41) (= b 43) (= b 44)
+        (= b 45) (= b 46) (= b 47) (= b 58) (= b 61) (= b 63)))
+
+  ;; Loop checking every byte in `buf[pos..end)` against PrintableString.
+  (def- printable-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((not (asn1-printable-char? (get-u8 buf pos))) nil)
+      (t (printable-loop buf (+ pos 1) end (- rem 1)))))
+
+  ;; Validate DER PrintableString content against ITU-T X.680 Table 10.
+  (def asn1-printable-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (not (check-span (u8-vec-len buf) pos n))
+      nil
+      (printable-loop buf pos (+ pos n) n)))
+
+  ;; Loop checking every byte in `buf[pos..end)` is 7-bit ASCII (`0x00..0x7F`).
+  (def- ia5-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((> (get-u8 buf pos) 127) nil)
+      (t (ia5-loop buf (+ pos 1) end (- rem 1)))))
+
+  ;; Validate DER IA5String content (strict 7-bit ASCII `0x00..0x7F`).
+  (def asn1-ia5-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (not (check-span (u8-vec-len buf) pos n))
+      nil
+      (ia5-loop buf pos (+ pos n) n)))
+
+  ;; True when byte `b` is an ASCII decimal digit `'0'..'9'`.
+  (def- digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; Parse two ASCII digits at `buf[pos..pos+2)`, returning `-1` if either byte is non-digit.
+  (def- parse-2d ((buf u8-vec) (pos i64)) -> i64
+    (let ((a (get-u8 buf pos))
+          (b (get-u8 buf (+ pos 1))))
+      (if (and (digit? a) (digit? b)) (+ (* (- a 48) 10) (- b 48)) -1)))
+
+  ;; Return exact Gregorian calendar days in `(year, month)`, or `0` for invalid month.
+  (def asn1-days-in-month ((year i64) (month i64)) -> i64
+    (cond
+      ((or (= month 1) (= month 3) (= month 5) (= month 7) (= month 8) (= month 10) (= month 12)) 31)
+      ((or (= month 4) (= month 6) (= month 9) (= month 11)) 30)
+      ((= month 2)
+       (if (or (and (= (mod year 4) 0) (not (= (mod year 100) 0))) (= (mod year 400) 0)) 29 28))
+      (t 0)))
+
+  ;; Validate Gregorian date and UTC time fields (`mo: 1..12`, `da: 1..days`, `hh: 0..23`, `mi/ss: 0..59`).
+  (def- date-time-ok? ((year i64) (mo i64) (da i64) (hh i64) (mi i64) (ss i64)) -> bool
+    (let ((dim (asn1-days-in-month year mo)))
+      (and (> dim 0) (>= da 1) (<= da dim)
+           (>= hh 0) (<= hh 23) (>= mi 0) (<= mi 59) (>= ss 0) (<= ss 59))))
+
+  ;; Validate strict DER UTCTime (`YYMMDDHHMMSSZ`, 13 bytes, valid calendar date and time).
+  (def asn1-utctime-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((or (not (= n 13)) (not (check-span (u8-vec-len buf) pos 13))) nil)
+      ((not (= (get-u8 buf (+ pos 12)) 90)) nil)
+      (t
+       (let* ((yy (parse-2d buf pos))
+              (mo (parse-2d buf (+ pos 2)))
+              (da (parse-2d buf (+ pos 4)))
+              (hh (parse-2d buf (+ pos 6)))
+              (mi (parse-2d buf (+ pos 8)))
+              (ss (parse-2d buf (+ pos 10))))
+         (if (< yy 0)
+           nil
+           (date-time-ok? (if (< yy 50) (+ 2000 yy) (+ 1900 yy)) mo da hh mi ss))))))
+
+  ;; Loop checking fractional-second digits in `buf[pos..end)` are all ASCII digits `'0'..'9'`.
+  (def- digits-loop ((buf u8-vec) (pos i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((not (digit? (get-u8 buf pos))) nil)
+      (t (digits-loop buf (+ pos 1) end (- rem 1)))))
+
+  ;; Validate strict DER GeneralizedTime (`YYYYMMDDHHMMSS[.frac]Z`, no bare `.` or trailing `0`).
+  (def asn1-gentime-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((or (< n 15) (not (check-span (u8-vec-len buf) pos n))) nil)
+      ((not (= (get-u8 buf (+ pos (- n 1))) 90)) nil)
+      (t
+       (let* ((cc (parse-2d buf pos))
+              (yy (parse-2d buf (+ pos 2)))
+              (mo (parse-2d buf (+ pos 4)))
+              (da (parse-2d buf (+ pos 6)))
+              (hh (parse-2d buf (+ pos 8)))
+              (mi (parse-2d buf (+ pos 10)))
+              (ss (parse-2d buf (+ pos 12))))
+         (cond
+           ((or (< cc 0) (< yy 0)) nil)
+           ((not (date-time-ok? (+ (* cc 100) yy) mo da hh mi ss)) nil)
+           ((= n 15) t)
+           ((< n 17) nil)
+           ((not (= (get-u8 buf (+ pos 14)) 46)) nil)
+           ((= (get-u8 buf (+ pos (- n 2))) 48) nil)
+           (t (digits-loop buf (+ pos 15) (+ pos (- n 1)) (- n 16))))))))
+
+  ;; Dispatch strict X.690 DER primitive content validation for universal tags.
+  (def asn1-prim-content-valid? ((buf u8-vec) (cls i64) (tag i64) (pos i64) (n i64)) -> bool
+    (cond
+      ((not (check-span (u8-vec-len buf) pos n)) nil)
+      ((not (= cls 0)) t)
+      ((= tag 1) (asn1-bool-valid? buf pos n))
+      ((= tag 2) (asn1-int-valid? buf pos n))
+      ((= tag 3) (asn1-bitstring-valid? buf pos n))
+      ((= tag 5) (asn1-null-valid? buf pos n))
+      ((= tag 6) (asn1-oid-valid? buf pos n))
+      ((= tag 10) (asn1-int-valid? buf pos n))
+      ((= tag 12) (asn1-utf8-valid? buf pos n))
+      ((= tag 13) (asn1-oid-valid? buf pos n))
+      ((= tag 19) (asn1-printable-valid? buf pos n))
+      ((= tag 22) (asn1-ia5-valid? buf pos n))
+      ((= tag 23) (asn1-utctime-valid? buf pos n))
+      ((= tag 24) (asn1-gentime-valid? buf pos n))
+      (t t)))
+
+  ;; ==========================================================================
+  ;; 4. Iterative Bounded-Stack DER Container Traversal & SET Ordering
+  ;; ==========================================================================
+
+  ;; Lexicographical bytewise slice comparison loop: true iff `buf[a..a_end) <= buf[b..b_end)`.
+  (def- slice-le-loop ((buf u8-vec) (a i64) (a-end i64) (b i64) (b-end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= a a-end) t)
+      ((= b b-end) nil)
+      ((<= rem 0) nil)
+      (t
+       (let ((ba (get-u8 buf a))
+             (bb (get-u8 buf b)))
+         (cond
+           ((< ba bb) t)
+           ((> ba bb) nil)
+           (t (slice-le-loop buf (+ a 1) a-end (+ b 1) b-end (- rem 1))))))))
+
+  ;; True when `buf[a..a_end) <= buf[b..b_end)` lexicographically (used for DER SET OF ordering).
+  (def asn1-slice-le? ((buf u8-vec) (a i64) (a-end i64) (b i64) (b-end i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< a 0) (< a-end a) (> a-end n) (< b 0) (< b-end b) (> b-end n))
+        nil
+        (let ((la (- a-end a))
+              (lb (- b-end b)))
+          (slice-le-loop buf a a-end b b-end (if (< la lb) la lb))))))
+
+  ;; Required `!i64-vec` stack length for `max-depth` in `1..128` (`4 + 4 * max-depth`), or `-1` if invalid.
+  (def asn1-stack-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 128))
+      (+ 4 (* max-depth 4))
+      -1))
+
+  ;; Write one stack frame `(fend, is-set, ps, pe)` at frame index `d` (`base = 4 + d * 4`).
+  (def- push-frame ((st !i64-vec) (d i64) (fend i64) (is-set i64) (ps i64) (pe i64)) -> !i64-vec
+    (let* ((base (+ 4 (* d 4)))
+           ((s0 !i64-vec) (st-set st base fend))
+           ((s1 !i64-vec) (st-set s0 (+ base 1) is-set))
+           ((s2 !i64-vec) (st-set s1 (+ base 2) ps)))
+      (st-set s2 (+ base 3) pe)))
+
+  ;; True when element `[pos..elem-end)` satisfies parent frame's SET OF ordering (or parent is not a strict SET).
+  (def- set-order-ok? ((buf u8-vec) (st &i64-vec) (base i64) (pos i64) (elem-end i64)) -> bool
+    (let ((is-set (st-get st (+ base 1)))
+          (ps (st-get st (+ base 2))))
+      (if (and (= is-set 1) (>= ps 0))
+        (asn1-slice-le? buf ps (st-get st (+ base 3)) pos elem-end)
+        t)))
+
+  ;; Record element span `[pos..elem-end)` into parent frame when parent is a strict SET.
+  (def- set-record-elem ((st !i64-vec) (base i64) (pos i64) (elem-end i64)) -> !i64-vec
+    (if (= (st-get st (+ base 1)) 1)
+      (st-set (st-set st (+ base 2) pos) (+ base 3) elem-end)
+      st))
+
+  ;; Push a child constructed frame at depth `d`, marking strict SET mode iff `strict-set` and universal SET(17).
+  (def- push-child-frame ((st !i64-vec) (d i64) (elem-end i64) (strict-set bool) (cls i64) (tag i64)) -> !i64-vec
+    (push-frame st d elem-end (if (and strict-set (= cls 0) (= tag 17)) 1 0) -1 -1))
+
+  ;; Record loop continuation state `(0, next-pos, next-depth, next-rem)` into `st[0..3]`.
+  (def- st-cont ((st !i64-vec) (npos i64) (ndepth i64) (nrem i64)) -> !i64-vec
+    (let* (((s0 !i64-vec) (st-set st 0 0))
+           ((s1 !i64-vec) (st-set s0 1 npos))
+           ((s2 !i64-vec) (st-set s1 2 ndepth)))
+      (st-set s2 3 nrem)))
+
+  ;; Execute one step of iterative DER traversal; `st[0] = 0` continues, `> 0` finishes with next offset, `< 0` errors.
+  (def- walk-step ((buf u8-vec) (pos i64) (depth i64) (max-depth i64) (rem-items i64)
+                   (strict-set bool) (st !i64-vec)) -> !i64-vec
+    (let* ((top (- depth 1))
+           (base (+ 4 (* top 4)))
+           (fend (st-get st base)))
+      (cond
+        ((= pos fend)
+         (if (= top 0)
+           (st-ret st pos)
+           (st-cont st pos top rem-items)))
+        ((> pos fend) (st-ret st -3))
+        ((<= rem-items 0) (st-ret st -6))
+        (t
+         (let ((tnext (scan-tag-next buf pos fend)))
+           (if (< tnext 0)
+             (st-ret st tnext)
+             (let ((vpos (scan-len-next buf tnext fend)))
+               (if (< vpos 0)
+                 (st-ret st vpos)
+                 (let* ((b0 (get-u8 buf pos))
+                        (cls (/ b0 64))
+                        (pc (= (mod (/ b0 32) 2) 1))
+                        (tag (scan-tag-val buf pos fend))
+                        (vlen (scan-len-val buf tnext))
+                        (elem-end (+ vpos vlen)))
+                   (if (not (set-order-ok? buf st base pos elem-end))
+                     (st-ret st -7)
+                     (let (((st1 !i64-vec) (set-record-elem st base pos elem-end)))
+                       (cond
+                         ((not pc)
+                          (if (asn1-prim-content-valid? buf cls tag vpos vlen)
+                            (st-cont st1 elem-end depth (- rem-items 1))
+                            (st-ret st1 -8)))
+                         ((>= depth max-depth) (st-ret st1 -9))
+                         (t
+                          (let (((st2 !i64-vec) (push-child-frame st1 depth elem-end strict-set cls tag)))
+                            (st-cont st2 vpos (+ depth 1) (- rem-items 1))))))))))))))))
+
+  ;; Bounded iterative DER traversal loop over active constructed frames (`depth >= 1`).
+  (def- walk-loop ((buf u8-vec) (pos i64) (depth i64) (max-depth i64) (rem-items i64)
+                   (strict-set bool) (st !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((<= depth 0) (st-ret st pos))
+      ((<= fuel 0) (st-ret st -6))
+      (t
+       (let* (((st1 !i64-vec) (walk-step buf pos depth max-depth rem-items strict-set st))
+              (status (st-get st1 0)))
+         (if (= status 0)
+           (walk-loop buf (st-get st1 1) (st-get st1 2) max-depth (st-get st1 3)
+                      strict-set st1 (- fuel 1))
+           st1)))))
+
+  ;; Zero-alloc DER TLV validator reusing caller stack `st`; writes exact next offset (`>= 0`) or error (`< 0`) into `st[0]`.
+  (def asn1-validate-into ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                           (strict-set bool) (st !i64-vec)) -> !i64-vec
+    (if (or (< max-depth 1) (> max-depth 128))
+      (st-ret st -1)
+      (let ((need (asn1-stack-len max-depth)))
+        (if (or (< need 1) (< (i64-vec-len st) need)
+                (< off 0) (<= n 0) (not (check-span (u8-vec-len buf) off n))
+                (< max-items 1) (> max-items 1048576))
+          (st-ret st -1)
+          (let* ((end (+ off n))
+                 (tnext (scan-tag-next buf off end)))
+            (if (< tnext 0)
+              (st-ret st tnext)
+              (let ((vpos (scan-len-next buf tnext end)))
+                (if (< vpos 0)
+                  (st-ret st vpos)
+                  (let* ((b0 (get-u8 buf off))
+                         (cls (/ b0 64))
+                         (pc (= (mod (/ b0 32) 2) 1))
+                         (tag (scan-tag-val buf off end))
+                         (vlen (scan-len-val buf tnext))
+                         (elem-end (+ vpos vlen)))
+                    (if (not pc)
+                      (if (asn1-prim-content-valid? buf cls tag vpos vlen)
+                        (st-ret st elem-end)
+                        (st-ret st -8))
+                      (let* ((is-set (if (and strict-set (= cls 0) (= tag 17)) 1 0))
+                             (eff (if (< max-items n) max-items n))
+                             ((st1 !i64-vec) (push-frame st 0 elem-end is-set -1 -1)))
+                        (walk-loop buf vpos 1 max-depth (- max-items 1)
+                                   strict-set st1 (+ (* 2 eff) 4)))))))))))))
+
+  ;; Zero-alloc DER TLV validator using caller-reused stack `st`; fails closed on invalid depth or undersized stack.
+  (def asn1-validate-with-stack ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                                 (strict-set bool) (st !i64-vec)) -> i64
+    (if (or (< max-depth 1) (> max-depth 128))
+      -1
+      (let ((need (asn1-stack-len max-depth)))
+        (if (or (< need 1) (< (i64-vec-len st) 1) (< (i64-vec-len st) need))
+          -1
+          (let (((st2 !i64-vec) (asn1-validate-into buf off n max-depth max-items strict-set st)))
+            (st-get st2 0))))))
+
+  ;; Validate one DER TLV at `buf[off..off+n)` (allocates one stack per call); returns exact next offset or negative error code.
+  (def asn1-validate ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                      (strict-set bool)) -> i64
+    (if (or (< max-depth 1) (> max-depth 128))
+      -1
+      (let ((need (asn1-stack-len max-depth)))
+        (if (and (>= need 1) (<= need 516))
+          (asn1-validate-with-stack buf off n max-depth max-items strict-set (i64-vec-make need 0))
+          -1))))
+
+  ;; True when `buf[off..off+n)` is one exact complete valid DER TLV with no trailing bytes (allocates one stack per call).
+  (def asn1-valid? ((buf u8-vec) (off i64) (n i64) (max-depth i64) (max-items i64)
+                    (strict-set bool)) -> bool
+    (if (or (< off 0) (<= n 0) (not (check-span (u8-vec-len buf) off n)))
+      nil
+      (let ((res (asn1-validate buf off n max-depth max-items strict-set)))
+        (and (>= res 0) (= res (+ off n))))))
+
+  ;; ==========================================================================
+  ;; 5. Canonical Checked DER Encoders
+  ;; ==========================================================================
+
+  ;; Exact minimal DER definite length byte count (`1..5`) for `n` in `0..2^31-1`, or `0` if invalid.
+  (def asn1-len-size ((n i64)) -> i64
+    (cond
+      ((or (< n 0) (> n 2147483647)) 0)
+      ((< n 128) 1)
+      ((< n 256) 2)
+      ((< n 65536) 3)
+      ((< n 16777216) 4)
+      (t 5)))
+
+  ;; Encode canonical minimal DER definite length `n` into affine `!u8-vec` at `wp`.
+  (def asn1-encode-len ((out !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (let ((sz (asn1-len-size n)))
+      (cond
+        ((or (= sz 0) (not (check-span (u8-vec-len out) wp sz))) out)
+        ((= sz 1) (put-u8 out wp n))
+        ((= sz 2) (put-u8 (put-u8 out wp 129) (+ wp 1) n))
+        ((= sz 3)
+         (let* (((o0 !u8-vec) (put-u8 out wp 130))
+                ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (/ n 256))))
+           (put-u8 o1 (+ wp 2) (mod n 256))))
+        ((= sz 4)
+         (let* (((o0 !u8-vec) (put-u8 out wp 131))
+                ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (/ n 65536)))
+                ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ n 256) 256))))
+           (put-u8 o2 (+ wp 3) (mod n 256))))
+        (t
+         (let* (((o0 !u8-vec) (put-u8 out wp 132))
+                ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (/ n 16777216)))
+                ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ n 65536) 256)))
+                ((o3 !u8-vec) (put-u8 o2 (+ wp 3) (mod (/ n 256) 256))))
+           (put-u8 o3 (+ wp 4) (mod n 256)))))))
+
+  ;; Encode a single-byte DER tag header + minimal definite length at `wp`.
+  (def asn1-encode-tlv-hdr ((out !u8-vec) (wp i64) (tag-byte i64) (content-len i64)) -> !u8-vec
+    (let ((lsz (asn1-len-size content-len)))
+      (if (or (< tag-byte 0) (> tag-byte 255)
+              (= (mod tag-byte 32) 31)
+              (not (asn1-universal-pc-ok? (/ tag-byte 64) (mod tag-byte 32) (= (mod (/ tag-byte 32) 2) 1)))
+              (= lsz 0)
+              (not (check-span (u8-vec-len out) wp (+ 1 lsz))))
+        out
+        (asn1-encode-len (put-u8 out wp tag-byte) (+ wp 1) content-len))))
+
+  ;; Encode a canonical 3-byte DER BOOLEAN (`0x01 0x01 0x00|0xFF`) at `wp`.
+  (def asn1-encode-bool ((out !u8-vec) (wp i64) (v bool)) -> !u8-vec
+    (if (not (check-span (u8-vec-len out) wp 3))
+      out
+      (let* (((o0 !u8-vec) (put-u8 out wp 1))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) 1)))
+        (put-u8 o1 (+ wp 2) (if v 255 0)))))
+
+  ;; Encode a canonical 2-byte DER NULL (`0x05 0x00`) at `wp`.
+  (def asn1-encode-null ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (not (check-span (u8-vec-len out) wp 2))
+      out
+      (put-u8 (put-u8 out wp 5) (+ wp 1) 0)))
+
+  ;; Exact minimal two's-complement DER INTEGER content byte length (`1..8`) for any 61-bit signed `i64`.
+  (def asn1-i64-content-len ((v i64)) -> i64
+    (cond
+      ((and (>= v -128) (<= v 127)) 1)
+      ((and (>= v -32768) (<= v 32767)) 2)
+      ((and (>= v -8388608) (<= v 8388607)) 3)
+      ((and (>= v -2147483648) (<= v 2147483647)) 4)
+      ((and (>= v -549755813888) (<= v 549755813887)) 5)
+      ((and (>= v -140737488355328) (<= v 140737488355327)) 6)
+      ((and (>= v -36028797018963968) (<= v 36028797018963967)) 7)
+      (t 8)))
+
+  ;; Total DER INTEGER TLV wire size (`3..10` bytes) for any 61-bit signed `i64`.
+  (def asn1-i64-wire-size ((v i64)) -> i64
+    (+ 2 (asn1-i64-content-len v)))
+
+  ;; Write `rem` big-endian bytes of non-negative `m` (inverted when `neg` is true) ending at `wp + rem - 1`.
+  (def- write-i64-be-loop ((out !u8-vec) (wp i64) (m i64) (neg bool) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let* ((lo (mod m 256))
+             (b (if neg (- 255 lo) lo))
+             ((o0 !u8-vec) (put-u8 out (+ wp (- rem 1)) b)))
+        (write-i64-be-loop o0 wp (/ m 256) neg (- rem 1)))))
+
+  ;; Encode any 61-bit signed `i64` as a canonical minimal DER INTEGER TLV (`0x02 <len> <bytes>`) at `wp`.
+  (def asn1-encode-i64 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let ((k (asn1-i64-content-len v)))
+      (if (or (< k 1) (> k 8) (not (check-span (u8-vec-len out) wp (+ 2 k))))
+        out
+        (let* (((o0 !u8-vec) (put-u8 out wp 2))
+               ((o1 !u8-vec) (put-u8 o0 (+ wp 1) k))
+               (neg (< v 0))
+               (m (if neg (- -1 v) v)))
+          (write-i64-be-loop o1 (+ wp 2) m neg k)))))
+
+  ;; Checked Result-returning DER definite minimal length emitter failing closed outside `0..2^31-1`.
+  (def asn1-encode-len-checked ((n i64)) -> (res/Result u8-vec str)
+    (let ((sz (asn1-len-size n)))
+      (if (or (< sz 1) (> sz 5))
+        (res/Err "asn1_checked: DER length out of range")
+        (res/Ok (asn1-encode-len (u8-vec-make sz 0) 0 n)))))
+
+  ;; Checked Result-returning single-byte DER TLV header emitter failing closed on invalid tag/PC or length.
+  (def asn1-encode-tlv-hdr-checked ((tag-byte i64) (content-len i64)) -> (res/Result u8-vec str)
+    (let ((lsz (asn1-len-size content-len)))
+      (if (or (< tag-byte 0) (> tag-byte 255)
+              (= (mod tag-byte 32) 31)
+              (not (asn1-universal-pc-ok? (/ tag-byte 64) (mod tag-byte 32) (= (mod (/ tag-byte 32) 2) 1)))
+              (< lsz 1) (> lsz 5))
+        (res/Err "asn1_checked: invalid DER TLV header")
+        (res/Ok (asn1-encode-tlv-hdr (u8-vec-make (+ 1 lsz) 0) 0 tag-byte content-len)))))
+
+  ;; Checked Result-returning canonical 3-byte DER BOOLEAN TLV emitter.
+  (def asn1-encode-bool-checked ((v bool)) -> (res/Result u8-vec str)
+    (res/Ok (asn1-encode-bool (u8-vec-make 3 0) 0 v)))
+
+  ;; Checked Result-returning canonical 2-byte DER NULL TLV emitter.
+  (def asn1-encode-null-checked () -> (res/Result u8-vec str)
+    (res/Ok (asn1-encode-null (u8-vec-make 2 0) 0)))
+
+  ;; Checked Result-returning canonical DER INTEGER TLV emitter for any 61-bit signed `i64`.
+  (def asn1-encode-i64-checked ((v i64)) -> (res/Result u8-vec str)
+    (let ((sz (asn1-i64-wire-size v)))
+      (if (or (< sz 3) (> sz 10))
+        (res/Err "asn1_checked: invalid DER INTEGER wire size")
+        (res/Ok (asn1-encode-i64 (u8-vec-make sz 0) 0 v))))))

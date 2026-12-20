@@ -1,0 +1,399 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked QUIC v1/v2 Wire Codec Lean 4.36.0 proof suite.
+;;; Reads bench/verify/quic_checked/quic_roots.txt, positive-control checks unmutated
+;;; QuicCheckedProof.lean first, then injects 45 strictly non-equivalent planted faults directly
+;;; into temp copies of lib/quic_checked.aln, re-extracts QuicCheckedExtracted via build/alien +
+;;; build/alien-lean, verifies every mutated extraction compiles cleanly, and asserts Lean
+;;; rejects the SPECIFIC pinned target theorem in bench/verify/quic_checked/QuicCheckedProof.lean
+;;; with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/quic_checked/quic_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to 1..16.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
+
+;; Parse optional `--jobs <N>` CLI argument, falling back to `QUIC_MUTANT_JOBS` env var or 12.
+(def- parse-jobs-arg ((args (list str))) -> i64 !exec
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv-or "QUIC_MUTANT_JOBS" "")))
+       (if (fx> (len ev) 0) (clamp-jobs (int ev)) 12)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated QuicCheckedExtracted.olean and verify QuicCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "QuicCheckedExtracted.olean")
+                                  "bench/verify/quic_checked/QuicCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated QuicCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog: 45 strictly non-equivalent planted faults across lib/quic_checked.aln.
+(def- quic-mutants () -> (list (list str))
+  (list
+    (list "Q01_u62_valid_hi_cap" "quic_checked.aln" "quic_u62_valid_iff"
+          "(<= hi 1073741823) (>= lo 0) (<= lo 4294967295))"
+          "(<= hi 1073741824) (>= lo 0) (<= lo 4294967295))")
+    (list "Q02_u62_le_strict_lo" "quic_checked.aln" "quic_u62_le_iff_val"
+          "(or (< ahi bhi) (and (= ahi bhi) (<= alo blo)))"
+          "(or (< ahi bhi) (and (= ahi bhi) (< alo blo)))")
+    (list "Q03_u62_add_fits_carry" "quic_checked.aln" "quic_u62_add_fits_iff_val"
+          "(carry (if (>= lsum 4294967296) 1 0))"
+          "(carry 0)")
+    (list "Q04_u62_le_2p60_eq_lo" "quic_checked.aln" "quic_u62_le_2p60_iff_val"
+          "(or (< hi 268435456) (and (= hi 268435456) (= lo 0)))"
+          "(or (< hi 268435456) (and (= hi 268435456) (<= lo 1)))")
+    (list "Q05_u62_sub_borrow" "quic_checked.aln" "quic_u62_sub_no_underflow"
+          "(- (- ahi bhi) (if (< alo blo) 1 0))"
+          "(- (- ahi bhi) 0)")
+    (list "Q06_varint_sz_64" "quic_checked.aln" "quic_varint_size_u62_classification"
+          "((< lo 64) 1)"
+          "((<= lo 64) 1)")
+    (list "Q07_varint_sz_16384" "quic_checked.aln" "quic_varint_size_u62_classification"
+          "((< lo 16384) 2)"
+          "((<= lo 16384) 2)")
+    (list "Q08_varint_encode_tag2" "quic_checked.aln" "quic_varint_encode_scan_roundtrip"
+          "(put-u8 out wp (+ 64 (/ lo 256)))"
+          "(put-u8 out wp (+ 128 (/ lo 256)))")
+    (list "Q09_varint_nonmin_2b" "quic_checked.aln" "quic_scan_varint_strict_rejects_nonminimal"
+          "((and strict-minimal (< (varint-lo buf pos) 64)) -3)"
+          "((and strict-minimal (< (varint-lo buf pos) 63)) -3)")
+    (list "Q10_varint_nonmin_4b" "quic_checked.aln" "quic_scan_varint_strict_rejects_nonminimal"
+          "((and strict-minimal (< (varint-lo buf pos) 16384)) -3)"
+          "((and strict-minimal (< (varint-lo buf pos) 16383)) -3)")
+    (list "Q11_varint_nonmin_8b" "quic_checked.aln" "quic_scan_varint_strict_rejects_nonminimal"
+          "((and strict-minimal (= (varint-hi buf pos) 0) (< (varint-lo buf pos) 1073741824))"
+          "((and strict-minimal (= (varint-hi buf pos) 0) (< (varint-lo buf pos) 1073741823))")
+    (list "Q12_long_pkt_type_v2" "quic_checked.aln" "quic_long_pkt_type_v1_v2"
+          "(cond ((= raw-type 1) 0) ((= raw-type 2) 1) ((= raw-type 3) 2) (t 3))"
+          "(cond ((= raw-type 1) 1) ((= raw-type 2) 1) ((= raw-type 3) 2) (t 3))")
+    (list "Q13_short_hdr_fixed_bit" "quic_checked.aln" "quic_validate_short_hdr_exact"
+          "((>= b0 128) -4)\n           ((not (= (mod (/ b0 64) 2) 1)) -5)"
+          "((>= b0 128) -4)\n           ((and nil (not (= (mod (/ b0 64) 2) 1))) -5)")
+    (list "Q14_short_hdr_dcid_20" "quic_checked.aln" "quic_validate_short_hdr_exact"
+          "((or (< dcid-len 0) (> dcid-len 20)) -6)"
+          "((or (< dcid-len 0) (> dcid-len 21)) -6)")
+    (list "Q15_long_hdr_fixed_bit" "quic_checked.aln" "quic_validate_long_hdr_rejects_form_fixed_cid"
+          "((not (= (mod (/ b0 64) 2) 1)) (long-hdr-err -5))"
+          "((and nil (not (= (mod (/ b0 64) 2) 1))) (long-hdr-err -5))")
+    (list "Q16_long_hdr_dcid_20" "quic_checked.aln" "quic_validate_long_hdr_rejects_form_fixed_cid"
+          "((> dlen 20) (long-hdr-err -6))"
+          "((> dlen 21) (long-hdr-err -6))")
+    (list "Q17_long_hdr_scid_20" "quic_checked.aln" "quic_validate_long_hdr_rejects_form_fixed_cid"
+          "((> slen 20) (long-hdr-err -6))"
+          "((> slen 21) (long-hdr-err -6))")
+    (list "Q18_long_hdr_vn_mod4" "quic_checked.aln" "quic_validate_long_hdr_vn_exact"
+          "(if (or (< rem 4) (not (= (mod rem 4) 0)))"
+          "(if (< rem 4)")
+    (list "Q19_long_hdr_retry_17b" "quic_checked.aln" "quic_validate_long_hdr_retry_min_tag"
+          "(if (< rem 17)\n                          (long-hdr-err -2)"
+          "(if (< rem 16)\n                          (long-hdr-err -2)")
+    (list "Q20_utf8_overlong_c0" "quic_checked.aln" "quic_utf8_step_rfc3629_sound"
+          "((and (>= b0 194) (<= b0 223))"
+          "((and (>= b0 192) (<= b0 223))")
+    (list "Q21_utf8_surrogate_ed" "quic_checked.aln" "quic_utf8_step_rfc3629_sound"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 159)))"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 191)))")
+    (list "Q22_utf8_above_10ffff" "quic_checked.aln" "quic_utf8_step_rfc3629_sound"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 143)))"
+          "(let ((b1 (get-u8 buf (+ pos 1)))) (and (>= b1 128) (<= b1 191)))")
+    (list "Q23_ack_range_underflow" "quic_checked.aln" "quic_ack_range_no_underflow"
+          "(if (not (quic-u62-le? g2hi g2lo shi slo))"
+          "(if nil")
+    (list "Q24_ack_first_range_underflow" "quic_checked.aln" "quic_scan_ack_frame_rejects_underflow_and_excess_ranges"
+          "((not (quic-u62-le? fhi flo lhi llo)) -7)"
+          "((and nil (not (quic-u62-le? fhi flo lhi llo))) -7)")
+    (list "Q25_crypto_u62_overflow" "quic_checked.aln" "quic_scan_crypto_frame_rejects_u62_overflow_and_truncation"
+          "((not (quic-u62-add-fits? ohi olo lhi llo)) -8)\n                ((not (u62-fits-rem? lhi llo (- end p2))) -2)"
+          "((and nil (not (quic-u62-add-fits? ohi olo lhi llo))) -8)\n                ((not (u62-fits-rem? lhi llo (- end p2))) -2)")
+    (list "Q26_stream_u62_overflow" "quic_checked.aln" "quic_scan_stream_frame_rejects_u62_overflow_and_bounds"
+          "((not (quic-u62-add-fits? ohi olo lhi llo)) -8)\n                        ((not (u62-fits-rem? lhi llo (- end p3))) -2)"
+          "((and nil (not (quic-u62-add-fits? ohi olo lhi llo))) -8)\n                        ((not (u62-fits-rem? lhi llo (- end p3))) -2)")
+    (list "Q27_max_streams_2p60" "quic_checked.aln" "quic_scan_max_streams_rejects_over_2p60"
+          "((quic-u62-le-2p60? (varint-hi buf pos) (varint-lo buf pos)) p1)"
+          "(t p1)")
+    (list "Q28_new_cid_retire_seq" "quic_checked.aln" "quic_scan_new_cid_enforces_retire_and_cid_len"
+          "((not (quic-u62-le? rhi rlo shi slo)) -11)"
+          "((and nil (not (quic-u62-le? rhi rlo shi slo))) -11)")
+    (list "Q29_new_cid_len_range" "quic_checked.aln" "quic_scan_new_cid_enforces_retire_and_cid_len"
+          "((or (< clen 1) (> clen 20)) -6)"
+          "((or (< clen 0) (> clen 20)) -6)")
+    (list "Q30_new_token_zero_len" "quic_checked.aln" "quic_scan_new_token_rejects_zero_len"
+          "((and (= lhi 0) (= llo 0)) -9)"
+          "((and nil (= lhi 0) (= llo 0)) -9)")
+    (list "Q31_unknown_frame_accept" "quic_checked.aln" "quic_scan_frame_rejects_unknown"
+          "((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))\n            (t -13)"
+          "((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))\n            (t p0)")
+    (list "Q32_valid_neg_bounds" "quic_checked.aln" "quic_validate_frames_exact_and_fail_closed"
+          "(def quic-valid? ((buf u8-vec) (off i64) (n i64) (max-frames i64)) -> bool\n    (if (or (< off 0) (<= n 0) (not (check-span (u8-vec-len buf) off n)))\n      nil"
+          "(def quic-valid? ((buf u8-vec) (off i64) (n i64) (max-frames i64)) -> bool\n    (if (or (< off 0) (<= n 0) (not (check-span (u8-vec-len buf) off n)))\n      t")
+    (list "Q33_frame_type_nonminimal" "quic_checked.aln" "quic_scan_frame_rejects_nonminimal_type"
+          "(let ((p0 (scan-varint-next buf pos end t)))"
+          "(let ((p0 (scan-varint-next buf pos end strict-minimal)))")
+    (list "Q34_long_hdr_zero_len" "quic_checked.aln" "quic_validate_long_hdr_ok_bounds"
+          "(if (or (and (= lhi 0) (= llo 0))\n                                            (not (u62-fits-rem? lhi llo (- end ppos))))"
+          "(if (not (u62-fits-rem? lhi llo (- end ppos)))")
+    (list "Q35_long_hdr_unsup_ver" "quic_checked.aln" "quic_validate_long_hdr_rejects_unsupported_version"
+          "((and (not (= ver 1)) (not (= ver 1798521807))) (long-hdr-err -14))"
+          "((and nil (not (= ver 1)) (not (= ver 1798521807))) (long-hdr-err -14))")
+    (list "Q36_ack_loop_stale_smallest" "quic_checked.aln" "quic_ack_ranges_loop_sound"
+          "(ack-ranges-loop buf p2 end strict-minimal\n                                   (ack-next-shi ghi glo rhi rlo shi slo)\n                                   (ack-next-slo glo rlo slo)\n                                   (- rem 1))"
+          "(ack-ranges-loop buf p2 end strict-minimal\n                                   shi\n                                   slo\n                                   (- rem 1))")
+    (list "Q37_ack_next_slo_drops_rlo" "quic_checked.aln" "quic_ack_range_no_underflow"
+          "(u62-sub-lo (u62-sub-lo slo (u62-add-lo glo 2)) rlo)"
+          "(u62-sub-lo (u62-sub-lo slo (u62-add-lo glo 2)) 0)")
+    (list "Q38_reset_stream_2_varints" "quic_checked.aln" "quic_scan_frame_sound"
+          "((= ft 4) (skip-varints buf p0 end strict-minimal 3))"
+          "((= ft 4) (skip-varints buf p0 end strict-minimal 2))")
+    (list "Q39_ack_ecn_2_varints" "quic_checked.aln" "quic_scan_ack_frame_sound"
+          "(skip-varints buf p5 end strict-minimal 3)"
+          "(skip-varints buf p5 end strict-minimal 2)")
+    (list "Q40_path_chal_7_bytes" "quic_checked.aln" "quic_scan_frame_sound"
+          "((or (= ft 26) (= ft 27)) (if (< (- end p0) 8) -2 (+ p0 8)))"
+          "((or (= ft 26) (= ft 27)) (if (< (- end p0) 7) -2 (+ p0 7)))")
+    (list "Q41_close_skip_utf8" "quic_checked.aln" "quic_scan_close_frame_exact"
+          "((and check-utf8 (not (quic-utf8-valid? buf p3 llo))) -12)"
+          "((and nil (not (quic-utf8-valid? buf p3 llo))) -12)")
+    (list "Q42_close_swap_1c_1d" "quic_checked.aln" "quic_scan_frame_sound"
+          "((= ft 28) (scan-close-frame buf p0 end strict-minimal t check-utf8))\n            ((= ft 29) (scan-close-frame buf p0 end strict-minimal nil check-utf8))"
+          "((= ft 28) (scan-close-frame buf p0 end strict-minimal nil check-utf8))\n            ((= ft 29) (scan-close-frame buf p0 end strict-minimal t check-utf8))")
+    (list "Q43_utf8_loop_accept_invalid" "quic_checked.aln" "quic_utf8_valid_iff_rfc3629"
+          "(if (<= step 0) nil (utf8-valid-loop buf (+ pos step) end (- rem 1)))"
+          "(if (<= step 0) t (utf8-valid-loop buf (+ pos step) end (- rem 1)))")
+    (list "Q44_new_cid_bypass_dispatch" "quic_checked.aln" "quic_scan_frame_sound"
+          "((= ft 24) (scan-new-cid-frame buf p0 end strict-minimal))"
+          "((= ft 24) p0)")
+    (list "Q45_max_data_2_varints" "quic_checked.aln" "quic_scan_frame_sound"
+          "((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 1))"
+          "((or (= ft 16) (= ft 20) (= ft 25)) (skip-varints buf p0 end strict-minimal 2))")))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "result.aln" "quic_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "quic_checked.aln"))
+           (expanded (sh/path-join mdir "QuicCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "QuicCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "QuicCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "QuicCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (quic-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "quic-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated QuicCheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/quic_checked/quic_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "QuicCheckedExtracted") ""))
+         (proof-file "bench/verify/quic_checked/QuicCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] quic mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] quic mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] quic mutants: missing QuicCheckedExtracted in quic_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] quic mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (quic-mutants))) "/" (str (length (quic-mutants)))
+                              " target-pinned real-production QUIC mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))
