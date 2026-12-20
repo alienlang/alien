@@ -765,15 +765,17 @@
            (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))))
 
   ;; True when a later eligible band text repeats txt with the same color (worth caching as a run).
-  (def- has-dup-text-n? ((ts (list BandText)) (txt str) (rgba i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (rem i64))
-    -> bool
+  ;; Fast-rejects on length and last byte before calling `equal` (kills `"Card #10"` vs `"Card #11"` in 1 insn).
+  (def- has-dup-text-n? ((ts (list BandText)) (txt str) (tl i64) (last-b i64) (rgba i64)
+                         (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (rem i64)) -> bool
     (cond
       ((or (null ts) (fx<= rem 0)) nil)
-      ((let ((bt (car ts)))
-         (and (fx= (bandtext-rgba bt) rgba) (fx= (len (bandtext-txt bt)) (len txt))
-              (equal (bandtext-txt bt) txt) (run-eligible? bt cx0 cy0 cx1 cy1)))
+      ((let* ((bt (car ts)) (s (bandtext-txt bt)))
+         (and (fx= (bandtext-rgba bt) rgba) (fx= (len s) tl)
+              (fx= (byte s (fx- tl 1)) last-b)
+              (equal s txt) (run-eligible? bt cx0 cy0 cx1 cy1)))
        t)
-      (t (has-dup-text-n? (cdr ts) txt rgba cx0 cy0 cx1 cy1 (fx- rem 1)))))
+      (t (has-dup-text-n? (cdr ts) txt tl last-b rgba cx0 cy0 cx1 cy1 (fx- rem 1)))))
 
   ;; Extend the per-paint run cache with texts that repeat inside this band (bounded to 8 entries; skipped for
   ;; clips narrower than 512 px such as 256 px dirty tiles). Checks cache before eligibility/dup scan.
@@ -782,10 +784,10 @@
     (if (or (null ts) (fx< (fx- cx1 cx0) 512) (not (fx= (len pat64) 72)) (not (fx= fill p8bg))
             (not (fx= (fxand p8fg 255) 255)))
       cache
-      (let* ((bt (car ts)) (txt (bandtext-txt bt)) (rgba (bandtext-rgba bt)))
-        (if (and (fx= rgba p8fg) (fx>= (len txt) 8) (null (run-find cache txt rgba fill))
+      (let* ((bt (car ts)) (txt (bandtext-txt bt)) (tl (len txt)) (rgba (bandtext-rgba bt)))
+        (if (and (fx= rgba p8fg) (fx>= tl 8) (null (run-find cache txt rgba fill))
                  (fx< (len cache) 8) (run-eligible? bt cx0 cy0 cx1 cy1)
-                 (has-dup-text-n? (cdr ts) txt rgba cx0 cy0 cx1 cy1 64))
+                 (has-dup-text-n? (cdr ts) txt tl (byte txt (fx- tl 1)) rgba cx0 cy0 cx1 cy1 64))
           (let ((lut1 (if (fx= (i64-vec-len lut) 128) lut (ga/make-glyph3x5-lut))))
             (band-runs (cdr ts) fill p8fg p8bg pat64 cx0 cy0 cx1 cy1 (cons (build-run-ent txt rgba fill pat64 lut1) cache) lut1))
           (band-runs (cdr ts) fill p8fg p8bg pat64 cx0 cy0 cx1 cy1 cache lut)))))

@@ -132,9 +132,9 @@
   (def ag-f64-lo32 ((x f64)) -> i64
     (u32-at (f64-to-bytes8 x) 0))
 
-  ;; True iff x is finite (not NaN, not +/-Inf), verified via agmp_guard.
+  ;; True iff x is finite (not NaN, not +/-Inf) via zero-alloc IEEE-754 self-difference (`x - x == 0.0`).
   (def ag-f64-finite? ((x f64)) -> bool
-    (gguard/agmp-f64-finite? (ag-f64-hi32 x)))
+    (f64= (f64- x x) 0.0))
 
   ;; True iff x is finite and NOT negative zero (-0.0).
   (def ag-f64-canonical? ((x f64)) -> bool
@@ -195,19 +195,28 @@
       0.0
       (ag-norm0 x)))
 
-  ;; Section 3.2 domain clamp to [-1e6, 1e6] + tiny floor + -0.0 normalization.
+  ;; Section 3.2 domain clamp to [-1e6, 1e6] + tiny floor (|x| < 1e-30 -> +0.0) + -0.0/non-finite normalization.
   (def ag-clamp-domain ((x f64)) -> f64
-    (ag-tiny-floor (ag-f64-clamp x -1.0e6 1.0e6)))
+    (cond
+      ((and (f64> x 1.0e-30) (f64< x 1.0e6)) x)
+      ((and (f64< x -1.0e-30) (f64> x -1.0e6)) x)
+      ((and (f64> x -1.0e-30) (f64< x 1.0e-30)) 0.0)
+      ((f64= (f64- x x) 0.0)
+       (cond
+         ((f64> x 1.0e6) 1.0e6)
+         ((f64< x -1.0e6) -1.0e6)
+         (t x)))
+      (t 0.0)))
 
   (def ag-clean-f64 ((x f64)) -> f64
     (ag-clamp-domain x))
 
   (def ag-f32-finite-clean ((x f64)) -> f64
-    (ag-tiny-floor (ag-f64-clamp x -1.0e6 1.0e6)))
+    (ag-clamp-domain x))
 
   ;; Pinned deterministic inline polynomial trig (Section 5.2, < 6e-8 error, cutoff-free _sin_core).
   (def ag-sin-core ((x f64)) -> f64
-    (if (or (not (fast-finite? x)) (f64> (ag-f64-abs x) 1000002.0))
+    (if (or (not (f64= x x)) (f64< x -1000002.0) (f64> x 1000002.0))
       0.0
       (let* ((two-pi 6.283185307179586)
              (inv-two-pi 0.15915494309189535)
@@ -230,15 +239,15 @@
                     (f64* r2 (f64+ -0.0001984126984126984
                       (f64* r2 (f64+ 0.0000027557319223985893
                         (f64* r2 -0.00000002505210838544172))))))))))
-        (ag-norm0 (f64+ r (f64* r3 p))))))
+        (norm0-fin (f64+ r (f64* r3 p))))))
 
   (def ag-sin ((x f64)) -> f64
-    (if (or (not (fast-finite? x)) (f64> (ag-f64-abs x) 1.0e6))
+    (if (or (not (f64= x x)) (f64< x -1.0e6) (f64> x 1.0e6))
       0.0
       (ag-sin-core x)))
 
   (def ag-cos ((x f64)) -> f64
-    (if (or (not (fast-finite? x)) (f64> (ag-f64-abs x) 1.0e6))
+    (if (or (not (f64= x x)) (f64< x -1.0e6) (f64> x 1.0e6))
       0.0
       (ag-sin-core (f64+ x 1.5707963267948966))))
 
@@ -251,8 +260,9 @@
            (x4 (fxand (fxxor x3 (fxshl x3 5)) 4294967295)))
       (if (fx= x4 0) 2463534242 x4)))
 
+  ;; Exact multiply by 2^-24 (0-ULP identical to `/ 16777216.0`, avoiding f64 division).
   (def ag-rng-f64 ((s i64)) -> f64
-    (f64/ (ag-i64->f64 (fxand s 16777215)) 16777216.0))
+    (f64* (ag-i64->f64 (fxand s 16777215)) 5.9604644775390625e-8))
 
   (def ag-rng-range ((s i64) (lo f64) (hi f64)) -> f64
     (ag-norm0 (f64+ lo (f64* (ag-rng-f64 s) (f64- hi lo)))))
