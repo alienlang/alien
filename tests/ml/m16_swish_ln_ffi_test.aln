@@ -110,114 +110,1227 @@
                          nil nil)))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
 
-;; Alien source for the --link-exe driver testing ml.cuda_swish_ln end-to-end.
+;; Extracts the full shipped RT_CUDA_SWISH_LN_SM80_PTX module from ext/ml/rt_cuda_swish_ln.h
+;; (including _sw_f32_to_e4m3, _sw_f32_to_e5m2, generic BF16, and fast D=256 BF16 kernels).
+(def- extract-sm80-ptx-lines ((lines (list str)) (in-blk bool) (sb !strbuf)) -> str
+  (if (null lines)
+    (strbuf-to-str sb)
+    (let ((ln (car lines)))
+      (cond
+        ((not in-blk)
+         (if (fx>= (string-find ln "RT_CUDA_SWISH_LN_SM80_PTX[]" 0) 0)
+           (extract-sm80-ptx-lines (cdr lines) t sb)
+           (extract-sm80-ptx-lines (cdr lines) nil sb)))
+        (t
+         (let* ((tail (s/trim ln))
+                (done-p (s/ends-with tail "\";"))
+                (clean (if done-p (sub tail 0 (fx- (len tail) 1)) tail))
+                (clen (len clean)))
+           (cond
+             ((and (fx>= clen 4)
+                   (fx= (byte clean 0) 34)
+                   (fx= (byte clean (fx- clen 1)) 34)
+                   (fx= (byte clean (fx- clen 2)) 110)
+                   (fx= (byte clean (fx- clen 3)) 92))
+              (if done-p
+                (strbuf-to-str (strbuf-push-byte! (strbuf-push-slice! sb clean 1 (fx- clen 3)) 10))
+                (extract-sm80-ptx-lines (cdr lines) t (strbuf-push-byte! (strbuf-push-slice! sb clean 1 (fx- clen 3)) 10))))
+             (done-p (strbuf-to-str sb))
+             (t (extract-sm80-ptx-lines (cdr lines) t sb)))))))))
+
+;; Builds the SM80 PTX probe module wrapping shipped SM80 kernels (from generated overlay) + probe_sw_fp8.
+(def- build-sm80-codec-ptx ((ptx-dir str)) -> str !fs-ro
+  (let* ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_swish_ln_ptx.h")))
+         (mod (extract-sm80-ptx-lines (s/split-lines hdr) nil (strbuf-new 262144))))
+    (check! "extracted shipped SM80 codecs and raw BF16 kernels from rt_cuda_swish_ln_ptx.h"
+            (and (fx>= (string-find mod "_sw_f32_to_e4m3" 0) 0)
+                 (fx>= (string-find mod "_sw_f32_to_e5m2" 0) 0)
+                 (fx>= (string-find mod "alien_swishln_fwd_bf16_generic_sm_80" 0) 0)
+                 (fx>= (string-find mod "alien_swishln_fwd_bf16_d256_sm_80" 0) 0)))
+    (cat mod
+         "\n.visible .entry probe_sw_fp8(\n"
+         "  .param .u64 p_in, .param .u64 p_e4, .param .u64 p_e5, .param .s64 p_n\n"
+         ") {\n"
+         "  .reg .pred %p0; .reg .u32 %r0, %r_e4, %r_e5;\n"
+         "  .reg .u64 %rd_in, %rd_e4, %rd_e5, %rd_n, %rd_i, %rd_a; .reg .f32 %f0;\n"
+         "  ld.param.u64 %rd_in, [p_in]; ld.param.u64 %rd_e4, [p_e4]; ld.param.u64 %rd_e5, [p_e5]; ld.param.s64 %rd_n, [p_n];\n"
+         "  mov.u32 %r0, %ctaid.x; cvt.u64.u32 %rd_i, %r0; mul.lo.u64 %rd_i, %rd_i, 256;\n"
+         "  mov.u32 %r0, %tid.x; cvt.u64.u32 %rd_a, %r0; add.u64 %rd_i, %rd_i, %rd_a;\n"
+         "  setp.ge.u64 %p0, %rd_i, %rd_n; @%p0 bra L_END;\n"
+         "  shl.b64 %rd_a, %rd_i, 2; add.u64 %rd_a, %rd_in, %rd_a; ld.global.f32 %f0, [%rd_a];\n"
+         "  call (%r_e4), _sw_f32_to_e4m3, (%f0); call (%r_e5), _sw_f32_to_e5m2, (%f0);\n"
+         "  add.u64 %rd_a, %rd_e4, %rd_i; st.global.u8 [%rd_a], %r_e4;\n"
+         "  add.u64 %rd_a, %rd_e5, %rd_i; st.global.u8 [%rd_a], %r_e5;\n"
+         "L_END: ret;\n}\n")))
+
+;; C11 probe header + CUDA context setup (reuses production alien_ml_ffi_gpu_create classification).
+(def- swishln-codec-probe-src-1 () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include \"rt_device_abi.h\""
+      "#include \"rt_ffi_api.h\""
+      "#include \"rt_dlpack.h\""
+      "static bool is_err_no_cuda(const char *err) {"
+      "  return err != NULL && strncmp(err, \"ERR_NO_CUDA UNAVAILABLE:\", 24) == 0;"
+      "}"
+      "static unsigned char *read_bin_file(const char *path, size_t *out_sz) {"
+      "  FILE *f = fopen(path, \"rb\"); if (!f) return NULL;"
+      "  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }"
+      "  long sz = ftell(f); if (sz <= 0) { fclose(f); return NULL; }"
+      "  rewind(f); unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1); if (!buf) { fclose(f); return NULL; }"
+      "  if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }"
+      "  buf[sz] = 0; fclose(f); if (out_sz) *out_sz = (size_t)sz; return buf;"
+      "}"
+      "static bool write_bin_file(const char *path, const void *buf, size_t sz) {"
+      "  FILE *f = fopen(path, \"wb\"); if (!f) return false;"
+      "  bool ok = (fwrite(buf, 1, sz, f) == sz);"
+      "  if (fclose(f) != 0) ok = false;"
+      "  return ok;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if (!is_err_no_cuda(\"ERR_NO_CUDA UNAVAILABLE: missing\") ||"
+      "      is_err_no_cuda(\"ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1\")) {"
+      "    fprintf(stderr, \"[FAIL] is_err_no_cuda self-check failed\\n\"); return 1;"
+      "  }"
+      "  if (argc < 10) { fprintf(stderr, \"usage: probe <ptx> <in> <e4> <e5> <un_in> <un_out> <negm_out> <cast_in> <cast_out> [--mock-verify]\\n\"); return 1; }"
+      "  bool mock_mode = (argc >= 11 && strcmp(argv[10], \"--mock-verify\") == 0);"
+      "  size_t ptx_sz = 0, in_sz = 0, un_sz = 0, cast_sz = 0;"
+      "  char *ptx = (char *)read_bin_file(argv[1], &ptx_sz);"
+      "  unsigned char *hin = read_bin_file(argv[2], &in_sz);"
+      "  unsigned char *hun = read_bin_file(argv[5], &un_sz);"
+      "  unsigned char *hcast = read_bin_file(argv[8], &cast_sz);"
+      "  if (!ptx || !strstr(ptx, \"_sw_f32_to_e4m3\") || !strstr(ptx, \"_sw_f32_to_e5m2\") ||"
+      "      !hin || (in_sz % 4) != 0 || !hun || un_sz != 2050 || !hcast || cast_sz != 1026) {"
+      "    fprintf(stderr, \"[FAIL] invalid SM80 codec PTX or corpus input\\n\"); free(hcast); free(hun); free(hin); free(ptx); return 1;"
+      "  }"
+      "  int64_t N = (int64_t)(in_sz / 4);"
+      "  RtFfiState *st = alien_ml_ffi_gpu_create(\"cuda\", 0, 1);"
+      "  if (!st) {"
+      "    const char *err = alien_ml_ffi_last_error();"
+      "    free(hcast); free(hun); free(hin); free(ptx);"
+      "    if (!mock_mode && is_err_no_cuda(err)) {"
+      "      printf(\"[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\\n\"); return 0;"
+      "    }"
+      "    fprintf(stderr, \"[FAIL] codec probe CUDA init failed (not unavailable): %s\\n\", err ? err : \"(null)\"); return 1;"
+      "  }"
+      "  const char *cu_path = mock_mode ? getenv(\"ALIEN_ML_CUDA_LIB\") : \"libcuda.so.1\";"
+      "  void *dl = (cu_path && cu_path[0]) ? dlopen(cu_path, RTLD_NOW | RTLD_LOCAL) : NULL;"
+      "  if (!dl) {"
+      "    const char *de = dlerror();"
+      "    fprintf(stderr, \"[FAIL] codec probe dlopen failed after CUDA init: %s\\n\", de ? de : \"(null)\");"
+      "    (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); return 1;"
+      "  }"
+      "  typedef CUresult (*FnInit)(unsigned int); typedef CUresult (*FnCnt)(int *);"
+      "  typedef CUresult (*FnDev)(CUdevice *, int); typedef CUresult (*FnRet)(CUcontext *, CUdevice);"
+      "  typedef CUresult (*FnSet)(CUcontext); typedef CUresult (*FnRel)(CUdevice);"
+      "  typedef CUresult (*FnSC)(CUstream *, unsigned int); typedef CUresult (*FnSD)(CUstream);"
+      "  FnInit fn_init = (FnInit)dlsym(dl, \"cuInit\"); FnCnt fn_cnt = (FnCnt)dlsym(dl, \"cuDeviceGetCount\");"
+      "  FnDev fn_dev = (FnDev)dlsym(dl, \"cuDeviceGet\"); FnRet fn_ret = (FnRet)dlsym(dl, \"cuDevicePrimaryCtxRetain\");"
+      "  FnSet fn_set = (FnSet)dlsym(dl, \"cuCtxSetCurrent\"); FnRel fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease_v2\");"
+      "  if (!fn_rel) fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease\");"
+      "  FnSC fn_sc = (FnSC)dlsym(dl, \"cuStreamCreate\"); FnSD fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy_v2\");"
+      "  if (!fn_sd) fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy\");"
+      "  int cnt = 0; CUdevice dev = 0; CUcontext ctx = NULL; CUstream stream = NULL;"
+      "  if (!fn_init || !fn_cnt || !fn_dev || !fn_ret || !fn_set || !fn_rel || !fn_sc || !fn_sd) {"
+      "    fprintf(stderr, \"[FAIL] codec probe missing CUDA driver symbols\\n\"); (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl); return 1;"
+      "  }"
+      "  if (fn_init(0) != 0 || fn_cnt(&cnt) != 0 || cnt <= 0 || fn_dev(&dev, 0) != 0 || fn_ret(&ctx, dev) != 0 || fn_set(ctx) != 0 || fn_sc(&stream, 0) != 0) {"
+      "    fprintf(stderr, \"[FAIL] codec probe ctx/stream init failed\\n\"); (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl); return 1;"
+      "  }")
+    "\n"))
+
+;; C11 probe kernel launches: SM80 FP8 codecs + 2B-aligned generic BF16 canary + M=-7 sentinel + 2B-offset BF16 CAST plan.
+(def- swishln-codec-probe-src-2 () -> str
+  (string-join
+    (list
+      "  typedef CUresult (*FnAlloc)(CUdeviceptr *, size_t); typedef CUresult (*FnFree)(CUdeviceptr);"
+      "  typedef CUresult (*FnH2D)(CUdeviceptr, const void *, size_t); typedef CUresult (*FnD2H)(void *, CUdeviceptr, size_t);"
+      "  typedef CUresult (*FnSync)(CUstream); typedef CUresult (*FnLoad)(CUmodule *, const void *, unsigned int, CUjit_option *, void **);"
+      "  typedef CUresult (*FnUnload)(CUmodule); typedef CUresult (*FnGetFn)(CUfunction *, CUmodule, const char *);"
+      "  typedef CUresult (*FnLaunch)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void **, void **);"
+      "  FnAlloc fn_al = (FnAlloc)dlsym(dl, \"cuMemAlloc_v2\"); FnFree fn_fr = (FnFree)dlsym(dl, \"cuMemFree_v2\");"
+      "  FnH2D fn_h2d = (FnH2D)dlsym(dl, \"cuMemcpyHtoD_v2\"); FnD2H fn_d2h = (FnD2H)dlsym(dl, \"cuMemcpyDtoH_v2\");"
+      "  FnSync fn_sy = (FnSync)dlsym(dl, \"cuStreamSynchronize\"); FnLoad fn_ld = (FnLoad)dlsym(dl, \"cuModuleLoadDataEx\");"
+      "  FnUnload fn_ul = (FnUnload)dlsym(dl, \"cuModuleUnload\"); FnGetFn fn_gf = (FnGetFn)dlsym(dl, \"cuModuleGetFunction\");"
+      "  FnLaunch fn_lk = (FnLaunch)dlsym(dl, \"cuLaunchKernel\");"
+      "  uint8_t *he4 = (uint8_t *)calloc((size_t)N, 1), *he5 = (uint8_t *)calloc((size_t)N, 1);"
+      "  uint16_t hun_out[1026], hnegm[256], hcast_out[512];"
+      "  for (int i = 0; i < 1026; ++i) hun_out[i] = 0x4110u; /* BF16 9.0 sentinel */"
+      "  for (int i = 0; i < 256; ++i) hnegm[i] = 0x4040u; /* BF16 3.0 sentinel */"
+      "  for (int i = 0; i < 512; ++i) hcast_out[i] = 0x7FC0u; /* BF16 NaN pre-seed */"
+      "  CUmodule mod = NULL; CUfunction fn = NULL, fn_gen = NULL, fn_fast = NULL;"
+      "  CUdeviceptr din = 0, de4 = 0, de5 = 0, dxu = 0, dyu = 0, dneg = 0, dcin = 0, dcout = 0; int rc = 1;"
+      "  int64_t cast_pid = -1;"
+      "  if (!he4 || !he5 || !fn_al || !fn_fr || !fn_h2d || !fn_d2h || !fn_sy || !fn_ld || !fn_ul || !fn_gf || !fn_lk) goto done;"
+      "  if (fn_ld(&mod, ptx, 0, NULL, NULL) != 0 || fn_gf(&fn, mod, \"probe_sw_fp8\") != 0 ||"
+      "      fn_gf(&fn_gen, mod, \"alien_swishln_fwd_bf16_generic_sm_80\") != 0 ||"
+      "      fn_gf(&fn_fast, mod, \"alien_swishln_fwd_bf16_d256_sm_80\") != 0) {"
+      "    fprintf(stderr, \"[FAIL] codec probe PTX load/getfn failed\\n\"); goto done;"
+      "  }"
+      "  if (fn_al(&din, in_sz) || fn_al(&de4, (size_t)N) || fn_al(&de5, (size_t)N) ||"
+      "      fn_al(&dxu, 2050) || fn_al(&dyu, 2052) || fn_al(&dneg, 512) || fn_al(&dcin, 1026) || fn_al(&dcout, 1024)) {"
+      "    fprintf(stderr, \"[FAIL] codec probe alloc failed\\n\"); goto done;"
+      "  }"
+      "  if (fn_h2d(din, hin, in_sz) != 0 || fn_h2d(dxu, hun, 2050) != 0 ||"
+      "      fn_h2d(dyu, hun_out, 2052) != 0 || fn_h2d(dneg, hnegm, 512) != 0 ||"
+      "      fn_h2d(dcin, hcast, 1026) != 0 || fn_h2d(dcout, hcast_out, 1024) != 0) {"
+      "    fprintf(stderr, \"[FAIL] codec probe H2D failed\\n\"); goto done;"
+      "  }"
+      "  int64_t n_arg = N; void *params[4] = { &din, &de4, &de5, &n_arg };"
+      "  if (fn_lk(fn, (unsigned int)((N + 255) / 256), 1, 1, 256, 1, 1, 0, stream, params, NULL) != 0) {"
+      "    fprintf(stderr, \"[FAIL] codec probe launch failed\\n\"); goto done;"
+      "  }"
+      "  uint64_t z0 = 0, pxu = (uint64_t)dxu + 2ULL, pyu = (uint64_t)dyu + 2ULL, pneg = (uint64_t)dneg;"
+      "  if ((pxu & 3ULL) != 2ULL || (pyu & 3ULL) != 2ULL) { fprintf(stderr, \"[FAIL] expected 2B alignment\\n\"); goto done; }"
+      "  int64_t m4 = 4, d256 = 256, mneg = -7; float eps = 1e-5f, inv1 = 1.0f; int32_t mode0 = 0, wbf0 = 0;"
+      "  void *gp[17] = { &pxu, &z0, &z0, &z0, &z0, &pyu, &z0, &z0, &z0, &z0, &z0, &m4, &d256, &eps, &inv1, &mode0, &wbf0 };"
+      "  void *fp[16] = { &pxu, &z0, &z0, &z0, &z0, &pneg, &z0, &z0, &z0, &z0, &z0, &mneg, &eps, &inv1, &mode0, &wbf0 };"
+      "  if (fn_lk(fn_gen, 4, 1, 1, 256, 1, 1, 0, stream, gp, NULL) != 0 ||"
+      "      fn_lk(fn_fast, 1, 1, 1, 256, 1, 1, 0, stream, fp, NULL) != 0) {"
+      "    fprintf(stderr, \"[FAIL] raw generic/neg-M launch failed\\n\"); goto done;"
+      "  }"
+      "  const char *pcmd = \"PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CAST bf16 p:0\";"
+      "  char resp[256] = {0}; uint64_t cstream = 0; long long tmp_pid = -1;"
+      "  if (alien_ml_ffi_exec_cmd(st, pcmd, strlen(pcmd), resp, sizeof(resp)) <= 0 ||"
+      "      sscanf(resp, \"OK 1 %lld\", &tmp_pid) != 1 || tmp_pid < 0 ||"
+      "      alien_ml_dlpack_get_stream(st, &cstream) != 0) {"
+      "    fprintf(stderr, \"[FAIL] cast plan create/stream failed: %s\\n\", resp); goto done;"
+      "  }"
+      "  cast_pid = (int64_t)tmp_pid;"
+      "  RtDlPtrArg cin_a = { (uint64_t)dcin + 2ULL, 512, RT_FFI_BF16, 0u };"
+      "  RtDlPtrArg cout_a = { (uint64_t)dcout, 512, RT_FFI_BF16, 0u };"
+      "  if ((cin_a.dev_ptr & 3ULL) != 2ULL ||"
+      "      alien_ml_dlpack_plan_run_ptrs(st, cast_pid, cstream, 1, &cin_a, 1, &cout_a, RT_DLPACK_RUN_NO_CGRAPH) != 0) {"
+      "    fprintf(stderr, \"[FAIL] unaligned 2B BF16 CAST plan run failed: %s\\n\", alien_ml_ffi_last_error()); goto done;"
+      "  }"
+      "  if (!mock_mode) {"
+      "    if (fn_sy(stream) != 0 || fn_sy((CUstream)(uintptr_t)cstream) != 0 ||"
+      "        fn_d2h(he4, de4, (size_t)N) != 0 || fn_d2h(he5, de5, (size_t)N) != 0 ||"
+      "        fn_d2h(hun_out, dyu, 2052) != 0 || fn_d2h(hnegm, dneg, 512) != 0 || fn_d2h(hcast_out, dcout, 1024) != 0) {"
+      "      fprintf(stderr, \"[FAIL] codec probe sync/D2H failed\\n\"); goto done;"
+      "    }"
+      "    if (!write_bin_file(argv[3], he4, (size_t)N) || !write_bin_file(argv[4], he5, (size_t)N) ||"
+      "        !write_bin_file(argv[6], hun_out, 2052) || !write_bin_file(argv[7], hnegm, 512) ||"
+      "        !write_bin_file(argv[9], hcast_out, 1024)) {"
+      "      fprintf(stderr, \"[FAIL] codec probe write output failed\\n\"); goto done;"
+      "    }"
+      "    printf(\"LIVE_CODEC_DONE %lld\\n\", (long long)N);"
+      "  } else {"
+      "    printf(\"[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)\\n\");"
+      "  }"
+      "  rc = 0;"
+      "done:"
+      "  if (cast_pid >= 0) { char fcmd[64]; snprintf(fcmd, sizeof(fcmd), \"PLAN_FREE %lld\", (long long)cast_pid); (void)alien_ml_ffi_exec_cmd(st, fcmd, strlen(fcmd), resp, sizeof(resp)); }"
+      "  if (dcout) { fn_fr(dcout); } if (dcin) { fn_fr(dcin); }"
+      "  if (dneg) { fn_fr(dneg); } if (dyu) { fn_fr(dyu); } if (dxu) { fn_fr(dxu); }"
+      "  if (de5) { fn_fr(de5); } if (de4) { fn_fr(de4); } if (din) { fn_fr(din); }"
+      "  if (mod) { fn_ul(mod); }"
+      "  fn_sd(stream); fn_rel(dev); (void)alien_ml_ffi_destroy(st); free(he5); free(he4); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl);"
+      "  return rc;"
+      "}")
+    "\n"))
+
+;; Assembles the complete C11 swishln-codec probe source.
+(def- swishln-codec-probe-source () -> str
+  (cat (swishln-codec-probe-src-1) "\n" (swishln-codec-probe-src-2) "\n"))
+
+;; Pure-Alien IEEE-754 RNE satfinite E4M3FN and E5M2 bit-level reference encoders for the SM80 codec corpus.
+(def- pow2-int ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (pow2-int (fx- n 1) (fx* acc 2))))
+
+;; Encodes a 32-bit IEEE binary32 bit pattern into exact IEEE RNE satfinite E4M3FN (matching _sw_f32_to_e4m3).
+(def- ref-f32-bits-to-e4m3 ((u i64)) -> i64
+  (let* ((sign (fxand (fx/ u 16777216) 128))
+         (mag (fxand u 2147483647))
+         (e32 (fxand (fx/ mag 8388608) 255))
+         (frac (fxand mag 8388607)))
+    (cond
+      ((fx> mag 2139095040) 127)
+      ((fx= mag 2139095040) (fx+ sign 126))
+      ((fx= mag 0) sign)
+      (t
+       (let ((exp (fx- e32 127)))
+         (cond
+           ((fx> exp 8) (fx+ sign 126))
+           ((fx< exp -10) sign)
+           ((fx>= exp -6)
+            (let* ((e0 (fx+ exp 7))
+                   (m0 (fx/ frac 1048576))
+                   (rem (fxand frac 1048575))
+                   (inc (or (fx> rem 524288) (and (fx= rem 524288) (fx= (fxand m0 1) 1))))
+                   (m1 (if inc (fx+ m0 1) m0))
+                   (e1 (if (fx= m1 8) (fx+ e0 1) e0))
+                   (m2 (if (fx= m1 8) 0 m1))
+                   (code (fx+ (fx* e1 8) m2)))
+              (fx+ sign (if (fx> code 126) 126 code))))
+           (t
+            (let* ((sig (fx+ 8388608 frac))
+                   (sh (fx+ 20 (fx- -6 exp)))
+                   (div (pow2-int sh 1))
+                   (half (fx/ div 2))
+                   (m0 (fx/ sig div))
+                   (rem (fxmod sig div))
+                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
+              (fx+ sign (fxand m1 127))))))))))
+
+;; Encodes a 32-bit IEEE binary32 bit pattern into exact IEEE RNE satfinite E5M2 (matching _sw_f32_to_e5m2).
+(def- ref-f32-bits-to-e5m2 ((u i64)) -> i64
+  (let* ((sign (fxand (fx/ u 16777216) 128))
+         (mag (fxand u 2147483647))
+         (e32 (fxand (fx/ mag 8388608) 255))
+         (frac (fxand mag 8388607)))
+    (cond
+      ((fx> mag 2139095040) 127)
+      ((fx= mag 2139095040) (fx+ sign 123))
+      ((fx= mag 0) sign)
+      (t
+       (let ((exp (fx- e32 127)))
+         (cond
+           ((fx> exp 15) (fx+ sign 123))
+           ((fx< exp -17) sign)
+           ((fx>= exp -14)
+            (let* ((e0 (fx+ exp 15))
+                   (m0 (fx/ frac 2097152))
+                   (rem (fxand frac 2097151))
+                   (inc (or (fx> rem 1048576) (and (fx= rem 1048576) (fx= (fxand m0 1) 1))))
+                   (m1 (if inc (fx+ m0 1) m0))
+                   (e1 (if (fx= m1 4) (fx+ e0 1) e0))
+                   (m2 (if (fx= m1 4) 0 m1))
+                   (code (fx+ (fx* e1 4) m2)))
+              (fx+ sign (if (fx> code 123) 123 code))))
+           (t
+            (let* ((sig (fx+ 8388608 frac))
+                   (sh (fx+ 21 (fx- -14 exp)))
+                   (div (pow2-int sh 1))
+                   (half (fx/ div 2))
+                   (m0 (fx/ sig div))
+                   (rem (fxmod sig div))
+                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
+              (fx+ sign (fxand m1 127))))))))))
+
+;; Appends one little-endian u32 word to a unique strbuf.
+(def- push-le-u32 ((sb !strbuf) (u i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (fxand u 255))
+        (fxand (fx/ u 256) 255))
+      (fxand (fx/ u 65536) 255))
+    (fxand (fx/ u 16777216) 255)))
+
+;; Critical IEEE-754 F32 edge bit patterns (23 positive/special values, paired with sign-flipped twins for 46 edge inputs).
+(def- codec-edge-bits () -> (list i64)
+  (list 0 2147483648 981467136 985661440 989855744 994050048 1006632960 1015021568
+        1138753536 1139277824 1139802112 922746880 926941184 931135488 935329792
+        947912704 1197473792 1198522368 1199570944 2139095040 4286578688 2143289344 4290772992))
+
+;; Self-checks the pure-Alien E4M3FN & E5M2 reference encoders on exact half-min-subnormal, saturation, signed-zero, Inf, and NaN boundaries.
+(def- self-check-codec-oracles! () -> bool
+  (check! "Alien E4M3 0.0 == 0x00" (fx= (ref-f32-bits-to-e4m3 0) 0))
+  (check! "Alien E4M3 -0.0 == 0x80" (fx= (ref-f32-bits-to-e4m3 2147483648) 128))
+  (check! "Alien E4M3 448.0 == 0x7e" (fx= (ref-f32-bits-to-e4m3 1138753536) 126))
+  (check! "Alien E4M3 2^-10 (0x3a800000) == 0x00" (fx= (ref-f32-bits-to-e4m3 981467136) 0))
+  (check! "Alien E4M3 0x3a810000 == 0x01" (fx= (ref-f32-bits-to-e4m3 981532672) 1))
+  (check! "Alien E4M3 1.5*2^-10 == 0x01" (fx= (ref-f32-bits-to-e4m3 985661440) 1))
+  (check! "Alien E4M3 +Inf == 0x7e" (fx= (ref-f32-bits-to-e4m3 2139095040) 126))
+  (check! "Alien E4M3 -Inf == 0xfe" (fx= (ref-f32-bits-to-e4m3 4286578688) 254))
+  (check! "Alien E4M3 NaN == 0x7f" (fx= (ref-f32-bits-to-e4m3 2143289344) 127))
+  (check! "Alien E5M2 0.0 == 0x00" (fx= (ref-f32-bits-to-e5m2 0) 0))
+  (check! "Alien E5M2 -0.0 == 0x80" (fx= (ref-f32-bits-to-e5m2 2147483648) 128))
+  (check! "Alien E5M2 57344.0 == 0x7b" (fx= (ref-f32-bits-to-e5m2 1197473792) 123))
+  (check! "Alien E5M2 2^-17 (0x37000000) == 0x00" (fx= (ref-f32-bits-to-e5m2 922746880) 0))
+  (check! "Alien E5M2 0x37010000 == 0x01" (fx= (ref-f32-bits-to-e5m2 922812416) 1))
+  (check! "Alien E5M2 1.5*2^-17 == 0x01" (fx= (ref-f32-bits-to-e5m2 926941184) 1))
+  (check! "Alien E5M2 +Inf == 0x7b" (fx= (ref-f32-bits-to-e5m2 2139095040) 123))
+  (check! "Alien E5M2 -Inf == 0xfb" (fx= (ref-f32-bits-to-e5m2 4286578688) 251))
+  (check! "Alien E5M2 NaN == 0x7f" (fx= (ref-f32-bits-to-e5m2 2143289344) 127))
+  t)
+
+;; Appends all 65,536 BF16-aligned F32 bit patterns to the corpus strbuf.
+(def- push-bf16-corpus-in ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 65536) sb (push-bf16-corpus-in (push-le-u32 sb (fx* i 65536)) (fx+ i 1))))
+
+;; Appends edge patterns (and sign-flipped twins) to the corpus strbuf.
+(def- push-edge-corpus-in ((sb !strbuf) (es (list i64))) -> !strbuf
+  (if (null es) sb
+    (let* ((u (car es))
+           (neg (if (fx>= u 2147483648) (fx- u 2147483648) (fx+ u 2147483648))))
+      (push-edge-corpus-in (push-le-u32 (push-le-u32 sb u) neg) (cdr es)))))
+
+;; Computes expected E4M3FN or E5M2 byte string over all 65,582 corpus entries in pure Alien.
+(def- push-bf16-corpus-ref ((sb !strbuf) (i i64) (e5-p bool)) -> !strbuf
+  (if (fx>= i 65536) sb
+    (let ((u (fx* i 65536)))
+      (push-bf16-corpus-ref (strbuf-push-byte! sb (if e5-p (ref-f32-bits-to-e5m2 u) (ref-f32-bits-to-e4m3 u))) (fx+ i 1) e5-p))))
+
+;; Appends expected E4M3FN or E5M2 bytes for all 46 edge inputs in pure Alien.
+(def- push-edge-corpus-ref ((sb !strbuf) (es (list i64)) (e5-p bool)) -> !strbuf
+  (if (null es) sb
+    (let* ((u (car es))
+           (neg (if (fx>= u 2147483648) (fx- u 2147483648) (fx+ u 2147483648)))
+           (b1 (if e5-p (ref-f32-bits-to-e5m2 u) (ref-f32-bits-to-e4m3 u)))
+           (b2 (if e5-p (ref-f32-bits-to-e5m2 neg) (ref-f32-bits-to-e4m3 neg))))
+      (push-edge-corpus-ref (strbuf-push-byte! (strbuf-push-byte! sb b1) b2) (cdr es) e5-p))))
+
+;; Exact recognized skip line emitted by the live GPU SM80 codec probe.
+(def- live-codec-skip-line-p ((ln str)) -> bool
+  (equal ln "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable"))
+
+;; Classifies complete stdout lines from the live GPU SM80 codec probe into 'skip, 'done, or 'bad.
+;; Requires strictly either one recognized skip line OR one exact "LIVE_CODEC_DONE 65582" line.
+(def- classify-live-codec-lines ((ls (list str)) (skips i64) (dones i64)) -> sym
+  (if (null ls)
+    (cond
+      ((and (fx= skips 1) (fx= dones 0)) 'skip)
+      ((and (fx= skips 0) (fx= dones 1)) 'done)
+      (t 'bad))
+    (let ((ln (car ls)))
+      (cond
+        ((live-codec-skip-line-p ln) (classify-live-codec-lines (cdr ls) (fx+ skips 1) dones))
+        ((equal ln "LIVE_CODEC_DONE 65582") (classify-live-codec-lines (cdr ls) skips (fx+ dones 1)))
+        (t 'bad)))))
+
+;; Classifies complete stdout from the live GPU SM80 codec probe.
+(def- classify-live-codec-outcome ((out str)) -> sym
+  (classify-live-codec-lines (s/split-lines out) 0 0))
+
+;; Computes expected 65,582-byte E4M3FN and E5M2 reference outputs in pure Alien.
+(def- codec-ref-outputs () -> (pair str str)
+  (let* ((es (codec-edge-bits))
+         (want-e4 (strbuf-to-str (push-edge-corpus-ref (push-bf16-corpus-ref (strbuf-new 65582) 0 nil) es nil)))
+         (want-e5 (strbuf-to-str (push-edge-corpus-ref (push-bf16-corpus-ref (strbuf-new 65582) 0 t) es t))))
+    (cons want-e4 want-e5)))
+
+;; Builds 2B-aligned raw generic BF16 input (1 pad BF16 + 4x256 alternating +1.0/-1.0 BF16 = 2050 B).
+(def- push-unaligned-bf16-in ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 1024) sb
+    (let ((lo 128)
+          (hi (if (fx= (fxand i 1) 0) 63 191)))
+      (push-unaligned-bf16-in (strbuf-push-byte! (strbuf-push-byte! sb lo) hi) (fx+ i 1)))))
+
+;; Builds unaligned bf16 in fixture bytes.
+(def- build-unaligned-bf16-in () -> str
+  (strbuf-to-str (push-unaligned-bf16-in (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2050) 0) 0) 0)))
+
+;; Builds expected BF16 3.0 sentinel buffer (256 x 0x4040 = 512 B) for M=-7 no-op verification.
+(def- push-bf16-word-loop ((sb !strbuf) (lo i64) (hi i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-bf16-word-loop (strbuf-push-byte! (strbuf-push-byte! sb lo) hi) lo hi (fx- n 1))))
+
+;; Builds negm sentinel fixture bytes.
+(def- build-negm-sentinel () -> str
+  (strbuf-to-str (push-bf16-word-loop (strbuf-new 512) 64 64 256)))
+
+;; Verifies 2B-aligned raw generic BF16 output (2052 B): leading/trailing 9.0 (0x4110) sentinels + alternating silu(+-1.0) BF16 outputs.
+;; Exact silu(+1)=0.731058 -> BF16 0x3f3b (or adjacent +-1 ULP), silu(-1)=-0.268941 -> BF16 0xbe89 (or adjacent +-1 ULP).
+(def- check-unaligned-bf16-out-loop ((bs str) (i i64)) -> bool
+  (if (fx>= i 1024) t
+    (let* ((off (fx* (fx+ i 1) 2))
+           (u16 (fx+ (byte bs off) (fx* (byte bs (fx+ off 1)) 256)))
+           (want (if (fx= (fxand i 1) 0) 16187 48777))
+           (diff (if (fx>= u16 want) (fx- u16 want) (fx- want u16))))
+      (if (fx<= diff 2) (check-unaligned-bf16-out-loop bs (fx+ i 1)) nil))))
+
+;; Predicate checking verify unaligned bf16 out.
+(def- verify-unaligned-bf16-out-p ((bs str)) -> bool
+  (and (fx= (len bs) 2052)
+       (fx= (byte bs 0) 16) (fx= (byte bs 1) 65)
+       (fx= (byte bs 2050) 16) (fx= (byte bs 2051) 65)
+       (check-unaligned-bf16-out-loop bs 0)))
+
+;; Builds a valid 2052 B unaligned BF16 output for positive/negative host controls.
+(def- build-valid-unaligned-out-loop ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 1024) (strbuf-push-byte! (strbuf-push-byte! sb 16) 65)
+    (let ((u16 (if (fx= (fxand i 1) 0) 16187 48777)))
+      (build-valid-unaligned-out-loop (strbuf-push-byte! (strbuf-push-byte! sb (fxand u16 255)) (fx/ u16 256)) (fx+ i 1)))))
+
+;; Builds valid unaligned out fixture bytes.
+(def- build-valid-unaligned-out () -> str
+  (strbuf-to-str (build-valid-unaligned-out-loop (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2052) 16) 65) 0)))
+
+;; Builds non-uniform 513-element BF16 fixture (1026 B: 2 B prefix + 512 unique u16 patterns ((i*7+13)&0xFFFF))
+;; for production 2-byte-offset BF16 CAST bf16 p:0 roundtrip verification.
+(def- push-bf16-cast-in-loop ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 512) sb
+    (let ((u (fxand (fx+ (fx* i 7) 13) 65535)))
+      (push-bf16-cast-in-loop (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fx/ u 256)) (fx+ i 1)))))
+
+;; Builds bf16 cast in fixture bytes.
+(def- build-bf16-cast-in () -> str
+  (strbuf-to-str (push-bf16-cast-in-loop (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 1026) 90) 165) 0)))
+
+;; Builds bf16 cast want fixture bytes.
+(def- build-bf16-cast-want () -> str
+  (strbuf-to-str (push-bf16-cast-in-loop (strbuf-new 1024) 0)))
+
+;; Collects non-empty trimmed lines for strict single-line outcome checks.
+(def- m16-nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((tln (s/trim (car lines))))
+      (m16-nonempty-lines (cdr lines) (if (fx= (len tln) 0) acc (cons tln acc))))))
+
+;; Fail-closed verifier for --mock-verify codec probe: requires strictly one exact mock-pass completion line
+;; and rejects empty output, [SKIP], or conflicting lines.
+(def- verify-mock-codec-outcome-p ((out str)) -> bool
+  (let ((ne (m16-nonempty-lines (s/split-lines out) nil)))
+    (and (not (null ne)) (null (cdr ne))
+         (equal (car ne) "[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)"))))
+
+;; Fail-closed classifier and verifier for live GPU SM80 codec + raw unaligned/neg-M + 2B BF16 CAST probe output + files.
+;; Accepts ONLY strictly one recognized skip line OR strictly one exact "LIVE_CODEC_DONE 65582" line
+;; with all 5 output files present and byte-/oracle-exact.
+(def- verify-live-codec-outcome-p ((out str) (e4-path str) (e5-path str) (un-path str) (negm-path str) (cast-path str)) -> bool (!fs-ro)
+  (let ((kind (classify-live-codec-outcome out)))
+    (cond
+      ((eq kind 'skip) t)
+      ((and (eq kind 'done) (sh/file-p e4-path) (sh/file-p e5-path)
+            (sh/file-p un-path) (sh/file-p negm-path) (sh/file-p cast-path))
+       (let* ((got-e4 (read-file e4-path))
+              (got-e5 (read-file e5-path))
+              (got-un (read-file un-path))
+              (got-nm (read-file negm-path))
+              (got-cs (read-file cast-path)))
+         (if (not (and (fx= (len got-e4) 65582) (fx= (len got-e5) 65582)
+                       (verify-unaligned-bf16-out-p got-un)
+                       (equal got-nm (build-negm-sentinel))
+                       (equal got-cs (build-bf16-cast-want))))
+           nil
+           (let ((want (codec-ref-outputs)))
+             (and (equal got-e4 (car want)) (equal got-e5 (cdr want)))))))
+      (t nil))))
+
+;; Host negative and positive controls verifying verify-live-codec-outcome-p fails closed on
+;; malformed/duplicate/conflicting stdout lines, clobbered sentinels, and corrupted/untouched 2B BF16 CAST output.
+(def- self-check-codec-verifier! ((tmp str)) -> bool (!io !fs !fs-ro)
+  (let* ((miss-e4 (sh/path-join tmp "neg_missing_e4.bin"))
+         (miss-e5 (sh/path-join tmp "neg_missing_e5.bin"))
+         (short-e4 (sh/path-join tmp "neg_short_e4.bin"))
+         (short-e5 (sh/path-join tmp "neg_short_e5.bin"))
+         (ok-e4 (sh/path-join tmp "pos_ok_e4.bin"))
+         (ok-e5 (sh/path-join tmp "pos_ok_e5.bin"))
+         (bad-e4 (sh/path-join tmp "neg_bad_e4.bin"))
+         (ok-un (sh/path-join tmp "pos_ok_un.bin"))
+         (bad-un-lo (sh/path-join tmp "neg_bad_un_lo.bin"))
+         (bad-un-hi (sh/path-join tmp "neg_bad_un_hi.bin"))
+         (ok-nm (sh/path-join tmp "pos_ok_nm.bin"))
+         (bad-nm (sh/path-join tmp "neg_bad_nm.bin"))
+         (ok-cs (sh/path-join tmp "pos_ok_cs.bin"))
+         (bad-cs (sh/path-join tmp "neg_bad_cs.bin"))
+         (want (codec-ref-outputs))
+         (we4 (car want)) (we5 (cdr want))
+         (wun (build-valid-unaligned-out))
+         (wnm (build-negm-sentinel))
+         (wcs (build-bf16-cast-want))
+         (flip-b (if (fx= (byte we4 0) 0) 1 0))
+         (ce4 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) flip-b)) (sub we4 1 (len we4))))
+         (_w1 (write-file short-e4 "abc"))
+         (_w2 (write-file short-e5 "def"))
+         (_w3 (write-file ok-e4 we4))
+         (_w4 (write-file ok-e5 we5))
+         (_w5 (write-file bad-e4 ce4))
+         (_w6 (write-file ok-un wun))
+         (_w7 (write-file bad-un-lo (cat "XX" (sub wun 2 2052))))
+         (_w8 (write-file bad-un-hi (cat (sub wun 0 2050) "XX")))
+         (_w9 (write-file ok-nm wnm))
+         (_w10 (write-file bad-nm (cat "XX" (sub wnm 2 512))))
+         (_w11 (write-file ok-cs wcs))
+         (_w12 (write-file bad-cs (strbuf-to-str (push-bf16-word-loop (strbuf-new 1024) 192 127 512)))))
+    (check! "codec verifier accepts exact DONE with valid files"
+            (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 ok-un ok-nm ok-cs))
+    (check! "codec verifier rejects empty output even with valid files"
+            (not (verify-live-codec-outcome-p "" ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE with wrong count even with valid files"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 12\n" ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE with extra digit (655820) even with valid files"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 655820\n" ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE with trailing token even with valid files"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582 extra\n" ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects conflicting SKIP + malformed DONE even with valid files"
+            (not (verify-live-codec-outcome-p
+                   "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\nLIVE_CODEC_DONE 12\n"
+                   ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects conflicting SKIP + exact DONE even with valid files"
+            (not (verify-live-codec-outcome-p
+                   "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\nLIVE_CODEC_DONE 65582\n"
+                   ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects duplicate DONE even with valid files"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\nLIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects duplicate SKIP even with valid files"
+            (not (verify-live-codec-outcome-p
+                   "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\n[SKIP] live GPU SwishLN SM80 FP8 codec probe: no CUDA devices\n"
+                   ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects unrecognized SKIP even with valid files"
+            (not (verify-live-codec-outcome-p
+                   "[SKIP] live GPU SwishLN SM80 FP8 codec probe: unknown\n"
+                   ok-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when output files are missing"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" miss-e4 miss-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when output files are truncated"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" short-e4 short-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when output file has 1-byte corruption"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" bad-e4 ok-e5 ok-un ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when 2B-aligned leading canary is clobbered"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 bad-un-lo ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when 2B-aligned trailing canary is clobbered"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 bad-un-hi ok-nm ok-cs)))
+    (check! "codec verifier rejects DONE when M=-7 sentinel is clobbered"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 ok-un bad-nm ok-cs)))
+    (check! "codec verifier rejects DONE when 2B-offset BF16 CAST output is untouched NaN"
+            (not (verify-live-codec-outcome-p "LIVE_CODEC_DONE 65582\n" ok-e4 ok-e5 ok-un ok-nm bad-cs)))
+    (check! "codec verifier accepts explicit recognized [SKIP] CUDA unavailable"
+            (verify-live-codec-outcome-p "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\n" miss-e4 miss-e5 miss-e4 miss-e5 miss-e4))
+    (check! "codec verifier rejects unrecognized [SKIP] variant"
+            (not (verify-live-codec-outcome-p "[SKIP] live GPU SwishLN SM80 FP8 codec probe: no CUDA devices\n" miss-e4 miss-e5 miss-e4 miss-e5 miss-e4)))
+    (check! "mock codec verifier accepts exact completion line"
+            (verify-mock-codec-outcome-p "[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)\n"))
+    (check! "mock codec verifier rejects empty output"
+            (not (verify-mock-codec-outcome-p "")))
+    (check! "mock codec verifier rejects [SKIP]"
+            (not (verify-mock-codec-outcome-p "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\n")))
+    (check! "mock codec verifier rejects conflicting extra line"
+            (not (verify-mock-codec-outcome-p "[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)\n[SKIP] extra\n")))
+    t))
+
+;; Runs the live GPU SM80 codec + raw unaligned/neg-M + 2B BF16 CAST probe, captures stdout, and enforces fail-closed verification.
+;; Explicitly clears mock env overrides so the live leg can never inherit mock CUDA mode.
+(def- run-live-codec-probe! ((cbin str) (ptx-path str) (in-path str) (e4-path str) (e5-path str)
+                             (un-in str) (un-out str) (nm-out str) (cs-in str) (cs-out str) (ld str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((argv (list "/usr/bin/env" (cat "LD_LIBRARY_PATH=" ld)
+                     "ALIEN_ML_ALLOW_MOCK=" "ALIEN_ML_CUDA_LIB="
+                     cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out))
+         (r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (str (at r 1)))
+         (err (str (at r 2))))
+    (if (not (fx= rc 0))
+      (progn
+        (print (cat "[FAIL] run SwishLN SM80 codec probe (live GPU or [SKIP]) (rc=" (str rc) ")"))
+        (if (fx> (len out) 0) (print (cat "  [out] " (s/trim out))) nil)
+        (if (fx> (len err) 0) (print (cat "  [err] " (s/trim err))) nil)
+        nil)
+      (let ((ok (verify-live-codec-outcome-p out e4-path e5-path un-out nm-out cs-out))
+            (kind (classify-live-codec-outcome out)))
+        (if ok
+          (if (eq kind 'done)
+            (progn
+              (print "[PASS] run SwishLN SM80 codec probe (live GPU)")
+              (if (fx> (len out) 0) (print (cat "  " (s/trim out))) nil)
+              (print "[PASS] live GPU SwishLN SM80 software FP8 codec (65582 patterns) + 2B-aligned BF16 canaries + M=-7 sentinel + 2B BF16 CAST verified in pure Alien")
+              t)
+            (progn
+              (print "[SKIP] run SwishLN SM80 codec probe (live GPU): CUDA unavailable")
+              (if (fx> (len out) 0) (print (cat "  " (s/trim out))) nil)
+              t))
+          (progn
+            (print "[FAIL] live GPU SM80 codec probe failed fail-closed verification (missing marker/files or byte mismatch)")
+            (if (fx> (len out) 0) (print (cat "  [out] " (s/trim out))) nil)
+            nil))))))
+
+;; Alien source for the --link-exe driver testing ml.cuda_swish_ln + BF16 COPY_STRIDED end-to-end (CPU + live CUDA).
+(def- alien-driver-source-p1 () -> (list str)
+  (list
+    "(import ml.cuda_swish_ln :as sln)"
+    "(import ml.rt_ffi_gpu :as rtg)"
+    "(import ml.bin_codec :as bc)"
+    "(import ml.math_pure :as mp)"
+    "(import str :as s)"
+    ";; Helper implementing must ok."
+    "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
+    "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
+    ";; Helper implementing must err."
+    "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
+    "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
+    ";; Helper implementing assert."
+    "(def- assert! ((lbl str) (ok bool)) -> bool"
+    "  (if ok t (error (cat \"assert failed: \" lbl))))"
+    ";; Appends u32 le to a byte buffer."
+    "(def- push-u32-le ((sb !strbuf) (u i64)) -> !strbuf"
+    "  (strbuf-push-byte!"
+    "    (strbuf-push-byte!"
+    "      (strbuf-push-byte!"
+    "        (strbuf-push-byte! sb (fxand u 255))"
+    "        (fxand (fx/ u 256) 255))"
+    "      (fxand (fx/ u 65536) 255))"
+    "    (fxand (fx/ u 16777216) 255)))"
+    ";; Tail-recursive helper for f32 bytes."
+    "(def- f32-bytes-loop ((sb !strbuf) (xs (list f64))) -> !strbuf"
+    "  (if (null xs) sb (f32-bytes-loop (push-u32-le sb (bc/f32-to-bits (car xs))) (cdr xs))))"
+    ";; Helper implementing f32 bytes."
+    "(def- f32-bytes ((xs (list f64))) -> str"
+    "  (strbuf-to-str (f32-bytes-loop (strbuf-new (fx* (len xs) 4)) xs)))"
+    ";; Tail-recursive helper for zero bytes."
+    "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+    "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
+    ";; Helper implementing zero bytes."
+    "(def- zero-bytes ((n i64)) -> str"
+    "  (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n)))"
+    ";; Reads u32 le from a raw byte buffer."
+    "(def- read-u32-le ((bs str) (off i64)) -> i64"
+    "  (fx+ (byte bs off)"
+    "       (fx+ (fx* (byte bs (fx+ off 1)) 256)"
+    "            (fx+ (fx* (byte bs (fx+ off 2)) 65536)"
+    "                 (fx* (byte bs (fx+ off 3)) 16777216)))))"
+    ";; Reads f32 from a raw byte buffer."
+    "(def- read-f32 ((bs str) (idx i64)) -> f64"
+    "  (bc/bits-to-f32 (read-u32-le bs (fx* idx 4))))"
+    ";; Helper implementing free all."
+    "(def- free-all! ((ctx sln/SwishLnCtx) (hs (list i64))) -> bool !ffi"
+    "  (if (null hs) t (progn (must-ok \"free\" (sln/swish-ln-free ctx (car hs))) (free-all! ctx (cdr hs)))))"
+    ";; Predicate checking near."
+    "(def- near-p ((a f64) (b f64) (tol f64)) -> bool"
+    "  (let ((d (f64- a b))) (and (f64< d tol) (f64> d (f64- 0.0 tol)))))"
+    ";; Helper implementing decode e4m3."
+    "(def- decode-e4m3 ((b i64)) -> f64"
+    "  (let* ((sgn (if (fx>= b 128) -1.0 1.0))"
+    "         (mag (fxand b 127)) (e (fx/ mag 8)) (m (fxand mag 7)))"
+    "    (cond ((fx= mag 127) (f64/ 0.0 0.0))"
+    "          ((fx= e 0) (f64* sgn (f64* (f64 m) 0.001953125)))"
+    "          (t (f64* sgn (f64* (f64+ 1.0 (f64* (f64 m) 0.125)) (mp/exp2 (f64 (fx- e 7)))))))))"
+    ";; Helper implementing decode e5m2."
+    "(def- decode-e5m2 ((b i64)) -> f64"
+    "  (let* ((sgn (if (fx>= b 128) -1.0 1.0))"
+    "         (mag (fxand b 127)) (e (fx/ mag 4)) (m (fxand mag 3)))"
+    "    (cond ((and (fx= e 31) (fx> m 0)) (f64/ 0.0 0.0))"
+    "          ((fx= e 31) (f64* sgn (f64/ 1.0 0.0)))"
+    "          ((fx= e 0) (f64* sgn (f64* (f64 m) 0.0000152587890625)))"
+    "          (t (f64* sgn (f64* (f64+ 1.0 (f64* (f64 m) 0.25)) (mp/exp2 (f64 (fx- e 15)))))))))"
+    ";; Appends u16 le to a byte buffer."
+    "(def- push-u16-le ((sb !strbuf) (u i64)) -> !strbuf"
+    "  (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fxand (fx/ u 256) 255)))"
+    ";; Tail-recursive helper for bf16 bytes."
+    "(def- bf16-bytes-loop ((sb !strbuf) (xs (list f64))) -> !strbuf"
+    "  (if (null xs) sb (bf16-bytes-loop (push-u16-le sb (fx/ (bc/f32-to-bits (car xs)) 65536)) (cdr xs))))"
+    ";; Helper implementing bf16 bytes."
+    "(def- bf16-bytes ((xs (list f64))) -> str"
+    "  (strbuf-to-str (bf16-bytes-loop (strbuf-new (fx* (len xs) 2)) xs)))"
+    ";; Reads bf16 from a raw byte buffer."
+    "(def- read-bf16 ((bs str) (idx i64)) -> f64"
+    "  (let ((off (fx* idx 2)))"
+    "    (bc/bits-to-f32 (fx* (fx+ (byte bs off) (fx* (byte bs (fx+ off 1)) 256)) 65536))))"
+    ";; Reads act from a raw byte buffer."
+    "(def- read-act ((bs str) (idx i64) (bf16-p bool)) -> f64"
+    "  (if bf16-p (read-bf16 bs idx) (read-f32 bs idx)))"
+    ";; Independent pure-Alien f64 oracle computing exact SwishLN fwd (y, row_scale, global_amax, E4M3) & bwd (dx, row_scale, global_amax, E5M2) from raw inputs."
+    "(def- sln-in-val ((idx i64) (salt i64)) -> f64"
+    "  ;; Multiples of 0.25 are 100% exact in both F32 and BF16 so BF16 & F32 share the exact same input values."
+    "  (f64* (f64 (fx- (fxmod (fx+ (fx* idx 7) salt) 13) 6)) 0.25))"
+    ";; Helper implementing gen seq f32."
+    "(def- gen-seq-f32 ((i i64) (n i64) (salt i64) (acc (list f64))) -> (list f64)"
+    "  (if (fx>= i n) (reverse acc) (gen-seq-f32 (fx+ i 1) n salt (cons (sln-in-val i salt) acc))))"
+    ";; Helper implementing sln z."
+    "(def- sln-z ((r i64) (c i64) (d i64)) -> f64"
+    "  (let ((idx (fx+ (fx* r d) c))) (f64+ (sln-in-val idx 1) (sln-in-val idx 5))))"
+    ";; Tail-recursive helper for sln row sum."
+    "(def- sln-row-sum-loop ((r i64) (c i64) (d i64) (acc f64)) -> f64"
+    "  (if (fx>= c d) acc (sln-row-sum-loop r (fx+ c 1) d (f64+ acc (sln-z r c d)))))"
+    ";; Tail-recursive helper for sln row var."
+    "(def- sln-row-var-loop ((r i64) (c i64) (d i64) (mu f64) (acc f64)) -> f64"
+    "  (if (fx>= c d) (f64/ acc (f64 d))"
+    "    (let ((df (f64- (sln-z r c d) mu)))"
+    "      (sln-row-var-loop r (fx+ c 1) d mu (f64+ acc (f64* df df))))))"
+    ";; Helper implementing sln row fwd check."
+    "(def- sln-row-fwd-check ((y-bs str) (fp8-bs str) (ro-bs str) (r i64) (c i64) (d i64)"
+    "                         (mu f64) (rstd f64) (gated-p bool) (bf16-p bool) (inv-sc f64) (row-sc f64) (ramax f64)) -> f64"
+    "  (if (fx>= c d) ramax"
+    "    (let* ((idx (fx+ (fx* r d) c))"
+    "           (z (sln-z r c d))"
+    "           (xhat (f64* (f64- z mu) rstd))"
+    "           (g (sln-in-val c 3)) (b (sln-in-val c 9))"
+    "           (h (f64+ (f64* xhat g) b))"
+    "           (sig (mp/sigmoid h))"
+    "           (want-y (if gated-p (f64* z sig) (f64* h sig)))"
+    "           (ay (if (f64< want-y 0.0) (f64- 0.0 want-y) want-y))"
+    "           (got-ro (read-act ro-bs idx bf16-p))"
+    "           (got-y (read-act y-bs idx bf16-p))"
+    "           (q (decode-e4m3 (byte fp8-bs idx)))"
+    "           (dq (f64* q row-sc))"
+    "           (ytol (if bf16-p (f64+ 3.0e-2 (f64* ay 2.0e-2)) 2.0e-3))"
+    "           (qtol (f64+ 4.0e-2 (f64* ay 0.16))))"
+    "      (assert! \"swishln indep res_out\" (near-p got-ro z (if bf16-p 2.0e-2 1.0e-5)))"
+    "      (assert! \"swishln indep y\" (near-p got-y want-y ytol))"
+    "      (assert! \"swishln indep y_fp8\" (near-p dq want-y qtol))"
+  ))
+
+;; Alien driver source fragment (part 2).
+(def- alien-driver-source-p2 () -> (list str)
+  (list
+    "      (sln-row-fwd-check y-bs fp8-bs ro-bs r (fx+ c 1) d mu rstd gated-p bf16-p inv-sc row-sc (if (f64> ay ramax) ay ramax)))))"
+    ";; Tail-recursive helper for sln row amax."
+    "(def- sln-row-amax-loop ((r i64) (c i64) (d i64) (mu f64) (rstd f64) (gated-p bool) (acc f64)) -> f64"
+    "  (if (fx>= c d) acc"
+    "    (let* ((z (sln-z r c d)) (xhat (f64* (f64- z mu) rstd))"
+    "           (h (f64+ (f64* xhat (sln-in-val c 3)) (sln-in-val c 9)))"
+    "           (sig (mp/sigmoid h))"
+    "           (y (if gated-p (f64* z sig) (f64* h sig)))"
+    "           (ay (if (f64< y 0.0) (f64- 0.0 y) y)))"
+    "      (sln-row-amax-loop r (fx+ c 1) d mu rstd gated-p (if (f64> ay acc) ay acc)))))"
+    ";; Helper implementing sln check fwd rows."
+    "(def- sln-check-fwd-rows ((y-bs str) (fp8-bs str) (ro-bs str) (rsc-bs str) (r i64) (m i64) (d i64)"
+    "                          (rms-p bool) (gated-p bool) (bf16-p bool) (inv-sc f64) (gamax f64)) -> f64"
+    "  (if (fx>= r m) gamax"
+    "    (let* ((mu (if rms-p 0.0 (f64/ (sln-row-sum-loop r 0 d 0.0) (f64 d))))"
+    "           (rstd (f64/ 1.0 (f64sqrt (f64+ (sln-row-var-loop r 0 d mu 0.0) 1.0e-5))))"
+    "           (want-ra (sln-row-amax-loop r 0 d mu rstd gated-p 0.0))"
+    "           (want-sc (if (f64> inv-sc 0.0) (f64/ 1.0 inv-sc)"
+    "                      (let ((s (f64/ want-ra 448.0))) (if (f64> s 1.0e-12) s 1.0e-12))))"
+    "           (got-rsc (read-f32 rsc-bs r)))"
+    "      (if (f64= inv-sc 0.0)"
+    "        (assert! \"swishln indep fwd row_scale\" (near-p got-rsc want-sc (f64+ 1.0e-4 (f64* want-sc 3.0e-2))))"
+    "        nil)"
+    "      (let ((ra (sln-row-fwd-check y-bs fp8-bs ro-bs r 0 d mu rstd gated-p bf16-p inv-sc want-sc 0.0)))"
+    "        (sln-check-fwd-rows y-bs fp8-bs ro-bs rsc-bs (fx+ r 1) m d rms-p gated-p bf16-p inv-sc (if (f64> ra gamax) ra gamax))))))"
+    ";; Helper implementing sln bwd sums."
+    "(def- sln-bwd-sums ((r i64) (c i64) (d i64) (mu f64) (rstd f64) (gated-p bool) (s1 f64) (s2 f64)) -> (pair f64 f64)"
+    "  (if (fx>= c d) (cons s1 s2)"
+    "    (let* ((idx (fx+ (fx* r d) c)) (z (sln-z r c d)) (dy (sln-in-val idx 11))"
+    "           (xhat (f64* (f64- z mu) rstd)) (g (sln-in-val c 3)) (b (sln-in-val c 9))"
+    "           (h (f64+ (f64* xhat g) b)) (sig (mp/sigmoid h))"
+    "           (dh (f64* dy (if gated-p (f64* z (f64* sig (f64- 1.0 sig)))"
+    "                          (f64* sig (f64+ 1.0 (f64* h (f64- 1.0 sig)))))))"
+    "           (du (f64* dh g)))"
+    "      (sln-bwd-sums r (fx+ c 1) d mu rstd gated-p (f64+ s1 du) (f64+ s2 (f64* du xhat))))))"
+    ";; Helper implementing sln bwd dx."
+    "(def- sln-bwd-dx ((r i64) (c i64) (d i64) (mu f64) (rstd f64) (rms-p bool) (gated-p bool) (s1 f64) (s2 f64)) -> f64"
+    "  (let* ((idx (fx+ (fx* r d) c)) (z (sln-z r c d)) (dy (sln-in-val idx 11))"
+    "         (xhat (f64* (f64- z mu) rstd)) (g (sln-in-val c 3)) (b (sln-in-val c 9))"
+    "         (h (f64+ (f64* xhat g) b)) (sig (mp/sigmoid h))"
+    "         (dh (f64* dy (if gated-p (f64* z (f64* sig (f64- 1.0 sig)))"
+    "                        (f64* sig (f64+ 1.0 (f64* h (f64- 1.0 sig)))))))"
+    "         (du (f64* dh g))"
+    "         (dxd (if gated-p (f64* dy sig) 0.0))"
+    "         (m1 (if rms-p 0.0 (f64/ s1 (f64 d))))"
+    "         (m2 (f64/ s2 (f64 d))))"
+    "    (f64+ dxd (f64* rstd (f64- (f64- du m1) (f64* xhat m2))))))"
+    ";; Helper implementing sln bwd row amax."
+    "(def- sln-bwd-row-amax ((r i64) (c i64) (d i64) (mu f64) (rstd f64) (rms-p bool) (gated-p bool) (s1 f64) (s2 f64) (acc f64)) -> f64"
+    "  (if (fx>= c d) acc"
+    "    (let* ((v (sln-bwd-dx r c d mu rstd rms-p gated-p s1 s2))"
+    "           (av (if (f64< v 0.0) (f64- 0.0 v) v)))"
+    "      (sln-bwd-row-amax r (fx+ c 1) d mu rstd rms-p gated-p s1 s2 (if (f64> av acc) av acc)))))"
+    ";; Helper implementing sln row bwd check."
+    "(def- sln-row-bwd-check ((dx-bs str) (dx5-bs str) (r i64) (c i64) (d i64) (mu f64) (rstd f64)"
+    "                         (rms-p bool) (gated-p bool) (bf16-p bool) (s1 f64) (s2 f64) (row-sc f64) (ramax f64)) -> f64"
+    "  (if (fx>= c d) ramax"
+    "    (let* ((idx (fx+ (fx* r d) c))"
+    "           (want-dx (sln-bwd-dx r c d mu rstd rms-p gated-p s1 s2))"
+    "           (adx (if (f64< want-dx 0.0) (f64- 0.0 want-dx) want-dx))"
+    "           (got-dx (read-act dx-bs idx bf16-p))"
+    "           (dq (f64* (decode-e5m2 (byte dx5-bs idx)) row-sc))"
+    "           (xtol (if bf16-p (f64+ 5.0e-2 (f64* adx 4.0e-2)) 5.0e-3))"
+    "           (qtol (f64+ 6.0e-2 (f64* adx 0.28))))"
+    "      (assert! \"swishln indep dx\" (near-p got-dx want-dx xtol))"
+    "      (assert! \"swishln indep dx_e5m2\" (near-p dq want-dx qtol))"
+    "      (sln-row-bwd-check dx-bs dx5-bs r (fx+ c 1) d mu rstd rms-p gated-p bf16-p s1 s2 row-sc (if (f64> adx ramax) adx ramax)))))"
+    ";; Helper implementing sln check bwd rows."
+    "(def- sln-check-bwd-rows ((dx-bs str) (dx5-bs str) (brsc-bs str) (r i64) (m i64) (d i64)"
+    "                          (rms-p bool) (gated-p bool) (bf16-p bool) (inv-sc f64) (gamax f64)) -> f64"
+    "  (if (fx>= r m) gamax"
+    "    (let* ((mu (if rms-p 0.0 (f64/ (sln-row-sum-loop r 0 d 0.0) (f64 d))))"
+    "           (rstd (f64/ 1.0 (f64sqrt (f64+ (sln-row-var-loop r 0 d mu 0.0) 1.0e-5))))"
+    "           (ss (sln-bwd-sums r 0 d mu rstd gated-p 0.0 0.0))"
+    "           (s1 (car ss)) (s2 (cdr ss))"
+    "           (want-ra (sln-bwd-row-amax r 0 d mu rstd rms-p gated-p s1 s2 0.0))"
+    "           (want-sc (if (f64> inv-sc 0.0) (f64/ 1.0 inv-sc)"
+    "                      (let ((s (f64/ want-ra 57344.0))) (if (f64> s 1.0e-12) s 1.0e-12))))"
+    "           (got-rsc (read-f32 brsc-bs r)))"
+    "      (if (f64= inv-sc 0.0)"
+    "        (assert! \"swishln indep bwd row_scale\" (near-p got-rsc want-sc (f64+ 1.0e-5 (f64* want-sc 4.0e-2))))"
+    "        nil)"
+    "      (let ((ra (sln-row-bwd-check dx-bs dx5-bs r 0 d mu rstd rms-p gated-p bf16-p s1 s2 want-sc 0.0)))"
+    "        (sln-check-bwd-rows dx-bs dx5-bs brsc-bs (fx+ r 1) m d rms-p gated-p bf16-p inv-sc (if (f64> ra gamax) ra gamax))))))"
+    ";; Tail-recursive helper for sln row stats."
+    "(def- sln-row-stats-loop ((r i64) (m i64) (d i64) (rms-p bool) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))"
+    "  (if (fx>= r m) (reverse acc)"
+    "    (let* ((mu (if rms-p 0.0 (f64/ (sln-row-sum-loop r 0 d 0.0) (f64 d))))"
+    "           (rstd (f64/ 1.0 (f64sqrt (f64+ (sln-row-var-loop r 0 d mu 0.0) 1.0e-5)))))"
+    "      (sln-row-stats-loop (fx+ r 1) m d rms-p (cons (cons mu rstd) acc)))))"
+    ";; Tail-recursive helper for sln col dgb."
+    "(def- sln-col-dgb-loop ((stats (list (pair f64 f64))) (r i64) (c i64) (d i64) (gated-p bool) (adg f64) (adb f64)) -> (pair f64 f64)"
+    "  (if (null stats) (cons adg adb)"
+    "    (let* ((st (car stats)) (mu (car st)) (rstd (cdr st))"
+    "           (idx (fx+ (fx* r d) c)) (z (sln-z r c d)) (dy (sln-in-val idx 11))"
+    "           (xhat (f64* (f64- z mu) rstd)) (g (sln-in-val c 3)) (b (sln-in-val c 9))"
+    "           (h (f64+ (f64* xhat g) b)) (sig (mp/sigmoid h))"
+    "           (dh (f64* dy (if gated-p (f64* z (f64* sig (f64- 1.0 sig)))"
+    "                          (f64* sig (f64+ 1.0 (f64* h (f64- 1.0 sig))))))))"
+    "      (sln-col-dgb-loop (cdr stats) (fx+ r 1) c d gated-p (f64+ adg (f64* dh xhat)) (f64+ adb dh)))))"
+    ";; Helper implementing sln check dgb cols."
+    "(def- sln-check-dgb-cols ((dg-bs str) (db-bs str) (stats (list (pair f64 f64))) (c i64) (d i64) (gated-p bool) (bf16-p bool)) -> bool"
+    "  (if (fx>= c d) t"
+    "    (let* ((want (sln-col-dgb-loop stats 0 c d gated-p 0.0 0.0))"
+    "           (wdg (car want)) (wdb (cdr want))"
+  ))
+
+;; Alien driver source fragment (part 3).
+(def- alien-driver-source-p3 () -> (list str)
+  (list
+    "           (adg (if (f64< wdg 0.0) (f64- 0.0 wdg) wdg))"
+    "           (adb (if (f64< wdb 0.0) (f64- 0.0 wdb) wdb))"
+    "           (gtol (if bf16-p (f64+ 5.0e-2 (f64* adg 4.0e-2)) 5.0e-3))"
+    "           (btol (if bf16-p (f64+ 5.0e-2 (f64* adb 4.0e-2)) 5.0e-3)))"
+    "      (assert! \"swishln indep dgamma\" (near-p (read-f32 dg-bs c) wdg gtol))"
+    "      (assert! \"swishln indep dbeta\" (near-p (read-f32 db-bs c) wdb btol))"
+    "      (sln-check-dgb-cols dg-bs db-bs stats (fx+ c 1) d gated-p bf16-p))))"
+    ";; Runs mode scale."
+    "(def- test-mode-scale! ((ctx sln/SwishLnCtx) (mode sym) (m i64) (d i64) (inv-sc f64) (bf16-p bool) (tiles i64)) -> bool !ffi"
+    "  (let* ((n (fx* m d))"
+    "         (adt (if bf16-p 'bf16 'f32))"
+    "         (bpe (if bf16-p 2 4))"
+    "         (nbytes (fx* n bpe))"
+    "         (rms-p (or (eq mode 'silu_rms) (eq mode 'gated_rms)))"
+    "         (gated-p (or (eq mode 'gated_ln) (eq mode 'gated_rms)))"
+    "         (xs (gen-seq-f32 0 n 1 nil))"
+    "         (rs (gen-seq-f32 0 n 5 nil))"
+    "         (gs (gen-seq-f32 0 d 3 nil))"
+    "         (bs (gen-seq-f32 0 d 9 nil))"
+    "         (dys (gen-seq-f32 0 n 11 nil))"
+    "         (enc (lambda ((vs (list f64))) -> str (if bf16-p (bf16-bytes vs) (f32-bytes vs))))"
+    "         (hx (must-ok \"up-x\" (sln/swish-ln-upload-bytes ctx adt (enc xs) n)))"
+    "         (hres (must-ok \"up-res\" (sln/swish-ln-upload-bytes ctx adt (enc rs) n)))"
+    "         (hg (must-ok \"up-g\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes gs) d)))"
+    "         (hb (must-ok \"up-b\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes bs) d)))"
+    "         (hrout (must-ok \"up-ro\" (sln/swish-ln-upload-bytes ctx adt (zero-bytes nbytes) n)))"
+    "         (hy (must-ok \"up-y\" (sln/swish-ln-upload-bytes ctx adt (zero-bytes nbytes) n)))"
+    "         (hfp8 (must-ok \"up-fp8\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes n) n)))"
+    "         (hmean (must-ok \"up-m\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* m 4)) m)))"
+    "         (hrstd (must-ok \"up-r\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* m 4)) m)))"
+    "         (hrsc (must-ok \"up-rsc\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* m 4)) m)))"
+    "         (hamax (must-ok \"up-am\" (sln/swish-ln-upload-bytes ctx 'u32 (zero-bytes 4) 1)))"
+    "         (fd (sln/swish-ln-fwd-desc hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax m d 1.0e-5 inv-sc mode)))"
+    "    (must-ok \"fwd\" (sln/swish-ln-fwd! ctx fd))"
+    "    (let* ((ro-bs (must-ok \"dl-ro\" (sln/swish-ln-download-bytes ctx hrout nbytes)))"
+    "           (y-bs (must-ok \"dl-y\" (sln/swish-ln-download-bytes ctx hy nbytes)))"
+    "           (fp8-bs (must-ok \"dl-fp8\" (sln/swish-ln-download-bytes ctx hfp8 n)))"
+    "           (rsc-bs (must-ok \"dl-rsc\" (sln/swish-ln-download-bytes ctx hrsc (fx* m 4))))"
+    "           (am-bs (must-ok \"dl-am\" (sln/swish-ln-download-bytes ctx hamax 4)))"
+    "           (want-fam (sln-check-fwd-rows y-bs fp8-bs ro-bs rsc-bs 0 m d rms-p gated-p bf16-p inv-sc 0.0))"
+    "           (got-fam (bc/bits-to-f32 (read-u32-le am-bs 0)))"
+    "           (hdy (must-ok \"up-dy\" (sln/swish-ln-upload-bytes ctx adt (enc dys) n)))"
+    "           (hdx (must-ok \"up-dx\" (sln/swish-ln-upload-bytes ctx adt (zero-bytes nbytes) n)))"
+    "           (hdx5 (must-ok \"up-dx5\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes n) n)))"
+    "           (hbrsc (must-ok \"up-brsc\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* m 4)) m)))"
+    "           (hbam (must-ok \"up-bam\" (sln/swish-ln-upload-bytes ctx 'u32 (zero-bytes 4) 1)))"
+    "           (hdg (must-ok \"up-dg\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* d 4)) d)))"
+    "           (hdb (must-ok \"up-db\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* d 4)) d)))"
+    "           (bd (sln/swish-ln-bwd-desc hdy hrout hg hb hmean hrstd hdx hdx5 hbrsc hbam hdg hdb 0 0 m d inv-sc mode tiles)))"
+    "      (assert! \"swishln indep fwd global_amax\" (near-p got-fam want-fam (f64+ 3.0e-2 (f64* want-fam 3.0e-2))))"
+    "      (must-ok \"bwd\" (sln/swish-ln-bwd! ctx bd))"
+    "      (let* ((dx-bs (must-ok \"dl-dx\" (sln/swish-ln-download-bytes ctx hdx nbytes)))"
+    "             (dx5-bs (must-ok \"dl-dx5\" (sln/swish-ln-download-bytes ctx hdx5 n)))"
+    "             (brsc-bs (must-ok \"dl-brsc\" (sln/swish-ln-download-bytes ctx hbrsc (fx* m 4))))"
+    "             (bam-bs (must-ok \"dl-bam\" (sln/swish-ln-download-bytes ctx hbam 4)))"
+    "             (dg-bs (must-ok \"dl-dg\" (sln/swish-ln-download-bytes ctx hdg (fx* d 4))))"
+    "             (db-bs (must-ok \"dl-db\" (sln/swish-ln-download-bytes ctx hdb (fx* d 4))))"
+    "             (want-bam (sln-check-bwd-rows dx-bs dx5-bs brsc-bs 0 m d rms-p gated-p bf16-p inv-sc 0.0))"
+    "             (got-bam (bc/bits-to-f32 (read-u32-le bam-bs 0)))"
+    "             (stats (sln-row-stats-loop 0 m d rms-p nil)))"
+    "        (assert! \"swishln indep bwd global_amax\" (near-p got-bam want-bam (f64+ 5.0e-2 (f64* want-bam 4.0e-2))))"
+    "        (sln-check-dgb-cols dg-bs db-bs stats 0 d gated-p bf16-p)"
+    "        (if (or (fx> tiles 0) (fx> m 8))"
+    "          ;; Multi-tile reduction bitwise repeatability check (second bwd pass into fresh dgamma/dbeta buffers)."
+    "          (let* ((hdg2 (must-ok \"up-dg2\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* d 4)) d)))"
+    "                 (hdb2 (must-ok \"up-db2\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes (fx* d 4)) d)))"
+    "                 (bd2 (sln/swish-ln-bwd-desc hdy hrout hg hb hmean hrstd hdx hdx5 hbrsc hbam hdg2 hdb2 0 0 m d inv-sc mode tiles)))"
+    "            (must-ok \"bwd-repeat\" (sln/swish-ln-bwd! ctx bd2))"
+    "            (let ((dg-bs2 (must-ok \"dl-dg2\" (sln/swish-ln-download-bytes ctx hdg2 (fx* d 4))))"
+    "                  (db-bs2 (must-ok \"dl-db2\" (sln/swish-ln-download-bytes ctx hdb2 (fx* d 4)))))"
+    "              (assert! \"swishln dgamma bitwise repeatable\" (equal dg-bs dg-bs2))"
+    "              (assert! \"swishln dbeta bitwise repeatable\" (equal db-bs db-bs2))"
+    "              (free-all! ctx (list hdg2 hdb2))))"
+    "          nil))"
+    "      (free-all! ctx (list hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax hdy hdx hdx5 hbrsc hbam hdg hdb)))))"
+    ";; Restores live/CPU coverage for dynamic FP8 with NULL row_scale (row_scale_h=0) and canonical NaN/Inf row propagation."
+    "(def- sln-check-null-rsc-row ((y-bs str) (fp8-bs str) (r i64) (c i64) (d i64) (row-sc f64) (bf16-p bool) (max-q f64)) -> f64"
+    "  (if (fx>= c d) max-q"
+    "    (let* ((idx (fx+ (fx* r d) c))"
+    "           (yv (read-act y-bs idx bf16-p))"
+    "           (ay (if (f64< yv 0.0) (f64- 0.0 yv) yv))"
+    "           (q (decode-e4m3 (byte fp8-bs idx)))"
+    "           (aq (if (f64< q 0.0) (f64- 0.0 q) q))"
+    "           (dq (f64* q row-sc))"
+    "           (qtol (f64+ 4.0e-2 (f64* ay 0.16))))"
+    "      (assert! \"swishln null-row-scale dynamic FP8 matches y\" (near-p dq yv qtol))"
+    "      (sln-check-null-rsc-row y-bs fp8-bs r (fx+ c 1) d row-sc bf16-p (if (f64> aq max-q) aq max-q)))))"
+    ";; Helper implementing sln row y amax."
+    "(def- sln-row-y-amax ((y-bs str) (r i64) (c i64) (d i64) (bf16-p bool) (acc f64)) -> f64"
+    "  (if (fx>= c d) acc"
+    "    (let* ((v (read-act y-bs (fx+ (fx* r d) c) bf16-p))"
+    "           (av (if (f64< v 0.0) (f64- 0.0 v) v)))"
+    "      (sln-row-y-amax y-bs r (fx+ c 1) d bf16-p (if (f64> av acc) av acc)))))"
+    ";; Helper implementing sln check null rsc rows."
+    "(def- sln-check-null-rsc-rows ((y-bs str) (fp8-bs str) (r i64) (m i64) (d i64) (bf16-p bool) (max-q f64)) -> f64"
+    "  (if (fx>= r m) max-q"
+    "    (let* ((ra (sln-row-y-amax y-bs r 0 d bf16-p 0.0))"
+    "           (rsc (let ((s (f64/ ra 448.0))) (if (f64> s 1.0e-12) s 1.0e-12)))"
+  ))
+
+;; Alien driver source fragment (part 4).
+(def- alien-driver-source-p4 () -> (list str)
+  (list
+    "           (mq (sln-check-null-rsc-row y-bs fp8-bs r 0 d rsc bf16-p max-q)))"
+    "      (sln-check-null-rsc-rows y-bs fp8-bs (fx+ r 1) m d bf16-p mq))))"
+    ";; Tail-recursive helper for f32 nan row bytes."
+    "(def- f32-nan-row-bytes-loop ((sb !strbuf) (i i64) (n i64) (d i64)) -> !strbuf"
+    "  (if (fx>= i n) sb"
+    "    (let ((u (cond ((fx= i 0) 2143289344) ((fx= i d) 2139095040) (t (bc/f32-to-bits (sln-in-val i 1))))))"
+    "      (f32-nan-row-bytes-loop (push-u32-le sb u) (fx+ i 1) n d))))"
+    ";; Verifies nan and clean rows."
+    "(def- check-nan-and-clean-rows ((y-bs str) (fp8-bs str) (c i64) (d i64)) -> bool"
+    "  (if (fx>= c d) t"
+    "    (let ((y0 (read-f32 y-bs c))"
+    "          (e0 (byte fp8-bs c))"
+    "          (y2 (read-f32 y-bs (fx+ (fx* 2 d) c)))"
+    "          (e2 (byte fp8-bs (fx+ (fx* 2 d) c))))"
+    "      (assert! \"swishln NaN row y is NaN\" (not (f64= y0 y0)))"
+    "      (assert! \"swishln NaN row y_fp8 is canonical 0x7F\" (fx= e0 127))"
+    "      (assert! \"swishln clean neighbor row y is finite\" (and (f64= y2 y2) (f64< y2 1.0e30) (f64> y2 -1.0e30)))"
+    "      (assert! \"swishln clean neighbor row y_fp8 is not NaN 0x7F\" (not (fx= (fxand e2 127) 127)))"
+    "      (check-nan-and-clean-rows y-bs fp8-bs (fx+ c 1) d))))"
+    ";; Runs fp8 null rowscale and nan."
+    "(def- test-fp8-null-rowscale-and-nan! ((ctx sln/SwishLnCtx)) -> bool !ffi"
+    "  ;; 1. Dynamic FP8 (inv_sc=0.0) with NULL row_scale (row_scale_h=0) on D=256 BF16 must still scale dynamically (max |q| > 100)."
+    "  (let* ((m 3) (d 256) (n (fx* m d)) (nbytes (fx* n 2))"
+    "         (xs (gen-seq-f32 0 n 1 nil))"
+    "         (hx (must-ok \"nr up-x\" (sln/swish-ln-upload-bytes ctx 'bf16 (bf16-bytes xs) n)))"
+    "         (hy (must-ok \"nr up-y\" (sln/swish-ln-upload-bytes ctx 'bf16 (zero-bytes nbytes) n)))"
+    "         (hfp8 (must-ok \"nr up-fp8\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes n) n)))"
+    "         (fd (sln/swish-ln-fwd-desc hx 0 0 0 0 hy hfp8 0 0 0 0 m d 1.0e-5 0.0 'silu_ln)))"
+    "    (must-ok \"nr fwd\" (sln/swish-ln-fwd! ctx fd))"
+    "    (let* ((y-bs (must-ok \"nr dl-y\" (sln/swish-ln-download-bytes ctx hy nbytes)))"
+    "           (fp8-bs (must-ok \"nr dl-fp8\" (sln/swish-ln-download-bytes ctx hfp8 n)))"
+    "           (max-q (sln-check-null-rsc-rows y-bs fp8-bs 0 m d t 0.0)))"
+    "      (assert! \"swishln null-row-scale dynamic FP8 did not collapse\" (f64> max-q 100.0)))"
+    "    (free-all! ctx (list hx hy hfp8)))"
+    "  ;; 2. NaN row 0 + Inf row 1 + clean row 2 on D=256 F32: canonical 0x7F on row 0, zero contamination on row 2."
+    "  (let* ((m 3) (d 256) (n (fx* m d)) (nbytes (fx* n 4))"
+    "         (xb (strbuf-to-str (f32-nan-row-bytes-loop (strbuf-new nbytes) 0 n d)))"
+    "         (hx (must-ok \"nan up-x\" (sln/swish-ln-upload-bytes ctx 'f32 xb n)))"
+    "         (hy (must-ok \"nan up-y\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes nbytes) n)))"
+    "         (hfp8 (must-ok \"nan up-fp8\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes n) n)))"
+    "         (fd (sln/swish-ln-fwd-desc hx 0 0 0 0 hy hfp8 0 0 0 0 m d 1.0e-5 1.0 'silu_ln)))"
+    "    (must-ok \"nan fwd\" (sln/swish-ln-fwd! ctx fd))"
+    "    (let ((y-bs (must-ok \"nan dl-y\" (sln/swish-ln-download-bytes ctx hy nbytes)))"
+    "          (fp8-bs (must-ok \"nan dl-fp8\" (sln/swish-ln-download-bytes ctx hfp8 n))))"
+    "      (check-nan-and-clean-rows y-bs fp8-bs 0 d))"
+    "    (free-all! ctx (list hx hy hfp8))))"
+    ";; Runs fp8 matrix."
+    "(def- run-fp8-matrix! ((ctx sln/SwishLnCtx)) -> bool !ffi"
+    "  ;; Both dynamic (inv_sc=0.0) and static (inv_sc=8.0) FP8 across ALL 4 modes (generic F32) + aligned BF16 fast-path D=256."
+    "  (test-mode-scale! ctx 'silu_ln 3 16 0.0 nil 0)"
+    "  (test-mode-scale! ctx 'silu_ln 3 16 8.0 nil 0)"
+    "  (test-mode-scale! ctx 'gated_ln 3 16 0.0 nil 0)"
+    "  (test-mode-scale! ctx 'gated_ln 3 16 8.0 nil 0)"
+    "  (test-mode-scale! ctx 'silu_rms 3 16 0.0 nil 0)"
+    "  (test-mode-scale! ctx 'silu_rms 3 16 8.0 nil 0)"
+    "  (test-mode-scale! ctx 'gated_rms 3 16 0.0 nil 0)"
+    "  (test-mode-scale! ctx 'gated_rms 3 16 8.0 nil 0)"
+    "  ;; Aligned BF16 fast-path D=256 across all 4 modes x both scaling regimes."
+    "  (test-mode-scale! ctx 'silu_ln 4 256 0.0 t 0)"
+    "  (test-mode-scale! ctx 'silu_ln 4 256 8.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_ln 4 256 0.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_ln 4 256 8.0 t 0)"
+    "  (test-mode-scale! ctx 'silu_rms 4 256 0.0 t 0)"
+    "  (test-mode-scale! ctx 'silu_rms 4 256 8.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_rms 4 256 0.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_rms 4 256 8.0 t 0)"
+    "  ;; Remaining aligned BF16 fast-width tiers (D=384/512/1024 warp-per-row + D=2048/4096 CTA-per-row)."
+    "  (test-mode-scale! ctx 'silu_ln 2 384 0.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_ln 2 512 8.0 t 0)"
+    "  (test-mode-scale! ctx 'silu_rms 2 1024 0.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_rms 2 2048 8.0 t 0)"
+    "  (test-mode-scale! ctx 'silu_ln 2 4096 0.0 t 0)"
+    "  ;; Multi-tile dgamma/dbeta reduction (M=16 > 8 auto multi-tile AND explicit tiles=5 > M=3) + bitwise repeatability."
+    "  (test-mode-scale! ctx 'silu_ln 16 256 0.0 t 0)"
+    "  (test-mode-scale! ctx 'gated_rms 3 256 8.0 t 5)"
+    "  ;; Dynamic FP8 with NULL row_scale + NaN/Inf canonical 0x7F row isolation."
+    "  (test-fp8-null-rowscale-and-nan! ctx)"
+    "  t)"
+    ";; Bit-exact production BF16 COPY_STRIDED checks (rank-1 contiguous, rank-2 vec8 128b, odd scalar, neg outer stride vec8)."
+    "(def- cs-build-src-loop ((sb !strbuf) (i i64)) -> !strbuf"
+    "  (if (fx>= i 512) sb"
+    "    (let ((u (fxand (fx+ (fx* i 7) 13) 65535)))"
+    "      (cs-build-src-loop (strbuf-push-byte! (strbuf-push-byte! sb (fxand u 255)) (fx/ u 256)) (fx+ i 1)))))"
+    ";; Tail-recursive helper for cs slice 2d."
+    "(def- cs-slice-2d-loop ((src str) (sb !strbuf) (r i64) (c i64) (c0 i64) (cols i64) (flip bool)) -> !strbuf"
+    "  (cond"
+    "    ((fx>= r 16) sb)"
+    "    ((fx>= c cols) (cs-slice-2d-loop src sb (fx+ r 1) 0 c0 cols flip))"
+    "    (t (let* ((sr (if flip (fx- 15 r) r))"
+    "              (off (fx* (fx+ (fx* sr 32) (fx+ c0 c)) 2)))"
+    "         (cs-slice-2d-loop src (strbuf-push-byte! (strbuf-push-byte! sb (byte src off)) (byte src (fx+ off 1))) r (fx+ c 1) c0 cols flip)))))"
+    ";; Verifies one copy strided."
+    "(def- check-one-copy-strided! ((gctx rtg/FfiGpuCtx) (label str) (cmd str) (want str)) -> bool !ffi"
+    "  (let* ((hstr (str (must-ok (cat \"cs \" label) (rtg/ffi-gpu-cmd gctx cmd))))"
+    "         (oh (s/parse-int-strict hstr))"
+    "         (_okh (assert! (cat \"cs handle \" label) (and (fixnump oh) (fx> oh 0))))"
+    "         (got (str (must-ok (cat \"cs dl \" label) (rtg/ffi-gpu-download-raw! gctx oh)))))"
+    "    (must-ok (cat \"cs free \" label) (rtg/ffi-gpu-free! gctx oh))"
+    "    (assert! (cat \"BF16 COPY_STRIDED bit-exact mismatch: \" label) (equal got want))))"
+    ";; Runs bf16 copy strided."
+    "(def- test-bf16-copy-strided! ((backend str) (dev i64)) -> bool !ffi"
+    "  (let* ((gctx (must-ok (cat \"cs open \" backend) (rtg/ffi-gpu-open backend dev 2)))"
+    "         (raw (strbuf-to-str (cs-build-src-loop (strbuf-new 1024) 0)))"
+    "         (sh (must-ok \"cs upload\" (rtg/ffi-gpu-upload-new! gctx \"bf16\" 512 raw)))"
+    "         (hs (str sh))"
+    "         (w-vec8 (strbuf-to-str (cs-slice-2d-loop raw (strbuf-new 512) 0 0 8 16 nil)))"
+    "         (w-odd (strbuf-to-str (cs-slice-2d-loop raw (strbuf-new 224) 0 0 3 7 nil)))"
+    "         (w-neg (strbuf-to-str (cs-slice-2d-loop raw (strbuf-new 512) 0 0 8 16 t))))"
+    "    (check-one-copy-strided! gctx \"contig_r1\" (cat \"COPY_STRIDED \" hs \" 1 0 512 1 512 0 1\") raw)"
+    "    (check-one-copy-strided! gctx \"vec8_r2\" (cat \"COPY_STRIDED \" hs \" 2 8 16,16 32,1 256 0 16,1\") w-vec8)"
+    "    (check-one-copy-strided! gctx \"scal_odd\" (cat \"COPY_STRIDED \" hs \" 2 3 16,7 32,1 112 0 7,1\") w-odd)"
+    "    (check-one-copy-strided! gctx \"vec8_neg\" (cat \"COPY_STRIDED \" hs \" 2 488 16,16 -32,1 256 0 16,1\") w-neg)"
+    "    (must-ok \"cs free src\" (rtg/ffi-gpu-free! gctx sh))"
+    "    (assert! \"cs zero handles\" (fx= (rtg/ffi-gpu-active-handles gctx) 0))"
+    "    (must-ok \"cs close\" (rtg/ffi-gpu-close gctx))"
+    "    t))"
+    ";; Classifies CUDA open errors strictly by structured ERR_NO_CUDA UNAVAILABLE prefix."
+    "(def- cuda-unavail-err-p ((msg str)) -> bool"
+    "  (s/starts-with msg \"swish-ln-open: ERR_NO_CUDA UNAVAILABLE:\"))"
+    ";; Runs live gpu swishln."
+    "(def- run-live-gpu-swishln! () -> bool (!io !ffi)"
+    "  (assert! \"cuda-unavail accepts structured ERR_NO_CUDA\" (cuda-unavail-err-p \"swish-ln-open: ERR_NO_CUDA UNAVAILABLE: missing\"))"
+    "  (assert! \"cuda-unavail rejects ERR_CUDA_INIT_FAIL containing ERR_NO_CUDA\" (not (cuda-unavail-err-p \"swish-ln-open: ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1\")))"
+    "  (let ((r (sln/swish-ln-open \"cuda\" 0 1)))"
+    "    (if (eq (car r) 'err)"
+    "      (let ((msg (str (cdr r))))"
+    "        (if (cuda-unavail-err-p msg)"
+    "          (progn (print \"[SKIP] live GPU SwishLN FP8 fwd/bwd probe: CUDA unavailable\") t)"
+    "          (error (cat \"live GPU SwishLN open failed: \" msg))))"
+    "      (let ((gctx (cdr r)))"
+    "        (must-ok \"gpu prep\" (sln/swish-ln-prepare! gctx 256))"
+    "        (run-fp8-matrix! gctx)"
+    "        (let ((st (must-ok \"gpu stats\" (sln/swish-ln-stats gctx))))"
+    "          (assert! \"gpu zero active handles\" (fx= (car st) 0)))"
+    "        (must-ok \"gpu close\" (sln/swish-ln-close gctx))"
+    "        (test-bf16-copy-strided! \"cuda\" 0)"
+    "        (print \"[PASS] live GPU SwishLN static & dynamic FP8 E4M3 fwd + E5M2 bwd + BF16 COPY_STRIDED (4 modes + D=256)\")"
+    "        t))))"
+    ";; Driver entry point running CPU and live CUDA verification."
+    "(def main () -> i64 (!io !ffi)"
+    "  (test-bf16-copy-strided! \"cpu\" -1)"
+    "  (let ((ctx (must-ok \"open\" (sln/swish-ln-open \"cpu\" -1 2))))"
+    "    (must-ok \"prep-0\" (sln/swish-ln-prepare! ctx 0))"
+    "    (must-ok \"prep-128\" (sln/swish-ln-prepare! ctx 128))"
+    "    (must-err \"prep-neg\" (sln/swish-ln-prepare! ctx -1))"
+    "    (run-fp8-matrix! ctx)"
+  ))
+
+;; Alien driver source fragment (part 5).
+(def- alien-driver-source-p5 () -> (list str)
+  (list
+    "    (must-err \"bad-mode\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 1.0e-5 0.0 'bogus)))"
+    "    (must-err \"bad-eps\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 0.0 0.0 'silu_ln)))"
+    "    (must-err \"bad-tiles\" (sln/swish-ln-bwd! ctx (sln/swish-ln-bwd-desc 1 2 0 0 3 4 0 0 0 0 0 0 0 0 1 4 0.0 'silu_ln 70000)))"
+    "    (must-err \"wrap-0\" (sln/swish-ln-wrap 0))"
+    "    (let ((st (must-ok \"stats\" (sln/swish-ln-stats ctx))))"
+    "      (assert! \"zero active handles\" (fx= (car st) 0)))"
+    "    (must-ok \"close\" (sln/swish-ln-close ctx))"
+    "    (run-live-gpu-swishln!)"
+    "    (print \"[PASS] Alien ml.cuda_swish_ln end-to-end driver\")"
+    "    0))"
+  ))
+
+;; Assembles the complete Alien --link-exe driver source.
 (def- alien-driver-source () -> str
   (string-join
     (list
-      "(import ml.cuda_swish_ln :as sln)"
-      "(import ml.bin_codec :as bc)"
-      "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
-      "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
-      "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
-      "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
-      "(def- assert! ((lbl str) (ok bool)) -> bool"
-      "  (if ok t (error (cat \"assert failed: \" lbl))))"
-      "(def- push-u32-le ((sb !strbuf) (u i64)) -> !strbuf"
-      "  (strbuf-push-byte!"
-      "    (strbuf-push-byte!"
-      "      (strbuf-push-byte!"
-      "        (strbuf-push-byte! sb (fxand u 255))"
-      "        (fxand (fx/ u 256) 255))"
-      "      (fxand (fx/ u 65536) 255))"
-      "    (fxand (fx/ u 16777216) 255)))"
-      "(def- f32-bytes-loop ((sb !strbuf) (xs (list f64))) -> !strbuf"
-      "  (if (null xs) sb (f32-bytes-loop (push-u32-le sb (bc/f32-to-bits (car xs))) (cdr xs))))"
-      "(def- f32-bytes ((xs (list f64))) -> str"
-      "  (strbuf-to-str (f32-bytes-loop (strbuf-new (fx* (len xs) 4)) xs)))"
-      "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
-      "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
-      "(def- zero-bytes ((n i64)) -> str"
-      "  (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n)))"
-      "(def- read-u32-le ((bs str) (off i64)) -> i64"
-      "  (fx+ (byte bs off)"
-      "       (fx+ (fx* (byte bs (fx+ off 1)) 256)"
-      "            (fx+ (fx* (byte bs (fx+ off 2)) 65536)"
-      "                 (fx* (byte bs (fx+ off 3)) 16777216)))))"
-      "(def- read-f32 ((bs str) (idx i64)) -> f64"
-      "  (bc/bits-to-f32 (read-u32-le bs (fx* idx 4))))"
-      "(def- free-all! ((ctx sln/SwishLnCtx) (hs (list i64))) -> bool !ffi"
-      "  (if (null hs) t (progn (must-ok \"free\" (sln/swish-ln-free ctx (car hs))) (free-all! ctx (cdr hs)))))"
-      "(def- test-mode! ((ctx sln/SwishLnCtx) (mode sym)) -> bool !ffi"
-      "  (let* ((xs (list 1.0 -0.5 0.25 1.5 -1.0 0.75 -0.25 0.5))"
-      "         (rs (list 0.25 0.5 -0.25 0.0 0.5 -0.25 0.25 -0.5))"
-      "         (gs (list 1.0 1.25 0.75 1.1))"
-      "         (bs (list 0.1 -0.2 0.05 0.15))"
-      "         (dys (list 0.5 -0.4 0.3 0.2 -0.6 0.8 -0.1 0.4))"
-      "         (hx (must-ok \"up-x\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes xs) 8)))"
-      "         (hres (must-ok \"up-res\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes rs) 8)))"
-      "         (hg (must-ok \"up-g\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes gs) 4)))"
-      "         (hb (must-ok \"up-b\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes bs) 4)))"
-      "         (hrout (must-ok \"up-ro\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
-      "         (hy (must-ok \"up-y\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
-      "         (hfp8 (must-ok \"up-fp8\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes 8) 8)))"
-      "         (hmean (must-ok \"up-m\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
-      "         (hrstd (must-ok \"up-r\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
-      "         (hrsc (must-ok \"up-rsc\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
-      "         (hamax (must-ok \"up-am\" (sln/swish-ln-upload-bytes ctx 'u32 (zero-bytes 4) 1)))"
-      "         (fd (sln/swish-ln-fwd-desc hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax 2 4 1.0e-5 0.0 mode)))"
-      "    (must-ok \"fwd\" (sln/swish-ln-fwd! ctx fd))"
-      "    (let* ((ro-bs (must-ok \"dl-ro\" (sln/swish-ln-download-bytes ctx hrout 32)))"
-      "           (rsc-bs (must-ok \"dl-rsc\" (sln/swish-ln-download-bytes ctx hrsc 8)))"
-      "           (am-bs (must-ok \"dl-am\" (sln/swish-ln-download-bytes ctx hamax 4)))"
-      "           (hdy (must-ok \"up-dy\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes dys) 8)))"
-      "           (hdx (must-ok \"up-dx\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
-      "           (hdx5 (must-ok \"up-dx5\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes 8) 8)))"
-      "           (hdg (must-ok \"up-dg\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
-      "           (hdb (must-ok \"up-db\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
-      "           (bd (sln/swish-ln-bwd-desc hdy hrout hg hb hmean hrstd hdx hdx5 hrsc hamax hdg hdb 0 0 2 4 0.0 mode 0)))"
-      "      (assert! \"res_out[0] == 1.25\" (let ((d (f64- (read-f32 ro-bs 0) 1.25))) (and (f64> d -1.0e-6) (f64< d 1.0e-6))))"
-      "      (assert! \"row_scale[0] > 0\" (f64> (read-f32 rsc-bs 0) 0.0))"
-      "      (assert! \"global_amax > 0\" (f64> (bc/bits-to-f32 (read-u32-le am-bs 0)) 0.0))"
-      "      (must-ok \"bwd\" (sln/swish-ln-bwd! ctx bd))"
-      "      (let ((dx-bs (must-ok \"dl-dx\" (sln/swish-ln-download-bytes ctx hdx 32))))"
-      "        (assert! \"dx[0] finite\" (f64= (read-f32 dx-bs 0) (read-f32 dx-bs 0))))"
-      "      (free-all! ctx (list hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax hdy hdx hdx5 hdg hdb)))))"
-      "(def main () -> i64 (!io !ffi)"
-      "  (let ((ctx (must-ok \"open\" (sln/swish-ln-open \"cpu\" -1 2))))"
-      "    (must-ok \"prep-0\" (sln/swish-ln-prepare! ctx 0))"
-      "    (must-ok \"prep-128\" (sln/swish-ln-prepare! ctx 128))"
-      "    (must-err \"prep-neg\" (sln/swish-ln-prepare! ctx -1))"
-      "    (test-mode! ctx 'silu_ln)"
-      "    (test-mode! ctx 'gated_ln)"
-      "    (test-mode! ctx 'silu_rms)"
-      "    (test-mode! ctx 'gated_rms)"
-      "    (must-err \"bad-mode\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 1.0e-5 0.0 'bogus)))"
-      "    (must-err \"bad-eps\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 0.0 0.0 'silu_ln)))"
-      "    (must-err \"bad-tiles\" (sln/swish-ln-bwd! ctx (sln/swish-ln-bwd-desc 1 2 0 0 3 4 0 0 0 0 0 0 0 0 1 4 0.0 'silu_ln 70000)))"
-      "    (must-err \"wrap-0\" (sln/swish-ln-wrap 0))"
-      "    (let ((st (must-ok \"stats\" (sln/swish-ln-stats ctx))))"
-      "      (assert! \"zero active handles\" (fx= (car st) 0)))"
-      "    (must-ok \"close\" (sln/swish-ln-close ctx))"
-      "    (print \"[PASS] Alien ml.cuda_swish_ln end-to-end driver\")"
-      "    0))"
+      (string-join (alien-driver-source-p1) "\n")
+      (string-join (alien-driver-source-p2) "\n")
+      (string-join (alien-driver-source-p3) "\n")
+      (string-join (alien-driver-source-p4) "\n")
+      (string-join (alien-driver-source-p5) "\n")
     )
     "\n"))
 
-;; Compiles and executes the Alien --link-exe driver testing ml.cuda_swish_ln.
-(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+;; Compiles and executes the Alien --link-exe driver and SM80 codec + raw unaligned/neg-M probe for ml.cuda_swish_ln.
+(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp "m16_swish_ln_ffi_driver.aln"))
          (bin (sh/path-join tmp "m16_swish_ln_ffi_driver"))
+         (csrc (sh/path-join tmp "live_swishln_codec_probe.c"))
+         (cbin (sh/path-join tmp "live_swishln_codec_probe"))
+         (ptx-path (sh/path-join tmp "swishln_sm80_codec.ptx"))
+         (in-path (sh/path-join tmp "swishln_sm80_in.bin"))
+         (e4-path (sh/path-join tmp "swishln_sm80_e4.bin"))
+         (e5-path (sh/path-join tmp "swishln_sm80_e5.bin"))
+         (un-in (sh/path-join tmp "swishln_sm80_un_in.bin"))
+         (un-out (sh/path-join tmp "swishln_sm80_un_out.bin"))
+         (nm-out (sh/path-join tmp "swishln_sm80_negm_out.bin"))
+         (cs-in (sh/path-join tmp "swishln_sm80_cast_in.bin"))
+         (cs-out (sh/path-join tmp "swishln_sm80_cast_out.bin"))
+         (_chk (self-check-codec-oracles!))
+         (_chk-v (self-check-codec-verifier! tmp))
          (_w (write-file src (alien-driver-source)))
+         (_wc (write-file csrc (swishln-codec-probe-source)))
+         (_wp (write-file ptx-path (build-sm80-codec-ptx ptx-dir)))
+         (_wi (write-file in-path (strbuf-to-str (push-edge-corpus-in (push-bf16-corpus-in (strbuf-new 262328) 0) (codec-edge-bits)))))
+         (_wui (write-file un-in (build-unaligned-bf16-in)))
+         (_wci (write-file cs-in (build-bf16-cast-in)))
+         (ld (prepend-ld lib-dir))
          (ok1 (run-step! "compile Alien --link-exe driver (ml.cuda_swish_ln)"
                          (list alien-bin "--lib-dir" "lib" "--file" src
                                "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
                          nil nil))
          (ok2 (and ok1
-                   (run-step! "run Alien ml.cuda_swish_ln end-to-end driver"
-                              (list bin)
-                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
-                              t))))
-    ok2))
+                   (let* ((dr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
+                                                 (cons "ALIEN_ML_ALLOW_MOCK" "")
+                                                 (cons "ALIEN_ML_CUDA_LIB" ""))
+                                           (list bin) ""))
+                          (dok (and (fx= (at dr 0) 0)
+                                    (s/contains (str (at dr 1)) "[PASS] Alien ml.cuda_swish_ln end-to-end driver"))))
+                     (print (cat (if dok "[PASS] " "[FAIL] ") "run Alien ml.cuda_swish_ln end-to-end driver"))
+                     (relay "  " (str (at dr 1)))
+                     (if (not dok) (relay "  [err] " (str (at dr 2))) nil)
+                     dok)))
+         (ok3 (and ok2
+                   (run-step! "build SwishLN SM80 software FP8 codec probe"
+                              (append (list cc "-O2")
+                                      (append (c-flags)
+                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                                            "-Iext/ml" csrc "-L" lib-dir "-lalien_ml_rt"
+                                                            (cat "-Wl,-rpath," lib-dir) "-o" cbin)
+                                                      (c-libs))))
+                              nil nil)))
+         (ok4 (and ok3
+                   (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
+                                                 (cons "ALIEN_ML_ALLOW_MOCK" "1")
+                                                 (cons "ALIEN_ML_CUDA_LIB" mock-cu))
+                                           (list cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out "--mock-verify") ""))
+                          (mout (str (at mr 1)))
+                          (mok (and (fx= (at mr 0) 0) (verify-mock-codec-outcome-p mout))))
+                     (print (cat (if mok "[PASS] " "[FAIL] ") "run SwishLN SM80 codec probe (--mock-verify)"))
+                     (relay "  " mout)
+                     (if (not mok) (relay "  [err] " (str (at mr 2))) nil)
+                     mok)))
+         (bad-cu-dir (sh/path-join tmp "bad_ERR_NO_CUDA_dir"))
+         (_mkbad (sh/mkdir-p bad-cu-dir))
+         (_wbad (write-file (sh/path-join bad-cu-dir "libcuda.so.1") "NOT_AN_ELF_BINARY\n"))
+         (ok4b (and ok4
+                    (let* ((br (sh/exec-cmd (list "/usr/bin/env"
+                                                  (cat "LD_LIBRARY_PATH=" bad-cu-dir ":" lib-dir)
+                                                  "ALIEN_ML_ALLOW_MOCK=" "ALIEN_ML_CUDA_LIB="
+                                                  cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out) ""))
+                           (brc (at br 0))
+                           (bout (str (at br 1)))
+                           (berr (str (at br 2)))
+                           (bok (and (not (fx= brc 0))
+                                     (not (s/contains bout "[SKIP]"))
+                                     (not (s/contains berr "[SKIP]"))
+                                     (s/contains berr "CUDA init failed (not unavailable)"))))
+                      (print (cat (if bok "[PASS] " "[FAIL] ") "SM80 codec probe fails loudly on present unloadable libcuda.so.1 (never skips)"))
+                      (if (not bok)
+                        (progn
+                          (if (fx> (len bout) 0) (print (cat "  [out] " (s/trim bout))) nil)
+                          (if (fx> (len berr) 0) (print (cat "  [err] " (s/trim berr))) nil))
+                        nil)
+                      bok)))
+         (ok5 (and ok4b (run-live-codec-probe! cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out ld))))
+    ok5))
 
 ;; Runs C + mock CUDA/capture + Alien FFI SwishLN suites in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -251,7 +1364,7 @@
                                         (list test-bin mock-cu)
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
                                         t)))
-                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp))))
+                  (ok-aln (and ok-c (run-alien-driver! cc alien-bin lib-dir mock-cu ptx-dir tmp))))
              (check! "m16_swish_ln_ffi_test failed" ok-aln)
              (print "M16_SWISH_LN_FFI_OK")
              0)))))))
