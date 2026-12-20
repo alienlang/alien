@@ -247,16 +247,16 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/xa_air_rt_w1_data_siv.aln)):** Lock-free 16-shard pre-expanded AES-GCM, TLS 1.3, and zero-frame AES-128-ECB HP key caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing, zero per-call key expansion, linear multi-core scaling, and Linux x86-64 `--lib` HW parity, feeding affine `AeadStream` into TLS 1.3, gRPC, QUIC, and Noise.
 - **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (864 suite checks: 608 ELF/object/negative + 1 JIT fuel + 255 synthetic `--ct-leaf-hex`, plus 96 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (3,926 IR/MIR checks):**
   - 16-block ZMM VAES + Karatsuba GHASH (with fused 11/8/4-block AVX-512 tails and stitched seal flush) and Montgomery POLYVAL: **7,743 MB/s** `AES-256-GCM-SIV` (**22.6x** OpenSSL `342 MB/s`, separate pinned measurement).
-  - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **2,168 MB/s** (**1.33x** OpenSSL).
-  - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **72.3k ops/s** ML-KEM-768 encap (**2.47x** OpenSSL, **4.96x** Go).
-  - ML-DSA-65 verify: **18.7k ops/s** (**3.47x** OpenSSL, **3.95x** Go).
-  - BMI2 (`mulx`) + ADX (`adcx`/`adox`) ECC field leaves + fused X25519 Montgomery ladder VM op 28: **63.4k ops/s** Ed25519 sign (**2.09x** OpenSSL), **23.5k ops/s** X25519 (**1.57x** OpenSSL, **2.08x** Go), and **1.16x-1.30x** P-256.
+  - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **2,180 MB/s** (**1.33x** OpenSSL).
+  - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **73.4k ops/s** ML-KEM-768 encap (**2.51x** OpenSSL, **5.01x** Go).
+  - ML-DSA-65 verify: **18.9k ops/s** (**3.50x** OpenSSL, **3.97x** Go).
+  - BMI2 (`mulx`) + ADX (`adcx`/`adox`) ECC field leaves + fused X25519 Montgomery ladder VM op 28: **63.7k ops/s** Ed25519 sign (**2.07x** OpenSSL), **23.5k ops/s** X25519 (**1.56x** OpenSSL, **2.07x** Go), and **1.16x-1.31x** P-256.
   - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **2.84x** faster than OpenSSL 3.5.9 in AlienKey (`12.28` vs `34.82 ms`, part of **9/9 #1** across AlienKey) and **68.66 ms** Wasm32 unlock on Node 24.
 - **Scorecard & audit scope ([`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)):**
-  - **Core primitives (`15/16` wins vs OpenSSL `3.5.9`):** **1.03x-3.47x** faster with SHA-NI hardware-floor parity on SHA-256 (**1,446** vs `1,445 MB/s`, `1.00x`).
-  - **TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM (`11/11` wins):** **1.06x-2.23x** faster (`3,040 MB/s` QUIC 1-RTT 1200B `1.20x`, `8,215 MB/s` QUIC 1-RTT 16KiB `1.12x`, `7,330 MB/s` Noise AESGCM `1.06x`, `2,078 ops/s` PQ mTLS `1.80x`; steady-state setup outside timing on both arms, handshake rows pair Alien's production SansIO client against a minimal bench responder vs OpenSSL full `libssl`).
+  - **Core primitives (`15/16` wins vs OpenSSL `3.5.9`):** **1.04x-3.50x** faster with SHA-NI hardware-floor parity on SHA-256 (**1,449** vs `1,451 MB/s`, `1.00x`).
+  - **TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM (`11/11` wins):** **1.05x-2.32x** faster (`2,876 MB/s` QUIC 1-RTT 1200B `1.12x`, `8,288 MB/s` QUIC 1-RTT 16KiB `1.11x`, `7,315 MB/s` Noise AESGCM `1.05x`, `2,086 ops/s` PQ mTLS `1.81x`; steady-state setup outside timing on both arms, handshake rows pair Alien's production SansIO client against a minimal bench responder vs OpenSSL full `libssl`).
   - **Protocol suite ([`bench/crypto_proto`](../bench/crypto_proto/), `6/6` wins):** **1.10x-10.70x** faster than C across 4 distinct quiet cores.
-  - Faster than Go 1.27.3 on **14/15** Go-supported workloads (**1.16x-4.96x**) and at SHA-NI hardware-floor parity on SHA-256 (**1,446** vs `1,443 MB/s`, `1.00x`).
+  - Faster than Go 1.27.3 on **14/15** Go-supported workloads (**1.18x-5.01x**) and at SHA-NI hardware-floor parity on SHA-256 (**1,449** vs `1,448 MB/s`, `1.00x`).
   - Verified against 89,245+ OpenSSL / reference-oracle differential checks, **32** Lean 4.36.0 proof files (**1,446** public theorems with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
 
 ---
