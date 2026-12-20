@@ -1,0 +1,559 @@
+;;; tests/browser/browser_demo_race_vecs_a.aln -- Pure-Alien layout/DOM/JS test vectors and verifiers
+;;; for splitMediaDecodeAndPaintE2e and lazyJsWasmWorkerE2e in tests/browser/test_browser_demo_race.aln.
+
+(module browser_demo_race_vecs_a
+  (export build-split-ops verify-split-ops build-js-worker-cmd)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Raise a descriptive error when ok is false.
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] " msg))))
+
+  ;; Repeat string s n times in O(n * len(s)) using !strbuf.
+  (def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Repeat string s n times.
+  (def- rep ((s str) (n i64)) -> str
+    (rep-loop s n (strbuf-new (fx* n (len s)))))
+
+  ;; Fill vector v starting at index i from list xs in O(N).
+  (def- fill-v ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (fill-v (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Convert list xs to JSON-encodable vector in O(N).
+  (def- l2v ((xs (list any))) -> (vec any)
+    (if (null xs) (vec) (fill-v xs 0 (vec-make (len xs) nil))))
+
+  ;; Wrap innermost 40x40 green box inside n repetitions of open/close tags.
+  (def- mk-deep ((n i64) (open str) (close str)) -> str
+    (cat "<!doctype html><html><body style='margin:0;background:#fff'>"
+         (rep open n) "<div style='width:40px;height:40px;background:#008000'></div>"
+         (rep close n) "</body></html>"))
+
+  ;; Construct a deep-DOM render op descriptor for inst with exact 128px viewport height.
+  (def- op-deep ((inst str) (html str) (w i64)) -> (map str any)
+    (put (put (put (put (put (map) "k" "deep") "inst" inst) "html" html) "w" w) "h" 128))
+
+  ;; Construct an eq render op comparing htmlA vs htmlB on inst with optional colorBounds rgbs.
+  (def- op-eq ((inst str) (a str) (b str) (w i64) (h i64) (rgbs (vec any))) -> (map str any)
+    (put (put (put (put (put (put (put (map) "k" "eq") "inst" inst) "a" a) "b" b) "w" w) "h" h) "rgbs" rgbs))
+
+  ;; Construct a box render op for inst with width, height, and colorBounds rgbs.
+  (def- op-box ((inst str) (html str) (w i64) (h i64) (rgbs (vec any))) -> (map str any)
+    (put (put (put (put (put (put (map) "k" "box") "inst" inst) "html" html) "w" w) "h" h) "rgbs" rgbs))
+
+  ;; Standard RGB triples used across layout assertions.
+  (def- c-red () -> (vec any) (vec 255 0 0))
+
+  ;; Standard dark green (#008000) RGB triple.
+  (def- c-grn () -> (vec any) (vec 0 128 0))
+
+  ;; Standard blue (#0000ff) RGB triple.
+  (def- c-blu () -> (vec any) (vec 0 0 255))
+
+  ;; Standard purple (#800080) RGB triple.
+  (def- c-pur () -> (vec any) (vec 128 0 128))
+
+  ;; Return the 23 deep-DOM stress cases as (tag html min-green vw) tuples.
+  (def- deep-cases () -> (list (tuple str str i64 i64))
+    (let ((inner "<div style='width:40px;height:40px;background:#008000'></div>"))
+      (list
+        (vec "59-div" (mk-deep 59 "<div>" "</div>") 1500 128)
+        (vec "61-div-max-depth" (mk-deep 61 "<div>" "</div>") 1500 128)
+        (vec "61-div-multi-sib" (mk-deep 61 "<div><div></div>" "</div>") 1500 128)
+        (vec "24-mixed-text" (mk-deep 24 "<div>x" "</div>") 1500 128)
+        (vec "61-mixed-text" (mk-deep 61 "<div>x" "</div>") 1500 128)
+        (vec "61-mixed-span" (mk-deep 61 "<div><span>x</span>" "</div>") 1500 128)
+        (vec "36-row-flex" (mk-deep 36 "<div style='display:flex;width:80px'>" "</div>") 1500 128)
+        (vec "61-row-flex" (mk-deep 61 "<div style='display:flex;width:80px'>" "</div>") 1500 128)
+        (vec "61-row-flex-auto" (mk-deep 61 "<div style='display:flex'>" "</div>") 600 128)
+        (vec "61-row-flex-center" (mk-deep 61 "<div style='display:flex;width:80px;align-items:center'>" "</div>") 1500 128)
+        (vec "61-row-flex-wrap" (mk-deep 61 "<div style='display:flex;width:80px;flex-wrap:wrap'>" "</div>") 1500 128)
+        (vec "61-row-flex-oof" (cat "<!doctype html><html><body style='margin:0;background:#fff'>"
+                                    (rep "<div style='display:flex;width:80px;position:relative'>" 61) inner
+                                    "<div style='position:absolute;top:0;left:0;width:1px;height:1px'></div>"
+                                    (rep "</div>" 61) "</body></html>") 1500 128)
+        (vec "36-grid" (mk-deep 36 "<div style='display:grid;grid-template-columns:1fr'>" "</div>") 1500 128)
+        (vec "61-grid" (mk-deep 61 "<div style='display:grid;grid-template-columns:1fr'>" "</div>") 1500 128)
+        (vec "15x4-table" (mk-deep 15 "<table style='margin:0;width:80px'><tr><td style='padding:0'>" "</td></tr></table>") 1500 128)
+        (vec "55-details-open" (mk-deep 55 "<details open style='margin:0;padding:0;border:0'><summary>s</summary>" "</details>") 1500 128)
+        (vec "61-inline-span" (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='font-size:14px'>"
+                                   (rep "<span>" 61) "ok" (rep "</span>" 61) "</div>" inner "</body></html>") 1500 128)
+        (vec "61-float-hrun" (mk-deep 61 "<div><div style='float:left;width:2px;height:1px'></div>" "</div>") 1500 128)
+        (vec "18-float-pair-auto" (mk-deep 18 "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'>" "</div><div style='height:1px'></div>") 1500 560)
+        (vec "30-float-pair-auto" (mk-deep 30 "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'>" "</div><div style='height:1px'></div>") 1500 560)
+        (vec "18-float-pair-wrap" (mk-deep 18 "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'><span>long-float-pair-wrap-probe-0123456789-abcdef</span>" "</div><div style='height:1px'></div>") 1500 560)
+        (vec "18-float-aself-center" (mk-deep 18 "<div style='float:left;width:2px;align-self:center'>F</div><div style='margin-left:2px;align-self:center'>" "</div><div style='height:1px'></div>") 1500 560)
+        (vec "20x3-alt-mix" (mk-deep 20 "<div>x<div style='display:flex;width:120px'><div style='display:grid;width:100px;grid-template-columns:1fr'>" "</div></div></div>") 1500 128))))
+
+  ;; Convert deep-cases list into shim ops for inst (strictly tail-recursive).
+  (def- deep-ops-for ((inst str) (cs (list (tuple str str i64 i64))) (acc (list any))) -> (list any)
+    (if (null cs)
+      (reverse acc)
+      (let ((c (car cs)))
+        (deep-ops-for inst (cdr cs) (cons (op-deep inst (at c 1) (at c 3)) acc)))))
+
+  ;; Invalid grid-template-rows values that must preserve a prior 80px track.
+  (def- gtr-bad-list () -> (list str)
+    (list "40px minmax(garbage)" "40px repeat(garbage)" "40px repeat(1, 20px))" "40px minmax(20px, 30px)(garbage)"
+          "40px [x,y]" "40px [123]" "40px [span]" "40px [auto]" "40px [-1a]" "40px repeat(auto-fit, 1fr)"
+          "40px repeat(auto-fill, auto)" "repeat(auto-fit, 40px) 1fr" "40px repeat(auto-fill, 40px) repeat(auto-fit, 40px)"
+          "40px -0.0001fr" "40px 1.fr" "[a] [b] 40px" "[\\61 uto] 40px" "[\\73 pan] 40px"
+          "[\\69 nitial] 40px" "[revert-layer] 40px" "40px calc(10px)(20px)"))
+
+  ;; Valid grid-template-rows values with expected blue sibling Y coordinate.
+  (def- gtr-good-list () -> (list (pair str i64))
+    (list (cons "minmax(30px, 30px)" 30) (cons "repeat(1, 30px)" 30) (cons "repeat(+1, 30px)" 30)
+          (cons "repeat(01, 30px)" 30) (cons "repeat(1, [a] 30px [b])" 30) (cons "minmax(50px, 10px)" 50)
+          (cons "[top] 30px [end]" 30) (cons "[foo\\,bar] 30px" 30) (cons "[\\31 foo] 30px" 30)
+          (cons "[span\\|auto] 30px" 30) (cons "[auto\\|initial] 30px" 30) (cons "fit-content(30px)" 20)))
+
+  ;; Map gtr-bad-list to shim ops for inst (strictly tail-recursive).
+  (def- gtr-bad-ops ((inst str) (xs (list str)) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (let ((h (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:"
+                    (car xs) "'><div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;margin-left:80px;background:#0000ff'></div></body></html>")))
+        (gtr-bad-ops inst (cdr xs) (cons (op-box inst h 200 160 (vec (c-grn) (c-blu))) acc)))))
+
+  ;; Map gtr-good-list to shim ops for inst (strictly tail-recursive).
+  (def- gtr-good-ops ((inst str) (xs (list (pair str i64))) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (let ((h (cat "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:"
+                    (car (car xs)) "'><div style='width:50px;height:20px;background:#008000'></div></div><div style='height:8px;width:8px;margin-left:80px;background:#0000ff'></div></body></html>")))
+        (gtr-good-ops inst (cdr xs) (cons (op-box inst h 200 160 (vec (c-blu))) acc)))))
+
+  ;; Build Part 1 of per-profile layout ops (float pairs, flex, aspect-ratio, grid-template-rows).
+  (def- layout-ops-part1 ((inst str)) -> (list any)
+    (let* ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+           (flp (cat d "<div style='float:left;width:40px'><div style='height:80px;background:#0000ff'></div></div><div style='margin-left:40px;height:20px;background:#008000'></div><div style='margin-left:40px;height:20px;background:#ff0000'></div><div style='clear:both;height:20px;background:#800080'></div></body></html>"))
+           (flp-rtl (s/replace-all flp "<body " "<body dir='rtl' "))
+           (flp-pts (vec (vec 10 40) (vec 60 10) (vec 60 30) (vec 60 60) (vec 10 90)))
+           (pad-cb (cat d "<div style='width:200px'><div style='float:left;width:55%;padding:6px;height:30px;background:#0000ff'></div><div style='display:inline-block;width:45%;height:30px;background:#008000'></div><div style='height:20px;background:#ff0000'></div></div></body></html>"))
+           (pad-px (s/replace-all (s/replace-all pad-cb "width:55%" "width:110px") "width:45%" "width:90px"))
+           (pad-bb (s/replace-all pad-cb "float:left;" "float:left;box-sizing:border-box;"))
+           (flp-ar (cat d "<div style='width:200px'><div style='float:left;width:40%;aspect-ratio:1;background:#0000ff'>A</div><div style='display:inline-block;width:50%;aspect-ratio:1;background:#008000'>B<br>C</div><div style='height:20px;background:#ff0000'></div></div></body></html>"))
+           (flp-ar-px (s/replace-all (s/replace-all flp-ar "width:40%" "width:80px") "width:50%" "width:100px"))
+           (flx-ar (cat d "<div style='display:flex;align-items:center;width:200px'><div style='width:40%;aspect-ratio:1;background:#0000ff'>A</div><div style='width:50%;aspect-ratio:1;background:#008000'>B<br>C</div></div><div style='height:20px;background:#ff0000'></div></body></html>"))
+           (flx-ar-px (s/replace-all (s/replace-all flx-ar "width:40%" "width:80px") "width:50%" "width:100px"))
+           (mx-fit (cat d "<div style='width:200px'><div style='float:left;width:55%;max-width:98px;padding:6px;height:30px;background:#0000ff'></div><div style='display:inline-block;width:90px;height:30px;background:#008000'></div></div></body></html>"))
+           (flp-100 (cat d "<div style='width:200px'><div style='float:left;width:100%;aspect-ratio:1;background:#0000ff'>A</div><div style='display:inline-block;width:40px;height:20px;background:#008000'></div></div></body></html>"))
+           (flx-100 (cat d "<div style='display:flex;align-items:center;width:200px'><div style='width:100%;aspect-ratio:1;background:#0000ff'>A</div></div></body></html>"))
+           (pm-h (cat d "<div style='display:flex;width:200px'><div style='width:40%;max-width:50%;aspect-ratio:1;background:#0000ff'>A</div><div style='width:30%;min-width:60%;height:20px;background:#008000'></div></div></body></html>"))
+           (pm-px (s/replace-all (s/replace-all pm-h "width:40%;max-width:50%" "width:80px;max-width:100px") "width:30%;min-width:60%" "width:60px;min-width:120px"))
+           (am-h (cat d "<div style='display:flex;width:200px'><div style='min-width:60%;height:30px;background:#0000ff'></div></div></body></html>"))
+           (fm-h (cat d "<div style='width:200px'><div style='float:left;min-width:40%;height:30px;background:#0000ff'></div></div></body></html>")))
+      (list
+        (put (op-box inst flp 128 128 (vec)) "pts" flp-pts)
+        (put (op-box inst flp-rtl 128 128 (vec)) "pts" flp-pts)
+        (put (op-box inst (cat d "<div style='float:left;width:50%;height:40px;background:#0000ff'></div><div style='display:inline-block;width:50%;height:40px;background:#008000'></div><div style='height:10px;background:#ff0000'></div></body></html>") 128 128 (vec)) "pts" (vec (vec 50 20) (vec 110 20)))
+        (put (op-box inst (cat d "<div style='float:left;width:60%;height:20px;background:#0000ff'></div><div style='display:inline-block;width:90px;height:20px;background:#008000'></div><div style='height:10px;background:#ff0000'></div></body></html>") 128 128 (vec)) "pts" (vec (vec 65 10) (vec 70 30)))
+        (op-box inst (cat d "<div style='float:left;width:60px'><div style='height:40px;background:#0000ff'></div></div><div style='margin-left:60px'><span>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</span><div style='width:40px;height:20px;background:#008000'></div></div><div style='height:20px;background:#ff0000'></div><div style='clear:both;height:20px;background:#800080'></div></body></html>") 160 320 (vec (c-grn) (c-red) (c-pur)))
+        (op-eq inst pad-cb pad-px 200 160 (vec (c-blu) (c-grn)))
+        (op-box inst pad-bb 200 160 (vec (c-blu) (c-grn)))
+        (op-box inst (cat d "<div style='width:200px'><div style='float:left;width:60%;padding:6px;height:20px;background:#0000ff'></div><div style='display:inline-block;width:45%;padding:6px;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-blu) (c-grn)))
+        (op-eq inst flp-ar flp-ar-px 200 160 (vec (c-blu) (c-grn) (c-red)))
+        (op-eq inst flx-ar flx-ar-px 200 160 (vec (c-blu) (c-grn) (c-red)))
+        (op-eq inst mx-fit (s/replace-all mx-fit "width:55%;max-width:98px" "width:98px") 200 160 (vec (c-blu) (c-grn)))
+        (op-eq inst flp-100 (s/replace-all flp-100 "width:100%" "width:200px") 200 240 (vec (c-blu)))
+        (op-eq inst flx-100 (s/replace-all flx-100 "width:100%" "width:200px") 200 240 (vec (c-blu)))
+        (op-eq inst pm-h pm-px 200 160 (vec (c-blu) (c-grn)))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='width:20%;flex-grow:1;max-width:50%;height:30px;background:#0000ff'></div><div style='width:40px;height:30px;background:#ff0000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:100px;height:30px;background:#0000ff'></div><div style='width:40px;height:30px;background:#ff0000'></div></div></body></html>") 200 160 (vec (c-blu) (c-red)))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='flex-grow:1;max-width:25%;height:30px;background:#0000ff'></div><div style='flex-grow:1;height:30px;background:#008000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:50px;height:30px;background:#0000ff'></div><div style='width:150px;height:30px;background:#008000'></div></div></body></html>") 200 160 (vec (c-blu) (c-grn)))
+        (op-eq inst am-h (s/replace-all am-h "min-width:60%" "width:120px") 200 160 (vec (c-blu)))
+        (op-eq inst fm-h (s/replace-all fm-h "min-width:40%" "width:80px") 200 160 (vec (c-blu))))))
+
+  ;; Build Part 2 of per-profile layout ops (cyclic AR, shrink, grid-template-rows, float rule 7).
+  (def- layout-ops-part2 ((inst str)) -> (list any)
+    (let ((d "<!doctype html><html><body style='margin:0;background:#fff'>"))
+      (list
+        (op-box inst (cat d "<div style='display:flex;flex-flow:column wrap;width:max-content;height:100px;background:#008000'><div style='width:100%;aspect-ratio:1/1;min-height:0px'><div style='float:left;width:50px;height:50px'></div><div style='float:left;width:50px;height:50px'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='width:200px;background:#008000'><div style='display:flex;aspect-ratio:4'><div style='display:flex;aspect-ratio:1'><div><div style='height:100%;aspect-ratio:2'></div></div></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:absolute;background:#ff0000;width:100px;height:100px;z-index:-1'></div><div style='display:grid;width:100px;aspect-ratio:1/1'><div style='background:#008000'></div></div></body></html>") 200 160 (vec (c-grn) (c-red)))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='flex-basis:80%;min-width:60%;height:30px;background:#0000ff'></div><div style='flex-basis:80%;height:30px;background:#ff0000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:120px;height:30px;background:#0000ff'></div><div style='width:80px;height:30px;background:#ff0000'></div></div></body></html>") 200 160 (vec))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='flex-grow:1;max-width:10px;height:30px;background:#0000ff'></div><div style='flex-grow:1;height:30px;background:#008000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:10px;height:30px;background:#0000ff'></div><div style='width:190px;height:30px;background:#008000'></div></div></body></html>") 200 160 (vec))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='flex-grow:0.25;height:30px;background:#0000ff'></div><div style='flex-grow:0.25;height:30px;background:#008000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:50px;height:30px;background:#0000ff'></div><div style='width:50px;height:30px;background:#008000'></div></div></body></html>") 200 160 (vec))
+        (op-box inst (cat d "<div style='display:grid;width:100px;aspect-ratio:1/1'><div style='width:50%;height:30px;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;aspect-ratio:1/1;align-items:start'><div style='background:#0000ff'>hi</div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='width:402px'><div style='aspect-ratio:2;background:#0000ff'>hi</div></div></body></html>") 420 240 (vec (c-blu)))
+        (op-eq inst (cat d "<div style='display:flex;width:200px'><div style='flex-basis:10px;min-width:100px;flex-grow:0.25;height:30px;background:#0000ff'></div><div style='flex-basis:10px;flex-grow:0.25;height:30px;background:#008000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:200px'><div style='width:100px;height:30px;background:#0000ff'></div><div style='width:55px;height:30px;background:#008000'></div></div></body></html>") 200 160 (vec))
+        (op-eq inst (cat d "<div style='display:flex;width:150px'><div style='width:120px;flex-shrink:1;height:30px;background:#0000ff'></div><div style='width:120px;flex-shrink:2;height:30px;background:#ff0000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:150px'><div style='width:90px;height:30px;background:#0000ff'></div><div style='width:60px;height:30px;background:#ff0000'></div></div></body></html>") 200 160 (vec))
+        (op-box inst (cat d "<div style='background:#ff0000;height:50px;width:100px'><div style='display:flex;width:190px'><div style='background:#008000;height:50px;flex-grow:0.1;width:90px'></div></div></div><div style='background:#ff0000;height:50px;width:100px'><div style='display:flex;width:190px'><div style='background:#008000;height:50px;flex-grow:0.05;width:45px'></div><div style='background:#008000;height:50px;flex-grow:0.05;width:45px'></div></div></div></body></html>") 200 160 (vec (c-grn) (c-red)))
+        (op-box inst (cat d "<div style='display:grid;width:402px;aspect-ratio:2;max-height:60px'><div style='background:#0000ff'></div></div><div style='height:10px;background:#ff0000'></div></body></html>") 420 240 (vec (c-blu) (c-red)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;aspect-ratio:1/1'><div style='width:50px;aspect-ratio:1/1;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='width:max-content'><div style='width:200px;aspect-ratio:2;background:#008000'><div style='height:50%;background:#0000ff'>hi</div></div></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-eq inst (cat d "<div style='display:flex;width:160px'><div style='width:100px;padding-left:40px;min-width:0;height:20px;background:#0000ff'></div><div style='width:100px;min-width:0;height:20px;background:#ff0000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:160px'><div style='width:100px;height:20px;background:#0000ff'></div><div style='width:60px;height:20px;background:#ff0000'></div></div></body></html>") 200 160 (vec))
+        (op-box inst (cat d "<div style='display:flex;width:160px'><div style='width:100px;margin-left:40px;min-width:0;height:20px;background:#0000ff'></div><div style='width:100px;min-width:0;height:20px;background:#ff0000'></div></div></body></html>") 200 160 (vec (c-blu) (c-red)))
+        (op-box inst (cat d "<div style='display:flex;width:200px'><div style='flex:0 0 120px;width:20px;margin-left:auto;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px'><div style='flex:0 0 140px;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:grid;grid-template-rows:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1/4;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;grid-template-rows:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1;align-self:normal;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;height:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='width:max-content'><div style='width:200px;aspect-ratio:2;box-sizing:border-box;padding:20px;background:#008000'><div style='height:50%;background:#0000ff'></div></div></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:200px;aspect-ratio:2;box-sizing:border-box;padding:20px;background:#008000'><div style='background:#0000ff'></div></div><div style='height:20px;background:#ff0000'></div></body></html>") 200 160 (vec (c-blu) (c-red)))
+        (op-eq inst (cat d "<div style='display:flex;width:1200px'><div style='flex:1;height:20px;background:#0000ff'></div><div style='flex:1;height:20px;background:#ff0000'></div></div></body></html>")
+                    (cat d "<div style='width:1200px'><div style='display:flex'><div style='flex:1;height:20px;background:#0000ff'></div><div style='flex:1;height:20px;background:#ff0000'></div></div></div></body></html>") 400 60 (vec (c-blu) (c-red))))))
+
+  ;; Build Part 3 of per-profile layout ops (gtr tracks, abs CB, flex wrap/align, OOF, transforms, scroll).
+  (def- layout-ops-part3 ((inst str)) -> (list any)
+    (let* ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+           (ags-s (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'><div style='position:absolute;grid-area:1 / 1 / 2 / 2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>"))
+           (ags-l (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'><div style='position:absolute;grid-row-start:1;grid-column-start:1;grid-row-end:2;grid-column-end:2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>"))
+           (ags-n (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'><div style='position:absolute;grid-area:1 / 1 / 2 / -1;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>"))
+           (ags-r (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'><div style='position:absolute;grid-area:2 / 2 / 1 / 1;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>"))
+           (oof-f (cat d "<div style='position:relative;display:flex;width:100px;height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000'><a href='/green' style='display:block;width:50px;height:50px'>G</a></div><div style='position:relative;width:50px;height:50px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#ff0000'><a href='/red' style='display:block;width:50px;height:50px'>R</a></div></div></div></body></html>"))
+           (oof-g (s/replace-all oof-f "display:flex" "display:grid"))
+           (sc-cl (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div style='height:40px;overflow:hidden'><div style='width:50px;height:40px;background:#ff0000'></div><div style='width:50px;height:60px;background:#0000ff'></div></div></div></body></html>"))
+           (sc-ft (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div style='height:40px;overflow:hidden'><div style='width:50px;height:40px;background:#ff0000'></div></div></div></body></html>"))
+           (is-w (equal inst "web")))
+      (list
+        (op-box inst (cat d "<div style='grid-template-rows:100px;width:80px;background:#ff0000'><div style='height:20px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>") 200 160 (vec (c-red) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:100px;grid-template-rows:none'><div style='height:20px;width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>") 200 160 (vec (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;height:100px;align-items:stretch;grid-template-rows:0px'><div style='width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;height:200px;grid-template-rows:50%'><div style='width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>") 200 240 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:100px'><div style='height:50%;width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:40px'><div style='height:60px;width:50px;background:#008000'></div></div><div style='height:15px;width:10px;margin-left:70px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:40px;align-items:stretch'><div style='width:50px;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:15px;width:10px;margin-left:70px;background:#0000ff'></div></body></html>") 200 160 (vec (c-red) (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;align-items:stretch'><div style='width:50px;align-self:normal;background:#008000'></div><div style='width:50px;height:100px;background:#ff0000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px'><div style='flex:1 1 0px;min-width:0;box-sizing:border-box;padding-left:20px;height:20px;background:#ff0000'></div><div style='flex:1 1 0px;min-width:0;height:20px;background:#0000ff'></div></div></body></html>") 200 160 (vec (c-red) (c-blu)))
+        (op-eq inst (cat d "<div style='float:left;width:500px;height:80px'><div style='margin-left:100px'><div style='float:left;width:425px;height:10px;background:#0000ff'></div></div></div></body></html>")
+                    (cat d "<div style='float:left;width:500px;height:80px'><div style='margin-left:100px'><div style='width:425px;height:10px;background:#0000ff'></div></div></div></body></html>") 600 100 (vec (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:40px garbage'><div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;height:200px;grid-template-rows:12.5%'><div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 240 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;height:200px;grid-template-rows:calc(50% - 10px)'><div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 240 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='height:200px'><div style='display:grid;width:100px;height:50%;grid-template-rows:50%'><div style='width:50px;height:50%;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></div></body></html>") 200 240 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:200px;height:200px;grid-template-columns:100px 100px;grid-template-rows:100px 100px'><div style='grid-column:1/2;grid-row:1/2'><div style='position:absolute;grid-column:1/2;grid-row:1/3;width:100%;height:50%;background:#008000'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:100px'><div style='width:50px;height:50%;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-red) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;height:40px;grid-template-rows:100px;background:#ff0000'><div style='width:50px;height:20px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 160 (vec (c-red) (c-blu)))
+        (op-box inst (cat d "<div style='display:grid;width:100px;grid-template-rows:40px;overflow:auto'><div style='width:50px;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:8px;width:8px;margin-left:60px;background:#0000ff'></div></body></html>") 200 160 (vec (c-red) (c-blu)))
+        (op-eq inst (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px;align-self:normal;background:#008000'></div></div></body></html>")
+                    (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px;align-self:stretch;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:grid;width:150px;grid-template-rows:50px;align-items:stretch'><div style='aspect-ratio:1;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>") 200 160 (vec (c-grn) (c-blu)))
+        (op-box inst (cat d "<div style='width:400px'><div style='width:100px;float:left;height:20px;flex:0 0 200px;background:#008000'></div></div></body></html>") 600 100 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:200px;grid-template-rows:40px'><div style='height:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:200px;padding:20px;grid-template-rows:200px'><div style='grid-row:1/2'><div style='position:absolute;grid-row:1/2;width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative'><div style='height:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='height:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:200px;grid-template-rows:40px'><div><div style='position:absolute;top:0;left:0;width:60px;height:50%'><div style='width:50px;height:50%;background:#008000'></div></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding-top:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;grid-template-rows:200px'><div><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 240 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px;height:150px;background:#ff0000'></div><div style='width:50px;align-self:stretch;background:#008000'></div></div></body></html>") 200 160 (vec (c-red) (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px;height:150px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>") 200 160 (vec (c-red) (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;width:100px;height:100px'><div style='width:50px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;align-content:start;align-items:stretch;width:100px;height:100px'><div style='width:50px;height:20px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;width:100px;height:100px'><div style='width:50px'><div style='width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px;height:20px;margin-top:auto;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;height:100px;background:#008000'><div style='align-self:stretch;width:100px;height:50px;background:#ff0000'></div></div><div style='position:relative;top:-100px;width:100px;height:50px;background:#008000'></div></body></html>") 200 160 (vec (c-red) (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;width:100px;height:100px'><div style='width:50px'><div style='width:50px;height:50%;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative'><div style='height:100px'><div style='position:absolute;bottom:0;left:0;width:50px;height:50%;min-height:60px;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative'><div style='height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50%'><div style='height:50%;background:#008000'></div></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative'><div style='height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;overflow:hidden'><div style='width:50px;height:60px;background:#008000'></div></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;width:120px'><div style='transform:translate(40px,20px)'><div style='height:24px'></div><div style='position:absolute;bottom:0;right:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;width:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;z-index:1;background:#ff0000'></div><div style='position:relative;height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-red) (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px'><div style='position:absolute;grid-row:1/2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-eq inst ags-s ags-l 200 160 (vec (c-grn)))
+        (op-eq inst ags-s ags-n 200 160 (vec))
+        (op-eq inst ags-s ags-r 200 160 (vec))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px'><div style='position:absolute;grid-row:auto / 2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;align-content:start;align-content:bogus;width:100px;height:100px'><div style='width:50px;height:20px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;align-content:start;align-content:safe center;width:100px;height:100px'><div style='width:50px;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;align-content:flex-end;width:100px;height:100px'><div style='width:50px;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;flex-wrap:wrap;align-items:center;align-items:self-start;width:100px;height:100px'><div style='width:50px;height:20px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='display:flex;align-items:center;width:100px;height:100px'><div style='display:flex;align-items:center;width:100px;height:100px'><div style='display:flex;flex-wrap:wrap;align-content:center;width:100px;height:100px'><div style='width:50px;height:20px;background:#008000'></div></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d (rep "<div style='display:flex;align-items:center'>" 8) "<div style='display:flex;flex-wrap:wrap;align-content:center;width:100px;height:100px'><div style='width:50px;background:#008000'><div style='height:20px'></div></div></div>" (rep "</div>" 8) "</body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='height:20px'></div><div style='display:flex;width:100px;height:40px;align-items:start;align-items:safe center'><div style='width:50px;height:60px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='height:20px'></div><div style='display:flex;flex-wrap:wrap;width:100px;height:40px;align-content:start;align-content:safe center'><div style='width:50px;height:60px;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:0px'><div style='position:absolute;grid-row:1/2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:30px 50px'><div style='position:absolute;grid-area:1/2/2/-1;top:0;left:0;width:50%;height:50%;background:#008000'></div></div></body></html>") 200 160 (vec (c-grn)))
+        (if is-w (put (put (op-box inst oof-f 200 160 (vec (c-grn))) "clickDev" (vec 5 5)) "hoverDev" (vec 5 5)) (op-box inst oof-f 200 160 (vec (c-grn))))
+        (if is-w (put (put (op-box inst oof-g 200 160 (vec (c-grn))) "clickDev" (vec 5 5)) "hoverDev" (vec 5 5)) (op-box inst oof-g 200 160 (vec (c-grn))))
+        (op-box inst (cat d "<div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:translate(0px,0px)'><div style='height:24px'></div><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:translate(40px,20px)'><div style='height:24px'></div><div style='position:fixed;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-box inst (cat d "<div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:scale(0.5)'><div style='height:24px'></div><div style='position:absolute;left:0;top:0;width:20px;height:100%;background:#008000'></div></div></div></body></html>") 200 160 (vec (c-grn)))
+        (op-eq inst sc-cl sc-ft 200 160 (vec))
+        (op-box inst (cat "<!doctype html><html><body>" (rep "<div>" 64) "ok" (rep "</div>" 64) "</body></html>") 128 128 (vec))
+        (op-box inst (mk-deep 65 "<div style='display:flex'>x" "</div>") 128 128 (vec)))))
+
+  ;; Build extra web-only scroll-at ops (real overflow, undecorated 80px, clipped/fixed/undec-clipped phantom scroll).
+  (def- web-scroll-ops () -> (list any)
+    (let ((d "<!doctype html><html><body style='margin:0;background:#fff'>")
+          (sc (vec 10 10 0 80)))
+      (list
+        (put (put (op-box "web" (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div><div style='width:50px;height:40px;background:#ff0000'></div><div style='width:50px;height:20px;background:#0000ff'></div></div></div></body></html>") 200 160 (vec (c-blu))) "scrollAt" sc) "scrollRgbs" (vec (c-blu)))
+        (put (put (op-box "web" (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div><div style='height:80px'><div style='width:50px;height:20px;background:#ff0000'></div></div></div></div></body></html>") 200 160 (vec (c-red))) "scrollAt" sc) "scrollRgbs" (vec (c-red)))
+        (put (op-box "web" (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div style='height:40px;overflow:hidden'><div style='width:50px;height:40px;background:#ff0000'></div><div style='width:50px;height:60px;background:#0000ff'></div></div></div></body></html>") 200 160 (vec)) "scrollAt" sc)
+        (put (op-box "web" (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div><div style='width:50px;height:40px;background:#008000'></div><div style='position:fixed;top:90px;left:0;width:50px;height:20px;background:#ff0000'></div></div></div></body></html>") 200 160 (vec)) "scrollAt" sc)
+        (put (op-box "web" (cat d "<div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'><div><div style='height:20px;overflow:hidden'><div style='height:80px'><div style='width:50px;height:20px;background:#ff0000'></div></div></div></div></div></body></html>") 200 160 (vec)) "scrollAt" sc))))
+
+  ;; Concatenate all ops for one profile (web or full): 23 deep + 18 p1 + 25 p2 + 64 p3 + 21 bad + 12 good = 163 ops.
+  (def- profile-ops ((inst str)) -> (list any)
+    (append (deep-ops-for inst (deep-cases) nil)
+      (append (layout-ops-part1 inst)
+        (append (layout-ops-part2 inst)
+          (append (layout-ops-part3 inst)
+            (append (gtr-bad-ops inst (gtr-bad-list) nil) (gtr-good-ops inst (gtr-good-list) nil)))))))
+
+  ;; Build complete split-media render_batch op vector for both web.wasm and full.wasm + 5 web scroll ops.
+  (def build-split-ops () -> (vec any)
+    (l2v (append (profile-ops "web") (append (profile-ops "full") (web-scroll-ops)))))
+
+  ;; Verify RGB triple vec equals [r, g, b].
+  (def- rgb-eq ((p (vec any)) (r i64) (g i64) (b i64)) -> bool
+    (and (fx= (int (at p 0)) r) (fx= (int (at p 1)) g) (fx= (int (at p 2)) b)))
+
+  ;; Verify box map has expected x, y, w, h (pass -1 to skip a field).
+  (def- box-is ((b (map str any)) (x i64) (y i64) (w i64) (h i64)) -> bool
+    (and (or (fx< x 0) (fx= (j/jget-int b "x" -99) x))
+         (or (fx< y 0) (fx= (j/jget-int b "y" -99) y))
+         (or (fx< w 0) (fx= (j/jget-int b "w" -99) w))
+         (or (fx< h 0) (fx= (j/jget-int b "h" -99) h))))
+
+  ;; Verify the 23 deep-DOM stress results starting at offset off (both initial render and scroll-to-bottom).
+  (def- check-deep-res ((lbl str) (res (vec any)) (off i64) (cs (list (tuple str str i64 i64)))) -> bool
+    (if (null cs)
+      t
+      (let ((c (car cs))
+            (r (at res off)))
+        (chk (and (j/jget-bool r "ok" nil) (j/jget-bool r "scrollOk" nil)
+                  (f64< (j/jget-f64 r "dt" 9999.0) 2000.0)
+                  (fx>= (j/jget-int r "g" 0) (at c 2)))
+             (cat lbl " " (at c 0) " deep DOM check failed"))
+        (check-deep-res lbl res (fx+ off 1) (cdr cs)))))
+
+  ;; Verify the 21 bad grid-template-rows results starting at offset off.
+  (def- check-gtr-bad ((lbl str) (res (vec any)) (off i64) (n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let ((bs (j/jget-vec (at res off) "boxes" (vec))))
+        (chk (and (fx= (j/jget-int (at bs 0) "h" 0) 80) (fx= (j/jget-int (at bs 1) "y" 0) 80))
+             (cat lbl " malformed grid-template-rows must preserve 80px track"))
+        (check-gtr-bad lbl res (fx+ off 1) (fx- n 1)))))
+
+  ;; Verify the 12 good grid-template-rows results starting at offset off.
+  (def- check-gtr-good ((lbl str) (res (vec any)) (off i64) (xs (list (pair str i64)))) -> bool
+    (if (null xs)
+      t
+      (let ((bs (j/jget-vec (at res off) "boxes" (vec))))
+        (chk (fx= (j/jget-int (at bs 0) "y" -1) (cdr (car xs)))
+             (cat lbl " valid grid-template-rows failed for " (car (car xs))))
+        (check-gtr-good lbl res (fx+ off 1) (cdr xs)))))
+
+  ;; Verify Part 1 (18 results) + Part 2 (25 results) for one profile starting at off.
+  (def- verify-prof-p1-p2 ((lbl str) (res (vec any)) (off i64)) -> bool
+    (let* ((p0 (j/jget-vec (at res off) "pts" (vec)))
+           (p1 (j/jget-vec (at res (fx+ off 1)) "pts" (vec)))
+           (p2 (j/jget-vec (at res (fx+ off 2)) "pts" (vec)))
+           (p3 (j/jget-vec (at res (fx+ off 3)) "pts" (vec)))
+           (b4 (j/jget-vec (at res (fx+ off 4)) "boxes" (vec)))
+           (r5 (at res (fx+ off 5))) (b5 (j/jget-vec r5 "boxes" (vec)))
+           (b6 (j/jget-vec (at res (fx+ off 6)) "boxes" (vec)))
+           (b7 (j/jget-vec (at res (fx+ off 7)) "boxes" (vec)))
+           (r8 (at res (fx+ off 8))) (b8 (j/jget-vec r8 "boxes" (vec)))
+           (r9 (at res (fx+ off 9))) (b9 (j/jget-vec r9 "boxes" (vec)))
+           (r10 (at res (fx+ off 10))) (b10 (j/jget-vec r10 "boxes" (vec)))
+           (r11 (at res (fx+ off 11))) (b11 (j/jget-vec r11 "boxes" (vec)))
+           (r12 (at res (fx+ off 12))) (b12 (j/jget-vec r12 "boxes" (vec)))
+           (r13 (at res (fx+ off 13))) (b13 (j/jget-vec r13 "boxes" (vec)))
+           (r14 (at res (fx+ off 14))) (b14 (j/jget-vec r14 "boxes" (vec)))
+           (r15 (at res (fx+ off 15))) (b15 (j/jget-vec r15 "boxes" (vec)))
+           (r16 (at res (fx+ off 16))) (b16 (j/jget-vec r16 "boxes" (vec)))
+           (r17 (at res (fx+ off 17))) (b17 (j/jget-vec r17 "boxes" (vec)))
+           (_ (chk (and (rgb-eq (at p0 0) 0 0 255) (rgb-eq (at p0 1) 0 128 0) (rgb-eq (at p0 2) 255 0 0)
+                        (rgb-eq (at p0 3) 255 255 255) (rgb-eq (at p0 4) 128 0 128)
+                        (rgb-eq (at p1 0) 0 0 255) (rgb-eq (at p1 1) 0 128 0) (rgb-eq (at p1 2) 255 0 0)
+                        (rgb-eq (at p1 3) 255 255 255) (rgb-eq (at p1 4) 128 0 128)
+                        (rgb-eq (at p2 0) 0 0 255) (rgb-eq (at p2 1) 0 128 0)
+                        (rgb-eq (at p3 0) 0 0 255) (rgb-eq (at p3 1) 0 128 0)
+                        (fx= (j/jget-int (at b4 0) "c" 0) 800)
+                        (fx>= (j/jget-int (at b4 1) "c" 0) 3200)
+                        (fx> (j/jget-int (at b4 1) "y" 0) (j/jget-int (at b4 0) "maxY" 999))
+                        (fx>= (j/jget-int (at b4 2) "c" 0) 3200)
+                        (fx> (j/jget-int (at b4 2) "y" 0) (j/jget-int (at b4 1) "maxY" 999)))
+                   (cat lbl " float-pair cursor/wrap failed")))
+           (_ (chk (and (j/jget-bool r5 "eq" nil) (fx= (j/jget-int (at b5 0) "w" 0) 122)
+                        (fx> (j/jget-int (at b5 1) "y" 0) (j/jget-int (at b5 0) "maxY" 999))
+                        (fx= (j/jget-int (at b6 0) "w" 0) 110) (box-is (at b6 1) 110 0 -1 -1)
+                        (fx= (j/jget-int (at b7 0) "w" 0) 132) (fx= (j/jget-int (at b7 1) "w" 0) 102)
+                        (fx> (j/jget-int (at b7 1) "y" 0) (j/jget-int (at b7 0) "maxY" 999))
+                        (j/jget-bool r8 "eq" nil) (box-is (at b8 0) -1 -1 80 80) (box-is (at b8 1) -1 -1 100 100) (box-is (at b8 2) -1 100 -1 -1)
+                        (j/jget-bool r9 "eq" nil) (box-is (at b9 0) -1 10 80 80) (box-is (at b9 1) -1 -1 -1 100) (box-is (at b9 2) -1 100 -1 -1)
+                        (j/jget-bool r10 "eq" nil) (fx= (j/jget-int (at b10 0) "w" 0) 110) (box-is (at b10 1) 110 0 -1 -1)
+                        (j/jget-bool r11 "eq" nil) (box-is (at b11 0) -1 -1 200 200)
+                        (j/jget-bool r12 "eq" nil) (box-is (at b12 0) -1 -1 200 200)
+                        (j/jget-bool r13 "eq" nil) (box-is (at b13 0) -1 -1 80 80) (fx= (j/jget-int (at b13 1) "w" 0) 120)
+                        (j/jget-bool r14 "eq" nil) (fx= (j/jget-int (at b14 0) "w" 0) 100) (box-is (at b14 1) 100 -1 40 -1)
+                        (j/jget-bool r15 "eq" nil) (fx= (j/jget-int (at b15 0) "w" 0) 50) (box-is (at b15 1) 50 -1 150 -1)
+                        (j/jget-bool r16 "eq" nil) (fx= (j/jget-int (at b16 0) "w" 0) 120)
+                        (j/jget-bool r17 "eq" nil) (fx= (j/jget-int (at b17 0) "w" 0) 80))
+                   (cat lbl " Part 1 float/flex/AR checks failed")))
+           (o2 (fx+ off 18))
+           (b20 (j/jget-vec (at res (fx+ o2 2)) "boxes" (vec)))
+           (b27 (j/jget-vec (at res (fx+ o2 7)) "boxes" (vec)))
+           (b31 (j/jget-vec (at res (fx+ o2 11)) "boxes" (vec)))
+           (b32 (j/jget-vec (at res (fx+ o2 12)) "boxes" (vec)))
+           (b34 (j/jget-vec (at res (fx+ o2 14)) "boxes" (vec)))
+           (b36 (j/jget-vec (at res (fx+ o2 16)) "boxes" (vec)))
+           (b42 (j/jget-vec (at res (fx+ o2 22)) "boxes" (vec)))
+           (b43 (j/jget-vec (at res (fx+ o2 23)) "boxes" (vec)))
+           (r44 (at res (fx+ o2 24))) (b44 (j/jget-vec r44 "boxes" (vec))))
+      (chk (and (fx= (j/jget-int (at (j/jget-vec (at res o2) "boxes" (vec)) 0) "h" 0) 100)
+                (box-is (at (j/jget-vec (at res (fx+ o2 1)) "boxes" (vec)) 0) -1 -1 200 50)
+                (box-is (at b20 0) -1 -1 100 100) (fx= (j/jget-int (at b20 1) "c" -1) 0)
+                (j/jget-bool (at res (fx+ o2 3)) "eq" nil) (j/jget-bool (at res (fx+ o2 4)) "eq" nil) (j/jget-bool (at res (fx+ o2 5)) "eq" nil)
+                (box-is (at (j/jget-vec (at res (fx+ o2 6)) "boxes" (vec)) 0) -1 -1 50 30)
+                (fx= (j/jget-int (at b27 0) "w" 0) 100) (fx> (j/jget-int (at b27 0) "h" 0) 0) (fx< (j/jget-int (at b27 0) "h" 999) 50)
+                (box-is (at (j/jget-vec (at res (fx+ o2 8)) "boxes" (vec)) 0) -1 -1 402 201)
+                (j/jget-bool (at res (fx+ o2 9)) "eq" nil) (j/jget-bool (at res (fx+ o2 10)) "eq" nil)
+                (box-is (at b31 0) -1 -1 100 100) (fx= (j/jget-int (at b31 1) "c" -1) 0)
+                (box-is (at b32 0) -1 -1 402 60) (box-is (at b32 1) -1 60 -1 -1)
+                (box-is (at (j/jget-vec (at res (fx+ o2 13)) "boxes" (vec)) 0) -1 -1 50 50)
+                (fx= (j/jget-int (at b34 0) "w" 0) 200) (fx= (fx+ (j/jget-int (at b34 0) "maxY" 0) 1) 100) (box-is (at b34 1) -1 -1 200 50)
+                (j/jget-bool (at res (fx+ o2 15)) "eq" nil)
+                (box-is (at b36 0) 40 -1 60 -1) (box-is (at b36 1) 100 -1 60 -1)
+                (box-is (at (j/jget-vec (at res (fx+ o2 17)) "boxes" (vec)) 0) 80 -1 120 -1)
+                (box-is (at (j/jget-vec (at res (fx+ o2 18)) "boxes" (vec)) 0) 0 -1 140 -1)
+                (box-is (at (j/jget-vec (at res (fx+ o2 19)) "boxes" (vec)) 0) -1 -1 50 100)
+                (box-is (at (j/jget-vec (at res (fx+ o2 20)) "boxes" (vec)) 0) -1 -1 50 50)
+                (box-is (at (j/jget-vec (at res (fx+ o2 21)) "boxes" (vec)) 0) -1 -1 50 100)
+                (box-is (at b42 0) -1 -1 200 100) (box-is (at b42 1) -1 -1 160 30)
+                (box-is (at b43 0) -1 -1 160 60) (box-is (at b43 1) -1 100 -1 -1)
+                (j/jget-bool r44 "eq" nil) (box-is (at b44 0) 0 -1 200 -1) (box-is (at b44 1) 200 -1 200 -1))
+           (cat lbl " Part 2 flex/grid/AR checks failed"))))
+
+  ;; Verify Part 3 (64 results) for one profile starting at off.
+  (def- verify-prof-p3 ((lbl str) (res (vec any)) (off i64) (is-web bool)) -> bool
+    (let* ((bx (lambda ((k i64)) -> (vec any) (j/jget-vec (at res (fx+ off k)) "boxes" (vec))))
+           (b0 (bx 0)) (b2 (bx 2)) (b3 (bx 3)) (b4 (bx 4)) (b5 (bx 5)) (b6 (bx 6)) (b8 (bx 8))
+           (b10 (bx 10)) (b11 (bx 11)) (b12 (bx 12)) (b13 (bx 13)) (b15 (bx 15)) (b16 (bx 16)) (b17 (bx 17)) (b19 (bx 19))
+           (b28 (bx 28)) (b29 (bx 29)) (b34 (bx 34)) (b40 (bx 40)) (r56 (at res (fx+ off 56))) (r57 (at res (fx+ off 57)))
+           (_ (chk (and (fx= (j/jget-int (at b0 0) "c" -1) 0) (box-is (at b0 1) -1 20 -1 -1)
+                        (box-is (at (bx 1) 0) -1 20 -1 -1)
+                        (fx= (j/jget-int (at b2 0) "c" -1) 0) (box-is (at b2 1) -1 100 -1 -1)
+                        (box-is (at b3 0) -1 -1 50 100) (box-is (at b3 1) -1 200 -1 -1)
+                        (box-is (at b4 0) -1 -1 50 50) (box-is (at b4 1) -1 100 -1 -1)
+                        (box-is (at b5 0) -1 -1 50 60) (box-is (at b5 1) -1 40 -1 -1)
+                        (fx= (j/jget-int (at b6 0) "h" 0) 60) (fx= (j/jget-int (at b6 1) "h" 0) 40) (box-is (at b6 2) -1 40 -1 -1)
+                        (box-is (at (bx 7) 0) -1 -1 50 100)
+                        (fx= (j/jget-int (at b8 0) "w" 0) 50) (box-is (at b8 1) 50 -1 50 -1)
+                        (j/jget-bool (at res (fx+ off 9)) "eq" nil) (fx= (j/jget-int (at (bx 9) 0) "w" 0) 425)
+                        (fx= (j/jget-int (at b10 0) "h" 0) 80) (box-is (at b10 1) -1 80 -1 -1)
+                        (fx= (j/jget-int (at b11 0) "h" 0) 25) (box-is (at b11 1) -1 200 -1 -1)
+                        (fx= (j/jget-int (at b12 0) "h" 0) 90) (box-is (at b12 1) -1 200 -1 -1)
+                        (fx= (j/jget-int (at b13 0) "h" 0) 25) (box-is (at b13 1) -1 100 -1 -1)
+                        (box-is (at (bx 14) 0) -1 -1 100 100)
+                        (fx= (j/jget-int (at b15 0) "h" 0) 50) (fx= (j/jget-int (at b15 1) "h" 0) 60) (box-is (at b15 2) -1 100 -1 -1)
+                        (fx= (j/jget-int (at b16 0) "h" 0) 40) (box-is (at b16 1) -1 40 -1 -1)
+                        (fx= (j/jget-int (at b17 0) "h" 0) 40) (box-is (at b17 1) -1 40 -1 -1)
+                        (j/jget-bool (at res (fx+ off 18)) "eq" nil) (box-is (at (bx 18) 0) -1 -1 50 100)
+                        (box-is (at b19 0) -1 -1 150 50) (box-is (at b19 1) -1 50 -1 -1)
+                        (box-is (at (bx 20) 0) -1 -1 100 20))
+                   (cat lbl " Part 3a gtr/float/grid checks failed")))
+           (_ (chk (and (fx= (j/jget-int (at (bx 21) 0) "h" 0) 100) (fx= (j/jget-int (at (bx 22) 0) "h" 0) 100)
+                        (fx= (j/jget-int (at (bx 23) 0) "h" 0) 10) (fx= (j/jget-int (at (bx 24) 0) "h" 0) 120)
+                        (fx= (j/jget-int (at (bx 25) 0) "h" 0) 50) (fx= (j/jget-int (at (bx 26) 0) "h" 0) 60)
+                        (fx= (j/jget-int (at (bx 27) 0) "h" 0) 100)
+                        (fx= (j/jget-int (at b28 0) "h" 0) 150) (box-is (at b28 1) -1 -1 50 100)
+                        (fx= (j/jget-int (at b29 0) "h" 0) 150) (box-is (at b29 1) -1 -1 50 100)
+                        (box-is (at (bx 30) 0) -1 -1 50 100) (box-is (at (bx 31) 0) -1 -1 50 20)
+                        (box-is (at (bx 32) 0) -1 -1 50 50) (box-is (at (bx 33) 0) -1 80 -1 20)
+                        (fx= (j/jget-int (at b34 0) "c" -1) 0) (fx= (j/jget-int (at b34 1) "c" 0) 10000)
+                        (box-is (at (bx 35) 0) -1 -1 50 50) (box-is (at (bx 36) 0) -1 40 -1 60)
+                        (fx= (j/jget-int (at (bx 37) 0) "h" 0) 25) (fx= (j/jget-int (at (bx 38) 0) "h" 0) 50)
+                        (box-is (at (bx 39) 0) 140 34 20 10)
+                        (fx= (j/jget-int (at b40 0) "c" -1) 0) (fx= (j/jget-int (at b40 1) "c" 0) 2500)
+                        (box-is (at (bx 41) 0) 0 10 50 20)
+                        (j/jget-bool (at res (fx+ off 42)) "eq" nil) (box-is (at (bx 42) 0) 10 10 50 20)
+                        (j/jget-bool (at res (fx+ off 43)) "eq" nil) (j/jget-bool (at res (fx+ off 44)) "eq" nil)
+                        (box-is (at (bx 45) 0) -1 0 -1 25) (box-is (at (bx 46) 0) -1 -1 50 20)
+                        (box-is (at (bx 47) 0) -1 40 -1 -1) (box-is (at (bx 48) 0) -1 80 -1 -1)
+                        (box-is (at (bx 49) 0) -1 0 -1 -1) (box-is (at (bx 50) 0) -1 40 -1 -1)
+                        (box-is (at (bx 51) 0) -1 40 -1 -1) (box-is (at (bx 52) 0) -1 20 -1 -1)
+                        (box-is (at (bx 53) 0) -1 20 -1 -1) (fx= (j/jget-int (at (bx 54) 0) "c" -1) 0)
+                        (box-is (at (bx 55) 0) 40 10 25 20))
+                   (cat lbl " Part 3b abs/flex/grid checks failed"))))
+      (chk (and (fx= (j/jget-int (at (bx 56) 0) "c" -1) 0) (fx= (j/jget-int (at (bx 57) 0) "c" -1) 0)
+                (or (not is-web)
+                    (and (s/ends-with (j/jget-str (j/jget-map r56 "clickDev" (map)) "nav_url" "") "/red")
+                         (s/ends-with (j/jget-str (j/jget-map r56 "hoverDev" (map)) "href" "") "/red")
+                         (s/ends-with (j/jget-str (j/jget-map r57 "clickDev" (map)) "nav_url" "") "/red")
+                         (s/ends-with (j/jget-str (j/jget-map r57 "hoverDev" (map)) "href" "") "/red")))
+                (box-is (at (bx 58) 0) 60 30 20 10) (box-is (at (bx 59) 0) 100 50 20 10) (box-is (at (bx 60) 0) 35 22 10 12)
+                (j/jget-bool (at res (fx+ off 61)) "eq" nil)
+                (j/jget-bool (at res (fx+ off 62)) "ok" nil) (j/jget-bool (at res (fx+ off 63)) "ok" nil))
+           (cat lbl " Part 3c OOF/transform/over-depth checks failed"))))
+
+  ;; Verify all 163 ops for one profile starting at base offset off.
+  (def- verify-one-profile ((lbl str) (res (vec any)) (off i64) (is-web bool)) -> bool
+    (check-deep-res lbl res off (deep-cases))
+    (verify-prof-p1-p2 lbl res (fx+ off 23))
+    (verify-prof-p3 lbl res (fx+ off 66) is-web)
+    (check-gtr-bad lbl res (fx+ off 130) 21)
+    (check-gtr-good lbl res (fx+ off 151) (gtr-good-list)))
+
+  ;; Verify all split-media layout render_batch results (web + full + 5 web scroll ops).
+  (def verify-split-ops ((res (vec any))) -> bool
+    (verify-one-profile "web.wasm" res 0 t)
+    (verify-one-profile "full.wasm" res 163 nil)
+    (let* ((s0 (at res 326)) (s1 (at res 327)) (s2 (at res 328)) (s3 (at res 329)) (s4 (at res 330))
+           (b0a (j/jget-vec s0 "boxes" (vec))) (b0b (j/jget-vec s0 "scrollBoxes" (vec)))
+           (b1a (j/jget-vec s1 "boxes" (vec))) (b1b (j/jget-vec s1 "scrollBoxes" (vec))))
+      (chk (and (fx= (j/jget-int (at b0a 0) "c" -1) 0)
+                (box-is (at b0b 0) -1 20 -1 20)
+                (fx= (j/jget-int (at b1a 0) "c" 0) 1000)
+                (fx= (j/jget-int (at b1b 0) "c" -1) 0)
+                (j/jget-bool s2 "scrollEq" nil) (j/jget-bool s3 "scrollEq" nil) (j/jget-bool s4 "scrollEq" nil))
+           "web.wasm scroll-at overflow / phantom scroll checks failed")))
+
+  ;; Build js_worker command payload with pageHtml, lateHtml, keyHtml, and all 12 past-cap boundary HTMLs.
+  (def build-js-worker-cmd () -> (map str any)
+    (let* ((cap-doc (lambda ((b str)) -> str (cat "<!doctype html><html><body>" b "</body></html>")))
+           (cap-p (lambda ((n i64)) -> str (rep "<p>x</p>" n)))
+           (cap-s (lambda ((t str)) -> str (cat "<script>console.log(\"" t "\");</script>")))
+           (cap-m (lambda ((a str)) -> str (rep (cat "<meta " a ">") 3)))
+           (page-h (cat "<!doctype html><html><body><div id=\"card\" class=\"box\" data-user-id=\"42\">Init</div>"
+                        "<p class=\"item\">A</p><p class=\"item\">B</p><script>"
+                        "let el = document.getElementById(\"card\"); el.classList.add(\"active\");"
+                        "let hasAct = el.classList.contains(\"active\"); let uid = el.dataset.userId;"
+                        "let items = document.querySelectorAll(\".item\"); let parsed = JSON.parse('{\"k\":7}');"
+                        "let str = JSON.stringify({k: parsed.k, ok: true});"
+                        "let mp = new Map(); mp.set(\"x\", 5); let st = new Set(); st.add(\"a\"); st.add(\"a\");"
+                        "let pv = 0; Promise.resolve(mp.get(\"x\") + st.size).then(v => { pv = v * 2; });"
+                        "console.log(\"init:\" + hasAct + \":\" + uid + \":\" + items.length + \":\" + str + \":v14=\" + pv);"
+                        "queueMicrotask(() => { console.log(\"micro:1\"); });"
+                        "setTimeout(() => { console.log(\"timer:1\"); }, 5);"
+                        "fetch(\"https://app.example/api/data\"); fetch(\"https://evil.example/steal\");"
+                        "</script></body></html>"))
+           (late-h (cat "<!doctype html><html><body>" (cap-p 2048)
+                        "<script>console.log(\"late-after-cap\");</script>"
+                        "<script src=\"https://app.example/ext.js\">console.log(\"bad-src\");</script>"
+                        "<script type=\"application/json\">console.log(\"bad-type\");</script>"
+                        "<svg><script>console.log(\"bad-svg\");</script></svg></body></html>"))
+           (key-h (cat "<!doctype html><html><body><input id=\"inp\" value=\"old\"><script>"
+                       "document.getElementById(\"inp\").addEventListener(\"keydown\", function(e){ console.log(\"k=\" + e.key + \"|v=\" + e.target.value); });"
+                       "document.getElementById(\"inp\").addEventListener(\"input\", function(e){ console.log(\"i=\" + e.key + \"|v=\" + e.target.value); });"
+                       "</script></body></html>"))
+           (caps (vec
+                   (cap-doc (cat (rep "<div>" 61) (cap-s "pre61") (rep "</div>" 61)))
+                   (cap-doc (cat (rep "<div>" 62) (cap-s "pre62") (rep "</div>" 62)))
+                   (cap-doc (cat (cap-p 2048) (rep "<div>" 61) (cap-s "d61") (rep "</div>" 61)))
+                   (cap-doc (cat (cap-p 2048) (rep "<div>" 62) (cap-s "d62") (rep "</div>" 62)))
+                   (cap-doc (cat (cap-p 24998) (cap-s "n24998")))
+                   (cap-doc (cat (cap-p 24999) (cap-s "n24999")))
+                   (cap-doc (cat (cap-p 24998) (cap-m "http-equiv=\"refresh\" content=\"0\"") (cap-s "r24998")))
+                   (cap-doc (cat (cap-p 24997) (cap-m "name=\"x\" content=\"y\"") (cap-s "m24997")))
+                   (cap-doc (cat (cap-p 24998) (cap-m "name=\"x\" content=\"y\"") (cap-s "m24998")))
+                   (cap-doc (cat (cap-s "e1") (cap-s "e2") (cap-p 24998) (cap-s "x")))
+                   (cap-doc (cat "<style>a{}</style><style>b{}</style>" (cap-p 24997) (cap-s "st")))
+                   (cap-doc (cat "<title>t</title><title>u</title>" (cap-p 24997) (cap-s "ti"))))))
+      (put (put (put (put (put (map) "op" "js_worker") "pageHtml" page-h) "lateHtml" late-h) "keyHtml" key-h) "capCases" caps))))
