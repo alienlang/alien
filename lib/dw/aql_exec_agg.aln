@@ -1198,7 +1198,7 @@
                 (v1 (if (fx= k1 (fx- d1 1)) (s/DwValNull) (int-key-val (dwgrpplan-gty1 pl) (fx+ (dwgrpplan-min1 pl) k1)))))
            (pvec-push (pvec-push (pvec-empty) v0) v1)))
         ((fx= m 5)
-         (let* ((flg (u8-vec-ref (dwgrpresult-used res0) sl))
+         (let* ((flg (au/dw-swiss-str2-flg-fast (u8-vec-ref (dwgrpresult-used res0) sl)))
                 (p (fxshl sl 1))
                 (sks (dwgrpresult-skeys res0))
                 (v0 (if (or (fx= flg 2) (fx= flg 4)) (s/DwValNull) (s/DwValStr (vec-ref sks p))))
@@ -1214,7 +1214,7 @@
            (pvec-push (pvec-empty) kv))))))
 
   (def- grp-hash-rehash-cont ((pl DwGrpPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
-                              (ri i64) (ocap i64) (oks i64-vec) (osks (vec str)) (ous u8-vec)
+                              (ri i64) (rfm i64) (ocap i64) (oks i64-vec) (osks (vec str)) (ous u8-vec)
                               (oiv i64-vec) (ofv f64-vec) (ocv i64-vec)
                               (nks !i64-vec) (nsks (!vec str)) (nus !u8-vec) (niv !i64-vec) (nfv !f64-vec) (ncv !i64-vec)
                               (nmask i64) (cnt i64) (row-i i64)) -> DwGrpResult
@@ -1222,45 +1222,129 @@
            (oslots (fx+ ocap 1))
            (ncap (fx+ nmask 1))
            (nslots (fx+ ncap 1)))
-      (cond
-        ((fx>= ri ocap)
-         (grp-hash-chunk-run pl items lo hi ncap cnt nks nsks
-                             (u8-vec-set nus ncap (u8-vec-ref ous ocap))
-                             (copy-soa-i64 oiv ocap ncap oslots nslots 0 na niv)
-                             (copy-soa-f64 ofv ocap ncap oslots nslots 0 na nfv)
-                             (copy-soa-i64 ocv ocap ncap oslots nslots 0 na ncv)
-                             row-i))
-        ((not (fx= (u8-vec-ref ous ri) 0))
-         (let* ((k (i64-vec-ref oks ri))
-                (nsl (_cu/grp-hash-find-empty nus (au/dw-hash-i64-slot k nmask) nmask))
-                (m (dwgrpplan-mode pl)))
-           (grp-hash-rehash-cont pl items lo hi (fx+ ri 1) ocap oks osks ous oiv ofv ocv
-                                 (i64-vec-set nks nsl k)
-                                 (copy-skeys-slot m osks ri nsks nsl)
-                                 (u8-vec-set nus nsl (u8-vec-ref ous ri))
-                                 (copy-soa-i64 oiv ri nsl oslots nslots 0 na niv)
-                                 (copy-soa-f64 ofv ri nsl oslots nslots 0 na nfv)
-                                 (copy-soa-i64 ocv ri nsl oslots nslots 0 na ncv)
-                                 nmask cnt row-i)))
-        (t
-         (grp-hash-rehash-cont pl items lo hi (fx+ ri 1) ocap oks osks ous oiv ofv ocv
-                               nks nsks nus niv nfv ncv nmask cnt row-i)))))
+      (if (fx>= ri ocap)
+        (grp-hash-chunk-run pl items lo hi ncap cnt nks nsks
+                            (u8-vec-set nus ncap (u8-vec-ref ous ocap))
+                            (copy-soa-i64 oiv ocap ncap oslots nslots 0 na niv)
+                            (copy-soa-f64 ofv ocap ncap oslots nslots 0 na nfv)
+                            (copy-soa-i64 ocv ocap ncap oslots nslots 0 na ncv)
+                            row-i)
+        (let ((fm0 (if (fx= rfm 0) (au/dw-swiss-occ16-mask ous ri) rfm)))
+          (if (fx= fm0 0)
+            (grp-hash-rehash-cont pl items lo hi (fx+ ri 16) 0 ocap oks osks ous oiv ofv ocv nks nsks nus niv nfv ncv nmask cnt row-i)
+            (let* ((r1 (fx+ ri (i64-ctz fm0))) (fm1 (fxand fm0 (fx- fm0 1)))
+                   (nri (if (fx= fm1 0) (fx+ ri 16) ri))
+                   (k (i64-vec-ref oks r1))
+                   (nsl (au/dw-swiss-find-empty-fast nus (au/dw-swiss-hash-i64 k) nmask))
+                   (m (dwgrpplan-mode pl)))
+              (grp-hash-rehash-cont pl items lo hi nri fm1 ocap oks osks ous oiv ofv ocv
+                                    (i64-vec-set nks nsl k)
+                                    (copy-skeys-slot m osks r1 nsks nsl)
+                                    (u8-vec-set nus nsl (u8-vec-ref ous r1))
+                                    (copy-soa-i64 oiv r1 nsl oslots nslots 0 na niv)
+                                    (copy-soa-f64 ofv r1 nsl oslots nslots 0 na nfv)
+                                    (copy-soa-i64 ocv r1 nsl oslots nslots 0 na ncv)
+                                    nmask cnt row-i)))))))
 
-  (def- grp-hash-probe-str ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64) (s0 str) (sl i64) (mask i64)) -> i64
-    (cond
-      ((fx= (u8-vec-ref us sl) 0) sl)
-      ((and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0)) sl)
-      (t (grp-hash-probe-str ks sks us h s0 (fxand (fx+ sl 1) mask) mask))))
-  (def- grp-hash-probe-str2 ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64) (flg i64)
-                             (s0 str) (s1 str) (sl i64) (mask i64)) -> i64
-    (let ((u (u8-vec-ref us sl)) (p (fxshl sl 1)))
+  ;; Scan remaining candidate bits in a 16-bit H2 match mask for Mode-2 single-string key.
+  (def- grp-cm-str ((ks &i64-vec) (sks (&vec str)) (base i64) (cm i64) (h i64) (s0 str)) -> i64
+    (if (fx= cm 0) -1
+      (let ((sl (fx+ base (i64-ctz cm))))
+        (if (and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0)) sl
+          (grp-cm-str ks sks base (fxand cm (fx- cm 1)) h s0)))))
+
+  ;; Cold multi-group triangular SIMD16 probe for Mode-2 single-string key.
+  (def- grp-probe-str-slow ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64) (s0 str)
+                            (h2 i64) (g i64) (step i64) (gmask i64)) -> i64
+    (let* ((base (fxshl g 4))
+           (cm (u8-vec-eq16-mask us base h2))
+           (hit (if (fx= cm 0) -1 (grp-cm-str ks sks base cm h s0))))
+      (if (fx>= hit 0) hit
+        (let ((em (u8-vec-eq16-mask us base 0)))
+          (cond
+            ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+            ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+            ((fx> step gmask) (error "dw-swiss: full str table"))
+            (t (grp-probe-str-slow ks sks us h s0 h2 (fxand (fx+ g step) gmask) (fx+ step 1) gmask)))))))
+
+  ;; Hot Probe-0 + 16-byte SIMD SwissTable probe for Mode-2 single-string key (mask = cap - 1).
+  (def- grp-hash-probe-str ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64) (s0 str)
+                            (hm i64) (h2 i64) (mask i64)) -> i64
+    (let* ((sl0 (fxand hm mask))
+           (u0 (u8-vec-ref us sl0)))
       (cond
-        ((fx= u 0) sl)
-        ((and (fx= u flg) (fx= (i64-vec-ref ks sl) h)
-              (or (fx= flg 2) (fx= flg 4) (equal (vec-ref sks p) s0))
-              (or (fx= flg 3) (fx= flg 4) (equal (vec-ref sks (fx+ p 1)) s1)))
-         sl)
-        (t (grp-hash-probe-str2 ks sks us h flg s0 s1 (fxand (fx+ sl 1) mask) mask)))))
+        ((fx= u0 0) sl0)
+        ((and (fx= u0 h2) (fx= (i64-vec-ref ks sl0) h) (equal (vec-ref sks sl0) s0)) sl0)
+        ((fx< u0 128) (error "dw-swiss: corrupt control byte"))
+        (t
+         (let* ((g0 (fxshr sl0 4))
+                (base (fxshl g0 4))
+                (gmask (fxshr mask 4))
+                (cm (fxand (u8-vec-eq16-mask us base h2) (fxxor 65535 (fxshl 1 (fxand sl0 15)))))
+                (hit (if (fx= cm 0) -1 (grp-cm-str ks sks base cm h s0))))
+           (if (fx>= hit 0)
+             hit
+             (let ((em (u8-vec-eq16-mask us base 0)))
+               (cond
+                 ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+                 ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+                 ((fx= gmask 0) (error "dw-swiss: full str table"))
+                 (t
+                  (grp-probe-str-slow ks sks us h s0 h2 (fxand (fx+ g0 1) gmask) 2 gmask))))))))))
+
+  ;; Scan remaining candidate bits in a 16-bit (H2 + nullability) match mask for Mode-5 2-string key.
+  (def- grp-cm-str2 ((ks &i64-vec) (sks (&vec str)) (base i64) (cm i64) (h i64) (flg i64) (s0 str) (s1 str)) -> i64
+    (if (fx= cm 0) -1
+      (let* ((sl (fx+ base (i64-ctz cm))) (p (fxshl sl 1)))
+        (if (and (fx= (i64-vec-ref ks sl) h)
+                 (or (fx= flg 2) (fx= flg 4) (equal (vec-ref sks p) s0))
+                 (or (fx= flg 3) (fx= flg 4) (equal (vec-ref sks (fx+ p 1)) s1)))
+          sl
+          (grp-cm-str2 ks sks base (fxand cm (fx- cm 1)) h flg s0 s1)))))
+
+  ;; Cold multi-group triangular SIMD16 probe for Mode-5 2-string key.
+  (def- grp-probe-str2-slow ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64) (s0 str) (s1 str)
+                             (ctrl i64) (g i64) (step i64) (gmask i64)) -> i64
+    (let* ((base (fxshl g 4))
+           (cm (u8-vec-eq16-mask us base ctrl))
+           (hit (if (fx= cm 0) -1 (grp-cm-str2 ks sks base cm h (au/dw-swiss-str2-flg-fast ctrl) s0 s1))))
+      (if (fx>= hit 0) hit
+        (let ((em (u8-vec-eq16-mask us base 0)))
+          (cond
+            ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+            ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+            ((fx> step gmask) (error "dw-swiss: full str2 table"))
+            (t (grp-probe-str2-slow ks sks us h s0 s1 ctrl (fxand (fx+ g step) gmask) (fx+ step 1) gmask)))))))
+
+  ;; Hot Probe-0 + 16-byte SIMD SwissTable probe for Mode-5 2-string key (mask = cap - 1).
+  (def- grp-hash-probe-str2 ((ks &i64-vec) (sks (&vec str)) (us &u8-vec) (h i64)
+                             (s0 str) (s1 str) (hm i64) (ctrl i64) (mask i64)) -> i64
+    (let* ((sl0 (fxand hm mask))
+           (u0 (u8-vec-ref us sl0))
+           (flg (au/dw-swiss-str2-flg-fast ctrl))
+           (p0 (fxshl sl0 1)))
+      (cond
+        ((fx= u0 0) sl0)
+        ((and (fx= u0 ctrl) (fx= (i64-vec-ref ks sl0) h)
+              (or (fx= flg 2) (fx= flg 4) (equal (vec-ref sks p0) s0))
+              (or (fx= flg 3) (fx= flg 4) (equal (vec-ref sks (fx+ p0 1)) s1)))
+         sl0)
+        ((fx< u0 128) (error "dw-swiss: corrupt control byte"))
+        (t
+         (let* ((g0 (fxshr sl0 4))
+                (base (fxshl g0 4))
+                (gmask (fxshr mask 4))
+                (cm (fxand (u8-vec-eq16-mask us base ctrl) (fxxor 65535 (fxshl 1 (fxand sl0 15)))))
+                (hit (if (fx= cm 0) -1 (grp-cm-str2 ks sks base cm h flg s0 s1))))
+           (if (fx>= hit 0)
+             hit
+             (let ((em (u8-vec-eq16-mask us base 0)))
+               (cond
+                 ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+                 ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+                 ((fx= gmask 0) (error "dw-swiss: full str2 table"))
+                 (t
+                  (grp-probe-str2-slow ks sks us h s0 s1 ctrl (fxand (fx+ g0 1) gmask) 2 gmask))))))))))
 
   ;; Compute packed i64 hash key for mode 1 or mode 4 at row r.
   (def- grp-hash-key-i64 ((pl DwGrpPlan) (m i64) (gcol c/DwColChunk) (cols (pvec c/DwColChunk)) (r i64)) -> i64
@@ -1294,12 +1378,12 @@
                     (idx1 (if (null sel1) nil (c/dwselvec-idx sel1)))
                     (cols1 (c/dwchunk-cols ch1)) (gcol1 (pvec-ref cols1 (dwgrpplan-gcol0 pl))))
                (grp-hash-fill-gids pl items lo1 hi gcol1 cols1 idx1 0 n1 0 (i32-vec-make n1 0) cap cnt ks sks us iv1 fv1 cv1)))))
-        ((fx>= (fx* cnt 10) (fx* cap 6))
+        ((fx>= (fx* cnt 4) (fx* cap 3))
          (let* ((sub-n (fx- i start-i))
                 (sub-idx (if (fx= start-i 0) idx (slice-sel-idx idx start-i sub-n (i32-vec-make sub-n 0) 0)))
                 (gids-f (i32-vec-freeze gids))
                 (ncap (fxshl cap 1)) (new-slots (fx+ ncap 1)))
-           (grp-hash-rehash-cont pl items lo hi 0 cap ks sks us
+           (grp-hash-rehash-cont pl items lo hi 0 0 cap ks sks us
                                  (if (fx> sub-n 0) (scatter-chunk-iv pl cols gids-f nil sub-idx sub-n nslots 0 na iv) iv)
                                  (if (fx> sub-n 0) (scatter-chunk-fv pl cols gids-f sub-idx sub-n nslots 0 na fv) fv)
                                  (if (fx> sub-n 0) (scatter-chunk-cv pl cols gids-f nil sub-idx sub-n nslots 0 na cv) cv)
@@ -1319,54 +1403,33 @@
              (let ((mask (fx- cap 1)))
                (cond
                  ((or (fx= m 1) (fx= m 4))
-                  (let* ((k (grp-hash-key-i64 pl m gcol cols r)) (sl (au/dw-hash-i64-slot k mask)))
-                    (cond
-                      ((fx= (u8-vec-ref us sl) 0)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                           (i32-vec-set gids gi sl) cap (fx+ cnt 1) (i64-vec-set ks sl k) sks (u8-vec-set us sl 1) iv fv cv))
-                      ((fx= (i64-vec-ref ks sl) k)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
-                      (t
-                       (let ((sl2 (_cu/grp-hash-probe-i64 ks us k (fxand (fx+ sl 1) mask) mask)))
-                         (if (fx= (u8-vec-ref us sl2) 0)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
-                                               (i32-vec-set gids gi sl2) cap (fx+ cnt 1) (i64-vec-set ks sl2 k) sks (u8-vec-set us sl2 1) iv fv cv)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
+                  (let* ((k (grp-hash-key-i64 pl m gcol cols r))
+                         (hm (au/dw-swiss-hash-i64 k)) (h2 (au/dw-swiss-h2-fast hm))
+                         (sl (au/dw-swiss-probe-i64-fast ks us k hm h2 mask)))
+                    (if (fx= (u8-vec-ref us sl) 0)
+                      (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i
+                                          (i32-vec-set gids gi sl) cap (fx+ cnt 1) (i64-vec-set ks sl k) sks (u8-vec-set us sl h2) iv fv cv)
+                      (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))))
                  ((fx= m 5)
                   (let* ((c1 (pvec-ref cols (dwgrpplan-gcol1 pl)))
                          (v0 (c/dw-valid-get (c/dw-col-valid gcol) r)) (v1 (c/dw-valid-get (c/dw-col-valid c1) r))
                          (flg (cond (v0 (if v1 1 3)) (v1 2) (t 4)))
                          (s0 (if v0 (c/dw-col-str-at gcol r) "")) (s1 (if v1 (c/dw-col-str-at c1 r) ""))
-                         (h (str2-hash flg s0 s1)) (sl (au/dw-hash-i64-slot h mask)) (u (u8-vec-ref us sl)) (p (fxshl sl 1)))
-                    (cond
-                      ((fx= u 0)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
-                                           (i64-vec-set ks sl h) (vec-set (vec-set sks p s0) (fx+ p 1) s1) (u8-vec-set us sl flg) iv fv cv))
-                      ((and (fx= u flg) (fx= (i64-vec-ref ks sl) h)
-                            (or (fx= flg 2) (fx= flg 4) (equal (vec-ref sks p) s0))
-                            (or (fx= flg 3) (fx= flg 4) (equal (vec-ref sks (fx+ p 1)) s1)))
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
-                      (t
-                       (let ((sl2 (grp-hash-probe-str2 ks sks us h flg s0 s1 (fxand (fx+ sl 1) mask) mask)))
-                         (if (fx= (u8-vec-ref us sl2) 0)
-                           (let ((p2 (fxshl sl2 1)))
-                             (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
-                                                 (i64-vec-set ks sl2 h) (vec-set (vec-set sks p2 s0) (fx+ p2 1) s1) (u8-vec-set us sl2 flg) iv fv cv))
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))
+                         (h (str2-hash flg s0 s1)) (hm (au/dw-swiss-hash-i64 h)) (ctrl (au/dw-swiss-h2-str2-fast hm flg))
+                         (sl (grp-hash-probe-str2 ks sks us h s0 s1 hm ctrl mask)))
+                    (if (fx= (u8-vec-ref us sl) 0)
+                      (let ((p (fxshl sl 1)))
+                        (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
+                                            (i64-vec-set ks sl h) (vec-set (vec-set sks p s0) (fx+ p 1) s1) (u8-vec-set us sl ctrl) iv fv cv))
+                      (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))))
                  (t
-                  (let* ((s0 (c/dw-col-str-at gcol r)) (h (grp-str-hash s0)) (sl (au/dw-hash-i64-slot h mask)))
-                    (cond
-                      ((fx= (u8-vec-ref us sl) 0)
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
-                                           (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl 1) iv fv cv))
-                      ((and (fx= (i64-vec-ref ks sl) h) (equal (vec-ref sks sl) s0))
-                       (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))
-                      (t
-                       (let ((sl2 (grp-hash-probe-str ks sks us h s0 (fxand (fx+ sl 1) mask) mask)))
-                         (if (fx= (u8-vec-ref us sl2) 0)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap (fx+ cnt 1)
-                                               (i64-vec-set ks sl2 h) (vec-set sks sl2 s0) (u8-vec-set us sl2 1) iv fv cv)
-                           (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl2) cap cnt ks sks us iv fv cv)))))))))))))))
+                  (let* ((s0 (c/dw-col-str-at gcol r)) (h (grp-str-hash s0))
+                         (hm (au/dw-swiss-hash-i64 h)) (h2 (au/dw-swiss-h2-fast hm))
+                         (sl (grp-hash-probe-str ks sks us h s0 hm h2 mask)))
+                    (if (fx= (u8-vec-ref us sl) 0)
+                      (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap (fx+ cnt 1)
+                                          (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl h2) iv fv cv)
+                      (grp-hash-fill-gids pl items lo hi gcol cols idx (fx+ i 1) n start-i (i32-vec-set gids gi sl) cap cnt ks sks us iv fv cv))))))))))))
 
   ;; Freeze an affine !i32-vec into a shared i32-vec (zero copy).
   (def- i32-vec-freeze ((v i32-vec)) -> i32-vec v)
@@ -1413,12 +1476,13 @@
             (if (fx>= hit 0)
               (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n d2s
                                 (i32-vec-set gids i hit) cap cnt ks sks us iv fv cv)
-              (let* ((s0 (pvec-ref dict c0)) (h (grp-str-hash s0)) (mask (fx- cap 1))
-                     (sl (grp-hash-probe-str ks sks us h s0 (au/dw-hash-i64-slot h mask) mask)))
+              (let* ((s0 (pvec-ref dict c0)) (h (grp-str-hash s0))
+                     (hm (au/dw-swiss-hash-i64 h)) (h2 (au/dw-swiss-h2-fast hm))
+                     (sl (grp-hash-probe-str ks sks us h s0 hm h2 (fx- cap 1))))
                 (if (fx= (u8-vec-ref us sl) 0)
                   (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n
                                     (i32-vec-set d2s c0 sl) (i32-vec-set gids i sl) cap (fx+ cnt 1)
-                                    (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl 1) iv fv cv)
+                                    (i64-vec-set ks sl h) (vec-set sks sl s0) (u8-vec-set us sl h2) iv fv cv)
                   (grp-strdict-fill pl items lo hi cols codes dict bm idx (fx+ i 1) n
                                     (i32-vec-set d2s c0 sl) (i32-vec-set gids i sl) cap cnt ks sks us iv fv cv)))))))))
 
@@ -1615,8 +1679,8 @@
                               (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) sl sl nslots nslots 0 na fv)
                               (merge-soa-cv (dwgrpresult-cv src) sl sl nslots nslots 0 na cv))))))))
 
-  (def- merge-hash-rehash ((pl DwGrpPlan) (rs (list DwGrpResult)) (si i64)
-                           (ri i64) (ocap i64) (oks i64-vec) (osks (vec str)) (ous u8-vec)
+  (def- merge-hash-rehash ((pl DwGrpPlan) (rs (list DwGrpResult)) (si i64) (sfm i64)
+                           (ri i64) (rfm i64) (ocap i64) (oks i64-vec) (osks (vec str)) (ous u8-vec)
                            (oiv i64-vec) (ofv f64-vec) (ocv i64-vec)
                            (nks !i64-vec) (nsks (!vec str)) (nus !u8-vec) (niv !i64-vec) (nfv !f64-vec) (ncv !i64-vec)
                            (nmask i64) (cnt i64)) -> DwGrpResult
@@ -1624,68 +1688,112 @@
            (oslots (fx+ ocap 1))
            (ncap (fx+ nmask 1))
            (nslots (fx+ ncap 1)))
-      (cond
-        ((fx>= ri ocap)
-         (merge-hash-lp pl rs si ncap cnt nks nsks
-                        (u8-vec-set nus ncap (u8-vec-ref ous ocap))
-                        (copy-soa-i64 oiv ocap ncap oslots nslots 0 na niv)
-                        (copy-soa-f64 ofv ocap ncap oslots nslots 0 na nfv)
-                        (copy-soa-i64 ocv ocap ncap oslots nslots 0 na ncv)))
-        ((not (fx= (u8-vec-ref ous ri) 0))
-         (let* ((k (i64-vec-ref oks ri))
-                (nsl (_cu/grp-hash-find-empty nus (au/dw-hash-i64-slot k nmask) nmask))
-                (m (dwgrpplan-mode pl)))
-           (merge-hash-rehash pl rs si (fx+ ri 1) ocap oks osks ous oiv ofv ocv
-                              (i64-vec-set nks nsl k)
-                              (copy-skeys-slot m osks ri nsks nsl)
-                              (u8-vec-set nus nsl (u8-vec-ref ous ri))
-                              (copy-soa-i64 oiv ri nsl oslots nslots 0 na niv)
-                              (copy-soa-f64 ofv ri nsl oslots nslots 0 na nfv)
-                              (copy-soa-i64 ocv ri nsl oslots nslots 0 na ncv)
-                              nmask cnt)))
-        (t
-         (merge-hash-rehash pl rs si (fx+ ri 1) ocap oks osks ous oiv ofv ocv
-                            nks nsks nus niv nfv ncv nmask cnt)))))
+      (if (fx>= ri ocap)
+        (merge-hash-lp pl rs si sfm ncap cnt nks nsks
+                       (u8-vec-set nus ncap (u8-vec-ref ous ocap))
+                       (copy-soa-i64 oiv ocap ncap oslots nslots 0 na niv)
+                       (copy-soa-f64 ofv ocap ncap oslots nslots 0 na nfv)
+                       (copy-soa-i64 ocv ocap ncap oslots nslots 0 na ncv))
+        (let ((fm0 (if (fx= rfm 0) (au/dw-swiss-occ16-mask ous ri) rfm)))
+          (if (fx= fm0 0)
+            (merge-hash-rehash pl rs si sfm (fx+ ri 16) 0 ocap oks osks ous oiv ofv ocv nks nsks nus niv nfv ncv nmask cnt)
+            (let* ((r1 (fx+ ri (i64-ctz fm0))) (fm1 (fxand fm0 (fx- fm0 1)))
+                   (nri (if (fx= fm1 0) (fx+ ri 16) ri))
+                   (k (i64-vec-ref oks r1))
+                   (nsl (au/dw-swiss-find-empty-fast nus (au/dw-swiss-hash-i64 k) nmask))
+                   (m (dwgrpplan-mode pl)))
+              (merge-hash-rehash pl rs si sfm nri fm1 ocap oks osks ous oiv ofv ocv
+                                 (i64-vec-set nks nsl k)
+                                 (copy-skeys-slot m osks r1 nsks nsl)
+                                 (u8-vec-set nus nsl (u8-vec-ref ous r1))
+                                 (copy-soa-i64 oiv r1 nsl oslots nslots 0 na niv)
+                                 (copy-soa-f64 ofv r1 nsl oslots nslots 0 na nfv)
+                                 (copy-soa-i64 ocv r1 nsl oslots nslots 0 na ncv)
+                                 nmask cnt)))))))
 
-  ;; Linear-probe one source hash entry into borrowed destination (ks/sks/us), returning matching or empty slot.
-  ;; Pure self-tail leaf (zero mutual recursion -> O(1) stack under --wasm-no-tail-call).
-  (def- merge-hash-probe ((m i64) (src DwGrpResult) (si i64) (sflg i64) (k i64)
-                          (ks &i64-vec) (sks (&vec str)) (us &u8-vec) (dsl i64) (mask i64)) -> i64
-    (let ((du (u8-vec-ref us dsl)))
+  ;; Scan remaining candidate bits in a 16-bit H2 match mask for merge-hash-probe (modes 2/5).
+  (def- merge-cm ((m i64) (src DwGrpResult) (si i64) (sctrl i64) (k i64)
+                  (ks &i64-vec) (sks (&vec str)) (base i64) (cm i64)) -> i64
+    (if (fx= cm 0) -1
+      (let ((dsl (fx+ base (i64-ctz cm))))
+        (if (and (fx= (i64-vec-ref ks dsl) k)
+                 (if (fx= m 5)
+                   (let ((sflg (au/dw-swiss-str2-flg-fast sctrl))
+                         (sp (fxshl si 1)) (dp (fxshl dsl 1)) (ssks (dwgrpresult-skeys src)))
+                     (and (or (fx= sflg 2) (fx= sflg 4) (equal (vec-ref sks dp) (vec-ref ssks sp)))
+                          (or (fx= sflg 3) (fx= sflg 4) (equal (vec-ref sks (fx+ dp 1)) (vec-ref ssks (fx+ sp 1))))))
+                   (equal (vec-ref sks dsl) (vec-ref (dwgrpresult-skeys src) si))))
+          dsl
+          (merge-cm m src si sctrl k ks sks base (fxand cm (fx- cm 1)))))))
+
+  ;; Cold multi-group triangular SIMD16 probe for merging one source string entry into destination.
+  (def- merge-probe-slow ((m i64) (src DwGrpResult) (si i64) (sctrl i64) (k i64)
+                          (ks &i64-vec) (sks (&vec str)) (us &u8-vec) (g i64) (step i64) (gmask i64)) -> i64
+    (let* ((base (fxshl g 4))
+           (cm (u8-vec-eq16-mask us base sctrl))
+           (hit (if (fx= cm 0) -1 (merge-cm m src si sctrl k ks sks base cm))))
+      (if (fx>= hit 0) hit
+        (let ((em (u8-vec-eq16-mask us base 0)))
+          (cond
+            ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+            ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+            ((fx> step gmask) (error "dw-swiss: full merge table"))
+            (t (merge-probe-slow m src si sctrl k ks sks us (fxand (fx+ g step) gmask) (fx+ step 1) gmask)))))))
+
+  ;; Hot Probe-0 + 16-byte SIMD SwissTable probe for merging one source string entry into destination.
+  (def- merge-hash-probe ((m i64) (src DwGrpResult) (si i64) (sctrl i64) (k i64)
+                          (ks &i64-vec) (sks (&vec str)) (us &u8-vec) (hm i64) (mask i64)) -> i64
+    (let* ((dsl0 (fxand hm mask))
+           (du0 (u8-vec-ref us dsl0)))
       (cond
-        ((fx= du 0) dsl)
-        ((and (fx= du sflg) (fx= (i64-vec-ref ks dsl) k)
-              (cond
-                ((or (fx= m 1) (fx= m 4)) t)
-                ((fx= m 5)
-                 (let ((sp (fxshl si 1)) (dp (fxshl dsl 1)) (ssks (dwgrpresult-skeys src)))
-                   (and (or (fx= sflg 2) (fx= sflg 4) (equal (vec-ref sks dp) (vec-ref ssks sp)))
-                        (or (fx= sflg 3) (fx= sflg 4) (equal (vec-ref sks (fx+ dp 1)) (vec-ref ssks (fx+ sp 1)))))))
-                (t (equal (vec-ref sks dsl) (vec-ref (dwgrpresult-skeys src) si)))))
-         dsl)
-        (t (merge-hash-probe m src si sflg k ks sks us (fxand (fx+ dsl 1) mask) mask)))))
-  (def- merge-hash-lp ((pl DwGrpPlan) (rs (list DwGrpResult)) (si i64)
+        ((fx= du0 0) dsl0)
+        ((and (fx= du0 sctrl) (fx= (i64-vec-ref ks dsl0) k)
+              (if (fx= m 5)
+                (let ((sflg (au/dw-swiss-str2-flg-fast sctrl))
+                      (sp (fxshl si 1)) (dp (fxshl dsl0 1)) (ssks (dwgrpresult-skeys src)))
+                  (and (or (fx= sflg 2) (fx= sflg 4) (equal (vec-ref sks dp) (vec-ref ssks sp)))
+                       (or (fx= sflg 3) (fx= sflg 4) (equal (vec-ref sks (fx+ dp 1)) (vec-ref ssks (fx+ sp 1))))))
+                (equal (vec-ref sks dsl0) (vec-ref (dwgrpresult-skeys src) si))))
+         dsl0)
+        ((fx< du0 128) (error "dw-swiss: corrupt control byte"))
+        (t
+         (let* ((g0 (fxshr dsl0 4))
+                (base (fxshl g0 4))
+                (gmask (fxshr mask 4))
+                (cm (fxand (u8-vec-eq16-mask us base sctrl) (fxxor 65535 (fxshl 1 (fxand dsl0 15)))))
+                (hit (if (fx= cm 0) -1 (merge-cm m src si sctrl k ks sks base cm))))
+           (if (fx>= hit 0)
+             hit
+             (let ((em (u8-vec-eq16-mask us base 0)))
+               (cond
+                 ((not (fx= em 0)) (fx+ base (i64-ctz em)))
+                 ((not (fx= (u8-vec-msb16-mask us base) 65535)) (error "dw-swiss: corrupt control byte"))
+                 ((fx= gmask 0) (error "dw-swiss: full merge table"))
+                 (t
+                  (merge-probe-slow m src si sctrl k ks sks us (fxand (fx+ g0 1) gmask) 2 gmask))))))))))
+
+  (def- merge-hash-lp ((pl DwGrpPlan) (rs (list DwGrpResult)) (si i64) (sfm i64)
                        (cap i64) (cnt i64) (ks !i64-vec) (sks (!vec str)) (us !u8-vec)
                        (iv !i64-vec) (fv !f64-vec) (cv !i64-vec)) -> DwGrpResult
     (let ((na (dwgrpplan-na pl)) (dslots (fx+ cap 1)) (m (dwgrpplan-mode pl)))
       (if (null rs)
         (make-dwgrpresult pl cap cnt ks sks us iv fv cv)
-        (let* ((src (car rs)) (scap (dwgrpresult-cap src)) (sslots (fx+ scap 1)))
+        (let* ((src (car rs)) (scap (dwgrpresult-cap src)) (sslots (fx+ scap 1))
+               (sus (dwgrpresult-used src)))
           (cond
-            ((fx> si scap) (merge-hash-lp pl (cdr rs) 0 cap cnt ks sks us iv fv cv))
-            ((fx= (u8-vec-ref (dwgrpresult-used src) si) 0)
-             (merge-hash-lp pl rs (fx+ si 1) cap cnt ks sks us iv fv cv))
-            ((fx= si scap)
-             (let* ((was (u8-vec-ref us cap))
-                    (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
-               (merge-hash-lp pl (cdr rs) 0 cap cnt1 ks sks
-                              (if (fx= was 0) (u8-vec-set us cap 1) us)
-                              (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) scap cap sslots dslots 0 na iv)
-                              (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) scap cap sslots dslots 0 na fv)
-                              (merge-soa-cv (dwgrpresult-cv src) scap cap sslots dslots 0 na cv))))
-            ((fx>= (fx* cnt 10) (fx* cap 6))
+            ((fx>= si scap)
+             (if (fx= (u8-vec-ref sus scap) 0)
+               (merge-hash-lp pl (cdr rs) 0 0 cap cnt ks sks us iv fv cv)
+               (let* ((was (u8-vec-ref us cap))
+                      (cnt1 (if (fx= was 0) (fx+ cnt 1) cnt)))
+                 (merge-hash-lp pl (cdr rs) 0 0 cap cnt1 ks sks
+                                (if (fx= was 0) (u8-vec-set us cap 1) us)
+                                (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) scap cap sslots dslots 0 na iv)
+                                (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) scap cap sslots dslots 0 na fv)
+                                (merge-soa-cv (dwgrpresult-cv src) scap cap sslots dslots 0 na cv)))))
+            ((fx>= (fx* cnt 4) (fx* cap 3))
              (let* ((ncap (fxshl cap 1)) (new-slots (fx+ ncap 1)))
-               (merge-hash-rehash pl rs si 0 cap ks sks us iv fv cv
+               (merge-hash-rehash pl rs si sfm 0 0 cap ks sks us iv fv cv
                                   (i64-vec-make ncap 0) (skeys-make-for-mode m ncap)
                                   (u8-vec-make new-slots 0)
                                   (init-all-iv (dwgrpplan-kinds pl) 0 na new-slots (i64-vec-make (fx* new-slots na) 0))
@@ -1693,22 +1801,30 @@
                                   (i64-vec-make (fx* new-slots na) 0)
                                   (fx- ncap 1) cnt)))
             (t
-             (let* ((k (i64-vec-ref (dwgrpresult-keys src) si))
-                    (mask (fx- cap 1))
-                    (sflg (u8-vec-ref (dwgrpresult-used src) si))
-                    (dsl (merge-hash-probe m src si sflg k ks sks us (au/dw-hash-i64-slot k mask) mask)))
-               (if (fx= (u8-vec-ref us dsl) 0)
-                 (merge-hash-lp pl rs (fx+ si 1) cap (fx+ cnt 1)
-                                (i64-vec-set ks dsl k)
-                                (copy-skeys-slot m (dwgrpresult-skeys src) si sks dsl)
-                                (u8-vec-set us dsl sflg)
-                                (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na iv)
-                                (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na fv)
-                                (merge-soa-cv (dwgrpresult-cv src) si dsl sslots dslots 0 na cv))
-                 (merge-hash-lp pl rs (fx+ si 1) cap cnt ks sks us
-                                (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na iv)
-                                (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) si dsl sslots dslots 0 na fv)
-                                (merge-soa-cv (dwgrpresult-cv src) si dsl sslots dslots 0 na cv))))))))))
+             (let ((fm0 (if (fx= sfm 0) (au/dw-swiss-occ16-mask sus si) sfm)))
+               (if (fx= fm0 0)
+                 (merge-hash-lp pl rs (fx+ si 16) 0 cap cnt ks sks us iv fv cv)
+                 (let* ((s1 (fx+ si (i64-ctz fm0))) (fm1 (fxand fm0 (fx- fm0 1)))
+                        (nsi (if (fx= fm1 0) (fx+ si 16) si))
+                        (k (i64-vec-ref (dwgrpresult-keys src) s1))
+                        (mask (fx- cap 1))
+                        (sctrl (u8-vec-ref sus s1))
+                        (hm (au/dw-swiss-hash-i64 k))
+                        (dsl (if (or (fx= m 1) (fx= m 4))
+                               (au/dw-swiss-probe-i64-fast ks us k hm sctrl mask)
+                               (merge-hash-probe m src s1 sctrl k ks sks us hm mask))))
+                   (if (fx= (u8-vec-ref us dsl) 0)
+                     (merge-hash-lp pl rs nsi fm1 cap (fx+ cnt 1)
+                                    (i64-vec-set ks dsl k)
+                                    (copy-skeys-slot m (dwgrpresult-skeys src) s1 sks dsl)
+                                    (u8-vec-set us dsl sctrl)
+                                    (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) s1 dsl sslots dslots 0 na iv)
+                                    (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) s1 dsl sslots dslots 0 na fv)
+                                    (merge-soa-cv (dwgrpresult-cv src) s1 dsl sslots dslots 0 na cv))
+                     (merge-hash-lp pl rs nsi fm1 cap cnt ks sks us
+                                    (merge-soa-iv (dwgrpplan-kinds pl) (dwgrpresult-iv src) (dwgrpresult-cv src) s1 dsl sslots dslots 0 na iv)
+                                    (merge-soa-fv (dwgrpplan-kinds pl) (dwgrpresult-fv src) (dwgrpresult-cv src) s1 dsl sslots dslots 0 na fv)
+                                    (merge-soa-cv (dwgrpresult-cv src) s1 dsl sslots dslots 0 na cv))))))))))))
 
   ;; Sum group counts across worker results to pre-size merged hash table with zero rehashes.
   (def- sum-grp-cnts ((rs (list DwGrpResult)) (acc i64)) -> i64
@@ -1736,7 +1852,7 @@
            (let* ((tot (sum-grp-cnts rs 0))
                   (cap1 (_cu/next-pow2 (fx+ (fx* tot 2) 16) cap0))
                   (nslots (fx+ cap1 1)))
-             (merge-hash-lp pl rs 0 cap1 0 (i64-vec-make cap1 0) (skeys-make-for-mode m cap1)
+             (merge-hash-lp pl rs 0 0 cap1 0 (i64-vec-make cap1 0) (skeys-make-for-mode m cap1)
                             (u8-vec-make nslots 0)
                             (init-all-iv (dwgrpplan-kinds pl) 0 na nslots (i64-vec-make (fx* nslots na) 0))
                             (init-all-fv (dwgrpplan-kinds pl) 0 na nslots (f64-vec-make (fx* nslots na) 0.0))
