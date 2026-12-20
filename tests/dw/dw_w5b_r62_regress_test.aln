@@ -3,7 +3,7 @@
 ;;;   2. dw-cbo-plan-joins dangling edge rejection, star-join connected anchor tracking, cyclic multi-edge combine, overflow handling
 ;;;   3. Multi-chunk (>2048 rows) DwStrDict stripe dictionary sharing across NONE/SNAPPY/LZMA codecs + hostile bomb caps
 ;;;   4. Window engine Van Herk NaN/Inf/cancellation parity, dense-vs-sparse DESC tie parity, and sketch edge cases
-;;; Pure: runs with --strict-types --caps none across -O1, -O2, GC64K and AArch64; main returns its marker.
+;;; Pure + fail-closed !try trap checks: runs with --strict-types --caps try across -O1, -O2, GC64K, AArch64 & Wasm32.
 
 (import result :as res)
 (import snappy :as snappy)
@@ -12,6 +12,8 @@
 (import dw.column :as c)
 (import dw.format :as f)
 (import dw.exec_window :as ew)
+(import dw.aql_exec_util :as au)
+(import dw.aql_exec_cd :as cd)
 
 ;; Raise on failed assertion with diagnostic label.
 (def- assert-true ((ok bool) (label str)) -> bool
@@ -215,11 +217,126 @@
          (assert-true td-nan "tdigest NaN rejected")
          (assert-true td-e "empty tdigest quantile == 0.0"))))
 
+;; Helpers for Group 5: 16-byte SIMD SwissTable high-load (87.5%) & collision probing regressions.
+(def- sw-ins-i64 ((ks !i64-vec) (us !u8-vec) (i i64) (n i64) (mask i64)) -> (pair i64-vec u8-vec)
+  (if (fx>= i n) (cons ks us)
+    (let* ((k (fx* (fx+ i 1) 1000003)) (h (au/dw-swiss-hash-i64 k)) (h2 (au/dw-swiss-h2-fast h))
+           (sl (au/dw-swiss-probe-i64-fast ks us k h h2 mask)))
+      (sw-ins-i64 (i64-vec-set ks sl k) (u8-vec-set us sl h2) (fx+ i 1) n mask))))
+
+(def- sw-chk-i64 ((ks i64-vec) (us u8-vec) (i i64) (n i64) (mask i64) (want-hit bool)) -> bool
+  (if (fx>= i n) t
+    (let* ((k (fx* (fx+ i (if want-hit 1 10000)) 1000003)) (h (au/dw-swiss-hash-i64 k)) (h2 (au/dw-swiss-h2-fast h))
+           (sl (au/dw-swiss-probe-i64-fast ks us k h h2 mask)) (u (u8-vec-ref us sl)))
+      (if (if want-hit (and (fx= u h2) (fx= (i64-vec-ref ks sl) k)) (fx= u 0))
+        (sw-chk-i64 ks us (fx+ i 1) n mask want-hit) nil))))
+
+(def- sw-cnt-occ ((us u8-vec) (i i64) (cap i64) (acc i64)) -> i64
+  (let ((j (au/dw-swiss-next-occ us i cap)))
+    (if (fx>= j cap) acc (sw-cnt-occ us (fx+ j 1) cap (fx+ acc 1)))))
+
+(def- sw-rehash-chk ((oks i64-vec) (ous u8-vec) (i i64) (ocap i64) (nks !i64-vec) (nus !u8-vec) (nmask i64)) -> (pair i64-vec u8-vec)
+  (let ((j (au/dw-swiss-next-occ ous i ocap)))
+    (if (fx>= j ocap) (cons nks nus)
+      (let* ((k (i64-vec-ref oks j)) (sl (au/dw-swiss-find-empty-fast nus (au/dw-swiss-hash-i64 k) nmask)))
+        (sw-rehash-chk oks ous (fx+ j 1) ocap (i64-vec-set nks sl k) (u8-vec-set nus sl (u8-vec-ref ous j)) nmask)))))
+
+(def- sw-ins-pair ((gks !i64-vec) (vs !i64-vec) (us !u8-vec) (i i64) (n i64) (mask i64)) -> (tuple i64-vec i64-vec u8-vec)
+  (if (fx>= i n) (vec gks vs us)
+    (let* ((gk (fxmod i 7)) (v (fx* (fx+ i 3) 997))
+           (h (au/dw-swiss-hash-i64 (fxxor gk (fx* v 2654435761)))) (h2 (au/dw-swiss-h2-fast h))
+           (sl (au/dw-swiss-probe-pair-fast gks vs us gk v h h2 mask)))
+      (sw-ins-pair (i64-vec-set gks sl gk) (i64-vec-set vs sl v) (u8-vec-set us sl h2) (fx+ i 1) n mask))))
+
+(def- sw-chk-pair ((gks i64-vec) (vs i64-vec) (us u8-vec) (i i64) (n i64) (mask i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((gk (fxmod i 7)) (v (fx* (fx+ i 3) 997))
+           (h (au/dw-swiss-hash-i64 (fxxor gk (fx* v 2654435761)))) (h2 (au/dw-swiss-h2-fast h))
+           (sl (au/dw-swiss-probe-pair-fast gks vs us gk v h h2 mask)))
+      (if (and (fx= (u8-vec-ref us sl) h2) (fx= (i64-vec-ref gks sl) gk) (fx= (i64-vec-ref vs sl) v))
+        (sw-chk-pair gks vs us (fx+ i 1) n mask) nil))))
+
+(def- sw-chk-str2-tags ((i i64)) -> bool
+  (if (fx>= i 128) t
+    (let* ((h (au/dw-swiss-hash-i64 (fx- i 64)))
+           (ok (and (fx>= (au/dw-swiss-h2-fast h) 128)
+                    (fx= (au/dw-swiss-str2-flg-fast (au/dw-swiss-h2-str2-fast h 1)) 1)
+                    (fx= (au/dw-swiss-str2-flg-fast (au/dw-swiss-h2-str2-fast h 2)) 2)
+                    (fx= (au/dw-swiss-str2-flg-fast (au/dw-swiss-h2-str2-fast h 3)) 3)
+                    (fx= (au/dw-swiss-str2-flg-fast (au/dw-swiss-h2-str2-fast h 4)) 4)
+                    (fx>= (au/dw-swiss-h2-str2-fast h 1) 128)
+                    (fx>= (au/dw-swiss-h2-str2-fast h 4) 128))))
+      (if ok (sw-chk-str2-tags (fx+ i 1)) nil))))
+
+(def- sw-ins-forced ((k !i64-vec) (u !u8-vec) (j i64) (n i64)) -> (pair i64-vec u8-vec)
+  (if (fx>= j n) (cons k u)
+    (let ((sl (au/dw-swiss-probe-i64-fast k u (fx+ j 100) 0 128 31)))
+      (sw-ins-forced (i64-vec-set k sl (fx+ j 100)) (u8-vec-set u sl 128) (fx+ j 1) n))))
+
+(def- sw-chk-forced ((k i64-vec) (u u8-vec) (j i64) (n i64)) -> bool
+  (if (fx>= j n) t
+    (let ((sl (au/dw-swiss-probe-i64-fast k u (fx+ j 100) 0 128 31)))
+      (if (and (fx= (u8-vec-ref u sl) 128) (fx= (i64-vec-ref k sl) (fx+ j 100)))
+        (sw-chk-forced k u (fx+ j 1) n) nil))))
+
+;; Group 5: Hardware 16-byte SIMD SwissTable probing at 87.5% load, group overflow, forced H2 collision, rehash & str2 tags.
+(def- test-simd16-swisstable-probing () -> bool
+  (let* ((p64 (sw-ins-i64 (i64-vec-make 64 0) (u8-vec-make 64 0) 0 56 63))
+         (ks (car p64)) (us (cdr p64))
+         (p128 (sw-rehash-chk ks us 0 64 (i64-vec-make 128 0) (u8-vec-make 128 0) 127))
+         ;; Forced H2 collision: 20 keys in cap=32 all sharing identical hash h=0 & h2=128 -> fills group 0 & overflows to group 1!
+         (fp (sw-ins-forced (i64-vec-make 32 0) (u8-vec-make 32 0) 0 20))
+         (f-ok (and (sw-chk-forced (car fp) (cdr fp) 0 20)
+                    (fx= (u8-vec-ref (cdr fp) (au/dw-swiss-probe-i64-fast (car fp) (cdr fp) 999 0 128 31)) 0)))
+         (pp (sw-ins-pair (i64-vec-make 64 0) (i64-vec-make 64 0) (u8-vec-make 64 0) 0 55 63)))
+    (and (assert-true (fx= (sw-cnt-occ us 0 64 0) 56) "swiss i64 87.5% occ count")
+         (assert-true (sw-chk-i64 ks us 0 56 63 t) "swiss i64 87.5% hits")
+         (assert-true (sw-chk-i64 ks us 0 56 63 nil) "swiss i64 87.5% misses")
+         (assert-true (fx= (sw-cnt-occ (cdr p128) 0 128 0) 56) "swiss i64 rehash count")
+         (assert-true (sw-chk-i64 (car p128) (cdr p128) 0 56 127 t) "swiss i64 rehash hits")
+         (assert-true f-ok "swiss forced H2 collision + group overflow")
+         (assert-true (sw-chk-pair (vec-ref pp 0) (vec-ref pp 1) (vec-ref pp 2) 0 55 63) "swiss pair 85.9% hits")
+         (assert-true (sw-chk-str2-tags 0) "swiss HashStr2 5-bit H2 + 2-bit nullability bijective"))))
+
+;; Group 6: Fail-closed corrupt control-byte rejection, invalid mask check, and non-16-aligned dw-swiss-next-occ / DwCdRaw.
+(def- test-simd16-hardening () -> bool (!try)
+  (let* ((k16 (i64-vec-make 16 7))
+         (v16 (i64-vec-make 16 9))
+         (u-p0 (u8-vec-set (u8-vec-make 16 0) 0 1))
+         (u-col (u8-vec-set (u8-vec-make 16 128) 3 1))
+         (u-mix (u8-vec-set (u8-vec-set (u8-vec-make 16 0) 0 128) 1 1))
+         (u-cap (u8-vec-set (u8-vec-make 16 0) 12 128))
+         (u1 (u8-vec-set (u8-vec-make 1 0) 0 128))
+         (u8 (u8-vec-set (u8-vec-make 8 0) 5 199))
+         (raw1 (cd/make-dwcdraw 1 1 (i64-vec-make 1 123) u1 (i64-vec-make 1 7) (i64-vec-make 0 0)
+                                0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (u8-vec-make 0 0)))
+         (raw8 (cd/make-dwcdraw 8 1 (i64-vec-set (i64-vec-make 8 0) 5 123) u8 (i64-vec-set (i64-vec-make 8 0) 5 9)
+                                (i64-vec-make 0 0) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (u8-vec-make 0 0)))
+         (r1 (cd/dw-cd-topn-part-3i32 10 20 10 30 10 raw1 4))
+         (r8 (cd/dw-cd-topn-part-3i32 10 20 10 30 10 raw8 4))
+         (exp1 (s/dw-pvec-from-list (list (s/DwValI32 11) (s/DwValI32 22) (s/DwValI32 33) (s/DwValI64 7))))
+         (exp8 (s/dw-pvec-from-list (list (s/DwValI32 11) (s/DwValI32 22) (s/DwValI32 33) (s/DwValI64 9)))))
+    (and (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-probe-i64-fast k16 u-p0 99 0 128 15))) 0) 'err) "corrupt i64 p0")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-probe-i64-fast k16 u-col 99 0 128 15))) 0) 'err) "corrupt i64 col")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-probe-pair-fast k16 v16 u-p0 1 2 0 128 15))) 0) 'err) "corrupt pair p0")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-probe-pair-fast k16 v16 u-col 1 2 0 128 15))) 0) 'err) "corrupt pair col")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-find-empty-fast u-p0 0 15))) 0) 'err) "corrupt empty p0")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-find-empty-fast u-col 0 15))) 0) 'err) "corrupt empty col")
+         (assert-true (fx= (au/dw-swiss-probe-i64-fast k16 u-mix 99 0 128 15) 2) "exact-zero skips corrupt lane 1")
+         (assert-true (eq (vec-ref (xa-try (lambda () (au/dw-swiss-probe-i64-col k16 u-col 99 128 0 2))) 0) 'err) "invalid gmask")
+         (assert-true (fx= (au/dw-swiss-next-occ u-cap 0 10) 10) "next-occ cap=10 skips us[12]")
+         (assert-true (and (fx= (au/dw-swiss-next-occ u1 0 1) 0) (fx= (au/dw-swiss-next-occ u1 1 1) 1)) "next-occ cap=1")
+         (assert-true (and (fx= (au/dw-swiss-next-occ u8 0 8) 5) (fx= (au/dw-swiss-next-occ u8 6 8) 8)) "next-occ cap=8")
+         (assert-true (and (fx= (length r1) 1) (equal (car r1) exp1)) "topn DwCdRaw g-cap=1")
+         (assert-true (and (fx= (length r8) 1) (equal (car r8) exp8)) "topn DwCdRaw g-cap=8"))))
+
 ;; Run all Wave 5B R62 adversarial regressions and return marker string.
-(def main () -> str
+(def main () -> str (!try)
   (if (and (test-hll-fast-avalanche)
            (test-cbo-hardening)
            (test-codecs-and-multichunk-dict)
-           (test-window-and-sketch-edges))
+           (test-window-and-sketch-edges)
+           (test-simd16-swisstable-probing)
+           (test-simd16-hardening))
     "DW_W5B_R62_OK ALL_TESTS_PASSED"
     "FAIL dw w5b r62"))

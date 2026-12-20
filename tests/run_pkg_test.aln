@@ -3280,9 +3280,9 @@
     (run-modes repo-dir alien "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_R56_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r56" "tests/dw/dw_r56_regress_test.aln")
-    (run-modes repo-dir alien "dw_w5b_r62 regressions --strict-types --caps none" "tests/dw/dw_w5b_r62_regress_test.aln"
-      (list "--strict-types" "--caps" "none") "DW_W5B_R62_OK ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "dw_w5b_r62" "tests/dw/dw_w5b_r62_regress_test.aln")
+    (run-modes repo-dir alien "dw_w5b_r62 regressions --strict-types --caps try" "tests/dw/dw_w5b_r62_regress_test.aln"
+      (list "--strict-types" "--caps" "try") "DW_W5B_R62_OK ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "dw_w5b_r62" "tests/dw/dw_w5b_r62_regress_test.aln" "try")
     (run-modes repo-dir alien "dw_r87 multimodal regressions --strict-types --caps none"
       "tests/dw/dw_r87_multimodal_regress_test.aln" (list "--strict-types" "--caps" "none") "DW_R87_OK ALL_TESTS_PASSED"
       (all-modes))
