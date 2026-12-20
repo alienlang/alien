@@ -2932,37 +2932,45 @@ typedef struct {
     CUfunction fn[RT_L4_FN_COUNT];
 } RtL4State;
 
-static RtL4State g_l4;
-
 #define RT_L4_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 #define RT_L4_HD 128u
 #define RT_L4_HALF 64u
 
-/* Loads the module once (never during a capture). */
+/* Loads the module once per session (never during a capture). */
 static bool rt_l4_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (g_l4.mod) return true;
+    RtL4State *l4 = (RtL4State *)st->l4_state;
+    if (l4 && l4->mod) return true;
     if (st->cu.is_capturing) {
         RT_L4_ERR("ERR_CAPTURE", "run L4_PREPARE before CUDA Graph capture");
         return false;
+    }
+    if (!l4) {
+        l4 = (RtL4State *)calloc(1, sizeof(*l4));
+        if (!l4) {
+            RT_L4_ERR("ERR_OOM", "Llama-4 state allocation failed");
+            return false;
+        }
+        st->l4_state = l4;
     }
     static const char *const names[RT_L4_FN_COUNT] = {"l4_qkv_prep", "l4_chunk_table", "l4_attn", "l4_route"};
     CUmodule mod = NULL;
     bool ok = st->cu.cuModuleLoadDataEx(&mod, RT_L4_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mod;
     for (int i = 0; ok && i < RT_L4_FN_COUNT; ++i)
-        ok = st->cu.cuModuleGetFunction(&g_l4.fn[i], mod, names[i]) == CUDA_SUCCESS;
+        ok = st->cu.cuModuleGetFunction(&l4->fn[i], mod, names[i]) == CUDA_SUCCESS;
     if (!ok) {
         if (mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-        memset(&g_l4, 0, sizeof(g_l4));
+        memset(l4, 0, sizeof(*l4));
         RT_L4_ERR("ERR_CUDA", "Llama-4 module load failed");
         return false;
     }
-    g_l4.mod = mod;
+    l4->mod = mod;
     return true;
 }
 
 static int rt_l4_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned bx, void **params, char *errcode,
                         char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(g_l4.fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    RtL4State *l4 = (RtL4State *)st->l4_state;
+    CUresult r = st->cu.cuLaunchKernel(l4->fn[fn], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_L4_ERR("ERR_CUDA", "Llama-4 kernel %d launch failed: %d", fn, (int)r);
         return -1;
@@ -3349,13 +3357,16 @@ static int rt_cuda_llama4_try_dispatch(RtState *st, const char *verb, char **tok
 
 /* Session teardown: unloads the module. */
 static void rt_l4_cleanup(RtState *st) {
-    if (g_l4.mod && st && st->cu.cuModuleUnload && !st->poisoned &&
+    RtL4State *l4 = st ? (RtL4State *)st->l4_state : NULL;
+    if (!l4) return;
+    if (l4->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
         !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(g_l4.mod);
-    } else if (g_l4.mod && st && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)g_l4.mod);
+        (void)st->cu.cuModuleUnload(l4->mod);
+    } else if (l4->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
+        (void)rt_cublas_defer_stuck_handle((void *)l4->mod);
     }
-    memset(&g_l4, 0, sizeof(g_l4));
+    free(l4);
+    st->l4_state = NULL;
 }
 
 #endif /* ALIEN_ML_RT_CUDA_LLAMA4_H */

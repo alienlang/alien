@@ -1008,6 +1008,8 @@ static void rt_serving_teardown(void *opaque) {
         else if (cap_blocked) (void)rt_cublas_defer_stuck_handle((void *)st->cu.l3_mod);
     }
     st->cu.sv_mod = st->cu.l3_mod = NULL;
+    memset(st->cu.sv_fn, 0, sizeof(st->cu.sv_fn));
+    st->cu.sv_tc_ok = false;
     if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
 }
 

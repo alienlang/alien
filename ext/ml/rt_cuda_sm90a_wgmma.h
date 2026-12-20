@@ -90869,8 +90869,12 @@ static inline void rt_cuda_sm90a_wgmma_free(RtState *st, RtSm90WgmmaState *ws) {
         if (ws->mod_sm90a) (void)st->cu.cuModuleUnload(ws->mod_sm90a);
         if (ws->mod_fb) (void)st->cu.cuModuleUnload(ws->mod_fb);
     } else if (cap_blocked) {
+#if defined(RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE)
         if (ws->mod_sm90a) (void)rt_cublas_defer_stuck_handle((void *)ws->mod_sm90a);
         if (ws->mod_fb) (void)rt_cublas_defer_stuck_handle((void *)ws->mod_fb);
+#elif !defined(RT_STANDALONE_TEST_NO_CUBLAS_DEFER)
+#error "rt_cublas.h must be included before rt_cuda_sm90a_wgmma.h"
+#endif
     }
     if (ws->cu_lib) dlclose(ws->cu_lib);
     memset(ws, 0, sizeof(*ws));

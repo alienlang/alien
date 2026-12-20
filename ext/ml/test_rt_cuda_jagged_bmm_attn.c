@@ -1,4 +1,5 @@
 /* Include the common types at file scope without the runtime-only declarations. */
+#define RT_STANDALONE_TEST_NO_CUBLAS_DEFER 1
 #include "rt_common.h"
 #include "rt_cuda_jagged_bmm_attn.h"
 
