@@ -180,10 +180,11 @@ int getpagesize(void) {
 }
 
 #if defined(AMPK_NOLIBC_ALIEN_MAIN)
-/* Freestanding AArch64 compiled Alien binaries call main(argc, argv, envp) and link 4 pthread stack-query
- * symbols from rt_pal_stack_limit_raw. On Linux main threads rt_pal_stack_limit_raw queries prlimit64 + auxv
- * directly; returning ENOSYS (38) avoids fabricating an unverified stack base and lets it use its safe fallback. */
 extern int main(int argc, char **argv, char **envp);
+#endif
+#if defined(AMPK_NOLIBC_ALIEN_MAIN) || defined(AMPK_NOLIBC_PTHREAD_STUBS)
+/* Freestanding AArch64 compiled Alien objects link 4 pthread stack-query symbols from rt_pal_stack_limit_raw.
+ * Returning ENOSYS (38) avoids fabricating an unverified stack base and lets rt_pal_stack_limit_raw use its fallback. */
 unsigned long pthread_self(void);
 int pthread_getattr_np(unsigned long t, void *a);
 int pthread_attr_getstack(void *a, void **addr, size_t *sz);

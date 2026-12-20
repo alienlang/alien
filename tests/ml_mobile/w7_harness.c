@@ -3,10 +3,10 @@
  *
  * Links the Alien --lib object (w7_lib_entry.aln + lib/ml_mobile/kernels_q8.aln) alongside C11
  * ampk_tier_scalar.c (and on AArch64, ampk_tier_neon.c + ampk_tier_dotprod.c) and ampk_fenv.c.
- * Consumes pure-Alien canonical DQ8 vectors (test_kernels_bitexact.aln) and extra/bench fixtures
- * (w7_wasm_audit.aln + lib/ml_mobile/ref_numerics.aln) on both hosted x86-64 and freestanding AArch64.
+ * Consumes the Pure-Alien W7P1 binary fixture pack built by tests/ml_mobile/w7_pack.aln (which
+ * validates canonical DQ8 vectors + extra edge/sweep/GEMV/guard/bench inventory).
  *
- * Usage: w7_harness [--tier scalar|neon|dotprod] --vectors PATH --extra PATH
+ * Usage: w7_harness [--tier scalar|neon|dotprod] --pack PATH
  *                   [--bench-bin PATH] [--hostile] [--bench] [--emulated] */
 #if !defined(AMPK_NOLIBC)
 #define _POSIX_C_SOURCE 200809L
@@ -43,37 +43,17 @@ extern int64_t alien_q8_0_bench_gemv_resident(const uint8_t *w, const uint8_t *a
                                               int64_t iters, float *out);
 
 #if defined(AMPK_NOLIBC)
-/* Minimal single-threaded pthread/TLS stubs and monotonic clock for freestanding AArch64 --lib runs. */
-static uintptr_t g_stack_top = 0;
+/* Minimal single-threaded TLS/join stubs + monotonic clock for freestanding AArch64 --lib runs.
+ * Stack-query pthread_* stubs live in nolibc_start.c (-DAMPK_NOLIBC_PTHREAD_STUBS). */
 static void *g_tls_slots[16];
 static unsigned g_tls_next = 0;
 
-unsigned long pthread_self(void);
-int pthread_getattr_np(unsigned long t, void *a);
-int pthread_attr_getstack(void *a, void **addr, size_t *sz);
-int pthread_attr_destroy(void *a);
 int pthread_key_create(unsigned *k, void (*dtor)(void *));
 int pthread_key_delete(unsigned k);
 void *pthread_getspecific(unsigned k);
 int pthread_setspecific(unsigned k, const void *v);
 int pthread_join(unsigned long t, void **ret);
 
-unsigned long pthread_self(void) { return 1ul; }
-int pthread_getattr_np(unsigned long t, void *a) {
-    (void)t;
-    (void)a;
-    return 0;
-}
-int pthread_attr_getstack(void *a, void **addr, size_t *sz) {
-    (void)a;
-    *sz = 4ul << 20;
-    *addr = (void *)(g_stack_top - *sz);
-    return 0;
-}
-int pthread_attr_destroy(void *a) {
-    (void)a;
-    return 0;
-}
 int pthread_key_create(unsigned *k, void (*dtor)(void *)) {
     (void)dtor;
     if (g_tls_next >= 16u) return 11;
@@ -120,8 +100,21 @@ static uint64_t hx_now_ns(void) {
 #define W7_MAX_ROWS 64u
 #define W7_MAX_NB 128u
 #define W7_GUARD_NB 480u
+#define W7_WANT_CANON 307u
 #define W7_W_CAP (W7_MAX_ROWS * 64u * AMPK_Q8_0_BYTES)
 #define W7_A_CAP (W7_GUARD_NB * AMPK_A8_32_BYTES)
+/* Binary W7P1 record tags and pinned fixture shapes (kept in lockstep with tests/ml_mobile/w7_pack.aln). */
+#define W7_TAG_CANON 1u
+#define W7_TAG_ROW 2u
+#define W7_TAG_NAN 3u
+#define W7_TAG_GEMV 4u
+#define W7_TAG_GUARD 5u
+#define W7_TAG_BENCH 6u
+
+static const uint16_t k_edge_nb[13] = {1u, 2u, 3u, 1u, 1u, 1u, 1u, 4u, 3u, 5u, 1u, 1u, 1u};
+static const uint16_t k_sweep_nb[7] = {1u, 2u, 3u, 4u, 32u, 64u, 128u};
+static const uint16_t k_gemv_m[4] = {1u, 7u, 16u, 64u};
+static const uint16_t k_gemv_nb[4] = {1u, 4u, 32u, 64u};
 
 static uint8_t *g_w_buf = 0;
 static uint8_t *g_a_buf = 0;
@@ -134,7 +127,25 @@ static uint32_t g_bench_want[W7_MAX_ROWS];
 static int g_bench_want_ok = 0;
 static int g_emulated = 0;
 
-/* True when IEEE-754 binary32 bit pattern u encodes a NaN (exponent 0xFF, non-zero mantissa). */
+/* Read little-endian unsigned 16-bit integer from unaligned byte cursor p. */
+static uint16_t rd_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+/* Read little-endian unsigned 32-bit integer from unaligned byte cursor p. */
+static uint32_t rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+/* Freestanding byte copy into guard-paged scratch buffers. */
+static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; i++) dst[i] = src[i];
+}
+/* Report one W7P1 framing or inventory failure and return 1. */
+static long pack_err(const char *msg) {
+    hx_puts(2, "[FAIL] w7_pack: ");
+    hx_puts(2, msg);
+    hx_puts(2, "\n");
+    return 1;
+}
+
+/* True when IEEE-754 binary32 bit pattern encodes a NaN (exponent 0xFF, non-zero mantissa). */
 static int is_f32_nan(float f) {
     uint32_t u = ampk_f32_bits(f);
     return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
@@ -200,157 +211,7 @@ static long check_gemv(const char *label, ampk_dot_qa8_fn ref_fn, const uint8_t 
     return fails;
 }
 
-/* --- Non-mutating fixture token reader shared by canonical DQ8 and pure-Alien extra vector files --- */
-typedef struct {
-    const char *buf;
-    size_t pos;
-    size_t len;
-} vec_cursor;
-
-typedef struct {
-    const char *p;
-    size_t n;
-} vc_span;
-
-static int vc_space(char ch) { return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t'; }
-
-static int vc_next(vec_cursor *c, vc_span *out) {
-    while (c->pos < c->len && vc_space(c->buf[c->pos])) c->pos++;
-    if (c->pos >= c->len) return 0;
-    size_t start = c->pos;
-    while (c->pos < c->len && !vc_space(c->buf[c->pos])) c->pos++;
-    out->p = c->buf + start;
-    out->n = c->pos - start;
-    return 1;
-}
-
-static int vc_eq(vc_span s, const char *lit) {
-    size_t ln = hx_len(lit);
-    if (s.n != ln) return 0;
-    for (size_t i = 0; i < ln; i++) {
-        if (s.p[i] != lit[i]) return 0;
-    }
-    return 1;
-}
-
-static int vc_starts_with(vc_span s, const char *pfx) {
-    size_t ln = hx_len(pfx);
-    if (s.n < ln) return 0;
-    for (size_t i = 0; i < ln; i++) {
-        if (s.p[i] != pfx[i]) return 0;
-    }
-    return 1;
-}
-
-static int vc_hex(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-}
-
-static int vc_dec(vc_span s, size_t *out) {
-    if (s.n == 0 || s.n > 9) return 0;
-    size_t v = 0;
-    for (size_t i = 0; i < s.n; i++) {
-        if (s.p[i] < '0' || s.p[i] > '9') return 0;
-        v = v * 10u + (size_t)(s.p[i] - '0');
-    }
-    *out = v;
-    return 1;
-}
-
-static int vc_u32(vc_span s, uint32_t *out) {
-    if (s.n != 8u) return 0;
-    uint32_t v = 0;
-    for (size_t i = 0; i < 8u; i++) {
-        int d = vc_hex(s.p[i]);
-        if (d < 0) return 0;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
-    return 1;
-}
-
-static int vc_bytes(vc_span s, uint8_t *out, size_t n) {
-    if (s.n != 2u * n) return 0;
-    for (size_t i = 0; i < n; i++) {
-        int hi = vc_hex(s.p[2u * i]), lo = vc_hex(s.p[2u * i + 1u]);
-        if (hi < 0 || lo < 0) return 0;
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return 1;
-}
-
-static int vc_csv_u32(vc_span s, uint32_t *out, size_t want_m) {
-    if (want_m == 0 || s.n != want_m * 9u - 1u) return 0;
-    for (size_t r = 0; r < want_m; r++) {
-        if (r > 0u && s.p[r * 9u - 1u] != ',') return 0;
-        vc_span item = {s.p + r * 9u, 8u};
-        if (!vc_u32(item, &out[r])) return 0;
-    }
-    return 1;
-}
-
-/* Execute every canonical DQ8 vector record against expected bits + live C11 + all Alien variants. */
-static long run_canonical_dq8_file(const char *path, ampk_dot_qa8_fn ref_fn, long *checks, long *rec_out) {
-    char *raw = 0;
-    long nbytes = hx_read_file(path, &raw);
-    if (nbytes <= 0 || raw == 0) {
-        hx_puts(2, "[FAIL] canonical DQ8 vectors: could not read file\n");
-        return 1;
-    }
-    vec_cursor c = {raw, 0, (size_t)nbytes};
-    vc_span hdr, cnt_s, kind, nb_s, w_s, a_s, want_s;
-    size_t want_cnt = 0;
-    if (!vc_next(&c, &hdr) || !vc_eq(hdr, "COUNT") || !vc_next(&c, &cnt_s) || !vc_dec(cnt_s, &want_cnt) ||
-        want_cnt == 0) {
-        hx_puts(2, "[FAIL] canonical DQ8 vectors: malformed COUNT header\n");
-        return 1;
-    }
-    long fails = 0;
-    size_t seen = 0;
-    while (vc_next(&c, &kind)) {
-        size_t nb = 0;
-        uint32_t want_bits = 0;
-        if (!vc_eq(kind, "DQ8") || !vc_next(&c, &nb_s) || !vc_dec(nb_s, &nb) || nb == 0 || nb > W7_MAX_NB ||
-            !vc_next(&c, &w_s) || !vc_next(&c, &a_s) || !vc_next(&c, &want_s)) {
-            hx_puts(2, "[FAIL] canonical DQ8 vectors: malformed DQ8 record\n");
-            return fails + 1;
-        }
-        uint8_t *w = g_w_buf + (W7_W_CAP - nb * AMPK_Q8_0_BYTES);
-        uint8_t *a = g_a_buf + (W7_A_CAP - nb * AMPK_A8_32_BYTES);
-        if (!vc_bytes(w_s, w, nb * AMPK_Q8_0_BYTES) || !vc_bytes(a_s, a, nb * AMPK_A8_32_BYTES) ||
-            !vc_u32(want_s, &want_bits)) {
-            hx_puts(2, "[FAIL] canonical DQ8 vectors: malformed DQ8 payload\n");
-            return fails + 1;
-        }
-        float c11 = ref_fn(w, a, nb);
-        float gc = alien_q8_0_dot_row(w, a, (int64_t)nb);
-        float gn = alien_q8_0_dot_row_nocopy(w, a, (int64_t)nb);
-        float gi = alien_q8_0_dot_row_i32(w, a, (int64_t)nb);
-        int64_t r1 = alien_q8_0_gemv(w, a, 1, (int64_t)nb, g_out_a);
-        int64_t r2 = alien_q8_0_gemv_nocopy(w, a, 1, (int64_t)nb, g_out_nc);
-        *checks += 6;
-        if (ampk_f32_bits(c11) != want_bits) fails += report_u32_diff("canon_dq8_c11", ampk_f32_bits(c11), want_bits);
-        if (ampk_f32_bits(gc) != want_bits) fails += report_u32_diff("canon_dq8_copy", ampk_f32_bits(gc), want_bits);
-        if (ampk_f32_bits(gn) != want_bits) fails += report_u32_diff("canon_dq8_nocopy", ampk_f32_bits(gn), want_bits);
-        if (ampk_f32_bits(gi) != want_bits) fails += report_u32_diff("canon_dq8_i32", ampk_f32_bits(gi), want_bits);
-        if (r1 != 0 || ampk_f32_bits(g_out_a[0]) != want_bits)
-            fails += report_u32_diff("canon_dq8_gemv", ampk_f32_bits(g_out_a[0]), want_bits);
-        if (r2 != 0 || ampk_f32_bits(g_out_nc[0]) != want_bits)
-            fails += report_u32_diff("canon_dq8_gemv_nc", ampk_f32_bits(g_out_nc[0]), want_bits);
-        seen++;
-    }
-    if (seen != want_cnt) {
-        hx_puts(2, "[FAIL] canonical DQ8 vectors: record count mismatch\n");
-        return fails + 1;
-    }
-    *rec_out = (long)seen;
-    return fails;
-}
-
-/* Check ABI error, overflow-wraparound, and pinned max_nb_i32 == 480 guard contracts directly on C-ABI exports. */
+/* Check ABI error, overflow-wraparound, and pinned max_nb_i32 == 480 guard contracts on C-ABI exports. */
 static long check_abi_guards(long *checks) {
     long fails = 0;
     const uint8_t *w = g_w_buf + (W7_W_CAP - AMPK_Q8_0_BYTES);
@@ -380,108 +241,115 @@ static long check_abi_guards(long *checks) {
     return fails;
 }
 
-/* Match exact expected edge ROW label + nb; returns bit index 0..12 or -1. */
-static int match_edge_row(vc_span lbl, size_t nb) {
-    static const char *const names[13] = {
-        "edge_zero_nb1", "edge_zero_nb2", "edge_zero_nb3",
-        "edge_sat_neg128_pos127_maxf16", "edge_sat_neg128_neg128_negmaxf16",
-        "edge_subnormal_min", "edge_subnormal_max_neg", "edge_two_acc_parity_cancel",
-        "edge_tie_even_lsb", "edge_tie_odd_lsb", "edge_inf_pos", "edge_inf_neg", "edge_inf_double_neg",
-    };
-    static const size_t nbs[13] = {1u, 2u, 3u, 1u, 1u, 1u, 1u, 4u, 3u, 5u, 1u, 1u, 1u};
-    for (int i = 0; i < 13; i++) {
-        if (vc_eq(lbl, names[i]) && nb == nbs[i]) return i;
+/* Validate ROW record identity (rec_id 0..12 = edge, 13..61 = sweep), update unique bitmasks,
+ * and derive hostile-subset and AHP membership solely from rec_id (zero trust in flags).
+ * Returns 1 if valid, -2 if duplicate rec_id, -1 if invalid rec_id or nb mismatch. */
+static int validate_row_id(uint16_t rec_id, size_t nb, uint32_t *edge_mask, uint64_t *sweep_mask,
+                           int *is_hostile, int *is_ahp) {
+    if (rec_id < 13u) {
+        if (nb != (size_t)k_edge_nb[rec_id]) return -1;
+        if (((*edge_mask) & (1u << rec_id)) != 0u) return -2;
+        *edge_mask |= (1u << rec_id);
+        *is_hostile = 1;
+        *is_ahp = (rec_id == 10u);
+        return 1;
+    }
+    if (rec_id < 62u) {
+        uint32_t s = (uint32_t)(rec_id - 13u);
+        uint32_t b = (s < 40u) ? (s / 10u) : (4u + (s - 40u) / 3u);
+        if (nb != (size_t)k_sweep_nb[b]) return -1;
+        if (((*sweep_mask) & (1ull << s)) != 0ull) return -2;
+        *sweep_mask |= (1ull << s);
+        *is_hostile = (s >= 40u || (s % 10u) < 4u);
+        *is_ahp = 0;
+        return 1;
     }
     return -1;
 }
 
-/* Match exact expected sweep_nb<nb>_<t> label; sets bucket 0..6 and rep 0..9, returns 1 on match. */
-static int match_sweep_row(vc_span lbl, size_t nb, int *bkt_out, int *rep_out) {
-    static const size_t nbs[7] = {1u, 2u, 3u, 4u, 32u, 64u, 128u};
-    static const char *const pfxs[7] = {
-        "sweep_nb1_", "sweep_nb2_", "sweep_nb3_", "sweep_nb4_",
-        "sweep_nb32_", "sweep_nb64_", "sweep_nb128_",
-    };
-    static const size_t reps[7] = {10u, 10u, 10u, 10u, 3u, 3u, 3u};
-    for (int b = 0; b < 7; b++) {
-        if (nb == nbs[b] && vc_starts_with(lbl, pfxs[b])) {
-            size_t pl = hx_len(pfxs[b]);
-            if (lbl.n == pl + 1u && lbl.p[pl] >= '0' && lbl.p[pl] <= '9') {
-                size_t idx = (size_t)(lbl.p[pl] - '0');
-                if (idx < reps[b]) {
-                    *bkt_out = b;
-                    *rep_out = (int)idx;
-                    return 1;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-/* Match exact expected NAN (0..3) or GEMV (0..3) label and shape; returns index or -1. */
-static int match_nan_or_gemv(vc_span lbl, size_t m, size_t nb, int is_gemv) {
-    static const char *const nans[4] = {"edge_nan_scale_0", "edge_nan_scale_1", "edge_nan_scale_2", "edge_nan_scale_3"};
-    static const char *const gemvs[4] = {"gemv_1x32", "gemv_7x128", "gemv_16x1024", "gemv_64x2048"};
-    static const size_t gm[4] = {1u, 7u, 16u, 64u};
-    static const size_t gn[4] = {1u, 4u, 32u, 64u};
-    for (int i = 0; i < 4; i++) {
-        if (!is_gemv && vc_eq(lbl, nans[i]) && nb == 1u) return i;
-        if (is_gemv && vc_eq(lbl, gemvs[i]) && m == gm[i] && nb == gn[i]) return i;
-    }
-    return -1;
-}
-
-/* Replay pure-Alien extra fixture buffer (ROW/NAN/GEMV/GUARD/BENCH from w7_wasm_audit.aln)
- * enforcing exact unique record identity across all 62 ROW, 4 NAN, 4 GEMV, 1 GUARD (nb=480), and 1 BENCH. */
-static long run_extra_buf(const char *raw, size_t nbytes, ampk_dot_qa8_fn ref_fn, int hostile_subset, long *checks) {
-    vec_cursor c = {raw, 0, nbytes};
-    vc_span kind;
+/* Replay W7P1 binary fixture pack built by w7_pack.aln, validating pinned header counts, exact
+ * per-record identity masks, exact GEMV shapes, guard-page capacities, and hostile-subset replay. */
+static long run_pack_buf(const uint8_t *raw, size_t nbytes, ampk_dot_qa8_fn ref_fn, int hostile_subset,
+                         long *checks, long *canon_out, const uint8_t **ahp_rec_out) {
+    if (nbytes < 24u || raw[0] != 'W' || raw[1] != '7' || raw[2] != 'P' || raw[3] != '1')
+        return pack_err("invalid W7P1 magic");
+    uint32_t want_canon = rd_u32(raw + 4), want_rows = rd_u32(raw + 8), want_nans = rd_u32(raw + 12);
+    uint32_t want_gemvs = rd_u32(raw + 16), want_hostile = rd_u32(raw + 20);
+    if (want_canon != W7_WANT_CANON || want_rows != 62u || want_nans != 4u || want_gemvs != 4u || want_hostile != 38u)
+        return pack_err("unexpected W7P1 header counts");
+    size_t pos = 24u;
+    uint32_t s_canon = 0u, edge_mask = 0u, nan_mask = 0u, gemv_mask = 0u;
+    uint32_t s_guards = 0u, s_benches = 0u, s_hostile = 0u, s_ahp = 0u;
+    uint64_t sweep_mask = 0ull;
     long fails = 0;
-    uint32_t edge_mask = 0u, nan_mask = 0u, gemv_mask = 0u;
-    uint16_t sw_mask[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    size_t guards = 0u, benches = 0u;
-    while (vc_next(&c, &kind)) {
-        if (vc_eq(kind, "ROW")) {
-            vc_span lbl, nb_s, w_s, a_s, want_s;
-            size_t nb = 0;
-            uint32_t wb = 0;
-            int eidx = -1, sb = -1, sr = -1;
-            if (!vc_next(&c, &lbl) || !vc_next(&c, &nb_s) || !vc_dec(nb_s, &nb) || nb == 0 || nb > W7_MAX_NB ||
-                !vc_next(&c, &w_s) || !vc_next(&c, &a_s) || !vc_next(&c, &want_s) || !vc_u32(want_s, &wb)) {
-                hx_puts(2, "[FAIL] w7_extra: malformed ROW record\n");
-                return fails + 1;
-            }
-            if ((eidx = match_edge_row(lbl, nb)) >= 0) {
-                if ((edge_mask & (1u << (unsigned)eidx)) != 0u) return fails + 1;
-                edge_mask |= (1u << (unsigned)eidx);
-            } else if (match_sweep_row(lbl, nb, &sb, &sr)) {
-                if ((sw_mask[sb] & (uint16_t)(1u << (unsigned)sr)) != 0u) return fails + 1;
-                sw_mask[sb] |= (uint16_t)(1u << (unsigned)sr);
-            } else {
-                hx_puts(2, "[FAIL] w7_extra: unexpected ROW label/nb\n");
-                return fails + 1;
-            }
-            int run_it = !hostile_subset || eidx >= 0 || sb >= 4 || sr < 4;
-            if (run_it) {
-                uint8_t *w = g_w_buf + (W7_W_CAP - nb * AMPK_Q8_0_BYTES);
-                uint8_t *a = g_a_buf + (W7_A_CAP - nb * AMPK_A8_32_BYTES);
-                if (!vc_bytes(w_s, w, nb * AMPK_Q8_0_BYTES) || !vc_bytes(a_s, a, nb * AMPK_A8_32_BYTES)) return fails + 1;
-                fails += check_dot_row(hostile_subset ? "unbracketed_hostile" : "extra_row",
-                                       ref_fn, w, a, nb, !hostile_subset, wb, checks);
-            }
-        } else if (vc_eq(kind, "NAN")) {
-            vc_span lbl, nb_s, w_s, a_s;
-            size_t nb = 0;
-            int nidx = -1;
-            if (!vc_next(&c, &lbl) || !vc_next(&c, &nb_s) || !vc_dec(nb_s, &nb) ||
-                (nidx = match_nan_or_gemv(lbl, 1u, nb, 0)) < 0 || (nan_mask & (1u << (unsigned)nidx)) != 0u ||
-                !vc_next(&c, &w_s) || !vc_next(&c, &a_s)) return fails + 1;
-            nan_mask |= (1u << (unsigned)nidx);
+    while (pos < nbytes) {
+        if (nbytes - pos < 8u) return fails + pack_err("truncated record header");
+        uint8_t kind = raw[pos], flags = raw[pos + 1];
+        size_t m = rd_u16(raw + pos + 2), nb = rd_u16(raw + pos + 4);
+        uint16_t rec_id = rd_u16(raw + pos + 6);
+        pos += 8u;
+        if (kind == W7_TAG_CANON) {
+            if (flags != 0u || m != 1u || nb == 0u || nb > W7_MAX_NB || rec_id != s_canon)
+                return fails + pack_err("bad canon record");
+            size_t wb = nb * AMPK_Q8_0_BYTES, ab = nb * AMPK_A8_32_BYTES;
+            if (wb > W7_W_CAP || ab > W7_A_CAP || nbytes - pos < wb + ab + 4u)
+                return fails + pack_err("bad canon record");
             if (!hostile_subset) {
-                uint8_t *w = g_w_buf + (W7_W_CAP - AMPK_Q8_0_BYTES);
-                uint8_t *a = g_a_buf + (W7_A_CAP - AMPK_A8_32_BYTES);
-                if (!vc_bytes(w_s, w, AMPK_Q8_0_BYTES) || !vc_bytes(a_s, a, AMPK_A8_32_BYTES)) return fails + 1;
+                uint8_t *w = g_w_buf + (W7_W_CAP - wb), *a = g_a_buf + (W7_A_CAP - ab);
+                uint32_t want = rd_u32(raw + pos + wb + ab);
+                copy_bytes(w, raw + pos, wb);
+                copy_bytes(a, raw + pos + wb, ab);
+                float c11 = ref_fn(w, a, nb), gc = alien_q8_0_dot_row(w, a, (int64_t)nb);
+                float gn = alien_q8_0_dot_row_nocopy(w, a, (int64_t)nb), gi = alien_q8_0_dot_row_i32(w, a, (int64_t)nb);
+                int64_t r1 = alien_q8_0_gemv(w, a, 1, (int64_t)nb, g_out_a);
+                int64_t r2 = alien_q8_0_gemv_nocopy(w, a, 1, (int64_t)nb, g_out_nc);
+                *checks += 6;
+                if (ampk_f32_bits(c11) != want) fails += report_u32_diff("canon_dq8_c11", ampk_f32_bits(c11), want);
+                if (ampk_f32_bits(gc) != want) fails += report_u32_diff("canon_dq8_copy", ampk_f32_bits(gc), want);
+                if (ampk_f32_bits(gn) != want) fails += report_u32_diff("canon_dq8_nocopy", ampk_f32_bits(gn), want);
+                if (ampk_f32_bits(gi) != want) fails += report_u32_diff("canon_dq8_i32", ampk_f32_bits(gi), want);
+                if (r1 != 0 || ampk_f32_bits(g_out_a[0]) != want)
+                    fails += report_u32_diff("canon_dq8_gemv", ampk_f32_bits(g_out_a[0]), want);
+                if (r2 != 0 || ampk_f32_bits(g_out_nc[0]) != want)
+                    fails += report_u32_diff("canon_dq8_gemv_nc", ampk_f32_bits(g_out_nc[0]), want);
+            }
+            pos += wb + ab + 4u;
+            s_canon++;
+        } else if (kind == W7_TAG_ROW) {
+            int is_hostile = 0, is_ahp = 0;
+            int vr = (flags == 0u && m == 1u)
+                         ? validate_row_id(rec_id, nb, &edge_mask, &sweep_mask, &is_hostile, &is_ahp)
+                         : -1;
+            if (vr == -2) return fails + pack_err("duplicate row record");
+            if (vr != 1) return fails + pack_err("bad row record");
+            size_t wb = nb * AMPK_Q8_0_BYTES, ab = nb * AMPK_A8_32_BYTES;
+            if (wb > W7_W_CAP || ab > W7_A_CAP || nbytes - pos < wb + ab + 4u)
+                return fails + pack_err("bad row record");
+            uint32_t want = rd_u32(raw + pos + wb + ab);
+            if (is_hostile) s_hostile++;
+            if (is_ahp) {
+                if (want != 0x7F800000u) return fails + pack_err("bad ahp record");
+                if (ahp_rec_out != 0) *ahp_rec_out = raw + pos;
+                s_ahp++;
+            }
+            if (!hostile_subset || is_hostile) {
+                uint8_t *w = g_w_buf + (W7_W_CAP - wb), *a = g_a_buf + (W7_A_CAP - ab);
+                copy_bytes(w, raw + pos, wb);
+                copy_bytes(a, raw + pos + wb, ab);
+                fails += check_dot_row(hostile_subset ? "unbracketed_hostile" : "extra_row", ref_fn, w, a, nb,
+                                       !hostile_subset, want, checks);
+            }
+            pos += wb + ab + 4u;
+        } else if (kind == W7_TAG_NAN) {
+            size_t wb = AMPK_Q8_0_BYTES, ab = AMPK_A8_32_BYTES;
+            if (flags != 0u || m != 1u || nb != 1u || rec_id >= 4u || (nan_mask & (1u << rec_id)) != 0u ||
+                nbytes - pos < wb + ab)
+                return fails + pack_err("bad nan record");
+            nan_mask |= (1u << rec_id);
+            if (!hostile_subset) {
+                uint8_t *w = g_w_buf + (W7_W_CAP - wb), *a = g_a_buf + (W7_A_CAP - ab);
+                copy_bytes(w, raw + pos, wb);
+                copy_bytes(a, raw + pos + wb, ab);
                 float rc = ref_fn(w, a, 1), g1 = alien_q8_0_dot_row(w, a, 1);
                 float g2 = alien_q8_0_dot_row_nocopy(w, a, 1), g3 = alien_q8_0_dot_row_i32(w, a, 1);
                 int64_t r1 = alien_q8_0_gemv(w, a, 1, 1, g_out_a), r2 = alien_q8_0_gemv_nocopy(w, a, 1, 1, g_out_nc);
@@ -489,67 +357,64 @@ static long run_extra_buf(const char *raw, size_t nbytes, ampk_dot_qa8_fn ref_fn
                 if (!is_f32_nan(rc) || !is_f32_nan(g1) || !is_f32_nan(g2) || !is_f32_nan(g3) ||
                     r1 != 0 || !is_f32_nan(g_out_a[0]) || r2 != 0 || !is_f32_nan(g_out_nc[0])) fails++;
             }
-        } else if (vc_eq(kind, "GEMV")) {
-            vc_span lbl, m_s, nb_s, w_s, a_s, wants_s;
-            size_t m = 0, nb = 0;
-            int gidx = -1;
-            if (!vc_next(&c, &lbl) || !vc_next(&c, &m_s) || !vc_dec(m_s, &m) ||
-                !vc_next(&c, &nb_s) || !vc_dec(nb_s, &nb) ||
-                (gidx = match_nan_or_gemv(lbl, m, nb, 1)) < 0 || (gemv_mask & (1u << (unsigned)gidx)) != 0u ||
-                m * nb > W7_MAX_ROWS * 64u ||
-                !vc_next(&c, &w_s) || !vc_next(&c, &a_s) || !vc_next(&c, &wants_s) ||
-                !vc_csv_u32(wants_s, g_want_row, m)) return fails + 1;
-            gemv_mask |= (1u << (unsigned)gidx);
+            pos += wb + ab;
+        } else if (kind == W7_TAG_GEMV) {
+            if (flags != 0u || rec_id >= 4u || (gemv_mask & (1u << rec_id)) != 0u ||
+                m != (size_t)k_gemv_m[rec_id] || nb != (size_t)k_gemv_nb[rec_id])
+                return fails + pack_err("bad gemv record");
+            size_t wb = m * nb * AMPK_Q8_0_BYTES, ab = nb * AMPK_A8_32_BYTES;
+            if (wb > W7_W_CAP || ab > W7_A_CAP || nbytes - pos < wb + ab + m * 4u)
+                return fails + pack_err("bad gemv record");
+            gemv_mask |= (1u << rec_id);
             if (!hostile_subset) {
-                uint8_t *w = g_w_buf + (W7_W_CAP - m * nb * AMPK_Q8_0_BYTES);
-                uint8_t *a = g_a_buf + (W7_A_CAP - nb * AMPK_A8_32_BYTES);
-                if (!vc_bytes(w_s, w, m * nb * AMPK_Q8_0_BYTES) || !vc_bytes(a_s, a, nb * AMPK_A8_32_BYTES))
-                    return fails + 1;
+                uint8_t *w = g_w_buf + (W7_W_CAP - wb), *a = g_a_buf + (W7_A_CAP - ab);
+                copy_bytes(w, raw + pos, wb);
+                copy_bytes(a, raw + pos + wb, ab);
+                for (size_t r = 0; r < m; r++) g_want_row[r] = rd_u32(raw + pos + wb + ab + r * 4u);
                 fails += check_gemv("extra_gemv", ref_fn, w, a, m, nb, g_want_row, checks);
             }
-        } else if (vc_eq(kind, "GUARD")) {
-            vc_span t1, t2, t3, t4;
-            size_t gnb = 0;
-            uint32_t gwb = 0;
-            if (!vc_next(&c, &t1) || !vc_dec(t1, &gnb) || gnb != W7_GUARD_NB ||
-                !vc_next(&c, &t2) || !vc_next(&c, &t3) || !vc_next(&c, &t4) || !vc_u32(t4, &gwb))
-                return fails + 1;
-            guards++;
+            pos += wb + ab + m * 4u;
+        } else if (kind == W7_TAG_GUARD) {
+            size_t wb = W7_GUARD_NB * AMPK_Q8_0_BYTES, ab = W7_GUARD_NB * AMPK_A8_32_BYTES;
+            if (flags != 0u || m != 1u || nb != W7_GUARD_NB || rec_id != 0u || s_guards != 0u ||
+                nbytes - pos < wb + ab + 4u)
+                return fails + pack_err("bad guard record");
             if (!hostile_subset) {
-                uint8_t *w = g_w_buf + (W7_W_CAP - W7_GUARD_NB * AMPK_Q8_0_BYTES);
-                uint8_t *a = g_a_buf + (W7_A_CAP - W7_GUARD_NB * AMPK_A8_32_BYTES);
-                if (!vc_bytes(t2, w, W7_GUARD_NB * AMPK_Q8_0_BYTES) || !vc_bytes(t3, a, W7_GUARD_NB * AMPK_A8_32_BYTES))
-                    return fails + 1;
-                fails += check_dot_row("guard_max_nb_480", ref_fn, w, a, W7_GUARD_NB, 1, gwb, checks);
+                uint8_t *w = g_w_buf + (W7_W_CAP - wb), *a = g_a_buf + (W7_A_CAP - ab);
+                copy_bytes(w, raw + pos, wb);
+                copy_bytes(a, raw + pos + wb, ab);
+                fails += check_dot_row("guard_max_nb_480", ref_fn, w, a, W7_GUARD_NB, 1,
+                                       rd_u32(raw + pos + wb + ab), checks);
             }
-        } else if (vc_eq(kind, "BENCH")) {
-            vc_span t1, t2, t3, t4;
-            size_t bm = 0, bmi = 0, bnb = 0;
-            if (!vc_next(&c, &t1) || !vc_dec(t1, &bm) || bm != W7_MAX_ROWS ||
-                !vc_next(&c, &t2) || !vc_dec(t2, &bmi) || bmi != 4u ||
-                !vc_next(&c, &t3) || !vc_dec(t3, &bnb) || bnb != 64u ||
-                !vc_next(&c, &t4) || !vc_csv_u32(t4, g_bench_want, W7_MAX_ROWS)) return fails + 1;
-            g_bench_want_ok = 1;
-            benches++;
+            pos += wb + ab + 4u;
+            s_guards++;
+        } else if (kind == W7_TAG_BENCH) {
+            if (flags != 0u || m != W7_MAX_ROWS || nb != 64u || rec_id != 0u || s_benches != 0u ||
+                nbytes - pos < W7_MAX_ROWS * 4u)
+                return fails + pack_err("bad bench record");
+            if (!hostile_subset) {
+                for (size_t r = 0; r < W7_MAX_ROWS; r++) g_bench_want[r] = rd_u32(raw + pos + r * 4u);
+                g_bench_want_ok = 1;
+            }
+            pos += W7_MAX_ROWS * 4u;
+            s_benches++;
         } else {
-            return fails + 1;
+            return fails + pack_err("unknown W7P1 tag");
         }
     }
-    if (edge_mask != 0x1FFFu || nan_mask != 0xFu || gemv_mask != 0xFu || guards != 1u || benches != 1u ||
-        sw_mask[0] != 0x3FFu || sw_mask[1] != 0x3FFu || sw_mask[2] != 0x3FFu || sw_mask[3] != 0x3FFu ||
-        sw_mask[4] != 0x7u || sw_mask[5] != 0x7u || sw_mask[6] != 0x7u) {
-        hx_puts(2, "[FAIL] w7_extra: incomplete or duplicate record inventory\n");
-        return fails + 1;
-    }
+    if (pos != nbytes || s_canon != W7_WANT_CANON || edge_mask != 0x1FFFu ||
+        sweep_mask != ((1ull << 49) - 1ull) || nan_mask != 0xFu || gemv_mask != 0xFu ||
+        s_guards != 1u || s_benches != 1u || s_hostile != 38u || s_ahp != 1u)
+        return fails + pack_err("incomplete or corrupted W7P1 inventory");
+    if (canon_out != 0) *canon_out = (long)s_canon;
     return fails + check_abi_guards(checks);
 }
 
 typedef struct {
     ampk_dot_qa8_fn ref_fn;
-    const char *vec_path;
-    const char *extra_path;
-    const char *extra_raw;
-    size_t extra_len;
+    const uint8_t *pack_raw;
+    size_t pack_len;
+    const uint8_t *ahp_rec;
     long canon_recs;
     long checks;
     long fails;
@@ -558,76 +423,15 @@ typedef struct {
 /* Execute full differential suite inside ampk_fenv_call so hostile caller FP modes (incl. AHP=1) are neutralized. */
 static int run_parity_body(void *vctx) {
     parity_ctx *ctx = vctx;
-    if (ctx->vec_path != 0) {
-        ctx->fails += run_canonical_dq8_file(ctx->vec_path, ctx->ref_fn, &ctx->checks, &ctx->canon_recs);
-    }
-    char *raw = 0;
-    long nbytes = hx_read_file(ctx->extra_path, &raw);
-    if (nbytes <= 0 || raw == 0) {
-        hx_puts(2, "[FAIL] w7_extra: could not read extra fixture file\n");
-        ctx->fails++;
-        return 0;
-    }
-    ctx->extra_raw = raw;
-    ctx->extra_len = (size_t)nbytes;
-    ctx->fails += run_extra_buf(raw, (size_t)nbytes, ctx->ref_fn, 0, &ctx->checks);
+    ctx->fails += run_pack_buf(ctx->pack_raw, ctx->pack_len, ctx->ref_fn, 0, &ctx->checks, &ctx->canon_recs,
+                               &ctx->ahp_rec);
     return 0;
 }
 
 #if !defined(HX_NO_FENV)
-#if defined(__aarch64__)
-/* Locate edge_inf_pos in extra_raw (record-aware) and run the unbracketed FPCR.AHP=1 confirmation probe. */
-static long run_a64_ahp_probe(const char *raw, size_t nbytes, long *checks) {
-    vec_cursor c = {raw, 0, nbytes};
-    vc_span kind, t;
-    while (vc_next(&c, &kind)) {
-        if (vc_eq(kind, "ROW")) {
-            vc_span lbl, nb_s, w_s, a_s, want_s;
-            size_t nb = 0;
-            if (!vc_next(&c, &lbl) || !vc_next(&c, &nb_s) || !vc_dec(nb_s, &nb) ||
-                !vc_next(&c, &w_s) || !vc_next(&c, &a_s) || !vc_next(&c, &want_s)) {
-                hx_puts(2, "[FAIL] aarch64 AHP=1 probe: malformed ROW record\n");
-                return 1;
-            }
-            if (vc_eq(lbl, "edge_inf_pos") && nb == 1u) {
-                uint8_t *w = g_w_buf + (W7_W_CAP - AMPK_Q8_0_BYTES);
-                uint8_t *a = g_a_buf + (W7_A_CAP - AMPK_A8_32_BYTES);
-                if (!vc_bytes(w_s, w, AMPK_Q8_0_BYTES) || !vc_bytes(a_s, a, AMPK_A8_32_BYTES)) {
-                    hx_puts(2, "[FAIL] aarch64 AHP=1 probe: bad edge_inf_pos payload\n");
-                    return 1;
-                }
-                hx_fenv_set(1u << 26, 0); /* FPCR.AHP=1 */
-                uint32_t got_ahp = ampk_f32_bits(alien_q8_0_dot_row(w, a, 1));
-                hx_fenv_set(HX_CONTRACT_CONTROL, 0);
-                (*checks)++;
-                hx_puts(1, got_ahp == 0x7F800000u
-                    ? "[INFO] aarch64 AHP=1 probe: f16 widen remained IEEE +Inf even without bracket\n"
-                    : "[INFO] aarch64 AHP=1 probe: hardware fcvt s,h diverged without bracket (confirming ampk_fenv_call requirement)\n");
-                return 0;
-            }
-        } else {
-            size_t skip = vc_eq(kind, "GEMV") ? 6u : (vc_eq(kind, "NAN") || vc_eq(kind, "GUARD") || vc_eq(kind, "BENCH") ? 4u : 0u);
-            if (skip == 0u) {
-                hx_puts(2, "[FAIL] aarch64 AHP=1 probe: malformed record\n");
-                return 1;
-            }
-            for (size_t k = 0; k < skip; k++) {
-                if (!vc_next(&c, &t)) {
-                    hx_puts(2, "[FAIL] aarch64 AHP=1 probe: truncated record\n");
-                    return 1;
-                }
-            }
-        }
-    }
-    hx_puts(2, "[FAIL] aarch64 AHP=1 probe: edge_inf_pos missing\n");
-    return 1;
-}
-#endif
-
-/* Unbracketed hostile-FP parity: calls C11 and Alien directly under identical directed rounding modes
- * and FTZ/DAZ (x86-64) or RMode/FZ (AArch64, with AHP=0, FZ16=0) and asserts 0-ULP bit-exact equality. */
-static long run_unbracketed_hostile_parity(const char *extra_raw, size_t extra_len, ampk_dot_qa8_fn ref_fn,
-                                           long *checks) {
+/* Unbracketed hostile-FP parity across directed rounding + FTZ/DAZ (plus AArch64 FPCR.AHP=1 probe). */
+static long run_unbracketed_hostile_parity(const uint8_t *pack_raw, size_t pack_len, const uint8_t *ahp_rec,
+                                           ampk_dot_qa8_fn ref_fn, long *checks) {
 #if defined(__x86_64__)
     static const uint64_t modes[6] = {
         0x1F80u | 0x4000u,                   /* FE_UPWARD */
@@ -653,11 +457,24 @@ static long run_unbracketed_hostile_parity(const char *extra_raw, size_t extra_l
     long fails = 0;
     for (size_t mi = 0; mi < nmodes; mi++) {
         hx_fenv_set(modes[mi], 0);
-        fails += run_extra_buf(extra_raw, extra_len, ref_fn, 1, checks);
+        fails += run_pack_buf(pack_raw, pack_len, ref_fn, 1, checks, 0, 0);
         hx_fenv_set(HX_CONTRACT_CONTROL, 0);
     }
 #if defined(__aarch64__)
-    fails += run_a64_ahp_probe(extra_raw, extra_len, checks);
+    if (ahp_rec == 0) return fails + 1;
+    uint8_t *w = g_w_buf + (W7_W_CAP - AMPK_Q8_0_BYTES);
+    uint8_t *a = g_a_buf + (W7_A_CAP - AMPK_A8_32_BYTES);
+    copy_bytes(w, ahp_rec, AMPK_Q8_0_BYTES);
+    copy_bytes(a, ahp_rec + AMPK_Q8_0_BYTES, AMPK_A8_32_BYTES);
+    hx_fenv_set(1u << 26, 0); /* FPCR.AHP=1 */
+    uint32_t got_ahp = ampk_f32_bits(alien_q8_0_dot_row(w, a, 1));
+    hx_fenv_set(HX_CONTRACT_CONTROL, 0);
+    (*checks)++;
+    hx_puts(1, got_ahp == 0x7F800000u
+        ? "[INFO] aarch64 AHP=1 probe: f16 widen remained IEEE +Inf even without bracket\n"
+        : "[INFO] aarch64 AHP=1 probe: hardware fcvt s,h diverged without bracket (confirming ampk_fenv_call requirement)\n");
+#else
+    (void)ahp_rec;
 #endif
     return fails;
 }
@@ -690,8 +507,8 @@ static int run_benchmarks(const ampk_tier *tier, const char *bench_bin_path) {
     }
     uint8_t *w = g_w_buf + (W7_W_CAP - wbytes);
     uint8_t *a = g_a_buf + (W7_A_CAP - abytes);
-    for (size_t i = 0; i < wbytes; i++) w[i] = (uint8_t)braw[i];
-    for (size_t i = 0; i < abytes; i++) a[i] = (uint8_t)braw[wbytes + i];
+    copy_bytes(w, (const uint8_t *)braw, wbytes);
+    copy_bytes(a, (const uint8_t *)braw + wbytes, abytes);
 
 #if defined(AMPK_NOLIBC)
     const uint64_t noop_n = 50000u, dot_n = 500u, gemv_n = 10u;
@@ -793,20 +610,15 @@ static int run_benchmarks(const ampk_tier *tier, const char *bench_bin_path) {
     return 0;
 }
 
-/* Entry point: parses CLI flags, runs bracketed + unbracketed parity against pure-Alien fixtures, and benchmarks. */
+/* Entry point: parses CLI flags, runs bracketed + unbracketed parity on W7P1 pack, and benchmarks. */
 int hx_main(int argc, char **argv) {
-#if defined(AMPK_NOLIBC)
-    g_stack_top = ((uintptr_t)&argc + 4095u) & ~(uintptr_t)4095u;
-#endif
-    const char *tier_name = "scalar", *vec_path = 0, *extra_path = 0, *bench_bin_path = 0;
+    const char *tier_name = "scalar", *pack_path = 0, *bench_bin_path = 0;
     int hostile = 0, do_bench = 0;
     for (int i = 1; i < argc; i++) {
         if (hx_streq(argv[i], "--tier") && i + 1 < argc) {
             tier_name = argv[++i];
-        } else if (hx_streq(argv[i], "--vectors") && i + 1 < argc) {
-            vec_path = argv[++i];
-        } else if (hx_streq(argv[i], "--extra") && i + 1 < argc) {
-            extra_path = argv[++i];
+        } else if (hx_streq(argv[i], "--pack") && i + 1 < argc) {
+            pack_path = argv[++i];
         } else if (hx_streq(argv[i], "--bench-bin") && i + 1 < argc) {
             bench_bin_path = argv[++i];
         } else if (hx_streq(argv[i], "--hostile")) {
@@ -816,14 +628,21 @@ int hx_main(int argc, char **argv) {
         } else if (hx_streq(argv[i], "--emulated")) {
             g_emulated = 1;
         } else {
-            hx_puts(2, "usage: w7_harness [--tier NAME] --vectors PATH --extra PATH [--bench-bin PATH] [--hostile] [--bench] [--emulated]\n");
+            hx_puts(2, "usage: w7_harness [--tier NAME] --pack PATH [--bench-bin PATH] [--hostile] [--bench] [--emulated]\n");
             return 2;
         }
     }
     const ampk_tier *tier = ampk_find_tier(tier_name);
-    if (tier == 0 || vec_path == 0 || extra_path == 0 || (do_bench && bench_bin_path == 0)) {
-        hx_puts(2, "[FAIL] missing required tier/--vectors/--extra/--bench-bin argument\n");
+    if (tier == 0 || tier->name == 0 || !hx_streq(tier->name, tier_name) || tier->dot_q8_0 == 0 ||
+        pack_path == 0 || (do_bench && bench_bin_path == 0)) {
+        hx_puts(2, "[FAIL] missing required tier/--pack/--bench-bin argument\n");
         return 2;
+    }
+    char *pack_raw = 0;
+    long pack_len = hx_read_file(pack_path, &pack_raw);
+    if (pack_len <= 0 || pack_raw == 0) {
+        hx_puts(2, "[FAIL] w7_pack: could not read W7P1 file\n");
+        return 1;
     }
     g_w_buf = hx_guarded(W7_W_CAP);
     g_a_buf = hx_guarded(W7_A_CAP);
@@ -837,7 +656,7 @@ int hx_main(int argc, char **argv) {
     if (hostile) hx_fenv_set(HX_HOSTILE_CONTROL, HX_HOSTILE_STATUS);
 #endif
     ampk_fenv_read(&c0, &s0);
-    parity_ctx ctx = {tier->dot_q8_0, vec_path, extra_path, 0, 0, 0, 0, 0};
+    parity_ctx ctx = {tier->dot_q8_0, (const uint8_t *)pack_raw, (size_t)pack_len, 0, 0, 0, 0};
     ampk_fenv_call(run_parity_body, &ctx);
     ampk_fenv_read(&c1, &s1);
 #if !defined(HX_NO_FENV)
@@ -847,8 +666,8 @@ int hx_main(int argc, char **argv) {
     if (s1 != s0) ctx.fails += report_u32_diff("hostile_stat_restore", (uint32_t)s1, (uint32_t)s0);
 
 #if !defined(HX_NO_FENV)
-    if (hostile && ctx.extra_raw != 0) {
-        ctx.fails += run_unbracketed_hostile_parity(ctx.extra_raw, ctx.extra_len, tier->dot_q8_0, &ctx.checks);
+    if (hostile && ctx.fails == 0) {
+        ctx.fails += run_unbracketed_hostile_parity(ctx.pack_raw, ctx.pack_len, ctx.ahp_rec, tier->dot_q8_0, &ctx.checks);
     }
 #endif
 
