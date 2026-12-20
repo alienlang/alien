@@ -1,0 +1,262 @@
+;;; Pure-Alien ELF64 + Xen PVH kernel image validator and pre-KVM staging loader for kvm_unified.
+
+(module kvm_unified_elf
+  (export prepare-kernel-elf)
+
+  (extern-c c-read-reg "ku_read_reg_file"
+    ((path c-str) (min-sz u64) (max-sz u64) (out-ptr c-ptr) (out-len c-ptr)) -> i32)
+  (extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
+  (extern-c c-kimg-reset "ku_kimg_reset" () -> void)
+  (extern-c c-kimg-set "ku_kimg_set" ((img c-ptr) (size u64) (entry u64)) -> void)
+  (extern-c c-kimg-add-span "ku_kimg_add_span" ((lo u64) (file-hi u64) (off u64)) -> void)
+  (extern-c c-kimg-set-sha "ku_kimg_set_sha256" ((sha c-ptr)) -> void)
+
+  ;; Validated PT_LOAD segment span for overlap, W^X page-sharing, and PVH entry checks.
+  (struct ElfSpan (lo i64) (hi i64) (file-hi i64) (pg-lo i64) (pg-hi i64) (off i64) (flags i64))
+
+  ;; Accumulated validation state while iterating ELF64 program headers.
+  (struct ElfAcc (err str) (found bool) (entry i64) (spans (list ElfSpan)))
+
+  ;; Result of scanning one PT_NOTE segment for Xen PVH entry.
+  (struct NoteRes (err str) (found bool) (entry i64))
+
+  ;; Result of checking one PT_LOAD program header.
+  (struct LoadRes (err str) (span (? ElfSpan)))
+
+  ;; Narrow a bounded exact int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read an exact unsigned 64-bit little-endian integer from raw memory ptr+off as BigInt/int.
+  (def- rd-u64-exact ((p int) (off i64)) -> int !ffi
+    (let ((lo (ffi-read-u32 p off))
+          (hi (ffi-read-u32 p (fx+ off 4))))
+      (+ lo (* hi 4294967296))))
+
+  ;; Check that an exact unsigned integer is a power of two >= 4096.
+  (def- pow2-ge-4k-p ((v int)) -> bool
+    (if (< v 4096) nil (pow2-loop v)))
+
+  ;; Divide out factors of two until v == 1 (power of two) or an odd factor > 1 is found.
+  (def- pow2-loop ((v int)) -> bool
+    (cond
+      ((= v 1) t)
+      ((not (= (mod v 2) 0)) nil)
+      (t (pow2-loop (/ v 2)))))
+
+  ;; Align a u32 value up to multiple of al (4 or 8) in fixnum arithmetic.
+  (def- align-up ((v i64) (al i64)) -> i64
+    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
+
+  ;; Scan one PT_NOTE segment for XEN_ELFNOTE_PHYS32_ENTRY (name="Xen\0", type=18, desc=u32).
+  (def- scan-notes-loop ((img int) (p i64) (end i64) (al i64) (found bool) (entry i64)) -> NoteRes !ffi
+    (cond
+      ((fx>= p end) (make-NoteRes "" found entry))
+      ((fx< (fx- end p) 12)
+       (make-NoteRes "truncated ELF note header" found entry))
+      (t
+       (let* ((nsz (ffi-read-u32 img p))
+              (dsz (ffi-read-u32 img (fx+ p 4)))
+              (ntype (ffi-read-u32 img (fx+ p 8)))
+              (name (fx+ p 12))
+              (nspan (align-up nsz al))
+              (dspan (align-up dsz al))
+              (rem (fx- end name)))
+         (if (or (fx> nspan rem) (fx> dspan (fx- rem nspan)))
+           (make-NoteRes "truncated ELF note payload" found entry)
+           (let* ((desc (fx+ name nspan))
+                  (next-p (fx+ desc dspan))
+                  (is-xen (and (fx= nsz 4) (fx= ntype 18)
+                               (fx= (ffi-read-u8 img name) 88)
+                               (fx= (ffi-read-u8 img (fx+ name 1)) 101)
+                               (fx= (ffi-read-u8 img (fx+ name 2)) 110)
+                               (fx= (ffi-read-u8 img (fx+ name 3)) 0))))
+             (if is-xen
+               (if (not (fx= dsz 4))
+                 (make-NoteRes "invalid PVH entry size" found entry)
+                 (let ((e (ffi-read-u32 img desc)))
+                   (if (and found (not (fx= entry e)))
+                     (make-NoteRes "conflicting PVH entries" found entry)
+                     (scan-notes-loop img next-p end al t e))))
+               (scan-notes-loop img next-p end al found entry))))))))
+
+  ;; Verify a new PT_LOAD span does not overlap or share a 4 KiB page with mismatched W/X flags.
+  (def- check-span-conflicts ((s ElfSpan) (prev (list ElfSpan))) -> str
+    (if (null prev) ""
+      (let ((o (car prev)))
+        (cond
+          ((and (fx< (ElfSpan-lo s) (ElfSpan-hi o)) (fx< (ElfSpan-lo o) (ElfSpan-hi s)))
+           "overlapping PT_LOAD segments")
+          ((and (fx< (ElfSpan-pg-lo s) (ElfSpan-pg-hi o)) (fx< (ElfSpan-pg-lo o) (ElfSpan-pg-hi s))
+                (not (fx= (fxand (fxxor (ElfSpan-flags s) (ElfSpan-flags o)) 3) 0)))
+           "PT_LOAD segments with different W/X permissions share a 4 KiB page")
+          (t (check-span-conflicts s (cdr prev)))))))
+
+  ;; Validate one PT_LOAD program header and return LoadRes.
+  (def- check-load-phdr ((img int) (ph i64) (spans (list ElfSpan))) -> LoadRes !ffi
+    (let* ((flags (ffi-read-u32 img (fx+ ph 4)))
+           (off (rd-u64-exact img (fx+ ph 8)))
+           (va (rd-u64-exact img (fx+ ph 16)))
+           (pa (rd-u64-exact img (fx+ ph 24)))
+           (filesz (rd-u64-exact img (fx+ ph 32)))
+           (memsz (rd-u64-exact img (fx+ ph 40)))
+           (align (rd-u64-exact img (fx+ ph 48))))
+      (cond
+        ((> filesz memsz) (make-LoadRes "PT_LOAD filesz > memsz" nil))
+        ((not (fx= (fxand flags -8) 0)) (make-LoadRes "PT_LOAD has unsupported p_flags bits" nil))
+        ((fx= (fxand flags 3) 3) (make-LoadRes "W+X PT_LOAD segment" nil))
+        ((= memsz 0) (make-LoadRes "" nil))
+        ((fx= (fxand flags 4) 0) (make-LoadRes "PT_LOAD without PF_R" nil))
+        ((not (pow2-ge-4k-p align)) (make-LoadRes "PT_LOAD p_align is not a power of two >= 4096" nil))
+        ((not (= (mod off align) (mod va align)))
+         (make-LoadRes "PT_LOAD p_offset not congruent to p_vaddr modulo p_align" nil))
+        ((< pa 4096) (make-LoadRes "PT_LOAD below page 0x1000" nil))
+        ((not (= va pa)) (make-LoadRes "PT_LOAD not identity-linked (p_vaddr != p_paddr)" nil))
+        ((or (>= pa 67108864) (> memsz (- 67108864 pa))) (make-LoadRes "PT_LOAD out of guest RAM" nil))
+        (t
+         (let ((lo (as-fx pa))
+               (end (as-fx (+ pa memsz)))
+               (fhi (as-fx (+ pa filesz)))
+               (off-fx (as-fx off)))
+           (cond
+             ((and (fx< lo 28672) (fx> end 24576))
+              (make-LoadRes "PT_LOAD overlaps the PVH start_info page" nil))
+             ((and (fx< lo 37748736) (fx> end 33554432))
+              (make-LoadRes "PT_LOAD overlaps the virtio DMA region" nil))
+             ((fx> end 16777216)
+              (make-LoadRes "PT_LOAD beyond the kernel image window (domain pool)" nil))
+             (t
+              (let* ((pg-lo (fxand lo -4096))
+                     (pg-hi (fxand (fx+ end 4095) -4096))
+                     (sp (make-ElfSpan lo end fhi pg-lo pg-hi off-fx flags))
+                     (cerr (check-span-conflicts sp spans)))
+                (if (fx> (len cerr) 0) (make-LoadRes cerr nil) (make-LoadRes "" sp))))))))))
+
+  ;; Iterate all ELF64 program headers collecting PT_LOAD spans and Xen PVH entry note.
+  (def- scan-phdrs ((img int) (size i64) (phoff i64) (i i64) (phnum i64) (acc ElfAcc)) -> ElfAcc !ffi
+    (if (or (fx> (len (ElfAcc-err acc)) 0) (fx>= i phnum))
+      acc
+      (let* ((ph (fx+ phoff (fx* i 56)))
+             (ptype (ffi-read-u32 img ph))
+             (pflags (ffi-read-u32 img (fx+ ph 4)))
+             (poff (rd-u64-exact img (fx+ ph 8)))
+             (pfilesz (rd-u64-exact img (fx+ ph 32)))
+             (palign (rd-u64-exact img (fx+ ph 48))))
+        (cond
+          ((or (> poff size) (> pfilesz (- size poff)))
+           (ElfAcc-with-err acc "phdr file span out of bounds"))
+          ((or (fx= ptype 3) (fx= ptype 2) (fx= ptype 7))
+           (ElfAcc-with-err acc "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS"))
+          ((and (fx= ptype 1685382481) (not (fx= (fxand pflags 1) 0)))
+           (ElfAcc-with-err acc "executable PT_GNU_STACK"))
+          ((fx= ptype 4)
+           (let* ((off-fx (as-fx poff))
+                  (fsz-fx (as-fx pfilesz))
+                  (al (if (= palign 8) 8 4))
+                  (nr (scan-notes-loop img off-fx (fx+ off-fx fsz-fx) al
+                                       (ElfAcc-found acc) (ElfAcc-entry acc)))
+                  (nerr (NoteRes-err nr)))
+             (if (fx> (len nerr) 0)
+               (ElfAcc-with-err acc nerr)
+               (scan-phdrs img size phoff (fx+ i 1) phnum
+                           (ElfAcc-with-entry (ElfAcc-with-found acc (NoteRes-found nr)) (NoteRes-entry nr))))))
+          ((fx= ptype 1)
+           (let* ((lr (check-load-phdr img ph (ElfAcc-spans acc)))
+                  (lerr (LoadRes-err lr))
+                  (sp (LoadRes-span lr)))
+             (if (fx> (len lerr) 0)
+               (ElfAcc-with-err acc lerr)
+               (scan-phdrs img size phoff (fx+ i 1) phnum
+                           (if (null sp) acc
+                             (ElfAcc-with-spans acc (cons sp (ElfAcc-spans acc))))))))
+          (t (scan-phdrs img size phoff (fx+ i 1) phnum acc))))))
+
+  ;; Verify the Xen PVH entry address lies inside an executable PT_LOAD file-backed span.
+  (def- entry-exec-p ((entry i64) (spans (list ElfSpan))) -> bool
+    (if (null spans) nil
+      (let ((s (car spans)))
+        (if (and (not (fx= (fxand (ElfSpan-flags s) 1) 0))
+                 (fx>= entry (ElfSpan-lo s))
+                 (fx< entry (ElfSpan-file-hi s)))
+          t
+          (entry-exec-p entry (cdr spans))))))
+
+  ;; Validate ELF64 header fields, program headers, Xen PVH note, and executable entry.
+  (def- validate-elf ((img int) (size i64)) -> ElfAcc !ffi
+    (let* ((hdr-ok (and (fx= (ffi-read-u8 img 0) 127)
+                        (fx= (ffi-read-u8 img 1) 69)
+                        (fx= (ffi-read-u8 img 2) 76)
+                        (fx= (ffi-read-u8 img 3) 70)
+                        (fx= (ffi-read-u8 img 4) 2)
+                        (fx= (ffi-read-u8 img 5) 1)
+                        (fx= (ffi-read-u8 img 6) 1)
+                        (fx= (ffi-read-u16 img 16) 2)
+                        (fx= (ffi-read-u16 img 18) 62)
+                        (fx= (ffi-read-u32 img 20) 1)
+                        (fx= (ffi-read-u16 img 52) 64)
+                        (fx= (ffi-read-u16 img 54) 56)))
+           (phnum (ffi-read-u16 img 56))
+           (phoff (rd-u64-exact img 32))
+           (e-entry (rd-u64-exact img 24)))
+      (cond
+        ((not hdr-ok) (make-ElfAcc "invalid ELF64 header (want ELF64 LSB x86-64 ET_EXEC)" nil 0 nil))
+        ((or (fx= phnum 0) (fx> phnum 64)) (make-ElfAcc "bad program header count" nil 0 nil))
+        ((or (< phoff 64) (> phoff size) (> (* phnum 56) (- size phoff)))
+         (make-ElfAcc "program header table out of bounds" nil 0 nil))
+        (t
+         (let* ((phoff-fx (as-fx phoff))
+                (acc (scan-phdrs img size phoff-fx 0 phnum (make-ElfAcc "" nil 0 nil))))
+           (cond
+             ((fx> (len (ElfAcc-err acc)) 0) acc)
+             ((not (ElfAcc-found acc)) (ElfAcc-with-err acc "missing PVH entry note"))
+             ((null (ElfAcc-spans acc)) (ElfAcc-with-err acc "no loadable PT_LOAD segment"))
+             ((not (= e-entry (ElfAcc-entry acc)))
+              (ElfAcc-with-err acc "e_entry does not match the PVH entry note"))
+             ((not (entry-exec-p (ElfAcc-entry acc) (ElfAcc-spans acc)))
+              (ElfAcc-with-err acc "PVH entry not executable"))
+             (t (ElfAcc-with-spans acc (reverse (ElfAcc-spans acc))))))))))
+
+  ;; Push validated PT_LOAD file-backed spans into C kimg table for vm_prep_thread copy.
+  (def- push-spans ((spans (list ElfSpan))) -> bool !ffi
+    (if (null spans) t
+      (let ((s (car spans)))
+        (c-kimg-add-span (ElfSpan-lo s) (ElfSpan-file-hi s) (ElfSpan-off s))
+        (push-spans (cdr spans)))))
+
+  ;; Print pre-KVM ELF error messages matching kvm_unified contract and return nil.
+  (def- fail-elf ((path str) (bad str)) -> bool !io
+    (print-err (cat "kvm_unified: bad ELF: " bad))
+    (print-err (cat "kvm_unified: cannot load PVH ELF kernel " path))
+    nil)
+
+  ;; Read, validate, and stage the Xen PVH ELF64 kernel image before /dev/kvm opens.
+  (def prepare-kernel-elf ((path str) (want-sha bool)) -> bool (!io !ffi)
+    (c-kimg-reset)
+    (let ((meta (ffi-alloc-buf 16)))
+      (if (= meta 0)
+        (fail-elf path "out of memory allocating ELF metadata buffer")
+        (let* ((rc (c-read-reg path 64 68157440 meta (ffi-ptr-add meta 8)))
+               (img (ffi-read-ptr meta 0))
+               (sz (ffi-read-i64 meta 8)))
+          (ffi-free-buf meta 16)
+          (cond
+            ((fx= rc -1) (fail-elf path "cannot open the kernel image"))
+            ((fx= rc -2) (fail-elf path "kernel image is not a regular file of a plausible size"))
+            ((not (fx= rc 0)) (fail-elf path "short read of the kernel image"))
+            (t
+             (let* ((sz-fx (as-fx sz))
+                    (acc (validate-elf img sz-fx)))
+               (if (fx> (len (ElfAcc-err acc)) 0)
+                 (progn (c-free-buf img) (fail-elf path (ElfAcc-err acc)))
+                 (progn
+                   (c-kimg-set img sz-fx (ElfAcc-entry acc))
+                   (push-spans (ElfAcc-spans acc))
+                   (if want-sha
+                     (let ((sbuf (ffi-alloc-buf 32)))
+                       (if (= sbuf 0)
+                         (progn (c-kimg-reset) (fail-elf path "out of memory allocating SHA-256 buffer"))
+                         (let ((dig (sha256 (ffi-read-str img sz-fx))))
+                           (ffi-write-bytes sbuf 32 dig)
+                           (c-kimg-set-sha sbuf)
+                           (ffi-free-buf sbuf 32)
+                           t)))
+                     t)))))))))))

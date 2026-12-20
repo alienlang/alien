@@ -51,7 +51,7 @@
         "k_kkeystore.o" "k_kkeystore_test.o"
         "mldsa65-leaf.x64.o" "k_kcapstone_pq.o" "k_kcapstone_pq_test.o" "k_ktpm_pq.o" "k_ktpm_pq_test.o"
         "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "unified_pq.elf" "unified_pq_test.elf"
-        "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
+        "kvm_unified_aln.o" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
 ;; every entry even if one fails.
@@ -1230,14 +1230,18 @@
         (write-file (cat work "/disk.map") (cat (string-join (cdr placed) "\n") "\n"))
         t))))
 
-;; Host programs: the VMM (strict warnings) and the Linux syscall/yield baseline.
+;; Host programs: Pure-Alien VMM linked with thin KVM/VirtIO/CRB C shims, and Linux baseline.
 (def- build-host ((work str) (cc str)) -> bool (!fs-ro !io !exec)
-  (and (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (src "kvm_unified.c")
-                     "-o" (cat work "/kvm_unified"))
-               120)
-       (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
-                     "-o" (cat work "/linux_baseline"))
-               120)))
+  (let ((aln-o (cat work "/kvm_unified_aln.o")))
+    (and (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
+                       "--out-obj" aln-o "--file" (src "kvm_unified_main.aln"))
+                 120)
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o
+                       (src "kvm_unified.c") "-lm" "-o" (cat work "/kvm_unified"))
+                 120)
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
+                       "-o" (cat work "/linux_baseline"))
+                 120))))
 
 ;; Canonicalizes a work directory argument lexically and via readlink when possible; nil on invalid/root paths.
 (def- canon-workdir ((d str)) -> (? str) (!fs-ro !exec)
@@ -1267,6 +1271,7 @@
       ((not (rm-stale work (outputs) t)) 1)
       ((and (or (not pq-stage1) (not (pq-leaf-cache-valid-p work))) (not (rm-pq-leaf work))) 1)
       ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] unified build: build/alien-compiler not found") 77)
+      ((not (sh/exec-p "build/alien")) (print "[SKIP] unified build: build/alien not found") 77)
       ((not (sh/exec-p "build/alien-ir-verify"))
        (print-err "FAIL: MIR gate: build/alien-ir-verify not found (build it with make): the MIR gate fails closed") 1)
       ((not cc) (print "[SKIP] unified build: cc not found") 77)
