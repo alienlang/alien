@@ -1,0 +1,135 @@
+;;; tests/ml_mobile/wasm_protocol_test.aln -- Pure-Alien Wave 3 WebAssembly open-protocol,
+;;; feature-detection, zero-growth E2E parity, and WASI RGB8 assertions (Sections 7.5, 7.6, 7.9, 10.2).
+;;; Invokes the thin V8/JSC host shim (passed by caller from suite-inputs) and verifies every invariant in Pure Alien.
+
+(module wasm_protocol_test
+  (import sh :as sh)
+  (import sjson :as j)
+  (import str :as s)
+  (export run-wasm-protocol)
+
+  ;; True when JSON map m has key with strict JSON boolean true.
+  (def- jtrue ((m (map str any)) (k str)) -> bool
+    (and (has m k) (eq (get m k) '__sjson_true)))
+
+  ;; True when JSON vector xs equals expected integer list ns element-by-element.
+  (def- jints-eq ((xs (vec any)) (ns (list i64)) (i i64)) -> bool
+    (cond
+      ((null ns) (fx= i (len xs)))
+      ((fx>= i (len xs)) nil)
+      ((fx= (int (at xs i)) (car ns)) (jints-eq xs (cdr ns) (fx+ i 1)))
+      (t nil)))
+
+  ;; Raise a descriptive failure message when cond is false.
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] wasm_protocol: " msg))))
+
+  ;; Verify all 12 loader input/pointer bounds checks on mock AmpkInstance.
+  (def- check-ptr-guards ((pg (vec any))) -> bool
+    (chk (jints-eq pg (list 2 1 1 1 1 2 1 1 1 1 1 1) 0)
+         "loader input and pointer guards code vector mismatch"))
+
+  ;; Verify feature detection, defaultCeilingBytes, parseInitialMemoryBytes negatives, and tight ceiling enforcement.
+  (def- check-feature-defaults ((f (map str any))) -> str
+    (let* ((tier (j/jget-str f "tier" ""))
+           (gib 1073741824)
+           (init-ext (int (get f "initExt")))
+           (def-ceils (get f "defCeils"))
+           (neg-codes (get f "negCodes")))
+      (chk (or (equal tier "relaxed") (equal tier "simd128")) (cat "detectWasmTier failed: " tier))
+      (chk (jints-eq def-ceils (list (fx* 2 gib) (fx* 4 gib) gib gib) 0) "defaultCeilingBytes mismatch")
+      (chk (fx>= init-ext 8388608) (cat "initial extent < 8 MiB: " (str init-ext)))
+      (chk (jints-eq neg-codes (list 1 3 1 1 1 2 4 4 4 3 3 1 1) 0) "feature/default/ceiling negative codes mismatch")
+      tier))
+
+  ;; Verify protocol negatives, generation state machine, zero-growth inference, and retained-memory reuse for one tier.
+  (def- check-proto ((r (map str any)) (lbl str) (want-hash str)) -> (pair str (list i64))
+    (let* ((h1 (j/jget-str r "hash1" ""))
+           (h2 (j/jget-str r "hash2" ""))
+           (d1 (get r "dec"))
+           (d2 (get r "dec2"))
+           (t0 (int (at d1 0)))
+           (t1 (int (at d1 1))))
+      (chk (fx= (int (get r "rcZeroCeil")) 1) (cat lbl " zero ceiling -> ARG"))
+      (chk (fx= (int (get r "metalNull")) 0) (cat lbl " ampk_metal_active_profile(NULL) == NONE"))
+      (chk (jints-eq (get r "polRcs") (list 1 1 1 1 1 1) 0) (cat lbl " metal_profile_policy negatives"))
+      (chk (fx> (int (get r "pol1Tot")) 0) (cat lbl " policy=STRICT_ONLY budget > 0"))
+      (chk (jints-eq (get r "unsupRcs") (list 4 4 4) 0) (cat lbl " weights=MAP / backend=Metal / bad force_tier -> 4"))
+      (chk (and (fx> (int (get r "cnt")) 0) (fx>= (int (get r "scnt")) 3)) (cat lbl " valid read plan"))
+      (chk (jtrue r "hasWS") (cat lbl " have WEIGHTS and STRUCT requests"))
+      (chk (jints-eq (get r "stateRcs") (list 0 1 1 1 1 1 1 1 2 1) 0) (cat lbl " open state machine negatives"))
+      (chk (and (fx= (int (get r "b2")) 0) (jtrue r "genDiff") (fx= (int (get r "wAfterAbort")) 1)) (cat lbl " abort + gen"))
+      (chk (and (fx= (int (get r "b2b")) 0) (fx= (int (get r "staleIn2b")) 1) (jtrue r "structAllOk")
+                (fx= (int (get r "finMissBulk")) 2)) (cat lbl " gen2b stale + missing bulk"))
+      (chk (jints-eq (get r "gapRcs") (list 0 2 1) 0) (cat lbl " non-zero gap rejection"))
+      (chk (and (fx= (int (get r "badStructCode")) 2) (jtrue r "memEqBad")) (cat lbl " bad struct no bulk growth"))
+      (chk (and (fx= (int (get r "truncCode")) 2) (fx= (int (get r "extCode")) 2)) (cat lbl " trunc/ext finalSize -> 2"))
+      (chk (and (jtrue r "budEqInit") (jtrue r "budEqTot")) (cat lbl " budget owned==total==init+slab"))
+      (chk (fx>= (int (get r "vBudSlab")) 12582912) (cat lbl " vision default max_input=2048 >= 12 MiB"))
+      (chk (and (fx= (int (get r "metalOpen")) 0) (fx= (int (get r "openAgainCode")) 1)) (cat lbl " open active & dup"))
+      (chk (fx> (int (get r "idLen")) 0) (cat lbl " tokenize produced tokens"))
+      (chk (equal h1 want-hash) (cat lbl " prefill logit hash " h1 " != " want-hash))
+      (chk (equal h2 want-hash) (cat lbl " reset(0) logit hash mismatch"))
+      (chk (fx>= (int (get r "tbLen")) 0) (cat lbl " tokenBytes len"))
+      (chk (and (fx= (int (at d2 0)) t0) (fx= (int (at d2 1)) t1)) (cat lbl " reset decode parity"))
+      (chk (jtrue r "memEqInf") (cat lbl " zero memory.grow during inference"))
+      (chk (jints-eq (get r "speechCodes") (list 4 4 4) 0) (cat lbl " speech exports on text-only -> 4"))
+      (chk (and (jtrue r "retEq") (fx= (int (get r "reopenLowCode")) 3) (jtrue r "memEqReopen"))
+           (cat lbl " retained high-water reuse & lower-ceiling refusal"))
+      (cons h1 (list t0 t1))))
+
+  ;; Verify one negative WASI RGB8 image load entry [rc, untouched].
+  (def- check-neg-img ((entry (vec any)) (want-rc i64) (lbl str)) -> bool
+    (chk (and (fx= (int (at entry 0)) want-rc) (eq (at entry 1) '__sjson_true))
+         (cat "WASI RGB8 " lbl " rc/canary failed")))
+
+  ;; Verify WASI preview1 open_fd (short reads + filestat change) and Section 7.6 RGB8 ingress guards.
+  (def- check-wasi ((w (map str any)) (want-hash str)) -> str
+    (let ((wh (j/jget-str w "whash" ""))
+          (ni (get w "negImgs")))
+      (chk (fx= (int (get w "rcStatChg")) 2) "WASI changing final filestat -> FORMAT")
+      (chk (fx= (int (get w "rcOpenLlama")) 0) "ampk_wasi_open_fd(llama, short-reads) ok")
+      (chk (equal wh want-hash) (cat "WASI open_fd logit hash " wh " != " want-hash))
+      (chk (jtrue w "memEq") "WASI zero growth during inference")
+      (chk (fx= (int (get w "rcOpenVis")) 0) "ampk_wasi_open_fd(vision, maxInput=16) ok")
+      (chk (and (fx> (int (get w "ingPtr")) 0) (fx= (int (get w "ingCap")) 768)) "vision ingress cap == 768")
+      (check-neg-img (at ni 0) 2 "bad magic")
+      (check-neg-img (at ni 1) 2 "oversized width")
+      (check-neg-img (at ni 2) 2 "short payload")
+      (check-neg-img (at ni 3) 1 "foreign model ptr")
+      (chk (and (fx= (int (get w "rcMidTrunc")) 2) (jtrue w "midOk")) "truncated after stat zeroed + guards intact")
+      (chk (and (fx= (int (get w "rcGood")) 0) (jints-eq (get w "goodDims") (list 4 3) 0) (jtrue w "goodOk"))
+           "valid 4x3 RGB8 load + byte-exact + guards intact")
+      wh))
+
+  ;; Run the Wave 3 Wasm protocol + E2E + WASI RGB8 suite under JS engine `eng` using thin shim `shim-path`.
+  ;; Returns `(pair ok-or-skipped-tag summary-or-error)` where tag is 0 (pass), 2 (pass+relaxed-skip), or 1 (fail).
+  (def run-wasm-protocol ((eng str) (shim-path str) (loader-path str) (ws str) (wr str) (ww str)
+                          (lp str) (want-hash str) (vp str) (ep str)) -> (pair i64 str) (!io !exec !try)
+    (let* ((r (sh/exec-cmd (list eng shim-path loader-path ws wr ww lp vp ep) ""))
+           (rc (at r 0))
+           (out (s/trim (at r 1)))
+           (err (s/trim (at r 2))))
+      (if (not (fx= rc 0))
+        (cons 1 (cat out "\n" err))
+        (let ((tr (xa-try
+                    (lambda () -> (pair i64 str)
+                      (let* ((dec-r (j/decode out))
+                             (_ok (chk (eq (car dec-r) 'ok) (cat "JSON decode failed: " (str (cdr dec-r)))))
+                             (doc (cdr dec-r))
+                             (_pg (check-ptr-guards (get doc "ptrGuards")))
+                             (tier (check-feature-defaults (get doc "feat")))
+                             (rs (check-proto (get doc "simd") "simd128" want-hash))
+                             (has-rel (equal tier "relaxed"))
+                             (rel-msg (if has-rel
+                                        (let ((rr (check-proto (get doc "relaxed") "relaxed" want-hash)))
+                                          (chk (and (equal (car rr) (car rs)) (equal (cdr rr) (cdr rs)))
+                                               "relaxed != simd128 E2E mismatch")
+                                          (cat "hash=" (car rr) " dec=" (str (car (cdr rr))) "," (str (car (cdr (cdr rr))))))
+                                        "skipped (engine lacks relaxed SIMD)"))
+                             (wh (check-wasi (get doc "wasi") want-hash))
+                             (summary (cat "[PASS] wasm_protocol: detected=" tier " simd128(hash=" (car rs)
+                                           " dec=" (str (car (cdr rs))) "," (str (car (cdr (cdr rs))))
+                                           ") relaxed(" rel-msg ") wasi(hash=" wh " + RGB8 ingress guards) 0-grow")))
+                        (cons (if has-rel 0 2) summary))))))
+          (if (at tr 0) (at tr 1) (cons 1 (str (at tr 1)))))))))

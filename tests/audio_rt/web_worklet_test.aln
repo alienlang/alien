@@ -21,6 +21,7 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.manifest :as mf)
+(import web_worklet_checks :as wwc)
 
 ;; Unwrap a lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -155,19 +156,7 @@
   (if-some (bin (sh/which eng-name))
     (if (equal bin "")
       (progn (print (cat "[SKIP] web_worklet_test: " eng-name " not found on PATH")) 0)
-      (let* ((harness (sh/path-join root "tests/audio_rt/web_worklet_harness.mjs"))
-             (r (sh/exec-cmd (list bin harness "--functional" spec-path) ""))
-             (rc (at r 0))
-             (out (s/trim (at r 1)))
-             (err (s/trim (at r 2))))
-        (progn
-          (if (not (equal out "")) (print out) nil)
-          (cond
-            ((not (fx= rc 0))
-             (error (cat "web_worklet (" eng-name ") functional failed (rc=" (str rc) "):\n" out "\n" err)))
-            ((not (s/contains out "all functional, conformance, retirement & §8.5 capture scenarios PASSED"))
-             (error (cat "web_worklet (" eng-name ") missing completion marker:\n" out "\n" err)))
-            (t 0)))))
+      (wwc/run-functional-checks root bin eng-name spec-path))
     (progn (print (cat "[SKIP] web_worklet_test: " eng-name " not found on PATH")) 0)))
 
 ;; Run ONE separate-process `node --trace-gc --max-semi-space-size=1` gate for `variant` (or negative control).
@@ -207,7 +196,7 @@
   (if-some (bin (sh/which "node"))
     (if (equal bin "")
       (progn (print "[SKIP] web_worklet_test: node not found on PATH for 10^6-quanta --trace-gc gate") 0)
-      (let* ((harness (sh/path-join root "tests/audio_rt/web_worklet_harness.mjs"))
+      (let* ((harness (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
              (_s (run-one-gc-proc bin harness spec-path "--gc-gate" "shared" nil))
              (_u (run-one-gc-proc bin harness spec-path "--gc-gate" "unshared" nil))
              (_n (run-one-gc-proc bin harness spec-path "--gc-neg" "shared" t))
@@ -221,15 +210,17 @@
   (if-some (bin (sh/which "node"))
     (if (equal bin "")
       (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)
-      (let* ((script (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
-             (rs (sh/exec-cmd (list bin script spec-path "--self-check") ""))
+      (let* ((ar (sh/path-join root "build/alien-run"))
+             (lib-d (sh/path-join root "lib"))
+             (script (sh/path-join root "tests/audio_rt/web_worklet_browser.aln"))
+             (rs (sh/exec-cmd (list ar "--lib-dir" lib-d script spec-path "--self-check") ""))
              (rc-s (at rs 0))
              (out-s (s/trim (at rs 1)))
              (err-s (s/trim (at rs 2))))
         (if (not (fx= rc-s 0))
           (error (cat "web_worklet [BROWSER] self-check failed:\n" out-s "\n" err-s))
           (let* ((_p0 (if (not (equal out-s "")) (print out-s) nil))
-                 (r (sh/exec-cmd (list bin script spec-path) ""))
+                 (r (sh/exec-cmd (list ar "--lib-dir" lib-d script spec-path) ""))
                  (rc (at r 0))
                  (out (s/trim (at r 1)))
                  (err (s/trim (at r 2))))

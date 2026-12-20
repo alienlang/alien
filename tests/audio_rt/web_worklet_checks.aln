@@ -1,0 +1,164 @@
+;;; tests/audio_rt/web_worklet_checks.aln -- Pure-Alien functional, conformance, retirement,
+;;; and section 8.5 capture-generation assertions for ext/audio_rt/web/*.mjs driven via web_worklet_shim.mjs.
+
+(module web_worklet_checks
+  (import sh :as sh)
+  (import sjson :as j)
+  (import str :as s)
+  (export run-functional-checks)
+
+  ;; Raise a descriptive error when ok is false.
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] web_worklet: " msg))))
+
+  ;; True when JSON map m has key with strict JSON boolean true.
+  (def- jtrue ((m (map str any)) (k str)) -> bool
+    (and (has m k) (eq (get m k) '__sjson_true)))
+
+  ;; Convert a JSON number (int or f64) to f64.
+  (def- to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
+
+  ;; Inclusive f64 <= failing closed on NaN.
+  (def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; True when floating-point value got is within tolerance tol of want.
+  (def- near-p ((got any) (want f64) (tol f64)) -> bool
+    (let ((d (f64- (to-f64 got) want)))
+      (f64le (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+  ;; Verify Group 1: startup fail-closed checks (SHA, TOCTOU copy, LAYOUT_HASH, 5 getter mutations, quantum, sr, DataClone).
+  (def- check-g1 ((g (map str any))) -> bool
+    (let ((me (get g "mutErrs")))
+      (chk (s/contains (j/jget-str g "errSha" "") "SHA-256 mismatch") "startup_sha")
+      (chk (equal (j/jget-str g "mutVar" "") "unshared") "startup_private_copy")
+      (chk (s/contains (j/jget-str g "errLayout" "") "LAYOUT_HASH") "startup_layout_hash")
+      (chk (jtrue g "failPortClosed") "startup_fail_cleanup")
+      (chk (s/contains (str (at me 0)) "IO_IN_ADDR") "bad_io_in")
+      (chk (s/contains (str (at me 1)) "TABLE_STAGE_ADDR") "bad_table_stage")
+      (chk (s/contains (str (at me 2)) "BANK_STAGE_ADDR") "bad_bank_stage")
+      (chk (s/contains (str (at me 3)) "LAYOUT_BOUNDS") "bad_ring_io")
+      (chk (s/contains (str (at me 4)) "LAYOUT_BOUNDS") "bad_hdr_off")
+      (chk (s/contains (j/jget-str g "errQ64" "") "QUANTUM_SIZE") "startup_quantum_64")
+      (chk (jtrue g "badSrOk") "startup_bad_sr_silence")
+      (chk (and (fx= (int (get g "otherCalls")) 1) (s/contains (j/jget-str g "errOther" "") "NotSupported"))
+           "startup_no_fallback_other")))
+
+  ;; Verify Group 2 (_applySetup) and Group 3 (synth64 + two-bus manifest layout).
+  (def- check-g23 ((g2 (map str any)) (g3 (map str any))) -> bool
+    (let ((tc (get g3 "twoCh")) (tv (get g3 "twoVals")))
+      (chk (equal (j/jget-str g2 "goodVar" "") "unshared") "setup_valid_ok")
+      (chk (jtrue g2 "overTblRej") "setup_oversize_table_rej")
+      (chk (jtrue g2 "aliasIdRej") "setup_alias_id_rej")
+      (chk (jtrue g3 "synNoIn") "synth_no_inputs")
+      (chk (and (f64> (to-f64 (get g3 "synMax")) 0.001) (jtrue g3 "synFin")) "synth_audible")
+      (chk (and (fx= (int (at tc 0)) 1) (fx= (int (at tc 1)) 6)) "twobus_from_manifest")
+      (chk (near-p (at tv 0) 0.5 1.0e-6) "twobus_b0")
+      (chk (and (near-p (at tv 1) 0.5 1.0e-6) (near-p (at tv 2) 0.75 1.0e-6) (near-p (at tv 3) 1.0 1.0e-6)
+                (near-p (at tv 4) 1.25 1.0e-6) (near-p (at tv 5) 1.5 1.0e-6) (near-p (at tv 6) 1.75 1.0e-6))
+           "twobus_b1")
+      (chk (s/contains (j/jget-str g3 "errBus" "") "disagree with caller busLayout") "twobus_reject_contradict")))
+
+  ;; Check that every [jsRc, natRc] pair in xs matches element-by-element.
+  (def- pairs-eq-p ((xs (vec any)) (i i64)) -> bool
+    (cond
+      ((fx>= i (len xs)) t)
+      ((fx= (int (at (at xs i) 0)) (int (at (at xs i) 1))) (pairs-eq-p xs (fx+ i 1)))
+      (t nil)))
+
+  ;; Verify Group 4: SharedRingProducer vs native Wasm ring_push_n differential conformance.
+  (def- check-g4 ((g (map str any))) -> bool
+    (let ((wp (get g "wholePart")) (wf (get g "wholeFull"))
+          (p3 (get g "diffPg3")) (p1 (get g "diffPg1")) (pv (get g "pgVals")))
+      (chk (fx= (int (get g "natBiqInit")) 0) "nat_biq_init")
+      (chk (and (fx= (len (get g "diffBiq")) 8) (pairs-eq-p (get g "diffBiq") 0)) "diff_biq 8 batches")
+      (chk (fx= (int (get g "rcNull")) -4) "null_member_rej")
+      (chk (fx= (int (get g "rcBig")) -4) "bigint_val_rej")
+      (chk (jtrue g "slabUnch") "no_slab_write_on_rej")
+      (chk (fx= (int (get g "natWInit")) 0) "nat_whole_init")
+      (chk (and (fx= (int (at wp 0)) -4) (fx= (int (at wp 1)) -4)) "whole_rejects_partial")
+      (chk (and (fx= (int (at wf 0)) 0) (fx= (int (at wf 1)) 0)) "whole_accepts_full")
+      (chk (near-p (get g "wholeVal") 0.25 1.0e-6) "whole_bank_applied")
+      (chk (and (fx= (int (at p3 0)) 0) (fx= (int (at p3 1)) 0)) "diff_pg3")
+      (chk (and (fx= (int (at p1 0)) 0) (fx= (int (at p1 1)) 0)) "diff_pg1")
+      (chk (and (near-p (at pv 0) 0.25 1.0e-6) (near-p (at pv 1) 0.75 1.0e-6)) "pg3_ch0/1")
+      (chk (fx= (int (get g "stopPos")) -1) "shared_pos_stopped")))
+
+  ;; True when every element of JSON vector xs is strict JSON true.
+  (def- all-true-p ((xs (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) t) ((eq (at xs i) '__sjson_true) (all-true-p xs (fx+ i 1))) (t nil)))
+
+  ;; Verify Group 5 (Unshared single-grant) and Group 6 (Retirement & 2-point probe).
+  (def- check-g56 ((g5 (map str any)) (g6 (map str any))) -> bool
+    (let ((ig (get g5 "initG")) (l2 (get g5 "lead200")) (kr (get g5 "kernRej"))
+          (uv (get g5 "unshVals")) (wv (get g5 "wrapVals")) (qr (get g5 "qRcs")))
+      (chk (and (jtrue g5 "badNan") (jtrue g5 "badInf")) "bad_queue_nan/inf")
+      (chk (and (fx= (int (at ig 0)) 1) (eq (at ig 1) '__sjson_true)) "unshared_init_grant")
+      (chk (fx= (int (get g5 "rcPgEnq")) 0) "unshared_pg_enq")
+      (chk (and (fx= (int (at l2 0)) 200) (fx= (int (at l2 1)) 2)) "unshared_lead_200")
+      (chk (and (fx= (int (at kr 0)) 1) (fx= (int (at kr 1)) 200) (f64= (to-f64 (at kr 2)) 0.0)) "unshared_kern_rej")
+      (chk (and (fx= (int (get g5 "rcEnq2")) 0) (fx= (int (get g5 "raisedSt")) 1)) "unshared_enq2/raised")
+      (chk (and (near-p (at uv 0) 0.75 1.0e-5) (near-p (at uv 1) 0.5 1.0e-5)) "unshared_pg_ch0/1")
+      (chk (and (fx= (len (get g5 "badRegrants")) 4) (all-true-p (get g5 "badRegrants") 0)) "unshared_bad_regrant")
+      (chk (fx= (int (get g5 "pushFailLead")) 0) "unshared_push_fail_lead")
+      (chk (and (near-p (at wv 0) 0.75 1.0e-5) (near-p (at wv 1) 0.125 1.0e-5)) "unshared_wrap_before/after")
+      (chk (jtrue g5 "depletedNoG") "unshared_depleted_no_grant")
+      (chk (and (fx= (int (at qr 0)) 0) (fx= (int (at qr 1)) 0) (fx= (int (at qr 2)) -3) (fx= (int (at qr 3)) 1))
+           "unshared_q1/q2/q3_drop")
+      (chk (jtrue g5 "regrantDrain") "unshared_regranted_after_drain")
+      (chk (and (jtrue g6 "sfSame") (jtrue g6 "sfOk") (equal (j/jget-str g6 "sfStatus" "") "quiescent")) "retire_single_flight")
+      (chk (and (jtrue g6 "postAck") (jtrue g6 "slabZeroDiff")) "post_ack_false & slab_zero_diff")
+      (chk (and (jtrue g6 "suspOk") (equal (j/jget-str g6 "suspStatus" "") "no_progress")) "retire_suspended_probe")
+      (chk (and (jtrue g6 "invOk") (equal (j/jget-str g6 "invStatus" "") "invoked_after_ack")
+                (fx= (int (get g6 "invCalls")) 0) (jtrue g6 "invSlabUnch"))
+           "retire_invoked_after_ack_probe")
+      (chk (jtrue g6 "dropRetained") "retire_timeout_retains")))
+
+  ;; Verify Group 7: section 8.5 capture-generation controller matrix + adsp_processor.mjs u32 static checks.
+  (def- check-g7 ((root str) (g (map str any))) -> bool !fs-ro
+    (let* ((r0a (get g "r0a")) (r0b (get g "r0b")) (rp (get g "rPre"))
+           (rs (get g "rSim")) (rd (get g "rDisc")) (r3 (get g "r3rd"))
+           (psrc (read-file (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs"))))
+      (chk (jtrue g "ordStartConn") "cap_order_start_before_conn")
+      (chk (and (f64= (to-f64 (at r0a 0)) 0.0) (f64= (to-f64 (at r0a 1)) 1.0)
+                (f64= (to-f64 (at r0a 2)) 1.0) (f64= (to-f64 (at r0a 3)) 0.0)) "cap_first_render_connected")
+      (chk (and (f64= (to-f64 (at r0b 0)) 1.0) (f64= (to-f64 (at r0b 1)) 1.0)
+                (f64= (to-f64 (at r0b 2)) 0.0)) "cap_silent_valid_all1")
+      (chk (jtrue g "manNoVal") "cap_manifest_no_val_port")
+      (chk (and (f64= (to-f64 (at rp 0)) 0.0) (f64= (to-f64 (at rp 1)) 0.0)) "cap_pre_connect_0")
+      (chk (and (jtrue g "mutDiff") (jtrue g "ordDis") (jtrue g "ordEn")
+                (jtrue g "disDet") (jtrue g "endAtt") (jtrue g "endDet") (jtrue g "recOk")) "cap_mute/order/end/rec")
+      (chk (and (f64= (to-f64 (at rs 0)) 0.0) (f64= (to-f64 (at rs 1)) 1.0)) "cap_swap_simul")
+      (chk (and (f64= (to-f64 (at rd 0)) 0.0) (f64= (to-f64 (at rd 1)) 1.0)) "cap_swap_disc")
+      (chk (jtrue g "ovZero") "cap_real_overlap")
+      (chk (and (f64= (to-f64 (at r3 0)) 0.0) (f64= (to-f64 (at r3 1)) 1.0)) "cap_third_after_ov")
+      (chk (near-p (get g "realSamp") 0.3 1.0e-6) "cap_real_sample")
+      (chk (and (jtrue g "midZero") (f64= (to-f64 (get g "postMid0")) 0.0)) "cap_mid_quantum")
+      (chk (and (fx= (int (get g "rcFut")) 0) (fx= (int (get g "lead128")) 128) (fx= (int (get g "leadAbs")) 0)
+                (fx= (int (get g "rcImm")) 0) (near-p (get g "immSpk0") 0.75 1.0e-6)) "cap_absent_imm_frame0")
+      (chk (and (jtrue g "pendAtt") (jtrue g "attWhilePend0") (jtrue g "sameNodeRej") (jtrue g "pendAck")
+                (jtrue g "rep1Live") (jtrue g "rep2Mut") (jtrue g "rep2Unm") (jtrue g "genExhOnce") (jtrue g "ordStop"))
+           "cap_pending/replace/exhaust/stop")
+      (chk (and (s/contains psrc "new Uint32Array(chIn)") (s/contains psrc "new Uint32Array(chOut)")) "u32_in_addrs")
+      (chk (and (s/contains psrc "ex.io_in_offset(i) >>> 0") (s/contains psrc "ex.io_out_offset(i) >>> 0")) "u32_io_offsets")
+      (chk (and (s/contains psrc "ex.table_stage_offset(t) >>> 0") (s/contains psrc "ex.bank_stage_offset(b) >>> 0")) "u32_stage_offsets")))
+
+  ;; Invoke web_worklet_shim.mjs --functional under JS engine `bin` and verify all 7 suites in Pure Alien.
+  (def run-functional-checks ((root str) (bin str) (eng-name str) (spec-path str)) -> i64 (!io !fs-ro !exec)
+    (let* ((shim (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
+           (r (sh/exec-cmd (list bin shim "--functional" spec-path) ""))
+           (rc (at r 0))
+           (out (s/trim (at r 1)))
+           (err (s/trim (at r 2))))
+      (if (not (fx= rc 0))
+        (error (cat "web_worklet (" eng-name ") shim failed (rc=" (str rc) "):\n" out "\n" err))
+        (let* ((dec (j/decode out))
+               (_d (chk (eq (car dec) 'ok) (cat "JSON decode failed: " (str (cdr dec)))))
+               (doc (cdr dec))
+               (eng (j/jget-str doc "engine" "")))
+          (check-g1 (get doc "g1"))
+          (check-g23 (get doc "g2") (get doc "g3"))
+          (check-g4 (get doc "g4"))
+          (check-g56 (get doc "g5") (get doc "g6"))
+          (check-g7 root (get doc "g7"))
+          (print (cat "[OK] web_worklet (" eng "): all functional, conformance, retirement & §8.5 capture scenarios PASSED"))
+          0)))))
