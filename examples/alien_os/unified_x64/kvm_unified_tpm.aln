@@ -1,0 +1,453 @@
+;;; Pure-Alien CAPSTONE-VTPM-V1 NV command handlers, session HMAC authenticator,
+;;; 26-command dispatcher, and atomic 3-barrier persistence coordinator.
+
+(module kvm_unified_tpm
+  (export TpmReqRes make-TpmReqRes TpmReqRes-rsp TpmReqRes-dev
+          tpm-init-dev tpm-handle-request)
+
+  (import kvm_unified_tpm_state :as st)
+  (import kvm_unified_tpm_ops :as ops)
+
+  ;; Result of executing and persisting one vTPM CRB command.
+  (struct TpmReqRes (rsp str) (dev st/TpmDev))
+
+  ;; Result of parsing and verifying optional command session authorization.
+  (struct AuthRes (rc i64) (dev st/TpmDev) (auth st/TpmAuth) (params str))
+
+  (extern-c c-vtpm-persist "ku_vtpm_persist" ((buf c-ptr) (len u64)) -> i32)
+  (extern-c c-vtpm-load-raw "ku_vtpm_load_raw" ((out-ptr c-ptr) (out-len c-ptr)) -> i32)
+  (extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
+
+  ;; TPM2_CC_EvictControl command code (0x0120).
+  (def- CC-EVICT-CONTROL () -> i64 288)
+  ;; TPM2_CC_NV_UndefineSpace command code (0x0122).
+  (def- CC-NV-UNDEFINE-SPACE () -> i64 290)
+  ;; TPM2_CC_NV_DefineSpace command code (0x012A).
+  (def- CC-NV-DEFINE-SPACE () -> i64 298)
+  ;; TPM2_CC_CreatePrimary command code (0x0131).
+  (def- CC-CREATE-PRIMARY () -> i64 305)
+  ;; TPM2_CC_NV_Increment command code (0x0134).
+  (def- CC-NV-INCREMENT () -> i64 308)
+  ;; TPM2_CC_NV_Write command code (0x0137).
+  (def- CC-NV-WRITE () -> i64 311)
+  ;; TPM2_CC_NV_WriteLock command code (0x0138).
+  (def- CC-NV-WRITELOCK () -> i64 312)
+  ;; TPM2_CC_Startup command code (0x0144).
+  (def- CC-STARTUP () -> i64 324)
+  ;; TPM2_CC_NV_Read command code (0x014E).
+  (def- CC-NV-READ () -> i64 334)
+  ;; TPM2_CC_PolicySecret command code (0x0151).
+  (def- CC-POLICY-SECRET () -> i64 337)
+  ;; TPM2_CC_Create command code (0x0153).
+  (def- CC-CREATE () -> i64 339)
+  ;; TPM2_CC_Load command code (0x0157).
+  (def- CC-LOAD () -> i64 343)
+  ;; TPM2_CC_Unseal command code (0x015E).
+  (def- CC-UNSEAL () -> i64 350)
+  ;; TPM2_CC_FlushContext command code (0x0165).
+  (def- CC-FLUSH-CONTEXT () -> i64 357)
+  ;; TPM2_CC_NV_ReadPublic command code (0x0169).
+  (def- CC-NV-READPUBLIC () -> i64 361)
+  ;; TPM2_CC_PolicyAuthValue command code (0x016B).
+  (def- CC-POLICY-AUTHVALUE () -> i64 363)
+  ;; TPM2_CC_PolicyCommandCode command code (0x016C).
+  (def- CC-POLICY-COMMANDCODE () -> i64 364)
+  ;; TPM2_CC_PolicyOR command code (0x0171).
+  (def- CC-POLICY-OR () -> i64 369)
+  ;; TPM2_CC_ReadPublic command code (0x0173).
+  (def- CC-READ-PUBLIC () -> i64 371)
+  ;; TPM2_CC_StartAuthSession command code (0x0176).
+  (def- CC-START-AUTH-SESSION () -> i64 374)
+  ;; TPM2_CC_GetCapability command code (0x017A).
+  (def- CC-GET-CAPABILITY () -> i64 378)
+  ;; TPM2_CC_GetRandom command code (0x017B).
+  (def- CC-GET-RANDOM () -> i64 379)
+  ;; TPM2_CC_PCR_Read command code (0x017E).
+  (def- CC-PCR-READ () -> i64 382)
+  ;; TPM2_CC_PolicyPCR command code (0x017F).
+  (def- CC-POLICY-PCR () -> i64 383)
+  ;; TPM2_CC_PCR_Extend command code (0x0182).
+  (def- CC-PCR-EXTEND () -> i64 386)
+  ;; TPM2_CC_PolicyGetDigest command code (0x0189).
+  (def- CC-POLICY-GET-DIGEST () -> i64 393)
+
+  ;; Return command handle count (0, 1, or 2), or -1 for an unsupported command code.
+  (def- cmd-nhandles ((cc i64)) -> i64
+    (cond
+      ((or (fx= cc (CC-STARTUP)) (fx= cc (CC-GET-CAPABILITY)) (fx= cc (CC-GET-RANDOM))
+           (fx= cc (CC-PCR-READ)) (fx= cc (CC-FLUSH-CONTEXT))) 0)
+      ((or (fx= cc (CC-CREATE-PRIMARY)) (fx= cc (CC-CREATE)) (fx= cc (CC-LOAD))
+           (fx= cc (CC-READ-PUBLIC)) (fx= cc (CC-UNSEAL)) (fx= cc (CC-NV-DEFINE-SPACE))
+           (fx= cc (CC-NV-READPUBLIC)) (fx= cc (CC-PCR-EXTEND)) (fx= cc (CC-POLICY-PCR))
+           (fx= cc (CC-POLICY-AUTHVALUE)) (fx= cc (CC-POLICY-COMMANDCODE))
+           (fx= cc (CC-POLICY-OR)) (fx= cc (CC-POLICY-GET-DIGEST))) 1)
+      ((or (fx= cc (CC-START-AUTH-SESSION)) (fx= cc (CC-EVICT-CONTROL))
+           (fx= cc (CC-NV-UNDEFINE-SPACE)) (fx= cc (CC-NV-READ)) (fx= cc (CC-NV-WRITE))
+           (fx= cc (CC-NV-INCREMENT)) (fx= cc (CC-NV-WRITELOCK)) (fx= cc (CC-POLICY-SECRET))) 2)
+      (t -1)))
+
+  ;; True when cc touches persistent NV/object state and must fail closed under dirsync_indeterminate.
+  (def- dirsync-blocked-cc-p ((cc i64)) -> bool
+    (or (fx= cc (CC-NV-READ)) (fx= cc (CC-NV-WRITE)) (fx= cc (CC-NV-INCREMENT))
+        (fx= cc (CC-NV-WRITELOCK)) (fx= cc (CC-NV-DEFINE-SPACE)) (fx= cc (CC-NV-UNDEFINE-SPACE))
+        (fx= cc (CC-NV-READPUBLIC)) (fx= cc (CC-EVICT-CONTROL))))
+
+  ;; Check OWNER / AUTH / POLICY authorization on an NV slot; returns 0 on success or error RC.
+  (def- check-nv-auth ((dev st/TpmDev) (n st/TpmNv) (h0 i64) (cc i64) (auth st/TpmAuth)
+                       (own-bit i64) (auth-bit i64) (pol-bit i64)) -> i64
+    (let ((attrs (st/TpmNv-attrs n)))
+      (cond
+        ((not (st/TpmAuth-has-sess auth)) (st/RC-NV-AUTHORIZATION))
+        ((and (not (fx= (fxand attrs own-bit) 0)) (fx= h0 (st/RH-OWNER))) 0)
+        ((and (not (fx= (fxand attrs auth-bit) 0)) (fx= h0 (st/TpmNv-handle n))) 0)
+        ((not (fx= (fxand attrs pol-bit) 0))
+         (let ((si (st/TpmAuth-sess-idx auth)))
+           (if (fx< si 0)
+             (st/RC-POLICY-FAIL)
+             (let ((s (at (st/TpmDev-sessions dev) si))
+                   (pol (st/TpmNv-auth-policy n)))
+               (cond
+                 ((not (fx= (st/TpmSess-sess-type s) (st/SE-POLICY))) (st/RC-POLICY-FAIL))
+                 ((and (st/TpmSess-policy-cc-set s) (not (fx= (st/TpmSess-policy-cc s) cc)))
+                  (st/RC-POLICY-CC))
+                 ((not (st/check-policy-pcr dev s)) (st/RC-PCR-CHANGED))
+                 ((or (not (fx= (len pol) 32)) (not (st/ct-eq-bytes (st/TpmSess-policy-digest s) pol)))
+                  (st/RC-POLICY-FAIL))
+                 (t 0))))))
+        (t (st/RC-NV-AUTHORIZATION)))))
+
+  ;; Handle TPM2_NV_DefineSpace.
+  (def- cmd-nv-define-space ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                             (auth st/TpmAuth) (params str)) -> ops/CmdRes !ffi
+    (let ((plen (len params)))
+      (cond
+        ((not (fx= h0 (st/RH-OWNER))) (ops/cmd-err dev nv (st/RC-HANDLE)))
+        ((not (st/TpmAuth-has-sess auth)) (ops/cmd-err dev nv (st/RC-NV-AUTHORIZATION)))
+        ((fx< plen 2) (ops/cmd-err dev nv (st/RC-SIZE)))
+        (t
+         (let ((alen (st/be16 params 0)))
+           (if (fx> (fx+ 2 (fx+ alen 2)) plen) (ops/cmd-err dev nv (st/RC-SIZE))
+             (let* ((p1 (fx+ 2 alen))
+                    (publen (st/be16 params p1))
+                    (p2 (fx+ p1 2)))
+               (if (or (fx< publen 14) (fx> (fx+ p2 publen) plen))
+                 (ops/cmd-err dev nv (st/RC-SIZE))
+                 (let* ((nvh (st/be32 params p2))
+                        (nalg (st/be16 params (fx+ p2 4)))
+                        (attrs0 (st/be32 params (fx+ p2 6)))
+                        (pollen (st/be16 params (fx+ p2 10))))
+                   (if (or (fx> pollen 32) (fx> (fx+ 14 pollen) publen))
+                     (ops/cmd-err dev nv (st/RC-SIZE))
+                     (let ((dsz (st/be16 params (fx+ p2 (fx+ 12 pollen)))))
+                       (cond
+                         ((fx> dsz 256) (ops/cmd-err dev nv (st/RC-SIZE)))
+                         ((fx>= (st/find-nv-slot nv nvh) 0) (ops/cmd-err dev nv (st/RC-NV-DEFINED)))
+                         (t
+                          (let ((slot (st/find-free-nv (st/TpmNvState-nvs nv) 0)))
+                            (if (fx< slot 0) (ops/cmd-err dev nv (st/RC-MEMORY))
+                              (let* ((mask (fxor (st/NV-WRITTEN) (st/NV-WRITELOCKED)))
+                                     (attrs (fxand attrs0 (fxxor mask -1)))
+                                     (pol (sub params (fx+ p2 12) (fx+ p2 (fx+ 12 pollen))))
+                                     (entry (st/make-TpmNv t nvh nalg dsz attrs pol (st/zeros-str dsz) 0))
+                                     (nv1 (st/TpmNvState-with-nvs nv (st/set-nv (st/TpmNvState-nvs nv) slot entry))))
+                                (ops/cmd-ok dev nv1 cc auth "" "" t)))))))))))))))))
+
+  ;; Handle TPM2_NV_UndefineSpace.
+  (def- cmd-nv-undefine-space ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                               (auth st/TpmAuth)) -> ops/CmdRes !ffi
+    (cond
+      ((not (fx= h0 (st/RH-OWNER))) (ops/cmd-err dev nv (st/RC-HANDLE)))
+      ((not (st/TpmAuth-has-sess auth)) (ops/cmd-err dev nv (st/RC-NV-AUTHORIZATION)))
+      (t
+       (let ((idx (st/find-nv-slot nv h1)))
+         (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE))
+           (let ((nv1 (st/TpmNvState-with-nvs nv (st/set-nv (st/TpmNvState-nvs nv) idx (st/empty-nv)))))
+             (ops/cmd-ok dev nv1 cc auth "" "" t)))))))
+
+  ;; Handle TPM2_NV_ReadPublic.
+  (def- cmd-nv-readpublic ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64)
+                           (auth st/TpmAuth)) -> ops/CmdRes !ffi
+    (let ((idx (st/find-nv-slot nv h0)))
+      (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE-1))
+        (let* ((n (at (st/TpmNvState-nvs nv) idx))
+               (pub (st/encode-nv-public n))
+               (nm (st/compute-nv-name n)))
+          (ops/cmd-ok dev nv cc auth "" (cat (st/wr16 (len pub)) pub (st/wr16 34) nm) nil)))))
+
+  ;; Handle TPM2_NV_Read.
+  (def- cmd-nv-read ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                     (auth st/TpmAuth) (params str)) -> ops/CmdRes !ffi
+    (let ((idx (st/find-nv-slot nv h1)))
+      (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE))
+        (let* ((n (at (st/TpmNvState-nvs nv) idx))
+               (arc (check-nv-auth dev n h0 cc auth (st/NV-OWNERREAD) (st/NV-AUTHREAD) (st/NV-POLICYREAD))))
+          (cond
+            ((not (fx= arc 0)) (ops/cmd-err dev nv arc))
+            ((fx= (fxand (st/TpmNv-attrs n) (st/NV-WRITTEN)) 0)
+             (ops/cmd-err dev nv (st/RC-NV-UNINITIALIZED)))
+            ((fx< (len params) 4) (ops/cmd-err dev nv (st/RC-COMMAND-SIZE)))
+            (t
+             (let ((sz-r (st/be16 params 0)) (off (st/be16 params 2)))
+               (if (fx> (fx+ off sz-r) (st/TpmNv-data-size n))
+                 (ops/cmd-err dev nv (st/RC-NV-RANGE))
+                 (let ((payload (if (and (fx= (fxand (st/TpmNv-attrs n) (st/NV-NT-MASK)) (st/NV-NT-COUNTER))
+                                         (fx= sz-r 8) (fx= off 0))
+                                  (st/wr64 (st/TpmNv-counter-val n))
+                                  (sub (st/TpmNv-data n) off (fx+ off sz-r)))))
+                   (ops/cmd-ok dev nv cc auth "" (cat (st/wr16 sz-r) payload) nil))))))))))
+
+  ;; Handle TPM2_NV_Write.
+  (def- cmd-nv-write ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                      (auth st/TpmAuth) (params str)) -> ops/CmdRes !ffi
+    (let ((idx (st/find-nv-slot nv h1)))
+      (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE))
+        (let* ((n (at (st/TpmNvState-nvs nv) idx))
+               (attrs (st/TpmNv-attrs n)))
+          (cond
+            ((not (fx= (fxand attrs (st/NV-WRITELOCKED)) 0)) (ops/cmd-err dev nv (st/RC-NV-LOCKED)))
+            ((fx= (fxand attrs (st/NV-NT-MASK)) (st/NV-NT-COUNTER))
+             (ops/cmd-err dev nv (st/RC-NV-AUTHORIZATION)))
+            (t
+             (let ((arc (check-nv-auth dev n h0 cc auth
+                                       (st/NV-OWNERWRITE) (st/NV-AUTHWRITE) (st/NV-POLICYWRITE))))
+               (cond
+                 ((not (fx= arc 0)) (ops/cmd-err dev nv arc))
+                 ((fx< (len params) 4) (ops/cmd-err dev nv (st/RC-COMMAND-SIZE)))
+                 (t
+                  (let ((dlen (st/be16 params 0)) (plen (len params)))
+                    (if (fx> (fx+ 2 (fx+ dlen 2)) plen)
+                      (ops/cmd-err dev nv (st/RC-SIZE))
+                      (let ((off (st/be16 params (fx+ 2 dlen)))
+                            (dsz (st/TpmNv-data-size n)))
+                        (if (fx> (fx+ off dlen) dsz)
+                          (ops/cmd-err dev nv (st/RC-NV-RANGE))
+                          (let* ((old (st/TpmNv-data n))
+                                 (cur (if (fx< (len old) dsz) (cat old (st/zeros-str (fx- dsz (len old)))) old))
+                                 (nd (cat (sub cur 0 off) (sub params 2 (fx+ 2 dlen)) (sub cur (fx+ off dlen) dsz)))
+                                 (n1 (st/TpmNv-with-attrs (st/TpmNv-with-data n nd) (fxor attrs (st/NV-WRITTEN))))
+                                 (nv1 (st/TpmNvState-with-nvs nv (st/set-nv (st/TpmNvState-nvs nv) idx n1))))
+                            (ops/cmd-ok dev nv1 cc auth "" "" t)))))))))))))))
+
+  ;; Handle TPM2_NV_Increment (monotonic counter initialized from nv_counter_base + 1).
+  (def- cmd-nv-increment ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                          (auth st/TpmAuth)) -> ops/CmdRes !ffi
+    (let ((idx (st/find-nv-slot nv h1)))
+      (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE))
+        (let* ((n (at (st/TpmNvState-nvs nv) idx))
+               (attrs (st/TpmNv-attrs n)))
+          (cond
+            ((not (fx= (fxand attrs (st/NV-NT-MASK)) (st/NV-NT-COUNTER)))
+             (ops/cmd-err dev nv (st/RC-VALUE)))
+            ((not (fx= (fxand attrs (st/NV-WRITELOCKED)) 0)) (ops/cmd-err dev nv (st/RC-NV-LOCKED)))
+            (t
+             (let ((arc (check-nv-auth dev n h0 cc auth
+                                       (st/NV-OWNERWRITE) (st/NV-AUTHWRITE) (st/NV-POLICYWRITE))))
+               (if (not (fx= arc 0)) (ops/cmd-err dev nv arc)
+                 (let* ((uninit (fx= (fxand attrs (st/NV-WRITTEN)) 0))
+                        (cbase (if uninit (fx+ (st/TpmNvState-nv-counter-base nv) 1)
+                                 (st/TpmNvState-nv-counter-base nv)))
+                        (cval (if uninit cbase (fx+ (st/TpmNv-counter-val n) 1)))
+                        (c8 (st/wr64 cval))
+                        (old (st/TpmNv-data n))
+                        (nd (if (fx> (len old) 8) (cat c8 (sub old 8 (len old))) c8))
+                        (n1 (st/TpmNv-with-attrs
+                              (st/TpmNv-with-data (st/TpmNv-with-counter-val n cval) nd)
+                              (fxor attrs (st/NV-WRITTEN))))
+                        (nv1 (st/TpmNvState-with-nvs
+                               (st/TpmNvState-with-nv-counter-base nv cbase)
+                               (st/set-nv (st/TpmNvState-nvs nv) idx n1))))
+                   (ops/cmd-ok dev nv1 cc auth "" "" t))))))))))
+
+  ;; Handle TPM2_NV_WriteLock.
+  (def- cmd-nv-writelock ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                          (auth st/TpmAuth)) -> ops/CmdRes !ffi
+    (let ((idx (st/find-nv-slot nv h1)))
+      (if (fx< idx 0) (ops/cmd-err dev nv (st/RC-HANDLE))
+        (let* ((n (at (st/TpmNvState-nvs nv) idx))
+               (attrs (st/TpmNv-attrs n)))
+          (if (or (not (st/TpmAuth-has-sess auth)) (fx= (fxand attrs (st/NV-WRITEDEFINE)) 0))
+            (ops/cmd-err dev nv (st/RC-NV-AUTHORIZATION))
+            (let ((arc (check-nv-auth dev n h0 cc auth
+                                      (st/NV-OWNERWRITE) (st/NV-AUTHWRITE) (st/NV-POLICYWRITE))))
+              (if (not (fx= arc 0)) (ops/cmd-err dev nv arc)
+                (let* ((n1 (st/TpmNv-with-attrs n (fxor attrs (st/NV-WRITELOCKED))))
+                       (nv1 (st/TpmNvState-with-nvs nv (st/set-nv (st/TpmNvState-nvs nv) idx n1))))
+                  (ops/cmd-ok dev nv1 cc auth "" "" t)))))))))
+
+  ;; Verify optional session authorization area; returns AuthRes.
+  (def- parse-and-verify-auth ((dev st/TpmDev) (nv st/TpmNvState) (cmd str) (pos i64)
+                               (cc i64) (nh i64) (h0 i64) (h1 i64) (has-sess bool)) -> AuthRes
+    (let ((clen (len cmd)))
+      (cond
+        ((not has-sess)
+         (make-AuthRes 0 dev (st/make-TpmAuth nil -1 0) (sub cmd pos clen)))
+        ((fx> (fx+ pos 4) clen)
+         (make-AuthRes (st/RC-COMMAND-SIZE) dev (st/make-TpmAuth nil -1 0) ""))
+        (t
+         (let ((asz (st/be32 cmd pos))
+               (p0 (fx+ pos 4)))
+           (if (or (fx< asz 9) (fx> (fx+ p0 asz) clen))
+             (make-AuthRes (st/RC-COMMAND-SIZE) dev (st/make-TpmAuth nil -1 0) "")
+             (let* ((ah (st/be32 cmd p0))
+                    (nlen (st/be16 cmd (fx+ p0 4)))
+                    (aend (fx+ p0 asz)))
+               (if (or (fx> nlen 32) (fx> (fx+ p0 (fx+ 9 nlen)) aend))
+                 (make-AuthRes (st/RC-SIZE) dev (st/make-TpmAuth nil -1 0) "")
+                 (let* ((nc (sub cmd (fx+ p0 6) (fx+ p0 (fx+ 6 nlen))))
+                        (sattrs (byte cmd (fx+ p0 (fx+ 6 nlen))))
+                        (hlen (st/be16 cmd (fx+ p0 (fx+ 7 nlen))))
+                        (hstart (fx+ p0 (fx+ 9 nlen))))
+                   (if (or (fx> hlen 32) (fx> (fx+ hstart hlen) aend))
+                     (make-AuthRes (st/RC-SIZE) dev (st/make-TpmAuth nil -1 0) "")
+                     (let ((chmac (sub cmd hstart (fx+ hstart hlen)))
+                           (params (sub cmd aend clen)))
+                       (if (fx= ah (st/RS-PW))
+                         (if (not (fx= hlen 0))
+                           (make-AuthRes (st/RC-AUTH-FAIL) dev (st/make-TpmAuth t -1 sattrs) "")
+                           (make-AuthRes 0 dev (st/make-TpmAuth t -1 sattrs) params))
+                         (let ((si (st/find-sess-slot dev ah)))
+                           (if (fx< si 0)
+                             (make-AuthRes (st/RC-HANDLE) dev (st/make-TpmAuth t -1 sattrs) "")
+                             (let* ((s0 (at (st/TpmDev-sessions dev) si))
+                                    (nc32 (if (fx> nlen 0) (cat nc (st/zeros-str (fx- 32 nlen)))
+                                            (st/TpmSess-nonce-caller s0)))
+                                    (s1 (st/TpmSess-with-nonce-caller s0 nc32))
+                                    (dev1 (st/TpmDev-with-sessions dev (st/set-sess (st/TpmDev-sessions dev) si s1)))
+                                    (auth (st/make-TpmAuth t si sattrs)))
+                               (cond
+                                 ((not (fx= (st/TpmSess-sess-type s1) (st/SE-HMAC)))
+                                  (make-AuthRes 0 dev1 auth params))
+                                 ((not (fx= hlen 32))
+                                  (make-AuthRes (st/RC-AUTH-FAIL) dev1 auth ""))
+                                 (t
+                                  (let* ((hn0 (if (fx>= nh 1) (st/handle-name dev1 nv h0) ""))
+                                         (hn1 (if (fx>= nh 2) (st/handle-name dev1 nv h1) ""))
+                                         (cph (sha256 (cat (st/wr32 cc) hn0 hn1 params)))
+                                         (exp (hmac-sha256 "" (cat cph nc32 (st/TpmSess-nonce-tpm s1) (bytes-byte sattrs)))))
+                                    (if (st/ct-eq-bytes exp chmac)
+                                      (make-AuthRes 0 dev1 auth params)
+                                      (make-AuthRes (st/RC-BAD-AUTH) dev1 auth ""))))))))))))))))))))
+
+  ;; Dispatch a validated command code to its handler.
+  (def- dispatch-cc ((dev st/TpmDev) (nv st/TpmNvState) (cc i64) (h0 i64) (h1 i64)
+                     (auth st/TpmAuth) (params str)) -> ops/CmdRes !ffi
+    (cond
+      ((fx= cc (CC-STARTUP)) (ops/cmd-startup dev nv cc auth params))
+      ((fx= cc (CC-GET-CAPABILITY)) (ops/cmd-get-capability dev nv cc auth params))
+      ((fx= cc (CC-GET-RANDOM)) (ops/cmd-get-random dev nv cc auth params))
+      ((fx= cc (CC-START-AUTH-SESSION)) (ops/cmd-start-auth-session dev nv cc auth params))
+      ((fx= cc (CC-FLUSH-CONTEXT)) (ops/cmd-flush-context dev nv cc params))
+      ((fx= cc (CC-POLICY-PCR)) (ops/cmd-policy-pcr dev nv cc h0 auth params))
+      ((fx= cc (CC-POLICY-SECRET)) (ops/cmd-policy-secret dev nv cc h0 h1 auth))
+      ((fx= cc (CC-POLICY-AUTHVALUE)) (ops/cmd-policy-authvalue dev nv cc h0 auth))
+      ((fx= cc (CC-POLICY-COMMANDCODE)) (ops/cmd-policy-commandcode dev nv cc h0 auth params))
+      ((fx= cc (CC-POLICY-OR)) (ops/cmd-policy-or dev nv cc h0 auth params))
+      ((fx= cc (CC-POLICY-GET-DIGEST)) (ops/cmd-policy-get-digest dev nv cc h0 auth))
+      ((fx= cc (CC-CREATE-PRIMARY)) (ops/cmd-create-primary dev nv cc h0 auth params))
+      ((fx= cc (CC-CREATE)) (ops/cmd-create dev nv cc h0 auth params))
+      ((fx= cc (CC-LOAD)) (ops/cmd-load dev nv cc h0 auth params))
+      ((fx= cc (CC-READ-PUBLIC)) (ops/cmd-read-public dev nv cc h0 auth))
+      ((fx= cc (CC-UNSEAL)) (ops/cmd-unseal dev nv cc h0 auth))
+      ((fx= cc (CC-EVICT-CONTROL)) (ops/cmd-evict-control dev nv cc h0 h1 auth params))
+      ((fx= cc (CC-NV-DEFINE-SPACE)) (cmd-nv-define-space dev nv cc h0 auth params))
+      ((fx= cc (CC-NV-UNDEFINE-SPACE)) (cmd-nv-undefine-space dev nv cc h0 h1 auth))
+      ((fx= cc (CC-NV-READPUBLIC)) (cmd-nv-readpublic dev nv cc h0 auth))
+      ((fx= cc (CC-NV-READ)) (cmd-nv-read dev nv cc h0 h1 auth params))
+      ((fx= cc (CC-NV-WRITE)) (cmd-nv-write dev nv cc h0 h1 auth params))
+      ((fx= cc (CC-NV-INCREMENT)) (cmd-nv-increment dev nv cc h0 h1 auth))
+      ((fx= cc (CC-NV-WRITELOCK)) (cmd-nv-writelock dev nv cc h0 h1 auth))
+      ((fx= cc (CC-PCR-EXTEND)) (ops/cmd-pcr-extend dev nv cc h0 auth params))
+      ((fx= cc (CC-PCR-READ)) (ops/cmd-pcr-read dev nv cc auth params))
+      (t (ops/cmd-err dev nv (st/RC-COMMAND-CODE)))))
+
+  ;; Parse and execute one raw TPM 2.0 CRB command frame against dev and working nv snapshot.
+  (def- exec-cmd ((dev st/TpmDev) (nv st/TpmNvState) (cmd str)) -> ops/CmdRes !ffi
+    (let ((clen (len cmd)))
+      (if (fx< clen 10)
+        (ops/cmd-err dev nv (st/RC-COMMAND-SIZE))
+        (let ((tag (st/be16 cmd 0)) (sz (st/be32 cmd 2)) (cc (st/be32 cmd 6)))
+          (if (or (not (fx= sz clen))
+                  (and (not (fx= tag (st/ST-NO-SESSIONS))) (not (fx= tag (st/ST-SESSIONS)))))
+            (ops/cmd-err dev nv (st/RC-COMMAND-SIZE))
+            (let ((nh (cmd-nhandles cc)))
+              (cond
+                ((fx< nh 0) (ops/cmd-err dev nv (st/RC-COMMAND-CODE)))
+                ((fx> (fx+ 10 (fxshl nh 2)) clen) (ops/cmd-err dev nv (st/RC-COMMAND-SIZE)))
+                (t
+                 (let* ((h0 (if (fx>= nh 1) (st/be32 cmd 10) 0))
+                        (h1 (if (fx>= nh 2) (st/be32 cmd 14) 0))
+                        (pos (fx+ 10 (fxshl nh 2)))
+                        (ar (parse-and-verify-auth dev nv cmd pos cc nh h0 h1 (fx= tag (st/ST-SESSIONS))))
+                        (arc (AuthRes-rc ar))
+                        (dev1 (AuthRes-dev ar)))
+                   (cond
+                     ((not (fx= arc 0)) (ops/cmd-err dev1 nv arc))
+                     ((and (not (fx= cc (CC-STARTUP))) (not (st/TpmDev-started dev1)))
+                      (ops/cmd-err dev1 nv (st/RC-INITIALIZE)))
+                     ((and (st/TpmDev-dirsync-indeterminate dev1) (dirsync-blocked-cc-p cc))
+                      (ops/cmd-err dev1 nv (st/RC-FAILURE)))
+                     (t (dispatch-cc dev1 nv cc h0 h1 (AuthRes-auth ar) (AuthRes-params ar)))))))))))))
+
+  ;; Narrow a bounded exact int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Load existing persisted AOSVTPM1 file (if any) via C shim and initialize TpmDev, or nil on error.
+  (def tpm-init-dev ((has-seed bool) (seed str) (tamper bool)) -> (? st/TpmDev) !ffi
+    (let ((meta (ffi-alloc-buf 16)))
+      (if (= meta 0)
+        nil
+        (let* ((rc (c-vtpm-load-raw meta (ffi-ptr-add meta 8)))
+               (ptr (ffi-read-ptr meta 0))
+               (n (ffi-read-i64 meta 8)))
+          (ffi-free-buf meta 16)
+          (cond
+            ((fx= rc 1) (st/fresh-tpm-dev (st/empty-nv-state) has-seed seed tamper))
+            ((not (fx= rc 0)) nil)
+            (t
+             (let* ((n-fx (as-fx n))
+                    (raw (ffi-read-str ptr n-fx))
+                    (_ (c-free-buf ptr))
+                    (nv (st/decode-nv-state raw)))
+               (if (null nv) nil (st/fresh-tpm-dev nv has-seed seed tamper)))))))))
+
+  ;; Execute one queued vTPM CRB request with atomic 3-barrier persistence and M1 session rollback.
+  (def tpm-handle-request ((dev st/TpmDev) (cmd str)) -> TpmReqRes !ffi
+    (let* ((res (exec-cmd dev (st/TpmDev-durable-nv dev) cmd))
+           (rsp0 (ops/CmdRes-rsp res))
+           (dev1 (ops/CmdRes-dev res))
+           (nv1 (ops/CmdRes-nv res))
+           (mut (ops/CmdRes-mutated res)))
+      (cond
+        ((not mut)
+         (let ((rsp (if (fx> (len rsp0) 3968) (st/build-err (st/RC-FAILURE)) rsp0)))
+           (make-TpmReqRes rsp dev1)))
+        ((st/TpmDev-dirsync-indeterminate dev1)
+         (make-TpmReqRes (st/build-err (st/RC-FAILURE))
+                         (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev))))
+        (t
+         (let* ((nv2 (st/TpmNvState-with-rng-ctr
+                       (st/TpmNvState-with-durable-seq nv1 (fx+ (st/TpmNvState-durable-seq nv1) 1))
+                       (st/TpmDev-live-rng-ctr dev1)))
+                (blob (st/encode-nv-state nv2))
+                (blen (len blob))
+                (buf (ffi-alloc-buf blen)))
+           (if (= buf 0)
+             (make-TpmReqRes (st/build-err (st/RC-FAILURE))
+                             (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev)))
+             (progn
+               (ffi-write-bytes buf blen blob)
+               (let ((prc (c-vtpm-persist buf blen)))
+                 (ffi-zeroize! buf blen)
+                 (ffi-free-buf buf blen)
+                 (cond
+                   ((fx= prc 0)
+                    (let ((rsp (if (fx> (len rsp0) 3968) (st/build-err (st/RC-FAILURE)) rsp0)))
+                      (make-TpmReqRes rsp (st/TpmDev-with-durable-nv dev1 nv2))))
+                   ((fx= prc -2)
+                    (make-TpmReqRes (st/build-err (st/RC-FAILURE))
+                                    (st/TpmDev-with-dirsync-indeterminate
+                                      (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev))
+                                      t)))
+                   (t
+                    (make-TpmReqRes (st/build-err (st/RC-FAILURE))
+                                    (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev))))))))))))))

@@ -1,0 +1,108 @@
+;;; Pure-Alien host-side VirtIO-Net wire responder (L2 echo and Capstone static-MAC IPv4/UDP peer).
+
+(module kvm_unified_wire
+  (export WireOut make-WireOut WireOut-reply WireOut-rx-inc process-host-frame)
+
+  ;; Result of handling one host-end VirtIO-Net frame (reply bytes and UDP rx increment).
+  (struct WireOut (reply str) (rx-inc i64))
+
+  ;; Return the pinned 6-byte static peer MAC (02:41:4f:53:00:01) for CAPSTONE-KVM-V1.
+  (def- peer-mac () -> str
+    (cat (bytes-byte 2) (bytes-byte 65) (bytes-byte 79)
+         (bytes-byte 83) (bytes-byte 0) (bytes-byte 1)))
+
+  ;; Read an unsigned big-endian 16-bit integer from s at offset off.
+  (def- rd-be16 ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Encode an unsigned big-endian 16-bit integer as 2 raw bytes.
+  (def- wr-be16 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Fold a 32-bit one's-complement sum into a 16-bit Internet checksum.
+  (def- csum-fold ((sum i64)) -> i64
+    (if (fx> (fxshr sum 16) 0)
+      (csum-fold (fx+ (fxand sum 65535) (fxshr sum 16)))
+      (fxand (fxxor sum 65535) 65535)))
+
+  ;; Sum big-endian 16-bit words across s[i..end), plus any trailing odd byte padded with 0.
+  (def- sum-words ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i end) acc)
+      ((fx= (fx+ i 1) end) (fx+ acc (fxshl (byte s i) 8)))
+      (t (sum-words s (fx+ i 2) end (fx+ acc (rd-be16 s i))))))
+
+  ;; Compute IPv4 header checksum over the 20-byte header at s[off..off+20).
+  (def- ipv4-hdr-csum ((s str) (off i64)) -> i64
+    (csum-fold (sum-words s off (fx+ off 20) 0)))
+
+  ;; Compute UDP/IPv4 pseudo-header + UDP datagram checksum sum.
+  (def- udp-v4-sum ((src-ip str) (dst-ip str) (udp str) (off i64) (ulen i64)) -> i64
+    (let ((pseudo (fx+ (fx+ (rd-be16 src-ip 0) (rd-be16 src-ip 2))
+                       (fx+ (rd-be16 dst-ip 0) (fx+ (rd-be16 dst-ip 2) (fx+ 17 ulen))))))
+      (sum-words udp off (fx+ off ulen) pseudo)))
+
+  ;; Validate an incoming UDP/IPv4 checksum (0 means checksum omitted per RFC 768).
+  (def- udp-v4-csum-valid-p ((src-ip str) (dst-ip str) (f str) (uoff i64) (ulen i64)) -> bool
+    (if (fx= (rd-be16 f (fx+ uoff 6)) 0)
+      t
+      (fx= (csum-fold (udp-v4-sum src-ip dst-ip f uoff ulen)) 0)))
+
+  ;; Build the 90-byte static-MAC IPv4/UDP receipt reply for a validated AOSREQ1 frame.
+  (def- build-udp-reply ((f str) (peer-ip str) (peer-port i64) (src-port i64)
+                         (seq i64) (op-id str) (payload str)) -> str
+    (let* ((guest-ip (sub f 26 30))
+           (digest (sha256 payload))
+           (eth (cat (sub f 6 12) (peer-mac) (bytes-byte 8) (bytes-byte 0)))
+           (ip-no-csum (cat (bytes-byte 69) (bytes-byte 0) (wr-be16 76)
+                            (wr-be16 (fxand seq 65535)) (bytes-byte 64) (bytes-byte 0)
+                            (bytes-byte 64) (bytes-byte 17) (bytes-byte 0) (bytes-byte 0)
+                            peer-ip guest-ip))
+           (ics (ipv4-hdr-csum ip-no-csum 0))
+           (ip-hdr (cat (sub ip-no-csum 0 10) (wr-be16 ics) (sub ip-no-csum 12 20)))
+           (udp-no-csum (cat (wr-be16 peer-port) (wr-be16 src-port) (wr-be16 56)
+                             (bytes-byte 0) (bytes-byte 0) "AOSRCPT1" op-id digest))
+           (ucs0 (csum-fold (udp-v4-sum peer-ip guest-ip udp-no-csum 0 56)))
+           (ucs (if (fx= ucs0 0) 65535 ucs0))
+           (udp-pkt (cat (sub udp-no-csum 0 6) (wr-be16 ucs) (sub udp-no-csum 8 56))))
+      (cat eth ip-hdr udp-pkt)))
+
+  ;; Validate and respond to one Capstone static-MAC IPv4/UDP frame; returns WireOut.
+  (def- handle-udp-peer ((f str) (peer-ip str) (peer-port i64) (silent bool) (udp-seq i64))
+    -> WireOut
+    (let ((n (len f)))
+      (if (or (fx< n 58) (fx> n 2048)
+              (not (equal (sub f 0 6) (peer-mac)))
+              (not (fx= (byte f 12) 8)) (not (fx= (byte f 13) 0))
+              (not (fx= (byte f 14) 69)) (not (fx= (byte f 23) 17))
+              (not (fx= (fxor (fxand (byte f 20) 63) (byte f 21)) 0)))
+        (make-WireOut "" 0)
+        (let ((ip-len (rd-be16 f 16)))
+          (if (or (fx< ip-len 44) (fx> ip-len 1428) (fx> (fx+ 14 ip-len) n)
+                  (not (fx= (ipv4-hdr-csum f 14) 0))
+                  (not (equal (sub f 30 34) peer-ip)))
+            (make-WireOut "" 0)
+            (let ((src-port (rd-be16 f 34))
+                  (dst-port (rd-be16 f 36))
+                  (udp-len (rd-be16 f 38)))
+              (if (or (not (fx= dst-port peer-port))
+                      (fx< udp-len 24) (fx> udp-len 1408)
+                      (not (fx= udp-len (fx- ip-len 20)))
+                      (not (udp-v4-csum-valid-p (sub f 26 30) (sub f 30 34) f 34 udp-len))
+                      (not (equal (sub f 42 50) (cat "AOSREQ1" (bytes-byte 0)))))
+                (make-WireOut "" 0)
+                (let ((seq (fx+ udp-seq 1)))
+                  (if silent
+                    (make-WireOut "" 1)
+                    (make-WireOut (build-udp-reply f peer-ip peer-port src-port seq
+                                                   (sub f 50 58) (sub f 58 (fx+ 34 udp-len)))
+                                  1))))))))))
+
+  ;; Process one frame received from host socketpair sv[1]; returns WireOut.
+  (def process-host-frame ((f str) (net-echo bool) (net-udp-peer bool)
+                           (peer-ip str) (peer-port i64) (silent bool) (udp-seq i64)) -> WireOut
+    (cond
+      ((fx< (len f) 14) (make-WireOut "" 0))
+      (net-udp-peer (handle-udp-peer f peer-ip peer-port silent udp-seq))
+      (net-echo (make-WireOut (cat (sub f 6 12) (sub f 0 6) (sub f 12 (len f))) 0))
+      (t (make-WireOut "" 0)))))
