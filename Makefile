@@ -1533,10 +1533,11 @@ verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/swiss_map/SwissMapProof.lean; \
 	./bench/verify/swiss_map/test-swiss-mutants.aln --lean "$$LEAN_BIN"
 
-# Checked Wasm32 & HPACK/HTTP/2 wire codec Lean 4.36.0 files (47-root mechanical alien-lean extraction + wire proofs; referenced by verify-wire-checked).
+# Checked Wasm32 & HPACK/HTTP/2 wire codec Lean 4.36.0 files (55-root mechanical alien-lean extraction + wire proofs; referenced by verify-wire-checked).
 WIRE_CHECKED_LEAN_FILES := bench/verify/wire_checked/WireCheckedExtracted.lean bench/verify/wire_checked/WireCheckedProof.lean
 
-# Verify lib/wasm_checked and lib/hpack_checked Lean 4.36.0 proofs (zero-drift 47-root extraction + Wasm LEB128/header/section/emitter & HPACK/HTTP/2 frame/padding/dyn-table theorems + 35 real-production mutants).
+# Verify lib/wasm_checked and lib/hpack_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + Wasm LEB128/header/UTF-8/section/emitter & HPACK/HTTP/2 frame/padding/SETTINGS/dyn-table theorems + 47 real-production mutants).
+WIRE_MUTANT_JOBS ?= 8
 verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -1552,7 +1553,7 @@ verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	./bench/verify/wire_checked/check-wire-extraction.aln --check; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wire_checked/WireCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wire_checked/WireCheckedProof.lean; \
-	./bench/verify/wire_checked/test-wire-mutants.aln --lean "$$LEAN_BIN" --jobs 8
+	./bench/verify/wire_checked/test-wire-mutants.aln --lean "$$LEAN_BIN" --jobs $(WIRE_MUTANT_JOBS)
 
 # Alien TV Stage-3 x86-64 subset semantics & packed ELF64 Lean 4.36.0 files (referenced by verify-tv-x86 and check-test-hygiene).
 TV_X86_LEAN_FILES := bench/verify/tv/x86/X64Syntax.lean bench/verify/tv/x86/X64Decode.lean \
