@@ -1140,6 +1140,216 @@
       (chk "single-buf-bad-utf8-4attr-parity" (fast-matches-slow-span-p sp-bad-utf8))
       (chk "single-buf-dup-key-4attr-parity" (fast-matches-slow-span-p sp-dup-key)))))
 
+;; Helper reconstructing f64 from raw unsigned (hi32, lo32) words without BigInt.
+(def- f64-from-u32s ((hi i64) (lo i64)) -> f64
+  (bytes-f64-at (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) lo) hi)) 0))
+
+;; Helper asserting that recording f64(hi, lo) into a fresh ExponentialHistogram at scale lands in bucket want-idx.
+(def- exp-idx-eq-p ((scale i64) (hi i64) (lo i64) (want-idx i64)) -> bool
+  (match (met/otel-exp-hist-new 160 scale 0.0)
+    ((res/Err _) nil)
+    ((res/Ok h0)
+     (let ((h1 (met/otel-exp-hist-record h0 (f64-from-u32s hi lo))))
+       (fx= (met/expbucketstore-offset (met/exphiststate-pos h1)) want-idx)))))
+
+;; Verify 32-bit OtelU64 limb masking across proto_wire, proto_json, and metrics + high-precision ExpHistogram mapping.
+(def- test-u64-limb-masking-and-exp-hist-precision () -> bool
+  (let* ((d-hi (fxshl 1 35))
+         (d-lo (fxshl 1 40))
+         (u-clean (pw/make-otelu64 400000000 12345))
+         (u-dirty (pw/make-otelu64 (fxor d-hi 400000000) (fxor d-lo 12345)))
+         (u-neg (pw/make-otelu64 -1 -1))
+         (u-min-dirty (pw/make-otelu64 (fxor d-hi 2147483648) d-lo))
+         (u-max-dirty (pw/make-otelu64 (fxor d-hi 2147483647) (fxor d-lo 4294967295)))
+         (u-bit31 (pw/make-otelu64 2147483648 2147483648))
+         (u-bit0 (pw/make-otelu64 1 1))
+         ;; Dirty double bits for 1.5, -1.5, +Inf, -Inf, and sNaN
+         (d-pos (met/otel-f64-to-u64 1.5))
+         (d-pos-dirty (pw/make-otelu64 (fxor d-hi (pw/otelu64-hi32 d-pos)) (fxor d-lo (pw/otelu64-lo32 d-pos))))
+         (d-neg (met/otel-f64-to-u64 -1.5))
+         (d-neg-dirty (pw/make-otelu64 (fxor (fxshl -1 32) (pw/otelu64-hi32 d-neg)) (fxor (fxshl -1 32) (pw/otelu64-lo32 d-neg))))
+         (d-pinf (pw/make-otelu64 2146435072 0))
+         (d-pinf-dirty (pw/make-otelu64 (fxor d-hi 2146435072) d-lo))
+         (d-ninf (pw/make-otelu64 4293918720 0))
+         (d-ninf-dirty (pw/make-otelu64 (fxor d-hi 4293918720) d-lo))
+         (d-snan (pw/make-otelu64 2146435072 1))
+         (d-snan-dirty (pw/make-otelu64 (fxor d-hi 2146435072) (fxor d-lo 1)))
+         (tid16 (rep-str "a" 16 (strbuf-new 16)))
+         (sid8 (rep-str "b" 8 (strbuf-new 8)))
+         (pid0 (rep-str (bytes-byte 0) 8 (strbuf-new 8)))
+         (res0 (pw/make-otelresource (vec) 0))
+         (sc0 (pw/make-otelscope "t" "1" (vec) 0))
+         (mk-dbl-json
+           (lambda ((u pw/OtelU64)) -> str
+             (let ((sp (pw/make-otelrawspan tid16 sid8 pid0 0 nil nil 1 0 "" "" "d" u-clean u-clean 0 0 0
+                         (vec (pw/make-otelattr "x" (pw/OVDoubleBits u))) (vec) (vec))))
+               (pj/otel-json-encode-trace-request res0 sc0 (vec sp) ""))))
+         ;; Metrics canonical key dirty OtelU64 parity & 1024-byte overflow cap check
+         (k-i-clean (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (pw/make-otelu64 0 42))))))
+         (k-i-dhi (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (pw/make-otelu64 4294967296 42))))))
+         (k-i-dlo (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (pw/make-otelu64 0 4294967338))))))
+         (k-i-neg (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 u-neg)))))
+         (k-i-max (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (pw/make-otelu64 4294967295 4294967295))))))
+         (k-d-clean (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits d-pos)))))
+         (k-d-dirty (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits d-pos-dirty)))))
+         (k-b31 (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 u-bit31)))))
+         (k-b0 (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 u-bit0)))))
+         (k-zero (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVInt64 (pw/otel-u64-zero))))))
+         (k-neg-over
+           (met/otel-canonical-attr-key
+             (vec (pw/make-otelattr "a" (pw/OVStr (rep-str "x" 1003 (strbuf-new 1003))))
+                  (pw/make-otelattr "b" (pw/OVInt64 (pw/make-otelu64 -1000000 -1000000))))))
+         (k-dbl-neg-over
+           (met/otel-canonical-attr-key
+             (vec (pw/make-otelattr "a" (pw/OVStr (rep-str "x" 1003 (strbuf-new 1003))))
+                  (pw/make-otelattr "b" (pw/OVDoubleBits (pw/make-otelu64 -1000000 -1000000))))))
+         (j-dpos (funcall mk-dbl-json d-pos-dirty))
+         (j-dneg (funcall mk-dbl-json d-neg-dirty))
+         (j-pinf (funcall mk-dbl-json d-pinf-dirty))
+         (j-ninf (funcall mk-dbl-json d-ninf-dirty))
+         (j-snan (funcall mk-dbl-json d-snan-dirty))
+         ;; Exact 1024 B vs 1025 B canonical key boundary with OVInt64: "1:a=s997:<997>;1:b=i0:42;" = 10+997+10 = 1017;
+         ;; "1:a=s1003:<1003>;1:b=i0:42;" = 11+1003+10 = 1024; s1004 = 1025 -> "__overflow__"
+         (k-exact-1024
+           (met/otel-canonical-attr-key
+             (vec (pw/make-otelattr "a" (pw/OVStr (rep-str "x" 1003 (strbuf-new 1003))))
+                  (pw/make-otelattr "b" (pw/OVInt64 (pw/make-otelu64 0 42))))))
+         (k-exact-1025
+           (met/otel-canonical-attr-key
+             (vec (pw/make-otelattr "a" (pw/OVStr (rep-str "x" 1004 (strbuf-new 1004))))
+                  (pw/make-otelattr "b" (pw/OVInt64 (pw/make-otelu64 0 42))))))
+         ;; Wire check: dirty zero zero_threshold omitted identically to clean zero in ExpHistogram
+         (eb0 (pw/make-otelexpbuckets 0 (vec)))
+         (ep-z (pw/make-otelexphistpoint (vec) u-clean u-clean (pw/otel-u64-zero) nil (pw/otel-u64-zero) 0 (pw/otel-u64-zero)
+                 (pw/otel-u64-zero) eb0 eb0 nil (pw/otel-u64-zero) nil (pw/otel-u64-zero)))
+         (ep-dz (pw/make-otelexphistpoint (vec) u-clean u-clean (pw/otel-u64-zero) nil (pw/otel-u64-zero) 0 (pw/otel-u64-zero)
+                  (pw/make-otelu64 4294967296 0) eb0 eb0 nil (pw/otel-u64-zero) nil (pw/otel-u64-zero)))
+         (mw-z (pw/otel-pb-encode-metrics-request res0 sc0 (vec (pw/make-otelwiremetric "m" "" "" (pw/OMExpHistogram (vec ep-z) 2))) ""))
+         (mw-dz (pw/otel-pb-encode-metrics-request res0 sc0 (vec (pw/make-otelwiremetric "m" "" "" (pw/OMExpHistogram (vec ep-dz) 2))) "")))
+    (and
+      ;; 1. otel-u64-nonzero-p 32-bit limb masking
+      (chk "u64-nz-dirty-hi-zero" (not (pw/otel-u64-nonzero-p (pw/make-otelu64 4294967296 0))))
+      (chk "u64-nz-dirty-lo-zero" (not (pw/otel-u64-nonzero-p (pw/make-otelu64 0 4294967296))))
+      (chk "u64-nz-dirty-both-zero" (not (pw/otel-u64-nonzero-p (pw/make-otelu64 4294967296 4294967296))))
+      (chk "u64-nz-neg-mult-zero" (not (pw/otel-u64-nonzero-p (pw/make-otelu64 -4294967296 -4294967296))))
+      (chk "u64-nz-bit0-lo" (pw/otel-u64-nonzero-p (pw/make-otelu64 0 1)))
+      (chk "u64-nz-bit0-hi" (pw/otel-u64-nonzero-p (pw/make-otelu64 1 0)))
+      (chk "u64-nz-bit31-hi" (pw/otel-u64-nonzero-p (pw/make-otelu64 2147483648 0)))
+      (chk "u64-nz-bit31-lo" (pw/otel-u64-nonzero-p (pw/make-otelu64 0 2147483648)))
+      (chk "u64-nz-dirty-plus1" (and (pw/otel-u64-nonzero-p (pw/make-otelu64 4294967297 0))
+                                     (pw/otel-u64-nonzero-p (pw/make-otelu64 0 4294967297))))
+      (chk "u64-nz-exphist-zero-thresh-wire" (equal mw-z mw-dz))
+      ;; 2. proto_json OtelU64 masking & double bits safety
+      (chk "json-udec-dirty" (equal (pj/otel-u64-to-udec u-dirty) "1717986918400012345"))
+      (chk "json-udec-neg" (equal (pj/otel-u64-to-udec u-neg) "18446744073709551615"))
+      (chk "json-udec-dirty-zero" (equal (pj/otel-u64-to-udec (pw/make-otelu64 4294967296 4294967296)) "0"))
+      (chk "json-udec-bit31" (equal (pj/otel-u64-to-udec u-bit31) "9223372039002259456"))
+      (chk "json-udec-bit0" (equal (pj/otel-u64-to-udec u-bit0) "4294967297"))
+      (chk "json-sdec-dirty" (equal (pj/otel-u64-to-sdec u-dirty) "1717986918400012345"))
+      (chk "json-sdec-neg" (equal (pj/otel-u64-to-sdec u-neg) "-1"))
+      (chk "json-sdec-int64-min-dirty" (equal (pj/otel-u64-to-sdec u-min-dirty) "-9223372036854775808"))
+      (chk "json-sdec-int64-max-dirty" (equal (pj/otel-u64-to-sdec u-max-dirty) "9223372036854775807"))
+      (chk "json-dbl-dirty-pos" (and (equal j-dpos (funcall mk-dbl-json d-pos))
+                                     (fx>= (string-find j-dpos "\"doubleValue\":1.5}" 0) 0)))
+      (chk "json-dbl-dirty-neg" (and (equal j-dneg (funcall mk-dbl-json d-neg))
+                                     (fx>= (string-find j-dneg "\"doubleValue\":-1.5}" 0) 0)))
+      (chk "json-dbl-dirty-pinf" (and (equal j-pinf (funcall mk-dbl-json d-pinf))
+                                      (fx>= (string-find j-pinf "\"doubleValue\":\"Infinity\"}" 0) 0)))
+      (chk "json-dbl-dirty-ninf" (and (equal j-ninf (funcall mk-dbl-json d-ninf))
+                                      (fx>= (string-find j-ninf "\"doubleValue\":\"-Infinity\"}" 0) 0)))
+      (chk "json-dbl-dirty-snan" (and (equal j-snan (funcall mk-dbl-json d-snan))
+                                      (fx>= (string-find j-snan "\"doubleValue\":\"NaN\"}" 0) 0)))
+      ;; 3. metrics canonical key masking & hard 1024-byte cap
+      (chk "metrics-key-dirty-hi-eq" (equal k-i-dhi k-i-clean))
+      (chk "metrics-key-dirty-lo-eq" (equal k-i-dlo k-i-clean))
+      (chk "metrics-key-neg-eq-max" (equal k-i-neg k-i-max))
+      (chk "metrics-key-dbl-dirty-eq" (equal k-d-dirty k-d-clean))
+      (chk "metrics-key-bit31-exact" (and (equal k-b31 "1:a=i2147483648:2147483648;") (not (equal k-b31 k-zero))))
+      (chk "metrics-key-bit0-exact" (and (equal k-b0 "1:a=i1:1;") (not (equal k-b0 k-zero))))
+      (chk "metrics-key-neg-limb-cap" (equal k-neg-over "__overflow__"))
+      (chk "metrics-key-dbl-neg-limb-cap" (equal k-dbl-neg-over "__overflow__"))
+      (chk "metrics-key-exact-1024-kept" (and (not (equal k-exact-1024 "__overflow__")) (fx= (len k-exact-1024) 1024)))
+      (chk "metrics-key-exact-1025-overflow" (equal k-exact-1025 "__overflow__"))
+      ;; 4. ExponentialHistogram ~58-bit log2 bucket index precision across scales 1..20 (OTel <= 1-bucket error bound)
+      (chk "exphist-sc2-2pow1_4" (exp-idx-eq-p 2 1072891646 171030293 0))
+      (chk "exphist-sc3-2pow1_4" (exp-idx-eq-p 3 1072891646 171030293 1))
+      (chk "exphist-sc5-dd-t1-lo" (exp-idx-eq-p 5 1072975368 1617004845 10))
+      (chk "exphist-sc5-hi-sqrt2" (exp-idx-eq-p 5 1073160053 3907805043 16))
+      (chk "exphist-sc6-dd-p-lo" (exp-idx-eq-p 6 1073427362 3092190715 49))
+      (chk "exphist-sc7-dd-log2e-lo" (exp-idx-eq-p 7 1072871551 3504003472 29))
+      (chk "exphist-sc8-lo-sqrt2" (exp-idx-eq-p 8 1073123572 2979960121 127))
+      (chk "exphist-sc8-hi-sqrt2-m1" (exp-idx-eq-p 8 1073131602 4201977661 128))
+      (chk "exphist-sc8-hi-sqrt2-0" (exp-idx-eq-p 8 1073131602 4201977662 128))
+      (chk "exphist-sc10-lo-sqrt2" (exp-idx-eq-p 10 1073126578 4104678603 511))
+      (chk "exphist-sc10-hi-sqrt2-m1" (exp-idx-eq-p 10 1073128586 2252822420 512))
+      (chk "exphist-sc10-hi-sqrt2-0" (exp-idx-eq-p 10 1073128586 2252822421 512))
+      (chk "exphist-sc15-lo-sqrt2" (exp-idx-eq-p 15 1073127551 139372146 16383))
+      (chk "exphist-sc15-hi-sqrt2" (exp-idx-eq-p 15 1073127613 3302706554 16384))
+      (chk "exphist-sc20-lo-sqrt2" (exp-idx-eq-p 20 1073127581 1804406433 524287))
+      (chk "exphist-sc20-hi-sqrt2" (exp-idx-eq-p 20 1073127583 1634825175 524288))
+      (chk "exphist-sc20-1-plus-1ulp" (exp-idx-eq-p 20 1072693248 1 0))
+      (chk "exphist-sc20-1-minus-1ulp" (exp-idx-eq-p 20 1072693247 4294967295 -1))
+      (chk "exphist-sc20-2-minus-1ulp" (exp-idx-eq-p 20 1073741823 4294967295 1048575))
+      (chk "exphist-sc20-2-plus-1ulp" (exp-idx-eq-p 20 1073741824 1 1048576)))))
+
+;; Helper encoding a single-attribute OVDoubleBits span to JSON for limb-boundary checks.
+(def- encode-dbl-attr-json ((hi i64) (lo i64)) -> str
+  (let* ((u0 (pw/make-otelu64 400000000 12345))
+         (tid16 (rep-str "a" 16 (strbuf-new 16)))
+         (sid8 (rep-str "b" 8 (strbuf-new 8)))
+         (pid0 (rep-str (bytes-byte 0) 8 (strbuf-new 8)))
+         (res0 (pw/make-otelresource (vec) 0))
+         (sc0 (pw/make-otelscope "t" "1" (vec) 0))
+         (sp (pw/make-otelrawspan tid16 sid8 pid0 0 nil nil 1 0 "" "" "d" u0 u0 0 0 0
+               (vec (pw/make-otelattr "x" (pw/OVDoubleBits (pw/make-otelu64 hi lo)))) (vec) (vec))))
+    (pj/otel-json-encode-trace-request res0 sc0 (vec sp) "")))
+
+;; Helper building a 2-attribute canonical key with an L-byte string "a" and a second OtelVal "b".
+(def- cap-key-for ((str-len i64) (v pw/OtelVal)) -> str
+  (met/otel-canonical-attr-key
+    (vec (pw/make-otelattr "a" (pw/OVStr (rep-str "x" str-len (strbuf-new str-len))))
+         (pw/make-otelattr "b" v))))
+
+;; Verify single-limb mask boundaries (JSON doubles, canonical keys, 1024 B cap) and log2 series terms.
+(def- test-u64-limb-boundaries-and-exphist-terms () -> bool
+  (let* ((j-odd-hi (encode-dbl-attr-json 1072693249 0))
+         (j-tenth (encode-dbl-attr-json 1069128089 2576980378))
+         (kd-neg15 (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits (pw/make-otelu64 3220701184 0))))))
+         (kd-b32-hi (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits (pw/make-otelu64 5368184832 0))))))
+         (kd-tenth (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits (pw/make-otelu64 1069128089 2576980378))))))
+         (kd-b32-lo (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" (pw/OVDoubleBits (pw/make-otelu64 1073217536 4294967296))))))
+         (ki-hi-kept (cap-key-for 1003 (pw/OVInt64 (pw/make-otelu64 4294967296 42))))
+         (ki-lo-kept (cap-key-for 1003 (pw/OVInt64 (pw/make-otelu64 42 4294967296))))
+         (kd-hi-kept (cap-key-for 1003 (pw/OVDoubleBits (pw/make-otelu64 4294967296 42))))
+         (kd-lo-kept (cap-key-for 1003 (pw/OVDoubleBits (pw/make-otelu64 42 4294967296)))))
+    (and
+      ;; 1. JSON double bit-0 (hi) and bit-31 (lo) boundaries
+      (chk "json-dbl-hi-bit0" (fx>= (string-find j-odd-hi "\"doubleValue\":1.0000009536743164}" 0) 0))
+      (chk "json-dbl-lo-bit31-tenth" (fx>= (string-find j-tenth "\"doubleValue\":0.1}" 0) 0))
+      ;; 2. OVDoubleBits canonical key bit-31 and bit-32 boundaries on hi and lo
+      (chk "metrics-key-dbl-hi-bit31" (equal kd-neg15 "1:d=d3220701184:0;"))
+      (chk "metrics-key-dbl-hi-bit32" (equal kd-b32-hi "1:d=d1073217536:0;"))
+      (chk "metrics-key-dbl-lo-bit31" (equal kd-tenth "1:d=d1069128089:2576980378;"))
+      (chk "metrics-key-dbl-lo-bit32" (equal kd-b32-lo "1:d=d1073217536:0;"))
+      ;; 3. Single-limb 1024 B cap boundaries for OVInt64
+      (chk "cap-i64-hi-neg-over" (equal (cap-key-for 996 (pw/OVInt64 (pw/make-otelu64 -1000000 42))) "__overflow__"))
+      (chk "cap-i64-hi-b31-over" (equal (cap-key-for 997 (pw/OVInt64 (pw/make-otelu64 2147483653 5))) "__overflow__"))
+      (chk "cap-i64-hi-b32-kept" (and (not (equal ki-hi-kept "__overflow__")) (fx= (len ki-hi-kept) 1024)))
+      (chk "cap-i64-lo-neg-over" (equal (cap-key-for 996 (pw/OVInt64 (pw/make-otelu64 42 -1000000))) "__overflow__"))
+      (chk "cap-i64-lo-b31-over" (equal (cap-key-for 997 (pw/OVInt64 (pw/make-otelu64 5 2147483653))) "__overflow__"))
+      (chk "cap-i64-lo-b32-kept" (and (not (equal ki-lo-kept "__overflow__")) (fx= (len ki-lo-kept) 1024)))
+      ;; 4. Single-limb 1024 B cap boundaries for OVDoubleBits
+      (chk "cap-dbl-hi-neg-over" (equal (cap-key-for 996 (pw/OVDoubleBits (pw/make-otelu64 -1000000 42))) "__overflow__"))
+      (chk "cap-dbl-hi-b31-over" (equal (cap-key-for 997 (pw/OVDoubleBits (pw/make-otelu64 2147483653 5))) "__overflow__"))
+      (chk "cap-dbl-hi-b32-kept" (and (not (equal kd-hi-kept "__overflow__")) (fx= (len kd-hi-kept) 1024)))
+      (chk "cap-dbl-lo-neg-over" (equal (cap-key-for 996 (pw/OVDoubleBits (pw/make-otelu64 42 -1000000))) "__overflow__"))
+      (chk "cap-dbl-lo-b31-over" (equal (cap-key-for 997 (pw/OVDoubleBits (pw/make-otelu64 5 2147483653))) "__overflow__"))
+      (chk "cap-dbl-lo-b32-kept" (and (not (equal kd-lo-kept "__overflow__")) (fx= (len kd-lo-kept) 1024)))
+      ;; 5. ExponentialHistogram log2 series and reduction boundary checks
+      (chk "exphist-sc14-series-vlo-cross" (exp-idx-eq-p 14 1073130031 619759375 8230))
+      (chk "exphist-sc14-series-c23-sqrt2" (exp-idx-eq-p 14 1073194350 2547682314 9232))
+      (chk "exphist-sc20-series-c3-c5" (exp-idx-eq-p 20 1073219326 3235243042 615099)))))
+
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64
   (if (and (test-context-traceparent)
@@ -1153,6 +1363,8 @@
            (test-perf-audit-regressions)
            (test-round2-audit-regressions)
            (test-batch-cache-parity)
-           (test-single-buf-fresh-and-rollover))
+           (test-single-buf-fresh-and-rollover)
+           (test-u64-limb-masking-and-exp-hist-precision)
+           (test-u64-limb-boundaries-and-exphist-terms))
     0
     1))
