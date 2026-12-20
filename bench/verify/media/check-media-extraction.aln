@@ -1912,7 +1912,9 @@
          (runner (sh/abs-path "build/alien-run"))
          (lean-ext (sh/abs-path "build/alien-lean"))
          (proofs-path "bench/verify/media/MediaProofs.lean")
-         (rv-path "bench/verify/run_verify.aln"))
+         (tr-dir (sh/getenv-or "ALIEN_TRUSTED_SCRIPTS_DIR" ""))
+         (lib-dir (if (fx> (len tr-dir) 0) (sh/path-join tr-dir "lib") "lib"))
+         (rv-path (if (fx> (len tr-dir) 0) (sh/path-join tr-dir "bench/verify/run_verify.aln") "bench/verify/run_verify.aln")))
     (cond
       ((equal args (list "--self-test"))
        (if (not (sh/exec-p runner))
@@ -1928,13 +1930,13 @@
        (progn (print-err (cat "[FAIL] media extraction: missing " proofs-path)) 1))
       (t
        (let ((r1 (sh/exec-cmd
-                   (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "MediaExtracted") "")))
+                   (list runner "--lib-dir" lib-dir rv-path "--check-crypto-extraction" "MediaExtracted") "")))
          (if (not (fx= (at r1 0) 0))
            (progn
              (if (fx> (len (at r1 1)) 0) (print (at r1 1)) nil)
              (if (fx> (len (at r1 2)) 0) (print-err (at r1 2)) nil)
              (at r1 0))
-           (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs-path) "")))
+           (let ((r2 (sh/exec-cmd (list runner "--lib-dir" lib-dir rv-path "--audit-lean-file" proofs-path) "")))
              (if (not (fx= (at r2 0) 0))
                (progn
                  (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)

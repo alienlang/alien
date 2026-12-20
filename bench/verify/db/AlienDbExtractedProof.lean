@@ -310,7 +310,9 @@ theorem db_u60_valid_iff (n : Int) :
 /-- `db.types.db-i61-valid-p` accepts an integer iff it lies in `[-2^60, 2^60 - 1]`. -/
 theorem db_i61_valid_iff (n : Int) :
     db_i61_valid_p_typed n = true ↔ -1152921504606846976 ≤ n ∧ n ≤ 1152921504606846975 := by
-  unfold db_i61_valid_p_typed db_i61_min_typed db_i61_max_typed
+  have hmin : db_i61_min_typed = -1152921504606846976 := by decide
+  unfold db_i61_valid_p_typed db_i61_max_typed
+  rw [hmin]
   split
   · simp only [decide_eq_true_eq]; constructor <;> intro h <;> omega
   · simp only [Bool.false_eq_true, false_iff]; omega
@@ -1417,9 +1419,9 @@ theorem pager_inl_head_ok_implies_negative_and_bounded (h : Int) (hh : inFix61 h
     unfold inl_head_base_typed aFxAndInt
     have hmod31 : (Int.emod 31 aFxModVal).toNat = 31 := by decide
     rw [hmod31]
-    have hle : ((Int.emod (aFxShrInt (aFxSubInt h (-1152921504606846976)) 52) aFxModVal).toNat &&& 31) ≤ 31 :=
+    have hle : ((Int.emod (aFxShrInt (aFxXorInt h (-1152921504606846976)) 52) aFxModVal).toNat &&& 31) ≤ 31 :=
       Nat.and_le_right
-    have hwrap : inFix61 (Int.ofNat ((Int.emod (aFxShrInt (aFxSubInt h (-1152921504606846976)) 52) aFxModVal).toNat &&& 31)) := by
+    have hwrap : inFix61 (Int.ofNat ((Int.emod (aFxShrInt (aFxXorInt h (-1152921504606846976)) 52) aFxModVal).toNat &&& 31)) := by
       rw [Int.ofNat_eq_natCast]
       exact inFix61_of_bounds (by omega) (by omega)
     rw [aFxWrap_eq_self hwrap, Int.ofNat_eq_natCast]
@@ -1448,10 +1450,56 @@ theorem pager_inl_head_pack_roundtrip (d k b : Int)
   have hm60 : inFix61 (-1152921504606846976) := inFix61_of_bounds (by omega) (by omega)
   have hdiff_eq : h - (-1152921504606846976) = d + k * 281474976710656 + b * 4503599627370496 := by omega
   have hdiff_fix : inFix61 (h - (-1152921504606846976)) := inFix61_of_bounds (by omega) (by omega)
-  have hsub_eq : aFxSubInt h (-1152921504606846976) = d + k * 281474976710656 + b * 4503599627370496 := by
-    rw [fxSubInt_eq hfix hm60 hdiff_fix, hdiff_eq]
+  have hxor_eq : aFxXorInt h (-1152921504606846976) = d + k * 281474976710656 + b * 4503599627370496 := by
+    have hlo : -1152921504606846976 ≤ h := hfix.1
+    have hneg : h < 0 := by omega
+    have hm_mod : (Int.emod (-1152921504606846976) aFxModVal).toNat = 1152921504606846976 := by decide
+    have hh_mod : Int.emod h aFxModVal = h + 2305843009213693952 := by
+      have h1 : Int.emod (h + aFxModVal) aFxModVal = Int.emod h aFxModVal := Int.add_emod_right h aFxModVal
+      rw [← h1]
+      exact Int.emod_eq_of_lt (by unfold aFxModVal; omega) (by unfold aFxModVal; omega)
+    have hnat_xor : (h + 2305843009213693952).toNat ^^^ 1152921504606846976 = (h + 1152921504606846976).toNat := by
+      let x : Nat := (h + 1152921504606846976).toNat
+      have hsplit : (h + 2305843009213693952).toNat = 2 ^ 60 + x := by omega
+      have hpow : (1152921504606846976 : Nat) = 2 ^ 60 := by decide
+      have hlt : x < 2 ^ 60 := by omega
+      change (h + 2305843009213693952).toNat ^^^ 1152921504606846976 = x
+      rw [hsplit, hpow]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      rw [Nat.testBit_xor, Nat.testBit_two_pow]
+      by_cases hi : i < 60
+      · have hd : 2 ^ 60 = 2 ^ i * 2 ^ (60 - i) := by rw [← Nat.pow_add]; congr 1; omega
+        have hdiv : (2 ^ 60 + x) / 2 ^ i = 2 ^ (60 - i) + x / 2 ^ i := by
+          rw [hd, Nat.mul_add_div (Nat.two_pow_pos i)]
+        have heven : 2 ^ (60 - i) % 2 = 0 := by
+          have hk : 60 - i = (59 - i) + 1 := by omega
+          rw [hk, Nat.pow_succ]; omega
+        have hmod : (2 ^ (60 - i) + x / 2 ^ i) % 2 = (x / 2 ^ i) % 2 := by omega
+        have hne60 : 60 ≠ i := by omega
+        simp [Nat.testBit_eq_decide_div_mod_eq, hdiv, hmod, hne60]
+      · by_cases heq : i = 60
+        · subst heq
+          have hdiv1 : (2 ^ 60 + x) / 2 ^ 60 = 1 := by
+            have : (2 ^ 60 + x) / 2 ^ 60 = 1 + x / 2 ^ 60 := by
+              rw [Nat.add_comm, Nat.add_div_right _ (Nat.two_pow_pos 60), Nat.add_comm]
+            rw [this, Nat.div_eq_of_lt hlt]
+          have hdiv2 : x / 2 ^ 60 = 0 := Nat.div_eq_of_lt hlt
+          simp [Nat.testBit_eq_decide_div_mod_eq, hdiv1, hdiv2]
+        · have hgt : 60 < i := by omega
+          have hpow_lt : 2 ^ 60 + x < 2 ^ i := by
+            have h2 : 2 ^ 61 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+            have : 2 ^ 60 + 2 ^ 60 = 2 ^ 61 := by decide
+            omega
+          have hx_lt : x < 2 ^ i := Nat.lt_of_le_of_lt (Nat.le_add_left x (2 ^ 60)) hpow_lt
+          have hne60 : 60 ≠ i := by omega
+          simp [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt hpow_lt, Nat.div_eq_of_lt hx_lt, hne60]
+    unfold aFxXorInt
+    rw [hh_mod, hm_mod, hnat_xor, Int.ofNat_eq_natCast]
+    have hcast : ((h + 1152921504606846976).toNat : Int) = d + k * 281474976710656 + b * 4503599627370496 := by omega
+    rw [hcast, aFxWrap_eq_self (inFix61_of_bounds (by omega) (by omega))]
   have hkc : inl_head_count_typed h = k := by
-    simp only [inl_head_count_typed, hsub_eq, aFxShrInt, aFxAndInt]
+    simp only [inl_head_count_typed, hxor_eq, aFxShrInt, aFxAndInt]
     have hs48 : (Int.emod (aFxWrap 48) 64).toNat = 48 := by decide
     have hp48 : ((2 : Int) ^ 48) = 281474976710656 := by decide
     have hmod15 : (Int.emod 15 aFxModVal).toNat = 15 := by decide
@@ -1477,7 +1525,7 @@ theorem pager_inl_head_pack_roundtrip (d k b : Int)
     have hkn : (k.toNat : Int) = k := by omega
     rw [hkn, aFxWrap_eq_self (inFix61_of_bounds (by omega) (by omega))]
   have hbc : inl_head_base_typed h = b := by
-    simp only [inl_head_base_typed, hsub_eq, aFxShrInt, aFxAndInt]
+    simp only [inl_head_base_typed, hxor_eq, aFxShrInt, aFxAndInt]
     have hs52 : (Int.emod (aFxWrap 52) 64).toNat = 52 := by decide
     have hp52 : ((2 : Int) ^ 52) = 4503599627370496 := by decide
     have hmod31 : (Int.emod 31 aFxModVal).toNat = 31 := by decide
@@ -1510,7 +1558,7 @@ theorem pager_inl_head_pack_roundtrip (d k b : Int)
   have wrap_10 : aFxWrap 10 = 10 := rfl
   have wrap_31 : aFxWrap 31 = 31 := rfl
   have wrap_lim : aFxWrap 144115188075855872 = 144115188075855872 := rfl
-  simp only [inl_head_ok_p_typed, hkc, hbc, hsub_eq,
+  simp only [inl_head_ok_p_typed, hkc, hbc, hxor_eq,
     aFxWrap_eq_self hfix, wrap_0,
     aFxWrap_eq_self (inFix61_of_bounds (n := d + k * 281474976710656 + b * 4503599627370496) (by omega) (by omega)),
     wrap_lim, aFxWrap_eq_self hk_fix, wrap_1, wrap_10,

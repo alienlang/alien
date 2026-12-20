@@ -46,10 +46,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential
 
-      - name: Build trusted runner & formatter strictly from base commit
+      - name: Build trusted runner, formatter & Lean extractor strictly from base commit
         run: |
           make bootstrap
-          NO_RENDER=1 make build/alien-run build/alien-fmt
+          NO_RENDER=1 make build/alien-run build/alien-fmt build/alien-lean
 
       - name: Run trusted Pure-Alien gate against PR git object range
         run: |
