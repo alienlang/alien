@@ -54,26 +54,15 @@
           (ab (s8 (ffi-read-u8 a (fx+ ao j)))))
       (ptr-block-isum w wo a ao (fx+ j 1) (fx+ acc (fx* wb ab))))))
 
-;; Zero-copy Q8_0 row accumulation over foreign pointers storing exact binary32 result in tmp[0].
-(def- ptr-dot-into-loop ((w int) (a int) (w-base i64) (b i64) (nb i64)
-                         (acc0 f64) (acc1 f64) (tmp !f32-vec)) -> !f32-vec !ffi
-  (if (fx>= b nb)
-    (f32-vec-set tmp 0 (f64+ acc0 acc1))
-    (let* ((wb (fx+ w-base (fx* b 34)))
-           (ab (fx* b 36))
-           (isum (ptr-block-isum w (fx+ wb 2) a (fx+ ab 4) 0 0))
-           (dw (kq8/q8-0-f16-widen (ptr-u16-at w wb)))
-           (da (kq8/q8-0-f16-widen (ptr-u16-at a ab)))
-           (scale (f64* dw da))
-           ((t1 !f32-vec) (f32-vec-set tmp 0 (f64* (f64 isum) scale)))
-           (term (f32-vec-ref t1 0)))
-      (if (fx= (fxand b 1) 0)
-        (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc0 term)))
-               (n0 (f32-vec-ref t2 0)))
-          (ptr-dot-into-loop w a w-base (fx+ b 1) nb n0 acc1 t2))
-        (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc1 term)))
-               (n1 (f32-vec-ref t2 0)))
-          (ptr-dot-into-loop w a w-base (fx+ b 1) nb acc0 n1 t2))))))
+;; Direct foreign-pointer Q8_0 row accumulation returning exact binary32 u32 bits (no per-block heap alloc).
+(def- ptr-dot-bits-loop ((w int) (a int) (wb i64) (ab i64) (rem i64) (acc0 f64) (acc1 f64)) -> i64 !ffi
+  (if (fx<= rem 0)
+    (f64->f32-bits (f64+ acc0 acc1))
+    (let* ((isum (ptr-block-isum w (fx+ wb 2) a (fx+ ab 4) 0 0))
+           (dw (f16-bits->f32 (ptr-u16-at w wb)))
+           (da (f16-bits->f32 (ptr-u16-at a ab)))
+           (term (f32-round (f64* (f64 isum) (f64* dw da)))))
+      (ptr-dot-bits-loop w a (fx+ wb 34) (fx+ ab 36) (fx- rem 1) acc1 (f32-round (f64+ acc0 term))))))
 
 ;; Write m f32 elements from Alien f32-vec src[0..m) into foreign float buffer out.
 (def- write-f32-out ((out int) (src f32-vec) (r i64) (m i64)) -> i64 !ffi
@@ -82,6 +71,14 @@
     (progn
       (ffi-write-f32 out (fx* r 4) (f32-vec-ref src r))
       (write-f32-out out src (fx+ r 1) m))))
+
+;; Write m zero binary32 floats into foreign float buffer out with zero heap allocation.
+(def- write-f32-zeros ((out int) (r i64) (m i64)) -> i64 !ffi
+  (if (fx>= r m)
+    0
+    (progn
+      (ffi-write-f32 out (fx* r 4) 0.0)
+      (write-f32-zeros out (fx+ r 1) m))))
 
 ;; C-ABI Q8_0 row dot product via arena copy + pure ml_mobile.kernels_q8.
 (def w7-dot-row ((w int) (a int) (nb i64)) -> f64 !ffi
@@ -92,14 +89,12 @@
             (ab (ffi-read-bytes a (fx* nb 36))))
         (kq8/q8-0-dot-row wb ab nb)))))
 
-;; C-ABI Q8_0 row dot product with zero buffer copy (direct ffi-read-u8 over foreign pointers).
+;; No-copy C-ABI Q8_0 row dot product (direct ffi-read-u8 + inline f16-bits->f32 + unboxed f32-round).
+;; No per-block heap allocation; the C-ABI -> f64 return still boxes once at exit, and c-ptr >= 2^60 uses BigInt.
 (def w7-dot-row-nocopy ((w int) (a int) (nb i64)) -> f64 !ffi
   (if (or (fx<= nb 0) (fx> nb (max-nb)) (ffi-ptr-null? w) (ffi-ptr-null? a))
     0.0
-    (with-arena
-      (let* (((tmp !f32-vec) (f32-vec-make 1 0.0))
-             (done (ptr-dot-into-loop w a 0 0 nb 0.0 0.0 tmp)))
-        (f32-vec-ref done 0)))))
+    (f32-bits->f64 (ptr-dot-bits-loop w a 0 0 nb 0.0 0.0))))
 
 ;; C-ABI Q8_0 row dot product using unpacked i32-vec 4-wide SIMD kernel (Family-4 auto-vectorizer).
 ;; Returns +0.0f for nb <= 0, and canonical qNaN cleanly (never trapping) when nb > max-nb-i32 or null.
@@ -132,26 +127,24 @@
                 (res (kq8/q8-0-gemv! wb ab m nb ov)))
            (write-f32-out out res 0 m))))))
 
-;; Zero-copy row loop for w7-gemv-nocopy (reuses one 1-lane f32-vec scratch across all m rows).
-(def- gemv-nocopy-loop ((w int) (a int) (r i64) (m i64) (nb i64) (row-bytes i64) (out int)
-                        (tmp !f32-vec)) -> i64 !ffi
+;; No-copy row loop for w7-gemv-nocopy (no per-block heap allocation for fixnum pointers).
+(def- gemv-nocopy-loop ((w int) (a int) (r i64) (m i64) (nb i64) (row-bytes i64) (out int)) -> i64 !ffi
   (if (fx>= r m)
     0
-    (let* (((t1 !f32-vec) (ptr-dot-into-loop w a (fx* r row-bytes) 0 nb 0.0 0.0 tmp))
-           (v (f32-vec-ref t1 0)))
-      (ffi-write-f32 out (fx* r 4) v)
-      (gemv-nocopy-loop w a (fx+ r 1) m nb row-bytes out t1))))
+    (progn
+      (ffi-write-f32 out (fx* r 4) (f32-bits->f64 (ptr-dot-bits-loop w a (fx* r row-bytes) 0 nb 0.0 0.0)))
+      (gemv-nocopy-loop w a (fx+ r 1) m nb row-bytes out))))
 
-;; C-ABI Q8_0 Layout-0 GEMV with zero buffer copy (direct ffi-read-u8 + ffi-write-f32).
+;; No-copy C-ABI Q8_0 Layout-0 GEMV (direct ffi-read-u8 + inline f16-bits->f32 + unboxed f32-round).
+;; No per-block heap allocation for fixnum pointers; c-ptr >= 2^60 marshals via BigInt at the FFI boundary.
 (def w7-gemv-nocopy ((w int) (a int) (m i64) (nb i64) (out int)) -> i64 !ffi
   (cond
     ((not (gemv-dims-ok? m nb)) -1)
     ((fx= m 0) 0)
     ((ffi-ptr-null? out) -1)
-    ((fx= nb 0)
-     (with-arena (write-f32-out out (f32-vec-make m 0.0) 0 m)))
+    ((fx= nb 0) (write-f32-zeros out 0 m))
     ((or (ffi-ptr-null? w) (ffi-ptr-null? a)) -1)
-    (t (with-arena (gemv-nocopy-loop w a 0 m nb (fx* nb 34) out (f32-vec-make 1 0.0))))))
+    (t (gemv-nocopy-loop w a 0 m nb (fx* nb 34) out))))
 
 ;; Minimal scalar export measuring pure C -> Alien / JS -> Wasm32 boundary call-crossing overhead.
 (def w7-noop ((x i64)) -> i64
@@ -167,47 +160,46 @@
                (ab (ffi-read-bytes a (fx* nb 36))))
            (fx+ (u8-vec-len wb) (u8-vec-len ab)))))))
 
-;; Repeat resident u8-vec q8-0-dot-row-into! across m distinct rows reusing one scratch (zero alloc/iter).
+;; Repeat resident u8-vec q8-0-dot-row-into! across m distinct rows with zero heap allocation or idiv per iter.
 (def- bench-u8-loop ((wb u8-vec) (ab u8-vec) (m i64) (nb i64) (row-bytes i64)
-                     (i i64) (iters i64) (acc f64) (tmp !f32-vec)) -> f64
-  (if (fx>= i iters)
+                     (r i64) (rem i64) (acc f64) (tmp !f32-vec)) -> f64
+  (if (fx<= rem 0)
     acc
-    (let* ((r (fxmod i m))
-           ((t1 !f32-vec) (kq8/q8-0-dot-row-into! wb (fx* r row-bytes) ab nb tmp 0))
-           (v (f32-vec-ref t1 0)))
-      (bench-u8-loop wb ab m nb row-bytes (fx+ i 1) iters (f64+ acc v) t1))))
+    (let* (((t1 !f32-vec) (kq8/q8-0-dot-row-into! wb (fx* r row-bytes) ab nb tmp 0))
+           (v (f32-vec-ref t1 0))
+           (rn (fx+ r 1)))
+      (bench-u8-loop wb ab m nb row-bytes (if (fx>= rn m) 0 rn) (fx- rem 1) (f64+ acc v) t1))))
 
-;; Repeat resident i32-vec 4-wide SIMD dot across up to 4 unpacked rows reusing one scratch (zero alloc/iter).
+;; Repeat resident i32-vec 4-wide SIMD dot across up to 4 unpacked rows with zero heap allocation or idiv per iter.
 (def- bench-i32-loop ((wq0 i32-vec) (ws0 i32-vec) (wq1 i32-vec) (ws1 i32-vec)
                       (wq2 i32-vec) (ws2 i32-vec) (wq3 i32-vec) (ws3 i32-vec)
-                      (aq i32-vec) (as i32-vec) (m1 i64) (nb i64) (i i64) (iters i64)
-                      (acc f64) (tmp !f32-vec)) -> f64
-  (if (fx>= i iters)
+                      (aq i32-vec) (as i32-vec) (m1 i64) (nb i64) (r i64) (rem i64)
+                      (acc f64)) -> f64
+  (if (fx<= rem 0)
     acc
-    (let* ((r (fxmod i m1))
-           ((t1 !f32-vec)
-            (cond
-              ((fx= r 0) (kq8/q8-0-dot-row-i32-into! wq0 ws0 aq as nb tmp))
-              ((fx= r 1) (kq8/q8-0-dot-row-i32-into! wq1 ws1 aq as nb tmp))
-              ((fx= r 2) (kq8/q8-0-dot-row-i32-into! wq2 ws2 aq as nb tmp))
-              (t (kq8/q8-0-dot-row-i32-into! wq3 ws3 aq as nb tmp))))
-           (v (f32-vec-ref t1 0)))
-      (bench-i32-loop wq0 ws0 wq1 ws1 wq2 ws2 wq3 ws3 aq as m1 nb (fx+ i 1) iters (f64+ acc v) t1))))
+    (let* ((bits (cond
+                   ((fx= r 0) (kq8/q8-0-dot-row-i32-bits wq0 ws0 aq as nb))
+                   ((fx= r 1) (kq8/q8-0-dot-row-i32-bits wq1 ws1 aq as nb))
+                   ((fx= r 2) (kq8/q8-0-dot-row-i32-bits wq2 ws2 aq as nb))
+                   (t (kq8/q8-0-dot-row-i32-bits wq3 ws3 aq as nb))))
+           (rn (fx+ r 1)))
+      (bench-i32-loop wq0 ws0 wq1 ws1 wq2 ws2 wq3 ws3 aq as m1 nb
+                      (if (fx>= rn m1) 0 rn) (fx- rem 1) (f64+ acc (f32-bits->f64 bits))))))
 
 ;; Unpack row r (clamped to [0, m1 - 1]) of wb into (i32-vec . i32-vec) without pulling boxed vec runtime.
 (def- unpack-one-row ((wb u8-vec) (r i64) (m1 i64) (nb i64) (row-bytes i64)) -> (pair i32-vec i32-vec)
   (let ((idx (if (fx< r m1) r 0)))
     (kq8/q8-0-unpack-q8-row! wb (fx* idx row-bytes) nb (i32-vec-make (fx* nb 32) 0) (i32-vec-make nb 0))))
 
-;; Repeat zero-copy pointer dot loop across m rows reusing one scratch (zero alloc/iter).
+;; Repeat no-copy foreign-pointer dot loop across m rows with no per-block alloc or idiv (fixnum ptrs).
+;; Note: the outer C-ABI -> f64 return still boxes once at exit, and c-ptr >= 2^60 marshals via BigInt.
 (def- bench-ptr-loop ((w int) (a int) (m i64) (nb i64) (row-bytes i64)
-                      (i i64) (iters i64) (acc f64) (tmp !f32-vec)) -> f64 !ffi
-  (if (fx>= i iters)
+                      (r i64) (rem i64) (acc f64)) -> f64 !ffi
+  (if (fx<= rem 0)
     acc
-    (let* ((r (fxmod i m))
-           ((t1 !f32-vec) (ptr-dot-into-loop w a (fx* r row-bytes) 0 nb 0.0 0.0 tmp))
-           (v (f32-vec-ref t1 0)))
-      (bench-ptr-loop w a m nb row-bytes (fx+ i 1) iters (f64+ acc v) t1))))
+    (let* ((v (f32-bits->f64 (ptr-dot-bits-loop w a (fx* r row-bytes) 0 nb 0.0 0.0)))
+           (rn (fx+ r 1)))
+      (bench-ptr-loop w a m nb row-bytes (if (fx>= rn m) 0 rn) (fx- rem 1) (f64+ acc v)))))
 
 ;; Benchmark resident kernel throughput (mode 0 = u8-vec Layout-0, 1 = i32-vec SIMD, 2 = nocopy ptr)
 ;; cycling across m weight rows (capped at 4 for mode 1) and returning the exact f64 sum of results.
@@ -216,15 +208,14 @@
     ((or (not (gemv-dims-ok? m nb)) (fx<= m 0) (fx<= nb 0) (fx<= iters 0)
          (ffi-ptr-null? w) (ffi-ptr-null? a)) 0.0)
     ((and (fx= mode 1) (fx> nb (max-nb-i32))) (w7-qnan))
-    ((fx= mode 2) (with-arena (bench-ptr-loop w a m nb (fx* nb 34) 0 iters 0.0 (f32-vec-make 1 0.0))))
+    ((fx= mode 2) (bench-ptr-loop w a m nb (fx* nb 34) 0 iters 0.0))
     (t (with-arena
          (let* ((row-bytes (fx* nb 34))
                 (cap (fx/ (max-nb-i32) nb))
                 (lim (if (fx> cap 4) 4 cap))
                 (m-use (if (fx= mode 1) (if (fx> m lim) lim m) m))
                 (wb (ffi-read-bytes w (fx* m-use row-bytes)))
-                (ab (ffi-read-bytes a (fx* nb 36)))
-                ((tmp !f32-vec) (f32-vec-make 1 0.0)))
+                (ab (ffi-read-bytes a (fx* nb 36))))
            (if (fx= mode 1)
              (let* ((u0 (unpack-one-row wb 0 m-use nb row-bytes))
                     (u1 (if (fx> m-use 1) (unpack-one-row wb 1 m-use nb row-bytes) u0))
@@ -232,8 +223,8 @@
                     (u3 (if (fx> m-use 3) (unpack-one-row wb 3 m-use nb row-bytes) u0))
                     (au (kq8/q8-0-unpack-a8-row! ab nb (i32-vec-make (fx* nb 32) 0) (i32-vec-make nb 0))))
                (bench-i32-loop (car u0) (cdr u0) (car u1) (cdr u1) (car u2) (cdr u2) (car u3) (cdr u3)
-                               (car au) (cdr au) m-use nb 0 iters 0.0 tmp))
-             (bench-u8-loop wb ab m-use nb row-bytes 0 iters 0.0 tmp)))))))
+                               (car au) (cdr au) m-use nb 0 iters 0.0))
+             (bench-u8-loop wb ab m-use nb row-bytes 0 iters 0.0 (f32-vec-make 1 0.0))))))))
 
 ;; Build a rotated copy of activation u8-vec ab shifted by shift bytes for LICM-proof GEMV benchmarking.
 (def- copy-rot-bytes ((src u8-vec) (dst !u8-vec) (i i64) (n i64) (shift i64)) -> !u8-vec
