@@ -563,15 +563,40 @@
     "      (ret acc)))\n"
     (xa-air-opt-licm-st-press-src)))
 
-;; A loop carrying nine `i64` values next to an invariant vector: its optional length load would push the GP pressure
-;; past the cap (xa-air-opt-licm-gp-cap), so it stays in the body.
+;; A loop carrying ten `i64` values next to a live invariant vector: its optional length load pushes GP pressure
+;; past the x86-64 call-free cap (11), so it stays in the body; companion fixtures verify dead-base exemption,
+;; target-aware AArch64/Wasm32 caps, call-free `sv-nomv-a64`, and copy-alias/pwf/cold-exit precision.
 (def xa-air-opt-licm-st-press-src ()
   (cat
     "  (func licm_press ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
     "    (attrs (effects read div))\n"
     "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
-    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8))))\n"
-    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64)) (attrs loop-header)\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp))\n"
+    "      (= (c2 i64) (l.add c b))\n"
+    "      (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d))\n"
+    "      (= (f2 i64) (l.add f e))\n"
+    "      (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g))\n"
+    "      (= (j2 i64) (l.add j h))\n"
+    "      (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done ()\n"
+    "      (ret m)))\n"
+    "  (func licm_press_dead_base ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
     "      (= (cc b1) (l.lt i n))\n"
     "      (br cc body done))\n"
     "    (block body ()\n"
@@ -584,10 +609,589 @@
     "      (= (g2 i64) (l.add g f))\n"
     "      (= (h2 i64) (l.add h g))\n"
     "      (= (j2 i64) (l.add j h))\n"
+    "      (= (m2 i64) (l.add m j))\n"
     "      (= (i2 i64) (l.add i (i 1)))\n"
-    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
     "    (block done ()\n"
-    "      (ret j)))\n"))
+    "      (ret m)))\n"
+    "  (func licm_press_a64 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div) tgt-a64)\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp))\n"
+    "      (= (c2 i64) (l.add c b))\n"
+    "      (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d))\n"
+    "      (= (f2 i64) (l.add f e))\n"
+    "      (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g))\n"
+    "      (= (j2 i64) (l.add j h))\n"
+    "      (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done ()\n"
+    "      (ret m)))\n"
+    "  (func licm_press_wasm ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div) tgt-wasm)\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n))\n"
+    "      (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp))\n"
+    "      (= (c2 i64) (l.add c b))\n"
+    "      (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d))\n"
+    "      (= (f2 i64) (l.add f e))\n"
+    "      (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g))\n"
+    "      (= (j2 i64) (l.add j h))\n"
+    "      (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done ()\n"
+    "      (ret m)))\n"
+    "  (func licm_sv_nomv_a64_x64 ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div) sv-nomv-a64)\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (ret m)))\n"
+    "  (func licm_a64_over20 ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div) tgt-a64)\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9)\n"
+    "                 (i 10) (i 11) (i 12) (i 13) (i 14) (i 15) (i 16) (i 17) (i 18))))\n"
+    "    (block hdr ((i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)\n"
+    "                (a9 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (n0 i64) (l.add a0 lp)) (= (n1 i64) (l.add a1 a0)) (= (n2 i64) (l.add a2 a1))\n"
+    "      (= (n3 i64) (l.add a3 a2)) (= (n4 i64) (l.add a4 a3)) (= (n5 i64) (l.add a5 a4))\n"
+    "      (= (n6 i64) (l.add a6 a5)) (= (n7 i64) (l.add a7 a6)) (= (n8 i64) (l.add a8 a7))\n"
+    "      (= (n9 i64) (l.add a9 a8)) (= (m0 i64) (l.add b0 a9)) (= (m1 i64) (l.add b1 b0))\n"
+    "      (= (m2 i64) (l.add b2 b1)) (= (m3 i64) (l.add b3 b2)) (= (m4 i64) (l.add b4 b3))\n"
+    "      (= (m5 i64) (l.add b5 b4)) (= (m6 i64) (l.add b6 b5)) (= (m7a i64) (l.add b7 b6))\n"
+    "      (= (m7 i64) (l.add m7a el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 m0 m1 m2 m3 m4 m5 m6 m7)))\n"
+    "    (block done () (ret b7)))\n"
+    "  (func licm_sv_nomv_a64 ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div) tgt-a64 sv-nomv-a64)\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9)\n"
+    "                 (i 10) (i 11) (i 12) (i 13) (i 14) (i 15) (i 16) (i 17) (i 18))))\n"
+    "    (block hdr ((i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)\n"
+    "                (a9 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64) (b7 i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (n0 i64) (l.add a0 lp)) (= (n1 i64) (l.add a1 a0)) (= (n2 i64) (l.add a2 a1))\n"
+    "      (= (n3 i64) (l.add a3 a2)) (= (n4 i64) (l.add a4 a3)) (= (n5 i64) (l.add a5 a4))\n"
+    "      (= (n6 i64) (l.add a6 a5)) (= (n7 i64) (l.add a7 a6)) (= (n8 i64) (l.add a8 a7))\n"
+    "      (= (n9 i64) (l.add a9 a8)) (= (m0 i64) (l.add b0 a9)) (= (m1 i64) (l.add b1 b0))\n"
+    "      (= (m2 i64) (l.add b2 b1)) (= (m3 i64) (l.add b3 b2)) (= (m4 i64) (l.add b4 b3))\n"
+    "      (= (m5 i64) (l.add b5 b4)) (= (m6 i64) (l.add b6 b5)) (= (m7a i64) (l.add b7 b6))\n"
+    "      (= (m7 i64) (l.add m7a el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 m0 m1 m2 m3 m4 m5 m6 m7)))\n"
+    "    (block done () (ret b7)))\n"
+    "  (func licm_pwf_counted ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (pwf_1 i64) (pwf_0 i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add pwf_1 h))\n"
+    "      (= (m1 i64) (l.add pwf_0 pwf_1)) (= (m2 i64) (l.add m1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (ret pwf_0)))\n"
+    "  (func licm_alias_hrefine ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (vr val) (h.refine v (fact (kind string))))\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el0 i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (b1 i64) (l.add b lp)) (= (b2 i64) (l.add b1 el0)) (= (c2 i64) (l.add c b))\n"
+    "      (= (d2 i64) (l.add d c)) (= (e2 i64) (l.add e d)) (= (el i64) (l.load (type i64) vr (i 14)))\n"
+    "      (= (f1 i64) (l.add f e)) (= (f2 i64) (l.add f1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2)))\n"
+    "    (block done () (ret f)))\n"
+    "  (func licm_alias_copy_ptr ((v val ((kind string))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind string))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (bp ptr) (l.i64.to.ptr b)) (= (bi i64) (l.ptr.to.i64 bp))\n"
+    "      (= (b2 i64) (l.add bi lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f1 i64) (l.add f e)) (= (f2 i64) (l.add f1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2)))\n"
+    "    (block done () (ret f)))\n"
+    "  (func licm_alias_cold_ex ((v val ((kind string))) (n i64) (c0 i64) (c1 i64) (c2 i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind string))) (n i64) (c0 i64) (c1 i64) (c2 i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body cold_ex))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 6))) (= (el i64) (l.load (type i64) v (i 14)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c3 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f1 i64) (l.add f e)) (= (f2 i64) (l.add f1 el))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c3 d2 e2 f2)))\n"
+    "    (block cold_ex () (attrs cold)\n"
+    "      (= (z0 i64) (l.add c0 c1)) (= (z1 i64) (l.add z0 c2)) (= (z2 i64) (l.add z1 f))\n"
+    "      (ret z2)))\n"
+    (xa-air-opt-licm-st-press-extra-src)))
+
+;; Targeted LICM selftest fixtures for x64-sp rgp<=8 (incl. l.val.bits), dead-base negative controls (cold exit, 2-hop
+;; post-exit, sibling outer h.refine, depth-5 h.refine), and AArch64 dconst LUT dc-cap (3 hot-call / 6 cold-sp).
+(def xa-air-opt-licm-st-press-extra-src ()
+  (cat
+    "  (func licm_x64clean_rgp9 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3))) (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e1 i64) (l.add e d)) (= (e2 i64) (l.add e1 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2)))\n"
+    "    (block done () (ret e)))\n"
+    "  (func licm_x64sp_rgp ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3))) (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e1 i64) (l.add e d)) (= (e2 i64) (l.add e1 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2)))\n"
+    "    (block done () (ret e)))\n"
+    "  (func licm_x64sp_valbits ((v val ((kind f64-vec))) (n i64) (p0 val (fix)) (p1 val (fix))) -> (i64)\n"
+    "    (attrs (effects read alloc move hp div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64) (p0 val (fix)) (p1 val (fix)))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (w0 i64) (l.val.bits p0)) (= (w1 i64) (l.val.bits p1))\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3))) (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b1 i64) (l.add b lp)) (= (b2 i64) (l.add b1 w0))\n"
+    "      (= (c2 i64) (l.add c b)) (= (d1 i64) (l.add d c))\n"
+    "      (= (d2 i64) (l.add d1 w1)) (= (d3 i64) (l.add d2 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d3)))\n"
+    "    (block done () (ret d)))\n"
+    "  (func licm_db_cold_exit ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body cold_ex))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block cold_ex () (attrs cold)\n"
+    "      (= (ev i64) (l.load (type i64) v (i 11))) (= (r i64) (l.add m ev)) (ret r)))\n"
+    "  (func licm_db_2hop ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+    "      (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (jump (after)))\n"
+    "    (block after () (= (ev i64) (l.load (type i64) v (i 11))) (= (r i64) (l.add m ev)) (ret r)))\n"
+    "  (func licm_db_sibling ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (= (v1 val) (h.refine v (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (= (v2 val) (h.refine v (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v1 (i 3))) (= (el i64) (l.load (type i64) v2 (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (ret m)))\n"
+    "  (func licm_db_depth5 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (= (v1 val) (h.refine v (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (= (v2 val) (h.refine v1 (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (= (v3 val) (h.refine v2 (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (= (v4 val) (h.refine v3 (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (= (v5 val) (h.refine v4 (fact (kind f64-vec))) (facts (kind f64-vec)))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v5 (i 3))) (= (el i64) (l.load (type i64) v (i 11)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m1 i64) (l.add m j))\n"
+    "      (= (m2 i64) (l.add m1 el)) (= (i2 i64) (l.add i (i 1)))\n"
+    "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (ret m)))\n"
+    (xa-air-opt-licm-st-dconst-src)))
+
+;; AArch64 `dconst` LUT cap fixtures: hot-call allows <= 3 (`dc-cap = 3`), cold-safepoint-only allows <= 6 (`dc-cap = 6`).
+(def xa-air-opt-licm-st-dconst-src ()
+  (cat
+    "  (func licm_a64_dc_hc3 ((n i64) (x val)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp trap div) tgt-a64)\n"
+    "    (block entry ((n i64) (x val)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (r val) (call helper x))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1)) (= (s2 i64) (l.zext (type i64) b2))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a3)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_a64_dc_hc4 ((n i64) (x val)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp trap div) tgt-a64)\n"
+    "    (block entry ((n i64) (x val)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t3 val) (h.const (data licm_lut3)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (r val) (call helper x))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14))) (= (b3 i8) (l.loadx (type i8) t3 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1))\n"
+    "      (= (s2 i64) (l.zext (type i64) b2)) (= (s3 i64) (l.zext (type i64) b3))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2)) (= (a4 i64) (l.add a3 s3))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a4)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_a64_dc_sp6 ((n i64) (x val)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp trap div) tgt-a64)\n"
+    "    (block entry ((n i64) (x val)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t3 val) (h.const (data licm_lut3)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t4 val) (h.const (data licm_lut4)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t5 val) (h.const (data licm_lut5)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14))) (= (b3 i8) (l.loadx (type i8) t3 i (i 1) (i 14)))\n"
+    "      (= (b4 i8) (l.loadx (type i8) t4 i (i 1) (i 14))) (= (b5 i8) (l.loadx (type i8) t5 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1)) (= (s2 i64) (l.zext (type i64) b2))\n"
+    "      (= (s3 i64) (l.zext (type i64) b3)) (= (s4 i64) (l.zext (type i64) b4)) (= (s5 i64) (l.zext (type i64) b5))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2))\n"
+    "      (= (a4 i64) (l.add a3 s3)) (= (a5 i64) (l.add a4 s4)) (= (a6 i64) (l.add a5 s5))\n"
+    "      (= (c2 b1) (l.eq i (i 999))) (br c2 cold_c latch))\n"
+    "    (block cold_c () (attrs cold) (= (r val) (call helper x)) (jump (latch)))\n"
+    "    (block latch () (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a6)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_a64_dc_sp7 ((n i64) (x val)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp trap div) tgt-a64)\n"
+    "    (block entry ((n i64) (x val)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t3 val) (h.const (data licm_lut3)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t4 val) (h.const (data licm_lut4)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t5 val) (h.const (data licm_lut5)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t6 val) (h.const (data licm_lut6)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14))) (= (b3 i8) (l.loadx (type i8) t3 i (i 1) (i 14)))\n"
+    "      (= (b4 i8) (l.loadx (type i8) t4 i (i 1) (i 14))) (= (b5 i8) (l.loadx (type i8) t5 i (i 1) (i 14)))\n"
+    "      (= (b6 i8) (l.loadx (type i8) t6 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1)) (= (s2 i64) (l.zext (type i64) b2))\n"
+    "      (= (s3 i64) (l.zext (type i64) b3)) (= (s4 i64) (l.zext (type i64) b4)) (= (s5 i64) (l.zext (type i64) b5))\n"
+    "      (= (s6 i64) (l.zext (type i64) b6))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2))\n"
+    "      (= (a4 i64) (l.add a3 s3)) (= (a5 i64) (l.add a4 s4)) (= (a6 i64) (l.add a5 s5)) (= (a7 i64) (l.add a6 s6))\n"
+    "      (= (c2 b1) (l.eq i (i 999))) (br c2 cold_c latch))\n"
+    "    (block cold_c () (attrs cold) (= (r val) (call helper x)) (jump (latch)))\n"
+    "    (block latch () (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a7)))\n"
+    "    (block done () (ret acc)))\n"
+    (xa-air-opt-licm-st-r2-bound-src)))
+
+;; Builds a chain of `n` `h.refine` steps starting from `prev` with explicit `(facts (kind f64-vec))`.
+(def- xa-air-opt-licm-st-ref-chain (prev pfx (k i64) (n i64) acc)
+  (if (fx> k n)
+    acc
+    (let ((cur (cat pfx (str k))))
+      (xa-air-opt-licm-st-ref-chain cur pfx (fx+ k 1) n
+        (cat acc "      (= (" cur " val) (h.refine " prev " (fact (kind f64-vec))) (facts (kind f64-vec)))\n")))))
+
+;; Builds `k..n-1` accumulator sequences (`inits`, `params`, `adds`, `jargs`) for exact-peak AArch64 cap fixtures.
+(def- xa-air-opt-licm-st-a64-acc ((k i64) (n i64) inits params adds jargs)
+  (if (fx>= k n)
+    (list inits params adds jargs)
+    (let ((ks (str k)))
+      (xa-air-opt-licm-st-a64-acc (fx+ k 1) n
+        (cat inits " (i " ks ")")
+        (cat params " (a" ks " i64)")
+        (cat adds "      (= (n" ks " i64) (l.add a" ks " lp))\n")
+        (cat jargs " n" ks)))))
+
+;; Generates an exact peak-`(m + 4)` AArch64 GP-cap fixture for `mode` in `'clean`, `'sp`, or `'hc`.
+(def- xa-air-opt-licm-st-a64-cap-mk (nm (m i64) mode)
+  (let* ((ps (xa-air-opt-licm-st-a64-acc 0 m "" "" "" ""))
+         (attrs (if (eq mode 'clean) "(effects read div) tgt-a64" "(effects read alloc move hp trap div) tgt-a64"))
+         (hc-call (if (eq mode 'hc) "      (= (rv val) (call helper v))\n" ""))
+         (tail (if (eq mode 'sp)
+                 (cat "      (= (c2 b1) (l.eq i (i 999))) (= (i2 i64) (l.add i (i 1))) (br c2 cold_c latch))\n"
+                      "    (block cold_c () (attrs cold) (= (rv val) (call helper v)) (jump (latch)))\n"
+                      "    (block latch () (jump (hdr i2" (nth 3 ps) ")))\n")
+                 (cat "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2" (nth 3 ps) ")))\n"))))
+    (cat "  (func " nm " ((v val ((kind string))) (n i64)) -> (i64)\n"
+         "    (attrs " attrs ")\n"
+         "    (block entry ((v val ((kind string))) (n i64))\n"
+         "      (jump (hdr (i 0)" (nth 0 ps) ")))\n"
+         "    (block hdr ((i i64)" (nth 1 ps) ") (attrs loop-header)\n"
+         "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+         "    (block body ()\n"
+         "      (= (lp i64) (l.load (type i64) v (i 6)))\n"
+         hc-call (nth 2 ps) tail
+         "    (block done () (= (ev i64) (l.load (type i64) v (i 14))) (= (r i64) (l.add a0 ev)) (ret r)))\n")))
+
+;; Generates a two-reader dead-base fixture sharing `v` through `hops` `h.refine` steps (peak GP = 13, cap = 11).
+(def- xa-air-opt-licm-st-db-pair-mk (nm (hops i64))
+  (cat "  (func " nm " ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+       "    (attrs (effects read div))\n"
+       "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+       (xa-air-opt-licm-st-ref-chain "v" "r" 1 hops "")
+       "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+       "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+       "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+       "    (block body ()\n"
+       "      (= (lp1 i64) (l.load (type i64) v (i 3))) (= (lp2 i64) (l.load (type i64) r" (str hops) " (i 3)))\n"
+       "      (= (b2 i64) (l.add b lp1)) (= (c2 i64) (l.add c lp2)) (= (d2 i64) (l.add d c))\n"
+       "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+       "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+       "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+       "    (block done () (ret m)))\n"))
+
+;; Round-2 boundary fixtures killing surviving AArch64 GP-cap, call.ext.raw dc-cap, inv-param, 64-hop, multi-owner, and raw-lim mutants.
+(def xa-air-opt-licm-st-r2-bound-src ()
+  (cat
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_c20" 16 'clean)
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_c21" 17 'clean)
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_s14" 10 'sp)
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_s15" 11 'sp)
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_h10" 6 'hc)
+    (xa-air-opt-licm-st-a64-cap-mk "licm_a64_cap_h11" 7 'hc)
+    "  (func licm_a64_dc_raw3 ((n i64)) -> (i64)\n"
+    "    (attrs (effects read write trap div) (caps io) tgt-a64)\n"
+    "    (block entry ((n i64)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (rv i64) (call.ext.raw (sym cfn) (i 0)))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1)) (= (s2 i64) (l.zext (type i64) b2))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2))\n"
+    "      (= (a4 i64) (l.add a3 rv)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a4)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_a64_dc_raw4 ((n i64)) -> (i64)\n"
+    "    (attrs (effects read write trap div) (caps io) tgt-a64)\n"
+    "    (block entry ((n i64)) (jump (hdr (i 0) (i 0))))\n"
+    "    (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (t0 val) (h.const (data licm_lut0)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t1 val) (h.const (data licm_lut1)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t2 val) (h.const (data licm_lut2)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (t3 val) (h.const (data licm_lut3)) (facts (kind string)) (attr slen 128))\n"
+    "      (= (rv i64) (call.ext.raw (sym cfn) (i 0)))\n"
+    "      (= (b0 i8) (l.loadx (type i8) t0 i (i 1) (i 14))) (= (b1 i8) (l.loadx (type i8) t1 i (i 1) (i 14)))\n"
+    "      (= (b2 i8) (l.loadx (type i8) t2 i (i 1) (i 14))) (= (b3 i8) (l.loadx (type i8) t3 i (i 1) (i 14)))\n"
+    "      (= (s0 i64) (l.zext (type i64) b0)) (= (s1 i64) (l.zext (type i64) b1))\n"
+    "      (= (s2 i64) (l.zext (type i64) b2)) (= (s3 i64) (l.zext (type i64) b3))\n"
+    "      (= (a1 i64) (l.add acc s0)) (= (a2 i64) (l.add a1 s1)) (= (a3 i64) (l.add a2 s2))\n"
+    "      (= (a4 i64) (l.add a3 s3)) (= (a5 i64) (l.add a4 rv)) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a5)))\n"
+    "    (block done () (ret acc)))\n"
+    "  (func licm_db_inv_param ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr v (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((vp val ((kind f64-vec))) (i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64))\n"
+    "      (attrs loop-header) (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) vp (i 3)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr vp i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (ret m)))\n"
+    "  (func licm_db_used_ovf64 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    (xa-air-opt-licm-st-ref-chain "v" "r" 1 64 "")
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"
+    "    (block done () (= (ev i64) (l.load (type i64) r64 (i 11))) (= (r i64) (l.add m ev)) (ret r)))\n"
+    (xa-air-opt-licm-st-db-pair-mk "licm_db_multi" 1)
+    (xa-air-opt-licm-st-db-pair-mk "licm_db_own_63" 63)
+    (xa-air-opt-licm-st-db-pair-mk "licm_db_own_64" 64)
+    "  (func licm_db_rawlim ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+    "    (attrs (effects read alloc move hp div))\n"
+    "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+    "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6))))\n"
+    "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) (attrs loop-header)\n"
+    "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+    "    (block body ()\n"
+    "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+    "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+    "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2 g2)))\n"
+    "    (block done () (ret g)))\n"
+    (xa-air-opt-licm-st-db-post-src)))
+
+;; Builds the common over-cap x86-64 loop header/body (peak GP 12 > 11) for post-loop dead-base budget fixtures.
+(def- xa-air-opt-licm-st-db-head (nm)
+  (cat "  (func " nm " ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+       "    (attrs (effects read div))\n"
+       "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+       "      (jump (hdr (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+       "    (block hdr ((i i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (j i64) (m i64)) (attrs loop-header)\n"
+       "      (= (cc b1) (l.lt i n)) (br cc body done))\n"
+       "    (block body ()\n"
+       "      (= (lp i64) (l.load (type i64) v (i 3)))\n"
+       "      (= (b2 i64) (l.add b lp)) (= (c2 i64) (l.add c b)) (= (d2 i64) (l.add d c))\n"
+       "      (= (e2 i64) (l.add e d)) (= (f2 i64) (l.add f e)) (= (g2 i64) (l.add g f))\n"
+       "      (= (h2 i64) (l.add h g)) (= (j2 i64) (l.add j h)) (= (m2 i64) (l.add m j))\n"
+       "      (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2 m2)))\n"))
+
+;; Builds post-loop forwarding chain blocks `p<k>..p<n-1>` in O(n) via `xa-join-rev`.
+(def- xa-air-opt-licm-st-pchain ((k i64) (n i64) acc)
+  (if (fx>= k n)
+    (xa-join-rev acc)
+    (xa-air-opt-licm-st-pchain (fx+ k 1) n
+      (cons (cat "    (block p" (str k) " () (jump (p" (str (fx+ k 1)) ")))\n") acc))))
+
+;; Builds `n` chained unary `l.neg` instructions `t0..t<n-1>` starting from `prev` in O(n).
+(def- xa-air-opt-licm-st-negchain ((k i64) (n i64) prev acc)
+  (if (fx>= k n)
+    (xa-join-rev acc)
+    (let ((cur (cat "t" (str k))))
+      (xa-air-opt-licm-st-negchain (fx+ k 1) n cur
+        (cons (cat "      (= (" cur " i64) (l.neg " prev "))\n") acc)))))
+
+;; Builds `(list args-str params-str)` for a wide `n`-argument jump passing `arg` into `w0..w<n-1>` in O(n).
+(def- xa-air-opt-licm-st-wargs ((k i64) (n i64) arg aacc pacc)
+  (if (fx>= k n)
+    (list (xa-join-rev aacc) (xa-join-rev pacc))
+    (xa-air-opt-licm-st-wargs (fx+ k 1) n arg
+      (cons (cat " " arg) aacc)
+      (cons (cat " (w" (str k) " i64)") pacc))))
+
+;; Post-loop dead-base fail-closed budget fixtures: >64 blocks (65), >512 insts (513), and >1024 operands on a shared
+;; cold wide-argument exit jump (both base-read-past-cap and no-read cap-trip regressions).
+(def- xa-air-opt-licm-st-db-post-src ()
+  (let* ((p64 (xa-air-opt-licm-st-pchain 1 64 nil))
+         (neg512 (xa-air-opt-licm-st-negchain 0 512 "m" nil))
+         (w1024x (xa-air-opt-licm-st-wargs 0 1024 "x" nil nil))
+         (w1025m (xa-air-opt-licm-st-wargs 0 1025 "m" nil nil)))
+    (cat
+      (xa-air-opt-licm-st-db-head "licm_db_post_blk65")
+      "    (block done () (jump (p1)))\n" p64
+      "    (block p64 () (= (ev i64) (l.load (type i64) v (i 11))) (= (r i64) (l.add m ev)) (ret r)))\n"
+      (xa-air-opt-licm-st-db-head "licm_db_post_blk65_cap")
+      "    (block done () (jump (p1)))\n" p64
+      "    (block p64 () (ret m)))\n"
+      (xa-air-opt-licm-st-db-head "licm_db_post_inst513")
+      "    (block done ()\n" neg512 "      (jump (p1)))\n"
+      "    (block p1 () (= (ev i64) (l.load (type i64) v (i 11))) (= (r i64) (l.add t511 ev)) (ret r)))\n"
+      (xa-air-opt-licm-st-db-head "licm_db_post_inst513_cap")
+      "    (block done ()\n" neg512 "      (jump (p1)))\n"
+      "    (block p1 () (= (t512 i64) (l.neg t511)) (ret t512)))\n"
+      "  (func licm_db_post_op1025 ((v val ((kind f64-vec))) (n i64)) -> (i64)\n"
+      "    (attrs (effects read div))\n"
+      "    (block entry ((v val ((kind f64-vec))) (n i64))\n"
+      "      (jump (hdr1 (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+      "    (block hdr1 ((i1 i64) (b1 i64) (c1 i64) (d1 i64) (e1 i64) (f1 i64) (g1 i64) (h1 i64) (j1 i64) (m1 i64)) (attrs loop-header)\n"
+      "      (= (cc1 b1) (l.lt i1 n)) (br cc1 body1 exit1))\n"
+      "    (block body1 ()\n"
+      "      (= (lp1 i64) (l.load (type i64) v (i 3)))\n"
+      "      (= (b1n i64) (l.add b1 lp1)) (= (c1n i64) (l.add c1 b1)) (= (d1n i64) (l.add d1 c1))\n"
+      "      (= (e1n i64) (l.add e1 d1)) (= (f1n i64) (l.add f1 e1)) (= (g1n i64) (l.add g1 f1))\n"
+      "      (= (h1n i64) (l.add h1 g1)) (= (j1n i64) (l.add j1 h1)) (= (m1n i64) (l.add m1 j1))\n"
+      "      (= (i1n i64) (l.add i1 (i 1))) (jump (hdr1 i1n b1n c1n d1n e1n f1n g1n h1n j1n m1n)))\n"
+      "    (block exit1 () (= (ez b1) (l.eq m1 (i 0))) (br ez (cold_w m1) (hdr2 (i 0) m1 (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9))))\n"
+      "    (block hdr2 ((i2 i64) (b2 i64) (c2 i64) (d2 i64) (e2 i64) (f2 i64) (g2 i64) (h2 i64) (j2 i64) (m2 i64)) (attrs loop-header)\n"
+      "      (= (cc2 b1) (l.lt i2 n)) (br cc2 body2 (cold_w m2)))\n"
+      "    (block body2 ()\n"
+      "      (= (lp2 i64) (l.load (type i64) v (i 3)))\n"
+      "      (= (b2n i64) (l.add b2 lp2)) (= (c2n i64) (l.add c2 b2)) (= (d2n i64) (l.add d2 c2))\n"
+      "      (= (e2n i64) (l.add e2 d2)) (= (f2n i64) (l.add f2 e2)) (= (g2n i64) (l.add g2 f2))\n"
+      "      (= (h2n i64) (l.add h2 g2)) (= (j2n i64) (l.add j2 h2)) (= (m2n i64) (l.add m2 j2))\n"
+      "      (= (i2n i64) (l.add i2 (i 1))) (jump (hdr2 i2n b2n c2n d2n e2n f2n g2n h2n j2n m2n)))\n"
+      "    (block cold_w ((x i64)) (attrs cold) (jump (sink" (nth 0 w1024x) " v)))\n"
+      "    (block sink (" (nth 1 w1024x) " (wv val ((kind f64-vec))))\n"
+      "      (= (ev i64) (l.load (type i64) wv (i 11))) (= (r i64) (l.add w0 ev)) (ret r)))\n"
+      (xa-air-opt-licm-st-db-head "licm_db_post_op1025_cap")
+      "    (block done () (attrs cold) (jump (sink" (nth 0 w1025m) ")))\n"
+      "    (block sink (" (nth 1 w1025m) ") (ret w0)))\n")))
 
 ;; Round-3 checks over the transformed module `m`.
 (def xa-air-opt-licm-st-r3-checks (m)
@@ -601,7 +1205,65 @@
       (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_len" "dw" "body") "licm-vdata-stays")
       (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_len" "t1" "entry") "licm-vlen-user")
       (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_len_call" "lc" "body") "licm-vlen-hot-call")
-      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press" "lp" "body") "licm-budget-keeps"))))
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press" "lp" "body") "licm-budget-keeps")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press_dead_base" "lp" "entry") "licm-dead-base-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press_a64" "lp" "entry") "licm-a64-cap-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_press_wasm" "lp" "entry") "licm-wasm-cap-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_sv_nomv_a64_x64" "lp" "body") "licm-sv-nomv-a64-x64-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_over20" "lp" "body") "licm-a64-over20-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_sv_nomv_a64" "lp" "entry") "licm-sv-nomv-a64-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_pwf_counted" "lp" "body") "licm-pwf-counted-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_alias_hrefine" "lp" "entry") "licm-alias-hrefine-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_alias_copy_ptr" "lp" "entry") "licm-alias-copy-ptr-hoists")
+      (xa-air-opt-licm-st-check
+        (and (equal (xa-air-opt-licm-alias-src (xa-air-mk-inst '(("d" "i64")) "l.copy" '((var "s")) nil nil nil) t) "s")
+             (null (xa-air-opt-licm-alias-src (xa-air-mk-inst '(("d" "i64")) "l.val.bits" '((var "s")) nil nil nil) nil))
+             (equal (xa-air-opt-licm-alias-src (xa-air-mk-inst '(("d" "i64")) "l.val.bits" '((var "s")) nil nil nil) t) "s"))
+        "licm-alias-src-copy-and-valbits")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_alias_cold_ex" "lp" "entry") "licm-alias-cold-ex-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_x64clean_rgp9" "lp" "entry") "licm-x64clean-rgp9-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_x64sp_rgp" "lp" "body") "licm-x64sp-rgp-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_x64sp_valbits" "lp" "body") "licm-x64sp-valbits-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_cold_exit" "lp" "body") "licm-db-cold-exit-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_2hop" "lp" "body") "licm-db-2hop-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_sibling" "lp" "body") "licm-db-sibling-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_depth5" "lp" "body") "licm-db-depth5-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_hc3" "t0" "entry") "licm-a64-dc-hc3-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_hc4" "t0" "body") "licm-a64-dc-hc4-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_sp6" "t0" "entry") "licm-a64-dc-sp6-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_sp7" "t0" "body") "licm-a64-dc-sp7-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_c20" "lp" "entry") "licm-a64-cap-c20-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_c21" "lp" "body") "licm-a64-cap-c21-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_s14" "lp" "entry") "licm-a64-cap-s14-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_s15" "lp" "body") "licm-a64-cap-s15-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_h10" "lp" "entry") "licm-a64-cap-h10-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_cap_h11" "lp" "body") "licm-a64-cap-h11-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_raw3" "t0" "entry") "licm-a64-dc-raw3-hoists")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_a64_dc_raw4" "t0" "body") "licm-a64-dc-raw4-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_inv_param" "lp" "body") "licm-db-inv-param-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_used_ovf64" "lp" "body") "licm-db-used-ovf64-stays")
+      (xa-air-opt-licm-st-check
+        (and (xa-air-opt-licm-st-at-p m "licm_db_multi" "lp1" "body")
+             (xa-air-opt-licm-st-at-p m "licm_db_multi" "lp2" "body"))
+        "licm-db-multi-both-stay")
+      (xa-air-opt-licm-st-check
+        (and (xa-air-opt-licm-st-at-p m "licm_db_own_63" "lp1" "body")
+             (xa-air-opt-licm-st-at-p m "licm_db_own_63" "lp2" "body"))
+        "licm-db-own-63-both-stay")
+      (xa-air-opt-licm-st-check
+        (and (xa-air-opt-licm-st-at-p m "licm_db_own_64" "lp1" "body")
+             (xa-air-opt-licm-st-at-p m "licm_db_own_64" "lp2" "body"))
+        "licm-db-own-64-both-stay")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_rawlim" "lp" "body") "licm-db-rawlim-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_post_blk65" "lp" "body") "licm-db-post-blk65-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_post_blk65_cap" "lp" "body") "licm-db-post-blk65-cap-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_post_inst513" "lp" "body") "licm-db-post-inst513-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_post_inst513_cap" "lp" "body") "licm-db-post-inst513-cap-stays")
+      (xa-air-opt-licm-st-check
+        (and (xa-air-opt-licm-st-at-p m "licm_db_post_op1025" "lp1" "body1")
+             (xa-air-opt-licm-st-at-p m "licm_db_post_op1025" "lp2" "body2"))
+        "licm-db-post-op1025-shared-stays")
+      (xa-air-opt-licm-st-check (xa-air-opt-licm-st-at-p m "licm_db_post_op1025_cap" "lp" "body") "licm-db-post-op1025-cap-stays"))))
 
 ;; Round-4 fixtures (budget drops and `len-of` facts): a moved instruction whose only link to a length load the
 ;; budget leaves in the loop is a `(len-of ..)` fact, once under register pressure and once in a loop over the size
@@ -617,6 +1279,7 @@
     "      (br cc body done))\n"
     "    (block body ()\n"
     "      (= (lp i64) (l.load (type i64) v (i 6)))\n"
+    "      (= (el i64) (l.load (type i64) v (i 14)))\n"
     "      (= (y i64) (l.add k (i 7)) (facts (len-of lp)))\n"
     "      (= (b2 i64) (l.add b lp))\n"
     "      (= (c2 i64) (l.add c y))\n"
@@ -625,7 +1288,8 @@
     "      (= (f2 i64) (l.add f e))\n"
     "      (= (g2 i64) (l.add g f))\n"
     "      (= (h2 i64) (l.add h g))\n"
-    "      (= (j2 i64) (l.add j h))\n"
+    "      (= (j1 i64) (l.add j h))\n"
+    "      (= (j2 i64) (l.add j1 el))\n"
     "      (= (i2 i64) (l.add i (i 1)))\n"
     "      (jump (hdr i2 b2 c2 d2 e2 f2 g2 h2 j2)))\n"
     "    (block done ()\n"
@@ -793,6 +1457,9 @@
 ;; Parses, hoists and verifies the privileged fixture module, returning `(fn-or-nil verify-ok)` lookups by name.
 (def xa-air-opt-licm-st-mod ()
   (let* ((src (cat "(air-module licm_st (attrs privileged) (data licm_d string \"abcdefgh\")\n"
+                   "  (data licm_lut0 string \"a\") (data licm_lut1 string \"b\") (data licm_lut2 string \"c\")\n"
+                   "  (data licm_lut3 string \"d\") (data licm_lut4 string \"e\") (data licm_lut5 string \"f\")\n"
+                   "  (data licm_lut6 string \"g\")\n"
                 (cat (xa-air-opt-licm-st-pos-src)
                   (cat (xa-air-opt-licm-st-neg-src)
                     (cat (xa-air-opt-licm-st-r2-src)
