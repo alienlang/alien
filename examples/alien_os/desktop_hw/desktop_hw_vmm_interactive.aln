@@ -3,20 +3,17 @@
 ;;; 64-entry pending queue, wait conditions, and off-loop SNAP reply coordination.
 
 (module desktop_hw_vmm_interactive
-  (import desktop_hw_vmm_cli :as cli)
+  (import desktop_hw_vmm_posix :as posix)
   (import desktop_hw_vmm_mmio :as mmio)
   (export Ist ist-new ist-free ist-load-script interactive-poll! check-watchdog quit-requested?)
 
-  (extern-c c-sock-accept "dhw_sock_accept" ((is c-ptr)) -> i32)
-  (extern-c c-sock-read "dhw_sock_read" ((is c-ptr) (buf c-ptr) (cap u64)) -> i64)
-  (extern-c c-is-stat "dhw_is_stat" ((is c-ptr) (field i32)) -> u64)
+  (extern-c c-snap-stat "dhw_snap_stat" ((ss c-ptr) (field i32)) -> u64)
   (extern-c c-snap-submit "dhw_snap_submit"
-    ((is c-ptr) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
+    ((ss c-ptr) (sak-gen u32) (rgb c-ptr) (name c-str)) -> i32)
   (extern-c c-snap-poll "dhw_snap_poll_done"
-    ((is c-ptr) (out-gen c-ptr) (out-name c-ptr) (cap u64)) -> i32)
-  (extern-c c-snap-stall "dhw_snap_set_stall" ((is c-ptr) (kind i32) (ms i32)) -> i32)
-  (extern-c c-snap-active "dhw_snap_is_active" ((is c-ptr)) -> i32)
-  (extern-c c-snap-unlink "dhw_snap_unlink" ((is c-ptr) (name c-str)) -> void)
+    ((ss c-ptr) (out-gen c-ptr) (out-name c-ptr) (cap u64)) -> i32)
+  (extern-c c-snap-stall "dhw_snap_set_stall" ((ss c-ptr) (kind i32) (ms i32)) -> i32)
+  (extern-c c-snap-active "dhw_snap_is_active" ((ss c-ptr)) -> i32)
   (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 
   ;; Typed Pure-Alien interactive state holding zero-GC raw buffers and streaming script buffer.
@@ -87,7 +84,7 @@
   (def ist-load-script ((st Ist) (path str)) -> (pair bool Ist) !ffi
     (let* ((max-sz 1048576)
            (buf (ffi-alloc-buf max-sz))
-           (sz (cli/read-reg-file-nofollow path buf max-sz)))
+           (sz (car (posix/read-reg-nofollow path buf max-sz))))
       (if (< sz 0)
         (progn (ffi-free-buf buf max-sz) (cons nil st))
         (let ((eff-sz (scan-byte-raw buf 0 (as-fx sz) 0)))
@@ -255,11 +252,11 @@
       ((equal line "WAIT_SNAP_POST_LOAD")
        (let ((pt (reg-get st 40)))
          (reg-set st 0 5)
-         (reg-set st 8 (if (fx> pt 0) pt (fx+ (as-fx (c-is-stat is 2)) 1)))
+         (reg-set st 8 (if (fx> pt 0) pt (fx+ (as-fx (c-snap-stat is 1)) 1)))
          t))
       ((equal line "STATUS")
        (send-reply! m is st
-         (cat "(ok status sak_gen=" (str (c-is-stat is 0))
+         (cat "(ok status sak_gen=" (str (c-snap-stat is 0))
               " locked_gen=" (str (mmio/mmio-is-get m 88))
               " flushes=" (str (mmio/mmio-gpu-get m 0))
               " dropped_flushes=" (str (mmio/mmio-gpu-get m 1))
@@ -267,16 +264,16 @@
               " route_ok=" (str (mmio/mmio-is-get m 112))
               " route_drop=" (str (mmio/mmio-is-get m 120))
               " fifo=" (str (mmio/mmio-is-get m 8))
-              " eintr=" (str (c-is-stat is 1))
-              " snap_post_load_hits=" (str (c-is-stat is 2)) ")\n")))
+              " eintr=" (str (mmio/mmio-is-get m 200))
+              " snap_post_load_hits=" (str (c-snap-stat is 1)) ")\n")))
       ((starts-with? line "SNAP ")
        (let ((nm (sub line 5 (len line))))
          (cond
            ((not (valid-snap-name? nm)) (send-reply! m is st "(err bad_snap_name)\n"))
-           ((= (c-is-stat is 4) 0) (send-reply! m is st "(err no_snap_dir)\n"))
+           ((= (c-snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
            ((or (not (fx= (mmio/mmio-is-get m 96) 0))
                 (fx= (mmio/mmio-gpu-have-scanout m) 0)
-                (not (fx= (mmio/mmio-gpu-sak-gen m) (as-fx (c-is-stat is 0)))))
+                (not (fx= (mmio/mmio-gpu-sak-gen m) (as-fx (c-snap-stat is 0)))))
             (send-reply! m is st "(err snap_pending_lock)\n"))
            (t
             (let ((rc (c-snap-submit is (mmio/mmio-gpu-sak-gen m)
@@ -299,7 +296,7 @@
            ((or (not (TokI64-ok rm)) (not (fx= (TokI64-next rm) (len line)))
                 (fx> (TokI64-val rm) 2000))
             (send-reply! m is st "(err bad_stall)\n"))
-           ((= (c-is-stat is 4) 0) (send-reply! m is st "(err no_snap_dir)\n"))
+           ((= (c-snap-stat is 2) 0) (send-reply! m is st "(err no_snap_dir)\n"))
            (t
             (let ((kd (cond ((equal (TokStr-val rk) "pre_linkat") 1)
                             ((equal (TokStr-val rk) "post_load") 2) (t 0))))
@@ -348,7 +345,7 @@
            (res (c-snap-poll is gen-ptr nbuf 96)))
       (if (fx= res 0) t
         (let* ((jgen (fxor (ffi-read-u16 gen-ptr 0) (fxshl (ffi-read-u16 gen-ptr 2) 16)))
-               (cgen (as-fx (c-is-stat is 0)))
+               (cgen (as-fx (c-snap-stat is 0)))
                (nm0 (ffi-read-cstr nbuf 96))
                (nm (if (null nm0) "" nm0))
                (reply
@@ -356,7 +353,8 @@
                    ((and (fx= res 1) (fx= jgen cgen)) (cat "(ok snap " nm " " (str jgen) ")\n"))
                    ((fx= res 2) "(err snap_exists)\n")
                    ((or (fx= res 3) (and (fx= res 1) (not (fx= jgen cgen))))
-                    (progn (if (fx= res 1) (c-snap-unlink is nm) nil) "(err snap_aborted_by_sak)\n"))
+                    (progn (if (fx= res 1) (posix/unlink-at (as-fx (c-snap-stat is 3)) nm) nil)
+                           "(err snap_aborted_by_sak)\n"))
                    (t "(err snap_io)\n"))))
           (reg-set st 40 0)
           (if (fx= (reg-get st 0) 4) (reg-set st 0 0) nil)
@@ -387,7 +385,7 @@
                     (send-reply! m is st (cat "(ok route " (str ro) " " (str (mmio/mmio-is-get m 120)) ")\n")))
              t)))
         ((fx= wk 5)
-         (if (fx>= (as-fx (c-is-stat is 2)) wt)
+         (if (fx>= (as-fx (c-snap-stat is 1)) wt)
            (progn (reg-set st 0 0) (send-reply! m is st "(ok snap_post_load)\n"))
            t))
         (t t))))
@@ -416,7 +414,7 @@
   ;; Extract and dispatch complete framed lines from rx-buf with NUL and >511 rejection.
   (def- drain-rx-lines ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let ((rx-len (reg-get st 24)) (rx (Ist-rx st)))
-      (if (or (= (c-is-stat is 3) 0) (fx<= rx-len 0)) t
+      (if (or (fx< (mmio/mmio-is-get m 192) 0) (fx<= rx-len 0)) t
         (let ((nl (scan-byte-raw rx 0 rx-len 10)))
           (if (fx>= nl rx-len)
             (if (fx>= rx-len 4095)
@@ -448,7 +446,7 @@
   ;; Drain queued non-priority client lines whenever not waiting or quitting.
   (def- drain-pending-q ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (let ((plen (reg-get st 72)))
-      (if (or (= (c-is-stat is 3) 0) (not (fx= (reg-get st 0) 0))
+      (if (or (fx< (mmio/mmio-is-get m 192) 0) (not (fx= (reg-get st 0) 0))
               (quit-requested? m) (fx<= plen 0))
         t
         (let* ((hd (reg-get st 64))
@@ -486,16 +484,22 @@
   (def interactive-poll! ((is int) (m mmio/MmioSt) (st Ist)) -> bool (!io !ffi)
     (check-snap-completion is m st)
     (check-pending-wait is m st)
-    (if (fx= (c-sock-accept is) 1) (reset-client-state st nil) nil)
-    (if (not (= (c-is-stat is 3) 0))
-      (let* ((rx-len (reg-get st 24))
-             (avail (fx- 4095 rx-len))
-             (r (c-sock-read is (ffi-ptr-add (Ist-rx st) rx-len) avail)))
-        (if (< r 0)
-          (reset-client-state st t)
-          (progn
-            (if (> r 0) (reg-set st 24 (fx+ rx-len (as-fx r))) nil)
-            (drain-rx-lines is m st)
-            (drain-pending-q is m st))))
+    (if (fx< (mmio/mmio-is-get m 192) 0)
+      (let ((cfd (posix/sock-accept! (mmio/mmio-is-get m 184))))
+        (if (fx>= cfd 0)
+          (progn (mmio/mmio-is-set! m 192 cfd) (reset-client-state st nil))
+          nil))
       nil)
+    (let ((cfd (mmio/mmio-is-get m 192)))
+      (if (fx>= cfd 0)
+        (let* ((rx-len (reg-get st 24))
+               (avail (fx- 4095 rx-len))
+               (r (posix/sock-read! cfd (ffi-ptr-add (Ist-rx st) rx-len) avail)))
+          (if (< r 0)
+            (progn (mmio/mmio-close-client! m) (reset-client-state st t))
+            (progn
+              (if (> r 0) (reg-set st 24 (fx+ rx-len (as-fx r))) nil)
+              (drain-rx-lines is m st)
+              (drain-pending-q is m st))))
+        nil))
     (drain-script is m st)))
