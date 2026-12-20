@@ -1735,6 +1735,142 @@ static int parse_strict_int(const char *s, int lo, int hi, const char *flag) {
     return (int)v;
 }
 
+/* Wave 4 regression: verify 4-warp parallel C==1 dispatch prefix scan across all
+ * 4 warp boundaries (E in {1, 128, 129, 256, 257, 384, 385, 512}) against an
+ * independent serial CPU oracle for counts, offsets[0..E], padded_offsets[0..E],
+ * tile_offsets[0..E], tile_map, slot_map, AND invalid_route flag detection. */
+static void test_dispatch_c1_warp_boundaries() {
+    cudaDeviceProp dp{}; CHECK_CUDA(cudaGetDeviceProperties(&dp, 0));
+    const int32_t Es[] = {1, 128, 129, 256, 257, 384, 385, 512};
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&st));
+    for (int ei = 0; ei < (int)(sizeof(Es) / sizeof(Es[0])); ++ei) {
+        const int32_t E = Es[ei];
+        const int32_t K = (E >= 4) ? 4 : 1;
+        const int32_t B = 32; /* M = B*K <= 128 -> guaranteed C == 1 single-block dispatch! */
+        const int32_t M = B * K;
+        const int32_t D = 128, I = 128;
+        const int32_t TM = amoe_select_tm(B, K, E, dp.major >= 9, AMOE_DTYPE_BF16);
+
+        AlienMoeConfig cfg = make_cfg(B, E, K, D, I, 0, AMOE_DTYPE_BF16, AMOE_ROUTER_SOFTMAX, 0, 1, 0, 0, 0);
+
+        void *d_wgu = nullptr, *d_wd = nullptr;
+        size_t wgu_sz = (size_t)E * 2 * I * D * 2;
+        size_t wd_sz  = (size_t)E * D * I * 2;
+        CHECK_CUDA(cudaMalloc(&d_wgu, wgu_sz));
+        CHECK_CUDA(cudaMalloc(&d_wd, wd_sz));
+        CHECK_CUDA(cudaMemset(d_wgu, 0, wgu_sz));
+        CHECK_CUDA(cudaMemset(d_wd, 0, wd_sz));
+
+        AmoeWorkspacePlan plan{};
+        CHECK_EQ(amoe_plan_workspace(&cfg, &plan), AMOE_OK, "c1 plan");
+        void *d_ws = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_ws, plan.total_bytes));
+        CHECK_CUDA(cudaMemset(d_ws, 0x5A, plan.total_bytes));
+
+        AlienMoeEngine *eng = nullptr;
+        CHECK_EQ(alien_moe_create(&cfg, d_ws, plan.total_bytes, &eng), AMOE_OK, "c1 create");
+        AlienMoeWeights w{};
+        w.struct_size = sizeof(w); w.abi_version = ALIEN_MOE_ABI_VERSION;
+        w.w_gate_up = d_wgu; w.w_gate_up_bytes = wgu_sz;
+        w.w_down = d_wd; w.w_down_bytes = wd_sz;
+        CHECK_EQ(alien_moe_set_weights(eng, &w), AMOE_OK, "c1 set_weights");
+
+        /* Deterministic routed indices exercising all 4 warps (low, mid, warp boundaries, E-1) + collisions */
+        std::vector<int32_t> h_idx((size_t)M);
+        std::vector<float> h_wt((size_t)M, 1.0f / (float)K);
+        for (int t = 0; t < B; ++t) {
+            for (int k = 0; k < K; ++k) {
+                int32_t ex = (k == 0 && t < 8) ? (E - 1 - (t % E))
+                           : (k == 1 && E > 256) ? (256 + (t % (E - 256)))
+                           : (k == 2 && E > 384) ? (384 + (t % (E - 384)))
+                           : ((t * 17 + k * 97) % E);
+                h_idx[t * K + k] = ex;
+            }
+        }
+        uint16_t *dx = nullptr, *dy = nullptr;
+        int32_t *d_idx = nullptr; float *d_wt = nullptr;
+        CHECK_CUDA(cudaMalloc(&dx, (size_t)B * D * 2));
+        CHECK_CUDA(cudaMalloc(&dy, (size_t)B * D * 2));
+        CHECK_CUDA(cudaMalloc(&d_idx, (size_t)M * 4));
+        CHECK_CUDA(cudaMalloc(&d_wt, (size_t)M * 4));
+        CHECK_CUDA(cudaMemset(dx, 0, (size_t)B * D * 2));
+        CHECK_CUDA(cudaMemcpy(d_idx, h_idx.data(), (size_t)M * 4, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_wt, h_wt.data(), (size_t)M * 4, cudaMemcpyHostToDevice));
+
+        CHECK_EQ(alien_moe_forward_routed(eng, dx, (size_t)B * D * 2,
+                                          d_idx, (size_t)M * 4, d_wt, (size_t)M * 4,
+                                          dy, (size_t)B * D * 2, B, st),
+                 AMOE_OK, "c1 valid routed forward");
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        /* Serial CPU oracle */
+        std::vector<int32_t> o_cnt(E, 0), o_off(E + 1, 0), o_poff(E + 1, 0), o_toff(E + 1, 0);
+        for (int s = 0; s < M; ++s) o_cnt[h_idx[s]]++;
+        for (int e = 0; e < E; ++e) {
+            int32_t c = o_cnt[e];
+            int32_t t = (c + TM - 1) / TM;
+            o_off[e + 1]  = o_off[e] + c;
+            o_poff[e + 1] = o_poff[e] + t * TM;
+            o_toff[e + 1] = o_toff[e] + t;
+        }
+        std::vector<int32_t> o_slot(M, -1), o_pslot(M, -1), run(E, 0);
+        for (int s = 0; s < M; ++s) {
+            int32_t ex = h_idx[s];
+            int32_t r  = run[ex]++;
+            o_slot[s]  = o_off[ex] + r;
+            o_pslot[s] = o_poff[ex] + r;
+        }
+        std::vector<uint64_t> o_tmap((size_t)o_toff[E], 0ull);
+        for (int e = 0; e < E; ++e) {
+            int32_t nt = o_toff[e + 1] - o_toff[e];
+            for (int lt = 0; lt < nt; ++lt)
+                o_tmap[o_toff[e] + lt] = ((uint64_t)(uint32_t)e << 32) | (uint64_t)(uint32_t)lt;
+        }
+
+        std::vector<int32_t> g_cnt(E), g_off(E + 1), g_poff(E + 1), g_toff(E + 1), g_slot(M), g_pslot(M);
+        std::vector<uint64_t> g_tmap((size_t)o_toff[E]);
+        uint32_t g_inv = 99u;
+        CHECK_CUDA(cudaMemcpy(g_cnt.data(),   (const char *)d_ws + plan.off_counts,          (size_t)E * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_off.data(),   (const char *)d_ws + plan.off_offsets,         (size_t)(E + 1) * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_poff.data(),  (const char *)d_ws + plan.off_padded_offsets,  (size_t)(E + 1) * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_toff.data(),  (const char *)d_ws + plan.off_tile_offsets,    (size_t)(E + 1) * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_slot.data(),  (const char *)d_ws + plan.off_slot_map,        (size_t)M * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_pslot.data(), (const char *)d_ws + plan.off_padded_slot_map, (size_t)M * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(g_tmap.data(),  (const char *)d_ws + plan.off_tile_map,        (size_t)o_toff[E] * 8, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(&g_inv,         (const char *)d_ws + plan.off_fault_flag,      4, cudaMemcpyDeviceToHost));
+
+        CHECK_EQ((int)g_inv, 0, "c1 valid fault_flag==0");
+        CHECK_TRUE(g_cnt == o_cnt,     "c1 counts exact match");
+        CHECK_TRUE(g_off == o_off,     "c1 offsets[0..E] exact match");
+        CHECK_TRUE(g_poff == o_poff,   "c1 padded_offsets[0..E] exact match");
+        CHECK_TRUE(g_toff == o_toff,   "c1 tile_offsets[0..E] exact match");
+        CHECK_TRUE(g_slot == o_slot,   "c1 slot_map exact match");
+        CHECK_TRUE(g_pslot == o_pslot, "c1 padded_slot_map exact match");
+        CHECK_TRUE(g_tmap == o_tmap,   "c1 tile_map exact match");
+
+        /* Out-of-range expert id (E and -1) must set fault_flag != 0 cleanly */
+        int32_t bad_ids[2] = {E, -1};
+        for (int bi = 0; bi < 2; ++bi) {
+            h_idx[M - 1] = bad_ids[bi];
+            CHECK_CUDA(cudaMemcpy(d_idx, h_idx.data(), (size_t)M * 4, cudaMemcpyHostToDevice));
+            CHECK_EQ(alien_moe_forward_routed(eng, dx, (size_t)B * D * 2,
+                                              d_idx, (size_t)M * 4, d_wt, (size_t)M * 4,
+                                              dy, (size_t)B * D * 2, B, st),
+                     AMOE_OK, "c1 out-of-range launch ok");
+            int32_t qf = 0;
+            CHECK_EQ(alien_moe_query_fault(eng, &qf, st), AMOE_OK, "c1 query_fault");
+            CHECK_TRUE(qf != 0, "c1 out-of-range sets fault_flag!=0");
+        }
+
+        alien_moe_destroy(eng);
+        cudaFree(dx); cudaFree(dy); cudaFree(d_idx); cudaFree(d_wt);
+        cudaFree(d_ws); cudaFree(d_wgu); cudaFree(d_wd);
+    }
+    cudaStreamDestroy(st);
+    printf("PASS: Wave 4 C==1 4-warp dispatch scan boundary oracle (E=1,128,129,256,257,384,385,512 + invalid_route)\n");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     CHECK_EQ(fesetround(FE_TONEAREST), 0, "FE_TONEAREST");
@@ -1829,6 +1965,7 @@ int main(int argc, char **argv) {
 #endif
     test_hopper_stage_reuse_and_amax_stress();
     test_adversarial_wave3_regressions();
+    test_dispatch_c1_warp_boundaries();
     printf("ALL ALIENMOE CERTIFICATION TESTS PASSED!\n");
     return 0;
 }
