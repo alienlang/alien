@@ -1,0 +1,650 @@
+;;; AlienOS Capstone Ring-0 TPM 2.0 freestanding Typed Alien-S leaves (capstone_tpm_leaves.aln).
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
+;;; bench/alien_os/kvm/kvm_os_{inline,kernels}.aln, examples/alien_os/smp_net_x64/net_emit.aln,
+;;; and examples/alien_os/unified_x64/capstone_leaves.aln (reusing its SHA-256 core under a private prefix).
+;;; Pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool) passing
+;;; build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64 (plus zero-SIMD audit under --pq-stage1).
+
+;; Rewrites symbol occurrences in a quoted Typed Alien-S AST according to an exact alist map.
+(def xa-tpm-rename-ast (form rmap)
+  (cond
+    ((null form) nil)
+    ((symbolp form)
+     (let ((hit (assoc form rmap)))
+       (if hit (cdr hit) form)))
+    ((pairp form)
+     (cons (xa-tpm-rename-ast (car form) rmap) (xa-tpm-rename-ast (cdr form) rmap)))
+    (t form)))
+
+;; Returns the 6 SHA-256 core leaves from capstone_leaves.aln renamed with a private `tpm_` prefix.
+(def xa-tpm-sha256-src ()
+  (let ((rmap '((sha256_init_k0 . tpm_sha256_init_k0)
+                (sha256_init_k1 . tpm_sha256_init_k1)
+                (sha256_init . tpm_sha256_init)
+                (sha256_compress . tpm_sha256_compress)
+                (sha256_update . tpm_sha256_update)
+                (sha256_final . tpm_sha256_final))))
+    (xa-tpm-rename-ast
+      (append (xa-cap-sha256-k-src) (xa-cap-sha256-core-src))
+      rmap)))
+
+;; Streaming SHA-256 slice-range helpers, big-endian word codecs, and constant-time equality/zero helpers.
+(def xa-tpm-util-src ()
+  '(;; Constant-time equality over a[0..n) and b[0..n); returns 1 if equal and same length, 0 otherwise.
+    (def ktpm_leaf_ct_eq ((a (slice u8)) (b (slice u8))) -> i64
+      (let ((n i64 (len a)))
+        (if (!= n (len b)) (return 0))
+        (let ((i i64 0) (d i64 0))
+          (while (< i n)
+            (set! d (bit-or d (bit-xor (at a i) (at b i))))
+            (set! i (+ i 1)))
+          (return (if (= d 0) 1 0)))))
+
+    ;; Constant-time equality over two ranges within one buffer: buf[ao..ao+n) vs buf[bo..bo+n).
+    (def tpm_ct_eq_self ((buf (slice u8)) (ao i64) (bo i64) (n i64)) -> i64
+      (let ((i i64 0) (d i64 0))
+        (while (< i n)
+          (set! d (bit-or d (bit-xor (at buf (+ ao i)) (at buf (+ bo i)))))
+          (set! i (+ i 1)))
+        (return (if (= d 0) 1 0))))
+
+    ;; Constant-time all-zero check over a[0..n); returns 1 if all bytes are 0, else 0.
+    (def ktpm_leaf_is_zero ((a (slice u8))) -> i64
+      (let ((n i64 (len a)) (i i64 0) (d i64 0))
+        (while (< i n)
+          (set! d (bit-or d (at a i)))
+          (set! i (+ i 1)))
+        (return (if (= d 0) 1 0))))
+
+    ;; Big-endian 16-bit store into buf[off..off+2).
+    (def tpm_wr16 ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put! buf off (bit-and (shr v 8) 255))
+      (put! buf (+ off 1) (bit-and v 255))
+      (return 0))
+
+    ;; Big-endian 32-bit store into buf[off..off+4).
+    (def tpm_wr32 ((buf (slice u8 mut)) (off i64) (v i64)) -> i64
+      (put! buf off (bit-and (shr v 24) 255))
+      (put! buf (+ off 1) (bit-and (shr v 16) 255))
+      (put! buf (+ off 2) (bit-and (shr v 8) 255))
+      (put! buf (+ off 3) (bit-and v 255))
+      (return 0))
+
+    ;; Big-endian 16-bit load from buf[off..off+2).
+    (def tpm_be16 ((buf (slice u8)) (off i64)) -> i64
+      (return (bit-or (shl (at buf off) 8) (at buf (+ off 1)))))
+
+    ;; Big-endian 32-bit load from buf[off..off+4).
+    (def tpm_be32 ((buf (slice u8)) (off i64)) -> i64
+      (return (bit-or (bit-or (shl (at buf off) 24) (shl (at buf (+ off 1)) 16))
+                      (bit-or (shl (at buf (+ off 2)) 8) (at buf (+ off 3))))))
+
+    ;; Zeroes buf[off..off+n).
+    (def tpm_zero_range ((buf (slice u8 mut)) (off i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n)
+          (put! buf (+ off i) 0)
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Copies n bytes from src[soff..] into dst[doff..], where doff = shr offs 24 and soff = bit-and offs 16777215.
+    (def tpm_copy_range ((dst (slice u8 mut)) (src (slice u8)) (offs i64) (n i64)) -> i64
+      (let ((doff i64 (shr offs 24)) (soff i64 (bit-and offs 16777215)) (i i64 0))
+        (while (< i n)
+          (put! dst (+ doff i) (at src (+ soff i)))
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Streaming SHA-256 range feed/finalize helpers (operating directly on scratch[0..512) with zero intermediate copies).
+(def xa-tpm-sha-stream-src ()
+  '(;; Feeds data[off..off+n) into the active SHA-256 state at s[0..512).
+    (def tpm_sha_feed ((data (slice u8)) (off i64) (n i64) (s (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< n 0) (< off 0) (> (+ off n) (len data)) (< (len s) 512)) (return -1))
+        (let ((pos i64 (load-u64 s 352)) (i i64 0))
+          (if (or (< pos 0) (>= pos 64)) (return -1))
+          (put-u64! s 360 (+ (load-u64 s 360) n))
+          (while (< i n)
+            (put! s (+ 256 pos) (at data (+ off i)))
+            (set! pos (+ pos 1))
+            (set! i (+ i 1))
+            (if (= pos 64)
+              (progn
+                (set! _ (call-leaf tpm_sha256_compress s))
+                (set! pos 0))))
+          (put-u64! s 352 pos)
+          (return 0))))
+
+    ;; Feeds s[off..off+n) from the same scratch buffer into the active SHA-256 state at s[0..512).
+    (def tpm_sha_feed_self ((s (slice u8 mut)) (off i64) (n i64)) -> i64
+      (let ((_ i64 0))
+        (if (or (< n 0) (< off 512) (> (+ off n) (len s))) (return -1))
+        (let ((pos i64 (load-u64 s 352)) (i i64 0))
+          (if (or (< pos 0) (>= pos 64)) (return -1))
+          (put-u64! s 360 (+ (load-u64 s 360) n))
+          (while (< i n)
+            (put! s (+ 256 pos) (at s (+ off i)))
+            (set! pos (+ pos 1))
+            (set! i (+ i 1))
+            (if (= pos 64)
+              (progn
+                (set! _ (call-leaf tpm_sha256_compress s))
+                (set! pos 0))))
+          (put-u64! s 352 pos)
+          (return 0))))
+
+    ;; Pads and compresses the final SHA-256 block at s[0..512), leaving 8 digest words at s[320..352).
+    (def tpm_sha_pad ((s (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (< (len s) 512) (return -1))
+        (let ((pos i64 (load-u64 s 352))
+              (bits i64 (shl (load-u64 s 360) 3)))
+          (if (or (< pos 0) (>= pos 64)) (return -1))
+          (put! s (+ 256 pos) 128)
+          (set! pos (+ pos 1))
+          (if (> pos 56)
+            (progn
+              (while (< pos 64) (put! s (+ 256 pos) 0) (set! pos (+ pos 1)))
+              (set! _ (call-leaf tpm_sha256_compress s))
+              (set! pos 0)))
+          (while (< pos 56) (put! s (+ 256 pos) 0) (set! pos (+ pos 1)))
+          (put-u64! s 312 (bswap64 bits))
+          (set! _ (call-leaf tpm_sha256_compress s))
+          (return 0))))
+
+    ;; Finalizes active SHA-256 state at s[0..512), writing the 32-byte BE digest to dst[doff..doff+32).
+    (def tpm_sha_fin ((dst (slice u8 mut)) (doff i64) (s (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< doff 0) (> (+ doff 32) (len dst)) (!= (call-leaf tpm_sha_pad s) 0)) (return -1))
+        (let ((i i64 0))
+          (while (< i 8)
+            (set! _ (call-leaf tpm_wr32 dst (+ doff (shl i 2)) (load-u32 s (+ 320 (shl i 2)))))
+            (set! i (+ i 1))))
+        (return 0)))
+
+    ;; Finalizes active SHA-256 state at s[0..512) into s[doff..doff+32).
+    (def tpm_sha_fin_self ((s (slice u8 mut)) (doff i64)) -> i64
+      (let ((_ i64 0))
+        (if (or (< doff 512) (> (+ doff 32) (len s)) (!= (call-leaf tpm_sha_pad s) 0)) (return -1))
+        (let ((i i64 0))
+          (while (< i 8)
+            (set! _ (call-leaf tpm_wr32 s (+ doff (shl i 2)) (load-u32 s (+ 320 (shl i 2)))))
+            (set! i (+ i 1))))
+        (return 0)))))
+
+;; Streaming RFC 2104 HMAC-SHA256 and domain-separated HKDF-SHA256 (zero 4 KiB copy buffer; needs 1024 B scratch).
+(def xa-tpm-crypto-src ()
+  '(;; Internal streaming HMAC over key=sc[koff..koff+klen) and msg=sc[moff..moff+mlen), result at sc[doff..doff+32).
+    ;; kl = (shl koff 16) | klen, ml = (shl moff 16) | mlen. Uses sc[0..672) as SHA-256 + ipad/opad/inner workspace.
+    (def tpm_hmac_self ((sc (slice u8 mut)) (kl i64) (ml i64) (doff i64)) -> i64
+      (let ((_ i64 0))
+        (let ((koff i64 (shr kl 16)) (klen i64 (bit-and kl 65535))
+              (moff i64 (shr ml 16)) (mlen i64 (bit-and ml 65535)) (i i64 0))
+          (while (< i 64)
+            (let ((b i64 (if (< i klen) (at sc (+ koff i)) 0)))
+              (put! sc (+ 512 i) (bit-xor b 54))
+              (put! sc (+ 576 i) (bit-xor b 92)))
+            (set! i (+ i 1)))
+          (set! _ (call-leaf tpm_sha256_init sc))
+          (set! _ (call-leaf tpm_sha_feed_self sc 512 64))
+          (set! _ (call-leaf tpm_sha_feed_self sc moff mlen))
+          (set! _ (call-leaf tpm_sha_fin_self sc 640))
+          (set! _ (call-leaf tpm_sha256_init sc))
+          (set! _ (call-leaf tpm_sha_feed_self sc 576 64))
+          (set! _ (call-leaf tpm_sha_feed_self sc 640 32))
+          (set! _ (call-leaf tpm_sha_fin_self sc doff))
+          (return 0))))
+
+    ;; Computes HKDF-SHA256(salt="alien.crypto_safe.v1", ikm, info="gcm-siv256\0"||dom||\x01) into sc[0..32); needs sc >= 1024 B.
+    (def ktpm_leaf_hkdf_sha256 ((ikm (slice u8)) (dom (slice u8)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (< (len sc) 1024) (return -1))
+        ;; salt "alien.crypto_safe.v1" (20 B) at sc[736..756)
+        (put-u64! sc 736 8242482794700827745)
+        (put-u64! sc 744 7377304518338572409)
+        (put-u32! sc 752 829828709)
+        ;; PRK = HMAC(salt, ikm) into sc[768..800)
+        (let ((i i64 0))
+          (while (< i 64)
+            (let ((b i64 (if (< i 20) (at sc (+ 736 i)) 0)))
+              (put! sc (+ 512 i) (bit-xor b 54))
+              (put! sc (+ 576 i) (bit-xor b 92)))
+            (set! i (+ i 1))))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 512 64))
+        (set! _ (call-leaf tpm_sha_feed ikm 0 (len ikm) sc))
+        (set! _ (call-leaf tpm_sha_fin_self sc 640))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 576 64))
+        (set! _ (call-leaf tpm_sha_feed_self sc 640 32))
+        (set! _ (call-leaf tpm_sha_fin_self sc 768))
+        ;; info at sc[800..928) = "gcm-siv256\0" (11 B) || dom[0..min(dlen,115)) || 0x01
+        (put-u64! sc 800 3636209692552553319)
+        (put-u16! sc 808 13877)
+        (put! sc 810 0)
+        (let ((dlen i64 (len dom)) (take i64 0))
+          (set! take (if (> dlen 115) 115 dlen))
+          (set! _ (call-leaf tpm_copy_range sc dom (shl 811 24) take))
+          (put! sc (+ 811 take) 1)
+          (set! _ (call-leaf tpm_hmac_self sc (bit-or (shl 768 16) 32) (bit-or (shl 800 16) (+ 12 take)) 960)))
+        (let ((i i64 0))
+          (while (< i 32) (put! sc i (at sc (+ 960 i))) (set! i (+ i 1))))
+        (set! _ (call-leaf tpm_zero_range sc 32 992))
+        (return 0)))))
+
+;; Pinned TPM 2.0 Stage-1 policy digests (d_seed, d_inc), SRK/SEED templates, and PCR 12/13 expected digests.
+(def xa-tpm-policy-src ()
+  '(;; Computes d_seed (out[0..32)), d_inc (out[32..64)), srk_pub (out[64..90), 26 B) and seed_pub (out[128..174), 46 B).
+    (def ktpm_leaf_policies_and_pubs ((out (slice u8 mut)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len out) 192) (< (len sc) 768)) (return -1))
+        (set! _ (call-leaf tpm_zero_range out 0 192))
+        (set! _ (call-leaf tpm_zero_range sc 512 256))
+        ;; pcr0_dig = SHA256(0^32) -> sc[558..590)
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 512 32))
+        (set! _ (call-leaf tpm_sha_fin_self sc 558))
+        ;; sc[512..590) = 0^32 || BE32(PolicyPCR=0x17F) || sel(PCR12) || pcr0_dig -> d1 at sc[608..640)
+        (set! _ (call-leaf tpm_wr32 sc 544 383))
+        (put! sc 551 1) (put! sc 553 11) (put! sc 554 3) (put! sc 556 16)
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 512 78))
+        (set! _ (call-leaf tpm_sha_fin_self sc 608))
+        ;; d_seed = SHA256(d1 || BE32(PolicyCC=0x16C) || BE32(Unseal=0x15E)) -> out[0..32)
+        (set! _ (call-leaf tpm_wr32 sc 640 364))
+        (set! _ (call-leaf tpm_wr32 sc 644 350))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 608 40))
+        (set! _ (call-leaf tpm_sha_fin out 0 sc))
+        ;; d_inc = SHA256(0^32 || BE32(PolicyCC=0x16C) || BE32(NV_Increment=0x134)) -> out[32..64)
+        (set! _ (call-leaf tpm_zero_range sc 608 40))
+        (set! _ (call-leaf tpm_wr32 sc 640 364))
+        (set! _ (call-leaf tpm_wr32 sc 644 308))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 608 40))
+        (set! _ (call-leaf tpm_sha_fin out 32 sc))
+        ;; srk_pub (26 B) at out[64..90)
+        (set! _ (call-leaf tpm_wr16 out 64 35)) (set! _ (call-leaf tpm_wr16 out 66 11)) (set! _ (call-leaf tpm_wr32 out 68 196722))
+        (set! _ (call-leaf tpm_wr16 out 74 6)) (set! _ (call-leaf tpm_wr16 out 76 128)) (set! _ (call-leaf tpm_wr16 out 78 67))
+        (set! _ (call-leaf tpm_wr16 out 80 16)) (set! _ (call-leaf tpm_wr16 out 82 3)) (set! _ (call-leaf tpm_wr16 out 84 16))
+        ;; seed_pub (46 B) at out[128..174)
+        (set! _ (call-leaf tpm_wr16 out 128 8)) (set! _ (call-leaf tpm_wr16 out 130 11)) (set! _ (call-leaf tpm_wr32 out 132 146))
+        (set! _ (call-leaf tpm_wr16 out 136 32))
+        (let ((i i64 0))
+          (while (< i 32) (put! out (+ 138 i) (at out i)) (set! i (+ i 1))))
+        (set! _ (call-leaf tpm_wr16 out 170 16))
+        (set! _ (call-leaf tpm_zero_range sc 0 768))
+        (return 0)))
+
+    ;; Computes PCR 12 (out[0]=0: "AOSV21P12CLOSE"||aosu1) or PCR 13 (out[0]=1/2: "AOSV21P13"||1||pq||aosu1)
+    ;; event digest into out[0..32) and expected extended PCR value SHA256(0^32||ev) into out[32..64).
+    (def ktpm_leaf_pcr_expected ((aosu1 (slice u8)) (out (slice u8 mut)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len aosu1) 32) (< (len out) 64) (< (len sc) 640)) (return -1))
+        (let ((kind i64 (at out 0)) (inlen i64 0))
+          (set! _ (call-leaf tpm_zero_range sc 512 128))
+          (if (= kind 0)
+            (progn
+              (put-u64! sc 512 3553394198261747521)
+              (put-u32! sc 520 1330398002)
+              (put-u16! sc 524 17747)
+              (set! _ (call-leaf tpm_copy_range sc aosu1 (shl 526 24) 32))
+              (set! inlen 46))
+            (progn
+              (put-u64! sc 512 3553394198261747521)
+              (put! sc 520 51) (put! sc 521 1) (put! sc 522 (if (= kind 2) 1 0))
+              (set! _ (call-leaf tpm_copy_range sc aosu1 (shl 523 24) 32))
+              (set! inlen 43)))
+          (set! _ (call-leaf tpm_sha256_init sc))
+          (set! _ (call-leaf tpm_sha_feed_self sc 512 inlen))
+          (set! _ (call-leaf tpm_sha_fin out 0 sc))
+          (set! _ (call-leaf tpm_zero_range sc 512 32))
+          (let ((i i64 0))
+            (while (< i 32) (put! sc (+ 544 i) (at out i)) (set! i (+ i 1))))
+          (set! _ (call-leaf tpm_sha256_init sc))
+          (set! _ (call-leaf tpm_sha_feed_self sc 512 64))
+          (set! _ (call-leaf tpm_sha_fin out 32 sc))
+          (set! _ (call-leaf tpm_zero_range sc 0 640))
+          (return 0))))))
+
+;; TPM 2.0 HMAC session command builder and response verifier (streaming SHA-256, needs sc >= 1024 B).
+(def xa-tpm-hmac-wire-src ()
+  '(;; Builds a full TPM_ST_SESSIONS HMAC-authenticated command from packed `req` into `cmd`.
+    ;; req: cc(4) nhandles(4) hnames_len(4) plen(4) sess_h(4) nonce_c(32) nonce_t(32) handles[8](32) hnames params.
+    (def ktpm_leaf_build_cmd_hmac ((cmd (slice u8 mut)) (req (slice u8)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len req) 116) (< (len sc) 1024)) (return -1))
+        (let* ((cc i64 (load-u32 req 0))
+               (nh i64 (load-u32 req 4))
+               (hnlen i64 (load-u32 req 8))
+               (plen i64 (load-u32 req 12))
+               (shandle i64 (load-u32 req 16))
+               (hdrsz i64 (+ 87 (shl nh 2))))
+          (if (or (> nh 8) (> hnlen 4100) (> plen (- 4100 hnlen))
+                  (> (+ (+ 116 hnlen) plen) (len req))
+                  (> hdrsz (len cmd)) (> plen (- (len cmd) hdrsz)))
+            (return -1))
+          ;; cpHash = SHA256(BE32(cc) || hnames || params) -> sc[704..736)
+          (set! _ (call-leaf tpm_wr32 sc 672 cc))
+          (set! _ (call-leaf tpm_sha256_init sc))
+          (set! _ (call-leaf tpm_sha_feed_self sc 672 4))
+          (set! _ (call-leaf tpm_sha_feed req 116 hnlen sc))
+          (set! _ (call-leaf tpm_sha_feed req (+ 116 hnlen) plen sc))
+          (set! _ (call-leaf tpm_sha_fin_self sc 704))
+          ;; msg97 at sc[704..801) = cpHash || nonce_caller || nonce_tpm || 1 -> HMAC("", msg97) at sc[832..864)
+          (set! _ (call-leaf tpm_copy_range sc req (bit-or (shl 736 24) 20) 32))
+          (set! _ (call-leaf tpm_copy_range sc req (bit-or (shl 768 24) 52) 32))
+          (put! sc 800 1)
+          (set! _ (call-leaf tpm_hmac_self sc 0 (bit-or (shl 704 16) 97) 832))
+          (let ((p i64 10) (i i64 0))
+            (while (< i nh)
+              (set! _ (call-leaf tpm_wr32 cmd p (load-u32 req (+ 84 (shl i 2)))))
+              (set! p (+ p 4)) (set! i (+ i 1)))
+            (set! _ (call-leaf tpm_wr32 cmd p 73)) (set! p (+ p 4))
+            (set! _ (call-leaf tpm_wr32 cmd p shandle)) (set! p (+ p 4))
+            (set! _ (call-leaf tpm_wr16 cmd p 32)) (set! p (+ p 2))
+            (set! _ (call-leaf tpm_copy_range cmd req (bit-or (shl p 24) 20) 32)) (set! p (+ p 32))
+            (put! cmd p 1) (set! p (+ p 1))
+            (set! _ (call-leaf tpm_wr16 cmd p 32)) (set! p (+ p 2))
+            (let ((k i64 0))
+              (while (< k 32) (put! cmd (+ p k) (at sc (+ 832 k))) (set! k (+ k 1))))
+            (set! p (+ p 32))
+            (set! _ (call-leaf tpm_copy_range cmd req (bit-or (shl p 24) (+ 116 hnlen)) plen)) (set! p (+ p plen))
+            (set! _ (call-leaf tpm_wr16 cmd 0 32770))
+            (set! _ (call-leaf tpm_wr32 cmd 2 p))
+            (set! _ (call-leaf tpm_wr32 cmd 6 cc))
+            (set! _ (call-leaf tpm_zero_range sc 0 1024))
+            (return p)))))
+
+    ;; Verifies a TPM_ST_SESSIONS HMAC response; updates sess_meta (nonce_tpm, handle, last_rc, param_off, param_len).
+    ;; Returns 0 on valid HMAC, >0 TPM rc on non-success response, -1 on short frame (<10 B), -2 on tamper/format error.
+    (def ktpm_leaf_verify_rsp_hmac ((rsp (slice u8)) (sm (slice u8 mut)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len sm) 96) (< (len sc) 1024)) (return -1))
+        (let* ((cc i64 (load-u32 sm 0))
+               (nh i64 (load-u32 sm 4))
+               (rlen i64 (load-u32 sm 8)))
+          (if (or (< rlen 10) (> rlen (len rsp))) (return -1))
+          (let ((tag i64 (call-leaf tpm_be16 rsp 0))
+                (rc i64 (call-leaf tpm_be32 rsp 6)))
+            (put-u32! sm 84 rc)
+            (if (!= rc 0) (return rc))
+            (if (or (!= tag 32770) (> nh 8)) (return -2))
+            (let ((pos i64 (+ 10 (shl nh 2))))
+              (if (or (> pos rlen) (< (- rlen pos) 4)) (return -2))
+              (let ((plen i64 (call-leaf tpm_be32 rsp pos)))
+                (set! pos (+ pos 4))
+                (if (or (> plen 4096) (> plen (- rlen pos)) (< (- (- rlen pos) plen) 5)) (return -2))
+                (let ((poff i64 pos) (apos i64 (+ pos plen)))
+                  (let ((ntlen i64 (call-leaf tpm_be16 rsp apos)))
+                    (set! apos (+ apos 2))
+                    (if (or (!= ntlen 32) (< (- rlen apos) 35)) (return -2))
+                    (let ((ntoff i64 apos)
+                          (attrs i64 (at rsp (+ apos 32)))
+                          (hmlen i64 (call-leaf tpm_be16 rsp (+ apos 33))))
+                      (set! apos (+ apos 35))
+                      (if (or (!= hmlen 32) (!= (- rlen apos) 32)) (return -2))
+                      ;; rpHash = SHA256(BE32(0) || BE32(cc) || params) -> sc[704..736)
+                      (set! _ (call-leaf tpm_wr32 sc 672 0))
+                      (set! _ (call-leaf tpm_wr32 sc 676 cc))
+                      (set! _ (call-leaf tpm_sha256_init sc))
+                      (set! _ (call-leaf tpm_sha_feed_self sc 672 8))
+                      (set! _ (call-leaf tpm_sha_feed rsp poff plen sc))
+                      (set! _ (call-leaf tpm_sha_fin_self sc 704))
+                      ;; msg97 at sc[704..801) = rpHash || nt || nonce_caller || attrs -> exp_hm at sc[832..864)
+                      (set! _ (call-leaf tpm_copy_range sc rsp (bit-or (shl 736 24) ntoff) 32))
+                      (let ((i i64 0))
+                        (while (< i 32) (put! sc (+ 768 i) (at sm (+ 20 i))) (set! i (+ i 1))))
+                      (put! sc 800 attrs)
+                      (set! _ (call-leaf tpm_hmac_self sc 0 (bit-or (shl 704 16) 97) 832))
+                      ;; Constant-time compare exp_hm (sc[832..864)) vs got_hm (rsp[apos..apos+32))
+                      (let ((k i64 0) (diff i64 0))
+                        (while (< k 32)
+                          (set! diff (bit-or diff (bit-xor (at sc (+ 832 k)) (at rsp (+ apos k)))))
+                          (set! k (+ k 1)))
+                        (set! _ (call-leaf tpm_zero_range sc 0 1024))
+                        (if (!= diff 0) (return -2)))
+                      (set! _ (call-leaf tpm_copy_range sm rsp (bit-or (shl 52 24) ntoff) 32))
+                      (if (= (bit-and attrs 1) 0) (put-u32! sm 16 0))
+                      (put-u32! sm 88 poff)
+                      (put-u32! sm 92 plen)
+                      (return 0))))))))))))
+
+;; Command builders for Startup, StartAuthSession, simple 1/2-arg commands, PolicyPCR, policy sessions, and NV define.
+(def xa-tpm-cmd-builders-src ()
+  '(;; Unified builder for simple/policy TPM commands.
+    ;; kind: 0=Startup(su=a0), 1=1-u32(cc=a0,h=a1), 2=2-u32(cc=a0,h=a1,v=a2), 3=StartAuthSession(stype=a0),
+    ;;       4=1-h policy cmd(cc=a0,h=a1,ps=a2), 5=2-same-h policy cmd(cc=a0,h=a1,ps=a2), 6=GetRandom(n=a0).
+    (def ktpm_leaf_build_cmd ((cmd (slice u8 mut)) (kind i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (let ((_ i64 0))
+        (if (< (len cmd) 64) (return -1))
+        (if (= kind 0)
+          (progn
+            (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 12))
+            (set! _ (call-leaf tpm_wr32 cmd 6 324)) (set! _ (call-leaf tpm_wr16 cmd 10 a0))
+            (return 12)))
+        (if (= kind 1)
+          (progn
+            (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 14))
+            (set! _ (call-leaf tpm_wr32 cmd 6 a0)) (set! _ (call-leaf tpm_wr32 cmd 10 a1))
+            (return 14)))
+        (if (= kind 2)
+          (progn
+            (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 18))
+            (set! _ (call-leaf tpm_wr32 cmd 6 a0)) (set! _ (call-leaf tpm_wr32 cmd 10 a1)) (set! _ (call-leaf tpm_wr32 cmd 14 a2))
+            (return 18)))
+        (if (= kind 3)
+          (progn
+            (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 59)) (set! _ (call-leaf tpm_wr32 cmd 6 374))
+            (set! _ (call-leaf tpm_wr32 cmd 10 1073741831)) (set! _ (call-leaf tpm_wr32 cmd 14 1073741831))
+            (set! _ (call-leaf tpm_wr16 cmd 18 32))
+            (let ((i i64 0))
+              (while (< i 32) (put! cmd (+ 20 i) (+ 49 i)) (set! i (+ i 1))))
+            (set! _ (call-leaf tpm_wr16 cmd 52 0)) (put! cmd 54 a0)
+            (set! _ (call-leaf tpm_wr16 cmd 55 16)) (set! _ (call-leaf tpm_wr16 cmd 57 11))
+            (return 59)))
+        (if (or (= kind 4) (= kind 5))
+          (let ((p i64 10))
+            (set! _ (call-leaf tpm_wr32 cmd p a1)) (set! p (+ p 4))
+            (if (= kind 5) (progn (set! _ (call-leaf tpm_wr32 cmd p a1)) (set! p (+ p 4))))
+            (set! _ (call-leaf tpm_wr32 cmd p 9)) (set! p (+ p 4))
+            (set! _ (call-leaf tpm_wr32 cmd p a2)) (set! p (+ p 4))
+            (set! _ (call-leaf tpm_wr16 cmd p 0)) (set! p (+ p 2))
+            (put! cmd p 0) (set! p (+ p 1))
+            (set! _ (call-leaf tpm_wr16 cmd p 0)) (set! p (+ p 2))
+            (set! _ (call-leaf tpm_wr16 cmd 0 32770)) (set! _ (call-leaf tpm_wr32 cmd 2 p)) (set! _ (call-leaf tpm_wr32 cmd 6 a0))
+            (return p)))
+        (if (= kind 6)
+          (progn
+            (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 12))
+            (set! _ (call-leaf tpm_wr32 cmd 6 379)) (set! _ (call-leaf tpm_wr16 cmd 10 a0))
+            (return 12)))
+        (return -1)))
+
+    ;; Builds the 58-byte TPM2_PolicyPCR(ps_h, SHA256(0^32), {SHA256, PCR12}) command into cmd[0..58).
+    (def ktpm_leaf_build_pol_pcr ((cmd (slice u8 mut)) (ps_h i64) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len cmd) 58) (< (len sc) 544)) (return -1))
+        (set! _ (call-leaf tpm_zero_range sc 512 32))
+        (set! _ (call-leaf tpm_wr16 cmd 0 32769)) (set! _ (call-leaf tpm_wr32 cmd 2 58)) (set! _ (call-leaf tpm_wr32 cmd 6 383))
+        (set! _ (call-leaf tpm_wr32 cmd 10 ps_h)) (set! _ (call-leaf tpm_wr16 cmd 14 32))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 512 32))
+        (set! _ (call-leaf tpm_sha_fin cmd 16 sc))
+        (set! _ (call-leaf tpm_wr32 cmd 48 1)) (set! _ (call-leaf tpm_wr16 cmd 52 11))
+        (put! cmd 54 3) (put! cmd 55 0) (put! cmd 56 16) (put! cmd 57 0)
+        (set! _ (call-leaf tpm_zero_range sc 0 544))
+        (return 58)))
+
+    ;; Builds TPM2_NV_DefineSpace params from packed in_buf: handle(4) attrs(4) dsz(2) pol_len(2) pol[32].
+    (def ktpm_leaf_build_nv_define ((params (slice u8 mut)) (inb (slice u8))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len params) 80) (< (len inb) 12)) (return -1))
+        (let* ((handle i64 (load-u32 inb 0))
+               (attrs i64 (load-u32 inb 4))
+               (dsz i64 (load-u16 inb 8))
+               (plen i64 (load-u16 inb 10)))
+          (if (or (> plen 32) (< (len inb) (+ 12 plen))) (return -1))
+          (set! _ (call-leaf tpm_wr16 params 0 0)) (set! _ (call-leaf tpm_wr16 params 2 (+ 14 plen)))
+          (set! _ (call-leaf tpm_wr32 params 4 handle)) (set! _ (call-leaf tpm_wr16 params 8 11))
+          (set! _ (call-leaf tpm_wr32 params 10 attrs)) (set! _ (call-leaf tpm_wr16 params 14 plen))
+          (set! _ (call-leaf tpm_copy_range params inb (bit-or (shl 16 24) 12) plen))
+          (set! _ (call-leaf tpm_wr16 params (+ 16 plen) dsz))
+          (return (+ 18 plen)))))))
+
+;; Response parsers (StartAuthSession, ReadPublic, NV_ReadPublic, PCR_Read) and Stage-1 handle validation.
+(def xa-tpm-parsers-src ()
+  '(;; Parses StartAuthSession (kind=0), ReadPublic (kind=1), or NV_ReadPublic (kind=2) responses.
+    ;; Returns 0 ok, 1 absent (ReadPublic/NV_ReadPublic), -1 fault, -2 tamper.
+    (def ktpm_leaf_parse_pub ((rsp (slice u8)) (rlen i64) (kind i64) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< rlen 10) (> rlen (len rsp))) (return -1))
+        (let ((rc i64 (call-leaf tpm_be32 rsp 6)))
+          (if (= kind 0)
+            (progn
+              (if (or (< (len out) 36) (< rlen 48) (!= rc 0) (!= (call-leaf tpm_be16 rsp 14) 32)) (return -1))
+              (put-u32! out 0 (call-leaf tpm_be32 rsp 10))
+              (set! _ (call-leaf tpm_copy_range out rsp (bit-or (shl 4 24) 16) 32))
+              (return 0)))
+          (if (or (= rc 139) (= rc 395)) (return 1))
+          (if (= kind 1)
+            (progn
+              (if (or (!= rc 0) (< rlen 12) (< (len out) 40)) (return -1))
+              (let ((plen i64 (call-leaf tpm_be16 rsp 10))
+                    (cap i64 (- (len out) 40)))
+                (if (or (> plen cap) (> plen (- rlen 12)) (< (- (- rlen 12) plen) 36)
+                        (!= (call-leaf tpm_be16 rsp (+ 12 plen)) 34))
+                  (return -2))
+                (put-u32! out 0 plen)
+                (set! _ (call-leaf tpm_copy_range out rsp (bit-or (shl 4 24) (+ 14 plen)) 34))
+                (set! _ (call-leaf tpm_copy_range out rsp (bit-or (shl 40 24) 12) plen))
+                (return 0))))
+          (if (= kind 2)
+            (progn
+              (if (or (!= rc 0) (< rlen 28) (< (len out) 80)) (return -1))
+              (set! _ (call-leaf tpm_zero_range out 0 80))
+              (let ((plen i64 (call-leaf tpm_be16 rsp 10)))
+                (if (or (< plen 14) (> plen (- rlen 12)) (< (- (- rlen 12) plen) 36)
+                        (!= (call-leaf tpm_be16 rsp (+ 12 plen)) 34))
+                  (return -2))
+                (let ((attrs i64 (call-leaf tpm_be32 rsp 18))
+                      (pollen i64 (call-leaf tpm_be16 rsp 22)))
+                  (if (or (> pollen 32) (> pollen (- plen 14))) (return -2))
+                  (put-u32! out 0 1)
+                  (put-u32! out 4 attrs)
+                  (put-u16! out 8 (call-leaf tpm_be16 rsp (+ 24 pollen)))
+                  (put-u16! out 10 pollen)
+                  (set! _ (call-leaf tpm_copy_range out rsp (bit-or (shl 12 24) 24) pollen))
+                  (set! _ (call-leaf tpm_copy_range out rsp (bit-or (shl 44 24) (+ 14 plen)) 34))
+                  (return 0)))))
+          (return -1))))
+
+    ;; PCR selection builder (mode=0: io[0]=lo, io[1]=hi -> io[0..10)) and PCR_Read response parser (mode=1/2).
+    (def ktpm_leaf_pcr_sel_parse ((rp (slice u8)) (io (slice u8 mut)) (mode i64)) -> i64
+      (let ((_ i64 0))
+        (if (< (len io) 80) (return -1))
+        (if (= mode 0)
+          (let ((lo i64 (at io 0)) (hi i64 (at io 1)))
+            (if (or (>= lo 24) (>= hi 24) (> lo hi)) (return -1))
+            (set! _ (call-leaf tpm_zero_range io 0 10))
+            (put! io 3 1) (put! io 5 11) (put! io 6 3)
+            (let ((b0 i64 (+ 7 (shr lo 3))) (b1 i64 (+ 7 (shr hi 3))))
+              (put! io b0 (bit-or (at io b0) (shl 1 (bit-and lo 7))))
+              (put! io b1 (bit-or (at io b1) (shl 1 (bit-and hi 7)))))
+            (return 10)))
+        (let ((n i64 (len rp)) (want i64 (if (= mode 1) 1 2)) (minlen i64 (if (= mode 1) 52 86)))
+          (if (or (< n minlen) (!= (call-leaf tpm_be32 rp 4) 1) (!= (call-leaf tpm_be16 rp 8) 11)
+                  (!= (at rp 10) 3) (!= (at rp 11) (at io 7)) (!= (at rp 12) (at io 8))
+                  (!= (at rp 13) (at io 9)) (!= (call-leaf tpm_be32 rp 14) want)
+                  (!= (call-leaf tpm_be16 rp 18) 32))
+            (return -2))
+          (set! _ (call-leaf tpm_copy_range io rp (bit-or (shl 16 24) 20) 32))
+          (if (= mode 2)
+            (progn
+              (if (!= (call-leaf tpm_be16 rp 52) 32) (return -2))
+              (set! _ (call-leaf tpm_copy_range io rp (bit-or (shl 48 24) 54) 32))))
+          (return 0))))
+
+    ;; Validates Stage-1 5-handle prefix mask (0/1/3/7/15/31) and present handle templates/policies/attributes.
+    ;; inb[0..248): mask(4) srk_len(4) seed_len(4) ctr_a(4) ctr_d(4) ctr_pl(4) fr_a(4) fr_d(4) mk_a(4) mk_d(4)
+    ;;              [40..66) exp_srk [66..92) got_srk [92..138) exp_seed [138..184) got_seed
+    ;;              [184..216) d_inc [216..248) ctr_pol. Returns 0 valid, 1..6 reason code.
+    (def ktpm_leaf_validate_stage1_handles ((inb (slice u8))) -> i64
+      (if (< (len inb) 248) (return 1))
+      (let* ((mask i64 (load-u32 inb 0))
+             (srk_len i64 (load-u32 inb 4))
+             (seed_len i64 (load-u32 inb 8))
+             (ctr_a i64 (load-u32 inb 12))
+             (ctr_d i64 (load-u32 inb 16))
+             (ctr_pl i64 (load-u32 inb 20))
+             (fr_a i64 (load-u32 inb 24))
+             (fr_d i64 (load-u32 inb 28))
+             (mk_a i64 (load-u32 inb 32))
+             (mk_d i64 (load-u32 inb 36)))
+        (if (and (!= mask 0) (!= mask 1) (!= mask 3) (!= mask 7) (!= mask 15) (!= mask 31))
+          (return 1))
+        (if (!= (bit-and mask 1) 0)
+          (if (or (!= srk_len 26) (!= (call-leaf tpm_ct_eq_self inb 40 66 26) 1)) (return 2)))
+        (if (!= (bit-and mask 2) 0)
+          (if (or (!= seed_len 46) (!= (call-leaf tpm_ct_eq_self inb 92 138 46) 1)) (return 3)))
+        (if (!= (bit-and mask 4) 0)
+          (if (or (!= (bit-and ctr_a 3758096383) 131096) (!= ctr_d 8) (!= ctr_pl 32)
+                  (!= (call-leaf tpm_ct_eq_self inb 184 216 32) 1))
+            (return 4)))
+        (if (!= (bit-and mask 8) 0)
+          (if (or (!= (bit-and fr_a 3758096383) 131074) (!= fr_d 112)) (return 5)))
+        (if (!= (bit-and mask 16) 0)
+          (if (or (!= (bit-and mk_a 3758094335) 139266) (!= mk_d 16)) (return 6)))
+        (return 0)))))
+
+;; Full Ring-0 TPM 2.0 Typed Alien-S leaf module (32 leaves: 6 private SHA-256 + 15 helpers + 11 public leaves).
+(def xa-tpm-mod-src ()
+  (append (xa-tpm-sha256-src) (xa-tpm-util-src) (xa-tpm-sha-stream-src) (xa-tpm-crypto-src)
+          (xa-tpm-policy-src) (xa-tpm-hmac-wire-src) (xa-tpm-cmd-builders-src)
+          (xa-tpm-parsers-src)))
+
+;; Emits a generic freestanding Typed Alien-S leaf blob into section `sec` with symbol prefix `sym`.
+(def xa-os-emit-leaf-blob (routines sym sec raw wrapper dump) !fs-rw
+  (let* ((m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "leaf blob needs a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-capstone-asm-symbols (xa-capstone-names routines nil) sym tbl base size
+        (cat ".section " sec ",\"ax\",@progbits\n.balign 16\n" sym ":\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Dumps a generic expanded Typed Alien-S leaf module through the AArch64 MIR path for --strict-unpriv verification.
+(def xa-os-emit-leaf-a64-dump (routines out) (!fs-rw !jit !io !try)
+  (let* ((m0 (xa-os-il-mod (xa-air-rt-lower-mod "freestanding" routines "aarch64") 64))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (vr (xa-air-verify-mod-opts lmod t))
+         (_chk (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) t))
+         (lfuncs (xa-air-mod-funcs lmod))
+         (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
+         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil
+                                         (cons "(\n" nil)))
+         (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
+         (_ (write-file out src)))
+    "OK"))
+
+;; Emits the Ring-0 TPM 2.0 leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
+(def xa-tpm-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-tpm-mod-src)) "capstone_tpm_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the Ring-0 TPM 2.0 AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-tpm-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-tpm-mod-src)) out))
