@@ -2531,11 +2531,20 @@
           (xa-dump-air-a64-fns-ev-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)
             (cons (nth 4 payload) fns)))))))
 
-;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
-;; `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns>)` S-expression for `alien-ir-verify`, returned as its text
-;; chunks in order (a large module's dump exceeds the single-string limit; xa-dump-air-a64-write writes the chunks).
-(def- xa-dump-air-a64-mir-sexp-core (forms o2) (!jit !io !try)
-  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" 'keep-mod nil t o2 nil nil t))
+;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR for optional target triple `tgt-str` and Apple
+;; `minos-str`, serializing `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns> [(a64-target <triple> <minos>)])`.
+(def- xa-dump-air-a64-mir-sexp-core-tgt (forms o2 tgt-str minos-str) (!jit !io !try)
+  (let* ((has-tgt (and (stringp tgt-str) (fx> (len tgt-str) 0)))
+         (td (if has-tgt (xa-tgt-lookup tgt-str) nil))
+         (_chk (if (and has-tgt (or (null td) (not (xa-tgt-a64-p td))))
+                 (error (cat "Unknown AArch64 dump target: " tgt-str)) t))
+         (mstr (if (and (stringp minos-str) (fx> (len minos-str) 0)) minos-str nil))
+         (cmod0 (if has-tgt
+                  (let ((mt-opts (xa-mt-opts-mk-cli td t nil "" mstr nil (xa-be-a64-cli-lse-p))))
+                    (xa-xao-cmod-fp-contract
+                      (xa-air-prep-cmod-core-otel forms "all" 'keep-mod nil t o2 nil nil t
+                        (xa-air-cli-tc-mode) nil nil mt-opts (xa-cli-otel-p))))
+                  (xa-air-prep-cmod-opts forms "all" 'keep-mod nil t o2 nil nil t)))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
@@ -2552,9 +2561,12 @@
          (er (xa-dump-air-a64-fns-ev-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
                (xa-be-a64-user-nhr-fns lfuncs cmod0b) nil nil))
          (sl (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (cdr er) (xa-air-mod-attrs lmod))))
-         (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
+         (mode-str (if o2 "\"a64-o2\"" "\"a64\""))
+         (tail (if has-tgt
+                 (xa-cat5 ") (a64-target \"" (xa-tgt-name td) "\" \"" (if (null mstr) "" mstr) "\"))\n")
+                 "))\n")))
     (cons (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str "\n")
-      (cons sh (cons "\n" (cons sl (cons "\n(\n" (reverse (cons "))\n" (car er))))))))))
+      (cons sh (cons "\n" (cons sl (cons "\n(\n" (reverse (cons tail (car er))))))))))
 
 ;; Write the dump text chunks `chunks` to `out-path` in order.
 (def xa-dump-air-a64-write (out-path chunks) (!fs-rw !io !try)
@@ -2568,11 +2580,19 @@
 
 ;; Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 (def xa-dump-air-a64-mir-to (forms out-path) (!fs-rw !jit !io !try)
-  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms nil)))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms nil "" "")))
 
 ;; Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 (def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
-  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core forms t)))
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms t "" "")))
+
+;; Dump target- and minos-bound `-O1` AArch64 MIR S-expressions to `out-path` (`--target` / `--minos` in `alien-ir-verify`).
+(def xa-dump-air-a64-mir-tgt-to (forms out-path tgt-str minos-str) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms nil tgt-str minos-str)))
+
+;; Dump target- and minos-bound `-O2` AArch64 MIR S-expressions to `out-path` (`--target` / `--minos` in `alien-ir-verify`).
+(def xa-dump-air-a64-mir-o2-tgt-to (forms out-path tgt-str minos-str) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms t tgt-str minos-str)))
 
 ;; Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
 (def xa-dump-air-a64-s-lbls (routines m)

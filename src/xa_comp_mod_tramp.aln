@@ -1496,32 +1496,86 @@
 (def xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
   (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td))) (if (null r) nil (car r))))
 
+;; Emit frameless TC-free x86-64 SysV CRC32C fast trampoline (`c-sym` -> `jmp xa_cz_<c-sym>_0`) with inline HW SSE4.2
+;; `<= 64 B` (`crc32q/l/w/b`) and direct TC-free `jmp rt_crc32c_raw` for `> 64 B` or SW fallback (zero `rt_lib_enter`).
+(def- xa-ffi-crc32c-emit-tramp-x64 (c-sym flbl params ret-ty tc-r15-p on-err otel-p upd-p ptys fset)
+  (let* ((l-slow (cat ".Ltramp_slow_" c-sym)) (l-cl (cat "xa_cz_" (cat c-sym "_0")))
+         (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-opt-otel c-sym flbl params ret-ty tc-r15-p on-err t otel-p))
+         (p-idx (if upd-p 1 0)) (n-idx (if upd-p 2 1)) (p-reg (if upd-p 6 7)) (n-reg (if upd-p 2 6))
+         (s-ty (if upd-p (nth 0 ptys) "")) (n-ty (nth n-idx ptys))
+         (nr (if (or (equal n-ty "i64") (equal n-ty "int")) n-reg 10))
+         (l-tail (cat ".Lcz_crct_" c-sym)) (l-8 (cat ".Lcz_crc8_" c-sym))
+         (l-t4 (cat ".Lcz_crct4_" c-sym)) (l-t2 (cat ".Lcz_crct2_" c-sym))
+         (l-t1 (cat ".Lcz_crct1_" c-sym)) (l-dn (cat ".Lcz_crcdn_" c-sym))
+         (g0 (xa-rev-prepend (list (list 0 c-sym) '(16 11 "rt_lib_leaf_gate") '(10 11 1) (list 5 "ne" l-slow)) nil))
+         (g1 (cond
+               ((not (and upd-p (get fset 0))) g0)
+               ((or (equal s-ty "i64") (equal s-ty "int"))
+                (xa-rev-prepend (list '(1 11 7) '(34 11 3) '(36 11 3) '(22 7 11) (list 5 "ne" l-slow)) g0))
+               ((equal s-ty "u64") (xa-rev-prepend (list '(1 11 7) '(35 11 60) '(28 11 11) (list 5 "ne" l-slow)) g0))
+               (t g0)))
+         (g2 (if (get fset p-idx)
+               (xa-rev-prepend (list (list 1 11 p-reg) '(35 11 60) '(28 11 11) (list 5 "ne" l-slow)) g1) g1))
+         (g3 (xa-rev-prepend (list (list 28 p-reg p-reg) (list 5 "e" l-slow)) g2))
+         (g4 (cond
+               ((equal n-ty "i32") (xa-cl4 145 32 10 n-reg g3))
+               ((equal n-ty "u32") (xa-cl3 56 10 n-reg g3))
+               (t g3)))
+         (g5 (xa-rev-prepend (list (list 10 nr 268435456) (list 5 "a" l-slow) (list 1 11 p-reg) (list 23 11 nr)
+                               (list 5 "b" l-slow) (list 7 l-cl)) g4))
+         (c0 (cond
+               ((equal n-ty "i32") (list '(51) (list 0 l-cl) (list 145 32 n-reg n-reg)))
+               ((equal n-ty "u32") (list '(51) (list 0 l-cl) (list 56 n-reg n-reg)))
+               (t (list '(51) (list 0 l-cl)))))
+         (c1 (xa-append-fast c0
+               (list (list 10 n-reg 64) (list 5 "a" l-tail) '(16 11 "rt_has_sse42") '(13 11 1) (list 5 "e" l-tail))))
+         (c2 (xa-append-fast c1 (if upd-p '((56 0 7) (62 0)) '((4 0 4294967295)))))
+         (c3 (xa-append-fast c2
+               (list (list 10 n-reg 8) (list 5 "b" l-t4) (list 0 l-8)
+                 (list 2 8 p-reg 0) '(405 0 8 8) (list 11 p-reg 8) (list 12 n-reg 8) (list 5 "e" l-dn)
+                 (list 10 n-reg 8) (list 5 "ae" l-8)
+                 (list 0 l-t4) (list 13 n-reg 4) (list 5 "e" l-t2) (list 135 8 p-reg 0) '(405 0 8 4) (list 11 p-reg 4)
+                 (list 0 l-t2) (list 13 n-reg 2) (list 5 "e" l-t1) (list 245 8 p-reg 0) '(405 0 8 2) (list 11 p-reg 2)
+                 (list 0 l-t1) (list 13 n-reg 1) (list 5 "e" l-dn) (list 38 8 p-reg 0) '(405 0 8 1)
+                 (list 0 l-dn) '(62 0) '(56 0 0) '(21) (list 0 l-tail))))
+         (cl (xa-append-fast c3 (if upd-p '((7 "rt_crc32c_raw")) '((1 2 6) (1 6 7) (27 7 7) (7 "rt_crc32c_raw"))))))
+    (if (equal (car slow0) (list 0 c-sym))
+      (xa-rev-prepend g5 (xa-append-fast (xa-cl2 0 l-slow (cdr slow0)) cl))
+      (error (cat "xa-ffi-crc32c-emit-tramp-x64: general trampoline must start at its C symbol: " c-sym)))))
+
 ;; Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 (def- xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
   (let* ((params (xa-ffi-exp-params d))
          (ret-ty (str (xa-ffi-exp-ret d)))
          (c-sym (xa-ffi-exp-c-sym d))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
-         (hit (get idx flbl)))
-    (if (not (and (xa-ffi-cstr-leaf-target-p td)
-                  (pairp hit)
-                  (xa-ffi-cstr-sig-ok-p params ret-ty 0 nil)
-                  (equal (string-downcase (str (xa-air-fn-name (car hit))))
-                    (string-downcase (str (xa-ffi-exp-alien-fn d))))))
-      nil
-      (let ((ar (xa-ffi-cstr-air-closure-ok flbl params ret-ty fn-lbl-map idx)))
-        (if (null ar)
-          nil
-          (let* ((order (nth 0 ar))
-                 (has-bor (fx> (xa-ffi-cstr-cnt-cstr params 0) 0))
-                 (only-bor (cond ((not has-bor) 'raw) ((not (nth 1 ar)) t) (t nil)))
-                 (rcalled (nth 2 ar))
-                 (cl-map (xa-ffi-cstr-cl-map order c-sym 0 (map)))
-                 (cregs (if (or rcalled (not has-bor)) nil (xa-ffi-cstr-cstr-regs params 0 nil)))
-                 (clones (xa-ffi-cstr-clone-all order idx cl-map only-bor flbl cregs c-sym 0 nil)))
-            (if (null clones)
-              nil
-              (xa-ffi-cstr-emit-tramp c-sym flbl params ret-ty tc-r15-p (xa-ffi-exp-on-error d) (get cl-map flbl) clones (xa-air-rt-target-otel-p td)))))))))
+         (hit (get idx flbl))
+         (crc-m (if (or (null td) (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td))))
+                  (xa-be-leaf-crc32c-match d flbl idx) nil)))
+    (cond
+      ((not (null crc-m))
+       (xa-ffi-crc32c-emit-tramp-x64 c-sym flbl params ret-ty tc-r15-p (xa-ffi-exp-on-error d)
+         (xa-air-rt-target-otel-p td) (nth 0 crc-m) (nth 1 crc-m) (nth 2 crc-m)))
+      ((not (and (xa-ffi-cstr-leaf-target-p td)
+                 (pairp hit)
+                 (xa-ffi-cstr-sig-ok-p params ret-ty 0 nil)
+                 (equal (string-downcase (str (xa-air-fn-name (car hit))))
+                   (string-downcase (str (xa-ffi-exp-alien-fn d))))))
+       nil)
+      (t
+       (let ((ar (xa-ffi-cstr-air-closure-ok flbl params ret-ty fn-lbl-map idx)))
+         (if (null ar)
+           nil
+           (let* ((order (nth 0 ar))
+                  (has-bor (fx> (xa-ffi-cstr-cnt-cstr params 0) 0))
+                  (only-bor (cond ((not has-bor) 'raw) ((not (nth 1 ar)) t) (t nil)))
+                  (rcalled (nth 2 ar))
+                  (cl-map (xa-ffi-cstr-cl-map order c-sym 0 (map)))
+                  (cregs (if (or rcalled (not has-bor)) nil (xa-ffi-cstr-cstr-regs params 0 nil)))
+                  (clones (xa-ffi-cstr-clone-all order idx cl-map only-bor flbl cregs c-sym 0 nil)))
+             (if (null clones)
+               nil
+               (xa-ffi-cstr-emit-tramp c-sym flbl params ret-ty tc-r15-p (xa-ffi-exp-on-error d) (get cl-map flbl) clones (xa-air-rt-target-otel-p td))))))))))
 
 ;; Prepend the source table entries (labels in index order) onto `acc`.
 (def xa-qs-src-items (lbls acc)
@@ -2906,3 +2960,30 @@
                      (rfns (xa-fsc-cp-rw-fns pfns info-m pfmap uc2 um2 void-exps nil))
                      (m-new (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) rfns (xa-air-mod-attrs lmod))))
                 (if (car (xa-air-verify-mod-opts m-new nil)) m-new lmod)))))))))
+;; True when string `lbl` names a standalone `xa_cz_*` callable-zone user clone.
+(def xa-obj-x64-cz-lbl-p (lbl)
+  (and (stringp lbl) (fx>= (len lbl) 6) (string-eq-at lbl 0 "xa_cz_")))
+
+;; Collect x86-64 `xa_cz_*` body instructions from `xs` up to the next non-local, non-`xa_cz_*` label.
+(def- xa-lrt-nogc-take-cz (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (stringp (nth 1 ins))
+               (not (xa-obj-dot-lbl-p (nth 1 ins))) (not (xa-obj-x64-cz-lbl-p (nth 1 ins))))
+        (reverse acc)
+        (xa-lrt-nogc-take-cz (cdr xs) (cons ins acc))))))
+
+;; Locate label `(0 cz0)` in `xs` and pair `pre` with the extracted `xa_cz_*` tail, or return nil.
+(def- xa-lrt-nogc-find-cz (xs cz0 pre)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) (list 0 cz0)) (cons pre (cons (car xs) (xa-lrt-nogc-take-cz (cdr xs) nil))))
+    (t (xa-lrt-nogc-find-cz (cdr xs) cz0 pre))))
+
+;; Split an x86-64 `xa_cz_*` trampoline slice `xs` into `(cons pre-slow cz-tail)` around `(0 l-slow)` and `(0 cz0)`, or nil.
+(def xa-lrt-nogc-split-cz (xs l-slow cz0 pre-rev)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) (list 0 l-slow)) (xa-lrt-nogc-find-cz (cdr xs) cz0 (reverse pre-rev)))
+    (t (xa-lrt-nogc-split-cz (cdr xs) l-slow cz0 (cons (car xs) pre-rev)))))

@@ -194,8 +194,8 @@
                        (set! mask (or mask (shl 1 idx)))))
                    (while (!= (zext i64 (load i8 (i64->ptr (+ eb off)) 0)) 0) (set! off (+ off 1)))
                    (set! off (+ off 1)) (set! idx (+ idx 1)))
-                 (if (!= (and mask 4) 0) (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0 2)
-                   (if (!= (and mask 1) 0) (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0 8)))
+                 (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0
+                   (if (!= (and mask 4) 0) 2 (if (!= (and mask 1) 0) 8 0)))
                  (if (== (and mask 3) 0)
                    (progn (call-void "rt_x64_detect_avx2_fma")
                      (if (== (and mask 8) 0) (call-void "rt_x64_detect_avx512vl_dq"))))
@@ -1490,8 +1490,24 @@
     (parse-s "rt_lib_ffi_crc32c" ((pv val) (nv val)) (val) (attrs noguard no-tc)
       "(routine \"rt_lib_ffi_crc32c\" ((pv val) (nv val)) -> (val) (attrs noguard no-tc) ($x9 (wp (val->i64
         pv) wn (val->i64 nv)) ($x14 (or (!= (and (or wp wn) 7) 0) (<= wp 0) (u> wn 2147483648)) (i64->val
-        15)) ($x9 (c (call \"rt_crc32c_raw\" 0 (shr wp 3) (shr wn 3))) (ret (fix-word (shl (and c
-        4294967295) 3))))))")
+        15)) ($x9 (p (shr wp 3) n (shr wn 3)) (if (and (u<= n 64) (cpu-has crc32c)) (let ((crc i64
+        4294967295) (sp ptr (i64->ptr p)) (i i64 0)) (while (<= (+ i 8) n) (set! crc (crc32c64 crc (loadx
+        i64 sp i 1 0))) (set! i (+ i 8))) (if (< i n) ($x9 (rem (- n i)) (if (!= (and rem 4) 0) (progn (set!
+        crc (crc32c32 crc (loadx i32 sp i 1 0))) (set! i (+ i 4)))) (if (!= (and rem 2) 0) (progn (set! crc
+        (crc32c16 crc (loadx i16 sp i 1 0))) (set! i (+ i 2)))) (if (!= (and rem 1) 0) (set! crc (crc32c8
+        crc (loadx i8 sp i 1 0)))))) (ret (fix-word (shl (and (xor crc 4294967295) 4294967295) 3)))))
+        (tailcall \"rt_ffi_crc32c_tail\" 0 p n))))")
+    (parse-s "rt_lib_ffi_crc32c_update" ((sv val) (pv val) (nv val)) (val) (attrs noguard no-tc)
+      "(routine \"rt_lib_ffi_crc32c_update\" ((sv val) (pv val) (nv val)) -> (val) (attrs noguard no-tc)
+        ($x9 (ws (val->i64 sv) wp (val->i64 pv) wn (val->i64 nv)) ($x14 (or (!= (and (or (or ws wp) wn) 7)
+        0) (<= wp 0) (u> wn 2147483648)) (i64->val 15)) ($x9 (seed (and (sar ws 3) 4294967295) p (shr wp 3)
+        n (shr wn 3)) (if (== n 0) (ret (fix-word (shl seed 3)))) (if (and (u<= n 64) (cpu-has crc32c))
+        (let ((crc i64 (xor seed 4294967295)) (sp ptr (i64->ptr p)) (i i64 0)) (while (<= (+ i 8) n) (set!
+        crc (crc32c64 crc (loadx i64 sp i 1 0))) (set! i (+ i 8))) (if (< i n) ($x9 (rem (- n i)) (if (!=
+        (and rem 4) 0) (progn (set! crc (crc32c32 crc (loadx i32 sp i 1 0))) (set! i (+ i 4)))) (if (!= (and
+        rem 2) 0) (progn (set! crc (crc32c16 crc (loadx i16 sp i 1 0))) (set! i (+ i 2)))) (if (!= (and rem
+        1) 0) (set! crc (crc32c8 crc (loadx i8 sp i 1 0)))))) (ret (fix-word (shl (and (xor crc 4294967295)
+        4294967295) 3))))) (tailcall \"rt_ffi_crc32c_tail\" seed p n))))")
     (parse-s "rt_lib_ffi_memeq" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) (val) (attrs noguard no-tc)
       "(routine \"rt_lib_ffi_memeq\" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) -> (val) (attrs
         noguard no-tc) ($x9 (wp1 (val->i64 p1v) wo1 (val->i64 o1v) wp2 (val->i64 p2v) wo2 (val->i64 o2v)
@@ -1544,14 +1560,26 @@
 (def- xa-air-rt-pal-ffi-buf-scan ()
   (xa-air-rt-pal-ffi-expand
     '(
+      ;; Shared TC-free bulk tail for rt_ffi_crc32c[_update] & rt_lib_ffi_crc32c[_update] (> 64 B or SW fallback).
+      (routine "rt_ffi_crc32c_tail" ((seed i64) (p i64) (n i64)) -> (val) (attrs noguard no-tc noinline)
+        (ret (fix-word (shl (and (call "rt_crc32c_raw" seed p n) 4294967295) 3))))
       ;; (ffi-crc32c p n): zero-copy hardware-accelerated CRC32C over foreign p[0..n) (0 <= n <= 256 MiB).
-      (routine "rt_ffi_crc32c" ((pv val) (nv val)) -> (val) (attrs noguard) __SB__
+      (routine "rt_ffi_crc32c" ((pv val) (nv val)) -> (val) (attrs noguard sv-nomv) __SB__
         (impl (wasm32 (tailcall "rt_ffi_crc32c_slow" pv nv))
           (portable
             (let ((wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
               (if (and (== (and (or wp wn) 7) 0) (> wp 0) (u<= wn 2147483648))
-                (let ((c i64 (call "rt_crc32c_raw" 0 (shr wp 3) (shr wn 3))))
-                  (ret (fix-word (shl (and c 4294967295) 3))))))))
+                (let ((p i64 (shr wp 3)) (n i64 (shr wn 3)))
+                  (if (and (u<= n 64) (cpu-has crc32c))
+                    (let ((crc i64 4294967295) (sp ptr (i64->ptr p)) (i i64 0))
+                      (while (<= (+ i 8) n) (set! crc (crc32c64 crc (loadx i64 sp i 1 0))) (set! i (+ i 8)))
+                      (if (< i n)
+                        (let ((rem i64 (- n i)))
+                          (if (!= (and rem 4) 0) (progn (set! crc (crc32c32 crc (loadx i32 sp i 1 0))) (set! i (+ i 4))))
+                          (if (!= (and rem 2) 0) (progn (set! crc (crc32c16 crc (loadx i16 sp i 1 0))) (set! i (+ i 2))))
+                          (if (!= (and rem 1) 0) (set! crc (crc32c8 crc (loadx i8 sp i 1 0))))))
+                      (ret (fix-word (shl (and (xor crc 4294967295) 4294967295) 3)))))
+                  (tailcall "rt_ffi_crc32c_tail" 0 p n))))))
         (tailcall "rt_ffi_crc32c_slow" pv nv))
       ;; Cold slow path for rt_ffi_crc32c (BigInt ptr/len, NULL, OOB, pointer wrap, wasm32).
       (routine "rt_ffi_crc32c_slow" ((pv val) (nv val)) -> (val) (attrs noguard)
@@ -1559,6 +1587,35 @@
           (if (== p 0) __NUL__) (if (or (< n 0) (u> n 268435456)) __OOB__)
           (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
           (ret (fix-word (shl (and (call "rt_crc32c_raw" 0 p n) 4294967295) 3)))))
+      ;; (ffi-crc32c-update seed p n): seeded zero-copy hardware-accelerated CRC32C over foreign p[0..n) (0 <= n <= 256 MiB).
+      (routine "rt_ffi_crc32c_update" ((sv val) (pv val) (nv val)) -> (val) (attrs noguard sv-nomv) __SB__
+        (impl (wasm32 (tailcall "rt_ffi_crc32c_update_slow" sv pv nv))
+          (portable
+            (let ((ws i64 (val->i64 sv)) (wp i64 (val->i64 pv)) (wn i64 (val->i64 nv)))
+              (if (and (== (and (or (or ws wp) wn) 7) 0) (> wp 0) (u<= wn 2147483648))
+                (let ((seed i64 (and (sar ws 3) 4294967295)) (p i64 (shr wp 3)) (n i64 (shr wn 3)))
+                  (if (== n 0) (ret (fix-word (shl seed 3))))
+                  (if (and (u<= n 64) (cpu-has crc32c))
+                    (let ((crc i64 (xor seed 4294967295)) (sp ptr (i64->ptr p)) (i i64 0))
+                      (while (<= (+ i 8) n) (set! crc (crc32c64 crc (loadx i64 sp i 1 0))) (set! i (+ i 8)))
+                      (if (< i n)
+                        (let ((rem i64 (- n i)))
+                          (if (!= (and rem 4) 0) (progn (set! crc (crc32c32 crc (loadx i32 sp i 1 0))) (set! i (+ i 4))))
+                          (if (!= (and rem 2) 0) (progn (set! crc (crc32c16 crc (loadx i16 sp i 1 0))) (set! i (+ i 2))))
+                          (if (!= (and rem 1) 0) (set! crc (crc32c8 crc (loadx i8 sp i 1 0))))))
+                      (ret (fix-word (shl (and (xor crc 4294967295) 4294967295) 3)))))
+                  (tailcall "rt_ffi_crc32c_tail" seed p n))))))
+        (tailcall "rt_ffi_crc32c_update_slow" sv pv nv))
+      ;; Cold slow path for rt_ffi_crc32c_update (BigInt seed/ptr/len, non-int seed, NULL, OOB, pointer wrap, wasm32).
+      (routine "rt_ffi_crc32c_update_slow" ((sv val) (pv val) (nv val)) -> (val) (attrs noguard)
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (n i64 (call "rt_ffi_val_to_i64" nv))
+               (tk i64 (and (val->i64 sv) 7)))
+          (if (and (!= tk 0) (!= tk 6)) (tailcall "rt_w1d_err_not_num_val"))
+          (let ((seed i64 (and (if (== tk 0) (sar (val->i64 sv) 3) (call "rt_w1d_val_to_low_u64" sv)) 4294967295)))
+            (if (== p 0) __NUL__) (if (or (< n 0) (u> n 268435456)) __OOB__)
+            (if (> n 0) (call "rt_ffi_ptr_add_raw" p n))
+            (if (== n 0) (ret (fix-word (shl seed 3))))
+            (ret (fix-word (shl (and (call "rt_crc32c_raw" seed p n) 4294967295) 3))))))
       ;; (ffi-xxh64 p n seed): zero-copy upstream XXH64 over foreign p[0..n) (0 <= n <= 256 MiB), exact uint64 int.
       (routine "rt_ffi_xxh64" ((pv val) (nv val) (seedv val)) -> (val) (attrs noguard) __SB__
         (impl (wasm32 (tailcall "rt_ffi_xxh64_slow" pv nv seedv))

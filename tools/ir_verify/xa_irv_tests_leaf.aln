@@ -2860,9 +2860,9 @@
 
 ;;; ---- FFI fixnum-return parity and strict-noalloc NHR boundary fixtures (x86-64 & AArch64) ----
 
-;; All 27 strictly 61-bit fixnum-returning `rt_ffi_*` helpers proven by `xav-rt-ffi-fx-ret-p`.
+;; All 28 strictly 61-bit fixnum-returning `rt_ffi_*` helpers proven by `xav-rt-ffi-fx-ret-p`.
 (def xav-ffi-fx-ret-27-names () -> list
-  '("rt_ffi_copy_at" "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_find_byte" "rt_ffi_find_json_special"
+  '("rt_ffi_copy_at" "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_crc32c_update" "rt_ffi_find_byte" "rt_ffi_find_json_special"
     "rt_ffi_memcpy" "rt_ffi_memset" "rt_ffi_parse_f64_to" "rt_ffi_parse_i64_to" "rt_ffi_read_i32"
     "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_ffi_read_u16" "rt_ffi_read_u32" "rt_ffi_read_u32_be"
     "rt_ffi_read_u8" "rt_ffi_read_zigzag_array" "rt_ffi_read_zigzag_to" "rt_ffi_scan_copy_json_str"
@@ -2899,22 +2899,23 @@
           '(movz 16 0 0) '(stp-off 19 16 29 -2) '(movz 19 8 0) (list 'bl rt-nm)
           '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
 
-;; Positive x86-64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers preserve `aux.fx`, `rt_ffi_write_bytes` is NHR-safe,
-;; and a `meta-ngc=1` zero-CS 0-root mini-frame teardown (`pop rbp`) clears `rc-frame` (1024) before merging with frameless entry.
+;; Positive x86-64 fixtures: all 28 `xav-rt-ffi-fx-ret-p` helpers preserve `aux.fx`, `rt_ffi_write_bytes` is NHR-safe,
+;; mini-frame teardown clears `rc-frame`, and `(rt_has_sse42 & 1)`-guarded opcode 405 (`crc32c-rr`) passes.
 (def xav-pol-pos-ffi-fx-nhr-cases () -> list
   (let ((zcw-ok
           (xav-pol-dump "xfn_zcw_ok" 1
             '((0 "xfn_zcw_ok") (13 7 7) (5 "e" 10)
               (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_w1d_val_to_low_u64") (1 4 5) (19 5)
               (0 10) (4 0 7) (21)))))
-    (cons (list "zcw-pos-rc-teardown-merge" nil zcw-ok)
-      (cons (list "ffi-pos-nhr-write-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffp_wb" "rt_ffi_write_bytes"))
-        (xav-a64-csp-lmap
-          (lambda (nm) (list (cat "ffi-pos-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffp_" nm) nm)))
-          (xav-ffi-fx-ret-27-names))))))
+    (append (xav-x64-pos-fpx-merge-cases)
+      (cons (list "zcw-pos-rc-teardown-merge" nil zcw-ok)
+        (cons (list "ffi-pos-nhr-write-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffp_wb" "rt_ffi_write_bytes"))
+          (xav-a64-csp-lmap
+            (lambda (nm) (list (cat "ffi-pos-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffp_" nm) nm)))
+            (xav-ffi-fx-ret-27-names)))))))
 
-;; Negative x86-64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `imul` into `rbx`, allocating `rt_ffi_read_bytes` rejects NHR,
-;; and a running-count slot store `(142 5 -8 0)` after `pop rbp` mini-frame teardown is rejected fail-closed.
+;; Negative x86-64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `imul` into `rbx`, allocating `rt_ffi_read_bytes`
+;; rejects NHR, post-pop running-count store rejects, and unguarded/unmasked/bad-width opcode 405 all fail closed.
 (def xav-pol-neg-ffi-fx-nhr-cases () -> list
   (let ((fx-msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
         (nhr-msg "R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
@@ -2923,32 +2924,57 @@
             '((0 "xfn_zcw_bad")
               (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_w1d_val_to_low_u64") (1 4 5) (19 5)
               (142 5 -8 0) (4 0 7) (21)))))
-    (cons (list "zcw-neg-rc-post-pop-store" nil zcw-bad "GC slot count store outside a running-count frame body")
-      (cons (list "ffi-neg-nhr-read-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffn_rb" "rt_ffi_read_bytes") nhr-msg)
-        (xav-a64-csp-lmap
-          (lambda (nm) (list (cat "ffi-neg-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffn_" nm) nm) fx-msg))
-          (xav-ffi-non-fx-14-names))))))
+    (append (xav-x64-neg-fpx-merge-cases)
+      (cons (list "zcw-neg-rc-post-pop-store" nil zcw-bad "GC slot count store outside a running-count frame body")
+        (cons (list "ffi-neg-nhr-read-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffn_rb" "rt_ffi_read_bytes") nhr-msg)
+          (xav-a64-csp-lmap
+            (lambda (nm) (list (cat "ffi-neg-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffn_" nm) nm) fx-msg))
+            (xav-ffi-non-fx-14-names)))))))
 
-;; Positive AArch64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers return fixnums, and `rt_ffi_write_bytes` is strict-noalloc.
+;; Positive AArch64 fixtures: all 28 `xav-rt-ffi-fx-ret-p` helpers return fixnums, `rt_ffi_write_bytes` is strict-noalloc,
+;; and `(rt_has_sse42 & 1) != 0`-guarded `crc32cb/h/w/x` passes.
 (def xav-a64-csp-pos-ffi-fx-cases () -> list
-  (cons (list "a64-r14-pos-noalloc-write-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_wb" "rt_ffi_write_bytes"))
-    (xav-a64-csp-lmap
-      (lambda (nm) (list (cat "a64-r14-pos-ffi-fx-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afp_" nm) nm)))
-      (xav-ffi-fx-ret-27-names))))
+  (append (xav-a64-pos-crc32-cases)
+    (cons (list "a64-r14-pos-noalloc-write-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_wb" "rt_ffi_write_bytes"))
+      (xav-a64-csp-lmap
+        (lambda (nm) (list (cat "a64-r14-pos-ffi-fx-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afp_" nm) nm)))
+        (xav-ffi-fx-ret-27-names)))))
 
-;; Negative AArch64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `add-i 0 0 8` in GC slot, and `rt_ffi_read_bytes` rejects noalloc.
+;; Negative AArch64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `add-i 0 0 8` in GC slot, `rt_ffi_read_bytes` rejects noalloc,
+;; and unguarded/unmasked `crc32c*` and raw `rt_has_sse42` GC-root spills all fail closed.
 (def xav-a64-csp-neg-ffi-fx-cases () -> list
   (let ((fx-msg "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons")
         (na-msg "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot at call rt_ffi_read_bytes"))
-    (cons (list "a64-r14-neg-noalloc-read-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_rb" "rt_ffi_read_bytes") na-msg)
-      (xav-a64-csp-lmap
-        (lambda (nm) (list (cat "a64-r14-neg-ffi-not-fixnum-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afn_" nm) nm) fx-msg))
-        (xav-ffi-non-fx-14-names)))))
+    (append (xav-a64-neg-crc32-cases)
+      (cons (list "a64-r14-neg-noalloc-read-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_rb" "rt_ffi_read_bytes") na-msg)
+        (xav-a64-csp-lmap
+          (lambda (nm) (list (cat "a64-r14-neg-ffi-not-fixnum-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afn_" nm) nm) fx-msg))
+          (xav-ffi-non-fx-14-names))))))
 
 ;; Real-dump AArch64 -O2 kernel exercising 12-byte nogc `ffi-memeq`/`ffi-crc32` and `ffi-write-bytes` under [A-CSP].
 (def xav-a64-csp-ffi-nogc-src () -> str
   (cat "(def p-ffi-nogc ((p int) (s str)) -> i64 (!ffi)\n"
        "  (let ((n (ffi-write-bytes p 16 s)))\n"
-       "    (if (ffi-memeq p 0 p 0 8) (+ n (+ (ffi-crc32 p 8 0) (ffi-crc32c p 8))) n)))\n"
+       "    (if (ffi-memeq p 0 p 0 8) (+ n (+ (ffi-crc32 p 8 0) (+ (ffi-crc32c p 8) (ffi-crc32c-update 0 p 8)))) n)))\n"
        "(def main () -> i64 (!ffi) (let* ((p (ffi-alloc-buf 32)) (r (p-ffi-nogc p \"abcd\"))) (ffi-free-buf p 32) r))\n"
        "(main)\n"))
+
+;; FPRE spill-slot regression cases: scratch calls, merge order, alias store, 16-bit store, and top-edge overlap.
+(def xav-fp-u-scratch-call-cases ((st i64) (g-s42 i64)) -> list
+  (let* ((ld-sp (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-s42) (xav-fp-u-bytes '(76 137 93 240) nil)))
+         (rl-crc (xav-fp-u-bytes '(76 139 93 240 65 246 195 1 117 1 195 242 72 15 56 241 193 195) nil))
+         (mk (lambda ((tgt i64)) -> str (cat ld-sp (bytes-byte 232) (xav-fp-u-rel32 (fx+ st 16) tgt) rl-crc)))
+         (b0 (cat (xav-fp-u-bytes '(117 13 76 139 29) nil) (xav-fp-u-rel32 (fx+ st 9) g-s42) (xav-fp-u-bytes '(76 137 93 240) nil)))
+         (m-bad (cat b0 (xav-fp-u-bytes '(235 11 76 139 29) nil) (xav-fp-u-rel32 (fx+ st 22) g-s42) (xav-fp-u-bytes '(72 137 69 240) nil) rl-crc))
+         (m-ok (cat b0 (xav-fp-u-bytes '(235 11 76 139 29) nil) (xav-fp-u-rel32 (fx+ st 22) g-s42) (xav-fp-u-bytes '(76 137 93 240) nil) rl-crc))
+         (top (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-s42)
+                   (xav-fp-u-bytes '(76 137 93 232 72 137 69 225 76 139 93 232 65 246 195 1 117 1 195 242 72 15 56 241 193 195) nil)))
+         (rej "unguarded SSE4.2 crc32 instruction"))
+    (list (list "sse42-spill-ok-call" "xfn_u" 'user (mk 4196352) "GUARDED")
+          (list "sse42-spill-scratch-fma-rej" "xfn_u" 'user (mk 4196480) rej)
+          (list "sse42-spill-scratch-f16w-rej" "xfn_u" 'user (mk 4196544) rej)
+          (list "sse42-spill-merge-nonflag-rej" "xfn_u" 'user m-bad rej)
+          (list "sse42-spill-merge-flag-ok" "xfn_u" 'user m-ok "GUARDED")
+          (list "sse42-spill-alias-rej" "xfn_u" 'user (cat ld-sp (xav-fp-u-bytes '(72 141 85 240 72 137 2) nil) rl-crc) rej)
+          (list "sse42-spill-store16-rej" "xfn_u" 'user (cat ld-sp (xav-fp-u-bytes '(102 137 69 240) nil) rl-crc) rej)
+          (list "sse42-spill-topedge-rej" "xfn_u" 'user top rej))))

@@ -428,12 +428,12 @@
     (xa-asm a4 (pxor-xx 3 0) (pxor-xx 3 4) (pxor-xx 3 1) (pxor-xx 3 7) (jmp 4))))
 
 ;; Emit 256-bit AVX2+VPCLMULQDQ (`len >= 128`, gated on bit 2 of `rt_has_sse42`) and 128-bit SSE4.2+PCLMULQDQ
-;; (`len >= 64`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
+;; (`len >= 128`, gated on bit 1 of `rt_has_sse42`) Castagnoli CRC32C folding paths for `rt_crc32c_hw`.
 ;; Expects `rax` = zero-extended `~seed`, `rsi` = ptr, `rdx` = len, `r10` = `rt_has_sse42`; folds into `xmm3` and
 ;; reduces those 16 bytes via two `crc32q` instructions before falling into `.Lrt_crc32c_hw_1w`.
 (def xa-rt-crc32c-fast-onto (acc)
-  (let* ((a0 (xa-asm acc (cmp-ri 2 64) (jcc "b" ".Lrt_crc32c_hw_1w") (mov-rrip 10 "rt_has_sse42")
-               (cmp-ri 2 128) (jcc "b" ".Lrt_crc32c_hw_chk_sse") (test-ri 10 4) (jcc "e" ".Lrt_crc32c_hw_chk_sse")
+  (let* ((a0 (xa-asm acc (cmp-ri 2 128) (jcc "b" ".Lrt_crc32c_hw_1w") (mov-rrip 10 "rt_has_sse42")
+               (test-ri 10 4) (jcc "e" ".Lrt_crc32c_hw_chk_sse")
                ;; 256-bit AVX2 + VPCLMULQDQ path: 128 B/iter 4-YMM fold, tree-fold 128->64->32->16, vzeroupper.
                (vmovdqu-ym 0 6 0) (vmovdqu-ym 1 6 32) (vmovdqu-ym 2 6 64) (vmovdqu-ym 3 6 96)))
          (a1 (xa-asm (xa-r4x-vmovq-xr a0 4 0)

@@ -2372,14 +2372,15 @@
     (let* ((insts (nth 4 fe))
            (imap (apply vec insts))
            (n (vec-len imap)))
-      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe) strict-p) ""))
-        nil
-        (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
-               (bmap (apply vec (nth 0 ix)))
-               (l2b (nth 1 ix)))
-          (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
-            (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil (map))
-                  tgts (nth 2 ix) (reverse scl))))))))
+      (bind (pe has-crc) (xav-a64-precheck-loop imap 0 n nil (nth 0 fe) strict-p)
+        (if (not (equal pe ""))
+          nil
+          (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
+                 (bmap (apply vec (nth 0 ix)))
+                 (l2b (nth 1 ix)))
+            (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
+              (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil (map))
+                    tgts (nth 2 ix) (reverse scl) has-crc))))))))
 
 ;; One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
 ;; `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
