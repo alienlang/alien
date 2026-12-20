@@ -87,8 +87,8 @@ uint32_t a64_nic_build_udp_frame(uint8_t *out, uint32_t out_cap,
 #ifndef A64_USER_UNIT_TEST
 static uint8_t g_tx_frame[1536];
 static uint32_t g_tx_slot = 0U;
-static uint64_t g_nic_posted = 0ULL;
-static uint64_t g_nic_refused = 0ULL;
+static uint64_t g_nic_posted __attribute__((used)) = 0ULL;
+static uint64_t g_nic_refused __attribute__((used)) = 0ULL;
 
 int main(void) {
   if (u_sys_dom_ident() != (int64_t)A64_DOM_NIC) {
@@ -182,6 +182,8 @@ int main(void) {
     uint16_t rx_err = (rx_rc == A64_OK) ? CAP_ERR_OK : CAP_ERR_DEV_FAULT;
     (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, rx_err, A64_OUTCOME_CLEAN_NONE, 0U),
                               0ULL, A64_IPC_F_REPLY);
+    (void)g_nic_posted;
+    (void)g_nic_refused;
   }
 }
 #endif
