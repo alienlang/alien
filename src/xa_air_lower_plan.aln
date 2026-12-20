@@ -571,9 +571,17 @@
      (let ((in-tail (nth 0 data)) (want-mv (nth 1 data)))
        (xa-air-l-ret2 'mv vnames in-tail want-mv kstk st)))
     ((eq tag 'prim-h)
-     (let* ((op (nth 0 data))
-            (r (xa-air-l-emit1 "v" "val" op (xa-air-l-map-vars vnames nil) st))
-            (st1 (if (equal op "h.vec.new") (xa-vlin-sv-put-vs (car r) 104 (xa-list-len vnames) (cdr r)) (cdr r))))
+     (let* ((op0 (nth 0 data))
+            (vm (if (equal op0 "h.vec.set") (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 6) nil))
+            (vlin-p (and (not (null vm)) (pairp vnames) (xa-sb-has-p (car vnames) vm)))
+            (r (if vlin-p
+                 (xa-air-l-emit1 "v" "val" "call.rt"
+                   (cons (list 'imm-sym "rt_fbip_vec_set") (xa-air-l-map-vars vnames nil)) st)
+                 (xa-air-l-emit1 "v" "val" op0 (xa-air-l-map-vars vnames nil) st)))
+            (st1 (cond
+                   ((equal op0 "h.vec.new") (xa-vlin-sv-put-vs (car r) 104 (xa-list-len vnames) (cdr r)))
+                   (vlin-p (xa-air-l-st-set-fbip-at (cdr r) 6 (xa-sb-put (car r) t vm)))
+                   (t (cdr r)))))
        (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk st1)))
     ((eq tag 'prim-pair2)
      (let* ((r1 (xa-air-l-e1 "v" "val" (nth 0 data) (list 'var (car vnames)) st))
