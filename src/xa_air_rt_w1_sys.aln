@@ -137,9 +137,12 @@
       "(routine\"rt_w1s_rev_copy_slow\"((lst val)(acc_in val))->(val)(let((cur val lst)(acc val acc_in)(sb
   i64(tc-load sandbox)))(if(== sb 2)(progn(call-void\"rt_sandbox_tick\")(while(==(and(val->i64 cur)7)1)(
   call-void\"rt_sandbox_tick\")(let((hd val(load val(i64->ptr(-(val->i64 cur)1))8))(tl val(load val(i64->ptr
-  (-(val->i64 cur)1))16)))($x10 acc(call\"rt_b_cons\"hd acc)cur tl)))(ret acc)))(if(==(and(val->i64 cur)7)1)
-  (let((hd val(load val(i64->ptr(-(val->i64 cur)1))8))(tl val(load val(i64->ptr(-(val->i64 cur)1))16)))(set!
-  acc(call\"rt_b_cons\"hd acc))(tailcall\"rt_w1s_rev_copy\"tl acc)))(ret acc)))")
+  (-(val->i64 cur)1))16)))($x10 acc(call\"rt_b_cons\"hd acc)cur tl)))(ret acc)))(while(==(and(val->i64 cur)7)
+  1)(let((hd val(load val(i64->ptr(-(val->i64 cur)1))8))(tl val(load val(i64->ptr(-(val->i64 cur)1))16)))(
+  $x10 acc(call\"rt_b_cons\"hd acc)cur tl))(let((wp i64(hp-get))(lim i64(hl-get)))(if(u>= lim 24)(let((slim
+  i64(- lim 24))(cw i64(val->i64 cur))(aw i64(val->i64 acc)))(while(and(==(and cw 7)1)(u<= wp slim))(let*(($x2
+  hd($x6 cw 7)tl($x6 cw 15))(wpp ptr(i64->ptr wp)))($x3 wpp 0 6152 8 hd 16 aw)(set! aw(or wp 1))($x23 wp 24)(
+  set! cw tl)))(hp-set wp)(set! cur(i64->val cw))(set! acc(i64->val aw))))))(ret acc)))")
     (parse-s "rt_w1s_rev_copy" ((lst val) (acc_in val)) (val) (attrs noguard)
       "(routine\"rt_w1s_rev_copy\"((lst val)(acc_in val))val($x16(==(tc-load sandbox)2)
   \"rt_w1s_rev_copy_slow\"lst acc_in)($x9(cur(val->i64 lst)acc(val->i64 acc_in)wp(hp-get)lim(hl-get))($x16(
