@@ -43,32 +43,40 @@ for f in "$scratch"/app.ambc "$scratch"/app.c "$scratch"/ios_arm64.o "$scratch"/
 done
 ```
 
-## Headless native 34-event smoke test (`smoke_v13.c`, `--aot-only` + AMBC)
+## Headless native C-ABI smoke tests (`smoke_v17.c` & `smoke_v18.c`, `--aot-only` + AMBC)
 
-`examples/alien_browser/mobile/smoke_v13.c` replays 34 committed inputs through the mock UIKit adapter covering all four tabs (`Article`, `Reader`, `Media`, `Shield`), ADMC v1 sync passes, multi-line quick-note textarea input and preview, ADML v1 WAL bookmark LSN increments, Omnibox instant prefix filtering, LTR/RTL toggling, PDF paging, WAV playback and track switching, history Back/Forward/Reload, `prefers-color-scheme` Dark/Light theme toggling, and Find-in-Page (`Next` match cycling + `Close`).
+`examples/alien_browser/mobile/smoke_v17.c` (Gate 18) replays 36 committed inputs through the mock UIKit adapter covering all four tabs (`Article`, `Reader` + Reader AI toggle, `Media`, `Shield`), ADMC v2 sync passes, multi-line quick-note textarea input and preview, ADML v1 WAL bookmark LSN increments, Omnibox instant prefix filtering, LTR/RTL toggling, PDF paging, WAV playback and track switching, history Back/Forward/Reload, `prefers-color-scheme` Dark/Light theme toggling, Find-in-Page (`Next` match cycling + `Close`), and direct native AOT calls into the shared `browser.web_v17` engine (`mobile_v17_engine.aln`). `examples/alien_browser/mobile/smoke_v18.c` (Gate 23) validates the V18 native AOT engine (`mobile_v18_engine.aln`, 16/16 checks).
 
 Compile and audit `--aot-only` (fail-closed `nm -g` check for zero VM/reload/tape symbols) and run both `--aot-only` and AMBC modes:
 
 ```sh
+# 0. Compile shared native AOT engines
+./build/alien -O2 --lib --caps none --strict-types --lib-dir lib --file examples/alien_browser/mobile/mobile_v17_engine.aln --out-obj "$scratch/mobile_v17_engine.o"
+./build/alien -O2 --lib --caps none --strict-types --lib-dir lib --file examples/alien_browser/mobile/mobile_v18_engine.aln --out-obj "$scratch/mobile_v18_engine.o"
+
 # 1. --aot-only C11 binary + fail-closed nm -g symbol audit
-cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1 \
-  -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v13.c "$scratch/app.c" \
+cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1 -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable \
+  -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c "$scratch/app.c" "$scratch/mobile_v17_engine.o" \
   ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c \
   ext/touch/core/am_layout_v2.c ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c \
   ext/touch/core/am_runtime.c ext/touch/core/am_vm.c \
-  ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -o "$scratch/smoke_v13_aot_only"
-syms=$(nm -g "$scratch/smoke_v13_aot_only") || exit 1
+  ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -lm -lpthread -o "$scratch/smoke_v17_aot_only"
+syms=$(nm -g "$scratch/smoke_v17_aot_only") || exit 1
 if printf '%s\n' "$syms" | grep -qE 'am_vm_|am_reload_|am_dev_tape_|am_app_hot_reload'; then echo "FAIL: forbidden VM/reload/tape symbol" >&2; exit 1; fi
-"$scratch/smoke_v13_aot_only"
+"$scratch/smoke_v17_aot_only"
 
 # 2. AMBC bytecode VM binary
-cc -std=c11 -O2 -Wall -Wextra -Werror \
-  -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v13.c "$scratch/app.c" \
+cc -std=c11 -O2 -Wall -Wextra -Werror -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable \
+  -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c "$scratch/app.c" "$scratch/mobile_v17_engine.o" \
   ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c \
   ext/touch/core/am_layout_v2.c ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c \
   ext/touch/core/am_reload.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c \
-  ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -o "$scratch/smoke_v13_ambc"
-"$scratch/smoke_v13_ambc" "$scratch/app.ambc"
+  ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -lm -lpthread -o "$scratch/smoke_v17_ambc"
+"$scratch/smoke_v17_ambc" "$scratch/app.ambc"
+
+# 3. V18 native AOT engine smoke test (16/16 checks)
+cc -O2 -Wall -Wextra examples/alien_browser/mobile/smoke_v18.c "$scratch/mobile_v18_engine.o" -lm -lpthread -ldl -o "$scratch/smoke_v18"
+"$scratch/smoke_v18"
 ```
 
 ## Bridge & A11y regression checks

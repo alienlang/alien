@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import {
   hasLiveFrame,
   homeHtml,
+  anet5CspConnectAllowed,
   isUnknownControlReply,
   raceProxyAttempts,
   readBoundedBytes,
@@ -1556,59 +1557,126 @@ async function alienWasmRecoveryAndOomGuards() {
   assert.match(String(fatalMsg), /out of memory/i);
 }
 
-// V14 AlienFS AOSOPFS1 A/B crash-atomic persistence & torn-write/CRC-flip fault-injection E2E
+// V14 AlienFS AOSOPFS1 A/B crash-atomic persistence & torn-write/CRC-flip fault-injection E2E (Pure-Alien Wasm32 codec)
 async function alienFsPersistAbRecoveryE2e() {
-  const mod = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_persist_alienfs.mjs")).href);
-  const te = new TextEncoder();
-  const td = new TextDecoder();
-  assert.equal(mod.crc32c(te.encode("123456789")), 0xe3069283, "Castagnoli CRC-32C canonical vector mismatch");
-  assert.throws(() => mod.crc32c(te.encode("a"), 0, Infinity), /ERR_ARG/);
-  assert.throws(() => mod.crc32c(te.encode("a"), 0, 5), /ERR_ARG/);
-  await assert.rejects(() => mod.createAlienFsPersist("../bad"), /ERR_ARG/);
-  assert.throws(() => mod.assertSafeU52(-1), /ERR_ARG/);
-  assert.throws(() => mod.assertSafeU52(mod.ACC_MAX_ID + 1), /ERR_ARG/);
-  assert.throws(() => mod.assertSafeU52(1.5), /ERR_ARG/);
-  const be = new mod.MemAbPersistBackend();
-  await be.save(te.encode('{"v":1}'));
-  await be.save(te.encode('{"v":2}'));
-  let fr = await be.load();
-  assert.ok(fr && fr.gen === 2 && td.decode(fr.payload) === '{"v":2}', "expected gen 2 load");
-  for (const faultMode of ["truncate", "flip-crc", "flip-payload"]) {
-    await be.save(te.encode('{"v":3}'), { faultMode });
-    const rec = await be.load();
-    assert.ok(rec && rec.gen === 2 && td.decode(rec.payload) === '{"v":2}', `must survive ${faultMode}`);
+  const { mediaPath, cleanup } = resolveSplitWasms();
+  try {
+    const mw = new AlienWasm((await WebAssembly.instantiate(new WebAssembly.Module(fs.readFileSync(mediaPath)), {})).exports);
+    const mod = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_persist_alienfs.mjs")).href);
+    mod.setPersistMediaWasm(mw);
+    const te = new TextEncoder();
+    const td = new TextDecoder();
+    assert.equal(mod.crc32c(te.encode("123456789")), 0xe3069283, "Castagnoli CRC-32C canonical vector mismatch");
+    assert.throws(() => mod.crc32c(te.encode("a"), 0, Infinity), /ERR_ARG/);
+    assert.throws(() => mod.crc32c(te.encode("a"), 0, 5), /ERR_ARG/);
+    await assert.rejects(() => mod.createAlienFsPersist("../bad"), /ERR_ARG/);
+    assert.throws(() => mod.assertSafeU52(-1), /ERR_ARG/);
+    assert.throws(() => mod.assertSafeU52(mod.ACC_MAX_ID + 1), /ERR_ARG/);
+    assert.throws(() => mod.assertSafeU52(1.5), /ERR_ARG/);
+    const be = new mod.MemAbPersistBackend(mw);
+    await be.save(te.encode('{"v":1}'));
+    await be.save(te.encode('{"v":2}'));
+    let fr = await be.load();
+    assert.ok(fr && fr.gen === 2 && td.decode(fr.payload) === '{"v":2}', "expected gen 2 load");
+    for (const faultMode of ["truncate", "flip-crc", "flip-payload"]) {
+      await be.save(te.encode('{"v":3}'), { faultMode });
+      const rec = await be.load();
+      assert.ok(rec && rec.gen === 2 && td.decode(rec.payload) === '{"v":2}', `must survive ${faultMode}`);
+    }
+    await be.save(te.encode('{"v":3}'));
+    fr = await be.load();
+    assert.ok(fr && fr.gen === 3 && td.decode(fr.payload) === '{"v":3}', "expected clean gen 3 recovery");
+  } finally {
+    cleanup();
   }
-  await be.save(te.encode('{"v":3}'));
-  fr = await be.load();
-  assert.ok(fr && fr.gen === 3 && td.decode(fr.payload) === '{"v":3}', "expected clean gen 3 recovery");
 }
 
-// V14 Opt-In Lazy Reader AI Summarize & AMPK Wasm32 SIMD128/Relaxed probe E2E
+// V14 Opt-In Lazy Reader AI Summarize, AMPK/Wasm Memory Validator, Demo PDF/WAV, Jina Markdown & CSP E2E (Pure-Alien Wasm32)
 async function readerAiLazyModuleE2e() {
-  const ai = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_reader_ai.mjs")).href);
-  const tier = ai.detectAmpkWasmTier();
-  assert.ok(tier === "relaxed" || tier === "simd128" || tier === "none", `unexpected tier: ${tier}`);
-  assert.ok(ai.defaultAmpkCeilingBytes() >= 1024 * 1024 * 1024);
-  const bad = ai.inspectAmpkPrefix(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
-  assert.equal(bad.ok, false, "invalid AMPK magic must fail closed");
-  const big = new Uint8Array(1153); big.set([0x41, 0x4d, 0x50, 0x4b], 0);
-  assert.equal(ai.inspectAmpkPrefix(big).ok, false, "oversized AMPK prefix (>1152 B) must fail closed");
-  assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x01,0x01])), /ERR_FORMAT/);
-  assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x04,0x01,0x00,0x01,0x00])), /ERR_FORMAT/);
-  const sNan = ai.summarizeReaderText("AlienBrowser V14 runs clean offline summaries with bounded memory.", { maxBullets: Number.NaN });
-  assert.equal(sNan.ok, true);
-  assert.equal(sNan.bullets.length, 1);
-  const good = ai.inspectAmpkPrefix(new Uint8Array([0x41, 0x4d, 0x50, 0x4b, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
-  assert.equal(good.ok, true);
-  assert.equal(good.version, 1);
-  const s = ai.summarizeReaderText(
-    "AlienBrowser compiles into sub-900 KiB cold Wasm32 with zero host imports. " +
-    "AlienFS provides crash-atomic A/B OPFS persistence with Castagnoli CRC-32C verification. " +
-    "Lean 4 proves 543 public browser security invariants with zero sorry.",
-    { maxBullets: 2, title: "V14" },
-  );
-  assert.equal(s.ok, true);
-  assert.equal(s.bullets.length, 2);
+  const { mediaPath, cleanup } = resolveSplitWasms();
+  try {
+    const mw = new AlienWasm((await WebAssembly.instantiate(new WebAssembly.Module(fs.readFileSync(mediaPath)), {})).exports);
+    const ai = await import(pathToFileURL(path.resolve("examples/alien_browser/web/browser_reader_ai.mjs")).href);
+    ai.setReaderAiMediaWasm(mw);
+    const tier = ai.detectAmpkWasmTier();
+    assert.ok(tier === "relaxed" || tier === "simd128" || tier === "none", `unexpected tier: ${tier}`);
+    assert.ok(ai.defaultAmpkCeilingBytes() >= 1024 * 1024 * 1024);
+    const bad = ai.inspectAmpkPrefix(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+    assert.equal(bad.ok, false, "invalid AMPK magic must fail closed");
+    const big = new Uint8Array(1153); big.set([0x41, 0x4d, 0x50, 0x4b], 0);
+    assert.equal(ai.inspectAmpkPrefix(big).ok, false, "oversized AMPK prefix (>1152 B) must fail closed");
+    assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x01,0x01])), /ERR_FORMAT/);
+    assert.throws(() => ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x04,0x01,0x00,0x01,0x00])), /ERR_FORMAT/);
+    assert.equal(ai.parseWasmInitialMemoryBytes(new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x05,0x03,0x01,0x00,0x04])), 4 * 65536);
+    const sNan = ai.summarizeReaderText("AlienBrowser V14 runs clean offline summaries with bounded memory.", { maxBullets: Number.NaN });
+    assert.equal(sNan.ok, true);
+    assert.equal(sNan.bullets.length, 1);
+    const good = ai.inspectAmpkPrefix(new Uint8Array([0x41, 0x4d, 0x50, 0x4b, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert.equal(good.ok, true);
+    assert.equal(good.version, 1);
+    const s = ai.summarizeReaderText(
+      "<html><head><script>alert(1)</script><style>p{color:red}</style></head><body>" +
+      "AlienBrowser compiles into sub-900 KiB cold Wasm32 with zero host imports. " +
+      "AlienFS provides crash-atomic A/B OPFS persistence with Castagnoli CRC-32C verification. " +
+      "Lean 4 proves 543 public browser security invariants with zero sorry.</body></html>",
+      { maxBullets: 2, title: "V14" },
+    );
+    assert.equal(s.ok, true);
+    assert.equal(s.bullets.length, 2);
+    assert.ok(!s.bullets.join(" ").includes("alert"), "Pure-Alien HTML stripper must remove <script> content");
+
+    // Pure-Alien sample PDF, demo WAV, lazy built-in pages, Jina Markdown compiler, and CSP validator pins
+    const pdf = mw.callRawBytes("browser_media_sample_pdf", [], mw.json, 4096, 65536);
+    assert.ok(pdf && TD.decode(pdf.subarray(0, 9)) === "%PDF-1.4\n", "Pure-Alien sample PDF header");
+    const wav = mw.callRawBytes("browser_media_demo_wav", [], mw.json, 65536, 131072);
+    assert.equal(wav.length, 44 + 26460 * 2, "Pure-Alien demo WAV exact length");
+    const audioPg = mw.callText("browser_media_builtin_page", [0, 1], 4096, 65536);
+    assert.ok(audioPg && audioPg.includes("Zero-Trust WAV PCM Player"));
+    const amlPg = mw.callText("browser_media_builtin_page", [1, 0], 4096, 65536);
+    assert.ok(amlPg && amlPg.startsWith("(aml 1"));
+    assert.equal(mw.withStrings(["Title: Error 502\nMarkdown Content:\nfail"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 1);
+    assert.equal(mw.withStrings(["Title: Error 502 Bad gateway\nMarkdown Content:\nfail"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 1);
+    assert.equal(mw.withStrings(["Title: Error\nMarkdown Content:\nfail"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 1);
+    assert.equal(mw.withStrings(["Title: Error handling in Rust\nMarkdown Content:\nreal article"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 0, "real article starting with Error must render");
+    assert.equal(mw.withStrings(["Title: Errors\nMarkdown Content:\nreal article"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 0);
+    assert.equal(mw.withStrings(["Title: OK\nMarkdown Content:\nMentions ERR_SSL in body"], (r) => Number(mw.e.browser_media_is_jina_error(r[0].v, r[1]))), 0);
+    const jHtml = mw.withStrings(["Title: Hi\nMarkdown Content:\n# Head\n\n**Bold** `code` [go](https://example.com/) [xss](javascript:alert(1))", "https://example.com/"], (r, u) =>
+      mw.callText("browser_media_jina_to_html", [...r, ...u, 0], 4096, 65536));
+    assert.ok(jHtml && jHtml.includes("<h1>Head</h1>") && jHtml.includes("<b>Bold</b>") && jHtml.includes("<code>code</code>") && jHtml.includes("https://example.com/") && !jHtml.includes("javascript:"));
+    // O(n) inline Markdown regression: 16,000 unclosed "[a](" must run in linear time (< 500 ms)
+    const tMd0 = performance.now();
+    const mdStress = mw.withStrings(["Title: Stress\nMarkdown Content:\n" + "[a](".repeat(16000), "https://example.com/"], (r, u) =>
+      mw.callText("browser_media_jina_to_html", [...r, ...u, 0], 65536, 4 * 1024 * 1024));
+    assert.ok(mdStress && mdStress.includes("[a](") && performance.now() - tMd0 < 500, "inline Markdown must stay strictly O(n)");
+    // CSP connect-src SSRF & policy combination regressions (.local mDNS, directive scan after substring, O(n) <meta> & <metaX scan)
+    assert.equal(anet5CspConnectAllowed("https://example.com/api", "https://example.com/", "'self'", mw), true);
+    assert.equal(anet5CspConnectAllowed("https://evil.com/api", "https://example.com/", "'self'", mw), false);
+    assert.equal(anet5CspConnectAllowed("https://127.0.0.1/api", "https://example.com/", "https:", mw), false);
+    assert.equal(anet5CspConnectAllowed("https://printer.local/api", "https://example.com/", "https:", mw), false, ".local mDNS host must be blocked");
+    assert.equal(anet5CspConnectAllowed("https://PRINTER.LOCAL./api", "https://example.com/", "https:", mw), false, "trailing-dot .local host must be blocked");
+    assert.equal(anet5CspConnectAllowed("https://example.com/api", "https://example.com/", "'self'", null), false, "missing Wasm fails closed");
+    const combSub = mw.withStrings(["report-uri /x-connect-src; connect-src 'none'", ""], (h, s) =>
+      mw.callText("browser_media_combine_csp", [...h, ...s], 4096, 65536));
+    assert.ok(combSub && combSub.includes("connect-src 'none'"), "combine_csp must not drop connect-src after substring match");
+    assert.equal(anet5CspConnectAllowed("https://example.com/api", "https://example.com/", combSub, mw), false);
+    const tMeta0 = performance.now();
+    const metaStress = mw.withStrings(["", "<meta name=\"x\" content=\"y\">".repeat(16000) + "<meta http-equiv=\"Content-Security-Policy\" content=\"connect-src https://api.example.com\">"], (h, s) =>
+      mw.callText("browser_media_combine_csp", [...h, ...s], 4096, 65536));
+    assert.ok(metaStress && metaStress.includes("https://api.example.com") && performance.now() - tMeta0 < 500, "<meta> CSP scan must stay strictly O(n)");
+    const tMetaX0 = performance.now();
+    const metaXStress = mw.withStrings(["", "<metaX".repeat(32000) + ">"], (h, s) =>
+      mw.callText("browser_media_combine_csp", [...h, ...s], 4096, 65536));
+    assert.ok(metaXStress === "'self'" && performance.now() - tMetaX0 < 500, "<metaX non-boundary scan must stay strictly O(n)");
+    // UTF-8 safe bullet truncation + >128 KiB input truncation without throw
+    const u8Sum = ai.summarizeReaderText("<p>" + "\u00e9".repeat(300) + ". Second clean sentence here.</p>", { maxBullets: 3, title: "UTF8", wasm: mw });
+    assert.equal(u8Sum.ok, true);
+    assert.ok(u8Sum.bullets.every((b) => !b.includes("\ufffd")), "UTF-8 bullet truncation must not split multibyte codepoints");
+    const hugeSum = ai.summarizeReaderText("<p>Alien browser runs fast. ".repeat(10000) + "</p>", { maxBullets: 2, title: "Huge", wasm: mw });
+    assert.equal(hugeSum.ok, true);
+    assert.ok(hugeSum.bullets.length >= 1);
+  } finally {
+    cleanup();
+  }
 }
 
 // V16 Non-Core Host Audio Lifecycle: navigating away BEFORE source exists cancels pending playback & rejects synthetic play!
@@ -1950,14 +2018,18 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
       };
       const dI = mkInst(), lI = mkInst();
       const fid0 = BigInt(dI.meta().frame_id);
-      const dc = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, Number(dI.inst.browser_web_click_dev_json(fid0, BigInt(8 * sc), BigInt(20 * sc), dI.jp0, 8192n)))));
-      const lc = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, Number(lI.inst.browser_web_click_json(8n, 20n, 0n, lI.jp0, 8192n)))));
+      const dcN = Number(dI.inst.browser_web_click_dev_json(fid0, BigInt(8 * sc), BigInt(20 * sc), dI.jp0, 8192n));
+      const dc = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, dcN)));
+      const lcN = Number(lI.inst.browser_web_click_json(8n, 20n, 0n, lI.jp0, 8192n));
+      const lc = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, lcN)));
       assert.equal(dc.changed, true); assert.equal(lc.changed, true);
       assert.equal(dc.info.w, lc.info.w, `devClick relayout width must match legacy metrics-atlas width at dq=${dq}`);
       dI.repaint(); lI.repaint();
       const edgeX = BigInt(dc.info.w * sc), edgeY = BigInt(20 * sc);
-      const dh = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, Number(dI.inst.browser_web_hover_dev_json(BigInt(dI.meta().frame_id), edgeX, edgeY, dI.jp0, 8192n)))));
-      const lh = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, Number(lI.inst.browser_web_hover_dev_json(BigInt(lI.meta().frame_id), edgeX, edgeY, lI.jp0, 8192n)))));
+      const dhN = Number(dI.inst.browser_web_hover_dev_json(BigInt(dI.meta().frame_id), edgeX, edgeY, dI.jp0, 8192n));
+      const dh = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, dhN)));
+      const lhN = Number(lI.inst.browser_web_hover_dev_json(BigInt(lI.meta().frame_id), edgeX, edgeY, lI.jp0, 8192n));
+      const lh = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, lhN)));
       assert.equal(dh.interactive, false, `repainted devClick edge pixel must not expand at dq=${dq}`);
       assert.equal(dh.interactive, lh.interactive);
     }
