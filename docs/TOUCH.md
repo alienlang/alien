@@ -258,7 +258,7 @@ AlienTouch pairs directly with **[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** so i
    ```sh
    ./build/alien-mvc gen touch-schema Photo title:str caption:str likes:i64 --table-id 10 > photo_touch.aln
    ```
-3. **Native Desktop reuse**: [`ext/touch/desktop/am_desktop_host.h`](../ext/touch/desktop/am_desktop_host.h) drives the exact same `AM_PROFILE_UI_V1` `.ambc` bytecode on desktop with the full 4-phase commit/recovery protocol.
+3. **Native Desktop reuse**: [`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln) drives the exact same `AM_PROFILE_UI_V1` app contract on desktop in pure Alien with the full 4-phase commit/recovery protocol and deterministic RGBA/PPM rasterizer.
 
 See the **[AlienMVC User Guide (§9)](ALIEN-MVC-GUIDE.md#9-universal-alienmvc-alientouch-web-pwa-native-desktop--alienos)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the runnable **[Universal AlienPic Touch App](../examples/alienpic/mvc/touch_app.aln)**.
 

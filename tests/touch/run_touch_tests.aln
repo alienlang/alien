@@ -55,7 +55,7 @@
         "aot_native_common" "aot_native_features" "aot_direct_native" "aot_swift_rt" "aot_swift_wire" "aot_swift_ui_min" "aot_swift_ui" "aot_swift_views" "aot_swift"
         "aot_kotlin_rt" "aot_kotlin_wire" "aot_kotlin_ui_min" "aot_kotlin_ui" "aot_kotlin_compose" "aot_kotlin" "native_project"
         "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
-        "web_bundle_lex" "web_bundle"))
+        "web_bundle_lex" "web_bundle" "desktop_host"))
 
 ;; Surface complete child diagnostics with elapsed wall-clock ms and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -622,6 +622,7 @@
       "tests/touch/test_touch_anim.aln"
       "tests/touch/test_touch_bench_charts.aln"
       "tests/touch/test_aot_wasm32.aln"
+      "tests/touch/test_desktop_host.aln"
       "tests/touch/ui_v1_native_fixture.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/r15_textfield.aln"
@@ -687,8 +688,6 @@
         (list "tests/touch/test_ios_wave3.c")
         (list "tests/touch/test_anim_engine.c")
         (list "bench/touch/am_napi_addon.c")
-        (list "ext/touch/desktop/am_desktop_host.c")
-        (list "ext/touch/desktop/test_desktop_host.c" "-Wframe-larger-than=262144")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
 ;; Compile every warning unit with one compiler in one build mode; returns failures.
@@ -699,7 +698,7 @@
     (let* ((u (car units))
            (label (cat "C11 -Werror " cc (if (null mode) " dev: " " release: ") (car u)))
            (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/desktop")
+                               "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios")
                          (append mode (append (cdr u) (list "-c" (car u) "-o" obj))))))
       (warning-loop cc mode (cdr units) obj (+ fails (run label argv))))))
 
@@ -1603,29 +1602,10 @@
                         1)))
              (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c4 (+ c5 (+ lk qr)))))))))))))))
 
-;; Build and run ext/touch/desktop/test_desktop_host.c under Clang UBSan-trap, Valgrind, and release mode.
+;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host verification suite (tests/touch/test_desktop_host.aln).
 (def- desktop-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
-  (let ((clang-opt (find-clang)))
-    (if (null clang-opt)
-      (progn (print "[SKIP] Desktop host suite: clang not found") 0)
-      (let* ((_ (sh/mkdir-p dir))
-             (srcs (cons "ext/touch/desktop/test_desktop_host.c"
-                         (cons "ext/touch/desktop/am_desktop_host.c" (core-srcs))))
-             (counter (cat assets "/counter.ambc"))
-             (alienpic (cat assets "/alienpic.ambc"))
-             (f1 (ubsan-valgrind clang-opt "Desktop host (counter)" (cat dir "/desktop-ubsan")
-                   srcs (list "-Iext/touch/desktop" "-lm") (list counter)))
-             (f2 (if (= f1 0) (run "Desktop host UBSan-trap (alienpic)" (list (cat dir "/desktop-ubsan") alienpic)) 1))
-             (rel (cat dir "/desktop-release"))
-             (f3 (run "Desktop host release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/desktop")
-                           (append srcs (list "-lm" "-o" rel)))))
-             (f4 (if (= f3 0)
-                   (+ (run "Desktop host release run (counter)" (list rel counter))
-                      (run "Desktop host release run (alienpic)" (list rel alienpic)))
-                   1)))
-        (+ f1 (+ f2 (+ f3 f4)))))))
+  (run "Pure-Alien Desktop host suite (touch.desktop_host)"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_desktop_host.aln")))
 
 ;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration & web bundler.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
