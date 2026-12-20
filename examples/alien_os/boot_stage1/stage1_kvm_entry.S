@@ -1,5 +1,6 @@
 /* examples/alien_os/boot_stage1/stage1_kvm_entry.S
- * Bare-metal x86-64 Stage 1 entry, SPINE-9 (n) CRB MMIO buffer retirement, and SPINE-9 (m) RAM scrub-and-enter.
+ * Bare-metal x86-64 Stage 1 entry and SPINE-9 (m) RAM scrub-and-enter trampoline.
+ * SPINE-9 (n) CRB MMIO retirement runs in MIR-verified Typed Alien-S (s1_crb_retire).
  */
 .section .text.entry, "ax", @progbits
 .globl _start
@@ -21,67 +22,6 @@ _start:
 .Lhalt:
     hlt
     jmp .Lhalt
-
-/* SPINE-9 (n): tpm_retire_buffers(uint64_t crb_data_phys [rdi], uint64_t len [rsi]) -> uint64_t (1 if verified zero)
- * Overwrites every byte of the TPM 2.0 CRB MMIO command/response data buffer with 0x00 (8-byte qword MMIO stores
- * for 8-byte aligned multiples, byte fallback for tail), issues mfence, and reads back every word to prove zeroization.
- */
-.section .text, "ax", @progbits
-.globl tpm_retire_buffers
-tpm_retire_buffers:
-    test %rsi, %rsi
-    jz .Lretire_ok
-    mov %rdi, %rdx
-    mov %rsi, %rcx
-    shr $3, %rcx
-    test %rcx, %rcx
-    jz .Lzero_tail
-    xor %eax, %eax
-.Lzero_q:
-    movq %rax, (%rdx)
-    add $8, %rdx
-    dec %rcx
-    jnz .Lzero_q
-.Lzero_tail:
-    mov %rsi, %rcx
-    and $7, %rcx
-    jz .Lzero_fence
-.Lzero_b:
-    movb $0, (%rdx)
-    inc %rdx
-    dec %rcx
-    jnz .Lzero_b
-.Lzero_fence:
-    mfence
-    mov %rdi, %rdx
-    mov %rsi, %rcx
-    shr $3, %rcx
-    test %rcx, %rcx
-    jz .Lchk_tail
-.Lchk_q:
-    movq (%rdx), %rax
-    test %rax, %rax
-    jnz .Lretire_fail
-    add $8, %rdx
-    dec %rcx
-    jnz .Lchk_q
-.Lchk_tail:
-    mov %rsi, %rcx
-    and $7, %rcx
-    jz .Lretire_ok
-.Lchk_b:
-    movzbl (%rdx), %eax
-    test %eax, %eax
-    jnz .Lretire_fail
-    inc %rdx
-    dec %rcx
-    jnz .Lchk_b
-.Lretire_ok:
-    mov $1, %rax
-    ret
-.Lretire_fail:
-    xor %eax, %eax
-    ret
 
 /* SPINE-9 (m): stage1_scrub_and_enter(
  *     uint64_t kernel_entry [rdi],

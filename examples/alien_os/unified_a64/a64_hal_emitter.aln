@@ -448,7 +448,7 @@
          (a64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" t))
          (x64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" nil))
          (bin (car a64-r))
-         (head (cat ".section .rodata,\"a\",@progbits\n.balign 16\na64_os_keys_rodata:\n"
+         (head (cat ".section .rodata,\"a\",@progbits\n.balign 16\n.globl a64_os_keys_rodata\na64_os_keys_rodata:\n"
                     ".incbin \"a64_os_keys.bin\",0," (str (len bin)) "\n")))
     (write-file (cat work "/a64_os_keys.bin") bin)
     (cons (cat head (cdr a64-r)) (cat head (cdr x64-r)))))
