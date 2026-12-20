@@ -50,7 +50,7 @@
     os-acc-hop-word os-acc-hops-alive os-acc-cap-hops os-acc-cap-anc-alive os-acc-cap-anc-slots
     os-acc-scope-ok os-acc-entry-tuple os-acc-entry-fields
     os-acc-check-visible os-acc-check-stat os-acc-check-create os-acc-check-fs os-acc-check-space
-    os-acc-check-space-snapshot os-acc-check-space-fork os-acc-check-space-revoke
+    os-acc-check-space-snapshot os-acc-check-space-snapshot-raw os-acc-check-space-fork os-acc-check-space-revoke
     os-acc-check-space-wipe os-acc-check-space-rekey
     os-acc-check-flow os-acc-check-egress os-acc-check-derive os-acc-check-stream-chunk
     os-acc-check-stream-chunk-live os-acc-filter-visible
@@ -946,6 +946,40 @@
   (def os-acc-check-space-snapshot ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
                                     (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
     (os-acc-check-space cap slot-ep dom ctx space-id space-owner space-min-cls 16))
+
+  ;; Zero-alloc scalar-context Space snapshot check equivalent 1-to-1 to os-acc-check-space-snapshot.
+  (def os-acc-check-space-snapshot-raw ((cap CapRecord) (slot-ep i64) (dom DomainState)
+                                        (live-boot i64) (now-ms i64) (live-obj-ep i64) (anc-alive i64)
+                                        (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (and (caprecord-active cap)
+         (fx= anc-alive 1)
+         (fx= (fxor (caprecord-cap-kind cap) (fxor (caprecord-flags cap) (caprecord-obj-id cap))) 0)
+         (fx= (caprecord-boot-id cap) live-boot)
+         (fx= (caprecord-owner-dom cap) (domainstate-dom-id dom))
+         (fx= (caprecord-owner-gen cap) (domainstate-gen dom))
+         (fx= (caprecord-obj-epoch cap) live-obj-ep)
+         (fx= slot-ep (caprecord-slot-epoch cap))
+         (fx= (caprecord-space-id cap) space-id)
+         (fx= (len (caprecord-req-tag cap)) 0)
+         (fx= (len (caprecord-pinned-cid cap)) 0)
+         (let ((le (caprecord-lease-exp cap)))
+           (and (fx= (fxshr (fxor now-ms le) 52) 0)
+                (or (fx= le 0) (and (fx>= now-ms 1) (fx<= now-ms le)))))
+         (let ((cgr (caprecord-grantor-dom cap)) (cpe (caprecord-policy-epoch cap)))
+           (fx= (fxshr (fxor (fxor (fxor live-boot (fx- live-boot 1)) (fxor (domainstate-dom-id dom) (fx- (domainstate-dom-id dom) 1)))
+                             (fxor (fxor (fxor (domainstate-gen dom) (fx- (domainstate-gen dom) 1)) (fxor live-obj-ep (fx- live-obj-ep 1)))
+                                   (fxor (fxor (fxor slot-ep (fx- slot-ep 1)) (fxor space-id (fx- space-id 1)))
+                                         (fxor (fxor (fxor cgr (fx- cgr 1)) (fxor cpe (fx- cpe 1)))
+                                               (fxor space-owner (fx- space-owner 1)))))) 52) 0))
+         (let ((tys (caprecord-type-mask cap)) (ops (caprecord-op-mask cap))
+               (mcls (caprecord-max-cls cap)) (hwm (domainstate-hwm-cls dom)) (fhwm (domainstate-foreign-hwm dom)))
+           (and (fx= (fxshr (fxor tys (fx- tys 1)) 12) 0)
+                (fx= (fxshr (fxor (fxor ops (caprecord-sink-mask cap)) (domainstate-sinks-ceil dom)) 6) 0)
+                (fx= (fxand ops 16) 16)
+                (fx= (fxshr (fxor mcls space-min-cls) 2) 0)
+                (fx<= space-min-cls mcls)
+                (fx>= hwm 0) (fx<= hwm 4) (fx>= fhwm 0) (fx<= fhwm 4)
+                (or (fx< space-min-cls 2) (fx= (domainstate-dom-id dom) space-owner))))))
 
   ;; Operation-specific Space fork check (durable SpaceCap with OP-READ | OP-SNAPSHOT and META-FORK).
   (def os-acc-check-space-fork ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
