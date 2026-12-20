@@ -26,6 +26,7 @@
 (import ml.cuda_gemm_sym :as gs)
 (import ml.cuda_graph :as cg)
 (import sh :as sh)
+(import fs_safe :as fs-safe)
 (import str :as s)
 
 ;; Fails the test with a diagnostic message.
@@ -124,16 +125,24 @@
     (print "[PASS] purity: ml.cuda_gemm_sym builds and runs under --caps none (0 effects, 0 !dyn)")
     t))
 
-;; The header's generated region equals sym-gemm-c-block byte for byte.
-(def- header-gate! () -> bool (!io !fs-ro !try)
+;; Verifies ext/ml/rt_cuda_gemm_sym.h has no checked-in PTX literal and emit_ml_ptx.aln emits sym-gemm-c-block byte for byte.
+(def- header-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((hdr (read-file "ext/ml/rt_cuda_gemm_sym.h"))
-         (i0 (string-find hdr "/* BEGIN GENERATED: lib/ml/cuda_gemm_sym.aln" 0))
+         (_no (check "ext/ml/rt_cuda_gemm_sym.h uses generated overlay (no checked-in PTX literal)"
+                     (and (s/contains hdr "rt_cuda_gemm_sym_ptx.h")
+                          (not (s/contains hdr "static const char rt_sym_gemm_ptx[]")))))
+         (r (sh/exec-env (list (cons "TMPDIR" dir))
+                         (list "./build/alien-run" "--lib-dir" "lib"
+                               "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "sym") ""))
+         (_ok (check (cat "emit_ml_ptx.aln --only sym: " (at r 2)) (fx= 0 (at r 0))))
+         (gen (read-file (sh/path-join dir "rt_cuda_gemm_sym_ptx.h")))
+         (i0 (string-find gen "/* BEGIN GENERATED: lib/ml/cuda_gemm_sym.aln" 0))
          (end-mark "/* END GENERATED */\n")
-         (i1 (string-find hdr end-mark 0))
-         (_m (check "generated markers in ext/ml/rt_cuda_gemm_sym.h" (and (fx>= i0 0) (fx> i1 i0))))
-         (got (sub hdr i0 (fx+ i1 (len end-mark)))))
-    (check "ext/ml/rt_cuda_gemm_sym.h generated region == sym-gemm-c-block (regenerate it)" (equal got (gs/sym-gemm-c-block)))
-    (print (cat "[PASS] ext/ml/rt_cuda_gemm_sym.h embeds sym-gemm-c-block byte for byte (" (str (len got)) " bytes)"))
+         (i1 (string-find gen end-mark 0))
+         (_m (check "generated markers in rt_cuda_gemm_sym_ptx.h" (and (fx>= i0 0) (fx> i1 i0))))
+         (got (sub gen i0 (fx+ i1 (len end-mark)))))
+    (check "rt_cuda_gemm_sym_ptx.h generated region == sym-gemm-c-block" (equal got (gs/sym-gemm-c-block)))
+    (print (cat "[PASS] rt_cuda_gemm_sym_ptx.h overlay == sym-gemm-c-block byte for byte (" (str (len got)) " bytes)"))
     t))
 
 ;; One sym-gemm-launch known answer: (kernel gx gy block sam sak sbk sbn flags) or nil.
@@ -200,7 +209,7 @@
 ;; Gate 1 driver.
 (def- gate-pure! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (purity-gate! dir)
-  (header-gate!)
+  (header-gate! dir)
   (model-gate!)
   (ref-gate!)
   (let* ((p0 (sh/which "ptxas"))
@@ -684,7 +693,10 @@
 
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((dir (sh/mktemp-dir "alien-cr11-sym"))
+  (let* ((raw-dir (sh/mktemp-dir "alien-cr11-sym"))
+         (_d (if (null raw-dir) (error "mktemp-dir failed for alien-cr11-sym") t))
+         (cr (fs-safe/realpath-m raw-dir))
+         (dir (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
          (_p (gate-pure! dir))
          (bin (resolve-daemon!))
          (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))

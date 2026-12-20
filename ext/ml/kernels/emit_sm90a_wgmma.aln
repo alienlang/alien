@@ -1,0 +1,98 @@
+;;; ext/ml/kernels/emit_sm90a_wgmma.aln -- Pure-Alien PTX emitter for Hopper sm_90a WGMMA+TMA
+;;; and Ampere/Ada sm_80/sm_89 fallback Fused Jagged Attention + Persistent Grouped GEMM suite.
+;;; 100% pure (--caps none, zero effects, zero !dyn).
+
+(module emit_sm90a_wgmma
+  (import emit_sm90a_wgmma_common :as c)
+  (import emit_sm90a_wgmma_attn :as attn)
+  (import emit_sm90a_wgmma_gemm :as gemm)
+  (import emit_sm90a_wgmma_fb_attn :as fba)
+  (import emit_sm90a_wgmma_fb_gemm :as fbg)
+  (export emit-sm90a-wgmma-ptx
+          emit-sm89-wgmma-fb-ptx
+          emit-sm80-wgmma-fb-ptx
+          emit-sm90a-wgmma-ptx-header)
+
+  ;; Emits all 4 head dimensions (64, 128, 192, 256) of sm_90a jagged attention for one (dt, out-dt) pair.
+  (def- push-90a-attn-dims! ((sb !strbuf) (dt str) (out-dt str) (dims (list i64))) -> !strbuf
+    (if (null dims)
+      sb
+      (push-90a-attn-dims! (attn/emit-sm90a-jagged-attn-fwd! sb dt (car dims) out-dt) dt out-dt (cdr dims))))
+
+  ;; Emits all 4 head dimensions (64, 128, 192, 256) of fallback jagged attention for one (dt, out-dt, arch).
+  (def- push-fb-attn-dims! ((sb !strbuf) (dt str) (out-dt str) (arch str) (dims (list i64))) -> !strbuf
+    (if (null dims)
+      sb
+      (push-fb-attn-dims! (fba/emit-fb-jagged-attn-fwd! sb dt (car dims) arch out-dt) dt out-dt arch (cdr dims))))
+
+  ;; Emits the complete Hopper sm_90a WGMMA+TMA PTX module (12 attention + 5 grouped GEMM kernels).
+  (def emit-sm90a-wgmma-ptx () -> str
+    (let* ((dims '(64 128 192 256))
+           ((sb0 !strbuf) (strbuf-new 2883584))
+           ((sb1 !strbuf)
+            (c/push-lines! sb0
+              '(".version 8.7"
+                ".target sm_90a"
+                ".address_size 64"
+                ".extern .shared .align 1024 .b8 dyn_smem[];")))
+           ((sb2 !strbuf) (push-90a-attn-dims! sb1 "bf16" "bf16" dims))
+           ((sb3 !strbuf) (push-90a-attn-dims! sb2 "e4m3" "bf16" dims))
+           ((sb4 !strbuf) (push-90a-attn-dims! sb3 "e4m3" "e4m3" dims))
+           ((sb5 !strbuf) (gemm/emit-sm90a-grouped-gemm! sb4 "bf16" "bf16"))
+           ((sb6 !strbuf) (gemm/emit-sm90a-grouped-gemm! sb5 "bf16" "f32"))
+           ((sb7 !strbuf) (gemm/emit-sm90a-grouped-gemm! sb6 "e4m3" "bf16"))
+           ((sb8 !strbuf) (gemm/emit-sm90a-grouped-gemm! sb7 "e4m3" "f32"))
+           ((sb9 !strbuf) (gemm/emit-sm90a-grouped-gemm! sb8 "e4m3" "e4m3")))
+      (strbuf-to-str sb9)))
+
+  ;; Emits a complete fallback PTX module for arch ("sm_89" or "sm_80") with 12 attention + 5 grouped GEMM kernels.
+  (def- emit-fb-ptx ((arch str)) -> str
+    (let* ((dims '(64 128 192 256))
+           (is-sm80 (equal arch "sm_80"))
+           ((sb0 !strbuf) (strbuf-new 1441792))
+           ((sb1 !strbuf)
+            (c/push-lines! sb0
+              (if is-sm80
+                '(".version 7.8" ".target sm_80" ".address_size 64")
+                '(".version 8.4" ".target sm_89" ".address_size 64"))))
+           ((sb2 !strbuf) (if is-sm80 (c/push-sw-ofp8-funcs! sb1) sb1))
+           ((sb3 !strbuf) (c/push-ln! sb2 ".extern .shared .align 1024 .b8 dyn_smem[];"))
+           ((sb4 !strbuf) (push-fb-attn-dims! sb3 "bf16" "bf16" arch dims))
+           ((sb5 !strbuf) (push-fb-attn-dims! sb4 "e4m3" "bf16" arch dims))
+           ((sb6 !strbuf) (push-fb-attn-dims! sb5 "e4m3" "e4m3" arch dims))
+           ((sb7 !strbuf) (fbg/emit-fb-grouped-gemm! sb6 "bf16" arch "bf16"))
+           ((sb8 !strbuf) (fbg/emit-fb-grouped-gemm! sb7 "bf16" arch "f32"))
+           ((sb9 !strbuf) (fbg/emit-fb-grouped-gemm! sb8 "e4m3" arch "bf16"))
+           ((sb10 !strbuf) (fbg/emit-fb-grouped-gemm! sb9 "e4m3" arch "f32"))
+           ((sb11 !strbuf) (fbg/emit-fb-grouped-gemm! sb10 "e4m3" arch "e4m3")))
+      (strbuf-to-str sb11)))
+
+  ;; Emits the complete Ada/Blackwell sm_89 native FP8 fallback PTX module.
+  (def emit-sm89-wgmma-fb-ptx () -> str
+    (emit-fb-ptx "sm_89"))
+
+  ;; Emits the complete Ampere sm_80 BF16 + software OFP8 fallback PTX module.
+  (def emit-sm80-wgmma-fb-ptx () -> str
+    (emit-fb-ptx "sm_80"))
+
+  ;; Emits the C11 header defining all three static const char PTX arrays with include guards.
+  (def emit-sm90a-wgmma-ptx-header () -> str
+    (let* ((p90 (emit-sm90a-wgmma-ptx))
+           (p89 (emit-sm89-wgmma-fb-ptx))
+           (p80 (emit-sm80-wgmma-fb-ptx))
+           ((sb0 !strbuf) (strbuf-new 6291456))
+           ((sb1 !strbuf)
+            (c/push-lines! sb0
+              '("#ifndef ALIEN_ML_RT_CUDA_SM90A_WGMMA_PTX_H"
+                "#define ALIEN_ML_RT_CUDA_SM90A_WGMMA_PTX_H"
+                "")))
+           ((sb2 !strbuf) (c/push-c-ptx-array! sb1 "RT_CUDA_SM90A_WGMMA_PTX" p90))
+           ((sb3 !strbuf) (c/push-ln! sb2 ""))
+           ((sb4 !strbuf) (c/push-c-ptx-array! sb3 "RT_CUDA_SM89_WGMMA_FB_PTX" p89))
+           ((sb5 !strbuf) (c/push-ln! sb4 ""))
+           ((sb6 !strbuf) (c/push-c-ptx-array! sb5 "RT_CUDA_SM80_WGMMA_FB_PTX" p80))
+           ((sb7 !strbuf)
+            (c/push-lines! sb6
+              '(""
+                "#endif /* ALIEN_ML_RT_CUDA_SM90A_WGMMA_PTX_H */"))))
+      (strbuf-to-str sb7))))

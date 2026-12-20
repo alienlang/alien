@@ -12,6 +12,7 @@
   (import ml.recsys_serve_util :as rsu)
   (import ml.recsys_serve_core :as rs)
   (import ml.serve_quant :as sq)
+  (import ml.runtime_build :as rb)
   (export
     RtSess make-rtsess rtsess-p rtsess-proc rtsess-daemon-pid rtsess-inner-pid
     rtsess-sock rtsess-backend rtsess-dir rtsess-shm-handle rtsess-shm-cap
@@ -1258,18 +1259,10 @@
       (let ((default-bin "ext/ml/build/alien-ml-rt"))
         (if (and (sh/file-p default-bin) (sh/exec-p default-bin))
           (cons 'ok (normalize-exec-path default-bin))
-          (let ((gcc (sh/sys-which "gcc")))
-            (if (null gcc)
-              (cons 'err "alien-ml-rt not found and gcc is unavailable")
-              (progn
-                (sh/mkdir-p "ext/ml/build")
-                (let ((rc (sh/exec-cmd
-                            (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                  "ext/ml/alien_ml_rt.c" "-o" default-bin "-pthread" "-ldl" "-lm")
-                            "")))
-                  (if (fx= (at rc 0) 0)
-                    (cons 'ok (normalize-exec-path default-bin))
-                    (cons 'err (cat "failed to compile alien-ml-rt: " (at rc 2))))))))))))
+          (let ((br (rb/build-daemon "." nil)))
+            (if (eq (car br) 'ok)
+              (cons 'ok (normalize-exec-path (str (cdr br))))
+              (cons 'err (cat "failed to compile alien-ml-rt: " (str (cdr br))))))))))
 
   ;; Cleanly shuts down the coordinator, workers and daemons and verifies zero leaked handles/blobs. On timeout
   ;; (e.g. a SIGSTOPped daemon in fail-closed mode) it forces SIGKILL of every daemon so none can be orphaned.
