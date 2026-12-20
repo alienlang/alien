@@ -216,7 +216,7 @@
 ;; Builds a valid 3-scan non-interleaved SOF0 4:4:4 JPEG (scans 0; 1; 2;) for multi-scan thumbnail fallback regression.
 (def- build-multiscan-444-3scan-jpeg ((w i64) (h i64)) -> str (build-3scan-jpeg w h 17))
 
-;; Tests non-allowlisted fallbacks: 4:2:2, true 4x4/1x1, (2x2, 2x2, 1x1), multi-scan (0 1; 2;) & 3-scan 4:4:4, and CMYK.
+;; Tests non-allowlisted fallbacks (4x4/1x1, 2x2/2x2/1x1, multi-scan, CMYK) plus native 4:2:2 scaled decode.
 (def- test-non-allowlist-fallback () -> i64 (!io)
   (let* ((ilim (img/image-default-limits))
          (lim (mt/tile-default-limits))
@@ -226,7 +226,7 @@
          (jms (build-multiscan-01-2-jpeg 16 16))
          (jms3 (build-multiscan-444-3scan-jpeg 64 64))
          (jcmyk (build-custom-sof-jpeg 192 32 24 4 1 1 1 1 1 1))
-         (d422 (unwrap-ok (jth/jpeg-decode-scaled j422 4 ilim) "422 fallback"))
+         (d422 (unwrap-ok (jth/jpeg-decode-scaled j422 4 ilim) "422 native s4"))
          (d4x4 (unwrap-ok (jth/jpeg-decode-scaled j4x4 4 ilim) "4x4/1x1 fallback"))
          (d221 (unwrap-ok (jth/jpeg-decode-scaled j221 4 ilim) "(2x2,2x2,1x1) fallback"))
          (dms (unwrap-ok (jth/jpeg-decode-scaled jms 2 ilim) "multi-scan 0 1; 2; fallback"))
@@ -235,7 +235,7 @@
          (t221 (unwrap-ok (mt/media-decode-thumbnail j221 8 8 t lim) "(2x2,2x2,1x1) thumb"))
          (tms3 (unwrap-ok (mt/media-decode-thumbnail-meta jms3 16 16 nil lim) "64x64 3-scan 444 thumb"))
          (tcmyk (unwrap-ok (mt/media-decode-thumbnail jcmyk 8 8 t lim) "CMYK thumb")))
-    (check (and (fx= (img/image-width d422) 32) (fx= (img/image-height d422) 24)) "422 stays 32x24")
+    (check (and (fx= (img/image-width d422) 8) (fx= (img/image-height d422) 6)) "422 native scaled 8x6")
     (check (and (fx= (img/image-width d4x4) 32) (fx= (img/image-height d4x4) 32)) "4x4/1x1 stays 32x32")
     (check (and (fx= (img/image-width d221) 32) (fx= (img/image-height d221) 32)) "(2x2,2x2,1x1) stays 32x32")
     (check (and (fx= (img/image-width dms) 16) (fx= (img/image-height dms) 16)) "multi-scan falls back to 16x16")
@@ -695,8 +695,11 @@
     (check-direct-dc8-parity pg96 "proggray96")
     (let ((lim-512k (img/image-limits-i64 16384 16384 268435456 524288)))
       (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 pg96 8 lim-512k 100000000) "compact dc8 gray under 512KB max-bytes"))
-    ;; Progressive 4:2:2 96x64 must fall back to full 96x64 across all scales
-    (check-full-sha256 p422 8 96 64 3 "b39118eb8a93a47657135b7c5d1c7eab4f10ab296b45d6e9a611f00559e6fca3" "prog422 fallback s8")
+    ;; Progressive 4:2:2 96x64 now uses native reduced-IDCT across 1/2, 1/4, 1/8 (bit-exact vs libjpeg-turbo!)
+    (check-full-sha256 p422 1 96 64 3 "b39118eb8a93a47657135b7c5d1c7eab4f10ab296b45d6e9a611f00559e6fca3" "prog422 s1")
+    (check-full-sha256 p422 2 48 32 3 "7579f2ce2bead7d39873d92050a723e1e1b882adea2f5b17cc7f4e465179e796" "prog422 s2")
+    (check-full-sha256 p422 4 24 16 3 "f90665ded3abaef6aecc68cca1b91eadad75d81782fadf78f6534d01369d1fb4" "prog422 s4")
+    (check-full-sha256 p422 8 12 8 3 "774e0ec4e0b88888f31d0a9ce76b60629ee9db2f9273a0bc5c4881a33d082246" "prog422 s8")
     ;; Baseline 4:4:4 33x29 across 1/2/4/8 (scale 8 matches progressive 4:4:4 bit-exact)
     (check-full-sha256 b444 1 33 29 3 "180d2aca74c4fade56230ff2aca952029c673a389e016389ddec58c35f188767" "base444 s1")
     (check-full-sha256 b444 2 17 15 3 "704ec02183c811ea7ff781c65e1d0fdae9984a7689883512516bce0daeaaaa2b" "base444 s2")
@@ -1939,6 +1942,23 @@
              (cat "tcom40 must debit >=42 work bytes, got " (str (fx- (cdr pb) (cdr pc)))))))
   0)
 
+;; Tests Gap #1A (4:2:2, 4:4:0, 4:1:1 native scaled decode) and Gap #1B (scaled CMYK inversion iff APP14 Adobe present).
+(def- test-subsampled-422-440-411-and-cmyk () -> i64 (!io)
+  (let* ((lim (img/image-default-limits))
+         (j440 (build-custom-sof-jpeg 192 32 24 3 1 2 1 1 1 1))
+         (j411 (build-custom-sof-jpeg 192 32 24 3 4 1 1 1 1 1))
+         (d440 (unwrap-ok (jth/jpeg-decode-scaled j440 4 lim) "440 s4"))
+         (d411 (unwrap-ok (jth/jpeg-decode-scaled j411 4 lim) "411 s4"))
+         (cp (build-custom-sof-jpeg 192 16 16 4 1 1 1 1 1 1))
+         (ca (cat (sub cp 0 2) (hex-decode-chunks (list "ffee000e41646f626500640000000000")) (sub cp 2 (len cp))))
+         (ip (unwrap-ok (jth/jpeg-decode-scaled cp 4 lim) "cmyk plain s4"))
+         (ia (unwrap-ok (jth/jpeg-decode-scaled ca 4 lim) "cmyk adobe s4")))
+    (check (and (fx= (img/image-width d440) 8) (fx= (img/image-height d440) 6)
+                (fx= (img/image-width d411) 8) (fx= (img/image-height d411) 6)) "440/411 native 8x6")
+    (check (and (fx= (img/image-channels ip) 4) (fx= (img/image-byte-at ia 0) (fx- 255 (img/image-byte-at ip 0)))
+                (fx= (img/image-byte-at ia 3) (fx- 255 (img/image-byte-at ip 3)))) "scaled CMYK APP14 inv"))
+  0)
+
 ;; Entrypoint executing all Wave 13 Part B + Wave M1B/M1C/M1E thumbnail tests and returning "MEDIA_JPEG_THUMB_OK".
 (def main () -> str (!io)
   (test-thumb-geom)
@@ -1969,5 +1989,6 @@
   (test-m1c-ac-end-and-mpf-budget)
   (test-m1e-scaled-lenient-eoi)
   (test-m1e-audit-regressions)
+  (test-subsampled-422-440-411-and-cmyk)
   (print "MEDIA_JPEG_THUMB_OK")
   "MEDIA_JPEG_THUMB_OK")
