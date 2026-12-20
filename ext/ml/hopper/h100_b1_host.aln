@@ -1,0 +1,516 @@
+;;; ext/ml/hopper/h100_b1_host.aln -- 100% Pure-Alien C-ABI host library for Hopper Batch 1.
+;;;
+;;; Exports all 16 alien_h100_* Batch 1 C-ABI symbols (alien_h100_batch1.h) via (export-c ...)
+;;; plus 4 >16-arg C trampolines in h100_cu_driver.c (-DALIEN_H100_BATCH1), compiled into
+;;; libalien_h100_batch1.so with `alien --lib --strict-c-abi --lib-prefix h100b1_ --out-obj`
+;;; + h100_cu_driver.c + h100_b1_exports.map.
+
+(import h100_b1_host_util :as hu)
+(import h100_b1_host_launch :as hl)
+
+;; Exported C-ABI helper: alien_h100_flash_decode_lse_floats.
+(def b1-flash-decode-lse-floats ((b i64) (hq i64) (s i64)) -> int
+  (hu/flash-decode-lse-floats b hq s))
+
+;; Exported C-ABI helper: alien_h100_qkv_rope_bwd_workspace_floats.
+(def b1-qkv-rope-bwd-ws ((hq i64) (hkv i64) (d i64)) -> int
+  (hu/qkv-rope-bwd-workspace-floats hq hkv d))
+
+;; Exported C-ABI helper: alien_h100_swiglu_bwd_workspace_floats.
+(def b1-swiglu-bwd-ws ((m i64) (h i64)) -> int
+  (hu/swiglu-bwd-workspace-floats m h))
+
+;; Exported C-ABI helper: alien_h100_kvq_decode_pick_splits.
+(def b1-kvq-pick-splits ((b i64) (hkv i64) (max-blocks i64)) -> i64
+  (hu/kvq-decode-pick-splits b hkv max-blocks))
+
+;; Internal impl for alien_h100_flash_decode (called via C trampoline with i32 dims[10] array).
+(def b1-flash-decode-impl ((q int) (k int) (v int) (bt int) (o int) (po int) (pl int)
+                           (dims int) (scale f64) (stream int)) -> i64 !ffi
+  (let* ((b (ffi-read-i32 dims 0)) (hq (ffi-read-i32 dims 4)) (hkv (ffi-read-i32 dims 8))
+         (tkv (ffi-read-i32 dims 12)) (s (ffi-read-i32 dims 16)) (ps (ffi-read-i32 dims 20))
+         (mp (ffi-read-i32 dims 24)) (np (ffi-read-i32 dims 28))
+         (is-fp16 (not (fx= (ffi-read-i32 dims 32) 0)))
+         (is-paged (not (fx= (ffi-read-i32 dims 36) 0))))
+    (cond
+      ((or (not (hu/aligned-p q 16)) (not (hu/aligned-p k 16)) (not (hu/aligned-p v 16))
+           (not (hu/aligned-p o 8)) (not (hu/aligned-p po 16)) (not (hu/aligned-p pl 8)))
+       (hu/CUDA-ERR-INVALID))
+      ((or (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (fx< tkv 0) (fx<= s 0) (fx> s 256)
+           (fx> b 65535) (fx> hkv 65535) (fx> hq 65535)
+           (not (fx= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8))
+       (hu/CUDA-ERR-INVALID))
+      ((and is-paged
+            (or (not (hu/aligned-p bt 4)) (fx< ps 16) (not (fx= (fxmod ps 16) 0))
+                (fx<= mp 0) (fx<= np 0) (> tkv (* mp ps))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (if (not (fx= ae 0))
+           ae
+           (let ((buf (ffi-alloc-buf 256)))
+             (if (= buf 0)
+               (hu/CUDA-ERR-UNKNOWN)
+               (progn
+                 (hl/put-u64! buf 0 q) (hl/put-u64! buf 1 k) (hl/put-u64! buf 2 v)
+                 (hl/put-u64! buf 3 (if is-paged bt 0)) (hl/put-u64! buf 4 po) (hl/put-u64! buf 5 pl)
+                 (hl/put-i32! buf 6 b) (hl/put-i32! buf 7 hq) (hl/put-i32! buf 8 hkv) (hl/put-i32! buf 9 tkv)
+                 (hl/put-i32! buf 10 s) (hl/put-i32! buf 11 ps) (hl/put-i32! buf 12 mp) (hl/put-i32! buf 13 np)
+                 (hl/put-f32! buf 14 scale)
+                 (let* ((kn (cat "k_h100_flash_decode_splitk_"
+                                 (if is-fp16 "fp16" "bf16") "_" (if is-paged "paged" "dense")))
+                        (r1 (hl/launch-buf 1 kn s hkv b 64 stream buf)))
+                   (if (not (fx= r1 0)) r1 (hl/launch-fd-reduce po pl o b hq s is-fp16 stream))))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_fp8_quant_tensor.
+(def b1-fp8-quant-tensor ((x int) (q int) (dab int) (oa int) (os int) (ois int)
+                          (n int) (stream int)) -> i64 !ffi
+  (cond
+    ((< n 0) (hu/CUDA-ERR-INVALID))
+    ((and (> n 0)
+          (or (not (hu/aligned-p x 16)) (not (hu/aligned-p q 16)) (not (hu/aligned-p dab 4))
+              (not (hu/aligned-p oa 4)) (not (hu/aligned-p os 4)) (not (hu/aligned-p ois 4))))
+     (hu/CUDA-ERR-INVALID))
+    (t
+     (let ((ae (hl/check-sm90a stream)))
+       (cond
+         ((not (fx= ae 0)) ae)
+         ((= n 0) 0)
+         (t
+          (let ((r1 (hl/fp8-launch-amax x dab n stream)))
+            (if (not (fx= r1 0))
+              r1
+              (let* ((n16 (/ n 16))
+                     (b2r (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+                     (b2 (hu/int-to-i64 (if (> b2r (* (hu/SM-COUNT) 32)) (* (hu/SM-COUNT) 32) b2r)))
+                     (buf (ffi-alloc-buf 256)))
+                (if (= buf 0)
+                  (hu/CUDA-ERR-UNKNOWN)
+                  (progn
+                    (hl/put-u64! buf 0 x) (hl/put-u64! buf 1 dab) (hl/put-u64! buf 2 q)
+                    (hl/put-u64! buf 3 oa) (hl/put-u64! buf 4 os) (hl/put-u64! buf 5 ois) (hl/put-i64! buf 6 n)
+                    (hl/launch-buf 2 "k_h100_fp8_quant_tensor_bf16" b2 1 1 256 stream buf))))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_fp8_quant_rowwise.
+(def b1-fp8-quant-rowwise ((x int) (q int) (is-p int) (m i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((or (fx< m 0) (fx<= k 0)) (hu/CUDA-ERR-INVALID))
+    ((and (fx> m 0) (or (not (hu/aligned-p x 2)) (= q 0) (not (hu/aligned-p is-p 4))))
+     (hu/CUDA-ERR-INVALID))
+    (t
+     (let ((ae (hl/check-sm90a stream)))
+       (cond
+         ((not (fx= ae 0)) ae)
+         ((fx= m 0) 0)
+         (t
+          (let ((buf (ffi-alloc-buf 256)))
+            (if (= buf 0)
+              (hu/CUDA-ERR-UNKNOWN)
+              (let ((al (and (hu/aligned-p x 16) (hu/aligned-p q 8) (fx= (fxmod k 8) 0))))
+                (hl/put-u64! buf 0 x) (hl/put-u64! buf 1 q) (hl/put-u64! buf 2 is-p)
+                (hl/put-i32! buf 3 m) (hl/put-i32! buf 4 k)
+                (cond
+                  ((and al (fx<= k 1024))
+                   (hl/launch-buf 2 "k_h100_fp8_quant_rowwise_reg_8_32_4" (fx/ (fx+ m 7) 8) 1 1 256 stream buf))
+                  ((and al (fx<= k 4096))
+                   (hl/launch-buf 2 "k_h100_fp8_quant_rowwise_reg_1_256_2" m 1 1 256 stream buf))
+                  (t
+                   (hl/launch-buf 2 "k_h100_fp8_quant_rowwise_general_bf16" m 1 1 256 stream buf))))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_fp8_quant_transpose.
+(def b1-fp8-quant-transpose ((x int) (q int) (qt int) (dab int) (oa int) (os int) (ois int)
+                             (m i64) (k i64) (write-q i64) (stream int)) -> i64 !ffi
+  (let ((gx (fx/ (fx+ k 63) 64))
+        (gy (fx/ (fx+ m 63) 64)))
+    (cond
+      ((or (fx< m 0) (fx< k 0) (fx> gx 2147483647) (fx> gy 65535)) (hu/CUDA-ERR-INVALID))
+      ((and (fx> m 0) (fx> k 0)
+            (or (not (hu/aligned-p x 16)) (not (hu/aligned-p qt 16)) (not (hu/aligned-p dab 4))
+                (not (hu/aligned-p oa 4)) (not (hu/aligned-p os 4)) (not (hu/aligned-p ois 4))
+                (and (not (fx= write-q 0)) (not (hu/aligned-p q 8)))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (cond
+           ((not (fx= ae 0)) ae)
+           ((or (fx= m 0) (fx= k 0)) 0)
+           (t
+            (let ((r1 (hl/fp8-launch-amax x dab (* m k) stream)))
+              (if (not (fx= r1 0))
+                r1
+                (let ((buf (ffi-alloc-buf 256)))
+                  (if (= buf 0)
+                    (hu/CUDA-ERR-UNKNOWN)
+                    (progn
+                      (hl/put-u64! buf 0 x) (hl/put-u64! buf 1 dab)
+                      (hl/put-u64! buf 2 (if (fx= write-q 0) 0 q)) (hl/put-u64! buf 3 qt)
+                      (hl/put-u64! buf 4 oa) (hl/put-u64! buf 5 os) (hl/put-u64! buf 6 ois)
+                      (hl/put-i32! buf 7 m) (hl/put-i32! buf 8 k)
+                      (hl/launch-buf 2
+                                     (if (fx= write-q 0) "k_h100_fp8_quant_transpose_w0_bf16"
+                                       "k_h100_fp8_quant_transpose_w1_bf16")
+                                     gx gy 1 256 stream buf)))))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_fp8_dequant.
+(def b1-fp8-dequant ((q int) (is-p int) (out int) (n int) (stream int)) -> i64 !ffi
+  (cond
+    ((< n 0) (hu/CUDA-ERR-INVALID))
+    ((and (> n 0) (or (not (hu/aligned-p q 16)) (not (hu/aligned-p is-p 4)) (not (hu/aligned-p out 16))))
+     (hu/CUDA-ERR-INVALID))
+    (t
+     (let ((ae (hl/check-sm90a stream)))
+       (cond
+         ((not (fx= ae 0)) ae)
+         ((= n 0) 0)
+         (t
+          (let* ((n16 (/ n 16))
+                 (br (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+                 (blks (hu/int-to-i64 (if (> br 65535) 65535 br)))
+                 (buf (ffi-alloc-buf 256)))
+            (if (= buf 0)
+              (hu/CUDA-ERR-UNKNOWN)
+              (progn
+                (hl/put-u64! buf 0 q) (hl/put-u64! buf 1 is-p) (hl/put-u64! buf 2 out) (hl/put-i64! buf 3 n)
+                (hl/launch-buf 2 "k_h100_fp8_dequant_bf16" blks 1 1 256 stream buf))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_fp8_wgmma_gemm (64B-aligned 2D TMA descriptors + 192KB SMEM).
+(def b1-fp8-wgmma-gemm ((a-fp8 int) (b-fp8 int) (c-bf16 int) (sa int) (sb int)
+                        (m i64) (n i64) (k i64) (stream int)) -> i64 !ffi
+  (cond
+    ((or (not (hu/aligned-p a-fp8 16)) (not (hu/aligned-p b-fp8 16)) (not (hu/aligned-p c-bf16 16))
+         (not (hu/aligned-p sa 4)) (not (hu/aligned-p sb 4)))
+     (hu/CUDA-ERR-INVALID))
+    ((or (fx<= m 0) (fx<= n 0) (fx<= k 0)
+         (not (fx= (fxmod m 128) 0)) (not (fx= (fxmod n 256) 0)) (not (fx= (fxmod k 128) 0)))
+     (hu/CUDA-ERR-INVALID))
+    (t
+     (let ((ae (hl/check-sm90a stream)))
+       (if (not (fx= ae 0))
+         ae
+         (let ((buf (ffi-alloc-buf 512)))
+           (if (= buf 0)
+             (hu/CUDA-ERR-UNKNOWN)
+             (let* ((raw-tm (ffi-ptr-add buf 192))
+                    (rem (mod raw-tm 64))
+                    (tma (if (= rem 0) raw-tm (ffi-ptr-add raw-tm (- 64 rem))))
+                    (tmb (ffi-ptr-add tma 128))
+                    (e1 (hl/tma-2d-u8 tma a-fp8 m k 128 128 stream))
+                    (e2 (if (fx= e1 0) (hl/tma-2d-u8 tmb b-fp8 n k 128 128 stream) e1)))
+               (if (not (fx= e2 0))
+                 (progn (ffi-free-buf buf 512) (hu/map-drv-rc e2))
+                 (let* ((tt (fx* (fx/ m 128) (fx/ n 256)))
+                        (gx (if (fx< tt (hu/SM-COUNT)) tt (hu/SM-COUNT)))
+                        (tok (hl/acquire-b1-mod 2 stream)))
+                   (ffi-write-ptr buf 0 tma)
+                   (ffi-write-ptr buf 8 tmb)
+                   (ffi-write-u64 (ffi-ptr-add buf 64) 0 c-bf16) (ffi-write-ptr buf 16 (ffi-ptr-add buf 64))
+                   (ffi-write-u64 (ffi-ptr-add buf 72) 0 sa)     (ffi-write-ptr buf 24 (ffi-ptr-add buf 72))
+                   (ffi-write-u64 (ffi-ptr-add buf 80) 0 sb)     (ffi-write-ptr buf 32 (ffi-ptr-add buf 80))
+                   (ffi-write-i32 (ffi-ptr-add buf 88) 0 m)      (ffi-write-ptr buf 40 (ffi-ptr-add buf 88))
+                   (ffi-write-i32 (ffi-ptr-add buf 96) 0 n)      (ffi-write-ptr buf 48 (ffi-ptr-add buf 96))
+                   (ffi-write-i32 (ffi-ptr-add buf 104) 0 k)     (ffi-write-ptr buf 56 (ffi-ptr-add buf 104))
+                   (let ((rc (if (fx<= tok 0)
+                               (if (fx< tok 0) tok -999)
+                               (let ((r (hl/launch-raw tok "k_h100_fp8_wgmma_gemm" gx 1 1 384 1 1 196736 stream buf)))
+                                 (hl/unpin-mod tok) r))))
+                     (ffi-free-buf buf 512)
+                     (hu/map-drv-rc rc))))))))))))
+
+;; Internal impl for alien_h100_qkv_rope_fwd (dims[6] = {n_tok, hq, hkv, D, has_qkn, save_rstd}).
+(def b1-qkv-rope-fwd-impl ((qkv int) (cs int) (sn int) (wq int) (wk int)
+                           (qo int) (ko int) (vo int) (qr int) (kr int)
+                           (dims int) (stream int)) -> i64 !ffi
+  (let* ((ntok (ffi-read-i32 dims 0))
+         (hq (ffi-read-i32 dims 4))
+         (hkv (ffi-read-i32 dims 8))
+         (d (ffi-read-i32 dims 12))
+         (hqk (ffi-read-i32 dims 16))
+         (sr (ffi-read-i32 dims 20))
+         (htot (fx+ hq (fx* 2 hkv))))
+    (cond
+      ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0) (and (not (fx= d 128)) (not (fx= d 256)))
+           (fx> htot 65535) (and (not (fx= hqk 0)) (not (fx= hqk 1))) (and (not (fx= sr 0)) (not (fx= sr 1))))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx> ntok 0)
+            (or (not (hu/aligned-p qkv 16)) (not (hu/aligned-p cs 16)) (not (hu/aligned-p sn 16))
+                (not (hu/aligned-p qo 16)) (not (hu/aligned-p ko 16)) (not (hu/aligned-p vo 16))
+                (and (fx= hqk 1) (or (not (hu/aligned-p wq 2)) (not (hu/aligned-p wk 2))))
+                (and (fx= hqk 1) (fx= sr 1) (or (not (hu/aligned-p qr 4)) (not (hu/aligned-p kr 4))))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (cond
+           ((not (fx= ae 0)) ae)
+           ((fx= ntok 0) 0)
+           (t
+            (let* ((tpc (if (fx= d 256) 16 32)) (xb (fx/ (fx+ ntok (fx- tpc 1)) tpc)))
+              (if (fx> xb 2147483647)
+                (hu/CUDA-ERR-INVALID)
+                (let ((buf (ffi-alloc-buf 256)))
+                  (if (= buf 0)
+                    (hu/CUDA-ERR-UNKNOWN)
+                    (progn
+                      (hl/put-u64! buf 0 qkv) (hl/put-u64! buf 1 cs) (hl/put-u64! buf 2 sn)
+                      (hl/put-u64! buf 3 wq) (hl/put-u64! buf 4 wk)
+                      (hl/put-u64! buf 5 qo) (hl/put-u64! buf 6 ko) (hl/put-u64! buf 7 vo)
+                      (hl/put-u64! buf 8 qr) (hl/put-u64! buf 9 kr)
+                      (hl/put-i32! buf 10 ntok) (hl/put-i32! buf 11 hq) (hl/put-i32! buf 12 hkv)
+                      (let ((kn (cat "k_h100_qkv_rope_fwd_d" (str d) "_qkn"
+                                     (if (fx= hqk 1) (if (fx= sr 1) "1_s1" "1_s0") "0"))))
+                        (hl/launch-buf 3 kn xb htot 1 256 stream buf))))))))))))))
+
+;; Internal impl for alien_h100_qkv_rope_bwd (ptrs[14], dims[5]={n_tok, hq, hkv, D, has_qkn}).
+(def b1-qkv-rope-bwd-impl ((ptrs int) (dwp-elems int) (dims int) (stream int)) -> i64 !ffi
+  (let* ((qkv (ffi-read-u64 ptrs 0))
+         (cs (ffi-read-u64 ptrs 8))
+         (sn (ffi-read-u64 ptrs 16))
+         (wq (ffi-read-u64 ptrs 24))
+         (wk (ffi-read-u64 ptrs 32))
+         (qr (ffi-read-u64 ptrs 40))
+         (kr (ffi-read-u64 ptrs 48))
+         (dq (ffi-read-u64 ptrs 56))
+         (dk (ffi-read-u64 ptrs 64))
+         (dv (ffi-read-u64 ptrs 72))
+         (dqkv (ffi-read-u64 ptrs 80))
+         (dwq (ffi-read-u64 ptrs 88))
+         (dwk (ffi-read-u64 ptrs 96))
+         (dwp (ffi-read-u64 ptrs 104))
+         (ntok (ffi-read-i32 dims 0))
+         (hq (ffi-read-i32 dims 4))
+         (hkv (ffi-read-i32 dims 8))
+         (d (ffi-read-i32 dims 12))
+         (hqk (ffi-read-i32 dims 16))
+         (htot (fx+ hq (fx* 2 hkv)))
+         (req (if (fx= hqk 1) (hu/qkv-rope-bwd-workspace-floats hq hkv d) 0)))
+    (cond
+      ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0) (and (not (fx= d 128)) (not (fx= d 256)))
+           (fx> htot 65535) (and (not (fx= hqk 0)) (not (fx= hqk 1))))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx= hqk 1)
+            (or (<= req 0) (not (hu/aligned-p dwq 2)) (not (hu/aligned-p dwk 2))
+                (not (hu/aligned-p dwp 4)) (< dwp-elems req)))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx> ntok 0)
+            (or (not (hu/aligned-p cs 16)) (not (hu/aligned-p sn 16))
+                (not (hu/aligned-p dq 16)) (not (hu/aligned-p dk 16)) (not (hu/aligned-p dv 16))
+                (not (hu/aligned-p dqkv 16))
+                (and (fx= hqk 1)
+                     (or (not (hu/aligned-p qkv 16)) (not (hu/aligned-p wq 2)) (not (hu/aligned-p wk 2))
+                         (not (hu/aligned-p qr 4)) (not (hu/aligned-p kr 4))))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (cond
+           ((not (fx= ae 0)) ae)
+           ((fx= ntok 0)
+            (if (fx= hqk 1)
+              (let ((e0 (hl/memset-d8 dwq 0 (fx* d 2) stream)))
+                (if (not (fx= e0 0)) e0 (hl/memset-d8 dwk 0 (fx* d 2) stream)))
+              0))
+           (t
+            (let* ((stripes (hu/qkv-rope-bwd-stripes hq hkv)) (buf (ffi-alloc-buf 256)))
+              (if (= buf 0)
+                (hu/CUDA-ERR-UNKNOWN)
+                (progn
+                  (hl/put-u64! buf 0 qkv) (hl/put-u64! buf 1 cs) (hl/put-u64! buf 2 sn)
+                  (hl/put-u64! buf 3 wq) (hl/put-u64! buf 4 wk) (hl/put-u64! buf 5 qr) (hl/put-u64! buf 6 kr)
+                  (hl/put-u64! buf 7 dq) (hl/put-u64! buf 8 dk) (hl/put-u64! buf 9 dv)
+                  (hl/put-u64! buf 10 dqkv) (hl/put-u64! buf 11 dwp)
+                  (hl/put-i32! buf 12 ntok) (hl/put-i32! buf 13 hq) (hl/put-i32! buf 14 hkv) (hl/put-i32! buf 15 stripes)
+                  (let* ((kn (cat "k_h100_qkv_rope_bwd_d" (str d) "_qkn" (if (fx= hqk 1) "1" "0")))
+                         (r1 (hl/launch-buf 3 kn stripes htot 1 256 stream buf)))
+                    (if (or (not (fx= r1 0)) (fx= hqk 0))
+                      r1
+                      (let* ((nq (fx* hq stripes)) (nk (fx* hkv stripes))
+                             (sc (+ dwp (* (* (+ nq nk) d) 4)))
+                             (r2 (hl/qkv-dw-tree-reduce dwp sc dwq nq d stream)))
+                        (if (not (fx= r2 0))
+                          r2
+                          (hl/qkv-dw-tree-reduce (+ dwp (* (* nq d) 4)) sc dwk nk d stream)))))))))))))))
+
+;; Returns activation tag string for act in {0, 1, 2}.
+(def- swiglu-tag ((act i64)) -> str
+  (cond
+    ((fx= act 0) "swi")
+    ((fx= act 1) "ge")
+    (t "re")))
+
+;; Exported C-ABI entrypoint: alien_h100_swiglu_fwd.
+(def b1-swiglu-fwd ((gu int) (bias int) (y int) (m i64) (h i64) (act i64) (hb i64) (stream int)) -> i64 !ffi
+  (cond
+    ((or (fx< m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)) (fx< act 0) (fx> act 2)
+         (and (not (fx= hb 0)) (not (fx= hb 1))))
+     (hu/CUDA-ERR-INVALID))
+    ((and (fx> m 0)
+          (or (not (hu/aligned-p gu 16)) (not (hu/aligned-p y 16))
+              (and (fx= hb 1) (not (hu/aligned-p bias 16)))))
+     (hu/CUDA-ERR-INVALID))
+    (t
+     (let ((ae (hl/check-sm90a stream)))
+       (cond
+         ((not (fx= ae 0)) ae)
+         ((fx= m 0) 0)
+         (t
+          (let ((buf (ffi-alloc-buf 256)))
+            (if (= buf 0)
+              (hu/CUDA-ERR-UNKNOWN)
+              (let ((gx (fx/ (fx+ (fx/ h 8) 255) 256)) (gy (if (fx< m 65535) m 65535)))
+                (hl/put-u64! buf 0 gu) (hl/put-u64! buf 1 bias) (hl/put-u64! buf 2 y)
+                (hl/put-i32! buf 3 m) (hl/put-i32! buf 4 h)
+                (hl/launch-buf 4 (cat "k_h100_swiglu_fwd_" (swiglu-tag act) "_b" (if (fx= hb 1) "1" "0"))
+                               gx gy 1 256 stream buf))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_swiglu_bwd.
+(def b1-swiglu-bwd ((gu int) (bias int) (dy int) (dgu int) (dbias int) (dbp int) (dbp-elems int)
+                    (m i64) (h i64) (act i64) (hb i64) (stream int)) -> i64 !ffi
+  (let ((req (if (and (fx= hb 1) (fx> m 0)) (hu/swiglu-bwd-workspace-floats m h) 0)))
+    (cond
+      ((or (fx< m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)) (fx< act 0) (fx> act 2)
+           (and (not (fx= hb 0)) (not (fx= hb 1))))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx= hb 1)
+            (or (not (hu/aligned-p dbias 8))
+                (and (fx> m 0) (or (<= req 0) (not (hu/aligned-p bias 16))
+                                   (not (hu/aligned-p dbp 16)) (< dbp-elems req)))))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx> m 0)
+            (or (not (hu/aligned-p gu 16)) (not (hu/aligned-p dy 16)) (not (hu/aligned-p dgu 16))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (cond
+           ((not (fx= ae 0)) ae)
+           ((fx= m 0)
+            (if (fx= hb 1) (hl/memset-d8 dbias 0 (* (* 2 h) 2) stream) 0))
+           ((fx= hb 0)
+            (let ((buf (ffi-alloc-buf 256)))
+              (if (= buf 0)
+                (hu/CUDA-ERR-UNKNOWN)
+                (let ((gx (fx/ (fx+ (fx/ h 8) 255) 256)) (gy (if (fx< m 65535) m 65535)))
+                  (hl/put-u64! buf 0 gu) (hl/put-u64! buf 1 dy) (hl/put-u64! buf 2 dgu)
+                  (hl/put-i32! buf 3 m) (hl/put-i32! buf 4 h)
+                  (hl/launch-buf 4 (cat "k_h100_swiglu_bwd_nb_" (swiglu-tag act)) gx gy 1 256 stream buf)))))
+           (t
+            (let* ((ct (fx/ (fx+ (fx/ h 8) 255) 256)) (ns (hu/swiglu-bwd-stripes m h))
+                   (b1 (ffi-alloc-buf 256)))
+              (if (= b1 0)
+                (hu/CUDA-ERR-UNKNOWN)
+                (progn
+                  (hl/put-u64! b1 0 gu) (hl/put-u64! b1 1 bias) (hl/put-u64! b1 2 dy)
+                  (hl/put-u64! b1 3 dgu) (hl/put-u64! b1 4 dbp)
+                  (hl/put-i32! b1 5 m) (hl/put-i32! b1 6 h) (hl/put-i32! b1 7 ns)
+                  (let ((r1 (hl/launch-buf 4 (cat "k_h100_swiglu_bwd_b1_" (swiglu-tag act)) ct ns 1 256 stream b1)))
+                    (if (not (fx= r1 0))
+                      r1
+                      (let* ((th4 (fx/ h 2)) (s2b (fx/ (fx+ th4 255) 256)))
+                        (if (fx> s2b 2147483647)
+                          (hu/CUDA-ERR-INVALID)
+                          (let ((b2 (ffi-alloc-buf 256)))
+                            (if (= b2 0)
+                              (hu/CUDA-ERR-UNKNOWN)
+                              (progn
+                                (hl/put-u64! b2 0 dbp) (hl/put-u64! b2 1 dbias)
+                                (hl/put-i64! b2 2 th4) (hl/put-i32! b2 3 ns)
+                                (hl/launch-buf 4 "k_h100_swiglu_dbias_s2" s2b 1 1 256 stream b2))))))))))))))))))
+
+;; Exported C-ABI entrypoint: alien_h100_kvq_write.
+(def b1-kvq-write ((kn int) (vn int) (kc int) (vc int) (ks int) (vs int) (sm int)
+                   (ntok i64) (hkv i64) (ps i64) (np i64) (is-fp8 i64) (stream int)) -> i64 !ffi
+  (let* ((tp (* ntok hkv))
+         (blks (/ (+ tp 7) 8)))
+    (cond
+      ((or (fx< ntok 0) (fx<= hkv 0) (not (fx= ps 16)) (fx<= np 0) (> blks 2147483647))
+       (hu/CUDA-ERR-INVALID))
+      ((and (fx> ntok 0)
+            (or (not (hu/aligned-p kn 4)) (not (hu/aligned-p vn 4))
+                (not (hu/aligned-p kc 4)) (not (hu/aligned-p vc 4))
+                (not (hu/aligned-p ks 4)) (not (hu/aligned-p vs 4)) (not (hu/aligned-p sm 4))))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (cond
+           ((not (fx= ae 0)) ae)
+           ((fx= ntok 0) 0)
+           (t
+            (let ((buf (ffi-alloc-buf 256)))
+              (if (= buf 0)
+                (hu/CUDA-ERR-UNKNOWN)
+                (progn
+                  (hl/put-u64! buf 0 kn) (hl/put-u64! buf 1 vn) (hl/put-u64! buf 2 kc) (hl/put-u64! buf 3 vc)
+                  (hl/put-u64! buf 4 ks) (hl/put-u64! buf 5 vs) (hl/put-u64! buf 6 sm)
+                  (hl/put-i32! buf 7 ntok) (hl/put-i32! buf 8 hkv) (hl/put-i32! buf 9 ps) (hl/put-i32! buf 10 np)
+                  (hl/launch-buf 5 (if (fx= is-fp8 0) "k_h100_kvq_write_i8" "k_h100_kvq_write_fp8")
+                                 (hu/int-to-i64 blks) 1 1 256 stream buf)))))))))))
+
+;; Internal impl for alien_h100_kvq_decode (ptrs[10], dims[7]={B, Hq, Hkv, max_blocks, num_pages, S, is_fp8}).
+(def b1-kvq-decode-impl ((ptrs int) (dims int) (scale f64) (stream int)) -> i64 !ffi
+  (let* ((q (ffi-read-u64 ptrs 0)) (kc (ffi-read-u64 ptrs 8)) (vc (ffi-read-u64 ptrs 16))
+         (ks (ffi-read-u64 ptrs 24)) (vs (ffi-read-u64 ptrs 32))
+         (bt (ffi-read-u64 ptrs 40)) (cl (ffi-read-u64 ptrs 48))
+         (o (ffi-read-u64 ptrs 56)) (po (ffi-read-u64 ptrs 64)) (pl (ffi-read-u64 ptrs 72))
+         (b (ffi-read-i32 dims 0)) (hq (ffi-read-i32 dims 4)) (hkv (ffi-read-i32 dims 8))
+         (mb (ffi-read-i32 dims 12)) (np (ffi-read-i32 dims 16))
+         (s (ffi-read-i32 dims 20)) (is-fp8 (not (fx= (ffi-read-i32 dims 24) 0)))
+         (use-s (if (fx> s 0) s (hu/kvq-decode-pick-splits b hkv mb))))
+    (cond
+      ((or (not (hu/aligned-p q 16)) (not (hu/aligned-p kc 16)) (not (hu/aligned-p vc 16))
+           (not (hu/aligned-p ks 4)) (not (hu/aligned-p vs 4))
+           (not (hu/aligned-p bt 4)) (not (hu/aligned-p cl 4))
+           (not (hu/aligned-p o 8)) (not (hu/aligned-p po 16)) (not (hu/aligned-p pl 8)))
+       (hu/CUDA-ERR-INVALID))
+      ((or (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (fx<= mb 0) (fx<= np 0)
+           (fx> b 65535) (fx> hkv 65535) (fx> hq 65535)
+           (not (fx= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8)
+           (fx< s 0) (fx> s 256) (fx<= use-s 0) (fx> use-s 256))
+       (hu/CUDA-ERR-INVALID))
+      (t
+       (let ((ae (hl/check-sm90a stream)))
+         (if (not (fx= ae 0))
+           ae
+           (let ((buf (ffi-alloc-buf 256)))
+             (if (= buf 0)
+               (hu/CUDA-ERR-UNKNOWN)
+               (progn
+                 (hl/put-u64! buf 0 q) (hl/put-u64! buf 1 kc) (hl/put-u64! buf 2 vc)
+                 (hl/put-u64! buf 3 ks) (hl/put-u64! buf 4 vs) (hl/put-u64! buf 5 bt) (hl/put-u64! buf 6 cl)
+                 (hl/put-u64! buf 7 po) (hl/put-u64! buf 8 pl)
+                 (hl/put-i32! buf 9 b) (hl/put-i32! buf 10 hq) (hl/put-i32! buf 11 hkv)
+                 (hl/put-i32! buf 12 mb) (hl/put-i32! buf 13 np) (hl/put-i32! buf 14 use-s) (hl/put-f32! buf 15 scale)
+                 (let ((r1 (hl/launch-buf 5 (if is-fp8 "k_h100_kvq_decode_splitk_fp8" "k_h100_kvq_decode_splitk_i8")
+                                          use-s hkv b 64 stream buf)))
+                   (if (not (fx= r1 0)) r1 (hl/launch-fd-reduce po pl o b hq use-s nil stream))))))))))))
+
+(export-c "alien_h100_flash_decode_lse_floats" b1-flash-decode-lse-floats ((b i32) (hq i32) (s i32)) -> i64 :on-error 0)
+(export-c "alien_h100_qkv_rope_bwd_workspace_floats" b1-qkv-rope-bwd-ws ((hq i32) (hkv i32) (d i32)) -> i64 :on-error 0)
+(export-c "alien_h100_swiglu_bwd_workspace_floats" b1-swiglu-bwd-ws ((m i32) (h i32)) -> i64 :on-error 0)
+(export-c "alien_h100_kvq_decode_pick_splits" b1-kvq-pick-splits ((b i32) (hkv i32) (max-blocks i32)) -> i32 :on-error 0)
+(export-c "h100_b1_flash_decode_impl" b1-flash-decode-impl
+  ((q c-ptr) (k c-ptr) (v c-ptr) (bt c-ptr) (o c-ptr) (po c-ptr) (pl c-ptr)
+   (dims c-ptr) (scale f32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_fp8_quant_tensor" b1-fp8-quant-tensor
+  ((x c-ptr) (q c-ptr) (dab c-ptr) (oa c-ptr) (os c-ptr) (ois c-ptr) (n i64) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_fp8_quant_rowwise" b1-fp8-quant-rowwise
+  ((x c-ptr) (q c-ptr) (is-p c-ptr) (m i32) (k i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_fp8_quant_transpose" b1-fp8-quant-transpose
+  ((x c-ptr) (q c-ptr) (qt c-ptr) (dab c-ptr) (oa c-ptr) (os c-ptr) (ois c-ptr)
+   (m i32) (k i32) (write-q i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_fp8_dequant" b1-fp8-dequant
+  ((q c-ptr) (is-p c-ptr) (out c-ptr) (n i64) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_fp8_wgmma_gemm" b1-fp8-wgmma-gemm
+  ((a-fp8 c-ptr) (b-fp8 c-ptr) (c-bf16 c-ptr) (sa c-ptr) (sb c-ptr)
+   (m i32) (n i32) (k i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "h100_b1_qkv_rope_fwd_impl" b1-qkv-rope-fwd-impl
+  ((qkv c-ptr) (cs c-ptr) (sn c-ptr) (wq c-ptr) (wk c-ptr)
+   (qo c-ptr) (ko c-ptr) (vo c-ptr) (qr c-ptr) (kr c-ptr) (dims c-ptr) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "h100_b1_qkv_rope_bwd_impl" b1-qkv-rope-bwd-impl
+  ((ptrs c-ptr) (dwp-elems i64) (dims c-ptr) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_swiglu_fwd" b1-swiglu-fwd
+  ((gu c-ptr) (bias c-ptr) (y c-ptr) (m i32) (h i32) (act i32) (hb i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_swiglu_bwd" b1-swiglu-bwd
+  ((gu c-ptr) (bias c-ptr) (dy c-ptr) (dgu c-ptr) (dbias c-ptr) (dbp c-ptr) (dbp-elems i64)
+   (m i32) (h i32) (act i32) (hb i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "alien_h100_kvq_write" b1-kvq-write
+  ((kn c-ptr) (vn c-ptr) (kc c-ptr) (vc c-ptr) (ks c-ptr) (vs c-ptr) (sm c-ptr)
+   (ntok i32) (hkv i32) (ps i32) (np i32) (is-fp8 i32) (stream c-ptr)) -> i32 :on-error 999)
+(export-c "h100_b1_kvq_decode_impl" b1-kvq-decode-impl
+  ((ptrs c-ptr) (dims c-ptr) (scale f32) (stream c-ptr)) -> i32 :on-error 999)

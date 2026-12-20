@@ -11,6 +11,7 @@
 (module h100_b2_common
   (import ml.cuda_ptx_util :as pu)
   (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import ml.h100_b1_common :as b1c)
   (export ptx-hdr
           lbl
           bf16-u16-to-f32
@@ -29,9 +30,9 @@
   ;; Formats one PTX label line.
   (def lbl ((name str)) -> str (cat name ":"))
 
-  ;; Standard PTX 8.5 / sm_90a module header (no extern dynamic smem).
+  ;; Standard PTX 8.5 / sm_90a module header (delegated to ml.h100_b1_common).
   (def ptx-hdr () -> (list str)
-    (h90/ptx85-hdr nil))
+    (b1c/ptx-hdr))
 
   ;; Converts uint16 BF16 bits (in 32-bit reg src-u32, low 16 bits) to FP32 dst-f32 via shift.
   (def bf16-u16-to-f32 ((dst-f32 str) (src-u32 str) (tmp-u32 str)) -> (list str)
@@ -175,59 +176,6 @@
             (pu/ins "st.global.u16 [%rd_st_p+2], %rs_st_1")
             (lbl l-done))))
 
-  ;; IEEE-754 FP64 exp(x) for x <= 0.0 (Cody-Waite reduction + degree-13 Horner, <= 1 ULP).
-  ;; Handles NaN -> NaN, x <= -745.1332191019412 (incl. -Inf) -> 0.0, x == 0.0 -> 1.0, and subnormals.
-  ;; Uses scratch regs %fd_e_r, %fd_e_p, %fd_e_k, %fd_e_sc, %r_e_k, %r_e_e, %rd_e_b, %p_e0, %p_e1.
+  ;; IEEE-754 FP64 exp(x) for x <= 0.0 (delegated to canonical ml.h100_b1_common/emit-f64-exp-neg).
   (def emit-f64-exp-neg ((dst-f64 str) (src-f64 str) (lbl-pfx str)) -> (list str)
-    (let ((l-nan (cat lbl-pfx "_nan"))
-          (l-zero (cat lbl-pfx "_z"))
-          (l-sub (cat lbl-pfx "_sub"))
-          (l-done (cat lbl-pfx "_dn")))
-      (list (pu/ins (cat "setp.nan.f64 %p_e0, " src-f64 ", " src-f64))
-            (pu/ins (cat "@%p_e0 bra " l-nan))
-            (pu/ins (cat "setp.le.f64 %p_e0, " src-f64 ", 0dC0874910D52D3052"))
-            (pu/ins (cat "@%p_e0 bra " l-zero))
-            ;; k = rint(x * log2(e)), r = (x - k * ln2_hi) - k * ln2_lo
-            (pu/ins (cat "mul.f64 %fd_e_k, " src-f64 ", 0d3FF71547652B82FE"))
-            (pu/ins "cvt.rni.f64.f64 %fd_e_k, %fd_e_k")
-            (pu/ins "cvt.rni.s32.f64 %r_e_k, %fd_e_k")
-            (pu/ins (cat "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBFE62E42FEFA39EF, " src-f64))
-            (pu/ins "fma.rn.f64 %fd_e_r, %fd_e_k, 0dBC7ABC9E3B39803F, %fd_e_r")
-            ;; Degree-13 Horner polynomial for exp(r) on |r| <= ln(2)/2 (<= 1 ULP vs libm)
-            (pu/ins "mov.f64 %fd_e_p, 0d3DE6124613A86D09")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E21EED8EFF8D898")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E5AE64567F544E4")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3E927E4FB7789F5C")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EC71DE3A556C734")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3EFA01A01A01A01A")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F2A01A01A01A01A")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F56C16C16C16C17")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3F81111111111111")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FA5555555555555")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FC5555555555555")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FE0000000000000")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
-            (pu/ins "fma.rn.f64 %fd_e_p, %fd_e_p, %fd_e_r, 0d3FF0000000000000")
-            ;; Scale by 2^k (split into 2^-512 * 2^(k+512) when k < -1022 for exact subnormals)
-            (pu/ins "setp.lt.s32 %p_e1, %r_e_k, -1022")
-            (pu/ins (cat "@%p_e1 bra " l-sub))
-            (pu/ins "add.s32 %r_e_e, %r_e_k, 1023")
-            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
-            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
-            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
-            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, %fd_e_sc"))
-            (pu/ins (cat "bra " l-done))
-            (lbl l-sub)
-            (pu/ins "add.s32 %r_e_e, %r_e_k, 1535")
-            (pu/ins "cvt.u64.s32 %rd_e_b, %r_e_e")
-            (pu/ins "shl.b64 %rd_e_b, %rd_e_b, 52")
-            (pu/ins "mov.b64 %fd_e_sc, %rd_e_b")
-            (pu/ins "mul.f64 %fd_e_p, %fd_e_p, %fd_e_sc")
-            (pu/ins (cat "mul.f64 " dst-f64 ", %fd_e_p, 0d1FF0000000000000"))
-            (pu/ins (cat "bra " l-done))
-            (lbl l-zero)
-            (pu/ins (cat "mov.f64 " dst-f64 ", 0d0000000000000000"))
-            (pu/ins (cat "bra " l-done))
-            (lbl l-nan)
-            (pu/ins (cat "mov.f64 " dst-f64 ", 0d7FF8000000000000"))
-            (lbl l-done)))))
+    (b1c/emit-f64-exp-neg dst-f64 src-f64 lbl-pfx)))
