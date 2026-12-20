@@ -79,7 +79,7 @@
                                  (read-file (src "capstone_net_leaves.aln")) "\n"
                                  (read-file (src "capstone_v21_leaves.aln")) "\n"
                                  (read-file (src "capstone_leaves.aln")) "\n"
-                                 (read-file (src "capstone_fs_leaves.aln")) "\n")))))
+                                 (read-file (src "capstone_fs_leaves.aln")) "\n" (aux-emit-srcs))))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                        "--aln-file-arg" emit-src "--out-elf" exe)
                  600)
@@ -96,7 +96,8 @@
                                             (cat work "/capstone_fs_leaves.h")))
          (emit-call exe "xa-afs-emit-a64" (list (cat work "/capstone-fs-leaves.a64.elf")
                                                 (cat work "/capstone-fs-leaves.a64.S")
-                                                (cat work "/capstone-fs-leaves.a64.airdump"))))))
+                                                (cat work "/capstone-fs-leaves.a64.airdump")))
+         (emit-aux-leaves exe work))))
 
 ;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1-3 module.
 (def- want-leaf-fns () -> i64 60)
@@ -582,26 +583,25 @@
                (let ((va (verify-dump verifier a-path t (want-leaf-fns) "AArch64")))
                  (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
 
-;; Prints the gate verdict; checks legacy (60/60 + 6/6), Capstone (60/60) and AlienFS (24/24) when required or present.
+;; Prints the gate verdict; checks legacy (60/60 + 6/6), Capstone (60/60), AlienFS (24/24) and aux leaves when present.
 (def- report-gate ((work str) (verifier str) (require-cap bool)) -> bool (!fs-ro !exec !io)
   (let* ((do-cap (or require-cap (has-capstone-artifacts work)))
          (do-fs (or require-cap (has-fs-artifacts work)))
+         (do-aux (or require-cap (has-aux-artifacts work)))
          (do-link (and do-fs (sh/file-p (cat work "/cap_files.elf"))))
          (why-leg (mir-gate work verifier))
          (why-cap (if (and (fx= (len why-leg) 0) do-cap) (capstone-mir-gate work verifier) why-leg))
          (why-fs (if (and (fx= (len why-cap) 0) do-fs) (fs-mir-gate work verifier) why-cap))
-         (why (if (and (fx= (len why-fs) 0) do-link) (fs-linked-audit work) why-fs))
-         (nl (str (want-leaf-fns)))
-         (ni (str (want-isa-fns)))
-         (ne (str (fx+ (want-leaf-fns) (want-isa-fns))))
-         (nc (str (want-capstone-fns))))
+         (why-aux (if (and (fx= (len why-fs) 0) do-aux) (check-aux-gates work verifier) why-fs))
+         (why (if (and (fx= (len why-aux) 0) do-link) (fs-linked-audit work) why-aux))
+         (nl (str (want-leaf-fns))) (ni (str (want-isa-fns)))
+         (ne (str (fx+ (want-leaf-fns) (want-isa-fns)))) (nc (str (want-capstone-fns))))
     (if (fx= (len why) 0)
-      (progn (print (cat "MIR-GATE PASS x64=" nl "/" nl " a64=" nl "/" nl " isa=" ni "/" ni " exports=" ne "/" ne
-                         " parity=ok"))
+      (progn (print (cat "MIR-GATE PASS x64=" nl "/" nl " a64=" nl "/" nl " isa=" ni "/" ni " exports=" ne "/" ne " parity=ok"))
              (if do-cap (print (cat "CAPSTONE-GATE PASS capstone=" nc "/" nc " parity=ok")))
              (if do-fs (print "CAPSTONE-FS-GATE PASS fs=24/24 x64+a64 strict-unpriv parity=ok"))
-             (if do-link (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB"))
-             t)
+             (if do-aux (print (aux-gate-pass-line)))
+             (if do-link (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB")) t)
       (progn (print-err (cat "FAIL: MIR gate: " why)) nil))))
 
 ;; Freestanding flags shared by the kernel and the Ring-3 programs (no libc, no PIC, general registers only).
@@ -636,6 +636,7 @@
   (if (null names) t
     (let* ((name (car names))
            (files (equal name "files"))
+           (disp (equal name "display"))
            (obj (cat work "/u_cap_" name ".o")))
       (and (run-ok (append (list cc) (base-flags)
                            (if files (list "-I" work) nil)
@@ -643,9 +644,184 @@
                    120)
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
                                  "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
-                           (if files (list (cat work "/capstone-fs-leaves.o")) nil))
+                           (cond (files (list (cat work "/capstone-fs-leaves.o")))
+                                 (disp (list (cat work "/capstone-disp-leaves.o")))
+                                 (t nil)))
                    120)
            (build-cap-users work cc ld (cdr names))))))
+
+;; Additional Wave-6C auxiliary leaf artifacts and intermediate C objects cleaned before emission and on failure.
+(def- aux-outputs () -> (list str)
+  (list "capstone-tpm-leaves.elf" "capstone-tpm-leaves.elf.map" "capstone-tpm-leaves.S"
+        "capstone-tpm-leaves.x64.airdump" "capstone-tpm-leaves.a64.airdump" "capstone-tpm-leaves.o"
+        "capstone-ks-leaves.elf" "capstone-ks-leaves.elf.map" "capstone-ks-leaves.S"
+        "capstone-ks-leaves.x64.airdump" "capstone-ks-leaves.a64.airdump" "capstone-ks-leaves.o"
+        "capstone-nb-leaves.elf" "capstone-nb-leaves.elf.map" "capstone-nb-leaves.S"
+        "capstone-nb-leaves.x64.airdump" "capstone-nb-leaves.a64.airdump" "capstone-nb-leaves.o"
+        "capstone-disp-leaves.elf" "capstone-disp-leaves.elf.map" "capstone-disp-leaves.S"
+        "capstone-disp-leaves.x64.airdump" "capstone-disp-leaves.a64.airdump" "capstone-disp-leaves.o"
+        "k_knetbroker_c.o" "k_knetbroker_c_test.o" "k_ktpm_c.o" "k_ktpm_c_test.o"
+        "k_ktpm_c_pq.o" "k_ktpm_c_pq_test.o" "k_kkeystore_c.o" "k_kkeystore_c_test.o"))
+
+;; Concatenated source text for the four Wave-6C freestanding Typed Alien-S leaf modules.
+(def- aux-emit-srcs () -> str !fs-ro
+  (bytes-concat (list (read-file (src "capstone_tpm_leaves.aln")) "\n"
+                      (read-file (src "capstone_ks_leaves.aln")) "\n"
+                      (read-file (src "capstone_nb_leaves.aln")) "\n"
+                      (read-file (src "capstone_disp_leaves.aln")) "\n")))
+
+;; Emits all four Wave-6C auxiliary leaf blobs (x86-64 ELF, .S wrapper, .map, x64 + AArch64 MIR dumps).
+(def- emit-aux-leaves ((exe str) (work str)) -> bool (!fs-ro !exec !io)
+  (and (emit-call exe "xa-tpm-emit" (list (cat work "/capstone-tpm-leaves.elf") (cat work "/capstone-tpm-leaves.S")
+                                          (cat work "/capstone-tpm-leaves.x64.airdump")))
+       (emit-call exe "xa-tpm-emit-a64-dump" (list (cat work "/capstone-tpm-leaves.a64.airdump")))
+       (emit-call exe "xa-ks-emit" (list (cat work "/capstone-ks-leaves.elf") (cat work "/capstone-ks-leaves.S")
+                                         (cat work "/capstone-ks-leaves.x64.airdump")))
+       (emit-call exe "xa-ks-emit-a64-dump" (list (cat work "/capstone-ks-leaves.a64.airdump")))
+       (emit-call exe "xa-nb-emit" (list (cat work "/capstone-nb-leaves.elf") (cat work "/capstone-nb-leaves.S")
+                                         (cat work "/capstone-nb-leaves.x64.airdump")))
+       (emit-call exe "xa-nb-emit-a64-dump" (list (cat work "/capstone-nb-leaves.a64.airdump")))
+       (emit-call exe "xa-disp-emit" (list (cat work "/capstone-disp-leaves.elf") (cat work "/capstone-disp-leaves.S")
+                                           (cat work "/capstone-disp-leaves.x64.airdump")))
+       (emit-call exe "xa-disp-emit-a64-dump" (list (cat work "/capstone-disp-leaves.a64.airdump")))))
+
+;; Exact 32 Ring-0 TPM 2.0 leaf exports emitted by xa-tpm-mod-src in capstone_tpm_leaves.aln.
+(def- expected-tpm-exports () -> (list str)
+  (list "tpm_sha256_init_k0" "tpm_sha256_init_k1" "tpm_sha256_init" "tpm_sha256_compress"
+        "tpm_sha256_update" "tpm_sha256_final" "ktpm_leaf_ct_eq" "tpm_ct_eq_self" "ktpm_leaf_is_zero"
+        "tpm_wr16" "tpm_wr32" "tpm_be16" "tpm_be32" "tpm_zero_range" "tpm_copy_range"
+        "tpm_sha_feed" "tpm_sha_feed_self" "tpm_sha_pad" "tpm_sha_fin" "tpm_sha_fin_self"
+        "tpm_hmac_self" "ktpm_leaf_hkdf_sha256"
+        "ktpm_leaf_policies_and_pubs" "ktpm_leaf_pcr_expected"
+        "ktpm_leaf_build_cmd_hmac" "ktpm_leaf_verify_rsp_hmac"
+        "ktpm_leaf_build_cmd" "ktpm_leaf_build_pol_pcr" "ktpm_leaf_build_nv_define"
+        "ktpm_leaf_parse_pub" "ktpm_leaf_pcr_sel_parse" "ktpm_leaf_validate_stage1_handles"))
+
+;; Exact 16 Ring-0 Keystore & AOSK leaf exports emitted by xa-ks-mod-src in capstone_ks_leaves.aln.
+(def- expected-ks-exports () -> (list str)
+  (list "ks_leaf_ct_eq" "ks_leaf_is_zero" "ks_range_zero_p" "ks_zero_range" "ks_copy_range"
+        "ks_leaf_anchor_wellformed" "ks_leaf_encode_reconcile" "ks_leaf_anchor_step"
+        "ks_leaf_seal_prep" "ks_leaf_unseal_prep" "ks_leaf_parse_manifest" "ks_leaf_serialize_man2"
+        "ks_leaf_rebuild_bitmap" "ks_leaf_alloc_free_lba" "ks_leaf_check_unseal_member" "ks_leaf_cap_tree"))
+
+;; Exact 8 Ring-0 NetBroker leaf exports emitted by xa-nb-mod-src in capstone_nb_leaves.aln.
+(def- expected-nb-exports () -> (list str)
+  (list "knb_csum_fold" "knb_ipv4_csum_at" "knb_udp_csum_at"
+        "knb_leaf_build_udp_tx" "knb_leaf_verify_udp_rx" "knb_leaf_check_consent_bind"
+        "knb_leaf_parse_user_req" "knb_leaf_parse_files_reply"))
+
+;; Exact 9 Ring-3 Trusted Display leaf exports emitted by xa-disp-mod-src in capstone_disp_leaves.aln.
+(def- expected-disp-exports () -> (list str)
+  (list "udisp_glyph_bits" "udisp_draw_char" "udisp_leaf_paint_overlay" "udisp_leaf_composite_dl"
+        "udisp_put_u16_dec" "udisp_leaf_format_disclosure" "udisp_label_ok_at"
+        "udisp_leaf_picker_page_ok" "udisp_leaf_process_inp"))
+
+;; Canonical wrapper text for an auxiliary `.section <sec>` Typed Alien-S leaf blob.
+(def- canonical-aux-wrapper ((stem str) (sym str) (sec str) (blob any) (lmap (list pair))) -> (? str)
+  (let ((body (export-stanzas (map-names lmap nil) sym lmap "")))
+    (if (null body) nil
+      (cat ".section " sec ",\"ax\",@progbits\n.balign 16\n" sym ":\n"
+           ".incbin \"" stem ".elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
+           ".section .note.GNU-stack,\"\",@progbits\n" body))))
+
+;; Dual-arch --strict-unpriv MIR + map/wrapper parity gate for one auxiliary leaf blob.
+(def- aux-mir-gate ((work str) (verifier str) (stem str) (sym str) (sec str) (want-raw (list str)) (label str))
+  -> str (!fs-ro !exec)
+  (let* ((xp (cat work "/" stem ".x64.airdump"))
+         (ap (cat work "/" stem ".a64.airdump"))
+         (xs (dump-names xp t))
+         (as (dump-names ap nil))
+         (want (s/sort-strings want-raw))
+         (nw (length want))
+         (w-path (cat work "/" stem ".S"))
+         (e-path (cat work "/" stem ".elf"))
+         (m-path (cat work "/" stem ".elf.map")))
+    (cond
+      ((or (null xs) (null as)) (cat "missing or malformed " label " x86-64 or AArch64 MIR dump"))
+      ((not (and (fx= (length xs) nw) (equal xs as) (equal xs want)))
+       (cat label " x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as))
+            ") dumps do not match the expected " (str nw) " leaves"))
+      (t
+       (let* ((wrapper (if (sh/file-p w-path) (read-file w-path) ""))
+              (blob (incbin-span wrapper (cat stem ".elf") (if (sh/file-p e-path) (sh/file-size e-path) 0)))
+              (lmap (if blob (leaf-map m-path (at blob 1) xs) nil))
+              (canon (if lmap (canonical-aux-wrapper stem sym sec blob lmap) nil)))
+         (cond
+           ((or (fx= (len wrapper) 0) (null blob) (null lmap) (null canon) (not (equal wrapper canon)))
+            (cat label " wrapper/map parity failed for " stem))
+           (t
+            (let ((vx (verify-dump verifier xp t nw (cat label " x86-64"))))
+              (if (fx> (len vx) 0) vx (verify-dump verifier ap t nw (cat label " AArch64")))))))))))
+
+;; True when any auxiliary Wave-6C leaf artifact exists in WORKDIR.
+(def- has-aux-artifacts ((work str)) -> bool !fs-ro
+  (or (not (null (sys-lstat (cat work "/capstone-tpm-leaves.x64.airdump"))))
+      (not (null (sys-lstat (cat work "/capstone-tpm-leaves.S"))))))
+
+;; Verifies that one linked ELF image embeds the exact verified RX bytes of an auxiliary leaf blob under `sym`.
+(def- aux-linked-blob-audit ((work str) (elf-name str) (stem str) (sym str) (check-user bool)) -> str !fs-ro
+  (let* ((raw (if (sh/file-p (cat work "/" elf-name)) (read-file (cat work "/" elf-name)) ""))
+         (blob (if (sh/file-p (cat work "/" stem ".elf")) (read-file (cat work "/" stem ".elf")) ""))
+         (wrap (if (sh/file-p (cat work "/" stem ".S")) (read-file (cat work "/" stem ".S")) ""))
+         (span (incbin-span wrap (cat stem ".elf") (len blob)))
+         (boff (if span (at span 0) nil))
+         (bsz (if span (at span 1) nil)))
+    (cond
+      ((or (fx< (len raw) 64) (not (equal (sub raw 0 4) (cat (bytes-byte 127) "ELF"))))
+       (cat elf-name " is missing or not an ELF64 executable"))
+      ((or (null boff) (null bsz) (fx> (fx+ boff bsz) (len blob)))
+       (cat stem " wrapper or blob unavailable for linked audit"))
+      (t
+       (let* ((ph (elf-phdrs raw (rd-le raw 32 8) (rd-le raw 56 2) nil))
+              (sh (elf-shdrs raw (rd-le raw 40 8) (rd-le raw 60 2) nil))
+              (la (if check-user (elf-load-audit ph 0) ""))
+              (st (elf-symtab sh))
+              (strh (if (and (fx= (at st 0) 2) (fx< (at st 3) (length sh))) (nth (at st 3) sh) (vec 0 0 0 0 0)))
+              (grp (elf-sym raw st strh 1 sym))
+              (fo (if (fx>= (at grp 0) 0) (elf-rx-off ph (at grp 0) bsz) -1)))
+         (cond
+           ((fx> (len la) 0) la)
+           ((and check-user (elf-has-reloc-p sh)) (cat elf-name " carries relocation or dynamic sections"))
+           ((fx< (at grp 0) 0) (cat elf-name " lacks group symbol " sym))
+           ((or (fx< fo 0) (not (equal (sub raw fo (fx+ fo bsz)) (sub blob boff (fx+ boff bsz)))))
+            (cat elf-name " " sym " RX bytes differ from verified " stem ".elf"))
+           (t "")))))))
+
+;; Runs all four Wave-6C dual-arch --strict-unpriv auxiliary leaf gates plus linked RX-byte audits when ELFs exist.
+(def- check-aux-gates ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((w1 (aux-mir-gate work verifier "capstone-tpm-leaves" "capstone_tpm_leaves" ".alien.kern"
+                           (expected-tpm-exports) "Capstone TPM"))
+         (w2 (if (fx= (len w1) 0)
+               (aux-mir-gate work verifier "capstone-ks-leaves" "capstone_ks_leaves" ".alien.kern"
+                             (expected-ks-exports) "Capstone Keystore")
+               w1))
+         (w3 (if (fx= (len w2) 0)
+               (aux-mir-gate work verifier "capstone-nb-leaves" "capstone_nb_leaves" ".alien.kern"
+                             (expected-nb-exports) "Capstone NetBroker")
+               w2))
+         (w4 (if (fx= (len w3) 0)
+               (aux-mir-gate work verifier "capstone-disp-leaves" "capstone_disp_leaves" ".text.alien_disp"
+                             (expected-disp-exports) "Capstone Display")
+               w3))
+         (uk (and (fx= (len w4) 0) (sh/file-p (cat work "/unified.elf"))))
+         (w5 (if uk (aux-linked-blob-audit work "unified.elf" "capstone-tpm-leaves" "capstone_tpm_leaves" nil) w4))
+         (w6 (if (and uk (fx= (len w5) 0))
+               (aux-linked-blob-audit work "unified.elf" "capstone-ks-leaves" "capstone_ks_leaves" nil)
+               w5))
+         (w7 (if (and uk (fx= (len w6) 0))
+               (aux-linked-blob-audit work "unified.elf" "capstone-nb-leaves" "capstone_nb_leaves" nil)
+               w6)))
+    (if (and (fx= (len w7) 0) (sh/file-p (cat work "/cap_display.elf")))
+      (aux-linked-blob-audit work "cap_display.elf" "capstone-disp-leaves" "capstone_disp_leaves" t)
+      w7)))
+
+;; Summary line printed when all four Wave-6C auxiliary leaf MIR gates pass.
+(def- aux-gate-pass-line () -> str
+  (cat "CAPSTONE-AUX-GATE PASS tpm=" (str (length (expected-tpm-exports))) "/" (str (length (expected-tpm-exports)))
+       " ks=" (str (length (expected-ks-exports))) "/" (str (length (expected-ks-exports)))
+       " nb=" (str (length (expected-nb-exports))) "/" (str (length (expected-nb-exports)))
+       " disp=" (str (length (expected-disp-exports))) "/" (str (length (expected-disp-exports)))
+       " x64+a64 strict-unpriv parity=ok"))
 
 ;; Compiles the kernel C units with the kernel flags (including WORKDIR for generated capstone_policy_tables.h).
 (def- build-units ((work str) (cc str) (units (list str))) -> bool (!fs-ro !io !exec)
@@ -661,13 +837,30 @@
 (def- unit-objs ((work str) (units (list str))) -> (list str)
   (if (null units) nil (cons (cat work "/k_" (car units) ".o") (unit-objs work (cdr units)))))
 
+;; Compiles one kernel C unit with `extra` flags and relocatably links it with `leaf-obj` into `out-obj`.
+(def- build-unit-with-leaf ((work str) (cc str) (ld str) (unit str) (c-obj str) (leaf-obj str) (out-obj str)
+                            (extra (list str))) -> bool (!fs-ro !io !exec)
+  (and (run-ok (append (list cc) (kernel-flags) extra
+                       (list "-I" work "-c" (src (cat unit ".c")) "-o" (cat work "/" c-obj)))
+               120)
+       (run-ok (list ld "-m" "elf_x86_64" "-r" "-o" (cat work "/" out-obj)
+                     (cat work "/" c-obj) (cat work "/" leaf-obj))
+               120)))
+
 ;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
 ;; and verified Alien-S leaf blobs, linked by kernel.ld.
 ;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
 (def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
   (let ((base-units (list "kernel" "kdomain" "kshell"))
+        (plain-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone"))
         (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker" "ktpm" "kkeystore")))
-    (and (build-units work cc rel-units)
+    (and (build-units work cc plain-units)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-tpm-leaves.o") (cat work "/capstone-tpm-leaves.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-ks-leaves.o") (cat work "/capstone-ks-leaves.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-nb-leaves.o") (cat work "/capstone-nb-leaves.S")) 120)
+         (build-unit-with-leaf work cc ld "knetbroker" "k_knetbroker_c.o" "capstone-nb-leaves.o" "k_knetbroker.o" nil)
+         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c.o" "capstone-tpm-leaves.o" "k_ktpm.o" nil)
+         (build-unit-with-leaf work cc ld "kkeystore" "k_kkeystore_c.o" "capstone-ks-leaves.o" "k_kkeystore.o" nil)
          (run-ok (append (list cc) (kernel-flags)
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kdev.c")
                                "-o" (cat work "/k_kdev_test.o")))
@@ -676,18 +869,12 @@
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kcapstone.c")
                                "-o" (cat work "/k_kcapstone_test.o")))
                  120)
-         (run-ok (append (list cc) (kernel-flags)
-                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "knetbroker.c")
-                               "-o" (cat work "/k_knetbroker_test.o")))
-                 120)
-         (run-ok (append (list cc) (kernel-flags)
-                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "ktpm.c")
-                               "-o" (cat work "/k_ktpm_test.o")))
-                 120)
-         (run-ok (append (list cc) (kernel-flags)
-                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kkeystore.c")
-                               "-o" (cat work "/k_kkeystore_test.o")))
-                 120)
+         (build-unit-with-leaf work cc ld "knetbroker" "k_knetbroker_c_test.o" "capstone-nb-leaves.o" "k_knetbroker_test.o"
+                               (list "-DCAPSTONE_W1_TESTS"))
+         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c_test.o" "capstone-tpm-leaves.o" "k_ktpm_test.o"
+                               (list "-DCAPSTONE_W1_TESTS"))
+         (build-unit-with-leaf work cc ld "kkeystore" "k_kkeystore_c_test.o" "capstone-ks-leaves.o" "k_kkeystore_test.o"
+                               (list "-DCAPSTONE_W1_TESTS"))
          (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-leaves.o") (cat work "/unified-leaves.S")) 120)
@@ -1104,18 +1291,14 @@
                          (list "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir "-c" (src "kcapstone.c")
                                "-o" (cat work "/k_kcapstone_pq.o")))
                  120)
-         (run-ok (append (list cc) (kernel-flags)
-                         (list "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir "-c" (src "ktpm.c")
-                               "-o" (cat work "/k_ktpm_pq.o")))
-                 120)
+         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c_pq.o" "capstone-tpm-leaves.o" "k_ktpm_pq.o"
+                               (list "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (run-ok (append (list cc) (kernel-flags)
                          (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir
                                "-c" (src "kcapstone.c") "-o" (cat work "/k_kcapstone_pq_test.o")))
                  120)
-         (run-ok (append (list cc) (kernel-flags)
-                         (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir
-                               "-c" (src "ktpm.c") "-o" (cat work "/k_ktpm_pq_test.o")))
-                 120)
+         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c_pq_test.o" "capstone-tpm-leaves.o" "k_ktpm_pq_test.o"
+                               (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (check-pq-link-fail-closed work ld)
          (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
                                (src "kernel.ld") "-o" (cat work "/unified_pq.elf") (cat work "/entry.o"))
@@ -1268,7 +1451,7 @@
 (def- build-clean ((work str) (pq-stage1 bool) (req-simd bool)) -> i64 (!fs-ro !fs !io !exec)
   (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
     (cond
-      ((not (rm-stale work (outputs) t)) 1)
+      ((not (rm-stale work (append (outputs) (aux-outputs)) t)) 1)
       ((and (or (not pq-stage1) (not (pq-leaf-cache-valid-p work))) (not (rm-pq-leaf work))) 1)
       ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] unified build: build/alien-compiler not found") 77)
       ((not (sh/exec-p "build/alien")) (print "[SKIP] unified build: build/alien not found") 77)
@@ -1288,6 +1471,8 @@
                     120)
             (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-fs-leaves.o") (cat work "/capstone-fs-leaves.S"))
                     120)
+            (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-disp-leaves.o") (cat work "/capstone-disp-leaves.S"))
+                    120)
             (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
             (let ((why (fs-linked-audit work)))
               (if (fx= (len why) 0)
@@ -1298,7 +1483,7 @@
             (build-host work cc)
             (build-disk work))
        0)
-      (t (rm-stale work (outputs) t) (rm-pq-leaf work) 1))))
+      (t (rm-stale work (append (outputs) (aux-outputs)) t) (rm-pq-leaf work) 1))))
 
 ;; Parse build arguments into `(pq-stage1 req-simd work-arg)` or `nil` on invalid usage.
 (def- parse-build-args ((args (list str)) (pq bool) (req-simd bool) (work str)) -> (? (list any))
