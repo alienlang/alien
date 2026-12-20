@@ -21,7 +21,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - The local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
 - **One AST from Transformer blocks down to PTX**:
   - Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, and static SIMT barrier and 32-bank SMEM verification share one representation.
-  - Backed by **600 Lean 4 machine-checked theorems** (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
+  - Backed by **625 Lean 4 machine-checked theorems** (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in [`bench/verify/ml/`](../bench/verify/ml/)), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
 
 ---
 
@@ -39,7 +39,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
 - **Verification & Performance Engineers**:
   - *Jump to*: [Full-Stack Verifiability](ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks), [Full-Stack Inference & Closed-Loop RLVR](#full-stack-inference-and-closed-loop-online-rlvr).
-  - *Verification*: 600 Lean 4 machine-checked theorems (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
+  - *Verification*: 625 Lean 4 machine-checked theorems (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in `bench/verify/ml/*.lean`).
   - *Testing & hardening*: 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, and TSan/ASan/UBSan/DST suites.
   - *Performance*: AVX-512F CPU microkernels, SHM-IPC quantized inference, and closed-loop online RLVR.
 - **GPU Infrastructure / Ops** -> [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80)
@@ -91,7 +91,7 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 - **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
-- **Graph-compile endpoints (`bench/ml/results.json`):** median plan **0.032 ms** vs `50.7 ms` (**1,562x**), cold-first plan **0.087 ms** vs `55.1 ms` (**632x**), and fused block **0.155 ms** vs `2,207 ms` (**14,264x**).
+- **Graph-compile endpoints ([`bench/ml/results.json`](../bench/ml/results.json)):** median plan **0.032 ms** vs `50.7 ms` (**1,562x**), cold-first plan **0.087 ms** vs `55.1 ms` (**632x**), and fused block **0.155 ms** vs `2,207 ms` (**14,264x**).
 
 <details>
 <summary>Full Alien-ML CPU & quantized inference benchmark tables</summary>
@@ -291,7 +291,7 @@ Additional verified CPU microkernel, compiler, and RecSys capabilities:
   - Pad, RoPE, and `.safetensors` snapshot loads match reference outputs with `0.0` elementwise error.
 - **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**:
   - Cuts latency by `-88.3%` on FP16 GEMM, `-74.3%` on BF16 GEMM, `-76.6%` on FP32 decode projection, and `-93.9%` on scalar broadcast while preserving exhaustive bit-exact `f16`/`bf16` parity.
-- **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching ([`lib/ml/bpe.aln`](../lib/ml/bpe.aln)) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds (`lib/ml/flash_attn.aln`).
+- **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching ([`lib/ml/bpe.aln`](../lib/ml/bpe.aln)) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds ([`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln)).
 - **RecSys & DLRM Stack ([`lib/ml/recsys.aln`](../lib/ml/recsys.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln), [`tests/ml/m9_recsys_dlrm_test.aln`](../tests/ml/m9_recsys_dlrm_test.aln))**:
   - Variable-length jagged `EmbeddingBag` / `EmbeddingBagCollection` with reverse-mode AD, numerically stable `BCEWithLogitsLoss`, Normalized Entropy (NE), and Low-Rank DCN.
   - `RowWiseAdagrad`, `Adagrad`, coupled-L2 `Adam`, DLRM, Two-Tower ESR, and a verified Alien-S-GPU `EmbeddingBag` PTX kernel.
@@ -416,7 +416,7 @@ Do not modify input files while a reader is open.
 - **Static Kernel Safety**:
   - *PyTorch + Triton + NCCL*: Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync`.
   - *Alien-ML (`ml`)*: Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer ([`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln)), `cp.async` drain checks, `:alias` RMW checks, and non-trapping `_err_flag` fault model.
-  - *Formal Proofs*: Backed by **600 Lean 4 machine-checked theorems** (`209` extracted across `10` pure modules + `391` hand-modeled).
+  - *Formal Proofs*: Backed by **625 Lean 4 machine-checked theorems** (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled).
 - **Distributed Safety**:
   - *PyTorch + Triton + NCCL*: Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout.
   - *Alien-ML (`ml`)*: Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED`.
@@ -1167,7 +1167,7 @@ Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results_qd
   - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/infer_openai.aln`](../lib/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
 - **35 Lean 4 machine-checked Serving Theorems**:
   - [`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln) (18 theorems) and [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln) (17 theorems).
-  - Part of the **600 Lean 4 machine-checked theorem** corpus (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
+  - Part of the **625 Lean 4 machine-checked theorem** corpus (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in `bench/verify/ml/*.lean`).
 
 ### Measured Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
 
@@ -1323,6 +1323,6 @@ Deep technical specifications live in **[`docs/ML-INTERNALS.md`](ML-INTERNALS.md
 
 - **[Track 2: For GPU Kernel Hackers](ML-INTERNALS.md#track-2-for-gpu-kernel-hackers):** Direct Alien-S-GPU kernel authoring, `cp.async`, Tensor Core `mma.sync`, and SIMT verification.
 - **[Certifying Triton-Like Tile GPU DSL (`ml.triton` / `deftile`)](ML-INTERNALS.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile):** Portable tile lowering to PTX 7.x and C11.
-- **[Full-Stack Verifiability & Turnkey Proof Certificates](ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates):** 914 public Lean 4 theorems (`0 sorry`), bug-catching case studies, and certificate emission.
+- **[Full-Stack Verifiability & Turnkey Proof Certificates](ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates):** 970 public Lean 4 theorems (`0 sorry`, zero skipped proof steps inside Lean), bug-catching case studies, and certificate emission.
 - **[NVIDIA A100/H100/B300 GPU Stack (1,380 0-Spill PTX Kernels)](ML-INTERNALS.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels):** Complete multi-GPU serving, training, RL, RecSys, and GBDT scorecards.
 - **[Full-Stack Verification & Module Map](ML-INTERNALS.md#full-stack-verification):** Complete `make test-ml-cpu` / `make test-ml-serve` / `make test-ml-train` / `make test-ml-mobile` / `make test-ml-vulkan` / `make verify-ml` gates and [`lib/ml/`](../lib/ml/) inventory.

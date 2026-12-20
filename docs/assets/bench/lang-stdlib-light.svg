@@ -31,10 +31,10 @@
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="286.0" width="171.9" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js (V8) · 139 suites</text>
-  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">6.96x</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">6.97x</text>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#16a34a"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Best C/Rust/Go: 1.93x · JUCE/ICU: 1.7-2.4x</text>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Python/NumPy/SciPy: 32.6x (144 suites)</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Python/NumPy/SciPy: 32.7x (144 suites)</text>
 </svg>
