@@ -19,6 +19,7 @@
 ;;;     d_ht_{l-1}_t and d_hs_{l-1}) into ONE replayable CUDA-Graph PLAN_CREATE plan.
 
 (module ml.cuda_ple_multilevel
+  (import ml.cuda_ptx_util :as u)
   (export PleMlCfg make-plemlcfg plemlcfg-p
           plemlcfg-dt plemlcfg-b plemlcfg-in-dim plemlcfg-d-dim
           plemlcfg-n-levels plemlcfg-n-task plemlcfg-n-task-exp plemlcfg-n-shared
@@ -142,11 +143,7 @@
 
   ;; Emits non-overlap check for [pa, pa + ba) vs [pb, pb + bb); sets %p28 on overlap or wrap.
   (def- no-alias-pair ((pa str) (ba str) (pb str) (bb str)) -> (list str)
-    (map-ins (list (cat "add.u64 %rd30, " pa ", " ba) (cat "add.u64 %rd31, " pb ", " bb)
-                   (cat "setp.lt.u64 %p29, %rd30, " pa) "or.pred %p28, %p28, %p29"
-                   (cat "setp.lt.u64 %p29, %rd31, " pb) "or.pred %p28, %p28, %p29"
-                   (cat "setp.lt.u64 %p29, " pa ", %rd31") (cat "setp.lt.u64 %p30, " pb ", %rd30")
-                   "and.pred %p29, %p29, %p30" "or.pred %p28, %p28, %p29")))
+    (list (cat "  add.u64 %rd30, " pa ", " ba ";\n  add.u64 %rd31, " pb ", " bb ";\n  setp.lt.u64 %p29, %rd30, " pa ";\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, %rd31, " pb ";\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, " pa ", %rd31;\n  setp.lt.u64 %p30, " pb ", %rd30;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;")))
 
   ;; Common scalar/grid/segment prologue checks (BEFORE any 64-bit mul.wide.u32).
   ;; Expects %r80=B, %r81=D, %r82=E_tot, %r83=s0s, %r84=s0l, %r85=s1s, %r86=s1l; sets %r88=E_sel.
@@ -177,9 +174,7 @@
   (def- ptr-align-list ((regs (list str)) (mask i64)) -> (list str)
     (if (null regs) nil
       (let ((r (car regs)))
-        (append (map-ins (list (cat "setp.eq.u64 %p29, " r ", 0") "or.pred %p28, %p28, %p29"
-                               (cat "and.b64 %rd30, " r ", " (str mask))
-                               "setp.ne.u64 %p29, %rd30, 0" "or.pred %p28, %p28, %p29"))
+        (append (list (cat "  setp.eq.u64 %p29, " r ", 0;\n  or.pred %p28, %p28, %p29;\n  and.b64 %rd30, " r ", " (str mask) ";\n  setp.ne.u64 %p29, %rd30, 0;\n  or.pred %p28, %p28, %p29;"))
                 (ptr-align-list (cdr regs) mask)))))
 
   ;; Pointer non-null and alignment checks for dt slice registers plus f32 probs register.
@@ -189,9 +184,7 @@
 
   ;; Maps expert local index e-reg in [0, E_sel) to global expert index dst-reg in [0, E_tot).
   (def- map-exp-idx ((dst str) (e-reg str)) -> (list str)
-    (map-ins (list (cat "setp.lt.u32 %p10, " e-reg ", %r84") (cat "add.u32 %r40, %r83, " e-reg)
-                   (cat "sub.u32 %r41, " e-reg ", %r84") "add.u32 %r41, %r85, %r41"
-                   (cat "selp.u32 " dst ", %r40, %r41, %p10"))))
+    (list (cat "  setp.lt.u32 %p10, " e-reg ", %r84;\n  add.u32 %r40, %r83, " e-reg ";\n  sub.u32 %r41, " e-reg ", %r84;\n  add.u32 %r41, %r85, %r41;\n  selp.u32 " dst ", %r40, %r41, %p10;")))
 
   ;; Entry name, thread count, and grid dims of selective PLE gate-combine forward kernel.
   (def ple-sel-gate-fwd-name ((dt sym)) -> str
@@ -333,12 +326,7 @@
           (list (ins "add.u32 %r11, %r11, 256") (ins "bra Lpb_dlp") "Lpb_ddone:")
           (bwd-block-sum-to-dp)
           (list (ins "add.u32 %r12, %r12, 1") (ins "bra Lpb_elp"))
-          (cons "Lpb_jac:" (map-ins '("setp.ge.u32 %p0, %r2, 32" "@%p0 bra Lpb_end"
-                                      "mov.f32 %f1, 0f00000000" "mov.f32 %f2, 0f00000000"
-                                      "mov.f32 %f3, 0f00000000" "mov.f32 %f4, 0f00000000"
-                                      "setp.lt.u32 %p1, %r2, %r88" "@!%p1 bra Lpb_j1"
-                                      "shl.b32 %r4, %r2, 2" "add.u32 %r4, %r94, %r4" "ld.shared.f32 %f1, [%r4]"
-                                      "add.u32 %r5, %r4, 256" "ld.shared.f32 %f2, [%r5]")))
+          (cons "Lpb_jac:" (list "  setp.ge.u32 %p0, %r2, 32;\n  @%p0 bra Lpb_end;\n  mov.f32 %f1, 0f00000000;\n  mov.f32 %f2, 0f00000000;\n  mov.f32 %f3, 0f00000000;\n  mov.f32 %f4, 0f00000000;\n  setp.lt.u32 %p1, %r2, %r88;\n  @!%p1 bra Lpb_j1;\n  shl.b32 %r4, %r2, 2;\n  add.u32 %r4, %r94, %r4;\n  ld.shared.f32 %f1, [%r4];\n  add.u32 %r5, %r4, 256;\n  ld.shared.f32 %f2, [%r5];"))
           (cons "Lpb_j1:" (map-ins '("add.u32 %r3, %r2, 32" "setp.lt.u32 %p2, %r3, %r88" "@!%p2 bra Lpb_jdot"
                                      "shl.b32 %r4, %r3, 2" "add.u32 %r4, %r94, %r4" "ld.shared.f32 %f3, [%r4]"
                                      "add.u32 %r5, %r4, 256" "ld.shared.f32 %f4, [%r5]")))
@@ -430,13 +418,8 @@
                              "setp.lt.u64 %p28, %rd20, %rd10" "setp.lt.u64 %p29, %rd21, %rd11" "or.pred %p28, %p28, %p29"
                              (cat "shl.b64 %rd14, %rd10, " (str sh)) (cat "shl.b64 %rd15, %rd11, " (str sh))))
               (no-alias-pair "%rd1" "%rd14" "%rd2" "%rd15") (list (ins "@%p28 trap"))
-              (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x" "mul.lo.u32 %r3, %r84, %r81"
-                         "mul.lo.u32 %r4, %r1, %r82" "add.u32 %r4, %r4, %r83"
-                         "mul.wide.u32 %rd18, %r4, %r81" "mul.wide.u32 %rd19, %r1, %r3"
-                         "setp.eq.u32 %p1, %r85, 0" "mov.u32 %r11, %r2"))
-              (cons "Lps_lp:" (map-ins '("setp.ge.u32 %p0, %r11, %r3" "@%p0 bra Lps_end"
-                                         "cvt.u64.u32 %rd27, %r11" "add.u64 %rd28, %rd18, %rd27"
-                                         "add.u64 %rd29, %rd19, %rd27")))
+              (list "  mov.u32 %r1, %ctaid.x;\n  mov.u32 %r2, %tid.x;\n  mul.lo.u32 %r3, %r84, %r81;\n  mul.lo.u32 %r4, %r1, %r82;\n  add.u32 %r4, %r4, %r83;\n  mul.wide.u32 %rd18, %r4, %r81;\n  mul.wide.u32 %rd19, %r1, %r3;\n  setp.eq.u32 %p1, %r85, 0;\n  mov.u32 %r11, %r2;")
+              (cons "Lps_lp:" (list "  setp.ge.u32 %p0, %r11, %r3;\n  @%p0 bra Lps_end;\n  cvt.u64.u32 %rd27, %r11;\n  add.u64 %rd28, %rd18, %rd27;\n  add.u64 %rd29, %rd19, %rd27;"))
               (addr64 "%rd32" "%rd1" "%rd28" sh) (addr64 "%rd33" "%rd2" "%rd29" sh)
               (cons (ins "@!%p1 bra Lps_ex") (map-ins cp-sc))
               (cons (ins "bra Lps_nx") (cons "Lps_ex:" (map-ins cp-ex)))
@@ -562,11 +545,10 @@
            (p2 (pe-alloc p1 dt (fx* bb dd))) (r-out (pe-last p2))
            (p3 (pe-alloc p2 'f32 (fx* bb esel))) (r-pr (pe-last p3))
            (p4 (pe-kl p3 kids (ple-sel-gate-fwd-name dt) (ple-sel-gate-fwd-grid bb)
-                      (list (cat "r:" dts ":" (_cu/rref r-eo)) (cat "r:" dts ":" (_cu/rref r-gl))
-                            (cat "w:" dts ":" (_cu/rref r-out)) (cat "w:f32:" (_cu/rref r-pr))
-                            (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd)) (cat "s:u32:" (str etot))
-                            (cat "s:u32:" (str s0s)) (cat "s:u32:" (str s0l))
-                            (cat "s:u32:" (str s1s)) (cat "s:u32:" (str s1l))))))
+                      (u/ls (cat "r:" dts ":" (_cu/rref r-eo) "|r:" dts ":" (_cu/rref r-gl) "|w:" dts ":" (_cu/rref r-out)
+                                 "|w:f32:" (_cu/rref r-pr) "|s:u32:" (str bb) "|s:u32:" (str dd)
+                                 "|s:u32:" (str etot) "|s:u32:" (str s0s) "|s:u32:" (str s0l) "|s:u32:"
+                                 (str s1s) "|s:u32:" (str s1l))))))
       (list p4 r-out r-pr)))
 
   ;; Emits task gates 0..T-1 for extraction level l.
@@ -587,11 +569,10 @@
                       (eoff i64) (eseg i64) (dir i64)) -> PleMlPe
     (let* ((dt (plemlcfg-dt c)) (dts (str dt)) (bb (plemlcfg-b c)))
       (pe-kl p kids (ple-exp-slice-name dt) (ple-exp-slice-grid bb)
-             (list (cat (if (fx= dir 0) "w:" "r:") dts ":" (_cu/rref r-full))
-                   (cat (if (fx= dir 0) "r:" "w:") dts ":" (_cu/rref r-seg))
-                   (cat "s:u32:" (str bb)) (cat "s:u32:" (str (plemlcfg-d-dim c)))
-                   (cat "s:u32:" (str (ple-ml-e-tot c))) (cat "s:u32:" (str eoff))
-                   (cat "s:u32:" (str eseg)) (cat "s:u32:" (str dir))))))
+             (u/ls (cat (if (fx= dir 0) "w:" "r:") dts ":" (_cu/rref r-full) "|" (if (fx= dir 0) "r:" "w:") dts ":"
+                        (_cu/rref r-seg) "|s:u32:" (str bb) "|s:u32:" (str (plemlcfg-d-dim c)) "|s:u32:"
+                        (str (ple-ml-e-tot c)) "|s:u32:" (str eoff) "|s:u32:" (str eseg) "|s:u32:"
+                        (str dir))))))
 
   ;; Emits canonical l > 0 task experts (t=0..T-1) reading ht_{l-1}_t and scattering into r-epre.
   (def- emit-fwd-exp-tasks ((c PleMlCfg) (kids (map str i64)) (refs (map str str)) (l i64) (t-idx i64)
@@ -667,11 +648,11 @@
            (etot (ple-ml-e-tot c)) (esel (fx+ s0l s1l))
            (p1 (pe-alloc p0 dt (fx* bb esel))) (r-dgl (pe-last p1))
            (p2 (pe-kl p1 kids (ple-sel-gate-bwd-name dt) (ple-sel-gate-bwd-grid bb)
-                      (list (cat "r:" dts ":" r-dout) (cat "r:" dts ":" r-eo) (cat "r:f32:" r-pr)
-                            (cat "w:" dts ":" (_cu/rref r-dgl)) (cat "w:" dts ":" (_cu/rref r-dexp))
-                            (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd)) (cat "s:u32:" (str etot))
-                            (cat "s:u32:" (str s0s)) (cat "s:u32:" (str s0l))
-                            (cat "s:u32:" (str s1s)) (cat "s:u32:" (str s1l)) (cat "s:u32:" (str am)))))
+                      (append (list (cat "r:" dts ":" r-dout) (cat "r:" dts ":" r-eo) (cat "r:f32:" r-pr))
+                              (u/ls (cat "w:" dts ":" (_cu/rref r-dgl) "|w:" dts ":" (_cu/rref r-dexp)
+                                         "|s:u32:" (str bb) "|s:u32:" (str dd) "|s:u32:" (str etot)
+                                         "|s:u32:" (str s0s) "|s:u32:" (str s0l) "|s:u32:" (str s1s)
+                                         "|s:u32:" (str s1l) "|s:u32:" (str am))))))
            (p3 (pe-gemm p2 (_cu/rref r-dgl) hin esel win bb t nil)) (r-dwg (pe-last p3))
            (p4 (pe-gemm p3 (_cu/rref r-dgl) rwg bb win esel nil nil)))
       (list p4 r-dwg (pe-last p4))))
