@@ -1,0 +1,469 @@
+;;; Pure-Alien polled 16550A COM1 UART (0x3f8..0x3ff) and benchmark serial state machine for kvm_boot.
+
+(module kvm_boot_com1
+  (export
+    ExchangeStep make-ExchangeStep ExchangeStep-name ExchangeStep-cmd ExchangeStep-has-cmd
+    ExchangeStep-reply ExchangeStep-timed ExchangeStep-slot ExchangeStep-round
+    Com1 Com1-mode Com1-lcr Com1-packed-tx Com1-hold-after-ps Com1-stage
+    Com1-ex-active Com1-ex-idx Com1-exchanges Com1-cap-len Com1-t-banner Com1-t-ps Com1-bench-err
+    com1-init com1-with-exchanges com1-reset-lsr-polls com1-snapshot-clean com1-sync-c-flags
+    com1-handle-io com1-cur-ex-done-p)
+
+  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
+  (extern-c c-write-stdout "kb_write_stdout" ((buf c-ptr) (len u64)) -> i32)
+  (extern-c c-poll-stdin "kb_poll_stdin" ((timeout-ms i32) (buf c-ptr) (cap u64)) -> i64)
+  (extern-c c-set-com1-flags "kb_vm_set_com1_flags" ((vm c-ptr) (packed-tx i32) (lcr u32)) -> void)
+
+  ;; One step in a benchmark or warm-audit serial exchange plan.
+  (struct ExchangeStep
+    (name str) (cmd str) (has-cmd bool) (reply str) (timed bool) (slot i64) (round i64))
+
+  ;; Result of popping one RX byte from script or buffered input.
+  (struct RxPop (ok bool) (val i64) (com1 Com1))
+
+  ;; Result of one COM1 register IN step.
+  (struct InStep (rc i64) (val i64) (com1 Com1))
+
+  ;; Complete 16550A UART register, RX buffer, and benchmark capture state.
+  ;; mode: 0=interactive 1=script 2=bench; stage: 0=banner 1=ps 2=halt.
+  (struct Com1
+    (mode i64)
+    (dll i64) (dlm i64) (ier i64) (fcr i64) (lcr i64) (mcr i64) (scr i64)
+    (script-str str) (script-pos i64)
+    (rx-str str) (rx-pos i64) (rx-eof bool)
+    (eof-lsr-polls i64) (idle-lsr-polls i64)
+    (packed-tx bool) (hold-after-ps bool)
+    (stage i64)
+    (ex-active bool) (exchanges (vec ExchangeStep)) (ex-idx i64) (t-exchange int)
+    (cap-len i64) (t-banner int) (t-ps int) (bench-err str))
+
+  ;; Construct a fresh Com1 state for interactive (0), script (1), or bench (2) mode.
+  (def com1-init ((mode i64) (script str) (packed-tx bool) (hold-after-ps bool)) -> Com1
+    (let ((eof (and (fx= mode 1) (fx= (len script) 0))))
+      (make-Com1 mode 0 0 0 0 0 0 0 script 0 "" 0 eof 0 0
+        packed-tx hold-after-ps 0 nil (vec) 0 0 0 0 0 "")))
+
+  ;; Push packed_tx and LCR to C Vm so boot_io_allowed sees exact UART flags.
+  (def com1-sync-c-flags ((vm int) (u Com1)) -> bool !ffi
+    (c-set-com1-flags vm (if (Com1-packed-tx u) 1 0) (Com1-lcr u))
+    t)
+
+  ;; Clear LSR poll counters (called after any KVM_EXIT_MMIO exit).
+  (def com1-reset-lsr-polls ((u Com1)) -> Com1
+    (if (and (fx= (Com1-eof-lsr-polls u) 0) (fx= (Com1-idle-lsr-polls u) 0))
+      u
+      (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+        (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+        (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+        (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+        (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+        (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+
+  ;; Snapshot Com1 at a warm checkpoint with idle and EOF LSR poll counters zeroed.
+  (def com1-snapshot-clean ((u Com1)) -> Com1
+    (com1-reset-lsr-polls u))
+
+  ;; Attach a serial exchange plan and optionally queue step 0's command into RX.
+  (def com1-with-exchanges ((u Com1) (exs (vec ExchangeStep)) (queue-first bool)) -> (pair bool Com1)
+    (let* ((u1 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                 (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                 (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u)
+                 (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                 (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                 t exs 0 (Com1-t-exchange u)
+                 (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+      (if (and queue-first (fx> (len exs) 0) (ExchangeStep-has-cmd (at exs 0)))
+        (rx-queue u1 (ExchangeStep-cmd (at exs 0)))
+        (cons t u1))))
+
+  ;; True when an active exchange plan has reached its terminating command-less step.
+  (def com1-cur-ex-done-p ((u Com1)) -> bool
+    (and (Com1-ex-active u)
+         (fx< (Com1-ex-idx u) (len (Com1-exchanges u)))
+         (not (ExchangeStep-has-cmd (at (Com1-exchanges u) (Com1-ex-idx u))))))
+
+  ;; Return number of unread RX bytes currently buffered.
+  (def- rx-avail ((u Com1)) -> i64
+    (if (fx= (Com1-mode u) 1)
+      (fx- (len (Com1-script-str u)) (Com1-script-pos u))
+      (fx- (len (Com1-rx-str u)) (Com1-rx-pos u))))
+
+  ;; Append s to the RX buffer (capped at 4096 bytes), compacting consumed prefix on demand.
+  (def- rx-queue ((u Com1) (s str)) -> (pair bool Com1)
+    (let* ((rs (Com1-rx-str u))
+           (rp (Com1-rx-pos u))
+           (tail
+             (cond
+               ((fx>= rp (len rs)) "")
+               ((fx= rp 0) rs)
+               (t (sub rs rp (len rs)))))
+           (tot (fx+ (len tail) (len s))))
+      (if (fx> tot 4096)
+        (cons nil u)
+        (cons t (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                  (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                  (if (fx= (len tail) 0) s (cat tail s)) 0 (Com1-rx-eof u)
+                  (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                  (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                  (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                  (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))))
+
+  ;; Pop one byte from script or RX stream; returns RxPop.
+  (def- rx-pop ((u Com1)) -> RxPop
+    (if (fx= (Com1-mode u) 1)
+      (let ((ss (Com1-script-str u))
+            (sp (Com1-script-pos u)))
+        (if (fx>= sp (len ss))
+          (make-RxPop nil 0 u)
+          (let* ((b (byte ss sp))
+                 (sp1 (fx+ sp 1))
+                 (eof1 (if (fx>= sp1 (len ss)) t (Com1-rx-eof u))))
+            (make-RxPop t b
+              (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                (Com1-lcr u) (Com1-mcr u) (Com1-scr u) ss sp1
+                (Com1-rx-str u) (Com1-rx-pos u) eof1
+                (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))))
+      (let ((rs (Com1-rx-str u))
+            (rp (Com1-rx-pos u)))
+        (if (fx>= rp (len rs))
+          (make-RxPop nil 0 u)
+          (let* ((b (byte rs rp))
+                 (rp1 (fx+ rp 1))
+                 (empty (fx>= rp1 (len rs)))
+                 (eof1 (if (and empty (fx= (Com1-mode u) 2) (fx= (Com1-stage u) 2)) t (Com1-rx-eof u))))
+            (make-RxPop t b
+              (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                (if empty "" rs) (if empty 0 rp1) eof1
+                (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))))))
+
+  ;; Format a single byte as 0xNN hex for benchmark mismatch diagnostics.
+  (def- hex-u8 ((b i64)) -> str
+    (let ((digits "0123456789abcdef")
+          (hi (fxand (fxshr b 4) 15))
+          (lo (fxand b 15)))
+      (cat "0x" (sub digits hi (fx+ hi 1)) (sub digits lo (fx+ lo 1)))))
+
+  ;; Convert a single byte 0..255 into a 1-byte string.
+  (def- one-byte-str ((ch i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand ch 255))))
+
+  ;; Return (name . expected-reply) for the active benchmark stage or exchange step.
+  (def- bench-expected ((u Com1)) -> (pair str str)
+    (cond
+      ((Com1-ex-active u)
+       (let ((ex (at (Com1-exchanges u) (Com1-ex-idx u))))
+         (cons (ExchangeStep-name ex) (ExchangeStep-reply ex))))
+      ((fx= (Com1-stage u) 0) (cons "banner" "AlienOS x86-64 blk=ok\nos> "))
+      ((fx= (Com1-stage u) 1) (cons "ps" "ps active=0\nos> "))
+      (t (cons "halt" ""))))
+
+  ;; Return updated Com1 with bench-err populated.
+  (def- with-bench-err ((u Com1) (msg str)) -> Com1
+    (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+      (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+      (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u)
+      (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+      (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+      (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+      (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) msg))
+
+  ;; Advance the built-in banner -> ps -> halt benchmark stage and record timestamps.
+  (def- bench-stage-advance ((u Com1)) -> (pair i64 Com1) !ffi
+    (let* ((st (Com1-stage u))
+           (now (if (or (fx= st 0) (fx= st 1)) (c-now-ns) 0))
+           (tb (if (fx= st 0) now (Com1-t-banner u)))
+           (tp (if (fx= st 1) now (Com1-t-ps u)))
+           (next-st (if (fx= st 0) 1 2))
+           (cmd (cond ((fx= st 0) "ps\n") ((and (fx= st 1) (Com1-hold-after-ps u)) "") (t "halt\n")))
+           (u1 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                 (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                 (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+                 (Com1-packed-tx u) (Com1-hold-after-ps u) next-st
+                 (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                 0 tb tp (Com1-bench-err u))))
+      (if (fx= (len cmd) 0)
+        (cons 0 u1)
+        (let ((qr (rx-queue u1 cmd)))
+          (cons (if (car qr) 0 3) (cdr qr))))))
+
+  ;; Advance an active ExchangeStep plan, optionally storing elapsed nanoseconds into sample-buf.
+  (def- bench-exchange-advance ((u Com1) (sample-buf int)) -> (pair i64 Com1) !ffi
+    (let* ((exs (Com1-exchanges u))
+           (idx (Com1-ex-idx u))
+           (done (at exs idx))
+           (end (if (ExchangeStep-timed done) (c-now-ns) 0)))
+      (cond
+        ((and (ExchangeStep-timed done) (<= end (Com1-t-exchange u)))
+         (cons 2 (with-bench-err u (cat "invalid " (ExchangeStep-name done) " timestamps"))))
+        ((not (fx= (rx-avail u) 0))
+         (cons 2 (with-bench-err u (cat (ExchangeStep-name done) " reply before consuming its command"))))
+        (t
+         (if (ExchangeStep-timed done)
+           (let ((off (fx+ (fx* (ExchangeStep-slot done) 248) (fx* (ExchangeStep-round done) 8))))
+             (ffi-write-u64 sample-buf off (- end (Com1-t-exchange u))))
+           nil)
+         (let* ((nidx (fx+ idx 1))
+                (nxt (at exs nidx))
+                (has-c (ExchangeStep-has-cmd nxt))
+                (tex (if (and has-c (ExchangeStep-timed nxt)) (c-now-ns) (Com1-t-exchange u)))
+                (u1 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                      (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                      (Com1-rx-str u) (Com1-rx-pos u) (if has-c (Com1-rx-eof u) t) 0 0
+                      (Com1-packed-tx u) (Com1-hold-after-ps u) (if has-c (Com1-stage u) 2)
+                      t exs nidx tex 0 (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+           (if (not has-c)
+             (cons 0 u1)
+             (let ((qr (rx-queue u1 (ExchangeStep-cmd nxt))))
+               (cons (if (car qr) 0 3) (cdr qr)))))))))
+
+  ;; Match one guest TX byte in benchmark mode against the expected stage or exchange reply.
+  (def- bench-tx-byte ((u Com1) (ch i64) (sample-buf int)) -> (pair i64 Com1) !ffi
+    (if (and (not (Com1-ex-active u)) (fx= (Com1-stage u) 2) (not (Com1-hold-after-ps u)))
+      (cons 0 u)
+      (let* ((exp (bench-expected u))
+             (name (car exp))
+             (want (cdr exp))
+             (wlen (len want))
+             (pos (Com1-cap-len u)))
+        (if (or (fx>= pos wlen) (not (fx= ch (byte want pos))))
+          (let* ((p0 (if (fx< pos wlen) pos wlen))
+                 (seen-len (if (fx< p0 63) p0 63))
+                 (seen (cat (sub want 0 seen-len) (one-byte-str ch)))
+                 (wb (if (fx< pos wlen) (byte want pos) 0))
+                 (msg (cat "unexpected " name " output at byte " (str pos)
+                           " (got " (hex-u8 ch) ", want " (hex-u8 wb) ", seen='" seen "')")))
+            (cons 2 (with-bench-err u msg)))
+          (let ((pos1 (fx+ pos 1)))
+            (cond
+              ((not (fx= pos1 wlen))
+               (cons 0 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                         (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                         (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u)
+                         (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                         (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                         (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                         pos1 (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+              ((Com1-ex-active u) (bench-exchange-advance u sample-buf))
+              (t (bench-stage-advance u))))))))
+
+  ;; Process a multi-byte THR write in bench mode, rejecting writes that cross a stage boundary.
+  (def- bench-tx-span ((u Com1) (data int) (i i64) (n i64) (sample-buf int)) -> (pair i64 Com1) !ffi
+    (if (fx>= i n)
+      (cons 0 u)
+      (let* ((ps (Com1-stage u))
+             (pe (Com1-ex-idx u))
+             (res (bench-tx-byte u (ffi-read-u8 data i) sample-buf))
+             (rc (car res))
+             (u1 (cdr res)))
+        (cond
+          ((not (fx= rc 0)) res)
+          ((and (or (not (fx= (Com1-stage u1) ps)) (not (fx= (Com1-ex-idx u1) pe)))
+                (fx< (fx+ i 1) n))
+           (cons 2 (with-bench-err u1
+                     (cat "packed COM1 write crossed stage boundary with "
+                          (str (fx- n (fx+ i 1))) " trailing byte(s)"))))
+          (t (bench-tx-span u1 data (fx+ i 1) n sample-buf))))))
+
+  ;; Poll interactive host stdin into a reusable 4 KiB buffer and enqueue available bytes into RX.
+  (def- poll-stdin ((u Com1) (timeout-ms i64) (poll-buf int)) -> (pair i64 Com1) !ffi
+    (if (or (not (fx= (Com1-mode u) 0)) (Com1-rx-eof u) (fx> (rx-avail u) 0))
+      (cons 0 u)
+      (let* ((avail-space (fx- 4096 (rx-avail u)))
+             (cap (if (fx> avail-space 4096) 4096 avail-space)))
+        (if (or (fx<= cap 0) (= poll-buf 0))
+          (cons (if (= poll-buf 0) 3 0) u)
+          (let ((got (c-poll-stdin timeout-ms poll-buf cap)))
+            (cond
+              ((fx> got 0)
+               (let* ((s (ffi-read-str poll-buf got))
+                      (qr (rx-queue (com1-reset-lsr-polls u) s)))
+                 (cons (if (car qr) 0 3) (cdr qr))))
+              ((fx= got 0) (cons 0 u))
+              ((fx= got -1)
+               (cons 0 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                         (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                         (Com1-rx-str u) (Com1-rx-pos u) t
+                         (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
+                         (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                         (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                         (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+              ((fx= got -2) (cons 4 u))
+              (t (cons 3 u))))))))
+
+  ;; Apply one register-level OUT byte to COM1 (non-THR or DLAB write).
+  (def- out-reg-loop ((vm int) (u Com1) (reg i64) (size i64) (i i64) (count i64) (data int)
+                      (sample-buf int)) -> (pair i64 Com1) !ffi
+    (if (fx>= i count)
+      (cons 0 u)
+      (let* ((val (ffi-read-u8 data (fx* i size)))
+             (dlab (not (fx= (fxand (Com1-lcr u) 128) 0))))
+        (cond
+          ((fx= reg 0)
+           (cond
+             (dlab
+              (out-reg-loop vm
+                (make-Com1 (Com1-mode u) val (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                  (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                  (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+                  (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                  (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                  (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
+                reg size (fx+ i 1) count data sample-buf))
+             ((fx= (Com1-mode u) 2)
+              (let ((r (bench-tx-byte u val sample-buf)))
+                (if (not (fx= (car r) 0)) r
+                  (out-reg-loop vm (cdr r) reg size (fx+ i 1) count data sample-buf))))
+             ((not (fx= (c-write-stdout (ffi-ptr-add data (fx* i size)) 1) 0))
+              (cons 3 u))
+             (t (out-reg-loop vm u reg size (fx+ i 1) count data sample-buf))))
+          ((fx= reg 1)
+           (let ((u1 (make-Com1 (Com1-mode u) (Com1-dll u) (if dlab val (Com1-dlm u))
+                       (if dlab (Com1-ier u) (fxand val 15)) (Com1-fcr u)
+                       (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                       (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+                       (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                       (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                       (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+             (out-reg-loop vm u1 reg size (fx+ i 1) count data sample-buf)))
+          ((fx= reg 2)
+           (out-reg-loop vm
+             (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) val
+               (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+               (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+               (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+               (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+               (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
+             reg size (fx+ i 1) count data sample-buf))
+          ((fx= reg 3)
+           (c-set-com1-flags vm (if (Com1-packed-tx u) 1 0) val)
+           (out-reg-loop vm
+             (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+               val (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+               (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+               (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+               (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+               (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
+             reg size (fx+ i 1) count data sample-buf))
+          ((fx= reg 4)
+           (out-reg-loop vm
+             (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+               (Com1-lcr u) val (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+               (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+               (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+               (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+               (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
+             reg size (fx+ i 1) count data sample-buf))
+          ((fx= reg 7)
+           (out-reg-loop vm
+             (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+               (Com1-lcr u) (Com1-mcr u) val (Com1-script-str u) (Com1-script-pos u)
+               (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) 0 0
+               (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+               (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+               (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))
+             reg size (fx+ i 1) count data sample-buf))
+          (t (out-reg-loop vm u reg size (fx+ i 1) count data sample-buf))))))
+
+  ;; Handle one LSR (reg 5) IN read, including interactive poll sleep and bench/EOF stall detection.
+  (def- in-lsr ((u Com1) (poll-buf int)) -> InStep !ffi
+    (let* ((pr (if (and (fx= (rx-avail u) 0) (fx= (Com1-mode u) 0) (not (Com1-rx-eof u)))
+                 (poll-stdin u (if (fx>= (Com1-idle-lsr-polls u) 4) 50 0) poll-buf)
+                 (cons 0 u)))
+           (prc (car pr))
+           (u1 (cdr pr)))
+      (cond
+        ((not (fx= prc 0)) (make-InStep prc 0 u1))
+        ((fx> (rx-avail u1) 0) (make-InStep 0 97 (com1-reset-lsr-polls u1)))
+        (t
+         (let* ((idle1 (fx+ (Com1-idle-lsr-polls u1) 1))
+                (eof1 (if (Com1-rx-eof u1) (fx+ (Com1-eof-lsr-polls u1) 1) (Com1-eof-lsr-polls u1)))
+                (u2 (make-Com1 (Com1-mode u1) (Com1-dll u1) (Com1-dlm u1) (Com1-ier u1) (Com1-fcr u1)
+                      (Com1-lcr u1) (Com1-mcr u1) (Com1-scr u1) (Com1-script-str u1) (Com1-script-pos u1)
+                      (Com1-rx-str u1) (Com1-rx-pos u1) (Com1-rx-eof u1) eof1 idle1
+                      (Com1-packed-tx u1) (Com1-hold-after-ps u1) (Com1-stage u1)
+                      (Com1-ex-active u1) (Com1-exchanges u1) (Com1-ex-idx u1) (Com1-t-exchange u1)
+                      (Com1-cap-len u1) (Com1-t-banner u1) (Com1-t-ps u1) (Com1-bench-err u1))))
+           (cond
+             ((and (Com1-rx-eof u2) (fx>= eof1 64)) (make-InStep 1 96 u2))
+             ((and (not (Com1-rx-eof u2)) (fx= (Com1-mode u2) 2) (fx>= idle1 64))
+              (let* ((exp (bench-expected u2))
+                     (want (cdr exp))
+                     (p0 (if (fx< (Com1-cap-len u2) (len want)) (Com1-cap-len u2) (len want)))
+                     (seen-len (if (fx< p0 64) p0 64))
+                     (seen (sub want 0 seen-len)))
+                (make-InStep 2 96 (with-bench-err u2
+                                    (cat "guest stalled polling RX during " (car exp)
+                                         " stage (seen='" seen "')")))))
+             (t (make-InStep 0 96 u2))))))))
+
+  ;; Handle one RBR/DLL (reg 0) IN read.
+  (def- in-rbr ((u Com1) (dlab bool) (poll-buf int)) -> InStep !ffi
+    (let ((u0 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+                (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
+                (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u) (Com1-eof-lsr-polls u) 0
+                (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
+                (Com1-ex-active u) (Com1-exchanges u) (Com1-ex-idx u) (Com1-t-exchange u)
+                (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
+      (if dlab
+        (make-InStep 0 (Com1-dll u0) u0)
+        (let* ((pr (if (and (fx= (rx-avail u0) 0) (fx= (Com1-mode u0) 0))
+                     (poll-stdin u0 0 poll-buf)
+                     (cons 0 u0)))
+               (prc (car pr))
+               (u1 (cdr pr)))
+          (if (not (fx= prc 0))
+            (make-InStep prc 0 u1)
+            (let ((pop (rx-pop u1)))
+              (cond
+                ((RxPop-ok pop) (make-InStep 0 (RxPop-val pop) (com1-reset-lsr-polls (RxPop-com1 pop))))
+                ((Com1-rx-eof u1) (make-InStep 1 0 u1))
+                (t (make-InStep 0 0 u1)))))))))
+
+  ;; Process KVM_EXIT_IO_IN reads over count elements of width size.
+  (def- in-loop ((u Com1) (reg i64) (size i64) (i i64) (count i64) (data int)
+                 (poll-buf int)) -> (pair i64 Com1) !ffi
+    (if (fx>= i count)
+      (cons 0 u)
+      (let* ((dlab (not (fx= (fxand (Com1-lcr u) 128) 0)))
+             (step (cond
+                     ((fx= reg 0) (in-rbr u dlab poll-buf))
+                     ((fx= reg 1) (make-InStep 0 (if dlab (Com1-dlm u) (Com1-ier u)) u))
+                     ((fx= reg 2) (make-InStep 0 (if (not (fx= (fxand (Com1-fcr u) 1) 0)) 193 1) u))
+                     ((fx= reg 3) (make-InStep 0 (Com1-lcr u) u))
+                     ((fx= reg 4) (make-InStep 0 (Com1-mcr u) u))
+                     ((fx= reg 5) (in-lsr u poll-buf))
+                     ((fx= reg 6) (make-InStep 0 176 u))
+                     ((fx= reg 7) (make-InStep 0 (Com1-scr u) u))
+                     (t (make-InStep 0 0 u))))
+             (rc (InStep-rc step))
+             (val (InStep-val step))
+             (u1 (InStep-com1 step)))
+        (if (not (fx= rc 0))
+          (cons rc u1)
+          (let ((dst (ffi-ptr-add data (fx* i size))))
+            (if (fx> size 1) (ffi-memset dst 0 size) nil)
+            (ffi-write-u8 dst 0 val)
+            (in-loop u1 reg size (fx+ i 1) count data poll-buf))))))
+
+  ;; Handle one validated COM1 KVM_EXIT_IO event; returns (Com1Result . updated-Com1).
+  (def com1-handle-io ((vm int) (u Com1) (port i64) (dir i64) (size i64) (count i64)
+                       (data int) (sample-buf int) (poll-buf int)) -> (pair i64 Com1) !ffi
+    (let ((reg (fx- port 1016))
+          (dlab (not (fx= (fxand (Com1-lcr u) 128) 0))))
+      (if (fx= dir 1)
+        (let ((u0 (com1-reset-lsr-polls u)))
+          (if (and (fx= reg 0) (not dlab)
+                   (or (fx= size 1) (and (Com1-packed-tx u0) (or (fx= size 2) (fx= size 4)))))
+            (let ((n (fx* count size)))
+              (if (fx= (Com1-mode u0) 2)
+                (bench-tx-span u0 data 0 n sample-buf)
+                (cons (if (fx= (c-write-stdout data n) 0) 0 3) u0)))
+            (out-reg-loop vm u0 reg size 0 count data sample-buf)))
+        (in-loop u reg size 0 count data poll-buf)))))
