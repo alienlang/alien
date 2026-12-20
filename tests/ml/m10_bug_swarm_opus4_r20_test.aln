@@ -629,7 +629,13 @@
          (_d (check "mktemp-dir" (stringp dir)))
          (r (xa-try (lambda ()
                       (test-wire! dir)
-                      (let* ((ptx (extract-v2-ptx (sh/read-file-or "ext/ml/rt_cuda_recsys_v2.h" "")))
+                      (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+                             (pdir (sh/realpath dir))
+                             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                                              (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                                    "--out-dir" pdir "--only" "recsys-v2") ""))
+                             (_ov (check (cat "emit recsys-v2 PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
+                             (ptx (extract-v2-ptx (sh/read-file-or (sh/path-join pdir "rt_cuda_recsys_v2_ptx.h") "")))
                              (_e (check "extract RT_CUDA_RECSYS_V2_PTX"
                                         (s/contains ptx ".entry alien_v2_tbe_dedup_insert("))))
                         (test-v2-ptxas! dir ptx)

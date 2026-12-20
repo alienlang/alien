@@ -4,13 +4,26 @@
 ;;; PTX emitters with zero checked-in PTX dumps, zero Python, and zero nvcc.
 ;;; Usage:
 ;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME]
-;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a
+;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a,
+;;;            nccl-p2p, dist-shm-dma, cublaslt-silu, dist-oneshot, 8gpu-scale,
+;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
 (import emit_swish_ln :as swish)
 (import emit_jagged_bmm_attn :as jag)
 (import emit_sm90a_wgmma :as sm90a)
+(import emit_nccl_p2p :as p2p)
+(import emit_dist_shm_dma :as dma)
+(import emit_cublaslt_silu :as silu)
+(import emit_dist_oneshot :as os)
+(import emit_8gpu_scale :as s8)
+(import emit_cuda_kernels :as ck)
+(import emit_recsys_v2 :as rv2)
+(import emit_recsys :as rec)
+(import emit_lora :as lora)
+(import emit_paged_attn :as pa)
+(import emit_plan_ops :as pops)
 (import sh :as sh)
 
 ;; True when sys-lstat tuple st describes a regular file (S_IFREG).
@@ -159,21 +172,56 @@
          (parse-args (cdr (cdr args)) out-dir val))))
     (t nil)))
 
-;; True when only names a supported overlay selector.
-(def- valid-only-p ((only str)) -> bool
-  (or (equal only "all")
-      (equal only "sym")
-      (equal only "fp8")
-      (equal only "swish-ln")
-      (equal only "jagged-bmm-attn")
-      (equal only "sm90a")))
+;; Canonical table of all Pure-Alien PTX overlay selectors: (list name filename emitter-fn).
+(def- overlay-specs () -> (list (list any))
+  (list (list "sym" "rt_cuda_gemm_sym_ptx.h" (lambda () -> str (format-sym-header)))
+        (list "fp8" "rt_cublaslt_fp8_ptx.h" (lambda () -> str (format-fp8-header)))
+        (list "swish-ln" "rt_cuda_swish_ln_ptx.h" (lambda () -> str (swish/emit-swish-ln-ptx-header)))
+        (list "jagged-bmm-attn" "rt_cuda_jagged_bmm_attn_ptx.h" (lambda () -> str (jag/emit-jag-bmm-attn-ptx-header)))
+        (list "sm90a" "rt_cuda_sm90a_wgmma_ptx.h" (lambda () -> str (sm90a/emit-sm90a-wgmma-ptx-header)))
+        (list "nccl-p2p" "rt_nccl_p2p_ptx.h" (lambda () -> str (p2p/emit-nccl-p2p-ptx-header)))
+        (list "dist-shm-dma" "rt_dist_shm_dma_ptx.h" (lambda () -> str (dma/emit-dist-shm-dma-ptx-header)))
+        (list "cublaslt-silu" "rt_cublaslt_silu_ptx.h" (lambda () -> str (silu/emit-cublaslt-silu-ptx-header)))
+        (list "dist-oneshot" "rt_dist_oneshot_mm_ptx.h" (lambda () -> str (os/emit-dist-oneshot-ptx-header)))
+        (list "8gpu-scale" "rt_cuda_8gpu_scale_ptx.h" (lambda () -> str (s8/emit-8gpu-scale-ptx-header)))
+        (list "cuda-kernels" "rt_cuda_kernels_ptx.h" (lambda () -> str (ck/emit-cuda-kernels-ptx-header)))
+        (list "recsys-v2" "rt_cuda_recsys_v2_ptx.h" (lambda () -> str (rv2/emit-recsys-v2-ptx-header)))
+        (list "recsys" "rt_cuda_recsys_ptx.h" (lambda () -> str (rec/emit-recsys-ptx-header)))
+        (list "lora" "rt_cuda_lora_ptx.h" (lambda () -> str (lora/emit-lora-ptx-header)))
+        (list "paged-attn" "rt_cuda_paged_attn_ptx.h" (lambda () -> str (pa/emit-paged-attn-ptx-header)))
+        (list "plan-ops" "rt_cuda_plan_ops_ptx.h" (lambda () -> str (pops/emit-plan-ops-ptx-header)))))
+
+;; Collects overlay selector names from specs in order.
+(def- spec-names-loop ((specs (list (list any))) (acc (list str))) -> (list str)
+  (if (null specs) (reverse acc) (spec-names-loop (cdr specs) (cons (car (car specs)) acc))))
+
+;; True when only names a supported overlay selector in specs.
+(def- valid-only-loop ((only str) (specs (list (list any)))) -> bool
+  (cond
+    ((null specs) nil)
+    ((equal only (car (car specs))) t)
+    (t (valid-only-loop only (cdr specs)))))
+
+;; True when only names "all" or a supported overlay selector.
+(def- valid-only-p ((only str) (specs (list (list any)))) -> bool
+  (or (equal only "all") (valid-only-loop only specs)))
+
+;; Emits all matching overlays from specs into dir.
+(def- emit-specs-loop ((dir str) (only str) (specs (list (list any)))) -> bool (!io !fs !fs-ro !try)
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (ok (emit-one dir only (car sp) (car (cdr sp)) (car (cdr (cdr sp))))))
+      (if ok (emit-specs-loop dir only (cdr specs)) nil))))
 
 ;; CLI entrypoint emitting Pure-Alien PTX overlay headers into --out-dir.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
-  (let ((parsed (parse-args (cdr (sys-argv)) nil nil)))
-    (if (or (null parsed) (not (valid-only-p (cdr parsed))))
+  (let* ((specs (overlay-specs))
+         (parsed (parse-args (cdr (sys-argv)) nil nil)))
+    (if (or (null parsed) (not (valid-only-p (cdr parsed) specs)))
       (progn
-        (print-err "usage: emit_ml_ptx.aln --out-dir DIR [--only all|sym|fp8|swish-ln|jagged-bmm-attn|sm90a]")
+        (print-err (cat "usage: emit_ml_ptx.aln --out-dir DIR [--only all|"
+                        (string-join (spec-names-loop specs nil) "|") "]"))
         1)
       (let* ((raw-dir (car parsed))
              (only (cdr parsed))
@@ -185,14 +233,4 @@
              1))
           ((not (ensure-safe-dir dir)) 1)
           (t
-           (let ((ok (and (emit-one dir only "sym" "rt_cuda_gemm_sym_ptx.h"
-                                    (lambda () -> str (format-sym-header)))
-                          (emit-one dir only "fp8" "rt_cublaslt_fp8_ptx.h"
-                                    (lambda () -> str (format-fp8-header)))
-                          (emit-one dir only "swish-ln" "rt_cuda_swish_ln_ptx.h"
-                                    (lambda () -> str (swish/emit-swish-ln-ptx-header)))
-                          (emit-one dir only "jagged-bmm-attn" "rt_cuda_jagged_bmm_attn_ptx.h"
-                                    (lambda () -> str (jag/emit-jag-bmm-attn-ptx-header)))
-                          (emit-one dir only "sm90a" "rt_cuda_sm90a_wgmma_ptx.h"
-                                    (lambda () -> str (sm90a/emit-sm90a-wgmma-ptx-header))))))
-             (if ok 0 1))))))))
+           (if (emit-specs-loop dir only specs) 0 1)))))))

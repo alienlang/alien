@@ -1,0 +1,652 @@
+;;; ext/ml/kernels/emit_plan_ops_hstu.aln -- Pure-Alien PTX emitter for the 3 jagged
+;;; Flash-HSTU kernels in RT_CUDA_PLAN_RECSYS_PTX (alien_pr_hstu_fwd, alien_pr_hstu_dq,
+;;; alien_pr_hstu_dkv).
+;;;
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn).
+
+(module emit_plan_ops_hstu
+  (import emit_plan_ops_util :as u)
+  (export push-pr-hstu-all!)
+
+  ;; Formats a 4-register PTX tuple "{<pfx><base>, ...}" for base..base+3.
+  (def- quad-regs ((pfx str) (base i64)) -> str
+    (cat "{" pfx (str base) ", " pfx (str (fx+ base 1)) ", "
+         pfx (str (fx+ base 2)) ", " pfx (str (fx+ base 3)) "}"))
+
+  ;; Appends 4 lines zeroing registers <pfx>0 .. <pfx>15 to 0f00000000.
+  (def- push-zero16! ((sb !strbuf) (pfx str)) -> !strbuf
+    (u/push-range-ln! sb 0 4
+      (lambda ((q i64)) -> str
+        (let ((b (fx* q 4)))
+          (cat "  mov.f32 " pfx (str b) ", 0f00000000; mov.f32 " pfx (str (fx+ b 1))
+               ", 0f00000000; mov.f32 " pfx (str (fx+ b 2)) ", 0f00000000; mov.f32 "
+               pfx (str (fx+ b 3)) ", 0f00000000;")))))
+
+  ;; Appends a 16-float shared-memory v4 load or store via %r57 strided by %r51.
+  (def- push-smem16! ((sb !strbuf) (is-store bool) (addr-reg str) (pfx str)) -> !strbuf
+    (let (((s1 !strbuf) (u/push-ln! sb (cat "  mov.u32 %r57, " addr-reg ";"))))
+      (u/push-range-lines! s1 0 4
+        (lambda ((q i64)) -> (list str)
+          (let* ((regs (quad-regs pfx (fx* q 4)))
+                 (op (if is-store
+                       (cat "  st.shared.v4.f32 [%r57], " regs ";")
+                       (cat "  ld.shared.v4.f32 " regs ", [%r57];"))))
+            (if (fx= q 0) (list op) (list "  add.u32 %r57, %r57, %r51;" op)))))))
+
+  ;; Appends the 4-way vectorized f32 + scalar f32 load branch for push-load16!.
+  (def- push-load16-f32! ((sb !strbuf) (lbl str) (base-rd str) (dst str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-range-lines! sb 0 4
+              (lambda ((q i64)) -> (list str)
+                (list (cat "  @!%p" (str (fx+ 28 q)) " bra " lbl "_V" (str q) ";")
+                      (cat "  mul.wide.u32 %rd43, %r" (str (fx+ 52 q)) ", 4; add.s64 %rd43, " base-rd ", %rd43;")
+                      (cat "  ld.global.v4.f32 " (quad-regs dst (fx* q 4)) ", [%rd43];")
+                      (cat lbl "_V" (str q) ":")))))
+           ((s2 !strbuf) (u/push-lines! s1 (list (cat "  bra " lbl "_D;") (cat lbl "_FS:")))))
+      (u/push-range-lines! s2 0 4
+        (lambda ((q i64)) -> (list str)
+          (let ((rr (cat "%r" (str (fx+ 52 q))))
+                (b (fx* q 4)))
+            (list (cat "  mul.wide.u32 %rd43, " rr ", 4; add.s64 %rd43, " base-rd ", %rd43;")
+                  (cat "  add.u32 %r56, " rr ", 0; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.f32 " dst (str b) ", [%rd43+0];")
+                  (cat "  add.u32 %r56, " rr ", 1; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.f32 " dst (str (fx+ b 1)) ", [%rd43+4];")
+                  (cat "  add.u32 %r56, " rr ", 2; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.f32 " dst (str (fx+ b 2)) ", [%rd43+8];")
+                  (cat "  add.u32 %r56, " rr ", 3; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.f32 " dst (str (fx+ b 3)) ", [%rd43+12];")))))))
+
+  ;; Appends the 4-way vectorized bf16 + scalar bf16 load branch for push-load16!.
+  (def- push-load16-bf16! ((sb !strbuf) (lbl str) (base-rd str) (dst str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (list (cat "  bra " lbl "_D;")
+                    (cat lbl "_BF:")
+                    (cat "  @!%p4 bra " lbl "_BS;"))))
+           ((s2 !strbuf)
+            (u/push-range-lines! s1 0 4
+              (lambda ((q i64)) -> (list str)
+                (let ((b (fx* q 4)))
+                  (list (cat "  @!%p" (str (fx+ 28 q)) " bra " lbl "_W" (str q) ";")
+                        (cat "  mul.wide.u32 %rd43, %r" (str (fx+ 52 q)) ", 2; add.s64 %rd43, " base-rd ", %rd43;")
+                        "  ld.global.v2.b32 {%u0, %u1}, [%rd43];"
+                        (cat "  shl.b32 %u4, %u0, 16; and.b32 %u5, %u0, 0xffff0000; mov.b32 " dst (str b) ", %u4; mov.b32 " dst (str (fx+ b 1)) ", %u5;")
+                        (cat "  shl.b32 %u4, %u1, 16; and.b32 %u5, %u1, 0xffff0000; mov.b32 " dst (str (fx+ b 2)) ", %u4; mov.b32 " dst (str (fx+ b 3)) ", %u5;")
+                        (cat lbl "_W" (str q) ":"))))))
+           ((s3 !strbuf) (u/push-lines! s2 (list (cat "  bra " lbl "_D;") (cat lbl "_BS:")))))
+      (u/push-range-lines! s3 0 4
+        (lambda ((q i64)) -> (list str)
+          (let ((rr (cat "%r" (str (fx+ 52 q))))
+                (b (fx* q 4)))
+            (list (cat "  mul.wide.u32 %rd43, " rr ", 2; add.s64 %rd43, " base-rd ", %rd43;")
+                  (cat "  add.u32 %r56, " rr ", 0; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.u16 %u4, [%rd43+0]; @%p12 shl.b32 %u4, %u4, 16; @%p12 mov.b32 " dst (str b) ", %u4;")
+                  (cat "  add.u32 %r56, " rr ", 1; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.u16 %u4, [%rd43+2]; @%p12 shl.b32 %u4, %u4, 16; @%p12 mov.b32 " dst (str (fx+ b 1)) ", %u4;")
+                  (cat "  add.u32 %r56, " rr ", 2; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.u16 %u4, [%rd43+4]; @%p12 shl.b32 %u4, %u4, 16; @%p12 mov.b32 " dst (str (fx+ b 2)) ", %u4;")
+                  (cat "  add.u32 %r56, " rr ", 3; setp.lt.u32 %p12, %r56, %r1; @%p12 ld.global.u16 %u4, [%rd43+6]; @%p12 shl.b32 %u4, %u4, 16; @%p12 mov.b32 " dst (str (fx+ b 3)) ", %u4;")))))))
+
+  ;; Appends a complete 16-element global load (zero-init + f32/bf16 vec/scalar paths + done label).
+  (def- push-load16! ((sb !strbuf) (lbl str) (pred str) (base-rd str) (dst str)) -> !strbuf
+    (let* (((s1 !strbuf) (push-zero16! sb dst))
+           ((s2 !strbuf)
+            (u/push-lines! s1
+              (list (cat "  @!" pred " bra " lbl "_D;")
+                    (cat "  @%p1 bra " lbl "_BF;")
+                    (cat "  @!%p4 bra " lbl "_FS;"))))
+           ((s3 !strbuf) (push-load16-f32! s2 lbl base-rd dst))
+           ((s4 !strbuf) (push-load16-bf16! s3 lbl base-rd dst)))
+      (u/push-ln! s4 (cat lbl "_D:"))))
+
+  ;; Appends a 16-element f32 global store (vec4 + scalar fallback) from src into [%rd20].
+  (def- push-store-f32-16! ((sb !strbuf) (lbl str) (src str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (list (cat "  @!%p9 bra " lbl "_D;")
+                    (cat "  @!%p4 bra " lbl "_FS;"))))
+           ((s2 !strbuf)
+            (u/push-range-lines! s1 0 4
+              (lambda ((q i64)) -> (list str)
+                (list (cat "  @!%p" (str (fx+ 28 q)) " bra " lbl "_V" (str q) ";")
+                      (cat "  mul.wide.u32 %rd43, %r" (str (fx+ 52 q)) ", 4; add.s64 %rd43, %rd20, %rd43;")
+                      (cat "  st.global.v4.f32 [%rd43], " (quad-regs src (fx* q 4)) ";")
+                      (cat lbl "_V" (str q) ":")))))
+           ((s3 !strbuf) (u/push-lines! s2 (list (cat "  bra " lbl "_D;") (cat lbl "_FS:"))))
+           ((s4 !strbuf)
+            (u/push-range-lines! s3 0 4
+              (lambda ((q i64)) -> (list str)
+                (let ((rr (cat "%r" (str (fx+ 52 q))))
+                      (b (fx* q 4)))
+                  (list (cat "  mul.wide.u32 %rd43, " rr ", 4; add.s64 %rd43, %rd20, %rd43;")
+                        (cat "  add.u32 %r56, " rr ", 0; setp.lt.u32 %p12, %r56, %r1; @%p12 st.global.f32 [%rd43+0], " src (str b) ";")
+                        (cat "  add.u32 %r56, " rr ", 1; setp.lt.u32 %p12, %r56, %r1; @%p12 st.global.f32 [%rd43+4], " src (str (fx+ b 1)) ";")
+                        (cat "  add.u32 %r56, " rr ", 2; setp.lt.u32 %p12, %r56, %r1; @%p12 st.global.f32 [%rd43+8], " src (str (fx+ b 2)) ";")
+                        (cat "  add.u32 %r56, " rr ", 3; setp.lt.u32 %p12, %r56, %r1; @%p12 st.global.f32 [%rd43+12], " src (str (fx+ b 3)) ";")))))))
+      (u/push-ln! s4 (cat lbl "_D:"))))
+
+  ;; Appends a 16-element bf16 global store (v2.b32 + scalar fallback) from %c into [%rd20].
+  (def- push-store-bf16-16! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '("  @!%p9 bra HF_SH_D;"
+                "  @!%p4 bra HF_SH_BS;")))
+           ((s2 !strbuf)
+            (u/push-range-lines! s1 0 4
+              (lambda ((q i64)) -> (list str)
+                (let ((b (fx* q 4)))
+                  (list (cat "  @!%p" (str (fx+ 28 q)) " bra HF_SH_V" (str q) ";")
+                        (cat "  mul.wide.u32 %rd43, %r" (str (fx+ 52 q)) ", 2; add.s64 %rd43, %rd20, %rd43;")
+                        (cat "  cvt.rn.bf16.f32 %h0, %c" (str b) "; cvt.rn.bf16.f32 %h1, %c" (str (fx+ b 1)) "; mov.b32 %u0, {%h0, %h1};")
+                        (cat "  cvt.rn.bf16.f32 %h0, %c" (str (fx+ b 2)) "; cvt.rn.bf16.f32 %h1, %c" (str (fx+ b 3)) "; mov.b32 %u1, {%h0, %h1};")
+                        "  st.global.v2.b32 [%rd43], {%u0, %u1};"
+                        (cat "HF_SH_V" (str q) ":"))))))
+           ((s3 !strbuf) (u/push-lines! s2 '("  bra HF_SH_D;" "HF_SH_BS:")))
+           ((s4 !strbuf)
+            (u/push-range-lines! s3 0 4
+              (lambda ((q i64)) -> (list str)
+                (let ((rr (cat "%r" (str (fx+ 52 q))))
+                      (b (fx* q 4)))
+                  (list (cat "  mul.wide.u32 %rd43, " rr ", 2; add.s64 %rd43, %rd20, %rd43;")
+                        (cat "  add.u32 %r56, " rr ", 0; setp.lt.u32 %p12, %r56, %r1; @%p12 cvt.rn.bf16.f32 %h0, %c" (str b) "; @%p12 st.global.b16 [%rd43+0], %h0;")
+                        (cat "  add.u32 %r56, " rr ", 1; setp.lt.u32 %p12, %r56, %r1; @%p12 cvt.rn.bf16.f32 %h0, %c" (str (fx+ b 1)) "; @%p12 st.global.b16 [%rd43+2], %h0;")
+                        (cat "  add.u32 %r56, " rr ", 2; setp.lt.u32 %p12, %r56, %r1; @%p12 cvt.rn.bf16.f32 %h0, %c" (str (fx+ b 2)) "; @%p12 st.global.b16 [%rd43+4], %h0;")
+                        (cat "  add.u32 %r56, " rr ", 3; setp.lt.u32 %p12, %r56, %r1; @%p12 cvt.rn.bf16.f32 %h0, %c" (str (fx+ b 3)) "; @%p12 st.global.b16 [%rd43+6], %h0;")))))))
+      (u/push-ln! s4 "HF_SH_D:")))
+
+  ;; Appends a 16-element 2-way pipelined dot product of (lhs0..15, rhs0..15) into acc/tmp.
+  (def- push-dot16! ((sb !strbuf) (acc str) (tmp str) (lhs str) (rhs str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-ln! sb (cat "  mul.rn.f32 " acc ", " lhs "0, " rhs "0; mul.rn.f32 " tmp ", " lhs "1, " rhs "1;")))
+           ((s2 !strbuf)
+            (u/push-range-ln! s1 1 8
+              (lambda ((k i64)) -> str
+                (let ((e (fx* k 2)) (o (fx+ (fx* k 2) 1)))
+                  (cat "  fma.rn.f32 " acc ", " lhs (str e) ", " rhs (str e) ", " acc "; fma.rn.f32 "
+                       tmp ", " lhs (str o) ", " rhs (str o) ", " tmp ";"))))))
+      (u/push-ln! s2 (cat "  add.rn.f32 " acc ", " acc ", " tmp ";"))))
+
+  ;; Appends 16 lanes of "fma.rn.f32 <dst>k, <sc>, <src>k, <dst>k;".
+  (def- push-fma16! ((sb !strbuf) (dst str) (sc str) (src str)) -> !strbuf
+    (u/push-range-ln! sb 0 16
+      (lambda ((k i64)) -> str
+        (cat "  fma.rn.f32 " dst (str k) ", " sc ", " src (str k) ", " dst (str k) ";"))))
+
+  ;; Appends 16 lanes of "add.rn.f32 <dst>k, <dst>k, %tk;".
+  (def- push-add16! ((sb !strbuf) (dst str)) -> !strbuf
+    (u/push-range-ln! sb 0 16
+      (lambda ((k i64)) -> str
+        (cat "  add.rn.f32 " dst (str k) ", " dst (str k) ", %t" (str k) ";"))))
+
+  ;; Appends the shared 80-line HSTU kernel prologue (params, warp geometry, offsets, norm, bias, smem).
+  (def- push-hstu-prologue! ((sb !strbuf) (entry str) (pfx str) (extra-regs (list str))) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (append
+                (list (cat ".visible .entry " entry "(")
+                      "  .param .u64 p_q, .param .u64 p_k, .param .u64 p_v, .param .u64 p_off, .param .u64 p_bias, .param .u64 p_out,"
+                      "  .param .u64 p_do, .param .u64 p_dbias, .param .s64 p_totL,"
+                      "  .param .s32 p_H, .param .s32 p_D, .param .s32 p_maxS, .param .s32 p_bmode, .param .s32 p_biasH,"
+                      "  .param .s32 p_dBb, .param .s32 p_dHb, .param .s32 p_norm, .param .s32 p_causal, .param .s32 p_bf16,"
+                      "  .param .s32 p_off64, .param .s32 p_lgG, .param .s32 p_smdb, .param .f32 p_scale"
+                      ") .maxntid 256, 1, 1 .minnctapersm 1 {"
+                      "  .reg .pred %p<32>; .reg .b32 %r<64>; .reg .b64 %rd<48>; .reg .f32 %f<32>; .reg .b16 %h<4>; .reg .b32 %u<8>;"
+                      "  .reg .f32 %a<16>; .reg .f32 %b<16>; .reg .f32 %c<16>; .reg .f32 %t<16>;")
+                extra-regs)))
+           ((s2 !strbuf)
+            (u/push-lines! s1
+              '("  ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_k]; ld.param.u64 %rd2, [p_v]; ld.param.u64 %rd3, [p_off];"
+                "  ld.param.u64 %rd4, [p_bias]; ld.param.u64 %rd5, [p_out]; ld.param.u64 %rd40, [p_do]; ld.param.u64 %rd41, [p_dbias];"
+                "  ld.param.s64 %rd6, [p_totL];"
+                "  ld.param.s32 %r0, [p_H]; ld.param.s32 %r1, [p_D]; ld.param.s32 %r2, [p_maxS]; ld.param.s32 %r3, [p_bmode];"
+                "  ld.param.s32 %r4, [p_biasH]; ld.param.s32 %r5, [p_dBb]; ld.param.s32 %r6, [p_dHb]; ld.param.s32 %r7, [p_norm];"
+                "  ld.param.s32 %r8, [p_causal]; ld.param.s32 %r9, [p_bf16]; ld.param.s32 %r10, [p_off64]; ld.param.s32 %r11, [p_lgG];"
+                "  ld.param.s32 %r30, [p_smdb]; ld.param.f32 %f0, [p_scale];"
+                "  mov.u32 %r12, %tid.x; mov.u32 %r13, %ctaid.y; mov.u32 %r14, %ctaid.z; mov.u32 %r15, %ntid.x;"
+                "  mov.u32 %r16, 1; shl.b32 %r16, %r16, %r11; sub.u32 %r18, %r16, 1; and.b32 %r18, %r12, %r18;"
+                "  setp.eq.s32 %p25, %r11, 4; selp.b32 %r44, 4, 5, %p25; mov.u32 %r19, 1; shl.b32 %r19, %r19, %r44;"
+                "  shr.u32 %r17, %r12, %r11; sub.u32 %r45, %r19, 1; and.b32 %r17, %r17, %r45;"
+                "  add.u32 %r45, %r11, %r44; shr.u32 %r40, %r12, %r45; shr.u32 %r41, %r15, %r45;"
+                "  setp.eq.u32 %p24, %r40, 0; setp.gt.u32 %p26, %r41, 1;"
+                "  setp.ne.s32 %p1, %r9, 0; setp.ne.s32 %p2, %r10, 0; setp.ne.s32 %p3, %r8, 0;"
+                "  and.b32 %r20, %r1, 3; setp.eq.s32 %p4, %r20, 0;"
+                "  setp.ge.s32 %p5, %r11, 1; setp.ge.s32 %p6, %r11, 2; setp.ge.s32 %p7, %r11, 3; setp.ge.s32 %p8, %r11, 4;"
+                "  mov.b16 %h2, 0;"
+                "  cvt.u64.u32 %rd7, %r14;")))
+           ((s3 !strbuf) (u/push-i32-or-i64-load! s2 "%p2" "%rd3" "%rd7" "%rd8" "%rd9" "%r20"))
+           ((s4 !strbuf) (u/push-ln! s3 "  add.s64 %rd9, %rd7, 1;"))
+           ((s5 !strbuf) (u/push-i32-or-i64-load! s4 "%p2" "%rd3" "%rd9" "%rd10" "%rd11" "%r20")))
+      (u/push-lines! s5
+        (list "  sub.s64 %rd11, %rd10, %rd8;"
+              "  setp.lt.s64 %p12, %rd8, 0; setp.lt.s64 %p13, %rd10, %rd8; or.pred %p12, %p12, %p13;"
+              "  setp.gt.s64 %p13, %rd10, %rd6; or.pred %p12, %p12, %p13;"
+              "  cvt.s64.s32 %rd9, %r2; setp.gt.s64 %p13, %rd11, %rd9; setp.ne.s32 %p14, %r3, 0; and.pred %p13, %p13, %p14; or.pred %p12, %p12, %p13;"
+              (cat "  @%p12 bra " pfx "_END;")
+              "  mul.wide.s32 %rd12, %r0, %r1;"
+              "  selp.b32 %r20, 1, 2, %p1;"
+              "  mov.f32 %f1, 0f3F800000;"
+              (cat "  setp.eq.s32 %p12, %r7, 0; @!%p12 bra " pfx "_NM1;")
+              "  cvt.rn.f32.s32 %f2, %r2; setp.gt.s32 %p13, %r2, 0; div.rn.f32 %f1, 0f3F800000, %f2; @!%p13 mov.f32 %f1, 0f00000000;"
+              (cat "  bra " pfx "_NMD;")
+              (cat pfx "_NM1:")
+              (cat "  setp.eq.s32 %p12, %r7, 1; @!%p12 bra " pfx "_NMD;")
+              "  cvt.rn.f32.s64 %f2, %rd11; setp.gt.s64 %p13, %rd11, 0; div.rn.f32 %f1, 0f3F800000, %f2; @!%p13 mov.f32 %f1, 0f00000000;"
+              (cat pfx "_NMD:")
+              "  mov.u64 %rd13, 0; mov.u64 %rd42, 0;"
+              "  cvt.s64.s32 %rd14, %r2;"
+              (cat "  setp.eq.s32 %p12, %r3, 1; @!%p12 bra " pfx "_BD;")
+              "  setp.eq.s32 %p13, %r4, 1; selp.b32 %r21, 0, %r13, %p13; cvt.s64.s32 %rd15, %r21;"
+              "  shl.b64 %rd16, %rd14, 1; sub.s64 %rd16, %rd16, 1;"
+              "  mul.lo.s64 %rd15, %rd15, %rd16; shl.b64 %rd15, %rd15, 2; add.s64 %rd13, %rd4, %rd15; add.s64 %rd42, %rd41, %rd15;"
+              (cat "  bra " pfx "_BOK;")
+              (cat pfx "_BD:")
+              (cat "  setp.eq.s32 %p12, %r3, 2; @!%p12 bra " pfx "_BOK;")
+              "  setp.ne.s32 %p13, %r6, 0; selp.b32 %r21, %r0, 1, %p13; selp.b32 %r23, %r13, 0, %p13;"
+              "  setp.ne.s32 %p14, %r5, 0; selp.b32 %r24, %r14, 0, %p14;"
+              "  mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;"
+              "  mul.lo.s64 %rd16, %rd14, %rd14; mul.lo.s64 %rd15, %rd15, %rd16; shl.b64 %rd15, %rd15, 2;"
+              "  add.s64 %rd13, %rd4, %rd15; add.s64 %rd42, %rd41, %rd15;"
+              (cat pfx "_BOK:")
+              "  shl.b32 %r52, %r18, 2; shl.b32 %r58, %r16, 2;"
+              "  add.u32 %r53, %r52, %r58; add.u32 %r54, %r53, %r58; add.u32 %r55, %r54, %r58;"
+              "  setp.lt.u32 %p28, %r52, %r1; setp.lt.u32 %p29, %r53, %r1; setp.lt.u32 %p30, %r54, %r1; setp.lt.u32 %p31, %r55, %r1;"
+              "  mul.wide.s32 %rd14, %r13, %r1;"
+              "  mov.u32 %r23, smem_pr; shl.b32 %r24, %r16, 6; shl.b32 %r25, %r18, 4; shl.b32 %r51, %r16, 4;"
+              "  mul.lo.u32 %r26, %r19, %r24; add.u32 %r26, %r23, %r26;"
+              "  mad.lo.u32 %r27, %r17, %r24, %r25;"
+              "  mul.lo.u32 %r42, %r19, %r24; shl.b32 %r42, %r42, 1; add.u32 %r42, %r23, %r42;"
+              "  mul.lo.u32 %r46, %r19, %r24; mul.lo.u32 %r43, %r40, %r46; add.u32 %r43, %r43, %r27; add.u32 %r43, %r42, %r43;"
+              "  cvt.u64.u32 %rd16, %r19;"))))
+
+  ;; Appends one split-tile global->smem stage (LK/LV/LQ/LD) for HSTU tile loops.
+  (def- push-stage-tile! ((sb !strbuf) (lbl str) (ptr-rd str) (smem-base str)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (list (cat "  @!%p24 bra " lbl "_SKIP;")
+                    (cat "  add.s64 %rd27, %rd8, %rd25; mad.lo.s64 %rd27, %rd27, %rd12, %rd14; shl.b64 %rd27, %rd27, %r20; add.s64 %rd26, " ptr-rd ", %rd27;"))))
+           ((s2 !strbuf) (push-load16! s1 lbl "%p10" "%rd26" "%t"))
+           ((s3 !strbuf) (u/push-ln! s2 (cat "  add.u32 %r29, " smem-base ", %r27;")))
+           ((s4 !strbuf) (push-smem16! s3 t "%r29" "%t")))
+      (u/push-ln! s4 (cat lbl "_SKIP:"))))
+
+  ;; Appends the shared split-reduction store+accumulate block for 1 (%c) or 2 (%c and %y) accumulators.
+  (def- push-split-reduce! ((sb !strbuf) (pfx str) (two-acc bool)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (list (cat pfx "_STORE:")
+                    (cat "  @!%p26 bra " pfx "_RED_DONE;")
+                    "  bar.sync 0;"
+                    (cat "  @%p24 bra " pfx "_RED_ST0;")
+                    "  add.u32 %r47, %r43, 0;")))
+           ((s2 !strbuf) (push-smem16! s1 t "%r47" "%c"))
+           ((s3 !strbuf) (u/push-ln! s2 (cat pfx "_RED_ST0:")))
+           ((s4 !strbuf)
+            (if two-acc
+              (let* (((a1 !strbuf)
+                      (u/push-lines! s3
+                        (list (cat "  @%p24 bra " pfx "_RED_ST1;")
+                              "  add.u32 %r47, %r43, 0;"
+                              "  mul.lo.u32 %r48, %r41, %r46; add.u32 %r47, %r47, %r48;")))
+                     ((a2 !strbuf) (push-smem16! a1 t "%r47" "%y")))
+                (u/push-ln! a2 (cat pfx "_RED_ST1:")))
+              s3))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              (list "  bar.sync 0;"
+                    (cat "  @!%p24 bra " pfx "_RED_DONE;")
+                    "  mov.u32 %r49, 1;"
+                    (cat pfx "_RED_L0:")
+                    (cat "  setp.ge.u32 %p27, %r49, %r41; @%p27 bra " pfx "_RED_E0;")
+                    "  mad.lo.u32 %r47, %r49, %r46, %r42; add.u32 %r47, %r47, %r27;")))
+           ((s6 !strbuf) (push-smem16! s5 nil "%r47" "%t"))
+           ((s7 !strbuf) (push-add16! s6 "%c"))
+           ((s8 !strbuf)
+            (u/push-lines! s7 (list (cat "  add.u32 %r49, %r49, 1; bra " pfx "_RED_L0;") (cat pfx "_RED_E0:"))))
+           ((s9 !strbuf)
+            (if two-acc
+              (let* (((b1 !strbuf)
+                      (u/push-lines! s8
+                        (list "  mov.u32 %r49, 1;"
+                              (cat pfx "_RED_L1:")
+                              (cat "  setp.ge.u32 %p27, %r49, %r41; @%p27 bra " pfx "_RED_E1;")
+                              "  mad.lo.u32 %r47, %r49, %r46, %r42; add.u32 %r47, %r47, %r27;"
+                              "  mul.lo.u32 %r48, %r41, %r46; add.u32 %r47, %r47, %r48;")))
+                     ((b2 !strbuf) (push-smem16! b1 nil "%r47" "%t"))
+                     ((b3 !strbuf) (push-add16! b2 "%y")))
+                (u/push-lines! b3 (list (cat "  add.u32 %r49, %r49, 1; bra " pfx "_RED_L1;") (cat pfx "_RED_E1:"))))
+              s8)))
+      (u/push-ln! s9 (cat pfx "_RED_DONE:"))))
+
+  ;; Appends the shared dual-dot + warp-butterfly + bias + SiLU/SiLU' head for dq/dkv J-loops.
+  (def- push-bwd-j-head! ((sb !strbuf) (pfx str) (is-dkv bool)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              (list (cat pfx "_J:")
+                    (cat "  setp.ge.u32 %p12, %r32, %r31; @%p12 bra " pfx "_KNEXT;")
+                    "  mad.lo.u32 %r29, %r32, %r24, %r25;"
+                    "  add.u32 %r33, %r26, %r29;")))
+           ((s2 !strbuf) (push-smem16! s1 nil "%r33" "%t"))
+           ((s3 !strbuf) (push-dot16! s2 "%f7" "%f5" "%b" "%t"))
+           ((s4 !strbuf) (u/push-ln! s3 "  add.u32 %r33, %r23, %r29;"))
+           ((s5 !strbuf) (push-smem16! s4 nil "%r33" "%t"))
+           ((s6 !strbuf) (push-dot16! s5 "%f4" "%f5" "%a" "%t"))
+           ((s7 !strbuf)
+            (u/push-range-lines! s6 0 4
+              (lambda ((k i64)) -> (list str)
+                (let ((p (cat "%p" (str (fx+ 5 k))))
+                      (w (str (fxshl 1 k))))
+                  (list (cat "  @" p " shfl.sync.bfly.b32 %f5, %f7, " w ", 31, 0xffffffff;")
+                        (cat "  @" p " shfl.sync.bfly.b32 %f12, %f4, " w ", 31, 0xffffffff;")
+                        (cat "  @" p " add.rn.f32 %f7, %f7, %f5;")
+                        (cat "  @" p " add.rn.f32 %f4, %f4, %f12;"))))))
+           (cmp (if is-dkv "lt" "gt"))
+           (b-i (if is-dkv "%rd29" "%rd19"))
+           (b-j (if is-dkv "%rd19" "%rd29")))
+      (u/push-lines! s7
+        (list "  cvt.u64.u32 %rd29, %r32; add.s64 %rd29, %rd24, %rd29;"
+              (cat "  setp." cmp ".s64 %p11, %rd29, %rd19; and.pred %p11, %p11, %p3; not.pred %p15, %p9; or.pred %p11, %p11, %p15;")
+              (cat "  @%p11 bra " pfx "_JNEXT;")
+              "  mul.rn.f32 %f4, %f4, %f0;"
+              (cat "  setp.eq.s32 %p14, %r3, 0; @%p14 bra " pfx "_BA_BN;")
+              "  cvt.s64.s32 %rd30, %r2;"
+              "  setp.eq.s32 %p14, %r3, 1;"
+              (cat "  @%p14 sub.s64 %rd31, " b-i ", " b-j ";")
+              "  @%p14 add.s64 %rd31, %rd31, %rd30;"
+              "  @%p14 sub.s64 %rd31, %rd31, 1;"
+              (cat "  @!%p14 mad.lo.s64 %rd31, " b-i ", %rd30, " b-j ";")
+              "  shl.b64 %rd31, %rd31, 2; add.s64 %rd32, %rd13, %rd31; ld.global.f32 %f3, [%rd32]; add.rn.f32 %f4, %f4, %f3;"
+              (cat pfx "_BA_BN:")
+              "  abs.f32 %f20, %f4; neg.f32 %f20, %f20; mul.rn.f32 %f20, %f20, 0f3FB8AA3B; ex2.approx.ftz.f32 %f20, %f20;"
+              "  add.rn.f32 %f21, %f20, 0f3F800000; rcp.approx.ftz.f32 %f21, %f21; mul.rn.f32 %f22, %f20, %f21;"
+              "  setp.ge.f32 %p13, %f4, 0f00000000;"
+              "  selp.f32 %f23, %f21, %f22, %p13;"
+              "  mul.rn.f32 %f6, %f4, %f23;"
+              "  selp.f32 %f24, %f22, %f21, %p13;"
+              "  fma.rn.f32 %f24, %f4, %f24, 0f3F800000; mul.rn.f32 %f8, %f23, %f24;"
+              "  setp.gt.f32 %p13, %f4, 0f42AE0000; @%p13 mov.f32 %f6, %f4;"
+              "  @%p13 mov.f32 %f8, 0f3F800000;"
+              "  setp.lt.f32 %p13, %f4, 0fC2AE0000; @%p13 mov.f32 %f6, 0f00000000;"
+              "  @%p13 mov.f32 %f8, 0f00000000;"
+              "  setp.nan.f32 %p13, %f4, %f4; @%p13 mov.f32 %f6, %f4;"
+              "  @%p13 mov.f32 %f8, %f4;"))))
+
+  ;; Appends the inner HF_J key-step dot, bias+SiLU, and V-accumulate loop for alien_pr_hstu_fwd.
+  (def- push-hstu-fwd-j! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '("  bar.sync 0;"
+                "  sub.s64 %rd28, %rd22, %rd24; min.s64 %rd28, %rd28, %rd16; cvt.u32.u64 %r31, %rd28;"
+                "  mov.u32 %r32, %r40;"
+                "  mul.lo.u32 %r50, %r41, 1;"
+                "HF_J:"
+                "  setp.ge.u32 %p12, %r32, %r31; @%p12 bra HF_KNEXT;"
+                "  mad.lo.u32 %r36, %r41, 0, %r32; setp.lt.u32 %p19, %r36, %r31; @!%p19 mov.u32 %r36, %r32;"
+                "  mad.lo.u32 %r29, %r36, %r24, %r25; add.u32 %r33, %r23, %r29;")))
+           ((s2 !strbuf) (push-smem16! s1 nil "%r33" "%kv"))
+           ((s3 !strbuf) (push-dot16! s2 "%sc0" "%st0" "%a" "%kv"))
+           ((s4 !strbuf)
+            (u/push-range-lines! s3 0 4
+              (lambda ((k i64)) -> (list str)
+                (let ((p (cat "%p" (str (fx+ 5 k))))
+                      (w (str (fxshl 1 k))))
+                  (list (cat "  @" p " shfl.sync.bfly.b32 %st0, %sc0, " w ", 31, 0xffffffff;")
+                        (cat "  @" p " add.rn.f32 %sc0, %sc0, %st0;"))))))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  mad.lo.u32 %r36, %r41, 0, %r32; cvt.u64.u32 %rd29, %r36; add.s64 %rd29, %rd24, %rd29;"
+                "  setp.gt.s64 %p11, %rd29, %rd19; and.pred %p11, %p11, %p3; not.pred %p15, %p9; or.pred %p11, %p11, %p15;"
+                "  not.pred %p16, %p19; or.pred %p19, %p11, %p16;"
+                "  mov.f32 %wc0, 0f00000000;"
+                "  @%p19 bra HF_W0_DONE;"
+                "  mul.rn.f32 %f4, %sc0, %f0;"
+                "  setp.eq.s32 %p14, %r3, 0; @%p14 bra HF_BA0_BN;"
+                "  cvt.s64.s32 %rd30, %r2;"
+                "  setp.eq.s32 %p14, %r3, 1;"
+                "  @%p14 sub.s64 %rd31, %rd19, %rd29;"
+                "  @%p14 add.s64 %rd31, %rd31, %rd30;"
+                "  @%p14 sub.s64 %rd31, %rd31, 1;"
+                "  @!%p14 mad.lo.s64 %rd31, %rd19, %rd30, %rd29;"
+                "  shl.b64 %rd31, %rd31, 2; add.s64 %rd32, %rd13, %rd31; ld.global.f32 %f3, [%rd32]; add.rn.f32 %f4, %f4, %f3;"
+                "HF_BA0_BN:"
+                "  abs.f32 %f20, %f4; neg.f32 %f20, %f20; mul.rn.f32 %f20, %f20, 0f3FB8AA3B; ex2.approx.ftz.f32 %f20, %f20;"
+                "  add.rn.f32 %f21, %f20, 0f3F800000; rcp.approx.ftz.f32 %f21, %f21; mul.rn.f32 %f22, %f20, %f21;"
+                "  setp.ge.f32 %p13, %f4, 0f00000000;"
+                "  selp.f32 %f23, %f21, %f22, %p13;"
+                "  mul.rn.f32 %f6, %f4, %f23;"
+                "  setp.gt.f32 %p13, %f4, 0f42AE0000; @%p13 mov.f32 %f6, %f4;"
+                "  setp.lt.f32 %p13, %f4, 0fC2AE0000; @%p13 mov.f32 %f6, 0f00000000;"
+                "  setp.nan.f32 %p13, %f4, %f4; @%p13 mov.f32 %f6, %f4;"
+                "  mul.rn.f32 %wc0, %f6, %f1;"
+                "  @%p1 cvt.rn.bf16.f32 %h0, %wc0;"
+                "  @%p1 mov.b32 %u4, {%h2, %h0};"
+                "  @%p1 mov.b32 %wc0, %u4;"
+                "HF_W0_DONE:"
+                "  @%p19 bra HF_V0_DONE;"
+                "  mad.lo.u32 %r36, %r41, 0, %r32; mad.lo.u32 %r29, %r36, %r24, %r25; add.u32 %r33, %r26, %r29;")))
+           ((s6 !strbuf) (push-smem16! s5 nil "%r33" "%kv"))
+           ((s7 !strbuf) (push-fma16! s6 "%c" "%wc0" "%kv")))
+      (u/push-lines! s7
+        '("HF_V0_DONE:"
+          "  add.u32 %r32, %r32, %r50; bra HF_J;"
+          "HF_KNEXT:"
+          "  add.s64 %rd24, %rd24, %rd16; bra HF_KT;"))))
+
+  ;; Appends kernel 11: alien_pr_hstu_fwd.
+  (def- push-pr-hstu-fwd! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (push-hstu-prologue! sb "alien_pr_hstu_fwd" "HF"
+              '("  .reg .f32 %kv<16>; .reg .f32 %sc<1>; .reg .f32 %st<1>; .reg .f32 %wc<1>;")))
+           ((s2 !strbuf)
+            (u/push-lines! s1
+              '("  mov.u32 %r28, %ctaid.x; mul.wide.u32 %rd17, %r28, %r19;"
+                "  mov.u32 %r28, %nctaid.x; mul.wide.u32 %rd18, %r28, %r19;"
+                "HF_QT:"
+                "  setp.ge.s64 %p12, %rd17, %rd11; @%p12 bra HF_END;"
+                "  cvt.u64.u32 %rd19, %r17; add.s64 %rd19, %rd17, %rd19; setp.lt.s64 %p9, %rd19, %rd11;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd0, %rd21;")))
+           ((s3 !strbuf) (push-load16! s2 "HF_LQ" "%p9" "%rd20" "%a"))
+           ((s4 !strbuf) (push-zero16! s3 "%c"))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  mov.s64 %rd22, %rd11;"
+                "  @%p3 add.s64 %rd23, %rd17, %rd16;"
+                "  @%p3 min.s64 %rd22, %rd22, %rd23;"
+                "  mov.s64 %rd24, 0;"
+                "HF_KT:"
+                "  setp.ge.s64 %p12, %rd24, %rd22; @%p12 bra HF_STORE;"
+                "  bar.sync 0;"
+                "  cvt.u64.u32 %rd25, %r17; add.s64 %rd25, %rd24, %rd25; setp.lt.s64 %p10, %rd25, %rd11;")))
+           ((s6 !strbuf) (push-stage-tile! s5 "HF_LK" "%rd1" "%r23"))
+           ((s7 !strbuf) (push-stage-tile! s6 "HF_LV" "%rd2" "%r26"))
+           ((s8 !strbuf) (push-hstu-fwd-j! s7))
+           ((s9 !strbuf) (push-split-reduce! s8 "HF" nil))
+           ((s10 !strbuf)
+            (u/push-lines! s9
+              '("  @!%p24 bra HF_SNEXT;"
+                "  @%p1 bra HF_SB;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd5, %rd21;")))
+           ((s11 !strbuf) (push-store-f32-16! s10 "HF_SF" "%c"))
+           ((s12 !strbuf)
+            (u/push-lines! s11
+              '("  bra HF_SNEXT;"
+                "HF_SB:"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd5, %rd21;")))
+           ((s13 !strbuf) (push-store-bf16-16! s12)))
+      (u/push-lines! s13
+        '("HF_SNEXT:"
+          "  add.s64 %rd17, %rd17, %rd18; bra HF_QT;"
+          "HF_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 12: alien_pr_hstu_dq.
+  (def- push-pr-hstu-dq! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (push-hstu-prologue! sb "alien_pr_hstu_dq" "HQ" '("  .reg .f32 %kv<16>;")))
+           ((s2 !strbuf)
+            (u/push-lines! s1
+              '("  mov.u32 %r34, %r42; @%p26 mul.lo.u32 %r36, %r41, %r46; @%p26 add.u32 %r34, %r34, %r36;"
+                "  shl.b32 %r35, %r2, 1; sub.s32 %r35, %r35, 1;"
+                "  setp.ne.s32 %p16, %r30, 0; setp.eq.s32 %p17, %r3, 1; and.pred %p16, %p16, %p17;"
+                "  @!%p16 bra HQ_DBZ_DONE;"
+                "  mov.u32 %r36, %r12;"
+                "HQ_DBZ:"
+                "  setp.ge.s32 %p12, %r36, %r35; @%p12 bra HQ_DBZ_SYNC;"
+                "  shl.b32 %r37, %r36, 2; add.u32 %r37, %r34, %r37; st.shared.f32 [%r37], 0f00000000;"
+                "  add.u32 %r36, %r36, %r15; bra HQ_DBZ;"
+                "HQ_DBZ_SYNC:"
+                "  bar.sync 0;"
+                "HQ_DBZ_DONE:"
+                "  setp.eq.u32 %p18, %r18, 0;"
+                "  mov.u32 %r28, %ctaid.x; mul.wide.u32 %rd17, %r28, %r19;"
+                "  mov.u32 %r28, %nctaid.x; mul.wide.u32 %rd18, %r28, %r19;"
+                "HQ_QT:"
+                "  setp.ge.s64 %p12, %rd17, %rd11; @%p12 bra HQ_FLUSH;"
+                "  cvt.u64.u32 %rd19, %r17; add.s64 %rd19, %rd17, %rd19; setp.lt.s64 %p9, %rd19, %rd11;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd0, %rd21;")))
+           ((s3 !strbuf) (push-load16! s2 "HQ_LQ" "%p9" "%rd20" "%a"))
+           ((s4 !strbuf)
+            (u/push-ln! s3 "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd40, %rd21;"))
+           ((s5 !strbuf) (push-load16! s4 "HQ_LD" "%p9" "%rd20" "%b"))
+           ((s6 !strbuf) (push-zero16! s5 "%c"))
+           ((s7 !strbuf)
+            (u/push-lines! s6
+              '("  mov.s64 %rd22, %rd11;"
+                "  @%p3 add.s64 %rd23, %rd17, %rd16;"
+                "  @%p3 min.s64 %rd22, %rd22, %rd23;"
+                "  mov.s64 %rd24, 0;"
+                "HQ_KT:"
+                "  setp.ge.s64 %p12, %rd24, %rd22; @%p12 bra HQ_STORE;"
+                "  bar.sync 0;"
+                "  cvt.u64.u32 %rd25, %r17; add.s64 %rd25, %rd24, %rd25; setp.lt.s64 %p10, %rd25, %rd11;")))
+           ((s8 !strbuf) (push-stage-tile! s7 "HQ_LK" "%rd1" "%r23"))
+           ((s9 !strbuf) (push-stage-tile! s8 "HQ_LV" "%rd2" "%r26"))
+           ((s10 !strbuf)
+            (u/push-lines! s9
+              '("  bar.sync 0;"
+                "  sub.s64 %rd28, %rd22, %rd24; min.s64 %rd28, %rd28, %rd16; cvt.u32.u64 %r31, %rd28;"
+                "  mov.u32 %r32, %r40;")))
+           ((s11 !strbuf) (push-bwd-j-head! s10 "HQ" nil))
+           ((s12 !strbuf)
+            (u/push-lines! s11
+              '("  mul.rn.f32 %f9, %f7, %f1; mul.rn.f32 %f9, %f9, %f8;"
+                "  mul.rn.f32 %f10, %f9, %f0;"
+                "  @%p1 cvt.rn.bf16.f32 %h0, %f10;"
+                "  @%p1 mov.b32 %u4, {%h2, %h0};"
+                "  @%p1 mov.b32 %f10, %u4;")))
+           ((s13 !strbuf) (push-fma16! s12 "%c" "%f10" "%t"))
+           ((s14 !strbuf)
+            (u/push-lines! s13
+              '("  @!%p18 bra HQ_JNEXT;"
+                "  setp.eq.s32 %p14, %r3, 0; @%p14 bra HQ_JNEXT;"
+                "  cvt.s64.s32 %rd30, %r2;"
+                "  setp.eq.s32 %p14, %r3, 1; @!%p14 bra HQ_DBD;"
+                "  sub.s64 %rd31, %rd19, %rd29; add.s64 %rd31, %rd31, %rd30; sub.s64 %rd31, %rd31, 1;"
+                "  @!%p16 bra HQ_DBG;"
+                "  cvt.u32.u64 %r36, %rd31; shl.b32 %r36, %r36, 2; add.u32 %r36, %r34, %r36; red.shared.add.f32 [%r36], %f9;"
+                "  bra HQ_JNEXT;"
+                "HQ_DBD:"
+                "  mad.lo.s64 %rd31, %rd19, %rd30, %rd29;"
+                "HQ_DBG:"
+                "  shl.b64 %rd31, %rd31, 2; add.s64 %rd32, %rd42, %rd31; red.global.add.f32 [%rd32], %f9;"
+                "HQ_JNEXT:"
+                "  add.u32 %r32, %r32, %r41; bra HQ_J;"
+                "HQ_KNEXT:"
+                "  add.s64 %rd24, %rd24, %rd16; bra HQ_KT;")))
+           ((s15 !strbuf) (push-split-reduce! s14 "HQ" nil))
+           ((s16 !strbuf)
+            (u/push-lines! s15
+              '("  @!%p24 bra HQ_SNEXT;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, 2; add.s64 %rd20, %rd5, %rd21;")))
+           ((s17 !strbuf) (push-store-f32-16! s16 "HQ_SF" "%c")))
+      (u/push-lines! s17
+        '("HQ_SNEXT:"
+          "  add.s64 %rd17, %rd17, %rd18; bra HQ_QT;"
+          "HQ_FLUSH:"
+          "  @!%p16 bra HQ_END;"
+          "  bar.sync 0;"
+          "  mov.u32 %r36, %r12;"
+          "HQ_FL:"
+          "  setp.ge.s32 %p12, %r36, %r35; @%p12 bra HQ_END;"
+          "  shl.b32 %r37, %r36, 2; add.u32 %r38, %r34, %r37; ld.shared.f32 %f11, [%r38];"
+          "  setp.ne.f32 %p13, %f11, 0f00000000; setp.nan.f32 %p14, %f11, %f11; or.pred %p13, %p13, %p14;"
+          "  cvt.u64.u32 %rd33, %r37; add.s64 %rd33, %rd42, %rd33;"
+          "  @%p13 red.global.add.f32 [%rd33], %f11;"
+          "  add.u32 %r36, %r36, %r15; bra HQ_FL;"
+          "HQ_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 13: alien_pr_hstu_dkv.
+  (def- push-pr-hstu-dkv! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (push-hstu-prologue! sb "alien_pr_hstu_dkv" "HK" '("  .reg .f32 %kv<16>;" "  .reg .f32 %y<16>;")))
+           ((s2 !strbuf)
+            (u/push-lines! s1
+              '("  mov.u32 %r28, %ctaid.x; mul.wide.u32 %rd17, %r28, %r19;"
+                "  mov.u32 %r28, %nctaid.x; mul.wide.u32 %rd18, %r28, %r19;"
+                "HK_KT0:"
+                "  setp.ge.s64 %p12, %rd17, %rd11; @%p12 bra HK_END;"
+                "  cvt.u64.u32 %rd19, %r17; add.s64 %rd19, %rd17, %rd19; setp.lt.s64 %p9, %rd19, %rd11;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd1, %rd21;")))
+           ((s3 !strbuf) (push-load16! s2 "HK_LK" "%p9" "%rd20" "%a"))
+           ((s4 !strbuf)
+            (u/push-ln! s3 "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, %r20; add.s64 %rd20, %rd2, %rd21;"))
+           ((s5 !strbuf) (push-load16! s4 "HK_LV" "%p9" "%rd20" "%b"))
+           ((s6 !strbuf) (push-zero16! s5 "%c"))
+           ((s7 !strbuf) (push-zero16! s6 "%y"))
+           ((s8 !strbuf)
+            (u/push-lines! s7
+              '("  mov.s64 %rd24, 0;"
+                "  @%p3 mov.s64 %rd24, %rd17;"
+                "HK_QT:"
+                "  setp.ge.s64 %p12, %rd24, %rd11; @%p12 bra HK_STORE;"
+                "  bar.sync 0;"
+                "  cvt.u64.u32 %rd25, %r17; add.s64 %rd25, %rd24, %rd25; setp.lt.s64 %p10, %rd25, %rd11;")))
+           ((s9 !strbuf) (push-stage-tile! s8 "HK_LQ" "%rd0" "%r23"))
+           ((s10 !strbuf) (push-stage-tile! s9 "HK_LD" "%rd40" "%r26"))
+           ((s11 !strbuf)
+            (u/push-lines! s10
+              '("  bar.sync 0;"
+                "  sub.s64 %rd28, %rd11, %rd24; min.s64 %rd28, %rd28, %rd16; cvt.u32.u64 %r31, %rd28;"
+                "  mov.u32 %r32, %r40;")))
+           ((s12 !strbuf) (push-bwd-j-head! s11 "HK" t))
+           ((s13 !strbuf)
+            (u/push-lines! s12
+              '("  mul.rn.f32 %f9, %f7, %f1; mul.rn.f32 %f9, %f9, %f8; mul.rn.f32 %f10, %f9, %f0;"
+                "  mul.rn.f32 %f6, %f6, %f1;"
+                "  @%p1 cvt.rn.bf16.f32 %h0, %f6;"
+                "  @%p1 mov.b32 %u4, {%h2, %h0};"
+                "  @%p1 mov.b32 %f6, %u4;"
+                "  @%p1 cvt.rn.bf16.f32 %h0, %f10;"
+                "  @%p1 mov.b32 %u4, {%h2, %h0};"
+                "  @%p1 mov.b32 %f10, %u4;")))
+           ((s14 !strbuf) (push-fma16! s13 "%c" "%f10" "%t"))
+           ((s15 !strbuf) (u/push-ln! s14 "  add.u32 %r33, %r26, %r29;"))
+           ((s16 !strbuf) (push-smem16! s15 nil "%r33" "%t"))
+           ((s17 !strbuf) (push-fma16! s16 "%y" "%f6" "%t"))
+           ((s18 !strbuf)
+            (u/push-lines! s17
+              '("HK_JNEXT:"
+                "  add.u32 %r32, %r32, %r41; bra HK_J;"
+                "HK_KNEXT:"
+                "  add.s64 %rd24, %rd24, %rd16; bra HK_QT;")))
+           ((s19 !strbuf) (push-split-reduce! s18 "HK" t))
+           ((s20 !strbuf)
+            (u/push-lines! s19
+              '("  @!%p24 bra HK_SNEXT;"
+                "  shl.b64 %rd34, %rd6, 2; mul.lo.s64 %rd34, %rd34, %rd12;"
+                "  add.s64 %rd35, %rd5, %rd34;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, 2; add.s64 %rd20, %rd35, %rd21;")))
+           ((s21 !strbuf) (push-store-f32-16! s20 "HK_SK" "%c"))
+           ((s22 !strbuf)
+            (u/push-lines! s21
+              '("  add.s64 %rd35, %rd35, %rd34;"
+                "  add.s64 %rd21, %rd8, %rd19; mad.lo.s64 %rd21, %rd21, %rd12, %rd14; shl.b64 %rd21, %rd21, 2; add.s64 %rd20, %rd35, %rd21;")))
+           ((s23 !strbuf) (push-store-f32-16! s22 "HK_SV" "%y")))
+      (u/push-lines! s23
+        '("HK_SNEXT:"
+          "  add.s64 %rd17, %rd17, %rd18; bra HK_KT0;"
+          "HK_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends all 3 jagged Flash-HSTU kernels (fwd, dq, dkv).
+  (def push-pr-hstu-all! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf) (push-pr-hstu-fwd! sb))
+           ((s2 !strbuf) (push-pr-hstu-dq! s1)))
+      (push-pr-hstu-dkv! s2))))

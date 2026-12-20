@@ -329,9 +329,42 @@
            (acc1 (filter-ptx-arrays fname arrs acc)))
       (discover-static-loop (cdr paths) acc1))))
 
+;; Extracts the composed RT_CUDA_PLAN_RECSYS_PTX array by preprocessing ext/ml/rt_cuda_plan_ops.h with the
+;; generated overlay directory (-DALIEN_ML_HAVE_GENERATED_PTX) and fails closed if the array is absent.
+(def- extract-plan-recsys-overlay ((ext-ml-dir str) (td str) (cc-bin str)) -> (list (tuple str str str)) (!exec)
+  (let* ((src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
+                   "#include \"rt_common.h\"\n"
+                   "#include \"rt_cuda_tbe_fast.h\"\n"
+                   "#include \"rt_cuda_hstu_fast.h\"\n"
+                   "#include \"rt_cuda_topk_fast.h\"\n"
+                   "#include \"rt_cuda_plan_ops.h\"\n"))
+         (res (sh/exec-cmd (list cc-bin "-E" "-P" "-x" "c"
+                                 "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                 (cat "-I" td) (cat "-I" ext-ml-dir) "-")
+                           src)))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "audit-all-ptx-sass: preprocessing rt_cuda_plan_ops.h failed: " (at res 2)))
+      (let* ((arrs (pc/extract-arrays (at res 1)))
+             (found (keep-named-ptx-array "rt_cuda_plan_ops.h" "RT_CUDA_PLAN_RECSYS_PTX" arrs nil)))
+        (if (null found)
+          (error "audit-all-ptx-sass: RT_CUDA_PLAN_RECSYS_PTX missing from rt_cuda_plan_ops.h overlay")
+          found)))))
+
+;; Filters extracted (name . ptx) pairs to the exact target symbol name as #(id header ptx) tuples.
+(def- keep-named-ptx-array ((fname str) (want str) (arrs (list (pair str str))) (acc (list (tuple str str str))))
+    -> (list (tuple str str str))
+  (if (null arrs)
+    (reverse acc)
+    (let* ((p (car arrs))
+           (nm (car p))
+           (ptx (cdr p)))
+      (if (and (equal nm want) (has-version-directive-loop (s/split-lines ptx)))
+        (keep-named-ptx-array fname want (cdr arrs) (cons (vec (cat fname "::" nm) fname ptx) acc))
+        (keep-named-ptx-array fname want (cdr arrs) acc)))))
+
 ;; Emits Pure-Alien build-time PTX overlays into a canonicalized temp directory and extracts their PTX modules.
 ;; Fails closed when ext/ml/kernels/emit_ml_ptx.aln is present but alien-run, temp dir, or emission fails.
-(def- discover-generated-ptx-overlays ((ext-ml-dir str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
+(def- discover-generated-ptx-overlays ((ext-ml-dir str) (cc-bin str)) -> (list (tuple str str str)) (!fs-ro !fs !exec !try)
   (let* ((emit-script (sh/path-join (sh/path-join ext-ml-dir "kernels") "emit_ml_ptx.aln"))
          (repo-root (sh/dirname (sh/dirname ext-ml-dir)))
          (local-ar (sh/path-join repo-root "build/alien-run"))
@@ -357,8 +390,10 @@
                              (if (not (fx= (at res 0) 0))
                                (error (cat "emit_ml_ptx.aln failed: " (at res 2)))
                                (let* ((ents (sys-readdir td))
-                                      (files (if (pairp ents) (walk-c-files-entries td ents nil) nil)))
-                                 (discover-static-loop (s/sort-strings files) nil))))))))
+                                      (files (if (pairp ents) (walk-c-files-entries td ents nil) nil))
+                                      (ov-mods (discover-static-loop (s/sort-strings files) nil))
+                                      (pr-mods (extract-plan-recsys-overlay ext-ml-dir td cc-bin)))
+                                 (append ov-mods pr-mods))))))))
                   (_rm (sh/rm-rf raw-td)))
              (if (and (vecp r) (eq (at r 0) 'ok))
                (at r 1)
@@ -370,7 +405,7 @@
          (raw-files (if (pairp ents) (walk-c-files-entries ext-ml-dir ents nil) nil))
          (sorted-files (s/sort-strings raw-files))
          (static-mods (discover-static-loop sorted-files nil))
-         (gen-mods (discover-generated-ptx-overlays ext-ml-dir))
+         (gen-mods (discover-generated-ptx-overlays ext-ml-dir cc-bin))
          (dyn-mods (extract-decode-variants ext-ml-dir cc-bin)))
     (append static-mods gen-mods dyn-mods)))
 

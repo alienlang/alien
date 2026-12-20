@@ -12,6 +12,7 @@
 (import ml.ops :as ops)
 (import ml.plan_opt_rt :as popt)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import sh :as sh)
 
@@ -96,20 +97,23 @@
                       (if warm as (cons (f64* 0.001 (f64 (fx- t4 t3))) (cons (f64* 0.001 (f64 (fx- t1 t0))) as)))
                       (if warm bs (cons (f64* 0.001 (f64 (fx- t3 t2))) (cons (f64* 0.001 (f64 (fx- t2 t1))) bs)))))))
 
-;; Builds a temporary daemon binary if ALIEN_ML_RT_BIN is unset.
-(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !exec !try)
+;; Builds a temporary daemon binary with Pure-Alien PTX overlays if ALIEN_ML_RT_BIN is unset.
+(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !fs-ro !exec !try)
   (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (if (fx> (len env) 0)
       (cons env nil)
       (let* ((dir (sh/mktemp-dir "cr6w3_bench_rt"))
              (bin (cat dir "/alien-ml-rt"))
-             (r (sh/exec-cmd (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                   "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"
-                                   "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin)
+             (ov (rb/emit-ptx-overlays-into "." dir "all"))
+             (_ov (if (eq (car ov) 'ok) t (progn (sh/rm-rf dir) (error (cat "bench_cr6: " (str (cdr ov)))))))
+             (r (sh/exec-cmd (append (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                           "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread")
+                                     (cdr ov)
+                                     (list "-Iext/ml" "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin))
                              "")))
         (if (fx= (at r 0) 0)
           (cons bin dir)
-          (error (cat "bench_cr6: daemon build failed: " (at r 2))))))))
+          (progn (sh/rm-rf dir) (error (cat "bench_cr6: daemon build failed: " (at r 2)))))))))
 
 ;; Starts a CUDA daemon with ALIEN_ML_PLAN_CGRAPH=1 enabled.
 (def- start-cuda! ((bin str) (wrap-dir str)) -> rt/RtSession (!io !fs !net !exec !try)

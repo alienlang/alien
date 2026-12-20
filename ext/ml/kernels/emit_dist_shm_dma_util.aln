@@ -1,0 +1,643 @@
+;;; ext/ml/kernels/emit_dist_shm_dma_util.aln -- Shared pure PTX helpers for SHM-DMA emitters.
+;;;
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Holds shared line/BF16/
+;;; spin-wait/RMSNorm helpers used by emit_dist_shm_dma.aln to keep every module < 1,000 LOC.
+
+(module emit_dist_shm_dma_util
+  (export push-ln! push-lines! push-bf16-unpack8! push-max-or-add! push-add8!
+          push-scale-lanes! push-pack-bf16x8! push-zc-slot-addr!
+          push-zc-spin-tail! push-zc-p0-wait! push-zc-p2-cta! push-zc-last-cta-done!
+          push-zc-cta-range! push-zc-v4-copy! push-zc-ar-rmsnorm! push-rmsnorm-fb!)
+
+  ;; Appends a single line followed by LF into sb.
+  (def push-ln! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+
+  ;; Appends each string in lines followed by LF into sb in O(N).
+  (def push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
+    (if (null lines)
+      sb
+      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+
+  ;; Appends 4 lines unpacking 4 packed bf16x2 b32 regs w0..w0+3 into 8 f32 regs dst0..7.
+  (def push-bf16-unpack8! ((sb !strbuf) (w0 i64) (dst str) (rlo str) (rhi str) (k i64)) -> !strbuf
+    (if (fx>= k 4)
+      sb
+      (let* ((wk (cat "%w" (str (fx+ w0 k))))
+             (d0 (cat dst (str (fx* k 2))))
+             (d1 (cat dst (str (fx+ (fx* k 2) 1))))
+             (line (cat "  shl.b32 " rlo ", " wk ", 16; mov.b32 " d0 ", " rlo
+                        "; and.b32 " rhi ", " wk ", 0xffff0000; mov.b32 " d1 ", " rhi ";")))
+        (push-bf16-unpack8! (push-ln! sb line) w0 dst rlo rhi (fx+ k 1)))))
+
+  ;; Appends n predicated max/add lines accumulating %b0..%(n-1) into %a0..%(n-1).
+  (def push-max-or-add! ((sb !strbuf) (pred str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((is (str i))
+             (line (cat "  @" pred " max.f32 %a" is ", %a" is ", %b" is
+                        "; @!" pred " add.f32 %a" is ", %a" is ", %b" is ";")))
+        (push-max-or-add! (push-ln! sb line) pred (fx+ i 1) n))))
+
+  ;; Appends 2 lines adding %b0..%b7 into %a0..%a7 (4 lanes per line).
+  (def push-add8! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb
+      '("  add.f32 %a0, %a0, %b0; add.f32 %a1, %a1, %b1; add.f32 %a2, %a2, %b2; add.f32 %a3, %a3, %b3;"
+        "  add.f32 %a4, %a4, %b4; add.f32 %a5, %a5, %b5; add.f32 %a6, %a6, %b6; add.f32 %a7, %a7, %b7;")))
+
+  ;; Appends predicated avg-scale lines multiplying %a0..%(n-1) by %sc (2 lanes per line).
+  (def push-scale-lanes! ((sb !strbuf) (pred str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((i0 (str i))
+             (i1 (str (fx+ i 1)))
+             (line (cat "  @" pred " mul.f32 %a" i0 ", %a" i0 ", %sc; @" pred " mul.f32 %a" i1 ", %a" i1 ", %sc;")))
+        (push-scale-lanes! (push-ln! sb line) pred (fx+ i 2) n))))
+
+  ;; Appends 4 cvt.rn.bf16x2.f32 pack instructions (2-per-line if compact, else 1-per-line).
+  (def push-pack-bf16x8! ((sb !strbuf) (compact bool)) -> !strbuf
+    (if compact
+      (push-lines! sb
+        '("  cvt.rn.bf16x2.f32 %w0, %a1, %a0; cvt.rn.bf16x2.f32 %w1, %a3, %a2;"
+          "  cvt.rn.bf16x2.f32 %w2, %a5, %a4; cvt.rn.bf16x2.f32 %w3, %a7, %a6;"))
+      (push-lines! sb
+        '("  cvt.rn.bf16x2.f32 %w0, %a1, %a0;"
+          "  cvt.rn.bf16x2.f32 %w1, %a3, %a2;"
+          "  cvt.rn.bf16x2.f32 %w2, %a5, %a4;"
+          "  cvt.rn.bf16x2.f32 %w3, %a7, %a6;"))))
+
+  ;; Appends zero-copy slot address computation: dst = %rd3 + (((rk * 2) + %rd11) << 20).
+  (def push-zc-slot-addr! ((sb !strbuf) (dst str) (rk-u32 str) (tmp-u64 str)) -> !strbuf
+    (push-lines! sb
+      (list (cat "  cvt.u64.u32 " tmp-u64 ", " rk-u32 ";")
+            (cat "  shl.b64 " dst ", " tmp-u64 ", 1;")
+            (cat "  add.u64 " dst ", " dst ", %rd11;")
+            (cat "  shl.b64 " dst ", " dst ", 20;")
+            (cat "  add.u64 " dst ", %rd3, " dst ";"))))
+
+  ;; Appends the shared ZC spin-wait + host-abort + timeout + s_abort tail for Phase 0 or Phase 2.
+  (def push-zc-spin-tail! ((sb !strbuf) (pfx str) (need-reg str) (seq-in-rd4 bool)) -> !strbuf
+    (push-lines! sb
+      (append
+        (list (cat pfx "_spin:")
+              "  ld.acquire.sys.global.u64 %rd18, [%rd17];"
+              (cat "  setp.ge.u64 %p3, %rd18, " need-reg ";")
+              (cat "  @%p3 bra " pfx "_next;")
+              "  ld.acquire.sys.global.u32 %r7, [%rd16];"
+              "  setp.ne.u32 %p4, %r7, 0;"
+              (cat "  @%p4 bra " pfx "_ab;")
+              "  setp.eq.u64 %p5, %rd7, 0;"
+              (cat "  @%p5 bra " pfx "_slp;")
+              "  mov.u64 %rd19, %globaltimer;"
+              "  sub.u64 %rd20, %rd19, %rd15;"
+              "  setp.lt.u64 %p5, %rd20, %rd7;"
+              (cat "  @%p5 bra " pfx "_slp;")
+              "  mov.u32 %r8, 1;"
+              "  st.release.sys.global.u32 [%rd16], %r8;"
+              (cat pfx "_ab:")
+              "  mov.u32 %r8, 1;")
+        (if seq-in-rd4
+          '("  add.u64 %rd16, %rd4, 264;")
+          '("  ld.param.u64 %rd16, [p_seq];"
+            "  add.u64 %rd16, %rd16, 264;"))
+        (list "  st.release.gpu.global.u32 [%rd16], %r8;"
+              "  st.shared.u32 [s_abort], %r8;"
+              (cat "  bra " pfx "_bar;")
+              (cat pfx "_slp:")
+              "  nanosleep.u32 64;"
+              (cat "  bra " pfx "_spin;")
+              (cat pfx "_next:")
+              "  add.u32 %r5, %r5, 1;"
+              (cat "  bra " pfx "_peer;")
+              (cat pfx "_bar:")
+              "  bar.sync 0;"
+              "  ld.shared.u32 %r7, [s_abort];"
+              "  setp.ne.u32 %p0, %r7, 0;"
+              "  @%p0 bra L_abort_ret;"))))
+
+  ;; Appends ZC Phase 0: thread-0 GPU-local dev_abort check + wait for zc_rank_dn[q] >= g - 2.
+  (def push-zc-p0-wait! ((sb !strbuf) (seq-in-rd4 bool)) -> !strbuf
+    (let (((sb1 !strbuf)
+           (push-lines! sb
+             (append
+               '("  setp.ne.u32 %p0, %r0, 0;"
+                 "  @%p0 bra L_p0_bar;"
+                 "  st.shared.u32 [s_abort], 0;")
+               (if seq-in-rd4
+                 '("  add.u64 %rd16, %rd4, 264;")
+                 '("  ld.param.u64 %rd16, [p_seq];"
+                   "  add.u64 %rd16, %rd16, 264;"))
+               '("  ld.acquire.gpu.global.u32 %r7, [%rd16];"
+                 "  setp.ne.u32 %p4, %r7, 0;"
+                 "  @%p4 bra L_p0_ab;"
+                 "  setp.le.u64 %p0, %rd10, 2;"
+                 "  @%p0 bra L_p0_bar;"
+                 "  sub.u64 %rd14, %rd10, 2;"
+                 "  mov.u64 %rd15, %globaltimer;"
+                 "  add.u64 %rd16, %rd2, 4096;"
+                 "  mov.u32 %r5, 0;"
+                 "L_p0_peer:"
+                 "  setp.ge.u32 %p1, %r5, %r3;"
+                 "  @%p1 bra L_p0_bar;"
+                 "  setp.eq.u32 %p2, %r5, %r2;"
+                 "  @%p2 bra L_p0_next;"
+                 "  cvt.u64.u32 %rd17, %r5;"
+                 "  shl.b64 %rd17, %rd17, 6;"
+                 "  add.u64 %rd17, %rd17, 20544;"
+                 "  add.u64 %rd17, %rd2, %rd17;")))))
+      (push-zc-spin-tail! sb1 "L_p0" "%rd14" seq-in-rd4)))
+
+  ;; Appends ZC Phase 2 per-CTA arrive + peer spin-wait for zc_ag / zc_red kernels.
+  (def push-zc-p2-cta! ((sb !strbuf)) -> !strbuf
+    (let (((sb1 !strbuf)
+           (push-lines! sb
+             '("  setp.ne.u32 %p0, %r0, 0;"
+               "  @%p0 bra L_p2_bar;"
+               "  shl.b32 %r4, %r1, 3;"
+               "  add.u32 %r6, %r4, %r2;"
+               "  cvt.u64.u32 %rd17, %r6;"
+               "  shl.b64 %rd17, %rd17, 6;"
+               "  add.u64 %rd17, %rd17, 4160;"
+               "  add.u64 %rd17, %rd2, %rd17;"
+               "  st.release.sys.global.u64 [%rd17], %rd10;"
+               "  mov.u64 %rd15, %globaltimer;"
+               "  add.u64 %rd16, %rd2, 4096;"
+               "  mov.u32 %r5, 0;"
+               "L_p2_peer:"
+               "  setp.ge.u32 %p1, %r5, %r3;"
+               "  @%p1 bra L_p2_bar;"
+               "  setp.eq.u32 %p2, %r5, %r2;"
+               "  @%p2 bra L_p2_next;"
+               "  add.u32 %r6, %r4, %r5;"
+               "  cvt.u64.u32 %rd17, %r6;"
+               "  shl.b64 %rd17, %rd17, 6;"
+               "  add.u64 %rd17, %rd17, 4160;"
+               "  add.u64 %rd17, %rd2, %rd17;"))))
+      (push-zc-spin-tail! sb1 "L_p2" "%rd10" nil)))
+
+  ;; Appends ZC last-CTA completion epilogue advancing zc_seq and publishing zc_rank_dn[rank].
+  (def push-zc-last-cta-done! ((sb !strbuf) (seq-in-rd4 bool)) -> !strbuf
+    (push-lines! sb
+      (append
+        '("  bar.sync 0;"
+          "  setp.ne.u32 %p0, %r0, 0;"
+          "  @%p0 bra L_abort_ret;")
+        (if seq-in-rd4
+          '("  add.u64 %rd17, %rd4, 256;")
+          '("  ld.param.u64 %rd17, [p_seq];"
+            "  add.u64 %rd17, %rd17, 256;"))
+        '("  shl.b64 %rd18, %rd11, 2;"
+          "  add.u64 %rd17, %rd17, %rd18;"
+          "  atom.acq_rel.gpu.global.add.u32 %r7, [%rd17], 1;"
+          "  mov.u32 %r8, %nctaid.x;"
+          "  sub.u32 %r8, %r8, 1;"
+          "  setp.ne.u32 %p0, %r7, %r8;"
+          "  @%p0 bra L_abort_ret;"
+          "  st.global.u32 [%rd17], 0;"
+          "  st.global.u64 [%rd4], %rd10;"
+          "  cvt.u64.u32 %rd19, %r2;"
+          "  shl.b64 %rd19, %rd19, 6;"
+          "  add.u64 %rd19, %rd19, 20544;"
+          "  add.u64 %rd19, %rd2, %rd19;"
+          "  st.release.sys.global.u64 [%rd19], %rd10;"
+          "L_abort_ret:"
+          "  ret;"
+          "}"
+          ""))))
+
+  ;; Appends CTA vector slice range computation [rd12, rd13) = bid * nv / nctas .. (bid+1)*nv/nctas.
+  (def push-zc-cta-range! ((sb !strbuf) (nv-reg str)) -> !strbuf
+    (push-lines! sb
+      (list "  mov.u32 %r14, %nctaid.x;"
+            "  cvt.u64.u32 %rd23, %r14;"
+            (cat "  mul.lo.u64 %rd12, %rd8, " nv-reg ";")
+            "  div.u64 %rd12, %rd12, %rd23;"
+            "  add.u64 %rd13, %rd8, 1;"
+            (cat "  mul.lo.u64 %rd13, %rd13, " nv-reg ";")
+            "  div.u64 %rd13, %rd13, %rd23;")))
+
+  ;; Appends a 16-byte strided vector copy loop over [rd12, rd13) from src to dst.
+  (def push-zc-v4-copy! ((sb !strbuf) (lbl str) (done-lbl str) (pred str) (src str) (dst str)) -> !strbuf
+    (push-lines! sb
+      (list "  cvt.u64.u32 %rd17, %r0;"
+            "  add.u64 %rd18, %rd12, %rd17;"
+            (cat lbl ":")
+            (cat "  setp.ge.u64 " pred ", %rd18, %rd13;")
+            (cat "  @" pred " bra " done-lbl ";")
+            "  shl.b64 %rd19, %rd18, 4;"
+            (cat "  add.u64 %rd20, " src ", %rd19;")
+            "  ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd20];"
+            (cat "  add.u64 %rd21, " dst ", %rd19;")
+            "  st.global.v4.b32 [%rd21], {%w0, %w1, %w2, %w3};"
+            "  add.u64 %rd18, %rd18, 256;"
+            (cat "  bra " lbl ";"))))
+
+  ;; Appends one BF16-rounded rank 0..W-1 sum + optional residual add block for zc_ar_rmsnorm.
+  (def- push-rn-q-reduce! ((sb !strbuf) (qpfx str) (nores-lbl str)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (push-lines! sb
+              (list "  mov.u32 %r9, 0;"
+                    (cat qpfx ":")
+                    "  setp.ge.u32 %p2, %r9, %r3;"
+                    (cat "  @%p2 bra " qpfx "end;")
+                    "  setp.eq.u32 %p3, %r9, %r2;"
+                    "  @%p3 add.u64 %rd20, %rd0, %rd19;"
+                    (cat "  @%p3 bra " qpfx "ld;"))))
+           ((sb2 !strbuf) (push-zc-slot-addr! sb1 "%rd20" "%r9" "%rd20"))
+           ((sb3 !strbuf)
+            (push-lines! sb2
+              (list "  add.u64 %rd20, %rd20, %rd19;"
+                    (cat qpfx "ld:")
+                    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];")))
+           ((sb4 !strbuf) (push-bf16-unpack8! sb3 4 "%b" "%r14" "%r15" 0))
+           ((sb5 !strbuf)
+            (push-lines! sb4
+              (list "  setp.eq.u32 %p4, %r9, 0;"
+                    "  @%p4 mov.f32 %a0, %b0; @%p4 mov.f32 %a1, %b1; @%p4 mov.f32 %a2, %b2; @%p4 mov.f32 %a3, %b3;"
+                    "  @%p4 mov.f32 %a4, %b4; @%p4 mov.f32 %a5, %b5; @%p4 mov.f32 %a6, %b6; @%p4 mov.f32 %a7, %b7;"
+                    (cat "  @%p4 bra " qpfx "nxt;"))))
+           ((sb6 !strbuf) (push-add8! sb5))
+           ((sb7 !strbuf)
+            (push-lines! sb6
+              (list (cat qpfx "nxt:")
+                    "  add.u32 %r9, %r9, 1;"
+                    (cat "  bra " qpfx ";")
+                    (cat qpfx "end:"))))
+           ((sb8 !strbuf) (push-pack-bf16x8! sb7 t))
+           ((sb9 !strbuf) (push-bf16-unpack8! sb8 0 "%a" "%r14" "%r15" 0))
+           ((sb10 !strbuf)
+            (push-lines! sb9
+              (list (cat "  @!%p7 bra " nores-lbl ";")
+                    "  add.u64 %rd20, %rd25, %rd19;"
+                    "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];")))
+           ((sb11 !strbuf) (push-bf16-unpack8! sb10 4 "%b" "%r14" "%r15" 0)))
+      (push-add8! sb11)))
+
+  ;; Appends 256-thread warp-butterfly RMS reduction (ss -> inv_rms in %inv).
+  (def- push-warp-rms-red! ((sb !strbuf) (lbl-pfx str) (cols-reg str) (r-a str) (r-b str) (r-c str) (r-d str) (compact bool)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (push-lines! sb
+              (list (cat lbl-pfx "_red:")
+                    "  shfl.sync.bfly.b32 %ft0, %ss, 16, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %ss, 8, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %ss, 4, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %ss, 2, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;"
+                    "  shfl.sync.bfly.b32 %ft0, %ss, 1, 31, 0xffffffff; add.f32 %ss, %ss, %ft0;")))
+           ((sb2 !strbuf)
+            (if compact
+              (push-lines! sb1
+                (list (cat "  and.b32 " r-a ", %r0, 31; shr.u32 " r-b ", %r0, 5; setp.eq.u32 %p1, " r-a ", 0; @!%p1 bra " lbl-pfx "_wb;")
+                      (cat "  shl.b32 " r-c ", " r-b ", 2; mov.u32 " r-d ", s_warp; add.u32 " r-c ", " r-c ", " r-d "; st.shared.f32 [" r-c "], %ss;")
+                      (cat lbl-pfx "_wb:")
+                      (cat "  bar.sync 0; setp.ne.u32 %p1, %r0, 0; @%p1 bra " lbl-pfx "_ib;")
+                      (cat "  mov.u32 " r-d ", s_warp; ld.shared.f32 %ss, [" r-d "];")))
+              (push-lines! sb1
+                (list (cat "  and.b32 " r-a ", %r0, 31;")
+                      (cat "  shr.u32 " r-b ", %r0, 5;")
+                      (cat "  setp.eq.u32 %p1, " r-a ", 0;")
+                      (cat "  @!%p1 bra " lbl-pfx "_wb;")
+                      (cat "  shl.b32 " r-c ", " r-b ", 2;")
+                      (cat "  mov.u32 " r-d ", s_warp;")
+                      (cat "  add.u32 " r-c ", " r-c ", " r-d ";")
+                      (cat "  st.shared.f32 [" r-c "], %ss;")
+                      (cat lbl-pfx "_wb:")
+                      "  bar.sync 0;"
+                      "  setp.ne.u32 %p1, %r0, 0;"
+                      (cat "  @%p1 bra " lbl-pfx "_ib;")
+                      (cat "  mov.u32 " r-d ", s_warp;")
+                      (cat "  ld.shared.f32 %ss, [" r-d "];")))))
+           ((sb3 !strbuf)
+            (push-lines! sb2
+              (list (cat "  ld.shared.f32 %ft0, [" r-d "+4]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+8]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+12]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+16]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+20]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+24]; add.f32 %ss, %ss, %ft0;")
+                    (cat "  ld.shared.f32 %ft0, [" r-d "+28]; add.f32 %ss, %ss, %ft0;")))))
+      (if compact
+        (push-lines! sb3
+          (list (cat "  cvt.rn.f32.u64 %ft0, " cols-reg "; div.rn.f32 %ss, %ss, %ft0; add.f32 %ss, %ss, %eps;")
+                "  sqrt.rn.f32 %ft0, %ss; rcp.rn.f32 %inv, %ft0;"
+                "  st.shared.f32 [s_inv], %inv;"
+                (cat lbl-pfx "_ib:")
+                "  bar.sync 0; ld.shared.f32 %inv, [s_inv];"))
+        (push-lines! sb3
+          (list (cat "  cvt.rn.f32.u64 %ft0, " cols-reg ";")
+                "  div.rn.f32 %ss, %ss, %ft0;"
+                "  add.f32 %ss, %ss, %eps;"
+                "  sqrt.rn.f32 %ft0, %ss;"
+                "  rcp.rn.f32 %inv, %ft0;"
+                "  st.shared.f32 [s_inv], %inv;"
+                (cat lbl-pfx "_ib:")
+                "  bar.sync 0;"
+                "  ld.shared.f32 %inv, [s_inv];")))))
+
+  ;; Appends 8-lane sum-of-squares FMA accumulation into %ss.
+  (def- push-ss-fma8! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb
+      '("  fma.rn.f32 %ss, %a0, %a0, %ss; fma.rn.f32 %ss, %a1, %a1, %ss;"
+        "  fma.rn.f32 %ss, %a2, %a2, %ss; fma.rn.f32 %ss, %a3, %a3, %ss;"
+        "  fma.rn.f32 %ss, %a4, %a4, %ss; fma.rn.f32 %ss, %a5, %a5, %ss;"
+        "  fma.rn.f32 %ss, %a6, %a6, %ss; fma.rn.f32 %ss, %a7, %a7, %ss;")))
+
+  ;; Appends 8-lane RMSNorm scale-by-inv-and-weight (%a0..7 *= %inv * %b0..7) + compact pack.
+  (def- push-rms-norm-pack8! ((sb !strbuf)) -> !strbuf
+    (let (((sb1 !strbuf)
+           (push-lines! sb
+             '("  mul.f32 %a0, %a0, %inv; mul.f32 %a0, %a0, %b0; mul.f32 %a1, %a1, %inv; mul.f32 %a1, %a1, %b1;"
+               "  mul.f32 %a2, %a2, %inv; mul.f32 %a2, %a2, %b2; mul.f32 %a3, %a3, %inv; mul.f32 %a3, %a3, %b3;"
+               "  mul.f32 %a4, %a4, %inv; mul.f32 %a4, %a4, %b4; mul.f32 %a5, %a5, %inv; mul.f32 %a5, %a5, %b5;"
+               "  mul.f32 %a6, %a6, %inv; mul.f32 %a6, %a6, %b6; mul.f32 %a7, %a7, %inv; mul.f32 %a7, %a7, %b7;"))))
+      (push-pack-bf16x8! sb1 t)))
+
+  ;; Appends Phases 0-2 of alien_dma_zc_ar_rmsnorm_bf16 (setup, abort/wait, flat push, rank arrive).
+  (def- push-zc-ar-rms-p012! ((sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf)
+            (push-lines! sb
+              '(".visible .entry alien_dma_zc_ar_rmsnorm_bf16("
+                "  .param .u64 p_in,"
+                "  .param .u64 p_res,"
+                "  .param .u64 p_w,"
+                "  .param .u64 p_out,"
+                "  .param .u64 p_ctl,"
+                "  .param .u64 p_zbase,"
+                "  .param .u64 p_seq,"
+                "  .param .u64 p_rows,"
+                "  .param .u64 p_cols,"
+                "  .param .u32 p_rank,"
+                "  .param .u32 p_world,"
+                "  .param .f32 p_eps,"
+                "  .param .u64 p_tmo"
+                ") {"
+                "  .shared .align 4 .u32 s_abort;"
+                "  .shared .align 4 .f32 s_warp[8];"
+                "  .shared .align 4 .f32 s_inv;"
+                "  .shared .align 16 .b8 s_row[32768];"
+                "  .reg .pred %p<9>;"
+                "  .reg .u32 %r<22>;"
+                "  .reg .b32 %w<8>;"
+                "  .reg .f32 %a<8>, %b<8>, %ss, %inv, %eps, %ft<4>;"
+                "  .reg .u64 %rd<32>;"
+                "  mov.u32 %r0, %tid.x;"
+                "  mov.u32 %r1, %ctaid.x;"
+                "  ld.param.u64 %rd0, [p_in];"
+                "  ld.param.u64 %rd25, [p_res];"
+                "  ld.param.u64 %rd26, [p_w];"
+                "  ld.param.u64 %rd1, [p_out];"
+                "  ld.param.u64 %rd2, [p_ctl];"
+                "  ld.param.u64 %rd3, [p_zbase];"
+                "  ld.param.u64 %rd4, [p_seq];"
+                "  ld.param.u64 %rd5, [p_rows];"
+                "  ld.param.u64 %rd6, [p_cols];"
+                "  ld.param.u32 %r2, [p_rank];"
+                "  ld.param.u32 %r3, [p_world];"
+                "  ld.param.f32 %eps, [p_eps];"
+                "  ld.param.u64 %rd7, [p_tmo];"
+                "  ld.global.u64 %rd10, [%rd4];"
+                "  add.u64 %rd10, %rd10, 1;"
+                "  and.b64 %rd11, %rd10, 1;")))
+           ((sb2 !strbuf) (push-zc-p0-wait! sb1 t))
+           ((sb3 !strbuf) (push-zc-slot-addr! sb2 "%rd15" "%r2" "%rd14"))
+           ((sb4 !strbuf)
+            (push-lines! sb3
+              '("  shr.b64 %rd27, %rd6, 3;"
+                "  shl.b64 %rd28, %rd6, 1;"
+                "  mul.lo.u64 %rd29, %rd5, %rd27;"
+                "  mov.u32 %r14, %nctaid.x;"
+                "  cvt.u64.u32 %rd23, %r14;"
+                "  cvt.u64.u32 %rd8, %r1;"
+                "  mul.lo.u64 %rd12, %rd8, %rd29;"
+                "  div.u64 %rd12, %rd12, %rd23;"
+                "  add.u64 %rd13, %rd8, 1;"
+                "  mul.lo.u64 %rd13, %rd13, %rd29;"
+                "  div.u64 %rd13, %rd13, %rd23;")))
+           ((sb5 !strbuf) (push-zc-v4-copy! sb4 "L_wr_vec" "L_wr_done" "%p1" "%rd0" "%rd15"))
+           ((sb6 !strbuf)
+            (push-lines! sb5
+              '("L_wr_done:"
+                "  bar.sync 0;"
+                "  setp.ne.u32 %p0, %r0, 0;"
+                "  @%p0 bra L_p2_bar;"
+                "  add.u64 %rd17, %rd4, 272;"
+                "  atom.acq_rel.gpu.add.u32 %r4, [%rd17], 1;"
+                "  sub.u32 %r6, %r14, 1;"
+                "  setp.eq.u32 %p1, %r4, %r6;"
+                "  @!%p1 bra L_p2_wait;"
+                "  st.global.u32 [%rd17], 0;"
+                "  cvt.u64.u32 %rd17, %r2;"
+                "  shl.b64 %rd17, %rd17, 6;"
+                "  add.u64 %rd17, %rd17, 4160;"
+                "  add.u64 %rd17, %rd2, %rd17;"
+                "  st.release.sys.global.u64 [%rd17], %rd10;"
+                "L_p2_wait:"
+                "  mov.u64 %rd15, %globaltimer;"
+                "  add.u64 %rd16, %rd2, 4096;"
+                "  mov.u32 %r5, 0;"
+                "L_p2_peer:"
+                "  setp.ge.u32 %p1, %r5, %r3;"
+                "  @%p1 bra L_p2_bar;"
+                "  cvt.u64.u32 %rd17, %r5;"
+                "  shl.b64 %rd17, %rd17, 6;"
+                "  add.u64 %rd17, %rd17, 4160;"
+                "  add.u64 %rd17, %rd2, %rd17;"))))
+      (push-zc-spin-tail! sb6 "L_p2" "%rd10" t)))
+
+  ;; Appends alien_dma_zc_ar_rmsnorm_bf16 (fused ZC AllReduce + Residual + RMSNorm).
+  (def push-zc-ar-rmsnorm! ((sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (push-zc-ar-rms-p012! sb))
+           ((sb2 !strbuf)
+            (push-lines! sb1
+              '("  setp.ne.u64 %p7, %rd25, 0;"
+                "  setp.le.u64 %p8, %rd6, 8192;"
+                "  cvt.u64.u32 %rd24, %r1;"
+                "L_rn_row:"
+                "  setp.ge.u64 %p0, %rd24, %rd5;"
+                "  @%p0 bra L_rn_done;"
+                "  mul.lo.u64 %rd29, %rd24, %rd28;"
+                "  mov.f32 %ss, 0f00000000;"
+                "  cvt.u64.u32 %rd18, %r0;"
+                "L_rn_p1:"
+                "  setp.ge.u64 %p1, %rd18, %rd27;"
+                "  @%p1 bra L_rn_red;"
+                "  shl.b64 %rd19, %rd18, 4;"
+                "  add.u64 %rd19, %rd19, %rd29;")))
+           ((sb3 !strbuf) (push-rn-q-reduce! sb2 "L_rn_q" "L_rn_nores"))
+           ((sb4 !strbuf) (push-ln! sb3 "L_rn_nores:"))
+           ((sb5 !strbuf) (push-ss-fma8! sb4))
+           ((sb6 !strbuf)
+            (push-lines! sb5
+              '("  @!%p8 bra L_rn_p1n;"
+                "  cvt.u32.u64 %r16, %rd18;"
+                "  shl.b32 %r16, %r16, 5;"
+                "  mov.u32 %r17, s_row;"
+                "  add.u32 %r16, %r16, %r17;"
+                "  st.shared.v4.f32 [%r16], {%a0, %a1, %a2, %a3};"
+                "  st.shared.v4.f32 [%r16+16], {%a4, %a5, %a6, %a7};"
+                "L_rn_p1n:"
+                "  add.u64 %rd18, %rd18, 256;"
+                "  bra L_rn_p1;")))
+           ((sb7 !strbuf) (push-warp-rms-red! sb6 "L_rn" "%rd6" "%r14" "%r15" "%r16" "%r17" nil))
+           ((sb8 !strbuf)
+            (push-lines! sb7
+              '("  cvt.u64.u32 %rd18, %r0;"
+                "L_rn_p2:"
+                "  setp.ge.u64 %p1, %rd18, %rd27;"
+                "  @%p1 bra L_rn_rnxt;"
+                "  shl.b64 %rd21, %rd18, 4;"
+                "  add.u64 %rd19, %rd21, %rd29;"
+                "  @!%p8 bra L_rn_recomp;"
+                "  cvt.u32.u64 %r16, %rd18;"
+                "  shl.b32 %r16, %r16, 5;"
+                "  mov.u32 %r17, s_row;"
+                "  add.u32 %r16, %r16, %r17;"
+                "  ld.shared.v4.f32 {%a0, %a1, %a2, %a3}, [%r16];"
+                "  ld.shared.v4.f32 {%a4, %a5, %a6, %a7}, [%r16+16];"
+                "  bra L_rn_w;"
+                "L_rn_recomp:")))
+           ((sb9 !strbuf) (push-rn-q-reduce! sb8 "L_rn_q2" "L_rn_w"))
+           ((sb10 !strbuf)
+            (push-lines! sb9
+              '("L_rn_w:"
+                "  add.u64 %rd20, %rd26, %rd21;"
+                "  ld.global.nc.v4.b32 {%w4, %w5, %w6, %w7}, [%rd20];")))
+           ((sb11 !strbuf) (push-bf16-unpack8! sb10 4 "%b" "%r14" "%r15" 0))
+           ((sb12 !strbuf) (push-rms-norm-pack8! sb11))
+           ((sb13 !strbuf)
+            (push-lines! sb12
+              '("  add.u64 %rd22, %rd1, %rd19;"
+                "  st.global.v4.b32 [%rd22], {%w0, %w1, %w2, %w3};"
+                "  add.u64 %rd18, %rd18, 256;"
+                "  bra L_rn_p2;"
+                "L_rn_rnxt:"
+                "  bar.sync 0;"
+                "  add.u64 %rd24, %rd24, %rd23;"
+                "  bra L_rn_row;"
+                "L_rn_done:"))))
+      (push-zc-last-cta-done! sb13 t)))
+
+  ;; Appends entry header, abort gate, and parameter loads for standalone BF16 RMSNorm fallback.
+  (def- push-rmsnorm-fb-prolog! ((sb !strbuf)) -> !strbuf
+    (push-lines! sb
+      '(".visible .entry alien_dma_rmsnorm_bf16("
+        "  .param .u64 p_in,"
+        "  .param .u64 p_res,"
+        "  .param .u64 p_w,"
+        "  .param .u64 p_out,"
+        "  .param .u64 p_rows,"
+        "  .param .u64 p_cols,"
+        "  .param .f32 p_eps,"
+        "  .param .u64 p_abort,"
+        "  .param .u32 p_abort_exp"
+        ") {"
+        "  .shared .align 4 .f32 s_warp[8];"
+        "  .shared .align 4 .f32 s_inv;"
+        "  .shared .align 4 .u32 s_fb_ab;"
+        "  .shared .align 16 .b8 s_row[32768];"
+        "  .reg .pred %p<6>;"
+        "  .reg .u32 %r<16>;"
+        "  .reg .b32 %w<8>;"
+        "  .reg .f32 %a<8>, %b<8>, %ss, %inv, %eps, %ft<4>;"
+        "  .reg .u64 %rd<24>;"
+        "  mov.u32 %r0, %tid.x;"
+        "  ld.param.u64 %rd20, [p_abort];"
+        "  ld.param.u32 %r14, [p_abort_exp];"
+        "  setp.eq.u64 %p0, %rd20, 0;"
+        "  @%p0 bra L_fb_go;"
+        "  setp.ne.u32 %p0, %r0, 0;"
+        "  @%p0 bra L_fb_ab_bar;"
+        "  ld.acquire.sys.global.u32 %r15, [%rd20];"
+        "  setp.ne.u32 %p1, %r15, %r14;"
+        "  selp.u32 %r15, 1, 0, %p1;"
+        "  st.shared.u32 [s_fb_ab], %r15;"
+        "L_fb_ab_bar:"
+        "  bar.sync 0;"
+        "  ld.shared.u32 %r15, [s_fb_ab];"
+        "  setp.ne.u32 %p0, %r15, 0;"
+        "  @%p0 bra L_fb_done;"
+        "L_fb_go:"
+        "  mov.u32 %r1, %ctaid.x;"
+        "  mov.u32 %r2, %nctaid.x;"
+        "  ld.param.u64 %rd0, [p_in];"
+        "  ld.param.u64 %rd1, [p_res];"
+        "  ld.param.u64 %rd2, [p_w];"
+        "  ld.param.u64 %rd3, [p_out];"
+        "  ld.param.u64 %rd4, [p_rows];"
+        "  ld.param.u64 %rd5, [p_cols];"
+        "  ld.param.f32 %eps, [p_eps];"
+        "  shr.b64 %rd6, %rd5, 3;"
+        "  shl.b64 %rd7, %rd5, 1;"
+        "  setp.ne.u64 %p4, %rd1, 0;"
+        "  setp.le.u64 %p5, %rd5, 8192;"
+        "  cvt.u64.u32 %rd8, %r1;"
+        "  cvt.u64.u32 %rd9, %r2;")))
+
+  ;; Appends standalone single-GPU BF16 optional-Residual + RMSNorm fallback kernel.
+  (def push-rmsnorm-fb! ((sb !strbuf)) -> !strbuf
+    (let* (((sb0 !strbuf) (push-rmsnorm-fb-prolog! sb))
+           ((sb1 !strbuf)
+            (push-lines! sb0
+              '("L_fb_row:"
+                "  setp.ge.u64 %p0, %rd8, %rd4;"
+                "  @%p0 bra L_fb_done;"
+                "  mul.lo.u64 %rd10, %rd8, %rd7;"
+                "  mov.f32 %ss, 0f00000000;"
+                "  cvt.u64.u32 %rd11, %r0;"
+                "L_fb_p1:"
+                "  setp.ge.u64 %p1, %rd11, %rd6;"
+                "  @%p1 bra L_fb_red;"
+                "  shl.b64 %rd12, %rd11, 4;"
+                "  add.u64 %rd12, %rd12, %rd10;"
+                "  add.u64 %rd13, %rd0, %rd12;"
+                "  ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd13];")))
+           ((sb2 !strbuf) (push-bf16-unpack8! sb1 0 "%a" "%r4" "%r5" 0))
+           ((sb3 !strbuf)
+            (push-lines! sb2
+              '("  @!%p4 bra L_fb_nr;"
+                "  add.u64 %rd13, %rd1, %rd12;"
+                "  ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];")))
+           ((sb4 !strbuf) (push-bf16-unpack8! sb3 4 "%b" "%r4" "%r5" 0))
+           ((sb5 !strbuf) (push-add8! sb4))
+           ((sb6 !strbuf) (push-ln! sb5 "L_fb_nr:"))
+           ((sb7 !strbuf) (push-ss-fma8! sb6))
+           ((sb8 !strbuf)
+            (push-lines! sb7
+              '("  @!%p5 bra L_fb_p1n;"
+                "  cvt.u32.u64 %r6, %rd11; shl.b32 %r6, %r6, 5; mov.u32 %r7, s_row; add.u32 %r6, %r6, %r7;"
+                "  st.shared.v4.f32 [%r6], {%a0, %a1, %a2, %a3}; st.shared.v4.f32 [%r6+16], {%a4, %a5, %a6, %a7};"
+                "L_fb_p1n:"
+                "  add.u64 %rd11, %rd11, 256; bra L_fb_p1;")))
+           ((sb9 !strbuf) (push-warp-rms-red! sb8 "L_fb" "%rd5" "%r4" "%r5" "%r6" "%r7" t))
+           ((sb10 !strbuf)
+            (push-lines! sb9
+              '("  cvt.u64.u32 %rd11, %r0;"
+                "L_fb_p2:"
+                "  setp.ge.u64 %p1, %rd11, %rd6; @%p1 bra L_fb_rnxt;"
+                "  shl.b64 %rd15, %rd11, 4; add.u64 %rd12, %rd15, %rd10;"
+                "  @!%p5 bra L_fb_ldin;"
+                "  cvt.u32.u64 %r6, %rd11; shl.b32 %r6, %r6, 5; mov.u32 %r7, s_row; add.u32 %r6, %r6, %r7;"
+                "  ld.shared.v4.f32 {%a0, %a1, %a2, %a3}, [%r6]; ld.shared.v4.f32 {%a4, %a5, %a6, %a7}, [%r6+16];"
+                "  bra L_fb_w;"
+                "L_fb_ldin:"
+                "  add.u64 %rd13, %rd0, %rd12; ld.global.v4.b32 {%w0, %w1, %w2, %w3}, [%rd13];")))
+           ((sb11 !strbuf) (push-bf16-unpack8! sb10 0 "%a" "%r4" "%r5" 0))
+           ((sb12 !strbuf)
+            (push-lines! sb11
+              '("  @!%p4 bra L_fb_w;"
+                "  add.u64 %rd13, %rd1, %rd12; ld.global.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];")))
+           ((sb13 !strbuf) (push-bf16-unpack8! sb12 4 "%b" "%r4" "%r5" 0))
+           ((sb14 !strbuf) (push-add8! sb13))
+           ((sb15 !strbuf)
+            (push-lines! sb14
+              '("L_fb_w:"
+                "  add.u64 %rd13, %rd2, %rd15; ld.global.nc.v4.b32 {%w4, %w5, %w6, %w7}, [%rd13];")))
+           ((sb16 !strbuf) (push-bf16-unpack8! sb15 4 "%b" "%r4" "%r5" 0))
+           ((sb17 !strbuf) (push-rms-norm-pack8! sb16)))
+      (push-lines! sb17
+        '("  add.u64 %rd14, %rd3, %rd12; st.global.v4.b32 [%rd14], {%w0, %w1, %w2, %w3};"
+          "  add.u64 %rd11, %rd11, 256; bra L_fb_p2;"
+          "L_fb_rnxt:"
+          "  bar.sync 0; add.u64 %rd8, %rd8, %rd9; bra L_fb_row;"
+          "L_fb_done:"
+          "  ret;"
+          "}")))))
