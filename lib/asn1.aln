@@ -795,10 +795,28 @@
   (struct (PlanCtx a) (c i64) (tag i64) (cdepth i64) (bytes-orig i64) (nodes-orig i64) (raw-kids a))
   ;; Saved sibling progress of an enclosing constructed node while planning a nested child.
   (struct (PlanFrame a) (ctx (PlanCtx a)) (lb i64) (ln i64) (rem a) (cur a) (acc (list Plan)))
+  ;; Materialize validated DerView nodes into Der up to depth d for universal EXTERNAL/PDV/CHARACTER STRING schema checks.
+  (def- (schema-mat-node a) ((v a) (d i64)) -> (? Der)
+    (cond
+      ((shape? v '__struct_asn1/derview 2)
+       (if (fx< (view-root-word v) 0) nil
+         (let ((s (str (slot v 1)))) (decode-bounded s (len s) 128 200000 nil))))
+      ((not (shape? v '__struct_asn1/der 4)) nil)
+      (t (let ((p (slot v 3)))
+           (if (or (stringp p) (null p) (fx<= d 0)) (cast v)
+             (let ((ks (schema-mat-list (cast p) (fx- d 1) nil)))
+               (if (null ks) nil (make-der (slot v 1) (slot v 2) ks))))))))
+  ;; Materialize a validated child list for universal EXTERNAL/PDV/CHARACTER STRING schema checks.
+  (def- (schema-mat-list a) ((xs (list a)) (d i64) (acc (list Der))) -> (? (list Der))
+    (if (null xs) (reverse acc)
+      (let ((m (schema-mat-node (car xs) d)))
+        (if (null m) nil (schema-mat-list (cdr xs) d (cons m acc))))))
   ;; Finalize one constructed PlanCtx once all children have been validated and sized.
   (def- (finish-plan-ctx a) ((ctx (PlanCtx a)) (b i64) (n i64) (cs (list Plan)) (fields bool)) -> (? Plan)
     (let ((c (planctx-c ctx)) (tag (planctx-tag ctx)))
-      (if (bad-constructed? c tag (cast (planctx-raw-kids ctx)))
+      (if (and (fx= c 0) (not (or (fx= tag 16) (fx= tag 17)))
+               (let ((ks (schema-mat-list (cast (planctx-raw-kids ctx)) 2 nil)))
+                 (or (null ks) (bad-constructed? c tag ks))))
         nil
         (let* ((orig-b (planctx-bytes-orig ctx))
                (content (fx- (fx- orig-b 2) b))
@@ -862,6 +880,12 @@
                          (stk2 (if (null ctx) stk (cons (make-planframe (cast ctx) lb ln rem cur acc) stk))))
                     (plan-loop 0 nv (fx- depth 1) lb2 ln2 fields nil c2 lb2 ln2 nt nv nil stk2))))))
            (t nil))))
+      ((and (fx> depth 0) (fx>= bytes 2) (fx> nodes 0) (shape? v '__struct_asn1/derview 2))
+       (if (fx< (view-root-word v) 0) nil
+         (let* (((s str) (cast (slot v 1))) (n (len s)))
+           (if (fx> n bytes) nil
+             (let ((d (decode-bounded s n depth nodes nil)))
+               (if (null d) nil (plan-loop 0 (cast d) depth bytes nodes fields res ctx lb ln rem cur acc stk)))))))
       (t nil)))
   ;; Validate and size a subtree before emitting with O(1) call stack.
   (def- (plan-node a) ((v a) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (? Plan)
@@ -982,6 +1006,13 @@
                        (cond ((fx= np -2) s1) ((fx< np 0) (sb-invalid s1))
                              ((fx>= spk 0) (view-enc-loop s s1 (i32-vec-set stk (fx- nsp 1) spk) np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp)))
                              (t (view-enc-loop s s1 stk np neo (fx+ (fxand (fx- sp-lim 262144) -512) nsp))))))))))))))
+  ;; Out-of-line cold fallback for DerView encoding (fields mode or universal EXTERNAL/PDV schemas); rejects high-tag root.
+  (def- encode-view-cold ((s str) (n i64) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (r/Option str)
+    (if (fx= (fxand (byte s 0) 31) 31) (r/None)
+      (let ((d (decode-bounded s n 128 200000 nil)))
+        (if (null d) (r/None)
+          (let ((p (plan-node d depth bytes nodes fields)))
+            (if (null p) (r/None) (r/Some (strbuf-to-str (emit-plan p (strbuf-new (plan-size p)))))))))))
   ;; Validate and re-serialize a DerView into a fresh exact-sized !strbuf with zero-copy freeze.
   (def- (encode-view-bounded a) ((v a) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (r/Option str)
     (let ((raw (slot v 1)))
@@ -989,21 +1020,14 @@
         (let* (((s str) (cast raw)) (n (len s)))
           (cond
             ((or (fx< n 2) (fx> n bytes) (fx> n 65535)) (r/None))
-            (fields
-             (let ((d (decode-bounded s n 128 200000 nil)))
-               (if (null d) (r/None)
-                 (let ((p (plan-node d depth bytes nodes t)))
-                   (if (null p) (r/None) (r/Some (strbuf-to-str (emit-plan p (strbuf-new (plan-size p))))))))))
+            (fields (encode-view-cold s n depth bytes nodes t))
             (t (let* (((sb !strbuf) (view-enc-loop s (strbuf-new (fx+ n 8)) (i32-vec-make 24 0) 0 n
                                                    (fxor (fxshl (fx* depth 3) 9) (fxshl nodes 18))))
                       (out (strbuf-to-str sb)))
                  (cond
                    ((fx>= (len out) 2) (r/Some out))
                    ((fx= (len out) 1) (r/None))
-                   (t (let ((d (decode-bounded s n 128 200000 nil)))
-                        (if (null d) (r/None)
-                          (let ((p (plan-node d depth bytes nodes nil)))
-                            (if (null p) (r/None) (r/Some (strbuf-to-str (emit-plan p (strbuf-new (plan-size p))))))))))))))))))
+                   (t (encode-view-cold s n depth bytes nodes nil))))))))))
   ;; Enforce expansion budgets before allocating the output buffer; DerView validates and streams linearly with zero Plan allocs.
   (def- (encode-bounded a) ((v a) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (r/Option str)
     (cond
