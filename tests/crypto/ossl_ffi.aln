@@ -1,0 +1,1866 @@
+;;; tests/crypto/ossl_ffi.aln -- Pure-Alien FFI bindings to OpenSSL 3.5+ libcrypto.so.3.
+;;; Used exclusively by tests/crypto/diff_*.aln differential oracles (linked via `--link-exe ... --link-lib crypto`).
+;;; Zero C shims, zero Python; every OpenSSL context and scratch buffer is freed before return.
+
+(module ossl_ffi
+  (export ossl-version-num ossl-version-str ossl-has-cipher ossl-has-pkey-alg
+          ossl-digest ossl-xof ossl-sha512-zeros ossl-hmac ossl-pbkdf2-sha256 ossl-poly1305
+          ossl-aead-seal ossl-aead-open ossl-aes-ecb ossl-aes-cbc-pkcs7-enc ossl-aes-cbc-pkcs7-dec
+          ossl-chacha20-xor ossl-x25519-pub ossl-x25519
+          ossl-ed25519-pub ossl-ed25519-sign ossl-ed25519-verify
+          ossl-p256-sign ossl-p256-verify
+          ossl-hy-keygen ossl-hy-encaps ossl-hy-decaps ossl-pkey-free
+          c-truncate-file c-getenv-str ossl-euid
+          ossl-entry-ok-p ossl-walk-entries ossl-check-entries
+          ossl-safe-exe-for-uid-home-p ossl-safe-exe-for-uid-p
+          ossl-open-exe-path ossl-open-tool ossl-open-openssl ossl-open-qemu ossl-close-exe
+          ossl-exec-exe ossl-exec-exe-timeout ossl-exec-exe-timeout-fallback ossl-must-exec-exe ossl-exe-has-kems
+          ossl-find-tool ossl-find-openssl ossl-find-qemu)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import diff_util :as u)
+
+  ;; POSIX / Linux libc bindings (--link-exe safe, non-variadic, zero-fork path verification + pinned execveat)
+  (extern-c c-truncate "truncate" ((path c-str) (length i64)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-openat2 "__openat_2" ((dirfd i32) (path c-str) (oflag i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-statx "statx" ((dirfd i32) (path c-str) (flags i32) (mask u32) (buf c-ptr)) -> i32)
+  (extern-c c-fstatfs "fstatfs" ((fd i32) (buf c-ptr)) -> i32)
+  (extern-c c-readlinkat "readlinkat" ((dirfd i32) (path c-str) (buf c-ptr) (bufsiz u64)) -> i64)
+  (extern-c c-faccessat "faccessat" ((dirfd i32) (path c-str) (mode i32) (flags i32)) -> i32)
+  (extern-c c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-setpgid "setpgid" ((pid i32) (pgid i32)) -> i32)
+  (extern-c c-dup "dup" ((oldfd i32)) -> i32)
+  (extern-c c-dup2 "dup2" ((oldfd i32) (newfd i32)) -> i32)
+  (extern-c c-dup3 "dup3" ((oldfd i32) (newfd i32) (flags i32)) -> i32)
+  (extern-c c-execveat "execveat" ((dirfd i32) (path c-str) (argv c-ptr) (envp c-ptr) (flags i32)) -> i32)
+  (extern-c c-exit-raw "_exit" ((code i32)) -> void)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+  (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+  (extern-c c-waitid "waitid" ((idtype i32) (id u32) (infop c-ptr) (options i32)) -> i32)
+  (extern-c c-syscall2 "syscall" ((nr i64) (a1 i64) (a2 i64)) -> i64)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+  ;; OpenSSL version, error queue, & memory
+  (extern-c c-ossl-ver-num "OpenSSL_version_num" () -> u64)
+  (extern-c c-ossl-ver-str "OpenSSL_version" ((t i32)) -> c-ptr)
+  (extern-c c-err-clear "ERR_clear_error" () -> void)
+  (extern-c c-err-get "ERR_get_error" () -> u64)
+  (extern-c c-err-str-n "ERR_error_string_n" ((e u64) (buf c-ptr) (len u64)) -> void)
+  (extern-c c-crypto-free "CRYPTO_free" ((p c-ptr) (file c-ptr) (line i32)) -> void)
+
+  ;; EVP_MD / XOF / PBKDF2
+  (extern-c c-evp-sha256 "EVP_sha256" () -> c-ptr)
+  (extern-c c-evp-sha384 "EVP_sha384" () -> c-ptr)
+  (extern-c c-evp-sha512 "EVP_sha512" () -> c-ptr)
+  (extern-c c-evp-sha3-224 "EVP_sha3_224" () -> c-ptr)
+  (extern-c c-evp-sha3-256 "EVP_sha3_256" () -> c-ptr)
+  (extern-c c-evp-sha3-384 "EVP_sha3_384" () -> c-ptr)
+  (extern-c c-evp-sha3-512 "EVP_sha3_512" () -> c-ptr)
+  (extern-c c-evp-shake128 "EVP_shake128" () -> c-ptr)
+  (extern-c c-evp-shake256 "EVP_shake256" () -> c-ptr)
+  (extern-c c-evp-blake2b512 "EVP_blake2b512" () -> c-ptr)
+  (extern-c c-evp-digest "EVP_Digest" ((data c-ptr) (cnt u64) (md c-ptr) (sz c-ptr) (ty c-ptr) (impl c-ptr)) -> i32)
+  (extern-c c-evp-md-ctx-new "EVP_MD_CTX_new" () -> c-ptr)
+  (extern-c c-evp-md-ctx-free "EVP_MD_CTX_free" ((ctx c-ptr)) -> void)
+  (extern-c c-evp-digest-init "EVP_DigestInit_ex" ((ctx c-ptr) (ty c-ptr) (impl c-ptr)) -> i32)
+  (extern-c c-evp-digest-update "EVP_DigestUpdate" ((ctx c-ptr) (d c-ptr) (cnt u64)) -> i32)
+  (extern-c c-evp-digest-final "EVP_DigestFinal_ex" ((ctx c-ptr) (md c-ptr) (s c-ptr)) -> i32)
+  (extern-c c-evp-digest-final-xof "EVP_DigestFinalXOF" ((ctx c-ptr) (md c-ptr) (n u64)) -> i32)
+  (extern-c c-pbkdf2 "PKCS5_PBKDF2_HMAC"
+    ((pass c-ptr) (passlen i32) (salt c-ptr) (saltlen i32) (iter i32) (digest c-ptr) (keylen i32) (out c-ptr)) -> i32)
+
+  ;; EVP_MAC (HMAC, Poly1305)
+  (extern-c c-evp-mac-fetch "EVP_MAC_fetch" ((libctx c-ptr) (alg c-str) (props c-ptr)) -> c-ptr)
+  (extern-c c-evp-mac-free "EVP_MAC_free" ((mac c-ptr)) -> void)
+  (extern-c c-evp-mac-ctx-new "EVP_MAC_CTX_new" ((mac c-ptr)) -> c-ptr)
+  (extern-c c-evp-mac-ctx-free "EVP_MAC_CTX_free" ((ctx c-ptr)) -> void)
+  (extern-c c-evp-mac-init "EVP_MAC_init" ((ctx c-ptr) (key c-ptr) (keylen u64) (params c-ptr)) -> i32)
+  (extern-c c-evp-mac-update "EVP_MAC_update" ((ctx c-ptr) (data c-ptr) (datalen u64)) -> i32)
+  (extern-c c-evp-mac-final "EVP_MAC_final" ((ctx c-ptr) (out c-ptr) (outl c-ptr) (outsize u64)) -> i32)
+
+  ;; EVP_CIPHER
+  (extern-c c-evp-cipher-fetch "EVP_CIPHER_fetch" ((libctx c-ptr) (alg c-str) (props c-ptr)) -> c-ptr)
+  (extern-c c-evp-cipher-free "EVP_CIPHER_free" ((c c-ptr)) -> void)
+  (extern-c c-evp-cipher-ctx-new "EVP_CIPHER_CTX_new" () -> c-ptr)
+  (extern-c c-evp-cipher-ctx-free "EVP_CIPHER_CTX_free" ((ctx c-ptr)) -> void)
+  (extern-c c-evp-aes-128-gcm "EVP_aes_128_gcm" () -> c-ptr)
+  (extern-c c-evp-aes-256-gcm "EVP_aes_256_gcm" () -> c-ptr)
+  (extern-c c-evp-aes-128-ecb "EVP_aes_128_ecb" () -> c-ptr)
+  (extern-c c-evp-aes-256-ecb "EVP_aes_256_ecb" () -> c-ptr)
+  (extern-c c-evp-aes-256-cbc "EVP_aes_256_cbc" () -> c-ptr)
+  (extern-c c-evp-chacha20 "EVP_chacha20" () -> c-ptr)
+  (extern-c c-evp-chacha20-poly1305 "EVP_chacha20_poly1305" () -> c-ptr)
+  (extern-c c-evp-enc-init "EVP_EncryptInit_ex" ((ctx c-ptr) (ty c-ptr) (impl c-ptr) (key c-ptr) (iv c-ptr)) -> i32)
+  (extern-c c-evp-enc-upd "EVP_EncryptUpdate" ((ctx c-ptr) (out c-ptr) (outl c-ptr) (in c-ptr) (inl i32)) -> i32)
+  (extern-c c-evp-enc-fin "EVP_EncryptFinal_ex" ((ctx c-ptr) (out c-ptr) (outl c-ptr)) -> i32)
+  (extern-c c-evp-dec-init "EVP_DecryptInit_ex" ((ctx c-ptr) (ty c-ptr) (impl c-ptr) (key c-ptr) (iv c-ptr)) -> i32)
+  (extern-c c-evp-dec-upd "EVP_DecryptUpdate" ((ctx c-ptr) (out c-ptr) (outl c-ptr) (in c-ptr) (inl i32)) -> i32)
+  (extern-c c-evp-dec-fin "EVP_DecryptFinal_ex" ((ctx c-ptr) (out c-ptr) (outl c-ptr)) -> i32)
+  (extern-c c-evp-ctrl "EVP_CIPHER_CTX_ctrl" ((ctx c-ptr) (ty i32) (arg i32) (ptr c-ptr)) -> i32)
+
+  ;; EVP_PKEY / OSSL_PARAM_BLD / BN
+  (extern-c c-pkey-new-raw-priv "EVP_PKEY_new_raw_private_key" ((ty i32) (e c-ptr) (priv c-ptr) (len u64)) -> c-ptr)
+  (extern-c c-pkey-new-raw-pub "EVP_PKEY_new_raw_public_key" ((ty i32) (e c-ptr) (pub c-ptr) (len u64)) -> c-ptr)
+  (extern-c c-pkey-get-raw-pub "EVP_PKEY_get_raw_public_key" ((pk c-ptr) (pub c-ptr) (len c-ptr)) -> i32)
+  (extern-c c-pkey-free "EVP_PKEY_free" ((pk c-ptr)) -> void)
+  (extern-c c-pkey-ctx-new "EVP_PKEY_CTX_new" ((pk c-ptr) (e c-ptr)) -> c-ptr)
+  (extern-c c-pkey-ctx-new-name "EVP_PKEY_CTX_new_from_name" ((libctx c-ptr) (name c-str) (props c-ptr)) -> c-ptr)
+  (extern-c c-pkey-ctx-new-pkey "EVP_PKEY_CTX_new_from_pkey" ((libctx c-ptr) (pk c-ptr) (props c-ptr)) -> c-ptr)
+  (extern-c c-pkey-ctx-free "EVP_PKEY_CTX_free" ((ctx c-ptr)) -> void)
+  (extern-c c-pkey-derive-init "EVP_PKEY_derive_init" ((ctx c-ptr)) -> i32)
+  (extern-c c-pkey-derive-peer "EVP_PKEY_derive_set_peer" ((ctx c-ptr) (peer c-ptr)) -> i32)
+  (extern-c c-pkey-derive "EVP_PKEY_derive" ((ctx c-ptr) (key c-ptr) (keylen c-ptr)) -> i32)
+  (extern-c c-digest-sign-init "EVP_DigestSignInit" ((ctx c-ptr) (pctx c-ptr) (ty c-ptr) (e c-ptr) (pk c-ptr)) -> i32)
+  (extern-c c-digest-sign "EVP_DigestSign" ((ctx c-ptr) (sig c-ptr) (siglen c-ptr) (tbs c-ptr) (tbslen u64)) -> i32)
+  (extern-c c-digest-verify-init "EVP_DigestVerifyInit" ((ctx c-ptr) (pctx c-ptr) (ty c-ptr) (e c-ptr) (pk c-ptr)) -> i32)
+  (extern-c c-digest-verify "EVP_DigestVerify" ((ctx c-ptr) (sig c-ptr) (siglen u64) (tbs c-ptr) (tbslen u64)) -> i32)
+  (extern-c c-pkey-kg-init "EVP_PKEY_keygen_init" ((ctx c-ptr)) -> i32)
+  (extern-c c-pkey-gen "EVP_PKEY_generate" ((ctx c-ptr) (ppk c-ptr)) -> i32)
+  (extern-c c-pkey-get1-pub "EVP_PKEY_get1_encoded_public_key" ((pk c-ptr) (ppub c-ptr)) -> u64)
+  (extern-c c-pkey-fromdata-init "EVP_PKEY_fromdata_init" ((ctx c-ptr)) -> i32)
+  (extern-c c-pkey-fromdata "EVP_PKEY_fromdata" ((ctx c-ptr) (ppk c-ptr) (sel i32) (params c-ptr)) -> i32)
+  (extern-c c-pkey-encap-init "EVP_PKEY_encapsulate_init" ((ctx c-ptr) (params c-ptr)) -> i32)
+  (extern-c c-pkey-encap "EVP_PKEY_encapsulate" ((ctx c-ptr) (w c-ptr) (wl c-ptr) (s c-ptr) (sl c-ptr)) -> i32)
+  (extern-c c-pkey-decap-init "EVP_PKEY_decapsulate_init" ((ctx c-ptr) (params c-ptr)) -> i32)
+  (extern-c c-pkey-decap "EVP_PKEY_decapsulate" ((ctx c-ptr) (s c-ptr) (sl c-ptr) (w c-ptr) (wl u64)) -> i32)
+  (extern-c c-pbld-new "OSSL_PARAM_BLD_new" () -> c-ptr)
+  (extern-c c-pbld-free "OSSL_PARAM_BLD_free" ((b c-ptr)) -> void)
+  (extern-c c-pbld-utf8 "OSSL_PARAM_BLD_push_utf8_string" ((b c-ptr) (k c-ptr) (v c-ptr) (sz u64)) -> i32)
+  (extern-c c-pbld-octet "OSSL_PARAM_BLD_push_octet_string" ((b c-ptr) (k c-ptr) (v c-ptr) (sz u64)) -> i32)
+  (extern-c c-pbld-bn "OSSL_PARAM_BLD_push_BN" ((b c-ptr) (k c-ptr) (bn c-ptr)) -> i32)
+  (extern-c c-pbld-to-param "OSSL_PARAM_BLD_to_param" ((b c-ptr)) -> c-ptr)
+  (extern-c c-param-free "OSSL_PARAM_free" ((p c-ptr)) -> void)
+  (extern-c c-bn-bin2bn "BN_bin2bn" ((s c-ptr) (len i32) (ret c-ptr)) -> c-ptr)
+  (extern-c c-bn-free "BN_free" ((bn c-ptr)) -> void)
+
+  ;; Allocate a native buffer of at least 1 byte containing s (returns (cons ptr alloc-size)).
+  (def- alloc-str ((src str)) -> (pair int i64) !ffi
+    (let* ((n (len src))
+           (cap (if (fx> n 0) n 1))
+           (p (ffi-alloc-buf cap)))
+      (if (fx> n 0) (ffi-write-bytes p cap src) 0)
+      (cons p cap)))
+
+  ;; Allocate a NUL-terminated C string buffer (ffi-alloc-buf returns zeroed memory) for OSSL_PARAM_BLD lifetime safety.
+  (def- alloc-cstr ((src str)) -> (pair int i64) !ffi
+    (let* ((n (len src))
+           (cap (fx+ n 1))
+           (p (ffi-alloc-buf cap)))
+      (if (fx> n 0) (ffi-write-bytes p cap src) 0)
+      (cons p cap)))
+
+  ;; Free a buffer pair returned by alloc-str or alloc-cstr.
+  (def- free-str ((bp (pair int i64))) -> nil !ffi
+    (progn (ffi-free-buf (car bp) (cdr bp)) nil))
+
+  ;; Narrow an exact integer proven within fixnum range to i64.
+  (def- to-i64 ((x int)) -> i64
+    (if (fixnump x) x (error "ossl_ffi: expected fixnum")))
+
+  ;; Read a 32-bit unsigned integer written to a zeroed 8-byte little-endian buffer.
+  (def- read-u32-le ((p int)) -> i64 !ffi
+    (to-i64 (u64-and (ffi-read-u64 p 0) 4294967295)))
+
+  ;; Read a size_t written to an 8-byte buffer and narrow to i64.
+  (def- read-sz ((p int)) -> i64 !ffi
+    (to-i64 (ffi-read-u64 p 0)))
+
+  ;; Truncate path to size bytes (sparse file creation via POSIX truncate(2)).
+  (def c-truncate-file ((path str) (size i64)) -> i64 !ffi
+    (c-truncate path size))
+
+  ;; Return OpenSSL numeric version (e.g. 0x30500090 for 3.5.9).
+  (def ossl-version-num () -> int !ffi
+    (c-ossl-ver-num))
+
+  ;; Return OpenSSL human-readable version string.
+  (def ossl-version-str () -> str !ffi
+    (let ((p (c-ossl-ver-str 0)))
+      (if (ffi-ptr-null? p) "" (let ((s (ffi-read-cstr p 256))) (if (null s) "" s)))))
+
+  ;; Drain OpenSSL's thread error queue into a readable string (empty string when no errors were queued).
+  (def- drain-err-loop ((acc str) (left i64)) -> str !ffi
+    (if (fx<= left 0)
+      acc
+      (let ((e (c-err-get)))
+        (if (= e 0)
+          acc
+          (let* ((buf (ffi-alloc-buf 256))
+                 (_ (c-err-str-n e buf 256))
+                 (raw (ffi-read-cstr buf 256))
+                 (msg (if (null raw) "" raw)))
+            (ffi-free-buf buf 256)
+            (drain-err-loop (if (equal acc "") msg (cat acc "; " msg)) (fx- left 1)))))))
+
+  ;; Drain all pending OpenSSL error queue entries into a single diagnostic string.
+  (def- ossl-drain-errors () -> str !ffi
+    (drain-err-loop "" 32))
+
+  ;; Format one OpenSSL numeric error code using ERR_error_string_n.
+  (def- fmt-err-code ((e int)) -> str !ffi
+    (let* ((buf (ffi-alloc-buf 256))
+           (_ (c-err-str-n e buf 256))
+           (raw (ffi-read-cstr buf 256))
+           (msg (if (null raw) "" raw)))
+      (ffi-free-buf buf 256)
+      (cat (str e) ":" msg)))
+
+  ;; Verify every entry in OpenSSL's error queue has exact packed numeric error code want-code (library + reason).
+  ;; Returns (cons t "") only when at least 1 entry was queued and EVERY entry equaled want-code; else (cons nil diag).
+  (def- ossl-errors-code-loop ((want-code int) (seen bool) (all-ok bool) (diag str) (left i64)) -> (pair bool str) !ffi
+    (if (fx<= left 0)
+      (cons nil (cat diag "; error queue exceeded 32 entries"))
+      (let ((e (c-err-get)))
+        (if (= e 0)
+          (if (and seen all-ok) (cons t "") (cons nil diag))
+          (let* ((ok1 (= e want-code))
+                 (nd (if ok1 diag (let ((m (fmt-err-code e))) (if (equal diag "") m (cat diag "; " m))))))
+            (ossl-errors-code-loop want-code t (and all-ok ok1) nd (fx- left 1)))))))
+
+  ;; Check whether every queued OpenSSL error entry equals exact numeric ERR_PACK code want-code.
+  (def- ossl-errors-only-code? ((want-code int)) -> (pair bool str) !ffi
+    (ossl-errors-code-loop want-code nil t "" 32))
+
+  ;; True when OpenSSL libcrypto can fetch named cipher (e.g. "AES-256-GCM-SIV").
+  ;; Returns nil only when every queued error is exact ERR_PACK(ERR_LIB_EVP=6, ERR_R_UNSUPPORTED=0x8010c) = 0x0308010C (50856204).
+  (def ossl-has-cipher ((name str)) -> bool !ffi
+    (let* ((_ec (c-err-clear))
+           (c (c-evp-cipher-fetch (ffi-null-ptr) name (ffi-null-ptr))))
+      (if (not (ffi-ptr-null? c))
+        (progn (c-evp-cipher-free c) t)
+        (let ((chk (ossl-errors-only-code? 50856204)))
+          (if (car chk)
+            nil
+            (error (cat "ossl_ffi: EVP_CIPHER_fetch(" name ") internal/config failure: " (cdr chk))))))))
+
+  ;; Check whether OpenSSL's provider supports a named EVP_PKEY/KEM algorithm (e.g. "X25519MLKEM768").
+  ;; Returns nil only when every queued error is exact ERR_PACK(ERR_LIB_EVP=6, ERR_R_UNSUPPORTED=0x8010c) = 0x0308010C (50856204).
+  (def ossl-has-pkey-alg ((name str)) -> bool !ffi
+    (let* ((_ec (c-err-clear))
+           (ctx (c-pkey-ctx-new-name (ffi-null-ptr) name (ffi-null-ptr))))
+      (if (not (ffi-ptr-null? ctx))
+        (progn (c-pkey-ctx-free ctx) t)
+        (let ((chk (ossl-errors-only-code? 50856204)))
+          (if (car chk)
+            nil
+            (error (cat "ossl_ffi: EVP_PKEY_CTX_new_from_name(" name ") internal/config failure: " (cdr chk))))))))
+
+  ;; Resolve digest name to (cons EVP_MD* outlen).
+  (def- resolve-md ((alg str)) -> (pair int i64) !ffi
+    (cond
+      ((equal alg "sha256") (cons (c-evp-sha256) 32))
+      ((equal alg "sha384") (cons (c-evp-sha384) 48))
+      ((equal alg "sha512") (cons (c-evp-sha512) 64))
+      ((equal alg "sha3-224") (cons (c-evp-sha3-224) 28))
+      ((equal alg "sha3-256") (cons (c-evp-sha3-256) 32))
+      ((equal alg "sha3-384") (cons (c-evp-sha3-384) 48))
+      ((equal alg "sha3-512") (cons (c-evp-sha3-512) 64))
+      ((equal alg "blake2b512") (cons (c-evp-blake2b512) 64))
+      (t (error (cat "ossl_ffi: unknown digest " alg)))))
+
+  ;; Compute fixed-length message digest via OpenSSL EVP_Digest.
+  (def ossl-digest ((alg str) (msg str)) -> str !ffi
+    (let* ((mp (resolve-md alg))
+           (inb (alloc-str msg))
+           (outp (ffi-alloc-buf 64))
+           (szp (ffi-alloc-buf 8))
+           (rc (c-evp-digest (car inb) (len msg) outp szp (car mp) (ffi-null-ptr)))
+           (n (read-u32-le szp))
+           (ok (and (fx= rc 1) (fx= n (cdr mp))))
+           (res (if ok (ffi-read-str outp n) "")))
+      (free-str inb)
+      (ffi-free-buf outp 64)
+      (ffi-free-buf szp 8)
+      (if ok res (error (cat "ossl_ffi: EVP_Digest failed for " alg)))))
+
+  ;; Compute variable-length SHAKE128/SHAKE256 XOF output via EVP_DigestFinalXOF.
+  (def ossl-xof ((alg str) (msg str) (outlen i64)) -> str !ffi
+    (if (fx= outlen 0)
+      ""
+      (let* ((md (cond ((equal alg "shake128") (c-evp-shake128))
+                       ((equal alg "shake256") (c-evp-shake256))
+                       (t (error (cat "ossl_ffi: unknown xof " alg)))))
+             (ctx (c-evp-md-ctx-new))
+             (inb (alloc-str msg))
+             (outp (ffi-alloc-buf outlen))
+             (ok (and (not (ffi-ptr-null? ctx))
+                      (fx= (c-evp-digest-init ctx md (ffi-null-ptr)) 1)
+                      (or (fx= (len msg) 0) (fx= (c-evp-digest-update ctx (car inb) (len msg)) 1))
+                      (fx= (c-evp-digest-final-xof ctx outp outlen) 1)))
+             (res (if ok (ffi-read-str outp outlen) "")))
+        (if (not (ffi-ptr-null? ctx)) (c-evp-md-ctx-free ctx) nil)
+        (free-str inb)
+        (ffi-free-buf outp outlen)
+        (if ok res (error (cat "ossl_ffi: XOF failed for " alg))))))
+
+  ;; Stream nzeros zero bytes into an open EVP_MD_CTX in 1 MiB chunks.
+  (def- stream-zeros-loop ((ctx int) (zbuf int) (chunk i64) (rem i64)) -> bool !ffi
+    (if (fx<= rem 0)
+      t
+      (let ((k (if (fx< rem chunk) rem chunk)))
+        (if (fx= (c-evp-digest-update ctx zbuf k) 1)
+          (stream-zeros-loop ctx zbuf chunk (fx- rem k))
+          nil))))
+
+  ;; Compute SHA-512(prefix || 0x00^nzeros || suffix) using streaming EVP_DigestUpdate.
+  (def ossl-sha512-zeros ((prefix str) (nzeros i64) (suffix str)) -> str !ffi
+    (let* ((chunk 1048576)
+           (ctx (c-evp-md-ctx-new))
+           (pb (alloc-str prefix))
+           (sb (alloc-str suffix))
+           (zb (ffi-alloc-buf chunk))
+           (outp (ffi-alloc-buf 64))
+           (szp (ffi-alloc-buf 8))
+           (ok (and (not (ffi-ptr-null? ctx))
+                    (fx= (c-evp-digest-init ctx (c-evp-sha512) (ffi-null-ptr)) 1)
+                    (or (fx= (len prefix) 0) (fx= (c-evp-digest-update ctx (car pb) (len prefix)) 1))
+                    (stream-zeros-loop ctx zb chunk nzeros)
+                    (or (fx= (len suffix) 0) (fx= (c-evp-digest-update ctx (car sb) (len suffix)) 1))
+                    (fx= (c-evp-digest-final ctx outp szp) 1)))
+           (res (if ok (ffi-read-str outp 64) "")))
+      (if (not (ffi-ptr-null? ctx)) (c-evp-md-ctx-free ctx) nil)
+      (free-str pb)
+      (free-str sb)
+      (ffi-free-buf zb chunk)
+      (ffi-free-buf outp 64)
+      (ffi-free-buf szp 8)
+      (if ok res (error "ossl_ffi: ossl-sha512-zeros failed"))))
+
+  ;; Compute HMAC with named OpenSSL digest (e.g. "SHA256", "SHA512", "BLAKE2B512") via EVP_MAC.
+  (def ossl-hmac ((dig str) (key str) (msg str)) -> str !ffi
+    (let* ((mac (c-evp-mac-fetch (ffi-null-ptr) "HMAC" (ffi-null-ptr)))
+           (ctx (if (ffi-ptr-null? mac) (ffi-null-ptr) (c-evp-mac-ctx-new mac)))
+           (bld (c-pbld-new))
+           (dk-c (alloc-cstr "digest"))
+           (dv-c (alloc-cstr dig))
+           (push-ok (and (not (ffi-ptr-null? bld)) (fx= (c-pbld-utf8 bld (car dk-c) (car dv-c) 0) 1)))
+           (params (if push-ok (c-pbld-to-param bld) (ffi-null-ptr)))
+           (kb (alloc-str key))
+           (mb (alloc-str msg))
+           (outp (ffi-alloc-buf 64))
+           (szp (ffi-alloc-buf 8))
+           (ok (and (not (ffi-ptr-null? ctx))
+                    (not (ffi-ptr-null? params))
+                    (fx= (c-evp-mac-init ctx (car kb) (len key) params) 1)
+                    (or (fx= (len msg) 0) (fx= (c-evp-mac-update ctx (car mb) (len msg)) 1))
+                    (fx= (c-evp-mac-final ctx outp szp 64) 1)))
+           (n (if ok (read-sz szp) 0))
+           (res (if ok (ffi-read-str outp n) "")))
+      (if (not (ffi-ptr-null? params)) (c-param-free params) nil)
+      (if (not (ffi-ptr-null? bld)) (c-pbld-free bld) nil)
+      (free-str dk-c)
+      (free-str dv-c)
+      (if (not (ffi-ptr-null? ctx)) (c-evp-mac-ctx-free ctx) nil)
+      (if (not (ffi-ptr-null? mac)) (c-evp-mac-free mac) nil)
+      (free-str kb)
+      (free-str mb)
+      (ffi-free-buf outp 64)
+      (ffi-free-buf szp 8)
+      (if ok res (error (cat "ossl_ffi: EVP_MAC HMAC failed for " dig)))))
+
+  ;; Compute PBKDF2-HMAC-SHA256 via OpenSSL PKCS5_PBKDF2_HMAC.
+  (def ossl-pbkdf2-sha256 ((pwd str) (salt str) (iters i64) (dklen i64)) -> str !ffi
+    (let* ((pb (alloc-str pwd))
+           (sb (alloc-str salt))
+           (outp (ffi-alloc-buf (if (fx> dklen 0) dklen 1)))
+           (rc (c-pbkdf2 (car pb) (len pwd) (car sb) (len salt) iters (c-evp-sha256) dklen outp))
+           (res (if (fx= rc 1) (ffi-read-str outp dklen) "")))
+      (free-str pb)
+      (free-str sb)
+      (ffi-free-buf outp (if (fx> dklen 0) dklen 1))
+      (if (fx= rc 1) res (error "ossl_ffi: PKCS5_PBKDF2_HMAC failed"))))
+
+  ;; Compute one-shot RFC 8439 Poly1305 tag via OpenSSL EVP_MAC.
+  (def ossl-poly1305 ((key str) (msg str)) -> str !ffi
+    (if (not (fx= (len key) 32))
+      (error (cat "ossl_ffi: POLY1305 requires 32-byte key, got " (str (len key))))
+      (let* ((mac (c-evp-mac-fetch (ffi-null-ptr) "POLY1305" (ffi-null-ptr)))
+             (ctx (if (ffi-ptr-null? mac) (ffi-null-ptr) (c-evp-mac-ctx-new mac)))
+             (kb (alloc-str key))
+             (mb (alloc-str msg))
+             (outp (ffi-alloc-buf 16))
+             (szp (ffi-alloc-buf 8))
+             (ok (and (not (ffi-ptr-null? ctx))
+                      (fx= (c-evp-mac-init ctx (car kb) (len key) (ffi-null-ptr)) 1)
+                      (or (fx= (len msg) 0) (fx= (c-evp-mac-update ctx (car mb) (len msg)) 1))
+                      (fx= (c-evp-mac-final ctx outp szp 16) 1)))
+             (res (if ok (ffi-read-str outp 16) "")))
+        (if (not (ffi-ptr-null? ctx)) (c-evp-mac-ctx-free ctx) nil)
+        (if (not (ffi-ptr-null? mac)) (c-evp-mac-free mac) nil)
+        (free-str kb)
+        (free-str mb)
+        (ffi-free-buf outp 16)
+        (ffi-free-buf szp 8)
+        (if ok res (error "ossl_ffi: POLY1305 failed")))))
+
+  ;; Resolve AEAD cipher name to (cons EVP_CIPHER* needs-free-bool).
+  (def- resolve-aead ((alg str)) -> (pair int bool) !ffi
+    (cond
+      ((equal alg "aes-128-gcm") (cons (c-evp-aes-128-gcm) nil))
+      ((equal alg "aes-256-gcm") (cons (c-evp-aes-256-gcm) nil))
+      ((equal alg "chacha20-poly1305") (cons (c-evp-chacha20-poly1305) nil))
+      ((equal alg "aes-256-gcm-siv") (cons (c-evp-cipher-fetch (ffi-null-ptr) "AES-256-GCM-SIV" (ffi-null-ptr)) t))
+      (t (error (cat "ossl_ffi: unknown AEAD " alg)))))
+
+  ;; Validate AEAD key and nonce lengths before passing fixed-width buffers into OpenSSL EVP.
+  (def- check-aead-sizes! ((alg str) (key str) (nonce str)) -> bool
+    (let ((ek (if (equal alg "aes-128-gcm") 16 32)))
+      (cond
+        ((not (fx= (len key) ek))
+         (error (cat "ossl_ffi: " alg " requires " (str ek) "-byte key, got " (str (len key)))))
+        ((and (or (equal alg "aes-256-gcm-siv") (equal alg "chacha20-poly1305")) (not (fx= (len nonce) 12)))
+         (error (cat "ossl_ffi: " alg " requires 12-byte nonce, got " (str (len nonce)))))
+        ((fx< (len nonce) 1)
+         (error (cat "ossl_ffi: " alg " requires non-empty nonce")))
+        (t t))))
+
+  ;; Encrypt and authenticate with OpenSSL AEAD ("aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "aes-256-gcm-siv").
+  ;; Returns ct || tag16, or nil if cipher unavailable (e.g. AES-256-GCM-SIV provider absent).
+  (def ossl-aead-seal ((alg str) (key str) (nonce str) (aad str) (pt str)) -> (? str) !ffi
+    (let* ((_sz (check-aead-sizes! alg key nonce))
+           (cp (resolve-aead alg))
+           (ciph (car cp))
+           (siv (equal alg "aes-256-gcm-siv")))
+      (if (ffi-ptr-null? ciph)
+        nil
+        (let ((ctx (c-evp-cipher-ctx-new)))
+          (if (ffi-ptr-null? ctx)
+            (progn (if (cdr cp) (c-evp-cipher-free ciph) nil) (error "ossl_ffi: EVP_CIPHER_CTX_new failed"))
+            (let* ((kb (alloc-str key))
+                   (nb (alloc-str nonce))
+                   (ab (alloc-str aad))
+                   (pb (alloc-str pt))
+                   (ocap (fx+ (len pt) 32))
+                   (outp (ffi-alloc-buf ocap))
+                   (tagp (ffi-alloc-buf 16))
+                   (l1p (ffi-alloc-buf 8))
+                   (l2p (ffi-alloc-buf 8))
+                   (init-ok (if siv
+                              (fx= (c-evp-enc-init ctx ciph (ffi-null-ptr) (car kb) (car nb)) 1)
+                              (and (fx= (c-evp-enc-init ctx ciph (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr)) 1)
+                                   (fx= (c-evp-ctrl ctx 9 (len nonce) (ffi-null-ptr)) 1)
+                                   (fx= (c-evp-enc-init ctx (ffi-null-ptr) (ffi-null-ptr) (car kb) (car nb)) 1))))
+                   (aad-ok (and init-ok
+                                (or (fx= (len aad) 0)
+                                    (fx= (c-evp-enc-upd ctx (ffi-null-ptr) l1p (car ab) (len aad)) 1))))
+                   (_z (ffi-write-i64 l1p 0 0))
+                   (pt-ok (and aad-ok
+                               (if (or siv (fx> (len pt) 0))
+                                 (fx= (c-evp-enc-upd ctx outp l1p (car pb) (len pt)) 1)
+                                 t)))
+                   (n1 (if pt-ok (read-u32-le l1p) 0))
+                   (fin-ok (and pt-ok
+                                (fx= (c-evp-enc-fin ctx (if (fx> n1 0) (ffi-ptr-add outp n1) outp) l2p) 1)))
+                   (n2 (if fin-ok (read-u32-le l2p) 0))
+                   (tag-ok (and fin-ok (fx= (c-evp-ctrl ctx 16 16 tagp) 1)))
+                   (res (if tag-ok (cat (ffi-read-str outp (fx+ n1 n2)) (ffi-read-str tagp 16)) nil)))
+              (c-evp-cipher-ctx-free ctx)
+              (if (cdr cp) (c-evp-cipher-free ciph) nil)
+              (free-str kb)
+              (free-str nb)
+              (free-str ab)
+              (free-str pb)
+              (ffi-free-buf outp ocap)
+              (ffi-free-buf tagp 16)
+              (ffi-free-buf l1p 8)
+              (ffi-free-buf l2p 8)
+              (if (null res) (error (cat "ossl_ffi: AEAD seal failed for " alg)) res)))))))
+
+  ;; Decrypt and verify tag with OpenSSL AEAD; returns plaintext or nil on tag rejection.
+  ;; Raises on oracle infrastructure failures (bad key/IV width, missing cipher, null ctx).
+  (def ossl-aead-open ((alg str) (key str) (nonce str) (aad str) (ct-tag str)) -> (? str) !ffi
+    (let* ((_sz (check-aead-sizes! alg key nonce))
+           (cp (resolve-aead alg))
+           (ciph (car cp))
+           (siv (equal alg "aes-256-gcm-siv")))
+      (cond
+        ((ffi-ptr-null? ciph) (error (cat "ossl_ffi: AEAD cipher unavailable for " alg)))
+        ((fx< (len ct-tag) 16)
+         (progn (if (cdr cp) (c-evp-cipher-free ciph) nil) nil))
+        (t
+         (let ((ctx (c-evp-cipher-ctx-new)))
+           (if (ffi-ptr-null? ctx)
+             (progn (if (cdr cp) (c-evp-cipher-free ciph) nil) (error "ossl_ffi: EVP_CIPHER_CTX_new failed"))
+             (let* ((clen (fx- (len ct-tag) 16))
+                    (ct (sub ct-tag 0 clen))
+                    (tag (sub ct-tag clen (len ct-tag)))
+                    (kb (alloc-str key))
+                    (nb (alloc-str nonce))
+                    (ab (alloc-str aad))
+                    (cb (alloc-str ct))
+                    (tb (alloc-str tag))
+                    (ocap (fx+ clen 32))
+                    (outp (ffi-alloc-buf ocap))
+                    (l1p (ffi-alloc-buf 8))
+                    (l2p (ffi-alloc-buf 8))
+                    (_ec (c-err-clear))
+                    (init-ok (if siv
+                               (and (fx= (c-evp-dec-init ctx ciph (ffi-null-ptr) (car kb) (car nb)) 1)
+                                    (fx= (c-evp-ctrl ctx 17 16 (car tb)) 1))
+                               (and (fx= (c-evp-dec-init ctx ciph (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr)) 1)
+                                    (fx= (c-evp-ctrl ctx 9 (len nonce) (ffi-null-ptr)) 1)
+                                    (fx= (c-evp-dec-init ctx (ffi-null-ptr) (ffi-null-ptr) (car kb) (car nb)) 1))))
+                    (aad-ok (and init-ok
+                                 (or (fx= (len aad) 0)
+                                     (fx= (c-evp-dec-upd ctx (ffi-null-ptr) l1p (car ab) (len aad)) 1))))
+                    (_z (ffi-write-i64 l1p 0 0))
+                    (ct-ok (and aad-ok
+                                (if (or siv (fx> clen 0))
+                                  (fx= (c-evp-dec-upd ctx outp l1p (car cb) clen) 1)
+                                  t)))
+                    (n1 (if ct-ok (read-u32-le l1p) 0))
+                    (tag-ok (and ct-ok (if siv t (fx= (c-evp-ctrl ctx 17 16 (car tb)) 1))))
+                    (fin-ok (and tag-ok
+                                 (fx= (c-evp-dec-fin ctx (if (fx> n1 0) (ffi-ptr-add outp n1) outp) l2p) 1)))
+                    (errs (if fin-ok "" (ossl-drain-errors)))
+                    (n2 (if fin-ok (read-u32-le l2p) 0))
+                    (res (if fin-ok (ffi-read-str outp (fx+ n1 n2)) nil)))
+               (c-evp-cipher-ctx-free ctx)
+               (if (cdr cp) (c-evp-cipher-free ciph) nil)
+               (free-str kb)
+               (free-str nb)
+               (free-str ab)
+               (free-str cb)
+               (free-str tb)
+               (ffi-free-buf outp ocap)
+               (ffi-free-buf l1p 8)
+               (ffi-free-buf l2p 8)
+               (cond
+                 ((not init-ok) (error (cat "ossl_ffi: AEAD open init failed for " alg ": " errs)))
+                 ((not aad-ok) (error (cat "ossl_ffi: AEAD open AAD update failed for " alg ": " errs)))
+                 ((and (not siv) (not ct-ok)) (error (cat "ossl_ffi: AEAD open ciphertext update failed for " alg ": " errs)))
+                 ((and (not siv) (not tag-ok)) (error (cat "ossl_ffi: AEAD open SET_TAG failed for " alg ": " errs)))
+                 ((and (not fin-ok) (not (equal errs "")))
+                  (error (cat "ossl_ffi: AEAD open internal error for " alg ": " errs)))
+                 (t res)))))))))
+
+  ;; Encrypt one or more 16-byte blocks with OpenSSL AES-128/256-ECB (no finalization padding).
+  (def ossl-aes-ecb ((key str) (block str)) -> str !ffi
+    (cond
+      ((and (not (fx= (len key) 16)) (not (fx= (len key) 32)))
+       (error (cat "ossl_ffi: AES-ECB requires 16- or 32-byte key, got " (str (len key)))))
+      ((not (fx= (fxand (len block) 15) 0))
+       (error (cat "ossl_ffi: AES-ECB block length must be multiple of 16, got " (str (len block)))))
+      (t
+       (let* ((ciph (if (fx= (len key) 16) (c-evp-aes-128-ecb) (c-evp-aes-256-ecb)))
+              (ctx (c-evp-cipher-ctx-new))
+              (kb (alloc-str key))
+              (bb (alloc-str block))
+              (ocap (fx+ (len block) 32))
+              (outp (ffi-alloc-buf ocap))
+              (lp (ffi-alloc-buf 8))
+              (ok (and (not (ffi-ptr-null? ctx))
+                       (fx= (c-evp-enc-init ctx ciph (ffi-null-ptr) (car kb) (ffi-null-ptr)) 1)
+                       (fx= (c-evp-enc-upd ctx outp lp (car bb) (len block)) 1)))
+              (n (if ok (read-u32-le lp) 0))
+              (res (if ok (ffi-read-str outp n) "")))
+         (if (not (ffi-ptr-null? ctx)) (c-evp-cipher-ctx-free ctx) nil)
+         (free-str kb)
+         (free-str bb)
+         (ffi-free-buf outp ocap)
+         (ffi-free-buf lp 8)
+         (if ok res (error "ossl_ffi: AES-ECB failed"))))))
+
+  ;; Encrypt plaintext with OpenSSL AES-256-CBC + PKCS#7 padding.
+  (def ossl-aes-cbc-pkcs7-enc ((key str) (iv str) (pt str)) -> str !ffi
+    (if (or (not (fx= (len key) 32)) (not (fx= (len iv) 16)))
+      (error "ossl_ffi: AES-256-CBC enc requires 32-byte key and 16-byte IV")
+      (let* ((ctx (c-evp-cipher-ctx-new))
+             (kb (alloc-str key))
+             (ib (alloc-str iv))
+             (pb (alloc-str pt))
+             (ocap (fx+ (len pt) 32))
+             (outp (ffi-alloc-buf ocap))
+             (l1p (ffi-alloc-buf 8))
+             (l2p (ffi-alloc-buf 8))
+             (ok1 (and (not (ffi-ptr-null? ctx))
+                       (fx= (c-evp-enc-init ctx (c-evp-aes-256-cbc) (ffi-null-ptr) (car kb) (car ib)) 1)
+                       (or (fx= (len pt) 0) (fx= (c-evp-enc-upd ctx outp l1p (car pb) (len pt)) 1))))
+             (n1 (if ok1 (read-u32-le l1p) 0))
+             (ok2 (and ok1 (fx= (c-evp-enc-fin ctx (if (fx> n1 0) (ffi-ptr-add outp n1) outp) l2p) 1)))
+             (n2 (if ok2 (read-u32-le l2p) 0))
+             (res (if ok2 (ffi-read-str outp (fx+ n1 n2)) "")))
+        (if (not (ffi-ptr-null? ctx)) (c-evp-cipher-ctx-free ctx) nil)
+        (free-str kb)
+        (free-str ib)
+        (free-str pb)
+        (ffi-free-buf outp ocap)
+        (ffi-free-buf l1p 8)
+        (ffi-free-buf l2p 8)
+        (if ok2 res (error "ossl_ffi: AES-256-CBC enc failed")))))
+
+  ;; Decrypt ciphertext with OpenSSL AES-256-CBC + PKCS#7 unpadding; nil on padding/length error, raises on infra failure.
+  (def ossl-aes-cbc-pkcs7-dec ((key str) (iv str) (ct str)) -> (? str) !ffi
+    (cond
+      ((or (not (fx= (len key) 32)) (not (fx= (len iv) 16)))
+       (error "ossl_ffi: AES-256-CBC dec requires 32-byte key and 16-byte IV"))
+      ((or (fx= (len ct) 0) (not (fx= (fxand (len ct) 15) 0))) nil)
+      (t
+       (let ((ctx (c-evp-cipher-ctx-new)))
+         (if (ffi-ptr-null? ctx)
+           (error "ossl_ffi: EVP_CIPHER_CTX_new failed")
+           (let* ((kb (alloc-str key))
+                  (ib (alloc-str iv))
+                  (cb (alloc-str ct))
+                  (ocap (fx+ (len ct) 32))
+                  (outp (ffi-alloc-buf ocap))
+                  (l1p (ffi-alloc-buf 8))
+                  (l2p (ffi-alloc-buf 8))
+                  (init-ok (fx= (c-evp-dec-init ctx (c-evp-aes-256-cbc) (ffi-null-ptr) (car kb) (car ib)) 1))
+                  (upd-ok (and init-ok (fx= (c-evp-dec-upd ctx outp l1p (car cb) (len ct)) 1)))
+                  (n1 (if upd-ok (read-u32-le l1p) 0))
+                  (ok2 (and upd-ok (fx= (c-evp-dec-fin ctx (if (fx> n1 0) (ffi-ptr-add outp n1) outp) l2p) 1)))
+                  (n2 (if ok2 (read-u32-le l2p) 0))
+                  (res (if ok2 (ffi-read-str outp (fx+ n1 n2)) nil)))
+             (c-evp-cipher-ctx-free ctx)
+             (free-str kb)
+             (free-str ib)
+             (free-str cb)
+             (ffi-free-buf outp ocap)
+             (ffi-free-buf l1p 8)
+             (ffi-free-buf l2p 8)
+             (if (not upd-ok) (error "ossl_ffi: AES-256-CBC dec init/update failed") res)))))))
+
+  ;; XOR data with OpenSSL EVP_chacha20 keystream (16-byte IV = u32le(ctr) || nonce12).
+  (def ossl-chacha20-xor ((key str) (ctr int) (nonce str) (data str)) -> str !ffi
+    (if (or (not (fx= (len key) 32)) (not (fx= (len nonce) 12)))
+      (error "ossl_ffi: ChaCha20 requires 32-byte key and 12-byte nonce")
+      (let* (((sb !strbuf) (strbuf-new 16))
+             ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and ctr 255))))
+             ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr ctr 8) 255))))
+             ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr ctr 16) 255))))
+             ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr ctr 24) 255))))
+             ((sb !strbuf) (strbuf-push-str! sb nonce))
+             (iv (strbuf-to-str sb))
+             (ctx (c-evp-cipher-ctx-new))
+             (kb (alloc-str key))
+             (ib (alloc-str iv))
+             (db (alloc-str data))
+             (ocap (fx+ (len data) 64))
+             (outp (ffi-alloc-buf ocap))
+             (lp (ffi-alloc-buf 8))
+             (ok (and (not (ffi-ptr-null? ctx))
+                      (fx= (c-evp-enc-init ctx (c-evp-chacha20) (ffi-null-ptr) (car kb) (car ib)) 1)
+                      (or (fx= (len data) 0) (fx= (c-evp-enc-upd ctx outp lp (car db) (len data)) 1))))
+             (n (if ok (read-u32-le lp) 0))
+             (res (if ok (ffi-read-str outp n) "")))
+        (if (not (ffi-ptr-null? ctx)) (c-evp-cipher-ctx-free ctx) nil)
+        (free-str kb)
+        (free-str ib)
+        (free-str db)
+        (ffi-free-buf outp ocap)
+        (ffi-free-buf lp 8)
+        (if ok res (error "ossl_ffi: ChaCha20 failed")))))
+
+  ;; Derive raw 32-byte public key from raw 32-byte private key for NID (1034=X25519, 1087=Ed25519).
+  (def- raw-pub-for-nid ((nid i64) (priv str)) -> str !ffi
+    (if (not (fx= (len priv) 32))
+      (error (cat "ossl_ffi: raw-pub-for-nid requires 32-byte key, got " (str (len priv))))
+      (let* ((pb (alloc-str priv))
+             (pk (c-pkey-new-raw-priv nid (ffi-null-ptr) (car pb) 32))
+             (outp (ffi-alloc-buf 32))
+             (szp (ffi-alloc-buf 8))
+             (_ (ffi-write-i64 szp 0 32))
+             (ok (and (not (ffi-ptr-null? pk)) (fx= (c-pkey-get-raw-pub pk outp szp) 1)))
+             (res (if ok (ffi-read-str outp 32) "")))
+        (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+        (free-str pb)
+        (ffi-free-buf outp 32)
+        (ffi-free-buf szp 8)
+        (if ok res (error "ossl_ffi: EVP_PKEY_get_raw_public_key failed")))))
+
+  ;; Compute X25519 public key from 32-byte private scalar.
+  (def ossl-x25519-pub ((priv32 str)) -> str !ffi
+    (raw-pub-for-nid 1034 priv32))
+
+  ;; Compute X25519 shared secret; returns nil when OpenSSL rejects low-order peer, raises on setup failure.
+  (def ossl-x25519 ((priv32 str) (peer32 str)) -> (? str) !ffi
+    (if (or (not (fx= (len priv32) 32)) (not (fx= (len peer32) 32)))
+      (error "ossl_ffi: X25519 requires 32-byte private and peer keys")
+      (let* ((sb (alloc-str priv32))
+             (pb (alloc-str peer32))
+             (sk (c-pkey-new-raw-priv 1034 (ffi-null-ptr) (car sb) 32))
+             (pk (c-pkey-new-raw-pub 1034 (ffi-null-ptr) (car pb) 32))
+             (ctx (if (ffi-ptr-null? sk) (ffi-null-ptr) (c-pkey-ctx-new sk (ffi-null-ptr))))
+             (outp (ffi-alloc-buf 32))
+             (szp (ffi-alloc-buf 8))
+             (_ (ffi-write-i64 szp 0 32))
+             (setup-ok (and (not (ffi-ptr-null? sk))
+                            (not (ffi-ptr-null? pk))
+                            (not (ffi-ptr-null? ctx))
+                            (fx= (c-pkey-derive-init ctx) 1)
+                            (fx= (c-pkey-derive-peer ctx pk) 1)))
+             (ok (and setup-ok (fx= (c-pkey-derive ctx outp szp) 1)))
+             (res (if ok (ffi-read-str outp 32) nil)))
+        (if (not (ffi-ptr-null? ctx)) (c-pkey-ctx-free ctx) nil)
+        (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+        (if (not (ffi-ptr-null? sk)) (c-pkey-free sk) nil)
+        (free-str sb)
+        (free-str pb)
+        (ffi-free-buf outp 32)
+        (ffi-free-buf szp 8)
+        (if (not setup-ok) (error "ossl_ffi: X25519 EVP_PKEY_derive setup failed") res))))
+
+  ;; Compute Ed25519 32-byte public key from 32-byte seed.
+  (def ossl-ed25519-pub ((seed32 str)) -> str !ffi
+    (raw-pub-for-nid 1087 seed32))
+
+  ;; Sign msg with Ed25519 32-byte seed via EVP_DigestSign.
+  (def ossl-ed25519-sign ((seed32 str) (msg str)) -> str !ffi
+    (if (not (fx= (len seed32) 32))
+      (error (cat "ossl_ffi: Ed25519 sign requires 32-byte seed, got " (str (len seed32))))
+      (let* ((sb (alloc-str seed32))
+             (mb (alloc-str msg))
+             (pk (c-pkey-new-raw-priv 1087 (ffi-null-ptr) (car sb) 32))
+             (md (c-evp-md-ctx-new))
+             (sigp (ffi-alloc-buf 64))
+             (szp (ffi-alloc-buf 8))
+             (_ (ffi-write-i64 szp 0 64))
+             (ok (and (not (ffi-ptr-null? pk))
+                      (not (ffi-ptr-null? md))
+                      (fx= (c-digest-sign-init md (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr) pk) 1)
+                      (fx= (c-digest-sign md sigp szp (car mb) (len msg)) 1)))
+             (n (if ok (read-sz szp) 0))
+             (res (if ok (ffi-read-str sigp n) "")))
+        (if (not (ffi-ptr-null? md)) (c-evp-md-ctx-free md) nil)
+        (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+        (free-str sb)
+        (free-str mb)
+        (ffi-free-buf sigp 64)
+        (ffi-free-buf szp 8)
+        (if ok res (error "ossl_ffi: Ed25519 sign failed")))))
+
+  ;; Verify Ed25519 signature via EVP_DigestVerify; raises on setup or EVP error (< 0), returns nil only on invalid sig (0).
+  (def ossl-ed25519-verify ((pub32 str) (msg str) (sig64 str)) -> bool !ffi
+    (if (or (not (fx= (len pub32) 32)) (not (fx= (len sig64) 64)))
+      nil
+      (let* ((pb (alloc-str pub32))
+             (mb (alloc-str msg))
+             (sb (alloc-str sig64))
+             (pk (c-pkey-new-raw-pub 1087 (ffi-null-ptr) (car pb) 32))
+             (md (if (ffi-ptr-null? pk) (ffi-null-ptr) (c-evp-md-ctx-new)))
+             (init-ok (and (not (ffi-ptr-null? pk))
+                           (not (ffi-ptr-null? md))
+                           (fx= (c-digest-verify-init md (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr) pk) 1)))
+             (vrc (if init-ok (c-digest-verify md (car sb) 64 (car mb) (len msg)) -1)))
+        (if (not (ffi-ptr-null? md)) (c-evp-md-ctx-free md) nil)
+        (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+        (free-str pb)
+        (free-str mb)
+        (free-str sb)
+        (cond
+          ((not init-ok) (error "ossl_ffi: Ed25519 verify setup failed"))
+          ((fx< vrc 0) (error (cat "ossl_ffi: Ed25519 EVP_DigestVerify error rc=" (str vrc))))
+          (t (fx= vrc 1))))))
+
+  ;; Build an OpenSSL EC prime256v1 EVP_PKEY from pub65 (and optional priv32).
+  (def- make-p256-pkey ((priv (? str)) (pub str)) -> int !ffi
+    (cond
+      ((or (not (fx= (len pub) 65)) (not (fx= (byte pub 0) 4)))
+       (error (cat "ossl_ffi: P-256 public key must be 65-byte uncompressed (0x04), got len=" (str (len pub)))))
+      ((and (not (null priv)) (not (fx= (len priv) 32)))
+       (error (cat "ossl_ffi: P-256 private key must be 32 bytes, got " (str (len priv)))))
+      (t
+       (let* ((bld (c-pbld-new))
+              (pctx (c-pkey-ctx-new-name (ffi-null-ptr) "EC" (ffi-null-ptr)))
+              (kg-c (alloc-cstr "group"))
+              (vg-c (alloc-cstr "prime256v1"))
+              (kpr-c (alloc-cstr "priv"))
+              (kpu-c (alloc-cstr "pub"))
+              (pubb (alloc-str pub))
+              (prvb (if (null priv) (cons (ffi-null-ptr) 0) (alloc-str priv)))
+              (bn (if (null priv) (ffi-null-ptr) (c-bn-bin2bn (car prvb) (len priv) (ffi-null-ptr))))
+              (ok1 (and (not (ffi-ptr-null? bld))
+                        (not (ffi-ptr-null? pctx))
+                        (fx= (c-pbld-utf8 bld (car kg-c) (car vg-c) 0) 1)
+                        (or (null priv) (and (not (ffi-ptr-null? bn)) (fx= (c-pbld-bn bld (car kpr-c) bn) 1)))
+                        (fx= (c-pbld-octet bld (car kpu-c) (car pubb) (len pub)) 1)))
+              (params (if ok1 (c-pbld-to-param bld) (ffi-null-ptr)))
+              (ppk (ffi-alloc-buf 8))
+              (sel (if (null priv) 134 135))
+              (ok2 (and (not (ffi-ptr-null? params))
+                        (fx= (c-pkey-fromdata-init pctx) 1)
+                        (fx= (c-pkey-fromdata pctx ppk sel params) 1)))
+              (pk (if ok2 (ffi-read-ptr ppk 0) (ffi-null-ptr))))
+         (ffi-free-buf ppk 8)
+         (if (not (ffi-ptr-null? params)) (c-param-free params) nil)
+         (if (not (ffi-ptr-null? bn)) (c-bn-free bn) nil)
+         (if (not (null priv)) (free-str prvb) nil)
+         (free-str pubb)
+         (free-str kg-c)
+         (free-str vg-c)
+         (free-str kpr-c)
+         (free-str kpu-c)
+         (if (not (ffi-ptr-null? pctx)) (c-pkey-ctx-free pctx) nil)
+         (if (not (ffi-ptr-null? bld)) (c-pbld-free bld) nil)
+         pk))))
+
+  ;; Sign msg with ECDSA P-256 + SHA-256 (returns DER signature).
+  (def ossl-p256-sign ((priv32 str) (pub65 str) (msg str)) -> str !ffi
+    (let* ((pk (make-p256-pkey priv32 pub65))
+           (md (if (ffi-ptr-null? pk) (ffi-null-ptr) (c-evp-md-ctx-new)))
+           (mb (alloc-str msg))
+           (sigp (ffi-alloc-buf 128))
+           (szp (ffi-alloc-buf 8))
+           (_ (ffi-write-i64 szp 0 128))
+           (ok (and (not (ffi-ptr-null? md))
+                    (fx= (c-digest-sign-init md (ffi-null-ptr) (c-evp-sha256) (ffi-null-ptr) pk) 1)
+                    (fx= (c-digest-sign md sigp szp (car mb) (len msg)) 1)))
+           (n (if ok (read-sz szp) 0))
+           (res (if ok (ffi-read-str sigp n) "")))
+      (if (not (ffi-ptr-null? md)) (c-evp-md-ctx-free md) nil)
+      (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+      (free-str mb)
+      (ffi-free-buf sigp 128)
+      (ffi-free-buf szp 8)
+      (if ok res (error "ossl_ffi: P-256 sign failed"))))
+
+  ;; Verify DER-encoded ECDSA P-256 + SHA-256 signature; raises on setup failure, nil on bad/malformed sig.
+  (def ossl-p256-verify ((pub65 str) (msg str) (der-sig str)) -> bool !ffi
+    (let* ((pk (make-p256-pkey nil pub65))
+           (md (if (ffi-ptr-null? pk) (ffi-null-ptr) (c-evp-md-ctx-new)))
+           (mb (alloc-str msg))
+           (sb (alloc-str der-sig))
+           (init-ok (and (not (ffi-ptr-null? pk))
+                         (not (ffi-ptr-null? md))
+                         (fx= (c-digest-verify-init md (ffi-null-ptr) (c-evp-sha256) (ffi-null-ptr) pk) 1)))
+           (ok (and init-ok (fx= (c-digest-verify md (car sb) (len der-sig) (car mb) (len msg)) 1))))
+      (if (not (ffi-ptr-null? md)) (c-evp-md-ctx-free md) nil)
+      (if (not (ffi-ptr-null? pk)) (c-pkey-free pk) nil)
+      (free-str mb)
+      (free-str sb)
+      (if (not init-ok) (error "ossl_ffi: P-256 verify setup failed") ok)))
+
+  ;; Generate an OpenSSL X25519MLKEM768 hybrid keypair; returns (cons pkey 1216B-client-share).
+  ;; Caller must release pkey with ossl-pkey-free.
+  (def ossl-hy-keygen () -> (pair int str) !ffi
+    (let* ((ctx (c-pkey-ctx-new-name (ffi-null-ptr) "X25519MLKEM768" (ffi-null-ptr)))
+           (ppk (ffi-alloc-buf 8))
+           (ok (and (not (ffi-ptr-null? ctx))
+                    (fx= (c-pkey-kg-init ctx) 1)
+                    (fx= (c-pkey-gen ctx ppk) 1)))
+           (pk (if ok (ffi-read-ptr ppk 0) (ffi-null-ptr))))
+      (ffi-free-buf ppk 8)
+      (if (not (ffi-ptr-null? ctx)) (c-pkey-ctx-free ctx) nil)
+      (if (or (not ok) (ffi-ptr-null? pk))
+        (error "ossl_ffi: X25519MLKEM768 keygen failed")
+        (let* ((pbuf (ffi-alloc-buf 8))
+               (n (to-i64 (c-pkey-get1-pub pk pbuf)))
+               (buf (ffi-read-ptr pbuf 0))
+               (share (if (and (fx> n 0) (not (ffi-ptr-null? buf))) (ffi-read-str buf n) "")))
+          (ffi-free-buf pbuf 8)
+          (if (not (ffi-ptr-null? buf)) (c-crypto-free buf (ffi-null-ptr) 0) nil)
+          (cons pk share)))))
+
+  ;; Import raw 1216-byte X25519MLKEM768 peer public share via OSSL_PARAM_BLD + EVP_PKEY_fromdata.
+  ;; Raises on setup/provider/allocation/mixed-queue errors; returns null pointer ONLY when every queued OpenSSL error is invalid key.
+  (def- hy-import-pub ((share str)) -> int !ffi
+    (let* ((_ec (c-err-clear))
+           (bld (c-pbld-new))
+           (ctx (c-pkey-ctx-new-name (ffi-null-ptr) "X25519MLKEM768" (ffi-null-ptr)))
+           (kpu-c (alloc-cstr "pub"))
+           (sb (alloc-str share))
+           (ok1 (and (not (ffi-ptr-null? bld))
+                     (not (ffi-ptr-null? ctx))
+                     (fx= (c-pbld-octet bld (car kpu-c) (car sb) (len share)) 1)))
+           (params (if ok1 (c-pbld-to-param bld) (ffi-null-ptr)))
+           (setup-ok (and (not (ffi-ptr-null? params))
+                          (fx= (c-pkey-fromdata-init ctx) 1)))
+           (ppk (ffi-alloc-buf 8))
+           (_ec2 (if setup-ok (c-err-clear) nil))
+           (ok2 (and setup-ok (fx= (c-pkey-fromdata ctx ppk 134 params) 1)))
+           (chk (cond
+                  ((not setup-ok) (cons nil (ossl-drain-errors)))
+                  (ok2 (cons t ""))
+                  ;; Exact ERR_PACK(ERR_LIB_PROV=57, PROV_R_INVALID_KEY=158) = 0x1C80009E (478150814)
+                  (t (ossl-errors-only-code? 478150814))))
+           (pk (if ok2 (ffi-read-ptr ppk 0) (ffi-null-ptr))))
+      (ffi-free-buf ppk 8)
+      (if (not (ffi-ptr-null? params)) (c-param-free params) nil)
+      (free-str sb)
+      (free-str kpu-c)
+      (if (not (ffi-ptr-null? ctx)) (c-pkey-ctx-free ctx) nil)
+      (if (not (ffi-ptr-null? bld)) (c-pbld-free bld) nil)
+      (cond
+        ((not setup-ok) (error (cat "ossl_ffi: X25519MLKEM768 key-import setup failed: " (cdr chk))))
+        ((and (not ok2) (not (car chk)))
+         (error (cat "ossl_ffi: X25519MLKEM768 key-import internal/unexpected error: " (cdr chk))))
+        (t pk))))
+
+  ;; Encapsulate to a raw 1216-byte X25519MLKEM768 peer share; returns nil only when every queued error is derivation failure.
+  (def ossl-hy-encaps ((share str)) -> (? (pair str str)) !ffi
+    (let ((pk (hy-import-pub share)))
+      (if (ffi-ptr-null? pk)
+        nil
+        (let* ((_ec (c-err-clear))
+               (ctx (c-pkey-ctx-new-pkey (ffi-null-ptr) pk (ffi-null-ptr)))
+               (wlp (ffi-alloc-buf 8))
+               (slp (ffi-alloc-buf 8))
+               (init-ok (and (not (ffi-ptr-null? ctx)) (fx= (c-pkey-encap-init ctx (ffi-null-ptr)) 1)))
+               (ok1 (and init-ok (fx= (c-pkey-encap ctx (ffi-null-ptr) wlp (ffi-null-ptr) slp) 1)))
+               (wl (if ok1 (read-sz wlp) 0))
+               (sl (if ok1 (read-sz slp) 0))
+               (wp (ffi-alloc-buf (if (fx> wl 0) wl 1)))
+               (sp (ffi-alloc-buf (if (fx> sl 0) sl 1)))
+               (_ec2 (if ok1 (c-err-clear) nil))
+               (ok2 (and ok1 (fx= (c-pkey-encap ctx wp wlp sp slp) 1)))
+               (chk (cond
+                      ((or (not init-ok) (not ok1)) (cons nil (ossl-drain-errors)))
+                      (ok2 (cons t ""))
+                      ;; Exact ERR_PACK(ERR_LIB_PROV=57, PROV_R_FAILED_DURING_DERIVATION=164) = 0x1C8000A4 (478150820)
+                      (t (ossl-errors-only-code? 478150820))))
+               (res (if ok2
+                      (cons (ffi-read-str wp (read-sz wlp))
+                            (ffi-read-str sp (read-sz slp)))
+                      nil)))
+          (ffi-free-buf wp (if (fx> wl 0) wl 1))
+          (ffi-free-buf sp (if (fx> sl 0) sl 1))
+          (ffi-free-buf wlp 8)
+          (ffi-free-buf slp 8)
+          (if (not (ffi-ptr-null? ctx)) (c-pkey-ctx-free ctx) nil)
+          (c-pkey-free pk)
+          (cond
+            ((not init-ok) (error (cat "ossl_ffi: X25519MLKEM768 encaps init failed: " (cdr chk))))
+            ((not ok1) (error (cat "ossl_ffi: X25519MLKEM768 encaps size query failed: " (cdr chk))))
+            ((and (not ok2) (not (car chk)))
+             (error (cat "ossl_ffi: X25519MLKEM768 encaps internal/unexpected error: " (cdr chk))))
+            (t res))))))
+
+  ;; Decapsulate a 1120-byte X25519MLKEM768 server share against an OpenSSL EVP_PKEY; raises on setup failure.
+  (def ossl-hy-decaps ((pk int) (sshare str)) -> (? str) !ffi
+    (if (ffi-ptr-null? pk)
+      (error "ossl_ffi: X25519MLKEM768 decaps called with null EVP_PKEY")
+      (let* ((ctx (c-pkey-ctx-new-pkey (ffi-null-ptr) pk (ffi-null-ptr)))
+             (sb (alloc-str sshare))
+             (outp (ffi-alloc-buf 64))
+             (olp (ffi-alloc-buf 8))
+             (_ (ffi-write-i64 olp 0 64))
+             (init-ok (and (not (ffi-ptr-null? ctx)) (fx= (c-pkey-decap-init ctx (ffi-null-ptr)) 1)))
+             (ok (and init-ok (fx= (c-pkey-decap ctx outp olp (car sb) (len sshare)) 1)))
+             (res (if ok (ffi-read-str outp (read-sz olp)) nil)))
+        (if (not (ffi-ptr-null? ctx)) (c-pkey-ctx-free ctx) nil)
+        (free-str sb)
+        (ffi-free-buf outp 64)
+        (ffi-free-buf olp 8)
+        (if (not init-ok) (error "ossl_ffi: X25519MLKEM768 decaps init failed") res))))
+
+  ;; Read an environment variable via libc getenv (fork-free and --link-exe safe).
+  (def c-getenv-str ((name str)) -> (? str) !ffi
+    (let ((p (c-getenv name)))
+      (if (ffi-ptr-null? p) nil (ffi-read-cstr p 65536))))
+
+  ;; Read effective UID via libc geteuid (--link-exe safe).
+  (def ossl-euid () -> i64 !ffi
+    (c-geteuid))
+
+  ;; Collapse consecutive and trailing slashes in O(n) for an absolute path ("////" -> "/", "//usr//bin///" -> "/usr/bin").
+  (def- collapse-slashes ((s str)) -> str
+    (let ((joined (s/join-nonempty (u/split-char s "/") "/")))
+      (if (fx= (len joined) 0) "/" (cat "/" joined))))
+
+  ;; Check that a candidate directory is a clean absolute path without traversal segments, NUL, or newline.
+  (def- safe-abs-dir-p ((d str)) -> bool
+    (and (fx> (len d) 0)
+         (s/starts-with d "/")
+         (fx< (bytes-find-byte d 0 0) 0)
+         (fx< (bytes-find-byte d 0 10) 0)
+         (not (s/contains d "/../"))
+         (not (s/contains d "/./"))
+         (not (s/ends-with d "/.."))
+         (not (s/ends-with d "/."))))
+
+  ;; Check that a bare executable name has no path separator, dot-traversal, NUL, or newline.
+  (def- safe-bare-tool-p ((tool str)) -> bool
+    (and (fx> (len tool) 0)
+         (not (equal tool "."))
+         (not (equal tool ".."))
+         (not (s/contains tool "/"))
+         (fx< (bytes-find-byte tool 0 0) 0)
+         (fx< (bytes-find-byte tool 0 10) 0)))
+
+  ;; Parse Linux struct statx (arch-independent ABI) into #(mode uid gid dev-maj dev-mn ino-lo ino-hi).
+  ;; Requires STATX_TYPE|STATX_MODE|STATX_UID|STATX_GID|STATX_INO (0x11b = 283) in stx_mask.
+  (def- stx-parse ((buf int)) -> (? (tuple i64 i64 i64 i64 i64 i64 i64)) !ffi
+    (let ((b (ffi-read-str buf 144)))
+      (if (not (fx= (fxand (bytes-u32-at b 0) 283) 283))
+        nil
+        (vec (fxor (char-code-at b 28) (fxshl (char-code-at b 29) 8))
+             (bytes-u32-at b 20)
+             (bytes-u32-at b 24)
+             (bytes-u32-at b 136)
+             (bytes-u32-at b 140)
+             (bytes-u32-at b 32)
+             (bytes-u32-at b 36)))))
+
+  ;; Invoke statx(dirfd, name, flags, 0x11b, buf) and return parsed statx tuple or nil on failure.
+  (def- stx-at ((dirfd i64) (name str) (flags i64) (buf int)) -> (? (tuple i64 i64 i64 i64 i64 i64 i64)) !ffi
+    (if (fx= (c-statx dirfd name flags 283 buf) 0) (stx-parse buf) nil))
+
+  ;; True when two parsed statx tuples refer to the exact same kernel (dev_major, dev_minor, ino).
+  (def- stx-same-id-p ((a (tuple i64 i64 i64 i64 i64 i64 i64))
+                       (b (? (tuple i64 i64 i64 i64 i64 i64 i64)))) -> bool
+    (and (not (null b))
+         (fx= (at a 3) (at b 3))
+         (fx= (at a 4) (at b 4))
+         (fx= (at a 5) (at b 5))
+         (fx= (at a 6) (at b 6))))
+
+  ;; True when directory mode has both world-write (0002) and sticky (01000) bits set (e.g. /tmp 1777).
+  (def- dir-sticky-ww-p ((mode i64)) -> bool
+    (and (not (fx= (fxand mode 2) 0)) (not (fx= (fxand mode 512) 0))))
+
+  ;; Pure trust policy for one traversed entry (kind: 0=dir, 1=symlink, 2=final regular executable).
+  ;; Enforces root-or-uid ownership (strict uid-only inside $HOME), sticky-parent rejection, no world-writable
+  ;; non-sticky entries, and fail-closed rejection of group-writable (0020) entries (NSS/LDAP cannot prove UPG exclusivity).
+  (def ossl-entry-ok-p ((kind i64) (mode i64) (fuid i64) (uid i64) (in-home bool) (cur-sticky bool)) -> bool
+    (if (fx< uid 0)
+      nil
+      (let ((owner-ok (if in-home (fx= fuid uid) (or (fx= fuid 0) (fx= fuid uid)))))
+        (cond
+          ((not owner-ok) nil)
+          ((fx= kind 0)
+           (let ((ww (not (fx= (fxand mode 2) 0)))
+                 (sticky (not (fx= (fxand mode 512) 0)))
+                 (gw (not (fx= (fxand mode 16) 0))))
+             (if ww sticky (not gw))))
+          ((fx= kind 1) (not cur-sticky))
+          ((fx= kind 2)
+           (and (not cur-sticky)
+                (fx= (fxand mode 2) 0)
+                (fx= (fxand mode 16) 0)
+                (not (fx= (fxand mode 73) 0))
+                (or (not (fx= fuid uid)) (not (fx= (fxand mode 64) 0)))))
+          (t nil)))))
+
+  ;; Resolve $HOME to its canonical kernel (dev, ino) via statx(AT_FDCWD, ..., follow-symlinks), ignoring root "/".
+  (def- resolve-home-id ((home (? str)) (root-st (tuple i64 i64 i64 i64 i64 i64 i64))
+                         (stx int)) -> (? (tuple i64 i64 i64 i64 i64 i64 i64)) !ffi
+    (if (or (null home)
+            (fx= (len home) 0)
+            (not (s/starts-with home "/"))
+            (fx>= (bytes-find-byte home 0 0) 0)
+            (fx>= (bytes-find-byte home 0 10) 0))
+      nil
+      (let ((ch (collapse-slashes home)))
+        (if (equal ch "/")
+          nil
+          (let ((hs (stx-at -100 ch 0 stx)))
+            (if (or (null hs) (stx-same-id-p hs root-st)) nil hs))))))
+
+  ;; Reject virtual/magic-link filesystems (procfs, sysfs, nsfs, debugfs, tracefs, securityfs) via fstatfs(2).
+  ;; Blocks Linux magic links (e.g. /proc/self/exe, /proc/<pid>/fd/*) even across bind mounts.
+  (def- bad-fs-fd-p ((fd i64) (sfs int)) -> bool !ffi
+    (if (not (fx= (c-fstatfs fd sfs) 0))
+      t
+      (let ((ft (to-i64 (ffi-read-u64 sfs 0))))
+        (or (fx= ft 40864)        ;; PROC_SUPER_MAGIC (0x9fa0)
+            (fx= ft 1650812274)   ;; SYSFS_MAGIC (0x62656572)
+            (fx= ft 1853056627)   ;; NSFS_MAGIC (0x6e736673)
+            (fx= ft 1684170528)   ;; DEBUGFS_MAGIC (0x64626720)
+            (fx= ft 1953653091)   ;; TRACEFS_MAGIC (0x74726163)
+            (fx= ft 1935894131))))) ;; SECURITYFS_MAGIC (0x73636673)
+
+  ;; Verify effective execute access directly on pinned leaf fd via faccessat(lfd, "", X_OK, AT_EMPTY_PATH|AT_EACCESS).
+  (def- leaf-exec-fd-ok-p ((lfd i64) (mode i64) (fuid i64) (uid i64)) -> bool !ffi
+    (let ((euid (c-geteuid)))
+      (cond
+        ((fx= uid euid) (fx= (c-faccessat lfd "" 1 4608) 0))
+        ((fx= fuid uid) (not (fx= (fxand mode 64) 0)))
+        (t
+         (or (not (fx= (fxand mode 1) 0)) (fx= (c-faccessat lfd "" 1 4608) 0))))))
+
+  ;; Join one path segment only when collecting debug/test entry records (O(1) no-op in live verification).
+  (def- join-rec-path ((collect-p bool) (cur-path str) (seg str)) -> str
+    (cond
+      ((not collect-p) "")
+      ((equal cur-path "/") (cat "/" seg))
+      (t (cat cur-path "/" seg))))
+
+  ;; Step one directory up via openat(cur-fd, "..", O_PATH|O_CLOEXEC) + AT_EMPTY_PATH statx + fstatfs (0 forks, O(1)).
+  (def- walk-step-up ((cur-fd i64) (cur-path str) (rest (list str)) (hops i64) (uid i64)
+                      (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64))) (home-stk (list bool))
+                      (bufs (tuple int int int int)) (collect-p bool) (keep-fd-p bool)
+                      (acc (list (tuple str i64 i64 i64 bool bool))))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (let ((pfd (c-openat2 cur-fd ".." 2621440)))
+      (if (fx< pfd 0)
+        (progn (c-close cur-fd) nil)
+        (let ((pst (stx-at pfd "" 4096 (at bufs 1))))
+          (if (or (null pst) (not (fx= (fxand (at pst 0) 61440) 16384)) (bad-fs-fd-p pfd (at bufs 3)))
+            (progn (c-close pfd) (c-close cur-fd) nil)
+            (let* ((stk1 (if (null (cdr home-stk)) home-stk (cdr home-stk)))
+                   (p-ih (or (car stk1) (stx-same-id-p pst home-id)))
+                   (pm (at pst 0))
+                   (pu (at pst 1)))
+              (if (and (not collect-p) (not (ossl-entry-ok-p 0 pm pu uid p-ih nil)))
+                (progn (c-close pfd) (c-close cur-fd) nil)
+                (let ((pp (cond ((not collect-p) "") ((equal cur-path "/") "/") (t (sh/dirname cur-path)))))
+                  (c-close cur-fd)
+                  (walk-dirfd-loop pfd (if (equal pp "") "/" pp) rest hops uid home-id
+                                   (cons p-ih (cdr stk1)) (dir-sticky-ww-p pm) bufs collect-p keep-fd-p acc)))))))))
+
+  ;; Handle a symlink entry via raw readlinkat (rejects magic-link fs, NUL, \n, > 40 hops; 0 forks).
+  (def- walk-step-symlink ((cur-fd i64) (cur-path str) (seg str) (rest (list str)) (hops i64) (uid i64)
+                           (st (tuple i64 i64 i64 i64 i64 i64 i64))
+                           (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64))) (home-stk (list bool))
+                           (cur-sticky bool) (bufs (tuple int int int int)) (collect-p bool) (keep-fd-p bool)
+                           (acc (list (tuple str i64 i64 i64 bool bool))))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (let ((hops1 (fx+ hops 1))
+          (ih (or (car home-stk) (stx-same-id-p st home-id)))
+          (mode (at st 0))
+          (fuid (at st 1)))
+      (if (or (fx> hops1 40)
+              (bad-fs-fd-p cur-fd (at bufs 3))
+              (and (not collect-p) (not (ossl-entry-ok-p 1 mode fuid uid ih cur-sticky))))
+        (progn (c-close cur-fd) nil)
+        (let ((rn (c-readlinkat cur-fd seg (at bufs 2) 4096)))
+          (if (or (fx<= rn 0) (fx>= rn 4096))
+            (progn (c-close cur-fd) nil)
+            (let ((tgt (ffi-read-str (at bufs 2) rn))
+                  (is-last (null rest)))
+              (if (or (fx>= (bytes-find-byte tgt 0 0) 0)
+                      (fx>= (bytes-find-byte tgt 0 10) 0)
+                      (and is-last (s/ends-with tgt "/")))
+                (progn (c-close cur-fd) nil)
+                (let ((acc1 (if collect-p (cons (vec (join-rec-path t cur-path seg) 1 mode fuid ih cur-sticky) acc) acc)))
+                  (if (s/starts-with tgt "/")
+                    (let ((rfd (c-openat2 -100 "/" 2621440)))
+                      (if (fx< rfd 0)
+                        (progn (c-close cur-fd) nil)
+                        (let ((rst (stx-at rfd "" 4096 (at bufs 1))))
+                          (if (or (null rst) (not (fx= (fxand (at rst 0) 61440) 16384)) (bad-fs-fd-p rfd (at bufs 3)))
+                            (progn (c-close rfd) (c-close cur-fd) nil)
+                            (let ((rih (stx-same-id-p rst home-id)))
+                              (if (and (not collect-p) (not (ossl-entry-ok-p 0 (at rst 0) (at rst 1) uid rih nil)))
+                                (progn (c-close rfd) (c-close cur-fd) nil)
+                                (progn
+                                  (c-close cur-fd)
+                                  (walk-dirfd-loop rfd "/" (append (u/split-char (sub tgt 1 (len tgt)) "/") rest)
+                                                   hops1 uid home-id (list rih) (dir-sticky-ww-p (at rst 0))
+                                                   bufs collect-p keep-fd-p acc1))))))))
+                    (walk-dirfd-loop cur-fd cur-path (append (u/split-char tgt "/") rest)
+                                     hops1 uid home-id home-stk cur-sticky bufs collect-p keep-fd-p acc1))))))))))
+
+  ;; Duplicate fd to a new descriptor >= 3 (non-CLOEXEC) using at most 3 dup(2) calls.
+  (def- dup-ge3 ((fd i64)) -> i64 !ffi
+    (let ((n (c-dup fd)))
+      (cond
+        ((fx< n 0) -1)
+        ((fx>= n 3) n)
+        (t (let ((r (dup-ge3 fd)))
+             (c-close n)
+             r)))))
+
+  ;; Move fd to a slot >= 3 with O_CLOEXEC set when fd < 3 (closes original fd; leaves 0/1/2 free for child dup2).
+  (def- lift-cloexec-ge3 ((fd i64)) -> i64 !ffi
+    (cond
+      ((fx< fd 0) fd)
+      ((fx>= fd 3) fd)
+      (t
+       (let ((n (dup-ge3 fd)))
+         (cond
+           ((fx< n 0) (progn (c-close fd) -1))
+           ((fx= (c-dup3 fd n 524288) n) (progn (c-close fd) n))
+           (t (progn (c-close n) (c-close fd) -1)))))))
+
+  ;; Open and bind the final regular-file leaf directly from cur-fd (O_RDONLY|O_NONBLOCK|O_CLOEXEC, fallback O_PATH|O_CLOEXEC).
+  ;; Re-verifies S_ISREG, exact (dev, ino), non-magic filesystem, mode/ownership, and effective X_OK on the open fd itself.
+  (def- walk-step-leaf ((cur-fd i64) (cur-path str) (seg str) (is-last bool) (uid i64)
+                        (st (tuple i64 i64 i64 i64 i64 i64 i64))
+                        (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64))) (home-stk (list bool))
+                        (cur-sticky bool) (bufs (tuple int int int int)) (collect-p bool) (keep-fd-p bool)
+                        (acc (list (tuple str i64 i64 i64 bool bool))))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (if (not is-last)
+      (progn (c-close cur-fd) nil)
+      (let* ((lfd0 (c-openat2 cur-fd seg 526336))
+             (lfd (if (fx>= lfd0 0) lfd0 (c-openat2 cur-fd seg 2621440))))
+        (c-close cur-fd)
+        (if (fx< lfd 0)
+          nil
+          (let ((st2 (stx-at lfd "" 4096 (at bufs 1))))
+            (if (or (null st2)
+                    (not (fx= (fxand (at st2 0) 61440) 32768))
+                    (not (stx-same-id-p st2 st))
+                    (bad-fs-fd-p lfd (at bufs 3)))
+              (progn (c-close lfd) nil)
+              (let* ((m2 (at st2 0))
+                     (u2 (at st2 1))
+                     (ih (or (car home-stk) (stx-same-id-p st2 home-id)))
+                     (ok (and (or collect-p (ossl-entry-ok-p 2 m2 u2 uid ih cur-sticky))
+                              (leaf-exec-fd-ok-p lfd m2 u2 uid))))
+                (cond
+                  ((not ok) (progn (c-close lfd) nil))
+                  (keep-fd-p
+                   (let ((lfd-hi (lift-cloexec-ge3 lfd)))
+                     (if (fx>= lfd-hi 3) (vec lfd-hi nil) nil)))
+                  (t
+                   (c-close lfd)
+                   (vec -1 (if collect-p
+                             (reverse (cons (vec (join-rec-path t cur-path seg) 2 m2 u2 ih cur-sticky) acc))
+                             (list (vec "" 2 m2 u2 ih cur-sticky)))))))))))))
+
+  ;; Single-pass O(depth + hops) directory-relative walker using openat(O_PATH|O_CLOEXEC) + statx + fstatfs + readlinkat.
+  ;; Keeps at most 2 open fds at any depth (supports 1,500+ nested directories with 0 forks and 0 E2BIG).
+  (def- walk-dirfd-loop ((cur-fd i64) (cur-path str) (segs (list str)) (hops i64) (uid i64)
+                         (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64))) (home-stk (list bool))
+                         (cur-sticky bool) (bufs (tuple int int int int)) (collect-p bool) (keep-fd-p bool)
+                         (acc (list (tuple str i64 i64 i64 bool bool))))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (if (null segs)
+      (progn (c-close cur-fd) nil)
+      (let ((seg (car segs))
+            (rest (cdr segs)))
+        (cond
+          ((or (equal seg "") (equal seg "."))
+           (walk-dirfd-loop cur-fd cur-path rest hops uid home-id home-stk cur-sticky bufs collect-p keep-fd-p acc))
+          ((equal seg "..")
+           (walk-step-up cur-fd cur-path rest hops uid home-id home-stk bufs collect-p keep-fd-p acc))
+          (t
+           (let ((st (stx-at cur-fd seg 256 (at bufs 0)))
+                 (is-last (null rest)))
+             (if (null st)
+               (progn (c-close cur-fd) nil)
+               (let ((ftype (fxand (at st 0) 61440)))
+                 (cond
+                   ((fx= ftype 40960)
+                    (walk-step-symlink cur-fd cur-path seg rest hops uid st home-id home-stk
+                                       cur-sticky bufs collect-p keep-fd-p acc))
+                   ((fx= ftype 16384)
+                    (if is-last
+                      (progn (c-close cur-fd) nil)
+                      (let ((nfd (c-openat2 cur-fd seg 2621440)))
+                        (if (fx< nfd 0)
+                          (progn (c-close cur-fd) nil)
+                          (let ((st2 (stx-at nfd "" 4096 (at bufs 1))))
+                            (if (or (null st2)
+                                    (not (fx= (fxand (at st2 0) 61440) 16384))
+                                    (not (stx-same-id-p st2 st))
+                                    (bad-fs-fd-p nfd (at bufs 3)))
+                              (progn (c-close nfd) (c-close cur-fd) nil)
+                              (let* ((m2 (at st2 0))
+                                     (u2 (at st2 1))
+                                     (ih2 (or (car home-stk) (stx-same-id-p st2 home-id))))
+                                (if (and (not collect-p) (not (ossl-entry-ok-p 0 m2 u2 uid ih2 nil)))
+                                  (progn (c-close nfd) (c-close cur-fd) nil)
+                                  (let* ((np (join-rec-path collect-p cur-path seg))
+                                         (acc1 (if collect-p (cons (vec np 0 m2 u2 ih2 nil) acc) acc)))
+                                    (c-close cur-fd)
+                                    (walk-dirfd-loop nfd np rest hops uid home-id (cons ih2 home-stk)
+                                                     (dir-sticky-ww-p m2) bufs collect-p keep-fd-p acc1))))))))))
+                   ((fx= ftype 32768)
+                    (walk-step-leaf cur-fd cur-path seg is-last uid st home-id home-stk cur-sticky bufs collect-p keep-fd-p acc))
+                   (t (progn (c-close cur-fd) nil)))))))))))
+
+  ;; Allocate reusable scratch buffers #(stx stx2 rlbuf sfs) once per walk or PATH search.
+  (def- alloc-walk-bufs () -> (tuple int int int int) !ffi
+    (vec (ffi-alloc-buf 256) (ffi-alloc-buf 256) (ffi-alloc-buf 4096) (ffi-alloc-buf 120)))
+
+  ;; Free scratch buffers allocated by alloc-walk-bufs.
+  (def- free-walk-bufs ((bufs (tuple int int int int))) -> nil !ffi
+    (progn
+      (ffi-free-buf (at bufs 3) 120)
+      (ffi-free-buf (at bufs 2) 4096)
+      (ffi-free-buf (at bufs 1) 256)
+      (ffi-free-buf (at bufs 0) 256)
+      nil))
+
+  ;; Run one walk using pre-allocated bufs and pre-resolved canonical home-id (0 extra HOME stats during PATH scan).
+  (def- walk-with-ctx ((path str) (uid i64) (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64)))
+                       (bufs (tuple int int int int)) (collect-p bool) (keep-fd-p bool))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (if (or (fx<= (len path) 1)
+            (fx>= (len path) 4096)
+            (not (s/starts-with path "/"))
+            (s/ends-with path "/")
+            (fx>= (bytes-find-byte path 0 0) 0)
+            (fx>= (bytes-find-byte path 0 10) 0)
+            (fx< uid 0))
+      nil
+      (let ((rfd (c-openat2 -100 "/" 2621440)))
+        (if (fx< rfd 0)
+          nil
+          (let ((rst (stx-at rfd "" 4096 (at bufs 0))))
+            (if (or (null rst) (not (fx= (fxand (at rst 0) 61440) 16384)) (bad-fs-fd-p rfd (at bufs 3)))
+              (progn (c-close rfd) nil)
+              (let ((rm (at rst 0))
+                    (ru (at rst 1)))
+                (if (and (not collect-p) (not (ossl-entry-ok-p 0 rm ru uid nil nil)))
+                  (progn (c-close rfd) nil)
+                  (let ((acc0 (if collect-p (list (vec "/" 0 rm ru nil nil)) nil)))
+                    (walk-dirfd-loop rfd "/" (u/split-char (sub path 1 (len path)) "/") 0 uid
+                                     home-id (list nil) (dir-sticky-ww-p rm) bufs collect-p keep-fd-p acc0))))))))))
+
+  ;; Resolve canonical $HOME inode once against "/" using scratch bufs (returns home-id or nil).
+  (def- resolve-home-once ((home (? str)) (bufs (tuple int int int int)))
+    -> (? (tuple i64 i64 i64 i64 i64 i64 i64)) !ffi
+    (let ((rst (stx-at -100 "/" 256 (at bufs 0))))
+      (if (null rst) nil (resolve-home-id home rst (at bufs 1)))))
+
+  ;; Standalone walk entry point allocating bufs and resolving $HOME once.
+  (def- run-dirfd-walk ((path str) (uid i64) (home (? str)) (collect-p bool) (keep-fd-p bool))
+    -> (? (tuple i64 (list (tuple str i64 i64 i64 bool bool)))) !ffi
+    (if (or (fx<= (len path) 1) (fx>= (len path) 4096) (not (s/starts-with path "/")) (fx< uid 0))
+      nil
+      (let* ((bufs (alloc-walk-bufs))
+             (home-id (resolve-home-once home bufs))
+             (res (walk-with-ctx path uid home-id bufs collect-p keep-fd-p)))
+        (free-walk-bufs bufs)
+        res)))
+
+  ;; Walk an executable path via directory-relative syscalls and return all traversed entry tuples (for isolated unit tests).
+  (def ossl-walk-entries ((path str) (uid i64) (home (? str)))
+    -> (? (list (tuple str i64 i64 i64 bool bool))) !ffi
+    (let ((w (run-dirfd-walk path uid home t nil)))
+      (if (null w) nil (at w 1))))
+
+  ;; Check a list of #(path kind mode fuid in-home cur-sticky) tuples using ossl-entry-ok-p (exported for isolated tests).
+  (def ossl-check-entries ((entries (list (tuple str i64 i64 i64 bool bool))) (uid i64)) -> bool
+    (cond
+      ((fx< uid 0) nil)
+      ((null entries) t)
+      (t
+       (let ((e (car entries)))
+         (if (ossl-entry-ok-p (at e 1) (at e 2) (at e 3) uid (at e 4) (at e 5))
+           (ossl-check-entries (cdr entries) uid)
+           nil)))))
+
+  ;; Verify path against explicit uid and $HOME in single-pass O(depth + hops) zero-fork walk (rejects magic links).
+  (def ossl-safe-exe-for-uid-home-p ((path (? str)) (uid i64) (home (? str))) -> bool !ffi
+    (if (or (null path) (not (stringp path)) (fx< uid 0))
+      nil
+      (not (null (run-dirfd-walk path uid home nil nil)))))
+
+  ;; Verify path for uid using current process $HOME (zero forks, O(depth + hops), handles 1,500+ nested dirs).
+  (def ossl-safe-exe-for-uid-p ((path (? str)) (uid i64)) -> bool !ffi
+    (ossl-safe-exe-for-uid-home-p path uid (c-getenv-str "HOME")))
+
+  ;; Validate path and return a pinned executable handle (cons path open-fd) bound to the exact verified leaf inode.
+  (def ossl-open-exe-path ((path (? str))) -> (? (pair str i64)) !ffi
+    (if (or (null path) (not (stringp path)))
+      nil
+      (let ((w (run-dirfd-walk path (c-geteuid) (c-getenv-str "HOME") nil t)))
+        (if (null w) nil (cons path (at w 0))))))
+
+  ;; Close a pinned executable handle returned by ossl-open-exe-path / ossl-open-tool / ossl-open-openssl / ossl-open-qemu.
+  (def ossl-close-exe ((h (? (pair str i64)))) -> nil !ffi
+    (if (null h) nil (progn (c-close (cdr h)) nil)))
+
+  ;; Search strictly absolute candidate directories reusing pre-resolved home-id and scratch bufs (1 HOME lookup per search).
+  (def- scan-dirs-open ((dirs (list str)) (tool str) (uid i64)
+                        (home-id (? (tuple i64 i64 i64 i64 i64 i64 i64)))
+                        (bufs (tuple int int int int))) -> (? (pair str i64)) !ffi
+    (if (null dirs)
+      nil
+      (let ((d (car dirs)))
+        (if (not (safe-abs-dir-p d))
+          (scan-dirs-open (cdr dirs) tool uid home-id bufs)
+          (let* ((cand (sh/path-join d tool))
+                 (w (walk-with-ctx cand uid home-id bufs nil t)))
+            (if (not (null w))
+              (cons cand (at w 0))
+              (scan-dirs-open (cdr dirs) tool uid home-id bufs)))))))
+
+  ;; Locate a bare tool and return a pinned (cons path fd) handle, resolving $HOME exactly once per search (--link-exe safe).
+  (def ossl-open-tool ((tool str)) -> (? (pair str i64)) !ffi
+    (if (not (safe-bare-tool-p tool))
+      nil
+      (let* ((uid (c-geteuid))
+             (path-v (c-getenv-str "PATH"))
+             (pdirs (if (null path-v) nil (u/split-char path-v ":")))
+             (home (c-getenv-str "HOME"))
+             (nhome (if (or (null home) (fx= (len home) 0) (not (s/starts-with home "/"))) "" (collapse-slashes home)))
+             (hdirs (if (and (safe-abs-dir-p nhome) (not (equal nhome "/")))
+                      (list (sh/path-join nhome "bin") (sh/path-join nhome ".local/bin"))
+                      nil))
+             (dirs (append pdirs (append (list "/usr/bin" "/bin" "/usr/local/bin") hdirs)))
+             (bufs (alloc-walk-bufs))
+             (home-id (resolve-home-once home bufs))
+             (res (scan-dirs-open dirs tool uid home-id bufs)))
+        (free-walk-bufs bufs)
+        res)))
+
+  ;; Locate a bare tool and return its vetted absolute path (closes the pinned fd immediately).
+  (def ossl-find-tool ((tool str)) -> (? str) !ffi
+    (let ((h (ossl-open-tool tool)))
+      (if (null h) nil (progn (c-close (cdr h)) (car h)))))
+
+  ;; Resolve an explicit tool override env var to a pinned (cons path fd) handle (fails closed if unsafe).
+  (def- open-explicit-exe ((var-name str) (raw str)) -> (pair str i64) (!fs-ro !ffi)
+    (cond
+      ((or (fx>= (bytes-find-byte raw 0 0) 0) (fx>= (bytes-find-byte raw 0 10) 0))
+       (error (cat "ossl_ffi: " var-name " is not a safe executable path: " raw)))
+      ((s/starts-with raw "/")
+       (let ((h (ossl-open-exe-path raw)))
+         (if (null h) (error (cat "ossl_ffi: " var-name " is not a safe executable path: " raw)) h)))
+      ((s/contains raw "/")
+       (let* ((ap (sh/path-join (sh/cwd) raw))
+              (h (ossl-open-exe-path ap)))
+         (if (null h) (error (cat "ossl_ffi: " var-name " is not a safe executable path: " raw)) h)))
+      (t
+       (let ((h (ossl-open-tool raw)))
+         (if (null h) (error (cat "ossl_ffi: " var-name " is not a safe executable tool: " raw)) h)))))
+
+  ;; Locate openssl CLI and pin its validated leaf inode (honors OPENSSL_BIN, fails closed if unusable).
+  (def ossl-open-openssl () -> (? (pair str i64)) (!fs-ro !ffi)
+    (let ((env-o (c-getenv-str "OPENSSL_BIN")))
+      (if (and (not (null env-o)) (not (equal env-o "")))
+        (open-explicit-exe "OPENSSL_BIN" env-o)
+        (ossl-open-tool "openssl"))))
+
+  ;; Locate qemu-aarch64 and pin its validated leaf inode (honors QEMU_AARCH64, fails closed if unusable).
+  (def ossl-open-qemu () -> (? (pair str i64)) (!fs-ro !ffi)
+    (let ((env-q (c-getenv-str "QEMU_AARCH64")))
+      (if (and (not (null env-q)) (not (equal env-q "")))
+        (open-explicit-exe "QEMU_AARCH64" env-q)
+        (let ((q1 (ossl-open-tool "qemu-aarch64")))
+          (if (not (null q1)) q1 (ossl-open-tool "qemu-aarch64-static"))))))
+
+  ;; Locate openssl CLI returning its vetted path string (convenience wrapper over ossl-open-openssl).
+  (def ossl-find-openssl () -> (? str) (!fs-ro !ffi)
+    (let ((h (ossl-open-openssl)))
+      (if (null h) nil (progn (c-close (cdr h)) (car h)))))
+
+  ;; Locate qemu-aarch64 returning its vetted path string (convenience wrapper over ossl-open-qemu).
+  (def ossl-find-qemu () -> (? str) (!fs-ro !ffi)
+    (let ((h (ossl-open-qemu)))
+      (if (null h) nil (progn (c-close (cdr h)) (car h)))))
+
+  ;; Read current process environment entries ("K=V") from /proc/self/environ without !fs effect.
+  (def- read-env-loop ((fd i64) (buf int) (sb !strbuf)) -> str !ffi
+    (let ((n (c-read fd buf 4096)))
+      (if (fx> n 0)
+        (read-env-loop fd buf (strbuf-push-str! sb (ffi-read-str buf n)))
+        (strbuf-to-str sb))))
+
+  ;; Split a NUL-delimited byte string into a list of non-empty entries.
+  (def- split-nul-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((z (bytes-find-byte s i 0)))
+        (if (fx< z 0)
+          (reverse (if (fx< i n) (cons (sub s i n) acc) acc))
+          (let ((item (sub s i z)))
+            (split-nul-loop s (fx+ z 1) n (if (fx> (len item) 0) (cons item acc) acc)))))))
+
+  ;; Read current process environ list via /proc/self/environ.
+  (def- read-self-environ () -> (list str) !ffi
+    (let ((fd (c-openat2 -100 "/proc/self/environ" 524288)))
+      (if (fx< fd 0)
+        nil
+        (let* ((buf (ffi-alloc-buf 4096))
+               (raw (read-env-loop fd buf (strbuf-new 2048))))
+          (ffi-free-buf buf 4096)
+          (c-close fd)
+          (split-nul-loop raw 0 (len raw) nil)))))
+
+  ;; Check whether an override list contains key k.
+  (def- env-key-overridden-p ((k str) (ovs (list (pair str (? str))))) -> bool
+    (cond
+      ((null ovs) nil)
+      ((equal (car (car ovs)) k) t)
+      (t (env-key-overridden-p k (cdr ovs)))))
+
+  ;; Filter base env entries whose key appears in ovs.
+  (def- filter-base-env ((base (list str)) (ovs (list (pair str (? str)))) (acc (list str))) -> (list str)
+    (if (null base)
+      (reverse acc)
+      (let* ((ent (car base))
+             (eqi (bytes-find-byte ent 0 61))
+             (keep (if (fx<= eqi 0) t (not (env-key-overridden-p (sub ent 0 eqi) ovs)))))
+        (filter-base-env (cdr base) ovs (if keep (cons ent acc) acc)))))
+
+  ;; Append non-nil override entries "K=V" onto env list.
+  (def- append-env-ovs ((ovs (list (pair str (? str)))) (acc (list str))) -> (list str)
+    (if (null ovs)
+      acc
+      (let ((k (car (car ovs)))
+            (v (cdr (car ovs))))
+        (append-env-ovs (cdr ovs) (if (null v) acc (cons (cat k "=" v) acc))))))
+
+  ;; Build NUL-terminated C string pointer array #(arr-ptr arr-cap item-bufs) rejecting embedded NULs.
+  (def- fill-cstr-array ((xs (list str)) (arr int) (idx i64) (bps (list (pair int i64))))
+    -> (list (pair int i64)) !ffi
+    (if (null xs)
+      bps
+      (let ((s (car xs)))
+        (if (fx>= (bytes-find-byte s 0 0) 0)
+          (error "ossl_ffi: embedded NUL in exec argument/env")
+          (let ((bp (alloc-cstr s)))
+            (ffi-write-i64 arr (fx* idx 8) (car bp))
+            (fill-cstr-array (cdr xs) arr (fx+ idx 1) (cons bp bps)))))))
+
+  ;; Allocate a NULL-terminated char** C array from a list of strings.
+  (def- alloc-cstr-array ((xs (list str))) -> (tuple int i64 (list (pair int i64))) !ffi
+    (let* ((cap (fx* (fx+ (len xs) 1) 8))
+           (arr (ffi-alloc-buf cap))
+           (bps (fill-cstr-array xs arr 0 nil)))
+      (vec arr cap bps)))
+
+  ;; Free all buffers allocated by alloc-cstr-array.
+  (def- free-cstr-array-items ((bps (list (pair int i64)))) -> nil !ffi
+    (if (null bps) nil (progn (free-str (car bps)) (free-cstr-array-items (cdr bps)))))
+
+  ;; Free the pointer array and every string inside it.
+  (def- free-cstr-array ((a (tuple int i64 (list (pair int i64))))) -> nil !ffi
+    (progn (free-cstr-array-items (at a 2)) (ffi-free-buf (at a 0) (at a 1)) nil))
+
+  ;; Pack one struct pollfd (int32 fd, int16 events, int16 revents=0) into pfds at byte offset off.
+  (def- set-pollfd ((pfds int) (off i64) (fd i64) (ev i64)) -> nil !ffi
+    (progn (ffi-write-i64 pfds off (fxor (fxand fd 4294967295) (fxshl ev 32))) nil))
+
+  ;; Read u16 revents from struct pollfd bytes at slot offset off.
+  (def- poll-revents ((b str) (off i64)) -> i64
+    (fxor (char-code-at b (fx+ off 6)) (fxshl (char-code-at b (fx+ off 7)) 8)))
+
+  ;; Decode Linux waitpid status word into POSIX exit code (128+sig on signal termination).
+  (def- decode-wait-status ((w i64)) -> i64
+    (if (fx= (fxand w 127) 0) (fxand (fxshr w 8) 255) (fx+ 128 (fxand w 127))))
+
+  ;; Terminate child process group (-pid) and direct child pid with SIGKILL.
+  (def- kill-child-pgrp ((pid i64)) -> nil !ffi
+    (progn (c-kill (fx- 0 pid) 9) (c-kill pid 9) nil))
+
+  ;; Reap child pid via blocking waitpid(2) retrying on EINTR (stopping immediately on ECHILD), returning POSIX exit code.
+  (def- waitpid-reap ((pid i64) (st-buf int) (tries i64)) -> i64 !ffi
+    (let ((r (c-waitpid pid st-buf 0)))
+      (cond
+        ((fx= r pid) (decode-wait-status (read-u32-le st-buf)))
+        ((and (fx< r 0) (fx= (libc-errno) 10)) -1)
+        ((fx> tries 0) (waitpid-reap pid st-buf (fx- tries 1)))
+        (t -1))))
+
+  ;; Read monotonic clock in nanoseconds via libc clock_gettime(CLOCK_MONOTONIC=1) without !io effect.
+  (def- mono-ns ((ts-buf int)) -> i64 !ffi
+    (if (fx= (c-clock-gettime 1 ts-buf) 0)
+      (fx+ (fx* (to-i64 (ffi-read-u64 ts-buf 0)) 1000000000) (to-i64 (ffi-read-u64 ts-buf 8)))
+      0))
+
+  ;; Read thread-local libc errno (4-byte int via __errno_location).
+  (def- libc-errno () -> i64 !ffi
+    (bytes-u32-at (ffi-read-str (c-errno-loc) 4) 0))
+
+  ;; Sleep min(remaining, 5) ms until deadline-ns via poll(NULL, 0, ms).
+  (def- sleep-deadline-step ((now i64) (deadline-ns i64)) -> nil !ffi
+    (let* ((d (fx/ (fx- deadline-ns now) 1000000))
+           (ms (cond ((fx<= d 0) 1) ((fx> d 5) 5) (t d))))
+      (c-poll 0 0 ms)
+      nil))
+
+  ;; Probe thread-group exit via Linux pidfd_open(434) + poll(POLLIN, 0) without reaping.
+  ;; Returns: 1 = entire thread group exited (POLLIN), 0 = thread group still running, -1 = pidfd_open unavailable.
+  (def- pidfd-exit-state ((pid i64) (pfds int)) -> i64 !ffi
+    (let ((pfd (c-syscall2 434 pid 0)))
+      (if (fx< pfd 0)
+        -1
+        (progn
+          (set-pollfd pfds 0 pfd 1)
+          (let* ((pr (c-poll pfds 1 0))
+                 (rev (if (fx> pr 0) (poll-revents (ffi-read-str pfds 8) 0) 0)))
+            (c-close pfd)
+            (if (and (fx> pr 0) (not (fx= (fxand rev 1) 0))) 1 0))))))
+
+  ;; Background deferred reaper spawned ONLY when a timed-out child stays unreapable past the bounded WNOHANG grace
+  ;; (e.g. an external ptracer outside process group -pid holding exit status). Reaps pid once released without
+  ;; blocking the caller and without stealing unrelated children via waitpid(-1).
+  (def- deferred-reap-pid ((pid i64)) -> nil !ffi
+    (let ((buf (ffi-alloc-buf 8)))
+      (waitpid-reap pid buf 64)
+      (ffi-free-buf buf 8)
+      nil))
+
+  ;; Bounded nonblocking waitpid(WNOHANG) reap after SIGKILL (up to tries x 1ms).
+  ;; Returns t if pid is reaped or already gone (ECHILD), nil if still held (e.g. external ptracer).
+  (def- waitpid-reap-bounded ((pid i64) (st-buf int) (tries i64)) -> bool !ffi
+    (let ((w (c-waitpid pid st-buf 1)))
+      (cond
+        ((fx= w pid) t)
+        ((and (fx< w 0) (fx= (libc-errno) 10)) t)
+        ((fx<= tries 0) nil)
+        (t
+         (c-poll 0 0 1)
+         (waitpid-reap-bounded pid st-buf (fx- tries 1))))))
+
+  ;; Bounded nonblocking reap after kill-child-pgrp (20 ms), handing off to a detached background actor if still held.
+  (def- reap-after-kill ((pid i64) (st-buf int)) -> i64 (!ffi !actors)
+    (if (not (waitpid-reap-bounded pid st-buf 20))
+      (progn (spawn (lambda () (deferred-reap-pid pid)) nil) 124)
+      124))
+
+  ;; Kill process group (-pid) + child pid strictly while pid is STILL UNREAPED, then perform bounded + deferred reap.
+  (def- timeout-kill-and-reap ((pid i64) (st-buf int)) -> i64 (!ffi !actors)
+    (kill-child-pgrp pid)
+    (reap-after-kill pid st-buf))
+
+  ;; Nonblocking WNOHANG reap step used ONLY on the waitid persistent-error fallback when pidfd signals POLLIN (1)
+  ;; or pidfd_open is unavailable (-1). Checks deadline BEFORE waitpid(WNOHANG) so kill-child-pgrp ALWAYS executes
+  ;; while pid is still unreaped (never signaling a potentially recycled PGID). Returns -1 on ECHILD without kill().
+  (def- wait-child-fallback-reap ((pid i64) (st-buf int) (si-buf int) (pfds int) (ts-buf int)
+                                  (deadline-ns i64) (force-fb bool)) -> i64 (!ffi !actors)
+    (if (fx>= (mono-ns ts-buf) deadline-ns)
+      (timeout-kill-and-reap pid st-buf)
+      (let* ((w (c-waitpid pid st-buf 1))
+             (we (if (fx< w 0) (libc-errno) 0))
+             (now2 (mono-ns ts-buf)))
+        (cond
+          ((and (fx< w 0) (fx= we 10)) -1)
+          ((fx= w pid) (decode-wait-status (read-u32-le st-buf)))
+          ((fx>= now2 deadline-ns) (timeout-kill-and-reap pid st-buf))
+          (t
+           (sleep-deadline-step now2 deadline-ns)
+           (wait-child-deadline pid st-buf si-buf pfds ts-buf deadline-ns force-fb))))))
+
+  ;; Wait for child exit while keeping deadline-ns active even after stdout/stderr hit EOF.
+  ;; Primary path: non-reaping waitid(P_PID=1, pid, si-buf, WEXITED|WNOHANG|WNOWAIT=16777221) so pid stays waitable
+  ;; until the timeout decision.
+  ;; Fallback path (persistent non-ECHILD/non-EINTR waitid error such as EPERM/ENOSYS, or force-fb=t for testing):
+  ;; checks non-reaping pidfd_open(434)+poll(POLLIN) first (filtering zombie main-thread leaders with live workers,
+  ;; while still checking waitpid(WNOHANG) if pidfd_open is unavailable e.g. ENOSYS), then reaps ONLY via nonblocking
+  ;; waitpid(WNOHANG) so a ptracer holding exit status never blocks past deadline-ns.
+  ;; EVERY timeout calls kill-child-pgrp strictly BEFORE reaping (zero recycled-PGID race) with bounded + deferred reap.
+  ;; ECHILD (10) returns -1 without signaling -pid.
+  (def- wait-child-deadline ((pid i64) (st-buf int) (si-buf int) (pfds int) (ts-buf int)
+                             (deadline-ns i64) (force-fb bool)) -> i64 (!ffi !actors)
+    (cond
+      ((fx<= deadline-ns 0) (waitpid-reap pid st-buf 64))
+      ((fx>= (mono-ns ts-buf) deadline-ns) (timeout-kill-and-reap pid st-buf))
+      (t
+       (ffi-write-i64 si-buf 16 0)
+       (let* ((r (if force-fb -1 (c-waitid 1 pid si-buf 16777221)))
+              (err
+                (cond
+                  (force-fb 1)
+                  ((fx< r 0) (libc-errno))
+                  (t 0)))
+              (now (mono-ns ts-buf)))
+         (cond
+           ((and (fx< r 0) (fx= err 10)) -1)
+           ((fx>= now deadline-ns) (timeout-kill-and-reap pid st-buf))
+           ((and (fx= r 0) (fx= (bytes-u32-at (ffi-read-str si-buf 24) 16) pid))
+            (waitpid-reap pid st-buf 64))
+           ((and (fx< r 0) (not (fx= err 4)) (not (fx= (pidfd-exit-state pid pfds) 0)))
+            (wait-child-fallback-reap pid st-buf si-buf pfds ts-buf deadline-ns force-fb))
+           (t
+            (sleep-deadline-step now deadline-ns)
+            (wait-child-deadline pid st-buf si-buf pfds ts-buf deadline-ns force-fb)))))))
+
+  ;; Create a pipe2(O_CLOEXEC) pair with both descriptors guaranteed >= 3 (returns (cons rd wr) or nil on failure).
+  (def- make-pipe-ge3 ((p-buf int)) -> (? (pair i64 i64)) !ffi
+    (if (not (fx= (c-pipe2 p-buf 524288) 0))
+      nil
+      (let* ((b (ffi-read-str p-buf 8))
+             (r0 (bytes-u32-at b 0))
+             (w0 (bytes-u32-at b 4))
+             (r1 (lift-cloexec-ge3 r0))
+             (w1 (if (fx>= r1 0) (lift-cloexec-ge3 w0) (progn (c-close w0) -1))))
+        (if (and (fx>= r1 0) (fx>= w1 0))
+          (cons r1 w1)
+          (progn
+            (if (fx>= r1 0) (c-close r1) 0)
+            nil)))))
+
+  ;; Close both ends of an optional pipe pair.
+  (def- close-pipe-pair ((p (? (pair i64 i64)))) -> nil !ffi
+    (if (null p) nil (progn (c-close (car p)) (c-close (cdr p)) nil)))
+
+  ;; Deadlock-free poll(2) loop simultaneously feeding stdin (<= PIPE_BUF chunks) and draining stdout/stderr with optional deadline.
+  ;; Keeps feeding stdin even after stdout/stderr reach EOF until fully sent, child closes stdin (POLLERR), or deadline expires.
+  (def- poll-child-io ((pid i64) (in-wr i64) (in-ptr int) (sent i64) (in-len i64)
+                       (out-rd i64) (err-rd i64) (pfds int) (io-buf int) (ts-buf int)
+                       (out-sb !strbuf) (err-sb !strbuf) (deadline-ns i64)) -> (tuple bool str str) !ffi
+    (let ((now (if (fx> deadline-ns 0) (mono-ns ts-buf) 0)))
+      (cond
+        ((and (fx> deadline-ns 0) (fx>= now deadline-ns))
+         (if (fx>= in-wr 0) (c-close in-wr) 0)
+         (if (fx>= out-rd 0) (c-close out-rd) 0)
+         (if (fx>= err-rd 0) (c-close err-rd) 0)
+         (kill-child-pgrp pid)
+         (vec t (strbuf-to-str out-sb) (strbuf-to-str err-sb)))
+        ((and (fx< in-wr 0) (fx< out-rd 0) (fx< err-rd 0))
+         (vec nil (strbuf-to-str out-sb) (strbuf-to-str err-sb)))
+        (t
+         (let ((rem-ms
+                 (if (fx<= deadline-ns 0)
+                   -1
+                   (let ((d (fx/ (fx- deadline-ns now) 1000000)))
+                     (cond ((fx<= d 0) 1) ((fx> d 60000) 60000) (t d))))))
+           (set-pollfd pfds 0 in-wr 4)
+           (set-pollfd pfds 8 out-rd 1)
+           (set-pollfd pfds 16 err-rd 1)
+           (let ((pr (c-poll pfds 3 rem-ms)))
+             (cond
+               ((fx<= pr 0)
+                (poll-child-io pid in-wr in-ptr sent in-len out-rd err-rd pfds io-buf ts-buf out-sb err-sb deadline-ns))
+               (t
+                (let* ((pb (ffi-read-str pfds 24))
+                       (r0 (poll-revents pb 0))
+                       (r1 (poll-revents pb 8))
+                       (r2 (poll-revents pb 16))
+                       (in-st
+                         (cond
+                           ((fx< in-wr 0) (cons -1 sent))
+                           ((not (fx= (fxand r0 56) 0)) (progn (c-close in-wr) (cons -1 sent)))
+                           ((not (fx= (fxand r0 4) 0))
+                            (let* ((rem (fx- in-len sent))
+                                   (chunk (if (fx> rem 4096) 4096 rem))
+                                   (w (c-write in-wr (if (fx> sent 0) (ffi-ptr-add in-ptr sent) in-ptr) chunk)))
+                              (cond
+                                ((fx<= w 0) (progn (c-close in-wr) (cons -1 sent)))
+                                ((fx>= (fx+ sent w) in-len) (progn (c-close in-wr) (cons -1 (fx+ sent w))))
+                                (t (cons in-wr (fx+ sent w))))))
+                           (t (cons in-wr sent))))
+                       (out-n (if (and (fx>= out-rd 0) (not (fx= (fxand r1 57) 0))) (c-read out-rd io-buf 4096) -2))
+                       (out-rd1 (cond ((fx= out-n -2) out-rd) ((fx> out-n 0) out-rd) (t (progn (c-close out-rd) -1))))
+                       ((out-sb !strbuf) (if (fx> out-n 0) (strbuf-push-str! out-sb (ffi-read-str io-buf out-n)) out-sb))
+                       (err-n (if (and (fx>= err-rd 0) (not (fx= (fxand r2 57) 0))) (c-read err-rd io-buf 4096) -2))
+                       (err-rd1 (cond ((fx= err-n -2) err-rd) ((fx> err-n 0) err-rd) (t (progn (c-close err-rd) -1))))
+                       ((err-sb !strbuf) (if (fx> err-n 0) (strbuf-push-str! err-sb (ffi-read-str io-buf err-n)) err-sb)))
+                  (poll-child-io pid (car in-st) in-ptr (cdr in-st) in-len out-rd1 err-rd1
+                                 pfds io-buf ts-buf out-sb err-sb deadline-ns))))))))))
+
+  ;; Internal pinned execveat(AT_EMPTY_PATH) launcher with optional timeout-ms and test-only force-fb mode.
+  (def- exec-exe-timeout-impl ((h (pair str i64)) (args (list str)) (stdin str)
+                              (env-ovs (list (pair str (? str)))) (timeout-ms i64) (force-fb bool)) -> (tuple i64 str str) (!ffi !actors)
+    (let* ((disp (car h))
+           (lfd (cdr h))
+           (argv-a (alloc-cstr-array (cons disp args)))
+           (base-env (read-self-environ))
+           (final-env (if (null env-ovs) base-env (append-env-ovs env-ovs (filter-base-env base-env env-ovs nil))))
+           (envp-a (alloc-cstr-array final-env))
+           (in-bp (alloc-str stdin))
+           (p-buf (ffi-alloc-buf 8))
+           (pfds (ffi-alloc-buf 24))
+           (io-buf (ffi-alloc-buf 4096))
+           (st-buf (ffi-alloc-buf 8))
+           (si-buf (ffi-alloc-buf 128))
+           (ts-buf (ffi-alloc-buf 16))
+           (pp-in (make-pipe-ge3 p-buf))
+           (pp-out (if (null pp-in) nil (make-pipe-ge3 p-buf)))
+           (pp-err (if (null pp-out) nil (make-pipe-ge3 p-buf)))
+           (res
+             (if (or (null pp-in) (null pp-out) (null pp-err))
+               (progn
+                 (close-pipe-pair pp-in)
+                 (close-pipe-pair pp-out)
+                 (close-pipe-pair pp-err)
+                 (vec -1 "" "ossl_ffi: pipe2 failed"))
+               (let* ((in-rd (car pp-in)) (in-wr (cdr pp-in))
+                      (out-rd (car pp-out)) (out-wr (cdr pp-out))
+                      (err-rd (car pp-err)) (err-wr (cdr pp-err))
+                      (pid (c-fork)))
+                 (cond
+                   ((fx< pid 0)
+                    (close-pipe-pair pp-in) (close-pipe-pair pp-out) (close-pipe-pair pp-err)
+                    (vec -1 "" "ossl_ffi: fork failed"))
+                   ((fx= pid 0)
+                    (c-setpgid 0 0)
+                    (let ((lfd-c (if (fx< lfd 3) (lift-cloexec-ge3 lfd) lfd)))
+                      (if (or (fx< lfd-c 3)
+                              (not (fx= (c-dup2 in-rd 0) 0))
+                              (not (fx= (c-dup2 out-wr 1) 1))
+                              (not (fx= (c-dup2 err-wr 2) 2)))
+                        (c-exit-raw 126)
+                        (progn
+                          (c-execveat lfd-c "" (at argv-a 0) (at envp-a 0) 4096)
+                          (let ((dfd (c-dup lfd-c)))
+                            (if (fx>= dfd 3) (c-execveat dfd "" (at argv-a 0) (at envp-a 0) 4096) 0))
+                          (c-exit-raw 127))))
+                    (vec 127 "" ""))
+                   (t
+                    (c-setpgid pid pid)
+                    (c-close in-rd)
+                    (c-close out-wr)
+                    (c-close err-wr)
+                    (let* ((in-len (len stdin))
+                           (in-wr1 (if (fx= in-len 0) (progn (c-close in-wr) -1) in-wr))
+                           (dl (if (fx> timeout-ms 0) (fx+ (mono-ns ts-buf) (fx* timeout-ms 1000000)) 0))
+                           (io (poll-child-io pid in-wr1 (car in-bp) 0 in-len out-rd err-rd pfds io-buf ts-buf
+                                              (strbuf-new 256) (strbuf-new 128) dl))
+                           (rc (if (at io 0)
+                                 (reap-after-kill pid st-buf)
+                                 (wait-child-deadline pid st-buf si-buf pfds ts-buf dl force-fb))))
+                      (vec rc (at io 1) (at io 2)))))))))
+      (ffi-free-buf ts-buf 16)
+      (ffi-free-buf si-buf 128)
+      (ffi-free-buf st-buf 8)
+      (ffi-free-buf io-buf 4096)
+      (ffi-free-buf pfds 24)
+      (ffi-free-buf p-buf 8)
+      (free-str in-bp)
+      (free-cstr-array envp-a)
+      (free-cstr-array argv-a)
+      res))
+
+  ;; Execute a pinned executable handle (cons display-path lfd) directly via execveat(lfd, "", argv, envp, AT_EMPTY_PATH)
+  ;; with optional timeout-ms (<= 0 disables timeout) and env overrides. Zero path re-lookup at launch time;
+  ;; keeps all pipe/exec fds >= 3 before remapping 0/1/2 and enforces deadline through child exit (pgrp SIGKILL).
+  (def ossl-exec-exe-timeout ((h (pair str i64)) (args (list str)) (stdin str)
+                              (env-ovs (list (pair str (? str)))) (timeout-ms i64)) -> (tuple i64 str str) (!ffi !actors)
+    (exec-exe-timeout-impl h args stdin env-ovs timeout-ms nil))
+
+  ;; Deterministic test-only entry point exercising the waitid persistent-error fallback path (pidfd + WNOHANG reap)
+  ;; without requiring external syscall injection or ambient environment variables.
+  (def ossl-exec-exe-timeout-fallback ((h (pair str i64)) (args (list str)) (stdin str)
+                                       (env-ovs (list (pair str (? str)))) (timeout-ms i64)) -> (tuple i64 str str) (!ffi !actors)
+    (exec-exe-timeout-impl h args stdin env-ovs timeout-ms t))
+
+  ;; Execute a pinned executable handle directly via execveat(AT_EMPTY_PATH) without timeout.
+  (def ossl-exec-exe ((h (pair str i64)) (args (list str)) (stdin str)
+                      (env-ovs (list (pair str (? str))))) -> (tuple i64 str str) (!ffi !actors)
+    (ossl-exec-exe-timeout h args stdin env-ovs 0))
+
+  ;; Execute a pinned executable handle via execveat(AT_EMPTY_PATH), failing with diagnostic on non-zero exit.
+  (def ossl-must-exec-exe ((h (pair str i64)) (args (list str)) (stdin str) (label str)) -> str (!ffi !actors)
+    (let* ((r (ossl-exec-exe-timeout h args stdin nil 0))
+           (rc (at r 0))
+           (out (at r 1))
+           (err (at r 2)))
+      (if (fx= rc 0)
+        out
+        (error (cat "FAIL: " label " (exit=" (str rc) ") stderr=" err " stdout=" out)))))
+
+  ;; True when every required token appears in stdout.
+  (def- has-all-kems-p ((out str) (kems (list str))) -> bool
+    (cond
+      ((null kems) t)
+      ((s/contains out (car kems)) (has-all-kems-p out (cdr kems)))
+      (t nil)))
+
+  ;; Strict OpenSSL CLI KEM capability probe on a pinned executable handle (execveat, 30s timeout).
+  (def ossl-exe-has-kems ((h (pair str i64)) (kems (list str)) (label str)) -> bool (!ffi !actors)
+    (let* ((chk (ossl-exec-exe-timeout h (list "dgst" "-sha256") "" nil 30000))
+           (_ok (if (and (fx= (at chk 0) 0)
+                         (equal (s/trim (at chk 2)) "")
+                         (s/contains (at chk 1) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+                  t
+                  (error (cat label ": openssl CLI provider sanity check failed (rc="
+                              (str (at chk 0)) "): out=" (at chk 1) " err=" (at chk 2)))))
+           (r (ossl-exec-exe-timeout h (list "list" "-kem-algorithms") "" nil 30000))
+           (rc (at r 0))
+           (err (at r 2)))
+      (cond
+        ((and (fx= rc 0) (equal (s/trim err) ""))
+         (has-all-kems-p (at r 1) kems))
+        ((and (fx= rc 1)
+              (or (s/contains err "Unrecognized flag") (s/contains err "unknown option") (s/contains err "Invalid command"))
+              (not (s/contains err "configuration"))
+              (not (s/contains err "provider"))
+              (not (s/contains err "out of memory"))
+              (not (s/contains err "malloc"))
+              (not (s/contains err "internal error")))
+         nil)
+        (t (error (cat label ": openssl list -kem-algorithms failed (rc=" (str rc) "): " err))))))
+
+  ;; Release an OpenSSL EVP_PKEY returned by ossl-hy-keygen.
+  (def ossl-pkey-free ((pk int)) -> nil !ffi
+    (if (ffi-ptr-null? pk) nil (progn (c-pkey-free pk) nil))))
