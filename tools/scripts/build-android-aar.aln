@@ -11,6 +11,7 @@
 (import str :as s)
 (import sh :as sh)
 (import sjson :as j)
+(import fs_safe :as fs)
 
 ;; Print CLI usage to stderr and return exit code 2.
 (def usage () -> i64 !io
@@ -173,47 +174,27 @@
   (let ((r (xa-try (lambda () -> bool (sh/symlink-p p)))))
     (and (eq (at r 0) 'ok) (eq (at r 1) t))))
 
-;; Walk every prefix component of `p` via `sys-lstat`, returning true if any prefix is a symlink or fails lstat.
-(def- symlink-prefix-loop ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
-  (cond
-    ((fx> i n) nil)
-    ((and (fx< i n) (not (fx= (byte p i) 47)))
-     (symlink-prefix-loop p (fx+ i 1) n))
-    (t
-     (let ((pfx (sub p 0 i)))
-       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
-         (symlink-prefix-loop p (fx+ i 1) n)
-         (let ((lr (xa-try (lambda () (sys-lstat pfx)))))
-           (if (not (and (vecp lr) (eq (at lr 0) 'ok)))
-             t
-             (let ((st (at lr 1)))
-               (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
-                 t
-                 (symlink-prefix-loop p (fx+ i 1) n))))))))))
-
-;; True when `p` or any existing ancestor directory of `p` is a symbolic link (fails closed on lstat errors).
-(def- symlink-ancestor-p ((p str)) -> bool (!fs-ro !try)
-  (let ((n (len p)))
-    (if (fx= n 0)
-      nil
-      (symlink-prefix-loop p (if (fx= (byte p 0) 47) 1 0) n))))
+;; True when running on a Darwin host (`uname -s` is "Darwin").
+(def- darwin-host-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Validate the --out path so packaging never clobbers an existing directory or symlink.
-(def- validate-out-path ((out str) (name str)) -> (? str) (!fs-ro !try)
+(def- validate-out-path ((out str) (name str) (darwin bool)) -> (? str) (!fs-ro !try)
   (let ((aar (if (s/ends-with out ".aar") out (sh/path-join out (cat name ".aar")))))
     (cond
-      ((symlink-ancestor-p out) "--out must not be a symlink or traverse a symlinked directory")
+      ((fs/symlink-ancestor-p out darwin) "--out must not be a symlink or traverse a symlinked directory")
       ((and (s/ends-with out ".aar") (try-dir-p out))
        "--out ends with .aar but already exists as a directory")
       ((and (not (s/ends-with out ".aar")) (try-exists-p out) (not (try-dir-p out)))
        "--out exists as a non-directory file (use a .aar suffix or a directory path)")
-      ((symlink-ancestor-p aar) "resolved .aar output path must not be a symlink or traverse a symlinked directory")
+      ((fs/symlink-ancestor-p aar darwin) "resolved .aar output path must not be a symlink or traverse a symlinked directory")
       ((try-dir-p aar) "resolved .aar output path already exists as a directory")
       (t nil))))
 
 ;; Validate all parsed options before invoking any compiler or tool; returns nil or an error string.
 ;; build/alien has only the -O1 and -O2 tiers, so --opt-level accepts exactly those two.
-(def- validate-opts ((opts (map str any))) -> (? str) (!fs-ro !try)
+(def- validate-opts ((opts (map str any)) (darwin bool)) -> (? str) (!fs-ro !try)
   (let ((file (get opts "file"))
         (name (get opts "name"))
         (pkg (get opts "package"))
@@ -233,7 +214,7 @@
       ((not (pkg-valid-p pkg))
        "--package must match ^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$ with no JVM keyword segments")
       ((not (path-safe-p out)) "--out must be a non-empty path without '..' traversal")
-      ((not (null (validate-out-path out name))) (validate-out-path out name))
+      ((not (null (validate-out-path out name darwin))) (validate-out-path out name darwin))
       ((eq (car (parse-abis abis)) 'err) (cdr (parse-abis abis)))
       ((fx< (parse-api api) 0) "--android-api must be an integer in 26..36")
       ((and (fx> (len pfx) 0) (not (c-prefix-valid-p pfx)))
@@ -244,11 +225,11 @@
        "--gc-size must be a positive integer byte count (<= 15 digits)")
       ((and (not (null gr)) (not (path-safe-p gr)))
        "--emit-gradle must be a safe path without '..' traversal")
-      ((and (not (null gr)) (symlink-ancestor-p gr))
+      ((and (not (null gr)) (fs/symlink-ancestor-p gr darwin))
        "--emit-gradle must not be a symlink or traverse a symlinked directory")
       ((and (not (null src)) (not (path-safe-p src)))
        "--emit-sources must be a safe path without '..' traversal")
-      ((and (not (null src)) (symlink-ancestor-p src))
+      ((and (not (null src)) (fs/symlink-ancestor-p src darwin))
        "--emit-sources must not be a symlink or traverse a symlinked directory")
       ((and (not (null (get opts "lib-dir"))) (not (path-safe-p (get opts "lib-dir"))))
        "--lib-dir must be a safe path without '..' traversal")
@@ -1401,7 +1382,7 @@
     (cond
       ((and (pairp opts) (eq (car opts) 'err)) (progn (print-err (cat "error: " (cdr opts))) (usage)))
       ((get opts "help") (progn (usage) 0))
-      (t (let ((err (validate-opts opts)))
+      (t (let ((err (validate-opts opts (darwin-host-p))))
            (if (not (null err))
              (progn (print-err (cat "error: " err)) (usage))
              (run-build opts)))))))
