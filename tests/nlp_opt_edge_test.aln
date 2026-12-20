@@ -681,6 +681,32 @@
          (out (la/kkt-ldl-solve-in (f64-vec-make 16 1.0) p (f64-vec-make 8 1.0) 1152921504606846974 4)))
     (and (fx= (f64-vec-len out) 8) (f64= (f64-vec-ref out 0) 1.0))))
 
+;; Verifies kkt-cong-bk handles extreme positive/negative scales without overflow and kkt-equil-bk propagates NaN diagonals.
+(def- kkt-equil-cong-boundary-ok? () -> bool
+  (let* ((nn 10)
+         (base-tiny (f64-vec-make 100 1.0e-200))
+         (kv-neg (f64-vec-make 20 -1.0e200))
+         (kw-neg (la/kkt-cong-bk base-tiny (f64-vec-make 100 0.0) kv-neg 8 nn 0.0))
+         (v90 (f64-vec-ref kw-neg 90))
+         (kv-big (f64-vec-make 20 1.0e200))
+         (kw-big (la/kkt-cong-bk base-tiny (f64-vec-make 100 0.0) kv-big 8 nn 0.0))
+         (b90 (f64-vec-ref kw-big 90))
+         (base-pos (f64-vec-make 100 1.0))
+         (kv-pos (f64-vec-make 20 2.0))
+         (kw-pos (la/kkt-cong-bk base-pos (f64-vec-make 100 0.0) kv-pos 8 nn 0.0))
+         (p90 (f64-vec-ref kw-pos 90))
+         (base4 (f64-vec-make 100 4.0))
+         ((kv-d !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 20 2.0) 15 (f64/ 0.0 0.0)) 16 16.0))
+         (eq (la/kkt-equil-bk base4 kv-d nn)))
+    (and (f64= (f64- v90 v90) 0.0)
+         (f64< (absf (f64- v90 1.0e200)) 1.0e186)
+         (f64= (f64- b90 b90) 0.0)
+         (f64< (absf (f64- b90 1.0e200)) 1.0e186)
+         (f64= p90 4.0)
+         (f64= (f64-vec-ref eq 5) 1.0)
+         (f64= (f64-vec-ref eq 6) 0.25)
+         (f64= (f64-vec-ref eq 4) 0.5))))
+
 ;; Strict zero-capability corpus: any raise or missing marker is a failure.
 (def main () -> str
   (match (c/nlp-options 1.0e-8 40)
@@ -690,6 +716,6 @@
        (if (and (cert-and-fd-regressions? lim) (qp-deep-stack-ok?) (qp-extreme-scale-ok?)
              (ldl-and-ipm-deep-stack-ok?) (qp-sqp-fastpath-ok? lim) (qp-sqp-audit-seals? lim)
              (ipm-kkt-audit-seals? lim) (ipm-kkt-extra-seals? lim) (ipm-kkt-eq1-seals? lim)
-             (ldl-sbase-overflow-sealed?))
+             (ldl-sbase-overflow-sealed?) (kkt-equil-cong-boundary-ok?))
          (fuzz 0 5381 lim o)
          "FAIL cert-and-fd-regressions")))))

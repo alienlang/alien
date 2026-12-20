@@ -487,9 +487,65 @@
            ((r/None) nil)))
         ((r/None) nil)))))
 
+;; Encodes a constructed node built from mixed Der and DerView children under default or explicit options.
+(def- (wrap-enc a) ((c i64) (t0 i64) (ks (list a))) -> (r/Option str)
+  (match (a/asn1-constructed c t0 ks) ((r/Some v) (a/der-encode v)) ((r/None) (r/None))))
+
+;; Encodes a constructed node built from mixed Der and DerView children under explicit Asn1Opts.
+(def- (wrap-enc-opts a b) ((c i64) (t0 i64) (ks (list a)) (o b)) -> (r/Option str)
+  (match (a/asn1-constructed c t0 ks) ((r/Some v) (a/der-encode-opts v o)) ((r/None) (r/None))))
+
+;; Verifies decoded DerView values compose cleanly inside constructed DER nodes and forged high-tag DerViews fail closed.
+(def- derview-compose-and-forged-cases ((errors (list str))) -> (list str)
+  (let* ((int5 (match (a/der-decode (hex-bytes "020105")) ((r/Some v) v) ((r/None) (error "int5"))))
+         (oid1 (match (a/der-decode (hex-bytes "0603550403")) ((r/Some v) v) ((r/None) (error "oid1"))))
+         (seq0 (match (a/der-decode (hex-bytes "3003020105")) ((r/Some v) v) ((r/None) (error "seq0"))))
+         (set-ord (match (a/der-decode (hex-bytes "310416003000")) ((r/Some v) v) ((r/None) (error "set-ord"))))
+         (set-dup (match (a/der-decode (hex-bytes "3106020101020102")) ((r/Some v) v) ((r/None) (error "set-dup"))))
+         (int1 (match (a/der-integer 1) ((r/Some v) v) ((r/None) (error "int1"))))
+         (ext-enc (match (a/der-decode (hex-bytes "a003020101")) ((r/Some v) v) ((r/None) (error "ext-enc"))))
+         (pdv-id-in (match (a/der-decode (hex-bytes "8500")) ((r/Some v) v) ((r/None) (error "pdv-id-in"))))
+         (pdv-id-der (match (a/asn1-constructed 2 0 (list pdv-id-in)) ((r/Some v) v) ((r/None) (error "pdv-id-der"))))
+         (pdv-id-view (match (a/der-decode (hex-bytes "a0028500")) ((r/Some v) v) ((r/None) (error "pdv-id-view"))))
+         (pdv-dv (match (a/der-decode (hex-bytes "82020102")) ((r/Some v) v) ((r/None) (error "pdv-dv"))))
+         (o-fields (match (a/asn1opts-with-set-order (a/asn1-opts) 'fields) ((r/Some o) o) ((r/None) (a/asn1-opts))))
+         (o-d2 (match (a/asn1opts-with-max-depth (a/asn1-opts) 2) ((r/Some o) o) ((r/None) (a/asn1-opts))))
+         (o-n2 (match (a/asn1opts-with-max-nodes (a/asn1-opts) 2) ((r/Some o) o) ((r/None) (a/asn1-opts))))
+         (o-b6 (match (a/asn1opts-with-max-bytes (a/asn1-opts) 6) ((r/Some o) o) ((r/None) (a/asn1-opts))))
+         (fg-hi (vec '__struct_asn1/derview (hex-bytes "5f1f0141")))
+         (fg-bad (vec '__struct_asn1/derview (hex-bytes "010101")))
+         (fg-set (vec '__struct_asn1/derview (hex-bytes "3106020102020101"))))
+    (->> errors
+      (check "decoded DerView children encode in SEQUENCE, SET, and shared DAG"
+        (and (equal (wrap-enc 0 16 (list int5)) (r/Some (hex-bytes "3003020105")))
+             (equal (wrap-enc 0 16 (list seq0)) (r/Some (hex-bytes "30053003020105")))
+             (equal (wrap-enc 0 16 (list int5 int5)) (r/Some (hex-bytes "3006020105020105")))
+             (equal (wrap-enc 0 17 (list int5 int1)) (r/Some (hex-bytes "3106020101020105")))
+             (equal (a/der-encode-opts set-ord o-fields) (r/Some (hex-bytes "310430001600")))
+             (r/none-p (a/der-encode-opts set-dup o-fields))
+             (equal (wrap-enc-opts 0 16 (list set-ord) o-fields) (r/Some (hex-bytes "3006310430001600")))
+             (r/none-p (wrap-enc-opts 0 16 (list set-dup) o-fields))))
+      (check "decoded DerView children enforce depth, node, and byte limits"
+        (and (r/none-p (wrap-enc-opts 0 16 (list seq0) o-d2))
+             (r/none-p (wrap-enc-opts 0 16 (list seq0) o-n2))
+             (r/none-p (wrap-enc-opts 0 16 (list seq0) o-b6))))
+      (check "decoded DerView children validate in EXTERNAL and EMBEDDED PDV schemas"
+        (and (equal (wrap-enc 0 8 (list oid1 ext-enc)) (r/Some (hex-bytes "280a0603550403a003020101")))
+             (equal (wrap-enc 0 11 (list pdv-id-view pdv-dv)) (r/Some (hex-bytes "2b08a002850082020102")))
+             (equal (wrap-enc 0 11 (list pdv-id-der pdv-dv)) (r/Some (hex-bytes "2b08a002850082020102")))
+             (r/none-p (wrap-enc 0 11 (list int5 pdv-dv)))))
+      (check "forged high-tag and malformed DerView values rejected directly and as children"
+        (and (not (a/asn1-node-p fg-hi))
+             (r/none-p (a/der-encode fg-hi))
+             (r/none-p (a/der-encode-opts fg-hi o-fields))
+             (r/none-p (wrap-enc 0 16 (list fg-hi)))
+             (r/none-p (wrap-enc 0 16 (list fg-bad)))
+             (r/none-p (wrap-enc 0 16 (list fg-set))))))))
+
 ;; Run all zero-capability conformance and forged-input tests.
 (def main () -> str
   (let ((errors (->> nil wire-suite extra-types integer-cases ordering-cases oid-cases deep-oid-cases
                     deep-seq-cases deep-set-cases deep-x509-and-forged-cases forged-cases
-                    forged-x509-lists forged-basic-cases dns-length-cases bounds pem-cases cert-cases)))
+                    forged-x509-lists forged-basic-cases dns-length-cases bounds pem-cases cert-cases
+                    derview-compose-and-forged-cases)))
     (if (null errors) "ALL_TESTS_PASSED" (cat "FAIL: " (string-join (reverse errors) ", ")))))
