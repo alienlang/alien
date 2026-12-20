@@ -1375,9 +1375,17 @@ static bool rt_op_ew_chain(RtState *st, const RtSlot *in, const RtEwChainSpec *s
  *   [ceil(N/16)][K/32][16] f32 group scales. vpandd / vpsrlw expand 64 nibbles per load and
  *   vpdpbusd multiplies them by int8 activations quantized per row (as q8_vnni); each group's
  *   exact int dot minus 8 * sum_group(a) is scaled by its f32 group scale in an fp32 lane
- *   accumulator and the row scale is applied once. This trades the f32-activation canonical
- *   q4 reduction (kept for M < RT_WPACK_Q4_MIN_M, i.e. decode) for int8 activation rounding,
- *   the standard Q4 x Q8 prefill contract.
+ *   accumulator and the row scale is applied once.
+ *   Numerical contract (narrow Q4 x Q8 prefill contract, intentionally narrower than unpacked
+ *   FP32 q4_g32):
+ *   - Safe normal rows/columns use int8 activation quantization + ascending-group binary32
+ *     accumulation with NO FP32 cancellation guard (multi-group FP32 cancellation across widely
+ *     differing group scales is NOT guarded on the packed int8 fast path, trading unpacked FP32
+ *     cancellation-exactness for ~2x prefill throughput).
+ *   - Exact FP32 Shewchuk fallback (rt_wpq4_recompute_half_f64) runs strictly on non-finite
+ *     outputs, unsafe/extreme scales, ngrp > 65536, or DAZ/FTZ-sensitive subnormal activation
+ *     rows (max |a| < 2^-41), guaranteeing FPE trap-freedom, 0*Inf/NaN compliance, and sibling-
+ *     column bit invariance. Callers requiring cancellation-exact FP32 dots use unpacked q4_g32.
  * ------------------------------------------------------------------------- */
 
 #define RT_WPACK_Q4_MIN_M 4
@@ -1392,13 +1400,12 @@ static bool rt_wpack_q8_bytes(int64_t n, int64_t k, int64_t *out) {
            !__builtin_mul_overflow(t, (int64_t)4, out);
 }
 
-/* Bytes of a q4_g32 pack (codes, group scales, and per-column max |scale|); K must be a multiple of 32. */
+/* Bytes of a q4_g32 pack (codes then scales); K must be a multiple of 32. */
 static bool rt_wpack_q4_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t g = rt_wp_ceil(n, 16), q = 0, s = 0, m = 0, qs = 0;
+    int64_t g = rt_wp_ceil(n, 16), q = 0, s = 0;
     if (n <= 0 || k <= 0 || (k % 32) != 0) return false;
     return !__builtin_mul_overflow(g * 16, k / 2, &q) && !__builtin_mul_overflow(g * 16, (k / 32) * 4, &s) &&
-           !__builtin_mul_overflow(g * 16, (int64_t)4, &m) && !__builtin_add_overflow(q, s, &qs) &&
-           !__builtin_add_overflow(qs, m, out);
+           !__builtin_add_overflow(q, s, out);
 }
 
 typedef struct {
@@ -1447,20 +1454,11 @@ static void rt_wpq_pack_task(void *ctx, int tid, int nt) {
                     d[s * 64 + l * 4 + b] = (uint8_t)(lo | (hi << 4));
                 }
             }
-        float *dm = (float *)(void *)(j->dst + (size_t)ng16 * (size_t)k8 * 64u) +
-                    (size_t)ng16 * (size_t)ngrp * 16u + (size_t)cg * 16u;
-        uint32_t smax_u[16] = { 0 };
         for (int64_t g = 0; g < ngrp; ++g)
             for (int64_t l = 0; l < 16; ++l) {
                 int64_t col = cg * 16 + l;
-                float sv = col < j->n ? j->sc[col * ngrp + g] : 0.0f;
-                ds[g * 16 + l] = sv;
-                uint32_t su;
-                memcpy(&su, &sv, sizeof(su));
-                su &= 0x7FFFFFFFu;
-                if (su > smax_u[l]) smax_u[l] = su;
+                ds[g * 16 + l] = col < j->n ? j->sc[col * ngrp + g] : 0.0f;
             }
-        for (int64_t l = 0; l < 16; ++l) memcpy(dm + l, &smax_u[l], sizeof(float));
     }
 }
 
@@ -1501,7 +1499,6 @@ typedef struct {
     int8_t *as8;      /* m x k quantized rows (row stride ka) */
     int32_t *gsum;    /* q4: m x k/32 group sums */
     float *ascale;
-    double *al1;      /* q4: per-row strict-upper L1 norm for exact Higham cancellation guard */
     int64_t *asum;
     uint8_t *azero;
     const uint8_t *wp;
@@ -1515,7 +1512,7 @@ typedef struct {
 } RtWpqGemm;
 
 /* Quantizes rows [r0, r1) exactly like rt_op_qgemm's q8_vnni activation path; for q4, handles
- * DAZ/FTZ subnormals and strict-upper row L1 privately without modifying rt_quant_compute_scale_f32. */
+ * DAZ/FTZ subnormal rows privately without modifying shared rt_quant_compute_scale_f32. */
 static void rt_wpq_quant_rows(RtWpqGemm *g, int64_t r0, int64_t r1) {
     const __m512 vmin = _mm512_set1_ps(-127.0f), vmax = _mm512_set1_ps(127.0f);
     for (int64_t r = r0; r < r1; ++r) {
@@ -1569,29 +1566,17 @@ static void rt_wpq_quant_rows(RtWpqGemm *g, int64_t r0, int64_t r1) {
         int64_t rsum = 0;
         if (all_zero || (g->q4 && !rt_wpq4_scale_f32_safe(asc))) {
             memset(q, 0, (size_t)g->ka);
-            if (g->al1) g->al1[r] = 0.0;
         } else {
             const __m512 vasc = _mm512_set1_ps(asc);
-            const __m512i vabs = _mm512_set1_epi32(0x7FFFFFFF);
-            __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
-            double l1 = 0.0;
             int64_t j = 0;
             for (; j + 16 <= g->k; j += 16) {
-                __m512 va = _mm512_loadu_ps(arow + j);
-                __m512i qi = rt_quant_round16_avx512(va, vasc, vmin, vmax);
+                __m512i qi = rt_quant_round16_avx512(_mm512_loadu_ps(arow + j), vasc, vmin, vmax);
                 rsum += (int64_t)_mm512_reduce_add_epi32(qi);
                 _mm_storeu_si128((__m128i *)(void *)(q + j), _mm512_cvtsepi32_epi8(qi));
-                if (g->al1) {
-                    __m512 af = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(va), vabs));
-                    s0 = _mm512_add_pd(s0, _mm512_cvtps_pd(_mm512_castps512_ps256(af)));
-                    s1 = _mm512_add_pd(s1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(af, 1)));
-                }
             }
-            if (g->al1) l1 = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
             for (; j < g->k; ++j) {
                 float x = arow[j];
                 if (x == 0.0f) x = 0.0f;
-                if (g->al1) l1 += fabs((double)x);
                 int32_t v = rt_rne_i32(x / asc);
                 if (v < -127) v = -127;
                 if (v > 127) v = 127;
@@ -1599,7 +1584,6 @@ static void rt_wpq_quant_rows(RtWpqGemm *g, int64_t r0, int64_t r1) {
                 rsum += v;
             }
             for (; j < g->ka; ++j) q[j] = 0;
-            if (g->al1) g->al1[r] = l1 * (1.0 + 1e-6);
         }
         g->asum[r] = rsum;
         if (g->q4) {
@@ -1876,11 +1860,12 @@ static inline __mmask16 rt_wpq4_vec_nonfinite_mask(__m512 v) {
     return _mm512_cmpge_epu32_mask(u, _mm512_set1_epi32(0x7F800000));
 }
 
-/* Cold cancellation-exact recompute for flagged lanes of one 16-column packed q4_g32 half.
+/* Cold exact recompute for flagged lanes (non-finite output, unsafe/extreme scale, ngrp > 65536,
+ * or DAZ/FTZ-sensitive subnormal activation row) of one 16-column packed q4_g32 half.
  * Uses the original FP32 activation row (not quantized int8 as8) with pure-integer f32->f64 bit
- * decode (DAZ/FTZ immune), Shewchuk adaptive FP64 expansion, and Boldo-Melquiond single rounding,
- * matching unpacked rt_q4_dot_exact_f32 bit-for-bit across extreme scales, subnormals, 0*Inf/NaN,
- * and arbitrary multi-term cancellation while keeping every safe (row, lane) bit-independent. */
+ * decode (DAZ/FTZ immune), Shewchuk adaptive FP64 expansion, and pure-integer Boldo-Melquiond
+ * single rounding, matching unpacked rt_q4_dot_exact_f32 bit-for-bit on flagged lanes while
+ * keeping every safe (row, lane) bit-independent. */
 static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
     const uint8_t *w, const float *s, const float *a_row,
     int64_t ngrp, __mmask16 mask, float *dst) {
@@ -1995,8 +1980,9 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
 
 /* Explicit-register q4 MR x 32 microkernel core over all K/32 groups of one 32-column panel.
  * Uses scalar ZMM accumulators (zero indexed vector arrays, zero hot-loop spills), factors
- * per-row activation scale to the store epilogue for exact opposite-group cancellation, and
- * branchlessly zero-masks unsafe scales so hot loops never trap under FP exceptions. */
+ * per-row activation scale to the store epilogue, and branchlessly zero-masks unsafe scales
+ * so hot loops never trap under FP exceptions (narrow Q4 x Q8 prefill contract: ascending-group
+ * binary32 accumulation on safe lanes; exact Shewchuk fallback strictly on flagged lanes). */
 #define RT_WPQ4_FOR_1(OP) OP(0)
 #define RT_WPQ4_FOR_2(OP) OP(0); OP(1)
 #define RT_WPQ4_FOR_3(OP) OP(0); OP(1); OP(2)
@@ -2028,139 +2014,6 @@ static __attribute__((noinline, cold)) void rt_wpq4_recompute_half_f64(
         f1_##R = _mm512_add_ps(f1_##R, rt_wpq4_mul_nc(_mm512_cvtepi32_ps(i1_##R), sc1));         \
     } while (0)
 
-/* Vectorized Stage-1 upward-rounded per-lane Higham cancellation check (runs after the K-loop
- * on valid finite lanes only: zero K-loop overhead, zero sibling coupling, zero FPE traps). */
-static inline __mmask16 rt_wpq4_cancel_mask(__m512 vr, __m512 vsm, __mmask16 valid_m,
-                                            double al1, double gamma) {
-    if (!valid_m || al1 == 0.0) return 0;
-    if (!isfinite(gamma)) return valid_m;
-    double c = (8.0 * gamma) * al1;
-    /* All valid lanes have |vsm| <= 2^48, so c < 2^78 guarantees cf * vsm < 2^126 (never overflows). */
-    if (!isfinite(c) || c >= 0x1p78) return valid_m;
-    float cf;
-    if (c <= 0x1p-126) {
-        cf = 0x1p-126f;
-    } else {
-        cf = (float)c;
-        uint32_t cu;
-        memcpy(&cu, &cf, sizeof(cu));
-        if (cu < 0x7F7FFFFFu) { ++cu; memcpy(&cf, &cu, sizeof(cf)); }
-    }
-    const __m512i smu = _mm512_maskz_mov_epi32(
-        valid_m, _mm512_and_si512(_mm512_castps_si512(vsm), _mm512_set1_epi32(0x7FFFFFFF)));
-    const __mmask16 sm_nz = _mm512_test_epi32_mask(smu, smu);
-    if (!sm_nz) return 0;
-    const __m512 vt = _mm512_mul_ps(_mm512_set1_ps(cf), _mm512_castsi512_ps(smu));
-    const __m512i tu = _mm512_castps_si512(vt);
-    const __mmask16 ovf = _mm512_cmpge_epu32_mask(tu, _mm512_set1_epi32(0x7F7FFFFD));
-    __m512i thu = _mm512_mask_blend_epi32(ovf, _mm512_add_epi32(tu, _mm512_set1_epi32(2)),
-                                          _mm512_set1_epi32(0x7F7FFFFF));
-    thu = _mm512_max_epu32(thu, _mm512_set1_epi32(0x00800000));
-    const __m512i ab = _mm512_and_si512(_mm512_castps_si512(vr), _mm512_set1_epi32(0x7FFFFFFF));
-    return _mm512_mask_cmple_epu32_mask(sm_nz, ab, thu);
-}
-
-/* Interval-certified FP64 dot for one packed q4_g32 lane: returns true iff [y_d-e, y_d+e] lies
- * strictly on one side of 0 in normal binary32 range and rounds to one single float bit pattern. */
-static inline bool rt_wpq4_col_f64_certified(const uint8_t *w, const float *s, const float *a_row,
-                                             int64_t ngrp, int lane, double S1, float *out_f32) {
-    double y_d = 0.0;
-    for (int64_t g = 0; g < ngrp; ++g) {
-        uint32_t su = rt_f32_load_u32(s + g * 16 + lane);
-        if ((su & 0x7FFFFFFFu) == 0u) continue;
-        double gdot = 0.0;
-        for (int st = 0; st < 4; ++st) {
-            const uint8_t *wb = w + (g * 4 + st) * 64 + lane * 4;
-            const float *ag = a_row + g * 32 + st * 8;
-            for (int b = 0; b < 4; ++b) {
-                uint8_t byte = wb[b];
-                gdot += (double)ag[b] * (double)((int)(byte & 0x0Fu) - 8);
-                gdot += (double)ag[b + 4] * (double)((int)(byte >> 4) - 8);
-            }
-        }
-        y_d += gdot * rt_f32_bits_to_f64_exact(su);
-    }
-    double err_d = 1.05 * ((double)(ngrp + 40) * 0x1p-52) * (8.0 * S1);
-    if (isfinite(y_d) && isfinite(err_d) && fabs(y_d) > 0x1p-120 && fabs(y_d) < 0x1p126 && err_d < 0x1p120) {
-        double e2 = err_d + fabs(y_d) * 0x1p-50;
-        double lo = y_d - e2, hi = y_d + e2;
-        if ((lo > 0.0 && hi > 0.0) || (lo < 0.0 && hi < 0.0)) {
-            float flo = (float)lo, fhi = (float)hi;
-            uint32_t ulo, uhi;
-            memcpy(&ulo, &flo, sizeof(ulo));
-            memcpy(&uhi, &fhi, sizeof(uhi));
-            if (ulo == uhi) {
-                *out_f32 = flo;
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/* Cold Stage-2 exact per-lane Higham L1 verifier for packed q4_g32: filters false positives
- * via hoisted AVX-512 FP64 reduction, uses interval-certified FP64 on ordinary nonzero lanes,
- * and invokes Shewchuk exact expansion strictly on true cancellation or binary32 midpoints. */
-static __attribute__((noinline, cold)) void rt_wpq4_check_cancel_half(
-    const uint8_t *w, const float *s, const float *a_row,
-    int64_t ngrp, __mmask16 cand_mask, double gamma, float *dst) {
-    if (!isfinite(gamma)) {
-        rt_wpq4_recompute_half_f64(w, s, a_row, ngrp, cand_mask, dst);
-        return;
-    }
-    const __m512i amask = _mm512_set1_epi32(0x7FFFFFFF);
-    double s1_lane[16] = { 0 };
-    if (__builtin_popcount((unsigned)cand_mask) == 1) {
-        int l = __builtin_ctz((unsigned)cand_mask);
-        __m512d vtot = _mm512_setzero_pd();
-        for (int64_t g = 0; g < ngrp; ++g) {
-            uint32_t su = rt_f32_load_u32(s + g * 16 + l) & 0x7FFFFFFFu;
-            if (su == 0u) continue;
-            __m512d vs = _mm512_set1_pd(rt_f32_bits_to_f64_exact(su));
-            const float *ag = a_row + g * 32;
-            __m512 f0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512((const void *)ag), amask));
-            __m512 f1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512((const void *)(ag + 16)), amask));
-            __m512d gl = _mm512_add_pd(
-                _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(f0)), _mm512_cvtps_pd(_mm512_extractf32x8_ps(f0, 1))),
-                _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(f1)), _mm512_cvtps_pd(_mm512_extractf32x8_ps(f1, 1))));
-            vtot = _mm512_fmadd_pd(gl, vs, vtot);
-        }
-        s1_lane[l] = _mm512_reduce_add_pd(vtot);
-    } else {
-        for (int64_t g = 0; g < ngrp; ++g) {
-            const float *ag = a_row + g * 32;
-            __m512 f0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512((const void *)ag), amask));
-            __m512 f1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512((const void *)(ag + 16)), amask));
-            __m512d s0 = _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(f0)),
-                                       _mm512_cvtps_pd(_mm512_extractf32x8_ps(f0, 1)));
-            __m512d s1 = _mm512_add_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(f1)),
-                                       _mm512_cvtps_pd(_mm512_extractf32x8_ps(f1, 1)));
-            double g_l1 = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
-            uint32_t m = (uint32_t)cand_mask;
-            while (m) {
-                int l = __builtin_ctz(m);
-                m &= m - 1u;
-                uint32_t su = rt_f32_load_u32(s + g * 16 + l) & 0x7FFFFFFFu;
-                if (su != 0u) s1_lane[l] += g_l1 * rt_f32_bits_to_f64_exact(su);
-            }
-        }
-    }
-    __mmask16 recomp = 0;
-    uint32_t m = (uint32_t)cand_mask;
-    while (m) {
-        int l = __builtin_ctz(m);
-        m &= m - 1u;
-        if (s1_lane[l] > 0.0 && fabs(rt_f32_to_f64_exact(dst[l])) <= (8.0 * gamma) * s1_lane[l]) {
-            float cert = 0.0f;
-            if (rt_wpq4_col_f64_certified(w, s, a_row, ngrp, l, s1_lane[l], &cert))
-                dst[l] = cert;
-            else
-                recomp |= (__mmask16)(1u << (unsigned)l);
-        }
-    }
-    if (recomp) rt_wpq4_recompute_half_f64(w, s, a_row, ngrp, recomp, dst);
-}
-
 #define RT_WPQ4_STORE_ROW(R)                                                                     \
     float *crow_##R = dst + (int64_t)(R) * dst_ld;                                               \
     const __m512 as_##R = rbad_##R ? _mm512_setzero_ps() : _mm512_set1_ps(asr_##R);              \
@@ -2172,33 +2025,24 @@ static __attribute__((noinline, cold)) void rt_wpq4_check_cancel_half(
                                                   rt_wpq4_vec_nonfinite_mask(r0_##R)));          \
     const __mmask16 fix1_##R = (__mmask16)(mk1 & ((rbad_##R ? (__mmask16)0xFFFFu : sc_bad1) |    \
                                                   rt_wpq4_vec_nonfinite_mask(r1_##R)));          \
-    const double al1_##R = al1 ? al1[r0 + (R)] : 0.0;                                            \
-    const __mmask16 canc0_##R = rt_wpq4_cancel_mask(r0_##R, vsm0, (__mmask16)(mk0 & ~fix0_##R),  \
-                                                    al1_##R, wp_gamma);                          \
-    const __mmask16 canc1_##R = mk1                                                              \
-        ? rt_wpq4_cancel_mask(r1_##R, vsm1, (__mmask16)(mk1 & ~fix1_##R), al1_##R, wp_gamma) : 0;\
-    any_fix |= (uint32_t)(fix0_##R | fix1_##R | canc0_##R | canc1_##R)
+    any_fix |= (uint32_t)(fix0_##R | fix1_##R)
 
 #define RT_WPQ4_FIX_ROW(R)                                                                       \
     do {                                                                                         \
-        if ((uint32_t)(fix0_##R | fix1_##R | canc0_##R | canc1_##R) != 0u) {                     \
+        if ((uint32_t)(fix0_##R | fix1_##R) != 0u) {                                             \
             const float *af = a_f32 + (r0 + (R)) * K;                                            \
             if (fix0_##R)                                                                        \
                 rt_wpq4_recompute_half_f64(w0, s0, af, ngrp, fix0_##R, crow_##R);                \
             if (fix1_##R)                                                                        \
                 rt_wpq4_recompute_half_f64(w1, s1, af, ngrp, fix1_##R, crow_##R + 16);           \
-            if (canc0_##R)                                                                       \
-                rt_wpq4_check_cancel_half(w0, s0, af, ngrp, canc0_##R, wp_gamma, crow_##R);      \
-            if (canc1_##R)                                                                       \
-                rt_wpq4_check_cancel_half(w1, s1, af, ngrp, canc1_##R, wp_gamma, crow_##R + 16); \
         }                                                                                        \
     } while (0)
 
 #define RT_WPQ4_CORE(MR)                                                                         \
     static __attribute__((noinline)) void rt_wpq4_core_##MR(                                     \
         const uint8_t *wp, const int8_t *as8, const int32_t *gsum, const float *ascale,          \
-        const uint8_t *azero, const double *al1, int64_t r0, int64_t cg, int nv, int64_t N,      \
-        int64_t K, int64_t ka, float *dst, int64_t dst_ld, const float *a_f32) {                 \
+        const uint8_t *azero, int64_t r0, int64_t cg, int nv, int64_t N, int64_t K, int64_t ka,  \
+        float *dst, int64_t dst_ld, const float *a_f32) {                                        \
         const int64_t k8 = K / 8, ngrp = K / 32;                                                 \
         const int64_t ng16 = rt_wp_ceil(N, 16);                                                  \
         const uint8_t *w0 = wp + (size_t)cg * (size_t)k8 * 64u;                                  \
@@ -2206,9 +2050,6 @@ static __attribute__((noinline, cold)) void rt_wpq4_check_cancel_half(
         const float *s0 = (const float *)(const void *)(wp + (size_t)ng16 * (size_t)k8 * 64u) +  \
                           (size_t)cg * (size_t)ngrp * 16u;                                       \
         const float *s1 = nv > 1 ? s0 + ngrp * 16 : s0;                                          \
-        const float *sm0 = (const float *)(const void *)(wp + (size_t)ng16 * (size_t)k8 * 64u) + \
-                           (size_t)ng16 * (size_t)ngrp * 16u + (size_t)cg * 16u;                 \
-        const float *sm1 = nv > 1 ? sm0 + 16 : sm0;                                              \
         const __m512i m4 = _mm512_set1_epi8(0x0F);                                               \
         RT_WPQ4_FOR_##MR(RT_WPQ4_DECL_ROW);                                                      \
         __mmask16 sc_bad0 = 0, sc_bad1 = 0;                                                      \
@@ -2242,9 +2083,6 @@ static __attribute__((noinline, cold)) void rt_wpq4_check_cancel_half(
         __mmask16 mk0 = nc >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << nc) - 1u);             \
         __mmask16 mk1 = nc >= 32 ? (__mmask16)0xFFFF : nc <= 16 ? (__mmask16)0                   \
                                                      : (__mmask16)((1u << (nc - 16)) - 1u);      \
-        const double wp_gamma = rt_q4_cancel_gamma(ngrp, 4);                                     \
-        const __m512 vsm0 = _mm512_loadu_ps(sm0);                                                \
-        const __m512 vsm1 = mk1 ? _mm512_loadu_ps(sm1) : _mm512_setzero_ps();                    \
         uint32_t any_fix = 0u;                                                                   \
         RT_WPQ4_FOR_##MR(RT_WPQ4_STORE_ROW);                                                     \
         if (__builtin_expect(any_fix != 0u, 0)) {                                                \
@@ -2260,8 +2098,8 @@ RT_WPQ4_CORE(4)
 /* q4 MR x 32 block over all K/32 groups of one 32-column panel (two 16-column groups). */
 #define RT_WPQ4_UKR(MR)                                                                          \
     static void rt_wpq4_ukr_##MR(const RtWpqGemm *g, int64_t r0, int64_t cg, int nv) {           \
-        rt_wpq4_core_##MR(g->wp, g->as8, g->gsum, g->ascale, g->azero, g->al1, r0, cg, nv, g->n, \
-                          g->k, g->ka, g->c + r0 * g->n + cg * 16, g->n, g->a);                  \
+        rt_wpq4_core_##MR(g->wp, g->as8, g->gsum, g->ascale, g->azero, r0, cg, nv, g->n, g->k,   \
+                          g->ka, g->c + r0 * g->n + cg * 16, g->n, g->a);                        \
     }
 RT_WPQ4_UKR(1)
 RT_WPQ4_UKR(2)
@@ -2323,15 +2161,14 @@ static bool rt_wpq_gemm(RtState *st, const float *a, const uint8_t *wp, const fl
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
     int64_t ka = q4 ? k : rt_wp_ceil(k, 4) * 4;
     int64_t ngrp = q4 ? k / 32 : 0;
-    size_t bytes = (size_t)m * (size_t)ka + (size_t)m * (size_t)ngrp * 4u + (size_t)m * 29u + 64u;
+    size_t bytes = (size_t)m * (size_t)ka + (size_t)m * (size_t)ngrp * 4u + (size_t)m * 21u + 64u;
     uint8_t *buf = (uint8_t *)rt_wp_scratch(bytes);
     if (!buf) return false;
     RtWpqGemm g;
     memset(&g, 0, sizeof(g));
     g.ascale = (float *)(void *)buf;
     g.asum = (int64_t *)(void *)(buf + (size_t)m * 4u + ((8u - ((size_t)m * 4u) % 8u) % 8u));
-    g.al1 = (double *)(void *)((uint8_t *)g.asum + (size_t)m * 8u);
-    g.gsum = (int32_t *)(void *)((uint8_t *)g.al1 + (size_t)m * 8u);
+    g.gsum = (int32_t *)(void *)((uint8_t *)g.asum + (size_t)m * 8u);
     g.azero = (uint8_t *)(g.gsum + m * ngrp);
     g.as8 = (int8_t *)(g.azero + m);
     g.a = a; g.wp = wp; g.sw = sw; g.c = c;
@@ -4198,7 +4035,6 @@ typedef struct {
     uint8_t q4_row_ok_d[64], q4_row_ok_ff_v[64];
     uint8_t a_safe_d[64], a_safe_ff[64];
     float sc_d[64], sc_ff[64];
-    double al1_d[64], al1_ff[64];
     int64_t asum_d[64], asum_ff[64];
     RtLvBar bar;
     _Alignas(64) _Atomic int64_t dyn_qkv, dyn_o, dyn_mlp, dyn_down, dyn_lm;
@@ -4278,7 +4114,7 @@ static inline void rt_ls_proj_pair(RtQdTier tier, int mode, const float *in_f32,
                 float col_smax = 0.0f;
                 out32[j] = rt_q4_scales_safe_max(sc_c0 + j * ng, ng, &col_smax)
                     ? rt_q4_finish_cancel_f32(rt_q4_dot_canon_avx512(in_f32, qw_c0 + j * hk, sc_c0 + j * ng, ng, 32),
-                                              rt_q4_cancel_thresh_bits_up(a_l1, col_smax, gamma), a_l1,
+                                              rt_q4_cancel_thresh_bits_up(a_l1, col_smax, ng, 32, gamma), a_l1,
                                               in_f32, qw_c0 + j * hk, sc_c0 + j * ng, ng, 32, gamma)
                     : rt_ls_q4g32_dot_f64(in_f32, qw_c0 + j * hk, sc_c0 + j * ng, ng);
             }
@@ -4706,7 +4542,7 @@ static inline void rt_ls_q4g32_presplit(const float *a, const float *as, const u
                 float col_smax = 0.0f;
                 out[n + c] = rt_q4_scales_safe_max(sc, ng, &col_smax)
                     ? rt_q4_finish_cancel_f32(rt_q4_dot_canon_avx512(a, wc, sc, ng, 32),
-                                              rt_q4_cancel_thresh_bits_up(a_l1, col_smax, gamma), a_l1, a, wc, sc, ng, 32, gamma)
+                                              rt_q4_cancel_thresh_bits_up(a_l1, col_smax, ng, 32, gamma), a_l1, a, wc, sc, ng, 32, gamma)
                     : rt_ls_q4g32_dot_f64(a, wc, sc, ng);
             }
             continue;
@@ -4737,7 +4573,7 @@ static inline void rt_ls_q4g32_presplit(const float *a, const float *as, const u
         }
         float h[4];
         rt_avx512_hsum4_store_ps(acc0, acc1, acc2, acc3, h);
-        uint32_t th = rt_q4_cancel_thresh_bits_up(a_l1, blk_smax, gamma);
+        uint32_t th = rt_q4_cancel_thresh_bits_up(a_l1, blk_smax, ng, 32, gamma);
         for (int c = 0; c < 4; ++c)
             out[n + c] = rt_q4_finish_cancel_f32(h[c], th, a_l1, a, w0 + c * hk, s0 + c * ng, ng, 32, gamma);
     }
@@ -4758,7 +4594,7 @@ static inline void rt_ls_q4g32_presplit(const float *a, const float *as, const u
                                           _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8)));
             acc0 = rt_q4_fold_avx512(acc0, d0, s0[g]);
         }
-        out[n] = rt_q4_finish_cancel_f32(rt_avx512_hsum_ps(acc0), rt_q4_cancel_thresh_bits_up(a_l1, col_smax, gamma),
+        out[n] = rt_q4_finish_cancel_f32(rt_avx512_hsum_ps(acc0), rt_q4_cancel_thresh_bits_up(a_l1, col_smax, ng, 32, gamma),
                                          a_l1, a, w0, s0, ng, 32, gamma);
     }
 #else
@@ -4804,7 +4640,7 @@ static inline void rt_ls_q4g32_range(const float *a, const uint8_t *qw, const vo
             float col_smax = 0.0f;
             out[j] = rt_q4_scales_safe_max(sw + j * ng, ng, &col_smax)
                 ? rt_q4_finish_cancel_f32(rt_q4_dot_canon_avx512(a, qw + j * hk, sw + j * ng, ng, 32),
-                                          rt_q4_cancel_thresh_bits_up(a_l1, col_smax, gamma), a_l1,
+                                          rt_q4_cancel_thresh_bits_up(a_l1, col_smax, ng, 32, gamma), a_l1,
                                           a, qw + j * hk, sw + j * ng, ng, 32, gamma)
                 : rt_ls_q4g32_dot_f64(a, qw + j * hk, sw + j * ng, ng);
         }
@@ -4825,11 +4661,11 @@ static inline void rt_ls_q4g32_range(const float *a, const uint8_t *qw, const vo
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
 /* Quantizes activation row r into RtWpqGemm format for resident CPU_WPACK q4_g32 kernels. */
 static inline bool rt_ls_wpq4_quant_row(const float *a_base, int64_t r, int64_t K,
-                                        int8_t *as8, int32_t *gsum, float *ascale, double *al1,
+                                        int8_t *as8, int32_t *gsum, float *ascale,
                                         int64_t *asum, uint8_t *azero) {
     RtWpqGemm g;
     memset(&g, 0, sizeof(g));
-    g.a = a_base; g.as8 = as8; g.gsum = gsum; g.ascale = ascale; g.al1 = al1; g.asum = asum; g.azero = azero;
+    g.a = a_base; g.as8 = as8; g.gsum = gsum; g.ascale = ascale; g.asum = asum; g.azero = azero;
     g.m = r + 1; g.k = K; g.ka = K; g.q4 = true; g.bad = false;
     rt_wpq_quant_rows(&g, r, r + 1);
     return !g.bad;
@@ -4838,15 +4674,15 @@ static inline bool rt_ls_wpq4_quant_row(const float *a_base, int64_t r, int64_t 
 /* Computes 32-col panel u (cg = 2*u) for M rows using resident CPU_WPACK q4_g32 microkernels.
  * When res != NULL, adds res[(r0+r)*N + c0..c0+nc) into dst in place. */
 static inline void rt_ls_wpq4_panel(const uint8_t *wp, const float *a_f32, const int8_t *as8,
-                                    const int32_t *gsum, const float *ascale, const double *al1,
-                                    const uint8_t *azero, int64_t r_start, int64_t mr, int64_t N,
-                                    int64_t K, int64_t u, float *dst, const float *res) {
+                                    const int32_t *gsum, const float *ascale, const uint8_t *azero,
+                                    int64_t r_start, int64_t mr, int64_t N, int64_t K, int64_t u,
+                                    float *dst, const float *res) {
     int64_t ng16 = rt_wp_ceil(N, 16), cg = 2 * u;
     int nv = cg + 1 < ng16 ? 2 : 1;
     RtWpqGemm g;
     memset(&g, 0, sizeof(g));
     g.a = a_f32; g.as8 = (int8_t *)as8; g.gsum = (int32_t *)gsum; g.ascale = (float *)ascale;
-    g.al1 = (double *)al1; g.azero = (uint8_t *)azero; g.wp = wp; g.c = dst;
+    g.azero = (uint8_t *)azero; g.wp = wp; g.c = dst;
     g.m = r_start + mr; g.n = N; g.k = K; g.ka = K; g.q4 = true;
     for (int64_t r0 = r_start; r0 < r_start + mr; r0 += 4) {
         int64_t c = r_start + mr - r0 < 4 ? r_start + mr - r0 : 4;
@@ -4865,19 +4701,19 @@ static inline void rt_ls_wpq4_panel(const uint8_t *wp, const float *a_f32, const
 /* Computes 32-col panel u of packed q4_g32 into a compact [mr, 32] staging buffer out32.
  * Dispatches 4/3/2/1-row strips to specialized register-resident rt_wpq4_core_1..4 kernels. */
 static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const float *a_f32, const int8_t *as8,
-                                            const int32_t *gsum, const float *ascale, const double *al1,
-                                            const uint8_t *azero, int64_t r_start, int64_t mr, int64_t N,
-                                            int64_t K, int64_t u, float *out32) {
+                                            const int32_t *gsum, const float *ascale, const uint8_t *azero,
+                                            int64_t r_start, int64_t mr, int64_t N, int64_t K, int64_t u,
+                                            float *out32) {
     int64_t ng16 = rt_wp_ceil(N, 16), cg = 2 * u;
     int nv = cg + 1 < ng16 ? 2 : 1;
     for (int64_t ri = 0; ri < mr; ri += 4) {
         int64_t rc = mr - ri < 4 ? mr - ri : 4;
         float *dst = out32 + ri * 32;
         switch (rc) {
-            case 4: rt_wpq4_core_4(wp, as8, gsum, ascale, azero, al1, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
-            case 3: rt_wpq4_core_3(wp, as8, gsum, ascale, azero, al1, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
-            case 2: rt_wpq4_core_2(wp, as8, gsum, ascale, azero, al1, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
-            default: rt_wpq4_core_1(wp, as8, gsum, ascale, azero, al1, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            case 4: rt_wpq4_core_4(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            case 3: rt_wpq4_core_3(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            case 2: rt_wpq4_core_2(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
+            default: rt_wpq4_core_1(wp, as8, gsum, ascale, azero, r_start + ri, cg, nv, N, K, K, dst, 32, a_f32); break;
         }
     }
 }
@@ -4968,7 +4804,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
             c->bad = true;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
         else if (q4_use_wp)
-            c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+            c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
         else if (q4_can_vnni_d)
             c->q4_vnni_d = rt_ls_q4g32_quant_a_vnni(c->h, d, c->qa_d, c->qa_d + d / 2, c->da_d, c->corr_d);
 #endif
@@ -4996,11 +4832,11 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     }
                     for (int64_t u = u0; u < u1; ++u) {
                         if (u < pq)
-                            rt_ls_wpq4_panel(L->wp_q, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, d, d, u, c->q, NULL);
+                            rt_ls_wpq4_panel(L->wp_q, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->q, NULL);
                         else if (u < pq + pk)
-                            rt_ls_wpq4_panel(L->wp_k, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, ds->kw, d, u - pq, c->k, NULL);
+                            rt_ls_wpq4_panel(L->wp_k, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq, c->k, NULL);
                         else
-                            rt_ls_wpq4_panel(L->wp_v, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, ds->kw, d, u - pq - pk, c->v, NULL);
+                            rt_ls_wpq4_panel(L->wp_v, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ds->kw, d, u - pq - pk, c->v, NULL);
                     }
                 }
             } else if (c->q4_vnni_d && use_dyn) {
@@ -5135,7 +4971,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
             if (tid == 0) {
                 c->q4_vnni_d = q4_use_wp
-                    ? rt_ls_wpq4_quant_row(c->att, 0, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d)
+                    ? rt_ls_wpq4_quant_row(c->att, 0, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d)
                     : rt_ls_q4g32_quant_a_vnni(c->att, d, c->qa_d, c->qa_d + d / 2, c->da_d, c->corr_d);
             }
             rt_lv_bar_wait(bar, nt, gen);
@@ -5158,7 +4994,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                         st_done = true; u0 = st_u0; u1 = st_u1;
                     }
                     for (int64_t u = u0; u < u1; ++u)
-                        rt_ls_wpq4_panel(L->wp_o, c->att, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, d, d, u, c->r, c->x);
+                        rt_ls_wpq4_panel(L->wp_o, c->att, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, d, d, u, c->r, c->x);
                 }
             } else if (c->q4_vnni_d && use_dyn) {
                 for (;;) {
@@ -5211,7 +5047,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                 c->bad = true;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
             else if (q4_use_wp)
-                c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+                c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
             else if (q4_can_vnni_d)
                 c->q4_vnni_d = rt_ls_q4g32_quant_a_vnni(c->h, d, c->qa_d, c->qa_d + d / 2, c->da_d, c->corr_d);
 #endif
@@ -5236,8 +5072,8 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     }
                     for (int64_t u = u0; u < u1; ++u) {
                         int64_t c0 = u * 32, nc = ff - c0 < 32 ? ff - c0 : 32;
-                        rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, ff, d, u, gbuf);
-                        rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, 0, 1, ff, d, u, ubuf);
+                        rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, gbuf);
+                        rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, 0, 1, ff, d, u, ubuf);
                         rt_ls_swiglu_q4_row(c->h, L->qw_g + c0 * (d / 2), (const float *)L->sc_g + c0 * (d / 32),
                                             L->qw_u + c0 * (d / 2), (const float *)L->sc_u + c0 * (d / 32),
                                             gbuf, ubuf, c->mlp + c0, d, nc);
@@ -5338,7 +5174,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
             if (q4_can_vnni_ff) {
                 if (tid == 0) {
                     c->q4_vnni_ff = q4_use_wp
-                        ? rt_ls_wpq4_quant_row(c->mlp, 0, ff, c->qa_ff, c->corr_ff, c->sc_ff, c->al1_ff, c->asum_ff, c->az_ff)
+                        ? rt_ls_wpq4_quant_row(c->mlp, 0, ff, c->qa_ff, c->corr_ff, c->sc_ff, c->asum_ff, c->az_ff)
                         : rt_ls_q4g32_quant_a_vnni(c->mlp, ff, c->qa_ff, c->qa_ff + ff / 2, c->da_ff, c->corr_ff);
                 }
                 rt_lv_bar_wait(bar, nt, gen);
@@ -5357,7 +5193,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                         st_done = true; u0 = st_u0; u1 = st_u1;
                     }
                     for (int64_t u = u0; u < u1; ++u)
-                        rt_ls_wpq4_panel(L->wp_d, c->mlp, c->qa_ff, c->corr_ff, c->sc_ff, c->al1_ff, c->az_ff, 0, 1, d, ff, u, c->x, c->r);
+                        rt_ls_wpq4_panel(L->wp_d, c->mlp, c->qa_ff, c->corr_ff, c->sc_ff, c->az_ff, 0, 1, d, ff, u, c->x, c->r);
                 }
             } else if (c->q4_vnni_ff && use_dyn) {
                 for (;;) {
@@ -5408,7 +5244,7 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     c->bad = true;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
                 else if (q4_use_wp)
-                    c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+                    c->q4_vnni_d = rt_ls_wpq4_quant_row(c->h, 0, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
                 else if (q4_can_vnni_d)
                     c->q4_vnni_d = rt_ls_q4g32_quant_a_vnni(c->h, d, c->qa_d, c->qa_d + d / 2, c->da_d, c->corr_d);
 #endif
@@ -5856,7 +5692,7 @@ static inline void rt_ls_q4g32_f32_row(const float *a_row, const uint8_t *qw_c0,
             float col_smax = 0.0f;
             out32[j] = rt_q4_scales_safe_max(sc_c0 + j * ng, ng, &col_smax)
                 ? rt_q4_finish_cancel_f32(rt_q4_dot_canon_avx512(a_row, qw_c0 + j * hk, sc_c0 + j * ng, ng, 32),
-                                          rt_q4_cancel_thresh_bits_up(a_l1, col_smax, gamma), a_l1,
+                                          rt_q4_cancel_thresh_bits_up(a_l1, col_smax, ng, 32, gamma), a_l1,
                                           a_row, qw_c0 + j * hk, sc_c0 + j * ng, ng, 32, gamma)
                 : rt_ls_q4g32_dot_f64(a_row, qw_c0 + j * hk, sc_c0 + j * ng, ng);
         }
@@ -5879,10 +5715,10 @@ static inline void rt_ls_q4g32_f32_row(const float *a_row, const uint8_t *qw_c0,
  * is non-NULL, dispatches each row using its own row_ok[r] so valid rows match sequential prefill. */
 static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_t K, int64_t N,
                                         const float *in_f32, const int8_t *qa, const float *da,
-                                        const int32_t *corr, const float *wsc, const double *wal1,
-                                        const uint8_t *waz, bool q4_vnni, const uint8_t *row_ok,
-                                        const uint8_t *a_safe, const uint8_t *wp, const uint8_t *qw,
-                                        const void *sc, const float *res, float *dst, int64_t ldc, int64_t u) {
+                                        const int32_t *corr, const float *wsc, const uint8_t *waz,
+                                        bool q4_vnni, const uint8_t *row_ok, const uint8_t *a_safe,
+                                        const uint8_t *wp, const uint8_t *qw, const void *sc,
+                                        const float *res, float *dst, int64_t ldc, int64_t u) {
     const RtLsDraftSpec *ds = c->ds;
     const int64_t nb = K / RT_QD_QK, hk = K / 2;
     (void)hk;
@@ -5891,11 +5727,11 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
     if (ds->mode == 3) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
         if (wp && q4_vnni) {
-            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, wal1, waz, 0, M, N, K, u, dst, res);
+            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, 0, M, N, K, u, dst, res);
             return;
         }
 #else
-        (void)wp; (void)wsc; (void)wal1; (void)waz; (void)q4_vnni; (void)row_ok;
+        (void)wp; (void)wsc; (void)waz; (void)q4_vnni; (void)row_ok;
 #endif
         for (int64_t r0 = 0; r0 < M; r0 += 16) {
             int64_t mr = M - r0 < 16 ? M - r0 : 16;
@@ -5908,7 +5744,7 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
             }
             if (strip_ok) {
                 if (wp) {
-                    rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, wal1, waz, r0, mr, N, K, u, dst, res);
+                    rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, r0, mr, N, K, u, dst, res);
                     continue;
                 }
                 rt_ls_q4g32_vnni_m_preq_range(in_f32 + r0 * K, qa + r0 * hk, qa + (M + r0) * hk, da + r0 * nb, corr + r0 * nb,
@@ -5918,7 +5754,7 @@ static inline void rt_ls_prefill_proj_u(const RtLsDraftCtx *c, int64_t M, int64_
                     for (int64_t ri = 0; ri < mr; ++ri) {
                         int64_t r = r0 + ri;
                         if (row_ok[r]) {
-                            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, wal1, waz, r, 1, N, K, u, dst, res);
+                            rt_ls_wpq4_panel(wp, in_f32, qa, corr, wsc, waz, r, 1, N, K, u, dst, res);
                         } else {
                             rt_ls_q4g32_f32_row(in_f32 + r * K, qw + c0 * hk, (const float *)sc + c0 * nb, tmp, K, nc);
                             float *dr = dst + r * ldc + c0;
@@ -6042,7 +5878,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
             c->a_safe_d[r] = rt_q4_a_row_safe(c->h + r * d, d) ? 1 : 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
             if (q4_use_wp) {
-                bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+                bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
                 c->q4_row_ok_d[r] = ok_q ? 1 : 0;
                 if (!ok_q) atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
             } else if (q4_can_vnni_d) {
@@ -6088,13 +5924,13 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
             for (int64_t u = u0; u < u1; ++u) {
                 if (u < pq) {
                     if (li + 1 < ds->n_layers)
-                        rt_ls_prefill_proj_u(c, M, d, d, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, c->q4_vnni_d, rok_d,
+                        rt_ls_prefill_proj_u(c, M, d, d, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->az_d, c->q4_vnni_d, rok_d,
                                              c->a_safe_d, q4_use_wp ? L->wp_q : NULL, L->qw_q, L->sc_q, NULL, c->q, d, u);
                 } else if (u < pq + pk) {
-                    rt_ls_prefill_proj_u(c, M, d, ds->kw, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, c->q4_vnni_d, rok_d,
+                    rt_ls_prefill_proj_u(c, M, d, ds->kw, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->az_d, c->q4_vnni_d, rok_d,
                                          c->a_safe_d, q4_use_wp ? L->wp_k : NULL, L->qw_k, L->sc_k, NULL, c->k, ds->kw, u - pq);
                 } else {
-                    rt_ls_prefill_proj_u(c, M, d, ds->kw, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, c->q4_vnni_d, rok_d,
+                    rt_ls_prefill_proj_u(c, M, d, ds->kw, c->h, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->az_d, c->q4_vnni_d, rok_d,
                                          c->a_safe_d, q4_use_wp ? L->wp_v : NULL, L->qw_v, L->sc_v, NULL, c->v, ds->kw, u - pq - pk);
                 }
             }
@@ -6170,7 +6006,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
                 if (q4_can_vnni_d) {
                     bool ok_q = q4_use_wp
-                        ? rt_ls_wpq4_quant_row(c->att, r, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d)
+                        ? rt_ls_wpq4_quant_row(c->att, r, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d)
                         : rt_ls_q4g32_quant_a_vnni(c->att + r * d, d, c->qa_d + r * (d / 2),
                                                    c->qa_d + (M + r) * (d / 2),
                                                    c->da_d + r * nb_d, c->corr_d + r * nb_d);
@@ -6199,7 +6035,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                 st_done = true; u0 = st_u0; u1 = st_u1;
             }
             for (int64_t u = u0; u < u1; ++u)
-                rt_ls_prefill_proj_u(c, M, d, d, c->att, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, c->q4_vnni_d, rok_d,
+                rt_ls_prefill_proj_u(c, M, d, d, c->att, c->qa_d, c->da_d, c->corr_d, c->sc_d, c->az_d, c->q4_vnni_d, rok_d,
                                      c->a_safe_d, q4_use_wp ? L->wp_o : NULL, L->qw_o, L->sc_o, c->x, c->r, d, u);
         }
         if (tid == 0) {
@@ -6220,7 +6056,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                 c->a_safe_d[r] = rt_q4_a_row_safe(c->h + r * d, d) ? 1 : 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
                 if (q4_use_wp) {
-                    bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+                    bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
                     c->q4_row_ok_d[r] = ok_q ? 1 : 0;
                     if (!ok_q) atomic_store_explicit(&c->q_bad_norm2, true, memory_order_relaxed);
                 } else if (q4_can_vnni_d) {
@@ -6270,8 +6106,8 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                                 if (!rok_d[r0 + ri]) { strip_ok = false; break; }
                         }
                         if (q4_use_wp && strip_ok) {
-                            rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, r0, mr, ff, d, u, gbuf);
-                            rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, r0, mr, ff, d, u, ubuf);
+                            rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, gbuf);
+                            rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r0, mr, ff, d, u, ubuf);
                         } else if (strip_ok) {
                             rt_ls_q4g32_vnni_m_preq_range(c->h + r0 * d, c->qa_d + r0 * (d / 2), c->qa_d + (M + r0) * (d / 2),
                                                           c->da_d + r0 * nb_d, c->corr_d + r0 * nb_d,
@@ -6285,8 +6121,8 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                             for (int64_t ri = 0; ri < mr; ++ri) {
                                 int64_t r = r0 + ri;
                                 if (rok_d[r] && q4_use_wp) {
-                                    rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, r, 1, ff, d, u, gbuf + ri * 32);
-                                    rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->az_d, r, 1, ff, d, u, ubuf + ri * 32);
+                                    rt_ls_wpq4_panel_compact(L->wp_g, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, gbuf + ri * 32);
+                                    rt_ls_wpq4_panel_compact(L->wp_u, c->h, c->qa_d, c->corr_d, c->sc_d, c->az_d, r, 1, ff, d, u, ubuf + ri * 32);
                                 } else if (rok_d[r]) {
                                     rt_ls_q4g32_vnni_m_preq_range(c->h + r * d, c->qa_d + r * (d / 2), c->qa_d + (M + r) * (d / 2),
                                                                   c->da_d + r * nb_d, c->corr_d + r * nb_d,
@@ -6386,7 +6222,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
             for (int64_t r = tid; r < M; r += nt) {
                 c->a_safe_ff[r] = rt_q4_a_row_safe(c->mlp + r * ff, ff) ? 1 : 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-                if (q4_use_wp && !rt_ls_wpq4_quant_row(c->mlp, r, ff, c->qa_ff, c->corr_ff, c->sc_ff, c->al1_ff, c->asum_ff, c->az_ff)) {
+                if (q4_use_wp && !rt_ls_wpq4_quant_row(c->mlp, r, ff, c->qa_ff, c->corr_ff, c->sc_ff, c->asum_ff, c->az_ff)) {
                     atomic_store_explicit(&c->q4_row_ok_ff[r], 0, memory_order_relaxed);
                     atomic_store_explicit(&c->q_bad_mlp, true, memory_order_relaxed);
                 }
@@ -6414,7 +6250,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                 st_done = true; u0 = st_u0; u1 = st_u1;
             }
             for (int64_t u = u0; u < u1; ++u)
-                rt_ls_prefill_proj_u(c, M, ff, d, c->mlp, c->qa_ff, c->da_ff, c->corr_ff, c->sc_ff, c->al1_ff, c->az_ff, c->q4_vnni_ff, rok_ff,
+                rt_ls_prefill_proj_u(c, M, ff, d, c->mlp, c->qa_ff, c->da_ff, c->corr_ff, c->sc_ff, c->az_ff, c->q4_vnni_ff, rok_ff,
                                      c->a_safe_ff, q4_use_wp ? L->wp_d : NULL, L->qw_d, L->sc_d, c->r, c->x, d, u);
         }
         if (tid == 0) {
@@ -6432,7 +6268,7 @@ static void rt_ls_draft_prefill_batch(RtLsDraftCtx *c, int tid, int nt, uint32_t
                 c->a_safe_d[r] = rt_q4_a_row_safe(c->h + r * d, d) ? 1 : 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
                 if (q4_use_wp) {
-                    bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->al1_d, c->asum_d, c->az_d);
+                    bool ok_q = rt_ls_wpq4_quant_row(c->h, r, d, c->qa_d, c->corr_d, c->sc_d, c->asum_d, c->az_d);
                     c->q4_row_ok_d[r] = ok_q ? 1 : 0;
                     if (!ok_q) atomic_store_explicit(&c->q_bad_attn, true, memory_order_relaxed);
                 } else if (q4_can_vnni_d) {
