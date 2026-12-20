@@ -880,10 +880,15 @@
 
 ;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX through a C harness built against alien_ml_rt.c.
 (def- dump-builtin-ptx! ((tmpdir str)) -> (pair str str) (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir "dump_ptx.c"))
-         (bin (sh/path-join tmpdir "dump_ptx"))
-         (half-path (sh/path-join tmpdir "half.ptx"))
-         (recsys-path (sh/path-join tmpdir "recsys.ptx"))
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath tmpdir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+         (_ov (assert-true (cat "emit PTX overlays: " (at ov 2)) (fx= (at ov 0) 0)))
+         (c-path (sh/path-join pdir "dump_ptx.c"))
+         (bin (sh/path-join pdir "dump_ptx"))
+         (half-path (sh/path-join pdir "half.ptx"))
+         (recsys-path (sh/path-join pdir "recsys.ptx"))
          (src (cat "#define main alien_ml_rt_main\n"
                    "#include \"alien_ml_rt.c\"\n"
                    "#undef main\n"
@@ -900,7 +905,8 @@
                    "    return 0;\n"
                    "}\n"))
          (_w (sh/write-atomic c-path src 384))
-         (rc (sh/exec-cmd (list "cc" "-std=c11" "-O0" "-w" "-Iext/ml" "-o" bin c-path "-pthread" "-ldl" "-lm") ""))
+         (rc (sh/exec-cmd (list "cc" "-std=c11" "-O0" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                (cat "-I" pdir) "-Iext/ml" "-o" bin c-path "-pthread" "-ldl" "-lm") ""))
          (_c (assert-true (cat "build PTX dump harness: " (at rc 2)) (fx= (at rc 0) 0)))
          (rr (sh/exec-cmd (list bin half-path recsys-path) "")))
     (assert-true "run PTX dump harness" (fx= (at rr 0) 0))

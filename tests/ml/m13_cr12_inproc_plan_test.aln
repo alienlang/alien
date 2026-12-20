@@ -20,6 +20,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed invariant and aborts the run.
 (def- check ((label str) (ok bool)) -> bool
@@ -485,19 +486,24 @@
                                    (c-harness-part3) "\n")))
              (_w2 (write-file aln-src (cat (aln-driver-src) "\n")))
              (_w3 (write-file rt-hdr-c "#include \"ext/ml/rt_common.h\"\nint main(void) { return 0; }\n"))
+             (ov (rb/emit-ptx-overlays-into repo tmp "all"))
+             (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+             (ov-flags (cdr ov))
              (jobs0 (list
                       (vec "libalien_ml_rt.so"
                            (append (list cc "-O3" "-march=native")
                                    (append (strict-flags)
-                                           (append (list "-fPIC" "-shared" "-fvisibility=hidden"
-                                                         (sh/path-join repo "ext/ml/alien_ml_rt_lib.c") "-o" so-path)
-                                                   (link-flags))))
+                                           (append ov-flags
+                                                   (append (list "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                 (sh/path-join repo "ext/ml/alien_ml_rt_lib.c") "-o" so-path)
+                                                           (link-flags)))))
                            nil repo 300)
                       (vec "native_daemon"
                            (append (list cc "-O3" "-march=native")
                                    (append (strict-flags)
-                                           (append (list (sh/path-join repo "ext/ml/alien_ml_rt.c") "-o" daemon-nat)
-                                                   (link-flags))))
+                                           (append ov-flags
+                                                   (append (list (sh/path-join repo "ext/ml/alien_ml_rt.c") "-o" daemon-nat)
+                                                           (link-flags)))))
                            nil repo 300)
                       (vec "rt_common_standalone"
                            (append (list cc "-O2")
@@ -510,9 +516,10 @@
                               (list (vec "gcc_scalar_daemon"
                                          (append (list gcc-bin "-O2" "-mno-avx512f" "-mno-avx2")
                                                  (append (strict-flags)
-                                                         (append (list (sh/path-join repo "ext/ml/alien_ml_rt.c")
-                                                                       "-o" daemon-sca)
-                                                                 (link-flags))))
+                                                         (append ov-flags
+                                                                 (append (list (sh/path-join repo "ext/ml/alien_ml_rt.c")
+                                                                               "-o" daemon-sca)
+                                                                         (link-flags)))))
                                          nil repo 300)))))
              (jobs (if (equal asan-cc "")
                      jobs1
@@ -521,10 +528,11 @@
                                         (append (list asan-cc "-O1" "-g" "-fsanitize=address,undefined"
                                                       "-fno-sanitize-recover=all")
                                                 (append (strict-flags)
-                                                        (append (list "-I" repo c-src
-                                                                      (sh/path-join repo "ext/ml/alien_ml_rt_lib.c")
-                                                                      "-o" asan-bin)
-                                                                (link-flags))))
+                                                        (append ov-flags
+                                                                (append (list "-I" repo c-src
+                                                                              (sh/path-join repo "ext/ml/alien_ml_rt_lib.c")
+                                                                              "-o" asan-bin)
+                                                                        (link-flags)))))
                                         nil repo 300)))))
              (res (sh/run-parallel 4 jobs)))
         (verify-jobs res)

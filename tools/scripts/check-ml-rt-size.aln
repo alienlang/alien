@@ -36,10 +36,10 @@
         (cons "rt_cuda_flash_det.h" 1048576)))
 
 ;; Aggregate budget for all ext/ml/*.h headers.
-(def- all-headers-budget () -> i64 57671680)
+(def- all-headers-budget () -> i64 55574528)
 
 ;; Aggregate budget for headers that embed PTX images.
-(def- ptx-headers-budget () -> i64 52428800)
+(def- ptx-headers-budget () -> i64 49283072)
 
 ;; Budget for a packed-PTX alien-ml-rt or libalien_ml_rt.so (default -O2 `make ml-runtime`, measured 10,235,896 and
 ;; 10,572,104 B; about 19% headroom).

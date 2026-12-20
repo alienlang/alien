@@ -15,6 +15,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Unwraps (ok . v) or aborts with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
@@ -187,21 +188,29 @@
                  (s/contains out "alien_dma_copy_v4")))
     t))
 
-;; Extracts RT_DMA_CAP_PTX from ext/ml/rt_dist_shm_dma.h and compiles for sm_80 and sm_90.
-(def- test-ptxas! () -> bool (!io !fs !fs-ro !exec)
+;; Emits RT_DMA_CAP_PTX via Pure-Alien overlay generator and compiles for sm_80 and sm_90.
+(def- test-ptxas! () -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-ptxas!)))
     (if (fx= (len ptxas) 0)
       (progn (print "[SKIP] m14_dma_cap_audit ptxas: ptxas not found") t)
-      (let* ((src (read-file "ext/ml/rt_dist_shm_dma.h"))
-             (ptx (extract-ptx-lines (s/split-lines src) nil nil))
-             (tmp (cat "/tmp/m14_dma_cap_audit_" (req-id!) ".ptx")))
-        (check! "extracted RT_DMA_CAP_PTX non-empty" (fx> (len ptx) 1000))
-        (write-file tmp ptx)
-        (check-ptxas-arch! ptxas tmp "sm_80")
-        (check-ptxas-arch! ptxas tmp "sm_90")
-        (sh/rm-rf tmp)
-        (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 12 RT_DMA_CAP_PTX kernels (0 spills, 0 stack)")
-        t))))
+      (let ((ov (rb/emit-ptx-overlays "." "dist-shm-dma")))
+        (check! (cat "emit dist-shm-dma PTX overlay: " (str (cdr ov))) (eq (car ov) 'ok))
+        (let* ((odir (car (cdr ov)))
+               (r (xa-try
+                    (lambda () -> bool
+                      (let* ((src (read-file (sh/path-join odir "rt_dist_shm_dma_ptx.h")))
+                             (ptx (extract-ptx-lines (s/split-lines src) nil nil))
+                             (tmp (sh/path-join odir "dma_cap.ptx")))
+                        (check! "extracted RT_DMA_CAP_PTX non-empty" (fx> (len ptx) 1000))
+                        (write-file tmp ptx)
+                        (check-ptxas-arch! ptxas tmp "sm_80")
+                        (check-ptxas-arch! ptxas tmp "sm_90")
+                        (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 12 RT_DMA_CAP_PTX kernels (0 spills, 0 stack)")
+                        t))))
+               (_rm (sh/rm-rf odir)))
+          (if (and (vecp r) (eq (at r 0) 'ok))
+            (at r 1)
+            (error (str (at r 1)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: CRITICAL-1 Back-to-back Mixed Sizes & Mixed Ops (AR/AG/RS, ZC + DMA)

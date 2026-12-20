@@ -9,6 +9,7 @@
 (import ml.cuda_dcn_tc_bwd :as b)
 (import sh :as sh)
 (import str :as s)
+(import ml.runtime_build :as rb)
 
 ;; Aborts the test with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -244,18 +245,22 @@
     (write-file path (string-join (append hdr kmap-lines (list "LINES") (d/dcntcdynplan-lines plan)) "\n"))
     t))
 
-;; Builds a private libalien_ml_rt.so inside tmp at -O2.
+;; Builds a private libalien_ml_rt.so with Pure-Alien PTX overlays inside tmp at -O2.
 (def- ensure-rt-so! ((cc str) (tmp str)) -> (pair sym str) (!fs !fs-ro !exec !try)
   (if (equal cc "")
     (cons 'err "C compiler not found to build libalien_ml_rt.so")
-    (let* ((so (cat tmp "/libalien_ml_rt.so"))
-           (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                 "-fPIC" "-shared" "-fvisibility=hidden"
-                                 "ext/ml/alien_ml_rt_lib.c"
-                                 "-o" so "-pthread" "-ldl" "-lm") "")))
-      (if (not (fx= (at r 0) 0))
-        (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
-        (cons 'ok tmp)))))
+    (let ((ov (rb/emit-ptx-overlays-into "." tmp "all")))
+      (if (not (eq (car ov) 'ok))
+        (cons 'err (str (cdr ov)))
+        (let* ((so (cat tmp "/libalien_ml_rt.so"))
+               (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math")
+                                       (cdr ov)
+                                       (list "-fPIC" "-shared" "-fvisibility=hidden"
+                                             "ext/ml/alien_ml_rt_lib.c"
+                                             "-o" so "-pthread" "-ldl" "-lm")) "")))
+          (if (not (fx= (at r 0) 0))
+            (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
+            (cons 'ok tmp)))))))
 
 ;; Embedded C GPU driver part 1: headers, half conversions, and FFI/plan helpers.
 (def- c-driver-p1 () -> str

@@ -40,7 +40,7 @@ All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpecula
 - `low_water_rollback_exact` and `failed_accept_zero_mutation`: exact stack and `stack_eof_ok` restoration across compound push/pop tokens and zero observable state mutation on rejected tokens.
 - `pruned_subtree_soundness`, `speculative_tree_equivalence`, and `commit_tree_path_equiv`: exact equivalence of speculative draft-tree pruning, post-token masks, and dry-run atomic path commits to sequential constrained decoding.
 
-Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime, schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and `172,666` independent two-layer differential fuzz checks ([`ext/ml/fsm/tests/fuzz_100k.py`](../ext/ml/fsm/tests/fuzz_100k.py), `0` divergences).
+Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime, schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and `153,980` executed three-layer differential fuzz assertions (including `160` unique Layer-2C UTF-8 fixture pairs sampled over `1,500` randomized trials) plus `40,000` C-ABI stress repetitions ([`ext/ml/fsm/tests/fuzz_100k.aln`](../ext/ml/fsm/tests/fuzz_100k.aln), `0` divergences).
 
 ## 3. Verified Performance Summary
 
@@ -65,9 +65,8 @@ CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-pat
 
 - Build the native Pure-Alien library (`--verify-ir -O2`):
   - `make -C ext/ml/fsm lib`
-- Run smoke tests and the 172,666-check differential fuzzer:
-  - `make -C ext/ml/fsm test`
-  - `make -C ext/ml/fsm fuzz`
+- Run smoke tests, adversarial ABI tests, and the three-layer differential fuzzer (`153,980` executed assertions + `40,000` C-ABI stress repetitions):
+  - `make -C ext/ml/fsm test test-adversarial fuzz`
 - Verify all 15 Lean 4.36.0 machine-checked proofs:
   - `./bench/verify/fsm/verify_lean.sh`
 - Build and run the live NVIDIA GPU kernel benchmark (requires CUDA toolkit and GPU):

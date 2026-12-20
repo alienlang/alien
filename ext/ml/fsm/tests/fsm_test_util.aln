@@ -1,0 +1,196 @@
+;;; ext/ml/fsm/tests/fsm_test_util.aln -- Shared Pure-Alien helpers for AlienFSM smoke & fuzz suites.
+
+(module fsm_test_util
+  (export
+    VocabInfo vocabinfo-vbuf vocabinfo-vp vocabinfo-vsz vocabinfo-tokens
+    vocabinfo-tok-map vocabinfo-v vocabinfo-w64 vocabinfo-w32 vocabinfo-eos vocabinfo-spec
+    make-vocab-arena free-vocab-arena
+    mask-bit mask-all-zero? mask-bytes-eq? collect-legal-tokens
+    tokenize-greedy compile-schema-oracle validate-doc-with-oracle!
+    byte-str1 byte-str2 byte-str3 byte-str4)
+  (import adv_abi :as A)
+  (import result :as res)
+  (import jsonschema :as js)
+
+  ;; Owns a 64-byte aligned VocabMem arena together with its token table and lookup map.
+  (struct VocabInfo
+    (vbuf (pair int (pair int i64)))
+    (vp int)
+    (vsz i64)
+    (tokens (pvec str))
+    (tok-map (map str i64))
+    (v i64)
+    (w64 i64)
+    (w32 i64)
+    (eos i64)
+    (spec i64))
+
+  ;; Builds a 1-byte raw string (allowing arbitrary non-UTF-8 test bytes).
+  (def byte-str1 ((b0 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b0)))
+
+  ;; Builds a 2-byte raw string (allowing arbitrary non-UTF-8 test bytes).
+  (def byte-str2 ((b0 i64) (b1 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
+
+  ;; Builds a 3-byte raw string (allowing arbitrary non-UTF-8 test bytes).
+  (def byte-str3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+  ;; Builds a 4-byte raw string (allowing arbitrary non-UTF-8 test bytes).
+  (def byte-str4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> str
+    (strbuf-to-str
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) b0) b1) b2) b3)))
+
+  ;; Sums byte lengths across all tokens in `toks`.
+  (def- total-token-bytes ((toks (pvec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (total-token-bytes toks (fx+ i 1) n (fx+ acc (len (pvec-ref toks i))))))
+
+  ;; Writes concatenated token bytes and i32 offsets into FFI buffers `tb` and `toff`.
+  (def- fill-vocab-buffers ((toks (pvec str)) (i i64) (n i64) (cur i64) (tb int) (toff int)) -> i64 !ffi
+    (if (fx>= i n)
+      (progn (ffi-write-i32 toff (fxshl n 2) cur) cur)
+      (let* ((s (pvec-ref toks i))
+             (sl (len s)))
+        (ffi-write-i32 toff (fxshl i 2) cur)
+        (if (fx> sl 0) (ffi-write-bytes (ffi-ptr-add tb cur) sl s) 0)
+        (fill-vocab-buffers toks (fx+ i 1) n (fx+ cur sl) tb toff))))
+
+  ;; Writes `eos-ids` as i32 entries into `eos-buf`.
+  (def- fill-eos-buf ((xs (list i64)) (i i64) (buf int)) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn
+        (ffi-write-i32 buf (fxshl i 2) (car xs))
+        (fill-eos-buf (cdr xs) (fx+ i 1) buf))))
+
+  ;; Marks `spec-ids` with 1 in byte buffer `sp-buf`.
+  (def- fill-spec-buf ((xs (list i64)) (buf int)) -> i64 !ffi
+    (if (null xs)
+      0
+      (progn
+        (ffi-write-u8 buf (car xs) 1)
+        (fill-spec-buf (cdr xs) buf))))
+
+  ;; Builds reverse lookup map from token byte string to token id (excluding eos/spec ids).
+  (def- build-tok-map ((toks (pvec str)) (i i64) (n i64) (eos-id i64) (spec-id i64) (m (map str i64))) -> (map str i64)
+    (cond
+      ((fx>= i n) m)
+      ((or (fx= i eos-id) (fx= i spec-id))
+       (build-tok-map toks (fx+ i 1) n eos-id spec-id m))
+      (t
+       (build-tok-map toks (fx+ i 1) n eos-id spec-id (put m (pvec-ref toks i) i)))))
+
+  ;; Allocates and initializes a 64-byte aligned VocabMem arena for arbitrary token pvec `toks`.
+  (def make-vocab-arena ((toks (pvec str)) (eos-ids (list i64)) (spec-ids (list i64))) -> VocabInfo (!io !ffi)
+    (let* ((v (pvec-len toks))
+           (tot (total-token-bytes toks 0 v 0))
+           (vsz (A/fsm-vocab-size v tot))
+           (_ok (A/assert-true (fx> vsz 0) (cat "vocab_size_bytes failed: " (str vsz))))
+           (vbuf (A/alloc-aligned64 vsz))
+           (vp (car (cdr vbuf)))
+           (tb-cap (if (fx> tot 0) tot 8))
+           (tb (ffi-alloc-buf tb-cap))
+           (toff-sz (fxshl (fx+ v 1) 2))
+           (toff (ffi-alloc-buf toff-sz))
+           (neos (len eos-ids))
+           (eos-sz (if (fx> neos 0) (fxshl neos 2) 8))
+           (eos-buf (ffi-alloc-buf eos-sz))
+           (sp-sz (if (fx> v 0) v 8))
+           (sp-buf (ffi-alloc-buf sp-sz)))
+      (ffi-zeroize! sp-buf sp-sz)
+      (fill-vocab-buffers toks 0 v 0 tb toff)
+      (fill-eos-buf eos-ids 0 eos-buf)
+      (fill-spec-buf spec-ids sp-buf)
+      (let ((rc (A/fsm-vocab-init vp vsz v (if (fx> tot 0) tb 0) tot toff (if (fx> neos 0) eos-buf 0) neos sp-buf)))
+        (ffi-free-buf tb tb-cap)
+        (ffi-free-buf toff toff-sz)
+        (ffi-free-buf eos-buf eos-sz)
+        (ffi-free-buf sp-buf sp-sz)
+        (A/assert-eq-i64 "make-vocab-arena vocab_init" rc 0)
+        (let* ((eos0 (if (null eos-ids) -1 (car eos-ids)))
+               (spec0 (if (null spec-ids) -1 (car spec-ids)))
+               (tmap (build-tok-map toks 0 v eos0 spec0 (map)))
+               (w64 (fxshr (fx+ v 63) 6))
+               (w32 (fxshr (fx+ v 31) 5)))
+          (make-vocabinfo vbuf vp vsz toks tmap v w64 w32 eos0 spec0)))))
+
+  ;; Releases the aligned VocabMem arena owned by `vi`.
+  (def free-vocab-arena ((vi VocabInfo)) -> i64 !ffi
+    (A/fsm-free-aligned (vocabinfo-vbuf vi)))
+
+  ;; Reads bit `tok` (0 or 1) from little-endian bitmask buffer `mask`.
+  (def mask-bit ((mask int) (tok i64)) -> i64 !ffi
+    (fxand (fxshr (ffi-read-u8 mask (fxshr tok 3)) (fxand tok 7)) 1))
+
+  ;; True iff every byte in `mask[0..nbytes)` is 0.
+  (def- mask-all-zero-loop ((mask int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ffi-read-u8 mask i) 0) (mask-all-zero-loop mask (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns true iff all `nbytes` of bitmask buffer `mask` are zero.
+  (def mask-all-zero? ((mask int) (nbytes i64)) -> bool !ffi
+    (mask-all-zero-loop mask 0 nbytes))
+
+  ;; True iff raw buffers `a` and `b` have identical bytes on `[0..nbytes)`.
+  (def- mask-bytes-eq-loop ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (mask-bytes-eq-loop a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns true iff raw buffers `a` and `b` are byte-for-byte equal over `nbytes`.
+  (def mask-bytes-eq? ((a int) (b int) (nbytes i64)) -> bool !ffi
+    (mask-bytes-eq-loop a b 0 nbytes))
+
+  ;; Collects all token ids in `0..v-1` whose bit is set in `mask` into a `pvec i64`.
+  (def- collect-legal-loop ((mask int) (t-id i64) (v i64) (acc (pvec i64))) -> (pvec i64) !ffi
+    (cond
+      ((fx>= t-id v) acc)
+      ((fx= (mask-bit mask t-id) 1)
+       (collect-legal-loop mask (fx+ t-id 1) v (pvec-push acc t-id)))
+      (t (collect-legal-loop mask (fx+ t-id 1) v acc))))
+
+  ;; Returns a pvec of all legal token ids in `0..v-1` whose bit is set in `mask`.
+  (def collect-legal-tokens ((mask int) (v i64)) -> (pvec i64) !ffi
+    (collect-legal-loop mask 0 v (pvec-empty)))
+
+  ;; Finds longest matching token length in `1..max-l` starting at `raw[i..]`, returning `(len . tok-id)`.
+  (def- greedy-best-at ((tmap (map str i64)) (raw str) (i i64) (l i64)) -> (pair i64 i64)
+    (if (fx<= l 0)
+      (cons 0 -1)
+      (let* ((piece (sub raw i (fx+ i l)))
+             (tid (get-or tmap piece -1)))
+        (if (fx>= tid 0)
+          (cons l tid)
+          (greedy-best-at tmap raw i (fx- l 1))))))
+
+  ;; Greedily tokenizes `raw` using longest-match pieces from `tmap` (up to 16 bytes per piece).
+  (def- greedy-loop ((tmap (map str i64)) (raw str) (i i64) (n i64) (acc (list i64))) -> (list i64) !io
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((rem (fx- n i))
+             (maxl (if (fx< rem 16) rem 16))
+             (best (greedy-best-at tmap raw i maxl)))
+        (A/assert-true (fx> (car best) 0) (cat "greedy tokenize failed at offset " (str i)))
+        (greedy-loop tmap raw (fx+ i (car best)) n (cons (cdr best) acc)))))
+
+  ;; Tokenizes `raw` greedily into a list of token ids using `tmap`.
+  (def tokenize-greedy ((tmap (map str i64)) (raw str)) -> (list i64) !io
+    (greedy-loop tmap raw 0 (len raw) nil))
+
+  ;; Compiles a Draft 2020-12 JSON Schema oracle via lib/jsonschema.aln, aborting on schema error.
+  (def compile-schema-oracle ((schema-str str) (label str)) -> js/JsSchema !io
+    (match (js/js-compile-text schema-str)
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "oracle schema compile failed [" label "]: " e)))))
+
+  ;; Validates JSON document text against a compiled Draft 2020-12 oracle, aborting on mismatch.
+  (def validate-doc-with-oracle! ((oracle js/JsSchema) (doc str) (label str)) -> i64 !io
+    (match (js/js-validate-text oracle doc)
+      ((res/Ok _) 0)
+      ((res/Err errs)
+       (error (cat "JSON Schema oracle FAIL [" label "] doc=" doc " err="
+                   (if (null errs) "invalid" (js/js-error-text (car errs)))))))))

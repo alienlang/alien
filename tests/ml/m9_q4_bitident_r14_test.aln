@@ -331,9 +331,20 @@
     ((strx/contains (car lines) ".visible .entry alien_fill_u64(") lines)
     (t (find-entry-loop (cdr lines)))))
 
-;; Extracts the shipped alien_fill_u64 PTX entry (text only) from the runtime header.
-(def- shipped-fill-ptx () -> str !fs-ro
-  (collect-entry-loop (find-entry-loop (strx/split-lines (read-file "ext/ml/rt_cuda_recsys.h"))) nil))
+;; Extracts the shipped alien_fill_u64 PTX entry (text only) from the Pure-Alien recsys PTX overlay.
+(def- shipped-fill-ptx () -> str (!fs !fs-ro !exec !try)
+  (let ((ov (rb/emit-ptx-overlays "." "recsys")))
+    (if (not (eq (car ov) 'ok))
+      (error (cat "emit recsys PTX overlay failed: " (str (cdr ov))))
+      (let* ((odir (car (cdr ov)))
+             (r (xa-try (lambda () -> str
+                          (collect-entry-loop
+                            (find-entry-loop (strx/split-lines (read-file (sh/path-join odir "rt_cuda_recsys_ptx.h"))))
+                            nil))))
+             (_rm (sh/rm-rf odir)))
+        (if (and (vecp r) (eq (at r 0) 'ok))
+          (at r 1)
+          (error (str (at r 1))))))))
 
 ;; Prepends the recsys module header (.version/.target/.address_size) to entry.
 (def- ptx-module ((entry str)) -> str
