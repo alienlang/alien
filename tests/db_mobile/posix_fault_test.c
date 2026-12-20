@@ -36,551 +36,268 @@ typedef ssize_t (*AdmTestPwriteHookFn)(int fd, const char *name, const uint8_t *
                                        int *out_errno);
 extern AdmTestPwriteHookFn g_adm_test_pwrite_hook;
 
-static int g_checks = 0;
-static int g_fails = 0;
+#include "adm_test_helpers.h"
 
-#define CHECK(cond, msg)                                                                  \
-    do {                                                                                  \
-        g_checks++;                                                                       \
-        if (!(cond)) {                                                                    \
-            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));             \
-            g_fails++;                                                                    \
-        }                                                                                 \
-    } while (0)
+#define make_valid_slot adm_test_make_valid_slot
+#define make_create_files adm_test_make_create_files
+#define rm_rf_dir adm_test_rm_rf
+#define build_ed_path adm_test_build_ed_path
+#define file_exists adm_test_file_exists
 
-static void make_valid_slot(uint8_t *slot, uint64_t gen, uint8_t mode, uint8_t cls, uint64_t budget) {
-    memset(slot, 0, ADM_ADMN_SLOT_BYTES);
-    memcpy(slot, "ADMN", 4u);
-    adm_put_le32(slot + 4, ADM_ADMN_VERSION);
-    adm_put_le64(slot + 8, gen);
-    slot[16] = mode;
-    slot[17] = cls;
-    adm_put_le64(slot + 20, budget);
-    uint32_t crc = adm_crc32c(slot, ADM_ADMN_SLOT_BYTES - 4u);
-    adm_put_le32(slot + ADM_ADMN_SLOT_BYTES - 4u, crc);
-}
-
-static void make_create_files(uint8_t *slot0, uint8_t *gen_buf, uint8_t *log_buf,
-                              uint8_t mode, uint8_t cls, uint64_t budget, AdmCreateFiles *out) {
-    make_valid_slot(slot0, 1u, mode, cls, budget);
-    memset(gen_buf, 0xA5, 64u);
-    memset(log_buf, 0x5A, ADM_ADML_HEADER_BYTES);
-    out->genesis = gen_buf;
-    out->genesis_len = 64u;
-    out->log1_hdr = log_buf;
-    out->log1_hdr_len = ADM_ADML_HEADER_BYTES;
-    out->manifest0 = slot0;
-    out->manifest0_len = ADM_ADMN_SLOT_BYTES;
-}
-
-static void rm_rf_dir(const char *path) {
-    if (path == NULL || path[0] == '\0') return;
-    struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (!S_ISDIR(st.st_mode)) {
-        (void)unlink(path);
-        return;
-    }
-    DIR *d = opendir(path);
-    if (d != NULL) {
-        struct dirent *ent = NULL;
-        while ((ent = readdir(d)) != NULL) {
-            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-            char child[2048];
-            int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-            if (n > 0 && (size_t)n < sizeof(child)) {
-                rm_rf_dir(child);
-            }
-        }
-        closedir(d);
-    }
-    (void)rmdir(path);
-}
-
-static void build_ed_path(const AdmStore *st, const char *raw_name, const char *ed_id,
-                          const char *file_name, char *out, size_t cap) {
-    char enc[ADM_MAX_ENC_NAME_BYTES + 1];
-    adm_encode_name(raw_name, enc, sizeof(enc));
-    if (file_name != NULL && file_name[0] != '\0') {
-        snprintf(out, cap, "%s/%s/ed-%s/%s", st->root_path, enc, ed_id, file_name);
-    } else {
-        snprintf(out, cap, "%s/%s/ed-%s", st->root_path, enc, ed_id);
-    }
-}
-
-static bool file_exists(const char *path) {
-    struct stat sb;
-    return stat(path, &sb) == 0;
-}
-
-static void init_test_store(AdmStore *st, const char *tmpdir, char *root_buf, size_t root_cap) {
-    snprintf(root_buf, root_cap, "%s/AlienDB-Mobile-v1", tmpdir);
-    CHECK(adm_store_init(st, root_buf, tmpdir) == ADM_OK, "adm_store_init");
+static bool init_test_store(AdmStore *st, const char *tmpdir, char *root_buf, size_t root_cap) {
+    int n = snprintf(root_buf, root_cap, "%s/AlienDB-Mobile-v1", tmpdir);
+    bool ok = (n > 0 && (size_t)n < root_cap && adm_store_init(st, root_buf, tmpdir) == ADM_OK);
+    CHECK(ok, "adm_store_init");
+    if (!ok) return false;
     st->faults.override_class = ADM_DUR_CLASS_POWER;
     st->faults.override_boot_mode = 1;
     strcpy(st->faults.override_boot_id, "boot-fault-suite-0001");
+    return true;
 }
 
-/* --------------------------------------------------------------------------
- * 1. ENOSPC during log append and checkpoint segment write
- * -------------------------------------------------------------------------- */
-static void test_enospc_write_and_checkpoint(void) {
-    char tmpdir[] = "/tmp/adm_flt_enospc_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "enospc: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
+static uint8_t *setup_store_db_ex(char *tmpdir, char *root, size_t root_cap, AdmStore *st,
+                                  const char *db_name, char *ed_id, size_t ed_cap, AdmStoreHandle *h,
+                                  size_t gen_len, uint8_t gen_fill, const char *tag) {
+    bool mk_ok = (mkdtemp(tmpdir) != NULL);
+    CHECK(mk_ok, tag);
+    if (!mk_ok) return NULL;
+    if (!init_test_store(st, tmpdir, root, root_cap)) { rm_rf_dir(tmpdir); return NULL; }
+    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES), gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
+    if (slot0 == NULL || gen_len > sizeof(gen_b)) {
+        CHECK(false, tag); free(slot0); adm_store_destroy(st); rm_rf_dir(tmpdir); return NULL;
+    }
     AdmCreateFiles cf;
     make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_enospc", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "enospc: create_edition");
-
-    AdmStoreHandle h;
+    memset(gen_b, gen_fill, gen_len); cf.genesis_len = gen_len;
+    bool cr_ok = (adm_store_create_edition(st, db_name, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf, ed_id, ed_cap) == ADM_OK);
+    CHECK(cr_ok, tag);
+    if (!cr_ok) { free(slot0); adm_store_destroy(st); rm_rf_dir(tmpdir); return NULL; }
     AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_enospc", &oo, &h) == ADM_OK, "enospc: open_edition");
-
-    /* Commit one good frame first so we can verify it survives subsequent ENOSPC faults. */
-    uint8_t good_frame[64];
-    memset(good_frame, 0x33, sizeof(good_frame));
-    uint64_t fl = 0u;
-    CHECK(adm_store_handle_append_log(&h, 1u, 1u, good_frame, sizeof(good_frame)) == ADM_OK,
-          "enospc: append good frame");
-    CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 1u, "enospc: flush good frame");
-
-    /* Inject ENOSPC on log-1.adml append. */
-    st.faults.fail_op = ADM_FAULT_FILE_WRITE;
-    st.faults.fail_match_name = "log-1.adml";
-    st.faults.fail_errno = ENOSPC;
-    st.faults.fail_countdown = 0;
-    st.faults.fail_once = true;
-
-    uint8_t bad_frame[64];
-    memset(bad_frame, 0x77, sizeof(bad_frame));
-    AdmStatus r1 = adm_store_handle_append_log(&h, 1u, 2u, bad_frame, sizeof(bad_frame));
-    CHECK(r1 == ADM_ERR_QUOTA_FULL, "enospc: log append returns ADM_ERR_QUOTA_FULL");
-    adm_store_handle_close(&h);
-
-    /* Reopen and inject ENOSPC during checkpoint segment write. */
-    adm_store_reset_faults(&st);
-    st.faults.override_class = ADM_DUR_CLASS_POWER;
-    CHECK(adm_store_open_edition(&st, "db_enospc", &oo, &h) == ADM_OK, "enospc: reopen after log ENOSPC");
-
-    st.faults.fail_op = ADM_FAULT_FILE_WRITE;
-    st.faults.fail_match_name = "seg-1-1.adms";
-    st.faults.fail_errno = ENOSPC;
-    st.faults.fail_countdown = 0;
-    st.faults.fail_once = true;
-
-    uint8_t seg_data[512];
-    memset(seg_data, 0xBB, sizeof(seg_data));
-    AdmStatus r2 = adm_store_handle_write_file(&h, "seg-1-1.adms", 0u, seg_data, sizeof(seg_data), true);
-    CHECK(r2 == ADM_ERR_QUOTA_FULL, "enospc: checkpoint segment write returns ADM_ERR_QUOTA_FULL");
-    adm_store_handle_close(&h);
-
-    /* Reopen cleanly and verify good_frame is still intact byte-for-byte in log-1.adml. */
-    adm_store_reset_faults(&st);
-    st.faults.override_class = ADM_DUR_CLASS_POWER;
-    CHECK(adm_store_open_edition(&st, "db_enospc", &oo, &h) == ADM_OK, "enospc: reopen after seg ENOSPC");
-    uint8_t rd[64];
-    size_t got = 0u;
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, sizeof(rd), &got) == ADM_OK &&
-              got == sizeof(good_frame) && memcmp(rd, good_frame, sizeof(good_frame)) == 0,
-          "enospc: committed frame intact after ENOSPC recovery");
-
-    adm_store_handle_close(&h);
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    AdmStatus ost = adm_store_open_edition(st, db_name, &oo, h);
+    bool op_ok = (ost == ADM_OK && h->writable);
+    CHECK(op_ok, tag);
+    if (!op_ok) {
+        if (ost == ADM_OK) adm_store_handle_close(h);
+        free(slot0); adm_store_destroy(st); rm_rf_dir(tmpdir); return NULL;
+    }
+    return slot0;
 }
 
-/* --------------------------------------------------------------------------
- * 2. Short writes via ADM_TEST_FAULT_INJECT pwrite hook
- * -------------------------------------------------------------------------- */
-static int g_sw_mode = 0;
-static int g_sw_calls = 0;
-static int g_sw_partial_done = 0;
+static uint8_t *setup_store_db(char *tmpdir, char *root, size_t root_cap, AdmStore *st,
+                               const char *db_name, char *ed_id, size_t ed_cap, AdmStoreHandle *h,
+                               const char *tag) {
+    return setup_store_db_ex(tmpdir, root, root_cap, st, db_name, ed_id, ed_cap, h, 64u, 0xA5u, tag);
+}
 
-static ssize_t short_write_hook(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
-                                int *out_errno) {
-    (void)name;
-    g_sw_calls++;
-    if (g_sw_mode == 1) {
-        /* Mode 1: recoverable short writes (max 7 bytes per pwrite call). */
-        size_t chunk = (len > 7u) ? 7u : len;
-        ssize_t n = pwrite(fd, buf, chunk, (off_t)off);
-        if (n < 0) *out_errno = errno;
-        return n;
-    }
-    if (g_sw_mode == 2) {
-        /* Mode 2: write 19 bytes on first call, then fail with ENOSPC. */
-        if (!g_sw_partial_done) {
-            g_sw_partial_done = 1;
-            size_t chunk = (len > 19u) ? 19u : len;
-            ssize_t n = pwrite(fd, buf, chunk, (off_t)off);
-            if (n < 0) *out_errno = errno;
-            return n;
-        }
-        *out_errno = ENOSPC;
-        return -1;
-    }
-    if (g_sw_mode == 3) {
-        /* Mode 3: return 0 (zero-progress pwrite -> must fail with EIO, never infinite loop). */
-        return 0;
-    }
-    ssize_t n = pwrite(fd, buf, len, (off_t)off);
+static void corrupt_bytes_at(const char *path, off_t off, uint8_t val, size_t len, const char *lbl1, const char *lbl2) {
+    uint8_t junk[16];
+    if (len > sizeof(junk)) { CHECK(false, lbl2); return; }
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0, lbl1);
+    if (fd < 0) return;
+    memset(junk, val, len);
+    CHECK(pwrite(fd, junk, len, off) == (ssize_t)len, lbl2);
+    close(fd);
+}
+
+static void test_enospc_write_and_checkpoint(void) {
+    char tmpdir[] = "/tmp/adm_flt_enospc_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_enospc", ed_id, sizeof(ed_id), &h, "enospc: setup");
+    if (slot0 == NULL) return;
+    uint8_t good_frame[64], bad_frame[64], seg_data[512], rd[64]; uint64_t fl = 0u; size_t got = 0u;
+    memset(good_frame, 0x33, 64u); memset(bad_frame, 0x77, 64u); memset(seg_data, 0xBB, 512u);
+    CHECK(adm_store_handle_append_log(&h, 1u, 1u, good_frame, 64u) == ADM_OK, "enospc: append good frame");
+    CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 1u, "enospc: flush good frame");
+
+    st.faults.fail_op = ADM_FAULT_FILE_WRITE; st.faults.fail_match_name = "log-1.adml";
+    st.faults.fail_errno = ENOSPC; st.faults.fail_countdown = 0; st.faults.fail_once = true;
+    CHECK(adm_store_handle_append_log(&h, 1u, 2u, bad_frame, 64u) == ADM_ERR_QUOTA_FULL, "enospc: log append returns ADM_ERR_QUOTA_FULL");
+    adm_store_handle_close(&h);
+
+    adm_store_reset_faults(&st); st.faults.override_class = ADM_DUR_CLASS_POWER;
+    CHECK(adm_store_open_edition(&st, "db_enospc", &oo, &h) == ADM_OK, "enospc: reopen after log ENOSPC");
+    st.faults.fail_op = ADM_FAULT_FILE_WRITE; st.faults.fail_match_name = "seg-1-1.adms";
+    st.faults.fail_errno = ENOSPC; st.faults.fail_countdown = 0; st.faults.fail_once = true;
+    CHECK(adm_store_handle_write_file(&h, "seg-1-1.adms", 0u, seg_data, 512u, true) == ADM_ERR_QUOTA_FULL,
+          "enospc: checkpoint segment write returns ADM_ERR_QUOTA_FULL");
+    adm_store_handle_close(&h);
+
+    adm_store_reset_faults(&st); st.faults.override_class = ADM_DUR_CLASS_POWER;
+    CHECK(adm_store_open_edition(&st, "db_enospc", &oo, &h) == ADM_OK, "enospc: reopen after seg ENOSPC");
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, 64u, &got) == ADM_OK &&
+              got == 64u && memcmp(rd, good_frame, 64u) == 0, "enospc: committed frame intact after ENOSPC recovery");
+    adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
+}
+
+static int g_sw_mode = 0, g_sw_calls = 0, g_sw_partial_done = 0;
+static ssize_t short_write_hook(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off, int *out_errno) {
+    (void)name; g_sw_calls++;
+    if (g_sw_mode == 3) return 0;
+    if (g_sw_mode == 2 && g_sw_partial_done) { *out_errno = ENOSPC; return -1; }
+    size_t chunk = (g_sw_mode == 1 && len > 7u) ? 7u : ((g_sw_mode == 2 && len > 19u) ? 19u : len);
+    if (g_sw_mode == 2) g_sw_partial_done = 1;
+    ssize_t n = pwrite(fd, buf, chunk, (off_t)off);
     if (n < 0) *out_errno = errno;
     return n;
 }
 
 static void test_short_writes(void) {
-    char tmpdir[] = "/tmp/adm_flt_sw_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "short_write: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
+    char tmpdir[] = "/tmp/adm_flt_sw_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_sw", ed_id, sizeof(ed_id), &h, "short_write: setup");
+    if (slot0 == NULL) return;
+    uint8_t payload[256], seg[512], rd_pay[256], rd_seg[512], part_frame[128]; uint64_t fl = 0u; size_t got1 = 0u, got2 = 0u;
+    for (size_t i = 0u; i < 256u; i++) payload[i] = (uint8_t)(i ^ 0x5Au);
+    for (size_t i = 0u; i < 512u; i++) seg[i] = (uint8_t)((i * 3u) & 0xFFu);
+    memset(part_frame, 0xEE, 128u);
 
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_sw", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "short_write: create_edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_sw", &oo, &h) == ADM_OK, "short_write: open_edition");
-
-    /* (a) Recoverable 7-byte short writes on 256-byte log frame and 512-byte segment. */
-    uint8_t payload[256];
-    for (size_t i = 0u; i < sizeof(payload); i++) payload[i] = (uint8_t)(i ^ 0x5Au);
-
-    g_sw_mode = 1;
-    g_sw_calls = 0;
-    g_adm_test_pwrite_hook = short_write_hook;
-    uint64_t fl = 0u;
-    CHECK(adm_store_handle_append_log(&h, 1u, 1u, payload, sizeof(payload)) == ADM_OK,
-          "short_write: 7-byte chunked append_log completes");
+    g_sw_mode = 1; g_sw_calls = 0; g_adm_test_pwrite_hook = short_write_hook;
+    CHECK(adm_store_handle_append_log(&h, 1u, 1u, payload, 256u) == ADM_OK, "short_write: 7-byte chunked append_log completes");
     CHECK(g_sw_calls >= 36, "short_write: exercised >= 36 short pwrite loops");
     CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 1u, "short_write: flush after short writes");
-
-    uint8_t seg[512];
-    for (size_t i = 0u; i < sizeof(seg); i++) seg[i] = (uint8_t)((i * 3u) & 0xFFu);
     g_sw_calls = 0;
-    CHECK(adm_store_handle_write_file(&h, "seg-1-1.adms", 0u, seg, sizeof(seg), true) == ADM_OK,
-          "short_write: 7-byte chunked segment write completes");
+    CHECK(adm_store_handle_write_file(&h, "seg-1-1.adms", 0u, seg, 512u, true) == ADM_OK, "short_write: 7-byte chunked segment write completes");
     CHECK(g_sw_calls >= 70, "short_write: segment exercised >= 70 short pwrite loops");
     g_adm_test_pwrite_hook = NULL;
 
-    uint8_t rd_pay[256], rd_seg[512];
-    size_t got1 = 0u, got2 = 0u;
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd_pay, sizeof(rd_pay), &got1) == ADM_OK &&
-              got1 == sizeof(payload) && memcmp(rd_pay, payload, sizeof(payload)) == 0,
-          "short_write: log frame bytes exact after short writes");
-    CHECK(adm_store_handle_read_file(&h, "seg-1-1.adms", 0u, rd_seg, sizeof(rd_seg), &got2) == ADM_OK &&
-              got2 == sizeof(seg) && memcmp(rd_seg, seg, sizeof(seg)) == 0,
-          "short_write: segment bytes exact after short writes");
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd_pay, 256u, &got1) == ADM_OK &&
+              got1 == 256u && memcmp(rd_pay, payload, 256u) == 0, "short_write: log frame bytes exact after short writes");
+    CHECK(adm_store_handle_read_file(&h, "seg-1-1.adms", 0u, rd_seg, 512u, &got2) == ADM_OK &&
+              got2 == 512u && memcmp(rd_seg, seg, 512u) == 0, "short_write: segment bytes exact after short writes");
 
-    /* (b) Partial 19-byte write followed by ENOSPC -> ADM_ERR_QUOTA_FULL + truncated tail on disk. */
-    uint8_t part_frame[128];
-    memset(part_frame, 0xEE, sizeof(part_frame));
-    g_sw_mode = 2;
-    g_sw_partial_done = 0;
-    g_adm_test_pwrite_hook = short_write_hook;
-    CHECK(adm_store_handle_append_log(&h, 1u, 2u, part_frame, sizeof(part_frame)) == ADM_ERR_QUOTA_FULL,
-          "short_write: partial write + ENOSPC returns ADM_ERR_QUOTA_FULL");
+    g_sw_mode = 2; g_sw_partial_done = 0; g_adm_test_pwrite_hook = short_write_hook;
+    CHECK(adm_store_handle_append_log(&h, 1u, 2u, part_frame, 128u) == ADM_ERR_QUOTA_FULL, "short_write: partial write + ENOSPC returns ADM_ERR_QUOTA_FULL");
     g_adm_test_pwrite_hook = NULL;
-
-    /* (c) Zero-byte pwrite on a fresh writable handle -> must fail closed with PERSIST_FAILED (never infinite loop). */
     adm_store_handle_close(&h);
+
     CHECK(adm_store_open_edition(&st, "db_sw", &oo, &h) == ADM_OK, "short_write: reopen fresh handle for zero-byte test");
-    g_sw_mode = 3;
-    g_sw_calls = 0;
-    g_adm_test_pwrite_hook = short_write_hook;
+    g_sw_mode = 3; g_sw_calls = 0; g_adm_test_pwrite_hook = short_write_hook;
     AdmStatus rz = adm_store_handle_write_file(&h, "seg-2-1.adms", 0u, seg, 32u, true);
     g_adm_test_pwrite_hook = NULL;
-    CHECK(rz == ADM_ERR_PERSIST_FAILED && g_sw_calls == 1,
-          "short_write: zero-byte pwrite reaches hook once and fails closed with PERSIST_FAILED");
+    CHECK(rz == ADM_ERR_PERSIST_FAILED && g_sw_calls == 1, "short_write: zero-byte pwrite reaches hook once and fails closed with PERSIST_FAILED");
     adm_store_handle_close(&h);
 
-    /* Reopen and verify committed 256-byte prefix survived intact despite partial tail. */
     CHECK(adm_store_open_edition(&st, "db_sw", &oo, &h) == ADM_OK, "short_write: reopen after partial tail");
-    memset(rd_pay, 0, sizeof(rd_pay));
-    got1 = 0u;
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd_pay, sizeof(rd_pay), &got1) == ADM_OK &&
-              got1 == sizeof(payload) && memcmp(rd_pay, payload, sizeof(payload)) == 0,
-          "short_write: committed prefix intact after partial-tail reopen");
-
-    adm_store_handle_close(&h);
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    memset(rd_pay, 0, 256u); got1 = 0u;
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd_pay, 256u, &got1) == ADM_OK &&
+              got1 == 256u && memcmp(rd_pay, payload, 256u) == 0, "short_write: committed prefix intact after partial-tail reopen");
+    adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
-/* --------------------------------------------------------------------------
- * 3. Failed fsync/flush (EIO) -> .write-failed quarantine + read-only reopen
- * -------------------------------------------------------------------------- */
 static void test_fsync_eio_quarantine_and_ro_reopen(void) {
-    char tmpdir[] = "/tmp/adm_flt_fsync_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "fsync_eio: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_fsync", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "fsync_eio: create_edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo_rw = {true, false};
-    AdmStoreOpenOpts oo_ro = {false, false};
-    CHECK(adm_store_open_edition(&st, "db_fsync", &oo_rw, &h) == ADM_OK, "fsync_eio: open_edition");
-
-    uint8_t f1[64];
-    memset(f1, 0x41, sizeof(f1));
-    uint64_t fl = 0u;
-    CHECK(adm_store_handle_append_log(&h, 1u, 1u, f1, sizeof(f1)) == ADM_OK, "fsync_eio: append frame 1");
+    char tmpdir[] = "/tmp/adm_flt_fsync_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1], wf_path[1024], enc[ADM_MAX_ENC_NAME_BYTES + 1];
+    AdmStore st, st2; AdmStoreHandle h; AdmStoreOpenOpts oo_rw = {true, false}, oo_ro = {false, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_fsync", ed_id, sizeof(ed_id), &h, "fsync_eio: setup");
+    if (slot0 == NULL) return;
+    uint8_t f1[64], f2[64], rd[64]; uint64_t fl = 0u; size_t got = 0u;
+    memset(f1, 0x41, 64u); memset(f2, 0x42, 64u);
+    CHECK(adm_store_handle_append_log(&h, 1u, 1u, f1, 64u) == ADM_OK, "fsync_eio: append frame 1");
     CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 1u, "fsync_eio: flush frame 1");
+    CHECK(adm_store_handle_append_log(&h, 1u, 2u, f2, 64u) == ADM_OK, "fsync_eio: append frame 2");
 
-    /* Append frame 2, then fail fdatasync/fsync with EIO! */
-    uint8_t f2[64];
-    memset(f2, 0x42, sizeof(f2));
-    CHECK(adm_store_handle_append_log(&h, 1u, 2u, f2, sizeof(f2)) == ADM_OK, "fsync_eio: append frame 2");
-
-    st.faults.fail_op = ADM_FAULT_FILE_FLUSH;
-    st.faults.fail_match_name = "log-1.adml";
-    st.faults.fail_errno = EIO;
-    st.faults.fail_countdown = 0;
-    st.faults.fail_once = true;
-
-    CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_ERR_PERSIST_FAILED,
-          "fsync_eio: flush failure returns ADM_ERR_PERSIST_FAILED");
+    st.faults.fail_op = ADM_FAULT_FILE_FLUSH; st.faults.fail_match_name = "log-1.adml";
+    st.faults.fail_errno = EIO; st.faults.fail_countdown = 0; st.faults.fail_once = true;
+    CHECK(adm_store_handle_flush_log(&h, 1u, &fl) == ADM_ERR_PERSIST_FAILED, "fsync_eio: flush failure returns ADM_ERR_PERSIST_FAILED");
     CHECK(h.poisoned, "fsync_eio: handle is poisoned after failed flush");
-
-    char wf_path[1024];
-    build_ed_path(&st, "db_fsync", ed_id, ".write-failed", wf_path, sizeof(wf_path));
+    if (!build_ed_path(&st, "db_fsync", ed_id, ".write-failed", wf_path, sizeof(wf_path))) {
+        CHECK(false, "fsync_eio: build_ed_path"); adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir); return;
+    }
     CHECK(file_exists(wf_path), "fsync_eio: .write-failed marker created on disk");
-
-    char enc[ADM_MAX_ENC_NAME_BYTES + 1];
     adm_encode_name("db_fsync", enc, sizeof(enc));
     CHECK(adm_store_is_data_quarantined(&st, enc, ed_id), "fsync_eio: edition is data-quarantined");
     adm_store_handle_close(&h);
 
-    /* Same boot: require_writable=true MUST fail closed with ADM_ERR_DURABILITY_UNAVAILABLE. */
     CHECK(adm_store_open_edition(&st, "db_fsync", &oo_rw, &h) == ADM_ERR_DURABILITY_UNAVAILABLE,
           "fsync_eio: same-boot writable reopen rejected with DURABILITY_UNAVAILABLE");
-
-    /* Same boot: require_writable=false MUST succeed as read-only! */
     CHECK(adm_store_open_edition(&st, "db_fsync", &oo_ro, &h) == ADM_OK && !h.writable,
           "fsync_eio: same-boot non-writable reopen degrades cleanly to read-only");
-    uint8_t rd[64];
-    size_t got = 0u;
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, sizeof(rd), &got) == ADM_OK &&
-              got == sizeof(f1) && memcmp(rd, f1, sizeof(f1)) == 0,
-          "fsync_eio: committed frame 1 readable in read-only quarantined mode");
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, 64u, &got) == ADM_OK &&
+              got == 64u && memcmp(rd, f1, 64u) == 0, "fsync_eio: committed frame 1 readable in read-only quarantined mode");
     adm_store_handle_close(&h);
 
-    /* Next boot: fresh AdmStore with a new boot_id clears the boot-scoped quarantine -> writable open succeeds! */
-    AdmStore st2;
     CHECK(adm_store_init(&st2, root, tmpdir) == ADM_OK, "fsync_eio: next-boot store_init");
-    st2.faults.override_class = ADM_DUR_CLASS_POWER;
-    st2.faults.override_boot_mode = 1;
+    st2.faults.override_class = ADM_DUR_CLASS_POWER; st2.faults.override_boot_mode = 1;
     strcpy(st2.faults.override_boot_id, "boot-fault-suite-0002");
-    CHECK(adm_store_open_edition(&st2, "db_fsync", &oo_rw, &h) == ADM_OK && h.writable,
-          "fsync_eio: next-boot writable reopen succeeds");
-    adm_store_handle_close(&h);
-
-    free(slot0);
-    adm_store_destroy(&st2);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    CHECK(adm_store_open_edition(&st2, "db_fsync", &oo_rw, &h) == ADM_OK && h.writable, "fsync_eio: next-boot writable reopen succeeds");
+    adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st2); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
-/* --------------------------------------------------------------------------
- * 4. Corrupted manifest slot fallback to valid slot
- * -------------------------------------------------------------------------- */
 static void test_corrupt_manifest_slot_fallback(void) {
-    char tmpdir[] = "/tmp/adm_flt_man_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "manifest: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t *slot1 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_man", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "manifest: create_edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_OK, "manifest: open_edition");
+    char tmpdir[] = "/tmp/adm_flt_man_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1], m0_path[1024], m1_path[1024];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_man", ed_id, sizeof(ed_id), &h, "manifest: setup");
+    if (slot0 == NULL) return;
+    uint8_t *slot1 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES), *rd_slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    if (slot1 == NULL || rd_slot == NULL) {
+        CHECK(false, "manifest: alloc"); adm_store_handle_close(&h); free(rd_slot); free(slot1); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir); return;
+    }
     make_valid_slot(slot1, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u);
-    CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK,
-          "manifest: write valid manifest.1 (gen=2)");
+    CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK, "manifest: write valid manifest.1 (gen=2)");
     adm_store_handle_close(&h);
-
-    /* Case A: Corrupt manifest.1 on disk -> falls back cleanly to valid manifest.0 (gen=1). */
-    char m0_path[1024], m1_path[1024];
-    build_ed_path(&st, "db_man", ed_id, "manifest.0", m0_path, sizeof(m0_path));
-    build_ed_path(&st, "db_man", ed_id, "manifest.1", m1_path, sizeof(m1_path));
-    {
-        int fd = open(m1_path, O_RDWR | O_CLOEXEC);
-        CHECK(fd >= 0, "manifest: open manifest.1 for corruption");
-        uint8_t junk[16];
-        memset(junk, 0xFF, sizeof(junk));
-        CHECK(pwrite(fd, junk, sizeof(junk), 32) == (ssize_t)sizeof(junk), "manifest: corrupt manifest.1 bytes");
-        close(fd);
+    if (!build_ed_path(&st, "db_man", ed_id, "manifest.0", m0_path, sizeof(m0_path)) ||
+        !build_ed_path(&st, "db_man", ed_id, "manifest.1", m1_path, sizeof(m1_path))) {
+        CHECK(false, "manifest: build_ed_path"); free(rd_slot); free(slot1); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir); return;
     }
 
-    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_OK && h.writable,
-          "manifest: open falls back to valid manifest.0 when manifest.1 corrupt");
-    uint8_t *rd_slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    corrupt_bytes_at(m1_path, 32, 0xFFu, 16u, "manifest: open manifest.1 for corruption", "manifest: corrupt manifest.1 bytes");
     size_t got = 0u;
+    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_OK && h.writable, "manifest: open falls back to valid manifest.0 when manifest.1 corrupt");
     CHECK(adm_store_handle_read_file(&h, "manifest.0", 0u, rd_slot, ADM_ADMN_SLOT_BYTES, &got) == ADM_OK &&
-              got == ADM_ADMN_SLOT_BYTES && adm_get_le64(rd_slot + 8) == 1u,
-          "manifest: manifest.0 gen=1 intact");
-    /* Restore manifest.1 so we can test Case B. */
-    CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK,
-          "manifest: restore manifest.1");
+              got == ADM_ADMN_SLOT_BYTES && adm_get_le64(rd_slot + 8) == 1u, "manifest: manifest.0 gen=1 intact");
+    CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK, "manifest: restore manifest.1");
     adm_store_handle_close(&h);
 
-    /* Case B: Corrupt manifest.0 on disk -> falls back cleanly to valid manifest.1 (gen=2). */
-    {
-        int fd = open(m0_path, O_RDWR | O_CLOEXEC);
-        CHECK(fd >= 0, "manifest: open manifest.0 for corruption");
-        uint8_t junk[16];
-        memset(junk, 0x00, sizeof(junk));
-        CHECK(pwrite(fd, junk, sizeof(junk), 0) == (ssize_t)sizeof(junk), "manifest: corrupt manifest.0 magic");
-        close(fd);
-    }
-    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_OK && h.writable,
-          "manifest: open falls back to valid manifest.1 when manifest.0 corrupt");
+    corrupt_bytes_at(m0_path, 0, 0x00u, 16u, "manifest: open manifest.0 for corruption", "manifest: corrupt manifest.0 magic");
+    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_OK && h.writable, "manifest: open falls back to valid manifest.1 when manifest.0 corrupt");
     got = 0u;
     CHECK(adm_store_handle_read_file(&h, "manifest.1", 0u, rd_slot, ADM_ADMN_SLOT_BYTES, &got) == ADM_OK &&
-              got == ADM_ADMN_SLOT_BYTES && adm_get_le64(rd_slot + 8) == 2u,
-          "manifest: manifest.1 gen=2 intact");
+              got == ADM_ADMN_SLOT_BYTES && adm_get_le64(rd_slot + 8) == 2u, "manifest: manifest.1 gen=2 intact");
     adm_store_handle_close(&h);
 
-    /* Case C: Corrupt BOTH slots -> fails closed with ADM_ERR_CORRUPT! */
-    {
-        int fd = open(m1_path, O_RDWR | O_CLOEXEC);
-        CHECK(fd >= 0, "manifest: open manifest.1 for double corruption");
-        uint8_t junk[16];
-        memset(junk, 0xAA, sizeof(junk));
-        CHECK(pwrite(fd, junk, sizeof(junk), 0) == (ssize_t)sizeof(junk), "manifest: corrupt manifest.1 magic");
-        close(fd);
-    }
-    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_ERR_CORRUPT,
-          "manifest: both slots corrupt fails closed with ADM_ERR_CORRUPT");
-
-    free(rd_slot);
-    free(slot1);
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    corrupt_bytes_at(m1_path, 0, 0xAAu, 16u, "manifest: open manifest.1 for double corruption", "manifest: corrupt manifest.1 magic");
+    CHECK(adm_store_open_edition(&st, "db_man", &oo, &h) == ADM_ERR_CORRUPT, "manifest: both slots corrupt fails closed with ADM_ERR_CORRUPT");
+    free(rd_slot); free(slot1); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
-/* --------------------------------------------------------------------------
- * 5. Orphan and truncated log recovery
- * -------------------------------------------------------------------------- */
 static void test_orphan_and_truncated_log_recovery(void) {
-    char tmpdir[] = "/tmp/adm_flt_trunc_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "trunc: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_trunc", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "trunc: create_edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_trunc", &oo, &h) == ADM_OK, "trunc: open_edition");
-
-    uint8_t f1[128], f2[128];
-    memset(f1, 0x11, sizeof(f1));
-    memset(f2, 0x22, sizeof(f2));
-    uint64_t fl = 0u;
-    CHECK(adm_store_handle_append_log(&h, 1u, 1u, f1, sizeof(f1)) == ADM_OK &&
-              adm_store_handle_append_log(&h, 1u, 2u, f2, sizeof(f2)) == ADM_OK &&
-              adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 2u,
-          "trunc: append & flush 2 valid frames");
+    char tmpdir[] = "/tmp/adm_flt_trunc_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1];
+    char log1_path[1024], orphan_log[1024], orphan_seg[1024];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_trunc", ed_id, sizeof(ed_id), &h, "trunc: setup");
+    if (slot0 == NULL) return;
+    uint8_t f1[128], f2[128], rd1[128], rd2[128], tail[23], log_b[ADM_ADML_HEADER_BYTES]; uint64_t fl = 0u; size_t got1 = 0u, got2 = 0u;
+    memset(f1, 0x11, 128u); memset(f2, 0x22, 128u); memset(tail, 0xCC, 23u); memset(log_b, 0x5A, sizeof(log_b));
+    CHECK(adm_store_handle_append_log(&h, 1u, 1u, f1, 128u) == ADM_OK &&
+              adm_store_handle_append_log(&h, 1u, 2u, f2, 128u) == ADM_OK &&
+              adm_store_handle_flush_log(&h, 1u, &fl) == ADM_OK && fl == 2u, "trunc: append & flush 2 valid frames");
     adm_store_handle_close(&h);
 
-    /* Append a 23-byte truncated tail to log-1.adml and drop orphan log-99.adml + orphan seg-99-1.adms. */
-    char log1_path[1024], orphan_log[1024], orphan_seg[1024];
-    build_ed_path(&st, "db_trunc", ed_id, "log-1.adml", log1_path, sizeof(log1_path));
-    build_ed_path(&st, "db_trunc", ed_id, "log-99.adml", orphan_log, sizeof(orphan_log));
-    build_ed_path(&st, "db_trunc", ed_id, "seg-99-1.adms", orphan_seg, sizeof(orphan_seg));
-    {
-        int fd = open(log1_path, O_WRONLY | O_APPEND | O_CLOEXEC);
-        CHECK(fd >= 0, "trunc: open log-1.adml for tail");
-        uint8_t tail[23];
-        memset(tail, 0xCC, sizeof(tail));
-        CHECK(write(fd, tail, sizeof(tail)) == (ssize_t)sizeof(tail), "trunc: append 23B truncated tail");
-        close(fd);
-
-        fd = open(orphan_log, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-        CHECK(fd >= 0, "trunc: create orphan log-99.adml");
-        CHECK(write(fd, tail, 11u) == 11, "trunc: write 11B orphan log");
-        close(fd);
-
-        fd = open(orphan_seg, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
-        CHECK(fd >= 0, "trunc: create orphan seg-99-1.adms");
-        CHECK(write(fd, tail, 7u) == 7, "trunc: write orphan seg");
-        close(fd);
+    if (!build_ed_path(&st, "db_trunc", ed_id, "log-1.adml", log1_path, sizeof(log1_path)) ||
+        !build_ed_path(&st, "db_trunc", ed_id, "log-99.adml", orphan_log, sizeof(orphan_log)) ||
+        !build_ed_path(&st, "db_trunc", ed_id, "seg-99-1.adms", orphan_seg, sizeof(orphan_seg))) {
+        CHECK(false, "trunc: build_ed_path"); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir); return;
     }
+    int fd = open(log1_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    CHECK(fd >= 0, "trunc: open log-1.adml for tail");
+    CHECK(fd >= 0 && write(fd, tail, 23u) == 23, "trunc: append 23B truncated tail");
+    if (fd >= 0) close(fd);
+    CHECK(adm_test_write_file(orphan_log, tail, 11u), "trunc: create & write 11B orphan log-99.adml");
+    CHECK(adm_test_write_file(orphan_seg, tail, 7u), "trunc: create & write orphan seg-99-1.adms");
+    CHECK(adm_test_file_exists(orphan_log), "trunc: orphan log exists");
+    CHECK(adm_test_file_exists(orphan_seg), "trunc: orphan seg exists");
 
-    /* Reopen edition cleanly at the store layer, verify committed prefix intact, rotate log-2, and unlink orphan seg. */
     CHECK(adm_store_open_edition(&st, "db_trunc", &oo, &h) == ADM_OK && h.writable,
           "trunc: store reopen succeeds with trailing bytes & orphan files");
-    uint8_t rd1[128], rd2[128];
-    size_t got1 = 0u, got2 = 0u;
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd1, sizeof(rd1), &got1) == ADM_OK &&
-              got1 == sizeof(f1) && memcmp(rd1, f1, sizeof(f1)) == 0,
-          "trunc: frame 1 intact");
-    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES + sizeof(f1), rd2, sizeof(rd2),
-                                     &got2) == ADM_OK &&
-              got2 == sizeof(f2) && memcmp(rd2, f2, sizeof(f2)) == 0,
-          "trunc: frame 2 intact");
-
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd1, 128u, &got1) == ADM_OK &&
+              got1 == 128u && memcmp(rd1, f1, 128u) == 0, "trunc: frame 1 intact");
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES + 128u, rd2, 128u, &got2) == ADM_OK &&
+              got2 == 128u && memcmp(rd2, f2, 128u) == 0, "trunc: frame 2 intact");
     CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "trunc: prepare_mutation");
     CHECK(adm_store_handle_write_file(&h, "log-2.adml", 0u, log_b, sizeof(log_b), true) == ADM_OK &&
-              adm_store_handle_flush_file(&h, "log-2.adml") == ADM_OK,
-          "trunc: create & flush fresh log-2.adml after recovery");
+              adm_store_handle_flush_file(&h, "log-2.adml") == ADM_OK, "trunc: create & flush fresh log-2.adml after recovery");
     CHECK(adm_store_handle_delete_file(&h, "seg-99-1.adms") == ADM_OK, "trunc: delete orphan seg-99-1.adms");
-
-    adm_store_handle_close(&h);
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
 /* --------------------------------------------------------------------------
@@ -670,191 +387,110 @@ static int fault_timeout_ms(void) {
     return 45000;
 }
 
-static bool kill_and_reap(pid_t pid, int read_fd, const char *label) {
-    if (pid <= 0) {
-        CHECK(0, "fork_sigkill: fork failed (refusing kill on invalid pid)");
-        if (read_fd >= 0) close(read_fd);
-        return false;
-    }
+static bool kill_and_reap_common(pid_t pid, int read_fd, void *out_pr, size_t pr_sz, const char *label) {
+    if (out_pr != NULL) memset(out_pr, 0, pr_sz);
+    if (pid <= 0) { CHECK(0, "fork_sigkill: fork failed"); if (read_fd >= 0) close(read_fd); return false; }
     char sig = 0;
     bool got_k = read_exact_deadline(read_fd, &sig, 1u, fault_timeout_ms()) && sig == 'K';
+    bool got_pr = (out_pr == NULL) || (got_k && read_exact_deadline(read_fd, out_pr, pr_sz, fault_timeout_ms()));
     close(read_fd);
-    CHECK(got_k, label);
+    CHECK(got_k && got_pr, label);
     int krc = kill(pid, SIGKILL);
-    if (got_k) {
-        CHECK(krc == 0, "fork_sigkill: kill(SIGKILL)");
+    if (got_k) CHECK(krc == 0, "fork_sigkill: kill(SIGKILL)");
+    int wst = 0; pid_t wp = waitpid_eintr(pid, &wst);
+    CHECK(wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL, "fork_sigkill: waitpid confirms SIGKILL");
+    return got_k && got_pr && wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL;
+}
+static bool kill_and_reap(pid_t pid, int read_fd, const char *label) {
+    return kill_and_reap_common(pid, read_fd, NULL, 0u, label);
+}
+
+static bool fork_kill_lifecycle_step(const char *root, const char *tmpdir, const AdmCreateFiles *cf,
+                                     const uint8_t *log_b, int step, const char *pipe_lbl, const char *kill_lbl) {
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) { CHECK(0, pipe_lbl); return false; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        AdmStore cst;
+        if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
+        cst.faults.override_class = ADM_DUR_CLASS_POWER;
+        if (step == 0 || step == 3) {
+            KillHookCtx kc = { step == 0 ? "create.before_created" : "destroy.after_barrier", pfd[1] };
+            cst.faults.step_hook = kill_at_step_hook;
+            cst.faults.step_hook_ctx = &kc;
+            if (step == 0) {
+                char ced[ADM_EDITION_ID_BYTES + 1];
+                (void)adm_store_create_edition(&cst, "db_kill", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, cf, ced, sizeof(ced));
+            } else {
+                (void)adm_store_destroy_name(&cst, "db_kill");
+            }
+            _exit(3);
+        }
+        AdmStoreHandle ch; AdmStoreOpenOpts coo = {true, false};
+        if (adm_store_open_edition(&cst, "db_kill", &coo, &ch) != ADM_OK) _exit(3);
+        if (step == 1) {
+            uint8_t f1[64], f2[64]; uint64_t fl = 0u;
+            memset(f1, 0x51, 64u); memset(f2, 0x52, 64u);
+            if (adm_store_handle_append_log(&ch, 1u, 1u, f1, 64u) != ADM_OK) _exit(4);
+            if (adm_store_handle_flush_log(&ch, 1u, &fl) != ADM_OK) _exit(5);
+            if (adm_store_handle_append_log(&ch, 1u, 2u, f2, 64u) != ADM_OK) _exit(6);
+        } else {
+            if (adm_store_handle_write_file(&ch, "log-2.adml", 0u, log_b, ADM_ADML_HEADER_BYTES, true) != ADM_OK) _exit(4);
+            if (adm_store_handle_flush_file(&ch, "log-2.adml") != ADM_OK) _exit(5);
+        }
+        char sig = 'K'; ssize_t wn = write(pfd[1], &sig, 1u); (void)wn; close(pfd[1]);
+        for (;;) pause();
     }
-    int wst = 0;
-    pid_t wp = waitpid_eintr(pid, &wst);
-    CHECK(wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL,
-          "fork_sigkill: waitpid confirms SIGKILL");
-    return got_k && wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL;
+    close(pfd[1]);
+    (void)kill_and_reap(pid, pfd[0], kill_lbl);
+    return true;
 }
 
 static void test_fork_sigkill_lifecycle(void) {
-    char tmpdir[] = "/tmp/adm_flt_kill_XXXXXX";
+    char tmpdir[] = "/tmp/adm_flt_kill_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1];
     CHECK(mkdtemp(tmpdir) != NULL, "fork_sigkill: mkdtemp");
-    char root[512];
     AdmStore st;
     init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t *slot1 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
+    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES), *slot1 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES], rd[64], exp[64];
     AdmCreateFiles cf;
     make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
 
-    /* (a) SIGKILL during S4 creation (at create.before_created). */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "sigkill_create: pipe");
-            goto cleanup;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            AdmStore cst;
-            if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
-            cst.faults.override_class = ADM_DUR_CLASS_POWER;
-            KillHookCtx kc = {"create.before_created", pfd[1]};
-            cst.faults.step_hook = kill_at_step_hook;
-            cst.faults.step_hook_ctx = &kc;
-            char ced[ADM_EDITION_ID_BYTES + 1];
-            (void)adm_store_create_edition(&cst, "db_kill", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER,
-                                           4194304u, &cf, ced, sizeof(ced));
-            _exit(3);
-        }
-        close(pfd[1]);
-        kill_and_reap(pid, pfd[0], "sigkill_create: child reached create.before_created");
+    if (!fork_kill_lifecycle_step(root, tmpdir, &cf, log_b, 0, "sigkill_create: pipe",
+                                  "sigkill_create: child reached create.before_created")) goto cleanup;
+    CHECK(adm_store_create_edition(&st, "db_kill", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
+                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
+          "sigkill_create: parent creates db_kill cleanly after crashed creation");
 
-        /* Parent retries create with the exact same name -> garbage edition cleaned up, create succeeds! */
-        char ed_id[ADM_EDITION_ID_BYTES + 1];
-        CHECK(adm_store_create_edition(&st, "db_kill", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                       &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-              "sigkill_create: parent creates db_kill cleanly after crashed creation");
-    }
+    if (!fork_kill_lifecycle_step(root, tmpdir, &cf, log_b, 1, "sigkill_commit: pipe",
+                                  "sigkill_commit: child reached pre-flush window")) goto cleanup;
+    AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false}, ro_oo = {false, false};
+    CHECK(adm_store_open_edition(&st, "db_kill", &oo, &h) == ADM_OK && h.writable,
+          "sigkill_commit: parent reopens db_kill writable after SIGKILL");
+    memset(exp, 0x51, sizeof(exp)); size_t got = 0u;
+    CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, sizeof(rd), &got) == ADM_OK &&
+              got == sizeof(exp) && memcmp(rd, exp, sizeof(exp)) == 0, "sigkill_commit: flushed frame 1 survived SIGKILL");
+    adm_store_handle_close(&h);
 
-    /* (b) Process-crash SIGKILL during active append window (verifies lock release & flushed frame 1 survival). */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "sigkill_commit: pipe");
-            goto cleanup;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            AdmStore cst;
-            if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
-            cst.faults.override_class = ADM_DUR_CLASS_POWER;
-            AdmStoreHandle ch;
-            AdmStoreOpenOpts coo = {true, false};
-            if (adm_store_open_edition(&cst, "db_kill", &coo, &ch) != ADM_OK) _exit(3);
-            uint8_t f1[64], f2[64];
-            memset(f1, 0x51, sizeof(f1));
-            memset(f2, 0x52, sizeof(f2));
-            uint64_t fl = 0u;
-            if (adm_store_handle_append_log(&ch, 1u, 1u, f1, sizeof(f1)) != ADM_OK) _exit(4);
-            if (adm_store_handle_flush_log(&ch, 1u, &fl) != ADM_OK) _exit(5);
-            if (adm_store_handle_append_log(&ch, 1u, 2u, f2, sizeof(f2)) != ADM_OK) _exit(6);
-            char sig = 'K';
-            ssize_t wn = write(pfd[1], &sig, 1u);
-            (void)wn;
-            close(pfd[1]);
-            for (;;) pause();
-            _exit(0);
-        }
-        close(pfd[1]);
-        kill_and_reap(pid, pfd[0], "sigkill_commit: child reached pre-flush window");
+    if (!fork_kill_lifecycle_step(root, tmpdir, &cf, log_b, 2, "sigkill_rotate: pipe",
+                                  "sigkill_rotate: child killed mid-rotation before manifest publish")) goto cleanup;
+    CHECK(adm_store_open_edition(&st, "db_kill", &oo, &h) == ADM_OK && h.writable,
+          "sigkill_rotate: parent reopens cleanly after mid-rotation SIGKILL");
+    make_valid_slot(slot1, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u);
+    CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+          "sigkill_rotate: parent can complete manifest rotation after recovery");
+    adm_store_handle_close(&h);
 
-        AdmStoreHandle h;
-        AdmStoreOpenOpts oo = {true, false};
-        CHECK(adm_store_open_edition(&st, "db_kill", &oo, &h) == ADM_OK && h.writable,
-              "sigkill_commit: parent reopens db_kill writable after SIGKILL");
-        uint8_t rd[64], exp[64];
-        memset(exp, 0x51, sizeof(exp));
-        size_t got = 0u;
-        CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd, sizeof(rd), &got) == ADM_OK &&
-                  got == sizeof(exp) && memcmp(rd, exp, sizeof(exp)) == 0,
-              "sigkill_commit: flushed frame 1 survived SIGKILL");
-        adm_store_handle_close(&h);
-    }
-
-    /* (c) SIGKILL during log rotation (new log-2.adml written, killed before manifest.1 published). */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "sigkill_rotate: pipe");
-            goto cleanup;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            AdmStore cst;
-            if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
-            cst.faults.override_class = ADM_DUR_CLASS_POWER;
-            AdmStoreHandle ch;
-            AdmStoreOpenOpts coo = {true, false};
-            if (adm_store_open_edition(&cst, "db_kill", &coo, &ch) != ADM_OK) _exit(3);
-            if (adm_store_handle_write_file(&ch, "log-2.adml", 0u, log_b, sizeof(log_b), true) != ADM_OK) _exit(4);
-            if (adm_store_handle_flush_file(&ch, "log-2.adml") != ADM_OK) _exit(5);
-            char sig = 'K';
-            ssize_t wn = write(pfd[1], &sig, 1u);
-            (void)wn;
-            close(pfd[1]);
-            for (;;) pause();
-            _exit(0);
-        }
-        close(pfd[1]);
-        kill_and_reap(pid, pfd[0], "sigkill_rotate: child killed mid-rotation before manifest publish");
-
-        AdmStoreHandle h;
-        AdmStoreOpenOpts oo = {true, false};
-        CHECK(adm_store_open_edition(&st, "db_kill", &oo, &h) == ADM_OK && h.writable,
-              "sigkill_rotate: parent reopens cleanly after mid-rotation SIGKILL");
-        make_valid_slot(slot1, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u);
-        CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot1, ADM_ADMN_SLOT_BYTES) == ADM_OK,
-              "sigkill_rotate: parent can complete manifest rotation after recovery");
-        adm_store_handle_close(&h);
-    }
-
-    /* (d) SIGKILL during S9 destruction (at destroy.after_barrier, after .destroying is durable). */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "sigkill_destroy: pipe");
-            goto cleanup;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            AdmStore cst;
-            if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
-            cst.faults.override_class = ADM_DUR_CLASS_POWER;
-            KillHookCtx kc = {"destroy.after_barrier", pfd[1]};
-            cst.faults.step_hook = kill_at_step_hook;
-            cst.faults.step_hook_ctx = &kc;
-            (void)adm_store_destroy_name(&cst, "db_kill");
-            _exit(3);
-        }
-        close(pfd[1]);
-        kill_and_reap(pid, pfd[0], "sigkill_destroy: child reached destroy.after_barrier");
-
-        /* Destroying edition MUST NEVER open as live (returns NOT_FOUND), and destroy_name finishes cleanup! */
-        AdmStoreHandle h;
-        AdmStoreOpenOpts oo = {false, false};
-        CHECK(adm_store_open_edition(&st, "db_kill", &oo, &h) == ADM_ERR_NOT_FOUND,
-              "sigkill_destroy: interrupted destroying edition refuses open with NOT_FOUND");
-        CHECK(adm_store_destroy_name(&st, "db_kill") == ADM_OK,
-              "sigkill_destroy: adm_store_destroy_name completes interrupted destruction");
-    }
+    if (!fork_kill_lifecycle_step(root, tmpdir, &cf, log_b, 3, "sigkill_destroy: pipe",
+                                  "sigkill_destroy: child reached destroy.after_barrier")) goto cleanup;
+    CHECK(adm_store_open_edition(&st, "db_kill", &ro_oo, &h) == ADM_ERR_NOT_FOUND,
+          "sigkill_destroy: interrupted destroying edition refuses open with NOT_FOUND");
+    CHECK(adm_store_destroy_name(&st, "db_kill") == ADM_OK,
+          "sigkill_destroy: adm_store_destroy_name completes interrupted destruction");
 
 cleanup:
-    free(slot1);
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    free(slot1); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
 /* --------------------------------------------------------------------------
@@ -862,94 +498,51 @@ cleanup:
  * -------------------------------------------------------------------------- */
 
 static void test_cache_upgrade_and_log_rotation_recovery(void) {
-    char tmpdir[] = "/tmp/adm_flt_cache_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "cache_upgrade: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    if (slot0 == NULL) {
-        CHECK(0, "cache_upgrade: malloc");
-        adm_store_destroy(&st);
-        rm_rf_dir(tmpdir);
-        return;
-    }
-    make_valid_slot(slot0, 1u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u);
-    uint8_t gen_b[32], log_b[ADM_ADML_HEADER_BYTES];
-    memset(gen_b, 0x33, sizeof(gen_b));
-    memset(log_b, 0x44, sizeof(log_b));
-    AdmCreateFiles cf = {gen_b, sizeof(gen_b), log_b, sizeof(log_b), slot0, ADM_ADMN_SLOT_BYTES};
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_cache", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "cache_upgrade: create edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_cache", &oo, &h) == ADM_OK && h.writable,
-          "cache_upgrade: open writable");
+    char tmpdir[] = "/tmp/adm_flt_cache_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1], enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
+    char dir_as_seg[1024], dir_as_log2[1024];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db_ex(tmpdir, root, sizeof(root), &st, "db_cache", ed_id, sizeof(ed_id), &h, 32u, 0x33u, "cache_upgrade: setup");
+    if (slot0 == NULL) return;
     CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "cache_upgrade: prepare mutation");
 
-    /* (a) Write seg-1-0.adms, reopen fresh handle, READ first (caches O_RDONLY FD), then WRITE same file! */
-    uint8_t p1[64], p2[64], rd[64];
-    memset(p1, 0xA1, sizeof(p1));
-    memset(p2, 0xB2, sizeof(p2));
-    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p1, sizeof(p1), true) == ADM_OK,
-          "cache_upgrade: initial write seg-1-0.adms");
+    uint8_t p1[64], p2[64], rd[64], frame[32]; size_t got = 0u;
+    memset(p1, 0xA1, 64u); memset(p2, 0xB2, 64u); memset(frame, 0xC3, 32u);
+    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p1, 64u, true) == ADM_OK, "cache_upgrade: initial write seg-1-0.adms");
     CHECK(adm_store_handle_flush_file(&h, "seg-1-0.adms") == ADM_OK, "cache_upgrade: flush seg-1-0.adms");
     adm_store_handle_close(&h);
 
-    CHECK(adm_store_open_edition(&st, "db_cache", &oo, &h) == ADM_OK && h.writable,
-          "cache_upgrade: reopen writable");
+    CHECK(adm_store_open_edition(&st, "db_cache", &oo, &h) == ADM_OK && h.writable, "cache_upgrade: reopen writable");
     CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "cache_upgrade: prepare mutation 2");
-    size_t got = 0u;
-    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, sizeof(rd), &got) == ADM_OK &&
-              got == sizeof(p1) && memcmp(rd, p1, sizeof(p1)) == 0,
+    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, 64u, &got) == ADM_OK && got == 64u && memcmp(rd, p1, 64u) == 0,
           "cache_upgrade: read_file caches O_RDONLY fd for seg-1-0.adms");
-    uint32_t fds_before_up = adm_store_handle_open_fd_count(&h);
-    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p2, sizeof(p2), false) == ADM_OK && !h.poisoned,
+    uint32_t fds_up = adm_store_handle_open_fd_count(&h);
+    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p2, 64u, false) == ADM_OK && !h.poisoned,
           "cache_upgrade: write_file upgrades cached O_RDONLY fd to O_RDWR without EBADF/poison");
-    CHECK(adm_store_handle_open_fd_count(&h) == fds_before_up,
-          "cache_upgrade: fd count unchanged after O_RDONLY -> O_RDWR upgrade (0 leaked fds)");
+    CHECK(adm_store_handle_open_fd_count(&h) == fds_up, "cache_upgrade: fd count unchanged after O_RDONLY -> O_RDWR upgrade (0 leaked fds)");
     got = 0u;
-    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, sizeof(rd), &got) == ADM_OK &&
-              got == sizeof(p2) && memcmp(rd, p2, sizeof(p2)) == 0,
+    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, 64u, &got) == ADM_OK && got == 64u && memcmp(rd, p2, 64u) == 0,
           "cache_upgrade: upgraded write persisted new bytes");
 
-    /* (b) Corrupt directory masquerading as engine file must be rejected as ADM_ERR_CORRUPT (not cached!). */
-    char enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
     CHECK(adm_encode_name("db_cache", enc_name, sizeof(enc_name)) == ADM_OK, "cache_upgrade: encode name");
-    char dir_as_seg[1024];
     snprintf(dir_as_seg, sizeof(dir_as_seg), "%s/%s/ed-%s/seg-9-0.adms", root, enc_name, ed_id);
     CHECK(mkdir(dir_as_seg, 0700) == 0, "cache_upgrade: create directory at seg-9-0.adms");
-    uint32_t fds_before_dir = adm_store_handle_open_fd_count(&h);
-    CHECK(adm_store_handle_read_file(&h, "seg-9-0.adms", 0u, rd, sizeof(rd), &got) == ADM_ERR_CORRUPT,
+    uint32_t fds_dir = adm_store_handle_open_fd_count(&h);
+    CHECK(adm_store_handle_read_file(&h, "seg-9-0.adms", 0u, rd, 64u, &got) == ADM_ERR_CORRUPT,
           "cache_upgrade: read_file rejects directory at engine filename as ADM_ERR_CORRUPT");
-    CHECK(adm_store_handle_open_fd_count(&h) == fds_before_dir,
-          "cache_upgrade: failed directory open does not leak/cache fd");
+    CHECK(adm_store_handle_open_fd_count(&h) == fds_dir, "cache_upgrade: failed directory open does not leak/cache fd");
     (void)rmdir(dir_as_seg);
 
-    /* (c) Failed log rotation (corrupt directory at log-2.adml) must preserve active log-1.adml fd & seq! */
-    char dir_as_log2[1024];
     snprintf(dir_as_log2, sizeof(dir_as_log2), "%s/%s/ed-%s/log-2.adml", root, enc_name, ed_id);
     CHECK(mkdir(dir_as_log2, 0700) == 0, "cache_upgrade: create directory at log-2.adml");
     CHECK(h.active_log_fd >= 0 && h.active_log_seq == 1u, "cache_upgrade: log-1.adml active before rotation");
-    uint8_t frame[32];
-    memset(frame, 0xC3, sizeof(frame));
-    AdmStatus rst = adm_store_handle_append_log(&h, 2u, 2u, frame, sizeof(frame));
-    CHECK(rst != ADM_OK && !h.poisoned, "cache_upgrade: append_log to corrupt log-2.adml fails cleanly");
-    CHECK(h.active_log_fd >= 0 && h.active_log_seq == 1u,
-          "cache_upgrade: failed rotation preserves prior active_log_fd & active_log_seq=1");
-    CHECK(adm_store_handle_append_log(&h, 1u, 2u, frame, sizeof(frame)) == ADM_OK,
-          "cache_upgrade: subsequent append to preserved active log-1.adml succeeds");
+    CHECK(adm_store_handle_append_log(&h, 2u, 2u, frame, 32u) != ADM_OK && !h.poisoned, "cache_upgrade: append_log to corrupt log-2.adml fails cleanly");
+    CHECK(h.active_log_fd >= 0 && h.active_log_seq == 1u, "cache_upgrade: failed rotation preserves prior active_log_fd & active_log_seq=1");
+    CHECK(adm_store_handle_append_log(&h, 1u, 2u, frame, 32u) == ADM_OK, "cache_upgrade: subsequent append to preserved active log-1.adml succeeds");
     (void)rmdir(dir_as_log2);
 
     adm_store_handle_close(&h);
     CHECK(adm_store_handle_open_fd_count(&h) == 0u, "cache_upgrade: 0 open fds after close");
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
 /* --------------------------------------------------------------------------
@@ -1096,141 +689,83 @@ static ssize_t crash_matrix_pwrite_hook(int fd, const char *name, const uint8_t 
 }
 
 static void test_store_mmap_torn_and_streaming_faults(void) {
-    char tmpdir[] = "/tmp/adm_flt_mmap_XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL, "store_mmap: mkdtemp");
-    char root[512];
-    AdmStore st;
-    init_test_store(&st, tmpdir, root, sizeof(root));
-
-    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
-    uint8_t gen_b[64], log_b[ADM_ADML_HEADER_BYTES];
-    AdmCreateFiles cf;
-    make_create_files(slot0, gen_b, log_b, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u, &cf);
-
-    char ed_id[ADM_EDITION_ID_BYTES + 1];
-    CHECK(adm_store_create_edition(&st, "db_mmap", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
-                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
-          "store_mmap: create_edition");
-
-    AdmStoreHandle h;
-    AdmStoreOpenOpts oo = {true, false};
-    CHECK(adm_store_open_edition(&st, "db_mmap", &oo, &h) == ADM_OK && h.writable, "store_mmap: open writable");
+    char tmpdir[] = "/tmp/adm_flt_mmap_XXXXXX", root[512], ed_id[ADM_EDITION_ID_BYTES + 1], sym_path[1024], tgt_path[1024];
+    AdmStore st; AdmStoreHandle h; AdmStoreOpenOpts oo = {true, false};
+    uint8_t *slot0 = setup_store_db(tmpdir, root, sizeof(root), &st, "db_mmap", ed_id, sizeof(ed_id), &h, "store_mmap: setup");
+    if (slot0 == NULL) return;
     CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "store_mmap: prepare mutation");
 
-    /* Write a 1024-byte synthetic ADMS segment via 4 streaming chunks (0, 256, 512, 768). */
-    uint8_t seg[1024];
-    for (size_t i = 0u; i < sizeof(seg); i++) seg[i] = (uint8_t)((i * 7u + 13u) & 0xFFu);
-    memcpy(seg, "ADMS", 4u);
-    adm_put_le32(seg + 4, 1u);
-    seg[8] = (uint8_t)ADM_SEG_KIND_ROWS;
-    uint32_t seg_crc = adm_crc32c(seg, sizeof(seg) - 4u);
-    adm_put_le32(seg + sizeof(seg) - 4u, seg_crc);
+    uint8_t seg[1024], tiny[32];
+    for (size_t i = 0u; i < 1024u; i++) seg[i] = (uint8_t)((i * 7u + 13u) & 0xFFu);
+    memcpy(seg, "ADMS", 4u); adm_put_le32(seg + 4, 1u); seg[8] = (uint8_t)ADM_SEG_KIND_ROWS;
+    adm_put_le32(seg + 1020u, adm_crc32c(seg, 1020u));
+    memset(tiny, 0xAB, 32u);
 
-    for (size_t off = 0u; off < sizeof(seg); off += 256u) {
+    for (size_t off = 0u; off < 1024u; off += 256u) {
         CHECK(adm_store_handle_write_file(&h, "seg-1-1.adms", (uint64_t)off, seg + off, 256u, (off == 0u)) == ADM_OK,
               "store_mmap: write 256B streaming chunk");
     }
     CHECK(adm_store_handle_flush_file(&h, "seg-1-1.adms") == ADM_OK, "store_mmap: flush streamed seg-1-1.adms");
     CHECK(adm_store_handle_close_file(&h, "seg-1-1.adms") == ADM_OK, "store_mmap: close cached fd before mmap");
 
-    /* Map via R2 adm_store_handle_mmap_segment and verify exact byte parity + zero FD retention. */
-    uint32_t fds_before = adm_store_handle_open_fd_count(&h);
-    void *mbase = NULL;
-    size_t mlen = 0u;
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", sizeof(seg), ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_OK &&
-              mbase != NULL && mlen == sizeof(seg) && memcmp(mbase, seg, sizeof(seg)) == 0,
-          "store_mmap: mmap_segment returns exact streamed bytes");
+    uint32_t fds_before = adm_store_handle_open_fd_count(&h); void *mbase = NULL; size_t mlen = 0u;
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", 1024u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_OK &&
+              mbase != NULL && mlen == 1024u && memcmp(mbase, seg, 1024u) == 0, "store_mmap: mmap_segment returns exact streamed bytes");
     CHECK(adm_store_handle_open_fd_count(&h) == fds_before, "store_mmap: mmap retains 0 FDs");
-    if (mbase != NULL) {
-        CHECK(munmap(mbase, mlen) == 0, "store_mmap: munmap clean");
-    }
+    if (mbase != NULL) CHECK(munmap(mbase, mlen) == 0, "store_mmap: munmap clean");
 
-    /* Torn/size-mismatch rejection: expected_len != st.st_size fails closed with ADM_ERR_CORRUPT. */
-    mbase = NULL;
-    mlen = 0u;
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", sizeof(seg) + 17u, ADM_SEG_KIND_ROWS,
-                                        &mbase, &mlen) == ADM_ERR_CORRUPT &&
-              mbase == NULL,
+    mbase = NULL; mlen = 0u;
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", 1041u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_ERR_CORRUPT && mbase == NULL,
           "store_mmap: torn size mismatch rejected with ADM_ERR_CORRUPT");
-
-    /* Undersized (< ADM_ADMS_MIN_BYTES) segment fails closed with ADM_ERR_CORRUPT. */
-    uint8_t tiny[32];
-    memset(tiny, 0xAB, sizeof(tiny));
-    CHECK(adm_store_handle_write_file(&h, "seg-2-1.adms", 0u, tiny, sizeof(tiny), true) == ADM_OK &&
+    CHECK(adm_store_handle_write_file(&h, "seg-2-1.adms", 0u, tiny, 32u, true) == ADM_OK &&
               adm_store_handle_flush_file(&h, "seg-2-1.adms") == ADM_OK &&
-              adm_store_handle_close_file(&h, "seg-2-1.adms") == ADM_OK,
-          "store_mmap: write tiny 32B seg-2-1.adms");
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-2-1.adms", sizeof(tiny), ADM_SEG_KIND_ROWS,
-                                        &mbase, &mlen) == ADM_ERR_CORRUPT &&
-              mbase == NULL,
+              adm_store_handle_close_file(&h, "seg-2-1.adms") == ADM_OK, "store_mmap: write tiny 32B seg-2-1.adms");
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-2-1.adms", 32u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_ERR_CORRUPT && mbase == NULL,
           "store_mmap: undersized segment rejected with ADM_ERR_CORRUPT");
 
-    /* Symlink masquerading as segment file fails closed with ADM_ERR_CORRUPT via O_NOFOLLOW. */
-    char sym_path[1024], tgt_path[1024];
-    build_ed_path(&st, "db_mmap", ed_id, "seg-8-1.adms", sym_path, sizeof(sym_path));
-    build_ed_path(&st, "db_mmap", ed_id, "seg-1-1.adms", tgt_path, sizeof(tgt_path));
+    if (!build_ed_path(&st, "db_mmap", ed_id, "seg-8-1.adms", sym_path, sizeof(sym_path)) ||
+        !build_ed_path(&st, "db_mmap", ed_id, "seg-1-1.adms", tgt_path, sizeof(tgt_path))) {
+        CHECK(false, "store_mmap: build_ed_path"); adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir); return;
+    }
     CHECK(symlink(tgt_path, sym_path) == 0, "store_mmap: create symlink seg-8-1.adms");
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-8-1.adms", sizeof(seg), ADM_SEG_KIND_ROWS,
-                                        &mbase, &mlen) == ADM_ERR_CORRUPT &&
-              mbase == NULL,
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-8-1.adms", 1024u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_ERR_CORRUPT && mbase == NULL,
           "store_mmap: symlink segment rejected fail-closed with ADM_ERR_CORRUPT");
-    (void)unlink(sym_path);
-    adm_store_handle_close(&h);
+    (void)unlink(sym_path); adm_store_handle_close(&h);
 
-    /* fork()/SIGKILL mid-streaming chunk write at chunk #2 (off == 256) on seg-3-1.adms. */
-    {
-        int pfd[2] = {-1, -1};
-        CHECK(pipe(pfd) == 0, "store_mmap: pipe for mid-stream SIGKILL");
-        if (pfd[0] >= 0) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                close(pfd[0]);
-                AdmStore cst;
-                if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
-                cst.faults.override_class = ADM_DUR_CLASS_POWER;
-                AdmStoreHandle ch;
-                AdmStoreOpenOpts coo = {true, false};
-                if (adm_store_open_edition(&cst, "db_mmap", &coo, &ch) != ADM_OK) _exit(3);
-                if (adm_store_handle_prepare_mutation(&ch) != ADM_OK) _exit(4);
-                memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-                g_sk_ctx.notify_fd = pfd[1];
-                g_sk_ctx.match_prefix = "seg-3-";
-                g_sk_ctx.trigger_off = 256u;
-                g_sk_ctx.partial_bytes = 73u;
-                g_sk_ctx.mode = 1;
-                g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-                for (size_t off = 0u; off < sizeof(seg); off += 256u) {
-                    (void)adm_store_handle_write_file(&ch, "seg-3-1.adms", (uint64_t)off, seg + off,
-                                                      256u, (off == 0u));
-                }
-                _exit(5);
-            }
-            close(pfd[1]);
-            kill_and_reap(pid, pfd[0], "store_mmap: child killed mid-streaming chunk #2");
+    int pfd[2] = {-1, -1};
+    CHECK(pipe(pfd) == 0, "store_mmap: pipe for mid-stream SIGKILL");
+    if (pfd[0] >= 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]); AdmStore cst; AdmStoreHandle ch; AdmStoreOpenOpts coo = {true, false};
+            if (adm_store_init(&cst, root, tmpdir) != ADM_OK) _exit(2);
+            cst.faults.override_class = ADM_DUR_CLASS_POWER;
+            if (adm_store_open_edition(&cst, "db_mmap", &coo, &ch) != ADM_OK) _exit(3);
+            if (adm_store_handle_prepare_mutation(&ch) != ADM_OK) _exit(4);
+            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
+            g_sk_ctx.notify_fd = pfd[1]; g_sk_ctx.match_prefix = "seg-3-";
+            g_sk_ctx.trigger_off = 256u; g_sk_ctx.partial_bytes = 73u; g_sk_ctx.mode = 1;
+            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
+            for (size_t off = 0u; off < 1024u; off += 256u)
+                (void)adm_store_handle_write_file(&ch, "seg-3-1.adms", (uint64_t)off, seg + off, 256u, (off == 0u));
+            _exit(5);
         }
+        close(pfd[1]);
+        kill_and_reap(pid, pfd[0], "store_mmap: child killed mid-streaming chunk #2");
     }
 
-    /* Parent reopens cleanly after SIGKILL: partial seg-3-1.adms is torn (rejected by mmap), seg-1-1.adms intact! */
-    CHECK(adm_store_open_edition(&st, "db_mmap", &oo, &h) == ADM_OK && h.writable,
-          "store_mmap: parent reopens writable after mid-stream SIGKILL");
+    CHECK(adm_store_open_edition(&st, "db_mmap", &oo, &h) == ADM_OK && h.writable, "store_mmap: parent reopens writable after mid-stream SIGKILL");
     uint64_t torn_sz = 0u;
-    CHECK(adm_store_handle_file_size(&h, "seg-3-1.adms", &torn_sz) == ADM_OK && torn_sz == 256u + 73u,
+    CHECK(adm_store_handle_file_size(&h, "seg-3-1.adms", &torn_sz) == ADM_OK && torn_sz == 329u,
           "store_mmap: partial streamed seg-3-1.adms has exact torn byte length 329");
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-3-1.adms", sizeof(seg), ADM_SEG_KIND_ROWS,
-                                        &mbase, &mlen) == ADM_ERR_CORRUPT,
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-3-1.adms", 1024u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_ERR_CORRUPT,
           "store_mmap: torn seg-3-1.adms rejected by mmap_segment");
-    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", sizeof(seg), ADM_SEG_KIND_ROWS,
-                                        &mbase, &mlen) == ADM_OK &&
-              mbase != NULL && memcmp(mbase, seg, sizeof(seg)) == 0,
-          "store_mmap: prior durable seg-1-1.adms intact under mmap after SIGKILL");
+    CHECK(adm_store_handle_mmap_segment(&h, "seg-1-1.adms", 1024u, ADM_SEG_KIND_ROWS, &mbase, &mlen) == ADM_OK &&
+              mbase != NULL && memcmp(mbase, seg, 1024u) == 0, "store_mmap: prior durable seg-1-1.adms intact under mmap after SIGKILL");
     if (mbase != NULL) (void)munmap(mbase, mlen);
     CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "store_mmap: prepare mutation before orphan cleanup");
     CHECK(adm_store_handle_delete_file(&h, "seg-3-1.adms") == ADM_OK, "store_mmap: clean up torn orphan seg-3-1.adms");
-    adm_store_handle_close(&h);
-
-    free(slot0);
-    adm_store_destroy(&st);
-    rm_rf_dir(tmpdir);
+    adm_store_handle_close(&h); free(slot0); adm_store_destroy(&st); rm_rf_dir(tmpdir);
 }
 
 /* ==========================================================================
@@ -1240,168 +775,51 @@ static void test_store_mmap_torn_and_streaming_faults(void) {
  * ========================================================================== */
 #if !defined(ADM_NO_NATIVE_ENGINE)
 
-typedef struct FltBuf {
-    uint8_t *data;
-    size_t len;
-    size_t cap;
-} FltBuf;
-
-static void fbuf_init(FltBuf *b, size_t cap) {
-    b->data = (uint8_t *)malloc(cap);
-    b->len = 0u;
-    b->cap = cap;
-}
-
-static void fbuf_free(FltBuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0u;
-    b->cap = 0u;
-}
-
-static void fbuf_put(FltBuf *b, const void *p, size_t n) {
-    if (b->len + n > b->cap) {
-        size_t ncap = b->cap * 2u + n + 256u;
-        b->data = (uint8_t *)realloc(b->data, ncap);
-        b->cap = ncap;
-    }
-    memcpy(b->data + b->len, p, n);
-    b->len += n;
-}
-
-static void fbuf_u8(FltBuf *b, uint8_t v) { fbuf_put(b, &v, 1u); }
-static void fbuf_u32(FltBuf *b, uint32_t v) {
-    uint8_t t[4];
-    adm_put_le32(t, v);
-    fbuf_put(b, t, 4u);
-}
-static void fbuf_i64(FltBuf *b, int64_t v) {
-    uint8_t t[8];
-    adm_put_le64(t, (uint64_t)v);
-    fbuf_put(b, t, 8u);
-}
-static void fmv_bool(FltBuf *b, bool v) { fbuf_u8(b, v ? 2u : 1u); }
-static void fmv_int(FltBuf *b, int64_t v) { fbuf_u8(b, 3u); fbuf_i64(b, v); }
-static void fmv_str(FltBuf *b, const char *s) {
-    uint32_t n = (uint32_t)strlen(s);
-    fbuf_u8(b, 5u);
-    fbuf_u32(b, n);
-    fbuf_put(b, s, n);
-}
-static void fmv_bytes(FltBuf *b, const uint8_t *p, size_t n) {
-    fbuf_u8(b, 6u);
-    fbuf_u32(b, (uint32_t)n);
-    if (n > 0u) fbuf_put(b, p, n);
-}
-static void fmv_list(FltBuf *b, uint32_t cnt) { fbuf_u8(b, 7u); fbuf_u32(b, cnt); }
-
-static void f_finish_admq(FltBuf *msg, uint32_t op, const FltBuf *body) {
-    msg->len = 0u;
-    uint32_t total = (uint32_t)(16u + body->len + 4u);
-    fbuf_put(msg, "ADMQ", 4u);
-    fbuf_u32(msg, 1u);
-    fbuf_u32(msg, total);
-    fbuf_u32(msg, op);
-    fbuf_put(msg, body->data, body->len);
-    fbuf_u32(msg, adm_crc32c(msg->data, msg->len));
-}
-
-typedef struct FltCur {
-    const uint8_t *p;
-    size_t len;
-    size_t pos;
-} FltCur;
-
-static bool f_admr_ok(const uint8_t *resp, size_t len, uint32_t *out_st, FltCur *cur) {
-    if (len < 21u || memcmp(resp, "ADMR", 4u) != 0) return false;
-    if (adm_get_le32(resp + 4) != 1u || adm_get_le32(resp + 8) != (uint32_t)len) return false;
-    if (adm_get_le32(resp + len - 4u) != adm_crc32c(resp, len - 4u)) return false;
-    *out_st = adm_get_le32(resp + 12);
-    cur->p = resp + 16;
-    cur->len = len - 20u;
-    cur->pos = 0u;
-    return true;
-}
-
-static bool fmv_rd_null(FltCur *c) {
+typedef AdmTestBuf FltBuf;
+typedef AdmTestCur FltCur;
+#define fbuf_init adm_buf_init
+#define fbuf_free adm_buf_free
+#define fmv_bool adm_mv_bool
+#define fmv_int adm_mv_int
+#define fmv_str adm_mv_str
+#define fmv_bytes adm_mv_bytes
+#define fmv_list adm_mv_list
+#define fmv_null adm_mv_null
+#define f_finish_admq adm_finish_admq
+#define f_admr_ok adm_admr_header_ok
+#define fmv_rd_list adm_mv_rd_list
+#define fmv_rd_bool adm_mv_rd_bool
+#define fmv_rd_int adm_mv_rd_int
+static inline bool fmv_rd_null(FltCur *c) {
     if (c->pos + 1u > c->len || c->p[c->pos] != 0u) return false;
-    c->pos += 1u;
-    return true;
+    c->pos += 1u; return true;
 }
-static bool fmv_rd_list(FltCur *c, uint32_t *cnt) {
-    if (c->pos + 5u > c->len || c->p[c->pos] != 7u) return false;
-    *cnt = adm_get_le32(c->p + c->pos + 1u);
-    c->pos += 5u;
-    return true;
+static inline bool fmv_rd_str(FltCur *c, const uint8_t **out_p, size_t *out_n) {
+    return adm_mv_rd_bytes_or_str(c, 5u, out_p, out_n);
 }
-static bool fmv_rd_bool(FltCur *c, bool *v) {
-    if (c->pos + 1u > c->len || (c->p[c->pos] != 1u && c->p[c->pos] != 2u)) return false;
-    *v = (c->p[c->pos] == 2u);
-    c->pos += 1u;
-    return true;
-}
-static bool fmv_rd_int(FltCur *c, int64_t *v) {
-    if (c->pos + 9u > c->len || c->p[c->pos] != 3u) return false;
-    *v = (int64_t)adm_get_le64(c->p + c->pos + 1u);
-    c->pos += 9u;
-    return true;
-}
-static bool fmv_rd_str(FltCur *c, const uint8_t **out_p, size_t *out_n) {
-    if (c->pos + 5u > c->len || c->p[c->pos] != 5u) return false;
-    uint32_t n = adm_get_le32(c->p + c->pos + 1u);
-    c->pos += 5u;
-    if (c->pos + n > c->len) return false;
-    *out_p = c->p + c->pos;
-    *out_n = n;
-    c->pos += n;
-    return true;
-}
-static void fmv_null(FltBuf *b) { fbuf_u8(b, 0u); }
 
 static int f_count_open_fds(void) {
     DIR *dp = opendir("/proc/self/fd");
     if (dp == NULL) return -1;
-    int cnt = 0;
-    struct dirent *de = NULL;
-    while ((de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        cnt++;
-    }
+    int cnt = 0; struct dirent *de;
+    while ((de = readdir(dp)) != NULL) if (de->d_name[0] != '.') cnt++;
     closedir(dp);
-    return cnt - 1; /* exclude opendir's own fd */
+    return cnt - 1;
 }
 
 static void f_build_create_table(FltBuf *msg, const char *tbl_name, int64_t dur_mode,
                                  int64_t heap_budget, const uint8_t salt[8]) {
     FltBuf body;
-    fbuf_init(&body, 1024u);
-    fmv_list(&body, 9u);
-    fmv_list(&body, 1u);
-      fmv_list(&body, 7u);
-      fmv_int(&body, 1);
-      fmv_str(&body, tbl_name);
-      fmv_int(&body, 1);
-      fmv_str(&body, "id");
-      fmv_int(&body, 0);
-      fmv_int(&body, 0);
-      fmv_list(&body, 3u);
-        fmv_list(&body, 9u); fmv_int(&body, 1); fmv_str(&body, "id"); fmv_int(&body, 0);
-        fmv_bool(&body, false); fmv_bool(&body, false); fmv_int(&body, 0);
-        fmv_bool(&body, false); fmv_int(&body, 0); fmv_int(&body, 0);
-        fmv_list(&body, 9u); fmv_int(&body, 2); fmv_str(&body, "title"); fmv_int(&body, 3);
-        fmv_bool(&body, false); fmv_bool(&body, false); fmv_int(&body, 0);
-        fmv_bool(&body, false); fmv_int(&body, 0); fmv_int(&body, 0);
-        fmv_list(&body, 9u); fmv_int(&body, 3); fmv_str(&body, "rank"); fmv_int(&body, 0);
-        fmv_bool(&body, false); fmv_bool(&body, false); fmv_int(&body, 0);
-        fmv_bool(&body, false); fmv_int(&body, 0); fmv_int(&body, 0);
-    fmv_int(&body, 1);
-    fmv_int(&body, dur_mode);
-    fmv_int(&body, ADM_DUR_CLASS_POWER);
-    fmv_int(&body, heap_budget);
-    fmv_int(&body, 0);
-    fmv_int(&body, 1);
-    fmv_bytes(&body, salt, 8u);
-    fmv_int(&body, 1);
+    fbuf_init(&body, 512u);
+    fmv_list(&body, 9u); fmv_list(&body, 1u); fmv_list(&body, 7u);
+    fmv_int(&body, 1); fmv_str(&body, tbl_name); fmv_int(&body, 1); fmv_str(&body, "id");
+    fmv_int(&body, 0); fmv_int(&body, 0); fmv_list(&body, 3u);
+    adm_mv_col_def(&body, 1, "id", 0, false, false, 0);
+    adm_mv_col_def(&body, 2, "title", 3, false, false, 0);
+    adm_mv_col_def(&body, 3, "rank", 0, false, false, 0);
+    fmv_int(&body, 1); fmv_int(&body, dur_mode); fmv_int(&body, ADM_DUR_CLASS_POWER);
+    fmv_int(&body, heap_budget); fmv_int(&body, 0); fmv_int(&body, 1);
+    fmv_bytes(&body, salt, 8u); fmv_int(&body, 1);
     f_finish_admq(msg, 1u, &body);
     fbuf_free(&body);
 }
@@ -1533,23 +951,10 @@ static void f_make_big_title(char *buf, size_t len, int64_t pk) {
 }
 
 static bool f_find_edition_dir(const char *root, const char *db_name, char *out_dir, size_t cap) {
-    char enc[ADM_MAX_ENC_NAME_BYTES + 1];
+    char enc[ADM_MAX_ENC_NAME_BYTES + 1], db_dir[1024];
     if (adm_encode_name(db_name, enc, sizeof(enc)) != ADM_OK) return false;
-    char db_dir[1024];
     snprintf(db_dir, sizeof(db_dir), "%s/%s", root, enc);
-    DIR *dp = opendir(db_dir);
-    if (dp == NULL) return false;
-    bool found = false;
-    struct dirent *de = NULL;
-    while ((de = readdir(dp)) != NULL) {
-        if (strncmp(de->d_name, "ed-", 3u) == 0) {
-            snprintf(out_dir, cap, "%s/%s", db_dir, de->d_name);
-            found = true;
-            break;
-        }
-    }
-    closedir(dp);
-    return found;
+    return adm_test_find_ed_dir(db_dir, out_dir, cap);
 }
 
 static bool f_read_exact_file(const char *path, uint8_t *buf, size_t len) {
@@ -1763,26 +1168,7 @@ static bool f_copy_dir_tree(const char *src_dir, const char *dst_dir) {
 }
 
 static bool kill_and_reap_partial(pid_t pid, int read_fd, PartialWriteReport *out_pr, const char *label) {
-    memset(out_pr, 0, sizeof(*out_pr));
-    if (pid <= 0) {
-        CHECK(0, "fork_sigkill_partial: fork failed");
-        if (read_fd >= 0) close(read_fd);
-        return false;
-    }
-    char sig = 0;
-    bool got_k = read_exact_deadline(read_fd, &sig, 1u, fault_timeout_ms()) && sig == 'K';
-    bool got_pr = got_k && read_exact_deadline(read_fd, out_pr, sizeof(*out_pr), fault_timeout_ms());
-    close(read_fd);
-    CHECK(got_k && got_pr, label);
-    int krc = kill(pid, SIGKILL);
-    if (got_k) {
-        CHECK(krc == 0, "fork_sigkill_partial: kill(SIGKILL)");
-    }
-    int wst = 0;
-    pid_t wp = waitpid_eintr(pid, &wst);
-    CHECK(wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL,
-          "fork_sigkill_partial: waitpid confirms SIGKILL");
-    return got_k && got_pr && wp == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL;
+    return kill_and_reap_common(pid, read_fd, out_pr, sizeof(*out_pr), label);
 }
 
 static void f_verify_partial_file(const char *ed_dir, const PartialWriteReport *pr,
@@ -1930,6 +1316,14 @@ static uint64_t r2_stream_phase0(void *vctx) {
     return 0u;
 }
 
+static bool f_check_big_rows(AdmDbHandle *db, int64_t hi, char *big, size_t big_len, uint8_t *resp) {
+    for (int64_t pk = 1; pk <= hi; pk++) {
+        f_make_big_title(big, big_len, pk);
+        if (!f_check_row(db, pk, big, pk * 10, resp, ADM_ADMR_MAX_BYTES)) return false;
+    }
+    return true;
+}
+
 static uint64_t r2_stream_after_a(void *vctx) {
     R2StreamCtx *c = (R2StreamCtx *)vctx;
     uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
@@ -1940,322 +1334,180 @@ static uint64_t r2_stream_after_a(void *vctx) {
     uint64_t mgen1 = 0u;
     CHECK(resp != NULL && big != NULL && sh != NULL, "r2_stream_ckpt: shell after A");
     if (resp != NULL && big != NULL && sh != NULL) {
-        AdmDbHandle *db = NULL;
-        int32_t w = 0, d = 0;
+        AdmDbHandle *db = NULL; int32_t w = 0, d = 0;
         CHECK(adm_db_open(sh, "db_r2_stream", 1, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
               "r2_stream_ckpt: reopen writable after mid-stream SIGKILL (zero orphaned locks)");
         if (db != NULL) {
-            int64_t nrows = -1;
+            int64_t nrows = -1; size_t clen = 0u;
             CHECK(f_count_rows(db, resp, ADM_ADMR_MAX_BYTES, &nrows) && nrows == 14,
                   "r2_stream_ckpt: exact row count == 14 after mid-stream SIGKILL");
-            bool all_ok = true;
-            for (int64_t pk = 1; pk <= 14; pk++) {
-                f_make_big_title(big, BIG_LEN, pk);
-                if (!f_check_row(db, pk, big, pk * 10, resp, ADM_ADMR_MAX_BYTES)) all_ok = false;
-            }
-            CHECK(all_ok, "r2_stream_ckpt: exact row parity on all 14 rows after mid-stream SIGKILL");
-            size_t clen = 0u;
+            CHECK(f_check_big_rows(db, 14, big, BIG_LEN, resp),
+                  "r2_stream_ckpt: exact row parity on all 14 rows after mid-stream SIGKILL");
             CHECK(adm_db_maintain_checkpoint(db, resp, ADM_ADMR_MAX_BYTES, &clen) == ADM_OK,
                   "r2_stream_ckpt: streamed checkpoint #1 succeeds after recovery");
             CHECK(adm_db_mapped_segment_count(db) >= 1u, "r2_stream_ckpt: R2 mmap active after checkpoint #1");
             CHECK(adm_db_manifest_generation(db, &mgen1) == ADM_OK && mgen1 >= 2u, "r2_stream_ckpt: record mgen1");
             for (int64_t pk = 15; pk <= 16; pk++) {
                 f_make_big_title(big, BIG_LEN, pk);
-                CHECK(f_write_row(db, pk, big, pk * 10, 1, resp, ADM_ADMR_MAX_BYTES),
-                      "r2_stream_ckpt: write post-ckpt1 row");
+                CHECK(f_write_row(db, pk, big, pk * 10, 1, resp, ADM_ADMR_MAX_BYTES), "r2_stream_ckpt: write post-ckpt1 row");
             }
             CHECK(adm_db_close(db) == ADM_OK, "r2_stream_ckpt: close before crash B");
         }
         CHECK(adm_shell_destroy(sh) == ADM_OK, "r2_stream_ckpt: destroy shell after A");
     }
-    if (fds0 >= 0) {
-        CHECK(f_count_open_fds() == fds0, "r2_stream_ckpt: zero FD leak after A recovery");
-    }
-    free(big);
-    free(resp);
+    if (fds0 >= 0) CHECK(f_count_open_fds() == fds0, "r2_stream_ckpt: zero FD leak after A recovery");
+    free(big); free(resp);
     return mgen1;
 }
 
-static uint64_t r2_stream_after_b(void *vctx) {
-    R2StreamCtx *c = (R2StreamCtx *)vctx;
+static uint64_t r2_stream_verify_bc(R2StreamCtx *c, bool is_c) {
     uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
     const size_t BIG_LEN = 256000u;
     char *big = (char *)malloc(BIG_LEN + 1u);
     int fds0 = f_count_open_fds();
     AdmShell *sh = f_open_direct_shell(&c->cfg, true);
-    CHECK(resp != NULL && big != NULL && sh != NULL, "r2_stream_ckpt: shell after B");
+    CHECK(resp != NULL && big != NULL && sh != NULL, is_c ? "r2_stream_ckpt: shell after C" : "r2_stream_ckpt: shell after B");
     if (resp != NULL && big != NULL && sh != NULL) {
-        /* Read-only check BEFORE writable stabilization: generation MUST equal pre-crash gen! */
         adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
-        AdmDbHandle *ro = NULL;
-        int32_t rw = 1, rd = 0;
+        AdmDbHandle *ro = NULL, *db = NULL; int32_t rw = 1, rd = 0, w = 0, d = 0;
         CHECK(adm_db_open(sh, "db_r2_stream", 0, &ro, &rw, &rd) == ADM_OK && ro != NULL && rw == 0,
-              "r2_stream_ckpt: RO reopen after pre-manifest SIGKILL");
+              is_c ? "r2_stream_ckpt: RO reopen after post-manifest pre-unlink SIGKILL"
+                   : "r2_stream_ckpt: RO reopen after pre-manifest SIGKILL");
         if (ro != NULL) {
-            uint64_t ro_gen = 0u;
-            int64_t ro_cnt = -1;
+            uint64_t ro_gen = 0u; int64_t ro_cnt = -1;
             CHECK(adm_db_manifest_generation(ro, &ro_gen) == ADM_OK && ro_gen == c->expect_ro_gen,
-                  "r2_stream_ckpt: RO manifest gen == pre-crash gen after pre-manifest SIGKILL");
+                  is_c ? "r2_stream_ckpt: RO manifest gen == crash-committed gen_pre+1 before stabilization"
+                       : "r2_stream_ckpt: RO manifest gen == pre-crash gen after pre-manifest SIGKILL");
             CHECK(adm_db_mapped_segment_count(ro) == 1u,
-                  "r2_stream_ckpt: RO mapped_segment_count == 1 after pre-manifest SIGKILL");
+                  is_c ? "r2_stream_ckpt: RO maps only new manifest segment (orphan excluded)"
+                       : "r2_stream_ckpt: RO mapped_segment_count == 1 after pre-manifest SIGKILL");
             CHECK(f_count_rows(ro, resp, ADM_ADMR_MAX_BYTES, &ro_cnt) && ro_cnt == 16,
-                  "r2_stream_ckpt: RO exact row count == 16 after pre-manifest SIGKILL");
-            CHECK(adm_db_close(ro) == ADM_OK, "r2_stream_ckpt: close RO after B");
+                  is_c ? "r2_stream_ckpt: RO exact row count == 16 after post-manifest SIGKILL"
+                       : "r2_stream_ckpt: RO exact row count == 16 after pre-manifest SIGKILL");
+            CHECK(adm_db_close(ro) == ADM_OK, is_c ? "r2_stream_ckpt: close RO after C" : "r2_stream_ckpt: close RO after B");
         }
         adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
-
-        AdmDbHandle *db = NULL;
-        int32_t w = 0, d = 0;
         CHECK(adm_db_open(sh, "db_r2_stream", 1, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
-              "r2_stream_ckpt: reopen writable after pre-manifest SIGKILL");
+              is_c ? "r2_stream_ckpt: reopen writable after post-manifest pre-unlink SIGKILL"
+                   : "r2_stream_ckpt: reopen writable after pre-manifest SIGKILL");
         if (db != NULL) {
-            CHECK(adm_db_mapped_segment_count(db) == 1u, "r2_stream_ckpt: R2 mmap attached seg #1 after crash B");
             int64_t nrows = -1;
+            CHECK(adm_db_mapped_segment_count(db) == 1u,
+                  is_c ? "r2_stream_ckpt: R2 mmap attached new seg after crash C"
+                       : "r2_stream_ckpt: R2 mmap attached seg #1 after crash B");
             CHECK(f_count_rows(db, resp, ADM_ADMR_MAX_BYTES, &nrows) && nrows == 16,
-                  "r2_stream_ckpt: exact row count == 16 after pre-manifest SIGKILL");
-            bool all_ok = true;
-            for (int64_t pk = 1; pk <= 16; pk++) {
-                f_make_big_title(big, BIG_LEN, pk);
-                if (!f_check_row(db, pk, big, pk * 10, resp, ADM_ADMR_MAX_BYTES)) all_ok = false;
-            }
-            CHECK(all_ok, "r2_stream_ckpt: exact row parity on all 16 rows after pre-manifest SIGKILL");
-            CHECK(adm_db_close(db) == ADM_OK, "r2_stream_ckpt: close before crash C");
+                  is_c ? "r2_stream_ckpt: exact row count == 16 after post-manifest pre-unlink SIGKILL"
+                       : "r2_stream_ckpt: exact row count == 16 after pre-manifest SIGKILL");
+            CHECK(f_check_big_rows(db, 16, big, BIG_LEN, resp),
+                  is_c ? "r2_stream_ckpt: exact row parity on all 16 rows after post-manifest pre-unlink SIGKILL"
+                       : "r2_stream_ckpt: exact row parity on all 16 rows after pre-manifest SIGKILL");
+            CHECK(adm_db_close(db) == ADM_OK, is_c ? "r2_stream_ckpt: final close" : "r2_stream_ckpt: close before crash C");
         }
-        CHECK(adm_shell_destroy(sh) == ADM_OK, "r2_stream_ckpt: destroy shell after B");
+        if (is_c) CHECK(adm_db_destroy(sh, "db_r2_stream") == ADM_OK, "r2_stream_ckpt: destroy");
+        CHECK(adm_shell_destroy(sh) == ADM_OK, is_c ? "r2_stream_ckpt: destroy shell after C" : "r2_stream_ckpt: destroy shell after B");
     }
-    if (fds0 >= 0) {
-        CHECK(f_count_open_fds() == fds0, "r2_stream_ckpt: zero FD leak after B recovery");
-    }
-    free(big);
-    free(resp);
+    if (fds0 >= 0) CHECK(f_count_open_fds() == fds0, is_c ? "r2_stream_ckpt: zero FD leak after C recovery"
+                                                          : "r2_stream_ckpt: zero FD leak after B recovery");
+    free(big); free(resp);
     return 0u;
 }
+static uint64_t r2_stream_after_b(void *vctx) { return r2_stream_verify_bc((R2StreamCtx *)vctx, false); }
+static uint64_t r2_stream_after_c(void *vctx) { return r2_stream_verify_bc((R2StreamCtx *)vctx, true); }
 
-static uint64_t r2_stream_after_c(void *vctx) {
-    R2StreamCtx *c = (R2StreamCtx *)vctx;
-    uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-    const size_t BIG_LEN = 256000u;
-    char *big = (char *)malloc(BIG_LEN + 1u);
-    int fds0 = f_count_open_fds();
-    AdmShell *sh = f_open_direct_shell(&c->cfg, true);
-    CHECK(resp != NULL && big != NULL && sh != NULL, "r2_stream_ckpt: shell after C");
-    if (resp != NULL && big != NULL && sh != NULL) {
-        /* Read-only check BEFORE writable stabilization: generation MUST equal crash-committed gen_pre+1! */
-        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
-        AdmDbHandle *ro = NULL;
-        int32_t rw = 1, rd = 0;
-        CHECK(adm_db_open(sh, "db_r2_stream", 0, &ro, &rw, &rd) == ADM_OK && ro != NULL && rw == 0,
-              "r2_stream_ckpt: RO reopen after post-manifest pre-unlink SIGKILL");
-        if (ro != NULL) {
-            uint64_t ro_gen = 0u;
-            int64_t ro_cnt = -1;
-            CHECK(adm_db_manifest_generation(ro, &ro_gen) == ADM_OK && ro_gen == c->expect_ro_gen,
-                  "r2_stream_ckpt: RO manifest gen == crash-committed gen_pre+1 before stabilization");
-            CHECK(adm_db_mapped_segment_count(ro) == 1u,
-                  "r2_stream_ckpt: RO maps only new manifest segment (orphan excluded)");
-            CHECK(f_count_rows(ro, resp, ADM_ADMR_MAX_BYTES, &ro_cnt) && ro_cnt == 16,
-                  "r2_stream_ckpt: RO exact row count == 16 after post-manifest SIGKILL");
-            CHECK(adm_db_close(ro) == ADM_OK, "r2_stream_ckpt: close RO after C");
-        }
-        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
-
-        AdmDbHandle *db = NULL;
-        int32_t w = 0, d = 0;
-        CHECK(adm_db_open(sh, "db_r2_stream", 1, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
-              "r2_stream_ckpt: reopen writable after post-manifest pre-unlink SIGKILL");
-        if (db != NULL) {
-            CHECK(adm_db_mapped_segment_count(db) == 1u, "r2_stream_ckpt: R2 mmap attached new seg after crash C");
-            int64_t nrows = -1;
-            CHECK(f_count_rows(db, resp, ADM_ADMR_MAX_BYTES, &nrows) && nrows == 16,
-                  "r2_stream_ckpt: exact row count == 16 after post-manifest pre-unlink SIGKILL");
-            bool all_ok = true;
-            for (int64_t pk = 1; pk <= 16; pk++) {
-                f_make_big_title(big, BIG_LEN, pk);
-                if (!f_check_row(db, pk, big, pk * 10, resp, ADM_ADMR_MAX_BYTES)) all_ok = false;
+static bool fork_kill_ckpt_child(const AdmConfig *cfg, const char *db_name, const AdmSealKeyConfig *scfg,
+                                 bool mmap_on, int mode, const char *match_pfx, uint64_t trig_off,
+                                 size_t partial_b, int pre_action, PartialWriteReport *out_pr,
+                                 const char *pipe_lbl, const char *kill_lbl) {
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) { CHECK(0, pipe_lbl); return false; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
+        AdmShell *csh = f_open_direct_shell(cfg, mmap_on);
+        if (cresp == NULL || csh == NULL) _exit(2);
+        AdmDbHandle *cdb = NULL; int32_t cw = 0, cd = 0;
+        int32_t orc = (scfg != NULL)
+#if defined(ADM_HAS_SEAL)
+            ? adm_db_open_sealed(csh, db_name, 1, scfg, &cdb, &cw, &cd)
+#else
+            ? ADM_ERR_UNSUPPORTED_PLATFORM
+#endif
+            : adm_db_open(csh, db_name, 1, &cdb, &cw, &cd);
+        if (orc != ADM_OK) _exit(3);
+        if (pre_action == 1) {
+            for (int64_t pk = 6; pk <= 8; pk++) {
+                char title[32]; snprintf(title, sizeof(title), "srow-%lld", (long long)pk);
+                if (!f_write_row(cdb, pk, title, pk * 10, 1, cresp, ADM_ADMR_MAX_BYTES)) _exit(4);
             }
-            CHECK(all_ok, "r2_stream_ckpt: exact row parity on all 16 rows after post-manifest pre-unlink SIGKILL");
-            CHECK(adm_db_close(db) == ADM_OK, "r2_stream_ckpt: final close");
         }
-        CHECK(adm_db_destroy(sh, "db_r2_stream") == ADM_OK, "r2_stream_ckpt: destroy");
-        CHECK(adm_shell_destroy(sh) == ADM_OK, "r2_stream_ckpt: destroy shell after C");
+        memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
+        g_sk_ctx.notify_fd = pfd[1]; g_sk_ctx.match_prefix = match_pfx;
+        g_sk_ctx.trigger_off = trig_off; g_sk_ctx.partial_bytes = partial_b;
+        g_sk_ctx.mode = mode; g_sk_ctx.report_partial = (out_pr != NULL) ? 1 : 0;
+        g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
+        if (pre_action == 2) {
+            (void)f_write_row(cdb, 10, "srow-10-torn", 100, 1, cresp, ADM_ADMR_MAX_BYTES);
+        } else {
+            size_t clen = 0u; (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
+        }
+        _exit(5);
     }
-    if (fds0 >= 0) {
-        CHECK(f_count_open_fds() == fds0, "r2_stream_ckpt: zero FD leak after C recovery");
-    }
-    free(big);
-    free(resp);
-    return 0u;
+    close(pfd[1]);
+    return (out_pr != NULL) ? kill_and_reap_partial(pid, pfd[0], out_pr, kill_lbl)
+                            : kill_and_reap(pid, pfd[0], kill_lbl);
 }
 
 static void test_r2_mmap_streaming_checkpoint_sigkill_matrix(void) {
-    char tmpdir[] = "/tmp/adm_flt_r2ckpt_XXXXXX";
-    if (mkdtemp(tmpdir) == NULL) {
-        CHECK(0, "r2_stream_ckpt: mkdtemp");
-        return;
-    }
-    char root[512];
+    char tmpdir[] = "/tmp/adm_flt_r2ckpt_XXXXXX", root[512], ed_dir[1024];
+    if (mkdtemp(tmpdir) == NULL) { CHECK(0, "r2_stream_ckpt: mkdtemp"); return; }
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
-
-    R2StreamCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.cfg.root_dir = root;
-    ctx.cfg.container_dir = tmpdir;
-    ctx.cfg.process_budget_bytes = UINT64_C(64) * 1024u * 1024u;
-    ctx.cfg.max_open_slots = 8u;
-
+    R2StreamCtx ctx = { .cfg = { .root_dir = root, .container_dir = tmpdir,
+                                 .process_budget_bytes = UINT64_C(64) * 1024u * 1024u, .max_open_slots = 8u } };
     (void)run_phase_in_child(r2_stream_phase0, &ctx, "r2_stream_ckpt: phase0 child exited cleanly");
-    char ed_dir[1024];
     bool ed_ok = f_find_edition_dir(root, "db_r2_stream", ed_dir, sizeof(ed_dir));
     CHECK(ed_ok, "r2_stream_ckpt: locate edition dir");
-    if (!ed_ok) {
-        rm_rf_dir(tmpdir);
-        return;
-    }
+    if (!ed_ok) { rm_rf_dir(tmpdir); return; }
 
-    /* Crash A: fork()/SIGKILL mid-streaming checkpoint on 2nd 1 MiB chunk (off >= 1048576)! */
-    uint64_t gen_pre_a = 0u, gen_post_a = 0u;
+    uint64_t gen_pre_a = 0u, gen_post_a = 0u, gen_pre_b = 0u, gen_post_b = 0u, gen_pre_c = 0u, gen_post_c = 0u;
+    char seg_pre_b[64] = {0}, seg_post_b[64] = {0}, seg_old_c[64] = {0}, seg_new_c[64] = {0};
     CHECK(f_read_manifest_gens(ed_dir, &gen_pre_a, NULL, NULL) && gen_pre_a >= 1u,
           "r2_stream_ckpt: read manifest gen before crash A");
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "r2_stream_ckpt: pipe A");
-            rm_rf_dir(tmpdir);
-            return;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, true);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open(csh, "db_r2_stream", 1, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.match_prefix = "seg-";
-            g_sk_ctx.trigger_off = 1048576u; /* 2nd streaming 1 MiB chunk! */
-            g_sk_ctx.partial_bytes = 4096u;
-            g_sk_ctx.mode = 1;
-            g_sk_ctx.report_partial = 1;
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(4);
-        }
-        close(pfd[1]);
-        PartialWriteReport pr_a;
-        bool ok_a = kill_and_reap_partial(pid, pfd[0], &pr_a,
-                                          "r2_stream_ckpt: child killed mid-streaming chunk #2 (>=1 MiB)");
-        if (!ok_a) {
-            rm_rf_dir(tmpdir);
-            return;
-        }
-        /* Inspect on-disk partial segment file BEFORE reopen! */
-        f_verify_partial_file(ed_dir, &pr_a, 1048576u, 4096u,
-                              "r2_stream_ckpt: partial seg file has exact offset>=1MiB and size==off+4096 before reopen");
-        CHECK(f_read_manifest_gens(ed_dir, &gen_post_a, NULL, NULL) && gen_post_a == gen_pre_a + 1u,
-              "r2_stream_ckpt: crash A did not advance manifest beyond child open stabilization");
+    PartialWriteReport pr_a;
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_r2_stream", NULL, true, 1, "seg-", 1048576u, 4096u, 0, &pr_a,
+                              "r2_stream_ckpt: pipe A", "r2_stream_ckpt: child killed mid-streaming chunk #2 (>=1 MiB)")) {
+        rm_rf_dir(tmpdir); return;
     }
-
+    f_verify_partial_file(ed_dir, &pr_a, 1048576u, 4096u,
+                          "r2_stream_ckpt: partial seg file has exact offset>=1MiB and size==off+4096 before reopen");
+    CHECK(f_read_manifest_gens(ed_dir, &gen_post_a, NULL, NULL) && gen_post_a == gen_pre_a + 1u,
+          "r2_stream_ckpt: crash A did not advance manifest beyond child open stabilization");
     ctx.mgen1 = run_phase_in_child(r2_stream_after_a, &ctx, "r2_stream_ckpt: after-A recovery child exited cleanly");
 
-    /* Crash B: fork()/SIGKILL pre-manifest (after full streamed segment #2 write & flush, BEFORE manifest!). */
-    uint64_t gen_pre_b = 0u, gen_post_b = 0u;
-    char seg_pre_b[64], seg_post_b[64];
-    seg_pre_b[0] = '\0';
-    seg_post_b[0] = '\0';
     CHECK(f_find_active_rows_seg_from_manifest(ed_dir, seg_pre_b, sizeof(seg_pre_b), &gen_pre_b),
           "r2_stream_ckpt: read active ROWS seg & manifest gen before crash B");
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "r2_stream_ckpt: pipe B");
-            rm_rf_dir(tmpdir);
-            return;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, true);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open(csh, "db_r2_stream", 1, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            /* Record open-stabilized generation before launching checkpoint, then arm pre-manifest hook! */
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.mode = 2; /* pre-manifest kill */
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(4);
-        }
-        close(pfd[1]);
-        if (!kill_and_reap(pid, pfd[0], "r2_stream_ckpt: child killed pre-manifest after full segment write")) {
-            rm_rf_dir(tmpdir);
-            return;
-        }
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_r2_stream", NULL, true, 2, NULL, 0u, 0u, 0, NULL,
+                              "r2_stream_ckpt: pipe B", "r2_stream_ckpt: child killed pre-manifest after full segment write")) {
+        rm_rf_dir(tmpdir); return;
     }
-    /* Inspect manifest slots IMMEDIATELY after crash B (before parent reopen!):
-     * Child's writable open bumped gen by +1 (stabilization); checkpoint manifest was NOT written,
-     * so active ROWS segment is UNCHANGED (seg_post_b == seg_pre_b) and gen_post_b == gen_pre_b + 1! */
     CHECK(f_find_active_rows_seg_from_manifest(ed_dir, seg_post_b, sizeof(seg_post_b), &gen_post_b) &&
               gen_post_b == gen_pre_b + 1u && strcmp(seg_post_b, seg_pre_b) == 0,
           "r2_stream_ckpt: pre-manifest crash B left active ROWS segment & checkpoint gen unchanged before reopen");
     ctx.expect_ro_gen = gen_post_b;
     (void)run_phase_in_child(r2_stream_after_b, &ctx, "r2_stream_ckpt: after-B recovery child exited cleanly");
 
-    /* Crash C: fork()/SIGKILL post-manifest AFTER production fdatasync+fsync, BEFORE publication ack / unlink! */
-    uint64_t gen_pre_c = 0u, gen_post_c = 0u;
-    char seg_old_c[64], seg_new_c[64];
-    seg_old_c[0] = '\0';
-    seg_new_c[0] = '\0';
     CHECK(f_find_active_rows_seg_from_manifest(ed_dir, seg_old_c, sizeof(seg_old_c), &gen_pre_c),
           "r2_stream_ckpt: read active ROWS seg & manifest gen before crash C");
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "r2_stream_ckpt: pipe C");
-            rm_rf_dir(tmpdir);
-            return;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, true);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open(csh, "db_r2_stream", 1, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.mode = 3; /* post-manifest production fdatasync+fsync, pre-pub/pre-unlink kill */
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(4);
-        }
-        close(pfd[1]);
-        if (!kill_and_reap(pid, pfd[0],
-                           "r2_stream_ckpt: child killed post-manifest (after prod fdatasync+fsync, pre-unlink)")) {
-            rm_rf_dir(tmpdir);
-            return;
-        }
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_r2_stream", NULL, true, 3, NULL, 0u, 0u, 0, NULL,
+                              "r2_stream_ckpt: pipe C",
+                              "r2_stream_ckpt: child killed post-manifest (after prod fdatasync+fsync, pre-unlink)")) {
+        rm_rf_dir(tmpdir); return;
     }
-    /* Immediately after Crash C (BEFORE parent reopen!):
-     * Child open bumped +1 (stabilization) AND checkpoint manifest bumped +1 -> gen_post_c == gen_pre_c + 2
-     * (i.e. +1 over child's open generation), active manifest points to NEW segment seg_new_c != seg_old_c,
-     * AND old segment seg_old_c STILL exists on disk as an unlinked orphan! */
     CHECK(f_find_active_rows_seg_from_manifest(ed_dir, seg_new_c, sizeof(seg_new_c), &gen_post_c) &&
               gen_post_c == gen_pre_c + 2u && strcmp(seg_new_c, seg_old_c) != 0,
           "r2_stream_ckpt: post-manifest crash C advanced manifest generation & switched active ROWS seg before reopen");
     CHECK(f_file_exists(ed_dir, seg_old_c) && f_file_exists(ed_dir, seg_new_c),
           "r2_stream_ckpt: old segment orphan AND new segment both present on disk before reopen");
-
     ctx.expect_ro_gen = gen_post_c;
     (void)run_phase_in_child(r2_stream_after_c, &ctx, "r2_stream_ckpt: after-C recovery child exited cleanly");
     CHECK(!f_file_exists(ed_dir, seg_old_c), "r2_stream_ckpt: old orphan segment cleaned up on destroy");
@@ -2428,86 +1680,32 @@ static uint64_t r2_corrupt_single_case(void *vctx) {
 }
 
 static void test_r2_mmap_corrupt_seg_and_manifest_fallback(void) {
-    char tmpdir[] = "/tmp/adm_flt_r2cor_XXXXXX";
-    if (mkdtemp(tmpdir) == NULL) {
-        CHECK(0, "r2_corrupt: mkdtemp");
-        return;
-    }
-    char root[512];
+    char tmpdir[] = "/tmp/adm_flt_r2cor_XXXXXX", root[512], ed_dir[1024], m0_path[1400], m1_path[1400], active_seg_name[64] = {0};
+    if (mkdtemp(tmpdir) == NULL) { CHECK(0, "r2_corrupt: mkdtemp"); return; }
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
-
     AdmConfig cfg = {root, tmpdir, UINT64_C(64) * 1024u * 1024u, 8u, 0u};
     (void)run_phase_in_child(r2_corrupt_phase0, &cfg, "r2_corrupt: phase0 child exited cleanly");
-
-    /* Fork child to write checkpoint #2 manifest and SIGKILL post-manifest (after prod fdatasync+fsync)
-     * pre-unlink so BOTH checkpoint #1's segment AND checkpoint #2's segment remain on disk! */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "r2_corrupt: pipe");
-            rm_rf_dir(tmpdir);
-            return;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&cfg, true);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open(csh, "db_r2_cor", 1, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.mode = 3; /* post-manifest production sync, pre-unlink */
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(4);
-        }
-        close(pfd[1]);
-        if (!kill_and_reap(pid, pfd[0], "r2_corrupt: child killed post-manifest pre-unlink")) {
-            rm_rf_dir(tmpdir);
-            return;
-        }
+    if (!fork_kill_ckpt_child(&cfg, "db_r2_cor", NULL, true, 3, NULL, 0u, 0u, 0, NULL,
+                              "r2_corrupt: pipe", "r2_corrupt: child killed post-manifest pre-unlink")) {
+        rm_rf_dir(tmpdir); return;
     }
-
-    char ed_dir[1024], m0_path[1400], m1_path[1400];
     if (!f_find_edition_dir(root, "db_r2_cor", ed_dir, sizeof(ed_dir))) {
-        CHECK(0, "r2_corrupt: locate edition dir");
-        rm_rf_dir(tmpdir);
-        return;
+        CHECK(0, "r2_corrupt: locate edition dir"); rm_rf_dir(tmpdir); return;
     }
     snprintf(m0_path, sizeof(m0_path), "%s/manifest.0", ed_dir);
     snprintf(m1_path, sizeof(m1_path), "%s/manifest.1", ed_dir);
-
-    /* Validate BOTH manifest slots via adm_admn_slot_header, determine newer slot, and corrupt it! */
-    uint64_t g0 = 0u, g1 = 0u, gmax = 0u;
+    uint64_t g0 = 0u, g1 = 0u, gmax = 0u, active_gen = 0u;
     bool gens_ok = f_read_manifest_gens(ed_dir, &gmax, &g0, &g1) && g0 > 0u && g1 > 0u && g0 != g1;
     CHECK(gens_ok, "r2_corrupt: both manifest slots hold distinct CRC-valid live generations");
-    if (!gens_ok) {
-        rm_rf_dir(tmpdir);
-        return;
-    }
-    const char *newer_slot = (g1 >= g0) ? m1_path : m0_path;
-    uint64_t older_gen = (g1 >= g0) ? g0 : g1;
-    CHECK(f_flip_file_byte(newer_slot, 40), "r2_corrupt: flip byte in newer manifest slot");
+    if (!gens_ok) { rm_rf_dir(tmpdir); return; }
+    CHECK(f_flip_file_byte((g1 >= g0) ? m1_path : m0_path, 40), "r2_corrupt: flip byte in newer manifest slot");
 
-    R2CorruptSubACtx sub_a_ctx = {cfg, older_gen};
+    R2CorruptSubACtx sub_a_ctx = {cfg, (g1 >= g0) ? g0 : g1};
     (void)run_phase_in_child(r2_corrupt_subcase_a, &sub_a_ctx, "r2_corrupt: subcase A child exited cleanly");
-
-    /* Extract the EXACT active ROWS segment from the validated manifest (NOT strcmp filename guess)! */
-    char active_seg_name[64];
-    active_seg_name[0] = '\0';
-    uint64_t active_gen = 0u;
     bool seg_ok = f_find_active_rows_seg_from_manifest(ed_dir, active_seg_name, sizeof(active_seg_name), &active_gen);
     CHECK(seg_ok, "r2_corrupt: extract exact active ROWS segment name from validated manifest");
-    if (!seg_ok) {
-        rm_rf_dir(tmpdir);
-        return;
-    }
+    if (!seg_ok) { rm_rf_dir(tmpdir); return; }
 
-    /* Run Subcases B (CRC flip), C (payload flip), and D (17B truncation) each on its OWN isolated copy! */
     for (int mk = 1; mk <= 3; mk++) {
         char iso_dir[1024], iso_root[1200], iso_ed[1400], iso_seg[1600];
         snprintf(iso_dir, sizeof(iso_dir), "%s/iso_case_%d", tmpdir, mk);
@@ -2515,20 +1713,15 @@ static void test_r2_mmap_corrupt_seg_and_manifest_fallback(void) {
         bool cp_ok = (mkdir(iso_dir, 0700) == 0) && f_copy_dir_tree(root, iso_root);
         CHECK(cp_ok, "r2_corrupt: clone isolated clean baseline for corruption subcase");
         if (!cp_ok) continue;
-        if (!f_find_edition_dir(iso_root, "db_r2_cor", iso_ed, sizeof(iso_ed))) {
-            CHECK(0, "r2_corrupt: locate isolated edition dir");
-            continue;
-        }
+        if (!f_find_edition_dir(iso_root, "db_r2_cor", iso_ed, sizeof(iso_ed))) { CHECK(0, "r2_corrupt: locate isolated edition dir"); continue; }
         snprintf(iso_seg, sizeof(iso_seg), "%s/%s", iso_ed, active_seg_name);
         struct stat sst;
         if (stat(iso_seg, &sst) != 0 || sst.st_size < (off_t)ADM_ADMS_MIN_BYTES) {
-            CHECK(0, "r2_corrupt: stat manifest-selected ADMS v1 ROWS segment in isolated baseline");
-            continue;
+            CHECK(0, "r2_corrupt: stat manifest-selected ADMS v1 ROWS segment in isolated baseline"); continue;
         }
         AdmConfig iso_cfg = {iso_root, iso_dir, UINT64_C(64) * 1024u * 1024u, 8u, 0u};
         R2SingleCorruptCtx sc_ctx = {iso_cfg, iso_seg, sst.st_size, mk};
-        (void)run_phase_in_child(r2_corrupt_single_case, &sc_ctx,
-                                 "r2_corrupt: isolated corruption subcase child exited cleanly");
+        (void)run_phase_in_child(r2_corrupt_single_case, &sc_ctx, "r2_corrupt: isolated corruption subcase child exited cleanly");
     }
     rm_rf_dir(tmpdir);
 }
@@ -2586,6 +1779,14 @@ static uint64_t seal_crash_phase0(void *vctx) {
     return mgen1;
 }
 
+static bool f_check_srows(AdmDbHandle *db, int64_t hi, uint8_t *resp) {
+    for (int64_t pk = 1; pk <= hi; pk++) {
+        char title[32]; snprintf(title, sizeof(title), "srow-%lld", (long long)pk);
+        if (!f_check_row(db, pk, title, pk * 10, resp, ADM_ADMR_MAX_BYTES)) return false;
+    }
+    return true;
+}
+
 static uint64_t seal_crash_after_a(void *vctx) {
     SealCrashCtx *c = (SealCrashCtx *)vctx;
     uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
@@ -2593,30 +1794,20 @@ static uint64_t seal_crash_after_a(void *vctx) {
     AdmShell *sh = f_open_direct_shell(&c->cfg, false);
     CHECK(resp != NULL && sh != NULL, "seal_crash: shell after A");
     if (resp != NULL && sh != NULL) {
-        AdmSealKeyConfig min1_cfg = c->scfg;
-        min1_cfg.min_generation = c->mgen1;
-        AdmDbHandle *db = NULL;
-        int32_t w = 0, d = 0;
+        AdmSealKeyConfig min1_cfg = c->scfg; min1_cfg.min_generation = c->mgen1;
+        AdmDbHandle *db = NULL; int32_t w = 0, d = 0;
         CHECK(adm_db_open_sealed(sh, "db_seal_crash", 1, &min1_cfg, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
               "seal_crash: reopen with min_generation=mgen1 succeeds after mid-sealed-ckpt SIGKILL");
         if (db != NULL) {
             int64_t nrows = -1;
             CHECK(f_count_rows(db, resp, ADM_ADMR_MAX_BYTES, &nrows) && nrows == 8,
                   "seal_crash: exact row count == 8 after mid-sealed-ckpt SIGKILL");
-            bool all_ok = true;
-            for (int64_t pk = 1; pk <= 8; pk++) {
-                char title[32];
-                snprintf(title, sizeof(title), "srow-%lld", (long long)pk);
-                if (!f_check_row(db, pk, title, pk * 10, resp, ADM_ADMR_MAX_BYTES)) all_ok = false;
-            }
-            CHECK(all_ok, "seal_crash: exact row parity on rows 1..8 after mid-sealed-ckpt SIGKILL");
+            CHECK(f_check_srows(db, 8, resp), "seal_crash: exact row parity on rows 1..8 after mid-sealed-ckpt SIGKILL");
             CHECK(adm_db_close(db) == ADM_OK, "seal_crash: close after A");
         }
         CHECK(adm_shell_destroy(sh) == ADM_OK, "seal_crash: destroy shell after A");
     }
-    if (fds0 >= 0) {
-        CHECK(f_count_open_fds() == fds0, "seal_crash: zero FD leak after A");
-    }
+    if (fds0 >= 0) CHECK(f_count_open_fds() == fds0, "seal_crash: zero FD leak after A");
     free(resp);
     return 0u;
 }
@@ -2629,32 +1820,20 @@ static uint64_t seal_crash_after_b(void *vctx) {
     uint64_t mgen2 = 0u;
     CHECK(resp != NULL && sh != NULL, "seal_crash: shell after B");
     if (resp != NULL && sh != NULL) {
-        /* Strictly read-only verify BEFORE writable stabilization: generation MUST equal crash-committed gen! */
         adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
-        AdmDbHandle *ro = NULL;
-        int32_t rw = 1, rd = 0;
+        AdmDbHandle *ro = NULL, *db = NULL; int32_t rw = 1, rd = 0, w = 0, d = 0;
         CHECK(adm_db_open_sealed(sh, "db_seal_crash", 0, &c->scfg, &ro, &rw, &rd) == ADM_OK && ro != NULL && rw == 0,
               "seal_crash: RO reopen after post-sealed-manifest SIGKILL");
         if (ro != NULL) {
-            uint64_t ro_gen = 0u;
-            int64_t ro_cnt = -1;
+            uint64_t ro_gen = 0u; int64_t ro_cnt = -1;
             CHECK(adm_db_manifest_generation(ro, &ro_gen) == ADM_OK && ro_gen == c->expect_ro_gen,
                   "seal_crash: RO sealed manifest gen == crash-committed gen before stabilization");
             CHECK(f_count_rows(ro, resp, ADM_ADMR_MAX_BYTES, &ro_cnt) && ro_cnt == 8,
                   "seal_crash: RO exact row count == 8 before writing row 9");
-            bool all_ok = true;
-            for (int64_t pk = 1; pk <= 8; pk++) {
-                char title[32];
-                snprintf(title, sizeof(title), "srow-%lld", (long long)pk);
-                if (!f_check_row(ro, pk, title, pk * 10, resp, ADM_ADMR_MAX_BYTES)) all_ok = false;
-            }
-            CHECK(all_ok, "seal_crash: exact row parity on rows 1..8 after post-sealed-manifest SIGKILL");
+            CHECK(f_check_srows(ro, 8, resp), "seal_crash: exact row parity on rows 1..8 after post-sealed-manifest SIGKILL");
             CHECK(adm_db_close(ro) == ADM_OK, "seal_crash: close RO after B");
         }
         adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
-
-        AdmDbHandle *db = NULL;
-        int32_t w = 0, d = 0;
         CHECK(adm_db_open_sealed(sh, "db_seal_crash", 1, &c->scfg, &db, &w, &d) == ADM_OK && db != NULL,
               "seal_crash: reopen writable after post-sealed-manifest SIGKILL");
         if (db != NULL) {
@@ -2665,9 +1844,7 @@ static uint64_t seal_crash_after_b(void *vctx) {
         }
         CHECK(adm_shell_destroy(sh) == ADM_OK, "seal_crash: destroy shell after B");
     }
-    if (fds0 >= 0) {
-        CHECK(f_count_open_fds() == fds0, "seal_crash: zero FD leak after B");
-    }
+    if (fds0 >= 0) CHECK(f_count_open_fds() == fds0, "seal_crash: zero FD leak after B");
     free(resp);
     return mgen2;
 }
@@ -2797,184 +1974,53 @@ static uint64_t seal_rollback_on_snapshot(void *vctx) {
 }
 
 static void test_adme_v1_sealed_crash_matrix(void) {
-    char tmpdir[] = "/tmp/adm_flt_seal_XXXXXX";
-    if (mkdtemp(tmpdir) == NULL) {
-        CHECK(0, "seal_crash: mkdtemp");
-        return;
-    }
-    char root[512], snap_dir[512], snap_root[640];
+    char tmpdir[] = "/tmp/adm_flt_seal_XXXXXX", root[512], snap_dir[512], snap_root[640], ed_dir[1024];
+    if (mkdtemp(tmpdir) == NULL) { CHECK(0, "seal_crash: mkdtemp"); return; }
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
     snprintf(snap_dir, sizeof(snap_dir), "%s/snap_mgen1", tmpdir);
     snprintf(snap_root, sizeof(snap_root), "%s/AlienDB-Mobile-v1", snap_dir);
-
     uint8_t db_id[32], dek_ar[32];
-    for (size_t i = 0u; i < 32u; i++) {
-        db_id[i] = (uint8_t)(0x21u + i);
-        dek_ar[i] = (uint8_t)(0x61u + i);
-    }
+    for (size_t i = 0u; i < 32u; i++) { db_id[i] = (uint8_t)(0x21u + i); dek_ar[i] = (uint8_t)(0x61u + i); }
 
-    SealCrashCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.cfg.root_dir = root;
-    ctx.cfg.container_dir = tmpdir;
-    ctx.cfg.process_budget_bytes = UINT64_C(64) * 1024u * 1024u;
-    ctx.cfg.max_open_slots = 8u;
-    ctx.snap_cfg.root_dir = snap_root;
-    ctx.snap_cfg.container_dir = snap_dir;
-    ctx.snap_cfg.process_budget_bytes = UINT64_C(64) * 1024u * 1024u;
-    ctx.snap_cfg.max_open_slots = 8u;
-    ctx.scfg.db_id = db_id;
-    ctx.scfg.db_id_len = sizeof(db_id);
-    ctx.scfg.dek_atrest = dek_ar;
-    ctx.scfg.dek_atrest_len = sizeof(dek_ar);
-    ctx.scfg.min_generation = 0u;
-
+    SealCrashCtx ctx = {
+        .cfg = { .root_dir = root, .container_dir = tmpdir, .process_budget_bytes = UINT64_C(64) * 1024u * 1024u, .max_open_slots = 8u },
+        .snap_cfg = { .root_dir = snap_root, .container_dir = snap_dir, .process_budget_bytes = UINT64_C(64) * 1024u * 1024u, .max_open_slots = 8u },
+        .scfg = { .db_id = db_id, .db_id_len = 32u, .dek_atrest = dek_ar, .dek_atrest_len = 32u }
+    };
     ctx.mgen1 = run_phase_in_child(seal_crash_phase0, &ctx, "seal_crash: phase0 child exited cleanly");
-
-    /* Snapshot the ENTIRE mgen1 edition directory (manifests + segments + logs + markers) for real rollback! */
-    char ed_dir[1024];
     bool ed_ok = f_find_edition_dir(root, "db_seal_crash", ed_dir, sizeof(ed_dir));
     bool snap_ok = ed_ok && (mkdir(snap_dir, 0700) == 0) && f_copy_dir_tree(root, snap_root);
     CHECK(snap_ok, "seal_crash: snapshot complete mgen1 edition directory (all manifests, segments, logs)");
-    if (!snap_ok) {
-        adm_seal_wipe_bytes(db_id, sizeof(db_id));
-        adm_seal_wipe_bytes(dek_ar, sizeof(dek_ar));
-        rm_rf_dir(tmpdir);
-        return;
-    }
+    if (!snap_ok) goto cleanup_seal;
 
-    /* Crash A: Child writes & flushes sealed rows 6..8, then SIGKILL mid-sealed-checkpoint seg write! */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "seal_crash: pipe A");
-            goto cleanup_seal;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, false);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open_sealed(csh, "db_seal_crash", 1, &ctx.scfg, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            for (int64_t pk = 6; pk <= 8; pk++) {
-                char title[32];
-                snprintf(title, sizeof(title), "srow-%lld", (long long)pk);
-                if (!f_write_row(cdb, pk, title, pk * 10, 1, cresp, ADM_ADMR_MAX_BYTES)) _exit(4);
-            }
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.match_prefix = "seg-";
-            g_sk_ctx.trigger_off = 0u;
-            g_sk_ctx.partial_bytes = 64u;
-            g_sk_ctx.mode = 1;
-            g_sk_ctx.report_partial = 1;
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(5);
-        }
-        close(pfd[1]);
-        PartialWriteReport pr_a;
-        if (!kill_and_reap_partial(pid, pfd[0], &pr_a,
-                                   "seal_crash: child killed mid-sealed-checkpoint segment write")) {
-            goto cleanup_seal;
-        }
-        f_verify_partial_file(ed_dir, &pr_a, 0u, 64u,
-                              "seal_crash: partial sealed seg file has exact 64B size & prefix before reopen");
-    }
-
+    PartialWriteReport pr_a, pr_c;
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_seal_crash", &ctx.scfg, false, 1, "seg-", 0u, 64u, 1, &pr_a,
+                              "seal_crash: pipe A", "seal_crash: child killed mid-sealed-checkpoint segment write")) goto cleanup_seal;
+    f_verify_partial_file(ed_dir, &pr_a, 0u, 64u,
+                          "seal_crash: partial sealed seg file has exact 64B size & prefix before reopen");
     (void)run_phase_in_child(seal_crash_after_a, &ctx, "seal_crash: after-A recovery child exited cleanly");
 
-    /* Crash B: Child completes sealed checkpoint #2 manifest write + production fdatasync+fsync, SIGKILL pre-unlink! */
     uint64_t gen_pre_b = 0u, gen_post_b = 0u;
-    char seg_old_b[64];
-    seg_old_b[0] = '\0';
+    char seg_old_b[64] = {0}, seg_new_b[64] = {0};
     CHECK(f_read_manifest_gens(ed_dir, &gen_pre_b, NULL, NULL) && gen_pre_b >= 2u,
           "seal_crash: read sealed manifest gen before crash B");
     CHECK(f_find_latest_seg_numeric(ed_dir, seg_old_b, sizeof(seg_old_b)),
           "seal_crash: locate active sealed segment before crash B (numeric parse)");
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "seal_crash: pipe B");
-            goto cleanup_seal;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, false);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open_sealed(csh, "db_seal_crash", 1, &ctx.scfg, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.mode = 3; /* post-manifest production fdatasync+fsync, pre-unlink */
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            size_t clen = 0u;
-            (void)adm_db_maintain_checkpoint(cdb, cresp, ADM_ADMR_MAX_BYTES, &clen);
-            _exit(4);
-        }
-        close(pfd[1]);
-        if (!kill_and_reap(pid, pfd[0],
-                           "seal_crash: child killed post-sealed-manifest (after prod fdatasync+fsync, pre-unlink)")) {
-            goto cleanup_seal;
-        }
-    }
-    /* Immediately after Crash B (BEFORE reopen!): manifest gen advanced (+2: open + ckpt),
-     * new sealed segment exists, AND old sealed segment orphan still exists on disk! */
-    char seg_new_b[64];
-    seg_new_b[0] = '\0';
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_seal_crash", &ctx.scfg, false, 3, NULL, 0u, 0u, 0, NULL,
+                              "seal_crash: pipe B",
+                              "seal_crash: child killed post-sealed-manifest (after prod fdatasync+fsync, pre-unlink)")) goto cleanup_seal;
     CHECK(f_read_manifest_gens(ed_dir, &gen_post_b, NULL, NULL) && gen_post_b == gen_pre_b + 2u,
           "seal_crash: post-sealed-manifest crash B advanced manifest generation before reopen");
     CHECK(f_find_latest_seg_numeric(ed_dir, seg_new_b, sizeof(seg_new_b)) && strcmp(seg_new_b, seg_old_b) != 0 &&
               f_file_exists(ed_dir, seg_old_b),
           "seal_crash: new sealed seg AND old sealed seg orphan both present before reopen");
-
     ctx.expect_ro_gen = gen_post_b;
     ctx.mgen2 = run_phase_in_child(seal_crash_after_b, &ctx, "seal_crash: after-B recovery child exited cleanly");
 
-    /* Crash C: Child SIGKILLed mid-sealed-log append leaving a 19-byte torn ciphertext tail on log-*.adml! */
-    {
-        int pfd[2] = {-1, -1};
-        if (pipe(pfd) != 0) {
-            CHECK(0, "seal_crash: pipe C");
-            goto cleanup_seal;
-        }
-        pid_t pid = fork();
-        if (pid == 0) {
-            close(pfd[0]);
-            uint8_t *cresp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
-            AdmShell *csh = f_open_direct_shell(&ctx.cfg, false);
-            if (cresp == NULL || csh == NULL) _exit(2);
-            AdmDbHandle *cdb = NULL;
-            int32_t cw = 0, cd = 0;
-            if (adm_db_open_sealed(csh, "db_seal_crash", 1, &ctx.scfg, &cdb, &cw, &cd) != ADM_OK) _exit(3);
-            memset(&g_sk_ctx, 0, sizeof(g_sk_ctx));
-            g_sk_ctx.notify_fd = pfd[1];
-            g_sk_ctx.match_prefix = "log-";
-            g_sk_ctx.trigger_off = 0u;
-            g_sk_ctx.partial_bytes = 19u;
-            g_sk_ctx.mode = 1;
-            g_sk_ctx.report_partial = 1;
-            g_adm_test_pwrite_hook = crash_matrix_pwrite_hook;
-            (void)f_write_row(cdb, 10, "srow-10-torn", 100, 1, cresp, ADM_ADMR_MAX_BYTES);
-            _exit(4);
-        }
-        close(pfd[1]);
-        PartialWriteReport pr_c;
-        if (!kill_and_reap_partial(pid, pfd[0], &pr_c,
-                                   "seal_crash: child killed mid-sealed-log append (19B torn tail)")) {
-            goto cleanup_seal;
-        }
-        f_verify_partial_file(ed_dir, &pr_c, 0u, 19u,
-                              "seal_crash: torn sealed log tail has exact +19B size & prefix before reopen");
-    }
-
+    if (!fork_kill_ckpt_child(&ctx.cfg, "db_seal_crash", &ctx.scfg, false, 1, "log-", 0u, 19u, 2, &pr_c,
+                              "seal_crash: pipe C", "seal_crash: child killed mid-sealed-log append (19B torn tail)")) goto cleanup_seal;
+    f_verify_partial_file(ed_dir, &pr_c, 0u, 19u,
+                          "seal_crash: torn sealed log tail has exact +19B size & prefix before reopen");
     (void)run_phase_in_child(seal_crash_after_c_and_rollback, &ctx,
                              "seal_crash: after-C recovery & live rollback controls exited cleanly");
     (void)run_phase_in_child(seal_rollback_on_snapshot, &ctx,
