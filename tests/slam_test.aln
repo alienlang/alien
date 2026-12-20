@@ -231,9 +231,407 @@
                 (f64< (absf (f64- (s/se2pose-x e) 2.0)) 1.0e-14) (f64< (absf (f64+ (s/se2pose-y e) 2.0)) 1.0e-14))
            "SE(2) composition, inverse and relative transforms")))
 
+;; Builds an n*n diagonally dominant tridiagonal SPD matrix.
+(def- ws-tridiag ((n i64) (d f64) (off f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* (((o1 !f64-vec) (f64-vec-set out (fx* i (fx+ n 1)) d))
+           ((o2 !f64-vec) (if (fx< (fx+ i 1) n)
+                            (f64-vec-set (f64-vec-set o1 (fx+ (fx* i n) (fx+ i 1)) off)
+                                         (fx+ (fx* (fx+ i 1) n) i) off)
+                            o1)))
+      (ws-tridiag n d off (fx+ i 1) o2))))
+
+;; Checks that an r/Result is an error.
+(def- (is-err a) ((v (r/Result a str))) -> bool
+  (match v ((r/Ok _) nil) ((r/Err _) t)))
+
+;; Relative max-lane difference between two vectors (strict scale floor 1e-300 so tiny-scale regressions are never vacuous).
+(def- rel-maxdiff ((a f64-vec) (b f64-vec) (i i64) (best f64)) -> f64
+  (if (fx>= i (f64-vec-len a)) best
+    (let* ((va (f64-vec-ref a i)) (vb (f64-vec-ref b i))
+           (ma (absf va)) (mb (absf vb)) (mx (if (f64> ma mb) ma mb))
+           (sc (if (f64> mx 1.0e-300) mx 1.0e-300))
+           (rd (f64/ (absf (f64- va vb)) sc)))
+      (if (f/finite? rd) (rel-maxdiff a b (fx+ i 1) (if (f64> rd best) rd best)) (f64/ 0.0 0.0)))))
+
+;; Writes z[0..d) into ws[zoff..zoff+d).
+(def- ws-put-z ((ws !f64-vec) (zoff i64) (z f64-vec) (j i64) (d i64)) -> !f64-vec
+  (if (fx>= j d) ws (ws-put-z (f64-vec-set ws (fx+ zoff j) (f64-vec-ref z j)) zoff z (fx+ j 1) d)))
+
+;; Applies linear 6x2 observation y = [x0 + 0.5*x1, x1 + 0.3*x2] to packed 6D sigma rows.
+(def- ws-obs62 ((ws !f64-vec) (soff i64) (yoff i64) (r i64) (rows i64) (scale f64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((b (fx+ soff (fx* r 6))) (d (fx+ yoff (fx* r 2)))
+           (y0 (f64* scale (f64+ (f64-vec-ref ws b) (f64* 0.5 (f64-vec-ref ws (fx+ b 1))))))
+           (y1 (f64* scale (f64+ (f64-vec-ref ws (fx+ b 1)) (f64* 0.3 (f64-vec-ref ws (fx+ b 2)))))))
+      (ws-obs62 (f64-vec-set (f64-vec-set ws (fx+ d 1) y1) d y0) soff yoff (fx+ r 1) rows scale))))
+
+;; Applies scaled 6D motion x' = [0.95*x0 + 0.1*x1, ...] in place on packed sigma rows.
+(def- ws-mot6 ((ws !f64-vec) (soff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((b (fx+ soff (fx* r 6)))
+           (x0 (f64-vec-ref ws b)) (x1 (f64-vec-ref ws (fx+ b 1))) (x2 (f64-vec-ref ws (fx+ b 2)))
+           (x3 (f64-vec-ref ws (fx+ b 3))) (x4 (f64-vec-ref ws (fx+ b 4))) (x5 (f64-vec-ref ws (fx+ b 5)))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws
+             b (f64+ (f64* 0.95 x0) (f64* 0.1 x1)))
+             (fx+ b 1) (f64+ (f64* 0.95 x1) (f64* 0.1 x2)))
+             (fx+ b 2) (f64+ (f64* 0.95 x2) (f64* 0.1 x3)))
+             (fx+ b 3) (f64+ (f64* 0.95 x3) (f64* 0.1 x4)))
+             (fx+ b 4) (f64+ (f64* 0.95 x4) (f64* 0.1 x5)))
+             (fx+ b 5) (f64* 0.95 x5))))
+      (ws-mot6 w1 soff (fx+ r 1) rows))))
+
+;; Pure 6D motion callback matching ws-mot6.
+(def- mot6-fn ((v f64-vec)) -> f64-vec
+  (f64-vec-from-list
+    (list (f64+ (f64* 0.95 (at v 0)) (f64* 0.1 (at v 1)))
+          (f64+ (f64* 0.95 (at v 1)) (f64* 0.1 (at v 2)))
+          (f64+ (f64* 0.95 (at v 2)) (f64* 0.1 (at v 3)))
+          (f64+ (f64* 0.95 (at v 3)) (f64* 0.1 (at v 4)))
+          (f64+ (f64* 0.95 (at v 4)) (f64* 0.1 (at v 5)))
+          (f64* 0.95 (at v 5)))))
+
+;; Runs a 6x2 fast-path step followed by a forced ws-update-gen fallback step to catch upper-triangle staleness.
+(def- check-6x2-fallback-symmetry ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.7 2.0 0.0))
+         (x0 (f64-vec-from-list (list 0.2 -0.3 0.4 -0.1 0.5 -0.2)))
+         (p0 (ws-tridiag 6 0.8 0.25 0 (f64-vec-make 36 0.0)))
+         (q (ws-tridiag 6 0.01 0.002 0 (f64-vec-make 36 0.0)))
+         (rv (f64-vec-from-list (list 0.02 0.003 0.003 0.025)))
+         (z1 (f64-vec-from-list (list 0.15 -0.1)))
+         (z2 (f64-vec-from-list (list 0.25 0.05)))
+         (z3 (f64-vec-from-list (list 1.0e145 -1.0e145)))
+         (st0 (s/make-ukfstate x0 p0))
+         (h1 (lambda ((v f64-vec)) -> f64-vec
+               (f64-vec-from-list (list (f64+ (at v 0) (f64* 0.5 (at v 1))) (f64+ (at v 1) (f64* 0.3 (at v 2)))))))
+         ;; Pure reference: 2 normal steps + 1 extreme-z step (triggers ws-update-gen fallback on ws).
+         (r1 (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o st0 mp mot6-fn q -1)) mp h1 z1 rv -1 -1))))
+         (r2 (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o r1 mp mot6-fn q -1)) mp h1 z2 rv -1 -1))))
+         (r3 (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o r2 mp mot6-fn q -1)) mp h1 z3 rv -1 -1))))
+         ;; Workspace: steps 1-2 run 6x2 fast path (leaving upper triangle stale); step 3 triggers ws-update-gen!
+         ((w0 !f64-vec) (s/ukf-ws-init o st0 mp q 2 rv -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0))
+         (zoff (s/ukf-ws-z-offset w0)) (rows (s/ukf-ws-rows w0))
+         ((w1 !f64-vec) (s/ukf-ws-update-finish-6x2
+                          (ws-obs62 (ws-put-z (s/ukf-ws-predict-finish-6x2 (ws-mot6 w0 soff 0 rows)) zoff z1 0 2) soff yoff 0 rows 1.0)))
+         ((w2 !f64-vec) (s/ukf-ws-update-finish-6x2
+                          (ws-obs62 (ws-put-z (s/ukf-ws-predict-finish-6x2 (ws-mot6 w1 soff 0 rows)) zoff z2 0 2) soff yoff 0 rows 1.0)))
+         ((w3 !f64-vec) (s/ukf-ws-update-finish-6x2
+                          (ws-obs62 (ws-put-z (s/ukf-ws-predict-finish-6x2 (ws-mot6 w2 soff 0 rows)) zoff z3 0 2) soff yoff 0 rows 1.0)))
+         (fast (ok (s/ukf-ws-state w3)))
+         (ex (rel-maxdiff (s/ukfstate-mean fast) (s/ukfstate-mean r3) 0 0.0))
+         (ep (rel-maxdiff (s/ukfstate-cov fast) (s/ukfstate-cov r3) 0 0.0)))
+    (and (check (f64< ex 1.0e-12) (cat "6x2->gen fallback mean mismatch: " (str ex)))
+         (check (f64< ep 1.0e-12) (cat "6x2->gen fallback cov mismatch: " (str ep))))))
+
+;; Applies an arbitrary 6D->2D callback across all 13 packed sigma rows into ws[yoff..].
+(def- ws-obs62-cb ((ws !f64-vec) (soff i64) (yoff i64) (h s/ObserveFn) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((b (fx+ soff (fx* r 6)))
+           (x (f64-vec-from-list (list (f64-vec-ref ws b) (f64-vec-ref ws (fx+ b 1)) (f64-vec-ref ws (fx+ b 2))
+                                       (f64-vec-ref ws (fx+ b 3)) (f64-vec-ref ws (fx+ b 4)) (f64-vec-ref ws (fx+ b 5)))))
+           (y (h x)) (d (fx+ yoff (fx* r 2))))
+      (ws-obs62-cb (f64-vec-set (f64-vec-set ws (fx+ d 1) (f64-vec-ref y 1)) d (f64-vec-ref y 0)) soff yoff h (fx+ r 1) rows))))
+
+;; Verifies one 6x2 fast-path step (predict + update) against pure f/ukf-predict + f/ukf-update.
+(def- ws-6x2-parity? ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (q f64-vec) (h s/ObserveFn)
+                      (z f64-vec) (rv f64-vec) (tol f64)) -> bool
+  (let* ((id6 (lambda ((v f64-vec)) -> f64-vec v))
+         ((w0 !f64-vec) (s/ukf-ws-init o st mp q 2 rv -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0))
+         (zoff (s/ukf-ws-z-offset w0)) (rows (s/ukf-ws-rows w0))
+         ((w1 !f64-vec) (s/ukf-ws-predict-finish-6x2 w0))
+         ((w2 !f64-vec) (s/ukf-ws-update-finish-6x2 (ws-obs62-cb (ws-put-z w1 zoff z 0 2) soff yoff h 0 rows)))
+         (fast (ok (s/ukf-ws-state w2)))
+         (ref (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o st mp id6 q -1)) mp h z rv -1 -1))))
+         (ex (rel-maxdiff (s/ukfstate-mean fast) (s/ukfstate-mean ref) 0 0.0))
+         (ep (rel-maxdiff (s/ukfstate-cov fast) (s/ukfstate-cov ref) 0 0.0)))
+    (and (f64< ex tol) (f64< ep tol))))
+
+;; Applies f(x) = [x0^2, x1..x5] in place across all 13 packed 6D sigma rows inside ws[soff..].
+(def- ws-sq0-loop ((ws !f64-vec) (soff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((b (fx+ soff (fx* r 6))) (v0 (f64-vec-ref ws b)))
+      (ws-sq0-loop (f64-vec-set ws b (f64* v0 v0)) soff (fx+ r 1) rows))))
+
+;; Copies lane 0 from 5 packed 2D sigma rows into ws[yoff..yoff+5) and sets z[0].
+(def- ws-obs21-copy ((ws !f64-vec) (sa i64) (ya i64) (zfa i64) (zv f64) (r i64)) -> !f64-vec
+  (if (fx>= r 5) (f64-vec-set ws zfa zv)
+    (let ((v (f64-vec-ref ws (fx+ sa (fx* r 2)))))
+      (ws-obs21-copy (f64-vec-set ws (fx+ ya r) v) sa ya zfa zv (fx+ r 1)))))
+
+;; Verifies forged headers, nonfinite wo class, absorption guards, extreme scales, beta<0 parity, and n=5793 guard.
+(def- ws-audit-regressions ((o s/SlamLimits)) -> bool
+  (let* ((mp (s/make-merweparams 0.7 2.0 0.0))
+         (x6 (f64-vec-make 6 0.1))
+         (p6 (ws-tridiag 6 0.2 0.02 0 (f64-vec-make 36 0.0)))
+         (r2 (f64-vec-from-list (list 0.05 0.0 0.0 0.05)))
+         (st6 (s/make-ukfstate x6 p6))
+         (nan (f64/ 0.0 0.0)) (ninf (f64/ -1.0 0.0))
+         ;; 1. 6x2 -> generic fallback lower-triangle consistency
+         (ok-fb (check-6x2-fallback-symmetry o))
+         ;; 2. n = 5793 overflow guard in chol-own / spd-ok?
+         (ok-5793 (and (fx= (f64-vec-len (f/chol-own (f64-vec-make 1 1.0) 5793)) 0)
+                       (not (f/spd-ok? (f64-vec-make 1 1.0) 5793))
+                       (fx= (f64-vec-len (f/chol-own (f64-vec-make 1 1.0) 0)) 0)
+                       (not (f/spd-ok? (f64-vec-make 1 1.0) -1))))
+         ;; 3. Invalid Merwe params (alpha<=0, n+kappa<=0) + beta<0 generic parity
+         (ok-mp (and (not (s/ukf-ws-ok? (s/ukf-ws-init o st6 (s/make-merweparams 0.0 2.0 0.0) p6 2 r2 -1 -1)))
+                     (not (s/ukf-ws-ok? (s/ukf-ws-init o st6 (s/make-merweparams 0.7 2.0 -6.0) p6 2 r2 -1 -1)))
+                     (ws-6x2-parity? o st6 (s/make-merweparams 0.7 -10.0 0.0) p6
+                       (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (at v 0) (at v 1))))
+                       (f64-vec-from-list (list 0.2 -0.1)) r2 1.0e-12)))
+         ;; 4. Forged header fields + exact nonfinite wo class (+Inf tampered to -Inf/NaN) + sticky error on 6x2
+         (ok-hdr
+           (let* (((w0 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-offs (is-err (s/ukf-ws-state (s/ukf-ws-predict-finish-6x2 (f64-vec-set w0 12 140.0)))))
+                  ((w1 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-s (is-err (s/ukf-ws-state (s/ukf-ws-update-finish-6x2 (f64-vec-set w1 6 99.0)))))
+                  ((w2 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-off (is-err (s/ukf-ws-state (s/ukf-ws-update-finish-6x2 (f64-vec-set w2 7 99.0)))))
+                  ((w3 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-wo (is-err (s/ukf-ws-state (s/ukf-ws-predict-finish-6x2 (f64-vec-set w3 9 99.0)))))
+                  ((w4 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-ph (is-err (s/ukf-ws-state (s/ukf-ws-update-finish-6x2 (f64-vec-set w4 11 0.0)))))
+                  ((w5 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-x (is-err (s/ukf-ws-state (f64-vec-set w5 16 nan))))
+                  ((w6 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-p (is-err (s/ukf-ws-state (f64-vec-set w6 22 -1.0))))
+                  ;; Nonfinite wo class: Merwe (1, 0, 1e308) has wo = +Inf; tampering to -Inf or NaN must fail ukf-ws-ok?
+                  ((w7 !f64-vec) (s/ukf-ws-init o st6 (s/make-merweparams 1.0 0.0 1.0e308) p6 2 r2 -1 -1))
+                  (bad-wo-ninf (not (s/ukf-ws-ok? (f64-vec-set w7 9 ninf))))
+                  ((w8 !f64-vec) (s/ukf-ws-init o st6 (s/make-merweparams 1.0 0.0 1.0e308) p6 2 r2 -1 -1))
+                  (bad-wo-nan (not (s/ukf-ws-ok? (f64-vec-set w8 9 nan))))
+                  ;; Sticky error stays sticky through 6x2 fast-path entry points
+                  ((w9 !f64-vec) (s/ukf-ws-init o st6 mp p6 2 r2 -1 -1))
+                  (bad-sticky (is-err (s/ukf-ws-state (s/ukf-ws-update-finish-6x2 (s/ukf-ws-predict-finish-6x2 (f64-vec-set w9 0 5.0)))))))
+             (and bad-offs bad-s bad-off bad-wo bad-ph bad-x bad-p bad-wo-ninf bad-wo-nan bad-sticky)))
+         ;; 5. Extreme-scale 6x2 numeric guard fallback (1e-160 / 1e160 + tiny dy / huge alpha scaling)
+         (ok-ext
+           (let* ((p-lo (ws-tridiag 6 1.0e-300 0.0 0 (f64-vec-make 36 0.0)))
+                  (r-lo (f64-vec-from-list (list 1.0e-300 0.0 0.0 1.0e-300)))
+                  (z-lo (f64-vec-from-list (list 1.0e-160 -1.0e-160)))
+                  (x-lo (f64-vec-make 6 1.0e-160))
+                  (h1 (lambda ((v f64-vec)) -> f64-vec
+                        (f64-vec-from-list (list (f64+ (at v 0) (f64* 0.5 (at v 1))) (f64+ (at v 1) (f64* 0.3 (at v 2)))))))
+                  (ok-lo (ws-6x2-parity? o (s/make-ukfstate x-lo p-lo) mp p-lo h1 z-lo r-lo 1.0e-12))
+                  (x-hi (f64-vec-make 6 1.0e160)) (z-hi (f64-vec-from-list (list 1.5e160 1.3e160)))
+                  (p-hi (ws-tridiag 6 1.0e200 0.0 0 (f64-vec-make 36 0.0)))
+                  (r-hi (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0e200)))
+                  (ok-hi (ws-6x2-parity? o (s/make-ukfstate x-hi p-hi) mp p-hi h1 z-hi r-hi 1.0e-12))
+                  ;; Extreme tiny-dy / huge-alpha cross-covariance scaling regressions
+                  (eye6 (ws-tridiag 6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+                  (eye2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+                  (z0 (f64-vec-make 2 0.0)) (x0 (f64-vec-make 6 0.0))
+                  (ok-a1 (ws-6x2-parity? o (s/make-ukfstate x0 eye6) (s/make-merweparams 1.0e20 2.0 0.0) eye6
+                           (lambda ((v f64-vec)) -> f64-vec
+                             (f64-vec-from-list (list (f64* 1.0e-305 (if (f64> (at v 0) 0.0) 1.0 (if (f64< (at v 0) 0.0) -1.0 0.0))) 0.0)))
+                           z0 eye2 1.0e-12))
+                  (ok-a2 (ws-6x2-parity? o (s/make-ukfstate x0 eye6) (s/make-merweparams 1.0e4 2.0 0.0) eye6
+                           (lambda ((v f64-vec)) -> f64-vec
+                             (f64-vec-from-list (list (f64* 1.0e-320 (if (f64> (at v 0) 0.0) 1.0 (if (f64< (at v 0) 0.0) -1.0 0.0))) 0.0)))
+                           z0 eye2 1.0e-12))
+                  (ok-a3 (ws-6x2-parity? o (s/make-ukfstate x0 eye6) (s/make-merweparams 1.0e70 2.0 0.0) eye6
+                           (lambda ((v f64-vec)) -> f64-vec
+                             (f64-vec-from-list (list (f64* 1.0e-260 (if (f64> (at v 0) 0.0) 1.0 (if (f64< (at v 0) 0.0) -1.0 0.0))) 0.0)))
+                           z0 eye2 1.0e-12)))
+             (and ok-lo ok-hi ok-a1 ok-a2 ok-a3)))
+         ;; 6. State offset absorption (x0=2^54), obs center absorption (h=[2^53+4,0]), and angular apply-x wrap
+         (ok-abs
+           (let* ((eye6 (ws-tridiag 6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+                  (q01 (ws-tridiag 6 0.1 0.0 0 (f64-vec-make 36 0.0)))
+                  (eye2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+                  (p54 18014398509481984.0) (p53 9007199254740992.0)
+                  (ok-h1 (ws-6x2-parity? o (s/make-ukfstate (f64-vec-from-list (list p54 0.0 0.0 0.0 0.0 0.0)) eye6)
+                           mp q01 (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (f64- (at v 0) p54) (at v 1))))
+                           (f64-vec-from-list (list 0.5 0.0)) eye2 1.0e-12))
+                  (ok-h2 (ws-6x2-parity? o (s/make-ukfstate (f64-vec-make 6 0.0) eye6)
+                           (s/make-merweparams 2.0 0.0 0.0) eye6
+                           (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (if (f64> (at v 0) 0.0) (f64+ p53 4.0) p53) 0.0)))
+                           (f64-vec-from-list (list (f64+ p53 2.0) 0.0)) eye2 1.0e-12))
+                  ;; Angular apply-x wrap across pi/-pi cut on 2x1 generic workspace
+                  (xa-st (s/make-ukfstate (f64-vec-from-list (list 3.1 0.0)) (f64-vec-from-list (list 0.1 0.0 0.0 0.1))))
+                  (qa (f64-vec-from-list (list 0.01 0.0 0.0 0.01))) (ra (f64-vec-make 1 0.05))
+                  (za (f64-vec-make 1 -3.05))
+                  ((wa0 !f64-vec) (s/ukf-ws-init o xa-st mp qa 1 ra 0 0))
+                  (sa (s/ukf-ws-sigma-offset wa0)) (ya (s/ukf-ws-obs-offset wa0)) (zfa (s/ukf-ws-z-offset wa0))
+                  ((wa1 !f64-vec) (s/ukf-ws-predict-finish wa0))
+                  ((wa2 !f64-vec) (ws-obs21-copy wa1 sa ya zfa -3.05 0))
+                  ((wa3 !f64-vec) (s/ukf-ws-update-finish wa2))
+                  (fa (ok (s/ukf-ws-state wa3)))
+                  (ref-a (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o xa-st mp (lambda ((v f64-vec)) -> f64-vec v) qa 0))
+                                                  mp (lambda ((v f64-vec)) -> f64-vec (f64-vec-make 1 (at v 0))) za ra 0 0))))
+                  (ok-ang (f64< (rel-maxdiff (s/ukfstate-mean fa) (s/ukfstate-mean ref-a) 0 0.0) 1.0e-12)))
+             (and ok-h1 ok-h2 ok-ang))))
+    (and (check ok-fb "6x2->gen fallback symmetry")
+         (check ok-5793 "n=5793 overflow guard")
+         (check ok-mp "Merwe params & beta<0 guard")
+         (check ok-hdr "forged workspace header/wo/state guard")
+         (check ok-ext "extreme-scale 6x2 fallback guard")
+         (check ok-abs "absorption & angular apply-x guard"))))
+
+;; Runs one 6x2 fast-path predict+update step with a custom observation callback and returns the resulting state.
+(def- ws-6x2-run ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (q f64-vec) (h s/ObserveFn)
+                  (z f64-vec) (rv f64-vec)) -> (r/Result s/UkfState str)
+  (let* (((w0 !f64-vec) (s/ukf-ws-init o st mp q 2 rv -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+         ((w1 !f64-vec) (s/ukf-ws-predict-finish-6x2 w0))
+         ((w2 !f64-vec) (s/ukf-ws-update-finish-6x2 (ws-obs62-cb (ws-put-z w1 zoff z 0 2) soff yoff h 0 13))))
+    (s/ukf-ws-state w2)))
+
+;; Runs one 6x2 fast-path nonlinear predict step with f(x)=[x0^2, x1..x5] and returns the resulting state.
+(def- ws-6x2-sq0-pred ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (q f64-vec)) -> (r/Result s/UkfState str)
+  (let* ((eye2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         ((w0 !f64-vec) (s/ukf-ws-init o st mp q 2 eye2 -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0))
+         ((w1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (ws-sq0-loop w0 soff 0 13))))
+    (s/ukf-ws-state w1)))
+
+;; Applies f(x)=[2*x0^2+0.25*x1, 2*x0^2-0.125*x1, x2..x5] in place to all 13 sigma rows of a 6x2 workspace.
+(def- ws-corr-pred-loop ((ws !f64-vec) (soff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((p (fx+ soff (fx* r 6))) (x0 (f64-vec-ref ws p)) (x1 (f64-vec-ref ws (fx+ p 1)))
+           (sq (f64* 2.0 (f64* x0 x0)))
+           (y0 (f64+ sq (f64* 0.25 x1))) (y1 (f64- sq (f64* 0.125 x1))))
+      (ws-corr-pred-loop (f64-vec-set (f64-vec-set ws p y0) (fx+ p 1) y1) soff (fx+ r 1) rows))))
+
+;; Runs one 6x2 fast-path observation-only update step and returns the resulting state.
+(def- ws-6x2-obs-only ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (q f64-vec)
+                       (h s/ObserveFn) (z f64-vec) (rv f64-vec)) -> (r/Result s/UkfState str)
+  (let* (((w0 !f64-vec) (s/ukf-ws-init o st mp q 2 rv -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0)) (yoff (s/ukf-ws-obs-offset w0)) (zoff (s/ukf-ws-z-offset w0))
+         ((w1 !f64-vec) (s/ukf-ws-update-finish-6x2 (ws-obs62-cb (ws-put-z w0 zoff z 0 2) soff yoff h 0 13))))
+    (s/ukf-ws-state w1)))
+
+;; Verifies exact-formula parity for absorption, underflow-free Pxy scaling, negative-wc cancellation, and SPD downdate.
+(def- ws-exact-formula-regressions ((o s/SlamLimits)) -> bool
+  (let* ((eye6 (ws-tridiag 6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (eye2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (x0 (f64-vec-make 6 0.0)) (mp1 (s/make-merweparams 1.0 2.0 0.0))
+         (id6 (lambda ((v f64-vec)) -> f64-vec v))
+         (sq0 (lambda ((v f64-vec)) -> f64-vec (f64-vec-set v 0 (f64* (at v 0) (at v 0)))))
+         ;; 1. Off-diagonal sigma displacement absorption (x1=4096, Q01=Q10=1e-14, z=[1e18,0] -> x1 == 4096.0)
+         (qh1 (f64-vec-set (f64-vec-set eye6 1 1.0e-14) 6 1.0e-14))
+         (xh1 (f64-vec-from-list (list 0.0 4096.0 0.0 0.0 0.0 0.0)))
+         (hh1 (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (at v 0) 0.0))))
+         (zh1 (f64-vec-from-list (list 1.0e18 0.0)))
+         (fh1 (ok (ws-6x2-run o (s/make-ukfstate xh1 eye6) mp1 qh1 hh1 zh1 eye2)))
+         (rh1 (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o (s/make-ukfstate xh1 eye6) mp1 id6 qh1 -1))
+                                       mp1 hh1 zh1 eye2 -1 -1))))
+         (ok-abs1 (and (f64= (at (s/ukfstate-mean fh1) 1) 4096.0)
+                       (f64< (rel-maxdiff (s/ukfstate-mean fh1) (s/ukfstate-mean rh1) 0 0.0) 1.0e-12)
+                       (f64< (rel-maxdiff (s/ukfstate-cov fh1) (s/ukfstate-cov rh1) 0 0.0) 1.0e-12)))
+         ;; 2. Tiny-R observation center absorption (h=[1+4e-16 if x0>0 else 1, 0], R=1e-32 I_2)
+         (rh2m (f64-vec-from-list (list 1.0e-32 0.0 0.0 1.0e-32)))
+         (hh2 (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (if (f64> (at v 0) 0.0) 1.0000000000000004 1.0) 0.0))))
+         (zh2 (f64-vec-from-list (list 1.0000000000000002 0.0)))
+         (fh2 (ok (ws-6x2-run o (s/make-ukfstate x0 eye6) mp1 eye6 hh2 zh2 rh2m)))
+         (rh2 (s/ukfupdate-state (ok (f/ukf-update o (ok (f/ukf-predict o (s/make-ukfstate x0 eye6) mp1 id6 eye6 -1))
+                                       mp1 hh2 zh2 rh2m -1 -1))))
+         (ok-abs2 (and (f64< (absf (f64- (at (s/ukfstate-mean fh2) 0) 1.0768297473154291)) 1.0e-12)
+                       (f64< (absf (f64- (at (s/ukfstate-cov fh2) 0) 1.3782920555160403)) 1.0e-12)
+                       (f64< (rel-maxdiff (s/ukfstate-mean fh2) (s/ukfstate-mean rh2) 0 0.0) 1.0e-12)
+                       (f64< (rel-maxdiff (s/ukfstate-cov fh2) (s/ukfstate-cov rh2) 0 0.0) 1.0e-12)))
+         ;; 3. Small-alpha central-term cancellation (Merwe (1e-8, 2, 0), f=[x0^2, x1..x5] -> P00 == 5.25)
+         (mph3 (s/make-merweparams 1.0e-8 2.0 0.0))
+         (fh3 (ok (ws-6x2-sq0-pred o (s/make-ukfstate x0 eye6) mph3 eye6)))
+         (rh3 (ok (f/ukf-predict o (s/make-ukfstate x0 eye6) mph3 sq0 eye6 -1)))
+         (ok-c1 (and (f64= (at (s/ukfstate-cov fh3) 0) 5.25)
+                     (f64< (rel-maxdiff (s/ukfstate-mean fh3) (s/ukfstate-mean rh3) 0 0.0) 1.0e-12)
+                     (f64< (rel-maxdiff (s/ukfstate-cov fh3) (s/ukfstate-cov rh3) 0 0.0) 1.0e-12)))
+         ;; 4. Subnormal-adjacent P=1e-320 + nonlinear 6x2 predict P00==5.45 + P=1e-160 diag-range guard
+         (p320 (ws-tridiag 6 1.0e-320 0.0 0 (f64-vec-make 36 0.0)))
+         (r320 (f64-vec-from-list (list 1.0e-320 0.0 0.0 1.0e-320)))
+         (ok-sub (ws-6x2-parity? o (s/make-ukfstate x0 p320) mp1 p320
+                   (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (at v 0) (at v 1))))
+                   (f64-vec-make 2 0.0) r320 1.0e-12))
+         (mp07 (s/make-merweparams 0.7 2.0 0.0))
+         (fnl (ok (ws-6x2-sq0-pred o (s/make-ukfstate x0 eye6) mp07 eye6)))
+         (p318 (ws-tridiag 6 1.0e-318 0.0 0 (f64-vec-make 36 0.0)))
+         (fnl-lo (ok (ws-6x2-sq0-pred o (s/make-ukfstate x0 p318) mp07 p318)))
+         (rnl-lo (ok (f/ukf-predict o (s/make-ukfstate x0 p318) mp07 sq0 p318 -1)))
+         (ok-nl (and (f64< (absf (f64- (at (s/ukfstate-cov fnl) 0) 5.45)) 1.0e-12)
+                     (f64< (rel-maxdiff (s/ukfstate-mean fnl-lo) (s/ukfstate-mean rnl-lo) 0 0.0) 1.0e-12)
+                     (f64< (rel-maxdiff (s/ukfstate-cov fnl-lo) (s/ukfstate-cov rnl-lo) 0 0.0) 1.0e-12)))
+         ;; 5. Underflow-free factored-off Pxy scaling (alpha=1e10/beta=1e20-2 & alpha=1e45/beta=a^2)
+         (r99 (f64-vec-from-list (list 1.0e-99 0.0 0.0 1.0e-99)))
+         (z49 (f64-vec-from-list (list 1.0e49 0.0)))
+         (p78h (ws-tridiag 6 5.0e77 0.0 0 (f64-vec-make 36 0.0)))
+         (h305 (lambda ((v f64-vec)) -> f64-vec
+                 (f64-vec-from-list (list (f64* 1.0e-305 (if (f64> (at v 0) 0.0) 1.0 (if (f64< (at v 0) 0.0) -1.0 0.0))) 0.0))))
+         (fa1 (ok (ws-6x2-run o (s/make-ukfstate x0 p78h) (s/make-merweparams 1.0e10 (f64- 1.0e20 2.0) 0.0) p78h h305 z49 r99)))
+         (p08h (ws-tridiag 6 5.0e7 0.0 0 (f64-vec-make 36 0.0)))
+         (h235 (lambda ((v f64-vec)) -> f64-vec
+                 (f64-vec-from-list (list (f64* 1.0e-235 (if (f64> (at v 0) 0.0) 1.0 (if (f64< (at v 0) 0.0) -1.0 0.0))) 0.0))))
+         (fb1 (ok (ws-6x2-run o (s/make-ukfstate x0 p08h) (s/make-merweparams 1.0e45 1.0e90 0.0) p08h h235 z49 r99)))
+         (ok-uf (and (f64< (absf (f64- (at (s/ukfstate-mean fa1) 0) 4.082482904638628e-129)) 1.0e-140)
+                     (f64< (absf (f64- (at (s/ukfstate-mean fb1) 0) 4.08248290463863e-129)) 1.0e-140)))
+         ;; 6. Moderate negative-wc cancellation (Merwe (1,-5,0): Q=1e-16 -> Err, Q=4e-16 -> P00 == 3.9177516996824116e-17)
+         (mpn5 (s/make-merweparams 1.0 -5.0 0.0))
+         (q16 (ws-tridiag 6 1.0e-16 0.0 0 (f64-vec-make 36 0.0)))
+         (q416 (ws-tridiag 6 4.0e-16 0.0 0 (f64-vec-make 36 0.0)))
+         (fn5-err (is-err (ws-6x2-sq0-pred o (s/make-ukfstate x0 eye6) mpn5 q16)))
+         (fn5-ok (ok (ws-6x2-sq0-pred o (s/make-ukfstate x0 eye6) mpn5 q416)))
+         (ok-nwc (and fn5-err (f64< (absf (f64- (at (s/ukfstate-cov fn5-ok) 0) 3.9177516996824116e-17)) 1.0e-28)))
+         ;; 7. Near-SPD-boundary & correlated-direction downdate (both diagonal and correlated Cholesky pivot fallback)
+         (q05 (ws-tridiag 6 0.5 0.0 0 (f64-vec-make 36 0.0)))
+         (r17 (f64-vec-from-list (list 1.0e-17 0.0 0.0 1.5)))
+         (fspd (ok (ws-6x2-run o (s/make-ukfstate x0 eye6) mp1 q05 hh1 (f64-vec-make 2 0.0) r17)))
+         (p125 (ws-tridiag 6 1.25 0.0 0 (f64-vec-make 36 0.0)))
+         (hsum (lambda ((v f64-vec)) -> f64-vec (f64-vec-from-list (list (f64+ (at v 0) (at v 1)) 0.0))))
+         (fcorr (ok (ws-6x2-obs-only o (s/make-ukfstate x0 p125) mp1 eye6 hsum (f64-vec-make 2 0.0) r17)))
+         (rcorr (s/ukfupdate-state (ok (f/ukf-update o (s/make-ukfstate x0 p125) mp1 hsum (f64-vec-make 2 0.0) r17 -1 -1))))
+         (ok-spd (and (f64< (absf (f64- (at (s/ukfstate-cov fspd) 0) 4.440892098500626e-16)) 1.0e-27)
+                      (f64= (rel-maxdiff (s/ukfstate-mean fcorr) (s/ukfstate-mean rcorr) 0 0.0) 0.0)
+                      (f64= (rel-maxdiff (s/ukfstate-cov fcorr) (s/ukfstate-cov rcorr) 0 0.0) 0.0)))
+         ;; 8. Correlated negative-wc Cholesky pivot cancellation (Merwe (1,-5,0), Q=1e-15*I with Q01=Q10=-5e-16 -> Err)
+         (qcorr (f64-vec-set (f64-vec-set (ws-tridiag 6 1.0e-15 0.0 0 (f64-vec-make 36 0.0)) 1 -5.0e-16) 6 -5.0e-16))
+         (fcorr-fn (lambda ((v f64-vec)) -> f64-vec
+                     (let ((sq (f64* 2.0 (f64* (at v 0) (at v 0)))))
+                       (f64-vec-set (f64-vec-set v 0 (f64+ sq (f64* 0.25 (at v 1)))) 1 (f64- sq (f64* 0.125 (at v 1)))))))
+         ((wc0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 eye6) mpn5 qcorr 2 eye2 -1 -1))
+         (scoff (s/ukf-ws-sigma-offset wc0))
+         ((wc1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (ws-corr-pred-loop wc0 scoff 0 13)))
+         (ok-cpiv (and (is-err (s/ukf-ws-state wc1))
+                       (is-err (f/ukf-predict o (s/make-ukfstate x0 eye6) mpn5 fcorr-fn qcorr -1)))))
+    (and (check ok-abs1 "off-diagonal sigma absorption parity")
+         (check ok-abs2 "tiny-R observation center absorption parity")
+         (check ok-c1 "small-alpha central-term cancellation parity")
+         (check ok-sub "subnormal-adjacent covariance parity")
+         (check ok-nl "nonlinear 6x2 predict and diag-range guard")
+         (check ok-uf "factored-off Pxy underflow parity")
+         (check ok-nwc "negative-wc diagonal cancellation fallback")
+         (check ok-spd "near-SPD-boundary & correlated downdate fallback")
+         (check ok-cpiv "correlated negative-wc pivot cancellation fallback"))))
+
+;; Applies y4 = 1.25*x4^2 + 0.25*x5, y5 = 0.8*y4 (lanes 0..3 unchanged) to all 13 sigma rows.
+(def- ws-poswc-pred-loop ((ws !f64-vec) (soff i64) (r i64) (rows i64)) -> !f64-vec
+  (if (fx>= r rows) ws
+    (let* ((p (fx+ soff (fx* r 6))) (x4 (f64-vec-ref ws (fx+ p 4))) (x5 (f64-vec-ref ws (fx+ p 5)))
+           (y4 (f64+ (f64* 1.25 (f64* x4 x4)) (f64* 0.25 x5))) (y5 (f64* 0.8 y4)))
+      (ws-poswc-pred-loop (f64-vec-set (f64-vec-set ws (fx+ p 4) y4) (fx+ p 5) y5) soff (fx+ r 1) rows))))
+
+;; Verifies nonnegative-wc near-singular rank-deficient 6x2 prediction falls back to exact row-order Cholesky.
+(def- ws-poswc-rankdef-check ((o s/SlamLimits)) -> bool
+  (let* ((x0 (f64-vec-make 6 0.0))
+         (p0 (ws-tridiag 6 0.3125 0.0 0 (f64-vec-make 36 0.0)))
+         (q0 (ws-tridiag 6 2.5e-16 -3.125e-17 0 (f64-vec-make 36 0.0)))
+         (eye2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (mp (s/make-merweparams 1.0 2.0 0.0))
+         (fpos (lambda ((v f64-vec)) -> f64-vec
+                 (let* ((x4 (at v 4)) (y4 (f64+ (f64* 1.25 (f64* x4 x4)) (f64* 0.25 (at v 5)))))
+                   (f64-vec-set (f64-vec-set v 4 y4) 5 (f64* 0.8 y4)))))
+         ((w0 !f64-vec) (s/ukf-ws-init o (s/make-ukfstate x0 p0) mp q0 2 eye2 -1 -1))
+         (soff (s/ukf-ws-sigma-offset w0))
+         ((w1 !f64-vec) (s/ukf-ws-predict-finish-6x2 (ws-poswc-pred-loop w0 soff 0 13))))
+    (check (and (is-err (s/ukf-ws-state w1))
+                (is-err (f/ukf-predict o (s/make-ukfstate x0 p0) mp fpos q0 -1)))
+           "nonnegative-wc near-singular pivot cancellation fallback")))
+
 ;; Runs the entire suite and reports the unrounded SHA independently of decimal formatting.
 (def main () -> str
-  (let* ((o (s/slam-default-limits)) (_group (group-check)) (l (linear o)) (j (jac-test 0 991 0.0 ""))
+  (let* ((o (s/slam-default-limits)) (_group (group-check)) (_ws (ws-audit-regressions o))
+         (_ws2 (ws-exact-formula-regressions o)) (_ws3 (ws-poswc-rankdef-check o)) (l (linear o)) (j (jac-test 0 991 0.0 ""))
          (a (graph-test o 64 110 'manhattan 0.0)) (b (graph-test o 256 400 'circle 0.0))
          (c (graph-test o 64 110 'manhattan 0.005)) (d (graph-test o 256 400 'circle 0.005))
          (x (f64-vec-from-list (list -3.05 0.1 3.0)))
