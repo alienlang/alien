@@ -559,7 +559,7 @@ async function runAlienFsAndReaderAi() {
   const dtMx = performance.now() - tMx0;
   const u8Sum = ai.summarizeReaderText("<p>" + "\u00e9".repeat(300) + ". Second clean sentence here.</p>", { maxBullets: 3, title: "UTF8", wasm: mw });
   const hugeSum = ai.summarizeReaderText("<p>Alien browser runs fast. ".repeat(10000) + "</p>", { maxBullets: 2, title: "Huge", wasm: mw });
-  const w2a = await runWave2aMediaShellChecks(mw, wav);
+  const w2a = await runWave2aMediaShellChecks(mw, wav, pmod);
   return {
     fs: {
       crc: pmod.crc32c(TE.encode("123456789")),
@@ -577,42 +577,21 @@ async function runAlienFsAndReaderAi() {
       pdfHdr: pdf ? TD.decode(pdf.subarray(0, 9)) : "", wavLen: wav?.length || 0,
       audioPg: mw.callText("browser_media_builtin_page", [0, 1], 4096, 65536), amlPg: mw.callText("browser_media_builtin_page", [1, 0], 4096, 65536),
       jinaErrs, jHtml, mdHas: Boolean(mdSt?.includes("[a](")), dtMd,
-      csp: [
-        demo.anet5CspConnectAllowed("https://example.com/api", "https://example.com/", "'self'", mw),
-        demo.anet5CspConnectAllowed("https://evil.com/api", "https://example.com/", "'self'", mw),
-        demo.anet5CspConnectAllowed("https://127.0.0.1/api", "https://example.com/", "https:", mw),
-        demo.anet5CspConnectAllowed("https://printer.local/api", "https://example.com/", "https:", mw),
-        demo.anet5CspConnectAllowed("https://PRINTER.LOCAL./api", "https://example.com/", "https:", mw),
-        demo.anet5CspConnectAllowed("https://example.com/api", "https://example.com/", "'self'", null),
-        demo.anet5CspConnectAllowed("https://example.com/api", "https://example.com/", combSub, mw),
-      ],
+      csp: [["https://example.com/api", "'self'", mw], ["https://evil.com/api", "'self'", mw], ["https://127.0.0.1/api", "https:", mw], ["https://printer.local/api", "https:", mw], ["https://PRINTER.LOCAL./api", "https:", mw], ["https://example.com/api", "'self'", null], ["https://example.com/api", combSub, mw]].map(([u, c, h]) => demo.anet5CspConnectAllowed(u, "https://example.com/", c, h)),
       combSub, mStHas: Boolean(mSt?.includes("https://api.example.com")), dtM, mxSt, dtMx,
       u8Ok: u8Sum.ok, u8Clean: u8Sum.bullets.every((b) => !b.includes("\ufffd")), hugeOk: hugeSum.ok, hugeLen: hugeSum.bullets.length, w2a,
     },
   };
 }
 
-async function runWave2aMediaShellChecks(mw, wav) {
-  const planUrls = [
-    "https://en.wikipedia.org/wiki/Special:Random", "https://en.wikipedia.org/wiki/File:X.png",
-    "https://en.wikipedia.org/wiki/AC/DC", "https://en.wikipedia.org/wiki/%E0%A4",
-    "https://en.wikipedia.org/wiki/Caf%C3%A9_(x)", "https://user:pw@en.m.wikipedia.org/wiki/WebAssembly?x=1",
-    "https://info.cern.ch/hypertext/WWW/TheProject.html",
-  ];
+async function runWave2aMediaShellChecks(mw, wav, pmod) {
+  const planUrls = ["https://en.wikipedia.org/wiki/Special:Random", "https://en.wikipedia.org/wiki/File:X.png", "https://en.wikipedia.org/wiki/AC/DC", "https://en.wikipedia.org/wiki/%E0%A4", "https://en.wikipedia.org/wiki/Caf%C3%A9_(x)", "https://user:pw@en.m.wikipedia.org/wiki/WebAssembly?x=1", "https://info.cern.ch/hypertext/WWW/TheProject.html"];
   const planEq = planUrls.every((u) => isDeepStrictEqual(demo.planFetchWithWasm(null, new URL(u).href), demo.planFetchWithWasm(mw, new URL(u).href)));
-  const libArgs = [
-    [{ bookmarks: [["https://a.test", "A2"], ["https://x.test", "X", 9]], history: [["https://h1.test", "H1"]] },
-      { bookmarks: [["https://a.test", "A1"], ["https://b.test", "B1"]], history: [] }, { toggle: ["https://c.test", "C1"], histAdd: ["https://h2.test", "H2"] }, 262112],
-    [null, null, { toggle: ["https://x.test/" + "a".repeat(4005), "T"] }, 262112],
-    [{ bookmarks: [["https://a.test", "A"]], history: [["https://h1.test", "x".repeat(500)], ["https://h2.test", "y".repeat(500)]] }, null, null, 700],
-  ];
+  const libArgs = [[{ bookmarks: [["https://a.test", "A2"], ["https://x.test", "X", 9]], history: [["https://h1.test", "H1"]] }, { bookmarks: [["https://a.test", "A1"], ["https://b.test", "B1"]], history: [] }, { toggle: ["https://c.test", "C1"], histAdd: ["https://h2.test", "H2"] }, 262112], [null, null, { toggle: ["https://x.test/" + "a".repeat(4005), "T"] }, 262112], [{ bookmarks: [["https://a.test", "A"]], history: [["https://h1.test", "x".repeat(500)], ["https://h2.test", "y".repeat(500)]] }, null, null, 700]];
   const libEq = libArgs.every((a) => isDeepStrictEqual(demo.applyLibraryWithFallback(null, ...a), demo.applyLibraryWithFallback(mw, ...a)));
   const dtIn = { kind: "html", os: { version: "18.0", wasm_tier: "4-tier-lazy" }, imgdec_on: true, js_on: false, media_on: true, last_frame_ms: 4.5, frames: [2, 10, 4, 8, 6], meta: { boxes: 12, content_h: 480, console_logs: ["ok"] } };
   const dtEq = isDeepStrictEqual(demo.buildDevtoolsReportWithWasm(null, dtIn), demo.buildDevtoolsReportWithWasm(mw, dtIn));
-  const errOk = [mw, null].every((h) => {
-    const ep = demo.errorPageWithWasm(h, "https://example.com/<q>", "Err & <1>", "Details", "E_42");
-    return ep.includes("Try again") && ep.includes("&lt;q&gt;") && ep.includes("E_42") && !demo.errorPageWithWasm(h, "javascript:alert(1)", "Blocked", "No", "").includes("Try again");
-  });
+  const errOk = [mw, null].every((h) => { const ep = demo.errorPageWithWasm(h, "https://example.com/<q>", "Err & <1>", "Details", "E_42"); return ep.includes("Try again") && ep.includes("&lt;q&gt;") && ep.includes("E_42") && !demo.errorPageWithWasm(h, "javascript:alert(1)", "Blocked", "No", "").includes("Try again"); });
   const badLibOk = mw.withStrings(["{bad", "", ""], (s, i, d) => mw.callJson("browser_media_library_apply_json", [...s, ...i, ...d, 256n, 262112n])).ok === false;
   const dtEmptyOk = mw.withStrings(["{}"], (p) => mw.callJson("browser_media_devtools_report_json", p)).ok === true;
   const omniOk = mw.withStrings([JSON.stringify({ bookmarks: [["https://alien.test", "Alien Docs"]], history: [], tabs: [] }), "webassembly"], (st, q) => mw.callJson("browser_media_omnibox_query_json", [...st, ...q])).some((h) => h.url.includes("WebAssembly"));
@@ -627,7 +606,13 @@ async function runWave2aMediaShellChecks(mw, wav) {
   } finally { globalThis.fetch = origFetch; }
   const demoSrc = fs.readFileSync(path.resolve("examples/alien_browser/web/browser_demo.mjs"), "utf8");
   const srcOk = /function errDoc\(/.test(demoSrc) && !/async function errDoc\(/.test(demoSrc) && /function updateDevtools\(/.test(demoSrc) && !/async function updateDevtools\(/.test(demoSrc) && demoSrc.includes("browser_omnibox_search_json");
-  return { planEq, libEq, dtEq, errOk, badLibOk, dtEmptyOk, omniOk, pcmF32Ok, fetchOk, srcOk };
+  const fa = pmod.encodeOpfsFrame(5, 1, TE.encode("A"), mw), fb = pmod.encodeOpfsFrame(5, 1, TE.encode("B"), mw), badB = new Uint8Array(40);
+  const opfsAbOk = pmod.selectAbSlot(fa, fb, mw)?.slot === "b" && pmod.selectAbSlot(fa, badB, mw)?.slot === "a" && pmod.selectAbSlot(badB, fb, mw)?.slot === "b" && pmod.selectAbSlot(badB, badB, mw) === null;
+  const urlBarEq = [["AML:///Home", "builtin", ""], ["aml://HOM\u00c9", "builtin", ""], ["localhost:8080/a", "direct", "Local"], ["localhost", "", ""], ["hello world", "loading", ""], ["node.js\u3000tutorial", "", ""], ["example.com\u00a0", "", ""], ["\ufeffexample.com", "", ""], ["\x01example.com", "", ""], ["https://example.com/", "direct", ""], ["https://example.com/", "proxy:allorigins", "Ex"], ["http://info.cern.ch/", "direct", ""], ["about:pdf", "builtin", "PDF"], ["file://doc.pdf", "local-pdf", ""], ["  ", "error", ""], ["javascript:alert(1)", "blocked", ""]].every((a) => isDeepStrictEqual(demo.urlBarWithWasm(null, ...a), demo.urlBarWithWasm(mw, ...a)));
+  const rekeyEq = [{ "n:13:798": "alice", "__details:n:13:808": "open", "p:13:810": "secret", pw: "x" }, { "n:1:2": "ok", "n:1:3": "bad\ud800" }, { "n:9:5": "stale", "n:10:5": "fresh" }].every((fv) => isDeepStrictEqual(demo.rekeyFormValsForGen(fv, 15, mw), demo.rekeyFormValsForGen(fv, 15, null))) && isDeepStrictEqual(demo.rekeyFormValsForGen({ "n:1:2": "a" }, -1, mw), {});
+  const streamEq = [["\u0130<p>ok</p><script>evil()</script><scriptx>keep</scriptx><script>a</script\x01>b</script><script>unclosed", "", 0], ["plain <tag> & text", "text/plain; charset=utf-8", 1], ["\u4e2d".repeat(1000) + "<p>hi</p>", "text/plain", 1], ["<p>html</p>", "text/html", 1], ["\uFEFF\uFEFF <!-- c --><svg viewBox='0 0 1 1'></svg>", "application/octet-stream", 2], ["<png>", "image/svg+xml", 2], ["<png>", "image/png", 2]].every(([r, t, m]) => demo.streamPrepWithWasm(mw, r, t, m) === demo.streamPrepWithWasm(null, r, t, m));
+  const streamLinOk = [mw, null].every((h) => ["<script ".repeat(20000), "<script>" + "</scriptX".repeat(10000) + "</script>ok"].every((s) => { const t0 = performance.now(), o = demo.streamPrepWithWasm(h, s, "", 0); return typeof o === "string" && performance.now() - t0 < 500; }));
+  return { planEq, libEq, dtEq, errOk, badLibOk, dtEmptyOk, omniOk, pcmF32Ok, fetchOk, srcOk, opfsAbOk, urlBarEq, rekeyEq, streamEq, streamLinOk };
 }
 
 function runV17V18Special() {
