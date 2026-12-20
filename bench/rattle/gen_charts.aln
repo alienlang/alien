@@ -124,7 +124,7 @@
                       "Queens" "DeltaBlue" "List" "Bounce" "CD" "Havlak" "Json"))
          (rows-svg (render-awfy-rows awfy names 68 pal ""))
          (title (cat "Alien vs Rattle: AWFY 14/14 (" (fmt-dec gm 3) "x Faster Geomean)"))
-         (sub (cat (str wins) " #1 vs Rattle best | " (str wips) " Active WIP until soc (lower ms = better)")))
+         (sub (cat (str wins) " #1 vs Rattle best | " (str wips) " Active WIP (lower ms = better)")))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 402\" width=\"390\" height=\"402\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
       "  <style>\n"
@@ -204,7 +204,7 @@
                al-sh rt-sh (cat (fmt-dec al-sh 2) " ms") (cat (fmt-dec rt-sh 2) " ms") pal))
          (p5 (render-pair-panel 300 "Mesh Ray Tracer (640x480, 8T)" (cat (fmt-dec (f64/ rt-mr al-mr) 2) "x faster") t
                al-mr rt-mr (cat (fmt-dec al-mr 1) " ms") (cat (fmt-dec rt-mr 1) " ms") pal))
-         (foot (cat "Overall (" (str tot) " rows): " (str win) " #1 | " (str tie) " Tie | " (str wip) " Active WIP until soc")))
+         (foot (cat "Overall (" (str tot) " rows): " (str win) " #1 | " (str tie) " Tie | " (str wip) " Active WIP")))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 382\" width=\"390\" height=\"382\" role=\"img\" aria-label=\"Alien vs Rattle: Compiler, Binary Size, Self-Compile and Core Systems\">\n"
       "  <style>\n"

@@ -2,7 +2,7 @@
 
 Cross-language benchmark suite comparing **Alien** (`-O2`, Wave-2 commit `a372248bc0`, native static zero-libc ELF64, Stage-2 == Stage-3 byte-identical fixed point `d4f06f70...`) against **[Rattle](https://github.com/anthropics/rattle)** (`3237c1496b`, `-O3 --whole-program --no-fallback`, Stage-4 == Stage-5 byte-identical fixed point `f33002fb...`), with C (`gcc 11.5.0 -O3 -march=native`, `clang 23.1.3 -O3 -march=native`, `-ffp-contract=off` on AWFY) and Rust (`rustc 1.99.0-nightly -C opt-level=3 -C target-cpu=native`) sanity baselines.
 
-All structured Wave-2 measurements, Phase-1 (`343d56f465`) to Wave-2 (`a372248bc0`) deltas, non-multiplexed hardware counters, native and Wasm32 Pareto binary sizes, startup timings, and self-compile metrics live in [`results.json`](results.json). Following Alien's **sweep-or-ceiling (`soc`)** policy, **every single benchmark row where Alien currently trails Rattle is explicitly marked `Active WIP (optimization in progress)`** with a disassembly- and hardware-counter-verified root cause rather than hidden or labeled as a permanent tradeoff.
+All structured Wave-2 measurements, Phase-1 (`343d56f465`) to Wave-2 (`a372248bc0`) deltas, non-multiplexed hardware counters, native and Wasm32 Pareto binary sizes, startup timings, and self-compile metrics live in [`results.json`](results.json). Following Alien's **sweep-or-ceiling** policy, **every single benchmark row where Alien currently trails Rattle is explicitly marked `Active WIP (optimization in progress)`** with a disassembly- and hardware-counter-verified root cause rather than hidden or labeled as a permanent tradeoff.
 
 ## Strict Fairness & Measurement Discipline
 
