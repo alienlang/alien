@@ -175,12 +175,33 @@
     ((r/Err e) nil)
     ((r/Ok x) (f64< (rel (f64* x area) 0.5787037037037037) 1e-13))))
 
+;; Step positive finite x down by k IEEE-754 ULPs for near-asymptote Prandtl-Meyer inverse checks.
+(def- pm-sub-ulps ((x f64) (k i64)) -> f64
+  (bits->f64 (u64- (f64->bits x) k)))
+
+;; Verify Prandtl-Meyer inverse bracket certification k ULPs below the infinite-Mach limit.
+(def- pm-near-limit-ok ((gam f64) (k i64) (min-m f64)) -> bool
+  (let* ((rk (f64/ (f64- gam 1.0) (f64+ gam 1.0))) (a (f64sqrt rk)) (c2 (f64/ 2.0 (f64+ gam 1.0)))
+         (lim (f64* 1.5707963267948966 (f64/ c2 (f64* a (f64+ 1.0 a)))))
+         (nu (pm-sub-ulps lim k)))
+    (match (g/aero-prandtl-meyer-inv nu gam)
+      ((r/Err _e) nil)
+      ((r/Ok m) (and (f64> m min-m) (f64= (ok (g/aero-prandtl-meyer m gam)) nu))))))
+
 ;; The PM inverse must retain its factored bracket near the asymptote, not just at moderate Mach.
 (def- review-pm () -> bool
   (let ((nu (ok (g/aero-prandtl-meyer 1e6 1.4))))
-    (match (g/aero-prandtl-meyer-inv nu 1.4)
-      ((r/Err e) nil)
-      ((r/Ok x) (and (f64< (rel x 1e6) 1e-9) (f64= (ok (g/aero-prandtl-meyer x 1.4)) nu))))))
+    (and (match (g/aero-prandtl-meyer-inv nu 1.4)
+           ((r/Err e) nil)
+           ((r/Ok x) (and (f64< (rel x 1e6) 1e-9) (f64= (ok (g/aero-prandtl-meyer x 1.4)) nu))))
+         (pm-near-limit-ok 1.01 1 9.0e16)
+         (pm-near-limit-ok 1.01 2 3.2e16)
+         (pm-near-limit-ok 100.0 4 1.6e15)
+         (pm-near-limit-ok 1.01 706870039 7.9e7)
+         (pm-near-limit-ok 50.0 3578529570 1.6e6)
+         (pm-near-limit-ok 100.0 22784588927 2.5e5)
+         (pm-near-limit-ok 1.4 471246693 2.3e7)
+         (pm-near-limit-ok 2.0 1076167 8.3e9))))
 
 ;; Use the independently scaled textbook relation, including the finite Mach-angle correction.
 (def- review-shock ((mach f64) (theta f64) (branch sym)) -> bool
