@@ -2420,7 +2420,8 @@
            (cond
              ((and (equal op "l.tc.load") (equal sn "base") (not (null dn)))
               (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n (put tcv dn 0)))
-             ((and (equal op "l.tc.load") (or (equal sn "arena-base") (equal sn "arena-depth") (equal sn "sandbox")))
+             ((and (equal op "l.tc.load")
+                   (or (equal sn "arena-base") (equal sn "arena-depth") (equal sn "arena-epoch") (equal sn "sandbox")))
               (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))
              ((and (pairp sinfo) (numberp (nth 0 sinfo)) (fx>= (nth 0 sinfo) 0) (fx<= (fx+ (nth 0 sinfo) 8) 4096))
               (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv))

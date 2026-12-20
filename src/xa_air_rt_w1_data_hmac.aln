@@ -340,9 +340,9 @@
   and(!= affine 0)(!= sb 2)(or(and(==(tc-load arena-base)0)(and(u>= dobj(tc-load nursery-start))(u< dobj(
   tc-load nursery-end))))(==(call\"rt_w1d_vec_writable\"dobj)1)))reuse 1)(if(== sb 2)(call-void
   \"rt_w1d_sb_charge\"(+(+ 2(shr(+ hdr_len pt_len)4))($x13 reuse(shr(and(+ dlen 23)-8)6)0))))(if(== reuse 1)
-  (set! obj(-(val->i64 pkt)5))($x9(total(and(+ dlen 23)-8))(set! obj(call\"rt_alloc\"total))($x9(dsrc(-(
-  val->i64 pkt)5))(memcpy(i64->ptr(+ obj 8))(i64->ptr(+ dsrc 8))(- total 8))($x45 obj 0(and($x6 dsrc 0)-5)))
-  ))(let*((res val(i64->val(or obj 5)))($x2 ip(+(+(val->i64 pt)11)(if(== same 1)hdr_len 0))op(+(val->i64 res
+  (set! obj(-(val->i64 pkt)5))($x9(base(and(+ dlen 23)-8))(set! obj(call\"rt_w1d_vec_alloc\"base 248 dlen))(
+  $x9(dsrc(-(val->i64 pkt)5))(if(> base 16)(memcpy(i64->ptr(+ obj 16))(i64->ptr(+ dsrc 16))(- base 16))))))
+  (let*((res val(i64->val(or obj 5)))($x2 ip(+(+(val->i64 pt)11)(if(== same 1)hdr_len 0))op(+(val->i64 res
   )11)rc(call\"rt_w1d_sslot_quic_seal_exec\"suite h pn pn_off pn_len ip pt_len op)))($x11(!= rc 1)($x13 rc(
   call-void\"rt_w1d_sslot_zero_bytes\"(i64->ptr op)(+ hdr_len(+ pt_len 16))))(call-void\"rt_fatal_str\"(data
   \"rt_d_sslot_bad\"))(ret(nil)))(ret res)))))))")
@@ -406,9 +406,9 @@
   \"rt_w1d_vec_writable\"dobj)1)))reuse 1)($x11(or(< pkt_len 21)(> pn_off(- pkt_len 20)))(if(and(== reuse 1)
   (> pkt_len 0))(call-void\"rt_w1d_sslot_zero_bytes\"(i64->ptr(+(val->i64 dst)11))pkt_len))(ret(nil)))(if(==
   sb 2)(call-void\"rt_w1d_sb_charge\"(+(+ 2(shr pkt_len 4))($x13 reuse(shr(and(+ dlen 23)-8)6)0))))(if(==
-  reuse 1)(set! obj(-(val->i64 dst)5))($x9(total(and(+ dlen 23)-8))(set! obj(call\"rt_alloc\"total))($x9(
-  dsrc(-(val->i64 dst)5))(memcpy(i64->ptr(+ obj 8))(i64->ptr(+ dsrc 8))(- total 8))($x45 obj 0(and($x6 dsrc
-  0)-5)))))(let*((res val(i64->val(or obj 5)))($x2 sp(+(val->i64 pkt)11)op(+(val->i64 res)11)rc(call
+  reuse 1)(set! obj(-(val->i64 dst)5))($x9(base(and(+ dlen 23)-8))(set! obj(call\"rt_w1d_vec_alloc\"base 248
+  dlen))($x9(dsrc(-(val->i64 dst)5))(if(> base 16)(memcpy(i64->ptr(+ obj 16))(i64->ptr(+ dsrc 16))(- base 16
+  ))))))(let*((res val(i64->val(or obj 5)))($x2 sp(+(val->i64 pkt)11)op(+(val->i64 res)11)rc(call
   \"rt_w1d_sslot_quic_open_exec\"suite h largest pn_off sp op pkt_len)))($x11(< rc 0)(call-void
   \"rt_fatal_str\"(data\"rt_d_sslot_bad\"))(ret(nil)))($x14(== rc 1)res)(ret(nil)))))))")
     (routine "rt_b_secret_slot_quic_1rtt_open_into" ((dst val) (suite val) (h val) (largest val) (pnoff val) (pkt val) (pktlen val)) val
@@ -483,9 +483,9 @@
   $x9(sb(tc-load sandbox)reuse 0 obj 0 dobj(-(val->i64 dst)5))($x15(and(!= affine 0)(!= sb 2)(or(and(==(
   tc-load arena-base)0)(and(u>= dobj(tc-load nursery-start))(u< dobj(tc-load nursery-end))))(==(call
   \"rt_w1d_vec_writable\"dobj)1)))reuse 1)(if(== sb 2)(call-void\"rt_w1d_sb_charge\"(+ 4($x13 reuse(shr(and(
-  + dlen 23)-8)6)0))))(if(== reuse 1)(set! obj(-(val->i64 dst)5))($x9(total(and(+ dlen 23)-8))(set! obj(call
-  \"rt_alloc\"total))($x9(dsrc(-(val->i64 dst)5))(memcpy(i64->ptr(+ obj 8))(i64->ptr(+ dsrc 8))(- total 8))(
-  $x45 obj 0(and($x6 dsrc 0)-5)))))(let((res val(i64->val(or obj 5))))($x11(<(call\"rt_w1d_sslot_ecb_exec\"
+  + dlen 23)-8)6)0))))(if(== reuse 1)(set! obj(-(val->i64 dst)5))($x9(base(and(+ dlen 23)-8))(set! obj(call
+  \"rt_w1d_vec_alloc\"base 248 dlen))($x9(dsrc(-(val->i64 dst)5))(if(> base 16)(memcpy(i64->ptr(+ obj 16))(
+  i64->ptr(+ dsrc 16))(- base 16))))))(let((res val(i64->val(or obj 5))))($x11(<(call\"rt_w1d_sslot_ecb_exec\"
   alg h(+(val->i64 src)11)(+(val->i64 res)11)olen)0)(call-void\"rt_fatal_str\"(data\"rt_d_sslot_bad\"))(ret(
   nil)))(ret res))))))")
     (routine "rt_b_secret_slot_aes128_ecb_into" ((dst val) (h val) (src val) (olen val)) val

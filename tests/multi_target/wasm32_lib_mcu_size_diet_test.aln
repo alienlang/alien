@@ -649,6 +649,25 @@
        "    assert.notEqual(te.alien_last_error(), 0, `${tag} h_i64 must set alien_last_error`);\n"
        "    assert.ok(readErr(te).includes('Expected integer'), `${tag} h_i64 error message`);\n"
        "  }\n"
+       "  {\n"
+       "    const nb = fs.readFileSync(`${dir}/noar_vec.wasm`);\n"
+       "    parseSections(nb);\n"
+       "    const ne = new WebAssembly.Instance(new WebAssembly.Module(nb), {}).exports;\n"
+       "    assert.ok(ne.memory.buffer.byteLength <= 2 * 65536, `noar_vec compact-TC pages=${ne.memory.buffer.byteLength / 65536}`);\n"
+       "    assert.equal(ne.alien_lib_init(), 0, 'noar_vec init');\n"
+       "    for (let r = 0; r < 4; r++) assert.equal(ne.vec_upd(64n), 157n, `noar_vec vec_upd round ${r}`);\n"
+       "    assert.ok(ne.memory.buffer.byteLength <= 2 * 65536, `noar_vec post-run pages=${ne.memory.buffer.byteLength / 65536}`);\n"
+       "    const vb = fs.readFileSync(`${dir}/vec_alloc_only.wasm`);\n"
+       "    const vnb = fs.readFileSync(`${dir}/vec_alloc_only_named.wasm`);\n"
+       "    const vinfo = parseSections(vnb);\n"
+       "    assert.ok(vinfo.names.includes('rt_w1s_rem_grow_and_push'), 'vec_alloc_only must retain rt_w1s_rem_grow_and_push');\n"
+       "    for (const dead of ['rt_w1s_rem_compact', 'rt_w1s_rem_probe', 'rt_w1s_rem_dedup']) {\n"
+       "      assert.ok(!vinfo.names.includes(dead), `vec_alloc_only leaked ${dead}`);\n"
+       "    }\n"
+       "    const ve = new WebAssembly.Instance(new WebAssembly.Module(vb), {}).exports;\n"
+       "    assert.equal(ve.alien_lib_init(), 0, 'vec_alloc_only init');\n"
+       "    assert.equal(ve.vec_mk_ref(64n), 71n, 'vec_alloc_only vec_mk_ref(64)');\n"
+       "  }\n"
        "}\n"
        "console.log('WASM_DIET_SUITE_OK');\n"))
 
@@ -733,6 +752,35 @@
     "(export-c \"wrapper\" wrapper ((x i64)) -> f64)\n"
     "(export-c \"h_i64\" h ((x i64)) -> i64)\n"))
 
+;; Non-arena affine `!vec` `vec-set` `--lib` fixture verifying 2-page compact-TC on nursery and promoted old-space vectors.
+(def- noar-vec-src () -> str
+  (cat
+    "(def- fill-box ((v !vec) (i i64) (n i64)) -> !vec\n"
+    "  (if (fx>= i n) v (fill-box (vec-set v i (cons i (fx+ i 1))) (fx+ i 1) n)))\n"
+    "(def- churn-box ((n i64) (acc any)) -> any\n"
+    "  (if (fx<= n 0) acc (churn-box (fx- n 1) (cons n acc))))\n"
+    "(def vec-upd ((n i64)) -> i64\n"
+    "  (let* (((v0 !vec) (vec-make n nil))\n"
+    "         (_c (churn-box 800 nil))\n"
+    "         ((v1 !vec) (fill-box v0 0 n))\n"
+    "         ((v2 !vec) (vec-set v1 -1 (cons 99 1)))\n"
+    "         ((v3 !vec) (vec-set v2 0 nil))\n"
+    "         ((v4 !vec) (vec-set v3 0 (cons 7 8)))\n"
+    "         (sh v4)\n"
+    "         (cow (vec-set sh 1 (cons 50 51))))\n"
+    "    (fx+ (int (car (vec-ref sh 1)))\n"
+    "      (fx+ (int (car (vec-ref cow 1)))\n"
+    "        (fx+ (int (car (vec-ref sh 0))) (int (car (vec-ref sh (fx- n 1)))))))))\n"
+    "(export-c \"vec_upd\" vec-upd ((n i64)) -> i64)\n"))
+
+;; Allocation-only `--lib -O2 --wasm-embedded` (`vec-make` + `vec-ref`) control verifying `rt_w1s_rem_compact` is shaken out.
+(def- vec-alloc-only-src () -> str
+  (cat
+    "(def vec-mk-ref ((n i64)) -> i64\n"
+    "  (let ((v (vec-make n (cons 7 n))))\n"
+    "    (fx+ (int (car (vec-ref v 0))) (int (cdr (vec-ref v (fx- n 1)))))))\n"
+    "(export-c \"vec_mk_ref\" vec-mk-ref ((n i64)) -> i64)\n"))
+
 ;; Compile one test case and return updated fail count.
 (def- build-case ((alien str) (label str) (args (list str)) (fail i64)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (cons alien args) "")))
@@ -764,6 +812,8 @@
          (s-hofa (sh/path-join dir "hof_arena.aln"))
          (s-eqa (sh/path-join dir "eq_arena.aln"))
          (s-tcd (sh/path-join dir "tc_dual.aln"))
+         (s-nvec (sh/path-join dir "noar_vec.aln"))
+         (s-vao (sh/path-join dir "vec_alloc_only.aln"))
          (js (sh/path-join dir "verify.mjs"))
          (_w1 (write-file s-leaf (pure-leaf-src)))
          (_w2 (write-file s-mix (mixed-mem-src)))
@@ -787,6 +837,8 @@
          (_w12i (write-file s-hofa (hof-arena-src)))
          (_w12j (write-file s-eqa (eq-arena-src)))
          (_w12k (write-file s-tcd (tc-dual-exp-src)))
+         (_w12l (write-file s-nvec (noar-vec-src)))
+         (_w12m (write-file s-vao (vec-alloc-only-src)))
          (_w13 (write-file js (verify-js)))
          (f0 0)
          (f1 (build-case alien "pure_leaf" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-leaf "--out-obj" (sh/path-join dir "pure_leaf.wasm")) f0))
@@ -827,16 +879,19 @@
          (f22n (build-case alien "eq_arena_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-eqa "--out-obj" (sh/path-join dir "eq_arena_o2.wasm")) f22m))
          (f22o (build-case alien "tc_dual_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o1.wasm")) f22n))
          (f22p (build-case alien "tc_dual_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o2.wasm")) f22o))
+         (f22q (build-case alien "noar_vec" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--wasm-strip" "--wasm-compact" "--wasm-max-pages" "2" "--gc-size" "16384" "--verify-ir" "--file" s-nvec "--out-obj" (sh/path-join dir "noar_vec.wasm")) f22p))
+         (f22r (build-case alien "vec_alloc_only" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" s-vao "--out-obj" (sh/path-join dir "vec_alloc_only.wasm")) f22q))
+         (f22s (build-case alien "vec_alloc_only_named" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--verify-ir" "--file" s-vao "--out-obj" (sh/path-join dir "vec_alloc_only_named.wasm")) f22r))
          (node (sh/which "node"))
          (bun (sh/which "bun"))
          (f23 (cond
-                ((fx> f22p 0) f22p)
-                ((null node) (progn (print "  [SKIP] node not found") f22p))
+                ((fx> f22s 0) f22s)
+                ((null node) (progn (print "  [SKIP] node not found") f22s))
                 (t (let ((r (sh/exec-cmd (list node js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
-                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22p)))))
+                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22s)))))
          (f24 (cond
-                ((fx> f22p 0) f23)
+                ((fx> f22s 0) f23)
                 ((null bun) (progn (print "  [SKIP] bun not found") f23))
                 (t (let ((r (sh/exec-cmd (list bun js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))

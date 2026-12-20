@@ -1,0 +1,367 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for arena-owned old-space / LOS vector in-place writability and COW soundness.
+;; Covers all 6 vector types (f64/i64/i32/f32/u8/vec), outer-heap isolation, nested & sequential arena
+;; epoch separation, boxed-vec write barriers across GC & arena exit, post-escape COW header cleanup,
+;; GC/LOS promotion inside with-arena, aliased vectors, and bulk FBIP mutators.
+
+;; Mutate `nmut` slots of a unique `!f64-vec` in place.
+(def- fill-f64 ((v !f64-vec) (i i64) (nmut i64) (base f64)) -> !f64-vec
+  (if (fx>= i nmut)
+    v
+    (fill-f64 (f64-vec-set v i (f64+ base (f64 i))) (fx+ i 1) nmut base)))
+
+;; Mutate `nmut` slots of an `f64-vec` via auto-FBIP (tests runtime COW guard on outer/wrong-epoch vectors).
+(def- fill-f64-cow ((v f64-vec) (i i64) (nmut i64) (base f64)) -> f64-vec
+  (if (fx>= i nmut)
+    v
+    (fill-f64-cow (f64-vec-set v i (f64+ base (f64 i))) (fx+ i 1) nmut base)))
+
+;; Mutate `nmut` slots of a unique `!i64-vec` in place.
+(def- fill-i64 ((v !i64-vec) (i i64) (nmut i64) (off i64)) -> !i64-vec
+  (if (fx>= i nmut)
+    v
+    (fill-i64 (i64-vec-set v i (fx+ off (fx* i 3))) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of an `i64-vec` via auto-FBIP.
+(def- fill-i64-cow ((v i64-vec) (i i64) (nmut i64) (off i64)) -> i64-vec
+  (if (fx>= i nmut)
+    v
+    (fill-i64-cow (i64-vec-set v i (fx+ off (fx* i 3))) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a unique `!i32-vec` in place.
+(def- fill-i32 ((v !i32-vec) (i i64) (nmut i64) (off i64)) -> !i32-vec
+  (if (fx>= i nmut)
+    v
+    (fill-i32 (i32-vec-set v i (fx+ off i)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of an `i32-vec` via auto-FBIP.
+(def- fill-i32-cow ((v i32-vec) (i i64) (nmut i64) (off i64)) -> i32-vec
+  (if (fx>= i nmut)
+    v
+    (fill-i32-cow (i32-vec-set v i (fx+ off i)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a unique `!f32-vec` in place.
+(def- fill-f32 ((v !f32-vec) (i i64) (nmut i64) (base f64)) -> !f32-vec
+  (if (fx>= i nmut)
+    v
+    (fill-f32 (f32-vec-set v i (f64+ base (f64 i))) (fx+ i 1) nmut base)))
+
+;; Mutate `nmut` slots of an `f32-vec` via auto-FBIP.
+(def- fill-f32-cow ((v f32-vec) (i i64) (nmut i64) (base f64)) -> f32-vec
+  (if (fx>= i nmut)
+    v
+    (fill-f32-cow (f32-vec-set v i (f64+ base (f64 i))) (fx+ i 1) nmut base)))
+
+;; Mutate `nmut` slots of a unique `!u8-vec` in place.
+(def- fill-u8 ((v !u8-vec) (i i64) (nmut i64) (off i64)) -> !u8-vec
+  (if (fx>= i nmut)
+    v
+    (fill-u8 (u8-vec-set v i (fxand (fx+ off i) 255)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a `u8-vec` via auto-FBIP.
+(def- fill-u8-cow ((v u8-vec) (i i64) (nmut i64) (off i64)) -> u8-vec
+  (if (fx>= i nmut)
+    v
+    (fill-u8-cow (u8-vec-set v i (fxand (fx+ off i) 255)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a unique boxed `!vec` with fixnum payloads.
+(def- fill-vec-fx ((v !vec) (i i64) (nmut i64) (off i64)) -> !vec
+  (if (fx>= i nmut)
+    v
+    (fill-vec-fx (vec-set v i (fx+ off i)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a boxed `vec` via auto-FBIP.
+(def- fill-vec-cow ((v vec) (i i64) (nmut i64) (off i64)) -> vec
+  (if (fx>= i nmut)
+    v
+    (fill-vec-cow (vec-set v i (fx+ off i)) (fx+ i 1) nmut off)))
+
+;; Mutate `nmut` slots of a unique boxed `!vec` with freshly allocated nursery pairs/strings.
+(def- fill-vec-heap ((v !vec) (i i64) (nmut i64)) -> !vec
+  (if (fx>= i nmut)
+    v
+    (fill-vec-heap (vec-set v i (cons i (cat "k" (str i)))) (fx+ i 1) nmut)))
+
+;; Repeatedly swap two arena-allocated nursery pairs in an old-space `!vec` to guard against O(stores) rem-set growth.
+(def- swap-vec-slots ((v !vec) (k i64)) -> !vec
+  (if (fx<= k 0)
+    v
+    (let* ((a (vec-ref v 0))
+           (b (vec-ref v 1))
+           ((v1 !vec) (vec-set v 0 b))
+           ((v2 !vec) (vec-set v1 1 a)))
+      (swap-vec-slots v2 (fx- k 1)))))
+
+;; Repeatedly update an old-space `!u8-vec` via 2D string copy and 2D blit (must stay O(n) in-place, never O(n^2)).
+(def- fill-u8-2d ((v !u8-vec) (src u8-vec) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    v
+    (let* (((v1 !u8-vec) (u8-vec-copy-str-2d v (fxand k 511) 16 2 "AB"))
+           ((v2 !u8-vec) (u8-vec-blit-2d v1 (fx+ 1024 (fxand k 511)) 16 src 0 16 2 2)))
+      (fill-u8-2d v2 src (fx- k 1)))))
+
+;; Allocate temporary garbage to force minor/major GC and LOS promotion.
+(def- gc-churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let ((b (u8-vec-make 16384 (fxand k 255))))
+      (gc-churn (fx- k 1) (fx+ acc (u8-vec-ref b 0))))))
+
+;; Verify all 6 large (> 64 KiB) vector types created and mutated inside with-arena stay O(n) and exact.
+(def- test-all-six-in-arena () -> i64
+  (with-arena
+    (let* (((vf !f64-vec) (fill-f64 (f64-vec-make 12000 0.0) 0 800 1.5))
+           ((vi !i64-vec) (fill-i64 (i64-vec-make 12000 0) 0 800 10))
+           ((v3 !i32-vec) (fill-i32 (i32-vec-make 24000 0) 0 800 20))
+           ((v4 !f32-vec) (fill-f32 (f32-vec-make 24000 0.0) 0 800 2.0))
+           ((v8 !u8-vec) (fill-u8 (u8-vec-make 70000 0) 0 800 5))
+           ((vb !vec) (fill-vec-fx (vec-make 12000 0) 0 800 100)))
+      (if (and (= (f64->int (f64-vec-ref vf 799)) 800)
+               (= (f64->int (f64-vec-ref vf 800)) 0)
+               (= (i64-vec-ref vi 799) 2407)
+               (= (i64-vec-ref vi 800) 0)
+               (= (i32-vec-ref v3 799) 819)
+               (= (i32-vec-ref v3 800) 0)
+               (= (f64->int (f32-vec-ref v4 799)) 801)
+               (= (f64->int (f32-vec-ref v4 800)) 0)
+               (= (u8-vec-ref v8 799) (fxand 804 255))
+               (= (u8-vec-ref v8 800) 0)
+               (= (int (vec-ref vb 799)) 899)
+               (= (int (vec-ref vb 800)) 0))
+        1
+        0))))
+
+;; Verify outer-heap / LOS vectors passed into with-arena are never mutated in place, exercising BOTH shared
+;; outer vectors (`of`..`ob`) and outer-heap/LOS affine `!*-vec` (`uf`..`ub` -> `rt_fbip_*_vec_set` -> `rt_w1d_vec_writable`).
+(def- test-outer-cow-isolation () -> i64
+  (let* ((of (f64-vec-make 12000 7.0))
+         (oi (i64-vec-make 12000 11))
+         (o3 (i32-vec-make 24000 13))
+         (o4 (f32-vec-make 24000 3.0))
+         (o8 (u8-vec-make 70000 42))
+         (ob (vec-make 12000 99))
+         ((uf !f64-vec) (f64-vec-make 12000 7.0))
+         ((ui !i64-vec) (i64-vec-make 12000 11))
+         ((u3 !i32-vec) (i32-vec-make 24000 13))
+         ((u4 !f32-vec) (f32-vec-make 24000 3.0))
+         ((u8 !u8-vec) (u8-vec-make 70000 42))
+         ((ub !vec) (vec-make 12000 99))
+         (_c (gc-churn 40 0))
+         (inner-ok
+           (with-arena
+             (let* ((mf (fill-f64-cow of 0 8 100.0))
+                    (mi (fill-i64-cow oi 0 8 200))
+                    (m3 (fill-i32-cow o3 0 8 300))
+                    (m4 (fill-f32-cow o4 0 8 50.0))
+                    (m8 (fill-u8-cow o8 0 8 7))
+                    (mb (fill-vec-cow ob 0 8 500))
+                    (af (fill-f64 uf 0 8 150.0))
+                    (ai (fill-i64 ui 0 8 250))
+                    (a3 (fill-i32 u3 0 8 350))
+                    (a4 (fill-f32 u4 0 8 60.0))
+                    (a8 (fill-u8 u8 0 8 17))
+                    (ab (fill-vec-fx ub 0 8 550)))
+               (if (and (= (f64->int (f64-vec-ref mf 7)) 107)
+                        (= (i64-vec-ref mi 7) 221)
+                        (= (i32-vec-ref m3 7) 307)
+                        (= (f64->int (f32-vec-ref m4 7)) 57)
+                        (= (u8-vec-ref m8 7) 14)
+                        (= (int (vec-ref mb 7)) 507)
+                        (= (f64->int (f64-vec-ref af 7)) 157)
+                        (= (i64-vec-ref ai 7) 271)
+                        (= (i32-vec-ref a3 7) 357)
+                        (= (f64->int (f32-vec-ref a4 7)) 67)
+                        (= (u8-vec-ref a8 7) 24)
+                        (= (int (vec-ref ab 7)) 557))
+                 1
+                 0)))))
+    (if (and (= inner-ok 1)
+             (= (f64->int (f64-vec-ref of 0)) 7)
+             (= (f64->int (f64-vec-ref of 7)) 7)
+             (= (i64-vec-ref oi 0) 11)
+             (= (i64-vec-ref oi 7) 11)
+             (= (i32-vec-ref o3 0) 13)
+             (= (i32-vec-ref o3 7) 13)
+             (= (f64->int (f32-vec-ref o4 0)) 3)
+             (= (f64->int (f32-vec-ref o4 7)) 3)
+             (= (u8-vec-ref o8 0) 42)
+             (= (u8-vec-ref o8 7) 42)
+             (= (int (vec-ref ob 0)) 99)
+             (= (int (vec-ref ob 7)) 99))
+      1
+      0)))
+
+;; Verify nested arenas keep distinct epochs: inner arena cannot clobber outer arena's large vector (including
+;; unique `!f64-vec` passed to an inner arena), and outer arena restores its epoch cleanly after inner exit.
+(def- test-nested-arena-epochs () -> i64
+  (with-arena
+    (let* ((vo (fill-f64-cow (f64-vec-make 12000 1.0) 0 8 10.0))
+           ((vo-u !f64-vec) (fill-f64 (f64-vec-make 12000 2.0) 0 8 20.0))
+           (inner-res
+             (with-arena
+               (let ((vi (fill-f64-cow vo 0 8 500.0)))
+                 (f64->int (f64-vec-ref vi 5)))))
+           (inner-u-res
+             (with-arena
+               (let ((viu (fill-f64 vo-u 0 200 600.0)))
+                 (f64->int (f64-vec-ref viu 199)))))
+           (outer-after-inner (f64->int (f64-vec-ref vo 5)))
+           ((vo-after !f64-vec) (fill-f64 (f64-vec-make 12000 3.0) 0 200 30.0))
+           (vo2 (fill-f64-cow vo 0 8 1000.0)))
+      (if (and (= inner-res 505) (= inner-u-res 799) (= outer-after-inner 15)
+               (= (f64->int (f64-vec-ref vo-after 199)) 229)
+               (= (f64->int (f64-vec-ref vo2 7)) 1007))
+        1
+        0))))
+
+;; Verify sequential arenas receive distinct epochs, and an outer linear `!T` vector moved into with-arena
+;; clones once (never O(n^2)) and then mutates its arena-owned clone in place for all remaining iterations.
+(def- test-sequential-arena-epochs () -> i64
+  (let* ((v1 (with-arena (fill-i64 (i64-vec-make 12000 5) 0 400 10)))
+         (r2 (with-arena
+               (let ((v2 (fill-i64-cow v1 0 8 9000)))
+                 (i64-vec-ref v2 5))))
+         ((ext-f !f64-vec) (f64-vec-make 12000 2.0))
+         ((ext-b !vec) (vec-make 12000 0))
+         (r3 (with-arena
+               (let* ((ef2 (fill-f64 ext-f 0 600 10.0))
+                      (eb2 (fill-vec-fx ext-b 0 600 20)))
+                 (if (and (= (f64->int (f64-vec-ref ef2 599)) 609) (= (int (vec-ref eb2 599)) 619)) 1 0)))))
+    (if (and (= r2 9015) (= (i64-vec-ref v1 5) 25) (= (i64-vec-ref v1 399) 1207) (= (i64-vec-ref v1 400) 5) (= r3 1))
+      1
+      0)))
+
+;; Verify boxed old-space vec inside with-arena preserves freshly allocated nursery pointers across GC and arena exit,
+;; keeps remembered-set growth O(slots) across repeated slot swaps, and produces clean headers after post-escape COW.
+(def- test-boxed-vec-wb-and-escape () -> i64
+  (let* ((escaped
+           (with-arena
+             (let* (((v !vec) (vec-make 12000 nil))
+                    ((v1 !vec) (fill-vec-heap v 0 300))
+                    ((v1s !vec) (swap-vec-slots v1 10000))
+                    (_g (gc-churn 30 0))
+                    (v2 (fill-vec-heap v1s 300 600)))
+               v2)))
+         (_g2 (gc-churn 40 0))
+         (cloned (vec-set escaped 0 (cons 777 "z")))
+         (_g3 (gc-churn 40 0)))
+    (if (and (equal (vec-ref escaped 0) (cons 0 "k0"))
+             (equal (vec-ref escaped 1) (cons 1 "k1"))
+             (equal (vec-ref escaped 299) (cons 299 "k299"))
+             (equal (vec-ref escaped 599) (cons 599 "k599"))
+             (equal (vec-ref cloned 0) (cons 777 "z"))
+             (equal (vec-ref cloned 599) (cons 599 "k599")))
+      1
+      0)))
+
+;; Verify GC and LOS promotion inside with-arena preserves in-place writability and data across repeated collections.
+(def- test-gc-los-promotion-in-arena () -> i64
+  (with-arena
+    (let* (((vf !f64-vec) (f64-vec-make 40000 1.0))
+           ((v8 !u8-vec) (u8-vec-make 300000 3))
+           (_g1 (gc-churn 60 0))
+           ((vf1 !f64-vec) (fill-f64 vf 0 1000 5.0))
+           ((v81 !u8-vec) (fill-u8 v8 0 1000 9))
+           (_g2 (gc-churn 60 0))
+           (vf2 (fill-f64 vf1 1000 2000 5.0))
+           (v82 (fill-u8 v81 1000 2000 9)))
+      (if (and (= (f64->int (f64-vec-ref vf2 0)) 5)
+               (= (f64->int (f64-vec-ref vf2 1999)) 2004)
+               (= (f64->int (f64-vec-ref vf2 2000)) 1)
+               (= (u8-vec-ref v82 0) 9)
+               (= (u8-vec-ref v82 1999) (fxand 2008 255))
+               (= (u8-vec-ref v82 2000) 3))
+        1
+        0))))
+
+;; Verify aliased vectors inside with-arena and bulk FBIP ops (axpy, u8-vec-copy-str, 2D copy/blit, fill) keep COW soundness.
+(def- test-alias-and-bulk-fbip () -> i64
+  (let* ((outer-y (f64-vec-make 12000 2.0))
+         (outer-x (f64-vec-make 12000 3.0))
+         (outer-u (u8-vec-make 70000 65))
+         ((outer-u2d !u8-vec) (u8-vec-make 70000 1))
+         (src2d (u8-vec-make 64 77))
+         (res
+           (with-arena
+             (let* ((a (f64-vec-make 12000 4.0))
+                    (b (f64-vec-set a 10 99.0))
+                    (y1 (f64-vec-axpy 2.0 outer-x outer-y))
+                    (y2 (f64-vec-axpy 1.0 outer-x y1))
+                    (u1 (u8-vec-copy-str outer-u 10 "HELLO"))
+                    (u2 (u8-vec-fill u1 20 5 90))
+                    (u2d (fill-u8-2d outer-u2d src2d 300)))
+               (if (and (= (f64->int (f64-vec-ref a 10)) 4)
+                        (= (f64->int (f64-vec-ref b 10)) 99)
+                        (= (f64->int (f64-vec-ref y2 5)) 11)
+                        (= (u8-vec-ref u2 10) 72)
+                        (= (u8-vec-ref u2 20) 90)
+                        (= (u8-vec-ref u2d 1) 65)
+                        (= (u8-vec-ref u2d 1025) 77))
+                 1
+                 0)))))
+    (if (and (= res 1)
+             (= (f64->int (f64-vec-ref outer-y 5)) 2)
+             (= (u8-vec-ref outer-u 10) 65)
+             (= (u8-vec-ref outer-u 20) 65))
+      1
+      0)))
+
+;; Verify cloning arena-stamped vectors in crypto/PQC/Argon2 runtime routines (`secret-slot-aes128-ecb-into`,
+;; `secret-slot-aead-seal-into`, `i64-vec-ntt`, `i32-vec-argon2-fill-block`) keeps exact GC header == allocation size
+;; and never corrupts an immediately following `victim` object when converted via `bytes-from-tvec` or scanned by GC.
+(def- test-stamped-clone-header-safety () -> i64
+  (let* ((h (secret-slot-from-bytes "0123456789abcdef"))
+         (src (u8-vec-make 16 7))
+         (dst16 (with-arena (vec-append (u8-vec-make 8 0) (u8-vec-make 8 0))))
+         (dst32 (with-arena (vec-append (u8-vec-make 16 0) (u8-vec-make 16 0))))
+         (cloned (secret-slot-aes128-ecb-into dst16 h src 16))
+         (victim (u8-vec-make 16 99))
+         (bstr (bytes-from-tvec cloned 0 16))
+         (sealed (secret-slot-aead-seal-into dst32 1 h "123456789012" "aad" src 16))
+         (victim2 (u8-vec-make 16 88))
+         (bstr2 (bytes-from-tvec sealed 0 32))
+         (ntt-src (with-arena (vec-append (i64-vec-make 128 1) (i64-vec-make 128 2))))
+         (ntt-out (i64-vec-ntt ntt-src 0 0 1))
+         (victim3 (i64-vec-make 16 55))
+         (arg-src (with-arena (vec-append (i32-vec-make 128 3) (i32-vec-make 128 4))))
+         (arg-out (i32-vec-argon2-fill-block arg-src 0 arg-src 0 arg-src 0 0))
+         (victim4 (i32-vec-make 16 44))
+         (_g (gc-churn 30 0))
+         (_w (secret-slot-wipe! h)))
+    (if (and (= (len dst16) 16)
+             (= (len bstr) 16)
+             (= (len victim) 16)
+             (= (u8-vec-ref victim 0) 99)
+             (= (u8-vec-ref victim 15) 99)
+             (= (len bstr2) 32)
+             (= (len victim2) 16)
+             (= (u8-vec-ref victim2 0) 88)
+             (= (len ntt-out) 256)
+             (= (i64-vec-ref victim3 0) 55)
+             (= (i64-vec-ref victim3 15) 55)
+             (= (len arg-out) 256)
+             (= (i32-vec-ref victim4 0) 44)
+             (= (i32-vec-ref victim4 15) 44))
+      1
+      0)))
+
+;; Entrypoint returning an 8-digit decimal bitmask (11111111 when all 8 checks pass).
+(def main () -> i64
+  (let* ((r1 (test-all-six-in-arena))
+         (r2 (test-outer-cow-isolation))
+         (r3 (test-nested-arena-epochs))
+         (r4 (test-sequential-arena-epochs))
+         (r5 (test-boxed-vec-wb-and-escape))
+         (r6 (test-gc-los-promotion-in-arena))
+         (r7 (test-alias-and-bulk-fbip))
+         (r8 (test-stamped-clone-header-safety)))
+    (fx+ (fx* r1 10000000)
+      (fx+ (fx* r2 1000000)
+        (fx+ (fx* r3 100000)
+          (fx+ (fx* r4 10000)
+            (fx+ (fx* r5 1000) (fx+ (fx* r6 100) (fx+ (fx* r7 10) r8)))))))))
+
+;; Standalone CLI wrapper for multi-target x86-64/AArch64/Wasm32 execution.
+(def xa-cli-main () -> i64 (!io)
+  (print (str (main)))
+  0)
