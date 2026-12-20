@@ -33,6 +33,40 @@
   (def samples-len ((sm g/Samples)) -> i64
     (if (samples-ok? sm) (i64-vec-len (g/samples-ts sm)) 0))
 
+  ;; Narrow a fixnum-safe u64 result (< 2^60) to i64 with zero call.rt.
+  (defmacro u64->fx (x)
+    `(let ((uf# ,x)) (if (fixnump uf#) uf# 0)))
+
+  ;; Converts a validated biased u64 timestamp (< 2^58) to signed fixnum i64 with zero call.rt.
+  (defmacro bias-to-fx (b)
+    `(let ((bf# (u64-and ,b 288230376151711743))) (fx- (if (fixnump bf#) bf# 0) 144115188075855872)))
+
+  ;; Reads ts[i] as a raw u64 biased by +2^57 (zero rt_b_i64_vec_ref!; monotonic on [-2^57, 2^57-1]).
+  (defmacro u64-ts-bias (ts i)
+    `(u64+ (u64 (i64-vec-ref ,ts ,i)) 144115188075855872))
+
+  ;; 4x-unrolled bitwise check that every timestamp in ts[i..n) lies in [-2^57, 2^57-1] (0 BigInt calls!).
+  (def- ts-all-fx57? ((ts i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((b0 (u64-ts-bias ts i))
+             (b1 (u64-ts-bias ts (fx+ i 1)))
+             (b2 (u64-ts-bias ts (fx+ i 2)))
+             (b3 (u64-ts-bias ts (fx+ i 3))))
+         (if (u64= (u64-shr (u64-or (u64-or b0 b1) (u64-or b2 b3)) 58) 0)
+           (ts-all-fx57? ts (fx+ i 4) n)
+           nil)))
+      ((fx< i n)
+       (if (u64= (u64-shr (u64-ts-bias ts i) 58) 0) (ts-all-fx57? ts (fx+ i 1) n) nil))
+      (t t)))
+
+  ;; Unboxed fixnum binary search for lower-bound when x and ts[lo..hi) lie in [-2^57, 2^57-1] (zero BigInt calls!).
+  (def- lb-loop-fx ((ts i64-vec) (xb f64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (mb (u64-ts-bias ts mid)))
+        (if (u64< mb (f64->bits xb)) (lb-loop-fx ts xb (fx+ mid 1) hi) (lb-loop-fx ts xb lo mid)))))
+
   ;; Inner binary search for lower-bound on validated [lo..hi).
   (def- lb-loop ((ts i64-vec) (x int) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi) lo
@@ -44,7 +78,20 @@
     (let* ((n (i64-vec-len ts))
            (lo0 (cond ((fx< lo 0) 0) ((fx> lo n) n) (t lo)))
            (hi0 (cond ((fx< hi lo0) lo0) ((fx> hi n) n) (t hi))))
-      (lb-loop ts x lo0 hi0)))
+      (if (and (fx< lo0 hi0) (fixnump x)
+               (let ((xf (fx+ x 0)))
+                 (and (fx= (fxshr (fx+ xf 144115188075855872) 58) 0)
+                      (u64< (u64-ts-bias ts lo0) 288230376151711744)
+                      (u64< (u64-ts-bias ts (fx- hi0 1)) 288230376151711744))))
+        (lb-loop-fx ts (bits->f64 (u64+ (u64 (fx+ x 0)) 144115188075855872)) lo0 hi0)
+        (lb-loop ts x lo0 hi0))))
+
+  ;; Unboxed fixnum binary search for upper-bound when x and ts[lo..hi) lie in [-2^57, 2^57-1] (zero BigInt calls!).
+  (def- ub-loop-fx ((ts i64-vec) (xb f64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (mb (u64-ts-bias ts mid)))
+        (if (u64<= mb (f64->bits xb)) (ub-loop-fx ts xb (fx+ mid 1) hi) (ub-loop-fx ts xb lo mid)))))
 
   ;; Inner binary search for upper-bound on validated [lo..hi).
   (def- ub-loop ((ts i64-vec) (x int) (lo i64) (hi i64)) -> i64
@@ -57,7 +104,13 @@
     (let* ((n (i64-vec-len ts))
            (lo0 (cond ((fx< lo 0) 0) ((fx> lo n) n) (t lo)))
            (hi0 (cond ((fx< hi lo0) lo0) ((fx> hi n) n) (t hi))))
-      (ub-loop ts x lo0 hi0)))
+      (if (and (fx< lo0 hi0) (fixnump x)
+               (let ((xf (fx+ x 0)))
+                 (and (fx= (fxshr (fx+ xf 144115188075855872) 58) 0)
+                      (u64< (u64-ts-bias ts lo0) 288230376151711744)
+                      (u64< (u64-ts-bias ts (fx- hi0 1)) 288230376151711744))))
+        (ub-loop-fx ts (bits->f64 (u64+ (u64 (fx+ x 0)) 144115188075855872)) lo0 hi0)
+        (ub-loop ts x lo0 hi0))))
 
   ;; Copies v[a..b) into out from index i while the elements are fixnums, then through a list.
   (def- iv-copy ((v i64-vec) (a i64) (b i64) (i i64) (out !i64-vec)) -> i64-vec
@@ -694,86 +747,74 @@
   (def- floor-to-fx ((x i64) (size i64)) -> i64
     (let ((r (fxmod x size))) (fx- x (if (fx< r 0) (fx+ r size) r))))
 
-  ;; Zero-boxing single-pass bucket sum + NaN-ignoring max over vs[i..j) writing (sum, max) into reused 2-slot tmp!
-  (def- bkt-sm-into! ((vs f64-vec) (i i64) (j i64) (sum f64) (mx f64) (has-mx bool) (tmp !f64-vec)) -> !f64-vec
-    (if (fx>= i j)
-      (f64-vec-set (f64-vec-set tmp 0 sum) 1 (if has-mx mx (qnan)))
-      (let* ((x (f64-vec-ref vs i)) (ok (f64= x x))
-             (mx2 (if ok (if (or (not has-mx) (f64> x mx)) x mx) mx)))
-        (bkt-sm-into! vs (fx+ i 1) j (f64+ sum x) mx2 (or has-mx ok) tmp))))
+  ;; Finalizes packed rollup vectors (zero-copy when k == cap; runs outside the hot __pwf scan loop).
+  (def- bkt-finish ((k i64) (cap i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
+      -> (values i64 i64-vec i64-vec f64-vec f64-vec)
+    (if (fx= k cap)
+      (values k bs bc ba bm)
+      (values k (iv-slice bs 0 k) (iv-slice bc 0 k) (fv-slice ba 0 k) (fv-slice bm 0 k))))
 
-  ;; Fast NaN-free bucket sum + max over vs[i..j) (compact loop, zero spills, exact left-to-right f64+ order).
-  (def- bkt-sm-fast! ((vs f64-vec) (i i64) (j i64) (sum f64) (mx f64) (tmp !f64-vec)) -> !f64-vec
-    (if (fx>= i j)
-      (f64-vec-set (f64-vec-set tmp 0 sum) 1 mx)
-      (let ((x (f64-vec-ref vs i)))
-        (bkt-sm-fast! vs (fx+ i 1) j (f64+ sum x) (if (f64> x mx) x mx) tmp))))
-
-  ;; 4-param fixnum bucket-end scan checking fixnump inline (returns -1 on BigInt ts, zero ts-fx-bounds pre-scan!).
-  (def- bkt-end-chk ((ts i64-vec) (i i64) (n i64) (lim i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((x (i64-vec-ref ts i)))
-        (cond
-          ((not (fixnump x)) -1)
-          ((fx< (fx+ x 0) lim) (bkt-end-chk ts (fx+ i 1) n lim))
-          (t i)))))
-
-  ;; Cold fallback return helper so bkt-loop-fx has zero inline allocation calls on error paths.
+  ;; Cold fallback return helper so bkt-scan-fx! has zero inline allocation calls on error paths.
   (def- bkt-bail () -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (values -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
 
-  ;; Single-pass zero-boxing fixnum tumbling-bucket rollup with zero-spill 4x-unrolled inner bucket sum+max.
-  (def- bkt-loop-fx ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (size i64) (prev-lim i64) (k i64) (cap i64)
-                     (bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec) (tmp !f64-vec))
-      -> (values i64 i64-vec i64-vec f64-vec f64-vec)
-    (if (fx>= i n)
-      (if (fx= k cap)
-        (values k bs bc ba bm)
-        (values k (iv-slice bs 0 k) (iv-slice bc 0 k) (fv-slice ba 0 k) (fv-slice bm 0 k)))
-      (let ((raw-t (i64-vec-ref ts i)))
-        (if (or (not (fixnump raw-t)) (fx>= k cap)) (bkt-bail)
-          (let ((tcur (fx+ raw-t 0)))
-            (if (not (fx= (fxshr (fx+ tcur 144115188075855872) 58) 0)) (bkt-bail)
-              (let* ((bt (if (and (fx>= tcur prev-lim) (fx< tcur (fx+ prev-lim size))) prev-lim (floor-to-fx tcur size)))
-                     (lim (fx+ bt size))
-                     (j (bkt-end-chk ts (fx+ i 1) n lim)))
-                (if (fx< j 0) (bkt-bail)
-                  (let* ((cnt (fx- j i))
-                         (x0 (f64-vec-ref vs i))
-                         ((tmp1 !f64-vec)
-                          (if (f64= x0 x0)
-                            (bkt-sm-fast! vs (fx+ i 1) j (f64+ 0.0 x0) x0 tmp)
-                            (bkt-sm-into! vs (fx+ i 1) j (f64+ 0.0 x0) 0.0 nil tmp)))
-                         (avg (f64/ (f64-vec-ref tmp1 0) (f64 cnt)))
-                         (mx (f64-vec-ref tmp1 1)))
-                    (bkt-loop-fx ts vs j n size lim (fx+ k 1) cap
-                                 (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
-                                 (f64-vec-set ba k avg) (f64-vec-set bm k mx) tmp1))))))))))
+  ;; Single-pass 100% call-free __pwf tumbling-bucket rollup over validated fx57 timestamps (zero tmp vec, zero call.rt!):
+  ;; uses 1-compare u64 biased bound (< limb, matching bucket-bounds) and packs (k, cnt) into kc.
+  (def- bkt-scan-fx! ((ts i64-vec) (vs f64-vec) (i i64) (size i64) (bt i64) (lim i64)
+                      (kc i64) (sum f64) (mx f64) (limb f64)
+                      (bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
+    (let ((n (i64-vec-len ts))
+          (cap (i64-vec-len bs))
+          (k (fxand kc 268435455))
+          (cnt (fxshr kc 28)))
+      (if (fx>= i n)
+        (if (fx>= k cap)
+          (bkt-bail)
+          (let ((mx-out (if (f64= mx mx) mx (bits->f64 9221120237041090560))))
+            (bkt-finish (fx+ k 1) cap
+                        (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
+                        (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx-out))))
+        (let ((tb (u64-ts-bias ts i))
+              (x (f64-vec-ref vs i)))
+          (cond
+            ((u64< tb (f64->bits limb))
+             (let ((mx2 (if (f64= mx mx) (if (f64> x mx) x mx) x)))
+               (bkt-scan-fx! ts vs (fx+ i 1) size bt lim (fx+ kc 268435456) (f64+ sum x) mx2 limb bs bc ba bm)))
+            ((fx>= k cap) (bkt-bail))
+            (t
+             (let* ((tcur (bias-to-fx tb))
+                    (mx-out (if (f64= mx mx) mx (bits->f64 9221120237041090560)))
+                    (bt2 (if (fx< tcur (fx+ lim size)) lim (floor-to-fx tcur size)))
+                    (lim2 (fx+ bt2 size)))
+               (bkt-scan-fx! ts vs (fx+ i 1) size bt2 lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x
+                             (bits->f64 (u64+ (u64 lim2) 144115188075855872))
+                             (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
+                             (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx-out)))))))))
 
   ;; Single-pass tumbling-bucket rollup computing (values count starts counts avg max) in packed vectors
-  ;; with zero intermediate lists; skips ts-fx-bounds pre-scan and falls back cleanly on BigInt/extreme timestamps.
+  ;; with zero intermediate lists; uses call-free __pwf bkt-scan-fx! whenever all timestamps lie in [-2^57, 2^57-1].
   (def bucket-avg-max ((sm g/Samples) (size int)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (if (or (<= size 0) (not (samples-ok? sm)))
       (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
-      (let* ((ts (g/samples-ts sm)) (vs (g/samples-vals sm)) (n (i64-vec-len ts)))
-        (if (fx= n 0)
-          (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
-          (let ((tfirst (i64-vec-ref ts 0)) (tlast (i64-vec-ref ts (fx- n 1))))
-            (if (and (fixnump size) (> size 0) (<= size 144115188075855872)
-                     (fixnump tfirst) (fixnump tlast)
-                     (fx= (fxshr (fx+ (fx+ tfirst 0) 144115188075855872) 58) 0)
-                     (fx= (fxshr (fx+ (fx+ tlast 0) 144115188075855872) 58) 0))
-              (let* ((sz (fx+ size 0)) (tf (fx+ tfirst 0)) (tl (fx+ tlast 0))
-                     (t0 (floor-to-fx tf sz)) (t1 (floor-to-fx tl sz))
-                     (est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
-                     (cap (if (and (fx> est 0) (fx< est n)) est n)))
-                (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
-                  (bkt-loop-fx ts vs 0 n sz t0 0 cap
-                               (i64-vec-make cap 0) (i64-vec-make cap 0)
-                               (f64-vec-make cap 0.0) (f64-vec-make cap 0.0) (f64-vec-make 2 0.0))
-                  (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size))))
-              (bucket-avg-max-slow sm size)))))))
+      (let* ((ts (g/samples-ts sm))
+             (vs (g/samples-vals sm))
+             (n (i64-vec-len ts)))
+        (cond
+          ((fx= n 0)
+           (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+          ((and (fixnump size) (> size 0) (<= size 144115188075855872) (fx<= n 268435455) (ts-all-fx57? ts 0 n))
+           (let* ((sz (fx+ size 0)) (tf (fx-at ts 0)) (tl (fx-at ts (fx- n 1)))
+                  (t0 (floor-to-fx tf sz)) (t1 (floor-to-fx tl sz))
+                  (est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
+                  (cap (if (and (fx> est 0) (fx< est n)) est n))
+                  (lim0 (fx+ t0 sz)) (x0 (f64-vec-ref vs 0)))
+             (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
+               (bkt-scan-fx! ts vs 1 sz t0 lim0 268435456 (f64+ 0.0 x0) x0
+                             (bits->f64 (u64+ (u64 lim0) 144115188075855872))
+                             (i64-vec-make cap 0) (i64-vec-make cap 0)
+                             (f64-vec-make cap 0.0) (f64-vec-make cap 0.0))
+               (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size)))))
+          (t (bucket-avg-max-slow sm size))))))
 
   ;; Writes avg and max of each bucket of bs into ba/bm from lane k (avoids pulling quantile/introselect into bucket-avg-max).
   (def- bkt-slow-fill ((vs f64-vec) (bs (list (pair int (pair i64 i64)))) (k i64) (ba !f64-vec) (bm !f64-vec))
