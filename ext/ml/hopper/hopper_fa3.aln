@@ -1,0 +1,572 @@
+;;; ext/ml/hopper/hopper_fa3.aln -- Pure-Alien Hopper sm_90a Persistent 3-WG FA3 BF16 & FP8 PTX.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Programmatically emits both zero-spill
+;;; Hopper sm_90a Persistent FlashAttention-3 kernels (D=128, BC=128, 384T, 230,400 B SMEM):
+;;;   * alien_hopper_fa3_bf16_s2q2  (2-stage K/V + 2x Q, double-buf P[32], 4D TMA Store O)
+;;;   * alien_hopper_fa3_fp8_bc128  (4-stage K/V_T + 2-stage V_raw + 2x Q, WG2 XOR V-transpose, double-buf P[16])
+
+(module hopper_fa3
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import hopper_fa3_ops :as fop)
+  (export hopper-fa3-bf16-ptx
+          hopper-fa3-fp8-ptx)
+
+  ;; Emits 8-step BF16 Q@K^T WGMMA (m64n128k16 SS, 2 slabs x 4 k-steps, scale_d=0 on step 0) in O(N).
+  (def- emit-qk-bf16-loop () -> (list str)
+    (pu/cat-lines
+      (list (pu/for-n 8
+                      (lambda ((idx i64))
+                        (let* ((sl (fx/ idx 4))
+                               (ks (fxand idx 3))
+                               (q-off (fx+ (fx* sl 512) (fx* ks 2)))
+                               (k-off (fx+ (fx* sl 1024) (fx* ks 2)))
+                               (sc (if (fx= idx 0) 0 1)))
+                          (list (pu/ins (cat "add.u64 %rddqa, %rddq, " (str q-off)))
+                                (pu/ins (cat "add.u64 %rddkb, %rddk, " (str k-off)))
+                                (h90/wgmma-m64n128-ss nil "%fs" "%rddqa" "%rddkb" sc)))))
+            (list (h90/wgmma-commit)))))
+
+  ;; Emits 8-step BF16 P@V WGMMA (m64n128k16 RS transB=1) using p-pfx[0..31] and %rddv in O(N).
+  (def- emit-pv-bf16-loop ((p-pfx str) (first-sc i64)) -> (list str)
+    (pu/cat-lines
+      (list (pu/for-n 8
+                      (lambda ((ks i64))
+                        (let ((b4 (fx* ks 4))
+                              (sc (if (fx= ks 0) first-sc 1)))
+                          (list (pu/ins (cat "add.u64 %rddvb, %rddv, " (str (fx* ks 128))))
+                                (h90/wgmma-m64n128-rs nil "%fo"
+                                                      (cat p-pfx (str b4)) (cat p-pfx (str (fx+ b4 1)))
+                                                      (cat p-pfx (str (fx+ b4 2))) (cat p-pfx (str (fx+ b4 3)))
+                                                      "%rddvb" sc)))))
+            (list (h90/wgmma-commit)))))
+
+  ;; Emits 4-step FP8 Q@K^T WGMMA (m64n128k32 SS, SW64, Q_SL_SH=256, K_SL_SH=512).
+  (def- emit-qk-fp8 () -> (list str)
+    (list (h90/wgmma-fence)
+          (h90/wgmma-m64n128-ss t "%fs" "%rddq" "%rddk" 0)
+          (pu/ins "add.u64 %rddqa, %rddq, 2") (pu/ins "add.u64 %rddkb, %rddk, 2")
+          (h90/wgmma-m64n128-ss t "%fs" "%rddqa" "%rddkb" 1)
+          (pu/ins "add.u64 %rddqa, %rddq, 256") (pu/ins "add.u64 %rddkb, %rddk, 512")
+          (h90/wgmma-m64n128-ss t "%fs" "%rddqa" "%rddkb" 1)
+          (pu/ins "add.u64 %rddqa, %rddq, 258") (pu/ins "add.u64 %rddkb, %rddk, 514")
+          (h90/wgmma-m64n128-ss t "%fs" "%rddqa" "%rddkb" 1)
+          (h90/wgmma-commit)))
+
+  ;; Emits 4-step FP8 P@V WGMMA (m64n128k32 RS, SW64, VT_H_SH=512) using p-pfx[0..15] and %rddv.
+  (def- emit-pv-fp8 ((p-pfx str) (first-sc i64)) -> (list str)
+    (list (h90/wgmma-fence)
+          (h90/wgmma-m64n128-rs t "%fo" (cat p-pfx "0") (cat p-pfx "1") (cat p-pfx "2") (cat p-pfx "3") "%rddv" first-sc)
+          (pu/ins "add.u64 %rddvb, %rddv, 2")
+          (h90/wgmma-m64n128-rs t "%fo" (cat p-pfx "4") (cat p-pfx "5") (cat p-pfx "6") (cat p-pfx "7") "%rddvb" 1)
+          (pu/ins "add.u64 %rddvb, %rddv, 512")
+          (h90/wgmma-m64n128-rs t "%fo" (cat p-pfx "8") (cat p-pfx "9") (cat p-pfx "10") (cat p-pfx "11") "%rddvb" 1)
+          (pu/ins "add.u64 %rddvb, %rddv, 514")
+          (h90/wgmma-m64n128-rs t "%fo" (cat p-pfx "12") (cat p-pfx "13") (cat p-pfx "14") (cat p-pfx "15") "%rddvb" 1)
+          (h90/wgmma-commit)))
+
+  ;; Zero-initializes %fo0..%fo63.
+  (def- emit-zero-o ((i i64) (acc (list str))) -> (list str)
+    (if (fx>= i 64) acc (emit-zero-o (fx+ i 1) (cons (pu/ins (cat "mov.f32 %fo" (str i) ", 0f00000000")) acc))))
+
+  ;; Emits one ping-pong BF16 iteration (pv-pfx -> P@V, pk-pfx <- softmax(Q@K^T)).
+  (def- emit-bf16-step ((pv-pfx str) (pk-pfx str) (tag str)) -> (list str)
+    (let ((lw1 (cat "L_B1_" tag)) (lw2 (cat "L_B2_" tag)) (lr (cat "L_BR_" tag))
+          (lp1 (cat "L_BP1_" tag)) (lpa (cat "L_BPA_" tag)) (lke (cat "L_BKE_" tag)) (lve (cat "L_BVE_" tag)))
+      (append (pu/il (cat "@%pwg0 bra " lw1 "|bar.sync 2, 256|bra " lw2 "|" lw1 ":|bar.sync 1, 256|" lw2 ":"
+                          "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229440"))
+              (h90/mbar-wait "%rmb" "%rkvph" "%p1" (cat "L_MK_" tag))
+              (pu/il "shl.b32 %rt0, %rstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 65536")
+              (h90/wgmma-desc-const "%rddk" "%rt0" "%rt1" "0x4000004000010000")
+              (list (h90/wgmma-fence))
+              (emit-qk-bf16-loop)
+              (pu/il (cat "setp.le.s32 %p0, %rkt, 1|@%p0 bra " lr))
+              (fop/fa3-rescale-o)
+              (pu/il (cat lr ":|shl.b32 %rt0, %rvstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229456"))
+              (h90/mbar-wait "%rmb" "%rvph" "%p1" (cat "L_MV_" tag))
+              (pu/il "shl.b32 %rt0, %rvstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 131072")
+              (h90/wgmma-desc-const "%rddv" "%rt0" "%rt1" "0x4000004004000000")
+              (pu/il (cat "setp.eq.s32 %p0, %rkt, 1|@%p0 bra " lp1))
+              (list (h90/wgmma-fence))
+              (emit-pv-bf16-loop pv-pfx 1)
+              (list (pu/ins (cat "bra " lpa)) (cat lp1 ":") (h90/wgmma-fence))
+              (emit-pv-bf16-loop pv-pfx 0)
+              (pu/il (cat lpa ":|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256"
+                          "|wgmma.wait_group.sync.aligned 1"
+                          "|@!%pwgt0 bra " lke
+                          "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"
+                          "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|" lke ":"
+                          "|shl.b32 %rk0, %rkt, 7"))
+              (fop/fa3-softmax-pack nil nil pk-pfx (cat "L_SM_" tag))
+              (pu/il (cat "wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra " lve
+                          "|shl.b32 %rt0, %rvstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229488"
+                          "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|" lve ":"
+                          "|mov.s32 %rvstg, %rstg|mov.u32 %rvph, %rkvph"
+                          "|xor.b32 %rstg, %rstg, 1|setp.eq.s32 %p0, %rstg, 0|@%p0 xor.b32 %rkvph, %rkvph, 1")))))
+
+  ;; Emits BF16 FA3 prologue + WG2 TMA producer (Fa3Bf16Layout<2,2>).
+  (def- emit-fa3-bf16-pro () -> (list str)
+    (append (h90/entry-hdr "alien_hopper_fa3_bf16_s2q2"
+                           (list ".param .align 64 .b8 p_tmq[128]" ".param .align 64 .b8 p_tmk[128]"
+                                 ".param .align 64 .b8 p_tmv[128]" ".param .align 64 .b8 p_tmo[128]"
+                                 ".param .u64 p_out" ".param .u64 p_lse" ".param .u64 p_norm"
+                                 ".param .u32 p_b" ".param .u32 p_sq" ".param .u32 p_sk"
+                                 ".param .u32 p_h" ".param .u32 p_hkv" ".param .f32 p_effs"
+                                 ".param .u32 p_caus" ".param .u32 p_utma")
+                           384 t)
+            (pu/il (cat ".reg .pred %p<4>, %pcaus, %pwg0, %pwgt0, %phrun, %plasta, %pl0pos, %pl1pos, %pbad0, %pbad1, %pql0, %pql1, %poal4"
+                        "|.reg .b16 %h<2>"
+                        "|.reg .b32 %rpk<2>, %rpa<32>, %rpb<32>"
+                        "|.reg .u32 %rtid, %rwg, %rwgt, %rsm, %rwarp, %rlane, %rr0, %rr1, %rcsub, %rcsub2"
+                        "|.reg .u32 %rsw0, %rsw1, %rr0_128, %rr1_128, %rwgbar, %rmyepi, %rmb, %rqph, %rkvph, %rvph, %rnwork, %rgrid, %rwidx, %rt<6>"
+                        "|.reg .s32 %rb_n, %rsq, %rsk, %rh_n, %rhkv_n, %rg_gqa, %rnqt, %rutma"
+                        "|.reg .s32 %rew, %rb, %rh, %rhkv, %rqt, %rq0, %rqwg, %rkmax, %rnt, %rkt, %rk0"
+                        "|.reg .s32 %relim0, %relim1, %rqsl, %rqs, %rqiss, %rstg, %rvstg, %rkviss, %repicnt, %rql0, %rql1"
+                        "|.reg .u64 %rdtmq, %rdtmk, %rdtmv, %rdtmo, %rdoptr, %rdlse, %rdnorm, %rddq, %rddk, %rddv, %rddqa, %rddkb, %rddvb"
+                        "|.reg .u64 %rdcsub, %rdcol, %rdlb, %rdo0_b, %rdo1_b, %rdt<2>"
+                        "|.reg .f32 %feffs, %fouts, %fscl2e, %fm0, %fm1, %fl0, %fl1, %fal0, %fal1, %frm0, %frm1, %fnm0, %fnm1"
+                        "|.reg .f32 %fcm0, %fcm1, %fnms0, %fnms1, %frs0, %frs1, %finv0, %finv1, %fsc0, %fsc1, %ft<4>, %fe<8>, %fs<64>, %fo<64>"
+                        "|mov.b64 %rdtmq, p_tmq|cvta.param.u64 %rdtmq, %rdtmq|mov.b64 %rdtmk, p_tmk|cvta.param.u64 %rdtmk, %rdtmk"
+                        "|mov.b64 %rdtmv, p_tmv|cvta.param.u64 %rdtmv, %rdtmv|mov.b64 %rdtmo, p_tmo|cvta.param.u64 %rdtmo, %rdtmo"
+                        "|ld.param.u64 %rdoptr, [p_out]|ld.param.u64 %rdlse, [p_lse]|ld.param.u64 %rdnorm, [p_norm]"
+                        "|ld.param.s32 %rb_n, [p_b]|ld.param.s32 %rsq, [p_sq]|ld.param.s32 %rsk, [p_sk]"
+                        "|ld.param.s32 %rh_n, [p_h]|ld.param.s32 %rhkv_n, [p_hkv]|ld.param.f32 %feffs, [p_effs]"
+                        "|ld.param.s32 %rt0, [p_caus]|ld.param.s32 %rutma, [p_utma]"
+                        "|setp.ne.s32 %pcaus, %rt0, 0|mov.f32 %fouts, 0f3F800000"
+                        "|mov.u32 %rtid, %tid.x|shr.u32 %rwg, %rtid, 7|and.b32 %rwgt, %rtid, 127"
+                        "|setp.eq.u32 %pwg0, %rwg, 0|setp.eq.u32 %pwgt0, %rwgt, 0|mov.u32 %rsm, smem"
+                        "|mov.u32 %rgrid, %nctaid.x|div.s32 %rg_gqa, %rh_n, %rhkv_n"
+                        "|add.u32 %rt0, %rsq, 127|shr.u32 %rnqt, %rt0, 7"
+                        "|mul.lo.s32 %rew, %rb_n, %rh_n|mul.lo.s32 %rew, %rew, %rnqt|mov.b32 %rnwork, %rew"
+                        "|setp.ne.u32 %p0, %rtid, 0|@%p0 bra L_BM_DN"))
+            ;; Init mbarriers at smem + 229376: qf[4](0), qe[4](32), kf[2](64), vf[2](80), ke[2](96), ve[2](112)
+            (pu/il (cat "add.u32 %rt0, %rsm, 229376|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229384|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229392|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229400|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229408|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229416|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229424|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229432|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229440|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229448|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229456|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229464|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229472|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229480|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229488|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229496|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|fence.mbarrier_init.release.cluster|L_BM_DN:|bar.sync 0, 384"
+                        "|setp.eq.u32 %p0, %rwg, 2|@!%p0 bra L_BC"
+                        "|setmaxnreg.dec.sync.aligned.u32 40|@!%pwgt0 bra L_BEXIT"
+                        "|mov.s32 %rqsl, 0|mov.s32 %rqiss, 0|mov.s32 %rstg, 0|mov.s32 %rkviss, 0"
+                        "|mov.u32 %rqph, 0|mov.u32 %rkvph, 0|mov.u32 %rwidx, %ctaid.x"
+                        "|L_BP_W:|setp.ge.u32 %p0, %rwidx, %rnwork|@%p0 bra L_BEXIT"))
+            (fop/fa3-decode-work "L_BPD")
+            (pu/il (cat "shl.b32 %rq0, %rqt, 7|cvt.s64.s32 %rdt0, %rq0|add.s64 %rdt0, %rdt0, 128"
+                        "|cvt.s64.s32 %rdt1, %rsk|min.s64 %rdt0, %rdt1, %rdt0|selp.s64 %rdt0, %rdt0, %rdt1, %pcaus"
+                        "|add.u64 %rdt0, %rdt0, 127|shr.u64 %rdt0, %rdt0, 7|cvt.s32.u64 %rnt, %rdt0"
+                        "|setp.le.s32 %p0, %rnt, 0|@%p0 bra L_BP_WNX"
+                        "|shl.b32 %rqs, %rqsl, 1|setp.lt.s32 %p0, %rqiss, 2|@%p0 bra L_BP_QGO"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229408"))
+            (h90/mbar-wait "%rmb" "%rqph" "%p1" "L_BP_Q0")
+            (pu/il "add.u32 %rmb, %rmb, 8")
+            (h90/mbar-wait "%rmb" "%rqph" "%p1" "L_BP_Q1")
+            (pu/il (cat "L_BP_QGO:|shl.b32 %rt0, %rqsl, 15|add.u32 %rt0, %rsm, %rt0"
+                        "|shl.b32 %rt1, %rqs, 3|add.u32 %rmb, %rsm, %rt1|add.u32 %rmb, %rmb, 229376"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 16384"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmq, {0, %rh, %rq0, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 8192"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmq, {64, %rh, %rq0, %rb}], [%rmb]"
+                        "|add.u32 %rt0, %rt0, 16384|add.u32 %rmb, %rmb, 8|add.s32 %rt2, %rq0, 64"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 16384"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmq, {0, %rh, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 8192"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmq, {64, %rh, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rqiss, %rqiss, 1|min.u32 %rqiss, %rqiss, 4|xor.b32 %rqsl, %rqsl, 1"
+                        "|setp.eq.s32 %p0, %rqsl, 0|setp.gt.s32 %p1, %rqiss, 2|and.pred %p0, %p0, %p1|@%p0 xor.b32 %rqph, %rqph, 1"
+                        "|mov.s32 %rkt, 0|L_BP_K:|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_BP_WNX"
+                        "|setp.lt.s32 %p0, %rkviss, 2|@%p0 bra L_BP_KGO"
+                        "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"))
+            (h90/mbar-wait "%rmb" "%rkvph" "%p1" "L_BP_KE")
+            (pu/il (cat "L_BP_KGO:|shl.b32 %rt0, %rstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 65536"
+                        "|shl.b32 %rt1, %rstg, 3|add.u32 %rmb, %rsm, %rt1|add.u32 %rmb, %rmb, 229440"
+                        "|shl.b32 %rt2, %rkt, 7"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 32768"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmk, {0, %rhkv, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 16384"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmk, {64, %rhkv, %rt2, %rb}], [%rmb]"
+                        "|setp.lt.s32 %p0, %rkviss, 2|@%p0 bra L_BP_VGO"
+                        "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229488"))
+            (h90/mbar-wait "%rmb" "%rkvph" "%p1" "L_BP_VE")
+            (pu/il (cat "L_BP_VGO:|shl.b32 %rt0, %rstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 131072"
+                        "|shl.b32 %rt1, %rstg, 3|add.u32 %rmb, %rsm, %rt1|add.u32 %rmb, %rmb, 229456"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 32768"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmv, {0, %rhkv, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 16384"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmv, {64, %rhkv, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rkviss, %rkviss, 1|min.u32 %rkviss, %rkviss, 4|xor.b32 %rstg, %rstg, 1"
+                        "|setp.eq.s32 %p0, %rstg, 0|setp.gt.s32 %p1, %rkviss, 2|and.pred %p0, %p0, %p1|@%p0 xor.b32 %rkvph, %rkvph, 1"
+                        "|add.s32 %rkt, %rkt, 1|bra L_BP_K"
+                        "|L_BP_WNX:|add.u32 %rwidx, %rwidx, %rgrid|bra L_BP_W"))))
+
+  ;; Emits BF16 FA3 consumer (WG0/WG1, setmaxnreg 232, double-buf P[32], 4D TMA Store).
+  (def- emit-fa3-bf16-cons () -> (list str)
+    (append (pu/il (cat "L_BC:|setmaxnreg.inc.sync.aligned.u32 232"
+                        "|shr.u32 %rwarp, %rwgt, 5|and.b32 %rlane, %rwgt, 31"
+                        "|shl.b32 %rt0, %rwarp, 4|shr.u32 %rt1, %rlane, 2|add.u32 %rr0, %rt0, %rt1|add.u32 %rr1, %rr0, 8"
+                        "|and.b32 %rt0, %rlane, 3|shl.b32 %rcsub, %rt0, 1|shl.b32 %rcsub2, %rcsub, 1|cvt.u64.u32 %rdcsub, %rcsub"
+                        "|and.b32 %rsw0, %rr0, 7|and.b32 %rsw1, %rr1, 7|shl.b32 %rr0_128, %rr0, 7|shl.b32 %rr1_128, %rr1, 7"
+                        "|mul.f32 %fscl2e, %feffs, 0f3FB8AA3B"
+                        "|selp.u32 %rwgbar, 3, 4, %pwg0|add.u32 %rt0, %rsm, 196608|add.u32 %rt1, %rsm, 212992|selp.u32 %rmyepi, %rt0, %rt1, %pwg0"
+                        "|mov.s32 %rqsl, 0|mov.s32 %rstg, 0|mov.s32 %repicnt, 0|mov.u32 %rqph, 0|mov.u32 %rkvph, 0"
+                        "|setp.ne.u32 %phrun, 0, 0|mov.u32 %rwidx, %ctaid.x"
+                        "|L_BC_W:|setp.ge.u32 %p0, %rwidx, %rnwork|@%p0 bra L_BC_DN"))
+            (fop/fa3-decode-work "L_BCD")
+            (pu/il (cat "shl.b32 %rq0, %rqt, 7|shl.b32 %rt0, %rwg, 6|add.s32 %rqwg, %rq0, %rt0"
+                        "|cvt.s64.s32 %rdt0, %rq0|add.s64 %rdt0, %rdt0, 128|cvt.s64.s32 %rdt1, %rsk"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|selp.s64 %rdt0, %rdt0, %rdt1, %pcaus"
+                        "|add.u64 %rdt0, %rdt0, 127|shr.u64 %rdt0, %rdt0, 7|cvt.s32.u64 %rnt, %rdt0"
+                        "|setp.le.s32 %p0, %rnt, 0|@%p0 bra L_BC_WNX"
+                        "|cvt.s64.s32 %rdt0, %rqwg|cvt.s64.u32 %rdcol, %rr0|add.s64 %rdt0, %rdt0, %rdcol|add.s64 %rdt0, %rdt0, 1"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|cvt.s32.s64 %rt0, %rdt0|selp.s32 %relim0, %rt0, %rsk, %pcaus"
+                        "|cvt.s64.s32 %rdt0, %rqwg|cvt.s64.u32 %rdcol, %rr1|add.s64 %rdt0, %rdt0, %rdcol|add.s64 %rdt0, %rdt0, 1"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|cvt.s32.s64 %rt0, %rdt0|selp.s32 %relim1, %rt0, %rsk, %pcaus"
+                        "|shl.b32 %rqs, %rqsl, 1|add.s32 %rqs, %rqs, %rwg"
+                        "|and.pred %p0, %pwg0, %phrun|@%p0 bar.sync 1, 256|setp.eq.u32 %phrun, 0, 0"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229376"))
+            (h90/mbar-wait "%rmb" "%rqph" "%p1" "L_BC_QF")
+            (pu/il "shl.b32 %rt0, %rqsl, 15|shl.b32 %rt1, %rwg, 14|add.u32 %rt0, %rt0, %rt1|add.u32 %rt0, %rsm, %rt0")
+            (h90/wgmma-desc-const "%rddq" "%rt0" "%rt1" "0x4000004000010000")
+            (pu/il "mov.f32 %fm0, 0fFF800000|mov.f32 %fm1, 0fFF800000|mov.f32 %fl0, 0f00000000|mov.f32 %fl1, 0f00000000")
+            (emit-zero-o 0 nil)
+            (pu/il (cat "@!%pwg0 bar.sync 2, 256"
+                        "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229440"))
+            (h90/mbar-wait "%rmb" "%rkvph" "%p1" "L_BC_K0")
+            (pu/il "shl.b32 %rt0, %rstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 65536")
+            (h90/wgmma-desc-const "%rddk" "%rt0" "%rt1" "0x4000004000010000")
+            (list (h90/wgmma-fence))
+            (emit-qk-bf16-loop)
+            (pu/il (cat "wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra L_BC_KE0"
+                        "|shl.b32 %rt0, %rstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_BC_KE0:"
+                        "|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256|mov.s32 %rk0, 0"))
+            (fop/fa3-softmax-pack nil t "%rpa" "L_SM0")
+            (pu/il (cat "mov.s32 %rvstg, %rstg|mov.u32 %rvph, %rkvph"
+                        "|xor.b32 %rstg, %rstg, 1|setp.eq.s32 %p0, %rstg, 0|@%p0 xor.b32 %rkvph, %rkvph, 1"
+                        "|mov.s32 %rkt, 1|setp.eq.u32 %plasta, 0, 0"
+                        "|L_BC_KLP:|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_BC_KDN"))
+            (emit-bf16-step "%rpa" "%rpb" "A")
+            (pu/il "setp.ne.u32 %plasta, 0, 0|add.s32 %rkt, %rkt, 1|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_BC_KDN")
+            (emit-bf16-step "%rpb" "%rpa" "B")
+            (pu/il (cat "setp.eq.u32 %plasta, 0, 0|add.s32 %rkt, %rkt, 1|bra L_BC_KLP"
+                        "|L_BC_KDN:|@!%pwgt0 bra L_BC_QE"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229408"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_BC_QE:"
+                        "|xor.b32 %rqsl, %rqsl, 1|setp.eq.s32 %p0, %rqsl, 0|@%p0 xor.b32 %rqph, %rqph, 1"
+                        "|@%pwg0 bra L_BL1|bar.sync 2, 256|bra L_BL2|L_BL1:|bar.sync 1, 256|L_BL2:"
+                        "|setp.le.s32 %p0, %rnt, 1|@%p0 bra L_BL_NR"))
+            (fop/fa3-rescale-o)
+            (pu/il "L_BL_NR:|shl.b32 %rt0, %rvstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229456")
+            (h90/mbar-wait "%rmb" "%rvph" "%p1" "L_BL_VF")
+            (pu/il "shl.b32 %rt0, %rvstg, 15|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 131072")
+            (h90/wgmma-desc-const "%rddv" "%rt0" "%rt1" "0x4000004004000000")
+            (pu/il "@!%plasta bra L_BL_PB|setp.eq.s32 %p0, %rnt, 1|@%p0 bra L_BL_PA0")
+            (list (h90/wgmma-fence))
+            (emit-pv-bf16-loop "%rpa" 1)
+            (list (pu/ins "bra L_BL_PD") "L_BL_PA0:" (h90/wgmma-fence))
+            (emit-pv-bf16-loop "%rpa" 0)
+            (list (pu/ins "bra L_BL_PD") "L_BL_PB:" (h90/wgmma-fence))
+            (emit-pv-bf16-loop "%rpb" 1)
+            (pu/il (cat "L_BL_PD:|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256"
+                        "|wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra L_BL_VE"
+                        "|shl.b32 %rt0, %rvstg, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229488"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_BL_VE:"))
+            (fop/fa3-store-o t nil)
+            (pu/il (cat "L_BC_WNX:|add.u32 %rwidx, %rwidx, %rgrid|bra L_BC_W"
+                        "|L_BC_DN:|setp.gt.s32 %p0, %repicnt, 0|and.pred %p0, %p0, %pwgt0|@!%p0 bra L_BEXIT"
+                        "|cp.async.bulk.wait_group.read 0|L_BEXIT:|ret|}"))))
+
+  ;; Emits 128-thread WG2 zero-bank-conflict diagonal-XOR FP8 V-transpose (kh=0..1, j=0..3) in O(N).
+  (def- emit-vtr-loop () -> (list str)
+    (pu/for-n 8
+              (lambda ((idx i64))
+                (let* ((kh (fx/ idx 4))
+                       (j (fxand idx 3))
+                       (vr-kh (fx* kh 4096))
+                       (vt-kh (fx* kh 8192)))
+                  (pu/il (cat "shl.b32 %rt0, %rwarp, 2|add.u32 %rt0, %rt0, " (str j)
+                              "|xor.b32 %rt0, %rt0, %rdglo"
+                              "|shr.u32 %rt1, %rt0, 2|and.b32 %rt2, %rt0, 3"
+                              "|shl.b32 %rt3, %rt1, 10|shl.b32 %rt4, %rt2, 7"
+                              "|add.u32 %rt3, %rt3, %rt4|add.u32 %rt3, %rt3, %rvrb|add.u32 %rt3, %rt3, " (str vr-kh)
+                              "|ld.shared.b32 %rv0, [%rt3]|ld.shared.b32 %rv1, [%rt3+64]"
+                              "|ld.shared.b32 %rv2, [%rt3+512]|ld.shared.b32 %rv3, [%rt3+576]"
+                              "|prmt.b32 %rp0, %rv0, %rv1, 0x5140|prmt.b32 %rp1, %rv2, %rv3, 0x5140"
+                              "|prmt.b32 %rp2, %rv0, %rv1, 0x7362|prmt.b32 %rp3, %rv2, %rv3, 0x7362"
+                              "|shl.b32 %rt2, %rt2, 2"
+                              "|xor.b32 %rt4, %rswe, %rt1|shl.b32 %rt4, %rt4, 4|add.u32 %rt4, %rt4, %rt2"
+                              "|add.u32 %rt4, %rt4, %rvtb|add.u32 %rt4, %rt4, " (str vt-kh)
+                              "|prmt.b32 %rt5, %rp0, %rp1, 0x5410|st.shared.b32 [%rt4], %rt5"
+                              "|prmt.b32 %rt5, %rp0, %rp1, 0x7632|st.shared.b32 [%rt4+64], %rt5"
+                              "|xor.b32 %rt4, %rswo, %rt1|shl.b32 %rt4, %rt4, 4|add.u32 %rt4, %rt4, %rt2"
+                              "|add.u32 %rt4, %rt4, %rvtb|add.u32 %rt4, %rt4, " (str vt-kh)
+                              "|prmt.b32 %rt5, %rp2, %rp3, 0x5410|st.shared.b32 [%rt4+128], %rt5"
+                              "|prmt.b32 %rt5, %rp2, %rp3, 0x7632|st.shared.b32 [%rt4+192], %rt5"))))))
+
+  ;; Emits FP8 producer helper: issues one K + V_raw TMA 4D load at row reg row-r, advancing ring counter %rkvg.
+  (def- emit-fp8-issue-kv ((row-r str) (tag str)) -> (list str)
+    (let ((lk (cat "L_FK_" tag)) (lv (cat "L_FV_" tag)))
+      (append (pu/il (cat "and.b32 %rt0, %rkvg, 3|setp.lt.s32 %p0, %rkvg, 4|@%p0 bra " lk
+                          "|sub.s32 %rt1, %rkvg, 4|shr.u32 %rt1, %rt1, 2|and.b32 %rt1, %rt1, 1"
+                          "|shl.b32 %rt2, %rt0, 3|add.u32 %rmb, %rsm, %rt2|add.u32 %rmb, %rmb, 229504"))
+              (h90/mbar-wait "%rmb" "%rt1" "%p1" (cat "L_FKE_" tag))
+              (pu/il (cat lk ":|shl.b32 %rt1, %rt0, 14|add.u32 %rt1, %rsm, %rt1|add.u32 %rt1, %rt1, 32768"
+                          "|shl.b32 %rt2, %rt0, 3|add.u32 %rmb, %rsm, %rt2|add.u32 %rmb, %rmb, 229440"
+                          "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 16384"
+                          "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt1], [%rdtmk, {0, %rhkv, " row-r ", %rb}], [%rmb]"
+                          "|add.u32 %rt3, %rt1, 8192"
+                          "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmk, {64, %rhkv, " row-r ", %rb}], [%rmb]"
+                          "|and.b32 %rt0, %rkvg, 1|setp.lt.s32 %p0, %rkvg, 2|@%p0 bra " lv
+                          "|sub.s32 %rt1, %rkvg, 2|shr.u32 %rt1, %rt1, 1|and.b32 %rt1, %rt1, 1"
+                          "|shl.b32 %rt2, %rt0, 3|add.u32 %rmb, %rsm, %rt2|add.u32 %rmb, %rmb, 229584"))
+              (h90/mbar-wait "%rmb" "%rt1" "%p1" (cat "L_FVE_" tag))
+              (pu/il (cat lv ":|shl.b32 %rt1, %rt0, 14|add.u32 %rt1, %rsm, %rt1|add.u32 %rt1, %rt1, 163840"
+                          "|shl.b32 %rt2, %rt0, 3|add.u32 %rmb, %rsm, %rt2|add.u32 %rmb, %rmb, 229568"
+                          "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 16384"
+                          "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt1], [%rdtmv, {0, %rhkv, " row-r ", %rb}], [%rmb]"
+                          "|add.u32 %rt3, %rt1, 8192"
+                          "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmv, {64, %rhkv, " row-r ", %rb}], [%rmb]"
+                          "|add.u32 %rkvg, %rkvg, 1|setp.eq.u32 %p0, %rkvg, 12|@%p0 mov.u32 %rkvg, 4")))))
+
+  ;; Emits one ping-pong FP8 consumer step (pv-pfx -> P@V, pk-pfx <- softmax(Q@K^T), rescale O after wait<0>).
+  (def- emit-fp8-step ((pv-pfx str) (pk-pfx str) (tag str)) -> (list str)
+    (let ((lw1 (cat "L_F1_" tag)) (lw2 (cat "L_F2_" tag)) (lp1 (cat "L_FP1_" tag))
+          (lpa (cat "L_FPA_" tag)) (lke (cat "L_FKE2_" tag)) (lve (cat "L_FVE2_" tag)))
+      (append (pu/il (cat "@%pwg0 bra " lw1 "|bar.sync 2, 256|bra " lw2 "|" lw1 ":|bar.sync 1, 256|" lw2 ":"
+                          "|and.b32 %rks, %rkvg, 3|and.b32 %rvs, %rpkv, 3"
+                          "|shr.u32 %rt1, %rkvg, 2|and.b32 %rt1, %rt1, 1"
+                          "|shl.b32 %rt0, %rks, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229440"))
+              (h90/mbar-wait "%rmb" "%rt1" "%p1" (cat "L_FMK_" tag))
+              (pu/il "shl.b32 %rt0, %rks, 14|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 32768")
+              (h90/wgmma-desc-const "%rddk" "%rt0" "%rt1" "0x8000002000010000")
+              (emit-qk-fp8)
+              (pu/il (cat "shr.u32 %rt1, %rpkv, 2|and.b32 %rt1, %rt1, 1"
+                          "|shl.b32 %rt0, %rvs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"))
+              (h90/mbar-wait "%rmb" "%rt1" "%p1" (cat "L_FMV_" tag))
+              (pu/il "shl.b32 %rt0, %rvs, 14|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 98304")
+              (h90/wgmma-desc-const "%rddv" "%rt0" "%rt1" "0x8000002000010000")
+              (pu/il (cat "setp.eq.s32 %p0, %rkt, 1|@%p0 bra " lp1))
+              (emit-pv-fp8 pv-pfx 1)
+              (list (pu/ins (cat "bra " lpa)) (cat lp1 ":"))
+              (emit-pv-fp8 pv-pfx 0)
+              (pu/il (cat lpa ":|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256"
+                          "|wgmma.wait_group.sync.aligned 1|@!%pwgt0 bra " lke
+                          "|shl.b32 %rt0, %rks, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229504"
+                          "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|" lke ":|shl.b32 %rk0, %rkt, 7"))
+              (fop/fa3-softmax-pack t nil pk-pfx (cat "L_FSM_" tag))
+              (pu/il (cat "wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra " lve
+                          "|shl.b32 %rt0, %rvs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229536"
+                          "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|" lve ":"))
+              (fop/fa3-rescale-o)
+              (pu/il "mov.s32 %rpkv, %rkvg|add.u32 %rkvg, %rkvg, 1|setp.eq.u32 %p0, %rkvg, 12|@%p0 mov.u32 %rkvg, 4"))))
+
+  ;; Emits FP8 FA3 prologue + WG2 TMA+transpose producer (Fa3Fp8Layout).
+  (def- emit-fa3-fp8-pro () -> (list str)
+    (append (h90/entry-hdr "alien_hopper_fa3_fp8_bc128"
+                           (list ".param .align 64 .b8 p_tmq[128]" ".param .align 64 .b8 p_tmk[128]"
+                                 ".param .align 64 .b8 p_tmv[128]" ".param .align 64 .b8 p_tmo[128]"
+                                 ".param .u64 p_out" ".param .u64 p_lse"
+                                 ".param .u32 p_b" ".param .u32 p_sq" ".param .u32 p_sk"
+                                 ".param .u32 p_h" ".param .u32 p_hkv" ".param .f32 p_effs"
+                                 ".param .f32 p_outs" ".param .u32 p_caus" ".param .u32 p_utma")
+                           384 t)
+            (pu/il (cat ".reg .pred %p<4>, %pcaus, %pwg0, %pwgt0, %phrun, %plasta, %pl0pos, %pl1pos, %pbad0, %pbad1, %pql0, %pql1, %poal4"
+                        "|.reg .b16 %h<2>"
+                        "|.reg .b32 %rpk<2>, %rv<4>, %rp<4>, %rpa<16>, %rpb<16>"
+                        "|.reg .u32 %rtid, %rwg, %rwgt, %rsm, %rwarp, %rlane, %rr0, %rr1, %rcsub, %rcsub2"
+                        "|.reg .u32 %rsw0, %rsw1, %rr0_128, %rr1_128, %rwgbar, %rmyepi, %rmb, %rdglo, %rswe, %rswo, %rvrb, %rvtb, %rnwork, %rgrid, %rwidx, %rt<6>"
+                        "|.reg .s32 %rb_n, %rsq, %rsk, %rh_n, %rhkv_n, %rg_gqa, %rnqt, %rutma"
+                        "|.reg .s32 %rew, %rb, %rh, %rhkv, %rqt, %rq0, %rqwg, %rkmax, %rnt, %rkt, %rk0, %rkrow"
+                        "|.reg .s32 %relim0, %relim1, %rqg, %rkvg, %rpkv, %rtrg, %rqsl, %rqs, %rks, %rvs, %rtv, %rts, %repicnt, %rql0, %rql1"
+                        "|.reg .u64 %rdtmq, %rdtmk, %rdtmv, %rdtmo, %rdoptr, %rdlse, %rddq, %rddk, %rddv, %rddqa, %rddkb, %rddvb"
+                        "|.reg .u64 %rdcsub, %rdcol, %rdlb, %rdo0_b, %rdo1_b, %rdt<2>"
+                        "|.reg .f32 %feffs, %fouts, %fscl2e, %fm0, %fm1, %fl0, %fl1, %fal0, %fal1, %frm0, %frm1, %fnm0, %fnm1"
+                        "|.reg .f32 %fcm0, %fcm1, %fnms0, %fnms1, %frs0, %frs1, %finv0, %finv1, %fsc0, %fsc1, %ft<4>, %fe<8>, %fs<64>, %fo<64>"
+                        "|mov.b64 %rdtmq, p_tmq|cvta.param.u64 %rdtmq, %rdtmq|mov.b64 %rdtmk, p_tmk|cvta.param.u64 %rdtmk, %rdtmk"
+                        "|mov.b64 %rdtmv, p_tmv|cvta.param.u64 %rdtmv, %rdtmv|mov.b64 %rdtmo, p_tmo|cvta.param.u64 %rdtmo, %rdtmo"
+                        "|ld.param.u64 %rdoptr, [p_out]|ld.param.u64 %rdlse, [p_lse]"
+                        "|ld.param.s32 %rb_n, [p_b]|ld.param.s32 %rsq, [p_sq]|ld.param.s32 %rsk, [p_sk]"
+                        "|ld.param.s32 %rh_n, [p_h]|ld.param.s32 %rhkv_n, [p_hkv]|ld.param.f32 %feffs, [p_effs]"
+                        "|ld.param.f32 %fouts, [p_outs]|ld.param.s32 %rt0, [p_caus]|ld.param.s32 %rutma, [p_utma]"
+                        "|setp.ne.s32 %pcaus, %rt0, 0|mov.u32 %rtid, %tid.x|shr.u32 %rwg, %rtid, 7|and.b32 %rwgt, %rtid, 127"
+                        "|setp.eq.u32 %pwg0, %rwg, 0|setp.eq.u32 %pwgt0, %rwgt, 0|mov.u32 %rsm, smem"
+                        "|mov.u32 %rgrid, %nctaid.x|div.s32 %rg_gqa, %rh_n, %rhkv_n"
+                        "|add.u32 %rt0, %rsq, 127|shr.u32 %rnqt, %rt0, 7"
+                        "|mul.lo.s32 %rew, %rb_n, %rh_n|mul.lo.s32 %rew, %rew, %rnqt|mov.b32 %rnwork, %rew"
+                        "|setp.ne.u32 %p0, %rtid, 0|@%p0 bra L_FM_DN"))
+            ;; Init 28 mbarriers at smem+229376: qf[4](0), qe[4](32), kf[4](64), vf[4](96,128T), ke[4](128,2), ve[4](160,2), vrf[2](192,1), vre[2](208,128T)
+            (pu/il (cat "add.u32 %rt0, %rsm, 229376|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229384|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229392|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229400|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229408|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229416|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229424|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229432|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229440|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229448|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229456|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229464|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229472|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|add.u32 %rt0, %rsm, 229480|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|add.u32 %rt0, %rsm, 229488|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|add.u32 %rt0, %rsm, 229496|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|add.u32 %rt0, %rsm, 229504|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229512|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229520|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229528|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229536|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229544|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229552|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229560|mbarrier.init.shared::cta.b64 [%rt0], 2"
+                        "|add.u32 %rt0, %rsm, 229568|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229576|mbarrier.init.shared::cta.b64 [%rt0], 1"
+                        "|add.u32 %rt0, %rsm, 229584|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|add.u32 %rt0, %rsm, 229592|mbarrier.init.shared::cta.b64 [%rt0], 128"
+                        "|fence.mbarrier_init.release.cluster|L_FM_DN:|bar.sync 0, 384"
+                        "|setp.eq.u32 %p0, %rwg, 2|@!%p0 bra L_FC"
+                        "|setmaxnreg.dec.sync.aligned.u32 56"
+                        "|and.b32 %rdglo, %rwgt, 15|shr.u32 %rwarp, %rwgt, 5"
+                        "|and.b32 %rt0, %rdglo, 1|shl.b32 %rswe, %rt0, 1|or.b32 %rswo, %rswe, 1"
+                        "|mov.s32 %rqg, 0|mov.s32 %rkvg, 0|mov.s32 %rtrg, 0|mov.u32 %rwidx, %ctaid.x"
+                        "|L_FP_W:|setp.ge.u32 %p0, %rwidx, %rnwork|@%p0 bra L_FEXIT"))
+            (fop/fa3-decode-work "L_FPD")
+            (pu/il (cat "shl.b32 %rq0, %rqt, 7|cvt.s64.s32 %rdt0, %rq0|add.s64 %rdt0, %rdt0, 128"
+                        "|cvt.s64.s32 %rdt1, %rsk|min.s64 %rdt0, %rdt1, %rdt0|selp.s64 %rdt0, %rdt0, %rdt1, %pcaus"
+                        "|add.u64 %rdt0, %rdt0, 127|shr.u64 %rdt0, %rdt0, 7|cvt.s32.u64 %rnt, %rdt0"
+                        "|setp.le.s32 %p0, %rnt, 0|@%p0 bra L_FP_WNX"
+                        "|@!%pwgt0 bra L_FP_KL0"
+                        "|and.b32 %rqsl, %rqg, 1|shl.b32 %rqs, %rqsl, 1|setp.lt.s32 %p0, %rqg, 2|@%p0 bra L_FP_QGO"
+                        "|sub.s32 %rt1, %rqg, 2|shr.u32 %rt1, %rt1, 1|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229408"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FP_Q0")
+            (pu/il "add.u32 %rmb, %rmb, 8")
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FP_Q1")
+            (pu/il (cat "L_FP_QGO:|shl.b32 %rt0, %rqsl, 14|add.u32 %rt0, %rsm, %rt0"
+                        "|shl.b32 %rt1, %rqs, 3|add.u32 %rmb, %rsm, %rt1|add.u32 %rmb, %rmb, 229376"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 8192"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmq, {0, %rh, %rq0, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 4096"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmq, {64, %rh, %rq0, %rb}], [%rmb]"
+                        "|add.u32 %rt0, %rt0, 8192|add.u32 %rmb, %rmb, 8|add.s32 %rt2, %rq0, 64"
+                        "|mbarrier.arrive.expect_tx.shared::cta.b64 _, [%rmb], 8192"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt0], [%rdtmq, {0, %rh, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rt3, %rt0, 4096"
+                        "|cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%rt3], [%rdtmq, {64, %rh, %rt2, %rb}], [%rmb]"
+                        "|add.u32 %rqg, %rqg, 1|setp.eq.u32 %p0, %rqg, 12|@%p0 mov.u32 %rqg, 4|mov.s32 %rkrow, 0"))
+            (emit-fp8-issue-kv "%rkrow" "0")
+            (pu/il (cat "L_FP_KL0:|mov.s32 %rkt, 0|L_FP_K:|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_FP_WNX"
+                        "|add.s32 %rt0, %rkt, 1|setp.lt.s32 %p0, %rt0, %rnt|and.pred %p0, %p0, %pwgt0|@!%p0 bra L_FP_TR"
+                        "|shl.b32 %rkrow, %rt0, 7"))
+            (emit-fp8-issue-kv "%rkrow" "N")
+            (pu/il (cat "L_FP_TR:|and.b32 %rtv, %rtrg, 1|and.b32 %rts, %rtrg, 3"
+                        "|shr.u32 %rt1, %rtrg, 1|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rtv, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229568"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FP_VRF")
+            (pu/il (cat "setp.lt.s32 %p0, %rtrg, 4|@%p0 bra L_FP_TRGO"
+                        "|sub.s32 %rt1, %rtrg, 4|shr.u32 %rt1, %rt1, 2|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rts, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229536"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FP_VE2")
+            (pu/il (cat "L_FP_TRGO:|shr.u32 %rt0, %rwgt, 4|and.b32 %rt0, %rt0, 1"
+                        "|shl.b32 %rt1, %rt0, 13|shl.b32 %rt2, %rdglo, 2|add.u32 %rvrb, %rt1, %rt2"
+                        "|shl.b32 %rt3, %rtv, 14|add.u32 %rvrb, %rvrb, %rt3|add.u32 %rvrb, %rvrb, %rsm|add.u32 %rvrb, %rvrb, 163840"
+                        "|shl.b32 %rt1, %rt0, 4|or.b32 %rt1, %rt1, %rdglo|shl.b32 %rt1, %rt1, 8"
+                        "|shl.b32 %rt3, %rts, 14|add.u32 %rvtb, %rt1, %rt3|add.u32 %rvtb, %rvtb, %rsm|add.u32 %rvtb, %rvtb, 98304"))
+            (emit-vtr-loop)
+            (pu/il (cat "shl.b32 %rt0, %rtv, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229584"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|fence.proxy.async.shared::cta"
+                        "|shl.b32 %rt0, %rts, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]"
+                        "|add.u32 %rtrg, %rtrg, 1|setp.eq.u32 %p0, %rtrg, 12|@%p0 mov.u32 %rtrg, 4|add.s32 %rkt, %rkt, 1|bra L_FP_K"
+                        "|L_FP_WNX:|add.u32 %rwidx, %rwidx, %rgrid|bra L_FP_W"))))
+
+  ;; Emits FP8 FA3 consumer (WG0/WG1, setmaxnreg 224, SW64, double-buf P[16], 4D TMA Store).
+  (def- emit-fa3-fp8-cons () -> (list str)
+    (append (pu/il (cat "L_FC:|setmaxnreg.inc.sync.aligned.u32 224"
+                        "|shr.u32 %rwarp, %rwgt, 5|and.b32 %rlane, %rwgt, 31"
+                        "|shl.b32 %rt0, %rwarp, 4|shr.u32 %rt1, %rlane, 2|add.u32 %rr0, %rt0, %rt1|add.u32 %rr1, %rr0, 8"
+                        "|and.b32 %rt0, %rlane, 3|shl.b32 %rcsub, %rt0, 1|shl.b32 %rcsub2, %rcsub, 1|cvt.u64.u32 %rdcsub, %rcsub"
+                        "|and.b32 %rsw0, %rr0, 7|and.b32 %rsw1, %rr1, 7|shl.b32 %rr0_128, %rr0, 7|shl.b32 %rr1_128, %rr1, 7"
+                        "|mul.f32 %fscl2e, %feffs, 0f3FB8AA3B"
+                        "|selp.u32 %rwgbar, 3, 4, %pwg0|add.u32 %rt0, %rsm, 196608|add.u32 %rt1, %rsm, 212992|selp.u32 %rmyepi, %rt0, %rt1, %pwg0"
+                        "|mov.s32 %rqg, 0|mov.s32 %rkvg, 0|mov.s32 %repicnt, 0|setp.ne.u32 %phrun, 0, 0|mov.u32 %rwidx, %ctaid.x"
+                        "|L_FC_W:|setp.ge.u32 %p0, %rwidx, %rnwork|@%p0 bra L_FC_DN"))
+            (fop/fa3-decode-work "L_FCD")
+            (pu/il (cat "shl.b32 %rq0, %rqt, 7|shl.b32 %rt0, %rwg, 6|add.s32 %rqwg, %rq0, %rt0"
+                        "|cvt.s64.s32 %rdt0, %rq0|add.s64 %rdt0, %rdt0, 128|cvt.s64.s32 %rdt1, %rsk"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|selp.s64 %rdt0, %rdt0, %rdt1, %pcaus"
+                        "|add.u64 %rdt0, %rdt0, 127|shr.u64 %rdt0, %rdt0, 7|cvt.s32.u64 %rnt, %rdt0"
+                        "|setp.le.s32 %p0, %rnt, 0|@%p0 bra L_FC_WNX"
+                        "|cvt.s64.s32 %rdt0, %rqwg|cvt.s64.u32 %rdcol, %rr0|add.s64 %rdt0, %rdt0, %rdcol|add.s64 %rdt0, %rdt0, 1"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|cvt.s32.s64 %rt0, %rdt0|selp.s32 %relim0, %rt0, %rsk, %pcaus"
+                        "|cvt.s64.s32 %rdt0, %rqwg|cvt.s64.u32 %rdcol, %rr1|add.s64 %rdt0, %rdt0, %rdcol|add.s64 %rdt0, %rdt0, 1"
+                        "|min.s64 %rdt0, %rdt1, %rdt0|cvt.s32.s64 %rt0, %rdt0|selp.s32 %relim1, %rt0, %rsk, %pcaus"
+                        "|and.b32 %rqsl, %rqg, 1|shl.b32 %rqs, %rqsl, 1|add.s32 %rqs, %rqs, %rwg"
+                        "|and.pred %p0, %pwg0, %phrun|@%p0 bar.sync 1, 256|setp.eq.u32 %phrun, 0, 0"
+                        "|shr.u32 %rt1, %rqg, 1|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229376"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FC_QF")
+            (pu/il "shl.b32 %rt0, %rqsl, 14|shl.b32 %rt1, %rwg, 13|add.u32 %rt0, %rt0, %rt1|add.u32 %rt0, %rsm, %rt0")
+            (h90/wgmma-desc-const "%rddq" "%rt0" "%rt1" "0x8000002000010000")
+            (pu/il "mov.f32 %fm0, 0fFF800000|mov.f32 %fm1, 0fFF800000|mov.f32 %fl0, 0f00000000|mov.f32 %fl1, 0f00000000")
+            (emit-zero-o 0 nil)
+            (pu/il (cat "@!%pwg0 bar.sync 2, 256|and.b32 %rks, %rkvg, 3"
+                        "|shr.u32 %rt1, %rkvg, 2|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rks, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229440"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FC_K0")
+            (pu/il "shl.b32 %rt0, %rks, 14|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 32768")
+            (h90/wgmma-desc-const "%rddk" "%rt0" "%rt1" "0x8000002000010000")
+            (emit-qk-fp8)
+            (pu/il (cat "wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra L_FC_KE0"
+                        "|shl.b32 %rt0, %rks, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229504"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_FC_KE0:"
+                        "|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256|mov.s32 %rk0, 0"))
+            (fop/fa3-softmax-pack t t "%rpa" "L_FSM0")
+            (pu/il (cat "mov.s32 %rpkv, %rkvg|add.u32 %rkvg, %rkvg, 1|setp.eq.u32 %p0, %rkvg, 12|@%p0 mov.u32 %rkvg, 4|mov.s32 %rkt, 1|setp.eq.u32 %plasta, 0, 0"
+                        "|L_FC_KLP:|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_FC_KDN"))
+            (emit-fp8-step "%rpa" "%rpb" "A")
+            (pu/il "setp.ne.u32 %plasta, 0, 0|add.s32 %rkt, %rkt, 1|setp.ge.s32 %p0, %rkt, %rnt|@%p0 bra L_FC_KDN")
+            (emit-fp8-step "%rpb" "%rpa" "B")
+            (pu/il (cat "setp.eq.u32 %plasta, 0, 0|add.s32 %rkt, %rkt, 1|bra L_FC_KLP"
+                        "|L_FC_KDN:|@!%pwgt0 bra L_FC_QE"
+                        "|shl.b32 %rt0, %rqs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229408"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_FC_QE:|add.u32 %rqg, %rqg, 1|setp.eq.u32 %p0, %rqg, 12|@%p0 mov.u32 %rqg, 4"
+                        "|@%pwg0 bra L_FL1|bar.sync 2, 256|bra L_FL2|L_FL1:|bar.sync 1, 256|L_FL2:"
+                        "|and.b32 %rvs, %rpkv, 3|shr.u32 %rt1, %rpkv, 2|and.b32 %rt1, %rt1, 1"
+                        "|shl.b32 %rt0, %rvs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229472"))
+            (h90/mbar-wait "%rmb" "%rt1" "%p1" "L_FL_VF")
+            (pu/il "shl.b32 %rt0, %rvs, 14|add.u32 %rt0, %rsm, %rt0|add.u32 %rt0, %rt0, 98304")
+            (h90/wgmma-desc-const "%rddv" "%rt0" "%rt1" "0x8000002000010000")
+            (pu/il "@!%plasta bra L_FL_PB|setp.eq.s32 %p0, %rnt, 1|@%p0 bra L_FL_PA0")
+            (emit-pv-fp8 "%rpa" 1)
+            (list (pu/ins "bra L_FL_PD") "L_FL_PA0:")
+            (emit-pv-fp8 "%rpa" 0)
+            (list (pu/ins "bra L_FL_PD") "L_FL_PB:")
+            (emit-pv-fp8 "%rpb" 1)
+            (pu/il (cat "L_FL_PD:|@%pwg0 bar.arrive 2, 256|@!%pwg0 bar.arrive 1, 256"
+                        "|wgmma.wait_group.sync.aligned 0|@!%pwgt0 bra L_FL_VE"
+                        "|shl.b32 %rt0, %rvs, 3|add.u32 %rmb, %rsm, %rt0|add.u32 %rmb, %rmb, 229536"
+                        "|mbarrier.arrive.shared::cta.b64 _, [%rmb]|L_FL_VE:"))
+            (fop/fa3-store-o nil t)
+            (pu/il (cat "L_FC_WNX:|add.u32 %rwidx, %rwidx, %rgrid|bra L_FC_W"
+                        "|L_FC_DN:|setp.gt.s32 %p0, %repicnt, 0|and.pred %p0, %p0, %pwgt0|@!%p0 bra L_FEXIT"
+                        "|cp.async.bulk.wait_group.read 0|L_FEXIT:|ret|}"))))
+
+  ;; Returns PTX lines for alien_hopper_fa3_bf16_s2q2.
+  (def hopper-fa3-bf16-ptx () -> (list str)
+    (append (emit-fa3-bf16-pro) (emit-fa3-bf16-cons)))
+
+  ;; Returns PTX lines for alien_hopper_fa3_fp8_bc128.
+  (def hopper-fa3-fp8-ptx () -> (list str)
+    (append (emit-fa3-fp8-pro) (emit-fa3-fp8-cons))))

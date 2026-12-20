@@ -1,0 +1,66 @@
+;;; ext/ml/hopper/hopper_soc.aln -- Pure-Alien Hopper sm_90a P0-SOC #2 Kernel Registry & PTX Emitter.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Single source of truth for all 6 Hopper
+;;; sm_90a microkernels (retiring ext/ml/rt_cuda_hopper_soc_ptx.c and ext/ml/hopper/hopper_*.cuh):
+;;;   * alien_hopper_res_rmsnorm_bf16_d8192 / alien_hopper_res_rmsnorm_bf16_gen
+;;;   * alien_hopper_ggemm_bf16_c1 / alien_hopper_ggemm_fp8_c1
+;;;   * alien_hopper_fa3_bf16_s2q2 / alien_hopper_fa3_fp8_bc128
+
+(module hopper_soc
+  (import ml.cuda_hopper_sm90a_isa :as h90)
+  (import hopper_rmsnorm :as hrms)
+  (import hopper_ggemm :as hgg)
+  (import hopper_fa3 :as hfa3)
+  (export hopper-soc-rms-ptx
+          hopper-soc-sm90a-ptx
+          hopper-soc-kernel-names
+          hopper-soc-c-overlay)
+
+  ;; Returns complete PTX 8.5 sm_90a module for both Hopper BF16 residual_rmsnorm kernels.
+  (def hopper-soc-rms-ptx () -> str
+    (hrms/hopper-rmsnorm-ptx))
+
+  ;; Returns complete PTX 8.5 sm_90a module for Hopper Grouped GEMM (BF16/FP8) + FA3 (BF16/FP8).
+  (def hopper-soc-sm90a-ptx () -> str
+    (h90/emit-lines (list (h90/ptx85-hdr t)
+                          (hgg/hopper-ggemm-ptx nil)
+                          (hgg/hopper-ggemm-ptx t)
+                          (hfa3/hopper-fa3-bf16-ptx)
+                          (hfa3/hopper-fa3-fp8-ptx))))
+
+  ;; Returns canonical entry names emitted by this Hopper sm_90a Pure-Alien module suite.
+  (def hopper-soc-kernel-names () -> (list str)
+    (list "alien_hopper_res_rmsnorm_bf16_d8192"
+          "alien_hopper_res_rmsnorm_bf16_gen"
+          "alien_hopper_ggemm_bf16_c1"
+          "alien_hopper_ggemm_fp8_c1"
+          "alien_hopper_fa3_bf16_s2q2"
+          "alien_hopper_fa3_fp8_bc128"))
+
+  ;; Escapes one PTX string into C11 quoted string literal lines in O(N) into sb.
+  (def- c-esc-ptx ((ptx str) (i i64) (n i64) (in-line bool) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if in-line (strbuf-push-str! sb "\"\n") sb)
+      (let* (((sb0 !strbuf) (if in-line sb (strbuf-push-byte! sb 34)))
+             (c (byte ptx i)))
+        (cond
+          ((fx= c 10) (c-esc-ptx ptx (fx+ i 1) n nil (strbuf-push-str! sb0 "\\n\"\n")))
+          ((or (fx= c 34) (fx= c 92))
+           (c-esc-ptx ptx (fx+ i 1) n t (strbuf-push-byte! (strbuf-push-byte! sb0 92) c)))
+          (t (c-esc-ptx ptx (fx+ i 1) n t (strbuf-push-byte! sb0 c)))))))
+
+  ;; Formats one static const char C array for build-time overlay compilation into alien-ml-rt.
+  (def- c-ptx-array ((sym str) (ptx str) (sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb (cat "static const char " sym "[] =\n")))
+           ((sb2 !strbuf) (c-esc-ptx ptx 0 (len ptx) nil sb1)))
+      (strbuf-push-str! sb2 ";\n")))
+
+  ;; Formats both Pure-Alien Hopper sm_90a PTX modules as a C11 overlay source (build-time only).
+  (def hopper-soc-c-overlay () -> str
+    (let* ((rms (hopper-soc-rms-ptx))
+           (s90 (hopper-soc-sm90a-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (fx+ (len rms) (len s90)) 8192)))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "/* Build-time Pure-Alien overlay generated from lib/ml/cuda_hopper_sm90a_isa.aln + ext/ml/hopper/hopper_*.aln */\n"))
+           ((sb2 !strbuf) (c-ptx-array "RT_HOPPER_SOC_RMS_SM90A_PTX" rms sb1))
+           ((sb3 !strbuf) (c-ptx-array "RT_HOPPER_SOC_SM90A_PTX" s90 sb2)))
+      (strbuf-to-str sb3))))

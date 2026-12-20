@@ -1,0 +1,250 @@
+;;; lib/ml/cuda_hopper_sm90a_isa.aln -- Pure-Alien Hopper sm_90a PTX 8.5 ISA emitter primitives.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Composable PTX 8.5 emission helpers for
+;;; Hopper sm_90a TMA 2D/3D/4D load/store, mbarrier async-tx, setmaxnreg, WGMMA m64n{128,256}k{16,32}
+;;; (BF16/FP8 SS & RS), GMMA SW128/SW64 descriptors, streaming global loads/stores, and BF16/FP8
+;;; conversion helpers shared across Hopper microkernels.
+
+(module ml.cuda_hopper_sm90a_isa
+  (import ml.cuda_ptx_util :as pu)
+  (export ptx85-hdr
+          entry-hdr
+          reg-list
+          mbar-init
+          mbar-fence-init
+          mbar-expect-tx
+          mbar-arrive
+          mbar-wait
+          fence-proxy-async
+          setmaxnreg-inc
+          setmaxnreg-dec
+          bar-sync
+          bar-arrive
+          tma-load-2d
+          tma-load-3d
+          tma-load-4d
+          tma-store-2d
+          tma-store-3d
+          tma-store-4d
+          tma-commit
+          tma-wait-read
+          wgmma-fence
+          wgmma-commit
+          wgmma-wait
+          wgmma-desc-const
+          wgmma-m64n256-ss
+          wgmma-m64n128-ss
+          wgmma-m64n128-rs
+          ld-stream-v4
+          ld-nc-v4
+          st-stream-v4
+          bf16x2-unpack
+          bf16x2-pack
+          e4m3x2-pack
+          ex2-ftz
+          shfl-bfly-f32
+          shfl-idx-f32
+          emit-lines)
+
+  ;; Joins nested lists of PTX instruction lines into one newline-terminated module string.
+  (def emit-lines ((chunks (list (list str)))) -> str
+    (cat (string-join (pu/cat-lines chunks) "\n") "\n"))
+
+  ;; PTX 8.5 / sm_90a module header with optional 1024B-aligned extern dynamic shared memory.
+  (def ptx85-hdr ((with-dyn-smem bool)) -> (list str)
+    (let ((base (list ".version 8.5" ".target sm_90a" ".address_size 64")))
+      (if with-dyn-smem
+        (append base (list ".extern .shared .align 1024 .b8 smem[];"))
+        base)))
+
+  ;; Formats parameter list with trailing commas on all but the last entry.
+  (def- fmt-params-loop ((ps (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      ((null (cdr ps)) (reverse (cons (cat "  " (car ps)) acc)))
+      (t (fmt-params-loop (cdr ps) (cons (cat "  " (car ps) ",") acc)))))
+
+  ;; Emits .visible .entry header with .reqntid or .maxntid directive and opening brace.
+  (def entry-hdr ((name str) (params (list str)) (ntid i64) (req bool)) -> (list str)
+    (append (list (cat ".visible .entry " name "("))
+            (fmt-params-loop params nil)
+            (list ")"
+                  (cat (if req ".reqntid " ".maxntid ") (str ntid) ", 1, 1")
+                  "{")))
+
+  ;; Builds comma-separated register list "{%f0,%f1,...,%f(n-1)}" starting at base index lo.
+  (def- reg-list-loop ((pfx str) (i i64) (end i64) (acc (list str))) -> str
+    (if (fx>= i end)
+      (cat "{" (string-join (reverse acc) ",") "}")
+      (reg-list-loop pfx (fx+ i 1) end (cons (cat pfx (str i)) acc))))
+
+  ;; Returns PTX register tuple "{pfx<lo>,...,pfx<lo+cnt-1>}" for WGMMA accumulators or operands.
+  (def reg-list ((pfx str) (lo i64) (cnt i64)) -> str
+    (reg-list-loop pfx lo (fx+ lo cnt) nil))
+
+  ;; Initializes a shared-CTA mbarrier to arrive count.
+  (def mbar-init ((addr str) (cnt i64)) -> str
+    (pu/ins (cat "mbarrier.init.shared::cta.b64 [" addr "], " (str cnt))))
+
+  ;; Releases mbarrier initialization to cluster scope.
+  (def mbar-fence-init () -> str
+    (pu/ins "fence.mbarrier_init.release.cluster"))
+
+  ;; Arrives on shared-CTA mbarrier with expected async transaction byte count.
+  (def mbar-expect-tx ((addr str) (nbytes i64)) -> str
+    (pu/ins (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" addr "], " (str nbytes))))
+
+  ;; Signals one arrival on shared-CTA mbarrier.
+  (def mbar-arrive ((addr str)) -> str
+    (pu/ins (cat "mbarrier.arrive.shared::cta.b64 _, [" addr "]")))
+
+  ;; Emits non-blocking spin loop waiting for mbarrier parity phase using predicate preg and unique lbl.
+  (def mbar-wait ((addr str) (parity str) (preg str) (lbl str)) -> (list str)
+    (list (cat lbl ":")
+          (pu/ins (cat "mbarrier.try_wait.parity.shared::cta.b64 " preg ", [" addr "], " parity ", 10000000"))
+          (pu/ins (cat "@!" preg " bra " lbl))))
+
+  ;; Orders generic shared memory stores before async TMA/WGMMA proxy reads.
+  (def fence-proxy-async () -> str
+    (pu/ins "fence.proxy.async.shared::cta"))
+
+  ;; Increases warpgroup register budget via setmaxnreg.inc.
+  (def setmaxnreg-inc ((n i64)) -> str
+    (pu/ins (cat "setmaxnreg.inc.sync.aligned.u32 " (str n))))
+
+  ;; Releases warpgroup registers via setmaxnreg.dec.
+  (def setmaxnreg-dec ((n i64)) -> str
+    (pu/ins (cat "setmaxnreg.dec.sync.aligned.u32 " (str n))))
+
+  ;; Named CTA barrier synchronization.
+  (def bar-sync ((id i64) (cnt i64)) -> str
+    (pu/ins (cat "bar.sync " (str id) ", " (str cnt))))
+
+  ;; Named CTA barrier arrival without waiting (ping-pong overlap).
+  (def bar-arrive ((id i64) (cnt i64)) -> str
+    (pu/ins (cat "bar.arrive " (str id) ", " (str cnt))))
+
+  ;; 2D TMA bulk tensor load from global memory into shared::cluster completing on mbarrier.
+  (def tma-load-2d ((dst str) (tmap str) (c0 str) (c1 str) (mbar str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes ["
+                 dst "], [" tmap ", {" c0 ", " c1 "}], [" mbar "]")))
+
+  ;; 3D TMA bulk tensor load from global memory into shared::cluster completing on mbarrier.
+  (def tma-load-3d ((dst str) (tmap str) (c0 str) (c1 str) (c2 str) (mbar str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes ["
+                 dst "], [" tmap ", {" c0 ", " c1 ", " c2 "}], [" mbar "]")))
+
+  ;; 4D TMA bulk tensor load from global memory into shared::cluster completing on mbarrier.
+  (def tma-load-4d ((dst str) (tmap str) (c0 str) (c1 str) (c2 str) (c3 str) (mbar str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes ["
+                 dst "], [" tmap ", {" c0 ", " c1 ", " c2 ", " c3 "}], [" mbar "]")))
+
+  ;; 2D TMA bulk tensor store from shared::cta to global memory in bulk_group.
+  (def tma-store-2d ((tmap str) (c0 str) (c1 str) (src str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group ["
+                 tmap ", {" c0 ", " c1 "}], [" src "]")))
+
+  ;; 3D TMA bulk tensor store from shared::cta to global memory in bulk_group.
+  (def tma-store-3d ((tmap str) (c0 str) (c1 str) (c2 str) (src str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.3d.global.shared::cta.bulk_group ["
+                 tmap ", {" c0 ", " c1 ", " c2 "}], [" src "]")))
+
+  ;; 4D TMA bulk tensor store from shared::cta to global memory in bulk_group.
+  (def tma-store-4d ((tmap str) (c0 str) (c1 str) (c2 str) (c3 str) (src str)) -> str
+    (pu/ins (cat "cp.async.bulk.tensor.4d.global.shared::cta.bulk_group ["
+                 tmap ", {" c0 ", " c1 ", " c2 ", " c3 "}], [" src "]")))
+
+  ;; Commits queued TMA bulk stores into a bulk_group.
+  (def tma-commit () -> str
+    (pu/ins "cp.async.bulk.commit_group"))
+
+  ;; Waits until at most n TMA bulk store groups have not finished reading shared memory.
+  (def tma-wait-read ((n i64)) -> str
+    (pu/ins (cat "cp.async.bulk.wait_group.read " (str n))))
+
+  ;; WGMMA fence synchronizing registers before issuing asynchronous warpgroup MMA ops.
+  (def wgmma-fence () -> str
+    (pu/ins "wgmma.fence.sync.aligned"))
+
+  ;; Commits pending WGMMA instructions into a group.
+  (def wgmma-commit () -> str
+    (pu/ins "wgmma.commit_group.sync.aligned"))
+
+  ;; Waits until at most n WGMMA groups remain in flight.
+  (def wgmma-wait ((n i64)) -> str
+    (pu/ins (cat "wgmma.wait_group.sync.aligned " (str n))))
+
+  ;; Emits 64-bit GMMA SMEM descriptor: dst = hi_const | ((smem_u32 >> 4) & 0x3fff).
+  (def wgmma-desc-const ((dst str) (smem-u32 str) (tmp-u32 str) (hi-hex str)) -> (list str)
+    (list (pu/ins (cat "shr.u32 " tmp-u32 ", " smem-u32 ", 4"))
+          (pu/ins (cat "and.b32 " tmp-u32 ", " tmp-u32 ", 16383"))
+          (pu/ins (cat "cvt.u64.u32 " dst ", " tmp-u32))
+          (pu/ins (cat "or.b64 " dst ", " dst ", " hi-hex))))
+
+  ;; Emits WGMMA m64n256 SS instruction (BF16 k16 or FP8 E4M3 k32) with 128 FP32 accumulators.
+  (def wgmma-m64n256-ss ((is-fp8 bool) (acc-pfx str) (da str) (db str) (scale-d i64)) -> str
+    (let ((regs (reg-list acc-pfx 0 128)))
+      (if is-fp8
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n256k32.f32.e4m3.e4m3 "
+                     regs ", " da ", " db ", " (str scale-d) ", 1, 1"))
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n256k16.f32.bf16.bf16 "
+                     regs ", " da ", " db ", " (str scale-d) ", 1, 1, 0, 0")))))
+
+  ;; Emits WGMMA m64n128 SS instruction (BF16 k16 or FP8 E4M3 k32) with 64 FP32 accumulators.
+  (def wgmma-m64n128-ss ((is-fp8 bool) (acc-pfx str) (da str) (db str) (scale-d i64)) -> str
+    (let ((regs (reg-list acc-pfx 0 64)))
+      (if is-fp8
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+                     regs ", " da ", " db ", " (str scale-d) ", 1, 1"))
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+                     regs ", " da ", " db ", " (str scale-d) ", 1, 1, 0, 0")))))
+
+  ;; Emits WGMMA m64n128 RS instruction (BF16 k16 transB=1 or FP8 E4M3 k32) with 64 FP32 accs.
+  (def wgmma-m64n128-rs ((is-fp8 bool) (acc-pfx str) (a0 str) (a1 str) (a2 str) (a3 str)
+                         (db str) (scale-d i64)) -> str
+    (let ((regs (reg-list acc-pfx 0 64))
+          (areg (cat "{" a0 "," a1 "," a2 "," a3 "}")))
+      (if is-fp8
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+                     regs ", " areg ", " db ", " (str scale-d) ", 1, 1"))
+        (pu/ins (cat "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+                     regs ", " areg ", " db ", " (str scale-d) ", 1, 1, 1")))))
+
+  ;; Streaming sm_90a 128-bit load with L1::evict_first.L2::256B cache hint.
+  (def ld-stream-v4 ((r0 str) (r1 str) (r2 str) (r3 str) (ptr str)) -> str
+    (pu/ins (cat "ld.global.L1::evict_first.L2::256B.v4.u32 {" r0 "," r1 "," r2 "," r3 "}, [" ptr "]")))
+
+  ;; Read-only cached 128-bit global load (for shared weight vectors).
+  (def ld-nc-v4 ((r0 str) (r1 str) (r2 str) (r3 str) (ptr str)) -> str
+    (pu/ins (cat "ld.global.nc.v4.u32 {" r0 "," r1 "," r2 "," r3 "}, [" ptr "]")))
+
+  ;; Streaming 128-bit global store (.cs evict-first).
+  (def st-stream-v4 ((ptr str) (r0 str) (r1 str) (r2 str) (r3 str)) -> str
+    (pu/ins (cat "st.global.cs.v4.u32 [" ptr "], {" r0 "," r1 "," r2 "," r3 "}")))
+
+  ;; Unpacks packed bf16x2 u32 into two IEEE-754 f32 registers (lo = bits[15:0], hi = bits[31:16]).
+  (def bf16x2-unpack ((src-u32 str) (f-lo str) (f-hi str) (t0 str) (t1 str)) -> (list str)
+    (list (pu/ins (cat "shl.b32 " t0 ", " src-u32 ", 16"))
+          (pu/ins (cat "and.b32 " t1 ", " src-u32 ", 4294901760"))
+          (pu/ins (cat "mov.b32 " f-lo ", " t0))
+          (pu/ins (cat "mov.b32 " f-hi ", " t1))))
+
+  ;; Packs two f32 values into bf16x2 u32 (f-lo in low 16 bits, f-hi in high 16 bits).
+  (def bf16x2-pack ((dst-u32 str) (f-lo str) (f-hi str)) -> str
+    (pu/ins (cat "cvt.rn.bf16x2.f32 " dst-u32 ", " f-hi ", " f-lo)))
+
+  ;; Packs two f32 values into e4m3x2 u16 (f-lo in low byte, f-hi in high byte).
+  (def e4m3x2-pack ((dst-u16 str) (f-lo str) (f-hi str)) -> str
+    (pu/ins (cat "cvt.rn.satfinite.e4m3x2.f32 " dst-u16 ", " f-hi ", " f-lo)))
+
+  ;; Fast approximate base-2 exponential with FTZ.
+  (def ex2-ftz ((dst str) (src str)) -> str
+    (pu/ins (cat "ex2.approx.ftz.f32 " dst ", " src)))
+
+  ;; Full-warp butterfly shuffle on f32 register.
+  (def shfl-bfly-f32 ((dst str) (src str) (delta i64)) -> str
+    (pu/ins (cat "shfl.sync.bfly.b32 " dst ", " src ", " (str delta) ", 31, 4294967295")))
+
+  ;; Full-warp indexed broadcast shuffle on f32 register.
+  (def shfl-idx-f32 ((dst str) (src str) (lane i64)) -> str
+    (pu/ins (cat "shfl.sync.idx.b32 " dst ", " src ", " (str lane) ", 31, 4294967295"))))
