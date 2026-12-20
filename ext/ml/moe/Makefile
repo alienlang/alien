@@ -133,7 +133,7 @@ libalien_moe.a: $(AR_ARCH) FORCE
 
 check-build-freshness:
 	@set -euo pipefail; \
-	if ! command -v "$(CC)" >/dev/null 2>&1; then \
+	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
 	  echo "[SKIP] check-build-freshness: host C compiler ($(CC)) not found"; exit 0; \
 	fi; \
 	td=$$(mktemp -d "$${TMPDIR:-/tmp}/amoe-fresh.XXXXXX"); \

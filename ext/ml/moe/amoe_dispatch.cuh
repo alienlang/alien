@@ -8,33 +8,17 @@
 
 /* C == 1 fused 4-warp fastpath (1 <= M <= CS <= 512, zero atomics). */
 __global__ void amoe_dispatch_c1_kernel(
-    const int32_t *__restrict__ topk_idx,
-    int32_t *__restrict__ counts,
-    int32_t *__restrict__ offsets,
-    int32_t *__restrict__ padded_offsets,
-    int32_t *__restrict__ tile_offsets,
-    uint64_t *__restrict__ tile_map,
-    int32_t *__restrict__ slot_map,
-    int32_t *__restrict__ padded_slot_map,
-    int32_t *__restrict__ inv_padded_tok,
-    int32_t *__restrict__ slot_exp,
-    uint32_t *__restrict__ fault_flag,
-    int32_t M, int32_t E, int32_t K, int32_t TM) {
+    const int32_t *__restrict__ topk_idx, int32_t *__restrict__ counts,
+    int32_t *__restrict__ offsets, int32_t *__restrict__ padded_offsets,
+    int32_t *__restrict__ tile_offsets, uint64_t *__restrict__ tile_map,
+    int32_t *__restrict__ slot_map, int32_t *__restrict__ padded_slot_map,
+    int32_t *__restrict__ inv_padded_tok, int32_t *__restrict__ slot_exp,
+    uint32_t *__restrict__ fault_flag, int32_t M, int32_t E, int32_t K, int32_t TM) {
 
-    __shared__ uint16_t s_h[512];
-    __shared__ uint16_t s_run[512];
-    __shared__ int32_t s_off[513];
-    __shared__ int32_t s_poff[513];
-    __shared__ int32_t s_toff[513];
-
-    int32_t tid = (int32_t)threadIdx.x;
-    int32_t warp = tid >> 5;
-    int32_t lane = tid & 31;
-
-    for (int32_t i = tid; i < E; i += 128) {
-        s_h[i] = 0u;
-        s_run[i] = 0u;
-    }
+    __shared__ uint16_t s_h[512], s_run[512];
+    __shared__ int32_t s_off[513], s_poff[513], s_toff[513], s_w_off[4], s_w_toff[4];
+    int32_t tid = (int32_t)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int32_t i = tid; i < E; i += 128) { s_h[i] = 0u; s_run[i] = 0u; }
     __syncthreads();
 
     if (warp == 0) {
@@ -60,23 +44,47 @@ __global__ void amoe_dispatch_c1_kernel(
     }
     __syncthreads();
 
-    if (tid == 0) {
-        int32_t off = 0, poff = 0, toff = 0;
-        for (int32_t e = 0; e < E; ++e) {
-            int32_t cnt = (int32_t)s_h[e];
-            int32_t tiles = (cnt + TM - 1) / TM;
-            int32_t pcnt = tiles * TM;
-            counts[e] = cnt;
-            s_off[e] = off;   offsets[e] = off;
-            s_poff[e] = poff; padded_offsets[e] = poff;
-            s_toff[e] = toff; tile_offsets[e] = toff;
-            off += cnt;
-            poff += pcnt;
-            toff += tiles;
+    /* 4-warp parallel prefix scan over E <= 512 (4 experts/thread -> coalesced writes). */
+    int32_t e_base = tid << 2;
+    int32_t c_loc[4], t_loc[4], oc = 0, ot = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int32_t e = e_base + j;
+        int32_t cv = (e < E) ? (int32_t)s_h[e] : 0;
+        int32_t tv = (cv + TM - 1) / TM;
+        c_loc[j] = cv; t_loc[j] = tv;
+        oc += cv; ot += tv;
+    }
+    int32_t w_oc = oc, w_ot = ot;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int32_t po = __shfl_up_sync(0xffffffffu, w_oc, d);
+        int32_t pt = __shfl_up_sync(0xffffffffu, w_ot, d);
+        if (lane >= d) { w_oc += po; w_ot += pt; }
+    }
+    if (lane == 31) { s_w_off[warp] = w_oc; s_w_toff[warp] = w_ot; }
+    __syncthreads();
+    int32_t blk_oc = 0, blk_ot = 0;
+    for (int w = 0; w < warp; ++w) { blk_oc += s_w_off[w]; blk_ot += s_w_toff[w]; }
+    int32_t cur_o = blk_oc + (w_oc - oc);
+    int32_t cur_t = blk_ot + (w_ot - ot);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int32_t e = e_base + j;
+        if (e < E) {
+            counts[e] = c_loc[j];
+            s_off[e] = cur_o;        offsets[e] = cur_o;
+            s_poff[e] = cur_t * TM;  padded_offsets[e] = cur_t * TM;
+            s_toff[e] = cur_t;       tile_offsets[e] = cur_t;
+            cur_o += c_loc[j];
+            cur_t += t_loc[j];
         }
-        s_off[E] = off;   offsets[E] = off;
-        s_poff[E] = poff; padded_offsets[E] = poff;
-        s_toff[E] = toff; tile_offsets[E] = toff;
+    }
+    if (tid == 127) {
+        int32_t tot_o = blk_oc + w_oc, tot_t = blk_ot + w_ot;
+        s_off[E] = tot_o;        offsets[E] = tot_o;
+        s_poff[E] = tot_t * TM;  padded_offsets[E] = tot_t * TM;
+        s_toff[E] = tot_t;       tile_offsets[E] = tot_t;
     }
     __syncthreads();
 
@@ -130,15 +138,11 @@ __global__ void amoe_dispatch_c1_kernel(
 
 /* Stage 1 (C > 1): 1 warp per chunk -> chunk_hist[c, e] + chunk_fault_arr[c]. */
 __global__ void amoe_dispatch_s1_hist_kernel(
-    const int32_t *__restrict__ topk_idx,
-    uint16_t *__restrict__ chunk_hist,
-    uint32_t *__restrict__ chunk_fault_arr,
-    int32_t M, int32_t E, int32_t CS, int32_t C) {
+    const int32_t *__restrict__ topk_idx, uint16_t *__restrict__ chunk_hist,
+    uint32_t *__restrict__ chunk_fault_arr, int32_t M, int32_t E, int32_t CS, int32_t C) {
     __shared__ uint16_t s_h[512];
-    int32_t lane = (int32_t)(threadIdx.x & 31);
-    int32_t c = (int32_t)blockIdx.x;
+    int32_t lane = (int32_t)(threadIdx.x & 31), c = (int32_t)blockIdx.x;
     if (c >= C) return;
-
     uint16_t *h = s_h;
     for (int32_t i = lane; i < E; i += 32) h[i] = 0u;
     __syncwarp(0xffffffffu);
@@ -227,12 +231,9 @@ __global__ void amoe_dispatch_s2b_merge_kernel(
 
 /* Stage 2c: expert prefix offsets + fault_flag aggregation + tile_map/sentinels. */
 __global__ void amoe_dispatch_s2c_offsets_kernel(
-    const int32_t *__restrict__ counts,
-    const uint32_t *__restrict__ chunk_fault_arr,
-    int32_t *__restrict__ offsets,
-    int32_t *__restrict__ padded_offsets,
-    int32_t *__restrict__ tile_offsets,
-    uint32_t *__restrict__ fault_flag,
+    const int32_t *__restrict__ counts, const uint32_t *__restrict__ chunk_fault_arr,
+    int32_t *__restrict__ offsets, int32_t *__restrict__ padded_offsets,
+    int32_t *__restrict__ tile_offsets, uint32_t *__restrict__ fault_flag,
     int32_t E, int32_t C, int32_t TM) {
     __shared__ uint32_t s_f[128];
     int32_t tid = (int32_t)threadIdx.x;
@@ -285,14 +286,10 @@ __global__ void amoe_dispatch_s2d_tilemap_kernel(
 
 /* Stage 3 (C > 1): 1 warp per chunk two-barrier ranking -> slot maps & inv_padded_tok. */
 __global__ void amoe_dispatch_s3_rank_kernel(
-    const int32_t *__restrict__ topk_idx,
-    const uint32_t *__restrict__ chunk_base,
-    const int32_t *__restrict__ offsets,
-    const int32_t *__restrict__ padded_offsets,
-    int32_t *__restrict__ slot_map,
-    int32_t *__restrict__ padded_slot_map,
-    int32_t *__restrict__ inv_padded_tok,
-    int32_t *__restrict__ slot_exp,
+    const int32_t *__restrict__ topk_idx, const uint32_t *__restrict__ chunk_base,
+    const int32_t *__restrict__ offsets, const int32_t *__restrict__ padded_offsets,
+    int32_t *__restrict__ slot_map, int32_t *__restrict__ padded_slot_map,
+    int32_t *__restrict__ inv_padded_tok, int32_t *__restrict__ slot_exp,
     int32_t M, int32_t E, int32_t K, int32_t CS, int32_t C) {
     __shared__ uint16_t s_run[512];
     int32_t lane = (int32_t)(threadIdx.x & 31);
