@@ -1,8 +1,8 @@
 /* Native hosted test harness for Wave 1 Track 5 core text runtime (docs/ALIEN-ML-MOBILE-DESIGN.md,
- * Sections 7.2 to 7.7 and 10.2). Exercises sampler oracle parity, layout-1 kernel bit-exactness,
- * synthetic text model E2E bit-exact parity (prefill vs append across pos 63/64/65, threads 1..8,
- * copy vs map, path vs fd vs forward-only reader, reset(0) == fresh), state machine & poisoning,
- * admission ledger & cgroup hooks, zero-allocation hot interval, stack depth, and RssAnon evidence. */
+ * Sections 7.2 to 7.7 and 10.2). Exercises synthetic text model E2E bit-exact parity (prefill vs
+ * append across pos 63/64/65, threads 1..8, copy vs map, path vs fd vs forward-only reader,
+ * reset(0) == fresh), state machine & poisoning, admission ledger & cgroup hooks, zero-allocation
+ * hot interval, stack depth, and RssAnon evidence. */
 #define _DARWIN_C_SOURCE 1
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -91,221 +91,9 @@ static uint64_t hash_f32_bits(const float *p, int32_t n) {
     return ampk_xxh64_final(&st);
 }
 
-/* ---- Subcommand 1: sampler oracle replay (ampk_sample_core vs ref_sample.aln vectors) ---- */
-
-static int cmd_sample(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) { fprintf(stderr, "cannot open %s\n", path); return 1; }
-    int count = 0;
-    if (fscanf(fp, "COUNT %d\n", &count) != 1 || count <= 0) {
-        fclose(fp);
-        fprintf(stderr, "bad COUNT header\n");
-        return 1;
-    }
-    uint8_t *scratch = (uint8_t *)malloc(12u * 4096u + 512u);
-    float *logits = (float *)malloc(4096u * sizeof(float));
-    int32_t *hist = (int32_t *)malloc(4096u * sizeof(int32_t));
-    uint8_t *mask = (uint8_t *)malloc(512u);
-    if (!scratch || !logits || !hist || !mask) return 1;
-
-    for (int i = 0; i < count; i++) {
-        int vocab = 0, has_mask = 0, hlen = 0, top_k = 0, exp_rc = 0, exp_tok = 0;
-        unsigned long long seed_lo = 0, seed_hi = 0, pos_lo = 0, pos_hi = 0;
-        double temp = 0, top_p = 0, min_p = 0, rp = 0;
-        if (fscanf(fp, " CASE %d %d %d %lf %d %lf %lf %lf %llu %llu %llu %llu %d %d",
-                   &vocab, &has_mask, &hlen, &temp, &top_k, &top_p, &min_p, &rp,
-                   &seed_lo, &seed_hi, &pos_lo, &pos_hi, &exp_rc, &exp_tok) != 14) {
-            fprintf(stderr, "parse error at case %d\n", i);
-            return 1;
-        }
-        for (int j = 0; j < vocab; j++) {
-            unsigned int bits = 0;
-            if (fscanf(fp, "%x", &bits) != 1) return 1;
-            logits[j] = ampk_bits_f32(bits);
-        }
-        memset(mask, 0, 512u);
-        if (has_mask) {
-            for (int j = 0; j < vocab; j++) {
-                int m = 0;
-                if (fscanf(fp, "%d", &m) != 1) return 1;
-                if (m) mask[j >> 3] |= (uint8_t)(1u << (j & 7));
-            }
-        }
-        for (int j = 0; j < hlen; j++) {
-            if (fscanf(fp, "%d", &hist[j]) != 1) return 1;
-        }
-        ampk_sampling s;
-        s.temperature = temp;
-        s.top_k = top_k;
-        s.top_p = top_p;
-        s.min_p = min_p;
-        s.repetition_penalty = rp;
-        s.seed = ((uint64_t)seed_hi << 32) | (uint64_t)seed_lo;
-        uint64_t p64 = ((uint64_t)pos_hi << 32) | (uint64_t)pos_lo;
-        int32_t tok = -1;
-        ampk_err err = {0, NULL};
-        int rc = ampk_sample_core(logits, (uint32_t)vocab, has_mask ? mask : NULL, hist, (uint32_t)hlen,
-                                  p64, scratch, 12u * (uint64_t)vocab + ((uint64_t)vocab + 7u) / 8u,
-                                  &s, &tok, &err);
-        if (rc != exp_rc || (rc == AMPK_OK && tok != exp_tok)) {
-            fprintf(stderr, "[FAIL] sampler case %d: got rc=%d tok=%d want rc=%d tok=%d\n",
-                    i, rc, tok, exp_rc, exp_tok);
-            return 1;
-        }
-    }
-    free(mask); free(hist); free(logits); free(scratch); fclose(fp);
-    /* Verify zero-write greedy fast-path: double-aligned scratch untouched, NEON winner updates
-     * across vector lanes (ids 5,6,8), lowest-id ties, -0/+0 ties, sNaN/qNaN/+Inf/-Inf, and mask. */
-    {
-        const uint32_t vs[] = {1u, 3u, 4u, 7u, 8u, 9u, 17u};
-        const uint32_t bad_bits[] = {0x7FC00001u, 0x7F800001u, 0x7F800000u, 0xFF800000u};
-        ampk_sampling gs = {0.0, 0, 1.0, 0.0, 1.0, 0u};
-        _Alignas(double) uint8_t sc[12u * 17u + 3u];
-        for (size_t vi = 0; vi < sizeof(vs) / sizeof(vs[0]); vi++) {
-            uint32_t v = vs[vi];
-            float lg[17];
-            for (uint32_t k = 0; k < v; k++) lg[k] = (k == 0u) ? -0.0f : ((k == v - 1u) ? 0.0f : -1.0f);
-            memset(sc, 0xA5, sizeof(sc));
-            int32_t tok = -1;
-            ampk_err err = {0, NULL};
-            if (ampk_sample_core(lg, v, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 0) {
-                fprintf(stderr, "[FAIL] greedy -0/+0 tie v=%u got tok=%d\n", v, tok);
-                return 1;
-            }
-            for (size_t b = 0; b < sizeof(sc); b++) {
-                if (sc[b] != 0xA5u) { fprintf(stderr, "[FAIL] greedy touched scratch byte %zu\n", b); return 1; }
-            }
-            if (v == 9u) {
-                float tie9[9] = {-2.0f, -1.0f, 0.5f, 1.0f, 2.0f, 5.5f, 5.5f, 3.0f, 5.5f};
-                if (ampk_sample_core(tie9, 9u, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 5) {
-                    fprintf(stderr, "[FAIL] greedy vector tie at 5/6/8 got tok=%d\n", tok);
-                    return 1;
-                }
-                tie9[8] = 6.25f;
-                if (ampk_sample_core(tie9, 9u, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 8) {
-                    fprintf(stderr, "[FAIL] greedy tail winner at id=8 got tok=%d\n", tok);
-                    return 1;
-                }
-                uint8_t msk[2] = {0xFFu, 0x00u}; /* masks out id 8 (non-finite on masked id must be ignored) */
-                uint32_t nanb = 0x7FC00001u;
-                memcpy(&tie9[8], &nanb, 4u);
-                if (ampk_sample_core(tie9, 9u, msk, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_OK || tok != 5) {
-                    fprintf(stderr, "[FAIL] greedy masked NaN id=8 got tok=%d\n", tok);
-                    return 1;
-                }
-            }
-            for (uint32_t pos = 0; pos < v; pos++) {
-                for (size_t bi = 0; bi < 4u; bi++) {
-                    for (uint32_t k = 0; k < v; k++) lg[k] = (float)k * 0.1f;
-                    uint32_t bits = bad_bits[bi];
-                    memcpy(&lg[pos], &bits, 4u);
-                    if (ampk_sample_core(lg, v, NULL, NULL, 0u, 0u, sc, sizeof(sc), &gs, &tok, &err) != AMPK_ERR_NONFINITE) {
-                        fprintf(stderr, "[FAIL] greedy missed non-finite v=%u pos=%u bi=%zu\n", v, pos, bi);
-                        return 1;
-                    }
-                }
-            }
-        }
-    }
-    printf("[PASS] sampler oracle: %d vectors bit-exact with ref_sample.aln\n", count);
-    return 0;
-}
-
-/* ---- Subcommand 2: Layout-1 Q4_0 and Q8_0 bit-exact parity vs Layout-0 ---- */
-
-static int cmd_layout1(void) {
-    uint32_t rng = 0x12345678u;
-    const uint32_t row_counts[] = {1, 2, 3, 4, 5, 7, 8, 9, 13};
-    int checked = 0;
-    for (size_t ri = 0; ri < sizeof(row_counts) / sizeof(row_counts[0]); ri++) {
-        uint32_t rows = row_counts[ri];
-        uint32_t nb = 5u;
-        uint32_t nrg = (rows + 3u) / 4u;
-        float x[5u * 32u];
-        uint8_t a8[5u * AMPK_A8_32_BYTES];
-        for (uint32_t j = 0; j < nb * 32u; j++) {
-            rng = rng * 1664525u + 1013904223u;
-            x[j] = ((float)((int32_t)(rng >> 16) - 32768)) * 0.001f;
-        }
-        if (ampk_quant_a8_32_scalar(x, nb * 32u, a8) != AMPK_OK) return 1;
-
-        /* Test Q4_0 layout 0 vs layout 1 (with 0x88 XOR) */
-        uint8_t q4_l0[16u * 5u * AMPK_Q4_0_BYTES];
-        uint8_t q4_l1q[4u * 4u * 5u * 16u];
-        uint8_t q4_l1s[4u * 4u * 5u * 2u];
-        memset(q4_l1q, 0xA5, sizeof(q4_l1q)); /* poison padding lanes */
-        memset(q4_l1s, 0x3C, sizeof(q4_l1s));
-        for (uint32_t r = 0; r < rows; r++) {
-            for (uint32_t b = 0; b < nb; b++) {
-                uint8_t *blk = q4_l0 + (r * nb + b) * AMPK_Q4_0_BYTES;
-                rng = rng * 1664525u + 1013904223u;
-                uint16_t h = ampk_f32_to_f16(((float)(rng & 255u) - 128.0f) * 0.02f);
-                ampk_store_u16(blk, h);
-                uint32_t idx = ((r >> 2) * nb + b) * 4u + (r & 3u);
-                ampk_store_u16(q4_l1s + idx * 2u, h);
-                for (uint32_t j = 0; j < 16u; j++) {
-                    rng = rng * 1664525u + 1013904223u;
-                    uint8_t v = (uint8_t)(rng >> 24);
-                    blk[2u + j] = v;
-                    q4_l1q[idx * 16u + j] = (uint8_t)(v ^ 0x88u);
-                }
-            }
-        }
-        for (uint32_t rg = 0; rg < nrg; rg++) {
-            float y4[4];
-            ampk_dot_q4_0_l1_a8_32_scalar(q4_l1q + rg * nb * 4u * 16u, q4_l1s + rg * nb * 4u * 2u, a8, nb, y4);
-            for (uint32_t l = 0; l < 4u && rg * 4u + l < rows; l++) {
-                uint32_t r = rg * 4u + l;
-                float ref = ampk_dot_q4_0_a8_32_scalar(q4_l0 + r * nb * AMPK_Q4_0_BYTES, a8, nb);
-                if (ampk_f32_bits(y4[l]) != ampk_f32_bits(ref)) {
-                    fprintf(stderr, "[FAIL] Q4_0 layout1 mismatch rows=%u r=%u\n", rows, r);
-                    return 1;
-                }
-                checked++;
-            }
-        }
-
-        /* Test Q8_0 layout 0 vs layout 1 */
-        uint8_t q8_l0[16u * 5u * AMPK_Q8_0_BYTES];
-        uint8_t q8_l1q[4u * 4u * 5u * 32u];
-        uint8_t q8_l1s[4u * 4u * 5u * 2u];
-        memset(q8_l1q, 0x5A, sizeof(q8_l1q)); /* deterministic padding lanes (no uninitialized reads) */
-        memset(q8_l1s, 0x3C, sizeof(q8_l1s));
-        for (uint32_t r = 0; r < rows; r++) {
-            for (uint32_t b = 0; b < nb; b++) {
-                uint8_t *blk = q8_l0 + (r * nb + b) * AMPK_Q8_0_BYTES;
-                rng = rng * 1664525u + 1013904223u;
-                uint16_t h = ampk_f32_to_f16(((float)(rng & 255u) - 128.0f) * 0.02f);
-                ampk_store_u16(blk, h);
-                uint32_t idx = ((r >> 2) * nb + b) * 4u + (r & 3u);
-                ampk_store_u16(q8_l1s + idx * 2u, h);
-                for (uint32_t j = 0; j < 32u; j++) {
-                    rng = rng * 1664525u + 1013904223u;
-                    uint8_t v = (uint8_t)(rng >> 24);
-                    blk[2u + j] = v;
-                    q8_l1q[idx * 32u + j] = v;
-                }
-            }
-        }
-        for (uint32_t rg = 0; rg < nrg; rg++) {
-            float y4[4];
-            ampk_dot_q8_0_l1_a8_32_scalar(q8_l1q + rg * nb * 4u * 32u, q8_l1s + rg * nb * 4u * 2u, a8, nb, y4);
-            for (uint32_t l = 0; l < 4u && rg * 4u + l < rows; l++) {
-                uint32_t r = rg * 4u + l;
-                float ref = ampk_dot_q8_0_a8_32_scalar(q8_l0 + r * nb * AMPK_Q8_0_BYTES, a8, nb);
-                if (ampk_f32_bits(y4[l]) != ampk_f32_bits(ref)) {
-                    fprintf(stderr, "[FAIL] Q8_0 layout1 mismatch rows=%u r=%u\n", rows, r);
-                    return 1;
-                }
-                checked++;
-            }
-        }
-    }
-    printf("[PASS] layout1 parity: %d Q4_0 and Q8_0 rows bit-exact with layout0\n", checked);
-    return 0;
-}
-
-/* ---- Subcommand 3: Synthetic model E2E bit-exact parity ---- */
+/* ---- Subcommand 1: Synthetic model E2E bit-exact parity ---- */
+/* Note: sampler oracle (--sample), Layout-1 parity (--layout1), and Layout-2 pad parity (--l2-pad)
+ * live in pure Alien at tests/ml_mobile/rt_kernel_unit.aln. */
 
 static int cmd_e2e(const char *pkg_path, int threads, int wmode, const char *open_via) {
     size_t fsz = 0u;
@@ -1018,59 +806,6 @@ static int cmd_ffi(const char *path) {
     return 0;
 }
 
-/* Layout-2 non-multiple-of-8 padding-row micro-kernel parity (rows = 1..17, poisoned pad lanes, m = 3).
- * Golden GGML Q4_K/Q6_K EMBED dequant oracles and vocab=261 Layout-2 E2E parity live in tests/ml_mobile/rt_ffi_e2e.aln. */
-static int cmd_l2_pad(void) {
-    uint32_t rng = 0xCAFEBABEu;
-    const uint32_t rcs[6] = {1, 3, 7, 9, 13, 17};
-    float x[3][3u * 32u];
-    uint8_t a8[3][3u * AMPK_A8_32_BYTES];
-    const uint8_t *ap[3] = {a8[0], a8[1], a8[2]};
-    for (int t = 0; t < 3; t++) {
-        for (uint32_t j = 0; j < 96u; j++) {
-            rng = rng * 1664525u + 1013904223u;
-            x[t][j] = ((float)((int32_t)(rng >> 16) - 32768)) * 0.001f;
-        }
-        if (ampk_quant_a8_32_scalar(x[t], 96u, a8[t]) != AMPK_OK) return 1;
-    }
-    for (size_t ri = 0; ri < 6u; ri++) {
-        uint32_t rows = rcs[ri], nb = 3u, nrg = (rows + 7u) / 8u;
-        uint8_t w0[24u * 3u * AMPK_Q4_0_BYTES], wq[3u * 3u * 128u], ws[3u * 3u * 16u];
-        memset(wq, 0xA5, sizeof(wq)); memset(ws, 0x3C, sizeof(ws));
-        for (uint32_t r = 0; r < rows; r++) {
-            for (uint32_t b = 0; b < nb; b++) {
-                uint8_t *blk = w0 + (r * nb + b) * AMPK_Q4_0_BYTES;
-                rng = rng * 1664525u + 1013904223u;
-                uint16_t h = ampk_f32_to_f16(((float)(rng & 255u) - 128.0f) * 0.02f);
-                ampk_store_u16(blk, h);
-                uint32_t rg = r / 8u, ln = r % 8u;
-                ampk_store_u16(ws + ((rg * nb + b) * 8u + ln) * 2u, h);
-                for (uint32_t i = 0; i < 16u; i++) {
-                    rng = rng * 1664525u + 1013904223u;
-                    uint8_t v = (uint8_t)(rng >> 24);
-                    blk[2u + i] = v;
-                    wq[(rg * nb + b) * 128u + ((i / 8u) * 8u + ln) * 8u + (i % 8u)] = (uint8_t)(v ^ 0x88u);
-                }
-            }
-        }
-        for (uint32_t rg = 0; rg < nrg; rg++) {
-            float y[24];
-            ampk_dot_q4_0_l2_a8_32_scalar(wq + rg * nb * 128u, ws + rg * nb * 16u, ap, 3u, nb, y);
-            for (uint32_t t = 0; t < 3u; t++) {
-                for (uint32_t l = 0; l < 8u && rg * 8u + l < rows; l++) {
-                    float ref = ampk_dot_q4_0_a8_32_scalar(w0 + (rg * 8u + l) * nb * AMPK_Q4_0_BYTES, a8[t], nb);
-                    if (ampk_f32_bits(y[t * 8u + l]) != ampk_f32_bits(ref)) {
-                        fprintf(stderr, "[FAIL] layout2 pad mismatch rows=%u r=%u t=%u\n", rows, rg * 8u + l, t);
-                        return 1;
-                    }
-                }
-            }
-        }
-    }
-    printf("[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0\n");
-    return 0;
-}
-
 typedef struct {
     _Atomic uint64_t total_count;
     _Atomic uint64_t calls;
@@ -1216,14 +951,11 @@ static int cmd_pool_audit(void) {
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     if (strcmp(argv[1], "pool-audit") == 0) return cmd_pool_audit();
-    if (strcmp(argv[1], "sample") == 0 && argc == 3) return cmd_sample(argv[2]);
-    if (strcmp(argv[1], "layout1") == 0) return cmd_layout1();
     if (strcmp(argv[1], "e2e") == 0 && argc == 6) return cmd_e2e(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]);
     if (strcmp(argv[1], "state") == 0 && argc == 4) return cmd_state(argv[2], argv[3]);
     if (strcmp(argv[1], "admission") == 0 && argc == 3) return cmd_admission(argv[2]);
     if (strcmp(argv[1], "hot-alloc") == 0 && argc == 3) return cmd_hot_alloc(argv[2]);
     if (strcmp(argv[1], "evidence") == 0 && argc == 3) return cmd_evidence(argv[2]);
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
-    if (strcmp(argv[1], "l2-pad") == 0 && argc == 2) return cmd_l2_pad();
     return 2;
 }
