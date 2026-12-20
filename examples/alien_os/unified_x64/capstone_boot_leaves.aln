@@ -131,6 +131,9 @@
         (put-u64! out 240 (load-u64 tk 96))  (put-u64! out 248 egep)
         (put-u64! out 256 (load-u64 tk 104)) (put-u64! out 264 spep)
         (put-u64! out 272 (load-u32 tk 112)) (put-u64! out 280 (load-u32 req 12))
+        (if (or (= (load-u16 tk 2) 0) (= (load-u16 tk 4) 0)
+                (!= (load-u32 tk 124) evm) (!= (load-u64 tk 104) spep))
+          (return -2))
         (return 0)))
 
     ;; Selects active dual-mirror AOSC from buf[0..8192) given mirror valid flags v0, v1 (0=valid).
@@ -182,13 +185,14 @@
       (put-u64! out 64 (load-u16 buf 387))
       (return 0))
 
-    ;; Pre-validates SysBundleRefs table & tail in AOSU1_wire[389..n1).
+    ;; Pre-validates payload bounds and SysBundleRefs table & tail in AOSU1_wire[389..n1).
     ;; p[0..40): n1@0 kernel_sz@8 init_sz@16 region_len@24 vbuf_cap@32.
-    ;; Returns total_payload (>=0) or -1 app_row, -2 bundle_bounds, -3 bundle_too_big, -4 tail, -5 trailing.
+    ;; Returns total_payload (>=0) or -1 app_row, -2 bundle_bounds, -3 bundle_too_big, -4 tail, -5 trailing, -6 payload_bounds.
     (def kcap_leaf_precheck_bundles ((buf (slice u8)) (p (slice u8))) -> i64
       (if (< (len p) 40) (return -1))
       (let* ((n1 i64 (load-u64 p 0)) (ksz i64 (load-u64 p 8)) (isz i64 (load-u64 p 16))
              (rlen i64 (load-u64 p 24)) (vcap i64 (load-u64 p 32)))
+        (if (or (= ksz 0) (= isz 0) (u> isz 262144) (u> ksz rlen) (u> isz (- rlen ksz))) (return -6))
         (if (or (< n1 389) (> n1 (len buf))) (return -1))
         (let ((cnt i64 (load-u16 buf 387)) (ap i64 389) (eoff i64 (+ ksz isz)) (i i64 0))
           (while (< i cnt)
@@ -270,15 +274,21 @@
         (if (and (!= req_tpm 0) (= (bit-and fl 4) 0)) (return -2))
         (return 0)))
 
-    ;; Validates SYS_GPU_COMMIT parameters (band, rect_xy, rect_wh, buf_va) against [U_HEAP, U_HEAP_END).
-    ;; Returns total_bytes (>0) or -1.
-    (def kcap_leaf_check_gpu_commit ((band i64) (xy i64) (wh i64) (buf_va i64)) -> i64
-      (if (or (u> band 1) (!= (shr xy 32) 0) (!= (shr wh 32) 0)) (return -1))
-      (let* ((rw i64 (bit-and wh 65535)) (rh i64 (bit-and (shr wh 16) 65535))
-             (tot i64 (shl (* rw rh) 2)))
-        (if (or (= tot 0) (u< buf_va 1074790400) (u>= buf_va 1075314688) (u> tot (- 1075314688 buf_va)))
-          (return -1))
-        (return tot)))
+    ;; Validates SYS_GPU_COMMIT parameters (bmeta = band|(dom_id<<8)|(quar<<16), rect_xy, rect_wh, buf_va).
+    ;; Returns total_bytes (>0), -22 EINVAL, -1 EPERM, or -5 EIO.
+    (def kcap_leaf_check_gpu_commit ((bmeta i64) (xy i64) (wh i64) (buf_va i64)) -> i64
+      (let ((band i64 (bit-and bmeta 255)) (did i64 (bit-and (shr bmeta 8) 255)) (quar i64 (shr bmeta 16)))
+        (if (u> band 1) (return -22))
+        (if (and (= band 1) (!= did 14)) (return -1))
+        (if (!= quar 0) (return -5))
+        (if (or (!= (shr xy 32) 0) (!= (shr wh 32) 0)) (return -22))
+        (let* ((rx i64 (bit-and xy 65535)) (ry i64 (bit-and (shr xy 16) 65535))
+               (rw i64 (bit-and wh 65535)) (rh i64 (bit-and (shr wh 16) 65535))
+               (hlim i64 (if (= band 0) 168 32)) (tot i64 (shl (* rw rh) 2)))
+          (if (or (= tot 0) (u> (+ rx rw) 320) (u> (+ ry rh) hlim)
+                  (u< buf_va 1074790400) (u>= buf_va 1075314688) (u> tot (- 1075314688 buf_va)))
+            (return -22))
+          (return tot))))
 
     ;; Computes B1 guest boot timing deltas in microseconds from ns[0..32): boot@0, s1@8, sp@16, fl@24 -> out[0..24).
     (def kcap_leaf_calc_b1_us ((ns (slice u8)) (out (slice u8 mut))) -> i64
@@ -291,8 +301,9 @@
         (return 0)))))
 
 ;; AOSSLOT1 prefetch planner, SigBlock entry classifier, and SysBundleRef row unpacker.
-(def xa-cap-boot-extra-src ()
-  '(;; Computes AOSSLOT1 prefetch layout from sec0[0..512) and caps[0..16) (slot_cap@0 verify_cap@8).
+(def xa-cap-boot-extra-src-p1 ()
+  '(
+    ;; Computes AOSSLOT1 prefetch layout from sec0[0..512) and caps[0..16) (slot_cap@0 verify_cap@8).
     ;; Writes frame20 at out[0..20) and u64s at out[24..64): n1@24 from_sec0@32 rem1@40 rd_off@48 fetch_len@56.
     ;; Returns 0 ok or -1 if n1 == 0 or n1 > 65536 or fetch_len < rem1.
     (def kcap_leaf_slot_prefetch_plan ((sec0 (slice u8)) (caps (slice u8)) (out (slice u8 mut))) -> i64
@@ -358,9 +369,161 @@
         (put-u64! out 0 sl) (put-u64! out 8 ao) (put-u64! out 16 do)
         (put-u64! out 24 (load-u64 aosu1 (+ do 32)))
         (put-u64! out 32 (load-u64 aosu1 (+ do 40)))
-        (return nx)))))
+        (return nx)))
 
-;; Full Ring-0 Stage-1 Boot & Cap32 Typed Alien-S leaf module (19 leaves).
+    ;; Constant-time byte equality over a[0..n) and b[0..n) when n >= 0; when n < 0, compares NUL-terminated a
+    ;; against b[0..-n) (exact length match). Returns 1 if equal, 0 otherwise.
+    (def kcap_leaf_ct_mem_eq ((a (slice u8)) (b (slice u8)) (n i64)) -> i64
+      (if (< n 0)
+        (let ((ln i64 (- 0 n)) (i i64 0))
+          (if (or (> ln (len b)) (>= ln (len a))) (return 0))
+          (while (< i ln)
+            (let ((ca i64 (at a i)))
+              (if (or (= ca 0) (!= ca (at b i))) (return 0)))
+            (set! i (+ i 1)))
+          (return (if (= (at a ln) 0) 1 0))))
+      (if (or (> n (len a)) (> n (len b))) (return 0))
+      (let ((i i64 0) (d i64 0))
+        (while (< i n)
+          (set! d (bit-or d (bit-xor (at a i) (at b i))))
+          (set! i (+ i 1)))
+        (return (if (= d 0) 1 0))))
+
+    ;; Plans bounded Slot-A disk reads inside [0, 2097152): cur_sec<0 validates range and writes sec_lo@0 sec_hi@8;
+    ;; cur_sec>=0 computes take_secs@0 src_off@8 copy_len@16 for one 256-KiB staging transfer.
+    (def kcap_leaf_slot_read_step ((rel_off i64) (ln i64) (cur_sec i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 24) (return 0))
+      (if (< cur_sec 0)
+        (progn
+          (if (or (u> rel_off 2097152) (u> ln (- 2097152 rel_off))) (return 0))
+          (let* ((end i64 (+ rel_off ln)) (slo i64 (shr rel_off 9)) (shi i64 (shr (+ end 511) 9)))
+            (if (u> (shl shi 9) 2097152) (return 0))
+            (put-u64! out 0 slo) (put-u64! out 8 shi)
+            (return 1))))
+      (let* ((end i64 (+ rel_off ln)) (shi i64 (shr (+ end 511) 9))
+             (rem i64 (- shi cur_sec)) (take i64 (if (u> rem 512) 512 rem))
+             (clo i64 (shl cur_sec 9)) (chi i64 (shl (+ cur_sec take) 9))
+             (lo i64 (if (u> rel_off clo) rel_off clo))
+             (hi i64 (if (u< end chi) end chi))
+             (clen i64 (if (u> hi lo) (- hi lo) 0)))
+        (put-u64! out 0 take) (put-u64! out 8 (- lo clo)) (put-u64! out 16 clen)
+        (return take)))))
+
+;; Part 2 of xa-cap-boot-extra-src Typed Alien-S leaf definitions.
+(def xa-cap-boot-extra-src-p2 ()
+  '(
+    ;; Sums rounded 4-KiB PT_LOAD pages across ph ELF64 headers and returns 1 if 1..64 pages, else 0.
+    (def kcap_leaf_elf_budget_pages ((img (slice u8)) (ph i64)) -> i64
+      (if (or (< (len img) 64) (< ph 0)) (return 0))
+      (let ((phoff i64 (load-u64 img 32)) (i i64 0) (pgs i64 0))
+        (if (or (u> phoff (len img)) (u> (* ph 56) (- (len img) phoff))) (return 0))
+        (while (< i ph)
+          (let ((off i64 (+ phoff (* i 56))))
+            (if (= (load-u32 img off) 1)
+              (let ((va i64 (load-u64 img (+ off 16))) (msz i64 (load-u64 img (+ off 40))))
+                (if (!= msz 0)
+                  (let ((lo i64 (bit-and va -4096)) (hi i64 (bit-and (+ (+ va msz) 4095) -4096)))
+                    (set! pgs (+ pgs (shr (- hi lo) 12))))))))
+          (set! i (+ i 1)))
+        (return (if (and (> pgs 0) (<= pgs 64)) 1 0))))
+
+    ;; Validates bundle framing + AOSA1 header at bbuf[0..blen) and writes aosa1_len@0 idl@8 ent_sz@16
+    ;; entry_cid[32]@24 app_id[96]@56 into out[0..152). Returns 0 ok, -1 bounds, -2 aosa1_parse, -3 bundle_size.
+    (def kcap_leaf_boot_bundle_parse ((bbuf (slice u8)) (blen i64) (out (slice u8 mut))) -> i64
+      (if (or (< blen 4) (> blen (len bbuf)) (< (len out) 152)) (return -1))
+      (let ((alen i64 (load-u32 bbuf 0)))
+        (if (or (= alen 0) (u> alen 4096) (u> (+ 4 alen) blen)) (return -1))
+        (if (< alen 10) (return -2))
+        (if (or (!= (load-u32 bbuf 4) 1095978817) (!= (at bbuf 8) 49) (!= (at bbuf 9) 0)
+                (!= (load-u16 bbuf 10) 1))
+          (return -2))
+        (let ((idl i64 (load-u16 bbuf 12)) (p i64 14))
+          (if (or (= idl 0) (> idl 96) (> (+ (+ p idl) 66) (+ 4 alen))) (return -2))
+          (let ((k i64 0)) (while (< k idl) (put! out (+ 56 k) (at bbuf (+ p k))) (set! k (+ k 1))))
+          (let* ((p2 i64 (+ (+ p idl) 64)) (nent i64 (load-u16 bbuf p2)) (p3 i64 (+ p2 2)))
+            (if (or (< nent 1) (> (+ p3 43) (+ 4 alen)) (!= (at bbuf p3) 2)) (return -2))
+            (let ((esz i64 (load-u64 bbuf (+ p3 33))))
+              (if (or (= esz 0) (u> esz 262144)) (return -2))
+              (if (!= (+ (+ 4 alen) esz) blen) (return -3))
+              (put-u64! out 0 alen) (put-u64! out 8 idl) (put-u64! out 16 esz)
+              (let ((k i64 0)) (while (< k 32) (put! out (+ 24 k) (at bbuf (+ (+ p3 1) k))) (set! k (+ k 1))))
+              (return 0))))))
+
+    ;; Finds first non-free consent ticket with ticket_id == tid in g_consent_tickets[16] (160 B/slot); returns idx or -1.
+    (def kcap_leaf_cticket_find ((tbl (slice u8)) (tid i64)) -> i64
+      (if (< (len tbl) 2560) (return -1))
+      (let ((i i64 0))
+        (while (< i 16)
+          (let ((o i64 (* i 160)))
+            (if (and (!= (at tbl o) 0) (= (load-u64 tbl (+ o 8)) tid)) (return i)))
+          (set! i (+ i 1)))
+        (return -1)))
+
+    ;; Validates CAP32_OP_TICKET_CREATE epochs/gens from req[120] and meta[0..48):
+    ;; sp_ep@0 sp_rec@8 afs_halt@16 live_eg_ep@24 ev_m_gen@32 rslot_gen@40. Returns 0 ok, -11 EAGAIN, -117 ESTALE.
+    (def kcap_leaf_cticket_create_check ((req (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len req) 120) (< (len meta) 48)) (return -22))
+      (let ((spep i64 (load-u64 meta 0)) (srec i64 (load-u64 meta 8)) (halt i64 (load-u64 meta 16)))
+        (if (or (!= (bit-and spep 1) 0) (!= srec 0) (!= halt 0)) (return -11))
+        (if (or (!= (load-u64 req 80) spep) (!= (load-u64 req 48) (load-u64 meta 24))
+                (!= (load-u32 req 72) (load-u64 meta 32)) (!= (load-u64 meta 40) (load-u64 req 8)))
+          (return -117))
+        (return 0)))
+
+    ;; Classifies CAP32_OP_MINT denial into -118 EREVOKED, -117 ESTALE, or -1 EPERM from tk[160], req[96], meta[56].
+    ;; meta: now_ms@0 rgen@8 dgen@16 cgen@24 ev_m@32 eg_ep@40 sp_ep@48 (rgen/dgen == 0 when dead).
+    (def kcap_leaf_mint_err_classify ((tk (slice u8)) (req (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len tk) 160) (< (len req) 96) (< (len meta) 56)) (return -1))
+      (let ((now i64 (load-u64 meta 0)))
+        (if (or (!= (at tk 0) 1) (!= (at tk 1) 0) (u> now (load-u64 tk 80))) (return -118))
+        (if (or (= (load-u64 meta 8) 0) (!= (load-u64 meta 8) (load-u64 tk 32))
+                (= (load-u64 meta 16) 0) (!= (load-u64 meta 16) (load-u64 tk 48))
+                (!= (load-u64 meta 24) (load-u64 tk 40))
+                (!= (load-u32 tk 124) (load-u64 meta 32))
+                (!= (load-u64 tk 96) (load-u64 meta 40))
+                (!= (load-u64 tk 104) (load-u64 meta 48))
+                (!= (load-u32 req 12) (load-u32 tk 112)))
+          (return -117))
+        (return -1)))
+
+    ;; Validates CAP32_OP_REVOKE caller, handle, and live slot epoch in tbl[1024]; returns slot (0..31) or -AOS_E*.
+    (def kcap_leaf_cap32_revoke_check ((tbl (slice u8)) (arg i64) (caller_id i64)) -> i64
+      (if (< (len tbl) 1024) (return -22))
+      (if (and (!= caller_id 2) (!= caller_id 3)) (return -1))
+      (let ((slot i64 (bit-and arg 4294967295)) (gen i64 (shr arg 32)))
+        (if (or (u>= slot 32) (= gen 0)) (return -22))
+        (let* ((o i64 (shl slot 5)) (fl i64 (load-u16 tbl (+ o 26))) (ep i64 (load-u32 tbl (+ o 20))))
+          (if (or (= (bit-and fl 1) 0) (!= ep gen)) (return -118))
+          (return slot))))
+
+    ;; Plans SigBlock prefetch copy after AOSU1 read: input out[0]=n1 out[8]=sig_pref; writes n2 into frame20[12..16)
+    ;; and writes n2@0 want_sig@8 from_pref@16 into out[0..24). Returns 0 ok or -1 if n2 == 0 or n2 > 54481.
+    (def kcap_leaf_slot_sig_plan ((frame20 (slice u8 mut)) (aosu1 (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len frame20) 20) (< (len out) 24)) (return -1))
+      (let ((n1 i64 (load-u64 out 0)) (sp i64 (load-u64 out 8)))
+        (if (or (< n1 0) (> (+ n1 4) (len aosu1))) (return -1))
+        (let ((n2 i64 (load-u32 aosu1 n1)))
+          (put-u32! frame20 12 n2)
+          (if (or (= n2 0) (u> n2 54481)) (return -1))
+          (let* ((ws i64 (+ n2 4)) (fp i64 (if (u< sp ws) sp ws)))
+            (put-u64! out 0 n2) (put-u64! out 8 ws) (put-u64! out 16 fp)
+            (return 0)))))
+
+    ;; Packs sig_entries_5x[idx*5..+5] from sc_io[0..24) and flags (bit0=ed_ok bit1=pq_ok bit2=pq_active); returns 1 if valid.
+    (def kcap_leaf_sig_step_pack ((ent5x (slice u8 mut)) (sc_io (slice u8)) (idx i64) (flags i64)) -> i64
+      (if (or (< idx 0) (>= idx 16) (< (len ent5x) 640) (< (len sc_io) 24)) (return 0))
+      (let* ((o i64 (* idx 40)) (ord i64 (load-u64 sc_io 0)) (kn i64 (load-u64 sc_io 8))
+             (rel i64 (load-u64 sc_io 16)) (ed i64 (bit-and flags 1))
+             (pq i64 (bit-and (shr flags 1) 1)) (pqa i64 (bit-and (shr flags 2) 1)))
+        (put-u64! ent5x o ord) (put-u64! ent5x (+ o 8) kn) (put-u64! ent5x (+ o 16) rel)
+        (put-u64! ent5x (+ o 24) ed) (put-u64! ent5x (+ o 32) pq)
+        (return (if (and (!= kn 0) (!= rel 0) (!= ed 0) (or (= pqa 0) (!= pq 0))) 1 0))))))
+
+;; Combined xa-cap-boot-extra-src Typed Alien-S leaf definitions.
+(def xa-cap-boot-extra-src ()
+  (append (xa-cap-boot-extra-src-p1) (xa-cap-boot-extra-src-p2)))
+
+;; Full Ring-0 Stage-1 Boot & Cap32 Typed Alien-S leaf module (29 leaves).
 (def xa-cap-boot-mod-src ()
   (append (xa-cap-boot-cap32-src) (xa-cap-boot-stage1-src) (xa-cap-boot-policy-src) (xa-cap-boot-extra-src)))
 

@@ -1,0 +1,1184 @@
+;;; AlienOS Unified Host VMM freestanding Typed Alien-S leaves (kvm_unified_vmm_leaves.aln).
+;;; Emitted into .text.alien_vmm and linked into kvm_unified (shared by kvm_unified.c and vmm_tpm.h);
+;;; pure reentrant Typed Alien-S (no heap, no GC/TLS, no FP/SIMD/x87, <= 6 flattened ABI words,
+;;; empty constant pool) verified --strict-unpriv on both x86-64 and AArch64.
+
+;; VirtIO-MMIO v2 transport state machine, DMA aperture bounds, ring pop/push, and descriptor decode.
+(def xa-vmm-virtio-src-p1 ()
+  '(
+    ;; Checks whether guest physical range [a, a + n) lies inside VdevRegs DMA aperture [dma_lo, dma_hi].
+    (def vmm_vd_gpa_ok ((vr (slice u8)) (a i64) (n i64)) -> i64
+      (if (< (len vr) 160) (return 0))
+      (let ((lo i64 (load-u64 vr 56)) (hi i64 (load-u64 vr 64)))
+        (return (if (and (u>= a lo) (u<= a hi) (u<= n (- hi a))) 1 0))))
+
+    ;; Validates virtqueue qi ring size (power-of-two <= 256), alignment, and DMA aperture containment.
+    (def vmm_vd_queue_ok ((vr (slice u8)) (qi i64)) -> i64
+      (if (or (< (len vr) 160) (< qi 0) (> qi 1)) (return 0))
+      (let* ((qo i64 (+ 80 (* qi 40)))
+             (desc i64 (load-u64 vr qo)) (avail i64 (load-u64 vr (+ qo 8)))
+             (used i64 (load-u64 vr (+ qo 16))) (num i64 (load-u32 vr (+ qo 24))))
+        (if (or (= num 0) (u> num 256) (!= (bit-and num (- num 1)) 0)
+                (!= (bit-and desc 15) 0) (!= (bit-and avail 1) 0) (!= (bit-and used 3) 0))
+          (return 0))
+        (if (= (call-leaf vmm_vd_gpa_ok vr desc (shl num 4)) 0) (return 0))
+        (if (= (call-leaf vmm_vd_gpa_ok vr avail (+ 6 (shl num 1))) 0) (return 0))
+        (return (call-leaf vmm_vd_gpa_ok vr used (+ 6 (shl num 3))))))
+
+    ;; Returns 1 when virtqueue qi is ready, DRIVER_OK without FAILED/NEEDS_RESET, accepting, and unbroken.
+    (def vmm_vd_live ((vr (slice u8)) (qi i64) (broken i64)) -> i64
+      (if (or (< (len vr) 160) (!= broken 0) (< qi 0) (> qi 1)) (return 0))
+      (let* ((nq i64 (load-u32 vr 4)) (st i64 (load-u32 vr 8))
+             (fl i64 (load-u32 vr 28)) (rdy i64 (load-u32 vr (+ (+ 80 (* qi 40)) 28))))
+        (return (if (and (u< qi nq) (= (bit-and st 196) 4) (!= rdy 0) (= (bit-and fl 11) 1)) 1 0))))
+
+    ;; Validates acquired avail_idx for queue qi, decodes ring head, and increments last_avail.
+    ;; Returns head (>= 0), -1 empty, -2 runaway avail idx, or -3 out-of-range descriptor head.
+    (def vmm_vd_pop_validate ((vr (slice u8 mut)) (qi i64) (ram (slice u8)) (avail_idx i64)) -> i64
+      (if (or (< (len vr) 160) (< qi 0) (> qi 1)) (return -2))
+      (let* ((qo i64 (+ 80 (* qi 40)))
+             (avail i64 (load-u64 vr (+ qo 8))) (num i64 (load-u32 vr (+ qo 24)))
+             (la i64 (load-u16 vr (+ qo 32))))
+        (if (= avail_idx la) (return -1))
+        (if (or (= num 0) (u> (bit-and (- avail_idx la) 65535) num)) (return -2))
+        (let* ((slot i64 (bit-and la (- num 1)))
+               (roff i64 (+ (+ avail 4) (shl slot 1))))
+          (if (or (u> roff (len ram)) (u> 2 (- (len ram) roff))) (return -3))
+          (let ((head i64 (load-u16 ram roff)))
+            (put-u16! vr (+ qo 32) (bit-and (+ la 1) 65535))
+            (if (u>= head num) (return -3))
+            (return head)))))
+
+    ;; Reads descriptor idx of a queue at desc_pa (num_idx = num<<32 | idx) into out[0..16); 0 on success.
+    (def vmm_vd_desc_read ((ram (slice u8)) (desc_pa i64) (num_idx i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return -1))
+      (let ((num i64 (shr num_idx 32)) (idx i64 (bit-and num_idx 4294967295)))
+        (if (u>= idx num) (return -1))
+        (let ((off i64 (+ desc_pa (shl idx 4))))
+          (if (or (u> off (len ram)) (u> 16 (- (len ram) off))) (return -1))
+          (let ((fl i64 (load-u16 ram (+ off 12))))
+            (if (!= (bit-and fl (bit-xor 3 -1)) 0) (return -1))
+            (put-u64! out 0 (load-u64 ram off))
+            (put-u64! out 8 (load-u64 ram (+ off 8)))
+            (return 0)))))
+
+    ;; Writes used ring slot (id_len = id<<32 | len) for queue qi, advances used_idx, and returns new used_idx.
+    (def vmm_vd_push_used_write ((vr (slice u8 mut)) (qi i64) (ram (slice u8 mut)) (id_len i64)) -> i64
+      (if (or (< (len vr) 160) (< qi 0) (> qi 1)) (return -1))
+      (let* ((qo i64 (+ 80 (* qi 40)))
+             (used i64 (load-u64 vr (+ qo 16))) (num i64 (load-u32 vr (+ qo 24)))
+             (ui i64 (load-u16 vr (+ qo 34))))
+        (if (= num 0) (return -1))
+        (let ((eoff i64 (+ (+ used 4) (shl (bit-and ui (- num 1)) 3))))
+          (if (or (u> eoff (len ram)) (u> 8 (- (len ram) eoff))) (return -1))
+          (put-u32! ram eoff (shr id_len 32))
+          (put-u32! ram (+ eoff 4) (bit-and id_len 4294967295))
+          (let ((nui i64 (bit-and (+ ui 1) 65535)))
+            (put-u16! vr (+ qo 34) nui)
+            (return nui)))))
+
+    ;; Handles a 4-byte VirtIO-MMIO v2 register read at offset off; returns the 32-bit register value.
+    (def vmm_vd_mmio_read ((vr (slice u8)) (off i64)) -> i64
+      (if (< (len vr) 160) (return 0))
+      (if (= off 0) (return 1953655158))
+      (if (= off 4) (return 2))
+      (if (= off 8) (return (load-u32 vr 0)))
+      (if (= off 12) (return 1313620224))
+      (if (= off 16)
+        (let ((s i64 (load-u32 vr 12)) (f i64 (load-u64 vr 32)))
+          (return (if (= s 0) (bit-and f 4294967295) (if (= s 1) (shr f 32) 0)))))
+      (let ((qs i64 (load-u32 vr 20)) (nq i64 (load-u32 vr 4)))
+        (if (= off 52) (return (if (u< qs nq) 256 0)))
+        (if (= off 68) (return (if (u< qs nq) (load-u32 vr (+ (+ 80 (* qs 40)) 28)) 0))))
+      (if (= off 96) (return (load-u32 vr 24)))
+      (if (= off 112) (return (load-u32 vr 8)))
+      (if (and (u>= off 256) (u<= (+ off 4) 264)) (return (load-u32 vr (+ 72 (- off 256)))))
+      (return 0))))
+
+;; Part 2 of xa-vmm-virtio-src Typed Alien-S leaf definitions.
+(def xa-vmm-virtio-src-p2 ()
+  '(
+    ;; Handles a 4-byte VirtIO-MMIO v2 register write at offset off.
+    ;; Returns 0=ok, 1=notify queue val, 2=reset requested, -1=protocol fault.
+    (def vmm_vd_mmio_write ((vr (slice u8 mut)) (off i64) (val i64) (broken i64)) -> i64
+      (if (< (len vr) 160) (return -1))
+      (let ((v i64 (bit-and val 4294967295)) (nq i64 (load-u32 vr 4))
+            (st i64 (load-u32 vr 8)) (fl i64 (load-u32 vr 28)))
+        (if (= off 20) (progn (put-u32! vr 12 v) (return 0)))
+        (if (= off 36) (progn (put-u32! vr 16 v) (return 0)))
+        (if (= off 32)
+          (let ((gfs i64 (load-u32 vr 16)) (gf i64 (load-u64 vr 40)))
+            (if (or (u> gfs 1) (!= (bit-and st 8) 0)) (return -1))
+            (put-u64! vr 40
+              (if (= gfs 0) (bit-or (bit-and gf (shl 4294967295 32)) v)
+                (bit-or (bit-and gf 4294967295) (shl v 32))))
+            (return 0)))
+        (if (= off 48) (progn (put-u32! vr 20 v) (return 0)))
+        (if (= off 80)
+          (if (u>= v nq) (return -1) (return (call-leaf vmm_vd_live vr v broken))))
+        (if (= off 100) (progn (put-u32! vr 24 (bit-and (load-u32 vr 24) (bit-xor v -1))) (return 0)))
+        (if (= off 112)
+          (progn
+            (if (= v 0) (return 2))
+            (if (or (!= (bit-and fl 10) 0) (!= (bit-and v st) st)
+                    (!= (bit-and v (bit-xor 143 -1)) 0))
+              (return -1))
+            (if (and (!= (bit-and v 8) 0) (= (bit-and st 8) 0))
+              (let ((gf i64 (load-u64 vr 40)) (df i64 (load-u64 vr 32)))
+                (if (or (= (bit-and gf 4294967296) 0) (!= (bit-and gf (bit-xor df -1)) 0))
+                  (set! v (bit-and v (bit-xor 8 -1))))))
+            (if (and (!= (bit-and v 4) 0) (= (bit-and st 4) 0))
+              (progn
+                (if (= (bit-and v 8) 0) (return -1))
+                (let ((i i64 0))
+                  (while (u< i nq)
+                    (if (= (load-u32 vr (+ (+ 80 (* i 40)) 28)) 0) (return -1))
+                    (set! i (+ i 1))))
+                (put-u32! vr 28 (bit-or fl 1))))
+            (put-u32! vr 8 v)
+            (return 0)))
+        (if (or (< off 56) (> off 164) (!= (bit-and fl 2) 0)) (return -1))
+        (let ((qs i64 (load-u32 vr 20)))
+          (if (u>= qs nq) (return -1))
+          (let ((qo i64 (+ 80 (* qs 40))))
+            (if (and (!= (load-u32 vr (+ qo 28)) 0) (!= off 68)) (return -1))
+            (if (= off 56) (progn (put-u32! vr (+ qo 24) v) (return 0)))
+            (if (= off 68)
+              (progn
+                (if (u> v 1) (return -1))
+                (if (and (!= v 0) (or (= (bit-and st 8) 0) (= (call-leaf vmm_vd_queue_ok vr qs) 0)))
+                  (return -1))
+                (put-u32! vr (+ qo 28) v) (put-u32! vr (+ qo 32) 0)
+                (return 0)))
+            (let ((fo i64 (if (or (= off 128) (= off 132)) qo
+                            (if (or (= off 144) (= off 148)) (+ qo 8)
+                              (if (or (= off 160) (= off 164)) (+ qo 16) -1)))))
+              (if (< fo 0) (return -1))
+              (let ((cur i64 (load-u64 vr fo)))
+                (put-u64! vr fo
+                  (if (= (bit-and off 4) 0) (bit-or (bit-and cur (shl 4294967295 32)) v)
+                    (bit-or (bit-and cur 4294967295) (shl v 32)))))
+              (return 0))))))
+
+    ;; Device lifecycle on VdevRegs vr[0..160): op_kind<4 initializes device kind 0=blk,1=net,2=gpu,3=inp
+    ;; with DMA bounds/MAC/config; op_kind==4 clears queue/selector state on reset (arg=timed_out).
+    (def vmm_vd_lifecycle ((vr (slice u8 mut)) (op_kind i64) (capstone i64) (arg i64)) -> i64
+      (if (< (len vr) 160) (return -1))
+      (if (= op_kind 4)
+        (progn
+          (put-u32! vr 12 0) (put-u32! vr 16 0) (put-u32! vr 20 0) (put-u64! vr 40 0)
+          (let ((z i64 80)) (while (< z 160) (put-u64! vr z 0) (set! z (+ z 8))))
+          (if (= arg 0)
+            (progn
+              (put-u32! vr 8 (if (!= (bit-and (load-u32 vr 28) 8) 0) 64 0))
+              (put-u32! vr 24 0)))
+          (return 0)))
+      (let ((z i64 0)) (while (< z 160) (put-u64! vr z 0) (set! z (+ z 8))))
+      (put-u32! vr 28 (if (!= capstone 0) 4 0))
+      (if (= op_kind 0)
+        (progn
+          (put-u32! vr 0 2) (put-u32! vr 4 1) (put-u64! vr 32 4294967808)
+          (put-u64! vr 56 33554432) (put-u64! vr 64 36978688) (put-u64! vr 72 arg)
+          (return 0)))
+      (if (= op_kind 1)
+        (progn
+          (put-u32! vr 0 1) (put-u32! vr 4 2) (put-u64! vr 32 4294967296)
+          (put-u64! vr 56 36978688) (put-u64! vr 64 37244928)
+          (put! vr 72 82) (put! vr 73 84) (put! vr 74 0)
+          (put! vr 75 18) (put! vr 76 52) (put! vr 77 86)
+          (return 0)))
+      (if (= op_kind 2)
+        (progn
+          (put-u32! vr 0 16) (put-u32! vr 4 1) (put-u64! vr 32 4294967296)
+          (put-u64! vr 56 37244928) (put-u64! vr 64 37580800)
+          (return 0)))
+      (if (= op_kind 3)
+        (progn
+          (put-u32! vr 0 18) (put-u32! vr 4 1) (put-u64! vr 32 4294967296)
+          (put-u64! vr 56 37580800) (put-u64! vr 64 37588992)
+          (return 0)))
+      (return -1))))
+
+;; Combined xa-vmm-virtio-src Typed Alien-S leaf definitions.
+(def xa-vmm-virtio-src ()
+  (append (xa-vmm-virtio-src-p1) (xa-vmm-virtio-src-p2)))
+
+;; CAPSTONE-VTPM-V1 PTP CRB MMIO control/data register and worker-completion state machine.
+(def xa-vmm-tpm-src ()
+  '(;; Handles PTP CRB MMIO access over vtpm_crb_state_t st[0..48), data_buf dbuf[0..3968), and args[0..40)
+    ;; (off@0, len@4, is_write@8, cur_start@12, cur_pend@16, new_start@20, new_pend@24, pad@28, data[8]@32).
+    ;; Returns action mask: 1=store ctrl_start, 2=store req_pending, 4=zero req_buf, 8=copy req_buf, 16=wake, 32=bad.
+    (def vmm_vtpm_mmio_ctrl ((st (slice u8 mut)) (dbuf (slice u8 mut)) (args (slice u8 mut))) -> i64
+      (if (or (< (len st) 48) (< (len dbuf) 3968) (< (len args) 40)) (return 32))
+      (let* ((off i64 (load-u32 args 0)) (dlen i64 (load-u32 args 4))
+             (wr i64 (load-u32 args 8)) (cstart i64 (load-u32 args 12))
+             (cpend i64 (load-u32 args 16)) (val i64 (load-u32 args 32))
+             (act i64 0))
+        (if (>= off 128)
+          (let* ((boff i64 (- off 128))
+                 (ok4 i64 (if (and (= dlen 4) (= (bit-and boff 3) 0) (u<= (+ boff 4) 3968)) 1 0))
+                 (ok8 i64 (if (and (= dlen 8) (= (bit-and boff 7) 0) (u<= (+ boff 8) 3968)) 1 0)))
+            (if (and (= ok4 0) (= ok8 0)) (progn (put-u32! st 8 1) (return 32)))
+            (if (= dlen 4)
+              (if (!= wr 0) (put-u32! dbuf boff val) (put-u32! args 32 (load-u32 dbuf boff)))
+              (if (!= wr 0) (put-u64! dbuf boff (load-u64 args 32)) (put-u64! args 32 (load-u64 dbuf boff))))
+            (return 0)))
+        (if (or (!= dlen 4) (!= (bit-and off 3) 0))
+          (progn (put-u32! st 8 1) (return 32)))
+        (if (= off 0)
+          (if (= wr 0) (put-u32! args 32 (bit-or 129 (if (!= (load-u32 st 0) 0) 2 0))))
+          (if (= off 8)
+            (if (!= wr 0)
+              (progn
+                (if (!= (bit-and val 1) 0) (put-u32! st 0 1))
+                (if (!= (bit-and val 2) 0) (put-u32! st 0 0))))
+            (if (= off 64)
+              (if (= wr 0)
+                (put-u32! args 32 (bit-or (if (!= (load-u32 st 4) 0) 1 0) (if (!= (load-u32 st 16) 0) 2 0)))
+                (progn
+                  (if (and (!= (bit-and val 1) 0) (= (load-u32 st 20) 0) (= cpend 0))
+                    (progn (put-u32! st 4 1) (put-u32! st 12 0) (put-u32! st 8 0) (put-u32! st 16 0)))
+                  (if (!= (bit-and val 2) 0)
+                    (progn
+                      (put-u64! st 32 (+ (load-u64 st 32) 1))
+                      (put-u32! st 16 1) (put-u32! st 4 0)
+                      (let ((z i64 0)) (while (< z 3968) (put-u64! dbuf z 0) (set! z (+ z 8))))
+                      (put-u32! args 20 0) (set! act (bit-or act 1))
+                      (if (= (load-u32 st 20) 0)
+                        (progn
+                          (put-u32! args 24 0) (set! act (bit-or act 6))
+                          (put-u32! st 12 1) (put-u32! st 16 0))
+                        (set! act (bit-or act 16)))))))
+              (if (= off 68)
+                (if (= wr 0)
+                  (put-u32! args 32 (bit-or (if (!= (load-u32 st 8) 0) 1 0) (if (!= (load-u32 st 12) 0) 2 0))))
+                (if (= off 76)
+                  (if (= wr 0)
+                    (put-u32! args 32 cstart)
+                    (if (!= (bit-and val 1) 0)
+                      (if (or (!= (load-u32 st 20) 0) (!= cpend 0))
+                        (put-u32! st 8 1)
+                        (if (or (= (load-u32 st 0) 0) (= (load-u32 st 4) 0))
+                          (progn
+                            (put-u32! st 8 1)
+                            (let ((z i64 0)) (while (< z 3968) (put-u64! dbuf z 0) (set! z (+ z 8))))
+                            (put! dbuf 0 128) (put! dbuf 1 1) (put! dbuf 5 10)
+                            (put! dbuf 8 9) (put! dbuf 9 7)
+                            (put-u32! args 20 0) (set! act (bit-or act 1)))
+                          (let ((wlen i64 (bit-or (bit-or (shl (at dbuf 2) 24) (shl (at dbuf 3) 16))
+                                                  (bit-or (shl (at dbuf 4) 8) (at dbuf 5)))))
+                            (if (or (< wlen 10) (> wlen 3968))
+                              (progn
+                                (put-u32! st 8 1)
+                                (let ((z i64 0)) (while (< z 3968) (put-u64! dbuf z 0) (set! z (+ z 8))))
+                                (put! dbuf 0 128) (put! dbuf 1 1) (put! dbuf 5 10)
+                                (put! dbuf 8 1) (put! dbuf 9 66)
+                                (put-u32! args 20 0) (set! act (bit-or act 1)))
+                              (if (!= (load-u32 st 24) 0)
+                                (progn (put-u32! args 20 1) (set! act (bit-or act 1)))
+                                (progn
+                                  (put-u32! st 28 wlen)
+                                  (put-u64! st 40 (load-u64 st 32))
+                                  (put-u32! args 20 1) (put-u32! args 24 1)
+                                  (set! act (bit-or act 27))))))))))
+                  (if (or (= off 88) (= off 100))
+                    (if (= wr 0) (put-u32! args 32 3968))
+                    (if (or (= off 92) (= off 104))
+                      (if (= wr 0) (put-u32! args 32 3489681536))
+                      (if (= wr 0) (put-u32! args 32 0)))))))))
+        (return act)))
+
+    ;; Handles aligned 4-byte or 8-byte CRB data-buffer MMIO access (off_rw = off<<1 | is_write).
+    ;; Returns 0 on success, or -1 on misaligned/out-of-bounds access (zeroing data on read).
+    (def vmm_vtpm_mmio_data ((dbuf (slice u8 mut)) (data (slice u8 mut)) (off_rw i64) (dlen i64)) -> i64
+      (if (< (len dbuf) 3968) (return -1))
+      (let* ((off i64 (shr off_rw 1)) (wr i64 (bit-and off_rw 1))
+             (boff i64 (- off 128))
+             (ok4 i64 (if (and (= dlen 4) (= (bit-and boff 3) 0) (u<= (+ boff 4) 3968)) 1 0))
+             (ok8 i64 (if (and (= dlen 8) (= (bit-and boff 7) 0) (u<= (+ boff 8) 3968)) 1 0)))
+        (if (or (and (= ok4 0) (= ok8 0)) (u> dlen (len data)))
+          (progn
+            (if (= wr 0)
+              (let ((i i64 0) (lim i64 (if (u< dlen (len data)) dlen (len data))))
+                (while (< i lim) (put! data i 0) (set! i (+ i 1)))))
+            (return -1)))
+        (if (= dlen 4)
+          (if (!= wr 0) (put-u32! dbuf boff (load-u32 data 0)) (put-u32! data 0 (load-u32 dbuf boff)))
+          (if (!= wr 0) (put-u64! dbuf boff (load-u64 data 0)) (put-u64! data 0 (load-u64 dbuf boff))))
+        (return 0)))
+
+    ;; Copies pending vTPM CRB request into dst[16..16+rlen), packs rgen@0 and stall_ms@8 into dst[0..16),
+    ;; scrubs req_buf, and sets worker_busy=1; returns req_len. (stall_ms is passed in dst@8 before call.)
+    (def vmm_vtpm_take_state ((st (slice u8 mut)) (req_buf (slice u8 mut)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len st) 48) (< (len req_buf) 3968) (< (len dst) 3984)) (return 0))
+      (let ((rlen i64 (load-u32 st 28)))
+        (if (> rlen 3968) (return 0))
+        (put-u64! dst 0 (load-u64 st 40))
+        (let ((i i64 0))
+          (while (<= (+ i 8) rlen) (put-u64! dst (+ 16 i) (load-u64 req_buf i)) (set! i (+ i 8)))
+          (while (< i rlen) (put! dst (+ 16 i) (at req_buf i)) (set! i (+ i 1))))
+        (let ((z i64 0)) (while (< z 3968) (put-u64! req_buf z 0) (set! z (+ z 8))))
+        (put-u32! st 20 1)
+        (return rlen)))
+
+    ;; Updates vtpm_crb_state_t on worker completion and scrubs data_buf as required.
+    ;; Returns 1=copy rsp + clear ctrl_start, 2=clear ctrl_start only, 0=no ctrl_start store.
+    (def vmm_vtpm_finish_state ((st (slice u8 mut)) (dbuf (slice u8 mut)) (worker_gen i64)) -> i64
+      (if (or (< (len st) 48) (< (len dbuf) 3968)) (return 0))
+      (let ((rgen i64 (load-u64 st 32)) (gidle i64 (load-u32 st 16)))
+        (put-u32! st 20 0)
+        (if (and (= worker_gen rgen) (= gidle 0))
+          (progn
+            (let ((z i64 0)) (while (< z 3968) (put-u64! dbuf z 0) (set! z (+ z 8))))
+            (return 1)))
+        (let ((ret i64 0))
+          (if (= worker_gen rgen)
+            (progn
+              (let ((z i64 0)) (while (< z 3968) (put-u64! dbuf z 0) (set! z (+ z 8))))
+              (set! ret 2)))
+          (if (!= gidle 0)
+            (progn (put-u32! st 12 1) (put-u32! st 4 0) (put-u32! st 16 0)))
+          (return ret))))))
+
+;; VirtIO-GPU 2D command engine, overlay-isolated 2D blit, and RGB24 PPM pixel packer.
+(def xa-vmm-gpu-src-p1 ()
+  '(
+    ;; Decodes and validates one VirtIO-GPU 2D command chain at head over GpuState gs[0..168) and guest ram.
+    ;; Returns 0=ok (rtype written), 1=ok + blit required, 2=RESOURCE_FLUSH (rtype deferred), -1=bad chain, -2=DMA OOB.
+    (def vmm_gpu_exec_cmd ((vr (slice u8)) (ram (slice u8 mut)) (gs (slice u8 mut))) -> i64
+      (if (or (< (len vr) 160) (< (len gs) 232)) (return -1))
+      (let* ((head i64 (load-u32 gs 156)) (dpa i64 (load-u64 vr 80)) (qnum i64 (load-u32 vr 104))
+             (lo i64 (load-u64 vr 56)) (hi i64 (load-u64 vr 64)) (rlen i64 (len ram)))
+        (if (u>= head qnum) (return -1))
+        (let ((o0 i64 (+ dpa (shl head 4))))
+          (if (or (u> o0 rlen) (u> 16 (- rlen o0))) (return -1))
+          (let* ((ca i64 (load-u64 ram o0)) (cl i64 (load-u32 ram (+ o0 8)))
+                 (cf i64 (load-u16 ram (+ o0 12))) (cn i64 (load-u16 ram (+ o0 14))))
+            (if (or (!= (bit-and cf (bit-xor 3 -1)) 0) (= (bit-and cf 1) 0) (!= (bit-and cf 2) 0)
+                    (u>= cn qnum) (< cl 24))
+              (return -1))
+            (let ((o1 i64 (+ dpa (shl cn 4))))
+              (if (or (u> o1 rlen) (u> 16 (- rlen o1))) (return -1))
+              (let* ((ra i64 (load-u64 ram o1)) (rl i64 (load-u32 ram (+ o1 8)))
+                     (rf i64 (load-u16 ram (+ o1 12))))
+                (if (or (!= (bit-and rf (bit-xor 3 -1)) 0) (!= (bit-and rf 1) 0) (= (bit-and rf 2) 0) (< rl 24))
+                  (return -1))
+                (if (or (u< ca lo) (u> ca hi) (u> cl (- hi ca)) (u< ra lo) (u> ra hi) (u> rl (- hi ra))
+                        (u> (+ ca cl) rlen) (u> (+ ra rl) rlen))
+                  (return -2))
+                (let ((z i64 0))
+                  (while (<= (+ z 8) rl) (put-u64! ram (+ ra z) 0) (set! z (+ z 8)))
+                  (while (< z rl) (put! ram (+ ra z) 0) (set! z (+ z 1))))
+                (let ((ty i64 (load-u32 ram ca)) (rtype i64 4352) (used i64 24) (ret i64 0))
+                  (if (= ty 256)
+                    (if (>= rl 408)
+                      (progn
+                        (set! rtype 4353) (set! used 408)
+                        (put-u32! ram (+ ra 32) 320) (put-u32! ram (+ ra 36) 200) (put-u32! ram (+ ra 40) 1))
+                      (set! rtype 4611))
+                    (if (and (= ty 257) (>= cl 40))
+                      (let ((rid i64 (load-u32 ram (+ ca 24))) (w i64 (load-u32 ram (+ ca 32)))
+                            (h i64 (load-u32 ram (+ ca 36))))
+                        (if (and (>= rid 1) (< rid 4) (<= w 320) (<= h 200))
+                          (progn (put-u32! gs (+ 48 (shl rid 2)) w) (put-u32! gs (+ 64 (shl rid 2)) h))
+                          (set! rtype 4611)))
+                      (if (and (= ty 262) (>= cl 48))
+                        (let ((rid i64 (load-u32 ram (+ ca 24))) (nent i64 (load-u32 ram (+ ca 28)))
+                              (bpa i64 (load-u64 ram (+ ca 32))) (blen i64 (load-u32 ram (+ ca 40))))
+                          (if (and (>= rid 1) (< rid 4) (= nent 1)
+                                   (u>= bpa lo) (u<= bpa hi) (u<= blen (- hi bpa)))
+                            (progn (put-u64! gs (shl rid 3) bpa) (put-u32! gs (+ 32 (shl rid 2)) blen))
+                            (set! rtype 4611)))
+                        (if (and (= ty 259) (>= cl 48))
+                          (let ((rid i64 (load-u32 ram (+ ca 44))))
+                            (if (< rid 4) (put-u32! gs 80 rid) (set! rtype 4611)))
+                          (if (and (= ty 261) (>= cl 56))
+                            (let* ((rx i64 (load-u32 ram (+ ca 24))) (ry i64 (load-u32 ram (+ ca 28)))
+                                   (rw i64 (load-u32 ram (+ ca 32))) (rh i64 (load-u32 ram (+ ca 36)))
+                                   (rid i64 (load-u32 ram (+ ca 48))))
+                              (if (and (>= rid 1) (< rid 4))
+                                (let* ((sw i64 (load-u32 gs (+ 48 (shl rid 2))))
+                                       (sh i64 (load-u32 gs (+ 64 (shl rid 2))))
+                                       (spa i64 (load-u64 gs (shl rid 3)))
+                                       (slen i64 (load-u32 gs (+ 32 (shl rid 2))))
+                                       (need i64 (shl (* sw sh) 2)))
+                                  (if (and (> need 0) (!= spa 0) (u>= slen need)
+                                           (u>= spa lo) (u<= spa hi) (u<= need (- hi spa))
+                                           (> rw 0) (> rh 0) (< rx sw) (<= rw (- sw rx))
+                                           (< ry sh) (<= rh (- sh ry)))
+                                    (if (or (= rid 1) (= rid 2))
+                                      (progn
+                                        (put-u32! gs 132 rid) (put-u32! gs 136 rx) (put-u32! gs 140 ry)
+                                        (put-u32! gs 144 rw) (put-u32! gs 148 rh) (put-u32! gs 152 sw)
+                                        (put-u64! gs 160 spa) (set! ret 1)))
+                                    (set! rtype 4611)))
+                                (set! rtype 4611)))
+                            (if (and (= ty 260) (>= cl 48))
+                              (progn (put-u32! gs 128 (load-u32 ram (+ ca 40))) (set! ret 2))
+                              (set! rtype 4611)))))))
+                  (put-u64! gs 112 ra) (put-u32! gs 120 used) (put-u32! gs 124 rtype)
+                  (if (!= ret 2) (put-u32! ram ra rtype))
+                  (return ret))))))))
+
+    ;; Blits one validated TRANSFER_TO_HOST_2D rectangle from guest ram into scanout[320*200],
+    ;; enforcing strict client/overlay row isolation (client: rows 0..167, overlay: rows 168..199).
+    (def vmm_gpu_blit_2d ((scanout (slice u8 mut)) (ram (slice u8)) (gs (slice u8))) -> i64
+      (if (or (< (len scanout) 256000) (< (len gs) 168)) (return -1))
+      (let* ((rid i64 (load-u32 gs 132)) (rx i64 (load-u32 gs 136)) (ry i64 (load-u32 gs 140))
+             (rw i64 (load-u32 gs 144)) (rh i64 (load-u32 gs 148)) (sw i64 (load-u32 gs 152))
+             (spa i64 (load-u64 gs 160))
+             (ybase i64 (if (= rid 1) 0 168))
+             (ylim i64 (if (= rid 1) 168 32))
+             (maxy i64 (if (> (+ ry rh) ylim) ylim (+ ry rh)))
+             (y i64 ry))
+        (if (and (!= rid 1) (!= rid 2)) (return -1))
+        (while (< y maxy)
+          (let ((doff i64 (shl (+ (* (+ ybase y) 320) rx) 2))
+                (soff i64 (+ spa (shl (+ (* y sw) rx) 2)))
+                (x i64 0))
+            (if (or (u> (+ doff (shl rw 2)) (len scanout)) (u> (+ soff (shl rw 2)) (len ram)))
+              (return -1))
+            (while (< x rw)
+              (put-u32! scanout (+ doff (shl x 2)) (load-u32 ram (+ soff (shl x 2))))
+              (set! x (+ x 1))))
+          (set! y (+ y 1)))
+        (return 0)))))
+
+;; Part 2 of xa-vmm-gpu-src Typed Alien-S leaf definitions.
+(def xa-vmm-gpu-src-p2 ()
+  '(
+    ;; Packs 320x200 BGRA/ARGB scanout pixels px[0..256000) into a complete P6 PPM image out[0..192015).
+    (def vmm_gpu_pack_ppm_rgb ((px (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len px) 256000) (< (len out) 192015)) (return -1))
+      (put! out 0 80) (put! out 1 54) (put! out 2 10) (put! out 3 51) (put! out 4 50)
+      (put! out 5 48) (put! out 6 32) (put! out 7 50) (put! out 8 48) (put! out 9 48)
+      (put! out 10 10) (put! out 11 50) (put! out 12 53) (put! out 13 53) (put! out 14 10)
+      (let ((i i64 0) (o i64 15))
+        (while (< i 64000)
+          (let ((p i64 (load-u32 px (shl i 2))))
+            (put! out o (bit-and (shr p 16) 255))
+            (put! out (+ o 1) (bit-and (shr p 8) 255))
+            (put! out (+ o 2) (bit-and p 255)))
+          (set! i (+ i 1)) (set! o (+ o 3)))
+        (return 192015)))
+
+    ;; VirtIO-GPU flush & stall control over VdevRegs vr, ram, and GpuState gs[0..232):
+    ;; op=0 (in gs@84): RESOURCE_FLUSH (head_cfg in gs@88, now in gs@96, start in gs@104); returns 0=ok, 1=stalled, 2=client, 3=ovl.
+    ;; op=1 (in gs@84): finish expired stall timer (broken in gs@156); writes deferred rtype + used entry, returns new used_idx or -1.
+    (def vmm_gpu_flush_op ((vr (slice u8 mut)) (ram (slice u8 mut)) (gs (slice u8 mut))) -> i64
+      (if (or (< (len vr) 160) (< (len gs) 232)) (return -1))
+      (if (= (load-u32 gs 84) 1)
+        (progn
+          (put-u32! gs 216 0)
+          (if (or (!= (load-u64 vr 48) (load-u64 gs 200))
+                  (= (call-leaf vmm_vd_live vr 0 (load-u32 gs 156)) 0))
+            (return -1))
+          (let ((rgpa i64 (load-u64 gs 184)) (rt i64 (load-u32 gs 228))
+                (hd i64 (load-u32 gs 220)) (us i64 (load-u32 gs 224)))
+            (if (and (= (call-leaf vmm_vd_gpa_ok vr rgpa 4) 1) (u<= (+ rgpa 4) (len ram)))
+              (put-u32! ram rgpa rt))
+            (return (call-leaf vmm_vd_push_used_write vr 0 ram (bit-or (shl hd 32) us))))))
+      (put-u64! gs 168 (+ (load-u64 gs 168) 1))
+      (let* ((hcfg i64 (load-u64 gs 88)) (now i64 (load-u64 gs 96)) (start i64 (load-u64 gs 104))
+             (head i64 (bit-and hcfg 65535)) (cap i64 (bit-and (shr hcfg 16) 1))
+             (can_st i64 (bit-and (shr hcfg 17) 1)) (st_ms i64 (shr hcfg 24)))
+        (if (!= can_st 0)
+          (progn
+            (put-u32! gs 216 1) (put-u32! gs 220 head)
+            (put-u32! gs 224 (load-u32 gs 120)) (put-u32! gs 228 (load-u32 gs 124))
+            (put-u64! gs 184 (load-u64 gs 112)) (put-u64! gs 200 (load-u64 vr 48))
+            (put-u64! gs 192 (+ now (* st_ms 1000000)))
+            (return 1)))
+        (let ((rgpa i64 (load-u64 gs 112)))
+          (if (u<= (+ rgpa 4) (len ram)) (put-u32! ram rgpa (load-u32 gs 124))))
+        (if (!= cap 0)
+          (let ((frid i64 (load-u32 gs 128)))
+            (if (= frid 1) (progn (put-u32! gs 208 1) (return 2)))
+            (if (= frid 2)
+              (progn
+                (if (and (!= (load-u32 gs 208) 0) (= (load-u32 gs 212) 0))
+                  (progn (put-u32! gs 212 1) (put-u64! gs 176 (- now start))))
+                (return 3)))))
+        (return 0)))))
+
+;; Combined xa-vmm-gpu-src Typed Alien-S leaf definitions.
+(def xa-vmm-gpu-src ()
+  (append (xa-vmm-gpu-src-p1) (xa-vmm-gpu-src-p2)))
+
+;; VirtIO-Blk request chain parser, inline-peek validator, DMA scatter/gather copier, AFS cut mask, and VirtIO-Net.
+(def xa-vmm-blk-net-src-p1 ()
+  '(
+    ;; Parses and validates a 2..4 descriptor VirtIO-Blk request chain starting at head (in out@56).
+    ;; Populates BlkReqMeta out[0..112); returns 0 on success, -1 on malformed chain or DMA violation.
+    (def vmm_blk_parse_chain ((vr (slice u8)) (ram (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len vr) 160) (< (len out) 112)) (return -1))
+      (let* ((head i64 (load-u32 out 56)) (dpa i64 (load-u64 vr 80))
+             (num i64 (load-u32 vr 104)) (rlen i64 (len ram))
+             (i i64 head) (n i64 0) (done i64 0))
+        (while (= done 0)
+          (if (or (= n 4) (u>= i num)) (return -1))
+          (let ((off i64 (+ dpa (shl i 4))))
+            (if (or (u> off rlen) (u> 16 (- rlen off))) (return -1))
+            (let ((fl i64 (load-u16 ram (+ off 12))) (nx i64 (load-u16 ram (+ off 14))))
+              (if (!= (bit-and fl (bit-xor 3 -1)) 0) (return -1))
+              (put-u64! out (shl n 3) (load-u64 ram off))
+              (put-u32! out (+ 32 (shl n 2)) (load-u32 ram (+ off 8)))
+              (put-u16! out (+ 48 (shl n 1)) fl)
+              (set! n (+ n 1))
+              (if (= (bit-and fl 1) 0) (set! done 1) (set! i nx)))))
+        (put-u32! out 60 n)
+        (if (< n 2) (return -1))
+        (let* ((a0 i64 (load-u64 out 0)) (l0 i64 (load-u32 out 32)) (f0 i64 (load-u16 out 48))
+               (an i64 (load-u64 out (shl (- n 1) 3))) (ln i64 (load-u32 out (+ 32 (shl (- n 1) 2))))
+               (fnl i64 (load-u16 out (+ 48 (shl (- n 1) 1)))))
+          (if (or (< l0 16) (!= (bit-and f0 2) 0) (= (call-leaf vmm_vd_gpa_ok vr a0 16) 0)
+                  (= (bit-and fnl 2) 0) (< ln 1) (= (call-leaf vmm_vd_gpa_ok vr an 1) 0)
+                  (u> (+ a0 16) rlen))
+            (return -1))
+          (let ((ty i64 (load-u32 ram a0)) (sec i64 (load-u64 ram (+ a0 8))) (tot i64 0))
+            (put-u32! out 64 ty) (put-u64! out 72 sec)
+            (if (or (= ty 0) (= ty 1))
+              (progn
+                (if (< n 3) (return -1))
+                (let ((ww i64 (if (= ty 0) 1 0)) (k i64 1))
+                  (while (< k (- n 1))
+                    (let ((ak i64 (load-u64 out (shl k 3))) (lk i64 (load-u32 out (+ 32 (shl k 2))))
+                          (fk i64 (load-u16 out (+ 48 (shl k 1)))))
+                      (if (or (!= (bit-and lk 511) 0) (u> lk 1048576) (u> (+ tot lk) 1048576)
+                              (!= (if (!= (bit-and fk 2) 0) 1 0) ww)
+                              (= (call-leaf vmm_vd_gpa_ok vr ak lk) 0))
+                        (return -1))
+                      (set! tot (+ tot lk)))
+                    (set! k (+ k 1)))))
+              (if (and (= ty 4) (!= n 2)) (return -1)))
+            (put-u64! out 80 tot)
+            (put-u64! out 88 (load-u64 vr 48))
+            (put-u64! out 96 (load-u64 vr 56))
+            (put-u64! out 104 (load-u64 vr 64))
+            (return 0)))))
+
+    ;; Peeks at the next available VirtIO-Blk request without popping to decide inline vCPU execution safety.
+    ;; Returns 1 if non-flush READ (<= 256 KiB) or small WRITE (<= 32 KiB) is eligible, else 0.
+    (def vmm_blk_peek_inline ((vr (slice u8)) (ram (slice u8)) (avail_idx i64) (broken i64)) -> i64
+      (if (= (call-leaf vmm_vd_live vr 0 broken) 0) (return 0))
+      (let* ((dpa i64 (load-u64 vr 80)) (avail i64 (load-u64 vr 88))
+             (num i64 (load-u32 vr 104)) (la i64 (load-u16 vr 112)) (rlen i64 (len ram)))
+        (if (or (= num 0) (= avail_idx la) (u> (bit-and (- avail_idx la) 65535) num)) (return 0))
+        (let ((roff i64 (+ (+ avail 4) (shl (bit-and la (- num 1)) 1))))
+          (if (or (u> roff rlen) (u> 2 (- rlen roff))) (return 0))
+          (let ((head i64 (load-u16 ram roff)))
+            (if (u>= head num) (return 0))
+            (let ((o0 i64 (+ dpa (shl head 4))))
+              (if (or (u> o0 rlen) (u> 16 (- rlen o0))) (return 0))
+              (let* ((a0 i64 (load-u64 ram o0)) (l0 i64 (load-u32 ram (+ o0 8)))
+                     (f0 i64 (load-u16 ram (+ o0 12))) (nx i64 (load-u16 ram (+ o0 14))))
+                (if (or (!= (bit-and f0 (bit-xor 3 -1)) 0) (< l0 16) (!= (bit-and f0 2) 0)
+                        (= (bit-and f0 1) 0) (= (call-leaf vmm_vd_gpa_ok vr a0 16) 0) (u> (+ a0 16) rlen))
+                  (return 0))
+                (let ((ty i64 (load-u32 ram a0)))
+                  (if (and (!= ty 0) (!= ty 1)) (return 0))
+                  (let ((n i64 1) (tot i64 0) (prev_l i64 0) (i i64 nx) (done i64 0))
+                    (while (= done 0)
+                      (if (or (= n 4) (u>= i num)) (return 0))
+                      (let ((oi i64 (+ dpa (shl i 4))))
+                        (if (or (u> oi rlen) (u> 16 (- rlen oi))) (return 0))
+                        (let ((li i64 (load-u32 ram (+ oi 8))) (fi i64 (load-u16 ram (+ oi 12)))
+                              (ni i64 (load-u16 ram (+ oi 14))))
+                          (if (!= (bit-and fi (bit-xor 3 -1)) 0) (return 0))
+                          (if (> n 1) (set! tot (+ tot prev_l)))
+                          (set! prev_l li)
+                          (set! n (+ n 1))
+                          (if (= (bit-and fi 1) 0) (set! done 1) (set! i ni)))))
+                    (if (< n 3) (return 0))
+                    (return (if (u<= tot (if (= ty 0) 262144 32768)) 1 0))))))))))
+
+    ;; Transfers VirtIO-Blk data descriptors [1..n-2] between guest ram and host bounce buffer buf.
+    ;; Copies ram->buf when BlkReqMeta.type==1 (WRITE) and buf->ram when type==0 (READ); 0 ok, -1 OOB.
+    (def vmm_blk_xfer_ram ((m (slice u8)) (ram (slice u8 mut)) (buf (slice u8 mut))) -> i64
+      (if (< (len m) 112) (return -1))
+      (let* ((n i64 (load-u32 m 60)) (ty i64 (load-u32 m 64))
+             (lo i64 (load-u64 m 96)) (hi i64 (load-u64 m 104))
+             (pos i64 0) (k i64 1))
+        (while (< k (- n 1))
+          (let ((ak i64 (load-u64 m (shl k 3))) (lk i64 (load-u32 m (+ 32 (shl k 2)))))
+            (if (or (u< ak lo) (u> ak hi) (u> lk (- hi ak))
+                    (u> (+ ak lk) (len ram)) (u> (+ pos lk) (len buf)))
+              (return -1))
+            (let ((i i64 0))
+              (if (= ty 1)
+                (progn
+                  (while (<= (+ i 8) lk) (put-u64! buf (+ pos i) (load-u64 ram (+ ak i))) (set! i (+ i 8)))
+                  (while (< i lk) (put! buf (+ pos i) (at ram (+ ak i))) (set! i (+ i 1))))
+                (progn
+                  (while (<= (+ i 8) lk) (put-u64! ram (+ ak i) (load-u64 buf (+ pos i))) (set! i (+ i 8)))
+                  (while (< i lk) (put! ram (+ ak i) (at buf (+ pos i))) (set! i (+ i 1))))))
+            (set! pos (+ pos lk)))
+          (set! k (+ k 1)))
+        (return 0)))))
+
+;; Part 2 of xa-vmm-blk-net-src Typed Alien-S leaf definitions.
+(def xa-vmm-blk-net-src-p2 ()
+  '(
+    ;; Validates VirtIO-Blk range, TOCTOU inline eligibility, and I/O execution plan from BlkReqMeta m[0..112).
+    ;; flags: bit0=capstone, bit1=afs_model, bit2=skip_io. Returns bits: 0..1=op(0=R,1=W,2=F,3=err), 2..3=err_st,
+    ;; bit4=afs_note_write, bit5=capstone_r3, bit6=inline_safe.
+    (def vmm_blk_io_plan ((m (slice u8)) (sectors i64) (flags i64)) -> i64
+      (if (< (len m) 112) (return 7))
+      (let* ((ty i64 (load-u32 m 64)) (sec i64 (load-u64 m 72)) (tot i64 (load-u64 m 80))
+             (cap i64 (bit-and flags 1)) (afs i64 (bit-and (shr flags 1) 1))
+             (skip i64 (bit-and (shr flags 2) 1))
+             (r3 i64 (if (and (!= cap 0) (u>= sec 8208)) 32 0))
+             (in_ok i64 (if (or (and (= ty 0) (u<= tot 262144)) (and (= ty 1) (u<= tot 32768))) 64 0)))
+        (if (!= skip 0) (return (bit-or (bit-or 7 r3) in_ok)))
+        (if (or (= ty 0) (= ty 1))
+          (let ((rng i64 (if (and (u<= sec sectors) (u<= tot (- (shl sectors 9) (shl sec 9)))) 1 0)))
+            (if (= rng 0) (return (bit-or (bit-or 7 r3) in_ok)))
+            (let ((nw i64 (if (and (= ty 1) (!= afs 0) (u>= sec 8208)) 16 0)))
+              (return (bit-or (bit-or (bit-or ty nw) r3) in_ok)))))
+        (if (= ty 4) (return (bit-or (bit-or 2 r3) in_ok)))
+        (return (bit-or (bit-or 11 r3) in_ok))))
+
+    ;; Finalizes a VirtIO-Blk completion under lock (m@68 packs broken<<8 | st).
+    ;; Returns new used_idx (>= 0), -1 DMA fault, or -2 stale/dropped completion.
+    (def vmm_blk_complete ((vr (slice u8 mut)) (ram (slice u8 mut)) (m (slice u8))) -> i64
+      (if (or (< (len vr) 160) (< (len m) 112)) (return -1))
+      (let* ((pf i64 (load-u32 m 68)) (st i64 (bit-and pf 255))
+             (brk i64 (bit-and (shr pf 8) 1)))
+        (if (or (!= (load-u64 m 88) (load-u64 vr 48)) (!= (bit-and (load-u32 vr 28) 8) 0)
+                (= (call-leaf vmm_vd_live vr 0 brk) 0))
+          (return -2))
+        (let* ((n i64 (load-u32 m 60)) (hd i64 (load-u32 m 56))
+               (ty i64 (load-u32 m 64)) (tot i64 (load-u64 m 80))
+               (sa i64 (load-u64 m (shl (- n 1) 3))))
+          (if (or (= (call-leaf vmm_vd_gpa_ok vr sa 1) 0) (u>= sa (len ram))) (return -1))
+          (put! ram sa st)
+          (let ((ul i64 (+ (if (= ty 0) tot 0) 1)))
+            (return (call-leaf vmm_vd_push_used_write vr 0 ram (bit-or (shl hd 32) ul)))))))
+
+    ;; Manages AFS power-cut sector model state st[0..32) (off@0, len@8, pending@16, violations@20, applied@24).
+    ;; op=0 note_write(off, len, read_ok in arg1 bit63): records pre-image or counts violation;
+    ;; op=1 note_flush: clears pending; op=2 read_status: returns violations | applied<<16;
+    ;; op=3 finish_apply(errs): adds errs to violations, clears pending, increments applied.
+    (def vmm_afs_cut_op ((st (slice u8 mut)) (op i64) (a0 i64) (a1 i64)) -> i64
+      (if (< (len st) 32) (return 0))
+      (let ((pend i64 (load-u32 st 16)) (viol i64 (load-u32 st 20)) (app i64 (load-u32 st 24)))
+        (if (= op 0)
+          (progn
+            (if (!= pend 0) (set! viol (bit-and (+ viol 1) 4294967295)))
+            (if (and (u<= a1 4096) (!= a1 -1))
+              (progn (put-u64! st 0 a0) (put-u64! st 8 a1) (put-u32! st 16 1))
+              (set! viol (bit-and (+ viol 1) 4294967295)))
+            (put-u32! st 20 viol)
+            (return 0)))
+        (if (= op 1) (progn (put-u32! st 16 0) (return 0)))
+        (if (= op 2) (return (bit-or viol (shl app 16))))
+        (if (= op 3)
+          (progn
+            (put-u32! st 20 (bit-and (+ viol a0) 4294967295))
+            (put-u32! st 16 0)
+            (put-u32! st 24 (bit-and (+ app 1) 4294967295))
+            (return 0)))
+        (return 0)))
+
+    ;; Computes 512-byte sector offsets to revert for an AFS power-cut mask over cut_len bytes.
+    ;; Writes u32 byte offsets into out_offs[0..32) and returns the count of reverted sectors.
+    (def vmm_afs_cut_apply ((mask i64) (cut_len i64) (out_offs (slice u8 mut))) -> i64
+      (let ((s i64 0) (cnt i64 0))
+        (while (and (< (shl s 9) cut_len) (< (shl cnt 2) (len out_offs)))
+          (if (= (bit-and mask (shl 1 s)) 0)
+            (progn (put-u32! out_offs (shl cnt 2) (shl s 9)) (set! cnt (+ cnt 1))))
+          (set! s (+ s 1)))
+        (return cnt)))
+
+    ;; Validates a VirtIO-Net RX descriptor at head on queue 0 and initializes its 12-byte virtio_net_hdr.
+    ;; Returns guest GPA (>= 0) on success, or -1 on malformed descriptor or DMA violation.
+    (def vmm_net_rx_prep ((vr (slice u8)) (ram (slice u8 mut)) (head i64) (pend_len i64)) -> i64
+      (if (< (len vr) 160) (return -1))
+      (let ((dpa i64 (load-u64 vr 80)) (num i64 (load-u32 vr 104)) (rlen i64 (len ram)))
+        (if (u>= head num) (return -1))
+        (let ((off i64 (+ dpa (shl head 4))))
+          (if (or (u> off rlen) (u> 16 (- rlen off))) (return -1))
+          (let ((a i64 (load-u64 ram off)) (l i64 (load-u32 ram (+ off 8)))
+                (fl i64 (load-u16 ram (+ off 12))))
+            (if (or (!= fl 2) (u< l (+ 12 pend_len)) (= (call-leaf vmm_vd_gpa_ok vr a l) 0)
+                    (u> (+ a l) rlen))
+              (return -1))
+            (put-u64! ram a 0) (put-u32! ram (+ a 8) 0) (put! ram (+ a 10) 1)
+            (return a)))))))
+
+;; Part 3 of xa-vmm-blk-net-src Typed Alien-S leaf definitions.
+(def xa-vmm-blk-net-src-p3 ()
+  '(
+    ;; Parses and gathers a VirtIO-Net TX descriptor chain on queue 1 starting at head (in buf@0) into buf.
+    ;; Returns total bytes (>= 26), -1 bad descriptor, or -2 runt transmit frame (< 26 B).
+    (def vmm_net_tx_parse ((vr (slice u8)) (ram (slice u8)) (buf (slice u8 mut))) -> i64
+      (if (or (< (len vr) 160) (< (len buf) 1526)) (return -1))
+      (let* ((nx i64 (load-u32 buf 0)) (dpa i64 (load-u64 vr 120))
+             (num i64 (load-u32 vr 144)) (rlen i64 (len ram))
+             (cap i64 1526) (tot i64 0) (k i64 0) (done i64 0))
+        (while (= done 0)
+          (if (or (= k 4) (u>= nx num)) (return -1))
+          (let ((off i64 (+ dpa (shl nx 4))))
+            (if (or (u> off rlen) (u> 16 (- rlen off))) (return -1))
+            (let ((a i64 (load-u64 ram off)) (l i64 (load-u32 ram (+ off 8)))
+                  (fl i64 (load-u16 ram (+ off 12))) (n2 i64 (load-u16 ram (+ off 14))))
+              (if (or (!= (bit-and fl (bit-xor 3 -1)) 0) (!= (bit-and fl 2) 0)
+                      (u> l (- cap tot)) (= (call-leaf vmm_vd_gpa_ok vr a l) 0) (u> (+ a l) rlen))
+                (return -1))
+              (let ((i i64 0))
+                (while (<= (+ i 8) l) (put-u64! buf (+ tot i) (load-u64 ram (+ a i))) (set! i (+ i 8)))
+                (while (< i l) (put! buf (+ tot i) (at ram (+ a i))) (set! i (+ i 1))))
+              (set! tot (+ tot l))
+              (set! k (+ k 1))
+              (if (= (bit-and fl 1) 0) (set! done 1) (set! nx n2)))))
+        (if (< tot 26) (return -2))
+        (return tot)))
+
+    ;; Capstone VirtIO-Net control ops over VdevRegs vr, ram, and NetState ns[0..56) (op in ns@52):
+    ;; op=0: verify 6-GPA layout (returns 1/0); op=1: latch 700ms TX hold (head@44, gen@32, now@24);
+    ;; op=2: finish expired TX hold (returns new used_idx or -1).
+    (def vmm_net_ctrl ((vr (slice u8 mut)) (ram (slice u8 mut)) (ns (slice u8 mut))) -> i64
+      (if (or (< (len vr) 160) (< (len ns) 56)) (return -1))
+      (let ((op i64 (load-u32 ns 52)))
+        (if (= op 0)
+          (return (if (and (= (load-u64 vr 80) 36978688) (= (load-u64 vr 88) 36978816)
+                           (= (load-u64 vr 96) 36978944) (= (load-u64 vr 120) 36979712)
+                           (= (load-u64 vr 128) 36979840) (= (load-u64 vr 136) 36979968))
+                    1 0)))
+        (if (= op 1)
+          (progn
+            (put-u32! ns 40 1)
+            (put-u64! ns 32 (load-u64 vr 48))
+            (put-u64! ns 24 (+ (load-u64 ns 24) 700000000))
+            (return 0)))
+        (if (= op 2)
+          (progn
+            (put-u32! ns 40 0)
+            (if (or (!= (load-u64 vr 48) (load-u64 ns 32))
+                    (= (call-leaf vmm_vd_live vr 1 (load-u32 ns 48)) 0))
+              (return -1))
+            (put-u64! ns 0 (+ (load-u64 ns 0) 1))
+            (return (call-leaf vmm_vd_push_used_write vr 1 ram (shl (load-u32 ns 44) 32)))))
+        (return -1)))))
+
+;; Combined xa-vmm-blk-net-src Typed Alien-S leaf definitions.
+(def xa-vmm-blk-net-src ()
+  (append (xa-vmm-blk-net-src-p1) (xa-vmm-blk-net-src-p2) (xa-vmm-blk-net-src-p3)))
+
+;; VirtIO-Input group builder, Capstone input event state machine, and FloorPort AOSF CRC32C/file/MMIO leaves.
+(def xa-vmm-inp-floor-src-p1 ()
+  '(
+    ;; Groups consecutive key press/release pairs in evs[0..cnt*8) into group_end[0..32]; returns ngroups.
+    (def vmm_inp_build_groups ((evs (slice u8)) (cnt i64) (group_end (slice u8 mut))) -> i64
+      (if (or (< cnt 0) (> (shl cnt 3) (len evs)) (< (len group_end) 128)) (return 0))
+      (let ((i i64 0) (ng i64 0))
+        (while (and (< i cnt) (< ng 32))
+          (let ((o0 i64 (shl i 3)))
+            (if (and (< (+ i 1) cnt)
+                     (= (load-u16 evs o0) 1) (= (load-u16 evs (+ o0 8)) 1)
+                     (= (load-u16 evs (+ o0 2)) (load-u16 evs (+ o0 10)))
+                     (= (load-u32 evs (+ o0 4)) 1) (= (load-u32 evs (+ o0 12)) 0))
+              (set! i (+ i 2))
+              (set! i (+ i 1))))
+          (put-u32! group_end (shl ng 2) i)
+          (set! ng (+ ng 1)))
+        (return ng)))
+
+    ;; Unified VirtIO-Input state machine over InpState st[0..200) and evs:
+    ;; op (bits 0..1 of op_a0): 0=reset (a0>>2 = cap<<16|cnt), 1=timer_finish,
+    ;; 2=on_flush (a0>>2 = inj_ovf<<1|is_ovl, a1 = tab<<32|inp_ms, now in st@176), 3=next_ev (a0>>2 = commit).
+    (def vmm_inp_ctrl ((st (slice u8 mut)) (evs (slice u8)) (op_a0 i64) (a1 i64)) -> i64
+      (if (< (len st) 200) (return 0))
+      (let ((op i64 (bit-and op_a0 3)) (arg i64 (shr op_a0 2)))
+        (if (= op 0)
+          (let ((cnt i64 (bit-and arg 65535)) (cap i64 (bit-and (shr arg 16) 1)))
+            (if (= cap 0)
+              (let ((fb i64 (if (and (> cnt 0) (>= (len evs) 8)) (load-u64 evs 0) 4296802305)))
+                (put-u64! st 184 fb) (put-u32! st 192 1) (put-u32! st 196 0)
+                (return 0)))
+            (let ((z i64 0)) (while (< z 184) (put-u64! st z 0) (set! z (+ z 8))))
+            (put-u32! st 192 0) (put-u32! st 196 1)
+            (let ((i i64 0) (ng i64 0))
+              (while (and (< i cnt) (< ng 32) (<= (shl (+ i 1) 3) (len evs)))
+                (let ((o0 i64 (shl i 3)))
+                  (if (and (< (+ i 1) cnt) (<= (shl (+ i 2) 3) (len evs))
+                           (= (load-u16 evs o0) 1) (= (load-u16 evs (+ o0 8)) 1)
+                           (= (load-u16 evs (+ o0 2)) (load-u16 evs (+ o0 10)))
+                           (= (load-u32 evs (+ o0 4)) 1) (= (load-u32 evs (+ o0 12)) 0))
+                    (set! i (+ i 2))
+                    (set! i (+ i 1))))
+                (put-u32! st (+ 48 (shl ng 2)) i)
+                (set! ng (+ ng 1)))
+              (put-u32! st 0 ng)
+              (return ng))))
+        (if (= op 1)
+          (progn
+            (put-u32! st 20 0)
+            (let ((nx i64 (load-u32 st 12)) (ng i64 (load-u32 st 0)))
+              (if (< nx ng)
+                (progn
+                  (put-u32! st 8 (load-u32 st (+ 48 (shl nx 2))))
+                  (put-u32! st 12 (+ nx 1))
+                  (return 1)))
+              (return 0))))
+        (if (= op 2)
+          (let* ((is_ovl i64 (bit-and arg 1)) (inj_ovf i64 (bit-and (shr arg 1) 1))
+                 (inp_ms i64 (sar (shl a1 32) 32)) (tab_ms i64 (sar a1 32))
+                 (now_ns i64 (load-u64 st 176))
+                 (ng i64 (load-u32 st 0)) (nx_g i64 (load-u32 st 12)))
+            (if (= is_ovl 0)
+              (if (= (load-u32 st 16) 0)
+                (progn
+                  (put-u32! st 16 1)
+                  (if (and (!= inj_ovf 0) (= (load-u32 st 24) 0))
+                    (progn (put-u32! st 24 1) (put-u32! st 28 48)))
+                  (if (and (= nx_g 0) (> ng 0))
+                    (progn (put-u32! st 8 (load-u32 st 48)) (put-u32! st 12 1)))
+                  (return 1))
+                (if (and (= inp_ms 0) (= (load-u32 st 20) 0) (< nx_g ng))
+                  (progn
+                    (put-u32! st 8 (load-u32 st (+ 48 (shl nx_g 2))))
+                    (put-u32! st 12 (+ nx_g 1))
+                    (return 1))
+                  (return 0)))
+              (let ((deliver i64 0))
+                (if (and (!= inj_ovf 0) (= (load-u32 st 24) 0))
+                  (progn (put-u32! st 24 1) (put-u32! st 28 48) (set! deliver 1)))
+                (if (< nx_g ng)
+                  (let ((dms i64 (if (and (= nx_g 1) (>= tab_ms 0)) tab_ms inp_ms)))
+                    (if (<= dms 0)
+                      (progn
+                        (put-u32! st 20 0)
+                        (put-u32! st 8 (load-u32 st (+ 48 (shl nx_g 2))))
+                        (put-u32! st 12 (+ nx_g 1))
+                        (set! deliver 1))
+                      (progn
+                        (put-u32! st 20 1)
+                        (put-u64! st 32 (+ now_ns (* dms 1000000)))))))
+                (return deliver)))))
+        (if (= (load-u32 st 196) 0)
+          (progn
+            (if (= (load-u32 st 192) 0) (return 0))
+            (put-u64! st 176 (load-u64 st 184))
+            (if (!= arg 0)
+              (progn (put-u32! st 192 0) (put-u64! st 40 (+ (load-u64 st 40) 1))))
+            (return 1)))
+        (let ((burst i64 (load-u32 st 28)) (nev i64 (load-u32 st 4)) (aend i64 (load-u32 st 8)))
+          (if (> burst 0)
+            (progn
+              (put-u64! st 176 (bit-or (bit-or 1 (shl 30 16)) (shl (bit-and burst 1) 32)))
+              (if (!= arg 0)
+                (progn (put-u32! st 28 (- burst 1)) (put-u64! st 40 (+ (load-u64 st 40) 1))))
+              (return 1)))
+          (if (< nev aend)
+            (let ((o i64 (shl nev 3)))
+              (if (> (+ o 8) (len evs)) (return 0))
+              (put-u64! st 176 (load-u64 evs o))
+              (if (!= arg 0)
+                (progn (put-u32! st 4 (+ nev 1)) (put-u64! st 40 (+ (load-u64 st 40) 1))))
+              (return 1)))
+          (return 0))))))
+
+;; Part 2 of xa-vmm-inp-floor-src Typed Alien-S leaf definitions.
+(def xa-vmm-inp-floor-src-p2 ()
+  '(
+    ;; Validates VirtIO-Input queue-0 descriptor head and writes 8-byte event ev_word into guest ram; 0 ok, -1 fault.
+    (def vmm_inp_pack_event ((vr (slice u8)) (ram (slice u8 mut)) (head i64) (ev_word i64)) -> i64
+      (if (< (len vr) 160) (return -1))
+      (let ((dpa i64 (load-u64 vr 80)) (num i64 (load-u32 vr 104)) (rlen i64 (len ram)))
+        (if (u>= head num) (return -1))
+        (let ((off i64 (+ dpa (shl head 4))))
+          (if (or (u> off rlen) (u> 16 (- rlen off))) (return -1))
+          (let ((a i64 (load-u64 ram off)) (l i64 (load-u32 ram (+ off 8)))
+                (fl i64 (load-u16 ram (+ off 12))))
+            (if (or (!= fl 2) (< l 8) (= (call-leaf vmm_vd_gpa_ok vr a 8) 0) (u> (+ a 8) rlen))
+              (return -1))
+            (put-u64! ram a ev_word)
+            (return 0)))))
+
+    ;; Castagnoli CRC32C over data[0..n) for FloorPort AOSF anti-rollback records.
+    (def vmm_crc32c ((data (slice u8)) (n i64)) -> i64
+      (if (or (< n 0) (> n (len data))) (return 0))
+      (let ((crc i64 4294967295) (i i64 0))
+        (while (< i n)
+          (set! crc (bit-xor crc (at data i)))
+          (let ((b i64 0))
+            (while (< b 8)
+              (let ((m i64 (if (!= (bit-and crc 1) 0) 2197175160 0)))
+                (set! crc (bit-xor (shr crc 1) m)))
+              (set! b (+ b 1))))
+          (set! i (+ i 1)))
+        (return (bit-and (bit-xor crc 4294967295) 4294967295))))
+
+    ;; Validates a 12-byte AOSF FloorPort record (magic + svn + crc32c); returns svn (>= 0) or -1.
+    (def vmm_floor_parse ((buf (slice u8))) -> i64
+      (if (< (len buf) 12) (return -1))
+      (let ((magic i64 (load-u32 buf 0)) (svn i64 (load-u32 buf 4)) (crc i64 (load-u32 buf 8)))
+        (if (or (!= magic 1179864897) (!= (call-leaf vmm_crc32c buf 8) crc)) (return -1))
+        (return svn)))
+
+    ;; Encodes a 12-byte AOSF FloorPort record (magic + new_svn + crc32c) into buf[0..12); returns 0 or -1.
+    (def vmm_floor_encode ((buf (slice u8 mut)) (new_svn i64)) -> i64
+      (if (< (len buf) 12) (return -1))
+      (put-u32! buf 0 1179864897)
+      (put-u32! buf 4 (bit-and new_svn 4294967295))
+      (put-u32! buf 8 (call-leaf vmm_crc32c buf 8))
+      (return 0))
+
+    ;; Handles FloorPort MMIO read (wr=0) or write (wr=1) over buf[0..12) and state word st_svn = status<<32 | cur_svn.
+    ;; On read: writes u32 value to buf[0..4) and returns 0. On write: returns 1=encoded 12B AOSF ready to persist,
+    ;; 0=non-monotonic (set ERR), or -1=invalid register offset.
+    (def vmm_floor_mmio_op ((buf (slice u8 mut)) (off i64) (wr i64) (new_svn i64) (st_svn i64)) -> i64
+      (if (< (len buf) 12) (return -1))
+      (let ((csvn i64 (bit-and st_svn 4294967295)) (st i64 (shr st_svn 32)))
+        (if (= wr 0)
+          (progn
+            (put-u32! buf 0 (call-leaf vmm_floor_mmio_read off csvn st))
+            (return 0)))
+        (if (!= off 16) (return -1))
+        (if (u<= (bit-and new_svn 4294967295) csvn) (return 0))
+        (if (!= (call-leaf vmm_floor_encode buf new_svn) 0) (return -1))
+        (return 1)))
+
+    ;; Decodes a 4-byte FloorPort MMIO register read at offset off given cur_svn and status.
+    (def vmm_floor_mmio_read ((off i64) (cur_svn i64) (status i64)) -> i64
+      (if (= off 0) (return 1179864897))
+      (if (= off 4) (return 1))
+      (if (= off 8) (return (bit-and cur_svn 4294967295)))
+      (if (= off 12) (return (bit-and status 4294967295)))
+      (return 0))))
+
+;; Combined xa-vmm-inp-floor-src Typed Alien-S leaf definitions.
+(def xa-vmm-inp-floor-src ()
+  (append (xa-vmm-inp-floor-src-p1) (xa-vmm-inp-floor-src-p2)))
+
+;; PVH start_info/boot_info_cap builder, COM1 16550 UART, KVM I/O/MMIO/CPUID/BSP/Timer helpers.
+(def xa-vmm-sys-src-p1 ()
+  '(
+    ;; Appends unsigned decimal representation of val into buf at pos (bounded by lim); returns new pos.
+    (def vmm_put_dec ((buf (slice u8 mut)) (pos i64) (val i64) (lim i64)) -> i64
+      (if (or (>= pos lim) (> lim (len buf))) (return pos))
+      (if (= val 0) (progn (put! buf pos 48) (return (+ pos 1))))
+      (let ((start i64 pos) (v i64 val) (n i64 0))
+        (while (and (!= v 0) (< (+ start n) lim))
+          (let* ((q i64 (shr (umulh v -3689348814741910323) 3))
+                 (rem i64 (- v (* q 10))))
+            (put! buf (+ start n) (+ 48 rem))
+            (set! n (+ n 1)) (set! v q)))
+        (let ((l i64 start) (r i64 (- (+ start n) 1)))
+          (while (< l r)
+            (let ((tmp i64 (at buf l)))
+              (put! buf l (at buf r)) (put! buf r tmp))
+            (set! l (+ l 1)) (set! r (- r 1))))
+        (return (+ start n))))
+
+    ;; Populates PVH hvm_start_info (0x6000), memmap (0x6040), cmdline (0x6100), and boot_info_cap (0x6200)
+    ;; in guest ram from OptScalars o[0..448) (extra PVH fields @352..447) and KimgPlan kp[0..56).
+    (def vmm_build_pvh_start_info ((ram (slice u8 mut)) (o (slice u8)) (kp (slice u8))) -> i64
+      (if (or (< (len ram) 25600) (< (len o) 448) (< (len kp) 56)) (return -1))
+      (let ((z i64 24576)) (while (< z 24632) (put-u64! ram z 0) (set! z (+ z 8))))
+      (put-u32! ram 24576 862897528) (put-u32! ram 24580 1)
+      (put-u64! ram 24600 24832) (put-u64! ram 24616 24640) (put-u32! ram 24624 3)
+      (put-u64! ram 24640 0) (put-u64! ram 24648 67108864) (put-u64! ram 24656 1)
+      (put-u64! ram 24664 3489660928) (put-u64! ram 24672 20480) (put-u64! ram 24680 2)
+      (put-u64! ram 24688 4273995776) (put-u64! ram 24696 20971520) (put-u64! ram 24704 2)
+      (let ((pos i64 24832) (lim i64 25087) (cap i64 (load-u32 o 28)))
+        (put! ram pos 99) (put! ram (+ pos 1) 112) (put! ram (+ pos 2) 117)
+        (put! ram (+ pos 3) 115) (put! ram (+ pos 4) 61)
+        (set! pos (call-leaf vmm_put_dec ram (+ pos 5) (load-u32 o 0) lim))
+        (if (<= (+ pos 9) lim)
+          (progn
+            (put-u64! ram pos 8820417927639692320) (put! ram (+ pos 8) 61)
+            (set! pos (call-leaf vmm_put_dec ram (+ pos 9) (load-u64 o 352) lim))))
+        (if (and (!= cap 0) (<= (+ pos 11) lim))
+          (progn
+            (put-u64! ram pos 7957707105742447392)
+            (put! ram (+ pos 8) 101) (put! ram (+ pos 9) 61) (put! ram (+ pos 10) 49)
+            (set! pos (+ pos 11))
+            (if (and (!= (at o 384) 0) (<= (+ pos 9) lim))
+              (progn
+                (put-u64! ram pos 8391162081497408288) (put! ram (+ pos 8) 61)
+                (set! pos (+ pos 9))
+                (let ((k i64 0))
+                  (while (and (< k 64) (< pos lim) (!= (at o (+ 384 k)) 0))
+                    (put! ram pos (at o (+ 384 k)))
+                    (set! pos (+ pos 1)) (set! k (+ k 1))))))))
+        (put! ram pos 0))
+      (let ((z i64 25088)) (while (< z 25176) (put-u64! ram z 0) (set! z (+ z 8))))
+      (if (!= (load-u32 o 28) 0)
+        (progn
+          (put-u64! ram 25088 54190715129665)
+          (put-u32! ram 25096 1) (put-u32! ram 25100 (load-u64 o 360))
+          (put-u64! ram 25104 (load-u64 kp 8))
+          (put-u64! ram 25112 (load-u64 kp 24)) (put-u64! ram 25120 (load-u64 kp 32))
+          (put-u64! ram 25128 (load-u64 kp 40)) (put-u64! ram 25136 (load-u64 kp 48))
+          (put-u64! ram 25144 (load-u64 o 88)) (put-u64! ram 25152 (load-u64 o 368))))
+      (return 0))
+
+    ;; Decodes one COM1 16550 UART register read (reg_rx = rx_byte<<8 | rx_ready<<3 | reg).
+    ;; Returns flags<<8 | byte: bit8=consume rx byte, bit9=script EOF timeout (>3s), bit10=interactive idle.
+    (def vmm_com1_read_reg ((cr (slice u8 mut)) (reg_rx i64) (now_ns i64)) -> i64
+      (if (< (len cr) 16) (return 0))
+      (let* ((reg i64 (bit-and reg_rx 7)) (rdy i64 (bit-and (shr reg_rx 3) 1))
+             (rxb i64 (bit-and (shr reg_rx 8) 255))
+             (lcr i64 (at cr 8)) (dlab i64 (bit-and lcr 128))
+             (inter i64 (at cr 13)))
+        (if (and (= reg 0) (= dlab 0))
+          (return (if (!= rdy 0) (bit-or 256 rxb) 0)))
+        (if (= reg 5)
+          (let ((fl i64 0))
+            (if (or (!= rdy 0) (!= inter 0))
+              (put-u64! cr 0 0)
+              (let ((eof0 i64 (load-u64 cr 0)))
+                (if (= eof0 0) (put-u64! cr 0 now_ns)
+                  (if (u> (- now_ns eof0) 3000000000) (set! fl (bit-or fl 512))))))
+            (if (and (= rdy 0) (!= inter 0)) (set! fl (bit-or fl 1024)))
+            (return (bit-or fl (bit-or 96 rdy)))))
+        (if (= reg 3) (return lcr))
+        (if (= reg 7) (return (at cr 12)))
+        (return 0)))
+
+    ;; Handles one COM1 16550 UART register write or TX line-buffer byte (reg_ch = ch<<8 | reg).
+    ;; Returns 0=ok/buffered, 1=flush line (no nl, e.g. "os> "), 2=flush+nl, 3=flush full then retry.
+    (def vmm_com1_write_byte ((cr (slice u8 mut)) (line (slice u8 mut)) (reg_ch i64)) -> i64
+      (if (or (< (len cr) 24) (< (len line) 512)) (return 0))
+      (let* ((reg i64 (bit-and reg_ch 7)) (b i64 (bit-and (shr reg_ch 8) 255))
+             (dlab i64 (bit-and (at cr 8) 128)))
+        (if (= reg 0)
+          (if (!= dlab 0) (progn (put! cr 9 b) (return 0))
+            (let ((ll i64 (load-u32 cr 16)))
+              (if (= b 10) (return 2))
+              (if (>= (+ ll 1) 512) (return 3))
+              (put! line ll b)
+              (set! ll (+ ll 1))
+              (put-u32! cr 16 ll)
+              (if (and (!= (at cr 13) 0) (= ll 4) (= (load-u32 line 0) 540963695)) (return 1))
+              (return 0))))
+        (if (= reg 1) (progn (put! cr (if (!= dlab 0) 10 11) b) (return 0)))
+        (if (= reg 3) (progn (put! cr 8 b) (return 0)))
+        (if (= reg 7) (progn (put! cr 12 b) (return 0)))
+        (return 0)))))
+
+;; Part 2 of xa-vmm-sys-src Typed Alien-S leaf definitions.
+(def xa-vmm-sys-src-p2 ()
+  '(
+    ;; Validates KVM_EXIT_IO direction, access size (1/2/4), non-zero count, and kvm_run data buffer bounds.
+    (def vmm_io_bounds_ok ((dir_sz i64) (count i64) (data_off i64) (run_hdr_sz i64) (run_sz i64)) -> i64
+      (let ((dir i64 (bit-and dir_sz 255)) (sz i64 (shr dir_sz 8)))
+        (if (or (and (!= dir 0) (!= dir 1)) (and (!= sz 1) (!= sz 2) (!= sz 4))
+                (= count 0) (u< data_off run_hdr_sz) (u> data_off run_sz))
+          (return 0))
+        (return (if (u<= (* sz count) (- run_sz data_off)) 1 0))))
+
+    ;; Classifies one validated KVM_EXIT_IO (pds = sz<<24 | out<<16 | port).
+    ;; Returns: 0=unhandled, 1=poweroff, 2=NMI, 3=fail, 4=AFS cut OUT, 5=AFS cut IN, 6=AFS nop, 7=COM1.
+    (def vmm_io_classify ((pds i64) (count i64) (val i64) (afs_on i64)) -> i64
+      (let ((port i64 (bit-and pds 65535)) (out i64 (bit-and (shr pds 16) 1)) (sz i64 (shr pds 24)))
+        (if (and (= port 1540) (!= out 0) (= sz 2) (= count 1))
+          (return (if (= val 8192) 1 (if (= val 8194) 2 3))))
+        (if (and (!= afs_on 0) (= port 1520) (= count 1))
+          (progn
+            (if (and (!= out 0) (= sz 2)) (return (if (!= (bit-and val 256) 0) 4 6)))
+            (if (and (= out 0) (= sz 4)) (return 5))
+            (return 6)))
+        (if (and (>= port 1016) (<= port 1023)) (return 7))
+        (return 0)))
+
+    ;; Routes guest physical MMIO address to dev_id<<16 | offset (1=TPM, 2=Floor, 3=Blk, 4=Net, 5=GPU, 6=Inp, 0=none).
+    (def vmm_mmio_route ((addr i64)) -> i64
+      (if (and (u>= addr 3489681408) (u< addr 3489685504)) (return (bit-or 65536 (- addr 3489681408))))
+      (if (and (u>= addr 3489677312) (u< addr 3489677568)) (return (bit-or 131072 (- addr 3489677312))))
+      (if (and (u>= addr 3489665024) (u< addr 3489665536)) (return (bit-or 196608 (- addr 3489665024))))
+      (if (and (u>= addr 3489660928) (u< addr 3489661440)) (return (bit-or 262144 (- addr 3489660928))))
+      (if (and (u>= addr 3489669120) (u< addr 3489669632)) (return (bit-or 327680 (- addr 3489669120))))
+      (if (and (u>= addr 3489673216) (u< addr 3489673728)) (return (bit-or 393216 (- addr 3489673216))))
+      (return 0))
+
+    ;; Patches kvm_cpuid_entry2[0..nent): mode=0 masks SMAP(bit0)/UMIP(bit1); mode=1 sets per-vCPU APIC ID arg.
+    (def vmm_cpuid_patch ((entries (slice u8 mut)) (nent i64) (mode i64) (arg i64)) -> i64
+      (if (or (< nent 0) (> (* nent 40) (len entries))) (return -1))
+      (let ((k i64 0))
+        (while (< k nent)
+          (let* ((o i64 (* k 40)) (func i64 (load-u32 entries o)) (idx i64 (load-u32 entries (+ o 4))))
+            (if (= mode 0)
+              (if (and (= func 7) (= idx 0))
+                (progn
+                  (if (!= (bit-and arg 1) 0)
+                    (put-u32! entries (+ o 16) (bit-and (load-u32 entries (+ o 16)) (bit-xor 1048576 -1))))
+                  (if (!= (bit-and arg 2) 0)
+                    (put-u32! entries (+ o 20) (bit-and (load-u32 entries (+ o 20)) (bit-xor 4 -1))))))
+              (progn
+                (if (= func 1)
+                  (put-u32! entries (+ o 16)
+                    (bit-or (bit-and (load-u32 entries (+ o 16)) 16777215) (shl (bit-and arg 255) 24))))
+                (if (or (= func 11) (= func 31))
+                  (put-u32! entries (+ o 24) (bit-and arg 4294967295))))))
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Initializes flat 32-bit protected-mode BSP segments (CS/DS/ES/FS/GS/SS/TR) and CR0/CR3/CR4/EFER in kvm_sregs.
+    (def vmm_bsp_sregs_init ((sr (slice u8 mut))) -> i64
+      (if (< (len sr) 312) (return -1))
+      (let ((i i64 0))
+        (while (< i 6)
+          (let ((o i64 (* i 24)))
+            (put-u64! sr o 0) (put-u64! sr (+ o 8) 0) (put-u64! sr (+ o 16) 0)
+            (put-u32! sr (+ o 8) 4294967295)
+            (put-u16! sr (+ o 12) (if (= i 0) 8 16))
+            (put! sr (+ o 14) (if (= i 0) 11 3))
+            (put! sr (+ o 15) 1) (put! sr (+ o 17) 1) (put! sr (+ o 18) 1) (put! sr (+ o 20) 1))
+          (set! i (+ i 1))))
+      (put-u64! sr 144 0) (put-u64! sr 152 0) (put-u64! sr 160 0)
+      (put-u32! sr 152 103) (put! sr 158 11) (put! sr 159 1)
+      (put-u64! sr 224 17) (put-u64! sr 240 0) (put-u64! sr 248 0) (put-u64! sr 264 0)
+      (return 0))
+
+    ;; Manages Capstone timer deadlines in dl[0..8): active>=0 checks one deadline (returns 1 if expired else updates min);
+    ;; active<0 computes bounded nanosleep interval (0..2000000 ns) from dl@0 and now.
+    (def vmm_timer_op ((dl (slice u8 mut)) (now i64) (active i64) (deadline i64)) -> i64
+      (if (< (len dl) 8) (return 0))
+      (if (< active 0)
+        (let ((ndl i64 (load-u64 dl 0)))
+          (if (= ndl -1) (return 2000000))
+          (if (u<= ndl now) (return 0))
+          (let ((d i64 (- ndl now))) (return (if (u< d 2000000) d 2000000)))))
+      (if (= active 0) (return 0))
+      (if (u>= now deadline) (return 1))
+      (if (u< deadline (load-u64 dl 0)) (put-u64! dl 0 deadline))
+      (return 0))
+
+    ;; Copies validated PT_LOAD file-backed spans described in KimgPlan plan[0..1592) from img into guest ram.
+    (def vmm_elf_copy ((ram (slice u8 mut)) (img (slice u8)) (plan (slice u8))) -> i64
+      (if (< (len plan) 56) (return -1))
+      (let ((nsp i64 (load-u64 plan 16)) (j i64 0))
+        (if (or (u> nsp 64) (< (len plan) (+ 56 (* nsp 24)))) (return -1))
+        (while (< j nsp)
+          (let* ((po i64 (+ 56 (* j 24)))
+                 (lo i64 (load-u64 plan po)) (fhi i64 (load-u64 plan (+ po 8)))
+                 (off i64 (load-u64 plan (+ po 16))))
+            (if (u> fhi lo)
+              (let ((n i64 (- fhi lo)) (i i64 0))
+                (if (or (u> lo (len ram)) (u> n (- (len ram) lo))
+                        (u> off (len img)) (u> n (- (len img) off)))
+                  (return -1))
+                (while (<= (+ i 8) n) (put-u64! ram (+ lo i) (load-u64 img (+ off i))) (set! i (+ i 8)))
+                (while (< i n) (put! ram (+ lo i) (at img (+ off i))) (set! i (+ i 1))))))
+          (set! j (+ j 1)))
+        (return 0)))))
+
+;; Combined xa-vmm-sys-src Typed Alien-S leaf definitions.
+(def xa-vmm-sys-src ()
+  (append (xa-vmm-sys-src-p1) (xa-vmm-sys-src-p2)))
+
+;; Full Host VMM Typed Alien-S leaf module (46 leaves).
+(def xa-vmm-mod-src ()
+  (append (xa-vmm-virtio-src) (xa-vmm-tpm-src) (xa-vmm-gpu-src)
+          (xa-vmm-blk-net-src) (xa-vmm-inp-floor-src) (xa-vmm-sys-src)))
+
+;; Emits the Host VMM leaf blob (.text.alien_vmm) and x86-64 MIR dump.
+(def xa-vmm-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-vmm-mod-src)) "kvm_vmm_leaves" ".text.alien_vmm" raw wrapper dump))
+
+;; Emits the Host VMM AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-vmm-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-vmm-mod-src)) out))

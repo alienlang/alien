@@ -10,27 +10,6 @@
 
 static u64 shared_frame;
 
-static char *word(char **rest) {
-    char *s = *rest;
-    while (*s == ' ') ++s;
-    char *e = s;
-    while (*e && *e != ' ') ++e;
-    if (*e) *e++ = 0;
-    *rest = e;
-    return s;
-}
-static i64 cstr_len_z(const char *s) {
-    i64 n = 0;
-    while (s[n]) ++n;
-    return n + 1;
-}
-static u64 arg(char **rest, u64 dflt) {
-    char *w = word(rest);
-    return (u64)kcore_leaf_parse_u64_dec((const u8 *)w, cstr_len_z(w), (i64)dflt);
-}
-static int eq(const char *a, const char *b) {
-    return kcore_leaf_str_eq((const u8 *)a, cstr_len_z(a), (const u8 *)b, cstr_len_z(b)) == 1;
-}
 static u64 *ctrl(unsigned d, unsigned i) {
     u64 *w = dom_user_word(d, U_CTRL + 8ull * i);
     if (!w) panic("domain control page unmapped");
@@ -43,18 +22,15 @@ static i64 spawn_bench(u64 mode, u32 caps, u32 aff) {
     return d;
 }
 static void report_cpus(const char *tag) {
+    static const char *const kn[8] = {"ticks",    "switches",    "idle",        "tick_cyc",
+                                      "syscalls", "sysret_fast", "sysret_slow", "faults"};
     for (unsigned c = 0; c < ncpu; ++c) {
-        const u8 *pc = st + ST_CPU(c);
+        u64 r[8] = {c, 0, 0, 0, 0, 0, 0, 0};
+        i64 faults = kcore_leaf_cpu_report_row(st, ST_LEN, (const u8 *)percpu, sizeof percpu, (u8 *)r, sizeof r);
+        u64 vals[8] = {r[0], r[1], r[2], r[4] ? r[3] / r[4] : 0, r[5], r[6], r[7], (u64)faults};
         print(tag);
         kv("cpu", c);
-        kv("ticks", g64(pc, P_TICKS));
-        kv("switches", g64(pc, P_SWITCH));
-        kv("idle", g64(pc, P_IDLE));
-        kv("tick_cyc", percpu[c].ticks ? percpu[c].tick_cycles / percpu[c].ticks : 0);
-        kv("syscalls", percpu[c].syscalls);
-        kv("sysret_fast", percpu[c].sysret_fast);
-        kv("sysret_slow", percpu[c].sysret_slow);
-        kv("faults", percpu[c].faults);
+        for (unsigned k = 0; k < 8; ++k) kv(kn[k], vals[k]);
         print("\n");
     }
 }
@@ -64,68 +40,59 @@ static void reset_all(void) {
 }
 
 /* Preemptive round robin: domain 0 spins forever on vCPU 0; odd counters share vCPU 0, even ones float. */
-static void cmd_sched(u64 ms, u64 ncount, u64 quantum_us) {
-    if (ncount > ST_ND - 1 || ms == 0 || ms > 60000 || quantum_us < 50 || quantum_us > 100000) {
+static void cmd_sched(const u64 a[8]) {
+    if (!kcore_leaf_shell_check_args(4, (const u8 *)a, 64)) {
         print("error: usage: sched <ms 1..60000> <counters 0..15> <quantum_us 50..100000>\n");
         return;
     }
+    u64 ms = a[0], ncount = a[1], quantum_us = a[2];
     u32 all = (1u << ncpu) - 1;
     reset_all();
     spawn_bench(BENCH_SPIN, 0, 1);
     for (unsigned i = 1; i <= ncount; ++i) spawn_bench(BENCH_COUNT, 0, (i & 1) ? 1u : all);
-    u64 us;
+    u64 us, cnts[ST_ND], sum[7] = {ncpu, ncount, 0, 0, 0, 0, 0};
     run_domains(ms, quantum_us, &us);
-    u64 total = 0, minc = ~0ull, ticks = 0, sw = 0, migr = 0;
     print("sched cpus=");
     num(ncpu);
-    kv("doms", ncount + 1);
-    kv("ms", ms);
-    kv("quantum_us", quantum_us);
-    kv("lapic_khz", lapic_khz);
+    static const char *const sk0[4] = {"doms", "ms", "quantum_us", "lapic_khz"};
+    u64 sv0[4] = {ncount + 1, ms, quantum_us, lapic_khz};
+    for (unsigned k = 0; k < 4; ++k) kv(sk0[k], sv0[k]);
     print("\n");
     for (unsigned d = 0; d <= ncount; ++d) {
         const u8 *e = st + ST_DOM(d);
-        u64 cnt = d ? *ctrl(d, 0) : 0;
+        cnts[d] = d ? *ctrl(d, 0) : 0;
         print("dom=");
         num(d);
         print(d ? " kind=count" : " kind=spin");
-        kv("aff", g32(e, D_AFF));
-        kv("runs", g64(e, D_RUNS));
-        kv("preempts", g64(e, D_PREEMPT));
-        kv("migr", g64(e, D_MIGR));
-        if (d) kv("count", cnt);
+        static const char *const dk[4] = {"aff", "runs", "preempts", "migr"};
+        u64 dv[4] = {g32(e, D_AFF), g64(e, D_RUNS), g64(e, D_PREEMPT), g64(e, D_MIGR)};
+        for (unsigned k = 0; k < 4; ++k) kv(dk[k], dv[k]);
+        if (d) kv("count", cnts[d]);
         print("\n");
-        migr += g64(e, D_MIGR);
-        if (d) {
-            total += cnt;
-            if (cnt < minc) minc = cnt;
-        }
     }
     report_cpus("sched-cpu");
-    for (unsigned c = 0; c < ncpu; ++c) {
-        ticks += g64(st, ST_CPU(c) + P_TICKS);
-        sw += g64(st, ST_CPU(c) + P_SWITCH);
-    }
-    if (ncount == 0) minc = 0;
-    u64 spin_pre = g64(st, ST_DOM(0) + D_PREEMPT);
-    int ok = g64(st, ST_DOM(0) + D_RUNS) > 0 && (ncount == 0 || (minc > 0 && spin_pre > 0));
+    i64 ok = kcore_leaf_sched_summarize(st, ST_LEN, (const u8 *)cnts, sizeof cnts, (u8 *)sum, sizeof sum);
+    static const char *const sk1[8] = {"spin_preempts", "min_count", "total_count", "elapsed_us",
+                                       "work_per_ms",   "ticks",     "switches",    "migrations"};
+    u64 sv1[8] = {sum[5], sum[1], sum[0], us, us ? sum[0] * 1000 / us : 0, sum[2], sum[3], sum[4]};
     print("sched result=");
     print(ok ? "ok" : "starved");
-    kv("spin_preempts", spin_pre);
-    kv("min_count", minc);
-    kv("total_count", total);
-    kv("elapsed_us", us);
-    kv("work_per_ms", us ? total * 1000 / us : 0);
-    kv("ticks", ticks);
-    kv("switches", sw);
-    kv("migrations", migr);
+    for (unsigned k = 0; k < 8; ++k) kv(sk1[k], sv1[k]);
     print("\n");
     reset_all();
 }
 
-/* ---- Cross-vCPU TLB shootdown on capability revocation (one probe domain pinned to each AP) ---- */
-static void sort_u64(u64 *a, unsigned n) {
-    (void)kcore_leaf_sort_u64((u8 *)a, (i64)(n * sizeof(u64)), (i64)n);
+static void print_stats(const char *name, u64 *a, unsigned n) {
+    u64 s[3];
+    (void)kcore_leaf_stats_u64((u8 *)a, (i64)(n * sizeof(u64)), (i64)n, (u8 *)s, sizeof s);
+    static const char *const suf[4] = {"_cyc_med=", "_ns_med=", "_cyc_min=", "_cyc_mean="};
+    u64 v[4] = {s[1], s[1] * 1000000 / tsc_khz, s[0], s[2] / n};
+    for (unsigned i = 0; i < 4; ++i) {
+        print(" ");
+        print(name);
+        print(suf[i]);
+        num(v[i]);
+    }
 }
 static int wait_faulted(unsigned d, u64 ms) {
     u64 t0 = rdtsc();
@@ -171,11 +138,7 @@ static u64 shoot_once(unsigned nprobe, u64 *full, u64 *ipi) {
     for (unsigned d = 0; d < nprobe; ++d)
         if (tlb_unmap(dom_pt(d), PG, (i64)U_SHARED) != 0) panic("tlb_unmap");
     if (obj_revoke_all(objs, OBJS_LEN, OBJ_SHARED) < 2) panic("obj_revoke_all");
-    u32 mask = 0;
-    for (unsigned c = 0; c < ncpu; ++c) {
-        i64 cur = (i64)g64(st, ST_CPU(c) + P_CUR);
-        if (cur >= 0 && (u64)cur < nprobe) mask |= 1u << c;
-    }
+    u32 mask = (u32)kcore_leaf_shoot_cpu_mask(st, ST_LEN, (i64)ncpu, (i64)nprobe);
     spin_unlock(&sched_lock);
     u64 t1 = rdtsc();
     i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, mask, (i64)U_SHARED);
@@ -184,51 +147,30 @@ static u64 shoot_once(unsigned nprobe, u64 *full, u64 *ipi) {
     for (unsigned d = 0; d < nprobe; ++d) ack_cnt[d] = __atomic_load_n(ctrl(d, 0), __ATOMIC_ACQUIRE);
     *full = t2 - t0;
     *ipi = t2 - t1;
-    u64 stale = 0;
+    u64 info[MAX_CPUS][4];
     for (unsigned d = 0; d < nprobe; ++d) {
         if (!wait_faulted(d, 1000)) panic("probe kept reading a revoked page");
-        const u8 *e = st + ST_DOM(d);
-        u64 err = g64(e, D_FERR), rip = g64(e, D_FRIP), after = *ctrl(d, 0) - ack_cnt[d];
-        if (g32(e, D_FVEC) != 14 || g64(e, D_FCR2) != U_SHARED || (err & 5) != 4 || g32(e, D_FCPU) != d + 1 ||
-            rip < U_LO || rip >= U_ELF_HI || *ctrl(d, 1) != PROBE_MAGIC)
-            panic("unexpected probe fault record");
-        if (cap_check(caps_all + d * CAPS_DOM, CAPS_DOM, objs, OBJS_LEN, CAP_SHARED, AOS_R_USE) != 0)
-            panic("capability survived the revocation");
-        if (after > stale) stale = after;
+        info[d][0] = ack_cnt[d];
+        info[d][1] = *ctrl(d, 0);
+        info[d][2] = *ctrl(d, 1);
+        info[d][3] = (u64)cap_check(caps_all + d * CAPS_DOM, CAPS_DOM, objs, OBJS_LEN, CAP_SHARED, AOS_R_USE);
     }
-    return stale;
+    i64 stale = kcore_leaf_shoot_check(st, ST_LEN, (const u8 *)info, sizeof info, (i64)nprobe);
+    if (stale == -1) panic("unexpected probe fault record");
+    if (stale == -2) panic("capability survived the revocation");
+    return (u64)stale;
 }
-static void print_stats(const char *name, u64 *a, unsigned n) {
-    sort_u64(a, n);
-    u64 sum = 0;
-    for (unsigned i = 0; i < n; ++i) sum += a[i];
-    print(" ");
-    print(name);
-    print("_cyc_med=");
-    num(a[n / 2]);
-    print(" ");
-    print(name);
-    print("_ns_med=");
-    num(a[n / 2] * 1000000 / tsc_khz);
-    print(" ");
-    print(name);
-    print("_cyc_min=");
-    num(a[0]);
-    print(" ");
-    print(name);
-    print("_cyc_mean=");
-    num(sum / n);
-}
-static void cmd_shoot(u64 iters) {
+static void cmd_shoot(const u64 a[8]) {
     static u64 full[512], ipi[512];
     if (ncpu < 2) {
         print("shoot result=skip reason=needs-2-cpus\n");
         return;
     }
-    if (iters == 0 || iters > 512) {
+    if (!kcore_leaf_shell_check_args(5, (const u8 *)a, 64)) {
         print("error: usage: shoot <iters 1..512>\n");
         return;
     }
+    u64 iters = a[0];
     unsigned nprobe = (unsigned)ncpu - 1;
     u32 apmask = ((1u << ncpu) - 1) & ~1u;
     reset_all();
@@ -256,14 +198,10 @@ static void cmd_shoot(u64 iters) {
             panic("probe re-armed after the final shootdown");
     u64 acks = 0;
     for (unsigned c = 1; c < ncpu; ++c) acks += percpu[c].shoot_ipis;
+    static const char *const shk[7] = {"cpus", "targets", "iters", "faults", "ipis", "stale_max", "final_revoked"};
+    u64 shv[7] = {ncpu, nprobe, iters, faults, acks, stale, 1};
     print("shoot result=ok");
-    kv("cpus", ncpu);
-    kv("targets", nprobe);
-    kv("iters", iters);
-    kv("faults", faults);
-    kv("ipis", acks);
-    kv("stale_max", stale);
-    kv("final_revoked", 1);
+    for (unsigned k = 0; k < 7; ++k) kv(shk[k], shv[k]);
     print_stats("full", full, (unsigned)iters);
     print_stats("ipi", ipi, (unsigned)iters);
     print("\n");
@@ -287,25 +225,24 @@ static void spawn_print(i64 d) {
         print("\n");
     }
 }
-static void cmd_spawn(char *rest, int disk) {
-    u64 a = arg(&rest, ~0ull), b = disk ? arg(&rest, ~0ull) : 0, caps = arg(&rest, 0), aff = arg(&rest, 0);
-    u64 av[3] = {arg(&rest, 0), arg(&rest, 0), arg(&rest, 0)}, peer = arg(&rest, 99);
-    if (a == ~0ull || b == ~0ull || caps > 255 || aff > 15) {
+static void cmd_spawn(const u64 a[8], int disk) {
+    if (!kcore_leaf_shell_check_args(disk ? 6 : 7, (const u8 *)a, 64)) {
         print("error: usage: spawn-elf <sector> <len> <caps> <aff> <a0> <a1> <a2> [peer] | spawn-mem <img> ...\n");
         return;
     }
-    int pr = peer < ST_ND ? (int)peer : -1;
-    if (disk) spawn_print(stage_spawn(a, b, -1, (u32)caps, (u32)aff, av, pr));
-    else if (a != 0) print("error: in-memory image index out of range\n");
-    else spawn_print(dom_spawn(img_bench, (u64)(img_bench_end - img_bench), -1, (u32)caps, (u32)aff, av, pr));
+    u64 av[3] = {a[4], a[5], a[6]};
+    int pr = a[7] < ST_ND ? (int)a[7] : -1;
+    if (disk) spawn_print(stage_spawn(a[0], a[1], -1, (u32)a[2], (u32)a[3], av, pr));
+    else if (a[0] != 0) print("error: in-memory image index out of range\n");
+    else spawn_print(dom_spawn(img_bench, (u64)(img_bench_end - img_bench), -1, (u32)a[2], (u32)a[3], av, pr));
 }
-static void cmd_run(u64 ms, u64 quantum_us) {
-    if (ms == 0 || ms > 120000 || quantum_us < 50 || quantum_us > 100000) {
+static void cmd_run(const u64 a[8]) {
+    if (!kcore_leaf_shell_check_args(8, (const u8 *)a, 64)) {
         print("error: usage: run <ms 1..120000> [quantum_us 50..100000]\n");
         return;
     }
     u64 us, n = 0;
-    int to = run_domains(ms, quantum_us, &us);
+    int to = run_domains(a[0], a[1], &us);
     for (unsigned d = 0; d < ST_ND; ++d) n += doms[d].used != 0;
     print(to ? "run result=timeout" : "run result=ok");
     kv("doms", n);
@@ -332,30 +269,15 @@ static void cmd_witness(void) {
         if (spawn_bench(modes[d], 0, 1u) != (i64)d) panic("witness domain index");
     u64 us = 0;
     int to = run_domains(2000, 1000, &us);
-    u32 v0 = g32(st, ST_DOM(0) + D_FVEC), v1 = g32(st, ST_DOM(1) + D_FVEC);
-    u32 v2 = g32(st, ST_DOM(2) + D_FVEC), v3 = g32(st, ST_DOM(3) + D_FVEC);
-    u64 e0 = g64(st, ST_DOM(0) + D_FERR), e1 = g64(st, ST_DOM(1) + D_FERR);
-    u64 e2 = g64(st, ST_DOM(2) + D_FERR), e3 = g64(st, ST_DOM(3) + D_FERR);
-    u64 cr2_1 = g64(st, ST_DOM(1) + D_FCR2);
-    u16 gdt_limit = (u16)(*ctrl(3, 2) & 0xffffu);
-    int all_faulted = !to;
-    for (unsigned d = 0; d < 4; ++d)
-        all_faulted &= g32(st, ST_DOM(d) + D_STATE) == DS_FAULTED && g32(st, ST_DOM(d) + D_FCPU) == 0;
-    int umip_ok = umip == (int)umip_cpuid &&
-                  (umip ? (v3 == 13 && e3 == 0 && gdt_limit == 0) : (v3 == 6 && e3 == 0 && gdt_limit != 0));
     u64 dirty = percpu[0].dirty_faults, leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
-    int ok = all_faulted && v0 == 6 && e0 == 0 && v1 == 14 && e1 == 4 && cr2_1 == U_SHARED && v2 == 13 && e2 == 0 &&
-             umip_ok && dirty == 3 && leaks == 0 && (cr4 & cr4_prot_bits) == cr4_prot_bits;
-    print(ok ? "witness ok" : "witness fail");
-    kv("cpus", ncpu);
-    kv("dirty_traps", dirty);
-    kv("flag_leaks", leaks);
-    kv("smep", (cr4 >> 20) & 1);
-    kv("smap", (cr4 >> 21) & 1);
-    kv("umip_cpuid", umip_cpuid);
-    kv("umip", (u64)umip);
-    kv("umip_gp", (u64)(umip && v3 == 13));
-    kv("umip_vec", umip ? (u64)v3 : 0);
+    u64 meta[8] = {cr4, umip_cpuid, (u64)(*ctrl(3, 2) & 0xffffu), dirty, leaks, cr4_prot_bits, (u64)to, U_SHARED};
+    i64 wr = kcore_leaf_witness_check(st, ST_LEN, (const u8 *)meta, sizeof meta);
+    static const char *const wk[9] = {"cpus", "dirty_traps", "flag_leaks", "smep",    "smap",
+                                      "umip_cpuid", "umip",   "umip_gp",   "umip_vec"};
+    u64 wv[9] = {ncpu, dirty, leaks, (cr4 >> 20) & 1, (cr4 >> 21) & 1, umip_cpuid,
+                 (u64)umip, (u64)((wr >> 1) & 1), (u64)(wr >> 8)};
+    print((wr & 1) ? "witness ok" : "witness fail");
+    for (unsigned k = 0; k < 9; ++k) kv(wk[k], wv[k]);
     print(" vecs=");
     for (unsigned d = 0; d < 4; ++d) {
         if (d) print(",");
@@ -366,32 +288,29 @@ static void cmd_witness(void) {
 }
 
 static void dispatch(char *line) {
-    char *rest = line;
-    const char *cmd = word(&rest);
-    if (!*cmd) return;
-    if (eq(cmd, "smp")) cmd_smp();
-    else if (eq(cmd, "prot")) cmd_prot();
-    else if (eq(cmd, "witness")) cmd_witness();
-    else if (eq(cmd, "sched")) {
-        u64 ms = arg(&rest, 200), n = arg(&rest, 6), q = arg(&rest, 1000);
-        cmd_sched(ms, n, q);
-    } else if (eq(cmd, "shoot")) cmd_shoot(arg(&rest, 32));
-    else if (eq(cmd, "spawn-elf")) cmd_spawn(rest, 1);
-    else if (eq(cmd, "spawn-mem")) cmd_spawn(rest, 0);
-    else if (eq(cmd, "run")) {
-        u64 ms = arg(&rest, 5000);
-        cmd_run(ms, arg(&rest, 1000));
-    } else if (eq(cmd, "irqs")) cmd_irqs();
-    else if (eq(cmd, "gpuinput")) cmd_gpuinput();
-    else if (eq(cmd, "nmi-test")) {
+    u64 a[8];
+    switch (kcore_leaf_shell_parse_line((const u8 *)line, 256, (u8 *)a, sizeof a)) {
+    case 0: break;
+    case 1: cmd_smp(); break;
+    case 2: cmd_prot(); break;
+    case 3: cmd_witness(); break;
+    case 4: cmd_sched(a); break;
+    case 5: cmd_shoot(a); break;
+    case 6: cmd_spawn(a, 1); break;
+    case 7: cmd_spawn(a, 0); break;
+    case 8: cmd_run(a); break;
+    case 9: cmd_irqs(); break;
+    case 10: cmd_gpuinput(); break;
+    case 11:
         print("nmi-test: entering fatal handler\n");
         __asm__ volatile("int $2" ::: "memory");
         panic("NMI handler returned");
-    } else if (eq(cmd, "halt")) {
+    case 12:
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp prot witness sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n");
-    else print("error: unknown command\n");
+    case 13: print("help smp prot witness sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n"); break;
+    default: print("error: unknown command\n"); break;
+    }
 }
 _Noreturn void shell_loop(void) {
     char line[256];

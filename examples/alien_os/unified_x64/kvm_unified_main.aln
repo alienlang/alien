@@ -11,28 +11,26 @@
 
 (extern-c c-init-early "ku_init_early" () -> void)
 (extern-c c-cpu-setsize "ku_cpu_setsize" () -> i32)
-(extern-c c-opts-init "ku_opts_init" () -> void)
-(extern-c c-opts-str "ku_opts_set_str" ((field i32) (s c-str)) -> i32)
-(extern-c c-opts-int "ku_opts_set_int" ((field i32) (v i32)) -> void)
-(extern-c c-opts-pin "ku_opts_set_pin" ((idx i32) (cpu i32)) -> void)
-(extern-c c-opts-add-inp "ku_opts_add_inp_ev" ((ty i32) (co i32) (va u32)) -> void)
-(extern-c c-load-script "ku_load_script_file" ((path c-str)) -> i32)
-(extern-c c-set-script-text "ku_set_script_text" ((txt c-str)) -> i32)
-(extern-c c-set-interactive "ku_set_interactive" () -> void)
-(extern-c c-disk-prepare "ku_disk_prepare" () -> i32)
-(extern-c c-floor-prepare "ku_floor_prepare" () -> i32)
+(extern-c c-opts-load "ku_opts_load" ((buf c-ptr) (n u64)) -> i32)
+(extern-c c-read-reg "ku_read_reg_file"
+  ((path c-str) (min-sz u64) (max-sz u64) (out-ptr c-ptr) (out-len c-ptr)) -> i32)
+(extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
+(extern-c c-set-com1 "ku_set_com1" ((buf c-ptr) (n u64) (interactive i32)) -> void)
+(extern-c c-disk-prepare "ku_disk_prepare" ((path c-str)) -> i32)
+(extern-c c-floor-lock "ku_floor_lock"
+  ((path c-str) (lock-path c-str) (dir-path c-str) (tmp-path c-str)) -> i32)
+(extern-c c-floor-enable "ku_floor_enable" ((init-svn u32)) -> void)
 (extern-c c-vtpm-open "ku_vtpm_open"
-  ((path c-str) (inj-timeout i32) (inj-dirsync i32) (inj-stall-ms i32)) -> i32)
-(extern-c c-vtpm-take "ku_vtpm_take_req" ((buf c-ptr) (meta c-ptr)) -> i32)
+  ((path c-str) (lock-path c-str) (tmp-path c-str) (dir-path c-str)
+   (inj-timeout i32) (inj-dirsync i32) (inj-stall-ms i32)) -> i32)
+(extern-c c-vtpm-take "ku_vtpm_take_req" ((buf c-ptr)) -> i32)
 (extern-c c-vtpm-finish "ku_vtpm_finish_req" ((gen u64) (buf c-ptr) (n u32)) -> void)
 (extern-c c-vtpm-shutdown "ku_vtpm_shutdown" () -> void)
-(extern-c c-vm-start "ku_vm_start" () -> i32)
-(extern-c c-now-ns "ku_now_ns" () -> u64)
+(extern-c c-vm-start "ku_vm_start" ((kvm-dev c-str) (ppm c-str) (ppm-tmp c-str)) -> i32)
 (extern-c c-net-recv "ku_net_host_recv" ((buf c-ptr) (cap u64)) -> i64)
 (extern-c c-net-send "ku_net_host_send" ((buf c-ptr) (n u64)) -> i32)
-(extern-c c-check-watchdog "ku_check_watchdog" () -> i32)
-(extern-c c-main-wait "ku_main_wait" ((spin i32)) -> void)
-(extern-c c-vm-finish-join "ku_vm_finish_and_join" ((echoed u64) (udp-rx u64)) -> i32)
+(extern-c c-wait-or-stop "ku_wait_or_stop" ((spin i32)) -> i32)
+(extern-c c-vm-finish-join "ku_vm_finish_and_join" ((out c-ptr)) -> i32)
 
 ;; Mutable host-loop runtime state (event counters, vTPM state, and non-blocking stall state).
 (struct LoopSt
@@ -49,67 +47,127 @@
 ;; Narrow a bounded exact int to fixnum i64.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-;; Push all parsed --input-event triples into C Opts.
-(def- push-inp-evs ((evs (list (vec i64)))) -> bool !ffi
-  (if (null evs) t
-    (let ((e (car evs)))
-      (c-opts-add-inp (at e 0) (at e 1) (at e 2))
-      (push-inp-evs (cdr evs)))))
+;; Encode one 32-bit integer as 4 little-endian bytes.
+(def- le32 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 24) 255))))
 
-;; Populate C Opts fields from the validated Pure-Alien UniCfg; returns nil if any string exceeds C buffer cap.
+;; Encode one 16-bit integer as 2 little-endian bytes.
+(def- le16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encode one 64-bit integer as 8 little-endian bytes.
+(def- le64 ((v i64)) -> str
+  (cat (le32 v) (le32 (fxshr v 32))))
+
+;; Encode up to 32 --input-event triples into 256 little-endian bytes (InpEv[32]).
+(def- pack-inp-evs ((evs (list (vec i64))) (n i64) (acc str)) -> str
+  (cond
+    ((fx>= n 32) acc)
+    ((null evs) (pack-inp-evs nil (fx+ n 1) (cat acc (le64 0))))
+    (t
+     (let ((e (car evs)))
+       (pack-inp-evs (cdr evs) (fx+ n 1)
+         (cat acc (le16 (at e 0)) (le16 (at e 1)) (le32 (at e 2))))))))
+
+;; Append k zero bytes to acc.
+(def- pad-zeros ((k i64) (acc str)) -> str
+  (if (fx<= k 0) acc (pad-zeros (fx- k 1) (cat acc (bytes-byte 0)))))
+
+;; Pad or truncate string s to exactly n bytes (NUL-terminated when len < n; last byte always 0).
+(def- pad-cstr ((s str) (n i64)) -> str
+  (let* ((k (len s))
+         (take (if (fx>= k n) (fx- n 1) k))
+         (head (sub s 0 take)))
+    (if (fx>= take n) head (pad-zeros (fx- n take) head))))
+
+;; Pack UniCfg scalar options + InpEv[32] + PVH captest[64] into 448-byte OptScalars struct for C.
 (def- push-opts ((c cli/UniCfg)) -> bool !ffi
-  (c-opts-init)
-  (if (not (and (fx= (c-opts-str 0 (cli/UniCfg-kernel c)) 0)
-                (or (not (cli/UniCfg-has-disk c)) (fx= (c-opts-str 1 (cli/UniCfg-disk c)) 0))
-                (or (not (cli/UniCfg-has-scanout-ppm c)) (fx= (c-opts-str 2 (cli/UniCfg-scanout-ppm c)) 0))
-                (fx= (c-opts-str 3 (cli/UniCfg-kvm-dev c)) 0)
-                (or (not (cli/UniCfg-has-floor-file c)) (fx= (c-opts-str 4 (cli/UniCfg-floor-file c)) 0))
-                (or (not (cli/UniCfg-has-capstone-test c)) (fx= (c-opts-str 5 (cli/UniCfg-capstone-test c)) 0))))
-    nil
-    (progn
-      (c-opts-int 0 (cli/UniCfg-cpus c))
-      (c-opts-pin 0 (cli/UniCfg-pin0 c))
-      (c-opts-pin 1 (cli/UniCfg-pin1 c))
-      (c-opts-pin 2 (cli/UniCfg-pin2 c))
-      (c-opts-pin 3 (cli/UniCfg-pin3 c))
-      (c-opts-int 1 (if (cli/UniCfg-net-echo c) 1 0))
-      (c-opts-int 2 (cli/UniCfg-timeout c))
-      (c-opts-int 3 (if (cli/UniCfg-quiet c) 1 0))
-      (c-opts-int 4 (cli/UniCfg-blk-delay-ms c))
-      (c-opts-int 5 (if (cli/UniCfg-mask-smap c) 1 0))
-      (c-opts-int 6 (if (cli/UniCfg-mask-umip c) 1 0))
-      (c-opts-int 7 (if (cli/UniCfg-capstone c) 1 0))
-      (c-opts-int 8 (cli/UniCfg-capstone-test-id c))
-      (c-opts-int 9 (cli/UniCfg-inject-blk-stall-ms c))
-      (c-opts-int 10 (if (cli/UniCfg-inject-stale-blk-worker c) 1 0))
-      (c-opts-int 11 (cli/UniCfg-input-delay-ms c))
-      (c-opts-int 12 (cli/UniCfg-tab-delay-ms c))
-      (c-opts-int 13 (cli/UniCfg-inject-gpu-stall-ms c))
-      (c-opts-int 14 (if (cli/UniCfg-inject-inp-overflow c) 1 0))
-      (c-opts-int 15 (if (cli/UniCfg-net-udp-peer c) 1 0))
-      (c-opts-int 16 (if (cli/UniCfg-inject-net-tx-hold c) 1 0))
-      (c-opts-int 17 (if (cli/UniCfg-afs-sector-model c) 1 0))
-      (push-inp-evs (cli/UniCfg-inp-evs c))
-      t)))
+  (let* ((evs (cli/UniCfg-inp-evs c))
+         (cnt (let ((k (length evs))) (if (fx> k 32) 32 k)))
+         (ct (if (cli/UniCfg-has-capstone-test c) (cli/UniCfg-capstone-test c) ""))
+         (blob (cat (le32 (cli/UniCfg-cpus c))
+                    (le32 (if (cli/UniCfg-net-echo c) 1 0))
+                    (le32 (cli/UniCfg-timeout c))
+                    (le32 (if (cli/UniCfg-quiet c) 1 0))
+                    (le32 (cli/UniCfg-blk-delay-ms c))
+                    (le32 (if (cli/UniCfg-mask-smap c) 1 0))
+                    (le32 (if (cli/UniCfg-mask-umip c) 1 0))
+                    (le32 (if (cli/UniCfg-capstone c) 1 0))
+                    (le32 (cli/UniCfg-inject-blk-stall-ms c))
+                    (le32 (if (cli/UniCfg-inject-stale-blk-worker c) 1 0))
+                    (le32 (cli/UniCfg-input-delay-ms c))
+                    (le32 (cli/UniCfg-tab-delay-ms c))
+                    (le32 (cli/UniCfg-inject-gpu-stall-ms c))
+                    (le32 (if (cli/UniCfg-inject-inp-overflow c) 1 0))
+                    (le32 (if (cli/UniCfg-net-udp-peer c) 1 0))
+                    (le32 (if (cli/UniCfg-inject-net-tx-hold c) 1 0))
+                    (le32 (if (cli/UniCfg-afs-sector-model c) 1 0))
+                    (le32 cnt)
+                    (le32 (cli/UniCfg-pin0 c))
+                    (le32 (cli/UniCfg-pin1 c))
+                    (le32 (cli/UniCfg-pin2 c))
+                    (le32 (cli/UniCfg-pin3 c))
+                    (le64 (cli/UniCfg-capstone-test-id c))
+                    (pack-inp-evs evs 0 "")
+                    (le64 0) (le64 0) (le64 0) (le64 0)
+                    (pad-cstr ct 64)))
+         (buf (ffi-alloc-buf 448)))
+    (if (= buf 0)
+      nil
+      (let ((_ (ffi-write-bytes buf 448 blob))
+            (rc (c-opts-load buf 448)))
+        (ffi-free-buf buf 448)
+        (fx= rc 0)))))
 
-;; Configure COM1 serial input (script file, inline text, or interactive stdin).
+;; Return the parent directory of a POSIX path (matching dirname(3) for non-trailing-slash paths).
+(def- parent-dir-scan ((p str) (i i64)) -> str
+  (cond
+    ((fx< i 0) ".")
+    ((fx= (byte p i) 47) (if (fx= i 0) "/" (sub p 0 i)))
+    (t (parent-dir-scan p (fx- i 1)))))
+
+;; Return the parent directory of p by scanning backward for '/'.
+(def- parent-dir ((p str)) -> str
+  (parent-dir-scan p (fx- (len p) 1)))
+
+;; Configure COM1 serial input (script file via ku_read_reg_file, inline text, or interactive stdin).
 (def- setup-com1 ((c cli/UniCfg)) -> bool (!io !ffi)
   (cond
     ((cli/UniCfg-has-script-path c)
-     (if (fx= (c-load-script (cli/UniCfg-script-path c)) 0)
-       t
-       (progn (print-err (cat "kvm_unified: cannot read " (cli/UniCfg-script-path c))) nil)))
-    ((cli/UniCfg-has-script-text c) (fx= (c-set-script-text (cli/UniCfg-script-text c)) 0))
-    (t (c-set-interactive) t)))
+     (let ((meta (ffi-alloc-buf 16)))
+       (if (= meta 0)
+         nil
+         (let* ((rc (c-read-reg (cli/UniCfg-script-path c) 0 16777216 meta (ffi-ptr-add meta 8)))
+                (ptr (ffi-read-ptr meta 0))
+                (n (ffi-read-i64 meta 8)))
+           (ffi-free-buf meta 16)
+           (if (fx= rc 0)
+             (progn (c-set-com1 ptr n 0) t)
+             (progn (print-err (cat "kvm_unified: cannot read " (cli/UniCfg-script-path c))) nil))))))
+    ((cli/UniCfg-has-script-text c)
+     (let* ((txt (cli/UniCfg-script-text c))
+            (n (len txt))
+            (buf (ffi-alloc-buf (fx+ n 1))))
+       (if (= buf 0)
+         nil
+         (progn
+           (if (fx> n 0) (ffi-write-bytes buf n txt) nil)
+           (c-set-com1 buf n 0)
+           t))))
+    (t (c-set-com1 0 0 1) t)))
 
 ;; Open and validate the vTPM state file if --tpm-file was specified; returns InitTpmRes.
 (def- setup-vtpm ((c cli/UniCfg)) -> InitTpmRes (!io !ffi)
   (if (not (cli/UniCfg-has-tpm-file c))
     (make-InitTpmRes t nil)
-    (let ((rc (c-vtpm-open (cli/UniCfg-tpm-file c)
-                           (if (cli/UniCfg-inject-tpm-timeout c) 1 0)
-                           (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0)
-                           (cli/UniCfg-inject-tpm-stall-ms c))))
+    (let* ((p (cli/UniCfg-tpm-file c))
+           (rc (c-vtpm-open p (cat p ".lock") (cat p ".tmp") (parent-dir p)
+                            (if (cli/UniCfg-inject-tpm-timeout c) 1 0)
+                            (if (cli/UniCfg-inject-tpm-dirsync-fail c) 1 0)
+                            (cli/UniCfg-inject-tpm-stall-ms c))))
       (if (not (fx= rc 0))
         (progn (print-err (cat "kvm_unified: failed to init vTPM " (cli/UniCfg-tpm-file c)))
                (make-InitTpmRes nil nil))
@@ -134,13 +192,53 @@
     (ffi-zeroize! tbuf 3968)
     dev1))
 
-;; Service pending or stalled vTPM CRB requests; returns StepTpmRes.
-(def- step-tpm ((st LoopSt) (tbuf int) (meta int)) -> StepTpmRes !ffi
+;; Castagnoli CRC32C bit loop over 1 byte.
+(def- crc32c-bits ((crc i64) (b i64)) -> i64
+  (if (fx<= b 0) crc
+    (let ((m (if (fx= (fxand crc 1) 1) 2197175160 0)))
+      (crc32c-bits (fxxor (fxshr crc 1) m) (fx- b 1)))))
+
+;; Castagnoli CRC32C over bytes s[i..n).
+(def- crc32c-loop ((s str) (i i64) (n i64) (crc i64)) -> i64
+  (if (fx>= i n) (fxand (fxxor crc 4294967295) 4294967295)
+    (crc32c-loop s (fx+ i 1) n (crc32c-bits (fxxor crc (byte s i)) 8))))
+
+;; Read little-endian u32 from string s at offset off.
+(def- rd-le32 ((s str) (off i64)) -> i64
+  (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
+        (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+
+;; Lock and validate 12-byte AOSF floor file in Pure Alien (matching lock-before-read order).
+(def- setup-floor ((c cli/UniCfg)) -> bool (!io !ffi)
+  (if (not (cli/UniCfg-has-floor-file c))
+    (fx= (c-floor-lock "" "" "" "") 0)
+    (let ((fp (cli/UniCfg-floor-file c)))
+      (if (not (fx= (c-floor-lock fp (cat fp ".lock") (parent-dir fp) (cat fp ".tmp")) 0))
+        (progn (print-err (cat "kvm_unified: floor lock contention on " fp ".lock")) nil)
+        (let ((meta (ffi-alloc-buf 16)))
+          (if (= meta 0)
+            nil
+            (let* ((rc (c-read-reg fp 12 12 meta (ffi-ptr-add meta 8)))
+                   (ptr (ffi-read-ptr meta 0)))
+              (ffi-free-buf meta 16)
+              (if (not (fx= rc 0))
+                (progn (print-err (cat "kvm_unified: malformed or missing floor file " fp)) nil)
+                (let* ((raw (ffi-read-str ptr 12))
+                       (_ (c-free-buf ptr))
+                       (magic (rd-le32 raw 0))
+                       (svn (rd-le32 raw 4))
+                       (crc (rd-le32 raw 8)))
+                  (if (or (not (fx= magic 1179864897)) (not (fx= (crc32c-loop raw 0 8 4294967295) crc)))
+                    (progn (print-err (cat "kvm_unified: bad magic or CRC32C in floor file " fp)) nil)
+                    (progn (c-floor-enable svn) t)))))))))))
+
+;; Service pending or stalled vTPM CRB requests (tbuf[0..16)=meta, tbuf[16..3984)=cmd); returns StepTpmRes.
+(def- step-tpm ((st LoopSt) (tbuf int)) -> StepTpmRes (!io !ffi)
   (let ((dev (LoopSt-tpm-dev st)))
     (cond
       ((null dev) (make-StepTpmRes nil st))
       ((LoopSt-stall-active st)
-       (if (>= (c-now-ns) (LoopSt-stall-dl st))
+       (if (>= (sys-time-ns) (LoopSt-stall-dl st))
          (let ((dev1 (finish-tpm-cmd dev (LoopSt-stall-gen st) (LoopSt-stall-cmd st) tbuf)))
            (make-StepTpmRes t
              (LoopSt-with-stall-cmd
@@ -148,20 +246,20 @@
                "")))
          (make-StepTpmRes nil st)))
       (t
-       (let ((rlen (c-vtpm-take tbuf meta)))
+       (let ((rlen (c-vtpm-take tbuf)))
          (if (fx<= rlen 0)
            (make-StepTpmRes nil st)
-           (let* ((cmd (ffi-read-str tbuf rlen))
-                  (gen0 (ffi-read-i64 meta 0))
+           (let* ((gen0 (ffi-read-i64 tbuf 0))
                   (gen (as-fx gen0))
-                  (stall-ms (ffi-read-i32 meta 8)))
-             (ffi-zeroize! tbuf 3968)
+                  (stall-ms (ffi-read-i32 tbuf 8))
+                  (cmd (ffi-read-str (+ tbuf 16) rlen)))
+             (ffi-zeroize! tbuf 4096)
              (if (fx> stall-ms 0)
                (make-StepTpmRes nil
                  (LoopSt-with-stall-cmd
                    (LoopSt-with-stall-dl
                      (LoopSt-with-stall-gen (LoopSt-with-stall-active st t) gen)
-                     (+ (c-now-ns) (* stall-ms 1000000)))
+                     (+ (sys-time-ns) (* stall-ms 1000000)))
                    cmd))
                (let ((dev1 (finish-tpm-cmd dev gen cmd tbuf)))
                  (make-StepTpmRes t (LoopSt-with-tpm-dev st dev1)))))))))))
@@ -196,15 +294,49 @@
                      nbuf (fx- rem 1)))))))
 
 ;; Main host event loop servicing vTPM CRB, bounded host VirtIO-Net bursts, and watchdog until guest stops.
-(def- event-loop ((c cli/UniCfg) (st LoopSt) (nbuf int) (tbuf int) (meta int)) -> LoopSt !ffi
-  (let* ((tr (step-tpm st tbuf meta))
+(def- event-loop ((c cli/UniCfg) (st LoopSt) (nbuf int) (tbuf int)) -> LoopSt (!io !ffi)
+  (let* ((tr (step-tpm st tbuf))
          (did-tpm (StepTpmRes-did-work tr))
          (st1 (drain-net c (StepTpmRes-st tr) nbuf 64)))
-    (if (not (fx= (c-check-watchdog) 0))
+    (if (not (fx= (c-wait-or-stop (if did-tpm 1 0)) 0))
       st1
-      (progn
-        (c-main-wait (if did-tpm 1 0))
-        (event-loop c st1 nbuf tbuf meta)))))
+      (event-loop c st1 nbuf tbuf))))
+
+;; Read NUL-terminated C string from ptr[off..off+max-len).
+(def- read-cstr-len ((ptr int) (off i64) (i i64) (lim i64)) -> i64 !ffi
+  (if (or (fx>= i lim) (fx= (ffi-read-u8 ptr (fx+ off i)) 0))
+    i
+    (read-cstr-len ptr off (fx+ i 1) lim)))
+
+;; Join VM threads, read VmSummary from C, print exit telemetry to stderr, and return exit code.
+(def- finish-and-report ((c cli/UniCfg) (st LoopSt)) -> i64 (!io !ffi)
+  (let ((sbuf (ffi-alloc-buf 328)))
+    (if (= sbuf 0)
+      (c-vm-finish-join 0)
+      (let* ((code (c-vm-finish-join sbuf))
+             (breq (ffi-read-i64 sbuf 8))
+             (birq (ffi-read-i64 sbuf 16))
+             (ntx (ffi-read-i64 sbuf 24))
+             (nrx (ffi-read-i64 sbuf 32))
+             (nirq (ffi-read-i64 sbuf 40))
+             (gpaok (ffi-read-i64 sbuf 48))
+             (b1log (ffi-read-i64 sbuf 56))
+             (b1us (ffi-read-i64 sbuf 64))
+             (wlen (read-cstr-len sbuf 72 0 255))
+             (why (ffi-read-str (+ sbuf 72) wlen))
+             (base (cat "kvm_unified: " why " (exit " (str code)
+                        "; blk_reqs=" (str breq) " blk_irqs=" (str birq)
+                        " net_tx=" (str ntx) " net_rx=" (str nrx)
+                        " net_irqs=" (str nirq) " echoed=" (str (LoopSt-echoed st)))))
+        (ffi-free-buf sbuf 328)
+        (print-err
+          (if (cli/UniCfg-net-udp-peer c)
+            (cat base " udp_rx=" (str (LoopSt-udp-rx st)) " vnet_gpa_ok=" (str gpaok) ")")
+            (cat base ")")))
+        (if (and (cli/UniCfg-capstone c) (not (= b1log 0)))
+          (print-err (cat "cap_b1_wall_us=" (str b1us)))
+          nil)
+        code))))
 
 ;; Entry point for kvm_unified.
 (def main () -> i64 (!io !ffi)
@@ -217,31 +349,34 @@
       ((not (push-opts cfg)) (progn (cli/print-usage) 2))
       ((or (not (setup-com1 cfg))
            (not (elf/prepare-kernel-elf (cli/UniCfg-kernel cfg) (cli/UniCfg-capstone cfg)))
-           (not (fx= (c-disk-prepare) 0))
-           (not (fx= (c-floor-prepare) 0)))
+           (not (if (cli/UniCfg-has-disk cfg)
+                  (if (fx= (c-disk-prepare (cli/UniCfg-disk cfg)) 0)
+                    t
+                    (progn (print-err (cat "kvm_unified: cannot open disk " (cli/UniCfg-disk cfg))) nil))
+                  (fx= (c-disk-prepare "") 0)))
+           (not (setup-floor cfg)))
        1)
       (t
        (let ((tv (setup-vtpm cfg)))
          (if (not (InitTpmRes-ok tv))
            1
-           (let ((rc (c-vm-start)))
+           (let* ((ppm (if (cli/UniCfg-has-scanout-ppm cfg) (cli/UniCfg-scanout-ppm cfg) ""))
+                  (ppm-tmp (if (fx> (len ppm) 0) (cat ppm ".tmp") ""))
+                  (rc (c-vm-start (cli/UniCfg-kvm-dev cfg) ppm ppm-tmp)))
              (if (not (fx= rc 0))
                (progn (c-vtpm-shutdown) rc)
                (let* ((nbuf (ffi-alloc-buf 2048))
-                      (tbuf (ffi-alloc-buf 4096))
-                      (meta (ffi-alloc-buf 16)))
-                 (if (or (= nbuf 0) (= tbuf 0) (= meta 0))
+                      (tbuf (ffi-alloc-buf 4096)))
+                 (if (or (= nbuf 0) (= tbuf 0))
                    (progn
                      (if (not (= nbuf 0)) (ffi-free-buf nbuf 2048) nil)
                      (if (not (= tbuf 0)) (ffi-free-buf tbuf 4096) nil)
-                     (if (not (= meta 0)) (ffi-free-buf meta 16) nil)
                      (print-err "kvm_unified: out of memory allocating host buffers")
                      (c-vtpm-shutdown)
                      1)
                    (let* ((st0 (make-LoopSt (InitTpmRes-dev tv) 0 0 nil 0 0 ""))
-                          (stf (event-loop cfg st0 nbuf tbuf meta)))
+                          (stf (event-loop cfg st0 nbuf tbuf)))
                      (ffi-zeroize! tbuf 4096)
                      (ffi-free-buf nbuf 2048)
                      (ffi-free-buf tbuf 4096)
-                     (ffi-free-buf meta 16)
-                     (c-vm-finish-join (LoopSt-echoed stf) (LoopSt-udp-rx stf)))))))))))))
+                     (finish-and-report cfg stf))))))))))))

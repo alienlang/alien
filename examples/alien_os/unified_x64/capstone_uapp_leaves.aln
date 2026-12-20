@@ -133,28 +133,34 @@
 
 ;; Files 2:COMMIT encoder, AOSB superblock unpacker, and Display ticket/gesture helpers.
 (def xa-uapp-fs-disp-src ()
-  '(;; Encodes Space-3 2:COMMIT payload into o from sp[0..112) and optional put_meta pm (empty => DEL). Returns len.
-    ;; sp: gen@0 prev_root@8 root@40 next_oid@72 obj_epoch@80 min_cls@88 soq@96 del_oid@104.
-    (def uapp_leaf_files_enc_commit ((o (slice u8 mut)) (sp (slice u8)) (pm (slice u8))) -> i64
+  '(;; Encodes canonical 2:COMMIT payload directly from struct afs_space sp3[0..216) and pm:
+    ;; if len(pm) == 8 then DEL(load-u64 pm 0), else PUT(pm[0..len(pm))). Returns encoded byte length or -1.
+    (def uapp_leaf_files_enc_commit_sp ((o (slice u8 mut)) (sp3 (slice u8)) (pm (slice u8))) -> i64
       (let ((plen i64 (len pm)))
-        (if (or (< (len sp) 112) (< (len o) (+ 120 plen))) (return -1))
-        (put-u64! o 0 (load-u64 sp 0))
-        (let ((i i64 0)) (while (< i 64) (put! o (+ 8 i) (at sp (+ 8 i))) (set! i (+ i 1))))
-        (put-u64! o 72 (load-u64 sp 72)) (put-u64! o 80 (load-u64 sp 80))
-        (put! o 88 (at sp 88)) (put! o 89 0)
-        (put-u64! o 90 (load-u64 sp 96)) (put-u32! o 98 1)
-        (let ((p i64 102))
-          (if (> plen 0)
-            (let ((i i64 0))
-              (put! o p 1) (set! p (+ p 1))
-              (while (< i plen) (put! o (+ p i) (at pm i)) (set! i (+ i 1)))
-              (set! p (+ p plen))
-              (put! o p 0) (set! p (+ p 1)))
-            (progn
-              (put! o p 2) (set! p (+ p 1))
-              (put-u64! o p (load-u64 sp 104)) (set! p (+ p 8))))
-          (put-u32! o p 0) (put-u32! o (+ p 4) 0)
-          (return (+ p 8)))))
+        (if (or (< (len sp3) 216) (< (len o) (+ 120 plen))) (return -1))
+        (let ((is_put i64 (at o 0)))
+          (put-u64! o 0 (load-u64 sp3 40))
+          (let ((i i64 0))
+            (while (< i 32)
+              (put! o (+ 8 i) (at sp3 (+ 152 i)))
+              (put! o (+ 40 i) (at sp3 (+ 184 i)))
+              (set! i (+ i 1))))
+          (put-u64! o 72 (load-u64 sp3 56)) (put-u64! o 80 (load-u64 sp3 64))
+          (put! o 88 (at sp3 2)) (put! o 89 0)
+          (put-u64! o 90 (load-u64 sp3 48)) (put-u32! o 98 1)
+          (let ((p i64 102))
+            (if (!= is_put 0)
+              (let ((i i64 0))
+                (put! o p 1) (set! p (+ p 1))
+                (while (< i plen) (put! o (+ p i) (at pm i)) (set! i (+ i 1)))
+                (set! p (+ p plen))
+                (put! o p 0) (set! p (+ p 1)))
+              (progn
+                (if (< plen 8) (return -1))
+                (put! o p 2) (set! p (+ p 1))
+                (put-u64! o p (load-u64 pm 0)) (set! p (+ p 8))))
+            (put-u32! o p 0) (put-u32! o (+ p 4) 0)
+            (return (+ p 8))))))
 
     ;; Validates and unpacks 100-B AOSB superblock into out[0..96); returns 1 ok, 0 invalid (flags & 6 != 0).
     ;; out: sb_seq@0 dur@8 ckpt@16 lstart@24 rcap@32 rhead@40 rtail@48 flags@56 erase@60 kep@64 mrec@68 punit@72 uuid@76..92.
@@ -363,20 +369,6 @@
                        (= (load-u16 pl 16) (load-u16 eg 12))
                        (= (load-u16 pl 18) (load-u16 eg 14))) 1 0)))
 
-    ;; Extracts first picker row from OP_FS_PICKER_LIST reply payload ppl[0..116) into 88-B struct picker_pick pk.
-    (def uapp_leaf_disp_extract_pick ((ppl (slice u8)) (pk (slice u8 mut))) -> i64
-      (if (or (< (len ppl) 116) (< (len pk) 88)) (return -1))
-      (put-u64! pk 8 (load-u64 ppl 24))
-      (put-u64! pk 16 (load-u64 ppl 32))
-      (put-u32! pk 24 (load-u32 ppl 52))
-      (let ((ll i64 (load-u16 ppl 56)) (i i64 0))
-        (let ((cl i64 (if (< ll 23) ll 23)))
-          (while (< i 32) (put! pk (+ 32 i) (at ppl (+ 60 i))) (set! i (+ i 1)))
-          (set! i 0)
-          (while (< i cl) (put! pk (+ 64 i) (at ppl (+ 92 i))) (set! i (+ i 1)))
-          (put! pk (+ 64 cl) 0)
-          (return 0))))
-
     ;; Extracts (arg1, oid, size) from a 4096-B OP_FS_STAT reply page into out[0..24); returns 0 ok or -1.
     (def uapp_leaf_init_parse_stat_rep ((pg (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len pg) 88) (< (len out) 24)) (return -1))
@@ -398,18 +390,71 @@
           (set! i (+ i 1)))
         (return 1)))
 
-    ;; Validates one mounted afs_space tuple sp[0..64) against SpacePolicy row[0..64)
-    ;; (present, owner, min_cls, max_bytes, max_snap_bytes, max_objs, max_ckpt, max_snaps); returns 1 ok, 0 mismatch.
-    (def uapp_leaf_files_check_space ((sp (slice u8)) (row (slice u8))) -> i64
-      (if (or (< (len sp) 64) (< (len row) 64)) (return 0))
-      (if (or (= (load-u64 sp 0) 0) (!= (load-u64 sp 8) (load-u64 row 8))
-              (!= (load-u64 sp 16) (load-u64 row 16)) (!= (load-u64 sp 24) (load-u64 row 24))
-              (!= (load-u64 sp 32) (load-u64 row 32)) (!= (load-u64 sp 40) (load-u64 row 40))
-              (!= (load-u64 sp 48) (load-u64 row 48)) (!= (load-u64 sp 56) (load-u64 row 56)))
-        (return 0))
+    ;; Validates all mounted Spaces in afs_core (156936 B) against CAP_FS_SPACES rows (40 B/row),
+    ;; plus live object counts/extents across Spaces 1..3 and Space-3 snapshot entry bounds. Returns 1 ok, 0 invalid.
+    (def uapp_leaf_files_verify_core ((core (slice u8)) (rows (slice u8)) (nrows i64)) -> i64
+      (if (or (< (len core) 156936) (< nrows 0) (> (* nrows 40) (len rows))) (return 0))
+      (let ((r i64 0))
+        (while (< r nrows)
+          (let* ((ro i64 (* r 40)) (sid i64 (load-u32 rows ro)))
+            (if (or (< sid 1) (> sid 3)) (return 0))
+            (let ((so i64 (* sid 216)))
+              (if (or (!= (at core so) 1)
+                      (!= (load-u64 core (+ so 32)) (load-u32 rows (+ ro 4)))
+                      (!= (at core (+ so 2)) (load-u32 rows (+ ro 8)))
+                      (!= (load-u64 core (+ so 72)) (load-u64 rows (+ ro 16)))
+                      (!= (load-u64 core (+ so 80)) (load-u64 rows (+ ro 24)))
+                      (!= (load-u32 core (+ so 20)) (load-u32 rows (+ ro 32)))
+                      (!= (load-u32 core (+ so 24)) (load-u32 rows (+ ro 36)))
+                      (!= (load-u16 core (+ so 14)) 4))
+                (return 0))))
+          (set! r (+ r 1))))
+      ;; Check per-Space live object counts and extents across S->objs[0..200) (376 B/obj at core+864).
+      (let ((c1 i64 0) (c2 i64 0) (c3 i64 0) (i i64 0))
+        (while (< i 200)
+          (let ((oo i64 (+ 864 (* i 376))))
+            (if (!= (at core oo) 0)
+              (let ((sid i64 (at core (+ oo 1))) (ml i64 (load-u16 core (+ oo 2)))
+                    (sz i64 (load-u64 core (+ oo 78))))
+                (if (= sid 1) (progn (set! c1 (+ c1 1)) (if (u> sz 4020) (return 0))))
+                (if (= sid 2) (progn (set! c2 (+ c2 1)) (if (u> sz 1384) (return 0))))
+                (if (= sid 3) (progn (set! c3 (+ c3 1)) (if (or (u> sz 4004) (> ml 168)) (return 0)))))))
+          (set! i (+ i 1)))
+        (if (or (> c1 16) (> c2 120) (> c3 64)) (return 0)))
+      ;; Check Space-3 snapshot entries across S->snaps[0..4) (11000 B/snap at core+76064).
+      (let ((s i64 0))
+        (while (< s 4)
+          (let ((sno i64 (+ 76064 (* s 11000))))
+            (if (!= (at core sno) 0)
+              (let ((n i64 (load-u16 core (+ sno 2))) (k i64 0))
+                (if (> n 64) (return 0))
+                (while (< k n)
+                  (let ((ml i64 (load-u16 core (+ (+ sno 120) (shl k 1))))
+                        (sz i64 (load-u64 core (+ (+ (+ sno 248) (* k 168)) 62))))
+                    (if (or (u> sz 4004) (> ml 168)) (return 0)))
+                  (set! k (+ k 1))))))
+          (set! s (+ s 1))))
       (return 1))
 
-    ;; Validates Ring-3 Display IPC request envelope pg[0..72) for expected opcode op and payload length plen.
+    ;; Populates 104-B struct svc_ready_obs from 136-B dom_ident_out (and optional 32-B extra root at obs[104..136)).
+    (def uapp_leaf_fill_svc_obs ((obs (slice u8 mut)) (id (slice u8)) (extra32 (slice u8))) -> i64
+      (if (or (< (len obs) 104) (< (len id) 136)) (return -1))
+      (let ((z i64 0)) (while (< z 104) (put-u64! obs z 0) (set! z (+ z 8))))
+      (let* ((dc0 i64 (load-u32 id 32)) (dc i64 (if (< dc0 4) dc0 4)) (n i64 (* dc 24)) (i i64 0))
+        (put-u32! obs 0 dc0)
+        (while (< i n) (put! obs (+ 8 i) (at id (+ 40 i))) (set! i (+ i 1))))
+      (if (and (>= (len extra32) 32) (>= (len obs) 136))
+        (let ((i i64 0)) (while (< i 32) (put! obs (+ 104 i) (at extra32 i)) (set! i (+ i 1)))))
+      (return 0))
+
+    ;; Parses OP_UI_CONSENT_REQ reply page pg[72..96) into out[0..24) (cap32_h, overlay_ns, confirm_ns). Returns 1 if h!=0.
+    (def uapp_leaf_pic_parse_consent ((pg (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 96) (< (len out) 24)) (return 0))
+      (let ((h i64 (load-u64 pg 72)))
+        (put-u64! out 0 h) (put-u64! out 8 (load-u64 pg 80)) (put-u64! out 16 (load-u64 pg 88))
+        (return (if (!= h 0) 1 0))))
+
+    ;; Validates Ring-3 IPC envelope pg[0..72) for expected opcode op and payload length plen.
     ;; Returns 1 if magic=="AOSCIPC1", version==1, opcode==op, and plen<=4024, 0 otherwise.
     (def uapp_leaf_disp_check_env ((pg (slice u8)) (op i64) (plen i64)) -> i64
       (if (or (< (len pg) 72) (u> plen 4024)) (return 0))
@@ -417,7 +462,7 @@
                        (= (load-u16 pg 8) 1)
                        (= (load-u16 pg 10) op)) 1 0)))))
 
-;; Full Ring-3 Service Utility Typed Alien-S leaf module (26 leaves).
+;; Full Ring-3 Service Utility Typed Alien-S leaf module (27 leaves).
 (def xa-uapp-mod-src ()
   (append (xa-uapp-core-src) (xa-uapp-pic-src) (xa-uapp-fs-disp-src) (xa-uapp-extra-src) (xa-uapp-fs-disp2-src)))
 

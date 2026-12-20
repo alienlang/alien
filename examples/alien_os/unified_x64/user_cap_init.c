@@ -23,10 +23,8 @@ static i64 fs_rpc(u64 page_va, uint16_t op, const u8 *pl, u16 plen, u64 op_id, u
             if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
             continue;
         }
-        if (!pva) return -1;
-        const struct cap_ipc_env *renv = (const struct cap_ipc_env *)(uintptr_t)pva;
-        if (renv->magic != CAP_IPC_MAGIC_LE || renv->version != 1 || renv->opcode != op) {
-            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+        if (!pva || uapp_leaf_disp_check_env((const u8 *)(uintptr_t)pva, 4096, op, 0) != 1) {
+            if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
             return -1;
         }
         *out_page = pva;
@@ -56,14 +54,34 @@ static i64 init_ks_call(u64 cap, u64 op, u64 va, u64 len, u64 *outc) {
     return rc;
 }
 
-static int init_spawn_and_attach_files(int tpm_mode, u64 root_ks_cap, u64 ks_va) {
+static i64 init_spawn_retry(u32 dom, u64 timeout_ns, int retry_busy) {
     u64 t0 = (u64)sys0(SYS_CLOCK_NS);
-    i64 fh = AOS_ESTALE;
-    while ((fh == AOS_ESTALE || fh == AOS_EBUSY) && (u64)sys0(SYS_CLOCK_NS) - t0 < 4000000000ull) {
-        fh = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_FILES);
-        if (fh == AOS_ESTALE || fh == AOS_EBUSY) init_poll_pause();
+    i64 h = AOS_ESTALE;
+    while ((h == AOS_ESTALE || (retry_busy && h == AOS_EBUSY)) && (u64)sys0(SYS_CLOCK_NS) - t0 < timeout_ns) {
+        h = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, dom);
+        if (h == AOS_ESTALE || (retry_busy && h == AOS_EBUSY)) {
+            if (retry_busy) init_poll_pause();
+            else (void)sys0(SYS_YIELD);
+        }
     }
-    if (fh < 0) return 4;
+    return h;
+}
+
+static int init_wait_dom(u32 dom1, u32 dom2, u64 timeout_ns) {
+    struct dom_ident_out *id_w = (struct dom_ident_out *)(uintptr_t)U_HEAP;
+    u64 t0 = (u64)sys0(SYS_CLOCK_NS);
+    while ((u64)sys0(SYS_CLOCK_NS) - t0 < timeout_ns) {
+        if (sys1(SYS_DOM_IDENT, U_HEAP) == 0) {
+            if (!ident_has_dom(id_w, dom1)) return -1;
+            if (ident_dom_ready(id_w, dom1) && (!dom2 || ident_dom_ready(id_w, dom2))) return 0;
+        }
+        init_poll_pause();
+    }
+    return 1;
+}
+
+static int init_spawn_and_attach_files(int tpm_mode, u64 root_ks_cap, u64 ks_va) {
+    if (init_spawn_retry(DOM_FILES, 4000000000ull, 1) < 0) return 4;
     if (!tpm_mode) return 0;
 
     u8 *mb = (u8 *)(uintptr_t)ks_va;
@@ -77,33 +95,14 @@ static int init_spawn_and_attach_files(int tpm_mode, u64 root_ks_cap, u64 ks_va)
     i64 rep = fs_rpc(att_va, OP_FS_ATTACH_KEYSTORE, att_pl, 8u, 99ull, &rep_va);
     if (rep_va) (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
     if (rep < 0 || ((rep >> 16) & 0xffffu) != 0) return 26;
-
-    struct dom_ident_out *id_w = (struct dom_ident_out *)(uintptr_t)U_HEAP;
-    t0 = (u64)sys0(SYS_CLOCK_NS);
-    while ((u64)sys0(SYS_CLOCK_NS) - t0 < 25000000000ull) {
-        if (sys1(SYS_DOM_IDENT, U_HEAP) == 0) {
-            if (!ident_has_dom(id_w, DOM_FILES)) return 17;
-            if (ident_dom_ready(id_w, DOM_FILES)) return 0;
-        }
-        init_poll_pause();
-    }
-    return 17;
+    return init_wait_dom(DOM_FILES, 0u, 25000000000ull) == 0 ? 0 : 17;
 }
 
 static int init_ensure_files_alive(int tpm_mode, u64 root_ks_cap, u64 ks_va) {
     if (!tpm_mode) return 0;
-    struct dom_ident_out *id_w = (struct dom_ident_out *)(uintptr_t)U_HEAP;
-    if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && ident_dom_ready(id_w, DOM_FILES)) return 0;
-    if (!ident_has_dom(id_w, DOM_FILES)) return init_spawn_and_attach_files(tpm_mode, root_ks_cap, ks_va);
-    u64 t0 = (u64)sys0(SYS_CLOCK_NS);
-    while ((u64)sys0(SYS_CLOCK_NS) - t0 < 25000000000ull) {
-        if (sys1(SYS_DOM_IDENT, U_HEAP) == 0) {
-            if (!ident_has_dom(id_w, DOM_FILES)) return init_spawn_and_attach_files(tpm_mode, root_ks_cap, ks_va);
-            if (ident_dom_ready(id_w, DOM_FILES)) return 0;
-        }
-        init_poll_pause();
-    }
-    return 17;
+    int wr = init_wait_dom(DOM_FILES, 0u, 25000000000ull);
+    if (wr == 0) return 0;
+    return wr < 0 ? init_spawn_and_attach_files(tpm_mode, root_ks_cap, ks_va) : 17;
 }
 
 static i64 init_fs_op_retry(int tpm_mode, u64 root_ks_cap, u64 ks_va, u64 req_va, u16 op,
@@ -155,20 +154,19 @@ static int init_fs_read_verify(int tpm_mode, u64 root_ks_cap, u64 ks_va, u64 req
     return ok ? 0 : err_data;
 }
 
+static int init_parse_stat(u64 rep_va, u64 expect_oid, u64 sr[3]) {
+    int prc = uapp_leaf_init_parse_stat_rep((const u8 *)(uintptr_t)rep_va, 4096, (u8 *)sr, 24);
+    (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+    return (prc == 0 && sr[1] == expect_oid && sr[2] == 20ull) ? 0 : 11;
+}
+
 static int init_tpm_advance_svn(u64 root_ks_cap, u64 ks_va, u64 aosu1_svn, int svn_at_target, i64 *fl_out) {
     u8 *kb = (u8 *)(uintptr_t)ks_va;
     u64 outcome = 0;
-    if (!svn_at_target) {
-        u_p64(kb, 0, aosu1_svn);
-        if (init_ks_call(root_ks_cap, KS_OP_COUNTER_ADVANCE, ks_va, 8, &outcome) != 0 ||
-            outcome != BOOT_OK || u_g64(kb, 0) != aosu1_svn)
-            return 6;
-    } else {
-        u_memset(kb, 0, 8);
-        if (init_ks_call(root_ks_cap, KS_OP_COUNTER_READ, ks_va, 8, &outcome) != 0 ||
-            outcome != BOOT_OK || u_g64(kb, 0) != aosu1_svn)
-            return 16;
-    }
+    u_p64(kb, 0, svn_at_target ? 0ull : aosu1_svn);
+    if (init_ks_call(root_ks_cap, svn_at_target ? KS_OP_COUNTER_READ : KS_OP_COUNTER_ADVANCE,
+                     ks_va, 8, &outcome) != 0 || outcome != BOOT_OK || u_g64(kb, 0) != aosu1_svn)
+        return svn_at_target ? 16 : 6;
     *fl_out = (i64)aosu1_svn;
     return 0;
 }
@@ -206,25 +204,8 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
     struct dom_ident_out *id_w = (struct dom_ident_out *)(uintptr_t)U_HEAP;
     u64 t0 = 0;
     if (wave2_mode) {
-        t0 = (u64)sys0(SYS_CLOCK_NS);
-        i64 dh = AOS_ESTALE;
-        while (dh == AOS_ESTALE && (u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
-            dh = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_DISPLAY);
-            if (dh == AOS_ESTALE) (void)sys0(SYS_YIELD);
-        }
-        if (dh < 0) return 5;
-        if (tpm_mode) {
-            t0 = (u64)sys0(SYS_CLOCK_NS);
-            while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
-                if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && ident_dom_ready(id_w, DOM_DISPLAY) &&
-                    (!wave3_mode || ident_dom_ready(id_w, DOM_NIC_DRV)))
-                    break;
-                init_poll_pause();
-            }
-            if (sys1(SYS_DOM_IDENT, U_HEAP) != 0 || !ident_dom_ready(id_w, DOM_DISPLAY) ||
-                (wave3_mode && !ident_dom_ready(id_w, DOM_NIC_DRV)))
-                return 5;
-        }
+        if (init_spawn_retry(DOM_DISPLAY, 2000000000ull, 0) < 0) return 5;
+        if (tpm_mode && init_wait_dom(DOM_DISPLAY, wave3_mode ? DOM_NIC_DRV : 0u, 2000000000ull) != 0) return 5;
     }
 
     /* 3. Read current anti-rollback SVN (in V2.1 TPM mode, separate SVN advance from FS provisioning
@@ -246,9 +227,9 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
         if (cur_fl < 0 || outcome != OUTCOME_CLEAN_NONE) return 6;
         fl = cur_fl;
         is_reboot = ((u64)cur_fl == aosu1_svn);
+        t0 = (u64)sys0(SYS_CLOCK_NS);
         if (!is_reboot) {
             fl = AOS_EPERM;
-            t0 = (u64)sys0(SYS_CLOCK_NS);
             while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
                 if (sys1(SYS_DOM_IDENT, U_HEAP) == 0 && !ident_has_dom(id_w, DOM_FILES)) return 17;
                 fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome);
@@ -257,18 +238,16 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
             }
             if (fl < 0 || outcome != OUTCOME_COMMITTED) return 6;
         } else {
-            struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
-            t0 = (u64)sys0(SYS_CLOCK_NS);
             while ((u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
                 if (sys1(SYS_DOM_IDENT, U_HEAP) == 0) {
-                    if (!ident_has_dom(id, DOM_FILES)) return 17;
-                    if (id->dep_count >= 1 && id->deps[0].dep_ready_ver > 0) break;
+                    if (!ident_has_dom(id_w, DOM_FILES)) return 17;
+                    if (id_w->dep_count >= 1 && id_w->deps[0].dep_ready_ver > 0) break;
                 }
                 (void)sys0(SYS_YIELD);
             }
-            if (id->dep_count < 1 || id->deps[0].dep_ready_ver == 0) return 17;
-            i64 adv = cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome);
-            if (adv != AOS_EPERM || outcome != OUTCOME_CLEAN_NONE) return 15;
+            if (id_w->dep_count < 1 || id_w->deps[0].dep_ready_ver == 0) return 17;
+            if (cap_sys_floor(CAP_FLOOR, FLOOR_OP_ADVANCE, &outcome) != AOS_EPERM || outcome != OUTCOME_CLEAN_NONE)
+                return 15;
             fl = cap_sys_floor(CAP_FLOOR, FLOOR_OP_READ, &outcome);
             if (fl != (i64)aosu1_svn || outcome != OUTCOME_CLEAN_NONE) return 16;
         }
@@ -285,16 +264,8 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
             if (srep >= 0 && ((srep >> 16) & 0xffffu) == 0) fs_had_export = 1;
         }
         /* 4. Spawn alien-pic (6) (and alien-ai (13) in neg-probe mode) once files & display are ready. */
-        if (neg_probe_mode) {
-            if (sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_ALIEN_AI) < 0) return 19;
-        }
-        t0 = (u64)sys0(SYS_CLOCK_NS);
-        i64 ah = AOS_ESTALE;
-        while (ah == AOS_ESTALE && (u64)sys0(SYS_CLOCK_NS) - t0 < 2000000000ull) {
-            ah = sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_ALIEN_PIC);
-            if (ah == AOS_ESTALE) (void)sys0(SYS_YIELD);
-        }
-        if (ah < 0) return 20;
+        if (neg_probe_mode && sys2(SYS_DOMAIN_SPAWN_CERT, CAP_SPAWN, DOM_ALIEN_AI) < 0) return 19;
+        if (init_spawn_retry(DOM_ALIEN_PIC, 2000000000ull, 0) < 0) return 20;
 
         struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
         t0 = (u64)sys0(SYS_CLOCK_NS);
@@ -351,12 +322,10 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
     u32 stat_err = (u32)((rep >> 16) & 0xffffu);
     if (stat_err == 0) {
         u64 sr[3];
-        int prc = uapp_leaf_init_parse_stat_rep((const u8 *)(uintptr_t)rep_va, 4096, (u8 *)sr, sizeof sr);
-        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (init_parse_stat(rep_va, 1ull, sr) != 0) return 11;
         space3_objs = sr[0];
         created_oid = sr[1];
         stat_sz = sr[2];
-        if (prc != 0 || created_oid != 1ull || stat_sz != 20ull) return 11;
         fs_had_boot_log = 1;
     } else if (stat_err == CAP_ERR_ENOENT) {
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
@@ -380,11 +349,9 @@ i64 user_main(u64 dom_id, u64 mode, u64 aosu1_svn) {
             return 10;
         }
         u64 sr[3];
-        int prc = uapp_leaf_init_parse_stat_rep((const u8 *)(uintptr_t)rep_va, 4096, (u8 *)sr, sizeof sr);
-        (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
+        if (init_parse_stat(rep_va, created_oid, sr) != 0) return 11;
         space3_objs = sr[0];
         stat_sz = sr[2];
-        if (prc != 0 || sr[1] != created_oid || stat_sz != 20ull) return 11;
     } else {
         (void)sys2(SYS_MEM_UNMAP, rep_va, 1);
         return 8;
