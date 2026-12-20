@@ -26,6 +26,7 @@
           rmmoe-fwd-input-keys rmmoe-train-input-keys
           rmmoe-fwd-kernels-for rmmoe-train-kernels-for rmmoe-all-kernels-for
           rmmoe-fwd-plan-build rmmoe-train-plan-build
+          rmmoe-fwd-plan-compile-for! rmmoe-train-plan-compile-for!
           rmmoe-fwd-plan-compile! rmmoe-train-plan-compile! rmmoe-plan-free!)
 
   (import ml.cuda_moe_route_fused :as mr)
@@ -53,9 +54,9 @@
   ;; True when `dt` is a supported element dtype ('f32, 'bf16, or 'f16).
   (def rmmoe-dt-ok-p ((dt sym)) -> bool (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
 
-  ;; True when `arch` is a supported PTX target ISA (sm_80..sm_120).
+  ;; True when `arch` is a supported PTX target ISA (sm_80..sm_120, including sm_90a).
   (def rmmoe-arch-ok-p ((arch str)) -> bool
-    (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90")
+    (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90") (equal arch "sm_90a")
         (equal arch "sm_100") (equal arch "sm_89") (equal arch "sm_120")))
 
   ;; Validates RmmoeCfg dimensions, alignment, and bounds (T in 1..64, E in 2..16).
@@ -106,16 +107,18 @@
 
   ;; Optional per-(kernel, arch) .maxnreg ceiling preventing ptxas heuristic register drift above baseline.
   (def- ptx-maxnreg ((kind sym) (dt sym) (arch str)) -> i64
-    (cond
-      ((and (eq kind 'fwd) (not (eq dt 'f32)) (or (equal arch "sm_90") (equal arch "sm_100"))) 32)
-      ((and (eq kind 'fwd) (eq dt 'f32) (equal arch "sm_120")) 42)
-      ((and (eq kind 'bwd) (eq dt 'f32) (or (equal arch "sm_90") (equal arch "sm_100"))) 38)
-      ((and (eq kind 'tc) (equal arch "sm_120")) 36)
-      (t 0)))
+    (let ((is-hopper (or (equal arch "sm_90") (equal arch "sm_90a") (equal arch "sm_100"))))
+      (cond
+        ((and (eq kind 'fwd) (not (eq dt 'f32)) is-hopper) 32)
+        ((and (eq kind 'fwd) (eq dt 'f32) (equal arch "sm_120")) 42)
+        ((and (eq kind 'bwd) (eq dt 'f32) is-hopper) 38)
+        ((and (eq kind 'tc) (equal arch "sm_120")) 36)
+        (t 0))))
 
   (def- ptx-hdr ((arch str) (nm str) (params (list str)) (mreg i64)) -> (list str)
     (let ((ver (cond ((equal arch "sm_120") ".version 8.7")
                      ((equal arch "sm_100") ".version 8.6")
+                     ((equal arch "sm_90a") ".version 8.0")
                      (t ".version 7.8")))
           (tail (if (fx> mreg 0) (list ")" (cat ".maxnreg " (str mreg)) "{") (list ")" "{"))))
       (append (list ver (cat ".target " arch) ".address_size 64" ""
@@ -583,27 +586,49 @@
         (if (eq (car r) 'err) r
           (load-kspecs! load-k (cdr ks) (put acc nm (cdr r)))))))
 
+  ;; Compiles a forward MMoE/PLE CUDA-Graph plan targeting explicit `arch`.
+  (def (rmmoe-fwd-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RmmoeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (cond
+      ((not (rmmoe-arch-ok-p arch)) (cons 'err (cat "rmmoe-fwd-plan-compile-for!: bad arch " arch)))
+      ((not (rmmoe-cfg-ok-p c)) (cons 'err "rmmoe-fwd-plan-compile-for!: invalid RmmoeCfg"))
+      (t (let ((kr (load-kspecs! load-k (rmmoe-fwd-kernels-for arch c) (map))))
+           (if (eq (car kr) 'err) kr
+             (let* ((kids (cdr kr)) (pl (rmmoe-fwd-plan-build c refs kids))
+                    (pr (funcall plan-c n-ins (rmmoeplan-out-regs pl) (rmmoeplan-lines pl))))
+               (if (eq (car pr) 'err) pr (cons 'ok (make-rmmoehandle (cdr pr) pl kids)))))))))
+
+  ;; Compiles a combined forward + backward MMoE/PLE CUDA-Graph plan targeting explicit `arch`.
+  (def (rmmoe-train-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RmmoeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (cond
+      ((not (rmmoe-arch-ok-p arch)) (cons 'err (cat "rmmoe-train-plan-compile-for!: bad arch " arch)))
+      ((not (rmmoe-cfg-ok-p c)) (cons 'err "rmmoe-train-plan-compile-for!: invalid RmmoeCfg"))
+      (t (let ((kr (load-kspecs! load-k (rmmoe-train-kernels-for arch c) (map))))
+           (if (eq (car kr) 'err) kr
+             (let* ((kids (cdr kr)) (pl (rmmoe-train-plan-build c refs kids))
+                    (pr (funcall plan-c n-ins (rmmoeplan-out-regs pl) (rmmoeplan-lines pl))))
+               (if (eq (car pr) 'err) pr (cons 'ok (make-rmmoehandle (cdr pr) pl kids)))))))))
+
   ;; Compiles a forward MMoE/PLE CUDA-Graph plan targeting sm_80.
   (def (rmmoe-fwd-plan-compile! !e)
     ((load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RmmoeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-kspecs! load-k (rmmoe-fwd-kernels-for "sm_80" c) (map))))
-      (if (eq (car kr) 'err) kr
-        (let* ((kids (cdr kr)) (pl (rmmoe-fwd-plan-build c refs kids))
-               (pr (funcall plan-c n-ins (rmmoeplan-out-regs pl) (rmmoeplan-lines pl))))
-          (if (eq (car pr) 'err) pr (cons 'ok (make-rmmoehandle (cdr pr) pl kids)))))))
+    (rmmoe-fwd-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
 
   ;; Compiles a combined forward + backward MMoE/PLE CUDA-Graph plan targeting sm_80.
   (def (rmmoe-train-plan-compile! !e)
     ((load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RmmoeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (let ((kr (load-kspecs! load-k (rmmoe-train-kernels-for "sm_80" c) (map))))
-      (if (eq (car kr) 'err) kr
-        (let* ((kids (cdr kr)) (pl (rmmoe-train-plan-build c refs kids))
-               (pr (funcall plan-c n-ins (rmmoeplan-out-regs pl) (rmmoeplan-lines pl))))
-          (if (eq (car pr) 'err) pr (cons 'ok (make-rmmoehandle (cdr pr) pl kids)))))))
+    (rmmoe-train-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
 
   ;; Frees a compiled RmmoeHandle plan on the runtime session.
   (def (rmmoe-plan-free! !e) ((free-p (fn (i64) (pair sym any) !e)) (h RmmoeHandle)) -> (pair sym any) !e

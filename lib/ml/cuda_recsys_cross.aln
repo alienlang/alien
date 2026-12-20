@@ -43,10 +43,12 @@
           rc-dcn-lr-layer-key rc-dcn-lr-fwd-input-keys rc-dcn-lr-train-input-keys
           rc-dcn-lr-fwd-kernels-for rc-dcn-lr-train-kernels-for
           rc-dcn-lr-fwd-plan-build rc-dcn-lr-train-plan-build
+          rc-dcn-lr-fwd-plan-compile-for! rc-dcn-lr-train-plan-compile-for!
           rc-dcn-lr-fwd-plan-compile! rc-dcn-lr-train-plan-compile!
           rc-bfm-fwd-input-keys rc-bfm-train-input-keys
           rc-bfm-fwd-kernels-for rc-bfm-train-kernels-for
           rc-bfm-fwd-plan-build rc-bfm-train-plan-build
+          rc-bfm-fwd-plan-compile-for! rc-bfm-train-plan-compile-for!
           rc-bfm-fwd-plan-compile! rc-bfm-train-plan-compile!
           rc-plan-run! rc-plan-free! rc-all-kernels-for)
   ;; Low-Rank DCN-V2 config: dtype ('f32/'bf16/'f16), gate ('none/'sigmoid/'silu),
@@ -908,18 +910,30 @@
         (let* ((kids (cdr kr)) (pl (funcall build-fn kids))
                (pr (funcall plan-c n-ins (rcplan-out-regs pl) (rcplan-lines pl))))
           (if (eq (car pr) 'err) pr (cons 'ok (make-rchandle (cdr pr) pl kids)))))))
+  ;; Compiles a DCN-LR forward CUDA-Graph plan targeting explicit `arch`.
+  (def (rc-dcn-lr-fwd-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (rc-compile-with! load-k plan-c (rc-dcn-lr-fwd-kernels-for arch c) n-ins
+      (lambda ((kids (map str i64))) -> RcPlan (rc-dcn-lr-fwd-plan-build c refs kids))))
+  ;; Compiles a DCN-LR training CUDA-Graph plan targeting explicit `arch`.
+  (def (rc-dcn-lr-train-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (rc-compile-with! load-k plan-c (rc-dcn-lr-train-kernels-for arch c) n-ins
+      (lambda ((kids (map str i64))) -> RcPlan (rc-dcn-lr-train-plan-build c refs kids))))
   ;; Compiles a DCN-LR forward CUDA-Graph plan targeting sm_80.
   (def (rc-dcn-lr-fwd-plan-compile! !e)
     ((load-k (fn (str str i64) (pair sym any) !e)) (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (rc-compile-with! load-k plan-c (rc-dcn-lr-fwd-kernels-for "sm_80" c) n-ins
-      (lambda ((kids (map str i64))) -> RcPlan (rc-dcn-lr-fwd-plan-build c refs kids))))
+    (rc-dcn-lr-fwd-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
   ;; Compiles a DCN-LR training CUDA-Graph plan targeting sm_80.
   (def (rc-dcn-lr-train-plan-compile! !e)
     ((load-k (fn (str str i64) (pair sym any) !e)) (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RcDcnLrCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (rc-compile-with! load-k plan-c (rc-dcn-lr-train-kernels-for "sm_80" c) n-ins
-      (lambda ((kids (map str i64))) -> RcPlan (rc-dcn-lr-train-plan-build c refs kids))))
+    (rc-dcn-lr-train-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
   (def rc-bfm-fwd-input-keys () -> (list str) (list "x" "v"))
   (def rc-bfm-train-input-keys () -> (list str) (list "x" "v" "d_out"))
   ;; True when c uses the single-pass fused TensorCore Bilinear-FM engine.
@@ -1066,18 +1080,32 @@
                                    (list (rd dt va-r) (rd dt v-r) (rd dt vb-r) (wr dt (mr/pe-rref dv-reg)) (u32a (fx* dd rr)))))
                (rm (put (put (put (map) "out" out-reg) "dx" dx-reg) "dv" dv-reg)))
           (make-rcplan (reverse (mr/mpe-rev p19)) (list out-reg dx-reg dv-reg) (list "out" "dx" "dv") rm)))))
+  ;; Compiles a Bilinear-FM forward CUDA-Graph plan targeting explicit `arch`.
+  (def (rc-bfm-fwd-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (rc-compile-with! load-k plan-c (rc-bfm-fwd-kernels-for arch c) n-ins
+      (lambda ((kids (map str i64))) -> RcPlan (rc-bfm-fwd-plan-build c refs kids))))
+  ;; Compiles a Bilinear-FM training CUDA-Graph plan targeting explicit `arch`.
+  (def (rc-bfm-train-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (rc-compile-with! load-k plan-c (rc-bfm-train-kernels-for arch c) n-ins
+      (lambda ((kids (map str i64))) -> RcPlan (rc-bfm-train-plan-build c refs kids))))
   ;; Compiles a Bilinear-FM forward CUDA-Graph plan targeting sm_80.
   (def (rc-bfm-fwd-plan-compile! !e)
-    ((load-k (fn (str str i64) (pair sym any) !e)) (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (rc-compile-with! load-k plan-c (rc-bfm-fwd-kernels-for "sm_80" c) n-ins
-      (lambda ((kids (map str i64))) -> RcPlan (rc-bfm-fwd-plan-build c refs kids))))
+    (rc-bfm-fwd-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
   ;; Compiles a Bilinear-FM training CUDA-Graph plan targeting sm_80.
   (def (rc-bfm-train-plan-compile! !e)
-    ((load-k (fn (str str i64) (pair sym any) !e)) (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c RcBfmCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (rc-compile-with! load-k plan-c (rc-bfm-train-kernels-for "sm_80" c) n-ins
-      (lambda ((kids (map str i64))) -> RcPlan (rc-bfm-train-plan-build c refs kids))))
+    (rc-bfm-train-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
 
   (def (rc-plan-run! !e)
     ((run-p (fn (i64 (list i64) (list i64)) (pair sym any) !e)) (h RcHandle)
