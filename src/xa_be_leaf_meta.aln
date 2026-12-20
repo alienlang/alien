@@ -230,7 +230,12 @@
 ;; The Apple object bytes of pruned bundle pb: the Mach-O object, or in twin mode the ELF twin or the manifest text.
 (def xa-obj-leaf-apple-emit (pb td)
   (let ((m (xa-obj-leaf-twin-mode td)))
-    (cond ((eq m 'elf) (xa-obj-elf-emit pb)) ((eq m 'manifest) (xa-obj-leaf-manifest (cdr (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle pb))))) (t (xa-obj-macho-emit pb)))))
+    (cond
+      ((eq m 'elf) (xa-obj-elf-emit pb))
+      ((eq m 'manifest)
+       (let ((ro-ok-p (and (fx> (xa-list-len pb) 18) (eq (nth 18 pb) 'ro-split-ok))))
+         (xa-obj-leaf-manifest-ro (cdr (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle pb))) ro-ok-p)))
+      (t (xa-obj-macho-emit pb)))))
 
 ;; True when b is a twin output (ELF bytes or manifest text), which the Mach-O `-g` post-pass leaves unchanged.
 (def xa-obj-leaf-twin-bytes-p (b)
@@ -240,9 +245,13 @@
 ;; Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) ...)`,
 ;; each symbol `("name" sec off kind)`, each text relocation `(off kind skind "name" addend)`, plus optional
 ;; trailing metadata mirrored by `bench/leaf_cabi/qualify_lib.aln` whenever present: `(pad-ends (off bytes) ...)`,
-;; non-zero-addend `(drelocs (off skind "name" addend) ...)`, `(text-align sect-al (pos req) ...)`, and
-;; `(allow-roots off ...)`.
+;; non-zero-addend `(drelocs (off skind "name" addend) ...)`, `(text-align sect-al (pos req) ...)`,
+;; `(allow-roots off ...)`, and `(data-roots off ...)`.
 (def xa-obj-leaf-manifest (b)
+  (xa-obj-leaf-manifest-ro b (and (fx> (xa-list-len b) 18) (eq (nth 18 b) 'ro-split-ok))))
+
+;; Manifest text of post-split bundle `b` using pre-split `'ro-split-ok` provenance `ro-ok-p` (for `data-roots`).
+(def xa-obj-leaf-manifest-ro (b ro-ok-p)
   (let* ((pe (xa-obj-b-pad-ends b))
          (dr-s (xa-obj-leaf-mf-drels (xa-obj-b-drelocs b) nil))
          (gr0 (xa-obj-b-gc-roots b))
@@ -257,7 +266,8 @@
          (sect-al (fxshl 1 text-al))
          (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
          (alv-n (if (null text-alv) 0 (i64-vec-len text-alv)))
-         (cr0 (if (and mgc-p (fx> (xa-list-len b) 21)) (nth 21 b) nil)))
+         (cr0 (if (and mgc-p (fx> (xa-list-len b) 21)) (nth 21 b) nil))
+         (droots (if mgc-p (xa-macho-gc-data-root-vec b ro-ok-p text-al text-alv cr0) nil)))
     (bytes-concat
       (list "(alien-leaf-manifest 1\n (locals" (xa-obj-leaf-mf-syms (xa-obj-b-locals b) nil) ")\n (globals"
             (xa-obj-leaf-mf-syms (xa-obj-b-globals b) nil) ")\n (exts" (xa-obj-leaf-mf-strs (xa-obj-b-exts b) nil) ")\n (trelocs"
@@ -272,7 +282,14 @@
             (if (not (pairp cr0))
               ""
               (cat "\n (allow-roots" (xa-obj-leaf-mf-ints (xa-macho-sort-ints-asc cr0) nil) ")"))
+            (if (null droots)
+              ""
+              (cat "\n (data-roots" (xa-obj-leaf-mf-i64v droots 0 (i64-vec-len droots) nil) ")"))
             ")\n"))))
+;; Serialize ascending `i64-vec` integer offsets for `(data-roots ...)`.
+(def- xa-obj-leaf-mf-i64v (v i n acc)
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (xa-obj-leaf-mf-i64v v (fx+ i 1) n (cons (cat " " (str (i64-vec-ref v i))) acc))))
 ;; Serialize `(entry_off pad_bytes)` pairs for verified dead inter-function alignment padding.
 (def- xa-obj-leaf-mf-pads (ks pe acc)
   (if (null ks)
