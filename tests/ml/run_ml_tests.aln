@@ -2745,9 +2745,11 @@
                nil
                "[PASS] alien_serve_host_test:"
                tally))
-         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2))))
-    (run-modes repo-dir alien "alien_serve_e2e_test" "tests/ml/alien_serve_e2e_test.aln"
-      (list "--acr") "ALIEN_SERVE_E2E_PASSED" modes t1)))
+         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
+         (t2 (run-modes repo-dir alien "alien_serve_e2e_test" "tests/ml/alien_serve_e2e_test.aln"
+               (list "--acr") "ALIEN_SERVE_E2E_PASSED" modes t1)))
+    (run-modes repo-dir alien "m15_tp4_itl_p99_sched_test" "tests/ml/m15_tp4_itl_p99_sched_test.aln"
+      (list "--acr") "M15_TP4_ITL_P99_SCHED_PASS" modes t2)))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
