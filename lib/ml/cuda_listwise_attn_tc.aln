@@ -17,14 +17,14 @@
 ;;;   * Non-16B-aligned DLPack slices fall back in-kernel to non-unrolled 2-byte scalar staging/epilogue loops.
 
 (module ml.cuda_listwise_attn_tc
+  (import ml.cuda_ptx_util :as u)
   (export lw-tc-dt-ok-p lw-tc-mask-ok-p lw-tc-dim-ok-p lw-tc-arch-ok-p
           lw-tc-threads lw-tc-fwd-grid lw-tc-bwd-dq-grid lw-tc-bwd-dkv-grid
           lw-tc-fwd-name lw-tc-bwd-dq-name lw-tc-bwd-dkv-name
           lw-tc-fwd-ptx-for lw-tc-bwd-dq-ptx-for lw-tc-bwd-dkv-ptx-for)
 
   ;; Ceiling division of positive a by positive b.
-  (def- ceil-div ((a i64) (b i64)) -> i64
-    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+  (def- ceil-div ((a i64) (b i64)) -> i64 (u/ceil-div a b))
 
   ;; True when dt is a supported TensorCore 16-bit floating dtype ('bf16 or 'f16).
   (def lw-tc-dt-ok-p ((dt sym)) -> bool
@@ -96,138 +96,49 @@
     (let ((_ (check-args! "lw-tc-bwd-dkv-name" "sm_80" dt mm d)))
       (cat "lw_attn_tc_bwd_dkv_" (str dt) "_" (mask-tag mm) "_d" (str d))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Low-level PTX formatting & list builders
-  ;; ---------------------------------------------------------------------------
-
-  ;; Formats one indented PTX instruction line with a trailing semicolon.
-  (def- ins ((s str)) -> str (cat "  " s ";"))
-
-  ;; Tail-recursive helper applying `ins` to each PTX line in `xs`.
-  (def- map-ins-rec ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
-      (map-ins-rec (cdr xs) (cons (cat "  " (car xs) ";") acc))))
-
-  ;; Applies `ins` to each PTX instruction string in `xs`.
-  (def- map-ins ((xs (list str))) -> (list str)
-    (map-ins-rec xs nil))
-
-  ;; Tail-recursive helper concatenating `f(0) .. f(n-1)` in reverse into `acc`.
-  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc)
-      (lfor-rec (fx+ i 1) n f (rev-append (funcall f i) acc))))
-
-  ;; Prepends elements of `xs` in reverse onto `acc`.
-  (def- rev-append ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
-
-  ;; Concatenates `f(0) .. f(n-1)` into a flat list of PTX lines.
-  (def- lfor ((n i64) (f (fn (i64) (list str)))) -> (list str)
-    (lfor-rec 0 n f nil))
-
-  ;; Tail-recursive helper emitting `mov.f32 %<pfx><i>, 0f00000000;` for `i` in `[0, n)`.
-  (def- zero-f32-rec ((pfx str) (i i64) (n i64) (out (list str))) -> (list str)
-    (if (fx>= i n) (reverse out)
-      (zero-f32-rec pfx (fx+ i 1) n (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") out))))
+  ;; Low-level PTX formatting & list builders delegated to ml.cuda_ptx_util.
+  (def- ins ((s str)) -> str (u/ins s))
+  (def- map-ins ((xs (list str))) -> (list str) (u/map-ins xs))
+  (def- lfor ((n i64) (f (fn (i64) (list str)))) -> (list str) (u/for-n n f))
+  (def- rg ((pfx str) (i i64)) -> str (u/rg pfx i))
+  (def- rg4 ((pfx str) (b i64)) -> str (u/rg4 pfx b))
 
   ;; Emits `n` zero-initialization instructions for f32 registers `%<pfx>0 .. %<pfx><n-1>`.
   (def- zero-f32-regs ((pfx str) (n i64)) -> (list str)
-    (zero-f32-rec pfx 0 n nil))
-
-  ;; Formats PTX virtual register name `%<pfx><i>`.
-  (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
-
-  ;; Formats a 4-register PTX operand tuple `{%pfx<b>, ..., %pfx<b+3>}`.
-  (def- rg4 ((pfx str) (b i64)) -> str
-    (cat "{" (rg pfx b) ", " (rg pfx (fx+ b 1)) ", " (rg pfx (fx+ b 2)) ", " (rg pfx (fx+ b 3)) "}"))
+    (u/for-n n (lambda ((i i64)) -> (list str) (list (cat "  mov.f32 %" pfx (str i) ", 0f00000000;")))))
 
   ;; Wraps an entry block in a complete PTX module header for `arch` ("sm_80" or "sm_90").
   (def- ptx-mod ((arch str) (entry (list str))) -> str
-    (let ((ver (if (equal arch "sm_90") ".version 8.0" ".version 7.1"))
-          (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
-      (cat (string-join (append (list ver tgt ".address_size 64" "") entry) "\n") "\n")))
+    (u/ptx-mod-for "ptx-mod" arch "7.1" "8.0" (list entry)))
 
   ;; Declares PTX kernel entry parameters (each slice emits pointer + element-count `_len`).
-  (def- decl-params ((ps (list any))) -> (list str)
-    (if (null ps) nil
-      (let ((k (car (car ps))) (n (cdr (car ps))))
-        (cons (cond ((eq k 'u32) (cat ".param .u32 p_" n))
-                    ((eq k 'f32) (cat ".param .f32 p_" n))
-                    (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
-              (decl-params (cdr ps))))))
+  (def- decl-params ((ps (list any))) -> (list str) (u/decl-params ps t))
 
   ;; Emits `ld.param` instructions loading slice pointers (and `cvta.to.global`), lengths, and scalars.
   (def- load-params ((ps (list any)) (rd i64) (ru i64) (rf i64)) -> (list str)
-    (if (null ps) nil
-      (let ((k (car (car ps))) (n (cdr (car ps))))
-        (cond
-          ((eq k 'u32) (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]"))
-                             (load-params (cdr ps) rd (fx+ ru 1) rf)))
-          ((eq k 'f32) (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]"))
-                             (load-params (cdr ps) rd ru (fx+ rf 1))))
-          (t (let ((reg (rg "rd" rd)) (lreg (rg "rd" (fx+ rd 10))))
-               (append (list (ins (cat "ld.param.u64 " reg ", [p_" n "]"))
-                             (ins (cat "cvta.to.global.u64 " reg ", " reg))
-                             (ins (cat "ld.param.u64 " lreg ", [p_" n "_len]")))
-                       (load-params (cdr ps) (fx+ rd 1) ru rf))))))))
+    (u/load-params ps rd ru rf 10 t))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Fail-closed 719 prologue guards (checked before any global access/barrier)
-  ;; ---------------------------------------------------------------------------
+  ;; Tail-recursive O(N) length-register check against %rd36 accumulated into %p28.
+  (def- chk-lens-go ((lrs (list str)) (acc (list str))) -> (list str)
+    (if (null lrs) (reverse acc)
+      (chk-lens-go (cdr lrs)
+                   (cons "  or.pred %p28, %p28, %p29;"
+                         (cons (cat "  setp.lt.u64 %p29, " (car lrs) ", %rd36;") acc)))))
 
   ;; Checks 64-bit product of `fs` fits in u32 (<= 2^32-1) and every slice `_len` (numel) >= product.
   (def- chk-prod-u32 ((fs (list str)) (len-regs (list str))) -> (list str)
-    (let* ((head-l (let ((f0 (car fs)))
-                     (if (equal (sub f0 0 1) "%")
-                       (list (ins (cat "cvt.u64.u32 %rd36, " f0)))
-                       (list (ins (cat "mov.u64 %rd36, " f0))))))
-           (mul-l (lfor (fx- (length fs) 1)
-                        (lambda ((i i64)) -> (list str)
-                          (let ((fi (at fs (fx+ i 1))))
-                            (append (if (equal (sub fi 0 1) "%")
-                                      (list (ins (cat "cvt.u64.u32 %rd37, " fi))
-                                            (ins "mul.lo.u64 %rd36, %rd36, %rd37"))
-                                      (list (ins (cat "mul.lo.u64 %rd36, %rd36, " fi))))
-                                    (list (ins "setp.gt.u64 %p29, %rd36, 4294967295")
-                                          (ins "or.pred %p28, %p28, %p29")))))))
-           (cmp-l (lfor (length len-regs)
-                        (lambda ((i i64)) -> (list str)
-                          (list (ins (cat "setp.lt.u64 %p29, " (at len-regs i) ", %rd36"))
-                                (ins "or.pred %p28, %p28, %p29"))))))
-      (append head-l mul-l cmp-l)))
+    (append (u/product-lines fs "%p28" "%p29" "%rd36" "%rd37" nil) (chk-lens-go len-regs nil)))
 
   ;; Checks base pointer alignment (`(ptr & mask) == 0`) for each `(ptr . mask)` pair into `%p28`.
   (def- chk-align ((ptrs (list (pair str i64)))) -> (list str)
-    (if (null ptrs) nil
-      (let ((p (car (car ptrs))) (m (cdr (car ptrs))))
-        (append (list (ins (cat "and.b64 %rd38, " p ", " (str m)))
-                      (ins "setp.ne.u64 %p29, %rd38, 0")
-                      (ins "or.pred %p28, %p28, %p29"))
-                (chk-align (cdr ptrs))))))
+    (u/extra-lines (u/align-chks ptrs "%rd38" "%p29") "%p28" "%p29"))
 
   ;; Shared launch-shape / dimension / positive-finite-scale / alignment / numel guard block.
   ;; Expects u32 params: %r10=B, %r11=H (<= 65535), %r12=Lq (<= 64), %r13=Lk (<= 256), %r14=layout (<= 1); f32 %f0=scale.
   (def- tc-common-guards ((gz-dim str) (d i64) (q-lens (list str)) (k-lens (list str))
                           (lse-lens (list str)) (mask-len str) (aligns (list (pair str i64)))) -> (list str)
     (append
-      (map-ins (list
-        "mov.u32 %r50, %ntid.x" "setp.ne.u32 %p28, %r50, 64"
-        "mov.u32 %r50, %ntid.y" "setp.ne.u32 %p29, %r50, 1" "or.pred %p28, %p28, %p29"
-        "mov.u32 %r50, %ntid.z" "setp.ne.u32 %p29, %r50, 1" "or.pred %p28, %p28, %p29"
-        "setp.eq.u32 %p29, %r10, 0" "or.pred %p28, %p28, %p29"
-        "setp.eq.u32 %p29, %r11, 0" "or.pred %p28, %p28, %p29"
-        "setp.gt.u32 %p29, %r11, 65535" "or.pred %p28, %p28, %p29"
-        "setp.eq.u32 %p29, %r12, 0" "or.pred %p28, %p28, %p29"
-        "setp.gt.u32 %p29, %r12, 64" "or.pred %p28, %p28, %p29"
-        "setp.eq.u32 %p29, %r13, 0" "or.pred %p28, %p28, %p29"
-        "setp.gt.u32 %p29, %r13, 256" "or.pred %p28, %p28, %p29"
-        "setp.gt.u32 %p29, %r14, 1" "or.pred %p28, %p28, %p29"
-        "mov.u32 %r50, %nctaid.x" "setp.ne.u32 %p29, %r50, %r10" "or.pred %p28, %p28, %p29"
-        "mov.u32 %r50, %nctaid.y" "setp.ne.u32 %p29, %r50, %r11" "or.pred %p28, %p28, %p29"
-        (cat "add.u32 %r51, " gz-dim ", 31") "shr.u32 %r51, %r51, 5"
-        "mov.u32 %r50, %nctaid.z" "setp.ne.u32 %p29, %r50, %r51" "or.pred %p28, %p28, %p29"
-        "setp.leu.f32 %p29, %f0, 0f00000000" "or.pred %p28, %p28, %p29"
-        "setp.geu.f32 %p29, %f0, 0f7F800000" "or.pred %p28, %p28, %p29"))
+      (list (cat "  mov.u32 %r50, %ntid.x;\n  setp.ne.u32 %p28, %r50, 64;\n  mov.u32 %r50, %ntid.y;\n  setp.ne.u32 %p29, %r50, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r50, %ntid.z;\n  setp.ne.u32 %p29, %r50, 1;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r10, 0;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r11, 0;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r11, 65535;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r12, 0;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r12, 64;\n  or.pred %p28, %p28, %p29;\n  setp.eq.u32 %p29, %r13, 0;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r13, 256;\n  or.pred %p28, %p28, %p29;\n  setp.gt.u32 %p29, %r14, 1;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r50, %nctaid.x;\n  setp.ne.u32 %p29, %r50, %r10;\n  or.pred %p28, %p28, %p29;\n  mov.u32 %r50, %nctaid.y;\n  setp.ne.u32 %p29, %r50, %r11;\n  or.pred %p28, %p28, %p29;\n  add.u32 %r51, " gz-dim ", 31;\n  shr.u32 %r51, %r51, 5;\n  mov.u32 %r50, %nctaid.z;\n  setp.ne.u32 %p29, %r50, %r51;\n  or.pred %p28, %p28, %p29;\n  setp.leu.f32 %p29, %f0, 0f00000000;\n  or.pred %p28, %p28, %p29;\n  setp.geu.f32 %p29, %f0, 0f7F800000;\n  or.pred %p28, %p28, %p29;"))
       (chk-prod-u32 (list "%r10" "%r11" "%r12" (str d)) q-lens)
       (chk-prod-u32 (list "%r10" "%r11" "%r13" (str d)) k-lens)
       (chk-prod-u32 (list "%r10" "%r11" "%r12") lse-lens)
@@ -282,20 +193,11 @@
       (cond
         ((eq mm 'none) nil)
         ((eq mm 'lse-ninf)
-         (map-ins (list
-           (cat "mul.wide.u32 %rd42, " kreg ", 4") "add.u64 %rd42, %rd24, %rd42"
-           "mov.f32 %f28, 0fFF800000" "@%p1 ld.global.nc.f32 %f28, [%rd42]"
-           "setp.neu.f32 %p2, %f28, 0fFF800000" "and.pred %p1, %p1, %p2")))
+         (list (cat "  mul.wide.u32 %rd42, " kreg ", 4;\n  add.u64 %rd42, %rd24, %rd42;\n  mov.f32 %f28, 0fFF800000;\n  @%p1 ld.global.nc.f32 %f28, [%rd42];\n  setp.neu.f32 %p2, %f28, 0fFF800000;\n  and.pred %p1, %p1, %p2;")))
         ((eq mm 'f32)
-         (map-ins (list
-           (cat "mul.wide.u32 %rd42, " kreg ", 4") "add.u64 %rd42, %rd28, %rd42"
-           "mov.f32 %f28, 0f00000000" "@%p1 ld.global.nc.f32 %f28, [%rd42]"
-           "setp.gt.f32 %p2, %f28, 0f00000000" "and.pred %p1, %p1, %p2")))
+         (list (cat "  mul.wide.u32 %rd42, " kreg ", 4;\n  add.u64 %rd42, %rd28, %rd42;\n  mov.f32 %f28, 0f00000000;\n  @%p1 ld.global.nc.f32 %f28, [%rd42];\n  setp.gt.f32 %p2, %f28, 0f00000000;\n  and.pred %p1, %p1, %p2;")))
         (t
-         (map-ins (list
-           (cat "mul.wide.u32 %rd42, " kreg ", 4") "add.u64 %rd42, %rd28, %rd42"
-           "mov.s32 %r52, 0" "@%p1 ld.global.nc.s32 %r52, [%rd42]"
-           "setp.gt.s32 %p2, %r52, 0" "and.pred %p1, %p1, %p2"))))))
+         (list (cat "  mul.wide.u32 %rd42, " kreg ", 4;\n  add.u64 %rd42, %rd28, %rd42;\n  mov.s32 %r52, 0;\n  @%p1 ld.global.nc.s32 %r52, [%rd42];\n  setp.gt.s32 %p2, %r52, 0;\n  and.pred %p1, %p1, %p2;"))))))
 
   ;; Unified 64-thread staging of a 32xD tile (async-p=t uses cp.async.cg + commit_group).
   (def- tc-stage-tile-gen ((async-p bool) (tag str) (d i64) (base-reg str) (row-base str) (lim-reg str) (mm sym)
@@ -311,10 +213,7 @@
                       (map-ins (list (cat "add.u32 %r53, %r21, " roff) (cat "add.u32 %r54, " row-base ", %r53")))
                       (check-k-valid mm "%r54" lim-reg)
                       (if (fx>= valid-smem-off 0)
-                        (map-ins (list "setp.eq.u32 %p3, %r22, 0" "selp.u32 %r55, 1, 0, %p1"
-                                       "shl.b32 %r56, %r53, 2" "add.u32 %r56, %r8, %r56"
-                                       (cat "add.u32 %r56, %r56, " (str valid-smem-off))
-                                       "@%p3 st.shared.u32 [%r56], %r55"))
+                        (list (cat "  setp.eq.u32 %p3, %r22, 0;\n  selp.u32 %r55, 1, 0, %p1;\n  shl.b32 %r56, %r53, 2;\n  add.u32 %r56, %r8, %r56;\n  add.u32 %r56, %r56, " (str valid-smem-off) ";\n  @%p3 st.shared.u32 [%r56], %r55;"))
                         nil)
                       (map-ins (append
                         (list (cat "mul.lo.u32 %r55, %r53, " (str rs))
@@ -424,11 +323,7 @@
                              (let ((o0 (rg4 acc (fx* (fx* dp 2) 4)))
                                    (o1 (rg4 acc (fx* (fx+ (fx* dp 2) 1) 4)))
                                    (off (str (fx+ vbase (fx* dp 32)))))
-                               (map-ins (list
-                                 "add.u32 %r50, %r8, %r25" (cat "add.u32 %r50, %r50, " off)
-                                 "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
-                                 (cat mma " " o0 ", " pw ", {%w0, %w1}, " o0)
-                                 (cat mma " " o1 ", " pw ", {%w2, %w3}, " o1)))))))))))
+                               (list (cat "  add.u32 %r50, %r8, %r25;\n  add.u32 %r50, %r50, " off ";\n  ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50];\n  " mma " " o0 ", " pw ", {%w0, %w1}, " o0 ";\n  " mma " " o1 ", " pw ", {%w2, %w3}, " o1 ";"))))))))))
 
   ;; Tail-recursive helper emitting `tc-mask-frag` selp lines for `i` in `[0, no)`.
   (def- tc-mask-frag-rec ((acc str) (i i64) (no i64) (p0 str) (p1 str) (keep-p bool) (out (list str))) -> (list str)
@@ -457,32 +352,14 @@
           (lfor (fx/ d 2) (lambda ((i i64)) -> (list str)
                             (list (ins (cat "mul.rn.f32 " (rg acc i) ", " (rg acc i) ", " scale-reg)))))
           nil)
-        (map-ins (list
-          "shl.b32 %r50, %r3, 2" "cvt.u64.u32 %rd45, %r50"
-          (cat "mul.wide.u32 %rd42, " r0-reg ", %r18") (cat "add.u64 %rd42, " base-reg ", %rd42")
-          "add.u64 %rd42, %rd42, %rd45"
-          (cat "mul.wide.u32 %rd43, " r1-reg ", %r18") (cat "add.u64 %rd43, " base-reg ", %rd43")
-          "add.u64 %rd43, %rd43, %rd45"
-          (cat "@!" p-align " bra L_ep_sc_" tag)))
+        (list (cat "  shl.b32 %r50, %r3, 2;\n  cvt.u64.u32 %rd45, %r50;\n  mul.wide.u32 %rd42, " r0-reg ", %r18;\n  add.u64 %rd42, " base-reg ", %rd42;\n  add.u64 %rd42, %rd42, %rd45;\n  mul.wide.u32 %rd43, " r1-reg ", %r18;\n  add.u64 %rd43, " base-reg ", %rd43;\n  add.u64 %rd43, %rd43, %rd45;\n  @!" p-align " bra L_ep_sc_" tag ";"))
         (lfor nt (lambda ((t0 i64)) -> (list str)
                    (let ((b (fx* t0 4)) (bo (str (fx* t0 16))))
-                     (map-ins (list
-                       (cat cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b))
-                       (cat "@" p0 " st.global.b32 [%rd42+" bo "], %w0")
-                       (cat cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)))
-                       (cat "@" p1 " st.global.b32 [%rd43+" bo "], %w1"))))))
+                     (list (cat "  " cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b) ";\n  @" p0 " st.global.b32 [%rd42+" bo "], %w0;\n  " cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)) ";\n  @" p1 " st.global.b32 [%rd43+" bo "], %w1;")))))
         (list (ins (cat "bra L_ep_done_" tag)) (cat "L_ep_sc_" tag ":"))
         (lfor nt (lambda ((t0 i64)) -> (list str)
                    (let ((b (fx* t0 4)) (b0 (str (fx* t0 16))) (b1 (str (fx+ (fx* t0 16) 2))))
-                     (map-ins (list
-                       (cat cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b))
-                       "mov.b32 {%h0, %h1}, %w0"
-                       (cat "@" p0 " st.global.b16 [%rd42+" b0 "], %h0")
-                       (cat "@" p0 " st.global.b16 [%rd42+" b1 "], %h1")
-                       (cat cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)))
-                       "mov.b32 {%h0, %h1}, %w1"
-                       (cat "@" p1 " st.global.b16 [%rd43+" b0 "], %h0")
-                       (cat "@" p1 " st.global.b16 [%rd43+" b1 "], %h1"))))))
+                     (list (cat "  " cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b) ";\n  mov.b32 {%h0, %h1}, %w0;\n  @" p0 " st.global.b16 [%rd42+" b0 "], %h0;\n  @" p0 " st.global.b16 [%rd42+" b1 "], %h1;\n  " cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)) ";\n  mov.b32 {%h0, %h1}, %w1;\n  @" p1 " st.global.b16 [%rd43+" b0 "], %h0;\n  @" p1 " st.global.b16 [%rd43+" b1 "], %h1;")))))
         (list (cat "L_ep_done_" tag ":")))))
 
   ;; ---------------------------------------------------------------------------
@@ -517,9 +394,7 @@
                            "ex2.approx.f32 %f12, %f12" (cat "selp.f32 " (rg "s" (fx+ b 1)) ", %f12, 0f00000000, %p7")
                            (cat "add.rn.f32 " l-reg ", " l-reg ", " (rg "s" (fx+ b 1)))))))
       (append
-        (map-ins (list "mov.f32 %f10, 0fFF800000" "mov.f32 %f11, 0fFF800000"
-                       "shl.b32 %r50, %r3, 3" "add.u32 %r50, %r8, %r50"
-                       (cat "add.u32 %r50, %r50, " (str val-off))))
+        (list (cat "  mov.f32 %f10, 0fFF800000;\n  mov.f32 %f11, 0fFF800000;\n  shl.b32 %r50, %r3, 3;\n  add.u32 %r50, %r8, %r50;\n  add.u32 %r50, %r50, " (str val-off) ";"))
         (lfor 4 (lambda ((nt i64)) -> (list str)
                   (let ((b (fx* nt 4)) (vo0 (str (fx* nt 32))) (vo1 (str (fx+ (fx* nt 32) 4))))
                     (map-ins (list
@@ -532,16 +407,7 @@
                       (cat "max.NaN.f32 %f10, %f10, " (rg "s" b)) (cat "max.NaN.f32 %f10, %f10, " (rg "s" (fx+ b 1)))
                       (cat "max.NaN.f32 %f11, %f11, " (rg "s" (fx+ b 2))) (cat "max.NaN.f32 %f11, %f11, " (rg "s" (fx+ b 3))))))))
         (tc-quad-red "max.NaN.f32" "%f10" "%f11")
-        (map-ins (list
-          "max.NaN.f32 %f14, %f2, %f10" "max.NaN.f32 %f15, %f3, %f11"
-          "setp.eq.f32 %p14, %f14, 0fFF800000" "setp.eq.f32 %p15, %f15, 0fFF800000"
-          "setp.eq.f32 %p4, %f2, 0fFF800000" "or.pred %p4, %p4, %p14"
-          "sub.rn.f32 %f16, %f2, %f14" "mul.rn.f32 %f16, %f16, 0f3FB8AA3B"
-          "ex2.approx.f32 %f16, %f16" "selp.f32 %f16, 0f00000000, %f16, %p4"
-          "setp.eq.f32 %p5, %f3, 0fFF800000" "or.pred %p5, %p5, %p15"
-          "sub.rn.f32 %f17, %f3, %f15" "mul.rn.f32 %f17, %f17, 0f3FB8AA3B"
-          "ex2.approx.f32 %f17, %f17" "selp.f32 %f17, 0f00000000, %f17, %p5"
-          "mul.rn.f32 %f4, %f4, %f16" "mul.rn.f32 %f5, %f5, %f17" "mov.f32 %f2, %f14" "mov.f32 %f3, %f15"))
+        (list "  max.NaN.f32 %f14, %f2, %f10;\n  max.NaN.f32 %f15, %f3, %f11;\n  setp.eq.f32 %p14, %f14, 0fFF800000;\n  setp.eq.f32 %p15, %f15, 0fFF800000;\n  setp.eq.f32 %p4, %f2, 0fFF800000;\n  or.pred %p4, %p4, %p14;\n  sub.rn.f32 %f16, %f2, %f14;\n  mul.rn.f32 %f16, %f16, 0f3FB8AA3B;\n  ex2.approx.f32 %f16, %f16;\n  selp.f32 %f16, 0f00000000, %f16, %p4;\n  setp.eq.f32 %p5, %f3, 0fFF800000;\n  or.pred %p5, %p5, %p15;\n  sub.rn.f32 %f17, %f3, %f15;\n  mul.rn.f32 %f17, %f17, 0f3FB8AA3B;\n  ex2.approx.f32 %f17, %f17;\n  selp.f32 %f17, 0f00000000, %f17, %p5;\n  mul.rn.f32 %f4, %f4, %f16;\n  mul.rn.f32 %f5, %f5, %f17;\n  mov.f32 %f2, %f14;\n  mov.f32 %f3, %f15;")
         (tc-rescale-o no)
         (map-ins (list "mov.f32 %f18, 0f00000000" "mov.f32 %f19, 0f00000000"))
         (lfor 4 (lambda ((nt i64)) -> (list str)
@@ -595,9 +461,8 @@
           (tc-setup-ldm rs)
           ;; Base pointers for this (b, h) + alignment predicates (%p20=Q, %p21=K, %p22=V, %p24=O_4B).
           (map-ins (append
-            (list "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd32"
-                  "add.u64 %rd22, %rd2, %rd32" (cat "add.u64 %rd24, " rd-o ", %rd31")
-                  (cat "add.u64 %rd25, " rd-lse ", %rd33"))
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
+                       "add.u64 %rd24, " rd-o ", %rd31|add.u64 %rd25, " rd-lse ", %rd33"))
             (if hm (list "add.u64 %rd28, %rd3, %rd34") nil)
             (list "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
                   "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
@@ -616,10 +481,7 @@
           (list (ins "bar.sync 0"))
           ;; Init O=0, m=-Inf, l=0, kb=0.
           (zero-f32-regs "o" no)
-          (list (ins "mov.f32 %f2, 0fFF800000") (ins "mov.f32 %f3, 0fFF800000")
-                (ins "mov.f32 %f4, 0f00000000") (ins "mov.f32 %f5, 0f00000000")
-                (ins "mov.u32 %r33, 0") "L_fkv:"
-                (ins "setp.ge.u32 %p0, %r33, %r13") (ins "@%p0 bra L_fkv_done"))
+          (list "  mov.f32 %f2, 0fFF800000;\n  mov.f32 %f3, 0fFF800000;\n  mov.f32 %f4, 0f00000000;\n  mov.f32 %f5, 0f00000000;\n  mov.u32 %r33, 0;\nL_fkv:\n  setp.ge.u32 %p0, %r33, %r13;\n  @%p0 bra L_fkv_done;")
           (tc-stage-tile-async "fk" d "%rd21" "%r33" "%r13" mm 0 val-off "%p21")
           (tc-stage-tile-async "fv" d "%rd22" "%r33" "%r13" mm tsz -1 "%p22")
           (list (ins "cp.async.wait_group 1") (ins "bar.sync 0"))
@@ -657,12 +519,8 @@
   ;; Widens packed 2x16-bit word `wreg` into f32 pair `(f0, f1)`.
   (def- widen2 ((dt sym) (wreg str) (f0 str) (f1 str)) -> (list str)
     (if (eq dt 'bf16)
-      (map-ins (list (cat "mov.b32 {%h0, %h1}, " wreg)
-                     (cat "mov.b32 " f0 ", {%h7, %h0}")
-                     (cat "mov.b32 " f1 ", {%h7, %h1}")))
-      (map-ins (list (cat "mov.b32 {%h0, %h1}, " wreg)
-                     (cat "cvt.f32.f16 " f0 ", %h0")
-                     (cat "cvt.f32.f16 " f1 ", %h1")))))
+      (list (cat "  mov.b32 {%h0, %h1}, " wreg ";\n  mov.b32 " f0 ", {%h7, %h0};\n  mov.b32 " f1 ", {%h7, %h1};"))
+      (list (cat "  mov.b32 {%h0, %h1}, " wreg ";\n  cvt.f32.f16 " f0 ", %h0;\n  cvt.f32.f16 " f1 ", %h1;"))))
 
   ;; Computes D_row[0..31] = dot(sdO[r, :], sO[r, :]) from SMEM offsets 0 and `tsz` using 64 threads
   ;; (2 threads per row), storing to SMEM `drow-off` and global %rd27 (D_row [B, H, L_q] f32).
@@ -677,30 +535,11 @@
           "add.u32 %r52, %r52, %r53" "add.u32 %r52, %r52, %r8"
           (cat "add.u32 %r53, %r52, " (str tsz))
           "mov.f32 %f10, 0f00000000" "mov.u32 %r54, 0"))
-        (list "L_drow_lp:"
-              "  .pragma \"nounroll\";"
-              (ins (cat "setp.ge.u32 %p1, %r54, " (str (fx* npairs 4))))
-              (ins "@%p1 bra L_drow_done")
-              (ins "add.u32 %r55, %r52, %r54") (ins "ld.shared.b32 %w0, [%r55]")
-              (ins "add.u32 %r56, %r53, %r54") (ins "ld.shared.b32 %w1, [%r56]"))
+        (list (cat "L_drow_lp:\n  .pragma \"nounroll\";\n  setp.ge.u32 %p1, %r54, " (str (fx* npairs 4)) ";\n  @%p1 bra L_drow_done;\n  add.u32 %r55, %r52, %r54;\n  ld.shared.b32 %w0, [%r55];\n  add.u32 %r56, %r53, %r54;\n  ld.shared.b32 %w1, [%r56];"))
         (widen2 dt "%w0" "%f12" "%f13")
         (widen2 dt "%w1" "%f14" "%f15")
-        (list (ins "fma.rn.f32 %f10, %f12, %f14, %f10")
-              (ins "fma.rn.f32 %f10, %f13, %f15, %f10")
-              (ins "add.u32 %r54, %r54, 4") (ins "bra L_drow_lp") "L_drow_done:")
-        (map-ins (list
-          "shfl.sync.bfly.b32 %f12, %f10, 1, 31, 0xffffffff" "add.rn.f32 %f10, %f10, %f12"
-          "setp.eq.u32 %p1, %r51, 0"
-          "add.u32 %r56, %r7, %r50" "setp.lt.u32 %p2, %r56, %r12"
-          "mul.wide.u32 %rd42, %r56, 4" "add.u64 %rd43, %rd25, %rd42"
-          "mov.f32 %f12, 0fFF800000" "@%p2 ld.global.nc.f32 %f12, [%rd43]"
-          "setp.neu.f32 %p3, %f12, 0fFF800000" "selp.f32 %f10, %f10, 0f00000000, %p3"
-          "shl.b32 %r55, %r50, 2" "add.u32 %r55, %r8, %r55"
-          (cat "add.u32 %r55, %r55, " (str drow-off))
-          "@%p1 st.shared.f32 [%r55], %f10"
-          "and.pred %p1, %p1, %p2"
-          "add.u64 %rd42, %rd27, %rd42"
-          "@%p1 st.global.f32 [%rd42], %f10")))))
+        (list "  fma.rn.f32 %f10, %f12, %f14, %f10;\n  fma.rn.f32 %f10, %f13, %f15, %f10;\n  add.u32 %r54, %r54, 4;\n  bra L_drow_lp;\nL_drow_done:")
+        (list (cat "  shfl.sync.bfly.b32 %f12, %f10, 1, 31, 0xffffffff;\n  add.rn.f32 %f10, %f10, %f12;\n  setp.eq.u32 %p1, %r51, 0;\n  add.u32 %r56, %r7, %r50;\n  setp.lt.u32 %p2, %r56, %r12;\n  mul.wide.u32 %rd42, %r56, 4;\n  add.u64 %rd43, %rd25, %rd42;\n  mov.f32 %f12, 0fFF800000;\n  @%p2 ld.global.nc.f32 %f12, [%rd43];\n  setp.neu.f32 %p3, %f12, 0fFF800000;\n  selp.f32 %f10, %f10, 0f00000000, %p3;\n  shl.b32 %r55, %r50, 2;\n  add.u32 %r55, %r8, %r55;\n  add.u32 %r55, %r55, " (str drow-off) ";\n  @%p1 st.shared.f32 [%r55], %f10;\n  and.pred %p1, %p1, %p2;\n  add.u64 %rd42, %rd27, %rd42;\n  @%p1 st.global.f32 [%rd42], %f10;")))))
 
   ;; Shared 4-tile bwd_dq helper: mode='save-p saves P to p-off; mode='ds combines P*(dP-D_row) into %s.
   (def- tc-bwd-dq-p-or-ds ((mode sym) (val-off i64) (p-off i64)) -> (list str)
@@ -719,10 +558,7 @@
                                     (cat "sub.rn.f32 %f13, " s ", " f-arg) "mul.rn.f32 %f13, %f12, %f13"
                                     (cat "selp.f32 " s ", %f13, 0f00000000, " pk))))))))))
       (append
-        (map-ins (list "shl.b32 %r50, %r3, 3" "add.u32 %r50, %r8, %r50"
-                       (cat "add.u32 %r50, %r50, " (str val-off))
-                       "shl.b32 %r53, %r0, 2" "add.u32 %r53, %r8, %r53"
-                       (cat "add.u32 %r53, %r53, " (str p-off))))
+        (list (cat "  shl.b32 %r50, %r3, 3;\n  add.u32 %r50, %r8, %r50;\n  add.u32 %r50, %r50, " (str val-off) ";\n  shl.b32 %r53, %r0, 2;\n  add.u32 %r53, %r8, %r53;\n  add.u32 %r53, %r53, " (str p-off) ";"))
         (lfor 4 (lambda ((nt i64)) -> (list str)
                   (let ((b (fx* nt 4)) (vo0 (str (fx* nt 32))) (vo1 (str (fx+ (fx* nt 32) 4))))
                     (map-ins (append
@@ -783,19 +619,16 @@
           (tc-setup-coords d)
           (tc-setup-ldm rs)
           (map-ins (append
-            (list "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd32"
-                  "add.u64 %rd22, %rd2, %rd32" "add.u64 %rd23, %rd3, %rd31"
-                  "add.u64 %rd24, %rd4, %rd31" "add.u64 %rd25, %rd5, %rd33"
-                  (cat "add.u64 %rd26, " rd-dq ", %rd31") (cat "add.u64 %rd27, " rd-dr ", %rd33"))
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
+                       "add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd31|add.u64 %rd25, %rd5, %rd33|"
+                       "add.u64 %rd26, " rd-dq ", %rd31|add.u64 %rd27, " rd-dr ", %rd33"))
             (if hm (list "add.u64 %rd28, %rd6, %rd34") nil)
-            (list "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
-                  "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
-                  "and.b64 %rd42, %rd22, 15" "setp.eq.u64 %p22, %rd42, 0"
-                  "and.b64 %rd42, %rd23, 15" "setp.eq.u64 %p23, %rd42, 0"
-                  "and.b64 %rd42, %rd24, 15" "setp.eq.u64 %p25, %rd42, 0"
-                  "and.b64 %rd42, %rd26, 3"  "setp.eq.u64 %p24, %rd42, 0"
-                  "add.u32 %r31, %r7, %r26" "add.u32 %r31, %r31, %r4" "add.u32 %r32, %r31, 8"
-                  "setp.lt.u32 %p10, %r31, %r12" "setp.lt.u32 %p11, %r32, %r12")))
+            (u/ls (cat "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|"
+                       "setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|"
+                       "and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0|and.b64 %rd42, %rd24, 15|"
+                       "setp.eq.u64 %p25, %rd42, 0|and.b64 %rd42, %rd26, 3|setp.eq.u64 %p24, %rd42, 0|"
+                       "add.u32 %r31, %r7, %r26|add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|"
+                       "setp.lt.u32 %p10, %r31, %r12|setp.lt.u32 %p11, %r32, %r12"))))
           ;; Stage sdO -> tsz, sO -> 0, compute D_row -> drow-off & global, then stage sQ -> 0!
           (tc-stage-tile "bdo" d "%rd24" "%r7" "%r12" 'none tsz -1 "%p25")
           (tc-stage-tile "bo"  d "%rd23" "%r7" "%r12" 'none 0   -1 "%p23")
@@ -805,19 +638,9 @@
           (tc-stage-tile "bq"  d "%rd20" "%r7" "%r12" 'none 0 -1 "%p20")
           (list (ins "bar.sync 0"))
           ;; Load lse0/lse1 (negated into %f6/%f7 for fma), drow0/drow1 (%f4/%f5).
-          (map-ins (list
-            "mov.f32 %f2, 0fFF800000" "mul.wide.u32 %rd42, %r31, 4" "add.u64 %rd42, %rd25, %rd42"
-            "@%p10 ld.global.nc.f32 %f2, [%rd42]"
-            "mov.f32 %f3, 0fFF800000" "mul.wide.u32 %rd43, %r32, 4" "add.u64 %rd43, %rd25, %rd43"
-            "@%p11 ld.global.nc.f32 %f3, [%rd43]"
-            "setp.eq.f32 %p14, %f2, 0fFF800000" "setp.eq.f32 %p15, %f3, 0fFF800000"
-            "neg.f32 %f6, %f2" "neg.f32 %f7, %f3"
-            "add.u32 %r50, %r26, %r4" "shl.b32 %r50, %r50, 2" "add.u32 %r50, %r8, %r50"
-            (cat "add.u32 %r50, %r50, " (str drow-off))
-            "ld.shared.f32 %f4, [%r50]" "ld.shared.f32 %f5, [%r50+32]"))
+          (list (cat "  mov.f32 %f2, 0fFF800000;\n  mul.wide.u32 %rd42, %r31, 4;\n  add.u64 %rd42, %rd25, %rd42;\n  @%p10 ld.global.nc.f32 %f2, [%rd42];\n  mov.f32 %f3, 0fFF800000;\n  mul.wide.u32 %rd43, %r32, 4;\n  add.u64 %rd43, %rd25, %rd43;\n  @%p11 ld.global.nc.f32 %f3, [%rd43];\n  setp.eq.f32 %p14, %f2, 0fFF800000;\n  setp.eq.f32 %p15, %f3, 0fFF800000;\n  neg.f32 %f6, %f2;\n  neg.f32 %f7, %f3;\n  add.u32 %r50, %r26, %r4;\n  shl.b32 %r50, %r50, 2;\n  add.u32 %r50, %r8, %r50;\n  add.u32 %r50, %r50, " (str drow-off) ";\n  ld.shared.f32 %f4, [%r50];\n  ld.shared.f32 %f5, [%r50+32];"))
           (zero-f32-regs "o" no)
-          (list (ins "mov.u32 %r33, 0") "L_dqkv:"
-                (ins "setp.ge.u32 %p0, %r33, %r13") (ins "@%p0 bra L_dqkv_done"))
+          (list "  mov.u32 %r33, 0;\nL_dqkv:\n  setp.ge.u32 %p0, %r33, %r13;\n  @%p0 bra L_dqkv_done;")
           (tc-stage-tile-async "bk" d "%rd21" "%r33" "%r13" mm (fx* 2 tsz) val-off "%p21")
           (tc-stage-tile-async "bv" d "%rd22" "%r33" "%r13" mm (fx* 3 tsz) -1 "%p22")
           (list (ins "cp.async.wait_group 1") (ins "bar.sync 0"))
@@ -858,9 +681,8 @@
                         (list (cat "fma.rn.f32 %f16, " s ", %f0, " fn) "mul.rn.f32 %f16, %f16, 0f3FB8AA3B"
                               "ex2.approx.f32 %f16, %f16" (cat "selp.f32 " s ", %f16, 0f00000000, " pk)
                               (cat "st.shared.f32 [%r53+" off "], " s))
-                        (list (cat "ld.shared.f32 %f16, [%r53+" off "]")
-                              (cat "sub.rn.f32 %f17, " s ", " fn) "mul.rn.f32 %f17, %f16, %f17"
-                              (cat "selp.f32 " s ", %f17, 0f00000000, " pk))))))))))
+                        (u/ls (cat "ld.shared.f32 %f16, [%r53+" off "]|sub.rn.f32 %f17, " s ", " fn
+                                   "|mul.rn.f32 %f17, %f16, %f17|selp.f32 " s ", %f17, 0f00000000, " pk))))))))))
       (append
         (map-ins (append
           (list "shl.b32 %r50, %r3, 3" "add.u32 %r50, %r8, %r50" (cat "add.u32 %r51, %r50, " (str lse-off)))
@@ -930,44 +752,28 @@
           (tc-setup-coords d)
           (tc-setup-ldm rs)
           (map-ins (append
-            (list "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd32"
-                  "add.u64 %rd22, %rd2, %rd32" "add.u64 %rd23, %rd3, %rd31"
-                  "add.u64 %rd24, %rd4, %rd33" "add.u64 %rd25, %rd5, %rd33")
+            (u/ls (cat "add.u64 %rd20, %rd0, %rd31|add.u64 %rd21, %rd1, %rd32|add.u64 %rd22, %rd2, %rd32|"
+                       "add.u64 %rd23, %rd3, %rd31|add.u64 %rd24, %rd4, %rd33|add.u64 %rd25, %rd5, %rd33"))
             (if hm (list "add.u64 %rd28, %rd6, %rd34") nil)
-            (list "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
-                  "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
-                  "and.b64 %rd42, %rd22, 15" "setp.eq.u64 %p22, %rd42, 0"
-                  "and.b64 %rd42, %rd23, 15" "setp.eq.u64 %p23, %rd42, 0"
-                  "add.u32 %r31, %r7, %r26" "add.u32 %r31, %r31, %r4" "add.u32 %r32, %r31, 8"
-                  "setp.lt.u32 %p10, %r31, %r13" "setp.lt.u32 %p11, %r32, %r13")))
+            (u/ls (cat "and.b64 %rd42, %rd20, 15|setp.eq.u64 %p20, %rd42, 0|and.b64 %rd42, %rd21, 15|"
+                       "setp.eq.u64 %p21, %rd42, 0|and.b64 %rd42, %rd22, 15|setp.eq.u64 %p22, %rd42, 0|"
+                       "and.b64 %rd42, %rd23, 15|setp.eq.u64 %p23, %rd42, 0|add.u32 %r31, %r7, %r26|"
+                       "add.u32 %r31, %r31, %r4|add.u32 %r32, %r31, 8|setp.lt.u32 %p10, %r31, %r13|"
+                       "setp.lt.u32 %p11, %r32, %r13"))))
           ;; Stage sK (0), sV (tsz), sValid (val-off) ONCE.
           (tc-stage-tile "kk" d "%rd21" "%r7" "%r13" mm 0 val-off "%p21")
           (tc-stage-tile "kv" d "%rd22" "%r7" "%r13" mm tsz -1 "%p22")
           (list (ins "bar.sync 0"))
           ;; Load key validity predicates %p12/%p13 from sValid.
-          (map-ins (list
-            "add.u32 %r50, %r26, %r4" "shl.b32 %r50, %r50, 2" "add.u32 %r50, %r8, %r50"
-            (cat "add.u32 %r50, %r50, " (str val-off))
-            "ld.shared.u32 %r51, [%r50]" "setp.ne.u32 %p12, %r51, 0"
-            "ld.shared.u32 %r52, [%r50+32]" "setp.ne.u32 %p13, %r52, 0"))
+          (list (cat "  add.u32 %r50, %r26, %r4;\n  shl.b32 %r50, %r50, 2;\n  add.u32 %r50, %r8, %r50;\n  add.u32 %r50, %r50, " (str val-off) ";\n  ld.shared.u32 %r51, [%r50];\n  setp.ne.u32 %p12, %r51, 0;\n  ld.shared.u32 %r52, [%r50+32];\n  setp.ne.u32 %p13, %r52, 0;"))
           (zero-f32-regs "dk" no)
           (zero-f32-regs "dv" no)
           ;; Loop over Q/dO tiles (qb = 0, 32, ..., < L_q; at most 2 iterations!).
-          (list (ins "mov.u32 %r33, 0") "L_kvq:"
-                (ins "setp.ge.u32 %p0, %r33, %r12") (ins "@%p0 bra L_kvq_done"))
+          (list "  mov.u32 %r33, 0;\nL_kvq:\n  setp.ge.u32 %p0, %r33, %r12;\n  @%p0 bra L_kvq_done;")
           (tc-stage-tile-async "kq"  d "%rd20" "%r33" "%r12" 'lse-ninf (fx* 2 tsz) -1 "%p20")
           (tc-stage-tile-async "kdo" d "%rd23" "%r33" "%r12" 'lse-ninf (fx* 3 tsz) -1 "%p23")
           ;; Threads 0..31 stage sLSE (-Inf if OOB) and sDrow (0.0 if OOB).
-          (map-ins (list
-            "setp.lt.u32 %p1, %r0, 32" "add.u32 %r50, %r33, %r0"
-            "setp.lt.u32 %p2, %r50, %r12" "and.pred %p2, %p1, %p2"
-            "mul.wide.u32 %rd42, %r50, 4" "add.u64 %rd43, %rd24, %rd42" "add.u64 %rd44, %rd25, %rd42"
-            "mov.f32 %f10, 0fFF800000" "@%p2 ld.global.nc.f32 %f10, [%rd43]"
-            "mov.f32 %f11, 0f00000000" "@%p2 ld.global.nc.f32 %f11, [%rd44]"
-            "shl.b32 %r51, %r0, 2" "add.u32 %r51, %r8, %r51"
-            (cat "add.u32 %r52, %r51, " (str lse-off)) (cat "add.u32 %r53, %r51, " (str drow-off))
-            "@%p1 st.shared.f32 [%r52], %f10" "@%p1 st.shared.f32 [%r53], %f11"
-            "cp.async.wait_group 1" "bar.sync 0"))
+          (list (cat "  setp.lt.u32 %p1, %r0, 32;\n  add.u32 %r50, %r33, %r0;\n  setp.lt.u32 %p2, %r50, %r12;\n  and.pred %p2, %p1, %p2;\n  mul.wide.u32 %rd42, %r50, 4;\n  add.u64 %rd43, %rd24, %rd42;\n  add.u64 %rd44, %rd25, %rd42;\n  mov.f32 %f10, 0fFF800000;\n  @%p2 ld.global.nc.f32 %f10, [%rd43];\n  mov.f32 %f11, 0f00000000;\n  @%p2 ld.global.nc.f32 %f11, [%rd44];\n  shl.b32 %r51, %r0, 2;\n  add.u32 %r51, %r8, %r51;\n  add.u32 %r52, %r51, " (str lse-off) ";\n  add.u32 %r53, %r51, " (str drow-off) ";\n  @%p1 st.shared.f32 [%r52], %f10;\n  @%p1 st.shared.f32 [%r53], %f11;\n  cp.async.wait_group 1;\n  bar.sync 0;"))
           ;; Reuse %s[0..15] across S^T->P^T and dP^T->dS^T (-16 regs, 0 spills even at D=128!).
           (tc-smem-a-smem-bt dt d 0 (fx* 2 tsz) "s")
           (tc-bwd-dkv-make-p lse-off p-off)
@@ -980,11 +786,7 @@
           (tc-pv-accum dt d (fx* 2 tsz) "dk")
           (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_kvq") "L_kvq_done:")
           ;; Reload dk/dv base pointers in epilogue so they don't occupy registers inside the loop.
-          (map-ins (list
-            "ld.param.u64 %rd26, [p_dk]" "cvta.to.global.u64 %rd26, %rd26" "add.u64 %rd26, %rd26, %rd32"
-            "and.b64 %rd42, %rd26, 3" "setp.eq.u64 %p25, %rd42, 0"
-            "ld.param.u64 %rd27, [p_dv]" "cvta.to.global.u64 %rd27, %rd27" "add.u64 %rd27, %rd27, %rd32"
-            "and.b64 %rd42, %rd27, 3" "setp.eq.u64 %p26, %rd42, 0"))
+          (list "  ld.param.u64 %rd26, [p_dk];\n  cvta.to.global.u64 %rd26, %rd26;\n  add.u64 %rd26, %rd26, %rd32;\n  and.b64 %rd42, %rd26, 3;\n  setp.eq.u64 %p25, %rd42, 0;\n  ld.param.u64 %rd27, [p_dv];\n  cvta.to.global.u64 %rd27, %rd27;\n  add.u64 %rd27, %rd27, %rd32;\n  and.b64 %rd42, %rd27, 3;\n  setp.eq.u64 %p26, %rd42, 0;")
           (tc-mask-frag "dk" no "%p12" "%p13" t)
           (tc-mask-frag "dv" no "%p12" "%p13" t)
           (tc-store-frag "bdk" dt d "%rd26" "dk" "%r31" "%r32" "%p10" "%p11" "%p25" "%f0")

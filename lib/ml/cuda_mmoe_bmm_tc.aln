@@ -10,6 +10,7 @@
 ;;;     plus element-aligned (+2B) scalar fallback for unaligned DLPack views.
 
 (module ml.cuda_mmoe_bmm_tc
+  (import ml.cuda_ptx_util :as u)
   (import ml.cuda_mmoe_ple_packed :as pk)
   (export mmoe-dymix-bmm-tc-eligible-p mmoe-dymix-bmm-tc-name mmoe-dymix-bmm-tc-grid
           mmoe-dymix-bmm-tc-ptx-for mmoe-dymix-bmm-tc-ptx)
@@ -48,50 +49,14 @@
     (let ((aoff (str (fx* stg 4096)))
           (aoff1 (str (fx+ (fx* stg 4096) 2048)))
           (boff (fx* stg 8192)))
-      (list (ins (cat "cp.async.cg.shared.global.L2::256B [%r14+" aoff "], [%rd10], 16"))
-            (ins (cat "cp.async.cg.shared.global.L2::256B [%r14+" aoff1 "], [%rd11], 16"))
-            (ins "add.u64 %rd10, %rd10, 64")
-            (ins "add.u64 %rd11, %rd11, 64")
-            (ins "mov.u64 %rd16, %rd12")
-            (ins (cat "cp.async.cg.shared.global.L2::256B [%r15+" (str boff) "], [%rd16], 16"))
-            (ins "add.u64 %rd16, %rd16, %rd15")
-            (ins (cat "cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 2048)) "], [%rd16], 16"))
-            (ins "add.u64 %rd16, %rd16, %rd15")
-            (ins (cat "cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 4096)) "], [%rd16], 16"))
-            (ins "add.u64 %rd16, %rd16, %rd15")
-            (ins (cat "cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 6144)) "], [%rd16], 16"))
-            (ins "add.u64 %rd12, %rd12, %rd14")
-            (ins "cp.async.commit_group"))))
+      (list (cat "  cp.async.cg.shared.global.L2::256B [%r14+" aoff "], [%rd10], 16;\n  cp.async.cg.shared.global.L2::256B [%r14+" aoff1 "], [%rd11], 16;\n  add.u64 %rd10, %rd10, 64;\n  add.u64 %rd11, %rd11, 64;\n  mov.u64 %rd16, %rd12;\n  cp.async.cg.shared.global.L2::256B [%r15+" (str boff) "], [%rd16], 16;\n  add.u64 %rd16, %rd16, %rd15;\n  cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 2048)) "], [%rd16], 16;\n  add.u64 %rd16, %rd16, %rd15;\n  cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 4096)) "], [%rd16], 16;\n  add.u64 %rd16, %rd16, %rd15;\n  cp.async.cg.shared.global.L2::256B [%r15+" (str (fx+ boff 6144)) "], [%rd16], 16;\n  add.u64 %rd12, %rd12, %rd14;\n  cp.async.commit_group;"))))
 
   ;; Emits 4 MMAs (2 M-tiles x 2 N-tiles) for N-pair p using A (%r40..%r47) and B (b0..b3).
   (def- emit-mma-pair ((ms str) (p i64) (b0 str) (b1 str) (b2 str) (b3 str)) -> (list str)
     (let* ((j0 (fx* p 2)) (j1 (fx+ j0 1))
            (c0 (fx* j0 4)) (c1 (fx* j1 4))
            (d0 (fx+ 32 c0)) (d1 (fx+ 32 c1)))
-      (list (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 "
-                      "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
-                      (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, "
-                      "{%r40, %r41, %r42, %r43}, {" b0 ", " b1 "}, "
-                      "{" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", "
-                      (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}"))
-            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 "
-                      "{" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", "
-                      (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "}, "
-                      "{%r44, %r45, %r46, %r47}, {" b0 ", " b1 "}, "
-                      "{" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", "
-                      (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "}"))
-            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 "
-                      "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
-                      (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, "
-                      "{%r40, %r41, %r42, %r43}, {" b2 ", " b3 "}, "
-                      "{" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", "
-                      (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}"))
-            (ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 "
-                      "{" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", "
-                      (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "}, "
-                      "{%r44, %r45, %r46, %r47}, {" b2 ", " b3 "}, "
-                      "{" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", "
-                      (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "}")))))
+      (list (cat "  mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "}, {%r40, %r41, %r42, %r43}, {" b0 ", " b1 "}, {" (pk/rg "f" c0) ", " (pk/rg "f" (fx+ c0 1)) ", " (pk/rg "f" (fx+ c0 2)) ", " (pk/rg "f" (fx+ c0 3)) "};\n  mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 {" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", " (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "}, {%r44, %r45, %r46, %r47}, {" b0 ", " b1 "}, {" (pk/rg "f" d0) ", " (pk/rg "f" (fx+ d0 1)) ", " (pk/rg "f" (fx+ d0 2)) ", " (pk/rg "f" (fx+ d0 3)) "};\n  mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "}, {%r40, %r41, %r42, %r43}, {" b2 ", " b3 "}, {" (pk/rg "f" c1) ", " (pk/rg "f" (fx+ c1 1)) ", " (pk/rg "f" (fx+ c1 2)) ", " (pk/rg "f" (fx+ c1 3)) "};\n  mma.sync.aligned.m16n8k16.row.col.f32." ms "." ms ".f32 {" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", " (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "}, {%r44, %r45, %r46, %r47}, {" b2 ", " b3 "}, {" (pk/rg "f" d1) ", " (pk/rg "f" (fx+ d1 1)) ", " (pk/rg "f" (fx+ d1 2)) ", " (pk/rg "f" (fx+ d1 3)) "};"))))
 
   ;; Emits one k16 half-step (ks in {0, 1}) of stage stg with ping-pong B ldmatrix.x4.trans.
   ;; %r16/%r17 = A ldmatrix addr (ksub 0/1); %r20..%r23 = B ldmatrix addr for N-pairs 0..3 (ksub 0; +4096 for ksub 1).
@@ -131,15 +96,7 @@
   (def- emit-epilogue ((dt sym)) -> (list str)
     (pk/cat-lines
       (list
-        (list (ins "bar.sync 0")
-              (ins "shr.u32 %r60, %r0, 5") (ins "and.b32 %r61, %r0, 31")
-              (ins "shr.u32 %r62, %r60, 1") (ins "and.b32 %r63, %r60, 1")
-              (ins "shr.u32 %r64, %r61, 2") (ins "shl.b32 %r65, %r62, 5")
-              (ins "add.u32 %r64, %r64, %r65")
-              (ins "shl.b32 %r65, %r63, 7") (ins "and.b32 %r66, %r61, 3")
-              (ins "shl.b32 %r66, %r66, 2") (ins "add.u32 %r65, %r65, %r66")
-              (ins "mul.lo.u32 %r67, %r64, 272") (ins "add.u32 %r67, %r67, %r65")
-              (ins "add.u32 %r67, %r67, %r94"))
+        (list "  bar.sync 0;\n  shr.u32 %r60, %r0, 5;\n  and.b32 %r61, %r0, 31;\n  shr.u32 %r62, %r60, 1;\n  and.b32 %r63, %r60, 1;\n  shr.u32 %r64, %r61, 2;\n  shl.b32 %r65, %r62, 5;\n  add.u32 %r64, %r64, %r65;\n  shl.b32 %r65, %r63, 7;\n  and.b32 %r66, %r61, 3;\n  shl.b32 %r66, %r66, 2;\n  add.u32 %r65, %r65, %r66;\n  mul.lo.u32 %r67, %r64, 272;\n  add.u32 %r67, %r67, %r65;\n  add.u32 %r67, %r67, %r94;")
         (pk/for-n 8
           (lambda ((j i64))
             (let ((c (fx* j 4)) (d (fx+ 32 (fx* j 4))) (bo (fx* j 16)))
@@ -148,10 +105,7 @@
                       (pk/pack2 dt "%r57" (pk/rg "f" (fx+ c 2)) (pk/rg "f" (fx+ c 3)))
                       (pk/pack2 dt "%r58" (pk/rg "f" d) (pk/rg "f" (fx+ d 1)))
                       (pk/pack2 dt "%r59" (pk/rg "f" (fx+ d 2)) (pk/rg "f" (fx+ d 3)))
-                      (list (ins (cat "st.shared.b32 [%r67+" (str bo) "], %r56"))
-                            (ins (cat "st.shared.b32 [%r67+" (str (fx+ bo 2176)) "], %r57"))
-                            (ins (cat "st.shared.b32 [%r67+" (str (fx+ bo 4352)) "], %r58"))
-                            (ins (cat "st.shared.b32 [%r67+" (str (fx+ bo 6528)) "], %r59"))))))))
+                      (list (cat "  st.shared.b32 [%r67+" (str bo) "], %r56;\n  st.shared.b32 [%r67+" (str (fx+ bo 2176)) "], %r57;\n  st.shared.b32 [%r67+" (str (fx+ bo 4352)) "], %r58;\n  st.shared.b32 [%r67+" (str (fx+ bo 6528)) "], %r59;")))))))
         (list (ins "bar.sync 0")
               ;; 128 threads: r0 = tid >> 4 (0..7), c16 = tid & 15 (0..15 -> 16B chunk of 128 cols).
               (ins "shr.u32 %r60, %r0, 4") (ins "and.b32 %r61, %r0, 15")
@@ -172,19 +126,13 @@
   ;; Checks half-open 16-bit byte ranges [pa, pa+r0a*r1a*r2a*2) and [pb, pb+r0b*r1b*r2b*2) for overlap or wrap.
   (def- bmm-overlap-chk ((pa str) (r0a str) (r1a str) (r2a str)
                          (pb str) (r0b str) (r1b str) (r2b str)) -> (list str)
-    (list (cat "mul.wide.u32 %rd30, " r0a ", " r1a)
-          (cat "cvt.u64.u32 %rd31, " r2a) (cat "mul.lo.u64 %rd30, %rd30, %rd31")
-          "shl.b64 %rd30, %rd30, 1" (cat "add.u64 %rd31, " pa ", %rd30")
-          (cat "mul.wide.u32 %rd32, " r0b ", " r1b)
-          (cat "cvt.u64.u32 %rd33, " r2b) (cat "mul.lo.u64 %rd32, %rd32, %rd33")
-          "shl.b64 %rd32, %rd32, 1" (cat "add.u64 %rd33, " pb ", %rd32")
-          (cat "setp.lt.u64 %p29, " pa ", %rd33")
-          (cat "setp.lt.u64 %p30, " pb ", %rd31")
-          "and.pred %p29, %p29, %p30"
-          (cat "setp.lt.u64 %p30, %rd31, " pa)
-          "or.pred %p29, %p29, %p30"
-          (cat "setp.lt.u64 %p30, %rd33, " pb)
-          "or.pred %p29, %p29, %p30"))
+    (u/ls (cat "mul.wide.u32 %rd30, " r0a ", " r1a "|cvt.u64.u32 %rd31, " r2a
+               "|mul.lo.u64 %rd30, %rd30, %rd31|shl.b64 %rd30, %rd30, 1|add.u64 %rd31, " pa
+               ", %rd30|mul.wide.u32 %rd32, " r0b ", " r1b "|cvt.u64.u32 %rd33, " r2b
+               "|mul.lo.u64 %rd32, %rd32, %rd33|shl.b64 %rd32, %rd32, 1|add.u64 %rd33, " pb
+               ", %rd32|setp.lt.u64 %p29, " pa ", %rd33|setp.lt.u64 %p30, " pb
+               ", %rd31|and.pred %p29, %p29, %p30|setp.lt.u64 %p30, %rd31, " pa
+               "|or.pred %p29, %p29, %p30|setp.lt.u64 %p30, %rd33, " pb "|or.pred %p29, %p29, %p30")))
 
   ;; Emits 128-thread launch safety guard (u32 overflow, u64 bounds, element align, C-disjointness).
   (def- emit-guards () -> (list str)
@@ -192,11 +140,7 @@
                        (cons "%rd21" '("%r80" "%r83" "%r82"))
                        (cons "%rd22" '("%r80" "%r81" "%r82")))))
       (append
-        (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 128")
-              (ins "mov.u32 %r92, %ntid.y") (ins "xor.b32 %r92, %r92, 1")
-              (ins "mov.u32 %r91, %ntid.z") (ins "xor.b32 %r91, %r91, 1") (ins "or.b32 %r92, %r92, %r91")
-              (ins "mov.u32 %r91, %nctaid.z") (ins "xor.b32 %r91, %r91, 1") (ins "or.b32 %r92, %r92, %r91")
-              (ins "setp.ne.u32 %p29, %r92, 0") (ins "or.pred %p28, %p28, %p29"))
+        (list "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, 128;\n  mov.u32 %r92, %ntid.y;\n  xor.b32 %r92, %r92, 1;\n  mov.u32 %r91, %ntid.z;\n  xor.b32 %r91, %r91, 1;\n  or.b32 %r92, %r92, %r91;\n  mov.u32 %r91, %nctaid.z;\n  xor.b32 %r91, %r91, 1;\n  or.b32 %r92, %r92, %r91;\n  setp.ne.u32 %p29, %r92, 0;\n  or.pred %p28, %p28, %p29;")
         (pk/need-lines needs nil)
         (pk/extra-lines
           (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.eq.u32 %p29, %r81, 0")
@@ -208,10 +152,8 @@
                 (list "and.b32 %r91, %r82, 127" "setp.ne.u32 %p29, %r91, 0")
                 (list "and.b32 %r91, %r83, 31" "setp.ne.u32 %p29, %r91, 0")
                 (list "mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
-                (list "shr.u32 %r90, %r81, 6" "shr.u32 %r91, %r82, 7"
-                      "mul.wide.u32 %rd30, %r90, %r91"
-                      "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91"
-                      "setp.ne.u64 %p29, %rd31, %rd30")
+                (u/ls (cat "shr.u32 %r90, %r81, 6|shr.u32 %r91, %r82, 7|mul.wide.u32 %rd30, %r90, %r91|"
+                           "mov.u32 %r91, %nctaid.x|cvt.u64.u32 %rd31, %r91|setp.ne.u64 %p29, %rd31, %rd30"))
                 (pk/ptr-align-chk "%rd1" 1) (pk/ptr-align-chk "%rd2" 1) (pk/ptr-align-chk "%rd3" 1)
                 (bmm-overlap-chk "%rd3" "%r80" "%r81" "%r82" "%rd1" "%r80" "%r81" "%r83")
                 (bmm-overlap-chk "%rd3" "%r80" "%r81" "%r82" "%rd2" "%r80" "%r83" "%r82")))
@@ -221,24 +163,11 @@
   (def- emit-scalar-fallback ((dt sym)) -> (list str)
     (pk/cat-lines
       (list
-        (list "L_scalar:"
-              (ins "add.u32 %r1, %r6, %r0")
-              (ins "mov.u32 %r2, 0")
-              "L_sc_r:" (ins "setp.ge.u32 %p0, %r2, 64") (ins "@%p0 bra L_end")
-              (ins "add.u32 %r3, %r5, %r2")
-              (ins "mad.lo.u32 %r4, %r7, %r81, %r3")
-              (ins "mul.lo.u32 %r8, %r4, %r83")
-              (ins "mov.f32 %f0, 0f00000000")
-              (ins "mov.u32 %r9, 0")
-              "L_sc_k:" (ins "setp.ge.u32 %p0, %r9, %r83") (ins "@%p0 bra L_sc_kd")
-              (ins "add.u32 %r10, %r8, %r9"))
+        (list "L_scalar:\n  add.u32 %r1, %r6, %r0;\n  mov.u32 %r2, 0;\nL_sc_r:\n  setp.ge.u32 %p0, %r2, 64;\n  @%p0 bra L_end;\n  add.u32 %r3, %r5, %r2;\n  mad.lo.u32 %r4, %r7, %r81, %r3;\n  mul.lo.u32 %r8, %r4, %r83;\n  mov.f32 %f0, 0f00000000;\n  mov.u32 %r9, 0;\nL_sc_k:\n  setp.ge.u32 %p0, %r9, %r83;\n  @%p0 bra L_sc_kd;\n  add.u32 %r10, %r8, %r9;")
         (pk/ld-elem dt "%f1" "%rd1" "%r10")
-        (list (ins "mad.lo.u32 %r11, %r7, %r83, %r9")
-              (ins "mad.lo.u32 %r11, %r11, %r82, %r1"))
+        (list "  mad.lo.u32 %r11, %r7, %r83, %r9;\n  mad.lo.u32 %r11, %r11, %r82, %r1;")
         (pk/ld-elem dt "%f2" "%rd2" "%r11")
-        (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
-              (ins "add.u32 %r9, %r9, 1") (ins "bra L_sc_k")
-              "L_sc_kd:" (ins "mad.lo.u32 %r10, %r4, %r82, %r1"))
+        (list "  fma.rn.f32 %f0, %f1, %f2, %f0;\n  add.u32 %r9, %r9, 1;\n  bra L_sc_k;\nL_sc_kd:\n  mad.lo.u32 %r10, %r4, %r82, %r1;")
         (pk/st-elem dt "%rd3" "%r10" "%f0")
         (list (ins "add.u32 %r2, %r2, 1") (ins "bra L_sc_r")))))
 
@@ -304,45 +233,23 @@
           (pk/load-params ps 1 80)
           (emit-guards)
           (pk/nonnull-params ps)
-          (list (ins "mov.u32 %r0, %tid.x")
-                (ins "mov.u32 %r7, %ctaid.y")
-                (ins "mov.u32 %r10, %ctaid.x")
-                (ins "shr.u32 %r11, %r82, 7")
-                (ins "div.u32 %r5, %r10, %r11") (ins "rem.u32 %r6, %r10, %r11")
-                (ins "shl.b32 %r5, %r5, 6") (ins "shl.b32 %r6, %r6, 7")
-                (ins "or.b64 %rd30, %rd1, %rd2") (ins "or.b64 %rd30, %rd30, %rd3")
-                (ins "and.b64 %rd30, %rd30, 15")
-                (ins "setp.ne.u64 %p0, %rd30, 0") (ins "@%p0 bra L_scalar"))
+          (list "  mov.u32 %r0, %tid.x;\n  mov.u32 %r7, %ctaid.y;\n  mov.u32 %r10, %ctaid.x;\n  shr.u32 %r11, %r82, 7;\n  div.u32 %r5, %r10, %r11;\n  rem.u32 %r6, %r10, %r11;\n  shl.b32 %r5, %r5, 6;\n  shl.b32 %r6, %r6, 7;\n  or.b64 %rd30, %rd1, %rd2;\n  or.b64 %rd30, %rd30, %rd3;\n  and.b64 %rd30, %rd30, 15;\n  setp.ne.u64 %p0, %rd30, 0;\n  @%p0 bra L_scalar;")
           (emit-setup)
           (pk/for-n 64 (lambda ((k i64)) (list (ins (cat "mov.f32 " (pk/rg "f" k) ", 0f00000000")))))
           (emit-cp-stage 0)
           (emit-cp-stage 1)
-          (list (ins "cp.async.wait_group 1") (ins "bar.sync 0")
-                (ins "shr.u32 %r30, %r83, 5")
-                (ins "sub.u32 %r31, %r30, 2")
-                (ins "div.u32 %r32, %r31, 3") (ins "mul.lo.u32 %r32, %r32, 3")
-                (ins "mov.u32 %r33, 0")
-                (ins "setp.eq.u32 %p0, %r32, 0") (ins "@%p0 bra L_dr")
-                "L_kfast:")
+          (list "  cp.async.wait_group 1;\n  bar.sync 0;\n  shr.u32 %r30, %r83, 5;\n  sub.u32 %r31, %r30, 2;\n  div.u32 %r32, %r31, 3;\n  mul.lo.u32 %r32, %r32, 3;\n  mov.u32 %r33, 0;\n  setp.eq.u32 %p0, %r32, 0;\n  @%p0 bra L_dr;\nL_kfast:")
           (emit-stage-step dt 0 2 1)
           (emit-stage-step dt 1 0 1)
           (emit-stage-step dt 2 1 1)
-          (list (ins "add.u32 %r33, %r33, 3")
-                (ins "setp.lt.u32 %p0, %r33, %r32") (ins "@%p0 bra L_kfast")
-                "L_dr:"
-                (ins "sub.u32 %r34, %r30, %r32")
-                (ins "setp.eq.u32 %p0, %r34, 4") (ins "@%p0 bra L_dr4")
-                (ins "setp.eq.u32 %p0, %r34, 3") (ins "@%p0 bra L_dr3")
-                "L_dr2:")
+          (list "  add.u32 %r33, %r33, 3;\n  setp.lt.u32 %p0, %r33, %r32;\n  @%p0 bra L_kfast;\nL_dr:\n  sub.u32 %r34, %r30, %r32;\n  setp.eq.u32 %p0, %r34, 4;\n  @%p0 bra L_dr4;\n  setp.eq.u32 %p0, %r34, 3;\n  @%p0 bra L_dr3;\nL_dr2:")
           (emit-stage-step dt 0 -1 0)
           (emit-stage-step dt 1 -1 -1)
-          (list (ins "bra L_ep")
-                "L_dr3:")
+          (list "  bra L_ep;\nL_dr3:")
           (emit-stage-step dt 0 2 1)
           (emit-stage-step dt 1 -1 0)
           (emit-stage-step dt 2 -1 -1)
-          (list (ins "bra L_ep")
-                "L_dr4:")
+          (list "  bra L_ep;\nL_dr4:")
           (emit-stage-step dt 0 2 1)
           (emit-stage-step dt 1 0 1)
           (emit-stage-step dt 2 -1 0)
