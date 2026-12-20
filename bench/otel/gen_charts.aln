@@ -165,7 +165,7 @@
       "  <line x1=\"14\" y1=\"70\" x2=\"372\" y2=\"70\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
       p1 p2 p3 p4
       "  <text x=\"14\" y=\"484\" class=\"n\" fill=\"" mut "\">Source: bench/otel/results.json (lower=better</text>\n"
-      "  <text x=\"14\" y=\"502\" class=\"n\" fill=\"" mut "\">for W1-W3b; higher=better for W6; W4/W5/W7 WIP)</text>\n"
+      "  <text x=\"14\" y=\"502\" class=\"n\" fill=\"" mut "\">for W1-W3b; higher=better for W6; W5 #1 vs C++)</text>\n"
       "</svg>\n")))
 
 ;; Write or drift-check one generated SVG file.

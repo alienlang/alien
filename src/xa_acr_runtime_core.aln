@@ -274,7 +274,7 @@ i64->ptr(sym-addr\"acr_tc_attached\"))0 1)))))(ret tc fresh)))(routine\"rt_acr_t
 i64)(_fresh i64))(call\"rt_acr_tc_alloc_ex\")(ret tc)))(routine\"rt_acr_fn_needs_tc\"((fn val))i64($x8(obj
 (-(val->i64 fn)4)ns(tc-load nursery-start)hp(hp-get)os(tc-load old-start)ob(tc-load old-bump))(ret(if(or(
 and(!= ns 0)(u>= obj ns)(u< obj hp))(and(!= os 0)(u>= obj os)(u< obj ob)))1 0))))(routine
-\"rt_acr_tc_clean\"((tc i64))i64(let((tp ptr(i64->ptr tc)))(impl(otel($x14(or(!=(load i64 tp 77352)0)(!=(
+\"rt_acr_tc_clean\"((tc i64))i64(let((tp ptr(i64->ptr tc)))(impl(otel($x14(or(!=(
 load i64 tp 77368)0)(!=(load i64 tp 77360)0))0))(portable(progn)))(ret(if(or(!=(load i64 tp 208)0)(!=(load
 i64 tp 200)0)(!=(load i64 tp 320)0)(!=(load i64 tp 400)0)(!=(load i64 tp 65472)0)(!=(load i64 tp 65496)0)(
 !=(load i64 tp 69632)0)(!=(load i64 tp 70040)0)(!=(load i64 tp 70056)0)(!=(load i64 tp 70064)0)(!=(load

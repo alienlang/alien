@@ -46,19 +46,26 @@
 ;; W3a-1T & W3a-8T: Lossless 1M Sampled-In Spans (Owned-Batch Consumer)
 ;; ---------------------------------------------------------------------------
 
-;; Emit k sampled-in spans carrying one scalar i64 attribute without artificial wave lockstep.
-(def- emit-span-wave ((base i64) (i i64) (k i64)) -> i64 !trace
+;; Busy-wait until monotonic clock reaches deadline_ns for open-loop offer-rate pacing.
+(def- pace-wait ((deadline i64)) -> i64 !io
+  (if (fx< (sys-time-ns) deadline) (pace-wait deadline) 0))
+
+;; Emit k sampled-in spans carrying one scalar i64 attribute with optional open-loop pacing (pace-ns per span).
+(def- emit-span-wave ((base i64) (i i64) (k i64) (pace-ns i64) (t0 i64)) -> i64 (!trace !io)
   (if (fx>= i k)
     k
     (progn
+      (if (and (fx> pace-ns 0) (fx= (fxand i 63) 0) (fx> i 0))
+        (pace-wait (fx+ t0 (fx* i pace-ns)))
+        0)
       (with-span "w3.span" (list (otel-kv-i64 "seq" (fx+ base i))) nil)
-      (emit-span-wave base (fx+ i 1) k))))
+      (emit-span-wave base (fx+ i 1) k pace-ns t0))))
 
 ;; Free-running producer actor entrypoint synchronizing on a start signal before emitting all count spans.
-(def- w3-producer-actor ((cons-pid any) (start-parent any) (base i64) (count i64)) -> i64 (!trace !actors)
+(def- w3-producer-actor ((cons-pid any) (start-parent any) (base i64) (count i64) (pace-ns i64)) -> i64 (!trace !io !actors)
   (send start-parent 'prod-ready)
   (let ((_go (recv)))
-    (emit-span-wave base 0 count)
+    (emit-span-wave base 0 count pace-ns (if (fx> pace-ns 0) (sys-time-ns) 0))
     (send cons-pid 'prod-done)
     0))
 
@@ -105,12 +112,12 @@
       0)))
 
 ;; Spawn n-prods producer actors and collect their PIDs.
-(def- spawn-w3-prods ((i i64) (n-prods i64) (per-prod i64)
-                      (cons-pid any) (me any) (acc (list any))) -> (list any) (!trace !actors)
+(def- spawn-w3-prods ((i i64) (n-prods i64) (per-prod i64) (pace-ns i64)
+                      (cons-pid any) (me any) (acc (list any))) -> (list any) (!trace !io !actors)
   (if (fx>= i n-prods)
     acc
-    (let ((p (spawn w3-producer-actor (list cons-pid me (fx* i per-prod) per-prod))))
-      (spawn-w3-prods (fx+ i 1) n-prods per-prod cons-pid me (cons p acc)))))
+    (let ((p (spawn w3-producer-actor (list cons-pid me (fx* i per-prod) per-prod pace-ns))))
+      (spawn-w3-prods (fx+ i 1) n-prods per-prod pace-ns cons-pid me (cons p acc)))))
 
 ;; Wait for k 'prod-ready notifications.
 (def- wait-ready ((k i64)) -> i64 !actors
@@ -124,8 +131,8 @@
     0
     (progn (send (car ps) msg) (broadcast (cdr ps) msg))))
 
-;; Execute W3a with n-prods free-running concurrent producers and 1 free-running consumer (16 MiB ring budget).
-(def- run-w3a ((label str) (n-prods i64) (total i64)) -> i64 (!trace !io !actors)
+;; Execute W3a with n-prods concurrent producers and 1 free-running consumer (16 MiB ring budget, optional pace-ns).
+(def- run-w3a ((label str) (n-prods i64) (total i64) (pace-ns i64)) -> i64 (!trace !io !actors)
   (let* ((me (self))
          (per-prod (/ total n-prods))
          (actual-total (fx* per-prod n-prods))
@@ -134,7 +141,7 @@
          (_cons (spawn w3-consumer-actor (list me n-prods max-slots max-bytes)))
          (cr (recv))
          (cons-pid (cdr cr))
-         (prods (spawn-w3-prods 0 n-prods per-prod cons-pid me nil))
+         (prods (spawn-w3-prods 0 n-prods per-prod pace-ns cons-pid me nil))
          (_wr (wait-ready n-prods))
          (t0 (sys-time-ns))
          (_gc (send cons-pid 'go))
@@ -294,8 +301,8 @@
       (progn (print "Usage: alien_w3_w7 -- <w3a_1t|w3a_8t|w7a|w7b> [args]") 2)
       (let ((cmd (car args)))
         (cond
-          ((equal cmd "w3a_1t") (run-w3a "w3a_1t" 1 (parse-pos args 1 1000000)))
-          ((equal cmd "w3a_8t") (run-w3a "w3a_8t" 8 (parse-pos args 1 1000000)))
+          ((equal cmd "w3a_1t") (run-w3a "w3a_1t" 1 (parse-pos args 1 1000000) (parse-pos args 2 0)))
+          ((equal cmd "w3a_8t") (run-w3a "w3a_8t" 8 (parse-pos args 1 1000000) (parse-pos args 2 0)))
           ((equal cmd "w7a") (cmd-w7a args))
           ((equal cmd "w7b") (cmd-w7b args))
           (t (progn (print (cat "unknown cmd: " cmd)) 2)))))))
