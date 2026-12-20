@@ -19,9 +19,7 @@
 #define A64_RAM_PA_BASE      0x0000000040000000ULL
 #define A64_BOOT_INFO_GPA    0x0000000043fff000ULL
 #define A64_DMA_PA_BASE      0x0000000044000000ULL
-#define A64_DMA_PA_END       0x0000000044400000ULL
 #define A64_USER_VA_LO       0x0000000000400000ULL
-#define A64_USER_VA_MAX      0x0000000040000000ULL
 #define A64_U_LO             A64_USER_VA_LO
 #define A64_U_ELF_HI         0x0000000000500000ULL
 #ifndef A64_U_HEAP_LO
@@ -54,7 +52,6 @@
 #define A64_GICR_STRIDE      0x00020000ULL
 #define A64_GICR_STRIDE_V4   0x00040000ULL
 #define A64_GICR_REGION_LEN  ((uint64_t)A64_MAX_CPUS * A64_GICR_STRIDE_V4)
-#define A64_PL011_BASE       0x09000000ULL
 #define A64_VIRTIO_BASE      0x0a000000ULL
 #define A64_VIRTIO_STRIDE    0x00000200ULL
 #define A64_VIRTIO_SLOTS     3U
@@ -62,11 +59,7 @@
 #define A64_VSLOT_RELEASE    0U
 #define A64_VSLOT_NET        1U
 #define A64_VSLOT_FLOOR      2U
-#define A64_INTID_BLK        48U  /* SPI 16, AOSC release disk */
-#define A64_INTID_NET        49U  /* SPI 17, VirtIO-Net */
-#define A64_INTID_FLOOR      50U  /* SPI 18, AOSFLR1 kernel-only floor disk */
-#define A64_INTID_SPURIOUS   1023U
-#define A64_SGI_TLB_SYNC     0U
+#define A64_INTID_BLK        48U
 #define A64_OWNER_KERNEL     (-1)
 #define A64_OWNER_NONE       (-2)
 
@@ -76,73 +69,45 @@
 #define A64_DOM_BLK          40U
 #define A64_DOM_NIC          46U
 
-/* Exclusive generation-owned DMA apertures (zero overlap with kernel RAM or each other).
- * Stage-1 uses dedicated kernel-only A64_DMA_STAGE1_PA and NEVER shares blk_drv's A64_DMA_BLK_PA. */
+/* Exclusive generation-owned DMA apertures (Stage-1 uses kernel-only A64_DMA_STAGE1_PA). */
 #define A64_DMA_BLK_PA       0x44000000ULL
 #define A64_DMA_NET_PA       0x44100000ULL
 #define A64_DMA_FLOOR_PA     0x44200000ULL
 #define A64_DMA_STAGE1_PA    0x44300000ULL
-#define A64_DMA_APERTURE_SZ  0x00100000ULL
 
-/* CAPSTONE-A64-V1 Stage-1, Slot A/B, AOSFLR1 dual-mirror floor & PTE flag constants */
-#define A64_SLOT_A_SECTOR    16ULL
-#define A64_SLOT_A_CAP       2097152ULL
-#define A64_SLOT_B_SECTOR    (A64_SLOT_A_SECTOR + (A64_SLOT_A_CAP / 512ULL))
-#define A64_SLOT_B_CAP       2097152ULL
+/* CAPSTONE-A64-V1 Stage-1, AOSFLR1 dual-mirror floor & PTE flag constants */
 #define A64_MAX_SNAPS        4U
 #define A64_MAX_ELF_BYTES    262144U
 #define A64_PG_SZ            4096ULL
-#define A64_THR_RELEASE      1U
 
 #define A64_FLOOR_SLOT_IDX    2U
 #define A64_FLOOR_MMIO_BASE   (A64_VIRTIO_BASE + ((uint64_t)A64_FLOOR_SLOT_IDX * A64_VIRTIO_STRIDE))
 #define A64_FLOOR_MIRROR0_SEC 0ULL
 #define A64_FLOOR_MIRROR1_SEC 8ULL
-#define A64_FLOOR_OP_READ                0ULL
-#define A64_FLOOR_OP_ADVANCE             1ULL
 #define A64_OUTCOME_CLEAN_NONE           0ULL
 #define A64_OUTCOME_COMMITTED            1ULL
 #define A64_OUTCOME_ISSUED_INDETERMINATE 3ULL
 
 #define A64_PTE_F_W          1LL
 #define A64_PTE_F_USER       4LL
-
 #define A64_IPC_F_MOVE_PAGE  1ULL
-#define A64_IPC_F_REPLY      2ULL
 #define A64_IPC_Q_CAP        8U
-
-/* Per-domain capability table sizing (seeded in a64_os_ipc_leaves.aln). */
 #define A64_CAP_SLOTS        16U
-#define A64_CAP_FLOOR_SLOT   0U
-#define A64_CAP_SPAWN_SLOT   1U
 
-/* Syscall numbering (exact parity with examples/alien_os/unified_x64/unified_abi.h) */
+/* Syscall numbering (exact parity with examples/alien_os/unified_x64/unified_abi.h; 20..26 in Alien-S) */
 #define SYS_IPC_SEND_MOVE     6U
 #define SYS_IPC_RECV          7U
 #define SYS_IPC_WAIT          8U
-#define SYS_DOMAIN_SPAWN      9U   /* disabled in CAPSTONE-A64-V1 -> AOS_ENOSYS */
-#define SYS_DOMAIN_SPAWN_ELF  18U  /* disabled in CAPSTONE-A64-V1 -> AOS_ENOSYS */
-#define SYS_BLK_IO            19U  /* BLK_OP_* + NET_OP_TX_IDX(7)/NET_OP_RX_IDX(8) */
-#define SYS_CAP32_OP          20U  /* SpaceEpoch subops for files(3) only */
-#define SYS_GPU_COMMIT        21U  /* deferred V1.1 -> AOS_ENOSYS */
-#define SYS_INP_RECV          22U  /* deferred V1.1 -> AOS_ENOSYS */
-#define SYS_DOM_IDENT         23U
-#define SYS_FLOOR_OP          24U
-#define SYS_DOMAIN_SPAWN_CERT 25U
-#define SYS_SVC_READY         26U
-#define SYS_COUNT             27U
+#define SYS_BLK_IO            19U
 
 #define AOS_OK               0LL
 #define AOS_EPERM            (-1LL)
 #define AOS_EIO              (-5LL)
 #define AOS_EINVAL           (-22LL)
-#define AOS_EEXIST           (-17LL)
 #define AOS_EBUSY            (-16LL)
 #define AOS_EFAULT           (-14LL)
 #define AOS_ENOMEM           (-12LL)
-#define AOS_ENOSYS           (-38LL)
 #define AOS_ESTALE           (-116LL)
-#define AOS_EPQ_SIG          (-122LL)
 
 /* C-PQ1 FIPS 204 ML-DSA-65 Stage-1 verification constants (Section 2.5) */
 #define A64_MLDSA65_PK_BYTES       1952ULL
@@ -417,21 +382,27 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint
 typedef int (*a64_host_blk_fn_t)(uint32_t slot_idx, uint32_t op, uint64_t sector,
                                  uint8_t *buf, uint32_t len);
 typedef void (*a64_host_hook_fn_t)(void);
-void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
-                                  const uint8_t *mmio_slots, uint32_t num_slots);
-void a64_host_virtio_inject_reset_fail(int fail);
+void a64_host_virtio_set_blk_cb(a64_host_blk_fn_t fn);
 void a64_host_virtio_set_sys_blk_hook(a64_host_hook_fn_t hook);
-uint32_t a64_host_virtio_release_reset_count(void);
 void a64_host_set_boot_info(const a64_boot_info_t *bi);
 void a64_host_set_floor_pre_write_hook(a64_host_hook_fn_t hook);
-void a64_host_reset_kernel_state(void);
-int  a64_host_dom_ram_is_zero(uint32_t snap_idx);
-int  a64_host_get_snapshot(uint32_t dom_id, const uint8_t **out_elf, uint64_t *out_len);
+extern uint8_t g_host_mmio_slots[A64_VIRTIO_SCAN_MAX][A64_VIRTIO_STRIDE];
+extern uint32_t g_host_mmio_count;
+extern uint32_t g_host_release_resets;
+extern int g_host_inject_reset_fail;
+extern uint32_t g_blk_cand_cnt;
+extern uint32_t g_virtio_topology_ok;
+extern a64_spinlock_t g_vio_blk_lock;
+extern uint8_t g_sys_blk_bounce[A64_PG_SZ];
+extern a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS];
+extern uint32_t g_floor_advance_busy;
+extern uint64_t g_floor_seq;
+extern a64_floor_state_t g_floor_state;
+extern uint32_t g_aosu1_svn;
 #endif
 
 /* Kernel syscall, capability, AOSFLR1 floor, Stage-1 & exception dispatch (kernel_a64.c) */
 int  a64_cap_permit(const a64_dom_t *caller, uint64_t cap_handle, uint32_t req_obj, uint32_t req_perm);
-int  a64_floor_mirror_verify(const a64_floor_mirror_t *m);
 int  a64_floor_read_dual(a64_floor_state_t *out);
 int64_t a64_floor_advance_commit(uint64_t *outcome_out);
 int64_t a64_stage1_verify_hybrid_pq(const uint8_t aosu1_hash[32],
@@ -464,5 +435,13 @@ extern a64_el1_fault_info_t g_el1_fatal_fault;
 extern const uint8_t CAP_A64_AOST1_ML_PK[1952];
 extern const uint8_t CAP_A64_AOST1_ED_PK[32];
 extern const uint8_t CAP_A64_AOST1_KEY_ID[32];
+extern const uint8_t CAP_A64_AOST1_PLAT_KEY_ID[32];
+
+#define A64_SIGBLK_STMT_BYTES       40U
+#define A64_SIGBLK_PQ_INPUT_BYTES   3353U
+#define A64_SIGBLK_OK               0LL
+#define A64_SIGBLK_ERR_FRAME        (-14LL)
+
+extern int64_t aos_a64_sigblk_finalize_rc(int64_t admit, int64_t saw_pq, int64_t saw_ed);
 
 #endif /* ALIEN_OS_UNIFIED_A64_H */
