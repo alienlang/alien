@@ -1824,6 +1824,9 @@
       (run-marker-check repo-dir "Hopper sm_90a Batch 2 Pure-Alien PTX emitters (30 entries) & host C-ABI guards"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m31_hopper_batch2_pure_aln_test.aln") nil
         "M31_HOPPER_BATCH2_PURE_ALN_OK")
+      (run-marker-check repo-dir "Hopper sm_90a Batch 1 Pure-Alien PTX emitters (43 entries) & host C-ABI guards"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m32_hopper_batch1_pure_aln_test.aln") nil
+        "M32_HOPPER_BATCH1_PURE_ALN_OK")
       (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
         "M18_FP8_LT_FFI_OK")

@@ -1,0 +1,181 @@
+;;; ext/ml/hopper/h100_b1_host_launch.aln -- Driver-shim FFI launch helpers for Hopper Batch 1 host.
+;;;
+;;; Encapsulates PTX module acquisition, 256B kernel parameter buffer packing, 1D/2D launch wrappers,
+;;; Flash-Decode Stage-2 reducer launch, FP8 Pass-1 amax launch, and QKV multilevel dw tree reduction.
+
+(module h100_b1_host_launch
+  (import h100_b1_host_util :as hu)
+  (import ml.h100_b1_flash_decode :as b1fd)
+  (import ml.h100_b1_fp8 :as b1fp8)
+  (import ml.h100_b1_qkv_rope :as b1qkv)
+  (import ml.h100_b1_swiglu :as b1swi)
+  (import ml.h100_b1_kvq :as b1kvq)
+  (export acquire-b1-mod
+          put-u64!
+          put-i64!
+          put-i32!
+          put-f32!
+          launch-buf-2d
+          launch-buf
+          check-sm90a
+          memset-d8
+          tma-2d-u8
+          launch-raw
+          unpin-mod
+          launch-fd-reduce
+          fp8-launch-amax
+          qkv-dw-tree-reduce)
+
+  (extern-c cu-check-sm90a "h100_cu_check_sm90a" ((stream c-ptr)) -> i32)
+  (extern-c cu-pin-mod "h100_cu_pin_mod" ((mod-id i32) (ptx c-str) (stream c-ptr)) -> i64)
+  (extern-c cu-unpin-mod "h100_cu_unpin_mod" ((tok i64)) -> i32)
+  (extern-c cu-launch "h100_cu_launch"
+    ((tok i64) (name c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32)
+     (stream c-ptr) (params c-ptr)) -> i32)
+  (extern-c cu-memset-d8 "h100_cu_memset_d8_async"
+    ((dptr u64) (val u32) (nbytes u64) (stream c-ptr)) -> i32)
+  (extern-c cu-tma-2d-u8 "h100_cu_tma_encode_2d_u8"
+    ((tmap c-ptr) (base u64) (rows u64) (cols u64) (brows u32) (bcols u32) (stream c-ptr)) -> i32)
+
+  ;; Pins Batch 1 PTX module mod-id (1..5) in stream's CUDA context (emitting PTX only on cold miss).
+  (def acquire-b1-mod ((mod-id i64) (stream int)) -> i64 !ffi
+    (let ((t0 (cu-pin-mod mod-id "" stream)))
+      (if (not (fx= t0 0))
+        t0
+        (let ((ptx (cond
+                     ((fx= mod-id 1) (b1fd/h100-b1-flash-decode-ptx))
+                     ((fx= mod-id 2) (b1fp8/h100-b1-fp8-ptx))
+                     ((fx= mod-id 3) (b1qkv/h100-b1-qkv-rope-ptx))
+                     ((fx= mod-id 4) (b1swi/h100-b1-swiglu-ptx))
+                     (t (b1kvq/h100-b1-kvq-ptx)))))
+          (cu-pin-mod mod-id ptx stream)))))
+
+  ;; Writes one u64/pointer arg slot k (0..15) into 256B param buffer.
+  (def put-u64! ((buf int) (k i64) (v int)) -> i64 !ffi
+    (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+      (ffi-write-u64 vp 0 v)
+      (ffi-write-ptr buf (fx* k 8) vp)
+      0))
+
+  ;; Writes one signed i64 arg slot k into 256B param buffer.
+  (def put-i64! ((buf int) (k i64) (v int)) -> i64 !ffi
+    (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+      (ffi-write-i64 vp 0 v)
+      (ffi-write-ptr buf (fx* k 8) vp)
+      0))
+
+  ;; Writes one signed i32 arg slot k into 256B param buffer.
+  (def put-i32! ((buf int) (k i64) (v i64)) -> i64 !ffi
+    (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+      (ffi-write-i32 vp 0 v)
+      (ffi-write-ptr buf (fx* k 8) vp)
+      0))
+
+  ;; Writes one float32 arg slot k into 256B param buffer.
+  (def put-f32! ((buf int) (k i64) (v f64)) -> i64 !ffi
+    (let ((vp (ffi-ptr-add buf (fx+ 128 (fx* k 8)))))
+      (ffi-write-f32 vp 0 v)
+      (ffi-write-ptr buf (fx* k 8) vp)
+      0))
+
+  ;; Launches kernel with 256B param buffer (2D block + optional smem), unpins and frees buffer.
+  (def launch-buf-2d ((mod-id i64) (name str) (gx i64) (gy i64) (gz i64)
+                      (bx i64) (by i64) (smem i64) (stream int) (buf int)) -> i64 !ffi
+    (let* ((tok (acquire-b1-mod mod-id stream))
+           (rc (if (fx<= tok 0)
+                 (if (fx< tok 0) tok -999)
+                 (let ((r (cu-launch tok name gx gy gz bx by 1 smem stream buf)))
+                   (cu-unpin-mod tok)
+                   r))))
+      (ffi-free-buf buf 256)
+      (hu/map-drv-rc rc)))
+
+  ;; Convenience 1D-block zero-smem launch wrapper returning cudaError_t.
+  (def launch-buf ((mod-id i64) (name str) (gx i64) (gy i64) (gz i64) (bx i64)
+                   (stream int) (buf int)) -> i64 !ffi
+    (launch-buf-2d mod-id name gx gy gz bx 1 0 stream buf))
+
+  ;; Checks sm_90a device and maps result to cudaError_t.
+  (def check-sm90a ((stream int)) -> i64 !ffi
+    (hu/map-drv-rc (cu-check-sm90a stream)))
+
+  ;; Async device memset returning cudaError_t.
+  (def memset-d8 ((dptr int) (val i64) (nbytes int) (stream int)) -> i64 !ffi
+    (hu/map-drv-rc (cu-memset-d8 dptr val nbytes stream)))
+
+  ;; Encodes 2D UINT8 SWIZZLE_128B TMA tensor map (returns 0 on success).
+  (def tma-2d-u8 ((tmap int) (base int) (rows i64) (cols i64)
+                  (brows i64) (bcols i64) (stream int)) -> i64 !ffi
+    (cu-tma-2d-u8 tmap base rows cols brows bcols stream))
+
+  ;; Direct cu-launch forwarding for custom param buffers (e.g. 512B WGMMA TMA buffer).
+  (def launch-raw ((tok i64) (name str) (gx i64) (gy i64) (gz i64)
+                   (bx i64) (by i64) (bz i64) (smem i64) (stream int) (params int)) -> i64 !ffi
+    (cu-launch tok name gx gy gz bx by bz smem stream params))
+
+  ;; Unpins module token.
+  (def unpin-mod ((tok i64)) -> i64 !ffi
+    (cu-unpin-mod tok))
+
+  ;; Launches Flash-Decode Stage-2 Split-K reducer (BF16 or FP16).
+  (def launch-fd-reduce ((part-o int) (part-lse int) (o int) (b i64) (hq i64) (s i64)
+                         (is-fp16 bool) (stream int)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        (hu/CUDA-ERR-UNKNOWN)
+        (progn
+          (put-u64! buf 0 part-o)
+          (put-u64! buf 1 part-lse)
+          (put-u64! buf 2 o)
+          (put-i32! buf 3 b)
+          (put-i32! buf 4 hq)
+          (put-i32! buf 5 s)
+          (launch-buf 1
+                      (if is-fp16 "k_h100_flash_decode_reduce_fp16" "k_h100_flash_decode_reduce_bf16")
+                      hq b 1 128 stream buf)))))
+
+  ;; Zeroes d_amax_bits and launches Pass-1 k_h100_fp8_amax_bf16 over n elements.
+  (def fp8-launch-amax ((x int) (dab int) (n int) (stream int)) -> i64 !ffi
+    (let ((me (memset-d8 dab 0 4 stream)))
+      (if (not (fx= me 0))
+        me
+        (let* ((n16 (/ n 16))
+               (b1r (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+               (b1 (hu/int-to-i64 (if (> b1r (* (hu/SM-COUNT) 8)) (* (hu/SM-COUNT) 8) b1r)))
+               (buf (ffi-alloc-buf 256)))
+          (if (= buf 0)
+            (hu/CUDA-ERR-UNKNOWN)
+            (progn
+              (put-u64! buf 0 x)
+              (put-u64! buf 1 dab)
+              (put-i64! buf 2 n)
+              (launch-buf 2 "k_h100_fp8_amax_bf16" b1 1 1 256 stream buf)))))))
+
+  ;; Runs 32-way multilevel coalesced tree reduction of dw partial rows -> BF16 dst.
+  (def qkv-dw-tree-reduce ((src int) (sc int) (dst-bf16 int) (n-rows i64) (d i64) (stream int)) -> i64 !ffi
+    (let ((gx (fx/ (fx+ d 31) 32)))
+      (if (fx> n-rows 32)
+        (let* ((nxt (fx/ (fx+ n-rows 31) 32))
+               (buf (ffi-alloc-buf 256)))
+          (if (= buf 0)
+            (hu/CUDA-ERR-UNKNOWN)
+            (progn
+              (put-u64! buf 0 src)
+              (put-u64! buf 1 sc)
+              (put-u64! buf 2 0)
+              (put-i64! buf 3 n-rows)
+              (put-i32! buf 4 d)
+              (let ((r (launch-buf-2d 3 "k_h100_qkv_rope_dw_tree_step" gx nxt 1 32 16 0 stream buf)))
+                (if (not (fx= r 0))
+                  r
+                  (qkv-dw-tree-reduce sc (+ sc (* (* nxt d) 4)) dst-bf16 nxt d stream))))))
+        (let ((buf (ffi-alloc-buf 256)))
+          (if (= buf 0)
+            (hu/CUDA-ERR-UNKNOWN)
+            (progn
+              (put-u64! buf 0 src)
+              (put-u64! buf 1 0)
+              (put-u64! buf 2 dst-bf16)
+              (put-i64! buf 3 n-rows)
+              (put-i32! buf 4 d)
+              (launch-buf-2d 3 "k_h100_qkv_rope_dw_tree_step" gx 1 1 32 16 0 stream buf))))))))
