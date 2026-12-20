@@ -32,7 +32,8 @@
   (list "emitter.aln" "emitter" "smp-net-leaves.elf" "smp-net-leaves.elf.map" "smp-net-leaves.S"
         "smp-net-leaves.x64.airdump" "smp-net-leaves.a64.airdump" "smp-net-leaves.o"
         "smp-isa.elf" "smp-isa.elf.map" "smp-isa.S" "smp-isa.x64.airdump" "smp-isa.o"
-        "smp_kernel.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf" "kvm_smp_net" "net_linux"))
+        "smp_kernel.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
+        "kvm_smp_net_aln.o" "kvm_smp_net" "net_linux"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat, so a dangling link is seen),
 ;; attempting every entry even if one fails; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -326,14 +327,18 @@
                                     (cat work "/smp-isa.o")))
                  120))))
 
-;; Host programs: the multi-vCPU VMM and the Linux loopback/Unix-socket baselines.
+;; Host programs: the multi-vCPU Pure-Alien VMM + thin C shims and Linux loopback/Unix-socket baselines.
 (def- build-host ((work str) (cc str)) -> bool (!fs-ro !io !exec)
-  (and (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (src "kvm_smp_net.c")
-                     "-o" (cat work "/kvm_smp_net"))
-               120)
-       (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
-                     "-o" (cat work "/net_linux"))
-               120)))
+  (let ((aln-o (cat work "/kvm_smp_net_aln.o")))
+    (and (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
+                       "--out-obj" aln-o "--file" (src "kvm_smp_net_main.aln"))
+                 120)
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o
+                       (src "kvm_smp_net.c") "-lm" "-o" (cat work "/kvm_smp_net"))
+                 120)
+         (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
+                       "-o" (cat work "/net_linux"))
+                 120))))
 
 ;; Absolute form of a work directory argument.
 (def- abs-dir ((d str)) -> str !fs-ro
@@ -356,6 +361,8 @@
       ((not (rm-stale work (outputs) t)) 1)
       ((not (sh/exec-p "build/alien-compiler"))
        (print "[SKIP] smp-net build: build/alien-compiler not found") 77)
+      ((not (sh/exec-p "build/alien"))
+       (print "[SKIP] smp-net build: build/alien not found") 77)
       ((not (sh/exec-p "build/alien-ir-verify"))
        (print-err "FAIL: MIR gate: build/alien-ir-verify not found (build it with make): the MIR gate fails closed") 1)
       ((not cc) (print "[SKIP] smp-net build: cc not found") 77)

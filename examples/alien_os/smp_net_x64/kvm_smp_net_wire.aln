@@ -1,0 +1,495 @@
+;;; Pure-Alien 405-check scripted wire client and latency/throughput benchmark harness for
+;;; kvm_smp_net.
+
+(module kvm_smp_net_wire
+  (export WireRes make-WireRes WireRes-done WireRes-total WireRes-failures WireRes-last-err
+          run-wire-client)
+
+  (import kvm_smp_net_frames :as fr)
+
+  (extern-c c-wire-pin "ksn_wire_pin" () -> void)
+  (extern-c c-wire-wait "ksn_wire_wait_ready" ((ph i32)) -> i32)
+  (extern-c c-wire-send "ksn_wire_send" ((buf c-ptr) (n u64)) -> i32)
+  (extern-c c-wire-recv "ksn_wire_recv" ((buf c-ptr) (cap u64) (ms i32)) -> i64)
+  (extern-c c-wire-digest "ksn_wire_digest" () -> u64)
+  (extern-c c-now-ns "ksn_now_ns" () -> u64)
+  (extern-c c-print-line "ksn_stdout_print_line" ((s c-str)) -> void)
+  (extern-c c-memcmp "ksn_memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Summary returned to kvm_smp_net_main after all wire phases complete or abort.
+  (struct WireRes (done i64) (total i64) (failures i64) (last-err str))
+
+  ;; Mutable scratch buffers and counters (regs layout: [0]=ip_id [8]=rpc_id [16]=checks
+  ;; [24]=failures [32]=digest [40]=rpc_res [48]=rpc_tlen).
+  (struct WireCtx
+    (regs int) (tx int) (rx int) (pl int) (req int) (tmp int) (tag int) (err-buf int))
+
+  ;; Allocate scratch buffers for the wire client and initialize FNV-1a offset basis and RPC id.
+  (def- ctx-new () -> WireCtx !ffi
+    (let ((regs (ffi-alloc-buf 64))
+          (tx (ffi-alloc-buf 1600))
+          (rx (ffi-alloc-buf 2048))
+          (pl (ffi-alloc-buf 1504))
+          (req (ffi-alloc-buf 1600))
+          (tmp (ffi-alloc-buf 1600))
+          (tag (ffi-alloc-buf 16))
+          (eb (ffi-alloc-buf 256)))
+      (ffi-write-i64 regs 0 0)
+      (ffi-write-i64 regs 8 100)
+      (ffi-write-i64 regs 16 0)
+      (ffi-write-i64 regs 24 0)
+      (ffi-write-u64 regs 32 14695981039346656037)
+      (ffi-write-u64 regs 40 0)
+      (ffi-write-i64 regs 48 0)
+      (ffi-write-bytes tag 12 "drop-witness")
+      (ffi-write-u8 tag 12 0)
+      (ffi-write-u8 eb 0 0)
+      (make-WireCtx regs tx rx pl req tmp tag eb)))
+
+  ;; Release all foreign scratch buffers allocated by ctx-new.
+  (def- ctx-free ((w WireCtx)) -> bool !ffi
+    (ffi-free-buf (WireCtx-regs w) 64)
+    (ffi-free-buf (WireCtx-tx w) 1600)
+    (ffi-free-buf (WireCtx-rx w) 2048)
+    (ffi-free-buf (WireCtx-pl w) 1504)
+    (ffi-free-buf (WireCtx-req w) 1600)
+    (ffi-free-buf (WireCtx-tmp w) 1600)
+    (ffi-free-buf (WireCtx-tag w) 16)
+    (ffi-free-buf (WireCtx-err-buf w) 256)
+    t)
+
+  ;; Convert int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read/increment wire checks counter.
+  (def- inc-checks ((w WireCtx)) -> i64 !ffi
+    (let ((c (fx+ (as-fx (ffi-read-i64 (WireCtx-regs w) 16)) 1)))
+      (ffi-write-i64 (WireCtx-regs w) 16 c) c))
+
+  ;; Read current wire failure count.
+  (def- get-failures ((w WireCtx)) -> i64 !ffi
+    (as-fx (ffi-read-i64 (WireCtx-regs w) 24)))
+
+  ;; Record one wire failure, saving last_err and printing WIRE FAIL to stderr.
+  (def- w-fail ((w WireCtx) (what str)) -> bool (!io !ffi)
+    (let* ((f (fx+ (get-failures w) 1))
+           (eb (WireCtx-err-buf w))
+           (n (if (fx< (len what) 199) (len what) 199)))
+      (ffi-write-i64 (WireCtx-regs w) 24 f)
+      (if (fx> n 0) (ffi-write-bytes eb n what) nil)
+      (ffi-write-u8 eb n 0)
+      (print-err (cat "WIRE FAIL: " what))
+      t))
+
+  ;; Assert cond is true or record wire failure what.
+  (def- w-check ((w WireCtx) (ok bool) (what str)) -> bool (!io !ffi)
+    (if ok t (progn (w-fail w what) nil)))
+
+  ;; Send frame f[0..n) over wire socketpair; records failure and returns nil on error.
+  (def- w-send ((w WireCtx) (f int) (n i64)) -> bool (!io !ffi)
+    (if (fx= (c-wire-send f n) 0) t (progn (w-fail w "send on the wire socket") nil)))
+
+  ;; Receive one frame within ms milliseconds (FNV-1a digest folded in C shim); -1 on timeout/error.
+  (def- w-recv ((w WireCtx) (ms i64)) -> i64 !ffi
+    (let ((n (as-fx (c-wire-recv (WireCtx-rx w) 2048 ms))))
+      (if (fx<= n 0) -1 n)))
+
+  ;; Send one UDP request to dport and validate reply; returns payload length >= 0 (at rx+42) or -1.
+  (def- w-udp-rt ((w WireCtx) (dport i64) (pl int) (n i64) (flags i64)) -> i64 (!io !ffi)
+    (let ((len (fr/w-udp-frame (WireCtx-regs w) (WireCtx-tx w) 40000 dport pl n flags)))
+      (if (not (w-send w (WireCtx-tx w) len))
+        -1
+        (let ((r (w-recv w 2000)))
+          (if (fx< r 0) -1
+            (progn (inc-checks w) (fr/w-check-udp (WireCtx-rx w) r dport 40000)))))))
+
+  ;; Send UDP echo request with payload pl[0..n) and verify exact byte-for-byte reply.
+  (def- w-echo-ok ((w WireCtx) (pl int) (n i64) (flags i64)) -> bool (!io !ffi)
+    (let ((rl (w-udp-rt w 7 pl n flags)))
+      (and (fx= rl n) (or (fx= n 0) (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) pl n) 0)))))
+
+  ;; Verify guest drops frame f[0..n) by following immediately with a 13-byte NUL-terminated echo witness.
+  (def- w-expect-drop ((w WireCtx) (f int) (n i64) (what str)) -> bool (!io !ffi)
+    (if (and (w-send w f n) (w-echo-ok w (WireCtx-tag w) 13 0))
+      t
+      (progn (w-fail w what) nil)))
+
+  ;; Perform one ARPC round trip on UDP port 9000; stores result u64 in regs[40] and tail len in regs[48].
+  (def- w-rpc-rt ((w WireCtx) (op i64) (a int) (b int) (extra int) (en i64) (want-st i64)) -> bool (!io !ffi)
+    (let* ((regs (WireCtx-regs w))
+           (id (fx+ (as-fx (ffi-read-i64 regs 8)) 1))
+           (_ (ffi-write-i64 regs 8 id))
+           (n (fr/w-rpc (WireCtx-req w) op id a b extra en))
+           (rl (w-udp-rt w 9000 (WireCtx-req w) n 0))
+           (p (ffi-ptr-add (WireCtx-rx w) 42)))
+      (if (or (fx< rl 28)
+              (not (fx= (ffi-read-u8 p 0) 65)) (not (fx= (ffi-read-u8 p 1) 82))
+              (not (fx= (ffi-read-u8 p 2) 80)) (not (fx= (ffi-read-u8 p 3) 67))
+              (not (fx= (fr/w-rd16 p 4) (fxor op 32768)))
+              (not (fx= (fr/w-rd16 p 6) want-st))
+              (not (fx= (fr/w-rd32-be p 8) id)))
+        nil
+        (progn
+          (ffi-write-u64 regs 40 (fr/w-rd64-be p 12))
+          (ffi-write-i64 regs 48 (fx- rl 28))
+          t))))
+
+  ;; Perform one HTTP-over-UDP round trip on port 80 and assert exact reply string match.
+  (def- w-http-rt ((w WireCtx) (req-s str) (want-s str)) -> bool (!io !ffi)
+    (let* ((rlen (len req-s))
+           (wlen (len want-s))
+           (buf (WireCtx-req w)))
+      (if (fx> rlen 0) (ffi-write-bytes buf rlen req-s) nil)
+      (let ((rl (w-udp-rt w 80 buf rlen 0)))
+        (cond
+          ((not (fx= rl wlen)) nil)
+          ((fx= wlen 0) t)
+          (t
+           (progn
+             (ffi-write-bytes (WireCtx-tmp w) wlen want-s)
+             (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 42) (WireCtx-tmp w) wlen) 0)))))))
+
+  ;; Send RPC_STOP to end the current guest wire phase.
+  (def- w-stop ((w WireCtx)) -> bool (!io !ffi)
+    (w-check w (w-rpc-rt w (fr/rpc-stop) 0 0 0 0 0) "rpc stop"))
+
+  ;; Run Layer-2 Ethernet and ARP positive and malformed-drop checks.
+  (def- phase-l2 ((w WireCtx)) -> bool (!io !ffi)
+    (let* ((f (WireCtx-tmp w))
+           (n (fr/w-arp-frame f 15))
+           (r (if (w-send w f n) (w-recv w 2000) -1)))
+      (inc-checks w)
+      (w-check w (fr/w-check-arp-reply (WireCtx-rx w) r) "arp reply")
+      (w-expect-drop w f (fr/w-arp-frame f 99) "arp for another address")
+      (w-expect-drop w f 1 "1-byte runt frame")
+      (w-expect-drop w f 10 "runt frame")
+      (w-expect-drop w f 13 "13-byte truncated eth frame")
+      (let ((n2 (fr/w-arp-frame f 15)))
+        (w-expect-drop w f 28 "truncated arp frame")
+        (fr/w-be16 f 20 2)
+        (w-expect-drop w f n2 "arp reply opcode ignored")
+        (ffi-write-u8 f 12 134)
+        (ffi-write-u8 f 13 221)
+        (w-expect-drop w f 60 "IPv6 ethertype"))))
+
+  ;; Fill payload buffer pl[i..1500) with deterministic test pattern (i * 7 + 3) & 255.
+  (def- fill-pl-loop ((pl int) (i i64)) -> bool !ffi
+    (if (fx>= i 1500) t
+      (progn (ffi-write-u8 pl i (fxand (fx+ (fx* i 7) 3) 255))
+             (fill-pl-loop pl (fx+ i 1)))))
+
+  ;; Run UDP echo checks across all sizes in xs.
+  (def- check-echo-sizes ((w WireCtx) (pl int) (xs (list i64))) -> bool (!io !ffi)
+    (if (null xs) t
+      (progn
+        (w-check w (w-echo-ok w pl (car xs) 0) "udp echo")
+        (check-echo-sizes w pl (cdr xs)))))
+
+  ;; Recompute and store IPv4 header checksum over header of length ihl at f+14.
+  (def- fix-ip-csum ((f int) (ihl i64)) -> bool !ffi
+    (let ((ip (ffi-ptr-add f 14)))
+      (fr/w-be16 ip 10 0)
+      (fr/w-be16 ip 10 (fxand (fxxor (fr/w-fold (fr/w-sum ip ihl 0)) 65535) 65535))))
+
+  ;; Run defensive IPv4/UDP header mutation drops (checksum, fragment, MAC, broadcast, truncation, IHL).
+  (def- phase-udp-drops ((w WireCtx) (pl int) (f int)) -> bool (!io !ffi)
+    (let ((regs (WireCtx-regs w)))
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-bad-ip)) "bad IPv4 header checksum")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-bad-udp)) "bad UDP checksum")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-frag)) "IPv4 fragment")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-bad-mac)) "other destination MAC")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-bcast)) "broadcast UDP")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-long-tot)) "IPv4 total length past the frame")
+      (w-expect-drop w f (fr/w-udp-frame regs f 40000 9 pl 16 0) "unbound port")
+      (let ((fn0 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (w-expect-drop w f 34 "truncated IPv4 frame before UDP")
+        (ffi-write-u8 f 0 1) (ffi-write-u8 f 1 0) (ffi-write-u8 f 2 94)
+        (w-expect-drop w f fn0 "multicast destination MAC"))
+      (let ((fn1 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (ffi-write-u8 f 14 101) (fix-ip-csum f 20)
+        (w-expect-drop w f fn1 "IPv4 bad version"))
+      (let ((fn2 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (ffi-write-u8 f 14 68)
+        (w-expect-drop w f fn2 "IPv4 IHL < 5"))
+      (let ((fn3 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (ffi-write-u8 f 14 64)
+        (w-expect-drop w f fn3 "IPv4 IHL = 0"))
+      (let ((fn4 (fr/w-udp-frame regs f 40000 7 pl 48 0)))
+        (ffi-write-u8 f 14 79) (fr/w-be16 f 16 50) (fix-ip-csum f 60)
+        (w-expect-drop w f fn4 "IPv4 IHL > total_len"))
+      (let ((fn5 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (fr/w-be16 f 16 27) (fix-ip-csum f 20)
+        (w-expect-drop w f fn5 "IPv4 total_len < IHL + 8"))
+      (let ((fn6 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (fr/w-be16 f 20 1) (fix-ip-csum f 20)
+        (w-expect-drop w f fn6 "IPv4 non-zero fragment offset"))
+      (let ((fn7 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (fr/w-be16 f 20 32768) (fix-ip-csum f 20)
+        (w-expect-drop w f fn7 "IPv4 reserved flag"))
+      (let ((fn8 (fr/w-udp-frame regs f 40000 7 pl 16 0)))
+        (ffi-write-u8 f 23 6) (fix-ip-csum f 20)
+        (w-expect-drop w f fn8 "IPv4 non-UDP protocol"))
+      (let ((fn9 (fr/w-udp-frame regs f 40000 7 pl 16 (fr/wf-no-udp-csum))))
+        (fr/w-be16 f 38 7) (w-expect-drop w f fn9 "UDP len < 8")
+        (fr/w-be16 f 38 0) (w-expect-drop w f fn9 "UDP len = 0")
+        (fr/w-be16 f 38 32) (w-expect-drop w f fn9 "UDP len > IPv4 payload"))))
+
+  ;; Send 48 pipelined echo frames in flight.
+  (def- burst-send ((w WireCtx) (pl int) (f int) (i i64)) -> bool (!io !ffi)
+    (if (fx>= i 48) t
+      (progn
+        (ffi-write-u8 pl 0 i)
+        (let ((n (fr/w-udp-frame (WireCtx-regs w) f 40000 7 pl 20 0)))
+          (if (w-send w f n) (burst-send w pl f (fx+ i 1)) nil)))))
+
+  ;; Receive and verify 48 pipelined echo replies in exact order.
+  (def- burst-recv ((w WireCtx) (i i64)) -> bool (!io !ffi)
+    (if (fx>= i 48) t
+      (let* ((r (w-recv w 2000))
+             (rl (if (fx> r 0) (progn (inc-checks w) (fr/w-check-udp (WireCtx-rx w) r 7 40000)) -1)))
+        (w-check w (and (fx= rl 20) (fx= (ffi-read-u8 (WireCtx-rx w) 42) i)) "burst echo order")
+        (burst-recv w (fx+ i 1)))))
+
+  ;; Run 300 sequential echo round trips to exercise virtqueue ring wraparound.
+  (def- wrap-echo ((w WireCtx) (pl int) (i i64)) -> bool (!io !ffi)
+    (if (fx>= i 300) t
+      (progn
+        (ffi-write-u8 pl 0 (fxand i 255))
+        (if (w-echo-ok w pl 24 0) (wrap-echo w pl (fx+ i 1))
+          (progn (w-fail w "ring wraparound echo") nil)))))
+
+  ;; Run full UDP echo, fault-drop, burst, and wraparound test phase.
+  (def- phase-udp ((w WireCtx)) -> bool (!io !ffi)
+    (let ((pl (WireCtx-pl w)) (df (WireCtx-tmp w)) (f (WireCtx-tx w)))
+      (fill-pl-loop pl 0)
+      (check-echo-sizes w pl (list 0 1 2 3 17 64 255 1000 1472))
+      (w-check w (w-echo-ok w pl 33 (fr/wf-no-udp-csum)) "udp echo without checksum")
+      (w-check w (w-echo-ok w pl 40 (fr/wf-ip-opt)) "udp echo with IPv4 options")
+      (phase-udp-drops w pl df)
+      (if (burst-send w pl f 0)
+        (progn (burst-recv w 0) (wrap-echo w pl 0))
+        nil)))
+
+  ;; Repeat ASCII character ch count times into a string via !strbuf.
+  (def- repeat-char ((ch i64) (cnt i64) (sb !strbuf)) -> str
+    (if (fx<= cnt 0) (strbuf-to-str sb)
+      (repeat-char ch (fx- cnt 1) (strbuf-push-byte! sb ch))))
+
+  ;; Compute 64-bit FNV-1a hash of string s[i..n).
+  (def- fnv1a-str ((s str) (i i64) (n i64) (h int)) -> int
+    (if (fx>= i n) h
+      (fnv1a-str s (fx+ i 1) n (u64 (* (u64-xor h (u64 (byte s i))) 1099511628211)))))
+
+  ;; Run HTTP/1.x and ARPC application-layer checks for the wire client.
+  (def- phase-apps ((w WireCtx)) -> bool (!io !ffi)
+    (let ((bad "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+          (long-req (cat "GET /" (repeat-char 97 1025 (strbuf-new 1025)) " HTTP/1.0\r\n\r\n"))
+          (regs (WireCtx-regs w))
+          (pl (WireCtx-pl w))
+          (req (WireCtx-req w))
+          (f (WireCtx-tx w)))
+      (w-check w (w-http-rt w "GET /hello HTTP/1.0\r\n\r\n"
+                   "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\n/hello\n")
+        "http get")
+      (w-check w (w-http-rt w "GET /a/b/c?x=1 HTTP/1.1\r\nHost: guest\r\n\r\n"
+                   "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\n/a/b/c?x=1\n")
+        "http get with query")
+      (w-check w (w-http-rt w "POST / HTTP/1.0\r\n\r\n" bad) "http post rejected")
+      (w-check w (w-http-rt w "GET /x HTTP/2.0\r\n\r\n" bad) "http version rejected")
+      (w-check w (w-http-rt w "GET /x HTTP/1." bad) "http truncated version rejected")
+      (w-check w (w-http-rt w "GET /x HTTP/1.9\r\n\r\n" bad) "http bad minor version rejected")
+      (w-check w (w-http-rt w "GET /x HTTP/1.0junk" bad) "http missing crlf rejected")
+      (w-check w (w-http-rt w "GET  HTTP/1.0\r\n\r\n" bad) "http missing slash rejected")
+      (w-check w (w-http-rt w long-req bad) "http overlong path rejected")
+      (w-check w (and (w-rpc-rt w 1 40 2 0 0 0) (= (ffi-read-u64 regs 40) 42)) "rpc add")
+      (w-check w (and (w-rpc-rt w 1 18446744073709551615 2 0 0 0) (= (ffi-read-u64 regs 40) 1)) "rpc add wraps")
+      (ffi-write-bytes pl 8 "alien-os")
+      (let ((want-h (fnv1a-str "alien-os" 0 8 14695981039346656037)))
+        (w-check w (and (w-rpc-rt w 2 0 0 pl 8 0) (= (ffi-read-u64 regs 40) want-h)) "rpc fnv"))
+      (w-check w (and (w-rpc-rt w 3 0 0 0 0 0) (> (ffi-read-u64 regs 40) 0)) "rpc stats")
+      (ffi-write-bytes pl 8 "payload!")
+      (w-check w (and (w-rpc-rt w 4 0 0 pl 8 0)
+                      (fx= (as-fx (ffi-read-i64 regs 48)) 8)
+                      (fx= (c-memcmp (ffi-ptr-add (WireCtx-rx w) 70) pl 8) 0))
+        "rpc echo")
+      (w-check w (w-rpc-rt w 9 0 0 0 0 1) "rpc unknown op")
+      (let ((rn (fr/w-rpc req 1 1 1 1 0 0)) (df (WireCtx-tmp w)))
+        (ffi-write-u8 req 0 88)
+        (w-expect-drop w df (fr/w-udp-frame regs df 40000 9000 req rn 0) "rpc bad magic")
+        (ffi-write-bytes req 4 "ARPC")
+        (w-expect-drop w df (fr/w-udp-frame regs df 40000 9000 req 4 0) "rpc short frame"))))
+
+  ;; Run one named wire phase ("basic", "revoked", or "granted"), send RPC_STOP, and print WIRE line.
+  (def- run-phase ((w WireCtx) (name str)) -> bool (!io !ffi)
+    (let ((before (get-failures w))
+          (regs (WireCtx-regs w))
+          (pl (WireCtx-pl w))
+          (df (WireCtx-tmp w)))
+      (cond
+        ((equal name "basic")
+         (phase-l2 w) (phase-udp w) (phase-apps w))
+        ((equal name "revoked")
+         (ffi-write-bytes pl 13 "still-serving")
+         (w-check w (w-echo-ok w pl 13 0) "echo with http revoked")
+         (ffi-write-bytes pl 23 "GET /hello HTTP/1.0\r\n\r\n")
+         (w-expect-drop w df (fr/w-udp-frame regs df 40000 80 pl 23 0) "http while its capability is revoked")
+         (w-check w (and (w-rpc-rt w 1 1 2 0 0 0) (= (ffi-read-u64 regs 40) 3)) "rpc with http revoked"))
+        ((equal name "granted")
+         (w-check w (w-http-rt w "GET /again HTTP/1.0\r\n\r\n"
+                      "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\n/again\n")
+           "http after the capability is granted again"))
+        (t nil))
+      (w-stop w)
+      (let* ((fails (fx- (get-failures w) before))
+             (checks (as-fx (ffi-read-i64 regs 16)))
+             (dig (fr/fmt-hex16 (c-wire-digest))))
+        (c-print-line
+          (cat "WIRE phase=" name " result=" (if (fx= fails 0) "ok" "fail")
+               " checks=" (str checks) " failures=" (str fails) " digest=" dig)))
+      t))
+
+  ;; Merge two sorted lists of int latencies in O(n).
+  (def- merge-ints ((a (list int)) (b (list int)) (acc (list int))) -> (list int)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((<= (car a) (car b)) (merge-ints (cdr a) b (cons (car a) acc)))
+      (t (merge-ints a (cdr b) (cons (car b) acc)))))
+
+  ;; Split list into two halves for O(n log n) merge sort.
+  (def- split-ints ((xs (list int)) (a (list int)) (b (list int))) -> (pair (list int) (list int))
+    (if (null xs) (cons a b) (split-ints (cdr xs) b (cons (car xs) a))))
+
+  ;; Sort int list ascending in O(n log n).
+  (def- sort-ints ((xs (list int))) -> (list int)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-ints xs nil nil)))
+        (merge-ints (sort-ints (car sp)) (sort-ints (cdr sp)) nil))))
+
+  ;; Return k-th element of sorted list xs.
+  (def- list-at ((xs (list int)) (k i64)) -> int
+    (if (fx<= k 0) (car xs) (list-at (cdr xs) (fx- k 1))))
+
+  ;; Collect iters dependent UDP round-trip latencies into (cons ok (cons sum samples)).
+  (def- bench-lat-loop ((w WireCtx) (f int) (flen i64) (port i64) (want i64)
+                         (i i64) (iters i64) (sum int) (acc (list int))) -> (pair bool (pair int (list int))) (!io !ffi)
+    (if (fx>= i iters)
+      (cons t (cons sum acc))
+      (let ((t0 (c-now-ns)))
+        (if (not (w-send w f flen))
+          (cons nil (cons sum acc))
+          (let* ((r (w-recv w 2000))
+                 (dt (- (c-now-ns) t0))
+                 (rl (if (fx> r 0) (progn (inc-checks w) (fr/w-check-udp (WireCtx-rx w) r port 40000)) -1)))
+            (if (not (fx= rl want))
+              (progn (w-fail w "bench reply") (cons nil (cons sum acc)))
+              (bench-lat-loop w f flen port want (fx+ i 1) iters (+ sum dt) (cons dt acc))))))))
+
+  ;; Run one --bench-net latency arm and print its BENCH summary line.
+  (def- bench-lat ((w WireCtx) (name str) (port i64) (pl int) (n i64) (want i64) (iters i64)) -> bool (!io !ffi)
+    (let* ((f (WireCtx-tx w))
+           (flen (fr/w-udp-frame (WireCtx-regs w) f 40000 port pl n 0))
+           (res (bench-lat-loop w f flen port want 0 iters 0 nil)))
+      (if (and (car res) (fx= (get-failures w) 0))
+        (let* ((sum (car (cdr res)))
+               (sorted (sort-ints (cdr (cdr res))))
+               (med (list-at sorted (fx/ iters 2)))
+               (p99 (list-at sorted (fx/ (fx* iters 99) 100)))
+               (mn (list-at sorted 0))
+               (mean (/ sum iters)))
+          (c-print-line
+            (cat "BENCH name=" name " iters=" (str iters)
+                 " med_ns=" (str med) " mean_ns=" (str mean)
+                 " p99_ns=" (str p99) " min_ns=" (str mn)))
+          t)
+        nil)))
+
+  ;; Top up in-flight window for throughput benchmark.
+  (def- tput-fill ((w WireCtx) (f int) (flen i64) (sent i64) (got i64) (total i64) (win i64)) -> i64 (!io !ffi)
+    (if (and (fx< sent total) (fx< (fx- sent got) win))
+      (if (w-send w f flen) (tput-fill w f flen (fx+ sent 1) got total win) -1)
+      sent))
+
+  ;; Run windowed UDP echo throughput loop until got == total.
+  (def- tput-loop ((w WireCtx) (f int) (flen i64) (sent i64) (got i64) (total i64) (win i64)) -> bool (!io !ffi)
+    (if (fx>= got total) t
+      (let ((s1 (tput-fill w f flen sent got total win)))
+        (if (fx< s1 0) nil
+          (let* ((r (w-recv w 2000))
+                 (rl (if (fx> r 0) (progn (inc-checks w) (fr/w-check-udp (WireCtx-rx w) r 7 40000)) -1)))
+            (if (not (fx= rl 64))
+              (progn (w-fail w "throughput reply") nil)
+              (tput-loop w f flen s1 (fx+ got 1) total win)))))))
+
+  ;; Run windowed 64B UDP throughput benchmark and print BENCH line.
+  (def- bench-tput ((w WireCtx) (total i64) (win i64)) -> bool (!io !ffi)
+    (let* ((pl (WireCtx-pl w))
+           (f (WireCtx-tx w))
+           (_ (ffi-memset pl 0 64))
+           (flen (fr/w-udp-frame (WireCtx-regs w) f 40000 7 pl 64 0))
+           (t0 (c-now-ns)))
+      (if (tput-loop w f flen 0 0 total win)
+        (let* ((dt (- (c-now-ns) t0))
+               (den (if (= dt 0) 1 dt))
+               (pps (/ (* total 1000000000) den)))
+          (c-print-line
+            (cat "BENCH name=udp_tput_64 frames=" (str total)
+                 " window=" (str win) " ns=" (str dt) " pps=" (str pps)))
+          t)
+        nil)))
+
+  ;; Fill pl[i..1472) with i & 255 and run 2000-echo warmup for --bench-net.
+  (def- bench-fill-pl ((pl int) (i i64)) -> bool !ffi
+    (if (fx>= i 1472) t
+      (progn (ffi-write-u8 pl i (fxand i 255)) (bench-fill-pl pl (fx+ i 1)))))
+
+  ;; Run 2000 64-byte echo warmup iterations for --bench-net.
+  (def- bench-warmup ((w WireCtx) (pl int) (i i64)) -> bool (!io !ffi)
+    (cond
+      ((or (fx>= i 2000) (fx> (get-failures w) 0)) (fx= (get-failures w) 0))
+      ((w-echo-ok w pl 64 0) (bench-warmup w pl (fx+ i 1)))
+      (t (w-fail w "bench warm-up") nil)))
+
+  ;; Run complete --bench-net suite (warmup, 4 latency arms, 1 throughput arm, RPC_STOP).
+  (def- run-bench ((w WireCtx) (iters i64)) -> bool (!io !ffi)
+    (let ((pl (WireCtx-pl w)) (req (WireCtx-req w)))
+      (bench-fill-pl pl 0)
+      (if (not (bench-warmup w pl 0))
+        nil
+        (progn
+          (bench-lat w "udp_echo_64" 7 pl 64 64 iters)
+          (let ((rn (fr/w-rpc req 1 7 40 2 0 0)))
+            (bench-lat w "rpc_add" 9000 req rn 28 iters))
+          (ffi-write-bytes req 23 "GET /bench HTTP/1.0\r\n\r\n")
+          (bench-lat w "http_get" 80 req 23 71 iters)
+          (bench-lat w "udp_echo_1472" 7 pl 1472 1472 iters)
+          (bench-tput w (fx* iters 8) 32)
+          (w-stop w)))))
+
+  ;; Run wire phases sequentially on the main thread, waiting for each guest "net: ready" signal.
+  (def- run-phases-loop ((w WireCtx) (ph i64) (total i64) (bench-iters i64) (names (list str))) -> i64 (!io !ffi)
+    (cond
+      ((fx>= ph total) ph)
+      ((fx= (c-wire-wait ph) 0) ph)
+      (t
+       (progn
+         (if (fx> bench-iters 0)
+           (run-bench w bench-iters)
+           (run-phase w (car names)))
+         (run-phases-loop w (fx+ ph 1) total bench-iters (if (pairp names) (cdr names) nil))))))
+
+  ;; Execute the Pure-Alien wire client (0 phases if neither --net-test nor --bench-net).
+  (def run-wire-client ((net-test bool) (bench-iters i64)) -> WireRes (!io !ffi)
+    (let ((total (cond ((fx> bench-iters 0) 1) (net-test 3) (t 0))))
+      (if (fx= total 0)
+        (make-WireRes 0 0 0 "")
+        (progn
+          (c-wire-pin)
+          (let* ((w (ctx-new))
+                 (names (if net-test (list "basic" "revoked" "granted") nil))
+                 (done (run-phases-loop w 0 total bench-iters names))
+                 (fails (get-failures w))
+                 (es (ffi-read-cstr (WireCtx-err-buf w) 200))
+                 (last-err (if (stringp es) es "")))
+            (ctx-free w)
+            (make-WireRes done total fails last-err)))))))
