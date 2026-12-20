@@ -28,6 +28,7 @@
   (import result :as res)
   (import archive_crc :as acrc)
   (import deflate_enc :as enc)
+  (import deflate_inf :as inf)
 
   ;; --- Checksums (R2 crc32-ieee-str and R3 adler32-update) ---
 
@@ -253,6 +254,7 @@
       (if (fx<= qmin qmax) (r5-sec-loop! qmin qmax off0 pbits base lo1 hi1 lo2 hi2 lo3 hi3 lo4 hi4 lo5 hi5 tab) tab)))
 
   ;; Patches l >= 9 primary slots and l > maxp secondary slots (kind 0: lt at 2048..3071, kind 1: dt at 4096..6143).
+  ;; Unrolls l = 9, 10, 11 for the 2048-entry primary table (maxp = 11, base = 0) to avoid inner fill-u32! loops.
   (def- r5-fill-hi! ((kind i64) (lens &u8-vec) (off i64) (i i64) (n i64) (base i64) (lim i64) (maxp i64)
                      (next !i32-vec) (tab !u8-vec)) -> !u8-vec
     (if (fx>= i n) tab
@@ -261,14 +263,23 @@
           (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp next tab)
           (let* ((cd (i32-vec-ref next l)) (rev (rev15 cd l)) (e (r5-pack kind i l))
                  ((n1 !i32-vec) (i32-vec-set next l (fx+ cd 1))))
-            (if (fx<= l maxp)
-              (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
-                           (fill-u32! tab (fx+ base rev) (fxshl 1 l) lim e))
-              (let* ((pmask (fx- (fxshl 1 maxp) 1))
-                     (lnk (u8-vec-u32-at tab (fxshl (fx+ base (fxand rev pmask)) 2)))
-                     (sb (fxand lnk 15)) (so (fxand (fxshr lnk 4) 8191)))
-                (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
-                             (fill-u32! tab (fx+ so (fxshr rev maxp)) (fxshl 1 (fx- l maxp)) (fx+ so (fxshl 1 sb)) e)))))))))
+            (cond
+              ((and (fx= maxp 11) (fx= base 0) (fx= lim 2048) (fx<= l 11))
+               (let ((p (fxshl rev 2)))
+                 (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
+                              (cond
+                                ((fx= l 11) (u8-vec-set-u32 tab p e))
+                                ((fx= l 10) (u8-vec-set-u32 (u8-vec-set-u32 tab p e) (fx+ p 4096) e))
+                                (t (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 tab p e) (fx+ p 2048) e) (fx+ p 4096) e) (fx+ p 6144) e))))))
+              ((fx<= l maxp)
+               (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
+                            (fill-u32! tab (fx+ base rev) (fxshl 1 l) lim e)))
+              (t
+               (let* ((pmask (fx- (fxshl 1 maxp) 1))
+                      (lnk (u8-vec-u32-at tab (fxshl (fx+ base (fxand rev pmask)) 2)))
+                      (sb (fxand lnk 15)) (so (fxand (fxshr lnk 4) 8191)))
+                 (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
+                              (fill-u32! tab (fx+ so (fxshr rev maxp)) (fxshl 1 (fx- l maxp)) (fx+ so (fxshl 1 sb)) e))))))))))
 
   ;; Periodic dt subtable size (64, 128, or 256 entries) from distance code-length histogram cd.
   (def- r5-dt-sz ((cd &i32-vec)) -> i64
@@ -875,10 +886,7 @@
                   (if use-hw
                     (let (((oh !u8-vec) (r5-hw-step! out ocap bp olen lb ol-hw src end tab)))
                       (if (fx= (u8-vec-ref oh (fx+ ocap 32)) 1)
-                        (if (or (not (fx= (get-i64-le oh ocap) bp))
-                                (not (fx= (get-i64-le oh (fx+ ocap 8)) olen)))
-                          oh
-                          (sw-fast-inflate! src bp oh olen lims tab))
+                        oh
                         (u8-vec-set (sw-fast-inflate! src bp oh olen lims tab) (fx+ ocap 33) 1)))
                     (sw-fast-inflate! src bp out olen lims tab))
                   out))
@@ -970,11 +978,10 @@
                                          ((or (fx<= dist 0) (fx> dist ol1) (fx> dist max-win)) (save-blk-st! o0 p2 b2 c2 ol1 9))
                                          ((fx> (fx+ ol1 ln) lim) (save-blk-st! o0 p2 b2 c2 ol1 1))
                                          ((and stop-cap (fx> (fx+ ol1 ln) ocap)) (save-blk-st! o0 p1 b1 c1 ol1 (fxor 32 (fxand ndf0 128))))
-                                         (t (let* (((o1 !u8-vec) (if (fx> (fx+ ol1 ln) ocap) (grow-out! o0 ol1 (fx+ ol1 ln) grow-lim) o0))
-                                                   (ndf1 (if (and (fx>= de0 536870912) (fx< (fx- ol1 olen) 128)) (fxor ndf0 32) ndf0)))
+                                         (t (let (((o1 !u8-vec) (if (fx> (fx+ ol1 ln) ocap) (grow-out! o0 ol1 (fx+ ol1 ln) grow-lim) o0)))
                                               (inf-huff-run src end p2 (fxshr b2 dtot) (fx- c2 dtot)
                                                             (copy-flat-match! o1 ol1 dist ln)
-                                                            (fx+ ol1 ln) lim tab lens ndf1))))))))
+                                                            (fx+ ol1 ln) lim tab lens ndf0))))))))
                                 (t (save-blk-st! o0 p2 b2 c2 ol1 (if (and (not (fx= (fxand ndf0 2) 0)) (fx= c2 0)) 4 8))))))))))
                    (t (save-blk-st! o0 p1 b1 c1 ol1 7)))))))))))
 
@@ -999,8 +1006,9 @@
     (and (if (fx< prev-bout 0) (fx>= rem-in 16384)
            (and (fx> prev-bout 65536) (or (not fin) (fx>= rem-in 4096))))
          (or (fx= short-d 0) (fx>= rem-in 4096))
-         (fx> (fx+ (fx+ (i32-vec-ref cl 1) (i32-vec-ref cl 2))
-                   (fx+ (i32-vec-ref cl 3) (fx+ (i32-vec-ref cl 4) (i32-vec-ref cl 5)))) 0)))
+         (or (fx> (fx+ (fx+ (i32-vec-ref cl 1) (i32-vec-ref cl 2))
+                       (fx+ (i32-vec-ref cl 3) (i32-vec-ref cl 4))) 0)
+             (fx>= (i32-vec-ref cl 5) 4))))
 
   ;; Decodes one RFC 1951 stored block (BTYPE=0) into out !u8-vec and records exit state via save-blk-st!.
   (def- inf-blk-stored! ((src str) (end i64) (p1 i64) (c2 i64) (out !u8-vec) (olen i64) (lim i64) (emp u8-vec)) -> !u8-vec
@@ -1070,11 +1078,11 @@
              (ndf (fxor has-d (fxor short-d (fxor (fxshl cinfo 2) hw-bit)))))
         (inf-huff-run src end pos bb bc out olen lim t1 lens ndf))))
 
-  ;; Strictly self-tail-recursive DEFLATE block loop over !u8-vec (reuses one scratch dynamic tab across blocks).
+  ;; Strictly self-tail-recursive DEFLATE block loop over !u8-vec (reuses one scratch dynamic tab and one fused i32 tab).
   ;; Carries last non-empty block's output size across empty flush blocks, and keeps bit 3 of cinfo-fl (hw-off)
   ;; strictly monotonic across ALL stored/fixed/dynamic/compact transitions (fxor only sets bit 3, never clears it).
   (def- inf-blocks ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
-                    (lim i64) (cinfo-fl i64) (cx DeflateCtx) (tab !u8-vec) (emp u8-vec) (prev-bout i64)) -> !u8-vec
+                    (lim i64) (cinfo-fl i64) (cx DeflateCtx) (tab !u8-vec) (ftab !i32-vec) (emp u8-vec) (prev-bout i64)) -> !u8-vec
     (with-refill src end pos bb bc p1 b1 c1
       (if (fx< c1 3)
         (put-err! out 4)
@@ -1092,13 +1100,13 @@
                    (bind (ws cx1) (inf-finish-block cx ol1 olen nil fin)
                      (cond ((fx< ws 0) (put-err! o1 2))
                            ((fx= ws 1) (put-final! o1 pn ol1))
-                           (t (inf-blocks src end pn 0 0 o1 ol1 lim cinfo-fl cx1 tab emp pb1))))))))
+                           (t (inf-blocks src end pn 0 0 o1 ol1 lim cinfo-fl cx1 tab ftab emp pb1))))))))
             ((fx= ty 1)
              (if (and (fx>= c2 7) (fx= (fxand b2 127) 0))
                (bind (ws cx1) (inf-finish-block cx olen olen nil fin)
                  (cond ((fx< ws 0) (put-err! out 2))
                        ((fx= ws 1) (put-final! out (fx- p1 (fxshr (fx- c2 7) 3)) olen))
-                       (t (inf-blocks src end p1 (fxshr b2 7) (fx- c2 7) out olen lim cinfo-fl cx1 tab emp prev-bout))))
+                       (t (inf-blocks src end p1 (fxshr b2 7) (fx- c2 7) out olen lim cinfo-fl cx1 tab ftab emp prev-bout))))
                (let* ((cf (if (fx> (u8-vec-len (deflatectx-ftab cx)) 0) cx (make-deflatectx (build-fixed-r5) (deflatectx-work cx))))
                       ((o1 !u8-vec) (inf-blk-fixed! src end p1 b2 c2 out olen lim cinfo hw-bit (deflatectx-ftab cf) emp fin prev-bout))
                       (oc1 (fx- (u8-vec-len o1) 40)) (st-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (st (fxand st-raw 127)))
@@ -1111,7 +1119,7 @@
                      (bind (ws cx1) (inf-finish-block cf ol1 olen nil fin)
                        (cond ((fx< ws 0) (put-err! o1 2))
                              ((fx= ws 1) (put-final! o1 (fx- pn (fxshr cn 3)) ol1))
-                             (t (inf-blocks src end pn bn cn o1 ol1 lim cf1 cx1 tab emp pb1)))))))))
+                             (t (inf-blocks src end pn bn cn o1 ol1 lim cf1 cx1 tab ftab emp pb1)))))))))
             ((fx= ty 2)
              (bind (st nd p2a b2a c2a lens cl cd) (inf-dyn-hdr src end p1 b2 c2)
                (if (fx< st 0)
@@ -1120,21 +1128,37 @@
                         (cl-l (fxand st 65535)) (cd-l (fxshr st 16))
                         (rem-in (fx- end p2a))
                         (small-dyn (dyn-small? fin rem-in prev-bout))
-                        (short-d (if (and (fx>= ndist 5) (fx<= ndist 8)) 32 0))
-                        (do-p2 (and (not small-dyn) (dyn-do-p2? fin rem-in prev-bout short-d cl)))
-                        ((t1 !u8-vec) (inf-dyn-build! lens nlen ndist cl cd cl-l cd-l small-dyn do-p2 tab emp))
-                        ((o1 !u8-vec) (inf-dyn-exec! src end p2a b2a c2a out olen lim t1 lens cl cd cinfo small-dyn short-d hw-bit))
-                        (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))
-                   (if (not (fx= rst 0))
-                     (put-err! o1 rst)
-                     (let* ((pn (u8-vec-u32-at o1 oc1)) (cn (u8-vec-u32-at o1 (fx+ oc1 4)))
-                            (bn (get-i64-le o1 (fx+ oc1 8))) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
-                            (cf1 (if (not (fx= (fxand rst-raw 128) 0)) (fxor cinfo-fl 8) cinfo-fl))
-                            (bout (fx- ol1 olen)) (pb1 (if (fx> bout 0) bout prev-bout)))
-                       (bind (ws cx1) (inf-finish-block cx ol1 olen t fin)
-                         (cond ((fx< ws 0) (put-err! o1 2))
-                               ((fx= ws 1) (put-final! o1 (fx- pn (fxshr cn 3)) ol1))
-                               (t (inf-blocks src end pn bn cn o1 ol1 lim cf1 cx1 t1 emp pb1))))))))))
+                        (use-fused (and (fx= cinfo 7) (not small-dyn))))
+                   (if use-fused
+                     (let* (((ft1 !i32-vec) (inf/fused-build-tab! lens nlen ndist cl cd cl-l cd-l ftab))
+                            (fmode (if (inf/has-long-match? lens nlen) 4 (if (inf/has-short-dist? lens nlen ndist) 8 0)))
+                            (fflg (fxor (if (fx> (hb-maxlen cd 15) 0) 1 0) (fxor fmode (if (not (fx= (fxand cinfo-fl 8) 0)) 128 0))))
+                            ((o1 !u8-vec) (inf/fused-run-block! src end p2a b2a c2a out olen lim ft1 fflg))
+                            (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))
+                       (if (not (fx= rst 0))
+                         (put-err! o1 rst)
+                         (let* ((pn (u8-vec-u32-at o1 oc1)) (cn (u8-vec-u32-at o1 (fx+ oc1 4)))
+                                (bn (get-i64-le o1 (fx+ oc1 8))) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
+                                (bout (fx- ol1 olen)) (pb1 (if (fx> bout 0) bout prev-bout)))
+                           (bind (ws cx1) (inf-finish-block cx ol1 olen t fin)
+                             (cond ((fx< ws 0) (put-err! o1 2))
+                                   ((fx= ws 1) (put-final! o1 (fx- pn (fxshr cn 3)) ol1))
+                                   (t (inf-blocks src end pn bn cn o1 ol1 lim cinfo-fl cx1 tab ft1 emp pb1)))))))
+                     (let* ((short-d (if (and (fx>= ndist 5) (fx<= ndist 8)) 32 0))
+                            (do-p2 (and (not small-dyn) (dyn-do-p2? fin rem-in prev-bout short-d cl)))
+                            ((t1 !u8-vec) (inf-dyn-build! lens nlen ndist cl cd cl-l cd-l small-dyn do-p2 tab emp))
+                            ((o1 !u8-vec) (inf-dyn-exec! src end p2a b2a c2a out olen lim t1 lens cl cd cinfo small-dyn short-d hw-bit))
+                            (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))
+                       (if (not (fx= rst 0))
+                         (put-err! o1 rst)
+                         (let* ((pn (u8-vec-u32-at o1 oc1)) (cn (u8-vec-u32-at o1 (fx+ oc1 4)))
+                                (bn (get-i64-le o1 (fx+ oc1 8))) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
+                                (cf1 (if (not (fx= (fxand rst-raw 128) 0)) (fxor cinfo-fl 8) cinfo-fl))
+                                (bout (fx- ol1 olen)) (pb1 (if (fx> bout 0) bout prev-bout)))
+                           (bind (ws cx1) (inf-finish-block cx ol1 olen t fin)
+                             (cond ((fx< ws 0) (put-err! o1 2))
+                                   ((fx= ws 1) (put-final! o1 (fx- pn (fxshr cn 3)) ol1))
+                                   (t (inf-blocks src end pn bn cn o1 ol1 lim cf1 cx1 t1 ftab emp pb1))))))))))))
             (t (put-err! out 5)))))))
 
   ;; Scans consecutive RFC 1951 stored blocks (BTYPE=0) from src[pos..end) under output cap lim and block budget dleft.
@@ -1526,7 +1550,7 @@
       (put-err! dst 4)
       (let (((o0 !u8-vec) (if (fx>= (u8-vec-len dst) 328) dst (u8-vec-make (clamp-icap (fx- end start) init-cap lim) 0)))
             (emp (u8-vec-make 0 0)))
-        (inf-blocks src end start 0 0 o0 0 lim cinfo cx (u8-vec-make 0 0) emp prev-bout))))
+        (inf-blocks src end start 0 0 o0 0 lim cinfo cx (u8-vec-make 0 0) (i32-vec-make 0 0) emp prev-bout))))
 
   ;; --- Public caller-reusable `-into!` decoders and encoders ---
 
@@ -1534,7 +1558,8 @@
   ;; rejects trailing bytes; on success only [0, deflate-into-len) is meaningful, bytes >= len may hold slack/trailer/stale data).
   (def deflate-decompress-into-ctx! ((src str) (start i64) (end i64) (dst !u8-vec) (max-out i64) (cx DeflateCtx)) -> !u8-vec
     (if (or (fx< start 0) (fx< end start) (fx> end (len src))) (put-err! dst 4)
-      (let* ((lim (clamp-limit max-out)) (hint (stream-init-hint-range src start end 1 lim))
+      (let* ((lim (clamp-limit max-out))
+             (hint (if (fx>= (u8-vec-len dst) 328) 0 (stream-init-hint-range src start end 1 lim)))
              ((o1 !u8-vec) (inflate-range-into-raw! src start end dst lim 7 cx hint -1))
              (n (deflate-into-len o1)))
         (if (or (fx< n 0) (fx= (into-end-pos o1) end)) o1 (put-err! o1 16)))))
@@ -1559,7 +1584,7 @@
     (let* ((n (len src)) (cinfo (zlib-hdr-check src 0 n)))
       (if (fx< cinfo 0) (put-err! dst (fx- 0 cinfo))
         (let* ((lim (clamp-limit max-out))
-               (hint (stream-init-hint-range src 2 n 4 lim))
+               (hint (if (fx>= (u8-vec-len dst) 328) 0 (stream-init-hint-range src 2 n 4 lim)))
                ((o1 !u8-vec) (inflate-range-into-raw! src 2 n dst lim cinfo cx hint -1))
                (olen (deflate-into-len o1)))
           (if (fx< olen 0) o1
