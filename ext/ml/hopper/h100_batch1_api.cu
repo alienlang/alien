@@ -45,7 +45,7 @@ int64_t alien_h100_swiglu_bwd_workspace_floats(int M, int H) {
 }
 
 int alien_h100_kvq_decode_pick_splits(int B, int Hkv, int max_blocks) {
-    if (B <= 0 || Hkv <= 0 || max_blocks <= 0) return 0;
+    if (B <= 0 || B > 65535 || Hkv <= 0 || Hkv > 65535 || max_blocks <= 0) return 0;
     int64_t cap = (int64_t)max_blocks * 16LL;
     int tkv = (cap > 2147483647LL) ? 2147483647 : (int)cap;
     return h100_pick_kvq_splits(B, Hkv, tkv);
@@ -87,13 +87,13 @@ int alien_h100_fp8_quant_tensor(
     float *out_amax, float *out_scale, float *out_inv_scale,
     int64_t n, void *stream) {
     if (n < 0) return (int)cudaErrorInvalidValue;
-    if (n == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(x, 16) || !h100_is_aligned(q, 16) ||
+    if (n > 0 && (!h100_is_aligned(x, 16) || !h100_is_aligned(q, 16) ||
         !h100_is_aligned(d_amax_bits, 4) || !h100_is_aligned(out_amax, 4) ||
-        !h100_is_aligned(out_scale, 4) || !h100_is_aligned(out_inv_scale, 4))
+        !h100_is_aligned(out_scale, 4) || !h100_is_aligned(out_inv_scale, 4)))
         return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (n == 0) return (int)cudaSuccess;
     cudaStream_t st = (cudaStream_t)stream;
     cudaError_t err = cudaMemsetAsync(d_amax_bits, 0, sizeof(uint32_t), st);
     if (err != cudaSuccess) return (int)err;
@@ -116,11 +116,11 @@ int alien_h100_fp8_quant_rowwise(
     const void *x, void *q, float *inv_scale,
     int M, int K, void *stream) {
     if (M < 0 || K <= 0) return (int)cudaErrorInvalidValue;
-    if (M == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(x, 2) || !q || !h100_is_aligned(inv_scale, 4))
+    if (M > 0 && (!h100_is_aligned(x, 2) || !q || !h100_is_aligned(inv_scale, 4)))
         return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (M == 0) return (int)cudaSuccess;
     cudaStream_t st = (cudaStream_t)stream;
     bool aligned = h100_is_aligned(x, 16) && h100_is_aligned(q, 8) && ((K & 7) == 0);
     if (aligned && K <= 1024) {
@@ -143,17 +143,19 @@ int alien_h100_fp8_quant_transpose(
     float *out_amax, float *out_scale, float *out_inv_scale,
     int M, int K, int write_q, void *stream) {
     if (M < 0 || K < 0) return (int)cudaErrorInvalidValue;
-    if (M == 0 || K == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(x, 16) || !h100_is_aligned(qt, 16) ||
-        !h100_is_aligned(d_amax_bits, 4) || !h100_is_aligned(out_amax, 4) ||
-        !h100_is_aligned(out_scale, 4) || !h100_is_aligned(out_inv_scale, 4))
-        return (int)cudaErrorInvalidValue;
-    if (write_q && !h100_is_aligned(q, 8)) return (int)cudaErrorInvalidValue;
+    if (M > 0 && K > 0) {
+        if (!h100_is_aligned(x, 16) || !h100_is_aligned(qt, 16) ||
+            !h100_is_aligned(d_amax_bits, 4) || !h100_is_aligned(out_amax, 4) ||
+            !h100_is_aligned(out_scale, 4) || !h100_is_aligned(out_inv_scale, 4))
+            return (int)cudaErrorInvalidValue;
+        if (write_q && !h100_is_aligned(q, 8)) return (int)cudaErrorInvalidValue;
+    }
     int64_t gx = ((int64_t)K + 63) / 64;
     int64_t gy = ((int64_t)M + 63) / 64;
     if (gx > 2147483647LL || gy > 65535LL) return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (M == 0 || K == 0) return (int)cudaSuccess;
     cudaStream_t st = (cudaStream_t)stream;
     int64_t n = (int64_t)M * (int64_t)K;
     cudaError_t err = cudaMemsetAsync(d_amax_bits, 0, sizeof(uint32_t), st);
@@ -182,11 +184,11 @@ int alien_h100_fp8_dequant(
     const void *q, const float *inv_scale, void *out,
     int64_t n, void *stream) {
     if (n < 0) return (int)cudaErrorInvalidValue;
-    if (n == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(q, 16) || !h100_is_aligned(inv_scale, 4) || !h100_is_aligned(out, 16))
+    if (n > 0 && (!h100_is_aligned(q, 16) || !h100_is_aligned(inv_scale, 4) || !h100_is_aligned(out, 16)))
         return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (n == 0) return (int)cudaSuccess;
     int64_t n16 = n >> 4;
     int64_t blks = (n16 > 0) ? ((n16 - 1) / 256 + 1) : 1;
     if (blks > 65535) blks = 65535;
@@ -216,7 +218,9 @@ int alien_h100_fp8_wgmma_gemm(
 
     constexpr int SMEM_BYTES = 4 * (128 * 128 + 256 * 128) + 128;
     uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << (unsigned)dev) : 0ULL;
-    if (!bit || (g_wgmma_smem_configured_mask.load(std::memory_order_acquire) & bit) == 0ULL) {
+    bool used_cache = (bit != 0ULL) &&
+                      ((g_wgmma_smem_configured_mask.load(std::memory_order_acquire) & bit) != 0ULL);
+    if (!used_cache) {
         err = cudaFuncSetAttribute(k_h100_fp8_wgmma_gemm,
                                    cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
         if (err != cudaSuccess) return (int)err;
@@ -226,7 +230,18 @@ int alien_h100_fp8_wgmma_gemm(
     int grid_x = (total_tiles < (int64_t)ALIEN_H100_SM_COUNT) ? (int)total_tiles : ALIEN_H100_SM_COUNT;
     k_h100_fp8_wgmma_gemm<<<grid_x, 384, SMEM_BYTES, (cudaStream_t)stream>>>(
         tmap_A, tmap_B, (__nv_bfloat16 *)C_bf16, scale_a, scale_b, M, N, K);
-    return (int)cudaGetLastError();
+    err = cudaGetLastError();
+    if (err == cudaErrorInvalidValue && used_cache) {
+        g_wgmma_smem_configured_mask.fetch_and(~bit, std::memory_order_acq_rel);
+        err = cudaFuncSetAttribute(k_h100_fp8_wgmma_gemm,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+        if (err != cudaSuccess) return (int)err;
+        g_wgmma_smem_configured_mask.fetch_or(bit, std::memory_order_release);
+        k_h100_fp8_wgmma_gemm<<<grid_x, 384, SMEM_BYTES, (cudaStream_t)stream>>>(
+            tmap_A, tmap_B, (__nv_bfloat16 *)C_bf16, scale_a, scale_b, M, N, K);
+        err = cudaGetLastError();
+    }
+    return (int)err;
 }
 
 /* Suite 3: Fused QKV + QK-RMSNorm + Half-Split RoPE Forward & Backward. */
@@ -241,16 +256,18 @@ int alien_h100_qkv_rope_fwd(
         return (int)cudaErrorInvalidValue;
     if (has_qkn != 0 && has_qkn != 1) return (int)cudaErrorInvalidValue;
     if (save_rstd != 0 && save_rstd != 1) return (int)cudaErrorInvalidValue;
-    if (n_tok == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(qkv, 16) || !h100_is_aligned(cos_tab, 16) || !h100_is_aligned(sin_tab, 16) ||
-        !h100_is_aligned(q_out, 16) || !h100_is_aligned(k_out, 16) || !h100_is_aligned(v_out, 16))
-        return (int)cudaErrorInvalidValue;
-    if (has_qkn && (!h100_is_aligned(wq, 2) || !h100_is_aligned(wk, 2)))
-        return (int)cudaErrorInvalidValue;
-    if (has_qkn && save_rstd && (!h100_is_aligned(q_rstd, 4) || !h100_is_aligned(k_rstd, 4)))
-        return (int)cudaErrorInvalidValue;
+    if (n_tok > 0) {
+        if (!h100_is_aligned(qkv, 16) || !h100_is_aligned(cos_tab, 16) || !h100_is_aligned(sin_tab, 16) ||
+            !h100_is_aligned(q_out, 16) || !h100_is_aligned(k_out, 16) || !h100_is_aligned(v_out, 16))
+            return (int)cudaErrorInvalidValue;
+        if (has_qkn && (!h100_is_aligned(wq, 2) || !h100_is_aligned(wk, 2)))
+            return (int)cudaErrorInvalidValue;
+        if (has_qkn && save_rstd && (!h100_is_aligned(q_rstd, 4) || !h100_is_aligned(k_rstd, 4)))
+            return (int)cudaErrorInvalidValue;
+    }
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (n_tok == 0) return (int)cudaSuccess;
     return (int)h100_launch_qkv_rope_fwd(
         (const __nv_bfloat16 *)qkv, cos_tab, sin_tab,
         (const __nv_bfloat16 *)wq, (const __nv_bfloat16 *)wk,
@@ -303,12 +320,14 @@ int alien_h100_swiglu_fwd(
     if (M < 0 || H <= 0 || (H & 7) != 0 || act < 0 || act > 2)
         return (int)cudaErrorInvalidValue;
     if (has_bias != 0 && has_bias != 1) return (int)cudaErrorInvalidValue;
-    if (M == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(gu, 16) || !h100_is_aligned(y, 16))
-        return (int)cudaErrorInvalidValue;
-    if (has_bias && !h100_is_aligned(bias, 16)) return (int)cudaErrorInvalidValue;
+    if (M > 0) {
+        if (!h100_is_aligned(gu, 16) || !h100_is_aligned(y, 16))
+            return (int)cudaErrorInvalidValue;
+        if (has_bias && !h100_is_aligned(bias, 16)) return (int)cudaErrorInvalidValue;
+    }
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (M == 0) return (int)cudaSuccess;
     return (int)h100_launch_swiglu_fwd(
         (const __nv_bfloat16 *)gu, (const __nv_bfloat16 *)bias, (__nv_bfloat16 *)y,
         M, H, act, has_bias != 0, (cudaStream_t)stream);
@@ -348,17 +367,17 @@ int alien_h100_kvq_write(
     int n_tok, int Hkv, int page_size, int num_pages, int is_fp8, void *stream) {
     if (n_tok < 0 || Hkv <= 0 || page_size != 16 || num_pages <= 0)
         return (int)cudaErrorInvalidValue;
-    if (n_tok == 0) return (int)cudaSuccess;
-    if (!h100_is_aligned(k_new, 4) || !h100_is_aligned(v_new, 4) ||
+    if (n_tok > 0 && (!h100_is_aligned(k_new, 4) || !h100_is_aligned(v_new, 4) ||
         !h100_is_aligned(k_cache, 4) || !h100_is_aligned(v_cache, 4) ||
         !h100_is_aligned(k_scales, 4) || !h100_is_aligned(v_scales, 4) ||
-        !h100_is_aligned(slot_mapping, 4))
+        !h100_is_aligned(slot_mapping, 4)))
         return (int)cudaErrorInvalidValue;
     int64_t total_pairs = (int64_t)n_tok * (int64_t)Hkv;
     int64_t blks64 = (total_pairs + 7) / 8;
     if (blks64 > 2147483647LL) return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();
     if (arch_err != cudaSuccess) return (int)arch_err;
+    if (n_tok == 0) return (int)cudaSuccess;
     int blks = (int)blks64;
     if (is_fp8) {
         k_h100_kvq_write_paged<true><<<blks, 256, 0, (cudaStream_t)stream>>>(
@@ -392,6 +411,7 @@ int alien_h100_kvq_decode(
         return (int)cudaErrorInvalidValue;
     if ((Hq % Hkv) != 0 || (Hq / Hkv) > 8)
         return (int)cudaErrorInvalidValue;
+    if (S < 0 || S > 256) return (int)cudaErrorInvalidValue;
     int use_s = (S > 0) ? S : alien_h100_kvq_decode_pick_splits(B, Hkv, max_blocks);
     if (use_s <= 0 || use_s > 256) return (int)cudaErrorInvalidValue;
     cudaError_t arch_err = h100_check_sm90a_device();

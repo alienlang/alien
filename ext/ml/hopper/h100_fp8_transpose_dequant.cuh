@@ -123,7 +123,7 @@ k_h100_fp8_dequant_bf16(const __nv_fp8_e4m3 *__restrict__ q,
         h100_st_cs_v4(&o4[2 * idx + 0], o0);
         h100_st_cs_v4(&o4[2 * idx + 1], o1);
     }
-    if (blockIdx.x == 0 && threadIdx.x < (int)(n & 15)) {
+    if (blockIdx.x == 0 && threadIdx.x < (unsigned)(n & 15)) {
         int64_t pos = (n16 << 4) + threadIdx.x;
         uint16_t ep = (uint16_t)reinterpret_cast<const uint8_t *>(q)[pos];
         uint32_t h0 = h100_cvt_e4m3x2_to_f16x2(ep);

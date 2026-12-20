@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #define ALIEN_H100_SM_COUNT 132
 
@@ -35,38 +36,59 @@ static inline cudaError_t h100_check_sm90a_device(int *out_dev = nullptr) {
     if (err != cudaSuccess) return err;
     if (maj != 9 || min != 0) return cudaErrorNotSupported;
     if (out_dev) *out_dev = dev;
+    (void)cudaGetLastError();
     return cudaSuccess;
 }
 
 /* Streaming 128-bit and 64-bit global stores (evict-first / cache-streaming) to protect H100 50MB L2. */
 __device__ __forceinline__ void h100_st_cs_v4(void *dst, uint4 v) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    memcpy(dst, &v, sizeof(v));
+#endif
 }
 
 __device__ __forceinline__ void h100_st_cs_v2(void *dst, uint2 v) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
                  :: "l"(dst), "r"(v.x), "r"(v.y) : "memory");
+#else
+    memcpy(dst, &v, sizeof(v));
+#endif
 }
 
 __device__ __forceinline__ uint4 h100_ld_nc_v4(const void *src) {
     uint4 v;
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src) : "memory");
+#else
+    memcpy(&v, src, sizeof(v));
+#endif
     return v;
 }
 
 __device__ __forceinline__ uint4 h100_ld_ca_v4(const void *src) {
     uint4 v;
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src) : "memory");
+#else
+    memcpy(&v, src, sizeof(v));
+#endif
     return v;
 }
 
 __device__ __forceinline__ uint2 h100_ld_nc_v2(const void *src) {
     uint2 v;
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];"
                  : "=r"(v.x), "=r"(v.y) : "l"(src) : "memory");
+#else
+    memcpy(&v, src, sizeof(v));
+#endif
     return v;
 }
 
@@ -83,17 +105,26 @@ __device__ __forceinline__ float h100_tanh_approx(float x) {
 
 /* Fast base-2 exp approximation for softmax / SiLU. */
 __device__ __forceinline__ float h100_exp2_approx(float x) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
+#else
+    return exp2f(x);
+#endif
 }
 
 __device__ __forceinline__ float h100_rcp_approx(float x) {
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
     float y;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
+#else
+    return 1.0f / x;
+#endif
 }
 
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
 /* Shared-memory ldmatrix helpers with explicit memory dependency clobbers. */
 __device__ __forceinline__ void h100_ldmatrix_x4_sm(
     uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, uint32_t addr) {
@@ -119,6 +150,7 @@ __device__ __forceinline__ void h100_mma_m16n8k16_bf16_sm(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
+#endif
 
 /* Native Hopper hardware FP8 E4M3FN conversion: 2x f32 -> 2x e4m3 packed in uint16_t. */
 __device__ __forceinline__ uint16_t h100_cvt_f32x2_to_e4m3x2(float f0, float f1) {
@@ -147,6 +179,7 @@ __device__ __forceinline__ uint32_t h100_cvt_e4m3x2_to_f16x2(uint16_t e) {
 #endif
 }
 
+#if !defined(ALIEN_H100_MOCK_CUDA_RUNTIME_H)
 /* Bit-exact 5-instruction signed INT8x4 (packed uint32_t) -> 2x FP16x2 (lo, hi) using IEEE magic bias 0x6400. */
 __device__ __forceinline__ void h100_cvt_i8x4_to_f16x4(uint32_t w, uint32_t &h01, uint32_t &h23) {
     uint32_t u = w ^ 0x80808080u;
@@ -171,6 +204,7 @@ template <int N>
 __device__ __forceinline__ void h100_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
+#endif
 
 /* Hopper sm_90a Mbarrier + 1D/2D TMA + WGMMA helpers. */
 #if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM90_ALL)
