@@ -197,22 +197,25 @@
   (def u8-to-i64-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
     (u8-to-i64-loop b out base 0 (fx- cnt 3) cnt))
 
-  ;; 4x-unrolled copy from f64-vec src[0..cnt) into out[base..base+cnt) (#505 loop-BCE on out).
-  (def- copy-f64-into ((src f64-vec) (out !f64-vec) (base i64) (k i64) (cnt4 i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt4)
-      (if (fx>= k cnt) out
-        (copy-f64-into src (put out (fx+ base k) (f64-vec-ref src k)) base (fx+ k 1) cnt4 cnt))
-      (let* ((o (fx+ base k))
-             ((v0 !f64-vec) (put out o (f64-vec-ref src k)))
-             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref src (fx+ k 1))))
-             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref src (fx+ k 2)))))
-        (copy-f64-into src (put v2 (fx+ o 3) (f64-vec-ref src (fx+ k 3))) base (fx+ k 4) cnt4 cnt))))
+  ;; Loads one IEEE-754 DOUBLE directly from borrowed &u8-vec b at offset p without temporary vector allocation.
+  (defmacro u8-f64-at (b p)
+    `(bits->f64 (u64-or (u64 (u8-vec-u32-at ,b ,p)) (u64-shl (u64 (u8-vec-u32-at ,b (fx+ ,p 4))) 32))))
 
-  ;; Copies cnt little-endian DOUBLE values from u8-vec b[0..8*cnt) into out[base..base+cnt) via AVX2 bytes-to-f64-vec.
-  (def u8-to-f64-into! ((b u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
-    (if (fx= cnt 0) out
-      (let ((tmp (bytes-to-f64-vec b 0 cnt)))
-        (copy-f64-into tmp out base 0 (fx- cnt 3) cnt))))
+  ;; Scalar tail for copying DOUBLE values from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
+  (def- u8-to-f64-tail ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt) out
+      (u8-to-f64-tail b (put out (fx+ base k) (u8-f64-at b (fxshl k 3))) base (fx+ k 1) cnt)))
+
+  ;; 2x-unrolled DOUBLE fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero temp alloc!).
+  (def- u8-to-f64-loop ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt2 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt2) (u8-to-f64-tail b out base k cnt)
+      (let* ((p (fxshl k 3)) (o (fx+ base k))
+             ((v0 !f64-vec) (put out o (u8-f64-at b p))))
+        (u8-to-f64-loop b (put v0 (fx+ o 1) (u8-f64-at b (fx+ p 8))) base (fx+ k 2) cnt2 cnt))))
+
+  ;; Copies cnt little-endian DOUBLE values directly from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
+  (def u8-to-f64-into! ((b &u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
+    (u8-to-f64-loop b out base 0 (fx- cnt 1) cnt))
 
   ;; Fills cnt dense INT64 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
   (def str-to-i64-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
