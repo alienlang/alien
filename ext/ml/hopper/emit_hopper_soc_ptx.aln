@@ -1,0 +1,37 @@
+;;; ext/ml/hopper/emit_hopper_soc_ptx.aln -- Build-time & CLI driver for Pure-Alien Hopper sm_90a PTX.
+;;;
+;;; Generates Hopper sm_90a PTX (RMSNorm, Grouped GEMM BF16/FP8, FA3 BF16/FP8) directly from
+;;; Pure-Alien emitters in lib/ml/cuda_hopper_sm90a_isa.aln + ext/ml/hopper/hopper_*.aln with
+;;; zero nvcc dependency and zero checked-in PTX dumps.
+;;; Usage:
+;;;   alien-run --lib-dir lib ext/ml/hopper/emit_hopper_soc_ptx.aln --emit-c OUT.c
+;;;   alien-run --lib-dir lib ext/ml/hopper/emit_hopper_soc_ptx.aln --emit-ptx DIR
+
+(import hopper_soc :as hsoc)
+(import sh :as sh)
+
+;; Writes content atomically only when changed, preserving mtime on no-op rebuilds.
+(def- write-if-changed ((path str) (content str)) -> bool (!fs !fs-ro !try)
+  (let ((cur (sh/read-file-or path nil)))
+    (if (and (stringp cur) (equal cur content))
+      t
+      (sh/write-atomic path content 420))))
+
+;; CLI entrypoint supporting --emit-c PATH and --emit-ptx DIR.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (length args) 2) (equal (car args) "--emit-c"))
+       (if (write-if-changed (car (cdr args)) (hsoc/hopper-soc-c-overlay))
+         0
+         (progn (print-err "emit_hopper_soc_ptx: failed writing C overlay") 1)))
+      ((and (fx= (length args) 2) (equal (car args) "--emit-ptx"))
+       (let ((dir (car (cdr args))))
+         (sh/mkdir-p dir)
+         (if (and (write-if-changed (sh/path-join dir "rms_sm90a.ptx") (hsoc/hopper-soc-rms-ptx))
+                  (write-if-changed (sh/path-join dir "sm90a.ptx") (hsoc/hopper-soc-sm90a-ptx)))
+           0
+           (progn (print-err "emit_hopper_soc_ptx: failed writing PTX files") 1))))
+      (t
+       (print-err "usage: emit_hopper_soc_ptx.aln (--emit-c PATH | --emit-ptx DIR)")
+       1))))
