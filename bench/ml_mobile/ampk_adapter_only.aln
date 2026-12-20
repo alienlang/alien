@@ -1,0 +1,27 @@
+;;; bench/ml_mobile/ampk_adapter_only.aln -- Engine-free baseline entrypoint for the unified AMPK timing
+;;; adapter (compiled via `-Os`, linked only against bench/ml_mobile/ampk_bench_driver.c -DAMPK_ADAPTER_ONLY,
+;;; zero libampk.a symbols). Per docs/ALIEN-ML-MOBILE-DESIGN.md Section 11.2, this adapter-only build is
+;;; measured on every platform and its whole-process peaks are reported beside each engine's whole-process
+;;; peaks (nothing is subtracted). On Linux x86-64 (-Os), compared to the retired C baseline linked with
+;;; `-lm -pthread`, the Alien runtime adds ~8 KiB rss_anon_swap and ~72 KiB rss_file (~80 KiB vm_hwm total
+;;; resident HWM; vs the non-`-lm` retired C test build, ~16 KiB rss_anon_swap and ~392 KiB vm_hwm mainly
+;;; from `libm.so`). Stripped `-Os` sizes are ~82 KB adapter-only and ~345 KB full driver (vs ~179 KB C11),
+;;; while shipping libampk.a and ampk.wasm binary sizes remain 0 B changed.
+
+(import ampk_bench_mem :as bm)
+
+;; Shared implementation emitting adapter_only memory baseline JSON with engine_linked=false.
+(def run-adapter-only () -> i64 (!io !ffi)
+  (let ((ms (bm/snap-mem)))
+    (if (= ms 0)
+      1
+      (let ((mj (bm/mem-json-str ms "\"point_sample_end\"")))
+        (bm/xfree ms)
+        (print (bytes-concat (list "{\"adapter\":\"ampk\",\"mode\":\"adapter_only\",\"engine_linked\":false,\"mem\":" mj "}")))
+        0))))
+
+;; C-ABI library entrypoint for iOS library-mode targets (aarch64-apple-ios / aarch64-apple-ios-sim).
+(export-c "ampk_bench_adapter_only_run" run-adapter-only () -> i32 :on-error 1)
+
+;; Executable entrypoint on Linux, Android, and macOS.
+(def main () -> i64 (!io !ffi) (run-adapter-only))
