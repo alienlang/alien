@@ -131,6 +131,13 @@ def readSleb32Aux (bt : ByteTree) (pos lim shift : Nat) (acc : Int) : Nat → Op
 def readSleb32 (bt : ByteTree) (pos lim : Nat) : Option (Int × Nat) :=
   readSleb32Aux bt pos lim 0 0 5
 
+/-- Read Wasm 2.0 blocktype: negative tags (`0x40` / valtypes) MUST be a single byte;
+    multi-byte encodings MUST be non-negative type indices. -/
+def readBlockType (bt : ByteTree) (pos lim : Nat) : Option (Int × Nat) :=
+  match readSleb32 bt pos lim with
+  | some (v, p1) => if v < 0 && p1 != pos + 1 then none else some (v, p1)
+  | none => none
+
 /-- Strict 10-byte SLEB64 decoder with canonical 10th-byte sign-extension bit check. -/
 def readSleb64Aux (bt : ByteTree) (pos lim shift : Nat) (acc : Int) : Nat → Option (Int × Nat)
   | 0 => none
@@ -211,6 +218,7 @@ structure WasmModuleIndex where
   funcTypes : List Nat
   numTables : Nat := 0
   tableInitLimit : Nat
+  numMems : Nat := 0
   memInitPages : Nat
   tags : List Nat
   globals : List WasmGlobalDesc
@@ -272,7 +280,7 @@ def parseUlebListAux (bt : ByteTree) (pos lim : Nat) (acc : List Nat) : Nat → 
       | none => none
       | some (v, p1) => parseUlebListAux bt p1 lim (v :: acc) n
 
-def parseTagsAux (bt : ByteTree) (pos lim nTypes : Nat) (acc : List Nat) : Nat → Option (List Nat)
+def parseTagsAux (bt : ByteTree) (pos lim : Nat) (typesArr : Array WasmFuncType) (acc : List Nat) : Nat → Option (List Nat)
   | 0 => if pos == lim then some acc.reverse else none
   | n + 1 =>
       if pos ≥ lim || (bt.getByteD pos).toNat != 0x00 then none
@@ -280,7 +288,9 @@ def parseTagsAux (bt : ByteTree) (pos lim nTypes : Nat) (acc : List Nat) : Nat �
         match readUleb bt (pos + 1) lim with
         | none => none
         | some (tidx, p1) =>
-            if tidx < nTypes then parseTagsAux bt p1 lim nTypes (tidx :: acc) n else none
+            match typesArr[tidx]? with
+            | some ft => if ft.rets.isEmpty then parseTagsAux bt p1 lim typesArr (tidx :: acc) n else none
+            | none => none
 
 def parseConstExpr (bt : ByteTree) (pos lim : Nat) : Option (Nat × Int × Nat) :=
   if pos ≥ lim then none
@@ -364,10 +374,10 @@ def parseCodesAux (bt : ByteTree) (pos lim : Nat) (acc : List WasmCodeSlice) : N
           if p1 + blen > lim || blen == 0 then none
           else parseCodesAux bt (p1 + blen) lim ({ bodyStart := p1, bodyLen := blen } :: acc) n
 
-def parseDatasAux (bt : ByteTree) (pos lim memBytes : Nat) (acc : List WasmDataSeg) : Nat → Option (List WasmDataSeg)
+def parseDatasAux (bt : ByteTree) (pos lim numMems memBytes : Nat) (acc : List WasmDataSeg) : Nat → Option (List WasmDataSeg)
   | 0 => if pos == lim then some acc.reverse else none
   | n + 1 =>
-      if memBytes == 0 then none
+      if numMems == 0 || memBytes == 0 then none
       else
         match readUleb bt pos lim with
         | some (0, p1) =>
@@ -381,7 +391,7 @@ def parseDatasAux (bt : ByteTree) (pos lim memBytes : Nat) (acc : List WasmDataS
                   | none => none
                   | some (dlen, p3) =>
                       if p3 + dlen > lim || off + dlen > memBytes then none
-                      else parseDatasAux bt (p3 + dlen) lim memBytes ({ memOff := off, dataStart := p3, dataLen := dlen } :: acc) n
+                      else parseDatasAux bt (p3 + dlen) lim numMems memBytes ({ memOff := off, dataStart := p3, dataLen := dlen } :: acc) n
         | _ => none
 
 def parseSectionsLoop (bt : ByteTree) (totalLen : Nat) :
@@ -408,7 +418,11 @@ def parseSectionsLoop (bt : ByteTree) (totalLen : Nat) :
             let sEnd := sStart + slen
             if sEnd > totalLen then none
             else if sid == 0 then
-              parseSectionsLoop bt totalLen fuel sEnd prevRank idx
+              match readUleb bt sStart sEnd with
+              | some (nlen, np) =>
+                  if np + nlen ≤ sEnd then parseSectionsLoop bt totalLen fuel sEnd prevRank idx
+                  else none
+              | none => none
             else
               match wasmSectionRank sid with
               | none => none
@@ -476,14 +490,14 @@ def parseSectionsLoop (bt : ByteTree) (totalLen : Nat) :
                                       | some (mMax, p3) => mMin ≤ mMax && mMax ≤ 65536 && p3 == sEnd
                                       | none => false
                                     else false
-                                  if okEnd then parseSectionsLoop bt totalLen fuel sEnd rank { idx with memInitPages := mMin }
+                                  if okEnd then parseSectionsLoop bt totalLen fuel sEnd rank { idx with numMems := 1, memInitPages := mMin }
                                   else none
                               | none => none
                         | _ => none
-                    | 13 => -- Section 13 (Tag): strictly parse & validate attribute=0 and typeIdx!
+                    | 13 => -- Section 13 (Tag): strictly parse & validate attribute=0, typeIdx, and empty results!
                         match readUleb bt sStart sEnd with
                         | some (cnt, p1) =>
-                            match parseTagsAux bt p1 sEnd idx.types.length [] cnt with
+                            match parseTagsAux bt p1 sEnd idx.types.toArray [] cnt with
                             | some tgs => parseSectionsLoop bt totalLen fuel sEnd rank { idx with tags := tgs }
                             | none => none
                         | none => none
@@ -525,7 +539,7 @@ def parseSectionsLoop (bt : ByteTree) (totalLen : Nat) :
                     | 11 =>
                         match readUleb bt sStart sEnd with
                         | some (cnt, p1) =>
-                            match parseDatasAux bt p1 sEnd (idx.memInitPages * 65536) [] cnt with
+                            match parseDatasAux bt p1 sEnd idx.numMems (idx.memInitPages * 65536) [] cnt with
                             | some ds => parseSectionsLoop bt totalLen fuel sEnd rank { idx with datas := ds }
                             | none => none
                         | none => none
@@ -578,7 +592,7 @@ inductive WasmInst where
   | localTee : Nat → WasmInst
   | globalGet : Nat → WasmInst
   | globalSet : Nat → WasmInst
-  | tableOp : Nat → WasmInst
+  | tableOp : Nat → Nat → Nat → WasmInst
   | memLoad : Nat → Nat → Nat → WasmInst
   | memStore : Nat → Nat → Nat → WasmInst
   | memSize
@@ -694,21 +708,21 @@ def decodeInstsLoop (bt : ByteTree) (lim : Nat) (allowIndirect : Bool) :
         | 0x00 => decodeInstsLoop bt lim allowIndirect fuel p depth (.wasmTrap :: acc)
         | 0x01 => decodeInstsLoop bt lim allowIndirect fuel p depth (.nop :: acc)
         | 0x02 =>
-            match readSleb32 bt p lim with
+            match readBlockType bt p lim with
             | some (btv, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 (depth + 1) (.block btv :: acc)
             | none => none
         | 0x03 =>
-            match readSleb32 bt p lim with
+            match readBlockType bt p lim with
             | some (btv, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 (depth + 1) (.loop btv :: acc)
             | none => none
         | 0x04 =>
-            match readSleb32 bt p lim with
+            match readBlockType bt p lim with
             | some (btv, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 (depth + 1) (.ifOp btv :: acc)
             | none => none
         | 0x05 =>
             if depth < 2 then none else decodeInstsLoop bt lim allowIndirect fuel p depth (.elseOp :: acc)
         | 0x06 =>
-            match readSleb32 bt p lim with
+            match readBlockType bt p lim with
             | some (btv, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 (depth + 1) (.tryOp btv :: acc)
             | none => none
         | 0x07 =>
@@ -808,7 +822,7 @@ def decodeInstsLoop (bt : ByteTree) (lim : Nat) (allowIndirect : Bool) :
         | 0x25 | 0x26 => -- table.get / table.set: forbidden in direct-only user bodies!
             if !allowIndirect then none
             else match readUleb bt p lim with
-              | some (_, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 depth (.tableOp op :: acc)
+              | some (tidx, p1) => decodeInstsLoop bt lim allowIndirect fuel p1 depth (.tableOp op tidx 0 :: acc)
               | none => none
         | 0x3f =>
             if p < lim && (bt.getByteD p).toNat == 0 then decodeInstsLoop bt lim allowIndirect fuel (p + 1) depth (.memSize :: acc)
@@ -843,12 +857,12 @@ def decodeInstsLoop (bt : ByteTree) (lim : Nat) (allowIndirect : Bool) :
                 else if allowIndirect && (0x0c ≤ subOp && subOp ≤ 0x11) then
                   -- table.init/elem.drop/table.copy/table.grow/table.size/table.fill (allowed only in skipped runtime)
                   match readUleb bt p1 lim with
-                  | some (_, p2) =>
+                  | some (i1, p2) =>
                       if subOp == 0x0c || subOp == 0x0e then
                         match readUleb bt p2 lim with
-                        | some (_, p3) => decodeInstsLoop bt lim allowIndirect fuel p3 depth (.tableOp subOp :: acc)
+                        | some (i2, p3) => decodeInstsLoop bt lim allowIndirect fuel p3 depth (.tableOp subOp i1 i2 :: acc)
                         | none => none
-                      else decodeInstsLoop bt lim allowIndirect fuel p2 depth (.tableOp subOp :: acc)
+                      else decodeInstsLoop bt lim allowIndirect fuel p2 depth (.tableOp subOp i1 0 :: acc)
                   | none => none
                 else none
             | none => none
@@ -1101,6 +1115,7 @@ structure WasmValFrame where
   savedPoly : Bool
   hasElse : Bool := false
   inCatch : Bool := false
+  hasCatchAll : Bool := false
   deriving Repr, BEq
 
 def wasmLabelTypes (fr : WasmValFrame) : List Nat :=
@@ -1149,7 +1164,7 @@ def wasmSimdSig (sub : Nat) : Option (List Nat × List Nat) :=
     keeps `topFr` in a register (O(1) on 90%+ of instructions, ZERO Array push/pop in kernel `whnf`!) and stores
     enclosing frames `0..depth-1` in `NatMap WasmValFrame` (`O(1)` at `d=0`, `O(log D)` at `d>0`, `O(1)` sig-ID `br_table`!). -/
 def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array Nat) (funcTypesArr : Array Nat)
-    (globalsArr : Array WasmGlobalDesc) (tagsArr : Array Nat) (numTables : Nat)
+    (globalsArr : Array WasmGlobalDesc) (tagsArr : Array Nat) (numTables numMems numElems : Nat)
     (ft : WasmFuncType) (fnRetSigId : Nat) (b : WasmFuncBody) : Bool :=
   let localsArr : Array Nat := (ft.params ++ b.localTypes).toArray
   let nFuncs := funcTypesArr.size
@@ -1203,7 +1218,8 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
             | some (_, stk1) =>
                 match popOneVal poly stk1 0 with
                 | some (t2, stk2) =>
-                    match popOneVal poly stk2 t2 with
+                    if t2 == 0x70 || t2 == 0x6f then false
+                    else match popOneVal poly stk2 t2 with
                     | some (t1, stk3) => go (t1 :: stk3) poly fr depth frs rest
                     | none => false
                 | none => false
@@ -1216,20 +1232,25 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
                 | none => false
             | _ => false
         | .memLoad op _ _ =>
-            match wasmLoadRetType op, popOneVal poly stk 0x7f with
+            if numMems == 0 then false
+            else match wasmLoadRetType op, popOneVal poly stk 0x7f with
             | some rt, some (_, stk') => go (rt :: stk') poly fr depth frs rest
             | _, _ => false
         | .memStore op _ _ =>
-            match wasmStoreValType op >>= (fun vt => popTypes poly stk [0x7f, vt]) with
+            if numMems == 0 then false
+            else match wasmStoreValType op >>= (fun vt => popTypes poly stk [0x7f, vt]) with
             | some stk' => go stk' poly fr depth frs rest
             | none => false
-        | .memSize => go (0x7f :: stk) poly fr depth frs rest
+        | .memSize =>
+            if numMems == 0 then false else go (0x7f :: stk) poly fr depth frs rest
         | .memGrow =>
-            match popOneVal poly stk 0x7f with
+            if numMems == 0 then false
+            else match popOneVal poly stk 0x7f with
             | some (_, stk') => go (0x7f :: stk') poly fr depth frs rest
             | none => false
         | .memCopy | .memFill =>
-            match popTypes poly stk [0x7f, 0x7f, 0x7f] with
+            if numMems == 0 then false
+            else match popTypes poly stk [0x7f, 0x7f, 0x7f] with
             | some stk' => go stk' poly fr depth frs rest
             | none => false
         | .arithOp op =>
@@ -1240,7 +1261,8 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
                 | none => false
             | none => false
         | .simdOp sub =>
-            match wasmSimdSig sub with
+            if (sub ≤ 11 || (84 ≤ sub && sub ≤ 93)) && numMems == 0 then false
+            else match wasmSimdSig sub with
             | some (ps, rs) =>
                 match popTypes poly stk ps with
                 | some stk' => go (pushTypes stk' rs) poly fr depth frs rest
@@ -1326,14 +1348,14 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
                 | none => false
             | none => false
         | .catchOp t =>
-            if fr.kind != 4 then false
+            if fr.kind != 4 || fr.hasCatchAll then false
             else match tagsArr[t]? >>= (fun ti => typesArr[ti]?), popTypes poly stk fr.rets with
               | some tft, some [] => go (pushTypes [] tft.params) false { fr with inCatch := true } depth frs rest
               | _, _ => false
         | .catchAll =>
-            if fr.kind != 4 then false
+            if fr.kind != 4 || fr.hasCatchAll then false
             else match popTypes poly stk fr.rets with
-              | some [] => go [] false { fr with inCatch := true } depth frs rest
+              | some [] => go [] false { fr with inCatch := true, hasCatchAll := true } depth frs rest
               | _ => false
         | .throwOp t =>
             match tagsArr[t]? >>= (fun ti => typesArr[ti]?) with
@@ -1347,7 +1369,7 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
             | some tfr => if tfr.kind == 4 && tfr.inCatch then go [] true fr depth frs rest else false
             | none => false
         | .delegateOp d =>
-            if fr.kind != 4 || d ≥ depth then false
+            if fr.kind != 4 || fr.inCatch || fr.hasCatchAll || d ≥ depth then false
             else match popTypes poly stk fr.rets with
               | some [] =>
                   if depth == 0 then false
@@ -1389,9 +1411,17 @@ def checkWasmBodyTyped (typesArr : Array WasmFuncType) (pSigIds rSigIds : Array 
                     | some pfr => go (pushTypes fr.savedStk fr.rets) fr.savedPoly pfr (depth - 1) frs rest
                     | none => false
               | _ => false
-        | .tableOp op =>
-            let sig? : Option (List Nat × List Nat) :=
+        | .tableOp op idx1 idx2 =>
+            let idxOk : Bool :=
               match op with
+              | 0x25 | 0x26 | 0x0f | 0x10 | 0x11 => idx1 < numTables
+              | 0x0c => idx1 < numElems && idx2 < numTables
+              | 0x0d => idx1 < numElems
+              | 0x0e => idx1 < numTables && idx2 < numTables
+              | _ => false
+            let sig? : Option (List Nat × List Nat) :=
+              if !idxOk then none
+              else match op with
               | 0x25 => some ([0x7f], [0x70])
               | 0x26 => some ([0x7f, 0x70], [])
               | 0x0c | 0x0e => some ([0x7f, 0x7f, 0x7f], [])
@@ -1418,6 +1448,7 @@ def validateWasmModuleFull (bt : ByteTree) (totalLen : Nat) : Bool :=
       let funcTypesArr := idx.funcTypes.toArray
       let globalsArr := idx.globals.toArray
       let tagsArr := idx.tags.toArray
+      let numElems := idx.elems.length
       let expNamesOk :=
         let rec goUniq (seen : TvStrMap Unit) : List WasmExportDesc → Bool
           | [] => true
@@ -1430,7 +1461,7 @@ def validateWasmModuleFull (bt : ByteTree) (totalLen : Nat) : Bool :=
         match e.kind with
         | 0 => e.idx < funcTypesArr.size
         | 1 => e.idx < idx.numTables
-        | 2 => e.idx == 0 && idx.memInitPages > 0
+        | 2 => e.idx < idx.numMems
         | 3 => e.idx < globalsArr.size
         | _ => false)
       let rec checkCodes (i : Nat) (cs : List WasmCodeSlice) : Bool :=
@@ -1441,7 +1472,7 @@ def validateWasmModuleFull (bt : ByteTree) (totalLen : Nat) : Bool :=
             | some ti =>
                 match typesArr[ti]?, rSigIds[ti]?, decodeWasmFuncBodyAny bt sl with
                 | some ft, some rSig, some body =>
-                    checkWasmBodyTyped typesArr pSigIds rSigIds funcTypesArr globalsArr tagsArr idx.numTables ft rSig body &&
+                    checkWasmBodyTyped typesArr pSigIds rSigIds funcTypesArr globalsArr tagsArr idx.numTables idx.numMems numElems ft rSig body &&
                     checkCodes (i + 1) rest
                 | _, _, _ => false
             | none => false
