@@ -25,8 +25,8 @@ uint32_t a64_blk_admit_request(uint32_t src_dom, uint16_t op, uint32_t lba) {
 }
 
 #ifndef A64_USER_UNIT_TEST
-static uint64_t g_blk_ops_ok = 0ULL;
-static uint64_t g_blk_ops_err = 0ULL;
+static uint64_t g_blk_ops_ok __attribute__((used)) = 0ULL;
+static uint64_t g_blk_ops_err __attribute__((used)) = 0ULL;
 
 static int64_t blk_exec_io(uint64_t blk_op, uint64_t sector, uint64_t buf_va) {
   int64_t rc = u_sys_blk_io(0ULL, blk_op, sector, buf_va);
@@ -132,6 +132,8 @@ int main(void) {
                                            : (uint32_t)A64_OUTCOME_INDETERMINATE;
       blk_send_reply(src_dom, a64_ipc_pack_rep(op, CAP_ERR_DEV_FAULT, oc, 0U), rx_page_va);
     }
+    (void)g_blk_ops_ok;
+    (void)g_blk_ops_err;
   }
 }
 #endif

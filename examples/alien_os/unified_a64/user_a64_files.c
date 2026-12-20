@@ -222,8 +222,8 @@ uint32_t a64_files_aoskblk1_check(const uint8_t *sec, uint32_t sec_len,
 }
 
 /* ---- Files-owned live metadata, per-domain (dom_id, dom_gen) IFC policy & store-fence state ---- */
-static uint64_t g_fs_req_ok = 0ULL;
-static uint64_t g_fs_req_deny = 0ULL;
+static uint64_t g_fs_req_ok __attribute__((used)) = 0ULL;
+static uint64_t g_fs_req_deny __attribute__((used)) = 0ULL;
 static uint32_t g_fs_mounted = 0U;
 static uint32_t g_fs_store_fenced = 1U;
 static uint64_t g_fs_active_fresh_gen = 0ULL;
@@ -390,6 +390,8 @@ static uint32_t files_finish_reply(uint16_t op, uint32_t err, uint32_t outcome,
   } else {
     g_fs_req_deny++;
   }
+  (void)g_fs_req_ok;
+  (void)g_fs_req_deny;
   if (out_rep != NULL) {
     *out_rep = a64_ipc_pack_rep(op, (uint16_t)err, outcome, val24);
   }
