@@ -1,0 +1,1347 @@
+#!/usr/bin/env alien-run
+;;; tests/web/slice_w_host_test.aln -- Slice W Part 2 browser-host suite (Pure-Alien orchestrator & assertions).
+;;; Verifies all 87 golden_ui_v1_vectors.json vectors, protocol codecs, 4-phase host transactions, recovery,
+;;; 3-in-10s breaker, poisoning discard, gesture ledger & cancel handoff, native widgets & services, modal history,
+;;; LazyList scroll, WAAPI animations, text measurement, keyed AMDV v2 dev client, sw.js state machine,
+;;; wave16b/22b/24b/25c/26d/scroll-polish regressions, and all static CSP/hygiene/24 KiB gzip gates via
+;;; tests/web/slice_w_host_shim.mjs.
+
+(import slice_w_host_wire :as w)
+(import slice_w_host_dev_sw :as ds)
+(import ml.math_pure :as mp)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; 1. Section 1: All 87 golden_ui_v1_vectors.json checks (9 tests)
+;; ---------------------------------------------------------------------------
+
+;; Count matching key->int pairs between expected JSON map and shim am_ids result map.
+(def- check-id-map ((ks (list str)) (want (map str any)) (got (map str any)) (n i64)) -> i64
+  (if (null ks)
+    n
+    (let ((k (car ks)))
+      (w/chk-eq-i (j/jget-int got k -999999) (j/jget-int want k -888888) (cat "golden id " k))
+      (check-id-map (cdr ks) want got (fx+ n 1)))))
+
+;; Collect all keys across all frozen_ids groups into one flat list.
+(def- collect-group-keys ((gnames (list str)) (fg (map str any)) (acc (list str))) -> (list str)
+  (if (null gnames)
+    acc
+    (collect-group-keys (cdr gnames) fg (append (map-keys (j/jget-map fg (car gnames) (map))) acc))))
+
+;; Verify all frozen_ids groups against shim am_ids map.
+(def- check-frozen-groups ((gnames (list str)) (fg (map str any)) (got (map str any)) (n i64)) -> i64
+  (if (null gnames)
+    n
+    (let ((grp (j/jget-map fg (car gnames) (map))))
+      (check-frozen-groups (cdr gnames) fg got (check-id-map (map-keys grp) grp got n)))))
+
+;; Build JSON commands to verify all rgba_signed_i32 vectors through booted FakeCore.
+(def- rgba-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs))
+    (reverse acc)
+    (let* ((c (at xs i))
+           (tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-root 1)
+                                     (w/op-i32 1 1 (j/jget-int c "expected_i32" 0))
+                                     (w/op-frame 1 0 0 16 16)))))
+      (rgba-cmds xs (fx+ i 1)
+        (cons "{\"op\":\"h_snap\"}" (cons (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode tree) "}") acc))))))
+
+;; Assert each rgba_signed_i32 CSS backgroundColor matches expected rgba(r, g, b, a/255).
+(def- check-rgba-res ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+  (if (fx>= i (len xs))
+    n
+    (let* ((c (at xs i))
+           (sn (at res (fx+ base (fx+ (fx* i 2) 1))))
+           (bg (j/jget-str (j/jget-map (j/jget-map (j/jget-map sn "els" (map)) "1" (map)) "style" (map)) "backgroundColor" ""))
+           (r (j/jget-int c "r" 0)) (g (j/jget-int c "g" 0)) (b (j/jget-int c "b" 0)) (a (j/jget-int c "a" 0))
+           (want-p (cat "rgba(" (str r) ", " (str g) ", " (str b) ", ")))
+      (w/chk (and (s/starts-with bg want-p) (or (not (fx= a 255)) (equal bg (cat want-p "1)"))))
+             (cat "rgba bg mismatch: " bg " want prefix " want-p))
+      (check-rgba-res xs res (fx+ i 1) base (fx+ n 1)))))
+
+;; Build JSON commands for 10 AMEV wire vectors.
+(def- amev-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs))
+    (reverse acc)
+    (let* ((v (at xs i))
+           (u1 (if (has v "arg1_u") (cat ",\"arg1_u\":" (str (j/jget-int v "arg1_u" 0))) ""))
+           (vx (if (has v "expected_vx") (cat ",\"vx\":" (str (j/jget-int v "expected_vx" 0)) ",\"vy\":" (str (j/jget-int v "expected_vy" 0))) "")))
+      (amev-vec-cmds xs (fx+ i 1)
+        (cons (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str v "hex" ""))
+                   ",\"prof\":" (str (j/jget-int v "profile" 0)) u1 vx "}") acc)))))
+
+;; Assert all 10 AMEV wire vector results.
+(def- check-amev-res ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+  (if (fx>= i (len xs))
+    n
+    (let* ((v (at xs i))
+           (r (at res (fx+ base i)))
+           (nm (j/jget-str v "name" ""))
+           (hx (j/jget-str v "hex" "")))
+      (w/chk-eq-i (j/jget-int r "status" -999) (j/jget-int v "expect_status" -998) nm)
+      (if (not (j/json-null-p (get r "rec")))
+        (let ((rec (j/jget-map r "rec" (map))))
+          (if (has v "kind") (w/chk-eq-i (j/jget-int rec "kind" -1) (j/jget-int v "kind" -2) (cat nm ".kind")) t)
+          (if (has v "arg0") (w/chk-eq-i (j/jget-int rec "arg0" -1) (j/jget-int v "arg0" -2) (cat nm ".arg0")) t)
+          (if (has v "arg1_u") (w/chk-eq-i (j/jget-int rec "arg1" -1) (j/jget-int v "arg1_u" -2) (cat nm ".arg1_u")) t)
+          (if (has v "expected_pinch_fx") (w/chk-eq-i (j/jget-int r "pfx" -1) (j/jget-int v "expected_pinch_fx" -2) nm) t)
+          (if (has v "expected_vx")
+            (progn
+              (w/chk-eq-i (j/jget-int r "pvx" -1) (j/jget-int v "expected_vx" -2) nm)
+              (w/chk-eq-i (j/jget-int r "pvy" -1) (j/jget-int v "expected_vy" -2) nm)
+              (w/chk-eq-i (j/jget-int r "packed" -1) (j/jget-int v "arg1_u" -2) nm))
+            t)
+          (if (has v "text") (w/chk-eq-s (j/jget-str rec "str" "") (j/jget-str v "text" "") nm) t)
+          (w/chk-eq-s (j/jget-str r "reenc" "") hx (cat nm " re-encode"))
+          (w/chk-eq-s (j/jget-str r "reencU" "") hx (cat nm " re-encode u")))
+        t)
+      (check-amev-res xs res (fx+ i 1) base (fx+ n 1)))))
+
+;; Build JSON commands for 8 native framing + 8 JSON service vectors + 15 https URL vectors.
+(def- extra-golden-cmds ((nat-v (vec any)) (svc-v (vec any)) (url-v (vec any))) -> (list str)
+  (append (nat-vec-cmds nat-v 0 nil) (append (svc-vec-cmds svc-v 0 nil) (list (cat "{\"op\":\"https\",\"urls\":" (j/encode (extract-url-vec url-v 0 (vec))) "}")))))
+;; Build parse_nat commands.
+(def- nat-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs)) (reverse acc) (nat-vec-cmds xs (fx+ i 1) (cons (cat "{\"op\":\"parse_nat\",\"pl\":" (j/encode (j/jget-str (at xs i) "payload" "")) "}") acc))))
+;; Build svc_vec commands.
+(def- svc-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len xs)) (reverse acc)
+    (let ((v (at xs i))) (svc-vec-cmds xs (fx+ i 1) (cons (cat "{\"op\":\"svc_vec\",\"svc\":" (j/encode (j/jget-str v "service" "")) ",\"body\":" (j/encode (j/jget-str v "body" "")) "}") acc)))))
+;; Extract url strings from https_url_vectors.
+(def- extract-url-vec ((xs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i (len xs)) acc (extract-url-vec xs (fx+ i 1) (vec-push acc (j/jget-str (at xs i) "url" "")))))
+;; Verify 8 native framing, 8 JSON service, and 15 https URL vector results.
+(def- check-extra-golden ((nat-v (vec any)) (svc-v (vec any)) (url-v (vec any)) (res (vec any)) (base i64) (n i64)) -> i64
+  (->> n
+    (check-nat-loop nat-v res 0 base)
+    (check-svc-loop svc-v res 0 (fx+ base (len nat-v)))
+    (check-url-loop url-v (at res (fx+ base (fx+ (len nat-v) (len svc-v)))) 0)))
+;; Check 8 AM_EFF_NATIVE framing vectors.
+(def- check-nat-loop ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+  (if (fx>= i (len xs)) n
+    (progn (w/chk-eq-i (j/jget-int (at res (fx+ base i)) "status" -999) (j/jget-int (at xs i) "expect_status" -998) (j/jget-str (at xs i) "name" ""))
+           (check-nat-loop xs res (fx+ i 1) base (fx+ n 1)))))
+;; Check 8 flat JSON service vectors (validator + live dispatch + 0 side effects on reject).
+(def- check-svc-loop ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+  (if (fx>= i (len xs)) n
+    (let ((v (at xs i)) (r (at res (fx+ base i))) (exp (j/jget-int (at xs i) "expect_status" -998)))
+      (w/chk-eq-i (j/jget-int r "val" -999) exp (j/jget-str v "name" ""))
+      (w/chk-eq-i (j/jget-int r "disp" -999) exp (cat (j/jget-str v "name" "") " dispatch"))
+      (w/chk-eq-i (j/jget-int r "calls" -1) (if (fx= exp 0) 1 0) (cat (j/jget-str v "name" "") " side effects"))
+      (check-svc-loop xs res (fx+ i 1) base (fx+ n 1)))))
+;; Check 15 https_url accept/reject vectors.
+(def- check-url-loop ((xs (vec any)) (ures (vec any)) (i i64) (n i64)) -> i64
+  (if (fx>= i (len xs)) n
+    (progn (w/chk (eq (eq (at ures i) (j/json-true)) (j/jget-bool (at xs i) "accept" nil)) (cat "https_url " (j/jget-str (at xs i) "url" "")))
+           (check-url-loop xs ures (fx+ i 1) (fx+ n 1)))))
+;; Convert string list to JSON vec.
+(def- slist-to-vec ((xs (list str)) (acc (vec any))) -> (vec any)
+  (if (null xs) acc (slist-to-vec (cdr xs) (vec-push acc (car xs)))))
+;; Assert every element in JSON vector xs is JSON null.
+(def- chk-all-null ((xs (vec any)) (i i64) (label str)) -> bool
+  (if (fx>= i (len xs)) t (progn (w/chk (j/json-null-p (at xs i)) (cat label "[" (str i) "]")) (chk-all-null xs (fx+ i 1) label))))
+;; Assert every boolean element in JSON vector xs equals want.
+(def- chk-all-bool ((xs (vec any)) (want bool) (i i64) (label str)) -> bool
+  (if (fx>= i (len xs)) t (progn (w/chk (eq (eq (at xs i) (j/json-true)) want) (cat label "[" (str i) "]")) (chk-all-bool xs want (fx+ i 1) label))))
+;; Assert every integer element in JSON vector xs matches list wants.
+(def- chk-ivec ((xs (vec any)) (wants (list i64)) (i i64) (label str)) -> bool
+  (cond ((null wants) (w/chk-eq-i i (len xs) (cat label " len")))
+        ((fx>= i (len xs)) (w/chk nil (cat label " short")))
+        (t (w/chk-eq-i (at xs i) (car wants) (cat label "[" (str i) "]")) (chk-ivec xs (cdr wants) (fx+ i 1) label))))
+;; Assert every string element in JSON vector xs matches list wants.
+(def- chk-svec ((xs (vec any)) (wants (list str)) (i i64) (label str)) -> bool
+  (cond ((null wants) (w/chk-eq-i i (len xs) (cat label " len")))
+        ((fx>= i (len xs)) (w/chk nil (cat label " short")))
+        (t (w/chk-eq-s (str (at xs i)) (car wants) (cat label "[" (str i) "]")) (chk-svec xs (cdr wants) (fx+ i 1) label))))
+;; Find first record with matching kind in flat record vector rs, or empty map.
+(def- find-rec-kind ((rs (vec any)) (k i64) (i i64)) -> any
+  (cond ((fx>= i (len rs)) (map)) ((fx= (j/jget-int (at rs i) "kind" -1) k) (at rs i)) (t (find-rec-kind rs k (fx+ i 1)))))
+
+;; Return element snapshot map for node id from host snapshot s.
+(def- el-of ((s any) (id str)) -> any (j/jget-map (j/jget-map s "els" (map)) id (map)))
+;; Return style map for node id from host snapshot s.
+(def- el-st ((s any) (id str)) -> any (j/jget-map (el-of s id) "style" (map)))
+
+;; Run Section 1 (all 9 golden tests / 87 vectors) and return (dynamic-passed . golden-count).
+(def- run-golden-tests ((node-bin str) (root str)) -> (pair i64 i64) (!fs-ro !exec)
+  (let* ((gpath (sh/path-join root "tests/touch/golden_ui_v1_vectors.json"))
+         (_ (w/chk (sh/file-p gpath) "golden_ui_v1_vectors.json not found"))
+         (dec (j/decode (read-file gpath))) (_ (w/chk (eq (car dec) 'ok) "golden JSON parse"))
+         (gv (cdr dec)) (_ (w/chk-eq-s (j/jget-str gv "contract_version" "") "1.0" "contract 1.0"))
+         (profs (j/jget-map gv "profiles" (map))) (fids (j/jget-map gv "frozen_ids" (map)))
+         (all-id-ks (append (map-keys profs) (collect-group-keys (map-keys fids) fids nil)))
+         (trs (j/jget-map gv "trs_golden_point" (map))) (rgbas (j/jget-vec gv "rgba_signed_i32" (vec)))
+         (amevs (j/jget-vec gv "amev_wire_vectors" (vec))) (nats (j/jget-vec gv "eff_native_framing_vectors" (vec)))
+         (svcs (j/jget-vec gv "json_service_validation_vectors" (vec))) (urls (j/jget-vec gv "https_url_vectors" (vec)))
+         (fw (j/jget-f64 trs "frame_w_pt" 0.0)) (fh (j/jget-f64 trs "frame_h_pt" 0.0))
+         (tx (j/jget-f64 trs "tx_q4" 0.0)) (ty (j/jget-f64 trs "ty_q4" 0.0))
+         (rot (j/jget-f64 trs "rot_q4" 0.0)) (sc (j/jget-f64 trs "scale_q8" 0.0))
+         (lx (j/jget-f64 trs "local_x_pt" 0.0)) (ly (j/jget-f64 trs "local_y_pt" 0.0))
+         (rad (f64/ (f64* (f64/ rot 16.0) 3.141592653589793) 180.0)) (s-f (f64/ sc 256.0))
+         (dx (f64* (f64- lx (f64/ fw 2.0)) s-f)) (dy (f64* (f64- ly (f64/ fh 2.0)) s-f))
+         (gx (f64+ (f64+ (f64/ fw 2.0) (f64/ tx 16.0)) (f64- (f64* dx (mp/cos rad)) (f64* dy (mp/sin rad)))))
+         (gy (f64+ (f64+ (f64/ fh 2.0) (f64/ ty 16.0)) (f64+ (f64* dx (mp/sin rad)) (f64* dy (mp/cos rad)))))
+         (cmds (append (list (cat "{\"op\":\"am_ids\",\"ks\":" (j/encode (slist-to-vec all-id-ks (vec))) "}")
+                             (cat "{\"op\":\"trs\",\"invArgs\":" (j/encode (vec fw fh tx ty rot sc gx gy)) ",\"cssArgs\":" (j/encode (vec tx ty rot sc)) "}"))
+                       (append (rgba-cmds rgbas 0 nil) (append (amev-vec-cmds amevs 0 nil) (extra-golden-cmds nats svcs urls)))))
+         (res (w/run-shim node-bin cmds)) (id-map (at res 0))
+         (g1 (check-id-map (map-keys profs) profs id-map 0)) (g2 (check-frozen-groups (map-keys fids) fids id-map g1))
+         (trs-r (at res 1)) (inv (j/jget-vec trs-r "inv" (vec))) (du (f64- (at inv 0) lx)) (dv (f64- (at inv 1) ly))
+         (ok-trs (and (w/chk (and (f64< (if (f64< du 0.0) (f64- 0.0 du) du) 1.0e-9) (f64< (if (f64< dv 0.0) (f64- 0.0 dv) dv) 1.0e-9)) "TRS inverse")
+                      (w/chk-eq-s (j/jget-str trs-r "css" "") "translate3d(30px, -20px, 0) rotate(30deg) scale(2)" "CSS order")))
+         (g3 (fx+ g2 1))
+         (g4 (check-rgba-res rgbas res 0 2 g3))
+         (base-ev (fx+ 2 (fx* (len rgbas) 2)))
+         (_ (w/chk-eq-i (len amevs) 10 "10 AMEV wire vectors"))
+         (g5 (check-amev-res amevs res 0 base-ev g4))
+         (g6 (check-extra-golden nats svcs urls res (fx+ base-ev (len amevs)) g5))
+         (np (w/t-sum (list (if (fx> g1 0) 1 0) (if (fx> g2 g1) 1 0) (if ok-trs 1 0)
+                            (if (fx> g4 g3) 1 0) (if (fx> g5 g4) 1 0)
+                            (if (fx> (len nats) 0) 1 0) (if (fx> (len svcs) 0) 1 0)
+                            (if (fx> (len urls) 0) 1 0) (if (fx> g6 g5) 1 0)) 0)))
+    (cons np g6)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Section 2: Protocol codecs (4 tests)
+;; ---------------------------------------------------------------------------
+
+;; Build PRESENT_STACK op with n entries.
+(def- mk-pres-entries ((n i64) (i i64) (acc (list (vec any)))) -> (list (vec any))
+  (if (fx>= i n) (reverse acc) (mk-pres-entries n (fx+ i 1) (cons (vec (fx+ i 1) (fx+ i 1) 1 "") acc))))
+
+;; Run all 4 protocol codec tests and return dynamic pass count.
+(def- run-protocol-tests ((node-bin str)) -> i64 !exec
+  (let* ((bt (w/base-tree 3 nil))
+         (bad-trunc (w/ambp 0 1 2 (list (w/op-create 1 0))))
+         (bad-trail (cat (w/ambp 0 1 1 (list (w/op-root 0))) "00"))
+         (r (w/run-shim node-bin
+              (list
+                "{\"op\":\"proto\",\"qs\":[[\"evAdmitted\",[2,10]],[\"evBindable\",[2,10]],[\"evAdmitted\",[1,14]],[\"evAdmitted\",[0,14]],[\"evAdmitted\",[2,18]],[\"evAdmitted\",[1,18]],[\"viewCount\",[1]],[\"viewCount\",[2]],[\"capMask\",[1]],[\"capMask\",[2]],[\"effAdmitted\",[2,6]],[\"effAdmitted\",[1,6]],[\"propValid\",[2,23,16]],[\"propValid\",[2,23,15]],[\"propValid\",[2,26,-5760]],[\"propValid\",[2,26,5761]],[\"propValid\",[2,30,4]],[\"propValid\",[1,30,0]],[\"propIsStr\",[2,109]],[\"propIsStr\",[1,108]],[\"AM.amProfileEventAdmitted\",[2,19]],[\"AM.amProfileEventAdmitted\",[1,19]],[\"AM.amPropI32Default\",[\"constructor\"]],[\"AM.amPropI32Default\",[23]]]}"
+                "{\"op\":\"encode_ev_batch\",\"flags\":1,\"ep\":5,\"seq\":9,\"recs\":[{\"kind\":2,\"target\":3,\"handler\":4,\"arg3\":5},{\"kind\":4,\"target\":1,\"handler\":2,\"str\":\"h\\u00e9\"}]}"
+                "{\"op\":\"amev_vec\",\"hex\":\"0201000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"prof\":2}"
+                "{\"op\":\"encode_ev\",\"rec\":{\"kind\":18,\"target\":1,\"handler\":1,\"str\":\"a\\u0000b\"}}"
+                "{\"op\":\"encode_ev\",\"rec\":{\"kind\":17,\"target\":1,\"handler\":1,\"arg1\":1}}"
+                "{\"op\":\"encode_ev\",\"rec\":{\"kind\":16,\"target\":1,\"handler\":1,\"aux\":1}}"
+                "{\"op\":\"encode_ev\",\"rec\":{\"kind\":15,\"target\":0,\"handler\":1,\"arg0\":256}}"
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode bt) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-create 1 12)))) ",\"prof\":1}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-bind 1 18 1)))) ",\"prof\":1}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-bind 1 10 1)))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-i32 1 23 256)))) ",\"prof\":0}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 2 1 1 nil)) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-create 0 0)))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/bytes-of (list 16))))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (sub bad-trunc 0 48)) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode bad-trail) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-frame 1 0 0 536870912 16)))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/bytes-of (list 3 9))))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-present (mk-pres-entries 9 0 nil))))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-present (mk-pres-entries 8 0 nil))))) ",\"prof\":2}")
+                (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-root 0)))) ",\"prof\":2}")
+                (cat "{\"op\":\"amef\",\"hex\":" (j/encode (w/amef 4 (list (vec 9 6 "native.share\n{}")))) "}")
+                (cat "{\"op\":\"ammq\",\"hex\":" (j/encode (w/ammq 3 5 800 "hi")) "}"))))
+         (pm (at r 0)) (b-hex (j/jget-str (at r 1) "hex" ""))
+         (r2 (w/run-shim node-bin
+               (list (cat "{\"op\":\"decode_batch\",\"hex\":" (j/encode b-hex) "}")
+                     (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 3) "hex" "")) ",\"prof\":2}")
+                     (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 4) "hex" "")) ",\"prof\":2}")
+                     (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 5) "hex" "")) ",\"prof\":2}")
+                     (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 6) "hex" "")) ",\"prof\":2}")))))
+    (w/t-sum
+      (list
+        (progn
+          (w/chk (and (not (j/jget-bool pm "evAdmitted" t)) (fx= (j/jget-int pm "viewCount" 0) 13)
+                      (fx= (j/jget-int pm "capMask" 0) 63) (fx= (j/jget-int pm "AM.amPropI32Default" 0) 256)) "proto matrix") 1)
+        (progn
+          (w/chk (and (fx= (j/jget-int (at r2 0) "flags" 0) 1) (fx= (j/jget-int (at r2 0) "epoch" 0) 5)
+                      (fx= (j/jget-int (at r 2) "status" 0) -1) (fx= (j/jget-int (at r2 1) "status" 0) -1)
+                      (fx= (j/jget-int (at r2 2) "status" 0) -1) (fx= (j/jget-int (at r2 3) "status" 0) -1)
+                      (fx= (j/jget-int (at r2 4) "status" 0) -1)) "AMEV batch + malformed") 1)
+        (progn
+          (w/chk (and (j/jget-bool (at r 7) "ok" nil) (fx= (j/jget-int (at r 7) "n" 0) 12) (j/jget-bool (at r 7) "reset" nil)
+                      (not (j/jget-bool (at r 8) "ok" t)) (not (j/jget-bool (at r 9) "ok" t))
+                      (not (j/jget-bool (at r 10) "ok" t)) (not (j/jget-bool (at r 11) "ok" t))
+                      (not (j/jget-bool (at r 12) "ok" t)) (not (j/jget-bool (at r 13) "ok" t))
+                      (not (j/jget-bool (at r 14) "ok" t)) (not (j/jget-bool (at r 15) "ok" t))
+                      (not (j/jget-bool (at r 16) "ok" t)) (not (j/jget-bool (at r 17) "ok" t))
+                      (equal (j/jget-str (at r 18) "msg" "") "pr") (not (j/jget-bool (at r 19) "ok" t))
+                      (j/jget-bool (at r 20) "ok" nil) (j/jget-bool (at r 21) "ok" nil)) "AMBP decode & rejects") 1)
+        (progn
+          (w/chk (and (fx= (j/jget-int (at r 22) "ce" 0) 4)
+                      (equal (j/jget-str (at r 23) "t0" "") "hi") (fx= (j/jget-int (at r 23) "rLen" 0) 36)) "AMEF/AMMQ/AMMR") 1))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Section 3: Host 4-phase transaction, breaker, Phase 2 ACK, poisoning (21 tests)
+;; ---------------------------------------------------------------------------
+
+;; Count calls matching name in calls JSON string vector.
+(def- count-calls ((cs (vec any)) (nm str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len cs)) acc (count-calls cs nm (fx+ i 1) (if (equal (str (at cs i)) nm) (fx+ acc 1) acc))))
+
+;; Flatten all batch record lists into one vector for easy event-kind assertions.
+(def- flat-recs ((bs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i (len bs))
+    acc
+    (flat-recs bs (fx+ i 1) (append-jvec acc (j/jget-vec (at bs i) "recs" (vec)) 0))))
+
+;; Append elements of src into dst.
+(def- append-jvec ((dst (vec any)) (src (vec any)) (i i64)) -> (vec any)
+  (if (fx>= i (len src)) dst (append-jvec (vec-push dst (at src i)) src (fx+ i 1))))
+
+;; Count records in flat vec with matching kind.
+(def- count-rec-kind ((rs (vec any)) (k i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len rs)) acc
+    (count-rec-kind rs k (fx+ i 1) (if (fx= (j/jget-int (at rs i) "kind" -1) k) (fx+ acc 1) acc))))
+
+;; Filter records in rs with matching kind into a new vector.
+(def- filter-rec-kind ((rs (vec any)) (k i64) (i i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i (len rs)) acc
+    (let ((r (at rs i)))
+      (filter-rec-kind rs k (fx+ i 1) (if (fx= (j/jget-int r "kind" -1) k) (vec-push acc r) acc)))))
+
+;; Find first record in rs matching both kind and arg1, or empty map.
+(def- find-rec-kind-arg1 ((rs (vec any)) (k i64) (a1 i64) (i i64)) -> (map str any)
+  (cond
+    ((fx>= i (len rs)) (map))
+    ((and (fx= (j/jget-int (at rs i) "kind" -1) k) (fx= (j/jget-int (at rs i) "arg1" -999999) a1)) (at rs i))
+    (t (find-rec-kind-arg1 rs k a1 (fx+ i 1)))))
+
+;; Return true if JSON string vector xs contains exact string needle.
+(def- jvec-has ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has xs needle (fx+ i 1)))))
+
+;; Unpack signed 16-bit panVx from packed uint32 arg1 (high 16 bits).
+(def- pan-vx-s16 ((a1 i64)) -> i64
+  (let ((u (fxand (fxshr a1 16) 65535))) (if (fx>= u 32768) (fx- u 65536) u)))
+
+;; Build string repeating s n times using O(log n) doubling.
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-str (cat s s) (fxshr n 1) (cat acc s)))
+    (t (repeat-str (cat s s) (fxshr n 1) acc))))
+
+;; Assert ledger vector equals expected list of (id . kind) pairs.
+(def- chk-ledger-eq ((led (vec any)) (wants (list (pair i64 i64))) (i i64) (label str)) -> bool
+  (cond
+    ((null wants) (w/chk-eq-i i (len led) (cat label " len")))
+    ((fx>= i (len led)) (w/chk nil (cat label " short")))
+    (t (let ((row (at led i)) (w (car wants)))
+         (w/chk-eq-i (at row 0) (car w) (cat label "[" (str i) "].id"))
+         (w/chk-eq-i (at row 1) (cdr w) (cat label "[" (str i) "].kind"))
+         (chk-ledger-eq led (cdr wants) (fx+ i 1) label)))))
+
+;; Format one batch's records as comma-joined "<kind>:<field>" strings (mode 0: kind:kind==16?arg4:arg1, mode 1: kind:arg4, mode 2: kind).
+(def- fmt-batch-recs ((rs (vec any)) (mode i64) (i i64) (acc str)) -> str
+  (if (fx>= i (len rs))
+    acc
+    (let* ((r (at rs i))
+           (k (j/jget-int r "kind" -1))
+           (tok (cond
+                  ((fx= mode 0) (cat (str k) ":" (str (if (fx= k 16) (j/jget-int r "arg4" -1) (j/jget-int r "arg1" -1)))))
+                  ((fx= mode 1) (cat (str k) ":" (str (j/jget-int r "arg4" -1))))
+                  (t (str k)))))
+      (fmt-batch-recs rs mode (fx+ i 1) (if (fx= i 0) tok (cat acc "," tok))))))
+
+;; Assert batches[from..] formatted with mode match exact string list wants.
+(def- chk-batch-seq ((bs (vec any)) (from i64) (mode i64) (wants (list str)) (label str)) -> bool
+  (cond
+    ((null wants) (w/chk-eq-i from (len bs) (cat label " batch len")))
+    ((fx>= from (len bs)) (w/chk nil (cat label " short at " (str from))))
+    (t (w/chk-eq-s (fmt-batch-recs (j/jget-vec (at bs from) "recs" (vec)) mode 0 "") (car wants) (cat label "[" (str from) "]"))
+       (chk-batch-seq bs (fx+ from 1) mode (cdr wants) label))))
+
+;; Assert every element of rets[i..] has ok == false and inv == true (AmInvalid).
+(def- chk-all-am-invalid ((rets (vec any)) (i i64) (label str)) -> bool
+  (if (fx>= i (len rets))
+    t
+    (let ((it (at rets i)))
+      (w/chk (and (not (j/jget-bool it "ok" t)) (j/jget-bool it "inv" nil)) (cat label "[" (str i) "] AmInvalid"))
+      (chk-all-am-invalid rets (fx+ i 1) label))))
+
+;; Assert full boot snapshot (prof, VIEWPORT record, element 2 layout/text styles, applied, hasTree).
+(def- verify-boot-snap ((s2 any)) -> bool
+  (let* ((el2 (j/jget-map (j/jget-map s2 "els" (map)) "2" (map)))
+         (st2 (j/jget-map el2 "style" (map)))
+         (vp (at (j/jget-vec (at (j/jget-vec s2 "batches" (vec)) 0) "recs" (vec)) 0)))
+    (chk-ivec (j/jget-vec s2 "prof" (vec)) (list 2 63 1) 0 "boot prof")
+    (w/chk-eq-i (j/jget-int vp "kind" -1) 1 "boot VIEWPORT kind")
+    (w/chk-eq-i (j/jget-int vp "arg0" -1) 32 "boot VIEWPORT dpr scale 32")
+    (w/chk-eq-i (j/jget-int vp "arg1" -1) 6400 "boot VIEWPORT w 6400")
+    (w/chk-eq-i (j/jget-int vp "arg2" -1) 12800 "boot VIEWPORT h 12800")
+    (w/chk-eq-i (j/jget-int vp "aux" -1) 1 "boot VIEWPORT aux")
+    (w/chk-eq-s (j/jget-str st2 "left" "") "10px" "boot left")
+    (w/chk-eq-s (j/jget-str st2 "top" "") "20px" "boot top")
+    (w/chk-eq-s (j/jget-str st2 "width" "") "200px" "boot width")
+    (w/chk-eq-s (j/jget-str st2 "transform" "x") "" "boot transform empty")
+    (w/chk-eq-s (j/jget-str st2 "whiteSpace" "") "pre" "boot whiteSpace")
+    (w/chk-eq-s (j/jget-str st2 "overflow" "") "hidden" "boot overflow")
+    (w/chk-eq-s (j/jget-str st2 "lineHeight" "") "17.5px" "boot lineHeight 17.5px")
+    (w/chk-eq-s (j/jget-str el2 "text" "") (cat "hello\n" (cat (w/bytes-of (list 226 128 139)) "\nworld")) "boot ZWSP")
+    (w/chk-eq-i (at (j/jget-vec s2 "applied" (vec)) 0) 1 "boot applied[0]")
+    (w/chk (j/jget-bool s2 "hasTree" nil) "boot hasTree")
+    (w/chk-eq-i (j/jget-int s2 "main0Id" 0) 1 "boot main0Id")))
+
+;; Run Section 3A (first 11 host 4-phase transaction tests) and return dynamic pass count.
+(def- run-host-tx-a ((node-bin str)) -> i64 !exec
+  (let* ((bt1 (w/base-tree 1 nil))
+         (bt2 (w/base-tree 2 nil))
+         (inv1 (w/ambp 0 1 2 (list (w/op-i32 99 8 1))))
+         (inv-first (w/ambp 1 1 1 (list (w/op-create 1 12) (w/op-root 1))))
+         (p-x (w/ambp 0 1 2 (list (w/op-str 3 100 "x"))))
+         (r (w/run-shim node-bin
+              (list
+                "{\"op\":\"missing_exps\"}"
+                ;; 2. boot -> VIEWPORT -> FULL_RESET publish
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}") "{\"op\":\"h_snap\"}"
+                ;; 3. AMMQ round
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 1 4 10000 "abcde")) ",\"envGen\":1,\"thenPatch\":" (j/encode bt1) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 4. stale AMMQ envGen aborts + re-queues VIEWPORT
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 9 -1 0 "")) ",\"envGen\":9},{\"patch\":" (j/encode bt1) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 5. Phase 1 invalid on first tree -> FAULTED without recovery
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv-first) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 6. Phase 1 invalid -> recovery rebuild
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "}],\"recovery\":[{\"patch\":" (j/encode bt2) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg1\":1,\"arg3\":1}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 7. 2-attempt recovery bound -> FAULTED
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "}],\"recovery\":[{\"patch\":" (j/encode (w/ambp 0 2 1 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 3 1 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/base-tree 4 nil)) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg3\":1}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 8. 3-in-10s breaker trips
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "},{\"patch\":" (j/encode (w/ambp 0 10 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 11 2 (list (w/op-i32 99 8 1)))) "}],\"recovery\":[{\"patch\":" (j/encode (w/base-tree 10 nil)) "},{\"patch\":" (j/encode (w/base-tree 11 nil)) "},{\"patch\":" (j/encode (w/base-tree 12 nil)) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":1000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":1000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 9. aborts spaced >10s never trip breaker
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "},{\"patch\":" (j/encode (w/ambp 0 20 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 21 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 22 2 (list (w/op-i32 99 8 1)))) "}],\"recovery\":[{\"patch\":" (j/encode (w/base-tree 20 nil)) "},{\"patch\":" (j/encode (w/base-tree 21 nil)) "},{\"patch\":" (j/encode (w/base-tree 22 nil)) "},{\"patch\":" (j/encode (w/base-tree 23 nil)) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 10. Phase 2 known-uncommitted -> abort(2) -> recovery
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"commitScript\":[{\"rc\":-7}],\"recovery\":[{\"patch\":" (j/encode bt2) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 11. Phase 2 rc<0 with IDLE_READY -> FAULTED
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"commitScript\":[{\"rc\":-1,\"state\":2}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+         (s2 (at r 2))
+         (s3 (at r 6))
+         (s4 (at r 10))
+         (s5 (at r 14))
+         (s6 (at r 18))
+         (s7 (at r 22))
+         (s8a (at r 26))
+         (s8b (at r 28))
+         (s8c (at r 30))
+         (s9 (at r 34))
+         (s10 (at r 38))
+         (s11 (at r 42)))
+    (w/t-sum
+      (list
+        (progn (w/chk (and (fx= (j/jget-int (at r 0) "n" 0) 18) (fx= (len (j/jget-vec (at r 0) "bad" (vec))) 0)) "18 exports checked") 1)
+        (progn (verify-boot-snap s2) 1)
+        (let* ((ammrs (j/jget-vec s3 "ammrs" (vec))) (mr (w/hex-to-bytes (str (at ammrs 0)))))
+          (w/chk (and (equal (j/jget-str s3 "state" "") "READY") (fx= (len ammrs) 1)) "AMMQ->AMMR count")
+          (w/chk-eq-s (sub mr 0 4) "AMMR" "AMMR magic")
+          (w/chk-eq-i (w/rd32 mr 16) 1 "AMMR envGen == 1")
+          (w/chk-eq-i (w/rd32 mr 24) 4 "AMMR node id == 4")
+          (w/chk-eq-i (w/rd32 mr 28) 640 "AMMR w == 640 Q4")
+          (w/chk-eq-i (w/rd32 mr 32) 280 "AMMR h == 280 Q4") 1)
+        (progn (w/chk (and (equal (j/jget-str s4 "state" "") "READY") (fx= (len (j/jget-vec s4 "batches" (vec))) 2)) "stale AMMQ re-queues") 1)
+        (progn (w/chk (and (equal (j/jget-str s5 "state" "") "FAULTED") (fx= (j/jget-int s5 "recoveries" -1) 0)
+                           (fx= (j/jget-int s5 "destroyed" 0) 1) (equal (j/jget-str s5 "alertRole" "") "alert")) "first-tree fault")
+               (chk-ivec (j/jget-vec s5 "aborts" (vec)) (list 1) 0 "s5 abort reasons") 1)
+        (progn (w/chk (and (equal (j/jget-str s6 "state" "") "READY") (fx= (j/jget-int s6 "recoveries" 0) 1)
+                           (fx= (at (j/jget-vec s6 "applied" (vec)) 0) 2)) "Phase 1 recovery")
+               (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map s6 "els" (map)) "2" (map)) "text" "")
+                           (cat "hello\n" (cat (w/bytes-of (list 226 128 139)) "\nworld")) "s6 recovered text ZWSP")
+               (chk-ivec (j/jget-vec s6 "aborts" (vec)) (list 1) 0 "s6 abort reasons") 1)
+        (progn (w/chk (and (equal (j/jget-str s7 "state" "") "FAULTED") (fx= (j/jget-int s7 "recoveries" 0) 2)
+                           (fx= (j/jget-int s7 "destroyed" 0) 1)) "2-attempt recovery bound")
+               (chk-ivec (j/jget-vec s7 "aborts" (vec)) (list 1 1 1) 0 "s7 abort reasons") 1)
+        (progn (w/chk (and (equal (j/jget-str s8a "state" "") "READY") (equal (j/jget-str s8b "state" "") "READY")
+                           (equal (j/jget-str s8c "state" "") "FAULTED") (fx= (j/jget-int s8c "recoveries" 0) 2)
+                           (fx= (j/jget-int s8c "destroyed" 0) 1)) "3-in-10s breaker")
+               (chk-ivec (j/jget-vec s8c "aborts" (vec)) (list 1 1 1) 0 "s8c abort reasons") 1)
+        (progn (w/chk (and (equal (j/jget-str s9 "state" "") "READY") (fx= (j/jget-int s9 "recoveries" 0) 4)) "spaced aborts safe") 1)
+        (progn (w/chk (and (equal (j/jget-str s10 "state" "") "READY") (fx= (at (j/jget-vec s10 "aborts" (vec)) 0) 2)) "Phase 2 uncommitted recovery") 1)
+        (progn (w/chk (and (equal (j/jget-str s11 "state" "") "FAULTED") (fx= (j/jget-int s11 "recoveries" -1) 0)
+                           (fx= (j/jget-int s11 "destroyed" 0) 1)) "Phase 2 IDLE_READY fault") 1))
+      0)))
+
+;; Run Section 3B (remaining 11 Phase 2 ACK, AmWasmOut, poisoning, and destroy tests) and return dynamic pass count.
+(def- run-host-tx-b ((node-bin str)) -> i64 !exec
+  (let* ((bt1 (w/base-tree 1 nil))
+         (p-x (w/ambp 0 1 2 (list (w/op-str 3 100 "x"))))
+         (eff-sh (w/amef 1 (list (vec 1 6 "native.share\n{\"text\":\"hi\"}"))))
+         (eff-5 (w/amef 1 (list (vec 5 6 "native.share\n{}"))))
+         (r (w/run-shim node-bin
+              (list
+                ;; 12. empty read skips ACK
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}") "{\"op\":\"h_snap\"}"
+                ;; 13. clean ACK proves completion + EFFECT_RESULT(-31)
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"tree\":" (j/encode bt1) ",\"effects0\":" (j/encode eff-5) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 14. initial read error -> FAULTED
+                "{\"op\":\"h_new\",\"share\":true}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"readScript\":[{\"rc\":-16}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 15. AmWasmOut.status mismatch (patch & measure)
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"outStatus\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 1 1 1000 "a")) ",\"thenPatch\":" (j/encode bt1) ",\"outStatus\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 16. invalid AmWasmOut bounds
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"readScript\":[{\"rc\":0,\"out\":{\"flags\":4,\"ptr\":4294967280,\"len\":64}}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 17. ACK fail then proving probe -> single dispatch
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1,\"clears\":true}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 18. probe error -> FAULTED, FIFO discarded
+                "{\"op\":\"h_new\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1}],\"failReadAt\":2}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 19. unproven final ACK (3 attempts + 3 probes) -> FAULTED without dispatch
+                "{\"op\":\"h_new\",\"share\":true}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode bt1) ",\"effects\":" (j/encode eff-sh) "}],\"ackScript\":[{\"rc\":-1},{\"rc\":-1},{\"rc\":-1}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 20. poisoning trap RangeError in step
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                "{\"op\":\"h_cfg\",\"trap\":{\"name\":\"am_wasm_step\",\"type\":\"RangeError\"}}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"direct\",\"ev\":{\"kind\":2,\"target\":3,\"handler\":77,\"arg3\":1}},{\"k\":\"destroy\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 21. poisoning trap RuntimeError in commit + normal destroy
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"trap\":{\"name\":\"am_wasm_commit\",\"type\":\"RuntimeError\"}}")
+                "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"destroy\"},{\"k\":\"destroy\"}]}" "{\"op\":\"h_snap\"}")))
+         (s12 (at r 1))
+         (s13 (at r 4))
+         (s14 (at r 8))
+         (s15a (at r 12))
+         (s15b (at r 16))
+         (s16 (at r 20))
+         (s17 (at r 24))
+         (s18 (at r 28))
+         (s19 (at r 32))
+         (s20a (at r 36))
+         (s20b (at r 38))
+         (s21pre (at r 41))
+         (s21a (at r 43))
+         (s21b (at r 46)))
+    (w/t-sum
+      (list
+        (progn (w/chk (and (fx= (count-calls (j/jget-vec s12 "calls" (vec)) "am_wasm_ack_effects" 0 0) 0)
+                           (fx= (count-calls (j/jget-vec s12 "calls" (vec)) "am_wasm_read_effects" 0 0) 1)) "empty read skips ACK") 1)
+        (let* ((rs13 (flat-recs (j/jget-vec s13 "batches" (vec)) 0 (vec)))
+               (ef13 (find-rec-kind rs13 9 0))
+               (c13 (j/jget-vec s13 "calls" (vec))))
+          (w/chk (and (fx= (count-calls c13 "am_wasm_ack_effects" 0 0) 1)
+                      (fx= (count-calls c13 "am_wasm_read_effects" 0 0) 1)
+                      (fx= (j/jget-int s13 "shared" -1) 0) (fx= (count-rec-kind rs13 9 0 0) 1)) "clean ACK + EFFECT_RESULT")
+          (w/chk-eq-i (j/jget-int ef13 "arg1" 0) 5 "EFFECT_RESULT arg1 == 5")
+          (w/chk-eq-i (j/jget-int ef13 "arg2" 0) -31 "EFFECT_RESULT arg2 == -31 activation permit")
+          (w/chk-eq-i (j/jget-int ef13 "arg3" 0) 1 "EFFECT_RESULT arg3 == 1")
+          (w/chk-eq-s (j/jget-str ef13 "str" "x") "" "EFFECT_RESULT str empty") 1)
+        (let ((c14 (j/jget-vec s14 "calls" (vec))))
+          (w/chk (and (equal (j/jget-str s14 "state" "") "FAULTED")
+                      (fx= (count-calls c14 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (count-calls c14 "am_wasm_ack_effects" 0 0) 0)
+                      (fx= (len (map-keys (j/jget-map s14 "els" (map)))) 0)) "read error fault") 1)
+        (progn (w/chk (and (equal (j/jget-str s15a "state" "") "FAULTED") (equal (j/jget-str s15b "state" "") "FAULTED")) "outStatus mismatch") 1)
+        (progn (w/chk-eq-s (j/jget-str s16 "state" "") "FAULTED" "invalid out bounds") 1)
+        (let ((c17 (j/jget-vec s17 "calls" (vec))))
+          (w/chk (and (equal (j/jget-str s17 "state" "") "READY")
+                      (fx= (count-calls c17 "am_wasm_ack_effects" 0 0) 1)
+                      (fx= (count-calls c17 "am_wasm_read_effects" 0 0) 2)
+                      (fx= (count-rec-kind (flat-recs (j/jget-vec s17 "batches" (vec)) 0 (vec)) 9 0 0) 1)) "ACK fail + proving probe") 1)
+        (let ((c18 (j/jget-vec s18 "calls" (vec))))
+          (w/chk (and (equal (j/jget-str s18 "state" "") "FAULTED")
+                      (fx= (count-calls c18 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (j/jget-int s18 "fifoLen" -1) 0)) "probe error discards FIFO") 1)
+        (let ((c19 (j/jget-vec s19 "calls" (vec))))
+          (w/chk (and (equal (j/jget-str s19 "state" "") "FAULTED")
+                      (fx= (count-calls c19 "am_wasm_ack_effects" 0 0) 3)
+                      (fx= (count-calls c19 "am_wasm_read_effects" 0 0) 4)
+                      (fx= (count-calls c19 "am_wasm_emit_recovery_reset" 0 0) 0)
+                      (fx= (j/jget-int s19 "shared" -1) 0)) "unproven final ACK") 1)
+        (let ((c20a (j/jget-vec s20a "calls" (vec))) (c20b (j/jget-vec s20b "calls" (vec))) (f20a (j/jget-vec s20a "faults" (vec))))
+          (w/chk (and (equal (j/jget-str s20a "state" "") "FAULTED")
+                      (equal (str (at c20a (fx- (len c20a) 1))) "am_wasm_step")
+                      (fx= (len f20a) 1) (s/starts-with (str (at f20a 0)) "trap")
+                      (fx= (len c20a) (len c20b)) (fx= (j/jget-int s20b "destroyed" -1) 0)) "poisoning RangeError blocks all exports") 1)
+        (let ((c21pre (j/jget-vec s21pre "calls" (vec))) (c21a (j/jget-vec s21a "calls" (vec))) (f21a (j/jget-vec s21a "faults" (vec))))
+          (w/chk (and (equal (j/jget-str s21a "state" "") "FAULTED")
+                      (equal (str (at c21a (fx- (len c21a) 1))) "am_wasm_commit")
+                      (fx= (fx- (len c21a) (len c21pre)) 4)
+                      (fx= (len f21a) 1) (s/starts-with (str (at f21a 0)) "trap")
+                      (fx= (j/jget-int s21a "destroyed" -1) 0)
+                      (fx= (len (map-keys (j/jget-map s21a "els" (map)))) 0)) "commit trap poisons") 1)
+        (progn (w/chk (and (fx= (j/jget-int s21b "destroyed" 0) 1)
+                           (equal (j/jget-str s21b "state" "") "DESTROYED")) "normal destroy") 1))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Sections 4-6: Phase 3 ledger, gestures/permits, native widgets/services (23 tests)
+;; ---------------------------------------------------------------------------
+
+;; Run Section 4 (all 8 Phase 3 / gesture ledger / cancel handoff tests) and return dynamic pass count.
+(def- run-phase3-tests ((node-bin str)) -> i64 !exec
+  (let* ((pt1 (w/pinch-tree 1 50))
+         (pt2 (w/pinch-tree 2 60))
+         (pt2b (w/pinch-tree 2 70))
+         (pt3 (w/pinch-tree 3 50))
+         (p-boom (w/ambp 0 1 2 (list (w/op-str 3 100 "boom"))))
+         (p-ub (w/ambp 0 1 2 (list (w/op-bind 2 16 0) (w/op-str 3 100 "z"))))
+         (p-ub1 (w/ambp 0 1 2 (list (w/op-bind 2 16 0))))
+         (r (w/run-shim node-bin
+              (list
+                ;; 1. Phase 3 throw before clearing recognizer
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"failApplyAt\":1,\"responses\":[{\"patch\":" (j/encode p-boom) "}],\"recovery\":[{\"patch\":" (j/encode pt2) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 2. Phase 3 throw after clearing recognizer
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"failApplyAfter\":2,\"responses\":[{\"patch\":" (j/encode p-ub) "}],\"recovery\":[{\"patch\":" (j/encode pt2b) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 3. cancel-enqueue failure is failure-atomic
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"failCancelQ\":true,\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"restoreCancelQ\":true,\"responses\":[{\"patch\":" (j/encode pt3) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 4. clean FULL_RESET drains cancels before queued fresh input
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"pushQueue\":{\"kind\":8,\"arg1\":2},\"patch\":" (j/encode (w/pinch-tree 2 80)) "},{\"rc\":0},{\"rc\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg1\":1}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 5. FULL_RESET from flushed rAF turn drains cancels before direct event
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0},{\"rc\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":300,\"arg3\":1,\"arg4\":1}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 6. two consecutive FULL_RESETs emit 1 cancel
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0},{\"patch\":" (j/encode pt3) "},{\"rc\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 7. ordinary patch retains surviving recognizers + standalone rAF FULL_RESET drains cancels
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-ub1) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"gest\",\"id\":2,\"gk\":16,\"on\":true},{\"k\":\"gest\",\"id\":3,\"gk\":16,\"on\":true},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/pinch-tree 2 50)) "},{\"rc\":0}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"gest\",\"id\":2,\"gk\":15,\"on\":true},{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":300,\"arg3\":1,\"arg4\":1}},{\"k\":\"raf\"}]}" "{\"op\":\"h_snap\"}")))
+         (s1 (at r 3))
+         (s2 (at r 7))
+         (s3a (at r 11))
+         (s3b (at r 14))
+         (s4 (at r 18))
+         (s5 (at r 22))
+         (s6 (at r 26))
+         (s7 (at r 30))
+         (s8 (at r 34)))
+    (w/t-sum
+      (list
+        (let* ((cs1 (filter-rec-kind (flat-recs (j/jget-vec s1 "batches" (vec)) 1 (vec)) 15 0 (vec)))
+               (c0 (at cs1 0)))
+          (w/chk (and (equal (j/jget-str s1 "state" "") "READY") (fx= (j/jget-int s1 "recoveries" 0) 1)
+                      (fx= (len (j/jget-vec s1 "aborts" (vec))) 0) (fx= (len cs1) 1)
+                      (fx= (j/jget-int c0 "arg0" -1) 256) (fx= (j/jget-int c0 "arg1" -1) 0) (fx= (j/jget-int c0 "arg2" -1) 0)
+                      (fx= (j/jget-int c0 "arg3" -1) 2) (fx= (j/jget-int c0 "arg4" -1) 3)
+                      (fx= (j/jget-int c0 "aux" -1) 0) (fx= (j/jget-int c0 "handler" -1) 60)
+                      (fx= (len (j/jget-vec s1 "preReset" (vec))) 0) (fx= (len (j/jget-vec s1 "ledger" (vec))) 0))
+                 "p3 throw before clear exact cancel + state + ledgers") 1)
+        (let* ((cs2 (filter-rec-kind (flat-recs (j/jget-vec s2 "batches" (vec)) 1 (vec)) 16 0 (vec)))
+               (c0 (at cs2 0)))
+          (w/chk (and (fx= (len cs2) 1) (fx= (j/jget-int c0 "arg0" -1) 0) (fx= (j/jget-int c0 "arg4" -1) 3)
+                      (fx= (j/jget-int c0 "handler" -1) 71) (fx= (j/jget-int c0 "arg3" -1) 2))
+                 "p3 throw after clear exact PAN cancel") 1)
+        (let* ((cs3 (filter-rec-kind (flat-recs (j/jget-vec s3b "batches" (vec)) 1 (vec)) 15 0 (vec)))
+               (c0 (at cs3 0)))
+          (chk-ledger-eq (j/jget-vec s3a "preReset" (vec)) (list (cons 2 15)) 0 "cancel failure-atomic preReset")
+          (w/chk (and (fx= (len cs3) 1) (fx= (j/jget-int c0 "arg3" -1) 3)
+                      (fx= (len (j/jget-vec s3b "preReset" (vec))) 0)) "cancel failure-atomic delivered") 1)
+        (progn
+          (chk-batch-seq (j/jget-vec s4 "batches" (vec)) 1 0 (list "8:1" "16:3" "8:2") "clean FULL_RESET drain order") 1)
+        (progn
+          (chk-batch-seq (j/jget-vec s5 "batches" (vec)) 1 1 (list "15:1" "15:3") "flushed rAF FULL_RESET cancel order") 1)
+        (progn (w/chk (fx= (count-rec-kind (flat-recs (j/jget-vec s6 "batches" (vec)) 1 (vec)) 15 0 0) 1) "two FULL_RESETs -> 1 cancel") 1)
+        (progn
+          (chk-ledger-eq (j/jget-vec s7 "ledger" (vec)) (list (cons 2 15)) 0 "ordinary patch surviving ledger")
+          (w/chk (j/jget-bool s7 "ledgerFrozen" nil) "ordinary patch ledger frozen") 1)
+        (progn
+          (chk-batch-seq (j/jget-vec s8 "batches" (vec)) 1 1 (list "15:1" "15:3") "standalone rAF FULL_RESET drain order")
+          (w/chk-eq-i (j/jget-int s8 "cancelQLen" -1) 0 "standalone rAF cancelQ empty") 1))
+      0)))
+
+;; Verify gesture helpers, touch-action table, ledger contents, cancel batch, permits, and coalescer FIFO.
+(def- verify-gest-misc ((g0 any)) -> i64
+  (let* ((a (j/jget-vec g0 "a" (vec))) (b (j/jget-vec g0 "b" (vec))) (cc (j/jget-vec g0 "cc" (vec)))
+         (cb (j/jget-vec g0 "cb" (vec))) (cb0 (at cb 0))
+         (co (j/jget-vec g0 "coOut" (vec))) (po (j/jget-vec g0 "pOnceRes" (vec))))
+    (w/t-sum
+      (list
+        (progn
+          (chk-svec (j/jget-vec g0 "ta" (vec)) (list "pan-y" "pan-y" "none" "none") 0 "touchActionFor table")
+          (chk-all-bool (j/jget-vec g0 "frz" (vec)) t 0 "ledger frozen")
+          (w/chk (and (fx= (len a) 1) (fx= (at (at a 0) 0) 1) (fx= (at (at a 0) 1) 15)) "ledger a")
+          (w/chk (and (fx= (len b) 2) (fx= (at (at b 1) 0) 2) (fx= (at (at b 1) 1) 16)) "ledger b")
+          (w/chk (and (fx= (len cc) 1) (fx= (at (at cc 0) 0) 2) (fx= (at (at cc 0) 1) 16)) "ledger cc")
+          (w/chk (and (j/jget-bool g0 "sameAdd" nil) (j/jget-bool g0 "emptyRm" nil)) "ledger idempotence")
+          (w/chk (and (fx= (len cb) 1) (fx= (j/jget-int cb0 "kind" 0) 15) (fx= (j/jget-int cb0 "target" 0) 1)
+                      (fx= (j/jget-int cb0 "handler" 0) 9) (fx= (j/jget-int cb0 "arg3" 0) 4)
+                      (fx= (j/jget-int cb0 "arg4" 0) 3)) "buildCancelBatch exact record") 1)
+        (progn
+          (w/chk (j/jget-bool g0 "pOk" nil) "permit trusted click")
+          (chk-all-bool (j/jget-vec g0 "pBadRes" (vec)) nil 0 "permit untrusted/bad events rejected")
+          (w/chk (not (j/jget-bool g0 "pInactRes" t)) "permit inactive userActivation rejected")
+          (w/chk (and (eq (at po 0) (j/json-true)) (eq (at po 1) (j/json-false)) (eq (at po 2) (j/json-false))) "permit single-use + revoke") 1)
+        (progn
+          (w/chk-eq-i (j/jget-int g0 "coLen" 0) 1 "coalescer 1 rAF")
+          (w/chk-eq-i (len co) 4 "coalescer FIFO 4 records")
+          (w/chk (and (fx= (at (at co 0) 0) 15) (fx= (at (at co 0) 1) 0)
+                      (fx= (at (at co 1) 0) 15) (fx= (at (at co 1) 1) 1) (fx= (at (at co 1) 2) 400)
+                      (fx= (at (at co 2) 0) 16) (fx= (at (at co 2) 1) 1)
+                      (fx= (at (at co 3) 0) 15) (fx= (at (at co 3) 1) 2)) "coalescer FIFO exact order") 1))
+      0)))
+
+;; Run Section 5A (TAP/DOUBLE_TAP deferral + full touch-pointerup/cancel/LONG/native-button-child) and return pass count.
+(def- run-gesture-tap-tests ((node-bin str)) -> i64 !exec
+  (let* ((tt (w/tap-tree 1 nil))
+         (lp-tree (w/base-tree 1 (list (w/op-bind 2 3 90) (w/op-bind 3 2 77))))
+         (r (w/run-shim node-bin
+              (list
+                "{\"op\":\"misc\",\"kind\":\"gest\"}"
+                ;; TAP immediate (handler 77) + defer 299ms/300ms + DOUBLE_TAP fields + far re-arm
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode tt) "}") "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"clientX\":1,\"clientY\":1}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":10,\"clientY\":10}},{\"k\":\"adv\",\"ms\":299}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":1},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":10,\"clientY\":10}},{\"k\":\"adv\",\"ms\":200},{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":20,\"clientY\":20}},{\"k\":\"adv\",\"ms\":400},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":10,\"clientY\":10}},{\"k\":\"adv\",\"ms\":100},{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":60,\"clientY\":10}},{\"k\":\"adv\",\"ms\":400},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Touch pointerup: initial cursor, immediate TAP + ghost suppress, drag>10px, detail=0 keyboard, post-reset mount capture, pointercancel, unbind cursor
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode tt) "}") "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":5,\"isPrimary\":true,\"clientX\":50,\"clientY\":60}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":5,\"isPrimary\":true,\"isTrusted\":true,\"eventPhase\":2,\"clientX\":52,\"clientY\":61}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"eventPhase\":2,\"clientX\":52,\"clientY\":61}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":6,\"isPrimary\":true,\"clientX\":50,\"clientY\":60}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointermove\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":6,\"clientX\":50,\"clientY\":85}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":6,\"clientX\":50,\"clientY\":85}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":1,\"clientX\":50,\"clientY\":85}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":8,\"isPrimary\":true,\"clientX\":4,\"clientY\":4}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":8,\"isPrimary\":true,\"isTrusted\":true,\"eventPhase\":2,\"clientX\":4,\"clientY\":4}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":0,\"eventPhase\":2,\"clientX\":0,\"clientY\":0}},{\"k\":\"reset_g\"},{\"k\":\"disp\",\"id\":\"mount\",\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":1,\"clientX\":4,\"clientY\":4}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":7,\"isPrimary\":true,\"clientX\":50,\"clientY\":60}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointercancel\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":7,\"clientX\":50,\"clientY\":60}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":7,\"clientX\":50,\"clientY\":60}},{\"k\":\"unbind\",\"id\":3}]}" "{\"op\":\"h_snap\"}"
+                ;; Pre-reset LONG cancel + bubbling pointerdown preserves child LONG + native <button> child guard
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode lp-tree) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":9,\"isPrimary\":true,\"clientX\":20,\"clientY\":20}},{\"k\":\"reset_g\"},{\"k\":\"adv\",\"ms\":600}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp_bubble_pd\",\"id1\":2,\"id2\":3,\"ev\":{\"pointerType\":\"touch\",\"pointerId\":11,\"isPrimary\":true,\"clientX\":20,\"clientY\":20}},{\"k\":\"adv\",\"ms\":500}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"isPrimary\":true,\"clientX\":40,\"clientY\":40}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"isPrimary\":true,\"isTrusted\":true,\"eventPhase\":2,\"clientX\":40,\"clientY\":40}},{\"k\":\"nat_btn_flow\",\"id\":3}]}")))
+         (g0 (at r 0))
+         (t0 (at r 2)) (t1 (at r 4)) (t2 (at r 6)) (t3 (at r 8)) (t4 (at r 10)) (t5 (at r 12))
+         (p0 (at r 14)) (p1 (at r 16)) (p2 (at r 18)) (r-p3 (at r 19)) (p3 (at r 20)) (p4 (at r 22))
+         (l1 (at r 25)) (l2 (at r 27)) (r-nb (at r 28)))
+    (w/t-sum
+      (list
+        (verify-gest-misc g0)
+        (let* ((b1 (j/jget-vec t1 "batches" (vec)))
+               (imm (at (j/jget-vec (at b1 1) "recs" (vec)) 0))
+               (b3 (j/jget-vec t3 "batches" (vec)))
+               (b4 (j/jget-vec t4 "batches" (vec)))
+               (dt-recs (flat-recs b4 (len b3) (vec)))
+               (dt0 (at dt-recs 0))
+               (far-recs (flat-recs (j/jget-vec t5 "batches" (vec)) (len b4) (vec))))
+          (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map t0 "els" (map)) "2" (map)) "style" (map)) "touchAction" "") "pan-y" "TAP txt pan-y")
+          (w/chk (and (fx= (j/jget-int imm "kind" 0) 2) (fx= (j/jget-int imm "handler" 0) 77)) "immediate TAP handler 77")
+          (w/chk-eq-i (len (j/jget-vec t2 "batches" (vec))) (len b1) "TAP deferred at 299ms")
+          (w/chk-eq-i (j/jget-int (at (j/jget-vec (at b3 (len b1)) "recs" (vec)) 0) "kind" 0) 2 "TAP fires at 300ms")
+          (w/chk (and (fx= (len dt-recs) 1) (fx= (j/jget-int dt0 "kind" 0) 17)
+                      (fx= (j/jget-int dt0 "arg1" -1) 0) (fx= (j/jget-int dt0 "arg4" -1) 0)) "DOUBLE_TAP exact fields")
+          (w/chk (and (fx= (count-rec-kind far-recs 2 0 0) 1) (fx= (count-rec-kind far-recs 17 0 0) 0)) "far second click re-arms") 1)
+        (let* ((b0n (len (j/jget-vec p0 "batches" (vec))))
+               (b1 (j/jget-vec p1 "batches" (vec))) (b2 (j/jget-vec p2 "batches" (vec)))
+               (b3 (j/jget-vec p3 "batches" (vec))) (b4 (j/jget-vec p4 "batches" (vec)))
+               (nb (at (j/jget-vec r-nb "rets" (vec)) 2))
+               (l2-recs (flat-recs (j/jget-vec l2 "batches" (vec)) (len (j/jget-vec l1 "batches" (vec))) (vec))))
+          (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map p0 "els" (map)) "3" (map)) "style" (map)) "cursor" "") "pointer" "initial TAP cursor pointer")
+          (w/chk-eq-i (len (flat-recs b1 b0n (vec))) 1 "touch pointerup immediate TAP + ghost suppressed")
+          (w/chk-eq-i (len (flat-recs b2 (len b1) (vec))) 0 "drag >10px + click does not fire TAP")
+          (w/chk-eq-i (count-rec-kind (flat-recs b3 (len b2) (vec)) 2 0 0) 2 "keyboard detail=0 not swallowed")
+          (w/chk (j/jget-bool (at (j/jget-vec r-p3 "rets" (vec)) 3) "dp" nil) "post-reset mount capture suppresses ghost click")
+          (w/chk-eq-i (len (flat-recs b4 (len b3) (vec))) 0 "pointercancel clears pending touch tap")
+          (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map p4 "els" (map)) "3" (map)) "style" (map)) "cursor" "x") "" "unbind TAP clears cursor")
+          (w/chk-eq-i (len (j/jget-vec l1 "batches" (vec))) 1 "reset() cancels pre-reset LONG timer")
+          (w/chk (and (fx= (len l2-recs) 1) (fx= (j/jget-int (at l2-recs 0) "kind" 0) 3)) "bubbling pointerdown preserves child LONG")
+          (w/chk (and (not (j/jget-bool nb "dp" t)) (fx= (j/jget-int nb "nEv" -1) 0)) "native <button> child not hijacked") 1))
+      0)))
+
+;; Assert TEXT_CHANGE records match exact (arg1 . str) pairs with target 4, handler 88, and non-zero even revisions.
+(def- chk-text-revs ((rs (vec any)) (wants (list (pair i64 str))) (i i64)) -> bool
+  (cond
+    ((null wants) (w/chk-eq-i i (len rs) "TEXT_CHANGE count"))
+    ((fx>= i (len rs)) (w/chk nil (cat "TEXT_CHANGE short at " (str i))))
+    (t (let* ((r (at rs i)) (w (car wants)) (a1 (j/jget-int r "arg1" -1)))
+         (w/chk-eq-i (j/jget-int r "target" -1) 4 (cat "TEXT_CHANGE[" (str i) "].target"))
+         (w/chk-eq-i (j/jget-int r "handler" -1) 88 (cat "TEXT_CHANGE[" (str i) "].handler"))
+         (w/chk (and (fx> a1 0) (fx= (fxand a1 1) 0)) (cat "TEXT_CHANGE[" (str i) "] non-zero even"))
+         (w/chk-eq-i a1 (car w) (cat "TEXT_CHANGE[" (str i) "].arg1"))
+         (w/chk-eq-s (j/jget-str r "str" "") (cdr w) (cat "TEXT_CHANGE[" (str i) "].str"))
+         (chk-text-revs rs (cdr wants) (fx+ i 1))))))
+
+;; Run Section 5B (PINCH, PAN, direct-flush order, trusted/scripted permits, rAF effects, unbind PAN, amRev) and return pass count.
+(def- run-gesture-pinch-pan-permit-tests ((node-bin str)) -> i64 !exec
+  (let* ((p-pinch (w/base-tree 1 (list (w/op-bind 2 15 50))))
+         (p-pan (w/base-tree 1 (list (w/op-bind 2 16 51) (w/op-i32 1 23 512))))
+         (p-pan1 (w/base-tree 1 (list (w/op-bind 2 16 51))))
+         (p-unb-pan (w/ambp 0 1 2 (list (w/op-bind 2 16 0))))
+         (p-unb-tap (w/ambp 0 1 2 (list (w/op-bind 3 2 0))))
+         (p-ti (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0)
+                                   (w/op-bind 4 4 88) (w/op-frame 1 0 0 6400 12800) (w/op-frame 4 0 2400 3200 640))))
+         (ef-2sh (w/amef 1 (list (vec 11 6 "native.share\n{\"text\":\"hi\"}") (vec 12 6 "native.share\n{\"text\":\"hi\"}"))))
+         (ef-1sh (w/amef 1 (list (vec 13 6 "native.share\n{\"text\":\"hi\"}"))))
+         (ef-raf (w/amef 1 (list (vec 1 2 "a") (vec 2 6 "native.share\n{\"text\":\"hi\"}") (vec 3 2 "b"))))
+         (r (w/run-shim node-bin
+              (list
+                ;; PINCH-only + ledger during & after + exact [[0,256],[1,512],[2,512]] + ctrl+wheel
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pinch) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"touchmove\",\"ev\":{\"touches\":[{\"clientX\":1,\"clientY\":1}]}},{\"k\":\"disp\",\"id\":2,\"t\":\"touchstart\",\"ev\":{\"touches\":[{\"clientX\":0,\"clientY\":0},{\"clientX\":100,\"clientY\":0}]}},{\"k\":\"disp\",\"id\":2,\"t\":\"touchmove\",\"ev\":{\"touches\":[{\"clientX\":0,\"clientY\":0},{\"clientX\":200,\"clientY\":0}]}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"touchend\",\"ev\":{\"touches\":[]}},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"wheel\",\"ev\":{\"ctrlKey\":false,\"deltaY\":5}},{\"k\":\"disp\",\"id\":2,\"t\":\"wheel\",\"ev\":{\"ctrlKey\":true,\"deltaY\":-10,\"clientX\":5,\"clientY\":5}}]}"
+                ;; PAN-bound: touchAction none, captured==1, [[0,0,0],[1,160,0],[3,0,0]], panVx==100
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pan) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerId\":1,\"clientX\":10,\"clientY\":10}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":100},{\"k\":\"disp\",\"id\":2,\"t\":\"pointermove\",\"ev\":{\"pointerId\":1,\"clientX\":30,\"clientY\":10}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointercancel\",\"ev\":{\"pointerId\":1}},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Direct flushes rAF first ["15","2"] then revalidates & drops TAP ([1])
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pinch) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"rc\":0},{\"rc\":0},{\"patch\":" (j/encode p-unb-tap) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"direct\",\"ev\":{\"kind\":2,\"target\":3,\"handler\":77,\"arg3\":1},\"domEv\":{\"isTrusted\":true,\"type\":\"click\",\"eventPhase\":2}}]}" "{\"op\":\"h_snap\"}"
+                ;; Trusted click permit [[11,0],[12,-31]] + scripted click [13,-31]
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 nil)) ",\"effects\":" (j/encode ef-2sh) "},{\"patch\":" (j/encode (w/ambp 0 1 3 nil)) ",\"effects\":" (j/encode ef-1sh) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":false}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Flushed rAF turn effects run FIFO ["a","b"] with permit=null (arg1=2 -> -31)
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"logEff\":true,\"tree\":" (j/encode p-pinch) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 nil)) ",\"effects\":" (j/encode ef-raf) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Unbind PAN -> pan-y + TEXT_CHANGE amRev rollover (all 6 inputs)
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pan1) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-unb-pan) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-ti) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":4,\"val\":\"a\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"val\":\"ab\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"val\":\"abc\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":3,\"val\":\"odd-healed\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":4294967294,\"val\":\"roll-even\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":4294967295,\"val\":\"roll-odd\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+         (r-pi1 (at r 1)) (s-pi1 (at r 2)) (s-pi2 (at r 4)) (r-pi3 (at r 5))
+         (s-pa1 (at r 8)) (s-pa2 (at r 10))
+         (s-fl1 (at r 14)) (s-fl2 (at r 16))
+         (s-sh1 (at r 20)) (s-sh2 (at r 22))
+         (s-rf (at r 26)) (s-ub0 (at r 28)) (s-ub (at r 31)) (s-ti (at r 34)))
+    (w/t-sum
+      (list
+        (let* ((bs (j/jget-vec s-pi2 "batches" (vec)))
+               (prs (filter-rec-kind (j/jget-vec (at bs (fx- (len bs) 1)) "recs" (vec)) 15 0 (vec))))
+          (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map s-pi1 "els" (map)) "2" (map)) "style" (map)) "touchAction" "") "pan-y" "PINCH pan-y")
+          (w/chk (and (not (j/jget-bool (at (j/jget-vec r-pi1 "rets" (vec)) 0) "dp" t))
+                      (j/jget-bool (at (j/jget-vec r-pi1 "rets" (vec)) 2) "dp" nil)
+                      (not (j/jget-bool (at (j/jget-vec r-pi3 "rets" (vec)) 0) "dp" t))
+                      (j/jget-bool (at (j/jget-vec r-pi3 "rets" (vec)) 1) "dp" nil)) "PINCH touchmove & wheel preventDefault")
+          (chk-ledger-eq (j/jget-vec s-pi1 "ledger" (vec)) (list (cons 2 15)) 0 "PINCH active ledger")
+          (w/chk-eq-i (len (j/jget-vec s-pi2 "ledger" (vec))) 0 "PINCH ledger cleared")
+          (w/chk (and (fx= (len prs) 3)
+                      (fx= (j/jget-int (at prs 0) "arg4" -1) 0) (fx= (j/jget-int (at prs 0) "arg0" -1) 256)
+                      (fx= (j/jget-int (at prs 1) "arg4" -1) 1) (fx= (j/jget-int (at prs 1) "arg0" -1) 512)
+                      (fx= (j/jget-int (at prs 2) "arg4" -1) 2) (fx= (j/jget-int (at prs 2) "arg0" -1) 512)) "PINCH exact [[0,256],[1,512],[2,512]]") 1)
+        (let* ((e2 (j/jget-map (j/jget-map s-pa1 "els" (map)) "2" (map)))
+               (bs (j/jget-vec s-pa2 "batches" (vec)))
+               (prs (j/jget-vec (at bs (fx- (len bs) 1)) "recs" (vec))))
+          (w/chk-eq-s (j/jget-str (j/jget-map e2 "style" (map)) "touchAction" "") "none" "PAN touchAction none")
+          (w/chk-eq-i (j/jget-int e2 "cap" 0) 1 "PAN captured == 1")
+          (w/chk (and (fx= (len prs) 3)
+                      (fx= (j/jget-int (at prs 0) "arg4" -1) 0) (fx= (j/jget-int (at prs 0) "arg0" -1) 0) (fx= (j/jget-int (at prs 0) "arg2" -1) 0)
+                      (fx= (j/jget-int (at prs 1) "arg4" -1) 1) (fx= (j/jget-int (at prs 1) "arg0" -1) 160) (fx= (j/jget-int (at prs 1) "arg2" -1) 0)
+                      (fx= (j/jget-int (at prs 2) "arg4" -1) 3) (fx= (j/jget-int (at prs 2) "arg0" -1) 0) (fx= (j/jget-int (at prs 2) "arg2" -1) 0)
+                      (fx= (pan-vx-s16 (j/jget-int (at prs 1) "arg1" 0)) 100)) "PAN exact deltas + panVx 100") 1)
+        (progn
+          (chk-batch-seq (j/jget-vec s-fl1 "batches" (vec)) 1 2 (list "15" "2") "direct-flush order [15,2]")
+          (let ((b2 (j/jget-vec s-fl2 "batches" (vec))))
+            (w/chk (and (fx= (len b2) 4) (fx= (len (j/jget-vec (at b2 3) "recs" (vec))) 1)) "direct-flush revalidates [1]")) 1)
+        (let* ((rs1 (flat-recs (j/jget-vec s-sh1 "batches" (vec)) 0 (vec)))
+               (rs2 (flat-recs (j/jget-vec s-sh2 "batches" (vec)) 0 (vec))))
+          (w/chk (and (fx= (j/jget-int s-sh1 "shared" 0) 1) (fx= (j/jget-int s-sh2 "shared" 0) 1)
+                      (fx= (j/jget-int (find-rec-kind-arg1 rs1 9 11 0) "arg2" -99) 0)
+                      (fx= (j/jget-int (find-rec-kind-arg1 rs1 9 12 0) "arg2" -99) -31)
+                      (fx= (j/jget-int (find-rec-kind-arg1 rs2 9 13 0) "arg2" -99) -31))
+                 "trusted click [[11,0],[12,-31]] + scripted [13,-31]") 1)
+        (let ((rsf (flat-recs (j/jget-vec s-rf "batches" (vec)) 0 (vec))))
+          (chk-svec (j/jget-vec s-rf "logs" (vec)) (list "a" "b") 0 "rAF effects FIFO order")
+          (w/chk (and (fx= (j/jget-int s-rf "shared" -1) 0)
+                      (fx= (j/jget-int (find-rec-kind-arg1 rsf 9 2 0) "arg2" -99) -31)) "rAF effect arg1=2 -> -31") 1)
+        (let ((ub0e2 (j/jget-map (j/jget-map s-ub0 "els" (map)) "2" (map)))
+              (ube2 (j/jget-map (j/jget-map s-ub "els" (map)) "2" (map))))
+          (w/chk-eq-s (j/jget-str (j/jget-map ub0e2 "style" (map)) "touchAction" "") "none" "PAN initial touchAction none")
+          (w/chk-eq-s (j/jget-str (j/jget-map ube2 "style" (map)) "touchAction" "") "pan-y" "unbind PAN -> pan-y")
+          (w/chk-eq-i (len (j/jget-vec ube2 "bKeys" (vec))) 0 "unbind PAN clears committed binding") 1)
+        (progn
+          (chk-text-revs (filter-rec-kind (flat-recs (j/jget-vec s-ti "batches" (vec)) 1 (vec)) 4 0 (vec))
+            (list (cons 2 "a") (cons 4 "ab") (cons 6 "abc") (cons 4 "odd-healed") (cons 2 "roll-even") (cons 2 "roll-odd")) 0) 1))
+      0)))
+
+;; Run Section 6 (all 7 native widget, registry, 9 Phase 1 AmInvalid rejections, services, proto-pollution tests).
+(def- run-native-tests ((node-bin str)) -> i64 !exec
+  (let* ((nt1 (w/native-tree 1 "{\"id\":1}" nil))
+         (p-reb (w/ambp 0 1 2 (list (w/op-bind 2 18 34))))
+         (p-cfg (w/ambp 0 1 3 (list (w/op-str 2 109 ""))))
+         (p-badcfg (w/ambp 0 1 2 (list (w/op-str 2 109 "bad"))))
+         (neg1 (w/ambp 0 1 2 (list (w/op-str 2 108 "other.kind"))))
+         (neg2 (w/ambp 0 1 2 (list (w/op-create 9 0) (w/op-insert 2 9 0))))
+         (neg3 (w/ambp 0 1 2 (list (w/op-unset 2 108))))
+         (neg4 (w/ambp 0 1 2 (list (w/op-str 2 109 (repeat-str "x" 8193 "")))))
+         (neg5 (w/ambp 0 1 2 (list (w/op-str 2 109 (cat "a" (w/bytes-of (list 0)))))))
+         (neg6 (w/ambp 0 1 2 (list (w/op-bind 1 18 1))))
+         (neg7 (w/ambp 0 1 2 (list (w/op-str 1 108 "a.b"))))
+         (neg8 (w/ambp 1 1 2 (list (w/op-create 5 9) (w/op-create 6 12) (w/op-str 6 108 "a.b") (w/op-root 5) (w/op-insert 5 6 0))))
+         (neg9 (w/ambp 1 1 2 (list (w/op-create 5 12) (w/op-root 5))))
+         (r (w/run-shim node-bin
+              (list
+                "{\"op\":\"misc\",\"kind\":\"nat_reg\"}"
+                ;; create -> updateConfig -> setFrame + NATIVE_EVENT + rebind + config update
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{},\"tree\":" (j/encode nt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"rc\":0},{\"patch\":" (j/encode p-reb) "},{\"patch\":" (j/encode p-cfg) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"nat_emit\",\"code\":7,\"a1\":3,\"a2\":-4,\"str\":\"{\\\"bookmarked\\\":true}\"},{\"k\":\"tick\"},{\"k\":\"nat_emit\",\"code\":2147483648,\"a1\":0,\"a2\":0,\"str\":\"\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"a\\u0000b\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"},{\"k\":\"guard_turn\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; factory create throw -> inert placeholder
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{\"failCreate\":true},\"tree\":" (j/encode nt1) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"}]}" "{\"op\":\"h_snap\"}"
+                ;; retained updateConfig throw -> destroy + placeholder; unregistered kind -> placeholder
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"reg\":{\"failCfg\":\"bad\"},\"tree\":" (j/encode nt1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-badcfg) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"nat_emit\",\"code\":1,\"a1\":0,\"a2\":0,\"str\":\"\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nt1) "}") "{\"op\":\"h_snap\"}"
+                ;; All 9 Phase 1 native AmInvalid rejections via binary decodeAmbp + R.prepare
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nt1) "}")
+                (cat "{\"op\":\"h_act\",\"acts\":["
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg1) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg2) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg3) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg4) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg5) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg6) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"hex\":" (j/encode neg7) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"empty\":true,\"hex\":" (j/encode neg8) "},"
+                     "{\"k\":\"prep_ambp_bin\",\"empty\":true,\"hex\":" (j/encode neg9) "}]}")))))
+    (let ((nr (at r 0)) (r-n1 (at r 3)) (s-n1 (at r 4)) (r-fc (at r 6)) (s-fc (at r 7))
+          (r-uc (at r 10)) (s-uc (at r 11)) (s-ur (at r 13)) (r-p1 (j/jget-vec (at r 15) "rets" (vec))))
+      (let ((anc (j/jget-map nr "anc" (map))) (nul (j/jget-vec nr "nul" (vec))))
+        (w/t-sum
+          (list
+            (progn
+              (w/chk (and (j/jget-bool nr "hasA" nil) (not (j/jget-bool nr "hasB" t)) (not (j/jget-bool nr "hasUnreg" t))) "registry isolation")
+              (chk-all-bool (j/jget-vec nr "badThrows" (vec)) t 0 "bad registry view names throw")
+              (w/chk (and (j/jget-bool nr "effFrozen" nil) (not (j/jget-bool nr "effActSens" t))) "effect frozen + activationSensitive=false") 1)
+            (progn
+              (chk-ivec (j/jget-vec nr "errMap" (vec)) (list -30 -31 -26 -26 -31 -25 -26 0 -26 -25 -31 -31) 0 "standard services error map")
+              (w/chk (and (equal (j/jget-str anc "href" "") "https://example.com/@zorp") (equal (j/jget-str anc "tgt" "") "_blank")
+                          (equal (j/jget-str anc "rel" "") "noopener noreferrer") (j/jget-bool anc "det" nil)) "open_url anchor attrs") 1)
+            (progn
+              (chk-all-null (j/jget-vec nr "protoVals" (vec)) 0 "prototype pollution keys rejected")
+              (w/chk-eq-i (j/jget-int nr "protoDisp" 0) -26 "dispatchNative rejects constructor proto key")
+              (w/chk-eq-i (j/jget-int nr "protoShared" -1) 0 "dispatchNative proto reject has no share side effect")
+              (w/chk-eq-s (j/jget-str (j/jget-map nr "okVal" (map)) "text" "") "ok" "valid native.share body admitted")
+              (chk-all-null nul 0 "NUL bytes rejected in flat JSON") 1)
+            (let* ((nl1 (j/jget-vec s-n1 "natLog" (vec)))
+                   (evs18 (filter-rec-kind (flat-recs (j/jget-vec s-n1 "batches" (vec)) 0 (vec)) 18 0 (vec)))
+                   (ev0 (at evs18 0)))
+              (w/chk (and (equal (str (at nl1 0)) "create:alienpic.world_card")
+                          (equal (str (at nl1 1)) "cfg:{\"id\":1}")
+                          (equal (str (at nl1 2)) "frame:200x100")
+                          (jvec-has nl1 "cfg:" 0)) "native lifecycle log order + cfg: update")
+              (w/chk (and (eq (at (j/jget-vec r-n1 "rets" (vec)) 0) (j/json-true))
+                          (eq (at (j/jget-vec r-n1 "rets" (vec)) 1) (j/json-false))
+                          (eq (at (j/jget-vec r-n1 "rets" (vec)) 2) (j/json-false))
+                          (fx= (len evs18) 1) (fx= (j/jget-int ev0 "target" 0) 2) (fx= (j/jget-int ev0 "handler" 0) 33)
+                          (fx= (j/jget-int ev0 "arg0" 0) 7) (fx= (j/jget-int ev0 "arg1" 0) 3) (fx= (j/jget-int ev0 "arg2" 0) -4)
+                          (fx= (j/jget-int ev0 "arg3" 0) 1) (fx= (j/jget-int ev0 "arg4" -1) 0)
+                          (equal (j/jget-str ev0 "str" "") "{\"bookmarked\":true}")) "exact NATIVE_EVENT + bind_gen") 1)
+            (let ((fc2 (j/jget-map (j/jget-map s-fc "els" (map)) "2" (map))))
+              (w/chk (and (eq (at (j/jget-vec r-fc "rets" (vec)) 0) (j/json-false))
+                          (fx= (j/jget-int fc2 "kids" -1) 0) (fx= (j/jget-int fc2 "natMount" 0) -1)
+                          (j/jget-bool fc2 "natAborted" nil) (equal (j/jget-str s-fc "state" "") "READY"))
+                     "create throw inert placeholder + aborted scope") 1)
+            (let ((uc2 (j/jget-map (j/jget-map s-uc "els" (map)) "2" (map))))
+              (w/chk (and (jvec-has (j/jget-vec s-uc "natLog" (vec)) "destroy" 0)
+                          (eq (at (j/jget-vec r-uc "rets" (vec)) 0) (j/json-false))
+                          (fx= (j/jget-int uc2 "natMount" 0) -1) (fx= (j/jget-int uc2 "kids" -1) 0)
+                          (equal (j/jget-str s-uc "state" "") "READY")
+                          (fx= (j/jget-int (j/jget-map (j/jget-map s-ur "els" (map)) "2" (map)) "kids" -1) 0))
+                     "updateConfig throw destroy + unregistered placeholder") 1)
+            (progn
+              (w/chk-eq-i (len r-p1) 9 "all 9 Phase 1 native negatives executed")
+              (chk-all-am-invalid r-p1 0 "Phase 1 native AmInvalid") 1))
+          0)))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Reconciler AM_P_CONTENT_MODE + Wave 16B/22B/24B/25C/26D + Scroll/Gesture Polish (8 tests)
+;; ---------------------------------------------------------------------------
+
+;; Assert all raw Wave 22B/24B/25C JS-runtime values in Pure Alien and return dynamic pass count.
+(def- verify-waves-extra ((we any) (az any) (mhd any) (w25r (vec any)) (w25s any)) -> i64
+  (let ((ho (j/jget-map we "handoff" (map))) (st (j/jget-map we "stale" (map)))
+        (pa (j/jget-map we "paste" (map))) (lp (j/jget-vec we "lp" (vec)))
+        (dr (j/jget-map we "drop" (map))) (inv0 (j/jget-vec we "inv0" (vec)))
+        (wm (j/jget-vec we "wMax" (vec))))
+    (w/t-sum
+      (list
+        (progn
+          (w/chk-eq-i (j/jget-int we "destN" 0) 1 "native destroy-on-throw")
+          (w/chk-eq-i (j/jget-int we "rafN" 0) 1 "strict rAF receiver")
+          (w/chk-eq-i (j/jget-int we "nanCount" -1) 0 "wheel after pan no NaN")
+          (w/chk (and (fx= (j/jget-int ho "tm" -1) 0) (not (j/jget-bool ho "has15" t))
+                      (j/jget-bool ho "has16" nil) (fx> (j/jget-int ho "end15" 0) 0)) "wheel->pan handoff")
+          (w/chk (and (fx= (j/jget-int st "kind8" 0) 16) (j/jget-bool st "has16" nil)
+                      (fx= (j/jget-int we "ledSize" -1) 0)) "stale wheel timer safe")
+          (w/chk (and (fx= (j/jget-int pa "n" 0) 1) (fx<= (j/jget-int pa "utf8" 99999) 65535)
+                      (fx= (j/jget-int pa "len" 0) 65534)) "UTF-8 paste cap at 65534") 1)
+        (progn
+          (chk-ivec lp (list 1 1 0) 0 "single long-press timer")
+          (w/chk (and (fx= (j/jget-int we "amGClr" -1) 0) (fx= (j/jget-int we "panKind" 0) 16)
+                      (fx= (j/jget-int we "dupFired" -1) 0) (fx= (j/jget-int we "dupSize" 0) 1)
+                      (fx= (j/jget-int we "p3Kind" 0) 15) (fx= (j/jget-int we "p3Size" 0) 2)) "touch reset/dup/3-finger")
+          (w/chk (and (not (j/jget-bool we "has13" t)) (fx= (at wm 0) 4096) (fx< (j/jget-int we "recMaxArg0" 9999) 4096)
+                      (fx= (j/jget-int we "wMin" 0) 16) (fx> (j/jget-int we "recMinArg0" 0) 16)) "wheel NaN/clamp bounds") 1)
+        (progn
+          (chk-all-bool (j/jget-vec we "badTypesHits" (vec)) nil 0 "w24b bad-types all rejected")
+          (w/chk (and (j/jget-bool we "writeRet" nil) (fx= (j/jget-int we "writeByte3" 0) 4)) "host.write survives mem.grow")
+          (w/chk (and (fx= (j/jget-int dr "tSent" -1) 0) (fx= (j/jget-int dr "clr" 0) 2) (fx= (j/jget-int dr "lOff" 0) 1)
+                      (not (j/jget-bool dr "hasTap9" t)) (not (j/jget-bool dr "hasSess9" t))
+                      (fx= (j/jget-int dr "amG2" -1) 0) (not (j/jget-bool dr "hasEl2" t))) "Reconciler.drop clears timers/ledger")
+          (w/chk (and (j/jget-bool we "liveT" nil) (not (j/jget-bool we "liveF" t))
+                      (fx= (len (j/jget-vec we "doneC" (vec))) 2)) "Host live epoch & dispatch errors")
+          (w/chk (and (fx= (at inv0 0) 50) (fx= (at inv0 1) 40) (fx= (j/jget-int we "packNaN" -1) 0)
+                      (fx= (j/jget-int we "evInfLen" 0) 44) (j/jget-bool we "pinvFin" nil)
+                      (fx<= (j/jget-int we "pinvAbs" 999999999) (j/jget-int we "q4Max" 0))
+                      (fx= (j/jget-int we "elPSize" 0) 1) (not (j/jget-bool we "elPHas2" t))) "R357 bounds & pointer cap")
+          (w/chk (and (equal (j/jget-str az "msg" "") "id")
+                      (not (j/jget-bool (j/jget-map mhd "state" (map)) "amModal" t))
+                      (equal (j/jget-str (at w25r 0) "msg" "") "0")
+                      (not (has (j/jget-map w25s "els" (map)) "2"))) "AMEF id=0 + dispose + unreachable") 1))
+      0)))
+
+;; Run Wave 26D (props 30..32, event 19, amPropI32Default, form props + IME guard, AM_EV_LIFECYCLE singleton) and return pass count.
+(def- run-wave26d-tests ((node-bin str)) -> i64 !exec
+  (let* ((r (w/run-shim node-bin
+              (list
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,4]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,5]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,30,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,4]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,5]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,31,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,1]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,2]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,32,0]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[2,19]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[1,19]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[2,20]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"AM.amPropI32Default\",[\"constructor\"]]]}"
+                "{\"op\":\"proto\",\"qs\":[[\"AM.amPropI32Default\",[23]]]}"
+                ;; Form props + IME composition guard + AM_EV_LIFECYCLE singleton batches
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"wave26d_form\"},{\"k\":\"lifecycle\",\"v\":-1},{\"k\":\"lifecycle\",\"v\":5},{\"k\":\"lifecycle\",\"v\":1.5},{\"k\":\"busy\",\"v\":true},{\"k\":\"lifecycle\",\"v\":1},{\"k\":\"busy\",\"v\":false},{\"k\":\"lifecycle\",\"v\":4},{\"k\":\"tick\"}]}"
+                "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"destroy\"},{\"k\":\"lifecycle\",\"v\":0}]}")))
+         (rets (j/jget-vec (at r 18) "rets" (vec)))
+         (fm (at rets 0))
+         (s1 (j/jget-map fm "s1" (map))) (s2 (j/jget-map fm "s2" (map))) (s3 (j/jget-map fm "s3" (map)))
+         (bs (j/jget-vec (at r 19) "batches" (vec)))
+         (b1 (j/jget-vec (at bs 1) "recs" (vec))) (b2 (j/jget-vec (at bs 2) "recs" (vec)))
+         (drets (j/jget-vec (at r 20) "rets" (vec))))
+    (w/chk (and (j/jget-bool (at r 0) "propValid" nil) (j/jget-bool (at r 1) "propValid" nil)
+                (not (j/jget-bool (at r 2) "propValid" t)) (not (j/jget-bool (at r 3) "propValid" t))
+                (j/jget-bool (at r 4) "propValid" nil) (j/jget-bool (at r 5) "propValid" nil)
+                (not (j/jget-bool (at r 6) "propValid" t)) (not (j/jget-bool (at r 7) "propValid" t))
+                (j/jget-bool (at r 8) "propValid" nil) (j/jget-bool (at r 9) "propValid" nil)
+                (not (j/jget-bool (at r 10) "propValid" t)) (not (j/jget-bool (at r 11) "propValid" t))
+                (j/jget-bool (at r 12) "AM.amProfileEventAdmitted" nil)
+                (not (j/jget-bool (at r 13) "AM.amProfileEventAdmitted" t))
+                (not (j/jget-bool (at r 14) "AM.amProfileEventAdmitted" t))
+                (fx= (j/jget-int (at r 15) "AM.amPropI32Default" -1) 0)
+                (fx= (j/jget-int (at r 16) "AM.amPropI32Default" -1) 256)) "w26d protocol gates + defaults")
+    (w/chk (and (equal (j/jget-str s1 "type" "") "password") (equal (j/jget-str s1 "ekh" "") "send")
+                (equal (j/jget-str s1 "val" "") "init")
+                (equal (j/jget-str s2 "type" "") "text") (equal (j/jget-str s2 "im" "") "numeric")
+                (fx= (j/jget-int s2 "bn" 0) 1) (fx= (j/jget-int s3 "fn" 0) 1)
+                (fx= (j/jget-int fm "nMid" -1) 0) (equal (j/jget-str fm "vMid" "") "nihon")
+                (fx= (j/jget-int fm "nEnd" 0) 1) (equal (j/jget-str fm "sEnd" "") (w/bytes-of (list 230 151 165 230 156 172)))
+                (equal (j/jget-str fm "tEmail" "") "email") (fx= (j/jget-int fm "nRes" 0) 2)) "w26d form + IME guard")
+    (w/chk (and (eq (at rets 1) (j/json-false)) (eq (at rets 2) (j/json-false)) (eq (at rets 3) (j/json-false))
+                (eq (at rets 4) (j/json-true)) (eq (at rets 5) (j/json-true))
+                (fx>= (len bs) 3) (fx= (len b1) 1) (fx= (j/jget-int (at b1 0) "kind" 0) 19) (fx= (j/jget-int (at b1 0) "arg0" 0) 1)
+                (fx= (len b2) 1) (fx= (j/jget-int (at b2 0) "kind" 0) 19) (fx= (j/jget-int (at b2 0) "arg0" 0) 4)
+                (eq (at drets 1) (j/json-false))) "w26d AM_EV_LIFECYCLE singleton batches")
+    1))
+
+;; Run scroll/gesture polish Part A (iOS momentum, syncKids, onScroll/2nd-finger, nested TAP, 650ms/8px/Enter, DOUBLE_TAP-only).
+(def- run-scroll-polish-a ((node-bin str)) -> bool !exec
+  (let* ((pol-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-create 2 0) (w/op-create 3 0) (w/op-create 4 7)
+                                       (w/op-root 1) (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 2 4 0)
+                                       (w/op-frame 1 0 0 6400 12800) (w/op-frame 2 0 0 6400 3200) (w/op-frame 3 0 3200 6400 3200)
+                                       (w/op-frame 4 0 0 1600 1600) (w/op-bind 2 16 81) (w/op-bind 2 2 82) (w/op-bind 4 2 83)
+                                       (w/op-list 1 9 100 0 3 3200 0 0 0))))
+         (pol-slide (w/ambp 0 1 2 (list (w/op-remove 1 2) (w/op-remove 2 4) (w/op-destroy 4) (w/op-destroy 2)
+                                        (w/op-create 5 0) (w/op-insert 1 5 1) (w/op-frame 5 0 6400 6400 3200)
+                                        (w/op-list 1 9 100 1 4 3200 3200 0 0))))
+         (nest-tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-root 1)
+                                        (w/op-insert 1 2 0) (w/op-insert 2 3 0) (w/op-bind 2 2 10) (w/op-bind 3 2 11)
+                                        (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 6400) (w/op-frame 3 0 0 3200 3200))))
+         (dt-tree (w/base-tree 1 (list (w/op-bind 2 17 50) (w/op-bind 3 17 51) (w/op-bind 3 2 52))))
+         (r (w/run-shim node-bin
+              (list
+                ;; 1 & 2 & 6b: iOS momentum, async decode, inList pan-y, syncKids, onScroll vel=0, touch/fling/jump, 2nd finger
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode pol-tree) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode pol-slide) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"set_el\",\"id\":1,\"clientH\":800},{\"k\":\"disp\",\"id\":1,\"t\":\"touchstart\"},{\"k\":\"set_el\",\"id\":1,\"scrollTop\":400},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\"},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_scroll\",\"id\":1,\"y\":1600,\"jump\":1},{\"k\":\"disp\",\"id\":1,\"t\":\"touchstart\",\"ev\":{\"touches\":[{},{}]}},{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\",\"ev\":{\"touches\":[{}]}},{\"k\":\"adv\",\"ms\":700},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":1,\"t\":\"touchend\",\"ev\":{\"touches\":[]}},{\"k\":\"adv\",\"ms\":651},{\"k\":\"set_scroll\",\"id\":1,\"y\":0,\"jump\":0}]}" "{\"op\":\"h_snap\"}"
+                ;; 3 & 6d(1): nested TAP dedup + 650ms/48px ghost dedup + 9px drag + keyboard Enter at (0,0)
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode nest-tree) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"save\":true,\"stopProp\":true,\"ev\":{\"isTrusted\":true,\"detail\":1,\"clientX\":20,\"clientY\":20}},{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"reuse\":true}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":11,\"isPrimary\":true,\"clientX\":100,\"clientY\":120}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":11,\"isPrimary\":true,\"clientX\":102,\"clientY\":121}},{\"k\":\"adv\",\"ms\":550},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":0,\"clientX\":130,\"clientY\":125}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"isPrimary\":true,\"clientX\":100,\"clientY\":100}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointermove\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"clientX\":100,\"clientY\":109}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":12,\"clientX\":100,\"clientY\":109}}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":41,\"isPrimary\":true,\"clientX\":10,\"clientY\":10}},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":41,\"isPrimary\":true,\"clientX\":10,\"clientY\":10}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true,\"detail\":0,\"clientX\":0,\"clientY\":0}}]}" "{\"op\":\"h_snap\"}"
+                ;; 4: DOUBLE_TAP-only no spurious TAP + TAP+DOUBLE_TAP survives same-epoch commit
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode dt-tree) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-i32 2 8 200)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"click\",\"ev\":{\"clientX\":15,\"clientY\":15}},{\"k\":\"adv\",\"ms\":350},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"clientX\":15,\"clientY\":15}},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":300},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+         (p0 (at r 1))
+         (p1 (at r 4))
+         (p2 (at r 6))
+         (p3 (at r 8))
+         (p4 (at r 10))
+         (rn1 (at r 12))
+         (n1 (at r 13))
+         (n2 (at r 15))
+         (n3 (at r 17))
+         (n4 (at r 19))
+         (d1 (at r 23))
+         (d2 (at r 25))
+         (e10 (j/jget-map (j/jget-map p0 "els" (map)) "1" (map)))
+         (e20 (j/jget-map (j/jget-map p0 "els" (map)) "2" (map)))
+         (e40 (j/jget-map (j/jget-map p0 "els" (map)) "4" (map)))
+         (e11 (j/jget-map (j/jget-map p1 "els" (map)) "1" (map)))
+         (e31 (j/jget-map (j/jget-map p1 "els" (map)) "3" (map)))
+         (p1bs (j/jget-vec p1 "batches" (vec)))
+         (sev (at (j/jget-vec (at p1bs (fx- (len p1bs) 1)) "recs" (vec)) 0))
+         (n1bs (j/jget-vec n1 "batches" (vec)))
+         (n2bs (j/jget-vec n2 "batches" (vec)))
+         (n3bs (j/jget-vec n3 "batches" (vec)))
+         (n4bs (j/jget-vec n4 "batches" (vec)))
+         (ev1 (at (j/jget-vec rn1 "rets" (vec)) 0))
+         (n1f (flat-recs n1bs 1 (vec)))
+         (d2f (filter-rec-kind (flat-recs (j/jget-vec d2 "batches" (vec)) (len (j/jget-vec d1 "batches" (vec))) (vec)) 2 0 (vec))))
+    (w/chk (and (equal (j/jget-str (j/jget-map e10 "style" (map)) "WebkitOverflowScrolling" "") "touch")
+                (equal (j/jget-str (j/jget-map e10 "style" (map)) "touchAction" "") "pan-y")
+                (equal (j/jget-str e40 "dec" "") "async")
+                (equal (j/jget-str (j/jget-map e20 "style" (map)) "touchAction" "") "pan-y")
+                (fx= (j/jget-int e31 "rmN" -1) 0)) "polish 1: iOS momentum + async decode + inList pan-y + syncKids")
+    (chk-ivec (j/jget-vec e11 "winKids" (vec)) (list 3 5) 0 "polish 1: winKids [3,5]")
+    (w/chk (and (fx= (j/jget-int sev "kind" 0) 6) (fx= (j/jget-int sev "arg2" -1) 0)
+                (fx= (j/jget-int e11 "st" 0) 400)
+                (fx= (j/jget-int (j/jget-map (j/jget-map p2 "els" (map)) "1" (map)) "st" 0) 400)
+                (fx= (j/jget-int (j/jget-map (j/jget-map p3 "els" (map)) "1" (map)) "st" 0) 100)
+                (fx= (j/jget-int (j/jget-map (j/jget-map p4 "els" (map)) "1" (map)) "st" -1) 0))
+           "polish 2+6b: vel=0 + touch/fling/forced-jump + 2nd-finger block")
+    (w/chk (and (fx= (len n1f) 1) (fx= (j/jget-int (at n1f 0) "target" 0) 3) (fx= (j/jget-int (at n1f 0) "handler" 0) 11)
+                (j/jget-bool ev1 "stp" nil) (fx= (j/jget-int ev1 "tapH" 0) 1)
+                (fx= (len (flat-recs n2bs (len n1bs) (vec))) 1)
+                (fx= (len (flat-recs n3bs (len n2bs) (vec))) 0)
+                (fx= (len (flat-recs n4bs (len n3bs) (vec))) 2)) "polish 3+6d1: nested TAP + 650ms + 9px slop + Enter")
+    (w/chk (and (fx= (len (flat-recs (j/jget-vec d1 "batches" (vec)) 1 (vec))) 0)
+                (fx= (len d2f) 1) (fx= (j/jget-int (at d2f 0) "target" 0) 3) (fx= (j/jget-int (at d2f 0) "handler" 0) 52))
+           "polish 4: DOUBLE_TAP-only + same-epoch commit")))
+
+;; Run scroll/gesture polish Part B (lostpointercapture, pointercancel, rebind TAP, PAN parent cleanup, syncKids perms, reparent PAN, UX slide/snap).
+(def- run-scroll-polish-b ((node-bin str)) -> i64 !exec
+  (let* ((r4-t (w/base-tree 1 (list (w/op-bind 2 2 60) (w/op-bind 2 17 61) (w/op-bind 2 16 62))))
+         (r5-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-root 1)
+                                   (w/op-insert 1 2 0) (w/op-insert 2 3 0) (w/op-str 1 104 "list")
+                                   (w/op-bind 2 16 70) (w/op-bind 3 2 71)
+                                   (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 6400) (w/op-frame 3 0 0 3200 3200))))
+         (r6-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 0) (w/op-create 3 0) (w/op-create 4 0) (w/op-root 1)
+                                   (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 1 4 2)
+                                   (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 1600 1600)
+                                   (w/op-frame 3 0 1600 1600 1600) (w/op-frame 4 0 3200 1600 1600))))
+         (r7-t (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 2 8) (w/op-create 3 0) (w/op-create 4 0) (w/op-root 1)
+                                   (w/op-insert 1 2 0) (w/op-insert 1 3 1) (w/op-insert 3 4 0) (w/op-bind 4 16 90)
+                                   (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 6400 3200)
+                                   (w/op-frame 3 0 0 3200 1600) (w/op-frame 4 0 0 1600 1600))))
+         (r (w/run-shim node-bin
+              (list
+                ;; 5a + 6d(2,3): lostpointercapture single+double tap, real pointercancel, rebind TAP during 300ms window
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r4-t) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":21,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":22,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":100},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"disp\",\"id\":2,\"t\":\"lostpointercapture\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":23,\"isPrimary\":true,\"clientX\":51,\"clientY\":51}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":42,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":42,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointercancel\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":43,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-bind 2 2 65)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":44,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"ev\":{\"pointerType\":\"touch\",\"pointerId\":44,\"isPrimary\":true,\"clientX\":50,\"clientY\":50}},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":310},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 5b & 7: non-scroll role=list PAN touchAction none, child pointerup no stopProp + PAN cleanup, UX slide & snap
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r5-t) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"pointerdown\",\"save\":true,\"ev\":{\"pointerType\":\"touch\",\"pointerId\":31,\"isPrimary\":true,\"clientX\":40,\"clientY\":40}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"reuse\":true},{\"k\":\"disp\",\"id\":3,\"t\":\"pointerup\",\"save\":true,\"stopProp\":true,\"ev\":{\"pointerType\":\"touch\",\"pointerId\":31,\"isPrimary\":true,\"clientX\":40,\"clientY\":40}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointerup\",\"reuse\":true}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 2 2 (list (w/op-create 4 0) (w/op-frame 4 0 0 6400 6400) (w/op-present (list (vec 101 4 1 "Chat")))))) "},{\"patch\":" (j/encode (w/ambp 0 3 3 (list (w/op-create 5 0) (w/op-frame 5 0 0 6400 6400) (w/op-i32 5 21 0) (w/op-present (list (vec 101 4 1 "Chat") (vec 102 5 1 "Snap")))))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 6a: syncKids reverse, rotate, empty
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r6-t) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-move 1 4 0) (w/op-move 1 3 1)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-move 1 4 2)))) "},{\"patch\":" (j/encode (w/ambp 0 1 4 (list (w/op-remove 1 3) (w/op-remove 1 2) (w/op-remove 1 4) (w/op-destroy 3) (w/op-destroy 2) (w/op-destroy 4)))) "}]}")
+                "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; 6c: PAN reparent into & out of ScrollView
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode r7-t) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-remove 1 3) (w/op-insert 2 3 0)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-remove 2 3) (w/op-insert 1 3 1)))) "}]}")
+                "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+         (s4a (at r 2))
+         (s4b (at r 4))
+         (s4c (at r 6))
+         (s4d (at r 9))
+         (r5a (at r 11))
+         (s5a (at r 12))
+         (s5b (at r 15))
+         (s5c (at r 17))
+         (s60 (at r 20))
+         (s61 (at r 22))
+         (s62 (at r 24))
+         (s63 (at r 26))
+         (s70 (at r 29))
+         (s71 (at r 31))
+         (s72 (at r 33))
+         (b4a (j/jget-vec s4a "batches" (vec)))
+         (b4b (j/jget-vec s4b "batches" (vec)))
+         (b4c (j/jget-vec s4c "batches" (vec)))
+         (b4d (j/jget-vec s4d "batches" (vec)))
+         (sg (filter-rec-kind (flat-recs b4a 1 (vec)) 2 0 (vec)))
+         (db (filter-rec-kind (flat-recs b4b (len b4a) (vec)) 17 0 (vec)))
+         (pc (filter-rec-kind (flat-recs b4c (len b4b) (vec)) 2 0 (vec)))
+         (rb (filter-rec-kind (flat-recs b4d (len b4c) (vec)) 2 0 (vec)))
+         (p5e2 (j/jget-map (j/jget-map s5a "els" (map)) "2" (map)))
+         (lay0 (at (j/jget-vec s5b "layers" (vec)) 0))
+         (lay1 (at (j/jget-vec s5c "layers" (vec)) 1)))
+    (w/chk (and (fx= (len sg) 1) (fx= (j/jget-int (at sg 0) "handler" 0) 60)
+                (fx= (len db) 1) (fx= (j/jget-int (at db 0) "handler" 0) 61)
+                (fx= (len pc) 0) (fx= (len rb) 0)) "polish 5a+6d2+6d3: lostpointercapture + pointercancel + rebind")
+    (w/chk (and (equal (j/jget-str (j/jget-map p5e2 "style" (map)) "touchAction" "") "none")
+                (not (j/jget-bool (at (j/jget-vec r5a "rets" (vec)) 2) "stp" t))
+                (fx= (j/jget-int p5e2 "amGSize" -1) 0) (fx= (len (j/jget-vec s5a "ledger" (vec))) 0))
+           "polish 5b: role=list PAN none + child pointerup cleanup")
+    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s60 "els" (map)) "1" (map)) "boxKids" (vec)) (list 2 3 4) 0 "syncKids init")
+    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s61 "els" (map)) "1" (map)) "boxKids" (vec)) (list 4 3 2) 0 "syncKids reverse")
+    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s62 "els" (map)) "1" (map)) "boxKids" (vec)) (list 3 2 4) 0 "syncKids rotate")
+    (chk-ivec (j/jget-vec (j/jget-map (j/jget-map s63 "els" (map)) "1" (map)) "boxKids" (vec)) nil 0 "syncKids empty")
+    (w/chk (and (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s70 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "none")
+                (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s71 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "pan-y")
+                (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map s72 "els" (map)) "4" (map)) "style" (map)) "touchAction" "") "none"))
+           "polish 6c: PAN reparent into/out of ScrollView")
+    (w/chk (and (equal (j/jget-str s5a "mountTapHL" "") "transparent")
+                (fx= (len (j/jget-vec s5b "layers" (vec))) 1)
+                (equal (j/jget-str lay0 "tx" "") "slide") (equal (j/jget-str lay0 "cls" "") "am-l am-in")
+                (equal (j/jget-str lay1 "tx" "") "") (equal (j/jget-str lay1 "cls" "") "am-l"))
+           "polish 7: tap-highlight + slide + explicit snap")
+    1))
+
+;; Run Reconciler AM_P_CONTENT_MODE + Wave 16B/22B/24B/25C/26D + scroll/gesture polish and return dynamic pass count.
+(def- run-reconciler-and-wave-tests ((node-bin str)) -> i64 !exec
+  (let* ((mk-img (lambda ((m i64))
+                   (w/ambp 1 1 1 (append (list (w/op-create 1 0) (w/op-create 2 7) (w/op-create 3 0) (w/op-root 1)
+                                               (w/op-insert 1 2 0) (w/op-insert 1 3 1)
+                                               (w/op-frame 1 0 0 1600 1600) (w/op-frame 2 0 0 800 800) (w/op-frame 3 0 0 800 800)
+                                               (w/op-i32 3 18 1))
+                                         (if (fx< m -10) nil (list (w/op-i32 2 18 m)))))))
+         (img1 (w/ambp 1 1 1 (list (w/op-create 1 7) (w/op-root 1) (w/op-frame 1 0 0 800 800))))
+         (amef-zero (w/amef 1 (list (vec 0 3 ""))))
+         (amef2 (w/amef 7 (list (vec 1 1 "") (vec 2 3 ""))))
+         (r (w/run-shim node-bin
+              (list
+                ;; AM_P_CONTENT_MODE 0/1/2/99 + updates
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 1)) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 2)) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 99)) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode img1) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-i32 1 18 1)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-i32 1 18 2)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Wave 16B: same-patch create+delete, delete+recreate, destroy+ac+viewport
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":2,\"id\":1},{\"op\":1,\"id\":99,\"kind\":1},{\"op\":5,\"id\":99}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":false,\"viewEpoch\":2,\"frameSeq\":2,\"ops\":[{\"op\":1,\"id\":2,\"kind\":1},{\"op\":7,\"parent\":1,\"child\":2,\"index\":0}]}},{\"k\":\"prep_pub\",\"patch\":{\"reset\":false,\"viewEpoch\":3,\"frameSeq\":3,\"ops\":[{\"op\":4,\"parent\":1,\"child\":2},{\"op\":5,\"id\":2},{\"op\":1,\"id\":2,\"kind\":1}]}},{\"k\":\"destroy\",\"ac\":true},{\"k\":\"vp\"}]}" "{\"op\":\"h_snap\"}"
+                ;; Wave 22B + 24B + 25C extra JS runtime checks + unreachable node + zero-id AMEF + ModalHistory.dispose
+                (cat "{\"op\":\"misc\",\"kind\":\"waves_extra\",\"amef2Hex\":" (j/encode amef2) "}")
+                (cat "{\"op\":\"amef\",\"hex\":" (j/encode amef-zero) "}")
+                "{\"op\":\"mh_new\",\"hostId\":\"h25\",\"active\":1,\"entries\":[{\"amModal\":true,\"amBase\":false,\"hostId\":\"h25\",\"markerSeq\":1}]}"
+                "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"dispose\"}]}"
+                ;; Wave 25C unreachable node + Wave 22B scroll_to + destroy
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"prep_pub\",\"empty\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":1,\"id\":2,\"kind\":4},{\"op\":2,\"id\":1}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":2,\"id\":1},{\"op\":12,\"id\":1,\"x\":0,\"y\":0,\"w\":100,\"h\":100},{\"op\":1,\"id\":2,\"kind\":8},{\"op\":7,\"parent\":1,\"child\":2,\"index\":0},{\"op\":12,\"id\":2,\"x\":0,\"y\":0,\"w\":100,\"h\":100}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":false,\"viewEpoch\":2,\"frameSeq\":2,\"ops\":[{\"op\":14,\"id\":2,\"target\":40,\"jump\":1},{\"op\":4,\"parent\":1,\"child\":2},{\"op\":5,\"id\":2}]}}]}" "{\"op\":\"h_snap\"}"))))
+    (let ((im1 (at r 1)) (im2 (at r 3)) (im99 (at r 5)) (imu (at r 9))
+          (w16r (j/jget-vec (at r 11) "rets" (vec))) (w16s (at r 12))
+          (we (at r 13)) (az (at r 14)) (mhd (at r 16))
+          (w25r (j/jget-vec (at r 18) "rets" (vec))) (w25s (at r 19)))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk (and (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im1 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "cover")
+                        (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im2 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "fill")
+                        (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im99 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "contain")) "AM_P_CONTENT_MODE init") 1)
+          (progn (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map imu "els" (map)) "1" (map)) "style" (map)) "objectFit" "") "fill" "AM_P_CONTENT_MODE update") 1)
+          (progn (w/chk (and (j/jget-bool (at w16r 0) "ok" nil) (not (j/jget-bool (at w16r 2) "ok" t))
+                             (j/jget-bool (at w16r 3) "acAb" nil) (not (has (j/jget-map w16s "els" (map)) "99"))) "wave16b red-team") 1)
+          (verify-waves-extra we az mhd w25r w25s)
+          (run-wave26d-tests node-bin)
+          (progn (run-scroll-polish-a node-bin) (run-scroll-polish-b node-bin)))
+        0))))
+
+;; Print every line in list xs.
+(def- print-all ((xs (list str))) -> bool !io
+  (if (null xs) t (progn (print (car xs)) (print-all (cdr xs)))))
+
+;; CLI entry point: executes all Slice W Part 2 host checks using pure dynamic pass/skip counters.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((cwd (sh/cwd))
+         (root (if (null cwd) "." cwd))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (if (null node-bin)
+      (progn (print "[SKIP] slice_w_host_test.aln: node not found") 0)
+      (let* ((gr (run-golden-tests node-bin root))
+             (n1 (car gr)) (golden (cdr gr))
+             (n2 (run-protocol-tests node-bin))
+             (n3a (run-host-tx-a node-bin))
+             (n3b (run-host-tx-b node-bin))
+             (n4 (run-phase3-tests node-bin))
+             (n5a (run-gesture-tap-tests node-bin))
+             (n5b (run-gesture-pinch-pan-permit-tests node-bin))
+             (n6 (run-native-tests node-bin))
+             (n7a (ds/run-modal-tests node-bin))
+             (n7b (ds/run-scroll-anim-measure-tests node-bin root))
+             (n8 (ds/run-dev-client-tests node-bin))
+             (n9 (ds/run-sw-tests node-bin))
+             (n10 (run-reconciler-and-wave-tests node-bin))
+             (st11 (w/run-static-gates node-bin root))
+             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n6 n7a (car n7b) n8 n9 n10 (car st11)) 0))
+             (skip (cdr n7b)))
+        (print-all (cdr st11))
+        (print (cat "golden vectors verified: " (str golden)))
+        (print (cat (str pass) " passed, 0 failed, " (str skip) " skipped"))
+        0))))

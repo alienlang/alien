@@ -1,0 +1,1195 @@
+#!/usr/bin/env alien-run
+;;; tests/web/slice_w_wasm_test.aln -- Slice W Part 1 freestanding Wasm32 engine & wire ABI suite.
+;;; Builds release + dev alien_touch_vm.wasm, runs all Wasm binary audit rejections, bundled toolchain
+;;; preference check, LP64 C11 counter AMBP parity, ABI state machine, profile events, effects, depth,
+;;; memory lifecycle, poison boundary, dev tape, 120 Hz physics, AMBS v2, and VarList/gesture checks
+;;; via the thin Node shim tests/web/slice_w_wasm_shim.mjs.
+
+(import touch.bc_emit :as bc)
+(import slice_w_host_wire :as w)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Protocol/ABI integer constants: turn states & error codes.
+(def- UNINIT () -> i64 0)
+;; Initialized with no bytecode loaded (AM_TURN_NO_CODE).
+(def- NO-CODE () -> i64 1)
+;; Ready for next event turn (AM_TURN_IDLE).
+(def- IDLE () -> i64 2)
+;; Awaiting host text measurements (AM_TURN_MEASURE).
+(def- MEASURE () -> i64 3)
+;; Patch ready for commit or abort (AM_TURN_PATCH).
+(def- PATCH () -> i64 4)
+;; Invalid argument or illegal state error (AM_ERR_INVALID).
+(def- INVALID () -> i64 -1)
+;; Call-stack overflow error (AM_ERR_STACK).
+(def- STACK () -> i64 -6)
+;; Out-of-memory error (AM_ERR_OOM).
+(def- OOM () -> i64 -7)
+;; Turn already pending error (AM_ERR_PENDING).
+(def- PENDING () -> i64 -16)
+;; Unacknowledged effects blocking turn error (AM_ERR_EFFECTS).
+(def- EFFECTS () -> i64 -17)
+;; Re-entrant transport busy error (AM_ERR_BUSY).
+(def- BUSY () -> i64 -21)
+;; Out-of-range u32 sentinel value (0xffffffff).
+(def- BAD-U32 () -> i64 4294967295)
+
+;; Forward assertion and binary helpers to shared slice_w_host_wire module.
+(def- chk ((c bool) (m str)) -> bool (w/chk c m))
+;; Assert exact integer equality.
+(def- chk-eq-i ((g i64) (wt i64) (m str)) -> bool (w/chk-eq-i g wt m))
+;; Assert exact string equality.
+(def- chk-eq-s ((g str) (wt str) (m str)) -> bool (w/chk-eq-s g wt m))
+;; Single-quote string for POSIX /bin/sh.
+(def- sh-quote ((x str)) -> str (w/sh-quote x))
+;; Build raw byte string from list of bytes.
+(def- bytes-of ((xs (list i64))) -> str (w/bytes-of xs))
+;; Encode LE u16/u32/u64 and read LE u16/u32 / decode hex via shared module.
+(def- le16 ((v i64)) -> str (w/le16 v))
+;; Encode LE u32.
+(def- le32 ((v i64)) -> str (w/le32 v))
+;; Encode LE u64.
+(def- le64 ((v i64)) -> str (w/le64 v))
+;; Read LE u16.
+(def- rd16 ((b str) (o i64)) -> i64 (w/rd16 b o))
+;; Read LE u32.
+(def- rd32 ((b str) (o i64)) -> i64 (w/rd32 b o))
+;; Decode hex string to raw bytes.
+(def- hex-to-bytes ((h str)) -> str (w/hex-to-bytes h))
+
+;; Assert a rejection entry returned exact error code want and preserved Wasm state snapshot.
+(def- chk-rej ((r any) (want i64) (label str)) -> bool
+  (chk-eq-i (j/jget-int r "rc" 0) want label)
+  (chk (j/jget-bool r "same" nil) (cat label " mutated Wasm state")))
+
+;; Assert until_patch result satisfied all PATCH_PENDING invariants and return raw AMBP bytes.
+(def- chk-until-patch ((up any) (label str)) -> str
+  (let* ((o (j/jget-map up "out" (map))) (bs (hex-to-bytes (j/jget-str up "patchHex" ""))))
+    (chk-eq-i (j/jget-int up "st" 0) 2 (cat label " status == 2"))
+    (chk-eq-i (j/jget-int o "status" 0) 2 (cat label " out.status == 2"))
+    (chk-eq-i (j/jget-int o "flags" 0) 1 (cat label " out.flags == 1"))
+    (chk (token-gt-u32-p (j/jget-str o "token" "")) (cat label " token > u32"))
+    (chk-eq-i (j/jget-int up "ts" -1) (PATCH) (cat label " ts == PATCH"))
+    (chk-eq-s (sub bs 0 4) "AMBP" (cat label " AMBP magic"))
+    (chk-eq-i (rd16 bs 4) 1 (cat label " AMBP version == 1"))
+    bs))
+
+;; Assert BC/AMEV/AMMR staging buffers for a tier are in-bounds and mutually non-overlapping.
+(def- chk-tier-bufs ((st any) (want-bc i64) (label str)) -> bool
+  (let* ((mem (j/jget-int st "mem" 0)) (ps (j/jget-vec st "ptrs" (vec))) (cs (j/jget-vec st "caps" (vec)))
+         (p0 (at ps 0)) (c0 (at cs 0)) (p1 (at ps 1)) (c1 (at cs 1)) (p2 (at ps 2)) (c2 (at cs 2)))
+    (chk-eq-i c0 want-bc (cat label " BC cap"))
+    (chk (and (fx> p0 0) (fx> c0 0) (fx<= (fx+ p0 c0) mem) (fx> p1 0) (fx> c1 0) (fx<= (fx+ p1 c1) mem)
+              (fx> p2 0) (fx> c2 0) (fx<= (fx+ p2 c2) mem)) (cat label " buffer bounds"))
+    (chk (and (or (fx<= (fx+ p0 c0) p1) (fx<= (fx+ p1 c1) p0))
+              (or (fx<= (fx+ p0 c0) p2) (fx<= (fx+ p2 c2) p0))
+              (or (fx<= (fx+ p1 c1) p2) (fx<= (fx+ p2 c2) p1))) (cat label " non-overlap"))))
+
+;; Parse BigInt decimal token string "<digits>n" and verify > 0xffffffff.
+(def- token-gt-u32-p ((tok-s str)) -> bool
+  (let* ((n (len tok-s)) (ds (if (and (fx> n 1) (s/ends-with tok-s "n")) (sub tok-s 0 (fx- n 1)) tok-s)))
+    (> (int ds) 4294967295)))
+
+;; Construct an AMEV batch (empty when kind=0, 64B viewport/event when kind!=0).
+(def- make-amev ((kind i64) (ve i64) (fs i64) (flags i64) (gen i64)
+                 (node-id i64) (handler i64) (arg0 i64) (arg3 i64) (str-pl str)) -> str
+  (let ((hdr (cat "AMEV" (le16 1) (le16 flags) (le32 ve) (le32 fs) (le32 (if (fx= kind 0) 0 1)))))
+    (if (fx= kind 0) hdr
+      (cat hdr (bytes-of (list kind 0)) (le16 (len str-pl)) (le32 node-id) (le32 handler) (le32 0)
+           (le64 (if (fx= kind 1) 16 arg0)) (le32 (if (fx= kind 1) 5000 0)) (le32 (if (fx= kind 1) 10000 0))
+           (le32 (if (fx= kind 1) 0 arg3)) (le32 0) (le32 (if (fx= kind 1) gen 0)) str-pl))))
+
+;; Construct a 20-byte empty AMBP header packet.
+(def- make-ambp ((flags i64) (epoch i64) (seq i64)) -> str
+  (cat "AMBP" (le16 1) (le16 flags) (le32 epoch) (le32 seq) (le32 0)))
+
+;; Construct an AMBS v2 chunk envelope wrapping payload bytes.
+(def- make-ambs-chunk ((flags i64) (epoch i64) (seq i64) (idx i64) (total i64) (payload str)) -> str
+  (cat "AMBS" (le16 2) (le16 flags) (le32 epoch) (le32 seq) (le16 idx) (le16 total) (le32 0) (le32 (len payload)) payload))
+
+;; Construct an 84-byte identity AMDP delta for counter AMBC bytes.
+(def- make-identity-amdp ((counter str) (flip-byte bool)) -> str
+  (let* ((hash (sub counter (fx- (len counter) 32) (len counter)))
+         (body (cat "AMDP" (le16 1) (le16 0) hash hash (s/repeat (bytes-byte 0) 12))))
+    (if flip-byte (cat (sub body 0 50) (bytes-byte (fxxor (byte body 50) 1)) (sub body 51 (len body))) body)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pure-Alien Wasm binary mutators for audit-rejection & memory-limit tests
+;; ---------------------------------------------------------------------------
+
+;; Read ULEB128 u32 at buf[p], returning (val . next-p).
+(def- read-uleb-loop ((buf str) (p i64) (val i64) (shift i64)) -> (pair i64 i64)
+  (let* ((b (byte buf p))
+         (nv (fxor val (fxshl (fxand b 127) shift))))
+    (if (fx= (fxand b 128) 0)
+      (cons nv (fx+ p 1))
+      (read-uleb-loop buf (fx+ p 1) nv (fx+ shift 7)))))
+
+;; Read ULEB128 integer at buf[p].
+(def- read-uleb ((buf str) (p i64)) -> (pair i64 i64)
+  (read-uleb-loop buf p 0 0))
+
+;; Encode non-negative integer v as ULEB128 bytes.
+(def- enc-uleb-loop ((v i64) (sb !strbuf)) -> str
+  (if (fx< v 128)
+    (strbuf-to-str (strbuf-push-byte! sb v))
+    (enc-uleb-loop (fxshr v 7) (strbuf-push-byte! sb (fxor (fxand v 127) 128)))))
+
+;; Encode integer v as ULEB128.
+(def- enc-uleb ((v i64)) -> str
+  (enc-uleb-loop v (strbuf-new 5)))
+
+;; Locate Wasm section id returning (vec sec-start payload-start payload-end).
+(def- find-sec-loop ((buf str) (p i64) (n i64) (id i64)) -> (vec i64)
+  (if (fx>= p n)
+    (error (cat "expected section " (str id)))
+    (let* ((rl (read-uleb buf (fx+ p 1)))
+           (first (cdr rl))
+           (end (fx+ first (car rl))))
+      (if (fx= (byte buf p) id)
+        (vec p first end)
+        (find-sec-loop buf end n id)))))
+
+;; Locate Wasm section id in buf.
+(def- find-section ((buf str) (id i64)) -> (vec i64)
+  (find-sec-loop buf 8 (len buf) id))
+
+;; Replace Wasm section id payload with body.
+(def- replace-section ((buf str) (id i64) (body str)) -> str
+  (let ((s (find-section buf id)))
+    (cat (sub buf 0 (at s 0)) (cat (bytes-byte id) (cat (enc-uleb (len body)) (cat body (sub buf (at s 2) (len buf))))))))
+
+;; Cap Wasm memory section max pages equal to min pages (forces OOM on grow).
+(def- limit-memory ((buf str)) -> str
+  (let* ((s (find-section buf 5))
+         (first (at s 1))
+         (rm (read-uleb buf (fx+ first 2)))
+         (minp (car rm)))
+    (chk-eq-i (byte buf first) 1 "memory count 1")
+    (chk-eq-i (byte buf (fx+ first 1)) 0 "memory flags 0")
+    (chk (fx< minp 128) "min pages < 128")
+    (cat (sub buf 0 (at s 0)) (cat (bytes-of (list 5 4 1 1 minp minp)) (sub buf (at s 2) (len buf))))))
+
+;; Find export entry by name in Export section (id 7), returning (vec idx idx-at idx-end).
+(def- find-export-loop ((buf str) (p i64) (cnt i64) (name str)) -> (vec i64)
+  (if (fx<= cnt 0) (error (cat "missing export " name))
+    (let* ((rn (read-uleb buf p)) (start (cdr rn)) (idx-at (fx+ (fx+ start (car rn)) 1)) (ri (read-uleb buf idx-at)))
+      (if (equal (sub buf start (fx+ start (car rn))) name) (vec (car ri) idx-at (cdr ri)) (find-export-loop buf (cdr ri) (fx- cnt 1) name)))))
+;; Find export entry by name.
+(def- export-entry ((buf str) (name str)) -> (vec i64)
+  (let* ((s (find-section buf 7)) (rc (read-uleb buf (at s 1)))) (find-export-loop buf (cdr rc) (car rc) name)))
+;; Skip id function bodies inside Code section and return offset of body id.
+(def- skip-bodies ((buf str) (p i64) (id i64)) -> i64
+  (if (fx<= id 0) p (let ((rl (read-uleb buf p))) (skip-bodies buf (fx+ (cdr rl) (car rl)) (fx- id 1)))))
+;; Replace function body id inside Wasm Code section (id 10).
+(def- replace-body ((buf str) (id i64) (body str)) -> str
+  (let* ((s (find-section buf 10)) (code (at s 1)) (ce (at s 2))
+         (p (skip-bodies buf (cdr (read-uleb buf code)) id)) (rl (read-uleb buf p)))
+    (replace-section buf 10 (cat (sub buf code p) (enc-uleb (len body)) body (sub buf (fx+ (cdr rl) (car rl)) ce)))))
+;; Find custom "name" section function index by linked function name.
+(def- find-name-sec ((buf str) (p i64) (n i64)) -> (pair i64 i64)
+  (if (fx>= p n) (error "missing custom name section")
+    (let* ((rl (read-uleb buf (fx+ p 1))) (st (cdr rl)) (en (fx+ st (car rl))))
+      (if (fx= (byte buf p) 0)
+        (let ((rn (read-uleb buf st))) (if (equal (sub buf (cdr rn) (fx+ (cdr rn) (car rn))) "name") (cons (fx+ (cdr rn) (car rn)) en) (find-name-sec buf en n)))
+        (find-name-sec buf en n)))))
+;; Scan name subsection 1 entries for exact function name.
+(def- scan-name-sub1 ((buf str) (p i64) (cnt i64) (name str)) -> i64
+  (if (fx<= cnt 0) -1
+    (let* ((ri (read-uleb buf p)) (rs (read-uleb buf (cdr ri))) (t0 (cdr rs)) (en (fx+ t0 (car rs))))
+      (if (equal (sub buf t0 en) name) (car ri) (scan-name-sub1 buf en (fx- cnt 1) name)))))
+;; Walk name subsections for function name.
+(def- debug-fn-id-loop ((buf str) (p i64) (end i64) (name str)) -> i64
+  (if (fx>= p end) (error (cat "missing linked function name " name))
+    (let* ((rl (read-uleb buf (fx+ p 1))) (st (cdr rl)) (se (fx+ st (car rl))))
+      (if (fx= (byte buf p) 1)
+        (let* ((rc (read-uleb buf st)) (hit (scan-name-sub1 buf (cdr rc) (car rc) name)))
+          (if (fx>= hit 0) hit (debug-fn-id-loop buf se end name)))
+        (debug-fn-id-loop buf se end name)))))
+;; Return function index of linked name in custom "name" section.
+(def- debug-function-id ((buf str) (name str)) -> i64
+  (let ((sp (find-name-sec buf 8 (len buf)))) (debug-fn-id-loop buf (car sp) (cdr sp) name)))
+;; Read type index for function id from Function section (id 3).
+(def- func-type-idx ((buf str) (p i64) (i i64) (target i64)) -> i64
+  (let ((rt (read-uleb buf p))) (if (fx= i target) (car rt) (func-type-idx buf (cdr rt) (fx+ i 1) target))))
+;; Read parameter arity for type index target from Type section (id 1).
+(def- type-arity ((buf str) (p i64) (i i64) (target i64)) -> i64
+  (let* ((_ (chk-eq-i (byte buf p) 96 "type tag 0x60")) (ra (read-uleb buf (fx+ p 1))))
+    (if (fx= i target) (car ra) (let ((rr (read-uleb buf (fx+ (cdr ra) (car ra))))) (type-arity buf (fx+ (cdr rr) (car rr)) (fx+ i 1) target)))))
+;; Return parameter arity of defined function id in Wasm binary buf.
+(def- function-arity ((buf str) (id i64)) -> i64
+  (let* ((fs (find-section buf 3)) (ti (func-type-idx buf (cdr (read-uleb buf (at fs 1))) 0 id)) (ts (find-section buf 1)))
+    (type-arity buf (cdr (read-uleb buf (at ts 1))) 0 ti)))
+;; Build minimal Wasm function body forwarding arity params to `call id`.
+(def- self-call-args ((i i64) (arity i64) (acc str)) -> str
+  (if (fx>= i arity) acc (self-call-args (fx+ i 1) arity (cat acc (bytes-byte 32) (enc-uleb i)))))
+;; Build Wasm function body calling function id with arity local.gets.
+(def- self-call ((id i64) (arity i64)) -> str
+  (cat (bytes-byte 0) (self-call-args 0 arity "") (bytes-byte 16) (enc-uleb id) (bytes-byte 11)))
+;; Invoke tests/web/slice_w_wasm_shim.mjs with JSON command array.
+(def- run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
+  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/slice_w_wasm_shim.mjs") (cat "[" (string-join cmds ",") "]")))
+         (_ (chk (fx= (at rr 0) 0) (cat "slice_w_wasm_shim failed: " (at rr 2)))) (dec (j/decode (at rr 1))))
+    (chk (eq (car dec) 'ok) "slice_w_wasm_shim invalid JSON")
+    (cdr dec)))
+;; Build JSON call command with optional snapshot immutability check.
+(def- c-call ((fn str) (args (vec any)) (chk-snap bool)) -> str
+  (cat "{\"op\":\"call\",\"fn\":" (j/encode fn) ",\"args\":" (j/encode args) ",\"chk\":" (if chk-snap "true" "false") "}"))
+;; Build JSON stage command from raw bytes.
+(def- c-stage ((kind i64) (raw str)) -> str
+  (cat "{\"op\":\"stage\",\"kind\":" (str kind) ",\"hex\":" (j/encode (s/bytes-to-hex raw)) "}"))
+;; Build list of illegal-call commands + expected statuses for a given turn state.
+(def- illegal-specs ((state i64) (dev bool)) -> (list (pair str i64))
+  (let* ((pend (or (fx= state (MEASURE)) (fx= state (PATCH)))) (rerr (if pend (PENDING) (INVALID))) (b (BAD-U32))
+         (l1 (if (not (fx= state (UNINIT))) (list (cons (c-call "init" (vec b 0 b) t) (BUSY))) nil))
+         (l2 (if (not (fx= state (NO-CODE))) (list (cons (c-call "load_bytecode" (vec b) t) (if (fx= state (UNINIT)) (INVALID) (BUSY)))) nil))
+         (l3 (if (not (fx= state (IDLE)))
+               (append (list (cons (c-call "step" (vec b) t) rerr) (cons (c-call "emit_recovery_reset" (vec) t) rerr)
+                             (cons (c-call "read_effects" (vec) t) rerr) (cons (c-call "ack_effects" (vec) t) rerr))
+                       (if dev (list (cons (c-call "hot_reload" (vec b b) t) rerr) (cons (c-call "hot_reload_live" (vec b b 0) t) rerr)
+                                     (cons (c-call "apply_delta" (vec b b) t) rerr) (cons (c-call "tape_start" (vec) t) rerr)
+                                     (cons (c-call "tape_replay_reload" (vec b 0) t) rerr)) nil)) nil))
+         (l4 (if (not (fx= state (MEASURE))) (list (cons (c-call "provide_measures" (vec "0n" b) t) (INVALID))) nil))
+         (l5 (if (not (fx= state (PATCH))) (list (cons (c-call "commit" (vec "0n") t) (INVALID))) nil))
+         (l6 (if (not pend) (list (cons (c-call "abort" (vec "0n" b) t) (INVALID))) nil)))
+    (append l1 (append l2 (append l3 (append l4 (append l5 l6)))))))
+;; Extract command strings from (cmd . want-rc) list.
+(def- spec-cmds ((xs (list (pair str i64))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (spec-cmds (cdr xs) (cons (car (car xs)) acc))))
+;; Verify all (cmd . want-rc) responses starting at idx in res, returning next idx.
+(def- verify-rejects ((xs (list (pair str i64))) (res (vec any)) (idx i64) (label str)) -> i64
+  (if (null xs) idx
+    (let ((r (at res idx)))
+      (chk-eq-i (j/jget-int r "rc" -999) (cdr (car xs)) (cat label " reject rc"))
+      (chk (j/jget-bool r "same" nil) (cat label " reject must not mutate snapshot"))
+      (verify-rejects (cdr xs) res (fx+ idx 1) label))))
+
+;; Assert AmWasmOut struct is empty with exact status.
+(def- chk-empty-out ((o any) (want-st i64) (label str)) -> bool
+  (chk-eq-i (j/jget-int o "status" -999) want-st (cat label " out.status"))
+  (chk-eq-i (j/jget-int o "flags" -1) 0 (cat label " out.flags"))
+  (chk-eq-s (j/jget-str o "token" "") "0n" (cat label " out.token"))
+  (chk-eq-i (j/jget-int o "ptr" -1) 0 (cat label " out.ptr"))
+  (chk-eq-i (j/jget-int o "len" -1) 0 (cat label " out.len"))
+  (chk-eq-i (j/jget-int o "meta0" -1) 0 (cat label " out.meta0"))
+  (chk-eq-i (j/jget-int o "meta1" -1) 0 (cat label " out.meta1")))
+
+;; Exercise full counter ABI state machine (UNINIT -> NO_CODE -> IDLE -> MEASURE -> PATCH -> IDLE + stale + dev hot_reload).
+;; Returns first AMBP patch raw bytes.
+(def- exercise-counter ((node-bin str) (wasm-path str) (counter str) (dev bool) (profile i64)) -> str !exec
+  (let* ((b (BAD-U32))
+         (ill-uninit (illegal-specs (UNINIT) dev))
+         (ill-nocode (illegal-specs (NO-CODE) dev))
+         (ill-idle (illegal-specs (IDLE) dev))
+         (ill-meas (illegal-specs (MEASURE) dev))
+         (ill-patch (illegal-specs (PATCH) dev))
+         (ev-hole (make-amev 10 0 0 0 1 0 0 0 0 ""))
+         (ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+         (ev-stale (make-amev 0 0 0 0 1 0 0 0 0 ""))
+         (c1 (append
+               (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                     "{\"op\":\"state\"}"
+                     (c-call "init" (vec b 0 0) t)
+                     (c-call "init" (vec 3 0 0) t)
+                     (c-call "init" (vec 258 0 0) t)
+                     (c-call "init" (vec profile 0 b) t))
+               (append (spec-cmds ill-uninit nil)
+                 (append
+                   (list (c-call "init" (vec profile 0 0) nil)
+                         "{\"op\":\"state\"}"
+                         (c-call "load_bytecode" (vec 0) nil)
+                         "{\"op\":\"state\"}"
+                         (c-call "load_bytecode" (vec "$CAP0_1") t))
+                   (append (spec-cmds ill-nocode nil)
+                     (append
+                       (list (c-stage 0 counter)
+                             (c-call "load_bytecode" (vec (len counter)) nil)
+                             "{\"op\":\"state\"}"
+                             (c-call "step" (vec 0) nil)
+                             "{\"op\":\"state\"}"
+                             (c-stage 1 ev-hole)
+                             (c-call "step" (vec (len ev-hole)) nil)
+                             "{\"op\":\"state\"}"
+                             (c-call "emit_recovery_reset" (vec) t)
+                             (c-call "step" (vec "$CAP1_1") t))
+                       (append (spec-cmds ill-idle nil)
+                         (append
+                           (list (c-stage 1 ev-vp)
+                                 (c-call "step" (vec (len ev-vp)) nil)
+                                 "{\"op\":\"state\"}")
+                           (append (spec-cmds ill-meas nil)
+                             (append
+                               (list "{\"op\":\"measure_reply\",\"save\":true}"
+                                     (c-call "abort" (vec "$TOK" b) t)
+                                     (c-call "provide_measures" (vec "$TOK_LO" b) t)
+                                     (c-call "provide_measures" (vec "$TOK" "$CAP2_1") t)
+                                     (c-call "provide_measures" (vec "$TOK" 0) nil)
+                                     "{\"op\":\"state\"}"
+                                     "{\"op\":\"measure_reply\",\"corruptMeta0\":true}"
+                                     (c-call "provide_measures" (vec "$TOK" "$MEAS_LEN") nil)
+                                     "{\"op\":\"state\"}"
+                                     "{\"op\":\"measure_reply\",\"corruptMeta0\":false}"
+                                     (c-call "provide_measures" (vec "$TOK" "$MEAS_LEN") nil)
+                                     (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}"))
+                               (append (spec-cmds ill-patch nil)
+                                 (append
+                                   (list (c-call "commit" (vec "$TOK_LO") t)
+                                         (c-call "abort" (vec "$TOK_FLIP" 1) t)
+                                         (c-call "abort" (vec "$TOK" b) t)
+                                         (c-call "commit" (vec "$TOK") nil)
+                                         "{\"op\":\"state\"}"
+                                         (c-call "commit" (vec "$TOK") t)
+                                         (c-call "read_effects" (vec) nil)
+                                         "{\"op\":\"state\"}"
+                                         (c-stage 1 ev-stale)
+                                         (c-call "step" (vec (len ev-stale)) nil)
+                                         (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                         (c-call "commit" (vec "$TOK") nil)
+                                         "{\"op\":\"state\"}"
+                                         (c-stage 1 ev-stale)
+                                         (c-call "step" (vec (len ev-stale)) nil)
+                                         "{\"op\":\"state\"}"
+                                         (c-call "emit_recovery_reset" (vec) nil)
+                                         (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                         (c-call "abort" (vec "$TOK" 2) nil)
+                                         "{\"op\":\"state\"}")
+                                   (if dev
+                                     (list (c-call "hot_reload" (vec "$CAP0_1" 0) t)
+                                           (c-call "hot_reload" (vec (len counter) "$CAP1_1") t)
+                                           (c-call "hot_reload" (vec 0 0) nil)
+                                           "{\"op\":\"state\"}"
+                                           (c-stage 0 counter)
+                                           (c-call "hot_reload" (vec (len counter) 0) nil)
+                                           (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                           (c-call "commit" (vec "$TOK") nil)
+                                           "{\"op\":\"state\"}")
+                                     nil)))))))))))))
+         (res (run-shim node-bin c1)))
+    (verify-counter-res res dev ill-uninit ill-nocode ill-idle ill-meas ill-patch)))
+
+;; Assert all state-machine transitions and illegal-call rejections for exercise-counter; returns first AMBP bytes.
+(def- verify-counter-res ((res (vec any)) (dev bool) (ill-uninit (list (pair str i64)))
+                          (ill-nocode (list (pair str i64))) (ill-idle (list (pair str i64)))
+                          (ill-meas (list (pair str i64))) (ill-patch (list (pair str i64)))) -> str
+  (let* ((_ (chk-eq-i (j/jget-int (at res 1) "ts" -1) (UNINIT) "turn_state UNINIT"))
+         (_ (chk-rej (at res 2) (INVALID) "init bad prof"))
+         (_ (chk-rej (at res 3) (INVALID) "init UI+1"))
+         (_ (chk-rej (at res 4) (INVALID) "init UI+256"))
+         (_ (chk-rej (at res 5) (INVALID) "init bad tier"))
+         (i1 (verify-rejects ill-uninit res 6 "UNINIT"))
+         (_ (chk-eq-i (j/jget-int (at res i1) "rc" -1) 0 "init ok"))
+         (st1 (at res (fx+ i1 1)))
+         (_ (chk-eq-i (j/jget-int st1 "mem" 0) (fx* (if dev 23 22) 65536) "tier0 pages"))
+         (_ (chk-tier-bufs st1 32768 "counter tier0"))
+         (_ (chk-eq-i (j/jget-int st1 "ts" -1) (NO-CODE) "NO_CODE"))
+         (_ (chk (fx< (j/jget-int (at res (fx+ i1 2)) "rc" 0) 0) "load_bytecode(0) < 0"))
+         (_ (chk-rej (at res (fx+ i1 4)) (INVALID) "load_bytecode cap+1"))
+         (i2 (verify-rejects ill-nocode res (fx+ i1 5) "NO_CODE"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i2 1)) "rc" -1) 0 "load counter"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i2 2)) "ts" -1) (IDLE) "IDLE"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i2 3)) "rc" 0) (INVALID) "step(0)"))
+         (_ (chk-empty-out (j/jget-map (at res (fx+ i2 4)) "out" (map)) (INVALID) "step(0) out"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i2 6)) "rc" 0) (INVALID) "hole 10"))
+         (_ (chk-rej (at res (fx+ i2 8)) (INVALID) "recovery pre-tree"))
+         (_ (chk-rej (at res (fx+ i2 9)) (INVALID) "step cap+1"))
+         (i3 (verify-rejects ill-idle res (fx+ i2 10) "IDLE"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i3 1)) "rc" 0) 1 "vp step -> MEASURE"))
+         (stm (at res (fx+ i3 2)))
+         (_ (chk-eq-i (j/jget-int stm "ts" -1) (MEASURE) "MEASURE"))
+         (_ (chk-eq-i (j/jget-int (j/jget-map stm "out" (map)) "flags" 0) 2 "measure flags=2"))
+         (_ (chk (token-gt-u32-p (j/jget-str (j/jget-map stm "out" (map)) "token" "")) "measure token > u32"))
+         (i4 (verify-rejects ill-meas res (fx+ i3 3) "MEASURE"))
+         (_ (chk-rej (at res (fx+ i4 1)) (INVALID) "meas abort bad reason"))
+         (_ (chk-rej (at res (fx+ i4 2)) (INVALID) "meas provide trunc token"))
+         (_ (chk-rej (at res (fx+ i4 3)) (INVALID) "meas provide over-cap"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i4 4)) "rc" 0) (INVALID) "provide_measures(0)"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i4 7)) "rc" 0) -15 "corrupt meta0 -> -15"))
+         (first-bytes (chk-until-patch (at res (fx+ i4 11)) "first patch"))
+         (_ (chk-eq-i (rd16 first-bytes 6) 1 "FULL_RESET flag"))
+         (i5 (verify-rejects ill-patch res (fx+ i4 12) "PATCH"))
+         (_ (chk-rej (at res i5) (INVALID) "patch commit $TOK_LO"))
+         (_ (chk-rej (at res (fx+ i5 1)) (INVALID) "patch abort $TOK_FLIP"))
+         (_ (chk-rej (at res (fx+ i5 2)) (INVALID) "patch abort bad reason"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i5 3)) "rc" -1) 0 "commit first"))
+         (st-c1 (at res (fx+ i5 4)))
+         (_ (chk-eq-i (j/jget-int st-c1 "ts" -1) (IDLE) "ts IDLE after commit"))
+         (_ (chk-empty-out (j/jget-map st-c1 "out" (map)) 0 "out empty after commit"))
+         (_ (chk-eq-i (j/jget-int st-c1 "fs" -1) (rd32 first-bytes 12) "committed_frame_seq"))
+         (_ (chk-eq-i (j/jget-int st-c1 "ve" -1) (rd32 first-bytes 8) "committed_view_epoch"))
+         (_ (chk-rej (at res (fx+ i5 5)) (INVALID) "stale commit replay"))
+         (_ (chk-empty-out (j/jget-map (at res (fx+ i5 7)) "out" (map)) 0 "read_effects empty"))
+         (rec-bytes (chk-until-patch (at res (fx+ i5 10)) "stale recovery"))
+         (_ (chk-eq-i (rd16 rec-bytes 6) 1 "stale recovery FULL_RESET"))
+         (st-rec (at res (fx+ i5 12)))
+         (_ (chk-eq-i (j/jget-int st-rec "ts" -1) (IDLE) "ts IDLE after recovery commit"))
+         (_ (chk-empty-out (j/jget-map st-rec "out" (map)) 0 "out empty after recovery commit"))
+         (seq1 (j/jget-int st-rec "fs" -1))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i5 14)) "rc" -1) 0 "second stale noop"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i5 15)) "fs" -1) seq1 "seq unchanged"))
+         (_ (chk-until-patch (at res (fx+ i5 17)) "emit_recovery_reset"))
+         (_ (chk-eq-i (j/jget-int (at res (fx+ i5 18)) "rc" -1) 0 "abort recovery"))
+         (st-ab (at res (fx+ i5 19)))
+         (_ (chk-eq-i (j/jget-int st-ab "ts" -1) (IDLE) "ts IDLE after abort"))
+         (_ (chk-eq-i (j/jget-int st-ab "fs" -1) seq1 "seq unchanged after abort")))
+    (if dev
+      (let* ((d0 (fx+ i5 20))
+             (ep0 (j/jget-int st-ab "ce" -1))
+             (up-hr (at res (fx+ d0 6)))
+             (st-hr (at res (fx+ d0 8))))
+        (chk-rej (at res d0) (INVALID) "hr bc cap+1")
+        (chk-rej (at res (fx+ d0 1)) (INVALID) "hr amev cap+1")
+        (chk (fx< (j/jget-int (at res (fx+ d0 2)) "rc" 0) 0) "hr(0,0) < 0")
+        (chk-eq-i (j/jget-int (at res (fx+ d0 3)) "ce" -1) ep0 "epoch unchanged after failed hot_reload")
+        (chk-until-patch up-hr "hot_reload patch")
+        (chk-eq-i (j/jget-int (j/jget-map up-hr "out" (map)) "meta1" -1) (fx+ ep0 1) "hr meta1 == epoch+1")
+        (chk-eq-i (j/jget-int st-hr "ts" -1) (IDLE) "ts IDLE after hr commit")
+        (chk-empty-out (j/jget-map st-hr "out" (map)) 0 "out empty after hr commit")
+        (chk-eq-i (j/jget-int st-hr "ce" -1) (fx+ ep0 1) "committed_code_epoch++")
+        first-bytes)
+      first-bytes)))
+
+;; Exercise profile event admission (DEEP_LINK, PINCH, malformed PINCH) for profile 0/1/2.
+(def- exercise-profile-events ((node-bin str) (wasm-path str) (counter str) (profile i64)) -> bool !exec
+  (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+         (ev-vp-in
+          (let* ((r1 (sub ev-vp 20 64))
+                 (r2 (cat (bytes-of (list 13 0)) (cat (le16 0) (cat (s/repeat (bytes-byte 0) 36) (le32 1))))))
+            (cat "AMEV" (cat (le16 1) (cat (le16 0) (cat (le32 0) (cat (le32 0) (cat (le32 2) (cat r1 r2)))))))))
+         (boot-ev (if (fx= profile 1) ev-vp-in ev-vp))
+         (r0 (run-shim node-bin
+               (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                     (c-call "init" (vec profile 0 0) nil)
+                     (c-stage 0 counter)
+                     (c-call "load_bytecode" (vec (len counter)) nil)
+                     (c-stage 1 boot-ev)
+                     (c-call "step" (vec (len boot-ev)) nil)
+                     (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                     (c-call "commit" (vec "$TOK") nil)
+                     "{\"op\":\"state\"}")))
+         (st0 (at r0 8))
+         (ve (j/jget-int st0 "ve" 0))
+         (ce (j/jget-int st0 "ce" 0))
+         (fs (j/jget-int st0 "fs" 0))
+         (ev-dl (make-amev 14 ve fs 0 1 0 0 0 ce "/photo/0"))
+         (ev-pi (make-amev 15 ve fs 1 1 1 1 16 ve ""))
+         (ev-bad (make-amev 15 ve fs 1 1 1 1 15 ve ""))
+         (r1 (run-shim node-bin
+               (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                     (c-call "init" (vec profile 0 0) nil)
+                     (c-stage 0 counter)
+                     (c-call "load_bytecode" (vec (len counter)) nil)
+                     (c-stage 1 boot-ev)
+                     (c-call "step" (vec (len boot-ev)) nil)
+                     (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                     (c-call "commit" (vec "$TOK") nil)
+                     (c-stage 1 ev-dl) (c-call "step" (vec (len ev-dl)) nil)
+                     (if (not (fx= profile 0)) (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}") "{\"op\":\"state\"}")
+                     (if (not (fx= profile 0)) (c-call "abort" (vec "$TOK" 2) nil) "{\"op\":\"state\"}")
+                     (c-stage 1 ev-pi) (c-call "step" (vec (len ev-pi)) nil)
+                     (if (fx= profile 2) (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}") "{\"op\":\"state\"}")
+                     (if (fx= profile 2) (c-call "abort" (vec "$TOK" 2) nil) "{\"op\":\"state\"}")
+                     (c-stage 1 ev-bad) (c-call "step" (vec (len ev-bad)) nil)
+                     "{\"op\":\"state\"}"))))
+    (if (fx= profile 0)
+      (chk-eq-i (j/jget-int (at r1 9) "rc" 0) (INVALID) "LEGACY rejects DEEP_LINK")
+      (progn
+        (chk-until-patch (at r1 10) "DEEP_LINK patch")
+        (chk-eq-i (j/jget-int (at r1 11) "rc" -1) 0 "WAVE3/UI admits DEEP_LINK")))
+    (if (fx= profile 2)
+      (let ((pb (chk-until-patch (at r1 14) "PINCH patch")))
+        (chk-eq-i (rd16 pb 6) 1 "PINCH REQUEST_RESET=1")
+        (chk-eq-i (j/jget-int (at r1 15) "rc" -1) 0 "UI admits PINCH"))
+      (chk-eq-i (j/jget-int (at r1 13) "rc" 0) (INVALID) "non-UI rejects PINCH"))
+    (chk-eq-i (j/jget-int (at r1 17) "rc" 0) (INVALID) "malformed PINCH scale=15 rejected")
+    (chk-eq-i (j/jget-int (at r1 18) "fs" -1) fs "frame_seq unchanged")))
+
+;; Verify one tier's memory lifecycle (highWater, non-overlapping bufs, destroy->UNINIT+gen++, re-init keeps highWater).
+(def- chk-tier-lifecycle ((res (vec any)) (base i64) (want-pages i64) (want-bc i64) (label str)) -> bool
+  (let* ((st-i (at res (fx+ base 2)))
+         (st-d (at res (fx+ base 5)))
+         (st-r (at res (fx+ base 7))))
+    (chk-eq-i (j/jget-int st-i "mem" 0) (fx* want-pages 65536) (cat label " highWater"))
+    (chk-tier-bufs st-i want-bc label)
+    (chk-eq-i (j/jget-int (at res (fx+ base 3)) "rc" -1) 0 (cat label " buf_cap(bad) == 0"))
+    (chk-eq-i (j/jget-int st-d "gen" 0) (fx+ (j/jget-int st-i "gen" 0) 1) (cat label " destroy bumps gen"))
+    (chk-eq-i (j/jget-int st-d "ts" -1) (UNINIT) (cat label " destroy -> UNINIT"))
+    (chk-eq-i (j/jget-int st-r "mem" 0) (fx* want-pages 65536) (cat label " re-init keeps highWater"))))
+
+;; Build tier lifecycle command block (8 commands per tier).
+(def- tier-cmds ((wasm-path str) (tier i64)) -> (list str)
+  (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+        (c-call "init" (vec 0 0 tier) nil) "{\"op\":\"state\"}"
+        (c-call "buf_cap" (vec (BAD-U32)) nil) (c-call "destroy" (vec) nil) "{\"op\":\"state\"}"
+        (c-call "init" (vec 0 0 tier) nil) "{\"op\":\"state\"}"))
+
+;; Exercise memory lifecycle across tiers 0/1/2 + OOM limited memory + effects + depth 256/257/vm257 + poison.
+(def- exercise-lifecycle-depth-effects ((node-bin str) (wasm-path str) (lim-path str)
+                                        (eff-bc str) (edge str) (tree257 str) (vm257 str) (dev bool)) -> bool !exec
+  (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+         (ev-pop (make-amev 7 1 1 0 1 0 0 0 1 ""))
+         (ev-empty (make-amev 0 1 1 0 1 0 0 0 0 ""))
+         (b (BAD-U32))
+         (ill-u (illegal-specs (UNINIT) dev))
+         (cmds
+          (append (tier-cmds wasm-path 0)
+            (append (tier-cmds wasm-path 1)
+              (append (tier-cmds wasm-path 2)
+                (append
+                  (list (cat "{\"op\":\"inst\",\"path\":" (j/encode lim-path) "}")
+                        "{\"op\":\"state\"}"
+                        (c-call "init" (vec 0 0 2) nil)
+                        "{\"op\":\"state\"}"
+                        (c-call "init" (vec 0 0 2) t)
+                        (c-call "init" (vec 99 0 0) t))
+                  (append (spec-cmds ill-u nil)
+                    (list
+                      ;; Effects
+                      (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                      (c-call "init" (vec 0 2 1) nil) (c-stage 0 eff-bc) (c-call "load_bytecode" (vec (len eff-bc)) nil)
+                      (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                      (c-call "commit" (vec "$TOK") nil)
+                      (c-stage 1 ev-pop) (c-call "step" (vec (len ev-pop)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                      (c-call "commit" (vec "$TOK") nil)
+                      (c-call "read_effects" (vec) nil) "{\"op\":\"state\"}"
+                      (c-call "step" (vec b) t) (c-call "emit_recovery_reset" (vec) t)
+                      (if dev (c-call "hot_reload" (vec 0 0) t) (c-call "step" (vec b) t))
+                      (c-call "ack_effects" (vec) nil) (c-call "read_effects" (vec) nil) "{\"op\":\"state\"}"
+                      ;; Depth 256 OK + diff turn
+                      (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                      (c-call "init" (vec 0 0 2) nil) (c-stage 0 edge) (c-call "load_bytecode" (vec (len edge)) nil)
+                      (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                      (c-call "commit" (vec "$TOK") nil)
+                      (c-stage 1 ev-empty) (c-call "step" (vec (len ev-empty)) nil) "{\"op\":\"until_patch\",\"status\":2,\"prof\":0}"
+                      (c-call "commit" (vec "$TOK") nil)
+                      ;; Tree depth 257 INVALID
+                      (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                      (c-call "init" (vec 0 0 2) nil) (c-stage 0 tree257) (c-call "load_bytecode" (vec (len tree257)) nil)
+                      (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"state\"}"
+                      ;; VM depth 257 STACK
+                      (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                      (c-call "init" (vec 0 0 2) nil) (c-stage 0 vm257) (c-call "load_bytecode" (vec (len vm257)) nil)
+                      (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil) "{\"op\":\"state\"}"
+                      ;; Poison boundary
+                      "{\"op\":\"poison\"}")))))))
+         (res (run-shim node-bin cmds))
+         (p0 (if dev 23 22)) (p1 (if dev 59 57)) (p2 (if dev 116 110)))
+    (chk-tier-lifecycle res 0 p0 32768 "tier0")
+    (chk-tier-lifecycle res 8 p1 131072 "tier1")
+    (chk-tier-lifecycle res 16 p2 262144 "tier2")
+    (chk-eq-i (j/jget-int (at res 26) "rc" 0) (OOM) "limited memory init -> OOM")
+    (let ((st-pre (at res 25)) (st-oom (at res 27)))
+      (chk-eq-i (j/jget-int st-oom "mem" 0) (j/jget-int st-pre "mem" -1) "OOM did not grow memory")
+      (chk-eq-i (j/jget-int st-oom "ts" -1) (UNINIT) "OOM stays UNINIT")
+      (chk-eq-i (j/jget-int st-oom "gen" -1) (j/jget-int st-pre "gen" -2) "OOM keeps instance_gen")
+      (chk-empty-out (j/jget-map st-oom "out" (map)) (OOM) "OOM recorded in out"))
+    (chk-rej (at res 28) (OOM) "post-OOM init(tier2) -> OOM")
+    (chk-rej (at res 29) (INVALID) "post-OOM init(bad prof) -> INVALID")
+    (let* ((ie (verify-rejects ill-u res 30 "OOM UNINIT"))
+           (ef-st (at res (fx+ ie 13)))
+           (ef-o (j/jget-map ef-st "out" (map)))
+           (ef-bytes (hex-to-bytes (j/jget-str ef-o "borrowed" "")))
+           (dp-patch (chk-until-patch (at res (fx+ ie 26)) "depth-256"))
+           (t257-rc (j/jget-int (at res (fx+ ie 37)) "rc" 0))
+           (t257-st (at res (fx+ ie 38)))
+           (v257-rc (j/jget-int (at res (fx+ ie 44)) "rc" 0))
+           (v257-st (at res (fx+ ie 45)))
+           (pois (j/jget-vec (at res (fx+ ie 46)) "res" (vec))))
+      (chk-until-patch (at res (fx+ ie 6)) "effects vp")
+      (chk-until-patch (at res (fx+ ie 10)) "effects pop")
+      (chk-eq-i (j/jget-int ef-o "flags" 0) 4 "AMEF flags=4")
+      (chk-eq-i (j/jget-int ef-o "meta0" -1) (j/jget-int ef-st "ce" -2) "AMEF meta0 == code_epoch")
+      (chk-eq-s (sub ef-bytes 0 4) "AMEF" "AMEF magic")
+      (chk-rej (at res (fx+ ie 14)) (EFFECTS) "step blocked by unacked effects")
+      (chk-rej (at res (fx+ ie 15)) (EFFECTS) "recovery blocked by unacked effects")
+      (chk-rej (at res (fx+ ie 16)) (EFFECTS) "hot_reload/step blocked by unacked effects")
+      (chk-empty-out (j/jget-map (at res (fx+ ie 19)) "out" (map)) 0 "effects cleared after ack")
+      (chk-until-patch (at res (fx+ ie 30)) "depth-256 diff")
+      (chk-eq-i (rd32 dp-patch 16) 769 "depth-256 op count == 769")
+      (chk-eq-i (len dp-patch) (fx+ 20 (fx+ (fx* 256 27) (fx+ (fx* 255 13) 7))) "depth-256 exact patch len")
+      (chk-eq-i t257-rc (INVALID) "tree-257 -> INVALID")
+      (chk-empty-out (j/jget-map t257-st "out" (map)) (INVALID) "tree-257 out empty")
+      (chk-eq-i (j/jget-int t257-st "ts" -1) (IDLE) "tree-257 ts IDLE")
+      (chk-eq-i (j/jget-int t257-st "fs" -1) 0 "tree-257 frame_seq 0")
+      (chk-eq-i v257-rc (STACK) "vm-257 -> STACK")
+      (chk-empty-out (j/jget-map v257-st "out" (map)) (STACK) "vm-257 out empty")
+      (chk-eq-i (j/jget-int v257-st "ts" -1) (IDLE) "vm-257 ts IDLE")
+      (chk-eq-i (j/jget-int v257-st "fs" -1) 0 "vm-257 frame_seq 0")
+      (chk-eq-s (j/jget-str (at pois 0) "caught" "") "RuntimeError" "poison catches RuntimeError")
+      (chk-eq-s (j/jget-str (at pois 0) "after" "") "FAULTED" "poison blocks destroy")
+      (chk-eq-i (j/jget-int (at pois 0) "calls" 0) 1 "poison calls=1")
+      (chk-eq-s (j/jget-str (at pois 1) "caught" "") "RangeError" "poison catches RangeError")
+      (chk-eq-s (j/jget-str (at pois 1) "after" "") "FAULTED" "poison blocks destroy 2")
+      t)))
+
+;; Exercise dev-only AmDevTape (record, abort unrecorded, replay +2 -> Count: 6, trap rollback -> Count: 8, stop, live, AMDP).
+(def- exercise-tape ((node-bin str) (wasm-path str) (counter str) (dbl str) (trap-bc str)) -> bool !exec
+  (let* ((ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+         (r0 (run-shim node-bin
+               (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                     (c-call "init" (vec 0 0 0) nil) "{\"op\":\"state\"}"
+                     (c-call "tape_count" (vec) nil)
+                     (c-stage 0 counter) (c-call "load_bytecode" (vec (len counter)) nil)
+                     (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                     "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}"
+                     (c-call "commit" (vec "$TOK") nil)
+                     "{\"op\":\"state\"}")))
+         (tap-id (j/jget-int (at r0 8) "tapId" 0))
+         (ve0 (j/jget-int (at r0 10) "ve" 0))
+         (fs0 (j/jget-int (at r0 10) "fs" 0))
+         (_ (chk (fx> tap-id 0) "counter tap binding found"))
+         (mk-tap (lambda ((ve i64) (fs i64)) (make-amev 2 ve fs 0 1 tap-id 1 0 ve "")))
+         (t1 (funcall mk-tap ve0 fs0))
+         (t2 (funcall mk-tap ve0 (fx+ fs0 1)))
+         (t3 (funcall mk-tap ve0 (fx+ fs0 2)))
+         (t4 (funcall mk-tap ve0 (fx+ fs0 3)))
+         (t5 (funcall mk-tap ve0 (fx+ fs0 4)))
+         (t6 (funcall mk-tap ve0 (fx+ fs0 5)))
+         (id-ok (make-identity-amdp counter nil))
+         (id-bad (make-identity-amdp counter t))
+         (both-ok (cat counter id-ok))
+         (both-bad (cat counter id-bad))
+         (cmds
+          (list
+            (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+            (c-call "init" (vec 0 0 0) nil) "{\"op\":\"state\"}"
+            (c-call "tape_count" (vec) nil)
+            (c-stage 0 counter) (c-call "load_bytecode" (vec (len counter)) nil)
+            (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+            "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-stage 0 dbl) (c-call "tape_replay_reload" (vec (len dbl) 3) nil)
+            (c-call "tape_start" (vec) nil) "{\"op\":\"state\"}"
+            (c-stage 1 t1) (c-call "step" (vec (len t1)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-stage 1 t2) (c-call "step" (vec (len t2)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-stage 1 t3) (c-call "step" (vec (len t3)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-stage 1 t4) (c-call "step" (vec (len t4)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "abort" (vec "$TOK" 1) nil)
+            (c-call "tape_count" (vec) nil) "{\"op\":\"state\"}"
+            (c-stage 0 dbl) (c-call "tape_replay_reload" (vec (len dbl) 3) nil)
+            "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            "{\"op\":\"state\"}" (c-call "tape_count" (vec) nil)
+            (c-stage 0 trap-bc) (c-call "tape_replay_reload" (vec (len trap-bc) 3) nil) "{\"op\":\"state\"}"
+            (c-stage 1 t5) (c-call "step" (vec (len t5)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-call "tape_count" (vec) nil) (c-call "tape_stop" (vec) nil)
+            (c-stage 1 t6) (c-call "step" (vec (len t6)) nil) "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+            (c-call "tape_count" (vec) nil)
+            (c-stage 0 counter) (c-call "hot_reload_live" (vec (len counter) 0 3) nil)
+            "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+            (c-call "apply_delta" (vec 0 (len id-ok)) nil)
+            (c-stage 1 both-ok) (c-call "apply_delta" (vec (len counter) (len id-ok)) nil) "{\"op\":\"state\"}"
+            (c-stage 1 both-bad) (c-call "apply_delta" (vec (len counter) (len id-bad)) nil)
+            (c-call "destroy" (vec) nil) (c-call "init" (vec 0 0 0) nil) (c-call "tape_count" (vec) nil) (c-call "destroy" (vec) nil)))
+         (r (run-shim node-bin cmds)))
+    (chk-eq-i (j/jget-int (at r 3) "rc" -1) 0 "initial tape_count == 0")
+    (chk-eq-i (j/jget-int (at r 11) "rc" 0) (INVALID) "replay before tape_start -> INVALID")
+    (chk (fx> (j/jget-int (at r 13) "mem" 0) (j/jget-int (at r 2) "mem" 0)) "tape_start grows pages")
+    (chk-eq-i (j/jget-int (at r 30) "rc" -1) 3 "3 committed taps only")
+    (chk-eq-s (str (at (j/jget-vec (at r 34) "labels" (vec)) 0)) "Count: 6" "replayed 3x +2 -> Count: 6")
+    (chk-eq-i (j/jget-int (at r 36) "ce" 0) (fx+ (j/jget-int (at r 31) "ce" 0) 1) "replay bumps code_epoch")
+    (chk-eq-i (j/jget-int (at r 37) "rc" -1) 3 "replay does not re-record")
+    (chk-eq-i (j/jget-int (at r 39) "rc" 0) -3 "trap replay -> -3")
+    (chk-eq-i (j/jget-int (j/jget-map (at r 40) "out" (map)) "meta1" 0) 1 "turn 1 trapped")
+    (chk-eq-i (j/jget-int (at r 40) "ts" -1) (IDLE) "rolled back to IDLE")
+    (chk-eq-s (str (at (j/jget-vec (at r 43) "labels" (vec)) 0)) "Count: 8" "rolled back to +2 code -> Count: 8")
+    (chk-eq-i (j/jget-int (at r 45) "rc" -1) 4 "tape_count == 4")
+    (chk-eq-i (j/jget-int (at r 51) "rc" -1) 4 "stopped tape records nothing")
+    (chk-eq-i (j/jget-int (at r 56) "ce" 0) (fx+ (j/jget-int (at r 31) "ce" 0) 2) "hot_reload_live bumps code_epoch")
+    (chk-eq-i (j/jget-int (at r 57) "rc" 0) (INVALID) "apply_delta(0) -> INVALID")
+    (chk-eq-i (j/jget-int (at r 59) "rc" -1) 0 "identity AMDP succeeds")
+    (chk-eq-s (j/jget-str (j/jget-map (at r 60) "out" (map)) "borrowed" "") (s/bytes-to-hex counter) "identity AMDP rebuilds base")
+    (chk (fx< (j/jget-int (at r 62) "rc" 0) 0) "corrupted AMDP fails")
+    (chk-eq-i (j/jget-int (at r 65) "rc" -1) 0 "destroy drops tape")
+    t))
+
+;; Exercise Wave 12A 120 Hz physics, Wave 13B AMBS v2 chunk + gated direct transport, and Wave 14C VarList + gesture reducers.
+(def- exercise-anim-ambs-varlist ((node-bin str) (wasm-path str)) -> bool !exec
+  (let* ((bp12 (make-ambp 0 7 12))
+         (bp14 (make-ambp 0 7 14))
+         (bp82 (make-ambp 0 8 2))
+         (hex-p (lambda ((b str)) (j/encode (s/bytes-to-hex b)))))
+    (->>
+      (list
+        (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+        (c-call "init" (vec 2 0 0) nil)
+        ;; 1. Physics: retarget + settle + neg/NaN dtUs + cancel isolation
+        "{\"op\":\"phys_new\",\"useRaf\":false}"
+        "{\"op\":\"phys_start\",\"tag\":\"s0\",\"node\":7,\"prop\":23,\"unit\":1,\"cur\":1,\"vel\":0,\"tgt\":2.4,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_act\",\"act\":\"retarget\",\"tag\":\"s0\",\"tgt\":2}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+        "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":9,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":1,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":9,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":2,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":-1,\"n\":1}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":\"NaN\",\"n\":1}"
+        "{\"op\":\"phys_act\",\"act\":\"cancel\",\"tag\":\"A\"}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+        ;; R1-P1
+        "{\"op\":\"phys_new\",\"useRaf\":false}"
+        "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":1,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":100,\"stiff\":5,\"damp\":1,\"hooks\":[{\"on\":\"first\",\"kind\":\"start\",\"tag\":\"C\",\"node\":3,\"prop\":23,\"cur\":10,\"tgt\":20,\"stiff\":300,\"damp\":26}]}"
+        "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":7,\"vel\":0,\"tgt\":7,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240}"
+        "{\"op\":\"phys_act\",\"act\":\"cancel\",\"tag\":\"A\"}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":0,\"n\":0}"
+        ;; R1-P2
+        "{\"op\":\"phys_new\",\"useRaf\":false}"
+        "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":5,\"vel\":0,\"tgt\":5,\"stiff\":300,\"damp\":26,\"hooks\":[{\"on\":\"done\",\"kind\":\"start\",\"tag\":\"C1\",\"node\":4,\"prop\":23,\"cur\":0,\"tgt\":30,\"stiff\":300,\"damp\":26},{\"on\":\"done\",\"kind\":\"start\",\"tag\":\"C2\",\"node\":5,\"prop\":23,\"cur\":0,\"tgt\":40,\"stiff\":300,\"damp\":26}]}"
+        "{\"op\":\"phys_start\",\"tag\":\"B2\",\"node\":6,\"prop\":23,\"unit\":1,\"cur\":9,\"vel\":0,\"tgt\":9,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+        ;; R1-P4
+        "{\"op\":\"phys_new\",\"useRaf\":false}"
+        "{\"op\":\"phys_start\",\"tag\":\"A\",\"node\":1,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":50,\"stiff\":300,\"damp\":26,\"hooks\":[{\"on\":\"first\",\"kind\":\"cancel\",\"ref\":\"B\"},{\"on\":\"first\",\"kind\":\"start\",\"tag\":\"D\",\"node\":4,\"prop\":23,\"cur\":1000,\"tgt\":1000,\"stiff\":300,\"damp\":26}]}"
+        "{\"op\":\"phys_start\",\"tag\":\"B\",\"node\":2,\"prop\":23,\"unit\":1,\"cur\":0,\"vel\":0,\"tgt\":30,\"stiff\":300,\"damp\":26}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":1}"
+        "{\"op\":\"phys_act\",\"act\":\"tick\",\"dt\":8333,\"n\":240,\"untilIdle\":true}"
+        ;; R2 chained + nested rAF
+        "{\"op\":\"phys_new\",\"useRaf\":true}"
+        "{\"op\":\"phys_act\",\"act\":\"chain\"}"
+        ;; 2. AMBS v2 13 checks
+        "{\"op\":\"ambs_new\",\"mode\":\"std\"}"
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 1 7 10)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 1 7 5)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 7 12 0 2 (sub bp12 0 10))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 11)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 12 1 2 (sub bp12 10 20))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 7 14 0 2 (sub bp14 0 10))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 15)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 14 1 2 (sub bp14 10 20))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 17 0 1 (make-ambp 0 7 16))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"failNext\":true,\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 18 0 1 (make-ambp 0 7 18))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 1 8 0 0 1 (make-ambp 1 8 0))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 7 18)) "}")
+        (c-call "ambs_commit_direct" (vec 1 0) nil)
+        (c-call "ambs_commit" (vec 1 0) nil)
+        (c-call "ambs_commit" (vec 9 0) nil)
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 2 8 2 0 2 (sub bp82 0 10))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 7 18 1 2 (sub bp82 10 20))) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 8 2 1 2 (sub bp82 10 20))) "}")
+        (cat "{\"op\":\"ambs_new\",\"mode\":\"reenter\",\"reBp\":" (funcall hex-p (make-ambp 0 8 4)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"direct\",\"hex\":" (funcall hex-p (make-ambp 0 8 3)) "}")
+        (cat "{\"op\":\"ambs_new\",\"mode\":\"cross\",\"reBp\":" (funcall hex-p (make-ambp 0 8 6)) "}")
+        (cat "{\"op\":\"ambs\",\"kind\":\"chunk\",\"hex\":" (funcall hex-p (make-ambs-chunk 0 8 5 0 1 (make-ambp 0 8 5))) "}")
+        ;; 3. VarList + stickyHeader + gesture reducers + out-of-range guards
+        "{\"op\":\"vl\",\"fresh\":true,\"fn\":\"sticky\",\"hs\":[{\"id\":10,\"top\":1000,\"height\":400},{\"id\":20,\"top\":2000,\"height\":400},{\"id\":21,\"top\":2000,\"height\":400}],\"y\":2100}"
+        "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":10,\"top\":1000,\"height\":400},{\"id\":20,\"top\":2000,\"height\":400}],\"y\":1800}"
+        "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":1,\"top\":500,\"height\":100},{\"id\":2,\"top\":400,\"height\":100}],\"y\":450}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":0,\"defH\":1600}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":4097,\"defH\":1600}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":1000,\"defH\":1600}"
+        "{\"op\":\"vl\",\"fn\":\"setH\",\"idx\":2,\"h\":2400,\"anchor\":5,\"scroll\":8000,\"vp\":4800}"
+        "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":8800,\"vp\":4800,\"over\":1}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":300,\"defH\":16}"
+        "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":0,\"vp\":4800,\"over\":2}"
+        "{\"op\":\"vl\",\"fn\":\"pull\",\"st\":\"0n\",\"ev\":0,\"dy\":2048}"
+        "{\"op\":\"vl\",\"fn\":\"swipe\",\"st\":\"0n\",\"ev\":0,\"dx\":220,\"w\":400,\"thr\":100}"
+        "{\"op\":\"vl\",\"fn\":\"sheet\",\"st\":\"0n\",\"ev\":5,\"dy\":0,\"vy\":0,\"vh\":1000,\"d0\":0,\"d1\":200,\"d2\":100,\"allow\":false}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":4294967297,\"defH\":1600}"
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":-1,\"defH\":1600}"
+        "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":0,\"vp\":4800,\"over\":-1}"
+        "{\"op\":\"vl\",\"fn\":\"win\",\"scroll\":\"18446744073709551716n\",\"vp\":4800,\"over\":1}"
+        "{\"op\":\"vl\",\"fn\":\"setH\",\"idx\":4294967296,\"h\":2400,\"anchor\":0,\"scroll\":0,\"vp\":4800}"
+        "{\"op\":\"vl\",\"fn\":\"sticky\",\"hs\":[{\"id\":1,\"top\":\"18446744073709551716n\",\"height\":100}],\"y\":200}"
+        (c-call "destroy" (vec) nil) (c-call "init" (vec 2 4294967295 0) nil)
+        "{\"op\":\"vl\",\"fn\":\"init\",\"cnt\":50,\"defH\":1600}"
+        (c-call "destroy" (vec) nil))
+      (run-shim node-bin)
+      verify-phys-ambs-vl)))
+
+;; Assert all 6 raw BigInt64 VarList out slots are zeroed on error.
+(def- chk-vl-zeroed ((entry any) (label str)) -> bool
+  (let ((raw (j/jget-vec entry "raw" (vec))))
+    (chk-eq-i (len raw) 6 (cat label " raw len"))
+    (chk (and (equal (str (at raw 0)) "0n") (equal (str (at raw 1)) "0n")
+              (equal (str (at raw 2)) "0n") (equal (str (at raw 3)) "0n")
+              (equal (str (at raw 4)) "0n") (equal (str (at raw 5)) "0n"))
+         (cat label " all 6 out fields zeroed"))))
+
+;; Assert every element of links equals links[0].
+(def- chk-all-eq-i ((xs (vec any)) (want i64) (i i64) (label str)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk-eq-i (at xs i) want (cat label "[" (str i) "]"))
+      (chk-all-eq-i xs want (fx+ i 1) label))))
+
+;; Assert spring log settled to exact final [want-v, true].
+(def- chk-log-settled ((tick-r any) (tag str) (want-v i64) (label str)) -> bool
+  (let* ((lg (j/jget-vec (j/jget-map tick-r "log" (map)) tag (vec)))
+         (n (len lg)))
+    (chk (fx> n 0) (cat label " non-empty log"))
+    (let ((last (at lg (fx- n 1))))
+      (chk-eq-i (at last 0) want-v (cat label " final value"))
+      (chk (eq (at last 1) (j/json-true)) (cat label " settled done=true")))))
+
+;; Assert Physics results (indices 3..30) returned by exercise-anim-ambs-varlist.
+(def- verify-phys-res ((r (vec any))) -> bool
+  (let* ((p0 (at r 5)) (p-iso (at r 11))
+         (r1p1-1 (at r 15)) (r1p1-2 (at r 16))
+         (r1p2-1 (at r 22)) (r1p2-2 (at r 23))
+         (r1p4-1 (at r 27)) (r1p4-2 (at r 28))
+         (ch (at r 30)) (links (j/jget-vec ch "links" (vec))))
+    (chk (not (fx= (j/jget-int (at r 3) "h" 0) 0)) "s0 handle != 0")
+    (chk (j/jget-bool (at r 4) "ok" nil) "retarget returns true")
+    (chk-log-settled p0 "s0" 512 "120Hz spring s0")
+    (chk-eq-i (j/jget-int p0 "active" -1) 0 "s0 activeCount == 0")
+    (chk-eq-i (j/jget-int p0 "cbs" -1) 0 "callbacks cleaned up")
+    (chk (and (not (fx= (j/jget-int (at r 6) "h" 0) 0)) (not (fx= (j/jget-int (at r 7) "h" 0) 0))) "A/B handles != 0")
+    (chk-eq-i (j/jget-int (at r 8) "active" -1) 2 "neg dtUs keeps 2 active")
+    (chk-eq-i (j/jget-int (at r 9) "active" -1) 2 "NaN dtUs keeps 2 active")
+    (chk (j/jget-bool (at r 10) "ok" nil) "cancel(A) returns true")
+    (chk-eq-i (len (j/jget-vec (j/jget-map p-iso "log" (map)) "A" (vec)))
+              (len (j/jget-vec (j/jget-map (at r 9) "log" (map)) "A" (vec))) "cancelled A receives 0 callbacks after cancel")
+    (chk-log-settled p-iso "B" 512 "isolated B settles 2.0 (512)")
+    (chk-eq-i (j/jget-int p-iso "active" -1) 0 "isolated activeCount == 0")
+    (chk-eq-i (j/jget-int p-iso "cbs" -1) 0 "isolated callbacks clean")
+    (chk-eq-i (fxand (j/jget-int (j/jget-map r1p1-1 "hs" (map)) "C" 0) 65535)
+              (fxand (j/jget-int (j/jget-map r1p1-1 "hs" (map)) "B" 1) 65535) "R1-P1 C reuses B slot")
+    (chk-eq-i (len (j/jget-vec (j/jget-map r1p1-1 "log" (map)) "B" (vec))) 1 "R1-P1 B fired once")
+    (chk-log-settled r1p1-1 "B" 1792 "R1-P1 B [[1792,true]]")
+    (chk-eq-i (len (j/jget-vec (j/jget-map r1p1-1 "log" (map)) "C" (vec))) 0 "R1-P1 C no stolen callback")
+    (chk-log-settled r1p1-2 "C" 5120 "R1-P1 C settles 20.0")
+    (chk-eq-i (j/jget-int r1p1-2 "cbs" -1) 1 "R1-P1 _cbs.size == 1 before cancel(A)")
+    (chk (j/jget-bool (at r 17) "ok" nil) "R1-P1 cancel(A) returns true")
+    (chk-eq-i (j/jget-int (at r 18) "cbs" -1) 0 "R1-P1 clean")
+    (chk-eq-i (len (j/jget-vec (j/jget-map r1p2-1 "log" (map)) "B2" (vec))) 1 "R1-P2 B2 settled")
+    (chk-log-settled r1p2-1 "B2" 2304 "R1-P2 B2 settles 9.0 (2304)")
+    (chk-log-settled r1p2-2 "C1" 7680 "R1-P2 C1 settles 30.0 (7680)")
+    (chk-log-settled r1p2-2 "C2" 10240 "R1-P2 C2 settles 40.0 (10240)")
+    (chk-eq-i (j/jget-int r1p2-2 "cbs" -1) 0 "R1-P2 clean")
+    (chk-eq-i (len (j/jget-vec (j/jget-map r1p4-1 "log" (map)) "D" (vec))) 0 "R1-P4 D no stale cb")
+    (chk-eq-i (len (j/jget-vec (j/jget-map r1p4-2 "log" (map)) "B" (vec)))
+              (len (j/jget-vec (j/jget-map r1p4-1 "log" (map)) "B" (vec))) "R1-P4 cancelled B 0 post-cancel cbs")
+    (chk-log-settled r1p4-2 "D" 256000 "R1-P4 D settles 1000.0")
+    (chk-eq-i (j/jget-int r1p4-2 "cbs" -1) 0 "R1-P4 clean")
+    (chk-eq-i (j/jget-int ch "maxPer" 0) 1 "R2 maxPer == 1")
+    (chk-eq-i (len links) 5 "R2 5 chained links")
+    (chk (fx> (at links 0) 0) "R2 link frames > 0")
+    (chk-all-eq-i links (at links 0) 1 "R2 equal frames per link")
+    (chk-eq-i (j/jget-int ch "maxNest" 0) 1 "R2 maxNest == 1")
+    (chk-eq-i (j/jget-int ch "nestSettle" -1) (at links 0) "R2 nestSettle matches")
+    (chk (and (not (j/jget-bool ch "sched1" t)) (not (j/jget-bool ch "sched2" t))) "R2 _scheduled cleared")))
+
+;; Assert AMBS v2 and VarList/gesture results returned by exercise-anim-ambs-varlist.
+(def- verify-phys-ambs-vl ((r (vec any))) -> bool
+  (verify-phys-res r)
+  ;; AMBS v2 assertions + applied watermark checks (indices 32..53)
+  (chk (and (fx= (j/jget-int (at r 32) "rc" -1) 0) (fx= (j/jget-int (at r 32) "applied" -1) 1)) "AMBS 1 direct (7,10)")
+  (chk (and (fx= (j/jget-int (at r 33) "rc" 0) -29) (fx= (j/jget-int (at r 33) "applied" -1) 1)) "AMBS 2 lower-seq FULL_RESET")
+  (chk (and (fx= (j/jget-int (at r 34) "rc" 0) 2) (fx= (j/jget-int (at r 34) "applied" -1) 1)) "AMBS 3 chunk 0 of (7,12)")
+  (chk (and (fx= (j/jget-int (at r 35) "rc" 0) -29) (fx= (j/jget-int (at r 35) "applied" -1) 1)) "AMBS 4 direct (7,11) blocked")
+  (chk (and (fx= (j/jget-int (at r 36) "rc" -1) 0) (fx= (j/jget-int (at r 36) "applied" -1) 2)) "AMBS 5 complete (7,12)")
+  (chk (and (fx= (j/jget-int (at r 37) "rc" 0) 2) (fx= (j/jget-int (at r 37) "applied" -1) 2)) "AMBS 6a chunk 0 of (7,14)")
+  (chk (and (fx= (j/jget-int (at r 38) "rc" -1) 0) (fx= (j/jget-int (at r 38) "applied" -1) 3)) "AMBS 6 direct (7,15) wins")
+  (chk (and (fx= (j/jget-int (at r 39) "rc" 0) -29) (fx= (j/jget-int (at r 39) "applied" -1) 3)) "AMBS 6b (7,14) invalidated")
+  (chk (and (fx= (j/jget-int (at r 40) "rc" 0) -1) (fx= (j/jget-int (at r 40) "applied" -1) 3)) "AMBS 7 header mismatch")
+  (chk (and (fx= (j/jget-int (at r 41) "rc" 0) -1) (fx= (j/jget-int (at r 41) "applied" -1) 3)) "AMBS 8 reconciler fail keeps watermark")
+  (chk (and (fx= (j/jget-int (at r 42) "rc" -1) 0) (fx= (j/jget-int (at r 42) "applied" -1) 4)) "AMBS 9 epoch 8 FULL_RESET")
+  (chk (and (fx= (j/jget-int (at r 43) "rc" 0) -29) (fx= (j/jget-int (at r 43) "applied" -1) 4)) "AMBS 9b delayed (7,18) blocked")
+  (chk (and (fx= (j/jget-int (at r 44) "rc" 0) -29) (fx= (j/jget-int (at r 45) "rc" 0) -29)
+            (fx= (j/jget-int (at r 46) "rc" 0) -29)) "AMBS 10 direct/uncompleted commit fail closed")
+  (chk (and (fx= (j/jget-int (at r 47) "rc" 0) 2) (fx= (j/jget-int (at r 48) "rc" 0) -29)
+            (fx= (j/jget-int (at r 48) "applied" -1) 4)) "AMBS 11 stale continuation blocked")
+  (chk (and (fx= (j/jget-int (at r 49) "rc" -1) 0) (fx= (j/jget-int (at r 49) "applied" -1) 5)) "AMBS 11b active (8,2) completes")
+  (chk-eq-i (j/jget-int (at r 51) "reenterRc" 0) -21 "AMBS 12 self re-entrancy -> -21")
+  (chk-eq-i (j/jget-int (at r 53) "reenterRc" 0) -21 "AMBS 13 cross-object re-entrancy -> -21")
+  ;; VarList + sticky + gestures (indices 54..75)
+  (let ((s54 (at r 54)) (s55 (at r 55)) (v60 (at r 60)) (v61 (at r 61)))
+    (chk (and (j/jget-bool s54 "ok" nil) (j/jget-bool s54 "pinned" nil)
+              (equal (j/jget-str s54 "id" "") "21n") (equal (j/jget-str s54 "yOffsetQ4" "") "0n")) "sticky before init")
+    (chk (and (j/jget-bool s55 "ok" nil) (j/jget-bool s55 "pinned" nil)
+              (equal (j/jget-str s55 "id" "") "10n") (equal (j/jget-str s55 "yOffsetQ4" "") "-200n")) "sticky push-up")
+    (chk (not (j/jget-bool (at r 56) "ok" t)) "unsorted sticky rejected")
+    (chk (and (fx= (j/jget-int (at r 57) "rc" 0) -1) (fx= (j/jget-int (at r 58) "rc" 0) -1)
+              (fx= (j/jget-int (at r 59) "rc" -1) 0)) "vl init bounds")
+    (let ((pages1 (j/jget-int (at r 59) "pages" 0)))
+      (chk (and (j/jget-bool v60 "ok" nil) (equal (j/jget-str v60 "newScrollQ4" "") "8800n")
+                (equal (j/jget-str v60 "delta" "") "800n")) "setHeightAnchored")
+      (chk (and (j/jget-bool v61 "ok" nil) (fx= (j/jget-int v61 "firstIdx" -1) 4)
+                (fx= (j/jget-int v61 "endIdx" -1) 9) (equal (j/jget-str v61 "contentHQ4" "") "1600800n")) "window fields")
+      (chk (and (fx= (j/jget-int (at r 62) "rc" -1) 0) (fx= (j/jget-int (at r 62) "pages" -1) pages1)) "same-tier re-init")
+      (chk (not (j/jget-bool (at r 63) "ok" t)) "over-budget rows fail closed")
+      (chk-vl-zeroed (at r 63) "over-budget error")
+      (chk-eq-s (j/jget-str (at r 64) "v" "") "8194n" "pullStep")
+      (chk (and (not (equal (j/jget-str (at r 65) "v" "") "0n"))
+                (equal (j/jget-str (at r 65) "reset" "") "0n")) "swipeStep drag+reset")
+      (chk-eq-s (j/jget-str (at r 66) "v" "") "6400n" "sheetStep")
+      (chk (and (fx= (j/jget-int (at r 67) "rc" 0) -1) (fx= (j/jget-int (at r 68) "rc" 0) -1)
+                (not (j/jget-bool (at r 69) "ok" t)) (not (j/jget-bool (at r 70) "ok" t))
+                (not (j/jget-bool (at r 71) "ok" t)) (not (j/jget-bool (at r 72) "ok" t))) "vl JS range guards")
+      (chk-vl-zeroed (at r 69) "neg over error")
+      (chk-vl-zeroed (at r 70) "scroll oob error")
+      (chk (and (fx= (j/jget-int (at r 75) "rc" -1) 0) (fx= (j/jget-int (at r 75) "pages" -1) pages1)) "destroy->re-init")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Audit rejections, bundled toolchain preference, and LP64 C11 parity
+;; ---------------------------------------------------------------------------
+
+;; Verify one mutated Wasm binary validates in V8 yet fails build_wasm.aln audit with problem substring.
+(def- expect-audit-rejection ((node-bin str) (tmp str) (bytes str) (problem str)) -> bool (!fs !fs-ro !exec)
+  (let* ((inp (cat tmp "/rejected.wasm"))
+         (fake-ld (cat tmp "/test-linker"))
+         (dest (cat tmp "/reject-output")))
+    (write-file inp bytes)
+    (let ((v (at (run-shim node-bin (list (cat "{\"op\":\"validate\",\"path\":" (j/encode inp) "}"))) 0)))
+      (chk (j/jget-bool v "ok" nil) (cat "mutated wasm must validate before audit rejection: " problem)))
+    (write-file fake-ld
+      (cat "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\ncp "
+           (sh-quote inp) " \"$out\"\n"))
+    (sh/chmod 448 fake-ld)
+    (sh/rm-rf dest)
+    (let ((rr (sh/exec-env (list (cons "ALIEN_WASM_LD" fake-ld))
+                (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--release" "--out-dir" dest) "")))
+      (chk (not (fx= (at rr 0) 0)) (cat "audit must reject: " problem))
+      (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
+      (chk (not (sh/exists-p dest)) "reject-output must not exist"))))
+
+;; Run all 9 audit rejection checks on mutated release Wasm binaries.
+(def- check-audit-rejections ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+  (let* ((out-id (at (export-entry bytes "am_wasm_out_ptr") 0))
+         (lay (debug-function-id bytes "lay_fill"))
+         (r1 (debug-function-id bytes "lay_round1_iw"))
+         (gen-id (at (export-entry bytes "am_wasm_instance_gen") 0))
+         (cycle (replace-body (replace-body bytes out-id (self-call gen-id 0)) gen-id (self-call out-id 0)))
+         (leak (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 65 1 11)))
+         (early (cat (sub leak 0 (fx- (len leak) 1)) (bytes-of (list 12 0 32 0 65 16 106 36 0 65 1 11))))
+         (early-ret (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 65 1 15 11)))
+         (fall-th (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 2 64 32 0 65 16 106 36 0 11 65 1 11)))
+         (step-id (at (export-entry bytes "am_wasm_step") 0))
+         (ce (export-entry bytes "am_wasm_commit"))
+         (es (find-section bytes 7))
+         (wrong-sig (cat (sub bytes (at es 1) (at ce 1)) (cat (enc-uleb step-id) (sub bytes (at ce 2) (at es 2))))))
+    (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
+    (expect-audit-rejection node-bin tmp (replace-body bytes lay (self-call lay (function-arity bytes lay))) "changed linked recursion witness: lay_fill")
+    (expect-audit-rejection node-bin tmp (replace-body bytes r1 (bytes-of (list 0 65 0 11))) "changed linked recursion witness: lay_round1_iw")
+    (expect-audit-rejection node-bin tmp cycle "call cycle at am_wasm_")
+    (expect-audit-rejection node-bin tmp (replace-body bytes out-id leak) "missing stack restore")
+    (expect-audit-rejection node-bin tmp (replace-body bytes out-id early) "stack restore bypassed by early exit")
+    (expect-audit-rejection node-bin tmp (replace-body bytes out-id early-ret) "stack restore bypassed by early exit")
+    (expect-audit-rejection node-bin tmp (replace-body bytes out-id fall-th) "control or side effect after stack restore")
+    (expect-audit-rejection node-bin tmp (replace-section bytes 7 wrong-sig) "wrong export signature: am_wasm_commit")))
+
+;; True when any search dir in clang --print-search-dirs contains an executable wasm-ld.
+(def- has-bundled-wasm-ld ((ccs (list str))) -> bool (!fs-ro !exec)
+  (if (null ccs)
+    nil
+    (let ((rr (sh/exec-cmd (list (car ccs) "--print-search-dirs") "")))
+      (if (and (fx= (at rr 0) 0) (bundled-in-lines (s/split-lines (at rr 1))))
+        t
+        (has-bundled-wasm-ld (cdr ccs))))))
+
+;; Check programs: =<dirs> line from clang --print-search-dirs for bundled wasm-ld.
+(def- bundled-in-lines ((lns (list str))) -> bool !fs-ro
+  (if (null lns)
+    nil
+    (let ((ln (s/trim (car lns))))
+      (if (s/starts-with ln "programs: =")
+        (any-dir-has-wasm-ld (s/split-char (sub ln 11 (len ln)) ":"))
+        (bundled-in-lines (cdr lns))))))
+
+;; True when any directory in dirs contains executable wasm-ld.
+(def- any-dir-has-wasm-ld ((dirs (list str))) -> bool !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((and (fx> (len (car dirs)) 0) (sh/exec-p (cat (car dirs) "/wasm-ld"))) t)
+    (t (any-dir-has-wasm-ld (cdr dirs)))))
+
+;; Verify an unrelated PATH wasm-ld does not hijack bundled toolchain selection.
+(def- check-bundled-toolchain ((tmp str)) -> bool (!fs !fs-ro !exec)
+  (if (not (has-bundled-wasm-ld (list "clang" "clang.par")))
+    t
+    (let* ((pdir (cat tmp "/path-bin"))
+           (pld (cat pdir "/wasm-ld"))
+           (dest (cat tmp "/tc-out"))
+           (cur-path (sh/getenv-or "PATH" "")))
+      (sh/mkdir-p pdir)
+      (write-file pld "#!/bin/sh\necho \"HIJACKED_PATH_WASMLD\" >&2\nexit 99\n")
+      (sh/chmod 448 pld)
+      (let* ((rr (sh/exec-env (list (cons "PATH" (cat pdir ":" cur-path)))
+                   (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--release" "--out-dir" dest) ""))
+             (comb (cat (at rr 1) "\n" (at rr 2))))
+        (chk (not (s/contains comb "HIJACKED_PATH_WASMLD")) (cat "PATH wasm-ld hijacked toolchain: " comb))
+        (chk-eq-i (at rr 0) 0 (cat "bundled toolchain build failed: " comb))
+        (chk (sh/file-p (cat dest "/alien_touch_vm.wasm")) "alien_touch_vm.wasm produced")))))
+
+;; Compile & run LP64 C11 counter parity oracle if a C compiler is installed, comparing AMBP bytes byte-for-byte.
+(def- native-parity ((tmp str) (first-release str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cc (sh/getenv-or "CC" "cc"))
+         (cc-bin (if (s/starts-with cc "/") (if (sh/exec-p cc) cc nil) (sh/which cc))))
+    (if (null cc-bin)
+      (progn (print "[SKIP] LP64 AMBP parity: C compiler not found") t)
+      (let* ((src (cat tmp "/native-counter.c"))
+             (exe (cat tmp "/native-counter"))
+             (_ (write-file src
+                  (cat "#include <stdio.h>\n#include <stdlib.h>\n#include \"am_runtime.h\"\n"
+                       "int main(int argc, char **argv) {\n"
+                       "  static uint8_t bc[32768], ev[64], mr[AM_AMMR_HDR_SIZE + 12U * AM_MAX_MEASURE_BATCH];\n"
+                       "  if (argc != 2 || sizeof(void *) != 8) return 2;\n"
+                       "  FILE *f = fopen(argv[1], \"rb\"); if (!f) return 3;\n"
+                       "  size_t n = fread(bc, 1, sizeof bc, f);\n"
+                       "  if (ferror(f) || !feof(f) || fclose(f)) return 4;\n"
+                       "  size_t slab_size = am_app_required_bytes_for(&AM_SLAB_WIDGET);\n"
+                       "  void *slab = aligned_alloc(16, slab_size); if (!slab) return 5;\n"
+                       "  AmApp *app = am_app_init_with_config(0, slab, slab_size, &AM_SLAB_WIDGET);\n"
+                       "  if (!app || am_app_load_bytecode(app, bc, n)) return 6;\n"
+                       "  am_amev_write_header(ev, sizeof ev, 0, 0, 0, 1);\n"
+                       "  ev[20] = AM_EV_VIEWPORT; am_wr_u64(ev + 36, 16); am_wr_u32(ev + 44, 5000); am_wr_i32(ev + 48, 10000); am_wr_u32(ev + 60, 1);\n"
+                       "  AmPatchEnvelope patch; AmMeasureEnvelope measure;\n"
+                       "  int rc = am_app_step(app, ev, sizeof ev, &patch, &measure);\n"
+                       "  for (int i = 0; rc == AM_STATUS_MEASURE_PENDING && i < 32; ++i) {\n"
+                       "    const uint8_t *q = measure.ammq_bytes; uint32_t count = am_rd_u32(q + 20);\n"
+                       "    if (count > AM_MAX_MEASURE_BATCH) return 7;\n"
+                       "    am_ammr_write_header(mr, sizeof mr, measure.round, measure.pending_token, measure.measure_env_gen, count);\n"
+                       "    size_t pos = 24;\n"
+                       "    for (uint32_t j = 0; j < count; ++j) {\n"
+                       "      uint8_t *row = mr + 24 + 12 * j; uint16_t len = am_rd_u16(q + pos + 18);\n"
+                       "      int w = am_rd_i32(q + pos + 12); if (w < 1) w = 1;\n"
+                       "      int nat = 160 * len; int lines = nat ? (nat + w - 1) / w : 1;\n"
+                       "      am_wr_u32(row, am_rd_u32(q + pos)); am_wr_i32(row + 4, nat < w ? nat : w); am_wr_i32(row + 8, 320 * lines);\n"
+                       "      pos += 20 + len;\n"
+                       "    }\n"
+                       "    if (pos != measure.ammq_len) return 8;\n"
+                       "    rc = am_app_provide_measures(app, measure.pending_token, mr, 24 + 12 * count, &patch, &measure);\n"
+                       "  }\n"
+                       "  if (rc != AM_STATUS_PATCH_PENDING) return 9;\n"
+                       "  size_t wr = fwrite(patch.patch_bytes, 1, patch.patch_len, stdout);\n"
+                       "  uint32_t exp = patch.patch_len; am_app_destroy(app); free(slab);\n"
+                       "  return wr == exp ? 0 : 10;\n}\n")))
+             (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                      "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
+                                      "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                                      "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                                      "ext/touch/core/am_vm.c" "-o" exe) ""))
+             (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
+             (r-ex (sh/exec-cmd (list exe (cat tmp "/counter.ambc")) "")))
+        (chk-eq-i (at r-ex 0) 0 (cat "native-counter failed: " (at r-ex 2)))
+        (chk-eq-s (s/bytes-to-hex first-release) (s/bytes-to-hex (at r-ex 1)) "LP64 counter AMBP parity")
+        (print "PASS byte-for-byte LP64 counter AMBP parity")
+        t))))
+
+;; Build recursive tree VNode source with calls recursion frames + outer wrapper layers.
+(def- tree-wrap ((expr str) (outer i64)) -> str
+  (if (fx<= outer 0)
+    expr
+    (tree-wrap (cat "(v-vstack " (str (fx+ 300 (fx- outer 1))) " st (vec " expr "))") (fx- outer 1))))
+
+;; Build depth test AlienTouch source.
+(def- tree-source ((calls i64) (outer i64)) -> str
+  (cat "(def init () -> i64 0)\n(def update ((s i64) (ev Event)) (cons s nil))\n"
+       "(def- chain ((n i64) (st Style)) (if (= n 1) (v-spacer 1 st) (v-vstack n st (vec (chain (- n 1) st)))))\n"
+       "(def view ((s i64)) (let ((st (default-style))) " (tree-wrap (cat "(chain " (str calls) " st)") outer) "))\n"))
+
+;; Compile AlienTouch source to AMBC bytes and write to tmp/<name>.ambc.
+(def- emit-ambc ((tmp str) (name str) (src str)) -> str !fs
+  (match (bc/bc-compile-src src)
+    ((bc/BcErr code msg) (error (cat "bc-compile-src " name " (" (str code) "): " msg)))
+    ((bc/BcOk b) (progn (write-file (cat tmp "/" name ".ambc") b) b))))
+
+;; Extract integer after key= from build_wasm.aln output line.
+(def- parse-metric ((log str) (key str)) -> i64
+  (let* ((p (string-find log key 0))
+         (_ (chk (fx>= p 0) (cat "missing metric " key " in: " log)))
+         (s0 (fx+ p (len key)))
+         (sp (string-find log " " s0)))
+    (int (sub log s0 (if (fx< sp 0) (len log) sp)))))
+
+;; Expected sorted Wasm export list (37 base + memory, plus 7 dev exports when dev=true).
+(def- expected-export-names ((dev bool)) -> (list str)
+  (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
+                    "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
+                    "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch" "committed_frame_seq"
+                    "anim_start_spring" "anim_retarget_spring" "anim_cancel" "anim_active_count" "anim_tick" "anim_out_ptr"
+                    "ambs_admit_direct" "ambs_commit_direct" "ambs_feed" "ambs_commit" "ambs_abort"
+                    "varlist_out_ptr" "varlist_init" "varlist_set_height_anchored" "varlist_window"
+                    "prim_sticky_header" "prim_pull_step" "prim_sheet_step" "prim_swipe_step"))
+        (devs (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count" "tape_replay_reload")))
+    (s/sort-strings (cons "memory" (prefix-exports (if dev (append base devs) base) nil)))))
+
+;; Prefix each export short name with "am_wasm_".
+(def- prefix-exports ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (prefix-exports (cdr xs) (cons (cat "am_wasm_" (car xs)) acc))))
+
+;; Verify exact sorted Wasm export list and kinds.
+(def- check-exports ((exps (vec any)) (wants (list str)) (i i64)) -> bool
+  (cond
+    ((null wants) (chk-eq-i i (len exps) "export count"))
+    (t
+     (let* ((e (at exps i))
+            (nm (str (at e 0)))
+            (kd (str (at e 1)))
+            (want-nm (car wants))
+            (want-kd (if (equal want-nm "memory") "memory" "function")))
+       (chk-eq-s nm want-nm "export name")
+       (chk-eq-s kd want-kd "export kind")
+       (check-exports exps (cdr wants) (fx+ i 1))))))
+
+;; Run all checks for one build mode (release or dev), returning first AMBP patch bytes or "" if toolchain skipped.
+(def- run-mode ((node-bin str) (tmp str) (dev bool) (counter str) (dbl str) (trap-bc str)
+                (effects str) (edge str) (tree257 str) (vm257 str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((r-bld (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
+                                   (if dev "--dev" "--release") "--out-dir" tmp) ""))
+         (log (at r-bld 1))
+         (comb (cat log "\n" (at r-bld 2)))
+         (wpath (cat tmp "/" (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))))
+    (if (and (fx= (at r-bld 0) 0) (or (s/contains comb "[SKIP]") (not (sh/file-p wpath))))
+      ""
+      (let* ((_ (chk-eq-i (at r-bld 0) 0 (cat "build_wasm failed: " (at r-bld 2))))
+             (bytes (read-file wpath))
+             (raw-m (parse-metric log "raw="))
+             (gz-m (parse-metric log "gzip="))
+             (stk-m (parse-metric log "stack="))
+             (lim-b (if dev 61440 49152)))
+        (if (not dev)
+          (chk (and (not (s/contains bytes "hot_reload")) (not (s/contains bytes "tape_"))
+                    (not (s/contains bytes "apply_delta"))) "release retains dev symbol")
+          t)
+        (chk-eq-i raw-m (len bytes) "reported raw == file size")
+        (chk (fx<= gz-m lim-b) "reported gzip budget")
+        (chk (and (fx> stk-m 0) (fx<= stk-m 196608)) "stack <= 192 KiB")
+        (let ((meta (at (run-shim node-bin (list (cat "{\"op\":\"meta\",\"path\":" (j/encode wpath) "}"))) 0)))
+          (chk (fx>= (j/jget-int meta "nodeMajor" 0) 22) "Node >= 22 required")
+          (chk (fx<= (j/jget-int meta "gz6" 9999999) lim-b) "gzip-6 budget")
+          (chk-eq-i (j/jget-int meta "imps" -1) 0 "0 Wasm imports")
+          (check-exports (j/jget-vec meta "exps" (vec)) (expected-export-names dev) 0))
+        (let* ((first (exercise-counter node-bin wpath counter dev 0))
+               (_ (exercise-profile-events node-bin wpath counter 0))
+               (_ (exercise-counter node-bin wpath counter dev 2))
+               (_ (exercise-profile-events node-bin wpath counter 2))
+               (_ (exercise-profile-events node-bin wpath counter 1))
+               (lim-p (cat tmp (if dev "/lim_dev.wasm" "/lim_rel.wasm")))
+               (_ (write-file lim-p (limit-memory bytes)))
+               (_ (exercise-lifecycle-depth-effects node-bin wpath lim-p effects edge tree257 vm257 dev))
+               (_ (exercise-anim-ambs-varlist node-bin wpath)))
+          (if dev
+            (exercise-tape node-bin wpath counter dbl trap-bc)
+            (progn (check-audit-rejections node-bin tmp bytes) (check-bundled-toolchain tmp)))
+          (print (s/trim log))
+          first)))))
+
+;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 C11 parity checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override)))
+    (if (null node-bin)
+      (progn (print "[SKIP] slice_w_wasm_test: node not found") 0)
+      (sh/with-temp-dir "alien-slice-w"
+        (lambda ((tmp str)) -> i64
+          (let* ((c-src (read-file "examples/touch/counter.aln"))
+                 (counter (emit-ambc tmp "counter" c-src))
+                 (dbl (emit-ambc tmp "counter-double" (s/replace-all c-src "(+ (State-count s) 1)" "(+ (State-count s) 2)")))
+                 (trap-bc (emit-ambc tmp "counter-trap" (s/replace-all c-src "(+ (State-count s) 1)" "(/ 1 (- (State-count s) (State-count s)))")))
+                 (effects (emit-ambc tmp "effects" "(caps log)\n(def init () -> i64 0)\n(def update ((s i64) (ev Event)) (cons s (vec (make-effect 2 \"wire log\"))))\n(def view ((s i64)) (v-spacer 1 (default-style)))\n"))
+                 (edge (emit-ambc tmp "depth-256" (tree-source 255 1)))
+                 (t257 (emit-ambc tmp "tree-257" (tree-source 255 2)))
+                 (v257 (emit-ambc tmp "vm-257" (tree-source 256 1)))
+                 (first-rel (run-mode node-bin tmp nil counter dbl trap-bc effects edge t257 v257)))
+            (if (fx= (len first-rel) 0)
+              (progn (print "[SKIP] slice_w_wasm_test: clang/wasm-ld not found") 0)
+              (let ((first-dev (run-mode node-bin tmp t counter dbl trap-bc effects edge t257 v257)))
+                (if (fx= (len first-dev) 0)
+                  (progn (print "[SKIP] slice_w_wasm_test: clang/wasm-ld not found") 0)
+                  (progn
+                    (chk-eq-s (s/bytes-to-hex first-dev) (s/bytes-to-hex first-rel) "dev == release first AMBP")
+                    (native-parity tmp first-rel)
+                    (print "PASS Slice W Wasm ABI, profiles, preflight, wire, depth, memory and poison checks")
+                    0))))))))))

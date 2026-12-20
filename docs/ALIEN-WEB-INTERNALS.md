@@ -176,8 +176,8 @@ Those 551 inputs (151 structured and 400 seeded random) cover malformed request 
 It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `build/alien --acr -O2 --lib-dir lib --file tests/web/fuzz_http_diff_test.aln --run xa-cli-main`; it prints `[SKIP]` without `go`.
 
 Other Node.js end-to-end checks (need `node`; report as skipped when missing):
-- [`browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln) (+ [`browser_e2e_shim.mjs`](../tests/web/browser_e2e_shim.mjs)), [`wasm_rpc_e2e.aln`](../tests/web/wasm_rpc_e2e.aln) (+ [`wasm_rpc_shim.mjs`](../tests/web/wasm_rpc_shim.mjs)), [`slice_w_wasm_test.mjs`](../tests/web/slice_w_wasm_test.mjs)
-- [`slice_w_host_test.mjs`](../tests/web/slice_w_host_test.mjs), [`alienpic_e2e_test.aln`](../tests/web/alienpic_e2e_test.aln) (+ [`alienpic_e2e_shim.mjs`](../tests/web/alienpic_e2e_shim.mjs))
+- [`browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln) (+ [`browser_e2e_shim.mjs`](../tests/web/browser_e2e_shim.mjs)), [`wasm_rpc_e2e.aln`](../tests/web/wasm_rpc_e2e.aln) (+ [`wasm_rpc_shim.mjs`](../tests/web/wasm_rpc_shim.mjs)), [`slice_w_wasm_test.aln`](../tests/web/slice_w_wasm_test.aln) (+ [`slice_w_wasm_shim.mjs`](../tests/web/slice_w_wasm_shim.mjs))
+- [`slice_w_host_test.aln`](../tests/web/slice_w_host_test.aln) (+ [`slice_w_host_shim.mjs`](../tests/web/slice_w_host_shim.mjs)), [`alienpic_e2e_test.aln`](../tests/web/alienpic_e2e_test.aln) (+ [`alienpic_e2e_shim.mjs`](../tests/web/alienpic_e2e_shim.mjs))
 
 ## Benchmarks and Tuning
 

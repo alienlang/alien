@@ -1,0 +1,405 @@
+;;; tests/web/slice_w_host_wire.aln -- Shared wire builders, AMDV v2 HMAC-SHA256 helpers, shim runner,
+;;; and Section 10 static/CSP/hygiene/gzip gates for tests/web/slice_w_host_test.aln.
+
+(module slice_w_host_wire
+  (export chk chk-eq-i chk-eq-s run-shim t-sum t-pass t-skip t-add
+          bytes-of le16 le32 le64 rd16 rd32 hex-to-bytes sh-quote
+          op-create op-root op-present op-remove op-destroy op-move op-insert
+          op-i32 op-str op-unset op-bind op-frame op-list op-scroll-to
+          ambp amef ammq base-tree pinch-tree tap-tree native-tree
+          amdv-hdr amdv-hello amdv-auth-kc amdv-frame amdv-legacy-frame
+          run-static-gates)
+
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Raise descriptive failure when cond-ok is false.
+  (def chk ((cond-ok bool) (msg str)) -> bool
+    (if cond-ok t (error (cat "FAIL: " msg))))
+
+  ;; Assert exact integer equality.
+  (def chk-eq-i ((got i64) (want i64) (msg str)) -> bool
+    (if (fx= got want) t (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+  ;; Assert exact string equality.
+  (def chk-eq-s ((got str) (want str) (msg str)) -> bool
+    (if (equal got want) t (error (cat "FAIL: " msg " got=" got " want=" want))))
+
+  ;; Build raw byte string from list of 0..255 byte integers.
+  (def- bytes-of-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-of-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Build raw byte string from byte list.
+  (def bytes-of ((xs (list i64))) -> str
+    (bytes-of-loop xs (strbuf-new (len xs))))
+
+  ;; Encode integer v as little-endian u16 (2 bytes).
+  (def le16 ((v i64)) -> str
+    (bytes-of (list (fxand v 255) (fxand (fxshr v 8) 255))))
+
+  ;; Encode integer v as little-endian u32 (4 bytes).
+  (def le32 ((v i64)) -> str
+    (bytes-of (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255))))
+
+  ;; Encode integer v as little-endian u64 (8 bytes).
+  (def le64 ((v i64)) -> str
+    (cat (le32 v) (le32 (fxshr v 32))))
+
+  ;; Decode one hex nibble char to 0..15.
+  (def- hex-nib ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t (error "invalid hex char"))))
+
+  ;; Decode hex string into raw bytes.
+  (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (hex-to-bytes-loop h (fx+ i 2) n
+        (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte h i)) 4) (hex-nib (byte h (fx+ i 1))))))))
+
+  ;; Decode hex string to raw byte string.
+  (def hex-to-bytes ((h str)) -> str
+    (hex-to-bytes-loop h 0 (len h) (strbuf-new (fx/ (len h) 2))))
+
+  ;; Single-quote a string safely for POSIX /bin/sh.
+  (def sh-quote ((s str)) -> str (cat "'" (s/replace-all s "'" "'\\''") "'"))
+
+  ;; Invoke tests/web/slice_w_host_shim.mjs with JSON command list and return decoded result vector.
+  (def run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
+    (let* ((rr (sh/exec-cmd (list node-bin "tests/web/slice_w_host_shim.mjs") (cat "[" (string-join cmds ",") "]")))
+           (_ (chk (fx= (at rr 0) 0) (cat "slice_w_host_shim failed: " (at rr 2))))
+           (dec (j/decode (at rr 1))))
+      (chk (eq (car dec) 'ok) "slice_w_host_shim invalid JSON")
+      (cdr dec)))
+
+  ;; -------------------------------------------------------------------------
+  ;; AMBP / AMEF / AMMQ binary builders
+  ;; -------------------------------------------------------------------------
+
+  ;; Encode OP_CREATE(id, kind).
+  (def op-create ((id i64) (kind i64)) -> str (cat (bytes-byte 1) (le32 id) (bytes-byte kind)))
+  ;; Encode OP_SET_ROOT(id).
+  (def op-root ((id i64)) -> str (cat (bytes-byte 2) (le32 id)))
+  ;; Encode one PRESENT_STACK entry (vec screen root pres title).
+  (def- enc-pres-entries ((es (list (vec any))) (acc str)) -> str
+    (if (null es) acc
+      (let* ((e (car es)) (ttl (str (at e 3))))
+        (enc-pres-entries (cdr es) (cat acc (le32 (at e 0)) (le32 (at e 1)) (bytes-byte (at e 2)) (le16 (len ttl)) ttl)))))
+  ;; Encode OP_PRESENT_STACK(entries).
+  (def op-present ((es (list (vec any)))) -> str (cat (bytes-of (list 3 (len es))) (enc-pres-entries es "")))
+  ;; Encode OP_REMOVE(parent, child).
+  (def op-remove ((p i64) (c i64)) -> str (cat (bytes-byte 4) (le32 p) (le32 c)))
+  ;; Encode OP_DESTROY(id).
+  (def op-destroy ((id i64)) -> str (cat (bytes-byte 5) (le32 id)))
+  ;; Encode OP_MOVE(parent, child, idx).
+  (def op-move ((p i64) (c i64) (i i64)) -> str (cat (bytes-byte 6) (le32 p) (le32 c) (le32 i)))
+  ;; Encode OP_INSERT(parent, child, idx).
+  (def op-insert ((p i64) (c i64) (i i64)) -> str (cat (bytes-byte 7) (le32 p) (le32 c) (le32 i)))
+  ;; Encode OP_SET_PROP_I32(id, prop, val).
+  (def op-i32 ((id i64) (prop i64) (v i64)) -> str (cat (bytes-byte 8) (le32 id) (le16 prop) (le32 v)))
+  ;; Encode OP_SET_PROP_STR(id, prop, s).
+  (def op-str ((id i64) (prop i64) (s str)) -> str (cat (bytes-byte 9) (le32 id) (le16 prop) (le16 (len s)) s))
+  ;; Encode OP_UNSET_PROP(id, prop).
+  (def op-unset ((id i64) (prop i64)) -> str (cat (bytes-byte 10) (le32 id) (le16 prop)))
+  ;; Encode OP_BIND_EVENT(id, ev, handler).
+  (def op-bind ((id i64) (ev i64) (h i64)) -> str (cat (bytes-byte 11) (le32 id) (bytes-byte ev) (le32 h)))
+  ;; Encode OP_SET_FRAME(id, x, y, w, h).
+  (def op-frame ((id i64) (x i64) (y i64) (w i64) (h i64)) -> str
+    (cat (bytes-byte 12) (le32 id) (le32 x) (le32 y) (le32 w) (le32 h)))
+  ;; Encode OP_LIST_WINDOW(id, list, total, first, end, item-h, restore, gen, jump).
+  (def op-list ((id i64) (lid i64) (total i64) (first i64) (end i64) (ih i64) (rest i64) (gen i64) (jump i64)) -> str
+    (cat (bytes-byte 13) (le32 id) (le32 lid) (le32 total) (le32 first) (le32 end) (le32 ih)
+         (le64 (fx* total ih)) (le64 (fx* first ih)) (le64 rest) (le32 gen) (le32 jump)))
+  ;; Encode OP_SCROLL_TO(id, y, jump).
+  (def op-scroll-to ((id i64) (y i64) (j i64)) -> str (cat (bytes-byte 14) (le32 id) (le64 y) (le32 j)))
+  ;; Encode an AMBP patch packet as hex string.
+  (def ambp ((flags i64) (epoch i64) (seq i64) (ops (list str))) -> str
+    (s/bytes-to-hex (cat "AMBP" (le16 1) (le16 flags) (le32 epoch) (le32 seq) (le32 (len ops)) (string-join ops ""))))
+  ;; Encode AMEF effect entries (each vec id kind payload).
+  (def- enc-effs ((es (list (vec any))) (acc str)) -> str
+    (if (null es) acc
+      (let* ((e (car es)) (pl (str (at e 2))))
+        (enc-effs (cdr es) (cat acc (le32 (at e 0)) (bytes-of (list (at e 1) 0)) (le16 (len pl)) pl)))))
+  ;; Encode an AMEF effects batch as hex string.
+  (def amef ((epoch i64) (effs (list (vec any)))) -> str
+    (s/bytes-to-hex (cat "AMEF" (le16 1) (le16 0) (le32 epoch) (le32 (len effs)) (enc-effs effs ""))))
+  ;; Encode an AMMQ single-text measure request as hex string.
+  (def ammq ((env-gen i64) (node-id i64) (max-w i64) (txt str)) -> str
+    (let ((recs (if (fx< node-id 0) "" (cat (le32 node-id) (le16 0) (le16 400) (le32 224) (le32 max-w) (le16 0) (le16 (len txt)) txt))))
+      (s/bytes-to-hex (cat "AMMQ" (le16 1) (le16 1) (le64 0) (le32 env-gen) (le32 (if (fx< node-id 0) 0 1)) recs))))
+  ;; Standard 3-node baseTree (BOX 1 > TEXT 2, BUTTON 3) at epoch e with extra ops.
+  (def base-tree ((e i64) (extra (list str))) -> str
+    (ambp 1 e 1 (append (list (op-create 1 0) (op-create 2 4) (op-create 3 5) (op-root 1) (op-insert 1 2 0) (op-insert 1 3 1)
+                              (op-str 2 100 "hello\n\nworld") (op-str 3 100 "Go") (op-bind 3 2 77)
+                              (op-frame 1 0 0 6400 12800) (op-frame 2 160 320 3200 800) (op-frame 3 0 1600 1600 640)) extra)))
+  ;; baseTree with PINCH(h) and PAN(h+1) bound on node 2.
+  (def pinch-tree ((e i64) (h i64)) -> str (base-tree e (list (op-bind 2 15 h) (op-bind 2 16 (fx+ h 1)))))
+  ;; baseTree with DOUBLE_TAP(41) and TAP(40) bound on node 2.
+  (def tap-tree ((e i64) (extra (list str))) -> str (base-tree e (append (list (op-bind 2 17 41) (op-bind 2 2 40)) extra)))
+  ;; Native widget tree with alienpic.world_card on node 2.
+  (def native-tree ((e i64) (cfg str) (extra (list str))) -> str
+    (ambp 1 e 1 (append (list (op-create 1 0) (op-create 2 12) (op-root 1) (op-insert 1 2 0)
+                              (op-str 2 108 "alienpic.world_card") (op-str 2 109 cfg) (op-bind 2 18 33)
+                              (op-frame 1 0 0 6400 6400) (op-frame 2 0 0 3200 1600)) extra)))
+
+  ;; Encode 17-byte AMDV header.
+  (def amdv-hdr ((kind i64) (seq i64) (n i64)) -> str (cat "AMDV" (bytes-byte kind) (le64 seq) (le32 n)))
+  ;; Encode AMDV HELLO frame as hex string.
+  (def amdv-hello ((sid str) (nh str) (ver i64)) -> str (s/bytes-to-hex (cat (amdv-hdr 6 0 44) (le32 ver) sid nh)))
+  ;; Verify client AUTH frame under key and nh, returning (vec ok resume prev-sid-hex kc-bytes).
+  (def amdv-auth-kc ((key str) (nh str) (auth-hex str)) -> (vec any)
+    (let ((a (hex-to-bytes auth-hex)))
+      (if (or (not (fx= (len a) 89)) (not (equal (sub a 0 4) "AMDV")) (not (fx= (byte a 4) 7)) (not (fx= (byte a 13) 72)))
+        (vec nil 0 "" "")
+        (let* ((nc (sub a 17 49)) (prev (sub a 49 57)) (res-lo (sub a 5 13))
+               (resume (fxor (byte a 5) (fxor (fxshl (byte a 6) 8) (fxor (fxshl (byte a 7) 16) (fxshl (byte a 8) 24)))))
+               (want-mac (hmac-sha256 key (cat "AMDV2 auth" nh nc prev res-lo))))
+          (if (equal want-mac (sub a 57 89))
+            (vec t resume (s/bytes-to-hex prev) (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+            (vec nil 0 "" ""))))))
+  ;; Sign one AMDV v2 connection frame under kc and counter ctr, returning hex string.
+  (def amdv-frame ((kc str) (ctr i64) (kind i64) (seq i64) (body str) (tamper bool)) -> str
+    (let* ((h (amdv-hdr kind seq (len body))) (tag0 (hmac-sha256 kc (cat (le64 ctr) h (sha256 body))))
+           (tag (if tamper (cat (bytes-byte (fxxor (byte tag0 0) 1)) (sub tag0 1 32)) tag0)))
+      (s/bytes-to-hex (cat h body tag))))
+  ;; Encode legacy 4-byte rev + n zero-byte frame as hex string.
+  (def amdv-legacy-frame ((rev i64) (n i64)) -> str (s/bytes-to-hex (cat (le32 rev) (s/repeat (bytes-byte 0) n))))
+
+  ;; Read unsigned 16-bit LE integer at buf[off].
+  (def rd16 ((buf str) (off i64)) -> i64 (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
+  ;; Read unsigned 32-bit LE integer at buf[off].
+  (def rd32 ((buf str) (off i64)) -> i64 (fxor (rd16 buf off) (fxshl (rd16 buf (fx+ off 2)) 16)))
+  ;; True when byte b is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  ;; True when byte b is an identifier character [a-zA-Z0-9_$].
+  (def- word-byte-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
+  ;; True when byte b is an ASCII letter [a-zA-Z].
+  (def- alpha-byte-p ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; Skip ASCII whitespace starting at pos.
+  (def- skip-ws ((src str) (pos i64)) -> i64 (if (and (fx< pos (len src)) (ws-byte-p (byte src pos))) (skip-ws src (fx+ pos 1)) pos))
+  ;; Skip ASCII letters starting at pos.
+  (def- skip-alpha ((src str) (pos i64)) -> i64 (if (and (fx< pos (len src)) (alpha-byte-p (byte src pos))) (skip-alpha src (fx+ pos 1)) pos))
+
+  ;; True when src contains \beval\s*( starting at or after pos.
+  (def- has-eval-call-p ((src str) (pos i64)) -> bool
+    (let ((i (string-find src "eval" pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev-ok (or (fx= i 0) (not (word-byte-p (byte src (fx- i 1))))))
+               (j (skip-ws src (fx+ i 4))))
+          (if (and prev-ok (fx< j (len src)) (fx= (byte src j) 40))
+            t
+            (has-eval-call-p src (fx+ i 4)))))))
+
+  ;; True when src contains \bnew\s+Function\b starting at or after pos.
+  (def- has-new-func-p ((src str) (pos i64)) -> bool
+    (let ((i (string-find src "new" pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((prev-ok (or (fx= i 0) (not (word-byte-p (byte src (fx- i 1))))))
+               (p1 (fx+ i 3))
+               (j (skip-ws src p1))
+               (end-fn (fx+ j 8)))
+          (if (and prev-ok (fx> j p1) (fx<= end-fn (len src))
+                   (equal (sub src j end-fn) "Function")
+                   (or (fx= end-fn (len src)) (not (word-byte-p (byte src end-fn)))))
+            t
+            (has-new-func-p src p1))))))
+
+  ;; True when src contains setAttribute\s*(\s*['"]style['"] starting at or after pos.
+  (def- has-set-style-p ((src str) (pos i64)) -> bool
+    (let ((i (string-find src "setAttribute" pos)))
+      (if (fx< i 0)
+        nil
+        (let* ((j (skip-ws src (fx+ i 12)))
+               (k (if (and (fx< j (len src)) (fx= (byte src j) 40)) (skip-ws src (fx+ j 1)) -1))
+               (q (if (and (fx>= k 0) (fx< k (len src))) (byte src k) 0)))
+          (if (and (or (fx= q 34) (fx= q 39)) (fx<= (fx+ k 7) (len src))
+                   (equal (sub src (fx+ k 1) (fx+ k 6)) "style")
+                   (fx= (byte src (fx+ k 6)) q))
+            t
+            (has-set-style-p src (fx+ i 12)))))))
+
+  ;; True when lowercased HTML h contains \s+on[a-z]+= or \s+style= starting at or after pos.
+  (def- has-inline-attr-p ((h str) (pos i64)) -> bool
+    (let ((i (string-find h "=" pos)))
+      (cond
+        ((fx< i 0) nil)
+        ((or (and (fx>= i 6) (equal (sub h (fx- i 5) i) "style") (ws-byte-p (byte h (fx- i 6))))
+             (inline-on-before-eq-p h i))
+         t)
+        (t (has-inline-attr-p h (fx+ i 1))))))
+
+  ;; True when bytes immediately before index eq-pos match \s+on[a-z]+.
+  (def- inline-on-before-eq-p ((h str) (eq-pos i64)) -> bool
+    (let ((s (scan-alpha-back h (fx- eq-pos 1))))
+      (and (fx> s 0) (fx>= (fx- eq-pos s) 3)
+           (ws-byte-p (byte h (fx- s 1)))
+           (equal (sub h s (fx+ s 2)) "on"))))
+
+  ;; Walk backward over ASCII lowercase letters [a-z] and return first index of the run.
+  (def- scan-alpha-back ((h str) (idx i64)) -> i64
+    (if (and (fx>= idx 0) (fx>= (byte h idx) 97) (fx<= (byte h idx) 122))
+      (scan-alpha-back h (fx- idx 1))
+      (fx+ idx 1)))
+
+  ;; Run node --check on every JS/MJS file in files.
+  (def- check-node-syntax ((node-bin str) (web-dir str) (files (list str))) -> bool !exec
+    (if (null files)
+      t
+      (let* ((f (car files))
+             (rr (sh/exec-cmd (list node-bin "--check" (sh/path-join web-dir f)) "")))
+        (chk (fx= (at rr 0) 0) (cat "node --check failed on " f ": " (at rr 2)))
+        (check-node-syntax node-bin web-dir (cdr files)))))
+
+  ;; Verify none of the forbidden DOM/eval sinks appear in any file.
+  (def- check-sinks-files ((web-dir str) (files (list str))) -> bool !fs-ro
+    (if (null files)
+      t
+      (let ((src (read-file (sh/path-join web-dir (car files)))))
+        (chk (and (not (s/contains src "innerHTML")) (not (s/contains src "outerHTML"))
+                  (not (has-eval-call-p src 0)) (not (has-new-func-p src 0))
+                  (not (has-set-style-p src 0))
+                  (not (s/contains src "document.write")) (not (s/contains src "insertAdjacentHTML")))
+             (cat (car files) ": forbidden DOM/eval sink"))
+        (check-sinks-files web-dir (cdr files)))))
+
+  ;; Verify index.html Profile B CSP meta ordering, external relative scripts, zero inline style/handlers, and manifest.
+  (def- check-index-csp ((web-dir str)) -> bool !fs-ro
+    (let* ((h (read-file (sh/path-join web-dir "index.html")))
+           (hl (string-downcase h))
+           (head (sub h (string-find h "<head>" 0) (len h)))
+           (csp (string-find head "http-equiv=\"Content-Security-Policy\"" 0))
+           (sc (string-find head "<script" 0))
+           (lk (string-find head "<link" 0))
+           (ch (string-find head "<meta charset" 0))
+           (pol "content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; style-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'\"")
+           (man (j/decode (read-file (sh/path-join web-dir "manifest.webmanifest")))))
+      (chk (and (fx> csp 0) (fx< csp sc) (fx< csp lk) (fx< csp ch)) "CSP before every script/link/charset")
+      (chk (s/contains h pol) "exact Profile B policy")
+      (chk (and (not (s/contains hl "<style")) (not (has-inline-attr-p hl 0))) "no inline style or on* handlers")
+      (chk (not (s/contains h "am_web_dev_client")) "dev client omitted from index.html")
+      (chk (and (eq (car man) 'ok) (equal (j/jget-str (cdr man) "start_url" "") "./")
+                (equal (j/jget-str (cdr man) "scope" "") "./")) "relative manifest")
+      (check-scripts-external h 0)))
+
+  ;; Verify every <script> tag in h uses relative ./ src and empty body.
+  (def- check-scripts-external ((h str) (pos i64)) -> bool
+    (let ((i (string-find h "<script" pos)))
+      (if (fx< i 0)
+        t
+        (let* ((gt (string-find h ">" i))
+               (end (string-find h "</script>" gt))
+               (open (sub h i (fx+ gt 1)))
+               (body (s/trim (sub h (fx+ gt 1) end))))
+          (chk (s/contains open "src=\"./") "script must be external + relative")
+          (chk (equal body "") "no inline JS in index.html")
+          (check-scripts-external h (fx+ end 9))))))
+
+  ;; Verify OSS hygiene (no em/en dashes, no banned terms, only allowed public URLs) across all owned files.
+  (def- check-hygiene-files ((paths (list str))) -> bool !fs-ro
+    (if (null paths)
+      t
+      (let* ((p (car paths))
+             (src (read-file p))
+             (em (bytes-of (list 226 128 148)))
+             (en (bytes-of (list 226 128 147)))
+             (banned (cat "Live" "View")))
+        (chk (and (not (s/contains src em)) (not (s/contains src en))) (cat p ": em/en dash"))
+        (chk (not (s/contains src banned)) (cat p ": banned term"))
+        (check-urls-in (string-downcase src) 0 p)
+        (check-hygiene-files (cdr paths)))))
+
+  ;; True when byte b is an ASCII hostname character [a-z0-9.-].
+  (def- host-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 46)))
+
+  ;; Single-pass O(n) case-insensitive check that every http(s):// URL in lowercased src is an allowed host.
+  (def- check-urls-in ((src str) (pos i64) (p str)) -> bool
+    (let ((i (string-find src "://" pos)))
+      (if (fx< i 0)
+        t
+        (let* ((is-http (or (and (fx>= i 4) (equal (sub src (fx- i 4) i) "http"))
+                            (and (fx>= i 5) (equal (sub src (fx- i 5) i) "https"))))
+               (s0 (fx+ i 3))
+               (end0 (if (fx< (len src) (fx+ s0 32)) (len src) (fx+ s0 32)))
+               (rest (if (fx< s0 (len src)) (sub src s0 end0) "")))
+          (if (and is-http (fx< s0 (len src)) (host-byte-p (byte src s0)))
+            (chk (or (s/starts-with rest "example.com") (s/starts-with rest "ex.test")
+                     (s/starts-with rest "alienlang.github.io") (s/starts-with rest "127.0.0.1"))
+                 (cat p ": unexpected absolute URL near: " rest))
+            t)
+          (check-urls-in src s0 p)))))
+
+  ;; Format and sum gzip-9/gzip-6 sizes returned by Node zlib.gzipSync (plus FNAME bytes matching gzip -c).
+  (def- sum-core-sizes ((fs (list str)) (sz-vec (vec any)) (idx i64) (r0 i64) (z9 i64) (z6 i64) (lines (list str))) -> (vec any)
+    (if (null fs)
+      (vec r0 z9 z6 (reverse lines))
+      (let* ((f (car fs))
+             (e (at sz-vec idx))
+             (raw (j/jget-int e "raw" 0))
+             (fn-b (fx+ (len f) 1))
+             (g9 (fx+ (j/jget-int e "gz9" 0) fn-b))
+             (g6 (fx+ (j/jget-int e "gz6" 0) fn-b))
+             (ln (cat "  size " f ": raw " (str raw) " B, gzip-9 " (str g9) " B, gzip-6 " (str g6) " B")))
+        (sum-core-sizes (cdr fs) sz-vec (fx+ idx 1) (fx+ r0 raw) (fx+ z9 g9) (fx+ z6 g6) (cons ln lines)))))
+
+  ;; Convert a list of strings to a JSON-encodable vector.
+  (def- slist-to-vec ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (slist-to-vec (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Run all 5 Section 10 static gates, counting each gate passed dynamically, and return (passed-count . size-lines).
+  (def run-static-gates ((node-bin str) (root str)) -> (pair i64 (list str)) (!io !fs-ro !exec)
+    (let* ((web (sh/path-join root "ext/touch/web"))
+           (core (list "am_web_protocol.mjs" "am_web_codec.mjs" "am_web_measure.mjs" "am_web_native.mjs"
+                       "am_web_reconciler.mjs" "am_web_gestures.mjs" "am_web_host.mjs"))
+           (js-all (append core (list "am_web_dev_client.mjs" "sw.js")))
+           (shell-fs (list "index.html" "manifest.webmanifest" "sw.js"))
+           (all (append js-all (list "index.html" "manifest.webmanifest")))
+           (hyg-paths (append (prefix-dir web all nil)
+                              (list (sh/path-join root "tests/web/am_web_ref.mjs")
+                                    (sh/path-join root "tests/web/slice_w_host_shim.mjs")
+                                    (sh/path-join root "tests/web/slice_w_host_wire.aln")
+                                    (sh/path-join root "tests/web/slice_w_host_dev_sw.aln")
+                                    (sh/path-join root "tests/web/slice_w_host_test.aln"))))
+           (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
+           (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (slist-to-vec sz-paths (vec))) "}"))) 0))
+           (sz-vec (j/jget-vec sz-r "files" (vec)))
+           (_ (chk (fx>= (j/jget-int sz-r "nodeMajor" 0) 22) "Node >= 22 required"))
+           (n4 (t-sum (list (if (check-node-syntax node-bin web js-all) 1 0)
+                            (if (check-sinks-files web all) 1 0)
+                            (if (check-index-csp web) 1 0)
+                            (if (check-hygiene-files hyg-paths) 1 0)) 0))
+           (sz (sum-core-sizes core sz-vec 0 0 0 0 nil))
+           (raw (at sz 0)) (t9 (at sz 1)) (t6 (at sz 2))
+           (sh-g (fx+ (j/jget-int (at sz-vec 7) "gz6" 0)
+                      (fx+ (j/jget-int (at sz-vec 8) "gz6" 0) (j/jget-int (at sz-vec 9) "gz6" 0))))
+           (n5 (fx+ n4 (if (and (chk (and (fx<= t9 24576) (fx<= t6 24576)) (cat "core gzip " (str t9) "/" (str t6) " > 24576"))
+                                (chk (fx<= sh-g 5120) (cat "shell glue " (str sh-g) " > 5 KiB"))) 1 0))))
+      (cons n5 (append (at sz 3)
+                       (list (cat "  size total: raw " (str raw) " B, gzip-9 " (str t9) " B, gzip-6 " (str t6) " B")
+                             (cat "  size shell: raw 0 B, gzip-9 " (str sh-g) " B, gzip-6 " (str sh-g) " B"))))))
+
+  ;; Sum a list of per-test pass counts (each 1 emitted only after that test's assertions pass).
+  (def t-sum ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (t-sum (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Pure pass counter increment on (passed . skipped) pair.
+  (def t-pass ((c (pair i64 i64))) -> (pair i64 i64)
+    (cons (fx+ (car c) 1) (cdr c)))
+
+  ;; Print explicit [SKIP] diagnostic and increment skipped counter on (passed . skipped) pair.
+  (def t-skip ((c (pair i64 i64)) (label str) (reason str)) -> (pair i64 i64) !io
+    (progn (print (cat "[SKIP] " label ": " reason)) (cons (car c) (fx+ (cdr c) 1))))
+
+  ;; Add two (passed . skipped) counters.
+  (def t-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+    (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+
+  ;; Prefix each filename with dir/.
+  (def- prefix-dir ((dir str) (fs (list str)) (acc (list str))) -> (list str)
+    (if (null fs) (reverse acc) (prefix-dir dir (cdr fs) (cons (sh/path-join dir (car fs)) acc)))))

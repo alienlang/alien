@@ -1,0 +1,577 @@
+#!/usr/bin/env alien-run
+;;; tests/web/os_wasm_e2e_test.aln -- End-to-end verification suite for the AlienOS /os/ Wasm32 demo.
+;;; Pure-Alien test orchestrator, state-machine assertions, 23 hostile snapshot mutations, Mobile Safari
+;;; CSS/HTML invariants, and SHA-256 CSP hash pin verifier, driving tests/web/os_wasm_shim.mjs.
+
+(import base64 :as b64)
+(import slice_w_host_wire :as w)
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Raise failure when cond-ok is false.
+(def- chk ((c bool) (m str)) -> bool (w/chk c m))
+;; Assert integer equality with diagnostic context.
+(def- chk-eq-i ((g i64) (wt i64) (m str)) -> bool (w/chk-eq-i g wt m))
+;; Assert string equality with diagnostic context.
+(def- chk-eq-s ((g str) (wt str) (m str)) -> bool (w/chk-eq-s g wt m))
+
+;; Assert haystack contains every substring in needles.
+(def- chk-has-all ((hay str) (needles (list str)) (label str)) -> bool
+  (if (null needles) t
+    (progn (chk (s/contains hay (car needles)) (cat label ": missing '" (car needles) "' in: " hay))
+           (chk-has-all hay (cdr needles) label))))
+
+;; True when JSON string vector xs contains exact string needle.
+(def- jvec-has-str ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) needle) t) (t (jvec-has-str xs needle (fx+ i 1)))))
+
+;; True when any string in JSON string vector xs contains substring sub-s.
+(def- jvec-any-contains ((xs (vec any)) (sub-s str) (i i64)) -> bool
+  (cond ((fx>= i (len xs)) nil) ((s/contains (str (at xs i)) sub-s) t) (t (jvec-any-contains xs sub-s (fx+ i 1)))))
+
+;; Count entries in JSON string vector xs starting with prefix.
+(def- jvec-count-prefix ((xs (vec any)) (prefix str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len xs)) acc
+    (jvec-count-prefix xs prefix (fx+ i 1) (if (s/starts-with (str (at xs i)) prefix) (fx+ acc 1) acc))))
+
+;; Invoke tests/web/os_wasm_shim.mjs with JSON command array and return decoded result vector.
+(def- run-shim ((node-bin str) (dist-dir str) (cmds-json str)) -> (vec any) !exec
+  (let* ((rr (sh/exec-cmd (list node-bin "tests/web/os_wasm_shim.mjs" dist-dir) cmds-json))
+         (_ (chk (fx= (at rr 0) 0) (cat "os_wasm_shim failed (" (str (at rr 0)) "): " (at rr 2))))
+         (dec (j/decode (at rr 1))))
+    (chk (eq (car dec) 'ok) "os_wasm_shim returned invalid JSON")
+    (cdr dec)))
+
+;; Assert monotonic fresh_gen >= prev-gen across step indices lo..hi inclusive.
+(def- check-mono-fresh-gen ((res (vec any)) (lo i64) (hi i64) (prev-gen i64)) -> i64
+  (if (fx> lo hi) prev-gen
+    (let ((fg (j/jget-int (st-v21 (j/jget-map (at res lo) "st" (map))) "fresh_gen" -1)))
+      (chk (fx>= fg prev-gen) (cat "step " (str lo) ": fresh_gen decreased " (str fg) " < " (str prev-gen)))
+      (check-mono-fresh-gen res (fx+ lo 1) hi fg))))
+
+;; Build one JSON step command with optional cap and state return flag.
+(def- cmd-step ((cmd str) (cap i64) (ret-st bool)) -> str
+  (cat "{\"op\":\"step\",\"cmd\":" (j/encode cmd) ",\"cap\":" (str cap) ",\"retSt\":" (if ret-st "true" "false") "}"))
+
+;; Return cap.v21 sub-map from full OS state map.
+(def- st-v21 ((st any)) -> any (j/jget-map (j/jget-map st "capstone" (map)) "v21" (map)))
+
+;; Build JSON command batch for the full Wasm32 Capstone V2, V2.1, AOSW1, Attack Lab, and 4d freeze journey.
+(def- build-part1a-cmds () -> str
+  (cat "[" (string-join
+    (list "{\"op\":\"inspect\"}" "{\"op\":\"boot\",\"cap\":16,\"keep\":false}" "{\"op\":\"boot\",\"cap\":65536,\"keep\":true}"
+          (cmd-step "crash nic" 16 t) (cmd-step "reset" 65536 nil) (cmd-step "cap aosw-audit" 65536 nil)
+          (cmd-step "cap aosw-neg" 65536 nil) (cmd-step "capstone-boot" 65536 nil) (cmd-step "cap aosw-audit" 65536 nil)
+          (cmd-step "cap consent sunset 100" 65536 nil) (cmd-step "cap consent sunset 450" 65536 nil)
+          (cmd-step "cap export h1 169.254.169.254 alien-pic" 65536 nil) (cmd-step "cap export h1 10.42.0.1 alien-ai" 65536 nil)
+          (cmd-step "cap export h1 10.42.0.1 alien-pic" 65536 nil) (cmd-step "cap export h1 10.42.0.1 alien-pic" 65536 nil)
+          (cmd-step "cap consent secret 450" 65536 nil) (cmd-step "cap export h2 10.42.0.1 alien-pic" 65536 t)
+          (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "cap ks-mint" 65536 nil) (cmd-step "cap vtpm-boot" 65536 t)
+          (cmd-step "cap ks-mint alien-pic" 65536 nil) (cmd-step "cap ks-mint" 65536 t) (cmd-step "cap ks-seal export.log" 65536 t)
+          (cmd-step "cap ks-seal export.log" 65536 nil) (cmd-step "cap ks-mint" 65536 t) (cmd-step "cap ks-commit wrong.log" 65536 t)
+          (cmd-step "cap ks-commit export.log" 65536 t) (cmd-step "cap ks-commit export.log" 16 t) (cmd-step "cap vtpm-boot" 65536 t)
+          (cmd-step "cap boot" 65536 t) (cmd-step "reset" 65536 t) (cmd-step "cap ks-mint" 65536 t)
+          (cmd-step "cap vtpm-lab" 65536 t) (cmd-step "cap status" 65536 t) (cmd-step "cap vtpm-boot" 65536 t)
+          (cmd-step "cap vtpm-boot" 65536 t) (cmd-step "cap boot" 65536 t) (cmd-step "cap neg-rollback 1" 65536 t)
+          (cmd-step "cap neg-rollback 3" 65536 t) (cmd-step "cap neg-rollback 99" 65536 t) (cmd-step "cap neg-rollback 1000001" 65536 t)
+          (cmd-step "cap neg-unseal init" 65536 t) (cmd-step "cap neg-unseal alien-pic" 65536 t) (cmd-step "cap status" 65536 nil)
+          (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "cap ks-seal audit_check.log" 65536 nil) (cmd-step "cap aosw-audit" 65536 nil)
+          (cmd-step "cap ks-commit audit_check.log" 65536 nil) (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "grant c1 sandbox 3" 65536 nil)
+          "{\"op\":\"save\",\"name\":\"stSandboxEsc\"}" (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "revoke-slot c8" 65536 nil)
+          (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "cap aosw-neg" 65536 nil) (cmd-step "cap aosw-neg contain" 65536 nil)
+          (cmd-step "cap aosw-neg flow" 65536 nil) (cmd-step "cap aosw-neg epoch" 65536 nil) (cmd-step "cap aosw-neg launch" 65536 nil)
+          (cmd-step "cap aosw-neg bogus" 65536 t) (cmd-step "cap vtpm-lab" 65536 t) (cmd-step "cap ks-seal blocked.log" 65536 nil)
+          (cmd-step "cap aosw-audit" 65536 nil) (cmd-step "cap ks-recover" 65536 t) (cmd-step "cap vtpm-lab pcr12" 65536 nil)
+          (cmd-step "cap vtpm-lab replay" 65536 t) (cmd-step "cap vtpm-lab downgrade" 65536 nil) (cmd-step "cap vtpm-lab bogus" 65536 nil)
+          (cmd-step "cap ks-recover" 65536 t) "{\"op\":\"save\",\"name\":\"stPre4d\"}" (cmd-step "cap ks-seal sealed-freeze.log" 65536 t)
+          (cmd-step "cap vtpm-lab replay" 65536 t) (cmd-step "cap ks-commit sealed-freeze.log" 65536 nil)
+          (cmd-step "cap ks-recover" 65536 t) (cmd-step "cap ks-commit sealed-freeze.log" 65536 t)
+          (cmd-step "cap aosw-audit" 65536 nil) "{\"op\":\"restore\",\"name\":\"stPre4d\"}"
+          "{\"op\":\"get_state\"}" "{\"op\":\"get_state\",\"name\":\"stSandboxEsc\"}") ",") "]"))
+
+;; Extract output string of step idx after asserting ok == true.
+(def- step-out ((res (vec any)) (idx i64) (label str)) -> str
+  (let ((r (at res idx)))
+    (chk (j/jget-bool r "ok" nil) (cat label " failed: " (j/jget-str r "out" "")))
+    (j/jget-str r "out" "")))
+
+;; Verify Wasm invariants, resize idempotency, and Capstone V2 (indices 0..17).
+(def- verify-v2-steps ((res (vec any))) -> bool
+  (let* ((ins (at res 0))
+         (exps (j/jget-vec ins "exps" (vec)))
+         (b-sm (at res 1))
+         (b-fl (at res 2))
+         (cr (at res 3))
+         (r16 (at res 16)))
+    (chk-eq-i (j/jget-int ins "imps" -1) 0 "alien_os.wasm must have 0 imports")
+    (chk-eq-i (j/jget-int ins "names" -1) 0 "name section must be stripped")
+    (chk (fx<= (j/jget-int ins "mem" 9999999) (fx* 16 65536)) "initial memory <= 16 pages")
+    (chk-eq-i (j/jget-int ins "initRc" -1) 0 "alien_lib_init() == 0")
+    (chk (and (jvec-has-str exps "alien_lib_init" 0) (jvec-has-str exps "alien_wasm_alloc" 0)
+              (jvec-has-str exps "alien_wasm_free" 0) (jvec-has-str exps "alien_wasm_reset" 0)
+              (jvec-has-str exps "os_boot_json" 0) (jvec-has-str exps "os_step_json" 0))
+         "all 6 required exports present")
+    (chk (j/jget-bool b-sm "resized" nil) "small boot resized")
+    (chk-eq-s (j/jget-str b-sm "text" "") (j/jget-str b-fl "text" "") "os_boot_json resize-idempotent")
+    (chk (j/jget-bool b-fl "ok" nil) "boot ok")
+    (chk (j/jget-bool cr "resized" nil) "crash nic resized")
+    (chk-eq-i (j/jget-int (j/jget-map (j/jget-map (j/jget-map cr "st" (map)) "domains" (map)) "nic" (map)) "restarts" -1)
+              1 "crash nic resize retry executes once")
+    (step-out res 4 "reset")
+    (chk-has-all (step-out res 5 "pre-boot audit") (list "AOSW1 AUDIT FAIL" "not booted") "pre-boot audit")
+    (chk-has-all (step-out res 6 "pre-boot neg") (list "ERR_STATE:") "pre-boot neg")
+    (chk-has-all (step-out res 7 "capstone-boot") (list "AOSU1/AOSC" "FloorPort 1->2") "capstone-boot")
+    (let ((v2a (step-out res 8 "v2-only audit")))
+      (chk-has-all v2a (list "AOSW1 AUDIT FAIL" "ERR_WOS_LAUNCH" "tag=hash32:") "v2-only audit")
+      (chk (not (s/contains v2a "tag=sha256:")) "v2-only audit must not say tag=sha256:"))
+    (chk-has-all (step-out res 9 "consent 100") (list "ERR_PERM") "consent 100")
+    (chk-has-all (step-out res 10 "consent 450") (list "minted one-shot Cap32 h1") "consent 450")
+    (chk-has-all (step-out res 11 "ssrf") (list "ERR_SSRF") "ssrf")
+    (chk-has-all (step-out res 12 "zone") (list "ERR_ZONE") "zone")
+    (chk-has-all (step-out res 13 "export ok") (list "AOSN1 EXPORT OK" "AOSRCPT1" "CoW #1") "export ok")
+    (chk-has-all (step-out res 14 "export replay") (list "ERR_STALE") "export replay")
+    (chk-has-all (step-out res 15 "consent secret") (list "minted one-shot Cap32 h2") "consent secret")
+    (chk-has-all (step-out res 16 "export provenance") (list "ERR_PROVENANCE") "export provenance")
+    (let ((cap16 (j/jget-map (j/jget-map r16 "st" (map)) "capstone" (map))))
+      (chk-eq-i (j/jget-int cap16 "dom_hwm" -1) 2 "dom_hwm == 2")
+      (chk-eq-s (j/jget-str (j/jget-map (j/jget-map cap16 "handles" (map)) "h2" (map)) "state" "") "live" "h2 live"))
+    (chk-has-all (step-out res 17 "tainted audit") (list "AOSW1 AUDIT FAIL" "ERR_WOS_FLOW" "dom_hwm=2") "tainted audit")
+    t))
+
+;; Verify Capstone V2.1 vTPM / KeystoreCap / AOSKBLK1 CoW / monotonic NV / NEG-11 / NEG-12 (indices 18..43).
+(def- verify-v21-steps ((res (vec any))) -> bool
+  (chk-has-all (step-out res 18 "pre-vtpm mint") (list "ERR_STATE") "pre-vtpm mint")
+  (chk-has-all (step-out res 19 "vtpm-boot") (list "S0..S6" "TPM_H_MARKER" "TPM_H_SEED" "PCR 12/13") "vtpm-boot")
+  (let ((v19 (st-v21 (j/jget-map (at res 19) "st" (map)))))
+    (chk-eq-s (j/jget-str v19 "vtpm_stage" "") "S6" "vtpm S6")
+    (chk-eq-i (j/jget-int v19 "pcr12_closed" -1) 1 "pcr12_closed 1"))
+  (chk-has-all (step-out res 20 "mint wrong domain") (list "AOS_EPERM") "mint wrong domain")
+  (chk-has-all (step-out res 21 "ks-mint") (list "KEYSTORECAP MINT OK" "OBJ_KEYSTORE=14" "REGION3") "ks-mint")
+  (chk-eq-s (j/jget-str (st-v21 (j/jget-map (at res 21) "st" (map))) "ks_cap" "") "ks1" "ks_cap ks1")
+  (chk-has-all (step-out res 22 "ks-seal") (list "AOSKBLK1 SEAL OK" "RESERVE" "AES-256-GCM-SIV") "ks-seal")
+  (chk-eq-s (j/jget-str (st-v21 (j/jget-map (at res 22) "st" (map))) "cow_phase" "") "SEALED" "cow SEALED")
+  (chk-has-all (step-out res 23 "dup seal") (list "AOS_EAOSK_STALE") "dup seal")
+  (chk-has-all (step-out res 24 "mint while sealed") (list "AOS_EAOSK_STALE") "mint while sealed")
+  (chk-eq-s (j/jget-str (st-v21 (j/jget-map (at res 24) "st" (map))) "ks_cap" "") "ks1" "ks_cap unchanged while sealed")
+  (chk-has-all (step-out res 25 "wrong commit") (list "does not match sealed payload") "wrong commit")
+  (chk-eq-s (j/jget-str (st-v21 (j/jget-map (at res 25) "st" (map))) "cow_phase" "") "SEALED" "wrong commit keeps SEALED")
+  (chk-has-all (step-out res 26 "ks-commit") (list "AOSKBLK1 COMMIT OK" "STAGE_ROOT" "TPM_H_FRESH") "ks-commit")
+  (let ((v26 (st-v21 (j/jget-map (at res 26) "st" (map)))))
+    (chk-eq-s (j/jget-str v26 "cow_phase" "") "IDLE" "cow IDLE")
+    (chk-eq-i (j/jget-int v26 "fresh_gen" -1) 2 "fresh_gen 2")
+    (chk-eq-i (len (j/jget-vec v26 "sealed_blocks" (vec))) 1 "1 sealed block"))
+  (chk (j/jget-bool (at res 27) "resized" nil) "cap=16 ks-commit resized")
+  (chk-has-all (step-out res 27 "ks-commit cap16") (list "4-step RESERVE->SEAL->STAGE_ROOT->COMMIT") "ks-commit cap16")
+  (chk-eq-i (j/jget-int (st-v21 (j/jget-map (at res 27) "st" (map))) "fresh_gen" -1) 3 "fresh_gen 3")
+  (chk-has-all (step-out res 28 "dup vtpm-boot") (list "AOS_EAOSK_STALE") "dup vtpm-boot")
+  (chk-has-all (step-out res 29 "cap boot") (list "TPM NV preserved") "cap boot")
+  (chk-has-all (step-out res 30 "reset") (list "TPM NV preserved: stage=S6") "reset preserves NV")
+  (chk-has-all (step-out res 31 "mint after reset") (list "ERR_STATE: Capstone not booted") "mint after reset")
+  (chk-has-all (step-out res 32 "lab after reset") (list "ERR_STATE: Capstone not booted") "lab after reset")
+  (chk-has-all (step-out res 33 "pre-boot status") (list "pre-boot" "fresh_gen=3") "pre-boot status")
+  (chk-has-all (step-out res 34 "vtpm reboot") (list "vTPM REBOOT OK") "vtpm reboot")
+  (chk-eq-i (j/jget-int (j/jget-map (j/jget-map (at res 34) "st" (map)) "capstone" (map)) "booted" -1) 1 "booted 1")
+  (chk-has-all (step-out res 35 "second vtpm-boot") (list "AOS_EAOSK_STALE") "second vtpm-boot")
+  (chk-has-all (step-out res 36 "mono cap boot") (list "TPM NV preserved") "mono cap boot")
+  (chk-has-all (step-out res 37 "neg-rollback 1") (list "AOS_EAOSK_STALE" "rollback to gen=1 <") "neg-rollback 1")
+  (chk-has-all (step-out res 38 "neg-rollback 3") (list "single-block replay at gen=3 ==") "neg-rollback 3")
+  (chk-has-all (step-out res 39 "neg-rollback 99") (list "unanchored future gen=99 >") "neg-rollback 99")
+  (chk-has-all (step-out res 40 "neg-rollback oob") (list "out of range (0..1000000)") "neg-rollback oob")
+  (let ((u-init (step-out res 41 "neg-unseal init"))
+        (u-pic (step-out res 42 "neg-unseal alien-pic")))
+    (chk (and (s/contains u-init "AOS_EKEY_SEALED") (not (s/contains u-init "AOS_EPERM"))) "neg-unseal init")
+    (chk-has-all u-pic (list "AOS_EKEY_SEALED" "AOS_EPERM") "neg-unseal alien-pic"))
+  (let ((cap42 (j/jget-map (j/jget-map (at res 42) "st" (map)) "capstone" (map)))
+        (v42 (st-v21 (j/jget-map (at res 42) "st" (map)))))
+    (check-mono-fresh-gen res 28 42 3)
+    (chk-eq-i (j/jget-int cap42 "booted" -1) 1 "booted 1 after monotonic sequence")
+    (chk-eq-i (j/jget-int v42 "fresh_gen" -1) 3 "mono fresh_gen 3")
+    (chk-eq-i (j/jget-int v42 "write_ctr" -1) 5 "mono write_ctr 5")
+    (chk-eq-i (j/jget-int v42 "write_ctr_floor" -1) 5 "mono write_ctr_floor 5")
+    (chk-eq-i (len (j/jget-vec v42 "sealed_blocks" (vec))) 2 "mono 2 sealed blocks"))
+  (chk-has-all (step-out res 43 "cap status") (list "stage=S6" "pcr12=CLOSED" "ks_cap=ks1" "AOSKBLK1 gen=3") "cap status")
+  t)
+
+;; Verify AOSW1 audit PASS/FAIL, Attack Lab, and 4d SEALED freeze recovery (indices 44..75).
+(def- verify-aosw-and-lab ((res (vec any))) -> bool
+  (let ((ok44 (step-out res 44 "aosw-audit pass")))
+    (chk-has-all ok44 (list "AOSW1 AUDIT PASS (6/6 live checks, 20 composed roots, 0 findings, tag=hash32:"
+                            "stage=S6 (PCR12=CLOSED)" "fresh_gen=3" "aoskblk1=2") "aosw-audit pass")
+    (chk (not (s/contains ok44 "tag=sha256:")) "aosw-audit no sha256 tag"))
+  (chk-has-all (step-out res 45 "seal audit_check") (list "AOSKBLK1 SEAL OK") "seal audit_check")
+  (chk-has-all (step-out res 46 "aosw fail cow") (list "AOSW1 AUDIT FAIL" "ERR_WOS_EPOCH") "aosw fail cow")
+  (chk-has-all (step-out res 47 "commit audit_check") (list "AOSKBLK1 COMMIT OK") "commit audit_check")
+  (chk-has-all (step-out res 48 "aosw restored") (list "AOSW1 AUDIT PASS (6/6 live checks") "aosw restored")
+  (chk-has-all (step-out res 49 "grant sandbox") (list "GRANT OK") "grant sandbox")
+  (chk-has-all (step-out res 51 "aosw fail contain") (list "AOSW1 AUDIT FAIL" "ERR_WOS_CONTAIN" "sandbox") "aosw fail contain")
+  (chk-has-all (step-out res 52 "revoke c8") (list "REVOKE-SLOT O(1)") "revoke c8")
+  (chk-has-all (step-out res 53 "aosw restored 2") (list "AOSW1 AUDIT PASS (6/6 live checks") "aosw restored 2")
+  (chk-has-all (step-out res 54 "aosw-neg all")
+    (list "4/4 live policy denials" "ERR_WOS_CONTAIN" "AOS_EPERM" "ERR_WOS_FLOW" "ERR_SSRF"
+          "ERR_PROVENANCE" "ERR_WOS_EPOCH" "AOS_EAOSK_STALE" "ERR_WOS_LAUNCH" "AOS_EKEY_SEALED")
+    "aosw-neg all")
+  (chk-has-all (step-out res 55 "neg contain") (list "ERR_WOS_CONTAIN") "neg contain")
+  (chk-has-all (step-out res 56 "neg flow") (list "ERR_WOS_FLOW") "neg flow")
+  (chk-has-all (step-out res 57 "neg epoch") (list "ERR_WOS_EPOCH") "neg epoch")
+  (chk-has-all (step-out res 58 "neg launch") (list "ERR_WOS_LAUNCH") "neg launch")
+  (chk-has-all (step-out res 59 "neg bogus") (list "ERR_ARG:") "neg bogus")
+  (let* ((d59 (j/jget-vec (j/jget-map (j/jget-map (at res 59) "st" (map)) "capstone" (map)) "denials" (vec)))
+         (_ (chk (jvec-any-contains d59 "ERR_WOS_CONTAIN" 0) "aosw-neg recorded denial"))
+         (prev-last (str (at d59 (fx- (len d59) 1))))
+         (lab-out (step-out res 60 "vtpm-lab"))
+         (st60 (j/jget-map (at res 60) "st" (map)))
+         (d60 (j/jget-vec (j/jget-map st60 "capstone" (map)) "denials" (vec)))
+         (v60 (st-v21 st60))
+         (lr60 (j/jget-map v60 "lab_results" (map))))
+    (chk-has-all lab-out
+      (list "3/3 attacks blocked" "TPM_RC_INITIALIZE" "TPM_RC_POLICY_FAIL" "pcr12_closed=1"
+            "NEG-11b" "AOS_EAOSK_STALE" "hw_frozen=1" "AOS_EAOSK_FROZEN"
+            "NEG-10a" "ERR_TPM_FAULT" "ERR_CORRUPT") "vtpm-lab")
+    (chk-eq-i (jvec-count-prefix d60 "VTPM-LAB " 0 0) 3 "3 VTPM-LAB denials")
+    (chk-eq-s (str (at d60 (fx- (len d60) 4))) prev-last "exactly 3 new denials pushed")
+    (chk (and (equal (j/jget-str lr60 "pcr12" "") "blocked")
+              (equal (j/jget-str lr60 "replay" "") "blocked")
+              (equal (j/jget-str lr60 "downgrade" "") "blocked")) "lab_results structured")
+    (chk-eq-i (j/jget-int v60 "hw_frozen" -1) 1 "hw_frozen == 1"))
+  (chk-has-all (step-out res 61 "seal frozen") (list "AOS_EAOSK_FROZEN") "seal frozen")
+  (chk-has-all (step-out res 62 "audit frozen") (list "AOSW1 AUDIT FAIL") "audit frozen")
+  (chk-has-all (step-out res 63 "ks-recover") (list "AOSKBLK1 RECOVER OK") "ks-recover")
+  (chk-eq-i (j/jget-int (st-v21 (j/jget-map (at res 63) "st" (map))) "hw_frozen" -1) 0 "hw_frozen 0")
+  (chk-has-all (step-out res 64 "lab pcr12") (list "TPM_RC_POLICY_FAIL") "lab pcr12")
+  (chk-has-all (step-out res 65 "lab replay") (list "AOS_EAOSK_STALE") "lab replay")
+  (chk-eq-i (j/jget-int (st-v21 (j/jget-map (at res 65) "st" (map))) "hw_frozen" -1) 1 "hw_frozen 1")
+  (chk-has-all (step-out res 66 "lab downgrade") (list "ERR_TPM_FAULT") "lab downgrade")
+  (chk-has-all (step-out res 67 "lab bogus") (list "ERR_ARG:") "lab bogus")
+  (chk-has-all (step-out res 68 "ks-recover 2") (list "AOSKBLK1 RECOVER OK") "ks-recover 2")
+  (let ((gen-pre (j/jget-int (st-v21 (j/jget-map (at res 68) "st" (map))) "fresh_gen" -1)))
+    (chk-has-all (step-out res 70 "4d seal") (list "AOSKBLK1 SEAL OK") "4d seal")
+    (chk-eq-s (j/jget-str (st-v21 (j/jget-map (at res 70) "st" (map))) "cow_phase" "") "SEALED" "4d SEALED")
+    (chk-has-all (step-out res 71 "4d replay") (list "AOS_EAOSK_STALE") "4d replay")
+    (chk-eq-i (j/jget-int (st-v21 (j/jget-map (at res 71) "st" (map))) "hw_frozen" -1) 1 "4d frozen")
+    (chk-has-all (step-out res 72 "4d commit frozen") (list "AOS_EAOSK_FROZEN") "4d commit frozen")
+    (chk-has-all (step-out res 73 "4d recover") (list "AOSKBLK1 RECOVER OK") "4d recover")
+    (let ((v73 (st-v21 (j/jget-map (at res 73) "st" (map)))))
+      (chk-eq-i (j/jget-int v73 "hw_frozen" -1) 0 "4d unfrozen")
+      (chk-eq-s (j/jget-str v73 "cow_phase" "") "SEALED" "4d still SEALED"))
+    (chk-has-all (step-out res 74 "4d commit") (list "AOSKBLK1 COMMIT OK") "4d commit")
+    (let ((v74 (st-v21 (j/jget-map (at res 74) "st" (map)))))
+      (chk-eq-s (j/jget-str v74 "cow_phase" "") "IDLE" "4d IDLE")
+      (chk-eq-i (j/jget-int v74 "fresh_gen" -1) (fx+ gen-pre 1) "4d fresh_gen++"))
+    (chk-has-all (step-out res 75 "4d audit") (list "AOSW1 AUDIT PASS") "4d audit"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 3. Part 1B: 23 hostile snapshot mutations, os_demo.mjs presets & inspector
+;; ---------------------------------------------------------------------------
+
+;; Return a copy of state st with capstone replaced by (put-cap cap).
+(def- with-cap ((st (map str any)) (new-cap (map str any))) -> (map str any)
+  (put st "capstone" new-cap))
+
+;; Return a copy of state st with capstone.v21 replaced by new-v21.
+(def- with-v21 ((st (map str any)) (new-v21 (map str any))) -> (map str any)
+  (with-cap st (put (j/jget-map st "capstone" (map)) "v21" new-v21)))
+
+;; Build vector of n identical strings.
+(def- repeat-str-vec ((n i64) (val str) (acc (vec any))) -> (vec any)
+  (if (fx<= n 0) acc (repeat-str-vec (fx- n 1) val (vec-push acc val))))
+
+;; Replace index 0 of vector v with val.
+(def- vec-set0 ((v (vec any)) (val any)) -> (vec any)
+  (vec-set0-loop v 1 (len v) (vec val)))
+
+;; Copy elements v[i..n) into acc.
+(def- vec-set0-loop ((v (vec any)) (i i64) (n i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i n) acc (vec-set0-loop v (fx+ i 1) n (vec-push acc (at v i)))))
+
+;; Construct all 23 hostile V2 & V2.1 snapshot mutations as (label . mutated-state) pairs.
+(def- build-hostile-states ((st (map str any))) -> (list (pair str (map str any)))
+  (let* ((cap (j/jget-map st "capstone" (map)))
+         (v21 (j/jget-map cap "v21" (map)))
+         (wctr (j/jget-int v21 "write_ctr" 0))
+         (fgen (j/jget-int v21 "fresh_gen" 0))
+         (sblks (j/jget-vec v21 "sealed_blocks" (vec)))
+         (blk0 (str (at sblks 0)))
+         (lr (j/jget-map v21 "lab_results" (map)))
+         (empty-lr (put (put (put (map) "pcr12" "") "replay" "") "downgrade" ""))
+         (esc-blk (s/replace-all blk0 "(export.log)" (cat "(export" (bytes-byte 27) "log)")))
+         (h1-obj (put (put (put (put (put (put (put (map) "id" "h1") "file" "secret.ppm")
+                                         "cls" 2) "owner" "alien-pic") "gen" 1) "epoch" 3) "state" "consumed"))
+         (s0-v21 (put (put (put (put (put (put (put (put (put (put (put (put v21 "vtpm_stage" "S0")
+                    "pcr12_closed" 0) "tpm_started" 0) "hw_frozen" 0) "tpm_mode" 0) "r3_format" "AOSB")
+                    "fresh_gen" 0) "write_ctr" 0) "write_ctr_floor" 0) "merkle_root" "")
+                    "sealed_blocks" (vec)) "lab_results" empty-lr))
+         (hi-v21 (put (put (put (put (put (put (put v21 "fresh_gen" 1000) "write_ctr" 10000)
+                    "ks_next" 100) "ks_cap" "ks99") "cow_phase" "SEALED") "cow_payload" "p")
+                    "sealed_blocks" (repeat-str-vec 20 "AOSKBLK1 gen=1 wctr=0 forged root=sha256:00000000.. (pwned)" (vec))))
+         (unboot-cap (put (put (put (put (put (put (put cap "booted" (j/json-null)) "next_h" 1)
+                       "handles" (map)) "dom_hwm" 1) "cow_count" 0) "exports" (vec))
+                       "v21" (put v21 "pcr12_closed" 0)))
+         (cls2-cap (put (put (put cap "dom_hwm" 1) "next_h" 2) "handles" (put (map) "h1" h1-obj))))
+    (list
+      (cons "S6 with pcr12_closed=0" (with-v21 st (put v21 "pcr12_closed" 0)))
+      (cons "S6 with tpm_started=0" (with-v21 st (put v21 "tpm_started" 0)))
+      (cons "S6 with tpm_mode=0" (with-v21 st (put v21 "tpm_mode" 0)))
+      (cons "S6 with r3_format=AOSB" (with-v21 st (put v21 "r3_format" "AOSB")))
+      (cons "S6 with hw_frozen=2" (with-v21 st (put v21 "hw_frozen" 2)))
+      (cons "mismatched write_ctr_floor" (with-v21 st (put v21 "write_ctr_floor" (fx- wctr 1))))
+      (cons "forged merkle_root" (with-v21 st (put v21 "merkle_root" "sha256:00000000..")))
+      (cons "forged lab_results value" (with-v21 st (put v21 "lab_results" (put lr "pcr12" "forged"))))
+      (cons "S0 with forged ks_cap" (with-v21 st s0-v21))
+      (cons "rewound write_ctr" (with-v21 st (put v21 "write_ctr" 2)))
+      (cons "IDLE write_ctr inflated (+500)" (with-v21 st (put v21 "write_ctr" (fx+ fgen 500))))
+      (cons "fresh_gen=5 with empty sealed_blocks"
+            (with-v21 st (put (put (put v21 "fresh_gen" 5) "write_ctr" 7) "sealed_blocks" (vec))))
+      (cons "forged high counters + 20 forged blocks" (with-v21 st hi-v21))
+      (cons "forged root hex-tag in sealed_blocks"
+            (with-v21 st (put v21 "sealed_blocks"
+                           (vec-set0 sblks "AOSKBLK1 gen=2 wctr=3 4096B AES-256-GCM-SIV root=sha256:00000000.. (pwned)"))))
+      (cons "mismatched ks_cap vs ks_next" (with-v21 st (put v21 "ks_cap" "ks7")))
+      (cons "fabricated sealed_blocks > fresh_gen-1"
+            (with-v21 st (put (put v21 "fresh_gen" 1) "write_ctr" 3)))
+      (cons "invalid cow_phase" (with-v21 st (put v21 "cow_phase" "COMMITTED")))
+      (cons "non-empty cow_payload in IDLE" (with-v21 st (put v21 "cow_payload" "stale.log")))
+      (cons "extra v21 key" (with-v21 st (put v21 "rogue" 1)))
+      (cons "control byte in sealed_blocks" (with-v21 st (put v21 "sealed_blocks" (vec-set0 sblks esc-blk))))
+      (cons "forged v21 with booted=null" (with-cap st unboot-cap))
+      (cons "consumed cls=2 with dom_hwm=1" (with-cap st cls2-cap))
+      (cons "extra capstone key" (with-cap st (put cap "extra" 1))))))
+
+;; Encode hostile snapshot commands for os_wasm_shim.mjs.
+(def- hostile-cmds ((hs (list (pair str (map str any)))) (acc (list str))) -> (list str)
+  (if (null hs)
+    (reverse acc)
+    (hostile-cmds (cdr hs)
+      (cons (cat "{\"op\":\"demo_step\",\"cmd\":\"cap status\",\"st\":" (j/encode (cdr (car hs))) "}") acc))))
+
+;; Verify all 23 hostile responses failed closed with ERR_STATE: and unchanged caller reference.
+(def- verify-hostile-res ((hs (list (pair str (map str any)))) (res (vec any)) (idx i64)) -> i64
+  (if (null hs)
+    idx
+    (let ((label (car (car hs)))
+          (r (at res idx)))
+      (chk (not (j/jget-bool r "ok" t)) (cat "hostile '" label "' should fail"))
+      (chk (j/jget-bool r "sameRef" nil) (cat "hostile '" label "' must preserve caller state"))
+      (chk (s/starts-with (j/jget-str r "output" "") "ERR_STATE:") (cat "hostile '" label "' must return ERR_STATE:"))
+      (verify-hostile-res (cdr hs) res (fx+ idx 1)))))
+
+;; Verify os_demo.mjs presets, pre-boot authority gate, 23 hostile snapshots, and fake-DOM inspectorNodes.
+(def- verify-demo-and-hostile ((node-bin str) (dist-dir str) (st (map str any)) (st-esc (map str any))) -> i64 !exec
+  (let* ((qs (vec "?demo=vtpm-boot" "?demo=vtpm-lab" "?demo=aosw-audit" "?demo=aosw-neg"
+                  "?demo=consent" "?demo=export" "?demo=status"
+                  "" "?foo=bar" "?demo=" "?demo=crash+nic" "?demo=__proto__" "?demo=constructor" "?demo=toString"))
+         (r-pre (run-shim node-bin dist-dir
+                  (cat "[{\"op\":\"demo_presets\",\"qs\":" (j/encode qs) "},"
+                       "{\"op\":\"demo_step\",\"cmd\":\"reset\",\"st\":" (j/encode st) "}]")))
+         (pres (j/jget-vec (at r-pre 0) "res" (vec)))
+         (rst (at r-pre 1))
+         (rst-st (j/jget-map rst "state" (map)))
+         (rst-cap (j/jget-map rst-st "capstone" (map)))
+         (rst-v21 (j/jget-map rst-cap "v21" (map))))
+    (check-presets pres 0)
+    (chk (j/jget-bool rst "ok" nil) "demo reset ok")
+    (chk (j/json-null-p (get rst-cap "booted")) "browser reset enters pre-boot")
+    (chk-eq-i (j/jget-int rst-v21 "fresh_gen" -1) 4 "browser reset preserves fresh_gen=4")
+    (chk-eq-i (j/jget-int rst-v21 "write_ctr" -1) 6 "browser reset preserves write_ctr=6")
+    (chk-eq-i (len (j/jget-vec rst-v21 "sealed_blocks" (vec))) 3 "browser reset preserves 3 sealed_blocks")
+    (let* ((pre-cmds (list "cap ks-mint" "cap ks-seal leaked.log" "cap ks-commit leaked.log"
+                           "cap neg-rollback 1" "cap neg-unseal init"))
+           (hostile (build-hostile-states st))
+           (empty-lr (put (put (put (map) "pcr12" "") "replay" "") "downgrade" ""))
+           (st-empty-lab (with-v21 st (put (st-v21 st) "lab_results" empty-lr)))
+           (batch2
+            (append
+              (list
+                (cat "{\"op\":\"demo_audit\",\"st\":" (j/encode rst-st) "}")
+                (cat "{\"op\":\"demo_audit\",\"st\":" (j/encode st-esc) "}")
+                (cat "{\"op\":\"demo_audit\",\"st\":" (j/encode st) "}"))
+              (append
+                (encode-pre-cmds pre-cmds rst-st nil)
+                (append
+                  (hostile-cmds hostile nil)
+                  (list
+                    (cat "{\"op\":\"demo_inspect\",\"tabs\":[\"domains\",\"capstone\",\"caps\",\"frames\",\"audit\"],\"st\":" (j/encode st) "}")
+                    (cat "{\"op\":\"demo_inspect\",\"tabs\":[\"capstone\"],\"st\":" (j/encode st-empty-lab) "}")
+                    (cat "{\"op\":\"demo_inspect\",\"tabs\":[\"capstone\"],\"st\":" (j/encode st-esc) "}")
+                    (cat "{\"op\":\"demo_inspect\",\"tabs\":[\"capstone\"],\"st\":" (j/encode rst-st) "}"))))))
+           (r2 (run-shim node-bin dist-dir (cat "[" (string-join batch2 ",") "]")))
+           (_ (chk-eq-s (j/jget-str (at r2 0) "status" "") "NOT_BOOTED" "pre-boot audit NOT_BOOTED"))
+           (_ (chk-eq-s (j/jget-str (at r2 1) "status" "") "FAIL" "sandbox esc audit FAIL"))
+           (_ (chk-eq-s (j/jget-str (at r2 2) "status" "") "PASS" "clean S6 audit PASS"))
+           (_ (verify-pre-cmds pre-cmds r2 3))
+           (next-i (verify-hostile-res hostile r2 8))
+           (cap-t (j/jget-vec (at r2 next-i) "texts" (vec)))
+           (elab-t (j/jget-vec (at r2 (fx+ next-i 1)) "texts" (vec)))
+           (fail-t (j/jget-vec (at r2 (fx+ next-i 2)) "texts" (vec)))
+           (pre-t (j/jget-vec (at r2 (fx+ next-i 3)) "texts" (vec))))
+      (chk (and (jvec-has-str cap-t "6/6 PASS (20 roots)" 0) (jvec-any-contains cap-t "ERR_WOS" 0)) "AOSW1 PASS inspector")
+      (chk (and (jvec-has-str cap-t "V2.1 vTPM CRB + AOSKBLK1 Attack Lab" 0) (jvec-has-str cap-t "3/3 blocked" 0)) "Attack Lab card")
+      (chk (and (jvec-has-str cap-t "S6" 0) (jvec-has-str cap-t "CLOSED" 0) (jvec-has-str cap-t "ks1 (R3)" 0)) "V2.1 inspector")
+      (chk (jvec-any-contains cap-t "AOSKBLK1 gen=4" 0) "AOSKBLK1 gen=4 node")
+      (chk (and (jvec-has-str elab-t "0/3 blocked" 0) (not (jvec-has-str elab-t "3/3 blocked" 0))) "lab binds strictly to lab_results")
+      (chk (and (jvec-has-str fail-t "FAIL (1)" 0) (not (jvec-has-str fail-t "6/6 PASS (20 roots)" 0))) "FAIL badge")
+      (chk (and (jvec-has-str pre-t "NOT BOOTED" 0) (not (jvec-has-str pre-t "6/6 PASS (20 roots)" 0))) "NOT BOOTED badge")
+      (len hostile))))
+
+;; Check 7 valid and 7 rejected ?demo= presets.
+(def- check-presets ((pres (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i 14) t)
+    ((fx< i 7) (let ((p (at pres i))) (chk (and (not (j/json-null-p p)) (equal (j/jget-str p "tab" "") "capstone") (fx> (len (j/jget-vec p "cmds" (vec))) 0)) (cat "valid preset " (str i))) (check-presets pres (fx+ i 1))))
+    (t (chk (j/json-null-p (at pres i)) (cat "unsafe preset must be null: idx " (str i))) (check-presets pres (fx+ i 1)))))
+;; Encode pre-boot authority gate commands for os_wasm_shim.mjs.
+(def- encode-pre-cmds ((cmds (list str)) (rst-st (map str any)) (acc (list str))) -> (list str)
+  (if (null cmds) (reverse acc)
+    (encode-pre-cmds (cdr cmds) rst-st (cons (cat "{\"op\":\"demo_step\",\"cmd\":" (j/encode (car cmds)) ",\"st\":" (j/encode rst-st) "}") acc))))
+;; Verify all 5 pre-boot V2.1 commands fail closed with zero NV mutation.
+(def- verify-pre-cmds ((cmds (list str)) (res (vec any)) (idx i64)) -> bool
+  (if (null cmds) t
+    (let* ((r (at res idx)) (st (j/jget-map r "state" (map))) (cap (j/jget-map st "capstone" (map))) (v21 (j/jget-map cap "v21" (map))))
+      (chk (j/jget-bool r "ok" nil) (cat "pre-boot clean shell: " (car cmds)))
+      (chk (s/starts-with (j/jget-str r "output" "") "ERR_STATE: Capstone not booted") (cat "pre-boot fail closed: " (car cmds)))
+      (chk (j/json-null-p (get cap "booted")) "pre-boot booted=null")
+      (chk-eq-i (j/jget-int v21 "fresh_gen" -1) 4 "pre-boot fresh_gen unchanged")
+      (chk-eq-i (j/jget-int v21 "write_ctr" -1) 6 "pre-boot write_ctr unchanged")
+      (chk-eq-i (len (j/jget-vec v21 "sealed_blocks" (vec))) 3 "pre-boot sealed_blocks unchanged")
+      (verify-pre-cmds (cdr cmds) res (fx+ idx 1)))))
+;; Extract attribute value after prefix up to closing double quote.
+(def- extract-quoted ((src str) (prefix str)) -> str
+  (let* ((i (string-find src prefix 0)) (_ (chk (fx>= i 0) (cat "missing prefix: " prefix)))
+         (s0 (fx+ i (len prefix))) (e0 (string-find src "\"" s0)))
+    (chk (fx>= e0 0) (cat "unterminated quote for: " prefix))
+    (sub src s0 e0)))
+;; Parse CSP directive string into map of directive-name -> token list.
+(def- parse-csp-dirs ((parts (list str)) (acc (map str (list str)))) -> (map str (list str))
+  (if (null parts) acc
+    (let ((ws (s/split-ws (s/trim (car parts)))))
+      (parse-csp-dirs (cdr parts) (if (null ws) acc (put acc (car ws) (cdr ws)))))))
+;; Find all inline <script...>...</script> and <style...>...</style> blocks in HTML.
+(def- find-inline-blocks ((html str) (pos i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (let* ((i-sc (string-find html "<script" pos)) (i-st (string-find html "<style" pos))
+         (pick (cond ((and (fx< i-sc 0) (fx< i-st 0)) -1) ((fx< i-sc 0) i-st) ((fx< i-st 0) i-sc) ((fx< i-sc i-st) i-sc) (t i-st))))
+    (if (fx< pick 0) (reverse acc)
+      (let* ((tag (if (fx= pick i-sc) "script" "style")) (close-tag (cat "</" tag ">"))
+             (gt (string-find html ">" pick)) (_ (chk (fx>= gt 0) (cat "unclosed <" tag " tag")))
+             (end (string-find html close-tag (fx+ gt 1))) (_ (chk (fx>= end 0) (cat "missing " close-tag))))
+        (find-inline-blocks html (fx+ end (len close-tag)) (cons (cons tag (sub html (fx+ gt 1) end)) acc))))))
+;; Check every inline block's SHA-256 base64 pin appears in its CSP directive.
+(def- verify-csp-pins ((blocks (list (pair str str))) (dirs (map str (list str)))) -> bool
+  (if (null blocks) t
+    (let* ((tag (car (car blocks))) (pin (cat "'sha256-" (b64/base64-encode (sha256 (cdr (car blocks)))) "'"))
+           (dn (cat tag "-src")) (vals (if (has dirs dn) (get dirs dn) nil)))
+      (chk (not (null (member pin vals))) (cat "standalone CSP missing pin for " tag ": " pin))
+      (verify-csp-pins (cdr blocks) dirs))))
+;; Check that font-size inside .term-input-row input CSS rule is >= 16px.
+(def- check-input-font-size ((css str)) -> bool
+  (let* ((i0 (string-find css ".term-input-row input" 0)) (_ (chk (fx>= i0 0) "os_demo.css missing .term-input-row input rule"))
+         (b0 (string-find css "{" i0)) (b1 (string-find css "}" b0)) (_ (chk (and (fx>= b0 0) (fx> b1 b0)) "malformed rule"))
+         (blk (sub css (fx+ b0 1) b1)) (fs0 (string-find blk "font-size:" 0)) (_ (chk (fx>= fs0 0) "missing font-size"))
+         (px0 (string-find blk "px" fs0)) (_ (chk (fx> px0 fs0) "missing px unit"))
+         (num-s (s/trim (sub blk (fx+ fs0 10) px0))) (dot (string-find num-s "." 0)))
+    (chk (fx>= (int (if (fx>= dot 0) (sub num-s 0 dot) num-s)) 16) (cat "input font-size must be >= 16px, got " num-s))))
+
+;; Verify all HTML/CSS/JS static invariants and standalone CSP SHA-256 hash pins in Pure Alien.
+(def- verify-static-and-csp ((dist-dir str)) -> bool !fs-ro
+  (let* ((html-src (read-file (sh/path-join dist-dir "index.html")))
+         (css-src (read-file (sh/path-join dist-dir "os_demo.css")))
+         (mjs-src (read-file (sh/path-join dist-dir "os_demo.mjs")))
+         (sa (read-file (sh/path-join dist-dir "alien_os_standalone.html")))
+         (sinks (list "innerHTML" "outerHTML" "insertAdjacentHTML" "document.write" "DOMParser" "eval(" "new Function")))
+    (check-no-sinks mjs-src sinks)
+    (check-html-invariants "index.html" html-src)
+    (check-html-invariants "alien_os_standalone.html" sa)
+    (chk (not (s/contains mjs-src "SharedArrayBuffer")) "os_demo.mjs must not require SharedArrayBuffer")
+    (chk (not (s/contains css-src "overflow-x: hidden")) "os_demo.css must not use overflow-x: hidden")
+    (chk-has-all css-src
+      (list "calc(88px + env(safe-area-inset-bottom))" "100dvh" "safe-area-inset-"
+            "touch-action: manipulation" "-webkit-overflow-scrolling: touch" "min-height: 44px")
+      "os_demo.css Mobile Safari")
+    (let ((base-idx (string-find css-src ".vtpm-lab-actions {\n  display: grid;" 0))
+          (mob-idx (string-find css-src ".vtpm-lab-actions { grid-template-columns: 1fr 1fr; }" 0)))
+      (chk (and (fx> base-idx 0) (fx> mob-idx base-idx)) "mobile @media .vtpm-lab-actions must follow base rule"))
+    (check-input-font-size css-src)
+    (chk (not (s/contains sa "\r")) "standalone HTML must not contain CR")
+    (let* ((csp (extract-quoted sa "<meta http-equiv=\"Content-Security-Policy\" content=\""))
+           (dirs (parse-csp-dirs (s/split-char csp ";") (map)))
+           (blocks (find-inline-blocks sa 0 nil)))
+      (chk (equal (get dirs "require-trusted-types-for") (list "'script'")) "CSP require-trusted-types-for")
+      (chk (equal (get dirs "connect-src") (list "'none'")) "CSP connect-src none")
+      (chk-eq-i (len blocks) 3 "standalone HTML must have 2 inline scripts + 1 inline style")
+      (verify-csp-pins blocks dirs))))
+
+;; Verify none of the forbidden HTML/eval sinks appear in mjs-src.
+(def- check-no-sinks ((mjs-src str) (sinks (list str))) -> bool
+  (if (null sinks)
+    t
+    (progn
+      (chk (not (s/contains mjs-src (car sinks))) (cat "os_demo.mjs must not use " (car sinks)))
+      (check-no-sinks mjs-src (cdr sinks)))))
+
+;; Check Mobile Safari viewport-fit=cover, no SharedArrayBuffer, and concise placeholder on HTML text.
+(def- check-html-invariants ((label str) (text str)) -> bool
+  (let* ((vp0 (string-find text "<meta name=\"viewport\"" 0))
+         (vp1 (if (fx>= vp0 0) (string-find text ">" vp0) -1)))
+    (chk (and (fx>= vp0 0) (fx> vp1 vp0) (s/contains (sub text vp0 vp1) "viewport-fit=cover"))
+         (cat label " must set viewport-fit=cover"))
+    (chk (not (s/contains text "SharedArrayBuffer")) (cat label " must not require SharedArrayBuffer"))
+    (chk (s/contains text "placeholder=\"Type 'help' or 'cap aosw-audit'\"") (cat label " 390px-safe placeholder"))))
+
+;; ---------------------------------------------------------------------------
+;; 5. CLI entry point
+;; ---------------------------------------------------------------------------
+
+;; Check whether arg appears in CLI args list.
+(def- has-arg ((args (list str)) (flag str)) -> bool
+  (not (null (member flag args))))
+
+;; Run Part 1 (Node Wasm + CSP/Mobile Safari) and Part 2 (optional Headless Chromium).
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-browser (has-arg args "--require-browser"))
+         (cwd (sh/cwd))
+         (root (if (null cwd) "." cwd))
+         (dist-env (sh/getenv "ALIEN_OS_DIST"))
+         (dist-dir (if (null dist-env) (sh/path-join root "dist/alien-os-demo") dist-env))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override))
+         (max-raw 327680)
+         (max-gz9 128000))
+    (if (null node-bin)
+      (progn (print "[SKIP] os_wasm_e2e_test.aln: node not found") 0)
+      (let* ((wasm-p (sh/path-join dist-dir "alien_os.wasm"))
+             (_ (chk (and (sh/file-p wasm-p)
+                          (sh/file-p (sh/path-join dist-dir "index.html"))
+                          (sh/file-p (sh/path-join dist-dir "os_demo.css"))
+                          (sh/file-p (sh/path-join dist-dir "os_demo.mjs"))
+                          (sh/file-p (sh/path-join dist-dir "alien_os_standalone.html")))
+                     (cat "missing dist artifact in " dist-dir)))
+             (raw-len (len (read-file wasm-p)))
+             (_ (chk (fx<= raw-len max-raw) (cat "alien_os.wasm raw " (str raw-len) " > " (str max-raw))))
+             (r1 (run-shim node-bin dist-dir (build-part1a-cmds)))
+             (gz9-len (j/jget-int (at r1 0) "gz9" 9999999))
+             (_ (chk (fx<= gz9-len max-gz9) (cat "alien_os.wasm gz9 " (str gz9-len) " > " (str max-gz9))))
+             (_ (verify-v2-steps r1))
+             (_ (verify-v21-steps r1))
+             (_ (verify-aosw-and-lab r1))
+             (st-final (j/jget-map (at r1 77) "st" (map)))
+             (st-esc (j/jget-map (at r1 78) "st" (map)))
+             (n-hostile (verify-demo-and-hostile node-bin dist-dir st-final st-esc))
+             (_ (verify-static-and-csp dist-dir)))
+        (print (cat "[PASS] Part 1 (Pure-Alien + Node): alien_os.wasm=" (str raw-len) " B raw / " (str gz9-len)
+                    " B gz9 (<= " (str max-raw) "/" (str max-gz9) "), 0 imports, resize-idempotent, "
+                    "Capstone V2 + V2.1 + AOSW1 (20 roots & ERR_WOS_*), " (str n-hostile)
+                    " hostile snapshots rejected, Mobile Safari invariants & standalone CSP hash pins verified"))
+        (let* ((rb (at (run-shim node-bin dist-dir (cat "[{\"op\":\"browser_e2e\",\"root\":" (j/encode root) "}]")) 0))
+               (bst (j/jget-str rb "status" "")))
+          (cond
+            ((equal bst "pass")
+             (print "[PASS] Part 2 (Real-Browser Chromium E2E): desktop 1280x800 + mobile 375x667 & 390x844 Capstone V2 + V2.1 + AOSW1 clicks, 0 CSP/console errors")
+             0)
+            ((equal bst "skip")
+             (if req-browser
+               (progn (print-err (cat "[FAIL] REAL-BROWSER GATE required but " (j/jget-str rb "reason" ""))) 1)
+               (progn (print (cat "[SKIP] Part 2 (Real-Browser Chromium E2E): " (j/jget-str rb "reason" ""))) 0)))
+            (t
+             (print-err (cat "[FAIL] Part 2 browser E2E: " (j/jget-str rb "reason" "unknown")))
+             1)))))))
