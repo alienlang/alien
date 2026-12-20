@@ -533,7 +533,8 @@
      (let ((cv (if (eq (xa-air-v-op-tag (car args)) 'var) (get fold-m (xa-air-v-op-arg1 (car args))) nil)))
        (cond ((eq cv 'true) (xa-air-opt-kb-word (nth 1 args) av-m valtbl))
          ((eq cv 'false) (xa-air-opt-kb-word (nth 2 args) av-m valtbl))
-         (t (xa-air-opt-kb-sel-refine args av-m fold-m valtbl blocks 5))))) (t nil)))
+         (t (xa-air-opt-kb-sel-refine args av-m fold-m valtbl blocks 5)))))
+    ((equal opstr "l.crc32c") (xa-air-opt-kb-mk nil 0 4294967295 0 4294967295)) (t nil)))
 
 ;; 6-arg compatibility wrapper for `xa-air-opt-kb-xfer-ex` without cross-block `l.select` condition lookup.
 (def xa-air-opt-kb-xfer (opstr args av-m fold-m slen-m valtbl)

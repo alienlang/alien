@@ -375,6 +375,9 @@
                 (s1 (xa-be-x64-peep-copy-root s copy-m 4))
                 (c1 (xa-be-x64-peep-copy-root c copy-m 4)))
            (if (and (fx= s1 s) (fx= c1 c)) ins (list op (nth 1 ins) s1 c1))))
+        (405
+         (let* ((s (nth 2 ins)) (s1 (xa-be-x64-peep-copy-root s copy-m 4)))
+           (if (fx= s1 s) ins (list 405 (nth 1 ins) s1 (nth 3 ins)))))
         (388
          (let* ((r (nth 1 ins)) (b (nth 2 ins))
                 (r1 (xa-be-x64-peep-copy-root r copy-m 4))
@@ -1286,7 +1289,7 @@
                    (cons (cons d 0) km0)
                    km0)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))
-    ((384 385 386 388 392)
+    ((384 385 386 388 392 405)
      (xa-be-x64-peep-arm-bmi2-cmprm ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (9
      (let* ((tgt (cadr ins))

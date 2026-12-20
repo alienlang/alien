@@ -537,7 +537,7 @@
 ;; True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 (def- xa-air-opt-l-sbpos-rt-gated-p (rtn)
   (and (stringp rtn) (string-eq-at rtn 0 "rt_ffi_")
-       (xa-set-has rtn " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_write_u64 rt_ffi_read_ptr rt_ffi_write_ptr rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ")))
+       (xa-set-has rtn " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u64 rt_ffi_write_u64 rt_ffi_read_ptr rt_ffi_write_ptr rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_write_f64_u rt_ffi_read_f32_u rt_ffi_write_f32_u rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec ")))
 ;; True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 (def- xa-air-opt-l-sbpos-rt-pure-p (rtn)
   (or (xa-air-opt-l-sbpos-rt-gated-p rtn)
@@ -546,7 +546,7 @@
 ;; Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
 (def- xa-air-opt-l-sbpos-safe-op-p (op)
   (and (stringp op) (fx>= (len op) 3) (let ((c0 (char-code-at op 0))) (or (fx= c0 108) (fx= c0 104)))
-       (xa-set-has op " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext ")))
+       (xa-set-has op " h.const h.refine h.check h.is h.copy l.add l.add.ovf l.and l.alloc l.bits.f64 l.bitcast l.bswap l.copy l.clz l.crc32c l.ctz l.cvt.f64.f32 l.cvt.f32.f64 l.cvt.f64.i64 l.cvt.i64.f64 l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.feq l.flt l.fle l.fgt l.fge l.fne l.f64.to.i64 l.f64.bits l.fmin l.fmax l.fcmp l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.gt l.ge l.i64.to.ptr l.i64.to.f64 l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.memcpy l.ne l.neg l.not l.nop l.or l.ptr.to.i64 l.popcnt l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.store l.storex l.tag l.tc.load l.trunc l.untag l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext ")))
 ;; True when an instruction is a canonical unindexed `(l.tc.load (type i64) (sym sandbox))` with no special attrs.
 (def xa-air-opt-l-sbpos-tc-sb-p (op args attrs)
   (and (equal op "l.tc.load") (null attrs)
@@ -610,6 +610,7 @@
   (let* ((a1 (if (pairp (cdr args)) (nth 1 args) nil))
          (p1 (if (and (not (null a1)) (eq (xa-air-v-op-tag a1) 'var)) (xa-air-v-op-arg1 a1) nil)))
     (cond
+      ((equal rtn "rt_ffi_crc32c_update") (xa-air-opt-l-sbpos-maybe-put nz-m (xa-air-opt-l-sbpos-nth-var-name args 2)))
       ((null p1) nz-m)
       ((or (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")
            (equal rtn "rt_ffi_span_eq") (equal rtn "rt_ffi_memset"))
@@ -631,7 +632,7 @@
 ;; True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 (def xa-air-opt-l-sbpos-rt-fix-ret-p (rtn)
   (and (stringp rtn) (string-eq-at rtn 0 "rt_ffi_")
-       (xa-set-has rtn " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u16 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws ")))
+       (xa-set-has rtn " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u16 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_crc32c_update rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws ")))
 ;; True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 ;; treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 (def xa-air-opt-l-sbpos-op-is-fix-p (opnd ptype fix-v)

@@ -1458,14 +1458,6 @@
       ("l.cvt.f64.f32"
        (let ((r (xa-be-wasm-op src 125 nil fx mc acc))) (cons (xa-be-wasm-set dn 124 fx (cons 187 (car r))) (cdr r))))
       (else (error (cat "unsupported on wasm32: " op))))))
-;; Lower l.rotr32 x k (32-bit rotate; sign-extended for i32 destinations, zero-extended otherwise).
-(def- xa-be-wasm-emit-rotr32 (ins fx mc acc)
-  (let* ((args (xa-air-inst-args ins))
-         (d (car (xa-air-inst-dsts ins)))
-         (r0 (xa-be-wasm-op (nth 0 args) 127 nil fx mc acc))
-         (r1 (xa-be-wasm-op (nth 1 args) 127 nil fx (cdr r0) (car r0)))
-         (a2 (cons (if (equal (xa-be-wasm-tyname (xa-air-v-param-type d)) "i32") 172 173) (cons 120 (car r1)))))
-    (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx a2) (cdr r1))))
 ;; Lower `l.select cond vT vF`, collapsing `select c 1 0` / `select c 0 1` on `i64` into `i64.extend_i32_u`
 ;; (normalizing `c` with `i32.const 0; i32.ne` when `c` is not statically proven `{0, 1}`).
 (def- xa-be-wasm-emit-select (ins fx mc acc)
@@ -1652,6 +1644,7 @@
         "l.fsqrt" "l.ffloor" "l.fceil" "l.ftrunc" "l.cvt.i64.f64" "l.cvt.f64.i64" "l.cvt.f32.f64" "l.cvt.f64.f32")
        (xa-be-wasm-emit-unary ins op fx mc acc))
       ("l.rotr32" (xa-be-wasm-emit-rotr32 ins fx mc acc))
+      ("l.crc32c" (xa-be-wasm-emit-crc32c ins fx mc acc))
       ("l.cycles" (xa-be-wasm-emit-nullary-call ins "rt_wasm_clock_ns" (xa-obj-wasm-i64-const 1 nil) fx mc acc))
       ("l.cpu.has" (cons (xa-be-wasm-set d0 126 fx (xa-obj-wasm-i64-const 0 acc)) mc))
       ("l.fence"

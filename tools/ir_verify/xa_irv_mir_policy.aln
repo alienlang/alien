@@ -32,6 +32,20 @@
 (def xav-rt-with-allow-priv-isa ((rt-tbls list)) -> list
   (append rt-tbls (list 'allow-priv-isa)))
 
+;; Return the `(canon-triple . minos-str)` pair attached to `rt-tbls` via `xav-rt-with-a64-target`, or nil.
+(def xav-rt-a64-target ((rt-tbls any)) -> (? (pair str str))
+  (if (pairp rt-tbls)
+    (xav-list-fold (lambda (acc x) (if (and (pairp x) (eq (car x) 'a64-target) (pairp (cdr x))) (cdr x) acc))
+      nil rt-tbls)
+    nil))
+
+;; Return `rt-tbls` tagged with the caller's canonical AArch64 `--target` and `--minos` strings.
+(def xav-rt-with-a64-target ((rt-tbls list) (tv str) (mv any)) -> list
+  (let ((ct (xav-canon-a64-target tv)))
+    (if (null ct)
+      rt-tbls
+      (append rt-tbls (list (cons 'a64-target (cons ct (if (stringp mv) mv ""))))))))
+
 ;; Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 (def xav-amir-build-jspan-map (jtbls (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp jtbls))
@@ -390,7 +404,7 @@
       (97 (equal lbl "rt_ffi_alloc_buf"))
       (98 (or (equal lbl "rt_ffi_bool_to_val") (equal lbl "rt_ffi_box_f64")))
       (99 (or (equal lbl "rt_ffi_cleanup_pop_one") (equal lbl "rt_ffi_cleanup_unwind") (equal lbl
-              "rt_ffi_clear_last_err") (equal lbl "rt_ffi_copy_at") (equal lbl "rt_ffi_crc32") (equal lbl "rt_ffi_crc32c") (equal lbl "rt_ffi_cstr_to_val")))
+              "rt_ffi_clear_last_err") (equal lbl "rt_ffi_copy_at") (equal lbl "rt_ffi_crc32") (equal lbl "rt_ffi_crc32c") (equal lbl "rt_ffi_crc32c_update") (equal lbl "rt_ffi_cstr_to_val")))
       (101 (or (equal lbl "rt_ffi_err_int_ovf") (equal lbl "rt_ffi_ext_bytes_wrap")))
       (102 (or (equal lbl "rt_ffi_f64_dot_norm_ptr") (equal lbl "rt_ffi_f64_dot_ptr") (equal lbl "rt_ffi_f64_dot_ptr_u") (equal lbl
                "rt_ffi_find_byte") (equal lbl "rt_ffi_find_json_special") (equal lbl "rt_ffi_free_buf")))
@@ -930,7 +944,7 @@
       (99 (cond
             ((or (equal nm "rt_ffi_cleanup_pop_one") (equal nm "rt_ffi_clear_last_err")) 0)
             ((or (equal nm "rt_ffi_cleanup_unwind") (equal nm "rt_ffi_cstr_to_val")) 1)
-            ((equal nm "rt_ffi_crc32") 3)
+            ((or (equal nm "rt_ffi_crc32") (equal nm "rt_ffi_crc32c_update")) 3)
             ((equal nm "rt_ffi_crc32c") 2)
             ((equal nm "rt_ffi_copy_at") 5)
             (t -1)))

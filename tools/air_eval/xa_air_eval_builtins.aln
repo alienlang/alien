@@ -1805,6 +1805,22 @@
              (xaire-bind-dsts-loop dsts (list cclo) env facts chkf dgen mem (at fn 1))
              (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))
 
+      (l.crc32c
+       (if (or (not (fx= (xaire-list-len args) 3)) (not (pairp (nth 0 args))) (not (eq (car (nth 0 args)) 'imm-type)))
+         (values nil (list 'trap "arity" "l.crc32c expects (type i8|i16|i32|i64) crc val"))
+         (let* ((mty (str (nth 1 (nth 0 args))))
+                (nb (cond ((equal mty "i64") 64) ((equal mty "i32") 32) ((equal mty "i16") 16) ((equal mty "i8") 8) (t 0))))
+           (if (fx= nb 0)
+             (values nil (list 'trap "type" (cat "l.crc32c expects width type i8|i16|i32|i64, got: " mty)))
+             (bind (ok vals) (xaire-eval-ops (cdr args) env mdata vt)
+               (if (null ok) (values nil vals)
+                 (bind (ok1 ic) (xaire-req-int (nth 0 vals) op)
+                   (if (null ok1) (values nil ic)
+                     (bind (ok2 iv) (xaire-req-int (nth 1 vals) op)
+                       (if (null ok2) (values nil iv)
+                         (let ((res (xaire-crc32c-eval ic iv nb)))
+                           (bind (ok3 nenv) (xaire-bind-dsts-loop dsts (list (xaire-mk-i64 res)) env facts chkf dgen mem (at fn 1))
+                             (if (null ok3) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))))
       (l.cpu.has
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "l.cpu.has expects feature name"))
@@ -1997,7 +2013,7 @@
     ((l.bitcast l.val.bits l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.cvt.i64.f64
       l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow)
      (xaire-exec-l-conv inst st))
-    ((l.fcmp l.cycles l.clo.self l.cpu.has l.ptr.to.i64 l.i64.to.ptr l.ptr.add l.val.from.i64)
+    ((l.fcmp l.cycles l.clo.self l.cpu.has l.crc32c l.ptr.to.i64 l.i64.to.ptr l.ptr.add l.val.from.i64)
      (xaire-exec-l-word inst st))
     ((l.hp.get l.hp.set l.hl.get l.hl.set l.fp.get l.sym.addr l.alloca l.icache.flush l.fence l.spin-hint
       l.sys)

@@ -487,13 +487,14 @@
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of code or jump-table label: " lbl))
     ((or (xav-amir-rt-reserved-lbl-p lbl)
          (and (xav-str-starts-with-p lbl "rt_")
-              (not (equal lbl "rt_val_t")) (not (equal lbl "rt_val_empty_str"))))
+              (not (equal lbl "rt_val_t")) (not (equal lbl "rt_val_empty_str"))
+              (not (equal lbl "rt_has_sse42"))))
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of runtime cell: " lbl))
     (t "")))
 
 ;; True when `adr-ldr-x` label `lbl` names a cell holding a tagged Alien value (module global `xglb_*`, interned symbol
 ;; `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_t`/`rt_val_empty_str`), not raw bits.
-(def- xav-a64-value-cell-lbl-p (lbl) -> bool
+(def xav-a64-value-cell-lbl-p (lbl) -> bool
   (and (stringp lbl)
        (or (xav-str-starts-with-p lbl "xglb_") (xav-str-starts-with-p lbl "xsym_")
            (xav-str-starts-with-p lbl "xq_") (xav-str-starts-with-p lbl "xbig_")
@@ -2067,7 +2068,7 @@
     (else nil)))
 
 ;; Build `(imap bmap l2b local-lbls)` for one AArch64 function's instruction list.
-(def- xav-a64-index-loop ((insts list) (idx i64) (cur-s i64) (nb i64) (prev-term bool)
+(def xav-a64-index-loop ((insts list) (idx i64) (cur-s i64) (nb i64) (prev-term bool)
                           (blks-rev list) (l2b xai-str-int-map) (llbls xai-str-set)) -> list
   (if (null insts)
     (let ((b2 (if (fx> idx cur-s) (cons (cons cur-s idx) blks-rev) blks-rev)))
@@ -2084,20 +2085,23 @@
            (ll1 (if is-lbl (put llbls lk t) llbls)))
       (xav-a64-index-loop (cdr insts) (fx+ idx 1) ns nb1 (xav-a64-term-op-p op) blks1 l2b1 ll1))))
 
-;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`).
-(def- xav-a64-precheck-loop-opts ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool) (allow-priv bool)) -> str
+;; Validate all instructions in `imap` linearly (opcode legality, operand bounds, `brk`, `--strict-unpriv`, `--allow-priv-isa`),
+;; returning `(values err has-crc32c)` so CRC-free functions skip the AArch64 CRC32C guard dataflow pass with zero second scan.
+(def- xav-a64-precheck-loop-opts ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (has-crc bool)
+                                  (fn-name str) (strict-p bool) (allow-priv bool)) -> (values str bool)
   (if (fx>= i n)
-    ""
+    (values "" has-crc)
     (let* ((ins (at imap i))
            (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p allow-priv)))
       (if (not (equal e ""))
-        e
-        (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins)))))
-          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl fn-name strict-p allow-priv))))))
+        (values e has-crc)
+        (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins))))
+              (hc1 (or has-crc (and (pairp ins) (xav-a64-crc32-op-p (car ins))))))
+          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl hc1 fn-name strict-p allow-priv))))))
 
 ;; Validate all instructions in `imap` linearly with `--allow-priv-isa` disabled (interprocedural CFG builder entrypoint).
-(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool)) -> str
-  (xav-a64-precheck-loop-opts imap i n prev-trap-bl fn-name strict-p nil))
+(def- xav-a64-precheck-loop ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (fn-name str) (strict-p bool)) -> (values str bool)
+  (xav-a64-precheck-loop-opts imap i n prev-trap-bl nil fn-name strict-p nil))
 
 ;; Clone an AArch64 34-slot abstract state vector for an edge refinement.
 (def- xav-a64-st-clone ((st vec)) -> vec
@@ -2726,40 +2730,47 @@
                  (entry-ins (if has-align (at imap 1) i0)))
             (if (not (and (pairp entry-ins) (eq (car entry-ins) 'lbl) (equal (nth 1 entry-ins) fn-name)))
               (values nil (cat fn-name ": AArch64 function must start with (lbl \"" fn-name "\")") 0)
-              (let* ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11)))))
-                     (pe (if (and (pairp cfg) (not allow-priv)) ""
-                           (xav-a64-precheck-loop-opts imap 0 n nil fn-name strict-p allow-priv))))
-                (if (not (equal pe ""))
-                  (values nil pe 0)
-                  (let* ((ix (if (pairp cfg) nil (xav-a64-index-loop insts 0 0 0 nil nil (map) (map))))
-                         (bmap (if (pairp cfg) (nth 1 cfg) (apply vec (nth 0 ix))))
-                         (l2b (if (pairp cfg) (nth 3 cfg) (nth 1 ix)))
-                         (llbls (if (pairp cfg) (nth 7 cfg) (nth 2 ix)))
-                         (nb (vec-len bmap))
-                         (jtbl-m (xav-a64-build-jtbl-map jtbls (map)))
-                         (env-p (xav-a64-env-fn-p fn-name fn-entries))
-                         (t2-pm (at ctx 5))
-                         (ecd (fxor (if env-p 523520 524032)
-                                (if (and (not (null t2-pm)) (has t2-pm fn-name))
-                                  (fxand 255 (fxxor (get t2-pm fn-name) 255))
-                                  0)))
-                         (est0a (if env-p
-                                  (xav-a64-st-set-bit (xav-a64-st-set-bit (xav-a64-entry-st) 11 (xav-bit 9))
-                                    30 288230376151711744)
-                                  (xav-a64-entry-st)))
-                         (est0 (xav-a64-est-with-pubs est0a
-                                 (if (fx>= (vec-len (at ctx 9)) 15) (get-or (at (at ctx 9) 14) fn-name nil) nil)))
-                         (in-map (put (map) 0 (xav-a64-st-set-bit est0 33 ecd)))
-                         (mv-en (if (pairp cfg) (has (at (at ctx 4) 2) fn-name) (xav-a64-fn-reads-mv-p imap 0 n)))
-                         (mv-wr (if (pairp cfg) (has (at (at ctx 4) 0) fn-name) t)))
-                    (bind (ok msg)
-                      (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
-                        fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
-                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
-                             (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
-                             (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)))
-                      (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
-                        (values ok1 msg1 n)))))))))))))
+              (let ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11)))))
+                    (static-crc32 (and (fx> (vec-len ctx) 12) (not (null (at ctx 12))))))
+                (bind (pe has-crc)
+                  (if (and (pairp cfg) (not allow-priv))
+                    (values "" (not (null (nth 9 cfg))))
+                    (xav-a64-precheck-loop-opts imap 0 n nil nil fn-name strict-p allow-priv))
+                  (if (not (equal pe ""))
+                    (values nil pe 0)
+                    (let* ((ix (if (pairp cfg) nil (xav-a64-index-loop insts 0 0 0 nil nil (map) (map))))
+                           (bmap (if (pairp cfg) (nth 1 cfg) (apply vec (nth 0 ix))))
+                           (l2b (if (pairp cfg) (nth 3 cfg) (nth 1 ix)))
+                           (llbls (if (pairp cfg) (nth 7 cfg) (nth 2 ix)))
+                           (nb (vec-len bmap))
+                           (jtbl-m (xav-a64-build-jtbl-map jtbls (map)))
+                           (env-p (xav-a64-env-fn-p fn-name fn-entries))
+                           (t2-pm (at ctx 5))
+                           (ecd (fxor (if env-p 523520 524032)
+                                  (if (and (not (null t2-pm)) (has t2-pm fn-name))
+                                    (fxand 255 (fxxor (get t2-pm fn-name) 255))
+                                    0)))
+                           (est0a (if env-p
+                                    (xav-a64-st-set-bit (xav-a64-st-set-bit (xav-a64-entry-st) 11 (xav-bit 9))
+                                      30 288230376151711744)
+                                    (xav-a64-entry-st)))
+                           (est0 (xav-a64-est-with-pubs est0a
+                                   (if (fx>= (vec-len (at ctx 9)) 15) (get-or (at (at ctx 9) 14) fn-name nil) nil)))
+                           (in-map (put (map) 0 (xav-a64-st-set-bit est0 33 ecd)))
+                           (mv-en (if (pairp cfg) (has (at (at ctx 4) 2) fn-name) (xav-a64-fn-reads-mv-p imap 0 n)))
+                           (mv-wr (if (pairp cfg) (has (at (at ctx 4) 0) fn-name) t)))
+                      (bind (ok msg)
+                        (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
+                          fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
+                          (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
+                               (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
+                               (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)))
+                        (bind (okc msgc)
+                          (if (and ok has-crc (not static-crc32))
+                            (xav-a64-crc32-guard-fn fn-name imap bmap l2b jtbl-m)
+                            (values ok msg))
+                          (bind (ok1 msg1) (if okc (xav-a64-csp-check fent imap cfg lmod) (values okc msgc))
+                            (values ok1 msg1 n)))))))))))))))
 
 ;; Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 ;; that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
@@ -2844,22 +2855,25 @@
                                         (xav-a64-arg-masks cfgs) am))
                                  (mv-sets (xav-a64-build-mv-sets cfgs cfgm))
                                  (v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
-                            (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
-                              (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
-                                     (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv)))
-                                (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
-                                  (bind (ok-m msg-m mf mi)
-                                    (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
-                                      (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix))
-                                    (if (not ok-m)
-                                      (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
-                                      (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
-                                        (if (not ok-t2)
-                                          (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
-                                          (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm (xav-rt-strict-noalloc-set) apfix rpfix clofix)
-                                            (if (not ok-gc)
-                                              (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
-                                              (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))))))))
+                            (bind (tb-ok tb-msg static-crc32) (xav-a64-bind-target-crc32 form rt-tbls)
+                              (if (not tb-ok)
+                                (values nil (cat "[" mode " A64-MIR] " tb-msg) (fx+ nf-h nf-l) 0 0)
+                                (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
+                                  (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
+                                         (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32)))
+                                    (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
+                                      (bind (ok-m msg-m mf mi)
+                                        (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
+                                          (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix))
+                                        (if (not ok-m)
+                                          (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
+                                          (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
+                                            (if (not ok-t2)
+                                              (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
+                                              (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm (xav-rt-strict-noalloc-set) apfix rpfix clofix)
+                                                (if (not ok-gc)
+                                                  (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
+                                                  (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))))))))))
 
 ;; Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 (def xav-a64-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)
@@ -2880,17 +2894,27 @@
                  (xav-a64-verify-form-rt (car forms) rt-tbls))
                 (t (xav-verify-air-forms-rt forms rt-tbls air-path))))))))))
 
-;; Dump and verify a `.aln` source file through AArch64 MIR at `-O1` or `-O2`.
-(def xav-a64-verify-lisp-rt ((comp str) (lisp-path str) (td str) (tag str) (o2 bool) (rt-tbls list))
+;; Dump and verify a `.aln` source file through AArch64 MIR at `-O1` or `-O2`, forwarding optional `--target` and `--minos`.
+(def xav-a64-verify-lisp-rt-tgt ((comp str) (lisp-path str) (td str) (tag str) (o2 bool) (rt-tbls list) tgt-val minos-val)
   -> (values bool str i64 i64 i64) (!fs-ro !exec !try)
   (let* ((ap (xav-path-join td (cat tag ".a64dump")))
-         (fn-name (if o2 "xa-dump-air-a64-mir-o2-to" "xa-dump-air-a64-mir-to")))
-    (bind (ok-d msg-d)
-      (xav-run-cmd (list comp "--call" fn-name "--aln-file-arg" lisp-path "--arg" ap)
-                   (cat "dump-a64 " tag))
+         (has-t (and (stringp tgt-val) (fx> (len tgt-val) 0)))
+         (ct (if has-t (xav-canon-a64-target tgt-val) nil))
+         (t-arg (if (stringp ct) ct tgt-val))
+         (cmd (if has-t
+                (list comp "--call" (if o2 "xa-dump-air-a64-mir-o2-tgt-to" "xa-dump-air-a64-mir-tgt-to")
+                  "--aln-file-arg" lisp-path "--arg" ap "--arg" t-arg "--arg" (if (stringp minos-val) minos-val ""))
+                (list comp "--call" (if o2 "xa-dump-air-a64-mir-o2-to" "xa-dump-air-a64-mir-to")
+                  "--aln-file-arg" lisp-path "--arg" ap))))
+    (bind (ok-d msg-d) (xav-run-cmd cmd (cat "dump-a64 " tag))
       (if (null ok-d)
         (values nil msg-d 0 0 0)
         (xav-a64-verify-air-file-rt ap rt-tbls)))))
+
+;; Dump and verify a `.aln` source file through default AArch64 MIR at `-O1` or `-O2`.
+(def xav-a64-verify-lisp-rt ((comp str) (lisp-path str) (td str) (tag str) (o2 bool) (rt-tbls list))
+  -> (values bool str i64 i64 i64) (!fs-ro !exec !try)
+  (xav-a64-verify-lisp-rt-tgt comp lisp-path td tag o2 rt-tbls nil nil))
 
 ;; Dump and verify a Typed Alien-S `.aln` module file through AArch64 MIR.
 (def xav-a64-verify-s-lisp-rt ((comp str) (s-path str) (td str) (tag str) (rt-tbls list))
@@ -2903,17 +2927,20 @@
         (values nil msg-d 0 0 0)
         (xav-a64-verify-air-file-rt ap rt-tbls)))))
 
-;; CLI `--arch aarch64 --file <aln>` mode: verify AArch64 MIR at both `-O1` and `-O2`.
+;; CLI `--arch aarch64 --file <aln>` mode: verify AArch64 MIR at both `-O1` and `-O2` for the requested `--target` / `--minos`.
 (def xav-a64-run-file-mode ((cfg xai-cfg-map) (td str) t0) -> i64 (!io !fs-ro !exec !try)
   (let ((comp (get cfg "compiler"))
         (lp (get cfg "file")) (lbl (xav-file-label cfg)))
     (if (not (xav-file-exists-p lp))
       (xav-finish td t0 nil (cat "source file not found: " lp))
-      (let ((rt-tbls (xav-make-rt-tables-opts (get cfg "strict-unpriv"))))
-        (bind (ok1 m1 af1 mf1 mi1) (xav-a64-verify-lisp-rt comp lp td "file_a64_o1" nil rt-tbls)
+      (let* ((tv (get cfg "target-val"))
+             (mv (get cfg "minos"))
+             (rt0 (xav-make-rt-tables-opts (get cfg "strict-unpriv")))
+             (rt-tbls (if (stringp tv) (xav-rt-with-a64-target rt0 tv mv) rt0)))
+        (bind (ok1 m1 af1 mf1 mi1) (xav-a64-verify-lisp-rt-tgt comp lp td "file_a64_o1" nil rt-tbls tv mv)
           (if (null ok1)
             (xav-finish td t0 nil (cat lbl " (AArch64 -O1): " m1))
-            (bind (ok2 m2 af2 mf2 mi2) (xav-a64-verify-lisp-rt comp lp td "file_a64_o2" t rt-tbls)
+            (bind (ok2 m2 af2 mf2 mi2) (xav-a64-verify-lisp-rt-tgt comp lp td "file_a64_o2" t rt-tbls tv mv)
               (if (null ok2)
                 (xav-finish td t0 nil (cat lbl " (AArch64 -O2): " m2))
                 (xav-finish td t0 t

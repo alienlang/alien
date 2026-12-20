@@ -1353,7 +1353,7 @@
 ;; memory ops, carry/overflow, and division (destination `i64`). Every other opcode fails closed.
 (def- xa-be-leaf-ub-op-ok-p (op)
   (or (xa-be-x64-leaf-air-op-ok-p op) (xa-set-has op
-        " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.bitcast l.i64.to.ptr l.alloca l.load l.loadx l.store l.storex l.memcpy l.cvt.f64.f32 l.cvt.f32.f64 l.umulh l.mulh l.add.c l.sub.c l.add.ovf l.sub.ovf l.mul.ovf l.sdiv l.srem l.udiv l.urem ")))
+        " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.bitcast l.i64.to.ptr l.alloca l.load l.loadx l.store l.storex l.memcpy l.cvt.f64.f32 l.cvt.f32.f64 l.umulh l.mulh l.add.c l.sub.c l.add.ovf l.sub.ovf l.mul.ovf l.sdiv l.srem l.udiv l.urem l.crc32c l.cpu.has ")))
 
 ;; True when `l.load`/`l.store`/`l.loadx`/`l.storex` instruction `i` in block `bn` accesses an `l.alloca (i N)` base
 ;; strictly within `[0, N)` as proven by analysis `an` (so stack scratch can never overwrite frame/caller memory).
@@ -1448,6 +1448,8 @@
                  (pairp (nth 2 as)) (eq (car (nth 2 as)) 'imm-i) (>= (nth 1 (nth 2 as)) 0) (<= (nth 1 (nth 2 as)) 64)))
            ((equal op "l.i64.to.ptr")
             (let ((c (xa-air-v-get-attr (xa-air-inst-attrs i) "cap"))) (and c (equal (str (cdr c)) "ffi"))))
+           ((equal op "l.cpu.has") (and (fx= (xa-list-len as) 1) (pairp a0) (eq (car a0) 'imm-sym) (equal (str (nth 1 a0)) "crc32c")))
+           ((equal op "l.crc32c") (and (fx= (xa-list-len as) 3) (pairp a0) (eq (car a0) 'imm-type) (xa-set-has (str (nth 1 a0)) " i8 i16 i32 i64 ")))
            ((or (equal op "l.sdiv") (equal op "l.srem") (equal op "l.udiv") (equal op "l.urem"))
             (and (equal (xa-be-leaf-rw-dty i) "i64") (null (xa-air-v-get-attr (xa-air-inst-attrs i) "u32"))))
            (t t)))))
@@ -1988,6 +1990,12 @@
 (def xa-be-leaf-md-bigs (md) (if (and (vecp md) (fx>= (vec-len md) 3) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 2) (map)))
 (def xa-be-leaf-md-ro (md) (if (and (vecp md) (fx>= (vec-len md) 4) (eq (vec-ref md 0) 'leaf-mod-data)) (vec-ref md 3) (map)))
 
+;; Return packed module static-data descriptor `md` with static-HW CRC32 flag `crc-hw-p` recorded in slot 7.
+(def xa-be-leaf-md-with-crc-hw (md crc-hw-p)
+  (if (and (vecp md) (fx>= (vec-len md) 7) (eq (vec-ref md 0) 'leaf-mod-data))
+    (vec 'leaf-mod-data (vec-ref md 1) (vec-ref md 2) (vec-ref md 3) (vec-ref md 4) (vec-ref md 5) (vec-ref md 6) crc-hw-p)
+    md))
+
 ;; Return verified read-only data-type map for `mdata` (empty when `mdata` is nil).
 (def- xa-be-leaf-md-ro-vdm (mdata)
   (if (and (vecp mdata) (fx>= (vec-len mdata) 5) (eq (vec-ref mdata 0) 'leaf-mod-data)) (vec-ref mdata 4) (map)))
@@ -1995,7 +2003,8 @@
   (list 'bigs-ro (xa-be-leaf-md-bigs mdata) (xa-be-leaf-md-ro mdata)
     (has (xa-be-leaf-md-ro-vdm mdata) "__leaf_crc32c_t0")
     (if (and (vecp mdata) (fx>= (vec-len mdata) 6)) (vec-ref mdata 5) (map))
-    (if (and (vecp mdata) (fx>= (vec-len mdata) 7)) (vec-ref mdata 6) nil)))
+    (if (and (vecp mdata) (fx>= (vec-len mdata) 7)) (vec-ref mdata 6) nil)
+    (if (and (vecp mdata) (fx>= (vec-len mdata) 8)) (vec-ref mdata 7) nil)))
 
 ;; Collect distinct `imm-data` label names referenced in AIR function `f` that exist in `mdata`'s read-only map.
 (def xa-be-leaf-fn-ro-lbls (f mdata)

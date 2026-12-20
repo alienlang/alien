@@ -1067,18 +1067,17 @@
 ;; only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t). The result
 ;; keeps the operand's region set (xct-mem-rs): two bswap64 are the pointer again.
 (def xcb-step-rot ((c xai-cfg-map) st ins (idx i64))
-  (let* ((op (nth 0 ins))
-         (al (xav-list-len ins))
-         (d (nth 1 ins))
-         (bsw (or (fx= op 138) (fx= op 207)))
-         (cnt (if bsw 0 (nth 2 ins))))
-    (if (or (not (fx= al (if bsw 2 3))) (not (xav-reg-ok-p d)) (not (fixnump cnt)) (fx< cnt 0) (fx> cnt 31))
-      (values (xct-viol c (cat (xcb-where c idx) ": invalid register or rotate immediate out of 0..31 (fail closed)")) st 3 nil)
-      (let* ((a (xcb-reg st d))
-             (st1 (xcb-set st d (xct-mk (xct-s a) 0 0 nil (not (fx= op 207)) (xct-mem-rs a) nil))))
-        (cond
-          ((or bsw (fx= (fxand cnt 31) 0)) (values c st1 0 nil))
-          (t (values c (xcb-set-flags st1 (or (at (xcb-flags st) 0) (xct-s a)) nil) 0 nil)))))))
+  (let* ((op (nth 0 ins)) (al (xav-list-len ins)) (d (nth 1 ins)) (bsw (or (fx= op 138) (fx= op 207))))
+    (cond
+      ((fx= op 405)
+       (if (not (and (fx= al 4) (xav-reg-ok-p d) (xav-reg-ok-p (nth 2 ins)) (or (equal (nth 3 ins) 1) (equal (nth 3 ins) 2) (equal (nth 3 ins) 4) (equal (nth 3 ins) 8))))
+         (values (xct-viol c (cat (xcb-where c idx) ": invalid crc32c-rr operands (fail closed)")) st 3 nil)
+         (values c (xcb-set st d (xct-zext (xct-data (list (xcb-reg st d) (xcb-reg st (nth 2 ins)))) 32)) 0 nil)))
+      ((or (not (fx= al (if bsw 2 3))) (not (xav-reg-ok-p d)) (not (fixnump (if bsw 0 (nth 2 ins)))) (fx< (if bsw 0 (nth 2 ins)) 0) (fx> (if bsw 0 (nth 2 ins)) 31))
+       (values (xct-viol c (cat (xcb-where c idx) ": invalid register or rotate immediate out of 0..31 (fail closed)")) st 3 nil))
+      (t (let* ((a (xcb-reg st d)) (st1 (xcb-set st d (xct-mk (xct-s a) 0 0 nil (not (fx= op 207)) (xct-mem-rs a) nil))))
+           (if (or bsw (fx= (fxand (nth 2 ins) 31) 0)) (values c st1 0 nil)
+             (values c (xcb-set-flags st1 (or (at (xcb-flags st) 0) (xct-s a)) nil) 0 nil)))))))
 
 ;; Memory load/store forms (64/32/16/8-bit, indexed, XMM/YMM) and push/pop; enforces exact arity and GPR/XMM separation.
 (def xcb-step-mem ((c xai-cfg-map) st ins (idx i64))
@@ -2134,7 +2133,7 @@
       ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28) (fx= op 263)) (xcb-step-cmp c st ins idx))
       ((or (fx= op 29) (fx= op 30) (fx= op 76) (fx= op 140)) (xcb-step-flag-use c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163 287 288)) (xcb-step-mov c st ins idx))
-      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139 284)) (xcb-step-unary c st ins idx))
+      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139 284 405)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                        (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261 291 292 294 306 307 309 326 327 339 340 342 344 373 388 389 390 391))
        (xcb-step-mem c st ins idx))

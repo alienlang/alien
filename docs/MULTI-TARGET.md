@@ -464,7 +464,11 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 - **`(ffi-crc32c ptr n)`:**
   - **Signature:** `int i64 -> i64`
   - **Cap:** `!ffi`
-  - **Behavior:** Zero-copy Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`), hardware-accelerated on CPUs with detected or statically enabled CRC32 (using software CRC32C otherwise, including `aarch64-apple-ios` with `--minos < 17`); returns unsigned 32-bit CRC32C matching `(bytes-crc32c (ffi-read-str ptr n) 0 n)`.
+  - **Behavior:** Zero-copy Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`), hardware-accelerated on CPUs with detected or statically enabled CRC32 (inline SSE4.2 `crc32q/l/w/b` on x86-64 and ARMv8 `crc32cx/w/h/b` on AArch64 for `<= 64 B`, and software slice-by-4 CRC32C on Wasm32 and whenever hardware CRC32 is absent or disabled, including `aarch64-apple-ios` with `--minos < 17`); returns unsigned 32-bit CRC32C matching `(bytes-crc32c (ffi-read-str ptr n) 0 n)`.
+- **`(ffi-crc32c-update seed ptr n)`:**
+  - **Signature:** `int int i64 -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Seeded streaming zero-copy Castagnoli CRC32C over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, `ptr == 0` traps, `n == 0` returns `seed & 0xffffffff`), taking low-32-bit `seed` (`0` matches `ffi-crc32c`, and chaining `(ffi-crc32c-update (ffi-crc32c-update s ptr k) (ffi-ptr-add ptr k) (- n k))` equals `(ffi-crc32c-update s ptr n)` for all `0 <= k <= n`); uses inline hardware `<= 64 B` and bulk hardware paths on x86-64 and AArch64, and a software slice-by-4 linear-memory loop on Wasm32, with zero-GC TC-free `--lib` leaf support across all three targets.
 - **`(ffi-xxh64 ptr n seed)`:**
   - **Signature:** `int i64 int -> int`
   - **Cap:** `!ffi`
