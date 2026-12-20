@@ -432,7 +432,7 @@ func cmdW2b() {
 // W3a-1T, W3a-8T, W3b-sat
 // ---------------------------------------------------------------------------
 
-func cmdW3a(label string, nProds int, total int64) {
+func cmdW3a(label string, nProds int, total int64, paceNs int64) {
 	perProd := total / int64(nProds)
 	actualTotal := perProd * int64(nProds)
 	// Equal <= 16 MiB total ring byte budget across shards (192 B/slot -> 65536 total slots = ~12.6 MiB <= 16 MiB;
@@ -464,7 +464,16 @@ func cmdW3a(label string, nProds int, total int64) {
 				runtime.Gosched()
 			}
 			base := int64(pid) * perProd
+			var pt0 time.Time
+			if paceNs > 0 {
+				pt0 = time.Now()
+			}
 			for i := int64(0); i < perProd; i++ {
+				if paceNs > 0 && (i&63) == 0 && i > 0 {
+					dl := i * paceNs
+					for time.Since(pt0).Nanoseconds() < dl {
+					}
+				}
 				// Non-blocking drop-on-full producer semantics matching Alien & C++ (no ring-full spin-wait).
 				m := lt.spanEnter("w3.span", 1, true, base+i)
 				lt.spanEnd(m)
@@ -1623,9 +1632,9 @@ func main() {
 	case "w2b":
 		cmdW2b()
 	case "w3a_1t":
-		cmdW3a("w3a_1t", 1, parseArgInt64(2, 1000000))
+		cmdW3a("w3a_1t", 1, parseArgInt64(2, 1000000), parseArgInt64(3, 0))
 	case "w3a_8t":
-		cmdW3a("w3a_8t", 8, parseArgInt64(2, 1000000))
+		cmdW3a("w3a_8t", 8, parseArgInt64(2, 1000000), parseArgInt64(3, 0))
 	case "w3b_sat":
 		cmdW3bSat()
 	case "w4":

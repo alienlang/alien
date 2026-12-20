@@ -432,23 +432,39 @@
       (count-w3-valid (cdr xs) total (if ok (fx+ acc 1) acc)))))
 
 ;; Format one W3a sub-result into JSON, requiring ALL trials to be lossless (valid_trials == total_trials).
-(def- w3-row-json ((trials (list (pair i64 (map str str)))) (runs i64) (total i64)) -> str
+(def- w3-row-json-ex ((trials (list (pair i64 (map str str)))) (runs i64) (total i64) (pace-ns i64)) -> str
   (let* ((med (nth (/ runs 2) trials))
          (m (cdr med))
          (med-ns (car med))
          (dr (res-i64 m "drained" 0))
          (dp (res-i64 m "dropped" 0))
          (vt (count-w3-valid trials total 0))
-         (valid (fx= vt runs)))
+         (valid (fx= vt runs))
+         (pstr (if (fx> pace-ns 0) (cat ",\"pace_ns\":" (str pace-ns)) "")))
     (if valid
       (let ((ns-sp (f64/ (f64 med-ns) (f64 total)))
             (msps (f64/ (f64 total) (f64/ (f64 med-ns) 1000.0))))
-        (cat "{\"valid\":true,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+        (cat "{\"valid\":true,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs) pstr
              ",\"ns_per_span\":" (f2 ns-sp) ",\"m_spans_per_sec\":" (f2 msps)
              ",\"drained\":" (str dr) ",\"dropped\":" (str dp) ",\"lossless\":true}"))
-      (cat "{\"valid\":false,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs)
+      (cat "{\"valid\":false,\"valid_trials\":" (str vt) ",\"total_trials\":" (str runs) pstr
            ",\"ns_per_span\":null,\"m_spans_per_sec\":null"
            ",\"drained\":" (str dr) ",\"dropped\":" (str dp) ",\"lossless\":false}"))))
+
+;; Format one unpaced W3a sub-result into JSON.
+(def- w3-row-json ((trials (list (pair i64 (map str str)))) (runs i64) (total i64)) -> str
+  (w3-row-json-ex trials runs total 0))
+
+;; Sweep candidate per-producer pace_ns values from fastest to slowest, returning the first 100%-lossless tier.
+(def- sweep-w3a-8t ((tag str) (base-cmd (list str)) (paces (list i64)) (runs i64) (total i64))
+  -> (pair i64 (list (pair i64 (map str str)))) (!io !exec)
+  (let* ((p (car paces))
+         (cmd (append base-cmd (list (str p))))
+         (trials (run-trials-i64 (cat tag "-p" (str p)) cmd runs "elapsed_ns" 0 nil))
+         (vt (count-w3-valid trials total 0)))
+    (if (or (fx= vt runs) (null (cdr paces)))
+      (cons p trials)
+      (sweep-w3a-8t tag base-cmd (cdr paces) runs total))))
 
 ;; Format concise console summary for one W3a trial list.
 (def- w3-summary ((trials (list (pair i64 (map str str)))) (runs i64) (total i64)) -> str
@@ -460,10 +476,11 @@
       (cat (f2 (f64/ (f64 (car med)) (f64 total))) " ns/sp")
       (cat "INVALID (" (str vt) "/" (str runs) " valid, med dr=" (str dr) " dp=" (str dp) ")"))))
 
-;; Run W3 (Lossless 1M Sampled-In 1T & 8T + Saturation Drop-on-Full).
+;; Run W3 (Lossless 1M Sampled-In 1T & paced 8T 3a-sweep + Saturation Drop-on-Full).
 (def- bench-w3 ((work str) (runs i64) (ts str) (c1 str) (c-all str) (has-cpp bool) (has-go bool)) -> str (!io !exec)
-  (print "[RUN] W3: Lossless 1M Sampled-In Spans (1T & 8T, <=16 MiB ring, non-blocking) + Saturation Drop-on-Full...")
+  (print "[RUN] W3: Lossless 1M Sampled-In Spans (1T & 8T 3a-sweep, <=16 MiB ring, non-blocking) + Saturation Drop-on-Full...")
   (let* ((tot 1000000)
+         (paces '(240 280 320 360 400 480 560 640))
          (a1t (run-trials-i64 "alien-w3a-1t" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=2" (cat work "/alien_w3_w7") "--" "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil))
          (c1t-j (if has-cpp
                   (let ((ts1 (run-trials-i64 "cpp-w3a-1t" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil)))
@@ -473,14 +490,14 @@
                   (let ((ts1 (run-trials-i64 "go-w3a-1t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=2" (cat work "/go_bench") "w3a_1t" (str tot))) runs "elapsed_ns" 0 nil)))
                     (cons (w3-summary ts1 runs tot) (w3-row-json ts1 runs tot)))
                   (cons "skipped" "\"skipped\"")))
-         (a8t (run-trials-i64 "alien-w3a-8t" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=9" (cat work "/alien_w3_w7") "--" "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil))
+         (a8p (sweep-w3a-8t "alien-w3a-8t" (pin-cmd ts c-all (list "env" "ALIEN_ACR_WORKERS=9" (cat work "/alien_w3_w7") "--" "w3a_8t" (str tot))) paces runs tot))
          (c8t-j (if has-cpp
-                  (let ((ts8 (run-trials-i64 "cpp-w3a-8t" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil)))
-                    (cons (w3-summary ts8 runs tot) (w3-row-json ts8 runs tot)))
+                  (let ((p8 (sweep-w3a-8t "cpp-w3a-8t" (pin-cmd ts c-all (list (cat work "/cpp_bench") "w3a_8t" (str tot))) paces runs tot)))
+                    (cons (cat (w3-summary (cdr p8) runs tot) " (p=" (str (car p8)) ")") (w3-row-json-ex (cdr p8) runs tot (car p8))))
                   (cons "skipped" "\"skipped\"")))
          (g8t-j (if has-go
-                  (let ((ts8 (run-trials-i64 "go-w3a-8t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot))) runs "elapsed_ns" 0 nil)))
-                    (cons (w3-summary ts8 runs tot) (w3-row-json ts8 runs tot)))
+                  (let ((p8 (sweep-w3a-8t "go-w3a-8t" (pin-cmd ts c-all (list "env" "GOMAXPROCS=9" (cat work "/go_bench") "w3a_8t" (str tot))) paces runs tot)))
+                    (cons (cat (w3-summary (cdr p8) runs tot) " (p=" (str (car p8)) ")") (w3-row-json-ex (cdr p8) runs tot (car p8))))
                   (cons "skipped" "\"skipped\"")))
          (asat-ns (f64/ (f64 (car (run-median-i64 "alien-w3b-sat" (pin-cmd ts c1 (list (cat work "/alien_w2_w5") "--" "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
          (csat-j (if has-cpp
@@ -490,12 +507,12 @@
                    (f2 (f64/ (f64 (car (run-median-i64 "go-w3b-sat" (pin-cmd ts c1 (list (cat work "/go_bench") "w3b_sat" (str tot))) runs "elapsed_ns" 0 nil))) (f64 tot)))
                    "\"skipped\"")))
     (print (cat "  W3a-1T  : Alien=" (w3-summary a1t runs tot) "  C++=" (car c1t-j) "  Go=" (car g1t-j)))
-    (print (cat "  W3a-8T  : Alien=" (w3-summary a8t runs tot) "  C++=" (car c8t-j) "  Go=" (car g8t-j)))
+    (print (cat "  W3a-8T  : Alien=" (w3-summary (cdr a8p) runs tot) " (p=" (str (car a8p)) ")  C++=" (car c8t-j) "  Go=" (car g8t-j)))
     (print (cat "  W3b-sat : Alien=" (f2 asat-ns) " ns/sp  C++=" csat-j "  Go=" gsat-j))
     (cat "\"w3\":{\"total_spans\":" (str tot)
          ",\"w3a_1t\":{\"alien\":" (w3-row-json a1t runs tot)
          ",\"cpp\":" (cdr c1t-j) ",\"go\":" (cdr g1t-j) "}"
-         ",\"w3a_8t\":{\"alien\":" (w3-row-json a8t runs tot)
+         ",\"w3a_8t\":{\"alien\":" (w3-row-json-ex (cdr a8p) runs tot (car a8p))
          ",\"cpp\":" (cdr c8t-j) ",\"go\":" (cdr g8t-j) "}"
          ",\"w3b_sat\":{\"alien_ns_span\":" (f2 asat-ns) ",\"cpp_ns_span\":" csat-j ",\"go_ns_span\":" gsat-j "}}")))
 
@@ -763,7 +780,7 @@
                                (f2 (f64/ (f64 (car r)) 100000.0)) " ns")
                           (w7a-row-json ts7 runs)))
                   (cons "skipped" "\"skipped\"")))
-         (a7b (run-trials-i64 "alien-w7b" (pin-cmd ts c-srv (list "env" "ALIEN_ACR_WORKERS=4" (cat work "/alien_w3_w7") "--" "w7b" "10000")) runs "resume_elapsed_ns" 0 nil))
+         (a7b (run-trials-i64 "alien-w7b" (pin-cmd ts c-srv (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=64" (cat work "/alien_w3_w7") "--" "w7b" "10000")) runs "resume_elapsed_ns" 0 nil))
          (c7b-p (if has-cpp
                   (let ((ts7 (run-trials-i64 "cpp-w7b" (pin-cmd ts c-srv (list (cat work "/cpp_bench") "w7b" "10000")) runs "resume_elapsed_ns" 0 nil)))
                     (cons (w7b-summary ts7 runs) (w7b-row-json ts7 runs)))
