@@ -163,8 +163,8 @@
                             (cat " after=" hafter))))))))))))
                 0)))))))
 
-;; Binary32 bit patterns of speech_harness.c's fill_det_pcm: s = s * 1664525 + 1013904223 (mod 2^32),
-;; sample = (float)(((s >> 16) & 1023) - 512) * 0.00125f.
+;; Binary32 bit patterns of deterministic PCM (rt_speech_e2e.aln / rt_speech_a64.aln):
+;; s = s * 1664525 + 1013904223 (mod 2^32), sample = (float)(((s >> 16) & 1023) - 512) * 0.00125f.
 (def- det-pcm-bits ((n i64) (s i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0)
     (reverse acc)
@@ -250,7 +250,7 @@
           1
           (progn (print (cat "[PASS] rt-ffi-e2e speech " (cat w (cat " " v)))) 0))))))
 
-;; vision_harness.c's det_rgb, tightly packed: pixel bytes are the top byte of s = s * 1664525 + 1013904223.
+;; Tightly packed deterministic RGB8 generator (rt_vision_e2e.aln / rt_vision_a64.aln): top byte of LCG.
 (def- det-rgb ((n i64) (s i64) (acc (list str))) -> str
   (if (fx<= n 0)
     (bytes-concat (reverse acc))

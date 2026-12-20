@@ -52,6 +52,8 @@
   (list (cons "harness" (list "tests/ml_mobile/speech_harness.c"))
         (cons "rt-speech" (list "tests/ml_mobile/rt_speech_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "a64-bridge" (list "tests/ml_mobile/mlm_a64_bridge.c"))
+        (cons "a64-aln" (list "tests/ml_mobile/rt_speech_a64.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
@@ -1607,22 +1609,35 @@
                 (c0 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
                 (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
                 (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
+                (alno (cat dir "/a64_sp_aln.o"))
+                (c2b (if (fx= (at c2 0) 0)
+                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                                          "--caps" "ffi,io" "--target" "aarch64-linux"
+                                          "--file" (input-of "a64-aln") "--out-obj" alno) "")
+                       c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
-                            "ext/ml_mobile/ampk_whisper.c" (input-of "harness") (input-of "nolibc")))
-                (c3 (if (fx= (at c2 0) 0)
-                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-DAMPK_SPEECH_A64_FREESTANDING" "-DAMPK_SPEECH_STRONG=1" "-Itests/ml_mobile" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                    (append srcs (list dp i8 fenv "-o" bin))))) "")
-                      c2)))
+                            "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
+                (c3 (if (fx= (at c2b 0) 0)
+                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-DAMPK_A64_BRIDGE_SPEECH" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_NOLIBC_ALIEN_MAIN" "-Itests/ml_mobile" "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                    (append srcs (list alno dp i8 fenv "-o" bin))))) "")
+                      c2b)))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] speech AArch64 build: " (at c3 2))) 1)
              (let* ((wen (cat dir "/whisper_en_f16kv.ampk")) (wmu (cat dir "/whisper_multi_q8kv.ampk")) (vb (cat dir "/vad_biased.ampk"))
-                    (f (fx+ (check-a64-tiers qemu bin "whisper" wen (list "scalar" "neon" "dotprod" "i8mm") sig-en)
-                            (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm") sig-mu)
-                                 (check-a64-tiers qemu bin "vad" vb (list "scalar" "neon" "dotprod" "i8mm") v100)))))
+                    (fp (sh/exec-cmd (list qemu "-cpu" "max" bin "--check-fpcr") ""))
+                    (ffp (if (and (fx= (at fp 0) 0) (not (fx< (string-find (at fp 1) "[PASS] a64-speech-fpcr" 0) 0)))
+                           0
+                           (progn (print-err (cat "[FAIL] a64 speech fpcr check: " (cat (at fp 1) (at fp 2)))) 1)))
+                    (bad (sh/exec-cmd (list qemu "-cpu" "max" bin "bogus" wen "scalar") ""))
+                    (fbad (if (fx= (at bad 0) 2) 0 (progn (print-err (cat "[FAIL] a64 bogus mode expected exit 2, got " (str (at bad 0)))) 1)))
+                    (f (fx+ (fx+ ffp fbad)
+                            (fx+ (check-a64-tiers qemu bin "whisper" wen (list "scalar" "neon" "dotprod" "i8mm") sig-en)
+                                 (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm") sig-mu)
+                                      (check-a64-tiers qemu bin "vad" vb (list "scalar" "neon" "dotprod" "i8mm") v100))))))
                (if (fx= f 0)
                  (if (equal sig-en "")
                    (progn

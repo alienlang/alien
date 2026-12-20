@@ -1,0 +1,151 @@
+;;; tests/ml_mobile/rt_speech_a64.aln -- Pure-Alien freestanding AArch64 Whisper and Silero VAD E2E
+;;; parity driver (linked with nolibc_start.c + mlm_a64_bridge.c under qemu-aarch64).
+;;; Deliberate CLI hardening over the retired C driver: argv[1] must be exact "whisper" or "vad"
+;;; (unrecognized modes exit 2 rather than falling through to VAD).
+
+(import rt_a64_common :as a)
+
+;; Direct AMPK speech C API declarations (ext/ml_mobile/ampk.h).
+(extern-c x-audio-encode "ampk_audio_encode" ((m c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
+(extern-c x-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
+(extern-c x-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)
+
+;; White-box Whisper struct helpers from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_SPEECH).
+(extern-c x-whisper-hdr "a64_whisper_hdr" ((m c-ptr) (use-prev i32) (use-nots i32) (out c-ptr) (cap i32)) -> i32)
+(extern-c x-whisper-mask-hash "a64_whisper_mask_hash" ((m c-ptr) (out8 c-ptr)) -> void)
+
+;; Exact binary32 literal 0.00125f (0x3aa3d70a).
+(def- f32-00125 () -> i64 983815946)
+
+;; Fill n deterministic PCM samples into dst via exact fenv-bracketed binary32 scale 0.00125f.
+(def- fill-det-pcm ((dst int) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((ns (a/lcg32 s))
+           (v (fx- (fxand (fxshr ns 16) 1023) 512)))
+      (ffi-write-i32 dst (fx* i 4) (a/c-scale-f32 v (f32-00125)))
+      (fill-det-pcm dst (fx+ i 1) n ns))))
+
+;; Greedy-decode 4 tokens into dec4; returns true on all AMPK_OK.
+(def- decode4-greedy ((m int) (cfg int) (dec4 int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 4) t)
+    ((fx= (a/c-decode m cfg 0.0 0 1.0 0.0 1.0 0 0 (ffi-ptr-add dec4 (fx* i 4))) 0)
+     (decode4-greedy m cfg dec4 (fx+ i 1)))
+    (t nil)))
+
+;; Run Whisper audio-encode + header prefill + 4 greedy decodes and print exact signature.
+(def- run-whisper ((m int) (pcm int)) -> i64 (!io !ffi)
+  (let* ((aw (a/c-meta32 m 92))
+         (hdr (a/c-guarded 32))
+         (cfg (a/c-guarded 48))
+         (dec4 (a/c-guarded 16))
+         (st (a/c-guarded 128))
+         (v4 (a/c-guarded 4))
+         (h-lg (a/c-guarded 8))
+         (h-kv (a/c-guarded 8))
+         (h-mk (a/c-guarded 8)))
+    (cond
+      ((fx> aw 4096) (progn (print-err "[FAIL] aw > 4096") 1))
+      ((or (= hdr 0) (= cfg 0) (= dec4 0) (= st 0) (= v4 0) (= h-lg 0) (= h-kv 0) (= h-mk 0))
+       (progn (print-err "[FAIL] alloc") 1))
+      ((progn (fill-det-pcm pcm 0 aw 324508639) (not (fx= (x-audio-encode m pcm aw 0) 0)))
+       (progn (print-err "[FAIL] enc") 1))
+      ((let ((nh (x-whisper-hdr m 0 0 hdr 8))) (or (fx<= nh 0) (not (fx= (a/c-prefill m hdr nh) 0))))
+       (progn (print-err "[FAIL] prefill") 1))
+      ((not (fx= (a/c-logits-hash m st v4 h-lg) 0)) (progn (print-err "[FAIL] logits") 1))
+      ((progn (a/c-kv-hash m h-kv) (x-whisper-mask-hash m h-mk) (not (decode4-greedy m cfg dec4 0)))
+       (progn (print-err "[FAIL] dec") 1))
+      (t
+       (let* ((d0 (str (ffi-read-i32 dec4 0)))
+              (d1 (str (ffi-read-i32 dec4 4)))
+              (d2 (str (ffi-read-i32 dec4 8)))
+              (d3 (str (ffi-read-i32 dec4 12)))
+              (p1 (cat "[PASS] a64-whisper sig=" (cat (a/hex64-buf h-lg) (cat ":" (a/hex64-buf h-kv)))))
+              (p2 (cat ":" (cat (a/hex64-buf h-mk) (cat ":" (cat d0 (cat "," (cat d1 (cat "," (cat d2 (cat "," d3)))))))))))
+         (print (cat p1 p2))
+         0)))))
+
+;; Execute 100 Silero VAD steps feeding probability bits into XXH64 state st; returns true on all AMPK_OK.
+(def- vad-100 ((m int) (pcm int) (st int) (bits4 int) (i i64)) -> bool !ffi
+  (if (fx>= i 100)
+    t
+    (let ((seed (fxand (fx+ 2654435769 (fx* i 7919)) 4294967295)))
+      (fill-det-pcm pcm 0 512 seed)
+      (if (fx= (x-vad-step m pcm bits4 0) 0)
+        (progn
+          (a/c-xxh-update st bits4 4)
+          (vad-100 m pcm st bits4 (fx+ i 1)))
+        nil))))
+
+;; Run 100 VAD steps + reset + 100 repeat steps and assert identical XXH64 signature.
+(def- run-vad ((m int) (pcm int)) -> i64 (!io !ffi)
+  (let ((st (a/c-guarded 128))
+        (bits4 (a/c-guarded 4))
+        (h1 (a/c-guarded 8))
+        (h2 (a/c-guarded 8)))
+    (cond
+      ((or (= st 0) (= bits4 0) (= h1 0) (= h2 0)) (progn (print-err "[FAIL] alloc") 1))
+      ((progn (a/c-xxh-init st) (not (vad-100 m pcm st bits4 0))) (progn (print-err "[FAIL] vad") 1))
+      ((progn (a/c-xxh-final st h1) (not (fx= (x-vad-reset m 0) 0))) (progn (print-err "[FAIL] vad reset") 1))
+      ((progn (a/c-xxh-init st) (not (vad-100 m pcm st bits4 0))) (progn (print-err "[FAIL] vad2") 1))
+      ((progn (a/c-xxh-final st h2) (not (a/eq-u64-buf h1 h2))) (progn (print-err "[FAIL] vad repeat") 1))
+      (t (print (cat "[PASS] a64-vad sig=" (a/hex64-buf h1))) 0))))
+
+;; Verify Whisper & VAD PCM golden XXH64 digests under default and hostile FPCR (RZ|FZ) + FPCR restoration.
+(def- run-check-fpcr () -> i64 (!io !ffi)
+  (let* ((pcm (a/c-guarded 2048))
+         (st (a/c-guarded 128))
+         (out8 (a/c-guarded 8))
+         (want-w "4ac72a394015630d")
+         (want-v "86e22d61734b1252")
+         (hostile 29360128))
+    (if (or (= pcm 0) (= st 0) (= out8 0))
+      (progn (print-err "[FAIL] speech fpcr alloc") 1)
+      (let* ((orig (a/c-fpcr-get))
+             (_ (fill-det-pcm pcm 0 512 324508639))
+             (hw-def (a/hash-buf-hex st out8 pcm 2048))
+             (_ (fill-det-pcm pcm 0 512 2654435769))
+             (hv-def (a/hash-buf-hex st out8 pcm 2048))
+             (_ (a/c-fpcr-set hostile))
+             (_ (fill-det-pcm pcm 0 512 324508639))
+             (fpcr-w (a/c-fpcr-get))
+             (hw-rz (a/hash-buf-hex st out8 pcm 2048))
+             (_ (fill-det-pcm pcm 0 512 2654435769))
+             (fpcr-v (a/c-fpcr-get))
+             (hv-rz (a/hash-buf-hex st out8 pcm 2048)))
+        (a/c-fpcr-set orig)
+        (cond
+          ((not (and (equal hw-def want-w) (equal hw-rz want-w)))
+           (progn (print-err (cat "[FAIL] a64 whisper pcm digest " (cat hw-def (cat "/" hw-rz)))) 1))
+          ((not (and (equal hv-def want-v) (equal hv-rz want-v)))
+           (progn (print-err (cat "[FAIL] a64 vad pcm digest " (cat hv-def (cat "/" hv-rz)))) 1))
+          ((not (and (fx= fpcr-w hostile) (fx= fpcr-v hostile)))
+           (progn (print-err "[FAIL] a64 speech FPCR not restored") 1))
+          (t
+           (print (cat "[PASS] a64-speech-fpcr w512=" (cat hw-rz (cat " v512=" (cat hv-rz " fpcr-restored=1")))))
+           0))))))
+
+;; Freestanding AArch64 speech E2E entry point (usage: speech_a64 <whisper|vad> <pkg> <tier> | --check-fpcr).
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (cond
+      ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-fpcr")) (run-check-fpcr))
+      ((not (fx= (len av) 4)) (progn (print-err "usage: speech_a64 <whisper|vad> <pkg> <tier>") 2))
+      (t
+       (let* ((mode (a/nth-str av 1))
+              (pkg (a/nth-str av 2))
+              (tname (a/nth-str av 3))
+              (tr (a/c-find-tier tname))
+              (pcm (a/c-guarded 16384)))
+         (cond
+           ((not (or (equal mode "whisper") (equal mode "vad")))
+            (progn (print-err "usage: speech_a64 <whisper|vad> <pkg> <tier>") 2))
+           ((not (a/c-tier-valid tr tname)) (progn (print-err "[FAIL] unknown tier") 1))
+           ((= pcm 0) (progn (print-err "[FAIL] pcm alloc") 1))
+           (t
+            (let ((m (a/c-open-pkg pkg tr)))
+              (cond
+                ((= m 0) (progn (print-err "[FAIL] a64 open") 1))
+                ((equal mode "whisper") (run-whisper m pcm))
+                (t (run-vad m pcm)))))))))))
