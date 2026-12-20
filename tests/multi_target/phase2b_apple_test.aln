@@ -2481,15 +2481,31 @@
       (let ((e (string-find dis "\n\n" p)))
         (sub dis p (if (fx< e 0) (len dis) e))))))
 
+;; Disassemble one symbol `sym` with relocations (`-d -r`), choosing `--disassemble-symbols=<sym>` first for
+;; `llvm-objdump` (compatible with LLVM 14..24, including Ubuntu 24.04 LLVM 18 which lacks `--disassemble=<sym>`) and
+;; GNU `--disassemble=<sym>` otherwise, with fallback, then slicing the `<sym>:` function body via `p2b-dis-fn-body`.
+(def- p2b-dis-sym-body ((od str) (obj str) (sym str)) -> str (!exec)
+  (let* ((is-llvm (p2b-has-p od "llvm-objdump"))
+         (f1 (cat (if is-llvm "--disassemble-symbols=" "--disassemble=") sym))
+         (f2 (cat (if is-llvm "--disassemble=" "--disassemble-symbols=") sym))
+         (r1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" f1 obj)))
+         (r (if (fx= (nth 0 r1) 0) r1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" f2 obj)))))
+    (if (fx= (nth 0 r) 0) (p2b-dis-fn-body (nth 1 r) sym) "")))
+
 ;; True when relocation-aware objdump (`-d -r`) function body `body` contains a branch/call targeting `sym` (direct
-;; `<sym>` or a branch relocation such as `R_AARCH64_CALL26` / `ARM64_RELOC_BRANCH26` naming exact `sym`).
+;; `<sym>` / `<sym+0x...>` or a branch relocation such as `R_AARCH64_CALL26` / `ARM64_RELOC_BRANCH26` naming exact `sym`).
 (def- p2b-dis-calls-sym-p ((body str) (sym str)) -> bool
   (let ((b (cat body "\n")))
     (or (p2b-has-p b (cat "<" sym ">"))
+        (p2b-has-p b (cat "<" sym "+"))
         (p2b-has-p b (cat "CALL26\t" sym "\n"))
         (p2b-has-p b (cat "CALL26 " sym "\n"))
+        (p2b-has-p b (cat "CALL26\t" sym "+"))
+        (p2b-has-p b (cat "CALL26 " sym "+"))
         (p2b-has-p b (cat "BRANCH26\t" sym "\n"))
-        (p2b-has-p b (cat "BRANCH26 " sym "\n")))))
+        (p2b-has-p b (cat "BRANCH26 " sym "\n"))
+        (p2b-has-p b (cat "BRANCH26\t" sym "+"))
+        (p2b-has-p b (cat "BRANCH26 " sym "+")))))
 
 ;; Pin cross-chunk budgeted private `def-` eligibility on a 4100-def fused `-O2` AArch64 object (each chunk runs
 ;; deterministic 1% AIR-H budgeted selection over its home-chunk candidates plus module-wide pure `def-` leaves):
@@ -2531,10 +2547,14 @@
                        (u1 (p2b-nm-sym-off nm-ls "xfn_1"))
                        (sb (p2b-nm-sym-off nm-ls "xfn_4098"))
                        (hc (p2b-nm-sym-off nm-ls "xfn_4099"))
-                       (dis-o2 (if b-ok (p2b-dis-fn-body (nth 1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" "--disassemble=xfn_4099" obj-e2))) "xfn_4099") ""))
-                       (dis-o1 (if b-ok (p2b-dis-fn-body (nth 1 (p2b-run (list od "-d" "-r" "--no-show-raw-insn" "--disassemble=xfn_4099" obj-e1))) "xfn_4099") "")))
+                       (dis-o2 (if b-ok (p2b-dis-sym-body od obj-e2 "xfn_4099") ""))
+                       (dis-o1 (if b-ok (p2b-dis-sym-body od obj-e1 "xfn_4099") "")))
                   (p2b-check st-b "fused AArch64 -O2 (4100 defs) inlines both cross-chunk xfn_1 (chunk 0) & home-chunk xfn_4098 (chunk 7) into xfn_4099 (-d -r 0 call/reloc; -O1 neg control detects both)"
                     (and b-ok (fx>= ie 0) (fx>= u1 0) (fx< ie u1) (fx>= sb 0) (fx>= hc 0)
+                         (p2b-dis-calls-sym-p "bl 0x7680 <xfn_1>" "xfn_1")
+                         (p2b-dis-calls-sym-p "bl 0x7684 <xfn_1+0x4>" "xfn_1")
+                         (p2b-dis-calls-sym-p "0: R_AARCH64_CALL26\txfn_1+0x0" "xfn_1")
+                         (not (p2b-dis-calls-sym-p "bl 0x7680 <xfn_10>\nbl 0x7684 <xfn_10+0x4>\n0: R_AARCH64_CALL26\txfn_10" "xfn_1"))
                          (p2b-has-p dis-o2 "<xfn_4099>:")
                          (not (p2b-dis-calls-sym-p dis-o2 "xfn_1"))
                          (not (p2b-dis-calls-sym-p dis-o2 "xfn_4098"))
