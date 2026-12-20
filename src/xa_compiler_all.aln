@@ -210706,12 +210706,12 @@ zI U2 ^ !zI0 xA8w
     (let ((mode (xa-be-x64-fsl-pre ir smin 0 0 nil)))
       (if (or (fx= mode 0) (and need388 (not (fx= mode 2)))) ir
         (xa-be-x64-fsl-walk ir smin (if (and need388 (fx= mode 2)) (xa-be-x64-pp-lbl-tails ir (map)) nil) nil nil)))))
-;; Extended entry of `xa-be-x64-peephole-sv-ex`: `no-stk11-p` encodes `no-stk11` (`t`/`'o2-nostk11`) and `-O2` `fsl` (`'o2`/`'o2-nostk11`/`'fsl`).
+;; Extended entry of `xa-be-x64-peephole-sv-ex`: `no-stk11-p` encodes `no-stk11` (`t`/`'o2-nostk11`, also suppressing `fsl`) and `-O2` `fsl` (`'o2`/`'fsl`).
 (def xa-be-x64-peephole-sv-ex2 (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p no-stk11-p)
   (if (null ir-list)
     ir-list
     (let* ((nostk-p (or (eq no-stk11-p t) (eq no-stk11-p 'o2-nostk11)))
-           (fsl-o2-p (or (eq no-stk11-p 'o2) (eq no-stk11-p 'o2-nostk11) (eq no-stk11-p 'fsl)))
+           (fsl-o2-p (and (not nostk-p) (or (eq no-stk11-p 'o2) (eq no-stk11-p 'fsl))))
            (ref0 (if (and has-jtbl-p (not (null cmod-out)))
                    (xa-be-x64-peep-collect-data-lbls (xa-cmod-xcmdata cmod-out)
                      (if (null cmod-in) nil (xa-cmod-xcmdata cmod-in))
