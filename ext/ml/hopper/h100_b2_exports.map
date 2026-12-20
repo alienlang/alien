@@ -1,0 +1,18 @@
+{
+  global:
+    alien_h100_moe_workspace_bytes;
+    alien_h100_moe_gate_dispatch_bf16;
+    alien_h100_moe_permute_bf16;
+    alien_h100_moe_combine_bf16;
+    alien_h100_embed_varlen_fa_bf16;
+    alien_h100_embed_pool_l2norm_bf16;
+    alien_h100_w4a16_gemv_bf16;
+    alien_h100_w4a16_dequant_bf16;
+    alien_h100_w8a16_gemv_bf16;
+    alien_h100_w8a16_dequant_bf16;
+    alien_h100_qkv_rope_d64_bf16;
+    alien_h100_rmsnorm_bf16;
+    alien_h100_add_rmsnorm_bf16;
+  local:
+    *;
+};

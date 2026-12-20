@@ -67,13 +67,19 @@ HEADERS := h100_tma_common.cuh h100_flash_decode_reduce.cuh h100_flash_decode.cu
            h100_fused_swiglu.cuh h100_kv_quant_write.cuh h100_kv_quant_decode.cuh \
            alien_h100_batch1.h
 
-HEADERS_B2 := h100_tma_common.cuh h100_flash_decode_reduce.cuh \
-              h100_moe_gate_dispatch.cuh h100_moe_permute.cuh \
-              h100_embed_varlen.cuh h100_embed_pool_rope.cuh \
-              h100_w4a16_gemv.cuh h100_w8a16_rmsnorm.cuh \
-              alien_h100_batch2.h
+CC ?= cc
+ALIEN ?= ../../../build/alien
+ALIEN_RUN ?= ../../../build/alien-run
+PTXAS ?= ptxas
 
-all: libalien_h100_batch1.so libalien_h100_batch2.so
+B2_ALN_SRCS := h100_b2_common.aln h100_b2_moe.aln h100_b2_moe_perm.aln \
+               h100_b2_embed.aln h100_b2_embed_fa.aln h100_b2_embed_fa_f64.aln \
+               h100_b2_embed_fa_ops.aln h100_b2_embed_rope.aln h100_b2_w4a16.aln \
+               h100_b2_w8a16_rms.aln h100_b2_host_util.aln h100_b2_host.aln
+
+B2_SO ?= libalien_h100_batch2.so
+
+all: libalien_h100_batch1.so $(B2_SO)
 
 libalien_h100_batch1.so: h100_batch1_api.cu $(HEADERS)
 	$(NVCC) $(NVCC_FLAGS) --shared -o $@ h100_batch1_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
@@ -81,11 +87,24 @@ libalien_h100_batch1.so: h100_batch1_api.cu $(HEADERS)
 h100_batch1_sanity: h100_batch1_api.cu $(HEADERS)
 	$(NVCC) $(NVCC_FLAGS) -DALIEN_H100_SANITY_MAIN -o $@ h100_batch1_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
 
-libalien_h100_batch2.so: h100_batch2_api.cu $(HEADERS_B2)
-	$(NVCC) $(NVCC_FLAGS) --shared -o $@ h100_batch2_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
+$(B2_SO): $(B2_ALN_SRCS) h100_cu_driver.c h100_b2_exports.map alien_h100_batch2.h \
+    ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix h100b2_ --lib-dir ../../../lib \
+	  --out-obj $(HOST_BUILD_DIR)/h100_b2_host.o --file h100_b2_host.aln
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -include alien_h100_batch2.h -c h100_cu_driver.c -o $(HOST_BUILD_DIR)/h100_cu_driver.o
+	$(CC) -shared -Wl,--no-undefined -Wl,-z,nodelete -Wl,--version-script=h100_b2_exports.map -o $@ \
+	  $(HOST_BUILD_DIR)/h100_b2_host.o $(HOST_BUILD_DIR)/h100_cu_driver.o -ldl -lpthread -lm $(EXTRA_LDFLAGS)
 
-h100_batch2_sanity: h100_batch2_api.cu $(HEADERS_B2)
-	$(NVCC) $(NVCC_FLAGS) -DALIEN_H100_BATCH2_SANITY_MAIN -o $@ h100_batch2_api.cu $(LIB_FLAGS) $(EXTRA_LDFLAGS)
+h100_batch2_sanity: $(B2_SO) h100_b2_sanity.aln alien_h100_batch2.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(ALIEN) --lib -O2 --strict-c-abi --lib-prefix h100b2san_ --lib-dir ../../../lib \
+	  --out-obj $(HOST_BUILD_DIR)/h100_b2_sanity.o --file h100_b2_sanity.aln
+	printf '#include "alien_h100_batch2.h"\nextern int h100_b2_sanity_main(void);\nint h100_san_call_fa(uint64_t q,uint64_t k,uint64_t v,uint64_t cu,uint64_t o,int b,int hq,int hkv,int d,int tt,int msl,const int64_t *s,float sc,int c,void *st){return alien_h100_embed_varlen_fa_bf16((const uint16_t*)(uintptr_t)q,(const uint16_t*)(uintptr_t)k,(const uint16_t*)(uintptr_t)v,(const int32_t*)(uintptr_t)cu,(uint16_t*)(uintptr_t)o,b,hq,hkv,d,tt,msl,s[0],s[1],s[2],sc,c,st);}\nint main(void){return h100_b2_sanity_main();}\n' \
+	  | $(CC) -std=c11 -O2 -I. -x c - -c -o $(HOST_BUILD_DIR)/h100_b2_san_tramp.o
+	$(CC) -O2 $(HOST_BUILD_DIR)/h100_b2_sanity.o $(HOST_BUILD_DIR)/h100_b2_san_tramp.o $(B2_SO) \
+	  -Wl,-rpath,'$$ORIGIN' $(EXTRA_LDFLAGS) -lcuda -ldl -lpthread -lm -o $@
 
 $(HOST_BUILD_DIR):
 	mkdir -p $(HOST_BUILD_DIR)
@@ -119,23 +138,24 @@ clean:
 	rm -f libalien_h100_batch1.so h100_batch1_sanity libalien_h100_batch2.so h100_batch2_sanity
 	rm -rf $(HOST_BUILD_DIR)
 
-PTXAS ?= ptxas
-ALIEN_RUN ?= ../../../build/alien-run
-
-ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/sh.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln hopper_rmsnorm.aln hopper_ggemm.aln hopper_fa3_ops.aln hopper_fa3.aln hopper_soc.aln emit_hopper_soc_ptx.aln
+ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/sh.aln ../../../lib/ml/cuda_hopper_sm90a_isa.aln hopper_rmsnorm.aln hopper_ggemm.aln hopper_fa3_ops.aln hopper_fa3.aln hopper_soc.aln emit_hopper_soc_ptx.aln $(B2_ALN_SRCS) emit_h100_b2_ptx.aln
 	@set -eu; d=$$(mktemp -d); trap "rm -rf -- \"$$d\"" EXIT; \
 	$(ALIEN_RUN) --lib-dir ../../../lib emit_hopper_soc_ptx.aln --emit-ptx "$$d"; \
-	$(PTXAS) -arch=sm_90a -v "$$d/rms_sm90a.ptx" -o "$$d/rms_sm90a.cubin" 2>"$$d/rms_sm90a.log"; \
-	cat "$$d/rms_sm90a.log"; \
-	test "$$(grep -c "Compiling entry function" "$$d/rms_sm90a.log")" -eq 2; \
-	$(PTXAS) -arch=sm_90a -v "$$d/sm90a.ptx" -o "$$d/sm90a.cubin" 2>"$$d/sm90a.log"; \
-	cat "$$d/sm90a.log"; \
-	test "$$(grep -c "Compiling entry function" "$$d/sm90a.log")" -eq 4; \
-	if grep -hE "bytes stack frame|spill stores|spill loads" "$$d/rms_sm90a.log" "$$d/sm90a.log" | grep -Ev "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$"; then \
-		echo "FATAL: PTX register spill or stack frame detected!" >&2; exit 1; \
-	fi; \
-	test "$$(grep -Ec "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$" "$$d/rms_sm90a.log")" -eq 2; \
-	test "$$(grep -Ec "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$" "$$d/sm90a.log")" -eq 4; \
-	echo "[PASS] Pure-Alien Hopper sm_90a PTX audit: 6/6 entries, 0 spills, 0 stack"
+	$(ALIEN_RUN) --lib-dir ../../../lib emit_h100_b2_ptx.aln --emit-ptx "$$d"; \
+	tot=0; \
+	for pair in rms_sm90a:2 sm90a:4 h100_b2_moe:11 h100_b2_embed:7 h100_b2_w4a16:5 h100_b2_w8a16_rms:7; do \
+		base=$${pair%:*}; want=$${pair#*:}; \
+		$(PTXAS) -arch=sm_90a -v "$$d/$$base.ptx" -o "$$d/$$base.cubin" 2>"$$d/$$base.log"; \
+		cat "$$d/$$base.log"; \
+		got=$$(grep -c "Compiling entry function" "$$d/$$base.log"); \
+		test "$$got" -eq "$$want"; \
+		zcnt=$$(grep -Ec "^[[:space:]]*0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads$$" "$$d/$$base.log"); \
+		scnt=$$(grep -Ec "bytes stack frame|spill stores|spill loads" "$$d/$$base.log"); \
+		test "$$zcnt" -ge "$$want"; \
+		test "$$zcnt" -eq "$$scnt"; \
+		tot=$$((tot + got)); \
+	done; \
+	test "$$tot" -eq 36; \
+	echo "[PASS] Pure-Alien Hopper sm_90a PTX audit: 36/36 entries, 0 spills, 0 stack"
 
 .PHONY: all test-host check-lines ptx-gen clean

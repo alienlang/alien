@@ -1,0 +1,252 @@
+;;; ext/ml/hopper/h100_b2_sanity.aln -- Pure-Alien standalone H100 GPU sanity gate for Batch 2.
+;;;
+;;; Exercises all 13 alien_h100_* C-ABI entrypoints on real CUDA GPU memory (via libcuda.so.1)
+;;; with packed buffers and verified numeric outputs: MoE (E=8/256, G_hist>256, aux_loss, alias),
+;;; Embed (Varlen FA D=64/128 causal+non-causal, bad cu_seqlens NaN, B=1025 prepass, Pool+L2Norm, QKV+RoPE D=64),
+;;; W4A16 (M=1/2/3/35, odd N=33 packed 2B offset, [2^25,1,1,-2^25]->2.0 cancellation, dequant),
+;;; W8A16 (M=1/2/16/20, K=16/384 odd N=17 tails, dequant), and RMSNorm / AddRMSNorm (in-place).
+
+(extern-c c-exit "exit" ((code i32)) -> i32)
+(extern-c cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+(extern-c cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+(extern-c cu-ctx-sync "cuCtxSynchronize" () -> i32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (bytes u64)) -> i32)
+(extern-c cu-free "cuMemFree_v2" ((dptr u64)) -> i32)
+(extern-c cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (bytes u64)) -> i32)
+(extern-c cu-dtoh "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (bytes u64)) -> i32)
+(extern-c cu-memset "cuMemsetD8_v2" ((dst u64) (val u32) (bytes u64)) -> i32)
+
+(extern-c b2-ws "alien_h100_moe_workspace_bytes" ((n i32) (e i32) (k i32)) -> u64)
+(extern-c b2-moe-gd "alien_h100_moe_gate_dispatch_bf16"
+  ((lg u64) (n i32) (e i32) (k i32) (ti u64) (tw u64) (cnt u64) (off u64)
+   (sm u64) (aux u64) (ws u64) (wsb u64) (st c-ptr)) -> i32)
+(extern-c b2-moe-p "alien_h100_moe_permute_bf16"
+  ((x u64) (sm u64) (tw u64) (xp u64) (wp u64) (n i32) (d i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-moe-c "alien_h100_moe_combine_bf16"
+  ((yp u64) (sm u64) (tw u64) (yo u64) (n i32) (d i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-fa "h100_san_call_fa"
+  ((q u64) (k u64) (v u64) (cu u64) (o u64) (b i32) (hq i32) (hkv i32) (d i32) (tt i32) (msl i32)
+   (st3 c-ptr) (sc f32) (caus i32) (st c-ptr)) -> i32)
+(extern-c b2-pool "alien_h100_embed_pool_l2norm_bf16"
+  ((h u64) (cu u64) (y u64) (b i32) (d i32) (tt i32) (mode i32) (eps f32) (st c-ptr)) -> i32)
+(extern-c b2-w4g "alien_h100_w4a16_gemv_bf16"
+  ((x u64) (wq u64) (sc u64) (y u64) (m i32) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-w4d "alien_h100_w4a16_dequant_bf16"
+  ((wq u64) (sc u64) (w u64) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-w8g "alien_h100_w8a16_gemv_bf16"
+  ((x u64) (w u64) (sc u64) (y u64) (m i32) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-w8d "alien_h100_w8a16_dequant_bf16"
+  ((w u64) (sc u64) (wb u64) (n i32) (k i32) (st c-ptr)) -> i32)
+(extern-c b2-rope "alien_h100_qkv_rope_d64_bf16"
+  ((qkv u64) (cs u64) (sn u64) (pos u64) (qo u64) (ko u64) (vo u64)
+   (nt i32) (hq i32) (hkv i32) (mp i32) (st c-ptr)) -> i32)
+(extern-c b2-rms "alien_h100_rmsnorm_bf16"
+  ((x u64) (w u64) (y u64) (m i32) (d i32) (eps f32) (st c-ptr)) -> i32)
+(extern-c b2-arms "alien_h100_add_rmsnorm_bf16"
+  ((x u64) (r u64) (w u64) (y u64) (m i32) (d i32) (eps f32) (st c-ptr)) -> i32)
+
+;; Asserts cond or exits with error code 1.
+(def- ok! ((msg str) (cond bool)) -> i64 (!io !ffi)
+  (if cond 0 (progn (print (cat "FAIL: " msg)) (c-exit 1) 1)))
+
+;; Allocates bytes of device memory via cuMemAlloc_v2.
+(def- dalloc ((bytes i64)) -> int (!io !ffi)
+  (let* ((p (ffi-alloc-buf 8))
+         (rc (cu-alloc p bytes))
+         (dp (ffi-read-u64 p 0)))
+    (ffi-free-buf p 8)
+    (ok! "cuMemAlloc_v2" (and (fx= rc 0) (not (= dp 0))))
+    dp))
+
+;; Allocates device buffer filled with count copies of u16 value v.
+(def- dalloc-u16 ((n i64) (v i64)) -> int (!io !ffi)
+  (let* ((nb (fx* n 2))
+         (hb (ffi-alloc-buf nb))
+         (dp (dalloc nb)))
+    (fill-u16 hb 0 n v)
+    (ok! "htod u16" (fx= (cu-htod dp hb nb) 0))
+    (ffi-free-buf hb nb)
+    dp))
+
+;; Writes one little-endian u16 into host buffer hb at byte offset off.
+(def- put-u16! ((hb int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 hb off (fxand v 255))
+  (ffi-write-u8 hb (fx+ off 1) (fxand (fxshr v 8) 255))
+  0)
+
+;; Fills n u16 slots in host buffer hb with v.
+(def- fill-u16 ((hb int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put-u16! hb (fx* i 2) v) (fill-u16 hb (fx+ i 1) n v))))
+
+;; Allocates device buffer filled with count copies of i32 value v.
+(def- dalloc-i32 ((n i64) (v i64)) -> int (!io !ffi)
+  (let* ((nb (fx* n 4))
+         (hb (ffi-alloc-buf nb))
+         (dp (dalloc nb)))
+    (fill-i32 hb 0 n v)
+    (ok! "htod i32" (fx= (cu-htod dp hb nb) 0))
+    (ffi-free-buf hb nb)
+    dp))
+
+;; Fills n i32 slots in host buffer hb with v.
+(def- fill-i32 ((hb int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 hb (fx* i 4) v) (fill-i32 hb (fx+ i 1) n v))))
+
+;; Reads one u16 from device address dp + off*2 after cuCtxSynchronize.
+(def- dread-u16 ((dp int) (off i64)) -> i64 (!io !ffi)
+  (ok! "sync u16" (fx= (cu-ctx-sync) 0))
+  (let* ((hb (ffi-alloc-buf 4))
+         (rc (cu-dtoh hb (+ dp (fx* off 2)) 2))
+         (v (fx+ (ffi-read-u8 hb 0) (fxshl (ffi-read-u8 hb 1) 8))))
+    (ffi-free-buf hb 4)
+    (ok! "dtoh u16" (fx= rc 0))
+    v))
+
+;; Reads one i32 from device address dp + off*4 after cuCtxSynchronize.
+(def- dread-i32 ((dp int) (off i64)) -> i64 (!io !ffi)
+  (ok! "sync i32" (fx= (cu-ctx-sync) 0))
+  (let* ((hb (ffi-alloc-buf 4))
+         (rc (cu-dtoh hb (+ dp (fx* off 4)) 4))
+         (v (ffi-read-i32 hb 0)))
+    (ffi-free-buf hb 4)
+    (ok! "dtoh i32" (fx= rc 0))
+    v))
+
+;; Reads one f32 from device address dp + off*4 after cuCtxSynchronize.
+(def- dread-f32 ((dp int) (off i64)) -> f64 (!io !ffi)
+  (ok! "sync f32" (fx= (cu-ctx-sync) 0))
+  (let* ((hb (ffi-alloc-buf 4))
+         (rc (cu-dtoh hb (+ dp (fx* off 4)) 4))
+         (v (ffi-read-f32 hb 0)))
+    (ffi-free-buf hb 4)
+    (ok! "dtoh f32" (fx= rc 0))
+    v))
+
+;; Runs MoE sanity: E=8 (with aux_loss, permute, combine, alias -3), E=256 sentinel, G_hist>256.
+(def- test-moe () -> i64 (!io !ffi)
+  (let* ((ws1 (b2-ws 256 8 2)) (d-lg (dalloc-u16 2048 16256))
+         (d-ti (dalloc 2048)) (d-tw (dalloc 2048)) (d-cnt (dalloc 32)) (d-off (dalloc 36))
+         (d-sm (dalloc 2048)) (d-aux (dalloc 4)) (d-ws (dalloc ws1))
+         (d-x (dalloc-u16 16384 16384)) (d-xp (dalloc 65536)) (d-wp (dalloc 2048)) (d-yo (dalloc 32768)))
+    (ok! "moe gd E=8" (fx= (b2-moe-gd d-lg 256 8 2 d-ti d-tw d-cnt d-off d-sm d-aux d-ws ws1 0) 0))
+    (ok! "moe offs[8]==512" (fx= (dread-i32 d-off 8) 512))
+    (ok! "moe aux finite>0" (f64> (dread-f32 d-aux 0) 0.0))
+    (ok! "moe perm" (fx= (b2-moe-p d-x d-sm d-tw d-xp d-wp 256 64 2 0) 0))
+    (ok! "moe comb" (fx= (b2-moe-c d-xp d-sm d-tw d-yo 256 64 2 0) 0))
+    (ok! "moe Yo[0]==2.0 (0x4000)" (fx= (dread-u16 d-yo 0) 16384))
+    (ok! "moe alias -3" (fx= (b2-moe-c d-xp d-sm d-tw d-xp 256 64 2 0) -3))
+    (cu-free d-lg) (cu-free d-ti) (cu-free d-tw) (cu-free d-cnt) (cu-free d-off)
+    (cu-free d-sm) (cu-free d-aux) (cu-free d-ws) (cu-free d-x) (cu-free d-xp) (cu-free d-wp) (cu-free d-yo))
+  (let* ((ws2 (b2-ws 16 256 2)) (d-lg (dalloc-u16 4096 16256))
+         (d-ti (dalloc 128)) (d-tw (dalloc 128)) (d-cnt (dalloc 1024)) (d-off (dalloc 1028))
+         (d-sm (dalloc 128)) (d-ws (dalloc ws2)))
+    (ok! "moe E=256" (fx= (b2-moe-gd d-lg 16 256 2 d-ti d-tw d-cnt d-off d-sm 0 d-ws ws2 0) 0))
+    (ok! "moe E=256 offs[256]==32" (fx= (dread-i32 d-off 256) 32))
+    (cu-free d-lg) (cu-free d-ti) (cu-free d-tw) (cu-free d-cnt) (cu-free d-off) (cu-free d-sm) (cu-free d-ws))
+  (let* ((ws3 (b2-ws 10000 16 8)) (d-lg (dalloc-u16 160000 16256))
+         (d-ti (dalloc 320000)) (d-tw (dalloc 320000)) (d-cnt (dalloc 64)) (d-off (dalloc 68))
+         (d-sm (dalloc 320000)) (d-ws (dalloc ws3)))
+    (ok! "moe G_hist>256" (fx= (b2-moe-gd d-lg 10000 16 8 d-ti d-tw d-cnt d-off d-sm 0 d-ws ws3 0) 0))
+    (ok! "moe G_hist>256 offs[16]==80000" (fx= (dread-i32 d-off 16) 80000))
+    (cu-free d-lg) (cu-free d-ti) (cu-free d-tw) (cu-free d-cnt) (cu-free d-off) (cu-free d-sm) (cu-free d-ws))
+  0)
+
+;; Writes sequential i32 values 0..n into host buffer hb.
+(def- fill-iota ((hb int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx> i n) 0 (progn (ffi-write-i32 hb (fx* i 4) i) (fill-iota hb (fx+ i 1) n))))
+
+;; Runs Embed sanity: Varlen FA D=64/128, invalid cu_seqlens NaN, B=1025 prepass, Pool+L2Norm, QKV+RoPE D=64.
+(def- test-embed () -> i64 (!io !ffi)
+  (let* ((hc (ffi-alloc-buf 12)) (st3 (ffi-alloc-buf 24)) (d-cu (dalloc 12)) (d-bad (dalloc 12))
+         (d-q (dalloc-u16 32768 16256)) (d-k (dalloc-u16 32768 16256))
+         (d-v (dalloc-u16 32768 16256)) (d-o (dalloc 65536)))
+    (ffi-write-i64 st3 0 0) (ffi-write-i64 st3 8 0) (ffi-write-i64 st3 16 0)
+    (ffi-write-i32 hc 0 0) (ffi-write-i32 hc 4 32) (ffi-write-i32 hc 8 64)
+    (ok! "htod cu" (fx= (cu-htod d-cu hc 12) 0))
+    (ffi-write-i32 hc 0 0) (ffi-write-i32 hc 4 50) (ffi-write-i32 hc 8 40)
+    (ok! "htod bad cu" (fx= (cu-htod d-bad hc 12) 0))
+    (ffi-free-buf hc 12)
+    (ok! "fa D=64" (fx= (b2-fa d-q d-k d-v d-cu d-o 2 4 4 64 64 32 st3 0.125 1 0) 0))
+    (ok! "fa D=64 O[0]==1.0" (fx= (dread-u16 d-o 0) 16256))
+    (ok! "fa D=128" (fx= (b2-fa d-q d-k d-v d-cu d-o 2 4 4 128 64 32 st3 0.088388 0 0) 0))
+    (ok! "fa D=128 O[0]==1.0" (fx= (dread-u16 d-o 0) 16256))
+    (ok! "fa D=128 causal" (fx= (b2-fa d-q d-k d-v d-cu d-o 2 4 4 128 64 32 st3 0.088388 1 0) 0))
+    (ok! "fa D=128 causal O[0]==1.0" (fx= (dread-u16 d-o 0) 16256))
+    (ok! "fa bad cu" (fx= (b2-fa d-q d-k d-v d-bad d-o 2 4 4 64 64 32 st3 0.125 0 0) 0))
+    (ok! "fa bad cu -> BF16 NaN (0x7FC0)" (fx= (dread-u16 d-o 0) 32704))
+    (ok! "fa alias -3" (fx= (b2-fa d-q d-k d-v d-cu d-q 2 4 4 64 64 32 st3 0.125 0 0) -3))
+    (ok! "pool mode 1" (fx= (b2-pool d-q d-cu d-o 2 64 64 1 1e-6 0) 0))
+    (ok! "pool L2Norm 1/sqrt(64)=0.125 (0x3E00)" (fx= (dread-u16 d-o 0) 15872))
+    (cu-free d-cu) (cu-free d-bad) (cu-free d-q) (cu-free d-k) (cu-free d-v) (cu-free d-o)
+    (let* ((hb (ffi-alloc-buf 4104)) (d-cb (dalloc 4104)) (d-qb (dalloc-u16 131200 16256)) (d-ob (dalloc 262400)))
+      (fill-iota hb 0 1025) (ok! "htod b1025" (fx= (cu-htod d-cb hb 4104) 0)) (ffi-free-buf hb 4104)
+      (ok! "fa B=1025" (fx= (b2-fa d-qb d-qb d-qb d-cb d-ob 1025 2 2 64 1025 1 st3 0.125 0 0) 0))
+      (ok! "fa B=1025 O[0]==1.0" (fx= (dread-u16 d-ob 0) 16256))
+      (cu-free d-cb) (cu-free d-qb) (cu-free d-ob))
+    (ffi-free-buf st3 24))
+  (let* ((d-qkv (dalloc-u16 16384 16256)) (d-cs (dalloc-i32 512 1065353216)) (d-sn (dalloc-i32 512 0))
+         (d-pos (dalloc-i32 16 0)) (d-qo (dalloc 16384)) (d-ko (dalloc 8192)) (d-vo (dalloc 8192)))
+    (ok! "qkv_rope_d64" (fx= (b2-rope d-qkv d-cs d-sn d-pos d-qo d-ko d-vo 16 8 4 16 0) 0))
+    (ok! "rope Q==1.0, K==1.0, V==1.0"
+         (and (fx= (dread-u16 d-qo 0) 16256) (fx= (dread-u16 d-ko 0) 16256) (fx= (dread-u16 d-vo 0) 16256)))
+    (cu-free d-qkv) (cu-free d-cs) (cu-free d-sn) (cu-free d-pos) (cu-free d-qo) (cu-free d-ko) (cu-free d-vo))
+  0)
+
+;; Runs W4A16, W8A16, and RMSNorm/AddRMSNorm sanity with packed odd-N 2B-aligned and cancellation witness.
+(def- test-quant-rms () -> i64 (!io !ffi)
+  (let* ((d-x (dalloc-u16 4480 16256)) (d-wq (dalloc-i32 528 -1717986919))
+         (d-sc (dalloc-u16 33 16256)) (d-y (dalloc 2560)) (d-wb (dalloc 8448)))
+    (ok! "w4 M=1" (fx= (b2-w4g d-x d-wq d-sc d-y 1 33 128 0) 0))
+    (ok! "w4 M=1 Y[0]==128.0 (0x4300)" (fx= (dread-u16 d-y 0) 17152))
+    (ok! "w4 M=2" (fx= (b2-w4g d-x d-wq d-sc d-y 2 33 128 0) 0))
+    (ok! "w4 M=3 odd N=33 packed 2B-aligned (+2)" (fx= (b2-w4g d-x d-wq d-sc (+ d-y 2) 3 33 128 0) 0))
+    (ok! "w4 M=3 packed Y[2,32]==128.0" (fx= (dread-u16 (+ d-y 2) 98) 17152))
+    (ok! "w4 M=35" (fx= (b2-w4g d-x d-wq d-sc d-y 35 33 128 0) 0))
+    (ok! "w4 dequant" (fx= (b2-w4d d-wq d-sc d-wb 33 128 0) 0))
+    (ok! "w4 dequant W[0]==1.0" (fx= (dread-u16 d-wb 0) 16256))
+    (let ((hx (ffi-alloc-buf 256)))
+      (fill-u16 hx 0 128 0)
+      (put-u16! hx 0 19456) (put-u16! hx 16 16256)
+      (put-u16! hx 18 16256) (put-u16! hx 20 52224)
+      (ok! "htod cancel" (fx= (cu-htod d-x hx 256) 0)) (ffi-free-buf hx 256)
+      (ok! "w4 cancel" (fx= (b2-w4g d-x d-wq d-sc d-y 1 1 128 0) 0))
+      (ok! "w4 pairwise [2^25,1,1,-2^25]->2.0 (0x4000)" (fx= (dread-u16 d-y 0) 16384)))
+    (cu-free d-x) (cu-free d-wq) (cu-free d-sc) (cu-free d-y) (cu-free d-wb))
+  (let* ((d-x (dalloc-u16 7680 16256)) (d-w (dalloc 6528))
+         (d-sc (dalloc-u16 17 16256)) (d-y (dalloc 1024)) (d-wb (dalloc 13056)))
+    (ok! "memset w8=1" (fx= (cu-memset d-w 1 6528) 0))
+    (ok! "w8 K=16 M=1" (fx= (b2-w8g d-x d-w d-sc d-y 1 17 16 0) 0))
+    (ok! "w8 K=16 Y[0]==16.0 (0x4180)" (fx= (dread-u16 d-y 0) 16768))
+    (ok! "w8 K=384 M=2" (fx= (b2-w8g d-x d-w d-sc d-y 2 17 384 0) 0))
+    (ok! "w8 K=384 M=16 odd N=17" (fx= (b2-w8g d-x d-w d-sc d-y 16 17 384 0) 0))
+    (ok! "w8 K=384 Y[15,16]==384.0 (0x43C0)" (fx= (dread-u16 d-y 271) 17344))
+    (ok! "w8 K=384 M=20" (fx= (b2-w8g d-x d-w d-sc d-y 20 17 384 0) 0))
+    (ok! "w8 K=384 M=20 Y[19,16]==384.0" (fx= (dread-u16 d-y 339) 17344))
+    (ok! "w8 dequant" (fx= (b2-w8d d-w d-sc d-wb 17 384 0) 0))
+    (ok! "w8 dequant W[0]==1.0" (fx= (dread-u16 d-wb 0) 16256))
+    (cu-free d-x) (cu-free d-w) (cu-free d-sc) (cu-free d-y) (cu-free d-wb))
+  (let* ((d-x (dalloc-u16 512 16384)) (d-r (dalloc-u16 512 16256))
+         (d-w (dalloc-u16 64 16256)) (d-y (dalloc 1024)))
+    (ok! "rmsnorm in-place" (fx= (b2-rms d-x d-w d-x 8 64 1e-6 0) 0))
+    (ok! "rmsnorm Y[0]==1.0" (fx= (dread-u16 d-x 0) 16256))
+    (ok! "add_rmsnorm" (fx= (b2-arms d-x d-r d-w d-y 8 64 1e-6 0) 0))
+    (ok! "add_rmsnorm X_inout==2.0, Y==1.0"
+         (and (fx= (dread-u16 d-x 0) 16384) (fx= (dread-u16 d-y 0) 16256)))
+    (cu-free d-x) (cu-free d-r) (cu-free d-w) (cu-free d-y))
+  0)
+
+;; Entrypoint for standalone Pure-Alien H100 Batch 2 GPU sanity binary.
+(def b2-sanity-main () -> i64 (!io !ffi)
+  (let ((cp (ffi-alloc-buf 8)))
+    (ok! "cuInit" (fx= (cu-init 0) 0))
+    (ok! "cuDevicePrimaryCtxRetain" (fx= (cu-prim-ret cp 0) 0))
+    (ok! "cuCtxPushCurrent_v2" (fx= (cu-ctx-push (ffi-read-u64 cp 0)) 0))
+    (ffi-free-buf cp 8))
+  (test-moe)
+  (test-embed)
+  (test-quant-rms)
+  (print "H100_BATCH2_SANITY_PASS (13/13 exports, Pure-Alien GPU gate)")
+  0)
+
+(export-c "h100_b2_sanity_main" b2-sanity-main () -> i32)
