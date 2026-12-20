@@ -1,0 +1,436 @@
+;;; tests/ml_mobile/rt_metal_host_abi.aln -- Shared C-ABI bindings, verified LP64 struct writers,
+;;; callback hooks, and helper oracles for the pure-Alien Metal host test suite.
+
+(module rt_metal_host_abi
+  (import rt_ffi_common :as fc)
+
+  (export
+    ;; Public + Metal C-ABI wrappers
+    open-path open-fd open-reader budget-reader close-model prefill append-tok sample-tok reset-model
+    logits-ptr metal-active-profile metal-open-stats-get metal-plan-eligible metal-qual-table
+    metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
+    set-footprint-hook set-avail-hook set-cgroup-hook ledger-totals
+    ;; Constants
+    k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
+    k-w-copy k-w-map k-be-auto k-be-cpu k-be-mtl-pref k-be-mtl-req
+    k-pol-any k-pol-strict k-prof-none k-prof-strict k-prof-ftz
+    k-ftz-tiny-before k-ftz-sign-signed
+    k-fam-a8 k-fam-a9 k-cmd-none k-cmd-step k-cmd-sample k-pipe-cnt
+    k-msl-lo k-msl-hi k-rej-ok k-rej-not-text k-rej-ios-mac k-rej-unqual-dev
+    k-rej-unqual-os k-rej-msl-hash k-rej-no-allow k-rej-budget k-rej-matrix-dt
+    k-rej-env-p k-rej-max-buf k-rej-probe k-rej-footprint k-rej-policy
+    k-rej-bad-profile k-rej-dev-bind
+    ;; String pool & test-state helpers
+    make-str-pool free-str-pool sp-get make-create-box reset-create-box get-create-calls
+    make-fp-box write-fp-box get-fp-idx make-avail-box set-fp-hook set-fp-fail-hook
+    set-avail-box set-cgroup-box reset-all-hooks default-metal-allow
+    ;; Struct builders & shared test oracles
+    write-generous-env write-qual-entry write-override-env write-open-opts-mtl
+    budget-for-path check-ledger-eq check-strict-open-result fail-msg)
+
+  (extern-c c-open-path "ampk_open_path" ((p c-str) (o c-ptr) (out c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-open-fd "ampk_open_fd" ((fd i32) (o c-ptr) (out c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (o c-ptr) (out c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-budget "ampk_budget" ((rd c-ptr) (o c-ptr) (out c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (e c-ptr)) -> i32)
+  (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (e c-ptr)) -> i32)
+  (extern-c c-sample "ampk_sample" ((m c-ptr) (sp c-ptr) (out c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-reset "ampk_reset" ((m c-ptr) (keep i32) (e c-ptr)) -> i32)
+  (extern-c c-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
+  (extern-c c-mtl-active-prof "ampk_metal_active_profile" ((m c-ptr)) -> u32)
+  (extern-c c-mtl-stats-get "ampk_metal_open_stats_get" ((m c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-mtl-plan-elig "ampk_metal_plan_eligible" ((m c-ptr) (env c-ptr) (dem c-ptr) (rej c-ptr)) -> i32)
+  (extern-c c-mtl-qual-table "ampk_metal_qual_table" ((out-cnt c-ptr)) -> c-ptr)
+  (extern-c c-mtl-qual-table-valid "ampk_metal_qual_table_valid" ((tab c-ptr) (cnt u64)) -> i32)
+  (extern-c c-mtl-set-env "ampk_metal_test_set_env_hook" ((env c-ptr)) -> void)
+  (extern-c c-mtl-set-max-buf "ampk_metal_test_set_max_buf_hook" ((sz u64)) -> void)
+  (extern-c c-mtl-set-cmd-err "ampk_metal_test_set_cmd_err_hook" ((mask u32) (one-shot i32)) -> void)
+  (extern-c c-mtl-set-create-cb "ampk_metal_test_set_create_cb" ((cb c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-mtl-set-fp-hook "ampk_metal_test_set_footprint_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-set-avail-hook "ampk_test_set_avail_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-set-cgroup-hook "ampk_test_set_cgroup_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-b c-ptr) (out-cg c-ptr)) -> void)
+
+  ;; AMPK_OK status code.
+  (def k-ok () -> i64 0)
+  ;; AMPK_ERR_ARG status code.
+  (def k-err-arg () -> i64 1)
+  ;; AMPK_ERR_FORMAT status code.
+  (def k-err-format () -> i64 2)
+  ;; AMPK_ERR_MEMORY status code.
+  (def k-err-memory () -> i64 3)
+  ;; AMPK_ERR_UNSUPPORTED status code.
+  (def k-err-unsup () -> i64 4)
+  ;; AMPK_ERR_BACKEND status code.
+  (def k-err-backend () -> i64 8)
+  ;; AMPK_WEIGHTS_COPY mode.
+  (def k-w-copy () -> i64 0)
+  ;; AMPK_WEIGHTS_MAP mode.
+  (def k-w-map () -> i64 1)
+  ;; AMPK_BACKEND_AUTO selector.
+  (def k-be-auto () -> i64 0)
+  ;; AMPK_BACKEND_CPU selector.
+  (def k-be-cpu () -> i64 1)
+  ;; AMPK_BACKEND_METAL_PREFERRED selector.
+  (def k-be-mtl-pref () -> i64 2)
+  ;; AMPK_BACKEND_METAL_REQUIRED selector.
+  (def k-be-mtl-req () -> i64 3)
+  ;; AMPK_METAL_POLICY_ANY policy.
+  (def k-pol-any () -> i64 0)
+  ;; AMPK_METAL_POLICY_STRICT_ONLY policy.
+  (def k-pol-strict () -> i64 1)
+  ;; AMPK_MTL_PROF_NONE active profile.
+  (def k-prof-none () -> i64 0)
+  ;; AMPK_MTL_PROF_STRICT active profile.
+  (def k-prof-strict () -> i64 1)
+  ;; AMPK_MTL_PROF_FTZ_V1 active profile.
+  (def k-prof-ftz () -> i64 2)
+  ;; AMPK_FTZ_TINY_BEFORE_ROUNDING tininess rule.
+  (def k-ftz-tiny-before () -> i64 0)
+  ;; AMPK_FTZ_SIGN_SIGNED zero-sign rule.
+  (def k-ftz-sign-signed () -> i64 1)
+  ;; AMPK_MTL_FAMILY_APPLE8 GPU family enum.
+  (def k-fam-a8 () -> i64 1008)
+  ;; AMPK_MTL_FAMILY_APPLE9 GPU family enum.
+  (def k-fam-a9 () -> i64 1009)
+  ;; AMPK_MTL_CMD_ERR_NONE command-buffer fault mode.
+  (def k-cmd-none () -> i64 0)
+  ;; AMPK_MTL_CMD_ERR_STEP command-buffer fault mode.
+  (def k-cmd-step () -> i64 1)
+  ;; AMPK_MTL_CMD_ERR_SAMPLE command-buffer fault mode.
+  (def k-cmd-sample () -> i64 2)
+  ;; AMPK_MTL_PIPELINE_COUNT pipeline table length.
+  (def k-pipe-cnt () -> i64 12)
+  ;; Low 32 bits of AMPK_METAL_MSL_XXH64 (0xfe531c1c59f8b074ULL, split for 61-bit signed fixnums).
+  (def k-msl-lo () -> i64 1509470324)
+  ;; High 32 bits of AMPK_METAL_MSL_XXH64 (0xfe531c1c59f8b074ULL, split for 61-bit signed fixnums).
+  (def k-msl-hi () -> i64 4266859548)
+  ;; AMPK_MTL_OK qualification status.
+  (def k-rej-ok () -> i64 0)
+  ;; AMPK_MTL_REJ_NOT_TEXT rejection code.
+  (def k-rej-not-text () -> i64 1)
+  ;; AMPK_MTL_REJ_IOS_ON_MAC rejection code.
+  (def k-rej-ios-mac () -> i64 2)
+  ;; AMPK_MTL_REJ_UNQUALIFIED_DEVICE rejection code.
+  (def k-rej-unqual-dev () -> i64 3)
+  ;; AMPK_MTL_REJ_UNQUALIFIED_OS rejection code.
+  (def k-rej-unqual-os () -> i64 4)
+  ;; AMPK_MTL_REJ_MSL_HASH rejection code.
+  (def k-rej-msl-hash () -> i64 5)
+  ;; AMPK_MTL_REJ_NO_ALLOWANCE rejection code.
+  (def k-rej-no-allow () -> i64 6)
+  ;; AMPK_MTL_REJ_BUDGET rejection code.
+  (def k-rej-budget () -> i64 7)
+  ;; AMPK_MTL_REJ_MATRIX_DTYPE rejection code.
+  (def k-rej-matrix-dt () -> i64 9)
+  ;; AMPK_MTL_REJ_ENV_P rejection code (base of contiguous envelope codes 11..19).
+  (def k-rej-env-p () -> i64 11)
+  ;; AMPK_MTL_REJ_MAX_BUF_LEN rejection code.
+  (def k-rej-max-buf () -> i64 21)
+  ;; AMPK_MTL_REJ_PROBE rejection code.
+  (def k-rej-probe () -> i64 26)
+  ;; AMPK_MTL_REJ_FOOTPRINT rejection code.
+  (def k-rej-footprint () -> i64 27)
+  ;; AMPK_MTL_REJ_POLICY rejection code.
+  (def k-rej-policy () -> i64 28)
+  ;; AMPK_MTL_REJ_BAD_PROFILE rejection code.
+  (def k-rej-bad-profile () -> i64 29)
+  ;; AMPK_MTL_REJ_DEVICE_BIND rejection code.
+  (def k-rej-dev-bind () -> i64 30)
+
+  ;; Open a model package by filesystem path.
+  (def open-path ((p str) (o int) (out int) (e int)) -> i64 (!ffi) (c-open-path p o out e))
+  ;; Open a model package by POSIX file descriptor.
+  (def open-fd ((fd i64) (o int) (out int) (e int)) -> i64 (!ffi) (c-open-fd fd o out e))
+  ;; Open a model package via an ampk_reader callback table.
+  (def open-reader ((rd int) (o int) (out int) (e int)) -> i64 (!ffi) (c-open-reader rd o out e))
+  ;; Compute admission budget via an ampk_reader callback table.
+  (def budget-reader ((rd int) (o int) (out int) (e int)) -> i64 (!ffi) (c-budget rd o out e))
+  ;; Close an open ampk_model handle if non-null.
+  (def close-model ((m int)) -> i64 (!ffi) (fc/close-model m))
+  ;; Run prefill over an array of token ids.
+  (def prefill ((m int) (toks int) (n i64) (e int)) -> i64 (!ffi) (c-prefill m toks n e))
+  ;; Run one decode step for token id tok.
+  (def append-tok ((m int) (tok i64) (e int)) -> i64 (!ffi) (c-append m tok e))
+  ;; Sample the next token id into out using sampling struct sp.
+  (def sample-tok ((m int) (sp int) (out int) (e int)) -> i64 (!ffi) (c-sample m sp out e))
+  ;; Reset model KV cursor to keep tokens.
+  (def reset-model ((m int) (keep i64) (e int)) -> i64 (!ffi) (c-reset m keep e))
+  ;; Return logits buffer pointer and write vocabulary length to out-v.
+  (def logits-ptr ((m int) (out-v int)) -> int (!ffi) (c-logits m out-v))
+  ;; Query active Metal profile id for model m.
+  (def metal-active-profile ((m int)) -> i64 (!ffi) (c-mtl-active-prof m))
+  ;; Copy Metal open statistics struct for model m into out.
+  (def metal-open-stats-get ((m int) (out int)) -> i64 (!ffi) (c-mtl-stats-get m out))
+  ;; Evaluate Metal plan eligibility against envelope env and demand dem.
+  (def metal-plan-eligible ((m int) (env int) (dem int) (rej int)) -> i64 (!ffi) (c-mtl-plan-elig m env dem rej))
+  ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
+  (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
+  ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
+  (def metal-qual-table-valid ((tab int) (cnt i64)) -> i64 (!ffi) (c-mtl-qual-table-valid tab cnt))
+  ;; Install or clear the Metal test environment hook.
+  (def set-env-hook ((env int)) -> i64 (!ffi) (c-mtl-set-env env) 0)
+  ;; Install or clear the Metal maxBufferLength test override.
+  (def set-max-buf-hook ((sz int)) -> i64 (!ffi) (c-mtl-set-max-buf sz) 0)
+  ;; Install or clear the Metal command-buffer fault injection hook.
+  (def set-cmd-err-hook ((mask i64) (one-shot i64)) -> i64 (!ffi) (c-mtl-set-cmd-err mask one-shot) 0)
+  ;; Install or clear the Metal object-creation notification callback.
+  (def set-create-cb ((cb int) (ctx int)) -> i64 (!ffi) (c-mtl-set-create-cb cb ctx) 0)
+  ;; Install or clear the Metal footprint test hook.
+  (def set-footprint-hook ((cb int) (ctx int)) -> i64 (!ffi) (c-mtl-set-fp-hook cb ctx) 0)
+  ;; Install or clear the available-memory test hook.
+  (def set-avail-hook ((cb int) (ctx int)) -> i64 (!ffi) (c-set-avail-hook cb ctx) 0)
+  ;; Install or clear the cgroup-headroom test hook.
+  (def set-cgroup-hook ((cb int) (ctx int)) -> i64 (!ffi) (c-set-cgroup-hook cb ctx) 0)
+  ;; Read current global admission ledger totals into out-b and out-cg.
+  (def ledger-totals ((out-b int) (out-cg int)) -> i64 (!ffi) (c-ledger-totals out-b out-cg) 0)
+
+  ;; Print a formatted failure message to stderr and return 1.
+  (def fail-msg ((tag str)) -> i64 (!io)
+    (print-err (cat "[FAIL] rt_metal_host: " tag))
+    1)
+
+  ;; Allocate the static-lifetime C string table used inside ampk_metal_test_env / ampk_metal_qual_entry structs.
+  ;; Indices: 0="Mac16,", 1="Mac16,1", 2="Mac16,10", 3="Mac16,11", 4="Mac12,1", 5="Apple9", 6="24D81",
+  ;; 7="25Z999", 8="safe-precise-nocontract", 9="fast-math", 10="Apple M4", 11="Apple M4 Pro",
+  ;; 12="Apple M4 Max", 13="Nonexistent AMPK Test GPU".
+  (def make-str-pool () -> (vec int) (!ffi)
+    (vec (fc/xalloc-cstr "Mac16,")
+         (fc/xalloc-cstr "Mac16,1")
+         (fc/xalloc-cstr "Mac16,10")
+         (fc/xalloc-cstr "Mac16,11")
+         (fc/xalloc-cstr "Mac12,1")
+         (fc/xalloc-cstr "Apple9")
+         (fc/xalloc-cstr "24D81")
+         (fc/xalloc-cstr "25Z999")
+         (fc/xalloc-cstr "safe-precise-nocontract")
+         (fc/xalloc-cstr "fast-math")
+         (fc/xalloc-cstr "Apple M4")
+         (fc/xalloc-cstr "Apple M4 Pro")
+         (fc/xalloc-cstr "Apple M4 Max")
+         (fc/xalloc-cstr "Nonexistent AMPK Test GPU")))
+
+  ;; Free every C string allocated by make-str-pool (tail-recursive).
+  (def- free-str-pool-loop ((sp (vec int)) (i i64)) -> i64 (!ffi)
+    (if (fx>= i (len sp))
+      0
+      (progn (fc/xfree (at sp i)) (free-str-pool-loop sp (fx+ i 1)))))
+
+  ;; Free the string pool returned by make-str-pool.
+  (def free-str-pool ((sp (vec int))) -> i64 (!ffi)
+    (free-str-pool-loop sp 0))
+
+  ;; Fetch C-string pointer at index idx from string pool sp.
+  (def sp-get ((sp (vec int)) (idx i64)) -> int
+    (at sp idx))
+
+  ;; Callback invoked on Metal object creation; increments the i32 counter at ctx+0.
+  (def- cb-metal-create ((ctx int)) -> i64 (!ffi)
+    (if (= ctx 0) 0 (progn (ffi-write-i32 ctx 0 (fx+ (ffi-read-i32 ctx 0) 1)) 0)))
+
+  ;; Allocate a 4-byte i32 counter box for cb-metal-create.
+  (def make-create-box () -> int (!ffi) (fc/xalloc 4))
+
+  ;; Zero the create-calls counter box.
+  (def reset-create-box ((box int)) -> i64 (!ffi) (ffi-write-i32 box 0 0) 0)
+
+  ;; Read current create-calls count from box.
+  (def get-create-calls ((box int)) -> i64 (!ffi) (ffi-read-i32 box 0))
+
+  ;; Callback returning avail_box{u64 val, i32 valid} at ctx+0 and ctx+8.
+  (def- cb-avail-hook ((ctx int) (out-valid int)) -> int (!ffi)
+    (ffi-write-i32 out-valid 0 (ffi-read-i32 ctx 8))
+    (ffi-read-u64 ctx 0))
+
+  ;; Allocate and initialize a 16-byte avail_box.
+  (def make-avail-box ((val int) (valid i64)) -> int (!ffi)
+    (let ((p (fc/xalloc 16)))
+      (ffi-write-u64 p 0 val)
+      (ffi-write-i32 p 8 valid)
+      p))
+
+  ;; Register cb-avail-hook as the active available-memory test hook.
+  (def set-avail-box ((box int)) -> i64 (!ffi)
+    (set-avail-hook (ffi-callback cb-avail-hook ((ctx c-ptr) (ov c-ptr)) -> u64) box))
+
+  ;; Register cb-avail-hook as the active cgroup-limit test hook.
+  (def set-cgroup-box ((box int)) -> i64 (!ffi)
+    (set-cgroup-hook (ffi-callback cb-avail-hook ((ctx c-ptr) (ov c-ptr)) -> u64) box))
+
+  ;; Footprint sequence callback (always returns 1, clamping index at count - 1).
+  ;; fp_seq layout (48 B): 0..31=vals[4] (u64), 32=count (i32), 36=idx (i32).
+  (def- cb-fp-seq ((ctx int) (out-bytes int)) -> i64 (!ffi)
+    (let* ((cnt (ffi-read-i32 ctx 32))
+           (idx (ffi-read-i32 ctx 36))
+           (use-i (if (fx>= idx cnt) (fx- cnt 1) idx)))
+      (ffi-write-u64 out-bytes 0 (ffi-read-u64 ctx (fx* use-i 8)))
+      (ffi-write-i32 ctx 36 (fx+ idx 1))
+      1))
+
+  ;; Footprint sequence callback that returns 0 once idx >= count (simulates query failure).
+  (def- cb-fp-fail-after ((ctx int) (out-bytes int)) -> i64 (!ffi)
+    (let ((cnt (ffi-read-i32 ctx 32))
+          (idx (ffi-read-i32 ctx 36)))
+      (if (fx>= idx cnt)
+        (progn (ffi-write-i32 ctx 36 (fx+ idx 1)) 0)
+        (progn
+          (ffi-write-u64 out-bytes 0 (ffi-read-u64 ctx (fx* idx 8)))
+          (ffi-write-i32 ctx 36 (fx+ idx 1))
+          1))))
+
+  ;; Allocate a 48-byte fp_seq box.
+  (def make-fp-box () -> int (!ffi) (fc/xalloc 48))
+
+  ;; Populate a 48-byte fp_seq box with 3 values and count, resetting idx to 0.
+  (def write-fp-box ((box int) (v0 int) (v1 int) (v2 int) (cnt i64)) -> i64 (!ffi)
+    (ffi-memset box 0 48)
+    (ffi-write-u64 box 0 v0)
+    (ffi-write-u64 box 8 v1)
+    (ffi-write-u64 box 16 v2)
+    (ffi-write-i32 box 32 cnt)
+    (ffi-write-i32 box 36 0)
+    0)
+
+  ;; Read current idx from a 48-byte fp_seq box.
+  (def get-fp-idx ((box int)) -> i64 (!ffi) (ffi-read-i32 box 36))
+
+  ;; Install cb-fp-seq with box as active footprint hook.
+  (def set-fp-hook ((box int)) -> i64 (!ffi)
+    (set-footprint-hook (ffi-callback cb-fp-seq ((ctx c-ptr) (ob c-ptr)) -> i32) box))
+
+  ;; Install cb-fp-fail-after with box as active footprint hook.
+  (def set-fp-fail-hook ((box int)) -> i64 (!ffi)
+    (set-footprint-hook (ffi-callback cb-fp-fail-after ((ctx c-ptr) (ob c-ptr)) -> i32) box))
+
+  ;; Reset all Metal and admission test hooks and zero the create-calls counter.
+  (def reset-all-hooks ((cbox int)) -> i64 (!ffi)
+    (set-env-hook (ffi-null-ptr))
+    (set-max-buf-hook 0)
+    (set-cmd-err-hook (k-cmd-none) 0)
+    (set-create-cb (ffi-callback cb-metal-create ((ctx c-ptr)) -> void) cbox)
+    (set-footprint-hook (ffi-null-ptr) (ffi-null-ptr))
+    (set-avail-hook (ffi-null-ptr) (ffi-null-ptr))
+    (set-cgroup-hook (ffi-null-ptr) (ffi-null-ptr))
+    (reset-create-box cbox)
+    0)
+
+  ;; Default Metal allowance: 64 MiB on Darwin (live shader-compiler scratch), 16 MiB elsewhere.
+  (def default-metal-allow () -> int (!ffi)
+    (if (fc/is-darwin-p) 67108864 16777216))
+
+  ;; Write the generous 48-byte ampk_metal_envelope at ptr+off.
+  (def write-generous-env ((ptr int) (off i64)) -> i64 (!ffi)
+    (ffi-write-i32 ptr (fx+ off 0) 512)
+    (ffi-write-i32 ptr (fx+ off 4) 4096)
+    (ffi-write-i32 ptr (fx+ off 8) 16384)
+    (ffi-write-i32 ptr (fx+ off 12) 1048576)
+    (ffi-write-u64 ptr (fx+ off 16) 67108864)
+    (ffi-write-i32 ptr (fx+ off 24) 64)
+    (ffi-write-u64 ptr (fx+ off 32) 536870912)
+    (ffi-write-i32 ptr (fx+ off 40) (k-pipe-cnt))
+    (ffi-write-i32 ptr (fx+ off 44) 262144)
+    0)
+
+  ;; Write valid Apple Silicon Metal 3.2 FTZ 5-tuple at ptr+off (8 B).
+  (def- write-valid-ftz ((ptr int) (off i64)) -> i64 (!ffi)
+    (ffi-write-u8 ptr (fx+ off 0) 1)
+    (ffi-write-u8 ptr (fx+ off 1) (k-ftz-tiny-before))
+    (ffi-write-u8 ptr (fx+ off 2) 1)
+    (ffi-write-u8 ptr (fx+ off 3) (k-ftz-sign-signed))
+    (ffi-write-u8 ptr (fx+ off 4) (k-ftz-sign-signed))
+    0)
+
+  ;; Write one 120-byte ampk_metal_qual_entry at base+off with generous envelope (caller can override env after).
+  (def write-qual-entry ((base int) (off i64) (sp (vec int)) (pfx-idx i64) (prof i64)
+                         (fam i64) (dev-idx i64) (allow int)) -> i64 (!ffi)
+    (ffi-memset (ffi-ptr-add base off) 0 120)
+    (ffi-write-ptr base (fx+ off 0) (sp-get sp pfx-idx))
+    (ffi-write-ptr base (fx+ off 8) (sp-get sp 5))
+    (ffi-write-ptr base (fx+ off 16) (sp-get sp 6))
+    (ffi-write-i32 base (fx+ off 24) (k-msl-lo))
+    (ffi-write-i32 base (fx+ off 28) (k-msl-hi))
+    (ffi-write-ptr base (fx+ off 32) (sp-get sp 8))
+    (ffi-write-u64 base (fx+ off 40) allow)
+    (ffi-write-i32 base (fx+ off 48) prof)
+    (ffi-write-i32 base (fx+ off 52) fam)
+    (ffi-write-ptr base (fx+ off 56) (sp-get sp dev-idx))
+    (if (fx= prof (k-prof-ftz)) (write-valid-ftz base (fx+ off 64)) 0)
+    (write-generous-env base (fx+ off 72))
+    0)
+
+  ;; Write a 192-byte ampk_metal_test_env override matching metal_host_test.c make_override_env.
+  (def write-override-env ((te int) (sp (vec int)) (allow int)) -> i64 (!ffi)
+    (let ((is-mac (fc/is-darwin-p)))
+      (ffi-memset te 0 192)
+      (ffi-write-i32 te 0 1)
+      (ffi-write-ptr te 8 (sp-get sp 1))
+      (ffi-write-ptr te 16 (sp-get sp 6))
+      (ffi-write-i32 te 28 1)
+      (write-qual-entry te 56 sp 0 (if is-mac (k-prof-ftz) (k-prof-strict)) (k-fam-a9) 11 allow)
+      (if is-mac
+        (progn
+          (ffi-write-i32 te 36 1)
+          (ffi-write-i32 te 40 (k-fam-a9))
+          (ffi-write-ptr te 48 (sp-get sp 11))
+          0)
+        0)))
+
+  ;; Populate 64-byte ampk_open_opts with weights, threads, backend, ceiling, disable_avail_check, and policy.
+  (def write-open-opts-mtl ((opts int) (wmode i64) (threads i64) (backend i64)
+                            (ceil int) (no-avail i64) (policy i64)) -> i64 (!ffi)
+    (fc/write-open-opts opts wmode threads ceil no-avail)
+    (ffi-write-i32 opts 12 backend)
+    (ffi-write-i32 opts 56 policy)
+    0)
+
+  ;; Compute ampk_budget on a path via an O(1)-memory seekable FD reader (reads only the prefix).
+  (def budget-for-path ((path str) (opts int) (bi int) (err int)) -> i64 (!ffi)
+    (let ((fd (fc/fd-open path (fc/o-rdonly-nonblock))))
+      (if (fx< fd 0)
+        (k-err-format)
+        (let* ((sc (fc/xalloc 32))
+               (rd (fc/xalloc 32))
+               (sz (fc/init-fd-reader sc rd fd))
+               (rc (if (< sz 0) (k-err-format) (budget-reader rd opts bi err))))
+          (fc/fd-close fd)
+          (fc/xfree rd)
+          (fc/xfree sc)
+          rc))))
+
+  ;; Verify the global admission ledger totals exactly match (want-b, want-cg).
+  (def check-ledger-eq ((want-b int) (want-cg int)) -> bool (!ffi)
+    (let ((rb (fc/xalloc 8)) (rcg (fc/xalloc 8)))
+      (ffi-write-u64 rb 0 1)
+      (ffi-write-u64 rcg 0 1)
+      (ledger-totals rb rcg)
+      (let ((ok (and (= (ffi-read-u64 rb 0) want-b) (= (ffi-read-u64 rcg 0) want-cg))))
+        (fc/xfree rb)
+        (fc/xfree rcg)
+        ok)))
+
+  ;; Deterministic STRICT expectation: Apple Silicon FTZ hardware fails closed at Step 9 subnormal probe
+  ;; retaining residual; Linux/non-arm64 stubs activate STRICT directly.
+  (def check-strict-open-result ((m int) (cbi int) (mbi int)) -> bool (!ffi)
+    (let* ((st (fc/xalloc 104))
+           (ok
+             (cond
+               ((not (fx= (metal-open-stats-get m st) (k-ok))) nil)
+               ((fc/is-darwin-arm64-p)
+                (let* ((ctot (ffi-read-u64 cbi 0))
+                       (mtot (ffi-read-u64 mbi 0))
+                       (mcg (ffi-read-u64 mbi 24))
+                       (res (ffi-read-u64 st 16)))
+                  (and (fx= (metal-active-profile m) (k-prof-none))
+                       (fx= (ffi-read-u32 st 0) 0)
+                       (fx= (ffi-read-u32 st 4) (k-prof-none))
+                       (fx= (ffi-read-u32 st 12) 1)
+                       (fx= (ffi-read-u32 st 8) (k-rej-probe))
+                       (= res (- mtot ctot))
+                       (> res 0)
+                       (check-ledger-eq mtot mcg))))
+               (t
+                (and (fx= (metal-active-profile m) (k-prof-strict))
+                     (fx= (ffi-read-u32 st 0) 1)
+                     (fx= (ffi-read-u32 st 4) (k-prof-strict)))))))
+      (fc/xfree st)
+      ok)))
