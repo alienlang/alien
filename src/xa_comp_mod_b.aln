@@ -584,13 +584,14 @@
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
-         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+         (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
          (data-map (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)))
          (sb (not (null (xa-cmod-sandbox-p cmod0))))
          (lmod (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod-cw nil hmod nil nil)))
          (lfuncs (xa-air-mod-funcs lmod))
+         (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
+         (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0s))
          (target (xa-air-ra-target-x64))
          (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
          (upr (xa-be-x64-jit-compile-irs (car f-sp) fn-lbl-map data-map cmod0b sb sb (not sb) target nil))
@@ -2526,3 +2527,340 @@
                   (let ((sh (xa-air-v-op-arg1 (nth 1 das)))) (and (numberp sh) (not (f64p sh)) (fx>= sh min-sh) (fx<= sh 63))))
                  (t nil))))))
         (t nil)))))
+
+;;; 8. Priority-Ordered Budgeted Per-Candidate Private `def-` AIR-H Inliner (M4b + Cross-Target Parity)
+
+;; Compute exact net instruction cost for `avail` spliceable call sites of a candidate (`ni` insns, `k` total sites).
+(def- xa-air-priv-cand-cost ((ni i64) (k i64) shk-dead (avail i64)) -> i64
+  (if (and shk-dead (fx= avail k)) (fx* ni (fx- avail 1)) (fx* ni avail)))
+
+;; Scatter `(list nm fn ni k shk-dead)` items by exact spliceable cost into buckets `0..240`, returning `(list bmap min-b max-b)`.
+(def- xa-air-priv-bucket-scatter (xs callers-of cused bmap (lo i64) (hi i64))
+  (if (null xs)
+    (list bmap lo hi)
+    (let* ((it (car xs)) (nm (nth 0 it)) (ni (nth 2 it)) (k (nth 3 it)) (shk-dead (nth 4 it))
+           (avail (xa-air-priv-avail-splices (get callers-of nm) cused 0)))
+      (if (fx<= avail 0)
+        (xa-air-priv-bucket-scatter (cdr xs) callers-of cused bmap lo hi)
+        (let* ((e0 (xa-air-priv-cand-cost ni k shk-dead avail))
+               (b (cond ((fx< e0 0) 0) ((fx> e0 240) 240) (t e0))))
+          (xa-air-priv-bucket-scatter (cdr xs) callers-of cused (put bmap b (cons it (get bmap b)))
+            (if (fx< b lo) b lo) (if (fx> b hi) b hi)))))))
+
+;; Gather buckets `bmap[b]` downward from `b = hi` to `lo` in ascending cost order (O(C) total).
+(def- xa-air-priv-bucket-gather (bmap (b i64) (lo i64) acc)
+  (if (fx< b lo)
+    acc
+    (let ((bk (get bmap b)))
+      (xa-air-priv-bucket-gather bmap (fx- b 1) lo (if (null bk) acc (xa-append-fast bk acc))))))
+
+;; Linear O(C) fixed-bucket ordering (`0..240`) over `(list nm fn ni k shk-dead)` items by live spliceable cost.
+(def- xa-air-priv-bucket-sort (xs callers-of cused)
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) xs)
+    (t (let ((sc (xa-air-priv-bucket-scatter xs callers-of cused (map) 240 0)))
+         (xa-air-priv-bucket-gather (nth 0 sc) (nth 2 sc) (nth 1 sc) nil)))))
+
+;; Build an O(1) map of AIR function names in `fns`.
+(def- xa-air-fn-name-set (fns acc)
+  (if (null fns) acc (xa-air-fn-name-set (cdr fns) (put acc (xa-air-fn-name (car fns)) t))))
+
+;; Filter `names` keeping every name except those present in `pre-set` and absent from `post-set`.
+(def- xa-air-filter-shaken-ord (names pre-set post-set acc)
+  (if (null names) (reverse acc)
+    (let ((nm (car names)))
+      (xa-air-filter-shaken-ord (cdr names) pre-set post-set
+        (if (and (has pre-set nm) (not (has post-set nm))) acc (cons nm acc))))))
+
+;; Update `cmod :funord` by dropping only definitions that existed in `pre-fns` and were shaken out of `post-fns`.
+(def xa-air-filter-shaken-funord (cmod pre-fns post-fns)
+  (let* ((pre-set (xa-air-fn-name-set pre-fns (map)))
+         (post-set (xa-air-fn-name-set post-fns (map)))
+         (fo (xa-cmod-xcmfunord cmod))
+         (nfo (xa-air-filter-shaken-ord fo pre-set post-set nil)))
+    (if (fx= (xa-list-len nfo) (xa-list-len fo)) cmod (xa-cmod-upd cmod :funord nfo))))
+
+;; Scan block instructions `insts[i..n)` tallying eligible direct call counts, per-caller counts, candidate-caller flags, non-inlinable refs, and loop/hot flags.
+(def- xa-air-priv-scan-insts (insts (i i64) (n i64) fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc orefs iloop hhot)
+  (if (fx>= i n)
+    (list calls fcnt cinpc orefs iloop hhot)
+    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins))
+           (c0 (if (and (stringp op) (fx> (len op) 0)) (char-code-at op 0) 0)))
+      (cond
+        ((and (fx= c0 99) (equal op "call"))
+         (let* ((args (xa-air-inst-args ins)) (cn (xa-air-v-callee-name args)))
+           (if (and (stringp cn) (has pc cn))
+             (if (and (not pin-p) (not (null (xa-air-m4b-inline-call-candidate ins fn pc))))
+               (let ((prev (get calls cn)) (fp (get fcnt cn)))
+                 (xa-air-priv-scan-insts insts (fx+ i 1) n fn caller-in-pc pc pin-p fn-loop cold-p
+                   (put calls cn (if (numberp prev) (fx+ prev 1) 1))
+                   (put fcnt cn (if (numberp fp) (fx+ fp 1) 1))
+                   (if caller-in-pc (put cinpc cn t) cinpc) orefs
+                   (if (and fn-loop (not cold-p)) (put iloop cn t) iloop)
+                   (if cold-p hhot (put hhot cn t))))
+               (xa-air-priv-scan-insts insts (fx+ i 1) n fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc (put orefs cn t) iloop hhot))
+             (xa-air-priv-scan-insts insts (fx+ i 1) n fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc orefs iloop hhot))))
+        ((and (or (fx= c0 99) (fx= c0 104) (fx= c0 108) (fx= c0 116))
+              (or (equal op "h.clo.new") (equal op "l.sym.addr") (xa-air-v-call-op-p op)))
+         (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+           (xa-air-priv-scan-insts insts (fx+ i 1) n fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc
+             (if (and (stringp cn) (has pc cn)) (put orefs cn t) orefs) iloop hhot)))
+        (t (xa-air-priv-scan-insts insts (fx+ i 1) n fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc orefs iloop hhot))))))
+
+;; Scan blocks `blocks[b..nb)` of `fn` for eligible private call sites and non-inlinable terminator/closure/sym-addr refs.
+(def- xa-air-priv-scan-blks (blocks (b i64) (nb i64) fn caller-in-pc pc pin-p fn-loop calls fcnt cinpc orefs iloop hhot)
+  (if (fx>= b nb)
+    (list calls fcnt cinpc orefs iloop hhot)
+    (let* ((blk (vec-ref blocks b))
+           (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (xa-air-term-op term)))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (tn (if (or (xa-air-v-call-op-p top) (equal top "h.clo.new")) (xa-air-v-callee-name targs) nil))
+           (orefs1 (if (and (stringp tn) (has pc tn)) (put orefs tn t) orefs))
+           (insts (xa-air-blk-insts blk))
+           (sr (xa-air-priv-scan-insts insts 0 (vec-len insts) fn caller-in-pc pc pin-p fn-loop cold-p calls fcnt cinpc orefs1 iloop hhot)))
+      (xa-air-priv-scan-blks blocks (fx+ b 1) nb fn caller-in-pc pc pin-p fn-loop
+        (nth 0 sr) (nth 1 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (nth 5 sr)))))
+
+;; Record per-caller call counts `fcnt` for caller `cname` onto `callers-of` (`callee -> list of (caller . count)`).
+(def- xa-air-priv-add-callers (ks cname fcnt callers-of)
+  (if (null ks) callers-of
+    (let ((cn (car ks)))
+      (xa-air-priv-add-callers (cdr ks) cname fcnt
+        (put callers-of cn (cons (cons cname (get fcnt cn)) (get callers-of cn)))))))
+
+;; Single-pass O(insts) scan over `fns` computing `(calls cinpc orefs iloop hhot callers-of)` for candidate map `pc`.
+(def- xa-air-priv-scan-fns (fns pc calls cinpc orefs iloop hhot callers-of)
+  (if (null fns)
+    (list calls cinpc orefs iloop hhot callers-of)
+    (let* ((fn (car fns)) (cname (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+           (pin-p (xa-air-opt-h-inline-pinned-p fn))
+           (caller-in-pc (has pc cname))
+           (fn-loop (and (not pin-p) (xa-air-ptw-has-loop-p blks 0 nb)))
+           (sr (xa-air-priv-scan-blks blks 0 nb fn caller-in-pc pc pin-p fn-loop calls (map) cinpc orefs iloop hhot))
+           (fcnt (nth 1 sr))
+           (cof1 (if (fx= (map-len fcnt) 0) callers-of (xa-air-priv-add-callers (map-keys fcnt) cname fcnt callers-of))))
+      (xa-air-priv-scan-fns (cdr fns) pc (nth 0 sr) (nth 2 sr) (nth 3 sr) (nth 4 sr) (nth 5 sr) cof1))))
+
+;; Sum remaining splice slots (out of 3 per caller, matching `xa-air-m4b-inline-block`) available for `cs` under `cused`.
+(def- xa-air-priv-avail-splices (cs cused (acc i64))
+  (if (null cs) acc
+    (let* ((p (car cs)) (u0 (get cused (car p))) (u (if (numberp u0) u0 0))
+           (rem (fx- 3 u)) (cnt (cdr p)))
+      (xa-air-priv-avail-splices (cdr cs) cused
+        (if (fx> rem 0) (fx+ acc (if (fx< cnt rem) cnt rem)) acc)))))
+
+;; Reserve up to `3 - cur` private splice slots per caller in `cs` for `nm`, returning `(cons cused cres)`.
+(def- xa-air-priv-consume-splices (nm cs cused cres)
+  (if (null cs)
+    (cons cused cres)
+    (let* ((p (car cs)) (cn (car p)) (u0 (get cused cn)) (u (if (numberp u0) u0 0))
+           (rem (fx- 3 u)) (cnt (cdr p))
+           (take (if (fx> rem 0) (if (fx< cnt rem) cnt rem) 0)))
+      (if (fx<= take 0)
+        (xa-air-priv-consume-splices nm (cdr cs) cused cres)
+        (let* ((cm0 (get cres cn)) (cm (if (mapp cm0) cm0 (map))))
+          (xa-air-priv-consume-splices nm (cdr cs) (put cused cn (fx+ u take))
+            (put cres cn (put cm nm take))))))))
+
+;; Record eligible non-tail callers in `cs` that still have remaining splice slots (`u < 3`) into `skip-c`.
+(def- xa-air-priv-add-skip-callers (cs cused skip-c)
+  (if (null cs) skip-c
+    (let* ((cn (car (car cs))) (u0 (get cused cn)) (u (if (numberp u0) u0 0)))
+      (xa-air-priv-add-skip-callers (cdr cs) cused (if (fx< u 3) (put skip-c cn t) skip-c)))))
+
+;; Greedily admit bucket-ordered `(list nm fn ni k shk-dead)` entries while exact spliceable cost fits `budget`,
+;; dropping fully capped candidates cleanly and recording only budget-blocked eligible non-tail callers in `skip-c`.
+(def- xa-air-priv-greedy-loop (xs (budget i64) (used i64) (sdelta i64) admit skip skip-c callers-of cused cres)
+  (if (null xs)
+    (list used sdelta admit skip skip-c cused cres)
+    (let* ((it (car xs)) (nm (nth 0 it)) (fn (nth 1 it)) (ni (nth 2 it)) (k (nth 3 it)) (shk-dead (nth 4 it))
+           (cs (get callers-of nm))
+           (avail (xa-air-priv-avail-splices cs cused 0)))
+      (if (fx<= avail 0)
+        (xa-air-priv-greedy-loop (cdr xs) budget used sdelta admit skip skip-c callers-of cused cres)
+        (let ((cost (xa-air-priv-cand-cost ni k shk-dead avail)))
+          (if (fx<= (fx+ used cost) budget)
+            (let ((cr (xa-air-priv-consume-splices nm cs cused cres)))
+              (xa-air-priv-greedy-loop (cdr xs) budget (fx+ used cost) sdelta (put admit nm fn) skip skip-c callers-of
+                (car cr) (cdr cr)))
+            (xa-air-priv-greedy-loop (cdr xs) budget used (fx+ sdelta cost) admit (put skip nm fn)
+              (xa-air-priv-add-skip-callers cs cused skip-c) callers-of cused cres)))))))
+
+;; Partition active candidates in deterministic module order (`fns`) into Tier 1 (guaranteed-dead net<=0 or budgeted),
+;; Tier 2 (loop callers), and Tier 3 (other hot). Structural and 3-splice-cap rejections never populate `skip`.
+(def- xa-air-priv-partition (fns pc calls cinpc orefs iloop hhot callers-of can-shk (t1max i64) (t23max i64) t23-leaf admit cused cres t1 t2 t3)
+  (if (null fns)
+    (list admit cused cres t1 t2 t3)
+    (let ((nm (xa-air-fn-name (car fns))))
+      (if (not (has pc nm))
+        (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf admit cused cres t1 t2 t3)
+        (let ((k (let ((c (get calls nm))) (if (numberp c) c 0))))
+          (if (fx<= k 0)
+            (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf admit cused cres t1 t2 t3)
+            (let* ((fn (get pc nm)) (ni (xa-air-m4b-fn-insts fn))
+                   (no-oref (and (not (has orefs nm)) (not (xa-fp-std-hook-p nm)) (not (xa-air-rt-jit-fn-name-p nm))))
+                   (c-in-pc (has cinpc nm))
+                   (shk-dead (and can-shk no-oref (not c-in-pc)))
+                   (hot-p (has hhot nm))
+                   (loop-p (has iloop nm))
+                   (cs (get callers-of nm))
+                   (item (list nm fn ni k shk-dead))
+                   (t23-ok (and hot-p (fx<= k 3) (fx<= ni t23max) (or (not t23-leaf) (xa-air-opt-h-fn-leaf-only-p fn)))))
+              (cond
+                ((and (fx= k 1) shk-dead (fx<= ni t1max))
+                 (if (fx> (xa-air-priv-avail-splices cs cused 0) 0)
+                   (let ((cr (xa-air-priv-consume-splices nm cs cused cres)))
+                     (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                       (put admit nm fn) (car cr) (cdr cr) t1 t2 t3))
+                   (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                     admit cused cres t1 t2 t3)))
+                ((and (fx= k 1) no-oref (not shk-dead) hot-p (fx<= ni t1max))
+                 (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                   admit cused cres (cons item t1) t2 t3))
+                ((and t23-ok loop-p)
+                 (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                   admit cused cres t1 (cons item t2) t3))
+                (t23-ok
+                 (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                   admit cused cres t1 t2 (cons item t3)))
+                (t
+                 (xa-air-priv-partition (cdr fns) pc calls cinpc orefs iloop hhot callers-of can-shk t1max t23max t23-leaf
+                   admit cused cres t1 t2 t3))))))))))
+
+;; Priority-ordered O(C) single-pass budgeted private candidate selector returning `(list admit skip used skip-delta budget skip-callers caller-res)`.
+(def xa-air-priv-select (fns pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
+  (let* ((sc (xa-air-priv-scan-fns fns pc (map) (map) (map) (map) (map) (map)))
+         (cof (nth 5 sc))
+         (base (xa-air-m4b-fns-insts fns 0))
+         (budget (fx/ (fx* budget-pct (fx+ base rt-est)) 100))
+         (pt (xa-air-priv-partition fns pc (nth 0 sc) (nth 1 sc) (nth 2 sc) (nth 3 sc) (nth 4 sc) cof
+               can-shk t1max t23max t23-leaf (map) (map) (map) nil nil nil))
+         (g1 (xa-air-priv-greedy-loop (xa-air-priv-bucket-sort (nth 3 pt) cof (nth 1 pt))
+               budget 0 0 (nth 0 pt) (map) (map) cof (nth 1 pt) (nth 2 pt)))
+         (g2 (xa-air-priv-greedy-loop (xa-air-priv-bucket-sort (nth 4 pt) cof (nth 5 g1))
+               budget (nth 0 g1) (nth 1 g1) (nth 2 g1) (nth 3 g1) (nth 4 g1) cof (nth 5 g1) (nth 6 g1)))
+         (g3 (xa-air-priv-greedy-loop (xa-air-priv-bucket-sort (nth 5 pt) cof (nth 5 g2))
+               budget (nth 0 g2) (nth 1 g2) (nth 2 g2) (nth 3 g2) (nth 4 g2) cof (nth 5 g2) (nth 6 g2))))
+    (list (nth 2 g3) (nth 3 g3) (nth 0 g3) (nth 1 g3) budget (nth 4 g3) (nth 6 g3))))
+
+;; Validate instructions `insts[i..n)` of a shared AIR-H private `def-` candidate (honoring `keep-frames`, unsafe ops, and unique facts).
+(def- xa-air-h-priv-safe-insts (insts (i i64) (n i64) cname vt kinds)
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)) (iattrs (xa-air-inst-attrs ins))
+           (kf-p (not (null (get kinds 'keep-frames)))))
+      (and (not (or (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.arena.enter") (equal op "h.arena.exit")
+                    (equal op "h.clo.new") (equal op "h.case") (equal op "call.clo") (equal op "h.mv.call") (equal op "call.ind")
+                    (equal op "l.alloca") (equal op "l.clo.self") (equal op "l.sys") (equal op "l.tc.store")
+                    (and (equal op "call.rt")
+                         (let ((rn (xa-air-v-callee-name args)))
+                           (or (xa-air-v-fbip-rt-p rn)
+                               (and (stringp rn) (fx>= (len rn) 8) (string-eq-at rn 0 "rt_fbip_"))
+                               (and kf-p (or (equal rn "rt_b_error") (equal rn "rt_b_error_str") (equal rn "rt_b_raise"))))))))
+           (if (or (equal op "call") (equal op "call.u"))
+             (and (not kf-p)
+                  (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                  (not (equal (xa-air-v-callee-name args) cname))
+                  (not (xa-air-v-has-attr-p iattrs "ret-guard")) (not (xa-air-v-has-attr-p iattrs "handler"))
+                  (not (xa-air-v-has-attr-p iattrs "noinline")) (not (xa-air-v-has-attr-p iattrs "cap"))
+                  (not (xa-air-v-has-attr-p iattrs "caps")) (not (xa-air-v-has-attr-p iattrs "safepoint"))
+                  (not (xa-air-v-has-attr-p iattrs "unique")))
+             t)
+           (not (xa-air-v-is-consuming-p ins))
+           (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
+           (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) vt))
+           (xa-air-m4b-inline-data-ok-p args kinds)
+           (xa-air-h-priv-safe-insts insts (fx+ i 1) n cname vt kinds)))))
+
+;; Normalize a 1-return forwarding `tailcall` in `blk` into `call + ret` for shared AIR-H private inlining; returns `(cons blk' next')` or `nil`.
+(def- xa-air-h-priv-norm-blk (blk cname fmap ret0 vt next)
+  (let* ((term (xa-air-blk-term blk)) (op (str (xa-air-term-op term))) (args (xa-air-term-args term)))
+    (cond
+      ((not (xa-air-v-tailcall-op-p op)) (cons blk next))
+      ((and (equal op "tailcall") (null (xa-air-term-attrs term)) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+       (let* ((tn (xa-air-v-callee-name args)) (tfn (if (or (null tn) (equal tn cname)) nil (get fmap tn))))
+         (if (and (not (null tfn)) (equal (xa-air-fn-rets tfn) (list ret0))
+                  (not (xa-air-v-has-attr-p (xa-air-fn-attrs tfn) "var-results")))
+           (let* ((fr (xa-air-opt-fresh-var "inlret" next vt))
+                  (dn (car fr))
+                  (c (xa-air-mk-inst (list (list dn ret0)) "call" args nil (xa-air-term-src term) nil))
+                  (insts (xa-air-blk-insts blk))
+                  (ni (xa-air-list-to-vec (reverse (cons c (xa-air-l-small-vec-push insts 0 (vec-len insts) nil)))))
+                  (ret (xa-air-mk-term "ret" (list (list 'var dn)) (xa-air-term-src term) nil)))
+             (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni ret (xa-air-blk-attrs blk)) (cdr fr)))
+           nil)))
+      (t nil))))
+
+;; Validate and normalize blocks `blocks[i..n)` of a shared AIR-H private `def-` candidate (requiring `ret-count >= 1` and valid target refs).
+(def- xa-air-h-priv-norm-blks (blocks (i i64) (n i64) cname vt blkidx kinds fmap ret0 (rcnt i64) next acc)
+  (if (fx>= i n) (if (fx>= rcnt 1) (reverse acc) nil)
+    (let* ((blk (vec-ref blocks i)) (ins (xa-air-blk-insts blk)) (term (xa-air-blk-term blk))
+           (op (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (tc-p (xa-air-v-tailcall-op-p op)))
+      (if (and (not (null term)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+               (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) vt)
+               (xa-air-h-priv-safe-insts ins 0 (vec-len ins) cname vt kinds)
+               (xa-air-m4b-inline-data-ok-p targs kinds)
+               (xa-air-opt-h-inline-term-refs-valid-p targs blkidx)
+               (if (equal op "ret")
+                 (and (null (xa-air-term-attrs term)) (fx= (xa-list-len targs) 1))
+                 (or (equal op "jump") (equal op "br") (equal op "switch")
+                     (and (equal op "trap") (or (null (get kinds 'keep-frames)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")))
+                     tc-p)))
+        (let ((r (xa-air-h-priv-norm-blk blk cname fmap ret0 vt next)))
+          (if r
+            (xa-air-h-priv-norm-blks blocks (fx+ i 1) n cname vt blkidx kinds fmap ret0
+              (if (or (equal op "ret") tc-p) (fx+ rcnt 1) rcnt) (cdr r) (cons (car r) acc))
+            nil))
+        nil))))
+
+;; Index eligible `"mod-local"` private `def-` callees for shared cross-target AIR-H inlining (`os-p` admits `opt-size` Tier-1 only).
+(def- xa-air-h-priv-cands (fns kinds fmap (t1max i64) os-p acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (attrs (xa-air-fn-attrs fn)) (vt (xa-air-fn-valtbl fn))
+           (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (rets (xa-air-fn-rets fn)) (blkidx (xa-air-fn-blkidx fn))
+           (new (if (and (xa-air-v-has-attr-p attrs "mod-local") (xa-air-v-has-attr-p attrs "loop-opt")
+                         (or os-p (not (xa-air-v-has-attr-p attrs "opt-size")))
+                         (not (xa-air-v-has-attr-p attrs "wasm-compact"))
+                         (not (xa-air-v-has-attr-p attrs "entry"))
+                         (not (xa-air-v-has-attr-p attrs "ffi-export"))
+                         (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+                         (fx= (xa-air-fn-caps fn) 0) (fx<= (xa-list-len (xa-air-fn-params fn)) 6)
+                         (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) vt)
+                         (pairp rets) (null (cdr rets)) (fx>= nb 1) (fx<= nb 16)
+                         (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))
+                         (fx<= (xa-air-m4b-fn-insts fn) t1max)
+                         (xa-air-opt-h-inline-acyclic-p blocks blkidx)
+                         (xa-air-m4b-inline-capfree-p fn fmap))
+                  (xa-air-h-priv-norm-blks blocks 0 nb nm vt blkidx kinds fmap (car rets) 0 0 nil)
+                  nil)))
+      (xa-air-h-priv-cands (cdr fns) kinds fmap t1max os-p
+        (if new (put acc nm (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec new))) acc)))))
+
+;; Shared cross-target (AArch64/Wasm32/obj) budgeted private `def-` AIR-H inliner with dead `mod-local` shaking and accurate guard notes.
+(def- xa-air-opt-h-inline-priv-fns-on (funcs dk priv-mode on-p)
+  (let* ((os-p (eq priv-mode 'os))
+         (can-shk (or os-p (eq priv-mode 'o2-shk)))
+         (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
+         (rt-est (cond (os-p 0) (wasm-p 2000) (t 6000)))
+         (pc0 (xa-air-h-priv-cands funcs dk (xa-air-l-build-fn-map funcs (map)) 60 os-p (map))))
+    (if (fx= (map-len pc0) 0)
+      (xa-on-ret funcs nil on-p)
+      (let* ((sel (xa-air-priv-select funcs pc0 rt-est (if os-p 0 1) 60 (if os-p 0 40) can-shk t))
+             (pc-admit (nth 0 sel))
+             (pc-skip (nth 1 sel))
+             (rr (if (fx= (map-len pc-admit) 0)
+                   (xa-on-ret funcs nil on-p)
+                   (xa-air-m4b-inline-air-fns-par-on funcs pc-admit (map) (nth 6 sel) (map) 'airh-priv on-p)))
+             (rw (xa-on-v rr on-p))
+             (out-fns (if (and can-shk (fx> (map-len pc-admit) 0))
+                        (car (xa-air-m4b-inline-shake-fns rw pc-admit (xa-air-m4b-inline-live-fns rw pc-admit (map)) (map) nil))
+                        rw))
+             (ev0 (if (and on-p (fx> (map-len pc-admit) 0)) (xa-on-cat (list (xa-on-ev-snap 'airh-priv)) (xa-on-e rr on-p)) nil))
+             (ev1 (if (and on-p (not os-p) (fx> (map-len pc-skip) 0))
+                    (xa-on-private-guard-ev pc-skip (fx+ (nth 2 sel) (nth 3 sel)) (nth 4 sel) (nth 5 sel) ev0)
+                    ev0)))
+        (xa-on-ret out-fns ev1 on-p)))))

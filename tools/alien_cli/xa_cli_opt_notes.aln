@@ -686,7 +686,7 @@
     ((equal code "ret_sroa_size_limit") "Callee exceeded the return-SROA instruction size limit.")
     ((equal code "ret_sroa_ineligible") "Callee return shape was ineligible for return-value scalar replacement.")
     ((equal code "wasm_compact_disabled") "Optimization pass disabled under --wasm-compact size mode.")
-    ((equal code "inline_size_guard_1pct") "M4b private AIR-H inline batch exceeded the 1% size guard and was declined.")
+    ((equal code "inline_size_guard_1pct") "Private AIR-H inline candidate(s) exceeded the 1% size guard and were skipped.")
     ((equal code "reg_pressure_cap") "LICM dropped non-constant invariant hoist(s) to stay within GP (<=9) / FP (<=8) register pressure; reduce live values across the loop.")
     ((equal code "oversized_loop_budget_skip") "LICM skipped optional hoists on an oversized loop body.")
     ((equal code "hot_call_const_dropped") "LICM kept extra constant materializations inside a call-containing loop.")

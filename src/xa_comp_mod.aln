@@ -193,6 +193,20 @@
 ;; Effective `--otel` boolean flag from process argv after `--` (default nil).
 (def xa-cli-otel-p () (!io !try) (xa-cli-otel-loop (xa-cli-argv-after-dd) nil))
 
+;; Scan delimited driver flags `av` for `--no-shake` / `--shake` (last wins, default nil).
+(def- xa-cli-no-shake-loop (av v)
+  (if (not (pairp av))
+    v
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((equal a "--no-shake") (xa-cli-no-shake-loop rest t))
+        ((equal a "--shake") (xa-cli-no-shake-loop rest nil))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-no-shake-loop (cdr rest) v) v))
+        (t (xa-cli-no-shake-loop rest v))))))
+
+;; Effective `--no-shake` boolean flag from process argv after `--` (default nil).
+(def xa-cli-no-shake-p () (!io !try) (xa-cli-no-shake-loop (xa-cli-argv-after-dd) nil))
+
 ;; Fail closed when `--otel` is combined with freestanding or compact-tc / wasm-embedded targets.
 (def xa-otel-check-target-gate (mod)
   (if (not (xa-cmod-otel-p mod))
@@ -1338,12 +1352,111 @@
                 (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start")))))
     (xa-asm d4d (label "xa_mut_globals_end") (label "xa_user_globals_end"))))
 
+;; Collect function IDs already emitted for `names` into an O(1) map.
+(def- xa-emit-fids-set (names funs m)
+  (if (null names)
+    m
+    (let ((hit (xa-sb-get (car names) funs)))
+      (xa-emit-fids-set (cdr names) funs (if (null hit) m (put m (car (cdr hit)) t))))))
+
+;; Scan `xcmdata` items for lifted-lambda/IPA-clone owner fids absent from `have-fids` (filtered by `live-m` if given).
+(def- xa-emit-missing-lam-fids (items mod objpfx have-fids live-m need)
+  (if (null items)
+    need
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let ((fid (xa-parse-lam-btbl-fid (nth 1 it) objpfx)))
+          (if (and (not (null fid)) (not (has have-fids fid)) (not (has need fid))
+                   (or (null live-m) (xa-sb-has-p (xa-obj-sym "xen_" fid mod) live-m)))
+            (xa-emit-missing-lam-fids (cdr items) mod objpfx have-fids live-m (put need fid t))
+            (xa-emit-missing-lam-fids (cdr items) mod objpfx have-fids live-m need)))
+        (xa-emit-missing-lam-fids (cdr items) mod objpfx have-fids live-m need)))))
+
+;; Collect missing owner `fid -> fname` map and `(lo . hi)` range from `xcmfuns` for `need` in O(|xcmfuns|).
+(def- xa-emit-collect-fid-map (ks funs need fmap (lo i64) (hi i64))
+  (if (null ks)
+    (list fmap lo hi)
+    (let* ((nm (car ks)) (hit (xa-sb-get nm funs)) (fid (if (null hit) nil (car (cdr hit)))))
+      (if (and (numberp fid) (has need fid))
+        (xa-emit-collect-fid-map (cdr ks) funs need (put fmap fid nm)
+          (if (or (fx< lo 0) (fx< fid lo)) fid lo) (if (fx> fid hi) fid hi))
+        (xa-emit-collect-fid-map (cdr ks) funs need fmap lo hi)))))
+
+;; Scan dense integer range `hi` down to `lo` in `fmap` to build ascending `(fid . fname)` pairs in O(hi - lo).
+(def- xa-emit-scan-fid-map (fmap (i i64) (lo i64) acc)
+  (if (fx< i lo)
+    acc
+    (let ((nm (get fmap i)))
+      (xa-emit-scan-fid-map fmap (fx- i 1) lo (if (null nm) acc (cons (cons i nm) acc))))))
+
+;; Merge two ascending-`fid` `(fid . fname)` lists stably in O(|a| + |b|).
+(def- xa-emit-fid-merge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (car (car a)) (car (car b))) (xa-emit-fid-merge (cdr a) b (cons (car a) acc)))
+    (t (xa-emit-fid-merge a (cdr b) (cons (car b) acc)))))
+
+;; Merge adjacent pairs of ascending `(fid . fname)` runs in one O(M) bottom-up pass.
+(def- xa-emit-fid-mpass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-emit-fid-mpass (cdr (cdr runs)) (cons (xa-emit-fid-merge (car runs) (nth 1 runs) nil) acc)))))
+
+;; Bottom-up O(M log M) merge sort of singleton `(fid . fname)` runs for sparse `fid` tables.
+(def- xa-emit-fid-msort (runs)
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-emit-fid-msort (xa-emit-fid-mpass runs nil)))))
+
+;; Wrap `(fid . fname)` pairs for keys `ks` of `fmap` into singleton runs for sparse merge sort.
+(def- xa-emit-fid-runs (ks fmap acc)
+  (if (null ks) acc (xa-emit-fid-runs (cdr ks) fmap (cons (list (cons (car ks) (get fmap (car ks)))) acc))))
+
+;; Map missing owner `fid`s in `need` back to ascending `(fid . fname)` pairs in O(N) dense scan (O(M log M) sparse fallback).
+(def- xa-emit-collect-fid-names (ks funs need)
+  (let* ((res (xa-emit-collect-fid-map ks funs need (map) -1 -1))
+         (fmap (nth 0 res)) (lo (nth 1 res)) (hi (nth 2 res)) (cnt (map-len fmap)))
+    (cond
+      ((fx= cnt 0) nil)
+      ((fx<= (fx- hi lo) (fx+ (fx* 4 cnt) 64)) (xa-emit-scan-fid-map fmap hi lo nil))
+      (t (xa-emit-fid-msort (xa-emit-fid-runs (map-keys fmap) fmap nil))))))
+
+;; Emit packed NUL-terminated `xen_<fid>` C-strings for `(fid . fname)` pairs and align to 8 bytes.
+(def- xa-emit-fid-names-packed (pairs mod acc)
+  (if (null pairs)
+    (xa-asm acc (align8))
+    (let* ((p (car pairs)) (elbl (xa-obj-sym "xen_" (car p) mod)))
+      (xa-emit-fid-names-packed (cdr pairs) mod (xa-rt-data-packed-cstr elbl (cdr p) acc)))))
+
+;; Emit `xen_<fid>` owner name C-strings for any surviving `xclo_lam_f<fid>_*` in `xcmdata` whose owner was shaken from `names`.
+(def xa-emit-data-lam-owner-xens (names mod live-m acc)
+  (let* ((funs (xa-cmod-xcmfuns mod))
+         (have (xa-emit-fids-set names funs (map)))
+         (need (xa-emit-missing-lam-fids (xa-cmod-xcmdata mod) mod (xa-cmod-xcmobjpfx mod) have live-m (map))))
+    (if (or (fx= (map-len need) 0) (null funs))
+      acc
+      (let ((pairs (xa-emit-collect-fid-names (map-keys funs) funs need)))
+        (if (null pairs) acc (xa-emit-fid-names-packed pairs mod acc))))))
+
+;; Add `xen_<fid>` labels for surviving `xclo_lam_f<fid>_*` owners shaken from `ord-fids` (present in `funs-fids`) onto `xen-set`.
+(def- xa-build-xen-set-lam-owners (items mod objpfx ord-fids funs-fids m)
+  (if (null items)
+    m
+    (let ((it (car items)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let ((fid (xa-parse-lam-btbl-fid (nth 1 it) objpfx)))
+          (if (and (not (null fid)) (not (has ord-fids fid)) (has funs-fids fid))
+            (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids (xa-sb-put (xa-obj-sym "xen_" fid mod) t m))
+            (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))
+        (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))))
+
 ;; Build user `.data` with optional constant pooling, `BTBL2`/`BTBL3` (`'btbl3`), and closure shaking (`live-m`).
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
   (let* ((exps (xa-host-export-names-for mod))
          (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
          (d8b (xa-emit-user-data-prefix mod pool-p))
-         (d9 (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
+         (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
+         (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod nil d9a))
          (d11 (xa-emit-data-exports-body exps mod (xa-asm d9 (label "xa_exports_table"))))
          (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
                     (btbl-p (xa-emit-data-btbl mod d11))
@@ -1465,11 +1578,18 @@
               (find-p (xa-sb-has-p "rt_find_export" live-m)) (keep-bt (or find-p btbl-p))
               (kept-exps0 (xa-filter-kept-fnames (xa-host-export-names-for mod2) kept-fns nil))
               (kept-exps (cond (find-p kept-exps0) (keep-bt (xa-filter-live-clo-exps kept-exps0 mod2 live-m nil)) (t nil)))
-              (xen-set (if keep-bt (xa-build-xen-set kept-ord mod2 (map)) (map)))
+              (xen-set0 (if keep-bt (xa-build-xen-set kept-ord mod2 (map)) (map)))
+              (xen-set (if keep-bt
+                         (let* ((funs (xa-cmod-xcmfuns mod2))
+                                (ord-fids (xa-emit-fids-set (xa-cmod-xcmfunord mod2) funs (map)))
+                                (ff (xa-emit-fids-set (if (null funs) nil (map-keys funs)) funs (map))))
+                           (xa-build-xen-set-lam-owners xdat mod2 (xa-cmod-xcmobjpfx mod2) ord-fids ff xen-set0))
+                         xen-set0))
               (d8b (xa-emit-user-data-prefix mod2 t))
-              (d9 (if keep-bt
-                    (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
-                    (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
+              (d9a (if keep-bt
+                     (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
+                     (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
+              (d9 (xa-emit-data-lam-owner-xens (if keep-bt (xa-cmod-xcmfunord mod2) kept-ord) mod2 (if keep-bt nil live-m) d9a))
               (d11 (xa-emit-data-exports-body kept-exps mod2 (xa-asm d9 (label "xa_exports_table"))))
               (d12 (if keep-bt
                      (->> d11 xa-emit-exports-btbl2-term-onto (xa-emit-data-btbl2-body kept-ord mod2)
@@ -1482,7 +1602,8 @@
   (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))
     (xa-build-user-data-opts mod t t)
     (let* ((d8b (xa-emit-user-data-prefix mod t))
-           (d9 (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b))
+           (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod live-m
+                 (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b)))
            (d10 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod d9) d9)))
       (reverse (xa-emit-user-data-globals mod d10)))))
 
