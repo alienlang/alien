@@ -848,7 +848,8 @@
     (let ((s (mod (fx+ (fx+ (fx* i 7) align) (fx* k 3)) 12)))
       (w15-huff-mk-lp (fx+ i 1) lim align k (fx+ bb (w15-huff-sym-len s)) (cons s acc)))))
 (def- w15-huff-mk-stream ((n i64) (align i64) (k i64)) -> (list i64) (w15-huff-mk-lp 0 (fx- n 1) align k 0 nil))
-(def- w15-huff-d11-case ((n i64) (align i64)) -> bool
+;; Builds a 4-stream d11 Huffman frame and expected output for n symbols/lane.
+(def- w16-huff-pair ((n i64) (align i64)) -> (pair str str)
   (let* ((st0 (w15-huff-mk-stream n align 0)) (st1 (w15-huff-mk-stream n align 1))
          (st2 (w15-huff-mk-stream n align 2)) (st3 (w15-huff-mk-stream n align 3))
          (e0 (w15-huff-enc-stream st0)) (e1 (w15-huff-enc-stream st1))
@@ -861,7 +862,11 @@
          (bbody (cat hdr (cat lbody (hex "00"))))
          (fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len bbody) 3) 5)) bbody)))
          (exp (cat (w15-bytes st0) (cat (w15-bytes st1) (cat (w15-bytes st2) (w15-bytes st3))))))
-    (match (z/decompress fr) ((res/Ok v) (equal v exp)) (_ nil))))
+    (cons fr exp)))
+
+(def- w15-huff-d11-case ((n i64) (align i64)) -> bool
+  (let ((p (w16-huff-pair n align)))
+    (match (z/decompress (car p)) ((res/Ok v) (equal v (cdr p))) (_ nil))))
 (def- w15-check-seq ((lits str) (llc i64) (ofc i64) (mlc i64) (seqs (list (list i64))) (ops (list (list i64)))) -> bool
   (let ((fr (w15-rle-frame lits llc ofc mlc seqs)) (exp (w15-oracle-seq lits ops)))
     (match (z/decompress fr) ((res/Ok v) (equal v exp)) (_ nil))))
@@ -904,9 +909,191 @@
          (ok-huff-d11-x2 (w15-huff-all 2112 0)))
     (and ok-lit1 ok-lit2 ok-periodic ok-grow2 ok-grow5 ok-huff-d11-x1 ok-huff-d11-x2)))
 
+;; Verifies prefix sentinel bytes [0..n) in buf equal fill-byte.
+(def- w16-prefix-ok? ((buf &u8-vec) (i i64) (n i64) (want i64)) -> bool
+  (if (fx>= i n) t
+    (and (fx= (u8-vec-ref buf i) want) (w16-prefix-ok? buf (fx+ i 1) n want))))
+
+;; Verifies a[i] == b[off + i] across indices i in [0..n).
+(def- w16-i64-off-eq? ((a (&i64-vec 1280)) (b (&i64-vec 1280)) (off i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (fx= (i64-vec-ref a i) (i64-vec-ref b (fx+ off i))) (w16-i64-off-eq? a b off (fx+ i 1) n))))
+
+;; Appends 1 raw literal byte at offset i for n iterations to exercise amortized O(N) ensure-lit-buf growth.
+(def- w16-append-raw-lp ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n) buf
+    (w16-append-raw-lp (fx+ i 1) n (zh/decode-literals-into-at "x" 0 0 0 1 1 (zh/no-huff) i buf))))
+
+;; Builds a 2-block single-frame err=6 output-limit precedence fixture (`cap = 70..76` must report output limit, `77` corrupt).
+(def- w16-err6-limit-ok? () -> bool
+  (let* ((lits (b/repeat-byte 66 17))
+         (lhdr (w15-bytes (list (fxshl 17 3))))
+         (top-bits (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits 1 3 0 0 nil)
+                     (bind ((c2 i64) (b2 i64) (a2 (list i64))) (w15-push-bits 3 3 c1 b1 a1)
+                       (bind ((c3 i64) (b3 i64) (a3 (list i64))) (w15-push-bits 1 3 c2 b2 a2)
+                         (bind ((c4 i64) (b4 i64) (a4 (list i64))) (w15-push-bits 3 3 c3 b3 a3)
+                           (w15-fin-bits c4 b4 a4))))))
+         (bs (cat (b/repeat-byte 0 8) top-bits))
+         (b1-pay (cat lhdr (cat lits (cat (w15-bytes '(2 84 10 3 39)) bs))))
+         (blk1 (cat (w15-le-u24 (fxor (fxshl (len b1-pay) 3) 4)) b1-pay))
+         (blk2 (cat (w15-le-u24 (fxor (fxshl 16 3) 1)) (b/repeat-byte 67 16)))
+         (fr (cat (hex "28b52ffd0018") (cat blk1 blk2)))
+         (lim-msg "compression: output exceeds limit")
+         ((dc70 !u8-vec) (z/decompress-range-into-u8! (z/make-dctx 256) fr 0 (len fr) 70 131072)))
+    (and (match (z/decompress-limits fr 70 131072) ((res/Err e) (equal e lim-msg)) (_ nil))
+         (match (z/decompress-limits fr 76 131072) ((res/Err e) (equal e lim-msg)) (_ nil))
+         (match (z/decompress-limits fr 77 131072) ((res/Err e) (not (equal e lim-msg))) (_ nil))
+         (match (z/decompress-frame-budget fr 70 131072 100 10) ((res/Err (z/ZstdOutputLimit)) t) (_ nil))
+         (equal (z/dctx-err dc70) lim-msg))))
+
+;; Exercises prepared-dict cross-boundary overlap (past < m <= 32, dist >= 16), final-seq dict soff, and multi-frame dict isolation.
+(def- w16-dict-edges-ok? () -> bool
+  (let ((dict-p "0123456789abcdefABCDEFGH")
+        (skip (hex "502a4d1804000000deadbeef")))
+    (match (z/prepare-dict dict-p)
+      ((res/Ok pd)
+       (let* (;; Cross-dict overlap inside seq-u8-dict-leaf fast loop (20 seqs = 80 bits >= 57 + trailing skip + 4 KiB DCtx):
+              ;; Seq 1 has l=8 ("abcdefgh"), dist=16, m=24 (past=8 from dict + 16 from out[0..16)).
+              (ov-lits (w15-mk-lit 160 13 7))
+              (ov-fr (cat (w15-rle-frame ov-lits 8 4 21 (w15-rep 20 '(0 0 0 0 3 4))) skip))
+              (ov-exp (cat (sub ov-lits 0 8) (cat "ABCDEFGH" (cat (sub ov-lits 0 8) "ABCDEFGH"))))
+              ((d-ov !u8-vec) (z/decompress-prepared-range-into-u8! (z/make-dctx 4096) ov-fr 0 (len ov-fr) pd 67108864 8388608))
+              (n-ov (z/dctx-decoded-len d-ov))
+              (got-ov (if (fx> n-ov 0) (w15-vec-to-str 0 n-ov d-ov (strbuf-new n-ov)) ""))
+              (ok-ov (and (fx= n-ov 640)
+                          (equal (sub got-ov 0 32) ov-exp)
+                          (match (z/decompress-dict ov-fr dict-p 67108864 8388608)
+                            ((res/Ok vr) (equal got-ov vr))
+                            (_ nil))))
+              ;; Single-seq final-seq dict soff (count=1): l=4 ("wxyz"), dist=20, m=8 -> past=16 -> dict[8..16) = "89abcdef".
+              (fn-fr (w15-rle-frame "wxyz!" 4 4 5 '((0 0 0 0 7 4))))
+              ((d-fn !u8-vec) (z/decompress-prepared-range-into-u8! (z/make-dctx 256) fn-fr 0 (len fn-fr) pd 67108864 8388608))
+              (n-fn (z/dctx-decoded-len d-fn))
+              (ok-fn (and (fx= n-fn 13) (equal (w15-vec-to-str 0 n-fn d-fn (strbuf-new 16)) "wxyz89abcdef!")))
+              ;; Multi-frame dict isolation: Frame 1 emits 24 'Z's; Frame 2 has l=0, dist=16, m=16 -> must read dict[8..24), not Frame 1's 'Z's.
+              (f1-z (hex "28b52ffd2018c100005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+              (f2-d (w15-rle-frame "" 0 4 13 '((0 0 0 0 3 4))))
+              (mf-wire (cat f1-z f2-d))
+              ((d-mf !u8-vec) (z/decompress-prepared-range-into-u8! (z/make-dctx 256) mf-wire 0 (len mf-wire) pd 67108864 8388608))
+              (n-mf (z/dctx-decoded-len d-mf))
+              (mf-exp (cat "ZZZZZZZZZZZZZZZZZZZZZZZZ" "89abcdefABCDEFGH")))
+         (and ok-ov ok-fn (fx= n-mf 40) (equal (w15-vec-to-str 0 n-mf d-mf (strbuf-new 40)) mf-exp))))
+      (_ nil))))
+
+;; Exercises guard bounds on decode-literals-into-at, expand-frame-into-u8-at!, FSE singleton/mixed spread, and 18k-RLE stack.
+(def- w16-guards-and-fse-ok? () -> bool
+  (let* (;; 1. decode-literals-into-at at non-zero lbase, negative lbase/n and >256 MiB rejection across kinds 0..3, and O(N) 4096 appends.
+         (raw-lit "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!")
+         ((b-raw !u8-vec) (zh/decode-literals-into-at raw-lit 0 0 0 (len raw-lit) (len raw-lit) (zh/no-huff) 517 (u8-vec-make 24 91)))
+         ((b-app !u8-vec) (w16-append-raw-lp 0 4096 (u8-vec-make 8 0)))
+         (ok-raw-at (and (fx>= (u8-vec-len b-raw) (fx+ 517 (fx+ (len raw-lit) 128)))
+                         (w16-prefix-ok? b-raw 0 24 91)
+                         (equal (w15-vec-to-str 517 (fx+ 517 (len raw-lit)) b-raw (strbuf-new 64)) raw-lit)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 0 0 0 1 1 (zh/no-huff) -1 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 1 0 0 1 4 (zh/no-huff) -1 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 2 0 0 1 1 (zh/no-huff) -1 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 3 1 0 1 1 (zh/no-huff) -1 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 0 0 0 1 -1 (zh/no-huff) 0 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 1 0 0 1 -1 (zh/no-huff) 0 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 2 0 0 1 -1 (zh/no-huff) 0 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 3 1 0 1 -1 (zh/no-huff) 0 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 0 0 0 1 1 (zh/no-huff) 268435400 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "" 0 0 0 0 0 (zh/no-huff) 1152921504606846975 (u8-vec-make 16 7))) 0)
+                         (fx= (u8-vec-len (zh/decode-literals-into-at "a" 0 0 0 1 1 (zh/no-huff) 1152921504606846975 (u8-vec-make 16 7))) 0)
+                         (fx>= (u8-vec-len b-app) 8000)
+                         (fx= (u8-vec-ref b-app 0) 120)
+                         (fx= (u8-vec-ref b-app 4095) 120)))
+         ;; 2. expand-frame-into-u8-at! empty-frame base=120 preserves [0..120), base=67108864 ok, negative & >64 MiB fail closed (code 4).
+         ((eb0 !u8-vec) (zs/expand-frame-into-u8-at! (u8-vec-make 128 77) 120 (hex "010000") 3 "" 0 (u8-vec-make 0 0)
+                                                     131072 131072 67108864 "lim" 0 nil 0 1024))
+         ((eb-neg !u8-vec) (zs/expand-frame-into-u8-at! (u8-vec-make 128 77) -1 (hex "010000") 3 "" 0 (u8-vec-make 0 0)
+                                                        131072 131072 67108864 "lim" 0 nil 0 1024))
+         ((eb-hi1 !u8-vec) (zs/expand-frame-into-u8-at! (u8-vec-make 128 77) 67108865 (hex "010000") 3 "" 0 (u8-vec-make 0 0)
+                                                        131072 131072 67108864 "lim" 0 nil 0 1024))
+         ((eb-hi2 !u8-vec) (zs/expand-frame-into-u8-at! (u8-vec-make 128 77) 268439552 (hex "010000") 3 "" 0 (u8-vec-make 0 0)
+                                                        131072 131072 67108864 "lim" 0 nil 0 1024))
+         (ok-empty-at (and (w16-prefix-ok? eb0 0 120 77)
+                           (fx= (u8-vec-u32-at eb0 (fx- (u8-vec-len eb0) 8)) 0)
+                           (fx= (u8-vec-u32-at eb-neg (fx- (u8-vec-len eb-neg) 8)) 4)
+                           (fx= (u8-vec-u32-at eb-hi1 (fx- (u8-vec-len eb-hi1) 8)) 4)
+                           (fx= (u8-vec-u32-at eb-hi2 (fx- (u8-vec-len eb-hi2) 8)) 4)))
+         ;; 3. Non-canonical rare-1280 + build-into-1280-sc all-singleton & mixed singleton/zero/rare parity + 18,000-RLE O(1) stack.
+         (rle18k (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 64) (bytes-byte 93) (bytes-byte 0) (bytes-byte 0)
+                      (bytes-byte 13) (bytes-byte 101) (bytes-byte 4) "A" (bytes-byte 198) (bytes-byte 80) (bytes-byte 84)
+                      (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (ok-rle18k (match (z/decompress rle18k) ((res/Ok v) (equal v (b/repeat-byte 65 72000))) (_ nil)))
+         ((rcnts i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 -1) 1 31))
+         ((rtab (!i64-vec 1280)) (zf/build-into-1280 rcnts 5 0 100 (i64-vec-make 1280 999999)))
+         ((fscr16 (!i32-vec 320)) (i32-vec-make 320 1))
+         ((ft16 (!i64-vec 1280)) (zf/build-into-1280-sc fscr16 64 16 4 0 0 (i64-vec-make 1280 0)))
+         ((ft16-c (!i64-vec 1280)) (zf/build-into-1280 (i32-vec-make 16 1) 4 0 0 (i64-vec-make 1280 0)))
+         ((ft16-ref (!i64-vec 1280)) (zf/build-into-1280 (i32-vec-make 16 1) 4 0 1 (i64-vec-make 1280 0)))
+         ;; Mixed counts (lg=5, size=32): [-1, 0, 1, 1, 0, -1, 1, 27] (rcnt=2, clen=8 -> meta = 8 | (2<<8) = 520).
+         ((mcnts i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 8 0) 0 -1) 2 1) 3 1) 5 -1) 6 1) 7 27))
+         ((mscr (!i32-vec 320)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 320 0) 64 -1) 66 1) 67 1) 69 -1) 70 1) 71 27))
+         ((mt-sc (!i64-vec 1280)) (zf/build-into-1280-sc mscr 64 520 5 0 0 (i64-vec-make 1280 0)))
+         ((mt-ref (!i64-vec 1280)) (zf/build-into-1280 mcnts 5 0 1 (i64-vec-make 1280 0))))
+    (and ok-raw-at ok-empty-at ok-rle18k
+         (fx= (i64-vec-ref rtab 31) 999999)
+         (fx= (i64-vec-ref rtab 131) 165)
+         (w16-i64-off-eq? ft16 ft16-ref 1 0 16)
+         (w16-i64-off-eq? ft16-c ft16-ref 1 0 16)
+         (w16-i64-off-eq? mt-sc mt-ref 1 0 32)
+         (fx= (i64-vec-ref ft16 16) 0))))
+
+;; Wave 16 regressions: in-place split-literal lbase + prefix preservation, multi-frame DCtx growth + isolation,
+;; cross-floor Huffman reservoir rejection, non-canonical rare-1280 + build-into-1280-sc, err=6 limit precedence,
+;; empty-frame base preservation, negative lbase/n rejection, and cross-dictionary boundary overlap.
+(def wave16-regressions () -> bool
+  (let* (;; 1. Multi-frame in-place dctx-frames-loop! starting from tiny (make-dctx 64) across X1, skippable, seq, and X2 frames.
+         (p1 (w16-huff-pair 64 3))
+         (p2 (w16-huff-pair 2112 5))
+         (skip (hex "502a4d1804000000deadbeef"))
+         (seq-fr (w15-rle-frame (w15-mk-lit 260 31 7) 25 3 0 (w15-rep 4 '(1 6 0 0 3 3))))
+         (seq-exp (w15-oracle-seq (w15-mk-lit 260 31 7) (w15-rep 4 '(65 3 8))))
+         (multi-wire (cat skip (cat (car p1) (cat skip (cat seq-fr (car p2))))))
+         (multi-exp (cat (cdr p1) (cat seq-exp (cdr p2))))
+         ((d1 !u8-vec) (z/decompress-into-u8! (z/make-dctx 64) multi-wire))
+         (n1 (z/dctx-decoded-len d1))
+         (ok-multi (and (fx= n1 (len multi-exp))
+                        (equal (z/dctx-err d1) "")
+                        (equal (w15-vec-to-str 0 n1 d1 (strbuf-new n1)) multi-exp)))
+         ;; 2. Fast-loop Frame-2 cross-frame backref rejection (24 seqs >= 72 bits + trailing skip + 4 KiB DCtx -> exact history error)
+         ;;    + valid companion (l=8, dist=8, m=3, 24 seqs) + fast-loop dist=8 m=7 (l+m=10 > 8) exact match.
+         (f2-bad (cat (w15-rle-frame (w15-mk-lit 96 11 3) 4 3 0 (w15-rep 24 '(0 0 0 0 3 3))) skip))
+         ((d-iso !u8-vec) (z/decompress-into-u8! (z/make-dctx 4096) (cat (car p1) f2-bad)))
+         (f2-ok-lits (w15-mk-lit 192 17 9))
+         (f2-ok (cat (w15-rle-frame f2-ok-lits 8 3 0 (w15-rep 24 '(0 0 0 0 3 3))) skip))
+         (f2-ok-exp (cat (cdr p1) (w15-oracle-seq f2-ok-lits (w15-rep 24 '(8 3 8)))))
+         ((d-iso-ok !u8-vec) (z/decompress-into-u8! (z/make-dctx 4096) (cat (car p1) f2-ok)))
+         (n-iso-ok (z/dctx-decoded-len d-iso-ok))
+         (d8-blk1 (cat (w15-le-u24 (fxshl 8 3)) "01234567"))
+         (d8-lits (w15-mk-lit 75 19 5))
+         (d8-pay2 (cat (w15-bytes (list (fxor (fxshl (fxand 75 15) 4) 4) (fxshr 75 4)))
+                       (cat d8-lits (cat (w15-bytes '(24 84 3 3 4)) (w15-pack-seqs (w15-rep 24 '(0 0 0 0 3 3)) 0 0 nil)))))
+         (d8-blk2 (cat (w15-le-u24 (fxor (fxshl (len d8-pay2) 3) 5)) d8-pay2))
+         (d8-fr (cat (cat (hex "28b52ffd0040") (cat d8-blk1 d8-blk2)) skip))
+         (d8-exp (cat (w15-oracle-seq (cat "01234567" (sub d8-lits 0 72)) (cons '(11 7 8) (w15-rep 23 '(3 7 8)))) (sub d8-lits 72 75)))
+         ((d-d8 !u8-vec) (z/decompress-into-u8! (z/make-dctx 4096) (cat (car p1) d8-fr)))
+         (n-d8 (z/dctx-decoded-len d-d8))
+         (want-d8 (cat (cdr p1) d8-exp))
+         (ok-iso (and (fx< (z/dctx-decoded-len d-iso) 0)
+                      (equal (z/dctx-err d-iso) "zstd: offset exceeds window or available history")
+                      (fx= n-iso-ok (len f2-ok-exp))
+                      (equal (w15-vec-to-str 0 n-iso-ok d-iso-ok (strbuf-new n-iso-ok)) f2-ok-exp)
+                      (fx= n-d8 (len want-d8))
+                      (equal (w15-vec-to-str 0 n-d8 d-d8 (strbuf-new n-d8)) want-d8)))
+         ;; 3. Cross-floor Huffman reservoir rejects an overlong final codeword crossing floor (cur - width < floor).
+         (bad-lbody (cat (hex "8aba9876543210") (hex "04")))
+         (bad-hdr (w15-le-u24 (fxor 2 (fxor (fxshl 1 4) (fxshl (len bad-lbody) 14)))))
+         (bad-bbody (cat bad-hdr (cat bad-lbody (hex "00"))))
+         (bad-fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len bad-bbody) 3) 5)) bad-bbody)))
+         (ok-floor-reject (match (z/decompress bad-fr) ((res/Err _) t) (_ nil))))
+    (and ok-multi ok-iso ok-floor-reject (w16-guards-and-fse-ok?) (w16-err6-limit-ok?) (w16-dict-edges-ok?))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
