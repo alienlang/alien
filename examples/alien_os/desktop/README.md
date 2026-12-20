@@ -32,11 +32,11 @@ Pure-Alien WebAssembly microkernel desktop shell (`examples/alien_os/desktop/`) 
 # 1. Build static zero-server bundle in dist/alien-os-desktop/
 build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln
 
-# 2. Run Node v24 E2E (Groups 1..10 incl. W1, W6, resize/keyboard/PNG snapshot & audit regressions) + real headless Chromium desktop & mobile gate
-node tests/web/desktop_e2e_test.mjs
+# 2. Run Node v24 E2E (Groups 1..15 incl. W1, W6, resize/keyboard/PNG snapshot & audit regressions) + real headless Chromium desktop & mobile gate
+build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln
 
 # 3. Regenerate & verify the interactive README showcase GIF (pure Alien, zero Python/ffmpeg)
-ALIEN_SHOWCASE_FRAMES_DIR=/tmp/alien-showcase-frames node tests/web/desktop_e2e_test.mjs
+ALIEN_SHOWCASE_FRAMES_DIR=/tmp/alien-showcase-frames build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln
 build/alien-run -O2 --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln \
   --frames-dir /tmp/alien-showcase-frames --out docs/assets/alien-os-desktop-showcase.gif
 build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check
