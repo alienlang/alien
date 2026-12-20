@@ -1651,7 +1651,150 @@ static void havlak_find_loops(const HavlakCfg *cfg, HavlakLsg *lsg) {
   free(buf);
 }
 
-static bool run_havlak(int32_t inner) {
+static inline int32_t havlak_bc_chk(int32_t i, int32_t n) {
+  if (__builtin_expect((uint32_t)i >= (uint32_t)n, 0)) __builtin_trap();
+  return i;
+}
+#define HAVLAK_BC_GET(a, i, n) ((a)[havlak_bc_chk((i), (n))])
+#define HAVLAK_BC_SET(a, i, n, v) ((a)[havlak_bc_chk((i), (n))] = (v))
+
+static inline int32_t havlak_uf_find_bc(int32_t *par, int32_t sz, int32_t x) {
+  int32_t r = x;
+  while (HAVLAK_BC_GET(par, r, sz) != r) r = HAVLAK_BC_GET(par, r, sz);
+  while (HAVLAK_BC_GET(par, x, sz) != r) {
+    int32_t nx = HAVLAK_BC_GET(par, x, sz);
+    HAVLAK_BC_SET(par, x, sz, r);
+    x = nx;
+  }
+  return r;
+}
+
+static void havlak_find_loops_bc(const HavlakCfg *cfg, HavlakLsg *lsg) {
+  int32_t size = cfg->n_nodes;
+  if (cfg->start_node < 0 || size == 0) return;
+  int32_t ecap = cfg->n_edges * 2 + 32;
+  int32_t ocap = cfg->n_edges;
+  size_t total_ints = (size_t)size * 11 + (size_t)ecap * 2 + 16;
+  int32_t *buf = (int32_t *)malloc(total_ints * sizeof(int32_t));
+  int32_t *num = buf;
+  int32_t *hdr = num + size;
+  int32_t *type = hdr + size;
+  int32_t *last = type + size;
+  int32_t *par = last + size;
+  int32_t *bb = par + size;
+  int32_t *lp = bb + size;
+  int32_t *bph = lp + size;
+  int32_t *nbh = bph + size;
+  int32_t *pool = nbh + size;
+  int32_t *pstamp = pool + size;
+  int32_t *ev = pstamp + size;
+  int32_t *en = ev + ecap;
+  int32_t en_cnt = 1;
+
+  for (int32_t i = 0; i < size; ++i) {
+    num[i] = -1; hdr[i] = 0; type[i] = 1; last[i] = 0;
+    par[i] = i; bb[i] = -1; lp[i] = 0; bph[i] = 0; nbh[i] = 0; pstamp[i] = 0;
+  }
+  int32_t cur_dfs = 0, sp = 0;
+  int32_t *dfs_u = pool, *dfs_ei = pstamp;
+  HAVLAK_BC_SET(num, cfg->start_node, size, cur_dfs);
+  HAVLAK_BC_SET(bb, cur_dfs, size, cfg->start_node);
+  HAVLAK_BC_SET(dfs_u, 0, size, cfg->start_node);
+  HAVLAK_BC_SET(dfs_ei, 0, size, HAVLAK_BC_GET(cfg->out_off, cfg->start_node, size + 1));
+  sp = 1;
+  while (sp > 0) {
+    int32_t u = HAVLAK_BC_GET(dfs_u, sp - 1, size);
+    int32_t ei = HAVLAK_BC_GET(dfs_ei, sp - 1, size);
+    int32_t end = HAVLAK_BC_GET(cfg->out_off, u + 1, size + 1);
+    if (ei < end) {
+      HAVLAK_BC_SET(dfs_ei, sp - 1, size, ei + 1);
+      int32_t v = HAVLAK_BC_GET(cfg->out_dst, ei, ocap);
+      if (HAVLAK_BC_GET(num, v, size) == -1) {
+        ++cur_dfs;
+        HAVLAK_BC_SET(num, v, size, cur_dfs);
+        HAVLAK_BC_SET(bb, cur_dfs, size, v);
+        HAVLAK_BC_SET(dfs_u, sp, size, v);
+        HAVLAK_BC_SET(dfs_ei, sp, size, HAVLAK_BC_GET(cfg->out_off, v, size + 1));
+        ++sp;
+      }
+    } else {
+      HAVLAK_BC_SET(last, HAVLAK_BC_GET(num, u, size), size, cur_dfs);
+      --sp;
+    }
+  }
+  memset(pstamp, 0, (size_t)size * sizeof(int32_t));
+
+  for (int32_t w = 0; w < size; ++w) {
+    int32_t node_w = bb[w];
+    if (node_w < 0) { type[w] = 5; continue; }
+    int32_t ie = HAVLAK_BC_GET(cfg->in_off, node_w + 1, size + 1);
+    for (int32_t ei = HAVLAK_BC_GET(cfg->in_off, node_w, size + 1); ei < ie; ++ei) {
+      int32_t v = HAVLAK_BC_GET(num, HAVLAK_BC_GET(cfg->in_src, ei, ocap), size);
+      if (v < 0) continue;
+      if (v >= w && v <= last[w]) {
+        HAVLAK_BC_SET(ev, en_cnt, ecap, v);
+        HAVLAK_BC_SET(en, en_cnt, ecap, bph[w]);
+        bph[w] = en_cnt++;
+      } else {
+        HAVLAK_BC_SET(ev, en_cnt, ecap, v);
+        HAVLAK_BC_SET(en, en_cnt, ecap, nbh[w]);
+        nbh[w] = en_cnt++;
+      }
+    }
+  }
+
+  int32_t epoch = 0;
+  for (int32_t w = size - 1; w >= 0; --w) {
+    int32_t bpe = bph[w];
+    if (!bpe || bb[w] < 0) continue;
+    int32_t pe = ++epoch;
+    int32_t plen = 0;
+    for (int32_t e = bpe; e; e = HAVLAK_BC_GET(en, e, ecap)) {
+      int32_t v = HAVLAK_BC_GET(ev, e, ecap);
+      if (v != w) {
+        int32_t r = havlak_uf_find_bc(par, size, v);
+        if (HAVLAK_BC_GET(pstamp, r, size) != pe) {
+          HAVLAK_BC_SET(pstamp, r, size, pe);
+          HAVLAK_BC_SET(pool, plen++, size, r);
+        }
+      } else {
+        type[w] = 3;
+      }
+    }
+    if (plen > 0) type[w] = 2;
+    int32_t last_w = last[w];
+    for (int32_t wi = 0; wi < plen; ++wi) {
+      int32_t x = HAVLAK_BC_GET(pool, wi, size);
+      for (int32_t e = HAVLAK_BC_GET(nbh, x, size); e; e = HAVLAK_BC_GET(en, e, ecap)) {
+        int32_t ydash = havlak_uf_find_bc(par, size, HAVLAK_BC_GET(ev, e, ecap));
+        if (!(ydash >= w && ydash <= last_w)) {
+          type[w] = 4;
+          HAVLAK_BC_SET(ev, en_cnt, ecap, ydash);
+          HAVLAK_BC_SET(en, en_cnt, ecap, nbh[w]);
+          nbh[w] = en_cnt++;
+        } else if (ydash != w && HAVLAK_BC_GET(pstamp, ydash, size) != pe) {
+          HAVLAK_BC_SET(pstamp, ydash, size, pe);
+          HAVLAK_BC_SET(pool, plen++, size, ydash);
+        }
+      }
+    }
+    if (plen > 0 || type[w] == 3) {
+      int32_t lid = havlak_lsg_new_loop(lsg, bb[w], plen);
+      lp[w] = lid + 1;
+      for (int32_t i = 0; i < plen; ++i) {
+        int32_t nd = HAVLAK_BC_GET(pool, i, size);
+        HAVLAK_BC_SET(hdr, nd, size, w);
+        HAVLAK_BC_SET(par, nd, size, w);
+        int32_t lnd = HAVLAK_BC_GET(lp, nd, size);
+        if (lnd) HAVLAK_BC_SET(lsg->parent, lnd - 1, lsg->lcap, lid);
+        else HAVLAK_BC_SET(lsg->bbs, lsg->n_bbs++, lsg->bcap, HAVLAK_BC_GET(bb, nd, size));
+      }
+    }
+  }
+  free(buf);
+}
+
+static bool run_havlak_impl(int32_t inner, bool bounds_checked) {
   HavlakCfg c1, c2;
   havlak_cfg_init(&c1, 32);
   havlak_cfg_create_node(&c1, 0);
@@ -1686,13 +1829,19 @@ static bool run_havlak(int32_t inner) {
 
   HavlakLsg lsg;
   havlak_lsg_init(&lsg, 1608 + inner * 3, 12000 + inner * 10);
-  for (int32_t i = 0; i < inner; ++i) havlak_find_loops(&c1, &lsg);
-  havlak_find_loops(&c2, &lsg);
+  if (bounds_checked) {
+    for (int32_t i = 0; i < inner; ++i) havlak_find_loops_bc(&c1, &lsg);
+    havlak_find_loops_bc(&c2, &lsg);
+  } else {
+    for (int32_t i = 0; i < inner; ++i) havlak_find_loops(&c1, &lsg);
+    havlak_find_loops(&c2, &lsg);
+  }
   int32_t chk = 0;
   for (int32_t i = 0; i < 50; ++i) {
     HavlakLsg tmp;
     havlak_lsg_init(&tmp, 1608, 12000);
-    havlak_find_loops(&c2, &tmp);
+    if (bounds_checked) havlak_find_loops_bc(&c2, &tmp);
+    else havlak_find_loops(&c2, &tmp);
     chk += tmp.n_loops;
     havlak_lsg_free(&tmp);
   }
@@ -1713,6 +1862,9 @@ static bool run_havlak(int32_t inner) {
   havlak_cfg_free(&c1);
   return ok;
 }
+
+static bool run_havlak(int32_t inner) { return run_havlak_impl(inner, false); }
+static bool run_havlak_bc(int32_t inner) { return run_havlak_impl(inner, true); }
 
 // 14. Json -- Matched flat-arena JsonPureStringParser + 32-slot HashIndexTable
 typedef struct {
@@ -2055,6 +2207,7 @@ static bool dispatch(const char *name, int32_t inner) {
   if (strcmp(name, "StorageArenaUnzero") == 0) return run_storage_arena(inner, false);
   if (strcmp(name, "CD") == 0) return run_cd(inner);
   if (strcmp(name, "Havlak") == 0) return run_havlak(inner);
+  if (strcmp(name, "HavlakBC") == 0) return run_havlak_bc(inner);
   if (strcmp(name, "Json") == 0) return run_json(inner);
   if (strcmp(name, "MicroIntLoop") == 0) return run_micro_int_loop(inner);
   if (strcmp(name, "MicroArrXform") == 0) return run_micro_arr_xform(inner);
