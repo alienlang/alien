@@ -70,12 +70,7 @@ uintptr_t am_current_tid(void);
 typedef void *(*AmAllocFn)(size_t bytes);
 typedef void  (*AmFreeFn)(void *p);
 
-/* Installs the slab allocator used by am_app_create (must return zeroed,
- * 16-byte aligned memory or NULL). Hosted builds default to calloc/free. */
-void   am_set_allocator(AmAllocFn alloc_fn, AmFreeFn free_fn);
 size_t am_app_required_bytes(void);
-/* Creates an app inside caller-owned memory (>= am_app_required_bytes(),
- * 16-byte aligned). am_app_destroy never frees such a buffer. */
 AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len);
 
 /* ========================================================================= */
@@ -140,7 +135,7 @@ AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t sla
 AmApp *am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
                                        void *slab, size_t slab_bytes,
                                        const AmSlabConfig *cfg);
-/* Allocates via am_set_allocator() hook and initializes with cfg. Returns NULL
+/* Allocates via the configured heap allocator and initializes with cfg. Returns NULL
  * when the allocator is absent, the config is invalid, or allocation fails. */
 AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg);
 AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
@@ -265,6 +260,10 @@ int am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len,
 
 /* AMSD schema + AMST state serialization */
 int  am_schema_check(const uint8_t *desc, uint32_t len);
+#ifndef ALIEN_TOUCH_RELEASE
+int  am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
+                 uint32_t **out_types, uint32_t *out_type_count);
+#endif
 uint64_t am_schema_hash(const uint8_t *desc, uint32_t len);
 int  am_state_conforms(AmExecCtx *ctx, AmVal v, const uint8_t *desc, uint32_t desc_len);
 int  am_amst_encode(AmExecCtx *ctx, AmVal state, const uint8_t *desc, uint32_t desc_len,
@@ -754,17 +753,15 @@ int  am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVa
 bool am_engine_has_render_row(const AmCodeSlot *slot);
 int  am_gc_stage_state(AmApp *app, AmVal root, AmVal *out_root);
 int  am_turn_begin(AmApp *app, AmTurnKind kind);
-/* Stages new_state (GC evacuation), runs view() + layout + reconcile. On any
- * error the turn is rolled back and the error returned. */
 int  am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
                                AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure);
-int  am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure);
 void am_turn_rollback(AmApp *app);
 int  am_app_guard_turn(AmApp *app);
 int  am_app_enter(AmApp *app);
 void am_app_leave(AmApp *app);
 int  am_viewport_admit(AmApp *app, const AmEvRec *r);
 int  am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec);
+int  am_ev_to_val(AmExecCtx *ctx, const AmEvRec *r, AmVal *out);
 
 #ifndef ALIEN_TOUCH_RELEASE
 /* Mutual HMAC-SHA256 reload handshake (TOUCH 5.3). */
@@ -790,14 +787,9 @@ void am_reload_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
                         uint64_t reload_seq, int32_t status, uint8_t out_mac[32]);
 /* Validates the pre-body header against the 4 MiB cap (before reading body). */
 int am_reload_check_prebody(const uint8_t *hdr, size_t hdr_len, uint32_t *out_ambc_len);
-/* Verifies a full client request; on success returns the AMBC body slice. */
 int am_reload_verify_request(AmReloadAuth *auth, const uint8_t *req, size_t req_len,
                              const uint8_t **out_ambc, uint32_t *out_len,
                              uint64_t *out_seq, uint8_t out_nonce_c[16]);
-bool am_reload_verify_host_mac(const uint8_t key[AM_RELOAD_KEY_BYTES],
-                               const uint8_t nonce_h[16], const uint8_t nonce_c[16],
-                               uint64_t reload_seq, int32_t status, const uint8_t mac[32]);
-/* Authenticated reload: verifies request then runs am_app_hot_reload. */
 int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
                                     const uint8_t *req, size_t req_len,
                                     const uint8_t *opt_viewport_amev, size_t opt_vp_len,

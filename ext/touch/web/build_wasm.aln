@@ -372,7 +372,7 @@
                                 "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c")
          "mig_synth_default" (tuple "d9d96ee6fa7841f52050ddf434a3344e23ed5e9c04ec1b33bb20dab1cd252e2e"
                                     "d9d96ee6fa7841f52050ddf434a3344e23ed5e9c04ec1b33bb20dab1cd252e2e")
-         "mig_val" (tuple "e406a8f6159322584ed04f2f0d6f4924d630f67ba1221a20e174e11bf636080a"
+         "mig_val" (tuple "651ea3c64e504a6c9ed33219b938b6534b09d5f1c230198b9bbcd2711c0461cc"
                           "01cdb039659d836eeb1a8fa0c5afa1e97624320aec08059be9d50cfa868c4473")
          "rec_match_children" (tuple "c45e23bcb581ddec468b46c84eb5cf25dcfe779eb083107c8a81e2c7507d65f5"
                                      "5c81944ff0b0fc068818998280b6754fecb251b3d45ff422555473f9dd8d2730")
@@ -458,9 +458,9 @@
 (def- bound-sources () -> (list (tuple str str))
   (list (tuple "am_layout.c" "1b4c1e466c5741339e784b6f1548bb52ad0dfae53ddc2206a7c8ad71c5bf300b")
         (tuple "am_reconcile.c" "3cb908581eb5e106ee712e3885f7f640ecd2197d2a4f5d2cbfb30045ae26aeff")
-        (tuple "am_vm.c" "487404c4c158bbf8b8b4c02094520a46c15a9494cd97ade6a856e94e5da1ec67")
-        (tuple "am_codec.c" "10879845d7a662ba9e35ced107b0847fbec9c240f6e8634217896f75bb9aa341")
-        (tuple "am_reload.c" "f7f42d06671d964b9e3599ea37a6fe77a94725cc395445ef3e9cc1dc9a7c6bb8")))
+        (tuple "am_vm.c" "14c55f259f1efa93bba82a3c7815b30d89158ff4c26c449548049ada27f7b30c")
+        (tuple "am_codec.c" "fa75796aeb5e37a21eea6cc7b23d85c11a7c0b1c1a610476c3b8f2573aa726dd")
+        (tuple "am_reload.c" "b516a3b63b5db4859b301c88adbb2283406ab6087b12ed8fdd996d4058361837")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro

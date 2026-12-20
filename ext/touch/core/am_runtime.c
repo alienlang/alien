@@ -99,18 +99,8 @@ static void  am_host_free(void *p) { free(p); }
 #define AM_DEFAULT_FREE  NULL
 #endif
 
-static AmAllocFn g_alloc_fn = AM_DEFAULT_ALLOC;
-static AmFreeFn  g_free_fn = AM_DEFAULT_FREE;
-
-void am_set_allocator(AmAllocFn alloc_fn, AmFreeFn free_fn) {
-    if (alloc_fn == NULL || free_fn == NULL) {
-        g_alloc_fn = AM_DEFAULT_ALLOC;
-        g_free_fn = AM_DEFAULT_FREE;
-        return;
-    }
-    g_alloc_fn = alloc_fn;
-    g_free_fn = free_fn;
-}
+static const AmAllocFn g_alloc_fn = AM_DEFAULT_ALLOC;
+static const AmFreeFn  g_free_fn = AM_DEFAULT_FREE;
 
 /* ========================================================================= */
 /* Slab tier presets and validation (feat-compact-slab)                      */
@@ -562,7 +552,7 @@ static int turn_stage_patch(AmApp *app, uint32_t patch_len, AmPatchEnvelope *out
     return AM_STATUS_PATCH_PENDING;
 }
 
-int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
+static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     AmTurn *t = &app->turn;
     int rc = am_layout_run(app);
     if (rc == AM_STATUS_MEASURE_PENDING) {
@@ -765,15 +755,7 @@ static int collect_effects(AmApp *app, AmVal effs) {
     return AM_OK;
 }
 
-/* update(state, ev) -> (new_state . effects), conformance-checked. */
-static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
-    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
-    AmTurn *t = &app->turn;
-    uint8_t prev_fast = t->fast_scroll_state;
-    uint32_t prev_effects = t->effect_count;
-    t->fast_scroll_state = 1U;
-    AmExecCtx *ctx = &app->ctx;
-    AmCodeSlot *slot = &app->code[t->staged_code_slot];
+int am_ev_to_val(AmExecCtx *ctx, const AmEvRec *r, AmVal *out) {
     int err = 0;
     AmVal f[AM_EVENT_FIELD_COUNT];
     f[0] = am_val_from_i59((int64_t)r->target_node_id);
@@ -789,10 +771,24 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
         f[7] = am_rt_mk_str(ctx, r->str, r->str_len, &err);
         if (err != 0) return err;
     }
-    AmVal ev = am_rt_mk_struct(ctx, am_struct_tag(AM_EVENT_TYPE_ID, r->kind), f, AM_EVENT_FIELD_COUNT, &err);
-    if (err != 0) return err;
+    *out = am_rt_mk_struct(ctx, am_struct_tag(AM_EVENT_TYPE_ID, r->kind), f, AM_EVENT_FIELD_COUNT, &err);
+    return err;
+}
+
+/* update(state, ev) -> (new_state . effects), conformance-checked. */
+static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
+    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
+    AmTurn *t = &app->turn;
+    uint8_t prev_fast = t->fast_scroll_state;
+    uint32_t prev_effects = t->effect_count;
+    t->fast_scroll_state = 1U;
+    AmExecCtx *ctx = &app->ctx;
+    AmCodeSlot *slot = &app->code[t->staged_code_slot];
+    AmVal ev = AM_NIL;
+    int rc = am_ev_to_val(ctx, r, &ev);
+    if (rc != AM_OK) return rc;
     AmVal res;
-    int rc = am_engine_update(app, slot, *state, ev, &res);
+    rc = am_engine_update(app, slot, *state, ev, &res);
     if (rc != AM_OK) return rc;
     AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, res, AM_TAG_PAIR);
     if (pr == NULL) return AM_ERR_INVALID;
