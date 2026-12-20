@@ -2630,60 +2630,51 @@
      t)
     (t (xav-a64-insts-has-xq-p (cdr insts)))))
 
-;; Scan `insts` of one MIR function, recording `256` for `"xq_*"` labels proven all-fixnum constant vectors via `imap`
-;; (`-1` on any missing/non-fixvec use to fail closed).
-(def- xav-a64-scan-fxv-fn ((insts list) (idx i64) (entries list) (bvecs vec) (fv xai-str-set)
+;; Scan `insts` of one MIR function, recording `256 | (vlen << 28)` for `"xq_*"` labels proven all-fixnum constant
+;; vectors via `imap` (`-1` on any missing/non-fixvec/conflicting-length use to fail closed).
+(def- xav-a64-scan-fxv-fn ((insts list) (idx i64) (entries list) (bvecs vec) (fv xai-str-int-map)
                            (acc xai-str-int-map)) -> xai-str-int-map
-  (if (null insts)
-    acc
+  (if (null insts) acc
     (let ((ins (car insts)))
       (if (and (pairp ins) (eq (car ins) 'adr-ldr-x) (stringp (xav-i2 ins)) (xav-amir-user-ns-p (xav-i2 ins) "xq_"))
-        (let* ((lbl (xav-i2 ins))
-               (loc (xav-a64-imap-find entries idx))
-               (ok (and (pairp loc) (fixnump (car loc)) (fixnump (cdr loc))
-                        (fx>= (car loc) 0) (fx< (car loc) (vec-len bvecs))
-                        (let ((iv (at bvecs (car loc))))
-                          (and (fx>= (cdr loc) 0) (fx< (cdr loc) (vec-len iv))
-                               (let ((dn (xav-a64-air-const-data-nm (at iv (cdr loc)))))
-                                 (and (not (equal dn "")) (has fv dn)))))))
-               (nv (cond ((not ok) -1) ((has acc lbl) (if (fx= (get acc lbl) 256) 256 -1)) (t 256))))
+        (let* ((lbl (xav-i2 ins)) (loc (xav-a64-imap-find entries idx))
+               (vl (if (and (pairp loc) (fixnump (car loc)) (fixnump (cdr loc)) (fx>= (car loc) 0) (fx< (car loc) (vec-len bvecs)))
+                     (let ((iv (at bvecs (car loc))))
+                       (if (and (fx>= (cdr loc) 0) (fx< (cdr loc) (vec-len iv)))
+                         (let ((dn (xav-a64-air-const-data-nm (at iv (cdr loc)))))
+                           (if (and (not (equal dn "")) (has fv dn)) (get fv dn) 0)) 0)) 0))
+               (code (if (and (fx> vl 0) (fx<= vl 268435455)) (fxor 256 (fxshl vl 28)) -1))
+               (nv (cond ((fx< code 0) -1) ((has acc lbl) (if (fx= (get acc lbl) code) code -1)) (t code))))
           (xav-a64-scan-fxv-fn (cdr insts) (fx+ idx 1) entries bvecs fv (put acc lbl nv)))
         (xav-a64-scan-fxv-fn (cdr insts) (fx+ idx 1) entries bvecs fv acc)))))
 
 ;; Walk `fents` collecting all-fixnum `"xq_*"` quote labels from `-v2` `imap` + `lmod` `(data ... vec #(...))`.
-(def- xav-a64-fxv-loop ((fents list) (fv xai-str-set) (fmap map) (acc xai-str-int-map)) -> xai-str-int-map
-  (if (null fents)
-    acc
+(def- xav-a64-fxv-loop ((fents list) (fv xai-str-int-map) (fmap map) (acc xai-str-int-map)) -> xai-str-int-map
+  (if (null fents) acc
     (let ((fe (car fents)))
-      (if (or (not (pairp fe)) (not (fx= (xav-list-len fe) 7)) (not (pairp (nth 4 fe)))
-              (not (xav-a64-insts-has-xq-p (nth 4 fe))))
+      (if (or (not (pairp fe)) (not (fx= (xav-list-len fe) 7)) (not (pairp (nth 4 fe))) (not (xav-a64-insts-has-xq-p (nth 4 fe))))
         (xav-a64-fxv-loop (cdr fents) fv fmap acc)
         (let* ((ev (nth 6 fe))
                (sec (if (and (pairp ev) (pairp (cdr ev)) (pairp (cdr (cdr ev))))
                       (xav-list-fold (lambda ((a any) x) -> any (if (and (null a) (pairp x) (equal (xav-air-id (car x)) "csp-v1")) x a))
-                        nil (cdr (cdr ev)))
-                      nil))
+                        nil (cdr (cdr ev))) nil))
                (im (if (and (pairp sec) (fx>= (xav-list-len sec) 4)) (nth 3 sec) nil))
                (fnf (if (and (pairp im) (pairp (cdr im))) (nth 1 im) nil))
                (afn (if (and (pairp fnf) (equal (xav-air-id (car fnf)) "fn") (pairp (cdr fnf)))
                       (get-or fmap (xav-air-id (nth 1 fnf)) nil) nil)))
-          (if (null afn)
-            (xav-a64-fxv-loop (cdr fents) fv fmap acc)
+          (if (null afn) (xav-a64-fxv-loop (cdr fents) fv fmap acc)
             (xav-a64-fxv-loop (cdr fents) fv fmap
               (xav-a64-scan-fxv-fn (nth 4 fe) 0 (cdr (cdr im)) (xav-a64-air-fn-bvecs afn) fv acc))))))))
 
-;; Merge verified-immutable all-fixnum quote vector labels (bit 8 = `256`) into `lf` from `lmod` + `-v2` `imap`.
+;; Merge verified-immutable all-fixnum quote vector labels (`256 | (vlen << 28)`) into `lf` from `lmod` + `-v2` `imap`.
 (def xav-a64-gc-add-fixvecs ((mir-fns list) lmod (lf xai-str-int-map)) -> xai-str-int-map
-  (if (or (null lmod) (not (pairp lmod)) (not (pairp (cdr lmod))))
-    lf
+  (if (or (null lmod) (not (pairp lmod)) (not (pairp (cdr lmod)))) lf
     (let ((safe (xav-a64-csp-fix-vecs-gc lmod mir-fns)))
-      (if (fx= (map-len safe) 0)
-        lf
-        (let* ((fv1 (map-fold (lambda ((m xai-str-set) (k str) _v) -> xai-str-set (put m k t)) (map) safe))
+      (if (fx= (map-len safe) 0) lf
+        (let* ((fv1 (map-fold (lambda ((m xai-str-int-map) (k str) v) -> xai-str-int-map (if (fixnump v) (put m k v) m)) (map) safe))
                (found (xav-a64-fxv-loop mir-fns fv1 (xav-a64-lmod-fmap (cdr (cdr lmod)) (map)) (map))))
           (map-fold (lambda ((m xai-str-int-map) (k str) (v i64)) -> xai-str-int-map
-                      (if (fx= v 256) (put m k (fxor (get-or m k 0) 256)) m))
-            lf found))))))
+                      (if (fx> v 0) (put m k (fxor (get-or m k 0) v)) m)) lf found))))))
 
 ;; Update `sp-off` summary upper bounds `500+d` and `cset` flag-bound `5000` for an `is-ro` function, reading source
 ;; bounds from pre-write `old-so` and writing into post-delete `new-so`.
