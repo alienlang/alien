@@ -675,10 +675,18 @@
                                (t
                                 (mh-cache-result st-test "BSD make render-src without /proc"
                                   (mh-emu-run argv (mh-render-shell))))))
+                  (st-irv (if (not (sh/exec-p "build/alien-ir-verify"))
+                            (mh-skip st-render "BSD alien-ir-verify" "build/alien-ir-verify not found")
+                            (mh-cache-result st-render "BSD alien-ir-verify: no /proc, trailing-slash TMPDIR, BSD chmod (x64 + a64)"
+                              (mh-emu-run argv
+                                (cat "set -eu; [ ! -e /proc/self ]; "
+                                     "build/alien-ir-verify --file /Users/dev/t/h.aln >/dev/null && "
+                                     "(cd build && ./alien-ir-verify --arch aarch64 --file /Users/dev/t/h.aln >/dev/null) && "
+                                     "PATH=\"$PWD/build:$PATH\" alien-ir-verify --file /Users/dev/t/h.aln >/dev/null")))))
                   (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
                                             "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
                                             "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
-             (mh-check st-render "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
+             (mh-check st-irv "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
                (mh-has-p (nth 1 r5) "FMT_OK")))))))))
 
 ;; Number of non-overlapping occurrences of needle in s from pos.
