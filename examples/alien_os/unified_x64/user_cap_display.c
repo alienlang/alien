@@ -4,6 +4,8 @@
  * disclosure formatting, picker page validation, and 256-bit keyboard gesture tracking. */
 #include "user_cap_rt.h"
 
+_Static_assert(DOM_FILES == 3u, "DOM_FILES ABI mismatch with capstone_uapp_leaves.aln");
+
 #define SCRATCH_VA (U_HEAP + 0x0000ull)
 #define IPC_TX_VA (U_HEAP + 0x1000ull)
 #define IPC_REP_VA (U_HEAP + 0x2000ull)
@@ -68,14 +70,9 @@ static void drain_input_nonblock(void) {
 
 static void send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u16 plen, const u8 *pl) {
     if (sys2(SYS_MEM_ALLOC_PAGES, IPC_REP_VA, 1) != 1) return;
-    struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT);
-    struct cap_ipc_env *env = (struct cap_ipc_env *)(uintptr_t)IPC_REP_VA;
-    u_memset((void *)(uintptr_t)IPC_REP_VA, 0, 4096);
-    env->magic = CAP_IPC_MAGIC_LE; env->version = 1; env->opcode = op; env->err_code = err;
-    env->src_dom_id = (u32)id->dom_id; env->src_dom_gen = id->dom_gen;
-    env->arg0 = outcome; env->arg3 = op_id;
-    if (err == 0 && plen > 0 && pl) u_memcpy((u8 *)(uintptr_t)(IPC_REP_VA + 72), pl, plen);
-    (void)cap_sys_send(0, cap_msg_rep_env(op, err, err == 0 ? plen : 0u, (u16)(op_id & 0x3fffu)), IPC_REP_VA, rtok, 0);
+    u64 msg = uapp_fill_ipc_env(IPC_REP_VA, (const struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT),
+                                op, err, 1, 0, outcome, 0, op_id, pl, plen);
+    (void)cap_sys_send(0, msg, IPC_REP_VA, rtok, 0);
     (void)sys2(SYS_MEM_UNMAP, IPC_REP_VA, 1);
 }
 
@@ -83,14 +80,10 @@ static i64 files_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva, u6
     *out_pva = 0;
     if (out_sgen) *out_sgen = 0;
     if (sys2(SYS_MEM_ALLOC_PAGES, IPC_TX_VA, 1) != 1) return -1;
-    struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT);
-    struct cap_ipc_env *env = (struct cap_ipc_env *)(uintptr_t)IPC_TX_VA;
-    u_memset((void *)(uintptr_t)IPC_TX_VA, 0, 4096);
-    env->magic = CAP_IPC_MAGIC_LE; env->version = 1; env->opcode = op;
-    env->src_dom_id = (u32)id->dom_id; env->src_dom_gen = id->dom_gen; env->arg3 = op_id;
-    if (plen > 0 && pl) u_memcpy((u8 *)(uintptr_t)(IPC_TX_VA + 72), pl, plen);
+    u64 msg = uapp_fill_ipc_env(IPC_TX_VA, (const struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT),
+                                op, 0, 0, 0, 0, 0, op_id, pl, plen);
     u64 tok = 0;
-    i64 sr = cap_sys_send(CAP_EP_FILES, cap_msg_req_env(op, plen, (u16)(op_id & 0x3fffu)), IPC_TX_VA, 0, &tok);
+    i64 sr = cap_sys_send(CAP_EP_FILES, msg, IPC_TX_VA, 0, &tok);
     (void)sys2(SYS_MEM_UNMAP, IPC_TX_VA, 1);
     if (sr != 0) return -1;
     for (;;) {
@@ -118,12 +111,10 @@ struct picker_pick {
     u8 cid[32];
     char label[24];
 };
+_Static_assert(sizeof(struct picker_pick) == 88, "picker_pick ABI mismatch with capstone_uapp_leaves.aln");
 
 static u64 files_dep_gen(void) {
-    const struct dom_ident_out *id = (const struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT);
-    for (u32 i = 0; i < id->dep_count && i < 4; ++i)
-        if (id->deps[i].dep_dom_id == DOM_FILES) return id->deps[i].dep_dom_gen;
-    return 0;
+    return (u64)uapp_leaf_ident_check((const u8 *)(uintptr_t)(SCRATCH_VA + OFF_IDENT), sizeof(struct dom_ident_out), DOM_FILES, 2);
 }
 
 static u16 picker_walk(u64 op_id, struct picker_pick *pk) {
@@ -156,12 +147,11 @@ static u16 picker_walk(u64 op_id, struct picker_pick *pk) {
                 break;
             }
             if (total == 0 && cnt > 0) {
-                pk->obj_id = u_g64(ppl, 24); pk->obj_ver = u_g64(ppl, 32);
-                pk->meta_epoch = u_g32(ppl, 52);
-                u16 ll = u_g16(ppl, 56), cl = ll < 23u ? ll : 23u;
-                u_memcpy(pk->cid, ppl + 60, 32);
-                u_memcpy(pk->label, ppl + 92, cl);
-                pk->label[cl] = 0;
+                if (uapp_leaf_disp_extract_pick(ppl, 4096 - 72, (u8 *)pk, sizeof *pk) != 0) {
+                    (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                    err = CAP_ERR_STALE;
+                    break;
+                }
             }
             total += (u32)cnt;
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
@@ -183,12 +173,9 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
     u64 gtok = u_g64(pl, 0);
-    u32 sink = u_g32(pl, 8), dest_ip = u_g32(pl, 12);
-    u16 dest_port = u_g16(pl, 16), proto = u_g16(pl, 18);
     u64 now_ms = (u64)sys0(SYS_CLOCK_NS) / 1000000ull;
-    if (!g_inp.gesture_ready || gtok == 0ull || gtok != g_inp.gesture_tok_id || src_dom != g_focus_dom ||
-        sgen != g_inp.focus_gen || g_inp.gesture_dom_gen != sgen ||
-        now_ms < g_inp.gesture_tok_ms || now_ms - g_inp.gesture_tok_ms > GESTURE_TTL_MS || g_inp.overflow_cnt != 0ull) {
+    u64 gp[6] = { 1, gtok, src_dom, g_focus_dom, sgen, now_ms };
+    if (uapp_leaf_disp_gesture_valid((const u8 *)&g_inp, sizeof g_inp, (const u8 *)gp, sizeof gp) != 1) {
         clear_gesture_state();
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
@@ -208,7 +195,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
     if (eg->ev_m_gen != 0) g_ev_m_gen = eg->ev_m_gen;
-    if (sink != 16u || dest_ip != eg->dest_ip || dest_port != eg->dest_port || proto != eg->proto) {
+    if (uapp_leaf_disp_check_consent(pl, plen, (const u8 *)eg, sizeof *eg) != 1) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
@@ -230,20 +217,20 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     }
 
     struct cap_inp_event *ev = (struct cap_inp_event *)(uintptr_t)(SCRATCH_VA + OFF_INP_EV);
-    int tab_pressed = 0, tab_released = 0;
+    u64 cst[7] = {0, 0, 0, 0, 0, 0, 0};
+    int tab_released = 0;
     u64 t_wait0 = (u64)sys0(SYS_CLOCK_NS);
     while (!tab_released && (u64)sys0(SYS_CLOCK_NS) - t_wait0 < 2000000000ull) {
         if (sys3(SYS_INP_RECV, CAP_INP, SCRATCH_VA + OFF_INP_EV, 1ull) != 0) continue;
         process_inp_event(ev);
-        if (g_inp.overflow_cnt != 0ull || (ev->type == 1u && ev->code == KEY_ESC) ||
-            (ev->type == 1u && ev->code == KEY_ENTER && ev->value == 1u)) {
+        cst[1] = (u64)all_keys_up();
+        cst[6] = g_inp.overflow_cnt;
+        i64 sr = uapp_leaf_disp_step_consent((const u8 *)ev, sizeof *ev, (u8 *)cst, sizeof cst);
+        if (sr < 0) {
             send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
             return;
         }
-        if (ev->type == 1u && ev->code == KEY_TAB) {
-            if (ev->value == 1u) tab_pressed = 1;
-            else if (ev->value == 0u && tab_pressed && all_keys_up()) tab_released = 1;
-        }
+        if (sr == 1) tab_released = 1;
     }
     if (!tab_released || g_inp.overflow_cnt != 0ull) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
@@ -261,46 +248,55 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         return;
     }
     u64 overlay_flush_ns = (u64)sys0(SYS_CLOCK_NS);
-    u64 presented_us_2 = overlay_flush_ns / 1000ull, last_nonenter_us = presented_us_2;
-    u64 presented_seq_2 = g_inp.last_in_seq;
+    u64 presented_us_2 = overlay_flush_ns / 1000ull;
+    cst[0] = 1;
+    cst[3] = presented_us_2;
+    cst[4] = presented_us_2;
+    cst[5] = g_inp.last_in_seq;
 
     int enter_ok = 0;
     t_wait0 = (u64)sys0(SYS_CLOCK_NS);
     while (!enter_ok && (u64)sys0(SYS_CLOCK_NS) - t_wait0 < 2000000000ull) {
         if (sys3(SYS_INP_RECV, CAP_INP, SCRATCH_VA + OFF_INP_EV, 1ull) != 0) continue;
-        int was_all_up = all_keys_up();
+        cst[1] = (u64)all_keys_up();
         process_inp_event(ev);
-        if (g_inp.overflow_cnt != 0ull || (ev->type == 1u && ev->code == KEY_ESC)) {
+        cst[6] = g_inp.overflow_cnt;
+        i64 sr = uapp_leaf_disp_step_consent((const u8 *)ev, sizeof *ev, (u8 *)cst, sizeof cst);
+        if (sr < 0) {
             send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
             return;
         }
-        if (ev->type == 1u && ev->code == KEY_ENTER && ev->value == 1u) {
-            u64 qbase = presented_us_2 > last_nonenter_us ? presented_us_2 : last_nonenter_us;
-            if (!was_all_up || ev->in_seq <= presented_seq_2 || ev->t_us < qbase + 400000ull ||
-                g_inp.overflow_cnt != 0ull) {
-                send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
-                return;
-            }
-            enter_ok = 1;
-        } else if (ev->t_us > last_nonenter_us) {
-            last_nonenter_us = ev->t_us;
-        }
+        if (sr == 1) enter_ok = 1;
     }
     if (!enter_ok) {
         send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
 
-    u64 confirm_ns = (u64)sys0(SYS_CLOCK_NS), expiry_ms = (confirm_ns / 1000000ull) + 4000ull;
+    u64 confirm_ns = (u64)sys0(SYS_CLOCK_NS);
+    u64 expiry_ms = (confirm_ns / 1000000ull) + 4000ull;
     struct consent_ticket_req *treq = (struct consent_ticket_req *)(uintptr_t)(SCRATCH_VA + OFF_TICKET);
-    u_memset(treq, 0, sizeof *treq);
-    treq->req_dom_id = src_dom; treq->owner_dom_id = DOM_FILES; treq->req_dom_gen = sgen;
-    treq->space_id = 2ull; treq->obj_id = pk.obj_id; treq->obj_ver = pk.obj_ver;
-    treq->expiry_ms = expiry_ms; treq->presented_egress_epoch = eg->egress_epoch;
-    treq->obj_meta_epoch = pk.meta_epoch; treq->sink = sink;
-    treq->dest_ip = dest_ip; treq->dest_port = dest_port; treq->proto = proto;
-    treq->ev_m_gen = g_ev_m_gen; treq->picker_space_epoch = pk.epoch;
-    u_memcpy(treq->photo_cid, pk.cid, 32);
+    struct cap32_mint_req nreq;
+    u8 tp[112];
+    u_memset(tp, 0, sizeof tp);
+    u_p32(tp, 0, src_dom);
+    u_p32(tp, 4, pk.meta_epoch);
+    u_p64(tp, 8, sgen);
+    u_p64(tp, 16, pk.obj_id);
+    u_p64(tp, 24, pk.obj_ver);
+    u_p64(tp, 32, expiry_ms);
+    u_p64(tp, 40, eg->egress_epoch);
+    u_p64(tp, 48, pk.epoch);
+    u_p32(tp, 56, 16u);
+    u_p32(tp, 60, eg->dest_ip);
+    u_p16(tp, 64, eg->dest_port);
+    u_p16(tp, 66, eg->proto);
+    u_p32(tp, 68, g_ev_m_gen);
+    u_memcpy(tp + 80, pk.cid, 32);
+    if (uapp_leaf_disp_build_ticket((u8 *)treq, sizeof *treq, (u8 *)&nreq, sizeof nreq, tp, sizeof tp) != 0) {
+        send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_PERM, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+        return;
+    }
 
     i64 tid = sys3(SYS_CAP32_OP, CAP32_OP_TICKET_CREATE, SCRATCH_VA + OFF_TICKET, 0ull);
     if (tid <= 0) {
@@ -308,13 +304,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
         send_env_reply(rtok, OP_UI_CONSENT_REQ, cerr, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
-
-    struct cap32_mint_req nreq;
-    u_memset(&nreq, 0, sizeof nreq);
-    nreq.ticket_id = (u64)tid; nreq.dst_dom_id = src_dom; nreq.obj_meta_epoch = pk.meta_epoch;
-    nreq.dst_dom_gen = sgen; nreq.space_id = 2ull; nreq.obj_id = pk.obj_id; nreq.obj_ver = pk.obj_ver;
-    nreq.expiry_ms = expiry_ms; nreq.sink = sink; nreq.dest_ip = dest_ip;
-    u_memcpy(nreq.photo_cid, pk.cid, 32);
+    nreq.ticket_id = (u64)tid;
 
     u64 nrep_va = 0;
     i64 nrep = files_rpc(OP_UI_CONSENT_TICKET_NOTIFY, (const u8 *)&nreq, sizeof nreq, op_id + 2000ull, &nrep_va, 0);
@@ -357,7 +347,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         const struct cap_ipc_env *env = (const struct cap_ipc_env *)(uintptr_t)pva;
         const u8 *pl = (const u8 *)(uintptr_t)(pva + 72);
         u64 op_id = env->arg3;
-        if (env->magic != CAP_IPC_MAGIC_LE || env->version != 1 || env->opcode != op || plen > 4024u) {
+        if (uapp_leaf_disp_check_env((const u8 *)(uintptr_t)pva, 4096, op, plen) != 1) {
             (void)sys2(SYS_MEM_UNMAP, pva, 1);
             send_env_reply(rtok, op, CAP_ERR_ARG, OUTCOME_CLEAN_NONE, op_id, 0, 0);
             continue;
@@ -398,9 +388,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                     if (sys3(SYS_INP_RECV, CAP_INP, SCRATCH_VA + OFF_INP_EV, 1ull) == 0) process_inp_event(ev);
             }
             u64 gnow_ms = (u64)sys0(SYS_CLOCK_NS) / 1000000ull;
-            if (g_inp.gesture_ready && g_focus_dom == src_dom && g_inp.focus_gen == sgen &&
-                g_inp.gesture_dom_gen == sgen && gnow_ms >= g_inp.gesture_tok_ms &&
-                gnow_ms - g_inp.gesture_tok_ms <= GESTURE_TTL_MS && g_inp.overflow_cnt == 0ull) {
+            u64 gp[6] = { 0, 0, src_dom, g_focus_dom, sgen, gnow_ms };
+            if (uapp_leaf_disp_gesture_valid((const u8 *)&g_inp, sizeof g_inp, (const u8 *)gp, sizeof gp) == 1) {
                 u8 grep[16];
                 u_p64(grep, 0, g_inp.gesture_tok_id); u_p64(grep, 8, g_inp.gesture_tok_ms);
                 send_env_reply(rtok, op, CAP_ERR_OK, OUTCOME_CLEAN_NONE, op_id, 16u, grep);
