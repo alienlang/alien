@@ -999,6 +999,22 @@
           (values acc nil)
           (emit-removed-desc (cdr rks) pfx-sl plen (cons (jp/PRemove kp) acc))))))
 
+  ;; Cold exact identity check for a JInt compared against a non-JInt (only JBig can match).
+  (def- int-big-ident? ((a jp/JVal) (b jp/JVal)) -> bool
+    (match b
+      ((jp/JBig _) (jp/jval-identical? a b))
+      (_ nil)))
+
+  ;; Cold exact identity check for JBig against JBig or JInt (O(len) fast path on equal canonical digits).
+  (def- big-ident? ((a jp/JVal) (b jp/JVal)) -> bool
+    (match a
+      ((jp/JBig x)
+       (match b
+         ((jp/JBig y) (if (str-same? x y) (big-ok? x) (jp/jval-identical? a b)))
+         ((jp/JInt _) (jp/jval-identical? a b))
+         (_ nil)))
+      (_ nil)))
+
   ;; Fast scalar-only array identity check (returns nil immediately on container elements so object arrays are never double-scanned).
   (def- arr-scalar-ident? ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (i i64) (n i64)) -> bool
     (if (fx>= i n)
@@ -1007,11 +1023,11 @@
         (if (or (eq a b)
                 (match a
                   ((jp/JStr x) (match b ((jp/JStr y) (str-same? x y)) (_ nil)))
-                  ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
+                  ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ (int-big-ident? a b))))
                   ((jp/JFloat x) (match b ((jp/JFloat y) (f64-ident? x y)) (_ nil)))
                   ((jp/JBool x) (match b ((jp/JBool y) (eq x y)) (_ nil)))
                   ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
-                  (_ nil)))
+                  (_ (big-ident? a b))))
           (arr-scalar-ident? xa xb (fx+ i 1) n)
           nil))))
 
@@ -1025,11 +1041,10 @@
         ((eq av bv) st)
         ((match av
            ((jp/JStr x) (match bv ((jp/JStr y) (str-same? x y)) (_ nil)))
-           ((jp/JInt x) (match bv ((jp/JInt y) (fx= x y)) (_ nil)))
+           ((jp/JInt x) (match bv ((jp/JInt y) (fx= x y)) (_ (int-big-ident? av bv))))
            ((jp/JFloat x) (match bv ((jp/JFloat y) (f64-ident? x y)) (_ nil)))
            ((jp/JBool x) (match bv ((jp/JBool y) (eq x y)) (_ nil)))
            ((jp/JNull) (match bv ((jp/JNull) t) (_ nil)))
-           ((jp/JBig x) (match bv ((jp/JBig y) (str-same? x y)) (_ nil)))
            ((jp/JArr xa)
             (match bv
               ((jp/JArr xb)
@@ -1040,7 +1055,7 @@
             (match bv
               ((jp/JObj cb) (or (eq ca cb) (and (fx= (str-map-len ca) (str-map-len cb)) (obj-ident-fold? ca cb 1))))
               (_ nil)))
-           (_ nil))
+           (_ (big-ident? av bv)))
          st)
         (t (cons ma (cons k (cdr st)))))))
 
@@ -1148,11 +1163,11 @@
   (def- scalar-ident? ((a jp/JVal) (b jp/JVal)) -> bool
     (match a
       ((jp/JStr x) (match b ((jp/JStr y) (str-same? x y)) (_ nil)))
-      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
+      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ (int-big-ident? a b))))
       ((jp/JFloat x) (match b ((jp/JFloat y) (f64-ident? x y)) (_ nil)))
       ((jp/JBool x) (match b ((jp/JBool y) (eq x y)) (_ nil)))
       ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
-      (_ nil)))
+      (_ (big-ident? a b))))
 
   ;; Direct-style object diff for > 64 keys, producing canonical forward order (removed tail first, then descending ks).
   (def- sdiff-obj-direct-fwd ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal)
@@ -1305,11 +1320,10 @@
          ((null y#) (empty-jmap))
          ((match ,v
             ((jp/JStr x#) (match y# ((jp/JStr sy#) (str-same? x# sy#)) (_ nil)))
-            ((jp/JInt x#) (match y# ((jp/JInt iy#) (fx= x# iy#)) (_ nil)))
+            ((jp/JInt x#) (match y# ((jp/JInt iy#) (fx= x# iy#)) (_ (int-big-ident? ,v y#))))
             ((jp/JFloat x#) (match y# ((jp/JFloat fy#) (f64-ident? x# fy#)) (_ nil)))
             ((jp/JBool x#) (match y# ((jp/JBool by#) (eq x# by#)) (_ nil)))
             ((jp/JNull) (match y# ((jp/JNull) t) (_ nil)))
-            ((jp/JBig x#) (match y# ((jp/JBig by#) (str-same? x# by#)) (_ nil)))
             ((jp/JObj ca#)
              (match y#
                ((jp/JObj cb#) (and (fx= (str-map-len ca#) (str-map-len cb#)) (obj-ident-fold? ca# cb# (fx+ ,next-d 1))))
@@ -1318,7 +1332,7 @@
              (match y#
                ((jp/JArr xb#) (and (fx= (vec-len xa#) (vec-len xb#)) (arr-ident? xa# xb# 0 (fx+ ,next-d 1))))
                (_ nil)))
-            (_ nil))
+            (_ (big-ident? ,v y#)))
           ,mb)
          (t (empty-jmap)))))
 
@@ -1326,7 +1340,7 @@
   (def- ident-at? ((a jp/JVal) (b jp/JVal) (depth i64)) -> bool
     (match a
       ((jp/JStr x) (match b ((jp/JStr y) (str-same? x y)) (_ nil)))
-      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
+      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ (int-big-ident? a b))))
       ((jp/JFloat x) (match b ((jp/JFloat y) (f64-ident? x y)) (_ nil)))
       ((jp/JBool x) (match b ((jp/JBool y) (if x y (not y))) (_ nil)))
       ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
@@ -1342,7 +1356,7 @@
           (and (fx= (str-map-len ma) (str-map-len mb))
                (if (fx> depth 12) (jp/jval-identical? a b) (obj-ident-fold? ma mb (fx+ depth 1)))))
          (_ nil)))
-      (_ (jp/jval-identical? a b))))
+      (_ (big-ident? a b))))
 
   ;; Zero-closure non-nullable map-fold callbacks for object identity at depths 1..4 (eliminates nullable union guard!).
   (def- ident-step-1 ((mb (map str jp/JVal)) (k str) (v jp/JVal)) -> (map str jp/JVal) (ident-step-m mb k v 1))
