@@ -1,0 +1,24 @@
+;;; dw_gpu_query.aln -- Typed AQL Relational Query Descriptors for AlienDW-GPU (Pure)
+
+(module dw_gpu_query
+  (export AqlFilter make-aqlfilter aqlfilter-col aqlfilter-op aqlfilter-lo aqlfilter-hi
+          AqlJoin make-aqljoin aqljoin-mode aqljoin-unique
+          AqlAgg make-aqlagg aqlagg-op aqlagg-nan-policy
+          aql-validate-sort-flags)
+
+  (struct AqlFilter
+    (col i64) (op i64) (lo i64) (hi i64) (dict-id i64))
+
+  (struct AqlJoin
+    (mode i64) (table-slot i64) (unique bool) (deterministic bool))
+
+  (struct AqlAgg
+    (op i64) (nan-policy i64) (has-hint bool) (hint-min i64) (hint-max i64))
+
+  (def- rem-i64 ((a i64) (b i64)) -> i64 (fx- a (fx* (fx/ a b) b)))
+
+  (def aql-validate-sort-flags ((sort-flags i64) (dtype i64)) -> bool
+    (let* ((is-sql (fx= (rem-i64 sort-flags 2) 1))
+           (is-canon (fx= (rem-i64 (fx/ sort-flags 2) 2) 1))
+           (is-flt (or (fx= dtype 5) (fx= dtype 6))))
+      (if is-canon (and is-sql is-flt) t))))

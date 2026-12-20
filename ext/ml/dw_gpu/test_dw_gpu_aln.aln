@@ -1,0 +1,46 @@
+;;; test_dw_gpu_aln.aln -- Pure-Alien Control Plane & Planner Parity Tests
+(import dw_gpu_planner :as dp)
+(import dw_gpu_query :as dq)
+(import dw_gpu_vec :as dv)
+
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name "\n")) 0)
+    (progn (print (cat "[FAIL] " name "\n")) 1)))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((p-rel (dp/dw-plan-arena (dp/preset-rel-only)))
+         (p-hyb (dp/dw-plan-arena (dp/preset-hybrid-vec)))
+         (f0 (check "rel_valid" (dp/dwarenaresult-valid p-rel)))
+         (f1 (check "rel_r2_zero" (fx= (dp/dwarenaresult-sz-r2 p-rel) 0)))
+         (f2 (check "rel_r3_2048" (fx= (dp/dwarenaresult-sz-r3 p-rel) 2048)))
+         (f3 (check "rel_total_aligned"
+                    (fx= (dp/dwarenaresult-total-slab p-rel)
+                         (dp/align-up-256 (dp/dwarenaresult-total-slab p-rel)))))
+         (f4 (check "hyb_valid" (dp/dwarenaresult-valid p-hyb)))
+         (f5 (check "hyb_r2_pos" (fx> (dp/dwarenaresult-sz-r2 p-hyb) 0)))
+         (f6 (check "hyb_total_aligned"
+                    (fx= (dp/dwarenaresult-total-slab p-hyb)
+                         (dp/align-up-256 (dp/dwarenaresult-total-slab p-hyb)))))
+         (f7 (check "sort_guard_ieee_canon_reject" (not (dq/aql-validate-sort-flags 2 5))))
+         (f8 (check "sort_guard_u32_canon_reject" (not (dq/aql-validate-sort-flags 3 2))))
+         (f9 (check "sort_guard_f32_sql_canon_ok" (dq/aql-validate-sort-flags 3 5)))
+         (f10 (check "ivf_deep10m_m48_ok" (dv/aql-validate-ivf-shape 96 48 4096 64 10 128)))
+         (f11 (check "ivf_deep10m_m64_reject" (not (dv/aql-validate-ivf-shape 96 64 4096 64 10 128))))
+         (f12 (check "rel_total_exact_c_lean_parity"
+                     (fx= (dp/dwarenaresult-total-slab p-rel) 278654976)))
+         (f13 (check "hyb_total_exact_c_lean_parity"
+                     (fx= (dp/dwarenaresult-total-slab p-hyb) 260806912)))
+         (f14 (check "hyb_r2_exact_c_lean_parity"
+                     (fx= (dp/dwarenaresult-sz-r2 p-hyb) 119410432)))
+         (f15 (check "hyb_vec_work_exact_c_lean_parity"
+                     (fx= (dp/dwarenaresult-sz-vec p-hyb) 135398400)))
+         (errs (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3))
+                    (fx+ (fx+ (fx+ f4 f5) (fx+ f6 f7))
+                         (fx+ (fx+ (fx+ f8 f9) (fx+ f10 f11))
+                              (fx+ (fx+ f12 f13) (fx+ f14 f15)))))))
+    (print (cat "ALN_REL_TOTAL=" (str (dp/dwarenaresult-total-slab p-rel)) "\n"))
+    (print (cat "ALN_HYB_TOTAL=" (str (dp/dwarenaresult-total-slab p-hyb)) "\n"))
+    (print (cat "ALN_HYB_R2=" (str (dp/dwarenaresult-sz-r2 p-hyb)) "\n"))
+    (print (cat "ALN_HYB_VEC_WORK=" (str (dp/dwarenaresult-sz-vec p-hyb)) "\n"))
+    errs))
