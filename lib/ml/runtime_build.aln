@@ -56,6 +56,10 @@
   (def- gen-ptx-disabled-p () -> bool (!fs-ro !exec)
     (equal (sh/getenv-or "ALIEN_ML_NO_GEN_PTX" "") "1"))
 
+  ;; True when ALIEN_ML_NO_GEN_SPIRV=1 explicitly opts out of generated Pure-Alien Vulkan SPIR-V overlays.
+  (def- gen-spirv-disabled-p () -> bool (!fs-ro !exec)
+    (equal (sh/getenv-or "ALIEN_ML_NO_GEN_SPIRV" "") "1"))
+
   ;; Resolves alien-run for emitting Pure-Alien PTX overlays (ALIEN_RUN, repo build/alien-run, then PATH).
   (def- find-alien-run ((repo-root str)) -> (? str) (!fs-ro !exec)
     (let* ((env-ar (sh/getenv-or "ALIEN_RUN" ""))
@@ -97,7 +101,7 @@
         (cat "isa=" (string-join isa ",")))))
 
   ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, ext/ml/kernels/*.aln, emitter lib deps, mode, and host ISA.
-  (def- compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)) -> str !fs-ro
+  (def- compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool) (gen-spirv-p bool)) -> str !fs-ro
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
            (kdir (sh/path-join src-dir "kernels"))
@@ -107,7 +111,8 @@
            (mode-tag (cat (if asan-p
                             "rt-v4:asan=1:no-recover:-march=native-ffp-contract=off"
                             "rt-v4:asan=0:-O3-march=native-ffp-contract=off")
-                          (if gen-ptx-p ":gen_ptx=1:" ":gen_ptx=0:")
+                          (if gen-ptx-p ":gen_ptx=1" ":gen_ptx=0")
+                          (if gen-spirv-p ":gen_spirv=1:" ":gen_spirv=0:")
                           (host-isa-tag)))
            (parts (cons mode-tag
                         (append (hash-rt-sources-loop src-dir "" c-h-files nil)
@@ -341,7 +346,13 @@
                     ((not (fx= (at res 0) 0))
                      (cons 'err (cat "emit-ptx-overlays: emit_ml_ptx.aln failed: " (at res 2))))
                     ((overlay-headers-regular-p ptx-dir (sys-readdir ptx-dir))
-                     (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir))))
+                     (cond
+                       ((equal only "vulkan-spirv")
+                        (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir))))
+                       ((or (fx= (len only) 0) (equal only "all"))
+                        (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" ptx-dir))))
+                       (t
+                        (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir))))))
                     (t
                      (cons 'err (cat "emit-ptx-overlays: symlinked or non-regular overlay header in " ptx-dir))))))))))))
 
@@ -363,15 +374,23 @@
                 (cons 'ok (cons ptx-dir (cdr r)))
                 (progn (sh/rm-rf ptx-dir) r))))))))
 
-  ;; Emits Pure-Alien PTX overlays into a canonicalized private temp directory when enabled,
-  ;; failing closed when the emitter script, alien-run, or temp dir is missing.
+  ;; Emits Pure-Alien PTX and/or Vulkan SPIR-V overlays into a canonicalized private temp directory.
+  ;; Disabling CUDA PTX (gen-ptx-p=nil / ALIEN_ML_NO_GEN_PTX=1) preserves Vulkan SPIR-V unless
+  ;; ALIEN_ML_NO_GEN_SPIRV=1 is also set.
   (def prepare-ptx-overlays ((repo-root str) (src-dir str) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (if (not gen-ptx-p)
-      (cons 'ok (cons nil nil))
-      (let ((r (emit-ptx-overlays repo-root "all")))
-        (if (eq (car r) 'ok)
-          r
-          (cons 'err (cat "rt-build-daemon: " (str (cdr r)) " (set ALIEN_ML_NO_GEN_PTX=1 to opt out)"))))))
+    (let* ((gen-spirv-p (not (gen-spirv-disabled-p)))
+           (sel (cond
+                  ((and gen-ptx-p gen-spirv-p) "all")
+                  (gen-ptx-p "ptx")
+                  (gen-spirv-p "vulkan-spirv")
+                  (t ""))))
+      (if (fx= (len sel) 0)
+        (cons 'ok (cons nil nil))
+        (let ((r (emit-ptx-overlays repo-root sel)))
+          (if (eq (car r) 'ok)
+            r
+            (cons 'err (cat "rt-build-daemon: " (str (cdr r))
+                            " (set ALIEN_ML_NO_GEN_PTX=1 and/or ALIEN_ML_NO_GEN_SPIRV=1 to opt out)")))))))
 
   ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
   (def- file-sha256-hex ((path str)) -> str !fs-ro
@@ -421,10 +440,11 @@
            (sidecar-path (if is-repo
                            (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
                            (cat out-or-repo ".rt_src.sha256")))
-           (gen-ptx-p (not (gen-ptx-disabled-p))))
+           (gen-ptx-p (not (gen-ptx-disabled-p)))
+           (gen-spirv-p (not (gen-spirv-disabled-p))))
       (if (not (sh/file-p src-path))
         (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
-        (let ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p)))
+        (let ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p)))
           (if (and (sh/file-p out-path)
                    (sh/exec-p out-path)
                    (sh/file-p sidecar-path)
