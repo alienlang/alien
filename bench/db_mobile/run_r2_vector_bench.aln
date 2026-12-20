@@ -509,6 +509,7 @@
                       (alien-bin (sh/path-join root "build/alien"))
                       (lib-dir (sh/path-join root "lib"))
                       (full-obj (sh/path-join wd "profile_full_native.o"))
+                      (hc-obj (sh/path-join wd "host_codec_native.o"))
                       (c-exe (sh/path-join wd "bench_r2_vector"))
                       (heap-aln (sh/path-join wd "arm_admv_heap.aln"))
                       (heap-exe (sh/path-join wd "arm_admv_heap")))
@@ -519,16 +520,23 @@
                                                   "-O2" "--lib" "--lib-dir" lib-dir
                                                   "--file" (sh/path-join root "lib/db_mobile/profile_full_native.aln")
                                                   "--out-obj" full-obj) ""))
+                          (rc1b (if (fx= (at rc1 0) 0)
+                                  (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types"
+                                                     "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                                                     "--lib-dir" lib-dir
+                                                     "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                                     "--out-obj" hc-obj) "")
+                                  rc1))
                           (_hsrc (emit-admv-heap-arm-src heap-aln))
-                          (rc2 (if (fx= (at rc1 0) 0)
+                          (rc2 (if (fx= (at rc1b 0) 0)
                                  (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                                     (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                                    (sh/path-join root "ext/db_mobile/core/adm_crc32c.c")
+                                                    (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                                     (sh/path-join root "bench/db_mobile/bench_r2_vector.c")
-                                                    full-obj "-pthread" "-lm" "-o" c-exe) "")
-                                 rc1))
+                                                    full-obj hc-obj "-pthread" "-lm" "-o" c-exe) "")
+                                 rc1b))
                           (rc3 (if (fx= (at rc2 0) 0)
                                  (sh/exec-cmd (list alien-bin "-O2" "--lib-dir" lib-dir
                                                     "--file" heap-aln "--out-elf" heap-exe) "")

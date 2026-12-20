@@ -125,6 +125,11 @@ static void test_codecs(void) {
     CHECK(adm_admk_decode(buf, len, "fedcba9876543210", enc, &cr2) == ADM_ERR_BAD_RECORD, "admk wrong ed");
     buf[len - 1u] ^= 1u;
     CHECK(adm_admk_decode(buf, len, ed, enc, &cr2) == ADM_ERR_BAD_RECORD, "admk bad crc");
+    /* Intentional strictness (Sol M3): embedded NUL inside wire enc_name must be rejected even with valid CRC32C. */
+    CHECK(adm_admk_encode(&cr, buf, sizeof(buf), &len) == ADM_OK, "admk re-encode for nul check");
+    buf[len - 5u] = 0u;
+    adm_put_le32(buf + len - 4u, adm_crc32c(buf, len - 4u));
+    CHECK(adm_admk_decode(buf, len, ed, enc, &cr2) == ADM_ERR_BAD_RECORD, "admk embedded nul in wire enc_name rejected");
 
     CHECK(adm_admt_encode(&cr, buf, sizeof(buf), &len) == ADM_OK, "admt encode");
     CHECK(adm_admt_decode(buf, len, ed, enc, &cr2) == ADM_OK, "admt decode");
