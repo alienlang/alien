@@ -17,6 +17,12 @@ def snapslot_off_r3 : Word := (sWord 40)
 def snapslot_off_state : Word := (sWord 48)
 def snapslot_off_rsv : Word := (sWord 56)
 
+def cid32_sizeof : Word := (sWord 32)
+def cid32_off_r0 : Word := (sWord 0)
+def cid32_off_r1 : Word := (sWord 8)
+def cid32_off_r2 : Word := (sWord 16)
+def cid32_off_r3 : Word := (sWord 24)
+
 def blk32_sizeof : Word := (sWord 32)
 def blk32_off_w0 : Word := (sWord 0)
 def blk32_off_w1 : Word := (sWord 8)
@@ -51,25 +57,6 @@ def blk128_off_w13 : Word := (sWord 104)
 def blk128_off_w14 : Word := (sWord 112)
 def blk128_off_w15 : Word := (sWord 120)
 
-def entry128_sizeof : Word := (sWord 132)
-def entry128_off_elen : Word := (sWord 0)
-def entry128_off_w0 : Word := (sWord 4)
-def entry128_off_w1 : Word := (sWord 12)
-def entry128_off_w2 : Word := (sWord 20)
-def entry128_off_w3 : Word := (sWord 28)
-def entry128_off_w4 : Word := (sWord 36)
-def entry128_off_w5 : Word := (sWord 44)
-def entry128_off_w6 : Word := (sWord 52)
-def entry128_off_w7 : Word := (sWord 60)
-def entry128_off_w8 : Word := (sWord 68)
-def entry128_off_w9 : Word := (sWord 76)
-def entry128_off_w10 : Word := (sWord 84)
-def entry128_off_w11 : Word := (sWord 92)
-def entry128_off_w12 : Word := (sWord 100)
-def entry128_off_w13 : Word := (sWord 108)
-def entry128_off_w14 : Word := (sWord 116)
-def entry128_off_w15 : Word := (sWord 124)
-
 def crcrow_sizeof : Word := (sWord 32)
 def crcrow_off_s0 : Word := (sWord 0)
 def crcrow_off_s1 : Word := (sWord 4)
@@ -81,92 +68,117 @@ def crcrow_off_s6 : Word := (sWord 24)
 def crcrow_off_s7 : Word := (sWord 28)
 
 def cow_snapshot_pin_s2 (v_tbl : Slice) (v_src : Slice) (v_roff : Word) (v_gen : Word) : SRes Word (Slice) :=
-  if (BitVec.slt v_tbl.len (sWord 64)) then
+  if ((BitVec.slt v_tbl.len (sWord 64)) || (BitVec.slt v_roff (sWord 0)) || (BitVec.slt v_src.len (sWord 32)) || (BitVec.slt (v_src.len - (sWord 32)) v_roff)) then
     SRes.ok (sWord (-1)) v_tbl
   else
-    match Slice.load 8 v_tbl (sWord 0) with
+    match Slice.fieldLoad 0 8 v_src v_roff with
     | none => SRes.trap v_tbl
     | some t_0 =>
-      let t_1 : Word := t_0
-      match Slice.load 8 v_tbl (sWord 8) with
+      match Slice.fieldLoad 8 8 v_src v_roff with
       | none => SRes.trap v_tbl
-      | some t_2 =>
-        let t_3 : Word := t_2
-        match Slice.load 8 v_tbl (sWord 16) with
+      | some t_1 =>
+        match Slice.fieldLoad 16 8 v_src v_roff with
         | none => SRes.trap v_tbl
-        | some t_4 =>
-          let t_5 : Word := t_4
-          match Slice.load 8 v_tbl (sWord 24) with
+        | some t_2 =>
+          match Slice.fieldLoad 24 8 v_src v_roff with
           | none => SRes.trap v_tbl
-          | some t_6 =>
-            let t_7 : Word := t_6
-            if ((BitVec.slt t_3 (sWord 1)) || (BitVec.slt (sSar (v_tbl.len - (sWord 64)) (sWord 6)) t_3) || (BitVec.ult t_3 t_1) || (BitVec.ult (sWord 4503599627370493) (t_7 - (sWord 1))) || (BitVec.ult (sWord 4503599627370494) (t_5 - (sWord 1)))) then
+          | some t_3 =>
+            if (((t_0 ||| t_1) ||| (t_2 ||| t_3)) == (sWord 0)) then
               SRes.ok (sWord (-1)) v_tbl
             else
-              if ((BitVec.slt v_roff (sWord 0)) || (BitVec.slt v_src.len (sWord 32)) || (BitVec.slt (v_src.len - (sWord 32)) v_roff)) then
-                SRes.ok (sWord (-1)) v_tbl
-              else
-                match Slice.load 8 v_src v_roff with
-                | none => SRes.trap v_tbl
-                | some t_8 =>
-                  let t_9 : Word := t_8
-                  match Slice.load 8 v_src (v_roff + (sWord 8)) with
+              match Slice.load 8 v_tbl (sWord 16) with
+              | none => SRes.trap v_tbl
+              | some t_4 =>
+                let t_5 : Word := t_4
+                if ((sShr (t_5 ||| (t_5 - (sWord 1))) (sWord 52)) != (sWord 0)) then
+                  SRes.ok (sWord (-1)) v_tbl
+                else
+                  match Slice.load 8 v_tbl (sWord 24) with
                   | none => SRes.trap v_tbl
-                  | some t_10 =>
-                    let t_11 : Word := t_10
-                    match Slice.load 8 v_src (v_roff + (sWord 16)) with
-                    | none => SRes.trap v_tbl
-                    | some t_12 =>
-                      let t_13 : Word := t_12
-                      match Slice.load 8 v_src (v_roff + (sWord 24)) with
+                  | some t_6 =>
+                    let t_7 : Word := t_6
+                    if ((sShr ((t_7 + (sWord 1)) ||| (t_7 - (sWord 1))) (sWord 52)) != (sWord 0)) then
+                      SRes.ok (sWord (-1)) v_tbl
+                    else
+                      match Slice.load 8 v_tbl (sWord 8) with
                       | none => SRes.trap v_tbl
-                      | some t_14 =>
-                        let t_15 : Word := t_14
-                        if (((t_9 ||| t_11) ||| (t_13 ||| t_15)) == (sWord 0)) then
+                      | some t_8 =>
+                        let t_9 : Word := t_8
+                        if ((BitVec.slt t_9 (sWord 1)) || (BitVec.slt (sSar (v_tbl.len - (sWord 64)) (sWord 6)) t_9)) then
                           SRes.ok (sWord (-1)) v_tbl
                         else
-                          if (v_gen != t_5) then
-                            SRes.ok (sWord (-2)) v_tbl
-                          else
-                            if (BitVec.sle t_3 t_1) then
-                              SRes.ok (sWord (-3)) v_tbl
+                          match Slice.load 8 v_tbl (sWord 0) with
+                          | none => SRes.trap v_tbl
+                          | some t_10 =>
+                            let t_11 : Word := t_10
+                            if (BitVec.ult t_9 t_11) then
+                              SRes.ok (sWord (-1)) v_tbl
                             else
-                              let t_16 : Word := (t_1 + (sWord 1))
-                              if ((BitVec.slt t_16 (sWord 1)) || (BitVec.sle (sSar v_tbl.len (sWord 6)) t_16)) then
-                                SRes.ok (sWord (-1)) v_tbl
-                              else
-                                let t_17 : Word := (t_16 * (sWord 64))
-                                match Slice.fieldStore 0 8 v_tbl t_17 t_7 with
-                                | none => SRes.trap v_tbl
-                                | some t_18 =>
-                                  match Slice.fieldStore 8 8 t_18 t_17 v_gen with
-                                  | none => SRes.trap t_18
-                                  | some t_19 =>
-                                    match Slice.fieldStore 16 8 t_19 t_17 t_9 with
-                                    | none => SRes.trap t_19
-                                    | some t_20 =>
-                                      match Slice.fieldStore 24 8 t_20 t_17 t_11 with
-                                      | none => SRes.trap t_20
-                                      | some t_21 =>
-                                        match Slice.fieldStore 32 8 t_21 t_17 t_13 with
-                                        | none => SRes.trap t_21
-                                        | some t_22 =>
-                                          match Slice.fieldStore 40 8 t_22 t_17 t_15 with
-                                          | none => SRes.trap t_22
-                                          | some t_23 =>
-                                            match Slice.fieldStore 48 8 t_23 t_17 (sWord 1) with
-                                            | none => SRes.trap t_23
-                                            | some t_24 =>
-                                              match Slice.fieldStore 56 8 t_24 t_17 (sWord 0) with
-                                              | none => SRes.trap t_24
-                                              | some t_25 =>
-                                                match Slice.store 8 t_25 (sWord 0) (t_1 + (sWord 1)) with
-                                                | none => SRes.trap t_25
-                                                | some t_26 =>
-                                                  match Slice.store 8 t_26 (sWord 24) (t_7 + (sWord 1)) with
-                                                  | none => SRes.trap t_26
-                                                  | some t_27 =>
-                                                    SRes.ok t_7 t_27
+                              match Slice.load 8 v_tbl (sWord 16) with
+                              | none => SRes.trap v_tbl
+                              | some t_12 =>
+                                if (v_gen != t_12) then
+                                  SRes.ok (sWord (-2)) v_tbl
+                                else
+                                  if (BitVec.sle t_9 t_11) then
+                                    SRes.ok (sWord (-3)) v_tbl
+                                  else
+                                    let t_13 : Word := (t_11 + (sWord 1))
+                                    if ((BitVec.slt t_13 (sWord 1)) || (BitVec.sle (sSar v_tbl.len (sWord 6)) t_13)) then
+                                      SRes.ok (sWord (-1)) v_tbl
+                                    else
+                                      let t_14 : Word := (sShl t_13 (sWord 6))
+                                      match Slice.fieldLoad 0 8 v_src v_roff with
+                                      | none => SRes.trap v_tbl
+                                      | some t_15 =>
+                                        let t_16 : Word := t_15
+                                        match Slice.fieldLoad 8 8 v_src v_roff with
+                                        | none => SRes.trap v_tbl
+                                        | some t_17 =>
+                                          let t_18 : Word := t_17
+                                          match Slice.fieldLoad 16 8 v_src v_roff with
+                                          | none => SRes.trap v_tbl
+                                          | some t_19 =>
+                                            let t_20 : Word := t_19
+                                            match Slice.fieldLoad 24 8 v_src v_roff with
+                                            | none => SRes.trap v_tbl
+                                            | some t_21 =>
+                                              let t_22 : Word := t_21
+                                              match Slice.fieldStore 8 8 v_tbl t_14 v_gen with
+                                              | none => SRes.trap v_tbl
+                                              | some t_23 =>
+                                                match Slice.fieldStore 48 8 t_23 t_14 (sWord 1) with
+                                                | none => SRes.trap t_23
+                                                | some t_24 =>
+                                                  match Slice.fieldStore 56 8 t_24 t_14 (sWord 0) with
+                                                  | none => SRes.trap t_24
+                                                  | some t_25 =>
+                                                    match Slice.fieldStore 16 8 t_25 t_14 t_16 with
+                                                    | none => SRes.trap t_25
+                                                    | some t_26 =>
+                                                      match Slice.fieldStore 24 8 t_26 t_14 t_18 with
+                                                      | none => SRes.trap t_26
+                                                      | some t_27 =>
+                                                        match Slice.fieldStore 32 8 t_27 t_14 t_20 with
+                                                        | none => SRes.trap t_27
+                                                        | some t_28 =>
+                                                          match Slice.fieldStore 40 8 t_28 t_14 t_22 with
+                                                          | none => SRes.trap t_28
+                                                          | some t_29 =>
+                                                            match Slice.load 8 t_29 (sWord 24) with
+                                                            | none => SRes.trap t_29
+                                                            | some t_30 =>
+                                                              let t_31 : Word := t_30
+                                                              match Slice.fieldStore 0 8 t_29 t_14 t_31 with
+                                                              | none => SRes.trap t_29
+                                                              | some t_32 =>
+                                                                match Slice.store 8 t_32 (sWord 0) t_13 with
+                                                                | none => SRes.trap t_32
+                                                                | some t_33 =>
+                                                                  match Slice.store 8 t_33 (sWord 24) (t_31 + (sWord 1)) with
+                                                                  | none => SRes.trap t_33
+                                                                  | some t_34 =>
+                                                                    SRes.ok t_31 t_34
 
 def hot_log_read_4k_s2_loop_0 (fuel : Nat) (t_15 : Word) (t_16 : Word) (t_17 : Slice) (t_18 : Word) (t_19 : Word) (t_20 : Word) (t_21 : Slice) : SRes (Flow Word (Word × (Word × (Word)))) (Slice) :=
   match fuel with
@@ -307,43 +319,43 @@ def hot_log_read_4k_s2_loop_0 (fuel : Nat) (t_15 : Word) (t_16 : Word) (t_17 : S
                                                                       let t_87 : Word := (t_20 + (sWord 128))
                                                                       AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_0 t_14 t_15 t_16 t_17 t_85 t_86 t_87 t_83
 
-def hot_log_read_4k_s2_loop_1 (fuel : Nat) (t_93 : Word) (t_94 : Slice) (t_95 : Word) (t_96 : Word) (t_97 : Word) (t_98 : Slice) : SRes (Flow Word (Word × (Word × (Word)))) (Slice) :=
+def hot_log_read_4k_s2_loop_1 (fuel : Nat) (t_94 : Word) (t_95 : Slice) (t_96 : Word) (t_97 : Word) (t_98 : Word) (t_99 : Slice) : SRes (Flow Word (Word × (Word × (Word)))) (Slice) :=
   match fuel with
-  | 0 => SRes.outOfFuel t_98
-  | t_92 + 1 =>
-    if !((BitVec.sle (t_96 + (sWord 8)) t_93)) then
-      SRes.ok (Flow.next (t_95, (t_96, t_97))) t_98
+  | 0 => SRes.outOfFuel t_99
+  | t_93 + 1 =>
+    if !((BitVec.sle (t_97 + (sWord 8)) t_94)) then
+      SRes.ok (Flow.next (t_96, (t_97, t_98))) t_99
     else
-      match Slice.load 8 t_94 t_96 with
-      | none => SRes.trap t_98
-      | some t_99 =>
-        let t_100 : Word := t_99
-        match Slice.store 8 t_98 t_97 t_100 with
-        | none => SRes.trap t_98
-        | some t_101 =>
-          let t_102 : Word := ((t_95 ^^^ t_100) * (sWord 1099511628211))
-          let t_103 : Word := (t_96 + (sWord 8))
+      match Slice.load 8 t_95 t_97 with
+      | none => SRes.trap t_99
+      | some t_100 =>
+        let t_101 : Word := t_100
+        match Slice.store 8 t_99 t_98 t_101 with
+        | none => SRes.trap t_99
+        | some t_102 =>
+          let t_103 : Word := ((t_96 ^^^ t_101) * (sWord 1099511628211))
           let t_104 : Word := (t_97 + (sWord 8))
-          AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_1 t_92 t_93 t_94 t_102 t_103 t_104 t_101
+          let t_105 : Word := (t_98 + (sWord 8))
+          AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_1 t_93 t_94 t_95 t_103 t_104 t_105 t_102
 
-def hot_log_read_4k_s2_loop_2 (fuel : Nat) (t_110 : Word) (t_111 : Slice) (t_112 : Word) (t_113 : Word) (t_114 : Word) (t_115 : Slice) : SRes (Flow Word (Word × (Word × (Word)))) (Slice) :=
+def hot_log_read_4k_s2_loop_2 (fuel : Nat) (t_111 : Word) (t_112 : Slice) (t_113 : Word) (t_114 : Word) (t_115 : Word) (t_116 : Slice) : SRes (Flow Word (Word × (Word × (Word)))) (Slice) :=
   match fuel with
-  | 0 => SRes.outOfFuel t_115
-  | t_109 + 1 =>
-    if !((BitVec.slt t_113 t_110)) then
-      SRes.ok (Flow.next (t_112, (t_113, t_114))) t_115
+  | 0 => SRes.outOfFuel t_116
+  | t_110 + 1 =>
+    if !((BitVec.slt t_114 t_111)) then
+      SRes.ok (Flow.next (t_113, (t_114, t_115))) t_116
     else
-      match Slice.load 1 t_111 t_113 with
-      | none => SRes.trap t_115
-      | some t_116 =>
-        let t_117 : Word := t_116
-        match Slice.store 1 t_115 t_114 t_117 with
-        | none => SRes.trap t_115
-        | some t_118 =>
-          let t_119 : Word := ((t_112 ^^^ t_117) * (sWord 1099511628211))
-          let t_120 : Word := (t_113 + (sWord 1))
+      match Slice.load 1 t_112 t_114 with
+      | none => SRes.trap t_116
+      | some t_117 =>
+        let t_118 : Word := t_117
+        match Slice.store 1 t_116 t_115 t_118 with
+        | none => SRes.trap t_116
+        | some t_119 =>
+          let t_120 : Word := ((t_113 ^^^ t_118) * (sWord 1099511628211))
           let t_121 : Word := (t_114 + (sWord 1))
-          AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_2 t_109 t_110 t_111 t_119 t_120 t_121 t_118
+          let t_122 : Word := (t_115 + (sWord 1))
+          AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_2 t_110 t_111 t_112 t_120 t_121 t_122 t_119
 
 def hot_log_read_4k_s2 (v_ring : Slice) (v_out : Slice) (v_start : Word) (v_maxn : Word) : SRes Word (Slice) :=
   if ((BitVec.slt v_ring.len (sWord 64)) || (BitVec.slt v_out.len (sWord 8))) then
@@ -369,438 +381,294 @@ def hot_log_read_4k_s2 (v_ring : Slice) (v_out : Slice) (v_start : Word) (v_maxn
             let t_7 : Word := ((sWord 64) + (if (BitVec.slt v_start t_1) then v_start else t_1))
             let t_8 : Word := (t_7 + t_5)
             let t_9 : Word := (sWord 8)
-            let t_10 : Word := (t_8 - (sWord 128))
-            let t_11 : Word := (v_ring.len - (sWord 128))
-            let t_12 : Word := (v_out.len - (sWord 128))
-            let t_13 : Word := (if (BitVec.slt t_10 t_11) then t_10 else t_11)
-            match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_0 defaultFuel t_13 t_12 v_ring t_6 t_7 t_9 v_out with
-            | SRes.trap ms_t => SRes.trap ms_t
-            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-            | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok rv_w ms_w
-            | SRes.ok (Flow.next (t_88, (t_89, t_90))) t_91 =>
-              match (if (BitVec.slt t_89 t_8) then
-                match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_1 defaultFuel t_8 v_ring t_88 t_89 t_90 t_91 with
-                | SRes.trap ms_t => SRes.trap ms_t
-                | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                | SRes.ok (Flow.next (t_105, (t_106, t_107))) t_108 =>
-                  match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_2 defaultFuel t_8 v_ring t_105 t_106 t_107 t_108 with
-                  | SRes.trap ms_t => SRes.trap ms_t
-                  | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                  | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                  | SRes.ok (Flow.next (t_122, (t_123, t_124))) t_125 =>
-                    SRes.ok (Flow.next (t_122, (t_123, t_124))) t_125
-              else
-                SRes.ok (Flow.next (t_88, (t_89, t_90))) t_91) with
+            if (BitVec.slt t_7 (sWord 0)) then
+              SRes.ok (sWord (-1)) v_out
+            else
+              let t_10 : Word := (t_8 - (sWord 128))
+              let t_11 : Word := (v_ring.len - (sWord 128))
+              let t_12 : Word := (v_out.len - (sWord 128))
+              let t_13 : Word := (if (BitVec.slt t_10 t_11) then t_10 else t_11)
+              match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_0 defaultFuel t_13 t_12 v_ring t_6 t_7 t_9 v_out with
               | SRes.trap ms_t => SRes.trap ms_t
               | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-              | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-              | SRes.ok (Flow.next (t_126, (_, t_128))) t_129 =>
-                match Slice.store 8 t_129 (sWord 0) t_126 with
-                | none => SRes.trap t_129
-                | some t_130 =>
-                  SRes.ok (t_128 - (sWord 8)) t_130
+              | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok rv_w ms_w
+              | SRes.ok (Flow.next (t_88, (t_89, t_90))) t_91 =>
+                if (t_89 == t_8) then
+                  match Slice.store 8 t_91 (sWord 0) t_88 with
+                  | none => SRes.trap t_91
+                  | some t_92 =>
+                    SRes.ok (t_90 - (sWord 8)) t_92
+                else
+                  match (if (BitVec.slt t_89 t_8) then
+                    match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_1 defaultFuel t_8 v_ring t_88 t_89 t_90 t_91 with
+                    | SRes.trap ms_t => SRes.trap ms_t
+                    | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                    | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
+                    | SRes.ok (Flow.next (t_106, (t_107, t_108))) t_109 =>
+                      match AlienOS.ExtractedAlienFsS2.hot_log_read_4k_s2_loop_2 defaultFuel t_8 v_ring t_106 t_107 t_108 t_109 with
+                      | SRes.trap ms_t => SRes.trap ms_t
+                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                      | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
+                      | SRes.ok (Flow.next (t_123, (t_124, t_125))) t_126 =>
+                        SRes.ok (Flow.next (t_123, (t_124, t_125))) t_126
+                  else
+                    SRes.ok (Flow.next (t_88, (t_89, t_90))) t_91) with
+                  | SRes.trap ms_t => SRes.trap ms_t
+                  | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                  | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                  | SRes.ok (Flow.next (t_127, (_, t_129))) t_130 =>
+                    match Slice.store 8 t_130 (sWord 0) t_127 with
+                    | none => SRes.trap t_130
+                    | some t_131 =>
+                      SRes.ok (t_129 - (sWord 8)) t_131
 
-def hot_log_append_s2_loop_0 (fuel : Nat) (t_53 : Word) (t_54 : Word) (t_55 : Word) (t_56 : Slice) (t_57 : Word) (t_58 : Word) (t_59 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
+def hot_log_append_s2_loop_0 (fuel : Nat) (t_21 : Word) (t_22 : Word) (t_23 : Word) (t_24 : Slice) (t_25 : Word) (t_26 : Word) (t_27 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
   match fuel with
-  | 0 => SRes.outOfFuel t_59
-  | t_52 + 1 =>
-    if !(((BitVec.sle (t_57 + (sWord 128)) t_53) && (BitVec.sle (t_57 + (sWord 128)) t_55) && (BitVec.sle (t_58 + (sWord 128)) t_54))) then
-      SRes.ok (Flow.next (t_57, t_58)) t_59
+  | 0 => SRes.outOfFuel t_27
+  | t_20 + 1 =>
+    if !(((BitVec.sle t_25 t_21) && (BitVec.sle t_25 t_23) && (BitVec.sle t_26 t_22))) then
+      SRes.ok (Flow.next (t_25, t_26)) t_27
     else
-      match Slice.fieldLoad 120 8 t_56 t_57 with
-      | none => SRes.trap t_59
-      | some t_60 =>
-        match Slice.fieldStore 120 8 t_59 t_58 t_60 with
-        | none => SRes.trap t_59
-        | some t_61 =>
-          match Slice.fieldLoad 112 8 t_56 t_57 with
-          | none => SRes.trap t_61
-          | some t_62 =>
-            match Slice.fieldStore 112 8 t_61 t_58 t_62 with
-            | none => SRes.trap t_61
-            | some t_63 =>
-              match Slice.fieldLoad 104 8 t_56 t_57 with
-              | none => SRes.trap t_63
-              | some t_64 =>
-                match Slice.fieldStore 104 8 t_63 t_58 t_64 with
-                | none => SRes.trap t_63
-                | some t_65 =>
-                  match Slice.fieldLoad 96 8 t_56 t_57 with
-                  | none => SRes.trap t_65
-                  | some t_66 =>
-                    match Slice.fieldStore 96 8 t_65 t_58 t_66 with
-                    | none => SRes.trap t_65
-                    | some t_67 =>
-                      match Slice.fieldLoad 88 8 t_56 t_57 with
-                      | none => SRes.trap t_67
-                      | some t_68 =>
-                        match Slice.fieldStore 88 8 t_67 t_58 t_68 with
-                        | none => SRes.trap t_67
-                        | some t_69 =>
-                          match Slice.fieldLoad 80 8 t_56 t_57 with
-                          | none => SRes.trap t_69
-                          | some t_70 =>
-                            match Slice.fieldStore 80 8 t_69 t_58 t_70 with
-                            | none => SRes.trap t_69
-                            | some t_71 =>
-                              match Slice.fieldLoad 72 8 t_56 t_57 with
-                              | none => SRes.trap t_71
-                              | some t_72 =>
-                                match Slice.fieldStore 72 8 t_71 t_58 t_72 with
-                                | none => SRes.trap t_71
-                                | some t_73 =>
-                                  match Slice.fieldLoad 64 8 t_56 t_57 with
-                                  | none => SRes.trap t_73
-                                  | some t_74 =>
-                                    match Slice.fieldStore 64 8 t_73 t_58 t_74 with
-                                    | none => SRes.trap t_73
-                                    | some t_75 =>
-                                      match Slice.fieldLoad 56 8 t_56 t_57 with
-                                      | none => SRes.trap t_75
-                                      | some t_76 =>
-                                        match Slice.fieldStore 56 8 t_75 t_58 t_76 with
-                                        | none => SRes.trap t_75
-                                        | some t_77 =>
-                                          match Slice.fieldLoad 48 8 t_56 t_57 with
-                                          | none => SRes.trap t_77
-                                          | some t_78 =>
-                                            match Slice.fieldStore 48 8 t_77 t_58 t_78 with
-                                            | none => SRes.trap t_77
-                                            | some t_79 =>
-                                              match Slice.fieldLoad 40 8 t_56 t_57 with
-                                              | none => SRes.trap t_79
-                                              | some t_80 =>
-                                                match Slice.fieldStore 40 8 t_79 t_58 t_80 with
-                                                | none => SRes.trap t_79
-                                                | some t_81 =>
-                                                  match Slice.fieldLoad 32 8 t_56 t_57 with
-                                                  | none => SRes.trap t_81
-                                                  | some t_82 =>
-                                                    match Slice.fieldStore 32 8 t_81 t_58 t_82 with
-                                                    | none => SRes.trap t_81
-                                                    | some t_83 =>
-                                                      match Slice.fieldLoad 24 8 t_56 t_57 with
-                                                      | none => SRes.trap t_83
-                                                      | some t_84 =>
-                                                        match Slice.fieldStore 24 8 t_83 t_58 t_84 with
-                                                        | none => SRes.trap t_83
-                                                        | some t_85 =>
-                                                          match Slice.fieldLoad 16 8 t_56 t_57 with
-                                                          | none => SRes.trap t_85
-                                                          | some t_86 =>
-                                                            match Slice.fieldStore 16 8 t_85 t_58 t_86 with
-                                                            | none => SRes.trap t_85
-                                                            | some t_87 =>
-                                                              match Slice.fieldLoad 8 8 t_56 t_57 with
-                                                              | none => SRes.trap t_87
-                                                              | some t_88 =>
-                                                                match Slice.fieldStore 8 8 t_87 t_58 t_88 with
-                                                                | none => SRes.trap t_87
-                                                                | some t_89 =>
-                                                                  match Slice.fieldLoad 0 8 t_56 t_57 with
-                                                                  | none => SRes.trap t_89
-                                                                  | some t_90 =>
-                                                                    match Slice.fieldStore 0 8 t_89 t_58 t_90 with
-                                                                    | none => SRes.trap t_89
-                                                                    | some t_91 =>
-                                                                      let t_92 : Word := (t_57 + (sWord 128))
-                                                                      let t_93 : Word := (t_58 + (sWord 128))
-                                                                      AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_0 t_52 t_53 t_54 t_55 t_56 t_92 t_93 t_91
+      match Slice.fieldLoad 120 8 t_24 t_25 with
+      | none => SRes.trap t_27
+      | some t_28 =>
+        match Slice.fieldStore 120 8 t_27 t_26 t_28 with
+        | none => SRes.trap t_27
+        | some t_29 =>
+          match Slice.fieldLoad 112 8 t_24 t_25 with
+          | none => SRes.trap t_29
+          | some t_30 =>
+            match Slice.fieldStore 112 8 t_29 t_26 t_30 with
+            | none => SRes.trap t_29
+            | some t_31 =>
+              match Slice.fieldLoad 104 8 t_24 t_25 with
+              | none => SRes.trap t_31
+              | some t_32 =>
+                match Slice.fieldStore 104 8 t_31 t_26 t_32 with
+                | none => SRes.trap t_31
+                | some t_33 =>
+                  match Slice.fieldLoad 96 8 t_24 t_25 with
+                  | none => SRes.trap t_33
+                  | some t_34 =>
+                    match Slice.fieldStore 96 8 t_33 t_26 t_34 with
+                    | none => SRes.trap t_33
+                    | some t_35 =>
+                      match Slice.fieldLoad 88 8 t_24 t_25 with
+                      | none => SRes.trap t_35
+                      | some t_36 =>
+                        match Slice.fieldStore 88 8 t_35 t_26 t_36 with
+                        | none => SRes.trap t_35
+                        | some t_37 =>
+                          match Slice.fieldLoad 80 8 t_24 t_25 with
+                          | none => SRes.trap t_37
+                          | some t_38 =>
+                            match Slice.fieldStore 80 8 t_37 t_26 t_38 with
+                            | none => SRes.trap t_37
+                            | some t_39 =>
+                              match Slice.fieldLoad 72 8 t_24 t_25 with
+                              | none => SRes.trap t_39
+                              | some t_40 =>
+                                match Slice.fieldStore 72 8 t_39 t_26 t_40 with
+                                | none => SRes.trap t_39
+                                | some t_41 =>
+                                  match Slice.fieldLoad 64 8 t_24 t_25 with
+                                  | none => SRes.trap t_41
+                                  | some t_42 =>
+                                    match Slice.fieldStore 64 8 t_41 t_26 t_42 with
+                                    | none => SRes.trap t_41
+                                    | some t_43 =>
+                                      match Slice.fieldLoad 56 8 t_24 t_25 with
+                                      | none => SRes.trap t_43
+                                      | some t_44 =>
+                                        match Slice.fieldStore 56 8 t_43 t_26 t_44 with
+                                        | none => SRes.trap t_43
+                                        | some t_45 =>
+                                          match Slice.fieldLoad 48 8 t_24 t_25 with
+                                          | none => SRes.trap t_45
+                                          | some t_46 =>
+                                            match Slice.fieldStore 48 8 t_45 t_26 t_46 with
+                                            | none => SRes.trap t_45
+                                            | some t_47 =>
+                                              match Slice.fieldLoad 40 8 t_24 t_25 with
+                                              | none => SRes.trap t_47
+                                              | some t_48 =>
+                                                match Slice.fieldStore 40 8 t_47 t_26 t_48 with
+                                                | none => SRes.trap t_47
+                                                | some t_49 =>
+                                                  match Slice.fieldLoad 32 8 t_24 t_25 with
+                                                  | none => SRes.trap t_49
+                                                  | some t_50 =>
+                                                    match Slice.fieldStore 32 8 t_49 t_26 t_50 with
+                                                    | none => SRes.trap t_49
+                                                    | some t_51 =>
+                                                      match Slice.fieldLoad 24 8 t_24 t_25 with
+                                                      | none => SRes.trap t_51
+                                                      | some t_52 =>
+                                                        match Slice.fieldStore 24 8 t_51 t_26 t_52 with
+                                                        | none => SRes.trap t_51
+                                                        | some t_53 =>
+                                                          match Slice.fieldLoad 16 8 t_24 t_25 with
+                                                          | none => SRes.trap t_53
+                                                          | some t_54 =>
+                                                            match Slice.fieldStore 16 8 t_53 t_26 t_54 with
+                                                            | none => SRes.trap t_53
+                                                            | some t_55 =>
+                                                              match Slice.fieldLoad 8 8 t_24 t_25 with
+                                                              | none => SRes.trap t_55
+                                                              | some t_56 =>
+                                                                match Slice.fieldStore 8 8 t_55 t_26 t_56 with
+                                                                | none => SRes.trap t_55
+                                                                | some t_57 =>
+                                                                  match Slice.fieldLoad 0 8 t_24 t_25 with
+                                                                  | none => SRes.trap t_57
+                                                                  | some t_58 =>
+                                                                    match Slice.fieldStore 0 8 t_57 t_26 t_58 with
+                                                                    | none => SRes.trap t_57
+                                                                    | some t_59 =>
+                                                                      let t_60 : Word := (t_25 + (sWord 128))
+                                                                      let t_61 : Word := (t_26 + (sWord 128))
+                                                                      AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_0 t_20 t_21 t_22 t_23 t_24 t_60 t_61 t_59
 
-def hot_log_append_s2_loop_1 (fuel : Nat) (t_98 : Word) (t_99 : Word) (t_100 : Word) (t_101 : Slice) (t_102 : Word) (t_103 : Word) (t_104 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
+def hot_log_append_s2_loop_1 (fuel : Nat) (t_66 : Word) (t_67 : Slice) (t_68 : Word) (t_69 : Word) (t_70 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
   match fuel with
-  | 0 => SRes.outOfFuel t_104
-  | t_97 + 1 =>
-    if !(((BitVec.sle (t_102 + (sWord 8)) t_98) && (BitVec.sle (t_102 + (sWord 8)) t_100) && (BitVec.sle (t_103 + (sWord 8)) t_99))) then
-      SRes.ok (Flow.next (t_102, t_103)) t_104
+  | 0 => SRes.outOfFuel t_70
+  | t_65 + 1 =>
+    if !(((BitVec.sle (t_68 + (sWord 8)) t_66) && (BitVec.sle (t_68 + (sWord 8)) t_67.len) && (BitVec.sle (t_69 + (sWord 8)) t_70.len))) then
+      SRes.ok (Flow.next (t_68, t_69)) t_70
     else
-      match Slice.load 8 t_101 t_102 with
-      | none => SRes.trap t_104
-      | some t_105 =>
-        match Slice.store 8 t_104 t_103 t_105 with
-        | none => SRes.trap t_104
-        | some t_106 =>
-          let t_107 : Word := (t_102 + (sWord 8))
-          let t_108 : Word := (t_103 + (sWord 8))
-          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_1 t_97 t_98 t_99 t_100 t_101 t_107 t_108 t_106
+      match Slice.load 8 t_67 t_68 with
+      | none => SRes.trap t_70
+      | some t_71 =>
+        match Slice.store 8 t_70 t_69 t_71 with
+        | none => SRes.trap t_70
+        | some t_72 =>
+          let t_73 : Word := (t_68 + (sWord 8))
+          let t_74 : Word := (t_69 + (sWord 8))
+          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_1 t_65 t_66 t_67 t_73 t_74 t_72
 
-def hot_log_append_s2_loop_2 (fuel : Nat) (t_113 : Word) (t_114 : Slice) (t_115 : Word) (t_116 : Word) (t_117 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
+def hot_log_append_s2_loop_2 (fuel : Nat) (t_79 : Word) (t_80 : Slice) (t_81 : Word) (t_82 : Word) (t_83 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
   match fuel with
-  | 0 => SRes.outOfFuel t_117
-  | t_112 + 1 =>
-    if !((BitVec.slt t_115 t_113)) then
-      SRes.ok (Flow.next (t_115, t_116)) t_117
+  | 0 => SRes.outOfFuel t_83
+  | t_78 + 1 =>
+    if !((BitVec.slt t_81 t_79)) then
+      SRes.ok (Flow.next (t_81, t_82)) t_83
     else
-      match Slice.load 1 t_114 t_115 with
-      | none => SRes.trap t_117
-      | some t_118 =>
-        match Slice.store 1 t_117 t_116 t_118 with
-        | none => SRes.trap t_117
-        | some t_119 =>
-          let t_120 : Word := (t_115 + (sWord 1))
-          let t_121 : Word := (t_116 + (sWord 1))
-          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_2 t_112 t_113 t_114 t_120 t_121 t_119
-
-def hot_log_append_s2_loop_3 (fuel : Nat) (t_130 : Word) (t_131 : Word) (t_132 : Word) (t_133 : Slice) (t_134 : Word) (t_135 : Word) (t_136 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
-  match fuel with
-  | 0 => SRes.outOfFuel t_136
-  | t_129 + 1 =>
-    if !(((BitVec.sle (t_134 + (sWord 8)) t_130) && (BitVec.sle (t_134 + (sWord 8)) t_132) && (BitVec.sle (t_135 + (sWord 8)) t_131))) then
-      SRes.ok (Flow.next (t_134, t_135)) t_136
-    else
-      match Slice.load 8 t_133 t_134 with
-      | none => SRes.trap t_136
-      | some t_137 =>
-        match Slice.store 8 t_136 t_135 t_137 with
-        | none => SRes.trap t_136
-        | some t_138 =>
-          let t_139 : Word := (t_134 + (sWord 8))
-          let t_140 : Word := (t_135 + (sWord 8))
-          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_3 t_129 t_130 t_131 t_132 t_133 t_139 t_140 t_138
-
-def hot_log_append_s2_loop_4 (fuel : Nat) (t_145 : Word) (t_146 : Slice) (t_147 : Word) (t_148 : Word) (t_149 : Slice) : SRes (Flow Word (Word × (Word))) (Slice) :=
-  match fuel with
-  | 0 => SRes.outOfFuel t_149
-  | t_144 + 1 =>
-    if !((BitVec.slt t_147 t_145)) then
-      SRes.ok (Flow.next (t_147, t_148)) t_149
-    else
-      match Slice.load 1 t_146 t_147 with
-      | none => SRes.trap t_149
-      | some t_150 =>
-        match Slice.store 1 t_149 t_148 t_150 with
-        | none => SRes.trap t_149
-        | some t_151 =>
-          let t_152 : Word := (t_147 + (sWord 1))
-          let t_153 : Word := (t_148 + (sWord 1))
-          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_4 t_144 t_145 t_146 t_152 t_153 t_151
+      match Slice.load 1 t_80 t_81 with
+      | none => SRes.trap t_83
+      | some t_84 =>
+        match Slice.store 1 t_83 t_82 t_84 with
+        | none => SRes.trap t_83
+        | some t_85 =>
+          let t_86 : Word := (t_81 + (sWord 1))
+          let t_87 : Word := (t_82 + (sWord 1))
+          AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_2 t_78 t_79 t_80 t_86 t_87 t_85
 
 def hot_log_append_s2 (v_ring : Slice) (v_src : Slice) (v_eoff : Word) (v_elen : Word) : SRes Word (Slice) :=
-  let t_0 : Word := v_ring.len
-  let t_1 : Word := v_src.len
-  if (BitVec.slt t_0 (sWord 64)) then
+  if ((BitVec.slt v_ring.len (sWord 64)) || (BitVec.slt v_eoff (sWord 0)) || (BitVec.sle v_elen (sWord 0)) || (BitVec.slt v_src.len v_eoff) || (BitVec.slt (v_src.len - v_eoff) v_elen)) then
     SRes.ok (sWord (-1)) v_ring
   else
     match Slice.load 8 v_ring (sWord 0) with
     | none => SRes.trap v_ring
-    | some t_2 =>
-      let t_3 : Word := t_2
-      let _ : Word := (sWord 0)
+    | some t_0 =>
+      let t_1 : Word := t_0
       match Slice.load 8 v_ring (sWord 8) with
       | none => SRes.trap v_ring
-      | some t_5 =>
-        let t_6 : Word := t_5
-        match Slice.load 8 v_ring (sWord 16) with
-        | none => SRes.trap v_ring
-        | some t_7 =>
-          let t_8 : Word := t_7
-          match Slice.load 8 v_ring (sWord 24) with
-          | none => SRes.trap v_ring
-          | some t_9 =>
-            let t_10 : Word := t_9
-            match (if (((t_6 &&& (t_6 - (sWord 1))) ||| (sShr (t_8 ||| t_10) (sWord 52))) != (sWord 0)) then
+      | some t_2 =>
+        let t_3 : Word := t_2
+        match (if (BitVec.slt t_3 (sWord 8)) then
+          SRes.ok true v_ring
+        else
+          if (BitVec.slt (v_ring.len - (sWord 64)) t_3) then
+            SRes.ok true v_ring
+          else
+            if ((t_3 &&& (t_3 - (sWord 1))) != (sWord 0)) then
               SRes.ok true v_ring
             else
-              if (BitVec.slt v_eoff (sWord 0)) then
+              if (BitVec.ult t_3 t_1) then
                 SRes.ok true v_ring
               else
-                if (BitVec.sle v_elen (sWord 0)) then
-                  SRes.ok true v_ring
-                else
-                  if (BitVec.slt t_6 (sWord 8)) then
+                match Slice.load 8 v_ring (sWord 32) with
+                | none => SRes.trap v_ring
+                | some t_4 =>
+                  if (BitVec.ule (sWord 4503599627370495) t_4) then
                     SRes.ok true v_ring
                   else
-                    if (BitVec.slt (t_0 - (sWord 64)) t_6) then
+                    if (BitVec.slt (t_3 - (sWord 4)) v_elen) then
                       SRes.ok true v_ring
                     else
-                      if (BitVec.ult t_6 t_3) then
-                        SRes.ok true v_ring
-                      else
-                        match Slice.load 8 v_ring (sWord 32) with
+                      match Slice.load 8 v_ring (sWord 16) with
+                      | none => SRes.trap v_ring
+                      | some t_5 =>
+                        match Slice.load 8 v_ring (sWord 24) with
                         | none => SRes.trap v_ring
-                        | some t_11 =>
-                          if (BitVec.ule (sWord 4503599627370495) t_11) then
-                            SRes.ok true v_ring
-                          else
-                            if (BitVec.slt t_1 v_eoff) then
-                              SRes.ok true v_ring
-                            else
-                              if (BitVec.slt (t_1 - v_eoff) v_elen) then
-                                SRes.ok true v_ring
-                              else
-                                SRes.ok (BitVec.slt (t_6 - (sWord 4)) v_elen) v_ring) with
-            | SRes.trap ms_t => SRes.trap ms_t
-            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-            | SRes.ok t_12 t_13 =>
-              if t_12 then
-                SRes.ok (sWord (-1)) t_13
-              else
-                let t_14 : Word := ((t_3 + (sWord 4)) + v_elen)
-                if (BitVec.slt t_6 t_14) then
-                  SRes.ok (sWord (-2)) t_13
-                else
-                  if (BitVec.slt t_10 (t_8 + ((t_14 + (t_6 - (sWord 1))) &&& (-t_6)))) then
-                    SRes.ok (sWord (-3)) t_13
+                        | some t_6 =>
+                          SRes.ok ((sShr (t_5 ||| t_6) (sWord 52)) != (sWord 0)) v_ring) with
+        | SRes.trap ms_t => SRes.trap ms_t
+        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+        | SRes.ok t_7 t_8 =>
+          if t_7 then
+            SRes.ok (sWord (-1)) t_8
+          else
+            let t_9 : Word := ((t_1 + (sWord 4)) + v_elen)
+            if (BitVec.slt t_3 t_9) then
+              SRes.ok (sWord (-2)) t_8
+            else
+              match Slice.load 8 t_8 (sWord 16) with
+              | none => SRes.trap t_8
+              | some t_10 =>
+                match Slice.load 8 t_8 (sWord 24) with
+                | none => SRes.trap t_8
+                | some t_11 =>
+                  if (BitVec.slt t_11 (t_10 + ((t_9 + (t_3 - (sWord 1))) &&& (-t_3)))) then
+                    SRes.ok (sWord (-3)) t_8
                   else
-                    let t_15 : Word := ((sWord 64) + t_3)
-                    match (if (BitVec.sle (sWord 128) v_elen) then
-                      match Slice.fieldLoad 120 8 v_src v_eoff with
-                      | none => SRes.trap t_13
-                      | some t_16 =>
-                        match Slice.fieldStore 124 8 t_13 t_15 t_16 with
-                        | none => SRes.trap t_13
-                        | some t_17 =>
-                          match Slice.fieldLoad 112 8 v_src v_eoff with
-                          | none => SRes.trap t_17
-                          | some t_18 =>
-                            match Slice.fieldStore 116 8 t_17 t_15 t_18 with
-                            | none => SRes.trap t_17
-                            | some t_19 =>
-                              match Slice.fieldLoad 104 8 v_src v_eoff with
-                              | none => SRes.trap t_19
-                              | some t_20 =>
-                                match Slice.fieldStore 108 8 t_19 t_15 t_20 with
-                                | none => SRes.trap t_19
-                                | some t_21 =>
-                                  match Slice.fieldLoad 96 8 v_src v_eoff with
-                                  | none => SRes.trap t_21
-                                  | some t_22 =>
-                                    match Slice.fieldStore 100 8 t_21 t_15 t_22 with
-                                    | none => SRes.trap t_21
-                                    | some t_23 =>
-                                      match Slice.fieldLoad 88 8 v_src v_eoff with
-                                      | none => SRes.trap t_23
-                                      | some t_24 =>
-                                        match Slice.fieldStore 92 8 t_23 t_15 t_24 with
-                                        | none => SRes.trap t_23
-                                        | some t_25 =>
-                                          match Slice.fieldLoad 80 8 v_src v_eoff with
-                                          | none => SRes.trap t_25
-                                          | some t_26 =>
-                                            match Slice.fieldStore 84 8 t_25 t_15 t_26 with
-                                            | none => SRes.trap t_25
-                                            | some t_27 =>
-                                              match Slice.fieldLoad 72 8 v_src v_eoff with
-                                              | none => SRes.trap t_27
-                                              | some t_28 =>
-                                                match Slice.fieldStore 76 8 t_27 t_15 t_28 with
-                                                | none => SRes.trap t_27
-                                                | some t_29 =>
-                                                  match Slice.fieldLoad 64 8 v_src v_eoff with
-                                                  | none => SRes.trap t_29
-                                                  | some t_30 =>
-                                                    match Slice.fieldStore 68 8 t_29 t_15 t_30 with
-                                                    | none => SRes.trap t_29
-                                                    | some t_31 =>
-                                                      match Slice.fieldLoad 56 8 v_src v_eoff with
-                                                      | none => SRes.trap t_31
-                                                      | some t_32 =>
-                                                        match Slice.fieldStore 60 8 t_31 t_15 t_32 with
-                                                        | none => SRes.trap t_31
-                                                        | some t_33 =>
-                                                          match Slice.fieldLoad 48 8 v_src v_eoff with
-                                                          | none => SRes.trap t_33
-                                                          | some t_34 =>
-                                                            match Slice.fieldStore 52 8 t_33 t_15 t_34 with
-                                                            | none => SRes.trap t_33
-                                                            | some t_35 =>
-                                                              match Slice.fieldLoad 40 8 v_src v_eoff with
-                                                              | none => SRes.trap t_35
-                                                              | some t_36 =>
-                                                                match Slice.fieldStore 44 8 t_35 t_15 t_36 with
-                                                                | none => SRes.trap t_35
-                                                                | some t_37 =>
-                                                                  match Slice.fieldLoad 32 8 v_src v_eoff with
-                                                                  | none => SRes.trap t_37
-                                                                  | some t_38 =>
-                                                                    match Slice.fieldStore 36 8 t_37 t_15 t_38 with
-                                                                    | none => SRes.trap t_37
-                                                                    | some t_39 =>
-                                                                      match Slice.fieldLoad 24 8 v_src v_eoff with
-                                                                      | none => SRes.trap t_39
-                                                                      | some t_40 =>
-                                                                        match Slice.fieldStore 28 8 t_39 t_15 t_40 with
-                                                                        | none => SRes.trap t_39
-                                                                        | some t_41 =>
-                                                                          match Slice.fieldLoad 16 8 v_src v_eoff with
-                                                                          | none => SRes.trap t_41
-                                                                          | some t_42 =>
-                                                                            match Slice.fieldStore 20 8 t_41 t_15 t_42 with
-                                                                            | none => SRes.trap t_41
-                                                                            | some t_43 =>
-                                                                              match Slice.fieldLoad 8 8 v_src v_eoff with
-                                                                              | none => SRes.trap t_43
-                                                                              | some t_44 =>
-                                                                                match Slice.fieldStore 12 8 t_43 t_15 t_44 with
-                                                                                | none => SRes.trap t_43
-                                                                                | some t_45 =>
-                                                                                  match Slice.fieldLoad 0 8 v_src v_eoff with
-                                                                                  | none => SRes.trap t_45
-                                                                                  | some t_46 =>
-                                                                                    match Slice.fieldStore 4 8 t_45 t_15 t_46 with
-                                                                                    | none => SRes.trap t_45
-                                                                                    | some t_47 =>
-                                                                                      match Slice.fieldStore 0 4 t_47 t_15 (v_elen &&& (sWord 4294967295)) with
-                                                                                      | none => SRes.trap t_47
-                                                                                      | some t_48 =>
-                                                                                        if (BitVec.slt (sWord 128) v_elen) then
-                                                                                          let t_49 : Word := (v_eoff + (sWord 128))
-                                                                                          let t_50 : Word := (v_eoff + v_elen)
-                                                                                          let t_51 : Word := (t_15 + (sWord 132))
-                                                                                          match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_0 defaultFuel t_50 t_0 t_1 v_src t_49 t_51 t_48 with
-                                                                                          | SRes.trap ms_t => SRes.trap ms_t
-                                                                                          | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                          | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                                                                                          | SRes.ok (Flow.next (t_94, t_95)) t_96 =>
-                                                                                            match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_1 defaultFuel t_50 t_0 t_1 v_src t_94 t_95 t_96 with
-                                                                                            | SRes.trap ms_t => SRes.trap ms_t
-                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                            | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                                                                                            | SRes.ok (Flow.next (t_109, t_110)) t_111 =>
-                                                                                              match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_2 defaultFuel t_50 v_src t_109 t_110 t_111 with
-                                                                                              | SRes.trap ms_t => SRes.trap ms_t
-                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                              | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                                                                                              | SRes.ok (Flow.next (_, _)) t_124 =>
-                                                                                                SRes.ok (Flow.next ()) t_124
-                                                                                        else
-                                                                                          SRes.ok (Flow.next ()) t_48
-                    else
-                      match Slice.store 4 t_13 t_15 (v_elen &&& (sWord 4294967295)) with
-                      | none => SRes.trap t_13
-                      | some t_125 =>
-                        let t_126 : Word := (t_15 + (sWord 4))
-                        let t_127 : Word := v_eoff
-                        let t_128 : Word := (v_eoff + v_elen)
-                        match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_3 defaultFuel t_128 t_0 t_1 v_src t_127 t_126 t_125 with
-                        | SRes.trap ms_t => SRes.trap ms_t
-                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                        | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                        | SRes.ok (Flow.next (t_141, t_142)) t_143 =>
-                          match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_4 defaultFuel t_128 v_src t_141 t_142 t_143 with
+                    let t_12 : Word := ((sWord 64) + t_1)
+                    match Slice.store 4 t_8 t_12 (v_elen &&& (sWord 4294967295)) with
+                    | none => SRes.trap t_8
+                    | some t_13 =>
+                      let t_14 : Word := (t_12 + (sWord 4))
+                      let t_15 : Word := v_eoff
+                      let t_16 : Word := (v_eoff + v_elen)
+                      let t_17 : Word := (t_16 - (sWord 128))
+                      let t_18 : Word := (v_src.len - (sWord 128))
+                      let t_19 : Word := (t_13.len - (sWord 128))
+                      match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_0 defaultFuel t_17 t_19 t_18 v_src t_15 t_14 t_13 with
+                      | SRes.trap ms_t => SRes.trap ms_t
+                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                      | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok rv_w ms_w
+                      | SRes.ok (Flow.next (t_62, t_63)) t_64 =>
+                        match (if (BitVec.slt t_62 t_16) then
+                          match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_1 defaultFuel t_16 v_src t_62 t_63 t_64 with
                           | SRes.trap ms_t => SRes.trap ms_t
                           | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
                           | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
-                          | SRes.ok (Flow.next (_, _)) t_156 =>
-                            SRes.ok (Flow.next ()) t_156) with
-                    | SRes.trap ms_t => SRes.trap ms_t
-                    | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                    | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-                    | SRes.ok (Flow.next _) t_157 =>
-                      match Slice.store 8 t_157 (sWord 0) t_14 with
-                      | none => SRes.trap t_157
-                      | some t_158 =>
-                        match Slice.load 8 t_158 (sWord 32) with
-                        | none => SRes.trap t_158
-                        | some t_159 =>
-                          match Slice.store 8 t_158 (sWord 32) (t_159 + (sWord 1)) with
-                          | none => SRes.trap t_158
-                          | some t_160 =>
-                            match Slice.load 8 t_160 (sWord 16) with
-                            | none => SRes.trap t_160
-                            | some t_161 =>
-                              SRes.ok (t_161 + t_14) t_160
+                          | SRes.ok (Flow.next (t_75, t_76)) t_77 =>
+                            match AlienOS.ExtractedAlienFsS2.hot_log_append_s2_loop_2 defaultFuel t_16 v_src t_75 t_76 t_77 with
+                            | SRes.trap ms_t => SRes.trap ms_t
+                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                            | SRes.ok (Flow.ret rv_w) ms_w => SRes.ok (Flow.ret rv_w) ms_w
+                            | SRes.ok (Flow.next (t_88, t_89)) t_90 =>
+                              SRes.ok (Flow.next (t_88, t_89)) t_90
+                        else
+                          SRes.ok (Flow.next (t_62, t_63)) t_64) with
+                        | SRes.trap ms_t => SRes.trap ms_t
+                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                        | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                        | SRes.ok (Flow.next (_, t_92)) t_93 =>
+                          let t_94 : Word := (t_92 - (sWord 64))
+                          match Slice.store 8 t_93 (sWord 0) t_94 with
+                          | none => SRes.trap t_93
+                          | some t_95 =>
+                            match Slice.load 8 t_95 (sWord 32) with
+                            | none => SRes.trap t_95
+                            | some t_96 =>
+                              match Slice.store 8 t_95 (sWord 32) (t_96 + (sWord 1)) with
+                              | none => SRes.trap t_95
+                              | some t_97 =>
+                                match Slice.load 8 t_97 (sWord 16) with
+                                | none => SRes.trap t_97
+                                | some t_98 =>
+                                  SRes.ok (t_98 + t_94) t_97
 
 def aoslog_frame_verify_s2_loop_0 (fuel : Nat) (t_22 : Word) (t_23 : Slice) (t_24 : Slice) (t_25 : Word) (t_26 : Word) : SRes (Flow Word (Word × (Word))) (Unit) :=
   match fuel with
@@ -1251,464 +1119,432 @@ def os_acc_fs_allowed_s2 (v_f : Slice) : SRes Word (Unit) :=
           | none => SRes.trap ()
           | some t_3 =>
             let t_4 : Word := (((t_0 - (sWord 1)) ||| t_1) ||| ((t_2 - (sWord 1)) ||| (t_3 - (sWord 1))))
+            let t_5 : Word := (sWord 0)
             match Slice.load 8 v_f (sWord 24) with
             | none => SRes.trap ()
-            | some t_5 =>
-              let t_6 : Word := t_5
+            | some t_6 =>
+              let t_7 : Word := t_6
               match Slice.load 8 v_f (sWord 32) with
               | none => SRes.trap ()
-              | some t_7 =>
-                let t_8 : Word := (t_4 ||| ((t_6 ^^^ t_7) ||| (sShr (t_6 ||| (t_6 - (sWord 1))) (sWord 52))))
+              | some t_8 =>
+                let t_9 : Word := (t_4 ||| (t_7 ^^^ t_8))
+                let t_10 : Word := (t_5 ||| (t_7 ||| (t_7 - (sWord 1))))
                 match Slice.load 8 v_f (sWord 40) with
                 | none => SRes.trap ()
-                | some t_9 =>
-                  let t_10 : Word := t_9
+                | some t_11 =>
+                  let t_12 : Word := t_11
                   match Slice.load 8 v_f (sWord 48) with
                   | none => SRes.trap ()
-                  | some t_11 =>
-                    let t_12 : Word := (t_8 ||| ((t_10 ^^^ t_11) ||| (sShr (t_10 ||| (t_10 - (sWord 1))) (sWord 52))))
+                  | some t_13 =>
+                    let t_14 : Word := (t_9 ||| (t_12 ^^^ t_13))
+                    let t_15 : Word := (t_10 ||| (t_12 ||| (t_12 - (sWord 1))))
                     match Slice.load 8 v_f (sWord 56) with
                     | none => SRes.trap ()
-                    | some t_13 =>
-                      let t_14 : Word := t_13
+                    | some t_16 =>
+                      let t_17 : Word := t_16
                       match Slice.load 8 v_f (sWord 64) with
                       | none => SRes.trap ()
-                      | some t_15 =>
-                        let t_16 : Word := (t_12 ||| ((t_14 ^^^ t_15) ||| (sShr (t_14 ||| (t_14 - (sWord 1))) (sWord 52))))
+                      | some t_18 =>
+                        let t_19 : Word := (t_14 ||| (t_17 ^^^ t_18))
+                        let t_20 : Word := (t_15 ||| (t_17 ||| (t_17 - (sWord 1))))
                         match Slice.load 8 v_f (sWord 72) with
                         | none => SRes.trap ()
-                        | some t_17 =>
-                          let t_18 : Word := t_17
+                        | some t_21 =>
+                          let t_22 : Word := t_21
                           match Slice.load 8 v_f (sWord 80) with
                           | none => SRes.trap ()
-                          | some t_19 =>
-                            let t_20 : Word := (t_16 ||| ((t_18 ^^^ t_19) ||| (sShr (t_18 ||| (t_18 - (sWord 1))) (sWord 52))))
+                          | some t_23 =>
+                            let t_24 : Word := (t_19 ||| (t_22 ^^^ t_23))
+                            let t_25 : Word := (t_20 ||| (t_22 ||| (t_22 - (sWord 1))))
                             match Slice.load 8 v_f (sWord 88) with
                             | none => SRes.trap ()
-                            | some t_21 =>
-                              let t_22 : Word := t_21
+                            | some t_26 =>
+                              let t_27 : Word := t_26
                               match Slice.load 8 v_f (sWord 96) with
                               | none => SRes.trap ()
-                              | some t_23 =>
-                                let t_24 : Word := (t_20 ||| ((t_22 ^^^ t_23) ||| (sShr (t_22 ||| (t_22 - (sWord 1))) (sWord 52))))
+                              | some t_28 =>
+                                let t_29 : Word := (t_24 ||| (t_27 ^^^ t_28))
+                                let t_30 : Word := (t_25 ||| (t_27 ||| (t_27 - (sWord 1))))
                                 match Slice.load 8 v_f (sWord 104) with
                                 | none => SRes.trap ()
-                                | some t_25 =>
-                                  let t_26 : Word := t_25
+                                | some t_31 =>
+                                  let t_32 : Word := t_31
                                   match Slice.load 8 v_f (sWord 112) with
                                   | none => SRes.trap ()
-                                  | some t_27 =>
-                                    let t_28 : Word := (t_24 ||| ((t_26 ^^^ t_27) ||| (sShr (t_26 ||| (t_26 - (sWord 1))) (sWord 52))))
+                                  | some t_33 =>
+                                    let t_34 : Word := (t_29 ||| (t_32 ^^^ t_33))
+                                    let t_35 : Word := (t_30 ||| (t_32 ||| (t_32 - (sWord 1))))
                                     match Slice.load 8 v_f (sWord 136) with
                                     | none => SRes.trap ()
-                                    | some t_29 =>
-                                      let t_30 : Word := t_29
-                                      let t_31 : Word := (t_28 ||| (sShr (t_30 ||| (t_30 - (sWord 1))) (sWord 52)))
+                                    | some t_36 =>
+                                      let t_37 : Word := t_36
+                                      let t_38 : Word := (t_35 ||| (t_37 ||| (t_37 - (sWord 1))))
                                       match Slice.load 8 v_f (sWord 144) with
                                       | none => SRes.trap ()
-                                      | some t_32 =>
-                                        let t_33 : Word := t_32
-                                        let t_34 : Word := (t_31 ||| (sShr (t_33 ||| (t_33 - (sWord 1))) (sWord 52)))
+                                      | some t_39 =>
+                                        let t_40 : Word := t_39
+                                        let t_41 : Word := (t_38 ||| (t_40 ||| (t_40 - (sWord 1))))
                                         match Slice.load 8 v_f (sWord 152) with
                                         | none => SRes.trap ()
-                                        | some t_35 =>
-                                          let t_36 : Word := t_35
-                                          let t_37 : Word := (t_34 ||| (sShr (t_36 ||| (t_36 - (sWord 1))) (sWord 52)))
+                                        | some t_42 =>
+                                          let t_43 : Word := t_42
+                                          let t_44 : Word := (t_41 ||| (t_43 ||| (t_43 - (sWord 1))))
                                           match Slice.load 8 v_f (sWord 296) with
                                           | none => SRes.trap ()
-                                          | some t_38 =>
-                                            let t_39 : Word := t_38
-                                            let t_40 : Word := (t_37 ||| (sShr (t_39 ||| (t_39 - (sWord 1))) (sWord 52)))
+                                          | some t_45 =>
+                                            let t_46 : Word := t_45
+                                            let t_47 : Word := (t_44 ||| (t_46 ||| (t_46 - (sWord 1))))
                                             match Slice.load 8 v_f (sWord 328) with
                                             | none => SRes.trap ()
-                                            | some t_41 =>
-                                              let t_42 : Word := t_41
+                                            | some t_48 =>
+                                              let t_49 : Word := t_48
                                               match Slice.load 8 v_f (sWord 336) with
                                               | none => SRes.trap ()
-                                              | some t_43 =>
-                                                let t_44 : Word := t_43
-                                                let t_45 : Word := (t_40 ||| (sShr (t_42 ||| t_44) (sWord 52)))
-                                                if (t_45 != (sWord 0)) then
+                                              | some t_50 =>
+                                                let t_51 : Word := t_50
+                                                let t_52 : Word := (t_47 ||| (t_49 ||| t_51))
+                                                if ((t_34 ||| (sShr t_52 (sWord 52))) != (sWord 0)) then
                                                   SRes.ok (sWord 0) ()
                                                 else
-                                                  if ((t_44 != (sWord 0)) && (BitVec.ult (t_44 - (sWord 1)) (t_42 - (sWord 1)))) then
+                                                  if ((t_51 != (sWord 0)) && (BitVec.ult (t_51 - (sWord 1)) (t_49 - (sWord 1)))) then
                                                     SRes.ok (sWord 0) ()
                                                   else
-                                                    match Slice.load 8 v_f (sWord 168) with
+                                                    match Slice.load 8 v_f (sWord 320) with
                                                     | none => SRes.trap ()
-                                                    | some t_46 =>
-                                                      match Slice.load 8 v_f (sWord 168) with
-                                                      | none => SRes.trap ()
-                                                      | some t_47 =>
-                                                        let t_48 : Word := (sShr (t_46 ||| (t_47 - (sWord 1))) (sWord 12))
-                                                        match Slice.load 8 v_f (sWord 184) with
+                                                    | some t_53 =>
+                                                      let t_54 : Word := t_53
+                                                      if (t_54 != (sWord 1)) then
+                                                        let _ : Word := (sWord 0)
+                                                        match Slice.load 8 v_f (sWord 168) with
                                                         | none => SRes.trap ()
-                                                        | some t_49 =>
-                                                          let t_50 : Word := (t_48 ||| (sShr t_49 (sWord 3)))
-                                                          match Slice.load 8 v_f (sWord 160) with
+                                                        | some t_56 =>
+                                                          let t_57 : Word := t_56
+                                                          match Slice.load 8 v_f (sWord 184) with
                                                           | none => SRes.trap ()
-                                                          | some t_51 =>
-                                                            match Slice.load 8 v_f (sWord 176) with
+                                                          | some t_58 =>
+                                                            let t_59 : Word := ((sShr (t_57 ||| (t_57 - (sWord 1))) (sWord 12)) ||| (sShr t_58 (sWord 3)))
+                                                            match Slice.load 8 v_f (sWord 160) with
                                                             | none => SRes.trap ()
-                                                            | some t_52 =>
-                                                              match Slice.load 8 v_f (sWord 232) with
+                                                            | some t_60 =>
+                                                              let t_61 : Word := t_60
+                                                              let t_62 : Word := (t_54 - (sWord 1))
+                                                              let t_63 : Word := (t_59 ||| ((t_54 &&& t_62) ||| ((sShr (t_54 ||| t_62) (sWord 6)) ||| ((t_61 &&& t_54) ^^^ t_54))))
+                                                              match Slice.load 8 v_f (sWord 176) with
                                                               | none => SRes.trap ()
-                                                              | some t_53 =>
-                                                                match Slice.load 8 v_f (sWord 240) with
+                                                              | some t_64 =>
+                                                                match Slice.load 8 v_f (sWord 232) with
                                                                 | none => SRes.trap ()
-                                                                | some t_54 =>
-                                                                  match Slice.load 8 v_f (sWord 288) with
+                                                                | some t_65 =>
+                                                                  match Slice.load 8 v_f (sWord 240) with
                                                                   | none => SRes.trap ()
-                                                                  | some t_55 =>
-                                                                    let t_56 : Word := (t_50 ||| (sShr ((t_51 ||| t_52) ||| ((t_53 ||| t_54) ||| t_55)) (sWord 6)))
-                                                                    match Slice.load 8 v_f (sWord 192) with
+                                                                  | some t_66 =>
+                                                                    match Slice.load 8 v_f (sWord 288) with
                                                                     | none => SRes.trap ()
-                                                                    | some t_57 =>
-                                                                      match Slice.load 8 v_f (sWord 200) with
+                                                                    | some t_67 =>
+                                                                      let t_68 : Word := (t_63 ||| (sShr ((t_61 ||| t_64) ||| ((t_65 ||| t_66) ||| t_67)) (sWord 6)))
+                                                                      match Slice.load 8 v_f (sWord 192) with
                                                                       | none => SRes.trap ()
-                                                                      | some t_58 =>
-                                                                        match Slice.load 8 v_f (sWord 216) with
+                                                                      | some t_69 =>
+                                                                        let t_70 : Word := t_69
+                                                                        match Slice.load 8 v_f (sWord 200) with
                                                                         | none => SRes.trap ()
-                                                                        | some t_59 =>
-                                                                          match Slice.load 8 v_f (sWord 264) with
+                                                                        | some t_71 =>
+                                                                          let t_72 : Word := t_71
+                                                                          match Slice.load 8 v_f (sWord 216) with
                                                                           | none => SRes.trap ()
-                                                                          | some t_60 =>
-                                                                            let t_61 : Word := (t_56 ||| (sShr ((t_57 ||| t_58) ||| (t_59 ||| t_60)) (sWord 2)))
-                                                                            match Slice.load 8 v_f (sWord 208) with
+                                                                          | some t_73 =>
+                                                                            match Slice.load 8 v_f (sWord 264) with
                                                                             | none => SRes.trap ()
-                                                                            | some t_62 =>
-                                                                              match Slice.load 8 v_f (sWord 224) with
+                                                                            | some t_74 =>
+                                                                              let t_75 : Word := (t_68 ||| ((sShr ((t_70 ||| t_72) ||| (t_73 ||| t_74)) (sWord 2)) ||| (sShr (t_70 - t_72) (sWord 63))))
+                                                                              match Slice.load 8 v_f (sWord 208) with
                                                                               | none => SRes.trap ()
-                                                                              | some t_63 =>
-                                                                                match Slice.load 8 v_f (sWord 248) with
+                                                                              | some t_76 =>
+                                                                                match Slice.load 8 v_f (sWord 224) with
                                                                                 | none => SRes.trap ()
-                                                                                | some t_64 =>
-                                                                                  match Slice.load 8 v_f (sWord 256) with
+                                                                                | some t_77 =>
+                                                                                  match Slice.load 8 v_f (sWord 248) with
                                                                                   | none => SRes.trap ()
-                                                                                  | some t_65 =>
-                                                                                    let t_66 : Word := (t_61 ||| (sShr ((t_62 ||| t_63) ||| (t_64 ||| t_65)) (sWord 1)))
-                                                                                    match (if (t_66 != (sWord 0)) then
-                                                                                      SRes.ok true ()
-                                                                                    else
-                                                                                      match Slice.load 8 v_f (sWord 200) with
+                                                                                  | some t_78 =>
+                                                                                    match Slice.load 8 v_f (sWord 256) with
+                                                                                    | none => SRes.trap ()
+                                                                                    | some t_79 =>
+                                                                                      let t_80 : Word := (t_75 ||| (sShr ((t_76 ||| t_77) ||| (t_78 ||| t_79)) (sWord 1)))
+                                                                                      match Slice.load 8 v_f (sWord 272) with
                                                                                       | none => SRes.trap ()
-                                                                                      | some t_67 =>
-                                                                                        match Slice.load 8 v_f (sWord 192) with
+                                                                                      | some t_81 =>
+                                                                                        let t_82 : Word := t_81
+                                                                                        match Slice.load 8 v_f (sWord 280) with
                                                                                         | none => SRes.trap ()
-                                                                                        | some t_68 =>
-                                                                                          if (BitVec.slt t_68 t_67) then
-                                                                                            SRes.ok true ()
+                                                                                        | some t_83 =>
+                                                                                          let t_84 : Word := t_83
+                                                                                          let t_85 : Word := (t_80 ||| (sShr ((t_82 ||| (t_82 + (sWord 3))) ||| (t_84 ||| (t_84 + (sWord 3)))) (sWord 3)))
+                                                                                          if (t_85 != (sWord 0)) then
+                                                                                            SRes.ok (sWord 0) ()
                                                                                           else
-                                                                                            match Slice.load 8 v_f (sWord 272) with
+                                                                                            match Slice.load 8 v_f (sWord 184) with
                                                                                             | none => SRes.trap ()
-                                                                                            | some t_69 =>
-                                                                                              if (BitVec.ult (sWord 4) t_69) then
-                                                                                                SRes.ok true ()
-                                                                                              else
-                                                                                                match Slice.load 8 v_f (sWord 280) with
+                                                                                            | some t_86 =>
+                                                                                              let t_87 : Word := t_86
+                                                                                              match (if ((t_87 &&& (sWord 2)) == (sWord 2)) then
+                                                                                                match Slice.load 8 v_f (sWord 120) with
                                                                                                 | none => SRes.trap ()
-                                                                                                | some t_70 =>
-                                                                                                  SRes.ok (BitVec.ult (sWord 4) t_70) ()) with
-                                                                                    | SRes.trap ms_t => SRes.trap ms_t
-                                                                                    | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                    | SRes.ok t_71 _ =>
-                                                                                      if t_71 then
-                                                                                        SRes.ok (sWord 0) ()
-                                                                                      else
-                                                                                        match Slice.load 8 v_f (sWord 320) with
-                                                                                        | none => SRes.trap ()
-                                                                                        | some t_72 =>
-                                                                                          let t_73 : Word := t_72
-                                                                                          match Slice.load 8 v_f (sWord 184) with
-                                                                                          | none => SRes.trap ()
-                                                                                          | some t_74 =>
-                                                                                            let t_75 : Word := t_74
-                                                                                            match (if (BitVec.ult (sWord 31) (t_73 - (sWord 1))) then
-                                                                                              SRes.ok true ()
-                                                                                            else
-                                                                                              if ((t_73 &&& (t_73 - (sWord 1))) != (sWord 0)) then
-                                                                                                SRes.ok true ()
-                                                                                              else
-                                                                                                match Slice.load 8 v_f (sWord 160) with
-                                                                                                | none => SRes.trap ()
-                                                                                                | some t_76 =>
-                                                                                                  SRes.ok ((t_76 &&& t_73) != t_73) ()) with
-                                                                                            | SRes.trap ms_t => SRes.trap ms_t
-                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                            | SRes.ok t_77 _ =>
-                                                                                              if t_77 then
-                                                                                                SRes.ok (sWord 0) ()
-                                                                                              else
-                                                                                                match (if ((t_75 &&& (sWord 2)) == (sWord 2)) then
-                                                                                                  match Slice.load 8 v_f (sWord 120) with
+                                                                                                | some t_88 =>
+                                                                                                  match Slice.load 8 v_f (sWord 128) with
                                                                                                   | none => SRes.trap ()
-                                                                                                  | some t_78 =>
-                                                                                                    match Slice.load 8 v_f (sWord 128) with
+                                                                                                  | some t_89 =>
+                                                                                                    match Slice.load 8 v_f (sWord 144) with
                                                                                                     | none => SRes.trap ()
-                                                                                                    | some t_79 =>
-                                                                                                      match Slice.load 8 v_f (sWord 144) with
+                                                                                                    | some t_90 =>
+                                                                                                      match Slice.load 8 v_f (sWord 152) with
                                                                                                       | none => SRes.trap ()
-                                                                                                      | some t_80 =>
-                                                                                                        match Slice.load 8 v_f (sWord 152) with
-                                                                                                        | none => SRes.trap ()
-                                                                                                        | some t_81 =>
-                                                                                                          if (((t_78 ^^^ t_79) ||| (t_80 ^^^ t_81)) != (sWord 0)) then
-                                                                                                            SRes.ok (Flow.ret (sWord 0)) ()
-                                                                                                          else
-                                                                                                            SRes.ok (Flow.next ()) ()
-                                                                                                else
-                                                                                                  match Slice.load 8 v_f (sWord 120) with
+                                                                                                      | some t_91 =>
+                                                                                                        if (((t_88 ^^^ t_89) ||| (t_90 ^^^ t_91)) != (sWord 0)) then
+                                                                                                          SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                        else
+                                                                                                          SRes.ok (Flow.next ()) ()
+                                                                                              else
+                                                                                                match Slice.load 8 v_f (sWord 120) with
+                                                                                                | none => SRes.trap ()
+                                                                                                | some t_92 =>
+                                                                                                  if (t_92 != (sWord 0)) then
+                                                                                                    SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                  else
+                                                                                                    SRes.ok (Flow.next ()) ()) with
+                                                                                              | SRes.trap ms_t => SRes.trap ms_t
+                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                              | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                                              | SRes.ok (Flow.next _) _ =>
+                                                                                                match Slice.load 8 v_f (sWord 48) with
+                                                                                                | none => SRes.trap ()
+                                                                                                | some t_93 =>
+                                                                                                  match Slice.load 8 v_f (sWord 296) with
                                                                                                   | none => SRes.trap ()
-                                                                                                  | some t_82 =>
-                                                                                                    if (t_82 != (sWord 0)) then
-                                                                                                      SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                  | some t_94 =>
+                                                                                                    match (if (t_93 != t_94) then
+                                                                                                      match Slice.load 8 v_f (sWord 200) with
+                                                                                                      | none => SRes.trap ()
+                                                                                                      | some t_95 =>
+                                                                                                        let t_96 : Word := t_95
+                                                                                                        if ((t_96 == (sWord 3)) || (t_96 == (sWord 2))) then
+                                                                                                          SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                        else
+                                                                                                          SRes.ok (Flow.next ()) ()
                                                                                                     else
                                                                                                       SRes.ok (Flow.next ()) ()) with
-                                                                                                | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-                                                                                                | SRes.ok (Flow.next _) _ =>
-                                                                                                  match Slice.load 8 v_f (sWord 48) with
-                                                                                                  | none => SRes.trap ()
-                                                                                                  | some t_83 =>
-                                                                                                    match Slice.load 8 v_f (sWord 296) with
-                                                                                                    | none => SRes.trap ()
-                                                                                                    | some t_84 =>
-                                                                                                      match (if (t_83 != t_84) then
-                                                                                                        match Slice.load 8 v_f (sWord 200) with
+                                                                                                    | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                    | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                    | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                                                    | SRes.ok (Flow.next _) _ =>
+                                                                                                      match Slice.load 8 v_f (sWord 128) with
+                                                                                                      | none => SRes.trap ()
+                                                                                                      | some t_97 =>
+                                                                                                        let t_98 : Word := t_97
+                                                                                                        match Slice.load 8 v_f (sWord 304) with
                                                                                                         | none => SRes.trap ()
-                                                                                                        | some t_85 =>
-                                                                                                          let t_86 : Word := t_85
-                                                                                                          match (if (t_86 == (sWord 3)) then
-                                                                                                            SRes.ok true ()
-                                                                                                          else
-                                                                                                            match (if !((t_86 == (sWord 2))) then
-                                                                                                              SRes.ok false ()
+                                                                                                        | some t_99 =>
+                                                                                                          let t_100 : Word := t_99
+                                                                                                          match (if (!((((t_98 ||| (t_87 ||| t_100)) == (sWord 0)) && ((t_54 &&& (sWord 26)) != (sWord 0))))) then
+                                                                                                            let t_101 : Word := (t_100 - (sWord 1))
+                                                                                                            match (if (t_54 == (sWord 16)) then
+                                                                                                              SRes.ok true ()
                                                                                                             else
-                                                                                                              match (if ((t_75 &&& (sWord 2)) != (sWord 2)) then
-                                                                                                                SRes.ok true ()
-                                                                                                              else
-                                                                                                                match Slice.load 8 v_f (sWord 136) with
-                                                                                                                | none => SRes.trap ()
-                                                                                                                | some t_87 =>
-                                                                                                                  match Slice.load 8 v_f (sWord 296) with
-                                                                                                                  | none => SRes.trap ()
-                                                                                                                  | some t_88 =>
-                                                                                                                    if (t_87 != t_88) then
-                                                                                                                      SRes.ok true ()
-                                                                                                                    else
-                                                                                                                      match Slice.load 8 v_f (sWord 144) with
-                                                                                                                      | none => SRes.trap ()
-                                                                                                                      | some t_89 =>
-                                                                                                                        match Slice.load 8 v_f (sWord 152) with
-                                                                                                                        | none => SRes.trap ()
-                                                                                                                        | some t_90 =>
-                                                                                                                          if (t_89 != t_90) then
-                                                                                                                            SRes.ok true ()
-                                                                                                                          else
-                                                                                                                            SRes.ok (t_73 != (sWord 1)) ()) with
-                                                                                                              | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                              | SRes.ok t_91 _ =>
-                                                                                                                SRes.ok t_91 ()) with
+                                                                                                              match Slice.load 8 v_f (sWord 168) with
+                                                                                                              | none => SRes.trap ()
+                                                                                                              | some t_102 =>
+                                                                                                                SRes.ok ((((sShr (t_98 ||| (t_98 - (sWord 1))) (sWord 52)) ||| ((t_100 &&& t_101) ||| (sShr (t_100 ||| t_101) (sWord 12)))) ||| ((t_102 &&& t_100) ^^^ t_100)) != (sWord 0)) ()) with
                                                                                                             | SRes.trap ms_t => SRes.trap ms_t
                                                                                                             | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                            | SRes.ok t_92 _ =>
-                                                                                                              SRes.ok t_92 ()) with
+                                                                                                            | SRes.ok t_103 _ =>
+                                                                                                              if t_103 then
+                                                                                                                SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                              else
+                                                                                                                SRes.ok (Flow.next ()) ()
+                                                                                                          else
+                                                                                                            SRes.ok (Flow.next ()) ()) with
                                                                                                           | SRes.trap ms_t => SRes.trap ms_t
                                                                                                           | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                          | SRes.ok t_93 _ =>
-                                                                                                            if t_93 then
-                                                                                                              SRes.ok (Flow.ret (sWord 0)) ()
-                                                                                                            else
-                                                                                                              SRes.ok (Flow.next ()) ()
-                                                                                                      else
-                                                                                                        SRes.ok (Flow.next ()) ()) with
-                                                                                                      | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                      | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-                                                                                                      | SRes.ok (Flow.next _) _ =>
-                                                                                                        match Slice.load 8 v_f (sWord 128) with
-                                                                                                        | none => SRes.trap ()
-                                                                                                        | some t_94 =>
-                                                                                                          let t_95 : Word := t_94
-                                                                                                          match Slice.load 8 v_f (sWord 304) with
-                                                                                                          | none => SRes.trap ()
-                                                                                                          | some t_96 =>
-                                                                                                            let t_97 : Word := t_96
-                                                                                                            match (if (!(((t_95 == (sWord 0)) && (t_75 == (sWord 0)) && (t_97 == (sWord 0)) && ((t_73 == (sWord 2)) || (t_73 == (sWord 8)) || (t_73 == (sWord 16)))))) then
-                                                                                                              match (if (t_73 == (sWord 16)) then
-                                                                                                                SRes.ok true ()
-                                                                                                              else
-                                                                                                                if ((sShr (t_95 ||| (t_95 - (sWord 1))) (sWord 52)) != (sWord 0)) then
-                                                                                                                  SRes.ok true ()
-                                                                                                                else
-                                                                                                                  if (BitVec.ult (sWord 2047) (t_97 - (sWord 1))) then
-                                                                                                                    SRes.ok true ()
-                                                                                                                  else
-                                                                                                                    if ((t_97 &&& (t_97 - (sWord 1))) != (sWord 0)) then
-                                                                                                                      SRes.ok true ()
-                                                                                                                    else
-                                                                                                                      match Slice.load 8 v_f (sWord 168) with
-                                                                                                                      | none => SRes.trap ()
-                                                                                                                      | some t_98 =>
-                                                                                                                        SRes.ok ((t_98 &&& t_97) != t_97) ()) with
-                                                                                                              | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                              | SRes.ok t_99 _ =>
-                                                                                                                if t_99 then
-                                                                                                                  SRes.ok (Flow.ret (sWord 0)) ()
-                                                                                                                else
-                                                                                                                  SRes.ok (Flow.next ()) ()
-                                                                                                            else
-                                                                                                              SRes.ok (Flow.next ()) ()) with
-                                                                                                            | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                            | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-                                                                                                            | SRes.ok (Flow.next _) _ =>
-                                                                                                              if ((t_73 == (sWord 1)) || (t_73 == (sWord 32))) then
-                                                                                                                match Slice.load 8 v_f (sWord 176) with
+                                                                                                          | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                                                          | SRes.ok (Flow.next _) _ =>
+                                                                                                            if (t_54 == (sWord 32)) then
+                                                                                                              match Slice.load 8 v_f (sWord 176) with
+                                                                                                              | none => SRes.trap ()
+                                                                                                              | some t_104 =>
+                                                                                                                match Slice.load 8 v_f (sWord 232) with
                                                                                                                 | none => SRes.trap ()
-                                                                                                                | some t_100 =>
-                                                                                                                  match Slice.load 8 v_f (sWord 232) with
-                                                                                                                  | none => SRes.trap ()
-                                                                                                                  | some t_101 =>
-                                                                                                                    SRes.ok ((t_100 &&& t_101) &&& (sWord 1)) ()
+                                                                                                                | some t_105 =>
+                                                                                                                  SRes.ok ((t_104 &&& t_105) &&& (sWord 1)) ()
+                                                                                                            else
+                                                                                                              if (t_54 == (sWord 16)) then
+                                                                                                                SRes.ok (sWord 1) ()
                                                                                                               else
-                                                                                                                if (t_73 == (sWord 16)) then
-                                                                                                                  SRes.ok (sWord 1) ()
-                                                                                                                else
-                                                                                                                  match Slice.load 8 v_f (sWord 208) with
+                                                                                                                match Slice.load 8 v_f (sWord 208) with
+                                                                                                                | none => SRes.trap ()
+                                                                                                                | some t_106 =>
+                                                                                                                  match Slice.load 8 v_f (sWord 224) with
                                                                                                                   | none => SRes.trap ()
-                                                                                                                  | some t_102 =>
-                                                                                                                    match Slice.load 8 v_f (sWord 224) with
-                                                                                                                    | none => SRes.trap ()
-                                                                                                                    | some t_103 =>
-                                                                                                                      if ((t_102 ||| t_103) != (sWord 0)) then
-                                                                                                                        SRes.ok (sWord 0) ()
-                                                                                                                      else
-                                                                                                                        if (t_73 == (sWord 8)) then
-                                                                                                                          match (match (match Slice.load 8 v_f (sWord 272) with
-                                                                                                                          | none => SRes.trap ()
-                                                                                                                          | some t_104 =>
-                                                                                                                            if !((BitVec.sle (sWord 2) t_104)) then
-                                                                                                                              SRes.ok false ()
-                                                                                                                            else
-                                                                                                                              match Slice.load 8 v_f (sWord 200) with
-                                                                                                                              | none => SRes.trap ()
-                                                                                                                              | some t_105 =>
-                                                                                                                                match Slice.load 8 v_f (sWord 272) with
-                                                                                                                                | none => SRes.trap ()
-                                                                                                                                | some t_106 =>
-                                                                                                                                  SRes.ok (BitVec.slt t_105 t_106) ()) with
-                                                                                                                          | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                          | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                          | SRes.ok t_107 _ =>
-                                                                                                                            if t_107 then
-                                                                                                                              SRes.ok (sWord 0) ()
-                                                                                                                            else
-                                                                                                                              SRes.ok (sWord 1) ()) with
-                                                                                                                          | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                          | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                          | SRes.ok t_108 _ =>
-                                                                                                                            SRes.ok t_108 ()
-                                                                                                                        else
-                                                                                                                          match Slice.load 8 v_f (sWord 216) with
-                                                                                                                          | none => SRes.trap ()
-                                                                                                                          | some t_109 =>
-                                                                                                                            let t_110 : Word := t_109
-                                                                                                                            match Slice.load 8 v_f (sWord 240) with
+                                                                                                                  | some t_107 =>
+                                                                                                                    if ((t_106 ||| t_107) != (sWord 0)) then
+                                                                                                                      SRes.ok (sWord 0) ()
+                                                                                                                    else
+                                                                                                                      if (t_54 == (sWord 8)) then
+                                                                                                                        match (match (match Slice.load 8 v_f (sWord 272) with
+                                                                                                                        | none => SRes.trap ()
+                                                                                                                        | some t_108 =>
+                                                                                                                          if !((BitVec.sle (sWord 2) t_108)) then
+                                                                                                                            SRes.ok false ()
+                                                                                                                          else
+                                                                                                                            match Slice.load 8 v_f (sWord 200) with
                                                                                                                             | none => SRes.trap ()
-                                                                                                                            | some t_111 =>
-                                                                                                                              let t_112 : Word := t_111
-                                                                                                                              match (match Slice.load 8 v_f (sWord 272) with
+                                                                                                                            | some t_109 =>
+                                                                                                                              match Slice.load 8 v_f (sWord 272) with
                                                                                                                               | none => SRes.trap ()
-                                                                                                                              | some t_113 =>
-                                                                                                                                if (BitVec.slt t_110 t_113) then
-                                                                                                                                  SRes.ok true ()
-                                                                                                                                else
-                                                                                                                                  match Slice.load 8 v_f (sWord 264) with
-                                                                                                                                  | none => SRes.trap ()
-                                                                                                                                  | some t_114 =>
-                                                                                                                                    if (BitVec.slt t_110 t_114) then
-                                                                                                                                      SRes.ok true ()
-                                                                                                                                    else
-                                                                                                                                      match Slice.load 8 v_f (sWord 192) with
-                                                                                                                                      | none => SRes.trap ()
-                                                                                                                                      | some t_115 =>
-                                                                                                                                        if (BitVec.slt t_115 t_110) then
-                                                                                                                                          SRes.ok true ()
-                                                                                                                                        else
-                                                                                                                                          match Slice.load 8 v_f (sWord 232) with
-                                                                                                                                          | none => SRes.trap ()
-                                                                                                                                          | some t_116 =>
-                                                                                                                                            match Slice.load 8 v_f (sWord 288) with
-                                                                                                                                            | none => SRes.trap ()
-                                                                                                                                            | some t_117 =>
-                                                                                                                                              if ((t_112 &&& (t_116 &&& t_117)) != t_112) then
-                                                                                                                                                SRes.ok true ()
-                                                                                                                                              else
-                                                                                                                                                match (match Slice.load 8 v_f (sWord 280) with
-                                                                                                                                                | none => SRes.trap ()
-                                                                                                                                                | some t_118 =>
-                                                                                                                                                  if !((BitVec.sle (sWord 2) t_118)) then
-                                                                                                                                                    SRes.ok false ()
-                                                                                                                                                  else
-                                                                                                                                                    match Slice.load 8 v_f (sWord 256) with
-                                                                                                                                                    | none => SRes.trap ()
-                                                                                                                                                    | some t_119 =>
-                                                                                                                                                      SRes.ok (t_119 != (sWord 1)) ()) with
-                                                                                                                                                | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                                                | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                                | SRes.ok t_120 _ =>
-                                                                                                                                                  SRes.ok t_120 ()) with
-                                                                                                                              | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                              | SRes.ok t_121 _ =>
-                                                                                                                                if t_121 then
-                                                                                                                                  SRes.ok (sWord 0) ()
-                                                                                                                                else
-                                                                                                                                  match (if (t_73 == (sWord 2)) then
-                                                                                                                                    match (match Slice.load 8 v_f (sWord 200) with
+                                                                                                                              | some t_110 =>
+                                                                                                                                SRes.ok (BitVec.slt t_109 t_110) ()) with
+                                                                                                                        | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                        | SRes.ok t_111 _ =>
+                                                                                                                          if t_111 then
+                                                                                                                            SRes.ok (sWord 0) ()
+                                                                                                                          else
+                                                                                                                            SRes.ok (sWord 1) ()) with
+                                                                                                                        | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                        | SRes.ok t_112 _ =>
+                                                                                                                          SRes.ok t_112 ()
+                                                                                                                      else
+                                                                                                                        match Slice.load 8 v_f (sWord 216) with
+                                                                                                                        | none => SRes.trap ()
+                                                                                                                        | some t_113 =>
+                                                                                                                          let t_114 : Word := t_113
+                                                                                                                          match Slice.load 8 v_f (sWord 240) with
+                                                                                                                          | none => SRes.trap ()
+                                                                                                                          | some t_115 =>
+                                                                                                                            let t_116 : Word := t_115
+                                                                                                                            match (match Slice.load 8 v_f (sWord 272) with
+                                                                                                                            | none => SRes.trap ()
+                                                                                                                            | some t_117 =>
+                                                                                                                              if (BitVec.slt t_114 t_117) then
+                                                                                                                                SRes.ok true ()
+                                                                                                                              else
+                                                                                                                                match Slice.load 8 v_f (sWord 264) with
+                                                                                                                                | none => SRes.trap ()
+                                                                                                                                | some t_118 =>
+                                                                                                                                  if (BitVec.slt t_114 t_118) then
+                                                                                                                                    SRes.ok true ()
+                                                                                                                                  else
+                                                                                                                                    match Slice.load 8 v_f (sWord 192) with
                                                                                                                                     | none => SRes.trap ()
-                                                                                                                                    | some t_122 =>
-                                                                                                                                      if (BitVec.slt t_110 t_122) then
+                                                                                                                                    | some t_119 =>
+                                                                                                                                      if (BitVec.slt t_119 t_114) then
                                                                                                                                         SRes.ok true ()
                                                                                                                                       else
-                                                                                                                                        match (match Slice.load 8 v_f (sWord 248) with
+                                                                                                                                        match Slice.load 8 v_f (sWord 232) with
                                                                                                                                         | none => SRes.trap ()
-                                                                                                                                        | some t_123 =>
-                                                                                                                                          if !((t_123 != (sWord 0))) then
+                                                                                                                                        | some t_120 =>
+                                                                                                                                          match Slice.load 8 v_f (sWord 288) with
+                                                                                                                                          | none => SRes.trap ()
+                                                                                                                                          | some t_121 =>
+                                                                                                                                            if ((t_116 &&& (t_120 &&& t_121)) != t_116) then
+                                                                                                                                              SRes.ok true ()
+                                                                                                                                            else
+                                                                                                                                              match (match Slice.load 8 v_f (sWord 280) with
+                                                                                                                                              | none => SRes.trap ()
+                                                                                                                                              | some t_122 =>
+                                                                                                                                                if !((BitVec.sle (sWord 2) t_122)) then
+                                                                                                                                                  SRes.ok false ()
+                                                                                                                                                else
+                                                                                                                                                  match Slice.load 8 v_f (sWord 256) with
+                                                                                                                                                  | none => SRes.trap ()
+                                                                                                                                                  | some t_123 =>
+                                                                                                                                                    SRes.ok (t_123 != (sWord 1)) ()) with
+                                                                                                                                              | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                                              | SRes.ok t_124 _ =>
+                                                                                                                                                SRes.ok t_124 ()) with
+                                                                                                                            | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                            | SRes.ok t_125 _ =>
+                                                                                                                              if t_125 then
+                                                                                                                                SRes.ok (sWord 0) ()
+                                                                                                                              else
+                                                                                                                                match (if (t_54 == (sWord 2)) then
+                                                                                                                                  match (match Slice.load 8 v_f (sWord 200) with
+                                                                                                                                  | none => SRes.trap ()
+                                                                                                                                  | some t_126 =>
+                                                                                                                                    if (BitVec.slt t_114 t_126) then
+                                                                                                                                      SRes.ok true ()
+                                                                                                                                    else
+                                                                                                                                      match (match Slice.load 8 v_f (sWord 248) with
+                                                                                                                                      | none => SRes.trap ()
+                                                                                                                                      | some t_127 =>
+                                                                                                                                        if !((t_127 != (sWord 0))) then
+                                                                                                                                          SRes.ok false ()
+                                                                                                                                        else
+                                                                                                                                          match Slice.load 8 v_f (sWord 256) with
+                                                                                                                                          | none => SRes.trap ()
+                                                                                                                                          | some t_128 =>
+                                                                                                                                            SRes.ok (t_128 != (sWord 1)) ()) with
+                                                                                                                                      | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                                      | SRes.ok t_129 _ =>
+                                                                                                                                        if t_129 then
+                                                                                                                                          SRes.ok true ()
+                                                                                                                                        else
+                                                                                                                                          match (if !((BitVec.sle (sWord 2) t_114)) then
                                                                                                                                             SRes.ok false ()
                                                                                                                                           else
-                                                                                                                                            match Slice.load 8 v_f (sWord 256) with
+                                                                                                                                            match Slice.load 8 v_f (sWord 48) with
                                                                                                                                             | none => SRes.trap ()
-                                                                                                                                            | some t_124 =>
-                                                                                                                                              SRes.ok (t_124 != (sWord 1)) ()) with
-                                                                                                                                        | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                        | SRes.ok t_125 _ =>
-                                                                                                                                          if t_125 then
+                                                                                                                                            | some t_130 =>
+                                                                                                                                              match Slice.load 8 v_f (sWord 296) with
+                                                                                                                                              | none => SRes.trap ()
+                                                                                                                                              | some t_131 =>
+                                                                                                                                                SRes.ok (t_130 != t_131) ()) with
+                                                                                                                                          | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                                          | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                                          | SRes.ok t_132 _ =>
+                                                                                                                                            SRes.ok t_132 ()) with
+                                                                                                                                  | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                                  | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                                  | SRes.ok t_133 _ =>
+                                                                                                                                    if t_133 then
+                                                                                                                                      SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                                                    else
+                                                                                                                                      SRes.ok (Flow.next ()) ()
+                                                                                                                                else
+                                                                                                                                  SRes.ok (Flow.next ()) ()) with
+                                                                                                                                | SRes.trap ms_t => SRes.trap ms_t
+                                                                                                                                | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                                                                | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                                                                                | SRes.ok (Flow.next _) _ =>
+                                                                                                                                  match (if (t_54 == (sWord 4)) then
+                                                                                                                                    match (if ((t_87 &&& (sWord 2)) != (sWord 0)) then
+                                                                                                                                      SRes.ok true ()
+                                                                                                                                    else
+                                                                                                                                      match Slice.load 8 v_f (sWord 48) with
+                                                                                                                                      | none => SRes.trap ()
+                                                                                                                                      | some t_134 =>
+                                                                                                                                        match Slice.load 8 v_f (sWord 296) with
+                                                                                                                                        | none => SRes.trap ()
+                                                                                                                                        | some t_135 =>
+                                                                                                                                          if (t_134 != t_135) then
                                                                                                                                             SRes.ok true ()
                                                                                                                                           else
-                                                                                                                                            match (if !((BitVec.sle (sWord 2) t_110)) then
-                                                                                                                                              SRes.ok false ()
-                                                                                                                                            else
-                                                                                                                                              match Slice.load 8 v_f (sWord 48) with
-                                                                                                                                              | none => SRes.trap ()
-                                                                                                                                              | some t_126 =>
-                                                                                                                                                match Slice.load 8 v_f (sWord 296) with
+                                                                                                                                            match Slice.load 8 v_f (sWord 200) with
+                                                                                                                                            | none => SRes.trap ()
+                                                                                                                                            | some t_136 =>
+                                                                                                                                              if (t_136 != t_114) then
+                                                                                                                                                SRes.ok true ()
+                                                                                                                                              else
+                                                                                                                                                match Slice.load 8 v_f (sWord 248) with
                                                                                                                                                 | none => SRes.trap ()
-                                                                                                                                                | some t_127 =>
-                                                                                                                                                  SRes.ok (t_126 != t_127) ()) with
-                                                                                                                                            | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                            | SRes.ok t_128 _ =>
-                                                                                                                                              SRes.ok t_128 ()) with
+                                                                                                                                                | some t_137 =>
+                                                                                                                                                  SRes.ok (t_137 != (sWord 0)) ()) with
                                                                                                                                     | SRes.trap ms_t => SRes.trap ms_t
                                                                                                                                     | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                    | SRes.ok t_129 _ =>
-                                                                                                                                      if t_129 then
+                                                                                                                                    | SRes.ok t_138 _ =>
+                                                                                                                                      if t_138 then
                                                                                                                                         SRes.ok (Flow.ret (sWord 0)) ()
                                                                                                                                       else
                                                                                                                                         SRes.ok (Flow.next ()) ()
@@ -1718,42 +1554,166 @@ def os_acc_fs_allowed_s2 (v_f : Slice) : SRes Word (Unit) :=
                                                                                                                                   | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
                                                                                                                                   | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
                                                                                                                                   | SRes.ok (Flow.next _) _ =>
-                                                                                                                                    match (if (t_73 == (sWord 4)) then
-                                                                                                                                      match (if ((t_75 &&& (sWord 2)) != (sWord 0)) then
-                                                                                                                                        SRes.ok true ()
-                                                                                                                                      else
-                                                                                                                                        match Slice.load 8 v_f (sWord 48) with
-                                                                                                                                        | none => SRes.trap ()
-                                                                                                                                        | some t_130 =>
-                                                                                                                                          match Slice.load 8 v_f (sWord 296) with
-                                                                                                                                          | none => SRes.trap ()
-                                                                                                                                          | some t_131 =>
-                                                                                                                                            if (t_130 != t_131) then
-                                                                                                                                              SRes.ok true ()
-                                                                                                                                            else
-                                                                                                                                              match Slice.load 8 v_f (sWord 200) with
-                                                                                                                                              | none => SRes.trap ()
-                                                                                                                                              | some t_132 =>
-                                                                                                                                                if (t_132 != t_110) then
-                                                                                                                                                  SRes.ok true ()
-                                                                                                                                                else
-                                                                                                                                                  match Slice.load 8 v_f (sWord 248) with
-                                                                                                                                                  | none => SRes.trap ()
-                                                                                                                                                  | some t_133 =>
-                                                                                                                                                    SRes.ok (t_133 != (sWord 0)) ()) with
-                                                                                                                                      | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                      | SRes.ok t_134 _ =>
-                                                                                                                                        if t_134 then
-                                                                                                                                          SRes.ok (Flow.ret (sWord 0)) ()
-                                                                                                                                        else
-                                                                                                                                          SRes.ok (Flow.next ()) ()
-                                                                                                                                    else
-                                                                                                                                      SRes.ok (Flow.next ()) ()) with
-                                                                                                                                    | SRes.trap ms_t => SRes.trap ms_t
-                                                                                                                                    | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
-                                                                                                                                    | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
-                                                                                                                                    | SRes.ok (Flow.next _) _ =>
-                                                                                                                                      SRes.ok (sWord 1) ()
+                                                                                                                                    SRes.ok (sWord 1) ()
+                                                      else
+                                                        let _ : Word := (sWord 0)
+                                                        match Slice.load 8 v_f (sWord 168) with
+                                                        | none => SRes.trap ()
+                                                        | some t_140 =>
+                                                          let t_141 : Word := t_140
+                                                          match Slice.load 8 v_f (sWord 304) with
+                                                          | none => SRes.trap ()
+                                                          | some t_142 =>
+                                                            let t_143 : Word := t_142
+                                                            let t_144 : Word := (t_143 - (sWord 1))
+                                                            match Slice.load 8 v_f (sWord 128) with
+                                                            | none => SRes.trap ()
+                                                            | some t_145 =>
+                                                              let t_146 : Word := t_145
+                                                              let t_147 : Word := (((sShr ((t_141 ||| (t_141 - (sWord 1))) ||| (t_143 ||| t_144)) (sWord 12)) ||| ((t_143 &&& t_144) ||| ((t_141 &&& t_143) ^^^ t_143))) ||| (sShr (t_146 ||| (t_146 - (sWord 1))) (sWord 52)))
+                                                              match Slice.load 8 v_f (sWord 184) with
+                                                              | none => SRes.trap ()
+                                                              | some t_148 =>
+                                                                let t_149 : Word := t_148
+                                                                match Slice.load 8 v_f (sWord 272) with
+                                                                | none => SRes.trap ()
+                                                                | some t_150 =>
+                                                                  let t_151 : Word := t_150
+                                                                  match Slice.load 8 v_f (sWord 280) with
+                                                                  | none => SRes.trap ()
+                                                                  | some t_152 =>
+                                                                    let t_153 : Word := t_152
+                                                                    let t_154 : Word := (t_147 ||| (sShr (t_149 ||| ((t_151 ||| (t_151 + (sWord 3))) ||| (t_153 ||| (t_153 + (sWord 3))))) (sWord 3)))
+                                                                    match Slice.load 8 v_f (sWord 120) with
+                                                                    | none => SRes.trap ()
+                                                                    | some t_155 =>
+                                                                      let t_156 : Word := t_155
+                                                                      match (if ((t_156 ||| (t_149 &&& (sWord 2))) != (sWord 0)) then
+                                                                        match (if ((t_149 &&& (sWord 2)) == (sWord 0)) then
+                                                                          SRes.ok true ()
+                                                                        else
+                                                                          match Slice.load 8 v_f (sWord 128) with
+                                                                          | none => SRes.trap ()
+                                                                          | some t_157 =>
+                                                                            match Slice.load 8 v_f (sWord 144) with
+                                                                            | none => SRes.trap ()
+                                                                            | some t_158 =>
+                                                                              match Slice.load 8 v_f (sWord 152) with
+                                                                              | none => SRes.trap ()
+                                                                              | some t_159 =>
+                                                                                SRes.ok (((t_156 ^^^ t_157) ||| (t_158 ^^^ t_159)) != (sWord 0)) ()) with
+                                                                        | SRes.trap ms_t => SRes.trap ms_t
+                                                                        | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                        | SRes.ok t_160 _ =>
+                                                                          if t_160 then
+                                                                            SRes.ok (Flow.ret (sWord 0)) ()
+                                                                          else
+                                                                            SRes.ok (Flow.next ()) ()
+                                                                      else
+                                                                        SRes.ok (Flow.next ()) ()) with
+                                                                      | SRes.trap ms_t => SRes.trap ms_t
+                                                                      | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                      | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                      | SRes.ok (Flow.next _) _ =>
+                                                                        match Slice.load 8 v_f (sWord 160) with
+                                                                        | none => SRes.trap ()
+                                                                        | some t_161 =>
+                                                                          let t_162 : Word := t_161
+                                                                          match Slice.load 8 v_f (sWord 176) with
+                                                                          | none => SRes.trap ()
+                                                                          | some t_163 =>
+                                                                            let t_164 : Word := t_163
+                                                                            match Slice.load 8 v_f (sWord 232) with
+                                                                            | none => SRes.trap ()
+                                                                            | some t_165 =>
+                                                                              let t_166 : Word := t_165
+                                                                              match Slice.load 8 v_f (sWord 240) with
+                                                                              | none => SRes.trap ()
+                                                                              | some t_167 =>
+                                                                                match Slice.load 8 v_f (sWord 288) with
+                                                                                | none => SRes.trap ()
+                                                                                | some t_168 =>
+                                                                                  let t_169 : Word := (t_154 ||| ((sShr ((t_162 ||| t_164) ||| ((t_166 ||| t_167) ||| t_168)) (sWord 6)) ||| (((t_162 &&& (t_164 &&& t_166)) &&& (sWord 1)) ^^^ (sWord 1))))
+                                                                                  match Slice.load 8 v_f (sWord 192) with
+                                                                                  | none => SRes.trap ()
+                                                                                  | some t_170 =>
+                                                                                    let t_171 : Word := t_170
+                                                                                    match Slice.load 8 v_f (sWord 200) with
+                                                                                    | none => SRes.trap ()
+                                                                                    | some t_172 =>
+                                                                                      let t_173 : Word := t_172
+                                                                                      match Slice.load 8 v_f (sWord 216) with
+                                                                                      | none => SRes.trap ()
+                                                                                      | some t_174 =>
+                                                                                        match Slice.load 8 v_f (sWord 264) with
+                                                                                        | none => SRes.trap ()
+                                                                                        | some t_175 =>
+                                                                                          let t_176 : Word := (t_169 ||| ((sShr ((t_171 ||| t_173) ||| (t_174 ||| t_175)) (sWord 2)) ||| (sShr (t_171 - t_173) (sWord 63))))
+                                                                                          match (if !((BitVec.sle (sWord 2) t_173)) then
+                                                                                            SRes.ok false ()
+                                                                                          else
+                                                                                            match Slice.load 8 v_f (sWord 48) with
+                                                                                            | none => SRes.trap ()
+                                                                                            | some t_177 =>
+                                                                                              match Slice.load 8 v_f (sWord 296) with
+                                                                                              | none => SRes.trap ()
+                                                                                              | some t_178 =>
+                                                                                                SRes.ok (t_177 != t_178) ()) with
+                                                                                          | SRes.trap ms_t => SRes.trap ms_t
+                                                                                          | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                          | SRes.ok t_179 _ =>
+                                                                                            match (if t_179 then
+                                                                                              match (if (t_173 == (sWord 3)) then
+                                                                                                SRes.ok true ()
+                                                                                              else
+                                                                                                match Slice.load 8 v_f (sWord 184) with
+                                                                                                | none => SRes.trap ()
+                                                                                                | some t_180 =>
+                                                                                                  if ((t_180 &&& (sWord 2)) != (sWord 2)) then
+                                                                                                    SRes.ok true ()
+                                                                                                  else
+                                                                                                    match Slice.load 8 v_f (sWord 136) with
+                                                                                                    | none => SRes.trap ()
+                                                                                                    | some t_181 =>
+                                                                                                      match Slice.load 8 v_f (sWord 296) with
+                                                                                                      | none => SRes.trap ()
+                                                                                                      | some t_182 =>
+                                                                                                        if (t_181 != t_182) then
+                                                                                                          SRes.ok true ()
+                                                                                                        else
+                                                                                                          match Slice.load 8 v_f (sWord 144) with
+                                                                                                          | none => SRes.trap ()
+                                                                                                          | some t_183 =>
+                                                                                                            match Slice.load 8 v_f (sWord 152) with
+                                                                                                            | none => SRes.trap ()
+                                                                                                            | some t_184 =>
+                                                                                                              SRes.ok (t_183 != t_184) ()) with
+                                                                                              | SRes.trap ms_t => SRes.trap ms_t
+                                                                                              | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                              | SRes.ok t_185 _ =>
+                                                                                                if t_185 then
+                                                                                                  SRes.ok (Flow.ret (sWord 0)) ()
+                                                                                                else
+                                                                                                  SRes.ok (Flow.next ()) ()
+                                                                                            else
+                                                                                              SRes.ok (Flow.next ()) ()) with
+                                                                                            | SRes.trap ms_t => SRes.trap ms_t
+                                                                                            | SRes.outOfFuel ms_o => SRes.outOfFuel ms_o
+                                                                                            | SRes.ok (Flow.ret rv_j) ms_j => SRes.ok rv_j ms_j
+                                                                                            | SRes.ok (Flow.next _) _ =>
+                                                                                              match Slice.load 8 v_f (sWord 208) with
+                                                                                              | none => SRes.trap ()
+                                                                                              | some t_186 =>
+                                                                                                match Slice.load 8 v_f (sWord 224) with
+                                                                                                | none => SRes.trap ()
+                                                                                                | some t_187 =>
+                                                                                                  match Slice.load 8 v_f (sWord 248) with
+                                                                                                  | none => SRes.trap ()
+                                                                                                  | some t_188 =>
+                                                                                                    match Slice.load 8 v_f (sWord 256) with
+                                                                                                    | none => SRes.trap ()
+                                                                                                    | some t_189 =>
+                                                                                                      let t_190 : Word := (t_176 ||| (sShr ((t_186 ||| t_187) ||| (t_188 ||| t_189)) (sWord 1)))
+                                                                                                      SRes.ok (if (t_190 == (sWord 0)) then (sWord 1) else (sWord 0)) ()
 
 end AlienOS.ExtractedAlienFsS2
