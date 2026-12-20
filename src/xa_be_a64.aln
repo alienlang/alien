@@ -1351,14 +1351,17 @@
   (let ((off (xa-be-a64-align-up code-end 16)))
     (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
 ;; Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
-;; a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+;; a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.78% (`>> 7`) of
+;; `code-end + dmemsz`, or <= 1.56% (`>> 6`) when `pad <= 2048` B (>= 2x dirty-RAM saved per padded disk byte).
 (def xa-be-a64-data-seg-layout-pg ((code-end i64) (vbase i64) (dmemsz i64))
   (let* ((off0 (xa-be-a64-align-up code-end 16))
          (r (fxand off0 4095))
          (pad (if (fx= r 0) 0 (fx- 4096 r)))
+         (sz (fx+ code-end dmemsz))
          (align-p (and (fx> dmemsz 0) (fx> pad 0)
                        (fx>= (fx+ r (fxand (fx- dmemsz 1) 4095)) 4096)
-                       (fx<= pad (fxshr (fx+ code-end dmemsz) 7))))
+                       (or (fx<= pad (fxshr sz 7))
+                           (and (fx<= pad 2048) (fx<= pad (fxshr sz 6))))))
          (off (if align-p (fx+ off0 pad) off0)))
     (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
 ;; Two-segment static Linux AArch64 ELF64 writer:
