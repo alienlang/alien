@@ -293,34 +293,37 @@
               (hll-p14-4step! u (u64+ k11 mm) sd mm m50 k15
                 (hll-u8-p14 u (fx+ i 16) end sl sh))))))))
 
-  ;; Tail scatter of remaining 0..7 pre-hashed p=14 HLL keys from hbuf into (!u8-vec 16384) (ZERO BCE!).
+  ;; Tail scatter of remaining 0..15 pre-hashed p=14 HLL keys from hbuf into (!u8-vec 16384) (ZERO BCE!).
   (def- hll-u8-p14-scatter-tail ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (n i64)) -> (!u8-vec 16384)
     (let ((m50 (u64 1125899906842623)))
       (if (fx>= i n) u
         (hll-u8-p14-scatter-tail (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50) hbuf (fx+ i 1) n))))
 
-  ;; Single-backedge 8x-unrolled scatter of pre-hashed p=14 HLL keys into (!u8-vec 16384) (ZERO per-key BCE!).
-  (def- hll-u8-p14-scatter-8x ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (lim i64)) -> (!u8-vec 16384)
+  ;; Compile-time k-way flat let* unroller for unique-container scatter loops (0 source duplication, flat AST!).
+  (defmacro scatter-unroll! (v ty step buf i n extra body)
+    (let ((go (lambda (me k acc)
+                (if (= k n) (list 'let* (reverse acc) body)
+                  (let ((idx (if (= k 0) i (list 'fx+ i k))))
+                    (me me (+ k 1)
+                        (cons (list (list v ty) (cons step (cons v (cons (list 'u64 (list 'i64-vec-ref buf idx)) extra))))
+                              acc)))))))
+      (go go 0 nil)))
+
+  ;; Single-backedge 16x-unrolled scatter of pre-hashed p=14 HLL keys into (!u8-vec 16384) (ZERO per-key BCE!).
+  (def- hll-u8-p14-scatter-16x ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (lim i64)) -> (!u8-vec 16384)
     (let ((m50 (u64 1125899906842623)))
       (if (fx>= i lim) u
-        (let* (((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 1))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 2))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 3))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 4))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 5))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 6))) m50))
-               ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 7))) m50)))
-          (hll-u8-p14-scatter-8x u hbuf (fx+ i 8) lim)))))
+        (scatter-unroll! u (!u8-vec 16384) hll-u8-p14-step! hbuf i 16 (m50)
+          (hll-u8-p14-scatter-16x u hbuf (fx+ i 16) lim)))))
 
   ;; Chunked 8-wide ZMM p=14 dense HLL range update using 8 KB L1-resident hbuf + iota.
   (def- hll-u8-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (sl i64) (sh i64)) -> (!u8-vec 16384)
     (if (fx>= i end) u
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             (lim (fxand cnt -8))
+             (lim (fxand cnt -16))
              ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
-             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-8x u hb 0 lim))
+             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-16x u hb 0 lim))
              ((u1 (!u8-vec 16384)) (if (fx< lim cnt) (hll-u8-p14-scatter-tail u0 hb lim cnt) u0)))
         (hll-u8-p14-zmm u1 hb iota (fx+ i cnt) end sl sh))))
 
@@ -397,9 +400,9 @@
     (if (fx>= i n) u
       (let* ((rem (fx- n i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             (lim (fxand cnt -8))
+             (lim (fxand cnt -16))
              ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
-             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-8x u hb 0 lim))
+             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-16x u hb 0 lim))
              ((u1 (!u8-vec 16384)) (if (fx< lim cnt) (hll-u8-p14-scatter-tail u0 hb lim cnt) u0)))
         (hll-u8-batch-p14-zmm u1 hb keys (fx+ i cnt) n sl sh))))
 
@@ -658,19 +661,16 @@
             ((,v (!i32-vec 2048)) (put ,v ci--c1 ci--v1)))
        (put ,v ci--c2 ci--v2)))
 
-  ;; Single-backedge tail increment of 0..3 packed 3-row CMS keys from cbuf into (!i32-vec 2048) (ZERO BCE!).
+  ;; Single-backedge tail increment of 0..7 packed 3-row CMS keys from cbuf into (!i32-vec 2048) (ZERO BCE!).
   (def- cms-inc-cbuf-tail ((v (!i32-vec 2048)) (cbuf &i64-vec) (i i64) (n i64)) -> (!i32-vec 2048)
     (if (fx>= i n) v
       (cms-inc-cbuf-tail (cms-inc3-pk! v (u64 (i64-vec-ref cbuf i))) cbuf (fx+ i 1) n)))
 
-  ;; Single-backedge 4x-unrolled L1d scatter increment from packed 3-row cbuf into (!i32-vec 2048) (ZERO BCE, disp 0x81b/0x102b!).
+  ;; Single-backedge 8x-unrolled L1d scatter increment from packed 3-row cbuf into (!i32-vec 2048) (ZERO BCE, disp 0x81b/0x102b!).
   (def- cms-inc-cbuf ((v (!i32-vec 2048)) (cbuf &i64-vec) (i i64) (lim i64)) -> (!i32-vec 2048)
     (if (fx>= i lim) v
-      (let* (((v (!i32-vec 2048)) (cms-inc3-pk! v (u64 (i64-vec-ref cbuf i))))
-             ((v (!i32-vec 2048)) (cms-inc3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 1)))))
-             ((v (!i32-vec 2048)) (cms-inc3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 2)))))
-             ((v (!i32-vec 2048)) (cms-inc3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 3))))))
-        (cms-inc-cbuf v cbuf (fx+ i 4) lim))))
+      (scatter-unroll! v (!i32-vec 2048) cms-inc3-pk! cbuf i 8 ()
+        (cms-inc-cbuf v cbuf (fx+ i 8) lim))))
 
   ;; Chunked 8-wide ZMM MurmurHash64A + in-place 8-wide ZMM 3-row column packer + 1-pass L1d scatter increment.
   (def- cms-add3-zmm ((v (!i32-vec 2048)) (hbuf !i64-vec) (iota &i64-vec)
@@ -678,7 +678,7 @@
     (if (fx>= i end) v
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             (lim (fxand cnt -4))
+             (lim (fxand cnt -8))
              ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
              ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
              ((v0 (!i32-vec 2048)) (cms-inc-cbuf v cb 0 lim))
@@ -771,7 +771,7 @@
     (if (fx>= i n) v
       (let* ((rem (fx- n i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             (lim (fxand cnt -4))
+             (lim (fxand cnt -8))
              ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
              ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
              ((v0 (!i32-vec 2048)) (cms-inc-cbuf v cb 0 lim))
@@ -888,19 +888,25 @@
             (cm--p2 (u64 (i32-vec-ref ,v (u64->fx (u64-and (u64+ 1032 (u64-and cm--pk 511)) 2047))))))
        (if (u64< cm--p2 cm--m01) cm--p2 cm--m01)))
 
-  ;; Single-backedge tail gather-min for 0..3 packed CMS keys from cbuf (len-is 2048 -> ZERO BCE!).
+  ;; Single-backedge tail gather-min for 0..7 packed CMS keys from cbuf (len-is 2048 -> ZERO BCE!).
   (def- cms-sum3-cbuf-tail ((v (i32-vec 2048)) (cbuf &i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (cms-sum3-cbuf-tail v cbuf (fx+ i 1) n
         (fx+ acc (u64->fx (u64-and (cms-min3-pk! v (u64 (i64-vec-ref cbuf i))) 2147483647))))))
 
-  ;; Single-backedge 4x-unrolled L1d gather-min sum over packed 3-row cbuf (1 load/key, disp 0x81b/0x102b, ZERO BCE!).
+  ;; Balanced 4-key gather-min sum macro for cms-sum3-cbuf.
+  (defmacro cms-sum-4x! (v cbuf i)
+    `(u64+ (u64+ (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf ,i))) (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 1)))))
+           (u64+ (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 2)))) (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 3)))))))
+
+  ;; Single-backedge 8x-unrolled L1d gather-min sum over packed 3-row cbuf (1 load/key, disp 0x81b/0x102b, ZERO BCE!).
   (def- cms-sum3-cbuf ((v (i32-vec 2048)) (cbuf &i64-vec) (i i64) (lim i64) (acc i64)) -> i64
     (if (fx>= i lim) acc
       (let* ((a0 (u64-and (u64 acc) 1152921504606846975))
-             (q01 (u64+ (cms-min3-pk! v (u64 (i64-vec-ref cbuf i))) (cms-min3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 1))))))
-             (q23 (u64+ (cms-min3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 2)))) (cms-min3-pk! v (u64 (i64-vec-ref cbuf (fx+ i 3)))))))
-        (cms-sum3-cbuf v cbuf (fx+ i 4) lim (u64->fx (u64-and (u64+ a0 (u64+ q01 q23)) 1152921504606846975))))))
+             (q03 (cms-sum-4x! v cbuf i))
+             (q47 (cms-sum-4x! v cbuf (fx+ i 4))))
+        (cms-sum3-cbuf v cbuf (fx+ i 8) lim
+          (u64->fx (u64-and (u64+ a0 (u64+ q03 q47)) 1152921504606846975))))))
 
   ;; Chunked 8-wide ZMM MurmurHash64A + in-place 8-wide ZMM 3-row column packer + L1d gather-min sum.
   (def- cms-sum3-zmm ((v (i32-vec 2048)) (hbuf !i64-vec) (iota &i64-vec)
@@ -908,7 +914,7 @@
     (if (fx>= i end) acc
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             (lim (fxand cnt -4))
+             (lim (fxand cnt -8))
              ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
              ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
              (acc1 (cms-sum3-cbuf v cb 0 lim acc))
@@ -1045,27 +1051,16 @@
   (def bloom-from-u8 ((dst !i64-vec) (src u8-vec) (w i64)) -> !i64-vec
     (bloom-from-u8-loop dst src 0 w))
 
-  ;; 4x-unrolled Bloom word validator + pack of 2 words per 64-bit lane into dst (#505 loop-BCE via j4); dst[sent]=1 on error.
-  (def- bloom-to-i64-loop ((dst !i64-vec) (src i64-vec) (j i64) (w4 i64) (w i64) (sent i64)) -> !i64-vec
+  ;; Single-backedge tail validator + pack for remaining 0..3 Bloom u32 words into 64-bit !i64-vec.
+  (def- bloom-to-i64-tail ((dst !i64-vec) (src i64-vec) (j i64) (w i64) (sent i64)) -> !i64-vec
     (cond
-      ((fx< j w4)
-       (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j))))
-              (u2 (u64 (i64-vec-ref src (fx+ 7 j)))) (u3 (u64 (i64-vec-ref src (fx+ 8 j))))
-              (all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
-         (cond
-           ((u64> all 4294967295) (put dst sent 1))
-           ((u64= all 0) (bloom-to-i64-loop dst src (fx+ j 4) w4 w sent))
-           (t (let* ((k (fxshr j 1))
-                     ((dst !i64-vec) (i64-vec-set dst k (u64->i64 (u64-or u0 (u64-shl u1 32)))))
-                     ((dst !i64-vec) (i64-vec-set dst (fx+ k 1) (u64->i64 (u64-or u2 (u64-shl u3 32))))))
-                (bloom-to-i64-loop dst src (fx+ j 4) w4 w sent))))))
       ((fx<= (fx+ j 2) w)
        (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j)))) (both (u64-or u0 u1)))
          (cond
            ((u64> both 4294967295) (put dst sent 1))
-           ((u64= both 0) (bloom-to-i64-loop dst src (fx+ j 2) w4 w sent))
-           (t (bloom-to-i64-loop (i64-vec-set dst (fxshr j 1) (u64->i64 (u64-or u0 (u64-shl u1 32))))
-                src (fx+ j 2) w4 w sent)))))
+           ((u64= both 0) (bloom-to-i64-tail dst src (fx+ j 2) w sent))
+           (t (bloom-to-i64-tail (i64-vec-set dst (fxshr j 1) (u64->i64 (u64-or u0 (u64-shl u1 32))))
+                src (fx+ j 2) w sent)))))
       ((fx= j w) dst)
       (t (let ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))))
            (cond
@@ -1073,33 +1068,53 @@
              ((u64= u0 0) dst)
              (t (i64-vec-set dst (fxshr j 1) (u64->i64 u0))))))))
 
+  ;; Single-backedge 4x-unrolled Bloom word validator + pack of 2 u32 words per 64-bit lane (#505 loop-BCE + __pwf!).
+  (def- bloom-to-i64-4x ((dst !i64-vec) (src i64-vec) (j i64) (lim i64) (sent i64)) -> !i64-vec
+    (if (fx>= j lim) dst
+      (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j))))
+             (u2 (u64 (i64-vec-ref src (fx+ 7 j)))) (u3 (u64 (i64-vec-ref src (fx+ 8 j))))
+             (all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
+        (if (u64> all 4294967295)
+          (put dst sent 1)
+          (let* ((k (fxshr j 1))
+                 ((dst !i64-vec) (i64-vec-set dst k (u64->i64 (u64-or u0 (u64-shl u1 32)))))
+                 ((dst !i64-vec) (i64-vec-set dst (fx+ k 1) (u64->i64 (u64-or u2 (u64-shl u3 32))))))
+            (bloom-to-i64-4x dst src (fx+ j 4) lim sent))))))
+
   ;; Entrypoint validating and packing w Bloom u32 words into 64-bit-word !i64-vec (sentinel at index sent).
   (def bloom-to-i64 ((dst !i64-vec) (src i64-vec) (w i64) (sent i64)) -> !i64-vec
-    (bloom-to-i64-loop dst src 0 (fx- w 3) w sent))
+    (let* ((lim (fxand w -4))
+           ((d0 !i64-vec) (bloom-to-i64-4x dst src 0 lim sent)))
+      (if (or (fx>= lim w) (not (fx= (i64-vec-ref d0 sent) 0))) d0 (bloom-to-i64-tail d0 src lim w sent))))
 
-  ;; 4x-unrolled unpack of 64-bit-word Bloom bitset back into canonical u32-per-lane owned i64-vec (#505 loop-BCE via w4).
-  (def- bloom-from-i64-loop ((dst !i64-vec) (src i64-vec) (j i64) (w4 i64) (w i64)) -> !i64-vec
+  ;; Single-backedge tail unpack for remaining 0..3 Bloom u32 words from 64-bit-word i64-vec.
+  (def- bloom-from-i64-tail ((dst !i64-vec) (src i64-vec) (j i64) (w i64)) -> !i64-vec
     (cond
-      ((fx< j w4)
-       (let* ((k (fxshr j 1))
-              (q0 (u64 (i64-vec-ref src k)))
-              (q1 (u64 (i64-vec-ref src (fx+ k 1))))
-              ((dst !i64-vec) (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and q0 4294967295))))
-              ((dst !i64-vec) (i64-vec-set dst (fx+ 6 j) (u64->i64 (u64-shr q0 32))))
-              ((dst !i64-vec) (i64-vec-set dst (fx+ 7 j) (u64->i64 (u64-and q1 4294967295))))
-              ((dst !i64-vec) (i64-vec-set dst (fx+ 8 j) (u64->i64 (u64-shr q1 32)))))
-         (bloom-from-i64-loop dst src (fx+ j 4) w4 w)))
       ((fx<= (fx+ j 2) w)
        (let* ((q0 (u64 (i64-vec-ref src (fxshr j 1))))
               ((dst !i64-vec) (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and q0 4294967295))))
               ((dst !i64-vec) (i64-vec-set dst (fx+ 6 j) (u64->i64 (u64-shr q0 32)))))
-         (bloom-from-i64-loop dst src (fx+ j 2) w4 w)))
+         (bloom-from-i64-tail dst src (fx+ j 2) w)))
       ((fx= j w) dst)
       (t (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and (u64 (i64-vec-ref src (fxshr j 1))) 4294967295))))))
 
+  ;; Single-backedge 4x-unrolled unpack of 64-bit-word Bloom bitset into canonical u32-per-lane i64-vec (#505 loop-BCE!).
+  (def- bloom-from-i64-4x ((dst !i64-vec) (src i64-vec) (j i64) (lim i64)) -> !i64-vec
+    (if (fx>= j lim) dst
+      (let* ((k (fxshr j 1))
+             (q0 (u64 (i64-vec-ref src k)))
+             (q1 (u64 (i64-vec-ref src (fx+ k 1))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and q0 4294967295))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 6 j) (u64->i64 (u64-shr q0 32))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 7 j) (u64->i64 (u64-and q1 4294967295))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 8 j) (u64->i64 (u64-shr q1 32)))))
+        (bloom-from-i64-4x dst src (fx+ j 4) lim))))
+
   ;; Entrypoint unpacking w Bloom u32 words from 64-bit-word i64-vec back into owned i64-vec storage.
   (def bloom-from-i64 ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
-    (bloom-from-i64-loop dst src 0 (fx- w 3) w))
+    (let* ((lim (fxand w -4))
+           ((d0 !i64-vec) (bloom-from-i64-4x dst src 0 lim)))
+      (if (fx< lim w) (bloom-from-i64-tail d0 src lim w) d0)))
 
   ;; Entrypoint for 8-wide ZMM Bloom validation and bitwise-OR union; lane 0 becomes 0 if any word exceeds u32 range.
   (def bloom-union ((out !i64-vec) (left i64-vec) (right i64-vec) (n i64)) -> !i64-vec
@@ -1215,28 +1230,21 @@
     (let ((um (u64 m)))
       (u64->fx (u64-and (u64-div (u64+ 281474976710656 (u64- um 1)) um) 1152921504606846975))))
 
-  ;; Tail scatter of remaining 0..7 single-probe positions from pbuf into (!i64-vec 262145).
+  ;; Tail scatter of remaining 0..15 single-probe positions from pbuf into (!i64-vec 262145).
   (def- bloom-set1-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
     (if (fx>= i n) b
       (bloom-set1-tail (bloom-i64-set1! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
 
-  ;; 8x-unrolled scatter of 1 probe per key from L1d pbuf into (!i64-vec 262145) (9 insns/probe, 8x MLP, ZERO cmovae/BCE!).
-  (def- bloom-set1-8x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
+  ;; 16x-unrolled scatter of 1 probe per key from L1d pbuf into (!i64-vec 262145) (halves loop-header checks, 16x MLP!).
+  (def- bloom-set1-16x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
     (if (fx>= i lim) b
-      (let* (((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf i))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 1)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 2)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 3)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 4)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 5)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 6)))))
-             ((b (!i64-vec 262145)) (bloom-i64-set1! b (u64 (i64-vec-ref pbuf (fx+ i 7))))))
-        (bloom-set1-8x b pbuf (fx+ i 8) lim))))
+      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set1! pbuf i 16 ()
+        (bloom-set1-16x b pbuf (fx+ i 16) lim))))
 
-  ;; Scatter all cnt probe positions from pbuf into (!i64-vec 262145) via 8x main loop + tail.
+  ;; Scatter all cnt probe positions from pbuf into (!i64-vec 262145) via 16x main loop + tail.
   (def- bloom-set1-chunk ((b (!i64-vec 262145)) (pbuf &i64-vec) (cnt i64)) -> (!i64-vec 262145)
-    (let* ((lim (fxand cnt -8))
-           ((b0 (!i64-vec 262145)) (bloom-set1-8x b pbuf 0 lim)))
+    (let* ((lim (fxand cnt -16))
+           ((b0 (!i64-vec 262145)) (bloom-set1-16x b pbuf 0 lim)))
       (if (fx< lim cnt) (bloom-set1-tail b0 pbuf lim cnt) b0)))
 
   ;; Chunked 8-wide ZMM columnar 7-probe Bloom batch insert into (!i64-vec 262145) using 512-key (4 KB x 2) L1d chunks.
