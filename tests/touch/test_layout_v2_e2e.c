@@ -15,6 +15,7 @@
  */
 #include "AMUIKitMockRuntime.h"
 #include "am_ambp_stream.h"
+#include "test_ambs_encode_helper.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,8 +157,8 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     uint8_t bp9[512];
     uint32_t bp9_len = build_simple_patch(bp9, sizeof(bp9), AMBP_FLAG_FULL_RESET, 9U, 1U, 2U, true);
     uint32_t half = bp9_len / 2U;
-    need(am_ambs_encode_chunk(9U, 1U, 0U, 2U, true, 0U, bp9, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc c0");
-    need(am_ambs_encode_chunk(9U, 1U, 1U, 2U, false, 0U, bp9 + half, bp9_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc c1");
+    need(test_ambs_encode_chunk(9U, 1U, 0U, 2U, true, 0U, bp9, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc c0");
+    need(test_ambs_encode_chunk(9U, 1U, 1U, 2U, false, 0U, bp9 + half, bp9_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc c1");
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_STATUS_PATCH_PENDING, "AMBS (9,1) c0 pending");
 
     uint32_t bp8_len = build_simple_patch(bp, sizeof(bp), AMBP_FLAG_FULL_RESET, 8U, 1U, 8U, true);
@@ -175,8 +176,8 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     uint8_t bp11[512];
     uint32_t bp11_len = build_simple_patch(bp11, sizeof(bp11), AMBP_FLAG_FULL_RESET, 11U, 1U, 4U, true);
     half = bp11_len / 2U;
-    need(am_ambs_encode_chunk(11U, 1U, 0U, 2U, true, 0U, bp11, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc 11 c0");
-    need(am_ambs_encode_chunk(11U, 1U, 1U, 2U, false, 0U, bp11 + half, bp11_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc 11 c1");
+    need(test_ambs_encode_chunk(11U, 1U, 0U, 2U, true, 0U, bp11, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc 11 c0");
+    need(test_ambs_encode_chunk(11U, 1U, 1U, 2U, false, 0U, bp11 + half, bp11_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc 11 c1");
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_STATUS_PATCH_PENDING, "AMBS (11,1) c0 pending");
 
     uint32_t bp12_len = build_simple_patch(bp, sizeof(bp), AMBP_FLAG_FULL_RESET, 12U, 1U, 5U, true);
@@ -190,7 +191,7 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
 
     /* 5. Envelope-vs-AMBP header mismatch MUST fail closed! */
     uint32_t bp13_len = build_simple_patch(bp, sizeof(bp), AMBP_FLAG_FULL_RESET, 13U, 1U, 6U, true);
-    need(am_ambs_encode_chunk(14U, 1U, 0U, 1U, true, 0U, bp, bp13_len, c0, sizeof(c0), &c0_len) == AM_OK, "enc mismatch");
+    need(test_ambs_encode_chunk(14U, 1U, 0U, 1U, true, 0U, bp, bp13_len, c0, sizeof(c0), &c0_len) == AM_OK, "enc mismatch");
     mut_before = m.mutation_calls;
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_ERR_INVALID, "envelope mismatch fails closed");
     need(m.mutation_calls == mut_before && am_ios_host_root_id(h) == 5U, "zero mutation on mismatch");
@@ -206,8 +207,8 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     w.ops++;
     am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 15U, 1U);
     half = w.len / 2U;
-    need(am_ambs_encode_chunk(15U, 1U, 0U, 2U, true, 0U, bad_bp, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc bad c0");
-    need(am_ambs_encode_chunk(15U, 1U, 1U, 2U, false, 0U, bad_bp + half, w.len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc bad c1");
+    need(test_ambs_encode_chunk(15U, 1U, 0U, 2U, true, 0U, bad_bp, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc bad c0");
+    need(test_ambs_encode_chunk(15U, 1U, 1U, 2U, false, 0U, bad_bp + half, w.len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc bad c1");
     mut_before = m.mutation_calls;
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_STATUS_PATCH_PENDING, "bad c0 buffered");
     need(am_ios_host_apply_ambs_chunk(h, c1, c1_len, &reset) == AM_ERR_INVALID, "malformed trailing op rejected");
@@ -216,7 +217,7 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
 
     /* 7. New epoch FULL_RESET (16, 1) succeeds and blocks delayed pre-reset (12, 2)! */
     uint32_t bp16_len = build_simple_patch(bp, sizeof(bp), AMBP_FLAG_FULL_RESET, 16U, 1U, 7U, true);
-    need(am_ambs_encode_chunk(16U, 1U, 0U, 1U, true, 0U, bp, bp16_len, c0, sizeof(c0), &c0_len) == AM_OK, "enc (16,1)");
+    need(test_ambs_encode_chunk(16U, 1U, 0U, 1U, true, 0U, bp, bp16_len, c0, sizeof(c0), &c0_len) == AM_OK, "enc (16,1)");
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_OK, "(16,1) FULL_RESET succeeds");
     need(am_ios_host_root_id(h) == 7U, "root updated to 7");
     uint32_t bp_old_len = build_simple_patch(bp, sizeof(bp), 0U, 12U, 2U, 7U, false);
@@ -229,9 +230,9 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     uint32_t bp17_len = build_simple_patch(bp17, sizeof(bp17), AMBP_FLAG_FULL_RESET, 17U, 1U, 8U, true);
     uint32_t stale_c1_len = 0U;
     half = bp17_len / 2U;
-    need(am_ambs_encode_chunk(17U, 1U, 0U, 2U, true, 0U, bp17, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc 17 c0");
-    need(am_ambs_encode_chunk(17U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc 17 c1");
-    need(am_ambs_encode_chunk(15U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, stale_c1, sizeof(stale_c1), &stale_c1_len) == AM_OK, "enc stale c1");
+    need(test_ambs_encode_chunk(17U, 1U, 0U, 2U, true, 0U, bp17, half, c0, sizeof(c0), &c0_len) == AM_OK, "enc 17 c0");
+    need(test_ambs_encode_chunk(17U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, c1, sizeof(c1), &c1_len) == AM_OK, "enc 17 c1");
+    need(test_ambs_encode_chunk(15U, 1U, 1U, 2U, false, 0U, bp17 + half, bp17_len - half, stale_c1, sizeof(stale_c1), &stale_c1_len) == AM_OK, "enc stale c1");
     need(am_ios_host_apply_ambs_chunk(h, c0, c0_len, &reset) == AM_STATUS_PATCH_PENDING, "AMBS (17,1) c0 pending");
     need(am_ios_host_apply_ambs_chunk(h, stale_c1, stale_c1_len, &reset) == AM_ERR_RELOAD_SEQ, "stale continuation rejected");
     need(am_ios_host_apply_ambs_chunk(h, c1, c1_len, &reset) == AM_OK, "active (17,1) completes after stale continuation");
@@ -255,18 +256,18 @@ static void test_ios_ambs_universal_gate_and_atomicity(void) {
     need(am_ambs_gate_commit_ambs(&g, 17U, 0U) == AM_ERR_RELOAD_SEQ, "commit_ambs mismatched tuple rejected");
     need(am_ambs_gate_commit_ambs(&g, 17U, 1U) == AM_OK, "commit_ambs valid");
     need(!am_ambs_reader_is_complete(&g.reader) && g.reader.dst_used == 0U, "reader cleared after commit_ambs");
-    need(!am_ambs_reader_is_aborted(&g.reader), "reader not left aborted after commit_ambs");
+    need(g.reader.aborted == 0U, "reader not left aborted after commit_ambs");
     need(am_ambs_gate_commit_ambs(&g, 17U, 1U) == AM_ERR_RELOAD_SEQ, "double commit_ambs rejected");
 
     /* 10. A direct commit at or above the in-flight tuple aborts that stream at once, and the packed
      * (epoch, seq) order holds at the 2^31 and 2^32 - 1 boundaries of both fields. */
     need(am_ambs_gate_init(&g, gate_dst, sizeof(gate_dst)) == AM_OK, "gate re-init");
-    need(am_ambs_encode_chunk(20U, 1U, 0U, 3U, true, 0U, bp17, 8U, c0, sizeof(c0), &c0_len) == AM_OK, "enc (20,1) c0");
-    need(am_ambs_encode_chunk(20U, 1U, 1U, 3U, false, 0U, bp17 + 8U, 8U, c1, sizeof(c1), &c1_len) == AM_OK, "enc (20,1) c1");
+    need(test_ambs_encode_chunk(20U, 1U, 0U, 3U, true, 0U, bp17, 8U, c0, sizeof(c0), &c0_len) == AM_OK, "enc (20,1) c0");
+    need(test_ambs_encode_chunk(20U, 1U, 1U, 3U, false, 0U, bp17 + 8U, 8U, c1, sizeof(c1), &c1_len) == AM_OK, "enc (20,1) c1");
     need(am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_e, &out_s) == AM_STATUS_PATCH_PENDING,
          "(20,1) c0 pending");
     need(am_ambs_gate_commit_direct(&g, 21U, 0U) == AM_OK, "direct (21,0) above in-flight (20,1)");
-    need(g.has_inflight == 0U && am_ambs_reader_is_aborted(&g.reader), "superseded (20,1) aborted at direct commit");
+    need(g.has_inflight == 0U && g.reader.aborted != 0U, "superseded (20,1) aborted at direct commit");
     need(am_ambs_gate_feed_chunk(&g, c1, c1_len, &out_bp, &out_len, &out_e, &out_s) == AM_ERR_RELOAD_SEQ,
          "superseded (20,1) c1 rejected");
     static const struct { uint32_t e, s; int rc; } order[] = {

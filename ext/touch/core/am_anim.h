@@ -82,18 +82,6 @@ typedef enum {
     AM_SPRING_STIFF = 3
 } AmSpringPreset;
 
-typedef enum {
-    AM_INTERP_CLAMP = 0,
-    AM_INTERP_EXTEND = 1
-} AmInterpExtrapolate;
-
-typedef enum {
-    AM_EASE_LINEAR = 0,
-    AM_EASE_IN_OUT_CUBIC = 1,
-    AM_EASE_IN_OUT_QUAD = 2,
-    AM_EASE_OUT_CUBIC = 3
-} AmEaseKind;
-
 /* Slot flags (bitmask). */
 enum {
     AM_ANIM_FLAG_HAS_BOUNDS = 1U << 0,
@@ -277,18 +265,6 @@ AmHeroRect am_anim_hero_eval(const AmHeroRect *from,
                              const AmHeroRect *to,
                              double progress);
 
-/*
- * Scroll-linked / gesture-driven piecewise interpolation across monotonic
- * input_range[0..count-1] -> output_range[0..count-1] with CLAMP or EXTEND
- * extrapolation and optional ease shaping.
- */
-double am_anim_interp(double x,
-                      const double *input_range,
-                      const double *output_range,
-                      uint32_t count,
-                      AmInterpExtrapolate mode,
-                      AmEaseKind ease);
-
 /* Convert a double value to saturated Q4 (x16) or Q8 (x256) signed int32. */
 int32_t am_anim_to_fixed(double value, AmAnimValueFormat fmt);
 
@@ -313,12 +289,6 @@ AmAnimHandle am_anim_spring_start(AmAnimEngine *eng,
 bool am_anim_spring_retarget(AmAnimEngine *eng,
                              AmAnimHandle handle,
                              double new_target);
-
-/* Retarget a spring slot with both a new target and updated spring config. */
-bool am_anim_spring_retarget_ex(AmAnimEngine *eng,
-                                AmAnimHandle handle,
-                                double new_target,
-                                AmSpringConfig new_cfg);
 
 /* Launch an exponential friction fling decay slot (with optional bounce-back). */
 AmAnimHandle am_anim_decay_start(AmAnimEngine *eng,
@@ -354,11 +324,6 @@ AmAnimHandle am_anim_hero_start(AmAnimEngine *eng,
                                 double initial_vel,
                                 double target_progress,
                                 AmSpringConfig cfg);
-
-/* Mid-flight retarget a hero transition (e.g. drag-to-dismiss reversal). */
-bool am_anim_hero_retarget(AmAnimEngine *eng,
-                           AmAnimHandle handle,
-                           double new_target_progress);
 
 /* Evaluate the current interpolated AmHeroRect for an active hero slot. */
 bool am_anim_hero_get_rect(const AmAnimEngine *eng,

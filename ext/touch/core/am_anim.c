@@ -744,132 +744,6 @@ AmHeroRect am_anim_hero_eval(const AmHeroRect *from,
     return out;
 }
 
-static double am_apply_ease(double t, AmEaseKind ease) {
-    double c = am_clamp_d(t, 0.0, 1.0);
-    switch (ease) {
-        case AM_EASE_IN_OUT_QUAD:
-            if (c < 0.5) {
-                return 2.0 * c * c;
-            } else {
-                double u = 1.0 - c;
-                return 1.0 - 2.0 * u * u;
-            }
-        case AM_EASE_IN_OUT_CUBIC:
-            if (c < 0.5) {
-                return 4.0 * c * c * c;
-            } else {
-                double u = 1.0 - c;
-                return 1.0 - 4.0 * u * u * u;
-            }
-        case AM_EASE_OUT_CUBIC: {
-            double u = 1.0 - c;
-            return 1.0 - u * u * u;
-        }
-        case AM_EASE_LINEAR:
-        default:
-            return c;
-    }
-}
-
-double am_anim_interp(double x,
-                      const double *input_range,
-                      const double *output_range,
-                      uint32_t count,
-                      AmInterpExtrapolate mode,
-                      AmEaseKind ease) {
-    if (input_range == NULL || output_range == NULL || count == 0U || !am_isfinite_d(x)) {
-        return 0.0;
-    }
-    if (count == 1U) {
-        return (am_isfinite_d(input_range[0]) && am_isfinite_d(output_range[0])) ? output_range[0] : 0.0;
-    }
-    /* Validate monotonic non-decreasing finite input keyframes. */
-    for (uint32_t i = 0U; i < count; ++i) {
-        if (!am_isfinite_d(input_range[i]) || !am_isfinite_d(output_range[i])) {
-            return 0.0;
-        }
-        if (i > 0U && input_range[i] < input_range[i - 1U]) {
-            return 0.0;
-        }
-    }
-
-    /* Below lower bound. */
-    if (x <= input_range[0]) {
-        if (mode == AM_INTERP_CLAMP) {
-            return output_range[0];
-        }
-        double dx = input_range[1] - input_range[0];
-        if (dx == 0.0) {
-            return output_range[0];
-        }
-        double res = 0.0;
-        if (!am_isfinite_d(dx)) {
-            double hdx = input_range[1] * 0.5 - input_range[0] * 0.5;
-            double hdy = output_range[1] * 0.5 - output_range[0] * 0.5;
-            double hx = x * 0.5 - input_range[0] * 0.5;
-            res = output_range[0] + (hx / hdx) * (2.0 * hdy);
-        } else {
-            double slope = (output_range[1] - output_range[0]) / dx;
-            res = output_range[0] + (x - input_range[0]) * slope;
-        }
-        return am_isfinite_d(res) ? res : output_range[0];
-    }
-
-    /* Above upper bound. */
-    uint32_t last = count - 1U;
-    if (x >= input_range[last]) {
-        if (mode == AM_INTERP_CLAMP) {
-            return output_range[last];
-        }
-        double dx = input_range[last] - input_range[last - 1U];
-        if (dx == 0.0) {
-            return output_range[last];
-        }
-        double res = 0.0;
-        if (!am_isfinite_d(dx)) {
-            double hdx = input_range[last] * 0.5 - input_range[last - 1U] * 0.5;
-            double hdy = output_range[last] * 0.5 - output_range[last - 1U] * 0.5;
-            double hx = x * 0.5 - input_range[last] * 0.5;
-            res = output_range[last] + (hx / hdx) * (2.0 * hdy);
-        } else {
-            double slope = (output_range[last] - output_range[last - 1U]) / dx;
-            res = output_range[last] + (x - input_range[last]) * slope;
-        }
-        return am_isfinite_d(res) ? res : output_range[last];
-    }
-
-    /* Binary search for interior segment [lo, lo + 1] containing x. */
-    uint32_t lo = 0U;
-    uint32_t hi = last;
-    while (lo + 1U < hi) {
-        uint32_t mid = lo + (hi - lo) / 2U;
-        if (input_range[mid] <= x) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-
-    double x0 = input_range[lo];
-    double x1 = input_range[lo + 1U];
-    double y0 = output_range[lo];
-    double y1 = output_range[lo + 1U];
-    double span = x1 - x0;
-    double t = 0.0;
-    if (!am_isfinite_d(span)) {
-        double hspan = x1 * 0.5 - x0 * 0.5;
-        t = (hspan > 0.0) ? ((x * 0.5 - x0 * 0.5) / hspan) : 0.0;
-    } else if (span > 0.0) {
-        t = (x - x0) / span;
-    }
-    double u = am_apply_ease(t, ease);
-    double res = y0 + (y1 - y0) * u;
-    if (!am_isfinite_d(res)) {
-        res = y0 * (1.0 - u) + y1 * u;
-    }
-    return am_isfinite_d(res) ? res : ((u < 0.5) ? y0 : y1);
-}
-
 int32_t am_anim_to_fixed(double value, AmAnimValueFormat fmt) {
     if (!am_isfinite_d(value)) {
         return 0;
@@ -938,26 +812,6 @@ bool am_anim_spring_retarget(AmAnimEngine *eng,
     }
     /* Seamless interruptible retarget: instantaneous pos and vel stay untouched. */
     s->target = new_target;
-    return true;
-}
-
-bool am_anim_spring_retarget_ex(AmAnimEngine *eng,
-                                AmAnimHandle handle,
-                                double new_target,
-                                AmSpringConfig new_cfg) {
-    if (!am_isfinite_d(new_target) || !am_spring_cfg_valid(new_cfg)) {
-        return false;
-    }
-    AmAnimSlot *s = am_lookup_slot(eng, handle);
-    if (s == NULL || s->kind != (uint8_t)AM_ANIM_SPRING) {
-        return false;
-    }
-    s->target = new_target;
-    s->u.spring.stiffness = new_cfg.stiffness;
-    s->u.spring.damping = new_cfg.damping;
-    s->u.spring.mass = new_cfg.mass;
-    s->u.spring.pos_eps = new_cfg.pos_eps;
-    s->u.spring.vel_eps = new_cfg.vel_eps;
     return true;
 }
 
@@ -1084,20 +938,6 @@ AmAnimHandle am_anim_hero_start(AmAnimEngine *eng,
     s->u.hero.pos_eps = (fpe > 0.0f) ? fpe : (float)AM_ANIM_HERO_POS_EPS;
     s->u.hero.vel_eps = (fve > 0.0f) ? fve : (float)AM_ANIM_HERO_VEL_EPS;
     return h;
-}
-
-bool am_anim_hero_retarget(AmAnimEngine *eng,
-                           AmAnimHandle handle,
-                           double new_target_progress) {
-    if (!am_isfinite_d(new_target_progress)) {
-        return false;
-    }
-    AmAnimSlot *s = am_lookup_slot(eng, handle);
-    if (s == NULL || s->kind != (uint8_t)AM_ANIM_HERO) {
-        return false;
-    }
-    s->target = new_target_progress;
-    return true;
 }
 
 bool am_anim_hero_get_rect(const AmAnimEngine *eng,
