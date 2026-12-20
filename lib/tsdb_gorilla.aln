@@ -111,9 +111,9 @@
     (let ((b (canon-f64-bits x)))
       (values (u64->fx (u64-shr b 32)) (u64->fx (u64-and b 4294967295)) hint)))
 
-  ;; The f64 with IEEE-754 bits (hi32, lo32), bit-exact (NaN payloads included), via native bit-cast.
+  ;; The f64 with IEEE-754 bits (hi32, lo32), bit-exact (NaN payloads included), via unboxed native bit-cast.
   (def- fjoin ((tab str) (hi i64) (lo i64)) -> f64
-    (tb/raw-bits-f64 (u64-or (u64-shl (u64 hi) 32) (u64 lo))))
+    (tb/raw-hi-lo-f64 hi lo))
 
   ;; Exported form of fsplit.
   (def f64-split ((tab str) (x f64) (hint i64)) -> (values i64 i64 i64)
@@ -440,16 +440,15 @@
         (bind ((xh i64) (xl i64) (u i64)) (payload-read s q l tz) (values xh xl l tz (fx+ 13 u))))))
 
   ;; Value code at bit p against the window (pl, pt) as (values xh xl pl2 pt2 bits-used), bits-used -1 for a
-  ;; window reuse before any window or a window wider than 64 bits. Expands inline; arguments must be variables.
-  (defmacro xor-read (s p pl pt)
-    `(let ((w# (br-peek ,s ,p)))
-       (cond
-         ((fx= (fxand w# 1) 0) (values 0 0 ,pl ,pt 1))
-         ((fx= (fxand w# 2) 0)
-          (if (fx< ,pl 0) (values 0 0 ,pl ,pt -1)
-            (let ((q# (fx+ ,p 2)))
-              (bind ((xh# i64) (xl# i64) (u# i64)) (payload-read ,s q# ,pl ,pt) (values xh# xl# ,pl ,pt (fx+ 2 u#))))))
-         (t (xor-open ,s ,p w# ,pl ,pt)))))
+  ;; window reuse before any window or a window wider than 64 bits.
+  (def- xor-read ((s str) (p i64) (pl i64) (pt i64)) -> (values i64 i64 i64 i64 i64)
+    (let ((w (br-peek s p)))
+      (cond
+        ((fx= (fxand w 1) 0) (values 0 0 pl pt 1))
+        ((fx= (fxand w 2) 0)
+         (if (fx< pl 0) (values 0 0 pl pt -1)
+           (bind ((xh i64) (xl i64) (u i64)) (payload-read s (fx+ p 2) pl pt) (values xh xl pl pt (fx+ 2 u)))))
+        (t (xor-open s p w pl pt)))))
 
   ;; Decoder state shared by both output forms: the padded stream, its bit budget and the sample count.
   (struct Dec (s str) (lim i64) (n i64) (tab str))
@@ -458,13 +457,13 @@
   (defmacro dec-step (dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2 body)
     `(let ((s# (dec-s ,dc)))
        (bind ((dd# int) (u1# i64)) (dod-read s# ,p)
-        (let ((p1# (fx+ ,p u1#)))
-         (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# ,pl ,pt)
-         (if (fx< u2# 0) (r/Err "tsdb: corrupt value code")
-           (let* ((,p2 (fx+ (fx+ ,p u1#) u2#)))
-             (if (fx> ,p2 (dec-lim ,dc)) (r/Err "tsdb: truncated chunk")
-               (let* ((,d2 (w64 (+ ,d dd#))) (,t2 (w64 (+ ,tv ,d2))) (,h2 (fxxor ,vh xh#)) (,l2 (fxxor ,vl xl#)))
-                 ,body)))))))))
+         (let ((p1# (fx+ ,p u1#)))
+           (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# ,pl ,pt)
+             (if (fx< u2# 0) (r/Err "tsdb: corrupt value code")
+               (let* ((,p2 (fx+ (fx+ ,p u1#) u2#)))
+                 (if (fx> ,p2 (dec-lim ,dc)) (r/Err "tsdb: truncated chunk")
+                   (let* ((,d2 (w64 (+ ,d dd#))) (,t2 (w64 (+ ,tv ,d2))) (,h2 (fxxor ,vh xh#)) (,l2 (fxxor ,vl xl#)))
+                     ,body)))))))))
 
   ;; True when bit p ends the stream exactly: no whole byte after it and zero padding bits.
   (def- dec-end-ok ((dc Dec) (p i64)) -> bool
@@ -486,24 +485,15 @@
             (dec-vec dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (i64-vec-set tso i t2) vs2)
             (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 (vec-rev tso 0 i nil)) vs2))))))
 
-  ;; Reads m (1..64) bits starting at bit q directly from chunk (offset +24 bytes, caller guarantees q + 64 <= lim).
-  (defmacro u64-read-bits (chunk q m)
-    `(let* ((ur--q ,q) (ur--m ,m)
-            (ur--w (u64-shr (bytes-u64-at ,chunk (fx+ 24 (fxshr ur--q 3))) (fxand ur--q 7))))
-       (if (fx<= ur--m 57)
-         (u64-and ur--w (u64-shr 18446744073709551615 (fx- 64 ur--m)))
-         (let* ((ur--q2 (fx+ ur--q 32))
-                (ur--hi (u64-and (u64-shr (bytes-u64-at ,chunk (fx+ 24 (fxshr ur--q2 3))) (fxand ur--q2 7))
-                                 (u64-shr 18446744073709551615 (fx- 96 ur--m)))))
-           (u64-or (u64-and ur--w 4294967295) (u64-shl ur--hi 32))))))
-
   ;; Decode loop writing f64 values with the timestamps (some beyond the fixnum range) in a reversed list.
   (def- dec-vec-big ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
                      (tsl (list int)) (vso !f64-vec)) -> (r/Result Samples str)
     (if (fx>= i (dec-n dc))
       (if (dec-end-ok dc p) (r/Ok (make-samples (i64-vec-from-list (reverse tsl)) vso)) (r/Err "tsdb: trailing chunk data"))
       (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
-        (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 tsl) (f64-vec-set vso i (fjoin (dec-tab dc) h2 l2))))))
+        (let* (((vso2 !f64-vec) (f64-vec-set vso i (tb/raw-hi-lo-f64 h2 l2)))
+               (tsl2 (cons t2 tsl)))
+          (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 tsl2 vso2)))))
 
   ;; Decode loop writing raw value bits while every timestamp is a fixnum.
   (def- dec-raw ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
@@ -523,7 +513,9 @@
       (if (dec-end-ok dc p) (r/Ok (make-bitsamples (i64-vec-from-list (reverse tsl)) (strbuf-to-str out)))
         (r/Err "tsdb: trailing chunk data"))
       (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
-        (dec-raw-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 tsl) (strbuf-push-u32! (strbuf-push-u32! out l2) h2)))))
+        (let* (((o2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! out l2) h2))
+               (tsl2 (cons t2 tsl)))
+          (dec-raw-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 tsl2 o2)))))
 
   ;; True when chunk starts with the Gorilla magic and carries a full count.
   (def gorilla-magic-p ((chunk str)) -> bool

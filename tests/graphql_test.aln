@@ -4,6 +4,7 @@
 
 (import graphql :as g)
 (import graphql_ast :as ast)
+(import graphql_lex :as gx)
 (import graphql_print :as gp)
 (import result :as res)
 
@@ -726,6 +727,108 @@
          (match (g/gql-parse-opts "{a}" bad-o) ((res/Err e) (fx>= (string-find e "max-bytes (0)" 0) 0)) (_ nil))
          (match (g/gql-parse-opts deep huge-o) ((res/Err e) (fx>= (string-find e "max-depth (512)" 0) 0)) (_ nil)))))
 
+;; Loops k = 0..33 verifying graphql_lex SWAR boundaries: names, comments (ASCII/UTF-8/invalid-UTF-8),
+;; block strings (0..33B indent + lines + escapes + CRLF), digit runs, and syntax-error line/col reporting.
+(def- gql-swar-loop ((k i64)) -> bool
+  (if (fx> k 33) t
+    (let* ((p (rep "a" k))
+           (sp (rep " " k))
+           (u8 (cat (bytes-byte 195) (bytes-byte 169)))
+           (bad-u8 (bytes-byte 255))
+           (nm (cat "f" p "_9"))
+           (q-nm (cat "{ " nm " }"))
+           (q-cm (cat "# " p u8 " tail\n{ a }"))
+           (q-bcm (cat "# " p bad-u8 "\n{ a }"))
+           (q-blk (cat "\"\"\"\n" sp p "x\r\n" sp "\\\"\"\"" p "\n\"\"\" type T { a: Int }"))
+           (q-num (cat "{ f(x: " (rep "1" (if (fx> k 17) 17 (fx+ k 1))) ") }"))
+           (q-err (cat "# " (rep "a" k) "\n{ @ }"))
+           (ok-nm (match (g/gql-parse q-nm)
+                    ((res/Ok doc) (match (g/gql-print doc)
+                                    ((res/Ok txt) (fx>= (string-find txt nm 0) 0))
+                                    (_ nil)))
+                    (_ nil)))
+           (ok-cm (ok? q-cm))
+           (ok-bcm (err-has q-bcm "Invalid UTF-8 in comment"))
+           (ok-blk (ok? q-blk))
+           (ok-num (ok? q-num))
+           (ok-err (err-has q-err "line 2, column 3")))
+      (if (and ok-nm ok-cm ok-bcm ok-blk ok-num ok-err) (gql-swar-loop (fx+ k 1)) nil))))
+
+;; Reference scalar name-end over [A-Za-z0-9_] for direct parity verification of graphql_lex/name-end.
+(def- ref-name-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+              (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+        (ref-name-end s (fx+ i 1) n) i))))
+
+;; Reference scalar 1-based line and column (Unicode scalars; CR, LF, CRLF) for graphql_lex/line-col parity.
+(def- ref-line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
+  (if (fx>= i pos) (values line col)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 10) (ref-line-col s (fx+ i 1) pos (fx+ line 1) 1))
+        ((fx= b 13)
+         (ref-line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))
+           pos (fx+ line 1) 1))
+        ((fx= (fxand b 192) 128) (ref-line-col s (fx+ i 1) pos line col))
+        (t (ref-line-col s (fx+ i 1) pos line (fx+ col 1)))))))
+
+;; Tests every ASCII/high boundary stopper byte b at lane offset k in graphql_lex/name-end.
+(def- gx-name-stoppers ((p str) (bs (list i64))) -> bool
+  (if (null bs) t
+    (let* ((s (cat p (bytes-byte (car bs)) "xyz"))
+           (got (gx/name-end s 0 (len s)))
+           (want (ref-name-end s 0 (len s))))
+      (and (fx= got want) (gx-name-stoppers p (cdr bs))))))
+
+;; Directly exercises all 6 graphql_lex SWAR functions (name-end, digit-run, line-col, line-end, comment-end,
+;; block-scan) across lane offsets k = 0..17 with boundary bytes, CRLF/CR/LF, escapes, and valid/invalid UTF-8.
+(def- gx-direct-swar-loop ((k i64)) -> bool
+  (if (fx> k 17) t
+    (let* ((p (rep "a" k))
+           (sp (rep " " k))
+           (u2 (cat (bytes-byte 195) (bytes-byte 169)))
+           (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+           (bad-u8 (bytes-byte 255))
+           (stops (list 0 32 47 58 64 91 96 123 127 128 195 255))
+           (ok-nm (and (fx= (gx/name-end (cat "Az09_" p) 0 (fx+ k 5)) (fx+ k 5))
+                       (gx-name-stoppers (cat "A" p) stops)))
+           (digs (rep "7" (fx+ k 1)))
+           (ok-dig (and (fx= (gx/digit-run (cat digs "/0") (fx+ k 3) 0) (fx+ k 1))
+                        (fx= (gx/digit-run (cat digs ":9") (fx+ k 3) 0) (fx+ k 1))
+                        (fx= (gx/digit-run digs (fx+ k 1) 0) (fx+ k 1))))
+           (le-lf (cat p u2 "\nrest"))
+           (le-cr (cat p u4 "\r\nrest"))
+           (le-eof (cat p "tail"))
+           (ok-le (and (fx= (gx/line-end le-lf 0 (len le-lf)) (fx+ k 2))
+                       (fx= (gx/line-end le-cr 0 (len le-cr)) (fx+ k 4))
+                       (fx= (gx/line-end le-eof 0 (len le-eof)) (len le-eof))))
+           (cm-lf (cat p u2 u4 "\nX"))
+           (cm-cr (cat p "tail\r\nY"))
+           (cm-bad (cat p bad-u8 "\nZ"))
+           (ok-cm (and (fx= (gx/comment-end cm-lf 0 (len cm-lf)) (fx+ k 6))
+                       (fx= (gx/comment-end cm-cr 0 (len cm-cr)) (fx+ k 4))
+                       (fx= (gx/comment-end cm-bad 0 (len cm-bad)) (fx- -1 k))))
+           (blk (cat "\n" sp p "L1\r\n" sp "\\\"\"\"" p "\n\"\"\""))
+           (blk-bad (cat p bad-u8 "\"\"\""))
+           (ok-blk (and (bind ((e i64) (cm i64) (fi i64) (la i64) (es bool) (mu bool))
+                            (gx/block-scan blk (len blk) 0 0 0 nil 999999 -1 -1 nil nil)
+                          (and (fx= e (fx- (len blk) 3)) (fx= cm k) (fx= fi 1) (fx= la 2) es mu))
+                        (bind ((e2 i64) (_1 i64) (_2 i64) (_3 i64) (_4 bool) (_5 bool))
+                            (gx/block-scan blk-bad (len blk-bad) 0 0 0 nil 999999 -1 -1 nil nil)
+                          (fx= e2 (fx- -2 k)))))
+           (lc-src (cat p u2 "\r\n" p u4 "\n" p "!"))
+           (lc-pos (fx- (len lc-src) 1))
+           (ok-lc (bind ((rl i64) (rc i64)) (ref-line-col lc-src 0 lc-pos 1 1)
+                    (bind ((gl i64) (gc i64)) (gx/line-col lc-src 0 lc-pos 1 1)
+                      (and (fx= gl rl) (fx= gc rc))))))
+      (if (and ok-nm ok-dig ok-le ok-cm ok-blk ok-lc) (gx-direct-swar-loop (fx+ k 1)) nil))))
+
+;; Runs 0..33B SWAR boundary & hostile UTF-8 checks on graphql and directly on graphql_lex.
+(def- swar-boundary-tests () -> bool
+  (and (gql-swar-loop 0) (gx-direct-swar-loop 0)))
+
 ;; Runs every group and names the first failing one.
 (def main () -> str
   (cond
@@ -744,4 +847,5 @@
     ((not (deep-input-obj-tests)) "FAIL: deep input object O(1)-stack print/equal/validate")
     ((not (dup-frag-cycle-tests)) "FAIL: duplicate fragment cycle-info-union linear regression")
     ((not (forged-opts-tests)) "FAIL: forged GqlOpts sanitization and hard-ceiling enforcement")
+    ((not (swar-boundary-tests)) "FAIL: 0..33B SWAR boundary & hostile UTF-8 tests")
     (t "ALL_TESTS_PASSED")))
