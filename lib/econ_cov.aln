@@ -95,13 +95,41 @@
   (def- cols-finite? ((x (vec f64-vec)) (j i64)) -> bool
     (or (fx= j (len x)) (and (m/f64-vec-all-finite-p (at x j)) (cols-finite? x (fx+ j 1)))))
 
-  ;; Symmetric cross product of k equal-length columns; nonfinite inputs or products are reported as before. Each
-  ;; lane enters its column's diagonal dot, which a NaN or infinite lane makes non-finite, so a finite product proves
-  ;; the columns finite and they are scanned only to pick the error.
+  ;; Finds contiguous run boundaries into rg[0..g) and their group ids into rg[g..2g) when runs == g.
+  (def- find-runs-rg ((codes i64-vec) (i i64) (n i64) (cur i64) (r i64) (g i64) (rg !i64-vec)) -> i64-vec
+    (if (fx>= i n) (i64-vec-set rg r n)
+      (let ((c (i64-vec-ref codes i)))
+        (if (fx= c cur) (find-runs-rg codes (fx+ i 1) n cur r g rg)
+          (find-runs-rg codes (fx+ i 1) n c (fx+ r 1) g
+            (i64-vec-set (i64-vec-set rg r i) (fx+ g (fx+ r 1)) c))))))
+
+  ;; Fused 8-wide %zmm cluster score sums for one column col * u over contiguous runs (zero n-lane score-col alloc!).
+  (def- contig-col-dots ((col f64-vec) (u &f64-vec) (rg i64-vec) (r i64) (g i64) (lo i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r g) out
+      (let ((hi (i64-vec-ref rg r)) (gid (i64-vec-ref rg (fx+ g r))))
+        (contig-col-dots col u rg (fx+ r 1) g hi
+          (f64-vec-set out gid (e/econ-dot-range col u lo hi 0.0))))))
+
+  ;; Fused contiguous-cluster score sums across all columns x * u without materializing score-cols.
+  (def- contig-cluster-cols ((x (vec f64-vec)) (u &f64-vec) (rg i64-vec) (g i64) (j i64)
+                             (out (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= j (len x)) (apply vec (reverse out))
+      (contig-cluster-cols x u rg g (fx+ j 1)
+        (cons (contig-col-dots (at x j) u rg 0 g 0 (f64-vec-make g 0.0)) out))))
+
+  ;; Symmetric cross product of k equal-length columns using L2-tiled 8-wide %zmm Gram.
   (def- gram ((x (vec f64-vec)) (k i64)) -> (r/Result f64-vec str)
-    (let ((v (gram-cols x k 0 0 (f64-vec-make (fx* k k) 0.0))))
+    (let* ((n (if (fx> k 0) (len (at x 0)) 0))
+           (v (if (fx>= n 256) (e/econ-gram-cols x n k) (gram-cols x k 0 0 (f64-vec-make (fx* k k) 0.0)))))
       (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
             ((cols-finite? x 0) (r/Err "econ: score cross product overflow"))
+            (t (r/Err "econ: nonfinite grouped or weighted scores")))))
+
+  ;; Weighted Gram (diag(u) X)^T (diag(u) X) without allocating k n-lane score vectors (L2-tiled 8-wide %zmm).
+  (def- wgram ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (let ((v (e/econ-wgram-cols x u n k)))
+      (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
+            ((and (cols-finite? x 0) (vec-finite-b? u 0 n)) (r/Err "econ: score cross product overflow"))
             (t (r/Err "econ: nonfinite grouped or weighted scores")))))
 
   ;; Symmetry halves dot-product work and makes both output triangles bit-identical.
@@ -168,23 +196,26 @@
            (hac-loop s n k lag a (fx+ b 1) (if (fx= p q) w (put w q v)))))))
 
   ;; Select the meat estimator after all requested workspaces and labels are checked, borrowing u.
+  ;; For hc0/hc1/hac(lag=0), avoids allocating k n-lane score vectors by using L2-tiled 8-wide %zmm wgram directly.
   (def- (cov-checked a) ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64) (df i64) (mode sym) (lag i64)
                          (a i64-vec) (b i64-vec) (lim a)) -> (r/Result f64-vec str)
-    (if (eq mode 'iid)
-      (match (gram x k)
-        ((r/Err err) (r/Err err))
-        ((r/Ok g) (r/Ok (f64-vec-scale g (f64/ (f64-vec-dot u u) (f64 df))))))
-      (let ((s (score-cols x u 0 nil)))
-        (cond
-          ((eq mode 'cluster) (cluster s n k df a (i64-vec-make 0 0) lim))
-          ((eq mode 'cluster2) (cluster2 s n k df a b lim))
-          (t (match (gram s k)
-               ((r/Err err) (r/Err err))
-               ((r/Ok g)
-                (r/Ok (cond
-                        ((eq mode 'hc1) (f64-vec-scale g (f64/ (f64 n) (f64 df))))
-                        ((and (eq mode 'hac) (fx> lag 0)) (hac-loop s n k lag 0 0 (f64-vec-scale g 1.0)))
-                        (t g))))))))))
+    (cond
+      ((eq mode 'iid)
+       (match (gram x k)
+         ((r/Err err) (r/Err err))
+         ((r/Ok g) (r/Ok (f64-vec-scale g (f64/ (f64-vec-dot u u) (f64 df)))))))
+      ((or (eq mode 'hc0) (eq mode 'hc1) (and (eq mode 'hac) (fx= lag 0)))
+       (match (wgram x u n k)
+         ((r/Err err) (r/Err err))
+         ((r/Ok g) (r/Ok (if (eq mode 'hc1) (f64-vec-scale g (f64/ (f64 n) (f64 df))) g)))))
+      (t
+       (let ((s (score-cols x u 0 nil)))
+         (cond
+           ((eq mode 'cluster) (cluster s n k df a (i64-vec-make 0 0) lim))
+           ((eq mode 'cluster2) (cluster2 s n k df a b lim))
+           (t (match (gram s k)
+                ((r/Err err) (r/Err err))
+                ((r/Ok g) (r/Ok (hac-loop s n k lag 0 0 (f64-vec-scale g 1.0)))))))))))
 
   ;; Check dimensions, mode and labels before allocating scores or factoring a design.
   (def (econ-cov-inputs? a) ((n int) (k int) (mode sym) (lag int) (clusters i64-vec) (other i64-vec) (lim a)) -> bool
@@ -283,37 +314,40 @@
                         (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (econ-covariance-cols (map-cols b mm (len b) k 0 nil) u k df mode lag ids other lim))
 
-  ;; Clustered covariance of B M from the group sums of the basis scores: the group sums are linear, so mapping them
-  ;; by M before squaring gives the clustered sums of the influence scores (no basis-space sandwich).
-  (def- (cluster-map a) ((s (vec f64-vec)) (mm f64-vec) (n i64) (k i64) (df i64) (ids i64-vec) (other i64-vec) (lim a))
-    -> (r/Result f64-vec str)
+  ;; One-way or two-way clustered covariance of B M directly from basis B and residuals u: fuses contiguous-run
+  ;; B * u group sums when runs == g (zero k*n score-column allocations!).
+  (def- (cluster-map-u a) ((b (vec f64-vec)) (u &f64-vec) (mm f64-vec) (n i64) (k i64) (df i64)
+                           (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (match (econ-labels ids other lim)
       ((r/Err err) (r/Err err))
       ((r/Ok enc)
-       (let ((g (cdr enc)))
+       (let* ((codes (car enc)) (g (cdr enc)))
          (if (or (not (fixnump g)) (fx< g 2)) (r/Err "econ: cluster covariance needs at least two groups")
-           (let ((h (map-cols (group-cols s (car enc)
-                                (if (fx<= g 1048576) (codes32 (car enc) 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g
-                                (code-runs (car enc) 0 -1 0) 0 nil)
-                      mm (len s) k 0 nil))
-                 (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
+           (let* ((runs (code-runs codes 0 -1 0))
+                  (gs (if (and (fx> n 0) (fx= runs g))
+                        (let ((rg (find-runs-rg codes 1 n (i64-vec-ref codes 0) 0 g
+                                    (i64-vec-set (i64-vec-make (fx* 2 g) 0) g (i64-vec-ref codes 0)))))
+                          (contig-cluster-cols b u rg g 0 nil))
+                        (let ((s (score-cols b u 0 nil)))
+                          (group-cols s codes
+                            (if (fx<= g 1048576) (codes32 codes 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g runs 0 nil))))
+                  (h (map-cols gs mm (len b) k 0 nil))
+                  (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
              (match (gram h k)
                ((r/Err err) (r/Err err))
                ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))))))
 
-  ;; One- or two-way clustered covariance of B M from the basis scores. A NaN or infinite basis lane or residual
-  ;; makes its group's sum, every mapped column and so the cross product non-finite, an error; the caller scans the
-  ;; inputs only then, to report them as invalid first.
+  ;; One- or two-way clustered covariance of B M from the basis scores.
   (def- (cluster-map-mode a) ((b (vec f64-vec)) (u f64-vec) (mm f64-vec) (n i64) (k i64) (df i64) (mode sym)
                               (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
-    (let ((s (score-cols b u 0 nil)) (z (i64-vec-make 0 0)))
+    (let ((z (i64-vec-make 0 0)))
       (checked-result
-        (if (eq mode 'cluster) (cluster-map s mm n k df ids z lim)
-          (match (cluster-map s mm n k df ids z lim)
+        (if (eq mode 'cluster) (cluster-map-u b u mm n k df ids z lim)
+          (match (cluster-map-u b u mm n k df ids z lim)
             ((r/Err err) (r/Err err))
-            ((r/Ok aa) (match (cluster-map s mm n k df other z lim)
+            ((r/Ok aa) (match (cluster-map-u b u mm n k df other z lim)
                          ((r/Err err) (r/Err err))
-                         ((r/Ok bb) (match (cluster-map s mm n k df ids other lim)
+                         ((r/Ok bb) (match (cluster-map-u b u mm n k df ids other lim)
                                       ((r/Err err) (r/Err err))
                                       ((r/Ok ab) (r/Ok (f64-vec-axpy -1.0 ab (f64-vec-axpy 1.0 aa bb)))))))))))))
 
