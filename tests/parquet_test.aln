@@ -144,19 +144,34 @@
          (written-ok? (match lz4h ((r/Ok s) s) (_ ""))) (written-ok? (match lz4r ((r/Ok s) s) (_ ""))))))
 
 ;; FLOAT columns round each double to the nearest single, ties to even, overflowing to infinity (the expected bit
-;; patterns are those of a C float cast).
+;; patterns are those of a C float cast), across both NaN-free dense and NaN-containing dense/nullable writers.
 (def- float-rounding-ok? () -> bool
-  (let* ((xs (list 0.1 1e39 -1e39 1e-46 1e-45 3.4028235677973366e38 2.5e-310 5.877471754111438e-39 1.0000000596046448
-                   1.0000001788139343 -0.0 65504.0))
-         (want (list 1036831949 2139095040 4286578688 0 1 2139095040 0 4194304 1065353216 1065353218 2147483648 1199562752))
-         (w (pw/write (list (pw/float-column "f" (f64-vec-from-list xs) nil)) 0 100)))
-    (match w
-      ((r/Ok bytes) (match (pq/open bytes)
-                      ((r/Ok f) (match (pq/read-column f 0 0)
-                                  ((r/Ok c) (bits-match? c want 0))
-                                  (_ nil)))
-                      (_ nil)))
-      (_ nil))))
+  (let* ((xs-nf (list 0.0 -0.0 0.1 1e39 -1e39 1e-46 1e-45 3.4028235677973366e38 3.4028235677973362e38
+                      2.5e-310 5.877471754111438e-39 1.0000000596046448 1.0000001788139343 65504.0))
+         (want-nf (list 0 2147483648 1036831949 2139095040 4286578688 0 1 2139095040 2139095039
+                        0 4194304 1065353216 1065353218 1199562752))
+         (xs-nan (list 0.0 -0.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)
+                       (bits->f64 9221120237041090560) (bits->f64 18444492273895866368) (bits->f64 9218868437227405313)
+                       1.401298464324817e-45 1.0000000596046448 1.0000001788139343))
+         (want-nan (list 0 2147483648 2139095040 4286578688 2143289344
+                         2143289344 2143289344 2143289344 1 1065353216 1065353218))
+         (w1 (pw/write (list (pw/float-column "f" (f64-vec-from-list xs-nf) nil)) 0 100))
+         (w2 (pw/write (list (pw/float-column "f" (f64-vec-from-list xs-nan) nil)) 0 100))
+         (w3 (pw/write (list (pw/float-column "f" (f64-vec-from-list xs-nan)
+                                              (list t t t t t t t t t t t))) 0 100)))
+    (and (float-col-bits-ok? w1 want-nf)
+         (float-col-bits-ok? w2 want-nan)
+         (float-col-bits-ok? w3 want-nan))))
+
+;; Verifies the first column of a written Parquet file matches want bit-for-bit.
+(def- float-col-bits-ok? ((w (r/Result str str)) (want (list int))) -> bool
+  (match w
+    ((r/Ok bytes) (match (pq/open bytes)
+                    ((r/Ok f) (match (pq/read-column f 0 0)
+                                ((r/Ok c) (bits-match? c want 0))
+                                (_ nil)))
+                    (_ nil)))
+    (_ nil)))
 
 ;; Compares the stored FLOAT bit patterns of a column with the expected list.
 (def- bits-match? ((c pq/Column) (want (list int)) (i i64)) -> bool

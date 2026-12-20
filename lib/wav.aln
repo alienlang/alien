@@ -54,14 +54,6 @@
   (def f64-pow2-table () -> f64-vec
     (pow2-fill (f64-vec-make 2049 0.0) 1 (f64 "4.9406564584124654e-324")))
 
-  ;; Exact value of an IEEE single from its 32-bit pattern.
-  (def- f32-of ((u i64) (tab f64-vec)) -> f64
-    (let* ((e (fxand (fxshr u 23) 255)) (m (fxand u 8388607))
-           (mag (cond ((fx= e 255) (f64-vec-ref tab (if (fx= m 0) 2047 2048)))
-                      ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 926)))
-                      (t (f64* (f64 (fxor m 8388608)) (f64-vec-ref tab (fx+ e 925)))))))
-      (if (fx< u 2147483648) mag (f64* mag -1.0))))
-
   ;; Exact value of an IEEE double from its low and high 32-bit words.
   (def- f64-of ((lo i64) (hi i64) (tab f64-vec)) -> f64
     (let* ((e (fxand (fxshr hi 20) 2047)) (m (fxor lo (fxshl (fxand hi 1048575) 32)))
@@ -95,26 +87,9 @@
              (t (let ((e (exp-search a tab 1 2046)))
                   (values sg e (fx- (exact-int (f64/ a (f64-vec-ref tab e))) 4503599627370496)))))))))
 
-  ;; Rounds the significand q with r dropped bits below half-point h to nearest, ties to even.
-  (def- rne ((q i64) (r i64) (h i64)) -> i64
-    (if (or (fx> r h) (and (fx= r h) (fx= (fxand q 1) 1))) (fx+ q 1) q))
-
   ;; The IEEE single pattern nearest to x (round to nearest even, overflow to infinity, quiet NaN for NaN).
   (def f32-bits-of ((x f64) (tab f64-vec)) -> i64
-    (let ((t2 (if (fx< (len tab) 2048) (f64-pow2-table) tab)))
-      (bind ((sg i64) (e i64) (m i64)) (f64-fields x t2)
-        (let ((s (fxshl sg 31)) (fe (fx- e 896)) (full (fxor m 4503599627370496)))
-          (cond
-            ((fx= e 2047) (fxor s (if (fx= m 0) 2139095040 2143289344)))
-            ((fx= e 0) s)
-            ((fx>= fe 1)
-             (let* ((q (rne (fxshr full 29) (fxand full 536870911) 268435456))
-                    (fe2 (if (fx= q 16777216) (fx+ fe 1) fe))
-                    (m23 (if (fx= q 16777216) 0 (fx- q 8388608))))
-               (if (fx>= fe2 255) (fxor s 2139095040) (fxor s (fxor (fxshl fe2 23) m23)))))
-            (t (let ((sh (fx- 30 fe)))
-                 (if (fx> sh 54) s
-                   (fxor s (rne (fxshr full sh) (fxand full (fx- (fxshl 1 sh) 1)) (fxshl 1 (fx- sh 1))))))))))))
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
 
   ;; ---------------------------------------------------------------------------
   ;; Header parsing
@@ -280,14 +255,11 @@
                      (t (fx- (byte s p) 128)))))
         (dec-int s (fx+ p wb) (i64-vec-set out i (fxshr v sh)) (fx+ i 1) n wb sh))))
 
-  ;; Decodes n IEEE float samples (4 or 8 bytes each) from s at p into out[i ..).
-  (def- dec-float ((s str) (p i64) (out !f64-vec) (i i64) (n i64) (wb i64) (tab f64-vec)) -> !f64-vec
-    (if (fx= wb 4) (dec-f32 s p out i n tab) (dec-f64 s p out i n tab)))
-
-  ;; Decodes IEEE single samples into lanes [i, n) (one loop per width keeps the values unboxed).
-  (def- dec-f32 ((s str) (p i64) (out !f64-vec) (i i64) (n i64) (tab f64-vec)) -> !f64-vec
+  ;; Decodes IEEE single samples into lanes [i, n) via inline hardware f32-bits->f64 (NaN payloads collapse to canonical +qNaN).
+  (def- dec-f32 ((s str) (p i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((v (f32-of (bytes-u32-at s p) tab))) (dec-f32 s (fx+ p 4) (f64-vec-set out i v) (fx+ i 1) n tab))))
+      (let ((v (f32-bits->f64 (bytes-u32-at s p))))
+        (dec-f32 s (fx+ p 4) (f64-vec-set out i (if (f64= v v) v (bits->f64 9221120237041090560))) (fx+ i 1) n))))
 
   ;; Decodes IEEE double samples into lanes [i, n).
   (def- dec-f64 ((s str) (p i64) (out !f64-vec) (i i64) (n i64) (tab f64-vec)) -> !f64-vec
@@ -311,7 +283,10 @@
            (wb (fxshr cb 3)) (vb (wavinfo-bits wi)) (p (wavinfo-data-offset wi)))
       (if (fx= (wavinfo-subformat wi) 3)
         (pcm/make-pcm (wavinfo-rate wi) ch cb cb (wavinfo-frames wi) t (pcm/empty-i64)
-                      (dec-float s p (f64-vec-make n 0.0) 0 n wb (f64-pow2-table)) (wavinfo-mask wi))
+                      (if (fx= wb 4)
+                        (dec-f32 s p (f64-vec-make n 0.0) 0 n)
+                        (dec-f64 s p (f64-vec-make n 0.0) 0 n (f64-pow2-table)))
+                      (wavinfo-mask wi))
         (let* ((pad (fx- cb vb))
                (clean (or (fx= pad 0) (fx= (pad-or s p n wb (fx- (fxshl 1 pad) 1) 0) 0)))
                (sh (if clean pad 0)))
@@ -347,17 +322,22 @@
                        ((fx= wb 4) (strbuf-push-u32! sb x))
                        (t (strbuf-push-byte! sb (fxand (fx+ x 128) 255))))))))
 
-  ;; Appends n float samples as IEEE single or double little-endian words.
-  (def- enc-float ((v f64-vec) (i i64) (n i64) (wb i64) (tab f64-vec) (sb !strbuf)) -> !strbuf
+  ;; Appends n float32 samples as IEEE single little-endian words via inline f64->f32-bits.
+  (def- enc-f32 ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       sb
       (let ((x (f64-vec-ref v i)))
-        (enc-float v (fx+ i 1) n wb tab
-                   (if (fx= wb 4)
-                     (strbuf-push-u32! sb (f32-bits-of x tab))
-                     (bind ((sg i64) (e i64) (m i64)) (f64-fields x tab)
-                       (strbuf-push-u32! (strbuf-push-u32! sb (fxand m 4294967295))
-                                         (fxor (fxshl sg 31) (fxor (fxshl e 20) (fxshr m 32))))))))))
+        (enc-f32 v (fx+ i 1) n (strbuf-push-u32! sb (if (f64= x x) (f64->f32-bits x) 2143289344))))))
+
+  ;; Appends n float64 samples as IEEE double little-endian words.
+  (def- enc-f64 ((v f64-vec) (i i64) (n i64) (tab f64-vec) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let ((x (f64-vec-ref v i)))
+        (enc-f64 v (fx+ i 1) n tab
+                 (bind ((sg i64) (e i64) (m i64)) (f64-fields x tab)
+                   (strbuf-push-u32! (strbuf-push-u32! sb (fxand m 4294967295))
+                                     (fxor (fxshl sg 31) (fxor (fxshl e 20) (fxshr m 32)))))))))
 
   ;; Appends the fmt chunk: 16 bytes for plain PCM, 18 for plain float, 40 for EXTENSIBLE.
   (def- push-fmt ((sb !strbuf) (ext bool) (sub i64) (ch i64) (rate i64) (cb i64) (vb i64) (mask i64)) -> !strbuf
@@ -415,7 +395,10 @@
                 ((s2 !strbuf) (push-fmt s1 use-ext sub ch (pcm/pcm-rate p) cb vb (pcm/pcm-mask p)))
                 ((s3 !strbuf) (if fl (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! s2 "fact") 4) (pcm/pcm-frames p)) s2))
                 ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-str! s3 "data") data))
-                ((s5 !strbuf) (if fl (enc-float (pcm/pcm-fsamples p) 0 n wb (f64-pow2-table) s4)
+                ((s5 !strbuf) (if fl
+                                (if (fx= wb 4)
+                                  (enc-f32 (pcm/pcm-fsamples p) 0 n s4)
+                                  (enc-f64 (pcm/pcm-fsamples p) 0 n (f64-pow2-table) s4))
                                 (enc-int (pcm/pcm-samples p) 0 n wb (fx- cb vb) s4))))
            (res/Ok (strbuf-to-str (if (fx= (fxand data 1) 1) (strbuf-push-byte! s5 0) s5))))))))
 
