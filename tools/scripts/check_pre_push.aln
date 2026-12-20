@@ -983,6 +983,18 @@
      t)
     (t (any-doc-sync-trigger-p (cdr paths)))))
 
+;; True when any path in paths touches ext/ml/, tools/, or Makefile (triggering Pure-Alien GPU lint gate).
+(def- any-pure-gpu-trigger-p ((paths (list str))) -> bool
+  (cond
+    ((null paths) nil)
+    ((or (s/starts-with (car paths) "ext/ml/")
+         (equal (car paths) "ext/ml")
+         (s/starts-with (car paths) "tools/")
+         (equal (car paths) "tools")
+         (equal (car paths) "Makefile"))
+     t)
+    (t (any-pure-gpu-trigger-p (cdr paths)))))
+
 ;; True when any path in paths equals target.
 (def- contains-str-p ((paths (list str)) (target str)) -> bool
   (cond
@@ -1379,13 +1391,33 @@
                    (e2 (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b)))
               (check-commits-history (cdr shas) skip-review force-3 pats e2))))))))
 
+;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
+(def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
+  (let ((p0 (if need-budget (list "bench/perf_guard") nil)))
+    (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
+
+;; Runs Pure-Alien GPU lint gate inside detached worktree wt strictly from the trusted snapshot
+;; (never executes candidate validator or candidate lib/ code in the trusted pre-push path).
+(def- run-wt-gpu-check ((env-pfx (list str)) (wt str) (tr str) (lib-abs str) (run-abs str)
+                        (path-val str) (bud-base-sha str) (head-sha str) (errs (list str)))
+  -> (list str) (!io !fs-ro !exec !try)
+  (let ((tr-gpu (cat tr "/tools/scripts/check-pure-aln-gpu.aln")))
+    (if (not (sh/file-p tr-gpu))
+      errs
+      (let ((rg (clean-exec-in-dir env-pfx wt path-val
+                  (list run-abs "--lib-dir" lib-abs tr-gpu
+                        "--check" "--root" wt "--base-ref" bud-base-sha))))
+        (if (fx= (at rg 0) 0) errs
+          (cons (cat "check-pure-aln-gpu --check failed on " head-sha ":\n"
+                     (s/trim (cat (at rg 1) "\n" (at rg 2)))) errs))))))
+
 ;; Runs validators pinned to TRUSTED revision `trusted-sha` (`--trusted-ref`, independent of topic-branch `--base`,
 ;; never falling back to candidate code) against candidate snapshot `head-sha` inside a hook-disabled, env-isolated
 ;; detached worktree. Verifies `budgets.json` is a regular Git blob at both base & head before running `--check-budget-diff`.
 (def- run-detached-snapshot-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (need-docs bool)
-                                    (need-budget bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+                                    (need-budget bool) (need-gpu bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (cond
-    ((or (pairp errs) (and (not need-docs) (not need-budget))) errs)
+    ((or (pairp errs) (and (not need-docs) (not need-budget) (not need-gpu))) errs)
     ((and need-budget
           (or (not (verify-regular-budget-blob-p bud-base-sha))
               (not (verify-regular-budget-blob-p head-sha))))
@@ -1413,11 +1445,12 @@
            (if (not (fx= (at rw 0) 0))
              (let ((_rm (sh/rm-rf td)))
                (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
-             (let* ((rco (if need-docs
+             (let* ((co-paths (sparse-wt-checkout-paths need-budget need-gpu))
+                    (rco (if (or need-docs (null co-paths))
                            (vec 0 "" "")
-                           (clean-git-cmd env-pfx (list "-C" wt "checkout" head-sha "--" "bench/perf_guard"))))
+                           (clean-git-cmd env-pfx (append (list "-C" wt "checkout" head-sha "--") co-paths))))
                     (e0 (if (fx= (at rco 0) 0) errs
-                          (cons (cat "failed to checkout bench/perf_guard at " head-sha ": " (s/trim (at rco 2))) errs)))
+                          (cons (cat "failed to checkout sparse snapshot paths at " head-sha ": " (s/trim (at rco 2))) errs)))
                     (e1 (if (or (not need-docs) (not (fx= (at rco 0) 0)))
                           e0
                           (let ((rd (clean-exec-in-dir env-pfx wt path-val
@@ -1433,9 +1466,12 @@
                             (if (fx= (at rb 0) 0) e1
                               (cons (cat "budgets.json unapproved raise (--check-budget-diff " bud-base-sha "):\n"
                                          (s/trim (cat (at rb 1) "\n" (at rb 2)))) e1)))))
+                    (e3 (if (or (not need-gpu) (not (fx= (at rco 0) 0)))
+                          e2
+                          (run-wt-gpu-check env-pfx wt tr lib-abs run-abs path-val bud-base-sha head-sha e2)))
                     (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt)))
                     (_rm (sh/rm-rf td)))
-               e2))))))))
+               e3))))))))
 
 ;; Runs committed-range tool checks (`alien-fmt --check --` using preloaded blobs, plus trusted-ref detached checks).
 (def- run-committed-tool-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
@@ -1448,9 +1484,10 @@
                (cons (cat "forbidden deletion of " bud) e1)
                e1))
          (need-docs (any-doc-sync-trigger-p all-paths))
+         (need-gpu (any-pure-gpu-trigger-p all-paths))
          (need-budget (and (not (contains-str-p del-paths bud))
                            (or (contains-str-p all-paths bud) budget-changed))))
-    (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget e2)))
+    (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget need-gpu e2)))
 
 ;; Runs fast, hook-disabled, env-isolated staged budget check using validators archived strictly from `trusted-ref`
 ;; (FAILS CLOSED if `trusted-ref` cannot resolve -- never silently falls back to candidate HEAD!).
@@ -1723,6 +1760,11 @@
                  (valid-utf8-text-p (cat "hello\t\n\r" (s/hex-to-bytes "c3a9e282acf09f9a80")))
                  (any-doc-sync-trigger-p (list "bench/browser/results.json"))
                  (not (any-doc-sync-trigger-p (list "src/a.aln")))
+                 (any-pure-gpu-trigger-p (list "ext/ml/rt_foo.h"))
+                 (any-pure-gpu-trigger-p (list "ext/ml"))
+                 (any-pure-gpu-trigger-p (list "tools/scripts/check-pure-aln-gpu.aln"))
+                 (any-pure-gpu-trigger-p (list "Makefile"))
+                 (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
                  (not (at raw-ok 1))
                  (at raw-sym 1)
                  (at raw-exe 1)

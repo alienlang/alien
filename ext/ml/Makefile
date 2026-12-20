@@ -1,6 +1,8 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
 .PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host
 
+ALIEN_RUN ?= ../../build/alien-run
+
 test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.
@@ -10,9 +12,11 @@ test-bmm-ex:
 		printf '[SKIP] BMM_EX: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] BMM_EX mock CUDA requires Linux\n'; exit 0; fi; \
-	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
+	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] BMM_EX: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -fPIC -shared $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
@@ -41,9 +45,11 @@ test-pinned-async-lt:
 		printf '[SKIP] pinned-async-lt: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] pinned-async-lt mock CUDA requires Linux\n'; exit 0; fi; \
-	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
+	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] pinned-async-lt: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -fPIC -shared $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
@@ -52,8 +58,6 @@ test-pinned-async-lt:
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_pinned_async_lt.c \
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_pinned_async_lt" -pthread -ldl -lm $(LDLIBS); \
 	"$$d/test_rt_pinned_async_lt" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cuda.log"
-
-ALIEN_RUN ?= ../../build/alien-run
 
 test-sm90a-wgmma:
 	@set -eu; \

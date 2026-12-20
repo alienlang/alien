@@ -114,17 +114,18 @@
          (ptxas-arch! ptxas p dir "sm_90" n nil what)
          (ptxas-arch! ptxas p dir "sm_100" n t what))))
 
-;; Extracts RT_CR9_SILU_GEMM_PTX from ext/ml/rt_cublaslt.h via a tiny standalone C program.
+;; Emits Pure-Alien PTX overlay for cublaslt-silu and extracts RT_CR9_SILU_GEMM_PTX via a tiny standalone C program.
 (def- extract-silu-ptx! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((hdr (read-file "ext/ml/rt_cublaslt.h"))
-         (i0 (string-find hdr "#define RT_CR9_CP_A" 0))
-         (i1 (string-find hdr "static bool rt_lt_silu_gemm_eligible" 0))
-         (_ok (check "RT_CR9_SILU_GEMM_PTX markers in rt_cublaslt.h" (and (fx>= i0 0) (fx> i1 i0))))
-         (src (sh/path-join dir "extract_silu.c"))
-         (bin (sh/path-join dir "extract_silu"))
-         (_w (sh/write-atomic src (cat "#include <stdio.h>\n" (sub hdr i0 i1)
-                                       "\nint main(void){ fputs(RT_CR9_SILU_GEMM_PTX, stdout); return 0; }\n") 384))
-         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" src "-o" bin) ""))
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" pdir "--only" "cublaslt-silu") ""))
+         (_ov (check (cat "emit cublaslt-silu PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
+         (src (sh/path-join pdir "extract_silu.c"))
+         (bin (sh/path-join pdir "extract_silu"))
+         (_w (sh/write-atomic src "#include <stdio.h>\n#include \"rt_cublaslt_silu_ptx.h\"\nint main(void){ fputs(RT_CR9_SILU_GEMM_PTX, stdout); return 0; }\n" 384))
+         (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" (cat "-I" pdir) src "-o" bin) ""))
          (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) "")))
     (check "run PTX extractor" (fx= 0 (at r 0)))

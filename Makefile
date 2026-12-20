@@ -915,7 +915,10 @@ ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
 ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/ml/math_pure.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/sh.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
-ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h
+ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h \
+	rt_nccl_p2p_ptx.h rt_dist_shm_dma_ptx.h rt_cublaslt_silu_ptx.h rt_dist_oneshot_mm_ptx.h rt_cuda_8gpu_scale_ptx.h \
+	rt_cuda_kernels_ptx.h rt_cuda_recsys_v2_ptx.h rt_cuda_recsys_ptx.h rt_cuda_lora_ptx.h rt_cuda_paged_attn_ptx.h \
+	rt_cuda_plan_ops_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
@@ -927,7 +930,10 @@ ML_RT_SHARED := -shared
 # generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
 # time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
 # unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
-# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal plain-C build.
+# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal plain-C build
+# (sym-GEMM, FP8 cuBLASLt, Swish-LN, jagged BMM/attn, sm_90a WGMMA, NCCL P2P, SHM DMA, one-shot multimem,
+# 8-GPU scale, vec/half kernels, RecSys v1/v2, LoRA, paged-attn, and plan-ops/RecSys CUDA paths fail closed
+# with ERR_NO_CUDA, and cuBLASLt SiLU falls back to standard cuBLASLt).
 ML_RT_PACK_PTX ?= 1
 ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
 ML_GEN_PTX ?= 1
@@ -1025,24 +1031,40 @@ test-ml-vulkan: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
 
+# Supports both relative and absolute ML_RT_BUILD; rejects any symlinked directory component, source input,
+# or generated header BEFORE staging, writing, or consuming (never resolves symlinks through `cd -P`).
+ML_RT_BUILD_ABS := $(abspath $(ML_RT_BUILD))
+ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then echo "ERROR: symlinked source path refused: $$p" >&2; exit 1; fi; done; for _b in "$(ML_RT_BUILD)" "$(ML_PTXZ_DIR)"; do if [ "$${_b\#/}" != "$$_b" ]; then _acc=""; _rest="$${_b\#/}"; else _acc="."; _rest="$$_b"; fi; while [ -n "$$_rest" ]; do _seg="$${_rest%%/*}"; if [ "$$_seg" = "$$_rest" ]; then _rest=""; else _rest="$${_rest\#*/}"; fi; [ -z "$$_seg" ] && continue; if [ "$$_acc" = "." ]; then _acc="$$_seg"; else _acc="$$_acc/$$_seg"; fi; if [ -L "$$_acc" ]; then echo "ERROR: symlinked build path refused: $$_acc" >&2; exit 1; fi; done; done
+ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi
+ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
+ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
+
 # Emits Hopper sm_90a PTX from Pure-Alien emitters (zero checked-in PTX dumps, zero nvcc).
 $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
-	mkdir -p $(ML_RT_BUILD)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked output refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln --emit-c $@
 
-# Emits Pure-Alien PTX overlay headers into ext/ml/build/ (zero checked-in PTX dumps, zero Python, zero nvcc).
+# Emits Pure-Alien PTX overlay headers into $(ML_RT_BUILD) (zero checked-in PTX dumps, zero Python, zero nvcc).
 $(ML_GEN_PTX_STAMP): $(ML_KERNEL_ALN_SRCS) Makefile | build/alien build/alien-run
-	mkdir -p $(ML_RT_BUILD)
-	@set -eu; $(SCRIPT_CACHE_SH); d=$$(cd -P -- "$(ML_RT_BUILD)" && pwd -P); \
-		TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	@set -eu; \
+	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	mkdir -p "$(ML_RT_BUILD_ABS)"; \
+	d="$(ML_RT_BUILD_ABS)"; \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"
 	@touch $@
 
 $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
-	@if [ ! -f "$@" ]; then \
-		set -eu; $(SCRIPT_CACHE_SH); d=$$(cd -P -- "$(ML_RT_BUILD)" && pwd -P); \
-		TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+	@set -eu; \
+	if [ -L "$@" ]; then echo "ERROR: symlinked generated PTX header refused: $@" >&2; exit 1; fi; \
+	if [ ! -f "$@" ]; then \
+		$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+		mkdir -p "$(ML_RT_BUILD_ABS)"; \
+		d="$(ML_RT_BUILD_ABS)"; \
+		$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 			$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 		touch $(ML_GEN_PTX_STAMP); \
 	fi
@@ -1050,25 +1072,26 @@ $(ML_GEN_PTX_HEADERS): $(ML_GEN_PTX_STAMP)
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
 # overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
 $(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
-	@set -eu; mkdir -p $(ML_PTXZ_DIR); \
-	stage=$$(mktemp -d $(ML_RT_BUILD)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
+	@set -eu; $(ML_CHECK_STAGE_INPUTS_SH); mkdir -p $(ML_PTXZ_DIR); \
+	stage=$$(mktemp -d $(ML_RT_BUILD_ABS)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
 	cp $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m "$$stage"/; \
 	if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then cp $(ML_HSOC_PTX_C) "$$stage/rt_cuda_hopper_soc_ptx.c"; fi; \
 	if [ "$(ML_GEN_PTX)" = 1 ]; then cp $(ML_GEN_PTX_HEADERS) "$$stage"/; fi; \
-	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o $(ML_PTXZ_DIR)/rt.i; \
-	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o $(ML_PTXZ_DIR)/lib.i; \
-	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o $(ML_PTXZ_DIR)/hsoc.i; \
+	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o "$$stage/rt.i"; \
+	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o "$$stage/lib.i"; \
+	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o "$$stage/hsoc.i"; \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/pack-ptx.aln --src "$$stage" \
-		--out $(ML_PTXZ_DIR) --pre $(ML_PTXZ_DIR)/rt.i --pre $(ML_PTXZ_DIR)/lib.i --pre $(ML_PTXZ_DIR)/hsoc.i --quiet; \
-	rm -f $(ML_PTXZ_DIR)/rt.i $(ML_PTXZ_DIR)/lib.i $(ML_PTXZ_DIR)/hsoc.i; \
+		--out $(ML_PTXZ_DIR) --pre "$$stage/rt.i" --pre "$$stage/lib.i" --pre "$$stage/hsoc.i" --quiet; \
 	touch $@
 
 .PHONY: ml-rt-pack-mode-force
 ml-rt-pack-mode-force:
 
 $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
-	@mkdir -p $(ML_RT_BUILD)
-	@if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)" ]; then \
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked pack-mode file refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)" ]; then \
 		rm -f $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_PTXZ_STAMP); \
 		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)' > $@; \
 	fi
@@ -1076,10 +1099,12 @@ $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
 $(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
+	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
+	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
@@ -1187,16 +1212,23 @@ test-game: build/alien-compiler build/alien build/alien-run
 games-site: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/build-games-site.aln
 
-# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train; pass ML_TEST_ARGS=--full for m2a+m8),
+# Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu; pass ML_TEST_ARGS=--full for m2a+m8),
 # then the m15 model auto-detector + alien-ml-rt size ratchet suite and the ratchet itself (`--check`).
 ML_TEST_JOBS ?= 8
+PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU_BASE_REF)" ]; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --base-ref "$(PURE_ALN_GPU_BASE_REF)" $$_pg_flags; elif git cat-file -e origin/main:tools/scripts/ptx_retirement_manifest.sexp 2>/dev/null; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check $$_pg_flags; else echo "[SKIP] base freeze: origin/main lacks tools/scripts/ptx_retirement_manifest.sexp (using --allow-missing-base-manifest)"; build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --allow-missing-base-manifest $$_pg_flags; fi
+
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
 	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
 	printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed)
+	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed); \
+	$(PURE_ALN_GPU_RUN_SH)
+
+.PHONY: check-pure-aln-gpu
+check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; $(PURE_ALN_GPU_RUN_SH)
 
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
 # the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit

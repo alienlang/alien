@@ -1,0 +1,882 @@
+;;; ext/ml/kernels/emit_plan_ops_pr.aln -- Pure-Alien PTX emitter for the 12 non-HSTU
+;;; alien_pr_* kernels in RT_CUDA_PLAN_RECSYS_PTX (TBE fwd/insert/assign/accum/adagrad/quant,
+;;; interact fwd/bwd + smem variants, gemm_epi, p2j_bsearch).
+;;;
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn).
+
+(module emit_plan_ops_pr
+  (import emit_plan_ops_util :as u)
+  (export push-pr-prefix! push-pr-interact-smem!)
+
+  ;; Appends the shared bo[tb..tb+1] + ro[t..t+1] loads and 5-way range check for TBE kernels.
+  (def- push-tbe-bounds! ((sb !strbuf) (fail-lbl str)) -> !strbuf
+    (let* (((s1 !strbuf) (u/push-i32-or-i64-load! sb "%p3" "%rd3" "%rd22" "%rd23" "%rd30" "%r20"))
+           ((s2 !strbuf) (u/push-ln! s1 "  add.s64 %rd31, %rd22, 1;"))
+           ((s3 !strbuf) (u/push-i32-or-i64-load! s2 "%p3" "%rd3" "%rd31" "%rd24" "%rd30" "%r20"))
+           ((s4 !strbuf) (u/push-i32-or-i64-load! s3 "%p2" "%rd1" "%rd21" "%rd25" "%rd30" "%r20"))
+           ((s5 !strbuf) (u/push-ln! s4 "  add.s64 %rd31, %rd21, 1;"))
+           ((s6 !strbuf) (u/push-i32-or-i64-load! s5 "%p2" "%rd1" "%rd31" "%rd26" "%rd30" "%r20")))
+      (u/push-lines! s6
+        (list "  setp.lt.s64 %p8, %rd23, 0; setp.gt.s64 %p9, %rd24, %rd9; or.pred %p8, %p8, %p9;"
+              "  setp.lt.s64 %p9, %rd24, %rd23; or.pred %p8, %p8, %p9;"
+              "  setp.lt.s64 %p9, %rd25, 0; or.pred %p8, %p8, %p9;"
+              "  setp.gt.s64 %p9, %rd26, %rd10; or.pred %p8, %p8, %p9;"
+              "  setp.lt.s64 %p9, %rd26, %rd25; or.pred %p8, %p8, %p9;"
+              (cat "  @%p8 bra " fail-lbl ";")))))
+
+  ;; Appends the shared 2D (bag, d) thread-id calculation and OOB check.
+  (def- push-tbe-2d-grid! ((sb !strbuf) (end-lbl str)) -> !strbuf
+    (u/push-lines! sb
+      (list "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ntid.y; mov.u32 %r7, %tid.y;"
+            "  mul.wide.u32 %rd11, %r5, %r6; cvt.u64.u32 %rd12, %r7; add.s64 %rd11, %rd11, %rd12;"
+            "  mov.u32 %r5, %ctaid.y; mov.u32 %r6, %ntid.x; mov.u32 %r7, %tid.x;"
+            "  mul.wide.u32 %rd12, %r5, %r6; cvt.u64.u32 %rd13, %r7; add.s64 %rd12, %rd12, %rd13;"
+            "  mul.lo.s64 %rd13, %rd6, %rd7;"
+            (cat "  setp.ge.s64 %p0, %rd11, %rd13; setp.ge.s64 %p5, %rd12, %rd8; or.pred %p0, %p0, %p5; @%p0 bra " end-lbl ";"))))
+
+  ;; Appends the SplitMix64 row-index hash into %rd32 masked by mask-reg.
+  (def- push-splitmix64! ((sb !strbuf) (mask-reg str)) -> !strbuf
+    (u/push-lines! sb
+      (list "  add.s64 %rd29, %rd29, %rd25; mov.b64 %rd32, %rd29;"
+            "  shr.b64 %rd33, %rd32, 33; xor.b64 %rd32, %rd32, %rd33;"
+            "  mul.lo.s64 %rd32, %rd32, 0xff51afd7ed558ccd;"
+            "  shr.b64 %rd33, %rd32, 33; xor.b64 %rd32, %rd32, %rd33;"
+            "  mul.lo.s64 %rd32, %rd32, 0xc4ceb9fe1a85ec53;"
+            "  shr.b64 %rd33, %rd32, 33; xor.b64 %rd32, %rd32, %rd33;"
+            (cat "  and.b64 %rd32, %rd32, " mask-reg "; mov.s64 %rd34, 0;"))))
+
+  ;; Appends a wdt (0=f32, 1=bf16, 2=f16) weight load for alien_pr_tbe_adagrad.
+  (def- push-adagrad-wload! ((sb !strbuf) (pfx str)) -> !strbuf
+    (u/push-lines! sb
+      (list (cat "  setp.eq.s32 %p10, %r0, 0; @!%p10 bra " pfx "_16;")
+            (cat "  shl.b64 %rd18, %rd17, 2; add.s64 %rd18, %rd0, %rd18; ld.global.f32 %f6, [%rd18]; bra " pfx "_OK;")
+            (cat pfx "_16:")
+            "  shl.b64 %rd18, %rd17, 1; add.s64 %rd18, %rd0, %rd18; ld.global.b16 %h0, [%rd18];"
+            (cat "  setp.eq.s32 %p10, %r0, 1; @!%p10 bra " pfx "_F16;")
+            (cat "  cvt.u32.u16 %r3, %h0; shl.b32 %r3, %r3, 16; mov.b32 %f6, %r3; bra " pfx "_OK;")
+            (cat pfx "_F16:")
+            "  cvt.f32.f16 %f6, %h0;"
+            (cat pfx "_OK:"))))
+
+  ;; Appends kernel 1: alien_pr_tbe_fwd.
+  (def- push-pr-tbe-fwd! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_tbe_fwd("
+                "  .param .u64 p_w, .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_psw, .param .u64 p_out,"
+                "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_D, .param .s64 p_L, .param .s64 p_R,"
+                "  .param .s32 p_mode, .param .s32 p_wdt, .param .s32 p_idx64, .param .s32 p_ro64, .param .s32 p_bo64"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<40>; .reg .f32 %f<8>; .reg .b16 %h<2>;"
+                "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_ro]; ld.param.u64 %rd2, [p_idx]; ld.param.u64 %rd3, [p_bo];"
+                "  ld.param.u64 %rd4, [p_psw]; ld.param.u64 %rd5, [p_out];"
+                "  ld.param.s64 %rd6, [p_B]; ld.param.s64 %rd7, [p_T]; ld.param.s64 %rd8, [p_D]; ld.param.s64 %rd9, [p_L]; ld.param.s64 %rd10, [p_R];"
+                "  ld.param.s32 %r0, [p_mode]; ld.param.s32 %r1, [p_wdt]; ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];"
+                "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0;"
+                "  setp.ne.u64 %p4, %rd4, 0;")))
+           ((s2 !strbuf) (push-tbe-2d-grid! s1 "TF_END"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  mov.f32 %f0, 0f00000000;"
+                "  div.s64 %rd20, %rd11, %rd7;"
+                "  mul.lo.s64 %rd21, %rd20, %rd7; sub.s64 %rd21, %rd11, %rd21;"
+                "  mad.lo.s64 %rd22, %rd21, %rd6, %rd20;")))
+           ((s4 !strbuf) (push-tbe-bounds! s3 "TF_STORE"))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  sub.s64 %rd27, %rd26, %rd25;"
+                "  mov.s64 %rd28, %rd23;"
+                "TF_LOOP:"
+                "  setp.ge.s64 %p5, %rd28, %rd24; @%p5 bra TF_MEAN;")))
+           ((s6 !strbuf) (u/push-i32-or-i64-load! s5 "%p1" "%rd2" "%rd28" "%rd29" "%rd30" "%r20")))
+      (u/push-lines! s6
+        '("  setp.lt.s64 %p5, %rd29, 0; setp.ge.s64 %p6, %rd29, %rd27; or.pred %p5, %p5, %p6; @%p5 bra TF_NEXT;"
+          "  add.s64 %rd29, %rd29, %rd25; mad.lo.s64 %rd29, %rd29, %rd8, %rd12;"
+          "  setp.eq.s32 %p5, %r1, 0; @!%p5 bra TF_W16;"
+          "  shl.b64 %rd30, %rd29, 2; add.s64 %rd30, %rd0, %rd30; ld.global.f32 %f1, [%rd30]; bra TF_WOK;"
+          "TF_W16:"
+          "  shl.b64 %rd30, %rd29, 1; add.s64 %rd30, %rd0, %rd30; ld.global.b16 %h0, [%rd30];"
+          "  setp.eq.s32 %p6, %r1, 1; @!%p6 bra TF_F16;"
+          "  cvt.u32.u16 %r21, %h0; shl.b32 %r21, %r21, 16; mov.b32 %f1, %r21; bra TF_WOK;"
+          "TF_F16:"
+          "  cvt.f32.f16 %f1, %h0;"
+          "TF_WOK:"
+          "  @!%p4 bra TF_ADD;"
+          "  shl.b64 %rd30, %rd28, 2; add.s64 %rd30, %rd4, %rd30; ld.global.f32 %f2, [%rd30]; mul.rn.f32 %f1, %f1, %f2;"
+          "TF_ADD:"
+          "  add.rn.f32 %f0, %f0, %f1;"
+          "TF_NEXT:"
+          "  add.s64 %rd28, %rd28, 1; bra TF_LOOP;"
+          "TF_MEAN:"
+          "  setp.ne.s32 %p5, %r0, 1; @%p5 bra TF_STORE;"
+          "  sub.s64 %rd30, %rd24, %rd23; setp.le.s64 %p5, %rd30, 1; @%p5 bra TF_STORE;"
+          "  cvt.rn.f32.s64 %f2, %rd30; div.rn.f32 %f2, 0f3F800000, %f2; mul.rn.f32 %f0, %f0, %f2;"
+          "TF_STORE:"
+          "  mad.lo.s64 %rd30, %rd11, %rd8, %rd12; shl.b64 %rd30, %rd30, 2; add.s64 %rd30, %rd5, %rd30;"
+          "  st.global.f32 [%rd30], %f0;"
+          "TF_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 2: alien_pr_tbe_insert.
+  (def- push-pr-tbe-insert! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_tbe_insert("
+                "  .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_keys,"
+                "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_L, .param .s64 p_R, .param .s64 p_mask,"
+                "  .param .s32 p_idx64, .param .s32 p_ro64, .param .s32 p_bo64"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<40>;"
+                "  ld.param.u64 %rd1, [p_ro]; ld.param.u64 %rd2, [p_idx]; ld.param.u64 %rd3, [p_bo]; ld.param.u64 %rd4, [p_keys];"
+                "  ld.param.s64 %rd6, [p_B]; ld.param.s64 %rd7, [p_T]; ld.param.s64 %rd9, [p_L]; ld.param.s64 %rd10, [p_R]; ld.param.s64 %rd5, [p_mask];"
+                "  ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];"
+                "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0;"
+                "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ntid.x; mov.u32 %r7, %tid.x;"
+                "  mul.wide.u32 %rd12, %r5, %r6; cvt.u64.u32 %rd13, %r7; add.s64 %rd12, %rd12, %rd13;"
+                "  mul.lo.s64 %rd13, %rd6, %rd7; setp.ge.s64 %p0, %rd12, %rd13; @%p0 bra TI_END;"
+                "  div.s64 %rd21, %rd12, %rd6; mov.s64 %rd22, %rd12;")))
+           ((s2 !strbuf) (push-tbe-bounds! s1 "TI_END"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  sub.s64 %rd27, %rd26, %rd25; mov.s64 %rd28, %rd23;"
+                "TI_LOOP:"
+                "  setp.ge.s64 %p5, %rd28, %rd24; @%p5 bra TI_END;")))
+           ((s4 !strbuf) (u/push-i32-or-i64-load! s3 "%p1" "%rd2" "%rd28" "%rd29" "%rd30" "%r20"))
+           ((s5 !strbuf)
+            (u/push-ln! s4 "  setp.lt.s64 %p5, %rd29, 0; setp.ge.s64 %p6, %rd29, %rd27; or.pred %p5, %p5, %p6; @%p5 bra TI_NEXT;"))
+           ((s6 !strbuf) (push-splitmix64! s5 "%rd5")))
+      (u/push-lines! s6
+        '("TI_PROBE:"
+          "  setp.gt.s64 %p5, %rd34, %rd5; @%p5 bra TI_NEXT;"
+          "  shl.b64 %rd30, %rd32, 3; add.s64 %rd30, %rd4, %rd30;"
+          "  atom.global.cas.b64 %rd35, [%rd30], -1, %rd29;"
+          "  setp.eq.s64 %p6, %rd35, -1; setp.eq.s64 %p7, %rd35, %rd29; or.pred %p6, %p6, %p7; @%p6 bra TI_NEXT;"
+          "  add.s64 %rd32, %rd32, 1; and.b64 %rd32, %rd32, %rd5; add.s64 %rd34, %rd34, 1; bra TI_PROBE;"
+          "TI_NEXT:"
+          "  add.s64 %rd28, %rd28, 1; bra TI_LOOP;"
+          "TI_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 3: alien_pr_tbe_assign.
+  (def- push-pr-tbe-assign! ((sb !strbuf)) -> !strbuf
+    (u/push-lines! sb
+      '(".visible .entry alien_pr_tbe_assign("
+        "  .param .u64 p_keys, .param .u64 p_vals, .param .u64 p_rows, .param .u64 p_cnt, .param .s64 p_cap, .param .s64 p_rows_cap,"
+        "  .param .u64 p_claim"
+        ") {"
+        "  .reg .pred %p<8>; .reg .b32 %r<16>; .reg .b64 %rd<20>;"
+        "  ld.param.u64 %rd0, [p_keys]; ld.param.u64 %rd1, [p_vals]; ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_cnt];"
+        "  ld.param.s64 %rd4, [p_cap]; ld.param.s64 %rd5, [p_rows_cap]; ld.param.u64 %rd16, [p_claim];"
+        "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;"
+        "  mul.wide.u32 %rd6, %r0, %r1; cvt.u64.u32 %rd7, %r2; add.s64 %rd6, %rd6, %rd7;"
+        "  mov.s64 %rd9, -1; shl.b64 %rd7, %rd6, 3;"
+        "  setp.lt.s64 %p0, %rd6, %rd4;"
+        "  @%p0 add.s64 %rd8, %rd0, %rd7;"
+        "  @%p0 ld.global.s64 %rd9, [%rd8];"
+        "  setp.ne.s64 %p1, %rd9, -1;"
+        "  vote.sync.ballot.b32 %r3, %p1, 0xffffffff;"
+        "  setp.eq.b32 %p2, %r3, 0; @%p2 bra TA_END;"
+        "  popc.b32 %r4, %r3;"
+        "  mov.u32 %r5, %lanemask_lt; and.b32 %r6, %r3, %r5; popc.b32 %r6, %r6;"
+        "  neg.s32 %r7, %r3; and.b32 %r7, %r7, %r3; bfind.u32 %r8, %r7;"
+        "  and.b32 %r9, %r2, 31; setp.eq.u32 %p3, %r9, %r8;"
+        "  mov.u32 %r10, 0; mov.u32 %r11, 0;"
+        "  @!%p3 bra TA_BCAST;"
+        "  cvt.u64.u32 %rd12, %r4;"
+        "  atom.global.add.u64 %rd10, [%rd16], %rd12;"
+        "  setp.ge.s64 %p4, %rd10, %rd5; @%p4 bra TA_BCAST;"
+        "  sub.s64 %rd13, %rd5, %rd10; min.s64 %rd13, %rd13, %rd12; add.s64 %rd14, %rd10, %rd13;"
+        "  atom.global.max.s64 %rd15, [%rd3], %rd14;"
+        "  cvt.u32.u64 %r10, %rd10; cvt.u32.u64 %r11, %rd13;"
+        "TA_BCAST:"
+        "  shfl.sync.idx.b32 %r10, %r10, %r8, 31, 0xffffffff;"
+        "  shfl.sync.idx.b32 %r11, %r11, %r8, 31, 0xffffffff;"
+        "  @!%p1 bra TA_END;"
+        "  setp.lt.u32 %p6, %r6, %r11;"
+        "  mov.s64 %rd10, -1;"
+        "  @%p6 add.u32 %r12, %r10, %r6;"
+        "  @%p6 cvt.u64.u32 %rd10, %r12;"
+        "  add.s64 %rd8, %rd1, %rd7; st.global.s64 [%rd8], %rd10;"
+        "  @!%p6 bra TA_END;"
+        "  shl.b64 %rd11, %rd10, 3; add.s64 %rd11, %rd2, %rd11; st.global.s64 [%rd11], %rd9;"
+        "TA_END: ret;"
+        "}"
+        "")))
+
+  ;; Appends kernel 4: alien_pr_tbe_accum.
+  (def- push-pr-tbe-accum! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_tbe_accum("
+                "  .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_psw, .param .u64 p_dout,"
+                "  .param .u64 p_keys, .param .u64 p_vals, .param .u64 p_grads,"
+                "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_D, .param .s64 p_L, .param .s64 p_R, .param .s64 p_mask,"
+                "  .param .s32 p_mode, .param .s32 p_idx64, .param .s32 p_ro64, .param .s32 p_bo64"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<44>; .reg .f32 %f<8>;"
+                "  ld.param.u64 %rd1, [p_ro]; ld.param.u64 %rd2, [p_idx]; ld.param.u64 %rd3, [p_bo]; ld.param.u64 %rd4, [p_psw];"
+                "  ld.param.u64 %rd5, [p_dout]; ld.param.u64 %rd14, [p_keys]; ld.param.u64 %rd15, [p_vals]; ld.param.u64 %rd16, [p_grads];"
+                "  ld.param.s64 %rd6, [p_B]; ld.param.s64 %rd7, [p_T]; ld.param.s64 %rd8, [p_D]; ld.param.s64 %rd9, [p_L]; ld.param.s64 %rd10, [p_R];"
+                "  ld.param.s64 %rd17, [p_mask];"
+                "  ld.param.s32 %r0, [p_mode]; ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];"
+                "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0; setp.ne.u64 %p4, %rd4, 0;")))
+           ((s2 !strbuf) (push-tbe-2d-grid! s1 "TC_END"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  div.s64 %rd20, %rd11, %rd7;"
+                "  mul.lo.s64 %rd21, %rd20, %rd7; sub.s64 %rd21, %rd11, %rd21;"
+                "  mad.lo.s64 %rd22, %rd21, %rd6, %rd20;")))
+           ((s4 !strbuf) (push-tbe-bounds! s3 "TC_END"))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  sub.s64 %rd27, %rd26, %rd25;"
+                "  mad.lo.s64 %rd30, %rd11, %rd8, %rd12; shl.b64 %rd30, %rd30, 2; add.s64 %rd30, %rd5, %rd30; ld.global.f32 %f0, [%rd30];"
+                "  mov.f32 %f3, 0f3F800000;"
+                "  setp.ne.s32 %p5, %r0, 1; @%p5 bra TC_SC_OK;"
+                "  sub.s64 %rd30, %rd24, %rd23; cvt.rn.f32.s64 %f3, %rd30; div.rn.f32 %f3, 0f3F800000, %f3;"
+                "TC_SC_OK:"
+                "  mov.s64 %rd28, %rd23;"
+                "TC_LOOP:"
+                "  setp.ge.s64 %p5, %rd28, %rd24; @%p5 bra TC_END;")))
+           ((s6 !strbuf) (u/push-i32-or-i64-load! s5 "%p1" "%rd2" "%rd28" "%rd29" "%rd30" "%r20"))
+           ((s7 !strbuf)
+            (u/push-ln! s6 "  setp.lt.s64 %p5, %rd29, 0; setp.ge.s64 %p6, %rd29, %rd27; or.pred %p5, %p5, %p6; @%p5 bra TC_NEXT;"))
+           ((s8 !strbuf) (push-splitmix64! s7 "%rd17")))
+      (u/push-lines! s8
+        '("TC_PROBE:"
+          "  setp.gt.s64 %p5, %rd34, %rd17; @%p5 bra TC_NEXT;"
+          "  shl.b64 %rd30, %rd32, 3; add.s64 %rd31, %rd14, %rd30; ld.global.s64 %rd35, [%rd31];"
+          "  setp.eq.s64 %p6, %rd35, %rd29; @%p6 bra TC_FOUND;"
+          "  setp.eq.s64 %p6, %rd35, -1; @%p6 bra TC_NEXT;"
+          "  add.s64 %rd32, %rd32, 1; and.b64 %rd32, %rd32, %rd17; add.s64 %rd34, %rd34, 1; bra TC_PROBE;"
+          "TC_FOUND:"
+          "  add.s64 %rd31, %rd15, %rd30; ld.global.s64 %rd36, [%rd31];"
+          "  setp.lt.s64 %p6, %rd36, 0; @%p6 bra TC_NEXT;"
+          "  mov.f32 %f1, %f3;"
+          "  @!%p4 bra TC_ADD;"
+          "  shl.b64 %rd30, %rd28, 2; add.s64 %rd30, %rd4, %rd30; ld.global.f32 %f2, [%rd30]; mul.rn.f32 %f1, %f2, %f3;"
+          "TC_ADD:"
+          "  mul.rn.f32 %f1, %f0, %f1;"
+          "  mad.lo.s64 %rd30, %rd36, %rd8, %rd12; shl.b64 %rd30, %rd30, 2; add.s64 %rd30, %rd16, %rd30;"
+          "  red.global.add.f32 [%rd30], %f1;"
+          "TC_NEXT:"
+          "  add.s64 %rd28, %rd28, 1; bra TC_LOOP;"
+          "TC_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends the accumulator-update, parameter-update, and gradient-zeroing tail of alien_pr_tbe_adagrad.
+  (def- push-pr-tbe-adagrad-tail! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '("  mul.rn.f32 %f6, %f2, %f6; add.rn.f32 %f5, %f5, %f6;"
+                "TD_TAIL_G:"
+                "  mul.rn.f32 %f5, %f5, %f5; add.rn.f32 %f7, %f7, %f5;"
+                "  add.s64 %rd15, %rd15, 1; bra TD_TAIL;"
+                "TD_SUMMED:"
+                "  shl.b64 %rd19, %rd10, 2; add.s64 %rd19, %rd1, %rd19; ld.global.f32 %f9, [%rd19];"
+                "  setp.eq.f32 %p4, %f7, 0f00000000;"
+                "  mov.f32 %f10, %f9;"
+                "  @!%p4 mul.rn.f32 %f11, %f7, %f3;"
+                "  @!%p4 add.rn.f32 %f10, %f9, %f11;"
+                "  bar.warp.sync 0xffffffff;"
+                "  setp.eq.u32 %p5, %r2, 0; @%p5 st.global.f32 [%rd19], %f10;"
+                "  not.pred %p6, %p4; or.pred %p6, %p6, %p1;"
+                "  @%p6 bra TD_UPD_DECIDED;"
+                "  mov.pred %p7, 0; mov.s64 %rd15, %rd7;"
+                "TD_SCAN:"
+                "  setp.ge.s64 %p4, %rd15, %rd5; @%p4 bra TD_SCAN_DONE;"
+                "  shl.b64 %rd16, %rd15, 2; add.s64 %rd16, %rd11, %rd16; ld.global.f32 %f5, [%rd16];"
+                "  setp.neu.f32 %p8, %f5, 0f00000000; or.pred %p7, %p7, %p8;"
+                "  add.s64 %rd15, %rd15, 32; bra TD_SCAN;"
+                "TD_SCAN_DONE:"
+                "  vote.sync.any.pred %p6, %p7, 0xffffffff;"
+                "TD_UPD_DECIDED:"
+                "  @!%p6 bra TD_ZERO;"
+                "  sqrt.rn.f32 %f12, %f10; add.rn.f32 %f12, %f12, %f1; div.rn.f32 %f13, %f0, %f12;"
+                "  abs.f32 %f14, %f13; setp.lt.f32 %p8, %f14, 0f7F800000;"
+                "  setp.eq.f32 %p9, %f13, 0f00000000; setp.ne.f32 %p10, %f0, 0f00000000; and.pred %p9, %p9, %p10;"
+                "  not.pred %p8, %p8; or.pred %p8, %p8, %p9;"
+                "  mov.s64 %rd15, %rd7;"
+                "TD_UPD:"
+                "  setp.ge.s64 %p4, %rd15, %rd5; @%p4 bra TD_ZERO;"
+                "  shl.b64 %rd16, %rd15, 2; add.s64 %rd16, %rd11, %rd16; ld.global.f32 %f5, [%rd16];"
+                "  add.s64 %rd17, %rd12, %rd15;")))
+           ((s2 !strbuf) (push-adagrad-wload! s1 "TD_UW")))
+      (u/push-lines! s2
+        '("  mov.f32 %f15, %f5;"
+          "  @%p1 mul.rn.f32 %f16, %f2, %f6;"
+          "  @%p1 add.rn.f32 %f15, %f5, %f16;"
+          "  @%p8 div.rn.f32 %f17, %f15, %f12;"
+          "  @%p8 mul.rn.f32 %f17, %f0, %f17;"
+          "  @!%p8 mul.rn.f32 %f17, %f15, %f13;"
+          "  sub.rn.f32 %f6, %f6, %f17;"
+          "  setp.eq.s32 %p10, %r0, 0; @!%p10 bra TD_ST16;"
+          "  shl.b64 %rd18, %rd17, 2; add.s64 %rd18, %rd0, %rd18; st.global.f32 [%rd18], %f6; bra TD_UNEXT;"
+          "TD_ST16:"
+          "  shl.b64 %rd18, %rd17, 1; add.s64 %rd18, %rd0, %rd18;"
+          "  setp.eq.s32 %p10, %r0, 1;"
+          "  @%p10 cvt.rn.bf16.f32 %h0, %f6;"
+          "  @!%p10 cvt.rn.f16.f32 %h0, %f6;"
+          "  st.global.b16 [%rd18], %h0;"
+          "TD_UNEXT:"
+          "  add.s64 %rd15, %rd15, 32; bra TD_UPD;"
+          "TD_ZERO:"
+          "  mov.s64 %rd15, %rd7;"
+          "TD_ZL:"
+          "  setp.ge.s64 %p4, %rd15, %rd5; @%p4 bra TD_END;"
+          "  shl.b64 %rd16, %rd15, 2; add.s64 %rd16, %rd11, %rd16; st.global.f32 [%rd16], 0f00000000;"
+          "  add.s64 %rd15, %rd15, 32; bra TD_ZL;"
+          "TD_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 5: alien_pr_tbe_adagrad.
+  (def- push-pr-tbe-adagrad! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_tbe_adagrad("
+                "  .param .u64 p_w, .param .u64 p_acc, .param .u64 p_rows, .param .u64 p_grads, .param .u64 p_cnt,"
+                "  .param .s64 p_D, .param .s64 p_rows_cap, .param .s64 p_R,"
+                "  .param .f32 p_lr, .param .f32 p_eps, .param .f32 p_wd, .param .f32 p_inv_d, .param .s32 p_wdt"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<32>; .reg .f32 %f<24>; .reg .b16 %h<2>;"
+                "  ld.param.u64 %rd0, [p_w]; ld.param.u64 %rd1, [p_acc]; ld.param.u64 %rd2, [p_rows]; ld.param.u64 %rd3, [p_grads];"
+                "  ld.param.u64 %rd4, [p_cnt]; ld.param.s64 %rd5, [p_D]; ld.param.s64 %rd20, [p_rows_cap]; ld.param.s64 %rd21, [p_R];"
+                "  ld.param.f32 %f0, [p_lr]; ld.param.f32 %f1, [p_eps]; ld.param.f32 %f2, [p_wd]; ld.param.f32 %f3, [p_inv_d];"
+                "  ld.param.s32 %r0, [p_wdt];"
+                "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mov.u32 %r4, %ntid.x; shr.u32 %r4, %r4, 5; shr.u32 %r5, %r2, 5;"
+                "  and.b32 %r2, %r2, 31; mul.wide.u32 %rd6, %r1, %r4; cvt.u64.u32 %rd7, %r5; add.s64 %rd6, %rd6, %rd7; cvt.u64.u32 %rd7, %r2;"
+                "  ld.global.s64 %rd8, [%rd4]; min.s64 %rd8, %rd8, %rd20; setp.ge.s64 %p0, %rd6, %rd8; @%p0 bra TD_END;"
+                "  shl.b64 %rd9, %rd6, 3; add.s64 %rd9, %rd2, %rd9; ld.global.s64 %rd10, [%rd9];"
+                "  mul.lo.s64 %rd11, %rd6, %rd5; shl.b64 %rd11, %rd11, 2; add.s64 %rd11, %rd3, %rd11;"
+                "  setp.lt.s64 %p0, %rd10, 0; setp.ge.s64 %p1, %rd10, %rd21; or.pred %p0, %p0, %p1; @%p0 bra TD_ZERO;"
+                "  mul.lo.s64 %rd12, %rd10, %rd5;"
+                "  setp.ne.f32 %p1, %f2, 0f00000000;"
+                "  mov.f32 %f4, 0f00000000;"
+                "  shr.s64 %rd13, %rd5, 4;"
+                "  setp.ge.s64 %p2, %rd5, 16;"
+                "  setp.lt.u32 %p3, %r2, 16; and.pred %p3, %p3, %p2; @!%p3 bra TD_LANES_DONE;"
+                "  mov.s64 %rd14, 0;"
+                "TD_LANE:"
+                "  setp.ge.s64 %p4, %rd14, %rd13; @%p4 bra TD_LANES_DONE;"
+                "  shl.b64 %rd15, %rd14, 4; add.s64 %rd15, %rd15, %rd7;"
+                "  shl.b64 %rd16, %rd15, 2; add.s64 %rd16, %rd11, %rd16; ld.global.f32 %f5, [%rd16];"
+                "  @!%p1 bra TD_LANE_G;"
+                "  add.s64 %rd17, %rd12, %rd15;")))
+           ((s2 !strbuf) (push-adagrad-wload! s1 "TD_LW"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  mul.rn.f32 %f6, %f2, %f6; add.rn.f32 %f5, %f5, %f6;"
+                "TD_LANE_G:"
+                "  mul.rn.f32 %f5, %f5, %f5; add.rn.f32 %f4, %f4, %f5;"
+                "  add.s64 %rd14, %rd14, 1; bra TD_LANE;"
+                "TD_LANES_DONE:"
+                "  mov.f32 %f7, 0f00000000; mov.s64 %rd15, 0;"
+                "  @!%p2 bra TD_TAIL;")))
+           ((s4 !strbuf)
+            (u/push-range-ln! s3 0 16
+              (lambda ((k i64)) -> str
+                (cat "  shfl.sync.idx.b32 %f8, %f4, " (str k) ", 31, 0xffffffff; add.rn.f32 %f7, %f7, %f8;"))))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  shl.b64 %rd15, %rd13, 4;"
+                "TD_TAIL:"
+                "  setp.ge.s64 %p4, %rd15, %rd5; @%p4 bra TD_SUMMED;"
+                "  shl.b64 %rd16, %rd15, 2; add.s64 %rd16, %rd11, %rd16; ld.global.f32 %f5, [%rd16];"
+                "  @!%p1 bra TD_TAIL_G;"
+                "  add.s64 %rd17, %rd12, %rd15;")))
+           ((s6 !strbuf) (push-adagrad-wload! s5 "TD_TW")))
+      (push-pr-tbe-adagrad-tail! s6)))
+
+  ;; Appends kernel 6: alien_pr_tbe_quant_fwd (INT8/INT4/FP8 E4M3 dequant + bag pool).
+  (def- push-pr-tbe-quant-fwd! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_tbe_quant_fwd("
+                "  .param .u64 p_q, .param .u64 p_qp, .param .u64 p_ro, .param .u64 p_idx, .param .u64 p_bo, .param .u64 p_psw, .param .u64 p_out,"
+                "  .param .s64 p_B, .param .s64 p_T, .param .s64 p_D, .param .s64 p_L, .param .s64 p_R, .param .s64 p_qstride,"
+                "  .param .s32 p_bits, .param .s32 p_mode, .param .s32 p_idx64, .param .s32 p_ro64, .param .s32 p_bo64"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<24>; .reg .b64 %rd<40>; .reg .f32 %f<12>; .reg .f64 %fd<6>; .reg .b16 %h<2>;"
+                "  ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd14, [p_qp]; ld.param.u64 %rd1, [p_ro]; ld.param.u64 %rd2, [p_idx];"
+                "  ld.param.u64 %rd3, [p_bo]; ld.param.u64 %rd4, [p_psw]; ld.param.u64 %rd5, [p_out];"
+                "  ld.param.s64 %rd6, [p_B]; ld.param.s64 %rd7, [p_T]; ld.param.s64 %rd8, [p_D]; ld.param.s64 %rd9, [p_L]; ld.param.s64 %rd10, [p_R];"
+                "  ld.param.s64 %rd15, [p_qstride];"
+                "  ld.param.s32 %r1, [p_bits]; ld.param.s32 %r0, [p_mode]; ld.param.s32 %r2, [p_idx64]; ld.param.s32 %r3, [p_ro64]; ld.param.s32 %r4, [p_bo64];"
+                "  setp.ne.s32 %p1, %r2, 0; setp.ne.s32 %p2, %r3, 0; setp.ne.s32 %p3, %r4, 0; setp.ne.u64 %p4, %rd4, 0;"
+                "  setp.ne.s32 %p7, %r1, 4; setp.eq.s32 %p10, %r1, 9;"
+                "  selp.f32 %f9, 0f437F0000, 0f41700000, %p7;")))
+           ((s2 !strbuf) (push-tbe-2d-grid! s1 "TQ_END"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  mov.f32 %f0, 0f00000000;"
+                "  div.s64 %rd20, %rd11, %rd7;"
+                "  mul.lo.s64 %rd21, %rd20, %rd7; sub.s64 %rd21, %rd11, %rd21;"
+                "  mad.lo.s64 %rd22, %rd21, %rd6, %rd20;")))
+           ((s4 !strbuf) (push-tbe-bounds! s3 "TQ_STORE"))
+           ((s5 !strbuf)
+            (u/push-lines! s4
+              '("  sub.s64 %rd27, %rd26, %rd25;"
+                "  @%p7 mov.s64 %rd16, %rd12;"
+                "  @!%p7 shr.s64 %rd16, %rd12, 1;"
+                "  cvt.u32.u64 %r8, %rd12; and.b32 %r8, %r8, 1; shl.b32 %r8, %r8, 2;"
+                "  mov.s64 %rd28, %rd23;"
+                "TQ_LOOP:"
+                "  setp.ge.s64 %p5, %rd28, %rd24; @%p5 bra TQ_MEAN;")))
+           ((s6 !strbuf) (u/push-i32-or-i64-load! s5 "%p1" "%rd2" "%rd28" "%rd29" "%rd30" "%r20")))
+      (u/push-lines! s6
+        '("  setp.lt.s64 %p5, %rd29, 0; setp.ge.s64 %p6, %rd29, %rd27; or.pred %p5, %p5, %p6; @%p5 bra TQ_NEXT;"
+          "  add.s64 %rd29, %rd29, %rd25;"
+          "  mad.lo.s64 %rd30, %rd29, %rd15, %rd16; add.s64 %rd30, %rd0, %rd30; ld.global.u8 %r9, [%rd30];"
+          "  @!%p7 shr.b32 %r9, %r9, %r8;"
+          "  @!%p7 and.b32 %r9, %r9, 15;"
+          "  @%p10 bra TQ_FP8;"
+          "  shl.b64 %rd30, %rd29, 3; add.s64 %rd30, %rd14, %rd30; ld.global.v2.f32 {%f1, %f2}, [%rd30];"
+          "  mul.rn.f32 %f3, %f9, %f1; abs.f32 %f3, %f3; setp.lt.f32 %p6, %f3, 0f7F800000; @!%p6 bra TQ_WIDE;"
+          "  cvt.rn.f32.u32 %f4, %r9; mul.rn.f32 %f4, %f4, %f1; add.rn.f32 %f4, %f4, %f2; bra TQ_DEQ;"
+          "TQ_WIDE:"
+          "  cvt.rn.f64.u32 %fd0, %r9; cvt.f64.f32 %fd1, %f1; cvt.f64.f32 %fd2, %f2;"
+          "  mul.rn.f64 %fd0, %fd0, %fd1; add.rn.f64 %fd0, %fd0, %fd2; cvt.rn.f32.f64 %f4, %fd0; bra TQ_DEQ;"
+          "TQ_FP8:"
+          "  { .reg .b32 fp8_mag, fp8_bits, fp8_sign; .reg .pred fp8_sub, fp8_nan; .reg .f32 fp8_v;"
+          "    and.b32 fp8_mag, %r9, 127; and.b32 fp8_sign, %r9, 128; shl.b32 fp8_sign, fp8_sign, 24;"
+          "    setp.lt.u32 fp8_sub, fp8_mag, 8; setp.eq.u32 fp8_nan, fp8_mag, 127;"
+          "    add.u32 fp8_bits, fp8_mag, 960; shl.b32 fp8_bits, fp8_bits, 20;"
+          "    @fp8_sub cvt.rn.f32.u32 fp8_v, fp8_mag; @fp8_sub mul.rn.f32 fp8_v, fp8_v, 0f3b000000; @fp8_sub mov.b32 fp8_bits, fp8_v;"
+          "    @fp8_nan mov.b32 fp8_bits, 0x7fc00000; or.b32 fp8_bits, fp8_bits, fp8_sign; mov.b32 %f4, fp8_bits; }"
+          "  shl.b64 %rd30, %rd29, 2; add.s64 %rd30, %rd14, %rd30; ld.global.f32 %f1, [%rd30];"
+          "  mul.rn.f32 %f4, %f4, %f1;"
+          "TQ_DEQ:"
+          "  @!%p4 bra TQ_ADD;"
+          "  shl.b64 %rd30, %rd28, 2; add.s64 %rd30, %rd4, %rd30; ld.global.f32 %f5, [%rd30]; mul.rn.f32 %f4, %f4, %f5;"
+          "TQ_ADD:"
+          "  add.rn.f32 %f0, %f0, %f4;"
+          "TQ_NEXT:"
+          "  add.s64 %rd28, %rd28, 1; bra TQ_LOOP;"
+          "TQ_MEAN:"
+          "  setp.ne.s32 %p5, %r0, 1; @%p5 bra TQ_STORE;"
+          "  sub.s64 %rd30, %rd24, %rd23; setp.le.s64 %p5, %rd30, 1; @%p5 bra TQ_STORE;"
+          "  cvt.rn.f32.s64 %f2, %rd30; div.rn.f32 %f2, 0f3F800000, %f2; mul.rn.f32 %f0, %f0, %f2;"
+          "TQ_STORE:"
+          "  mad.lo.s64 %rd30, %rd11, %rd8, %rd12; shl.b64 %rd30, %rd30, 2; add.s64 %rd30, %rd5, %rd30;"
+          "  st.global.f32 [%rd30], %f0;"
+          "TQ_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends dense/sparse vector address selection into dst for interact fwd/bwd.
+  (def- push-interact-vec-ptr! ((sb !strbuf) (vreg str) (breg str) (treg str) (dreg str)
+                                (tmp str) (dst str) (dense str) (sparse str)) -> !strbuf
+    (u/push-lines! sb
+      (list (cat "  setp.eq.s64 %p9, " vreg ", 0;")
+            (cat "  @%p9 mul.lo.s64 " tmp ", " breg ", " dreg ";")
+            (cat "  @%p9 shl.b64 " tmp ", " tmp ", 2;")
+            (cat "  @%p9 add.s64 " dst ", " dense ", " tmp ";")
+            (cat "  @!%p9 mad.lo.s64 " tmp ", " breg ", " treg ", " vreg ";")
+            (cat "  @!%p9 sub.s64 " tmp ", " tmp ", 1;")
+            (cat "  @!%p9 mul.lo.s64 " tmp ", " tmp ", " dreg ";")
+            (cat "  @!%p9 shl.b64 " tmp ", " tmp ", 2;")
+            (cat "  @!%p9 add.s64 " dst ", " sparse ", " tmp ";"))))
+
+  ;; Appends kernel 7: alien_pr_interact_fwd.
+  (def- push-pr-interact-fwd! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_interact_fwd("
+                "  .param .u64 p_dense, .param .u64 p_sparse, .param .u64 p_out, .param .s64 p_B, .param .s64 p_T, .param .s64 p_D"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<8>; .reg .b64 %rd<32>; .reg .f32 %f<6>;"
+                "  ld.param.u64 %rd0, [p_dense]; ld.param.u64 %rd1, [p_sparse]; ld.param.u64 %rd2, [p_out];"
+                "  ld.param.s64 %rd3, [p_B]; ld.param.s64 %rd4, [p_T]; ld.param.s64 %rd5, [p_D];"
+                "  add.s64 %rd6, %rd4, 1;"
+                "  mul.lo.s64 %rd7, %rd4, %rd6; shr.s64 %rd7, %rd7, 1; add.s64 %rd8, %rd7, %rd5;"
+                "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;"
+                "  mul.wide.u32 %rd9, %r0, %r1; cvt.u64.u32 %rd10, %r2; add.s64 %rd9, %rd9, %rd10;"
+                "  mul.lo.s64 %rd10, %rd3, %rd8; setp.ge.s64 %p0, %rd9, %rd10; @%p0 bra IF_END;"
+                "  div.s64 %rd11, %rd9, %rd8; mul.lo.s64 %rd12, %rd11, %rd8; sub.s64 %rd12, %rd9, %rd12;"
+                "  setp.ge.s64 %p1, %rd12, %rd5; @%p1 bra IF_PAIR;"
+                "  mad.lo.s64 %rd13, %rd11, %rd5, %rd12; shl.b64 %rd13, %rd13, 2; add.s64 %rd13, %rd0, %rd13; ld.global.f32 %f0, [%rd13];"
+                "  bra IF_STORE;"
+                "IF_PAIR:"
+                "  sub.s64 %rd14, %rd12, %rd5; mov.s64 %rd15, 0;"
+                "IF_DEC:"
+                "  sub.s64 %rd16, %rd6, %rd15; sub.s64 %rd16, %rd16, 1;"
+                "  setp.lt.s64 %p2, %rd14, %rd16; @%p2 bra IF_DEC_DONE;"
+                "  setp.le.s64 %p3, %rd16, 0; @%p3 bra IF_DEC_DONE;"
+                "  sub.s64 %rd14, %rd14, %rd16; add.s64 %rd15, %rd15, 1; bra IF_DEC;"
+                "IF_DEC_DONE:"
+                "  add.s64 %rd17, %rd15, %rd14; add.s64 %rd17, %rd17, 1;")))
+           ((s2 !strbuf)
+            (push-interact-vec-ptr! s1 "%rd15" "%rd11" "%rd4" "%rd5" "%rd20" "%rd18" "%rd0" "%rd1"))
+           ((s3 !strbuf)
+            (push-interact-vec-ptr! s2 "%rd17" "%rd11" "%rd4" "%rd5" "%rd20" "%rd19" "%rd0" "%rd1")))
+      (u/push-lines! s3
+        '("  mov.f32 %f0, 0f00000000; mov.s64 %rd21, 0;"
+          "IF_K:"
+          "  setp.ge.s64 %p2, %rd21, %rd5; @%p2 bra IF_STORE;"
+          "  shl.b64 %rd22, %rd21, 2; add.s64 %rd23, %rd18, %rd22; add.s64 %rd24, %rd19, %rd22;"
+          "  ld.global.f32 %f1, [%rd23]; ld.global.f32 %f2, [%rd24]; mul.rn.f32 %f1, %f1, %f2; add.rn.f32 %f0, %f0, %f1;"
+          "  add.s64 %rd21, %rd21, 1; bra IF_K;"
+          "IF_STORE:"
+          "  shl.b64 %rd13, %rd9, 2; add.s64 %rd13, %rd2, %rd13; st.global.f32 [%rd13], %f0;"
+          "IF_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 8: alien_pr_interact_bwd.
+  (def- push-pr-interact-bwd! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_interact_bwd("
+                "  .param .u64 p_dout, .param .u64 p_dense, .param .u64 p_sparse, .param .u64 p_out, .param .s64 p_B, .param .s64 p_T, .param .s64 p_D"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<8>; .reg .b64 %rd<40>; .reg .f32 %f<6>;"
+                "  ld.param.u64 %rd0, [p_dout]; ld.param.u64 %rd1, [p_dense]; ld.param.u64 %rd2, [p_sparse]; ld.param.u64 %rd3, [p_out];"
+                "  ld.param.s64 %rd4, [p_B]; ld.param.s64 %rd5, [p_T]; ld.param.s64 %rd6, [p_D];"
+                "  add.s64 %rd7, %rd5, 1;"
+                "  mul.lo.s64 %rd8, %rd5, %rd7; shr.s64 %rd8, %rd8, 1; add.s64 %rd8, %rd8, %rd6;"
+                "  mul.lo.s64 %rd9, %rd4, %rd6;"
+                "  mul.lo.s64 %rd10, %rd5, %rd6;"
+                "  mul.lo.s64 %rd11, %rd4, %rd10; add.s64 %rd11, %rd11, %rd9;"
+                "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;"
+                "  mul.wide.u32 %rd12, %r0, %r1; cvt.u64.u32 %rd13, %r2; add.s64 %rd12, %rd12, %rd13;"
+                "  setp.ge.s64 %p0, %rd12, %rd11; @%p0 bra IB_END;"
+                "  setp.lt.s64 %p1, %rd12, %rd9; @!%p1 bra IB_SP;"
+                "  div.s64 %rd13, %rd12, %rd6; mul.lo.s64 %rd14, %rd13, %rd6; sub.s64 %rd14, %rd12, %rd14; mov.s64 %rd15, 0;"
+                "  bra IB_GO;"
+                "IB_SP:"
+                "  sub.s64 %rd16, %rd12, %rd9; div.s64 %rd13, %rd16, %rd10; mul.lo.s64 %rd17, %rd13, %rd10; sub.s64 %rd16, %rd16, %rd17;"
+                "  div.s64 %rd15, %rd16, %rd6; mul.lo.s64 %rd17, %rd15, %rd6; sub.s64 %rd14, %rd16, %rd17; add.s64 %rd15, %rd15, 1;"
+                "IB_GO:"
+                "  mul.lo.s64 %rd18, %rd13, %rd8; shl.b64 %rd18, %rd18, 2; add.s64 %rd18, %rd0, %rd18;"
+                "  shl.b64 %rd19, %rd14, 2;"
+                "  mov.f32 %f0, 0f00000000;"
+                "  setp.eq.s64 %p2, %rd15, 0;"
+                "  @%p2 add.s64 %rd20, %rd18, %rd19;"
+                "  @%p2 ld.global.f32 %f0, [%rd20];"
+                "  shl.b64 %rd21, %rd6, 2; add.s64 %rd21, %rd18, %rd21;"
+                "  mov.s64 %rd22, 0;"
+                "IB_J:"
+                "  setp.ge.s64 %p3, %rd22, %rd7; @%p3 bra IB_STORE;"
+                "  setp.eq.s64 %p3, %rd22, %rd15; @%p3 bra IB_JNEXT;"
+                "  min.s64 %rd23, %rd22, %rd15; max.s64 %rd24, %rd22, %rd15;"
+                "  mul.lo.s64 %rd25, %rd23, %rd7; add.s64 %rd26, %rd23, 1; mul.lo.s64 %rd26, %rd26, %rd23; shr.s64 %rd26, %rd26, 1;"
+                "  sub.s64 %rd25, %rd25, %rd26; add.s64 %rd25, %rd25, %rd24; sub.s64 %rd25, %rd25, %rd23; sub.s64 %rd25, %rd25, 1;"
+                "  shl.b64 %rd25, %rd25, 2; add.s64 %rd25, %rd21, %rd25; ld.global.f32 %f1, [%rd25];")))
+           ((s2 !strbuf)
+            (push-interact-vec-ptr! s1 "%rd22" "%rd13" "%rd5" "%rd6" "%rd28" "%rd27" "%rd1" "%rd2")))
+      (u/push-lines! s2
+        '("  add.s64 %rd27, %rd27, %rd19; ld.global.f32 %f2, [%rd27];"
+          "  mul.rn.f32 %f1, %f1, %f2; add.rn.f32 %f0, %f0, %f1;"
+          "IB_JNEXT:"
+          "  add.s64 %rd22, %rd22, 1; bra IB_J;"
+          "IB_STORE:"
+          "  shl.b64 %rd29, %rd12, 2; add.s64 %rd29, %rd3, %rd29; st.global.f32 [%rd29], %f0;"
+          "IB_END: ret;"
+          "}"
+          ""))))
+
+  ;; Appends kernel 9: alien_pr_gemm_epi.
+  (def- push-pr-gemm-epi! ((sb !strbuf)) -> !strbuf
+    (u/push-lines! sb
+      '(".visible .entry alien_pr_gemm_epi("
+        "  .param .u64 p_c, .param .u64 p_bias, .param .u64 p_res, .param .s64 p_M, .param .s64 p_N, .param .s32 p_act,"
+        "  .param .u64 p_a, .param .u64 p_b"
+        ") {"
+        "  .reg .pred %p<12>; .reg .b32 %r<12>; .reg .b64 %rd<20>; .reg .f32 %f<24>;"
+        "  ld.param.u64 %rd0, [p_c]; ld.param.u64 %rd1, [p_bias]; ld.param.u64 %rd2, [p_res];"
+        "  ld.param.s64 %rd3, [p_M]; ld.param.s64 %rd4, [p_N]; ld.param.s32 %r0, [p_act];"
+        "  ld.param.u64 %rd14, [p_a]; ld.param.u64 %rd15, [p_b]; setp.ne.u64 %p8, %rd14, 0;"
+        "  mul.lo.s64 %rd5, %rd3, %rd4;"
+        "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;"
+        "  mul.wide.u32 %rd6, %r1, %r2; cvt.u64.u32 %rd7, %r3; add.s64 %rd6, %rd6, %rd7;"
+        "  mov.u32 %r4, %nctaid.x; mul.wide.u32 %rd8, %r4, %r2;"
+        "  setp.ne.u64 %p1, %rd1, 0; setp.ne.u64 %p2, %rd2, 0;"
+        "GE_LOOP:"
+        "  setp.ge.s64 %p0, %rd6, %rd5; @%p0 bra GE_END;"
+        "  shl.b64 %rd9, %rd6, 2; add.s64 %rd10, %rd0, %rd9;"
+        "  @%p8 bra GE_K1;"
+        "  ld.global.f32 %f0, [%rd10]; bra GE_HAVE;"
+        "GE_K1:"
+        "  div.s64 %rd16, %rd6, %rd4; mul.lo.s64 %rd17, %rd16, %rd4; sub.s64 %rd17, %rd6, %rd17;"
+        "  shl.b64 %rd16, %rd16, 2; add.s64 %rd16, %rd14, %rd16; ld.global.f32 %f10, [%rd16];"
+        "  shl.b64 %rd17, %rd17, 2; add.s64 %rd17, %rd15, %rd17; ld.global.f32 %f11, [%rd17];"
+        "  mul.rn.f32 %f0, %f10, %f11;"
+        "GE_HAVE:"
+        "  setp.ne.s32 %p3, %r0, 6; @%p3 bra GE_FWD;"
+        "  add.s64 %rd11, %rd2, %rd9; ld.global.f32 %f1, [%rd11]; setp.le.f32 %p4, %f1, 0f00000000;"
+        "  @%p4 mov.f32 %f0, 0f00000000; bra GE_ST;"
+        "GE_FWD:"
+        "  @!%p1 bra GE_RES;"
+        "  rem.s64 %rd12, %rd6, %rd4; shl.b64 %rd12, %rd12, 2; add.s64 %rd12, %rd1, %rd12; ld.global.f32 %f1, [%rd12]; add.rn.f32 %f0, %f0, %f1;"
+        "GE_RES:"
+        "  @!%p2 bra GE_ACT;"
+        "  add.s64 %rd11, %rd2, %rd9; ld.global.f32 %f1, [%rd11]; add.rn.f32 %f0, %f0, %f1;"
+        "GE_ACT:"
+        "  setp.eq.s32 %p3, %r0, 0; @%p3 bra GE_ST;"
+        "  setp.eq.s32 %p3, %r0, 1; @!%p3 bra GE_NOT_RELU;"
+        "  setp.gtu.f32 %p4, %f0, 0f00000000; selp.f32 %f0, %f0, 0f00000000, %p4; bra GE_ST;"
+        "GE_NOT_RELU:"
+        "  setp.eq.s32 %p3, %r0, 2; setp.eq.s32 %p5, %r0, 5; or.pred %p3, %p3, %p5; @!%p3 bra GE_NOT_SIG;"
+        "  neg.f32 %f2, %f0;"
+        "  mul.rn.f32 %f4, %f2, 0f3FB8AA3B; ex2.approx.ftz.f32 %f3, %f4;"
+        "  add.rn.f32 %f3, %f3, 0f3F800000; rcp.rn.f32 %f3, %f3;"
+        "  @%p5 mov.f32 %f0, %f3;"
+        "  @!%p5 mul.rn.f32 %f0, %f0, %f3;"
+        "  bra GE_ST;"
+        "GE_NOT_SIG:"
+        "  setp.eq.s32 %p3, %r0, 3; @!%p3 bra GE_TANH;"
+        "  mul.rn.f32 %f2, %f0, 0f3F3504F3; abs.f32 %f3, %f2;"
+        "  fma.rn.f32 %f4, %f3, 0f3EA7BA05, 0f3F800000; rcp.rn.f32 %f4, %f4;"
+        "  fma.rn.f32 %f5, %f4, 0f3F87DC22, 0fBFBA00E3;"
+        "  fma.rn.f32 %f5, %f5, %f4, 0f3FB5F0E3;"
+        "  fma.rn.f32 %f5, %f5, %f4, 0fBE91A98E;"
+        "  fma.rn.f32 %f5, %f5, %f4, 0f3E827906;"
+        "  mul.rn.f32 %f5, %f5, %f4;"
+        "  mul.rn.f32 %f6, %f3, %f3; neg.f32 %f6, %f6;"
+        "  mul.rn.f32 %f8, %f6, 0f3FB8AA3B; ex2.approx.ftz.f32 %f7, %f8;"
+        "  mul.rn.f32 %f5, %f5, %f7; sub.rn.f32 %f5, 0f3F800000, %f5;"
+        "  setp.lt.f32 %p6, %f2, 0f00000000; @%p6 neg.f32 %f5, %f5;"
+        "  add.rn.f32 %f5, %f5, 0f3F800000; mul.rn.f32 %f9, %f0, 0f3F000000; mul.rn.f32 %f0, %f9, %f5;"
+        "  bra GE_ST;"
+        "GE_TANH:"
+        "  setp.eq.s32 %p3, %r0, 4; @!%p3 bra GE_ST;"
+        "  abs.f32 %f2, %f0; setp.gt.f32 %p6, %f2, 0f41200000; @!%p6 bra GE_TANH_POLY;"
+        "  setp.lt.f32 %p7, %f0, 0f00000000; @%p7 mov.f32 %f0, 0f80000000; bra GE_ST;"
+        "GE_TANH_POLY:"
+        "  mul.rn.f32 %f3, %f0, %f0; mul.rn.f32 %f3, %f3, %f0; mul.rn.f32 %f3, %f3, 0f3D372713; add.rn.f32 %f3, %f3, %f0;"
+        "  mul.rn.f32 %f3, %f3, 0f3F4C422A;"
+        "  abs.f32 %f4, %f3; add.rn.f32 %f4, %f4, %f4;"
+        "  mul.rn.f32 %f6, %f4, 0f3FB8AA3B; ex2.approx.ftz.f32 %f5, %f6;"
+        "  add.rn.f32 %f5, %f5, 0f3F800000; rcp.rn.f32 %f5, %f5; add.rn.f32 %f5, %f5, %f5; sub.rn.f32 %f5, 0f3F800000, %f5;"
+        "  setp.lt.f32 %p7, %f3, 0f00000000; @%p7 neg.f32 %f5, %f5;"
+        "  add.rn.f32 %f5, %f5, 0f3F800000; mul.rn.f32 %f9, %f0, 0f3F000000; mul.rn.f32 %f0, %f9, %f5;"
+        "GE_ST:"
+        "  st.global.f32 [%rd10], %f0;"
+        "  add.s64 %rd6, %rd6, %rd8; bra GE_LOOP;"
+        "GE_END: ret;"
+        "}"
+        "")))
+
+  ;; Appends kernel 10: alien_pr_p2j_bsearch plus .extern .shared smem_pr[].
+  (def- push-pr-p2j-bsearch! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf)
+            (u/push-lines! sb
+              '(".visible .entry alien_pr_p2j_bsearch("
+                "  .param .u64 p_pad, .param .u64 p_off, .param .u64 p_out, .param .s64 p_D, .param .s64 p_L, .param .s64 p_B,"
+                "  .param .s64 p_max_len, .param .s32 p_off64, .param .s32 p_esz8"
+                ") {"
+                "  .reg .pred %p<12>; .reg .b32 %r<12>; .reg .b64 %rd<32>;"
+                "  ld.param.u64 %rd0, [p_pad]; ld.param.u64 %rd1, [p_off]; ld.param.u64 %rd2, [p_out];"
+                "  ld.param.s64 %rd3, [p_D]; ld.param.s64 %rd4, [p_L]; ld.param.s64 %rd5, [p_B]; ld.param.s64 %rd6, [p_max_len];"
+                "  ld.param.s32 %r0, [p_off64]; ld.param.s32 %r1, [p_esz8]; setp.ne.s32 %p1, %r0, 0; setp.ne.s32 %p2, %r1, 0;"
+                "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %tid.x; mov.u32 %r4, %ntid.x; shr.u32 %r5, %r4, 5; shr.u32 %r6, %r3, 5;"
+                "  and.b32 %r7, %r3, 31; mul.wide.u32 %rd9, %r2, %r5; cvt.u64.u32 %rd8, %r6; add.s64 %rd9, %rd9, %rd8;"
+                "  setp.ge.s64 %p0, %rd9, %rd4; @%p0 bra PJ_END;"
+                "  mov.s64 %rd11, 0; add.s64 %rd12, %rd5, 1;"
+                "PJ_BS:"
+                "  setp.ge.s64 %p3, %rd11, %rd12; @%p3 bra PJ_BS_DONE;"
+                "  add.s64 %rd13, %rd11, %rd12; shr.s64 %rd13, %rd13, 1;")))
+           ((s2 !strbuf) (u/push-i32-or-i64-load! s1 "%p1" "%rd1" "%rd13" "%rd14" "%rd15" "%r8"))
+           ((s3 !strbuf)
+            (u/push-lines! s2
+              '("  setp.gt.s64 %p4, %rd14, %rd9;"
+                "  @%p4 mov.s64 %rd12, %rd13;"
+                "  @!%p4 add.s64 %rd11, %rd13, 1;"
+                "  bra PJ_BS;"
+                "PJ_BS_DONE:"
+                "  sub.s64 %rd17, %rd11, 1; mov.pred %p5, 0;"
+                "  setp.lt.s64 %p3, %rd17, 0; setp.ge.s64 %p4, %rd17, %rd5; or.pred %p3, %p3, %p4; @%p3 bra PJ_COPY;")))
+           ((s4 !strbuf) (u/push-i32-or-i64-load! s3 "%p1" "%rd1" "%rd17" "%rd18" "%rd15" "%r8"))
+           ((s5 !strbuf) (u/push-ln! s4 "  add.s64 %rd19, %rd17, 1;"))
+           ((s6 !strbuf) (u/push-i32-or-i64-load! s5 "%p1" "%rd1" "%rd19" "%rd20" "%rd15" "%r8")))
+      (u/push-lines! s6
+        '("  sub.s64 %rd21, %rd9, %rd18;"
+          "  setp.ge.s64 %p3, %rd9, %rd18; setp.lt.s64 %p4, %rd9, %rd20; and.pred %p5, %p3, %p4;"
+          "  setp.lt.s64 %p4, %rd21, %rd6; and.pred %p5, %p5, %p4;"
+          "PJ_COPY:"
+          "  mad.lo.s64 %rd22, %rd17, %rd6, %rd21; mul.lo.s64 %rd22, %rd22, %rd3;"
+          "  mul.lo.s64 %rd23, %rd9, %rd3; cvt.u64.u32 %rd24, %r7;"
+          "PJ_D:"
+          "  setp.ge.s64 %p3, %rd24, %rd3; @%p3 bra PJ_END;"
+          "  mov.b64 %rd16, 0;"
+          "  add.s64 %rd25, %rd22, %rd24;"
+          "  @%p2 shl.b64 %rd25, %rd25, 3;"
+          "  @!%p2 shl.b64 %rd25, %rd25, 2;"
+          "  add.s64 %rd25, %rd0, %rd25;"
+          "  and.pred %p6, %p5, %p2; and.pred %p7, %p5, !%p2;"
+          "  @%p6 ld.global.b64 %rd16, [%rd25];"
+          "  @%p7 ld.global.b32 %r9, [%rd25];"
+          "  @%p7 cvt.u64.u32 %rd16, %r9;"
+          "  add.s64 %rd26, %rd23, %rd24;"
+          "  @%p2 shl.b64 %rd26, %rd26, 3;"
+          "  @!%p2 shl.b64 %rd26, %rd26, 2;"
+          "  add.s64 %rd26, %rd2, %rd26;"
+          "  @%p2 st.global.b64 [%rd26], %rd16;"
+          "  cvt.u32.u64 %r10, %rd16;"
+          "  @!%p2 st.global.b32 [%rd26], %r10;"
+          "  add.s64 %rd24, %rd24, 32; bra PJ_D;"
+          "PJ_END: ret;"
+          "}"
+          ""
+          ".extern .shared .align 16 .b8 smem_pr[];"
+          ""))))
+
+  ;; Appends the 10 pre-HSTU alien_pr_* kernels + .extern .shared smem_pr[].
+  (def push-pr-prefix! ((sb !strbuf)) -> !strbuf
+    (let* (((s1 !strbuf) (push-pr-tbe-fwd! sb))
+           ((s2 !strbuf) (push-pr-tbe-insert! s1))
+           ((s3 !strbuf) (push-pr-tbe-assign! s2))
+           ((s4 !strbuf) (push-pr-tbe-accum! s3))
+           ((s5 !strbuf) (push-pr-tbe-adagrad! s4))
+           ((s6 !strbuf) (push-pr-tbe-quant-fwd! s5))
+           ((s7 !strbuf) (push-pr-interact-fwd! s6))
+           ((s8 !strbuf) (push-pr-interact-bwd! s7))
+           ((s9 !strbuf) (push-pr-gemm-epi! s8)))
+      (push-pr-p2j-bsearch! s9)))
+
+  ;; Appends kernel 7b: alien_pr_interact_fwd_smem.
+  (def- push-pr-interact-fwd-smem! ((sb !strbuf)) -> !strbuf
+    (u/push-lines! sb
+      '(".visible .entry alien_pr_interact_fwd_smem("
+        "  .param .u64 p_dense, .param .u64 p_sparse, .param .u64 p_out, .param .s64 p_B, .param .s64 p_T, .param .s64 p_D"
+        ") .maxntid 256, 1, 1 {"
+        "  .reg .pred %p<8>; .reg .b32 %r<32>; .reg .b64 %rd<24>; .reg .f32 %f<6>;"
+        "  ld.param.u64 %rd0, [p_dense]; ld.param.u64 %rd1, [p_sparse]; ld.param.u64 %rd2, [p_out];"
+        "  ld.param.s64 %rd3, [p_B]; ld.param.s64 %rd4, [p_T]; ld.param.s64 %rd5, [p_D];"
+        "  cvt.u32.u64 %r0, %rd4; cvt.u32.u64 %r1, %rd5; add.u32 %r2, %r0, 1;"
+        "  mul.lo.u32 %r3, %r0, %r2; shr.u32 %r3, %r3, 1; add.u32 %r4, %r3, %r1;"
+        "  add.u32 %r5, %r1, 1;"
+        "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %tid.x; mov.u32 %r8, %ntid.x; mov.u32 %r9, smem_pr;"
+        "  cvt.u64.u32 %rd6, %r6;"
+        "  mul.lo.s64 %rd7, %rd6, %rd5; shl.b64 %rd7, %rd7, 2; add.s64 %rd7, %rd0, %rd7;"
+        "  mul.lo.s64 %rd8, %rd6, %rd4; mul.lo.s64 %rd8, %rd8, %rd5; shl.b64 %rd8, %rd8, 2; add.s64 %rd8, %rd1, %rd8;"
+        "  cvt.u64.u32 %rd9, %r4; mul.lo.s64 %rd9, %rd9, %rd6; shl.b64 %rd9, %rd9, 2; add.s64 %rd9, %rd2, %rd9;"
+        "  mul.lo.u32 %r10, %r2, %r1; mov.u32 %r11, %r7;"
+        "IFS_LD:"
+        "  setp.ge.u32 %p0, %r11, %r10; @%p0 bra IFS_LD_DONE;"
+        "  div.u32 %r12, %r11, %r1; mul.lo.u32 %r13, %r12, %r1; sub.u32 %r13, %r11, %r13;"
+        "  setp.eq.u32 %p1, %r12, 0;"
+        "  @%p1 mul.wide.u32 %rd10, %r13, 4;"
+        "  @%p1 add.s64 %rd10, %rd7, %rd10;"
+        "  @!%p1 sub.u32 %r14, %r11, %r1;"
+        "  @!%p1 mul.wide.u32 %rd10, %r14, 4;"
+        "  @!%p1 add.s64 %rd10, %rd8, %rd10;"
+        "  ld.global.f32 %f0, [%rd10];"
+        "  @%p1 mul.wide.u32 %rd11, %r13, 4;"
+        "  @%p1 add.s64 %rd11, %rd9, %rd11;"
+        "  @%p1 st.global.f32 [%rd11], %f0;"
+        "  mad.lo.u32 %r15, %r12, %r5, %r13; shl.b32 %r15, %r15, 2; add.u32 %r15, %r9, %r15; st.shared.f32 [%r15], %f0;"
+        "  add.u32 %r11, %r11, %r8; bra IFS_LD;"
+        "IFS_LD_DONE:"
+        "  bar.sync 0;"
+        "  mov.u32 %r16, %r7;"
+        "IFS_P:"
+        "  setp.ge.u32 %p0, %r16, %r3; @%p0 bra IFS_END;"
+        "  mov.u32 %r17, 0; mov.u32 %r18, %r16;"
+        "IFS_DEC:"
+        "  sub.u32 %r19, %r2, %r17; sub.u32 %r19, %r19, 1; setp.lt.u32 %p2, %r18, %r19; @%p2 bra IFS_DEC_DONE;"
+        "  sub.u32 %r18, %r18, %r19; add.u32 %r17, %r17, 1; bra IFS_DEC;"
+        "IFS_DEC_DONE:"
+        "  add.u32 %r20, %r17, %r18; add.u32 %r20, %r20, 1;"
+        "  mul.lo.u32 %r21, %r17, %r5; shl.b32 %r21, %r21, 2; add.u32 %r21, %r9, %r21;"
+        "  mul.lo.u32 %r22, %r20, %r5; shl.b32 %r22, %r22, 2; add.u32 %r22, %r9, %r22;"
+        "  mov.f32 %f1, 0f00000000; mov.u32 %r23, 0;"
+        "IFS_K:"
+        "  setp.ge.u32 %p3, %r23, %r1; @%p3 bra IFS_ST;"
+        "  ld.shared.f32 %f2, [%r21]; ld.shared.f32 %f3, [%r22]; mul.rn.f32 %f2, %f2, %f3; add.rn.f32 %f1, %f1, %f2;"
+        "  add.u32 %r21, %r21, 4; add.u32 %r22, %r22, 4; add.u32 %r23, %r23, 1; bra IFS_K;"
+        "IFS_ST:"
+        "  add.u32 %r24, %r1, %r16; mul.wide.u32 %rd12, %r24, 4; add.s64 %rd12, %rd9, %rd12; st.global.f32 [%rd12], %f1;"
+        "  add.u32 %r16, %r16, %r8; bra IFS_P;"
+        "IFS_END: ret;"
+        "}"
+        "")))
+
+  ;; Appends kernel 8b: alien_pr_interact_bwd_smem.
+  (def- push-pr-interact-bwd-smem! ((sb !strbuf)) -> !strbuf
+    (u/push-lines! sb
+      '(".visible .entry alien_pr_interact_bwd_smem("
+        "  .param .u64 p_dout, .param .u64 p_dense, .param .u64 p_sparse, .param .u64 p_out, .param .s64 p_B, .param .s64 p_T, .param .s64 p_D"
+        ") .maxntid 256, 1, 1 {"
+        "  .reg .pred %p<8>; .reg .b32 %r<40>; .reg .b64 %rd<24>; .reg .f32 %f<6>;"
+        "  ld.param.u64 %rd13, [p_dout]; ld.param.u64 %rd0, [p_dense]; ld.param.u64 %rd1, [p_sparse]; ld.param.u64 %rd2, [p_out];"
+        "  ld.param.s64 %rd3, [p_B]; ld.param.s64 %rd4, [p_T]; ld.param.s64 %rd5, [p_D];"
+        "  cvt.u32.u64 %r0, %rd4; cvt.u32.u64 %r1, %rd5; add.u32 %r2, %r0, 1;"
+        "  mul.lo.u32 %r3, %r0, %r2; shr.u32 %r3, %r3, 1; add.u32 %r4, %r3, %r1;"
+        "  add.u32 %r5, %r1, 1;"
+        "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %tid.x; mov.u32 %r8, %ntid.x; mov.u32 %r9, smem_pr;"
+        "  mul.lo.u32 %r25, %r2, %r5; shl.b32 %r25, %r25, 2; add.u32 %r25, %r9, %r25;"
+        "  cvt.u64.u32 %rd6, %r6;"
+        "  mul.lo.s64 %rd7, %rd6, %rd5; shl.b64 %rd7, %rd7, 2; add.s64 %rd7, %rd0, %rd7;"
+        "  mul.lo.s64 %rd8, %rd6, %rd4; mul.lo.s64 %rd8, %rd8, %rd5; shl.b64 %rd8, %rd8, 2; add.s64 %rd8, %rd1, %rd8;"
+        "  cvt.u64.u32 %rd9, %r4; mul.lo.s64 %rd9, %rd9, %rd6; shl.b64 %rd9, %rd9, 2; add.s64 %rd9, %rd13, %rd9;"
+        "  mul.lo.u32 %r10, %r2, %r1; mov.u32 %r11, %r7;"
+        "IBS_LD:"
+        "  setp.ge.u32 %p0, %r11, %r10; @%p0 bra IBS_LG;"
+        "  div.u32 %r12, %r11, %r1; mul.lo.u32 %r13, %r12, %r1; sub.u32 %r13, %r11, %r13;"
+        "  setp.eq.u32 %p1, %r12, 0;"
+        "  @%p1 mul.wide.u32 %rd10, %r13, 4;"
+        "  @%p1 add.s64 %rd10, %rd7, %rd10;"
+        "  @!%p1 sub.u32 %r14, %r11, %r1;"
+        "  @!%p1 mul.wide.u32 %rd10, %r14, 4;"
+        "  @!%p1 add.s64 %rd10, %rd8, %rd10;"
+        "  ld.global.f32 %f0, [%rd10];"
+        "  mad.lo.u32 %r15, %r12, %r5, %r13; shl.b32 %r15, %r15, 2; add.u32 %r15, %r9, %r15; st.shared.f32 [%r15], %f0;"
+        "  add.u32 %r11, %r11, %r8; bra IBS_LD;"
+        "IBS_LG:"
+        "  mov.u32 %r11, %r7;"
+        "IBS_LG2:"
+        "  setp.ge.u32 %p0, %r11, %r3; @%p0 bra IBS_SYNC;"
+        "  add.u32 %r14, %r1, %r11; mul.wide.u32 %rd10, %r14, 4; add.s64 %rd10, %rd9, %rd10; ld.global.f32 %f0, [%rd10];"
+        "  shl.b32 %r15, %r11, 2; add.u32 %r15, %r25, %r15; st.shared.f32 [%r15], %f0;"
+        "  add.u32 %r11, %r11, %r8; bra IBS_LG2;"
+        "IBS_SYNC:"
+        "  bar.sync 0;"
+        "  mov.u32 %r11, %r7;"
+        "IBS_E:"
+        "  setp.ge.u32 %p0, %r11, %r10; @%p0 bra IBS_END;"
+        "  div.u32 %r12, %r11, %r1; mul.lo.u32 %r13, %r12, %r1; sub.u32 %r13, %r11, %r13;"
+        "  mov.f32 %f1, 0f00000000;"
+        "  setp.eq.u32 %p1, %r12, 0;"
+        "  @%p1 mul.wide.u32 %rd10, %r13, 4;"
+        "  @%p1 add.s64 %rd10, %rd9, %rd10;"
+        "  @%p1 ld.global.f32 %f1, [%rd10];"
+        "  sub.u32 %r16, %r12, 1; mov.u32 %r17, 0;"
+        "  shl.b32 %r18, %r13, 2; add.u32 %r18, %r9, %r18;"
+        "  shl.b32 %r19, %r5, 2;"
+        "IBS_JL:"
+        "  setp.ge.u32 %p2, %r17, %r12; @%p2 bra IBS_JG;"
+        "  shl.b32 %r20, %r16, 2; add.u32 %r20, %r25, %r20; ld.shared.f32 %f2, [%r20]; ld.shared.f32 %f3, [%r18];"
+        "  mul.rn.f32 %f2, %f2, %f3; add.rn.f32 %f1, %f1, %f2;"
+        "  sub.u32 %r21, %r2, %r17; sub.u32 %r21, %r21, 2; add.u32 %r16, %r16, %r21;"
+        "  add.u32 %r18, %r18, %r19; add.u32 %r17, %r17, 1; bra IBS_JL;"
+        "IBS_JG:"
+        "  mul.lo.u32 %r22, %r12, %r2; add.u32 %r23, %r12, 1; mul.lo.u32 %r23, %r23, %r12; shr.u32 %r23, %r23, 1; sub.u32 %r22, %r22, %r23;"
+        "  add.u32 %r17, %r12, 1; add.u32 %r18, %r18, %r19;"
+        "IBS_JG2:"
+        "  setp.ge.u32 %p2, %r17, %r2; @%p2 bra IBS_ST;"
+        "  shl.b32 %r20, %r22, 2; add.u32 %r20, %r25, %r20; ld.shared.f32 %f2, [%r20]; ld.shared.f32 %f3, [%r18];"
+        "  mul.rn.f32 %f2, %f2, %f3; add.rn.f32 %f1, %f1, %f2;"
+        "  add.u32 %r22, %r22, 1; add.u32 %r18, %r18, %r19; add.u32 %r17, %r17, 1; bra IBS_JG2;"
+        "IBS_ST:"
+        "  @%p1 mad.lo.s64 %rd11, %rd6, %rd5, 0;"
+        "  @!%p1 mul.lo.s64 %rd11, %rd3, %rd5;"
+        "  @!%p1 mad.lo.s64 %rd12, %rd6, %rd4, 0;"
+        "  @!%p1 cvt.u64.u32 %rd14, %r12;"
+        "  @!%p1 add.s64 %rd12, %rd12, %rd14;"
+        "  @!%p1 sub.s64 %rd12, %rd12, 1;"
+        "  @!%p1 mad.lo.s64 %rd11, %rd12, %rd5, %rd11;"
+        "  cvt.u64.u32 %rd15, %r13; add.s64 %rd11, %rd11, %rd15; shl.b64 %rd11, %rd11, 2; add.s64 %rd11, %rd2, %rd11;"
+        "  st.global.f32 [%rd11], %f1;"
+        "  add.u32 %r11, %r11, %r8; bra IBS_E;"
+        "IBS_END: ret;"
+        "}"
+        "")))
+
+  ;; Appends alien_pr_interact_fwd_smem and alien_pr_interact_bwd_smem.
+  (def push-pr-interact-smem! ((sb !strbuf)) -> !strbuf
+    (push-pr-interact-bwd-smem! (push-pr-interact-fwd-smem! sb))))

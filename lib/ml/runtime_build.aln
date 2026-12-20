@@ -6,7 +6,7 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into)
 
   ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
   (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
@@ -265,40 +265,113 @@
         t
         (progn (sys-unlink tmp) nil))))
 
-  ;; Canonicalizes an existing directory path using POSIX `cd -P && pwd -P` (Linux + macOS /var -> /private/var).
-  (def- canon-dir-posix ((dir str)) -> (? str) !exec
-    (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" "cd -P -- \"$1\" && pwd -P" "--" dir) ""))
-           (out (s/trim (at r 1))))
-      (if (and (fx= (at r 0) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil)))
+  ;; Scans backward past trailing '/' while preserving root "/" so slicing runs once in O(N).
+  (def- strip-trailing-slashes-go ((p str) (n i64)) -> str
+    (cond
+      ((and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+       (strip-trailing-slashes-go p (fx- n 1)))
+      ((fx= n (len p)) p)
+      (t (sub p 0 n))))
+
+  ;; Strips trailing '/' characters while preserving root "/" so sys-lstat never follows a trailing-slash symlink.
+  (def- strip-trailing-slashes ((p str)) -> str
+    (strip-trailing-slashes-go p (len p)))
+
+  ;; Verifies every existing ancestor component of dir is a real non-symlink directory (refuses symlinked ancestors).
+  (def- check-dir-ancestors-p ((dir str)) -> bool !fs-ro
+    (let ((d (strip-trailing-slashes dir)))
+      (if (or (fx= (len d) 0) (equal d ".") (equal d "/"))
+        t
+        (let ((ls (sys-lstat d)))
+          (if (or (null ls) (not (pairp ls)) (not (fx= (fxand (nth 2 ls) 61440) 16384)))
+            nil
+            (let ((parent (sh/dirname d)))
+              (if (or (equal parent d) (equal parent ".") (equal parent "/"))
+                t
+                (check-dir-ancestors-p parent))))))))
+
+  ;; Removes a single trailing LF from `pwd -P` output without trimming significant whitespace in directory names.
+  (def- strip-one-trailing-nl ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+  ;; Resolves an existing directory to its physical POSIX `pwd -P` path (immune to CDPATH, rejects empty input).
+  (def- resolve-physical-dir ((dir str)) -> (? str) !exec
+    (if (fx= (len dir) 0)
+      nil
+      (let* ((op (if (fx= (byte dir 0) 47) dir (cat "./" dir)))
+             (r (sh/exec-cmd (list "/bin/sh" "-c" "CDPATH= cd -P -- \"$1\" >/dev/null && pwd -P" "--" op) ""))
+             (out (strip-one-trailing-nl (at r 1))))
+        (if (and (fx= (at r 0) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil))))
+
+  ;; Verifies dir and all its ancestor components are real non-symlink directories and returns its canonical path.
+  (def- canon-dir-posix ((dir str)) -> (? str) (!fs-ro !exec)
+    (if (or (fx= (len dir) 0) (not (check-dir-ancestors-p dir))) nil (resolve-physical-dir dir)))
+
+  ;; Verifies every emitted .h overlay inside dir is a regular non-symlink file.
+  (def- overlay-headers-regular-p ((dir str) (names (list str))) -> bool !fs-ro
+    (cond
+      ((null names) t)
+      ((s/ends-with (car names) ".h")
+       (let ((ls (sys-lstat (sh/path-join dir (car names)))))
+         (if (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))
+           (overlay-headers-regular-p dir (cdr names))
+           nil)))
+      (t (overlay-headers-regular-p dir (cdr names)))))
+
+  ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
+  ;; Returns (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<canon-dir>")) or (cons 'err msg).
+  (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let* ((src-dir (sh/path-join repo-root "ext/ml"))
+           (emit-script (sh/path-join (sh/path-join src-dir "kernels") "emit_ml_ptx.aln")))
+      (if (not (sh/file-p emit-script))
+        (cons 'err (cat "emit-ptx-overlays: missing Pure-Alien PTX emitter: " emit-script))
+        (let ((ar (find-alien-run repo-root)))
+          (if (null ar)
+            (cons 'err "emit-ptx-overlays: alien-run not found for Pure-Alien PTX overlay emission")
+            (let ((ptx-dir (canon-dir-posix out-dir)))
+              (if (null ptx-dir)
+                (cons 'err (cat "emit-ptx-overlays: out-dir missing, symlinked, or invalid: " out-dir))
+                (let* ((lib-dir (sh/path-join repo-root "lib"))
+                       (argv (if (or (fx= (len only) 0) (equal only "all"))
+                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
+                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir "--only" only)))
+                       (res (sh/exec-env (list (cons "TMPDIR" ptx-dir)) argv "")))
+                  (cond
+                    ((not (fx= (at res 0) 0))
+                     (cons 'err (cat "emit-ptx-overlays: emit_ml_ptx.aln failed: " (at res 2))))
+                    ((overlay-headers-regular-p ptx-dir (sys-readdir ptx-dir))
+                     (cons 'ok (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir))))
+                    (t
+                     (cons 'err (cat "emit-ptx-overlays: symlinked or non-regular overlay header in " ptx-dir))))))))))))
+
+  ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into a canonicalized private temp dir.
+  ;; Resolves the freshly created private temp dir physically so symlinked system TMPDIR roots (e.g. macOS
+  ;; /var -> /private/var) work cleanly while caller-provided out-dir paths remain strictly symlink-free.
+  ;; Returns (cons 'ok (cons ptx-dir (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-I<ptx-dir>"))) or (cons 'err msg).
+  (def emit-ptx-overlays ((repo-root str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_ptx_")))
+      (if (not (stringp raw-dir))
+        (cons 'err "emit-ptx-overlays: mktemp-dir failed for Pure-Alien PTX overlays")
+        (let* ((ls (sys-lstat (strip-trailing-slashes raw-dir)))
+               (leaf-ok (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384)))
+               (ptx-dir (if leaf-ok (resolve-physical-dir raw-dir) nil)))
+          (if (null ptx-dir)
+            (progn (sh/rm-rf raw-dir) (cons 'err (cat "emit-ptx-overlays: failed canonicalizing temp dir: " raw-dir)))
+            (let ((r (emit-ptx-overlays-into repo-root ptx-dir only)))
+              (if (eq (car r) 'ok)
+                (cons 'ok (cons ptx-dir (cdr r)))
+                (progn (sh/rm-rf ptx-dir) r))))))))
 
   ;; Emits Pure-Alien PTX overlays into a canonicalized private temp directory when enabled,
   ;; failing closed when the emitter script, alien-run, or temp dir is missing.
-  (def- prepare-ptx-overlays ((repo-root str) (src-dir str) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+  (def prepare-ptx-overlays ((repo-root str) (src-dir str) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (if (not gen-ptx-p)
       (cons 'ok (cons nil nil))
-      (let ((emit-script (sh/path-join (sh/path-join src-dir "kernels") "emit_ml_ptx.aln")))
-        (if (not (sh/file-p emit-script))
-          (cons 'err (cat "rt-build-daemon: missing Pure-Alien PTX emitter: " emit-script
-                          " (set ALIEN_ML_NO_GEN_PTX=1 to opt out)"))
-          (let ((ar (find-alien-run repo-root)))
-            (if (null ar)
-              (cons 'err "rt-build-daemon: alien-run not found for Pure-Alien PTX overlay emission (set ALIEN_ML_NO_GEN_PTX=1 to opt out)")
-              (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_ptx_")))
-                (if (not (stringp raw-dir))
-                  (cons 'err "rt-build-daemon: mktemp-dir failed for Pure-Alien PTX overlays")
-                  (let ((ptx-dir (canon-dir-posix raw-dir)))
-                    (if (null ptx-dir)
-                      (progn
-                        (sh/rm-rf raw-dir)
-                        (cons 'err (cat "rt-build-daemon: failed canonicalizing temp dir: " raw-dir)))
-                      (let* ((lib-dir (sh/path-join repo-root "lib"))
-                             (res (sh/exec-env (list (cons "TMPDIR" ptx-dir))
-                                               (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir) "")))
-                        (if (fx= (at res 0) 0)
-                          (cons 'ok (cons ptx-dir (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir))))
-                          (progn
-                            (sh/rm-rf ptx-dir)
-                            (cons 'err (cat "rt-build-daemon: emit_ml_ptx.aln failed: " (at res 2))))))))))))))))
+      (let ((r (emit-ptx-overlays repo-root "all")))
+        (if (eq (car r) 'ok)
+          r
+          (cons 'err (cat "rt-build-daemon: " (str (cdr r)) " (set ALIEN_ML_NO_GEN_PTX=1 to opt out)"))))))
 
   ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
   (def- file-sha256-hex ((path str)) -> str !fs-ro

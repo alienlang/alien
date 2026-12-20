@@ -845,11 +845,15 @@
 
 ;; R3/R7/R9 white-box checks plus real ptxas assembly of the half PTX module.
 (def- test-whitebox! ((tmpdir str) (cc str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmpdir "probe.c"))
+  (let* ((ov (rb/emit-ptx-overlays-into "." tmpdir "all"))
+         (_ov (assert-true (cat "emit Pure-Alien PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (src (sh/path-join tmpdir "probe.c"))
          (bin (sh/path-join tmpdir "probe"))
          (_w (write-file src (harness-src)))
          (_b (build-variant! "probe harness"
-                             (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm")
+                             (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra")
+                                     (cdr ov)
+                                     (list "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm"))
                              bin))
          (spread (strx/split-lines (harness! bin "spread")))
          (isa (int-fields (car (strx/split-lines (harness! bin "isa")))))
@@ -983,7 +987,10 @@
          (cc (if (null gcc) (error "gcc not found (required for the C11 daemon builds)") gcc))
          (asan-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
          (tsan-cc (rb/san-cc-for (list "-fsanitize=thread") tmpdir))
-         (flags (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+         (ov (rb/emit-ptx-overlays-into "." tmpdir "all"))
+         (_ov (assert-true (cat "emit Pure-Alien PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (flags (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                        (cdr ov)))
          (b-native (build-variant! "gcc -O3 -march=native"
                                    (append (cons cc (cons "-O3" (cons "-march=native" flags)))
                                            (list "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmpdir "rt_native") "-pthread" "-ldl" "-lm"))

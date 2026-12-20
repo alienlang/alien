@@ -2682,10 +2682,34 @@
                    t30))
             (t32 (if (or all-p (equal section "train"))
                    (run-train-host repo-dir alien t31)
-                   t31)))
+                   t31))
+            (t33 (if (or all-p (equal section "pure_gpu"))
+                   (run-pure-gpu repo-dir t32)
+                   t32)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t32)
-         t32)))))
+         (run-cli repo-dir alien tmp-dir t33)
+         t33)))))
+
+;; Run Pure-Alien GPU Wave 1B CPU regressions: M31 lint gate fixtures, Unicode 16.0 table generator parity,
+;; and AlienFSM smoke + adversarial ABI + 3-layer differential fuzz suite (in an isolated temp BUILD_DIR).
+(def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir
+      "Pure-Alien GPU enforcement lint gate & PTX retirement manifest (m31_pure_aln_gpu_lint_test)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m31_pure_aln_gpu_lint_test.aln")
+      nil
+      "M31_PURE_ALN_GPU_LINT_OK")
+    (run-marker-check repo-dir
+      "Pure-Alien diffusion Unicode 16.0 table generator byte-parity check (gen_unicode_tables.aln --check)"
+      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/diffusion/gen_unicode_tables.aln" "--check")
+      nil
+      "diff_unicode_tables.aln is up to date")
+    (run-marker-check repo-dir
+      "Pure-Alien AlienFSM smoke, adversarial ABI & 3-layer differential fuzz suite (ext/ml/fsm)"
+      (list "/bin/sh" "-c"
+            "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
+      nil
+      "DIFFERENTIAL FUZZING COMPLETE")))
 
 ;; Run AlienTrain-GPU host whitebox, Pure-Alien control-plane tests, and ext/ml pinned async DMA mock tests.
 (def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
@@ -2721,13 +2745,13 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|cpu|serve|train|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [all|cpu|serve|train|pure_gpu|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
 
-;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve + train).
+;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve + train + pure_gpu).
 (def- cpu-ml-sections ((fast bool)) -> (list str)
   (if fast
-    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4" "serve" "train")
-    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8" "serve" "train")))
+    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4" "serve" "train" "pure_gpu")
+    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8" "serve" "train" "pure_gpu")))
 
 ;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode rest err).
 ;; jobs=0 means unspecified; fast-mode is 'fast, 'full, or 'default.
@@ -2752,7 +2776,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "serve" "train" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
+         (valid-sections (list "all" "cpu" "serve" "train" "pure_gpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))

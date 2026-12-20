@@ -1,0 +1,944 @@
+;;; ext/ml/fsm/tests/fuzz_100k.aln -- 100,000+ Two-Layer Independent Differential Fuzzing Suite for AlienFSM.
+;;; Directly exercises libalien_fsm.so over its C99 ABI (zero Python!):
+;;;   Layer 1 (20,000+ checks): Independent Pure-Alien Operational DPDA Bitmask Oracle
+;;;                             (every bit of fill_bitmask + fill_bitmask_u32, cold vs warm Delta Cache, sp == D).
+;;;   Layer 2 (55,000+ checks): Independent Source-Language Oracles
+;;;                             (lib/jsonschema Draft 2020-12 + fail-closed -4, RFC 3629 UTF-8 split tokens,
+;;;                              lib/regex full-match standalone regex & SQL EBNF).
+;;;   Layer 3 (30,000+ checks): Speculative Draft-Tree (N=0..256, dirty buffers, exact mask parity),
+;;;                             >4,500-token Ring-Buffer Wraparound + Horizon Rollback (-7),
+;;;                             C-ABI Adversarial Fuzz (odd u32 vocabs V=1,33,50257 with guard bytes,
+;;;                             misalignment, aliasing, undersized arenas, atomic commit failure).
+
+(module main
+  (import adv_abi :as A)
+  (import fsm_test_util :as U)
+  (import result :as res)
+  (import jsonschema :as js)
+  (import regex :as rx)
+  (import unicode :as uc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic 32-bit LCG PRNG (fits cleanly in 61-bit signed fixnums)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Advances PRNG state via LCG mod 2^32 (zero overflow in 61-bit fixnums).
+  (def- rng-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+  ;; Returns uniform integer in `[0, n)` derived from high bits of PRNG state `st`.
+  (def- rng-mod ((st i64) (n i64)) -> i64
+    (if (fx<= n 1) 0 (fxmod (fxshr st 8) n)))
+
+  ;; Returns integer in `[0, 100)` derived from high bits of PRNG state `st`.
+  (def- rng-pct ((st i64)) -> i64
+    (fxmod (fxshr st 8) 100))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Independent Pure-Alien Operational DPDA Oracle (decodes CompiledGrammarMem)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Independent view of CompiledGrammar header fields and vocab metadata.
+  (struct DpdaOracle
+    (gp int)
+    (v i64)
+    (nr i64)
+    (ns i64)
+    (k i64)
+    (pmax i64)
+    (o-b2c i64)
+    (o-rs i64)
+    (o-rb i64)
+    (o-acc i64)
+    (o-tr i64)
+    (tokens (pvec str))
+    (eos-id i64)
+    (spec-id i64)
+    (max-depth i64))
+
+  ;; Operational DPDA configuration: active rule `r`, state `s`, packed `(fr << 16 | fs)` stack, depth, and `term`.
+  (struct DpdaCfg (r i64) (s i64) (stk (list i64)) (depth i64) (term bool))
+
+  ;; Decodes CompiledGrammar header offsets into an independent `DpdaOracle`.
+  (def- make-oracle ((gp int) (vi U/VocabInfo) (max-d i64)) -> DpdaOracle !ffi
+    (make-dpdaoracle
+      gp
+      (ffi-read-i64-fx gp 24)
+      (ffi-read-i64-fx gp 48)
+      (ffi-read-i64-fx gp 56)
+      (ffi-read-i64-fx gp 64)
+      (ffi-read-i64-fx gp 72)
+      (ffi-read-i64-fx gp 96)
+      (ffi-read-i64-fx gp 104)
+      (ffi-read-i64-fx gp 112)
+      (ffi-read-i64-fx gp 136)
+      (ffi-read-i64-fx gp 144)
+      (U/vocabinfo-tokens vi)
+      (U/vocabinfo-eos vi)
+      (U/vocabinfo-spec vi)
+      max-d))
+
+  ;; Reads start state of rule `r` from `CompiledGrammar`.
+  (def- oracle-rstart ((o DpdaOracle) (r i64)) -> i64 !ffi
+    (ffi-read-i32 (dpdaoracle-gp o) (fx+ (dpdaoracle-o-rs o) (fxshl r 2))))
+
+  ;; Reads state base offset of rule `r` from `CompiledGrammar`.
+  (def- oracle-rbase ((o DpdaOracle) (r i64)) -> i64 !ffi
+    (ffi-read-i32 (dpdaoracle-gp o) (fx+ (dpdaoracle-o-rb o) (fxshl r 2))))
+
+  ;; True iff `(r, s)` is an accepting state in `CompiledGrammar`.
+  (def- oracle-is-acc? ((o DpdaOracle) (r i64) (s i64)) -> bool !ffi
+    (not (fx= (ffi-read-u8 (dpdaoracle-gp o) (fx+ (dpdaoracle-o-acc o) (fx+ (oracle-rbase o r) s))) 0)))
+
+  ;; True iff every frame on stack `stk` is accepting.
+  (def- oracle-stk-eof? ((o DpdaOracle) (stk (list i64))) -> bool !ffi
+    (if (null stk)
+      t
+      (let* ((fr-pack (car stk))
+             (fr (fxshr fr-pack 16))
+             (fs (fxand fr-pack 65535)))
+        (if (oracle-is-acc? o fr fs) (oracle-stk-eof? o (cdr stk)) nil))))
+
+  ;; True iff configuration `(r, s, stk)` may terminate at EOS.
+  (def- oracle-can-eof? ((o DpdaOracle) (r i64) (s i64) (stk (list i64))) -> bool !ffi
+    (and (oracle-is-acc? o r s) (oracle-stk-eof? o stk)))
+
+  ;; Steps one input byte `bv` on the independent operational DPDA; returns `(? DpdaCfg)`.
+  (def- oracle-step-byte-go ((o DpdaOracle) (r i64) (s i64) (stk (list i64)) (d i64) (bv i64) (fuel i64)) -> (? DpdaCfg) !ffi
+    (if (fx<= fuel 0)
+      nil
+      (let* ((gp (dpdaoracle-gp o))
+             (cls (ffi-read-u8 gp (fx+ (dpdaoracle-o-b2c o) bv)))
+             (gstate (fx+ (oracle-rbase o r) s))
+             (act (ffi-read-u32 gp (fx+ (dpdaoracle-o-tr o) (fxshl (fx+ (fx* gstate (dpdaoracle-k o)) cls) 2))))
+             (op (fxand (fxshr act 29) 7)))
+        (cond
+          ((fx= op 1) (make-dpdacfg r (fxand act 65535) stk d nil))
+          ((fx= op 0) nil)
+          ((fx= op 2)
+           (if (fx>= d (dpdaoracle-max-depth o))
+             nil
+             (let* ((ret-pack (fxor (fxshl r 16) (fxand act 65535)))
+                    (tr (fxand (fxshr act 16) 8191)))
+               (oracle-step-byte-go o tr (oracle-rstart o tr) (cons ret-pack stk) (fx+ d 1) bv (fx- fuel 1)))))
+          ((fx= op 3)
+           (if (fx>= d (dpdaoracle-max-depth o))
+             nil
+             (let* ((ret-pack (fxor (fxshl r 16) (fxand act 65535)))
+                    (tr (fxand (fxshr act 16) 8191)))
+               (make-dpdacfg tr (oracle-rstart o tr) (cons ret-pack stk) (fx+ d 1) nil))))
+          ((fx= op 4)
+           (if (null stk)
+             nil
+             (let* ((top (car stk))
+                    (fr (fxshr top 16))
+                    (fs (fxand top 65535)))
+               (oracle-step-byte-go o fr fs (cdr stk) (fx- d 1) bv (fx- fuel 1)))))
+          (t nil)))))
+
+  ;; Steps all bytes `s[i..n)` of one normal token on the independent DPDA.
+  (def- oracle-step-bytes ((o DpdaOracle) (cfg DpdaCfg) (s str) (i i64) (n i64)) -> (? DpdaCfg) !ffi
+    (if (fx>= i n)
+      cfg
+      (let* ((fuel (fx+ (fx+ (dpdaoracle-max-depth o) (dpdaoracle-pmax o)) 1))
+             (nxt (oracle-step-byte-go o (dpdacfg-r cfg) (dpdacfg-s cfg) (dpdacfg-stk cfg) (dpdacfg-depth cfg) (byte s i) fuel)))
+        (if (null nxt) nil (oracle-step-bytes o nxt s (fx+ i 1) n)))))
+
+  ;; Steps one token `tid` on the independent operational DPDA; returns `(? DpdaCfg)`.
+  (def- oracle-step-token ((o DpdaOracle) (cfg DpdaCfg) (tid i64)) -> (? DpdaCfg) !ffi
+    (cond
+      ((or (dpdacfg-term cfg) (fx< tid 0) (fx>= tid (dpdaoracle-v o))) nil)
+      ((fx= tid (dpdaoracle-eos-id o))
+       (if (oracle-can-eof? o (dpdacfg-r cfg) (dpdacfg-s cfg) (dpdacfg-stk cfg))
+         (make-dpdacfg (dpdacfg-r cfg) (dpdacfg-s cfg) (dpdacfg-stk cfg) (dpdacfg-depth cfg) t)
+         nil))
+      ((fx= tid (dpdaoracle-spec-id o)) nil)
+      (t
+       (let* ((tb (pvec-ref (dpdaoracle-tokens o) tid))
+              (tl (len tb)))
+         (if (fx= tl 0) nil (oracle-step-bytes o cfg tb 0 tl))))))
+
+  ;; Populates expected u64 bitmask buffer `out` by independently simulating all `V` tokens.
+  (def- oracle-fill-mask-go ((o DpdaOracle) (cfg DpdaCfg) (tid i64) (v i64) (out int)) -> i64 !ffi
+    (if (fx>= tid v)
+      0
+      (progn
+        (if (not (null (oracle-step-token o cfg tid)))
+          (let* ((boff (fxshr tid 3))
+                 (cur (ffi-read-u8 out boff)))
+            (ffi-write-u8 out boff (fxor cur (fxshl 1 (fxand tid 7)))))
+          0)
+        (oracle-fill-mask-go o cfg (fx+ tid 1) v out))))
+
+  ;; Fills the `w64-bytes` output bitmask buffer with all valid next tokens from `cfg`.
+  (def- oracle-fill-mask! ((o DpdaOracle) (cfg DpdaCfg) (out int) (w64-bytes i64)) -> i64 !ffi
+    (progn
+      (ffi-zeroize! out w64-bytes)
+      (oracle-fill-mask-go o cfg 0 (dpdaoracle-v o) out)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tricky Fuzz Vocabulary Builder (matches fuzz_100k.py verbatim)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends all 256 single-byte tokens into `acc`.
+  (def- push-bytes-0-255 ((i i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i 256) acc (push-bytes-0-255 (fx+ i 1) (pvec-push acc (U/byte-str1 i)))))
+
+  ;; Appends a list of strings into `acc`.
+  (def- push-list ((xs (list str)) (acc (pvec str))) -> (pvec str)
+    (if (null xs) acc (push-list (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Builds tricky BPE fuzz vocab packed with empty token, compound JSON/SQL/braces, split & invalid UTF-8, EOS & spec.
+  (def- build-tricky-vocab () -> U/VocabInfo (!io !ffi)
+    (let* ((p0 (push-bytes-0-255 0 (pvec-empty)))
+           (tricky
+             (list
+               ""
+               "{\"" "\":" "\": " "\": \"" "\", \"" "\"}" "\"}," "\"}]}" "[]" "{}"
+               "{{" "}}" "}}, {{" "}], " "[{\"" "]}]}" "[[[" "]]]"
+               "true" "false" "null" ", " ": " "value" "children" "name" "age"
+               "SELECT " " FROM " " WHERE " " LIMIT " " = " "id" "users" "123"
+               "admin" "user" "1234" "abcd"
+               ;; Split UTF-8 + fused JSON delimiters
+               (U/byte-str2 240 159)
+               (U/byte-str2 152 128)
+               (U/byte-str3 152 128 34)
+               (cat (U/byte-str2 152 128) "\", ")
+               (U/byte-str4 240 159 152 128)
+               (U/byte-str2 228 184)
+               (U/byte-str1 173)
+               (U/byte-str2 173 34)
+               (U/byte-str1 195)
+               (U/byte-str1 169)
+               (U/byte-str2 169 34)
+               ;; Invalid UTF-8 (overlong, surrogate, >U+10FFFF)
+               (U/byte-str2 192 175)
+               (U/byte-str3 224 128 128)
+               (U/byte-str3 237 160 128)
+               (U/byte-str3 237 191 191)
+               (U/byte-str4 240 128 128 128)
+               (U/byte-str4 244 144 128 128)
+               ;; Line terminators for regex `.` test (U+2028, U+2029, \r\n, NBSP)
+               (U/byte-str3 226 128 168)
+               (U/byte-str3 226 128 169)
+               (U/byte-str2 13 10)
+               (U/byte-str2 194 160)))
+           (p1 (push-list tricky p0))
+           (eos-id (pvec-len p1))
+           (p2 (pvec-push p1 "<|eos|>"))
+           (spec-id (pvec-len p2))
+           (p3 (pvec-push p2 "<|spec|>")))
+      (U/make-vocab-arena p3 (list eos-id) (list spec-id))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layer 1: Independent Operational DPDA Bitmask Oracle (20,000+ checks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs up to 28 steps in one Layer 1 episode; returns `(checks . (taken . rng))`.
+  (def- layer1-steps ((mp int) (o DpdaOracle) (cfg DpdaCfg) (m64 int) (m32 int) (exp int)
+                      (w64 i64) (w32 i64) (step i64) (taken i64) (checks i64) (rng i64)) -> (pair i64 (pair i64 i64)) (!io !ffi)
+    (if (fx>= step 28)
+      (cons checks (cons taken rng))
+      (let* ((rc64 (A/fsm-fill-mask64 mp m64 w64))
+             (rc32 (A/fsm-fill-mask32 mp m32 w32))
+             (w64-bytes (fxshl w64 3))
+             (w32-bytes (fxshl w32 2)))
+        (A/assert-eq-i64 "L1 rc64==rc32" rc64 rc32)
+        (oracle-fill-mask! o cfg exp w64-bytes)
+        (A/assert-true (U/mask-bytes-eq? m64 exp w64-bytes) "L1 BIT MISMATCH vs independent DPDA oracle")
+        (A/assert-true (U/mask-bytes-eq? m32 exp w32-bytes) "L1 u32 vs u64 mask mismatch")
+        (let* ((leg (U/collect-legal-tokens exp (dpdaoracle-v o)))
+               (nleg (pvec-len leg))
+               (checks1 (fx+ checks 1)))
+          (if (fx= nleg 0)
+            (progn
+              (A/assert-true (or (fx= rc64 1) (fx= rc64 2)) "L1 empty mask rc not 1/2")
+              (cons checks1 (cons taken rng)))
+            (let* ((_rc0 (A/assert-eq-i64 "L1 non-empty rc" rc64 0))
+                   (rng1 (rng-next rng))
+                   (pick (pvec-ref leg (rng-mod rng1 nleg)))
+                   (_acc (A/assert-eq-i64 "L1 accept legal" (A/fsm-accept-tok mp pick) 0))
+                   (ncfg (oracle-step-token o cfg pick)))
+              (cond
+                ((null ncfg) (error "L1 oracle rejected accepted token"))
+                ((dpdacfg-term ncfg) (cons checks1 (cons (fx+ taken 1) rng1)))
+                (t
+                 (layer1-steps mp o ncfg m64 m32 exp w64 w32 (fx+ step 1) (fx+ taken 1) checks1 rng1)))))))))
+
+  ;; Runs `episodes` episodes for one `(grammar, max_d)` pair alternating cold reset and warm rollback.
+  (def- layer1-episodes ((mp int) (o DpdaOracle) (m64 int) (m32 int) (exp int)
+                         (w64 i64) (w32 i64) (ep i64) (max-ep i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ep max-ep)
+      (cons checks rng)
+      (progn
+        (if (or (fx= ep 0) (fx= (fxmod ep 5) 0))
+          (A/assert-eq-i64 "L1 reset" (A/fsm-matcher-reset mp) 0)
+          0)
+        (let* ((cfg0 (make-dpdacfg 0 (oracle-rstart o 0) nil 0 nil))
+               (r (layer1-steps mp o cfg0 m64 m32 exp w64 w32 0 0 checks rng))
+               (checks1 (car r))
+               (taken (car (cdr r)))
+               (rng1 (cdr (cdr r))))
+          (if (fx> taken 0) (A/assert-eq-i64 "L1 rollback" (A/fsm-rollback mp taken) 0) 0)
+          (layer1-episodes mp o m64 m32 exp w64 w32 (fx+ ep 1) max-ep checks1 rng1)))))
+
+  ;; Sweeps `max_d` list `(128, 5, 3)` for a single compiled grammar.
+  (def- layer1-depths ((vi U/VocabInfo) (gp int) (gsz i64) (ds (list i64))
+                       (m64 int) (m32 int) (exp int) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (null ds)
+      (cons checks rng)
+      (let* ((md (car ds))
+             (msz (A/fsm-matcher-size md))
+             (mbuf (A/alloc-aligned64 msz))
+             (mp (car (cdr mbuf)))
+             (vp (U/vocabinfo-vp vi))
+             (w64 (U/vocabinfo-w64 vi))
+             (w32 (U/vocabinfo-w32 vi))
+             (o (make-oracle gp vi md))
+             (eps (if (fx= md 128) 180 90)))
+        (A/assert-eq-i64 "L1 matcher_init" (A/fsm-matcher-init mp msz vp gp gsz md) 0)
+        (let ((r (layer1-episodes mp o m64 m32 exp w64 w32 0 eps checks rng)))
+          (A/fsm-free-aligned mbuf)
+          (layer1-depths vi gp gsz (cdr ds) m64 m32 exp (car r) (cdr r))))))
+
+  ;; Compiles one Layer 1 grammar `(kind . spec)` and runs all depth sweeps.
+  (def- layer1-one-gram ((vi U/VocabInfo) (kind i64) (spec str) (m64 int) (m32 int) (exp int)
+                         (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (r (cond
+                ((fx= kind 0) (A/fsm-compile-json vp spec 0))
+                ((fx= kind 1) (A/fsm-compile-regex vp spec 0))
+                (t (A/fsm-compile-ebnf vp spec 0))))
+           (gsz (car r))
+           (gp (car (cdr (cdr r)))))
+      (A/assert-true (fx> gsz 0) "L1 grammar compile failed")
+      (let ((res (layer1-depths vi gp gsz (list 128 5 3) m64 m32 exp checks rng)))
+        (A/fsm-free-aligned (cdr r))
+        res)))
+
+  ;; Runs all 4 Layer 1 grammars against the independent operational DPDA oracle.
+  (def- run-layer1 ((vi U/VocabInfo) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((w64-bytes (fxshl (U/vocabinfo-w64 vi) 3))
+           (w32-bytes (fxshl (U/vocabinfo-w32 vi) 2))
+           (m64 (ffi-alloc-buf w64-bytes))
+           (m32 (ffi-alloc-buf w32-bytes))
+           (exp (ffi-alloc-buf w64-bytes))
+           (g1 "{\"$defs\":{\"n\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\",\"minimum\":-50,\"maximum\":50},\"s\":{\"type\":\"string\"},\"c\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/n\"}}},\"required\":[\"v\",\"c\"],\"additionalProperties\":false}},\"$ref\":\"#/$defs/n\"}")
+           (g2 "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4},\"b\":{\"type\":\"boolean\"},\"c\":{\"type\":\"string\",\"enum\":[\"admin\",\"user\"]}},\"required\":[\"a\"],\"additionalProperties\":false}")
+           (g3 "root ::= \"SELECT \" cols \" FROM \" ident (\" WHERE \" cond)? (\" LIMIT \" num)?\ncols ::= ident (\", \" ident)*\ncond ::= ident \" = \" num\nident ::= [a-z][a-z0-9_]*\nnum ::= [0-9]+\n")
+           (g4 "[a-z]+-[0-9]{1,3}(-[a-z]{2})?")
+           (r1 (layer1-one-gram vi 0 g1 m64 m32 exp 0 rng))
+           (r2 (layer1-one-gram vi 0 g2 m64 m32 exp (car r1) (cdr r1)))
+           (r3 (layer1-one-gram vi 2 g3 m64 m32 exp (car r2) (cdr r2)))
+           (r4 (layer1-one-gram vi 1 g4 m64 m32 exp (car r3) (cdr r3))))
+      (ffi-free-buf m64 w64-bytes)
+      (ffi-free-buf m32 w32-bytes)
+      (ffi-free-buf exp w64-bytes)
+      (print (cat "[Layer 1] Independent Operational DPDA Bitmask Oracle: " (str (car r4)) " full-vocab bitmask checks PASSED (0 divergences)!"))
+      r4))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layer 2: Independent Source-Language Oracles (55,000+ checks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks every schema in `xs` is rejected fail-closed with ERR_SYNTAX (-4).
+  (def- check-fail-closed-schemas ((vp int) (xs (list str)) (cnt i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      cnt
+      (progn
+        (A/assert-reject-syntax vp 0 (car xs) 0 "L2A fail-closed schema")
+        (check-fail-closed-schemas vp (cdr xs) (fx+ cnt 1)))))
+
+  ;; Runs one Layer 2B JSON Schema constrained decoding episode (up to 45 steps) and validates output at EOS.
+  (def- l2b-episode ((vi U/VocabInfo) (mp int) (mask int) (oracle js/JsSchema) (label str)
+                     (step i64) (sb !strbuf) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= step 45)
+      (progn (strbuf-to-str sb) (cons checks rng))
+      (let* ((w64 (U/vocabinfo-w64 vi))
+             (v (U/vocabinfo-v vi))
+             (eos-id (U/vocabinfo-eos vi))
+             (_rc (A/assert-eq-i64 "L2B mask" (A/fsm-fill-mask64 mp mask w64) 0))
+             (leg (U/collect-legal-tokens mask v))
+             (nleg (pvec-len leg))
+             (checks1 (fx+ checks 1))
+             (rng1 (rng-next rng))
+             (has-eos (fx= (U/mask-bit mask eos-id) 1))
+             (pick (if (and has-eos (or (fx> step 15) (fx< (rng-pct rng1) 30)))
+                     eos-id
+                     (pvec-ref leg (rng-mod rng1 nleg)))))
+        (A/assert-eq-i64 "L2B accept" (A/fsm-accept-tok mp pick) 0)
+        (if (fx= pick eos-id)
+          (let ((doc (strbuf-to-str sb)))
+            (A/assert-true (uc/utf8-valid? doc) (cat "L2B invalid UTF-8: " label))
+            (U/validate-doc-with-oracle! oracle doc label)
+            (cons checks1 rng1))
+          (l2b-episode vi mp mask oracle label (fx+ step 1)
+                       (strbuf-push-str! sb (pvec-ref (U/vocabinfo-tokens vi) pick))
+                       checks1 rng1)))))
+
+  ;; Runs `max-ep` constrained decoding episodes for one JSON Schema against lib/jsonschema oracle.
+  (def- l2b-schema-loop ((vi U/VocabInfo) (mp int) (mask int) (oracle js/JsSchema) (label str)
+                         (ep i64) (max-ep i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ep max-ep)
+      (cons checks rng)
+      (progn
+        (A/assert-eq-i64 "L2B reset" (A/fsm-matcher-reset mp) 0)
+        (let ((r (l2b-episode vi mp mask oracle label 0 (strbuf-new 128) checks rng)))
+          (l2b-schema-loop vi mp mask oracle label (fx+ ep 1) max-ep (car r) (cdr r))))))
+
+  ;; Compiles and fuzzes all JSON schemas in `xs` (300 episodes each).
+  (def- l2b-all-schemas ((vi U/VocabInfo) (mp int) (msz i64) (mask int) (xs (list str))
+                         (idx i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (null xs)
+      (cons checks rng)
+      (let* ((sch (car xs))
+             (lbl (cat "L2B-sch-" (str idx)))
+             (vp (U/vocabinfo-vp vi))
+             (r (A/fsm-compile-json vp sch 0))
+             (gsz (car r))
+             (gp (car (cdr (cdr r))))
+             (oracle (U/compile-schema-oracle sch lbl)))
+        (A/assert-true (fx> gsz 0) (cat lbl " compile failed"))
+        (A/assert-eq-i64 (cat lbl " init") (A/fsm-matcher-init mp msz vp gp gsz 32) 0)
+        (let ((res (l2b-schema-loop vi mp mask oracle lbl 0 300 checks rng)))
+          (A/fsm-free-aligned (cdr r))
+          (l2b-all-schemas vi mp msz mask (cdr xs) (fx+ idx 1) (car res) (cdr res))))))
+
+  ;; Feeds every byte of `s` as single-byte tokens, asserting accept == 0; returns count fed.
+  (def- feed-valid-bytes ((mp int) (s str) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      n
+      (progn
+        (A/assert-eq-i64 "L2C valid utf8 byte" (A/fsm-accept-tok mp (byte s i)) 0)
+        (feed-valid-bytes mp s (fx+ i 1) n))))
+
+  ;; Feeds bytes of an invalid/truncated UTF-8 sample; returns t iff all bytes were accepted as prefix.
+  (def- try-feed-bytes ((mp int) (s str) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (A/fsm-accept-tok mp (byte s i)) 0)
+       (try-feed-bytes mp s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Layer 2C: 1,500 iterations of RFC 3629 multi-byte UTF-8 valid/invalid split-token exactness fuzz.
+  (def- l2c-utf8-loop ((mp int) (eos-id i64) (valid-xs (pvec str)) (invalid-xs (pvec str))
+                       (iter i64) (max-iter i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= iter max-iter)
+      (cons checks rng)
+      (let* ((rng1 (rng-next rng))
+             (s-ok (pvec-ref valid-xs (rng-mod rng1 (pvec-len valid-xs))))
+             (rng2 (rng-next rng1))
+             (s-bad (pvec-ref invalid-xs (rng-mod rng2 (pvec-len invalid-xs)))))
+        ;; Valid UTF-8 sequence inside JSON string must succeed + validate with lib/unicode
+        (A/assert-eq-i64 "L2C reset ok" (A/fsm-matcher-reset mp) 0)
+        (A/assert-eq-i64 "L2C open quote" (A/fsm-accept-tok mp 34) 0)
+        (let ((fed (feed-valid-bytes mp s-ok 0 (len s-ok))))
+          (A/assert-eq-i64 "L2C close quote" (A/fsm-accept-tok mp 34) 0)
+          (A/assert-eq-i64 "L2C eos" (A/fsm-accept-tok mp eos-id) 0)
+          (A/assert-true (uc/utf8-valid? s-ok) "L2C valid sample failed utf8-valid?")
+          ;; Invalid / truncated UTF-8 sequence must NEVER close quote or accept EOS
+          (A/assert-eq-i64 "L2C reset bad" (A/fsm-matcher-reset mp) 0)
+          (A/assert-eq-i64 "L2C bad open quote" (A/fsm-accept-tok mp 34) 0)
+          (if (try-feed-bytes mp s-bad 0 (len s-bad))
+            (progn
+              (A/assert-eq-i64 "L2C bad close quote" (A/fsm-accept-tok mp 34) -2)
+              (A/assert-eq-i64 "L2C bad eos" (A/fsm-accept-tok mp eos-id) -2))
+            0)
+          (l2c-utf8-loop mp eos-id valid-xs invalid-xs (fx+ iter 1) max-iter (fx+ checks (fx+ fed 3)) rng2)))))
+
+  ;; Compiles independent lib/regex oracle, aborting on compile error.
+  (def- compile-rx-oracle ((pat str)) -> rx/Regex !io
+    (match (rx/regex-compile pat)
+      ((res/Ok r) r)
+      ((res/Err e) (error (cat "lib/regex compile failed for " pat ": " e)))))
+
+  ;; Runs one Layer 2D constrained regex/SQL episode validated against independent lib/regex oracle.
+  (def- l2d-episode ((vi U/VocabInfo) (mp int) (mask int) (re rx/Regex) (max-steps i64)
+                     (eos-thresh i64) (eos-pct i64) (step i64) (sb !strbuf)
+                     (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= step max-steps)
+      (progn (strbuf-to-str sb) (cons checks rng))
+      (let* ((w64 (U/vocabinfo-w64 vi))
+             (v (U/vocabinfo-v vi))
+             (eos-id (U/vocabinfo-eos vi))
+             (_rc (A/assert-eq-i64 "L2D mask" (A/fsm-fill-mask64 mp mask w64) 0))
+             (leg (U/collect-legal-tokens mask v))
+             (nleg (pvec-len leg))
+             (rng1 (rng-next rng))
+             (has-eos (fx= (U/mask-bit mask eos-id) 1))
+             (pick (if (and has-eos (or (fx> step eos-thresh) (fx< (rng-pct rng1) eos-pct)))
+                     eos-id
+                     (pvec-ref leg (rng-mod rng1 nleg)))))
+        (A/assert-eq-i64 "L2D accept" (A/fsm-accept-tok mp pick) 0)
+        (if (fx= pick eos-id)
+          (let ((s (strbuf-to-str sb)))
+            (A/assert-true (rx/regex-full-match-p re s) (cat "L2D soundness fail: " s))
+            (cons (fx+ checks 1) rng1))
+          (l2d-episode vi mp mask re max-steps eos-thresh eos-pct (fx+ step 1)
+                       (strbuf-push-str! sb (pvec-ref (U/vocabinfo-tokens vi) pick))
+                       (fx+ checks 1) rng1)))))
+
+  ;; Runs `max-ep` constrained episodes for one regex/SQL grammar against `re`.
+  (def- l2d-ep-loop ((vi U/VocabInfo) (mp int) (mask int) (re rx/Regex) (max-steps i64)
+                     (eos-thresh i64) (eos-pct i64) (ep i64) (max-ep i64)
+                     (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= ep max-ep)
+      (cons checks rng)
+      (progn
+        (A/assert-eq-i64 "L2D reset" (A/fsm-matcher-reset mp) 0)
+        (let ((r (l2d-episode vi mp mask re max-steps eos-thresh eos-pct 0 (strbuf-new 64) checks rng)))
+          (l2d-ep-loop vi mp mask re max-steps eos-thresh eos-pct (fx+ ep 1) max-ep (car r) (cdr r))))))
+
+  ;; Asserts `a.b` rejects middle byte sequence `mid`.
+  (def- l2d-check-bad-mid ((mp int) (mid str)) -> i64 (!io !ffi)
+    (progn
+      (A/assert-eq-i64 "L2D dot reset" (A/fsm-matcher-reset mp) 0)
+      (A/assert-eq-i64 "L2D dot a" (A/fsm-accept-tok mp 97) 0)
+      (if (try-feed-bytes mp mid 0 (len mid))
+        (A/assert-eq-i64 "L2D dot reject b" (A/fsm-accept-tok mp 98) -2)
+        0)))
+
+  ;; Asserts `a.b` accepts middle byte sequence `mid` followed by `'b'` and EOS.
+  (def- l2d-check-good-mid ((mp int) (eos-id i64) (mid str)) -> i64 (!io !ffi)
+    (progn
+      (A/assert-eq-i64 "L2D dot reset good" (A/fsm-matcher-reset mp) 0)
+      (A/assert-eq-i64 "L2D dot good a" (A/fsm-accept-tok mp 97) 0)
+      (feed-valid-bytes mp mid 0 (len mid))
+      (A/assert-eq-i64 "L2D dot good b" (A/fsm-accept-tok mp 98) 0)
+      (A/assert-eq-i64 "L2D dot good eos" (A/fsm-accept-tok mp eos-id) 0)))
+
+  ;; Verifies `a.b` rejects line terminators and accepts normal ASCII/UTF-8, and rejects 5 invalid standalone regexes.
+  (def- l2d-dot-and-rejects ((vi U/VocabInfo) (mp int) (msz i64)) -> i64 (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (eos-id (U/vocabinfo-eos vi))
+           (rdot (A/fsm-compile-regex vp "a.b" 0))
+           (gsz (car rdot))
+           (gp (car (cdr (cdr rdot)))))
+      (A/assert-true (fx> gsz 0) "L2D a.b compile")
+      (A/assert-eq-i64 "L2D a.b init" (A/fsm-matcher-init mp msz vp gp gsz 16) 0)
+      ;; Bad middle bytes: \n, \r, U+2028, U+2029
+      (l2d-check-bad-mid mp (U/byte-str1 10))
+      (l2d-check-bad-mid mp (U/byte-str1 13))
+      (l2d-check-bad-mid mp (U/byte-str3 226 128 168))
+      (l2d-check-bad-mid mp (U/byte-str3 226 128 169))
+      (l2d-check-good-mid mp eos-id "x")
+      (l2d-check-good-mid mp eos-id (U/byte-str2 195 169))
+      (l2d-check-good-mid mp eos-id (U/byte-str4 240 159 152 128))
+      (A/fsm-free-aligned (cdr rdot))
+      ;; Standalone regex rejects ^, $, lookaround, \b, \u
+      (A/assert-reject-syntax vp 1 "^abc" 0 "L2D bad ^")
+      (A/assert-reject-syntax vp 1 "abc$" 0 "L2D bad $")
+      (A/assert-reject-syntax vp 1 "(?=a)a" 0 "L2D bad lookaround")
+      (A/assert-reject-syntax vp 1 "\\bword" 0 "L2D bad \\b")
+      (A/assert-reject-syntax vp 1 "\\u0041" 0 "L2D bad \\u")
+      12))
+
+  ;; Compiles standalone regex `pat` and runs 400 constrained decoding episodes against lib/regex oracle.
+  (def- l2d-run-regex-pat ((vi U/VocabInfo) (mp int) (msz i64) (mask int) (pat str)
+                           (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (r (A/fsm-compile-regex vp pat 0))
+           (gsz (car r))
+           (gp (car (cdr (cdr r))))
+           (re (compile-rx-oracle pat)))
+      (A/assert-true (fx> gsz 0) (cat "L2D compile " pat))
+      (A/assert-eq-i64 "L2D init" (A/fsm-matcher-init mp msz vp gp gsz 16) 0)
+      (let ((res (l2d-ep-loop vi mp mask re 25 26 50 0 400 checks rng)))
+        (A/fsm-free-aligned (cdr r))
+        res)))
+
+  ;; Runs all 3 standalone regex patterns (400 episodes each) + SQL EBNF (400 episodes).
+  (def- l2d-regex-and-sql ((vi U/VocabInfo) (mp int) (msz i64) (mask int) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (c0 (l2d-dot-and-rejects vi mp msz))
+           (r1 (l2d-run-regex-pat vi mp msz mask "[a-z]{2,4}-[0-9]{1,3}" c0 rng))
+           (r2 (l2d-run-regex-pat vi mp msz mask "(foo|bar|baz)[0-9]+" (car r1) (cdr r1)))
+           (r3 (l2d-run-regex-pat vi mp msz mask "[0-9a-f]{4}-[0-9a-f]{4}" (car r2) (cdr r2)))
+           (sql-ebnf "root ::= \"SELECT \" cols \" FROM \" ident (\" WHERE \" cond)? (\" LIMIT \" num)?\ncols ::= ident (\", \" ident)*\ncond ::= ident \" = \" num\nident ::= [a-z][a-z0-9_]*\nnum ::= [0-9]+\n")
+           (sql-re (compile-rx-oracle "SELECT [a-z][a-z0-9_]*(, [a-z][a-z0-9_]*)* FROM [a-z][a-z0-9_]*( WHERE [a-z][a-z0-9_]* = [0-9]+)?( LIMIT [0-9]+)?"))
+           (rs (A/fsm-compile-ebnf vp sql-ebnf 0))
+           (gsz-s (car rs))
+           (gp-s (car (cdr (cdr rs)))))
+      (A/assert-true (fx> gsz-s 0) "L2D SQL compile")
+      (A/assert-eq-i64 "L2D SQL init" (A/fsm-matcher-init mp msz vp gp-s gsz-s 32) 0)
+      (let ((r4 (l2d-ep-loop vi mp mask sql-re 30 12 35 0 400 (car r3) (cdr r3))))
+        (A/fsm-free-aligned (cdr rs))
+        (print (cat "[Layer 2D] Standalone Regex + SQL EBNF Oracle Fuzz: " (str (car r4)) " checks PASSED (0 divergences)!"))
+        r4)))
+
+  ;; Runs complete Layer 2 (2A + 2B + 2C + 2D) independent source-language oracle fuzz.
+  (def- run-layer2 ((vi U/VocabInfo) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (w64-bytes (fxshl (U/vocabinfo-w64 vi) 3))
+           (msz (A/fsm-matcher-size 128))
+           (mbuf (A/alloc-aligned64 msz))
+           (mp (car (cdr mbuf)))
+           (mask (ffi-alloc-buf w64-bytes))
+           (bad-schemas
+             (list
+               "{\"type\":\"number\",\"minimum\":1}"
+               "{\"type\":\"integer\",\"multipleOf\":2}"
+               "{\"type\":\"array\",\"uniqueItems\":true}"
+               "{\"not\":{\"type\":\"string\"}}"
+               "{\"if\":{\"type\":\"string\"},\"then\":{\"minLength\":1}}"
+               "{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}"
+               "{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"string\"}]}"
+               "{\"type\":\"object\",\"properties\":{},\"required\":[\"x\"],\"additionalProperties\":false}"
+               "{\"$defs\":{\"a\":{\"$id\":\"http://example.com/a\",\"type\":\"string\"}},\"$ref\":\"#/$defs/a\"}"
+               "{\"$defs\":{\"a\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/a\",\"maxLength\":2}"
+               "{\"type\":\"string\",\"pattern\":\"\\\\S+\"}"
+               "{\"type\":\"string\",\"pattern\":\"(?=abc)abc\"}"))
+           (c2a (check-fail-closed-schemas vp bad-schemas 0))
+           (good-schemas
+             (list
+               "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":5},\"age\":{\"type\":\"integer\",\"minimum\":-25,\"maximum\":125},\"active\":{\"type\":\"boolean\"},\"role\":{\"type\":\"string\",\"enum\":[\"admin\",\"user\"]}},\"required\":[\"name\",\"age\",\"role\"],\"additionalProperties\":false}"
+               "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":999}},\"required\":[\"id\",\"extra_req\"],\"additionalProperties\":{\"type\":\"boolean\"}}"
+               "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"const\":\"a\"},\"v\":{\"type\":\"integer\"}},\"required\":[\"name\",\"v\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"const\":\"b\"},\"v\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"v\"],\"additionalProperties\":false}]}"
+               "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"pattern\":\"^ab|cd$\"}},\"required\":[\"code\"],\"additionalProperties\":false}"
+               "{\"$defs\":{\"t\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"},\"c\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/t\"},\"maxItems\":2}},\"required\":[\"v\",\"c\"],\"additionalProperties\":false}},\"$ref\":\"#/$defs/t\"}"))
+           (r2b (l2b-all-schemas vi mp msz mask good-schemas 0 c2a rng)))
+      (print (cat "[Layer 2A+2B] JSON Schema Soundness + Fail-Closed Fuzz: " (str (car r2b)) " checks PASSED (0 divergences)!"))
+      ;; Layer 2C: RFC 3629 UTF-8 split-token exactness
+      (let* ((rstr (A/fsm-compile-json vp "{\"type\":\"string\"}" 0))
+             (gsz-s (car rstr))
+             (gp-s (car (cdr (cdr rstr))))
+             (valid-xs
+               (push-list
+                 (list
+                   (U/byte-str2 194 128) (U/byte-str2 223 191) (U/byte-str3 224 160 128)
+                   (U/byte-str3 237 159 191) (U/byte-str3 238 128 128) (U/byte-str3 239 191 191)
+                   (U/byte-str4 240 144 128 128) (U/byte-str4 243 191 191 191) (U/byte-str4 244 143 191 191)
+                   (cat "h" (U/byte-str2 195 169) "llo" (U/byte-str4 240 159 140 141)
+                        (U/byte-str3 228 184 173) (U/byte-str3 230 150 135) (U/byte-str4 240 159 154 128)))
+                 (pvec-empty)))
+             (invalid-xs
+               (push-list
+                 (list
+                   (U/byte-str1 128) (U/byte-str1 191) (U/byte-str2 192 175) (U/byte-str2 193 191)
+                   (U/byte-str3 224 128 128) (U/byte-str3 224 159 191) (U/byte-str3 237 160 128)
+                   (U/byte-str3 237 191 191) (U/byte-str4 240 128 128 128) (U/byte-str4 240 143 191 191)
+                   (U/byte-str4 244 144 128 128) (U/byte-str4 245 128 128 128) (U/byte-str1 255)
+                   (U/byte-str2 240 159) (U/byte-str2 228 184) (U/byte-str1 195))
+                 (pvec-empty))))
+        (A/assert-true (fx> gsz-s 0) "L2C string compile")
+        (A/assert-eq-i64 "L2C init" (A/fsm-matcher-init mp msz vp gp-s gsz-s 16) 0)
+        (let* ((r2c (l2c-utf8-loop mp (U/vocabinfo-eos vi) valid-xs invalid-xs 0 1500 0 (cdr r2b)))
+               (_p2c (print (cat "[Layer 2C] RFC 3629 UTF-8 Split-Token Exactness Fuzz: " (str (car r2c))
+                                 " executed assertions (160 unique valid/invalid pairs over 1500 randomized trials) PASSED (0 divergences)!")))
+               (_fs (A/fsm-free-aligned (cdr rstr)))
+               (r2d (l2d-regex-and-sql vi mp msz mask (cdr r2c))))
+          (ffi-free-buf mask w64-bytes)
+          (A/fsm-free-aligned mbuf)
+          (cons (fx+ (fx+ (car r2b) (car r2c)) (car r2d)) (cdr r2d))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layer 3: Speculative Draft-Tree, Ring-Wraparound, & C-ABI Adversarial Fuzz
+  ;; ---------------------------------------------------------------------------
+
+  ;; Advances `k` random non-EOS legal tokens from `cfg`, returning `(cfg' . rng')`.
+  (def- advance-random-prefix ((mp int) (o DpdaOracle) (cfg DpdaCfg) (exp int) (w64-bytes i64)
+                               (k i64) (rng i64)) -> (pair DpdaCfg i64) (!io !ffi)
+    (if (fx<= k 0)
+      (cons cfg rng)
+      (let* ((_fm (oracle-fill-mask! o cfg exp w64-bytes))
+             (leg (U/collect-legal-tokens exp (dpdaoracle-v o)))
+             (eos-id (dpdaoracle-eos-id o))
+             (non-eos (filter-non-eos leg eos-id 0 (pvec-len leg) (pvec-empty)))
+             (n (pvec-len non-eos)))
+        (if (fx= n 0)
+          (cons cfg rng)
+          (let* ((rng1 (rng-next rng))
+                 (pick (pvec-ref non-eos (rng-mod rng1 n)))
+                 (_acc (A/assert-eq-i64 "L3A prefix accept" (A/fsm-accept-tok mp pick) 0))
+                 (ncfg (oracle-step-token o cfg pick)))
+            (if (null ncfg)
+              (error "L3A prefix oracle")
+              (advance-random-prefix mp o ncfg exp w64-bytes (fx- k 1) rng1)))))))
+
+  ;; Filters out `eos-id` from `leg`.
+  (def- filter-non-eos ((leg (pvec i64)) (eos-id i64) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n)
+      acc
+      (let ((x (pvec-ref leg i)))
+        (if (fx= x eos-id)
+          (filter-non-eos leg eos-id (fx+ i 1) n acc)
+          (filter-non-eos leg eos-id (fx+ i 1) n (pvec-push acc x))))))
+
+  ;; Builds a random `n`-node speculative draft tree (`par`, `dr`) and computes expected oracle cfgs & legal flags.
+  (def- build-random-tree ((o DpdaOracle) (cfg0 DpdaCfg) (exp int) (w64-bytes i64)
+                           (u i64) (n i64) (par int) (dr int)
+                           (cfgs (pvec (? DpdaCfg))) (expleg (pvec i64)) (rng i64)) -> (pair (pvec (? DpdaCfg)) (pair (pvec i64) i64)) !ffi
+    (if (fx>= u n)
+      (cons cfgs (cons expleg rng))
+      (let* ((rng1 (rng-next rng))
+             (p (if (or (fx= u 0) (fx< (rng-pct rng1) 15)) -1 (rng-mod (rng-next rng1) u)))
+             (rng2 (rng-next rng1))
+             (pcfg (if (fx< p 0) cfg0 (pvec-ref cfgs p)))
+             (rng3 (rng-next rng2))
+             (tok (if (and (not (null pcfg)) (fx< (rng-pct rng3) 65))
+                    (let* ((_fm (oracle-fill-mask! o pcfg exp w64-bytes))
+                           (leg (U/collect-legal-tokens exp (dpdaoracle-v o)))
+                           (nl (pvec-len leg)))
+                      (if (fx> nl 0) (pvec-ref leg (rng-mod (rng-next rng3) nl)) (rng-mod (rng-next rng3) (dpdaoracle-v o))))
+                    (rng-mod (rng-next rng3) (dpdaoracle-v o))))
+             (rng4 (rng-next rng3))
+             (ncfg (if (null pcfg) nil (oracle-step-token o pcfg tok)))
+             (is-ok (if (null ncfg) 0 1)))
+        (ffi-write-i32 par (fxshl u 2) p)
+        (ffi-write-i32 dr (fxshl u 2) tok)
+        (build-random-tree o cfg0 exp w64-bytes (fx+ u 1) n par dr
+                           (pvec-push cfgs ncfg) (pvec-push expleg is-ok) rng4))))
+
+  ;; Fills `n` bytes of `buf` with `val`.
+  (def- memset-u8! ((buf int) (i i64) (n i64) (val i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u8 buf i val) (memset-u8! buf (fx+ i 1) n val))))
+
+  ;; Fills `n` u32s of `buf` with `val`.
+  (def- memset-u32! ((buf int) (i i64) (n i64) (val i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-i32 buf (fxshl i 2) val) (memset-u32! buf (fx+ i 1) n val))))
+
+  ;; Verifies every tree node's `out_legal` and (when `emit == 1`) exact per-node bitmask parity vs `DpdaOracle`.
+  (def- check-tree-results ((o DpdaOracle) (cfgs (pvec (? DpdaCfg))) (expleg (pvec i64))
+                            (ol int) (om int) (exp int) (w64-bytes i64) (emit i64)
+                            (u i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= u n)
+      0
+      (let ((want (pvec-ref expleg u))
+            (got (ffi-read-u8 ol u)))
+        (A/assert-eq-i64 (cat "L3A tree legal node " (str u)) got want)
+        (if (and (fx= emit 1) (fx= want 1))
+          (let ((ucfg (pvec-ref cfgs u)))
+            (if (null ucfg)
+              (error "L3A legal node cfg")
+              (progn
+                (oracle-fill-mask! o ucfg exp w64-bytes)
+                (A/assert-true (U/mask-bytes-eq? (ffi-ptr-add om (fx* u w64-bytes)) exp w64-bytes)
+                               (cat "L3A tree mask mismatch node " (str u))))))
+          0)
+        (check-tree-results o cfgs expleg ol om exp w64-bytes emit (fx+ u 1) n))))
+
+  ;; Extracts root-to-node token path for node `u` into a list in root-to-leaf order.
+  (def- extract-tree-path ((par int) (dr int) (cur i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx< cur 0)
+      acc
+      (extract-tree-path par dr (ffi-read-i32 par (fxshl cur 2)) (cons (ffi-read-i32 dr (fxshl cur 2)) acc))))
+
+  ;; Writes list of i32 tokens into `buf` starting at index `i`, returning total count written.
+  (def- write-i32-list ((xs (list i64)) (buf int) (i i64)) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn (ffi-write-i32 buf (fxshl i 2) (car xs)) (write-i32-list (cdr xs) buf (fx+ i 1)))))
+
+  ;; Collects indices of legal nodes in `expleg`.
+  (def- collect-legal-nodes ((expleg (pvec i64)) (u i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (cond
+      ((fx>= u n) acc)
+      ((fx= (pvec-ref expleg u) 1)
+       (collect-legal-nodes expleg (fx+ u 1) n (pvec-push acc u)))
+      (t (collect-legal-nodes expleg (fx+ u 1) n acc))))
+
+  ;; Runs 500 randomized Speculative Draft-Tree + Atomic Commit trials (`N = 0..256`).
+  (def- l3a-tree-trials ((vi U/VocabInfo) (mp int) (o DpdaOracle)
+                         (par int) (dr int) (ol int) (om int) (exp int) (mpost int) (pathbuf int)
+                         (trial i64) (max-trials i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+    (if (fx>= trial max-trials)
+      (cons checks rng)
+      (let* ((w64 (U/vocabinfo-w64 vi))
+             (w64-bytes (fxshl w64 3))
+             (_rst (A/assert-eq-i64 "L3A reset" (A/fsm-matcher-reset mp) 0))
+             (cfg-init (make-dpdacfg 0 (oracle-rstart o 0) nil 0 nil))
+             (rng1 (rng-next rng))
+             (pr (advance-random-prefix mp o cfg-init exp w64-bytes (rng-mod rng1 9) rng1))
+             (cfg0 (car pr))
+             (rng2 (rng-next (cdr pr)))
+             (n-nodes (cond ((fx= trial 0) 0)
+                            ((fx< trial 480) (fx+ 1 (rng-mod rng2 64)))
+                            (t (fx+ 1 (rng-mod rng2 256)))))
+             (bt (build-random-tree o cfg0 exp w64-bytes 0 n-nodes par dr (pvec-empty) (pvec-empty) rng2))
+             (cfgs (car bt))
+             (expleg (car (cdr bt)))
+             (rng3 (cdr (cdr bt)))
+             (emit (if (and (fx> n-nodes 0) (fx= (fxmod trial 3) 0)) 1 0))
+             (dirty-n (if (fx> n-nodes 0) n-nodes 1)))
+        (memset-u8! ol 0 dirty-n 170)
+        (if (fx= emit 1) (memset-u32! om 0 (fx* n-nodes (fxshl w64 1)) 3735928559) 0)
+        (A/assert-eq-i64 "L3A verify_tree"
+                         (A/fsm-verify-tree mp n-nodes par dr emit ol (if (fx= emit 1) om 0) (if (fx= emit 1) (fx* n-nodes w64) 0))
+                         0)
+        (if (fx> n-nodes 0)
+          (check-tree-results o cfgs expleg ol om exp w64-bytes emit 0 n-nodes)
+          0)
+        ;; Verify exact pre-tree restoration
+        (A/assert-eq-i64 "L3A post mask" (A/fsm-fill-mask64 mp mpost w64) 0)
+        (oracle-fill-mask! o cfg0 exp w64-bytes)
+        (A/assert-true (U/mask-bytes-eq? mpost exp w64-bytes) "L3A pre-tree state corrupted")
+        (let* ((checks1 (fx+ (fx+ checks n-nodes) 1))
+               (lnodes (collect-legal-nodes expleg 0 n-nodes (pvec-empty)))
+               (nln (pvec-len lnodes)))
+          (if (fx= nln 0)
+            (l3a-tree-trials vi mp o par dr ol om exp mpost pathbuf (fx+ trial 1) max-trials checks1 rng3)
+            (let* ((rng4 (rng-next rng3))
+                   (u (pvec-ref lnodes (rng-mod rng4 nln)))
+                   (path (extract-tree-path par dr u nil))
+                   (plen (write-i32-list path pathbuf 0)))
+              ;; Failing path: append illegal spec token -> -2 or -3, zero mutation!
+              (ffi-write-i32 pathbuf (fxshl plen 2) (U/vocabinfo-spec vi))
+              (let ((brc (A/fsm-commit-path mp pathbuf (fx+ plen 1))))
+                (A/assert-true (or (fx= brc -2) (fx= brc -3)) "L3A bad commit must fail -2/-3"))
+              (A/assert-eq-i64 "L3A bad commit no-mut mask" (A/fsm-fill-mask64 mp mpost w64) 0)
+              (A/assert-true (U/mask-bytes-eq? mpost exp w64-bytes) "L3A bad commit mutated matcher")
+              ;; Good path commit -> 0
+              (A/assert-eq-i64 "L3A good commit" (A/fsm-commit-path mp pathbuf plen) 0)
+              (l3a-tree-trials vi mp o par dr ol om exp mpost pathbuf (fx+ trial 1) max-trials
+                               (fx+ checks1 (fx+ plen 2)) rng4)))))))
+
+  ;; Accepts `tok` `cnt` times asserting rc == 0.
+  (def- accept-repeat ((mp int) (tok i64) (cnt i64)) -> i64 (!io !ffi)
+    (if (fx<= cnt 0)
+      0
+      (progn (A/assert-eq-i64 "L3B wrap accept" (A/fsm-accept-tok mp tok) 0) (accept-repeat mp tok (fx- cnt 1)))))
+
+  ;; Builds an odd-sized vocab `(1, 33, or 50257)` for C-ABI guard sentinel tests.
+  (def- build-odd-tokens ((i i64) (odd-v i64) (acc (pvec str))) -> (pvec str)
+    (cond
+      ((fx= odd-v 1) (pvec-push acc "a"))
+      ((fx>= i (fx- odd-v 1)) (pvec-push acc "<|e|>"))
+      (t (build-odd-tokens (fx+ i 1) odd-v (pvec-push acc (U/byte-str1 (fxand i 127)))))))
+
+  ;; Tests odd u32 vocab size `odd-v` with `0xCAFEBABE` guard sentinels, undersized, misaligned, and overlapping output.
+  (def- test-odd-u32-vocab ((odd-v i64) (msz i64)) -> i64 (!io !ffi)
+    (let* ((toks (build-odd-tokens 0 odd-v (pvec-empty)))
+           (eos-id (if (fx= odd-v 1) 0 (fx- odd-v 1)))
+           (vi (U/make-vocab-arena toks (list eos-id) nil))
+           (vp (U/vocabinfo-vp vi))
+           (r (A/fsm-compile-regex vp "a+" 0))
+           (gsz (car r))
+           (gp (car (cdr (cdr r))))
+           (mbuf (A/alloc-aligned64 msz))
+           (mp (car (cdr mbuf)))
+           (w32 (fxshr (fx+ odd-v 31) 5))
+           (bsz (fxshl (fx+ w32 2) 2))
+           (buf (ffi-alloc-buf bsz)))
+      (A/assert-true (fx> gsz 0) "L3C odd compile")
+      (A/assert-eq-i64 "L3C odd init" (A/fsm-matcher-init mp msz vp gp gsz 16) 0)
+      (memset-u32! buf 0 (fx+ w32 2) 3405691582)
+      (let ((rc (A/fsm-fill-mask32 mp buf w32)))
+        (A/assert-true (or (fx= rc 0) (fx= rc 2)) "L3C odd mask32 rc"))
+      ;; Guard sentinels MUST NOT be overwritten
+      (A/assert-eq-i64 "L3C canary0" (ffi-read-u32 buf (fxshl w32 2)) 3405691582)
+      (A/assert-eq-i64 "L3C canary1" (ffi-read-u32 buf (fxshl (fx+ w32 1) 2)) 3405691582)
+      ;; Undersized -> -5
+      (if (fx> w32 1)
+        (A/assert-eq-i64 "L3C undersized" (A/fsm-fill-mask32 mp buf (fx- w32 1)) -5)
+        0)
+      ;; Misaligned (+1 byte) -> -1
+      (A/assert-eq-i64 "L3C misaligned" (A/fsm-fill-mask32 mp (ffi-ptr-add buf 1) w32) -1)
+      ;; Overlapping matcher_mem -> -1
+      (A/assert-eq-i64 "L3C overlap" (A/fsm-fill-mask32 mp mp w32) -1)
+      (ffi-free-buf buf bsz)
+      (A/fsm-free-aligned mbuf)
+      (A/fsm-free-aligned (cdr r))
+      (U/free-vocab-arena vi)
+      (if (fx> w32 1) 7 6)))
+
+  ;; 10,000-iteration C-ABI OOB, invalid topology, and pointer aliasing stress loop (40,000 checks).
+  (def- l3d-cabi-stress ((mp int) (v i64) (p2 int) (d2 int) (ol2 int) (bad-par int)
+                         (i i64) (n i64) (checks i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      checks
+      (progn
+        (A/assert-eq-i64 "L3D tok -1" (A/fsm-accept-tok mp -1) -1)
+        (A/assert-eq-i64 "L3D tok OOB" (A/fsm-accept-tok mp (fx+ v 5)) -1)
+        (A/assert-eq-i64 "L3D bad par" (A/fsm-verify-tree mp 2 bad-par d2 0 ol2 0 0) -7)
+        (A/assert-eq-i64 "L3D alias" (A/fsm-verify-tree mp 2 p2 d2 0 d2 0 0) -1)
+        (l3d-cabi-stress mp v p2 d2 ol2 bad-par (fx+ i 1) n (fx+ checks 4)))))
+
+  ;; Runs complete Layer 3 (3A speculative tree + 3B ring wraparound + 3C odd u32 + 3D C-ABI stress).
+  (def- run-layer3 ((vi U/VocabInfo) (rng i64)) -> (pair (pair i64 i64) i64) (!io !ffi)
+    (let* ((vp (U/vocabinfo-vp vi))
+           (v (U/vocabinfo-v vi))
+           (w64 (U/vocabinfo-w64 vi))
+           (w64-bytes (fxshl w64 3))
+           (msz (A/fsm-matcher-size 64))
+           (mbuf (A/alloc-aligned64 msz))
+           (mp (car (cdr mbuf)))
+           (s3 "{\"$defs\":{\"n\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"},\"c\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/n\"}}},\"required\":[\"v\",\"c\"],\"additionalProperties\":false}},\"$ref\":\"#/$defs/n\"}")
+           (r3 (A/fsm-compile-json vp s3 0))
+           (gsz3 (car r3))
+           (gp3 (car (cdr (cdr r3))))
+           (par (ffi-alloc-buf 1024))
+           (dr (ffi-alloc-buf 1024))
+           (ol (ffi-alloc-buf 256))
+           (om-sz (fx* 256 w64-bytes))
+           (om (ffi-alloc-buf om-sz))
+           (exp (ffi-alloc-buf w64-bytes))
+           (mpost (ffi-alloc-buf w64-bytes))
+           (pathbuf (ffi-alloc-buf 1040)))
+      (A/assert-true (fx> gsz3 0) "L3A s3 compile")
+      (A/assert-eq-i64 "L3A init" (A/fsm-matcher-init mp msz vp gp3 gsz3 64) 0)
+      (let* ((o (make-oracle gp3 vi 64))
+             (r3a (l3a-tree-trials vi mp o par dr ol om exp mpost pathbuf 0 500 0 rng))
+             (c3a (car r3a))
+             (rng1 (cdr r3a))
+             ;; 3B: >4,500-token ring-buffer wraparound + horizon rollback (-7)
+             (rs (A/fsm-compile-json vp "{\"type\":\"string\"}" 0))
+             (gszs (car rs))
+             (gps (car (cdr (cdr rs))))
+             (p2 (ffi-alloc-buf 16))
+             (d2 (ffi-alloc-buf 16))
+             (ol2 (ffi-alloc-buf 8))
+             (bad-par (ffi-alloc-buf 16)))
+        (A/assert-true (fx> gszs 0) "L3B string compile")
+        (A/assert-eq-i64 "L3B init" (A/fsm-matcher-init mp msz vp gps gszs 64) 0)
+        (A/assert-eq-i64 "L3B open quote" (A/fsm-accept-tok mp 34) 0)
+        (accept-repeat mp 97 4500)
+        ;; Interleave verify_draft_tree when main undo_log is FULL (4096 entries)
+        (ffi-write-i32 p2 0 -1) (ffi-write-i32 p2 4 0)
+        (ffi-write-i32 d2 0 34) (ffi-write-i32 d2 4 (U/vocabinfo-eos vi))
+        (ffi-zeroize! ol2 8)
+        (A/assert-eq-i64 "L3B tree at full ring" (A/fsm-verify-tree mp 2 p2 d2 0 ol2 0 0) 0)
+        (A/assert-eq-i64 "L3B ol2[0]" (ffi-read-u8 ol2 0) 1)
+        (A/assert-eq-i64 "L3B ol2[1]" (ffi-read-u8 ol2 1) 1)
+        (A/assert-eq-i64 "L3B rollback 4097" (A/fsm-rollback mp 4097) -7)
+        (A/assert-eq-i64 "L3B rollback -1" (A/fsm-rollback mp -1) -7)
+        (A/assert-eq-i64 "L3B rollback 4096" (A/fsm-rollback mp 4096) 0)
+        (A/assert-eq-i64 "L3B rollback past horizon" (A/fsm-rollback mp 1) -7)
+        ;; 3C: Odd u32 vocab guard sentinels (V = 1, 33, 50257)
+        (let* ((c3c0 (test-odd-u32-vocab 1 msz))
+               (c3c1 (test-odd-u32-vocab 33 msz))
+               (c3c2 (test-odd-u32-vocab 50257 msz))
+               ;; 3D: 10,000-iteration C-ABI stress loop (40,000 stress repetitions, reported separately)
+               (_bp0 (ffi-write-i32 bad-par 0 -2))
+               (_bp1 (ffi-write-i32 bad-par 4 0))
+               (c3d (l3d-cabi-stress mp v p2 d2 ol2 bad-par 0 10000 0))
+               (diff3 (fx+ (fx+ c3a 4510) (fx+ (fx+ c3c0 c3c1) c3c2))))
+          (ffi-free-buf p2 16) (ffi-free-buf d2 16) (ffi-free-buf ol2 8) (ffi-free-buf bad-par 16)
+          (A/fsm-free-aligned (cdr rs))
+          (ffi-free-buf par 1024) (ffi-free-buf dr 1024) (ffi-free-buf ol 256)
+          (ffi-free-buf om om-sz) (ffi-free-buf exp w64-bytes)
+          (ffi-free-buf mpost w64-bytes) (ffi-free-buf pathbuf 1040)
+          (A/fsm-free-aligned (cdr r3))
+          (A/fsm-free-aligned mbuf)
+          (print (cat "[Layer 3] Speculative Tree + Ring Wraparound + Odd-Vocab Guards: " (str diff3)
+                      " distinct checks + " (str c3d) " C-ABI stress repetitions PASSED (0 divergences)!"))
+          (cons (cons diff3 c3d) rng1)))))
+
+  ;; Entry point: runs Layers 1, 2, and 3 requiring >= 100,000 executed differential assertions with 0 divergences.
+  (def main-entry () -> i64 (!io !ffi)
+    (progn
+      (A/fsm-init!)
+      (let* ((vi (build-tricky-vocab))
+             (r1 (run-layer1 vi 20261217))
+             (r2 (run-layer2 vi (cdr r1)))
+             (r3 (run-layer3 vi (cdr r2)))
+             (l3-diff (car (car r3)))
+             (l3-stress (cdr (car r3)))
+             (executed (fx+ (fx+ (car r1) (car r2)) l3-diff)))
+        (U/free-vocab-arena vi)
+        (A/assert-true (fx>= executed 100000) (cat "Expected >= 100000 executed assertions, got " (str executed)))
+        (print (cat "=== DIFFERENTIAL FUZZING COMPLETE: " (str executed)
+                    " EXECUTED DIFFERENTIAL ASSERTIONS (INCL. 160 UNIQUE LAYER-2C UTF-8 PAIRS OVER 1500 TRIALS) + "
+                    (str l3-stress) " C-ABI STRESS REPETITIONS PASSED WITH 0 DIVERGENCES ==="))
+        0)))
+
+  (main-entry))

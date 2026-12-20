@@ -50,8 +50,15 @@
 
 ;; Runs every byte and every midpoint through the C codec, then verifies its CUDA consumers.
 (def- codec-and-ptx ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((bin (sh/path-join dir "codec"))
-         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wno-unused-function" "-Iext/ml"
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" pdir "--only" "plan-ops") ""))
+         (_ov (check (fx= (at ov 0) 0) (cat "emit plan-ops PTX overlay: " (at ov 2))))
+         (bin (sh/path-join pdir "codec"))
+         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wno-unused-function"
+                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
                                    "tests/ml/fixtures/m13_fp8_codec.c" "-o" bin "-lm") ""))
          (_b (check (fx= (at build 0) 0) (at build 2)))
          (r (sh/exec-cmd (list bin) ""))
