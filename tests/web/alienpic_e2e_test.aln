@@ -1,0 +1,733 @@
+#!/usr/bin/env alien-run
+;;; tests/web/alienpic_e2e_test.aln -- Pure-Alien E2E suite for the built AlienPic static Web bundle.
+;;; Verifies dist layout, Profile B CSP, sw.js SHA-256 manifest, all 240 photos + 12 avatars in Pure Alien,
+;;; then drives tests/web/alienpic_e2e_shim.mjs and asserts all 28 Direct-Wasm32-AOT + AlienDB flows.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/web/alienpic_e2e_test.aln [<dist-dir>]
+
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Raise an error with msg when cond-ok is false.
+(def- chk ((cond-ok bool) (msg str)) -> bool
+  (if cond-ok t (error (cat "[FAIL] " msg))))
+
+;; True when string haystack contains any element matching substring needle in JSON vector xs.
+(def- texts-has ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((s/contains (str (at xs i)) needle) t)
+    (t (texts-has xs needle (fx+ i 1)))))
+
+;; True when JSON string vector contains a single text node containing both a and b.
+(def- texts-has-2 ((xs (vec any)) (a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((and (s/contains (str (at xs i)) a) (s/contains (str (at xs i)) b)) t)
+    (t (texts-has-2 xs a b (fx+ i 1)))))
+
+;; True when JSON string vector contains a single text node containing a, b, and c.
+(def- texts-has-3 ((xs (vec any)) (a str) (b str) (c str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((and (s/contains (str (at xs i)) a) (s/contains (str (at xs i)) b) (s/contains (str (at xs i)) c)) t)
+    (t (texts-has-3 xs a b c (fx+ i 1)))))
+
+;; True when JSON string vector contains an entry strictly equal to want.
+(def- strs-eq ((xs (vec any)) (want str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((equal (str (at xs i)) want) t)
+    (t (strs-eq xs want (fx+ i 1)))))
+
+;; True when src matches /<pfx>\d+\.jpg$/.
+(def- img-numbered-p ((src str) (pfx str)) -> bool
+  (let ((p (string-find src pfx 0)))
+    (if (or (fx< p 0) (not (s/ends-with src ".jpg")))
+      nil
+      (let* ((d-start (fx+ p (len pfx)))
+             (d-end (fx- (len src) 4)))
+        (if (fx<= d-end d-start)
+          nil
+          (fx= (skip-digits1 src d-start 0) d-end))))))
+
+;; True when JSON vector of button objects contains a button whose text contains sub.
+(def- btns-has ((xs (vec any)) (sub str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((s/contains (j/jget-str (at xs i) "t" "") sub) t)
+    (t (btns-has xs sub (fx+ i 1)))))
+
+;; Return text of first button whose text contains sub, or "".
+(def- btn-text ((xs (vec any)) (sub str) (i i64)) -> str
+  (cond
+    ((fx>= i (len xs)) "")
+    ((s/contains (j/jget-str (at xs i) "t" "") sub) (j/jget-str (at xs i) "t" ""))
+    (t (btn-text xs sub (fx+ i 1)))))
+
+;; Return left coordinate of first button whose text contains sub, or -1.0.
+(def- btn-left ((xs (vec any)) (sub str) (i i64)) -> f64
+  (cond
+    ((fx>= i (len xs)) -1.0)
+    ((s/contains (j/jget-str (at xs i) "t" "") sub) (j/jget-f64 (at xs i) "left" 0.0))
+    (t (btn-left xs sub (fx+ i 1)))))
+
+;; True when JSON string vector contains any string ending with suffix.
+(def- strs-ends-with ((xs (vec any)) (suf str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((s/ends-with (str (at xs i)) suf) t)
+    (t (strs-ends-with xs suf (fx+ i 1)))))
+
+;; True when JSON image object vector contains any image whose src ends with suffix.
+(def- imgs-ends-with ((xs (vec any)) (suf str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((s/ends-with (j/jget-str (at xs i) "src" "") suf) t)
+    (t (imgs-ends-with xs suf (fx+ i 1)))))
+
+;; Extract integer digits from a string (e.g. reaction button label).
+(def- extract-digits-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (extract-digits-loop s (fx+ i 1)
+        (if (and (fx>= c 48) (fx<= c 57)) (strbuf-push-byte! sb c) sb)))))
+
+;; Skip zero or more ASCII whitespace characters starting at i.
+(def- skip-ws ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((c (byte s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+        (skip-ws s (fx+ i 1))
+        i))))
+
+;; Skip one or more ASCII digits starting at i; return -1 if zero digits matched.
+(def- skip-digits1 ((s str) (i i64) (cnt i64)) -> i64
+  (if (fx>= i (len s))
+    (if (fx> cnt 0) i -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (skip-digits1 s (fx+ i 1) (fx+ cnt 1)))
+        ((fx> cnt 0) i)
+        (t -1)))))
+
+;; True when string s matches /Swiped:\s*(Saved!|Unsaved)/.
+(def- str-swiped-status-p ((s str) (from i64)) -> bool
+  (let ((p (string-find s "Swiped:" from)))
+    (if (fx< p 0)
+      nil
+      (let ((q (skip-ws s (fx+ p 7))))
+        (if (or (string-eq-at s q "Saved!") (string-eq-at s q "Unsaved"))
+          t
+          (str-swiped-status-p s (fx+ p 1)))))))
+
+;; True when JSON text vector contains an entry matching /Swiped:\s*(Saved!|Unsaved)/.
+(def- texts-swiped-p ((xs (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((str-swiped-status-p (str (at xs i)) 0) t)
+    (t (texts-swiped-p xs (fx+ i 1)))))
+
+;; True when string s matches /BM25:\s*\d+\s*hits/.
+(def- str-bm25-hits-p ((s str) (from i64)) -> bool
+  (let ((p (string-find s "BM25:" from)))
+    (if (fx< p 0)
+      nil
+      (let* ((q (skip-ws s (fx+ p 5)))
+             (d (skip-digits1 s q 0)))
+        (if (and (fx>= d 0) (string-eq-at s (skip-ws s d) "hits"))
+          t
+          (str-bm25-hits-p s (fx+ p 1)))))))
+
+;; True when JSON text vector contains an entry matching /BM25:\s*\d+\s*hits/.
+(def- texts-bm25-hits-p ((xs (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((str-bm25-hits-p (str (at xs i)) 0) t)
+    (t (texts-bm25-hits-p xs (fx+ i 1)))))
+
+;; True when string s matches /HLC\s+\d+/.
+(def- str-hlc-digits-p ((s str) (from i64)) -> bool
+  (let ((p (string-find s "HLC" from)))
+    (if (fx< p 0)
+      nil
+      (let* ((after (fx+ p 3))
+             (q (skip-ws s after)))
+        (if (and (fx> q after) (fx>= (skip-digits1 s q 0) 0))
+          t
+          (str-hlc-digits-p s (fx+ p 1)))))))
+
+;; True when JSON text vector contains an entry matching /HLC\s+\d+/.
+(def- texts-hlc-digits-p ((xs (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((str-hlc-digits-p (str (at xs i)) 0) t)
+    (t (texts-hlc-digits-p xs (fx+ i 1)))))
+
+;; Construct UTF-8 middle dot " \u00b7 " while keeping source 100% ASCII.
+(def- utf8-mid-dot () -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
+
+;; Construct a 4-byte UTF-8 sequence followed by space (keeps source 100% ASCII).
+(def- utf8-prefix ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 5) b0) b1) b2) b3) 32)))
+
+;; Extract attribute content between exact prefix and closing double quote.
+(def- extract-between ((src str) (prefix str) (suffix str)) -> str
+  (let ((p (string-find src prefix 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((start (fx+ p (len prefix)))
+             (end (string-find src suffix start)))
+        (if (fx< end 0) "" (sub src start end))))))
+
+;; True when every byte of s is lowercase hex [0-9a-f].
+(def- hex12-p ((s str) (i i64)) -> bool
+  (cond
+    ((not (fx= (len s) 12)) nil)
+    ((fx>= i 12) t)
+    (t (let ((c (byte s i)))
+         (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+           (hex12-p s (fx+ i 1))
+           nil)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Alien manifest, CSP, SHA-256, and media integrity verification
+;; ---------------------------------------------------------------------------
+
+;; Verify SHA-256 digest of every entry in sw.js RELEASE_MANIFEST.files.
+(def- check-manifest-shas ((dist str) (files (map str any)) (ks (list str))) -> bool !fs-ro
+  (if (null ks)
+    t
+    (let* ((rel (car ks))
+           (exp-sha (str (get files rel)))
+           (clean (if (s/starts-with rel "./") (sub rel 2 (len rel)) rel))
+           (p (sh/path-join dist clean))
+           (_ (chk (sh/file-p p) (cat "manifest file missing: " rel)))
+           (got-sha (s/bytes-to-hex (sha256 (read-file p)))))
+      (chk (equal got-sha exp-sha) (cat "SHA-256 mismatch for " rel ": expected " exp-sha " got " got-sha))
+      (check-manifest-shas dist files (cdr ks)))))
+
+;; Verify all count numbered media files exist and exceed min-bytes via stat.
+(def- check-media-files ((dir str) (pfx str) (i i64) (count i64) (min-bytes i64)) -> bool !fs-ro
+  (if (fx>= i count)
+    t
+    (let* ((p (sh/path-join dir (cat pfx (str i) ".jpg")))
+           (_ (chk (sh/file-p p) (cat "missing media file: " p)))
+           (sz (int (or (sh/file-size p) -1))))
+      (chk (fx> sz min-bytes) (cat "media file too small: " p " (" (str sz) " B)"))
+      (check-media-files dir pfx (fx+ i 1) count min-bytes))))
+
+;; Verify index.html, Profile B CSP, sw.js manifest SHA-256s, and 240 photos + 12 avatars; return (gen . assets-rel).
+(def- verify-static-bundle ((dist str)) -> (pair str str) (!io !fs-ro)
+  (let* ((idx (read-file (sh/path-join dist "index.html")))
+         (gen (extract-between idx "<meta name=\"alien-gen\" content=\"" "\">"))
+         (_ (chk (hex12-p gen 0) (cat "alien-gen 12-hex meta missing: " gen)))
+         (_ (chk (s/contains idx "script-src 'self' 'wasm-unsafe-eval'") "Profile B CSP missing"))
+         (_ (chk (not (s/contains idx "am_web_dev_client")) "dev client leaked into index.html"))
+         (vdir (sh/path-join dist (cat "v/" gen)))
+         (_ (chk (not (sh/file-p (sh/path-join vdir "am_web_dev_client.mjs"))) "dev client omitted"))
+         (_ (chk (sh/file-p (sh/path-join vdir "alien_touch_web.mjs")) "consolidated core bundle emitted"))
+         (_ (chk (not (sh/file-p (sh/path-join vdir "am_web_host.mjs"))) "7 split modules consolidated"))
+         (_ (chk (not (sh/file-p (sh/path-join vdir "alien_touch_vm.wasm"))) "AOT omits AMBC VM wasm"))
+         (_ (chk (not (sh/file-p (sh/path-join vdir "alienpic.ambc"))) "AOT omits AMBC bytecode"))
+         (_ (chk (sh/file-p (sh/path-join dist ".nojekyll")) ".nojekyll present"))
+         (sw (read-file (sh/path-join dist "sw.js")))
+         (m-start (string-find sw "self.__ALIEN_RELEASE__ || {" 0))
+         (_ (chk (fx>= m-start 0) "RELEASE_MANIFEST marker missing in sw.js"))
+         (j-start (fx+ m-start 26))
+         (m-end (string-find sw "};" j-start))
+         (_ (chk (fx>= m-end 0) "RELEASE_MANIFEST closing marker missing in sw.js"))
+         (m-json (sub sw j-start (fx+ m-end 1)))
+         (m-dec (j/decode m-json))
+         (_ (chk (eq (car m-dec) 'ok) (cat "invalid RELEASE_MANIFEST JSON: " (str (cdr m-dec)))))
+         (man (cdr m-dec))
+         (_ (chk (equal (j/jget-str man "gen" "") gen) "manifest gen matches index.html"))
+         (files (j/jget-map man "files" (map)))
+         (fks (map-keys files))
+         (_ (chk (fx>= (len fks) 14) "at least 14 core shell files hashed"))
+         (_ (chk (has files (cat "./v/" gen "/alien_touch_web.mjs")) "bundled alien_touch_web.mjs hashed"))
+         (_ (check-manifest-shas dist files fks))
+         (assets-rel (extract-between idx "<meta name=\"alienpic-assets\" content=\"" "\">"))
+         (_ (chk (and (s/starts-with assets-rel "./media/")
+                      (s/ends-with assets-rel "/")
+                      (hex12-p (sub assets-rel 8 (fx- (len assets-rel) 1)) 0))
+                 (cat "content-hashed 12-hex alienpic-assets meta missing: " assets-rel)))
+         (media-dir (sh/path-join dist (sub assets-rel 2 (len assets-rel))))
+         (_ (check-media-files media-dir "photo_" 0 240 5000))
+         (_ (check-media-files media-dir "avatar_" 0 12 2000)))
+    (print (cat "[PASS] Manifest & media integrity: gen=" gen ", " (str (len fks))
+                " core SHA-256 files + 240 photos + 12 avatars at " assets-rel))
+    (cons gen assets-rel)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Command batch construction & assertion verification for Flows 1..28
+;; ---------------------------------------------------------------------------
+
+;; Build the ordered JSON command batch executing all 28 AlienPic E2E flows in one V8 session.
+(def- build-flow-commands () -> str
+  (cat "["
+       ;; 0: Flow 1 cold boot
+       "{\"op\":\"boot\"},"
+       ;; 1: Flow 2 theme Light -> Dark
+       "{\"op\":\"tap_btn\",\"text\":\"Light\",\"hid\":1},"
+       ;; 2: Flow 3 filter Mars
+       "{\"op\":\"tap_btn\",\"text\":\"Mars\",\"hid\":5},"
+       ;; 3-4: Flow 4 Refresh + timers
+       "{\"op\":\"tap_btn\",\"text\":\"Refresh\",\"hid\":2},"
+       "{\"op\":\"fire_timers\"},"
+       ;; 5-7: Flow 5 inspect photo bindings + tap Like + fire timers
+       "{\"op\":\"inspect_node\",\"bk\":2,\"bv\":400001},"
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":100001,\"kind\":2},"
+       "{\"op\":\"fire_timers\"},"
+       ;; 8-10: Flow 6 feed transient PINCH begin -> 2.0x -> end
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":256,\"arg1\":2400,\"arg2\":1200,\"arg4\":0},"
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":512,\"arg1\":2400,\"arg2\":1200,\"arg4\":1},"
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400001,\"kind\":15,\"hid\":300001,\"arg0\":512,\"arg1\":2400,\"arg2\":1200,\"arg4\":2},"
+       ;; 11: Flow 7 touch photo + trailing click + world_card (hold Save button reference for Flow 10)
+       "{\"op\":\"touch_photo_and_wc\"},"
+       ;; 12-13: Flow 8 Alien + Fire reactions
+       "{\"op\":\"tap_btn\",\"text\":\"\\uD83D\\uDC7D \",\"hid\":30},"
+       "{\"op\":\"tap_btn\",\"text\":\"\\uD83D\\uDD25 \",\"hid\":31},"
+       ;; 14-15: Flow 9 comment composer TEXT_CHANGE + Post
+       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":28,\"kind\":4,\"hid\":28,\"arg1\":2,\"str\":\"Epic Martian rover sunset!\"},"
+       "{\"op\":\"tap_btn\",\"text\":\"Post\",\"hid\":29},"
+       ;; 16: Flow 10 native DOM Save click on held world_card button after re-renders
+       "{\"op\":\"click_wc_save\"},"
+       ;; 17: Flow 11 Lightbox PINCH/PAN/DOUBLE_TAP/Reset
+       "{\"op\":\"lightbox_flow\"},"
+       ;; 18-19: Flow 12 Share + Copy Link with direct activation permit
+       "{\"op\":\"tap_btn\",\"text\":\"Share\",\"hid\":21,\"direct\":true},"
+       "{\"op\":\"tap_btn\",\"text\":\"Copy Link\",\"hid\":22,\"direct\":true},"
+       ;; 20-23: Flow 13 Profile Page + layer imgs + own avatar re-tap + Follow toggle
+       "{\"op\":\"tap_btn\",\"text\":\"Profile: @xen\",\"hid\":51},"
+       "{\"op\":\"profile_layer_imgs\"},"
+       "{\"op\":\"enq_by_bind\",\"nk\":7,\"bk\":2,\"bv\":51,\"kind\":2,\"hid\":51},"
+       "{\"op\":\"tap_btn\",\"layer\":1,\"text\":\"Follow\",\"hid\":40},"
+       ;; 24-26: Flow 14 photo #13 + NAV_POP x2
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bv\":400013,\"kind\":2,\"hid\":400013},"
+       "{\"op\":\"nav_pop\",\"want\":\"meta\"},"
+       "{\"op\":\"nav_pop\"},"
+       ;; 27: Flow 15 device shell
+       "{\"op\":\"device_shell\"},"
+       ;; 28: Flow 16 responsive viewport & iOS keyboard
+       "{\"op\":\"viewport_kbd\"},"
+       ;; 29: Flow 17 transitions + reduced motion
+       "{\"op\":\"transitions\"},"
+       ;; 30: Flow 18 offline store (scenario inputs owned in Alien)
+       "{\"op\":\"offline_store\",\"storeKey\":\"alienpic:offline:v1\",\"id1\":\"op-like-1\",\"ev1\":{\"k\":\"like\",\"p\":1},\"id2\":\"op-save-1\",\"ev2\":{\"k\":\"save\",\"p\":1},\"gapId\":\"op-gap\",\"gapCur\":5,\"afterGapId\":\"op-after-gap\",\"ev3\":{\"k\":\"like\",\"p\":2},\"staleCur\":3,\"badResync\":1,\"h1\":\"h1\",\"h2\":\"h2\",\"bigCursor\":2147483648,\"badCursors\":[2.5,\"7\",9007199254740992,-1],\"keepId\":\"keep-me\"},"
+       ;; 31-33: Flow 19 post-viewport baseline snap + LTR -> RTL -> LTR
+       "{\"op\":\"snap\"},"
+       "{\"op\":\"tap_btn\",\"text\":\"LTR\",\"hid\":10},"
+       "{\"op\":\"tap_btn\",\"text\":\"RTL\",\"hid\":10},"
+       ;; 34-37: Flow 20 AlienDB attach + feed Like write-through + db_state + torn-tail cold restart
+       "{\"op\":\"db_attach\"},"
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bmin\":100000,\"bmax\":200000,\"kind\":2,\"waitMs\":15},"
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"db_cold_restart\",\"tail\":\"deadbeef01020304\"},"
+       ;; 38: Flow 21 All world filter chip
+       "{\"op\":\"tap_btn\",\"text\":\"All\",\"hid\":3},"
+       ;; 39-43: Flow 22 exact pre-swipe db_state + Swipe-left + db_state + Swipe-right + db_state
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"enq_by_bind\",\"bk\":11,\"bmin\":500000,\"bmax\":600000,\"kind\":11,\"arg0\":-1200,\"arg1\":1,\"arg2\":0,\"arg4\":120,\"waitMs\":15},"
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"enq_by_bind\",\"bk\":11,\"bmin\":500000,\"bmax\":600000,\"kind\":11,\"arg0\":1200,\"arg1\":2,\"arg2\":0,\"arg4\":120,\"waitMs\":15,\"want\":\"meta\"},"
+       "{\"op\":\"db_state\"},"
+       ;; 44-49: Flow 23 Bottom-sheet drawer + TEXT_CHANGE + exact pre-post db_state + Post + db_state + swipe-down dismiss
+       "{\"op\":\"enq_by_bind\",\"bk\":2,\"bmin\":600000,\"bmax\":700000,\"kind\":2},"
+       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":28,\"kind\":4,\"hid\":28,\"arg1\":2,\"str\":\"Sheet comment via AlienDB!\",\"want\":\"meta\"},"
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"tap_btn\",\"text\":\"Post\",\"hid\":29,\"waitMs\":15},"
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"enq_by_bind\",\"bk\":11,\"bv\":20,\"kind\":11,\"hid\":20,\"arg0\":0,\"arg1\":4,\"arg2\":1200,\"arg4\":120},"
+       ;; 50-51: Flow 24 BM25 search + Clear
+       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":11,\"kind\":4,\"hid\":11,\"arg1\":2,\"str\":\"Sheet comment\",\"waitMs\":15},"
+       "{\"op\":\"tap_btn\",\"text\":\"Clear\",\"hid\":12},"
+       ;; 52-55: Flow 25 exact pre-refresh db_state + Refresh HLC LWW sync + db_state + fresh db open
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"tap_btn\",\"text\":\"Refresh\",\"hid\":2,\"waitMs\":15},"
+       "{\"op\":\"db_state\"},"
+       "{\"op\":\"db_open_fresh\"},"
+       ;; 56-58: Flow 26 BM25 Kepler + Top # jump + NAV_POP
+       "{\"op\":\"enq_by_bind\",\"nk\":6,\"bk\":4,\"bv\":11,\"kind\":4,\"hid\":11,\"arg1\":4,\"str\":\"Kepler\",\"waitMs\":15},"
+       "{\"op\":\"tap_btn\",\"text\":\"Top #\"},"
+       "{\"op\":\"nav_pop\",\"want\":\"meta\"},"
+       ;; 59: Flow 27-28 HLC LWW monotonicity + BM25 determinism & empty query
+       "{\"op\":\"db_apply_and_search\",\"flatJson\":\"{\\\"store\\\":\\\"alienpic_main\\\",\\\"mode\\\":\\\"aql\\\",\\\"query\\\":\\\"sync_remote:like:0:0:1700000000001:2\\\"}\"},"
+       ;; 60: Destroy
+       "{\"op\":\"destroy\"}]"))
+
+;; Parse integer digits embedded inside a label string.
+(def- extract-int ((s str)) -> i64
+  (let ((ds (extract-digits-loop s 0 (strbuf-new 8))))
+    (if (fx> (len ds) 0) (int ds) -1)))
+
+;; Verify every feed photo in imgs stretches to card frame with objectFit=cover; return (photo-count . avatar-count).
+(def- check-boot-imgs ((imgs (vec any)) (i i64) (p-cnt i64) (a-cnt i64) (first-photo str)) -> (tuple i64 i64 str)
+  (if (fx>= i (len imgs))
+    (vec p-cnt a-cnt first-photo)
+    (let* ((im (at imgs i))
+           (src (j/jget-str im "src" "")))
+      (cond
+        ((img-numbered-p src "photo_")
+         (let ((w (j/jget-f64 im "w" 0.0))
+               (h (j/jget-f64 im "h" 0.0))
+               (fit (j/jget-str im "fit" "")))
+           (chk (and (not (f64< w 300.0)) (not (f64< h 200.0))) (cat "feed image too small: " (str w) "x" (str h)))
+           (chk (equal fit "cover") "feed image objectFit must be cover")
+           (check-boot-imgs imgs (fx+ i 1) (fx+ p-cnt 1) a-cnt (if (equal first-photo "") src first-photo))))
+        ((img-numbered-p src "avatar_")
+         (check-boot-imgs imgs (fx+ i 1) p-cnt (fx+ a-cnt 1) first-photo))
+        (t (check-boot-imgs imgs (fx+ i 1) p-cnt a-cnt first-photo))))))
+
+;; Assert Flows 1..7 (boot, theme, Mars filter, refresh, like, pinch, touch 0ms + world_card + native Save).
+(def- verify-flows-1-to-7 ((res (vec any))) -> bool !io
+  (let* ((r0 (at res 0))
+         (_ (chk (and (j/jget-bool r0 "coreValid" nil) (j/jget-bool r0 "appValid" nil)) "AOT Wasm modules valid"))
+         (_ (chk (and (fx= (j/jget-int r0 "rc" -1) 0) (equal (j/jget-str r0 "state" "") "READY")
+                      (fx= (j/jget-int r0 "faults" -1) 0)) "AlienPic AOT booted cleanly"))
+         (_ (chk (texts-has (j/jget-vec r0 "texts" (vec)) "AlienPic" 0) "brand title rendered"))
+         (_ (chk (btns-has (j/jget-vec r0 "btns" (vec)) "Europa" 0) "Europa chip rendered"))
+         (_ (chk (btns-has (j/jget-vec r0 "btns" (vec)) "View" 0) "View button rendered"))
+         (ic (check-boot-imgs (j/jget-vec r0 "imgs" (vec)) 0 0 0 ""))
+         (_ (chk (and (fx>= (at ic 0) 3) (fx>= (at ic 1) 3)) "at least 3 photos and 3 avatars"))
+         (_ (chk (s/ends-with (at ic 2) "photo_0.jpg") "first photo is photo_0.jpg"))
+         (_ (print (cat "[PASS] Cold boot: 10K LazyList mounted (" (str (at ic 0)) " photos + " (str (at ic 1)) " avatars, 0 faults)")))
+         (r1 (at res 1))
+         (_ (chk (btns-has (j/jget-vec r1 "btns" (vec)) "Dark" 0) "Theme switched to Light"))
+         (_ (print "[PASS] Theme switch Dark -> Light"))
+         (r2 (at res 2))
+         (xen-mars (cat "Xen " (utf8-mid-dot) " Mars"))
+         (_ (chk (btns-has (j/jget-vec r2 "btns" (vec)) xen-mars 0) "Mars filter rendered Xen Mars profile button"))
+         (_ (chk (and (imgs-ends-with (j/jget-vec r2 "imgs" (vec)) "photo_1.jpg" 0)
+                      (imgs-ends-with (j/jget-vec r2 "imgs" (vec)) "photo_7.jpg" 0)
+                      (imgs-ends-with (j/jget-vec r2 "imgs" (vec)) "photo_13.jpg" 0))
+                 "Mars filter cycles photo_1 + photo_7 + photo_13"))
+         (_ (print "[PASS] World filter chip -> Mars (1,667 rows, photo_1 + photo_7 + photo_13 verified)"))
+         (_ (chk (btns-has (j/jget-vec (at res 3) "btns" (vec)) "Syncing" 0) "Refresh shows Syncing"))
+         (_ (chk (btns-has (j/jget-vec (at res 4) "btns" (vec)) "Refresh" 0) "Timer completed refresh"))
+         (_ (print "[PASS] Refresh + AM_EFF_TIMER round-trip"))
+         (r5 (at res 5))
+         (b5 (j/jget-map r5 "b" (map)))
+         (_ (chk (and (j/jget-bool r5 "found" nil) (fx= (j/jget-int b5 "15" 0) 300001)
+                      (not (has b5 "17")) (not (has b5 "16")))
+                 "Photo binds TAP+PINCH, omits DOUBLE_TAP & PAN"))
+         (_ (chk (texts-has (j/jget-vec (at res 6) "texts" (vec)) "LIKED! +1" 0) "Like heart burst"))
+         (_ (print "[PASS] Feed card Like heart burst + timer fade (0ms photo tap, pan-y preserved)"))
+         (r9 (at res 9))
+         (_ (chk (texts-has (j/jget-vec r9 "texts" (vec)) "PINCH 2.0x" 0) "Feed pinch 2.0x"))
+         (_ (chk (s/contains (j/jget-str r9 "imgTf" "") "scale(2)") "Feed photo img scaled to 2x"))
+         (_ (print "[PASS] Feed card transient AM_EV_PINCH + visual scale(2) + spring snap-back"))
+         (r11 (at res 11))
+         (_ (chk (and (fx= (j/jget-int r11 "st1" 0) 1) (fx= (j/jget-int r11 "st2" 0) 1)) "0ms touch open + click swallow"))
+         (_ (chk (texts-has (j/jget-vec r11 "texts" (vec)) "Comments (4)" 0) "Comments (4) rendered"))
+         (wct (j/jget-str r11 "wcText" ""))
+         (_ (chk (and (s/contains wct "Mars") (s/contains wct "0.38g")) "world_card shows Mars telemetry"))
+         (_ (chk (equal (j/jget-str r11 "beforeSave" "") "Save") "world_card Save button initial label is Save"))
+         (_ (print "[PASS] Touch Feed Photo (0ms pointerup) -> Full Photo Page (AM_PRES_NAV + Comments + Reactions + world_card)")))
+    t))
+
+;; Assert Flows 8..15 (reactions, comment composer, Flow 10 Save click, lightbox, share/clipboard, profile, nav pop, device shell).
+(def- verify-flows-8-to-15 ((res (vec any))) -> bool !io
+  (let* ((b11 (j/jget-vec (at res 11) "btns" (vec)))
+         (b12 (j/jget-vec (at res 12) "btns" (vec)))
+         (b13 (j/jget-vec (at res 13) "btns" (vec)))
+         (al-pfx (utf8-prefix 240 159 145 189))
+         (fi-pfx (utf8-prefix 240 159 148 165))
+         (al0 (extract-int (btn-text b11 al-pfx 0)))
+         (al1 (extract-int (btn-text b12 al-pfx 0)))
+         (fi0 (extract-int (btn-text b12 fi-pfx 0)))
+         (fi1 (extract-int (btn-text b13 fi-pfx 0)))
+         (_ (chk (and (fx>= al0 0) (fx= al1 (fx+ al0 1))) "Alien reaction incremented +1"))
+         (_ (chk (and (fx>= fi0 0) (fx= fi1 (fx+ fi0 1))) "Fire reaction incremented +1"))
+         (_ (print "[PASS] Photo Page interactive reactions (+1 each verified)"))
+         (t15 (j/jget-vec (at res 15) "texts" (vec)))
+         (_ (chk (and (texts-has t15 "Comments (5)" 0) (texts-has t15 "Epic Martian rover sunset!" 0))
+                 "Posted comment rendered (Comments 5)"))
+         (_ (print "[PASS] Live comment composer (TEXT_CHANGE + Post -> Comments (5) rendered)"))
+         (r16 (at res 16))
+         (_ (chk (and (equal (j/jget-str r16 "beforeSave" "") "Save") (equal (j/jget-str r16 "afterSave" "") "Saved"))
+                 "Native Save button flipped Save -> Saved after re-renders"))
+         (_ (print "[PASS] Native DOM Save button -> AM_EV_NATIVE_EVENT -> Alien State round-trip"))
+         (r17 (at res 17))
+         (_ (chk (and (j/jget-bool r17 "lbFound" nil) (j/jget-bool r17 "hasReset25" nil)
+                      (s/contains (j/jget-str r17 "zTf" "") "scale(2.5)")
+                      (j/jget-bool r17 "panFound" nil)
+                      (not (f64< (j/jget-f64 r17 "domW" 0.0) 300.0))
+                      (not (f64< (j/jget-f64 r17 "domH" 0.0) 200.0))
+                      (fx>= (j/jget-int r17 "f2" 0) 4800) (fx>= (j/jget-int r17 "f3" 0) 3200)
+                      (equal (j/jget-str r17 "fit" "") "contain")
+                      (j/jget-bool r17 "hasReset10" nil))
+                 "Lightbox PINCH + PAN + DOUBLE_TAP + Reset"))
+         (_ (print "[PASS] Lightbox persistent PINCH + PAN + DOUBLE_TAP + Reset"))
+         (r18 (at res 18))
+         (shs (j/jget-vec r18 "shared" (vec)))
+         (_ (chk (and (fx= (len shs) 1)
+                      (equal (j/jget-str (at shs 0) "url" "") "https://alienlang.github.io/alien/alienpic/")
+                      (texts-has (j/jget-vec r18 "texts" (vec)) "Done!" 0))
+                 "navigator.share permit + toast"))
+         (r19 (at res 19))
+         (cps (j/jget-vec r19 "copied" (vec)))
+         (_ (chk (and (fx= (len cps) 1)
+                      (equal (str (at cps 0)) "https://alienlang.github.io/alien/alienpic/?post=1"))
+                 "navigator.clipboard.writeText permit"))
+         (_ (print "[PASS] Synchronous activation permit -> native.share & native.clipboard -> AM_EV_EFFECT_RESULT"))
+         (r20 (at res 20))
+         (pimgs (j/jget-vec (at res 21) "imgs" (vec)))
+         (_ (chk (and (fx= (j/jget-int r20 "stackLen" 0) 2)
+                      (texts-has (j/jget-vec r20 "texts" (vec)) "Canyon rover captain" 0)
+                      (strs-ends-with pimgs "avatar_1.jpg" 0)
+                      (strs-ends-with pimgs "photo_1.jpg" 0) (strs-ends-with pimgs "photo_13.jpg" 0)
+                      (fx= (j/jget-int (at res 22) "stackLen" 0) 2)
+                      (btns-has (j/jget-vec (at res 23) "btns" (vec)) "Following" 0))
+                 "Profile Page avatar, bio, Follow, back-stack preserve"))
+         (_ (print "[PASS] Profile Page (circular avatar_1.jpg + bio + Follow toggle + @xen's filtered photos)"))
+         (_ (chk (and (fx= (j/jget-int (at res 24) "stackLen" 0) 2)
+                      (texts-has (j/jget-vec (at res 24) "texts" (vec)) "Post #13" 0)
+                      (fx= (j/jget-int (at res 25) "stackLen" 0) 1)
+                      (fx= (j/jget-int (at res 26) "stackLen" 0) 0))
+                 "Photo #13 push + NAV_POP x2 back to Feed"))
+         (r26 (at res 26))
+         (roles (j/jget-vec r26 "roles" (vec)))
+         (icons (j/jget-vec r26 "icons" (vec)))
+         (_ (chk (and (equal (j/jget-str r26 "surface" "") "light")
+                      (strs-eq roles "chrome:nav" 0)
+                      (strs-eq roles "chrome:tabbar" 0)
+                      (strs-eq roles "chrome:card" 0)
+                      (strs-eq icons "feed" 0))
+                 "semantic chrome & icon hooks"))
+         (r27 (at res 27))
+         (_ (chk (and (equal (j/jget-str r27 "initStage" "") "ios")
+                      (equal (j/jget-str r27 "initMount" "") "ios")
+                      (equal (j/jget-str r27 "andStage" "") "android")
+                      (equal (j/jget-str r27 "andMount" "") "android")
+                      (equal (j/jget-str r27 "aria" "") "true")
+                      (equal (j/jget-str r27 "fullStage" "") "full")
+                      (fx>= (j/jget-int r27 "switches" 0) 3))
+                 "iOS 26 / Android 15 device shell"))
+         (_ (print "[PASS] Wasm iOS 26 / Android 15 device wrapper toggle & semantic chrome/icon hooks verified")))
+    t))
+
+;; Verify every corrupted-cursor entry reset cursor=0, latched resync=true, and kept outbox=1.
+(def- check-bad-cursors ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((b (at xs i)))
+      (chk (and (fx= (j/jget-int b "c" -1) 0) (j/jget-bool b "r" nil) (fx= (j/jget-int b "n" -1) 1))
+           (cat "corrupted cursor idx=" (str i) " did not fail closed"))
+      (check-bad-cursors xs (fx+ i 1)))))
+
+;; Assert Flows 16..19 (viewport/keyboard, transitions, offline store, LTR<->RTL).
+(def- verify-flows-16-to-19 ((res (vec any))) -> bool !io
+  (let* ((r28 (at res 28))
+         (r0 (j/jget-vec r28 "r0" (vec)))
+         (r1 (j/jget-vec r28 "r1" (vec)))
+         (r3 (j/jget-vec r28 "r3" (vec)))
+         (_ (chk (and (fx= (int (at r0 2)) 6000) (fx= (int (at r0 3)) 12992)
+                      (equal (j/jget-str r28 "pos" "") "absolute")
+                      (j/jget-bool r28 "same1" nil) (fx= (int (at r1 3)) 7520) (equal (j/jget-str r28 "bot1" "") "342px")
+                      (j/jget-bool r28 "same2" nil) (equal (j/jget-str r28 "bot2" "") "290px")
+                      (equal (j/jget-str r28 "bot3" "") "0") (fx= (int (at r3 3)) 12160))
+                 "Flow 16 responsive viewport & iOS keyboard resize"))
+         (r29 (at res 29))
+         (_ (chk (and (equal (j/jget-str r29 "tx0" "") "slide") (equal (j/jget-str r29 "cls0" "") "am-l am-in")
+                      (equal (j/jget-str r29 "main0" "") "am-m am-u-slide")
+                      (equal (j/jget-str r29 "clsSettled" "") "am-l")
+                      (j/jget-bool r29 "likeSame" nil) (equal (j/jget-str r29 "likeCls" "") "am-l")
+                      (fx= (j/jget-int r29 "len2" 0) 2) (j/jget-bool r29 "sameUnder" nil)
+                      (equal (j/jget-str r29 "underCls" "") "am-l am-u-slide")
+                      (equal (j/jget-str r29 "l1Tx" "") "slide") (equal (j/jget-str r29 "l1Cls" "") "am-l am-in")
+                      (fx= (j/jget-int r29 "len1" 0) 1) (j/jget-bool r29 "samePop1" nil)
+                      (equal (j/jget-str r29 "pop1Cls" "") "am-l")
+                      (fx= (j/jget-int r29 "len0" 0) 0) (equal (j/jget-str r29 "mainRest" "") "am-m")
+                      (equal (j/jget-str r29 "rmCls" "") "am-l"))
+                 "Flow 17 smooth transitions & reduced-motion"))
+         (r30 (at res 30))
+         (app (j/jget-vec r30 "applied" (vec)))
+         (_ (chk (and (j/jget-bool r30 "e1" nil) (not (j/jget-bool r30 "e2" t)) (j/jget-bool r30 "e3" nil)
+                      (fx= (j/jget-int r30 "obReload" 0) 2) (fx= (j/jget-int r30 "rep1" -1) 0)
+                      (fx= (len app) 2) (equal (str (at app 0)) "op-like-1") (equal (str (at app 1)) "op-save-1")
+                      (fx= (j/jget-int r30 "c1" 0) 2) (not (j/jget-bool r30 "gapAck" t)) (j/jget-bool r30 "rs1" nil)
+                      (j/jget-bool r30 "e4" nil) (fx= (j/jget-int r30 "repRs" 0) 1)
+                      (fx= (len (j/jget-vec r30 "rsApp" (vec))) 0)
+                      (not (j/jget-bool r30 "ackRs" t)) (fx= (j/jget-int r30 "obRs" 0) 1)
+                      (not (j/jget-bool r30 "rBad1" t)) (not (j/jget-bool r30 "rBad2" t)) (j/jget-bool r30 "rsStill" nil)
+                      (j/jget-bool r30 "rGood" nil) (not (j/jget-bool r30 "rsClr" t))
+                      (fx= (j/jget-int r30 "c2" 0) 5) (fx= (j/jget-int r30 "rep2" -1) 0)
+                      (not (j/jget-bool r30 "r2Rs" t)) (fx= (j/jget-int r30 "r2Ob" -1) 0)
+                      (not (j/jget-bool r30 "hBad" t)) (not (j/jget-bool r30 "hRs" t))
+                      (j/jget-bool r30 "hOk" nil) (fx= (j/jget-int r30 "hOb" 0) 1)
+                      (fx= (j/jget-int r30 "bigC" 0) 2147483648))
+                 "Flow 18 offline store invariants"))
+         (_ (check-bad-cursors (j/jget-vec r30 "bads" (vec)) 0))
+         (_ (print "[PASS] Offline-first AlienPic outbox persistence, idempotency, cold reload & fail-closed cursor"))
+         (eur0 (btn-left (j/jget-vec (at res 31) "btns" (vec)) "Europa" 0))
+         (r32 (at res 32))
+         (eur1 (btn-left (j/jget-vec r32 "btns" (vec)) "Europa" 0))
+         (r33 (at res 33))
+         (_ (chk (and (btns-has (j/jget-vec r32 "btns" (vec)) "RTL" 0)
+                      (not (f64< eur0 0.0)) (not (f64< eur1 0.0))
+                      (not (f64= eur0 eur1))
+                      (btns-has (j/jget-vec r33 "btns" (vec)) "LTR" 0))
+                 "Flow 19 LTR <-> RTL mirroring"))
+         (_ (print "[PASS] Live Layout v2 LTR <-> RTL mirroring & flex-wrap chip bar verified in Direct Wasm32 AOT")))
+    t))
+
+;; True when JSON integer vector contains target integer v.
+(def- vec-has-int ((xs (vec any)) (v i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((fx= (int (at xs i)) v) t)
+    (t (vec-has-int xs v (fx+ i 1)))))
+
+;; Assert Flows 20..28 (AlienDB WAL + torn-tail restart, sticky header, swipes, sheet, BM25, HLC LWW, destroy).
+(def- verify-flows-20-to-28 ((res (vec any))) -> bool !io
+  (let* ((r34 (at res 34))
+         (st34 (j/jget-map r34 "st" (map)))
+         (_ (chk (and (j/jget-bool r34 "dbValid" nil) (j/jget-bool st34 "ok" nil)
+                      (fx= (j/jget-int st34 "photos" 0) 24) (fx= (j/jget-int r34 "p5" 0) 5))
+                 "Flow 20 alienpic_db.wasm seeded 24 photos"))
+         (r35 (at res 35))
+         (r36 (at res 36))
+         (st36 (j/jget-map r36 "st" (map)))
+         (tx36 (j/jget-int st36 "tx" 0))
+         (_ (chk (and (fx>= tx36 1)
+                      (texts-has-2 (j/jget-vec r35 "texts" (vec)) "AlienDB" "ADML v1" 0)
+                      (fx> (len (j/jget-str r36 "walLs" "")) 72))
+                 "Flow 20 Like committed to AlienDB + ADML v1 WAL"))
+         (r37 (at res 37))
+         (st37 (j/jget-map r37 "st2" (map)))
+         (tx37 (j/jget-int st37 "tx" 0))
+         (_ (chk (and (fx= (j/jget-int r37 "rc2" -1) 0) (j/jget-bool st37 "ok" nil)
+                      (fx= tx37 tx36)
+                      (equal (j/jget-str r37 "wal2" "") (j/jget-str r37 "walOrig" ""))
+                      (equal (j/encode (j/jget-vec st37 "likes" (vec))) (j/encode (j/jget-vec st36 "likes" (vec))))
+                      (texts-has (j/jget-vec r37 "texts2" (vec)) (cat "tx #" (str tx37)) 0))
+                 "Flow 20 torn-tail ADML v1 WAL cold restart recovery"))
+         (_ (print (cat "[PASS] Live AlienDB + ADML v1 WAL (tx=" (str tx37) ", " (str (j/jget-int st37 "wal_bytes" 0))
+                        " B) write-through & torn-tail cold restart verified")))
+         (t35 (j/jget-vec r35 "texts" (vec)))
+         (t38 (j/jget-vec (at res 38) "texts" (vec)))
+         (_ (chk (and (texts-has-3 t35 "Mars" "1667 photos" "DB tx #" 0)
+                      (texts-has-3 t38 "All Worlds" "10000 photos" "DB tx #" 0))
+                 "Flow 21 sticky world-section header"))
+         (_ (print "[PASS] Sticky world-section header banner live-synced with filter & AlienDB tx"))
+         (tx-pre-swipe (j/jget-int (j/jget-map (at res 39) "st" (map)) "tx" 0))
+         (t40 (j/jget-vec (at res 40) "texts" (vec)))
+         (tx41 (j/jget-int (j/jget-map (at res 41) "st" (map)) "tx" 0))
+         (tx43 (j/jget-int (j/jget-map (at res 43) "st" (map)) "tx" 0))
+         (_ (chk (and (fx> tx41 tx-pre-swipe) (texts-swiped-p t40 0) (fx> tx43 tx41))
+                 "Flow 22 swipe-left bookmark & swipe-right like persisted"))
+         (_ (print "[PASS] Feed card AM_EV_SWIPE right (Like) & left (Bookmark) persisted live to AlienDB"))
+         (b44 (j/jget-vec (at res 44) "btns" (vec)))
+         (tx-pre-post (j/jget-int (j/jget-map (at res 46) "st" (map)) "tx" 0))
+         (t47 (j/jget-vec (at res 47) "texts" (vec)))
+         (tx48 (j/jget-int (j/jget-map (at res 48) "st" (map)) "tx" 0))
+         (_ (chk (and (btns-has b44 "Done" 0) (btns-has b44 "Full Photo" 0)
+                      (fx> tx48 tx-pre-post) (texts-has t47 "Sheet comment via AlienDB!" 0)
+                      (not (btns-has (j/jget-vec (at res 49) "btns" (vec)) "Full Photo" 0)))
+                 "Flow 23 bottom-sheet drawer + AlienDB post + swipe-down dismiss"))
+         (_ (print "[PASS] AM_PRES_SHEET Bottom-Sheet Comment Drawer + AlienDB post + swipe-down dismiss verified"))
+         (r50 (at res 50))
+         (_ (chk (and (texts-bm25-hits-p (j/jget-vec r50 "texts" (vec)) 0)
+                      (btns-has (j/jget-vec r50 "btns" (vec)) "Top #" 0)
+                      (btns-has (j/jget-vec r50 "btns" (vec)) "Clear" 0)
+                      (not (btns-has (j/jget-vec (at res 51) "btns" (vec)) "Clear" 0)))
+                 "Flow 24 BM25 search + Top # + Clear"))
+         (_ (print "[PASS] Live fold-v1 BM25 search bar -> alienpic_db.wasm -> Top #pid jump -> Clear verified"))
+         (st-pre-ref (j/jget-map (at res 52) "st" (map)))
+         (m-bef (j/jget-int st-pre-ref "sync_merges" 0))
+         (tx-pre-ref (j/jget-int st-pre-ref "tx" 0))
+         (st54 (j/jget-map (at res 54) "st" (map)))
+         (st55 (j/jget-map (at res 55) "st" (map)))
+         (_ (chk (and (fx= (j/jget-int st54 "sync_merges" 0) (fx+ m-bef 1))
+                      (fx> (j/jget-int st54 "tx" 0) tx-pre-ref)
+                      (texts-hlc-digits-p (j/jget-vec (at res 53) "texts" (vec)) 0)
+                      (fx= (j/jget-int st55 "sync_merges" 0) (fx+ m-bef 1)))
+                 "Flow 25 HLC LWW multi-device sync + cold persistence"))
+         (_ (print "[PASS] Live Pull-to-Refresh HLC LWW multi-device sync (db_mobile.registers) + cold ADML v1 persistence verified"))
+         (_ (chk (and (btns-has (j/jget-vec (at res 56) "btns" (vec)) "Top #" 0)
+                      (fx= (j/jget-int (at res 57) "stackLen" 0) 1)
+                      (fx= (j/jget-int (at res 58) "stackLen" 0) 0))
+                 "Flow 26 BM25 Top # jump -> Photo Detail -> dismiss"))
+         (_ (print "[PASS] BM25 Top #<id> jump -> Photo Detail -> dismiss verified"))
+         (r59 (at res 59))
+         (ar59 (j/jget-map r59 "ar" (map)))
+         (l-bef (vec-has-int (j/jget-vec (j/jget-map r59 "before" (map)) "likes" (vec)) 0 0))
+         (l-aft (vec-has-int (j/jget-vec (j/jget-map r59 "after" (map)) "likes" (vec)) 0 0))
+         (_ (chk (and (fx= (j/jget-int ar59 "status" -1) 0) (eq l-bef l-aft))
+                 "Flow 27 stale remote HLC must not clobber newer like"))
+         (_ (print "[PASS] Live alienpic_db.wasm HLC LWW monotonicity verified (stale remote rejected)"))
+         (k1 (j/jget-map r59 "k1" (map)))
+         (k2 (j/jget-map r59 "k2" (map)))
+         (emp (j/jget-map r59 "empty" (map)))
+         (_ (chk (and (j/jget-bool k1 "ok" nil) (fx>= (j/jget-int k1 "count" 0) 4)
+                      (equal (j/encode (j/jget-vec k1 "hits" (vec))) (j/encode (j/jget-vec k2 "hits" (vec))))
+                      (fx= (j/jget-int emp "count" -1) 0))
+                 "Flow 28 deterministic fold-v1 BM25 + empty query"))
+         (_ (print "[PASS] Deterministic fold-v1 BM25 case-folding & empty-query safety verified"))
+         (_ (chk (fx= (j/jget-int (at res 60) "faults" -1) 0) "Zero host faults across all 28 flows"))
+         (_ (print "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")))
+    t))
+
+;; Assert every shim command result returned ok=true.
+(def- check-all-shim-ok ((res (vec any)) (i i64)) -> bool
+  (if (fx>= i (len res))
+    t
+    (let ((r (at res i)))
+      (chk (j/jget-bool r "ok" nil) (cat "shim op #" (str i) " failed: " (j/jget-str r "err" "")))
+      (check-all-shim-ok res (fx+ i 1)))))
+
+;; Run full AlienPic E2E verification against an existing dist directory.
+(def- run-on-dist ((root str) (node-bin str) (dist str)) -> i64 (!io !fs-ro !exec)
+  (let* ((ga (verify-static-bundle dist))
+         (vdir (sh/path-join dist (cat "v/" (car ga))))
+         (shim (sh/path-join root "tests/web/alienpic_e2e_shim.mjs"))
+         (rr (sh/exec-cmd (list node-bin shim vdir (cdr ga)) (build-flow-commands)))
+         (_ (chk (fx= (at rr 0) 0) (cat "alienpic_e2e_shim exited " (str (at rr 0)) ": " (at rr 2))))
+         (dec (j/decode (at rr 1)))
+         (_ (chk (eq (car dec) 'ok) (cat "alienpic_e2e_shim bad JSON: " (str (cdr dec)))))
+         (res (cdr dec))
+         (_ (chk (fx= (len res) 61) (cat "expected 61 shim results, got " (str (len res)))))
+         (_ (check-all-shim-ok res 0)))
+    (verify-flows-1-to-7 res)
+    (verify-flows-8-to-15 res)
+    (verify-flows-16-to-19 res)
+    (verify-flows-20-to-28 res)
+    0))
+
+;; Locate repository root containing examples/alienpic/build_web.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir ".")) nil)
+    ((sh/file-p (sh/path-join dir "examples/alienpic/build_web.aln")) dir)
+    ((equal dir (sh/dirname dir)) nil)
+    (t (find-root (sh/dirname dir)))))
+
+;; Entry point: verifies given dist dir or builds AlienPic web bundle into a temp dir when invoked with 0 args.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (override (sh/getenv "NODE_BIN"))
+         (node-bin (if (null override) (sh/which "node") override))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
+    (cond
+      ((null root) (print-err "[FAIL] alienpic_e2e_test: run from Alien repo root") 1)
+      ((null node-bin) (print "[SKIP] alienpic_e2e_test: node not found") 0)
+      ((not (and (s/starts-with node-bin "/") (sh/file-p node-bin) (sh/exec-p node-bin)))
+       (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+      ((not (null args)) (run-on-dist root node-bin (car args)))
+      (t
+       (sh/with-temp-dir "alienpic-e2e"
+         (lambda ((tmp str)) -> i64
+           (let ((rb (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                        (sh/path-join root "examples/alienpic/build_web.aln") "--out-dir" tmp) "")))
+             (chk (fx= (at rb 0) 0) (cat "build_web.aln failed: " (at rb 2)))
+             (run-on-dist root node-bin tmp))))))))

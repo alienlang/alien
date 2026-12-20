@@ -1,0 +1,869 @@
+#!/usr/bin/env alien-run
+;;; tests/web/desktop_fs_sync_e2e.aln -- Pure-Alien Desktop AlienFS Persistence & Sync E2E Suite.
+;;; Parses and validates the alien_os_desktop.wasm ABI allowlist, runs static zero-sink/LOC checks and
+;;; alien_fs_sync.wasm builds in Pure Alien, and asserts all Node V8 + Playwright scenarios via desktop_fs_sync_shim.mjs.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln <alien_os_desktop.wasm> [--require-browser]
+;;;   build/alien-run --lib-dir lib tests/web/desktop_fs_sync_e2e.aln --browser-only --require-browser
+
+(import sjson :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; Raise an error with msg when cond-ok is false.
+(def- chk ((cond-ok bool) (msg str)) -> bool
+  (if cond-ok t (error (cat "[FAIL] desktop_fs_sync_e2e: " msg))))
+
+;; True when JSON string vector xs contains exact string needle.
+(def- vec-has-str ((xs (vec any)) (needle str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((equal (str (at xs i)) needle) t)
+    (t (vec-has-str xs needle (fx+ i 1)))))
+
+;; True when err-result object rejected (ok=false) with error text containing needle.
+(def- rejected-with ((obj (map str any)) (needle str)) -> bool
+  (and (not (j/jget-bool obj "ok" t))
+       (s/contains (j/jget-str obj "err" "") needle)))
+
+;; True when JSON integer vector xs contains exact integer v.
+(def- vec-has-int ((xs (vec any)) (v i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) nil)
+    ((fx= (int (at xs i)) v) t)
+    (t (vec-has-int xs v (fx+ i 1)))))
+
+;; True when key exists in JSON map m with strict JSON boolean true.
+(def- jbool-true ((m (map str any)) (key str)) -> bool
+  (and (has m key) (eq (get m key) '__sjson_true)))
+
+;; True when key exists in JSON map m with strict JSON boolean false.
+(def- jbool-false ((m (map str any)) (key str)) -> bool
+  (and (has m key) (eq (get m key) '__sjson_false)))
+
+;; Verify every boot entry in bootLog succeeded in live/awaiting_restore mode.
+(def- check-boots-ok ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((b (at xs i)))
+      (chk (and (jbool-true b "ok")
+                (equal (j/jget-str b "fs_mode" "") "live")
+                (equal (j/jget-str b "mount_phase" "") "awaiting_restore"))
+           (cat "bootLog #" (str i) " invariant failed"))
+      (check-boots-ok xs (fx+ i 1)))))
+
+;; Verify every unlock entry in unlockLog returned lock_state == 1.
+(def- check-unlocks-ok ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk (fx= (int (at xs i)) 1) (cat "unlockLog #" (str i) " expected lock_state 1"))
+      (check-unlocks-ok xs (fx+ i 1)))))
+
+;; Verify both bootLog (non-empty) and unlockLog invariants on a shim op result.
+(def- check-boot-unlock-logs ((r (map str any))) -> bool
+  (let ((bl (j/jget-vec r "bootLog" (vec)))
+        (ul (j/jget-vec r "unlockLog" (vec))))
+    (chk (fx> (len bl) 0) "expected at least one recorded bootLive call")
+    (check-boots-ok bl 0)
+    (check-unlocks-ok ul 0)))
+
+;; Verify every entry in JSON vector xs is strictly JSON boolean true.
+(def- check-all-true ((xs (vec any)) (i i64)) -> bool
+  (cond
+    ((fx>= i (len xs)) t)
+    ((eq (at xs i) '__sjson_true) (check-all-true xs (fx+ i 1)))
+    (t nil)))
+
+;; Verify every watchdog tick result in tickRes has strict boolean ok=true and locked=false.
+(def- check-ticks-ok ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((t1 (at xs i)))
+      (if (and (jbool-true t1 "ok") (jbool-false t1 "locked"))
+        (check-ticks-ok xs (fx+ i 1))
+        nil))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Alien Wasm32 Binary ABI Parser (E2E 1: 0 imports, 20 exports + sigs, memory)
+;; ---------------------------------------------------------------------------
+
+;; Parsed Wasm binary ABI summary: import count, memories list, sorted export descriptors, and function sig map.
+(struct WasmAbi
+  (imports i64)
+  (memories (list (pair i64 i64)))
+  (exports (list str))
+  (sigs (map str str)))
+
+;; Read unsigned LEB128 integer at offset p in b with bounds check; returns (val . next-p).
+(def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+  (chk (and (fx< p (len b)) (fx< sh 63)) "truncated or overflow ULEB128 in Wasm binary")
+  (let* ((x (byte b p))
+         (v (fx+ acc (fxshl (fxand x 127) sh))))
+    (if (fx= (fxand x 128) 0)
+      (cons v (fx+ p 1))
+      (read-uleb b (fx+ p 1) (fx+ sh 7) v))))
+
+;; Map Wasm valtype byte to canonical name.
+(def- valtype-name ((c i64)) -> str
+  (cond ((fx= c 127) "i32") ((fx= c 126) "i64") ((fx= c 125) "f32") ((fx= c 124) "f64") (t "?")))
+
+;; Map Wasm export kind byte to canonical name.
+(def- export-kind-name ((c i64)) -> str
+  (cond ((fx= c 0) "function") ((fx= c 1) "table") ((fx= c 2) "memory") ((fx= c 3) "global") (t "?")))
+
+;; Read n valtype bytes into comma-separated string; returns (str . next-p).
+(def- read-valtypes ((b str) (p i64) (rem i64) (first bool) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= rem 0)
+    (cons (strbuf-to-str sb) p)
+    (let ((nm (valtype-name (byte b p))))
+      (if first
+        (read-valtypes b (fx+ p 1) (fx- rem 1) nil (strbuf-push-str! sb nm))
+        (read-valtypes b (fx+ p 1) (fx- rem 1) nil (strbuf-push-str! (strbuf-push-str! sb ",") nm))))))
+
+;; Parse n type entries from Section 1 into an O(1)-indexed map from type index to signature string.
+(def- parse-types ((b str) (p i64) (idx i64) (rem i64) (acc (map i64 str))) -> (map i64 str)
+  (if (fx<= rem 0)
+    acc
+    (let* ((p1 (fx+ p 1))
+           (np (read-uleb b p1 0 0))
+           (ps (read-valtypes b (cdr np) (car np) t (strbuf-new 32)))
+           (nr (read-uleb b (cdr ps) 0 0))
+           (rs (read-valtypes b (cdr nr) (car nr) t (strbuf-new 16)))
+           (sig (cat "(" (car ps) ")->(" (car rs) ")")))
+      (parse-types b (cdr rs) (fx+ idx 1) (fx- rem 1) (put acc idx sig)))))
+
+;; Parse n function type indices from Section 3 into an O(1)-indexed map.
+(def- parse-funcs ((b str) (p i64) (idx i64) (rem i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx<= rem 0)
+    acc
+    (let ((ti (read-uleb b p 0 0)))
+      (parse-funcs b (cdr ti) (fx+ idx 1) (fx- rem 1) (put acc idx (car ti))))))
+
+;; Parse n memory limit entries from Section 5 as (min . max) pairs (-1 when unbounded).
+(def- parse-mems ((b str) (p i64) (rem i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let* ((fl (byte b p))
+           (mn (read-uleb b (fx+ p 1) 0 0)))
+      (if (fx= (fxand fl 1) 1)
+        (let ((mx (read-uleb b (cdr mn) 0 0)))
+          (parse-mems b (cdr mx) (fx- rem 1) (cons (cons (car mn) (car mx)) acc)))
+        (parse-mems b (cdr mn) (fx- rem 1) (cons (cons (car mn) -1) acc))))))
+
+;; Parse n export entries from Section 7 in O(E) using O(1)-indexed type/func maps.
+(def- parse-exports ((b str) (p i64) (rem i64) (imps i64) (types (map i64 str)) (funcs (map i64 i64))
+                     (exps (list str)) (sigs (map str str))) -> (pair (list str) (map str str))
+  (if (fx<= rem 0)
+    (cons (s/sort-strings exps) sigs)
+    (let* ((nl (read-uleb b p 0 0))
+           (nm (sub b (cdr nl) (fx+ (cdr nl) (car nl))))
+           (kp (fx+ (cdr nl) (car nl)))
+           (kd (byte b kp))
+           (ip (read-uleb b (fx+ kp 1) 0 0))
+           (desc (cat nm ":" (export-kind-name kd)))
+           (sigs2 (if (fx= kd 0)
+                    (let* ((fi (fx- (car ip) imps))
+                           (_ (chk (has funcs fi) (cat "export func index out of range: " nm)))
+                           (ti (get funcs fi))
+                           (_ (chk (has types ti) (cat "export type index out of range: " nm)))
+                           (sg (get types ti)))
+                      (put sigs nm sg))
+                    sigs)))
+      (parse-exports b (cdr ip) (fx- rem 1) imps types funcs (cons desc exps) sigs2))))
+
+;; Walk Wasm binary sections and accumulate WasmAbi metadata.
+(def- walk-wasm-abi ((b str) (p i64) (n i64) (imps i64) (types (map i64 str)) (funcs (map i64 i64))
+                     (mems (list (pair i64 i64))) (exps (list str)) (sigs (map str str))) -> WasmAbi
+  (if (fx>= p n)
+    (make-wasmabi imps mems exps sigs)
+    (let* ((id (byte b p))
+           (szp (read-uleb b (fx+ p 1) 0 0))
+           (body (cdr szp))
+           (end (fx+ body (car szp))))
+      (cond
+        ((fx= id 1)
+         (let ((cnt (read-uleb b body 0 0)))
+           (walk-wasm-abi b end n imps (parse-types b (cdr cnt) 0 (car cnt) (map)) funcs mems exps sigs)))
+        ((fx= id 2)
+         (walk-wasm-abi b end n (car (read-uleb b body 0 0)) types funcs mems exps sigs))
+        ((fx= id 3)
+         (let ((cnt (read-uleb b body 0 0)))
+           (walk-wasm-abi b end n imps types (parse-funcs b (cdr cnt) 0 (car cnt) (map)) mems exps sigs)))
+        ((fx= id 5)
+         (let ((cnt (read-uleb b body 0 0)))
+           (walk-wasm-abi b end n imps types funcs (parse-mems b (cdr cnt) (car cnt) nil) exps sigs)))
+        ((fx= id 7)
+         (let* ((cnt (read-uleb b body 0 0))
+                (pe (parse-exports b (cdr cnt) (car cnt) imps types funcs nil sigs)))
+           (walk-wasm-abi b end n imps types funcs mems (car pe) (cdr pe))))
+        (t (walk-wasm-abi b end n imps types funcs mems exps sigs))))))
+
+;; Verify every pinned export function signature matches the parsed Wasm signature map.
+(def- check-sigs ((got (map str str)) (exps (list (pair str str)))) -> bool
+  (if (null exps)
+    t
+    (let* ((k (car (car exps)))
+           (want (cdr (car exps)))
+           (actual (get-or got k "")))
+      (chk (equal actual want) (cat "export sig drift for " k ": expected " want " got " actual))
+      (check-sigs got (cdr exps)))))
+
+;; E2E 1: Verify zero-import alien_os_desktop.wasm ABI allowlist, pinned signatures, memory 128..4096, and byte ceiling.
+(def- test-abi-allowlist ((wasm-path str)) -> bool (!io !fs-ro)
+  (let* ((raw (read-file wasm-path))
+         (_ (chk (and (fx>= (len raw) 8)
+                      (fx= (byte raw 0) 0) (fx= (byte raw 1) 97) (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)
+                      (fx= (byte raw 4) 1) (fx= (byte raw 5) 0) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+                 "invalid Wasm header"))
+         (abi (walk-wasm-abi raw 8 (len raw) 0 (map) (map) nil nil (map)))
+         (want-exps (s/sort-strings
+                      (list "memory:memory"
+                            "os_k_boot:function" "os_k_exec:function" "os_k_read:function"
+                            "alien_wasm_alloc:function" "alien_wasm_free:function" "alien_wasm_reset:function"
+                            "alien_abi_version:function" "alien_last_error:function" "alien_wasm_gc_stress:function"
+                            "alien_wasm_gc_stress_count:function" "alien_out_ptr:function" "alien_out_len:function"
+                            "alien_out_reset:function" "alien_exit_code:function" "alien_lib_init:function"
+                            "alien_lib_thread_detach:function" "alien_lib_thread_trim:function"
+                            "alien_gc_stats:function" "alien_lib_shutdown:function")))
+         (want-sigs (list (cons "os_k_boot" "(i64,i64,i32,i64,i32,i64)->(i64)")
+                          (cons "os_k_exec" "(i32,i64)->(i64)")
+                          (cons "os_k_read" "(i64,i32,i64)->(i64)")
+                          (cons "alien_wasm_alloc" "(i32)->(i32)")
+                          (cons "alien_wasm_free" "(i32,i32)->()")
+                          (cons "alien_wasm_reset" "()->()")
+                          (cons "alien_abi_version" "()->(i32)")
+                          (cons "alien_last_error" "()->(i32)")
+                          (cons "alien_wasm_gc_stress" "(i32)->()")
+                          (cons "alien_wasm_gc_stress_count" "()->(i64)")
+                          (cons "alien_out_ptr" "()->(i32)")
+                          (cons "alien_out_len" "()->(i32)")
+                          (cons "alien_out_reset" "()->()")
+                          (cons "alien_exit_code" "()->(i32)")
+                          (cons "alien_lib_init" "()->(i32)")
+                          (cons "alien_lib_thread_detach" "()->(i32)")
+                          (cons "alien_lib_thread_trim" "()->(i64)")
+                          (cons "alien_gc_stats" "(i32)->(i32)")
+                          (cons "alien_lib_shutdown" "()->(i32)"))))
+    (chk (fx= (wasmabi-imports abi) 0) "desktop kernel must have 0 Wasm imports")
+    (chk (equal (wasmabi-exports abi) want-exps) "exact 20-export ABI allowlist mismatch")
+    (check-sigs (wasmabi-sigs abi) want-sigs)
+    (chk (fx= (len (wasmabi-memories abi)) 1) "exactly one defined memory")
+    (let ((m0 (car (wasmabi-memories abi))))
+      (chk (and (fx= (car m0) 128) (fx= (cdr m0) 4096)) "memory must be 128..4096 pages"))
+    (chk (fx<= (len raw) 1800000) "raw kernel bytes ceiling <= 1,800,000 B")
+    (print (cat "[PASS] Node E2E 1: Wasm ABI (0 imports, 20 exports + pinned signatures, memory 128..4096 pages, "
+                (str (len raw)) " B raw)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pure-Alien E2E 7 Static Gate (LOC & zero forbidden DOM/eval sinks)
+;; ---------------------------------------------------------------------------
+
+;; True when byte c is a JS identifier character [A-Za-z0-9_$].
+(def- js-id-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36)))
+
+;; Count newline bytes (0x0A) in s so (1 + count-lf) matches JS s.split('\n').length exactly.
+(def- count-lf ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (count-lf s (fx+ i 1) (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; Skip zero or more ECMAScript \s whitespace code points (ASCII + UTF-8 NBSP/Unicode spaces/BOM) at pos.
+(def- skip-js-ws ((src str) (pos i64)) -> i64
+  (let ((n (len src)))
+    (if (fx>= pos n)
+      pos
+      (let ((b0 (byte src pos)))
+        (cond
+          ((or (fx= b0 32) (and (fx>= b0 9) (fx<= b0 13)))
+           (skip-js-ws src (fx+ pos 1)))
+          ((and (fx= b0 194) (fx< (fx+ pos 1) n) (fx= (byte src (fx+ pos 1)) 160))
+           (skip-js-ws src (fx+ pos 2)))
+          ((and (fx< (fx+ pos 2) n)
+                (let ((b1 (byte src (fx+ pos 1))) (b2 (byte src (fx+ pos 2))))
+                  (or (and (fx= b0 225) (fx= b1 154) (fx= b2 128))
+                      (and (fx= b0 226) (fx= b1 128)
+                           (or (and (fx>= b2 128) (fx<= b2 138))
+                               (fx= b2 168) (fx= b2 169) (fx= b2 175)))
+                      (and (fx= b0 226) (fx= b1 129) (fx= b2 159))
+                      (and (fx= b0 227) (fx= b1 128) (fx= b2 128))
+                      (and (fx= b0 239) (fx= b1 187) (fx= b2 191)))))
+           (skip-js-ws src (fx+ pos 3)))
+          (t pos))))))
+
+;; True when src matches /\beval\s*\(/ starting at or after pos.
+(def- has-eval-call ((src str) (pos i64)) -> bool
+  (let ((hit (string-find src "eval" pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((lo (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+             (q (skip-js-ws src (fx+ hit 4))))
+        (if (and lo (fx< q (len src)) (fx= (byte src q) 40))
+          t
+          (has-eval-call src (fx+ hit 1)))))))
+
+;; True when src matches /\bnew\s+Function\s*\(/ starting at or after pos.
+(def- has-new-function ((src str) (pos i64)) -> bool
+  (let ((hit (string-find src "new" pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((lo (or (fx= hit 0) (not (js-id-p (byte src (fx- hit 1))))))
+             (after-new (fx+ hit 3))
+             (q1 (skip-js-ws src after-new))
+             (fn-ok (and (fx> q1 after-new) (string-eq-at src q1 "Function")))
+             (q2 (if fn-ok (skip-js-ws src (fx+ q1 8)) -1)))
+        (if (and lo fn-ok (fx< q2 (len src)) (fx= (byte src q2) 40))
+          t
+          (has-new-function src (fx+ hit 1)))))))
+
+;; Verify Track 4 JS modules satisfy exact JS-split LOC cap (<= 245) and zero DOM/eval sinks.
+(def- check-track4-static ((root str)) -> bool !fs-ro
+  (let* ((br (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs")))
+         (ui (read-file (sh/path-join root "examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs")))
+         (br-lines (fx+ 1 (count-lf br 0 0))))
+    (chk (fx<= br-lines 245) (cat "desktop_fs_sync_bridge.mjs LOC " (str br-lines) " > 245"))
+    (let ((chk1 (lambda ((nm str) (src str)) -> bool
+                  (chk (not (or (s/contains src ".innerHTML") (s/contains src ".outerHTML")
+                                (s/contains src ".insertAdjacentHTML") (s/contains src "document.write")
+                                (has-eval-call src 0) (has-new-function src 0)))
+                       (cat "forbidden DOM/eval sink in " nm)))))
+      (chk1 "desktop_fs_sync_bridge.mjs" br)
+      (chk1 "desktop_fs_lab_ui.mjs" ui))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Assertions for E2E 2, 3, 3b, 4, 5, 5b, 6, 7 & Real-Browser Gate
+;; ---------------------------------------------------------------------------
+
+;; Assert all E2E 2 persistence reload, snapshot/rollback, and Space revocation checks.
+(def- verify-e2 ((r (map str any))) -> bool !io
+  (let* ((boot (j/jget-map r "boot" (map)))
+         (st1 (j/jget-map r "st1" (map)))
+         (st2 (j/jget-map r "st2" (map)))
+         (st3 (j/jget-map r "st3" (map)))
+         (q0 (j/jget-map r "q0" (map)))
+         (q2 (j/jget-map r "q2" (map)))
+         (rd0 (j/jget-map r "rd0" (map)))
+         (idn (j/jget-map r "inspDeny" (map)))
+         (rsp (j/jget-map r "revSp" (map)))
+         (sp0 (j/jget-map r "sp0" (map)))
+         (b1 (j/jget-int st1 "fs_boot_id" 0))
+         (b2 (j/jget-int st2 "fs_boot_id" 0))
+         (b3 (j/jget-int st3 "fs_boot_id" 0)))
+    (check-boot-unlock-logs r)
+    (chk (and (j/jget-bool r "wasmValid" nil)
+              (j/jget-bool boot "ok" nil) (equal (j/jget-str boot "fs_mode" "") "live")
+              (equal (j/jget-str boot "mount_phase" "") "awaiting_restore")
+              (j/json-null-p (get-or r "earlyUOk" nil))
+              (equal (j/jget-str r "earlyUCode" "") "ERR_STATE")
+              (equal (j/jget-str r "earlyO" "") "ERR_STATE")
+              (equal (j/jget-str st1 "mount_phase" "") "writable") (fx>= b1 1)
+              (fx= (j/jget-int r "ul1" 0) 1)
+              (j/jget-bool q0 "ok" nil) (fx= (j/jget-int q0 "total_matched" 0) 1)
+              (equal (j/jget-str (at (j/jget-vec q0 "rows" (vec)) 0) "label" "") "beach.png")
+              (equal (j/jget-str r "unauth" "") "ERR_PERM")
+              (j/jget-bool r "inspOk" nil) (fx= (j/jget-int r "inspSpaces" 0) 3)
+              (not (j/jget-bool idn "ok" t)) (equal (j/jget-str idn "code" "") "ERR_RIGHTS")
+              (j/jget-bool rd0 "ok" nil) (fx= (j/jget-int rd0 "len" 0) 9)
+              (not (j/jget-bool rd0 "eof" t)) (equal (j/jget-str r "rdTxt" "") "AOSPHOTO1")
+              (j/jget-bool r "sp3Ok" nil) (j/jget-bool r "snapOk" nil)
+              (j/jget-bool r "putOk" nil) (j/jget-bool r "renOk" nil)
+              (not (fx= (j/jget-int r "renObjId" -1) (j/jget-int r "putObjId" -1)))
+              (j/jget-bool r "rbOk" nil) (j/jget-bool r "putFOk" nil)
+              (equal (j/jget-str r "badNow" "") "ERR_ARG")
+              (equal (j/jget-str st2 "mount_phase" "") "writable") (j/jget-bool st2 "cold_reloaded" nil)
+              (fx> b2 b1)
+              (j/jget-bool q2 "ok" nil) (fx= (j/jget-int q2 "total_matched" 0) 1)
+              (equal (j/jget-str (at (j/jget-vec q2 "rows" (vec)) 0) "label" "") "persisted_ok.png")
+              (j/jget-bool r "cbOk" nil) (equal (j/jget-str r "badRev" "") "ERR_RIGHTS")
+              (j/jget-bool rsp "ok" nil) (j/jget-bool rsp "op_revoked" nil) (fx= (j/jget-int rsp "obj_epoch" 0) 2)
+              (not (j/jget-bool r "qAfter" t))
+              (fx> b3 b2) (j/jget-bool sp0 "op_revoked" nil) (fx= (j/jget-int sp0 "obj_epoch" 0) 2))
+         "E2E 2 failed")
+    (print (cat "[PASS] Node E2E 2: Wasm32 reload, snapshot/rollback, confirm_token Space revocation (boot "
+                (str b1) "->" (str b2) "->" (str b3) ")"))
+    t))
+
+;; Assert E2E 3 & E2E 3b (OPFS torn-slot, write-ahead intent, quarantine, double-corrupt, IDB CAS, degraded slot, fence crash).
+(def- verify-e3-and-e3b ((r3 (map str any)) (r3b (map str any))) -> bool !io
+  (let ((st4 (j/jget-map r3 "st4" (map)))
+        (tel4 (j/jget-map r3 "tel4" (map)))
+        (st2-b (j/jget-int r3b "st2BootId" 0))
+        (bogus-b (j/jget-int r3b "bogusBoot" 0))
+        (st3-b (j/jget-int r3b "st3BootId" 0)))
+    (check-boot-unlock-logs r3)
+    (check-boot-unlock-logs r3b)
+    (chk (and (equal (j/jget-str r3 "st2Phase" "") "writable")
+              (fx= (j/jget-int r3 "qv1" 0) 1) (fx= (j/jget-int r3 "qv2" -1) 0)
+              (rejected-with (j/jget-map r3 "crInt" (map)) "simulated crash after beginWriteIntent")
+              (equal (j/jget-str r3 "st3Phase" "") "degraded_ro")
+              (equal (j/jget-str r3 "r3" "") "intent")
+              (equal (j/jget-str r3 "roPut" "") "ERR_RO")
+              (rejected-with (j/jget-map r3 "cfNo" (map)) "ERR_RIGHTS")
+              (rejected-with (j/jget-map r3 "cfFg" (map)) "ERR_RIGHTS")
+              (j/jget-bool r3 "cfOk" nil)
+              (equal (j/jget-str st4 "mount_phase" "") "quarantined_ro")
+              (j/jget-bool st4 "quarantined" nil) (fx= (j/jget-int st4 "fs_boot_id" -1) 0)
+              (fx= (j/jget-int tel4 "fs_boot_id" -1) 0)
+              (fx= (j/jget-int tel4 "session_prog_bytes" -1) 0)
+              (fx= (j/jget-int tel4 "session_erase_count" -1) 0)
+              (rejected-with (j/jget-map r3 "dbl" (map)) "ERR_CORRUPT")
+              (rejected-with (j/jget-map r3 "idbCas" (map)) "ERR_CAS")
+              (rejected-with (j/jget-map r3 "recFail" (map)) "host_fs_mark_persisted failed")
+              (j/jget-bool r3 "uncOk" nil)
+              (equal (j/jget-str r3 "uncPhase" "") "persist_uncertain"))
+         "E2E 3 failed")
+    (chk (and (equal (j/jget-str r3b "st2Phase" "") "degraded_ro")
+              (equal (j/jget-str r3b "r2" "") "degraded_slot")
+              (fx> st2-b bogus-b) (equal (j/jget-str r3b "ro2" "") "ERR_RO")
+              (j/jget-bool r3b "rep2" nil) (equal (j/jget-str r3b "st3Phase" "") "writable")
+              (fx> st3-b st2-b) (fx= (j/jget-int r3b "degCnt" -1) 0)
+              (rejected-with (j/jget-map r3b "fcCr" (map)) "simulated crash between fence writes")
+              (equal (j/jget-str r3b "st4Phase" "") "degraded_ro")
+              (equal (j/jget-str r3b "r4" "") "intent")
+              (j/jget-bool r3b "sp0Rev" nil)
+              (rejected-with (j/jget-map r3b "plFail" (map)) "injected flush failure")
+              (equal (j/jget-str r3b "plStatus" "") "ok") (j/jget-bool r3b "plIntent" nil))
+         "E2E 3b failed")
+    (print "[PASS] Node E2E 3b: CRC-valid degraded slot fallback (cross-slot highestBootId) + pinned repair, fence-write crash, image/.meta power loss")
+    (print "[PASS] Node E2E 3: OPFS A/B torn-slot, write-ahead intent, replay-only quarantine (fs_boot_id=0), double-corrupt & IDB CAS/persist_uncertain")
+    t))
+
+;; Assert every code in JSON string vector equals want.
+(def- check-all-eq ((xs (vec any)) (want str) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (progn
+      (chk (equal (str (at xs i)) want) (cat "code idx=" (str i) " expected " want " got " (str (at xs i))))
+      (check-all-eq xs want (fx+ i 1)))))
+
+;; Count RGB-equal pixels in one row x=20..491 of two 512x300 RGBA framebuffers.
+(def- fb-rgb-same-row ((a str) (b str) (y i64) (x i64) (acc i64)) -> i64
+  (if (fx>= x 492)
+    acc
+    (let* ((o (fx* (fx+ (fx* y 512) x) 4))
+           (eq-px (and (fx= (byte a o) (byte b o))
+                       (fx= (byte a (fx+ o 1)) (byte b (fx+ o 1)))
+                       (fx= (byte a (fx+ o 2)) (byte b (fx+ o 2))))))
+      (fb-rgb-same-row a b y (fx+ x 1) (if eq-px (fx+ acc 1) acc)))))
+
+;; Count RGB-equal pixels across viewport rect x=20..491, y=40..279 (113,280 total pixels).
+(def- fb-rgb-same-rect ((a str) (b str) (y i64) (acc i64)) -> i64
+  (if (fx>= y 280)
+    acc
+    (fb-rgb-same-rect a b (fx+ y 1) (fb-rgb-same-row a b y 20 acc))))
+
+;; True when < 15% of app-viewport RGB pixels (x=20..491, y=40..279) survived between framebuffers a and b.
+(def- fb-app-retired-p ((a str) (b str)) -> bool
+  (and (fx= (len a) 614400) (fx= (len b) 614400)
+       (fx< (fx* (fb-rgb-same-rect a b 40 0) 100) (fx* 113280 15))))
+
+;; True when at least one RGB pixel inside x=20..491, y=40..279 differs between framebuffers a and b.
+(def- fb-rect-rgb-changed-p ((a str) (b str)) -> bool
+  (and (fx= (len a) 614400) (fx= (len b) 614400)
+       (fx< (fb-rgb-same-rect a b 40 0) 113280)))
+
+;; Assert E2E 4 (clock-rewind, schemas, handles, tile jobs, watchdog lock, detached fb repaint, degraded_ro, pagehide, framed_ro).
+(def- verify-e4 ((r (map str any)) (dump-dir str)) -> bool (!io !fs-ro)
+  (let ((codes (j/jget-vec r "codes" (vec)))
+        (gap-pre (read-file (sh/path-join dump-dir "e4_gap_pre.rgba")))
+        (gap-post (read-file (sh/path-join dump-dir "e4_gap_post.rgba")))
+        (det-pre (read-file (sh/path-join dump-dir "e4_det_pre.rgba")))
+        (det-post (read-file (sh/path-join dump-dir "e4_det_post.rgba"))))
+    (check-boot-unlock-logs r)
+    (chk (and (j/jget-bool r "tickOk" nil) (fx= (len codes) 12) (check-all-eq codes "ERR_ARG" 0)
+              (fx> (j/jget-int r "hid" 0) 0) (equal (j/jget-str r "krPerm" "") "ERR_PERM")
+              (j/jget-bool r "r0Ok" nil) (j/jget-bool r "d1Null" nil) (j/jget-bool r "d2Null" nil)
+              (fx< (j/jget-int r "tinyRc" 0) -4) (equal (j/jget-str r "drCode" "") "ERR_STALE")
+              (rejected-with (j/jget-map r "drReplay" (map)) "kernel read returned -2")
+              (j/jget-bool r "fwOk" nil) (equal (j/jget-str r "tj1" "") "OK")
+              (fx> (j/jget-int r "jid1" 0) 0) (fx= (j/jget-int r "res1" 0) 16384)
+              (equal (j/jget-str r "tj2" "") "OK") (fx> (j/jget-int r "jid2" 0) 0) (fx= (j/jget-int r "res2" 0) 32768)
+              (equal (j/jget-str r "dec1" "") "OK") (equal (j/jget-str r "dec1Dup" "") "ERR_STALE")
+              (fx= (j/jget-int r "retCnt" -1) 0) (fx= (j/jget-int r "retRes" -1) 0)
+              (equal (j/jget-str r "dec2" "") "ERR_STALE")
+              (equal (j/jget-str r "tBadSl" "") "ERR_STALE") (equal (j/jget-str r "tBadObj" "") "ERR_STALE")
+              (equal (j/jget-str r "nfeBad" "") "ERR_STALE")
+              (fx>= (j/jget-int r "rowsLen" 0) 4) (fx>= (j/jget-int r "preRows" 0) 4)
+              (equal (j/jget-str r "gapCode" "") "ERR_STATE") (not (equal gap-pre gap-post))
+              (not (fx= (j/jget-int r "lockStAfterGap" 1) 1))
+              (j/jget-bool r "detL" nil) (fx= (j/jget-int r "detLock" 0) 3)
+              (equal (j/jget-str r "detHand" "") "lock")
+              (fb-app-retired-p det-pre det-post) (j/jget-bool r "detDelivNull" nil)
+              (rejected-with (j/jget-map r "droCr" (map)) "ERR_IO")
+              (equal (j/jget-str r "droPhase" "") "degraded_ro")
+              (jbool-true r "droQOk") (jbool-true r "droQRowsIsArr") (fx>= (j/jget-int r "droQRowsLen" 0) 4)
+              (j/jget-bool r "droMutNull" nil)
+              (j/jget-bool r "preDelNull" nil) (j/jget-bool r "unrDelNull" nil)
+              (rejected-with (j/jget-map r "unrRead" (map)) "kernel read returned -2")
+              (j/jget-bool r "shimRowsNull" nil) (j/jget-bool r "shimLocked" nil)
+              (j/jget-bool r "shimAfsNull" nil) (equal (j/jget-str r "postGapCode" "") "ERR_STATE")
+              (equal (j/jget-str r "phPhase" "") "persist_uncertain")
+              (j/jget-bool r "frBoot" nil)
+              (rejected-with (j/jget-map r "frRest" (map)) "ERR_STATE")
+              (jbool-false r "fqOk") (j/jget-bool r "fqDelNull" nil))
+         "E2E 4 failed")
+    (print "[PASS] Node E2E 4: clock-rewind isolation, required schemas, destination + live-kernel delivery fence, sticky resize-safe ERR_STALE handles, live tile/flow prechecks, real watchdog-lock fence, pagehide latch, framed_ro")
+    t))
+
+;; Assert all 4 pinned non-corrupt anti-rollback entries rejected with their exact code and exactly 1 mount call.
+(def- check-anti-rb ((xs (vec any)) (exps (vec str)) (i i64)) -> bool
+  (cond
+    ((and (fx= i 0) (not (fx= (len xs) (len exps))))
+     (error (cat "anti-rollback expected " (str (len exps)) " cases, got " (str (len xs)))))
+    ((fx>= i (len exps)) t)
+    (t
+     (let* ((e (at xs i))
+            (exp (at exps i))
+            (cd (j/jget-str e "code" "")))
+       (chk (and (equal cd exp)
+                 (rejected-with (j/jget-map e "res" (map)) exp)
+                 (fx= (j/jget-int e "calls" 0) 1))
+            (cat "anti-rollback failed for " exp))
+       (check-anti-rb xs exps (fx+ i 1))))))
+
+;; Assert E2E 5 (fence double write, recovery gating, Web Lock, backend identity, anti-rollback).
+(def- verify-e5 ((r5 (map str any))) -> bool !io
+  (let ((ex-len (j/jget-int r5 "exLen" 0)))
+    (check-boot-unlock-logs r5)
+    (chk (and (j/jget-bool r5 "revOk" nil) (j/jget-bool r5 "sp0Rev" nil) (not (j/jget-bool r5 "q1Fail" t))
+              (rejected-with (j/jget-map r5 "injSave" (map)) "injected save failure")
+              (equal (j/jget-str r5 "poisPhase" "") "persist_uncertain") (j/jget-bool r5 "poisoned" nil)
+              (rejected-with (j/jget-map r5 "poisMut" (map)) "persistence uncertain")
+              (rejected-with (j/jget-map r5 "poisDirty" (map)) "persistence uncertain")
+              (rejected-with (j/jget-map r5 "dg0" (map)) "ERR_RIGHTS")
+              (rejected-with (j/jget-map r5 "dg1" (map)) "ERR_RIGHTS")
+              (rejected-with (j/jget-map r5 "dg2" (map)) "ERR_RIGHTS")
+              (rejected-with (j/jget-map r5 "dgHealthy" (map)) "ERR_STATE")
+              (j/jget-bool r5 "healthyPresent" nil)
+              (rejected-with (j/jget-map r5 "discBeforeExp" (map)) "offline export required")
+              (fx> ex-len 0) (vec-has-int (j/jget-vec r5 "exCandLens" (vec)) ex-len 0)
+              (j/jget-bool r5 "discAfterExp" nil) (j/jget-bool r5 "filesGone" nil)
+              (rejected-with (j/jget-map r5 "lkNull" (map)) "ERR_BUSY")
+              (rejected-with (j/jget-map r5 "lkBusy" (map)) "ERR_BUSY")
+              (rejected-with (j/jget-map r5 "noRam" (map)) "ERR_NOSYS")
+              (rejected-with (j/jget-map r5 "emptyUuid" (map)) "ERR_CAS")
+              (equal (j/jget-str r5 "sc1" "") "corrupt") (equal (j/jget-str r5 "sc2" "") "corrupt")
+              (rejected-with (j/jget-map r5 "scZero" (map)) "ERR_CORRUPT")
+              (rejected-with (j/jget-map r5 "partDel" (map)) "ERR_IO: partial")
+              (rejected-with (j/jget-map r5 "legSave" (map)) "ERR_SIZE")
+              (rejected-with (j/jget-map r5 "legLoad" (map)) "ERR_SIZE")
+              (rejected-with (j/jget-map r5 "idbAb" (map)) "abort")
+              (rejected-with (j/jget-map r5 "idbBadWg" (map)) "ERR_CORRUPT")
+              (check-anti-rb (j/jget-vec r5 "antiRb" (vec)) (vec "ERR_STATE" "ERR_LIMIT" "ERR_ARG" "ERR_IO") 0))
+         "E2E 5 failed")
+    t))
+
+;; Assert E2E 5b (pagehide during save, close races, live Files New, quarantine overlay & recovery UI controls).
+(def- verify-e5b ((r5b (map str any)) (dump-dir str)) -> bool (!io !fs-ro)
+  (let ((rel-names (j/jget-vec r5b "relNames" (vec)))
+        (wg0 (j/jget-int r5b "wg0" 0))
+        (wg1 (j/jget-int r5b "wg1" 0))
+        (wg2 (j/jget-int r5b "wg2" 0))
+        (wg-rel (j/jget-int r5b "wgRel" 0))
+        (fb-lock (read-file (sh/path-join dump-dir "e5b_lock.rgba")))
+        (fb-unl (read-file (sh/path-join dump-dir "e5b_unl.rgba")))
+        (fb-q1 (read-file (sh/path-join dump-dir "e5b_q1.rgba")))
+        (fb-q2 (read-file (sh/path-join dump-dir "e5b_q2.rgba")))
+        (rec-saved (read-file (sh/path-join dump-dir "e5b_saved.bin")))
+        (rec-del (read-file (sh/path-join dump-dir "e5b_del.bin"))))
+    (check-boot-unlock-logs r5b)
+    (chk
+      (and (rejected-with (j/jget-map r5b "phMut" (map)) "ERR_STATE")
+        (j/jget-bool r5b "phIntent" nil)
+        (j/jget-bool r5b "noteOk" nil)
+        (not (j/jget-bool r5b "noteDirty" t))
+        (j/jget-bool r5b "arm" nil)
+        (j/jget-bool r5b "qArmed" nil)
+        (j/jget-bool r5b "rvResOk" nil)
+        (j/jget-bool r5b "rvOpRevoked" nil)
+        (not (j/jget-bool r5b "qRv" t))
+        (equal (j/jget-str r5b "tileRv" "") "ERR_STALE")
+        (j/jget-bool r5b "fwN" nil)
+        (j/jget-bool r5b "kbdH" nil)
+        (j/jget-bool r5b "kbdOk" nil)
+        (fx> wg1 wg0)
+        (vec-has-str (j/jget-vec r5b "kbdNames" (vec)) "kbd_live.txt" 0)
+        (j/jget-bool r5b "ptrOk" nil)
+        (fx> wg2 wg1)
+        (vec-has-str (j/jget-vec r5b "ptrNames" (vec)) "ptr_live.txt" 0)
+        (fx>= wg-rel wg2)
+        (vec-has-str rel-names "kbd_live.txt" 0)
+        (vec-has-str rel-names "ptr_live.txt" 0)
+        (rejected-with (j/jget-map r5b "fMut" (map)) "ERR_STATE")
+        (fx= (j/jget-int r5b "fSaves" 0) 1)
+        (rejected-with (j/jget-map r5b "restCl" (map)) "ERR_STATE")
+        (equal (j/jget-str r5b "restPhase" "") "awaiting_restore")
+        (rejected-with (j/jget-map r5b "puInOp" (map)) "ERR_STATE")
+        (equal (j/jget-str r5b "puPh" "") "persist_uncertain")
+        (j/jget-bool r5b "puInt" nil)
+        (rejected-with (j/jget-map r5b "clrRace" (map)) "ERR_STATE")
+        (equal (j/jget-str r5b "clrPh" "") "persist_uncertain")
+        (j/jget-bool r5b "clrInt" nil)
+        (rejected-with (j/jget-map r5b "opRace" (map)) "ERR_STATE")
+        (fx= (j/jget-int r5b "destW" -1) 0)
+        (j/jget-bool r5b "opInt" nil)
+        (j/jget-bool r5b "lockRecompOk" nil)
+        (j/jget-bool r5b "launchFilesOk" nil)
+        (j/jget-bool r5b "puSameOk" nil)
+        (equal (j/jget-str r5b "puSamePhase" "") "persist_uncertain")
+        (j/jget-bool r5b "qpSameOk" nil)
+        (equal (j/jget-str r5b "qpSamePhase" "") "quarantined_ro")
+        (j/jget-bool r5b "qRec1OkVal" nil)
+        (j/jget-bool r5b "qRec1Strip" nil)
+        (fb-app-retired-p fb-unl fb-q1)
+        (fb-rect-rgb-changed-p fb-lock fb-q1)
+        (has r5b "qUnl")
+        (or (j/json-null-p (get r5b "qUnl")) (jbool-false r5b "qUnl"))
+        (equal (j/jget-str r5b "km2Phase" "") "quarantined_ro")
+        (j/jget-bool r5b "qRec2OkVal" nil)
+        (j/jget-bool r5b "qRec2Strip" nil)
+        (fb-app-retired-p fb-unl fb-q2)
+        (fb-rect-rgb-changed-p fb-lock fb-q2)
+        (equal (j/jget-str r5b "stIQPhase" "") "quarantined_ro")
+        (equal (j/jget-str r5b "iqReason" "") "quarantined")
+        (j/jget-bool r5b "expIQ" nil)
+        (fx= (j/jget-int r5b "expIQRawLen" -1) (j/jget-int r5b "memRecBytesLen" -2))
+        (j/jget-bool r5b "discIQ" nil)
+        (j/jget-bool r5b "iqGone" nil)
+        (equal (j/jget-str r5b "ndAct" "") "export-quarantine")
+        (j/jget-bool r5b "ndOk" nil)
+        (j/jget-bool r5b "ndHid1" nil)
+        (j/jget-bool r5b "ndDis1" nil)
+        (not (j/jget-bool r5b "ndConfHid1" t))
+        (j/jget-bool r5b "ndHidUntr" nil)
+        (not (j/jget-bool r5b "ndHidTr" t))
+        (not (j/jget-bool r5b "ndDisTr" t))
+        (j/jget-bool r5b "ndConfHidAfter" nil)
+        (not (j/jget-bool r5b "nsOk" t))
+        (j/jget-bool r5b "nsHid" nil)
+        (j/jget-bool r5b "afPendHid" nil)
+        (j/jget-bool r5b "afPendDis" nil)
+        (not (j/jget-bool r5b "afFalseOk" t))
+        (j/jget-bool r5b "afFalseHid" nil)
+        (j/jget-bool r5b "afFalseDis" nil)
+        (not (j/jget-bool r5b "tInitExpHid" t))
+        (j/jget-bool r5b "tInitDiscHid" nil)
+        (j/jget-bool r5b "tInitConfHid" nil)
+        (rejected-with (j/jget-map r5b "memTamp" (map)) "ERR_CAS")
+        (j/jget-bool r5b "tPendHid" nil)
+        (fx= (j/jget-int r5b "tDelLen" 0) 1)
+        (equal rec-del rec-saved)
+        (not (j/jget-bool r5b "tUnlHid" t))
+        (fx= (j/jget-int r5b "tLastExpLen" -1) (j/jget-int r5b "savedRecLen" -2))
+        (fx= (j/jget-int r5b "tShaLen" 0) 64)
+        (equal (j/jget-str r5b "tEv0Act" "") "export-quarantine")
+        (j/jget-bool r5b "tEv0" nil)
+        (equal (j/jget-str r5b "tEv1Act" "") "discard-quarantine")
+        (j/jget-bool r5b "tEv1" nil)
+        (j/jget-bool r5b "tLastExpNull" nil)
+        (j/jget-bool r5b "tMemRecNull" nil))
+      "E2E 5b failed")
+    (print "[PASS] Node E2E 5b: pagehide during save, close-between-fence-writes/restore, live Files New (kbd+ptr+reload), host recovery controls & Memory/IDB export identity")
+    (print "[PASS] Node E2E 5: automatic fence double write vs slot loss, fail-stop writer queue, gesture-gated export-before-discard, Web Lock ERR_BUSY, exact-UUID CAS, sidecar conflict, partial delete, legacy oversize, IDB onabort")
+    t))
+
+;; Assert E2E 6 (peak linear memory <= 64 MiB) and E2E 7 (Track 4 FS Lab & lazy alien_fs_sync.wasm).
+(def- verify-e6-and-e7 ((r6 (map str any)) (r7 (map str any))) -> bool !io
+  (let* ((peak (j/jget-int r6 "peak" 0))
+         (sents (j/jget-vec r7 "sents" (vec)))
+         (exp1 (j/jget-map r7 "exp1" (map)))
+         (exp2 (j/jget-map r7 "exp2" (map)))
+         (tex (j/jget-map r7 "tampExec" (map)))
+         (pm (j/jget-vec r7 "probeMatches" (vec)))
+         (tr (j/jget-vec r7 "tickRes" (vec)))
+         (ep0 (j/jget-int r7 "ep0" 0))
+         (ep-h (j/jget-int r7 "epH" 0))
+         (ep-aft (j/jget-int r7 "epAft" 0)))
+    (check-boot-unlock-logs r6)
+    (check-boot-unlock-logs r7)
+    (chk (and (equal (j/jget-str r6 "big" "") "ERR_QUOTA")
+              (j/jget-bool r6 "putOk" nil)
+              (fx> peak 0) (fx<= peak 67108864))
+         (cat "E2E 6 peak linear memory failed: " (str peak)))
+    (print (cat "[PASS] Node E2E 6: 1 MiB seed/persist + 64 KiB request + 40 KiB put peak linear memory " (str peak) " B <= 64 MiB"))
+    (chk (and (j/jget-bool r7 "putROk" nil) (j/jget-bool r7 "snapROk" nil)
+              (j/jget-bool r7 "delROk" nil) (j/jget-bool r7 "rbROk" nil)
+              (not (vec-has-str (j/jget-vec r7 "afterDelLabels" (vec)) "tt.md" 0))
+              (vec-has-str (j/jget-vec r7 "afterRbLabels" (vec)) "tt.md" 0)
+              (vec-has-str (j/jget-vec r7 "afterRelLabels" (vec)) "tt.md" 0)
+              (fx>= (j/jget-int r7 "itemsBef" 0) 1) (fx= (j/jget-int r7 "itemsAft" -1) 0)
+              (j/jget-bool r7 "arm1Ok" nil) (j/jget-bool r7 "rev1Ok" nil)
+              (equal (j/jget-str r7 "sp1Code" "") "ERR_RIGHTS")
+              (j/jget-bool r7 "arm2Ok" nil) (j/jget-bool r7 "rev2Ok" nil)
+              (equal (j/jget-str r7 "sp2Rev" "") "ERR_RIGHTS")
+              (j/jget-bool r7 "sp1Put" nil) (j/jget-bool r7 "sp2Restored" nil)
+              (j/jget-bool r7 "thisOk" nil) (fx= (j/jget-int r7 "f0" -1) 0)
+              (fx= (j/jget-int r7 "dAft" -1) (fx+ (j/jget-int r7 "dBef" -10) 1))
+              (equal (j/jget-str r7 "ph5a" "") "writable")
+              (fx= (j/jget-int r7 "cAft5a" -1) (j/jget-int r7 "cBef5a" -2))
+              (fx= (j/jget-int r7 "pan5a" -1) 0)
+              (fx= (j/jget-int r7 "fTab2" -1) 0) (j/jget-bool r7 "cfDis0" nil) (j/jget-bool r7 "ok600" nil)
+              (not (j/jget-bool r7 "cfBtnDisAfter" t))
+              (equal (j/jget-str r7 "ph5b" "") "writable") (j/jget-bool r7 "ok5b" nil)
+              (equal (j/jget-str r7 "ph5c" "") "writable") (j/jget-bool r7 "ok5c" nil)
+              (j/jget-bool r7 "snapPreOk" nil)
+              (fx> (j/jget-int r7 "fAft" 0) (j/jget-int r7 "fPre" 999999))
+              (equal (j/jget-str r7 "sp2Rev5d" "") "ERR_RIGHTS") (equal (j/jget-str r7 "rbRev5d" "") "ERR_RIGHTS")
+              (j/jget-bool r7 "sp2RelRev" nil)
+              (rejected-with (j/jget-map r7 "tampLoad" (map)) "ERR_CORRUPT")
+              (not (j/jget-bool tex "ok" t)) (equal (j/jget-str tex "code" "") "ERR_CORRUPT")
+              (rejected-with (j/jget-map r7 "extLoad" (map)) "ERR_CORRUPT")
+              (fx= (len sents) 3) (equal (str (at sents 0)) "ERR_ARG")
+              (equal (str (at sents 1)) "ERR_SIZE") (equal (str (at sents 2)) "ERR_NOMEM")
+              (j/jget-bool r7 "rInitOk" nil) (fx= (j/jget-int r7 "aCnt" 0) 3) (fx= (j/jget-int r7 "bCnt" -1) 0)
+              (fx= (j/jget-int r7 "f1" 0) 1)
+              (equal (j/jget-str r7 "aRcType" "") "bigint") (equal (j/jget-str r7 "aRcStr" "") "-3")
+              (equal (j/jget-str r7 "aLenType" "") "bigint") (equal (j/jget-str r7 "aLenStr" "") "0")
+              (fx= (j/jget-int r7 "atomCnt" 0) 3)
+              (not (vec-has-str (j/jget-vec r7 "atomLabels" (vec)) "atomic.md" 0))
+              (j/jget-bool r7 "putAOk" nil)
+              (vec-has-str (j/jget-vec r7 "putALabels" (vec)) "atomic.md" 0)
+              (fx= (j/jget-int exp1 "nodes_sent" 0) 1) (fx= (j/jget-int exp1 "leaves_sent" 0) 4)
+              (fx= (j/jget-int exp1 "filtered_local_only" 0) 1)
+              (equal (j/jget-str r7 "imp1Ph" "") "applied_unacked")
+              (equal (j/jget-str r7 "rDupExp" "") "ERR_PRECONDITION")
+              (equal (j/jget-str r7 "ack1Ph" "") "idle") (fx= (j/jget-int r7 "ack1Out" 0) 3)
+              (j/jget-bool r7 "rPutR2Ok" nil)
+              (fx= (j/jget-int exp2 "cids_reused" 0) 5) (fx= (j/jget-int exp2 "leaves_sent" 0) 1)
+              (fx= (j/jget-int exp2 "nodes_sent" -1) 0)
+              (fx= (len pm) 4) (check-all-true pm 0)
+              (equal (j/jget-str r7 "rstLenType" "") "bigint") (equal (j/jget-str r7 "rstLenStr" "") "0")
+              (not (j/jget-bool r7 "rstReady" t))
+              (fx>= ep-h (fx+ ep0 2)) (fx> ep-aft ep-h)
+              (not (j/jget-bool r7 "rTrapOk" t)) (equal (j/jget-str r7 "rTrapCode" "") "ERR_STATE")
+              (not (j/jget-bool r7 "trapLoaded" t)) (j/jget-bool r7 "rRecOk" nil)
+              (fx= (j/jget-int r7 "instCnt" 0) 2) (j/jget-bool r7 "tLoadedAft" nil)
+              (j/jget-bool r7 "prodNull" nil) (fx= (len tr) 7) (check-ticks-ok tr 0)
+              (j/jget-bool r7 "rTkPut" nil) (j/jget-bool r7 "stallLocked" nil) (j/jget-bool r7 "rStallNull" nil))
+         "E2E 7 failed")
+    (print "[PASS] Node E2E 7 (Track 4 afs-live-sync-ui): zero-sink, CoW rollback+reload, 3 paused-queue fences, Space 1/2 slot & Space 3:FENCE revoke, lazy alien_fs_sync.wasm -3n/0n atomicity, M1/M2/L6, watchdog-tick, partial CID reuse & 4 exact probes")
+    t))
+
+;; Assert real-browser persistence gate observations; returns t if ran, nil if skipped.
+(def- verify-browser ((b (map str any)) (req-browser bool)) -> bool !io
+  (if (j/jget-bool b "skipped" nil)
+    (let ((why (j/jget-str b "reason" "playwright-core / Chromium not installed")))
+      (if req-browser
+        (error (cat "real-browser persistence gate required but " why))
+        (progn (print (cat "[SKIP] REAL-BROWSER PERSISTENCE GATE: " why)) nil)))
+    (let* ((w (j/jget-map b "w" (map)))
+           (r (j/jget-map b "r" (map)))
+           (o (j/jget-map b "o" (map))))
+      (chk (and (equal (j/jget-str w "cas" "") "ERR_CAS")
+                (fx= (j/jget-int w "afterAbortWg" -1) (j/jget-int w "intentWg" -2))
+                (fx= (j/jget-int w "afterAbortByte" -1) 17)
+                (equal (j/jget-str r "status" "") "ok")
+                (fx= (j/jget-int r "wg" -1) (j/jget-int w "wg" -2))
+                (j/jget-bool r "intent" nil) (fx= (j/jget-int r "firstByte" -1) 34)
+                (j/jget-bool b "held" nil) (s/contains (j/jget-str b "busy" "") "ERR_BUSY")
+                (not (has o "error"))
+                (s/contains (j/jget-str o "busy" "") "ERR_BUSY")
+                (fx= (j/jget-int o "cands" 0) 2) (equal (j/jget-str o "status" "") "ok")
+                (fx= (j/jget-int o "left" 0) 1) (fx= (j/jget-int o "firstByte" 0) 1)
+                (j/jget-bool o "quarantined" nil))
+           "REAL-BROWSER PERSISTENCE GATE assertion failed")
+      (print "[PASS] REAL-BROWSER PERSISTENCE GATE (Chromium): strict IDB CAS/intent/reload, cross-tab Web Lock ERR_BUSY, Worker OPFS session fence + A/B torn slot + quarantine sidecar")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; 4. CLI parsing, sync Wasm build, and orchestration
+;; ---------------------------------------------------------------------------
+
+;; True when flag appears in CLI args.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Extract value following flag (e.g. --node-bin <path>), or nil if absent.
+(def- flag-val ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (flag-val (cdr args) flag))))
+
+;; First non-flag positional CLI argument (skipping --node-bin <val>), or "".
+(def- first-pos ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((and (equal (car args) "--node-bin") (not (null (cdr args)))) (first-pos (cdr (cdr args))))
+    ((not (s/starts-with (car args) "--")) (car args))
+    (t (first-pos (cdr args)))))
+
+;; Locate repository root containing examples/alien_os/desktop/fs_sync_wasm.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir ".")) nil)
+    ((sh/file-p (sh/path-join dir "examples/alien_os/desktop/fs_sync_wasm.aln")) dir)
+    ((equal dir (sh/dirname dir)) nil)
+    (t (find-root (sh/dirname dir)))))
+
+;; Run full Node + optional browser persistence suite with Pure-Alien framebuffer/record checks.
+(def- run-full ((root str) (node-bin str) (wasm-path str) (sync-path str) (req-browser bool)) -> i64 (!io !fs-ro !exec !try)
+  (sh/with-temp-dir "alienfs-e2e-dump"
+    (lambda ((dump-dir str)) -> i64
+      (let* ((sync-cid (s/bytes-to-hex (sha256 (read-file sync-path))))
+             (shim (sh/path-join root "tests/web/desktop_fs_sync_shim.mjs"))
+             (rr (sh/exec-cmd (list node-bin shim wasm-path sync-path sync-cid dump-dir)
+                              "[\"e2\",\"e3\",\"e3b\",\"e4\",\"e5\",\"e5b\",\"e6\",\"e7\",\"browser\"]"))
+             (_ (chk (fx= (at rr 0) 0) (cat "desktop_fs_sync_shim exited " (str (at rr 0)) ": " (at rr 2))))
+             (dec (j/decode (at rr 1)))
+             (_ (chk (eq (car dec) 'ok) "desktop_fs_sync_shim bad JSON"))
+             (res (cdr dec)))
+        (verify-e2 (j/jget-map res "e2" (map)))
+        (verify-e3-and-e3b (j/jget-map res "e3" (map)) (j/jget-map res "e3b" (map)))
+        (verify-e4 (j/jget-map res "e4" (map)) dump-dir)
+        (verify-e5 (j/jget-map res "e5" (map)))
+        (verify-e5b (j/jget-map res "e5b" (map)) dump-dir)
+        (verify-e6-and-e7 (j/jget-map res "e6" (map)) (j/jget-map res "e7" (map)))
+        (let ((ran (verify-browser (j/jget-map res "browser" (map)) req-browser)))
+          (print (if ran
+                   "[PASS] desktop_fs_sync_e2e: ALL Node v24 Wasm32 persistence & crash-recovery checks + real-browser persistence gate passed"
+                   "[PASS] desktop_fs_sync_e2e: ALL Node v24 Wasm32 persistence & crash-recovery checks passed (real-browser gate skipped)"))
+          0)))))
+
+;; Entry point supporting <wasm-path>, --node-bin <path>, --browser-only, --require-browser, and ALIEN_REQUIRE_BROWSER=1.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (browser-only (has-flag args "--browser-only"))
+         (req-browser (or (has-flag args "--require-browser") (equal (or (sh/getenv "ALIEN_REQUIRE_BROWSER") "") "1")))
+         (wasm-path (first-pos args))
+         (override (or (flag-val args "--node-bin") (sh/getenv "NODE_BIN")))
+         (node-bin (if (null override) (sh/which "node") override))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (sh/cwd)) (if (null script) nil (find-root (sh/dirname script))))))
+    (cond
+      ((null root) (print-err "[FAIL] desktop_fs_sync_e2e: run from Alien repo root") 1)
+      ((null node-bin)
+       (if req-browser
+         (progn (print-err "[FAIL] desktop_fs_sync_e2e: node required") 1)
+         (progn (print "[SKIP] desktop_fs_sync_e2e: node not found") 0)))
+      ((not (and (s/starts-with node-bin "/") (sh/file-p node-bin) (sh/exec-p node-bin)))
+       (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
+      (browser-only
+       (let* ((shim (sh/path-join root "tests/web/desktop_fs_sync_shim.mjs"))
+              (rr (sh/exec-cmd (list node-bin shim "" "" "") "[\"browser\"]"))
+              (_ (chk (fx= (at rr 0) 0) (cat "desktop_fs_sync_shim exited " (str (at rr 0)) ": " (at rr 2))))
+              (dec (j/decode (at rr 1)))
+              (_ (chk (eq (car dec) 'ok) "desktop_fs_sync_shim bad JSON")))
+         (verify-browser (j/jget-map (cdr dec) "browser" (map)) req-browser)
+         0))
+      (t
+       (chk (and (fx> (len wasm-path) 0) (sh/file-p wasm-path)) (cat "missing wasm path arg: " wasm-path))
+       (test-abi-allowlist wasm-path)
+       (check-track4-static root)
+       (let ((sib (sh/path-join (sh/dirname wasm-path) "alien_fs_sync.wasm")))
+         (if (sh/file-p sib)
+           (run-full root node-bin wasm-path sib req-browser)
+           (sh/with-temp-dir "alienfs-sync-wasm"
+             (lambda ((tmp str)) -> i64
+               (let* ((out-w (sh/path-join tmp "alien_fs_sync.wasm"))
+                      (rb (sh/exec-cmd (list (sh/path-join root "build/alien")
+                                             "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                                             "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "32" "--wasm-max-pages" "512"
+                                             "--lib-dir" (sh/path-join root "lib")
+                                             "--file" (sh/path-join root "examples/alien_os/desktop/fs_sync_wasm.aln")
+                                             "--out-obj" out-w) "")))
+                 (chk (fx= (at rb 0) 0) (cat "fs_sync_wasm.aln compile failed: " (at rb 2)))
+                 (run-full root node-bin wasm-path out-w req-browser))))))))))

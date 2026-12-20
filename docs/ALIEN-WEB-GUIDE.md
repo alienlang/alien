@@ -791,15 +791,15 @@ It also serves a `StaticBundle` hosting `/app.js`, `/wasm_bridge.mjs` and `/wasm
 ./fullstack --serve --port 0 --wasm-path wasm_rpc.wasm --bridge-path lib/web/wasm_bridge.mjs
 ```
 
-[`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs) drives the same binary end to end:
+[`tests/web/browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln) (+ thin [`browser_e2e_shim.mjs`](../tests/web/browser_e2e_shim.mjs)) drives the same binary end to end:
 
 - **Default Node.js 24 mode (native `fetch`, `WebSocket` and `WebAssembly`):** compiles the server and `wasm32-web` client, then checks SSR escaping, the CSP, `StaticBundle` ETag/`304` and Wasm serving.
   - Also checks 105 live Wasm `ALNR` calls (61-bit BigInt boundaries and fail-closed `412`/`415`/`400` errors), WebSocket and SSE fan-out with Origin gating, and clean `SIGTERM` shutdown.
-- **Headless Chromium mode (`--chromium` or `ALIEN_E2E_CHROMIUM=1`):** drives headless Chromium through Playwright and requires zero CSP or console errors; missing Playwright or Chromium is reported as `[SKIP]`.
+- **Headless Chromium mode (`ALIEN_E2E_CHROMIUM=1`, or `--chromium` on a compiled binary):** drives headless Chromium through Playwright and requires zero CSP or console errors; missing Playwright or Chromium is reported as `[SKIP]`.
 
 ```bash
-node tests/web/browser_e2e_test.mjs
-node tests/web/browser_e2e_test.mjs --chromium
+./build/alien --acr -O2 --lib-dir lib --file tests/web/browser_e2e_test.aln --run xa-cli-main
+ALIEN_E2E_CHROMIUM=1 ./build/alien --acr -O2 --lib-dir lib --file tests/web/browser_e2e_test.aln --run xa-cli-main
 ```
 
 ---
