@@ -1267,7 +1267,7 @@
                              (if otel-p (cons (xa-obj-otel-fork-sym pfx) g0) g0))
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
-                              (cons 'bss-lbls (cddr rt-split))))
+                              (cons 'bss-lbls (cddr rt-split)) (cons 'ro-ok-p t)))
                   (_dbg-ok (xa-acr-a64-check-obj-scope-dbg u-dbg-drops u-dbg-refs code-all data-all (cddr rt-split) gdefs))
                   (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))))
              (xa-acr-a64-obj-emit-fin bundle opt-rforms0 exts td1 apple-p ffi on-p user-lfuncs modf))))))))

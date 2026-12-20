@@ -331,8 +331,8 @@
       (chk (and ok (fx> (at ea 0) 1000) (fx= (at ea 1) 0))
         (cat "ELF64 FDE/.debug_ranges/.debug_aranges fit their .text.* sections: " (str (at ea 0)) " checked, " (str (at ea 1)) " straddling (x86-64/AArch64 -g, -Os -g, --lib-shared-rt, --emit-lib-rt eh-only)")
         (cat (str ea) (s8c-errs rs) (s8c-errs rr)))
-      (chk (and ok (fx>= (at mi 0) 200) (fx= (at mi 1) 0) (fx= (at md 1) 0) (fx= nf 0))
-        (cat "Mach-O64 atom map (N_ALT_ENTRY + n_value): " (str (at mi 0)) " atoms, " (str (at mi 1)) " unrelocated cross-atom branch sites, "
+      (chk (and ok (fx>= (at mi 0) 15) (fx< (at mi 0) 100) (fx= (at mi 1) 0) (fx= (at md 1) 0) (fx= nf 0))
+        (cat "Mach-O64 atom map (N_ALT_ENTRY + n_value): " (str (at mi 0)) " coalesced atoms, " (str (at mi 1)) " unrelocated cross-atom branch sites, "
              (str nf) " atoms not at a DWARF subprogram start (.L* landing pad or switch arm)")
         (cat "ios=" (str (at mi 1)) " darwin=" (str (at md 1)) " nonfn=" (str nf)))
       (chk (and ok (fx>= (elf-sec-named ia ".text.xjt_api" 0) 0) ip)
@@ -3525,6 +3525,360 @@
       "Lr0x/Lr1y exports & --lib-prefix Lr0_ keep own ELF64 sections & Mach-O64 primary atoms; xdbg_/xjta_/xjtb_/xjtd_/xjtbl_ fail closed"
       (cat "ns=" (str ns-ok) " x64=" (at rlx2 2) " a64=" (at rla2 2) " ios=" (at rli2 2)) f2)))
 
+;; Extract NUL-terminated ASCII string from `b[off..off+max-n)`.
+(def- cstr-at-go ((b str) (off i64) (k i64) (max-n i64)) -> str
+  (if (or (fx>= k max-n) (fx= (byte b (fx+ off k)) 0)) (sub b off (fx+ off k)) (cstr-at-go b off (fx+ k 1) max-n)))
+
+;; Return NUL-terminated Mach-O 16-byte section/segment name field at `off`.
+(def- cstr-at ((b str) (off i64) (max-n i64)) -> str (cstr-at-go b off 0 max-n))
+
+;; Locate a Mach-O `section_64` header offset matching `(want-seg, want-sec)`, or -1 if absent.
+(def- s8c-macho-find-sec ((b str) (s0 i64) (i i64) (n i64) (want-seg str) (want-sec str)) -> i64
+  (if (fx>= i n) -1
+    (let* ((q (fx+ s0 (fx* i 80)))
+           (sn (cstr-at b q 16))
+           (sg (cstr-at b (fx+ q 16) 16)))
+      (if (and (equal sg want-seg) (equal sn want-sec)) q (s8c-macho-find-sec b s0 (fx+ i 1) n want-seg want-sec)))))
+
+;; Count primary (non-`N_ALT_ENTRY`) symbols in Mach-O section ordinal `want-ord`.
+(def- s8c-macho-count-prim-ord ((b str) (so i64) (i i64) (n i64) (want-ord i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((e (fx+ so (fx* i 16)))
+           (nty (byte b (fx+ e 4))) (nsc (byte b (fx+ e 5))) (nd (u16 b (fx+ e 6)))
+           (ok (and (fx= (fxand nty 224) 0) (fx= (fxand nty 14) 14) (fx= nsc want-ord) (fx= (fxand nd 512) 0))))
+      (s8c-macho-count-prim-ord b so (fx+ i 1) n want-ord (if ok (fx+ acc 1) acc)))))
+
+;; Count external defined (`N_SECT|N_EXT`) `__text` symbols that carry `N_ALT_ENTRY` (must be 0) and collect their offsets.
+(def- s8c-macho-ext-text-chk ((b str) (so i64) (sto i64) (i i64) (n i64) (alt-ext i64) (ext-m (map str i64))) -> (vec any)
+  (if (fx>= i n) (vec alt-ext ext-m)
+    (let* ((e (fx+ so (fx* i 16)))
+           (sx (u32 b e)) (nty (byte b (fx+ e 4))) (nsc (byte b (fx+ e 5)))
+           (nd (u16 b (fx+ e 6))) (nv (u64 b (fx+ e 8))))
+      (if (and (fx= (fxand nty 224) 0) (fx= (fxand nty 15) 15) (fx= nsc 1))
+        (let ((nm (cstr-at b (fx+ sto sx) 128)))
+          (s8c-macho-ext-text-chk b so sto (fx+ i 1) n
+            (if (not (fx= (fxand nd 512) 0)) (fx+ alt-ext 1) alt-ext)
+            (put ext-m nm nv)))
+        (s8c-macho-ext-text-chk b so sto (fx+ i 1) n alt-ext ext-m)))))
+
+;; Inspect Mach-O64 layout for Apple `ld-prime` size-regression invariants:
+;; returns `#(text-al has-cu n-tprim n-dprim has-eh ext-alt-cnt ext-distinct-p)`.
+(def- s8c-macho-ld-inspect ((b str)) -> (vec i64)
+  (let* ((w (macho-walk-cmds b 32 (u32 b 16) -1 0 0 0 0))
+         (lc (at w 0)) (so (u32 b (fx+ lc 8))) (ns (u32 b (fx+ lc 12))) (sto (u32 b (fx+ lc 16)))
+         (nsects (u32 b 96)) (s0 104)
+         (qt (s8c-macho-find-sec b s0 0 nsects "__TEXT" "__text"))
+         (qc (s8c-macho-find-sec b s0 0 nsects "__TEXT" "__const"))
+         (qcu (s8c-macho-find-sec b s0 0 nsects "__LD" "__compact_unwind"))
+         (qeh (s8c-macho-find-sec b s0 0 nsects "__TEXT" "__eh_frame"))
+         (tal (if (fx>= qt 0) (u32 b (fx+ qt 52)) -1))
+         (d-ord (if (fx>= qc 0) 3 2))
+         (n-tprim (s8c-macho-count-prim-ord b so 0 ns 1 0))
+         (n-dprim (s8c-macho-count-prim-ord b so 0 ns d-ord 0))
+         (ec (s8c-macho-ext-text-chk b so sto 0 ns 0 (map)))
+         (em (at ec 1))
+         (dist-p (and (has em "_s8c_add_fast") (has em "_s8c_heavy_str_len") (has em "_s8c_sw_dispatch")
+                      (not (fx= (get em "_s8c_add_fast") (get em "_s8c_heavy_str_len")))
+                      (not (fx= (get em "_s8c_add_fast") (get em "_s8c_sw_dispatch")))
+                      (not (fx= (get em "_s8c_heavy_str_len") (get em "_s8c_sw_dispatch"))))))
+    (vec tal (if (fx>= qcu 0) 1 0) n-tprim n-dprim (if (fx>= qeh 0) 1 0) (at ec 0) (if dist-p 1 0))))
+
+;; Inspect a synthetic Mach-O64 object produced from an AArch64 bundle via `build/alien-compiler --call`:
+;; returns `#(ok n-tprim ext-alt-cnt off-map-str)` by querying symbol offsets + primary flags.
+(def- s8c-macho-sym-map ((b str) (so i64) (sto i64) (i i64) (n i64) (m (map str (vec i64)))) -> (map str (vec i64))
+  (if (fx>= i n) m
+    (let* ((e (fx+ so (fx* i 16)))
+           (sx (u32 b e)) (nty (byte b (fx+ e 4))) (nsc (byte b (fx+ e 5)))
+           (nd (u16 b (fx+ e 6))) (nv (u64 b (fx+ e 8))))
+      (if (and (fx= (fxand nty 224) 0) (fx= (fxand nty 14) 14) (fx= nsc 1))
+        (s8c-macho-sym-map b so sto (fx+ i 1) n
+          (put m (cstr-at b (fx+ sto sx) 128) (vec nv (if (fx= (fxand nd 512) 0) 0 1) (fxand nty 1))))
+        (s8c-macho-sym-map b so sto (fx+ i 1) n m)))))
+
+;; Parse `("<nm>" text <off> ` from a printed ObjBundle string and return `<off>` (or -1 if absent).
+(def- s8c-bundle-text-off ((bs str) (nm str)) -> i64
+  (let* ((pat (cat "(\"" nm "\" text "))
+         (k (s/index-of bs pat)))
+    (if (fx< k 0) -1
+      (let* ((p0 (fx+ k (len pat)))
+             (sp (s/index-of (sub bs p0 (len bs)) " ")))
+        (if (fx<= sp 0) -1 (int (sub bs p0 (fx+ p0 sp))))))))
+
+;; Return the largest primary (non-`N_ALT_ENTRY`) symbol address `<= addr` in Mach-O `__text` symbol map `m`.
+(def- s8c-macho-prim-of-addr ((ks (list str)) (m (map str (vec i64))) (addr i64) (best i64)) -> i64
+  (if (null ks) best
+    (let* ((v (get m (car ks))) (a (at v 0)) (alt (at v 1)))
+      (s8c-macho-prim-of-addr (cdr ks) m addr (if (and (fx= alt 0) (fx<= a addr) (fx> a best)) a best)))))
+
+;; Compile and emit a synthetic AArch64 Apple `--lib --function-sections` bundle to Mach-O64 in one in-memory pass;
+;; returns `#(bundle-str sym-map n-dprim)`.
+(def- s8c-macho-run-edge ((wd str) (tag str) (c str) (d str) (g str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((td "(\"aarch64-apple-ios\" \"aarch64\" \"ios\" \"macho64\" \"aapcs64\" \"lib\" 0 (\"gc-sec\"))")
+         (out (cat wd "/mc_" tag ".o"))
+         (br (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-a64-emit-macho-file" "--args"
+               (cat "(" c " " d " 0 " g " nil " td " ((lib-p . t) (ro-ok-p . t)) \"" out "\")")) "")))
+    (if (not (fx= (at br 0) 0)) (vec "" (map) 0)
+      (let* ((bs (at br 1))
+             (b (read-file out))
+             (w (macho-walk-cmds b 32 (u32 b 16) -1 0 0 0 0))
+             (lc (at w 0)) (so (u32 b (fx+ lc 8))) (ns (u32 b (fx+ lc 12))) (sto (u32 b (fx+ lc 16)))
+             (nsects (u32 b 96))
+             (qc (s8c-macho-find-sec b 104 0 nsects "__TEXT" "__const"))
+             (d-ord (if (fx>= qc 0) 3 2))
+             (ndp (s8c-macho-count-prim-ord b so 0 ns d-ord 0)))
+        (vec bs (s8c-macho-sym-map b so sto 0 ns (map)) ndp)))))
+
+;; Verify R2/R3/R4 adversarial liveness-equivalence edge cases:
+;; (1) leading alias + align16 before function root stays bound to target,
+;; (2) labeled fall-through nop stays contiguous with following function,
+;; (3) cross-chunk branch (`b`) to interior label keeps all N_EXT exports primary,
+;; (4) separate outer .data atoms around 40B xclo_* emit 3 primary data atoms and keep helpers distinct,
+;; (5) global .data symbol (gdata-p) disables .data splitting so U_data-reachable helper stays distinct from exp_b-only,
+;; (6) widened conditional (`cbz` -> `cbz-far`) to interior label keeps all N_EXT exports primary,
+;; (7) non-zero `.text` addend (`adr-lbl-add base +8`) fails open preserving `callee == base + 8`,
+;; (8) suppressed `xclo_*` end cut (zero-size symbol / `align16` gap) merges `xclo_mid`+`dtail` in graph so `helper_xclo`
+;;     stays primary instead of merging into `exp_b`'s atom (`browser_wasm_slim` regression).
+(def- s8c-macho-coal-edge-chk ((wd str) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* (;; 1. Leading local alias + align16 before `target` must stay at `target` (never move to `other`).
+         (r1 (s8c-macho-run-edge wd "alias"
+               "((lbl \"entry\") (bl \".Lalias\") (ret) (lbl \"other\") (movz 0 99 0) (ret) (lbl \".Lalias\") (align16) (lbl \"target\") (movz 0 42 0) (ret))"
+               "nil" "(\"entry\" \"other\")"))
+         (bs1 (at r1 0)) (m1 (at r1 1))
+         (a1 (s8c-bundle-text-off bs1 ".Lalias")) (t1 (s8c-bundle-text-off bs1 "target")) (o1 (s8c-bundle-text-off bs1 "other"))
+         (ok1 (and (fx>= a1 0) (fx= a1 t1) (not (fx= a1 o1)) (has m1 "_entry") (has m1 "_other")
+                   (fx= (at (get m1 "_entry") 1) 0) (fx= (at (get m1 "_other") 1) 0)))
+         ;; 2. Labeled fall-through `nop` must stay contiguous with `exp_b` (no helper spliced between).
+         (r2 (s8c-macho-run-edge wd "fall"
+               "((lbl \"exp_a\") (bl \"h_a\") (cbz 0 \".Lfall\") (ret) (lbl \".Lfall\") (nop) (lbl \"exp_b\") (movz 0 99 0) (ret) (lbl \"h_a\") (movz 0 42 0) (ret))"
+               "nil" "(\"exp_a\" \"exp_b\")"))
+         (bs2 (at r2 0)) (m2 (at r2 1))
+         (f2 (s8c-bundle-text-off bs2 ".Lfall")) (eb2 (s8c-bundle-text-off bs2 "exp_b"))
+         (ok2 (and (fx>= f2 0) (fx= (fx+ f2 4) eb2) (has m2 "_exp_a") (has m2 "_exp_b")))
+         ;; 3. Cross-chunk `b` to interior `.Linside` merges minimal span: all N_EXT exports remain primary (is-alt == 0).
+         (r3 (s8c-macho-run-edge wd "xint"
+               "((lbl \"p\") (ret) (lbl \"export_c\") (ret) (lbl \"export_a\") (adr-lbl 0 \"p\") (b \".Linside\") (lbl \"fn_f\") (nop) (lbl \".Linside\") (movz 0 42 0) (ret) (lbl \"export_b\") (adr-lbl 0 \"p\") (b \"fn_f\"))"
+               "nil" "(\"export_a\" \"export_b\" \"export_c\")"))
+         (m3 (at r3 1))
+         (ok3 (and (has m3 "_export_a") (has m3 "_export_b") (has m3 "_export_c")
+                   (fx= (at (get m3 "_export_a") 1) 0) (fx= (at (get m3 "_export_b") 1) 0) (fx= (at (get m3 "_export_c") 1) 0)))
+         ;; 4. Separate outer .data atoms around 40B `xclo_mid` emit 3 real Mach-O data atoms and keep helpers distinct.
+         (r4 (s8c-macho-run-edge wd "douter"
+               "((lbl \"exp_a\") (adrp-lbl 0 \"da\") (ret) (lbl \"exp_b\") (adrp-lbl 0 \"db\") (ret) (lbl \"helper_a\") (movz 0 1 0) (ret) (lbl \"helper_b\") (movz 0 2 0) (ret))"
+               "((lbl \"da\") (u64-lbl \"helper_a\") (lbl \"xclo_mid\") (u64 0) (u64 0) (u64 0) (u64 0) (u64 0) (lbl \"db\") (u64-lbl \"helper_b\"))"
+               "(\"exp_a\" \"exp_b\")"))
+         (bs4 (at r4 0)) (m4 (at r4 1)) (ks4 (map-keys m4))
+         (ha4 (s8c-bundle-text-off bs4 "helper_a")) (hb4 (s8c-bundle-text-off bs4 "helper_b"))
+         (pa4 (s8c-macho-prim-of-addr ks4 m4 ha4 -1)) (pb4 (s8c-macho-prim-of-addr ks4 m4 hb4 -1))
+         (ok4 (and (fx= (at r4 2) 3) (fx>= ha4 0) (fx>= hb4 0) (has m4 "_exp_a") (has m4 "_exp_b")
+                   (fx= (at (get m4 "_exp_a") 1) 0) (fx= (at (get m4 "_exp_b") 1) 0)
+                   (not (fx= pa4 pb4)) (fx= pa4 (at (get m4 "_exp_a") 0)) (fx= pb4 (at (get m4 "_exp_b") 0))))
+         ;; 5. Global `.data` symbol (`g_var`) disables .data splitting: `helper_b` gets its own primary atom.
+         (r5 (s8c-macho-run-edge wd "gdata"
+               "((lbl \"exp_a\") (adrp-lbl 0 \"g_var\") (ret) (lbl \"exp_b\") (adrp-lbl 0 \"xclo_b\") (bl \"only_b\") (ret) (lbl \"only_b\") (movz 0 1 0) (ret) (lbl \"helper_b\") (movz 0 2 0) (ret))"
+               "((lbl \"g_var\") (u64 0) (lbl \"xclo_b\") (u64-lbl \"helper_b\") (u64 0) (u64 0) (u64 0) (u64 0))"
+               "(\"exp_a\" \"exp_b\" \"g_var\")"))
+         (bs5 (at r5 0)) (m5 (at r5 1)) (ks5 (map-keys m5))
+         (hb5 (s8c-bundle-text-off bs5 "helper_b")) (ob5 (s8c-bundle-text-off bs5 "only_b"))
+         (phb5 (s8c-macho-prim-of-addr ks5 m5 hb5 -1)) (pob5 (s8c-macho-prim-of-addr ks5 m5 ob5 -1))
+         (ok5 (and (fx>= hb5 0) (fx>= ob5 0) (has m5 "_exp_b")
+                   (fx= phb5 hb5) (not (fx= phb5 pob5)) (fx= pob5 (at (get m5 "_exp_b") 0))))
+         ;; 6. Widened `cbz` -> `cbz-far` to interior `.Linside` merges minimal span: all N_EXT exports stay primary.
+         (r6 (s8c-macho-run-edge wd "xint_cbz"
+               "((lbl \"p\") (ret) (lbl \"export_c\") (ret) (lbl \"export_a\") (adr-lbl 0 \"p\") (cbz 0 \".Linside\") (ret) (lbl \"fn_f\") (nop) (lbl \".Linside\") (movz 0 42 0) (ret) (lbl \"export_b\") (adr-lbl 0 \"p\") (b \"fn_f\"))"
+               "nil" "(\"export_a\" \"export_b\" \"export_c\")"))
+         (m6 (at r6 1))
+         (ok6 (and (has m6 "_export_a") (has m6 "_export_b") (has m6 "_export_c")
+                   (fx= (at (get m6 "_export_a") 1) 0) (fx= (at (get m6 "_export_b") 1) 0) (fx= (at (get m6 "_export_c") 1) 0)))
+         ;; 7. Non-zero `.text` addend (`adr-lbl-add base +8`) fails open so `callee` stays at `base + 8`.
+         (r7 (s8c-macho-run-edge wd "tadd"
+               "((lbl \"exp_a\") (adr-lbl-add 0 \"base\" 8) (ret) (lbl \"exp_b\") (bl \"callee\") (ret) (lbl \"base\") (movz 0 1 0) (ret) (lbl \"callee\") (movz 0 2 0) (ret))"
+               "nil" "(\"exp_a\" \"exp_b\")"))
+         (bs7 (at r7 0))
+         (b7 (s8c-bundle-text-off bs7 "base")) (c7 (s8c-bundle-text-off bs7 "callee"))
+         (ok7 (and (fx>= b7 0) (fx= (fx+ b7 8) c7)))
+         ;; 8. Suppressed `xclo_*` end cut (via `align16` padding gap leaving no symbol at end `0x38` of `xclo_mid` @ `0x10..0x38`):
+         ;; `dtail` @ `0x40` stays inside `xclo_mid`'s Mach-O atom, so `exp_a -> dtail` reaches `helper_xclo`, which must stay primary.
+         (r8 (s8c-macho-run-edge wd "supend"
+               "((lbl \"exp_a\") (adrp-lbl 0 \"dtail\") (ret) (lbl \"exp_b\") (adrp-lbl 0 \"xclo_mid\") (bl \"only_b\") (ret) (lbl \"only_b\") (movz 0 1 0) (ret) (lbl \"helper_xclo\") (movz 0 2 0) (ret))"
+               "((lbl \"d0\") (u64 0) (u64 0) (lbl \"xclo_mid\") (u64-lbl \"helper_xclo\") (u64 0) (u64 0) (u64 0) (u64 0) (align16) (lbl \"dtail\") (u64 9))"
+               "(\"exp_a\" \"exp_b\")"))
+         (bs8 (at r8 0)) (m8 (at r8 1)) (ks8 (map-keys m8))
+         (hx8 (s8c-bundle-text-off bs8 "helper_xclo")) (ob8 (s8c-bundle-text-off bs8 "only_b"))
+         (phx8 (s8c-macho-prim-of-addr ks8 m8 hx8 -1)) (pob8 (s8c-macho-prim-of-addr ks8 m8 ob8 -1))
+         (ok8 (and (fx>= hx8 0) (fx>= ob8 0) (has m8 "_exp_b")
+                   (fx= phx8 hx8) (not (fx= phx8 pob8)) (fx= pob8 (at (get m8 "_exp_b") 0))))
+         ;; 9. Unlabeled trailing `(nop)` after `ret` (not compiler-proven `align*` pad) stays bound to its original
+         ;; successor (`exp_a`) rather than moving before `exp_b` and turning `_exp_b` into `N_ALT_ENTRY`.
+         (r9 (s8c-macho-run-edge wd "unlbl_nop"
+               "((lbl \"helper\") (movz 0 7 0) (ret) (nop) (lbl \"exp_a\") (bl \"helper\") (ret) (lbl \"exp_b\") (movz 0 9 0) (ret))"
+               "nil" "(\"exp_a\" \"exp_b\")"))
+         (bs9 (at r9 0)) (m9 (at r9 1))
+         (h9 (s8c-bundle-text-off bs9 "helper")) (ea9 (s8c-bundle-text-off bs9 "exp_a")) (eb9 (s8c-bundle-text-off bs9 "exp_b"))
+         (ok9 (and (fx>= h9 0) (fx= (fx+ h9 12) ea9) (fx> eb9 ea9)
+                   (has m9 "_exp_a") (has m9 "_exp_b") (fx= (at (get m9 "_exp_b") 1) 0)))
+         ;; 10. Raw FEAT_HBC `BC.cond` (`0x540000b0` = `bc.eq +20`) fails open so target `helper_1` keeps exact offset `+20`.
+         (r10 (s8c-macho-run-edge wd "raw_bccond"
+                "((lbl \"exp_a\") (raw-u32 1409286320) (ret) (lbl \"exp_b\") (b \"helper_2\") (lbl \"helper_2\") (movz 0 2 0) (ret) (lbl \"helper_1\") (movz 0 42 0) (ret))"
+                "nil" "(\"exp_a\" \"exp_b\")"))
+         (bs10 (at r10 0))
+         (ea10 (s8c-bundle-text-off bs10 "exp_a")) (h10 (s8c-bundle-text-off bs10 "helper_1"))
+         (ok10 (and (fx>= ea10 0) (fx= (fx+ ea10 20) h10)))
+         ;; 11. Consecutive alignment directives (`align8` + `align16-pad`) record full contiguous padding run so
+         ;; `_exp_a` and `_exp_b` both remain primary (`is-alt == 0`) after coalescing moves `helper` after `_exp_a`.
+         (r11 (s8c-macho-run-edge wd "consec_align"
+                "((lbl \"exp_b\") (ret) (lbl \"helper\") (ret) (align8) (align16-pad) (lbl \"exp_a\") (b \"helper\"))"
+                "nil" "(\"exp_a\" \"exp_b\")"))
+         (m11 (at r11 1))
+         (ok11 (and (has m11 "_exp_a") (has m11 "_exp_b")
+                    (fx= (at (get m11 "_exp_a") 1) 0) (fx= (at (get m11 "_exp_b") 1) 0)))
+         ;; 12. Deferred alias label between consecutive alignment directives (`align8` + `(lbl ".Lxa_alias")` + `align16-pad`)
+         ;; preserves full contiguous padding run so both `_exp_a` and `_exp_b` stay primary (`is-alt == 0`).
+         (r12 (s8c-macho-run-edge wd "alias_align"
+                "((lbl \"exp_b\") (ret) (lbl \"helper\") (ret) (align8) (lbl \".Lxa_alias\") (align16-pad) (lbl \"exp_a\") (b \"helper\"))"
+                "nil" "(\"exp_a\" \"exp_b\")"))
+         (m12 (at r12 1))
+         (ok12 (and (has m12 "_exp_a") (has m12 "_exp_b")
+                    (fx= (at (get m12 "_exp_a") 1) 0) (fx= (at (get m12 "_exp_b") 1) 0)))
+         ;; 13. Final chunk ending with non-terminator `(nop)` (`helper: ret; nop`) refuses coalescing so reordering
+         ;; cannot move `helper; nop` ahead of `_exp_a` and turn `_exp_a` into `N_ALT_ENTRY`.
+         (r13 (s8c-macho-run-edge wd "tail_nop"
+                "((lbl \"exp_b\") (b \"helper\") (lbl \"exp_a\") (ret) (lbl \"helper\") (ret) (nop))"
+                "nil" "(\"exp_a\" \"exp_b\")"))
+         (m13 (at r13 1))
+         (ok13 (and (has m13 "_exp_a") (has m13 "_exp_b")
+                    (fx= (at (get m13 "_exp_a") 1) 0) (fx= (at (get m13 "_exp_b") 1) 0)))
+         ;; 14. Unrelocated `raw-u32` branch (`b .+4` = `0x14000001` = `335544321`) targeting inside a consecutive
+         ;; alignment NOP slide (`align8; (lbl ".Lxa_alias"); align16-pad`) falls through into `_exp_a`, so
+         ;; `xa-macho-pad-slide-hi` extends the merge span across `_exp_a` (`is-alt == 1`, preventing dead-strip).
+         (r14 (s8c-macho-run-edge wd "raw_br_pad"
+                "((lbl \"exp_b\") (raw-u32 335544321) (align8) (lbl \".Lxa_alias\") (align16-pad) (lbl \"exp_a\") (ret))"
+                "nil" "(\"exp_a\" \"exp_b\")"))
+         (m14 (at r14 1))
+         (ok14 (and (has m14 "_exp_a") (has m14 "_exp_b")
+                    (fx= (at (get m14 "_exp_b") 1) 0) (fx= (at (get m14 "_exp_a") 1) 1)))
+         ;; 15. Relocated `adr-lbl-add` targeting `base + 12` (landing inside consecutive alignment NOP slide
+         ;; `[0x14, 0x20)` before `land` @ `0x20`) followed by `br`: `xa-macho-reloc-hi-map` keeps the cut at
+         ;; `_land` closed (`is-alt == 1`) so neither Mach-O `-dead_strip` nor ELF64 `--gc-sections` discards `_land`.
+         (r15 (s8c-macho-run-edge wd "rel_br_pad"
+                "((lbl \"exp_b\") (adr-lbl-add 16 \"base\" 12) (br 16) (lbl \"base\") (movz 0 0 0) (ret) (align8) (lbl \".Lxa_alias\") (align16-pad) (lbl \"land\") (movz 0 42 0) (ret))"
+                "nil" "(\"exp_b\" \"land\")"))
+         (m15 (at r15 1))
+         (ok15 (and (has m15 "_exp_b") (has m15 "_land")
+                    (fx= (at (get m15 "_exp_b") 1) 0) (fx= (at (get m15 "_land") 1) 1)))
+         ;; 16. Relocated `adr-lbl-add` AND `.data` `(u64-lbl "base" 20)` targeting `_land` @ `0x20` (first instruction
+         ;; AFTER the NOP slide, not padding): `xa-macho-reloc-hi-map` preserves cross-atom text addends (`is-alt == 1`).
+         (r16a (s8c-macho-run-edge wd "rel_text_post_pad"
+                 "((lbl \"exp_b\") (adr-lbl-add 16 \"base\" 20) (br 16) (lbl \"base\") (movz 0 0 0) (ret) (align8) (lbl \".Lxa_alias\") (align16-pad) (lbl \"land\") (movz 0 42 0) (ret))"
+                 "nil" "(\"exp_b\" \"land\")"))
+         (m16a (at r16a 1))
+         (r16b (s8c-macho-run-edge wd "rel_data_post_pad"
+                 "((lbl \"exp_b\") (adrp-ldr-lbl 16 \"dptr\") (br 16) (lbl \"base\") (movz 0 0 0) (ret) (align8) (lbl \".Lxa_alias\") (align16-pad) (lbl \"land\") (movz 0 42 0) (ret))"
+                 "((lbl \"dptr\") (u64-lbl \"base\" 20))" "(\"exp_b\" \"land\")"))
+         (m16b (at r16b 1))
+         (ok16 (and (has m16a "_exp_b") (has m16a "_land")
+                    (fx= (at (get m16a "_exp_b") 1) 0) (fx= (at (get m16a "_land") 1) 1)
+                    (has m16b "_exp_b") (has m16b "_land")
+                    (fx= (at (get m16b "_exp_b") 1) 0) (fx= (at (get m16b "_land") 1) 1)))
+         ;; 17. Interior `align32` alignment preservation (both coalesced & uncoalesced):
+         ;;   17a (coalesced): `xa-be-a64-mc-emit-classes` pads `exp_b`'s class head with `(align32)` to `0x20`
+         ;;       (`32 mod 32 == 0`), keeping `_dead` & `_exp_b` independent primary atoms while preserving 32B align!
+         ;;   17b (uncoalesced, forced via `raw-u32` `ret` `3596551104`): `exp_b` stays at `0x10` (`16 mod 32 != 0`),
+         ;;       so `xa-macho-filter-aligned-roots` keeps the cut closed (`is-alt == 1`), preserving 32B align!
+         (r17a (s8c-macho-run-edge wd "interior_align32_coal"
+                 "((lbl \"dead\") (ret) (align8) (align16-pad) (lbl \"exp_b\") (adr-lbl 0 \".Laligned\") (align32) (lbl \".Laligned\") (ret))"
+                 "nil" "(\"dead\" \"exp_b\")"))
+         (m17a (at r17a 1))
+         (r17b (s8c-macho-run-edge wd "interior_align32_raw"
+                 "((lbl \"dead\") (raw-u32 3596551104) (align8) (align16-pad) (lbl \"exp_b\") (adr-lbl 0 \".Laligned\") (align32) (lbl \".Laligned\") (ret))"
+                 "nil" "(\"dead\" \"exp_b\")"))
+         (m17b (at r17b 1))
+         (ok17 (and (has m17a "_dead") (has m17a "_exp_b")
+                    (fx= (at (get m17a "_dead") 1) 0) (fx= (at (get m17a "_exp_b") 1) 0)
+                    (fx= (fxand (at (get m17a "_exp_b") 0) 31) 0)
+                    (has m17b "_dead") (has m17b "_exp_b")
+                    (fx= (at (get m17b "_dead") 1) 0) (fx= (at (get m17b "_exp_b") 1) 1)))
+         ;; 18. 64-bit bignum relocation addends (`+2^60` on `.data` AND `+2^60`/`-2^61` on `.text` targets):
+         ;; exact `=`/`+` handles bignums cleanly in both `xa-be-a64-mc-has-text-addend-p` and `xa-macho-reloc-hi-map`.
+         (r18a (s8c-macho-run-edge wd "data_bignum_addend"
+                 "((lbl \"exp_a\") (ret) (align16-pad) (lbl \"exp_b\") (ret))"
+                 "((lbl \"dbase\") (u64 0) (lbl \"dptr\") (u64-lbl \"dbase\" 1152921504606846976))"
+                 "(\"exp_a\" \"exp_b\")"))
+         (m18a (at r18a 1))
+         (r18b (s8c-macho-run-edge wd "text_bignum_addend"
+                 "((lbl \"exp_a\") (ret) (align16-pad) (lbl \"exp_b\") (ret))"
+                 "((lbl \"dptr1\") (u64-lbl \"exp_a\" 1152921504606846976) (lbl \"dptr2\") (u64-lbl \"exp_a\" -2305843009213693952))"
+                 "(\"exp_a\" \"exp_b\")"))
+         (m18b (at r18b 1))
+         (ok18 (and (has m18a "_exp_a") (has m18a "_exp_b")
+                    (fx= (at (get m18a "_exp_a") 1) 0) (fx= (at (get m18a "_exp_b") 1) 0)
+                    (has m18b "_exp_a") (has m18b "_exp_b")
+                    (fx= (at (get m18b "_exp_a") 1) 0) (fx= (at (get m18b "_exp_b") 1) 1)))
+         ;; 19. `Lr[0-9]*` C-ABI export (`Lr1y`) recognized as independent function root via `gset0` (`xa-be-a64-fn-root-lbl-g-p`):
+         ;; `exp_a` + helper `h1` coalesce at `0x00`/`0x10` while `Lr1y` stays an independent primary atom at `0x20`.
+         (r19 (s8c-macho-run-edge wd "lr1y_cabi_export"
+                "((lbl \"exp_a\") (bl \"h1\") (ret) (align16-pad) (lbl \"Lr1y\") (ret) (align16-pad) (lbl \"h1\") (ret))"
+                "nil" "(\"exp_a\" \"Lr1y\")"))
+         (m19 (at r19 1))
+         (ok19 (and (has m19 "_exp_a") (has m19 "_Lr1y")
+                    (fx= (at (get m19 "_exp_a") 1) 0) (fx= (at (get m19 "_Lr1y") 1) 0)
+                    (fx> (at (get m19 "_Lr1y") 0) 16))))
+    (->> fails
+      (chk (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19)
+        "Mach-O64 coalescing edge controls (19/19): alias+align, nop, b/cbz-far interior, 3-atom .data, gdata-p, .text addend, suppressed xclo end, BC.cond, consec/alias align, tail nop, raw+rel pad, cross-atom addend, interior align32, 2^60 bignum addend, & Lr[0-9]* C-ABI export"
+        (cat "ok1=" (str ok1) " ok2=" (str ok2) " ok3=" (str ok3) " ok4=" (str ok4)
+             " ok5=" (str ok5) " ok6=" (str ok6) " ok7=" (str ok7) " ok8=" (str ok8)
+             " ok9=" (str ok9) " ok10=" (str ok10) " ok11=" (str ok11)
+             " ok12=" (str ok12) " ok13=" (str ok13) " ok14=" (str ok14)
+             " ok15=" (str ok15) " ok16=" (str ok16) " ok17=" (str ok17) " ok18=" (str ok18) " ok19=" (str ok19))))))
+
+;; Verify Mach-O64 `--function-sections` Apple `ld-prime` (`ld-27200`) size-regression fixes:
+;; exact `__text` align (`2` at `-Os`, `4` at `-O2`, `4` without `--function-sections`), lossless liveness-equivalence
+;; atom coalescing (`<= 60` primary atoms vs 275+ uncoalesced, 0 `N_ALT_ENTRY` on `N_EXT` exports, 0 `__compact_unwind`
+;; guesses), `-g` and `--lib-shared-rt` alignment preservation, and `__DATA,__data` `xclo`/`xjtbl` splitting parity.
+(def- s8c-macho-ld-size-chk ((alien str) (wd str) (msrc str) (ios-base str) (ios-gc str) (dd (? str)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((ios-os-std (cat wd "/m_os_std.o"))
+         (ios-os-fs (cat wd "/m_os_fs.o"))
+         (ios-os-fsg (cat wd "/m_os_fsg.o"))
+         (ios-os-srt (cat wd "/m_os_srt.o"))
+         (r0 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-Os" "--file" msrc "--out-obj" ios-os-std) ""))
+         (r1 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-Os" "--function-sections" "--file" msrc "--out-obj" ios-os-fs) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-Os" "-g" "--function-sections" "--file" msrc "--out-obj" ios-os-fsg) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "-Os" "--lib-shared-rt" "--function-sections" "--file" msrc "--out-obj" ios-os-srt) ""))
+         (i-std (if (fx= (at r0 0) 0) (s8c-macho-ld-inspect (read-file ios-os-std)) (vec -1 0 0 0 0 9 0)))
+         (i-os (if (fx= (at r1 0) 0) (s8c-macho-ld-inspect (read-file ios-os-fs)) (vec -1 0 0 0 0 9 0)))
+         (i-osg (if (fx= (at r2 0) 0) (s8c-macho-ld-inspect (read-file ios-os-fsg)) (vec -1 0 0 0 0 9 0)))
+         (i-srt (if (fx= (at r3 0) 0) (s8c-macho-ld-inspect (read-file ios-os-srt)) (vec -1 0 0 0 0 9 0)))
+         (i-o2 (s8c-macho-ld-inspect (read-file ios-gc)))
+         (i-b2 (s8c-macho-ld-inspect (read-file ios-base)))
+         (f1 (->> fails
+               (chk (and (fx= (at r0 0) 0) (fx= (at i-std 0) 4) (fx= (at i-std 1) 0)
+                         (fx= (at i-b2 0) 4) (fx= (at i-b2 1) 0))
+                 "Mach-O64 plain -Os/-O2 (without --function-sections) keeps __text align=2^4 and 0 __compact_unwind"
+                 (cat "os_std=" (str i-std) " o2_base=" (str i-b2)))
+               (chk (and (fx= (at r1 0) 0) (fx= (at i-os 0) 2) (fx= (at i-os 1) 0) (fx= (at i-os 5) 0) (fx= (at i-os 6) 1)
+                         (fx>= (at i-os 2) 15) (fx<= (at i-os 2) 60)
+                         (fx= (at i-o2 0) 4) (fx= (at i-o2 1) 0) (fx= (at i-o2 5) 0) (fx= (at i-o2 6) 1)
+                         (fx>= (at i-o2 2) 15) (fx<= (at i-o2 2) 60))
+                 (cat "Mach-O64 --function-sections: exact __text align (Os=2^2, O2=2^4), lossless liveness-equivalence coalescing ("
+                      (str (at i-os 2)) " Os / " (str (at i-o2 2)) " O2 primary atoms, 0 N_ALT_ENTRY exports, 0 __compact_unwind)")
+                 (cat "os=" (str i-os) " o2=" (str i-o2)))
+               (chk (and (fx= (at r2 0) 0) (fx= (at i-osg 0) 2) (fx= (at i-osg 1) 0))
+                 "Mach-O64 -Os -g --function-sections preserves __text align=2^2 and 0 __compact_unwind alongside __DWARF"
+                 (cat (at r2 2) " " (str i-osg)))
+               (chk (and (fx= (at r3 0) 0) (fx= (at i-srt 0) 2) (fx= (at i-srt 1) 0) (fx= (at i-srt 4) 1))
+                 "Mach-O64 --lib-shared-rt --function-sections preserves __text align=2^2 and emits __eh_frame"
+                 (cat (at r3 2) " " (str i-srt)))
+               (chk (and (fx>= (at i-os 3) 2) (fx>= (at i-o2 3) 2))
+                 (cat "Mach-O64 --function-sections splits __DATA,__data xclo/xjtbl atoms (" (str (at i-os 3)) " Os / " (str (at i-o2 3)) " O2 primary data atoms)")
+                 (cat "os=" (str i-os) " o2=" (str i-o2)))))
+         (f2 (if (stringp dd)
+               (let ((dg (if (fx= (at r2 0) 0) (sh/exec-cmd (list dd "--verify" ios-os-fsg) "") (vec 1 "" "compile failed"))))
+                 (chk (and (fx= (at r2 0) 0) (fx= (at dg 0) 0) (s/contains (at dg 1) "No errors."))
+                   "Mach-O64 -Os -g --function-sections passes llvm-dwarfdump --verify"
+                   (cat (at dg 1) " " (at dg 2)) f1))
+               (let ((_ (print "  [SKIP] Mach-O64 -Os -g --function-sections llvm-dwarfdump --verify (llvm-dwarfdump not found)"))) f1))))
+    (s8c-macho-coal-edge-chk wd f2)))
+
 ;; Run full Wave S8c verification suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -3575,9 +3929,9 @@
                  (cat (at r-ag 2) (at r-ad 2)))
                (chk (and (fx= (at r-ig 0) 0) (fx= (at r-id 0) 0) (fx= (at r-dg 0) 0)
                          (fx= (at mi-g 0) 8192) (fx= (at md-g 0) 8192)
-                         (fx>= (at mi-g 1) 200) (fx> (at mi-g 1) (fx* (at mi-b 1) 4))
+                         (fx>= (at mi-g 1) 15) (fx<= (at mi-g 1) 60)
                          (fx>= (at mi-g 3) 200) (fx= (at mi-g 4) 0) (fx= (at md-g 4) 0))
-                 (cat "Mach-O64 (iOS & Darwin): MH_SUBSECTIONS_VIA_SYMBOLS=0x2000, primary atoms " (str (at mi-b 1)) " -> " (str (at mi-g 1)) ", " (str (at mi-g 3)) " valid zero-imm BRANCH26 relocs (0 bad)")
+                 (cat "Mach-O64 (iOS & Darwin): MH_SUBSECTIONS_VIA_SYMBOLS=0x2000, coalesced primary atoms " (str (at mi-b 1)) " -> " (str (at mi-g 1)) ", " (str (at mi-g 3)) " valid zero-imm BRANCH26 relocs (0 bad)")
                  (cat "ios=" (str mi-g) " dar=" (str md-g)))))
          ;; 2. DWARF --verify on -g outputs (x86-64 ELF64, AArch64 ELF64, iOS Mach-O64)
          (dd (find-dwarfdump))
@@ -3611,7 +3965,8 @@
                (chk (not (fx= (at n3 0) 0)) "CLI rejects --function-sections on wasm32 target" (cat (at n3 1) (at n3 2)))))
          (f8 (s8c-guard-chk alien wd lsrc msrc dd (s8c-link-chk alien wd lsrc msrc (s8c-ext-chk alien wd msrc dd f5))))
          (f9 (s8c-acr-par-and-abi-chk alien wd dd od (s8c-post-regress-chk alien wd lsrc dd od (s8c-r2-chk alien wd msrc x64-g ios-base ios-gc ios-g dd od f8))))
+         (f10 (s8c-macho-ld-size-chk alien wd msrc ios-base ios-gc dd f9))
          (_rm (sh/rm-rf wd)))
-    (if (fx= f9 0)
+    (if (fx= f10 0)
       (progn (print "=== lib_gc_sections_test: ALL PASSED ===") 0)
-      (progn (print (cat "=== lib_gc_sections_test: FAIL=" (str f9) " ===")) 1))))
+      (progn (print (cat "=== lib_gc_sections_test: FAIL=" (str f10) " ===")) 1))))

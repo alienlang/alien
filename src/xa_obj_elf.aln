@@ -592,7 +592,7 @@
 ;; True when a symbol/reloc section tag denotes `.rodata`.
 (def xa-obj-rodata-sec-p (sec) (or (eq sec 'rodata) (equal sec "rodata")))
 ;; Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
-(def- xa-obj-ro-sym-cls (nm)
+(def xa-obj-ro-sym-cls (nm)
   (if (not (stringp nm))
     0
     (let ((n (len nm)))
@@ -1235,6 +1235,18 @@
     (and (pairp a) (pairp b) (fx= (car a) 2) (fx= (car b) 2)
          (if (string-eq-at nm (fx- (len nm) 4) "_end") (fx<= (cdr b) (cdr a)) (fx<= (cdr a) (cdr b))))))
 
+;; Fast O(S) pre-check: true when `defs` contains at least one splittable `xclo_*` (40B) or sized `xjtbl_*` `.data` symbol.
+(def- xa-obj-elf-has-xclo-cand-p (defs data-sz)
+  (if (null defs) nil
+    (let* ((d (car defs)) (nm (xa-obj-sym-name d)) (sec (xa-obj-sym-sec d))
+           (off (xa-obj-sym-off d)) (sz (xa-obj-sym-size d)))
+      (if (and (or (eq sec 'data) (equal sec "data")) (stringp nm)
+               (fx>= off 0) (fx= (fxand off 7) 0) (fx<= (fx+ off sz) data-sz)
+               (or (and (fx>= (len nm) 5) (string-eq-at nm 0 "xclo_") (fx= sz 40))
+                   (and (fx>= (len nm) 6) (string-eq-at nm 0 "xjtbl_") (fx> sz 0))))
+        t
+        (xa-obj-elf-has-xclo-cand-p (cdr defs) data-sz)))))
+
 ;; Collect `.data` cut points `(i64-vec . off -> (name . end))` around standalone 40B `xclo_*` / sized `xjtbl_*` locals,
 ;; dropping any cut strictly inside another data symbol, at/after any unknown zero-size data symbol (`st_size == 0`),
 ;; inside a data relocation field or live text-to-data access/addend span, or within a scanned GC root / globals range.
@@ -1272,10 +1284,10 @@
             (let* ((soff (cdr lr)) (ad (xa-obj-tr-addend r)) (tgt (+ soff ad))
                    (rw (xa-obj-ro-trel-w r text-str)) (aw (if (fx< rw 0) (fx- 0 rw) rw))
                    (sp (cond
-                         ((and (not ro-ok-p) (or (not (fx= ad 0)) (fx= rw 0) (fx= rw 1)) (fx<= soff data-sz)) (cons 0 data-sz))
+                         ((and (not ro-ok-p) (or (not (= ad 0)) (fx= rw 0) (fx= rw 1)) (fx<= soff data-sz)) (cons 0 data-sz))
                          ((or (< tgt 0) (> tgt data-sz)) (cons 0 data-sz))
                          ((and (fx= rw 0) (fx< (if (< soff tgt) soff tgt) data-sz)) (cons (if (< soff tgt) soff tgt) data-sz))
-                         ((or (not (fx= ad 0)) (fx>= aw 2))
+                         ((or (not (= ad 0)) (fx>= aw 2))
                           (let* ((lo (if (< soff tgt) soff tgt))
                                  (hi0 (if (> soff tgt) soff tgt))
                                  (hi1 (if (fx>= aw 2) (let ((h (fx- (+ tgt aw) 1))) (if (> h hi0) h hi0)) hi0)))
@@ -1290,7 +1302,7 @@
     (let* ((dr (car drels)) (off (xa-obj-dr-off dr)) (sk (xa-obj-dr-skind dr)) (ad (xa-obj-dr-addend dr))
            (in-d (or (null sk) (eq sk 'data) (equal sk "data"))) (acc1 (cons (cons off (fx+ off 7)) acc))
            (sp (cond ((and (not ro-ok-p) in-d) (cons 0 data-sz))
-                     ((and in-d (not (fx= ad 0)))
+                     ((and in-d (not (= ad 0)))
                       (let ((lr (get local-m (xa-obj-dr-sname dr))))
                         (if (and (pairp lr) (fx= (car lr) 2))
                           (let ((s (cdr lr)) (tg (+ (cdr lr) ad)))
@@ -1320,20 +1332,30 @@
       (xa-obj-elf-gc-text-rel-spans (cdr trels) text-sz is-x64
         (if (and (fx>= off 0) (fx<= end text-sz)) (cons (cons lo (fx- end 1)) acc) acc)))))
 
-(def- xa-obj-elf-gc-text-addend-spans (rels is-t local-m text-sz acc)
-  (if (null rels) acc
+;; Append deduplicated `{lo -> max_hi}` entries onto `spans` in O(unique lo) (self-contained for standalone ELF tests).
+(def- xa-obj-elf-append-hi-map (ks hi-m spans)
+  (if (null ks) spans
+    (let ((k (car ks))) (xa-obj-elf-append-hi-map (cdr ks) hi-m (cons (cons k (get hi-m k)) spans)))))
+
+;; Deduplicate non-zero `.text` relocation addend spans `{lo -> max_hi}` in O(R) (exact `=`/`+` handles 64-bit
+;; bignum addends and prevents repeated relocations from feeding O(R log R) duplicates into the merge sort).
+(def- xa-obj-elf-gc-text-addend-hi-m (rels is-t local-m text-sz hi-m)
+  (if (null rels) hi-m
     (let* ((r (car rels))
            (sk (if is-t (xa-obj-tr-skind r) (xa-obj-dr-skind r)))
            (ad (if is-t (xa-obj-tr-addend r) (xa-obj-dr-addend r)))
            (sn (if is-t (xa-obj-tr-sname r) (xa-obj-dr-sname r)))
-           (lr (if (and (not (fx= ad 0)) (or (null sk) (eq sk 'text) (equal sk "text"))) (get local-m sn) nil)))
+           (lr (if (and (not (= ad 0)) (or (null sk) (eq sk 'text) (equal sk "text"))) (get local-m sn) nil)))
       (if (and (pairp lr) (fx= (car lr) 1))
         (let* ((soff (cdr lr)) (tgt (+ soff ad))
                (lo0 (if (< soff tgt) soff tgt)) (hi0 (if (> soff tgt) soff tgt))
-               (lo (if (< lo0 0) 0 lo0)) (hi (if (> hi0 text-sz) text-sz hi0)))
-          (xa-obj-elf-gc-text-addend-spans (cdr rels) is-t local-m text-sz
-            (if (< lo hi) (cons (cons lo hi) acc) acc)))
-        (xa-obj-elf-gc-text-addend-spans (cdr rels) is-t local-m text-sz acc)))))
+               (lo (if (< lo0 0) 0 lo0)) (hi (if (> hi0 text-sz) text-sz hi0))
+               (hi-m1 (if (fx< lo hi)
+                        (let ((prev (get hi-m lo)))
+                          (if (and (numberp prev) (fx>= prev hi)) hi-m (put hi-m lo hi)))
+                        hi-m)))
+          (xa-obj-elf-gc-text-addend-hi-m (cdr rels) is-t local-m text-sz hi-m1))
+        (xa-obj-elf-gc-text-addend-hi-m (cdr rels) is-t local-m text-sz hi-m)))))
 
 (def- xa-obj-elf-gc-text-sym-spans (defs explicit-sz-m acc)
   (if (null defs) acc
@@ -1579,8 +1601,9 @@
          (sp-i (if is-x64
                  (xa-obj-elf-gc-x64-insn-spans text-str text-sz troots trels drels local-m ro-ok-p sp0)
                  sp0))
-         (sp1 (xa-obj-elf-gc-text-addend-spans trels t local-m text-sz sp-i))
-         (sp2 (xa-obj-elf-gc-text-addend-spans drels nil local-m text-sz sp1))
+         (ad-hm0 (xa-obj-elf-gc-text-addend-hi-m trels t local-m text-sz (map)))
+         (ad-hm1 (xa-obj-elf-gc-text-addend-hi-m drels nil local-m text-sz ad-hm0))
+         (sp2 (xa-obj-elf-append-hi-map (map-keys ad-hm1) ad-hm1 sp-i))
          (sp3 (xa-obj-elf-gc-text-sym-spans local-defs explicit-sz-m sp2))
          (sp4 (xa-obj-elf-gc-text-sym-spans global-defs explicit-sz-m sp3)))
     (if (null sp4) troots
@@ -1633,6 +1656,25 @@
              (alv1 (if (xa-obj-elf-i64v-asc-p alv 0 n-al) alv
                      (i64-vec-from-list (xa-macho-sort-ints-asc (xa-obj-elf-i64v-to-list alv 0 n-al nil))))))
         (xa-obj-elf-gc-treq-merge alv1 0 (i64-vec-len alv1) troots 0 k-tot floor-al nil)))))
+
+;; Build `(data-local-m)` mapping `.data` local symbol names to `(2 . off)` for shared ELF64/Mach-O64 data atom splitting.
+(def- xa-obj-gc-data-local-m (defs m)
+  (if (null defs) m
+    (let* ((d (car defs)) (sec (xa-obj-sym-sec d)))
+      (xa-obj-gc-data-local-m (cdr defs)
+        (if (or (eq sec 'data) (equal sec "data"))
+          (put m (xa-obj-sym-name d) (cons 2 (xa-obj-sym-off d))) m)))))
+
+;; Shared ELF64 & Mach-O64 `--function-sections` `.data` atom-root analyzer (`xclo_*`/`xjtbl_*`): returns `(droots . nm-m)`.
+;; Short-circuits in O(S) without constructing or sorting relocation spans when no splittable `xclo_*`/`xjtbl_*` exists.
+(def xa-obj-gc-data-roots (local-defs global-defs trelocs drelocs text-str data-sz ro-ok-p local-m)
+  (if (or (fx<= data-sz 0)
+          (xa-obj-elf-has-data-glob-p global-defs)
+          (not (xa-obj-elf-has-xclo-cand-p local-defs data-sz)))
+    (cons (i64-vec-from-list '(0)) (map))
+    (let ((lm (if (null local-m) (xa-obj-gc-data-local-m local-defs (map)) local-m)))
+      (xa-obj-elf-gc-scan-xclo local-defs data-sz nil ro-ok-p lm nil (map)
+        (xa-obj-elf-gc-data-spans drelocs trelocs text-str lm data-sz ro-ok-p nil)))))
 
 ;; Required alignment of each `.data.*` slice in O(D): 8 for a slice that is exactly one `xclo_*`/`xjtbl_*` object, else 16.
 (def- xa-obj-elf-gc-dreq (droots d n data-sz nm-m acc)
@@ -1916,16 +1958,15 @@
                        (error "xa-obj-elf-emit: x86-64 --function-sections requires 'x64-enc encoder provenance")))))
          (gc-ok (and gc-req ro-ok-p))
          (an (if (and gc-ok is-a64)
-               (xa-macho-analyze-text-elf text-str text-sz local-defs global-defs trelocs (xa-obj-b-pad-ends bundle)) nil))
+               (xa-macho-analyze-text-elf text-str text-sz local-defs global-defs trelocs drelocs (xa-obj-b-pad-ends bundle)) nil))
          (troots0 (cond ((not gc-ok) nil) (is-a64 (if (pairp an) (car an) nil)) (t (cdr gr0))))
          (troots (if (and (not (null troots0)) (fx> (i64-vec-len troots0) 1))
                    (xa-obj-elf-gc-sweep-troots troots0 trelocs drelocs local-m local-defs global-defs explicit-sz-m text-str text-sz is-x64 ro-ok-p) troots0))
          (gc-p (and (not (null troots)) (fx> (i64-vec-len troots) 1)))
          (sec0 (fx+ 4 ro-d)) (k-txt (if gc-p (i64-vec-len troots) 0))
-         (dx (if (or (not gc-p) (fx<= data-sz 0))
+         (dx (if (not gc-p)
                (cons (i64-vec-from-list '(0)) (map))
-               (xa-obj-elf-gc-scan-xclo local-defs data-sz (xa-obj-elf-has-data-glob-p global-defs) ro-ok-p local-m nil (map)
-                 (xa-obj-elf-gc-data-spans drelocs trelocs text-str local-m data-sz ro-ok-p nil))))
+               (xa-obj-gc-data-roots local-defs global-defs trelocs drelocs text-str data-sz ro-ok-p local-m)))
          (droots (car dx)) (d-tot (i64-vec-len droots)) (alv (xa-obj-b-gc-aligns bundle))
          (t0-base (if (and (not gc-p) text-impl-p) 64 text-align))
          (t0-al (if (and (not gc-p) (i64-vecp alv) (fx> (i64-vec-len alv) 0))

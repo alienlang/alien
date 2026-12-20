@@ -1600,7 +1600,8 @@
                      (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                      (cons 'minos (xa-obj-parse-ver minos))
                      (cons 'sdk (xa-obj-parse-ver sdk))
-                     (cons 'bss-lbls (nth 4 ir))))
+                     (cons 'bss-lbls (nth 4 ir))
+                     (cons 'ro-ok-p t)))
          (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-be-a64-emit-obj-bundle (nth 0 ir) (nth 1 ir) (nth 2 ir) (nth 3 ir) ir-exts tgt-desc opts) (nth 0 ir) "aarch64" (xa-be-leaf-gm-exports (nth 3 ir) lib-p lib-pfx))))
          (allowed (cond
                     ((fx> (xa-list-len ir) 7) (nth 7 ir))
