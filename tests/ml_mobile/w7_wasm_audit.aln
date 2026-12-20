@@ -9,7 +9,7 @@
   (import str :as s)
   (import wasm_bin :as wb)
   (import ml_mobile.ref_numerics :as rn)
-  (export run-wasm-binary-audits emit-wasm-extras self-test-wasm-audit)
+  (export run-wasm-binary-audits emit-wasm-extras self-test-wasm-audit wasm-imports-of self-test-wasm-imports)
 
   ;; Format non-negative integer v as lowercase hex without prefix.
   (def- hex-u ((v i64) (digits i64) (acc (list str))) -> str
@@ -60,24 +60,62 @@
       (bind ((_ i64) (q i64)) (wb/rd-u32 bs p end)
         (if (fx< q 0) q (skip-u32s bs q end (fx- k 1))))))
 
-  ;; Skip k validated Wasm value types (e.g. typed select 0x1c); fails closed on invalid bytes.
+  ;; Read one WebAssembly 2.0 value type (numeric, v128, funcref 0x70, or externref 0x6f).
+  (def- rd-valtype2 ((bs str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte bs p)))
+        (if (or (fx= b 112) (fx= b 111)) (values b (fx+ p 1)) (wb/rd-valtype bs p end)))))
+
+  ;; Read WebAssembly 2.0 limits, rejecting max < min when an upper bound is present (Spec 3.2.1).
+  (def- rd-limits2 ((bs str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (bind ((mn i64) (mx i64) (q i64)) (wb/rd-limits-raw bs p end)
+      (if (or (fx< q 0) (and (fx>= mx 0) (fx> mn mx)))
+        (values 0 -1 -3)
+        (values mn mx q))))
+
+  ;; Read WebAssembly 2.0 memory limits, capping min and max at 65,536 pages (Spec 3.2.4).
+  (def- rd-mem-limits2 ((bs str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (bind ((mn i64) (mx i64) (q i64)) (rd-limits2 bs p end)
+      (if (or (fx< q 0) (fx> mn 65536) (fx> mx 65536))
+        (values 0 -1 -3)
+        (values mn mx q))))
+
+  ;; Read WebAssembly 2.0 table type (funcref 0x70 or externref 0x6f plus validated limits).
+  (def- rd-tabletype2 ((bs str) (p i64) (end i64)) -> (values i64 i64 i64)
+    (if (fx>= p end)
+      (values 0 -1 -1)
+      (let ((b (byte bs p)))
+        (if (or (fx= b 112) (fx= b 111)) (rd-limits2 bs (fx+ p 1) end) (values 0 -1 -5)))))
+
+  ;; Read WebAssembly 2.0 global type (value type including funcref/externref plus mutability 0|1).
+  (def- rd-globaltype2 ((bs str) (p i64) (end i64)) -> (values i64 bool i64)
+    (bind ((vt i64) (q i64)) (rd-valtype2 bs p end)
+      (cond
+        ((or (fx< q 0) (fx>= q end)) (values 0 nil -1))
+        ((fx= (byte bs q) 0) (values vt nil (fx+ q 1)))
+        ((fx= (byte bs q) 1) (values vt t (fx+ q 1)))
+        (t (values 0 nil -9)))))
+
+  ;; Skip k validated WebAssembly 2.0 value types (e.g. typed select 0x1c); fails closed on invalid bytes.
   (def- skip-valtypes ((bs str) (p i64) (end i64) (k i64)) -> i64
     (if (fx<= k 0)
       p
-      (bind ((_vt i64) (q i64)) (wb/rd-valtype bs p end)
+      (bind ((_vt i64) (q i64)) (rd-valtype2 bs p end)
         (if (fx< q 0) q (skip-valtypes bs q end (fx- k 1))))))
 
-  ;; Parse custom "name" section function-name entries (subId == 1), rejecting duplicate indices.
-  (def- parse-name-entries ((bs str) (p i64) (end i64) (rem i64) (names (map i64 str))) -> (pair (map i64 str) i64)
+  ;; Parse custom "name" section function-name entries (subId == 1), enforcing strictly ascending indices.
+  (def- parse-name-entries ((bs str) (p i64) (end i64) (rem i64) (prev-idx i64)
+                            (names (map i64 str))) -> (pair (map i64 str) i64)
     (if (fx<= rem 0)
       (cons names p)
       (bind ((idx i64) (p1 i64)) (wb/rd-u32 bs p end)
-        (if (or (fx< p1 0) (has names idx))
+        (if (or (fx< p1 0) (fx<= idx prev-idx))
           (cons names -1)
           (bind ((nm str) (p2 i64)) (wb/rd-name bs p1 end)
             (if (fx< p2 0)
               (cons names p2)
-              (parse-name-entries bs p2 end (fx- rem 1) (put names idx nm))))))))
+              (parse-name-entries bs p2 end (fx- rem 1) idx (put names idx nm))))))))
 
   ;; Walk custom "name" section subsections; reject duplicate subId == 1 or trailing bytes.
   (def- parse-name-sec ((bs str) (p i64) (end i64) (seen-fn bool) (names (map i64 str))) -> (pair (map i64 str) i64)
@@ -94,65 +132,146 @@
                   (bind ((cnt i64) (p2 i64)) (wb/rd-u32 bs p1 sub-end)
                     (if (fx< p2 0)
                       (cons names p2)
-                      (let ((er (parse-name-entries bs p2 sub-end cnt names)))
+                      (let ((er (parse-name-entries bs p2 sub-end cnt -1 names)))
                         (if (not (fx= (cdr er) sub-end))
                           (cons names -1)
                           (parse-name-sec bs sub-end end t (car er)))))))
                 (parse-name-sec bs sub-end end seen-fn names))))))))
 
-  ;; Parse Import section (id == 2), returning (vec total-imports imp-funcs next-p).
-  (def- parse-imports-loop ((bs str) (p i64) (end i64) (rem i64) (tot i64) (imf i64)) -> (vec i64)
+  ;; Parse Import section (id == 2), returning (vec total-imports imp-funcs imps next-p).
+  ;; When collect is nil (auditor path), skips building import strings so parsing stays O(k) without sorting or list allocation.
+  (def- parse-imports-loop ((bs str) (p i64) (end i64) (rem i64) (tot i64) (imf i64)
+                            (collect bool) (acc (list str))) -> (vec any)
     (if (fx<= rem 0)
-      (vec tot imf p)
-      (bind ((_m str) (p1 i64)) (wb/rd-name bs p end)
+      (vec tot imf acc p)
+      (bind ((m str) (p1 i64)) (wb/rd-name bs p end)
         (if (fx< p1 0)
-          (vec tot imf p1)
-          (bind ((_n str) (p2 i64)) (wb/rd-name bs p1 end)
+          (vec tot imf nil p1)
+          (bind ((nm str) (p2 i64)) (wb/rd-name bs p1 end)
             (if (or (fx< p2 0) (fx>= p2 end))
-              (vec tot imf -1)
+              (vec tot imf nil -1)
               (let ((kind (byte bs p2)) (p3 (fx+ p2 1)))
                 (cond
                   ((fx= kind 0)
                    (bind ((_t i64) (p4 i64)) (wb/rd-u32 bs p3 end)
-                     (if (fx< p4 0) (vec tot imf p4)
-                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) (fx+ imf 1)))))
+                     (if (fx< p4 0) (vec tot imf nil p4)
+                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) (fx+ imf 1) collect
+                                           (if collect (cons (cat m "." nm ":function") acc) acc)))))
                   ((fx= kind 1)
-                   (bind ((_mn i64) (_mx i64) (p4 i64)) (wb/rd-tabletype-raw bs p3 end)
-                     (if (fx< p4 0) (vec tot imf p4)
-                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf))))
+                   (bind ((_mn i64) (_mx i64) (p4 i64)) (rd-tabletype2 bs p3 end)
+                     (if (fx< p4 0) (vec tot imf nil p4)
+                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf collect
+                                           (if collect (cons (cat m "." nm ":table") acc) acc)))))
                   ((fx= kind 2)
-                   (bind ((_mn i64) (_mx i64) (p4 i64)) (wb/rd-limits-raw bs p3 end)
-                     (if (fx< p4 0) (vec tot imf p4)
-                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf))))
+                   (bind ((_mn i64) (_mx i64) (p4 i64)) (rd-mem-limits2 bs p3 end)
+                     (if (fx< p4 0) (vec tot imf nil p4)
+                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf collect
+                                           (if collect (cons (cat m "." nm ":memory") acc) acc)))))
                   ((fx= kind 3)
-                   (bind ((_vt i64) (_mut bool) (p4 i64)) (wb/rd-globaltype bs p3 end)
-                     (if (fx< p4 0) (vec tot imf p4)
-                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf))))
-                  (t (vec tot imf -5))))))))))
+                   (bind ((_vt i64) (_mut bool) (p4 i64)) (rd-globaltype2 bs p3 end)
+                     (if (fx< p4 0) (vec tot imf nil p4)
+                       (parse-imports-loop bs p4 end (fx- rem 1) (fx+ tot 1) imf collect
+                                           (if collect (cons (cat m "." nm ":global") acc) acc)))))
+                  (t (vec tot imf nil -5))))))))))
 
   ;; Parse Import section header and entries, requiring exact consumption to sec-end.
-  (def- parse-imports ((bs str) (p i64) (end i64)) -> (vec i64)
+  (def- parse-imports ((bs str) (p i64) (end i64) (collect bool)) -> (vec any)
     (bind ((cnt i64) (p1 i64)) (wb/rd-u32 bs p end)
       (if (fx< p1 0)
-        (vec 0 0 p1)
-        (let ((ir (parse-imports-loop bs p1 end cnt 0 0)))
-          (if (not (fx= (at ir 2) end)) (vec 0 0 -1) ir)))))
+        (vec 0 0 nil p1)
+        (let ((ir (parse-imports-loop bs p1 end cnt 0 0 collect nil)))
+          (if (not (fx= (at ir 3) end)) (vec 0 0 nil -1) ir)))))
 
-  ;; Skip local declarations at the start of one Wasm function body, validating each value type.
-  (def- skip-locals ((bs str) (p i64) (end i64) (rem i64)) -> i64
+  ;; Walk Wasm sections enforcing monotonic order, valid custom section names, and Wasm 2.0 import decoding.
+  (def- wasm-imports-loop ((bs str) (p i64) (n i64) (last-rk i64) (imps (list str))) -> (pair bool (list str))
+    (if (fx>= p n)
+      (cons t imps)
+      (let* ((sid (byte bs p)) (rk (wb/sec-rank sid nil)))
+        (bind ((slen i64) (p1 i64)) (wb/rd-u32 bs (fx+ p 1) n)
+          (cond
+            ((or (fx< p1 0) (fx> slen (fx- n p1)) (fx< rk 0) (and (fx> rk 0) (fx<= rk last-rk))) (cons nil nil))
+            ((fx= sid 0)
+             (let ((send (fx+ p1 slen)))
+               (bind ((_snm str) (p2 i64)) (wb/rd-name bs p1 send)
+                 (if (fx< p2 0) (cons nil nil) (wasm-imports-loop bs send n last-rk imps)))))
+            ((fx= sid 2)
+             (let* ((send (fx+ p1 slen))
+                    (ir (parse-imports bs p1 send t)))
+               (if (fx< (at ir 3) 0) (cons nil nil) (wasm-imports-loop bs send n rk (s/sort-strings (at ir 2))))))
+            (t (wasm-imports-loop bs (fx+ p1 slen) n (if (fx> rk 0) rk last-rk) imps)))))))
+
+  ;; Extract the sorted "mod.name:kind" import list of a Wasm 2.0 binary after verifying header, section order,
+  ;; custom section names, and validated Wasm 2.0 import descriptors.
+  (def wasm-imports-of ((bs str)) -> (pair bool (list str))
+    (let ((n (len bs)))
+      (if (or (fx< n 8) (not (fx= (byte bs 0) 0)) (not (fx= (byte bs 1) 97))
+              (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109))
+              (not (fx= (byte bs 4) 1)) (not (fx= (byte bs 5) 0))
+              (not (fx= (byte bs 6) 0)) (not (fx= (byte bs 7) 0)))
+        (cons nil nil)
+        (wasm-imports-loop bs 8 n 0 nil))))
+
+  ;; Skip local declarations at the start of one Wasm function body, enforcing Wasm 2.0 value types and <= 2^32-1 locals.
+  (def- skip-locals ((bs str) (p i64) (end i64) (rem i64) (tot i64)) -> i64
     (if (fx<= rem 0)
       p
-      (bind ((_c i64) (p1 i64)) (wb/rd-u32 bs p end)
-        (if (fx< p1 0)
-          p1
-          (bind ((_vt i64) (p2 i64)) (wb/rd-valtype bs p1 end)
-            (if (fx< p2 0) p2 (skip-locals bs p2 end (fx- rem 1))))))))
+      (bind ((c i64) (p1 i64)) (wb/rd-u32 bs p end)
+        (let ((tot2 (fx+ tot c)))
+          (if (or (fx< p1 0) (fx> tot2 4294967295))
+            -1
+            (bind ((_vt i64) (p2 i64)) (rd-valtype2 bs p1 end)
+              (if (fx< p2 0) p2 (skip-locals bs p2 end (fx- rem 1) tot2))))))))
+
+  ;; Read single-memory memarg (align, offset) enforcing natural alignment <= max-align (also rejects multi-memory bit 6).
+  (def- skip-memarg ((bs str) (p i64) (end i64) (max-align i64)) -> i64
+    (bind ((al i64) (p1 i64)) (wb/rd-u32 bs p end)
+      (if (or (fx< p1 0) (fx> al max-align))
+        -1
+        (bind ((_off i64) (p2 i64)) (wb/rd-u32 bs p1 end) p2))))
+
+  ;; Maximum log2 natural alignment for core load/store opcodes 0x28..0x3e (40..62).
+  (def- core-mem-max-align ((op i64)) -> i64
+    (case op
+      ((44 45 48 49 58 60) 0)
+      ((46 47 50 51 59 61) 1)
+      ((40 42 52 53 54 56 62) 2)
+      (else 3)))
+
+  ;; Maximum log2 natural alignment for SIMD128 load/store sub-opcodes (0..11, 84..93).
+  (def- simd-mem-max-align ((sub i64)) -> i64
+    (case sub
+      ((7 84 88) 0)
+      ((8 85 89) 1)
+      ((9 86 90 92) 2)
+      ((0 11) 4)
+      (else 3)))
+
+  ;; Lane count upper bound for SIMD128 extract/replace/load_lane/store_lane sub-opcodes.
+  (def- simd-lane-limit ((sub i64)) -> i64
+    (case sub
+      ((21 22 23 84 88) 16)
+      ((24 25 26 85 89) 8)
+      ((27 28 31 32 86 90) 4)
+      (else 2)))
+
+  ;; Validate all rem immediate lane indices of i8x16.shuffle (each must be < 32).
+  (def- check-shuffle-lanes ((bs str) (p i64) (end i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) p)
+      ((or (fx>= p end) (fx>= (byte bs p) 32)) -1)
+      (t (check-shuffle-lanes bs (fx+ p 1) end (fx- rem 1)))))
 
   ;; Advance past one 0xfc bulk-memory / saturating-truncation immediate sequence; fail closed on sub > 17.
   (def- skip-fc-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
     (cond
       ((and (fx>= sub 0) (fx<= sub 7)) p)
-      ((or (fx= sub 8) (fx= sub 12) (fx= sub 14)) (skip-u32s bs p end 2))
+      ((fx= sub 8)
+       (bind ((_d i64) (p1 i64)) (wb/rd-u32 bs p end)
+         (if (fx< p1 0)
+           p1
+           (bind ((m0 i64) (p2 i64)) (wb/rd-u32 bs p1 end)
+             (if (or (fx< p2 0) (not (fx= m0 0))) -1 p2)))))
+      ((or (fx= sub 12) (fx= sub 14)) (skip-u32s bs p end 2))
       ((or (fx= sub 9) (fx= sub 13) (fx= sub 15) (fx= sub 16) (fx= sub 17)) (skip-u32s bs p end 1))
       ((fx= sub 10)
        (bind ((m0 i64) (p1 i64)) (wb/rd-u32 bs p end)
@@ -174,16 +293,19 @@
                   (fx= sub 207) (fx= sub 208) (and (fx>= sub 210) (fx<= sub 212))
                   (fx= sub 226) (fx= sub 238)))))
 
-  ;; Advance past one 0xfd SIMD128 / Relaxed-SIMD immediate sequence; fail closed on unassigned opcodes.
+  ;; Advance past one 0xfd SIMD128 / Relaxed-SIMD immediate sequence; fail closed on unassigned opcodes, bad align, or OOB lanes.
   (def- skip-fd-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
     (cond
       ((not (valid-simd-sub-p sub)) -1)
-      ((or (and (fx>= sub 0) (fx<= sub 11)) (fx= sub 92) (fx= sub 93)) (skip-u32s bs p end 2))
-      ((or (fx= sub 12) (fx= sub 13)) (if (fx> 16 (fx- end p)) -1 (fx+ p 16)))
-      ((and (fx>= sub 21) (fx<= sub 34)) (if (fx> 1 (fx- end p)) -1 (fx+ p 1)))
+      ((or (and (fx>= sub 0) (fx<= sub 11)) (fx= sub 92) (fx= sub 93))
+       (skip-memarg bs p end (simd-mem-max-align sub)))
+      ((fx= sub 12) (if (fx> 16 (fx- end p)) -1 (fx+ p 16)))
+      ((fx= sub 13) (if (fx> 16 (fx- end p)) -1 (check-shuffle-lanes bs p end 16)))
+      ((and (fx>= sub 21) (fx<= sub 34))
+       (if (or (fx>= p end) (fx>= (byte bs p) (simd-lane-limit sub))) -1 (fx+ p 1)))
       ((and (fx>= sub 84) (fx<= sub 91))
-       (let ((p1 (skip-u32s bs p end 2)))
-         (if (or (fx< p1 0) (fx> 1 (fx- end p1))) -1 (fx+ p1 1))))
+       (let ((p1 (skip-memarg bs p end (simd-mem-max-align sub))))
+         (if (or (fx< p1 0) (fx>= p1 end) (fx>= (byte bs p1) (simd-lane-limit sub))) -1 (fx+ p1 1))))
       (t p)))
 
   ;; True when op is a known zero-immediate Wasm 1.0/sign-ext/ref.is_null core opcode.
@@ -192,7 +314,7 @@
         (fx= op 26) (fx= op 27) (fx= op 209)
         (and (fx>= op 69) (fx<= op 196))))
 
-  ;; Advance past immediates of one non-0xfc/non-0xfd core Wasm opcode; fail closed (-1) on unknown opcodes.
+  ;; Advance past immediates of one non-0xfc/non-0xfd core Wasm opcode; fail closed (-1) on unknown or invalid immediates.
   (def- skip-core-imm ((bs str) (op i64) (p i64) (end i64)) -> i64
     (cond
       ((zero-imm-op-p op) p)
@@ -200,21 +322,26 @@
        (if (fx>= p end)
          -1
          (let ((bt (byte bs p)))
-           (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123))
+           (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123)
+                   (fx= bt 112) (fx= bt 111))
              (fx+ p 1)
              (bind ((v i64) (q i64)) (wb/rd-s33 bs p end)
                (if (or (fx< q 0) (fx< v 0)) -1 q))))))
-      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 38))
-           (fx= op 63) (fx= op 64) (fx= op 210))
+      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 38)) (fx= op 210))
        (skip-u32s bs p end 1))
+      ((or (fx= op 63) (fx= op 64))
+       (bind ((m0 i64) (p1 i64)) (wb/rd-u32 bs p end)
+         (if (or (fx< p1 0) (not (fx= m0 0))) -1 p1)))
       ((fx= op 28)
        (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
          (if (or (fx< p1 0) (not (fx= n 1))) -1 (skip-valtypes bs p1 end 1))))
-      ((fx= op 208) (bind ((_v i64) (q i64)) (wb/rd-s33 bs p end) q))
+      ((fx= op 208)
+       (if (or (fx>= p end) (not (or (fx= (byte bs p) 112) (fx= (byte bs p) 111)))) -1 (fx+ p 1)))
       ((fx= op 14)
        (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
          (if (fx< p1 0) p1 (skip-u32s bs p1 end (fx+ n 1)))))
-      ((or (fx= op 17) (and (fx>= op 40) (fx<= op 62))) (skip-u32s bs p end 2))
+      ((fx= op 17) (skip-u32s bs p end 2))
+      ((and (fx>= op 40) (fx<= op 62)) (skip-memarg bs p end (core-mem-max-align op)))
       ((fx= op 65) (bind ((_v i64) (q i64)) (wb/rd-s32 bs p end) q))
       ((fx= op 66) (bind ((_lo i64) (_hi i64) (q i64)) (wb/rd-s64 bs p end) q))
       ((fx= op 67) (if (fx> 4 (fx- end p)) -1 (fx+ p 4)))
@@ -271,7 +398,7 @@
           (vec -1 tot-s tot-r tot-c per-fn fn-sz)
           (let ((bend (fx+ p1 blen)))
             (bind ((ldecs i64) (p2 i64)) (wb/rd-u32 bs p1 bend)
-              (let ((p3 (if (fx< p2 0) p2 (skip-locals bs p2 bend ldecs))))
+              (let ((p3 (if (fx< p2 0) p2 (skip-locals bs p2 bend ldecs 0))))
                 (if (or (fx< p3 0) (fx>= p3 bend))
                   (vec -1 tot-s tot-r tot-c per-fn fn-sz)
                   (let* ((sr (scan-body bs p3 bend 0 0 (map) tot-c (list 0) -1))
@@ -296,11 +423,20 @@
 
   ;; Handle one Import section (id == 2) and continue walking remaining Wasm sections.
   (def- audit-sec-imp ((bs str) (p1 i64) (sec-end i64) (n i64) (st (vec any))) -> (vec any)
-    (let ((ir (parse-imports bs p1 sec-end)))
-      (if (fx< (at ir 2) 0)
+    (let ((ir (parse-imports bs p1 sec-end nil)))
+      (if (fx< (at ir 3) 0)
         (audit-err "malformed wasm import section")
         (audit-secs bs sec-end n (at ir 0) (at ir 1) (at st 2) (at st 3) (at st 4)
-                    (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11)))))
+                    (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) (at st 12)))))
+
+  ;; Handle one Function section (id == 3), decoding all u32 type-index LEBs and recording declared function count.
+  (def- audit-sec-func ((bs str) (p1 i64) (sec-end i64) (n i64) (st (vec any))) -> (vec any)
+    (bind ((cnt i64) (p2 i64)) (wb/rd-u32 bs p1 sec-end)
+      (let ((p3 (if (fx< p2 0) p2 (skip-u32s bs p2 sec-end cnt))))
+        (if (not (fx= p3 sec-end))
+          (audit-err "malformed wasm function section")
+          (audit-secs bs sec-end n (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
+                      (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) cnt)))))
 
   ;; Handle one Custom section (id == 0), parsing unique "name" section when present.
   (def- audit-sec-custom ((bs str) (p1 i64) (sec-end i64) (n i64) (st (vec any))) -> (vec any)
@@ -309,26 +445,30 @@
         ((fx< p2 0) (audit-err "malformed wasm custom section name"))
         ((not (equal snm "name"))
          (audit-secs bs sec-end n (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
-                     (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11)))
+                     (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) (at st 12)))
         ((at st 10) (audit-err "duplicate wasm name section"))
         (t
          (let ((nr (parse-name-sec bs p2 sec-end nil (at st 5))))
            (if (fx< (cdr nr) 0)
              (audit-err "malformed wasm name section")
              (audit-secs bs sec-end n (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
-                         (car nr) (at st 6) (at st 7) (at st 8) (at st 9) t (at st 11))))))))
+                         (car nr) (at st 6) (at st 7) (at st 8) (at st 9) t (at st 11) (at st 12))))))))
 
-  ;; Handle one Code section (id == 10) and continue walking remaining Wasm sections.
+  ;; Handle one Code section (id == 10), enforcing Function-vs-Code count parity and continuing section walk.
   (def- audit-sec-code ((bs str) (p1 i64) (sec-end i64) (n i64) (st (vec any))) -> (vec any)
-    (let ((csl (sub bs p1 sec-end)))
+    (let ((csl (sub bs p1 sec-end))
+          (fn-decl (at st 12)))
       (bind ((fcnt i64) (p2 i64)) (wb/rd-u32 bs p1 sec-end)
-        (if (fx< p2 0)
-          (audit-err "malformed wasm code section count")
-          (let ((cr (scan-code-fns bs p2 sec-end 0 fcnt (at st 1) (at st 2) (at st 3) (at st 4) (at st 6) (at st 7))))
-            (if (not (fx= (at cr 0) sec-end))
-              (audit-err "wasm code section decode drift")
-              (audit-secs bs sec-end n (at st 0) (at st 1) (at cr 1) (at cr 2) (at cr 3)
-                          (at st 5) (at cr 4) (at cr 5) csl t (at st 10) (at st 11))))))))
+        (cond
+          ((fx< p2 0) (audit-err "malformed wasm code section count"))
+          ((not (fx= fcnt (if (fx< fn-decl 0) 0 fn-decl)))
+           (audit-err "wasm function and code section count mismatch"))
+          (t
+           (let ((cr (scan-code-fns bs p2 sec-end 0 fcnt (at st 1) (at st 2) (at st 3) (at st 4) (at st 6) (at st 7))))
+             (if (not (fx= (at cr 0) sec-end))
+               (audit-err "wasm code section decode drift")
+               (audit-secs bs sec-end n (at st 0) (at st 1) (at cr 1) (at cr 2) (at cr 3)
+                           (at st 5) (at cr 4) (at cr 5) csl t (at st 10) (at st 11) fn-decl))))))))
 
   ;; Walk all sections of a Wasm binary string, enforcing strict monotonic section order via wb/sec-rank.
   ;; Returns (vec err total-imports imp-funcs total-simd relaxed counts func-names per-func func-sizes code-slice seen-code).
@@ -336,9 +476,11 @@
                     (tot-s i64) (tot-r i64) (tot-c (map str i64))
                     (names (map i64 str)) (per-fn (map i64 (vec any)))
                     (fn-sz (map i64 i64)) (code-sl str)
-                    (seen-code bool) (seen-name bool) (last-rank i64)) -> (vec any)
+                    (seen-code bool) (seen-name bool) (last-rank i64) (fn-decl i64)) -> (vec any)
     (if (fx>= p n)
-      (vec "" tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code)
+      (if (and (fx> fn-decl 0) (not seen-code))
+        (audit-err "missing wasm code section for declared functions")
+        (vec "" tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code))
       (let* ((sec-id (byte bs p))
              (rk (wb/sec-rank sec-id nil)))
         (bind ((sec-len i64) (p1 i64)) (wb/rd-u32 bs (fx+ p 1) n)
@@ -351,14 +493,15 @@
             (t
              (let* ((sec-end (fx+ p1 sec-len))
                     (nrk (if (fx> rk 0) rk last-rank))
-                    (st (vec tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code seen-name nrk)))
+                    (st (vec tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code seen-name nrk fn-decl)))
                (case sec-id
                  (0 (audit-sec-custom bs p1 sec-end n st))
                  (2 (audit-sec-imp bs p1 sec-end n st))
+                 (3 (audit-sec-func bs p1 sec-end n st))
                  (10 (audit-sec-code bs p1 sec-end n st))
-                 (else (audit-secs bs sec-end n tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code seen-name nrk))))))))))
+                 (else (audit-secs bs sec-end n tot-imp imp-fns tot-s tot-r tot-c names per-fn fn-sz code-sl seen-code seen-name nrk fn-decl))))))))))
 
-  ;; Audit a raw WebAssembly binary string (magic + version + ordered Import/Name/Code sections).
+  ;; Audit a raw WebAssembly binary string (magic + version + ordered Import/Function/Name/Code sections).
   (def- audit-wasm-bytes ((bs str)) -> (vec any)
     (let ((n (len bs)))
       (if (or (fx< n 8)
@@ -367,7 +510,7 @@
               (not (fx= (byte bs 4) 1)) (not (fx= (byte bs 5) 0))
               (not (fx= (byte bs 6) 0)) (not (fx= (byte bs 7) 0)))
         (audit-err "invalid wasm magic or version")
-        (audit-secs bs 8 n 0 0 0 0 (map) (map) (map) (map) "" nil nil 0))))
+        (audit-secs bs 8 n 0 0 0 0 (map) (map) (map) (map) "" nil nil 0 -1))))
 
   ;; Format a SIMD opcode count map as sorted "op=N ..." summary string.
   (def- fmt-counts ((ks (list str)) (m (map str i64)) (first bool) (acc (list str))) -> str
@@ -519,23 +662,241 @@
   (def- mk-wasm ((secs (list i64))) -> str
     (bytes-list->bin (append (list 0 97 115 109 1 0 0 0) secs) nil))
 
+  ;; Wrap a single function body (locals + instructions) with minimal Type (()->()) + Function (1 fn) + Code sections.
+  (def- mk-fn-wasm ((body (list i64))) -> str
+    (let ((blen (len body)))
+      (mk-wasm (append (list 1 4 1 96 0 0 3 2 1 0 10 (fx+ blen 2) 1 blen) body))))
+
+  ;; True iff audit-wasm-bytes succeeds with a parsed Code section.
+  (def- audit-ok-p ((bs str)) -> bool
+    (let ((r (audit-wasm-bytes bs))) (and (fx= (len (at r 0)) 0) (at r 10))))
+
+  ;; True iff audit-wasm-bytes succeeds with no error (including valid modules with no Code section).
+  (def- audit-noerr-p ((bs str)) -> bool
+    (fx= (len (at (audit-wasm-bytes bs) 0)) 0))
+
+  ;; True iff audit-wasm-bytes fails closed with a non-empty error string.
+  (def- audit-err-p ((bs str)) -> bool
+    (fx> (len (at (audit-wasm-bytes bs) 0)) 0))
+
+  ;; Verify every core load/store opcode 0x28..0x3e (40..62) passes at max log2 align and fails at max+1 (46 modules).
+  (def- check-core-align-table ((op i64) (ms (list i64))) -> bool
+    (if (null ms)
+      t
+      (let ((m (car ms)))
+        (and (audit-ok-p (mk-fn-wasm (list 0 0 op m 0 11)))
+             (audit-err-p (mk-fn-wasm (list 0 0 op (fx+ m 1) 0 11)))
+             (check-core-align-table (fx+ op 1) (cdr ms))))))
+
+  ;; Verify every non-lane SIMD memory sub-opcode (0..11, 92, 93) passes at max log2 align and fails at max+1 (28 modules).
+  (def- check-simd-mem-table ((subs (list i64)) (ms (list i64))) -> bool
+    (if (null subs)
+      t
+      (let ((sub (car subs)) (m (car ms)))
+        (and (audit-ok-p (mk-fn-wasm (list 0 0 253 sub m 0 11)))
+             (audit-err-p (mk-fn-wasm (list 0 0 253 sub (fx+ m 1) 0 11)))
+             (check-simd-mem-table (cdr subs) (cdr ms))))))
+
+  ;; Verify every SIMD load/store_lane sub-opcode (84..91) at (max, cnt-1), (max+1, 0), and (max, cnt) (24 modules).
+  (def- check-simd-lane-mem-table ((sub i64) (ms (list i64)) (cs (list i64))) -> bool
+    (if (null ms)
+      t
+      (let ((m (car ms)) (c (car cs)))
+        (and (audit-ok-p (mk-fn-wasm (list 0 0 253 sub m 0 (fx- c 1) 11)))
+             (audit-err-p (mk-fn-wasm (list 0 0 253 sub (fx+ m 1) 0 0 11)))
+             (audit-err-p (mk-fn-wasm (list 0 0 253 sub m 0 c 11)))
+             (check-simd-lane-mem-table (fx+ sub 1) (cdr ms) (cdr cs))))))
+
+  ;; Verify every SIMD extract/replace_lane sub-opcode (21..34) passes at cnt-1 and fails at cnt (28 modules).
+  (def- check-simd-lane-table ((sub i64) (cs (list i64))) -> bool
+    (if (null cs)
+      t
+      (let ((c (car cs)))
+        (and (audit-ok-p (mk-fn-wasm (list 0 0 253 sub (fx- c 1) 11)))
+             (audit-err-p (mk-fn-wasm (list 0 0 253 sub c 11)))
+             (check-simd-lane-table (fx+ sub 1) (cdr cs))))))
+
+  ;; Verify LEB128/EOF read-error guards in memarg, SIMD lane-mem, memory.init, globaltype, and valtype fail closed on 80 00 (end=1) (5 checks).
+  (def- check-leb-trunc-guards () -> bool
+    (let ((tbuf (bytes-list->bin (list 128 0) nil)))
+      (and (fx< (skip-memarg tbuf 0 1 4) 0)
+           (fx< (skip-fd-imm tbuf 0 1 84) 0)
+           (fx< (skip-fc-imm tbuf 0 1 8) 0)
+           (bind ((_vt i64) (_mut bool) (q i64)) (rd-globaltype2 tbuf 1 1)
+             (fx< q 0))
+           (bind ((_vt i64) (q i64)) (rd-valtype2 tbuf 1 1)
+             (fx< q 0)))))
+
+  ;; Self-test Wasm 2.0 reference-type, memidx, natural-alignment, SIMD-lane, local-count, Function/Code, EOF, and Name checks.
+  (def- self-test-wasm2-checks () -> bool
+    (let ((nm-mid (audit-wasm-bytes (mk-wasm (list 1 4 1 96 0 0 3 2 1 0
+                                                   0 11 4 110 97 109 101 1 4 1 0 1 97
+                                                   10 4 1 2 0 11))))
+          (tab-imp (audit-wasm-bytes (mk-wasm (list 2 9 1 1 109 1 116 1 112 0 1))))
+          (all-imp (audit-wasm-bytes (mk-wasm (list 2 31 4
+                                                    1 109 1 102 0 0
+                                                    1 109 1 116 1 111 1 2 2
+                                                    1 109 1 109 2 1 1 1
+                                                    1 109 1 103 3 112 0)))))
+      (and ;; Decoder-accepted Wasm 2.0 funcref (0x70) and externref (0x6f) in block/loop/if, select, ref.null, and locals.
+           (audit-ok-p (mk-fn-wasm (list 0 0 2 112 0 11 0 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 2 111 0 11 0 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 28 1 112 0 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 28 1 111 0 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 208 112 26 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 208 111 26 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 208 112 11)))
+           (audit-ok-p (mk-fn-wasm (list 2 1 112 1 111 11)))
+           ;; Invalid ref.null heaptypes (0x7f i32, 0x00, 0x6e anyref) and invalid local valtype (0x6e) must fail closed.
+           (audit-err-p (mk-fn-wasm (list 0 0 208 127 26 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 208 0 26 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 208 110 26 11)))
+           (audit-err-p (mk-fn-wasm (list 1 1 110 11)))
+           ;; Decoder-accepted single-memory memory.size (0x3f), memory.grow (0x40), and memory.init (0xfc 8): memidx=0 ok, !=0 rejected.
+           (audit-ok-p (mk-fn-wasm (list 0 63 0 26 65 0 64 0 26 11)))
+           (audit-err-p (mk-fn-wasm (list 0 63 1 26 11)))
+           (audit-err-p (mk-fn-wasm (list 0 65 0 64 1 26 11)))
+           (audit-ok-p (mk-fn-wasm (list 0 0 252 8 1 0 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 252 8 0 1 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 252 8 0 129 0 11)))
+           ;; Exhaustive natural alignment and SIMD128 lane tables plus multi-memory bit-6 memarg and shuffle 31/32 bounds.
+           (audit-err-p (mk-fn-wasm (list 0 0 40 64 0 0 11)))
+           (check-core-align-table 40 (list 2 3 2 3 0 0 1 1 0 0 1 1 2 2 2 3 2 3 0 1 0 1 2))
+           (check-simd-mem-table (list 0 1 2 3 4 5 6 7 8 9 10 11 92 93) (list 4 3 3 3 3 3 3 0 1 2 3 4 2 3))
+           (check-simd-lane-mem-table 84 (list 0 1 2 3 0 1 2 3) (list 16 8 4 2 16 8 4 2))
+           (audit-ok-p (mk-fn-wasm (list 0 0 253 13 31 0 0 0 0 0 0 0 0 0 0 0 0 0 0 31 0 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 13 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 32 0 11)))
+           (check-simd-lane-table 21 (list 16 16 16 8 8 8 4 4 2 2 4 4 2 2))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 21 26 11)))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 34 15 11)))
+           ;; Decoder-accepted local count boundary: 2^32-1 accepted, 2^32 rejected.
+           (audit-ok-p (mk-fn-wasm (list 1 255 255 255 255 15 127 11)))
+           (audit-err-p (mk-fn-wasm (list 2 255 255 255 255 15 127 1 127 11)))
+           ;; Function/Code section count parity, empty/interleaved section layouts, EOF-truncated global import, and Name ordering.
+           (audit-err-p (mk-wasm (list 1 4 1 96 0 0 3 3 2 0 0 10 4 1 2 0 11)))
+           (audit-err-p (mk-wasm (list 10 4 1 2 0 11)))
+           (audit-err-p (mk-wasm (list 1 4 1 96 0 0 3 2 1 0)))
+           (audit-err-p (mk-wasm (list 1 4 1 96 0 0 3 3 1 0 255 10 4 1 2 0 11)))
+           (audit-ok-p (mk-wasm (list 10 1 0)))
+           (audit-noerr-p (mk-wasm (list 3 1 0)))
+           (audit-ok-p (mk-wasm (list 1 4 1 96 0 0 3 2 1 0 0 2 1 97 10 4 1 2 0 11)))
+           (audit-err-p (mk-wasm (list 0 0)))
+           (audit-err-p (mk-wasm (list 2 7 1 1 109 1 103 3 127)))
+           (audit-ok-p (mk-wasm (list 1 4 1 96 0 0 3 3 2 0 0 10 7 2 2 0 11 2 0 11 0 14 4 110 97 109 101 1 7 2 0 1 97 1 1 98)))
+           (audit-err-p (mk-wasm (list 1 4 1 96 0 0 3 3 2 0 0 10 7 2 2 0 11 2 0 11 0 14 4 110 97 109 101 1 7 2 1 1 98 0 1 97)))
+           (audit-err-p (mk-wasm (list 1 4 1 96 0 0 3 3 2 0 0 10 7 2 2 0 11 2 0 11 0 14 4 110 97 109 101 1 7 2 0 1 97 0 1 98)))
+           ;; EOF-truncated valtype/tabletype/heaptype/block/lane immediates and invalid 0x6e table/block types must fail closed.
+           (audit-err-p (mk-wasm (list 2 6 1 1 109 1 103 3)))
+           (audit-err-p (mk-fn-wasm (list 1 1)))
+           (audit-err-p (mk-fn-wasm (list 0 28 1)))
+           (audit-err-p (mk-wasm (list 2 6 1 1 109 1 116 1)))
+           (audit-err-p (mk-wasm (list 2 9 1 1 109 1 116 1 110 0 1)))
+           (audit-err-p (mk-fn-wasm (list 0 0 208)))
+           (audit-err-p (mk-fn-wasm (list 0 0 2)))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 21)))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 84 0 0)))
+           (audit-err-p (mk-fn-wasm (list 0 0 2 110 0 11 0 11)))
+           ;; Error-return and continuation guards: EOF bad table elem, unconsumed bad global mut, OOB lane with trailing byte,
+           ;; out-of-order Name index at EOF, truncated import module name, and truncated Name index LEB.
+           (audit-err-p (mk-wasm (list 2 7 1 1 109 1 116 1 127)))
+           (audit-err-p (mk-wasm (list 2 14 2 1 109 1 103 3 127 2 97 97 1 102 0 0)))
+           (audit-err-p (mk-fn-wasm (list 0 0 253 84 0 0 16 0 11)))
+           (audit-err-p (mk-wasm (list 0 12 4 110 97 109 101 1 5 2 1 1 98 0)))
+           (audit-err-p (mk-wasm (list 2 4 1 127 0 12)))
+           (audit-err-p (mk-wasm (list 0 10 4 110 97 109 101 1 3 1 194 147)))
+           ;; Valid "name" custom section between Function and Code, white-box LEB/EOF truncation guards, and import func counts.
+           (fx= (len (at nm-mid 0)) 0)
+           (at nm-mid 10)
+           (equal (get-or (at nm-mid 6) 0 "") "a")
+           (check-leb-trunc-guards)
+           (fx= (len (at tab-imp 0)) 0)
+           (fx= (at tab-imp 1) 1)
+           (fx= (at tab-imp 2) 0)
+           (fx= (len (at all-imp 0)) 0)
+           (fx= (at all-imp 1) 4)
+           (fx= (at all-imp 2) 1))))
+
+  ;; Fail-closed self-test of wasm-imports-of (shared by w7_wasm_audit and test_wasm; positive cases are decoder-accepted).
+  (def self-test-wasm-imports () -> i64 !io
+    (let* ((imp-ok0 (wasm-imports-of (mk-wasm (list 0 1 0))))
+           (imp-ok-ref (wasm-imports-of (mk-wasm (list 2 31 4
+                                                       1 109 1 102 0 0
+                                                       1 109 1 116 1 111 1 2 2
+                                                       1 109 1 109 2 1 1 1
+                                                       1 109 1 103 3 112 0))))
+           (imp-ok-gmut (wasm-imports-of (mk-wasm (list 2 16 2
+                                                        1 109 1 103 3 111 1
+                                                        1 109 1 117 1 112 0 1))))
+           (imp-ok-cap (wasm-imports-of (mk-wasm (list 2 23 2
+                                                       1 109 1 109 2 1 128 128 4 128 128 4
+                                                       1 109 1 116 1 112 0 129 128 4))))
+           (imp-ok-cpay (wasm-imports-of (mk-wasm (list 0 4 1 120 1 9 2 7 1 1 109 1 102 0 0))))
+           (imp-bad-mm (wasm-imports-of (mk-wasm (list 2 9 1 1 109 1 110 2 1 5 2))))
+           (imp-bad-m0 (wasm-imports-of (mk-wasm (list 2 9 1 1 109 1 110 2 1 1 0))))
+           (imp-bad-mmin (wasm-imports-of (mk-wasm (list 2 10 1 1 109 1 109 2 0 129 128 4))))
+           (imp-bad-mmax (wasm-imports-of (mk-wasm (list 2 11 1 1 109 1 109 2 1 0 129 128 4))))
+           (imp-bad-tm (wasm-imports-of (mk-wasm (list 2 10 1 1 109 1 110 1 112 1 5 2))))
+           (imp-bad-tt (wasm-imports-of (mk-wasm (list 2 9 1 1 109 1 110 1 127 0 1))))
+           (imp-bad-gm (wasm-imports-of (mk-wasm (list 2 8 1 1 109 1 103 3 127 2))))
+           (imp-bad-gt (wasm-imports-of (mk-wasm (list 2 7 1 1 109 1 103 3 127))))
+           (imp-bad-c0 (wasm-imports-of (mk-wasm (list 0 0))))
+           (imp-bad-ct (wasm-imports-of (mk-wasm (list 0 3 5 97 98))))
+           (imp-bad-co (wasm-imports-of (mk-wasm (list 0 3 5 97 98 2 1 0))))
+           (imp-bad-dc (wasm-imports-of (mk-wasm (list 2 1 0 0 2 1 97 2 1 0))))
+           (imp-bad-cu (wasm-imports-of (mk-wasm (list 0 3 2 255 254))))
+           (imp-bad-slen (wasm-imports-of (mk-wasm (list 1 5 0))))
+           (imp-bad-sleb (wasm-imports-of (mk-wasm (list 1 128 128 128 128 128 0 4 1 97 0 14))))
+           (imp-bad-sid (wasm-imports-of (mk-wasm (list 14 0))))
+           (imp-bad-keof (wasm-imports-of (mk-wasm (list 2 5 1 1 109 1 103))))
+           (imp-bad-kind (wasm-imports-of (mk-wasm (list 2 6 1 1 109 1 103 4))))
+           (imp-bad-ver (wasm-imports-of (bytes-list->bin (list 0 97 115 109 2 0 0 0) nil)))
+           (imp-bad-hdr (wasm-imports-of (bytes-list->bin (list 0 97 115) nil)))
+           (imp-bad-h7 (wasm-imports-of (bytes-list->bin (list 0 97 115 109 1 0 0) nil)))
+           (imp-bad-mag (wasm-imports-of (bytes-list->bin (list 1 97 115 109 1 0 0 0) nil)))
+           (imp-bad-m1 (wasm-imports-of (bytes-list->bin (list 0 98 115 109 1 0 0 0) nil)))
+           (imp-bad-m2 (wasm-imports-of (bytes-list->bin (list 0 97 116 109 1 0 0 0) nil)))
+           (imp-bad-m3 (wasm-imports-of (bytes-list->bin (list 0 97 115 110 1 0 0 0) nil)))
+           (imp-bad-v1 (wasm-imports-of (bytes-list->bin (list 0 97 115 109 1 1 0 0) nil)))
+           (imp-bad-v2 (wasm-imports-of (bytes-list->bin (list 0 97 115 109 1 0 1 0) nil)))
+           (imp-bad-v3 (wasm-imports-of (bytes-list->bin (list 0 97 115 109 1 0 0 1) nil)))
+           (want-ref (list "m.f:function" "m.g:global" "m.m:memory" "m.t:table"))
+           (ok (and (car imp-ok0) (null (cdr imp-ok0))
+                    (car imp-ok-ref) (equal (cdr imp-ok-ref) want-ref)
+                    (car imp-ok-gmut) (equal (cdr imp-ok-gmut) (list "m.g:global" "m.u:table"))
+                    (car imp-ok-cap) (equal (cdr imp-ok-cap) (list "m.m:memory" "m.t:table"))
+                    (car imp-ok-cpay) (equal (cdr imp-ok-cpay) (list "m.f:function"))
+                    (not (car imp-bad-mm)) (not (car imp-bad-m0))
+                    (not (car imp-bad-mmin)) (not (car imp-bad-mmax))
+                    (not (car imp-bad-tm)) (not (car imp-bad-tt))
+                    (not (car imp-bad-gm)) (not (car imp-bad-gt))
+                    (not (car imp-bad-c0)) (not (car imp-bad-ct))
+                    (not (car imp-bad-co)) (not (car imp-bad-dc)) (not (car imp-bad-cu))
+                    (not (car imp-bad-slen)) (not (car imp-bad-sleb)) (not (car imp-bad-sid))
+                    (not (car imp-bad-keof)) (not (car imp-bad-kind)) (not (car imp-bad-ver))
+                    (not (car imp-bad-hdr)) (not (car imp-bad-h7)) (not (car imp-bad-mag))
+                    (not (car imp-bad-m1)) (not (car imp-bad-m2)) (not (car imp-bad-m3))
+                    (not (car imp-bad-v1)) (not (car imp-bad-v2)) (not (car imp-bad-v3)))))
+      (if ok
+        (progn (print "[PASS] wasm import parser self-test: 33 positive/malformed Wasm 2.0 import & custom-section canaries verified") 0)
+        (progn (print-err "[FAIL] wasm import parser self-test failed") 1))))
+
   ;; Fail-closed self-test of audit-wasm-bytes against malformed/adversarial Wasm binaries.
   (def self-test-wasm-audit () -> i64 !io
-    (let* (;; Valid body with padded LEB128 memory.copy: fc 0a 80 00 80 00 0b (len=8 incl. 0 local decls).
-           (ok-pad (audit-wasm-bytes (mk-wasm (list 10 10 1 8 0 252 10 128 0 128 0 11))))
+    (let* (;; Decoder-accepted body with padded LEB128 memory.copy: fc 0a 80 00 80 00 0b (len=8 incl. 0 local decls).
+           (ok-pad (audit-wasm-bytes (mk-fn-wasm (list 0 252 10 128 0 128 0 11))))
            ;; Truncated memory.copy (fc 0a 00 80 0b) must fail closed.
-           (bad-cpy (audit-wasm-bytes (mk-wasm (list 10 8 1 6 0 252 10 0 128 11))))
+           (bad-cpy (audit-wasm-bytes (mk-fn-wasm (list 0 252 10 0 128 11))))
            ;; Body missing trailing 0x0b end (00 01) must fail closed.
-           (bad-end (audit-wasm-bytes (mk-wasm (list 10 5 1 3 0 0 1))))
+           (bad-end (audit-wasm-bytes (mk-fn-wasm (list 0 0 1))))
            ;; Unknown 0xfd sub-opcode 0x200 (fd 80 04 0b) must fail closed.
-           (bad-fd (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 253 128 4 11))))
+           (bad-fd (audit-wasm-bytes (mk-fn-wasm (list 0 253 128 4 11))))
            ;; Unknown 0xfc sub-opcode 18 (fc 12 0b) must fail closed.
-           (bad-fc (audit-wasm-bytes (mk-wasm (list 10 6 1 4 0 252 18 11))))
+           (bad-fc (audit-wasm-bytes (mk-fn-wasm (list 0 252 18 11))))
            ;; Tail-call opcode 0x12 (unsupported under --wasm-no-tail-call) must fail closed.
-           (bad-tc (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 18 253 1 11))))
+           (bad-tc (audit-wasm-bytes (mk-fn-wasm (list 0 18 253 1 11))))
            ;; Invalid blocktype 0x7a (02 7a 0b 0b) and typed select 0x1c 01 ff must fail closed.
-           (bad-bt (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 2 122 11 11))))
-           (bad-sl (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 28 1 255 11))))
+           (bad-bt (audit-wasm-bytes (mk-fn-wasm (list 0 2 122 11 11))))
+           (bad-sl (audit-wasm-bytes (mk-fn-wasm (list 0 28 1 255 11))))
            ;; Duplicate Import section (2 1 0 then 2 1 0) and trailing Import bytes (2 2 0 255) must fail closed.
            (dup-imp (audit-wasm-bytes (mk-wasm (list 2 1 0 2 1 0))))
            (trl-imp (audit-wasm-bytes (mk-wasm (list 2 2 0 255))))
@@ -545,11 +906,13 @@
            (trl-nam (audit-wasm-bytes (mk-wasm (list 0 9 4 110 97 109 101 1 2 0 255))))
            ;; Reserved SIMD sub-opcode 0x9a (fd 9a 01), unbalanced block (00 02 40 0b), multi-type select (1c 02 7f 7f 0b),
            ;; stray else (00 05 0b), and double else (04 40 05 05 0b 0b) must all fail closed.
-           (bad-s9a (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 253 154 1 11))))
-           (bad-blk (audit-wasm-bytes (mk-wasm (list 10 7 1 5 0 0 2 64 11))))
-           (bad-sl2 (audit-wasm-bytes (mk-wasm (list 10 8 1 6 0 28 2 127 127 11))))
-           (bad-els (audit-wasm-bytes (mk-wasm (list 10 6 1 4 0 0 5 11))))
-           (bad-el2 (audit-wasm-bytes (mk-wasm (list 10 9 1 7 0 4 64 5 5 11 11))))
+           (bad-s9a (audit-wasm-bytes (mk-fn-wasm (list 0 253 154 1 11))))
+           (bad-blk (audit-wasm-bytes (mk-fn-wasm (list 0 0 2 64 11))))
+           (bad-sl2 (audit-wasm-bytes (mk-fn-wasm (list 0 28 2 127 127 11))))
+           (bad-els (audit-wasm-bytes (mk-fn-wasm (list 0 0 5 11))))
+           (bad-el2 (audit-wasm-bytes (mk-fn-wasm (list 0 4 64 5 5 11 11))))
+           (w2-ok (self-test-wasm2-checks))
+           (imp-rc (self-test-wasm-imports))
            (ok (and (fx= (len (at ok-pad 0)) 0) (at ok-pad 10)
                     (fx> (len (at bad-cpy 0)) 0) (fx> (len (at bad-end 0)) 0)
                     (fx> (len (at bad-fd 0)) 0) (fx> (len (at bad-fc 0)) 0)
@@ -559,9 +922,9 @@
                     (fx> (len (at ooo-imp 0)) 0) (fx> (len (at trl-nam 0)) 0)
                     (fx> (len (at bad-s9a 0)) 0) (fx> (len (at bad-blk 0)) 0)
                     (fx> (len (at bad-sl2 0)) 0) (fx> (len (at bad-els 0)) 0)
-                    (fx> (len (at bad-el2 0)) 0))))
+                    (fx> (len (at bad-el2 0)) 0) w2-ok (fx= imp-rc 0))))
       (if ok
-        (progn (print "[PASS] w7 wasm32 binary auditor self-test: 18 positive/malformed Wasm canaries verified") 0)
+        (progn (print "[PASS] w7 wasm32 binary auditor self-test: 238 positive/malformed Wasm 2.0 & SIMD128 canaries verified") 0)
         (progn (print-err "[FAIL] w7 wasm32 binary auditor self-test failed") 1))))
 
   ;; Deterministic xorshift32 step for Wave 7 test-vector generation (seed 0x57415637).
