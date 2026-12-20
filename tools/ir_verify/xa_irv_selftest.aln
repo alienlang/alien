@@ -885,7 +885,8 @@
     (list (xav-air-mir-pos-group-01) (xav-air-mir-pos-group-02) (xav-air-mir-pos-group-03)
       (xav-air-mir-pos-group-04) (xav-air-mir-pos-group-05) (xav-air-mir-pos-group-06) (xav-air-mir-pos-group-07)
       (xav-air-mir-pos-group-08) (xav-air-mir-pos-group-09) (xav-air-mir-pos-group-10)
-      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill) (xav-air-mir-pos-vbump)) nil))
+      (xav-air-mir-pos-nilm) (xav-air-mir-pos-str-eq) (xav-air-mir-pos-or-spill) (xav-air-mir-pos-vbump)
+      (xav-air-mir-pos-acsp-hardening)) nil))
 
 ;; Verify every positive MIR fixture, failing on the first false rejection.
 (def xav-run-air-pos-rt-loop ((tests xai-neg-case-list) (rt-tbls list) verbose (logs-rev xai-str-list))
@@ -1781,7 +1782,7 @@
     (cons "air-mir-neg-r65-xpc-retaddr-retag" "xfn_n3r65_731@13: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-xpc-r12-retag" "xfn_n3r65_732@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-xpc-join-one-arm" "xfn_n3r65_733@16: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r65-xpc-freshptr-andri" "xfn_n3r65_734@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r65-xpc-freshptr-andri" "xfn_n3r65_734@8: R1 violation: uninitialized fresh allocation in rax stored to heap/memory")
     (cons "air-mir-neg-r65-gs328-fuel-retaddr" "xfn_n3r65_735@8: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate")
     (cons "air-mir-neg-r65-gs216-mvcnt-retaddr" "xfn_n3r65_736@13: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-gs328-fuel-r12-andri" "xfn_n3r65_737@7: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate")
@@ -2128,7 +2129,7 @@
       (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)
       (xav-air-neg-expected-group-13) (xav-air-neg-expected-group-14) (xav-air-neg-expected-group-15)
       (xav-air-neg-expected-group-16) (xav-air-neg-expected-group-17) (xav-air-neg-expected-group-18)
-      (xav-air-neg-expected-soundness) (xav-air-neg-expected-leaf)
+      (xav-air-neg-expected-soundness) (xav-air-neg-expected-leaf) (xav-air-neg-expected-acsp-hardening)
       (xav-air-neg-nilm-expected) (xav-air-neg-str-eq-expected) (xav-air-neg-or-spill-expected)) nil))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
@@ -2188,69 +2189,6 @@
         (xav-run-air-extra-negs (cdr rs) (fx+ cnt 1) verbose
           (if verbose (cons (cat "  [REJECT OK] " (nth 0 r) ": " (nth 2 r)) logs-rev) logs-rev))))))
 
-;; Source fixture shared by the runtime regression corpus and the AIR verifier suites.
-(def xav-air-funcall-mv-path () -> str
-  "tests/regress/sol1_r5_funcall_mv.aln")
-
-;; Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
-;; results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
-(def xav-air-mulfx-path () -> str
-  "tests/regress/sol4_r28_mul_const_trusted_ok.aln")
-
-;; Regression source shared with the runtime corpus: inline `fxmulhi`, word-load and strbuf-append results kept live
-;; across allocating calls, typed and untyped, must stay R1-clean at -O1, M4b and -O2.
-(def xav-air-wordfx-path () -> str
-  "tests/regress/r16_word_live_gc.aln")
-
-;; Regression source shared with the runtime corpus: a three-container fill whose fact-trusted `(fx* i i)` product sits
-;; in callee-saved r14 across rt_fbip_i64_vec_set, its untagged factor reaching the multiply through a register copy,
-;; must stay R1-clean at -O1, M4b and -O2.
-(def xav-air-tri-path () -> str
-  "tests/regress/r16_fill_tri_fxmul_r1.aln")
-
-;; Regression source shared with the runtime corpus: `def-` wrappers of `f64->bits` / `bits->f64` called twice, after
-;; a user call left rsi..r9 dead, pass the call-clobber checks with the bit casts' exact one-register arity.
-(def xav-air-bits-path () -> str
-  "tests/regress/r16_def_f64_bits_twice.aln")
-
-;; Regression sources for R63 MED-1: catch handlers receiving delivered values in rax after throwing points where rax
-;; carried fpm key 56 must clear key 56 on rax and verify clean across AIR, AIR-M4b and AIR -O2.
-(def xav-air-cr-loop-path () -> str
-  "tests/regress/act3_pmap_cr_loop.aln")
-
-;; Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
-(def xav-air-arena-hnd-path () -> str
-  "tests/regress/w9_arena_handler_def_gc64k.aln")
-
-;; Regression source shared with the runtime corpus: `def-` helpers returning a raw `f64` that end in closure,
-;; `funcall`, `apply` and `dyn` calls (each a call, a return check and an unbox before `ret`, never a tail jump).
-(def xav-air-tcclo-path () -> str
-  "tests/regress/r16_air_tailcall_unboxed_clo.aln")
-
-;; Regression source shared with the runtime corpus: fixnum products of a by-construction fixnum (word loads, byte
-;; reads, packed-vector reads, shifts) and a fact-trusted fixnum, live across every slow-path safepoint (the cold
-;; BigInt calls of inline `bytes-u64-at`/`bytes-i64-at`, allocation, BigInt overflow, f64 boxes, user calls), must
-;; stay R1-clean at -O1, M4b and -O2: the lowering keeps the factor with a visible tag witness tagged.
-(def xav-air-slowfx-path () -> str
-  "tests/regress/r16_air_gcroot_r1_slowpath.aln")
-
-;; Regression source shared with the runtime corpus: a wide fixnum mask (no imm32 encoding) used on both sides of a
-;; call in one block must not be shared through a raw spill slot across the GC call (xa-air-opt-l-cse-imm64-fn), or
-;; the fixnum its `l.and` builds is unprovable and its GC root count is rejected at -O2.
-(def xav-air-c64-path () -> str
-  "tests/regress/opus_r107_c64_cse_call.aln")
-
-;; Regression source shared with the runtime corpus: untyped higher-order functions whose -O2 closure dispatch goes
-;; through an entry-block copy of the closure guarded only after the call block's label must prove the closure's arity
-;; (xav-amir-lbl-pred-idx), or their recursive calls fail the call-clobber checks.
-(def xav-air-hof-path () -> str
-  "tests/regress/opus_r107_hof_label_arity.aln")
-
-;; Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
-;; `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
-(def xav-air-jtcopy-path () -> str
-  "tests/regress/opus_r107_jtbl_index_copy.aln")
-
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
   (list
@@ -2305,7 +2243,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 147)
+(def- xav-air-mir-pos-count () -> i64 176)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

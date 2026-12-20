@@ -2950,7 +2950,16 @@
       (xav-t2-raw-mv-set-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
         (xav-t2-air-fn-map afns (map)) (map)))))
 
-;; Collect `fn-name -> val-lane-mask` for bound AIR-L `raw-mv` entries with >= 1 raw or unreturned GPR return lane.
+;; True when AIR-L return-type list `rreps` includes at least one raw integer/pointer scalar return lane.
+(def- xav-t2-rets-has-raw-p (rreps) -> bool
+  (cond
+    ((not (pairp rreps)) nil)
+    ((let ((id (xav-air-id (car rreps))))
+       (or (equal id "i64") (equal id "i32") (equal id "i16") (equal id "i8") (equal id "b1") (equal id "ptr")))
+     t)
+    (t (xav-t2-rets-has-raw-p (cdr rreps)))))
+
+;; Collect `fn-name -> val-lane-mask` for bound AIR-L `raw-mv` or raw-scalar-returning entries with >= 1 raw/unreturned GPR lane.
 (def- xav-t2-raw-mv-vm-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp fents))
     acc
@@ -2963,7 +2972,7 @@
         (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
           (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
                  (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts)))))
-            (if (not (xav-t2-conv-has-p conv "raw-mv"))
+            (if (not (or (xav-t2-conv-has-p conv "raw-mv") (and (not (null parts)) (xav-t2-rets-has-raw-p (nth 1 parts)))))
               (xav-t2-raw-mv-vm-loop (cdr fents) next-p fmap acc)
               (let ((vm (xav-t2-raw-mv-val-bits (nth 1 parts) 0 0)))
                 (xav-t2-raw-mv-vm-loop (cdr fents) next-p fmap

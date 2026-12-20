@@ -1031,6 +1031,7 @@
 (def xa-air-rt-tramp-deps (key rest)
   (cond
     ((equal key "rt_gc_entry") (cons "rt_gc_run" rest))
+    ((equal key "rt_alloc_csp") (cons "rt_alloc" rest))
     ((equal key "rt_b_xa_try")
      (cons "rt_intern_buf" (cons "rt_b_vec" (cons "rt_arena_unwind_to"
        (cons "rt_err_catch_depth" (cons "rt_fatal_str" (cons "rt_call_clo" rest)))))))

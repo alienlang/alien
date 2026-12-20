@@ -2631,8 +2631,8 @@
             (has (get c "fns") name))
        (bind (c2 r) (xct-call-fn c name avs dst)
          (values (xct-resolve-diz-au c2 dst (cdr args)) r)))
-      ((equal name "rt_x64_wr_slow")
-       (values (xct-viol c (cat where ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")) (xct-top)))
+      ((or (equal name "rt_x64_wr_slow") (equal name "rt_alloc_csp"))
+       (values (xct-viol c (cat where ": direct AIR call to MIR-only private leaf " name " (fail closed)")) (xct-top)))
       ((not (null aerr))
        (values (xct-viol c (cat where ": " aerr)) (xct-top)))
       (t

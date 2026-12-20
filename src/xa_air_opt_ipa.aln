@@ -2085,6 +2085,8 @@
        (not (has defs tgt))
        (not (equal tgt "rt_tail_guard"))
        (not (equal tgt "rt_tail_guard_chk"))
+       (not (equal tgt "rt_alloc_csp"))
+       (not (equal tgt "rt_unwind_return"))
        (fx< (string-find tgt "_r11" 0) 0)))
 ;; True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
 (def- xa-be-x64-r11-dead-at-p (xs defs)

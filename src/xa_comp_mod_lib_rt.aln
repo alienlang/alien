@@ -982,7 +982,7 @@
                      '("rt_lib_run_mod_init_on_tc"
                        "rt_lib_abi_v1_otel_off" "rt_lib_abi_v1_otel_on"
                        "rt_catch_barrier" "rt_tail_guard" "rt_tail_guard_chk"
-                       "rt_try_catch" "rt_bad_ret" "rt_x64_wr_slow" "rt_thr_pthread_start"
+                       "rt_try_catch" "rt_bad_ret" "rt_x64_wr_slow" "rt_alloc_csp" "rt_thr_pthread_start"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
                        "rt_err_i64_r8" "rt_err_i64_r9" "rt_err_i64_r10" "rt_err_i64_r11"

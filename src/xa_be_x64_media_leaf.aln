@@ -2666,3 +2666,151 @@
                "Lr5w_a1" 16 3)))
     (xa-asm a6 (label "Lr5w_dn") (mov-rm 0 4 192) (vzeroupper)
       (add-ri 4 200) (pop 15) (pop 14) (pop 13) (pop 12) (pop 3) (pop 5) (jmp 29))))
+
+;; Return the 8-bit extra `rt_alloc_csp` `gc_mask` for cold-safepoint position `ipos` from `ctx[21]`, or 0.
+(def xa-be-x64-acsp-extra-mask (ctx ipos)
+  (if (and (fx> (vec-len ctx) 21) (not (null (at ctx 21))))
+    (let ((v (get (at ctx 21) ipos))) (if (null v) 0 v))
+    0))
+
+;; True when runtime helper `rtn` always returns a boxed fixnum (`tag == 000`).
+(def- xa-be-x64-rt-fx-ret-p (rtn) -> bool
+  (cond
+    ((not (and (stringp rtn) (fx>= (len rtn) 8))) nil)
+    ((string-eq-at rtn 0 "rt_ffi_")
+     (or (equal rtn "rt_ffi_read_i64_fx") (equal rtn "rt_ffi_read_u8") (equal rtn "rt_ffi_read_i32")
+         (equal rtn "rt_ffi_read_u32") (equal rtn "rt_ffi_read_u32_be")))
+    ((not (string-eq-at rtn 0 "rt_b_")) nil)
+    (t (or (equal rtn "rt_b_len") (equal rtn "rt_b_length") (equal rtn "rt_b_vec_len")
+           (equal rtn "rt_b_map_len") (equal rtn "rt_b_pvec_len") (equal rtn "rt_b_string_length")
+           (equal rtn "rt_b_slice_len") (equal rtn "rt_b_slice_ref") (equal rtn "rt_b_u8_vec_len")
+           (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_i32_vec_len")
+           (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len")
+           (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_fx_add") (equal rtn "rt_b_fx_sub")
+           (equal rtn "rt_b_fx_mul") (equal rtn "rt_b_fx_div") (equal rtn "rt_b_fx_mod")
+           (equal rtn "rt_b_fxand") (equal rtn "rt_b_fxor") (equal rtn "rt_b_fxxor")
+           (equal rtn "rt_b_fxshl") (equal rtn "rt_b_fxshr")))))
+
+;; Classify an AIR-L operand's 3-bit fact mask under `km`:
+;; bit 0 (1) = valid tagged `val` word (safe in `rt_alloc_csp` `gc_mask`),
+;; bit 1 (2) = clean non-pointer integer (no pointer bits, no raw-heap-load `fpm[45]`),
+;; bit 2 (4) = 8-aligned (low 3 bits `000`). Thus `7` = proven tagged fixnum, `1` = tagged `val`, `2` = clean unboxed `i64`.
+(def xa-be-x64-tval-op-k (op km (val-p bool)) -> i64
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((eq tg 'var) (let ((v (get km (xa-air-v-op-arg1 op)))) (if (null v) 0 v)))
+      ((eq tg 'imm-i)
+       (let ((k (xa-air-v-op-arg1 op)))
+         (if (and (numberp k) (not (f64p k)))
+           (cond
+             (val-p (if (xa-be-x64-fixnum-fits k) 7 0))
+             ((if (xa-be-x64-fixnum-fits k) (fx= (fxand k 7) 0) (equal (mod k 8) 0)) 7)
+             (t 2))
+           0)))
+      ((and val-p (or (eq tg 'imm-nil) (eq tg 'imm-bool) (eq tg 'imm-sym) (eq tg 'imm-str) (eq tg 'imm-data) (eq tg 'imm-quote))) 1)
+      (t 0))))
+
+;; True when AIR-L operand `op` is a 32-bit signed immediate integer (eligible for x86-64 imm32 ALU forms).
+(def- xa-be-x64-tval-i32-op-p (op) -> bool
+  (and (eq (xa-air-v-op-tag op) 'imm-i)
+       (let ((k (xa-air-v-op-arg1 op))) (and (numberp k) (not (f64p k)) (xa-be-x64-i32-fits k)))))
+
+;; True when AIR-L operand `op` is an 8-aligned signed 32-bit immediate integer (`imm % 8 == 0`).
+(def- xa-be-x64-tval-i32-8al-p (op) -> bool
+  (and (xa-be-x64-tval-i32-op-p op) (fx= (fxand (xa-air-v-op-arg1 op) 7) 0)))
+
+;; True when AIR-L integer type string `sty` is strictly narrower than 64 bits (so `l.sext`/`l.zext` emits a narrow move).
+(def- xa-be-x64-tval-narrow-int-ty-p (sty) -> bool
+  (or (equal sty "b1") (equal sty "i8") (equal sty "u8") (equal sty "i16")
+      (equal sty "u16") (equal sty "i32") (equal sty "u32")))
+
+;; Classify one AIR-L instruction's destination 3-bit fact mask (`0..7`) given current `km` (monotonic in `km`).
+(def xa-be-x64-tval-inst-k (ins ty valtbl km) -> i64
+  (let ((op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins)))
+    (cond
+      ((equal ty "val")
+       (cond
+         ((equal op "h.const")
+          (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-i)
+                   (numberp (xa-air-v-op-arg1 (car args))) (not (f64p (xa-air-v-op-arg1 (car args))))
+                   (xa-be-x64-fixnum-fits (xa-air-v-op-arg1 (car args))))
+            7 1))
+         ((equal op "l.fix.word")
+          (if (and (pairp args) (not (fx= (fxand (xa-be-x64-tval-op-k (car args) km nil) 2) 0))) 7 1))
+         ((equal op "l.bits.val")
+          (if (and (pairp args) (fx= (xa-be-x64-tval-op-k (car args) km nil) 7)) 7 1))
+         ((equal op "call.rt")
+          (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                   (xa-be-x64-rt-fx-ret-p (str (xa-air-v-op-arg1 (car args)))))
+            7 1))
+         ((equal op "l.select")
+          (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+            (fxand (xa-be-x64-tval-op-k (nth 1 args) km t) (xa-be-x64-tval-op-k (nth 2 args) km t))
+            1))
+         (t 1)))
+      ((equal ty "i64")
+       (cond
+         ((and (equal op "l.val.bits") (pairp args)) (xa-be-x64-tval-op-k (car args) km t))
+         ((and (equal op "l.const") (pairp args)) (xa-be-x64-tval-op-k (car args) km nil))
+         ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt")) 2)
+         ((and (or (equal op "l.zext") (equal op "l.sext")) (pairp args))
+          (let* ((has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
+                 (src-op (if has-ty (if (pairp (cdr args)) (nth 1 args) nil) (car args))))
+            (cond
+              ((null src-op) 0)
+              ((xa-be-x64-tval-narrow-int-ty-p (str (xa-air-v-op-type src-op valtbl)))
+               2)
+              (t (xa-be-x64-tval-op-k src-op km nil)))))
+         ((and (or (equal op "l.sar") (equal op "l.shr")) (pairp args))
+          (if (not (fx= (fxand (xa-be-x64-tval-op-k (car args) km nil) 2) 0)) 2 0))
+         ((and (or (equal op "l.add") (equal op "l.sub") (equal op "l.or") (equal op "l.xor"))
+               (pairp args) (pairp (cdr args)))
+          (let ((m (fxand (xa-be-x64-tval-op-k (nth 0 args) km nil) (xa-be-x64-tval-op-k (nth 1 args) km nil))))
+            (cond ((fx= m 7) 7) ((fx= m 6) 6) ((not (fx= (fxand m 2) 0)) 2) (t 0))))
+         ((and (equal op "l.and") (pairp args) (pairp (cdr args)))
+          (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+                 (k0 (xa-be-x64-tval-op-k a0 km nil))
+                 (k1 (xa-be-x64-tval-op-k a1 km nil)))
+            (if (not (fx= (fxand (fxand k0 k1) 2) 0))
+              (cond
+                ((or (and (fx= k0 7) (fx= k1 7))
+                     (xa-be-x64-tval-i32-8al-p a0)
+                     (xa-be-x64-tval-i32-8al-p a1))
+                 7)
+                ((not (fx= (fxand (fxor k0 k1) 4) 0)) 6)
+                (t 2))
+              0)))
+         ((and (equal op "l.mul") (pairp args) (pairp (cdr args)))
+          (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+                 (k0 (xa-be-x64-tval-op-k a0 km nil))
+                 (k1 (xa-be-x64-tval-op-k a1 km nil)))
+            (if (not (fx= (fxand (fxand k0 k1) 2) 0))
+              (cond
+                ((or (and (fx= k0 7) (fx= k1 7))
+                     (and (xa-be-x64-tval-i32-op-p a0) (or (xa-be-x64-tval-i32-8al-p a0) (fx= k1 7)))
+                     (and (xa-be-x64-tval-i32-op-p a1) (or (xa-be-x64-tval-i32-8al-p a1) (fx= k0 7))))
+                 7)
+                ((not (fx= (fxand (fxor k0 k1) 4) 0)) 6)
+                (t 2))
+              0)))
+         ((and (equal op "l.neg") (pairp args))
+          (let ((k0 (xa-be-x64-tval-op-k (car args) km nil)))
+            (cond ((fx= k0 7) 7) ((fx= k0 6) 6) ((not (fx= (fxand k0 2) 0)) 2) (t 0))))
+         ((and (equal op "l.shl") (pairp args) (pairp (cdr args)))
+          (let ((k0 (xa-be-x64-tval-op-k (nth 0 args) km nil)))
+            (cond
+              ((fx= k0 7) 7)
+              ((and (not (fx= (fxand k0 2) 0))
+                    (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                    (let ((sh (xa-air-v-op-arg1 (nth 1 args))))
+                      (and (numberp sh) (not (f64p sh)) (xa-be-x64-fixnum-fits sh)
+                           (fx>= sh 0) (fx>= (fxand sh 63) 3))))
+               7)
+              ((fx= k0 6) 6)
+              ((not (fx= (fxand k0 2) 0)) 2)
+              (t 0))))
+         ((and (equal op "l.select") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+          (fxand (xa-be-x64-tval-op-k (nth 1 args) km nil) (xa-be-x64-tval-op-k (nth 2 args) km nil)))
+         (t 0)))
+      (t 0))))

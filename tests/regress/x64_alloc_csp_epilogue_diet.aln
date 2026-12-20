@@ -1,0 +1,93 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Regression for x86-64 cold-safepoint allocation trampoline (`rt_alloc_csp`), intra-function framed epilogue sharing
+;; (`xa-be-x64-share-epilogues`), and per-label `r11` deadness in `xa-be-x64-pack-nil-runs`.
+;; Exercises >= 30 moving GC cycles under 64 KiB nursery stress with 6+ live tagged lists and 5 live tagged `i64`
+;; fixnums carrying pointer-like untagged bit patterns (`0x7fffffffffff`, `0x10001`, `0x10005`, `-1`, `0`) held live
+;; across `l.alloc` / `rt_alloc_csp` safepoints, plus framed multi-return, multi-tailcall, and multi-value return paths.
+
+(def- acsp-sum-list ((xs any) (acc i64)) -> i64
+  (if (pairp xs)
+    (acsp-sum-list (cdr xs) (fxand (fx+ acc (car xs)) 1073741823))
+    acc))
+
+;; Allocation-only loop with zero regular calls so RA keeps 6 live tagged lists and 5 tagged `i64` fixnums
+;; across hot `rt_alloc_csp` sites, surviving across full 64 KiB nursery wrap-around.
+(def- acsp-build ((n i64) (l0 any) (l1 any) (l2 any) (l3 any) (l4 any) (l5 any)
+                  (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (chk i64)) -> any
+  (if (fx<= n 0)
+    (vec l0 l1 l2 l3 l4 l5 (fxxor p0 (fxxor p1 (fxxor p2 (fxxor p3 p4)))) chk)
+    (let* ((m0 (fxxor p0 (fxand n 7)))
+           (m1 (fxxor p1 (fxand n 15)))
+           (m2 (fxxor p2 (fxand n 31)))
+           (m3 (fx+ p3 0))
+           (m4 (fx+ p4 0))
+           (a0 (if (fx= (fxand n 3) 0) (cons (fx+ n 1) (cons 11 l0)) (cons (fx+ n 1) l0)))
+           (a1 (if (fx= (fxand n 3) 1) (cons (fx+ n 2) (cons 22 l1)) (cons (fx+ n 2) l1)))
+           (a2 (if (fx= (fxand n 3) 2) (cons (fx+ n 3) (cons 33 l2)) (cons (fx+ n 3) l2)))
+           (a3 (cons (fx+ n 4) l3))
+           (a4 (cons (fx+ n 5) l4))
+           (a5 (cons (fx+ n 6) l5))
+           (raw-chk (fxand (fxxor m0 (fxxor m1 (fxxor m2 (fxxor m3 m4)))) 65535))
+           (nchk (fxand (fx+ chk raw-chk) 1073741823)))
+      (acsp-build (fx- n 1) a0 a1 a2 a3 a4 a5
+        (fxxor m0 (fxand n 7))
+        (fxxor m1 (fxand n 15))
+        (fxxor m2 (fxand n 31))
+        m3 m4 nchk))))
+
+;; Run `rounds` independent 900-step builds (> 145 KiB per round -> >= 2 nursery wraps per round, >= 40 GCs total).
+(def- acsp-driver ((rounds i64) (acc i64) (rchk i64)) -> any
+  (if (fx<= rounds 0)
+    (list acc rchk)
+    (let* ((v (acsp-build 900 '(1) '(2) '(3) '(4) '(5) '(6)
+                140737488355327 65537 65541 -1 0 0))
+           (lsum (fxand (fx+ (acsp-sum-list (vec-ref v 0) 0)
+                          (fx+ (acsp-sum-list (vec-ref v 1) 0)
+                            (fx+ (acsp-sum-list (vec-ref v 2) 0)
+                              (fx+ (acsp-sum-list (vec-ref v 3) 0)
+                                (fx+ (acsp-sum-list (vec-ref v 4) 0)
+                                  (acsp-sum-list (vec-ref v 5) 0))))))
+                        1073741823)))
+      (acsp-driver (fx- rounds 1)
+        (fxand (fx+ acc (fx+ lsum (vec-ref v 7))) 1073741823)
+        (vec-ref v 6)))))
+
+;; Framed multi-return + multi-tailcall helper exercising shared `ret` and shared `tailcall` epilogues.
+(def- epi-sink ((x i64) (y any)) -> i64
+  (fx+ x (if (pairp y) (len y) 0)))
+
+(def- epi-multi ((n i64) (xs any) (ys any) (zs any)) -> i64
+  (let ((a (list n xs))
+        (b (list (fx+ n 1) ys))
+        (c (list (fx+ n 2) zs)))
+    (cond
+      ((fx= n 0) (fx+ (len a) (len b)))
+      ((fx= n 1) (fx+ (len b) (len c)))
+      ((fx= n 2) (fx+ (len a) (len c)))
+      ((fx= n 3) (epi-sink 10 a))
+      ((fx= n 4) (epi-sink 20 b))
+      ((fx= n 5) (epi-sink 30 c))
+      (t (fx+ (len a) (fx+ (len b) (len c)))))))
+
+;; Framed multi-value helper confirming `mv-ret-p` functions keep multi-value return headers intact.
+(def- mv-keep ((n i64) (xs any)) -> (values i64 any)
+  (let ((p (cons n xs)))
+    (cond
+      ((fx= n 0) (values 100 p))
+      ((fx= n 1) (values 200 (cons 1 p)))
+      (t (values (fx+ n 300) (cons 2 p))))))
+
+(def main ()
+  (let* ((r (acsp-driver 20 0 0))
+         (e-sum (fx+ (epi-multi 0 '(1) '(2) '(3))
+                  (fx+ (epi-multi 1 '(1) '(2) '(3))
+                    (fx+ (epi-multi 2 '(1) '(2) '(3))
+                      (fx+ (epi-multi 3 '(1) '(2) '(3))
+                        (fx+ (epi-multi 4 '(1) '(2) '(3))
+                          (fx+ (epi-multi 5 '(1) '(2) '(3))
+                            (epi-multi 6 '(1) '(2) '(3)))))))))
+         (mv-sum (mv-let (a0 _p0) (mv-keep 0 '(9))
+                   (mv-let (a1 _p1) (mv-keep 1 '(9))
+                     (mv-let (a2 p2) (mv-keep 7 '(9))
+                       (fx+ a0 (fx+ a1 (fx+ a2 (len p2)))))))))
+    (list (nth 0 r) (nth 1 r) e-sum mv-sum)))

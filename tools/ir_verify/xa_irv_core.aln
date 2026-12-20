@@ -1051,7 +1051,7 @@
               (mvn0 (if (and (not (null lbl)) (not (xav-str-starts-with-p lbl "rt_")))
                       (get-or fn-mv-min lbl 1)
                       1))
-              (mvn (if (fx> mvn0 4) 1 mvn0))
+              (mvn (if (fx> mvn0 4) 4 mvn0))
               (gclr (cond ((fx>= mvn 4) 263)
                           ((fx= mvn 3) 7)
                           ((fx= mvn 2) 5)
@@ -1067,6 +1067,7 @@
       ((equal lbl "rt_x64_wr_slow")
        ;; Out-of-line slow half of `rt_w1d_vec_writable`: takes `r10`, returns 0/1 in `r10`, clobbers only `r11` + RFLAGS.
        (values 2048 1024 0 0))
+      ((equal lbl "rt_alloc_csp") (values 2048 1 65535 0))
       ((has rax-only lbl)
        (values 0 1 0 0))
       ((has cca-set lbl)
@@ -1380,6 +1381,7 @@
 (def- xav-inst-needs-ubnd-p ((ins list) (op i64)) -> bool
   (cond
     ((fx= op 60) t)
+    ((and (fx= op 148) (fx>= (xav-list-len ins) 6) (equal (xav-i2 ins) 12) (equal (xav-i4 ins) 3) (equal (xav-i5 ins) 16)) t)
     ((fx= op 15) (let ((l (xav-i2 ins))) (and (stringp l) (xav-str-contains-p l "xjtbl_"))))
     ((fx= op 71) (equal (xav-i1 ins) 216))
     ((and (or (fx= op 5) (fx= op 6)) (pairp (cdr ins)) (pairp (cdr (cdr ins))))
@@ -1390,20 +1392,24 @@
        (and (stringp tgt) (or (equal tgt "rt_call_clo") (equal tgt "rt_f16_widen_v") (xav-rt-variadic-name-p tgt)))))
     (t nil)))
 
-;; True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-;; (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
-;; GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+;; True when MIR instruction `ins` (`op`) reads `cd.ptr60` or distinguishes `'nfx` from `'nfx-nil`.
 (def- xav-inst-needs-ptr60-p ((ins list) (op i64)) -> bool
   (case op
-    ((10 17 26 72 73 74 79 81 92 95 97 106 111 114 121 126 127 134 171 259 291 294 306 309 326 339 342 343 344 372 373) t)
+    ((10 17 23 24 25 26 27 32 33 35 36 37 44 56 57 58 61 62 63 64 65 66 67 72 73 74 77 79 81 92 95 97 106 111 114 121 126 127 134 145 148 163 171 183 187 207 259 266 279 280 281 282 283 284 285 286 287 288 291 294 306 309 326 339 342 343 344 372 373 384 385 386 391 392) t)
+    (9 (and (pairp (cdr ins)) (equal (xav-i1 ins) "rt_alloc_csp")))
+    ((11 12) (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4))))
+    (13 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 7)))
+    (14 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (not (equal (xav-i2 ins) 4)) (not (equal (xav-i2 ins) 5))))
     (31 (and (pairp (cdr ins)) (not (equal (xav-i1 ins) 4)) (pairp (cdr (cdr ins)))
-             (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (<= imm 7))))))
+             (let ((imm (xav-i2 ins))) (not (and (numberp imm) (>= imm 0) (< imm 7))))))
+    (34 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (fixnump (xav-i2 ins)) (not (fx= (fxand (xav-i2 ins) 63) 0))))
     (70 (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (equal (xav-i2 ins) 0)))
     (71 (and (pairp (cdr ins))
              (let ((off (xav-i1 ins)))
                (and (numberp off)
                     (or (and (fx< off 232) (fx> (fx+ off 8) 216))
                         (and (fx< off 336) (fx> (fx+ off 8) 328)))))))
+    (142 (and (fx>= (xav-list-len ins) 4) (equal (xav-i2 ins) 0) (fixnump (xav-i3 ins)) (xav-raw-hdr-subtag-p (fxand (xav-i3 ins) 255))))
     (else nil)))
 
 ;; True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
@@ -1556,7 +1562,7 @@
     ("l.udiv" always (add (call "rt_div_zero")) (remove))
     ("l.srem" always (add (call "rt_div_zero")) (remove))
     ("l.urem" always (add (call "rt_div_zero")) (remove))
-    ("l.alloc" always (add (call "rt_alloc")) (remove))
+    ("l.alloc" always (add (call "rt_alloc") (call "rt_alloc_csp")) (remove))
     ("l.alloc.fill" always (add (call "rt_alloc") (call "rt_rem_slot")) (remove))
     ("l.store.wb" always (add (call "rt_rem_slot")) (remove))
     ("h.clo.new" always (add (call "rt_alloc_clo") (call "rt_rem_slot")) (remove))

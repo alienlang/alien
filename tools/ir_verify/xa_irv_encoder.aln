@@ -1281,11 +1281,11 @@
 
 ;; Post-state after stepping the verified 11-instruction x86-64 `--otel` handler-entry `rt_otel_catch_unwind` bracket:
 ;; preserves `rax/rcx/rdx/r8`, callee-saved regs, and `mv-regs-clean`, clobbers `rdi/rsi/r9/r10/r11` (mask 3776), and
-;; consumes `fpm[44]` (`'hdl-r9`) so the bracket cannot execute twice.
+;; consumes `fpm[61]` (`'hdl-r9`) so the bracket cannot execute twice.
 (def xav-amir-step-otel-catch-uw ((st xai-amir-st)) -> xai-amir-st
   (let* ((fpm (at st 10))
-         (f0 (if (has fpm 44) (del fpm 44) fpm))
-         (f1 (xav-amir-llbl-clr (xav-fpm-del-mask (xav-fpm-drop-catch-facts f0) 3776) 3776))
+         (f0 (if (has fpm 61) (del fpm 61) fpm))
+         (f1 (xav-fpm-otel-uw-aux (xav-amir-llbl-clr (xav-fpm-del-mask (xav-fpm-drop-catch-facts f0) 3776) 3776)))
          (cd0 (at st 13))
          (cd1 (fxor (xav-cd-clr-ptr60 (xav-cd-clr-adr cd0 3776) 3776) (fxor 3776 9007199254740992))))
     (bind (nub num) (if (fx= (at st 12) 0) (values (at st 11) 0) (xav-ubnd-del-mask (at st 11) (at st 12) 3776))
@@ -2952,3 +2952,18 @@
                 (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
                 (stur-x 0 29 -24) (ldr-x 0 28 512) (ldur-x 1 29 -24) (bl "xfn_sp_w")
                 (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;; True when a store to the catch top [x28 + 208] installs a verified catch record, restores a previous catch top or
+;; installs the TC initial catch frame (x28 + 8704).
+(def xav-a64-catch-top-src-ok-p ((ins list) (st vec)) -> bool
+  (let ((rt (xav-i1 ins)))
+    (and (eq (car ins) 'str-x) (fx< rt 31)
+         (or (not (fx= (fxand (fxor (at st 17) (at st 19)) (xav-bit rt)) 0))
+             (and (has (at st 14) rt) (or (fx= (get (at st 14) rt) 8704) (fx= (get (at st 14) rt) 8736)))))))
+
+;; True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
+;; frame), as opposed to restoring a previous catch top.
+(def xav-a64-crec-install-src-p ((rt i64) (st vec)) -> bool
+  (and (fx< rt 31)
+       (or (not (fx= (fxand (at st 19) (xav-bit rt)) 0))
+           (and (has (at st 14) rt) (or (fx= (get (at st 14) rt) 8704) (fx= (get (at st 14) rt) 8736))))))

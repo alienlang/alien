@@ -11,22 +11,6 @@
 (def- xav-amir-arity-mask ((n i64)) -> i64
   (case n (0 0) (1 128) (2 192) (3 196) (4 198) (5 454) (else 966)))
 
-;; GPRs a direct `rt_*` call or jump reads as arguments (the registers xav-amir-call-prov-err checks), or 0 for a trap.
-;; rt_tail_guard reads all nine it forwards (xav-amir-check-tg-regs): rdi..r9, the closure environment r10, the guard
-;; code rax and the target address r11.
-(def- xav-amir-rt-use-mask ((tgt str)) -> i64
-  (cond
-    ((equal tgt "rt_call_clo") 196)
-    ((xav-rt-variadic-name-p tgt) 192)
-    ((equal tgt "rt_unwind_return") 128)
-    ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val")) 128)
-    ((xav-trap-label-p tgt) 0)
-    ((equal tgt "rt_tail_guard") 4039)
-    ((equal tgt "rt_tail_guard_chk") 2049)
-    ((equal tgt "rt_x64_wr_slow") 1024)
-    ((equal tgt "rt_alloc_clo") 198)
-    (t (xav-amir-arity-mask (xav-amir-rt-arity tgt)))))
-
 ;; Locate the `lea-rip r11, lbl` target of a `rt_tail_guard` transfer within the preceding `rem` instructions of
 ;; the same straight-line code, or nil.
 (def- xav-amir-tg-target ((imap xai-inst-vec) (i i64) (rem i64))
@@ -286,10 +270,11 @@
            (t (values (fxor 3073 (xav-amir-clo-arity-mask imap (fx- idx 1) 11)) 0 nil)))))
       ((and (stringp tgt) (string-eq-at tgt 0 "rt_"))
        (values (if (and (not call-p) (equal tgt "rt_x64_wr_slow")) (fxor 1024 263) (xav-amir-rt-use-mask tgt))
-               (cond ((not call-p) 0)
-                     ((equal tgt "rt_x64_wr_slow") 1024)
-                     ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_call_clo")) 263)
-                     (t 1))
+               (cond
+                 ((not call-p) 0)
+                 ((equal tgt "rt_x64_wr_slow") 1024)
+                 ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply") (equal tgt "rt_call_clo")) 263)
+                 (t 1))
                nil))
       ((stringp tgt) (values 0 (if call-p 263 0) tgt))
       (t (values 966 (if call-p 263 0) nil)))))
@@ -602,7 +587,7 @@
       ((not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) (values nil seen fuel))
       ((equal tgt "rt_unwind_return") (values nil seen fuel))
       ((not (fx= (fxand (xav-amir-rt-use-mask tgt) rb) 0)) (values nil seen fuel))
-      ((and (fx= op 7) (equal tgt "rt_x64_wr_slow")) (values nil seen fuel))
+      ((and (fx= op 7) (or (equal tgt "rt_x64_wr_slow") (equal tgt "rt_alloc_csp"))) (values nil seen fuel))
       ((fx= op 7) (values t seen fuel))
       (t (xav-amir-tsv-dead-p imap n lmap rb rret jctx (fx+ i 1) seen (fx- fuel 1))))))
 
@@ -763,9 +748,13 @@
 ;; definitions and user callee edge.
 (def- xav-amir-blk-arg-xfer ((imap xai-inst-vec) (ins list) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
                              (trap-succ bool) (entry-p bool) (ngc i64) jctx (used i64) (defd i64) (callees list) (avail i64))
-  (bind (rm dm callee) (xav-amir-xfer-arg-use imap ins idx is-jtbl)
-    (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
-      (fxor defd (fxand dm 53199)) (if (null callee) callees (cons (cons callee avail) callees)))))
+  (if (and (fx= (car ins) 9) (equal (xav-i1 ins) "rt_alloc_csp"))
+    (bind (rm dm) (xav-acsp-blk-xfer imap idx end l2b is-jtbl avail)
+      (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
+        (fxor defd (fxand dm 118735)) callees))
+    (bind (rm dm callee) (xav-amir-xfer-arg-use imap ins idx is-jtbl)
+      (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
+        (fxor defd (fxand dm 53199)) (if (null callee) callees (cons (cons callee avail) callees))))))
 
 ;; xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 ;; setcc, bsf/bsr or syscall) defines its destination.
@@ -833,7 +822,10 @@
     (let* ((v (at bsum b))
            (cs (at v 3))
            (u (if (null cs) (at v 0) (xav-amir-arg-edges-or cs masks (at v 0))))
-           (nv (fxor u (fxand (xav-amir-succ-live-or (at v 2) lin 0) (fxand 53199 (fxxor (at v 1) 65535)))))
+           (so (xav-amir-succ-live-or (at v 2) lin 0))
+           (d (at v 1))
+           (nv0 (fxor u (fxand so (fxand 53199 (fxxor d 65535)))))
+           (nv (if (and (not (fx= (fxand d 65536) 0)) (not (fx= (fxand so 2048) 0))) (fxor nv0 1) nv0))
            (ov (i64-vec-ref lin b)))
       (if (fx= nv ov)
         (xav-amir-fn-liveness-pass (fx- b 1) nb bsum masks lin)
@@ -1381,6 +1373,10 @@
     (cond
       ((equal tgt "rt_x64_wr_slow")
        (if (not (null (xav-env-off s 10))) (values s (xav-env-unbounded)) (values (xav-env-kill s 3072) ext)))
+      ((equal tgt "rt_alloc_csp")
+       (if (not (null (xav-env-off s 11)))
+         (values s (xav-env-unbounded))
+         (values (xav-env-put (xav-env-kill s 2049) 11 (xav-env-off s 0)) ext)))
       ((and (fx= (car ins) 59) (not (null (xav-env-off s (xav-i1 ins))))) (values s (xav-env-unbounded)))
       ((fx= (fxand (at s 0) use) 0) (values (xav-env-kill s 4039) ext))
       (t (values (xav-env-unk-mask (xav-env-kill s 4039) 263 0) ext)))))
@@ -1437,7 +1433,7 @@
   (let ((op (car ins)))
     (cond
       ((or (fx= op 9) (fx= op 59)) (xav-env-x-call ins s ext masks imap i))
-      ((and (or (fx= op 7) (fx= op 8)) (equal (xav-i1 ins) "rt_x64_wr_slow")) (values s (xav-env-unbounded)))
+      ((and (or (fx= op 7) (fx= op 8)) (or (equal (xav-i1 ins) "rt_x64_wr_slow") (equal (xav-i1 ins) "rt_alloc_csp"))) (values s (xav-env-unbounded)))
       ((fx= op 53) (if (fx= (fxand (at s 0) 1989) 0) (values (xav-env-kill s 2051) ext) (values s (xav-env-unbounded))))
       (t
        (bind (rm wm _xr xw) (xav-amir-rw-masks ins)

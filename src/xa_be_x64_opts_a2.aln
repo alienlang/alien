@@ -1,5 +1,9 @@
 ;;; src/xa_be_x64_opts_a2.aln -- Contiguous companion shard split from src/xa_be_x64_opts_a.aln.
 
+;; Branch-site edge-stub hoisting: `cmp/test; (5 cc Ls)` whose taken arm is an out-of-line edge-copy stub
+;; `Ls: m1 [m2]; (7 Lt)` becomes `m1 [m2]; cmp/test; (5 cc Lt)` when every stub move is a flag-free frame/register
+;; move whose destination is dead on the fall-through path, so the taken edge skips the stub's extra `jmp` and the
+;; compare/branch pair stays adjacent for macro-fusion.
 ;; Extract a 1..4-instruction straight-line stub body followed by `(7 tgt)`, returning `(cons body tgt)` or nil.
 (def- xa-be-x64-stub-body (xs k acc)
   (if (null xs)
@@ -2567,7 +2571,8 @@
         ((xa-be-x64-lv-ovw-no-read-p x r) t)
         ((and (fx= op 9) (fx= r 11)
               (not (equal (nth 1 x) "rt_tail_guard"))
-              (not (equal (nth 1 x) "rt_tail_guard_chk")))
+              (not (equal (nth 1 x) "rt_tail_guard_chk"))
+              (not (equal (nth 1 x) "rt_alloc_csp")))
          t)
         (t
          (let ((rw (xa-be-x64-lv-emg-rw-mask x 1)))

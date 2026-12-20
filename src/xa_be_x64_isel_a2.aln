@@ -525,9 +525,29 @@
           (let ((nblks (xa-be-x64-os-da-rw-blks blocks 0 nb lset nil nil)))
             (if (null nblks) fn (xa-air-opt-rebuild-fn fn nblks))))))))
 
+;; Map a caller-saved GPR id (`0,1,2,6,7,8,9,10`) to its 8-bit `rt_alloc_csp` mask bit (`1..128`), or 0.
+(def- xa-be-x64-acsp-gpr-bit ((gid i64)) -> i64
+  (case gid (0 1) (1 2) (2 4) (6 8) (7 16) (8 32) (9 64) (10 128) (else 0)))
+
+;; Scan cold-safepoint save list `saves` for `rt_alloc_csp` eligibility:
+;; returns `(cons gc-mask rax-saved-p)` when all entries are caller-saved GPRs, else `nil`.
+;; `extra-m` is the 8-bit mask of raw-saved caller-saved GPRs proven to hold tagged `val` words (never unboxed raw ints).
+(def- xa-be-x64-acsp-scan (saves fr (extra-m i64) (mask i64) rax-p)
+  (if (null saves)
+    (cons mask rax-p)
+    (let* ((sv (car saves))
+           (rx (xa-be-x64-resolve-loc (nth 0 sv) fr)))
+      (if (not (eq (car rx) 'gpr))
+        nil
+        (let* ((gid (cdr rx))
+               (bit (xa-be-x64-acsp-gpr-bit gid)))
+          (if (or (fx= bit 0) (and (not (xa-air-ra-gc-slot-p (nth 1 sv))) (fx= (fxand extra-m bit) 0)))
+            nil
+            (xa-be-x64-acsp-scan (cdr saves) fr extra-m (fxor mask bit) (or rax-p (fx= gid 0)))))))))
+
 ;; Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
-;; batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
-(def- xa-be-x64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
+;; batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc / rt_alloc_csp fallback.
+(def- xa-be-x64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr allow-acsp-p (extra-m i64) st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc)) (r-dst (if (fx>= dg 0) dg 0)))
     (if batch-member-p
       (->> st
@@ -540,20 +560,30 @@
              (ldone-r (xa-be-x64-new-lbl ".Laldon_" (cdr lslow-r)))
              (ldone (car ldone-r))
              (st0 (cdr ldone-r))
+             (acsp (if (and allow-acsp-p (pairp saves) (fx>= ntot 8) (fx<= ntot 32768))
+                     (xa-be-x64-acsp-scan saves fr extra-m 0 nil)
+                     nil))
+             (use-acsp (and (not (null acsp)) (not (and (cdr acsp) (fx= r-dst 0)))))
              (st1 (->> st0
                     (xa-be-x64-emit (list 14 11 12 ntot))
                     (xa-be-x64-emit (list 22 11 13))
                     (xa-be-x64-emit (list 5 "a" lslow))
                     (xa-be-x64-emit (list 1 r-dst 12))
                     (xa-be-x64-emit (if (fx= ntot n) (list 1 12 11) (list 11 12 n)))))
-             (st2 (->> st1
-                    (xa-be-x64-emit-cold (list 0 lslow))
-                    (xa-be-x64-emit-csp-saves-cold saves fr)
-                    (xa-be-x64-emit-cold (list 4 7 ntot))
-                    (xa-be-x64-emit-cold (list 9 "rt_alloc"))
-                    (xa-be-x64-emit-csp-restores-cold saves fr)))
+             (st2 (if use-acsp
+                    (->> st1
+                      (xa-be-x64-emit-cold (list 0 lslow))
+                      (xa-be-x64-emit-cold (list 4 11 (fxor (fxshl ntot 8) (car acsp))))
+                      (xa-be-x64-emit-cold (list 9 "rt_alloc_csp")))
+                    (->> st1
+                      (xa-be-x64-emit-cold (list 0 lslow))
+                      (xa-be-x64-emit-csp-saves-cold saves fr)
+                      (xa-be-x64-emit-cold (list 4 7 ntot))
+                      (xa-be-x64-emit-cold (list 9 "rt_alloc"))
+                      (xa-be-x64-emit-csp-restores-cold saves fr))))
              (st3 (if (fx> ntot n) (xa-be-x64-emit-cold (list 14 12 0 n) st2) st2))
-             (st4 (if (fx= r-dst 0) st3 (xa-be-x64-emit-cold (list 1 r-dst 0) st3)))
+             (st4a (if (fx= r-dst 0) st3 (xa-be-x64-emit-cold (list 1 r-dst 0) st3)))
+             (st4 (if (and use-acsp (cdr acsp) (not (fx= r-dst 0))) (xa-be-x64-emit-cold (list 1 0 11) st4a) st4a))
              (st5 (->> st4
                     (xa-be-x64-emit-cold (list 7 ldone))
                     (xa-be-x64-emit (list 0 ldone))
@@ -563,6 +593,11 @@
 ;; Lower l.alloc and l.alloc.fill: fast const bump path or dynamic size validation/alignment,
 ;; cold rt_alloc slow path, fill loop, and conditional old-gen/arena write-barrier recording.
 (def xa-be-x64-emit-alloc (dst-xloc args attrs fill-p valtbl loc-map vmap fr data-map saves st)
+  (xa-be-x64-emit-alloc-ex dst-xloc args attrs fill-p valtbl loc-map vmap fr data-map saves nil 0 st))
+
+;; Extended l.alloc / l.alloc.fill lowering accepting `allow-acsp-p` and `extra-m` (tagged-val `i64` GPR bitmask)
+;; to route GPR-only cold stubs through `rt_alloc_csp` with MIR-sound `gc_mask`.
+(def xa-be-x64-emit-alloc-ex (dst-xloc args attrs fill-p valtbl loc-map vmap fr data-map saves allow-acsp-p (extra-m i64) st)
   (let* ((op-sz (nth 0 args))
          (op-hdr (nth 1 args))
          (sz-imm-p (and (eq (xa-air-v-op-tag op-sz) 'imm-i)
@@ -594,7 +629,7 @@
                        (cdr bt-h)
                        imm-eff-sz)))
           (xa-be-x64-emit-alloc-const-fast
-            dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr st)))
+            dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr allow-acsp-p extra-m st)))
       (let* ((op-fill (if fill-p (nth 2 args) nil))
              (val-fill-p
                (and fill-p
@@ -1530,7 +1565,7 @@
                        (let ((s1 (cond
                                    ((null init-c) (->> s0 (xa-be-x64-emit (list 79 0 6)) (xa-be-x64-emit (list 85 0 0))))
                                    ((equal init-c 0) (xa-be-x64-emit (list 168 0 0) s0))
-                                   (t (xa-be-x64-emit-pool-v16-load init-c init-c "xbx_vb16_" 0 s0)))))
+                                   (t (->> s0 (xa-be-x64-emit (list 4 1 init-c)) (xa-be-x64-emit (list 79 0 1)) (xa-be-x64-emit (list 85 0 0)))))))
                          (xa-be-x64-emit-vmk-fill-sse ng hi-n lloop ldone s1)))))))
          (st1e (->> st1c2 (xa-be-x64-emit (list 0 ldone)) (xa-be-x64-emit (list 14 dg 10 5))))
          (st1f (if (or (fx>= lo-n 2) (fx< hi-n 2))

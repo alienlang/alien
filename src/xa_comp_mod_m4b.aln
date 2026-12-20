@@ -637,8 +637,10 @@
          (m12 (if (or (xa-sb-has-p "rt_b_sys_time_ns" rt-kept) (xa-air-rt-in-list-p "rt_b_sys_time_ns" u-refs))
                 (fxor m11 16384) m11))
          (m13 (if cp-p (fxor m12 32768) m12))
-         (m14 (if (xa-sb-has-p "rt_otel_unwind_to_depth" rt-kept) (fxor m13 65536) m13)))
-    (if (xa-air-rt-in-list-p "rt_has_bmi2" u-refs) (fxor m14 131072) m14)))
+         (m14 (if (xa-sb-has-p "rt_otel_unwind_to_depth" rt-kept) (fxor m13 65536) m13))
+         (m15 (if (xa-air-rt-in-list-p "rt_has_bmi2" u-refs) (fxor m14 131072) m14)))
+    (if (or (xa-sb-has-p "rt_alloc_csp" rt-kept) (xa-air-rt-in-list-p "rt_alloc_csp" u-refs))
+      (fxor m15 524288) m15)))
 
 ;; Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 (def xa-air-m4b-export-p (cmod nm)

@@ -891,8 +891,11 @@
     ((equal opstr "l.and")
      (xa-be-x64-emit-alu-gpr 26 31 d0-xloc (nth 0 args) (nth 1 args) (str d0-ty) loc-map vmap fr data-map st))
     ((equal opstr "l.alloc")
-     (xa-be-x64-emit-alloc d0-xloc args (xa-air-inst-attrs ins) nil valtbl loc-map vmap fr data-map
-       (xa-be-x64-csp-saves ctx ipos) st))
+     (let* ((fnm (str (xa-air-fn-name air-fn)))
+            (allow-acsp (and (not (and (fx>= (len fnm) 3) (string-eq-at fnm 0 "rt_")))
+                             (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr")))))
+       (xa-be-x64-emit-alloc-ex d0-xloc args (xa-air-inst-attrs ins) nil valtbl loc-map vmap fr data-map
+         (xa-be-x64-csp-saves ctx ipos) allow-acsp (xa-be-x64-acsp-extra-mask ctx ipos) st)))
     ((equal opstr "l.addr")
      (let ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11)))
        (->> st

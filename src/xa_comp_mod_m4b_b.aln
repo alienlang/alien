@@ -6,8 +6,14 @@
     ((fx<= qs-cells 0) nil)
     ((fx>= qs-cells 65536) (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick"))
     (t (list "rt_w2s_qs_pf_kick"))))
+;; True when packed relocation list `rels` contains at least one relocation targeting `want`.
+(def- xa-air-m4b-rels-has-p (rels want)
+  (cond
+    ((null rels) nil)
+    ((equal (car (cdr (car rels))) want) t)
+    (t (xa-air-m4b-rels-has-p (cdr rels) want))))
 ;; Unpack parallel fused M4b worker results into chunks while merging JIT flags, static quote cell totals, and
-;; deduplicated runtime refs (including exact bigint/quote initializer roots discovered per chunk).
+;; deduplicated runtime refs (including exact bigint/quote initializer roots and actual `rt_alloc_csp` call sites).
 (def- xa-air-m4b-unpack-fused-loop (raw-vec idx n chunks-rev jit-p bseen bacc rseen racc qs-cells)
   (if (fx>= idx n)
     (list (xa-air-list-to-vec (reverse chunks-rev)) jit-p (reverse bacc) racc qs-cells)
@@ -21,7 +27,10 @@
            (nqs (if njit qs-cells (xa-air-m4b-qs-cells-sum cquos qs-cells)))
            (qrefs0 (if (or njit (null (nth 8 pch))) nil (list "rt_cstr_to_num")))
            (qrefs (if njit nil (xa-air-rt-scan-quos-roots cquos nil qrefs0)))
-           (crefs1 (if (null qrefs) crefs (xa-rev-prepend qrefs crefs)))
+           (crefs0 (if (null qrefs) crefs (xa-rev-prepend qrefs crefs)))
+           (crefs1 (if (and (not njit) (xa-air-m4b-rels-has-p (nth 3 pch) "rt_alloc_csp"))
+                     (cons "rt_alloc_csp" crefs0)
+                     crefs0))
            (br (if njit (cons bseen bacc) (xa-air-m4b-dedup-refs-loop cbclos bseen bacc)))
            (rr (if njit (cons rseen racc) (xa-air-m4b-dedup-refs-loop crefs1 rseen racc))))
       (xa-air-m4b-unpack-fused-loop raw-vec (fx+ idx 1) n (cons pch chunks-rev) njit
@@ -162,7 +171,7 @@
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
          (tramp-ir (if uses-jit-p
                      (xa-air-m4b-trampoline-ir-mask
-                       (fxor (if cli-main-p 195583 195582) (if (xa-cmod-otel-p cmod0b) 65536 0)))
+                       (fxor (if cli-main-p 719871 719870) (if (xa-cmod-otel-p cmod0b) 65536 0)))
                      (xa-air-m4b-trampoline-ir-mask
                        (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0)
                              (if (xa-cmod-o2-p cmod0b) 8192 0)))))
@@ -329,7 +338,8 @@
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`.
 (def- xa-air-m4b-stage2-rt-opts-tbl (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p bclo-tbl)
   (let* ((lfuncs (if (or uses-jit-p (null lmod)) nil (xa-air-mod-funcs lmod)))
-         (u-refs (if (null lfuncs) nil (xa-air-rt-shake-scan-mod-fns lfuncs nil)))
+         (u-refs0 (if (null lfuncs) nil (xa-air-rt-shake-scan-mod-fns lfuncs nil)))
+         (u-refs (if (xa-air-rt-in-list-p "rt_alloc" u-refs0) (cons "rt_alloc_csp" u-refs0) u-refs0))
          (q-roots (if (or uses-jit-p (null lmod))
                     nil
                     (xa-air-m4b-mod-init-roots lfuncs (xa-air-mod-data lmod))))
@@ -895,7 +905,7 @@
                   (if (null chk) rv (xa-air-vec-from-loop rv 1 (vec-len rv) nil)))))
          (jit-note-p (xa-air-m4b-jit-note-p t cmodp))
          (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))
-         (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir-mask (fxor (if (xa-cmod-otel-p cmodp) 261118 195582) 262144)) 4194304 sst0))
+         (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir-mask (fxor (if (xa-cmod-otel-p cmodp) 261118 195582) 786432)) 4194304 sst0))
          (sst1 (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a))
          (rpr (xa-air-m4b-merge-wave rv0 rt-idx (fx+ rt-idx 1) cmodp sst1 (xa-align32-pad (car sst1))))
          (cmod0d (car rpr)) (sst2 (cdr rpr))
@@ -1796,7 +1806,8 @@
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (bclo-tbl (xa-air-rt-bclo-table))
          (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
-         (u-refs (xa-air-rt-shake-scan-mod-fns lfuncs nil))
+         (u-refs0 (xa-air-rt-shake-scan-mod-fns lfuncs nil))
+         (u-refs (if (xa-air-rt-in-list-p "rt_alloc" u-refs0) (cons "rt_alloc_csp" u-refs0) u-refs0))
          (q-roots (xa-air-m4b-mod-init-roots lfuncs mod-data))
          (raw (xa-air-m4b-select-rt-raw-prep u-refs (xa-air-m4b-cmod-sel-f64 lfuncs cmod0b) nil bclo-refs0 q-roots bclo-tbl index nil t))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))

@@ -966,8 +966,8 @@
     ;; 702. a closure object built inline around a forged code word
     (xav-amir-neg "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9" 0 t
       (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 14 2 12 16) (list 22 2 13) (list 5 "a" ".Lw7x")
-      (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4) (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0)
-      (list 60 11) (list 0 ".Lw7x") (list 21))
+      (list 11 12 16) (list 3 0 4 11) (list 14 10 0 -4) (list 13 10 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0)
+      (list 60 11) (list 0 ".Lw7x") (list 4 0 7) (list 21))
     ;; 703. a parameter plus an offset passes the tag guard
     (xav-amir-neg "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10" 0 t
       (list 0 "xfn_w7c_10") (list 23 7 6) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)
@@ -1455,7 +1455,11 @@
 
 ;; Fail-closed MIR negative tests for rep movs, syscall rcx/r11 clobbers, mul/imul high rdx, CFI abs-imm stores, and lea amask tag bounds.
 (def- xav-air-neg-soundness-cases ()
-  (list
+  (append
+    (xav-air-neg-acsp-cases)
+    (append
+      (xav-air-neg-acsp-b-cases)
+      (list
     (xav-amir-neg "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01" 1 t
       (list 0 "xfn_snd_01") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
       (list 4 6 4096) (list 4 7 8192) (list 4 1 1) (list 54)
@@ -1549,7 +1553,7 @@
       (list 0 "xfn_snd_15") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 32)
       (list 1 0 6) (list 31 0 7) (list 4 6 3) (list 28 0 0) (list 5 "ne" 9)
       (list 3 5 -24 6) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
-      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
 
 ;; Fail-closed AIR negative tests for `v.pack` and `v.packh` destination/type/lane typing rules.
 (def- xav-air-neg-vpack-cases () -> list
@@ -1993,7 +1997,34 @@
     (xav-amir-pos "air-mir-pos-vbump-swapped-jump" "xfn_vbp_05" 0 t
       (list 0 "xfn_vbp_05") (list 18 5) (list 1 5 4) (list 20 0) (list 4 2 2) (list 148 11 12 2 3 16)
       (list 22 12 11) (list 5 "b" 20) (list 7 10) (list 0 20) (list 22 13 11) (list 5 "ae" 30) (list 7 10) (list 0 30)
-      (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+      (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-pos "air-mir-pos-acsp-batch" "xfn_acsp_p1" 0 t
+      (list 0 "xfn_acsp_p1") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+      (list 4 2 7) (list 4 6 8) (list 4 11 12300) (list 9 "rt_alloc_csp") (list 14 12 0 24)
+      (list 1 0 2) (list 1 4 5) (list 19 5) (list 21))
+    (cons "air-mir-pos-acsp-fxret-r11"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list
+          (list "xfn_acsp_fx_wrap" 0 16 t
+            (list (list 0 "xfn_acsp_fx_wrap") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                  (list 4 0 80) (list 4 11 4096) (list 9 "rt_alloc_csp")
+                  (list 1 0 11) (list 1 4 5) (list 19 5) (list 21)))
+          (list "xfn_acsp_fx_caller" 1 16 t
+            (list (list 0 "xfn_acsp_fx_caller") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7) (list 12 4 8)
+                  (list 9 "xfn_acsp_fx_wrap") (list 11 0 8) (list 3 5 -16 0)
+                  (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+                  (list 1 4 5) (list 19 5) (list 21))))))
+    (cons "air-mir-pos-acsp-clo-env-dead-rax"
+      (list 'xa-air-mir-dump "pos" nil nil
+        (list
+          (list "xfn_lam_acsp_ok" 0 16 t
+            (list (list 0 "xfn_lam_acsp_ok") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                  (list 1 0 10) (list 2 1 10 36) (list 4 11 4098) (list 9 "rt_alloc_csp")
+                  (list 1 0 1) (list 1 4 5) (list 19 5) (list 21)))
+          (list "xfn_acsp_clo_p" 0 16 t
+            (list (list 0 "xfn_acsp_clo_p") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                  (list 15 7 "xfn_lam_acsp_ok") (list 4 6 0) (list 4 2 1) (list 4 1 7)
+                  (list 9 "rt_alloc_clo") (list 1 4 5) (list 19 5) (list 21))))))))
 
 ;; Expected rejection reasons for `xav-air-neg-raw-s-cases` (R2-03 in raw `[x64-alien-s MIR]`, tagged MIR, and spoofed dumps).
 (def- xav-air-neg-expected-raw-s () -> xai-str-pair-list
@@ -2065,57 +2096,12 @@
     (cons "air-mir-neg-x64-raw-s-bad-pushi"
       "xfn_sp_e3@1: invalid push-i imm32")))
 
-;; Remaining unguarded VEX/AVX/AVX2 numeric MIR opcodes (plus range ends 105/113/176/216) for full xav-amir-fpx-need coverage.
-(def- xav-air-neg-fpx-all-shapes () -> list
-  '((105) (106 0 7 0) (107 7 0 0) (109 0 1 2) (111 0 7 0) (112 0 1 0) (113 0 1 2)
-    (121 0 7 0) (122 7 0 0) (124 0 1 2) (126 0 7 0) (131 0 1 2) (132 0 1) (133 0 1) (134 0 7 0)
-    (171 0 7 0) (173 0 1) (176 0 1 2) (213 0 1 2) (214 0 1) (216 0 1 2)
-    (251 0 1 2) (253 0 1 0) (254 0 1 0) (256 0 1) (257 0 1 2 0) (258 0 1 0)
-    (268 0 1 2) (270 0 1 2 0) (271 0 1) (272 0 1)))
-
-;; Recursively build unguarded FPX negative fixtures for every opcode shape in `xs`.
-(def- xav-air-neg-fpx-all-cases ((xs list)) -> list
-  (if (null xs)
-    nil
-    (let* ((ins (car xs))
-           (os (str (car ins)))
-           (fn (cat "xfn_fpx_a" os)))
-      (cons (cons (cat "air-mir-neg-fpx-all-" os)
-              (list 'xa-air-mir-dump "neg" nil nil (list (list fn 0 80 t (list (list 0 fn) ins (list 4 0 7) (list 21))))))
-        (xav-air-neg-fpx-all-cases (cdr xs))))))
-
-;; Recursively build expected FPX rejection reasons for every opcode shape in `xs`.
-(def- xav-air-neg-fpx-all-expected ((xs list)) -> xai-str-pair-list
-  (if (null xs)
-    nil
-    (let* ((ins (car xs))
-           (os (str (car ins)))
-           (fn (cat "xfn_fpx_a" os)))
-      (cons (cons (cat "air-mir-neg-fpx-all-" os)
-              (cat fn "@1: numeric SIMD opcode " os " requires proven rt_has_avx2_fma guard"))
-        (xav-air-neg-fpx-all-expected (cdr xs))))))
-
-;; Expected rejection reasons for the additional unguarded VEX/AVX/AVX2 negative fixtures covering all xav-amir-fpx-need ranges.
-(def- xav-air-neg-expected-fpx-extra () -> xai-str-pair-list
-  (append
-    (list
-      (cons "air-mir-neg-fpx-vaddpd-108" "xfn_fpx_n16@1: numeric SIMD opcode 108 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vaddps-123" "xfn_fpx_n17@1: numeric SIMD opcode 123 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpmulld-130" "xfn_fpx_n18@1: numeric SIMD opcode 130 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vcvtps2pd-167" "xfn_fpx_n19@1: numeric SIMD opcode 167 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpaddq-172" "xfn_fpx_n20@1: numeric SIMD opcode 172 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vsubpd-212" "xfn_fpx_n21@1: numeric SIMD opcode 212 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpsubq-249" "xfn_fpx_n22@1: numeric SIMD opcode 249 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpshufd-255" "xfn_fpx_n23@1: numeric SIMD opcode 255 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vmovq-rx-260" "xfn_fpx_n24@1: numeric SIMD opcode 260 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpcmpgtd-269" "xfn_fpx_n25@1: numeric SIMD opcode 269 requires proven rt_has_avx2_fma guard")
-      (cons "air-mir-neg-fpx-vpblendd-276" "xfn_fpx_n26@1: numeric SIMD opcode 276 requires proven rt_has_avx2_fma guard"))
-    (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
-
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
   (append
-    (list
+    (xav-air-neg-expected-acsp)
+    (append
+      (list
     (cons "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-rep-movsq-rdi-root" "xfn_snd_02@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-syscall-rcx-root" "xfn_snd_03@8: local code label escapes register file outside h.catch.enter handler slot")
@@ -2245,23 +2231,29 @@
     (cons "air-mir-neg-x64-raw-mv-ret-rcx-frame"
       "xfn_f_rmv_fp@4: frame pointer passed in rcx to <raw-mv-return>")
     (cons "air-mir-neg-x64-raw-mv-ret-r8-nursery"
-      "xfn_f_rmv_nr@5: address-derived or raw allocation pointer in r8 passed to <raw-mv-return>")
-    (cons "air-mir-neg-x64-raw-mv-ext-entry"
-      "xfn:rmv_ext: raw-mv function may not use externally callable label")
-    (cons "air-mir-neg-x64-raw-mv-legacy-u-sibling-call-rdx"
-      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-x64-raw-mv-sclo-t-direct-lea-rip"
-      "xfn_caller@6: forbidden lea-rip of static closure record xclo_lam_t_0 for raw-mv function xfn_lam_t_0")
-    (cons "air-mir-neg-x64-fxret-u-sibling-call-wrap"
-      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-x64-fxret-u-sibling-tail-wrap"
-      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-x64-ipra-u-sibling-mv-rdx"
-      "xfn_ipra_c@9: call-clobbered register passed in rax to <return>")
-    (cons "air-mir-neg-x64-fxret-u-sibling-direct-call"
-      "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-x64-raw-mv-ret-rdx-raw-val"
-      "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
+      "xfn_f_rmv_nr@5: address-derived or raw allocation pointer in r8 passed to <raw-mv-return>"))
+      (xav-air-neg-expected-soundness-b))))
+
+;; Tail of expected rejection reasons for soundness, raw-s, and extra FPX fixtures.
+(def- xav-air-neg-expected-soundness-b () -> xai-str-pair-list
+  (append
+    (list
+      (cons "air-mir-neg-x64-raw-mv-ext-entry"
+        "xfn:rmv_ext: raw-mv function may not use externally callable label")
+      (cons "air-mir-neg-x64-raw-mv-legacy-u-sibling-call-rdx"
+        "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+      (cons "air-mir-neg-x64-raw-mv-sclo-t-direct-lea-rip"
+        "xfn_caller@6: forbidden lea-rip of static closure record xclo_lam_t_0 for raw-mv function xfn_lam_t_0")
+      (cons "air-mir-neg-x64-fxret-u-sibling-call-wrap"
+        "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+      (cons "air-mir-neg-x64-fxret-u-sibling-tail-wrap"
+        "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+      (cons "air-mir-neg-x64-ipra-u-sibling-mv-rdx"
+        "xfn_ipra_c@9: call-clobbered register passed in rax to <return>")
+      (cons "air-mir-neg-x64-fxret-u-sibling-direct-call"
+        "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+      (cons "air-mir-neg-x64-raw-mv-ret-rdx-raw-val"
+        "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
     (xav-air-neg-expected-raw-s) (xav-air-neg-expected-fpx-extra)))
 
 ;; Negative x86-64 MIR cases sealing FP-only raw-mv GC slots and non-direct raw-mv entry/address-taking bypasses.
@@ -2997,4 +2989,5 @@
       (xav-air-neg-fpx-all-cases (xav-air-neg-fpx-all-shapes))
       (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
-      (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-raw-s-cases)) nil))
+      (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-raw-s-cases)
+      (xav-air-neg-acsp-hardening-cases)) nil))

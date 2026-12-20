@@ -1168,7 +1168,7 @@
       (list 0 "xfn_aneg145")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 12) (list 13 0 7) (list 5 "ne" 9) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 146. ... which therefore cannot become an 'fx frame slot and reload as a tagged value either (its spill is a
     ;;      frame-address escape)
     (xav-amir-neg "air-mir-neg-fx-slot-rbp-copy" "xfn_aneg146" 2 t
@@ -1233,7 +1233,7 @@
       (list 0 "xfn_aneg152")
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 1 0 12) (list 13 0 7) (list 5 "ne" 9) (list 4 11 1) (list 37 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 153. ... nor laundered through imul into an 'fx frame slot and reloaded as a tagged root (an escape as well)
     (xav-amir-neg "air-mir-neg-fx-slot-rbp-imul-launder" "xfn_aneg153" 2 t
       (list 0 "xfn_aneg153")

@@ -10,6 +10,7 @@
     (cond
       ((or (equal tgt "rt_tail_guard_chk") (equal tgt "rt_tail_guard")) 65535)
       ((equal tgt "rt_x64_wr_slow") 1040)
+      ((equal tgt "rt_alloc_csp") 16375)
       ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) 13556)
       ((not (null arity)) (xa-be-x64-lv-arity-use-mask arity))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_"))
@@ -99,6 +100,7 @@
            (cond
              ((equal tgt "rt_tail_guard_chk") 65535)
              ((equal tgt "rt_x64_wr_slow") (fxor (fxand live 62463) 1040))
+             ((equal tgt "rt_alloc_csp") 65535)
              ((xa-be-x64-peep-local-lbl-p tgt) 131071)
              (t (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))))
         (59 (if (fx= ret-mask 131071) 131071 (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins))))))
@@ -200,6 +202,8 @@
                ((equal tgt "rt_tail_guard_chk") (xa-be-x64-lv-body-ud rem 65535 (fxor k 65536) call-arity-m lcall-p))
                ((equal tgt "rt_x64_wr_slow")
                 (xa-be-x64-lv-body-ud rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m lcall-p))
+               ((equal tgt "rt_alloc_csp")
+                (xa-be-x64-lv-acsp-ud rem u k call-arity-m lcall-p))
                ((xa-be-x64-peep-local-lbl-p tgt) (xa-be-x64-lv-body-ud rem 131071 k call-arity-m lcall-p))
                (t
                 (xa-be-x64-lv-body-ud rem
@@ -2914,8 +2918,3 @@
              (else t)))
          (xa-be-x64-lr-fn-ok r1 gc-lo safe-min nil))
         (t (xa-be-x64-lr-fn-ok r1 gc-lo safe-min slot-ok))))))
-
-;; Branch-site edge-stub hoisting: `cmp/test; (5 cc Ls)` whose taken arm is an out-of-line edge-copy stub
-;; `Ls: m1 [m2]; (7 Lt)` becomes `m1 [m2]; cmp/test; (5 cc Lt)` when every stub move is a flag-free frame/register
-;; move whose destination is dead on the fall-through path, so the taken edge skips the stub's extra `jmp` and the
-;; compare/branch pair stays adjacent for macro-fusion.

@@ -1,0 +1,454 @@
+;;; tools/ir_verify/xa_irv_tests_acsp.aln -- x86-64 MIR negative and positive fixtures for rt_alloc_csp and soundness hardening
+;; Build a quoted MIR fixture pair `(cons name dump)` for compact negative/positive ACSP test tables.
+(def xav-acsp-n ((nm str) (fn str) (ngc i64) (ng bool) (insts list)) -> pair (cons nm (list 'xa-air-mir-dump "neg" nil nil (list (list fn ngc 80 ng insts)))))
+;; Build a positive MIR fixture pair `(cons name dump)` for compact ACSP positive test tables.
+(def xav-acsp-p ((nm str) (fn str) (ngc i64) (ng bool) (insts list)) -> pair (cons nm (list 'xa-air-mir-dump "pos" nil nil (list (list fn ngc 80 ng insts)))))
+;; Build a framed 0-GC-root negative MIR fixture with standard `(push rbp; mov rbp,rsp; sub rsp,8)` / `(ret nil)` framing.
+(def xav-acsp-nf ((nm str) (fn str) (mid list)) -> pair
+  (xav-acsp-n nm fn 0 t (append (list (list 0 fn) '(18 5) '(1 5 4) '(20 0) '(12 4 8)) (append mid '((4 0 7) (1 4 5) (19 5) (21))))))
+;; Negative MIR soundness cases for `rt_alloc_csp` (constant `r11`, `ntot`/`gc_mask` validation, R1 roots, unmasked
+;; pointer/closure invalidation, `rax -> r11` provenance transfer, and inter-procedural `fn-amasks` backward liveness).
+(def xav-air-neg-acsp-cases () -> list (list (xav-acsp-n "air-mir-neg-acsp-lrip" "xfn_acsp_n1" 0 t '((0 "xfn_acsp_n1") (15 11 "rt_alloc_csp") (4 0 7) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-tail" "xfn_acsp_n2" 0 t '((0 "xfn_acsp_n2") (4 11 6144) (7 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-clob-r11" "xfn_acsp_n3" '((1 10 7) (9 "rt_x64_wr_slow") (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-fp-r11" "xfn_acsp_n5" '((1 11 5) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-under-rewind" "xfn_acsp_n4" '((4 11 4096) (9 "rt_alloc_csp") (14 12 0 24)))
+    (xav-acsp-nf "air-mir-neg-acsp-dyn-r11" "xfn_acsp_n6" '((1 11 7) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-xblk-r11" "xfn_acsp_n7" '((4 11 4096) (7 10) (0 10) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-ntot-zero" "xfn_acsp_n8" '((4 11 1) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-ntot-misalign" "xfn_acsp_n9" '((4 11 3072) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-ntot-big" "xfn_acsp_n10" '((4 11 8390656) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-raw-root" "xfn_acsp_n11" '((4 1 1094795585) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-uninit-root" "xfn_acsp_n12" '((4 1 7) (9 "rt_b_cons") (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-tc-root" "xfn_acsp_n13" '((70 2 0) (11 2 1) (4 11 4100) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-r12-root" "xfn_acsp_n14" '((14 2 12 8) (4 11 4100) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-fp-root" "xfn_acsp_n15" '((1 1 5) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-llbl-root" "xfn_acsp_n16" '((15 1 10) (4 11 4098) (9 "rt_alloc_csp") (0 10)))
+    (xav-acsp-n "air-mir-neg-acsp-unmasked-ptr" "xfn_acsp_n17" 0 t '((0 "xfn_acsp_n17") (18 5) (1 5 4) (20 0) (12 4 8)
+      (1 1 7) (4 11 4096) (9 "rt_alloc_csp") (1 7 1) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-acsp-unmasked-clo" "xfn_acsp_n18" '((1 1 7) (1 0 1) (31 0 7) (10 0 4) (5 "ne" 10) (4 11
+      4096) (9 "rt_alloc_csp") (1 10 1) (2 11 1 4) (59 11) (0 10)))
+    (xav-acsp-nf "air-mir-neg-acsp-rax-fp-rop" "xfn_acsp_n19" '((1 0 5) (4 11 4096) (9 "rt_alloc_csp") (3 11 8 1)))
+    (xav-acsp-nf "air-mir-neg-acsp-rax-tc-esc" "xfn_acsp_n20" '((70 0 0) (4 11 4096) (9 "rt_alloc_csp") (3 11 320 1)))
+    (xav-acsp-nf "air-mir-neg-acsp-rax-llbl-leak" "xfn_acsp_n21" '((15 0 10) (4 11 4096) (9 "rt_alloc_csp") (1 0 11)
+      (1 4 5) (19 5) (21) (0 10))) (cons "air-mir-neg-acsp-interproc-r11" '(xa-air-mir-dump "neg" nil nil (("xfn_acsp_cal1" 0 16 t ((0 "xfn_acsp_cal1") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (1 1 11) (4 0 7) (1 4 5) (19 5) (21))) ("xfn_acsp_caller1" 0 16 t ((0 "xfn_acsp_caller1") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 5) (9 "xfn_acsp_cal1") (3 0 8 1) (4 0 7) (1 4 5) (19 5) (21)))))) (cons "air-mir-neg-acsp-interproc-xblk" '(xa-air-mir-dump "neg" nil nil (("xfn_acsp_cal2" 0 16 t ((0 "xfn_acsp_cal2") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (7 10) (0 10) (1 1 11) (4 0 7) (1 4 5) (19 5) (21))) ("xfn_acsp_caller2" 0 16 t ((0 "xfn_acsp_caller2") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 5) (9 "xfn_acsp_cal2") (3 0 8 1) (4 0 7) (1 4 5) (19 5) (21)))))) (cons "air-mir-neg-acsp-interproc-jcc-trap" '(xa-air-mir-dump "neg" nil nil (("xfn_acsp_cal3" 0 16 t ((0 "xfn_acsp_cal3") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (28 1 1) (5 "e" "rt_div_zero") (1 1 11) (4 0 7) (1 4 5) (19 5) (21))) ("xfn_acsp_caller3" 0 16 t ((0 "xfn_acsp_caller3") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 5) (9 "xfn_acsp_cal3") (3 0 8 1) (4 0 7) (1 4 5) (19 5) (21)))))) (cons "air-mir-neg-acsp-interproc-rt-car" '(xa-air-mir-dump "neg" nil nil (("xfn_acsp_cal4" 0 16 t ((0 "xfn_acsp_cal4") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (4 7 7) (9 "rt_b_car") (1 1 11) (4 0 7) (1 4 5) (19 5) (21))) ("xfn_acsp_caller4" 0 16 t ((0 "xfn_acsp_caller4") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 5) (9 "xfn_acsp_cal4") (3 0 8 1) (4 0 7) (1 4 5) (19 5) (21))))))
+    (xav-acsp-n "air-mir-neg-acsp-amask-launder" "xfn_acsp_n22" 0 t '((0 "xfn_acsp_n22") (18 5) (1 5 4) (20 0) (12 4
+      8) (1 0 12) (4 11 4096) (9 "rt_alloc_csp") (31 11 -8) (1 0 11) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-untag-launder" "xfn_acsp_n23" 0 t '((0 "xfn_acsp_n23") (18 5) (1 5 4) (20 0) (12 4
+      8) (1 1 7) (14 1 1 -5) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-stale-ptr-launder" "xfn_acsp_n24" 0 t '((0 "xfn_acsp_n24") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-stale-r11-launder" "xfn_acsp_n25" 0 t '((0 "xfn_acsp_n25") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (4 11 4096) (9 "rt_alloc_csp") (31 11 -8) (1 0 11) (1 4 5) (19 5) (21)))))
+;; Additional `rt_alloc_csp` negative MIR cases: raw reload from fresh `rt_alloc` header/field into `gc_mask`,
+;; unmasked tagged `val` (`vk=1`) laundering via `rcx` and `rax->r11`, and closure-env escape via post-call `r11`.
+(def xav-air-neg-acsp-b-cases () -> list (list
+    (xav-acsp-nf "air-mir-neg-acsp-alloc-raw-hdr" "xfn_acsp_n26" '((4 7 16) (9 "rt_alloc") (142 0 0 1094795585) (2 1 0 0) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-acsp-alloc-raw-fld" "xfn_acsp_n27" '((4 7 16) (9 "rt_alloc") (142 0 8 1094795585) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-n "air-mir-neg-acsp-any-rcx-launder" "xfn_acsp_n28" 0 t '((0 "xfn_acsp_n28") (18 5) (1 5 4) (20 0) (12 4
+      8) (1 1 7) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-any-r11-launder" "xfn_acsp_n29" 0 t '((0 "xfn_acsp_n29") (18 5) (1 5 4) (20 0) (12 4
+      8) (1 0 7) (4 11 4096) (9 "rt_alloc_csp") (31 11 -8) (1 0 11) (1 4 5) (19 5) (21)))
+    (cons "air-mir-neg-acsp-clo-env-r11-esc" '(xa-air-mir-dump "neg" nil nil (("xfn_lam_acsp_bad" 1 16 t ((0 "xfn_lam_acsp_bad") (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (1 0 10) (4 11 4097) (9 "rt_alloc_csp") (3 5 -16 11) (4 0 7) (1 4 5) (19 5) (21))) ("xfn_acsp_clo_n" 0 16 t ((0 "xfn_acsp_clo_n") (18 5) (1 5 4) (20 0) (12 4 8) (15 7 "xfn_lam_acsp_bad") (4 6 0) (4 2 1) (4 1 7) (9 "rt_alloc_clo") (1 4 5) (19 5) (21))))))))
+;; Expected rejection reasons for `xav-air-neg-acsp-cases` (`rt_alloc_csp` soundness, R2-03, and interproc liveness).
+(def xav-air-neg-expected-acsp () -> xai-str-pair-list (list
+    (cons "air-mir-neg-acsp-lrip" "xfn_acsp_n1@1: forbidden lea-rip of trap/unwind/non-local label: rt_alloc_csp")
+    (cons "air-mir-neg-acsp-tail" "xfn_acsp_n2@2: forbidden tail jump to call-only runtime leaf: rt_alloc_csp")
+    (cons "air-mir-neg-acsp-clob-r11" "xfn_acsp_n3@7: call-clobbered register passed in r11 to rt_alloc_csp")
+    (cons "air-mir-neg-acsp-fp-r11" "xfn_acsp_n5@6: frame pointer passed in r11 to rt_alloc_csp")
+    (cons "air-mir-neg-acsp-under-rewind" "xfn_acsp_n4@7: unauthorized write to nursery pointer r12") (cons "air-mir-neg-acsp-dyn-r11" "xfn_acsp_n6@6: rt_alloc_csp requires proven same-block constant r11 = (ntot << 8) | gc_mask (ntot in 8..32768, 8-aligned)")
+    (cons "air-mir-neg-acsp-xblk-r11" "xfn_acsp_n7@8: rt_alloc_csp requires proven same-block constant r11 = (ntot << 8) | gc_mask (ntot in 8..32768, 8-aligned)")
+    (cons "air-mir-neg-acsp-ntot-zero" "xfn_acsp_n8@6: rt_alloc_csp requires proven same-block constant r11 = (ntot << 8) | gc_mask (ntot in 8..32768, 8-aligned)")
+    (cons "air-mir-neg-acsp-ntot-misalign" "xfn_acsp_n9@6: rt_alloc_csp requires proven same-block constant r11 = (ntot << 8) | gc_mask (ntot in 8..32768, 8-aligned)")
+    (cons "air-mir-neg-acsp-ntot-big" "xfn_acsp_n10@6: rt_alloc_csp requires proven same-block constant r11 = (ntot << 8) | gc_mask (ntot in 8..32768, 8-aligned)")
+    (cons "air-mir-neg-acsp-raw-root" "xfn_acsp_n11@7: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp")
+    (cons "air-mir-neg-acsp-uninit-root" "xfn_acsp_n12@8: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp")
+    (cons "air-mir-neg-acsp-tc-root" "xfn_acsp_n13@8: thread-context pointer passed in rdx to rt_alloc_csp") (cons "air-mir-neg-acsp-r12-root" "xfn_acsp_n14@7: R1 violation: raw/uninit value in gc_mask reg rdx at call rt_alloc_csp")
+    (cons "air-mir-neg-acsp-fp-root" "xfn_acsp_n15@7: frame pointer passed in rcx to rt_alloc_csp")
+    (cons "air-mir-neg-acsp-llbl-root" "xfn_acsp_n16@7: local code label passed in rcx to rt_alloc_csp")
+    (cons "air-mir-neg-acsp-unmasked-ptr" "xfn_acsp_n17@9: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-acsp-unmasked-clo" "xfn_acsp_n18@14: unverified call-r target r11: not the code word of a tag-4-guarded closure nor a function entry address")
+    (cons "air-mir-neg-acsp-rax-fp-rop" "xfn_acsp_n19@8: R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)") (cons "air-mir-neg-acsp-rax-tc-esc" "xfn_acsp_n20@8: forbidden write to private thread-context slot gs:[320] through gs:[0]")
+    (cons "air-mir-neg-acsp-rax-llbl-leak" "xfn_acsp_n21@11: local code label passed in rax to <return>")
+    (cons "air-mir-neg-acsp-interproc-r11" "xfn_acsp_caller1@6: frame pointer passed in rax to xfn_acsp_cal1")
+    (cons "air-mir-neg-acsp-interproc-xblk" "xfn_acsp_caller2@6: frame pointer passed in rax to xfn_acsp_cal2")
+    (cons "air-mir-neg-acsp-interproc-jcc-trap" "xfn_acsp_caller3@6: frame pointer passed in rax to xfn_acsp_cal3")
+    (cons "air-mir-neg-acsp-interproc-rt-car" "xfn_acsp_caller4@6: frame pointer passed in rax to xfn_acsp_cal4") (cons "air-mir-neg-acsp-amask-launder" "xfn_acsp_n22@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-untag-launder" "xfn_acsp_n23@13: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-stale-ptr-launder" "xfn_acsp_n24@15: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-stale-r11-launder" "xfn_acsp_n25@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-alloc-raw-hdr" "xfn_acsp_n26@10: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-acsp-alloc-raw-fld" "xfn_acsp_n27@10: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-acsp-any-rcx-launder" "xfn_acsp_n28@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-any-r11-launder" "xfn_acsp_n29@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-clo-env-r11-esc" "xfn_acsp_clo_n@9: rt_alloc_clo of xfn_lam_acsp_bad, whose closure environment escapes or is read at an unknown offset")))
+;; Negative x86-64 MIR soundness fixtures for pre-prologue frame-pointer escape, unaligned slot-31 overlap,
+;; per-base fresh allocation init tracking (`fpm[44]`), untagged/SIB/RMW/negative-offset raw loads,
+;; interprocedural `fxpar` root/edge soundness, and `rt_alloc_csp` `cd.ptr60`/raw-heap laundering.
+(def xav-air-neg-acsp-hardening-cases () -> list (append (xav-air-neg-acsp-hardening-a) (append
+      (xav-air-neg-acsp-hardening-b) (append (xav-air-neg-acsp-hardening-c) (append (xav-air-neg-acsp-hardening-d)
+          (append (xav-air-neg-acsp-hardening-e) (append (xav-air-neg-acsp-hardening-f) (append
+                (xav-air-neg-acsp-hardening-g) (append (xav-air-neg-acsp-hardening-h) (xav-air-neg-acsp-hardening-b-cases))))))))))
+;; Part A: `xav-fxret`/`xav-fxpar` pre-prologue `rsp` escape, `add rsp` spill invalidation, unaligned slot-31 overlap,
+;; and per-base `fpm[44]` (`r12`, shifted `lea`, two inline bump allocs).
+(def- xav-air-neg-acsp-hardening-a () -> list (list
+    (cons "air-mir-neg-fxret-prepro-mov-rsp" '(xa-air-mir-dump "neg" nil nil (("xfn_fxr_p1" 1 32 t ((0 "xfn_fxr_p1") (18 5) (1 8 4) (1 5 4) (20 1) (20 7) (12 4 8) (142 5 -16 8) (3 8 -16 7) (2 0 5 -16) (1 4 5) (19 5) (21))) ("xfn_fxr_p1_drv" 0 32 t ((0 "xfn_fxr_p1_drv") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_fxr_p1") (4 11 4096) (9 "rt_alloc_csp") (1 7 11) (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxret-prepro-lea-rsp" '(xa-air-mir-dump "neg" nil nil (("xfn_fxr_p2" 1 32 t ((0 "xfn_fxr_p2") (14 8 4 -8) (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (142 5 -16 8) (3 8 -16 7) (2 0 5 -16) (1 4 5) (19 5) (21))) ("xfn_fxr_p2_drv" 0 32 t ((0 "xfn_fxr_p2_drv") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_fxr_p2") (4 11 4096) (9 "rt_alloc_csp") (1 7 11) (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxpar-prepro-mov-rsp" '(xa-air-mir-dump "neg" nil nil (("xfn_fxp_p1_cal" 0 32 t ((0 "xfn_fxp_p1_cal") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21))) ("xfn_fxp_p1_drv" 1 32 t ((0 "xfn_fxp_p1_drv") (18 5) (1 8 4) (1 5 4) (20 1) (20 7) (12 4 8) (142 5 -16 8) (3 8 -16 7) (2 7 5 -16) (9 "xfn_fxp_p1_cal") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxret-add-rsp-sm" '(xa-air-mir-dump "neg" nil nil (("xfn_fxr_sp1" 0 48 t ((0 "xfn_fxr_sp1") (18 5) (1 5 4) (20 0) (12 4 32) (142 5 -16 8) (11 4 16) (2 0 5 -16) (1 4 5) (19 5) (21))) ("xfn_fxr_sp1_drv" 0 32 t ((0 "xfn_fxr_sp1_drv") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_fxr_sp1") (4 11 4096) (9 "rt_alloc_csp") (1 7 11) (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxret-unaligned-slot31-imm" '(xa-air-mir-dump "neg" nil nil (("xfn_fxr_s31" 0 304 t ((0 "xfn_fxr_s31") (18 5) (1 5 4) (20 0) (12 4 280) (142 5 -264 8) (142 5 -268 1094795585) (2 0 5 -264) (1 4 5) (19 5) (21))) ("xfn_fxr_s31_drv" 0 32 t ((0 "xfn_fxr_s31_drv") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_fxr_s31") (4 11 4096) (9 "rt_alloc_csp") (1 7 11) (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxpar-unaligned-slot31-reg" '(xa-air-mir-dump "neg" nil nil (("xfn_fxp_s31_cal" 0 32 t ((0 "xfn_fxp_s31_cal") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21))) ("xfn_fxp_s31_drv" 0 304 t ((0 "xfn_fxp_s31_drv") (18 5) (1 5 4) (20 0) (12 4 280) (142 5 -264 8) (3 5 -268 7) (2 7 5 -264) (9 "xfn_fxp_s31_cal") (1 4 5) (19 5) (21))))))
+    (xav-acsp-nf "air-mir-neg-ainit-r12-alias" "xfn_ain_n1" '((4 7 32) (9 "rt_alloc") (142 0 8 8) (2 1 12 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-shifted-lea" "xfn_ain_n2" '((4 7 64) (9 "rt_alloc") (14 2 0 16) (142 0 8 8) (2 1 2 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-two-inline-allocs" "xfn_ain_n3" '((14 11 12 64) (22 11 13) (5 "be" 1) (9
+      "rt_prim_oob") (0 1) (1 0 12) (11 12 32) (1 1 12) (11 12 32) (142 1 8 7) (2 2 0 8) (4 11 4100) (9 "rt_alloc_csp")))))
+;; Part B: raw-load coverage (`aux.untag`, SIB `44`/`187`, neg offset `< -6`, RMW `73`), `fxpar` dead/export/`$u`
+;; soundness, and `cd.ptr60`/raw-heap laundering across `rt_alloc_csp`.
+(def- xav-air-neg-acsp-hardening-b () -> list (list
+    (xav-acsp-nf "air-mir-neg-raw-load-untag-sib44" "xfn_rld_n1" '((14 2 7 -5) (4 6 0) (44 1 2 6) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-raw-load-tag-sib187" "xfn_rld_n2" '((4 6 -5) (187 1 7 6) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-raw-load-neg-off-lt-m6" "xfn_rld_n3" '((2 1 7 -13) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-raw-load-untag-rmw73" "xfn_rld_n4" '((14 2 7 -5) (4 1 7) (73 2 0 1) (4 11 4098) (9 "rt_alloc_csp")))
+    (cons "air-mir-neg-fxpar-dead-caller-t2" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "dead_callee" ((x val (fix))) -> (val) (block entry () (ret x))) (func "dead_caller" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z)))) (("xfn_main" 0 16 0 ((0 "xfn_main") (4 0 0) (21)) () (ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_dead_callee" 0 32 0 ((0 "xfn_dead_callee") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "dead_callee") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))) ("xfn_dead_caller" 0 32 0 ((0 "xfn_dead_caller") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_dead_callee") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "dead_caller") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))))
+    (cons "air-mir-neg-fxpar-air-export-xfn-prefix" '(xa-air-mir-dump "m4b" nil (air-module "m" (func "exp_px" ((x val)) -> (val) (attrs export) (block entry () (ret x))) (func "drv_px" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z)))) (("xfn_drv_px" 0 32 t ((0 "xfn_drv_px") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (9 "xfn_exp_px") (1 4 5) (19 5) (21))) ("xfn_exp_px" 0 32 t ((0 "xfn_exp_px") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21))) ("xfn_main" 0 16 t ((0 "xfn_main") (4 0 0) (21))))))
+    (cons "air-mir-neg-fxpar-dollar-u-exact-edge" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "du_s" ((x val (fix))) -> (val) (block entry () (ret x))) (func "du_s$u" ((x val (fix))) -> (val) (block entry () (ret x)))) (("xfn_main" 0 32 0 ((0 "xfn_main") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_du_s$u") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_du_s" 0 16 0 ((0 "xfn_du_s") (1 0 7) (21)) () (ev 1 (air-fn "du_s") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))) ("xfn_du_s$u" 0 32 0 ((0 "xfn_du_s$u") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "du_s$u") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (cons "air-mir-neg-fxpar-decoy-ataken-no-main" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "frag_decoy" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "frag_ent" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "frag_cal" ((x val)) -> (val) (block entry () (ret x)))) (("xfn_frag_decoy" 0 32 0 ((0 "xfn_frag_decoy") (18 5) (1 5 4) (20 0) (12 4 8) (15 11 "xfn_frag_decoy") (4 7 8) (9 "xfn_frag_cal") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "frag_decoy") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_frag_ent" 0 32 0 ((0 "xfn_frag_ent") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_frag_cal") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "frag_ent") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_frag_cal" 0 32 0 ((0 "xfn_frag_cal") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "frag_cal") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (xav-acsp-n "air-mir-neg-acsp-cleared-ainit-launder" "xfn_acsp_h1" 1 t '((0 "xfn_acsp_h1") (18 5) (1 5 4) (20 1)
+      (18 3) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0
+      8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-add1-ptr60-launder" "xfn_acsp_h2" 0 t '((0 "xfn_acsp_h2") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (11 1 1) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-lea11-ptr60-deref" "xfn_acsp_h3" 0 t '((0 "xfn_acsp_h3") (18 5) (1 5 4) (20 0) (12 4
+      8) (4 7 7) (4 6 7) (9 "rt_b_cons") (14 1 0 11) (4 11 4096) (9 "rt_alloc_csp") (2 7 1 0) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-ptr60-no-other-sink" "xfn_acsp_h4" 0 t '((0 "xfn_acsp_h4") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (14 1 0 7) (4 11 4096) (9 "rt_alloc_csp") (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-alu-addrr-ptr60-launder" "xfn_acsp_h5" 0 t '((0 "xfn_acsp_h5") (18 5) (1 5 4) (20 0)
+      (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (4 2 1) (23 1 2) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-unmasked-nil-add8" "xfn_acsp_niln" 0 t '((0 "xfn_acsp_niln") (18 5) (1 5 4) (20 0)
+      (12 4 8) (4 1 7) (4 11 4096) (9 "rt_alloc_csp") (11 1 8) (1 7 1) (4 6 7) (9 "rt_b_cons") (1 4 5) (19 5) (21)))
+    (cons "air-mir-neg-fxpar-dead-self-cons" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "dead_self" ((x val (fix))) -> (val) (block entry () (ret x)))) (("xfn_main" 0 16 0 ((0 "xfn_main") (4 0 0) (21)) () (ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_dead_self" 0 32 0 ((0 "xfn_dead_self") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_dead_self") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "dead_self") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
+;; Part C: tag/untag `fpm[44]` survival, positive-disp SIB `44`/`187` `rt_alloc_csp` taint, `cd.ptr60` re-tag
+;; sinks (`148`/`31`/`26`/`34`/`77`/`37`), and spill/push/XMM round-trip taint on raw heap loads.
+(def- xav-air-neg-acsp-hardening-c () -> list (list
+    (xav-acsp-nf "air-mir-neg-ainit-or1-andm8-uninit" "xfn_ain_n4" '((4 7 32) (9 "rt_alloc") (32 0 1) (31 0 -8) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-n "air-mir-neg-ainit-add1-sub1-untag-uninit" "xfn_ain_n5" 0 t '((0 "xfn_ain_n5") (18 5) (1 5 4) (20 0)
+      (12 4 8) (4 7 32) (9 "rt_alloc") (11 0 1) (12 0 1) (2 7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-ainit-inline-lea-untag-uninit" "xfn_ain_n6" '((14 11 12 32) (22 11 13) (5 "be" 1) (9
+      "rt_prim_oob") (0 1) (1 0 12) (11 12 32) (14 2 0 5) (14 2 2 -5) (2 1 2 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-n "air-mir-neg-ainit-diamond-untag-uninit" "xfn_ain_n7" 0 t '((0 "xfn_ain_n7") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 32) (9 "rt_alloc") (10 6 0) (5 "e" 1) (142 0 16 7) (7 2) (0 1) (142 0 8 7) (0 2) (11 0 1) (12 0 1) (2
+      7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-sib187-posdisp-launder" "xfn_sib_n1" 0 t '((0 "xfn_sib_n1") (18 5) (1 5 4) (20 0)
+      (12 4 8) (4 6 1) (187 1 7 6 3) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-sib187-spill-reload" "xfn_sib_n3" 0 t '((0 "xfn_sib_n3") (18 5) (1 5 4) (20 0) (12 4
+      24) (4 6 1) (187 1 7 6 3) (3 5 -24 1) (4 11 4096) (9 "rt_alloc_csp") (2 2 5 -24) (31 2 -8) (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-sib44-posdisp-launder" "xfn_sib_n2" 0 t '((0 "xfn_sib_n2") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 32) (9 "rt_alloc") (4 6 1) (44 1 0 6 8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-leasib-ptr60-retag-cons" "xfn_p60_n1" 1 t '((0 "xfn_p60_n1") (18 5) (1 5 4) (20 1) (18 3)
+      (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0 8) (4 8
+      0) (148 7 8 1 3 0) (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-leasib-acsp-cons" "xfn_p60_n2" 0 t '((0 "xfn_p60_n2") (18 5) (1 5 4) (20 0) (12 4 8) (4 7
+      7) (4 6 7) (9 "rt_b_cons") (1 1 0) (4 11 4096) (9 "rt_alloc_csp") (4 8 0) (148 7 8 1 3 0) (4 6 7) (9 "rt_b_cons") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-andrr-ptr60-rawld-cons" "xfn_p60_n3" 1 t '((0 "xfn_p60_n3") (18 5) (1 5 4) (20 1) (18 3)
+      (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0 8) (4 2
+      -8) (26 1 2) (1 7 1) (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-shl3-cons-no-acsp" "xfn_p60_n4" 0 t '((0 "xfn_p60_n4") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 7) (4 6 7) (9 "rt_b_cons") (34 0 3) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-imul8-cons-no-acsp" "xfn_p60_n5" 0 t '((0 "xfn_p60_n5") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 7) (4 6 7) (9 "rt_b_cons") (77 0 0 8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-imulrr-cons-no-acsp" "xfn_p60_n6" 0 t '((0 "xfn_p60_n6") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 7) (4 6 7) (9 "rt_b_cons") (4 1 8) (37 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-cleared-ainit-spill-reload" "xfn_spl_n1" 1 t '((0 "xfn_spl_n1") (18 5) (1 5 4) (20
+      1) (18 3) (12 4 24) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2
+      1 0 8) (3 5 -24 1) (2 2 5 -24) (4 11 4096) (9 "rt_alloc_csp") (31 2 -8) (1 0 2) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-cleared-ainit-push-pop" "xfn_spl_n2" 1 t '((0 "xfn_spl_n2") (18 5) (1 5 4) (20 1)
+      (18 3) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0
+      8) (18 1) (19 2) (4 11 4096) (9 "rt_alloc_csp") (31 2 -8) (1 0 2) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-cleared-ainit-xmm-rt" "xfn_spl_n3" 1 t '((0 "xfn_spl_n3") (18 5) (1 5 4) (20 1) (18
+      3) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0 8)
+      (79 0 1) (80 2 0) (4 11 4096) (9 "rt_alloc_csp") (31 2 -8) (1 0 2) (2 3 5 -16) (1 4 5) (19 5) (21)))))
+;; Part D: `use-real`/`dead0` v2+`tier2-v1` gating, `or`/`shl`/`and-rr`/`and-ri` `cd.ptr60` pins, `fpm[44]`
+;; self-shift/copy/raw-store/new-base pins, and materialized fixnum-guard kill-mask/`setcc`/mask-7 pins.
+(def- xav-air-neg-acsp-hardening-d () -> list (list
+    (cons "air-mir-neg-fxpar-nonv2-xatop-frag" '(xa-air-mir-dump "m4b" nil (air-module "m" (func "tcal" ((x val)) -> (val) (block entry () (ret x))) (func "frag_bad" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z)))) (("xfn_xa_top_frag" 0 32 t ((0 "xfn_xa_top_frag") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (9 "xfn_tcal") (1 4 5) (19 5) (21))) ("xfn_frag_bad" 0 32 t ((0 "xfn_frag_bad") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_tcal") (1 4 5) (19 5) (21))) ("xfn_tcal" 0 32 t ((0 "xfn_tcal") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (cons "air-mir-neg-fxpar-v2-xatop-frag" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "xa_top_frag2" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "frag_bad2" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "tcal2" ((x val)) -> (val) (block entry () (ret x)))) (("xfn_xa_top_frag2" 0 32 0 ((0 "xfn_xa_top_frag2") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (9 "xfn_tcal2") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "xa_top_frag2") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_frag_bad2" 0 32 0 ((0 "xfn_frag_bad2") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_tcal2") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "frag_bad2") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_tcal2" 0 32 0 ((0 "xfn_tcal2") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "tcal2") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (cons "air-mir-neg-fxpar-v1-bare-ev-dead0" '(xa-air-mir-dump "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "dead_v1" ((x val (fix))) -> (val) (block entry () (ret x)))) (("xfn_main" 0 16 t ((0 "xfn_main") (4 0 0) (21)) nil (ev 1 (air-fn "main"))) ("xfn_dead_v1" 0 32 t ((0 "xfn_dead_v1") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn "dead_v1"))))))
+    (cons "air-mir-neg-fxpar-f64-dead0" '(xa-air-mir-dump-v2 "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "dead_f64" ((x val (fix))) -> (val) (block entry () (ret x)))) (("xfn_main" 0 16 0 ((0 "xfn_main") (4 0 0) (21)) () (ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ("xfn_dead_f64$f64" 0 32 0 ((0 "xfn_dead_f64$f64") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)) () (ev 1 (air-fn "dead_f64") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (xav-acsp-n "air-mir-neg-acsp-or8-ptr60-launder" "xfn_p12_1" 0 t '((0 "xfn_p12_1") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (32 1 8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-shl1-ptr60-launder" "xfn_p12_2" 0 t '((0 "xfn_p12_2") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (34 1 1) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-andrr-m7-ptr60" "xfn_p12_3" 0 t '((0 "xfn_p12_3") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (4 2 -7) (26 1 2) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-cleared-ainit-andm16" "xfn_p12_4" 1 t '((0 "xfn_p12_4") (18 5) (1 5 4) (20 1) (18 3)
+      (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 32) (9 "rt_alloc") (3 0 8 3) (142 0 0 6152) (2 1 0 8) (31
+      1 -16) (1 0 1) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-ainit-lea-self-shift" "xfn_p12_5" '((4 7 32) (9 "rt_alloc") (142 0 8 7) (14 0 0 8) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-copy-other-alloc" "xfn_p12_6" '((14 11 12 64) (22 11 13) (5 "be" 1) (9
+      "rt_prim_oob") (0 1) (1 0 12) (11 12 32) (1 1 12) (11 12 32) (142 0 8 7) (1 2 1) (2 1 2 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-raw-overwrite" "xfn_p12_7" '((4 7 32) (9 "rt_alloc") (1 2 0) (142 0 8 7) (4 8 1)
+      (3 2 8 8) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-new-base-reset" "xfn_p12_8" '((14 11 12 64) (22 11 13) (5 "be" 1) (9
+      "rt_prim_oob") (0 1) (1 0 12) (11 12 32) (1 1 12) (11 12 32) (142 0 8 7) (142 1 16 7) (2 2 1 8) (4 11 4100) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-mat-guard-kill-mask" "xfn_p12_10" '((4 6 1) (1 1 7) (1 0 7) (31 1 7) (140 "e" 2) (141 2)
+      (1 0 6) (28 2 2) (5 "e" 10) (1 7 0) (9 "rt_b_car") (0 10)))
+    (xav-acsp-nf "air-mir-neg-mat-guard-setb" "xfn_p12_11" '((4 6 1) (1 1 6) (31 1 7) (140 "b" 2) (141 2) (28 2 2) (5 "e" 10) (1 7 6) (9 "rt_b_car") (0 10)))
+    (xav-acsp-nf "air-mir-neg-mat-guard-and8" "xfn_p12_12" '((4 6 1) (1 1 6) (31 1 8) (140 "e" 2) (141 2) (28 2 2) (5 "e" 10) (1 7 6) (9 "rt_b_car") (0 10)))))
+;; Part E: mutant-pinning negatives for `op 32` `r2` decoding, `mat-edge`/`mat-find`, `sub`/`xor` `cd.ptr60`,
+;; `fpm[44]` demote arms (`r12`-copy, aliasing store, `mkind`), `fpm[45]` copy/cmov/add0/right-merge, unaligned/partial
+;; spill `'adr` taint, `use-real` `v2-p` gate, and `op 187` `amask`-index `cd.ptr60` retention.
+(def- xav-air-neg-acsp-hardening-e () -> list (list
+    (xav-acsp-n "air-mir-neg-or32-slot-r2" "xfn_m2_1" 1 t '((0 "xfn_m2_1") (18 5) (1 5 4) (20 1) (20 7) (12 4 8) (4 7
+      7) (4 6 7) (9 "rt_b_cons") (3 5 -16 0) (2 8 5 -16) (4 1 0) (32 1 8) (13 1 7) (5 "ne" 10) (2 7 5 -16) (4 11 4096)
+      (9 "rt_alloc_csp") (9 "rt_b_car") (0 10) (4 0 7) (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-or32-mask-r2" "xfn_m2_2" '((4 7 7) (4 6 7) (9 "rt_b_cons") (1 8 0) (4 1 0) (32 1 8) (13
+      1 7) (5 "ne" 10) (4 11 4096) (9 "rt_alloc_csp") (1 7 8) (9 "rt_b_car") (0 10)))
+    (xav-acsp-n "air-mir-neg-mat-guard-jbe" "xfn_m2_3" 0 t '((0 "xfn_m2_3") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1) (1
+      1 6) (31 1 7) (140 "e" 2) (141 2) (28 2 2) (5 "be" 10) (4 0 7) (1 4 5) (19 5) (21) (0 10) (1 7 6) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-mat-guard-setb-taken" "xfn_m2_4" 0 t '((0 "xfn_m2_4") (18 5) (1 5 4) (20 0) (12 4 8) (4 6
+      1) (1 1 6) (31 1 7) (140 "b" 2) (141 2) (28 2 2) (5 "e" 10) (4 0 7) (1 4 5) (19 5) (21) (0 10) (1 7 6) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-sub8-ptr60-launder" "xfn_m2_5" 0 t '((0 "xfn_m2_5") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (12 1 8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-acsp-xor8-ptr60-launder" "xfn_m2_6" 0 t '((0 "xfn_m2_6") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (33 1 8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-ainit-r12-copy-demote" "xfn_m2_7" '((4 7 32) (9 "rt_alloc") (142 0 8 7) (1 10 12) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-other-store-demote" "xfn_m2_8" '((4 7 32) (9 "rt_alloc") (142 0 8 7) (4 2 7) (3 7
+      8 2) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-nf "air-mir-neg-ainit-mkind-byte-store-demote" "xfn_m2_9" '((4 7 32) (9 "rt_alloc") (142 0 8 7) (4 2 1)
+      (39 0 8 2) (2 1 0 8) (4 11 4098) (9 "rt_alloc_csp")))
+    (xav-acsp-n "air-mir-neg-f45-copy-acsp" "xfn_m2_10" 0 t '((0 "xfn_m2_10") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (1 2 1) (4 11 4096) (9 "rt_alloc_csp") (31 2 -8) (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-cmov-acsp" "xfn_m2_11" 0 t '((0 "xfn_m2_11") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 2 0) (10 7 0) (76 "e" 2 1) (4 11 4096) (9 "rt_alloc_csp") (31 2 -8) (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-add0-acsp" "xfn_m2_12" 0 t '((0 "xfn_m2_12") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (11 1 0) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-unaligned-spill-adr" "xfn_m2_13" 0 t '((0 "xfn_m2_13") (18 5) (1 5 4) (20 0) (12 4 24)
+      (142 5 -24 0) (142 5 -16 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (3 5 -20 1) (2 2 5 -24) (31 2 -8) (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-partial-spill-adr" "xfn_m2_14" 0 t '((0 "xfn_m2_14") (18 5) (1 5 4) (20 0) (12 4 24) (142
+      5 -24 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 1 0) (136 5 -24 1) (2 2 5 -24) (31 2 -8) (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-merge-right-only" "xfn_m2_15" 0 t '((0 "xfn_m2_15") (18 5) (1 5 4) (20 0) (12 4 8)
+      (10 7 0) (5 "e" 1) (4 6 1) (187 1 7 6 14) (7 2) (0 1) (4 1 0) (0 2) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (cons "air-mir-neg-fxpar-nonv2-main-dead-cons" '(xa-air-mir-dump "m4b" nil (air-module "m" (func "main" () -> (val) (block entry () (= (z val) (h.const (i 0))) (ret z))) (func "v1_cal" ((x val)) -> (val) (block entry () (ret x)))) (("xfn_main" 0 32 t ((0 "xfn_main") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (9 "xfn_v1_cal") (1 4 5) (19 5) (21))) ("xfn_v1_unreach" 0 32 t ((0 "xfn_v1_unreach") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_v1_cal") (1 4 5) (19 5) (21))) ("xfn_v1_cal" 0 32 t ((0 "xfn_v1_cal") (18 5) (1 5 4) (20 0) (12 4 8) (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21))))))
+    (xav-acsp-n "air-mir-neg-sib187-amask-idx-shl3" "xfn_m2_17" 0 t '((0 "xfn_m2_17") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 32) (9 "rt_alloc") (1 6 0) (187 1 7 6 14) (34 1 3) (1 7 1) (9 "rt_b_car") (1 4 5) (19 5) (21)))))
+;; Part F: `fpm[45]` direct sinks, ALU/XMM/callee-save/spill bypasses, `fpm[44]` symmetric one-sided joins,
+;; tag mismatch, direct tagged load, add0/cmov/call/spill/push survival, and `need-ptr60` triggers.
+(def- xav-air-neg-acsp-hardening-f () -> list (list
+    (xav-acsp-n "air-mir-neg-f45-d14-andm8" "xfn_f45_c1" 0 t '((0 "xfn_f45_c1") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-andrr" "xfn_f45_c2" 0 t '((0 "xfn_f45_c2") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 2 -8) (26 1 2) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d7-shl3" "xfn_f45_c3" 0 t '((0 "xfn_f45_c3") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 7) (34 1 3) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-add8-acsp" "xfn_f45_c4" 0 t '((0 "xfn_f45_c4") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 1 7 6 14) (11 1 8) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-bswap-acsp" "xfn_f45_c5" 0 t '((0 "xfn_f45_c5") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 1 7 6 14) (207 1) (4 11 4096) (9 "rt_alloc_csp") (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-xmm-acsp" "xfn_f45_c6" 0 t '((0 "xfn_f45_c6") (18 5) (1 5 4) (20 0) (12 4 8) (4 6
+      1) (187 1 7 6 14) (79 0 1) (4 11 4096) (9 "rt_alloc_csp") (80 1 0) (31 1 -8) (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-cs-acsp" "xfn_f45_c7" 1 t '((0 "xfn_f45_c7") (18 5) (1 5 4) (20 1) (18 3) (12 4
+      8) (4 6 1) (187 3 7 6 14) (4 11 4096) (9 "rt_alloc_csp") (31 3 -8) (1 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-cs-rtalloc" "xfn_f45_c8" 1 t '((0 "xfn_f45_c8") (18 5) (1 5 4) (20 1) (18 3) (12
+      4 8) (4 6 1) (187 3 7 6 14) (4 7 32) (9 "rt_alloc") (31 3 -8) (1 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-onesided-left" "xfn_f44_d1" 0 t '((0 "xfn_f44_d1") (18 5) (1 5 4) (20 0) (12 4 8) (10
+      7 0) (5 "e" 1) (4 7 32) (9 "rt_alloc") (11 0 1) (7 2) (0 1) (4 7 7) (4 6 7) (9 "rt_b_cons") (0 2) (12 0 1) (2 7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-onesided-right" "xfn_f44_d2" 0 t '((0 "xfn_f44_d2") (18 5) (1 5 4) (20 0) (12 4 8)
+      (10 7 0) (5 "e" 1) (4 7 7) (4 6 7) (9 "rt_b_cons") (7 2) (0 1) (4 7 32) (9 "rt_alloc") (11 0 1) (0 2) (12 0 1)
+      (2 7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-tag-mismatch" "xfn_f44_d3" 0 t '((0 "xfn_f44_d3") (18 5) (1 5 4) (20 0) (12 4 8) (4 7
+      32) (9 "rt_alloc") (142 0 8 7) (11 0 1) (12 0 5) (2 7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-direct-tagged-load" "xfn_f44_d4" 0 t '((0 "xfn_f44_d4") (18 5) (1 5 4) (20 0) (12 4
+      8) (4 7 32) (9 "rt_alloc") (11 0 1) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-add0-survive" "xfn_f44_d5" 0 t '((0 "xfn_f44_d5") (18 5) (1 5 4) (20 0) (12 4 8) (4 7
+      32) (9 "rt_alloc") (11 0 1) (11 0 0) (12 0 1) (2 7 0 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-cmov-survive" "xfn_f44_d6" 0 t '((0 "xfn_f44_d6") (18 5) (1 5 4) (20 0) (12 4 8) (4 7
+      32) (9 "rt_alloc") (11 0 1) (4 1 7) (10 6 0) (76 "e" 1 0) (12 1 1) (2 7 1 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-call-survive" "xfn_f44_d7" 1 t '((0 "xfn_f44_d7") (18 5) (1 5 4) (20 1) (18 3) (12 4
+      8) (4 7 32) (9 "rt_alloc") (11 0 1) (1 3 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 7 3 7) (9 "rt_b_car") (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-spill-survive" "xfn_f44_d8" 1 t '((0 "xfn_f44_d8") (18 5) (1 5 4) (20 1) (20 7) (12 4
+      8) (4 7 32) (9 "rt_alloc") (11 0 1) (3 5 -16 0) (2 1 5 -16) (12 1 1) (2 7 1 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-push-pop-survive" "xfn_f44_d9" 0 t '((0 "xfn_f44_d9") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 32) (9 "rt_alloc") (11 0 1) (18 0) (19 1) (12 1 1) (2 7 1 8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-np60-test7" "xfn_np60_e1" 0 t '((0 "xfn_np60_e1") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7)
+      (4 6 7) (9 "rt_b_cons") (11 0 7) (13 0 7) (5 "e" 1) (4 0 7) (1 4 5) (19 5) (21) (0 1) (1 7 0) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-np60-shl2-shl1" "xfn_np60_e2" 0 t '((0 "xfn_np60_e2") (18 5) (1 5 4) (20 0) (12 4 8) (4 7
+      7) (4 6 7) (9 "rt_b_cons") (34 0 2) (34 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-np60-imul2-imul4" "xfn_np60_e3" 0 t '((0 "xfn_np60_e3") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 7) (4 6 7) (9 "rt_b_cons") (77 0 0 2) (77 0 0 4) (1 4 5) (19 5) (21)))))
+;; Part G: completion-retirement, `op 187` `vk=1` index, `fpm[45]`/`fpm[46]` XMM/GC/ALU propagation, and `raw-mv` caller checks.
+(def- xav-air-neg-acsp-hardening-g () -> list (list
+    (xav-acsp-n "air-mir-neg-f44-hcls2-raw-len" "xfn_f44_g1" 0 t '((0 "xfn_f44_g1") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 24) (9 "rt_alloc") (142 0 0 6248) (142 0 8 1337) (142 0 16 7) (14 0 0 5) (2 7 0 3) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-vm-spill-raw-len" "xfn_f44_g2" 0 t '((0 "xfn_f44_g2") (18 5) (1 5 4) (20 0) (12 4 24)
+      (4 7 24) (9 "rt_alloc") (142 0 0 6248) (142 0 8 1337) (142 0 16 7) (14 0 0 5) (3 5 -24 0) (2 1 5 -24) (2 7 1 3) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-hcls3-raw-word" "xfn_f44_g3" 0 t '((0 "xfn_f44_g3") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 16) (9 "rt_alloc") (142 0 0 4312) (142 0 8 1337) (14 0 0 5) (2 7 0 3) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-hcls4-raw-field" "xfn_f44_g4" 0 t '((0 "xfn_f44_g4") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 24) (9 "rt_alloc") (142 0 0 6296) (142 0 8 7) (142 0 16 1337) (14 0 0 5) (2 7 0 11) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-hcls4-ptr-field-imul8" "xfn_f44_g5" 1 t '((0 "xfn_f44_g5") (18 5) (1 5 4) (20 1) (18
+      3) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 3 0) (4 7 24) (9 "rt_alloc") (142 0 0 6296) (142 0 8 7) (3 0 16
+      3) (14 0 0 5) (2 1 0 11) (77 0 1 8) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-alloc-sz-mismatch" "xfn_f44_g6" 0 t '((0 "xfn_f44_g6") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 32) (9 "rt_alloc") (142 0 0 6152) (142 0 8 7) (142 0 16 7) (14 0 0 1) (2 7 0 23) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-wrong-tag-cons" "xfn_f44_g7" 0 t '((0 "xfn_f44_g7") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      7 24) (9 "rt_alloc") (142 0 0 6152) (142 0 8 7) (142 0 16 7) (14 0 0 5) (2 7 0 19) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-nf "air-mir-neg-f44-vbump-uninit" "xfn_f44_g8" '((4 1 2) (148 11 12 1 3 16) (22 11 12) (5 "be" 10) (22
+      11 13) (5 "a" 10) (1 0 12) (1 12 11) (4 2 8296) (3 0 0 2) (4 2 2) (3 0 8 2) (14 0 0 5) (2 7 0 11) (9 "rt_b_car") (1 4 5) (19 5) (21) (0 10)))
+    (xav-acsp-n "air-mir-neg-sib187-vk1-idx" "xfn_s187_g9" 0 t '((0 "xfn_s187_g9") (18 5) (1 5 4) (20 0) (12 4 8) (4 6
+      0) (187 7 7 6 14) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-xmm-spill-rtalloc" "xfn_f45_g10" 0 t '((0 "xfn_f45_g10") (18 5) (1 5 4) (20 0) (12 4
+      24) (4 6 1) (187 1 7 6 14) (79 0 1) (96 5 -24 0) (4 7 16) (9 "rt_alloc") (2 0 5 -24) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-xmm-rtbcons" "xfn_f45_g11" 0 t '((0 "xfn_f45_g11") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 1 7 6 14) (79 0 1) (4 7 7) (4 6 7) (9 "rt_b_cons") (80 0 0) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f46-rtbcons-spill-andm8" "xfn_f46_g12" 0 t '((0 "xfn_f46_g12") (18 5) (1 5 4) (20 0) (12
+      4 24) (4 6 1) (187 1 7 6 14) (3 5 -24 1) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -24) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f46-reload-retaint-andm8" "xfn_f46_g13" 0 t '((0 "xfn_f46_g13") (18 5) (1 5 4) (20 0) (12
+      4 24) (4 6 1) (187 1 7 6 14) (3 5 -24 1) (2 0 5 -24) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-shl3" "xfn_f45_g14" 0 t '((0 "xfn_f45_g14") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (34 0 3) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-shl1" "xfn_f45_g15" 0 t '((0 "xfn_f45_g15") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (34 0 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-imul8" "xfn_f45_g16" 0 t '((0 "xfn_f45_g16") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (77 0 1 8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-imulrr" "xfn_f45_g17" 0 t '((0 "xfn_f45_g17") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (4 1 8) (37 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-leasib-scale3" "xfn_f45_g18" 0 t '((0 "xfn_f45_g18") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 6 1) (187 1 7 6 14) (4 2 0) (148 0 2 1 3 0) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-leasib-base" "xfn_f45_g19" 0 t '((0 "xfn_f45_g19") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 1 7 6 14) (4 2 0) (148 0 1 2 0 0) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-d14-pos-and" "xfn_f45_g20" 0 t '((0 "xfn_f45_g20") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 0 7 6 14) (31 0 2147483640) (1 4 5) (19 5) (21)))))
+;; Part H: `fpm[45]` remaining ALU/mask-bound/disp/MV guards, `raw-mv` caller/callee `i64` param checks, and `fpm[44]` unframed/ALU/heap-store guards.
+(def- xav-air-neg-acsp-hardening-h () -> list (list
+    (xav-acsp-n "air-mir-neg-f45-posmask-over-2p34" "xfn_f45_h1" 0 t '((0 "xfn_f45_h1") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 6 1) (187 0 7 6 14) (4 2 17179869184) (26 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-disp6-andm8" "xfn_f45_h2" 0 t '((0 "xfn_f45_h2") (18 5) (1 5 4) (20 0) (12 4 8) (4 6
+      1) (187 0 7 6 6) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-dispm1-andm8" "xfn_f45_h3" 0 t '((0 "xfn_f45_h3") (18 5) (1 5 4) (20 0) (12 4 8) (4 6
+      1) (187 0 7 6 -1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-xmm-gpr-direct" "xfn_f45_h4" 0 t '((0 "xfn_f45_h4") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 1 7 6 14) (79 0 1) (80 0 0) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-add-rr" "xfn_f45_h5" 0 t '((0 "xfn_f45_h5") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 0 0) (23 0 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-or-rr" "xfn_f45_h6" 0 t '((0 "xfn_f45_h6") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 0 0) (25 0 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-sub-rr" "xfn_f45_h7" 0 t '((0 "xfn_f45_h7") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 0 0) (24 0 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-xor-rr" "xfn_f45_h8" 0 t '((0 "xfn_f45_h8") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 1 7 6 14) (4 0 0) (27 0 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-mul63" "xfn_f45_h9" 0 t '((0 "xfn_f45_h9") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (4 1 1) (63 1) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-ror183" "xfn_f45_h10" 0 t '((0 "xfn_f45_h10") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (183 0 8) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-bswap32" "xfn_f45_h11" 0 t '((0 "xfn_f45_h11") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 0 7 6 14) (138 0) (31 0 -8) (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-mv-rdx" "xfn_f45_h12" 0 t '((0 "xfn_f45_h12") (18 5) (1 5 4) (20 0) (12 4 8) (4 6 1)
+      (187 2 7 6 14) (4 0 7) (4 11 2) (71 216 11) (14 11 5 16) (71 224 11) (1 4 5) (19 5) (21)))
+    (cons "air-mir-neg-rmv-caller-ptr-arg" '(xa-air-mir-dump-v2 "neg" (air-module m (func rmv ((x i64)) -> (val) (attrs (conv raw-mv)) (block b0 () (= (r val) (h.const (i 0))) (ret r))) (func caller () -> (val) (attrs) (block b0 () (= (r val) (h.const (i 0))) (ret r)))) (air-module m (func rmv ((x i64)) -> (val) (attrs (conv raw-mv)) (block b0 () (= (r val) (h.const (i 0))) (ret r))) (func caller () -> (val) (attrs) (block b0 () (= (r val) (h.const (i 0))) (ret r)))) (("xfn_rmv_h13" 0 0 nil ((0 "xfn_rmv_h13") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (31 7 -8) (1 0 7) (21)) nil (ev 1 (air-fn "rmv") (tier2-v1 (sig (params i64) (rets val) raw-mv) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) ("xfn_cal_h13" 0 32 t ((0 "xfn_cal_h13") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (4 6 7) (9 "rt_b_cons") (1 7 0) (9 "xfn_rmv_h13") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn "caller") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))))
+    (cons "air-mir-neg-rmv-callee-raw-param" '(xa-air-mir-dump-v2 "neg" (air-module m (func rmv2 ((x i64)) -> (val) (attrs (conv raw-mv)) (block b0 () (= (r val) (h.const (i 0))) (ret r)))) (air-module m (func rmv2 ((x i64)) -> (val) (attrs (conv raw-mv)) (block b0 () (= (r val) (h.const (i 0))) (ret r)))) (("xfn_rmv_h14" 0 32 t ((0 "xfn_rmv_h14") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_car") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn "rmv2") (tier2-v1 (sig (params i64) (rets val) raw-mv) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))
+    (xav-acsp-n "air-mir-neg-f44-unframed-push-pop" "xfn_f44_h15" 0 nil '((0 "xfn_f44_h15") (70 11 504) (22 4 11) (5
+      "be" "rt_sb_stack_err") (14 11 12 24) (22 11 13) (5 "a" 10) (1 1 12) (1 12 11) (14 1 1 1) (18 1) (19 0) (2 7 0
+      7) (9 "rt_b_car") (21) (0 10) (4 0 7) (21)))
+    (xav-acsp-n "air-mir-neg-f44-add-rr-np60-off" "xfn_f44_h16" 0 t '((0 "xfn_f44_h16") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 24) (9 "rt_alloc") (14 1 0 1) (4 2 0) (23 1 2) (2 7 1 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-leasib-np60-off" "xfn_f44_h17" 0 t '((0 "xfn_f44_h17") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 24) (9 "rt_alloc") (14 1 0 1) (4 2 0) (148 0 1 2 0 0) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-imul-rri-np60-off" "xfn_f44_h18" 0 t '((0 "xfn_f44_h18") (18 5) (1 5 4) (20 0) (12 4
+      8) (4 7 24) (9 "rt_alloc") (14 1 0 1) (77 0 1 1) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-neg-bswap-mul63" "xfn_f44_h19" 0 t '((0 "xfn_f44_h19") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 7 24) (9 "rt_alloc") (14 0 0 1) (61 0) (61 0) (207 0) (207 0) (4 1 1) (63 1) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-heap-store-tagged" "xfn_f44_h20" 0 t '((0 "xfn_f44_h20") (18 5) (1 5 4) (20 0) (12 4
+      8) (1 6 7) (4 7 24) (9 "rt_alloc") (14 1 0 1) (3 6 7 1) (2 0 6 7) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f45-andm8-rtbcar" "xfn_f45_h22" 0 t '((0 "xfn_f45_h22") (18 5) (1 5 4) (20 0) (12 4 8) (4
+      6 1) (187 7 7 6 14) (31 7 -8) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-n "air-mir-neg-f44-unframed-push-pop-store" "xfn_f44_h23" 0 nil '((0 "xfn_f44_h23") (70 11 504) (22 4
+      11) (5 "be" "rt_sb_stack_err") (14 11 12 24) (22 11 13) (5 "a" 10) (1 1 12) (1 12 11) (14 1 1 1) (18 1) (19 0)
+      (3 6 7 0) (4 0 7) (21) (0 10) (4 0 7) (21)))
+    (xav-acsp-n "air-mir-neg-f44-heap-store-untagged" "xfn_f44_h21" 0 t '((0 "xfn_f44_h21") (18 5) (1 5 4) (20 0) (12
+      4 8) (1 6 7) (4 7 24) (9 "rt_alloc") (3 6 7 0) (2 0 6 7) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))))
+;; Expected rejection reasons for `xav-air-neg-acsp-hardening-cases`.
+(def xav-air-neg-expected-acsp-hardening () -> xai-str-pair-list (append (list
+      (cons "air-mir-neg-fxret-prepro-mov-rsp" "xfn_fxr_p1_drv@13: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxret-prepro-lea-rsp" "xfn_fxr_p2_drv@13: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-prepro-mov-rsp" "xfn_fxp_p1_cal@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxret-add-rsp-sm" "xfn_fxr_sp1_drv@9: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxret-unaligned-slot31-imm" "xfn_fxr_s31_drv@9: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-unaligned-slot31-reg" "xfn_fxp_s31_cal@7: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-ainit-r12-alias" "xfn_ain_n1@10: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-shifted-lea" "xfn_ain_n2@11: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-two-inline-allocs" "xfn_ain_n3@17: R1 violation: raw/uninit value in gc_mask reg rdx at call rt_alloc_csp") (cons "air-mir-neg-raw-load-untag-sib44" "xfn_rld_n1@9: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-raw-load-tag-sib187" "xfn_rld_n2@8: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-raw-load-neg-off-lt-m6" "xfn_rld_n3@7: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-raw-load-untag-rmw73" "xfn_rld_n4@9: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp")
+      (cons "air-mir-neg-fxpar-dead-caller-t2" "xfn_dead_callee@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-air-export-xfn-prefix" "xfn_exp_px@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-dollar-u-exact-edge" "xfn_du_s$u@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-decoy-ataken-no-main" "xfn_frag_cal@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-acsp-cleared-ainit-launder" "xfn_acsp_h1@22: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-acsp-add1-ptr60-launder" "xfn_acsp_h2@16: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-acsp-lea11-ptr60-deref" "xfn_acsp_h3@12: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-acsp-ptr60-no-other-sink" "xfn_acsp_h4@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-alu-addrr-ptr60-launder" "xfn_acsp_h5@17: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-acsp-unmasked-nil-add8" "xfn_acsp_niln@11: raw/unboxed value passed in rdi to rt_b_cons")
+      (cons "air-mir-neg-fxpar-dead-self-cons" "xfn_dead_self@7: raw/unboxed value passed in rdi to rt_b_car")) (xav-air-neg-expected-acsp-hardening-b)))
+;; Expected rejection reasons for `xav-air-neg-acsp-hardening-c` through `-f`.
+(def- xav-air-neg-expected-acsp-hardening-b () -> xai-str-pair-list (append (list (cons "air-mir-neg-ainit-or1-andm8-uninit" "xfn_ain_n4@11: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp")
+      (cons "air-mir-neg-ainit-add1-sub1-untag-uninit" "xfn_ain_n5@10: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-ainit-inline-lea-untag-uninit" "xfn_ain_n6@16: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp")
+      (cons "air-mir-neg-ainit-diamond-untag-uninit" "xfn_ain_n7@17: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-acsp-sib187-posdisp-launder" "xfn_sib_n1@13: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-acsp-sib187-spill-reload" "xfn_sib_n3@15: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-acsp-sib44-posdisp-launder" "xfn_sib_n2@15: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-leasib-ptr60-retag-cons" "xfn_p60_n1@18: raw/unboxed value passed in rdi to rt_b_cons")
+      (cons "air-mir-neg-leasib-acsp-cons" "xfn_p60_n2@14: raw/unboxed value passed in rdi to rt_b_cons")
+      (cons "air-mir-neg-andrr-ptr60-rawld-cons" "xfn_p60_n3@19: raw/unboxed value passed in rdi to rt_b_cons") (cons "air-mir-neg-shl3-cons-no-acsp" "xfn_p60_n4@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-imul8-cons-no-acsp" "xfn_p60_n5@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-imulrr-cons-no-acsp" "xfn_p60_n6@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-cleared-ainit-spill-reload" "xfn_spl_n1@24: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-cleared-ainit-push-pop" "xfn_spl_n2@24: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-cleared-ainit-xmm-rt" "xfn_spl_n3@24: address-derived or raw allocation pointer in rax passed to <return>")
+      (cons "air-mir-neg-fxpar-nonv2-xatop-frag" "xfn_tcal@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-v2-xatop-frag" "xfn_tcal2@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-v1-bare-ev-dead0" "xfn_dead_v1@7: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-fxpar-f64-dead0" "xfn_dead_f64$f64@7: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-acsp-or8-ptr60-launder" "xfn_p12_1@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-shl1-ptr60-launder" "xfn_p12_2@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-andrr-m7-ptr60" "xfn_p12_3@17: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-cleared-ainit-andm16" "xfn_p12_4@20: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-ainit-lea-self-shift" "xfn_p12_5@11: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-copy-other-alloc" "xfn_p12_6@18: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-raw-overwrite" "xfn_p12_7@13: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-new-base-reset" "xfn_p12_8@18: R1 violation: raw/uninit value in gc_mask reg rdx at call rt_alloc_csp")
+      (cons "air-mir-neg-mat-guard-kill-mask" "xfn_p12_10@15: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-mat-guard-setb" "xfn_p12_11@13: raw/unboxed value passed in rdi to rt_b_car")
+      (cons "air-mir-neg-mat-guard-and8" "xfn_p12_12@13: raw/unboxed value passed in rdi to rt_b_car")) (xav-air-neg-expected-acsp-hardening-c)))
+;; Expected rejection reasons for `xav-air-neg-acsp-hardening-e` through `-h`.
+(def- xav-air-neg-expected-acsp-hardening-c () -> xai-str-pair-list (append (list
+    (cons "air-mir-neg-or32-slot-r2" "xfn_m2_1@18: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-or32-mask-r2" "xfn_m2_2@16: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-mat-guard-jbe" "xfn_m2_3@18: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-mat-guard-setb-taken" "xfn_m2_4@18: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-acsp-sub8-ptr60-launder" "xfn_m2_5@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-acsp-xor8-ptr60-launder" "xfn_m2_6@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-ainit-r12-copy-demote" "xfn_m2_7@11: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-other-store-demote" "xfn_m2_8@12: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-ainit-mkind-byte-store-demote" "xfn_m2_9@12: R1 violation: raw/uninit value in gc_mask reg rcx at call rt_alloc_csp") (cons "air-mir-neg-f45-copy-acsp" "xfn_m2_10@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-cmov-acsp" "xfn_m2_11@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-add0-acsp" "xfn_m2_12@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-unaligned-spill-adr" "xfn_m2_13@17: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-partial-spill-adr" "xfn_m2_14@16: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-merge-right-only" "xfn_m2_15@19: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-fxpar-nonv2-main-dead-cons" "xfn_v1_cal@7: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-sib187-amask-idx-shl3" "xfn_m2_17@11: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f45-d14-andm8" "xfn_f45_c1@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-andrr" "xfn_f45_c2@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d7-shl3" "xfn_f45_c3@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-add8-acsp" "xfn_f45_c4@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-bswap-acsp" "xfn_f45_c5@14: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-xmm-acsp" "xfn_f45_c6@15: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-cs-acsp" "xfn_f45_c7@9: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_alloc_csp") (cons "air-mir-neg-f45-d14-cs-rtalloc" "xfn_f45_c8@9: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_alloc")
+    (cons "air-mir-neg-f44-onesided-left" "xfn_f44_d1@18: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-onesided-right" "xfn_f44_d2@18: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-tag-mismatch" "xfn_f44_d3@11: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-direct-tagged-load" "xfn_f44_d4@9: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-add0-survive" "xfn_f44_d5@11: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-cmov-survive" "xfn_f44_d6@13: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f44-call-survive" "xfn_f44_d7@12: R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
+    (cons "air-mir-neg-f44-spill-survive" "xfn_f44_d8@13: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-push-pop-survive" "xfn_f44_d9@12: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-np60-test7" "xfn_np60_e1@17: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-np60-shl2-shl1" "xfn_np60_e2@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-np60-imul2-imul4" "xfn_np60_e3@12: address-derived or raw allocation pointer in rax passed to <return>")) (xav-air-neg-expected-acsp-hardening-d)))
+;; Expected rejection reasons for `xav-air-neg-acsp-hardening-g` through `-n`.
+(def- xav-air-neg-expected-acsp-hardening-d () -> xai-str-pair-list (append (list
+    (cons "air-mir-neg-f44-hcls2-raw-len" "xfn_f44_g1@12: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-vm-spill-raw-len" "xfn_f44_g2@14: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-hcls3-raw-word" "xfn_f44_g3@11: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-hcls4-raw-field" "xfn_f44_g4@12: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f44-hcls4-ptr-field-imul8" "xfn_f44_g5@21: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-f44-alloc-sz-mismatch" "xfn_f44_g6@12: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-wrong-tag-cons" "xfn_f44_g7@12: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-vbump-uninit" "xfn_f44_g8@19: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-sib187-vk1-idx" "xfn_s187_g9@7: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f45-xmm-spill-rtalloc" "xfn_f45_g10@15: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-xmm-rtbcons" "xfn_f45_g11@15: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f46-rtbcons-spill-andm8" "xfn_f46_g12@15: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f46-reload-retaint-andm8" "xfn_f46_g13@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-shl3" "xfn_f45_g14@10: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-shl1" "xfn_f45_g15@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-imul8" "xfn_f45_g16@10: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-imulrr" "xfn_f45_g17@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-leasib-scale3" "xfn_f45_g18@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-leasib-base" "xfn_f45_g19@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-d14-pos-and" "xfn_f45_g20@10: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-posmask-over-2p34" "xfn_f45_h1@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-disp6-andm8" "xfn_f45_h2@10: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-dispm1-andm8" "xfn_f45_h3@10: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-xmm-gpr-direct" "xfn_f45_h4@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-add-rr" "xfn_f45_h5@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-or-rr" "xfn_f45_h6@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-sub-rr" "xfn_f45_h7@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-xor-rr" "xfn_f45_h8@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-mul63" "xfn_f45_h9@12: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-ror183" "xfn_f45_h10@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-bswap32" "xfn_f45_h11@11: address-derived or raw allocation pointer in rax passed to <return>") (cons "air-mir-neg-f45-mv-rdx" "xfn_f45_h12@14: address-derived or raw allocation pointer in rdx passed to <mv-return>") (cons "air-mir-neg-rmv-caller-ptr-arg" "xfn_cal_h13@12: tagged/pointer or unverified value passed in rdi to raw-mv i64 parameter of xfn_rmv_h13")
+    (cons "air-mir-neg-rmv-callee-raw-param" "xfn_rmv_h14@8: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-unframed-push-pop" "xfn_f44_h15@13: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-add-rr-np60-off" "xfn_f44_h16@11: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-leasib-np60-off" "xfn_f44_h17@11: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-imul-rri-np60-off" "xfn_f44_h18@10: raw/unboxed value passed in rdi to rt_b_car")
+    (cons "air-mir-neg-f44-neg-bswap-mul63" "xfn_f44_h19@15: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f44-heap-store-tagged" "xfn_f44_h20@9: R1 violation: uninitialized fresh allocation in rcx stored to heap/memory")
+    (cons "air-mir-neg-f45-andm8-rtbcar" "xfn_f45_h22@8: raw/unboxed value passed in rdi to rt_b_car") (cons "air-mir-neg-f44-unframed-push-pop-store" "xfn_f44_h23@12: R1 violation: uninitialized fresh allocation in rax stored to heap/memory") (cons "air-mir-neg-f44-heap-store-untagged" "xfn_f44_h21@8: R1 violation: uninitialized fresh allocation in rax stored to heap/memory")) (xav-air-neg-expected-acsp-hardening-e)))
+;; Positive x86-64 MIR fixtures for unmasked proven-`nil` preservation across `rt_alloc_csp`, same-base copy and
+;; tag/untag reload via `fpm[44]`, `or tr, imm` dead-fixnum guards, materialized `je` trap guards, and noreturn `fn-mv-min == 5`.
+(def xav-air-mir-pos-acsp-hardening () -> list (append (list
+    (xav-acsp-p "air-mir-pos-acsp-unmasked-nil-rcx-r11" "xfn_acsp_nilp" 1 t '((0 "xfn_acsp_nilp") (18 5) (1 5 4) (20
+      1) (20 7) (12 4 8) (4 1 7) (4 0 7) (4 11 4096) (9 "rt_alloc_csp") (3 5 -16 11) (4 11 4096) (9 "rt_alloc_csp") (1
+      7 1) (2 6 5 -16) (9 "rt_b_cons") (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-ainit-same-base-copy-reload" "xfn_ain_p1" 0 t '((0 "xfn_ain_p1") (18 5) (1 5 4) (20 0)
+      (12 4 8) (4 7 32) (9 "rt_alloc") (1 1 0) (142 0 8 7) (2 2 1 8) (4 11 4100) (9 "rt_alloc_csp") (1 0 2) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-ainit-tag-untag-after-init" "xfn_ain_p2" 0 t '((0 "xfn_ain_p2") (18 5) (1 5 4) (20 0) (12
+      4 8) (4 7 32) (9 "rt_alloc") (142 0 0 6152) (142 0 8 7) (11 0 1) (2 2 0 7) (12 0 1) (2 1 0 8) (4 11 4102) (9 "rt_alloc_csp") (1 0 1) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-or-imm-dead-fx-guard" "xfn_orimm_p1" 0 t '((0 "xfn_orimm_p1") (18 5) (1 5 4) (20 0) (12 4
+      8) (4 2 16) (31 2 -8) (4 7 16) (9 "rt_alloc") (142 0 0 4312) (142 0 8 0) (11 0 5) (1 1 0) (32 1 7) (13 1 7) (5
+      "ne" 10) (1 1 0) (12 1 7) (1 0 1) (1 4 5) (19 5) (21) (0 10) (4 0 7) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-sib187-p60-idx" "xfn_s187_pa" 1 t '((0 "xfn_s187_pa") (18 5) (1 5 4) (20 1) (18 3) (12 4
+      8) (288 8 7 -2) (13 8 7) (5 "ne" "rt_err_type") (2 6 9 3) (36 6 3) (187 1 7 6 14) (34 1 3) (1 3 1) (4 7 32) (9
+      "rt_alloc") (1 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-sib187-spill-shl3" "xfn_s187_pb" 1 t '((0 "xfn_s187_pb") (18 5) (1 5 4) (20 1) (18 3) (12
+      4 24) (288 8 7 -2) (13 8 7) (5 "ne" "rt_err_type") (4 6 1) (187 1 7 6 14) (3 5 -24 1) (2 3 5 -24) (34 3 3) (4 7
+      32) (9 "rt_alloc") (1 0 3) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-sib187-u56-posmask" "xfn_s187_pc" 0 t '((0 "xfn_s187_pc") (18 5) (1 5 4) (20 0) (12 4 8)
+      (4 8 0) (4 0 0) (187 2 7 0 -1) (35 2 8) (34 2 3) (27 8 2) (4 11 17179869176) (26 8 11) (1 0 8) (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-mat-guard-trap-je" "xfn_mat_p1" 0 t '((0 "xfn_mat_p1") (18 5) (1 5 4) (20 0) (12 4 8) (1
+      1 7) (31 1 7) (140 "e" 2) (141 2) (28 2 2) (5 "e" "rt_prim_oob") (4 11 4096) (9 "rt_alloc_csp") (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (xav-acsp-p "air-mir-pos-f44-cons-complete-retire" "xfn_f44_p3" 0 t '((0 "xfn_f44_p3") (18 5) (1 5 4) (20 0) (12 4
+      8) (4 7 24) (9 "rt_alloc") (142 0 0 6152) (142 0 8 7) (142 0 16 7) (14 0 0 1) (3 6 7 0) (2 7 0 7) (9 "rt_b_car") (1 4 5) (19 5) (21)))
+    (cons "air-mir-pos-noreturn-mvmin-acsp" '(xa-air-mir-dump "pos" nil nil (("xfn_nr_cal" 0 32 t ((0 "xfn_nr_cal") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 0) (4 6 0) (9 "rt_b_error") (75))) ("xfn_nr_drv" 0 32 t ((0 "xfn_nr_drv") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_nr_cal") (1 6 2) (1 2 0) (4 11 12300) (9 "rt_alloc_csp") (1 0 6) (1 4 5) (19 5) (21))))))) (xav-air-mir-pos-acsp-hardening-b)))

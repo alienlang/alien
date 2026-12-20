@@ -767,7 +767,11 @@
          ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
          (tramp (xa-acr-c-gc-run-gate-x64
                   (xa-air-m4b-trampoline-ir-mask
-                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 143370) -17))
+                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw)
+                                   (if (xa-air-rt-in-list-p "rt_alloc" u-refs) (cons "rt_alloc_csp" u-refs) u-refs)
+                                   bclo-refs0)
+                                 143370)
+                           -17))
                   t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
