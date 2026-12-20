@@ -2790,3 +2790,137 @@
                     (t nil)))
                 (r (if (not (null sr)) sr (xa-air-opt-le2 ms "lv_vr" vty vop va vb fx))))
            (xa-air-opt-lv-i32t-eval (cdr ops) mdst msrcs vscs off iv-v mul-id sc-imm w vty (cdr r) (put env id (car r)) (car r) fx)))))))
+
+;; Extract function-name prefix before first `:` in string key `k`, or nil.
+(def xa-air-ipa-lr-key-fn (k)
+  (let* ((s (if (stringp k) k (str k))) (p (string-find s ":" 0)))
+    (if (fx< p 0) nil (sub s 0 p))))
+
+;; Insert every name in list `xs` into dirty-set map `d`.
+(def xa-air-ipa-lr-put-dirty (xs d)
+  (if (null xs) d (xa-air-ipa-lr-put-dirty (cdr xs) (put d (car xs) t))))
+
+;; Record one candidate call edge `caller -> tgt` (and any W13-C partner) into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-edge (tgt caller cands st)
+  (let* ((pt (xa-air-wproof-partner tgt))
+         (st1 (if (and (has cands tgt) (not (has (nth 0 st) tgt)))
+                (list (put (nth 0 st) tgt t) (cons tgt (nth 1 st)) (put (nth 2 st) tgt (cons caller (get (nth 2 st) tgt))))
+                st)))
+    (if (and (not (null pt)) (has cands pt) (not (has (nth 0 st1) pt)))
+      (list (put (nth 0 st1) pt t) (cons pt (nth 1 st1)) (put (nth 2 st1) pt (cons caller (get (nth 2 st1) pt))))
+      st1)))
+
+;; Scan direct calls in `insts[i..n)` of `caller` into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-insts (insts (i i64) (n i64) caller cands st)
+  (if (fx>= i n) st
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins))
+           (st1 (if (and (fx> (len op) 0) (fx= (char-code-at op 0) 99) (or (equal op "call") (equal op "call.u"))
+                         (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                  (xa-air-ipa-lr-cg-edge (str (xa-air-v-op-arg1 (car args))) caller cands st) st)))
+      (xa-air-ipa-lr-cg-insts insts (fx+ i 1) n caller cands st1))))
+
+;; Scan all blocks of `caller` (direct calls + tailcalls) into `(list seen fwd-xs rev)`.
+(def- xa-air-ipa-lr-cg-blks (blks (b i64) (nb i64) caller cands st)
+  (if (fx>= b nb) st
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk))
+           (st1 (xa-air-ipa-lr-cg-insts is 0 (vec-len is) caller cands st))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))) (ta (if (null tm) nil (xa-air-term-args tm)))
+           (st2 (if (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp ta) (eq (xa-air-v-op-tag (car ta)) 'imm-sym))
+                  (xa-air-ipa-lr-cg-edge (str (xa-air-v-op-arg1 (car ta))) caller cands st1) st1)))
+      (xa-air-ipa-lr-cg-blks blks (fx+ b 1) nb caller cands st2))))
+
+;; Build `(list fwd rev fnp fn-idx nf)` over `fns`: forward callees, reverse callers, entry arities, `nm -> (ord . fn)`, and `|fns|`.
+(def xa-air-ipa-lr-cg-fns (fns cands fwd rev fnp fn-idx (ord i64))
+  (if (null fns) (list fwd rev fnp fn-idx ord)
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+           (np1 (xa-list-len (xa-air-fn-params fn))) (np2 (if (fx> nb 0) (xa-list-len (xa-air-blk-params (vec-ref blks 0))) 0))
+           (st (xa-air-ipa-lr-cg-blks blks 0 nb nm cands (list (map) nil rev))))
+      (xa-air-ipa-lr-cg-fns (cdr fns) cands (put fwd nm (nth 1 st)) (nth 2 st)
+        (put fnp nm (if (fx> np1 np2) np1 np2)) (put fn-idx nm (cons ord fn)) (fx+ ord 1)))))
+
+;; Dense O(|F|) module-order filter of `fns` by dirty-set map `dirty`.
+(def- xa-air-ipa-lr-dirty-scan (fns dirty acc)
+  (if (null fns) (reverse acc)
+    (xa-air-ipa-lr-dirty-scan (cdr fns) dirty (if (has dirty (str (xa-air-fn-name (car fns)))) (cons (car fns) acc) acc))))
+
+;; Project `cdr` out of sorted `(ord . fn)` pairs in O(|ps|).
+(def- xa-air-ipa-lr-cdrs (ps acc)
+  (if (null ps) (reverse acc) (xa-air-ipa-lr-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; Extract dirty functions in O(|dirty|) unordered / O(|dirty| log |dirty|) module-ordered when sparse, or O(|F|) when dense.
+(def xa-air-ipa-lr-dirty-fns (fns dirty fn-idx (nf i64) ord-p)
+  (cond
+    ((fx>= (fx* (map-len dirty) 4) nf) (xa-air-ipa-lr-dirty-scan fns dirty nil))
+    (ord-p
+     (xa-air-ipa-lr-cdrs
+       (xa-air-ra-sort-car
+         (map-fold (lambda (acc nm _v) (let ((e (get fn-idx nm))) (if (null e) acc (cons e acc)))) nil dirty))
+       nil))
+    (t (map-fold (lambda (acc nm _v) (let ((e (get fn-idx nm))) (if (null e) acc (cons (cdr e) acc)))) nil dirty))))
+
+;; Flatten per-function map `nm -> submap` into one flat map once at fixpoint completion.
+(def xa-air-ipa-lr-flat-by (by)
+  (map-fold (lambda (acc _nm sub) (map-fold (lambda (a k v) (put a k v)) acc sub)) (map) by))
+
+;; Merge delta length map `dm` into `acc`, marking changed key prefixes in `dirty`.
+(def xa-air-ipa-lr-merge-len-d (dm acc dirty)
+  (map-fold (lambda (st k v)
+              (let* ((m (car st)) (old (get m k)) (nv (xa-air-ipa-lr-len-meet old v)))
+                (if (equal old nv) st (let ((fnm (xa-air-ipa-lr-key-fn k)))
+                                        (cons (put m k nv) (if (null fnm) (cdr st) (put (cdr st) fnm t)))))))
+    (cons acc dirty) dm))
+
+;; Merge delta range map `dm` into `acc`, marking changed key prefixes in `dirty`.
+(def xa-air-ipa-lr-merge-rng-d (dm acc dirty)
+  (map-fold (lambda (st k v)
+              (let* ((m (car st)) (old (get m k)) (nv (xa-air-ipa-lr-rng-join old v nil)))
+                (if (equal old nv) st (let ((fnm (xa-air-ipa-lr-key-fn k)))
+                                        (cons (put m k nv) (if (null fnm) (cdr st) (put (cdr st) fnm t)))))))
+    (cons acc dirty) dm))
+
+;; Mark `tgt` dirty if any of its `0..np-1` entry param keys changed between `old` and `new` maps.
+(def- xa-air-ipa-lr-chk-pdiff (tgt (i i64) (np i64) ol nl or0 nr0 dirty)
+  (cond ((or (fx>= i np) (has dirty tgt)) dirty)
+        ((let ((k (cat tgt ":" (str i)))) (or (not (equal (get ol k) (get nl k))) (not (equal (get or0 k) (get nr0 k)))))
+         (put dirty tgt t))
+        (t (xa-air-ipa-lr-chk-pdiff tgt (fx+ i 1) np ol nl or0 nr0 dirty))))
+
+;; Mark every function in `tgts` whose entry param lengths or ranges changed between `old` and `new` maps.
+(def xa-air-ipa-lr-chk-tgts (tgts fnp ol nl or0 nr0 dirty)
+  (if (null tgts) dirty
+    (let* ((t1 (car tgts)) (np (get fnp t1)))
+      (xa-air-ipa-lr-chk-tgts (cdr tgts) fnp ol nl or0 nr0
+        (if (numberp np) (xa-air-ipa-lr-chk-pdiff t1 0 np ol nl or0 nr0 dirty) dirty)))))
+
+;; Add function-name prefixes of all keys in map `dm` to `acc`.
+(def xa-air-ipa-lr-add-key-fns (dm acc)
+  (if (or (null dm) (fx= (map-len dm) 0)) acc
+    (map-fold (lambda (a k _v) (let ((fnm (xa-air-ipa-lr-key-fn k))) (if (null fnm) a (put a fnm t)))) acc dm)))
+
+;; Single-key Cousot narrowing intersection of `ov` with `nv`: returns `'drop`, `'fail`, or narrowed interval.
+(def xa-air-ipa-lr-narrow-one (ov nv)
+  (cond ((or (null ov) (eq ov 'bot)) 'drop)
+        ((or (null nv) (eq nv 'bot) (eq nv 'top)) ov)
+        ((eq ov 'top) nv)
+        ((and (pairp ov) (pairp nv))
+         (let* ((lo (cond ((null (car ov)) (car nv)) ((null (car nv)) (car ov)) ((> (car nv) (car ov)) (car nv)) (t (car ov))))
+                (hi (cond ((null (cdr ov)) (cdr nv)) ((null (cdr nv)) (cdr ov)) ((< (cdr nv) (cdr ov)) (cdr nv)) (t (cdr ov)))))
+           (if (xa-air-ipa-lr-rng-ok-p lo hi) (cons lo hi) 'fail)))
+        (t 'fail)))
+
+;; Join key `k` across writer list `ws` in `pr-cache` (exact `rng-join(_, _, nil)`).
+(def- xa-air-ipa-lr-join-writers (ws pr-cache k acc)
+  (if (null ws) acc
+    (let* ((m (get pr-cache (car ws))) (v (if (null m) nil (get m k))))
+      (xa-air-ipa-lr-join-writers (cdr ws) pr-cache k (if (null v) acc (xa-air-ipa-lr-rng-join acc v nil))))))
+
+;; Narrow entry params `0..np-1` of `tgt` using `pr-cache` and `rev`; returns `(cons prng1 dirty1)` or nil on empty intersection.
+(def xa-air-ipa-lr-narrow-tgt (tgt (i i64) (np i64) ws pr-cache prng dirty)
+  (if (fx>= i np) (cons prng dirty)
+    (let* ((k (cat tgt ":" (str i))) (ov (get prng k)))
+      (if (or (null ov) (eq ov 'bot))
+        (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty)
+        (let ((nv (xa-air-ipa-lr-narrow-one ov (xa-air-ipa-lr-join-writers ws pr-cache k nil))))
+          (cond ((eq nv 'fail) nil)
+                ((equal nv ov) (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache prng dirty))
+                (t (xa-air-ipa-lr-narrow-tgt tgt (fx+ i 1) np ws pr-cache (put prng k nv) (put dirty tgt t)))))))))

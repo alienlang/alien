@@ -576,7 +576,7 @@
             (xa-air-opt-licm-st-check (and (null (xa-air-v-get-attr bm "bmask"))
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
-          (xa-air-ipa-ret-selftest))))))
+          (append (xa-air-ipa-ret-selftest) (xa-air-opt-ipa-inc-parity-selftest)))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -2852,4 +2852,179 @@
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t) (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
              (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t) (eq (cdr (nth 10 rs)) t))
       t rs)))
+
+;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
+(def- xa-air-opt-ipa-inc-norm-rlen (m)
+  (map-fold (lambda (acc k v) (if (null v) acc (put acc k v))) (map) m))
+
+;; Exact base `52a91e959a` reference fixpoint + narrowing loop calling `xa-air-ipa-lr-round` (`par-p` on 0..11) and `narrow`.
+(def- xa-air-opt-ipa-inc-ref-fp (fns pris cands lpres plen rlen blen prng brng rrng (rnd i64))
+  (if (fx>= rnd 36) nil
+    (let* ((widen-p (fx>= rnd 12))
+           (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen prng brng rrng plen rlen blen prng brng rrng widen-p nil)))
+      (if (nth 6 r)
+        (xa-air-opt-ipa-inc-ref-fp fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
+        (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8)))))
+
+;; Compare two fixpoint 6-tuples `(plen rlen blen prng brng rrng)` (or both nil).
+(def- xa-air-opt-ipa-inc-eq-fxp (a b)
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (equal (nth 0 a) (nth 0 b))
+            (equal (xa-air-opt-ipa-inc-norm-rlen (nth 1 a)) (xa-air-opt-ipa-inc-norm-rlen (nth 1 b)))
+            (equal (nth 2 a) (nth 2 b)) (equal (nth 3 a) (nth 3 b))
+            (equal (nth 4 a) (nth 4 b)) (equal (nth 5 a) (nth 5 b))))))
+
+;; Compare every function in incremental output `a` against exact base-reference output `b`.
+(def- xa-air-opt-ipa-inc-eq-fns (a b)
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t
+     (let ((f1 (car a)) (f2 (car b)))
+       (if (and (equal (xa-air-fn-params f1) (xa-air-fn-params f2))
+                (equal (xa-air-blk-params (vec-ref (xa-air-fn-blocks f1) 0))
+                       (xa-air-blk-params (vec-ref (xa-air-fn-blocks f2) 0)))
+                (equal (xa-air-print-fn f1) (xa-air-print-fn f2)))
+         (xa-air-opt-ipa-inc-eq-fns (cdr a) (cdr b))
+         nil)))))
+
+;; Run incremental AIR-L IPA vs exact base `xa-air-ipa-lr-round`/`narrow` reference on `body`, returning `(inc-fns . eq-p)`.
+(def- xa-air-opt-ipa-inc-run (body)
+  (let ((pm (xa-air-parse-str (cat "(air-module st_inc\n" body ")"))))
+    (if (xa-air-err-p pm) nil
+      (let* ((fns (xa-air-mod-funcs (cdr pm)))
+             (sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data nil (map)) (map)))
+             (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))
+             (pris (xa-air-ipa-lr-pris fns (map)))
+             (lpres (xa-air-ipa-lr-lpres fns pris (map)))
+             (fx-i (xa-air-ipa-lr-fixpoint fns pris cands lpres (map) (map) (map) (map) (map) (map) 0))
+             (fx-r (xa-air-opt-ipa-inc-ref-fp fns pris cands lpres (map) (map) (map) (map) (map) (map) 0))
+             (fi (xa-air-ipa-len-range-l-mod fns nil))
+             (fxr1 (if (null fx-r) (xa-air-ipa-lr-len-only-fp fns pris cands lpres (map) (map) (map) 0) fx-r))
+             (rel-m (xa-air-ipa-lsub-mod fns pris cands))
+             (ub-m (xa-air-ipa-ub-mod fns pris cands))
+             (fr0 (if (and (null fxr1) (fx= (map-len rel-m) 0)) fns
+                    (xa-air-ipa-lr-apply-fns fns pris cands
+                      (if (null fxr1) (map) (nth 0 fxr1)) (if (null fxr1) (map) (nth 1 fxr1)) (if (null fxr1) (map) (nth 2 fxr1))
+                      (if (null fxr1) (map) (nth 3 fxr1)) (if (null fxr1) (map) (nth 4 fxr1)) (if (null fxr1) (map) (nth 5 fxr1))
+                      rel-m nil)))
+             (fr (if (fx= (map-len ub-m) 0) fr0 (xa-air-ipa-ub-apply-fns fr0 pris cands ub-m nil))))
+        (cons fi (and (xa-air-opt-ipa-inc-eq-fxp fx-i fx-r) (xa-air-opt-ipa-inc-eq-fns fi fr)))))))
+
+;; Look up the stamped `(lo . hi)` range of param 0 of function `nm` in `fns`, or nil.
+(def- xa-air-opt-ipa-inc-fn-rng (fns nm)
+  (cond
+    ((null fns) nil)
+    ((equal (str (xa-air-fn-name (car fns))) nm)
+     (xa-air-opt-kb-param-rng (xa-air-v-param-facts (car (xa-air-fn-params (car fns))))))
+    (t (xa-air-opt-ipa-inc-fn-rng (cdr fns) nm))))
+
+;; Build `n` fan-in workers `w0..w{n-1}` calling `sink` plus `main` (34 fns hitting `pmap-vec` `nd >= 32` on rounds 0 & 1).
+(def- xa-air-opt-ipa-inc-par-src ((i i64) (n i64) wacc cacc)
+  (if (fx>= i n)
+    (cat wacc
+      "  (func sink ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+      "  (func main ((k val)) -> (val) (attrs entry)\n"
+      "    (block entry ((k val)) (= (a val) (h.const (i 10)) (facts fix)) (= (b val) (h.const (i 20)) (facts fix))\n"
+      cacc "      (ret a)))\n")
+    (let ((nm (cat "w" (str i))) (arg (if (fx< i 16) "a" "b")))
+      (xa-air-opt-ipa-inc-par-src (fx+ i 1) n
+        (cat wacc "  (func " nm " ((x val (fix))) -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry ((x val (fix))) (= (r val) (call (sym sink) x)) (ret r)))\n")
+        (cat cacc "      (= (r" (str i) " val) (call (sym " nm ") " arg "))\n")))))
+
+;; Build Astra `alt` fixture with `n` extra workers + slow-growing `ev` reaching `rnd >= 12` + `alt` (`'top -> nil -> 'top`).
+(def- xa-air-opt-ipa-inc-alt-src ((i i64) (n i64) wacc cacc)
+  (if (fx>= i n)
+    (cat wacc
+      "  (func ev ((n val (fix))) -> (val) (attrs (ipa-owner main))\n"
+      "    (block entry ((n val (fix))) (= (b i64) (l.val.bits n)) (= (c b1) (l.lt b (i 160))) (br c (go) (done)))\n"
+      "    (block go () (= (b1 i64) (l.add b (i 8))) (= (n1 val) (l.fix.word b1) (facts fix))\n"
+      "      (= (r val) (call (sym ev) n1)) (ret r))\n"
+      "    (block done () (ret n)))\n"
+      "  (func g ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (tailcall (sym g) x)))\n"
+      "  (func alt ((x val (fix)) (flg b1)) -> (val) (attrs (ipa-owner main))\n"
+      "    (block entry ((x val (fix)) (flg b1)) (br flg (b1) (b2)))\n"
+      "    (block b1 () (tailcall (sym g) x))\n"
+      "    (block b2 () (= (r val) (call (sym g) x)) (ret r)))\n"
+      "  (func main ((k val)) -> (val) (attrs entry)\n"
+      "    (block entry ((k val)) (= (v val) (h.const (i 0)) (facts fix)) (= (b i64) (l.val.bits k))\n"
+      "      (= (c b1) (l.lt b (i 0))) (= (r0 val) (call (sym ev) v)) (= (r1 val) (call (sym alt) v c))\n"
+      cacc "      (ret r0)))\n")
+    (let ((nm (cat "w" (str i))))
+      (xa-air-opt-ipa-inc-alt-src (fx+ i 1) n
+        (cat wacc "  (func " nm " ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n")
+        (cat cacc "      (= (u" (str i) " val) (call (sym " nm ") v))\n")))))
+
+;; Differential selftest for incremental AIR-L IPA fixpoint & narrowing parity against exact base `52a91e959a` reference:
+;; 1) 11-fn mutual-rec/narrowing/W13-C, 2) Opus #259 `< 12`-round `'top -> nil` range preservation,
+;; 3) Astra 9-fn & 32-fn `rnd >= 12` `'top -> nil -> 'top` repro, and 4) 34-fn `pmap-vec` fan-in.
+(def xa-air-opt-ipa-inc-parity-selftest ()
+  (let* ((mut-body
+           (cat
+             "  (func ev ((n val (fix))) -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry ((n val (fix))) (= (b i64) (l.val.bits n)) (= (c b1) (l.lt b (i 160))) (br c (go) (done)))\n"
+             "    (block go () (= (b1 i64) (l.add b (i 8))) (= (n1 val) (l.fix.word b1) (facts fix))\n"
+             "      (= (r val) (call (sym od) n1)) (ret r))\n"
+             "    (block done () (= (u val) (call (sym c1) n)) (ret n)))\n"
+             "  (func od ((n val (fix))) -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry ((n val (fix))) (= (b i64) (l.val.bits n)) (= (c b1) (l.lt b (i 160))) (br c (go) (done)))\n"
+             "    (block go () (= (b1 i64) (l.add b (i 8))) (= (n1 val) (l.fix.word b1) (facts fix))\n"
+             "      (= (r val) (call (sym ev) n1)) (ret r))\n"
+             "    (block done () (ret n)))\n"
+             "  (func join_tgt ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func __air_u_join_tgt ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func c1 ((k val (fix))) -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry ((k val (fix))) (= (r val) (call (sym join_tgt) k)) (ret r)))\n"
+             "  (func c2 () -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry () (= (v val) (h.const (i 3)) (facts fix)) (= (r val) (call (sym join_tgt) v)) (ret r)))\n"
+             "  (func c3 () -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry () (= (v val) (h.const (i 7)) (facts fix)) (tailcall (sym join_tgt) v)))\n"
+             "  (func c4 () -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry () (= (v val) (h.const (i 1)) (facts fix)) (= (r val) (call (sym __air_u_join_tgt) v)) (ret r)))\n"
+             "  (func h0 ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (tailcall (sym h1) x)))\n"
+             "  (func h1 ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func main ((k val)) -> (val) (attrs entry)\n"
+             "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix)) (= (f val) (h.const (i 5)) (facts fix))\n"
+             "      (= (r1 val) (call (sym ev) z)) (= (r2 val) (call (sym c2))) (= (r3 val) (call (sym c3)))\n"
+             "      (= (r4 val) (call (sym c4))) (= (r5 val) (call (sym h0) f)) (ret r1)))\n"))
+         (opus-body
+           (cat
+             "  (func a ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (= (r val) (call (sym b) x)) (ret r)))\n"
+             "  (func b ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (= (r val) (call (sym c) x)) (ret r)))\n"
+             "  (func c ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func d ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func e ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func f ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (ret x)))\n"
+             "  (func g ((x val (fix))) -> (val) (attrs (ipa-owner main)) (block entry ((x val (fix))) (tailcall (sym g) x)))\n"
+             "  (func alt ((x val (fix)) (flg b1)) -> (val) (attrs (ipa-owner main))\n"
+             "    (block entry ((x val (fix)) (flg b1)) (br flg (b1) (b2)))\n"
+             "    (block b1 () (= (r val) (call (sym g) x)) (ret r))\n"
+             "    (block b2 () (tailcall (sym g) x)))\n"
+             "  (func main ((k val)) -> (val) (attrs entry)\n"
+             "    (block entry ((k val)) (= (v val) (h.const (i 5)) (facts fix)) (= (b i64) (l.val.bits k))\n"
+             "      (= (c b1) (l.lt b (i 0))) (= (r0 val) (call (sym a) v)) (= (r1 val) (call (sym alt) v c))\n"
+             "      (= (r2 val) (call (sym d) v)) (= (r3 val) (call (sym e) v)) (= (r4 val) (call (sym f) v)) (ret r0)))\n"))
+         (r-mut (xa-air-opt-ipa-inc-run mut-body))
+         (r-opus (xa-air-opt-ipa-inc-run opus-body))
+         (r-alt9 (xa-air-opt-ipa-inc-run (xa-air-opt-ipa-inc-alt-src 0 5 "" "")))
+         (r-alt32 (xa-air-opt-ipa-inc-run (xa-air-opt-ipa-inc-alt-src 0 28 "" "")))
+         (r-par (xa-air-opt-ipa-inc-run (xa-air-opt-ipa-inc-par-src 0 32 "" "")))
+         (ev-r (if (pairp r-mut) (xa-air-opt-ipa-inc-fn-rng (car r-mut) "ev") nil))
+         (jt-r (if (pairp r-mut) (xa-air-opt-ipa-inc-fn-rng (car r-mut) "join_tgt") nil))
+         (op-r (if (pairp r-opus) (xa-air-opt-ipa-inc-fn-rng (car r-opus) "a") nil))
+         (sk-r (if (pairp r-par) (xa-air-opt-ipa-inc-fn-rng (car r-par) "sink") nil)))
+    (xa-air-opt-licm-st-fails
+      (list
+        (xa-air-opt-licm-st-check (and (pairp r-mut) (cdr r-mut)) "ipa-inc-parity-mut-nrw-w13c")
+        (xa-air-opt-licm-st-check (and (equal ev-r (cons 0 20)) (equal jt-r (cons 1 20))) "ipa-inc-stamped-mut-nrw-ranges")
+        (xa-air-opt-licm-st-check (and (pairp r-opus) (cdr r-opus) (equal op-r (cons 5 5))) "ipa-inc-parity-opus259-keep-rng")
+        (xa-air-opt-licm-st-check (and (pairp r-alt9) (cdr r-alt9) (null (xa-air-opt-ipa-inc-fn-rng (car r-alt9) "ev")))
+          "ipa-inc-parity-astra-alt9-widen")
+        (xa-air-opt-licm-st-check (and (pairp r-alt32) (cdr r-alt32) (null (xa-air-opt-ipa-inc-fn-rng (car r-alt32) "ev")))
+          "ipa-inc-parity-astra-alt32-widen")
+        (xa-air-opt-licm-st-check (and (pairp r-par) (cdr r-par) (equal sk-r (cons 10 20))) "ipa-inc-parity-par34-pmap"))
+      nil)))
 
