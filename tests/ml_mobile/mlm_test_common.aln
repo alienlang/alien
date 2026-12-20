@@ -9,7 +9,7 @@
   (export inputs-from input-from
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
-          host-os-arch host-isa host-isa-feat host-dotprod host-i8mm native-tiers
+          host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
@@ -86,6 +86,19 @@
   ;; The host's (uname -s . uname -m).
   (def host-os-arch () -> (pair str str) (!io !exec)
     (cons (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+
+  ;; Canonical Alien --target triple for the host OS/architecture, or "" when unsupported.
+  (def host-alien-target () -> str (!io !exec)
+    (let ((h (host-os-arch)))
+      (cond
+        ((and (equal (car h) "Linux") (equal (cdr h) "x86_64")) "x86-64-linux")
+        ((and (equal (car h) "Linux") (equal (cdr h) "aarch64")) "aarch64-linux")
+        ((and (equal (car h) "Darwin") (equal (cdr h) "arm64")) "aarch64-apple-darwin")
+        (t ""))))
+
+  ;; Host C linker system-library flags matching Alien --link-exe for an object compiled for `host-alien-target`.
+  (def host-link-libs () -> (list str) (!io !exec)
+    (if (equal (car (host-os-arch)) "Darwin") (list "-lpthread" "-lm") (list "-pthread")))
 
   ;; The native architecture flags of a unit on this host for feature set feat ("" / "dotprod" / "i8mm").
   (def host-isa-feat ((feat str)) -> (list str) (!io !exec)

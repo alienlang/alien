@@ -33,6 +33,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
         (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "a64-main" (list "tests/ml_mobile/runtime_a64_test.c"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
 
@@ -995,6 +997,49 @@
       (cons t bin)
       (progn (print-err (cat "[FAIL] runtime build " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
 
+;; Compile runtime C units to object files under dir with precomputed `flags` for direct linking with rt_ffi_e2e.o.
+(def- compile-rt-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (acc (list str))) -> (? (list str)) (!io !fs-ro !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((o (cat dir (cat "/rtlib_" (cat (sh/basename (car srcs)) ".o"))))
+           (c (sh/exec-cmd (cons cc (append flags (list "-c" (car srcs) "-o" o))) "")))
+      (if (fx= (at c 0) 0)
+        (compile-rt-objs cc flags (cdr srcs) dir (cons o acc))
+        (progn (print-err (cat "[FAIL] runtime object compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
+
+;; Compile pure-Alien rt_ffi_e2e.aln for the host target and link it directly via `cc` with the runtime objects (no ar);
+;; returns (status . path) where status is 0 on ok, 1 on failure, or a skip mark on unsupported host target.
+(def- build-rt-ffi-bin ((cc str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let ((tgt (tc/host-alien-target)))
+    (if (equal tgt "")
+      (cons (tc/skip "w2-oracles: unsupported host target for Alien native object link") "")
+      (let* ((obj (cat dir "/rt_ffi_e2e.o"))
+             (bin (cat dir "/rt_ffi_rt"))
+             (flags (append (tc/prod-flags) (tc/host-isa nil)))
+             (al (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                                    "--target" tgt "--file" (input-of "rt-e2e") "--out-obj" obj) ""))
+             (objs (if (fx= (at al 0) 0) (compile-rt-objs cc flags (runtime-c-units) dir nil) nil))
+             (aux (list (cat dir "/dp_clang_o2.o") (cat dir "/i8_clang_o2.o") (cat dir "/fenv_clang_o2.o")))
+             (l (cond
+                  ((not (fx= (at al 0) 0)) al)
+                  ((null objs) (vec 1 "" "compile failed"))
+                  (t (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin)))) "")))))
+        (if (and (fx= (at l 0) 0) (fx> (len (input-of "rt-mod")) 0))
+          (cons 0 bin)
+          (progn (print-err (cat "[FAIL] runtime alien rt_ffi_e2e build: " (cat (at l 1) (at l 2)))) (cons 1 "")))))))
+
+;; Build and run pure-Alien --w2-oracles against `cc`: returns failure count + skip marks.
+(def- run-w2-oracles-check ((cc str) (dir str) (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)) -> i64 (!io !fs-ro !exec)
+  (let ((b (build-rt-ffi-bin cc dir)))
+    (if (not (fx= (car b) 0))
+      (car b)
+      (let ((r (run-expect-pass "w2-oracles" (list (cdr b) "--w2-oracles" q4e-p q6e-p p0-p p2-p))))
+        (if (car r) (progn (print (cdr r)) 0) 1)))))
+
+;; Count nil `car` entries in a list of `(ok . out)` check results.
+(def- count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64
+  (if (null rs) acc (count-failed-runs (cdr rs) (if (car (car rs)) acc (fx+ acc 1)))))
+
 ;; Extract `hash=<16hex> dec=<a,b,c> after=<16hex>` signature from an E2E PASS line.
 (def- extract-sig ((line str)) -> str
   (let ((at (string-find line "hash=" 0)))
@@ -1238,7 +1283,8 @@
                   (ubin (cdr b-ub))
                   (r-samp (run-expect-pass "sampler oracle" (list bin "sample" samp-p)))
                   (r-l1 (run-expect-pass "layout1 parity" (list bin "layout1")))
-                  (r-w2 (run-expect-pass "w2-checks" (list bin "w2-checks" q4e-p q6e-p p0-p p2-p)))
+                  (r-l2p (run-expect-pass "l2-pad" (list bin "l2-pad")))
+                  (fw2 (run-w2-oracles-check cl dir q4e-p q6e-p p0-p p2-p))
                   (r-st (run-expect-pass "state machine" (list bin "state" llama-p nan-p)))
                   (r-neg (run-expect-pass "runtime negatives" (list bin "negatives" btok-p btail-p novf-p govf-p bwkey-p)))
                   (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
@@ -1250,7 +1296,7 @@
                   (r-pa-ub (run-expect-pass "pool-audit ubsan" (list ubin "pool-audit")))
                   (_p1 (if (car r-samp) (print (cdr r-samp)) nil))
                   (_p2 (if (car r-l1) (print (cdr r-l1)) nil))
-                  (_p2b (if (car r-w2) (print (cdr r-w2)) nil))
+                  (_p2a (if (car r-l2p) (print (cdr r-l2p)) nil))
                   (_p3 (if (car r-st) (print (cdr r-st)) nil))
                   (_p3b (if (car r-neg) (print (cdr r-neg)) nil))
                   (_p4 (if (car r-adm) (print (cdr r-adm)) nil))
@@ -1315,20 +1361,15 @@
                   (fa64 (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p
                                      sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir))
                   (fcg (run-cgroup-evidence bin llama-p))
-                  (base-fails (fx+ (car rg5)
-                                   (fx+ (if (car r-samp) 0 1)
-                                   (fx+ (if (car r-l1) 0 1)
-                                        (fx+ (if (car r-w2) 0 1)
-                                             (fx+ (if (car r-st) 0 1)
-                                                  (fx+ (if (car r-neg) 0 1)
-                                                       (fx+ (if (car r-adm) 0 1)
-                                                            (fx+ (if (car r-hot) 0 1)
-                                                                 (fx+ (if (car r-ev) 0 1)
-                                                                      (fx+ (if (car r-pa) 0 1)
-                                                                           (fx+ (if (car r-pa-ub) 0 1)
-                                                                                (fx+ (if (car r-ea) 0 1) (fx+ (if (car r-eb) 0 1) (if (car r-ek) 0 1)))))))))))))))
-                  (tot-f (fx+ (fx+ base-fails f-tail) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg))))))
-                  (tot-s (fx+ (tc/skips-of f-hot-skip) (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg))))))
+                  (base-fails
+                    (fx+ (car rg5)
+                         (count-failed-runs
+                           (list r-samp r-l1 r-l2p r-st r-neg r-adm r-hot r-ev r-pa r-pa-ub r-ea r-eb r-ek) 0)))
+                  (tot-f (fx+ (fx+ base-fails f-tail)
+                              (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
+                  (tot-s (fx+ (tc/skips-of fw2)
+                              (fx+ (tc/skips-of f-hot-skip)
+                                   (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
              (if (fx= tot-f 0)
                (if (fx> tot-s 0)
                  (progn (print (cat "[PASS-WITH-SKIPS] runtime: all executed checks passed (" (cat (str nv) (cat " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack; " (cat (str tot-s) " skipped checks above are NOT verified)"))))) 0)

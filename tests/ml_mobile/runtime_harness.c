@@ -1040,9 +1040,9 @@ static int cmd_ffi(const char *path) {
     return 0;
 }
 
-static int cmd_w2_checks(const char *q4k_emb_path, const char *q6k_emb_path,
-                         const char *pad_l0_path, const char *pad_l2_path) {
-    /* 1. Layout-2 non-multiple-of-8 padding-row parity (rows = 1..17, poisoned pad lanes, m=1,3). */
+/* Layout-2 non-multiple-of-8 padding-row micro-kernel parity (rows = 1..17, poisoned pad lanes, m = 3).
+ * Golden GGML Q4_K/Q6_K EMBED dequant oracles and vocab=261 Layout-2 E2E parity live in tests/ml_mobile/rt_ffi_e2e.aln. */
+static int cmd_l2_pad(void) {
     uint32_t rng = 0xCAFEBABEu;
     const uint32_t rcs[6] = {1, 3, 7, 9, 13, 17};
     float x[3][3u * 32u];
@@ -1089,54 +1089,7 @@ static int cmd_w2_checks(const char *q4k_emb_path, const char *q6k_emb_path,
             }
         }
     }
-    /* 2. Golden GGML Q4_K & Q6_K EMBED dequantization oracle via 2-op EMBED -> F32 identity LOGITS packages. */
-    ampk_open_opts opts; memset(&opts, 0, sizeof(opts));
-    opts.threads = 2u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull * 1024ull * 1024ull;
-    ampk_err err = {0, NULL};
-    ampk_model *m4 = NULL, *m6 = NULL, *mp0 = NULL, *mp2 = NULL;
-    int32_t tok0 = 0;
-    if (ampk_open_path(q4k_emb_path, &opts, &m4, &err) != AMPK_OK || ampk_prefill(m4, &tok0, 1, &err) != AMPK_OK) return 1;
-    int32_t v4 = 0; const float *lg4 = ampk_logits(m4, &v4);
-    static const float q4_sc[8] = {1, 2, 3, 4, 21, 38, 55, 24};
-    static const float q4_mn[8] = {5, 6, 7, 8, 33, 50, 19, 36};
-    for (int i = 0; i < 8; i++) {
-        for (int j = 0; j < 32; j++) {
-            float want = (j == 0) ? (q4_sc[i] * (float)(i + 1) - 0.5f * q4_mn[i]) : (-0.5f * q4_mn[i]);
-            if (ampk_f32_bits(lg4[32 * i + j]) != ampk_f32_bits(want)) {
-                fprintf(stderr, "[FAIL] Q4_K EMBED oracle idx=%d got=%g want=%g\n", 32 * i + j, lg4[32 * i + j], want);
-                ampk_close(m4); return 1;
-            }
-        }
-    }
-    ampk_close(m4);
-    if (ampk_open_path(q6k_emb_path, &opts, &m6, &err) != AMPK_OK || ampk_prefill(m6, &tok0, 1, &err) != AMPK_OK) return 1;
-    int32_t v6 = 0; const float *lg6 = ampk_logits(m6, &v6);
-    float want6[256]; memset(want6, 0, sizeof(want6));
-    static const int q6_pos[16] = {0, 16, 32, 48, 64, 80, 96, 112, 129, 145, 161, 177, 193, 209, 225, 241};
-    static const float q6_val[16] = {-31, -42, -42, -24, 15, 54, 140, 192, -63, -130, -242, -360, 351, 238, 180, 256};
-    for (int k = 0; k < 16; k++) want6[q6_pos[k]] = q6_val[k];
-    for (int i = 0; i < 256; i++) {
-        if (ampk_f32_bits(lg6[i]) != ampk_f32_bits(want6[i])) {
-            fprintf(stderr, "[FAIL] Q6_K EMBED oracle idx=%d got=%g want=%g\n", i, lg6[i], want6[i]);
-            ampk_close(m6); return 1;
-        }
-    }
-    ampk_close(m6);
-    /* 3. Non-multiple-of-8 vocab=261 (261%8=5 -> 3 padding rows) Layout-2 LOGITS vs Layout-0 E2E bit-exact parity. */
-    int32_t ptoks[5] = {1, 7, 13, 255, 260};
-    if (ampk_open_path(pad_l0_path, &opts, &mp0, &err) != AMPK_OK || ampk_prefill(mp0, ptoks, 5, &err) != AMPK_OK) return 1;
-    if (ampk_open_path(pad_l2_path, &opts, &mp2, &err) != AMPK_OK || ampk_prefill(mp2, ptoks, 5, &err) != AMPK_OK) return 1;
-    int32_t vp0 = 0, vp2 = 0;
-    const float *lp0 = ampk_logits(mp0, &vp0), *lp2 = ampk_logits(mp2, &vp2);
-    if (vp0 != 261 || vp2 != 261) { fprintf(stderr, "[FAIL] pad vocab mismatch\n"); return 1; }
-    for (int i = 0; i < 261; i++) {
-        if (ampk_f32_bits(lp0[i]) != ampk_f32_bits(lp2[i])) {
-            fprintf(stderr, "[FAIL] vocab=261 L2!=L0 at %d\n", i);
-            ampk_close(mp0); ampk_close(mp2); return 1;
-        }
-    }
-    ampk_close(mp0); ampk_close(mp2);
-    printf("[PASS] w2-checks: Layout-2 padding rows (1..17 & vocab=261 E2E) + golden GGML Q4_K/Q6_K L3 EMBED dequant exact\n");
+    printf("[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0\n");
     return 0;
 }
 
@@ -1296,6 +1249,6 @@ int main(int argc, char **argv) {
         return cmd_negatives(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
     }
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
-    if (strcmp(argv[1], "w2-checks") == 0 && argc == 6) return cmd_w2_checks(argv[2], argv[3], argv[4], argv[5]);
+    if (strcmp(argv[1], "l2-pad") == 0 && argc == 2) return cmd_l2_pad();
     return 2;
 }

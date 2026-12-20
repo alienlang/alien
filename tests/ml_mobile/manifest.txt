@@ -48,7 +48,7 @@ tests/ml_mobile/vision_harness.c vision,size
 tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_pillow_goldens.txt vision
-tests/ml_mobile/rt_ffi_e2e.aln packer,speech,vision,fmt,size
+tests/ml_mobile/rt_ffi_e2e.aln runtime,packer,speech,vision,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,packer,size
 tests/ml_mobile/alloc_interpose.c runtime,tokenizer,speech,vision,size
 tests/ml_mobile/runtime_a64_test.c runtime,size
@@ -80,7 +80,7 @@ lib/ml_mobile/whisper_pack_io.aln pure,speech,fmt
 lib/ml_mobile/ggml_stream.aln pure,speech,mobile,metal_host,vision,fmt
 lib/ml_mobile/packer_plan.aln pure,packer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/packer_speech.aln pure,speech,mobile,metal_host,vision,fmt
-lib/ml_mobile/rt.aln pure,packer,speech,vision,fmt
+lib/ml_mobile/rt.aln pure,runtime,packer,speech,vision,fmt
 lib/ml_mobile/verify_quant.aln pure,fmt
 lib/ml_mobile/verify_layout.aln pure,fmt
 lib/ml_mobile/verify_plan.aln pure,fmt

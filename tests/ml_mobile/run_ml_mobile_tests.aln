@@ -41,7 +41,7 @@
            (list "asan+ubsan") (list "aarch64") (list "wasm32 build") (list "wasm32 under node") (list "wasm32 under bun")
            (list "through libampk.a") (list "plan mutants:" "plan mutants replay:") (list "mutation self-check") (list "plan:")))
     ((equal id "runtime")
-     (list (list "sampler oracle") (list "layout1 parity") (list "state machine") (list "admission")
+     (list (list "sampler oracle") (list "layout1 parity") (list "l2-pad") (list "w2-oracles") (list "state machine") (list "admission")
            (list "hot-interval zero-alloc") (list "runtime meta tail mirror") (list "stack-and-memory evidence") (list "runtime e2e bit-exact parity")
            (list "runtime aarch64 e2e parity") (list "linux cgroup v2 constrained scope") (list "runtime:")))
     ((equal id "packer")
