@@ -38,6 +38,7 @@
     "size.ext_ml_c.loc": 1,
     "size.ext_ml_cu.loc": 1,
     "size.ext_ml_h.loc": 1,
+    "size.tests_non_aln.loc": 1,
     "size.tools_non_aln.loc": 1
   },
   "workloads": {
@@ -75,7 +76,7 @@
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "232a2a560ed2a4e99d8f9e65044502c743855c9c3a16b9071e17b0fbb0acd5a1"
+    "tools/scripts/perf_guard/catalog.aln": "fe936e64e23df358256c308bd32ad64bec38768c642adea41ce0ebcfababc3b5"
   },
   "debts": [],
   "raises": [
@@ -198,6 +199,14 @@
       "to": 3064,
       "reason": "section transfer from .data (paired key size.pc_lib_win64.data -3024, +40 B section-split align pad)",
       "approver": "perf-guard (f71aee47)"
+    },
+    {
+      "metric": "size.tests.loc",
+      "old": 1456789,
+      "new": 1623001,
+      "to": 1623001,
+      "reason": "measurement-scope fix: include non-.aln test sources (.mjs/.js/.cjs/.ts/.mts/.cts/.c/.h/.cu/.cuh/.cpp/.cc/.hpp/.metal/.m/.mm/.swift/.java/.kt/.rs/.go/.S/.py/.sh) alongside .aln, paired with strict +0 size.tests_non_aln.loc=135985 freeze",
+      "approver": "maintainer"
     }
   ],
   "goals": {
@@ -602,7 +611,8 @@
     "size.richards_o2_x64.bytes": 136360,
     "size.rt_templates.bytes": 1420000,
     "size.src.loc": 530000,
-    "size.tests.loc": 1456789,
+    "size.tests.loc": 1623001,
+    "size.tests_non_aln.loc": 135985,
     "size.tools.loc": 487454,
     "size.tools_non_aln.loc": 38002
   },

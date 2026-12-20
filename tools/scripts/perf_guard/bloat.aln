@@ -236,10 +236,47 @@
           (sum-dirs-stats (cdr dirs) aln-only (fx+ loc (at r 1)) (fx+ byt (at r 2)))
           r))))
 
-  ;; Scans total .aln LOC under root/tests (pruning build/.git); returns #(ok_bool loc err_msg).
+  ;; True when a tests/ file is a non-.aln source/script file tracked by size.tests.loc and size.tests_non_aln.loc.
+  ;; Excludes lowercase `.s` (gitignored compiler scratch assembly in .gitignore) while keeping hand-written `.S`.
+  (def- tests-non-aln-p ((path str)) -> bool
+    (has-any-sfx-p path
+                   (list ".mjs" ".js" ".cjs" ".ts" ".mts" ".cts" ".c" ".h" ".cu" ".cuh"
+                         ".cpp" ".cc" ".hpp" ".metal" ".m" ".mm" ".swift" ".java" ".kt"
+                         ".rs" ".go" ".S" ".py" ".sh")))
+
+  ;; Counts total test source LOC (.aln + non-.aln extensions in tests-non-aln-p) and non-.aln test LOC under tests/
+  ;; in one pass. Fails closed on symlinks/non-regular entries before extension filtering.
+  ;; Returns #(ok_bool total_loc non_aln_loc err_msg).
+  (def- scan-tests-paths ((paths (list str)) (tot i64) (non-aln i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (vec t tot non-aln "")
+      (let* ((p (car paths))
+             (lr (lstat-raw p)))
+        (cond
+          ((not (eq (at lr 0) 'ok))
+           (vec nil -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+          ((not (pgf/lstat-reg-p (at lr 1)))
+           (vec nil -1 -1 (cat "not a regular file: " p)))
+          ((s/ends-with p ".aln")
+           (let ((rr (read-verified-reg p (at lr 1))))
+             (if (at rr 0)
+               (scan-tests-paths (cdr paths) (fx+ tot (pgf/count-lines (at rr 1) 0 0)) non-aln)
+               (vec nil -1 -1 (at rr 2)))))
+          ((tests-non-aln-p p)
+           (let ((rr (read-verified-reg p (at lr 1))))
+             (if (at rr 0)
+               (let ((n (pgf/count-lines (at rr 1) 0 0)))
+                 (scan-tests-paths (cdr paths) (fx+ tot n) (fx+ non-aln n)))
+               (vec nil -1 -1 (at rr 2)))))
+          (t (scan-tests-paths (cdr paths) tot non-aln))))))
+
+  ;; Scans all-language test source LOC and non-.aln test LOC under root/tests (pruning build/.git/__pycache__).
+  ;; Returns #(ok_bool total_loc non_aln_loc err_msg).
   (def scan-tests-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((r (scan-dir-source-stats (cat root "/tests") t)))
-      (vec (at r 0) (at r 1) (at r 3))))
+    (let ((fr (find-pruned-files (cat root "/tests") nil)))
+      (if (at fr 0)
+        (scan-tests-paths (at fr 1) 0 0)
+        (vec nil -1 -1 (at fr 2)))))
 
   ;; ===========================================================================
   ;; Streaming O(N) ISO C11 Phase 1+2+3 `#include "..."` extractor
@@ -717,6 +754,13 @@
   ;; Unified repo-wide component bloat collector
   ;; ===========================================================================
 
+  ;; Records non-negative metric id -> val into map m when ok and val >= 0 (for burn-down rails that approach 0).
+  (def- record-nonneg-stat ((ok bool) (id str) (val i64) (err str) (m any) (errs (list str))) -> (vec any)
+    (cond
+      ((and ok (fx>= val 0)) (vec (put m id val) errs))
+      ((not ok) (vec m (cons (cat id ": " err) errs)))
+      (t (vec m (cons (cat id ": negative metric value") errs)))))
+
   ;; Records positive metric id -> val into map m when ok and val > 0, else prepends err to errs.
   (def- record-pos-stat ((ok bool) (id str) (val i64) (err str) (m any) (errs (list str))) -> (vec any)
     (cond
@@ -757,7 +801,7 @@
                                        nil 0 0)))
           (record-pos-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
 
-  ;; Collects all 19 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics.
+  ;; Collects all 24 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics.
   ;; Returns #(samples_map errs_list). Reuses tools_loc and lib_recs from check-file-caps with zero extra I/O on lib/tools.
   (def collect-repo-bloat ((root str) (tools-loc i64) (lib-recs (list any))) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((r-lib (if (pairp lib-recs)
@@ -768,8 +812,9 @@
                       ((fx< tools-loc 0) r-lib)
                       (t (vec (at r-lib 0) (cons "size.tools.loc: no tools/*.aln files found" (at r-lib 1))))))
            (rt-tn (scan-tools-non-aln-loc root))
-           (r0 (record-pos-stat (at rt-tn 0) "size.tools_non_aln.loc" (at rt-tn 1) (at rt-tn 2) (at r-tools 0) (at r-tools 1)))
+           (r0 (record-nonneg-stat (at rt-tn 0) "size.tools_non_aln.loc" (at rt-tn 1) (at rt-tn 2) (at r-tools 0) (at r-tools 1)))
            (rt-tests (scan-tests-loc root))
-           (r1 (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 2) (at r0 0) (at r0 1)))
+           (r1a (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 3) (at r0 0) (at r0 1)))
+           (r1 (record-nonneg-stat (at rt-tests 0) "size.tests_non_aln.loc" (at rt-tests 2) (at rt-tests 3) (at r1a 0) (at r1a 1)))
            (r-ext (collect-ext-bloat root (at r1 0) (at r1 1))))
       (vec (at r-ext 0) (reverse (at r-ext 1))))))

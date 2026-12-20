@@ -544,6 +544,16 @@
                    " vs "
                    (if (get hr "pc-lib-os-solo") "solo" "legacy/parallel")
                    "); regenerate baseline on v3.0.8+ for comparable pc_lib_os RSS")))
+        ((and (has (get br "vals") "size.tests.loc")
+              (has (get hr "vals") "size.tests.loc")
+              (not (equal (has (get br "vals") "size.tests_non_aln.loc")
+                          (has (get hr "vals") "size.tests_non_aln.loc"))))
+         (vec 2 nil nil nil nil nil
+              (cat "compare-reports: incompatible size.tests.loc scope ("
+                   (if (has (get br "vals") "size.tests_non_aln.loc") "multi-language" "legacy .aln-only")
+                   " vs "
+                   (if (has (get hr "vals") "size.tests_non_aln.loc") "multi-language" "legacy .aln-only")
+                   "); regenerate baseline on current Perf-Guard for comparable size.tests.loc")))
         (t (let* ((bm (get br "vals"))
                   (hm (get hr "vals"))
                   (both-perf (and (get br "perf") (get hr "perf")))
