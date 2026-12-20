@@ -2843,3 +2843,157 @@
 (def xa-air-opt-l-lut-small-p (bids (blocks vec) (acc i64) (lim i64)) -> bool
   (cond ((fx> acc lim) nil) ((null bids) t)
         (t (xa-air-opt-l-lut-small-p (cdr bids) blocks (fx+ acc (vec-len (xa-air-blk-insts (vec-ref blocks (car bids))))) lim))))
+
+;; Records normalized root of variable `v` in `acc` (or `'overflow` if `root-base` hits the 64-hop limit).
+(def- xa-air-opt-licm-used-put (v amap valtbl blocks acc)
+  (let ((rt (xa-air-opt-licm-root-base v amap valtbl blocks 0)))
+    (cond
+      ((null rt) (put acc 'overflow t))
+      ((has acc rt) acc)
+      (t (put acc rt t)))))
+
+;; Walks operand list `args` and deferred continuation lists `stk` under budget `orem` without list copying.
+;; Records normalized var roots in `acc` and, when `blkidx` is non-null, enqueues non-loop targets onto `wl`/`vis`.
+(def- xa-air-opt-licm-used-ops (args stk blkidx body wl vis amap valtbl blocks acc (orem i64))
+  (cond
+    ((has acc 'overflow) (list acc wl vis 0))
+    ((null args)
+     (if (null stk)
+       (list acc wl vis orem)
+       (xa-air-opt-licm-used-ops (car stk) (cdr stk) blkidx body wl vis amap valtbl blocks acc orem)))
+    ((fx<= orem 0) (list (put acc 'overflow t) wl vis 0))
+    (t
+     (let ((a (car args)) (rest (cdr args)) (rem1 (fx- orem 1)))
+       (cond
+         ((xa-air-opt-licm-var-p a)
+          (xa-air-opt-licm-used-ops rest stk blkidx body wl vis amap valtbl blocks
+            (xa-air-opt-licm-used-put (nth 1 a) amap valtbl blocks acc) rem1))
+         ((and (pairp a) (eq (car a) 'blk-ref))
+          (let* ((bid (if (null blkidx) nil (get blkidx (nth 1 a))))
+                 (add (and (not (null bid)) (not (has body bid)) (not (has vis bid))))
+                 (wl1 (if add (cons bid wl) wl))
+                 (vis1 (if add (put vis bid t) vis))
+                 (ea (nth 2 a)))
+            (if (null ea)
+              (xa-air-opt-licm-used-ops rest stk blkidx body wl1 vis1 amap valtbl blocks acc rem1)
+              (xa-air-opt-licm-used-ops ea (if (null rest) stk (cons rest stk)) blkidx body wl1 vis1 amap valtbl blocks acc rem1))))
+         ((and (pairp a) (eq (car a) 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref))
+          (let* ((br (nth 2 a))
+                 (bid (if (null blkidx) nil (get blkidx (nth 1 br))))
+                 (add (and (not (null bid)) (not (has body bid)) (not (has vis bid))))
+                 (wl1 (if add (cons bid wl) wl))
+                 (vis1 (if add (put vis bid t) vis))
+                 (ea (nth 2 br)))
+            (if (null ea)
+              (xa-air-opt-licm-used-ops rest stk blkidx body wl1 vis1 amap valtbl blocks acc rem1)
+              (xa-air-opt-licm-used-ops ea (if (null rest) stk (cons rest stk)) blkidx body wl1 vis1 amap valtbl blocks acc rem1))))
+         (t (xa-air-opt-licm-used-ops rest stk blkidx body wl vis amap valtbl blocks acc rem1)))))))
+
+;; Records normalized roots of operands read by `insts[i..n)` into `acc` under budget `orem`, returning `(cons acc orem)`.
+(def- xa-air-opt-licm-used-insts ((insts vec) (i i64) (n i64) amap valtbl blocks acc (orem i64))
+  (if (or (fx>= i n) (has acc 'overflow))
+    (cons acc orem)
+    (let* ((ins (vec-ref insts i))
+           (r (xa-air-opt-licm-used-ops (xa-air-inst-args ins) nil nil nil nil nil amap valtbl blocks acc orem)))
+      (xa-air-opt-licm-used-insts insts (fx+ i 1) n amap valtbl blocks (nth 0 r) (nth 3 r)))))
+
+;; Enqueues non-loop successors `ss` not yet in `vis` under budget `orem`, returning `(list wl vis orem)` or nil on overflow.
+(def- xa-air-opt-licm-push-post (ss body wl vis (orem i64))
+  (cond
+    ((null ss) (list wl vis orem))
+    ((fx<= orem 0) nil)
+    ((or (has body (car ss)) (has vis (car ss))) (xa-air-opt-licm-push-post (cdr ss) body wl vis (fx- orem 1)))
+    (t (xa-air-opt-licm-push-post (cdr ss) body (cons (car ss) wl) (put vis (car ss) t) (fx- orem 1)))))
+
+;; Scans post-loop reachable blocks from `wl` up to `brem` blocks / `irem` insts / `orem` operands/edges, returning `(cons acc orem)`.
+(def- xa-air-opt-licm-post-bfs (wl vis body bm blocks blkidx amap valtbl acc (brem i64) (irem i64) (orem i64))
+  (cond
+    ((or (null wl) (has acc 'overflow)) (cons acc orem))
+    ((fx<= brem 0) (cons (put acc 'overflow t) 0))
+    (t
+     (let* ((eb (car wl)) (blk (vec-ref blocks eb)) (iv (get bm eb)) (ni (vec-len iv)))
+       (if (fx> ni irem)
+         (cons (put acc 'overflow t) 0)
+         (let* ((tm (xa-air-blk-term blk))
+                (r1 (xa-air-opt-licm-used-insts iv 0 ni amap valtbl blocks acc orem))
+                (acc1 (car r1)) (or1 (cdr r1)))
+           (cond
+             ((has acc1 'overflow) (cons acc1 0))
+             ((null tm)
+              (xa-air-opt-licm-post-bfs (cdr wl) vis body bm blocks blkidx amap valtbl acc1 (fx- brem 1) (fx- irem ni) or1))
+             (t
+              (let ((r2 (xa-air-opt-licm-used-ops (xa-air-term-args tm) nil blkidx body (cdr wl) vis amap valtbl blocks acc1 or1)))
+                (xa-air-opt-licm-post-bfs (nth 1 r2) (nth 2 r2) body bm blocks blkidx amap valtbl (nth 0 r2)
+                  (fx- brem 1) (fx- irem ni) (nth 3 r2)))))))))))
+
+;; Collects normalized staying read-before-def roots of body blocks `bids` and seeds post-loop exit worklist under budget `orem`.
+(def- xa-air-opt-licm-used-body (bids sums body amap valtbl blocks wl vis acc (orem i64))
+  (if (or (null bids) (has acc 'overflow))
+    (list wl vis acc orem)
+    (let ((s (get sums (car bids))))
+      (if (null s)
+        (xa-air-opt-licm-used-body (cdr bids) sums body amap valtbl blocks wl vis acc orem)
+        (let* ((u (vec-ref s 0)) (ul (if (null u) 0 (map-len u))))
+          (if (fx> ul orem)
+            (list wl vis (put acc 'overflow t) 0)
+            (let ((acc1 (if (fx= ul 0) acc
+                          (map-fold (lambda (d k _v) (if (has d 'overflow) d (xa-air-opt-licm-used-put k amap valtbl blocks d))) acc u))))
+              (if (has acc1 'overflow)
+                (list wl vis acc1 0)
+                (let ((nx (xa-air-opt-licm-push-post (vec-ref s 3) body wl vis (fx- orem ul))))
+                  (if (null nx)
+                    (list wl vis (put acc1 'overflow t) 0)
+                    (xa-air-opt-licm-used-body (cdr bids) sums body amap valtbl blocks (nth 0 nx) (nth 1 nx) acc1 (nth 2 nx))))))))))))
+
+;; True when `us` contains at least one optional GP/raw-GP `l.load` candidate eligible for dead-base exemption.
+(def- xa-air-opt-licm-has-db-cand-p (us opt valtbl) -> bool
+  (if (null us)
+    nil
+    (let* ((ins (car us)) (dn (nth 0 (car (xa-air-inst-dsts ins))))
+           (as (xa-air-inst-args ins)) (dc (xa-air-opt-licm-var-rclass dn valtbl)))
+      (if (and (has opt dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.load")
+               (or (eq dc 'gp) (eq dc 'rgp))
+               (pairp as) (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as)))
+        t
+        (xa-air-opt-licm-has-db-cand-p (cdr us) opt valtbl)))))
+
+;; Removes optional GP `l.load` instructions whose root base has zero remaining body/post-loop/sibling uses.
+(def- xa-air-opt-licm-exempt-loop (us opt used own amap valtbl blocks raw-lim)
+  (if (or (null us) (fx= (map-len opt) 0))
+    opt
+    (let* ((ins (car us)) (dn (nth 0 (car (xa-air-inst-dsts ins)))) (as (xa-air-inst-args ins))
+           (dc (xa-air-opt-licm-var-rclass dn valtbl))
+           (ex (and (has opt dn)
+                    (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.load")
+                    (or (eq dc 'gp) (eq dc 'rgp))
+                    (pairp as) (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as))
+                    (let* ((br (nth 1 (nth 1 as)))
+                           (rt (xa-air-opt-licm-root-base br amap valtbl blocks 0)))
+                      (and (not (null rt)) (not (has used rt)) (equal (get own rt) dn)
+                           (not (and raw-lim (eq dc 'rgp)
+                                     (or (eq (xa-air-opt-licm-var-rclass br valtbl) 'gp)
+                                         (eq (xa-air-opt-licm-var-rclass rt valtbl) 'gp)))))))))
+      (xa-air-opt-licm-exempt-loop (cdr us) (if ex (del opt dn) opt) used own amap valtbl blocks raw-lim))))
+
+;; Exempts optional GP `l.load` hoists whose base register dies before the loop (net GP pressure delta <= 0).
+(def xa-air-opt-licm-exempt-dead-base (us opt bids sums bm (cx vec) amap raw-lim)
+  (let ((valtbl (vec-ref cx 3)))
+    (if (not (xa-air-opt-licm-has-db-cand-p us opt valtbl))
+      opt
+      (let* ((body (vec-ref cx 0)) (ps (vec-ref cx 2)) (blocks (vec-ref cx 4)) (blkidx (vec-ref cx 9))
+             (st (xa-air-opt-licm-used-body bids sums body amap valtbl blocks nil (map) (map) 1024))
+             (r1 (xa-air-opt-licm-post-bfs (nth 0 st) (nth 1 st) body bm blocks blkidx amap valtbl (nth 2 st) 64 512 (nth 3 st)))
+             (u1 (car r1)) (or1 (cdr r1)) (pl (map-len ps))
+             (used (cond
+                     ((or (has u1 'overflow) (fx= pl 0)) u1)
+                     ((fx> pl or1) (put u1 'overflow t))
+                     (t (map-fold (lambda (d _k v)
+                                    (if (or (has d 'overflow) (not (xa-air-opt-licm-var-p v))) d
+                                      (xa-air-opt-licm-used-put (nth 1 v) amap valtbl blocks d)))
+                                  u1 ps)))))
+        (if (has used 'overflow)
+          opt
+          (let ((own (xa-air-opt-licm-hoist-owners us amap valtbl blocks (map))))
+            (if (has own 'overflow)
+              opt
+              (xa-air-opt-licm-exempt-loop us opt used own amap valtbl blocks raw-lim))))))))

@@ -2039,34 +2039,44 @@
      (xa-air-opt-licm-small-hot-loop (cdr bids) bm blocks nb ni (fx+ tot 1)))
     (t (xa-air-opt-licm-small-hot-loop (cdr bids) bm blocks (fx+ nb 1) (fx+ ni (vec-len (get bm (car bids)))) (fx+ tot 1)))))
 
-;; Records zero-cost `l.val.bits` and `l.fix.word` copy aliases of one block's staying instructions into `amap`.
-(def- xa-air-opt-licm-alias-insts ((insts vec) (i i64) (n i64) hs amap)
+;; Source SSA variable of a zero-cost value alias (`h.refine`, `l.copy`, `l.fix.word`, `l.ptr.to.i64`, `l.i64.to.ptr`,
+;; and when `allow-vb-p` is true, `l.val.bits`), or nil.
+(def xa-air-opt-licm-alias-src (ins allow-vb-p)
+  (let ((args (xa-air-inst-args ins))
+        (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+    (if (and (pairp args) (xa-air-opt-licm-var-p (car args))
+             (or (equal op "h.refine")
+                 (and (null (cdr args))
+                      (or (and allow-vb-p (equal op "l.val.bits"))
+                          (equal op "l.fix.word") (equal op "l.copy")
+                          (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr")))))
+      (nth 1 (car args))
+      nil)))
+
+;; Records zero-cost value aliases of staying instructions in `insts[i..n)` into `amap`.
+(def- xa-air-opt-licm-alias-insts ((insts vec) (i i64) (n i64) hs amap allow-vb-p)
   (if (fx>= i n)
     amap
     (let* ((ins (vec-ref insts i))
            (dsts (xa-air-inst-dsts ins))
-           (args (xa-air-inst-args ins))
-           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-           (ok (and (not (xa-air-opt-licm-moved-p ins hs))
-                    (pairp dsts) (null (cdr dsts))
-                    (or (equal op "l.val.bits") (equal op "l.fix.word"))
-                    (pairp args) (null (cdr args)) (xa-air-opt-licm-var-p (car args)))))
-      (if (not ok)
-        (xa-air-opt-licm-alias-insts insts (fx+ i 1) n hs amap)
-        (let ((dn (nth 0 (car dsts)))
-              (sn (nth 1 (car args))))
-          (xa-air-opt-licm-alias-insts insts (fx+ i 1) n hs
-            (if (or (equal dn sn) (has amap dn)) amap (put amap dn (list 'var sn)))))))))
+           (sn (if (and (not (xa-air-opt-licm-moved-p ins hs)) (pairp dsts) (null (cdr dsts)))
+                 (xa-air-opt-licm-alias-src ins allow-vb-p)
+                 nil))
+           (dn (if (null sn) nil (nth 0 (car dsts)))))
+      (xa-air-opt-licm-alias-insts insts (fx+ i 1) n hs
+        (if (or (null sn) (equal dn sn) (has amap dn)) amap (put amap dn (list 'var sn)))
+        allow-vb-p))))
 
-;; Builds a pressure-estimation alias map layering zero-cost `val.bits`/`fix.word` copies onto `msub`.
-(def xa-air-opt-licm-alias-map (bids bm blocks hs msub)
+;; Builds a pressure-estimation alias map layering zero-cost value aliases onto `msub`.
+(def xa-air-opt-licm-alias-map (bids bm blocks hs msub allow-vb-p)
   (if (null bids)
     msub
     (let ((b (car bids)))
       (xa-air-opt-licm-alias-map (cdr bids) bm blocks hs
         (if (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")
           msub
-          (let ((iv (get bm b))) (xa-air-opt-licm-alias-insts iv 0 (vec-len iv) hs msub)))))))
+          (let ((iv (get bm b))) (xa-air-opt-licm-alias-insts iv 0 (vec-len iv) hs msub allow-vb-p)))
+        allow-vb-p))))
 
 ;; True when any instruction in `insts[i..n)` reads SSA variable `dn` (resolved through `msub`).
 (def- xa-air-opt-licm-insts-read-p ((insts vec) (i i64) (n i64) dn msub) -> bool
@@ -2099,8 +2109,9 @@
            (xa-air-opt-licm-use-blks dn (cdr bids) bm blocks msub (if hit (fx+ cnt 1) cnt))))))))
 
 ;; Promotes optional length loads that either merge >= 2 duplicate loads or are already live across >= 3 non-cold blocks.
+;; Skips the body scan on `'wasm`, where budget victim-dropping is bypassed.
 (def xa-air-opt-licm-trim-opt (us groups subst opt bids bm cx)
-  (if (fx= (map-len opt) 0)
+  (if (or (fx= (map-len opt) 0) (and (fx> (vec-len cx) 15) (eq (vec-ref cx 15) 'wasm)))
     opt
     (xa-air-opt-licm-trim-opt-loop us groups (xa-air-opt-licm-merge-subst subst (vec-ref cx 8)) opt bids bm (vec-ref cx 4))))
 
