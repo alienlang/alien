@@ -173,18 +173,10 @@ void s1_vm_free(void *p) {
     free(c);
 }
 
-static int setup_long_mode(int vcpu_fd, uint8_t *ram, uint64_t entry) {
-    enum { PML4 = 0x2000, PDPT = 0x3000, PD = 0x4000 };
-    memset(ram + PML4, 0, 0x4000);
-    ((uint64_t *)(ram + PML4))[0] = PDPT | 3ULL;
-    ((uint64_t *)(ram + PDPT))[0] = PD | 3ULL;
-    ((uint64_t *)(ram + PDPT))[3] = (PD + 0x1000ULL) | 3ULL;
-    ((uint64_t *)(ram + PD))[0] = 0x000000ULL | 0x83ULL;
-    ((uint64_t *)(ram + PD))[1] = 0x200000ULL | 0x83ULL;
-    ((uint64_t *)(ram + PD + 0x1000))[502] = 0xFEC00000ULL | 0x9BULL;
+static int setup_long_mode(int vcpu_fd, uint64_t entry) {
     struct kvm_sregs sregs;
     if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) < 0) return -1;
-    sregs.cr3 = PML4; sregs.cr4 = (1ULL << 5);
+    sregs.cr3 = 0x2000ULL; sregs.cr4 = (1ULL << 5);
     sregs.cr0 = (1ULL << 0) | (1ULL << 4) | (1ULL << 31);
     sregs.efer = (1ULL << 8) | (1ULL << 10);
     struct kvm_segment cs = {.limit = 0xFFFFFFFFu, .selector = 0x08, .type = 11, .present = 1, .s = 1, .l = 1, .g = 1};
@@ -205,7 +197,7 @@ int s1_vm_run_and_free(void *p, int kvm_fd, uint64_t entry, uint8_t *serial_out,
     int vcpu_fd = ioctl(vm_fd, KVM_CREATE_VCPU, 0);
     int run_sz = (vcpu_fd >= 0) ? ioctl(kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0) : -1;
     struct kvm_run *run = (run_sz > 0) ? mmap(NULL, (size_t)run_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu_fd, 0) : MAP_FAILED;
-    if (vcpu_fd < 0 || run_sz <= 0 || run == MAP_FAILED || setup_long_mode(vcpu_fd, ram, entry) != 0) {
+    if (vcpu_fd < 0 || run_sz <= 0 || run == MAP_FAILED || setup_long_mode(vcpu_fd, entry) != 0) {
         if (run != MAP_FAILED && run_sz > 0) munmap(run, (size_t)run_sz);
         if (vcpu_fd >= 0) close(vcpu_fd);
         munmap(ram, GUEST_RAM_SIZE); close(vm_fd); return -1;

@@ -346,9 +346,8 @@
         (xa-hal-aux-prov-loop (cdr names) tgt-b tgt-lbls ref-b ref-lbls mir-m vbase
           (cat acc name " " mir-hex " " ref-hex " " tgt-hex " BYTE_EQ=1\n"))))))
 
-;; Compiles all 73 unpriv unified_a64 OS auxiliary leaves on AArch64 + x86-64 in one bound pass per arch,
-;; runs --strict-unpriv MIR verification on the exact encoded IRs, audits 0 svc/FP words, checks
-;; per-symbol MIR + shifted-ELF SHA-256 provenance, and returns `(a64-asm-fragment . x64-asm-fragment)`.
+;; Compiles all unpriv unified_a64 OS auxiliary leaves on AArch64 + x86-64 in one bound pass per arch,
+;; verifies --strict-unpriv MIR + 0 svc/FP + SHA-256 provenance, and returns `(a64-asm . x64-asm)`.
 (def xa-a64-os-aux-emit (work) (!fs-rw !exec)
   (let* ((src (xa-hal-load-os-aux-src))
          (rt (xa-air-rt-s-expand-mod src))
@@ -408,8 +407,54 @@
             (cat ".balign 16\nx64_os_aux_leaves:\n"
                  ".incbin \"x64_os_aux_leaves.elf\"," (str (- x-base 4194304)) "," (str x-sz) "\n")))))
 
+;; Decodes one ASCII hex character byte to 0..15; fails closed on invalid input.
+(def- xa-hal-hex-nib (b)
+  (cond
+    ((and (>= b 48) (<= b 57)) (- b 48))
+    ((and (>= b 97) (<= b 102)) (- b 87))
+    ((and (>= b 65) (<= b 70)) (- b 55))
+    (t (error (cat "Invalid hex nibble in a64_os_keys_rodata.aln: " (str b))))))
+
+;; Decodes hex string hs into raw bytes appended to !strbuf sb.
+(def- xa-hal-hex-decode (hs i n sb)
+  (if (>= i n) sb
+    (let* ((hi (xa-hal-hex-nib (byte hs i)))
+           (lo (xa-hal-hex-nib (byte hs (+ i 1)))))
+      (xa-hal-hex-decode hs (+ i 2) n (strbuf-push-byte! sb (+ (* hi 16) lo))))))
+
+;; Appends a list of hex chunk strings into !strbuf sb in O(n) time.
+(def- xa-hal-join-strs (xs sb)
+  (if (null xs) (strbuf-to-str sb)
+    (xa-hal-join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+;; Builds raw key bytes and .rodata .globl/.set directives from a64_os_keys_rodata.aln.
+(def- xa-hal-keys-loop (entries sb off asm-acc is-a64)
+  (if (null entries)
+    (cons (strbuf-to-str sb) asm-acc)
+    (let* ((ent (car entries))
+           (sym (car ent))
+           (hex (xa-hal-join-strs (cdr ent) (strbuf-new 4096)))
+           (nbytes (/ (len hex) 2))
+           (sb2 (xa-hal-hex-decode hex 0 (len hex) sb))
+           (ty (if is-a64 (cat ".type " sym ", %object\n.size " sym ", " (str nbytes) "\n") "")))
+      (xa-hal-keys-loop (cdr entries) sb2 (+ off nbytes)
+        (cat asm-acc ".globl " sym "\n" ty ".set " sym ", a64_os_keys_rodata+" (str off) "\n")
+        is-a64))))
+
+;; Writes <work>/a64_os_keys.bin and returns (a64-rodata-asm . x64-rodata-asm).
+(def xa-hal-emit-keys-rodata (work) !fs-rw
+  (let* ((p "examples/alien_os/unified_a64/")
+         (entries (car (parse-lisp (read-file (cat p "a64_os_keys_rodata.aln")))))
+         (a64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" t))
+         (x64-r (xa-hal-keys-loop entries (strbuf-new 2048) 0 "" nil))
+         (bin (car a64-r))
+         (head (cat ".section .rodata,\"a\",@progbits\n.balign 8\na64_os_keys_rodata:\n"
+                    ".incbin \"a64_os_keys.bin\",0," (str (len bin)) "\n")))
+    (write-file (cat work "/a64_os_keys.bin") bin)
+    (cons (cat head (cdr a64-r)) (cat head (cdr x64-r)))))
+
 ;; Compiles the 8 unpriv leaves for x86-64 and emits x64_hal_leaves.elf, x64_hal_leaves.S, and MIR dump.
-(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm) !fs-rw
+(def xa-a64-hal-emit-x64-unpriv (work unpriv-routines unpriv-names x64-aux-asm x64-keys-asm) !fs-rw
   (let* ((x64-m0 (xa-os-s-lower-and-verify unpriv-routines "x86-64"))
          (x64-opt (xa-air-opt-l-mod x64-m0))
          (x64-lm (if (xa-air-err-p x64-opt) (error (cdr x64-opt)) (cdr x64-opt)))
@@ -431,9 +476,10 @@
              (cat ".section .text,\"ax\",@progbits\nx64_hal_leaves:\n"
                   ".incbin \"x64_hal_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"))
            x64-aux-asm
+           x64-keys-asm
            ".section .note.GNU-stack,\"\",@progbits\n"))))
 
-;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv) plus 73 OS auxiliary leaves, dumps MIRs,
+;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv) plus all OS auxiliary leaves, dumps MIRs,
 ;; builds a64_hal_runner, x64_hal_leaves.S, and Tier-2 a64_hal_leaves.S, and checks byte provenance.
 (def xa-a64-hal-emit-all (work) (!fs-rw !exec)
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
@@ -462,12 +508,13 @@
          (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
          (oob-off (- oob-va 4194304))
          (t2-sz (nth 2 t2-elf))
-         (aux-asm (xa-a64-os-aux-emit work)))
+         (aux-asm (xa-a64-os-aux-emit work))
+         (keys-asm (xa-hal-emit-keys-rodata work)))
     (xa-dump-air-a64-s-mir-to unpriv-src (cat work "/hal_unpriv.a64.airdump"))
     (xa-dump-air-a64-s-mir-to priv-src (cat work "/hal_priv.a64.airdump"))
     (xa-hal-dump-priv-each work priv-src)
     (xa-dump-air-a64-s-mir-to all-src (cat work "/hal_all.a64.airdump"))
-    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm))
+    (xa-a64-hal-emit-x64-unpriv work unpriv-rt unpriv-names (cdr aux-asm) (cdr keys-asm))
     (xa-write-elf-raw (cat work "/a64_hal_runner") (cons (nth 2 runner-elf) (nth 0 runner-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
     (xa-write-elf-raw (cat work "/a64_hal_ref.elf") (cons (nth 2 ref-elf) (nth 0 ref-elf)))
@@ -480,6 +527,7 @@
            ".incbin \"a64_hal_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
            (xa-hal-a64-asm-syms all-names "a64_hal_leaves" (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
            (car aux-asm)
+           (car keys-asm)
            ".section .note.GNU-stack,\"\",@progbits\n"))
     (let* ((t2-b (read-file (cat work "/a64_hal_leaves.elf")))
            (ref-b (read-file (cat work "/a64_hal_ref.elf")))

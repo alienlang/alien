@@ -408,10 +408,7 @@
                        "examples/alien_os/unified_a64/a64_elf_linker.aln"
                        "--mode" "el0" "-o" u-elf
                        shim-o aln-o
-                       (cat u-dir "/user_a64_init.c.o")
-                       (cat u-dir "/user_a64_blk.c.o")
                        (cat u-dir "/user_a64_files.c.o")
-                       (cat u-dir "/user_a64_nic.c.o")
                        uleaf-o pq-o) "")))
     (if (not (fx= (at r-ld 0) 0))
       (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
@@ -455,8 +452,7 @@
                             "--file" "examples/alien_os/unified_a64/user_a64_unit_test.aln") "")))
         (if (not (fx= (at r-aln 0) 0))
           (progn (print-err (cat "FAIL compile user_a64_unit_test.aln:\n" (at r-aln 1) (at r-aln 2))) 1)
-          (let* ((srcs (list "user_a64_unit_shim.c" "user_a64_init.c" "user_a64_blk.c"
-                             "user_a64_files.c" "user_a64_nic.c"))
+          (let* ((srcs (list "user_a64_unit_shim.c" "user_a64_files.c"))
                  (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
             (if (not (fx= rc-cc 0))
               rc-cc

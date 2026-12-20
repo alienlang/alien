@@ -354,27 +354,205 @@
               (put-u64! out 40 pf)
               (return 1))))))))
 
-;; Zeroes 4 KiB EL0 backing page dst_pg and copies intersecting ELF segment bytes per meta[32]=(foff,vaddr,filesz,pg).
-(def aos_a64_elf_copy_page ((dst_pg (slice u8 mut)) (elf (slice u8)) (meta (slice u8))) -> i64
-  (if (or (< (len dst_pg) 4096) (< (len meta) 32)) (return -1))
-  (let ((z i64 0))
-    (while (< z 4096)
-      (put-u64! dst_pg z 0)
-      (set! z (+ z 8))))
-  (let* ((foff i64 (load-u64 meta 0))
-         (vaddr i64 (load-u64 meta 8))
-         (filesz i64 (load-u64 meta 16))
-         (pg i64 (load-u64 meta 24))
-         (seg_end i64 (+ vaddr filesz))
-         (copy_lo i64 (if (> pg vaddr) pg vaddr))
-         (copy_hi i64 (if (< (+ pg 4096) seg_end) (+ pg 4096) seg_end)))
-    (if (> copy_hi copy_lo)
-      (let ((cnt i64 (- copy_hi copy_lo))
-            (doff i64 (- copy_lo pg))
-            (soff i64 (+ foff (- copy_lo vaddr)))
-            (i i64 0))
-        (if (or (< soff 0) (> (+ soff cnt) (len elf)) (> (+ doff cnt) 4096)) (return -1))
-        (while (< i cnt)
-          (put! dst_pg (+ doff i) (at elf (+ soff i)))
-          (set! i (+ i 1)))))
+;; Validates [rel_off, rel_off + len) within slot_cap and writes [sec_lo, sec_hi] to out[16].
+;; Returns 1 if valid, 0 if out-of-bounds or overflow.
+(def aos_a64_slot_read_plan ((slot_cap i64) (rel_off i64) (rlen i64) (out (slice u8 mut))) -> i64
+  (if (or (< (len out) 16) (< slot_cap 0) (< rel_off 0) (< rlen 0)) (return 0))
+  (if (or (> rel_off slot_cap) (> rlen (- slot_cap rel_off))) (return 0))
+  (let* ((end_rel i64 (+ rel_off rlen))
+         (sec_lo i64 (shr rel_off 9))
+         (sec_hi i64 (shr (+ end_rel 511) 9)))
+    (if (> (shl sec_hi 9) slot_cap) (return 0))
+    (put-u64! out 0 sec_lo)
+    (put-u64! out 8 sec_hi)
+    (return 1)))
+
+;; Incremental AOSSLOT1 frame20 builder: step 1 copies magic+n1, step 2 stores n2, step 3 stores n3.
+;; Returns field value (n1/n2/0) if in bounds, else -1.
+(def aos_a64_slot_frame20_step ((f20 (slice u8 mut)) (src (slice u8)) (step i64) (off i64)) -> i64
+  (if (< (len f20) 20) (return -1))
+  (if (= step 1)
+    (progn
+      (if (< (len src) 12) (return -1))
+      (let ((i i64 0))
+        (while (< i 8) (put! f20 i (at src i)) (set! i (+ i 1))))
+      (let ((n1 i64 (load-u32 src 8)))
+        (put-u32! f20 8 n1)
+        (put-u32! f20 12 0)
+        (put-u32! f20 16 0)
+        (return (if (and (> n1 0) (<= n1 65536)) n1 -1)))))
+  (if (or (< off 0) (> (+ off 4) (len src))) (return -1))
+  (let ((v i64 (load-u32 src off)))
+    (if (= step 2)
+      (progn
+        (put-u32! f20 12 v)
+        (return (if (and (> v 0) (<= v 54481)) v -1))))
+    (if (= step 3)
+      (progn
+        (put-u32! f20 16 v)
+        (return (if (= v 0) 0 -1))))
+    (return -1)))
+
+;; Checks AOSA1 bundle exact size (4 + aosa1_len + ent_sz == blen) and unique dom_id bit in seen_mask.
+;; Updates meta[0]=seen_mask | (1<<dom_rc); returns 0 ok, -35 bad size, -36 duplicate/invalid dom.
+(def aos_a64_aosa1_check_dup ((dom_rc i64) (aosa1_len i64) (ent_sz i64) (blen i64) (meta (slice u8 mut))) -> i64
+  (if (< (len meta) 8) (return -35))
+  (if (!= (+ (+ 4 aosa1_len) ent_sz) blen) (return -35))
+  (if (or (< dom_rc 0) (>= dom_rc 64)) (return -36))
+  (let ((seen i64 (load-u64 meta 0))
+        (bit i64 (shl 1 dom_rc)))
+    (if (!= (bit-and seen bit) 0) (return -36))
+    (put-u64! meta 0 (bit-or seen bit))
     (return 0)))
+
+;; Prepares one SIG-HYBRID-1 SigBlock entry: advances ordinal, classifies key, and packs pksig[96] + pq_msg_sig[3353].
+;; keys[96] = ED_PK(32)||REL_KID(32)||PLAT_KID(32); io[3505] in=[idx,prev_ord,stmt(40)] out=[ord,cls,pksig(96),pq(3353)].
+(def aos_a64_sigblk_prep_entry ((sig (slice u8)) (keys (slice u8)) (io (slice u8 mut))) -> i64
+  (if (or (< (len keys) 96) (< (len io) 3505)) (return -1))
+  (let* ((idx i64 (load-u64 io 0))
+         (prev_ord i64 (load-u64 io 8))
+         (ord i64 (call-leaf aos_a64_sigblk_next_ord sig idx prev_ord))
+         (eoff i64 (+ 1 (* idx 3405))))
+    (if (> (+ eoff 3405) (len sig)) (return -1))
+    (let ((is_rel i64 1) (is_plat i64 1) (k i64 0))
+      (while (< k 32)
+        (let ((b i64 (at sig (+ eoff k))))
+          (if (!= b (at keys (+ 32 k))) (set! is_rel 0))
+          (if (!= b (at keys (+ 64 k))) (set! is_plat 0)))
+        (set! k (+ k 1)))
+      (let ((cls i64 (if (!= is_rel 0) 3 (if (!= is_plat 0) 1 0))))
+        (put-u64! io 0 ord)
+        (put-u64! io 8 cls)
+        (if (= cls 3)
+          (progn
+            (let ((i i64 0))
+              (while (< i 32)
+                (put! io (+ 56 i) (at keys i))
+                (set! i (+ i 1))))
+            (let ((j i64 0))
+              (while (< j 64)
+                (put! io (+ 88 j) (at sig (+ (+ eoff 32) j)))
+                (set! j (+ j 1))))
+            (put-u32! io 152 40)
+            (let ((s i64 0))
+              (while (< s 40)
+                (put! io (+ 156 s) (at io (+ 16 s)))
+                (set! s (+ s 1))))
+            (let ((m i64 0))
+              (while (< m 3309)
+                (put! io (+ 196 m) (at sig (+ (+ eoff 96) m)))
+                (set! m (+ m 1))))))
+        (return cls)))))
+
+;; Stores verified ELF image img into first free a64_snapshot_t slot in snaps[4 x 262160 B]; returns 1 ok, 0 full.
+(def aos_a64_snap_store ((snaps (slice u8 mut)) (dom_id i64) (img (slice u8))) -> i64
+  (let ((n i64 (len img)))
+    (if (or (< (len snaps) 1048640) (<= n 0) (> n 262144)) (return 0))
+    (let ((s i64 0))
+      (while (< s 4)
+        (let ((base i64 (* s 262160)))
+          (if (= (load-u32 snaps base) 0)
+            (progn
+              (put-u32! snaps (+ base 4) dom_id)
+              (put-u64! snaps (+ base 8) n)
+              (let ((i i64 0))
+                (while (< i n)
+                  (put! snaps (+ (+ base 16) i) (at img i))
+                  (set! i (+ i 1))))
+              (put-u32! snaps base 1)
+              (return 1))))
+        (set! s (+ s 1))))
+    (return 0)))
+
+;; Finds valid a64_snapshot_t slot index (0..3) matching dom_id in snaps[4 x 262160 B], or -1.
+(def aos_a64_snap_find ((snaps (slice u8)) (dom_id i64)) -> i64
+  (if (< (len snaps) 1048640) (return -1))
+  (let ((s i64 0))
+    (while (< s 4)
+      (let ((base i64 (* s 262160)))
+        (if (and (!= (load-u32 snaps base) 0) (= (load-u32 snaps (+ base 4)) dom_id))
+          (return s)))
+      (set! s (+ s 1))))
+  (return -1))
+
+;; Copies EM_AARCH64 PT_LOAD pages + zeroes 2 heap & 1 stack page in pool[67 x 4 KiB], filling plan.
+;; Returns total_pages on success, -22 (AOS_EINVAL), or -12 (AOS_ENOMEM).
+(def aos_a64_spawn_prep_pages ((elf (slice u8)) (pool (slice u8 mut)) (plan (slice u8 mut))) -> i64
+  (if (or (< (len elf) 64) (< (len pool) 274432) (< (len plan) 1672)) (return -22))
+  (let ((entry i64 (load-u64 elf 24))
+        (phnum i64 (load-u16 elf 56)))
+    (if (or (< entry 4194304) (>= entry 5242880)) (return -22))
+    (let ((seg i64 0) (pcur i64 0))
+      (while (< seg phnum)
+        ;; Use plan[0..48) as temporary seg metadata before writing header at plan[0..16).
+        (let ((prc i64 (call-leaf aos_a64_elf_seg_plan elf seg plan)))
+          (if (< prc 0) (return -22))
+          (if (= prc 1)
+            (let ((vaddr i64 (load-u64 plan 0))
+                  (foff i64 (load-u64 plan 8))
+                  (fsz i64 (load-u64 plan 16))
+                  (pg i64 (load-u64 plan 24))
+                  (hi i64 (load-u64 plan 32))
+                  (pf i64 (load-u64 plan 40)))
+              (while (< pg hi)
+                (if (>= pcur 64) (return -12))
+                (let ((poff i64 (* pcur 4096)) (z i64 0))
+                  (while (< z 4096) (put-u64! pool (+ poff z) 0) (set! z (+ z 8)))
+                  (let* ((se i64 (+ vaddr fsz))
+                         (clo i64 (if (> pg vaddr) pg vaddr))
+                         (chi i64 (if (< (+ pg 4096) se) (+ pg 4096) se)))
+                    (if (> chi clo)
+                      (let ((cnt i64 (- chi clo)) (doff i64 (- clo pg)) (soff i64 (+ foff (- clo vaddr))) (k i64 0))
+                        (if (or (< soff 0) (> (+ soff cnt) (len elf)) (> (+ doff cnt) 4096)) (return -22))
+                        (while (< k cnt)
+                          (put! pool (+ poff (+ doff k)) (at elf (+ soff k)))
+                          (set! k (+ k 1))))))
+                  (let ((eoff i64 (+ 64 (* pcur 24))))
+                    (put-u64! plan eoff pg)
+                    (put-u64! plan (+ eoff 8) poff)
+                    (put-u64! plan (+ eoff 16) pf)))
+                (set! pcur (+ pcur 1))
+                (set! pg (+ pg 4096))))))
+        (set! seg (+ seg 1)))
+      ;; Zero 2 EL0 heap pages (pool 64, 65) + 1 stack page (pool 66) and append to plan.
+      (let ((h i64 0))
+        (while (< h 3)
+          (let* ((ppg i64 (+ 64 h))
+                 (poff i64 (* ppg 4096))
+                 (pva i64 (if (< h 2) (+ 5242880 (* h 4096)) 6287360))
+                 (z i64 0)
+                 (eoff i64 (+ 64 (* (+ pcur h) 24))))
+            (while (< z 4096) (put-u64! pool (+ poff z) 0) (set! z (+ z 8)))
+            (put-u64! plan eoff pva)
+            (put-u64! plan (+ eoff 8) poff)
+            (put-u64! plan (+ eoff 16) 5))
+          (set! h (+ h 1))))
+      (let ((tot i64 (+ pcur 3)))
+        (put-u64! plan 0 entry)
+        (put-u64! plan 8 tot)
+        (return tot)))))
+
+;; Plans AOSFLR1 monotonic floor advance under PermitLock -> SchedLock: checks valid + critical services + NEG-3d.
+;; out[0] holds svn on entry; writes (target_mirror, next_seq, next_ver) into out[24]. Returns 1=adv, 2=no-op, -1=EPERM.
+(def aos_a64_floor_plan_adv ((flr (slice u8)) (doms (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (< (len flr) 24) (< (len out) 24)) (return -1))
+  (if (or (= (load-u32 flr 0) 0) (= (call-leaf aos_a64_all_crit_ready doms) 0)) (return -1))
+  (let ((svn i64 (load-u64 out 0))
+        (fver i64 (load-u64 flr 16)))
+    (if (<= svn fver)
+      (progn
+        (put-u64! out 16 fver)
+        (return 2)))
+    (put-u64! out 0 (bit-xor (load-u32 flr 4) 1))
+    (put-u64! out 8 (+ (load-u64 flr 8) 1))
+    (put-u64! out 16 svn)
+    (return 1)))
+
+;; Commits target_mirror/next_seq/next_ver from plan[24] into a64_floor_state_t[24];
+;; returns 1 iff all critical services are still ready (caller checks dirty + CAS HEALTH_COMMITTED).
+(def aos_a64_floor_commit_state ((flr (slice u8 mut)) (doms (slice u8)) (plan (slice u8))) -> i64
+  (if (or (< (len flr) 24) (< (len plan) 24)) (return 0))
+  (put-u32! flr 4 (load-u64 plan 0))
+  (put-u64! flr 8 (load-u64 plan 8))
+  (put-u64! flr 16 (load-u64 plan 16))
+  (return (call-leaf aos_a64_all_crit_ready doms)))

@@ -556,3 +556,128 @@
   (if (or (= fault_dom 40) (= fault_dom 3)) (return 2))
   (if (= fault_dom 46) (return (if (< nic_respawns max_respawns) 1 2)))
   (return 0))
+
+;; Plans one blk_drv(40) IPC request into out[40]: returns 0=ignore, 1=err_reply, 2=ok_reply, 3=exec_io.
+;; On 1/2: out=(src_dom, rep_msg, zero_page); on 3: out=(src_dom, op, blk_op, sector, buf_va).
+(def aos_a64_blk_plan_ipc ((src_word i64) (msg i64) (rx_va i64) (out (slice u8 mut))) -> i64
+  (if (< (len out) 40) (return 0))
+  (let ((sdom i64 (bit-and src_word 4095))
+        (sgen i64 (shr src_word 12))
+        (is_rep i64 (bit-and msg 4611686018427387904)))
+    (if (or (!= is_rep 0) (= sdom 0) (= sgen 0)) (return 0))
+    (let* ((op i64 (bit-and msg 65535))
+           (arg i64 (bit-and (shr msg 32) 1073741823))
+           (err i64 (call-leaf aos_a64_blk_admit_request sdom op arg)))
+      (put-u64! out 0 sdom)
+      (if (!= err 0)
+        (progn
+          (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl err 16))))
+          (put-u64! out 16 1)
+          (return 1)))
+      (if (= op 255)
+        (progn
+          (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl (bit-and arg 16777215) 36))))
+          (put-u64! out 16 0)
+          (return 2)))
+      (if (and (= op 1024) (= rx_va 0))
+        (progn
+          (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl 1 16))))
+          (put-u64! out 16 0)
+          (return 1)))
+      (let ((bop i64 (if (= op 1026) 4 (if (= op 1024) 2 (if (= op 1025) 3 -1))))
+            (sec i64 (if (= op 1026) 0 (shl arg 3)))
+            (bva i64 (if (= op 1026) 0 rx_va)))
+        (if (< bop 0)
+          (progn
+            (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl 1 16))))
+            (put-u64! out 16 1)
+            (return 1)))
+        (put-u64! out 8 op)
+        (put-u64! out 16 bop)
+        (put-u64! out 24 sec)
+        (put-u64! out 32 bva)
+        (return 3)))))
+
+;; Encodes blk_drv(40) post-I/O IPC reply word for op and kernel SYS_BLK_IO return code io_rc.
+(def aos_a64_blk_finish_rep ((op i64) (io_rc i64)) -> i64
+  (if (>= io_rc 0)
+    (return (bit-or 4611686018427387904 (bit-or op (shl 1 32)))))
+  (let ((oc i64 (if (= op 1024) 0 3)))
+    (return (bit-or 4611686018427387904 (bit-or op (bit-or (shl 24 16) (shl oc 32)))))))
+
+;; Plans one nic_drv(46) IPC request into out[48]: returns 0=ignore, 1=err_reply, 2=ctrl_io, 3=udp_tx, 4=rx_io.
+;; Entry out[0]=tx_slot; on 1: out=(sdom,rep); on 2: out=(io_op,slot); on 3: out=(sdom,op,7,slot,plen,aux); on 4: out=(sdom,op,8,slot).
+(def aos_a64_nic_plan_ipc ((src_word i64) (msg i64) (out (slice u8 mut))) -> i64
+  (if (< (len out) 48) (return 0))
+  (let ((sdom i64 (bit-and src_word 4095))
+        (sgen i64 (shr src_word 12))
+        (is_rep i64 (bit-and msg 4611686018427387904))
+        (tx_slot i64 (load-u64 out 0)))
+    (if (or (!= is_rep 0) (= sdom 0) (= sgen 0)) (return 0))
+    (let* ((op i64 (bit-and msg 65535))
+           (aux i64 (bit-and (shr msg 16) 65535))
+           (arg i64 (bit-and (shr msg 32) 1073741823))
+           (err i64 (call-leaf aos_a64_nic_admit_ipc sdom op)))
+      (if (!= err 0)
+        (progn
+          (put-u64! out 0 sdom)
+          (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl err 16))))
+          (return 1)))
+      (if (= op 1027)
+        (progn
+          (put-u64! out 0 (if (= (bit-and (shr arg 6) 1) 0) 7 8))
+          (put-u64! out 8 (bit-and arg 63))
+          (return 2)))
+      (if (= op 768)
+        (progn
+          (if (or (= arg 0) (> arg 1400) (= aux 0))
+            (progn
+              (put-u64! out 0 sdom)
+              (put-u64! out 8 (bit-or 4611686018427387904 (bit-or op (shl 28 16))))
+              (return 1)))
+          (put-u64! out 0 sdom)
+          (put-u64! out 8 op)
+          (put-u64! out 16 7)
+          (put-u64! out 24 (bit-and tx_slot 63))
+          (put-u64! out 32 (if (<= arg 8) arg 8))
+          (put-u64! out 40 aux)
+          (return 3)))
+      (put-u64! out 0 sdom)
+      (put-u64! out 8 op)
+      (put-u64! out 16 8)
+      (put-u64! out 24 (bit-and arg 63))
+      (return 4))))
+
+;; Encodes nic_drv(46) post-I/O IPC reply word for op, SYS_BLK_IO rc, frame len, and is_udp flag.
+(def aos_a64_nic_finish_rep ((op i64) (rc i64) (flen i64) (is_udp i64)) -> i64
+  (let* ((err i64 (if (= rc 0) 0 24))
+         (oc i64 (if (and (!= is_udp 0) (= err 0)) 1 0))
+         (v24 i64 (if (!= is_udp 0) (bit-and flen 16777215) 0)))
+    (return (bit-or 4611686018427387904
+                    (bit-or op (bit-or (shl err 16) (bit-or (shl oc 32) (shl v24 36))))))))
+
+;; Decodes one init(2) IPC supervision message: returns 0=ignore, 1=shutdown, 2=halt_degraded, 3=respawn_nic.
+(def aos_a64_init_plan_ipc ((src_word i64) (msg i64) (nic_respawns i64)) -> i64
+  (let ((sdom i64 (bit-and src_word 4095))
+        (sgen i64 (shr src_word 12))
+        (is_rep i64 (bit-and msg 4611686018427387904)))
+    (if (or (!= is_rep 0) (!= sdom 1) (= sgen 0)) (return 0))
+    (let ((op i64 (bit-and msg 65535))
+          (arg i64 (bit-and (shr msg 32) 1073741823)))
+      (if (= op 1280) (return 1))
+      (if (= op 1281)
+        (let ((act i64 (call-leaf aos_a64_init_fault_policy arg nic_respawns 4)))
+          (if (= act 2) (return 2))
+          (if (= act 1) (return 3))))
+      (return 0))))
+
+;; Validates a blk_drv(40) IPC reply word in files(3); returns 1 iff valid, 0 otherwise.
+(def aos_a64_files_check_blk_rep ((src_word i64) (rep i64) (want_op i64) (use_move i64) (va_eq i64)) -> i64
+  (if (or (= src_word 0) (< rep 0) (!= (bit-and src_word 4095) 40) (= (shr src_word 12) 0))
+    (return 0))
+  (if (or (= (bit-and rep 4611686018427387904) 0)
+          (!= (bit-and rep 65535) want_op)
+          (!= (bit-and (shr rep 16) 65535) 0))
+    (return 0))
+  (if (and (!= use_move 0) (= va_eq 0)) (return 0))
+  (return 1))
