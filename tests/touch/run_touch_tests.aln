@@ -1449,6 +1449,68 @@
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
 
+;; Checks whether assembly text references bare or Mach-O-prefixed libc memcpy/memcmp symbols.
+(def- asm-has-libc-mem? ((asm str)) -> bool
+  (or (>= (string-find asm "\tmemcpy" 0) 0)
+      (>= (string-find asm " memcpy" 0) 0)
+      (>= (string-find asm "\t_memcpy" 0) 0)
+      (>= (string-find asm " _memcpy" 0) 0)
+      (>= (string-find asm "\tmemcmp" 0) 0)
+      (>= (string-find asm " memcmp" 0) 0)
+      (>= (string-find asm "\t_memcmp" 0) 0)
+      (>= (string-find asm " _memcmp" 0) 0)))
+
+;; Verify -Os AOT-only C11 builds (default, -DAM_NATIVE_OUTLINE_HELPERS, and mixed -O2/-Os link) under -Wmissing-prototypes.
+(def- aot-only-os-gate ((dir str) (cc str) (srcs (list str))) -> i64 (!io !exec !fs-ro)
+  (let* ((base (list cc "-std=c11" "-Wall" "-Wextra" "-Wmissing-prototypes" "-Werror"
+                     "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                     "-Iext/touch/core" "-Iext/touch/ios"))
+         (b-os (cat dir "/test-ambs-aot-os"))
+         (b-ol (cat dir "/test-ambs-aot-os-outline"))
+         (b-mx (cat dir "/test-ambs-aot-mixed"))
+         (obj-os (cat dir "/test_ambs_caller_os.o"))
+         (c1 (run "Compile -Os AOT-only iOS host + am_ambp_stream"
+                  (append base (cons "-Os" (append srcs (list "-o" b-os))))))
+         (r1 (if (= c1 0) (run "Run -Os AOT-only iOS host + am_ambp_stream" (list b-os)) c1))
+         (c2 (run "Compile -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host"
+                  (append base (cons "-Os" (cons "-DAM_NATIVE_OUTLINE_HELPERS" (append srcs (list "-o" b-ol)))))))
+         (r2 (if (= c2 0) (run "Run -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host" (list b-ol)) c2))
+         (c3a (run "Compile -Os caller object for mixed -O2/-Os AOT-only link"
+                   (append base (list "-Os" "-c" "tests/touch/test_ambp_stream.c" "-o" obj-os))))
+         (core-no-caller (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                               "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                               "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                               "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                               "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+         (c3b (if (= c3a 0)
+                (run "Link mixed -O2 core + -Os caller AOT-only binary"
+                     (append base (cons "-O2" (append core-no-caller (list obj-os "-o" b-mx)))))
+                c3a))
+         (r3 (if (= c3b 0) (run "Run mixed -O2/-Os AOT-only iOS host" (list b-mx)) c3b))
+         (fs-s (cat dir "/am_codec_fs.s"))
+         (c4 (run "Compile freestanding -Os -fno-builtin am_codec.c assembly"
+                  (append base (list "-Os" "-ffreestanding" "-fno-builtin" "-S"
+                                     "ext/touch/core/am_codec.c" "-o" fs-s))))
+         (neg-ok (and (asm-has-libc-mem? "\tcall\tmemcpy@PLT\n")
+                      (asm-has-libc-mem? "\tbl _memcpy\n")
+                      (asm-has-libc-mem? "\tb\t_memcmp\n")
+                      (not (asm-has-libc-mem? "\tcall\tam_memcpy.isra.0\n"))))
+         (r4
+           (cond
+             ((not neg-ok)
+              (progn
+                (print "[FAIL] asm-has-libc-mem? negative control failed")
+                1))
+             ((= c4 0)
+              (if (asm-has-libc-mem? (read-file fs-s))
+                (progn
+                  (print "[FAIL] freestanding -Os am_codec.c referenced libc memcpy/memcmp")
+                  1)
+                0))
+             (t c4))))
+    (+ r1 (+ r2 (+ r3 r4)))))
+
+;; Compiles and runs zero-VM AOT-only C11 and pure-Alien ambp_stream suites plus the -Os gate.
 (def- ambp-stream-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
@@ -1479,8 +1541,9 @@
                         (progn (print "[PASS] Touch ambp_stream: Pure-Alien == C11 parity + zero-VM AOT-only link") 0)
                         (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1)))
                  (san (c11-sanitize dir "Touch ambp_stream AOT-only C11" "ambs"
-                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs)))
-            (+ c-ok (+ a-ok (+ par san)))))))))
+                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs))
+                 (os-ok (aot-only-os-gate dir cc srcs)))
+            (+ c-ok (+ a-ok (+ par (+ san os-ok))))))))))
 
 ;; Run Wave 14C checked VarList + Primitives host E2E (including UBSan/Valgrind/ASan) and CLI a11y-lint.
 (def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)

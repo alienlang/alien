@@ -24,6 +24,9 @@
  * Freestanding: no libc headers unless AM_HOST_ALLOC (hosted calloc/free
  * default allocator) is enabled.
  */
+#if defined(AM_NATIVE_OUTLINE_HELPERS) && !defined(__wasm__)
+#define AM_NATIVE_OUTLINE_IMPL
+#endif
 #include "am_runtime.h"
 #include <stdatomic.h>
 
