@@ -12,58 +12,38 @@
 #include <string.h>
 
 static void emit_parity(void) {
-    static uint8_t dst[32768];
-    static uint8_t payload[4096];
-    static uint8_t pkt[4096 + AM_AMBS_HDR_SIZE];
+    static uint8_t dst[32768], payload[4096], pkt[4096 + AM_AMBS_HDR_SIZE];
     for (uint32_t i = 0; i < 4096U; ++i) payload[i] = (uint8_t)(i & 0xFFU);
-
     AmAmbpStreamReader r;
     if (am_ambs_reader_init(&r, dst, sizeof(dst)) != AM_OK) exit(2);
     for (uint16_t i = 0; i < 5U; ++i) {
         uint32_t plen = 0U;
-        if (test_ambs_encode_chunk(7U, 42U, i, 5U, i == 0U, 1000U,
-                                   payload, 4096U, pkt, sizeof(pkt), &plen) != AM_OK) exit(3);
+        if (test_ambs_encode_chunk(7U, 42U, i, 5U, i == 0U, 1000U, payload, 4096U, pkt, sizeof(pkt), &plen) != AM_OK) exit(3);
         if (am_ambs_reader_feed(&r, pkt, plen) != AM_OK) exit(4);
     }
     printf("OK comp=%d ab=%d bytes=%u ops=%u rst=%d\n",
-           am_ambs_reader_is_complete(&r) ? 1 : 0,
-           r.aborted != 0U ? 1 : 0,
+           am_ambs_reader_is_complete(&r) ? 1 : 0, r.aborted != 0U ? 1 : 0,
            r.dst_used, r.total_ops, r.full_reset ? 1 : 0);
-
-    /* Extra post-complete chunk -> sticky abort */
     uint32_t plen = 0U;
     if (test_ambs_encode_chunk(7U, 42U, 0U, 1U, false, 1U, payload, 8U, pkt, sizeof(pkt), &plen) != AM_OK) exit(5);
-    int rc_extra = am_ambs_reader_feed(&r, pkt, plen);
-    int ab_extra = (rc_extra != AM_OK && r.aborted != 0U) ? 1 : 0;
-
-    /* Out-of-order chunk 2 before chunk 1 */
-    AmAmbpStreamReader ro;
+    int ab_extra = (am_ambs_reader_feed(&r, pkt, plen) != AM_OK && r.aborted != 0U) ? 1 : 0;
+    AmAmbpStreamReader ro, rr, rc, rf;
     am_ambs_reader_init(&ro, dst, sizeof(dst));
     test_ambs_encode_chunk(7U, 42U, 0U, 3U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     am_ambs_reader_feed(&ro, pkt, plen);
     test_ambs_encode_chunk(7U, 42U, 2U, 3U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     int ab_ooo = (am_ambs_reader_feed(&ro, pkt, plen) != AM_OK && ro.aborted != 0U) ? 1 : 0;
-
-    /* FULL_RESET on chunk 1 (tampered flags) */
-    AmAmbpStreamReader rr;
     am_ambs_reader_init(&rr, dst, sizeof(dst));
     test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     am_ambs_reader_feed(&rr, pkt, plen);
     test_ambs_encode_chunk(7U, 42U, 1U, 2U, false, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     pkt[6] |= AMBS_FLAG_FULL_RESET;
     int ab_rst = (am_ambs_reader_feed(&rr, pkt, plen) != AM_OK && rr.aborted != 0U) ? 1 : 0;
-
-    /* Missing CONTINUES on chunk 0 of 2 */
-    AmAmbpStreamReader rc;
     am_ambs_reader_init(&rc, dst, sizeof(dst));
     test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     pkt[6] &= (uint8_t)~AMBS_FLAG_CONTINUES;
     int ab_cont = (am_ambs_reader_feed(&rc, pkt, plen) != AM_OK && rc.aborted != 0U) ? 1 : 0;
-
     printf("BAD ooo=%d rst=%d cont=%d extra=%d\n", ab_ooo, ab_rst, ab_cont, ab_extra);
-
-    /* Chunk 0 larger than the reassembly buffer: the abort is atomic, so no frame field binds. */
-    AmAmbpStreamReader rf;
     am_ambs_reader_init(&rf, dst, 64U);
     test_ambs_encode_chunk(7U, 42U, 0U, 2U, true, 10U, payload, 100U, pkt, sizeof(pkt), &plen);
     int rc_oom = am_ambs_reader_feed(&rf, pkt, plen);
@@ -72,34 +52,15 @@ static void emit_parity(void) {
            rf.full_reset, rf.dst_used, rf.total_ops, rf.complete, rf.aborted);
 }
 
-/* Minimal AOT module verifying zero-VM -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY boot & turn! */
-static const uint8_t k_schema_desc[] = { 0U, 0U, 2U }; /* 0 user types, root = SD_I59 */
-
-static int aot_init(AmExecCtx *ctx, AmVal *out) {
-    (void)ctx;
-    *out = am_val_from_i59(42);
-    return AM_OK;
-}
-
+static const uint8_t k_schema_desc[] = { 0U, 0U, 2U };
+static int aot_init(AmExecCtx *ctx, AmVal *out) { (void)ctx; *out = am_val_from_i59(42); return AM_OK; }
 static int aot_update(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out) {
-    (void)ev;
-    int err = AM_OK;
-    *out = am_rt_mk_pair(ctx, state, AM_NIL, &err);
-    return err;
+    (void)ev; int err = AM_OK; *out = am_rt_mk_pair(ctx, state, AM_NIL, &err); return err;
 }
-
 static int aot_view(AmExecCtx *ctx, AmVal state, AmVal *out) {
-    (void)state;
-    int err = AM_OK;
-    AmVal rargs[5] = {
-        am_val_from_i59(AM_VIEW_BOX),
-        am_val_from_i59(1),
-        AM_NIL,
-        AM_NIL,
-        AM_NIL
-    };
-    *out = am_rt_mk_vnode(ctx, rargs, 5, &err);
-    return err;
+    (void)state; int err = AM_OK;
+    AmVal rargs[5] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(1), AM_NIL, AM_NIL, AM_NIL };
+    *out = am_rt_mk_vnode(ctx, rargs, 5, &err); return err;
 }
 
 static void check_aot_only_ios_host(void) {
@@ -215,12 +176,28 @@ static void check_ambs_host_gate(void) {
     if (am_ambs_gate_feed_chunk(&g, c0, c0_len, &out_bp, &out_len, &out_ep, &out_sq) != AM_ERR_INVALID) exit(49);
 }
 
+/* Overlapping reassembly buffer (chunk bytes inside dst) must be well-defined via am_memmove. */
+static void check_overlap_reassembly(void) {
+    static uint8_t buf[256];
+    uint8_t expect[64];
+    for (uint32_t i = 0; i < 64U; ++i) expect[i] = (uint8_t)(0xA5U ^ (i * 13U));
+    uint32_t plen = 0U;
+    AmAmbpStreamReader r;
+    if (test_ambs_encode_chunk(11U, 3U, 0U, 1U, true, 1U, expect, 64U, buf, sizeof(buf), &plen) != AM_OK ||
+        am_ambs_reader_init(&r, buf, sizeof(buf)) != AM_OK || am_ambs_reader_feed(&r, buf, plen) != AM_OK ||
+        !am_ambs_reader_is_complete(&r) || r.dst_used != 64U || memcmp(buf, expect, 64U) != 0) exit(53);
+    if (test_ambs_encode_chunk(11U, 4U, 0U, 1U, true, 1U, expect, 64U, buf, sizeof(buf), &plen) != AM_OK ||
+        am_ambs_reader_init(&r, buf + 32U, sizeof(buf) - 32U) != AM_OK || am_ambs_reader_feed(&r, buf, plen) != AM_OK ||
+        !am_ambs_reader_is_complete(&r) || r.dst_used != 64U || memcmp(buf + 32U, expect, 64U) != 0) exit(57);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--parity") == 0) {
         emit_parity();
         return 0;
     }
     check_header_bitflips();
+    check_overlap_reassembly();
     check_ambs_host_gate();
     check_aot_only_ios_host();
     puts("[PASS] C11 am_ambp_stream + AmAmbsHostGate + zero-VM AOT-only iOS reconciler turn");
