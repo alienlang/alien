@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-19, In Progress)
 
+- **Pure-`.aln` Burn-Down Waves (`-8,722` Non-`.aln` LOC Retired: `1d53dc20b6`, `2c3cf71884`, `0bcaaf25e4`):** Retired `-3,625` `.mjs` LOC across `examples/alien_os/` (`0 B` Wasm32 delta), `-2,202` C/H host unit-test LOC into pure `.aln`, and `-2,895` JS LOC in DB-Mobile Web routed through pure-Alien Wasm32 `web_codec.wasm`.
+- **Deflate Step 1 & `bayes_nuts` SIMD/`par-let` Optimizations (`a372248bc0`, `14cc18f036`):** Accelerated pure-Alien deflate and vectorized/parallelized `bayes_nuts` kernels.
 - **726th Verified Perf Merge (`#1072`, `e86c60d3c6`):** Swept `21/21 #1` across `ot` (`9.35x` geomean, `sinkhorn 19.02x` GCC), `combopt` (`5.61x`), `tsa` (`4.14x`), `nlp_opt` (`2.35x`), `acoust_room` (`2.18x`, `duct` flipped `#1`), and `netarch` (`2.03x`).
 - **Pure-`.aln` Conversion Waves (`4e81fcc903`, `939202ad24`, `6a2a4244f6`, `97ea55cd0a`):** Retired `-1,560` C/H LOC (`-40.7%` `.text` across 4 C units) in `ext/touch/` Wave 1B, unified `ext/ml_mobile/` Wave D2 tests & oracles in pure `.aln`, and converted `tools/aln/test_aln_tools.sh`, `os_bpk_tpm_sim.c`, non-DOM `.mjs` tests, and C icon/asset generators to pure `.aln`.
 - **Pure-`.aln` Subsystem Conversions (`-3,173` Non-`.aln` LOC Retired: `446f08414f`, `832acbaec9`, `02e09efe4b`):** Retired `-1,386` C/H LOC from `ext/touch/` desktop host, `-1,103` C/shell LOC from `ext/db_mobile/` (`adm_crc32c.c` and scripts), and `-684` Python/JS/C LOC from `ext/ml_mobile/` (including the last Python script `gen_unicode_table.py`, Wasm parser/oracle JS, and C FFI tests) into pure `.aln`.
