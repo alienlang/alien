@@ -78,13 +78,40 @@
            ((r/Err _e) nil)
            ((r/Ok p) (and (fx= (i32-vec-ref (cdr p) 0) 0) (fx= (i32-vec-ref (cdr p) 3) 3)))))))
 
+;; Populate a 16x24 field combining a hi-scale strip (rows 0..1) and a lo-scale region (rows 2..23) inside one 1024-cell chunk.
+(def- mixed-scale-field ((u !f64-vec) (i i64) (nx i64) (ny i64) (hi-s f64) (lo-s f64)) -> f64-vec
+  (if (fx>= i (fx* nx ny)) u
+    (let* ((y (fx/ i nx)) (x (fxmod i nx))
+           (v (if (fx< y 2)
+                (f64* hi-s (f64 (fx+ 1 (fxmod (fx+ x y) 5))))
+                (f64* lo-s (f64 (fx+ 1 (fxmod (fx+ x (fx* 2 y)) 7)))))))
+      (mixed-scale-field (f64-vec-set u i v) (fx+ i 1) nx ny hi-s lo-s))))
+
+;; Verify one mixed-scale chunk advection preserves both x- and y-direction WENO-5 fluxes in the quiet region.
+(def- mixed-scale-case-ok ((l e/FmmLimits) (hi-s f64) (lo-s f64) (want f64)) -> bool
+  (let* ((nx 16) (ny 24) (n (fx* nx ny))
+         (u (mixed-scale-field (f64-vec-make n 0.0) 0 nx ny hi-s lo-s))
+         (vx (f64-vec-make n 1.0)) (vy (f64-vec-make n 1.0))
+         (idx (fx+ (fx* 16 nx) 8)))
+    (match (ls/fmm-weno5-advect u vx vy nx ny 1.0 1.0 0.1 1 l)
+      ((r/Err _e) nil)
+      ((r/Ok out)
+       (let ((delta (f64- (f64-vec-ref out idx) (f64-vec-ref u idx))))
+         (and (f64< delta 0.0) (f64< (ab (f64- delta want)) (f64* 1e-12 (ab want)))))))))
+
+;; Chunk-wide WENO-5 denominator clearing must not underflow p0 * w0 in quiet regions sharing a chunk with larger data.
+(def- weno-mixed-scale-ok ((l e/FmmLimits)) -> bool
+  (and (mixed-scale-case-ok l 5e-18 1e-90 -5.9123668209876525e-92)
+       (mixed-scale-case-ok l 1e-33 1e-250 -5.9123668209876525e-252)))
+
 ;; Formats one check with its measured value.
 (def- line ((label str) (err f64) (bound f64)) -> str
   (cat label (if (f64< err bound) " ok " " FAIL ") (str err)))
 
 ;; Prints every measurement, then the parity marker only when all of them pass.
 (def main () -> (list str)
-  (let* ((l (e/fmm-default-limits)) (a (weno-scale l)) (b (weno-trapezoid l)) (c (seeds-ok l))
+  (let* ((l (e/fmm-default-limits)) (a (weno-scale l)) (b (weno-trapezoid l)) (c (seeds-ok l)) (d (weno-mixed-scale-ok l))
          (xs (list (line "WENO power-of-two covariance" a 1e-300) (line "tiny trapezoid excursion" b 1e-3)
-                   (if c "repeated seeds ok" "repeated seeds FAIL"))))
-    (if (and (f64= a 0.0) (f64< b 1e-3) c) (append xs (list "ALL_TESTS_PASSED")) (append xs (list "FMM_SCALE_FAILED")))))
+                   (if c "repeated seeds ok" "repeated seeds FAIL")
+                   (if d "mixed-scale chunk ok" "mixed-scale chunk FAIL"))))
+    (if (and (f64= a 0.0) (f64< b 1e-3) c d) (append xs (list "ALL_TESTS_PASSED")) (append xs (list "FMM_SCALE_FAILED")))))

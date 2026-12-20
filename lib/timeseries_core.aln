@@ -145,28 +145,36 @@
          (let* ((old (f64- (f64-vec-ref xs i) anchor)) (x (f64- (f64-vec-ref xs (fx+ i w)) anchor)))
            (roll-mean xs j w (fx+ step 1) anchor (f64+ mu (f64/ (f64- x old) wf)) wf next))))))
 
-  ;; Anchored prefix sum S[k] = sum_{j<k} (xs[base+j] - anchor) over k in [0, m] (zero hardware divisions).
-  (def- mean-prefix! ((xs f64-vec) (ps !f64-vec) (base i64) (j i64) (m i64) (anchor f64) (acc f64)) -> !f64-vec
-    (if (fx>= j m) ps
-      (let ((s (f64+ acc (f64- (f64-vec-ref xs (fx+ base j)) anchor))))
-        (mean-prefix! xs (f64-vec-set ps (fx+ j 1) s) base (fx+ j 1) m anchor s))))
+  ;; Right-to-left anchored suffix sum ps[k] = sum_{i=k..w-1} (xs[base+i] - anchor) for k in [0, w-1].
+  (def- mean-suffix! ((xs f64-vec) (ps !f64-vec) (base i64) (k i64) (anchor f64) (acc f64)) -> !f64-vec
+    (if (fx< k 0) ps
+      (let ((s (f64+ acc (f64- (f64-vec-ref xs (fx+ base k)) anchor))))
+        (mean-suffix! xs (f64-vec-set ps k s) base (fx- k 1) anchor s))))
 
-  ;; 8-wide %zmm window means out[base+j] = anchor + (ps[j+w] - ps[j]) / wf for j in [0, cnt).
+  ;; Left-to-right anchored prefix sum ps[w+j+1] = sum_{i=0..j} (xs[base+w+i] - anchor) for j in [0, lim).
+  (def- mean-prefix! ((xs f64-vec) (ps !f64-vec) (base-w i64) (w i64) (j i64) (lim i64) (anchor f64) (acc f64)) -> !f64-vec
+    (if (fx>= j lim) ps
+      (let ((s (f64+ acc (f64- (f64-vec-ref xs (fx+ base-w j)) anchor))))
+        (mean-prefix! xs (f64-vec-set ps (fx+ w (fx+ j 1)) s) base-w w (fx+ j 1) lim anchor s))))
+
+  ;; 8-wide %zmm subtraction-free 2-stack window means out[base+j] = anchor + (suf[j] + pre[j]) / wf for j in [0, cnt).
   (def- mean-blk-zmm! ((out !f64-vec) (ps &f64-vec) (base i64) (w i64) (j i64) (cnt i64)
                        (anchor f64) (wf f64)) -> !f64-vec
     (if (fx>= j cnt) out
       (mean-blk-zmm!
-        (f64-vec-set out (fx+ base j) (f64+ anchor (f64/ (f64- (f64-vec-ref ps (fx+ j w)) (f64-vec-ref ps j)) wf)))
+        (f64-vec-set out (fx+ base j) (f64+ anchor (f64/ (f64+ (f64-vec-ref ps j) (f64-vec-ref ps (fx+ j w))) wf)))
         ps base w (fx+ j 1) cnt anchor wf)))
 
-  ;; Blocked anchored-prefix rolling mean driver (L1-hot blocks of size w, 8-wide %zmm exact division output pass).
+  ;; Blocked pivot-anchored 2-stack rolling mean driver: zero cross-window outlier cancellation, 8-wide %zmm output pass.
   (def- mean-blks! ((xs f64-vec) (ps !f64-vec) (out !f64-vec) (base i64) (count i64) (w i64) (wf f64)) -> f64-vec
     (if (fx>= base count) out
       (let* ((rem (fx- count base)) (cnt (if (fx< rem w) rem w))
-             (m (fx- (fx+ cnt w) 1)) (anchor (f64-vec-ref xs base))
-             ((ps1 !f64-vec) (mean-prefix! xs (f64-vec-set ps 0 0.0) base 0 m anchor 0.0))
-             ((o1 !f64-vec) (mean-blk-zmm! out ps1 base w 0 cnt anchor wf)))
-        (mean-blks! xs ps1 o1 (fx+ base cnt) count w wf))))
+             (wm1 (fx- w 1)) (anchor (f64-vec-ref xs (fx+ base wm1)))
+             ((ps0 !f64-vec) (f64-vec-set (f64-vec-set ps wm1 0.0) w 0.0))
+             ((ps1 !f64-vec) (mean-suffix! xs ps0 base (fx- wm1 1) anchor 0.0))
+             ((ps2 !f64-vec) (mean-prefix! xs ps1 (fx+ base w) w 0 (fx- cnt 1) anchor 0.0))
+             ((o1 !f64-vec) (mean-blk-zmm! out ps2 base w 0 cnt anchor wf)))
+        (mean-blks! xs ps2 o1 (fx+ base cnt) count w wf))))
 
   ;; Returns one mean for each complete window (first output ends at w-1).
   (def ts-rolling-mean ((xs f64-vec) (w i64) (lim TsLimits)) -> (res/Result f64-vec str)
