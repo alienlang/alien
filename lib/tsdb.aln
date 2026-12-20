@@ -18,6 +18,7 @@
 (module tsdb
   (import result :as r)
   (import common_util :as _cu)
+  (import tsdb_bits :as tb)
   (import tsdb_gorilla :as g)
   (import tsdb_index :as ix)
   (import tsdb_query :as q)
@@ -518,14 +519,52 @@
                (t (i64-vec-from-list (parts-ts-list ps nil))))
              (concat-vals ps 0 (f64-vec-make n 0.0)))))))
 
-  ;; The samples of series s within [lo, hi]: overlapping chunks decoded, the rest pruned, then the head.
+  ;; Plans zero-copy direct multi-chunk decode for cs[i..nc) overlapping [lo, hi]:
+  ;; returns (values ok total chunks-in-order whole-fit?) where ok is nil if any chunk exceeds limits or fixnum range.
+  (def- overlap-plan ((cs (pvec Chunk)) (i i64) (nc i64) (lo int) (hi int) (max-s i64) (max-b i64)
+                      (tot i64) (acc (list str)) (whole bool)) -> (values bool i64 (list str) bool)
+    (if (fx>= i nc) (values t tot (reverse acc) whole)
+      (let ((c (pvec-ref cs i)))
+        (if (> (chunk-start c) hi) (values t tot (reverse acc) whole)
+          (let* ((cnt (chunk-count c)) (d (chunk-data c)) (st (chunk-start c)) (en (chunk-end c)) (tot2 (fx+ tot cnt)))
+            (if (or (fx<= cnt 0) (fx> cnt max-s) (fx> tot2 67108863) (fx> (len d) max-b)
+                    (not (fixnump st)) (not (fixnump en)))
+              (values nil 0 nil nil)
+              (overlap-plan cs (fx+ i 1) nc lo hi max-s max-b tot2 (cons d acc)
+                            (and whole (>= st lo) (<= en hi)))))))))
+
+  ;; The samples of series s within [lo, hi]: zero-copy multi-chunk direct decode when sealed fixnum chunks suffice,
+  ;; falling back seamlessly to per-chunk chunks-range + concat-parts for open heads or BigInt timestamps.
   (def- series-range ((s Series) (lo int) (hi int) (lim g/TsdbLimits)) -> (r/Result SeriesData str)
     (let* ((cs (series-chunks s)) (nc (pvec-len cs)) (i0 (chunk-first-ge cs lo 0 nc)))
-      (match (chunks-range cs i0 nc lo hi lim nil)
-        ((r/Err e) (r/Err e))
-        ((r/Ok parts)
-         (let ((hd (if (fx> (series-head-n s) 0) (cons (head-range s lo hi) parts) parts)))
-           (r/Ok (make-seriesdata (series-labels s) (concat-parts (reverse hd)))))))))
+      (if (and (fx= (series-head-n s) 0) (fx< i0 nc) (g/limits-raw-ok? lim))
+        (let* ((ms0 (g/tsdblimits-max-samples lim)) (vc (g/vec-cap)) (ms (if (fx< ms0 vc) ms0 vc))
+               (mb0 (g/tsdblimits-max-bytes lim)) (bc (g/byte-cap)) (mb (if (fx< mb0 bc) mb0 bc)))
+          (bind ((ok bool) (tot i64) (cks (list str)) (whole bool))
+            (overlap-plan cs i0 nc lo hi ms mb 0 nil t)
+            (if (and ok (fx> tot 0))
+              (bind ((st i64) (tso i64-vec) (vso f64-vec)) (tb/gorilla-dec-many cks tot)
+                (cond
+                  ((fx= st 1)
+                   (let ((sm (g/make-samples tso vso)))
+                     (if whole
+                       (r/Ok (make-seriesdata (series-labels s) sm))
+                       (let* ((a (q/lower-bound tso lo 0 tot)) (b (q/upper-bound tso hi a tot)))
+                         (if (and (fx= a 0) (fx= b tot))
+                           (r/Ok (make-seriesdata (series-labels s) sm))
+                           (r/Ok (make-seriesdata (series-labels s)
+                                                  (g/make-samples (q/iv-slice tso a b) (q/fv-slice vso a b)))))))))
+                  (t (match (chunks-range cs i0 nc lo hi lim nil)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok parts) (r/Ok (make-seriesdata (series-labels s) (concat-parts (reverse parts)))))))))
+              (match (chunks-range cs i0 nc lo hi lim nil)
+                ((r/Err e) (r/Err e))
+                ((r/Ok parts) (r/Ok (make-seriesdata (series-labels s) (concat-parts (reverse parts)))))))))
+        (match (chunks-range cs i0 nc lo hi lim nil)
+          ((r/Err e) (r/Err e))
+          ((r/Ok parts)
+           (let ((hd (if (fx> (series-head-n s) 0) (cons (head-range s lo hi) parts) parts)))
+             (r/Ok (make-seriesdata (series-labels s) (concat-parts (reverse hd))))))))))
 
   ;; Fills affine vector out[i..] from list xs of Series.
   (def- series-list-to-vec ((xs (list Series)) (i i64) (out (!vec Series))) -> (vec Series)
