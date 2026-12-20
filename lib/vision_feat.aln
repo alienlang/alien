@@ -579,15 +579,6 @@
   ;; Harris Corner Detector (Row-Major L2 Ring-Buffer 8-Wide ZMM + Min-Heap)
   ;; ---------------------------------------------------------------------------
 
-  ;; Unpacks row sy of src into 3-row padded f64 ring sbuf (row stride w+2) with 1-pixel clamp halo on each edge.
-  (def- harris-unpack-src ((src u8-vec) (w i64) (sy i64) (sbuf !f64-vec)) -> !f64-vec
-    (let* ((st (fx+ w 2))
-           (slot (fx* (fxmod sy 3) st))
-           (soff (fx* sy w))
-           ((s1 !f64-vec) (c/unpack-u8-row src soff sbuf (fx+ slot 1) w))
-           ((s2 !f64-vec) (f64-vec-set s1 slot (f64 (u8-vec-ref src soff)))))
-      (f64-vec-set s2 (fx+ (fx+ slot w) 1) (f64 (u8-vec-ref src (fx+ soff (fx- w 1)))))))
-
   ;; 8-wide ZMM horizontal Sobel derivative Ix * sc reading 3 clamped rows from sbuf into dst[r..r+w).
   (def- harris-sobel-ix ((sbuf &f64-vec) (r0 i64) (r1 i64) (r2 i64) (dst !f64-vec)
                          (r i64) (x i64) (w i64) (sc f64)) -> !f64-vec
@@ -614,14 +605,6 @@
       (let ((idx (fx+ o x)))
         (harris-mul-row a b (f64-vec-set dst idx (f64* (f64-vec-ref a idx) (f64-vec-ref b idx))) o (fx+ x 1) w))))
 
-  ;; Pads left and right r-lane clamp halos of a tensor row buffer (length w + 2r).
-  (def- harris-clamp-pad ((row !f64-vec) (w i64) (r i64)) -> !f64-vec
-    (if (fx<= r 0) row
-      (let* ((vl (f64-vec-ref row r))
-             (vr (f64-vec-ref row (fx- (fx+ r w) 1)))
-             ((r1 !f64-vec) (c/fill-f64-span row 0 r vl)))
-        (c/fill-f64-span r1 (fx+ r w) (fx+ (fx+ r w) r) vr))))
-
   ;; 8-wide ZMM Harris response R = (a*b - d*d) - k*(a+b)^2 reading smoothed rows sxx, syy, sxy into dst[doff..doff+w).
   (def- harris-resp-row ((sxx &f64-vec) (syy &f64-vec) (sxy &f64-vec) (dst !f64-vec)
                          (doff i64) (x i64) (w i64) (k f64)) -> !f64-vec
@@ -634,54 +617,91 @@
         (harris-resp-row sxx syy sxy (f64-vec-set dst (fx+ doff x) (f64- det (f64* k (f64* tr tr))))
                          doff (fx+ x 1) w k))))
 
-  ;; Streams dense Harris response map for rows [ry0, ry1) in L2-hot ring buffers directly into flat strip dst.
-  (def- harris-resp-stream ((src u8-vec) (w i64) (h i64) (ry0 i64) (y i64) (ry1 i64)
-                            (sn i64) (hn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64) (k f64)
-                            (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
-                            (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (dst !f64-vec)) -> f64-vec
+  ;; Chooses column tile width: full width w when slots*w <= 2M, else bounded step keeping each ring <= ~1M lanes.
+  (def- harris-col-step ((w i64) (slots i64)) -> i64
+    (if (fx<= (fx* slots w) 2097152) w (c/clamp-i64 (fx/ 1048576 (c/max-i64 1 slots)) 64 w)))
+
+  ;; Unpacks row sy columns [sx0, sx0+sw) into 3-row padded f64 ring sbuf (row stride sw+2) with 1-px clamped halo.
+  (def- harris-unpack-span ((src u8-vec) (w i64) (sy i64) (sx0 i64) (sw i64) (sbuf !f64-vec)) -> !f64-vec
+    (let* ((st (fx+ sw 2))
+           (slot (fx* (fxmod sy 3) st))
+           (soff (fx* sy w))
+           (lx (if (fx> sx0 0) (fx- sx0 1) 0))
+           (rx (let ((e (fx+ sx0 sw))) (if (fx< e w) e (fx- w 1))))
+           ((s1 !f64-vec) (c/unpack-u8-row src (fx+ soff sx0) sbuf (fx+ slot 1) sw))
+           ((s2 !f64-vec) (f64-vec-set s1 slot (f64 (u8-vec-ref src (fx+ soff lx))))))
+      (f64-vec-set s2 (fx+ (fx+ slot sw) 1) (f64 (u8-vec-ref src (fx+ soff rx))))))
+
+  ;; Pads left (lpad) and right (rpad) clamp halos around valid tensor span row[lpad .. lpad+sw).
+  (def- harris-clamp-pad-span ((row !f64-vec) (lpad i64) (sw i64) (rpad i64)) -> !f64-vec
+    (let* ((end (fx+ lpad sw))
+           (vl (f64-vec-ref row lpad))
+           (vr (f64-vec-ref row (fx- end 1)))
+           ((r1 !f64-vec) (if (fx> lpad 0) (c/fill-f64-span row 0 lpad vl) row)))
+      (if (fx> rpad 0) (c/fill-f64-span r1 end (fx+ end rpad) vr) r1)))
+
+  ;; Column-tiled streaming Harris response for column span [x0, x0+cw) and rows [ry0, ry1) into flat strip dst.
+  (def- harris-resp-col-stream ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (sx0 i64) (sw i64)
+                                (lpad i64) (rpad i64) (ry0 i64) (y i64) (ry1 i64)
+                                (sn i64) (hn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64) (k f64)
+                                (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
+                                (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (dst !f64-vec)) -> !f64-vec
     (cond
       ((fx>= y ry1) dst)
       ((let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ y r) 1))))) (fx< hn hneed))
        (let ((sneed (c/min-i64 h (fx+ hn 2))))
          (if (fx< sn sneed)
-           (harris-resp-stream src w h ry0 y ry1 (fx+ sn 1) hn all-fit slots kh r k
-                               (harris-unpack-src src w sn sbuf) txx tyy txy hxx hyy hxy dst)
-           (let* ((st (fx+ w 2))
+           (harris-resp-col-stream src w h x0 cw sx0 sw lpad rpad ry0 y ry1 (fx+ sn 1) hn all-fit slots kh r k
+                                   (harris-unpack-span src w sn sx0 sw sbuf) txx tyy txy hxx hyy hxy dst)
+           (let* ((st (fx+ sw 2))
                   (ym (if (fx> hn 0) (fx- hn 1) 0))
                   (yp (if (fx< (fx+ hn 1) h) (fx+ hn 1) (fx- h 1)))
                   (r0 (fx* (fxmod ym 3) st)) (r1 (fx* (fxmod hn 3) st)) (r2 (fx* (fxmod yp 3) st))
-                  (ho (fx* (fxmod hn slots) w))
-                  ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx r 0 w 4.901960784313726e-4))
-                  ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy r 0 w 4.901960784313726e-4))
-                  ((pxy !f64-vec) (harris-clamp-pad (harris-mul-row ix iy txy r 0 w) w r))
-                  ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho w kh r))
-                  ((pxx !f64-vec) (harris-clamp-pad (harris-mul-row ix ix pxy r 0 w) w r))
-                  ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho w kh r))
-                  ((pyy !f64-vec) (harris-clamp-pad (harris-mul-row iy iy ix r 0 w) w r))
-                  ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho w kh r)))
-             (harris-resp-stream src w h ry0 y ry1 sn (fx+ hn 1) all-fit slots kh r k
-                                 sbuf pyy iy pxx hx1 hy1 hxy1 dst)))))
+                  (ho (fx* (fxmod hn slots) cw))
+                  ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx lpad 0 sw 4.901960784313726e-4))
+                  ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy lpad 0 sw 4.901960784313726e-4))
+                  ((pxy !f64-vec) (harris-clamp-pad-span (harris-mul-row ix iy txy lpad 0 sw) lpad sw rpad))
+                  ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho cw kh r))
+                  ((pxx !f64-vec) (harris-clamp-pad-span (harris-mul-row ix ix pxy lpad 0 sw) lpad sw rpad))
+                  ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho cw kh r))
+                  ((pyy !f64-vec) (harris-clamp-pad-span (harris-mul-row iy iy ix lpad 0 sw) lpad sw rpad))
+                  ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho cw kh r)))
+             (harris-resp-col-stream src w h x0 cw sx0 sw lpad rpad ry0 y ry1 sn (fx+ hn 1) all-fit slots kh r k
+                                     sbuf pyy iy pxx hx1 hy1 hxy1 dst)))))
       (t
-       (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 w y h slots 0 'clamp kh r))
-              ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 w y h slots 0 'clamp kh r))
-              ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 w y h slots 0 'clamp kh r))
-              ((d1 !f64-vec) (harris-resp-row sxx syy sxy dst (fx* (fx- y ry0) w) 0 w k)))
-         (harris-resp-stream src w h ry0 (fx+ y 1) ry1 sn hn all-fit slots kh r k
-                             sbuf sxx syy sxy hxx hyy hxy d1)))))
+       (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 cw y h slots 0 'clamp kh r))
+              ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 cw y h slots 0 'clamp kh r))
+              ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 cw y h slots 0 'clamp kh r))
+              ((d1 !f64-vec) (harris-resp-row sxx syy sxy dst (fx+ (fx* (fx- y ry0) w) x0) 0 cw k)))
+         (harris-resp-col-stream src w h x0 cw sx0 sw lpad rpad ry0 (fx+ y 1) ry1 sn hn all-fit slots kh r k
+                                 sbuf sxx syy sxy hxx hyy hxy d1)))))
 
-  ;; Computes dense Harris response strip R for rows [ry0, ry1) via streaming L2 rings (falls back if slots*w > 2M).
+  ;; Column-block loop for Harris response strip (1 full-width tile when slots*w <= 2M, else <= 1M-lane tiles).
+  (def- harris-resp-cols ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (x0 i64) (step i64)
+                          (all-fit bool) (slots i64) (hn0 i64) (sn0 i64) (kh f64-vec) (r i64) (k f64)
+                          (dst !f64-vec)) -> f64-vec
+    (if (fx>= x0 w) dst
+      (let* ((cw (c/min-i64 step (fx- w x0)))
+             (hx0 (fx- x0 r)) (hx1 (fx+ (fx+ x0 cw) r))
+             (sx0 (c/max-i64 0 hx0)) (sx1 (c/min-i64 w hx1))
+             (sw (fx- sx1 sx0)) (lpad (fx- sx0 hx0)) (rpad (fx- hx1 sx1))
+             (tr (fx+ cw (fxshl r 1)))
+             ((d1 !f64-vec) (harris-resp-col-stream src w h x0 cw sx0 sw lpad rpad ry0 ry0 ry1 sn0 hn0 all-fit slots kh r k
+                              (f64-vec-make (fx* 3 (fx+ sw 2)) 0.0)
+                              (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
+                              (f64-vec-make (fx* slots cw) 0.0) (f64-vec-make (fx* slots cw) 0.0)
+                              (f64-vec-make (fx* slots cw) 0.0) dst)))
+        (harris-resp-cols src w h ry0 ry1 (fx+ x0 cw) step all-fit slots hn0 sn0 kh r k d1))))
+
+  ;; Computes dense Harris response strip R for rows [ry0, ry1) via unified streaming L2 rings (column-tiled if slots*w > 2M).
   (def- harris-resp-strip ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (kh f64-vec) (r i64) (k f64)) -> f64-vec
     (let* ((all-fit (and (fx> r 0) (fx>= r h)))
            (slots (if all-fit h (fx+ (fxshl r 1) 1)))
            (hn0 (if all-fit 0 (c/max-i64 0 (fx- ry0 r))))
            (sn0 (c/max-i64 0 (fx- hn0 1)))
-           (tr (fx+ w (fxshl r 1))))
-      (harris-resp-stream src w h ry0 ry0 ry1 sn0 hn0 all-fit slots kh r k
-                          (f64-vec-make (fx* 3 (fx+ w 2)) 0.0)
-                          (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
-                          (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* slots w) 0.0)
-                          (f64-vec-make (fx* slots w) 0.0)
-                          (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
+           (step (harris-col-step w slots)))
+      (harris-resp-cols src w h ry0 ry1 0 step all-fit slots hn0 sn0 kh r k
+                        (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
 
   ;; Computes dense Harris corner response map R[0..w*h) via single-fork pmap-vec or streaming sequential ring.
   (def- harris-response-impl ((g c/GrayImg) (sigma f64) (k f64) (lim c/VisionLimits)
@@ -738,10 +758,10 @@
            (not (f64> (f64-vec-ref rmap (fx+ rd x)) v))
            (not (f64> (f64-vec-ref rmap (fx+ rd xp)) v)))))
 
-  ;; Scans one row y of rolling rmap ring with 4-wide fast skip, appending local maxima (v, yx) into cand (count at cand[0]).
-  (def- harris-scan-row ((rmap &f64-vec) (w i64) (nslots i64) (nr i64) (y i64)
-                         (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
-                         (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
+  ;; Scans one row y of a rolling rmap ring (width rw, global left rx0) appending local maxima into cand.
+  (def- harris-scan-row-off ((rmap &f64-vec) (rw i64) (rx0 i64) (nslots i64) (nr i64) (y i64)
+                             (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
+                             (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
     (cond
       ((fx>= x xe) (f64-vec-set cand 0 (f64 nf)))
       ((and (fx<= (fx+ x 4) xe)
@@ -749,7 +769,7 @@
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 1))) thresh))
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 2))) thresh))
             (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 3))) thresh)))
-       (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 4) xe thresh floor-r nf cand))
+       (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 4) xe thresh floor-r nf cand))
       (t
        (let ((v (f64-vec-ref rmap (fx+ rc x))))
          (if (and (f64> v thresh)
@@ -757,23 +777,24 @@
                   (cond
                     ((fx= nr 0) t)
                     ((fx= nr 1) (nms3-ring-p rmap ru rc rd x v))
-                    (t (nms-ring-max-p rmap w nslots y x v nr (fx- 0 nr) (fx- 0 nr)))))
+                    (t (nms-ring-max-p rmap rw nslots y x v nr (fx- 0 nr) (fx- 0 nr)))))
            (let* ((o (fx+ 2 (fxshl nf 1)))
                   ((c0 !f64-vec) (if (fx< (fx+ o 1) (f64-vec-len cand)) cand
                                    (c/copy-f64-span (f64-vec-make (fx+ (fxshl (f64-vec-len cand) 1) 64) 0.0) 0 cand 0 o)))
                   ((c1 !f64-vec) (f64-vec-set c0 o v))
-                  ((c2 !f64-vec) (f64-vec-set c1 (fx+ o 1) (f64 (fxor (fxshl y 16) x)))))
-             (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
-           (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
+                  ((c2 !f64-vec) (f64-vec-set c1 (fx+ o 1) (f64 (fxor (fxshl y 16) (fx+ rx0 x))))))
+             (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
+           (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
 
-  ;; Strictly self-tail-recursive streaming Harris corner engine (O(1) stack on Wasm32): L2 rings + bounded top-K heap.
-  (def- harris-corners-stream ((src u8-vec) (w i64) (h i64) (y i64) (cy1 i64)
-                               (sn i64) (hn i64) (rn i64) (ci i64) (nf i64)
-                               (all-fit bool) (slots i64) (nslots i64)
-                               (kh f64-vec) (r i64) (k f64) (thresh f64) (nr i64) (cap i64)
-                               (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
-                               (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (rmap !f64-vec)
-                               (cand !f64-vec) (hp !f64-vec) (sz i64)) -> f64-vec
+  ;; Strictly self-tail-recursive streaming Harris corner engine (O(1) stack on Wasm32) for response span [rx0, rx0+rw).
+  (def- harris-corners-col-stream ((src u8-vec) (w i64) (h i64) (rx0 i64) (rw i64)
+                                   (sx0 i64) (sw i64) (lpad i64) (rpad i64) (y i64) (cy1 i64)
+                                   (sn i64) (hn i64) (rn i64) (ci i64) (nf i64)
+                                   (all-fit bool) (slots i64) (nslots i64)
+                                   (kh f64-vec) (r i64) (k f64) (thresh f64) (nr i64) (cap i64)
+                                   (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
+                                   (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (rmap !f64-vec)
+                                   (cand !f64-vec) (hp !f64-vec) (sz i64)) -> f64-vec
     (cond
       ((fx< ci nf)
        (let* ((o (fx+ 2 (fxshl ci 1)))
@@ -783,52 +804,87 @@
               (ny (if (fx>= nci nf) (fx+ y 1) y)))
          (cond
            ((fx< sz cap)
-            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
-                                   sbuf txx tyy txy hxx hyy hxy rmap cand (heap-insert-grow hp sz v xy) (fx+ sz 1)))
+            (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                       sbuf txx tyy txy hxx hyy hxy rmap cand (heap-insert-grow hp sz v xy) (fx+ sz 1)))
            ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
-            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
-                                   sbuf txx tyy txy hxx hyy hxy rmap cand (heap-replace-root hp cap v xy) sz))
+            (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                       sbuf txx tyy txy hxx hyy hxy rmap cand (heap-replace-root hp cap v xy) sz))
            (t
-            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
-                                   sbuf txx tyy txy hxx hyy hxy rmap cand hp sz)))))
+            (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                       sbuf txx tyy txy hxx hyy hxy rmap cand hp sz)))))
       ((fx>= y cy1) (heap-pack-compact hp sz))
       ((fx<= rn (fx+ y nr))
        (let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ rn r) 1)))))
          (if (fx< hn hneed)
            (let ((sneed (c/min-i64 h (fx+ hn 2))))
              (if (fx< sn sneed)
-               (harris-corners-stream src w h y cy1 (fx+ sn 1) hn rn 0 0 all-fit slots nslots kh r k thresh nr cap
-                                      (harris-unpack-src src w sn sbuf) txx tyy txy hxx hyy hxy rmap cand hp sz)
-               (let* ((st (fx+ w 2))
+               (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad y cy1 (fx+ sn 1) hn rn 0 0 all-fit slots nslots kh r k thresh nr cap
+                                          (harris-unpack-span src w sn sx0 sw sbuf) txx tyy txy hxx hyy hxy rmap cand hp sz)
+               (let* ((st (fx+ sw 2))
                       (ym (if (fx> hn 0) (fx- hn 1) 0))
                       (yp (if (fx< (fx+ hn 1) h) (fx+ hn 1) (fx- h 1)))
                       (r0 (fx* (fxmod ym 3) st)) (r1 (fx* (fxmod hn 3) st)) (r2 (fx* (fxmod yp 3) st))
-                      (ho (fx* (fxmod hn slots) w))
-                      ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx r 0 w 4.901960784313726e-4))
-                      ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy r 0 w 4.901960784313726e-4))
-                      ((pxy !f64-vec) (harris-clamp-pad (harris-mul-row ix iy txy r 0 w) w r))
-                      ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho w kh r))
-                      ((pxx !f64-vec) (harris-clamp-pad (harris-mul-row ix ix pxy r 0 w) w r))
-                      ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho w kh r))
-                      ((pyy !f64-vec) (harris-clamp-pad (harris-mul-row iy iy ix r 0 w) w r))
-                      ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho w kh r)))
-                 (harris-corners-stream src w h y cy1 sn (fx+ hn 1) rn 0 0 all-fit slots nslots kh r k thresh nr cap
-                                        sbuf pyy iy pxx hx1 hy1 hxy1 rmap cand hp sz))))
-           (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 w rn h slots 0 'clamp kh r))
-                  ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 w rn h slots 0 'clamp kh r))
-                  ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 w rn h slots 0 'clamp kh r))
-                  ((rm1 !f64-vec) (harris-resp-row sxx syy sxy rmap (fx* (fxmod rn nslots) w) 0 w k)))
-             (harris-corners-stream src w h y cy1 sn hn (fx+ rn 1) 0 0 all-fit slots nslots kh r k thresh nr cap
-                                    sbuf sxx syy sxy hxx hyy hxy rm1 cand hp sz)))))
+                      (ho (fx* (fxmod hn slots) rw))
+                      ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx lpad 0 sw 4.901960784313726e-4))
+                      ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy lpad 0 sw 4.901960784313726e-4))
+                      ((pxy !f64-vec) (harris-clamp-pad-span (harris-mul-row ix iy txy lpad 0 sw) lpad sw rpad))
+                      ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho rw kh r))
+                      ((pxx !f64-vec) (harris-clamp-pad-span (harris-mul-row ix ix pxy lpad 0 sw) lpad sw rpad))
+                      ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho rw kh r))
+                      ((pyy !f64-vec) (harris-clamp-pad-span (harris-mul-row iy iy ix lpad 0 sw) lpad sw rpad))
+                      ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho rw kh r)))
+                 (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad y cy1 sn (fx+ hn 1) rn 0 0 all-fit slots nslots kh r k thresh nr cap
+                                            sbuf pyy iy pxx hx1 hy1 hxy1 rmap cand hp sz))))
+           (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 rw rn h slots 0 'clamp kh r))
+                  ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 rw rn h slots 0 'clamp kh r))
+                  ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 rw rn h slots 0 'clamp kh r))
+                  ((rm1 !f64-vec) (harris-resp-row sxx syy sxy rmap (fx* (fxmod rn nslots) rw) 0 rw k)))
+             (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad y cy1 sn hn (fx+ rn 1) 0 0 all-fit slots nslots kh r k thresh nr cap
+                                        sbuf sxx syy sxy hxx hyy hxy rm1 cand hp sz)))))
       (t
        (let* ((floor-r (if (fx< sz cap) thresh (f64-vec-ref hp 0)))
-              (ru (if (fx= nr 1) (fx* (fxmod (fx- y 1) nslots) w) 0))
-              (rc (fx* (fxmod y nslots) w))
-              (rd (if (fx= nr 1) (fx* (fxmod (fx+ y 1) nslots) w) 0))
-              ((c1 !f64-vec) (harris-scan-row rmap w nslots nr y ru rc rd nr (fx- w nr) thresh floor-r 0 cand))
+              (ru (if (fx= nr 1) (fx* (fxmod (fx- y 1) nslots) rw) 0))
+              (rc (fx* (fxmod y nslots) rw))
+              (rd (if (fx= nr 1) (fx* (fxmod (fx+ y 1) nslots) rw) 0))
+              ((c1 !f64-vec) (harris-scan-row-off rmap rw rx0 nslots nr y ru rc rd nr (fx- rw nr) thresh floor-r 0 cand))
               (nf1 (f64->int (f64-vec-ref c1 0))))
-         (harris-corners-stream src w h (if (fx= nf1 0) (fx+ y 1) y) cy1 sn hn rn 0 nf1 all-fit slots nslots kh r k thresh nr cap
-                                sbuf txx tyy txy hxx hyy hxy rmap c1 hp sz)))))
+         (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad (if (fx= nf1 0) (fx+ y 1) y) cy1 sn hn rn 0 nf1 all-fit slots nslots kh r k thresh nr cap
+                                    sbuf txx tyy txy hxx hyy hxy rmap c1 hp sz)))))
+
+  ;; Merges compact candidate buffer cb[2*i..2*i+1] into bounded min-heap (hp, sz), returning compacted top-cap f64-vec.
+  (def- harris-merge-col-buf ((cb f64-vec) (i i64) (n i64) (hp !f64-vec) (sz i64) (cap i64)) -> (pair f64-vec i64)
+    (if (fx>= i n) (cons hp sz)
+      (let* ((o (fxshl i 1)) (v (f64-vec-ref cb o)) (xy (f64-vec-ref cb (fx+ o 1))))
+        (cond
+          ((fx< sz cap) (harris-merge-col-buf cb (fx+ i 1) n (heap-insert-grow hp sz v xy) (fx+ sz 1) cap))
+          ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
+           (harris-merge-col-buf cb (fx+ i 1) n (heap-replace-root hp cap v xy) sz cap))
+          (t (harris-merge-col-buf cb (fx+ i 1) n hp sz cap))))))
+
+  ;; Column-block loop for Harris corners strip (1 full-width tile when slots*w <= 2M, else <= 1.2M-lane tiles).
+  (def- harris-corners-cols ((src u8-vec) (w i64) (h i64) (cy0 i64) (cy1 i64) (cx0 i64) (cx-end i64) (step i64)
+                             (sn0 i64) (hn0 i64) (rn0 i64) (all-fit bool) (slots i64) (nslots i64)
+                             (kh f64-vec) (r i64) (k f64) (thresh f64) (nms-r i64) (cap i64)
+                             (hp !f64-vec) (sz i64)) -> f64-vec
+    (if (fx>= cx0 cx-end) (heap-pack-compact hp sz)
+      (let* ((cx1 (c/min-i64 cx-end (fx+ cx0 step)))
+             (rx0 (fx- cx0 nms-r)) (rx1 (fx+ cx1 nms-r)) (rw (fx- rx1 rx0))
+             (hx0 (fx- rx0 r)) (hx1 (fx+ rx1 r))
+             (sx0 (c/max-i64 0 hx0)) (sx1 (c/min-i64 w hx1))
+             (sw (fx- sx1 sx0)) (lpad (fx- sx0 hx0)) (rpad (fx- hx1 sx1))
+             (tr (fx+ rw (fxshl r 1)))
+             (cb (harris-corners-col-stream src w h rx0 rw sx0 sw lpad rpad cy0 cy1 sn0 hn0 rn0 0 0 all-fit slots nslots
+                                            kh r k thresh nms-r cap
+                                            (f64-vec-make (fx* 3 (fx+ sw 2)) 0.0)
+                                            (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
+                                            (f64-vec-make (fx* slots rw) 0.0) (f64-vec-make (fx* slots rw) 0.0)
+                                            (f64-vec-make (fx* slots rw) 0.0) (f64-vec-make (fx* nslots rw) 0.0)
+                                            (f64-vec-make 130 0.0) (f64-vec-make 64 0.0) 0)))
+        (if (and (fx= sz 0) (fx>= cx1 cx-end))
+          cb
+          (let ((pr (harris-merge-col-buf cb 0 (fxshr (f64-vec-len cb) 1) hp sz cap)))
+            (harris-corners-cols src w h cy0 cy1 cx1 cx-end step sn0 hn0 rn0 all-fit slots nslots
+                                 kh r k thresh nms-r cap (c/copy-f64-span (f64-vec-make (f64-vec-len (car pr)) 0.0) 0 (car pr) 0 (f64-vec-len (car pr))) (cdr pr)))))))
 
   ;; Fused single-strip streaming Harris corner detector returning compact top-cap candidates from rows [y0, y1).
   (def- harris-corners-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
@@ -843,13 +899,9 @@
                (rn0 (fx- cy0 nms-r))
                (hn0 (if all-fit 0 (c/max-i64 0 (fx- rn0 r))))
                (sn0 (c/max-i64 0 (fx- hn0 1)))
-               (tr (fx+ w (fxshl r 1))))
-          (harris-corners-stream src w h cy0 cy1 sn0 hn0 rn0 0 0 all-fit slots nslots kh r k thresh nms-r cap
-                                 (f64-vec-make (fx* 3 (fx+ w 2)) 0.0)
-                                 (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
-                                 (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* slots w) 0.0)
-                                 (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* nslots w) 0.0)
-                                 (f64-vec-make 130 0.0) (f64-vec-make 64 0.0) 0)))))
+               (step (harris-col-step w slots)))
+          (harris-corners-cols src w h cy0 cy1 nms-r (fx- w nms-r) step sn0 hn0 rn0 all-fit slots nslots
+                               kh r k thresh nms-r cap (f64-vec-make 64 0.0) 0)))))
 
   ;; Shared fused single-fork Harris corner detector with bounded top-K streaming min-heap (<= 100,000 corners).
   (def- harris-corners-impl ((g c/GrayImg) (sigma f64) (k f64) (thresh f64) (nms-r i64) (max-corners i64)
