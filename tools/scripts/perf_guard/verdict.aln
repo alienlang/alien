@@ -7,7 +7,7 @@
           row-limit budget-of profile-metrics
           load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row verdict-at gate1-limit ratchet-value
-          load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p
+          load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage
           check-budget-diff check-budget-diff-files check-workloads check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet)
 
@@ -273,18 +273,21 @@
   (def- jstr ((x str)) -> str
     (cat "\"" (js/json-escape x) "\""))
 
-  ;; Returns the positive abs_limit_bytes override for id in budgets b, or -1 when absent.
+  ;; Returns the non-negative abs_limit_bytes override for id in budgets b (0 = strict zero-growth), or -1 when absent.
+  ;; Zero-growth rails (size.tests_non_aln.loc) always clamp to 0 (+0 lines allowed) in both Gate 1 and Gate 2.
   (def- abs-cap ((b any) (id str)) -> i64
-    (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
-      (if (and (mapp am) (has am id) (fixnump (get am id)) (fx> (get am id) 0))
-        (get am id)
-        -1)))
+    (if (equal id "size.tests_non_aln.loc")
+      0
+      (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
+        (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0))
+          (get am id)
+          -1))))
 
-  ;; Effective Gate 2 upper limit for metric id: applies abs_limit_bytes cap and small-count noise floors.
+  ;; Effective Gate 2 upper limit for metric id: applies abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
   (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64
     (let* ((l0 (limit-of bud tol))
            (cap (abs-cap b id))
-           (l (if (fx> cap 0) (min-i64 l0 (fx+ bud cap)) l0)))
+           (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0)))
       (cond
         ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
         ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000)))
@@ -420,9 +423,9 @@
                           (bad-val (cons (cat name "." (str k) " must be an integer in " (str lo) ".." (str hi)) acc))
                           (t acc))))))
 
-  ;; Validates optional abs_limit_bytes map: positive integers under size.* keys.
+  ;; Validates optional abs_limit_bytes map: non-negative integers (0 = strict zero-growth freeze) under size.* keys.
   (def- check-abs-limits ((m any) (known-size-ids (list str)) (acc (list str))) -> (list str)
-    (check-int-map m "abs_limit_bytes" known-size-ids 1 1000000000000000 acc))
+    (check-int-map m "abs_limit_bytes" known-size-ids 0 1000000000000000 acc))
 
   ;; True when x is a 64-character lowercase hexadecimal SHA-256 digest.
   (def- hex64-p ((x any)) -> bool
@@ -652,13 +655,13 @@
       ((fx< bv 0) -1)
       ((and (fx= bv 0) (equal c "invariant")) 0)
       ((and (fx= bv 0) (equal c "size"))
-       (let ((cap (abs-cap b id))) (if (fx> cap 0) cap 0)))
+       (let ((cap (abs-cap b id))) (if (fx>= cap 0) cap 0)))
       ((fx= bv 0) -1)
       ((equal c "compile_insns") (limit-of bv 50))
       ((equal c "runtime_insns") (limit-of bv 30))
       ((equal c "size")
        (let ((l (limit-of bv 20)) (cap (abs-cap b id)))
-         (if (fx> cap 0) (min-i64 l (fx+ bv cap)) l)))
+         (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
       ((equal c "cachegrind") (limit-of bv 100))
       ((equal c "mem")
        (let ((l (limit-of bv 500)))
@@ -719,7 +722,9 @@
            (perf-ok (and (mapp opts) (not (null (get opts "perf-ok")))))
            (quiet-ok (and (mapp opts) (not (null (get opts "quiet-ok")))))
            (base-m (if (and (mapp opts) (mapp (get opts "baseline"))) (get opts "baseline") nil))
-           (bn-pair (base-val-n base-m id))
+           (legacy-tests-loc (and (equal id "size.tests.loc") (mapp base-m)
+                                  (has base-m "size.tests.loc") (not (has base-m "size.tests_non_aln.loc"))))
+           (bn-pair (if legacy-tests-loc (vec -1 0) (base-val-n base-m id)))
            (bv (at bn-pair 0))
            (base-n (at bn-pair 1))
            (is-mt-rss (mt-par-rss-p id))
@@ -774,6 +779,20 @@
       t
       (let ((v (get root "stage2_rss_mode")))
         (and (stringp v) (member-str v (list "3-core" "solo" "solo-confirm"))))))
+
+  ;; Checks that every non-INFO measured row has a baseline entry when --baseline was supplied.
+  ;; Allows size.tests_non_aln.loc to be absent only on recognized legacy .aln-only baseline reports
+  ;; (reports containing size.tests.loc without size.tests_non_aln.loc), while Gate 2 stays active.
+  (def check-baseline-coverage ((base-m any) (rows (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((or (null base-m) (null rows)) (reverse acc))
+      ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO"))
+       (check-baseline-coverage base-m (cdr rows) acc))
+      ((has base-m (at (car rows) 0)) (check-baseline-coverage base-m (cdr rows) acc))
+      ((and (equal (at (car rows) 0) "size.tests_non_aln.loc") (has base-m "size.tests.loc"))
+       (check-baseline-coverage base-m (cdr rows) acc))
+      (t (check-baseline-coverage base-m (cdr rows)
+                                  (cons (cat "--baseline: missing baseline row for " (at (car rows) 0)) acc)))))
 
   ;; Reads the validated stage2_rss_mode captured from the single-read baseline snapshot ("" for legacy reports).
   (def baseline-mode-of ((base-m any)) -> str
