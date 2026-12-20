@@ -774,11 +774,62 @@
        "  else { printf(\"FAIL export_admit pos r1=%ld r2=%ld fl=%u r=%u g=%u\\n\", (long)r1, (long)r2, fl_after, r_after, g_after); fails++; }\n"
        "}\n"))
 
+;; C regression harness for kcore_leaf_elf_plan_check and O(n log n) kcore_leaf_sort_u64.
+(def- c-harness-kcore-elf () -> str
+  (cat "extern int64_t kcore_leaf_elf_plan_check(const uint8_t *img, int64_t ilen, int64_t ph, uint8_t *used, int64_t ulen);\n"
+       "extern int64_t kcore_leaf_sort_u64(uint8_t *arr, int64_t alen, int64_t n);\n"
+       "static void wr32le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }\n"
+       "static void wr64le(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }\n"
+       "static void set_phdr(uint8_t *img, int idx, uint32_t ty, uint32_t fl, uint64_t va, uint64_t fsz, uint64_t msz) {\n"
+       "  uint8_t *ph = img + 64 + idx * 56;\n"
+       "  memset(ph, 0, 56);\n"
+       "  wr32le(ph + 0, ty); wr32le(ph + 4, fl); wr64le(ph + 16, va); wr64le(ph + 32, fsz); wr64le(ph + 40, msz);\n"
+       "}\n"
+       "static void test_kcore_elf_plan(void) {\n"
+       "  uint8_t img[512], used[32];\n"
+       "  int kp = 0, kf = 0;\n"
+       "  /* 1. Empty PT_LOAD at low vaddr=0x1001 + valid PT_LOAD: skipped safely (no Ring-0 ud2 trap). */\n"
+       "  memset(img, 0, sizeof img); wr64le(img + 24, 0x40000000ull); wr64le(img + 32, 64);\n"
+       "  set_phdr(img, 0, 1, 4, 0x1001ull, 0, 0);\n"
+       "  set_phdr(img, 1, 1, 5, 0x40000000ull, 0x1000, 0x1000);\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 2, used, sizeof used) == 1) kp++; else kf++;\n"
+       "  /* 2. Empty PT_LOAD inside window vaddr=0x40000001 + valid PT_LOAD: skipped (not -11 overlap). */\n"
+       "  set_phdr(img, 0, 1, 4, 0x40000001ull, 0, 0);\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 2, used, sizeof used) == 1) kp++; else kf++;\n"
+       "  /* 3. Only empty PT_LOAD -> -17 (zero loadable segments). */\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 1, used, sizeof used) == -17) kp++; else kf++;\n"
+       "  /* 4. Out-of-window non-empty PT_LOAD -> -1 (no ud2). */\n"
+       "  set_phdr(img, 0, 1, 5, 0x1000ull, 0x1000, 0x1000);\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 1, used, sizeof used) == -1) kp++; else kf++;\n"
+       "  /* 5. Overlapping non-empty PT_LOADs -> -11. */\n"
+       "  set_phdr(img, 0, 1, 5, 0x40000000ull, 0x1000, 0x1000);\n"
+       "  set_phdr(img, 1, 1, 4, 0x40000800ull, 0x800, 0x800);\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 2, used, sizeof used) == -11) kp++; else kf++;\n"
+       "  /* 6. Non-executable entry -> -12. */\n"
+       "  wr64le(img + 24, 0x40005000ull);\n"
+       "  if (kcore_leaf_elf_plan_check(img, sizeof img, 1, used, sizeof used) == -12) kp++; else kf++;\n"
+       "  /* 7. O(n log n) unsigned heapsort over 512 u64s (incl. MSB-set values >= 2^63) + bounds checks. */\n"
+       "  uint64_t sarr[512];\n"
+       "  for (int i = 0; i < 512; ++i) sarr[i] = ((uint64_t)(511 - i) * 2654435761ull) ^ ((i & 1) ? (1ull << 63) : 0ull);\n"
+       "  sarr[0] = ~0ull; sarr[1] = 0ull; sarr[2] = (1ull << 63); sarr[3] = (1ull << 63) - 1ull;\n"
+       "  int sok = (kcore_leaf_sort_u64((uint8_t*)sarr, sizeof sarr, 512) == 0 &&\n"
+       "             kcore_leaf_sort_u64((uint8_t*)sarr, sizeof sarr, 0) == 0 &&\n"
+       "             kcore_leaf_sort_u64((uint8_t*)sarr, sizeof sarr, 1) == 0 &&\n"
+       "             kcore_leaf_sort_u64((uint8_t*)sarr, sizeof sarr, -1) == -1 &&\n"
+       "             kcore_leaf_sort_u64((uint8_t*)sarr, sizeof sarr, 513) == -1 &&\n"
+       "             sarr[0] == 0ull && sarr[511] == ~0ull);\n"
+       "  for (int i = 1; sok && i < 512; ++i) if (sarr[i - 1] > sarr[i]) sok = 0;\n"
+       "  if (sok) kp++; else kf++;\n"
+       "  printf(\"KCORE-ELF-PLAN-REGRESS: passed=%d failed=%d\\n\", kp, kf);\n"
+       "  if (kf) fails += kf;\n"
+       "}\n"))
+
 ;; Assembles the full C differential test harness source.
 (def- build-c-harness () -> str
   (cat (c-harness-head)
        (c-harness-extra)
        (c-harness-export-admit)
+       (c-harness-kcore-elf)
        "int main(void) {\n"
        (emit-sha256-case 1 "")
        (emit-sha256-case 2 "abc")
@@ -806,6 +857,7 @@
        (gen-net-core-cases)
        "  test_slot1_and_ipc32();\n"
        "  test_export_admit();\n"
+       "  test_kcore_elf_plan();\n"
        "  printf(\"CAPSTONE-LEAVES-DIFF: passed=%d failed=%d\\n\", passed, fails);\n"
        "  return fails ? 1 : 0;\n"
        "}\n"))
@@ -821,6 +873,10 @@
          (x64-dump (cat work "/capstone-leaves.x64.airdump"))
          (a64-dump (cat work "/capstone-leaves.a64.airdump"))
          (obj (cat work "/capstone-leaves.o"))
+         (kelf (cat work "/capstone-kcore-leaves.elf"))
+         (kasm (cat work "/capstone-kcore-leaves.S"))
+         (kdump (cat work "/capstone-kcore-leaves.x64.airdump"))
+         (kobj (cat work "/capstone-kcore-leaves.o"))
          (c-src (cat work "/test_harness.c"))
          (c-bin (cat work "/test_harness")))
     (write-file emit-src
@@ -831,21 +887,25 @@
                           (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_net_leaves.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n")))
+                          (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_tpm_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_kcore_leaves.aln") "\n")))
     (if (not (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                            "--aln-file-arg" emit-src "--out-elf" exe)
                      600))
       (progn (sh/rm-rf work) 1)
       (let* ((r1 (sh/exec-timeout 300 nil (list exe "--call" "xa-capstone-emit" "--args" (str (list elf asm x64-dump))) ""))
              (r2 (sh/exec-timeout 300 nil (list exe "--call" "xa-capstone-emit-a64-dump" "--args" (str (list a64-dump))) ""))
+             (rk (sh/exec-timeout 300 nil (list exe "--call" "xa-kcore-emit" "--args" (str (list kelf kasm kdump))) ""))
              (v1 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" x64-dump "--strict-unpriv") ""))
              (v2 (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" a64-dump "--strict-unpriv") "")))
         (print (cat "x86-64 MIR verify: " (s/trim (at v1 1))))
         (print (cat "AArch64 MIR verify: " (s/trim (at v2 1))))
-        (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+        (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at rk 0) 0))
                 (not (fx= (at v1 0) 0)) (not (fx= (at v2 0) 0)))
           (progn
             (print-err (cat "r1=" (at r1 1) (at r1 2) "\nr2=" (at r2 1) (at r2 2)
+                            "\nrk=" (at rk 1) (at rk 2)
                             "\nv1=" (at v1 1) (at v1 2) "\nv2=" (at v2 1) (at v2 2)))
             (sh/rm-rf work)
             1)
@@ -861,7 +921,8 @@
                     (cc-p (if (null cc-bin) "" cc-bin)))
                 (write-file c-src (build-c-harness))
                 (if (and (run-ok (list as-p "-I" work asm "-o" obj) 60)
-                         (run-ok (list cc-p "-O2" "-Wall" "-Wextra" c-src obj "-o" c-bin) 60))
+                         (run-ok (list as-p "-I" work kasm "-o" kobj) 60)
+                         (run-ok (list cc-p "-O2" "-Wall" "-Wextra" c-src obj kobj "-o" c-bin) 60))
                   (let ((run-res (sh/exec-timeout 60 nil (list c-bin) "")))
                     (print (s/trim (at run-res 1)))
                     (if (not (equal (at run-res 2) "")) (print-err (at run-res 2)))

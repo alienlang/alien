@@ -415,9 +415,354 @@
           (return 32)))
       (return 0))))
 
-;; Full Ring-0 Keystore & AOSK Typed Alien-S leaf module (16 leaves).
+;; Ring-0 AOSK stage-root validation, write/flush log tracking, and manifest span/apply leaves.
+(def xa-ks-stage-src ()
+  '(;; Searches g_tx_seal_log[0..cnt) (56 B/rec: bseq@0, wctr@4, tag@8..24, sha@24..56) for meta[0..56). Returns 1/0.
+    (def ks_leaf_tx_seal_log_has ((log (slice u8)) (cnt i64) (meta (slice u8))) -> i64
+      (if (or (< (len meta) 56) (< cnt 0) (> (* cnt 56) (len log))) (return 0))
+      (let ((bseq i64 (load-u32 meta 0)) (wctr i64 (load-u32 meta 4)) (i i64 0))
+        (while (< i cnt)
+          (let ((o i64 (* i 56)))
+            (if (and (= (load-u32 log o) bseq) (= (load-u32 log (+ o 4)) wctr))
+              (let ((k i64 0) (d i64 0))
+                (while (< k 48)
+                  (set! d (bit-or d (bit-xor (at log (+ (+ o 8) k)) (at meta (+ 8 k)))))
+                  (set! k (+ k 1)))
+                (if (= d 0) (return 1)))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Parses AOSKBLK1 header from sec[0..64) + sha[0..32) into AoskTxWriteRec (80 B). Returns 1 if AOSKBLK1 else 0.
+    (def ks_leaf_r3_on_blk_write ((sec (slice u8)) (sha (slice u8)) (wr (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len sec) 64) (< (len sha) 32) (< (len wr) 80)) (return 0))
+        (set! _ (call-leaf ks_zero_range wr 0 80))
+        (let ((isb i64 (if (= (load-u64 sec 0) 3552016578727071553) 1 0)))
+          (put! wr 0 isb)
+          (if (!= isb 0)
+            (progn
+              (put-u32! wr 4 (load-u32 sec 32))
+              (put-u32! wr 8 (load-u32 sec 36))
+              (put-u64! wr 16 (load-u64 sec 16))
+              (put-u64! wr 24 (load-u64 sec 24))
+              (set! _ (call-leaf ks_copy_range wr sec (bit-or (shl 32 24) 48) 16))))
+          (set! _ (call-leaf ks_copy_range wr sha (shl 48 24) 32))
+          (return isb))))
+
+    ;; Marks every written AoskTxWriteRec in g_r3_tx_writes[0..256) (80 B/rec) as flushed.
+    (def ks_leaf_r3_on_blk_flush ((wrs (slice u8 mut))) -> i64
+      (if (< (len wrs) 20480) (return -1))
+      (let ((i i64 0))
+        (while (< i 256)
+          (let ((o i64 (* i 80)))
+            (if (!= (at wrs o) 0) (put! wrs (+ o 1) 1)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Scans AoskManifest seq_gen[1..255] and returns (live_cnt << 32) | (min_lba << 16) | max_lba.
+    (def ks_leaf_manifest_lba_span ((man (slice u8))) -> i64
+      (if (< (len man) 7432) (return 0))
+      (let ((s i64 1) (lo i64 256) (hi i64 0) (cnt i64 0))
+        (while (< s 256)
+          (if (!= (load-u64 man (shl s 3)) 0)
+            (let ((lba i64 (at man (+ 2048 s))))
+              (if (< lba lo) (set! lo lba))
+              (if (> lba hi) (set! hi lba))
+              (set! cnt (+ cnt 1))))
+          (set! s (+ s 1)))
+        (return (bit-or (shl cnt 32) (bit-or (shl lo 16) hi)))))
+
+    ;; Validates staged_man[1..255] against cur_man, mirror_lba, live_bm, next_gen, stage_lo, stage_hi.
+    ;; params[0..56): next_gen(8) stage_lo(4) stage_hi(4) mirror_lba(4) rsv(4) live_bm(32). Returns 1 ok, 0 invalid.
+    (def ks_leaf_stage_check_retained ((sman (slice u8)) (cman (slice u8)) (p (slice u8))) -> i64
+      (if (or (< (len sman) 7432) (< (len cman) 7432) (< (len p) 56)) (return 0))
+      (let* ((ngen i64 (load-u64 p 0)) (slo i64 (load-u32 p 8)) (shi i64 (load-u32 p 12))
+             (mlba i64 (load-u32 p 16)) (s i64 1))
+        (if (!= (load-u32 sman 7424) mlba) (return 0))
+        (while (< s 256)
+          (let ((sg i64 (load-u64 sman (shl s 3))))
+            (if (!= sg 0)
+              (let ((lba i64 (at sman (+ 2048 s))) (sw i64 (load-u32 sman (+ 2304 (shl s 2)))))
+                (if (= lba mlba) (return 0))
+                (if (= sg ngen)
+                  (let ((bm i64 (load-u64 p (+ 24 (shl (shr lba 6) 3)))))
+                    (if (or (!= (bit-and (shr bm (bit-and lba 63)) 1) 0) (u< sw slo) (u>= sw shi)) (return 0)))
+                  (progn
+                    (if (or (!= sg (load-u64 cman (shl s 3))) (!= lba (at cman (+ 2048 s)))
+                            (!= sw (load-u32 cman (+ 2304 (shl s 2)))))
+                      (return 0))
+                    (let ((k i64 0) (d i64 0) (to i64 (+ 3328 (shl s 4))))
+                      (while (< k 16)
+                        (set! d (bit-or d (bit-xor (at sman (+ to k)) (at cman (+ to k)))))
+                        (set! k (+ k 1)))
+                      (if (!= d 0) (return 0))))))))
+          (set! s (+ s 1)))
+        (return 1)))
+
+    ;; Verifies every next_gen block in sman against g_r3_tx_writes[256] and g_tx_seal_log[0..scnt).
+    ;; spack[0..3584) holds g_tx_seal_log[64], spack[3584..3592) holds next_gen, spack[3592..3596) holds scnt.
+    (def ks_leaf_stage_check_writes ((sman (slice u8)) (wrs (slice u8)) (spack (slice u8))) -> i64
+      (if (or (< (len sman) 7432) (< (len wrs) 20480) (< (len spack) 3600)) (return 0))
+      (let ((ngen i64 (load-u64 spack 3584)) (scnt i64 (load-u32 spack 3592)) (s i64 1))
+        (if (u> scnt 64) (return 0))
+        (while (< s 256)
+          (if (= (load-u64 sman (shl s 3)) ngen)
+            (let* ((lba i64 (at sman (+ 2048 s)))
+                   (bw i64 (load-u32 sman (+ 2304 (shl s 2))))
+                   (wo i64 (* lba 80))
+                   (to i64 (+ 3328 (shl s 4))))
+              (if (or (= (at wrs wo) 0) (= (at wrs (+ wo 1)) 0) (!= (load-u32 wrs (+ wo 4)) s)
+                      (!= (load-u32 wrs (+ wo 8)) bw) (!= (load-u64 wrs (+ wo 16)) ngen)
+                      (!= (load-u64 wrs (+ wo 24)) ngen))
+                (return 0))
+              ;; Check tag match with sman
+              (let ((k i64 0) (d i64 0))
+                (while (< k 16)
+                  (set! d (bit-or d (bit-xor (at wrs (+ (+ wo 32) k)) (at sman (+ to k)))))
+                  (set! k (+ k 1)))
+                (if (!= d 0) (return 0)))
+              ;; Check presence in g_tx_seal_log[0..scnt)
+              (let ((i i64 0) (found i64 0))
+                (while (and (< i scnt) (= found 0))
+                  (let ((lo i64 (* i 56)))
+                    (if (and (= (load-u32 spack lo) s) (= (load-u32 spack (+ lo 4)) bw))
+                      (let ((k i64 0) (d i64 0))
+                        (while (< k 16)
+                          (set! d (bit-or d (bit-xor (at spack (+ (+ lo 8) k)) (at sman (+ to k)))))
+                          (set! k (+ k 1)))
+                        (set! k 0)
+                        (while (< k 32)
+                          (set! d (bit-or d (bit-xor (at spack (+ (+ lo 24) k)) (at wrs (+ (+ wo 48) k)))))
+                          (set! k (+ k 1)))
+                        (if (= d 0) (set! found 1)))))
+                  (set! i (+ i 1)))
+                (if (= found 0) (return 0)))))
+          (set! s (+ s 1)))
+        (return 1)))))
+
+;; KeystoreCap slot write/rollback/init, admit_args packer, and kernel-direct staged manifest updater.
+(def xa-ks-ops-src ()
+  '(;; Applies sealed mask/lba/wctr/tag from txp[0..5420) onto sman[0..7432) after copying from cman[0..7432).
+    ;; txp: mask[4](32)@0, lba[256]@32, wctr[256]@288, tag[256][16]@1312, next_gen(8)@5408, mirror_lba(4)@5416.
+    (def ks_leaf_apply_tx_to_manifest ((cman (slice u8)) (txp (slice u8)) (sman (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len cman) 7432) (< (len txp) 5420) (< (len sman) 7432)) (return -1))
+        (set! _ (call-leaf ks_copy_range sman cman 0 7432))
+        (let ((ngen i64 (load-u64 txp 5408)) (s i64 1))
+          (while (< s 256)
+            (let ((mw i64 (load-u64 txp (shl (shr s 6) 3))))
+              (if (!= (bit-and (shr mw (bit-and s 63)) 1) 0)
+                (progn
+                  (put-u64! sman (shl s 3) ngen)
+                  (put! sman (+ 2048 s) (at txp (+ 32 s)))
+                  (put-u32! sman (+ 2304 (shl s 2)) (load-u32 txp (+ 288 (shl s 2))))
+                  (set! _ (call-leaf ks_copy_range sman txp (bit-or (shl (+ 3328 (shl s 4)) 24) (+ 1312 (shl s 4))) 16)))))
+            (set! s (+ s 1)))
+          (put-u64! sman 0 0) (put! sman 2048 0) (put-u32! sman 2304 0)
+          (set! _ (call-leaf ks_zero_range sman 3328 16))
+          (put-u32! sman 7424 (load-u32 txp 5416))
+          (return 0))))
+
+    ;; KeystoreCap slot mutations over g_ks_caps[32] (56 B/slot): op=0 init root slot 0, op=1 mint slot, op=2 rollback.
+    ;; p[0..48): slot(4) owner_dom(4) owner_gen(4) parent_slot(4) parent_ep(4) op_mask(4) flags(4) new_ep(4) store_id(16).
+    ;; Returns new_ep on mint, 0 on init/rollback, -1 on bounds error.
+    (def ks_leaf_cap_slot_op ((caps (slice u8 mut)) (op i64) (p (slice u8))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len caps) 1792) (< (len p) 48)) (return -1))
+        (let ((sl i64 (load-u32 p 0)))
+          (if (u>= sl 32) (return -1))
+          (let ((o i64 (* sl 56)))
+            (if (= op 0)
+              (progn
+                (set! _ (call-leaf ks_zero_range caps 0 1792))
+                (put-u64! caps 0 1) (put-u32! caps 8 2) (put-u32! caps 12 1)
+                (put-u32! caps 16 1) (put-u32! caps 20 4294967295) (put-u32! caps 24 0)
+                (put-u32! caps 44 (load-u32 p 20)) (put-u32! caps 48 0) (put! caps 52 1) (put! caps 53 0)
+                (return 0)))
+            (if (= op 1)
+              (let* ((ep0 i64 (bit-and (+ (load-u32 caps (+ o 16)) 1) 4294967295))
+                     (ep i64 (if (= ep0 0) 1 ep0)))
+                (put-u64! caps o 1)
+                (put-u32! caps (+ o 8) (load-u32 p 4))
+                (put-u32! caps (+ o 12) (load-u32 p 8))
+                (put-u32! caps (+ o 16) ep)
+                (put-u32! caps (+ o 20) (load-u32 p 12))
+                (put-u32! caps (+ o 24) (load-u32 p 16))
+                (set! _ (call-leaf ks_copy_range caps p (bit-or (shl (+ o 28) 24) 32) 16))
+                (put-u32! caps (+ o 44) (load-u32 p 20))
+                (put-u32! caps (+ o 48) (load-u32 p 24))
+                (put! caps (+ o 52) 1)
+                (return ep)))
+            (if (= op 2)
+              (let ((want_ep i64 (load-u32 p 28)))
+                (if (and (!= (at caps (+ o 52)) 0) (= (load-u32 caps (+ o 16)) want_ep))
+                  (progn
+                    (put! caps (+ o 52) 0) (put-u32! caps (+ o 8) 0) (put-u32! caps (+ o 12) 0)
+                    (put-u32! caps (+ o 44) 0) (put-u32! caps (+ o 48) 0)
+                    (set! _ (call-leaf ks_zero_range caps (+ o 28) 16))))
+                (return 0)))
+            (return -1)))))
+
+    ;; Packs the 184-byte admit_args buffer for cap_ks_op_admit from cap_snap(56) and 11-u64 params(88).
+    ;; p: op@0 cdom@8 cgen@16 anc_ok@24 req_ep@32 smatch@40 bm_rdy@48 tx_act@56 frozen@64 dead@72 live_ok@80.
+    (def ks_leaf_build_admit_args ((cap (slice u8)) (p (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len cap) 56) (< (len p) 88) (< (len out) 184)) (return -1))
+        (set! _ (call-leaf ks_zero_range out 0 184))
+        (put-u64! out 0 (load-u64 p 0))
+        (put-u64! out 8 (load-u64 p 8))
+        (put-u64! out 16 (load-u64 p 16))
+        (put-u64! out 24 (at cap 52))
+        (put-u64! out 32 (load-u64 p 24))
+        (put-u64! out 40 (load-u32 cap 8))
+        (put-u64! out 48 (load-u32 cap 12))
+        (put-u64! out 56 (load-u32 cap 16))
+        (put-u64! out 64 (load-u64 p 32))
+        (put-u64! out 72 (load-u32 cap 44))
+        (put-u64! out 80 (load-u32 cap 48))
+        (put-u64! out 104 (load-u64 p 40))
+        (put-u64! out 144 (load-u64 p 48))
+        (put-u64! out 152 (load-u64 p 56))
+        (put-u64! out 160 (load-u64 p 64))
+        (put-u64! out 168 (load-u64 p 72))
+        (put-u64! out 176 (load-u64 p 80))
+        (return 0)))
+
+    ;; Packs 32-byte KS_OP_AOSK_UNSEAL_BLOCK response header into out[0..32) from unseal_prep buffer prep[72..102).
+    (def ks_leaf_pack_unseal_rsp ((prep (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len prep) 104) (< (len out) 32)) (return -1))
+      (put-u64! out 0 (load-u64 prep 72))  (put-u64! out 8 (load-u64 prep 80))
+      (put-u32! out 16 (load-u32 prep 88)) (put-u32! out 20 (load-u32 prep 92))
+      (put-u32! out 24 (load-u32 prep 96)) (put-u16! out 28 (load-u16 prep 100))
+      (put-u16! out 30 0)
+      (return 0))
+
+    ;; Packs kkeystore_stage1_verify_sigs args into out[0..664) from entries_5x and hdr(frame_ok, n_entries, thr).
+    (def ks_leaf_pack_sig_args ((ents (slice u8)) (hdr (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len hdr) 24) (< (len out) 664)) (return -1))
+      (let ((n i64 (load-u64 hdr 8)))
+        (if (or (u> n 16) (> (* n 40) (len ents))) (return -1))
+        (put-u64! out 0 (load-u64 hdr 0)) (put-u64! out 8 n) (put-u64! out 16 (load-u64 hdr 16))
+        (let ((bytes i64 (* n 40)) (i i64 0))
+          (while (< i bytes) (put-u64! out (+ 24 i) (load-u64 ents i)) (set! i (+ i 8)))
+          (return (+ 24 bytes)))))))
+
+;; Keystore syscall request validators (RESERVE, SEAL, STAGE, MINT, COMMIT/ABORT/GENESIS) and R3 admission/C8 helpers.
+(def xa-ks-req-src ()
+  '(;; Validates KS_OP_AOSK_RESERVE request req[0..16) against TPM anchor[0..112).
+    ;; Returns 0 ok, -1 AOS_EINVAL, or -2 AOS_EAOSK_STALE.
+    (def ks_leaf_check_reserve_req ((req (slice u8)) (anc (slice u8))) -> i64
+      (if (or (< (len req) 16) (< (len anc) 112)) (return -1))
+      (let* ((ngen i64 (load-u64 req 0)) (bcnt i64 (load-u32 req 8)) (rsv i64 (load-u32 req 12))
+             (cgen i64 (load-u64 anc 8)) (cfl i64 (load-u64 anc 48)))
+        (if (or (!= rsv 0) (< bcnt 1) (> bcnt 64)) (return -1))
+        (if (or (!= (at anc 0) 1) (!= (load-u64 anc 56) 0)
+                (!= ngen (+ cgen 1)) (u>= (+ cfl bcnt) 16777216))
+          (return -2))
+        (return 0)))
+
+    ;; Validates KS_OP_AOSK_SEAL_BLOCK request header req[0..24) against tx state st[0..104).
+    ;; st: tx_tok@0 cdom@8 odom@16 cgen@24 ogen@32 sopen@40 nwctr@48 lwctr@56 scnt@64 mask[4]@72..104.
+    ;; Returns 0 ok, -1 AOS_EINVAL, or -2 AOS_EAOSK_STALE.
+    (def ks_leaf_check_seal_req ((req (slice u8)) (st (slice u8))) -> i64
+      (if (or (< (len req) 24) (< (len st) 104)) (return -1))
+      (let* ((tok i64 (load-u64 req 0)) (bseq i64 (load-u32 req 8))
+             (rsv1 i64 (load-u16 req 14)) (plen i64 (load-u32 req 16)) (rsv2 i64 (load-u32 req 20)))
+        (if (or (!= rsv1 0) (!= rsv2 0) (u> plen 4032) (u>= bseq 256)) (return -1))
+        (if (or (= tok 0) (!= tok (load-u64 st 0))
+                (!= (load-u64 st 8) (load-u64 st 16)) (!= (load-u64 st 24) (load-u64 st 32))
+                (= (load-u64 st 40) 0) (u>= (load-u64 st 48) (load-u64 st 56))
+                (u>= (load-u64 st 64) 64))
+          (return -2))
+        (let ((mw i64 (load-u64 st (+ 72 (shl (shr bseq 6) 3)))))
+          (if (!= (bit-and (shr mw (bit-and bseq 63)) 1) 0) (return -1)))
+        (return 0)))
+
+    ;; Validates KS_OP_AOSK_STAGE_ROOT request req[0..56) against tx state + bitmaps st[0..120).
+    ;; st: tx_tok@0 tx_gen@8 cdom@16 odom@24 cgen@32 ogen@40 sopen@48 live_bm[4]@56..88 alloc_bm[4]@88..120.
+    ;; Returns 0 ok, -1 AOS_EINVAL, or -2 AOS_EAOSK_STALE.
+    (def ks_leaf_check_stage_req ((req (slice u8)) (st (slice u8))) -> i64
+      (if (or (< (len req) 56) (< (len st) 120)) (return -1))
+      (let* ((tok i64 (load-u64 req 0)) (ngen i64 (load-u64 req 8))
+             (mlba i64 (load-u32 req 48)) (rsv i64 (load-u32 req 52)))
+        (if (or (!= rsv 0) (= (call-leaf ks_range_zero_p req 16 32) 1) (< mlba 3) (>= mlba 256)) (return -1))
+        (let* ((wi i64 (shl (shr mlba 6) 3))
+               (bm i64 (bit-or (load-u64 st (+ 56 wi)) (load-u64 st (+ 88 wi)))))
+          (if (!= (bit-and (shr bm (bit-and mlba 63)) 1) 0) (return -1)))
+        (if (or (= tok 0) (!= tok (load-u64 st 0)) (!= ngen (load-u64 st 8))
+                (!= (load-u64 st 16) (load-u64 st 24)) (!= (load-u64 st 32) (load-u64 st 40))
+                (= (load-u64 st 48) 0))
+          (return -2))
+        (return 0)))
+
+    ;; Validates KS_OP_CAP_MINT request req[0..32) against cap_snap[0..56) and fills admit_args[88..112).
+    ;; Returns 0 ok or -1 AOS_EINVAL.
+    (def ks_leaf_check_mint_req ((req (slice u8)) (cap (slice u8)) (admit (slice u8 mut))) -> i64
+      (if (or (< (len req) 32) (< (len cap) 56) (< (len admit) 160)) (return -1))
+      (let ((tdom i64 (load-u32 req 0)) (rmask i64 (load-u32 req 4))
+            (rfl i64 (load-u32 req 8)) (rsv i64 (load-u32 req 12)))
+        (if (or (!= rsv 0) (u>= tdom 16)) (return -1))
+        (let ((sm i64 (if (= (call-leaf ks_range_zero_p cap 28 16) 1) 1 0)))
+          (if (= sm 0)
+            (let ((diff i64 0) (i i64 0))
+              (while (< i 16)
+                (set! diff (bit-or diff (bit-xor (at cap (+ 28 i)) (at req (+ 16 i)))))
+                (set! i (+ i 1)))
+              (if (= diff 0) (set! sm 1))))
+          (put-u64! admit 88 rmask) (put-u64! admit 96 rfl) (put-u64! admit 104 sm)
+          (return 0))))
+
+    ;; Validates KS_OP_AOSK_COMMIT (op=0 full, op=3 pre-TPM token+gen), ABORT (op=1), or GENESIS (op=2).
+    ;; st[0..56): op@0 tx_tok@8 tx_gen@16 cdom@24 odom@32 cgen@40 ogen@48.
+    ;; Returns 0 ok, -2 AOS_EAOSK_STALE, or -3 AOS_EPERM.
+    (def ks_leaf_check_tx_op ((req (slice u8)) (st (slice u8)) (anc (slice u8))) -> i64
+      (if (or (< (len st) 56) (< (len anc) 112)) (return -2))
+      (let ((op i64 (load-u64 st 0)))
+        (if (= op 2)
+          (progn
+            (if (!= (at anc 0) 0) (return -3))
+            (if (or (!= (load-u64 anc 56) 0) (u>= (+ (load-u64 anc 48) 3) 16777216)) (return -2))
+            (return 0)))
+        (if (< (len req) 16) (return -2))
+        (let ((tok i64 (load-u64 req 0)) (ngen i64 (load-u64 req 8)))
+          (if (or (= tok 0) (!= tok (load-u64 st 8))
+                  (!= (load-u64 st 24) (load-u64 st 32)) (!= (load-u64 st 40) (load-u64 st 48)))
+            (return -2))
+          (if (= op 1) (return 0))
+          (if (!= ngen (load-u64 st 16)) (return -2))
+          (if (= op 3) (return 0))
+          (if (or (!= (call-leaf ks_leaf_anchor_wellformed anc) 1)
+                  (!= (load-u64 anc 56) 2) (!= (load-u64 anc 64) ngen))
+            (return -2))
+          (return 0))))
+
+    ;; Packs 80-B cap_aosk_fresh_admit args into out[0..80) from dgen, agen, and flags (b0=rmatch, b1=blk_ok, b2=frozen).
+    (def ks_leaf_pack_c8_args ((dgen i64) (agen i64) (flags i64) (out (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (< (len out) 80) (return -1))
+        (set! _ (call-leaf ks_zero_range out 0 80))
+        (put-u64! out 0 1) (put-u64! out 32 dgen) (put-u64! out 40 agen)
+        (put-u64! out 48 (bit-and flags 1))
+        (put-u64! out 56 (bit-and (shr flags 1) 1))
+        (put-u64! out 72 (bit-and (shr flags 2) 1))
+        (return 0)))
+
+    ;; Validates staged Region-3 superblock metadata m[0..56) and packs 56-B retained-check params into rp[0..56).
+    ;; m: s_fgen@0 s_bgen@8 next_gen@16 s_bseq@24 s_fl@28 s_wctr@32 stage_lo@36 stage_hi@40 mirror_lba@44;
+    ;; live_bm[0..32) passed in rp[24..56). Returns 1 ok, 0 invalid.
+    (def ks_leaf_check_stage_sb ((m (slice u8)) (rp (slice u8 mut))) -> i64
+      (if (or (< (len m) 48) (< (len rp) 56)) (return 0))
+      (let* ((fg i64 (load-u64 m 0)) (bg i64 (load-u64 m 8)) (ng i64 (load-u64 m 16))
+             (bs i64 (load-u32 m 24)) (fl i64 (load-u32 m 28)) (wc i64 (load-u32 m 32))
+             (lo i64 (load-u32 m 36)) (hi i64 (load-u32 m 40)) (ml i64 (load-u32 m 44)))
+        (if (or (!= fg ng) (!= bg ng) (!= bs 0) (!= fl 1) (u< wc lo) (u>= wc hi)) (return 0))
+        (put-u64! rp 0 ng) (put-u32! rp 8 lo) (put-u32! rp 12 hi) (put-u32! rp 16 ml) (put-u32! rp 20 0)
+        (return 1)))))
+
+;; Full Ring-0 Keystore & AOSK Typed Alien-S leaf module (34 leaves).
 (def xa-ks-mod-src ()
-  (append (xa-ks-anchor-src) (xa-ks-frame-src) (xa-ks-manifest-src) (xa-ks-state-src)))
+  (append (xa-ks-anchor-src) (xa-ks-frame-src) (xa-ks-manifest-src)
+          (xa-ks-state-src) (xa-ks-stage-src) (xa-ks-ops-src) (xa-ks-req-src)))
 
 ;; Emits the Ring-0 Keystore leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-ks-emit (raw wrapper dump) !fs-rw
