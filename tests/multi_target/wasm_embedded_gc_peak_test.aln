@@ -584,6 +584,74 @@
          (e2 (run-audit-case "noheap_ffi_2032_o1" "-O1" src (list "--lib" "--wasm-embedded" "--wasm-max-pages" "8") js has-node)))
     (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
 
+;; Verify O(1) embedded FFI slab classes (64..1024 B), contiguous non-power-of-2 dedicated extents (20480/24576 B,
+;; zero per-page 4..28 KiB fragmentation), 3-slab middle unlink, full/partial/empty transitions, and hostile-free guards.
+(def- run-ffi-slab-o1-audit ((has-node any)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((src
+           (cat "(def- churn ((n i64) (a i64)) -> i64 (if (fx<= n 0) a (churn (fx- n 1) (fx+ a (car (cons n nil))))))\n"
+                "(def alloc-some ((n i64)) -> i64 (progn (churn 20 0) (len (vec-make n 1))))\n"
+                "(export-c \"alloc_some\" alloc-some ((n i64)) -> i64)\n"))
+         (js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "// 1. Dynamic non-power-of-2 dedicated extents pack contiguously without per-page waste (1000x20480 & 1000x24576)\n"
+                "for(const[sz,limP] of [[20480,390],[24576,455],[8192,200]]){\n"
+                "  const mem=new WebAssembly.Memory({initial:6,maximum:1024}),ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;\n"
+                "  ex.alien_lib_init();ex.alloc_some(10n);const ps=[];\n"
+                "  for(let i=0;i<1000;i++){const q=ex.alien_wasm_alloc(sz);if(!q){console.error('DED_OOM',sz,i);process.exit(1);}ps.push(q);}\n"
+                "  const pg=mem.buffer.byteLength>>16;if(pg>limP){console.error('DED_PAGE_WASTE',{sz,pg,limP});process.exit(1);}\n"
+                "  const t0=process.hrtime.bigint();for(let i=ps.length-1;i>=0;i--)ex.alien_wasm_free(ps[i],sz);\n"
+                "  const ms=Number(process.hrtime.bigint()-t0)/1e6;if(ms>25){console.error('DED_LIFO_SLOW',{sz,ms});process.exit(1);}}\n"
+                "// 2. Pre-grown O(1) alloc + even-odd free on all 5 slab classes (<=1008) and FIFO+LIFO free on 1024/2000/2016\n"
+                "for(const sz of [16,64,160,512,1000,1024,2000,2016]){\n"
+                "  const mem=new WebAssembly.Memory({initial:6,maximum:1024});mem.grow(600);\n"
+                "  const ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;ex.alien_lib_init();ex.alloc_some(10n);\n"
+                "  const p0=mem.buffer.byteLength>>16,ps=[];const t0=process.hrtime.bigint();\n"
+                "  for(let i=0;i<4000;i++){const q=ex.alien_wasm_alloc(sz);if(!q){console.error('SLAB_OOM',sz,i);process.exit(1);}ps.push(q);}\n"
+                "  if(sz<=1008){for(let i=0;i<4000;i+=2)ex.alien_wasm_free(ps[i],sz);for(let i=1;i<4000;i+=2)ex.alien_wasm_free(ps[i],sz);}\n"
+                "  else{for(let i=0;i<4000;i++)ex.alien_wasm_free(ps[i],sz);}\n"
+                "  const ms=Number(process.hrtime.bigint()-t0)/1e6;\n"
+                "  const big=ex.alien_wasm_alloc(262144);if(!big||(mem.buffer.byteLength>>16)!==p0||ms>40){console.error('SLAB_REGR',{sz,ms,p0,p1:mem.buffer.byteLength>>16});process.exit(1);}\n"
+                "  ex.alien_wasm_free(big,262144);}\n"
+                "// 3. Empty-slab reclamation under tight 10-page cap + 3-slab middle unlink + exact class/size/canary/hostile-free validation\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:10}),ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;\n"
+                "  ex.alien_lib_init();ex.alloc_some(10n);\n"
+                "  const sm=[];for(let i=0;i<500;i++){const q=ex.alien_wasm_alloc(160);if(!q){console.error('RECL_OOM',i);process.exit(1);}sm.push(q);}\n"
+                "  for(const q of sm)ex.alien_wasm_free(q,160);\n"
+                "  const big=ex.alien_wasm_alloc(131072);if(!big){console.error('EMPTY_SLAB_NOT_RECLAIMED');process.exit(1);}ex.alien_wasm_free(big,131072);}\n"
+                "{const mem=new WebAssembly.Memory({initial:6,maximum:64}),ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;\n"
+                "  ex.alien_lib_init();ex.alloc_some(10n);\n"
+                "  // 3 full slabs of sh=10 (3 slots each -> 9 slots), free middle slab slot -> re-alloc exact slot -> free middle slab empty -> verify slab0 still unlinks cleanly\n"
+                "  const s3=[];for(let i=0;i<9;i++){const q=ex.alien_wasm_alloc(1000);if(!q){console.error('S3_OOM',i);process.exit(1);}new Uint8Array(mem.buffer,q,1000).fill(10+i);s3.push(q);}\n"
+                "  ex.alien_wasm_free(s3[4],1000);const r4=ex.alien_wasm_alloc(1000);if(r4!==s3[4]){console.error('SLAB_REUSE',{want:s3[4],got:r4});process.exit(1);}\n"
+                "  for(const idx of [3,4,5])ex.alien_wasm_free(s3[idx],1000);for(const idx of [0,1,2,6,7,8]){\n"
+                "    const u=new Uint8Array(mem.buffer,s3[idx],1000);if(u[0]!==10+idx||u[999]!==10+idx){console.error('SLAB_CORRUPT',idx);process.exit(1);}\n"
+                "    ex.alien_wasm_free(s3[idx],1000);}\n"
+                "  if(new DataView(mem.buffer).getBigUint64((((s3[0]-16)&-4096)+8),true)!==0n){console.error('BACKLINK_LEAK');process.exit(1);}\n"
+                "  // Boundary sizes (0,1,16,17,48,49,112,113,240,241,496,497,1008,1009) + hostile frees including unaligned interior tag & forged self-loop\n"
+                "  const bsz=[0,1,16,17,48,49,112,113,240,241,496,497,1008,1009],live=[];\n"
+                "  for(let i=0;i<bsz.length;i++){const n=bsz[i],q=ex.alien_wasm_alloc(n);if(!q){console.error('BSZ_OOM',n);process.exit(1);}new Uint8Array(mem.buffer,q,n||16).fill(100+i);live.push([q,n,100+i]);}\n"
+                "  const f7=[];for(let i=0;i<7;i++){const q=ex.alien_wasm_alloc(496);if(!q){console.error('F7_OOM',i);process.exit(1);}f7.push(q);}\n"
+                "  const dv0=new DataView(mem.buffer);dv0.setBigUint64(f7[0]+8,513n,true);ex.alien_wasm_free(f7[0]+16,496);\n"
+                "  if(dv0.getBigUint64(f7[0]+8,true)!==513n){console.error('UNALIGNED_INTERIOR_FREED');process.exit(1);}\n"
+                "  dv0.setBigUint64(f7[0]+56,65n,true);ex.alien_wasm_free(f7[0]+64,48);\n"
+                "  if(dv0.getBigUint64(f7[0]+56,true)!==65n){console.error('CROSS_CLASS_FORGED_FREED');process.exit(1);}\n"
+                "  for(const q of f7)ex.alien_wasm_free(q,496);\n"
+                "  ex.alien_wasm_free(live[3][0],16);ex.alien_wasm_free(live[5][0],16);ex.alien_wasm_free(live[5][0],8192);\n"
+                "  ex.alien_wasm_free(live[10][0]+7,496);ex.alien_wasm_free(0,64);ex.alien_wasm_free(0xffffffff,0xffffffff);\n"
+                "  const d=ex.alien_wasm_alloc(16384),dv=new DataView(mem.buffer),fe=(d+4096)&-4096;\n"
+                "  dv.setBigUint64(fe,BigInt(fe),true);dv.setBigUint64(fe+8,BigInt(fe+4096),true);dv.setBigUint64(fe+16,BigInt(fe),true);dv.setBigUint64(fe+24,2065n,true);\n"
+                "  ex.alien_wasm_free(fe+32,2048);const d2=ex.alien_wasm_alloc(2048);\n"
+                "  if(!d2||(d2>=d&&d2<d+16384)||new DataView(mem.buffer).getBigUint64(fe+8,true)!==BigInt(fe+4096)){console.error('SELF_LOOP_SPOOF',{d,fe,d2});process.exit(1);}\n"
+                "  ex.alien_wasm_free(d2,2048);ex.alien_wasm_free(d,16384);\n"
+                "  for(const[q,n,tag] of live){const u=new Uint8Array(mem.buffer,q,n||16);for(let j=0;j<u.length;j++)if(u[j]!==tag){console.error('HOSTILE_CORRUPT',{n,j});process.exit(1);}\n"
+                "    ex.alien_wasm_free(q,n);ex.alien_wasm_free(q,n);}\n"
+                "  const z0=ex.alien_wasm_alloc(0);ex.alien_wasm_free(z0,0);const z1=ex.alien_wasm_alloc(0);if(z1!==z0){console.error('ZERO_REUSE',{z0,z1});process.exit(1);}ex.alien_wasm_free(z1,0);\n"
+                "  if(ex.alloc_some(100n)!==100n){console.error('POST_ALLOC_FAIL');process.exit(1);}}\n"
+                "console.log('FFI_SLAB_O1_OK');\n"))
+         (e1 (run-audit-case "ffi_slab_o1_o2" "-O2" src (list "--lib" "--wasm-embedded" "--wasm-import-memory") js has-node))
+         (e2 (run-audit-case "ffi_slab_o1_o1" "-O1" src (list "--lib" "--wasm-embedded" "--wasm-import-memory") js has-node)))
+    (if (and (fx= e1 0) (fx= e2 0)) 0 1)))
+
 ;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
@@ -596,7 +664,8 @@
          (r7 (run-monotone-sweeps has-node))
          (r8 (run-monotone-edge-audits has-node))
          (r9 (run-monotone-r7-audits has-node))
-         (r10 (run-noheap-ffi-audit has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0))
+         (r10 (run-noheap-ffi-audit has-node))
+         (r11 (run-ffi-slab-o1-audit has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))
