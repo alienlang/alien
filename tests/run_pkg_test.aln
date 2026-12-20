@@ -6426,9 +6426,9 @@
     (transcript-parity repo-dir alien tmp-dir "bayes_nuts" "tests/bayes_nuts_test.aln")
     (run-modes repo-dir alien "bayes_nuts R79 Stan metric windows and tied/odd-length tail ESS"
       "tests/bayes_nuts_r79_regress_test.aln" (list "--strict-types" "--caps" "none")
-      "BAYES_R79_OK checks=6 ALL_TESTS_PASSED" (all-modes))
+      "BAYES_R79_OK checks=13 ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "bayes_nuts_r79" "tests/bayes_nuts_r79_regress_test.aln"
-      "BAYES_R79_OK checks=6 ALL_TESTS_PASSED")
+      "BAYES_R79_OK checks=13 ALL_TESTS_PASSED")
     (run-modes repo-dir alien "bayes_nuts R16 normal-vec count validation"
       "tests/bayes_nuts_r16_regress_test.aln" (list "--strict-types" "--caps" "none")
       "BAYES_R16_OK checks=5 ALL_TESTS_PASSED" (all-modes))
