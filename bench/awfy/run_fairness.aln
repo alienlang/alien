@@ -155,6 +155,56 @@
            (w (if (f64< ta tv) (fx+ wins 1) wins)))
       (subset-geomean (cdr ks) rm col override-nm override-v (f64* prod r) (fx+ cnt 1) w))))
 
+;; Parse one integer PMU counter for `ev` from `perf stat -x ,` CSV stderr output.
+(def- parse-perf-ev ((lines (list str)) (ev str)) -> i64
+  (if (null lines) -1
+    (let* ((parts (s/split-str (car lines) ",")))
+      (if (and (fx>= (len parts) 3) (equal (s/trim (nth 2 parts)) ev))
+        (let ((raw (s/trim (nth 0 parts))))
+          (if (or (equal raw "") (equal raw "<not supported>") (equal raw "<not counted>")) -1 (int raw)))
+        (parse-perf-ev (cdr lines) ev)))))
+
+;; Run one Havlak arm under `perf stat -x ,`, returning a formatted JSON object string.
+(def- run-pmu-arm ((perf-bin str) (cmd (list str)) (pin str)) -> str (!io !exec)
+  (let* ((pbase (append (list perf-bin "stat" "-x" "," "-e" "cycles,instructions,branches,branch-misses" "--") cmd))
+         (full (if (equal pin "") pbase (cons "taskset" (cons "-c" (cons pin pbase)))))
+         (r (sh/exec-cmd full "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "perf stat failed rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
+      (let* ((out (at r 1))
+             (ver (parse-field out "verify"))
+             (med (f64/ (f64 (int (parse-field out "median_us"))) 1000.0))
+             (ls (s/split-lines (at r 2)))
+             (cyc (parse-perf-ev ls "cycles"))
+             (ins (parse-perf-ev ls "instructions"))
+             (br (parse-perf-ev ls "branches"))
+             (bm (parse-perf-ev ls "branch-misses")))
+        (if (not (equal ver "OK"))
+          (error (cat "checksum verify failed under perf: " out))
+          (cat "{\"median_ms\":" (fmt3 med) ",\"cycles\":" (str cyc)
+               ",\"instructions\":" (str ins) ",\"branches\":" (str br)
+               ",\"branch_misses\":" (str bm) "}"))))))
+
+;; Measure the 5-arm controlled bounds-checked C vs Alien Havlak PMU breakdown when `perf` is available.
+(def- run-havlak-pmu-json ((work str) (rs str) (pin str)) -> str (!io !fs-ro !exec)
+  (let ((perf-bin (sh/which "perf")))
+    (if (null perf-bin)
+      (progn (print "[SKIP] havlak_bounds_checked_pmu: perf not found") "null")
+      (let* ((_ (print "[run] Havlak controlled bounds-checked C PMU memory-safety floor..."))
+             (pa (run-pmu-arm perf-bin (list (cat work "/aln_Havlak") rs "1500") pin))
+             (pc (run-pmu-arm perf-bin (list (cat work "/awfy_clang") "Havlak" rs "1500") pin))
+             (pcb (run-pmu-arm perf-bin (list (cat work "/awfy_clang") "HavlakBC" rs "1500") pin))
+             (pg (run-pmu-arm perf-bin (list (cat work "/awfy_gcc") "Havlak" rs "1500") pin))
+             (pgb (run-pmu-arm perf-bin (list (cat work "/awfy_gcc") "HavlakBC" rs "1500") pin)))
+        (cat "{\n"
+             "    \"inner\": 1500,\n"
+             "    \"alien\": " pa ",\n"
+             "    \"clang_unchecked\": " pc ",\n"
+             "    \"clang_bounds_checked\": " pcb ",\n"
+             "    \"gcc_unchecked\": " pg ",\n"
+             "    \"gcc_bounds_checked\": " pgb "\n"
+             "  }")))))
+
 (def- fmt-gm ((label str) (g (list any))) -> str
   (cat "\"" label "\":{\"geomean\":" (fmt3 (nth 0 g)) ",\"alien_wins\":" (str (nth 1 g)) ",\"total\":" (str (nth 2 g)) "}"))
 
@@ -244,7 +294,8 @@
          (g13-c (subset-geomean names13 rm14 "clang" "" 0.0 1.0 0 0))
          (g13-g (subset-geomean names13 rm14 "gcc" "" 0.0 1.0 0 0))
          (g13-ca (subset-geomean names13 rm14 "clang" "Storage" st-c-az-clang 1.0 0 0))
-         (g13-ga (subset-geomean names13 rm14 "gcc" "Storage" st-c-az-clang 1.0 0 0))
+         (g13-ga (subset-geomean names13 rm14 "gcc" "Storage" st-c-az-gcc 1.0 0 0))
+         (hv-pmu-js (run-havlak-pmu-json work rs pin))
          (sha (cmd-ver (list "git" "rev-parse" "--short" "HEAD")))
          (arch (cmd-ver (list "uname" "-m")))
          (v-clang (cmd-ver (list clang-bin "--version")))
@@ -294,6 +345,7 @@
                "    \"clang_nofold_ms\": " (fmt3 pnf-clang) ",\n"
                "    \"gcc_nofold_ms\": " (fmt3 pnf-gcc) "\n"
                "  },\n"
+               "  \"havlak_bounds_checked_pmu\": " hv-pmu-js ",\n"
                "  \"microbenchmarks\": {\n"
                "    \"int_loop_50m\": {\n"
                "      \"alien_checked_ms\": " (fmt3 m1-chk) ",\n"
