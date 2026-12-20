@@ -67,6 +67,153 @@
     (run-cmd (list llvm-od "-d" (cat "--disassemble-symbols=" sym) obj))
     (run-cmd (list gnu-od "-d" (cat "--disassemble=" sym) obj))))
 
+;; Parse an unsigned hex or decimal integer string bounded at <= 1048576 (returns -1 on bad digit or overflow).
+(def- parse-hex-or-dec ((s str) (i i64) (n i64) (base i64) (acc i64)) -> i64
+  (cond
+    ((fx> acc 1048576) -1)
+    ((fx>= i n) acc)
+    (t
+     (let* ((c (char-code-at s i))
+            (d (cond
+                 ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                 ((and (fx= base 16) (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                 ((and (fx= base 16) (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                 (t -1))))
+       (if (fx< d 0) -1 (parse-hex-or-dec s (fx+ i 1) n base (fx+ (fx* acc base) d)))))))
+
+;; True when `tok` is a 2-character hexadecimal byte column emitted by objdump/llvm-objdump.
+(def- hex-byte-tok-p ((tok str)) -> bool
+  (and (fx= (len tok) 2) (fx>= (parse-hex-or-dec tok 0 2 16 0) 0)))
+
+;; Drop leading objdump hex-byte tokens so `(car ...)` is the exact instruction mnemonic.
+(def- skip-hex-bytes ((toks (list str))) -> (list str)
+  (if (and (pairp toks) (hex-byte-tok-p (car toks)))
+    (skip-hex-bytes (cdr toks))
+    toks))
+
+;; Join whitespace-separated operand tokens without spaces for uniform operand matching.
+(def- join-no-ws ((toks (list str)) (acc str)) -> str
+  (if (null toks) acc (join-no-ws (cdr toks) (cat acc (car toks)))))
+
+;; Strip any trailing `#` disassembly comment from line `ln`.
+(def- strip-disasm-comment ((ln str)) -> str
+  (let ((hp (s/index-of ln "#")))
+    (if (fx>= hp 0) (sub ln 0 hp) ln)))
+
+;; True when `tok` is an x86-64 disassembly prefix token emitted before the real mnemonic by objdump/llvm-objdump.
+(def- x64-prefix-tok-p ((tok str)) -> bool
+  (or (equal tok "cs") (equal tok "ds") (equal tok "es") (equal tok "fs") (equal tok "gs") (equal tok "ss")
+      (equal tok "lock") (equal tok "rep") (equal tok "repe") (equal tok "repz") (equal tok "repne") (equal tok "repnz")
+      (equal tok "notrack") (equal tok "bnd") (equal tok "data16") (equal tok "addr32") (equal tok "rex")
+      (s/starts-with tok "rex.")))
+
+;; Drop leading x86-64 disassembly prefixes so `(car ...)` is the true instruction mnemonic.
+(def- skip-x64-prefixes ((toks (list str))) -> (list str)
+  (if (and (pairp toks) (x64-prefix-tok-p (car toks)))
+    (skip-x64-prefixes (cdr toks))
+    toks))
+
+;; Extract `(mnemonic . compact-operands)` from one objdump instruction line (ignoring `#` comments), or nil.
+(def- disasm-inst-pair ((ln str)) -> any
+  (let* ((nc (strip-disasm-comment ln))
+         (cp (s/index-of nc ":")))
+    (if (or (fx< cp 0) (s/ends-with (s/trim nc) ">:")) nil
+      (let ((itoks (skip-x64-prefixes (skip-hex-bytes (s/split-ws (sub nc (fx+ cp 1) (len nc)))))))
+        (if (null itoks) nil (cons (car itoks) (join-no-ws (cdr itoks) "")))))))
+
+;; Parse immediate from a `$<imm>,%rsp` operand string, returning -1 on non-immediate, negative, or overflow.
+(def- parse-imm-rsp ((ops str)) -> i64
+  (let ((cp (s/index-of ops ",")))
+    (if (or (not (s/starts-with ops "$")) (fx<= cp 1) (not (equal (sub ops cp (len ops)) ",%rsp")))
+      -1
+      (let ((tok (sub ops 1 cp)))
+        (cond
+          ((and (fx> (len tok) 2) (or (s/starts-with tok "0x") (s/starts-with tok "0X")))
+           (parse-hex-or-dec tok 2 (len tok) 16 0))
+          ((fx> (len tok) 0) (parse-hex-or-dec tok 0 (len tok) 10 0))
+          (t -1))))))
+
+;; Strip any leading AT&T segment override (e.g. `%ss:`) from a compact operand.
+(def- strip-seg-prefix ((op str)) -> str
+  (let ((cp (s/index-of op ":")))
+    (if (and (s/starts-with op "%") (fx> cp 1) (fx<= cp 4))
+      (sub op (fx+ cp 1) (len op))
+      op)))
+
+;; Check whether any comma-separated operand in `parts` accesses `hex-d`/`dec-d` off `%rbp` (with optional segment prefix).
+(def- ops-has-rbp-disp-go ((parts (list str)) (hd str) (dd str) (hdi str) (ddi str)) -> bool
+  (if (null parts) nil
+    (let ((sop (strip-seg-prefix (car parts))))
+      (if (or (equal sop hd) (equal sop dd) (s/starts-with sop hdi) (s/starts-with sop ddi))
+        t
+        (ops-has-rbp-disp-go (cdr parts) hd dd hdi ddi)))))
+
+;; Split compact operand string `ops` on commas at parenthesis depth 0 so indexed operands stay intact.
+(def- split-top-commas-go ((s str) (i i64) (n i64) (st i64) (dep i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (cons (sub s st n) acc))
+    (let ((c (char-code-at s i)))
+      (cond
+        ((fx= c 40) (split-top-commas-go s (fx+ i 1) n st (fx+ dep 1) acc))
+        ((fx= c 41) (split-top-commas-go s (fx+ i 1) n st (if (fx> dep 0) (fx- dep 1) 0) acc))
+        ((and (fx= c 44) (fx= dep 0))
+         (split-top-commas-go s (fx+ i 1) n (fx+ i 1) 0 (cons (sub s st i) acc)))
+        (t (split-top-commas-go s (fx+ i 1) n st dep acc))))))
+
+;; True when compact operand list `ops` contains an exact `disp(%rbp)` (or `disp(%rbp,...)`) operand.
+(def- ops-has-rbp-disp-p ((ops str) (hex-d str) (dec-d str)) -> bool
+  (ops-has-rbp-disp-go (split-top-commas-go ops 0 (len ops) 0 0 nil)
+                       (cat hex-d "(%rbp)") (cat dec-d "(%rbp)")
+                       (cat hex-d "(%rbp,") (cat dec-d "(%rbp,")))
+
+;; Scan lines inside `<sym>:` and return `(found-sym sub-imm sub-cnt has-60 has-68)` with comment-free exact operands.
+(def- scan-trim-probe-go ((ls (list str)) (hdr str) (in-sym bool) (seen bool) (imm i64) (cnt i64) (h60 bool) (h68 bool)) -> (list any)
+  (if (null ls) (list seen (if (fx= cnt 1) imm -1) cnt h60 h68)
+    (let* ((ln (car ls))
+           (nc (s/trim (strip-disasm-comment ln))))
+      (cond
+        ((s/ends-with nc hdr) (scan-trim-probe-go (cdr ls) hdr t t imm cnt h60 h68))
+        ((and in-sym (s/ends-with nc ">:")) (list seen (if (fx= cnt 1) imm -1) cnt h60 h68))
+        ((not in-sym) (scan-trim-probe-go (cdr ls) hdr nil seen imm cnt h60 h68))
+        (t
+         (let ((ip (disasm-inst-pair ln)))
+           (if (null ip)
+             (scan-trim-probe-go (cdr ls) hdr t seen imm cnt h60 h68)
+             (let* ((mn (car ip))
+                    (ops (cdr ip))
+                    (is-sub-rsp (and (or (equal mn "sub") (equal mn "subq")) (s/ends-with ops ",%rsp")))
+                    (v (if is-sub-rsp (parse-imm-rsp ops) -1))
+                    (nimm (if is-sub-rsp (if (and (fx= cnt 0) (fx>= v 0)) v -1) imm))
+                    (ncnt (if is-sub-rsp (fx+ cnt 1) cnt))
+                    (nh60 (or h60 (ops-has-rbp-disp-p ops "-0x60" "-96")))
+                    (nh68 (or h68 (ops-has-rbp-disp-p ops "-0x68" "-104"))))
+               (scan-trim-probe-go (cdr ls) hdr t seen nimm ncnt nh60 nh68)))))))))
+
+;; Inspect `<trim-probe>:` disassembly for exact frame `sub`/`subq ..., %rsp` and `-0x60`/`-0x68(%rbp)` slot pins.
+(def- scan-trim-probe ((txt str)) -> (list any)
+  (scan-trim-probe-go (s/split-lines txt) "<trim-probe>:" nil nil -1 0 nil nil))
+
+;; Self-test `scan-trim-probe` across GNU objdump, llvm-objdump (hex/dec), comment-spoof, and multi-sub cases.
+(def- scan-trim-probe-selftest-p () -> bool
+  (let* ((gnu (scan-trim-probe "0000 <trim-probe>:\n  9d57:\t48 83 ec 28\tsub    $0x28,%rsp\n  9dfe:\t4c 89 5d a0\tmov    %r11,-0x60(%rbp)\n"))
+         (llvm (scan-trim-probe "0000 <trim-probe>:\n  9d57: 48 83 ec 28\tsubq\t$40, %rsp\n  9dfe: 4c 89 5d a0\tmovq\t%r11, -96(%rbp)\n"))
+         (cmnt (scan-trim-probe "0000 <trim-probe>:\n  9d57:\t90\tnop # sub $0x28, %rsp -0x60(%rbp)\n"))
+         (dual (scan-trim-probe "0000 <trim-probe>:\n  9d57: 48 83 ec 28\tsubq $40, %rsp\n  9d60: 48 83 ec f8\tsubq $-8, %rsp\n  9dfe: 4c 89 5d a0\tmovq %r11, -96(%rbp)\n"))
+         (reg (scan-trim-probe "0000 <trim-probe>:\n  9d57: 48 29 c4\tsubq %rax, %rsp\n  9dfe: 4c 89 5d a0\tmovq %r11, -96(%rbp)\n"))
+         (bad68 (scan-trim-probe "0000 <trim-probe>:\n  9d57: 48 83 ec 28\tsubq $0x28, %rsp\n  9dfe: 4c 89 5d a0\tmovq %r11, -96(%rbp)\n  9e02: 4c 89 5d 98\tmovq %r11, -104(%rbp)\n"))
+         (pfx (scan-trim-probe "0000 <trim-probe>:\n  9d57:\t48 83 ec 28\tsub    $0x28,%rsp\n  9d5b:\t2e 48 83 ec 08\tcs sub $0x8,%rsp\n  9dfe:\t4c 89 5d a0\tmov    %r11,-0x60(%rbp)\n"))
+         (seg68 (scan-trim-probe "0000 <trim-probe>:\n  9d57:\t48 83 ec 28\tsub    $0x28,%rsp\n  9dfe:\t4c 89 5d a0\tmov    %r11,-0x60(%rbp)\n  9e02:\t36 4c 89 5d 98\tmov    %r11,%ss:-0x68(%rbp)\n"))
+         (idx68 (scan-trim-probe "0000 <trim-probe>:\n  9d57:\t48 83 ec 28\tsubq   $0x28, %rsp\n  9dfe:\t4c 89 5d a0\tmovq   %r11, -0x60(%rbp)\n  9e02:\t36 4c 89 5c c5 98\tmovq %r11, %ss:-0x68(%rbp,%rax,8)\n")))
+    (and (equal gnu (list t 40 1 t nil))
+         (equal llvm (list t 40 1 t nil))
+         (equal cmnt (list t -1 0 nil nil))
+         (equal dual (list t -1 2 t nil))
+         (equal reg (list t -1 1 t nil))
+         (equal bad68 (list t 40 1 t t))
+         (equal pfx (list t -1 2 t nil))
+         (equal seg68 (list t 40 1 t t))
+         (equal idx68 (list t 40 1 t t)))))
+
 ;; Emit SWAR u64->i64 normalization fixture (strict bounds: reads/writes exact n bytes for 0 <= n <= 64, -1 for n > 64).
 (def- swar-src () -> str
   (cat
@@ -506,12 +653,18 @@
              (t
               (let* ((dr (disasm-sym llvm-od gnu-od ox "trim-probe"))
                      (dt (at dr 1))
+                     (sc (scan-trim-probe dt))
+                     (sub-imm (nth 1 sc))
                      (ok (and (ok-p dr)
-                              (s/contains dt "<trim-probe>:")
-                              (s/contains dt "-0x60(%rbp)")
-                              (or (s/contains dt "$0x40, %rsp")
-                                  (s/contains dt "$0x40,%rsp")))))
-                (chk st1 "x86-64 trim-probe tmp0..tmp3 frame trim positive pin (sub $0x40, %rsp < $0x80)" ok)))))
+                              (scan-trim-probe-selftest-p)
+                              (nth 0 sc)
+                              (nth 3 sc)
+                              (not (nth 4 sc))
+                              (fx= (nth 2 sc) 1)
+                              (fx>= sub-imm 8)
+                              (fx<= sub-imm 64)
+                              (fx= (fxand sub-imm 7) 0))))
+                (chk st1 (cat "x86-64 trim-probe tmp0..tmp3 frame trim positive pin (sub " (str sub-imm) " B <= 64 B < 128 B)") ok)))))
          (st3
            (cond
              ((not (ok-p ba)) st2)
