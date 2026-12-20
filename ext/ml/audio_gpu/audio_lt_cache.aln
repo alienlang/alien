@@ -1,0 +1,428 @@
+;;; audio_lt_cache.aln -- Pure-Alien Pre-Cached cuBLASLt FP16 TN GEMM Plan Cache.
+;;;
+;;; Pre-computes all reachable Whisper-large-v3 encoder/decoder/conv GEMM heuristics
+;;; at ag_engine_create() time with zero post-READY allocations, strict <= 512 key cap,
+;;; open-addressed O(1) lookup, and fatal-latch checks before/after every cublasLt call.
+
+(module audio_lt_cache
+  (import audio_drv :as drv)
+  (import audio_layout :as lay)
+  (export
+    lt-cache-build!
+    lt-cache-destroy!
+    lt-cache-warmup!
+    lt-run-fp16!
+    batch-bucket-for
+    pfx-bucket-for
+    collect-batch-buckets)
+
+  ;; Off-heap AgPlanCache layout:
+  ;;   +0:     u64 count (number of allocated entries <= 512, incremented BEFORE building so unwind sees partial entries!)
+  ;;   +8:     u64 dev_id
+  ;;   +16:    f32 alpha = 1.0f (0x3f800000), f32 beta = 0.0f (0x00000000)
+  ;;   +24:    u64 pending_pref (temporary cublasLtMatmulPreference_t handle tracked for custody/unwind)
+  ;;   +32:    i32 htab[1024] (4096 B, initialized to -1)
+  ;;   +4128:  entries[512], each 128 B:
+  ;;             +0  u32 m, +4 u32 n, +8 u32 k, +12 u32 flags (bit0=with_bias, bit1=fused_bias)
+  ;;             +16 u64 op_desc, +24 u64 a_desc, +32 u64 b_desc, +40 u64 c_desc
+  ;;             +48 u64 ws_bytes, +56..+119 cublasLtMatmulAlgo_t (64 B)
+  ;; Total size = 4128 + 512*128 = 69,664 B
+  (def- CACHE-HTAB-OFF () -> i64 32)
+  (def- CACHE-ENT-OFF () -> i64 4128)
+  (def- CACHE-ENT-SZ () -> i64 128)
+  (def- CACHE-SIZE () -> i64 69664)
+
+  ;; CUDA 13.3 cublasLt constants (verified directly against cublasLt.h)
+  (def- LT-COMPUTE-32F () -> i64 68)
+  (def- LT-CUDA-R-32F () -> i64 0)
+  (def- LT-CUDA-R-16F () -> i64 2)
+  (def- LT-OP-N () -> i64 0)
+  (def- LT-OP-T () -> i64 1)
+  (def- LT-DESC-TRANSA () -> i64 3)
+  (def- LT-DESC-TRANSB () -> i64 4)
+  (def- LT-DESC-EPILOGUE () -> i64 7)
+  (def- LT-DESC-BIAS-PTR () -> i64 8)
+  (def- LT-DESC-BIAS-DT () -> i64 26)
+  (def- LT-EPILOGUE-BIAS () -> i64 4)
+  (def- LT-PREF-MAX-WS () -> i64 1)
+
+  (def batch-bucket-for ((b i64) (max-b i64)) -> i64
+    (let ((cand (cond ((fx<= b 1) 1) ((fx<= b 2) 2) ((fx<= b 4) 4)
+                      ((fx<= b 8) 8) ((fx<= b 16) 16) (t 32))))
+      (if (fx> cand max-b) max-b cand)))
+
+  (def pfx-bucket-for ((s i64)) -> i64
+    (cond ((fx<= s 4) 4) ((fx<= s 8) 8) ((fx<= s 16) 16) ((fx<= s 32) 32)
+          ((fx<= s 64) 64) ((fx<= s 128) 128) (t 224)))
+
+  (def- add-uniq ((xs (list i64)) (v i64)) -> (list i64)
+    (cond ((null xs) (list v))
+          ((fx= (car xs) v) xs)
+          (t (cons (car xs) (add-uniq (cdr xs) v)))))
+
+  (def collect-batch-buckets ((max-b i64)) -> (list i64)
+    (let* ((l0 (if (fx<= 1 max-b) (list 1) nil))
+           (l1 (if (fx<= 2 max-b) (add-uniq l0 2) l0))
+           (l2 (if (fx<= 4 max-b) (add-uniq l1 4) l1))
+           (l3 (if (fx<= 8 max-b) (add-uniq l2 8) l2))
+           (l4 (if (fx<= 16 max-b) (add-uniq l3 16) l3))
+           (l5 (if (fx<= 32 max-b) (add-uniq l4 32) l4)))
+      (add-uniq l5 max-b)))
+
+  (def- key-hash ((m i64) (n i64) (k i64) (wb i64)) -> i64
+    (let* ((h0 (fxxor (fx* m 2654435761) (fx* n 2246822519)))
+           (h1 (fxxor h0 (fx* k 3266489917)))
+           (h2 (fxxor h1 (fx* wb 374761393))))
+      (fxand (fxxor h2 (fxshr h2 16)) 1023)))
+
+  (def- ent-ptr ((cache i64) (idx i64)) -> i64
+    (fx+ (fx+ cache (CACHE-ENT-OFF)) (fx* idx (CACHE-ENT-SZ))))
+
+  (def- destroy-entry! ((e i64) (gs i64) (d i64)) -> bool (!ffi)
+    (let ((op (drv/mem-u64 e 16))
+          (ad (drv/mem-u64 e 24))
+          (bd (drv/mem-u64 e 32))
+          (cd (drv/mem-u64 e 40)))
+      (if (and (not (fx= op 0)) (drv/drv-fatal-latched-p gs d))
+        nil
+        (let* ((r0 (if (fx= op 0) 0 (drv/lt-matmul-desc-destroy op)))
+               (_z0 (if (and (not (fx= op 0)) (fx= r0 0)) (drv/mem-w64 e 16 0) 0)))
+          (if (or (not (fx= r0 0)) (and (not (fx= ad 0)) (drv/drv-fatal-latched-p gs d)))
+            nil
+            (let* ((r1 (if (fx= ad 0) 0 (drv/lt-layout-destroy ad)))
+                   (_z1 (if (and (not (fx= ad 0)) (fx= r1 0)) (drv/mem-w64 e 24 0) 0)))
+              (if (or (not (fx= r1 0)) (and (not (fx= bd 0)) (drv/drv-fatal-latched-p gs d)))
+                nil
+                (let* ((r2 (if (fx= bd 0) 0 (drv/lt-layout-destroy bd)))
+                       (_z2 (if (and (not (fx= bd 0)) (fx= r2 0)) (drv/mem-w64 e 32 0) 0)))
+                  (if (or (not (fx= r2 0)) (and (not (fx= cd 0)) (drv/drv-fatal-latched-p gs d)))
+                    nil
+                    (let* ((r3 (if (fx= cd 0) 0 (drv/lt-layout-destroy cd)))
+                           (_z3 (if (and (not (fx= cd 0)) (fx= r3 0)) (drv/mem-w64 e 40 0) 0)))
+                      (and (fx= r3 0) (not (drv/drv-fatal-latched-p gs d)))))))))))))
+
+  (def- destroy-loop! ((cache i64) (i i64) (n i64) (gs i64) (d i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i n) (not (drv/drv-fatal-latched-p gs d)))
+      ((not (destroy-entry! (ent-ptr cache i) gs d)) nil)
+      (t (destroy-loop! cache (fx+ i 1) n gs d))))
+
+  (def lt-cache-destroy! ((cache i64) (gs i64) (d i64)) -> bool (!ffi)
+    (if (fx= cache 0)
+      (not (drv/drv-fatal-latched-p gs d))
+      (let* ((pref (drv/mem-u64 cache 24))
+             (pref-ok
+               (cond
+                 ((fx= pref 0) t)
+                 ((drv/drv-fatal-latched-p gs d) nil)
+                 (t
+                  (let ((rp (drv/lt-pref-destroy pref)))
+                    (if (fx= rp 0) (progn (drv/mem-w64 cache 24 0) t) nil)))))
+             (n (drv/mem-u64 cache 0)))
+        (cond
+          ((not pref-ok) nil)
+          ((not (destroy-loop! cache 0 n gs d)) nil)
+          ((drv/drv-fatal-latched-p gs d) nil)
+          (t (progn (drv/mem-free cache) t))))))
+
+  ;; Try heuristic algorithms 0..ret-1 to find first valid algo fitting within AG-CUBLAS-WS-BYTES.
+  (def- pick-algo! ((lt i64) (op i64) (ad i64) (bd i64) (cd i64)
+                    (hres i64) (i i64) (ret-cnt i64) (chk-buf i64)
+                    (e i64) (gs i64) (d i64)) -> bool (!ffi)
+    (if (or (fx>= i ret-cnt) (drv/drv-fatal-latched-p gs d)) nil
+      (let* ((hr (fx+ hres (fx* i 96)))
+             (st (drv/mem-i32 hr 72))
+             (ws (drv/mem-u64 hr 64)))
+        (if (and (fx= st 0) (fx<= ws (drv/AG-CUBLAS-WS-BYTES)))
+          (let ((rc (drv/lt-algo-check lt op ad bd cd cd hr chk-buf)))
+            (if (and (fx= rc 0)
+                     (fx<= (drv/mem-u64 chk-buf 64) (drv/AG-CUBLAS-WS-BYTES))
+                     (not (drv/drv-fatal-latched-p gs d)))
+              (progn
+                (drv/mem-w64 e 48 (drv/mem-u64 chk-buf 64))
+                (drv/mem-copy (fx+ e 56) hr 64)
+                t)
+              (pick-algo! lt op ad bd cd hres (fx+ i 1) ret-cnt chk-buf e gs d)))
+          (pick-algo! lt op ad bd cd hres (fx+ i 1) ret-cnt chk-buf e gs d)))))
+
+  ;; Build one FP16 TN GEMM entry (with optional fused bias epilogue).
+  ;; Tracks pending_pref at cache+24 and clears it ONLY on lt-pref-destroy == 0 so unwind retains full custody.
+  (def- try-build-entry! ((cache i64) (lt i64) (m i64) (n i64) (k i64) (use-bias bool)
+                          (e i64) (sc i64) (gs i64) (d i64)) -> bool (!ffi)
+    (cond
+      ((not (destroy-entry! e gs d)) nil)
+      ((drv/drv-fatal-latched-p gs d) nil)
+      (t
+       (let ((r0 (drv/lt-matmul-desc-create (fx+ e 16) (LT-COMPUTE-32F) (LT-CUDA-R-32F))))
+         (if (or (not (fx= r0 0)) (drv/drv-fatal-latched-p gs d)) nil
+           (let ((op (drv/mem-u64 e 16)))
+             (drv/mem-w32 sc 0 (LT-OP-T))
+             (drv/mem-w32 sc 4 (LT-OP-N))
+             (let ((r1 (drv/lt-matmul-desc-set-attr op (LT-DESC-TRANSA) sc 4))
+                   (r2 (if (drv/drv-fatal-latched-p gs d) -1 (drv/lt-matmul-desc-set-attr op (LT-DESC-TRANSB) (fx+ sc 4) 4))))
+               (if (or (not (fx= r1 0)) (not (fx= r2 0)) (drv/drv-fatal-latched-p gs d)) nil
+                 (let ((rb
+                         (if use-bias
+                           (progn
+                             (drv/mem-w32 sc 8 (LT-EPILOGUE-BIAS))
+                             (drv/mem-w32 sc 12 (LT-CUDA-R-16F))
+                             (let ((ra (drv/lt-matmul-desc-set-attr op (LT-DESC-EPILOGUE) (fx+ sc 8) 4)))
+                               (if (or (not (fx= ra 0)) (drv/drv-fatal-latched-p gs d)) -1
+                                 (drv/lt-matmul-desc-set-attr op (LT-DESC-BIAS-DT) (fx+ sc 12) 4))))
+                           0)))
+                   (if (or (not (fx= rb 0)) (drv/drv-fatal-latched-p gs d)) nil
+                     (let* ((ra (drv/lt-layout-create (fx+ e 24) (LT-CUDA-R-16F) k n k))
+                            (rb2 (if (or (not (fx= ra 0)) (drv/drv-fatal-latched-p gs d)) -1
+                                   (drv/lt-layout-create (fx+ e 32) (LT-CUDA-R-16F) k m k)))
+                            (rc (if (or (not (fx= rb2 0)) (drv/drv-fatal-latched-p gs d)) -1
+                                  (drv/lt-layout-create (fx+ e 40) (LT-CUDA-R-16F) n m n))))
+                       (if (or (not (fx= rc 0)) (drv/drv-fatal-latched-p gs d)) nil
+                         (let ((rp (drv/lt-pref-create (fx+ sc 16))))
+                           (if (not (fx= rp 0)) nil
+                             (let ((pref (drv/mem-u64 sc 16))
+                                   (ad (drv/mem-u64 e 24))
+                                   (bd (drv/mem-u64 e 32))
+                                   (cd (drv/mem-u64 e 40)))
+                               ;; Publish pref into cache+24 IMMEDIATELY upon rp==0 BEFORE checking fatal latch!
+                               (drv/mem-w64 cache 24 pref)
+                               (if (drv/drv-fatal-latched-p gs d) nil
+                                 (progn
+                                   (drv/mem-w64 sc 24 (drv/AG-CUBLAS-WS-BYTES))
+                                   (let* ((rps (drv/lt-pref-set-attr pref (LT-PREF-MAX-WS) (fx+ sc 24) 8))
+                                          (_z (drv/mem-w32 sc 32 0))
+                                          (hres (fx+ sc 64))
+                                          (chk (fx+ sc 512))
+                                          (rh (if (or (not (fx= rps 0)) (drv/drv-fatal-latched-p gs d)) -1
+                                                (drv/lt-algo-get-heuristic lt op ad bd cd cd pref 4 hres (fx+ sc 32))))
+                                          (rpd (if (drv/drv-fatal-latched-p gs d) -1 (drv/lt-pref-destroy pref)))
+                                          (_cp (if (fx= rpd 0) (drv/mem-w64 cache 24 0) 0))
+                                          (ret-cnt (drv/mem-i32 sc 32)))
+                                     (if (or (not (fx= rps 0)) (not (fx= rh 0)) (not (fx= rpd 0))
+                                             (fx<= ret-cnt 0) (drv/drv-fatal-latched-p gs d))
+                                       nil
+                                       (pick-algo! lt op ad bd cd hres 0 ret-cnt chk e gs d))))))))))))))))))))
+
+  (def- init-htab! ((cache i64) (i i64)) -> i64 (!ffi)
+    (if (fx>= i 1024) 0
+      (progn (drv/mem-w32 cache (fx+ (CACHE-HTAB-OFF) (fx* i 4)) -1) (init-htab! cache (fx+ i 1)))))
+
+  (def- htab-find-slot ((cache i64) (slot i64) (m i64) (n i64) (k i64) (wb i64) (probe i64)) -> i64 (!ffi)
+    (if (fx>= probe 1024) -2
+      (let* ((s (fxand (fx+ slot probe) 1023))
+             (idx (drv/mem-i32 cache (fx+ (CACHE-HTAB-OFF) (fx* s 4)))))
+        (if (fx< idx 0) (fx- -1000 s) ;; negative encoding for empty slot s
+          (let ((e (ent-ptr cache idx)))
+            (if (and (fx= (drv/mem-u32 e 0) m)
+                     (fx= (drv/mem-u32 e 4) n)
+                     (fx= (drv/mem-u32 e 8) k)
+                     (fx= (fxand (drv/mem-u32 e 12) 1) wb))
+              idx
+              (htab-find-slot cache slot m n k wb (fx+ probe 1))))))))
+
+  ;; Insert one unique key (m, n, k, wb) and build its cuBLASLt heuristic plan.
+  (def- insert-key! ((cache i64) (lt i64) (m i64) (n i64) (k i64) (wb i64)
+                     (sc i64) (gs i64) (d i64)) -> i64 (!ffi)
+    (if (drv/drv-fatal-latched-p gs d)
+      (drv/AG-ERR-CONTEXT-LOST)
+      (let* ((sl0 (key-hash m n k wb))
+             (res (htab-find-slot cache sl0 m n k wb 0)))
+        (cond
+          ((fx>= res 0) (drv/AG-OK)) ;; already cached
+          ((fx= res -2) (drv/AG-ERR-UNSUPPORTED))
+          (t
+           (let ((cnt (drv/mem-u64 cache 0)))
+             (if (fx>= cnt 512)
+               (drv/AG-ERR-UNSUPPORTED)
+               (let* ((empty-s (fx- -1000 res))
+                      (e (ent-ptr cache cnt)))
+                 ;; Publish entry slot BEFORE allocating descriptors so unified unwind-engine! ALWAYS retains custody!
+                 (drv/mem-zero e (CACHE-ENT-SZ))
+                 (drv/mem-w32 e 0 m)
+                 (drv/mem-w32 e 4 n)
+                 (drv/mem-w32 e 8 k)
+                 (drv/mem-w64 cache 0 (fx+ cnt 1))
+                 (let* ((ok-fb (if (fx= wb 1) (try-build-entry! cache lt m n k t e sc gs d) nil))
+                        (clean-for-fb
+                          (cond
+                            (ok-fb t)
+                            ((fx= wb 0) t)
+                            ((or (drv/drv-fatal-latched-p gs d) (not (fx= (drv/mem-u64 cache 24) 0))) nil)
+                            ;; Only attempt unfused fallback if failed fused attempt cleaned up 100% of its descriptors!
+                            (t (destroy-entry! e gs d))))
+                        (ok
+                          (cond
+                            (ok-fb t)
+                            ((not clean-for-fb) nil)
+                            ((drv/drv-fatal-latched-p gs d) nil)
+                            (t (try-build-entry! cache lt m n k nil e sc gs d)))))
+                   (if (not ok)
+                     ;; Leave ENG-PLAN-CACHE + cache[0] intact for unified unwind-engine! (checked destroy + quarantine!)
+                     (if (drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST) (drv/AG-ERR-UNSUPPORTED))
+                     (progn
+                       (drv/mem-w32 e 12 (fxor wb (if ok-fb 2 0)))
+                       (drv/mem-w32 cache (fx+ (CACHE-HTAB-OFF) (fx* empty-s 4)) cnt)
+                       (drv/AG-OK))))))))))))
+
+  ;; Insert list of (m n k wb) 4-element vectors.
+  (def- insert-shapes! ((cache i64) (lt i64) (shapes (list (vec i64))) (sc i64) (gs i64) (d i64)) -> i64 (!ffi)
+    (if (null shapes) (drv/AG-OK)
+      (let* ((v (car shapes))
+             (rc (insert-key! cache lt (at v 0) (at v 1) (at v 2) (at v 3) sc gs d)))
+        (if (not (fx= rc (drv/AG-OK))) rc
+          (insert-shapes! cache lt (cdr shapes) sc gs d)))))
+
+  (def- enc-shapes-for-b ((b i64)) -> (list (vec i64))
+    (let ((m (fx* b 1500)))
+      (list (vec m 3840 1280 1) (vec m 1280 1280 1)
+            (vec m 5120 1280 1) (vec m 1280 5120 1)
+            (vec m 2560 1280 1))))
+
+  (def- pfx-shapes-for-bs ((b i64) (ss (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (null ss) acc
+      (let ((m (fx* b (car ss))))
+        (pfx-shapes-for-bs b (cdr ss)
+          (cons (vec m 3840 1280 1)
+            (cons (vec m 1280 1280 1)
+              (cons (vec m 5120 1280 1)
+                (cons (vec m 1280 5120 1) acc))))))))
+
+  (def- dec-shapes-for-bm ((b i64) (bm i64) (max-m i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (fx> bm max-m) acc
+      (let ((r (fx* b bm)))
+        (if (fx> r 160)
+          (dec-shapes-for-bm b (fx+ bm 1) max-m acc)
+          (dec-shapes-for-bm b (fx+ bm 1) max-m
+            (cons (vec r 51968 1280 0)
+              (cons (vec r 3840 1280 1)
+                (cons (vec r 1280 1280 1)
+                  (cons (vec r 5120 1280 1)
+                    (cons (vec r 1280 5120 1) acc))))))))))
+
+  (def- build-conv-shapes ((max-b i64) (cands (list i64)) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (null cands) acc
+      (let ((mb (car cands)))
+        (if (and (fx> mb max-b) (not (fx= mb 1)))
+          (build-conv-shapes max-b (cdr cands) acc)
+          (build-conv-shapes max-b (cdr cands)
+            (cons (vec (fx* mb 3000) 1280 384 1)
+              (cons (vec (fx* mb 1500) 1280 3840 1) acc)))))))
+
+  (def- build-bucket-shapes ((bs (list i64)) (max-m i64) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (null bs) acc
+      (let* ((b (car bs))
+             (a1 (append (enc-shapes-for-b b) acc))
+             (a2 (pfx-shapes-for-bs b (list 4 8 16 32 64 128 224) a1))
+             (a3 (dec-shapes-for-bm b 1 max-m a2)))
+        (build-bucket-shapes (cdr bs) max-m a3))))
+
+  ;; Build complete pre-cached cuBLASLt plan cache at ag_engine_create() time.
+  (def lt-cache-build! ((eng i64)) -> i64 (!ffi)
+    (let* ((gs (drv/mem-u64 eng (lay/ENG-GSTATE)))
+           (d (lay/eng-cfg-u32 eng 1))
+           (max-b (lay/eng-cfg-u32 eng 2))
+           (max-m (lay/eng-cfg-u32 eng 3))
+           (lt (drv/mem-u64 eng (lay/ENG-LT-HANDLE)))
+           (cache (drv/mem-alloc-zero (CACHE-SIZE)))
+           (sc (drv/mem-alloc-zero 1024)))
+      (if (or (fx= cache 0) (fx= sc 0))
+        (progn (drv/mem-free cache) (drv/mem-free sc) (drv/AG-ERR-CUDA))
+        (progn
+          (drv/mem-w64 cache 8 d)
+          (drv/mem-w32 cache 16 1065353216) ;; alpha = 1.0f
+          (drv/mem-w32 cache 20 0)          ;; beta  = 0.0f
+          (drv/mem-w64 cache 24 0)          ;; pending_pref = NULL
+          (init-htab! cache 0)
+          ;; Publish cache into ENG-PLAN-CACHE BEFORE building so unified unwind-engine! owns teardown & quarantine on any error!
+          (drv/mem-w64 eng (lay/ENG-PLAN-CACHE) cache)
+          (let* ((bs (collect-batch-buckets max-b))
+                 (shapes (build-bucket-shapes bs max-m (build-conv-shapes max-b (list 1 2 4 8) nil)))
+                 (rc (insert-shapes! cache lt shapes sc gs d)))
+            (drv/mem-free sc)
+            (if (or (not (fx= rc (drv/AG-OK))) (drv/drv-fatal-latched-p gs d))
+              (if (drv/drv-fatal-latched-p gs d) (drv/AG-ERR-CONTEXT-LOST) rc)
+              (drv/AG-OK)))))))
+
+  ;; Warm up every cached cuBLASLt plan once before READY (zero post-READY lazy allocations!).
+  (def- warmup-loop! ((eng i64) (cache i64) (i i64) (n i64) (sc i64)) -> i64 (!ffi)
+    (if (fx>= i n) (drv/AG-OK)
+      (let* ((e (ent-ptr cache i))
+             (m (drv/mem-u32 e 0))
+             (nn (drv/mem-u32 e 4))
+             (k (drv/mem-u32 e 8))
+             (flags (drv/mem-u32 e 12))
+             (slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+             (w-off (lay/eng-plan-word eng (lay/PL-WEIGHTS-OFF)))
+             (w-bytes (lay/eng-plan-word eng (lay/PL-WEIGHTS-BYTES)))
+             (wk-off (lay/eng-plan-word eng (lay/PL-WORK-OFF)))
+             (wk-bytes (lay/eng-plan-word eng (lay/PL-WORK-BYTES)))
+             (ws-off (lay/eng-plan-word eng (lay/PL-CUBLAS-WS-OFF)))
+             (a-bytes (fx* (fx* nn k) 2))
+             (b-bytes (fx* (fx* m k) 2))
+             (c-bytes (fx* (fx* m nn) 2))
+             (c-off (fxand (fx+ b-bytes 255) (fx- 0 256))))
+        (if (or (fx> a-bytes w-bytes) (fx> c-off wk-bytes) (fx> c-bytes (fx- wk-bytes c-off)))
+          (drv/AG-ERR-BOUNDS)
+          (let ((da (fx+ slab w-off))
+                (db (fx+ slab wk-off))
+                (dc (fx+ (fx+ slab wk-off) c-off))
+                (ws (fx+ slab ws-off))
+                (op (drv/mem-u64 e 16))
+                (ad (drv/mem-u64 e 24))
+                (bd (drv/mem-u64 e 32))
+                (cd (drv/mem-u64 e 40))
+                (lt (drv/mem-u64 eng (lay/ENG-LT-HANDLE)))
+                (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+            (let ((rbs (if (not (fx= (fxand flags 2) 0))
+                         (progn
+                           (drv/mem-w64 sc 0 da)
+                           (drv/lt-matmul-desc-set-attr op (LT-DESC-BIAS-PTR) sc 8))
+                         0)))
+              (if (not (fx= rbs 0)) (drv/AG-ERR-CUDA)
+                (progn
+                  (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+                  (let ((rc (drv/lt-matmul lt op (fx+ cache 16) da ad db bd (fx+ cache 20)
+                                           dc cd dc cd (fx+ e 56) ws (drv/AG-CUBLAS-WS-BYTES) st)))
+                    (if (not (fx= rc 0)) (drv/AG-ERR-CUDA)
+                      (warmup-loop! eng cache (fx+ i 1) n sc)))))))))))
+
+  (def lt-cache-warmup! ((eng i64)) -> i64 (!ffi)
+    (let ((cache (drv/mem-u64 eng (lay/ENG-PLAN-CACHE)))
+          (sc (drv/mem-u64 eng (lay/ENG-SCRATCH))))
+      (warmup-loop! eng cache 0 (drv/mem-u64 cache 0) sc)))
+
+  ;; Execute pre-cached FP16 TN GEMM: Y[M, N] = X[M, K] * W[N, K]^T (+ optional fused bias).
+  ;; Returns 0 (OK, no fused bias), 1 (OK, fused bias applied!), or negative AG_ERR_* code!
+  ;; Strictly ZERO host or GPU allocations!
+  (def lt-run-fp16! ((eng i64) (x i64) (w i64) (bias i64) (y i64)
+                     (m i64) (n i64) (k i64)) -> i64 (!ffi)
+    (let* ((cache (drv/mem-u64 eng (lay/ENG-PLAN-CACHE)))
+           (wb (if (fx= bias 0) 0 1))
+           (idx (htab-find-slot cache (key-hash m n k wb) m n k wb 0)))
+      (if (fx< idx 0)
+        (drv/AG-ERR-UNSUPPORTED)
+        (let* ((e (ent-ptr cache idx))
+               (flags (drv/mem-u32 e 12))
+               (fb (not (fx= (fxand flags 2) 0)))
+               (op (drv/mem-u64 e 16))
+               (ad (drv/mem-u64 e 24))
+               (bd (drv/mem-u64 e 32))
+               (cd (drv/mem-u64 e 40))
+               (lt (drv/mem-u64 eng (lay/ENG-LT-HANDLE)))
+               (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+               (slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+               (ws (fx+ slab (lay/eng-plan-word eng (lay/PL-CUBLAS-WS-OFF))))
+               (sc (drv/mem-u64 eng (lay/ENG-SCRATCH)))
+               (rbs (if (and fb (not (fx= bias 0)))
+                      (progn
+                        (drv/mem-w64 sc 0 bias)
+                        (drv/lt-matmul-desc-set-attr op (LT-DESC-BIAS-PTR) sc 8))
+                      0)))
+          (if (not (fx= rbs 0)) (drv/AG-ERR-CUDA)
+            (progn
+              (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+              (let ((rc (drv/lt-matmul lt op (fx+ cache 16) w ad x bd (fx+ cache 20)
+                                       y cd y cd (fx+ e 56) ws (drv/AG-CUBLAS-WS-BYTES) st)))
+                (cond
+                  ((not (fx= rc 0)) (drv/AG-ERR-CUDA))
+                  (fb 1)
+                  (t 0))))))))))

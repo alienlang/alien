@@ -1,0 +1,812 @@
+;;; audio_pipeline.aln -- Pure-Alien Whisper-large-v3 Encoder, Decoder Prefill,
+;;; Graph-Capturable Single-Step Decoder, and Recursive CUDA-Graph Auditor.
+;;;
+;;; Strictly zero host or GPU allocations post-READY: every kernel launch packs
+;;; parameters into eng->kparam (pre-allocated 4 KiB off-heap staging arena).
+
+(module audio_pipeline
+  (import audio_drv :as drv)
+  (import audio_planner :as pl)
+  (import audio_layout :as lay)
+  (import audio_ptx_mod :as pmod)
+  (import audio_lt_cache :as ltc)
+  (export
+    launch-init-f32!
+    launch-stft-mel!
+    launch-mel-norm!
+    launch-beam-finalize!
+    run-encoder-and-cross-kv!
+    run-decoder-prefill!
+    run-decoder-single-step!
+    audit-graph-recursive!
+    next-mb)
+
+  (def next-mb ((rem i64)) -> i64
+    (cond ((fx>= rem 8) 8) ((fx>= rem 4) 4) ((fx>= rem 2) 2) (t 1)))
+
+  (def- has-mr-gemv-p ((r i64)) -> bool
+    (or (fx= r 1) (fx= r 2) (fx= r 4) (fx= r 5) (fx= r 8)))
+
+  (def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; ---- Individual zero-alloc Pure-Alien kernel launchers ----
+  (def launch-init-f32! ((eng i64) (dst i64) (val-bits i64) (n i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp dst)
+      (drv/kparam-f32-bits! kp val-bits)
+      (drv/kparam-i32! kp n)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-INIT-F32)) (cdiv n 256) 1 1 256 1 1 0 st)))
+
+  (def launch-stft-mel! ((eng i64) (pcm i64) (lm-out i64) (mmax-out i64)
+                         (tot-samp i64) (chunk-org i64) (left-halo i64)
+                         (buf-str i64) (nf i64) (b-mb i64) (item-base i64) (out-fstr i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp pcm)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-HANN)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-DFT-COS)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-DFT-SIN)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-MEL-FB)))
+      (drv/kparam-u64! kp lm-out)
+      (drv/kparam-u64! kp mmax-out)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp tot-samp)
+      (drv/kparam-u64! kp chunk-org)
+      (drv/kparam-i32! kp left-halo)
+      (drv/kparam-i32! kp buf-str)
+      (drv/kparam-i32! kp nf)
+      (drv/kparam-i32! kp item-base)
+      (drv/kparam-i32! kp out-fstr)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-STFT-MEL))
+                          (if (fx> nf 0) nf 1) b-mb 1 256 1 1 0 st)))
+
+  (def launch-mel-norm! ((eng i64) (lm i64) (mm i64) (sc-bits i64) (use-sc i64)
+                         (out-h0 i64) (item-base i64) (b-mb i64) (vf i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+          (tot (fx* b-mb 384000)))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp lm)
+      (drv/kparam-u64! kp mm)
+      (drv/kparam-f32-bits! kp sc-bits)
+      (drv/kparam-i32! kp use-sc)
+      (drv/kparam-u64! kp out-h0)
+      (drv/kparam-i32! kp item-base)
+      (drv/kparam-i32! kp b-mb)
+      (drv/kparam-i32! kp vf)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-MEL-NORM)) (cdiv tot 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-im2col! ((eng i64) (fn-idx i64) (src i64) (col i64) (ib i64) (bmb i64) (bt i64) (tot i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp src) (drv/kparam-u64! kp col)
+      (drv/kparam-i32! kp ib) (drv/kparam-i32! kp bmb) (drv/kparam-i32! kp bt)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng fn-idx) (cdiv tot 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-gelu-pos! ((eng i64) (x i64) (bias i64) (pos i64) (nr i64) (cols i64)
+                          (rpi i64) (ib i64) (bt i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp x) (drv/kparam-u64! kp bias) (drv/kparam-u64! kp pos)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp nr) (drv/kparam-i32! kp cols)
+      (drv/kparam-i32! kp rpi) (drv/kparam-i32! kp ib) (drv/kparam-i32! kp bt)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-GELU-POS)) (cdiv (fx* nr cols) 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-ln! ((eng i64) (clamp bool) (res i64) (del i64) (db i64) (gam i64) (bet i64)
+                    (out i64) (rl i64) (nr i64) (rpi i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp res) (drv/kparam-u64! kp del) (drv/kparam-u64! kp db)
+      (drv/kparam-u64! kp gam) (drv/kparam-u64! kp bet) (drv/kparam-u64! kp out)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp rl) (drv/kparam-i32! kp nr) (drv/kparam-i32! kp rpi)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-LN-1) (pmod/FN-LN-0))) nr 1 1 256 1 1 0 st)))
+
+  (def- launch-res-add! ((eng i64) (clamp bool) (res i64) (del i64) (bias i64) (rl i64)
+                         (nr i64) (rpi i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp res) (drv/kparam-u64! kp del) (drv/kparam-u64! kp bias)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp rl) (drv/kparam-i32! kp nr) (drv/kparam-i32! kp rpi)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (if clamp (pmod/FN-RES-1) (pmod/FN-RES-0))) nr 1 1 256 1 1 0 st)))
+
+  (def- launch-qkv-split! ((eng i64) (qkv i64) (bias i64) (q i64) (k i64) (v i64) (b i64) (s i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp qkv) (drv/kparam-u64! kp bias)
+      (drv/kparam-u64! kp q) (drv/kparam-u64! kp k) (drv/kparam-u64! kp v)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp s)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-QKV-SPLIT)) (cdiv (fx* (fx* b s) 3840) 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-q-trans! ((eng i64) (qin i64) (bias i64) (qout i64) (b i64) (s i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp qin) (drv/kparam-u64! kp bias) (drv/kparam-u64! kp qout)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp s)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-Q-TRANS)) (cdiv (fx* (fx* b s) 1280) 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-cross-kv-scat! ((eng i64) (kvin i64) (bias i64) (dst i64) (b i64) (max-b i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp kvin) (drv/kparam-u64! kp bias) (drv/kparam-u64! kp dst)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp max-b)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-KV-SCAT)) (cdiv (fx* b 3840000) 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-fa2! ((eng i64) (causal bool) (q i64) (k i64) (v i64) (o i64)
+                     (b i64) (sq i64) (sqr i64) (skv i64) (skvr i64) (kvbs i64) (kvhs i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp q) (drv/kparam-u64! kp k) (drv/kparam-u64! kp v) (drv/kparam-u64! kp o)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp sq) (drv/kparam-i32! kp sqr)
+      (drv/kparam-i32! kp skv) (drv/kparam-i32! kp skvr)
+      (drv/kparam-u64! kp kvbs) (drv/kparam-u64! kp kvhs)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (if causal (pmod/FN-FA2-1) (pmod/FN-FA2-0)))
+                          (cdiv sq 64) 20 b 128 1 1 0 st)))
+
+  (def- find-tmap-slot ((eng i64) (b-bkt i64) (i i64) (n i64)) -> i64 (!ffi)
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (drv/mem-u64 eng (fx+ (lay/ENG-TMAP-BKT-OFF) (fx* i 8))) b-bkt) i)
+      (t (find-tmap-slot eng b-bkt (fx+ i 1) n))))
+
+  (def- launch-fa3-enc! ((eng i64) (tmap-idx i64) (enc-o i64) (b-bkt i64)) -> i64 (!ffi)
+    (let* ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+           (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+           (tw (fx* (fx* b-bkt 20) 12))
+           (smc (let ((c (drv/mem-u64 eng (lay/ENG-SM-COUNT)))) (if (fx> c 0) c 132)))
+           (gx (if (fx< tw smc) tw smc))
+           (d-tb (fx+ (lay/eng-p eng (lay/P-TMAPS)) (fx* tmap-idx 384))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp d-tb)
+      (drv/kparam-u64! kp (fx+ d-tb 128))
+      (drv/kparam-u64! kp (fx+ d-tb 256))
+      (drv/kparam-u64! kp enc-o)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp b-bkt)
+      (drv/kparam-i32! kp tw)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-FA3-ENC)) gx 1 1 384 1 1 114752 st)))
+
+  ;; ---- Conv1 + Conv2 + 32-layer Encoder + 32-layer Cross-KV ----
+  (def- run-conv1-loop! ((eng i64) (h0 i64) (h1 i64) (col i64) (base i64) (b-real i64)) -> i64 (!ffi)
+    (if (fx>= base b-real) 0
+      (let* ((rem (fx- b-real base))
+             (mb (next-mb rem))
+             (r0 (launch-im2col! eng (pmod/FN-IM2COL-C1) h0 col base mb b-real (fx* mb 1152000))))
+        (if (not (fx= r0 0)) r0
+          (let* ((dst (fx+ h1 (fx* (fx* base 3000) 2560)))
+                 (r1 (ltc/lt-run-fp16! eng col (lay/eng-w eng (lay/W-CONV1-W))
+                                       (lay/eng-w eng (lay/W-CONV1-B)) dst (fx* mb 3000) 1280 384)))
+            (if (fx< r1 0) r1
+              (let ((r2 (launch-gelu-pos! eng dst (if (fx= r1 1) 0 (lay/eng-w eng (lay/W-CONV1-B)))
+                                          0 (fx* mb 3000) 1280 3000 base b-real)))
+                (if (not (fx= r2 0)) r2
+                  (run-conv1-loop! eng h0 h1 col (fx+ base (if (fx< rem mb) rem mb)) b-real)))))))))
+
+  (def- run-conv2-loop! ((eng i64) (h0 i64) (h1 i64) (col i64) (base i64) (b-real i64)) -> i64 (!ffi)
+    (if (fx>= base b-real) 0
+      (let* ((rem (fx- b-real base))
+             (mb (next-mb rem))
+             (r0 (launch-im2col! eng (pmod/FN-IM2COL-C2) h1 col base mb b-real (fx* mb 5760000))))
+        (if (not (fx= r0 0)) r0
+          (let* ((dst (fx+ h0 (fx* (fx* base 1500) 2560)))
+                 (r1 (ltc/lt-run-fp16! eng col (lay/eng-w eng (lay/W-CONV2-W))
+                                       (lay/eng-w eng (lay/W-CONV2-B)) dst (fx* mb 1500) 1280 3840)))
+            (if (fx< r1 0) r1
+              (let ((r2 (launch-gelu-pos! eng dst (if (fx= r1 1) 0 (lay/eng-w eng (lay/W-CONV2-B)))
+                                          (lay/eng-w eng (lay/W-ENC-POS)) (fx* mb 1500) 1280 1500 base b-real)))
+                (if (not (fx= r2 0)) r2
+                  (run-conv2-loop! eng h0 h1 col (fx+ base (if (fx< rem mb) rem mb)) b-real)))))))))
+
+  (def- run-enc-layers! ((eng i64) (l i64) (h0 i64) (enorm i64) (eqkv i64)
+                         (eq i64) (ek i64) (ev i64) (eo i64)
+                         (b-real i64) (b-bkt i64) (m-enc i64) (tmap-off i64)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let* ((ln1-w (lay/w-enc-ptr eng l 0)) (ln1-b (lay/w-enc-ptr eng l 1))
+             (qkv-w (lay/w-enc-ptr eng l 2)) (qkv-b (lay/w-enc-ptr eng l 3))
+             (out-w (lay/w-enc-ptr eng l 4)) (out-b (lay/w-enc-ptr eng l 5))
+             (ln2-w (lay/w-enc-ptr eng l 6)) (ln2-b (lay/w-enc-ptr eng l 7))
+             (fc1-w (lay/w-enc-ptr eng l 8)) (fc1-b (lay/w-enc-ptr eng l 9))
+             (fc2-w (lay/w-enc-ptr eng l 10)) (fc2-b (lay/w-enc-ptr eng l 11))
+             (r0 (launch-ln! eng nil h0 0 0 ln1-w ln1-b enorm 0 m-enc 1500)))
+        (if (not (fx= r0 0)) r0
+          (let ((r1 (ltc/lt-run-fp16! eng enorm qkv-w qkv-b eqkv m-enc 3840 1280)))
+            (if (fx< r1 0) r1
+              (let ((r2 (launch-qkv-split! eng eqkv (if (fx= r1 1) 0 qkv-b) eq ek ev b-bkt 1500)))
+                (if (not (fx= r2 0)) r2
+                  (let ((r3 (if (fx>= tmap-off 0)
+                              (launch-fa3-enc! eng tmap-off eo b-bkt)
+                              (launch-fa2! eng nil eq ek ev eo b-bkt 1500 1500 1500 1500 1920000 96000))))
+                    (if (not (fx= r3 0)) r3
+                      (let ((r4 (ltc/lt-run-fp16! eng eo out-w out-b eqkv m-enc 1280 1280)))
+                        (if (fx< r4 0) r4
+                          (let ((r5 (launch-ln! eng t h0 eqkv (if (fx= r4 1) 0 out-b) ln2-w ln2-b enorm 0 m-enc 1500)))
+                            (if (not (fx= r5 0)) r5
+                              (let ((r6 (ltc/lt-run-fp16! eng enorm fc1-w fc1-b eqkv m-enc 5120 1280)))
+                                (if (fx< r6 0) r6
+                                  (let ((r7 (launch-gelu-pos! eng eqkv (if (fx= r6 1) 0 fc1-b) 0 m-enc 5120 1500 0 b-real)))
+                                    (if (not (fx= r7 0)) r7
+                                      (let ((r8 (ltc/lt-run-fp16! eng eqkv fc2-w fc2-b enorm m-enc 1280 5120)))
+                                        (if (fx< r8 0) r8
+                                          (let ((r9 (launch-res-add! eng t h0 enorm (if (fx= r8 1) 0 fc2-b) 0 m-enc 1500)))
+                                            (if (not (fx= r9 0)) r9
+                                              (run-enc-layers! eng (fx+ l 1) h0 enorm eqkv eq ek ev eo
+                                                               b-real b-bkt m-enc tmap-off)))))))))))))))))))))))
+
+  (def- run-cross-kv-layers! ((eng i64) (l i64) (enorm i64) (eqkv i64) (kvc-base i64)
+                              (kvc-lbytes i64) (b-bkt i64) (max-b i64) (m-enc i64)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let* ((w (lay/w-dec-ptr eng l 10))
+             (b (lay/w-dec-ptr eng l 11))
+             (r0 (ltc/lt-run-fp16! eng enorm w b eqkv m-enc 2560 1280)))
+        (if (fx< r0 0) r0
+          (let ((r1 (launch-cross-kv-scat! eng eqkv (if (fx= r0 1) 0 b)
+                                           (fx+ kvc-base (fx* l kvc-lbytes)) b-bkt max-b)))
+            (if (not (fx= r1 0)) r1
+              (run-cross-kv-layers! eng (fx+ l 1) enorm eqkv kvc-base kvc-lbytes b-bkt max-b m-enc)))))))
+
+  (def run-encoder-and-cross-kv! ((eng i64) (b-real i64) (b-bkt i64)) -> i64 (!ffi)
+    (let* ((slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+           (wk (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
+           (h0 (fx+ slab (lay/eng-plan-word eng (lay/PL-H0-OFF))))
+           (h0-bytes (lay/eng-plan-word eng (lay/PL-H0-BYTES)))
+           (h1 (fx+ slab (lay/eng-plan-word eng (lay/PL-H1-OFF))))
+           (h1-bytes (lay/eng-plan-word eng (lay/PL-H1-BYTES)))
+           (col (fx+ (fx+ wk h0-bytes) h1-bytes))
+           (rc1 (run-conv1-loop! eng h0 h1 col 0 b-real)))
+      (if (not (fx= rc1 0)) rc1
+        (let ((rc2 (run-conv2-loop! eng h0 h1 col 0 b-real)))
+          (if (not (fx= rc2 0)) rc2
+            (let* ((max-b (lay/eng-cfg-u32 eng 2))
+                   (enc-s0 (fx+ wk h0-bytes))
+                   (enorm enc-s0)
+                   (enc-s1 (fx+ enc-s0 (pl/align-up-256 (fx* max-b 3840000))))
+                   (eqkv enc-s1)
+                   (eq (fx+ enc-s1 (pl/align-up-256 (fx* max-b 15360000))))
+                   (q-bytes (fx* b-bkt 3840000))
+                   (ek (fx+ eq q-bytes))
+                   (ev (fx+ ek q-bytes))
+                   (eo (fx+ ev q-bytes))
+                   (m-enc (fx* b-bkt 1500))
+                   (is-hopper (fx>= (drv/mem-u64 eng (lay/ENG-SM-ARCH)) 90))
+                   (tmap-off (if is-hopper
+                               (find-tmap-slot eng b-bkt 0 (drv/mem-u64 eng (lay/ENG-NUM-TMAPS)))
+                               -1)))
+              (if (and is-hopper (fx< tmap-off 0))
+                (drv/AG-ERR-CUDA)
+                (let ((rc3 (run-enc-layers! eng 0 h0 enorm eqkv eq ek ev eo b-real b-bkt m-enc tmap-off)))
+                  (if (not (fx= rc3 0)) rc3
+                    (let ((rc4 (launch-ln! eng nil h0 0 0 (lay/eng-w eng (lay/W-ENC-LN-W))
+                                           (lay/eng-w eng (lay/W-ENC-LN-B)) enorm 0 m-enc 1500)))
+                      (if (not (fx= rc4 0)) rc4
+                        (let ((kvc-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-CROSS-OFF))))
+                              (kvc-lbytes (fx* max-b 7680000))) ;; B * 2 * 20 * 1500 * 64 * 2
+                          (run-cross-kv-layers! eng 0 enorm eqkv kvc-base kvc-lbytes b-bkt max-b m-enc)))))))))))))
+
+  ;; ---- Decoder Prefill + Single-Step Decode + Beam/Greedy ----
+  (def- launch-embed-pos! ((eng i64) (tok i64) (out i64) (dpos i64) (rl i64)
+                           (b i64) (br i64) (sb i64) (sr i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp tok) (drv/kparam-u64! kp (lay/eng-w eng (lay/W-DEC-TOK)))
+      (drv/kparam-u64! kp (lay/eng-w eng (lay/W-DEC-POS))) (drv/kparam-u64! kp out)
+      (drv/kparam-u64! kp dpos) (drv/kparam-u64! kp rl)
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp br) (drv/kparam-i32! kp sb) (drv/kparam-i32! kp sr)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-EMBED-POS)) (fx* b sb) 1 1 256 1 1 0 st)))
+
+  (def- launch-pfx-kv-scat! ((eng i64) (ks i64) (vs i64) (dst i64) (b i64) (bm i64) (sb i64) (sr i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+          (tot (fx* (fx* (fx* b bm) sr) 1280)))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp ks) (drv/kparam-u64! kp vs) (drv/kparam-u64! kp dst)
+      (drv/kparam-i32! kp b) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sb) (drv/kparam-i32! kp sr)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-PFX-KV-SCAT)) (cdiv tot 256) 1 1 256 1 1 0 st)))
+
+  (def- launch-logit-and-step! ((eng i64) (dec-logits i64) (pv i64) (pf i64)
+                                (b-bkt i64) (bm i64) (r-phys i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp dec-logits)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SUP-MASK)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TS0)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TS1)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm)
+      (let ((r0 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-LOGIT-PROC)) r-phys 1 1 256 1 1 0 st)))
+        (if (not (fx= r0 0)) r0
+          (let ((r1
+                  (if (fx= bm 1)
+                    (progn
+                      (drv/kparam-reset kp)
+                      (drv/kparam-u64! kp dec-logits)
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-TOK)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-TOK)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-LEN)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-SC)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TS0)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ACTIVE)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+                      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-GREEDY-STEP)) b-bkt 1 1 256 1 1 0 st))
+                    (progn
+                      (drv/kparam-reset kp)
+                      (drv/kparam-u64! kp dec-logits)
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC0)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC1)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+                      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+                      (drv/kparam-u64! kp pv) (drv/kparam-u64! kp pf) (drv/kparam-i32! kp bm)
+                      (let ((rs1 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-BEAM-S1)) 64 b-bkt 1 256 1 1 0 st)))
+                        (if (not (fx= rs1 0)) rs1
+                          (progn
+                            (drv/kparam-reset kp)
+                            (drv/kparam-u64! kp pv) (drv/kparam-u64! kp pf)
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ANC0)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ANC1)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TOK0)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TOK1)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC0)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC1)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TS0)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TS1)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-TOK)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-LEN)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-SC)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-CNT)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-TOK)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ACTIVE)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+                            (drv/kparam-i32! kp bm)
+                            (let ((rs2 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-BEAM-STEP)) b-bkt 1 1 256 1 1 0 st)))
+                              (if (not (fx= rs2 0)) rs2
+                                (progn
+                                  (drv/kparam-reset kp)
+                                  (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+                                  (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-FLIP-BUF)) 1 1 1 1 1 1 0 st)))))))))))
+            (if (not (fx= r1 0)) r1
+              (progn
+                (drv/kparam-reset kp)
+                (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+                (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+                (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+                (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-ADV-CTR)) 1 1 1 1 1 1 0 st))))))))
+
+  (def launch-beam-finalize! ((eng i64) (b-real i64) (bm i64) (lp-bits i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-TOK)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-LEN)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-SC)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FIN-CNT)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TOK0)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-TOK1)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC0)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-SC1)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-GEN-STEP)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-TOK)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-LEN)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-OUT-SC)))
+      (drv/kparam-i32! kp b-real) (drv/kparam-i32! kp bm) (drv/kparam-f32-bits! kp lp-bits)
+      (drv/mem-w64 eng (lay/ENG-DMA-STATE) (drv/AG-DMA-IN-FLIGHT))
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-BEAM-FIN)) b-real 1 1 32 1 1 0 st)))
+
+  (def- run-pfx-layers! ((eng i64) (l i64) (ph i64) (pnorm i64) (pqkv i64)
+                         (pq i64) (pk i64) (pv i64) (po i64)
+                         (kvc-base i64) (kvc-lb i64) (kvs-base i64) (kvs-lb i64)
+                         (b-real i64) (b-bkt i64) (bm i64) (s-real i64) (s-bkt i64) (m-pfx i64)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let* ((ln1-w (lay/w-dec-ptr eng l 0)) (ln1-b (lay/w-dec-ptr eng l 1))
+             (sq-w (lay/w-dec-ptr eng l 2)) (sq-b (lay/w-dec-ptr eng l 3))
+             (so-w (lay/w-dec-ptr eng l 4)) (so-b (lay/w-dec-ptr eng l 5))
+             (ln2-w (lay/w-dec-ptr eng l 6)) (ln2-b (lay/w-dec-ptr eng l 7))
+             (xq-w (lay/w-dec-ptr eng l 8)) (xq-b (lay/w-dec-ptr eng l 9))
+             (xo-w (lay/w-dec-ptr eng l 12)) (xo-b (lay/w-dec-ptr eng l 13))
+             (ln3-w (lay/w-dec-ptr eng l 14)) (ln3-b (lay/w-dec-ptr eng l 15))
+             (f1-w (lay/w-dec-ptr eng l 16)) (f1-b (lay/w-dec-ptr eng l 17))
+             (f2-w (lay/w-dec-ptr eng l 18)) (f2-b (lay/w-dec-ptr eng l 19))
+             (r0 (launch-ln! eng nil ph 0 0 ln1-w ln1-b pnorm 0 m-pfx s-bkt)))
+        (if (not (fx= r0 0)) r0
+          (let ((r1 (ltc/lt-run-fp16! eng pnorm sq-w sq-b pqkv m-pfx 3840 1280)))
+            (if (fx< r1 0) r1
+              (let ((r2 (launch-qkv-split! eng pqkv (if (fx= r1 1) 0 sq-b) pq pk pv b-bkt s-bkt)))
+                (if (not (fx= r2 0)) r2
+                  (let ((r3 (launch-pfx-kv-scat! eng pk pv (fx+ kvs-base (fx* l kvs-lb)) b-bkt bm s-bkt s-real)))
+                    (if (not (fx= r3 0)) r3
+                      (let ((r4 (launch-fa2! eng t pq pk pv po b-bkt s-bkt s-real s-bkt s-real
+                                             (fx* s-bkt 1280) (fx* s-bkt 64))))
+                        (if (not (fx= r4 0)) r4
+                          (let ((r5 (ltc/lt-run-fp16! eng po so-w so-b pqkv m-pfx 1280 1280)))
+                            (if (fx< r5 0) r5
+                              (let ((r6 (launch-ln! eng nil ph pqkv (if (fx= r5 1) 0 so-b) ln2-w ln2-b pnorm 0 m-pfx s-bkt)))
+                                (if (not (fx= r6 0)) r6
+                                  (let ((r7 (ltc/lt-run-fp16! eng pnorm xq-w xq-b pqkv m-pfx 1280 1280)))
+                                    (if (fx< r7 0) r7
+                                      (let ((r8 (launch-q-trans! eng pqkv (if (fx= r7 1) 0 xq-b) pq b-bkt s-bkt)))
+                                        (if (not (fx= r8 0)) r8
+                                          (let* ((kx (fx+ kvc-base (fx* l kvc-lb)))
+                                                 (vx (fx+ kx 3840000))
+                                                 (r9 (launch-fa2! eng nil pq kx vx po b-bkt s-bkt s-real 1500 1500 3840000 96000)))
+                                            (if (not (fx= r9 0)) r9
+                                              (let ((r10 (ltc/lt-run-fp16! eng po xo-w xo-b pqkv m-pfx 1280 1280)))
+                                                (if (fx< r10 0) r10
+                                                  (let ((r11 (launch-ln! eng nil ph pqkv (if (fx= r10 1) 0 xo-b) ln3-w ln3-b pnorm 0 m-pfx s-bkt)))
+                                                    (if (not (fx= r11 0)) r11
+                                                      (let ((r12 (ltc/lt-run-fp16! eng pnorm f1-w f1-b pqkv m-pfx 5120 1280)))
+                                                        (if (fx< r12 0) r12
+                                                          (let ((r13 (launch-gelu-pos! eng pqkv (if (fx= r12 1) 0 f1-b) 0 m-pfx 5120 s-bkt 0 b-real)))
+                                                            (if (not (fx= r13 0)) r13
+                                                              (let ((r14 (ltc/lt-run-fp16! eng pqkv f2-w f2-b pnorm m-pfx 1280 5120)))
+                                                                (if (fx< r14 0) r14
+                                                                  (let ((r15 (launch-res-add! eng nil ph pnorm (if (fx= r14 1) 0 f2-b) 0 m-pfx s-bkt)))
+                                                                    (if (not (fx= r15 0)) r15
+                                                                      (run-pfx-layers! eng (fx+ l 1) ph pnorm pqkv pq pk pv po
+                                                                                       kvc-base kvc-lb kvs-base kvs-lb
+                                                                                       b-real b-bkt bm s-real s-bkt m-pfx)))))))))))))))))))))))))))))))))))
+
+  (def- copy-last-tok-loop! ((eng i64) (pq i64) (ph i64) (b i64) (b-real i64) (s-bkt i64) (s-real i64) (st i64)) -> i64 (!ffi)
+    (if (fx>= b b-real) 0
+      (let* ((dst (fx+ pq (fx* b 2560)))
+             (src (fx+ ph (fx* (fx+ (fx* b s-bkt) (fx- s-real 1)) 2560)))
+             (rc (drv/cu-memcpy-d2d-async dst src 2560 st)))
+        (if (not (fx= rc 0)) rc (copy-last-tok-loop! eng pq ph (fx+ b 1) b-real s-bkt s-real st)))))
+
+  (def- scatter-b-logits! ((eng i64) (dl i64) (plog i64) (b i64) (b-real i64) (bm i64) (st i64)) -> i64 (!ffi)
+    (if (fx>= b b-real) 0
+      (let ((rc (drv/cu-memcpy-d2d-async (fx+ dl (fx* (fx* b bm) 207872))
+                                         (fx+ plog (fx* b 207872)) 207872 st)))
+        (if (not (fx= rc 0)) rc (scatter-b-logits! eng dl plog (fx+ b 1) b-real bm st)))))
+
+  (def run-decoder-prefill! ((eng i64) (d-prompts i64) (b-real i64) (b-bkt i64)
+                             (bm i64) (s-real i64) (s-bkt i64)) -> i64 (!ffi)
+    (let* ((slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+           (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+           (kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+           (max-b (lay/eng-cfg-u32 eng 2))
+           (max-m (lay/eng-cfg-u32 eng 3))
+           (r-max (fx* max-b max-m))
+           (ps0 (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
+           (ph ps0)
+           (pnorm (fx+ ph (fx* max-b 573440))) ;; B * 224 * 1280 * 2
+           (ps1 (fx+ ps0 (pl/align-up-256 (fx* max-b 1146880))))
+           (pqkv ps1)
+           (ps2 (fx+ ps1 (pl/align-up-256 (fx* max-b 2293760))))
+           (pq ps2)
+           (q-sz (fx* (fx* b-bkt s-bkt) 2560))
+           (pk (fx+ pq q-sz))
+           (pv (fx+ pk q-sz))
+           (po (fx+ pv q-sz))
+           (plog (fx+ ps2 (pl/align-up-256 (fx* max-b 2293760))))
+           (m-pfx (fx* b-bkt s-bkt))
+           (r0 (launch-embed-pos! eng d-prompts ph 0 0 b-bkt b-real s-bkt s-real)))
+      (if (not (fx= r0 0)) r0
+        (let* ((kvc-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-CROSS-OFF))))
+               (kvs-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-SELF-OFF))))
+               (kvc-lb (fx* max-b 7680000))
+               (kvs-lb (fx* r-max 2293760))
+               (r1 (run-pfx-layers! eng 0 ph pnorm pqkv pq pk pv po
+                                    kvc-base kvc-lb kvs-base kvs-lb
+                                    b-real b-bkt bm s-real s-bkt m-pfx)))
+          (if (not (fx= r1 0)) r1
+            (let ((r2 (copy-last-tok-loop! eng pq ph 0 b-real s-bkt s-real st)))
+              (if (not (fx= r2 0)) r2
+                (let ((r3 (launch-ln! eng nil pq 0 0 (lay/eng-w eng (lay/W-DEC-LN-W))
+                                      (lay/eng-w eng (lay/W-DEC-LN-B)) pnorm 0 b-real 1)))
+                  (if (not (fx= r3 0)) r3
+                    (progn
+                      (drv/kparam-reset kp)
+                      (drv/kparam-u64! kp pnorm)
+                      (drv/kparam-u64! kp (lay/eng-w eng (lay/W-DEC-TOK)))
+                      (drv/kparam-u64! kp plog)
+                      (drv/kparam-u64! kp 0)
+                      (drv/kparam-i32! kp b-real)
+                      (let ((r4 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-LM-HEAD-GEN)) 6496 b-real 1 256 1 1 0 st)))
+                        (if (not (fx= r4 0)) r4
+                          (let* ((log-off (fx+ (pl/align-up-256 (fx* r-max 5120))
+                                               (pl/align-up-256 (fx* r-max 10240))))
+                                 (dl (fx+ ps0 log-off))
+                                 (r5 (if (fx> bm 1)
+                                       (scatter-b-logits! eng dl plog 0 b-real bm st)
+                                       (drv/cu-memcpy-d2d-async dl plog (fx* b-real 207872) st))))
+                            (if (not (fx= r5 0)) r5
+                              (let* ((beam-s (fx+ (fx+ (fx+ (fx+ dl (pl/align-up-256 (fx* r-max 207872)))
+                                                            (pl/align-up-256 (fx* r-max 163840)))
+                                                       (pl/align-up-256 (fx* r-max 5120)))
+                                                  (pl/align-up-256 (fx* r-max 4096))))
+                                     (pvf beam-s)
+                                     (pff (fx+ beam-s (fx* max-b 4096))))
+                                (launch-logit-and-step! eng dl pvf pff b-bkt bm (fx* b-bkt bm)))))))))))))))))
+
+  ;; ---- Single-Step Decoder (CUDA-Graph Capturable) ----
+  (def- launch-mr-ln! ((eng i64) (mode i64) (x i64) (g i64) (b i64) (w i64) (bw i64)
+                       (y i64) (kvs i64) (r-phys i64) (n i64) (bm i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp x) (drv/kparam-u64! kp g) (drv/kparam-u64! kp b)
+      (drv/kparam-u64! kp w) (drv/kparam-u64! kp bw) (drv/kparam-u64! kp y)
+      (drv/kparam-u64! kp kvs) (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-i32! kp n) (drv/kparam-i32! kp bm)
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/fn-mr-ln-idx r-phys mode)) (cdiv n 8) 1 1 256 1 1 0 st)))
+
+  (def- launch-mr-res! ((eng i64) (is-fc2 bool) (x i64) (w i64) (b i64) (y i64) (r-phys i64) (bm i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp x) (drv/kparam-u64! kp w) (drv/kparam-u64! kp b) (drv/kparam-u64! kp y)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-i32! kp bm)
+      (drv/kparam-launch! kp (lay/eng-fn eng (if is-fc2 (pmod/fn-mr-fc2-idx r-phys) (pmod/fn-mr-res-idx r-phys)))
+                          (if is-fc2 320 160) 1 1 256 1 1 0 st)))
+
+  (def- launch-self-splitk! ((eng i64) (qkv i64) (qb i64) (kvs i64) (so i64) (sml i64)
+                             (r-phys i64) (bm i64) (sk i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp qkv) (drv/kparam-u64! kp qb) (drv/kparam-u64! kp kvs)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ANC0)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ANC1)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-BUF-IDX)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-STEP-PARAMS)))
+      (drv/kparam-u64! kp so) (drv/kparam-u64! kp sml)
+      (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SELF-SPLITK)) sk 20 r-phys 32 1 1 0 st)))
+
+  (def- launch-cross-splitk! ((eng i64) (qin i64) (qb i64) (kvc i64) (so i64) (sml i64)
+                              (r-phys i64) (bm i64) (sk i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp qin) (drv/kparam-u64! kp qb) (drv/kparam-u64! kp kvc)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-u64! kp so) (drv/kparam-u64! kp sml)
+      (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-CROSS-SPLITK)) sk 20 r-phys 32 1 1 0 st)))
+
+  (def- launch-splitk-merge! ((eng i64) (so i64) (sml i64) (out i64) (r-phys i64) (bm i64) (sk i64)) -> i64 (!ffi)
+    (let ((kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+          (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+      (drv/kparam-reset kp)
+      (drv/kparam-u64! kp so) (drv/kparam-u64! kp sml) (drv/kparam-u64! kp out)
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+      (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+      (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm) (drv/kparam-i32! kp sk)
+      (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SPLITK-MERGE)) 20 r-phys 1 32 1 1 0 st)))
+
+  (def- run-dec-step-layers! ((eng i64) (l i64) (dh i64) (dnorm i64) (dqkv i64) (so i64) (sml i64)
+                              (kvc-base i64) (kvc-lb i64) (kvs-base i64) (kvs-lb i64)
+                              (b-bkt i64) (bm i64) (r-phys i64) (use-mr bool)) -> i64 (!ffi)
+    (if (fx>= l 32) 0
+      (let* ((ln1-w (lay/w-dec-ptr eng l 0)) (ln1-b (lay/w-dec-ptr eng l 1))
+             (sq-w (lay/w-dec-ptr eng l 2)) (sq-b (lay/w-dec-ptr eng l 3))
+             (so-w (lay/w-dec-ptr eng l 4)) (so-b (lay/w-dec-ptr eng l 5))
+             (ln2-w (lay/w-dec-ptr eng l 6)) (ln2-b (lay/w-dec-ptr eng l 7))
+             (xq-w (lay/w-dec-ptr eng l 8)) (xq-b (lay/w-dec-ptr eng l 9))
+             (xo-w (lay/w-dec-ptr eng l 12)) (xo-b (lay/w-dec-ptr eng l 13))
+             (ln3-w (lay/w-dec-ptr eng l 14)) (ln3-b (lay/w-dec-ptr eng l 15))
+             (f1-w (lay/w-dec-ptr eng l 16)) (f1-b (lay/w-dec-ptr eng l 17))
+             (f2-w (lay/w-dec-ptr eng l 18)) (f2-b (lay/w-dec-ptr eng l 19))
+             (kvs (fx+ kvs-base (fx* l kvs-lb)))
+             (kvc (fx+ kvc-base (fx* l kvc-lb)))
+             (rl (lay/eng-p eng (lay/P-ROW-LIVE))))
+        (if use-mr
+          (let ((r0 (launch-mr-ln! eng 3 dh ln1-w ln1-b sq-w sq-b dqkv kvs r-phys 3840 bm)))
+            (if (not (fx= r0 0)) r0
+              (let ((r1 (launch-self-splitk! eng dqkv 0 kvs so sml r-phys bm 4)))
+                (if (not (fx= r1 0)) r1
+                  (let ((r2 (launch-splitk-merge! eng so sml dnorm r-phys bm 4)))
+                    (if (not (fx= r2 0)) r2
+                      (let ((r3 (launch-mr-res! eng nil dnorm so-w so-b dh r-phys bm)))
+                        (if (not (fx= r3 0)) r3
+                          (let ((r4 (launch-mr-ln! eng 0 dh ln2-w ln2-b xq-w xq-b dqkv 0 r-phys 1280 bm)))
+                            (if (not (fx= r4 0)) r4
+                              (let ((r5 (launch-cross-splitk! eng dqkv 0 kvc so sml r-phys bm 32)))
+                                (if (not (fx= r5 0)) r5
+                                  (let ((r6 (launch-splitk-merge! eng so sml dnorm r-phys bm 32)))
+                                    (if (not (fx= r6 0)) r6
+                                      (let ((r7 (launch-mr-res! eng nil dnorm xo-w xo-b dh r-phys bm)))
+                                        (if (not (fx= r7 0)) r7
+                                          (let ((r8 (launch-mr-ln! eng 1 dh ln3-w ln3-b f1-w f1-b dqkv 0 r-phys 5120 bm)))
+                                            (if (not (fx= r8 0)) r8
+                                              (let ((r9 (launch-mr-res! eng t dqkv f2-w f2-b dh r-phys bm)))
+                                                (if (not (fx= r9 0)) r9
+                                                  (run-dec-step-layers! eng (fx+ l 1) dh dnorm dqkv so sml
+                                                                        kvc-base kvc-lb kvs-base kvs-lb
+                                                                        b-bkt bm r-phys use-mr)))))))))))))))))))))
+          ;; General cuBLASLt path for R_phys > 8 (e.g. W4 B=32)
+          (let ((r0 (launch-ln! eng nil dh 0 0 ln1-w ln1-b dnorm rl r-phys bm)))
+            (if (not (fx= r0 0)) r0
+              (let ((r1 (ltc/lt-run-fp16! eng dnorm sq-w sq-b dqkv r-phys 3840 1280)))
+                (if (fx< r1 0) r1
+                  (let* ((sb1 (if (fx= r1 1) 0 sq-b))
+                         (kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+                         (st (drv/mem-u64 eng (lay/ENG-STREAM))))
+                    (drv/kparam-reset kp)
+                    (drv/kparam-u64! kp dqkv) (drv/kparam-u64! kp sb1) (drv/kparam-u64! kp kvs)
+                    (drv/kparam-u64! kp (lay/eng-p eng (lay/P-FAULT)))
+                    (drv/kparam-u64! kp rl) (drv/kparam-u64! kp (lay/eng-p eng (lay/P-CUR-POS)))
+                    (drv/kparam-i32! kp r-phys) (drv/kparam-i32! kp bm)
+                    (let ((r2 (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-SELF-KV-APP))
+                                                  (cdiv (fx* r-phys 2560) 256) 1 1 256 1 1 0 st)))
+                      (if (not (fx= r2 0)) r2
+                        (let ((r3 (launch-self-splitk! eng dqkv sb1 kvs so sml r-phys bm 4)))
+                          (if (not (fx= r3 0)) r3
+                            (let ((r4 (launch-splitk-merge! eng so sml dnorm r-phys bm 4)))
+                              (if (not (fx= r4 0)) r4
+                                (let ((r5 (ltc/lt-run-fp16! eng dnorm so-w so-b dqkv r-phys 1280 1280)))
+                                  (if (fx< r5 0) r5
+                                    (let ((r6 (launch-ln! eng nil dh dqkv (if (fx= r5 1) 0 so-b) ln2-w ln2-b dnorm rl r-phys bm)))
+                                      (if (not (fx= r6 0)) r6
+                                        (let ((r7 (ltc/lt-run-fp16! eng dnorm xq-w xq-b dqkv r-phys 1280 1280)))
+                                          (if (fx< r7 0) r7
+                                            (let ((r8 (launch-cross-splitk! eng dqkv (if (fx= r7 1) 0 xq-b) kvc so sml r-phys bm 32)))
+                                              (if (not (fx= r8 0)) r8
+                                                (let ((r9 (launch-splitk-merge! eng so sml dnorm r-phys bm 32)))
+                                                  (if (not (fx= r9 0)) r9
+                                                    (let ((r10 (ltc/lt-run-fp16! eng dnorm xo-w xo-b dqkv r-phys 1280 1280)))
+                                                      (if (fx< r10 0) r10
+                                                        (let ((r11 (launch-ln! eng nil dh dqkv (if (fx= r10 1) 0 xo-b) ln3-w ln3-b dnorm rl r-phys bm)))
+                                                          (if (not (fx= r11 0)) r11
+                                                            (let ((r12 (ltc/lt-run-fp16! eng dnorm f1-w f1-b dqkv r-phys 5120 1280)))
+                                                              (if (fx< r12 0) r12
+                                                                (let ((r13 (launch-gelu-pos! eng dqkv (if (fx= r12 1) 0 f1-b) 0 r-phys 5120 bm 0 b-bkt)))
+                                                                  (if (not (fx= r13 0)) r13
+                                                                    (let ((r14 (ltc/lt-run-fp16! eng dqkv f2-w f2-b dnorm r-phys 1280 5120)))
+                                                                      (if (fx< r14 0) r14
+                                                                        (let ((r15 (launch-res-add! eng nil dh dnorm (if (fx= r14 1) 0 f2-b) rl r-phys bm)))
+                                                                          (if (not (fx= r15 0)) r15
+                                                                            (run-dec-step-layers! eng (fx+ l 1) dh dnorm dqkv so sml
+                                                                                                  kvc-base kvc-lb kvs-base kvs-lb
+                                                                                                  b-bkt bm r-phys use-mr))))))))))))))))))))))))))))))))))))))
+
+  (def run-decoder-single-step! ((eng i64) (b-bkt i64) (bm i64)) -> i64 (!ffi)
+    (let* ((slab (drv/mem-u64 eng (lay/ENG-SLAB)))
+           (kp (drv/mem-u64 eng (lay/ENG-KPARAM)))
+           (st (drv/mem-u64 eng (lay/ENG-STREAM)))
+           (max-b (lay/eng-cfg-u32 eng 2))
+           (max-m (lay/eng-cfg-u32 eng 3))
+           (r-max (fx* max-b max-m))
+           (r-phys (fx* b-bkt bm))
+           (ds0 (fx+ slab (lay/eng-plan-word eng (lay/PL-WORK-OFF))))
+           (dh ds0)
+           (dnorm (fx+ dh (fx* r-max 2560)))
+           (ds1 (fx+ ds0 (pl/align-up-256 (fx* r-max 5120))))
+           (dqkv ds1)
+           (ds2 (fx+ ds1 (pl/align-up-256 (fx* r-max 10240))))
+           (dlog ds2)
+           (ds3 (fx+ ds2 (pl/align-up-256 (fx* r-max 207872))))
+           (so ds3)
+           (ds4 (fx+ ds3 (pl/align-up-256 (fx* r-max 163840))))
+           (sml ds4)
+           (ds5 (fx+ (fx+ ds4 (pl/align-up-256 (fx* r-max 5120)))
+                     (pl/align-up-256 (fx* r-max 4096))))
+           (pv ds5)
+           (pf (fx+ ds5 (fx* max-b 4096)))
+           (r0 (launch-embed-pos! eng (lay/eng-p eng (lay/P-CUR-TOK)) dh
+                                  (lay/eng-p eng (lay/P-CUR-POS)) (lay/eng-p eng (lay/P-ROW-LIVE))
+                                  r-phys r-phys 1 1)))
+      (if (not (fx= r0 0)) r0
+        (let* ((kvc-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-CROSS-OFF))))
+               (kvs-base (fx+ slab (lay/eng-plan-word eng (lay/PL-KV-SELF-OFF))))
+               (kvc-lb (fx* max-b 7680000))
+               (kvs-lb (fx* r-max 2293760))
+               (use-mr (has-mr-gemv-p r-phys))
+               (r1 (run-dec-step-layers! eng 0 dh dnorm dqkv so sml kvc-base kvc-lb kvs-base kvs-lb
+                                         b-bkt bm r-phys use-mr)))
+          (if (not (fx= r1 0)) r1
+            (let ((r2 (launch-ln! eng nil dh 0 0 (lay/eng-w eng (lay/W-DEC-LN-W))
+                                  (lay/eng-w eng (lay/W-DEC-LN-B)) dnorm
+                                  (lay/eng-p eng (lay/P-ROW-LIVE)) r-phys bm)))
+              (if (not (fx= r2 0)) r2
+                (let ((r3
+                        (if use-mr
+                          (progn
+                            (drv/kparam-reset kp)
+                            (drv/kparam-u64! kp dnorm)
+                            (drv/kparam-u64! kp (lay/eng-w eng (lay/W-DEC-TOK)))
+                            (drv/kparam-u64! kp dlog)
+                            (drv/kparam-u64! kp (lay/eng-p eng (lay/P-ROW-LIVE)))
+                            (drv/kparam-launch! kp (lay/eng-fn eng (pmod/fn-mr-lm-idx r-phys)) 6496 1 1 256 1 1 0 st))
+                          (let ((rlm (ltc/lt-run-fp16! eng dnorm (lay/eng-w eng (lay/W-DEC-TOK)) 0 so r-phys 51968 1280)))
+                            (if (fx< rlm 0) rlm
+                              (progn
+                                (drv/kparam-reset kp)
+                                (drv/kparam-u64! kp so) (drv/kparam-u64! kp dlog)
+                                (drv/kparam-i32! kp (fx* r-phys 51968))
+                                (drv/kparam-launch! kp (lay/eng-fn eng (pmod/FN-F16-TO-F32))
+                                                    (cdiv (fx* r-phys 51968) 256) 1 1 256 1 1 0 st)))))))
+                  (if (not (fx= r3 0)) r3
+                    (launch-logit-and-step! eng dlog pv pf b-bkt bm r-phys))))))))))
+
+  ;; ---- Recursive CUDA-Graph Node Auditor (CUgraphNodeType: 0=KERNEL,1=MEMCPY,2=MEMSET,4=GRAPH,5=EMPTY,6=WAIT_EV,7=REC_EV) ----
+  ;; Returns: 0 = OK, -1 = unsupported node/depth, -2 = host OOM, >0 = exact CUresult error!
+  (def- audit-nodes-loop! ((nodes i64) (i i64) (n i64) (depth i64) (sc i64)) -> i64 (!ffi)
+    (if (fx>= i n) 0
+      (let* ((nd (drv/mem-u64 nodes (fx* i 8)))
+             (rc (drv/cu-graph-node-get-type nd (fx+ sc 8))))
+        (if (not (fx= rc 0)) rc
+          (let ((ty (drv/mem-i32 sc 8)))
+            (cond
+              ((or (fx= ty 0) (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6) (fx= ty 7))
+               (audit-nodes-loop! nodes (fx+ i 1) n depth sc))
+              ((fx= ty 4) ;; CU_GRAPH_NODE_TYPE_GRAPH (child graph)
+               (let ((rc2 (drv/cu-graph-child-get-graph nd (fx+ sc 16))))
+                 (if (not (fx= rc2 0)) rc2
+                   (let ((rsub (audit-graph-recursive! (drv/mem-u64 sc 16) (fx+ depth 1))))
+                     (if (not (fx= rsub 0)) rsub
+                       (audit-nodes-loop! nodes (fx+ i 1) n depth sc))))))
+              (t -1)))))))
+
+  (def audit-graph-recursive! ((g i64) (depth i64)) -> i64 (!ffi)
+    (if (or (fx= g 0) (fx> depth 8))
+      -1
+      (let ((sc (drv/mem-alloc-zero 64)))
+        (if (fx= sc 0)
+          -2
+          (let ((rc (drv/cu-graph-get-nodes g 0 sc)))
+            (if (not (fx= rc 0))
+              (progn (drv/mem-free sc) rc)
+              (let ((cnt (drv/mem-u64 sc 0)))
+                (if (fx= cnt 0)
+                  (progn (drv/mem-free sc) 0)
+                  (let ((nbuf (drv/mem-alloc-zero (fx* cnt 8))))
+                    (if (fx= nbuf 0)
+                      (progn (drv/mem-free sc) -2)
+                      (let* ((rc2 (drv/cu-graph-get-nodes g nbuf sc))
+                             (res (if (not (fx= rc2 0)) rc2
+                                    (audit-nodes-loop! nbuf 0 cnt depth sc))))
+                        (drv/mem-free nbuf)
+                        (drv/mem-free sc)
+                        res))))))))))))

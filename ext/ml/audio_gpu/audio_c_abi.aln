@@ -1,0 +1,36 @@
+;;; audio_c_abi.aln -- Pure-Alien C11 ABI Shared Library Entrypoint (`libalien_audio_gpu.so`).
+;;;
+;;; Compiles via `build/alien --lib-dir lib --file ext/ml/audio_gpu/audio_c_abi.aln \
+;;;   --link-shared libalien_audio_gpu.so --link-lib cuda --link-lib cublasLt`
+;;; exporting the exact drop-in C11 ABI with zero .c, .h, .cu, or .cuh files.
+
+(import audio_engine :as eng)
+
+(def c-plan-compute ((cfg i64) (out-plan i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-plan-compute cfg out-plan out-err))
+(export-c "ag_plan_compute" c-plan-compute ((cfg i64) (out-plan i64) (out-err i64)) -> i32)
+
+(def c-engine-create ((cfg i64) (exp-plan i64) (out-eng i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-create cfg exp-plan out-eng out-err))
+(export-c "ag_engine_create" c-engine-create ((cfg i64) (exp-plan i64) (out-eng i64) (out-err i64)) -> i32)
+
+(def c-engine-destroy ((e i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-destroy e out-err))
+(export-c "ag_engine_destroy" c-engine-destroy ((e i64) (out-err i64)) -> i32)
+
+(def c-engine-load-model ((e i64) (req i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-load-model e req out-err))
+(export-c "ag_engine_load_model" c-engine-load-model ((e i64) (req i64) (out-err i64)) -> i32)
+
+(def c-engine-mel-global-max ((e i64) (req i64) (out-m i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-mel-global-max e req out-m out-err))
+(export-c "ag_engine_mel_global_max" c-engine-mel-global-max ((e i64) (req i64) (out-m i64) (out-err i64)) -> i32)
+
+(def c-engine-transcribe ((e i64) (req i64) (out i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-transcribe e req out out-err))
+(export-c "ag_engine_transcribe" c-engine-transcribe ((e i64) (req i64) (out i64) (out-err i64)) -> i32)
+
+(def c-engine-transcribe-features-bench ((e i64) (req i64) (out i64) (out-err i64)) -> i64 (!ffi)
+  (eng/ag-engine-transcribe-features-bench e req out out-err))
+(export-c "ag_engine_transcribe_features_bench" c-engine-transcribe-features-bench
+          ((e i64) (req i64) (out i64) (out-err i64)) -> i32)
