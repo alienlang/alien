@@ -1,0 +1,225 @@
+;;; AlienOS Capstone Ring-0 NetBroker freestanding Typed Alien-S leaves (capstone_nb_leaves.aln).
+;;; Appended after capstone_ks_leaves.aln; reuses xa-os-emit-leaf-blob / xa-os-emit-leaf-a64-dump.
+;;; Pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool) passing
+;;; build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64 (plus zero-SIMD audit under --pq-stage1).
+
+;; RFC 1071 IPv4/UDP checksum helpers and Ethernet II + IPv4 + UDP TX/RX wire frame leaves.
+(def xa-nb-wire-src ()
+  '(;; Folds a 32-bit one's-complement checksum accumulator to a 16-bit inverted checksum.
+    (def knb_csum_fold ((sum i64)) -> i64
+      (let ((s i64 sum))
+        (while (!= (shr s 16) 0)
+          (set! s (+ (bit-and s 65535) (shr s 16))))
+        (return (bit-and (bit-xor s 65535) 65535))))
+
+    ;; RFC 1071 IPv4 20-byte header checksum at buf[off..off+20).
+    (def knb_ipv4_csum_at ((buf (slice u8)) (off i64)) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i 20)
+          (set! sum (+ sum (bit-or (shl (at buf (+ off i)) 8) (at buf (+ (+ off i) 1)))))
+          (set! i (+ i 2)))
+        (return (call-leaf knb_csum_fold sum))))
+
+    ;; RFC 768 UDP over IPv4 pseudo-header + datagram checksum at ip_off (src/dst at +12/+16), udp at ip_off+20.
+    (def knb_udp_csum_at ((buf (slice u8)) (ip_off i64) (ulen i64)) -> i64
+      (let ((sum i64 (+ 17 ulen)) (i i64 0) (uoff i64 (+ ip_off 20)))
+        (while (< i 8)
+          (set! sum (+ sum (bit-or (shl (at buf (+ (+ ip_off 12) i)) 8) (at buf (+ (+ ip_off 13) i)))))
+          (set! i (+ i 2)))
+        (set! i 0)
+        (while (< (+ i 1) ulen)
+          (set! sum (+ sum (bit-or (shl (at buf (+ uoff i)) 8) (at buf (+ (+ uoff i) 1)))))
+          (set! i (+ i 2)))
+        (if (!= (bit-and ulen 1) 0)
+          (set! sum (+ sum (shl (at buf (+ uoff (- ulen 1))) 8))))
+        (return (call-leaf knb_csum_fold sum))))
+
+    ;; Builds VirtIO-Net hdr (12 B) + Ethernet II + IPv4 + UDP + "AOSREQ1\0" || u64_le(wire_op_id) || payload into pg.
+    ;; meta[0..32): dst_ip(4) src_port(2) dst_port(2) wire_op_id(8) peer_mac(6) guest_mac(6) src_ip(4). Returns 14+ip_len.
+    (def knb_leaf_build_udp_tx ((pg (slice u8 mut)) (pl (slice u8)) (meta (slice u8))) -> i64
+      (let ((plen i64 (len pl)))
+        (if (or (< (len pg) (+ 70 plen)) (< (len meta) 32) (> plen 1384)) (return -1))
+        ;; Zero VirtIO-Net hdr (12 B) + Eth/IPv4/UDP header (42 B) + AOSREQ1 prefix (16 B)
+        (let ((z i64 0))
+          (while (< z 70) (put! pg z 0) (set! z (+ z 1))))
+        ;; Ethernet II at pg[12..26): peer_mac(6) || guest_mac(6) || 0x0800
+        (let ((i i64 0))
+          (while (< i 6)
+            (put! pg (+ 12 i) (at meta (+ 16 i)))
+            (put! pg (+ 18 i) (at meta (+ 22 i)))
+            (set! i (+ i 1))))
+        (put! pg 24 8) (put! pg 25 0)
+        ;; IPv4 at pg[26..46)
+        (let* ((ulen i64 (+ 24 plen))
+               (iplen i64 (+ 20 ulen))
+               (dip i64 (load-u32 meta 0))
+               (sp i64 (load-u16 meta 4))
+               (dp i64 (load-u16 meta 6))
+               (wid i64 (load-u64 meta 8)))
+          (put! pg 26 69)
+          (put! pg 28 (bit-and (shr iplen 8) 255)) (put! pg 29 (bit-and iplen 255))
+          (put! pg 30 (bit-and (shr wid 8) 255)) (put! pg 31 (bit-and wid 255))
+          (put! pg 32 64) (put! pg 34 64) (put! pg 35 17)
+          (put! pg 38 (at meta 28)) (put! pg 39 (at meta 29))
+          (put! pg 40 (at meta 30)) (put! pg 41 (at meta 31))
+          (put! pg 42 (bit-and (shr dip 24) 255)) (put! pg 43 (bit-and (shr dip 16) 255))
+          (put! pg 44 (bit-and (shr dip 8) 255)) (put! pg 45 (bit-and dip 255))
+          (let ((ics i64 (call-leaf knb_ipv4_csum_at pg 26)))
+            (put! pg 36 (bit-and (shr ics 8) 255)) (put! pg 37 (bit-and ics 255)))
+          ;; UDP at pg[46..54) + payload at pg[54..70+plen)
+          (put! pg 46 (bit-and (shr sp 8) 255)) (put! pg 47 (bit-and sp 255))
+          (put! pg 48 (bit-and (shr dp 8) 255)) (put! pg 49 (bit-and dp 255))
+          (put! pg 50 (bit-and (shr ulen 8) 255)) (put! pg 51 (bit-and ulen 255))
+          (put-u64! pg 54 13881632034606913)
+          (put-u64! pg 62 wid)
+          (let ((k i64 0))
+            (while (< k plen) (put! pg (+ 70 k) (at pl k)) (set! k (+ k 1))))
+          (let* ((uc0 i64 (call-leaf knb_udp_csum_at pg 26 ulen))
+                 (ucs i64 (if (= uc0 0) 65535 uc0)))
+            (put! pg 52 (bit-and (shr ucs 8) 255)) (put! pg 53 (bit-and ucs 255)))
+          (return (+ 14 iplen)))))
+
+    ;; Validates received VirtIO-Net + Ethernet II + IPv4 + UDP + 48-byte AOSRCPT1 frame.
+    ;; meta[0..72): exp_src_ip(4) exp_dport(2) exp_sport(2) exp_wid(8) peer_mac(6) guest_mac(6) local_ip(4) tx_sha(32) out_chunk(8).
+    ;; Returns 1 valid, 0 invalid; writes parsed obs_chunk to meta[64..72).
+    (def knb_leaf_verify_udp_rx ((rx (slice u8)) (rbytes i64) (meta (slice u8 mut))) -> i64
+      (if (or (< (len meta) 72) (< rbytes 102) (> rbytes (len rx))) (return 0))
+      (put-u64! meta 64 0)
+      (let ((flen i64 (- rbytes 12)))
+        (if (< flen 90) (return 0))
+        ;; MAC checks: dst == guest_mac (meta[22..28)), src == peer_mac (meta[16..22)), EtherType 0x0800
+        (let ((i i64 0))
+          (while (< i 6)
+            (if (or (!= (at rx (+ 12 i)) (at meta (+ 22 i))) (!= (at rx (+ 18 i)) (at meta (+ 16 i))))
+              (return 0))
+            (set! i (+ i 1))))
+        (if (or (!= (at rx 24) 8) (!= (at rx 25) 0)) (return 0))
+        ;; IPv4 header at rx[26..46)
+        (let* ((iplen i64 (bit-or (shl (at rx 28) 8) (at rx 29)))
+               (rsip i64 (bit-or (bit-or (shl (at rx 38) 24) (shl (at rx 39) 16))
+                                 (bit-or (shl (at rx 40) 8) (at rx 41))))
+               (rdip i64 (bit-or (bit-or (shl (at rx 42) 24) (shl (at rx 43) 16))
+                                 (bit-or (shl (at rx 44) 8) (at rx 45))))
+               (rsp i64 (bit-or (shl (at rx 46) 8) (at rx 47)))
+               (rdp i64 (bit-or (shl (at rx 48) 8) (at rx 49)))
+               (ulen i64 (bit-or (shl (at rx 50) 8) (at rx 51)))
+               (ucsum i64 (bit-or (shl (at rx 52) 8) (at rx 53))))
+          (if (and (>= ulen 8) (<= (+ 14 iplen) flen) (= ulen (- iplen 20)))
+            (put-u64! meta 64 (- ulen 8)))
+          (if (or (!= (at rx 26) 69) (!= (at rx 35) 17)
+                  (!= (bit-or (bit-and (at rx 32) 63) (at rx 33)) 0)
+                  (< iplen 76) (> (+ 14 iplen) flen)
+                  (!= (call-leaf knb_ipv4_csum_at rx 26) 0)
+                  (!= rsip (load-u32 meta 0)) (!= rdip 170524674)
+                  (!= rsp (load-u16 meta 6)) (!= rdp (load-u16 meta 4))
+                  (!= ulen 56) (!= ulen (- iplen 20)))
+            (return 0))
+          (if (and (!= ucsum 0) (!= (call-leaf knb_udp_csum_at rx 26 ulen) 0)) (return 0))
+          ;; Payload at rx[54..102): "AOSRCPT1" || wire_op_id || tx_payload_sha256
+          (if (or (!= (load-u64 rx 54) 3554554255976386369) (!= (load-u64 rx 62) (load-u64 meta 8)))
+            (return 0))
+          (let ((k i64 0) (d i64 0))
+            (while (< k 32)
+              (set! d (bit-or d (bit-xor (at rx (+ 70 k)) (at meta (+ 32 k)))))
+              (set! k (+ k 1)))
+            (return (if (= d 0) 1 0))))))))
+
+;; Consent-binding validator and Ring-3 IPC request / Files reply envelope parsers.
+(def xa-nb-proto-src ()
+  '(;; Unified anti-oracle consent-binding check (mode=0: pre-check, mode=1: full Step A).
+    ;; args[0..192) = 24 i64s: mode h_slot h_gen cb_dom tx_dom cb_gen tx_gen cb_active cb_space
+    ;;   cb_eg_ep live_eg_ep sp_ep sp_reconcile afs_halted cb_pick_ep tx_sp_ep cb_meta_ep tx_meta_ep
+    ;;   cap_fl cap_se live_ep now_ms cb_exp [dest_ok]. Returns 0 ok, else (stage << 16) | err.
+    (def knb_leaf_check_consent_bind ((a (slice u8))) -> i64
+      (if (< (len a) 192) (return (bit-or (shl 6 16) 1)))
+      (let* ((mode i64 (load-u64 a 0))
+             (hslot i64 (load-u64 a 8))
+             (hgen i64 (load-u64 a 16))
+             (cb_dom i64 (load-u64 a 24))
+             (tx_dom i64 (load-u64 a 32))
+             (cb_gen i64 (load-u64 a 40))
+             (tx_gen i64 (load-u64 a 48))
+             (cb_act i64 (load-u64 a 56))
+             (cb_sp i64 (load-u64 a 64))
+             (cb_eg i64 (load-u64 a 72))
+             (lv_eg i64 (load-u64 a 80))
+             (sp_ep i64 (load-u64 a 88))
+             (sp_rec i64 (load-u64 a 96))
+             (halted i64 (load-u64 a 104))
+             (cb_pk i64 (load-u64 a 112))
+             (tx_sp i64 (load-u64 a 120))
+             (cb_me i64 (load-u64 a 128))
+             (tx_me i64 (load-u64 a 136))
+             (cfl i64 (load-u64 a 144))
+             (cse i64 (load-u64 a 152))
+             (lv_ep i64 (load-u64 a 160))
+             (cep i64 (load-u64 a 168))
+             (now i64 (load-u64 a 176))
+             (exp i64 (load-u64 a 184)))
+        (if (or (u>= hslot 32) (= hgen 0)) (return (bit-or (shl 6 16) 1)))
+        (if (!= cb_dom tx_dom) (return (bit-or (shl 3 16) 9)))
+        (if (!= cb_gen tx_gen) (return (bit-or (shl 5 16) 5)))
+        (if (= cb_act 0) (return (bit-or (shl 6 16) 4)))
+        (if (or (u>= cb_sp 4) (!= cb_eg lv_eg) (!= (bit-and sp_ep 1) 0) (!= sp_rec 0)
+                (!= cb_pk sp_ep)
+                (and (!= mode 0) (or (!= halted 0) (!= tx_sp cb_pk) (!= cb_me tx_me))))
+          (return (bit-or (shl 5 16) 5)))
+        (if (or (!= (bit-and cfl 3) 3) (!= cse hgen) (u> now exp)
+                (and (!= mode 0) (or (<= lv_ep 0) (!= lv_ep cep))))
+          (return (bit-or (shl 6 16) 4)))
+        (return 0)))
+
+    ;; Validates Ring-3 NetBroker request page (OP_NET_UDP_DIAL_SEND / OP_NET_CONSENT_UDP_SEND / OP_NET_RECV).
+    ;; out[0..32): ipc_op_id(8) cap32_handle(8) dest_ip(4) dest_port(2) data_len(2). Returns 0 ok or CAP_ERR_*.
+    (def knb_leaf_parse_user_req ((pg (slice u8)) (op i64) (plen i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 4096) (< (len out) 32)) (return 1))
+      (if (or (!= (load-u64 pg 0) 3549769206890450753) (!= (load-u16 pg 8) 1) (!= (load-u16 pg 10) op))
+        (return 1))
+      (put-u64! out 0 (load-u64 pg 64))
+      (if (= op 770) (return 19))
+      (if (= op 768)
+        (progn
+          (if (< plen 8) (return 1))
+          (let ((dip i64 (load-u32 pg 72)) (dp i64 (load-u16 pg 76)) (dl i64 (load-u16 pg 78)))
+            (if (or (!= (+ 8 dl) plen) (= dl 0) (> dl 1384)) (return (if (> dl 1384) 17 1)))
+            (put-u64! out 8 0) (put-u32! out 16 dip) (put-u16! out 20 dp) (put-u16! out 22 dl)
+            (return 0))))
+      (if (= op 769)
+        (progn
+          (if (!= plen 16) (return 1))
+          (let ((h i64 (load-u64 pg 72)) (dip i64 (load-u32 pg 80))
+                (dp i64 (load-u16 pg 84)) (rsv i64 (load-u16 pg 86)))
+            (if (or (!= rsv 0) (!= h (load-u64 pg 32))) (return 1))
+            (put-u64! out 8 h) (put-u32! out 16 dip) (put-u16! out 20 dp) (put-u16! out 22 0)
+            (return 0))))
+      (return 19))
+
+    ;; Validates OP_FS_BROKER_FETCH reply envelope from Files and unpacks provenance into out[0..32).
+    ;; out[0..32): conf_cls(4) foreign(4) sinks(4) meta_ep(4) data_len(4) rsv(4) space_ep(8). Returns 1 ok, 0 invalid.
+    (def knb_leaf_parse_files_reply ((pg (slice u8)) (rplen i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pg) 4096) (< (len out) 32) (< rplen 28) (> rplen 4024)) (return 0))
+      (if (or (!= (load-u64 pg 0) 3549769206890450753) (!= (load-u16 pg 8) 1)
+              (!= (load-u16 pg 10) 261) (!= (load-u16 pg 12) 0))
+        (return 0))
+      (let ((dlen i64 (load-u16 pg 88)))
+        (if (!= (+ 28 dlen) rplen) (return 0))
+        (put-u32! out 0 (load-u32 pg 72))
+        (put-u32! out 4 (load-u32 pg 76))
+        (put-u32! out 8 (load-u32 pg 80))
+        (put-u32! out 12 (load-u32 pg 84))
+        (put-u32! out 16 dlen)
+        (put-u32! out 20 0)
+        (put-u64! out 24 (load-u64 pg 92))
+        (return 1)))))
+
+;; Full Ring-0 NetBroker Typed Alien-S leaf module (8 leaves).
+(def xa-nb-mod-src ()
+  (append (xa-nb-wire-src) (xa-nb-proto-src)))
+
+;; Emits the Ring-0 NetBroker leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
+(def xa-nb-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-nb-mod-src)) "capstone_nb_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the Ring-0 NetBroker AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-nb-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-nb-mod-src)) out))
