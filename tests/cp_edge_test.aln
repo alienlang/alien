@@ -1,6 +1,7 @@
 ;;; Hostile and boundary models, all under --caps none and without catch/raise.
 (import cp :as cp)
 (import cp_core :as c)
+(import cp_prop :as p)
 (import cp_match :as matching)
 (import cp_global :as cg)
 (import cp_verify :as verify)
@@ -462,6 +463,121 @@
                           ((cp/CpOptimal v xs) (and (fx= v 2) (cp/cp-verify-solution ms1-opt xs))) (_ nil)))))
     (and ok-opt ok-one ok-cyc ok-neg ok-ov ok-fb ok-slim1)))
 
+;; Encodes a shifted uniform solution (n <= 15, values in [lo, lo+15]) into an exact injective non-zero i64 key.
+(def- pack-sol-key ((a &i64-vec) (lo i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (fx+ acc 1)
+    (pack-sol-key a lo (fx+ i 1) n (fxor (fxshl acc 4) (fx- (i64-vec-ref a i) lo)))))
+
+;; Inserts non-zero key k into open-addressed power-of-two !i64-vec hash set; sets tbl[mask+1]=1 on duplicate.
+(def- seen-insert ((tbl !i64-vec) (mask i64) (k i64) (slot i64)) -> !i64-vec
+  (let ((cur (i64-vec-ref tbl slot)))
+    (cond
+      ((fx= cur 0) (i64-vec-set tbl slot k))
+      ((fx= cur k) (i64-vec-set tbl (fx+ mask 1) 1))
+      (t (seen-insert tbl mask k (fxand (fx+ slot 1) mask))))))
+
+;; Verifies all returned assignments satisfy the original model and are strictly distinct (rejects duplicates).
+(def- verify-all-sols ((m cp/CpModel) (lo i64) (xs (list i64-vec)) (tbl !i64-vec) (mask i64) (cnt i64)) -> i64
+  (cond
+    ((null xs) cnt)
+    ((not (cp/cp-verify-solution m (car xs))) -1)
+    (t (let* ((a (car xs)) (k (pack-sol-key a lo 0 (len a) 0))
+              (h (fxand (fxxor k (fxshr k 17)) mask))
+              ((tbl !i64-vec) (seen-insert tbl mask k h)))
+         (if (not (fx= (i64-vec-ref tbl (fx+ mask 1)) 0)) -1
+           (verify-all-sols m lo (cdr xs) tbl mask (fx+ cnt 1)))))))
+
+;; Appends n uniform variables with bounds [lo, hi] for shifted clique/queens regression checks.
+(def- add-uni-vars ((m cp/CpModel) (n i64) (lo i64) (hi i64)) -> cp/CpModel
+  (if (fx= n 0) m (add-uni-vars (cp/cp-int-var m lo hi) (fx- n 1) lo hi)))
+
+;; Adds lower-triangle (neq0, dist |x-y|) pairs in exact qc-solve / c2u-d4-solve canonical order.
+(def- add-lower-clique ((m cp/CpModel) (n i64) (x i64) (y i64)) -> cp/CpModel
+  (cond
+    ((fx= x n) m)
+    ((fx= y x) (add-lower-clique m n (fx+ x 1) 0))
+    (t (add-lower-clique (cp/cp-add-distance-neq (cp/cp-add-neq m x y) x y (fx- x y)) n x (fx+ y 1)))))
+
+;; Verifies one shifted uniform D_4 2-word SWAR enumeration case matches exact count and verifies strict distinctness.
+(def- swar-d4-case ((base cp/CpModel) (n i64) (lo i64) (want i64)) -> bool
+  (let ((m (add-lower-clique (add-uni-vars base n lo (fx+ lo (fx- n 1))) n 0 0)))
+    (match (cp/cp-solve-all m)
+      ((cp/CpAll xs)
+       (let* ((cap (cond ((fx> want 1024) 4096) ((fx> want 256) 1024) (t 256))) (mask (fx- cap 1))
+              (ok-all (fx= (verify-all-sols m lo xs (i64-vec-make (fx+ cap 1) 0) mask 0) want))
+              (ok-dup (if (null xs) t
+                        (fx= (verify-all-sols m lo (list (car xs) (car xs)) (i64-vec-make 17 0) 15 0) -1))))
+         (and ok-all ok-dup)))
+      (_ nil))))
+
+;; Verifies shifted uniform D_4 2-word SWAR enumeration (n=4..9) matches exact A000170 counts and strict distinctness.
+(def- swar-d4-shifted-test () -> bool
+  (let ((base (cp/cp-model (cp/cp-default-limits))))
+    (and (swar-d4-case base 4 -3 2) (swar-d4-case base 5 -4 10) (swar-d4-case base 6 10 4)
+         (swar-d4-case base 7 -5 40) (swar-d4-case base 8 3 92) (swar-d4-case base 9 -4 352))))
+
+;; Verifies one qc-dec-sweep shifted clique case without retaining earlier models across calls.
+(def- qc-sweep-case ((n i64) (lo i64) (hi i64)) -> bool
+  (let ((m (add-lower-clique (add-uni-vars (cp/cp-model (cp/cp-default-limits)) n lo hi) n 0 0)))
+    (match (cp/cp-solve m) ((cp/CpSat a) (cp/cp-verify-solution m a)) (_ nil))))
+
+;; Verifies direct p/qc-solve handles dynamic circular queue growth (no status 7 fallback) and verifies the solution.
+(def- qc-direct-case ((n i64) (lo i64)) -> bool
+  (let* ((m (add-lower-clique (add-uni-vars (cp/cp-model (cp/cp-default-limits)) n lo (fx+ lo (fx- n 1))) n 0 0))
+         (k (fx* n (fx- n 1))))
+    (bind (st a) (p/qc-solve m n k 2000000 50000000)
+      (and (fx= st 1) (cp/cp-verify-solution m a)))))
+
+;; Verifies one qc-dec-sweep resource limit case returns the exact expected CpLimit reason (never budget-resetting).
+(def- qc-sweep-limit ((n i64) (lo i64) (nlim i64) (plim i64) (want sym)) -> bool
+  (let ((m (add-lower-clique (add-uni-vars (cp/cp-model (cp/make-cplimits 4096 4096 65536 nlim plim 10000)) n lo (fx+ lo (fx- n 1))) n 0 0)))
+    (match (cp/cp-solve m) ((cp/CpLimit r nil) (eq r want)) (_ nil))))
+
+;; Verifies 120-var shifted [-11, 108] tight-limit case solves cleanly inside (850, 209754) without fallback or budget reset.
+(def- qc-gpt-repro-ok () -> bool
+  (let ((m (add-lower-clique (add-uni-vars (cp/cp-model (cp/make-cplimits 4096 4096 65536 850 209754 10000)) 120 -11 108) 120 0 0)))
+    (match (cp/cp-solve m) ((cp/CpSat a) (cp/cp-verify-solution m a)) (_ nil))))
+
+;; Verifies qc-dec-sweep across 1-word (n=20,25) and 2-word (span=66>60) shifted bounds, plus exact node and prop limits.
+(def- qc-sweep-edge-test () -> bool
+  (and (qc-sweep-case 20 -10 9) (qc-sweep-case 25 5 29) (qc-sweep-case 22 -5 60)
+       (qc-sweep-limit 25 0 2000000 50 'propagations)
+       (qc-sweep-limit 25 0 5 50000000 'nodes)))
+
+;; Separate entry point for large-model (n=10/11 D4, n=116/119/120 qc-solve) queue growth and budget-enforcement checks.
+(def qc-growth-check () -> str
+  (let ((base (cp/cp-model (cp/cp-default-limits))))
+    (cond
+      ((not (swar-d4-case base 10 5 724)) "CP_QC_GROWTH_FAIL d4-n10")
+      ((not (swar-d4-case base 11 -5 2680)) "CP_QC_GROWTH_FAIL d4-n11")
+      ((not (qc-direct-case 116 0)) "CP_QC_GROWTH_FAIL q116")
+      ((not (qc-direct-case 119 0)) "CP_QC_GROWTH_FAIL q119")
+      ((not (qc-direct-case 120 0)) "CP_QC_GROWTH_FAIL q120")
+      ((not (qc-direct-case 120 -11)) "CP_QC_GROWTH_FAIL q120-shifted")
+      ((not (qc-gpt-repro-ok)) "CP_QC_GROWTH_FAIL q120-tight-sat")
+      ((not (qc-sweep-limit 120 -11 850 50000 'propagations)) "CP_QC_GROWTH_FAIL q120-prop-limit")
+      ((not (qc-sweep-limit 120 -11 50 209754 'nodes)) "CP_QC_GROWTH_FAIL q120-node-limit")
+      (t "CP_QC_GROWTH_OK cases=9"))))
+
+;; Verifies local-fresh unpack-6b + disj-reg-solve across n=1..8 boundary (including full 8-var 2-machine scheduling).
+(def- unpack-6b-edge-test () -> bool
+  (let* ((base (cp/cp-model (cp/cp-default-limits)))
+         (m1 (cp/cp-add-le (cp/cp-int-var base 0 5) 0 0))
+         (ok1 (match (cp/cp-minimize m1 0) ((cp/CpOptimal v a) (and (fx= v 0) (cp/cp-verify-solution m1 a))) (_ nil)))
+         (m8 (add-uni-vars base 8 0 20))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 0 1)) (packed (list 1 -1)) -2))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 1 2)) (packed (list 1 -1)) -3))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 2 7)) (packed (list 1 -1)) -2))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 3 4)) (packed (list 1 -1)) -3))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 4 5)) (packed (list 1 -1)) -2))
+         (m8 (cp/cp-add-linear-le m8 (packed (list 5 7)) (packed (list 1 -1)) -1))
+         (m8 (cp/cp-add-cumulative m8 (packed (list 0 3)) (packed (list 2 3)) (packed (list 1 1)) 1))
+         (m8 (cp/cp-add-cumulative m8 (packed (list 1 4)) (packed (list 3 2)) (packed (list 1 1)) 1))
+         (ok8-min (match (cp/cp-minimize m8 7)
+                    ((cp/CpOptimal v a) (and (fx= v 8) (fx= (len a) 8) (cp/cp-verify-solution m8 a))) (_ nil)))
+         (ok8-sat (match (cp/cp-solve m8) ((cp/CpSat a) (and (fx= (len a) 8) (cp/cp-verify-solution m8 a))) (_ nil))))
+    (and ok1 ok8-min ok8-sat)))
+
 ;; No try/catch hides an exception: any unintended raise terminates the test process.
 (def main () -> str
   (let ((n (campaign (cp/cp-model (cp/cp-default-limits)) 0 2027)))
@@ -484,4 +600,7 @@
       ((not (unit-diff-linle-test)) "CP_EDGE_FAIL unit-diff lin-le")
       ((not (verify-reject-test)) "CP_EDGE_FAIL verify reject")
       ((not (disj-sched-test)) "CP_EDGE_FAIL disj-sched")
-      (t "CP_EDGE_OK trials=50000 checks=15 matching=256"))))
+      ((not (swar-d4-shifted-test)) "CP_EDGE_FAIL SWAR D4 shifted")
+      ((not (qc-sweep-edge-test)) "CP_EDGE_FAIL qc-sweep edge")
+      ((not (unpack-6b-edge-test)) "CP_EDGE_FAIL unpack-6b edge")
+      (t "CP_EDGE_OK trials=50000 checks=18 matching=256"))))
