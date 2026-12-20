@@ -1348,15 +1348,24 @@
       (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name apfx dpfx
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
-;; Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
-(def- xa-acr-cfg-collect-indeg (raw-vec succs-v i nb has-in)
+;; Build `(jtbl-in . claimed-tbls)`: block IDs targeted by verified `'jtbl` edges and table labels they dispatch.
+(def- xa-acr-cfg-collect-jtbl-in (raw-vec succs-v i nb jtbl-in claimed)
   (if (fx>= i nb)
-    has-in
+    (cons jtbl-in claimed)
     (let* ((rb (at raw-vec i))
-           (poll-p (nth 2 rb))
-           (has1 (xa-air-l-rcc-name-set (at succs-v i) has-in))
-           (has2 (if (and poll-p (fx< (fx+ i 1) nb)) (xa-sb-put (fx+ i 1) t has1) has1)))
-      (xa-acr-cfg-collect-indeg raw-vec succs-v (fx+ i 1) nb has2))))
+           (is-jt (eq (nth 3 rb) 'jtbl))
+           (j1 (if is-jt (xa-air-l-rcc-name-set (at succs-v i) jtbl-in) jtbl-in))
+           (c1 (if (and is-jt (stringp (nth 4 rb))) (xa-sb-put (nth 4 rb) t claimed) claimed)))
+      (xa-acr-cfg-collect-jtbl-in raw-vec succs-v (fx+ i 1) nb j1 c1))))
+
+;; Fail closed if any `<objpfx>xjtbl_*` address-taken in `refs` was not dispatched by a verified `'jtbl` block.
+(def- xa-acr-cfg-check-tbl-refs (ks claimed tpfx fn-name)
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (if (and (stringp k) (xa-acr-p-starts-with-p k tpfx) (not (xa-sb-has-p k claimed)))
+        (error (xa-cat4 "acr-cfg: unclaimed jump-table reference " k " in " fn-name))
+        (xa-acr-cfg-check-tbl-refs (cdr ks) claimed tpfx fn-name)))))
 
 ;; True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
 ;; function) or a ".L" string. Any other string label is global and can be entered from outside.
@@ -1482,8 +1491,9 @@
                  (icnt-v (nth 0 rr))
                  (succs-v (nth 1 rr))
                  (ext-v (nth 2 rr))
-                 (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
-                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name apfx dpfx))
+                 (jt-cov (xa-acr-cfg-collect-jtbl-in raw-vec succs-v 0 nb (map) (map)))
+                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb (car jt-cov) fn-name apfx dpfx))
+                 (_tcov (xa-acr-cfg-check-tbl-refs (map-keys addr-refs) (cdr jt-cov) tpfx fn-name))
                  (roots (xa-acr-cfg-collect-roots raw-vec 0 nb addr-refs apfx dpfx nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name

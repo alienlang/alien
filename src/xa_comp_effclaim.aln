@@ -1114,6 +1114,103 @@
      (cons t (cdr a)))
     (t nil)))
 
+;; Extract raw parameter types `(rt0 ...)` from an inline `lambda` parameter list, or `'bad` on `&rest`/malformed.
+(def- xa-otel-lam-raw-ptys (rawps acc)
+  (cond
+    ((null rawps) (reverse acc))
+    ((not (pairp rawps)) 'bad)
+    (t (let ((p (car rawps)))
+         (cond
+           ((xa-rest-marker-p p) 'bad)
+           ((pairp p)
+            (if (and (symbolp (car p)) (pairp (cdr p)))
+              (xa-otel-lam-raw-ptys (cdr rawps) (cons (nth 1 p) acc))
+              'bad))
+           ((symbolp p) (xa-otel-lam-raw-ptys (cdr rawps) (cons nil acc)))
+           (t 'bad))))))
+
+;; True when raw type `rt` is safe to embed in a generated flat `otel-spawn-child` lambda parameter.
+(def- xa-otel-spawn-rawt-ok-p (rt)
+  (or (null rt) (and (not (stringp rt)) (not (xa-type-is-unique-p rt)) (not (xa-bor-type-p rt)))))
+
+;; Pair flat argument symbols `asyms` with raw parameter types `rpts`, returning nil if any raw type is ineligible.
+(def- xa-otel-spawn-bind-params (asyms rpts acc)
+  (cond
+    ((and (null asyms) (null rpts)) (reverse acc))
+    ((or (null asyms) (null rpts)) nil)
+    ((not (xa-otel-spawn-rawt-ok-p (car rpts))) nil)
+    (t (xa-otel-spawn-bind-params (cdr asyms) (cdr rpts)
+         (cons (if (null (car rpts)) (car asyms) (list (car asyms) (car rpts))) acc)))))
+
+;; Resolve concrete non-generic raw parameter types for flat `otel-spawn-child` lowering, or nil to use `let` fallback.
+(def- xa-otel-spawn-flat-ptys (fn-arg fn-top fn-lam n funs stypes)
+  (cond
+    (fn-top
+     (let* ((fnm (str fn-arg)) (frec (if (null funs) nil (xa-sb-get-val fnm funs))))
+       (if (or (null frec) (not (fx= (nth 1 frec) n))
+               (and (not (null stypes))
+                    (or (not (null (xa-sb-get (cat " ?gfntp:" fnm) stypes)))
+                        (not (null (xa-sb-get (cat " ?gfneff:" fnm) stypes))))))
+         nil
+         (let ((raw-rec (if (null stypes) nil
+                          (or (xa-sb-get-val (cat " ?ffi_raw:" fnm) stypes)
+                              (xa-sb-get-val (cat " ?gfn:" fnm) stypes)))))
+           (cond
+             ((and (pairp raw-rec) (fx= (xa-list-len (car raw-rec)) n)) (car raw-rec))
+             ((and (null raw-rec) (not (null (nth 3 frec)))) (xa-mac-mk-nils n nil))
+             (t nil))))))
+    (fn-lam
+     (let ((rpts (xa-otel-lam-raw-ptys (nth 1 fn-arg) nil)))
+       (if (and (not (eq rpts 'bad)) (fx= (xa-list-len rpts) n)) rpts nil)))
+    (t nil)))
+
+;; Build `let` bindings `((__xa_oa0 e0) ... . tail)` for non-flat-param `otel-spawn-child` calls.
+(def- xa-otel-spawn-let-bnds (asyms elems tail acc)
+  (if (or (null asyms) (null elems))
+    (xa-rev-prepend acc tail)
+    (xa-otel-spawn-let-bnds (cdr asyms) (cdr elems) tail (cons (list (car asyms) (car elems)) acc))))
+
+;; Lower `(otel-spawn-child fn-arg args-arg)` under `--otel` with typed flat zero-capture lambdas and lexical hygiene.
+(def- xa-otel-rw-spawn-child (fn-arg args-arg bnd ctx)
+  (let* ((s-ofn (sym "__xa_ofn"))
+         (s-oag (sym "__xa_oag"))
+         (s-oc (sym "__xa_oc"))
+         (s-ots (sym "__xa_ots"))
+         (s-obg (sym "__xa_obg"))
+         (s-cinst (sym "__xa_otel_ctx_install_root"))
+         (c-get (list (sym "__xa_b_otel-ctx-get")))
+         (c-ts (list (sym "__xa_b_otel-ctx-tracestate")))
+         (c-bg (list (sym "__xa_b_otel-ctx-baggage")))
+         (fn-sym (and (symbolp fn-arg) (null (xa-otel-spawn-tmp-p fn-arg))))
+         (fn-top (and fn-sym (null (xa-sb-has-p (str fn-arg) bnd))))
+         (fn-lam (xa-otel-inline-lam-p fn-arg))
+         (flat (if (or fn-sym fn-lam) (xa-otel-flat-args args-arg bnd ctx) nil)))
+    (cond
+      ((not (null flat))
+       (let* ((elems (cdr flat))
+              (n (xa-list-len elems))
+              (asyms (xa-otel-spawn-arg-syms 0 n nil))
+              (call (if fn-top (cons fn-arg asyms) (cons '__xa_b_funcall (cons fn-arg asyms))))
+              (ctx-ps (list (list s-oc 'str) (list s-ots 'str) (list s-obg 'str)))
+              (rpts (if (null elems) nil (xa-otel-spawn-flat-ptys fn-arg fn-top fn-lam n (car ctx) (cdr ctx))))
+              (ap
+                (cond
+                  ((null elems) nil)
+                  ((null rpts) nil)
+                  (t (xa-otel-spawn-bind-params asyms rpts nil)))))
+         (if (or (null elems) (not (null ap)))
+           (list '__xa_b_spawn
+             (list 'lambda (xa-append-fast ctx-ps ap) (list s-cinst s-oc s-ots s-obg) call)
+             (cons '__xa_b_list (cons c-get (cons c-ts (cons c-bg elems)))))
+           (list 'let (xa-otel-spawn-let-bnds asyms elems (list (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg)) nil)
+             (list '__xa_b_spawn (list 'lambda nil (list s-cinst s-oc s-ots s-obg) call) nil)))))
+      ((or fn-sym fn-lam)
+       (list 'let (list (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
+         (list '__xa_b_spawn (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply fn-arg s-oag)) nil)))
+      (t
+       (list 'let (list (list s-ofn fn-arg) (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
+         (list '__xa_b_spawn (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply s-ofn s-oag)) nil))))))
+
 ;; Rewrite one OTel call `(hn . rargs)` in `'vchk`, `'otel` (`--otel`), or `'erase` (`--no-otel`) mode.
 (def- xa-otel-rw-build-otel (hn rargs bnd ctx mode)
   (cond
@@ -1128,19 +1225,19 @@
        ((equal hn "otel-span-set-status") (xa-otel-vchk-progn rargs "is" 0 nil '(nil)))
        ((xa-str-in hn "otel-ctx-get" "otel-ctx-tracestate" "otel-ctx-baggage") "")
        ((equal hn "otel-with-ctx") (xa-otel-vchk-progn rargs "sss" 0 nil (cdr (cdr (cdr rargs)))))
-       ((or (equal hn "otel-claim-drain-cap") (equal hn "otel-after-fork")) '(cons t nil))
-       ((or (equal hn "otel-release-drain-cap") (equal hn "otel-allow-degraded-prng")) (xa-otel-vchk-progn rargs "a" 0 nil '((cons t nil))))
-       ((equal hn "otel-set-sampler-cfg") (xa-otel-vchk-progn rargs "aii" 0 nil '((cons t nil))))
-       ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t (vec)))))
-       ((equal hn "otel-provider-activate") (xa-otel-vchk-progn rargs "aii" 0 nil '((cons t 0))))
+       ((or (equal hn "otel-claim-drain-cap") (equal hn "otel-after-fork")) '(__xa_b_cons t nil))
+       ((or (equal hn "otel-release-drain-cap") (equal hn "otel-allow-degraded-prng")) (xa-otel-vchk-progn rargs "a" 0 nil '((__xa_b_cons t nil))))
+       ((equal hn "otel-set-sampler-cfg") (xa-otel-vchk-progn rargs "aii" 0 nil '((__xa_b_cons t nil))))
+       ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons t (__xa_b_vec)))))
+       ((equal hn "otel-provider-activate") (xa-otel-vchk-progn rargs "aii" 0 nil '((__xa_b_cons t 0))))
        ((xa-str-in hn "otel-provider-begin-shutdown" "otel-flush-fence-begin" "otel-refresh-clock-offset")
-        (xa-otel-vchk-progn rargs "a" 0 nil '((cons t 0))))
+        (xa-otel-vchk-progn rargs "a" 0 nil '((__xa_b_cons t 0))))
        ((or (equal hn "otel-provider-finish-shutdown") (equal hn "otel-finish-shutdown-op"))
-        (xa-otel-vchk-progn rargs "aai" 0 nil '((cons t nil))))
-       ((equal hn "otel-flush-fence-check") (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t t))))
-       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng")) (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t nil))))
-       ((equal hn "otel-stats-snapshot") (xa-otel-vchk-progn rargs "a" 0 nil '((cons t (vec 0 0 0 0 0 0 0)))))
-       ((equal hn "otel-incarnation-status") (xa-otel-vchk-progn rargs "i" 0 nil '((cons t 0))))
+        (xa-otel-vchk-progn rargs "aai" 0 nil '((__xa_b_cons t nil))))
+       ((equal hn "otel-flush-fence-check") (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons t t))))
+       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng")) (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons t nil))))
+       ((equal hn "otel-stats-snapshot") (xa-otel-vchk-progn rargs "a" 0 nil '((__xa_b_cons t (__xa_b_vec 0 0 0 0 0 0 0)))))
+       ((equal hn "otel-incarnation-status") (xa-otel-vchk-progn rargs "i" 0 nil '((__xa_b_cons t 0))))
        ((equal hn "otel-spawn-child") (list '__xa_b_spawn (nth 0 rargs) (nth 1 rargs)))
        (t nil)))
     ((eq mode 'otel)
@@ -1148,7 +1245,6 @@
            (s-ent (sym "__xa_otel_span_enter"))
            (s-cmt (sym "__xa_otel_span_commit"))
            (s-cent (sym "__xa_otel_ctx_enter"))
-           (s-cinst (sym "__xa_otel_ctx_install_root"))
            (s-ot (sym "__xa_ot")))
        (cond
          ((equal hn "otel-enabled-p") t)
@@ -1169,50 +1265,24 @@
          ((equal hn "otel-with-ctx")
           (list 'let (list (list s-ot (list s-cent (nth 0 rargs) (nth 1 rargs) (nth 2 rargs))))
             (cons s-end (cons 1 (cons s-ot (cdr (cdr (cdr rargs))))))))
-         ((equal hn "otel-spawn-child")
-          (let* ((fn-arg (nth 0 rargs)) (args-arg (nth 1 rargs))
-                 (s-ofn (sym "__xa_ofn")) (s-oag (sym "__xa_oag"))
-                 (s-oc (sym "__xa_oc")) (s-ots (sym "__xa_ots")) (s-obg (sym "__xa_obg"))
-                 (c-get (list (sym "__xa_b_otel-ctx-get")))
-                 (c-ts (list (sym "__xa_b_otel-ctx-tracestate")))
-                 (c-bg (list (sym "__xa_b_otel-ctx-baggage")))
-                 (fn-sym (and (symbolp fn-arg) (null (xa-otel-spawn-tmp-p fn-arg))))
-                 (fn-lam (xa-otel-inline-lam-p fn-arg))
-                 (flat (if (or fn-sym fn-lam) (xa-otel-flat-args args-arg bnd ctx) nil)))
-            (cond
-              ((not (null flat))
-               (let* ((elems (cdr flat))
-                      (asyms (xa-otel-spawn-arg-syms 0 (xa-list-len elems) nil))
-                      (call (if fn-sym (cons fn-arg asyms) (cons '__xa_b_funcall (cons fn-arg asyms)))))
-                 (list '__xa_b_spawn
-                   (list 'lambda (cons s-oc (cons s-ots (cons s-obg asyms)))
-                     (list s-cinst s-oc s-ots s-obg) call)
-                   (cons '__xa_b_list (cons c-get (cons c-ts (cons c-bg elems)))))))
-              ((or fn-sym fn-lam)
-               (list 'let (list (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
-                 (list '__xa_b_spawn
-                   (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply fn-arg s-oag)) nil)))
-              (t
-               (list 'let (list (list s-ofn fn-arg) (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
-                 (list '__xa_b_spawn
-                   (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply s-ofn s-oag)) nil))))))
+         ((equal hn "otel-spawn-child") (xa-otel-rw-spawn-child (nth 0 rargs) (nth 1 rargs) bnd ctx))
          (t (cons (sym hn) rargs)))))
     ((equal hn "otel-enabled-p") nil)
     ((xa-str-in hn "otel-ctx-get" "otel-ctx-tracestate" "otel-ctx-baggage") "")
-    ((equal hn "otel-claim-drain-cap") '(cons nil "otel-disabled"))
-    ((equal hn "otel-provider-activate") (xa-otel-mk-progn-ret rargs '(cons nil "otel-disabled")))
-    ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-mk-progn-ret rargs '(cons t (vec))))
+    ((equal hn "otel-claim-drain-cap") '(__xa_b_cons nil "otel-disabled"))
+    ((equal hn "otel-provider-activate") (xa-otel-mk-progn-ret rargs '(__xa_b_cons nil "otel-disabled")))
+    ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-mk-progn-ret rargs '(__xa_b_cons t (__xa_b_vec))))
     ((xa-str-in hn "otel-provider-begin-shutdown" "otel-flush-fence-begin" "otel-refresh-clock-offset" "otel-incarnation-status")
-     (xa-otel-mk-progn-ret rargs '(cons t 0)))
-    ((equal hn "otel-flush-fence-check") (xa-otel-mk-progn-ret rargs '(cons t t)))
-    ((equal hn "otel-stats-snapshot") (xa-otel-mk-progn-ret rargs '(cons t (vec 0 0 0 0 0 0 0))))
-    ((equal hn "otel-after-fork") '(cons t nil))
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons t 0)))
+    ((equal hn "otel-flush-fence-check") (xa-otel-mk-progn-ret rargs '(__xa_b_cons t t)))
+    ((equal hn "otel-stats-snapshot") (xa-otel-mk-progn-ret rargs '(__xa_b_cons t (__xa_b_vec 0 0 0 0 0 0 0))))
+    ((equal hn "otel-after-fork") '(__xa_b_cons t nil))
     ((equal hn "otel-spawn-child") (list '__xa_b_spawn (nth 0 rargs) (nth 1 rargs)))
-    (t (xa-otel-mk-progn-ret rargs '(cons t nil)))))
+    (t (xa-otel-mk-progn-ret rargs '(__xa_b_cons t nil)))))
 
 ;; Lower one pure `otel-kv-*` constructor `(hn . rargs)` (never erased under `--no-otel`; typechecks in `'vchk`).
 (def- xa-otel-rw-build-kv (hn rargs mode)
-  (let ((k (nth 0 rargs)) (v (nth 1 rargs)) (mk (cons 'list (cons (list 'quote (sym hn)) rargs))))
+  (let ((k (nth 0 rargs)) (v (nth 1 rargs)) (mk (cons '__xa_b_list (cons (list 'quote (sym hn)) rargs))))
     (cond
       ((eq mode 'vchk)
        (cond
@@ -1224,9 +1294,9 @@
          (t (list 'progn (list '__xa_b_string-length k) mk))))
       ((equal hn "otel-kv-int")
        (list 'let (list (list '__xa_okk k) (list '__xa_okv v))
-         '(if (and (>= __xa_okv -9223372036854775808) (<= __xa_okv 9223372036854775807))
-            (list (quote otel-kv-int) __xa_okk __xa_okv)
-            (error "otel-kv-int: value out of signed 64-bit range"))))
+         '(if (and (__xa_b_>= __xa_okv -9223372036854775808) (__xa_b_<= __xa_okv 9223372036854775807))
+            (__xa_b_list (quote otel-kv-int) __xa_okk __xa_okv)
+            (__xa_b_error "otel-kv-int: value out of signed 64-bit range"))))
       (t mk))))
 
 ;; Tail-recursive CPS AST rewriter supporting `'vchk` (validation-only typecheck) and `'erase` (`--no-otel` + pure `otel-kv-*`).

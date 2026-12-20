@@ -458,8 +458,39 @@
             (xa-acr-a64-check-entry-tail (xa-append-fast (at succs-v u) rest)
               (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
 
+;; Build `(jtbl-in . claimed-tbls)`: block IDs targeted by verified `'jtbl` edges and table labels they dispatch.
+(def- xa-acr-a64-collect-jtbl-in (raw-vec succs-v i nb jtbl-in claimed)
+  (if (fx>= i nb)
+    (cons jtbl-in claimed)
+    (let* ((rb (at raw-vec i))
+           (is-jt (eq (nth 3 rb) 'jtbl))
+           (j1 (if is-jt (xa-air-l-rcc-name-set (at succs-v i) jtbl-in) jtbl-in))
+           (c1 (if (and is-jt (stringp (nth 4 rb))) (xa-sb-put (nth 4 rb) t claimed) claimed)))
+      (xa-acr-a64-collect-jtbl-in raw-vec succs-v (fx+ i 1) nb j1 c1))))
+
+;; Fail closed if any `xjta_`/`xjtb_`/`xjtd_` jump-table target block was not claimed by a verified `'jtbl` edge.
+(def- xa-acr-a64-check-jtbl-covered (raw-vec i nb jtbl-in fn-name)
+  (if (fx>= i nb)
+    t
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (if (and (or (xa-acr-a64-lbls-has-pfx-p lbls "xjta_")
+                   (xa-acr-a64-lbls-has-pfx-p lbls "xjtb_")
+                   (xa-acr-a64-lbls-has-pfx-p lbls "xjtd_"))
+               (not (xa-sb-has-p i jtbl-in)))
+        (error (xa-cat4 "acr-cfg-a64: unclaimed jump-table target in " fn-name " at block " (str i)))
+        (xa-acr-a64-check-jtbl-covered raw-vec (fx+ i 1) nb jtbl-in fn-name)))))
+
+;; Fail closed if any `xjtbl_*` address-taken in `refs` was not dispatched by a verified `'jtbl` block.
+(def- xa-acr-a64-check-tbl-refs (ks claimed fn-name)
+  (if (null ks)
+    t
+    (let ((k (car ks)))
+      (if (and (stringp k) (xa-acr-a64-starts-with-p k "xjtbl_") (not (xa-sb-has-p k claimed)))
+        (error (xa-cat4 "acr-cfg-a64: unclaimed jump-table reference " k " in " fn-name))
+        (xa-acr-a64-check-tbl-refs (cdr ks) claimed fn-name)))))
+
 ;; Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
-;; reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
+;; reject any poll-free cycle, unclaimed jump-table target/ref, or unpolled external tail-jump.
 (def- xa-acr-verify-post-ra-cfg-a64-opts (fn-name ir-list jtbl-map)
   (if (null ir-list)
     (error (cat "acr-cfg-a64: empty IR for " fn-name))
@@ -477,6 +508,9 @@
                (icnt-v (nth 0 rr))
                (succs-v (nth 1 rr))
                (ext-v (nth 2 rr))
+               (jt-cov (xa-acr-a64-collect-jtbl-in raw-vec succs-v 0 nb (map) (map)))
+               (_jcov (xa-acr-a64-check-jtbl-covered raw-vec 0 nb (car jt-cov) fn-name))
+               (_tcov (xa-acr-a64-check-tbl-refs (map-keys addr-refs) (cdr jt-cov) fn-name))
                (roots (xa-acr-a64-collect-roots raw-vec 0 nb addr-refs nil))
                (_e (xa-acr-a64-check-entry-tail roots (map) succs-v ext-v fn-name))
                (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
@@ -1368,14 +1402,37 @@
                         (list 'lbl 90000039) (list 'b 90000040)
                         (list 'lbl 90000042) (list 'b "other_fn")
                         (list 'lbl 90000040) (list 'bl "rt_b_map_get_raw") (list 'b 90000042))))
+         ;; Mutant 6: a broken br dispatch after a poll must fail closed on unclaimed jump-table targets and table refs
+         ;; (blocking poll-free cycles even when another normal edge enters xjtb_*).
+         (_m6a (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-unclaimed-target" "f_jt_broken"
+                 (list (list 'lbl "f_jt_broken") (list 'bl "rt_acr_poll")
+                       (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16)
+                       (list 'lbl "xjta_1") (list 'ret)
+                       (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
+                 (xa-sb-put "xjtbl_9" (list "xjta_1" "xjtb_2") (map)) "unclaimed jump-table target"))
+         (_m6b (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-shared-edge-ref" "f_jt_sh"
+                 (list (list 'lbl "f_jt_sh") (list 'bl "rt_acr_poll")
+                       (list 'bcond "eq" "xjtb_2")
+                       (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16)
+                       (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
+                 (xa-sb-put "xjtbl_9" (list "xjtb_2") (map)) "unclaimed jump-table target"))
+         (_m6c (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-unclaimed-tbl-ref" "f_jt_ref"
+                 (list (list 'lbl "f_jt_ref") (list 'bl "rt_acr_poll")
+                       (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16) (list 'ret))
+                 (map) "unclaimed jump-table reference"))
          ;; Positive: a direct xjtb_ jump-table target tail-calling after the poll is reached only through
-         ;; the exact table edge, so it is not an entry root.
+         ;; the exact table edge, so it is not an entry root; a gapped default xjtd_ in the table also verifies.
          (jt-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt"
                   (list (list 'lbl "f_jt") (list 'bl "rt_acr_poll")
+                        (list 'bcond "cs" "xjtd_4")
                         (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
                         (list 'lbl "xjtb_2") (list 'b "other_fn")
-                        (list 'lbl "xjtb_3") (list 'ret))
-                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map))))
+                        (list 'lbl "xjtb_3") (list 'ret)
+                        (list 'lbl "xjtd_4") (list 'ret))
+                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3" "xjtd_4") (map))))
          (dbg-ok (xa-acr-a64-st-dbg-cfg-cases)))
     (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok) dbg-ok))
       (error "acr-a64-selftest: positive CFG check failed")

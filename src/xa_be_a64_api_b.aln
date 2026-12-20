@@ -1047,14 +1047,15 @@
       (let* ((lp (xa-cmod-next-id cmod)) (cm1 (cdr lp)) (lbl (xa-obj-sym "xjtb_" (car lp) cm1)))
         (cons (put jmap dst-bid lbl) cm1)))))
 
-;; Register direct jump-table block labels for all arms of one dense switch.
-(def- xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 jmap cmod)
+;; Register direct jump-table block labels for all arms of one dense switch while recording distinct arm keys in `seen`.
+(def- xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 seen jmap cmod)
   (if (null arms)
-    (cons jmap cmod)
-    (let ((r (xa-be-a64-jtbl-reg-bref (xa-air-v-op-arg2 (car arms)) air-fn ctx0 jmap cmod)))
-      (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0 (car r) (cdr r)))))
+    (list seen jmap cmod)
+    (let* ((arm (car arms)) (key (xa-air-v-op-arg1 arm))
+           (r (xa-be-a64-jtbl-reg-bref (xa-air-v-op-arg2 arm) air-fn ctx0 jmap cmod)))
+      (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0 (put seen key t) (car r) (cdr r)))))
 
-;; Scan a function's blocks once to assign direct string labels to edge-copy-free jump-table target blocks.
+;; Scan a function's blocks once to assign direct string labels only to copy-free arms and copy-free defaults of gapped tables.
 (def- xa-be-a64-collect-jtbl-blks (blks i n air-fn ctx0 jmap cmod)
   (if (fx>= i n)
     (cons jmap cmod)
@@ -1063,8 +1064,11 @@
         (let ((jinfo (xa-be-a64-switch-jtbl-info-fn air-fn (xa-air-term-args tm) (xa-air-fn-valtbl air-fn))))
           (if (null jinfo)
             (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 jmap cmod)
-            (let* ((r1 (xa-be-a64-jtbl-reg-bref (nth 5 jinfo) air-fn ctx0 jmap cmod))
-                   (r2 (xa-be-a64-jtbl-reg-arms (nth 4 jinfo) air-fn ctx0 (car r1) (cdr r1))))
+            (let* ((ra (xa-be-a64-jtbl-reg-arms (nth 4 jinfo) air-fn ctx0 (map) jmap cmod))
+                   (has-gap (fx< (map-len (nth 0 ra)) (nth 3 jinfo)))
+                   (r2 (if has-gap
+                         (xa-be-a64-jtbl-reg-bref (nth 5 jinfo) air-fn ctx0 (nth 1 ra) (nth 2 ra))
+                         (cons (nth 1 ra) (nth 2 ra)))))
               (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 (car r2) (cdr r2)))))
         (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 jmap cmod)))))
 

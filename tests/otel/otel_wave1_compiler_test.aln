@@ -2503,6 +2503,92 @@
            " sx=" (str (nth 0 vsx)) " sa=" (str (nth 0 vsa)))
       f1)))
 
+;; Verify otel-spawn-child special-form local hygiene, --strict-types --otel, refined newtypes,
+;; otel-ctx-* return type parity, and shadowed builtin hygiene across --no-otel and --otel.
+(def- test-otel-spawn-strict-hygiene-and-ctx-type (dir fails) -> i64 (!io !fs !exec)
+  (let* ((s1 (cat dir "/spawn_special_local.aln"))
+         (e1n (cat dir "/spawn_special_no")) (e1o (cat dir "/spawn_special_ot"))
+         (_w1 (write-file s1
+                (cat "(def run-if ((if (fn (pid i64) i64 !actors)) (me pid)) -> pid (!trace !actors)\n"
+                     "  (otel-spawn-child if (list me 1)))\n"
+                     "(def run-and ((and (fn (pid i64) i64 !actors)) (me pid)) -> pid (!trace !actors)\n"
+                     "  (otel-spawn-child and (list me 10)))\n"
+                     "(def run-if0 ((if (fn () i64 !actors))) -> pid (!trace !actors)\n"
+                     "  (otel-spawn-child if nil))\n"
+                     "(def xa-cli-main () -> i64 (!trace !actors !io)\n"
+                     "  (let ((me (self)))\n"
+                     "    (run-if (lambda ((m pid) (x i64)) -> i64 (send m (fx+ x 2)) 0) me)\n"
+                     "    (let ((r1 (recv-timeout 2000)))\n"
+                     "      (run-and (lambda ((m pid) (x i64)) -> i64 (send m (fx+ x 5)) 0) me)\n"
+                     "      (let ((r2 (recv-timeout 2000)))\n"
+                     "        (run-if0 (lambda () -> i64 (send me 99) 0))\n"
+                     "        (let ((r3 (recv-timeout 2000)))\n"
+                     "          (print (cat (str r1) \",\" (str r2) \",\" (str r3))) 0)))))\n")))
+         (c1n (run-cmd (list "build/alien" "--file" s1 "--out-elf" e1n)))
+         (r1n (if (fx= (nth 0 c1n) 0) (run-cmd (list e1n)) '(-1 "" "" "")))
+         (c1o (run-cmd (list "build/alien" "--otel" "--file" s1 "--out-elf" e1o)))
+         (r1o (if (fx= (nth 0 c1o) 0) (run-cmd (list e1o)) '(-1 "" "" "")))
+         (f1 (check "otel-spawn-child-special-form-local-hygiene"
+               (and (fx= (nth 0 r1n) 0) (fx= (nth 0 r1o) 0)
+                    (has-sub-p (nth 1 r1n) "(ok . 3),(ok . 15),(ok . 99)")
+                    (has-sub-p (nth 1 r1o) "(ok . 3),(ok . 15),(ok . 99)"))
+               (cat "no=" (nth 3 c1n) "/" (nth 1 r1n) " ot=" (nth 3 c1o) "/" (nth 1 r1o)) fails))
+         (s2 (cat dir "/spawn_strict_otel.aln")) (e2o (cat dir "/spawn_strict_ot"))
+         (_w2 (write-file s2
+                (cat "(def w0 () -> i64 42)\n(def w1 ((x i64)) -> i64 (fx+ x 1))\n"
+                     "(def (wgen A) ((x A)) -> A x)\n"
+                     "(def run-loc ((f (fn (i64) i64))) -> bool (!trace !actors) (pidp (otel-spawn-child f (list 7))))\n"
+                     "(def xa-cli-main () -> i64 (!trace !actors !io)\n"
+                     "  (let ((p0 (otel-spawn-child w0 nil))\n"
+                     "        (p1 (otel-spawn-child w1 (list 41)))\n"
+                     "        (p2 (otel-spawn-child (lambda ((x i64)) -> i64 (fx+ x 2)) (list 40)))\n"
+                     "        (p3 (otel-spawn-child wgen (list 99)))\n"
+                     "        (p4 (run-loc w1)))\n"
+                     "    (print (str (and (pidp p0) (pidp p1) (pidp p2) (pidp p3) p4))) 0))\n")))
+         (c2o (run-cmd (list "build/alien" "--strict-types" "--otel" "--file" s2 "--out-elf" e2o)))
+         (r2o (if (fx= (nth 0 c2o) 0) (run-cmd (list e2o)) '(-1 "" "" "")))
+         (f2 (check "otel-spawn-child-strict-types-otel-all-forms"
+               (and (fx= (nth 0 c2o) 0) (fx= (nth 0 r2o) 0) (has-sub-p (nth 1 r2o) "t"))
+               (cat "c=" (nth 3 c2o) " r=" (nth 1 r2o)) f1))
+         (s3 (cat dir "/spawn_port_ctx.aln")) (e3o (cat dir "/spawn_port_ctx_ot"))
+         (s3b (cat dir "/spawn_port_bad.aln"))
+         (_w3 (write-file s3
+                (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+                     "(def wport ((p Port)) -> i64 (port-val p))\n"
+                     "(def pick ((c bool)) -> (or str Port) !trace\n"
+                     "  (if c (cat (otel-ctx-get) (otel-ctx-tracestate) (otel-ctx-baggage)) (make-port 8080)))\n"
+                     "(def xa-cli-main () -> i64 (!trace !actors !io)\n"
+                     "  (let ((pid (otel-spawn-child wport (list (make-port 8080)))) (v (pick nil)))\n"
+                     "    (print (cat (str (pidp pid)) \",\" (if (stringp v) v (str (port-val v))))) 0))\n")))
+         (_w3b (write-file s3b
+                 (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+                      "(def wport ((p Port)) -> i64 (port-val p))\n"
+                      "(def xa-cli-main () -> i64 (!trace !actors) (otel-spawn-child wport (list -999)) 0)\n")))
+         (c3o (run-cmd (list "build/alien" "--strict-types" "--otel" "--file" s3 "--out-elf" e3o)))
+         (r3o (if (fx= (nth 0 c3o) 0) (run-cmd (list e3o)) '(-1 "" "" "")))
+         (c3b (run-cmd (list "build/alien" "--otel" "--check-only" "--file" s3b)))
+         (f3 (check "otel-spawn-child-refined-newtype-and-ctx-str-parity"
+               (and (fx= (nth 0 c3o) 0) (fx= (nth 0 r3o) 0) (has-sub-p (nth 1 r3o) "t,8080")
+                    (not (fx= (nth 0 c3b) 0)))
+               (cat "c=" (nth 3 c3o) " r=" (nth 1 r3o) " bad=" (str (nth 0 c3b))) f2))
+         (s4 (cat dir "/otel_shadow_hygiene.aln"))
+         (e4n (cat dir "/otel_shadow_no")) (e4o (cat dir "/otel_shadow_ot"))
+         (_w4 (write-file s4
+                (cat "(def xa-cli-main () -> i64 (!trace !io)\n"
+                     "  (let ((list 99) (cons 88) (vec 77) (>= 1) (<= 2) (error 3))\n"
+                     "    (let ((kv1 (otel-kv-i64 \"k\" list)) (kv2 (otel-kv-int \"m\" 42))\n"
+                     "          (r1 (otel-claim-drain-cap)) (r2 (otel-stats-snapshot nil)) (r3 (otel-ring-drain nil 4)))\n"
+                     "      (print (cat (str (car kv1)) \",\" (str (car kv2)) \",\" (str (pairp r1)) \",\" (str (pairp r2)) \",\" (str (pairp r3)))) 0)))\n")))
+         (c4n (run-cmd (list "build/alien" "--file" s4 "--out-elf" e4n)))
+         (r4n (if (fx= (nth 0 c4n) 0) (run-cmd (list e4n)) '(-1 "" "" "")))
+         (c4o (run-cmd (list "build/alien" "--otel" "--file" s4 "--out-elf" e4o)))
+         (r4o (if (fx= (nth 0 c4o) 0) (run-cmd (list e4o)) '(-1 "" "" ""))))
+    (check "otel-rewrite-builtin-shadow-hygiene"
+      (and (fx= (nth 0 r4n) 0) (fx= (nth 0 r4o) 0)
+           (has-sub-p (nth 1 r4n) "otel-kv-i64,otel-kv-int,t,t,t")
+           (has-sub-p (nth 1 r4o) "otel-kv-i64,otel-kv-int,t,t,t"))
+      (cat "no=" (nth 3 c4n) "/" (nth 1 r4n) " ot=" (nth 3 c4o) "/" (nth 1 r4o)) f3)))
+
 ;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
@@ -2533,7 +2619,8 @@
          (f23 (test-air-dedup-order-and-long-ssa-regressions dir f22))
          (f24 (test-xao-otel-link-e2e dir f23))
          (f25 (test-xao-struct-and-irv-catch-parity dir f24))
+         (f26 (test-otel-spawn-strict-hygiene-and-ctx-type dir f25))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f25 0)
+    (if (fx= f26 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f25) " failure(s) ===")) 1))))
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f26) " failure(s) ===")) 1))))

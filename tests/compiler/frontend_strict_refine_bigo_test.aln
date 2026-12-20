@@ -2228,6 +2228,51 @@
                (cat "rc=" (str (at mdl 0)) " insns=" (str (at mdl 1)) " bytes=" (str (at mdl 2))))))
     (+ f1 f2 f3 f4)))
 
+;; Verify gradual-cast record soundness across contravariant callback parameters and positive/negative controls.
+(def- check-rec-cast-polarity-pins ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p1 (jpath work "rec_cast_cb_list.aln"))
+         (_ (write-file p1
+              (cat "(def run ((g (fn ((fn ((list (record (:x i64)))) i64)) i64))) -> i64\n"
+                   "  (funcall g (lambda ((rs (list (record (:x i64))))) -> i64 (fx+ (get (car rs) ':x) 1))))\n"
+                   "(def evil (cb) (funcall cb (list (map ':x \"bad\"))))\n(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any evil)))\n")))
+         (r1 (exec-tmo "10" (list alien "--check-only" "--file" p1)))
+         (f1 (report (and (not (fx= (at r1 0) 0)) (has-sub (cat (at r1 1) (at r1 2)) "Type error"))
+               "rec-cast-reject cb-list-rec"
+               (cat "rc=" (str (at r1 0)) " out=" (s/trunc (cat (at r1 1) (at r1 2)) 200 "..."))))
+         (p2 (jpath work "rec_cast_cb_rec.aln"))
+         (_ (write-file p2
+              (cat "(def run ((g (fn ((fn ((record (:x i64))) i64)) i64))) -> i64\n"
+                   "  (funcall g (lambda ((r (record (:x i64)))) -> i64 (fx+ (get r ':x) 1))))\n"
+                   "(def evil (cb) (funcall cb (map ':y 1)))\n(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any evil)))\n")))
+         (r2 (exec-tmo "10" (list alien "--check-only" "--file" p2)))
+         (f2 (report (and (not (fx= (at r2 0) 0)) (has-sub (cat (at r2 1) (at r2 2)) "Type error"))
+               "rec-cast-reject cb-direct-rec"
+               (cat "rc=" (str (at r2 0)) " out=" (s/trunc (cat (at r2 1) (at r2 2)) 200 "..."))))
+         (p3 (jpath work "rec_cast_contra_sink.aln"))
+         (_ (write-file p3
+              (cat "(struct (Sink A) (put (fn (A) i64)))\n"
+                   "(def run ((s (Sink (fn ((record (:x i64))) i64)))) -> i64\n"
+                   "  (funcall (Sink-put s) (lambda ((r (record (:x i64)))) -> i64 (get r ':x))))\n"
+                   "(def id-any (x) x)\n"
+                   "(def main () -> i64 (run (id-any 0)))\n")))
+         (r3 (exec-tmo "10" (list alien "--check-only" "--file" p3)))
+         (f3 (report (and (not (fx= (at r3 0) 0)) (has-sub (cat (at r3 1) (at r3 2)) "Type error"))
+               "rec-cast-reject contra-sink-cb-rec"
+               (cat "rc=" (str (at r3 0)) " out=" (s/trunc (cat (at r3 1) (at r3 2)) 200 "..."))))
+         (p4 (jpath work "rec_cast_neg_ok.aln"))
+         (_ (write-file p4
+              (cat "(def take-fn ((f (fn ((record (:x i64))) i64))) -> i64 (funcall f (map ':x 41)))\n"
+                   "(def take-rec ((r (record (:x i64)))) -> i64 (fx+ (get r ':x) 1))\n"
+                   "(def id-any (x) x)\n(def h (r) (fx+ (get r ':x) 1))\n"
+                   "(def main () -> i64 (fx+ (take-fn (id-any h)) (take-rec (id-any (map ':x 1)))))\n")))
+         (r4 (exec-tmo "10" (list alien "--check-only" "--file" p4)))
+         (f4 (report (fx= (at r4 0) 0)
+               "rec-cast-ok negative-param-and-top-guarded"
+               (cat "rc=" (str (at r4 0)) " out=" (s/trunc (cat (at r4 1) (at r4 2)) 200 "...")))))
+    (+ f1 f2 f3 f4)))
+
 ;; Entrypoint running all frontend soundness, compound refinement, cross-target, record semantics, and Big-O checks.
 (def main () -> i64 (!io !fs !exec)
   (let* ((alien "./build/alien")
@@ -2257,8 +2302,9 @@
          (f6 (check-cross-target alien work))
          (f7 (check-rec-semantics alien work))
          (f7b (check-rec-match-analysis-pins alien work))
+         (f7c (check-rec-cast-polarity-pins alien work))
          (f8 (check-rec-bigo alien work))
-         (tot (+ f1 f2 f3 f4 f4b f4c f4d f4e f5 f5b f5c f5d f5e f5f f5g f5h f5i f5j f5k f5l f5m f6 f7 f7b f8))
+         (tot (+ f1 f2 f3 f4 f4b f4c f4d f4e f5 f5b f5c f5d f5e f5f f5g f5h f5i f5j f5k f5l f5m f6 f7 f7b f7c f8))
          (_ (sh/rm-rf work)))
     (if (fx= tot 0)
       (progn (print "ALL FRONTEND STRICT/REFINE/BIGO CHECKS PASSED") 0)
