@@ -1042,7 +1042,7 @@
     (cond
       ((fx< c 0) v)
       ((fx= (d/nd-kind m c) 1)
-       (let ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 1048576))))
+       (let ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 2097152))))
          (tix-counts m (d/nd-get m c next) counts (put v (fx+ (fxshl (d/nd-get m c idx) 1) 1) (get-or counts key 1)))))
       (t (tix-counts m (d/nd-get m c next) counts v))))
 
@@ -1051,7 +1051,7 @@
     (cond
       ((fx< c 0) (tix-counts m first counts v))
       ((fx= (d/nd-kind m c) 1)
-       (let* ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 1048576))) (k (fx+ (get-or counts key 0) 1)))
+       (let* ((key (fx+ (d/nd-tag m c) (fx* (d/nd-ns m c) 2097152))) (k (fx+ (get-or counts key 0) 1)))
          (tix-run m (d/nd-get m c next) first (put counts key k) (put v (fxshl (d/nd-get m c idx) 1) k))))
       (t (tix-run m (d/nd-get m c next) first counts v))))
 
