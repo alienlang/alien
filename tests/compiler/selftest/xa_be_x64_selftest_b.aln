@@ -461,12 +461,13 @@
       (error "x64 selftest: dead-slot-store / emergency-scratch liveness regression failed"))))
 
 ;; Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
-;; r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+;; r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, SSE, VEX.256, and VEX.128 (kind 8).
 (def- xa-be-x64-st-vsib-golden ()
   (list (cons '(210 0 0 1 0 0 0) "660f100408") (cons '(210 15 5 1 0 0 0) "66440f107c0d00")
         (cons '(210 0 13 0 0 0 1) "f3410f6f440500") (cons '(210 8 13 12 -129 3 1) "f3470f6f84e57fffffff")
         (cons '(211 4 0 7 127 3 0) "660f117cc47f") (cons '(211 12 13 15 128 0 3) "c4017e7fbc2c80000000")
-        (cons '(210 0 0 1 0 0 2) "c4e17d100408")))
+        (cons '(210 0 0 1 0 0 2) "c4e17d100408") (cons '(210 0 8 1 0 0 8) "c4c17a6f0408")
+        (cons '(211 12 13 15 -129 3 8) "c4017a7fbcec7fffffff")))
 
 ;; True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
 (def- xa-be-x64-st-vsib-golden-ok (gs)
@@ -538,7 +539,10 @@
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 5) 0 nil))
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 6) 0 nil))
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 7) 0 nil))
-             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 8) 0 nil)))
+             (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 8) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 8) 0 nil))
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 9) 0 nil)))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 9) 0 nil)))
              (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
@@ -547,7 +551,12 @@
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4096) nil) '(13 -1 4096 0 nil))
              (null (xa-be-x64-st-vsib-addr '(var "b") '(imm-i 4294967296) nil))
              (null (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i 2147483648))))
-             (null (xa-be-x64-st-vsib-addr '(var "s") '(var "s") nil))
+             (equal (xa-be-x64-st-vsib-addr '(var "s") '(var "s") nil)
+                    '(11 -1 0 0 ((2 0 5 -16) (23 11 0) (2 0 5 -32) (2 11 5 -32) (3 5 -16 0))))
+             (equal (xa-be-x64-st-vsib-addr '(var "s") '(var "s") '((imm-i 8) (imm-i 2)))
+                    '(11 -1 8 0 ((2 0 5 -16) (23 11 0) (34 0 2) (2 0 5 -32) (2 11 5 -32) (3 5 -16 0))))
+             (null (xa-be-x64-st-vsib-addr '(imm-i 0) '(var "s") nil))
+             (null (xa-be-x64-st-vsib-addr '(var "s") '(var "s") '((imm-i 0) (imm-i 4))))
              (not (null ins1)) (fx= (vec-len ins1) 6)
              (equal (cdr (xa-air-inst-args (vec-ref ins1 2))) '((var "b") (var "x") (imm-i 24)))
              (equal (cdr (xa-air-inst-args (vec-ref ins1 3))) '((var "b") (var "x") (var "v") (imm-i -8)))
@@ -603,16 +612,17 @@
   (let ((pr (xa-air-parse-str (cat "(air-module lv_st (attrs privileged)\n" (cat (xa-air-opt-lv-st-ms-src) ")\n")))))
     (if (car pr) (xa-air-opt-loop-mod (cdr pr)) nil)))
 
-;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0 sc)` cases and their expected forms: every form,
-;; scaled SIB (scale 2 rejecting imm-i and rsp-index swap), a spilled base and offset (the dual-width compile crash),
-;; an rsp pair, a non-variable spilled base, and displacements outside the signed 32-bit range.
+;; Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0 sc)` cases and their expected forms: every form
+;; (including `'bo11` for a spilled base and offset), scaled SIB (scale 2 rejecting imm-i and rsp-index swap, out-of-range
+;; scale 4 rejecting `'bo11`), an rsp pair, non-variable spilled bases, and displacements outside signed 32-bit range.
 (def- xa-be-x64-st-avx2-forms ()
   (list (cons '(0 -1 t imm-i 8 0 0) 'imm) (cons '(-1 -1 t imm-i 8 0 0) 'imm-r11) (cons '(-1 -1 nil imm-i 8 0 0) nil)
         (cons '(0 -1 t imm-i 8 0 2) nil) (cons '(0 1 t var nil 0 0) 'sib) (cons '(0 1 t var nil 0 2) 'sib)
         (cons '(0 4 t var nil 0 0) 'sib-swap) (cons '(0 4 t var nil 0 2) nil) (cons '(4 4 t var nil 0 0) nil)
         (cons '(-1 1 t var nil 0 0) 'b11) (cons '(-1 1 t var nil 0 2) 'b11) (cons '(-1 4 t var nil 0 0) 'b11-swap)
         (cons '(-1 4 t var nil 0 2) nil) (cons '(-1 1 nil var nil 0 0) nil) (cons '(0 -1 t var nil 0 0) 'o11)
-        (cons '(0 -1 t var nil 0 2) 'o11) (cons '(-1 -1 t var nil 0 0) nil) (cons '(0 1 t var nil 2147483648 0) nil)
+        (cons '(0 -1 t var nil 0 2) 'o11) (cons '(-1 -1 t var nil 0 0) 'bo11) (cons '(-1 -1 t var nil 0 2) 'bo11)
+        (cons '(-1 -1 nil var nil 0 0) nil) (cons '(-1 -1 t var nil 0 4) nil) (cons '(0 1 t var nil 2147483648 0) nil)
         (cons '(0 -1 t imm-i 2147483648 0 0) nil) (cons '(0 1 t imm-f nil 0 0) nil)))
 
 ;; True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
@@ -668,8 +678,8 @@
 
 ;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
 ;; registers only the unlowered 256-bit `i64` cmpeq is reported (`f32` literal splat, 256-bit `f64` min, and 256-bit
-;; `f64` xor now lower natively); a load whose base and offset both sit in stack slots is reported while one spilled address
-;; operand (loaded into r11) is not; an `i64` or `u8` splat lowers from a register or a slot (through r11);
+;; `f64` xor now lower natively); a load whose base and offset sit in stack slots lowers cleanly via `'bo11` (and one
+;; spilled address operand via `'b11`/`'o11`); an `i64` or `u8` splat lowers from a register or a slot (through r11);
 ;; a spilled 256-bit result or operand and an unallocated stored value are reported; a 128-bit load
 ;; never is. Returns the failure list.
 (def- xa-be-x64-st-avx2-unlowered ()
@@ -689,7 +699,7 @@
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil nil nil nil nil t)) nil (list 'avx2-alloc-regs)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
                            (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9"))
-                         (list t nil nil nil nil nil nil nil nil t))
+                         (list nil nil nil nil nil nil nil nil nil t))
                 nil
                 (list 'avx2-alloc-both-spilled)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
