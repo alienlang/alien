@@ -14,7 +14,7 @@
 (import browser.sec_url :as u)
 (import browser.bitmap_types :as pt)
 (import browser.glyph_atlas :as ga)
-(import ttf :as ttf)
+(import ttf0 :as ttf)
 (import browser.web_engine_core :as we)
 (import browser.web_paint_v11 :as wp)
 (import browser.web_grid_table :as wgt)
@@ -22,7 +22,7 @@
 (import browser.web_style :as ws)
 (import browser.web_v13 :as w13)
 (import browser.web_v17 :as w17)
-(import browser.web_live_v17 :as wl17)
+(import browser.web_lv17 :as wl17)
 (import browser.web_v18_bidi :as bd18)
 (import browser.web_wasm_bridge :as wb)
 
@@ -169,7 +169,7 @@
 
 ;; Warm `BwState` font atlases via canonical `we/web-warm-fonts` (0 alloc when already covered).
 (def- warm-state-fonts ((st (map i64 any)) (pg we/WebPage) (sy i64) (dq i64) (s0 i64) (s1 i64)) -> (map i64 any)
-  (let* ((fp0 (wp/make-paintfonts (sg st 0) (sg st 1) (sg st 3) (sg st 4) (sg st 6) (sg st 7) nil nil nil))
+  (let* ((fp0 (wp/make-paintfonts-adv (sg st 0) (sg st 1) (sg st 3) (sg st 4) (sg st 6) (sg st 7)))
          (fp1 (we/web-warm-fonts fp0 pg sy dq s0 s1)))
     (if (eq fp1 fp0) st (sp3 st 1 (wp/paintfonts-asans fp1) 4 (wp/paintfonts-abold fp1) 7 (wp/paintfonts-amono fp1)))))
 
@@ -231,7 +231,7 @@
 ;; Re-render `pg` for viewport `(vw, vh)` with updated form values, focus id, and JS overlay state.
 (def- rerender-vp ((st (map i64 any)) (pg we/WebPage) (vw i64) (vh i64) (fvs (map str str)) (fid str) (jst (map str str))) -> we/WebPage
   (render-nojs-core st (we/webpage-url pg) (we/webpage-raw-html pg) vw vh (gb st 18) fvs fid pg jst
-    (we/webpage-console-logs pg) (we/webpage-scripts-ran pg) (wgt/state-click-keys (map-keys jst) nil) (we/webpage-parse-gen pg)))
+    (we/webpage-console-logs pg) (we/webpage-scripts-ran pg) (wgt/state-click-keys (lim/lim-mkeys jst) nil) (we/webpage-parse-gen pg)))
 
 ;; Re-render `pg` at its current viewport with updated form values, focus id, and existing JS state.
 (def- rerender-same ((st (map i64 any)) (pg we/WebPage) (fvs (map str str)) (fid str)) -> we/WebPage
@@ -278,7 +278,7 @@
 
 ;; Reconcile form-vals with a committed `<summary>` toggle or `<select>` cycle on `pg1` (non-dirty).
 (def- reconcile-click-sub ((st (map i64 any)) (pg1 we/WebPage) (kind str) (hit-id str)) -> (map i64 any)
-  (if (not (ws/tag-in? "|summary|select|" kind)) st
+  (if (not (lim/tbl-has? ";summary;select;" kind)) st
     (let* ((cid (if (and (lim/lim-se? kind "select") (fx> (len hit-id) 9) (string-eq-at hit-id 0 "__select:")) (sub hit-id 9 (len hit-id)) hit-id))
            (c1 (wb/wb-find-ctl pg1 cid)))
       (if (null c1) st
@@ -293,9 +293,9 @@
 
 ;; Format click response JSON containing navigation, hit id, state flags, and control info.
 (def- click-res-json ((nav str) (hid str) (chg bool) (njs bool) (pg we/WebPage) (kind str) (info str)) -> str
-  (wb/wb-jdone (wb/wb-jks (wb/wb-jkq (wb/wb-jki (wb/wb-jkq (wb/wb-jkb (wb/wb-jkb (wb/wb-jkq (wb/wb-jkq (strbuf-new 256)
+  (wb/wb-jdone (wp/pjks (wb/wb-jkq (wp/pjki (wb/wb-jkq (wb/wb-jkb (wb/wb-jkb (wb/wb-jkq (wb/wb-jkq (strbuf-new 256)
     "{\"ok\":true,\"nav_url\":" nav) ",\"hit_id\":" hid) ",\"changed\":" chg) ",\"needs_js\":" njs)
-    ",\"title\":" (we/webpage-title pg)) ",\"content_h\":" (we/webpage-content-h pg)) ",\"kind\":" kind) ",\"info\":" info)))
+    ",\"title\":" (we/webpage-title pg)) ",\"content_h\":" (we/webpage-content-h pg)) ",\"kind\":" kind) ",\"info\":" info nil)))
 
 ;; Execute click on already-resolved display box `bi` on pre-scrolled `pg1`, reconcile state, and write JSON response.
 (def- commit-click-box ((st (map i64 any)) (pg1 we/WebPage) (pf wl17/PresentedFrame) (bi i64) (sy i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -304,7 +304,7 @@
          (s (we/web-click-box-step pg1 bi)) (nav (at s 0)) (hid (at s 1)) (chg (at s 3))
          (pg2 (if chg (rerender-vp st pg1 (we/webpage-vw pg1) (we/webpage-vh pg1) fvs (gs st 37) (ws/ps (we/webpage-js-state pg1) hid (at s 2))) pg1))
          (kind (wb/wb-click-kind-info nav chg info0))
-         (info1 (if (and chg (ws/tag-in? "|summary|select|" kind))
+         (info1 (if (and chg (lim/tbl-has? ";summary;select;" kind))
                   (wb/wb-ctl-info-by-hit-id (wb/wb-apply-inner-scrolls pg2 (wl17/presentedframe-scroll-offsets pf)) kind hid sy info0)
                   info0))
          (js (click-res-json nav hid chg (at s 4) pg2 kind info1)))
@@ -332,7 +332,7 @@
     (let* ((st (bw-state)) (pg (sg st 17))
            (nf (lim/lim-i64->str (fx+ (if (null (sg st 0)) 0 1) (fx+ (if (null (sg st 3)) 0 1) (if (null (sg st 6)) 0 1))))))
       (if (null pg)
-        (write-out (wb/wb-jdone (wb/wb-jki (wb/wb-jks (strbuf-new 64) "{\"ok\":false,\"fonts_loaded\":" nf) ",\"loads\":" (gi st 19))) out-buf out-cap)
+        (write-out (wb/wb-jdone (wp/pjki (wp/pjks (strbuf-new 64) "{\"ok\":false,\"fonts_loaded\":" nf nil) ",\"loads\":" (gi st 19))) out-buf out-cap)
         (write-out (wb/wb-meta-page-json pg (spf st 25) nf (gi st 19) (gi st 20) (gi st 22) (gi st 30) (gi st 34)) out-buf out-cap)))))
 
 (export-c "browser_load_font" browser-load-font ((slot i64) (ptr c-ptr) (n i64)) -> i64)
@@ -425,7 +425,7 @@
     (if (or (fx<= exp-parse-gen 0) (not (fx= exp-parse-gen (gi st 21))) (bad-buf? in-ptr in-len 1 65536)) -1
       (let ((env (wb/wb-parse-js-state-env-bounded (ffi-read-str in-ptr in-len) 8)))
         (if (not (wb/jsstateenv-ok env)) -1
-          (let* ((fvs0 (gm st 36)) (add (wb/jsstateenv-st env)) (m (wb/wb-merge-safe-form-vals (map-keys add) add fvs0 (len fvs0) 0)))
+          (let* ((fvs0 (gm st 36)) (add (wb/jsstateenv-st env)) (m (wb/wb-merge-safe-form-vals (lim/lim-mkeys-s add) add fvs0 (len fvs0) 0)))
             (commit-st (sp2 st 36 (car m) 38 t))
             (cdr m)))))))
 
@@ -437,7 +437,7 @@
         (write-out "{\"ok\":true,\"query\":\"\",\"count\":0,\"truncated\":false,\"matches\":[],\"content_rev\":0,\"frame_id\":0}" out-ptr out-cap)
         (let* ((base (we/web-find-in-page-v12-json pg (read-opt-str q-ptr q-len))) (bn (len base))
                (tagged (if (and (fx> bn 1) (fx= (lim/lim-b-at base (fx- bn 1)) 125))
-                         (wb/wb-jdone (wb/wb-jki (wb/wb-jki (strbuf-push-str! (strbuf-new (fx+ bn 48)) (sub base 0 (fx- bn 1))) ",\"content_rev\":" (gi st 22)) ",\"frame_id\":" (wl17/presentedframe-frame-id (spf st 25))))
+                         (wb/wb-jdone (wp/pjki (wp/pjki (strbuf-push-str! (strbuf-new (fx+ bn 48)) (sub base 0 (fx- bn 1))) ",\"content_rev\":" (gi st 22)) ",\"frame_id\":" (wl17/presentedframe-frame-id (spf st 25))))
                          base)))
           (write-out tagged out-ptr out-cap))))))
 
@@ -454,7 +454,7 @@
 ;; Apply one form-control input update or GET form submission and write JSON response.
 (def- apply-input-out ((pg any) (c any) (id str) (val str) (submit i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st (bw-state)) (kind (we/webcontrol-kind c))
-         (btn? (ws/tag-in? "|submit|button|" kind)) (pwd? (lim/lim-se? kind "password")))
+         (btn? (lim/tbl-has? ";submit;button;" kind)) (pwd? (lim/lim-se? kind "password")))
     (if (not (or btn? (w17/inputeditres-ok (w17/v17-input-edit "" 0 0 0 0 val pwd?))))
       (write-out "{\"ok\":false,\"action\":\"blocked\",\"error\":\"invalid UTF-8 or over-cap input\"}" out-buf out-cap)
       (let* ((ck (wb/wb-ctl-key c)) (fvs0 (gm st 36))
@@ -545,10 +545,13 @@
 
 ;; Return 1 if raw HTML contains `<script` tags or inline `on*=` event handlers, else 0.
 (def browser-web-has-scripts ((in-ptr any) (in-len i64)) -> i64 !ffi
-  (if (bad-buf? in-ptr in-len 1 4194304) 0 (if (w13/v13-has-scripts? (ffi-read-str in-ptr in-len)) 1 0)))
+  (cond
+    ((bad-buf? in-ptr in-len 1 4194304) 0)
+    ((w13/v13-has-scripts? (ffi-read-str in-ptr in-len)) 1)
+    (t 0)))
 
 ;; Purge NUL-prefixed internal keys from string-keyed map `m`.
-(def- purge-nul ((m any)) -> any (wb/wb-purge-nul-str (map-keys m) m (map)))
+(def- purge-nul ((m any)) -> any (wb/wb-purge-nul-str (lim/lim-mkeys m) m (map)))
 
 ;; Read fenced `(nav-seq, incarnation, watermark)` slot `idx` (`0..2`) from `st` (`39..41`) or persisted pipe-delimited header `hdr`.
 (def- fence-val ((st (map i64 any)) (hdr str) (has-fc? bool) (idx i64)) -> i64
@@ -584,10 +587,10 @@
                         (st1 (sp2 st 33 (cdr (car rec)) 36 (car (car rec)))) (dp? (wb/jsstateenv-dp env))
                         (st-map (if dp? (ws/ps (wb/jsstateenv-st env) "t:prev" "1") (wb/jsstateenv-st env)))
                         (pg1 (render-nojs-core st1 (we/webpage-url pg) (we/webpage-raw-html pg) (we/webpage-vw pg) (we/webpage-vh pg) (gb st1 18) (gm st1 36) (gs st1 37) pg st-map (wb/jsstateenv-logs env) (wb/jsstateenv-ran env) (wb/jsstateenv-ckeys env) (we/webpage-parse-gen pg)))
-                        (out (wb/wb-jdone (wb/wb-jks (wb/wb-jkb (wp/pjki (wp/pjki (wp/pjki (wb/wb-jkq (strbuf-new 256) "{\"ok\":true,\"title\":" (we/webpage-title pg1))
+                        (out (wb/wb-jdone (wp/pjks (wb/wb-jkb (wp/pjki (wp/pjki (wp/pjki (wb/wb-jkq (strbuf-new 256) "{\"ok\":true,\"title\":" (we/webpage-title pg1))
                                                                      ",\"content_h\":" (we/webpage-content-h pg1)) ",\"boxes\":" (len (we/webpage-boxes pg1)))
                                                            ",\"scripts_ran\":" (we/webpage-scripts-ran pg1)) ",\"default_prevented\":" dp?)
-                                                 ",\"missing_canvases\":" (cdr rec)))))
+                                                 ",\"missing_canvases\":" (cdr rec) nil))))
                    (if (can-write? out-buf out-cap out)
                      (let ((s2 (bw-set-page st1 pg1 (gb st1 18) 0)))
                        (commit-st (if v16? (sp (sp3 s2 39 n-nav 40 n-inc 41 n-turn) 42 nil) s2))) nil)
@@ -622,7 +625,7 @@
       ((or (fx< out-cap 0) (bad-buf? key-ptr key-len 0 64)) -1)
       ((null pg) (write-out "{\"ok\":false,\"focused_id\":\"\",\"value\":\"\",\"changed\":false}" out-buf out-cap))
       (t (let* ((key (read-opt-str key-ptr key-len)) (cur-fid (gs st 37))
-                (c-cur (if (and (not (ws/tag-in? "|Tab|Shift+Tab|" key)) (fx> (len cur-fid) 0)) (wb/wb-find-ctl pg cur-fid) nil)))
+                (c-cur (if (and (not (lim/tbl-has? ";Tab;Shift+Tab;" key)) (fx> (len cur-fid) 0)) (wb/wb-find-ctl pg cur-fid) nil)))
            (if (and (not (null c-cur)) (lim/lim-se? (we/webcontrol-kind c-cur) "password"))
              (key-edit-password st pg c-cur cur-fid key out-buf out-cap)
              (let* ((fvs0 (gm st 36)) (r (we/web-key-step (we/webpage-controls pg) cur-fid key (not (fx= shift 0)) fvs0))
@@ -686,7 +689,7 @@
                          (cur-sy (wl17/presentedframe-root-sy pf)) (cur-offs (wl17/presentedframe-scroll-offsets pf))
                          (match-ok (and (wl17/pf-interactive? pf) (fx= exp-fid (wl17/presentedframe-frame-id pf))
                                         (fx= (w17/viewportdesc-w-css pvp) w-css) (fx= (w17/viewportdesc-h-css pvp) h-css)
-                                        (fx= (w17/viewportdesc-eff-dpr-q4 pvp) dq) (equal (gb st 18) (not (fx= (fxand dark-flags 1) 0))))))
+                                        (fx= (w17/viewportdesc-eff-dpr-q4 pvp) dq) (eq (gb st 18) (not (fx= (fxand dark-flags 1) 0))))))
                     (if (not match-ok)
                       (let ((pg2 (page-for-viewport st w-css h-css)))
                         (if (null pg2) -1 (paint-page-out-ext (bw-state) pg2 w-css h-css dq cur-sy cur-offs out-buf out-cap)))

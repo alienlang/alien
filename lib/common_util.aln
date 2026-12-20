@@ -24,6 +24,9 @@
          drop-n-2 i64-to-runs pack-u32-span seen-p lfor vec-w lcg-next iota-2 peft-key zeros
          dl-i32-go float-dtype-p fp-dt-p dimacs-eol ws?-3 max-i64 rg-2 dt-ok-p)
 
+  ;; Out-of-line checked byte read (deduplicates Wasm32 -O1 inline bounds traps across string scanners).
+  (def- cu-b ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (cu-b s i) (byte s i)))
+
   ;; Pure helper `hex-val`: `((c i64)) -> i64`.
   (def hex-val ((c i64)) -> i64
     (cond
@@ -179,16 +182,14 @@
 
   ;; Pure helper `find-char`: `((s str) (i i64) (n i64) (ch i64)) -> i64`.
   (def find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (cond ((fx>= i n) -1) ((fx= (byte s i) ch) i) (t (find-char s (fx+ i 1) n ch))))
+    (if (fx>= i n) -1 (bytes-find-byte-in s i n ch)))
 
   ;; Pure stdlib helper `prod`.
   (def prod ((xs (list i64))) -> i64
     (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
 
   ;; Pure helper `hexv`: `((b i64)) -> i64`.
-  (def hexv ((b i64)) -> i64
-    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+  (def hexv ((b i64)) -> i64 (hex-val b))
 
   ;; Pure helper `lname`: `((l i64) (suffix str)) -> str`.
   (def lname ((l i64) (suffix str)) -> str (cat "model.layers." (str l) "." suffix))
@@ -331,12 +332,7 @@
              (c-ident-at s (fx+ i 1))))))
 
   ;; Pure helper `hex-val-2`: `((b i64)) -> i64`.
-  (def hex-val-2 ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
-      ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
-      (t -1)))
+  (def hex-val-2 ((b i64)) -> i64 (hex-val b))
 
   ;; Pure helper `fetch-norm-host`: `((s str)) -> str`.
   (def fetch-norm-host ((s str)) -> str
@@ -404,9 +400,9 @@
   ;; Pure helper `ci-match?`: `((s str) (a i64) (lit str) (i i64) (m i64)) -> bool`.
   (def ci-match? ((s str) (a i64) (lit str) (i i64) (m i64)) -> bool
     (if (fx>= i m) t
-      (let* ((c (byte s (fx+ a i)))
+      (let* ((c (cu-b s (fx+ a i)))
              (cl (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
-        (if (fx= cl (byte lit i)) (ci-match? s a lit (fx+ i 1) m) nil))))
+        (if (fx= cl (cu-b lit i)) (ci-match? s a lit (fx+ i 1) m) nil))))
 
   ;; Pure stdlib helper `bm-owned-map-go`.
   (def bm-owned-map-go ((ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
@@ -416,7 +412,7 @@
   (def has-upper? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) t)
+      ((let ((b (cu-b s i))) (and (fx>= b 65) (fx<= b 90))) t)
       (t (has-upper? s (fx+ i 1) n))))
 
   ;; Pure helper `hex-hi`: `((v i64)) -> i64`.
@@ -567,8 +563,7 @@
 
   ;; Pure helper `ident-byte?`: `((b i64)) -> bool`.
   (def ident-byte? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95) (fx>= b 128)))
+    (or (name-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))
 
   ;; Pure stdlib helper `i32-bytes`.
   (def i32-bytes ((xs (list i64)) (acc (list str))) -> str
@@ -602,14 +597,14 @@
 
   ;; Pure helper `name-start?`: `((b i64)) -> bool`.
   (def name-start? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95) (fx>= b 128)))
+    (or (ascii-alpha? b) (fx= b 95) (fx>= b 128)))
 
   ;; Pure helper `narrow`: `((n int)) -> i64`.
   (def narrow ((n int)) -> i64 (if (fixnump n) (fx+ n 0) 0))
 
   ;; Pure helper `g-clip-at`: `((s str) (i i64)) -> i64`.
   (def g-clip-at ((s str) (i i64)) -> i64
-    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (g-clip-at s (fx- i 1)) i))
+    (if (and (fx> i 0) (fx= (fxand (cu-b s i) 192) 128)) (g-clip-at s (fx- i 1)) i))
 
   ;; Pure helper `hex-digit-2`: `((v i64)) -> i64`.
   (def hex-digit-2 ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 55)))
@@ -620,7 +615,7 @@
 
   ;; Pure helper `digit-end`: `((s str) (i i64) (n i64)) -> i64`.
   (def digit-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digit-end s (fx+ i 1) n) i))
+    (if (and (fx< i n) (let ((b (cu-b s i))) (and (fx>= b 48) (fx<= b 57)))) (digit-end s (fx+ i 1) n) i))
 
   ;; Pure helper `digits-val`: `((s str) (i i64) (j i64) (acc i64)) -> i64`.
   (def digits-val ((s str) (i i64) (j i64) (acc i64)) -> i64

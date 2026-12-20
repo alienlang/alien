@@ -40,7 +40,7 @@
       ((fx>= i na) t)
       ((fx>= i nb) nil)
       (t
-       (let ((ba (byte a i)) (bb (byte b i)))
+       (let ((ba (lim/lim-b-at a i)) (bb (lim/lim-b-at b i)))
          (cond
            ((fx< ba bb) t)
            ((fx> ba bb) nil)
@@ -62,7 +62,7 @@
   (def- read-uvarint-loop ((buf str) (pos i64) (end i64) (sh i64) (acc i64)) -> (res/Result (pair i64 i64) str)
     (if (fx>= pos end)
       (res/Err "ERR_BINARY: truncated uvarint")
-      (let ((b (byte buf pos)))
+      (let ((b (lim/lim-b-at buf pos)))
         (cond
           ((fx= sh 28)
            (if (or (fx>= b 128) (fx> b 15) (fx= b 0))
@@ -78,7 +78,7 @@
   (def- read-uvarint ((buf str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str)
     (if (fx>= pos end)
       (res/Err "ERR_BINARY: truncated uvarint")
-      (let ((b (byte buf pos)))
+      (let ((b (lim/lim-b-at buf pos)))
         (if (fx< b 128)
           (res/Ok (cons b (fx+ pos 1)))
           (read-uvarint-loop buf (fx+ pos 1) end 7 (fxand b 127))))))
@@ -103,8 +103,8 @@
        (if (not (fx= pos end))
          (res/Err "ERR_BINARY: trailing bytes in STRS v2 section")
          (res/Ok (apply vec (reverse acc)))))
-      ((and (fx< pos end) (fx< (byte buf pos) 128))
-       (let* ((sl (byte buf pos)) (p1 (fx+ pos 1)) (p2 (fx+ p1 sl)))
+      ((and (fx< pos end) (fx< (lim/lim-b-at buf pos) 128))
+       (let* ((sl (lim/lim-b-at buf pos)) (p1 (fx+ pos 1)) (p2 (fx+ p1 sl)))
          (if (or (fx> p2 end) (fx> sl (fx- max-bytes cum-bytes)))
            (res/Err "ERR_LIMIT: STRS v2 entry truncated or exceeds max_string_bytes")
            (let* ((s (sub buf p1 p2))
@@ -214,13 +214,13 @@
   (def- decode-ext-v2 ((buf str) (pos i64) (end i64) (strs (vec str)) (max-p i64)) -> (res/Result V2Ext str)
     (if (fx>= pos end)
       (res/Err "ERR_BINARY: truncated NODE v2 ext_mask")
-      (let ((em (byte buf pos)))
+      (let ((em (lim/lim-b-at buf pos)))
         (if (or (fx= em 0) (not (fx= (fxand em 192) 0)))
           (res/Err "ERR_BINARY: invalid or non-canonical NODE v2 ext_mask")
           (let* ((p0 (fx+ pos 1))
                  (r-fl (if (not (fx= (fxand em 1) 0))
                          (if (fx>= p0 end) (res/Err "ERR_BINARY: truncated NODE v2 flags")
-                           (let ((fl (byte buf p0)))
+                           (let ((fl (lim/lim-b-at buf p0)))
                              (if (fx= fl 0) (res/Err "ERR_BINARY: non-canonical zero NODE v2 flags")
                                (res/Ok (cons fl (fx+ p0 1))))))
                          (res/Ok (cons 0 p0)))))
@@ -305,8 +305,8 @@
       (cond
         ((not has-kids)
          (res/Ok (V2Leaf (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil) p2 cnt1 um1 mp1 hs1)))
-        ((and (fx< p2 (v2ctx-end cx)) (fx< (byte (v2ctx-buf cx) p2) 128))
-         (let ((cc (byte (v2ctx-buf cx) p2)) (p3 (fx+ p2 1)))
+        ((and (fx< p2 (v2ctx-end cx)) (fx< (lim/lim-b-at (v2ctx-buf cx) p2) 128))
+         (let ((cc (lim/lim-b-at (v2ctx-buf cx) p2)) (p3 (fx+ p2 1)))
            (if (or (fx= cc 0) (fx> cc (fx- (v2ctx-nc-max cx) cnt1)))
              (res/Err "ERR_BINARY: invalid NODE v2 child_count")
              (res/Ok (V2Push (make-v2frame k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil cc nil (fx+ depth 1))
@@ -324,17 +324,17 @@
   ;; Fast-path NODE v2 header decoder when `has-ext == nil` (zero V2Ext allocation & inline 1-byte uvarints).
   (def- decode-v2-simple-step ((cx V2Ctx) (pos i64) (k i64) (has-kids bool) (depth i64) (cnt i64)
                                (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2Step str)
-    (let ((sid-ok (and (fx< pos (v2ctx-end cx)) (fx< (byte (v2ctx-buf cx) pos) 128))))
+    (let ((sid-ok (and (fx< pos (v2ctx-end cx)) (fx< (lim/lim-b-at (v2ctx-buf cx) pos) 128))))
       (if (and sid-ok
                (not (or (fx= k (ast/NK-EMBED)) (fx= k (ast/NK-BIND-TEXT))
                         (fx= k (ast/NK-IF-VIEW)) (fx= k (ast/NK-FOR-EACH)))))
-        (let ((sid (byte (v2ctx-buf cx) pos)) (p1 (fx+ pos 1)))
+        (let ((sid (lim/lim-b-at (v2ctx-buf cx) pos)) (p1 (fx+ pos 1)))
           (if (fx>= sid (v2ctx-styl-cnt cx))
             (res/Err "ERR_BINARY: NODE v2 style_id out of bounds")
             (let ((mand-str? (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT))))))
               (cond
-                ((and mand-str? (fx< p1 (v2ctx-end cx)) (fx< (byte (v2ctx-buf cx) p1) 128))
-                 (let ((str-id (byte (v2ctx-buf cx) p1)) (p2 (fx+ p1 1)))
+                ((and mand-str? (fx< p1 (v2ctx-end cx)) (fx< (lim/lim-b-at (v2ctx-buf cx) p1) 128))
+                 (let ((str-id (lim/lim-b-at (v2ctx-buf cx) p1)) (p2 (fx+ p1 1)))
                    (if (fx>= str-id (len (v2ctx-strs cx)))
                      (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds")
                      (finish-v2-simple-step cx p2 k has-kids sid (at (v2ctx-strs cx) str-id) depth cnt umask umap (or hs (kind-needs-audit? k))))))
@@ -352,7 +352,7 @@
 
   ;; Decode one general NODE v2 header without recursing into children.
   (def- decode-v2-general-step ((cx V2Ctx) (pos i64) (depth i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool)) -> (res/Result V2Step str)
-    (let* ((tag (byte (v2ctx-buf cx) pos))
+    (let* ((tag (lim/lim-b-at (v2ctx-buf cx) pos))
            (k (fxand tag 63))
            (has-kids (not (fx= (fxand tag 64) 0)))
            (has-ext (not (fx= (fxand tag 128) 0))))
@@ -430,10 +430,10 @@
       ((fx>= cnt (v2ctx-nc-max cx)) (res/Err "ERR_LIMIT: NODE v2 decoded node count exceeds declared count"))
       ((fx>= pos (v2ctx-end cx)) (res/Err "ERR_BINARY: truncated NODE v2 tag"))
       (t
-       (let ((tag (byte (v2ctx-buf cx) pos)))
+       (let ((tag (lim/lim-b-at (v2ctx-buf cx) pos)))
          (if (and (fx= tag 34) (fx<= (v2ctx-styl-cnt cx) 60) (fx< (fx+ pos 2) (v2ctx-end cx))
-                  (fx< (byte (v2ctx-buf cx) (fx+ pos 1)) 128) (fx< (byte (v2ctx-buf cx) (fx+ pos 2)) 128))
-           (let ((sid (byte (v2ctx-buf cx) (fx+ pos 1))) (str-id (byte (v2ctx-buf cx) (fx+ pos 2))))
+                  (fx< (lim/lim-b-at (v2ctx-buf cx) (fx+ pos 1)) 128) (fx< (lim/lim-b-at (v2ctx-buf cx) (fx+ pos 2)) 128))
+           (let ((sid (lim/lim-b-at (v2ctx-buf cx) (fx+ pos 1))) (str-id (lim/lim-b-at (v2ctx-buf cx) (fx+ pos 2))))
              (cond
                ((fx>= sid (v2ctx-styl-cnt cx)) (res/Err "ERR_BINARY: NODE v2 style_id out of bounds"))
                ((fx>= str-id (len (v2ctx-strs cx))) (res/Err "ERR_BINARY: NODE v2 str_id out of STRS bounds"))
@@ -512,7 +512,7 @@
   (def- all-zero-bytes? ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
-      ((fx= (byte s i) 0) (all-zero-bytes? s (fx+ i 1) end))
+      ((fx= (lim/lim-b-at s i) 0) (all-zero-bytes? s (fx+ i 1) end))
       (t nil)))
 
   ;; Align length up to 4-byte boundary.
@@ -615,7 +615,7 @@
   (def- str-has-nul? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
+      ((fx= (lim/lim-b-at s i) 0) t)
       (t (str-has-nul? s (fx+ i 1) n))))
 
   ;; Decode STRS section (canonical strictly increasing deduplicated valid UTF-8, zero NULs).
@@ -665,12 +665,12 @@
            (pr (enc/aml-i16-le-str raw 26))
            (pb (enc/aml-i16-le-str raw 28))
            (pl (enc/aml-i16-le-str raw 30))
-           (aj (byte raw 61))
+           (aj (lim/lim-b-at raw 61))
            (al (fxand aj 15))
            (ju (fxshr aj 4))
-           (twf (byte raw 62))
+           (twf (lim/lim-b-at raw 62))
            (ta (fxand twf 3))
-           (gc (byte raw 63)))
+           (gc (lim/lim-b-at raw 63)))
       (cond
         ((or (fx< pt 0) (fx< pr 0) (fx< pb 0) (fx< pl 0)) (res/Err "ERR_BINARY: negative padding in STYL"))
         ((or (fx> al 4) (fx> ju 5)) (res/Err "ERR_BINARY: invalid align/justify enum in STYL"))
@@ -687,7 +687,7 @@
                    (enc/aml-u32-le-str raw 40) (enc/aml-u32-le-str raw 44) (enc/aml-u32-le-str raw 48)
                    (enc/aml-u16-le-str raw 52) (enc/aml-u16-le-str raw 54)
                    (enc/aml-u16-le-str raw 56) (enc/aml-u16-le-str raw 58)
-                   (byte raw 60) aj twf gc))))))
+                   (lim/lim-b-at raw 60) aj twf gc))))))
 
   ;; Decode STYL section (strictly increasing raw 64-byte unsigned lex order, exact byte consumption).
   (def- decode-styl-loop ((buf str) (pos i64) (rem i64) (prev str) (has-prev bool) (acc (list ast/ComputedStyle)))
@@ -786,7 +786,7 @@
                      (t ""))))
         (if (fx> (len e) 0) (res/Err (cat "ERR_BINARY: " e)) (res/Ok (apply vec (reverse acc)))))
       (let* ((off (fx+ nbase (fxshl idx 5)))
-             (k (byte buf off)) (fl (byte buf (fx+ off 1))) (sid (u16-at buf (fx+ off 2)))
+             (k (lim/lim-b-at buf off)) (fl (lim/lim-b-at buf (fx+ off 1))) (sid (u16-at buf (fx+ off 2)))
              (fc (u32-at buf (fx+ off 4))) (cc (u32-at buf (fx+ off 8)))
              (po (u32-at buf (fx+ off 12))) (pc (u16-at buf (fx+ off 16)))
              (aid (u16-at buf (fx+ off 18))) (str-id (u32-at buf (fx+ off 20)))
@@ -860,8 +860,8 @@
     (if (fx= rem 0)
       (res/Ok (cons (reverse acc) pos))
       (let* ((nid (enc/aml-u32-le-str buf pos))
-             (tt (byte buf (fx+ pos 4)))
-             (p1 (byte buf (fx+ pos 5)))
+             (tt (lim/lim-b-at buf (fx+ pos 4)))
+             (p1 (lim/lim-b-at buf (fx+ pos 5)))
              (p2 (enc/aml-u16-le-str buf (fx+ pos 6)))
              (iv (enc/aml-i64-le-str buf (fx+ pos 8))))
         (cond
@@ -886,8 +886,8 @@
     (if (fx= rem 0)
       (res/Ok (cons (reverse acc) pos))
       (let ((aid (enc/aml-u16-le-str buf pos))
-            (at-ty (byte buf (fx+ pos 2)))
-            (pad (byte buf (fx+ pos 3)))
+            (at-ty (lim/lim-b-at buf (fx+ pos 2)))
+            (pad (lim/lim-b-at buf (fx+ pos 3)))
             (epc (enc/aml-u32-le-str buf (fx+ pos 4))))
         (if (or (fx<= aid prev-id) (not (fx= pad 0)))
           (res/Err "ERR_BINARY: non-canonical ACTN handler_table")
@@ -898,8 +898,8 @@
     (if (fx= rem 0)
       (res/Ok (cons (reverse acc) pos))
       (let ((eid (enc/aml-u16-le-str buf pos))
-            (rt (byte buf (fx+ pos 2)))
-            (pad (byte buf (fx+ pos 3)))
+            (rt (lim/lim-b-at buf (fx+ pos 2)))
+            (pad (lim/lim-b-at buf (fx+ pos 3)))
             (epc (enc/aml-u32-le-str buf (fx+ pos 4))))
         (if (or (fx<= eid prev-id) (not (fx= pad 0)))
           (res/Err "ERR_BINARY: non-canonical ACTN expr_table")
@@ -910,7 +910,7 @@
       (copy-str-to-u8! v buf off 0 n)))
 
   (def- copy-str-to-u8! ((v !u8-vec) (buf str) (off i64) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n) v (copy-str-to-u8! (u8-vec-set v i (byte buf (fx+ off i))) buf off (fx+ i 1) n)))
+    (if (fx>= i n) v (copy-str-to-u8! (u8-vec-set v i (lim/lim-b-at buf (fx+ off i))) buf off (fx+ i 1) n)))
 
   (def- decode-actn-sec ((buf str) (off i64) (slen i64) (strs (vec str)) (allow-eff bool) (lims lim/BrowserLimits))
       -> (res/Result ast/AmlActn str)
@@ -986,9 +986,9 @@
         ((not (equal (sub buf 0 4) "AMLB")) (res/Err "ERR_BINARY: bad AMLB magic"))
         (t
          (let* ((ver (enc/aml-u16-le-str buf 4)) (flags (enc/aml-u16-le-str buf 6))
-                (scnt (enc/aml-u16-le-str buf 12)) (tier (byte buf 14))
+                (scnt (enc/aml-u16-le-str buf 12)) (tier (lim/lim-b-at buf 14))
                 (he (check-amlb-hdr buf n ver flags (enc/aml-u32-le-str buf 8) scnt tier
-                                    (byte buf 15) (enc/aml-u32-le-str buf 16) (enc/aml-u32-le-str buf 20))))
+                                    (lim/lim-b-at buf 15) (enc/aml-u32-le-str buf 16) (enc/aml-u32-le-str buf 20))))
            (if (fx> (len he) 0)
              (res/Err he)
              (let ((tags (if (fx= flags 1) (vec "CAPS" "META" "STRS" "STYL" "NODE" "ACTN")

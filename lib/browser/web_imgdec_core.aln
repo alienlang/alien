@@ -26,10 +26,10 @@
   (import browser.bitmap_types :as pt) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (skip-ws s (fx+ i 1) n) i))
+    (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
 
   (def- trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+    (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
 
   (def- trim ((s str)) -> str
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
@@ -51,13 +51,13 @@
   (def- sniff-img-fmt ((raw str)) -> str
     (let ((n (len raw)))
       (cond
-        ((and (fx>= n 8) (fx= (byte raw 0) 137) (fx= (byte raw 1) 80) (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
-              (fx= (byte raw 4) 13) (fx= (byte raw 5) 10) (fx= (byte raw 6) 26) (fx= (byte raw 7) 10))
+        ((and (fx>= n 8) (fx= (lim/lim-b-at raw 0) 137) (fx= (lim/lim-b-at raw 1) 80) (fx= (lim/lim-b-at raw 2) 78) (fx= (lim/lim-b-at raw 3) 71)
+              (fx= (lim/lim-b-at raw 4) 13) (fx= (lim/lim-b-at raw 5) 10) (fx= (lim/lim-b-at raw 6) 26) (fx= (lim/lim-b-at raw 7) 10))
          "png")
-        ((and (fx>= n 3) (fx= (byte raw 0) 255) (fx= (byte raw 1) 216) (fx= (byte raw 2) 255)) "jpeg")
+        ((and (fx>= n 3) (fx= (lim/lim-b-at raw 0) 255) (fx= (lim/lim-b-at raw 1) 216) (fx= (lim/lim-b-at raw 2) 255)) "jpeg")
         ((and (fx>= n 6) (or (se? (sub raw 0 6) "GIF87a") (se? (sub raw 0 6) "GIF89a"))) "gif")
         ((and (fx>= n 12) (se? (sub raw 0 4) "RIFF") (se? (sub raw 8 12) "WEBP")) "webp")
-        ((and (fx>= n 2) (fx= (byte raw 0) 66) (fx= (byte raw 1) 77)) "bmp")
+        ((and (fx>= n 2) (fx= (lim/lim-b-at raw 0) 66) (fx= (lim/lim-b-at raw 1) 77)) "bmp")
         (t
          (let ((i (skip-ws raw 0 n)))
            (cond
@@ -176,7 +176,7 @@
 
   (def- strip-ws-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (strip-ws-go s (fx+ i 1) n (if (_cu/ws?-2 b) sb (strbuf-push-byte! sb b))))))
 
   (def- b64-decode-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
@@ -184,8 +184,8 @@
       ((fx>= i n) (res/Ok (strbuf-to-str sb)))
       ((fx> (fx+ i 4) n) (res/Err "ERR_BASE64: truncated base64 block"))
       (t
-       (let ((v0 (b64-val (byte s i))) (v1 (b64-val (byte s (fx+ i 1))))
-             (v2 (b64-val (byte s (fx+ i 2)))) (v3 (b64-val (byte s (fx+ i 3)))))
+       (let ((v0 (b64-val (lim/lim-b-at s i))) (v1 (b64-val (lim/lim-b-at s (fx+ i 1))))
+             (v2 (b64-val (lim/lim-b-at s (fx+ i 2)))) (v3 (b64-val (lim/lim-b-at s (fx+ i 3)))))
          (cond
            ((or (fx< v0 0) (fx< v1 0) (fx= v2 -1) (fx= v3 -1))
             (res/Err "ERR_BASE64: invalid base64 character"))
@@ -210,9 +210,9 @@
 
   (def- pct-decode-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx= b 37) (fx<= (fx+ i 3) n))
-          (let ((hi (_cu/hex-val (byte s (fx+ i 1)))) (lo (_cu/hex-val (byte s (fx+ i 2)))))
+          (let ((hi (_cu/hex-val (lim/lim-b-at s (fx+ i 1)))) (lo (_cu/hex-val (lim/lim-b-at s (fx+ i 2)))))
             (if (and (fx>= hi 0) (fx>= lo 0))
               (pct-decode-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))
               (pct-decode-go s (fx+ i 1) n (strbuf-push-byte! sb b))))

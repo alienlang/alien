@@ -128,17 +128,17 @@
     (event str)
     (data str))
 
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
-  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (_cu/ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (_cu/ws? (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1)) i))
   (def- trim-s ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (fx>= a b) "" (sub s a b))))
 
   ;; Reject CR, LF, NUL, or control bytes (< 32 or 127) using a 4-byte 1-branch printable-ASCII fast path.
   (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
     (if (fx<= (fx+ i 4) n)
-      (let* ((b0 (byte s i))
-             (b1 (byte s (fx+ i 1)))
-             (b2 (byte s (fx+ i 2)))
-             (b3 (byte s (fx+ i 3)))
+      (let* ((b0 (lim/lim-b-at s i))
+             (b1 (lim/lim-b-at s (fx+ i 1)))
+             (b2 (lim/lim-b-at s (fx+ i 2)))
+             (b3 (lim/lim-b-at s (fx+ i 3)))
              (m (fxor (fxor (fxor (fx- b0 32) (fx+ b0 1)) (fxor (fx- b1 32) (fx+ b1 1)))
                       (fxor (fxor (fx- b2 32) (fx+ b2 1)) (fxor (fx- b3 32) (fx+ b3 1))))))
         (cond
@@ -155,8 +155,8 @@
 
   ;; Parse non-negative decimal digits starting at `i` (clamped at 31536000 = 1 year).
   (def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-      (let ((nxt (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    (if (and (fx< i n) (fx>= (lim/lim-b-at s i) 48) (fx<= (lim/lim-b-at s i) 57))
+      (let ((nxt (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48))))
         (parse-uint s (fx+ i 1) n (if (fx> nxt 31536000) 31536000 nxt)))
       acc))
 
@@ -185,24 +185,24 @@
 
   ;; Skip leading comma/whitespace separators in Cache-Control.
   (def- skip-cc-sep ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (cc-sep? (byte s i))) (skip-cc-sep s (fx+ i 1) n) i))
+    (if (and (fx< i n) (cc-sep? (lim/lim-b-at s i))) (skip-cc-sep s (fx+ i 1) n) i))
 
   ;; Advance past a double-quoted HTTP header value starting after opening `"`, honoring `\` escapes; returns -1 if unterminated.
   (def- skip-quoted ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((fx= (byte s i) 92) (if (fx>= (fx+ i 1) n) -1 (skip-quoted s (fx+ i 2) n)))
-      ((fx= (byte s i) 34) (fx+ i 1))
+      ((fx= (lim/lim-b-at s i) 92) (if (fx>= (fx+ i 1) n) -1 (skip-quoted s (fx+ i 2) n)))
+      ((fx= (lim/lim-b-at s i) 34) (fx+ i 1))
       (t (skip-quoted s (fx+ i 1) n))))
 
   ;; Skip the remainder of a Cache-Control directive until separator/EOF; enters quoted-string only after `=`, returns -1 on unterminated quote.
   (def- skip-cc-tail ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((cc-sep? b) i)
-          ((and (fx= b 61) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 34))
+          ((and (fx= b 61) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 34))
            (let ((q (skip-quoted s (fx+ i 2) n)))
              (if (fx< q 0) -1 (skip-cc-tail s q n))))
           (t (skip-cc-tail s (fx+ i 1) n))))))
@@ -211,7 +211,7 @@
   (def- parse-cc-delta ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> (values i64 i64)
     (if (fx>= i n)
       (values (if seen acc -1) i)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx>= b 48) (fx<= b 57))
            (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
@@ -227,7 +227,7 @@
     (let ((i (skip-cc-sep s pos n)))
       (if (fx>= i n)
         (values (if (or bad-ma (not has-ma)) 0 best-ma) no-store no-cache)
-        (let ((b0 (fxor (byte s i) 32)))
+        (let ((b0 (fxor (lim/lim-b-at s i) 32)))
           (cond
             ((and (fx= b0 109) (fx<= (fx+ i 8) n) (_cu/ci-match? s i "max-age=" 0 8))
              (bind ((v i64) (nxt i64)) (parse-cc-delta s (fx+ i 8) n 0 nil)
@@ -237,7 +237,7 @@
                  (scan-cc-all s nxt n (if (or (not has-ma) (fx< v best-ma)) v best-ma) t bad-ma no-store no-cache))))
             ((and (fx= b0 110) (fx<= (fx+ i 8) n)
                   (let ((end (fx+ i 8)))
-                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61))))
+                    (or (fx= end n) (cc-sep? (lim/lim-b-at s end)) (fx= (lim/lim-b-at s end) 61))))
              (cond
                ((_cu/ci-match? s i "no-store" 0 8)
                 (let ((t1 (skip-cc-tail s (fx+ i 8) n)))
@@ -250,7 +250,7 @@
                   (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store no-cache))))))
             ((and (fx= b0 112) (fx<= (fx+ i 7) n)
                   (let ((end (fx+ i 7)))
-                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                    (or (fx= end n) (cc-sep? (lim/lim-b-at s end)) (fx= (lim/lim-b-at s end) 61)))
                   (_cu/ci-match? s i "private" 0 7))
              (let ((t1 (skip-cc-tail s (fx+ i 7) n)))
                (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma t no-cache))))
@@ -263,16 +263,16 @@
     (let ((i (skip-cc-sep s pos n)))
       (if (fx>= i n)
         nil
-        (let ((b0 (fxor (byte s i) 32)))
+        (let ((b0 (fxor (lim/lim-b-at s i) 32)))
           (cond
             ((and (fx= b0 110) (fx<= (fx+ i 8) n)
                   (let ((end (fx+ i 8)))
-                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                    (or (fx= end n) (cc-sep? (lim/lim-b-at s end)) (fx= (lim/lim-b-at s end) 61)))
                   (_cu/ci-match? s i "no-store" 0 8))
              t)
             ((and (fx= b0 112) (fx<= (fx+ i 7) n)
                   (let ((end (fx+ i 7)))
-                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                    (or (fx= end n) (cc-sep? (lim/lim-b-at s end)) (fx= (lim/lim-b-at s end) 61)))
                   (_cu/ci-match? s i "private" 0 7))
              t)
             (t
@@ -284,10 +284,10 @@
     (let ((i (skip-cc-sep s pos n)))
       (if (fx>= i n)
         nil
-        (let ((b0 (fxor (byte s i) 32)))
+        (let ((b0 (fxor (lim/lim-b-at s i) 32)))
           (if (and (fx= b0 110) (fx<= (fx+ i 8) n)
                    (let ((end (fx+ i 8)))
-                     (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                     (or (fx= end n) (cc-sep? (lim/lim-b-at s end)) (fx= (lim/lim-b-at s end) 61)))
                    (_cu/ci-match? s i "no-cache" 0 8))
             t
             (let ((t1 (skip-cc-tail s i n)))
@@ -298,7 +298,7 @@
     (let ((i (skip-cc-sep s pos n)))
       (cond
         ((fx>= i n) (if found best 0))
-        ((and (fx= (fxor (byte s i) 32) 109) (fx<= (fx+ i 8) n) (_cu/ci-match? s i "max-age=" 0 8))
+        ((and (fx= (fxor (lim/lim-b-at s i) 32) 109) (fx<= (fx+ i 8) n) (_cu/ci-match? s i "max-age=" 0 8))
          (bind ((v i64) (nxt i64)) (parse-cc-delta s (fx+ i 8) n 0 nil)
            (cond
              ((fx<= v 0) 0)
@@ -470,14 +470,14 @@
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits? s (fx+ i 1) n))
+      ((and (fx>= (lim/lim-b-at s i) 48) (fx<= (lim/lim-b-at s i) 57)) (all-digits? s (fx+ i 1) n))
       (t nil)))
 
   ;; Parse RFC 6265 signed integer seconds for cookie `Max-Age=` directly from slice `s[a..b)` (-2 invalid, 0 delete).
   (def- parse-cookie-max-age-slice ((s str) (a i64) (b i64)) -> i64
     (cond
       ((fx>= a b) -2)
-      ((and (fx= (byte s a) 45) (fx> (fx- b a) 1) (all-digits? s (fx+ a 1) b)) 0)
+      ((and (fx= (lim/lim-b-at s a) 45) (fx> (fx- b a) 1) (all-digits? s (fx+ a 1) b)) 0)
       ((all-digits? s a b) (parse-uint s a b 0))
       (t -2)))
 
@@ -496,7 +496,7 @@
           (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom)
           (let* ((eq0 (bytes-find-byte s a 61))
                  (eqp (if (and (fx>= eq0 0) (fx< eq0 b)) eq0 -1))
-                 (c0 (fxor (byte s a) 32)))
+                 (c0 (fxor (lim/lim-b-at s a) 32)))
             (if (fx< eqp 0)
               (let ((alen (fx- b a)))
                 (cond
@@ -545,7 +545,7 @@
   (def- cookie-name-ok-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (and (fx>= b 65) (fx<= b 90))
                 (and (fx>= b 97) (fx<= b 122))
                 (and (fx>= b 48) (fx<= b 57))
@@ -584,7 +584,7 @@
                (if (fx< semi0 0)
                  (values "/" "" nil nil "strict" -2 nil nil)
                  (scan-cookie-attrs set-cookie-hdr (fx+ semi0 1) hlen "/" "" nil nil "strict" -2 nil nil))
-               (let* ((cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (byte raw-cpath 0) 47))) "/" raw-cpath))
+               (let* ((cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (lim/lim-b-at raw-cpath 0) 47))) "/" raw-cpath))
                       (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
                       (cname-lo (bytes-ascii-downcase cname))
                       (is-host-pfx (and (fx>= (len cname-lo) 7) (se? (sub cname-lo 0 7) "__host-")))
@@ -636,7 +636,7 @@
         ((se? cpath "/") t)
         ((or (fx= cn 0) (fx< rn cn)) nil)
         ((not (equal (sub req-path 0 cn) cpath)) nil)
-        (t (or (fx= rn cn) (fx= (byte cpath (fx- cn 1)) 47) (fx= (byte req-path cn) 47))))))
+        (t (or (fx= rn cn) (fx= (lim/lim-b-at cpath (fx- cn 1)) 47) (fx= (lim/lim-b-at req-path cn) 47))))))
 
   ;; Collect non-expired matching first-party cookies for `(top-origin, req-url)` at `now-ms`.
   (def- collect-cookies ((ks (list str)) (es (map str CookieEntry)) (tok str) (host str)
@@ -680,7 +680,7 @@
              (line (sub s pos end))
              (nxt (cond
                     ((fx< eol 0) n)
-                    ((and (fx= (byte s eol) 13) (fx< (fx+ eol 1) n) (fx= (byte s (fx+ eol 1)) 10)) (fx+ eol 2))
+                    ((and (fx= (lim/lim-b-at s eol) 13) (fx< (fx+ eol 1) n) (fx= (lim/lim-b-at s (fx+ eol 1)) 10)) (fx+ eol 2))
                     (t (fx+ eol 1)))))
         (cond
           ((fx= (len line) 0)
@@ -689,13 +689,13 @@
              (sse-loop s nxt n cur-id "" nil
                (cons (make-sseevent cur-id (if (fx= (len cur-ev) 0) "message" cur-ev)
                        (string-join (reverse cur-data) "\n")) out) (fx+ out-cnt 1) max-ev)))
-          ((fx= (byte line 0) 58)
+          ((fx= (lim/lim-b-at line 0) 58)
            (sse-loop s nxt n cur-id cur-ev cur-data out out-cnt max-ev))
           (t
            (let* ((col (find-byte line 58 0 (len line)))
                   (fld (if (fx< col 0) line (sub line 0 col)))
                   (v0 (if (fx< col 0) "" (sub line (fx+ col 1) (len line))))
-                  (val (if (and (fx> (len v0) 0) (fx= (byte v0 0) 32)) (sub v0 1 (len v0)) v0)))
+                  (val (if (and (fx> (len v0) 0) (fx= (lim/lim-b-at v0 0) 32)) (sub v0 1 (len v0)) v0)))
              (cond
                ((se? fld "data") (sse-loop s nxt n cur-id cur-ev (cons val cur-data) out out-cnt max-ev))
                ((se? fld "event") (sse-loop s nxt n cur-id val cur-data out out-cnt max-ev))
@@ -710,7 +710,7 @@
            (n (len body)))
       (if (fx> n (lim/browserlimits-max-response-bytes l))
         (res/Err "ERR_LIMIT: SSE stream exceeds max_response_bytes")
-        (let ((start (if (and (fx>= n 3) (fx= (byte body 0) 239) (fx= (byte body 1) 187) (fx= (byte body 2) 191))
+        (let ((start (if (and (fx>= n 3) (fx= (lim/lim-b-at body 0) 239) (fx= (lim/lim-b-at body 1) 187) (fx= (lim/lim-b-at body 2) 191))
                        3 0)))
           (res/Ok (sse-loop body start n "" "" nil nil 0 1024))))))
 

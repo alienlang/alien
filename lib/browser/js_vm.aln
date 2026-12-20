@@ -13,7 +13,6 @@
   (import browser.js_dom_v12 :as d12)
   (import browser.js_dom_v13 :as d13)
   (import browser.js_dom_v14 :as d14)
-  (import browser.js_dom_v15 :as d15)
   (import browser.js_regex :as rx)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -47,16 +46,28 @@
   (def js-realm-new-web ((dom (map str JsDomNode))) -> JsRealm (make-jsrealm (map " web" (JBool t)) dom nil nil 0 0 0 (map)))
   (def js-realm-with-origin ((r JsRealm) (base-url str)) -> JsRealm
     (let* ((orig (d12/webstorage-origin-key base-url)) (v0 (jsrealm-vars r))
-           (v1 (if (d12/webstorage-opaque? orig) (del (del v0 " ls:null") " ss:null") v0)))
-      (realm-vars r (put (put v1 " url" (JStr base-url)) " orig" (JStr orig)))))
+           (v1 (if (d12/webstorage-opaque? orig) (del (jm-del v0 " ls:null") " ss:null") v0)))
+      (realm-vars r (put (jm-put v1 " url" (JStr base-url)) " orig" (JStr orig)))))
   (def js-realm-with-csp-connect ((r JsRealm) (csp-connect str)) -> JsRealm (realm-put r " __csp_connect" (JStr csp-connect)))
   (def- str-map->jobj ((m (map str str))) -> JsVal (JObj (d12/map-values-p m (map-keys m) (lambda ((s str)) -> JsVal (JStr s)) (map))))
   (def js-realm-with-fetch-cache ((r JsRealm) (cache (map str str))) -> JsRealm (realm-put r " __fetch_cache" (str-map->jobj cache)))
-  (def- js-realm-url ((r JsRealm)) -> str (match (get-or (jsrealm-vars r) " url" (JStr "")) ((JStr s) s) (_ "")))
-  (def js-realm-origin ((r JsRealm)) -> str (match (get-or (jsrealm-vars r) " orig" (JStr "null")) ((JStr s) s) (_ "null")))
-  (def- web? ((r JsRealm)) -> bool (has (jsrealm-vars r) " web"))
+  (def- js-realm-url ((r JsRealm)) -> str (match (jm-go (jsrealm-vars r) " url" (JStr "")) ((JStr s) s) (_ "")))
+  (def js-realm-origin ((r JsRealm)) -> str (match (jm-go (jsrealm-vars r) " orig" (JStr "null")) ((JStr s) s) (_ "null")))
+  (def- web? ((r JsRealm)) -> bool (jm-has (jsrealm-vars r) " web"))
   (def- realm-vars ((r JsRealm) (vars (map str JsVal))) -> JsRealm (make-jsrealm vars (jsrealm-dom r) (jsrealm-logs r) (jsrealm-effects r) (jsrealm-fuel-used r) (jsrealm-heap-bytes r) (jsrealm-dom-mutations r) (jsrealm-listeners r)))
-  (def- realm-put ((r JsRealm) (k str) (v JsVal)) -> JsRealm (realm-vars r (put (jsrealm-vars r) k v)))
+  ;; Out-of-line monomorphic `(map str JsVal)` lookup with default `d`.
+  (def- jm-go ((m (map str JsVal)) (k str) (d JsVal)) -> JsVal (if (fx< (len k) 0) (jm-go m k d) (get-or m k d)))
+  ;; Out-of-line monomorphic `(map str JsVal)` optional lookup returning `nil` on miss.
+  (def- jm-opt ((m (map str JsVal)) (k str)) -> (? JsVal) (if (fx< (len k) 0) (jm-opt m k) (get-or m k nil)))
+  ;; Out-of-line monomorphic `(map str JsVal)` required lookup.
+  (def- jm-get ((m (map str JsVal)) (k str)) -> JsVal (if (fx< (len k) 0) (jm-get m k) (get m k)))
+  ;; Out-of-line monomorphic `(map str JsVal)` insert.
+  (def- jm-put ((m (map str JsVal)) (k str) (v JsVal)) -> (map str JsVal) (if (fx< (len k) 0) (jm-put m k v) (put m k v)))
+  ;; Out-of-line monomorphic `(map str JsVal)` membership check.
+  (def- jm-has ((m (map str JsVal)) (k str)) -> bool (if (fx< (len k) 0) (jm-has m k) (has m k)))
+  ;; Out-of-line monomorphic `(map str JsVal)` delete.
+  (def- jm-del ((m (map str JsVal)) (k str)) -> (map str JsVal) (if (fx< (len k) 0) (jm-del m k) (del m k)))
+  (def- realm-put ((r JsRealm) (k str) (v JsVal)) -> JsRealm (realm-vars r (jm-put (jsrealm-vars r) k v)))
   (def js-val-to-str ((v JsVal)) -> str
     (match v ((JNum x) (bi/js-num-to-str x)) ((JStr s) s) ((JBool b) (if b "true" "false")) ((JNull) "null")
              ((JUndef) "undefined") ((JArr xs) (cat (cat "[Array:" (str (len xs))) "]")) ((JObj _) "[object Object]")
@@ -144,17 +155,17 @@
        (eval-history-call toks (bi/jtok-val (bi/tok-at toks (fx+ pos 2))) (fx+ pos 4) r lims (fx+ depth 1)))
       ((or (se? vl "await") (se? vl "async")) (fatal-msg (cat "SyntaxError: unsupported JS expression " vl) r))
       ((and (bi/member-dot? toks (fx+ pos 1)) (fx>= (bi/member-args toks (fx+ pos 3)) 0)
-            (bi/array-mutator? (bi/tok-name toks (fx+ pos 2))) (match (get-or (jsrealm-vars r) vl (JUndef)) ((JArr _) t) (_ nil)))
+            (bi/array-mutator? (bi/tok-name toks (fx+ pos 2))) (match (jm-go (jsrealm-vars r) vl (JUndef)) ((JArr _) t) (_ nil)))
        (eval-var-arr-mut toks vl (bi/tok-name toks (fx+ pos 2)) (bi/member-args toks (fx+ pos 3)) r lims (fx+ depth 1)))
       ((and (bi/member-dot? toks (fx+ pos 1)) (fx>= (bi/member-args toks (fx+ pos 3)) 0)
             (let ((m (bi/tok-name toks (fx+ pos 2)))) (or (se? m "set") (se? m "delete")))
-            (match (get-or (jsrealm-vars r) vl (JUndef)) ((JObj om) (has om " __sp")) (_ nil)))
-       (eval-urlsp-op toks vl (get-or (jsrealm-vars r) vl (JUndef)) (bi/tok-name toks (fx+ pos 2)) (bi/member-args toks (fx+ pos 3)) r lims (fx+ depth 1)))
+            (match (jm-go (jsrealm-vars r) vl (JUndef)) ((JObj om) (jm-has om " __sp")) (_ nil)))
+       (eval-urlsp-op toks vl (jm-go (jsrealm-vars r) vl (JUndef)) (bi/tok-name toks (fx+ pos 2)) (bi/member-args toks (fx+ pos 3)) r lims (fx+ depth 1)))
       ((and (bi/member-dot? toks (fx+ pos 1)) (se? (bi/tok-name toks (fx+ pos 2)) "searchParams")
             (bi/member-dot? toks (fx+ pos 3)) (fx>= (bi/member-args toks (fx+ pos 5)) 0)
             (let ((m (bi/tok-name toks (fx+ pos 4)))) (or (se? m "set") (se? m "delete")))
-            (match (get-or (jsrealm-vars r) vl (JUndef))
-              ((JObj um) (match (get-or um "searchParams" (JUndef)) ((JObj sm) (has sm " __sp")) (_ nil))) (_ nil)))
+            (match (jm-go (jsrealm-vars r) vl (JUndef))
+              ((JObj um) (match (jm-go um "searchParams" (JUndef)) ((JObj sm) (has sm " __sp")) (_ nil))) (_ nil)))
        (eval-url-sp-mut toks vl (bi/tok-name toks (fx+ pos 4)) (bi/member-args toks (fx+ pos 5)) r lims (fx+ depth 1)))
       ((and (se? vl "document") (bi/member-dot? toks (fx+ pos 1))) (eval-document toks pos r lims depth))
       (t (eval-postfix toks (lookup-value r vl) (fx+ pos 1) r lims (fx+ depth 1)))))
@@ -194,7 +205,7 @@
       ((res/Ok s) (res/Ok (if (null s) (JUndef) (JStr s))))))
   ;; Resolve the baseline globals without requiring the optional native library installer.
   (def- lookup-value ((r JsRealm) (name str)) -> JsVal
-    (let ((v (get-or (jsrealm-vars r) name nil)))
+    (let ((v (jm-opt (jsrealm-vars r) name)))
       (cond ((not (null v)) v) ((se? name "NaN") (JNum (f64/ 0.0 0.0)))
             ((se? name "Infinity") (JNum (f64/ 1.0 0.0)))
             ((se? name "Object") (JObj (map "keys" (JNative js-object-keys) "values" (JNative js-object-values)
@@ -289,8 +300,8 @@
   (def- eval-postfix-c2d ((toks (vec bi/JTok)) (val JsVal) (prop str) (args i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks args r lims depth nil) av p1 r1
       (let* ((om (match val ((JObj m) m) (_ (map))))
-             (prev (match (get-or (jsrealm-vars r1) " __c2d_ops" (JStr "")) ((JStr s) s) (_ "")))
-             (cid (js-val-to-str (get-or om " __c2d_id" (JStr "")))) (fs (js-val-to-str (get-or om "fillStyle" (JStr "#000000"))))
+             (prev (match (jm-go (jsrealm-vars r1) " __c2d_ops" (JStr "")) ((JStr s) s) (_ "")))
+             (cid (js-val-to-str (jm-go om " __c2d_id" (JStr "")))) (fs (js-val-to-str (jm-go om "fillStyle" (JStr "#000000"))))
              (nxt (d11/c2d-append-op prev cid prop fs (c2d-arg-str (arg av 0)) (c2d-arg-str (arg av 1))
                     (c2d-arg-str (arg av 2)) (c2d-arg-str (arg av 3)))))
         (eval-postfix toks (JUndef) p1 (if (null nxt) r1 (realm-put r1 " __c2d_ops" (JStr nxt))) lims depth))))
@@ -305,7 +316,7 @@
            (let ((k (js-val-to-str idx-v)))
              (cond ((bi/js-prop-forbidden? k) (fatal-msg (cat "SecurityError: forbidden indexed property " k) r1))
                    ((and (se? k "defaultPrevented") (has m " __is_ev"))
-                    (eval-postfix toks (get-or (jsrealm-vars r1) " __ev_prevented" (JBool nil)) (fx+ p1 1) r1 lims depth))
+                    (eval-postfix toks (jm-go (jsrealm-vars r1) " __ev_prevented" (JBool nil)) (fx+ p1 1) r1 lims depth))
                    (t (with-fuel r1 (fxshr (len k) 4) 0 lims r2
                         (eval-postfix toks (get-or m k (JUndef)) (fx+ p1 1) r2 lims depth))))))
           (_ (eval-postfix toks (JUndef) (fx+ p1 1) r1 lims depth))))))
@@ -341,24 +352,24 @@
                    (eval-postfix toks (if (se? prop "length") (JNum (f64 (len xs))) (JUndef)) (fx+ pos 2) r lims depth)))
                 ((JStr s) (eval-postfix toks (if (se? prop "length") (JNum (f64 (len s))) (JUndef)) (fx+ pos 2) r lims depth))
                 ((JObj om)
-                 (let ((is-coll (or (has om " __map") (has om " __set"))))
+                 (let ((is-coll (or (jm-has om " __map") (jm-has om " __set"))))
                    (cond
-                     ((and (fx>= args 0) (has om " __is_ev") (or (se? prop "preventDefault") (se? prop "stopPropagation")))
+                     ((and (fx>= args 0) (jm-has om " __is_ev") (or (se? prop "preventDefault") (se? prop "stopPropagation")))
                       (with-step (eval-args toks args r lims depth nil) _av p1 r1
                         (eval-postfix toks (JUndef) p1 (realm-put r1 (if (se? prop "preventDefault") " __ev_prevented" " __ev_stopped") (JBool t)) lims depth)))
-                     ((and (se? prop "defaultPrevented") (has om " __is_ev"))
-                      (eval-postfix toks (get-or (jsrealm-vars r) " __ev_prevented" (JBool nil)) (fx+ pos 2) r lims depth))
-                     ((and (fx>= args 0) (has om " __sp")) (eval-urlsp-op toks "" val prop args r lims (fx+ depth 10)))
+                     ((and (se? prop "defaultPrevented") (jm-has om " __is_ev"))
+                      (eval-postfix toks (jm-go (jsrealm-vars r) " __ev_prevented" (JBool nil)) (fx+ pos 2) r lims depth))
+                     ((and (fx>= args 0) (jm-has om " __sp")) (eval-urlsp-op toks "" val prop args r lims (fx+ depth 10)))
                      ((and (fx>= args 0) is-coll) (eval-coll-op toks val prop args r lims (fx+ depth 10)))
-                     ((and (fx>= args 0) (has om " __c2d_id") (or (se? prop "fillRect") (se? prop "clearRect")))
+                     ((and (fx>= args 0) (jm-has om " __c2d_id") (or (se? prop "fillRect") (se? prop "clearRect")))
                       (eval-postfix-c2d toks val prop args r lims (fx+ depth 10)))
                      ((and (se? prop "size") is-coll)
-                      (let ((ck (js-val-to-str (get-or om " __cid" (JStr "")))))
-                        (if (not (coll-slot-valid? r (has om " __map") ck)) (throw-te "invalid collection handle" r)
-                          (eval-postfix toks (JNum (f64 (match (get-or (jsrealm-vars r) ck (JObj (map))) ((JObj em) (len em)) (_ 0)))) (fx+ pos 2) r lims depth))))
-                     ((and (fx>= args 0) (has om " __promise") (or (se? prop "then") (se? prop "catch")))
+                      (let ((ck (js-val-to-str (jm-go om " __cid" (JStr "")))))
+                        (if (not (coll-slot-valid? r (jm-has om " __map") ck)) (throw-te "invalid collection handle" r)
+                          (eval-postfix toks (JNum (f64 (match (jm-go (jsrealm-vars r) ck (JObj (map))) ((JObj em) (len em)) (_ 0)))) (fx+ pos 2) r lims depth))))
+                     ((and (fx>= args 0) (jm-has om " __promise") (or (se? prop "then") (se? prop "catch")))
                       (eval-promise-then toks val prop args r lims (fx+ depth 10)))
-                     (t (eval-postfix toks (get-or om prop (JUndef)) (fx+ pos 2) r lims depth)))))
+                     (t (eval-postfix toks (jm-go om prop (JUndef)) (fx+ pos 2) r lims depth)))))
                 (_ (eval-postfix toks (JUndef) (fx+ pos 2) r lims depth)))))))
         ((se? punc "[") (eval-postfix-idx toks val p r lims (fx+ depth 10)))
         (t (StepOk val pos r)))))
@@ -468,15 +479,15 @@
               ((se? (bi/tok-sym toks (fx+ p 2)) "=") (dom-assign toks id-s (fx+ p 3) "=" nil ak nil r lims depth))
               (t (let ((attrs (jsdomnode-attrs nd))) (eval-postfix toks (if (has attrs ak) (JStr (get attrs ak)) (JUndef)) (fx+ p 2) r lims depth)))))))
   ;; Update lazy `" __dpar"` child->parent map on `vs0` after appendChild/removeChild.
-  (def- upd-dpar ((vs0 (map str JsVal)) (cid str) (upd-pid (? str))) -> (map str JsVal) (if (not (has vs0 " __dpar")) vs0 (match (get vs0 " __dpar") ((JObj pm) (cond ((not (null upd-pid)) (put vs0 " __dpar" (JObj (put pm cid (JStr upd-pid))))) ((match (get-or pm cid (JNull)) ((JStr s) (fx= (len s) 0)) (_ nil)) (del vs0 " __dpar")) (t (put vs0 " __dpar" (JObj (del pm cid)))))) (_ vs0))))
+  (def- upd-dpar ((vs0 (map str JsVal)) (cid str) (upd-pid (? str))) -> (map str JsVal) (if (not (jm-has vs0 " __dpar")) vs0 (match (jm-get vs0 " __dpar") ((JObj pm) (cond ((not (null upd-pid)) (jm-put vs0 " __dpar" (JObj (jm-put pm cid (JStr upd-pid))))) ((match (jm-go pm cid (JNull)) ((JStr s) (fx= (len s) 0)) (_ nil)) (jm-del vs0 " __dpar")) (t (jm-put vs0 " __dpar" (JObj (jm-del pm cid)))))) (_ vs0))))
   ;; Finalize `appendChild`/`removeChild`/`insertBefore` result onto `r1` with updated vars `vs1`.
   (def- finish-child-op ((toks (vec bi/JTok)) (cid str) (p1 i64) (r1 JsRealm) (lims lim/BrowserLimits) (depth i64) (rc (res/Result d11/RealmCore (pair bool str))) (vs1 (map str JsVal))) -> JsStep (match rc ((res/Err ep) (if (car ep) (fatal-msg (cdr ep) r1) (throw-msg (cdr ep) r1))) ((res/Ok c1) (eval-postfix toks (JEl cid) p1 (from-core vs1 c1) lims depth))))
   ;; Execute `insertBefore` in O(D + C) via lazy `" __dpar"` child->parent map in `js_dom_v14`.
   (def- run-insert-before ((toks (vec bi/JTok)) (id-s str) (cid str) (rid str) (p1 i64) (r1 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (let* ((vs0 (jsrealm-vars r1)) (mk (lambda ((s str)) -> JsVal (JStr s))) (pm0 (match (get-or vs0 " __dpar" (JNull)) ((JObj m) m) (_ (d14/v14-dom-build-parents-p (jsrealm-dom r1) mk)))))
+    (let* ((vs0 (jsrealm-vars r1)) (mk (lambda ((s str)) -> JsVal (JStr s))) (pm0 (match (jm-go vs0 " __dpar" (JNull)) ((JObj m) m) (_ (d14/v14-dom-build-parents-p (jsrealm-dom r1) mk)))))
       (match (d14/core-dom-insert-before-pm-p (to-core r1) pm0 id-s cid rid lims js-val-to-str mk)
         ((res/Err ep) (if (car ep) (fatal-msg (cdr ep) r1) (throw-msg (cdr ep) r1)))
-        ((res/Ok pr) (eval-postfix toks (JEl cid) p1 (from-core (put vs0 " __dpar" (JObj (cdr pr))) (car pr)) lims depth)))))
+        ((res/Ok pr) (eval-postfix toks (JEl cid) p1 (from-core (jm-put vs0 " __dpar" (JObj (cdr pr))) (car pr)) lims depth)))))
   ;; Dispatch `appendChild`, `removeChild`, and `insertBefore` keeping `" __dpar"` consistent.
   (def- eval-child-op ((toks (vec bi/JTok)) (id-s str) (prop str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r0
@@ -489,7 +500,7 @@
   ;; Register `addEventListener(ev, handler)` via `js_dom_v11`.
   (def- listen ((r JsRealm) (id-s str) (av JsVal) (p1 i64) (lims lim/BrowserLimits)) -> JsStep (let ((ev (js-val-to-str (arg av 0)))) (with-core (d11/core-listen (to-core r) id-s ev (handler-src (arg av 1) ev) lims) r r1 (StepOk (JUndef) p1 r1))))
   ;; Load/save current origin's localStorage/sessionStorage map in realm vars.
-  (def- ws-load ((r JsRealm) (sess? bool)) -> (map str str) (match (get-or (jsrealm-vars r) (cat (if sess? " ss:" " ls:") (js-realm-origin r)) (JNull)) ((JObj m) (d12/map-values-p m (map-keys m) js-val-to-str (map))) (_ (map))))
+  (def- ws-load ((r JsRealm) (sess? bool)) -> (map str str) (match (jm-go (jsrealm-vars r) (cat (if sess? " ss:" " ls:") (js-realm-origin r)) (JNull)) ((JObj m) (d12/map-values-p m (map-keys m) js-val-to-str (map))) (_ (map))))
   ;; Persist origin-scoped storage map into realm vars.
   (def- ws-save ((r JsRealm) (sess? bool) (m (map str str))) -> JsRealm (realm-put r (cat (if sess? " ss:" " ls:") (js-realm-origin r)) (str-map->jobj m)))
   ;; Mediated origin-partitioned localStorage/sessionStorage V12 via `js_dom_v12`.
@@ -497,20 +508,20 @@
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
       (let* ((ac (argc av)) (ks (if (fx>= ac 1) (js-val-to-str (arg av 0)) "")) (vs (if (fx>= ac 2) (js-val-to-str (arg av 1)) "")) (kw (if (and (se? meth "key") (fx>= ac 1)) (js-to-num-work (arg av 0)) 0)))
         (with-fuel r1 kw 0 lims r1b
-          (let* ((idx (if (and (se? meth "key") (fx>= ac 1)) (d13/v13-ws-key-index (js-to-num (arg av 0))) 0)) (op? (and (has (jsrealm-vars r1b) " orig") (d12/webstorage-opaque? (js-realm-origin r1b)))))
+          (let* ((idx (if (and (se? meth "key") (fx>= ac 1)) (d13/v13-ws-key-index (js-to-num (arg av 0))) 0)) (op? (and (jm-has (jsrealm-vars r1b) " orig") (d12/webstorage-opaque? (js-realm-origin r1b)))))
             (match (d12/core-webstorage-v12 (to-core r1b) (ws-load r1b sess?) sess? op? meth ac ks vs idx lims)
               ((res/Err e) (fatal-msg e r1b))
               ((res/Ok t3) (let* ((r2 (ws-save (from-core (jsrealm-vars r1b) (at t3 0)) sess? (at t3 1))) (hit (at t3 2)) (res-v (if (or (se? meth "getItem") (se? meth "key")) (if (null hit) (JNull) (JStr hit)) (JUndef)))) (eval-postfix toks res-v p1 r2 lims depth)))))))))
   ;; Construct a JS `URL` object with `searchParams` via `js_dom_v12`.
   (def- eval-url-build ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (throw? bool)) -> JsStep
-    (with-step (eval-args toks pos r lims depth nil) av p1 r1 (let ((a0 (if (fx>= (argc av) 1) (js-val-to-str (arg av 0)) "")) (a1 (if (fx>= (argc av) 2) (js-val-to-str (arg av 1)) ""))) (with-fuel r1 2 (fx+ 64 (len a0)) lims r2 (match (d12/js-url-parse a0 a1) ((res/Err e) (if throw? (throw-msg e r2) (eval-postfix toks (JNull) p1 r2 lims depth))) ((res/Ok u) (let ((jm (match (str-map->jobj (d12/js-url-to-smap u)) ((JObj m) m) (_ (map))))) (eval-postfix toks (JObj (put jm "searchParams" (JObj (map " __sp" (JStr (d12/jsurl-search u)))))) p1 r2 lims depth))))))))
+    (with-step (eval-args toks pos r lims depth nil) av p1 r1 (let ((a0 (if (fx>= (argc av) 1) (js-val-to-str (arg av 0)) "")) (a1 (if (fx>= (argc av) 2) (js-val-to-str (arg av 1)) ""))) (with-fuel r1 2 (fx+ 64 (len a0)) lims r2 (match (d12/js-url-parse a0 a1) ((res/Err e) (if throw? (throw-msg e r2) (eval-postfix toks (JNull) p1 r2 lims depth))) ((res/Ok u) (let ((jm (match (str-map->jobj (d12/js-url-to-smap u)) ((JObj m) m) (_ (map))))) (eval-postfix toks (JObj (jm-put jm "searchParams" (JObj (map " __sp" (JStr (d12/jsurl-search u)))))) p1 r2 lims depth))))))))
   ;; Construct a `URLSearchParams` object from optional raw query string.
   (def- eval-urlsp-ctor ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1 (let ((raw (if (fx>= (argc av) 1) (js-val-to-str (arg av 0)) ""))) (with-fuel r1 2 (fx+ 32 (len raw)) lims r2 (match (d12/urlsp-parse raw) ((res/Err e) (fatal-msg e r2)) ((res/Ok ps) (eval-postfix toks (JObj (map " __sp" (JStr (d12/urlsp-to-string ps)))) p1 r2 lims depth)))))))
   (def- eval-urlsp-op ((toks (vec bi/JTok)) (vname str) (val JsVal) (meth str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (let* ((cur (if (fx> (len vname) 0) (get-or (jsrealm-vars r1) vname (JUndef)) val))
-             (raw (match cur ((JObj om) (js-val-to-str (get-or om " __sp" (JStr "")))) (_ ""))))
+      (let* ((cur (if (fx> (len vname) 0) (jm-go (jsrealm-vars r1) vname (JUndef)) val))
+             (raw (match cur ((JObj om) (js-val-to-str (jm-go om " __sp" (JStr "")))) (_ ""))))
         (with-fuel r1 2 (fx+ 16 (len raw)) lims r2
           (match (d12/urlsp-exec-method raw meth (js-val-to-str (arg av 0)) (js-val-to-str (arg av 1)) (argc av))
             ((res/Err e) (fatal-msg e r2))
@@ -522,16 +533,16 @@
   ;; Execute `u.searchParams.set/delete(...)` on URL variable `vname`, syncing `searchParams`, `search`, and `href`.
   (def- eval-url-sp-mut ((toks (vec bi/JTok)) (vname str) (meth str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (match (get-or (jsrealm-vars r1) vname (JUndef))
+      (match (jm-go (jsrealm-vars r1) vname (JUndef))
         ((JObj um)
-         (let ((raw (match (get-or um "searchParams" (JUndef)) ((JObj sm) (js-val-to-str (get-or sm " __sp" (JStr "")))) (_ ""))))
+         (let ((raw (match (jm-go um "searchParams" (JUndef)) ((JObj sm) (js-val-to-str (get-or sm " __sp" (JStr "")))) (_ ""))))
            (with-fuel r1 2 (fx+ 16 (len raw)) lims r2
              (match (d12/urlsp-exec-method raw meth (js-val-to-str (arg av 0)) (js-val-to-str (arg av 1)) (argc av))
                ((res/Err e) (fatal-msg e r2))
                ((res/Ok t4)
                 (let* ((ns (at t4 3)) (nsearch (if (fx> (len ns) 0) (cat "?" ns) ""))
-                       (nhref (d12/url-rebuild-href (js-val-to-str (get-or um "href" (JStr ""))) nsearch (js-val-to-str (get-or um "hash" (JStr "")))))
-                       (um1 (put (put (put um "searchParams" (JObj (map " __sp" (JStr ns)))) "search" (JStr nsearch)) "href" (JStr nhref))))
+                       (nhref (d12/url-rebuild-href (js-val-to-str (jm-go um "href" (JStr ""))) nsearch (js-val-to-str (jm-go um "hash" (JStr "")))))
+                       (um1 (put (put (jm-put um "searchParams" (JObj (map " __sp" (JStr ns)))) "search" (JStr nsearch)) "href" (JStr nhref))))
                   (eval-postfix toks (JUndef) p1 (realm-put r2 vname (JObj um1)) lims depth)))))))
         (_ (fatal-msg (cat (cat "TypeError: " vname) " is not a URL") r1)))))
   ;; Mediated history.pushState(state, title, url) via `js_dom_v11`.
@@ -633,11 +644,11 @@
   (def js-object-assign ((args (list JsVal))) -> (res/Result JsVal str) (d14/v14-object-method-p 2 args (JUndef) as-jobj as-jarr JStr JArr JObj))
   (def- mk-promise-val ((st str) (v JsVal)) -> JsVal (JObj (map " __promise" (JBool t) " __pstatus" (JStr st) " __pval" v)))
   (def js-promise-resolve ((args (list JsVal))) -> (res/Result JsVal str)
-    (let ((v (if (null args) (JUndef) (car args)))) (res/Ok (match v ((JObj om) (if (has om " __promise") v (mk-promise-val "fulfilled" v))) (_ (mk-promise-val "fulfilled" v))))))
+    (let ((v (if (null args) (JUndef) (car args)))) (res/Ok (match v ((JObj om) (if (jm-has om " __promise") v (mk-promise-val "fulfilled" v))) (_ (mk-promise-val "fulfilled" v))))))
   (def js-promise-reject ((args (list JsVal))) -> (res/Result JsVal str) (res/Ok (mk-promise-val "rejected" (if (null args) (JUndef) (car args)))))
   (def- eval-promise-then ((toks (vec bi/JTok)) (pv JsVal) (meth str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (let* ((pc (match (get-or (jsrealm-vars r1) " __pcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
+      (let* ((pc (match (jm-go (jsrealm-vars r1) " __pcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
              (st (match pv ((JObj m) (js-val-to-str (get-or m " __pstatus" (JStr "fulfilled")))) (_ "fulfilled")))
              (val (match pv ((JObj m) (get-or m " __pval" (JUndef))) (_ (JUndef))))
              (cb (if (se? meth "catch") (if (se? st "rejected") (arg av 0) (JUndef)) (if (se? st "fulfilled") (arg av 0) (arg av 1)))))
@@ -645,7 +656,7 @@
           (let ((r2 (realm-put r1 " __pcnt" (JNum (f64 (fx+ pc 1))))))
             (if (not (callable? cb)) (eval-postfix toks (mk-promise-val st val) p1 r2 lims depth)
               (match (call-fn cb (JArr (vec val)) r2 lims (fx+ depth 1))
-                ((StepOk nv _ r3) (eval-postfix toks (match nv ((JObj om) (if (has om " __promise") nv (mk-promise-val "fulfilled" nv))) (_ (mk-promise-val "fulfilled" nv))) p1 r3 lims depth))
+                ((StepOk nv _ r3) (eval-postfix toks (match nv ((JObj om) (if (jm-has om " __promise") nv (mk-promise-val "fulfilled" nv))) (_ (mk-promise-val "fulfilled" nv))) p1 r3 lims depth))
                 ((StepThrow msg r3) (eval-postfix toks (mk-promise-val "rejected" (JStr msg)) p1 r3 lims depth))
                 ((StepCtl _ r3) (eval-postfix toks (mk-promise-val "rejected" (JStr "SyntaxError: illegal break/continue")) p1 r3 lims depth))
                 ((StepFatal err rf) (fatal-msg err rf)))))))))
@@ -655,15 +666,15 @@
       ((fx< (len e) 0) (coll-err-step e r))
       ((d11/limit-error? e) (StepFatal e r))
       (t (StepThrow e r))))
-  (def- coll-slot-valid? ((r JsRealm) (is-m bool) (ck str)) -> bool (and (fx> (len ck) 10) (equal (sub ck 0 10) (if is-m " __coll_m:" " __coll_s:")) (has (jsrealm-vars r) ck)))
+  (def- coll-slot-valid? ((r JsRealm) (is-m bool) (ck str)) -> bool (and (fx> (len ck) 10) (equal (sub ck 0 10) (if is-m " __coll_m:" " __coll_s:")) (jm-has (jsrealm-vars r) ck)))
   (def- coll-typed-key ((v JsVal)) -> str (match v ((JNum x) (cat "n:" (bi/js-num-to-str x))) ((JBool b) (if b "b:1" "b:0")) ((JNull) "0:null") ((JUndef) "u:undef") ((JStr s) (if (bi/js-prop-forbidden? s) s (cat "s:" s))) (_ (cat "o:" (js-val-to-str v)))))
   (def- eval-coll-op ((toks (vec bi/JTok)) (val JsVal) (meth str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (let* ((is-map (match val ((JObj om) (has om " __map")) (_ nil))) (ck (match val ((JObj om) (js-val-to-str (get-or om " __cid" (JStr "")))) (_ ""))))
+      (let* ((is-map (match val ((JObj om) (jm-has om " __map")) (_ nil))) (ck (match val ((JObj om) (js-val-to-str (jm-go om " __cid" (JStr "")))) (_ ""))))
         (if (not (coll-slot-valid? r1 is-map ck)) (throw-te "invalid collection handle" r1)
           (let* ((k0 (arg av 0)) (kw (match k0 ((JStr s) (fxshr (len s) 4)) (_ 0))))
             (with-fuel r1 (fx+ 2 kw) (fx+ 16 (if (and (fx> kw 0) (or (se? meth "set") (se? meth "add"))) (fxshl kw 4) 0)) lims r2
-              (let ((em (match (get-or (jsrealm-vars r2) ck (JObj (map))) ((JObj m) m) (_ (map)))) (ks (coll-typed-key k0)))
+              (let ((em (match (jm-go (jsrealm-vars r2) ck (JObj (map))) ((JObj m) m) (_ (map)))) (ks (coll-typed-key k0)))
                 (if is-map
                   (match (d14/v14-map-op-p em meth ks (arg av 1)) ((res/Err e) (coll-err-step e r2))
                     ((res/Ok t5) (let ((r3 (if (at t5 0) (realm-put r2 ck (JObj (at t5 1))) r2)) (kd (at t5 2)) (ov (at t5 3)))
@@ -676,7 +687,7 @@
              (_ (fx+ 1 (fxshr (val-bytes v) 4)))))
   (def- native-work ((vs (vec JsVal)) (i i64) (end i64) (work i64)) -> i64
     (if (fx>= i end) work (native-work vs (fx+ i 1) end (fx+ work (native-arg-work (at vs i))))))
-  (def- keep-ret ((old (map str JsVal)) (vs (map str JsVal))) -> (map str JsVal) (if (has old " ret") (put vs " ret" (get old " ret")) vs))
+  (def- keep-ret ((old (map str JsVal)) (vs (map str JsVal))) -> (map str JsVal) (if (jm-has old " ret") (jm-put vs " ret" (jm-get old " ret")) vs))
   (def- callable? ((v JsVal)) -> bool (match v ((JFn _ _) t) ((JNative _) t) ((JBudgetNative _) t) (_ nil)))
   (def- call-fn ((fv JsVal) (av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep (call-fn-go fv av r lims depth 0))
   ;; Invoke a native that can reserve against remaining limits before walking nested input.
@@ -702,13 +713,13 @@
              ((res/Err e) (coll-err-step e r0))
              ((res/Ok bt)
               (let* ((old (jsrealm-vars r0)) (args (match av ((JArr xs) xs) (_ (vec))))
-                     (vars (bi/bind-args ps args (JUndef) 0 (del old " ret"))))
+                     (vars (bi/bind-args ps args (JUndef) 0 (jm-del old " ret"))))
                 (match (exec-body bt 0 (realm-vars r0 vars) lims (fx+ depth 32))
                   ((StepOk _ _ r2) (StepOk (JUndef) 0 (realm-vars r2 (keep-ret old (bi/restore-bindings ps old (jsrealm-vars r2))))))
                   ((StepCtl m r2)
                    (let ((vs2 (bi/restore-bindings ps old (jsrealm-vars r2))))
                      (if (se? m "ret")
-                       (StepOk (get-or vs2 " ret" (JUndef)) 0 (realm-vars r2 (keep-ret old (del vs2 " ret"))))
+                       (StepOk (jm-go vs2 " ret" (JUndef)) 0 (realm-vars r2 (keep-ret old (jm-del vs2 " ret"))))
                        (StepThrow "SyntaxError: illegal break/continue" (realm-vars r2 (keep-ret old vs2))))))
                   ((StepThrow m r2) (throw-msg m (realm-vars r2 (keep-ret old (bi/restore-bindings ps old (jsrealm-vars r2))))))
                   (other other))))))))
@@ -798,7 +809,7 @@
   (def- eval-incdec ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let* ((pre (kind-is? (bi/tok-at toks pos) "op")) (nm (if pre (bi/tok-name toks (fx+ pos 1)) (bi/jtok-val (bi/tok-at toks pos))))
            (op (if pre (bi/jtok-val (bi/tok-at toks pos)) (bi/jtok-val (bi/tok-at toks (fx+ pos 1)))))
-           (ov (get-or (jsrealm-vars r) nm (JUndef))))
+           (ov (jm-go (jsrealm-vars r) nm (JUndef))))
       (if (fx= (len nm) 0) (fatal-syn "invalid increment operand" r)
         (with-fuel r (js-to-num-work ov) 0 lims r1
           (let* ((old (js-to-num ov)) (nv (if (se? op "++") (f64+ old 1.0) (f64- old 1.0))))
@@ -817,7 +828,7 @@
         ((and (se? kind "const") (not init?)) (fatal-syn "const requires an initializer" r))
         (t (with-fuel r 1 (fx+ 16 (len nm)) lims r0
              (with-step (if init? (eval-expr toks (fx+ pos 2) r0 lims (fx+ depth 1)) (StepOk (JUndef) (fx+ pos 1) r0)) v p r1
-               (let ((r2 (if (and (not init?) (se? kind "var") (has (jsrealm-vars r1) nm)) r1 (realm-put r1 nm v))))
+               (let ((r2 (if (and (not init?) (se? kind "var") (jm-has (jsrealm-vars r1) nm)) r1 (realm-put r1 nm v))))
                  (cond ((tok-punc? toks p ",") (exec-decl toks (fx+ p 1) r2 lims depth kind))
                        ((or (tok-punc? toks p ";") (tok-punc? toks p "}") (bi/jtok-nl (bi/tok-at toks p)))
                         (StepOk v (bi/skip-semi toks p) r2))
@@ -854,13 +865,13 @@
         ((or (se? vl "let") (se? vl "const") (se? vl "var")) (exec-decl toks (fx+ pos 1) r lims depth vl))
         ((or (se? s1 "+=") (se? s1 "-=") (se? s1 "*=") (se? s1 "/="))
          (with-step (eval-expr toks (fx+ pos 2) r lims (fx+ depth 1)) rhs p1 r1
-           (with-step (apply-binop (get-or (jsrealm-vars r1) vl (JUndef)) (sub s1 0 1) rhs r1 lims) v _ r2
+           (with-step (apply-binop (jm-go (jsrealm-vars r1) vl (JUndef)) (sub s1 0 1) rhs r1 lims) v _ r2
              (StepOk v (bi/skip-semi toks p1) (realm-put r2 vl v)))))
         ((and (se? s1 ".") (not (fx= (len (bi/tok-name toks (fx+ pos 2))) 0))
               (let ((op (bi/tok-sym toks (fx+ pos 3)))) (or (se? op "=") (se? op "+=") (se? op "-=")))
-              (match (get-or (jsrealm-vars r) vl (JUndef)) ((JEl _) nil) (_ t)) (not (se? vl "document")))
+              (match (jm-go (jsrealm-vars r) vl (JUndef)) ((JEl _) nil) (_ t)) (not (se? vl "document")))
          (exec-prop-assign toks pos (fx+ pos 3) t r lims depth))
-        ((and (se? s1 "[") (has (jsrealm-vars r) vl))
+        ((and (se? s1 "[") (jm-has (jsrealm-vars r) vl))
          (let* ((cl (bi/match-close toks (fx+ pos 2) 0)) (op (bi/tok-sym toks cl)))
            (if (or (se? op "=") (se? op "+=") (se? op "-=")) (exec-prop-assign toks pos cl nil r lims depth) nil)))
         (t nil))))
@@ -912,7 +923,7 @@
       (cond ((se? kd "punc") (and (se? vl "(") (bi/arrow-paren? toks pos)))
             ((se? kd "id")
              (or (se? vl "function") (se? vl "typeof") (se? vl "new") (se? (bi/tok-sym toks (fx+ pos 1)) "=>")
-                 (and (bi/vm-global? vl) (not (has (jsrealm-vars r) vl)))))
+                 (and (bi/vm-global? vl) (not (jm-has (jsrealm-vars r) vl)))))
             (t nil))))
   ;; Append one console line via `js_dom_v11`.
   (def- console-push ((r JsRealm) (msg str) (lims lim/BrowserLimits)) -> JsStep
@@ -941,8 +952,8 @@
   ;; Enqueue a bounded `setTimeout(fn, delayMs)` timer in O(1) via `d11/timer-enqueue-ok?`.
   (def- enqueue-timer ((av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
     (with-fuel r (if (fx>= (argc av) 2) (js-to-num-work (arg av 1)) 0) 0 lims r0
-      (let* ((fnv (arg av 0)) (tcnt (match (get-or (jsrealm-vars r0) " tcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
-             (q0 (get-or (jsrealm-vars r0) " timers" (JArr (vec))))
+      (let* ((fnv (arg av 0)) (tcnt (match (jm-go (jsrealm-vars r0) " tcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
+             (q0 (jm-go (jsrealm-vars r0) " timers" (JArr (vec))))
              (d0 (if (fx>= (argc av) 2) (js-to-num (arg av 1)) 0.0))
              (fl (fx- (lim/browserlimits-max-vm-fuel lims) (jsrealm-fuel-used r0))))
         (match (d11/timer-enqueue-ok? (jq-len q0) (lim/browserlimits-max-pending-timers lims) d0 fl)
@@ -955,11 +966,11 @@
   (def- clear-timer ((av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
     (with-fuel r (if (fx>= (argc av) 1) (js-to-num-work (arg av 0)) 0) 0 lims r0
       (let* ((x (if (fx>= (argc av) 1) (js-to-num (arg av 0)) 0.0)) (tid (if (bi/js-small? x) (f64->int x) -1))
-             (q0 (get-or (jsrealm-vars r0) " timers" (JArr (vec)))))
+             (q0 (jm-go (jsrealm-vars r0) " timers" (JArr (vec)))))
         (StepOk (JUndef) 0 (if (or (fx<= tid 0) (fx= (jq-len q0) 0)) r0 (realm-put r0 " timers" (jq-filter-timer (jq-unwind q0 nil) tid (JArr (vec)))))))))
   ;; Enqueue a bounded `queueMicrotask(fn)` callback in O(1).
   (def- enqueue-microtask ((av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
-    (let* ((fnv (arg av 0)) (q0 (get-or (jsrealm-vars r) " microtasks" (JArr (vec)))))
+    (let* ((fnv (arg av 0)) (q0 (jm-go (jsrealm-vars r) " microtasks" (JArr (vec)))))
       (cond ((fx>= (jq-len q0) (d13/V13-MAX-MICROTASKS)) (fatal-lim "queueMicrotask cap (64) exceeded" r))
             ((not (callable? fnv)) (StepOk (JUndef) 0 r))
             (t (with-fuel r 1 32 lims r1 (StepOk (JUndef) 0 (realm-put r1 " microtasks" (jq-push q0 fnv))))))))
@@ -977,10 +988,10 @@
             v _ r2 (eval-postfix toks v p1 r2 lims depth))))))
   (def- eval-create-element ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (let ((cid (match (get-or (jsrealm-vars r1) " cid" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0))))
+      (let ((cid (match (jm-go (jsrealm-vars r1) " cid" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0))))
         (match (d11/core-dom-create (to-core r1) (js-val-to-str (arg av 0)) (fx+ cid 1) lims)
           ((res/Err e) (fatal-msg e r1))
-          ((res/Ok pr) (eval-postfix toks (JEl (car pr)) p1 (from-core (put (jsrealm-vars r1) " cid" (JNum (f64 (fx+ cid 1)))) (cdr pr)) lims depth))))))
+          ((res/Ok pr) (eval-postfix toks (JEl (car pr)) p1 (from-core (jm-put (jsrealm-vars r1) " cid" (JNum (f64 (fx+ cid 1)))) (cdr pr)) lims depth))))))
   (def- eval-document ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let* ((m (bi/tok-name toks (fx+ pos 2))) (args (bi/member-args toks (fx+ pos 3))) (call? (fx>= args 0)))
       (cond
@@ -991,7 +1002,7 @@
         ((and call? (se? m "createElement")) (eval-create-element toks args r lims (fx+ depth 1)))
         ((and call? (se? m "addEventListener"))
          (with-step (eval-args toks args r lims depth nil) av p1 r1 (with-step (doc-listen av r1 lims depth) v _ r2 (StepOk v p1 r2))))
-        (t (eval-postfix toks (get-or (jsrealm-vars r) "document" (JUndef)) (fx+ pos 1) r lims depth)))))
+        (t (eval-postfix toks (jm-go (jsrealm-vars r) "document" (JUndef)) (fx+ pos 1) r lims depth)))))
   ;; Build a cached V13 `fetch()` response object `{ok, status, url, text(), json()}` with pre-charged JSON fuel.
   (def- make-fetch-resp ((canon str) (body str)) -> JsVal
     (JObj (map "ok" (JBool t) "status" (JNum 200.0) "url" (JStr canon)
@@ -1005,7 +1016,7 @@
                                             (if (fx> b heap) (vec (res/Err "ERR_VM_HEAP: fetch().json() heap exceeded") cost 0)
                                               (vec (res/Ok v) cost b))))))))))))
   (def- lookup-fetch-cache ((r JsRealm) (canon str) (raw str)) -> (? str)
-    (match (get-or (jsrealm-vars r) " __fetch_cache" (JNull))
+    (match (jm-go (jsrealm-vars r) " __fetch_cache" (JNull))
       ((JObj cm) (cond ((has cm canon) (js-val-to-str (get cm canon))) ((has cm raw) (js-val-to-str (get cm raw))) (t nil)))
       (_ nil)))
   (def- eval-fetch ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
@@ -1015,10 +1026,10 @@
                (opt (lambda ((k str) (df str)) -> str (if (fx< (argc av) 2) df (match (arg av 1) ((JObj m) (if (has m k) (js-val-to-str (get m k)) df)) (_ df)))))
                (meth-s (funcall opt "method" "GET")) (cred-s (bytes-ascii-downcase (funcall opt "credentials" "omit")))
                (mode-s (bytes-ascii-downcase (funcall opt "mode" "same-origin")))
-               (has-csp? (has (jsrealm-vars r1) " __csp_connect"))
-               (csp-s (if has-csp? (js-val-to-str (get (jsrealm-vars r1) " __csp_connect")) ""))
+               (has-csp? (jm-has (jsrealm-vars r1) " __csp_connect"))
+               (csp-s (if has-csp? (js-val-to-str (jm-get (jsrealm-vars r1) " __csp_connect")) ""))
                (chk (d13/v13-fetch-check has-csp? csp-s (web? r1) (js-realm-url r1) url-s meth-s))
-               (ferr (d11/fetch-opts-err cred-s mode-s meth-s chk (or (web? r1) has-csp? (has (jsrealm-vars r1) " orig")) (js-realm-origin r1))))
+               (ferr (d11/fetch-opts-err cred-s mode-s meth-s chk (or (web? r1) has-csp? (jm-has (jsrealm-vars r1) " orig")) (js-realm-origin r1))))
           (if (not (null ferr)) (fatal-msg ferr r1)
             (let* ((canon (cdr chk)) (cached (lookup-fetch-cache r1 canon url-s)))
               (cond ((not (null cached)) (eval-postfix toks (make-fetch-resp canon cached) p1 r1 lims depth))
@@ -1052,7 +1063,7 @@
                                                "test" (funcall mk nil) "exec" (funcall mk t))) p1 r3 lims depth)))))))))
   (def- eval-new-coll ((toks (vec bi/JTok)) (is-m bool) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (let* ((nid (fx+ 1 (match (get-or (jsrealm-vars r1) " __cseq" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0))))
+      (let* ((nid (fx+ 1 (match (jm-go (jsrealm-vars r1) " __cseq" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0))))
              (a0 (arg av 0)) (xs-n (match a0 ((JArr xs) (len xs)) (_ 0))))
         (if (fx> nid 64) (fatal-lim "collection allocation cap (64) exceeded" r1)
           (with-fuel r1 (fx+ (fx+ 2 xs-n) (match a0 ((JArr _) (fxshr (js-val-bytes-deep a0) 4)) (_ 0))) (fx+ 32 (fx* 32 xs-n)) lims r2
@@ -1101,10 +1112,10 @@
             (let* ((pad-s (match b ((JUndef) " ") (_ (js-val-to-str b))))
                    (nx (js-to-num a)) (ni (cond ((or (not (f64= nx nx)) (f64< nx 0.0)) 0) ((f64> nx 65537.0) 65537) (t (f64->int nx)))))
               (if (fx= (len pad-s) 0) (StepOk (JStr s) 0 r)
-                (match (d15/v15-str-pad s ni pad-s (se? m "padStart")) ((res/Err e) (throw-msg e r)) ((res/Ok o) (StepOk (JStr o) (len o) r))))))
-           ((and (or (se? m "match") (se? m "replace")) (match a ((JObj om) (has om " __rx")) (_ nil)))
+                (match (d14/v15-str-pad s ni pad-s (se? m "padStart")) ((res/Err e) (throw-msg e r)) ((res/Ok o) (StepOk (JStr o) (len o) r))))))
+           ((and (or (se? m "match") (se? m "replace")) (match a ((JObj om) (jm-has om " __rx")) (_ nil)))
             (let ((om (match a ((JObj mm) mm) (_ (map)))))
-              (match (rx/rx-compile (js-val-to-str (get-or om " __rpat" (JStr ""))) (js-val-to-str (get-or om " __rflg" (JStr ""))))
+              (match (rx/rx-compile (js-val-to-str (jm-go om " __rpat" (JStr ""))) (js-val-to-str (jm-go om " __rflg" (JStr ""))))
                 ((res/Err e) (throw-msg e r))
                 ((res/Ok prog)
                  (if (se? m "match")
@@ -1130,8 +1141,8 @@
   (def- eval-prim-method ((toks (vec bi/JTok)) (val JsVal) (meth str) (pos i64) (r JsRealm)
                           (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) args p1 r1
-      (let* ((rx-pre (if (and (or (se? meth "match") (se? meth "replace")) (match (arg args 0) ((JObj om) (has om " __rx")) (_ nil)))
-                       (fx+ 64 (fx* 8 (len (match (arg args 0) ((JObj om) (js-val-to-str (get-or om " __rpat" (JStr "")))) (_ ""))))) 0))
+      (let* ((rx-pre (if (and (or (se? meth "match") (se? meth "replace")) (match (arg args 0) ((JObj om) (jm-has om " __rx")) (_ nil)))
+                       (fx+ 64 (fx* 8 (len (match (arg args 0) ((JObj om) (js-val-to-str (jm-go om " __rpat" (JStr "")))) (_ ""))))) 0))
              (arg-w (fx+ (js-to-num-work (arg args 0)) (js-to-num-work (arg args 1))))
              (pre-work (fx+ (fx+ rx-pre arg-w) (match val ((JStr s) (if (d11/full-scan-method? meth) (fx+ 1 (fxshr (len s) 4)) 1)) (_ 1)))))
         (with-fuel r1 pre-work (if (fx> rx-pre 0) 256 0) lims pre
@@ -1144,7 +1155,7 @@
   (def- eval-var-arr-mut ((toks (vec bi/JTok)) (vname str) (meth str) (pos i64) (r JsRealm)
                           (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
-      (match (get-or (jsrealm-vars r1) vname (JUndef))
+      (match (jm-go (jsrealm-vars r1) vname (JUndef))
         ((JArr xs)
          (let* ((n (len xs)) (pop? (se? meth "pop")) (push? (se? meth "push"))
                 (n1 (cond (push? (fx+ n (argc av))) (pop? (fx- n 1)) (t n))))
@@ -1200,7 +1211,7 @@
           ((and (not member?) (not (fx= ip (fx- op-pos 1)))) (fatal-syn "expected ']' after index" r0))
           ((bi/js-prop-forbidden? (js-val-to-str iv)) (StepFatal "SecurityError: forbidden property assignment" r0))
           (t (with-step (eval-expr toks (fx+ op-pos 1) r0 lims (fx+ depth 1)) rhs p1 r1
-               (let ((cur (get-or (jsrealm-vars r1) nm (JUndef))))
+               (let ((cur (jm-go (jsrealm-vars r1) nm (JUndef))))
                  (if (and (se? nm "window") (se? (js-val-to-str iv) "onload"))
                    (with-step (call-fn rhs (JArr (vec)) r1 lims depth) _v _p r2 (StepOk (JUndef) (bi/skip-semi toks p1) r2))
                    (with-step (if (se? op "=") (StepOk rhs 0 r1)
@@ -1345,7 +1356,7 @@
         ((StepThrow msg r1) (let ((r2 (match (console-push r1 (cat "Uncaught (microtask): " msg) lims) ((StepOk _ _ rx) rx) (_ r1)))) (run-microtask-batch (cdr qs) r2 lims (fx- rem 1) (fx+ ran 1))))
         ((StepCtl _ r1) (run-microtask-batch (cdr qs) r1 lims (fx- rem 1) (fx+ ran 1))) ((StepFatal err _) (res/Err err)))))
   (def- drain-async-loop ((r JsRealm) (lims lim/BrowserLimits) (ticks i64) (fired i64)) -> (res/Result JsRealm str)
-    (let* ((rem (fx- 64 fired)) (mq (get-or (jsrealm-vars r) " microtasks" (JArr (vec)))) (tq (get-or (jsrealm-vars r) " timers" (JArr (vec)))))
+    (let* ((rem (fx- 64 fired)) (mq (jm-go (jsrealm-vars r) " microtasks" (JArr (vec)))) (tq (jm-go (jsrealm-vars r) " timers" (JArr (vec)))))
       (cond ((or (fx>= ticks (d13/V13-MAX-TICKS)) (fx<= rem 0)) (res/Ok (realm-put (realm-put r " timers" (JArr (vec))) " microtasks" (JArr (vec)))))
             ((fx> (jq-len mq) 0) (match (run-microtask-batch (jq-unwind mq nil) (realm-put r " microtasks" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr))))))
             ((fx> (jq-len tq) 0) (let ((tv (apply vec (jq-unwind tq nil)))) (match (run-timer-batch tv (extract-timers tv 0 (len tv) nil) (realm-put r " timers" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr)))))))
@@ -1361,7 +1372,7 @@
       (let* ((it (car qs)) (dl (match it ((JArr e) (f64->int (js-to-num (at e 1)))) (_ 0))))
         (split-due-timers (cdr qs) now-ms (if (fx<= dl now-ms) (cons it due) due) (if (fx<= dl now-ms) keep (jq-push keep it))))))
   (def js-drain-due-timers-v15 ((realm JsRealm) (now-ms i64) (limits lim/BrowserLimits)) -> (res/Result (pair JsRealm i64) str)
-    (let* ((lims (lim/browser-clamp-limits limits)) (tq (get-or (jsrealm-vars realm) " timers" (JArr (vec)))))
+    (let* ((lims (lim/browser-clamp-limits limits)) (tq (jm-go (jsrealm-vars realm) " timers" (JArr (vec)))))
       (if (fx= (jq-len tq) 0) (res/Ok (cons realm 0))
         (let* ((sp (split-due-timers (jq-unwind tq nil) now-ms nil (JArr (vec)))) (due (car sp)) (keep (cdr sp)))
           (if (fx= (len due) 0) (res/Ok (cons realm 0))
@@ -1372,7 +1383,7 @@
       (if (not flush?) (res/Ok (cons last r)) (match (drain-async-loop r lims 0 0) ((res/Err e) (res/Err e)) ((res/Ok r1) (res/Ok (cons last r1)))))
       (match (exec-stmt toks pos r lims 1)
         ((StepOk v p1 r1) (exec-top-go toks p1 r1 v lims flush?))
-        ((StepCtl m r1) (if (se? m "ret") (res/Ok (cons (get-or (jsrealm-vars r1) " ret" (JUndef)) r1)) (res/Err "SyntaxError: illegal break/continue")))
+        ((StepCtl m r1) (if (se? m "ret") (res/Ok (cons (jm-go (jsrealm-vars r1) " ret" (JUndef)) r1)) (res/Err "SyntaxError: illegal break/continue")))
         ((StepThrow msg _r1) (res/Err (cat "Uncaught: " msg)))
         ((StepFatal err _) (res/Err err)))))
   (def- exec-src-core ((src str) (realm JsRealm) (lims lim/BrowserLimits) (flush? bool)) -> (res/Result (pair JsVal JsRealm) str)
@@ -1389,20 +1400,20 @@
     (let* ((tv (cond ((fx> (len target-val) 0) target-val) ((has (jsrealm-dom realm) node-id) (get-or (jsdomnode-attrs (get (jsrealm-dom realm) node-id)) "value" "")) (t "")))
            (ev-obj (JObj (map " __is_ev" (JBool t) "type" (JStr evt-name) "key" (JStr key) "defaultPrevented" (JBool nil) "target" (JObj (map "id" (JStr node-id) "value" (JStr tv)))))))
       (realm-put (realm-put (realm-put realm " __ev_stopped" (JBool nil)) " __ev_prevented" (JBool nil)) " __ev_cur" ev-obj)))
-  (def js-unbind-event-v12 ((realm JsRealm)) -> JsRealm (realm-vars realm (del (jsrealm-vars realm) " __ev_cur")))
+  (def js-unbind-event-v12 ((realm JsRealm)) -> JsRealm (realm-vars realm (jm-del (jsrealm-vars realm) " __ev_cur")))
   (def js-handler-v12? ((src str)) -> bool (d12/ev12-handler? src))
   (def- preserve-ev-flags ((dst JsRealm) (src JsRealm)) -> JsRealm
     (let* ((fu (if (fx> (jsrealm-fuel-used src) (jsrealm-fuel-used dst)) (jsrealm-fuel-used src) (jsrealm-fuel-used dst)))
            (hu (if (fx> (jsrealm-heap-bytes src) (jsrealm-heap-bytes dst)) (jsrealm-heap-bytes src) (jsrealm-heap-bytes dst)))
            (d0 (realm-with-fh dst fu hu))
            (d1 (if (js-event-default-prevented? src) (realm-put d0 " __ev_prevented" (JBool t)) d0)))
-      (if (match (get-or (jsrealm-vars src) " __ev_stopped" (JBool nil)) ((JBool b) b) (_ nil)) (realm-put d1 " __ev_stopped" (JBool t)) d1)))
+      (if (match (jm-go (jsrealm-vars src) " __ev_stopped" (JBool nil)) ((JBool b) b) (_ nil)) (realm-put d1 " __ev_stopped" (JBool t)) d1)))
   (def js-exec-handler-v12-ex ((src str) (r JsRealm) (lims lim/BrowserLimits)) -> (tuple bool JsRealm str)
     (let ((cl (lim/browser-clamp-limits lims)))
       (if (d12/ev12-handler? src)
         (match (exec-src-core (d12/ev12-handler-src src) r cl nil) ((res/Err e) (vec nil r e))
           ((res/Ok pr)
-           (let* ((fnv (car pr)) (r1 (cdr pr)) (ev (get-or (jsrealm-vars r1) " __ev_cur" (JObj (map " __is_ev" (JBool t) "type" (JStr ""))))))
+           (let* ((fnv (car pr)) (r1 (cdr pr)) (ev (jm-go (jsrealm-vars r1) " __ev_cur" (JObj (map " __is_ev" (JBool t) "type" (JStr ""))))))
              (match (call-fn fnv (JArr (vec ev)) r1 cl 0)
                ((StepOk _ _ r2) (vec t r2 ""))
                ((StepCtl m r2) (if (se? m "ret") (vec t r2 "") (vec nil (preserve-ev-flags r1 r2) "SyntaxError: illegal break/continue")))
@@ -1416,13 +1427,13 @@
     (if (null path) (res/Ok r)
       (match (dispatch-loop (get-or (jsrealm-listeners r) (bi/listener-key (car path) evt-name) nil) r lims)
         ((res/Err e) (res/Err e))
-        ((res/Ok r1) (if (match (get-or (jsrealm-vars r1) " __ev_stopped" (JBool nil)) ((JBool b) b) (_ nil)) (res/Ok r1)
+        ((res/Ok r1) (if (match (jm-go (jsrealm-vars r1) " __ev_stopped" (JBool nil)) ((JBool b) b) (_ nil)) (res/Ok r1)
                        (dispatch-path-go (cdr path) evt-name r1 lims))))))
   (def js-listeners-for ((realm JsRealm) (node-id str) (evt-name str)) -> (list str) (get-or (jsrealm-listeners realm) (bi/listener-key node-id evt-name) nil))
-  (def js-event-default-prevented? ((realm JsRealm)) -> bool (match (get-or (jsrealm-vars realm) " __ev_prevented" (JBool nil)) ((JBool b) b) (_ nil)))
+  (def js-event-default-prevented? ((realm JsRealm)) -> bool (match (jm-go (jsrealm-vars realm) " __ev_prevented" (JBool nil)) ((JBool b) b) (_ nil)))
   (def js-dispatch-event-v12 ((realm JsRealm) (node-id str) (evt-name str) (key str) (target-val str) (limits lim/BrowserLimits)) -> (res/Result JsRealm str)
     (let* ((lims (lim/browser-clamp-limits limits)) (r0 (js-bind-event-v12 realm node-id evt-name key target-val))
-           (path (d15/v15-build-bubble-path (d14/v14-dom-build-parents (jsrealm-dom realm)) node-id)))
+           (path (d14/v15-build-bubble-path (d14/v14-dom-build-parents (jsrealm-dom realm)) node-id)))
       (match (dispatch-path-go path evt-name r0 lims) ((res/Err e) (res/Err e)) ((res/Ok r1) (drain-async-loop (js-unbind-event-v12 r1) lims 0 0)))))
   (def js-dispatch-event ((realm JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits)) -> (res/Result JsRealm str) (js-dispatch-event-v12 realm node-id evt-name "" "" limits))
   (def js-apply-storage-effects ((realm JsRealm) (st bstor/BrowserStorage) (top-site u/Origin) (frame-origin u/Origin) (cap-mask i64) (quota i64)) -> (res/Result bstor/BrowserStorage str) (d11/apply-storage-effects-go (jsrealm-effects realm) st top-site frame-origin cap-mask quota))
