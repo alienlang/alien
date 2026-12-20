@@ -170,8 +170,8 @@
         (let ((i i64 pos))
           (while (< (+ i 1) n)
             (put-u64! keys (shl i 3) (load-u64 keys (shl (+ i 1) 3)))
-            (set! i (+ i 1))))
-        (return (- n 1))))
+            (set! i (+ i 1)))
+          (return i))))
 
     ;; T1 Space budgets of os-fs-check-snap-budgets over 12 packed i64: objs, max_objs, used, max_bytes, snap_bytes,
     ;; max_snap_bytes, ordinary_bytes, max_ckpt_bytes, snaps, max_snaps, ckpt_total, ckpt_cap. 0 ok, 13 quota, 1 malformed.
