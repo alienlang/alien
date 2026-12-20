@@ -1,0 +1,398 @@
+;;; tests/audio_rt/plugin_shim_driver.aln -- Pure-Alien Phase 3 Track A3 verification harness:
+;;; CLAP v1.2 loadable `.so` (W1/W3/W5), 64-slot params + fault-injected ring_push_n + hostile streams,
+;;; AUv3 pure-C render helper (mData==NULL, INT64_MIN/MAX clamping, locked & suffix_overflow paths),
+;;; and WASAPI mock COM vtable harness (shared, exclusive, discontinuity flags, validity gate gap).
+;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
+
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-clap-set-off "adsp_clap_set_param_offthread" ((p c-ptr) (pid u32) (val f64)) -> i32)
+(extern-c c-clap-act-mask "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
+(extern-c c-clap-pend-mask "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
+(extern-c c-auv3-clamp "adsp_auv3_clamp_event_time" ((base i64) (off u32) (nf u32) (ev-ts i64)) -> u32)
+
+(extern-c b-clap-open "ps_clap_open" ((so c-str) (out-cnt c-ptr)) -> c-ptr)
+(extern-c b-clap-close "ps_clap_close" ((h c-ptr)) -> void)
+(extern-c b-clap-desc-id "ps_clap_desc_id" ((h c-ptr) (idx u32)) -> c-ptr)
+(extern-c b-clap-create "ps_clap_create" ((h c-ptr) (id c-str)) -> c-ptr)
+(extern-c b-clap-act "ps_clap_activate" ((p c-ptr) (sr f64) (mn u32) (mx u32)) -> i32)
+(extern-c b-clap-deact "ps_clap_deactivate" ((p c-ptr)) -> void)
+(extern-c b-clap-reset "ps_clap_reset" ((p c-ptr)) -> void)
+(extern-c b-clap-destroy "ps_clap_destroy" ((p c-ptr)) -> void)
+(extern-c b-clap-proc-audio "ps_clap_proc_audio"
+          ((p c-ptr) (nf u32) (il c-ptr) (ir c-ptr) (ol c-ptr) (or-b c-ptr) (cm c-ptr) (f64p i32)) -> i32)
+(extern-c b-clap-pinfo "ps_clap_params_info" ((p c-ptr) (slot u32) (oc c-ptr) (oid c-ptr)) -> i32)
+(extern-c b-clap-pget "ps_clap_param_get" ((p c-ptr) (pid u32) (ov c-ptr)) -> i32)
+(extern-c b-clap-pt2v "ps_clap_param_t2v" ((p c-ptr) (pid u32) (txt c-str) (ov c-ptr)) -> i32)
+(extern-c b-clap-flush1 "ps_clap_flush_one" ((p c-ptr) (pid u32) (val f64)) -> void)
+(extern-c b-clap-ms-new "ps_clap_ms_new" () -> c-ptr)
+(extern-c b-clap-save "ps_clap_state_save" ((p c-ptr) (ms c-ptr)) -> i32)
+(extern-c b-clap-load "ps_clap_state_load" ((p c-ptr) (ms c-ptr) (trunc u32)) -> i32)
+(extern-c b-clap-hostile "ps_clap_hostile_io" ((p c-ptr) (mode i32) (is-ld i32)) -> i32)
+(extern-c b-clap-proc-evs "ps_clap_proc_evs"
+          ((p c-ptr) (ol c-ptr) (or-b c-ptr) (kind i32) (cnt u32) (nty u32) (nid i32) (key i32) (vel f64) (pid u32)) -> i32)
+(extern-c b-clap-pause-race "ps_clap_pause_race" ((p c-ptr)) -> i32)
+(extern-c b-set-fail-rp "ps_set_fail_rp" ((on i32)) -> void)
+(extern-c b-create-s64 "ps_create_slots64" () -> c-ptr)
+
+(extern-c b-auv3-new "ps_auv3_new" () -> c-ptr)
+(extern-c b-auv3-free "ps_auv3_free" ((ad c-ptr)) -> void)
+(extern-c b-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
+(extern-c b-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
+(extern-c b-auv3-masks "ps_auv3_masks" ((ad c-ptr) (act c-ptr) (pend c-ptr)) -> void)
+(extern-c b-auv3-render "ps_auv3_render" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (info c-ptr)) -> i32)
+
+(extern-c b-wasapi-new "ps_wasapi_new" () -> c-ptr)
+(extern-c b-wasapi-init "ps_wasapi_init" ((e c-ptr) (bad i32) (wcap i32) (sh u32) (hval u32)) -> i32)
+(extern-c b-wasapi-start "ps_wasapi_start" ((e c-ptr) (sr u32)) -> i32)
+(extern-c b-wasapi-pump "ps_wasapi_pump" ((e c-ptr)) -> i32)
+(extern-c b-wasapi-stop "ps_wasapi_stop" ((e c-ptr)) -> i32)
+(extern-c b-wasapi-destroy "ps_wasapi_destroy" ((e c-ptr)) -> void)
+(extern-c b-wasapi-set "ps_wasapi_set" ((e c-ptr) (fld i32) (val i32)) -> void)
+(extern-c b-wasapi-get "ps_wasapi_get" ((e c-ptr) (o9 c-ptr) (of3 c-ptr)) -> void)
+
+;; Fail-fast assertion returning 0 on pass or printing failure and returning 1.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] plugin_shim_driver: " msg)) 1)))
+
+(def- f64-near ((a f64) (b f64)) -> bool
+  (let ((d (f64- a b))) (and (f64> d -0.000000001) (f64< d 0.000000001))))
+
+(def- f32-finite-bits-p ((u i64)) -> bool
+  (not (fx= (fxand u 2139095040) 2139095040)))
+
+;; Population count of an unsigned 64-bit integer (handles full 0..2^64-1 range via BigInt/i64).
+(def- popcnt-u64-loop ((x int) (acc i64)) -> i64
+  (if (= x 0) acc (popcnt-u64-loop (/ x 2) (fx+ acc (if (= (mod x 2) 1) 1 0)))))
+
+(def- popcnt-u64 ((x int)) -> i64 (popcnt-u64-loop x 0))
+
+;; Check all n float samples in two stereo buffers are finite.
+(def- all-finite-2 ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((and (f32-finite-bits-p (ffi-read-u32 a (fx* i 4))) (f32-finite-bits-p (ffi-read-u32 b (fx* i 4))))
+     (all-finite-2 a b (fx+ i 1) n))
+    (t nil)))
+
+;; Sum of squares across stereo buffers of length n.
+(def- stereo-energy ((a int) (b int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (let ((x (ffi-read-f32 a (fx* i 4))) (y (ffi-read-f32 b (fx* i 4))))
+      (stereo-energy a b (fx+ i 1) n (f64+ acc (f64+ (f64* x x) (f64* y y)))))))
+
+;; W1 16-cycle activate/in-place/data64-reject/deactivate loop.
+(def- w1-cycle-loop ((p int) (bl int) (br int) (cm int) (cyc i64)) -> i64 (!io !ffi)
+  (if (fx>= cyc 16)
+    0
+    (let* ((a-ok (fx= (b-clap-act p 48000.0 1 512) 1))
+           (_ (ffi-memset bl 0 1024)) (_ (ffi-memset br 0 1024))
+           (_ (ffi-write-f32 bl 0 1.0)) (_ (ffi-write-f32 br 0 -1.0))
+           (_ (ffi-write-u64 cm 0 3))
+           (st1 (b-clap-proc-audio p 256 bl br bl br cm 0))
+           (cm1 (ffi-read-u64 cm 0))
+           (v0 (ffi-read-f32 bl 0)) (v1 (ffi-read-f32 br 0))
+           (nz (and (or (f64> v0 0.0) (f64< v0 0.0)) (or (f64> v1 0.0) (f64< v1 0.0))))
+           (st64 (b-clap-proc-audio p 64 bl br bl br cm 1))
+           (_ (b-clap-deact p))
+           (e (chk (and a-ok (fx= st1 1) (= cm1 0) nz (fx= st64 0)) "W1 cycle in-place + data64 reject")))
+      (if (fx= e 0) (w1-cycle-loop p bl br cm (fx+ cyc 1)) 1))))
+
+;; Verify W3 parameter slots 0..5 map to IDs 128..133.
+(def- check-w3-slots ((p int) (cp int) (idp int) (s i64)) -> bool !ffi
+  (if (fx>= s 6)
+    t
+    (let ((ok (fx= (b-clap-pinfo p s cp idp) 1)))
+      (if (and ok (fx= (ffi-read-u32 idp 0) (fx+ 128 s)))
+        (check-w3-slots p cp idp (fx+ s 1))
+        nil))))
+
+;; Push 64 voices in 4 batches of 16 Note-On events.
+(def- push-64-voices ((p int) (ol int) (or-b int) (b i64)) -> bool !ffi
+  (cond
+    ((fx>= b 4) t)
+    ((fx= (b-clap-proc-evs p ol or-b 3 16 0 (fx+ 1000 (fx* b 16)) (fx* b 16) 0.8 0) 1)
+     (push-64-voices p ol or-b (fx+ b 1)))
+    (t nil)))
+
+;; Drain 64 pending note-offs monotonically across 4 chunks.
+(def- drain-4-steps ((p int) (ol int) (or-b int) (step i64) (prev-pop i64)) -> bool !ffi
+  (if (fx>= step 4)
+    t
+    (let* ((st (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0))
+           (cur (popcnt-u64 (c-clap-pend-mask p))))
+      (if (and (fx= st 1) (fx< cur prev-pop))
+        (drain-4-steps p ol or-b (fx+ step 1) cur)
+        nil))))
+
+;; Test A: Real loadable `.so` CLAP plugin (W1 biquad8, W5 freeverb, W3 synth64 + pause race).
+(def- test-clap-so ((so-path str)) -> i64 (!io !ffi)
+  (let* ((cnt-p (c-calloc 1 4)) (id-p (c-calloc 1 4)) (cm-p (c-calloc 1 8)) (dv-p (c-calloc 1 8))
+         (bl (c-calloc 256 4)) (br (c-calloc 256 4)) (il (c-calloc 128 4)) (ir (c-calloc 128 4))
+         (h (b-clap-open so-path cnt-p))
+         (nan-v (f64/ 0.0 0.0))
+         (u64-max 18446744069414584320) ;; computed below as 2^64 - 1
+         (all64 (+ u64-max 4294967295))
+         (e0 (chk (and (not (= h 0)) (fx= (ffi-read-u32 cnt-p 0) 3)) "dlopen CLAP .so + 3 plugins")))
+    (if (not (fx= e0 0))
+      (progn (b-clap-close h) (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p) 1)
+      (let* (;; W1 biquad8
+             (id0 (ffi-read-cstr (b-clap-desc-id h 0) 128))
+             (p1 (b-clap-create h id0))
+             (e1 (chk (and (equal id0 "org.alien.audio_rt.w1_biquad8") (not (= p1 0))
+                           (fx= (b-clap-act p1 nan-v 1 512) 0) (fx= (b-clap-act p1 0.1 1 512) 0)) "W1 create + bad SR reject"))
+             (e2 (if (fx= e1 0) (w1-cycle-loop p1 bl br cm-p 0) 1))
+             (_ (if (not (= p1 0)) (b-clap-destroy p1) 0))
+             ;; W5 freeverb
+             (id2 (ffi-read-cstr (b-clap-desc-id h 2) 128))
+             (p5 (b-clap-create h id2))
+             (ms (b-clap-ms-new))
+             (e3
+               (if (or (= p5 0) (= ms 0))
+                 (progn (if (not (= p5 0)) (b-clap-destroy p5) 0) (c-free ms) (chk (fx= 1 0) "W5 create + mem_stream"))
+                 (let* ((pi5 (b-clap-pinfo p5 0 cnt-p id-p))
+                        (_ (b-clap-flush1 p5 0 0.85))
+                        (g5a (b-clap-pget p5 0 dv-p)) (v5a (ffi-read-f64 dv-p 0))
+                        (sv5 (b-clap-save p5 ms))
+                        (off5 (c-clap-set-off p5 0 0.1))
+                        (tr5 (b-clap-load p5 ms 24))
+                        (g5b (b-clap-pget p5 0 dv-p)) (v5b (ffi-read-f64 dv-p 0))
+                        (tnan (b-clap-pt2v p5 0 "NaN" dv-p))
+                        (tinf (b-clap-pt2v p5 0 "inf" dv-p))
+                        (ld5 (b-clap-load p5 ms 0))
+                        (g5c (b-clap-pget p5 0 dv-p)) (v5c (ffi-read-f64 dv-p 0))
+                        (act5 (b-clap-act p5 48000.0 1 256))
+                        (_ (b-clap-flush1 p5 0 0.85))
+                        (_ (ffi-memset il 0 512)) (_ (ffi-memset ir 0 512))
+                        (_ (ffi-write-f32 il 0 1.0)) (_ (ffi-write-f32 ir 0 1.0))
+                        (pr5 (if (fx= act5 1) (b-clap-proc-audio p5 128 il ir bl br (ffi-null-ptr) 0) -1)))
+                   (if (fx= act5 1) (b-clap-deact p5) 0)
+                   (b-clap-destroy p5) (c-free ms)
+                   (chk (and (equal id2 "org.alien.audio_rt.w5_freeverb") (fx= pi5 1) (fx>= (ffi-read-u32 cnt-p 0) 4)
+                             (fx= g5a 1) (f64-near v5a 0.85) (fx= sv5 1) (fx= off5 1) (fx= tr5 0)
+                             (fx= g5b 1) (f64-near v5b 0.1) (fx= tnan 0) (fx= tinf 0)
+                             (fx= ld5 1) (fx= g5c 1) (f64-near v5c 0.85) (fx= act5 1) (fx= pr5 1))
+                        "W5 flush + state save/trunc/restore + process"))))
+             ;; W3 synth64
+             (id1 (ffi-read-cstr (b-clap-desc-id h 1) 128))
+             (p3 (b-clap-create h id1))
+             (w3-fails
+               (if (= p3 0)
+                 (chk (fx= 1 0) "W3 create")
+                 (let* ((pi3 (b-clap-pinfo p3 0 cnt-p id-p))
+                        (act3 (b-clap-act p3 48000.0 1 128))
+                        (e4 (chk (and (equal id1 "org.alien.audio_rt.w3_synth64") (fx= pi3 1)
+                                      (fx= (ffi-read-u32 cnt-p 0) 6) (check-w3-slots p3 cnt-p id-p 0)
+                                      (fx= act3 1)) "W3 6 params + activate")))
+                   (if (not (fx= act3 1))
+                     (progn (b-clap-destroy p3) (if (fx= e4 0) 1 e4))
+                     (let* (;; Call 1: Note On
+                            (s3-1 (b-clap-proc-evs p3 bl br 1 1 0 100 60 0.9 0))
+                            (e5 (chk (and (fx= s3-1 1) (= (c-clap-act-mask p3) 1) (= (c-clap-pend-mask p3) 0)) "W3 Note On"))
+                            ;; Call 2: 300 automation events
+                            (s3-2 (b-clap-proc-evs p3 bl br 2 300 0 0 0 0.0 128))
+                            (en2 (stereo-energy bl br 0 128 0.0))
+                            (e6 (chk (and (fx= s3-2 1) (= (c-clap-act-mask p3) 1) (= (c-clap-pend-mask p3) 0)
+                                          (f64> en2 0.000001)) "W3 300 auto events keep held note alive"))
+                            ;; Call 3: 300 auto + Note Off at 300; Call 4: drain
+                            (s3-3 (b-clap-proc-evs p3 bl br 4 300 1 100 60 0.0 128))
+                            (pm3 (c-clap-pend-mask p3))
+                            (s3-4 (b-clap-proc-evs p3 bl br 0 0 0 0 0 0.0 0))
+                            (e7 (chk (and (fx= s3-3 1) (= pm3 1) (fx= s3-4 1)
+                                          (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 Note Off @300 + drain"))
+                            ;; Call 5: 64 voices + 10,000-event burst + 4 monotonic drain steps
+                            (p64-ok (push-64-voices p3 bl br 0))
+                            (am64 (c-clap-act-mask p3))
+                            (s10k (b-clap-proc-evs p3 bl br 4 9999 1 1000 36 0.0 129))
+                            (pm64 (c-clap-pend-mask p3))
+                            (dr-ok (drain-4-steps p3 bl br 0 64))
+                            (e8 (chk (and p64-ok (= am64 all64) (fx= s10k 1) (= pm64 all64) dr-ok
+                                          (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 64v + 10k burst + 4-step drain"))
+                            ;; NaN Note On velocity + reset + paused load-before-enter race
+                            (snan (b-clap-proc-evs p3 bl br 1 1 0 200 62 nan-v 0))
+                            (fin-ok (all-finite-2 bl br 0 128))
+                            (_ (b-clap-reset p3))
+                            (am-rst (c-clap-act-mask p3)) (pm-rst (c-clap-pend-mask p3))
+                            (race-st (b-clap-pause-race p3))
+                            (_ (b-clap-destroy p3))
+                            (e9 (chk (and (fx= snan 1) fin-ok (= am-rst 0) (= pm-rst 0) (fx= race-st 0)) "W3 NaN vel + reset + pause race")))
+                       (fx+ e4 (fx+ (fx+ e5 e6) (fx+ e7 (fx+ e8 e9)))))))))
+             (_ (b-clap-close h))
+             (fails (fx+ (fx+ e1 e2) (fx+ e3 w3-fails))))
+        (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p)
+        fails))))
+
+;; Test B: Param slots 32..63 + forced ring_push_n error preserving mask + hostile streams.
+(def- test-clap-slots64 () -> i64 (!io !ffi)
+  (let* ((p (b-create-s64))
+         (dv-p (c-calloc 1 8)) (ol (c-calloc 128 4)) (or-b (c-calloc 128 4)))
+    (if (or (= p 0) (= dv-p 0) (= ol 0) (= or-b 0))
+      (progn (if (not (= p 0)) (b-clap-destroy p) 0) (c-free or-b) (c-free ol) (c-free dv-p)
+             (chk (fx= 1 0) "slots64 alloc/create"))
+      (let ((act (b-clap-act p 48000.0 1 128)))
+        (if (not (fx= act 1))
+          (progn (b-clap-destroy p) (c-free or-b) (c-free ol) (c-free dv-p)
+                 (chk (fx= 1 0) "slots64 activate"))
+          (let* ((s32 (c-clap-set-off p 32 0.11)) (s47 (c-clap-set-off p 47 0.22)) (s63 (c-clap-set-off p 63 0.33))
+                 (g32 (b-clap-pget p 32 dv-p)) (v32 (ffi-read-f64 dv-p 0))
+                 (g47 (b-clap-pget p 47 dv-p)) (v47 (ffi-read-f64 dv-p 0))
+                 (g63 (b-clap-pget p 63 dv-p)) (v63 (ffi-read-f64 dv-p 0))
+                 (e1 (chk (and (fx= s32 1) (fx= s47 1) (fx= s63 1) (fx= g32 1) (fx= g47 1) (fx= g63 1)
+                               (f64-near v32 0.11) (f64-near v47 0.22) (f64-near v63 0.33)) "slots 32/47/63 readback"))
+                 ;; Turn on voices 0 & 1 together in one batch callback (kind=5: nid=1 key=60 & nid=2 key=64)
+                 (on01 (b-clap-proc-evs p ol or-b 5 2 0 1 60 0.8 0))
+                 (e2 (chk (and (fx= on01 1) (= (c-clap-act-mask p) 3)) "voices 0 & 1 active in one batch"))
+                 ;; Fault-inject ring_push_n on Note Off -> bit 0 preserved across 2 more chunks, then drains!
+                 (_ (b-set-fail-rp 1))
+                 (off0 (b-clap-proc-evs p ol or-b 1 1 1 1 60 0.0 0))
+                 (pm0 (c-clap-pend-mask p))
+                 (fk1 (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0)) (pm1 (c-clap-pend-mask p))
+                 (fk2 (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0)) (pm2 (c-clap-pend-mask p))
+                 (_ (b-set-fail-rp 0))
+                 (clr (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0))
+                 (e3 (chk (and (fx= off0 1) (= pm0 1) (fx= fk1 1) (= pm1 1) (fx= fk2 1) (= pm2 1)
+                               (fx= clr 1) (= (c-clap-pend-mask p) 0) (= (c-clap-act-mask p) 2)) "ring_push_n fault mask preservation"))
+                 ;; Hostile streams (mode 0 overshoot, mode 1 INT64_MAX wrap)
+                 (hs0 (b-clap-hostile p 0 0)) (hl0 (b-clap-hostile p 0 1))
+                 (hs1 (b-clap-hostile p 1 0)) (hl1 (b-clap-hostile p 1 1))
+                 (g32b (b-clap-pget p 32 dv-p)) (v32b (ffi-read-f64 dv-p 0))
+                 (e4 (chk (and (fx= hs0 0) (fx= hl0 0) (fx= hs1 0) (fx= hl1 0)
+                               (fx= g32b 1) (f64-near v32b 0.11)) "hostile streams fail closed"))
+                 (_ (b-clap-deact p)) (_ (b-clap-destroy p))
+                 (fails (fx+ (fx+ e1 e2) (fx+ e3 e4))))
+            (c-free or-b) (c-free ol) (c-free dv-p)
+            fails))))))
+
+;; 4x AUv3 deallocate/re-allocate cycle check.
+(def- auv3-realloc-loop ((ad int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn
+      (b-auv3-dealloc ad)
+      (if (fx= (b-auv3-alloc ad 48000 512) 1) (auv3-realloc-loop ad (fx+ i 1)) nil))))
+
+;; Test C: AUv3 pure-C render helper (INT64_MIN/MAX clamp, mData==NULL, 301-ev chain, bad ch1, locked, suffix_overflow).
+(def- test-auv3-render () -> i64 (!io !ffi)
+  (let* ((ad (b-auv3-new))
+         (act-p (c-calloc 1 8)) (pend-p (c-calloc 1 8)) (info (c-calloc 3 4)))
+    (if (or (= ad 0) (= act-p 0) (= pend-p 0) (= info 0))
+      (progn (if (not (= ad 0)) (b-auv3-free ad) 0) (c-free info) (c-free pend-p) (c-free act-p)
+             (chk (fx= 1 0) "auv3 alloc"))
+      (let* ((i64-max 9223372036854775807)
+             (i64-min (- 0 9223372036854775808))
+             (alloc-ok (fx= (b-auv3-alloc ad 48000 512) 1)))
+        (if (not alloc-ok)
+          (progn (b-auv3-free ad) (c-free info) (c-free pend-p) (c-free act-p)
+                 (chk (fx= 1 0) "auv3 init+allocate"))
+          (let* ((e1 (chk (and (fx= (c-auv3-clamp i64-max 128 128 i64-max) 0)
+                               (fx= (c-auv3-clamp (- i64-max 10) 128 128 i64-max) 0)
+                               (fx= (c-auv3-clamp i64-min 128 128 i64-min) 0)
+                               (fx= (c-auv3-clamp i64-min 128 128 (+ i64-min 135)) 7)
+                               (fx= (c-auv3-clamp i64-min 128 128 i64-max) 127)) "auv3 INT64_MIN/MAX clamping"))
+                 (r1 (b-auv3-render ad 1 i64-max 256 info))
+                 (_ (b-auv3-masks ad act-p pend-p))
+                 (e2 (chk (and (fx= r1 0) (fx= (ffi-read-u32 info 0) 1) (fx= (ffi-read-u32 info 4) 1)
+                               (fx= (ffi-read-u32 info 8) 1024) (= (ffi-read-u64 act-p 0) 1)) "auv3 mData==NULL + INT64_MAX"))
+                 (r2 (b-auv3-render ad 2 i64-min 256 info))
+                 (_ (b-auv3-masks ad act-p pend-p))
+                 (p2 (ffi-read-u64 pend-p 0))
+                 (r2r (b-auv3-render ad 6 0 128 info))
+                 (_ (b-auv3-masks ad act-p pend-p))
+                 (p2r (ffi-read-u64 pend-p 0))
+                 (a2r (ffi-read-u64 act-p 0))
+                 (r2d (b-auv3-render ad 0 0 128 info))
+                 (e3 (chk (and (fx= r2 0) (= p2 1) (fx= r2r 0) (= p2r 0) (= a2r 0) (fx= r2d 0))
+                          "auv3 301-ev chain + 1024B reuse drain + host bufs"))
+                 (r3 (b-auv3-render ad 3 0 128 info))
+                 (e4 (chk (and (fx= r3 -50) (fx= (ffi-read-u32 info 0) 0) (fx= (ffi-read-u32 info 8) 0)) "auv3 bad ch1 leaves ch0 NULL"))
+                 (r4 (b-auv3-render ad 4 0 128 info))
+                 (r5a (b-auv3-render ad 1 0 128 info))
+                 (_ (b-auv3-masks ad act-p pend-p))
+                 (a5 (ffi-read-u64 act-p 0))
+                 (r5b (b-auv3-render ad 5 0 128 info))
+                 (_ (b-auv3-masks ad act-p pend-p))
+                 (e5 (chk (and (fx= r4 0) (fx= r5a 0) (= a5 1) (fx= r5b 0) (= (ffi-read-u64 pend-p 0) 1)) "auv3 locked + suffix_overflow"))
+                 (e6 (chk (auv3-realloc-loop ad 0) "auv3 4x realloc"))
+                 (_ (b-auv3-free ad))
+                 (fails (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (fx+ e5 e6)))))
+            (c-free info) (c-free pend-p) (c-free act-p)
+            fails))))))
+
+;; Test D: WASAPI mock COM vtable harness (shared, discontinuity, silent, NULL raw, overrun, release err, validity gap, exclusive).
+(def- test-wasapi () -> i64 (!io !ffi)
+  (let* ((e (b-wasapi-new))
+         (o9 (c-calloc 9 8)) (of3 (c-calloc 3 4)))
+    (if (or (= e 0) (= o9 0) (= of3 0))
+      (progn (c-free of3) (c-free o9) (c-free e) (chk (fx= 1 0) "wasapi alloc"))
+      (let* ((s-ok 0) (s-empty 1) (e-fail -2147467259)
+             ;; Reject incomplete COM vtable
+             (e0 (chk (fx= (b-wasapi-init e 1 0 0 0) 0) "wasapi reject NULL get_current_padding"))
+         ;; Roll back capture & clear active_ctx on render start failure
+         (_ (b-wasapi-set e 0 1))
+         (i-rb (b-wasapi-init e 0 1 0 0)) (st-rb (b-wasapi-start e 48000))
+         (_ (b-wasapi-get e o9 of3)) (_ (b-wasapi-destroy e)) (_ (b-wasapi-set e 0 0))
+         (e1 (chk (and (fx= i-rb 1) (fx= st-rb 0) (= (ffi-read-u64 o9 0) 0) (= (ffi-read-u64 o9 8) 0)) "wasapi failed start rollback"))
+         ;; Shared mode full test sequence
+         (i-sh (b-wasapi-init e 0 1 0 0)) (st-sh (b-wasapi-start e 48000))
+         (_ (b-wasapi-set e 7 1)) (_ (b-wasapi-set e 3 256)) (_ (b-wasapi-set e 4 0)) (_ (b-wasapi-set e 5 1))
+         (p1 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3))
+         (f0 (ffi-read-f32 of3 0))
+         (e2 (chk (and (fx= i-sh 1) (fx= st-sh 1) (fx= p1 s-ok) (= (ffi-read-u64 o9 16) 256)
+                       (= (ffi-read-u64 o9 24) 256) (= (ffi-read-u64 o9 32) 0) (or (f64> f0 0.0) (f64< f0 0.0))) "wasapi clean 256-fr"))
+         ;; 2. Discontinuity flag (1); 3. Silent flag (2); 4. NULL raw buffer
+         (_ (b-wasapi-set e 3 128)) (_ (b-wasapi-set e 4 1)) (_ (b-wasapi-set e 5 1))
+         (p2 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3))
+         (d2 (ffi-read-u64 o9 40)) (g2 (ffi-read-u64 o9 48)) (ld2 (ffi-read-u64 o9 32))
+         (_ (b-wasapi-set e 3 256)) (_ (b-wasapi-set e 4 2)) (_ (b-wasapi-set e 5 1))
+         (p3 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3))
+         (d3 (ffi-read-u64 o9 40))
+         (_ (b-wasapi-set e 3 64)) (_ (b-wasapi-set e 4 0)) (_ (b-wasapi-set e 6 1)) (_ (b-wasapi-set e 5 1))
+         (p4 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3)) (_ (b-wasapi-set e 6 0))
+         (e3 (chk (and (fx= p2 s-ok) (= d2 1) (>= g2 128) (= ld2 128)
+                       (fx= p3 s-ok) (= d3 2)
+                       (fx= p4 s-ok) (= (ffi-read-u64 o9 32) 64) (= (ffi-read-u64 o9 24) 0)) "wasapi disc + silent + NULL raw"))
+         ;; 5. Capture FIFO overrun (10 * 512) & 6. Render release_buffer error
+         (d-pre (ffi-read-u64 o9 40)) (g-pre (ffi-read-u64 o9 48))
+         (_ (b-wasapi-set e 3 512)) (_ (b-wasapi-set e 4 0)) (_ (b-wasapi-set e 5 10))
+         (p5 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3))
+         (d-post (ffi-read-u64 o9 40)) (g-post (ffi-read-u64 o9 48)) (ren-pre (ffi-read-u64 o9 56))
+         (_ (b-wasapi-set e 2 1))
+         (p6 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3)) (_ (b-wasapi-set e 2 0))
+         (sp1 (b-wasapi-stop e)) (_ (b-wasapi-destroy e))
+         (e4 (chk (and (fx= p5 s-ok) (> d-post d-pre) (> g-post g-pre)
+                       (fx= p6 e-fail) (= (ffi-read-u64 o9 56) ren-pre) (fx= sp1 1)) "wasapi overrun + release err"))
+         ;; 6b. has_validity_ch=1: gate gap survives S_EMPTY and zeros frame 0 validity only!
+         (_ (b-wasapi-set e 1 172))
+         (iv (b-wasapi-init e 0 1 0 1)) (stv (b-wasapi-start e 48000))
+         (_ (b-wasapi-set e 3 128)) (_ (b-wasapi-set e 4 0)) (_ (b-wasapi-set e 5 1)) (_ (b-wasapi-set e 2 1))
+         (pv1 (b-wasapi-pump e)) (_ (b-wasapi-set e 2 0))
+         (_ (b-wasapi-set e 1 300))
+         (pv2 (b-wasapi-pump e))
+         (_ (b-wasapi-set e 1 172)) (_ (b-wasapi-set e 3 128)) (_ (b-wasapi-set e 4 0)) (_ (b-wasapi-set e 5 1))
+         (_ (b-wasapi-get e o9 of3)) (gv-pre (ffi-read-u64 o9 48))
+         (pv3 (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3))
+         (sp2 (b-wasapi-stop e)) (_ (b-wasapi-destroy e)) (_ (b-wasapi-set e 1 44))
+         (e5 (chk (and (fx= iv 1) (fx= stv 1) (fx= pv1 e-fail) (fx= pv2 s-empty) (fx= pv3 s-ok)
+                       (= (ffi-read-u64 o9 48) (+ gv-pre 1))
+                       (= (ffi-read-f32 of3 4) 0.0) (= (ffi-read-f32 of3 8) 1.0) (fx= sp2 1)) "wasapi validity gap across S_EMPTY"))
+         ;; Exclusive mode (300 frames full buffer)
+         (iex (b-wasapi-init e 0 0 1 0)) (stex (b-wasapi-start e 48000))
+         (pex (b-wasapi-pump e)) (_ (b-wasapi-get e o9 of3)) (_ (b-wasapi-destroy e))
+         (e6 (chk (and (fx= iex 1) (fx= stex 1) (fx= pex s-ok) (= (ffi-read-u64 o9 16) 300)) "wasapi exclusive 300-fr"))
+         (fails (fx+ (fx+ e0 e1) (fx+ (fx+ e2 e3) (fx+ e4 (fx+ e5 e6))))))
+        (c-free of3) (c-free o9) (c-free e)
+        fails))))
+
+;; Entry point: `<bin> <clap_plugin.so>`.
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (if (fx< (len av) 2)
+      (progn (print-err "usage: plugin_shim_driver <clap_plugin.so>") 2)
+      (let* ((f1 (test-clap-so (nth 1 av)))
+             (f2 (test-clap-slots64))
+             (f3 (test-auv3-render))
+             (f4 (test-wasapi)))
+        (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
+          (progn (print "plugin_shim_test: ALL CHECKS PASSED") 0)
+          1)))))

@@ -27,12 +27,17 @@
 ;; Absolute difference between two f64 numbers.
 (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-;; Locate repo root containing ext/audio_rt/web/adsp_main.mjs.
-(def- find-root ((dir (? str))) -> str !fs-ro
+;; Walk upward from dir looking for ext/audio_rt/web/adsp_main.mjs.
+(def- find-root-up ((dir (? str))) -> str !fs-ro
   (cond
     ((or (null dir) (equal dir "")) ".")
     ((sh/file-p (sh/path-join dir "ext/audio_rt/web/adsp_main.mjs")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root p))))))
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Locate repo root from ALIEN_AUDIO_RT_ROOT or walking upward via find-root-up.
+(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
 
 ;; Build the browser OfflineAudioContext AudioWorklet certification HTML page with __ADSP_MODE__ placeholder.
 (def- cert-html-template () -> str

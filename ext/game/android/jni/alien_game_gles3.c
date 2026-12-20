@@ -120,20 +120,19 @@ void ag_gles3_destroy_cpu(AgGlesRenderer *ren) {
     memset(ren, 0, sizeof(*ren));
 }
 
+/* Freestanding Typed Alien-S leaves from ext/game/native/ag_agdl_s.aln (x86-64-none / aarch64-none). */
+extern int64_t ag_agdl_validate_hdr(const uint8_t *dl_base, int64_t dl_len, uint8_t *out_meta_base, int64_t out_meta_len);
+extern int64_t ag_agdl_cmd_bytes(int64_t hdr);
+
 int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
-    if (!ren || !dl || len < 40u || len > 524288u) return -1;
-    if (rd_u32_le(dl) != 0x4C444741u) return -2; /* "AGDL" */
-    uint32_t ver_flags = rd_u32_le(dl + 4);
-    if ((ver_flags & 65535u) != 1u || ((ver_flags >> 16) & 65535u) != 0u) return -2;
-    uint32_t total = rd_u32_le(dl + 12);
-    if (total < 40u || total > len || (total & 3u) != 0u) return -3;
-    uint32_t cmd_count = rd_u32_le(dl + 8);
-    if (cmd_count > 4096u) cmd_count = 4096u;
-    uint32_t raw_w = rd_u32_le(dl + 16), raw_h = rd_u32_le(dl + 20);
-    if (raw_w == 0u || raw_w > 8192u) raw_w = 1u;
-    if (raw_h == 0u || raw_h > 8192u) raw_h = 1u;
-    float fw = (float)raw_w;
-    float fh = (float)raw_h;
+    if (!ren || !dl) return -1;
+    uint8_t meta[16];
+    int64_t vrc = ag_agdl_validate_hdr(dl, (int64_t)len, meta, 16);
+    if (vrc < 0) return (int)vrc;
+    uint32_t cmd_count = rd_u32_le(meta + 0);
+    uint32_t total = rd_u32_le(meta + 4);
+    float fw = (float)rd_u32_le(meta + 8);
+    float fh = (float)rd_u32_le(meta + 12);
 
     ren->depth_count = 0u; ren->alpha_count = 0u; ren->add_count = 0u;
     ren->last_sfx_id = 0u; ren->enabled = 0.0f;
@@ -145,27 +144,25 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
     for (uint32_t i = 0u; i < cmd_count; i++) {
         if (off + 4u > total) break;
         uint32_t hdr = rd_u32_le(dl + off);
+        int64_t rec64 = ag_agdl_cmd_bytes((int64_t)hdr);
+        if (rec64 <= 0 || off + (uint32_t)rec64 > total) break;
+        uint32_t rec = (uint32_t)rec64;
         uint32_t op = hdr & 255u;
         uint32_t a = (hdr >> 8) & 255u;
         uint32_t b = (hdr >> 16) & 65535u;
         int additive = (a & 1u) != 0u;
 
         if (op == 1u) {
-            if (off + 8u > total) break;
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 4), c);
             ren->clear_r = c[0]; ren->clear_g = c[1]; ren->clear_b = c[2];
-            off += 8u;
         } else if (op == 2u) {
-            if (off + 28u > total) break;
             float x = rd_f32_le(dl + off + 4), y = rd_f32_le(dl + off + 8);
             float w = rd_f32_le(dl + off + 12), h = rd_f32_le(dl + off + 16);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 20), c);
             if (isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) && w >= 0.0f && h >= 0.0f) {
                 push_quad(ren, additive, x, y, x + w, y, x + w, y + h, x, y + h, c, fw, fh);
             }
-            off += 28u;
         } else if (op == 3u) {
-            if (off + 24u > total) break;
             float cx = rd_f32_le(dl + off + 4), cy = rd_f32_le(dl + off + 8);
             float r = rd_f32_le(dl + off + 12);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 16), c);
@@ -173,9 +170,7 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
                 if (r < 1.0f) r = 1.0f;
                 push_disc(ren, additive, cx, cy, r, 12, c, fw, fh);
             }
-            off += 24u;
         } else if (op == 4u) {
-            if (off + 28u > total) break;
             float x0 = rd_f32_le(dl + off + 4), y0 = rd_f32_le(dl + off + 8);
             float x1 = rd_f32_le(dl + off + 12), y1 = rd_f32_le(dl + off + 16);
             float lw = rd_f32_le(dl + off + 20);
@@ -189,25 +184,13 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
                               x1 + nx, y1 + ny, x0 + nx, y0 + ny, c, fw, fh);
                 }
             }
-            off += 28u;
         } else if (op == 5u) {
-            if (off + 32u > total) break;
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 28), c);
             push_tri(ren, additive,
                      rd_f32_le(dl + off + 4), rd_f32_le(dl + off + 8),
                      rd_f32_le(dl + off + 12), rd_f32_le(dl + off + 16),
                      rd_f32_le(dl + off + 20), rd_f32_le(dl + off + 24), c, fw, fh, b);
-            off += 32u;
-        } else if (op == 6u) {
-            if (b > 128u) break;
-            uint32_t rec = 24u + ((b + 3u) & ~3u);
-            if (off + rec > total) break;
-            off += rec;
-        } else if (op == 7u) {
-            if (off + 20u > total) break;
-            off += 20u;
         } else if (op == 8u) {
-            if (off + 28u > total) break;
             float cx = rd_f32_le(dl + off + 4), cy = rd_f32_le(dl + off + 8);
             float ro = rd_f32_le(dl + off + 16);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 20), c);
@@ -223,15 +206,10 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
                 float halo[4] = { c[0], c[1], c[2], c[3] * 0.30f };
                 push_disc(ren, 1, cx, cy, ro, 14, halo, fw, fh);
             }
-            off += 28u;
-        } else if (op == 9u) { if (off + 36u > total) break; off += 36u; }
-        else if (op == 10u) {
-            if (off + 20u > total) break;
+        } else if (op == 10u) {
             if (a > 0u) ren->last_sfx_id = a;
-            off += 20u;
-        } else if (op == 11u) { if (off + 12u > total) break; off += 12u; }
-        else if (op == 12u) { if (off + 20u > total) break; off += 20u; }
-        else break;
+        }
+        off += rec;
     }
     return (int)(ren->depth_count + ren->alpha_count + ren->add_count);
 }
