@@ -243,10 +243,45 @@
                 "tools/scripts/sync-doc-links.aln"))
         (s/ends-with lo ".lean"))))
 
+;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside
+;; bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`,
+;; `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`)
+;; while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components),
+;; and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
+(def- bench-data-doc-p ((p str)) -> bool
+  (let* ((lo (ascii-lower p))
+         (base (path-base lo)))
+    (and (s/starts-with lo "bench/")
+         (not (s/starts-with lo "bench/perf_guard/"))
+         (not (s/starts-with lo "bench/verify/"))
+         (not (s/contains lo "fixture"))
+         (not (s/contains lo "golden"))
+         (not (s/contains lo "oracle"))
+         (not (s/contains lo "pin"))
+         (not (s/contains lo "config"))
+         (not (s/contains lo "/spec/"))
+         (not (s/contains lo "/specs/"))
+         (not (s/contains lo "/schema/"))
+         (or (equal base "readme.md")
+             (s/ends-with base ".svg")
+             (and (s/ends-with base ".json")
+                  (not (s/contains base "spec"))
+                  (not (s/contains base "schema"))
+                  (not (and (s/starts-with lo "bench/ml/") (s/starts-with base "results_")))
+                  (or (equal base "results.json")
+                      (s/ends-with base "_results.json")
+                      (s/ends-with base "_summary.json")
+                      (s/ends-with base "_report.json")
+                      (s/ends-with base "_measurements.json")
+                      (s/contains base "_timings")))))))
+
 ;; True when path p is a code/proof/tooling/config path whose commits require a Reviewed-By: trailer.
+;; Generated bench result/summary/chart/README refreshes (regular 100644 files outside bench/perf_guard/ & bench/verify/)
+;; are exempt from Reviewed-By: while still subject to all hygiene, IP, blob, symlink, and budget-diff checks.
 (def- code-path-p ((p str)) -> bool
   (or (three-llm-path-p p)
-      (starts-with-any-p p (list "lib/" "tools/" "tests/" "examples/" "bench/"))))
+      (starts-with-any-p p (list "lib/" "tools/" "tests/" "examples/"))
+      (and (s/starts-with (ascii-lower p) "bench/") (not (bench-data-doc-p p)))))
 
 ;; ===========================================================================
 ;; Dash, exact-line 2-column README-ICON-TABLE validator, & O(N) OSS leak
@@ -688,10 +723,10 @@
               (fxor amask (at pr 1)) (fxor pmask (at pr 2)))))))))
 
 ;; Validates git Reviewed-By: trailer records (RS-separated `%(trailers:key=Reviewed-By,separator=%x1e)`).
-;; On 3-LLM paths, strictly requires ALL THREE designated panel families (`gemini-4-neon`, `claude-opus-5-5`,
-;; and `gpt-6.2-sol` or OpenAI frontier sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`).
+;; On 3-LLM paths or explicit `--require-3-llm` (`need-3`), strictly requires ALL THREE designated panel families
+;; (`gemini-4-neon`, `claude-opus-5-5`, and `gpt-6.2-sol` or OpenAI sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`).
 (def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str
-  (if (not any-code)
+  (if (and (not any-code) (not need-3))
     ""
     (let* ((res (eval-review-trailers-loop (split-byte-loop trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
            (ok (at res 0))
@@ -746,8 +781,8 @@
                    (del-n (parse-nonneg s-del))
                    (is-bin (and (equal s-add "-") (equal s-del "-")))
                    (is-frz (frozen-convertible-non-aln-p path))
-                   (errs1 (if (and is-bin (or is-frz (text-source-p path)))
-                            (cons (cat "binary-classified diff forbidden on source/doc path: " path) errs)
+                   (errs1 (if (and is-bin (or is-frz (text-source-p path) (bench-data-doc-p path)))
+                            (cons (cat "binary-classified diff forbidden on source/doc/bench-data path: " path) errs)
                             errs))
                    (delta (if (and is-frz (fx>= add-n 0) (fx>= del-n 0)) (fx- add-n del-n) 0))
                    (bkt (if is-frz (frozen-bucket path) ""))
@@ -888,12 +923,65 @@
       (filter-fmt-aln (cdr paths)
         (if (and (s/ends-with p ".aln") (not (generated-aln-p p))) (cons p acc) acc)))))
 
-;; True when any path in paths ends with ".md" (case-insensitive).
-(def- any-md-p ((paths (list str))) -> bool
+;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
+(def- utf8-cont-p ((b i64)) -> bool
+  (and (fx>= b 128) (fx<= b 191)))
+
+;; Strict O(N) RFC 3629 UTF-8 + printable-text validator: rejects NUL bytes, non-printing ASCII control chars
+;; (other than \t, \n, \r), DEL (0x7F), lone continuations, overlongs, UTF-16 surrogates, >U+10FFFF, & truncated UTF-8.
+(def- valid-utf8-text-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b0 (at s i)))
+      (cond
+        ((fx< b0 128)
+         (if (or (fx= b0 9) (fx= b0 10) (fx= b0 13) (and (fx>= b0 32) (fx<= b0 126)))
+           (valid-utf8-text-loop s (fx+ i 1) n)
+           nil))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (and (fx< (fx+ i 1) n) (utf8-cont-p (at s (fx+ i 1))))
+           (valid-utf8-text-loop s (fx+ i 2) n)
+           nil))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (fx>= (fx+ i 2) n)
+           nil
+           (let ((b1 (at s (fx+ i 1)))
+                 (b2 (at s (fx+ i 2))))
+             (if (and (utf8-cont-p b2)
+                      (cond
+                        ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                        ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                        (t (utf8-cont-p b1))))
+               (valid-utf8-text-loop s (fx+ i 3) n)
+               nil))))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (fx>= (fx+ i 3) n)
+           nil
+           (let ((b1 (at s (fx+ i 1)))
+                 (b2 (at s (fx+ i 2)))
+                 (b3 (at s (fx+ i 3))))
+             (if (and (utf8-cont-p b2) (utf8-cont-p b3)
+                      (cond
+                        ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                        ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                        (t (utf8-cont-p b1))))
+               (valid-utf8-text-loop s (fx+ i 4) n)
+               nil))))
+        (t nil)))))
+
+;; True when blob s is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8).
+(def- valid-utf8-text-p ((s str)) -> bool
+  (valid-utf8-text-loop s 0 (len s)))
+
+;; True when any path in paths ends with ".md" (case-insensitive) or is an exempt bench data/doc artifact (so JSON-only
+;; refreshes like bench/browser/results.json still trigger trusted `sync-doc-links --check`!).
+(def- any-doc-sync-trigger-p ((paths (list str))) -> bool
   (cond
     ((null paths) nil)
-    ((s/ends-with (ascii-lower (car paths)) ".md") t)
-    (t (any-md-p (cdr paths)))))
+    ((or (s/ends-with (ascii-lower (car paths)) ".md")
+         (bench-data-doc-p (car paths)))
+     t)
+    (t (any-doc-sync-trigger-p (cdr paths)))))
 
 ;; True when any path in paths equals target.
 (def- contains-str-p ((paths (list str)) (target str)) -> bool
@@ -902,14 +990,40 @@
     ((equal (car paths) target) t)
     (t (contains-str-p (cdr paths) target))))
 
-;; Inspects commit files for one commit sha: returns #(any-code need-3).
-(def- classify-commit-paths ((paths (list str)) (any-c bool) (need-3 bool)) -> (vec bool)
-  (if (null paths)
-    (vec any-c need-3)
-    (let ((p (car paths)))
-      (classify-commit-paths (cdr paths)
-        (or any-c (code-path-p p))
-        (or need-3 (three-llm-path-p p))))))
+;; True when git diff-tree --raw modes (old-mode, new-mode) represent a plain non-executable regular file (`100644`
+;; added/modified/deleted) with zero symlink (`120000`), executable (`100755`), or gitlink (`160000`) changes.
+(def- regular-data-mode-p ((old-m str) (new-m str)) -> bool
+  (and (or (equal old-m "000000") (equal old-m "100644"))
+       (or (equal new-m "000000") (equal new-m "100644"))))
+
+;; Parses NUL-delimited `git diff-tree --raw --full-index --no-renames -r -z` pairs
+;; (`:<old_mode> <new_mode> <old_40hex> <new_40hex> <st>\0<path>\0`) into `#(live-paths any-code need-3 bench-pairs)`
+;; while rejecting any non-100644 mode change from the bench data/doc exemption and collecting `(path . new-sha)` pairs
+;; for full-blob NUL verification on every exempt bench data/doc artifact.
+(def- parse-raw-commit-z ((recs (list str)) (live (list str)) (any-c bool) (need-3 bool) (bpairs (list any))) -> (vec any)
+  (cond
+    ((or (null recs) (null (cdr recs))) (vec (reverse live) any-c need-3 (reverse bpairs)))
+    (t
+     (let* ((meta (car recs))
+            (p (car (cdr recs)))
+            (rest (cdr (cdr recs)))
+            (ml (len meta))
+            (ok-hdr (and (fx>= ml 15) (fx= (at meta 0) 58)))
+            (old-m (if ok-hdr (sub meta 1 7) ""))
+            (new-m (if ok-hdr (sub meta 8 14) ""))
+            (is-del (equal new-m "000000"))
+            (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m)))
+            (is-bd (bench-data-doc-p p))
+            (p-code (or (code-path-p p) (and (not mode-ok) is-bd)))
+            (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1))
+            (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
+            (new-sha (if (and (fx> sp4 (fx+ sp3 1)) (not is-del)) (sub meta (fx+ sp3 1) sp4) ""))
+            (bp1 (if (and is-bd (not is-del) (equal new-m "100644")) (cons (cons p new-sha) bpairs) bpairs)))
+       (parse-raw-commit-z rest
+         (if is-del live (cons p live))
+         (or any-c p-code)
+         (or need-3 (three-llm-path-p p))
+         bp1)))))
 
 ;; ===========================================================================
 ;; Batched `--literal-pathspecs` mode/SHA lookup & SHA-verified cat-file --batch
@@ -1017,6 +1131,7 @@
            (need (and (not is-sym) (has shas p)
                       (or (fx> (file-loc-cap p) 0)
                           (and (s/ends-with p ".aln") (not (generated-aln-p p)))
+                          (bench-data-doc-p p)
                           (equal p "README.md")))))
       (collect-needed-blob-pairs (cdr paths) modes shas (if need (cons (cons p (get shas p)) acc) acc)))))
 
@@ -1030,11 +1145,12 @@
         (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map))
         (map)))))
 
-;; True when path p must be a regular Git file (never a symlink `120000`): source, frozen non-.aln, docs, or perf_guard!
+;; True when path p must be a regular Git file (never a symlink `120000`): source, frozen non-.aln, docs, perf_guard, or bench data!
 (def- symlink-forbidden-p ((p str)) -> bool
   (or (s/ends-with p ".aln")
       (frozen-convertible-non-aln-p p)
-      (s/starts-with p "bench/perf_guard/")
+      (s/starts-with (ascii-lower p) "bench/perf_guard/")
+      (bench-data-doc-p p)
       (s/ends-with (ascii-lower p) ".md")))
 
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!):
@@ -1063,8 +1179,15 @@
                  (if (has blobs p)
                    (check-readme-tables (s/split-lines (get blobs p)) e3)
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3))
-                 e3)))
-      (check-blob-paths-loop head-sha (cdr paths) modes blobs e4))))
+                 e3))
+           (e5 (if (and (bench-data-doc-p p) has-m (not is-sym))
+                 (if (has blobs p)
+                   (if (not (valid-utf8-text-p (get blobs p)))
+                     (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4)
+                     e4)
+                   (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4))
+                 e4)))
+      (check-blob-paths-loop head-sha (cdr paths) modes blobs e5))))
 
 ;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`)
 ;; at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
@@ -1183,9 +1306,42 @@
           (cons (cat "binary blob introduced in outgoing commit " sha ": " p) errs)
           errs)))))
 
+;; Rejects binary-classified diffs on exempt bench JSON/SVG/README or text source/doc paths inside one outgoing commit.
+(def- check-commit-binary-z ((sha str) (recs (list str)) (errs (list str))) -> (list str)
+  (if (null recs)
+    errs
+    (let ((ln (car recs)))
+      (if (fx= (len ln) 0)
+        (check-commit-binary-z sha (cdr recs) errs)
+        (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9))
+               (t2 (if (fx>= t1 0) (bytes-find-byte-in ln (fx+ t1 1) (len ln) 9) -1)))
+          (if (fx< t2 0)
+            (check-commit-binary-z sha (cdr recs) errs)
+            (let* ((s-add (sub ln 0 t1))
+                   (s-del (sub ln (fx+ t1 1) t2))
+                   (path (sub ln (fx+ t2 1) (len ln)))
+                   (is-bin (and (equal s-add "-") (equal s-del "-")))
+                   (e1 (if (and is-bin (or (text-source-p path) (bench-data-doc-p path) (frozen-convertible-non-aln-p path)))
+                         (cons (cat "binary-classified diff in outgoing commit " sha " on text/data path: " path) errs)
+                         errs)))
+              (check-commit-binary-z sha (cdr recs) e1))))))))
+
+;; Verifies EVERY exempt bench data/doc blob in `pairs` (`(path . sha)`) from preloaded `blobs` map is strictly valid
+;; printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8 across the entire blob), failing closed.
+(def- check-blobs-nul-loop ((ctx str) (pairs (list any)) (blobs any) (errs (list str))) -> (list str)
+  (if (null pairs)
+    errs
+    (let* ((p (car (car pairs)))
+           (e1 (if (has blobs p)
+                 (if (not (valid-utf8-text-p (get blobs p)))
+                   (cons (cat "binary/non-UTF-8/control byte in " ctx " on exempt bench data/doc blob: " p) errs)
+                   errs)
+                 (cons (cat "cannot read git blob in " ctx " for text/UTF-8 check: " p) errs))))
+      (check-blobs-nul-loop ctx (cdr pairs) blobs e1))))
+
 ;; Validates EVERY introduced commit in `<base>..<head>` (including merges!):
-;; fails closed on git errors, rejects intermediate binary blobs AND intermediate STRICT_IP_HITS leaks
-;; (`--text`, immune to .gitattributes), and enforces strict designated-panel / allowlisted git Reviewed-By: trailers.
+;; fails closed on git errors, rejects intermediate binary blobs, binary/NUL-bearing text/bench-data blobs (full blob
+;; scan via `git cat-file --batch`, catching late NULs beyond 8 KiB!), AND intermediate STRICT_IP_HITS leaks.
 (def- check-commits-history ((shas (list str)) (skip-review bool) (force-3 bool)
                              (pats (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (null shas)
@@ -1195,24 +1351,31 @@
         (check-commits-history (cdr shas) skip-review force-3 pats errs)
         (let* ((r1 (sh/exec-cmd
                      (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
-                           "--no-commit-id" "--no-renames" "--name-status" "-r" "-z" "--root" sha) ""))
+                           "--no-commit-id" "--no-renames" "--raw" "--full-index" "-r" "-z" "--root" sha) ""))
                (r2 (sh/exec-cmd
                      (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) ""))
                (r3 (sh/exec-cmd
                      (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent" "-p" "--text"
                            "--no-commit-id" "--no-ext-diff" "--no-textconv" "--no-renames"
-                           "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) "")))
-          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+                           "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) ""))
+               (r4 (sh/exec-cmd
+                     (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
+                           "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
+          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                  (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
             (check-commits-history (cdr shas) skip-review force-3 pats
               (cons (cat "failed to inspect outgoing commit " sha) errs))
-            (let* ((ns (parse-name-status-z (split-nul (at r1 1)) nil nil nil nil))
-                   (live (at ns 0))
-                   (touched (at ns 3))
-                   (e1 (check-commit-blobs sha live errs))
+            (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil))
+                   (live (at rc 0))
+                   (bpairs (at rc 3))
+                   (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
+                   (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
+                         (check-commit-blobs sha live errs)))
+                   (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
-                   (cls (classify-commit-paths touched nil nil))
-                   (need-3 (or force-3 (at cls 1)))
-                   (tmsg (if skip-review "" (check-review-trailer sha (at r2 1) (at cls 0) need-3)))
+                   (need-3 (or force-3 (at rc 2)))
+                   (any-code (or force-3 (at rc 1)))
+                   (tmsg (if (and skip-review (not force-3)) "" (check-review-trailer sha (at r2 1) any-code need-3)))
                    (e2 (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b)))
               (check-commits-history (cdr shas) skip-review force-3 pats e2))))))))
 
@@ -1284,7 +1447,7 @@
          (e2 (if (contains-str-p del-paths bud)
                (cons (cat "forbidden deletion of " bud) e1)
                e1))
-         (need-docs (any-md-p all-paths))
+         (need-docs (any-doc-sync-trigger-p all-paths))
          (need-budget (and (not (contains-str-p del-paths bud))
                            (or (contains-str-p all-paths bud) budget-changed))))
     (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget e2)))
@@ -1478,6 +1641,96 @@
     (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print (cat "  [FAIL] " msg)) (fx+ fails 1))))
 
+;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test err).
+;; Rejects conflicting `--require-3-llm` + `--skip-review-trailer` flags fail-closed.
+(def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool)
+                 (req-3 bool) (skip-rev bool) (st bool)) -> (vec any)
+  (cond
+    ((null args)
+     (if (and req-3 skip-rev)
+       (vec nil base head tr-ref staged req-ff req-3 skip-rev st
+            "conflicting flags: --require-3-llm cannot be combined with --skip-review-trailer")
+       (vec t base head tr-ref staged req-ff req-3 skip-rev st "")))
+    ((and (equal (car args) "--base") (pairp (cdr args)))
+     (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st))
+    ((and (equal (car args) "--head") (pairp (cdr args)))
+     (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st))
+    ((and (equal (car args) "--trusted-ref") (pairp (cdr args)))
+     (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st))
+    ((equal (car args) "--staged")
+     (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st))
+    ((equal (car args) "--require-ff")
+     (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st))
+    ((equal (car args) "--require-3-llm")
+     (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st))
+    ((equal (car args) "--skip-review-trailer")
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st))
+    ((equal (car args) "--self-test")
+     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t))
+    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st (cat "unknown or incomplete argument: " (car args))))))
+
+;; Verifies positive-allowlist bench data/doc exemption, mode-change gating, UTF-8 text checks, & --require-3-llm.
+(def- st-chk-bench-exempt ((fails i64)) -> i64 !io
+  (let* ((raw-ok (parse-raw-commit-z (list ":100644 100644 0000 1111 M" "bench/sysid/results.json") nil nil nil nil))
+         (raw-sym (parse-raw-commit-z (list ":100644 120000 0000 1111 T" "bench/sysid/results.json") nil nil nil nil))
+         (raw-exe (parse-raw-commit-z (list ":100644 100755 0000 1111 M" "bench/sysid/results.json") nil nil nil nil))
+         (pad8k (s/repeat "a" 9000))
+         (late-nul (cat pad8k (s/hex-to-bytes "00") "z"))
+         (bad-utf8 (cat "{\"x\":\"" (s/hex-to-bytes "fffe") "\"}"))
+         (bad-ctl (cat "{\"x\":\"" (s/hex-to-bytes "01") "\"}"))
+         (nul-m (put (map) "bench/sysid/results.json" late-nul))
+         (u8-m (put (map) "bench/sysid/results.json" bad-utf8))
+         (ctl-m (put (map) "bench/sysid/results.json" bad-ctl))
+         (ok-m (put (map) "bench/sysid/results.json" pad8k)))
+    (st-chk (and (not (code-path-p "bench/results.json"))
+                 (not (code-path-p "bench/sysid/results.json"))
+                 (not (code-path-p "bench/ml/results.json"))
+                 (not (code-path-p "bench/specfn/results.json"))
+                 (not (code-path-p "bench/jsonschema/results.json"))
+                 (not (code-path-p "bench/stdlib_summary.json"))
+                 (not (code-path-p "bench/touch/iteration_timings_ios.json"))
+                 (not (code-path-p "bench/touch/head_to_head_report.json"))
+                 (not (code-path-p "bench/ml_mobile/w7_kernel_measurements.json"))
+                 (not (code-path-p "bench/sysid/README.md"))
+                 (not (code-path-p "bench/charts/x.svg"))
+                 (code-path-p "bench/SPEC.md")
+                 (code-path-p "bench/alien_os/metal_boot_gif_meta.json")
+                 (code-path-p "bench/foo/results_config.json")
+                 (code-path-p "bench/x/oracle_summary.json")
+                 (code-path-p "bench/x/fixtures/results.json")
+                 (code-path-p "bench/x/spec/results.json")
+                 (code-path-p "bench/json_web/goldens.json")
+                 (code-path-p "bench/xlang/results_goldens.json")
+                 (code-path-p "bench/browser/results_fixtures.json")
+                 (code-path-p "bench/ml/results_a100_w4a16_llama3_8b_oss.json")
+                 (code-path-p "bench/ml/results_msl_4gpu_70b_grpo_oss.json")
+                 (code-path-p "bench/ml_mobile/models.json")
+                 (code-path-p "bench/ml_mobile/corpus.json")
+                 (code-path-p "bench/browser/macos/v18_fixtures.json")
+                 (code-path-p "bench/node/package.json")
+                 (code-path-p "bench/perf_guard/budgets.json")
+                 (code-path-p "bench/perf_guard/README.md")
+                 (code-path-p "bench/PERF_GUARD/results.json")
+                 (code-path-p "bench/verify/results.json")
+                 (code-path-p "bench/sysid/sysid.aln")
+                 (symlink-forbidden-p "bench/sysid/results.json")
+                 (pairp (check-commit-binary-z "abc" (list (cat "-\t-\tbench/sysid/results.json")) nil))
+                 (pairp (check-commit-binary-z "abc" (list (cat "-\t-\tbench/charts/x.svg")) nil))
+                 (pairp (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) nul-m nil))
+                 (pairp (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) u8-m nil))
+                 (pairp (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) ctl-m nil))
+                 (null (check-blobs-nul-loop "test" (list (cons "bench/sysid/results.json" "1111")) ok-m nil))
+                 (valid-utf8-text-p (cat "hello\t\n\r" (s/hex-to-bytes "c3a9e282acf09f9a80")))
+                 (any-doc-sync-trigger-p (list "bench/browser/results.json"))
+                 (not (any-doc-sync-trigger-p (list "src/a.aln")))
+                 (not (at raw-ok 1))
+                 (at raw-sym 1)
+                 (at raw-exe 1)
+                 (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil) 0))
+                 (fx> (len (check-review-trailer "a" "" nil t)) 0))
+            "bench data/doc exemption allowlists generated text outputs (100644, zero NULs), gates oracles/fixtures/modes, & honors --require-3-llm"
+            fails)))
+
 ;; Runs pure unit self-tests covering all classifiers, O(N) home scanner, 2-col README check, SHA batching, & trailers.
 (def- run-self-test () -> i64 !io
   (let* ((em (s/hex-to-bytes "e28094"))
@@ -1585,7 +1838,8 @@
                           (three-llm-path-p "tools/scripts/check_pre_push.aln")
                           (three-llm-path-p "Makefile"))
                      "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, gate, proofs, & Makefile" f6))
-         (f8 (st-chk (and (equal (check-review-trailer "a" "" nil nil) "")
+         (f8 (st-chk-bench-exempt
+               (st-chk (and (equal (check-review-trailer "a" "" nil nil) "")
                           (fx> (len (check-review-trailer "a" "" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-1.0-pro, claude-2, gpt-3.5-turbo (0C/0H/0M)" t t)) 0)
@@ -1599,36 +1853,13 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.3-astra (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
-                     "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
+                     "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7))))
     (print (if (fx= f8 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f8) " FAILED")))
     f8))
 
 ;; ===========================================================================
 ;; CLI entry point
 ;; ===========================================================================
-
-;; Parses CLI arguments into #(ok base head trusted-ref staged req-ff req-3 skip-rev self-test err).
-(def- parse-cli ((args (list str)) (base str) (head str) (tr-ref str) (staged bool) (req-ff bool)
-                 (req-3 bool) (skip-rev bool) (st bool)) -> (vec any)
-  (cond
-    ((null args) (vec t base head tr-ref staged req-ff req-3 skip-rev st ""))
-    ((and (equal (car args) "--base") (pairp (cdr args)))
-     (parse-cli (cddr args) (cadr args) head tr-ref staged req-ff req-3 skip-rev st))
-    ((and (equal (car args) "--head") (pairp (cdr args)))
-     (parse-cli (cddr args) base (cadr args) tr-ref staged req-ff req-3 skip-rev st))
-    ((and (equal (car args) "--trusted-ref") (pairp (cdr args)))
-     (parse-cli (cddr args) base head (cadr args) staged req-ff req-3 skip-rev st))
-    ((equal (car args) "--staged")
-     (parse-cli (cdr args) base head tr-ref t req-ff req-3 skip-rev st))
-    ((equal (car args) "--require-ff")
-     (parse-cli (cdr args) base head tr-ref staged t req-3 skip-rev st))
-    ((equal (car args) "--require-3-llm")
-     (parse-cli (cdr args) base head tr-ref staged req-ff t skip-rev st))
-    ((equal (car args) "--skip-review-trailer")
-     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 t st))
-    ((equal (car args) "--self-test")
-     (parse-cli (cdr args) base head tr-ref staged req-ff req-3 skip-rev t))
-    (t (vec nil base head tr-ref staged req-ff req-3 skip-rev st (cat "unknown or incomplete argument: " (car args))))))
 
 ;; Main CLI entry point for check_pre_push.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
