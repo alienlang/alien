@@ -1706,6 +1706,114 @@
   (m1h-chk-opt-budget-fallback)
   0)
 
+;; 1D DCT basis weight for u=7: round(11 * cos((2k+1)*7*pi/16)) for k in 0..7.
+(def- dct-w7 ((k i64)) -> i64
+  (cond ((fx= k 0) 2) ((fx= k 1) -6) ((fx= k 2) 9) ((fx= k 3) -11)
+        ((fx= k 4) 11) ((fx= k 5) -9) ((fx= k 6) 6) (t -2)))
+
+;; Fills a 512x512 Gray8 raster with alternating constant blocks (pure EOB) and (7,7) DCT-basis blocks (3x ZRL 0xF0/block).
+(def- fill-eob-zrl! ((buf !u8-vec) (y i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y 512) buf)
+    ((fx>= x 512) (fill-eob-zrl! buf (fx+ y 1) 0))
+    (t
+     (let* ((bx (fxshr x 3))
+            (by (fxshr y 3))
+            (v (if (fx= (fxand (fx+ bx by) 1) 0)
+                 128
+                 (fx+ 128 (fx* (dct-w7 (fxand x 7)) (dct-w7 (fxand y 7)))))))
+       (fill-eob-zrl! (u8-vec-set buf (fx+ (fxshl y 9) x) v) y (fx+ x 1))))))
+
+;; Returns true iff the JPEG's AC DHT segment (tc-th = 0x10) contains symbol target (e.g. 240 = ZRL 0xF0).
+(def- dht-ac-has-sym? ((bs str) (pos i64) (target i64)) -> bool
+  (let ((n (len bs)))
+    (cond
+      ((fx>= (fx+ pos 4) n) nil)
+      ((not (fx= (byte bs pos) 255)) nil)
+      (t
+       (let ((m (byte bs (fx+ pos 1))))
+         (cond
+           ((or (fx= m 216) (fx= m 217)) (dht-ac-has-sym? bs (fx+ pos 2) target))
+           ((fx= m 218) nil)
+           (t
+            (let ((seg (fxor (fxshl (byte bs (fx+ pos 2)) 8) (byte bs (fx+ pos 3)))))
+              (if (and (fx= m 196) (fx> seg 19) (fx= (byte bs (fx+ pos 4)) 16))
+                (let ((hv0 (fx+ pos 21)) (hve (fx+ pos (fx+ 2 seg))))
+                  (if (fx>= (bytes-find-byte-in bs hv0 hve target) 0)
+                    t
+                    (dht-ac-has-sym? bs (fx+ pos (fx+ 2 seg)) target)))
+                (dht-ac-has-sym? bs (fx+ pos (fx+ 2 seg)) target))))))))))
+
+;; Verifies exact-bitcount opt output sizing, Q100 token-buffer growth, EOB/ZRL parity, tok-lim cap, and 6144B/18432B etab.
+(def- test-opt-sizing-regressions () -> i64
+  (let* ((zz (fdct/zz-to-nat-vec))
+         (q0 (je/jpeg-enc-build-dqt (vec 16 11 10 16 24 40 51 61 12 12 14 19 26 58 60 55
+                                         14 13 16 24 40 57 69 56 14 17 22 29 51 87 80 62
+                                         18 22 37 56 68 109 103 77 24 35 55 64 81 104 113 92
+                                         49 64 78 87 103 121 120 101 72 92 95 98 112 100 103 99) 75))
+         (et-opt (fdct/build-r5-enc-tab-u8 q0 q0 3 zz (u8-vec-make 0 0)))
+         (et-fast (fdct/build-r5-enc-tab-u8 q0 q0 3 zz (u8-vec-make 4096 0)))
+         ;; High-entropy 128x96 RGB8 and Gray8 at Q100 (exercises grow-tok-u8! past initial 304/72 B/MCU estimate).
+         (im-rgb (make-rand-img 128 96 3 9001))
+         (im-g8 (make-rand-img 128 96 1 9002))
+         (raw-rgb (bytes-from-tvec (img/image-bytes im-rgb) 0 (u8-vec-len (img/image-bytes im-rgb))))
+         (raw-g8 (bytes-from-tvec (img/image-bytes im-g8) 0 (u8-vec-len (img/image-bytes im-g8))))
+         (j-rgb (match (je/jpeg-encode im-rgb 100) ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-rgb-r (match (je/jpeg-encode-raw raw-rgb 128 96 3 100) ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-g8 (match (je/jpeg-encode im-g8 100) ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-g8-r (match (je/jpeg-encode-raw raw-g8 128 96 1 100) ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Deterministic EOB + ZRL (0xF0) coverage at Q95: verify AC DHT emits 0x00 and 0xF0, raw==img, fast==opt, exact-fit cap.
+         (im-ez (match (img/image-make 512 512 1 8 (fill-eob-zrl! (u8-vec-make 262144 0) 0 0))
+                  ((res/Ok im) im) ((res/Err e) (error e))))
+         (raw-ez (bytes-from-tvec (img/image-bytes im-ez) 0 262144))
+         (j-ez (match (je/jpeg-encode im-ez 95) ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-ez-r (match (je/jpeg-encode-raw raw-ez 512 512 1 95) ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-ez-f (match (je/jpeg-encode-fast im-ez 95) ((res/Ok s) s) ((res/Err e) (error e))))
+         (d-ez (match (jd/jpeg-decode-image j-ez) ((res/Ok im) im) ((res/Err e) (error e))))
+         (d-ez-f (match (jd/jpeg-decode-image j-ez-f) ((res/Ok im) im) ((res/Err e) (error e))))
+         ;; Tight max-output-bytes: exact fit succeeds, exact-1 fails closed, and early sb+4>max-out rejects before out alloc.
+         (sz-rgb (len j-rgb))
+         (sz-g8 (len j-g8))
+         (sz-ez (len j-ez))
+         (exact-rgb (match (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 sz-rgb))
+                      ((res/Ok s) s) ((res/Err e) (error e))))
+         (exact-g8 (match (je/jpeg-encode-opts im-g8 (je/jpeg-enc-opts 100 'gray t 0 sz-g8))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
+         (exact-ez (match (je/jpeg-encode-opts im-ez (je/jpeg-enc-opts 95 'gray t 0 sz-ez))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; Large 1024x1024 noisy Gray8 (geom lower bound 4100 <= 8192) enters R5 and hits per-row tok-lim early rejection.
+         (im-big (make-rand-img 1024 1024 1 9003))
+         ;; Giant 16384x12288 chunked Gray8 (3,145,728 blocks -> min 786,436B) rejects before pixel processing under 4096B cap.
+         (ch16 (u8-vec-make (fx* 16384 16) 128))
+         (im-giant (match (img/image-make-chunked 16384 12288 1 8 'gray (vec-make 768 ch16) 16)
+                     ((res/Ok im) im) ((res/Err e) (error e)))))
+    (chk (fx= (u8-vec-len et-opt) 6144) "opt build-r5-enc-tab-u8 must be 6144B")
+    (chk (fx= (u8-vec-len et-fast) 18432) "fast build-r5-enc-tab-u8 must be 18432B")
+    (chk (dht-ac-has-sym? j-ez 0 0) "EOB/ZRL fixture AC DHT must contain EOB 0x00")
+    (chk (dht-ac-has-sym? j-ez 0 240) "EOB/ZRL fixture AC DHT must contain ZRL 0xF0")
+    (chk (equal j-rgb j-rgb-r) "Q100 RGB opt raw==img")
+    (chk (equal j-g8 j-g8-r) "Q100 Gray8 opt raw==img")
+    (chk (equal j-ez j-ez-r) "EOB/ZRL opt raw==img")
+    (chk (equal (img/image-bytes d-ez) (img/image-bytes d-ez-f)) "EOB/ZRL opt==fast decode parity")
+    (chk (equal exact-rgb j-rgb) "Q100 RGB exact max-out parity")
+    (chk (equal exact-g8 j-g8) "Q100 Gray8 exact max-out parity")
+    (chk (equal exact-ez j-ez) "EOB/ZRL exact max-out parity")
+    (chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 (fx- sz-rgb 1)))
+             "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 RGB")
+    (chk-err (je/jpeg-encode-opts im-g8 (je/jpeg-enc-opts 100 'gray t 0 (fx- sz-g8 1)))
+             "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 Gray8")
+    (chk-err (je/jpeg-encode-opts im-ez (je/jpeg-enc-opts 95 'gray t 0 (fx- sz-ez 1)))
+             "jpeg: encoded output exceeds max-output-bytes" "opt exact-1 EOB/ZRL")
+    (chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 (fxshr sz-rgb 1)))
+             "jpeg: encoded output exceeds max-output-bytes" "opt early sb+4 reject RGB")
+    (chk-err (je/jpeg-encode-opts im-rgb (je/jpeg-enc-opts 100 'y420 t 0 4096))
+             "jpeg: encoded output exceeds max-output-bytes" "opt 4096 cap RGB")
+    (chk-err (je/jpeg-encode-opts im-big (je/jpeg-enc-opts 95 'gray t 0 8192))
+             "jpeg: encoded output exceeds max-output-bytes" "opt 1024x1024 tok-lim 8192 cap")
+    (chk-err (je/jpeg-encode-opts im-giant (je/jpeg-enc-opts 75 'gray t 0 4096))
+             "jpeg: encoded output exceeds max-output-bytes" "opt 16384x12288 pre-pixel geometric lower-bound cap")
+    0))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1728,6 +1836,7 @@
   (test-m1e-raw-zero-copy-opt)
   (test-m1g-fast-enc-regressions)
   (test-m1h-u8-vec-highres)
+  (test-opt-sizing-regressions)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
