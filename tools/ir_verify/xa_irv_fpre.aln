@@ -1191,14 +1191,14 @@
       (equal nm "rt_r4_byte_op_hw") (equal nm "rt_r4_swizzle4_hw")
       (equal nm "rt_r4_deinterleave_hw") (equal nm "rt_r4_interleave_hw")
       (equal nm "rt_r4_resample_h_hw")
-      (equal nm "rt_r4_resample_v16_hw") (equal nm "rt_r5_png_unfilter_hw")
+      (equal nm "rt_r4_resample_v16_hw")
       (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
       (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
 
 ;; Template-pinned `rt` AVX-512 HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
 ;; AVX-512 modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
 (def- xav-fp-hw-avx512-rt-p ((nm str)) -> bool
-  (or (equal nm "rt_simd_batch_hw") (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw")))
+  (or (equal nm "rt_simd_batch_hw") (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw") (equal nm "rt_r5_png_unfilter_hw")))
 
 ;; Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 (def- xav-fp-rtsv-p ((nm str)) -> bool
