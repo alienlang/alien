@@ -1,0 +1,537 @@
+;;; ext/ml/embed/ae_validate.aln -- Pure-Alien M3 descriptor validation, warmup/graph capture, and teardown.
+
+(module ae_validate
+  (import ae_cuda_ffi :as cu)
+  (import ae_gemm :as gm)
+  (import ae_state :as as)
+  (import ae_forward :as fw)
+  (export ae-validate-config ae-warmup-all ae-validate-siglip2-batch ae-validate-lm-batch
+          ae-sanitize-lm-tail ae-populate-stats ae-recover-partial-submit ae-destroy-engine)
+
+  ;; Validates Qwen3-VL vision DeepStack layer indices as unsigned 32-bit values in [0, v_depth).
+  (def- vl-ds-ok? ((c int) (k i64) (nds i64) (vd i64)) -> bool !ffi
+    (if (fx>= k nds) t
+      (let ((lid (ffi-read-u32 c (fx+ 148 (fx* k 4)))))
+        (and (>= lid 0) (< lid vd) (vl-ds-ok? c (fx+ k 1) nds vd)))))
+
+  (def- vl-norm-ok? ((c int) (i i64)) -> bool !ffi
+    (if (fx>= i 3) t
+      (let ((mb (cu/ae-read-f32-bits c (fx+ 184 (fx* i 4))))
+            (sb (cu/ae-read-f32-bits c (fx+ 196 (fx* i 4))))
+            (sv (ffi-read-f32 c (fx+ 196 (fx* i 4)))))
+        (and (cu/ae-f32-finite-bits? mb) (cu/ae-f32-finite-bits? sb) (f64> sv 0.0) (vl-norm-ok? c (fx+ i 1))))))
+
+  ;; Strict AeModelConfig + AeRuntimeOpts validation before any CUDA allocation.
+  (def ae-validate-config ((c int) (o int) (err int)) -> i64 !ffi
+    (cond
+      ((or (not (fx= (ffi-read-i32 c 0) (as/CFG_BYTES))) (not (fx= (ffi-read-i32 c 4) (cu/AE_ABI_VERSION)))
+           (not (fx= (ffi-read-i32 o 0) (as/OPTS_BYTES))) (not (fx= (ffi-read-i32 o 4) (cu/AE_ABI_VERSION))))
+       (progn (cu/ae-set-err err (cu/AE_ERR_ABI_MISMATCH) "ABI struct_size or version mismatch") (cu/AE_ERR_ABI_MISMATCH)))
+      (t
+       (let ((prof (ffi-read-i32 c 8))
+             (pm (ffi-read-i32 c 12))
+             (prec (ffi-read-i32 c 16))
+             (ms (ffi-read-i32 o 20))
+             (out-max (ffi-read-i32 c 176))
+             (min-d (ffi-read-i32 c 180))
+             (rgb-cap (ffi-read-u64 o 40))
+             (eps-b (cu/ae-read-f32-bits c 88))
+             (eps (ffi-read-f32 c 88)))
+         (cond
+           ((and (not (fx= prof (cu/AE_PROFILE_QWEN3_EMBED)))
+                 (not (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)))
+                 (not (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))))
+            (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "unsupported or unimplemented profile") (cu/AE_ERR_INVALID_ARG)))
+           ((or (fx<= ms 0) (fx<= out-max 0) (fx<= min-d 0) (fx> min-d out-max)
+                (> rgb-cap 1073741824)
+                (and (not (fx= prec (cu/AE_PREC_BF16))) (not (fx= prec (cu/AE_PREC_W8A8))))
+                (fx< pm 0) (fx> pm (cu/AE_POOL_SIGLIP_MAP))
+                (not (cu/ae-f32-finite-bits? eps-b)) (not (f64> eps 0.0)))
+            (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "invalid engine options, precision, pool_mode, or eps") (cu/AE_ERR_INVALID_ARG)))
+           ((not (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)))
+            (let ((nl (ffi-read-i32 c 40))
+                  (D (ffi-read-i32 c 44))
+                  (nh (ffi-read-i32 c 48))
+                  (nkv (ffi-read-i32 c 52))
+                  (hd (ffi-read-i32 c 56))
+                  (ffn (ffi-read-i32 c 60))
+                  (vs (ffi-read-i32 c 64))
+                  (mc (ffi-read-i32 c 68))
+                  (mt (ffi-read-i32 o 16))
+                  (nds (ffi-read-i32 c 160))
+                  (th-b (cu/ae-read-f32-bits c 92))
+                  (th (ffi-read-f32 c 92)))
+              (cond
+                ((or (fx<= nl 0) (fx<= D 0) (fx<= ffn 0) (fx<= nh 0) (fx<= nkv 0)
+                     (not (fx= (fxmod nh nkv) 0)) (and (not (fx= hd 64)) (not (fx= hd 128)))
+                     (fx<= vs 0) (fx<= mc 0) (fx<= mt 0) (fx< out-max D) (fx< nds 0) (fx> nds 3)
+                     (not (cu/ae-f32-finite-bits? th-b)) (not (f64> th 0.0)))
+                 (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "invalid LM model geometry") (cu/AE_ERR_INVALID_ARG)))
+                ((not (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))) (cu/AE_OK))
+                (t
+                 (let* ((vd (ffi-read-i32 c 96))
+                       (vh (ffi-read-i32 c 100))
+                       (vi (ffi-read-i32 c 104))
+                       (vnh (ffi-read-i32 c 108))
+                       (vhd (ffi-read-i32 c 112))
+                       (vhdp (ffi-read-i32 c 116))
+                       (vps (ffi-read-i32 c 120))
+                       (vtp (ffi-read-i32 c 124))
+                       (vsm (ffi-read-i32 c 128))
+                       (vpg (ffi-read-i32 c 132))
+                       (mi (ffi-read-i32 o 24))
+                       (rgb-cap (ffi-read-u64 o 40))
+                       (min-vl-rgb (fx* (fx* vps vsm) (fx* (fx* vps vsm) 3)))
+                       (mrh (ffi-read-i32 c 168))
+                       (mrw (ffi-read-i32 c 172)))
+                   (if (and (fx= vhd 72)
+                         (fx= vhdp 80)
+                         (fx> vd 0)
+                         (fx> vh 0)
+                         (fx> vi 0)
+                         (fx> vnh 0)
+                         (fx= vh (fx* vnh vhd))
+                         (fx= vps 16)
+                         (fx= vtp 2)
+                         (fx= vsm 2)
+                         (fx> vpg 0)
+                         (fx>= mrh 0)
+                         (fx>= mrw 0)
+                         (or (fx<= mi 0) (>= rgb-cap min-vl-rgb))
+                         (vl-ds-ok? c 0 nds vd)
+                         (vl-norm-ok? c 0))
+                     (cu/AE_OK)
+                     (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "unsupported Qwen3-VL vision geometry") (cu/AE_ERR_INVALID_ARG))))))))
+           (t
+            (let ((mi (ffi-read-i32 o 24)) (mrp (ffi-read-i32 o 28)) (vh (ffi-read-i32 c 100))
+                  (vi (ffi-read-i32 c 104)) (vnh (ffi-read-i32 c 108)) (vhd (ffi-read-i32 c 112))
+                  (vhdp (ffi-read-i32 c 116)) (vps (ffi-read-i32 c 120)) (vtp (ffi-read-i32 c 124))
+                  (vpg (ffi-read-i32 c 132)) (rgb-cap (ffi-read-u64 o 40))
+                  (one-img-b (fx* 384 (fx* 384 3))))
+              (if (or (fx<= mi 0) (fx<= vh 0) (fx<= vi 0) (fx< out-max vh) (fx<= vnh 0)
+                      (not (fx= vh (fx* vnh vhd))) (not (fx= vhd 72)) (not (fx= vhdp 80))
+                      (not (fx= vps 14)) (not (fx= vtp 1)) (not (fx= vpg 27)) (fx< mrp 729)
+                      (< rgb-cap one-img-b))
+                (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "invalid SigLIP2 model geometry or rgb_cap_bytes") (cu/AE_ERR_INVALID_ARG))
+                (cu/AE_OK)))))))))
+
+  ;; Initializes dummy valid device metadata across all 3 slots before warmup/capture; fails closed on any CUDA error.
+  (def- init-warm-slots ((eng int) (s i64) (prof i64)) -> i64 !ffi
+    (if (fx>= s (cu/AE_NUM_SLOTS))
+      0
+      (let* ((sl (as/ae-slot-ptr eng s))
+             (o (+ eng (as/ENG_OPTS)))
+             (mt (ffi-read-i32 o 16))
+             (mi (ffi-read-i32 o 24))
+             (rgb-cap (ffi-read-u64 o 40))
+             (om (ffi-read-i32 (+ eng (as/ENG_CFG)) 176))
+             (sig-b (fx* mi (fx* 384 (fx* 384 3))))
+             (rgb-init
+               (cond
+                 ((fx= prof (cu/AE_PROFILE_SIGLIP2_VIT))
+                  (if (< sig-b rgb-cap) sig-b rgb-cap))
+                 ((< 4096 rgb-cap) 4096)
+                 (t rgb-cap)))
+             (tmp (ffi-alloc-buf 16)))
+        (ffi-write-i32 tmp 0 0)
+        (ffi-write-i32 tmp 4 (if (fx= prof (cu/AE_PROFILE_SIGLIP2_VIT)) 729 1))
+        (ffi-write-i32 tmp 8 1)
+        (ffi-write-i32 tmp 12 om)
+        (let ((rc
+                (let ((r0 (cu/cu-memset (ffi-read-u64 sl (as/SL_DTOK)) 0 (fx* mt 4))))
+                  (if (not (fx= r0 0))
+                    r0
+                    (let ((r1 (cu/cu-memset (ffi-read-u64 sl (as/SL_DPOS)) 0 (fx* mt 4))))
+                      (if (not (fx= r1 0))
+                        r1
+                        (let ((r2 (cu/cu-memset (ffi-read-u64 sl (as/SL_DP3D)) 0 (fx* mt 12))))
+                          (if (not (fx= r2 0))
+                            r2
+                            (let ((r3 (cu/cu-memset (ffi-read-u64 sl (as/SL_DVIS)) 255 (fx* mt 4))))
+                              (if (not (fx= r3 0))
+                                r3
+                                (let ((r4 (cu/cu-htod (ffi-read-u64 sl (as/SL_DCU)) tmp 8)))
+                                  (if (not (fx= r4 0))
+                                    r4
+                                    (let ((r5 (cu/cu-htod (ffi-read-u64 sl (as/SL_DNS)) (+ tmp 8) 4)))
+                                      (if (not (fx= r5 0))
+                                        r5
+                                        (let ((r6 (cu/cu-htod (ffi-read-u64 sl (as/SL_DOD)) (+ tmp 12) 4)))
+                                          (cond
+                                            ((not (fx= r6 0)) r6)
+                                            ((> rgb-init 0)
+                                             (cu/cu-memset (ffi-read-u64 sl (as/SL_DRGB)) 128 rgb-init))
+                                            (t 0)))))))))))))))))
+          (ffi-free-buf tmp 16)
+          (if (not (fx= rc 0)) rc (init-warm-slots eng (fx+ s 1) prof))))))
+
+  ;; Captures one graph for slot s into sl + g-base + bi*8.
+  ;; Destroys any existing handle before starting capture so a failed destroy never leaks a replacement.
+  (def- capture-one-slot ((eng int) (s i64) (bi i64) (is-vit bool) (dim-val i64) (nvis i64)) -> i64 !ffi
+    (let* ((st (ffi-read-u64 eng (as/ENG_SCMP)))
+           (sl (as/ae-slot-ptr eng s))
+           (g-off (fx+ (if is-vit (as/SL_VITG) (as/SL_LMG)) (fx* bi 8)))
+           (old-ge (ffi-read-u64 sl g-off)))
+      (if (and (not (= old-ge 0)) (not (fx= (cu/cu-graph-exec-del old-ge) 0)))
+        (cu/AE_ERR_CAPTURE_FAILED)
+        (progn
+          (if (not (= old-ge 0)) (ffi-write-u64 sl g-off 0))
+          (if (not (fx= (cu/cu-graph-begin st) 0))
+            (cu/AE_ERR_CAPTURE_FAILED)
+            (let* ((lerr (if is-vit (fw/ae-launch-siglip2-forward eng s dim-val st)
+                                    (fw/ae-launch-lm-forward eng s dim-val nvis st)))
+                   (er (cu/cu-graph-end st))
+                   (g (cdr er)))
+              (if (or (not (fx= lerr 0)) (not (fx= (car er) 0)) (= g 0))
+                (progn (if (not (= g 0)) (cu/cu-graph-del g)) (cu/AE_ERR_CAPTURE_FAILED))
+                (let* ((ir (cu/cu-graph-inst g))
+                       (ge (cdr ir)))
+                  (cu/cu-graph-del g)
+                  (if (or (not (fx= (car ir) 0)) (= ge 0))
+                    (cu/AE_ERR_CAPTURE_FAILED)
+                    (progn (ffi-write-u64 sl g-off ge) (cu/AE_OK)))))))))))
+
+  ;; Destroys all captured CUDA Graph exec handles in slot s; retains any handle whose destroy fails.
+  (def- rollback-graph-arr ((sl int) (base-off i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((off (fx+ base-off (fx* i 8)))
+             (ge (ffi-read-u64 sl off)))
+        (if (and (not (= ge 0)) (fx= (cu/cu-graph-exec-del ge) 0))
+          (ffi-write-u64 sl off 0))
+        (rollback-graph-arr sl base-off (fx+ i 1) n))))
+
+  (def- rollback-all-graphs ((eng int) (s i64)) -> i64 !ffi
+    (if (fx>= s (cu/AE_NUM_SLOTS)) 0
+      (let ((sl (as/ae-slot-ptr eng s)))
+        (rollback-graph-arr sl (as/SL_LMG) 0 (cu/AE_NUM_LM_BUCKETS))
+        (rollback-graph-arr sl (as/SL_VITG) 0 (cu/AE_NUM_IMG_BUCKETS))
+        (rollback-all-graphs eng (fx+ s 1)))))
+
+  (def- capture-slots-loop ((eng int) (s i64) (bi i64) (is-vit bool) (dim-val i64) (nvis i64)) -> i64 !ffi
+    (if (fx>= s (cu/AE_NUM_SLOTS)) (cu/AE_OK)
+      (let ((r (capture-one-slot eng s bi is-vit dim-val nvis)))
+        (if (not (fx= r (cu/AE_OK))) r (capture-slots-loop eng (fx+ s 1) bi is-vit dim-val nvis)))))
+
+  (def- warm-vit-buckets ((eng int) (bi i64) (cap bool) (err int)) -> i64 !ffi
+    (if (fx>= bi (cu/AE_NUM_IMG_BUCKETS))
+      (cu/AE_OK)
+      (let* ((o (+ eng (as/ENG_OPTS)))
+             (bb (as/ae-img-bucket-at bi))
+             (st (ffi-read-u64 eng (as/ENG_SCMP))))
+        (cond
+          ((or (fx> bb (ffi-read-i32 o 24)) (fx> bb (ffi-read-i32 o 20))
+               (fx> (fx* bb 729) (ffi-read-i32 o 28))
+               (> (* bb 442368) (ffi-read-u64 o 40)))
+           (cu/AE_OK))
+          ((or (not (fx= (fw/ae-launch-siglip2-forward eng 0 bb st) 0)) (not (fx= (cu/cu-stream-sync st) 0)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_CAPTURE_FAILED) "SigLIP2 warmup failed") (cu/AE_ERR_CAPTURE_FAILED)))
+          (t
+           (let ((rc (if cap (capture-slots-loop eng 0 bi t bb 0) (cu/AE_OK))))
+             (if (not (fx= rc (cu/AE_OK)))
+               (progn (cu/ae-set-err err (cu/AE_ERR_CAPTURE_FAILED) "SigLIP2 CUDA Graph capture failed") (cu/AE_ERR_CAPTURE_FAILED))
+               (warm-vit-buckets eng (fx+ bi 1) cap err))))))))
+
+  (def- warm-lm-buckets ((eng int) (bi i64) (cap bool) (nvis i64) (err int)) -> i64 !ffi
+    (if (fx>= bi (cu/AE_NUM_LM_BUCKETS))
+      (cu/AE_OK)
+      (let* ((o (+ eng (as/ENG_OPTS)))
+             (tb (as/ae-lm-bucket-at bi))
+             (st (ffi-read-u64 eng (as/ENG_SCMP))))
+        (cond
+          ((fx> tb (ffi-read-i32 o 16)) (cu/AE_OK))
+          ((or (not (fx= (fw/ae-launch-lm-forward eng 0 tb nvis st) 0)) (not (fx= (cu/cu-stream-sync st) 0)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_CAPTURE_FAILED) "LM warmup failed") (cu/AE_ERR_CAPTURE_FAILED)))
+          (t
+           (let ((rc (if cap (capture-slots-loop eng 0 bi nil tb nvis) (cu/AE_OK))))
+             (if (not (fx= rc (cu/AE_OK)))
+               (progn (cu/ae-set-err err (cu/AE_ERR_CAPTURE_FAILED) "LM CUDA Graph capture failed") (cu/AE_ERR_CAPTURE_FAILED))
+               (warm-lm-buckets eng (fx+ bi 1) cap nvis err))))))))
+
+  ;; Runs warmup & optional CUDA Graph capture across all fitting buckets and all 3 slots.
+  (def ae-warmup-all ((eng int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (o (+ eng (as/ENG_OPTS)))
+           (prof (ffi-read-i32 c 8))
+           (flg (ffi-read-i32 o 12))
+           (cap (and (fx= (fxand flg (cu/AE_OPT_NO_GRAPH)) 0) (fx= (fxand flg (cu/AE_OPT_SKIP_WARMUP_GRAPHS)) 0)))
+           (irc (init-warm-slots eng 0 prof)))
+      (cond
+        ((or (not (fx= irc 0)) (not (fx= (cu/cu-default-stream-sync) 0)))
+         (progn (cu/ae-set-err err (cu/AE_ERR_CUDA) "warmup slot initialization failed") (cu/AE_ERR_CUDA)))
+        ((fx= prof (cu/AE_PROFILE_SIGLIP2_VIT))
+         (let ((rc (warm-vit-buckets eng 0 cap err)))
+           (if (not (fx= rc (cu/AE_OK))) (rollback-all-graphs eng 0))
+           rc))
+        ((or (fx= prof (cu/AE_PROFILE_QWEN3_EMBED)) (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)))
+         (let ((rc (warm-lm-buckets eng 0 cap (if (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)) (ffi-read-i32 o 32) 0) err)))
+           (if (not (fx= rc (cu/AE_OK))) (rollback-all-graphs eng 0))
+           rc))
+        (t (cu/AE_OK)))))
+
+  ;; Validates SigLIP2 batch descriptors & builds cu_seqlens[0..max_seqs] using unsigned 64-bit RGB bounds.
+  (def- val-siglip-imgs ((imd int) (i i64) (B i64) (rgb-u int) (err int)) -> i64 !ffi
+    (if (fx>= i B) (cu/AE_OK)
+      (let* ((im (+ imd (fx* i 24))) (h (ffi-read-i32 im 4)) (w (ffi-read-i32 im 8))
+             (roff (ffi-read-u64 im 16)) (ib (fx* 384 (fx* 384 3))) (eoff (fx* i ib)))
+        (cond
+          ((or (not (fx= h 384)) (not (fx= w 384)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_UNSUPPORTED_GEOMETRY) "SigLIP2 requires exact 384x384 RGB") (cu/AE_ERR_UNSUPPORTED_GEOMETRY)))
+          ((or (not (= roff eoff)) (> roff rgb-u) (> ib (- rgb-u roff)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "SigLIP2 requires contiguous packed 384x384 RGB offsets") (cu/AE_ERR_INVALID_VIS_INDEX)))
+          (t (val-siglip-imgs imd (fx+ i 1) B rgb-u err))))))
+
+  (def- fill-siglip-cu ((hcu int) (i i64) (B i64) (ms i64)) -> i64 !ffi
+    (if (fx> i ms) 0
+      (progn (ffi-write-i32 hcu (fx* i 4) (fx* (if (fx<= i B) i B) 729))
+             (fill-siglip-cu hcu (fx+ i 1) B ms))))
+
+  (def ae-validate-siglip2-batch ((eng int) (sl int) (B i64) (nimgs i64) (rgb-u int) (err int)) -> i64 !ffi
+    (let ((o (+ eng (as/ENG_OPTS))))
+      (cond
+        ((not (fx= nimgs B))
+         (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "SigLIP2 requires num_images == num_seqs") (cu/AE_ERR_INVALID_VIS_INDEX)))
+        ((fx> (fx* B 729) (ffi-read-i32 o 28))
+         (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "SigLIP2 batch exceeds max_raw_patches") (cu/AE_ERR_INVALID_VIS_INDEX)))
+        (t
+         (let ((rc (val-siglip-imgs (ffi-read-u64 sl (as/SL_HIMD)) 0 B rgb-u err)))
+           (if (not (fx= rc (cu/AE_OK))) rc
+             (progn
+               (fill-siglip-cu (ffi-read-u64 sl (as/SL_HCU)) 0 B (ffi-read-i32 o 20))
+               (ffi-write-i32 (ffi-read-u64 sl (as/SL_HNS)) 0 B)
+               (cu/AE_OK))))))))
+
+  ;; Overflow-free LM cu_seqlens, out_dims, token_ids, pos_ids/pos_3d, and Qwen3-VL bijection validation.
+  (def- val-seqs-loop ((hcu int) (hod int) (bi i64) (nseq i64) (tr i64) (mc i64) (mind i64) (maxd i64) (err int)) -> i64 !ffi
+    (if (fx>= bi nseq) (cu/AE_OK)
+      (let ((s0 (ffi-read-i32 hcu (fx* bi 4))) (s1 (ffi-read-i32 hcu (fx* (fx+ bi 1) 4)))
+            (od (ffi-read-i32 hod (fx* bi 4))))
+        (cond
+          ((or (fx< s0 0) (fx<= s1 s0) (fx> s1 tr))
+           (progn (cu/ae-set-err err (cu/AE_ERR_EMPTY_SEQ) "non-monotonic or empty cu_seqlens") (cu/AE_ERR_EMPTY_SEQ)))
+          ((fx> (fx- s1 s0) mc)
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_POS) "sequence length exceeds max_ctx") (cu/AE_ERR_INVALID_POS)))
+          ((or (fx<= od 0) (fx< od mind) (fx> od maxd))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_DIM) "out_dim outside allowed range") (cu/AE_ERR_INVALID_DIM)))
+          (t (val-seqs-loop hcu hod (fx+ bi 1) nseq tr mc mind maxd err))))))
+
+  (def- val-toks-loop ((htok int) (hpos int) (hp3 int) (t-i i64) (tr i64) (vs i64) (mc i64) (prof i64) (pad i64) (err int)) -> i64 !ffi
+    (if (fx>= t-i tr) (cu/AE_OK)
+      (let ((tid (ffi-read-i32 htok (fx* t-i 4))))
+        (cond
+          ((or (fx< tid 0) (fx>= tid vs))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_TOKEN_ID) "token_id out of [0, vocab_size)") (cu/AE_ERR_INVALID_TOKEN_ID)))
+          ((and (fx= prof (cu/AE_PROFILE_ROBERTA_EMBED)) (fx= tid pad))
+           (progn (cu/ae-set-err err (cu/AE_ERR_PAD_TOKEN_IN_RAGGED) "pad_id forbidden in ragged RoBERTa input") (cu/AE_ERR_PAD_TOKEN_IN_RAGGED)))
+          ((fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))
+           (let ((p0 (ffi-read-i32 hp3 (fx* t-i 12))) (p1 (ffi-read-i32 hp3 (fx+ (fx* t-i 12) 4))) (p2 (ffi-read-i32 hp3 (fx+ (fx* t-i 12) 8))))
+             (if (or (fx< p0 0) (fx>= p0 mc) (fx< p1 0) (fx>= p1 mc) (fx< p2 0) (fx>= p2 mc))
+               (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_POS) "pos_3d coordinate out of [0, max_ctx)") (cu/AE_ERR_INVALID_POS))
+               (val-toks-loop htok hpos hp3 (fx+ t-i 1) tr vs mc prof pad err))))
+          (t
+           (let ((p (ffi-read-i32 hpos (fx* t-i 4))))
+             (if (or (fx< p 0) (fx>= p mc))
+               (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_POS) "pos_id out of [0, max_ctx)") (cu/AE_ERR_INVALID_POS))
+               (val-toks-loop htok hpos hp3 (fx+ t-i 1) tr vs mc prof pad err))))))))
+
+  (def- fill-vis-m1 ((hv int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-i32 hv (fx* i 4) -1) (fill-vis-m1 hv (fx+ i 1) n))))
+
+  (def- mark-vis-span ((htok int) (hv int) (ts i64) (j i64) (nv i64) (base i64) (img-id i64) (err int)) -> i64 !ffi
+    (if (fx>= j nv) (cu/AE_OK)
+      (let ((t-i (fx+ ts j)))
+        (if (or (not (fx= (ffi-read-i32 htok (fx* t-i 4)) img-id)) (not (fx= (ffi-read-i32 hv (fx* t-i 4)) -1)))
+          (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "duplicate or non-image-pad visual target") (cu/AE_ERR_INVALID_VIS_INDEX))
+          (progn (ffi-write-i32 hv (fx* t-i 4) (fx+ base j))
+                 (mark-vis-span htok hv ts (fx+ j 1) nv base img-id err))))))
+
+  ;; Builds Qwen3-VL vision bijection using unsigned 64-bit RGB bounds; returns (rc . total_vis_merged).
+  (def- val-vl-imgs ((c int) (o int) (sl int) (i i64) (nimgs i64) (B i64) (rgb-u int) (raw-p i64) (tot-v i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= i nimgs) (cons (cu/AE_OK) tot-v)
+      (let* ((im (+ (ffi-read-u64 sl (as/SL_HIMD)) (fx* i 24)))
+             (os (ffi-read-i32 im 0)) (hi (ffi-read-i32 im 4)) (wi (ffi-read-i32 im 8))
+             (ts (ffi-read-i32 im 12)) (roff (ffi-read-u64 im 16))
+             (ib (fx* (fx* hi wi) 3)))
+        (cond
+          ((or (fx< os 0) (fx>= os B))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "image owner_seq OOB") (cons (cu/AE_ERR_INVALID_VIS_INDEX) 0)))
+          ((or (fx<= hi 0) (fx> hi 4096) (fx<= wi 0) (fx> wi 4096) (not (fx= (fxmod hi 32) 0)) (not (fx= (fxmod wi 32) 0)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_UNSUPPORTED_GEOMETRY) "Qwen3-VL image must be non-zero <=4096 multiple of 32") (cons (cu/AE_ERR_UNSUPPORTED_GEOMETRY) 0)))
+          ((or (> roff rgb-u) (> ib (- rgb-u roff)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "Qwen3-VL RGB span OOB") (cons (cu/AE_ERR_INVALID_VIS_INDEX) 0)))
+          (t
+           (let* ((nraw (fx* (fx/ hi 16) (fx/ wi 16))) (nvis (fx/ nraw 4))
+                  (hcu (ffi-read-u64 sl (as/SL_HCU))) (htok (ffi-read-u64 sl (as/SL_HTOK))) (hv (ffi-read-u64 sl (as/SL_HVIS)))
+                  (ss (ffi-read-i32 hcu (fx* os 4))) (se (ffi-read-i32 hcu (fx* (fx+ os 1) 4))))
+             (cond
+               ((or (fx> (fx+ raw-p nraw) (ffi-read-i32 o 28)) (fx> (fx+ tot-v nvis) (ffi-read-i32 o 32)))
+                (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "vision patch/token budget exceeded") (cons (cu/AE_ERR_INVALID_VIS_INDEX) 0)))
+               ((or (fx< ts (fx+ ss 1)) (fx>= ts se) (fx> nvis (fx- (fx- se 1) ts)))
+                (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_VIS_INDEX) "image marker span outside owning sequence") (cons (cu/AE_ERR_INVALID_VIS_INDEX) 0)))
+               ((or (not (fx= (ffi-read-i32 htok (fx* (fx- ts 1) 4)) (ffi-read-i32 c 140)))
+                    (not (fx= (ffi-read-i32 htok (fx* (fx+ ts nvis) 4)) (ffi-read-i32 c 144))))
+                (progn (cu/ae-set-err err (cu/AE_ERR_ORPHAN_VISION_MARKER) "missing vision_start/vision_end markers") (cons (cu/AE_ERR_ORPHAN_VISION_MARKER) 0)))
+               (t
+                (let ((mr (mark-vis-span htok hv ts 0 nvis tot-v (ffi-read-i32 c 136) err)))
+                  (if (not (fx= mr (cu/AE_OK))) (cons mr 0)
+                    (val-vl-imgs c o sl (fx+ i 1) nimgs B rgb-u (fx+ raw-p nraw) (fx+ tot-v nvis) err)))))))))))
+
+  ;; Converse completeness scan (runs EVEN when nimgs == 0).
+  (def- val-vl-converse ((c int) (htok int) (hv int) (t-i i64) (tr i64) (err int)) -> i64 !ffi
+    (if (fx>= t-i tr) (cu/AE_OK)
+      (let ((tid (ffi-read-i32 htok (fx* t-i 4)))
+            (img-id (ffi-read-i32 c 136)) (vs-id (ffi-read-i32 c 140)) (ve-id (ffi-read-i32 c 144)))
+        (cond
+          ((and (fx= tid img-id) (fx= (ffi-read-i32 hv (fx* t-i 4)) -1))
+           (progn (cu/ae-set-err err (cu/AE_ERR_ORPHAN_IMAGE_TOKEN) "orphan <|image_pad|> token without declared image") (cu/AE_ERR_ORPHAN_IMAGE_TOKEN)))
+          ((and (fx= tid vs-id) (or (fx>= (fx+ t-i 1) tr) (fx= (ffi-read-i32 hv (fx* (fx+ t-i 1) 4)) -1)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_ORPHAN_VISION_MARKER) "orphan <|vision_start|> marker") (cu/AE_ERR_ORPHAN_VISION_MARKER)))
+          ((and (fx= tid ve-id) (or (fx= t-i 0) (fx= (ffi-read-i32 hv (fx* (fx- t-i 1) 4)) -1)))
+           (progn (cu/ae-set-err err (cu/AE_ERR_ORPHAN_VISION_MARKER) "orphan <|vision_end|> marker") (cu/AE_ERR_ORPHAN_VISION_MARKER)))
+          (t (val-vl-converse c htok hv (fx+ t-i 1) tr err))))))
+
+  ;; Full M3 LM + optional Qwen3-VL validation; returns (rc . total_vis_merged).
+  (def ae-validate-lm-batch ((eng int) (sl int) (B i64) (tr i64) (tb i64) (nimgs i64) (rgb-u int) (err int)) -> (pair i64 i64) !ffi
+    (let* ((c (+ eng (as/ENG_CFG)))
+           (o (+ eng (as/ENG_OPTS)))
+           (prof (ffi-read-i32 c 8))
+           (hcu (ffi-read-u64 sl (as/SL_HCU))))
+      (cond
+        ((or (fx< tr B) (fx> tr (ffi-read-i32 o 16)))
+         (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "num_tokens out of [B, max_tokens]") (cons (cu/AE_ERR_INVALID_ARG) 0)))
+        ((and (not (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED))) (fx> nimgs 0))
+         (progn (cu/ae-set-err err (cu/AE_ERR_UNSUPPORTED_MODALITY) "images submitted to text-only profile") (cons (cu/AE_ERR_UNSUPPORTED_MODALITY) 0)))
+        ((not (fx= (ffi-read-i32 hcu 0) 0))
+         (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "cu_seqlens[0] != 0") (cons (cu/AE_ERR_INVALID_ARG) 0)))
+        (t
+         (let ((r1 (val-seqs-loop hcu (ffi-read-u64 sl (as/SL_HOD)) 0 B tr (ffi-read-i32 c 68)
+                                  (ffi-read-i32 c 180) (ffi-read-i32 c 176) err)))
+           (cond
+             ((not (fx= r1 (cu/AE_OK))) (cons r1 0))
+             ((not (fx= (ffi-read-i32 hcu (fx* B 4)) tr))
+              (progn (cu/ae-set-err err (cu/AE_ERR_INVALID_ARG) "cu_seqlens[B] != num_tokens") (cons (cu/AE_ERR_INVALID_ARG) 0)))
+             (t
+              (let ((r2 (val-toks-loop (ffi-read-u64 sl (as/SL_HTOK)) (ffi-read-u64 sl (as/SL_HPOS)) (ffi-read-u64 sl (as/SL_HP3D))
+                                       0 tr (ffi-read-i32 c 64) (ffi-read-i32 c 68) prof (ffi-read-i32 c 72) err)))
+                (cond
+                  ((not (fx= r2 (cu/AE_OK))) (cons r2 0))
+                  ((not (fx= prof (cu/AE_PROFILE_QWEN3_VL_EMBED)))
+                   (cons (cu/AE_OK) 0))
+                  (t
+                   (progn
+                     (fill-vis-m1 (ffi-read-u64 sl (as/SL_HVIS)) 0 tb)
+                     (let ((vr (val-vl-imgs c o sl 0 nimgs B rgb-u 0 0 err)))
+                       (if (not (fx= (car vr) (cu/AE_OK))) vr
+                         (let ((cr (val-vl-converse c (ffi-read-u64 sl (as/SL_HTOK)) (ffi-read-u64 sl (as/SL_HVIS)) 0 tr err)))
+                           (if (not (fx= cr (cu/AE_OK))) (cons cr 0) vr)))))))))))))))
+
+  ;; Deterministic bucket tail sanitization [tr..tb) and dummy sequences [B..max_seqs).
+  (def- san-toks ((ht int) (hp int) (hp3 int) (t-i i64) (tb i64)) -> i64 !ffi
+    (if (fx>= t-i tb) 0
+      (progn
+        (ffi-write-i32 ht (fx* t-i 4) 0) (ffi-write-i32 hp (fx* t-i 4) 0)
+        (ffi-write-i32 hp3 (fx* t-i 12) 0) (ffi-write-i32 hp3 (fx+ (fx* t-i 12) 4) 0) (ffi-write-i32 hp3 (fx+ (fx* t-i 12) 8) 0)
+        (san-toks ht hp hp3 (fx+ t-i 1) tb))))
+
+  (def- san-seqs ((hcu int) (hod int) (bi i64) (nseq i64) (ms i64) (tr i64) (om i64)) -> i64 !ffi
+    (if (fx> bi ms) 0
+      (progn
+        (if (fx> bi nseq) (ffi-write-i32 hcu (fx* bi 4) tr))
+        (if (and (fx>= bi nseq) (fx< bi ms)) (ffi-write-i32 hod (fx* bi 4) om))
+        (san-seqs hcu hod (fx+ bi 1) nseq ms tr om))))
+
+  (def ae-sanitize-lm-tail ((eng int) (sl int) (B i64) (tr i64) (tb i64)) -> i64 !ffi
+    (san-toks (ffi-read-u64 sl (as/SL_HTOK)) (ffi-read-u64 sl (as/SL_HPOS)) (ffi-read-u64 sl (as/SL_HP3D)) tr tb)
+    (san-seqs (ffi-read-u64 sl (as/SL_HCU)) (ffi-read-u64 sl (as/SL_HOD)) B B
+              (ffi-read-i32 (+ eng (as/ENG_OPTS)) 20) tr (ffi-read-i32 (+ eng (as/ENG_CFG)) 176))
+    (ffi-write-i32 (ffi-read-u64 sl (as/SL_HNS)) 0 B)
+    0)
+
+  ;; Populates AeBatchStats (40 bytes) from completed slot sl.
+  (def- count-status ((hst int) (b i64) (n i64) (nf i64) (zn i64)) -> (pair i64 i64) !ffi
+    (if (fx>= b n) (cons nf zn)
+      (let ((v (ffi-read-u8 hst b)))
+        (count-status hst (fx+ b 1) n (if (fx= v (cu/AE_ITEM_ERR_NONFINITE)) (fx+ nf 1) nf)
+                      (if (fx= v (cu/AE_ITEM_WARN_ZERO_NORM)) (fx+ zn 1) zn)))))
+
+  ;; Helper returning elapsed ms between events or 0.0 if cuEventElapsedTime reports an error.
+  (def- ev-ms-or0 ((e0 int) (e1 int)) -> f64 !ffi
+    (let ((p (cu/cu-ev-ms e0 e1)))
+      (if (fx= (car p) 0) (cdr p) 0.0)))
+
+  (def ae-populate-stats ((sl int) (stats int)) -> i64 !ffi
+    (if (= stats 0) 0
+      (let* ((p (count-status (ffi-read-u64 sl (as/SL_HST)) 0 (ffi-read-i32 sl (as/SL_NSEQS)) 0 0))
+             (e0 (ffi-read-u64 sl (as/SL_EV_HS))) (e1 (ffi-read-u64 sl (as/SL_EV_HD)))
+             (e2 (ffi-read-u64 sl (as/SL_EV_CD))) (e3 (ffi-read-u64 sl (as/SL_EV_DD))))
+        (ffi-write-i32 stats 0 40) (ffi-write-i32 stats 4 (cu/AE_ABI_VERSION))
+        (ffi-write-i32 stats 8 (ffi-read-i32 sl (as/SL_BTOKS))) (ffi-write-i32 stats 12 (ffi-read-i32 sl (as/SL_UGRAPH)))
+        (ffi-write-i32 stats 16 (car p)) (ffi-write-i32 stats 20 (cdr p))
+        (ffi-write-f32 stats 24 (ev-ms-or0 e0 e1)) (ffi-write-f32 stats 28 (ev-ms-or0 e1 e2))
+        (ffi-write-f32 stats 32 (ev-ms-or0 e2 e3)) (ffi-write-f32 stats 36 (ev-ms-or0 e0 e3))
+        0)))
+
+  ;; Synchronizes touched streams after a partial submit failure; poisons engine if sync fails.
+  (def ae-recover-partial-submit ((eng int) (sl int)) -> i64 !ffi
+    (let* ((ts (ffi-read-i32 sl (as/SL_TOUCHED)))
+           (ok1 (if (not (fx= (fxand ts (cu/AE_STAGE_H2D)) 0)) (fx= (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SH2D))) 0) t))
+           (ok2 (if (not (fx= (fxand ts (cu/AE_STAGE_COMPUTE)) 0)) (fx= (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SCMP))) 0) t))
+           (ok3 (if (not (fx= (fxand ts (cu/AE_STAGE_D2H)) 0)) (fx= (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SD2H))) 0) t)))
+      (if (and ok1 ok2 ok3)
+        (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FREE))
+        (progn (ffi-write-i32 eng (as/ENG_POISON) 1) (ffi-write-i32 sl (as/SL_STATE) (cu/AE_SLOT_FAILED))))
+      0))
+
+  ;; Destroys graph execs, events, host/device slot buffers, arenas, RoPE tables, weights, cuBLASLt, streams, mutex.
+  (def- destroy-graphs ((sl int) (off i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((ge (ffi-read-u64 sl (fx+ off (fx* i 8)))))
+        (if (not (= ge 0)) (cu/cu-graph-exec-del ge))
+        (destroy-graphs sl off (fx+ i 1) n))))
+
+  (def- destroy-slots ((eng int) (s i64)) -> i64 !ffi
+    (if (fx>= s (cu/AE_NUM_SLOTS)) 0
+      (let ((sl (as/ae-slot-ptr eng s)))
+        (destroy-graphs sl (as/SL_LMG) 0 (cu/AE_NUM_LM_BUCKETS))
+        (destroy-graphs sl (as/SL_VITG) 0 (cu/AE_NUM_IMG_BUCKETS))
+        (cu/cu-ev-del (ffi-read-u64 sl (as/SL_EV_HS))) (cu/cu-ev-del (ffi-read-u64 sl (as/SL_EV_HD)))
+        (cu/cu-ev-del (ffi-read-u64 sl (as/SL_EV_CD))) (cu/cu-ev-del (ffi-read-u64 sl (as/SL_EV_DD)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HTOK))) (cu/cu-free-host (ffi-read-u64 sl (as/SL_HCU)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HPOS))) (cu/cu-free-host (ffi-read-u64 sl (as/SL_HP3D)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HVIS))) (cu/cu-free-host (ffi-read-u64 sl (as/SL_HOD)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HNS))) (cu/cu-free-host (ffi-read-u64 sl (as/SL_HRGB)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HIMD))) (cu/cu-free-host (ffi-read-u64 sl (as/SL_HOUT)))
+        (cu/cu-free-host (ffi-read-u64 sl (as/SL_HST)))
+        (cu/cu-free (ffi-read-u64 sl (as/SL_DTOK))) (cu/cu-free (ffi-read-u64 sl (as/SL_DCU)))
+        (cu/cu-free (ffi-read-u64 sl (as/SL_DPOS))) (cu/cu-free (ffi-read-u64 sl (as/SL_DP3D)))
+        (cu/cu-free (ffi-read-u64 sl (as/SL_DVIS))) (cu/cu-free (ffi-read-u64 sl (as/SL_DOD)))
+        (cu/cu-free (ffi-read-u64 sl (as/SL_DNS))) (cu/cu-free (ffi-read-u64 sl (as/SL_DRGB)))
+        (cu/cu-free (ffi-read-u64 sl (as/SL_DOUT))) (cu/cu-free (ffi-read-u64 sl (as/SL_DST)))
+        (destroy-slots eng (fx+ s 1)))))
+
+  (def ae-destroy-engine ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (let* ((ctx (ffi-read-u64 eng (as/ENG_CTX)))
+             (dev (ffi-read-i32 eng (as/ENG_CU_DEV)))
+             (pushed (and (not (= ctx 0)) (fx= (cu/cu-ctx-push ctx) 0))))
+        (if pushed
+          (progn
+            (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SH2D)))
+            (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SCMP)))
+            (cu/cu-stream-sync (ffi-read-u64 eng (as/ENG_SD2H)))
+            (destroy-slots eng 0)
+            (cu/cu-free (ffi-read-u64 eng (as/ENG_AVIS)))
+            (cu/cu-free (ffi-read-u64 eng (as/ENG_AWORK)))
+            (cu/cu-free (ffi-read-u64 eng (as/ENG_COS)))
+            (cu/cu-free (ffi-read-u64 eng (as/ENG_SIN)))
+            (as/ae-free-vrope-cache eng)
+            (as/ae-free-weights eng)
+            (gm/ae-blas-destroy (+ eng (as/ENG_BLAS)))
+            (cu/cu-stream-del (ffi-read-u64 eng (as/ENG_SH2D)))
+            (cu/cu-stream-del (ffi-read-u64 eng (as/ENG_SCMP)))
+            (cu/cu-stream-del (ffi-read-u64 eng (as/ENG_SD2H)))
+            (cu/cu-ctx-pop)))
+        (as/ae-free-host-tables eng)
+        (if (not (= ctx 0)) (cu/cu-prim-release dev))
+        (cu/c-mu-destroy (+ eng (as/ENG_MU)))
+        (cu/c-free eng)
+        0))))
