@@ -190,14 +190,16 @@
         (scan-ext-ml-paths (at fr 1) 0 0 0 0 0)
         (vec nil -1 -1 -1 -1 -1 (at fr 2)))))
 
-  ;; True when a tools/ file is a non-.aln source/script file tracked by size.tools_non_aln.loc.
+  ;; True when a tools/ file is a non-.aln source/script file tracked by size.tools.loc and size.tools_non_aln.loc.
   (def- tools-non-aln-p ((path str)) -> bool
-    (has-any-sfx-p path (list ".py" ".sh" ".c" ".h" ".js" ".mjs")))
+    (has-any-sfx-p path (list ".py" ".sh" ".c" ".h" ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts" ".cpp" ".cc" ".hpp")))
 
-  ;; Counts LOC of non-.aln source/script files under tools/; fails closed on symlinks/non-regular entries.
-  (def- scan-tools-non-aln-paths ((paths (list str)) (loc i64)) -> (vec any) (!fs-ro !try)
+  ;; Counts non-.aln source/script LOC under tools/ (pruning build/.git/__pycache__ identically to formats.aln).
+  ;; Skips .aln files (already read once by check-file-caps) and fails closed on symlinks/non-regular entries.
+  ;; Returns #(ok_bool non_aln_loc err_msg).
+  (def- scan-tools-non-aln-paths ((paths (list str)) (non-aln-loc i64)) -> (vec any) (!fs-ro !try)
     (if (null paths)
-      (vec t loc "")
+      (vec t non-aln-loc "")
       (let* ((p (car paths))
              (lr (lstat-raw p)))
         (cond
@@ -206,14 +208,14 @@
           ((not (pgf/lstat-reg-p (at lr 1)))
            (vec nil -1 (cat "not a regular file: " p)))
           ((not (tools-non-aln-p p))
-           (scan-tools-non-aln-paths (cdr paths) loc))
+           (scan-tools-non-aln-paths (cdr paths) non-aln-loc))
           (t
            (let ((rr (read-verified-reg p (at lr 1))))
              (if (at rr 0)
-               (scan-tools-non-aln-paths (cdr paths) (fx+ loc (pgf/count-lines (at rr 1) 0 0)))
+               (scan-tools-non-aln-paths (cdr paths) (fx+ non-aln-loc (pgf/count-lines (at rr 1) 0 0)))
                (vec nil -1 (at rr 2)))))))))
 
-  ;; Scans non-.aln source/script LOC under root/tools (pruning build/.git/__pycache__).
+  ;; Scans non-.aln tools source/script LOC under root/tools (pruning build/.git/__pycache__) with zero .aln re-reads.
   (def- scan-tools-non-aln-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((fr (find-pruned-files (cat root "/tools") nil)))
       (if (at fr 0)
@@ -802,17 +804,21 @@
           (record-pos-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
 
   ;; Collects all 24 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics.
-  ;; Returns #(samples_map errs_list). Reuses tools_loc and lib_recs from check-file-caps with zero extra I/O on lib/tools.
+  ;; Returns #(samples_map errs_list). Reuses pruned tools_aln_loc and lib_recs from check-file-caps (zero .aln re-reads).
   (def collect-repo-bloat ((root str) (tools-loc i64) (lib-recs (list any))) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((r-lib (if (pairp lib-recs)
                     (record-lib-subsystems (pgc/lib-subsystem-ids) (sum-lib-subsystems lib-recs) (map) nil)
                     (vec (map) nil)))
-           (r-tools (cond
-                      ((fx> tools-loc 0) (vec (put (at r-lib 0) "size.tools.loc" tools-loc) (at r-lib 1)))
-                      ((fx< tools-loc 0) r-lib)
-                      (t (vec (at r-lib 0) (cons "size.tools.loc: no tools/*.aln files found" (at r-lib 1))))))
            (rt-tn (scan-tools-non-aln-loc root))
-           (r0 (record-nonneg-stat (at rt-tn 0) "size.tools_non_aln.loc" (at rt-tn 1) (at rt-tn 2) (at r-tools 0) (at r-tools 1)))
+           (tools-tot (if (and (at rt-tn 0) (fx>= tools-loc 0)) (fx+ tools-loc (at rt-tn 1)) -1))
+           (r-tools (if (fx< tools-loc 0)
+                      r-lib
+                      (record-pos-stat (at rt-tn 0) "size.tools.loc" tools-tot (at rt-tn 2) (at r-lib 0) (at r-lib 1))))
+           (r0 (if (not (at rt-tn 0))
+                 (if (fx< tools-loc 0)
+                   (record-nonneg-stat nil "size.tools_non_aln.loc" -1 (at rt-tn 2) (at r-tools 0) (at r-tools 1))
+                   r-tools)
+                 (record-nonneg-stat t "size.tools_non_aln.loc" (at rt-tn 1) "" (at r-tools 0) (at r-tools 1))))
            (rt-tests (scan-tests-loc root))
            (r1a (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 3) (at r0 0) (at r0 1)))
            (r1 (record-nonneg-stat (at rt-tests 0) "size.tests_non_aln.loc" (at rt-tests 2) (at rt-tests 3) (at r1a 0) (at r1a 1)))

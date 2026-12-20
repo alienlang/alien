@@ -38,8 +38,9 @@
     "size.ext_ml_c.loc": 1,
     "size.ext_ml_cu.loc": 1,
     "size.ext_ml_h.loc": 1,
-    "size.tests_non_aln.loc": 1,
-    "size.tools_non_aln.loc": 1
+    "size.tests_non_aln.loc": 0,
+    "size.tools.loc": 9749,
+    "size.tools_non_aln.loc": 0
   },
   "workloads": {
     "bench/leaf_cabi/kernels.aln": "5b766aa0ef96cf9c6fd4cd3899452a1a8bd6c27ec33881be9a90378b8bebf20b",
@@ -76,7 +77,7 @@
     "bench/perf_guard/scicomp.aln": "f5b6b3a78188c6eb9d0eafbff1edab347ae3a70ed6818843655c3ef0ee73fd47",
     "examples/hello_pure.aln": "d6273ef5c9a02a75b2a183a1e16376a6f931d3d9b461b8c410500fffca6d98ad",
     "tests/multi_target/fixtures/leaf_cabi/pc.aln": "e76345fb37c48ea624ac1cb915d30a16ad67f908ab20a5f97e098afc8bf94ef3",
-    "tools/scripts/perf_guard/catalog.aln": "fe936e64e23df358256c308bd32ad64bec38768c642adea41ce0ebcfababc3b5"
+    "tools/scripts/perf_guard/catalog.aln": "028dfe9b11bb1e73c6768d7dfe92af63e07c245da15ec280fdd275ad479f3ff3"
   },
   "debts": [],
   "raises": [
@@ -206,6 +207,14 @@
       "new": 1623001,
       "to": 1623001,
       "reason": "measurement-scope fix: include non-.aln test sources (.mjs/.js/.cjs/.ts/.mts/.cts/.c/.h/.cu/.cuh/.cpp/.cc/.hpp/.metal/.m/.mm/.swift/.java/.kt/.rs/.go/.S/.py/.sh) alongside .aln, paired with strict +0 size.tests_non_aln.loc=135985 freeze",
+      "approver": "maintainer"
+    },
+    {
+      "metric": "size.tools.loc",
+      "old": 487454,
+      "new": 525456,
+      "to": 525456,
+      "reason": "exact like-for-like measurement-scope fix: include non-.aln tools sources (.py/.sh/.c/.h/.js/.mjs/.cjs/.ts/.mts/.cts/.cpp/.cc/.hpp) alongside .aln (487,454 .aln + 38,002 non-.aln = 525,456) with abs_limit_bytes=9749 preserving the exact prior +9,749 allowance (limit 535,205 = 497,203 .aln + 38,002 non-.aln at constant non-.aln LOC, so porting legacy non-.aln tools to .aln transfers budget 1:1 instead of failing the gate) paired with strict +0 abs_limit_bytes=0 on size.tools_non_aln.loc and size.tests_non_aln.loc",
       "approver": "maintainer"
     }
   ],
@@ -613,7 +622,7 @@
     "size.src.loc": 530000,
     "size.tests.loc": 1618374,
     "size.tests_non_aln.loc": 120363,
-    "size.tools.loc": 487454,
+    "size.tools.loc": 525456,
     "size.tools_non_aln.loc": 38002
   },
   "profiles": [

@@ -321,6 +321,7 @@
            (s2r (if (and has-s2r (not (null (get p "stage2_rss_ratchet_ok")))) "true" "false"))
            (has-pcs (has p "pc_lib_os_rss_solo"))
            (pcs (if (and has-pcs (not (null (get p "pc_lib_os_rss_solo")))) "true" "false"))
+           (tls (js/jget-str p "tools_loc_scope" ""))
            (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
       (cat "{\"schema\":\"alien-perf-guard-report/v2\""
            ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
@@ -334,6 +335,7 @@
            (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
            (if has-s2r (cat ",\"stage2_rss_ratchet_ok\":" s2r) "")
            (if has-pcs (cat ",\"pc_lib_os_rss_solo\":" pcs) "")
+           (if (equal tls "") "" (cat ",\"tools_loc_scope\":" (jstr tls)))
            ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0))
            ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
@@ -386,6 +388,10 @@
               ((and (has (cdr d) "pc_lib_os_rss_solo")
                     (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
                (map "error" (cat path ": malformed pc_lib_os_rss_solo")))
+              ((and (has (cdr d) "tools_loc_scope")
+                    (let ((tv (get (cdr d) "tools_loc_scope")))
+                      (not (and (stringp tv) (equal tv "multi-lang")))))
+               (map "error" (cat path ": malformed or unknown tools_loc_scope")))
               ((not (or (equal (js/jget-str (cdr d) "status" "") "PASS")
                         (equal (js/jget-str (cdr d) "status" "") "FAIL")))
                (map "error" (cat path ": cannot compare report with status "
@@ -402,7 +408,8 @@
                      (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)
                              "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")
                              "stage2-ratchet-ok" (js/jget-bool (cdr d) "stage2_rss_ratchet_ok" t)
-                             "pc-lib-os-solo" (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil))))))))))))
+                             "pc-lib-os-solo" (js/jget-bool (cdr d) "pc_lib_os_rss_solo" nil)
+                             "tools-loc-scope" (if (has (cdr d) "tools_loc_scope") (get (cdr d) "tools_loc_scope") ""))))))))))))
 
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs
   ;; (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
@@ -554,6 +561,16 @@
                    " vs "
                    (if (has (get hr "vals") "size.tests_non_aln.loc") "multi-language" "legacy .aln-only")
                    "); regenerate baseline on current Perf-Guard for comparable size.tests.loc")))
+        ((and (or (and (has (get br "vals") "size.tools.loc") (has (get hr "vals") "size.tools.loc"))
+                  (and (has (get br "vals") "size.tools_non_aln.loc") (has (get hr "vals") "size.tools_non_aln.loc")))
+              (not (equal (equal (get br "tools-loc-scope") "multi-lang")
+                          (equal (get hr "tools-loc-scope") "multi-lang"))))
+         (vec 2 nil nil nil nil nil
+              (cat "compare-reports: incompatible size.tools.loc scope ("
+                   (if (equal (get br "tools-loc-scope") "multi-lang") "multi-language" "legacy .aln-only")
+                   " vs "
+                   (if (equal (get hr "tools-loc-scope") "multi-lang") "multi-language" "legacy .aln-only")
+                   "); regenerate baseline on current Perf-Guard for comparable size.tools{.loc,_non_aln.loc}")))
         (t (let* ((bm (get br "vals"))
                   (hm (get hr "vals"))
                   (both-perf (and (get br "perf") (get hr "perf")))
