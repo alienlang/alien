@@ -549,6 +549,12 @@
             (flush-cfx-reps (i32-vec-set tspan ci (fx+ (i32-vec-ref tspan ci) (fx- tf 1))) tstat (fx+ rs 1) rcnt))
           (flush-cfx-reps tspan tstat (fx+ rs 1) rcnt)))))
 
+  ;; Copies all non-repeated packed postings from tstat64[8..8+lcnt) into rpost[rp..] (rcnt == 0 fast path: zero sign branch!).
+  (def- flush-rpost-all ((rpost !i32-vec) (tstat &i64-vec) (j i64) (lcnt i64) (rp i64)) -> !i32-vec
+    (if (fx>= j lcnt)
+      (i32-vec-set rpost 0 rp)
+      (flush-rpost-all (i32-vec-set rpost rp (t64-ref tstat (fx+ 8 j))) tstat (fx+ j 1) lcnt (fx+ rp 1))))
+
   ;; Ensures capacity in rpost and flushes inline postings + rcnt repeated postings from tstat64.
   (def- flush-rpost-tstat ((tstat &i64-vec) (lcnt i64) (rcnt i64) (rpost !i32-vec)) -> !i32-vec
     (let* ((rp (i32-vec-ref rpost 0))
@@ -556,10 +562,12 @@
            (cap (i32-vec-len rpost))
            ((r0 !i32-vec) (if (fx> need cap)
                             (lim/grow-i32-vec rpost rp (lim/grow-cap-clamped cap need (lim/i32-vec-limit)) 0)
-                            rpost))
-           ((r1 !i32-vec) (flush-rpost-inline r0 tstat 0 lcnt rp))
-           (rp1 (i32-vec-ref r1 0)))
-      (if (fx> rcnt 0) (flush-rpost-reps r1 tstat 0 rcnt rp1) r1)))
+                            rpost)))
+      (if (fx= rcnt 0)
+        (flush-rpost-all r0 tstat 0 lcnt rp)
+        (let* (((r1 !i32-vec) (flush-rpost-inline r0 tstat 0 lcnt rp))
+               (rp1 (i32-vec-ref r1 0)))
+          (flush-rpost-reps r1 tstat 0 rcnt rp1)))))
 
   ;; Walks rem linked positions starting at p in work[pn-off+...] into rpos[rp..] (6 params, zero spills).
   (def- flush-pos-chain ((rpos !i32-vec) (work &i32-vec) (pn-off i64) (p i64) (rp i64) (rem i64)) -> !i32-vec
@@ -1086,13 +1094,13 @@
           (if (fx>= v 0)
             (let* ((tid (fxand v 2097151))
                    (dst (i32-vec-ref cur tid))
-                   ((cur1 !i32-vec) (i32-vec-set cur tid (fx+ dst 1)))
+                   ((cur1 !i32-vec) (i32-vec-set cur tid (fxand (fx+ dst 1) 134217727)))
                    ((pd1 !i32-vec) (i32-vec-set pdocs dst d)))
               (scatter-pdocs-ptfs pd1 ptfs cur1 rpost drend (fx+ rp 1) ddend))
             (let* ((tid (fx- -1 v))
                    (tf (i32-vec-ref rpost (fx+ rp 1)))
                    (dst (i32-vec-ref cur tid))
-                   ((cur1 !i32-vec) (i32-vec-set cur tid (fx+ dst 1)))
+                   ((cur1 !i32-vec) (i32-vec-set cur tid (fxand (fx+ dst 1) 134217727)))
                    ((pd1 !i32-vec) (i32-vec-set pdocs dst d))
                    ((pt1 !i32-vec) (if (fx> tf 1) (i32-vec-set ptfs dst tf) ptfs)))
               (scatter-pdocs-ptfs pd1 pt1 cur1 rpost drend (fx+ rp 2) ddend)))))))
@@ -1120,14 +1128,14 @@
           (if (fx>= v 0)
             (let* ((tid (fxand v 2097151))
                    (dst (i32-vec-ref cur tid))
-                   ((cur1 !i32-vec) (i32-vec-set cur tid (fx+ dst 1)))
+                   ((cur1 !i32-vec) (i32-vec-set cur tid (fxand (fx+ dst 1) 134217727)))
                    ((pp1 !i32-vec) (i32-vec-set ppos dst (fxshr v 21))))
               (scatter-ppos pp1 cur1 rpost rpos (fx+ rpsrc 1) rpend))
             (let* ((src (fxshr rpsrc 27))
                    (tid (fx- -1 v))
                    (tf (i32-vec-ref rpost (fx+ rp 1)))
                    (dst (i32-vec-ref cur tid))
-                   ((cur1 !i32-vec) (i32-vec-set cur tid (fx+ dst tf)))
+                   ((cur1 !i32-vec) (i32-vec-set cur tid (fxand (fx+ dst tf) 134217727)))
                    ((pp1 !i32-vec) (copy-pos-run ppos rpos src dst tf)))
               (scatter-ppos pp1 cur1 rpost rpos (fx+ rpsrc (fx+ (fxshl tf 27) 2)) rpend)))))))
 
