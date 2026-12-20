@@ -81,6 +81,9 @@ build/alien --render rust --lib-dir lib --file path/to/file.aln
 - **Scoped Bump Arenas & In-Place Scanning:**
   - Wrap short-lived parse/build/transform work in `(with-arena ...)` so temporary allocations rewind in `O(1)` on exit while evacuating only the live return graph.
   - Scan buffers in place using `slice`, `bytes-*`, `string-eq-at`, and `string-find` instead of copying substrings inside loops (note that an escaping `slice` still allocates a small descriptor).
+- **Verified SIMD16 Hash Tables & Pure `f32` Primitives:**
+  - For hot hash tables and group lookups, reuse [`lib/swiss_map.aln`](../../lib/swiss_map.aln) or the cross-target inline 16-byte SIMD control-group intrinsics `u8-vec-eq16-mask` and `u8-vec-msb16-mask` (SSE2 / NEON / SIMD128) instead of scalar 1-slot probing.
+  - For single-precision math and binary float codecs, reuse correctly-rounded [`lib/f32_math.aln`](../../lib/f32_math.aln) and the inline `f64->f32-bits` / `f32-bits->f64` intrinsics instead of slow `f64` conversions or C wrappers.
 - **Pure Multicore Parallelism & Green Actors:**
   - Use `par-let`, `pmap-vec`, and `pfold` for deterministic multicore CPU work (`--caps none`).
   - Use `--acr` (`spawn`, `send`, `recv-match`, plus `start-supervisor-typed` from [`lib/acr_supervisor.aln`](../../lib/acr_supervisor.aln)) for high-concurrency I/O and services (see [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln) and [`docs/concurrency-guide.md`](../../docs/concurrency-guide.md)).
@@ -144,6 +147,9 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - `--verify-native` enforces `(decreases ...)` on recursive typed functions and proves 61-bit fixnum bounds on `i64` parameters and `fx+`/`fx*` (use arbitrary-precision `int` + `+`/`*` when accumulators are unbounded).
   - Check fast with `build/alien --verify-native`; run full Lean 4 kernel checking with `build/alien --verify`.
   - Report proof scope honestly: distinguish compiler-extracted contracts (`alien-lean` / `--verify`) from hand-written Lean 4 abstract models, and describe `0 sorry` as zero skipped proof steps inside Lean within the stated formal model.
+- **Verified Zero-Alloc Wire & Auth Codecs (`lib/*_checked.aln`):**
+  - At untrusted network, protocol, or serialization boundaries, reuse Alien's mechanically extracted Lean 4.36.0 checked codecs (`lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto}_checked.aln` and any newer `lib/*_checked.aln` modules, preferring their zero-alloc reusable `-into` scratch entry points) rather than rolling ad-hoc parsers.
+  - When authoring a new security-critical wire or auth validator, match the same standard: `--caps none --strict-types`, iterative `O(1)`-stack traversal (Wasm32 `--wasm-no-tail-call` safe), mechanical `alien-lean` extraction (`-- @alien-proof: extracted`), exact error-code and encoder-roundtrip proofs (`0 sorry`, `0` axioms), and a real-production mutant gate.
 - **IR & Constant-Time Audits (`--verify-ir`, `alien-ir-verify`):**
   - Pass `--verify-ir` when checking non-ACR compiler/optimizer/backend or hot-loop codegen changes.
   - For cryptographic code, annotate audited functions with `;; ct-check:` docblocks, run `build/alien-ir-verify --ct-check-all --file path/to/crypto.aln`, and confirm a nonzero audited function count in `CT-CHECK SUMMARY` (for example [`examples/crypto_ct_verified.aln`](../../examples/crypto_ct_verified.aln)). Audit hand-emitted leaves on a `-g` ELF via `build/alien-ir-verify --ct-leaf <debug.elf> --leaf <sym> --arch x86-64|aarch64` (see [`docs/CRYPTOGRAPHY.md`](../../docs/CRYPTOGRAPHY.md)).
