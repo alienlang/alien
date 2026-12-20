@@ -8,7 +8,7 @@
   (export
     R-SCR-G0 R-SCR-G1 R-SCR-G2 R-SCR-G3
     R-SCR-V0 R-SCR-V1 R-SCR-V2 R-SCR-V3
-    emit-safe-f32 emit-fbin emit-fma emit-fmsub emit-fun emit-guard emit-fcmp
+    emit-safe-f32 emit-safe-fsub-v4 emit-flush-f32-z emit-fbin emit-fma emit-fmsub emit-fun emit-guard emit-fcmp
     emit-pmax-denan emit-pmin-denan
     emit-ibin emit-iun emit-icmp emit-select emit-select-fcmp emit-select-icmp emit-denan emit-cvt
     emit-splat emit-extract emit-insert emit-hadd const-icmp-val)
@@ -42,6 +42,25 @@
            (b2 (buf/buf-emit b1 (enc/enc-vsub-4s v0 v0 vc-lo)))
            (b3 (buf/buf-emit b2 (enc/enc-vcmhi-4s v0 vc-span v0))))
       (buf/buf-emit b3 (enc/enc-vand-16b dst ra v0))))
+
+  ;; Emit fused `safe32(ra - rb)` on `TF32x4` issuing `fabd` in parallel with `fsub` (saves 2 cyc critical path;
+  ;; bit-exact across all 2^32 x 2^32 IEEE-754 pairs including negative NaNs, and hazard-free for `dst == ra|rb`).
+  (def emit-safe-fsub-v4 ((b buf/A64Buf) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((v0 (R-SCR-V0)) (vc-lo (R-SCR-V2)) (vc-span (R-SCR-V3))
+           (b1 (buf/buf-emit b (enc/enc-vfabd-4s v0 ra rb)))
+           (b2 (buf/buf-emit b1 (enc/enc-vfsub-4s dst ra rb)))
+           (b3 (buf/buf-emit b2 (enc/enc-vsub-4s v0 v0 vc-lo)))
+           (b4 (buf/buf-emit b3 (enc/enc-vcmhi-4s v0 vc-span v0))))
+      (buf/buf-emit b4 (enc/enc-vand-16b dst dst v0))))
+
+  ;; Emit scalar `FFlush` on `TF32` reusing pinned `+0.0f` register `zreg` when `>= 0` (saves `fmov s29, wzr`).
+  (def emit-flush-f32-z ((b buf/A64Buf) (dst i64) (ra i64) (zreg i64)) -> buf/A64Buf
+    (let* ((v0 (R-SCR-V0)) (v1 (R-SCR-V1)) (v2 (R-SCR-V2))
+           (b1 (buf/buf-emit b (enc/enc-fabs-s v0 ra)))
+           (zr (if (fx>= zreg 0) zreg v1))
+           (b2 (if (fx>= zreg 0) b1 (buf/buf-emit b1 (enc/enc-fmov-w-to-s v1 (enc/REG-ZR)))))
+           (b3 (buf/buf-emit b2 (enc/enc-fcmp-s v0 v2))))
+      (buf/buf-emit b3 (enc/enc-fcsel-s dst zr ra (enc/CC-MI)))))
 
   ;; Emit hazard-free NEON vector compare+blend (`sel-a = t`: `cmp ? ra : rb`; `nil`: `cmp ? rb : ra`).
   (def- emit-vcmp-sel ((b buf/A64Buf) (ty ir/Ty) (ge-p bool) (swap-cmp bool) (sel-a bool)

@@ -195,15 +195,6 @@
         ((ir/SIf _ th el) (or (stmts-has-loop-p th) (stmts-has-loop-p el) (stmts-has-loop-p (cdr ss))))
         (_ (stmts-has-loop-p (cdr ss))))))
 
-  ;; Build initial `nn` map seeded with statically proven-finite `KState`/`KConst` regions and delay lines.
-  (def- prog-base-nn ((p sc/Program)) -> (map str bool)
-    (let* ((m1 (map-fold (lambda ((acc (map str bool)) (rn str) (_ bool)) -> (map str bool)
-                           (map-put acc (cat "__freg_" rn) t))
-                         (map) (ec/prog-finite-regions p))))
-      (map-fold (lambda ((acc (map str bool)) (ln str) (_ bool)) -> (map str bool)
-                  (map-put acc (cat "__fdl_" ln) t))
-                m1 (ec/prog-finite-delays p))))
-
   ;; Emit segment-hoisted `SLet`s and register-resident `KState` promotions (leaving XMM/YMM headroom for inner loops).
   (def- emit-seg-hoist ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (n-fr i64) (rem-b i64)
                         (eval-base i64) (loc-base i64) (out-base i64)
@@ -248,8 +239,10 @@
                   (kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap0))
                   (kpre0 (car kp0))
                   (n-ks (len kpre0))
+                  (b0-cp (if (null kpre0) (cdr sp) (ec/copy-prop-xvar-stmts (car (cdr kp0)))))
+                  (post-pk (if (null kpre0) inner-pk (car (ra/stmts-peak-regs b0-cp))))
                   ;; Reserve `n-ks + need-in` regs for `KState` and inner loop temps so inner temps NEVER spill!
-                  (need-y (cond ((fx< inner-pk 4) 4) ((fx> inner-pk 10) 10) (t inner-pk)))
+                  (need-y (cond ((fx< post-pk 4) 4) ((fx> post-pk 10) 10) (t post-pk)))
                   (rem-hoist-v (if ymm-p
                                  (fx- (fx- vcap (fx+ n-ks need-y)) used-v0)
                                  (fx- (fx- vcap (fx+ n-ks need-in)) used-v0)))
@@ -270,7 +263,10 @@
                   (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) (has-loop (if (fx> inner-pk 8) 8 inner-pk)) (t need-in)))
                   (ks-cap (if (and (fx> free-v ks-res) (fx> free-g 0))
                             (let ((c (fx- free-v ks-res))) (if (fx> c 10) 10 c)) 0))
-                  (kp (if (fx= ks-cap ks-cap0) kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
+                  (kp (if (fx= ks-cap ks-cap0)
+                        (cons kpre0 (cons b0-cp (cdr (cdr kp0))))
+                        (let ((kps (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
+                          (cons (car kps) (cons (ec/copy-prop-xvar-stmts (car (cdr kps))) (cdr (cdr kps)))))))
                   (kpre (car kp)) (body1 (car (cdr kp))) (flushes (cdr (cdr kp)))
                   (h-nn (ex/stmts-collect-nn kpre h-nn0))
                   (kr (if (null kpre) (cons b1 (cons lp1 henv1)) (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
@@ -907,7 +903,7 @@
                       (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((n-fr (count-frame-steps sts 0))
            (dir-io-si (direct-io-step-idx p sts))
-           (base-nn (prog-base-nn p))
+           (base-nn (ec/prog-base-nn p))
            (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p base-nn nil))
            (b30a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
            (spare-g (fx- (ra/lp-free-gregs lp-ha) (plans-peak-gregs plans 0)))

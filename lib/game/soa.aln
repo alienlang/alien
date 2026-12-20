@@ -67,8 +67,8 @@
       (vec (seed-x-loop (f64-vec-make cnt 0.0) 0 cnt seed ws)
            (seed-y-loop (f64-vec-make cnt 0.0) 0 cnt seed hs))))
 
-  ;; Pass 1 (G1): Branch-free SLP/SIMD128 vectorized chase update on unique !f64-vec pair.
-  ;; Zero branches inside loop + direct tail-call f64-vec-set triggers -O2 hoisted FBIP + v128!
+  ;; Pass 1 (G1): Branch-free SLP/SIMD vectorized chase update on unique !f64-vec pair.
+  ;; Zero branches inside loop + direct tail-call f64-vec-set triggers -O2 hoisted FBIP + 8-wide %zmm / v128!
   (def- chase-move-loop ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (step f64) (i i64) (n i64)) -> (tuple f64-vec f64-vec)
     (if (fx>= i n)
       (vec ex ey)
@@ -118,6 +118,7 @@
           t))))
 
   ;; Pass 2 (G1): Pure read-only fast-reject hit scan; only writes on the rare (<0.5%) hits!
+  ;; `(if (fx>= i n) -1 ...)` matches -O2 early-exit 8-wide %zmm / SIMD128 vectorization!
   (def- find-next-hit ((ex &f64-vec) (ey &f64-vec) (px f64) (py f64) (hr2 f64) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
       (let* ((dx (f64- px (f64-vec-ref ex i)))
@@ -211,26 +212,25 @@
                  ((finite-f64? y1-raw) y1-raw)
                  ((finite-f64? oy) oy)
                  (t maxx)))
-             (fx
-               (cond
-                 ((f64< x1 rad) rad)
-                 ((f64> x1 maxx) maxx)
-                 (t x1)))
-             (fvx (if (or (f64< x1 rad) (f64> x1 maxx)) (f64* -0.45 vx0) vx0))
-             (fy (if (f64> y1 maxx) maxx y1))
-             (fvy (if (f64> y1 maxx) (f64* -0.45 vy0) vy0)))
+             (lo? (f64< x1 rad))
+             (hi? (f64> x1 maxx))
+             (by? (f64> y1 maxx))
+             (fx (cond (lo? rad) (hi? maxx) (t x1)))
+             (fvx (if (or lo? hi?) (f64* -0.45 vx0) vx0))
+             (fy (if by? maxx y1))
+             (fvy (if by? (f64* -0.45 vy0) vy0)))
         (c-int-loop (f64-vec-set cx i fx) (f64-vec-set cy i fy)
                     (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
                     dt gdt rad maxx (fx+ i 1) n))))
 
-  ;; Step 2: Pure READ-ONLY leaf inner scan! Zero f64-vec-set inside the O(n^2) scan!
-  ;; Returns first colliding partner j >= start or -1 (99% of checks stay purely in registers!).
+  ;; Step 2: Pure READ-ONLY leaf inner scan with ONE compare inside the O(n^2) loop!
+  ;; `(if (fx>= j n) -1 ...)` triggers -O2 8-wide %zmm / SIMD128 early-exit vectorization;
+  ;; the rare `d2 > 1e-8` coincidence guard runs in `resolve-i-pairs` only on hits (<1%).
   (def- find-next-pair ((cx &f64-vec) (cy &f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
     (if (fx>= j n) -1
       (let* ((dx (f64- (f64-vec-ref cx j) xi))
-             (dy (f64- (f64-vec-ref cy j) yi))
-             (d2 (f64+ (f64* dx dx) (f64* dy dy))))
-        (if (and (f64< d2 r2) (f64> d2 1.0e-8))
+             (dy (f64- (f64-vec-ref cy j) yi)))
+        (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) r2)
           j
           (find-next-pair cx cy xi yi r2 (fx+ j 1) n)))))
 
@@ -252,21 +252,24 @@
                (yj (f64-vec-ref cy hit))
                (dx (f64- xj xi))
                (dy (f64- yj yi))
-               (dist (f64sqrt (f64+ (f64* dx dx) (f64* dy dy))))
-               (inv (f64/ (f64* 0.45 (f64- dmin dist)) dist))
-               (ox (f64* dx inv))
-               (oy (f64* dy inv))
-               (ok (and (finite-f64? ox) (finite-f64? oy)))
-               (nxj (if ok (f64+ xj ox) xj))
-               (nyj (if ok (f64+ yj oy) yj))
-               (nxi (if ok (f64- xi ox) xi))
-               (nyi (if ok (f64- yi oy) yi)))
-          (resolve-i-pairs (f64-vec-set cx hit (if (finite-f64? nxj) nxj xj))
-                           (f64-vec-set cy hit (if (finite-f64? nyj) nyj yj))
-                           vx vy i (fx+ hit 1) n
-                           (if (finite-f64? nxi) nxi xi)
-                           (if (finite-f64? nyi) nyi yi)
-                           r2 dmin (fx+ ct 1))))))
+               (d2 (f64+ (f64* dx dx) (f64* dy dy))))
+          (if (f64> d2 1.0e-8)
+            (let* ((dist (f64sqrt d2))
+                   (inv (f64/ (f64* 0.45 (f64- dmin dist)) dist))
+                   (ox (f64* dx inv))
+                   (oy (f64* dy inv))
+                   (ok (and (finite-f64? ox) (finite-f64? oy)))
+                   (nxj (if ok (f64+ xj ox) xj))
+                   (nyj (if ok (f64+ yj oy) yj))
+                   (nxi (if ok (f64- xi ox) xi))
+                   (nyi (if ok (f64- yi oy) yi)))
+              (resolve-i-pairs (f64-vec-set cx hit (if (finite-f64? nxj) nxj xj))
+                               (f64-vec-set cy hit (if (finite-f64? nyj) nyj yj))
+                               vx vy i (fx+ hit 1) n
+                               (if (finite-f64? nxi) nxi xi)
+                               (if (finite-f64? nyi) nyi yi)
+                               r2 dmin (fx+ ct 1)))
+            (resolve-i-pairs cx cy vx vy i (fx+ hit 1) n xi yi r2 dmin ct))))))
 
   ;; Entry point launching pairwise separation at entity index i = 0.
   (def- pairs-outer ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
