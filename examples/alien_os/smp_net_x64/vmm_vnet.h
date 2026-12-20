@@ -395,4 +395,77 @@ static int vnet_mmio(Vnet *v, uint64_t off, int is_write, uint8_t *data, uint32_
     return rc;
 }
 
+#ifdef ALIEN_OS_VNET_EXPORT
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+_Static_assert(NET_RXD == 0x1000ULL && NET_RXA == 0x1400ULL && NET_RXU == 0x1800ULL &&
+                   NET_TXD == 0x2000ULL && NET_TXA == 0x2400ULL && NET_TXU == 0x2800ULL &&
+                   0x4000ULL >= NET_DMA_OFF && 0x8000ULL >= NET_DMA_OFF &&
+                   NET_DMA_OFF == 0x1000ULL && NET_TXB == 0x23000ULL &&
+                   NET_LEN == 0x43000ULL && G_NET == 0x1800000ULL,
+               "unit-test rings use the guest's net-region layout");
+Vnet *vnet_abi_new(void) { return (Vnet *)calloc(1, sizeof(Vnet)); }
+void vnet_abi_free(Vnet *v) { free(v); }
+void vnet_abi_init_dev(Vnet *v, uint8_t *dma, uint64_t base, uint64_t sz, int fd, int poll) {
+    vnet_init_dev(v, dma, base, sz, fd, poll);
+}
+void vnet_abi_init_net_region(Vnet *v, uint8_t *net, uint64_t gpa, int fd, int poll) {
+    vnet_init_net_region(v, net, gpa, fd, poll);
+}
+void vnet_abi_destroy(Vnet *v) { pthread_mutex_destroy(&v->lock); }
+int vnet_abi_wr(Vnet *v, uint64_t off, uint32_t val) {
+    uint8_t d[4];
+    memcpy(d, &val, 4);
+    return vnet_mmio(v, off, 1, d, 4);
+}
+uint32_t vnet_abi_rd(Vnet *v, uint64_t off) {
+    uint8_t d[4] = {0};
+    vnet_mmio(v, off, 0, d, 4);
+    uint32_t val;
+    memcpy(&val, d, 4);
+    return val;
+}
+int vnet_abi_tx_drain(Vnet *v) { return vnet_tx_drain(v); }
+int vnet_abi_rx_deliver(Vnet *v, const uint8_t *frame, uint64_t n) { return vnet_rx_deliver(v, frame, (size_t)n); }
+uint64_t vnet_abi_gpa(Vnet *v, uint64_t a, uint64_t n) { return (uint64_t)(uintptr_t)vnet_gpa(v, a, n); }
+uint64_t vnet_abi_field(Vnet *v, int which) {
+    switch (which) {
+    case 0: return (uint64_t)atomic_load(&v->broken);
+    case 1: return (uint64_t)atomic_load(&v->tx_pending);
+    case 2: return v->tx_frames;
+    case 3: return v->rx_frames;
+    case 4: return __atomic_load_n(&v->rx_drops, __ATOMIC_RELAXED);
+    case 5: return v->q[0].last_avail;
+    case 6: return v->q[0].used_idx;
+    case 7: return v->q[1].last_avail;
+    case 8: return v->q[1].used_idx;
+    default: return 0;
+    }
+}
+void vnet_abi_set_q(Vnet *v, int qi, uint32_t la, uint32_t ui) {
+    if (qi < 0 || qi >= 2) return;
+    v->q[qi].last_avail = (uint16_t)la;
+    v->q[qi].used_idx = (uint16_t)ui;
+}
+void vnet_abi_set_tx_pending(Vnet *v, int val) { atomic_store(&v->tx_pending, val); }
+void vnet_abi_store_u16_rel(uint8_t *p, uint32_t val) {
+    __atomic_store_n((uint16_t *)p, (uint16_t)val, __ATOMIC_RELEASE);
+}
+uint32_t vnet_abi_load_u16_acq(const uint8_t *p) { return __atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE); }
+int vnet_abi_sockpair(int *fds) { return socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds); }
+void vnet_abi_sock_small_bufs(int fd0, int fd1, int sz) {
+    setsockopt(fd0, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    setsockopt(fd1, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+}
+int64_t vnet_abi_send_nb(int fd, const uint8_t *buf, uint64_t n) {
+    ssize_t r = send(fd, buf, (size_t)n, MSG_DONTWAIT);
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) return -1;
+    return r <= 0 ? -2 : (int64_t)r;
+}
+int64_t vnet_abi_recv_nb(int fd, uint8_t *buf, uint64_t cap) { return (int64_t)recv(fd, buf, (size_t)cap, MSG_DONTWAIT); }
+void vnet_abi_close(int fd) { close(fd); }
+#endif
+
 #endif

@@ -2254,14 +2254,31 @@
 
 ;; Exercise shared I/O bounds and warm restore metadata with no KVM or payload execution.
 (def- check-vmm-policy-p ((work str)) -> bool (!fs-ro !exec !io)
-  (let ((cc (sh/which "cc")) (exe (cat work "/vmm-policy-test")))
+  (let ((cc (sh/which "cc"))
+        (pol-o (cat work "/kvm_boot_policy.o"))
+        (aln-o (cat work "/vmm_policy_test.o"))
+        (exe (cat work "/vmm-policy-test")))
     (if (null cc)
       (progn (print-err "FAIL: VMM policy check requires the boot build's cc") nil)
-      (let* ((build (sh/exec-timeout 30 nil
-                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                        "examples/alien_os/boot_x64/vmm_policy_test.c" "-o" exe) ""))
+      (let* ((b-pol (sh/exec-timeout 30 nil
+                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-x" "c"
+                        "-DALIEN_OS_KVM_BOOT_POLICY_EXPORT"
+                        "-include" "linux/kvm.h" "-include" "stddef.h" "-include" "stdint.h"
+                        "-include" "string.h" "-include" "sys/mman.h"
+                        "-include" "examples/alien_os/boot_x64/boot_bench_protocol.h"
+                        "-DGUEST_RAM_SIZE=8388608ULL" "-DGUEST_PAGE_SIZE=4096ULL"
+                        "-DCOM1_BASE=0x3f8u" "-DCOM1_END=0x3ffu" "-DACPI_PORT=0x604u"
+                        "-c" "examples/alien_os/boot_x64/kvm_boot_policy.h" "-o" pol-o) ""))
+             (b-aln (if (= (at b-pol 0) 0)
+                      (sh/exec-timeout 60 nil
+                        (list "./build/alien" "--strict-types" "--out-obj" aln-o
+                          "--file" "examples/alien_os/boot_x64/vmm_policy_test.aln") "")
+                      b-pol))
+             (build (if (= (at b-aln 0) 0)
+                      (sh/exec-timeout 30 nil (list cc aln-o pol-o "-lm" "-lpthread" "-o" exe) "")
+                      b-aln))
              (res (if (= (at build 0) 0) (sh/exec-timeout 10 nil (list exe) "") build)))
-        (if (= (at res 0) 0) t
+        (if (and (= (at res 0) 0) (s/contains (at res 1) "VMM-POLICY PASS")) t
           (progn (print-err (cat "FAIL: VMM I/O and warm restore policy: " (str res))) nil))))))
 
 ;; Check standalone loader parity, input protection and the packed COM1 checkpoint boundary.

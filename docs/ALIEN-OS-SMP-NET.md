@@ -31,7 +31,7 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` 
 - **`net_c.c`:** Bare-metal C twin of all 21 exported leaves (`gcc -O3 -mgeneral-regs-only`) with identical layouts, S1 capability rules (retired objects never resurrect, epochs saturate to `-1`, non-positive epochs never authorize), and modulo-2^64 cursors; failed checks trap with `ud2`.
 - **`smp_entry.S`:** Xen PVH 32-bit entry, kernel page tables and long mode, real-mode AP trampoline at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and Ring-3 domain code.
 - **`smp_kernel.c`:** Freestanding glue for per-CPU GDT, TSS, and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler/shootdown orchestration, and the serial shell.
-- **`kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.c`:** Rootless VMM with 64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, VirtIO 1.2 network device (`vmm_vnet.h` + `vnet_unit_test.c`), and scripted wire client.
+- **`kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.aln`:** Rootless VMM with 64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, VirtIO 1.2 network device (`vmm_vnet.h` + `vnet_unit_test.aln`), and scripted wire client.
 - **`net_linux.c`, `leaf_bench.c`, `leaf_security_test.c`:** Linux socket baselines, direct-call leaf benchmark, and negative security parity probe across both twins.
 
 The guest links the exact same entry stubs and glue twice, once against the Alien-S blob (`smpnet-aos.elf`) and once against the C twin (`smpnet-c.elf`).
@@ -115,7 +115,7 @@ Its three-phase suite validates ARP edge cases, nine echo sizes (up to 1,472 B),
 
 `tests/run_os_smp_net_test.aln` (accepting `--require-kvm` to fail closed on non-host skips) builds everything and runs **69 checks** (`69/69` passing on `/dev/kvm`):
 
-- **VirtIO 1.2 & DMA aperture unit tests (`vnet_unit_test.c`):**
+- **VirtIO 1.2 & DMA aperture unit tests (`vnet_unit_test.aln`):**
   - Tests invalid status transitions, `FEATURES_OK`/`DRIVER_OK` gating, queue mutations while ready, ring overlaps, `QueueReady` cursor resets, TX `EAGAIN` retry, oversized/empty RX drops, and cyclic/chained/invalid TX descriptors.
   - Verifies strict DMA aperture confinement, 16-bit avail/used wraparound (`test_aperture_and_wrap`), control-page exclusion (`test_control_page_exclusion`), and page-congruent host mappings (`test_driver_ok_gate`).
 - **ELF64 loader, CLI & port policy:**

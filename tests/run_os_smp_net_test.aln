@@ -543,17 +543,30 @@
         (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
         (find-phdr buf phoff (fx+ i 1) n tag want)))))
 
-;; Compiles and runs vnet_unit_test.c to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
+;; Compiles and runs vnet_unit_test.aln against vmm_vnet.h to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
 (def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
   (let ((cc (sh/which "cc"))
-        (src "examples/alien_os/smp_net_x64/vnet_unit_test.c"))
+        (hdr "examples/alien_os/smp_net_x64/vmm_vnet.h")
+        (src "examples/alien_os/smp_net_x64/vnet_unit_test.aln"))
     (cond
       ((null cc) (skip "vmm_vnet.h VirtIO 1.2 unit tests" "cc not found"))
       ((not (sh/exists-p src)) (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat src " not found")))
       (t
-       (let* ((bin (cat work "/vnet_unit_test"))
-              (b (sh/exec-timeout 60 nil
-                   (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" src "-o" bin) nil)))
+       (let* ((vnet-o (cat work "/vmm_vnet.o"))
+              (aln-o (cat work "/vnet_unit_test.o"))
+              (bin (cat work "/vnet_unit_test"))
+              (b-c (sh/exec-timeout 60 nil
+                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-D_GNU_SOURCE"
+                           "-DALIEN_OS_VNET_EXPORT" "-include" "errno.h" "-include" "stdio.h"
+                           "-I" "examples/alien_os/smp_net_x64"
+                           "-x" "c" "-c" hdr "-o" vnet-o) nil))
+              (b-a (if (fx= (at b-c 0) 0)
+                     (sh/exec-timeout 60 nil
+                       (list "./build/alien" "--strict-types" "--out-obj" aln-o "--file" src) nil)
+                     b-c))
+              (b (if (fx= (at b-a 0) 0)
+                   (sh/exec-timeout 60 nil (list cc aln-o vnet-o "-pthread" "-lm" "-o" bin) nil)
+                   b-a)))
          (if (not (fx= (at b 0) 0))
            (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat "build failed: " (at b 2)))
            (let ((r (sh/exec-timeout 30 nil (list bin) nil)))

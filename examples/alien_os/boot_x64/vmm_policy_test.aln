@@ -1,0 +1,162 @@
+;;; Pure-Alien host-side policy checks exercising kvm_boot_policy.h via extern-c.
+;;; No guest instructions or KVM ioctls are needed.
+
+(extern-c c-io-allowed "boot_policy_io_allowed"
+  ((port u32) (dir u32) (sz u32) (cnt u32) (packed-tx i32) (dlab i32)) -> i32)
+(extern-c c-kvm-run-size "boot_policy_kvm_run_size" () -> u64)
+(extern-c c-io-payload-valid "boot_policy_io_payload_valid"
+  ((sz u32) (cnt u32) (off u64) (map-size u64)) -> i32)
+(extern-c c-hybrid-span-valid "boot_policy_hybrid_span_valid"
+  ((start u64) (end u64)) -> i32)
+(extern-c c-dirty-bitmap-valid "boot_policy_dirty_bitmap_valid"
+  ((base-page u64) (pages u64) (bits c-ptr) (words u64)) -> i32)
+(extern-c c-snapshot-ram-valid "boot_policy_snapshot_ram_valid"
+  ((guest-addr u64) (clean-addr u64) (clean-bytes u64)) -> i32)
+(extern-c c-path-arg-valid "boot_policy_path_arg_valid"
+  ((path c-str)) -> i32)
+
+;; Guest RAM size (8 MiB) matching kvm_boot.c.
+(def- guest-ram-size () -> i64 8388608)
+
+;; Guest page size (4 KiB) matching kvm_boot.c.
+(def- guest-page-size () -> i64 4096)
+
+;; COM1 base I/O port (0x3f8).
+(def- com1-base () -> i64 1016)
+
+;; COM1 end I/O port (0x3ff).
+(def- com1-end () -> i64 1023)
+
+;; ACPI shutdown port (0x604).
+(def- acpi-port () -> i64 1540)
+
+;; Warm-reset low supervisor witness GPA (0x7000).
+(def- warm-low-gpa () -> i64 28672)
+
+;; Warm-reset high supervisor witness GPA (0x7fe000).
+(def- warm-high-gpa () -> i64 8380416)
+
+;; Unsigned 32-bit maximum value (UINT32_MAX).
+(def- u32-max () -> i64 4294967295)
+
+;; Unsigned 64-bit maximum value (UINT64_MAX / MAP_FAILED).
+(def- u64-max () -> int 18446744073709551615)
+
+;; Assert a policy predicate holds; prints a diagnostic and raises on failure.
+(def- check! ((cond-ok bool) (msg str)) -> bool !io
+  (if cond-ok t
+    (progn (print-err (cat "vmm_policy_test FAIL: " msg))
+           (error (cat "vmm_policy_test FAIL: " msg)))))
+
+;; Return true when boot_io_allowed returns non-zero for the given parameters.
+(def- io-ok? ((port i64) (dir i64) (sz i64) (cnt i64) (packed i64) (dlab i64)) -> bool !ffi
+  (not (fx= (c-io-allowed port dir sz cnt packed dlab) 0)))
+
+;; Verify unmodeled ports, boundary ports, and ACPI scalar 2-byte OUT rules.
+(def- check-io-ports-and-acpi () -> bool (!io !ffi)
+  (let ((c0 (com1-base))
+        (c1 (com1-end))
+        (ap (acpi-port)))
+    (and (check! (not (io-ok? 291 0 1 1 0 0)) "unmodeled 0x123 IN")
+         (check! (not (io-ok? 291 1 1 1 0 0)) "unmodeled 0x123 OUT")
+         (check! (not (io-ok? 128 1 1 1 0 0)) "unmodeled 0x80 OUT")
+         (check! (not (io-ok? 244 1 1 1 0 0)) "unmodeled 0xf4 OUT")
+         (check! (not (io-ok? (fx- c0 1) 0 1 1 0 0)) "COM1_BASE-1 IN")
+         (check! (not (io-ok? (fx- c0 1) 1 1 1 0 0)) "COM1_BASE-1 OUT")
+         (check! (not (io-ok? (fx+ c1 1) 0 1 1 0 0)) "COM1_END+1 IN")
+         (check! (not (io-ok? (fx+ c1 1) 1 1 1 0 0)) "COM1_END+1 OUT")
+         (check! (not (io-ok? (fx- ap 1) 0 2 1 0 0)) "ACPI-1 IN")
+         (check! (not (io-ok? (fx- ap 1) 1 2 1 0 0)) "ACPI-1 OUT")
+         (check! (not (io-ok? (fx+ ap 1) 0 2 1 0 0)) "ACPI+1 IN")
+         (check! (not (io-ok? (fx+ ap 1) 1 2 1 0 0)) "ACPI+1 OUT")
+         (check! (not (io-ok? ap 0 2 1 0 0)) "ACPI IN rejected")
+         (check! (not (io-ok? ap 1 1 1 0 0)) "ACPI 1-byte OUT rejected")
+         (check! (not (io-ok? ap 1 4 1 0 0)) "ACPI 4-byte OUT rejected")
+         (check! (not (io-ok? ap 1 2 2 0 0)) "ACPI count=2 OUT rejected")
+         (check! (io-ok? ap 1 2 1 0 0) "ACPI 2-byte scalar OUT allowed"))))
+
+;; Verify COM1 register permissions, string batches, packed TX gating, and kvm_run bounds.
+(def- check-io-com1-and-payload () -> bool (!io !ffi)
+  (let ((c0 (com1-base))
+        (c1 (com1-end))
+        (rsz (c-kvm-run-size)))
+    (and (check! (not (io-ok? c0 2 1 1 0 0)) "COM1 invalid dir=2")
+         (check! (not (io-ok? c0 1 1 0 0 0)) "COM1 count=0")
+         (check! (not (io-ok? c0 1 1 17 0 0)) "COM1 count=17 rejected")
+         (check! (io-ok? c0 1 1 16 0 0) "COM1 count=16 allowed")
+         (check! (not (io-ok? c0 1 1 2 0 1)) "COM1 batch with DLAB rejected")
+         (check! (not (io-ok? c0 0 2 1 1 0)) "COM1 2-byte IN rejected")
+         (check! (not (io-ok? c0 1 2 1 0 0)) "COM1 2-byte OUT unnegotiated")
+         (check! (not (io-ok? c0 1 4 1 0 0)) "COM1 4-byte OUT unnegotiated")
+         (check! (not (io-ok? c0 1 4 1 1 1)) "COM1 4-byte OUT with DLAB")
+         (check! (not (io-ok? (fx+ c0 1) 1 4 1 1 0)) "COM1+1 4-byte OUT rejected")
+         (check! (io-ok? (fx+ c0 5) 0 1 1 0 0) "COM1 LSR IN allowed")
+         (check! (not (io-ok? (fx+ c0 5) 1 1 1 1 0)) "COM1 LSR OUT rejected")
+         (check! (io-ok? (fx+ c0 6) 0 1 1 0 0) "COM1 MSR IN allowed")
+         (check! (not (io-ok? (fx+ c0 6) 1 1 1 1 0)) "COM1 MSR OUT rejected")
+         (check! (io-ok? c1 0 1 1 0 0) "COM1 SCR IN allowed")
+         (check! (io-ok? c1 1 1 1 0 0) "COM1 SCR OUT allowed")
+         (check! (not (io-ok? c1 1 2 1 1 0)) "COM1 SCR 2-byte OUT rejected")
+         (check! (not (io-ok? c1 1 1 2 1 0)) "COM1 SCR count=2 OUT rejected")
+         (check! (io-ok? c0 1 2 1 1 0) "COM1 packed 2-byte OUT allowed")
+         (check! (io-ok? c0 1 4 1 1 0) "COM1 packed 4-byte OUT allowed")
+         (check! (not (fx= (c-io-payload-valid 2 1 rsz (+ rsz 2)) 0)) "payload exact fit")
+         (check! (fx= (c-io-payload-valid 2 1 rsz (+ rsz 1)) 0) "payload 1 byte short")
+         (check! (fx= (c-io-payload-valid 1 1 rsz rsz) 0) "payload zero remaining")
+         (check! (fx= (c-io-payload-valid 1 1 (- rsz 1) (+ rsz 2)) 0) "payload offset below sizeof run")
+         (check! (fx= (c-io-payload-valid 1 1 (u64-max) (+ rsz 2)) 0) "payload offset UINT64_MAX")
+         (check! (fx= (c-io-payload-valid 4 (u32-max) rsz (+ rsz 4096)) 0) "payload 4*UINT32_MAX overflow")
+         (check! (fx= (c-io-payload-valid 255 (u32-max) rsz (+ rsz 4096)) 0) "payload 255*UINT32_MAX overflow"))))
+
+;; Verify dirty-bitmap bounds, hybrid span bounds, snapshot RAM guards, and CLI path rules.
+(def- check-restore () -> bool (!io !ffi)
+  (let* ((last-page (fx- (fx/ (guest-ram-size) (guest-page-size)) 1))
+         (bits (ffi-alloc-buf 16))
+         (bad-pad (ffi-alloc-buf 16))
+         (guest-buf (ffi-alloc-buf 16))
+         (clean-buf (ffi-alloc-buf 16))
+         (_ (ffi-write-u64 bits 0 0))
+         (_ (ffi-write-u64 bits 8 1))
+         (_ (ffi-write-u64 bad-pad 0 0))
+         (_ (ffi-write-u64 bad-pad 8 2))
+         (ok (and (check! (not (fx= (c-dirty-bitmap-valid 0 65 bits 2) 0)) "bitmap 65 pages valid")
+                  (check! (not (fx= (c-dirty-bitmap-valid last-page 1 bits 1) 0)) "bitmap last page valid")
+                  (check! (fx= (c-dirty-bitmap-valid 0 65 bits 1) 0) "bitmap truncated words rejected")
+                  (check! (fx= (c-dirty-bitmap-valid 0 65 bad-pad 2) 0) "bitmap dirty tail bit rejected")
+                  (check! (fx= (c-dirty-bitmap-valid 0 64 bits 2) 0) "bitmap dirty unused word rejected")
+                  (check! (fx= (c-dirty-bitmap-valid last-page 2 bits 2) 0) "bitmap past ram_pages rejected")
+                  (check! (fx= (c-dirty-bitmap-valid (u64-max) 1 bits 1) 0) "bitmap base_page UINT64_MAX rejected")
+                  (check! (fx= (c-dirty-bitmap-valid 0 (u64-max) bits 2) 0) "bitmap pages UINT64_MAX rejected")
+                  (check! (not (fx= (c-hybrid-span-valid 1048576 1179648) 0)) "hybrid span 0x100000..0x120000")
+                  (check! (not (fx= (c-hybrid-span-valid (fx+ (warm-low-gpa) (guest-page-size)) (warm-high-gpa)) 0))
+                          "hybrid span max interior")
+                  (check! (fx= (c-hybrid-span-valid (warm-low-gpa) 1179648) 0) "hybrid span touching low GPA")
+                  (check! (fx= (c-hybrid-span-valid 1048576 (fx+ (warm-high-gpa) (guest-page-size))) 0)
+                          "hybrid span past high GPA")
+                  (check! (fx= (c-hybrid-span-valid 1048577 1179648) 0) "hybrid span unaligned start")
+                  (check! (fx= (c-hybrid-span-valid 1179648 1048576) 0) "hybrid span inverted")
+                  (check! (fx= (c-hybrid-span-valid 1048576 (guest-ram-size)) 0) "hybrid span to RAM end")
+                  (check! (fx= (c-snapshot-ram-valid guest-buf clean-buf (fx- (guest-ram-size) 1)) 0)
+                          "snapshot ram partial size rejected")
+                  (check! (fx= (c-snapshot-ram-valid guest-buf (u64-max) (guest-ram-size)) 0)
+                          "snapshot ram MAP_FAILED rejected")
+                  (check! (fx= (c-snapshot-ram-valid guest-buf guest-buf (guest-ram-size)) 0)
+                          "snapshot ram aliasing rejected")
+                  (check! (not (fx= (c-snapshot-ram-valid guest-buf clean-buf (guest-ram-size)) 0))
+                          "snapshot ram distinct full-size accepted")
+                  (check! (fx= (c-path-arg-valid "") 0) "empty path rejected")
+                  (check! (fx= (c-path-arg-valid "--") 0) "double-dash path rejected")
+                  (check! (fx= (c-path-arg-valid "--kernel") 0) "option-like path rejected")
+                  (check! (not (fx= (c-path-arg-valid "-") 0)) "single-dash path accepted")
+                  (check! (not (fx= (c-path-arg-valid "disk.img") 0)) "disk.img path accepted"))))
+    (ffi-free-buf bits 16)
+    (ffi-free-buf bad-pad 16)
+    (ffi-free-buf guest-buf 16)
+    (ffi-free-buf clean-buf 16)
+    ok))
+
+;; Entry point executing all VMM I/O and warm-restore policy assertions.
+(def main () -> i64 (!io !ffi)
+  (if (and (check-io-ports-and-acpi) (check-io-com1-and-payload) (check-restore))
+    (progn (print "VMM-POLICY PASS") 0)
+    1))
