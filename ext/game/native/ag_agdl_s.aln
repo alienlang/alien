@@ -1,0 +1,94 @@
+;;; ext/game/native/ag_agdl_s.aln -- Freestanding Typed Alien-S AGDL v1 header validator,
+;;; command-record sizer, and SFX event scanner (`x86-64-none` & `aarch64-none`, zero GC/libc/TLS).
+
+(struct-layout AgdlHdr
+  (magic u32)
+  (ver_flags u32)
+  (cmd_count u32)
+  (total u32)
+  (vw u32)
+  (vh u32))
+
+(struct-layout AgdlMeta
+  (cmd_count u32)
+  (total u32)
+  (vw u32)
+  (vh u32))
+
+;; Validate AGDL v1 binary header and write clamped (cmd_count, total, vw, vh) to out_meta[0..16).
+;; Returns 0 on success, -1 on bad slice lengths, -2 on bad magic/version/flags, -3 on bad total.
+(def ag_agdl_validate_hdr ((dl (slice u8)) (out_meta (slice u8 mut))) -> i64
+  (let ((n i64 (len dl)))
+    (if (or (< n 40) (> n 524288) (< (len out_meta) 16))
+      (return -1))
+    (if (!= (field-get AgdlHdr magic dl 0) 1279543105)
+      (return -2))
+    (let ((vf i64 (field-get AgdlHdr ver_flags dl 0)))
+      (if (or (!= (bit-and vf 65535) 1) (!= (bit-and (shr vf 16) 65535) 0))
+        (return -2)))
+    (let ((total i64 (field-get AgdlHdr total dl 0)))
+      (if (or (< total 40) (> total n) (!= (bit-and total 3) 0))
+        (return -3))
+      (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
+             (cc i64 (if (> cc0 4096) 4096 cc0))
+             (w0 i64 (field-get AgdlHdr vw dl 0))
+             (h0 i64 (field-get AgdlHdr vh dl 0))
+             (vw i64 (if (or (= w0 0) (> w0 8192)) 1 w0))
+             (vh i64 (if (or (= h0 0) (> h0 8192)) 1 h0)))
+        (field-put! AgdlMeta cmd_count out_meta 0 cc)
+        (field-put! AgdlMeta total out_meta 0 total)
+        (field-put! AgdlMeta vw out_meta 0 vw)
+        (field-put! AgdlMeta vh out_meta 0 vh)
+        (return 0)))))
+
+;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid.
+(def ag_agdl_cmd_bytes ((hdr i64)) -> i64
+  (let ((op i64 (bit-and hdr 255))
+        (b i64 (bit-and (shr hdr 16) 65535)))
+    (if (= op 1) (return 8))
+    (if (= op 2) (return 28))
+    (if (= op 3) (return 24))
+    (if (= op 4) (return 28))
+    (if (= op 5) (return 32))
+    (if (= op 6)
+      (progn
+        (if (> b 128) (return 0))
+        (return (+ 24 (bit-and (+ b 3) -4)))))
+    (if (= op 7) (return 20))
+    (if (= op 8) (return 28))
+    (if (= op 9) (return 36))
+    (if (= op 10) (return 20))
+    (if (= op 11) (return 12))
+    (if (= op 12) (return 20))
+    (return 0)))
+
+;; Validate an AGDL v1 stream and scan its command records for the last nonzero op=10 SFX id.
+;; Returns >= 0 (last_sfx_id, 0 if none) on valid header, or negative validation error (-1/-2/-3).
+(def ag_agdl_scan_sfx ((dl (slice u8))) -> i64
+  (let ((n i64 (len dl)))
+    (if (or (< n 40) (> n 524288))
+      (return -1))
+    (if (!= (field-get AgdlHdr magic dl 0) 1279543105)
+      (return -2))
+    (let ((vf i64 (field-get AgdlHdr ver_flags dl 0)))
+      (if (or (!= (bit-and vf 65535) 1) (!= (bit-and (shr vf 16) 65535) 0))
+        (return -2)))
+    (let ((total i64 (field-get AgdlHdr total dl 0)))
+      (if (or (< total 40) (> total n) (!= (bit-and total 3) 0))
+        (return -3))
+      (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
+             (cc i64 (if (> cc0 4096) 4096 cc0))
+             (i i64 0)
+             (off i64 40)
+             (sfx i64 0))
+        (while (and (< i cc) (<= (+ off 4) total))
+          (let* ((hdr i64 (load-u32 dl off))
+                 (rec i64 (call-leaf ag_agdl_cmd_bytes hdr)))
+            (if (or (= rec 0) (> (+ off rec) total))
+              (break))
+            (if (= (bit-and hdr 255) 10)
+              (let ((a i64 (bit-and (shr hdr 8) 255)))
+                (if (> a 0) (set! sfx a))))
+            (set! off (+ off rec))
+            (set! i (+ i 1))))
+        (return sfx)))))

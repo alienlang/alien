@@ -31,38 +31,72 @@
       (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
       nil)))
 
-;; Build and run `native_shim_test.c` with optional `extra-cc` flags and optional `LD_PRELOAD` interposer.
-(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (tag str)
-                          (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
-         (inc (sh/path-join root "ext/audio_rt"))
-         (srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                     (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
-                     (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
-                     (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                     (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
-                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                     (sh/path-join root "tests/audio_rt/native_shim_test.c")
-                     ksrc))
-         (cc-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                         (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
-         (cr (sh/exec-cmd cc-cmd "")))
-    (if (not (fx= (at cr 0) 0))
-      (if (or (s/contains (at cr 2) "libclang_rt.tsan") (s/contains (at cr 2) "libclang_rt.asan")
-              (s/contains (at cr 2) "cannot find -l"))
-        (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
-        (progn (print-err (cat "[FAIL] compile " tag ":\n" (at cr 2))) 1))
-      (let* ((run-cmd (if (equal preload "")
-                        (list bin)
-                        (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
-             (rr (sh/exec-cmd run-cmd "")))
-        (if (fx= (at rr 0) 0)
-          (progn
-            (if (equal tag "rt_interpose") (print (s/trim (at rr 1))) nil)
-            (print (cat "[OK] native_shim_test (" tag ")"))
-            0)
-          (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1))))))
+;; Determine canonical Alien host target for --out-obj, or "" when unsupported.
+(def- host-alien-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Compile Pure-Alien native_shim_driver.aln to a relocatable host object under --strict-types --verify-ir.
+(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((obj (sh/path-join tmp "native_shim_driver.o"))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                   "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                   "--target" tgt
+                                   "--file" (sh/path-join root "tests/audio_rt/native_shim_driver.aln")
+                                   "--out-obj" obj)
+                             "")))
+        (if (fx= (at r 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile native_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
+(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join tmp (cat "san_probe_" tag ".c")))
+         (bin (sh/path-join tmp (cat "san_probe_" tag)))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Build and run Pure-Alien `native_shim_driver.o` + thin C bridge `native_shim_test.c`.
+(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (tag str)
+                          (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
+           (not (probe-sanitizer clang tmp tag extra-cc)))
+    (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
+    (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
+           (inc (sh/path-join root "ext/audio_rt"))
+           (srcs (list drv-obj
+                       (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                       (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                       (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
+                       (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                       (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
+                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
+                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
+                       (sh/path-join root "tests/audio_rt/native_shim_test.c")
+                       ksrc))
+           (cc-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                           (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
+           (cr (sh/exec-cmd cc-cmd "")))
+      (if (not (fx= (at cr 0) 0))
+        (progn (print-err (cat "[FAIL] compile " tag ":\n" (at cr 2))) 1)
+        (let* ((run-cmd (if (equal preload "")
+                          (list bin)
+                          (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
+               (rr (sh/exec-cmd run-cmd "")))
+          (if (fx= (at rr 0) 0)
+            (progn
+              (if (equal tag "rt_interpose") (print (s/trim (at rr 1))) nil)
+              (print (cat "[OK] native_shim_test (" tag ")"))
+              0)
+            (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))))
 
 ;; Verify `ext/audio_rt/native/adsp_swap_rack.h` compiles cleanly under strict C++17.
 (def- check-swap-rack-cxx17 ((clangxx str) (root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -141,8 +175,11 @@
 
 ;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root (sh/cwd))))
-    (if-some (clang (find-tool "clang"))
+  (let ((root (find-root (sh/cwd)))
+        (tgt (host-alien-target)))
+    (if (equal tgt "")
+      (progn (print "[SKIP] native_shim_test: unsupported host target for --out-obj") 0)
+      (if-some (clang (find-tool "clang"))
       (sh/with-temp-dir "adsp-native-shim"
         (lambda ((tmp str)) -> i64
           (match (c11/emit-c11 (kw1/w1-gain-mix t))
@@ -157,21 +194,26 @@
                                             "-ldl" "-pthread" "-o" so-path) "")))
                (if (not (fx= (at iso 0) 0))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
-                 (let* ((r-int (build-and-run-shim clang root abs-tmp kpath "rt_interpose"
-                                                   (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
-                                                         (cat "-Wl,-rpath," abs-tmp))
-                                                   so-path))
-                        (r-ub (build-and-run-shim clang root abs-tmp kpath "ubsan_trap"
-                                                  (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") ""))
+                 (let* ((drv-obj (compile-driver-obj root abs-tmp))
+                        (r-int (if (null drv-obj) 1
+                                 (build-and-run-shim clang root abs-tmp kpath drv-obj "rt_interpose"
+                                                     (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
+                                                           (cat "-Wl,-rpath," abs-tmp))
+                                                     so-path)))
+                        (r-ub (if (null drv-obj) 1
+                                (build-and-run-shim clang root abs-tmp kpath drv-obj "ubsan_trap"
+                                                    (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                         (r-vg (if (fx= r-ub 0) (run-valgrind (sh/path-join abs-tmp "shim_ubsan_trap")) 1))
-                        (r-asan (build-and-run-shim clang root abs-tmp kpath "asan_ubsan"
-                                                    (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") ""))
-                        (r-tsan (build-and-run-shim clang root abs-tmp kpath "tsan"
-                                                    (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") ""))
+                        (r-asan (if (null drv-obj) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj "asan_ubsan"
+                                                      (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "")))
+                        (r-tsan (if (null drv-obj) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj "tsan"
+                                                      (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
                                   (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath)
                                        (check-swap-rack-cxx17 cxx root abs-tmp))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp)))
                    (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))
-      (progn (print "[SKIP] native_shim_test: clang not found") 0))))
+      (progn (print "[SKIP] native_shim_test: clang not found") 0)))))
