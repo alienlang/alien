@@ -21,10 +21,10 @@
 
 Produces a self-contained static site (`index.html` with strict Profile B `<meta>` CSP, `manifest.webmanifest`, SHA-256 content-verified `sw.js` precaching the immutable `./v/<bundleSha12>/...` core runtime files including `alien_touch_core.wasm` + Direct Wasm32 AOT v3 `alienpic.aot.wasm` (`12.4 KiB` / `12,702 B` gz9, `75.9 KiB` / `77,681 B` total cold shell) and zero-dependency ES host modules, plus immutable content-hashed `./media/<mediaSha12>/` assets containing 240 `photo_0..239.jpg` alien photos (40 unique photos per world) and 12 `avatar_0..11.jpg` creator profile portraits loaded on demand). Serve `dist/alienpic/` from any static host (including GitHub Pages) with zero server backend and zero `SharedArrayBuffer` headers required.
 
-Verify end-to-end with Node:
+Verify end-to-end with Alien + Node:
 
 ```sh
-node tests/web/alienpic_e2e_test.mjs dist/alienpic
+./build/alien-run --lib-dir lib tests/web/alienpic_e2e_test.aln dist/alienpic
 ```
 
 ## 2. Build & Install Native iOS App on Your iPhone (UIKit + SwiftUI)
