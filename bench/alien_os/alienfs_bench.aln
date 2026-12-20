@@ -140,7 +140,14 @@
           (res/Err "ERR_IO: read out of range")
           (let ((sr st))
             (cond
-              ((fx>= off 16384) (res/Ok (sim/os-fs-sim-read-range (at sr 4) usable off n blank)))
+              ((fx>= off 16384)
+               (let ((lo (fxand off 4095)))
+                 (if (and (fx> n 0) (fx<= (fx+ lo n) 4096) (fx<= 4096 (fx- usable (fxand off -4096))))
+                   (let ((pg (get (at sr 4) (fxshr off 12))))
+                     (cond ((null pg) (res/Ok (if (fx= n 4096) blank (sub blank 0 n))))
+                           ((and (fx= lo 0) (fx= n 4096)) (res/Ok pg))
+                           (t (res/Ok (sub pg lo (fx+ lo n))))))
+                   (res/Ok (sim/os-fs-sim-read-range (at sr 4) usable off n blank)))))
               ((and (fx= n 4096) (fx= (fxand off 4095) 0))
                (let ((pg (at sr (fxshr off 12)))) (res/Ok (if (null pg) blank pg))))
               ((fx= (fxshr off 12) (fxshr (fx- (fx+ off n) 1) 12))
@@ -148,14 +155,19 @@
                  (res/Ok (if (null pg) (sub blank 0 n) (sub pg lo (fx+ lo n))))))
               (t (res/Ok (sim/os-fs-sim-read-range (sram-to-map sr) usable off n blank)))))))
       (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
-        (let ((dlen (len data)))
+        (let ((dlen (string-length data)))
           (if (or (fx< off 0) (fx> off usable) (fx> dlen (fx- usable off)))
             (cons st (res/Err "ERR_IO: write out of range"))
             (let ((sr st))
               (cond
                 ((fx>= off 16384)
-                 (cons (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3)
-                            (sim/os-fs-sim-splice-pages (at sr 4) usable off data blank)) ok-t))
+                 (let ((lo (fxand off 4095)) (pm (at sr 4)))
+                   (if (and (fx> dlen 0) (fx<= (fx+ lo dlen) 4096) (fx<= 4096 (fx- usable (fxand off -4096))))
+                     (let* ((pi (fxshr off 12))
+                            (np (sim/os-fs-sim-splice-one-4k (get pm pi) lo data blank)))
+                       (cons (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) (if (null np) (del pm pi) (put pm pi np))) ok-t))
+                     (cons (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3)
+                                (sim/os-fs-sim-splice-pages pm usable off data blank)) ok-t))))
                 ((and (fx> dlen 0) (fx<= (fx+ (fxand off 4095) dlen) 4096))
                  (let ((pi (fxshr off 12)))
                    (cons (sram-res-set sr pi (sim/os-fs-sim-splice-one-4k (at sr pi) (fxand off 4095) data blank)) ok-t)))
@@ -1369,6 +1381,15 @@
       (s2-hdr-case "sn_hdr tbl" -1 0 "(call-leaf cow_snapshot_pin_s2 tbl in 8161 5)" (get cm "sn_oob") 8)
       (s2-hdr-case "sn_hdr tbl" 8 256 snc (get cm "sn_bad_max") 9)
       (s2-hdr-case "sn_hdr tbl" 24 4503599627370495 snc (get cm "sn_nid_max") 10)
+      "      (return 0))\n"
+      "    (def sn_ov_prep ((tbl (slice u8 mut))) -> i64\n"
+      "      (if (!= (call-leaf sn_hdr tbl) 0) (return -11))\n"
+      "      (put-u64! tbl 72 111111) (put-u64! tbl 80 222222) (put-u64! tbl 88 333333) (put-u64! tbl 96 444444)\n"
+      "      (return 0))\n"
+      "    (def sn_ov_check ((tbl (slice u8 mut)) (rov i64)) -> i64\n"
+      "      (if (or (!= rov 1) (!= (load-u64 tbl 80) 111111) (!= (load-u64 tbl 88) 222222)\n"
+      "              (!= (load-u64 tbl 96) 333333) (!= (load-u64 tbl 104) 444444))\n"
+      "        (return -11))\n"
       "      (return 0))\n")))
 
 ;; Byte length of an S2 benchmark ELF data buffer label.
@@ -1410,6 +1431,11 @@
     "    (lea-rip 6 \"tp_t1\") (call \"tp_now\")\n"
     (s2-asm-call ls "mov-rr" "13" (cat pfx "_verify"))
     "    (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n"
+    (if (equal pfx "sn")
+      (cat "    (lea-rip 7 \"fs_wk\") (mov-ri 6 16384) (call \"sn_ov_prep\") (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n"
+           "    (lea-rip 7 \"fs_wk\") (mov-ri 6 16384) (lea-rip 2 \"fs_wk\") (mov-ri 1 16384) (mov-ri 8 72) (mov-ri 9 5) (call \"cow_snapshot_pin_s2\")\n"
+           "    (mov-rr 2 0) (lea-rip 7 \"fs_wk\") (mov-ri 6 16384) (call \"sn_ov_check\") (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n")
+      "")
     "    (lea-rip 7 \"tp_t0\") (mov-ri 6 32) (lea-rip 2 \"tp_out\") (mov-ri 1 32) (call \"tp_fmt\")\n"
     "    (cmp-ri 0 0) (jcc \"l\" \"afs_io\")\n"
     "    (lea-rip 6 \"tp_out\") (add-rr 6 0) (mov-ri 2 32) (sub-rr 2 0)\n"
