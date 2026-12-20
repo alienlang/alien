@@ -367,9 +367,95 @@
   (send parent (list 'w-up cid (self)))
   (sup-worker-loop parent cid 0))
 
-;; Worker that crashes immediately upon startup to exercise tight crash-loop bounds.
+;; Message protocol for the 2E-a start-gate actor: 'go releases waiters and opens the gate,
+;; 'stop exits, and a child pid registers a waiter.
+(type CrashGateMsg (or sym (pid sym)))
+
+;; Release every queued crash-loop child once the driver signals 'go after installing (monitor sl).
+(def- wake-crash-waiters ((ws (list (pid sym)))) -> bool !actors
+  (if (null ws)
+    t
+    (progn
+      (send (car ws) 'boom)
+      (wake-crash-waiters (cdr ws)))))
+
+;; Open-gate loop: immediately release every restarted crash-loop child until 'stop.
+(def- crash-gate-open () -> sym !actors
+  (let ((m (recv)))
+    (cond
+      ((eq m 'stop) 'normal)
+      ((pidp m)
+       (send m 'boom)
+       (crash-gate-open))
+      (t (crash-gate-open)))))
+
+;; Hold initial crash-loop children until 'go arrives after (monitor sl), then switch to open mode.
+(def- crash-gate-wait ((waiters (list (pid sym)))) -> sym !actors
+  (let ((m (recv)))
+    (cond
+      ((eq m 'stop) 'normal)
+      ((eq m 'go)
+       (wake-crash-waiters waiters)
+       (crash-gate-open))
+      ((pidp m)
+       (crash-gate-wait (cons m waiters)))
+      (t (crash-gate-wait waiters)))))
+
+;; Gated worker for 2E-a: blocks on gate so (monitor sl) attaches while sl is guaranteed alive.
+(def- gated-crash-worker ((gate (pid CrashGateMsg))) -> sym !actors
+  (send gate (self))
+  (recv)
+  (error "r12-gated-crash"))
+
+;; Pure ungated worker for 2E-b: crashes immediately on startup with zero message-passing dependencies.
 (def- instant-crash-worker () -> sym
   (error "r12-instant-crash"))
+
+;; 2E: Verify crash-loop termination after exact max-restarts=3 under both (a) a start-gated worker
+;; that guarantees (monitor sl) observes strict 'normal with zero race, and (b) a pure ungated
+;; instant-crash-worker with zero scheduling dependencies inside the restart window.
+(def- test-phase2-crash-loop () -> bool (!io !actors !dyn)
+  ;; 2E-a: Deterministic strict 'normal exit check (monitor attaches before any crash can fire).
+  (let* ((gate (spawn crash-gate-wait (list nil)))
+         (_mg (monitor gate))
+         (sl (sup/start-supervisor-opts 'one-for-one
+               (list (list 'boom gated-crash-worker (list gate)))
+               3 10))
+         (_ml (monitor sl))
+         (_rl (assert-ok "loop-ready"
+                (recv-match ((list 'sup-ready p _) :when (equal p sl) t) ((:after 5000) nil)))))
+    (send gate 'go)
+    (assert-ok "loop-restarts-1-2-3"
+      (and (recv-match ((list 'child-restarted 'boom _ _ 1) t) ((:after 5000) nil))
+           (recv-match ((list 'child-restarted 'boom _ _ 2) t) ((:after 5000) nil))
+           (recv-match ((list 'child-restarted 'boom _ _ 3) t) ((:after 5000) nil))))
+    (assert-ok "loop-max-3"
+      (recv-match ((list 'sup-max-restarts 'boom _ 3) t) ((:after 5000) nil)))
+    (assert-ok "loop-sup-clean-exit"
+      (recv-match ((list 'down p 'normal) :when (equal p sl) t) ((:after 5000) nil)))
+    (send gate 'stop)
+    (assert-ok "loop-gate-clean-exit"
+      (recv-match ((list 'down p 'normal) :when (equal p gate) t) ((:after 5000) nil))))
+
+  ;; 2E-b: Pure ungated immediate startup crash-loop (zero gate/recv calls in the restart loop).
+  ;; Under W>1, sl2 may finish exiting 'normal before (monitor sl2) attaches, yielding 'noproc;
+  ;; 'error/abnormal reasons remain strictly rejected, while 2E-a pins the exact 'normal reason.
+  (let* ((sl2 (sup/start-supervisor-opts 'one-for-one
+                (list (list 'boom2 instant-crash-worker nil))
+                3 10))
+         (_ml2 (monitor sl2)))
+    (assert-ok "ungated-loop-ready"
+      (recv-match ((list 'sup-ready p _) :when (equal p sl2) t) ((:after 5000) nil)))
+    (assert-ok "ungated-loop-restarts-1-2-3"
+      (and (recv-match ((list 'child-restarted 'boom2 _ _ 1) t) ((:after 5000) nil))
+           (recv-match ((list 'child-restarted 'boom2 _ _ 2) t) ((:after 5000) nil))
+           (recv-match ((list 'child-restarted 'boom2 _ _ 3) t) ((:after 5000) nil))))
+    (assert-ok "ungated-loop-max-3"
+      (recv-match ((list 'sup-max-restarts 'boom2 _ 3) t) ((:after 5000) nil)))
+    (assert-ok "ungated-loop-sup-exited"
+      (recv-match
+        ((list 'down p r) :when (and (equal p sl2) (or (eq r 'normal) (eq r 'noproc))) t)
+        ((:after 5000) nil)))))
 
 ;; Wait for (w-up cid pid) notification and return its pid.
 (def- await-w-up ((cid sym) (label str)) -> (pid sym) !actors
@@ -536,15 +622,7 @@
         (recv-match ((list 'down p 'normal) :when (equal p s0) t) ((:after 5000) nil))))
 
     ;; 2E. Tight instant crash-loop terminates cleanly after exact max-restarts=3
-    (let* ((sl (sup/start-supervisor-opts 'one-for-one
-                 (list (list 'boom instant-crash-worker nil))
-                 3 10))
-           (_ml (monitor sl)))
-      (assert-ok "loop-max-3"
-        (recv-match ((list 'sup-max-restarts 'boom _ 3) t) ((:after 5000) nil)))
-      (assert-ok "loop-sup-clean-exit"
-        (recv-match ((list 'down p 'normal) :when (equal p sl) t) ((:after 5000) nil))))
-    t))
+    (test-phase2-crash-loop)))
 
 ;; ============================================================================
 ;; Phase 3: lib/acr_cluster.aln TLS Framing, DoS Resilience & Registry Hardening
