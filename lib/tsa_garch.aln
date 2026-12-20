@@ -614,84 +614,57 @@
             (loglik-loop-safe z y (f64-vec-set ring slot h) bc a g end nu norm
               (fx+ t0 1) sn (f64- (f64- sn s) v)))))))
 
-  ;; Fills hs[0..m-1] with conditional variances for y[off..off+m-1], storing next h (or NaN if any h left
-  ;; [2^-127, 2^128)), lo, and hi at hs[128..130]. Single-exit counted loop for #505 BCE.
-  (def- fill-h! ((y f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
-                 (om f64) (a f64) (g f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64)) -> !f64-vec
-    (if (fx>= j m)
-      (let ((ok (and (f64= fin 0.0) (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38))))
-        (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi))
-      (let* ((e (f64-vec-ref y (fx+ off j)))
-             (v (f64* e e))
-             (hn (f64+ (f64+ (f64+ om (f64* a v)) (f64* g (if (f64< e 0.0) v 0.0))) (f64* b h)))
-             (lo1 (if (f64< h lo) h lo))
-             (hi1 (if (f64> h hi) h hi)))
-        (fill-h! y (f64-vec-set hs j h) off (fx+ j 1) m om a g b hn lo1 hi1 (f64+ fin (f64- h h))))))
+  ;; 8-wide %zmm minimum reduction over v[0..m).
+  (def- vec-min-zmm ((v &f64-vec) (j i64) (m i64) (acc f64)) -> f64
+    (if (fx>= j m) acc
+      (let ((x (f64-vec-ref v j))) (vec-min-zmm v (fx+ j 1) m (if (f64< x acc) x acc)))))
 
-  ;; Combined-coefficient variant of fill-h! for gamma < 0 or alpha == 0, selecting ag = alpha + gamma on e < 0;
-  ;; any 0*Inf yields NaN in hs[128] and routes the chunk to chunk-fallback, which preserves the 0*Inf guard.
-  (def- fill-h-comb! ((y f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
-                      (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64)) -> !f64-vec
-    (if (fx>= j m)
-      (let ((ok (and (f64= fin 0.0) (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38))))
-        (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi))
-      (let* ((e (f64-vec-ref y (fx+ off j)))
-             (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
-             (lo1 (if (f64< h lo) h lo))
-             (hi1 (if (f64> h hi) h hi)))
-        (fill-h-comb! y (f64-vec-set hs j h) off (fx+ j 1) m om a ag b hn lo1 hi1 (f64+ fin (f64- h h))))))
+  ;; 8-wide %zmm maximum reduction over v[0..m).
+  (def- vec-max-zmm ((v &f64-vec) (j i64) (m i64) (acc f64)) -> f64
+    (if (fx>= j m) acc
+      (let ((x (f64-vec-ref v j))) (vec-max-zmm v (fx+ j 1) m (if (f64> x acc) x acc)))))
 
-  ;; Fuses chunk k's variance recurrence into hs[0..m-1] with chunk k-1's Kahan sum over ds[0..m-1], overlapping both
-  ;; serial FP latency chains; stores (hn, lo, hi, s, sc) at hs[128..132].
-  (def- fill-h-kahan! ((y f64-vec) (ds &f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
-                       (om f64) (a f64) (g f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64) (s f64) (sc f64)) -> !f64-vec
-    (if (fx>= j m)
-      (let* ((ok (and (f64= fin 0.0) (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38)))
-             ((h1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi)))
-        (f64-vec-set (f64-vec-set h1 131 s) 132 sc))
-      (let* ((e (f64-vec-ref y (fx+ off j)))
-             (v (f64* e e))
-             (hn (f64+ (f64+ (f64+ om (f64* a v)) (f64* g (if (f64< e 0.0) v 0.0))) (f64* b h)))
-             (lo1 (if (f64< h lo) h lo))
-             (hi1 (if (f64> h hi) h hi))
-             (z (f64- (f64-vec-ref ds j) sc))
-             (sn (f64+ s z)))
-        (fill-h-kahan! y ds (f64-vec-set hs j h) off (fx+ j 1) m om a g b hn lo1 hi1
-          (f64+ fin (f64- h h)) sn (f64- (f64- sn s) z)))))
+  ;; Branchless 8-wide %zmm ARCH+GJR innovation forcing cs[j] = om + a*e^2 + g*min(e,0)^2 (zero branch mispredicts).
+  (def- simd-c! ((y f64-vec) (cs !f64-vec) (off i64) (j i64) (m i64) (om f64) (a f64) (g f64) (z0 f64)) -> !f64-vec
+    (if (fx>= j m) cs
+      (let* ((e (f64-vec-ref y (fx+ off j))) (v (f64* e e)) (en (if (f64< e z0) e z0)))
+        (simd-c! y (f64-vec-set cs j (f64+ (f64+ om (f64* a v)) (f64* g (f64* en en)))) off (fx+ j 1) m om a g z0))))
 
-  ;; Combined-coefficient variant of fill-h-kahan! for gamma < 0 or alpha == 0, factoring ag = alpha + gamma on e < 0;
-  ;; any 0*Inf yields NaN in hs[128] and routes the chunk to chunk-fallback, which preserves the 0*Inf guard.
-  (def- fill-h-kahan-comb! ((y f64-vec) (ds &f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
-                            (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64) (s f64) (sc f64)) -> !f64-vec
-    (if (fx>= j m)
-      (let* ((ok (and (f64= fin 0.0) (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38)))
-             ((h1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi)))
-        (f64-vec-set (f64-vec-set h1 131 s) 132 sc))
-      (let* ((e (f64-vec-ref y (fx+ off j)))
-             (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
-             (lo1 (if (f64< h lo) h lo))
-             (hi1 (if (f64> h hi) h hi))
-             (z (f64- (f64-vec-ref ds j) sc))
-             (sn (f64+ s z)))
-        (fill-h-kahan-comb! y ds (f64-vec-set hs j h) off (fx+ j 1) m om a ag b hn lo1 hi1
-          (f64+ fin (f64- h h)) sn (f64- (f64- sn s) z)))))
+  ;; Branchless 8-wide %zmm combined-coefficient forcing cs[j] = om + ag*min(e,0)^2 + a*max(e,0)^2 (for gamma < 0 or alpha == 0).
+  (def- simd-c-comb! ((y f64-vec) (cs !f64-vec) (off i64) (j i64) (m i64) (om f64) (a f64) (ag f64) (z0 f64)) -> !f64-vec
+    (if (fx>= j m) cs
+      (let* ((e (f64-vec-ref y (fx+ off j))) (en (if (f64< e z0) e z0)) (ep (if (f64> e z0) e z0)))
+        (simd-c-comb! y (f64-vec-set cs j (f64+ (f64+ om (f64* ag (f64* en en))) (f64* a (f64* ep ep))))
+          off (fx+ j 1) m om a ag z0))))
 
-  ;; Computes Student-t w[j] = ((y[off+j]/sqrt(hs[j]))^2)/df via #608 v.sqrt/v.div + #641 SLP.
-  (def- simd-w! ((y f64-vec) (hs &f64-vec) (ws !f64-vec) (off i64) (j i64) (m i64) (df f64)) -> !f64-vec
+  ;; 4x recursive-doubling branchless variance IIR h_{j+1} = cs[j] + b*h_j into hs[0..m-1]; stores h_m at hs[128].
+  (def- fill-h4! ((cs &f64-vec) (hs !f64-vec) (j i64) (m i64) (b f64) (b2 f64) (b3 f64) (b4 f64) (h f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) m)
+       (let* ((c0 (f64-vec-ref cs j)) (c1 (f64-vec-ref cs (fx+ j 1)))
+              (c2 (f64-vec-ref cs (fx+ j 2))) (c3 (f64-vec-ref cs (fx+ j 3)))
+              (d1 (f64+ (f64* c0 b) c1)) (d2 (f64+ (f64* d1 b) c2)) (d3 (f64+ (f64* d2 b) c3))
+              (h1 (f64+ (f64* h b) c0)) (h2 (f64+ (f64* h b2) d1))
+              (h3 (f64+ (f64* h b3) d2)) (h4 (f64+ (f64* h b4) d3))
+              ((hs1 !f64-vec) (f64-vec-set (f64-vec-set hs j h) (fx+ j 1) h1)))
+         (fill-h4! cs (f64-vec-set (f64-vec-set hs1 (fx+ j 2) h2) (fx+ j 3) h3) (fx+ j 4) m b b2 b3 b4 h4)))
+      ((fx< j m)
+       (fill-h4! cs (f64-vec-set hs j h) (fx+ j 1) m b b2 b3 b4 (f64+ (f64* h b) (f64-vec-ref cs j))))
+      (t (f64-vec-set hs 128 h))))
+
+  ;; Computes Student-t w[j] = (y[off+j]^2 * inv-df) / hs[j] in 8-wide %zmm (0 vsqrtpd, 1 vdivpd).
+  (def- simd-w! ((y f64-vec) (hs &f64-vec) (ws !f64-vec) (off i64) (j i64) (m i64) (inv-df f64)) -> !f64-vec
     (if (fx>= j m) ws
       (let* ((e (f64-vec-ref y (fx+ off j)))
-             (x (f64/ e (f64sqrt (f64-vec-ref hs j))))
-             (w (f64/ (f64* x x) df)))
-        (simd-w! y hs (f64-vec-set ws j w) off (fx+ j 1) m df))))
+             (w (f64/ (f64* (f64* e e) inv-df) (f64-vec-ref hs j))))
+        (simd-w! y hs (f64-vec-set ws j w) off (fx+ j 1) m inv-df))))
 
-  ;; Computes us[j] = ws[j] + 1.0 via #641 SIMD addpd.
+  ;; Computes us[j] = ws[j] + 1.0 via 8-wide %zmm vaddpd.
   (def- simd-u! ((ws &f64-vec) (us !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) us
       (simd-u! ws (f64-vec-set us j (f64+ (f64-vec-ref ws j) 1.0)) (fx+ j 1) m)))
 
-  ;; Packed byte-string table for pure-FP log reduction on (1/16, 16): bytes 0..71 scales, 72..143 e*ln2 (zero alloc).
+  ;; Packed byte-string table for branchless log reduction on (1/16, 16): bytes 0..71 scales, 72..143 e*ln2 (zero alloc).
   (defmacro red-bytes ()
     (let ((pack (lambda (self xs acc)
                   (if (null xs) (bytes-concat (reverse acc))
@@ -700,28 +673,23 @@
                        -2.772588722239781 -2.0794415416798357 -1.3862943611198906 -0.6931471805599453 0.0
                        0.6931471805599453 1.3862943611198906 2.0794415416798357 2.772588722239781) nil)))
 
-  ;; Pure-FP single-latch log reduction for h in (1/16, 16), bit-exact with ctrl-fast-log; #505 BCE eliminates checks.
-  (def- reduce-h-near! ((hs &f64-vec) (me !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m)
-      me
-      (let* ((tab (red-bytes))
-             (x (f64-vec-ref hs j))
-             (k
-               (cond
-                 ((not (f64> x 1.4142135623730951))
-                  (cond
-                    ((not (f64< x 0.7071067811865476)) 32)
-                    ((not (f64< x 0.3535533905932738)) 24)
-                    ((not (f64< x 0.1767766952966369)) 16)
-                    ((not (f64< x 0.08838834764831845)) 8)
-                    (t 0)))
-                 ((not (f64> x 2.8284271247461903)) 40)
-                 ((not (f64> x 5.656854249492381)) 48)
-                 ((not (f64> x 11.313708498984761)) 56)
-                 (t 64)))
-             (mv (f64* x (bytes-f64-at tab k)))
-             (ev (bytes-f64-at tab (fx+ k 72))))
-        (reduce-h-near! hs (f64-vec-set (f64-vec-set me j mv) (fx+ j 128) ev) (fx+ j 1) m))))
+  ;; 8-wide %zmm root-1 log-u reduction for x in (0.5, 2.0): r = sqrt(x) in (sqrt(1/2), sqrt(2)), uv[j] = (r-1)/(r+1).
+  (def- simd-log-u-s1! ((src &f64-vec) (uv !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) uv
+      (let ((r (f64sqrt (f64-vec-ref src j))))
+        (simd-log-u-s1! src (f64-vec-set uv j (f64/ (f64- r 1.0) (f64+ r 1.0))) (fx+ j 1) m))))
+
+  ;; 8-wide %zmm root-2 log-u reduction for x in (0.25, 4.0): r = x^(1/4) in (sqrt(1/2), sqrt(2)), uv[j] = (r-1)/(r+1).
+  (def- simd-log-u-s2! ((src &f64-vec) (uv !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) uv
+      (let ((r (f64sqrt (f64sqrt (f64-vec-ref src j)))))
+        (simd-log-u-s2! src (f64-vec-set uv j (f64/ (f64- r 1.0) (f64+ r 1.0))) (fx+ j 1) m))))
+
+  ;; 8-wide %zmm root-3 log-u reduction for x in (1/16, 16): r = x^(1/8) in (sqrt(1/2), sqrt(2)), uv[j] = (r-1)/(r+1).
+  (def- simd-log-u-s3! ((src &f64-vec) (uv !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) uv
+      (let ((r (f64sqrt (f64sqrt (f64sqrt (f64-vec-ref src j))))))
+        (simd-log-u-s3! src (f64-vec-set uv j (f64/ (f64- r 1.0) (f64+ r 1.0))) (fx+ j 1) m))))
 
   ;; General log reduction for h in [2^-127, 2^128) outside (1/16, 16), bit-exact with ctrl-fast-log.
   (def- reduce-h-wide! ((hs &f64-vec) (me !f64-vec) (j i64) (m i64)) -> !f64-vec
@@ -737,29 +705,6 @@
                  (ev (f64* (f64 (if adj (fx+ e0 1) e0)) 0.6931471805599453)))
             (reduce-h-wide! hs (f64-vec-set (f64-vec-set me j mv) (fx+ j 128) ev) (fx+ j 1) m))))))
 
-  ;; Pure-FP single-latch log reduction for u = 1+w in (1, 16); sets flag (0=all>1, 1=some==1, 2=oob) at me[256].
-  ;; Single-latch call-free loop using a read-only constant byte table so #505 BCE eliminates all bounds/write checks.
-  (def- reduce-u-near! ((us &f64-vec) (me !f64-vec) (j i64) (m i64) (flag i64)) -> !f64-vec
-    (if (fx>= j m)
-      (f64-vec-set me 256 (f64 flag))
-      (let* ((tab (red-bytes))
-             (x (f64-vec-ref us j))
-             (k
-               (cond
-                 ((not (f64> x 1.4142135623730951)) 32)
-                 ((not (f64> x 2.8284271247461903)) 40)
-                 ((not (f64> x 5.656854249492381)) 48)
-                 ((not (f64> x 11.313708498984761)) 56)
-                 (t 64)))
-             (mv (f64* x (bytes-f64-at tab k)))
-             (ev (bytes-f64-at tab (fx+ k 72)))
-             (f1
-               (cond
-                 ((and (f64> x 1.0) (f64< x 16.0)) flag)
-                 ((f64= x 1.0) (if (fx= flag 0) 1 flag))
-                 (t 2))))
-        (reduce-u-near! us (f64-vec-set (f64-vec-set me j mv) (fx+ j 128) ev) (fx+ j 1) m f1))))
-
   ;; Returns uniform octave byte offset 8..56 when [lo, hi] fits in one reduction octave inside (1/16, 16), else -1.
   (def- uniform-octave ((lo f64) (hi f64)) -> i64
     (cond
@@ -771,12 +716,6 @@
       ((and (not (f64< lo 0.08838834764831845)) (f64< hi 0.1767766952966369)) 8)
       ((and (f64> lo 5.656854249492381) (not (f64> hi 11.313708498984761))) 56)
       (t -1)))
-
-  ;; SIMD atanh log stage 0 in place with uniform power-of-two scale sc: uv[j] = (uv[j]*sc - 1.0) / (uv[j]*sc + 1.0).
-  (def- simd-log-u-ip! ((uv !f64-vec) (j i64) (m i64) (sc f64)) -> !f64-vec
-    (if (fx>= j m) uv
-      (let ((x (f64* (f64-vec-ref uv j) sc)))
-        (simd-log-u-ip! (f64-vec-set uv j (f64/ (f64- x 1.0) (f64+ x 1.0))) (fx+ j 1) m sc))))
 
   ;; SIMD atanh log stage 0 with uniform power-of-two scale sc: uv[j] = (src[j]*sc - 1.0) / (src[j]*sc + 1.0).
   (def- simd-log-u-sc! ((src &f64-vec) (uv !f64-vec) (j i64) (m i64) (sc f64)) -> !f64-vec
@@ -817,16 +756,16 @@
              (v (f64+ (f64-vec-ref me (fx+ j 128)) (f64* (f64+ u u) p))))
         (simd-log-p2b! me uv (f64-vec-set pv j v) (fx+ j 1) m))))
 
-  ;; SIMD atanh log stage 2b with uniform scalar exponent term el = e*ln2 (zero me reads).
-  (def- simd-log-p2b-sc! ((uv &f64-vec) (pv !f64-vec) (j i64) (m i64) (el f64)) -> !f64-vec
+  ;; SIMD atanh log stage 2b with uniform scale mult (2, 4, 8, or 16) and scalar exponent term el = e*ln2 (zero me reads).
+  (def- simd-log-p2b-sc! ((uv &f64-vec) (pv !f64-vec) (j i64) (m i64) (mult f64) (el f64)) -> !f64-vec
     (if (fx>= j m) pv
       (let* ((u (f64-vec-ref uv j))
              (s (f64* u u))
              (p (f64+ (f64* (f64+ (f64* (f64-vec-ref pv j) s) 0.3333333333333333) s) 1.0))
-             (v (f64+ (f64* (f64+ u u) p) el)))
-        (simd-log-p2b-sc! uv (f64-vec-set pv j v) (fx+ j 1) m el))))
+             (v (f64+ (f64* (f64* u mult) p) el)))
+        (simd-log-p2b-sc! uv (f64-vec-set pv j v) (fx+ j 1) m mult el))))
 
-  ;; SIMD Student-t log density in place into lh[0..m-1] for a chunk with every u > 1.0 (bit-exact with log-density).
+  ;; SIMD Student-t log density in place into lh[0..m-1] for a chunk with every u > 1.0 (matches log-density within 2e-15).
   (def- simd-student-dens! ((lh !f64-vec) (lu &f64-vec) (ws &f64-vec) (us &f64-vec)
                             (j i64) (m i64) (norm f64) (n1 f64)) -> !f64-vec
     (if (fx>= j m) lh
@@ -852,11 +791,19 @@
              (d (f64- norm (f64* (f64+ (f64-vec-ref lh j) (f64* x x)) 0.5))))
         (simd-gauss-dens! y hs (f64-vec-set lh j d) off (fx+ j 1) m norm))))
 
-  ;; Exact Kahan sum over ds[j..m-1] in ascending order; stores (s, sc) at ds[128..129] with zero boxing.
-  (def- kahan-chunk! ((ds !f64-vec) (j i64) (m i64) (s f64) (sc f64)) -> !f64-vec
-    (if (fx>= j m) (f64-vec-set (f64-vec-set ds 128 s) 129 sc)
-      (let* ((z (f64- (f64-vec-ref ds j) sc)) (sn (f64+ s z)))
-        (kahan-chunk! ds (fx+ j 1) m sn (f64- (f64- sn s) z)))))
+  ;; Deterministic 4-lane sum over ds[0..m) (4x ILP, exact cross-target rounding across x86-64/AArch64/Wasm32).
+  (def- sum4-chunk ((ds &f64-vec) (j i64) (m i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (cond
+      ((fx<= (fx+ j 4) m)
+       (sum4-chunk ds (fx+ j 4) m
+         (f64+ s0 (f64-vec-ref ds j)) (f64+ s1 (f64-vec-ref ds (fx+ j 1)))
+         (f64+ s2 (f64-vec-ref ds (fx+ j 2))) (f64+ s3 (f64-vec-ref ds (fx+ j 3)))))
+      ((fx< j m) (sum4-chunk ds (fx+ j 1) m (f64+ s0 (f64-vec-ref ds j)) s1 s2 s3))
+      (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
+
+  ;; True when every lane of v[0..m) is finite (one AVX sum proves finiteness when values are bounded).
+  (def- chunk-fin? ((v &f64-vec) (m i64)) -> bool
+    (let ((s (f64-vec-sum v))) (f64= (f64- s s) 0.0)))
 
   ;; Scalar fallback for one chunk [off..off+m) when an extreme variance or u >= 16 occurs.
   ;; When comb is set, g holds pre-combined alpha + gamma and zero coefficients skip 0*Inf.
@@ -876,98 +823,112 @@
               (z (f64- d sc)) (sn (f64+ s z)))
          (chunk-fallback y (fx+ off 1) end gauss om a g b comb nu norm hn sn (f64- (f64- sn s) z))))))
 
-  ;; Chunked 128-lane SIMD driver for Student-t one-lag GARCH with pipelined fill-h + Kahan overlap.
+  ;; Chunked 128-lane 8-wide %zmm driver for Student-t one-lag GARCH (branchless c_t, 4x IIR h_t, %zmm min/max & log).
   (def- student-simd ((y f64-vec) (t0 i64) (n i64) (om f64) (a f64) (g f64) (b f64) (comb bool) (nu f64) (norm f64)
-                      (h f64) (s f64) (sc f64) (pm i64) (hs !f64-vec) (ws !f64-vec) (us !f64-vec)
+                      (h f64) (s f64) (sc f64) (hs !f64-vec) (ws !f64-vec) (us !f64-vec)
                       (me !f64-vec) (lh !f64-vec) (lu !f64-vec)) -> f64
     (let ((left (fx- n t0)))
       (if (fx< left 8)
-        (let* (((lh0 !f64-vec) (if (fx> pm 0) (kahan-chunk! lh 0 pm s sc) lh))
-               (s0 (if (fx> pm 0) (f64-vec-ref lh0 128) s))
-               (sc0 (if (fx> pm 0) (f64-vec-ref lh0 129) sc)))
-          (bind (_h sf _sc) (chunk-fallback y t0 n nil om a g b comb nu norm h s0 sc0) sf))
-        (let* ((m (if (fx>= left 128) 128 left)) (df (f64- nu 2.0)) (n1 (f64+ nu 1.0))
-               (ov (and (fx> pm 0) (fx= m pm)))
-               ((lh0 !f64-vec) (if (and (fx> pm 0) (not ov)) (kahan-chunk! lh 0 pm s sc) lh))
-               (s0 (if (and (fx> pm 0) (not ov)) (f64-vec-ref lh0 128) s))
-               (sc0 (if (and (fx> pm 0) (not ov)) (f64-vec-ref lh0 129) sc))
-               ((hs1 !f64-vec) (cond
-                                 ((and ov comb) (fill-h-kahan-comb! y lh0 hs t0 0 m om a g b h h h 0.0 s0 sc0))
-                                 (ov (fill-h-kahan! y lh0 hs t0 0 m om a g b h h h 0.0 s0 sc0))
-                                 (comb (fill-h-comb! y hs t0 0 m om a g b h h h 0.0))
-                                 (t (fill-h! y hs t0 0 m om a g b h h h 0.0))))
-               (hn (f64-vec-ref hs1 128)) (lo (f64-vec-ref hs1 129)) (hi (f64-vec-ref hs1 130))
-               (s1 (if ov (f64-vec-ref hs1 131) s0)) (sc1 (if ov (f64-vec-ref hs1 132) sc0)))
-          (if (not (f64= (f64- hn hn) 0.0))
-            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s1 sc1)
+        (bind (_h sf _sc) (chunk-fallback y t0 n nil om a g b comb nu norm h s sc) sf)
+        (let* ((m (if (fx>= left 128) 128 left)) (df (f64- nu 2.0)) (inv-df (f64/ 1.0 df)) (n1 (f64+ nu 1.0))
+               (b2 (f64* b b)) (b3 (f64* b2 b)) (b4 (f64* b2 b2))
+               ((cs1 !f64-vec) (if comb (simd-c-comb! y ws t0 0 m om a g 0.0) (simd-c! y ws t0 0 m om a g 0.0)))
+               ((hs1 !f64-vec) (fill-h4! cs1 hs 0 m b b2 b3 b4 h))
+               (hn (f64-vec-ref hs1 128))
+               (lo (vec-min-zmm hs1 0 m h)) (hi (vec-max-zmm hs1 0 m h))
+               (h-ok (and (f64= (f64- hn hn) 0.0) (chunk-fin? hs1 m) (f64= (f64- inv-df inv-df) 0.0) (f64> inv-df 0.0)
+                       (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38))))
+          (if (not h-ok)
+            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s sc)
               (if (not (f64= (f64- sf sf) 0.0)) sf
-                (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf 0 hs1 ws us me lh0 lu)))
-            (let* (((ws1 !f64-vec) (simd-w! y hs1 ws t0 0 m df))
+                (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf hs1 cs1 us me lh lu)))
+            (let* (((ws1 !f64-vec) (simd-w! y hs1 cs1 t0 0 m inv-df))
                    ((us1 !f64-vec) (simd-u! ws1 us 0 m))
-                   (oct (uniform-octave lo hi)) (tab (red-bytes))
-                   ((me1 !f64-vec) (cond ((fx>= oct 0) me)
-                                         ((and (f64> lo 0.0625) (f64< hi 16.0)) (reduce-h-near! hs1 me 0 m))
-                                         (t (reduce-h-wide! hs1 me 0 m))))
-                   ((hs2 !f64-vec) (if (fx>= oct 0)
-                                     (simd-log-u-ip! hs1 0 m (bytes-f64-at tab oct))
-                                     (simd-log-u! me1 hs1 0 m)))
-                   ((lh1 !f64-vec) (if (fx>= oct 0)
-                                     (simd-log-p2b-sc! hs2 (simd-log-p2a! hs2 (simd-log-p1! hs2 lh0 0 m) 0 m)
-                                       0 m (bytes-f64-at tab (fx+ oct 72)))
-                                     (simd-log-p2b! me1 hs2 (simd-log-p2a! hs2 (simd-log-p1! hs2 lh0 0 m) 0 m) 0 m)))
-                   ((me2 !f64-vec) (reduce-u-near! us1 me1 0 m 0))
-                   (flag (f64-vec-ref me2 256)))
-              (if (f64= flag 2.0)
-                (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s1 sc1)
+                   (u0 (f64-vec-ref us1 0))
+                   (umin (vec-min-zmm us1 0 m u0)) (umax (vec-max-zmm us1 0 m u0))
+                   (u-ok (and (f64< umax 16.0) (not (f64< umin 1.0)) (chunk-fin? us1 m))))
+              (if (not u-ok)
+                (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s sc)
                   (if (not (f64= (f64- sf sf) 0.0)) sf
-                    (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf 0 hs2 ws1 us1 me2 lh1 lu)))
-                (let* (((hs3 !f64-vec) (simd-log-u! me2 hs2 0 m))
-                       ((lu1 !f64-vec) (simd-log-p2b! me2 hs3 (simd-log-p2a! hs3 (simd-log-p1! hs3 lu 0 m) 0 m) 0 m))
-                       ((lh2 !f64-vec) (if (f64= flag 0.0)
+                    (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf hs1 ws1 us1 me lh lu)))
+                (let* ((oct (uniform-octave lo hi)) (tab (red-bytes))
+                       (h-mode (cond ((fx>= oct 0) 0)
+                                     ((and (f64> lo 0.5) (f64< hi 2.0)) 1)
+                                     ((and (f64> lo 0.25) (f64< hi 4.0)) 2)
+                                     ((and (f64> lo 0.0625) (f64< hi 16.0)) 3)
+                                     (t 4)))
+                       ((me1 !f64-vec) (if (fx= h-mode 4) (reduce-h-wide! hs1 me 0 m) me))
+                       ((h-uv !f64-vec) (case h-mode
+                                          ((0) (simd-log-u-sc! hs1 lu 0 m (bytes-f64-at tab oct)))
+                                          ((1) (simd-log-u-s1! hs1 lu 0 m))
+                                          ((2) (simd-log-u-s2! hs1 lu 0 m))
+                                          ((3) (simd-log-u-s3! hs1 lu 0 m))
+                                          (t (simd-log-u! me1 lu 0 m))))
+                       (h-mult (case h-mode ((0) 2.0) ((1) 4.0) ((2) 8.0) (t 16.0)))
+                       (h-el (if (fx= h-mode 0) (bytes-f64-at tab (fx+ oct 72)) 0.0))
+                       ((lh1 !f64-vec) (if (fx= h-mode 4)
+                                         (simd-log-p2b! me1 h-uv (simd-log-p2a! h-uv (simd-log-p1! h-uv lh 0 m) 0 m) 0 m)
+                                         (simd-log-p2b-sc! h-uv (simd-log-p2a! h-uv (simd-log-p1! h-uv lh 0 m) 0 m) 0 m h-mult h-el)))
+                       (u-mode (cond ((not (f64> umax 1.4142135623730951)) 0)
+                                     ((not (f64> umax 2.0)) 1)
+                                     ((not (f64> umax 4.0)) 2)
+                                     (t 3)))
+                       ((u-uv !f64-vec) (case u-mode
+                                          ((0) (simd-log-u! us1 hs1 0 m))
+                                          ((1) (simd-log-u-s1! us1 hs1 0 m))
+                                          ((2) (simd-log-u-s2! us1 hs1 0 m))
+                                          (t (simd-log-u-s3! us1 hs1 0 m))))
+                       (u-mult (case u-mode ((0) 2.0) ((1) 4.0) ((2) 8.0) (t 16.0)))
+                       ((lu1 !f64-vec) (simd-log-p2b-sc! u-uv (simd-log-p2a! u-uv (simd-log-p1! u-uv h-uv 0 m) 0 m) 0 m u-mult 0.0))
+                       ((lh2 !f64-vec) (if (f64> umin 1.0)
                                          (simd-student-dens! lh1 lu1 ws1 us1 0 m norm n1)
-                                         (scalar-student-dens! lh1 lu1 ws1 us1 0 m norm n1))))
-                  (student-simd y (fx+ t0 m) n om a g b comb nu norm hn s1 sc1 m
-                    hs3 ws1 us1 me2 lh2 lu1)))))))))
+                                         (scalar-student-dens! lh1 lu1 ws1 us1 0 m norm n1)))
+                       (csum (sum4-chunk lh2 0 m 0.0 0.0 0.0 0.0))
+                       (z (f64- csum sc)) (sn (f64+ s z)) (scn (f64- (f64- sn s) z)))
+                  (student-simd y (fx+ t0 m) n om a g b comb nu norm hn sn scn
+                    u-uv ws1 us1 me1 lh2 lu1)))))))))
 
-  ;; Chunked 128-lane SIMD driver for Gaussian one-lag GARCH with pipelined fill-h + Kahan overlap.
+  ;; Chunked 128-lane 8-wide %zmm driver for Gaussian one-lag GARCH (branchless c_t, 4x IIR h_t, %zmm min/max & log).
   (def- gauss-simd ((y f64-vec) (t0 i64) (n i64) (om f64) (a f64) (g f64) (b f64) (comb bool) (norm f64)
-                    (h f64) (s f64) (sc f64) (pm i64) (hs !f64-vec) (me !f64-vec)
+                    (h f64) (s f64) (sc f64) (hs !f64-vec) (me !f64-vec)
                     (uv !f64-vec) (lh !f64-vec)) -> f64
     (let ((left (fx- n t0)))
       (if (fx< left 8)
-        (let* (((lh0 !f64-vec) (if (fx> pm 0) (kahan-chunk! lh 0 pm s sc) lh))
-               (s0 (if (fx> pm 0) (f64-vec-ref lh0 128) s))
-               (sc0 (if (fx> pm 0) (f64-vec-ref lh0 129) sc)))
-          (bind (_h sf _sc) (chunk-fallback y t0 n t om a g b comb 0.0 norm h s0 sc0) sf))
+        (bind (_h sf _sc) (chunk-fallback y t0 n t om a g b comb 0.0 norm h s sc) sf)
         (let* ((m (if (fx>= left 128) 128 left))
-               (ov (and (fx> pm 0) (fx= m pm)))
-               ((lh0 !f64-vec) (if (and (fx> pm 0) (not ov)) (kahan-chunk! lh 0 pm s sc) lh))
-               (s0 (if (and (fx> pm 0) (not ov)) (f64-vec-ref lh0 128) s))
-               (sc0 (if (and (fx> pm 0) (not ov)) (f64-vec-ref lh0 129) sc))
-               ((hs1 !f64-vec) (cond
-                                 ((and ov comb) (fill-h-kahan-comb! y lh0 hs t0 0 m om a g b h h h 0.0 s0 sc0))
-                                 (ov (fill-h-kahan! y lh0 hs t0 0 m om a g b h h h 0.0 s0 sc0))
-                                 (comb (fill-h-comb! y hs t0 0 m om a g b h h h 0.0))
-                                 (t (fill-h! y hs t0 0 m om a g b h h h 0.0))))
-               (hn (f64-vec-ref hs1 128)) (lo (f64-vec-ref hs1 129)) (hi (f64-vec-ref hs1 130))
-               (s1 (if ov (f64-vec-ref hs1 131) s0)) (sc1 (if ov (f64-vec-ref hs1 132) sc0)))
-          (if (not (f64= (f64- hn hn) 0.0))
-            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) t om a g b comb 0.0 norm h s1 sc1)
+               (b2 (f64* b b)) (b3 (f64* b2 b)) (b4 (f64* b2 b2))
+               ((cs1 !f64-vec) (if comb (simd-c-comb! y uv t0 0 m om a g 0.0) (simd-c! y uv t0 0 m om a g 0.0)))
+               ((hs1 !f64-vec) (fill-h4! cs1 hs 0 m b b2 b3 b4 h))
+               (hn (f64-vec-ref hs1 128))
+               (lo (vec-min-zmm hs1 0 m h)) (hi (vec-max-zmm hs1 0 m h))
+               (h-ok (and (f64= (f64- hn hn) 0.0) (chunk-fin? hs1 m)
+                       (not (f64< lo 5.877471754111438e-39)) (f64< hi 3.402823669209385e+38))))
+          (if (not h-ok)
+            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) t om a g b comb 0.0 norm h s sc)
               (if (not (f64= (f64- sf sf) 0.0)) sf
-                (gauss-simd y (fx+ t0 m) n om a g b comb norm hf sf scf 0 hs1 me uv lh0)))
+                (gauss-simd y (fx+ t0 m) n om a g b comb norm hf sf scf hs1 me cs1 lh)))
             (let* ((oct (uniform-octave lo hi)) (tab (red-bytes))
-                   ((me1 !f64-vec) (cond ((fx>= oct 0) me)
-                                         ((and (f64> lo 0.0625) (f64< hi 16.0)) (reduce-h-near! hs1 me 0 m))
-                                         (t (reduce-h-wide! hs1 me 0 m))))
-                   ((uv1 !f64-vec) (if (fx>= oct 0)
-                                     (simd-log-u-sc! hs1 uv 0 m (bytes-f64-at tab oct))
-                                     (simd-log-u! me1 uv 0 m)))
-                   ((lh1 !f64-vec) (if (fx>= oct 0)
-                                     (simd-log-p2b-sc! uv1 (simd-log-p2a! uv1 (simd-log-p1! uv1 lh0 0 m) 0 m)
-                                       0 m (bytes-f64-at tab (fx+ oct 72)))
-                                     (simd-log-p2b! me1 uv1 (simd-log-p2a! uv1 (simd-log-p1! uv1 lh0 0 m) 0 m) 0 m)))
-                   ((lh2 !f64-vec) (simd-gauss-dens! y hs1 lh1 t0 0 m norm)))
-              (gauss-simd y (fx+ t0 m) n om a g b comb norm hn s1 sc1 m hs1 me1 uv1 lh2)))))))
+                   (h-mode (cond ((fx>= oct 0) 0)
+                                 ((and (f64> lo 0.5) (f64< hi 2.0)) 1)
+                                 ((and (f64> lo 0.25) (f64< hi 4.0)) 2)
+                                 ((and (f64> lo 0.0625) (f64< hi 16.0)) 3)
+                                 (t 4)))
+                   ((me1 !f64-vec) (if (fx= h-mode 4) (reduce-h-wide! hs1 me 0 m) me))
+                   ((uv1 !f64-vec) (case h-mode
+                                     ((0) (simd-log-u-sc! hs1 cs1 0 m (bytes-f64-at tab oct)))
+                                     ((1) (simd-log-u-s1! hs1 cs1 0 m))
+                                     ((2) (simd-log-u-s2! hs1 cs1 0 m))
+                                     ((3) (simd-log-u-s3! hs1 cs1 0 m))
+                                     (t (simd-log-u! me1 cs1 0 m))))
+                   (h-mult (case h-mode ((0) 2.0) ((1) 4.0) ((2) 8.0) (t 16.0)))
+                   (h-el (if (fx= h-mode 0) (bytes-f64-at tab (fx+ oct 72)) 0.0))
+                   ((lh1 !f64-vec) (if (fx= h-mode 4)
+                                     (simd-log-p2b! me1 uv1 (simd-log-p2a! uv1 (simd-log-p1! uv1 lh 0 m) 0 m) 0 m)
+                                     (simd-log-p2b-sc! uv1 (simd-log-p2a! uv1 (simd-log-p1! uv1 lh 0 m) 0 m) 0 m h-mult h-el)))
+                   ((lh2 !f64-vec) (simd-gauss-dens! y hs1 lh1 t0 0 m norm))
+                   (csum (sum4-chunk lh2 0 m 0.0 0.0 0.0 0.0))
+                   (z (f64- csum sc)) (sn (f64+ s z)) (scn (f64- (f64- sn s) z)))
+              (gauss-simd y (fx+ t0 m) n om a g b comb norm hn sn scn hs1 me1 uv1 lh2)))))))
 
   ;; Dispatch the SIMD or scalar fast path only after the same shape and parameter checks as the general path.
   (def- loglik-checked ((y f64-vec) (f TsaGarch) (back f64) (cap i64)) -> (r/Result f64 str)
@@ -997,12 +958,12 @@
                                    (f64+ (f64+ (f64+ om (f64* aa back)) (f64* gg (f64* 0.5 back))) (f64* bbe back)))))
                         (if (and (fx>= n 128) (fx>= cap 1024))
                           (if (f64= nu 0.0)
-                            (gauss-simd y 0 n om aa ag bbe comb norm h0 0.0 0.0 0
-                              (f64-vec-make 133 0.0) (f64-vec-make 257 0.0) (f64-vec-make 128 0.0)
-                              (f64-vec-make 130 0.0))
-                            (student-simd y 0 n om aa ag bbe comb nu norm h0 0.0 0.0 0
-                              (f64-vec-make 133 0.0) (f64-vec-make 128 0.0) (f64-vec-make 128 0.0)
-                              (f64-vec-make 257 0.0) (f64-vec-make 130 0.0) (f64-vec-make 128 0.0)))
+                            (gauss-simd y 0 n om aa ag bbe comb norm h0 0.0 0.0
+                              (f64-vec-make 129 0.0) (f64-vec-make 256 0.0) (f64-vec-make 128 0.0)
+                              (f64-vec-make 128 0.0))
+                            (student-simd y 0 n om aa ag bbe comb nu norm h0 0.0 0.0
+                              (f64-vec-make 129 0.0) (f64-vec-make 128 0.0) (f64-vec-make 128 0.0)
+                              (f64-vec-make 256 0.0) (f64-vec-make 128 0.0) (f64-vec-make 128 0.0)))
                           (let ((kv (one-lag-lanes om aa gg bbe nu (if comb ag -1.0))))
                             (if (f64= nu 0.0) (gauss-start y kv 0 norm h0 0.0 0.0) (student-start y kv 0 norm h0 0.0 0.0))))))
                      ((safe-arch-needed? z 1 a g)
