@@ -495,12 +495,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **265** Lean 4 proof files prove **11,300 public / 14,851 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **271** Lean 4 proof files prove **11,378 public / 14,929 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire Codecs & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-tv-x86`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU & AlienVLM:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU, AlienVLM & AlienDW-GPU:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`, `make verify-dw-gpu`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -805,11 +805,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 56
   - **Total Theorems:** 56
   - **Make Target / Notes:** `make verify-ml` (verified via `tests/ml/m13_lean_ml_proofs_test.aln` alongside `bench/verify/ml/`, `0 sorry`, `0` custom axioms, 56/56 `#print axioms` audited) covering `tp_col_partition_bijection`, `tp_row_matmul_sum_exact`, 16-aligned non-uniform `tp_vocab_slice_partition`, arbitrary-TP `tp_vocab_argmax_equiv`, 256-byte-aligned UInt64-safe `tp_staging_arena_disjoint_u64`, 2-slot double-buffer overwrite freedom (`tp_double_buf_no_overwrite`, `flagSlot_skew_le_two`), full `|obs - target| < 2^31` wraparound (`tp_u32_wrap_order_sound`), multi-rank `mb=2` event-DAG RAW/WAR/WAW hazard freedom (`tp_mb2_dag_hazard_free`), and 2-slot fail-closed poison safety (`tp_poison_monotone_fail_closed`); see [AlienServe-Scale Design](ALIEN-SERVE-SCALE-DESIGN.md)
+- **AlienDW-GPU Dual-Arch Analytics & Vector Search (`bench/verify/dw_gpu/`):**
+  - **Directory / Files:** [`bench/verify/dw_gpu/`](../bench/verify/dw_gpu/) (`DwArenaProofs`, `DwRelSemanticsProofs`, `DwRadixBoundsProofs`, `DwHashJoinProofs`, `DwPqQuantProofs`, `diff_planner_check`)
+  - **Files:** 6
+  - **Public Theorems:** 78
+  - **Total Theorems:** 78
+  - **Make Target / Notes:** `make verify-dw-gpu` (also run by `make verify`; `bench/verify/dw_gpu/verify_lean.sh`, `make -C ext/ml/dw_gpu all`; Init-only Lean 4.37.1 mathematical specification proofs audited directly from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene 3VL soundness, 32-tile-window decoupled-lookback state-transition prefix induction, join multiplicity and `LEFT_OUTER` `DW_NULL_ROW` validity laws, LSD radix stability composition and `UInt32`-bridged structural IEEE-754 float bijection, CSR offset disjointness, integer Cauchy-Schwarz PQ error bound, 5-rank NaN/Inf/sentinel strict total comparator, mathematical deduplicated Top-K merge model (while v1 `dw_vec_merge_partials_kernel` executes an `O(S + K log S)` tournament merge over disjoint partial lists), plus design-model bounds for planned v2 Tier B partitioned join, dense Group-By, and 11-bit radix passes; `0 sorry`, `0 native_decide`, exact 157-theorem elaborated audit with strict 3-axiom allowlist; see [AlienDW-GPU Design](ALIEN-DW-GPU-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **265**
-  - **Public Theorems:** **11,300**
-  - **Total Theorems:** **14,851**
+  - **Files:** **271**
+  - **Public Theorems:** **11,378**
+  - **Total Theorems:** **14,929**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -1,0 +1,46 @@
+;;; dw_gpu_ffi.aln -- Typed In-Process C-ABI FFI Bindings to libalien_dw_gpu_cuda.a
+;;; Bounded in-call staging copies under exclusive leases (zero escaping raw c-ptr).
+;;; Error channel convention:
+;;; - create-rel / acquire-lease: valid handle/token >= 1; error < 0 (-DW_ERR_*).
+;;; - status-only calls: 0 on DW_OK; error < 0 (-DW_ERR_*).
+;;; - read-i32: valid int32 in [-2147483648, 2147483647]; error < -2147483648 (INT32_MIN - DW_ERR_*).
+
+(module dw_gpu_ffi
+  (export dw-ffi-create-rel dw-ffi-destroy dw-ffi-acquire-lease dw-ffi-abort-lease
+          dw-ffi-write-i32 dw-ffi-read-i32
+          dw-ffi-begin-col dw-ffi-commit-chunk dw-ffi-finalize-col
+          dw-ffi-is-err dw-ffi-read-i32-is-err)
+
+  (extern-c c-dw-create-rel "dw_ffi_engine_create_rel_aln"
+            ((dev-id i64) (max-cols i64) (max-rows i64) (elem-bytes i64)) -> i64)
+  (extern-c c-dw-destroy "dw_ffi_engine_destroy_aln" ((h i64)) -> i64)
+  (extern-c c-dw-acquire "dw_ffi_stage_acquire_lease_aln" ((h i64)) -> i64)
+  (extern-c c-dw-abort "dw_ffi_stage_abort_lease_aln" ((h i64) (tok i64)) -> i64)
+  (extern-c c-dw-write-i32 "dw_ffi_stage_write_i32_aln"
+            ((h i64) (tok i64) (off i64) (val i64)) -> i64)
+  (extern-c c-dw-read-i32 "dw_ffi_stage_read_i32_aln"
+            ((h i64) (tok i64) (off i64)) -> i64)
+  (extern-c c-dw-begin-col "dw_ffi_stage_begin_col_aln"
+            ((h i64) (tok i64) (col-id i64) (total-rows i64) (dtype i64) (has-valid i64)) -> i64)
+  (extern-c c-dw-commit-chunk "dw_ffi_stage_commit_chunk_aln"
+            ((h i64) (tok i64) (col-id i64) (row-off i64) (chunk-rows i64) (is-valid i64)) -> i64)
+  (extern-c c-dw-finalize-col "dw_ffi_stage_finalize_col_aln"
+            ((h i64) (tok i64) (col-id i64)) -> i64)
+
+  (def dw-ffi-create-rel ((dev-id i64) (max-cols i64) (max-rows i64) (elem-bytes i64)) -> i64 !ffi
+    (c-dw-create-rel dev-id max-cols max-rows elem-bytes))
+  (def dw-ffi-destroy ((h i64)) -> i64 !ffi (c-dw-destroy h))
+  (def dw-ffi-acquire-lease ((h i64)) -> i64 !ffi (c-dw-acquire h))
+  (def dw-ffi-abort-lease ((h i64) (tok i64)) -> i64 !ffi (c-dw-abort h tok))
+  (def dw-ffi-write-i32 ((h i64) (tok i64) (off i64) (val i64)) -> i64 !ffi
+    (c-dw-write-i32 h tok off val))
+  (def dw-ffi-read-i32 ((h i64) (tok i64) (off i64)) -> i64 !ffi
+    (c-dw-read-i32 h tok off))
+  (def dw-ffi-begin-col ((h i64) (tok i64) (col-id i64) (total-rows i64) (dtype i64) (has-valid i64)) -> i64 !ffi
+    (c-dw-begin-col h tok col-id total-rows dtype has-valid))
+  (def dw-ffi-commit-chunk ((h i64) (tok i64) (col-id i64) (row-off i64) (chunk-rows i64) (is-valid i64)) -> i64 !ffi
+    (c-dw-commit-chunk h tok col-id row-off chunk-rows is-valid))
+  (def dw-ffi-finalize-col ((h i64) (tok i64) (col-id i64)) -> i64 !ffi
+    (c-dw-finalize-col h tok col-id))
+  (def dw-ffi-is-err ((rc i64)) -> bool (< rc 0))
+  (def dw-ffi-read-i32-is-err ((v i64)) -> bool (< v -2147483648)))
